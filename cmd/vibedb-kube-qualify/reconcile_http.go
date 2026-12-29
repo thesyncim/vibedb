@@ -175,84 +175,72 @@ func (k *qualifyKubeServer) handleWatch(w http.ResponseWriter, r *http.Request) 
 }
 
 func (k *qualifyKubeServer) handleStatefulSets(w http.ResponseWriter, r *http.Request, ns, name string) {
+	key := kubeoperator.NamespacedName{Namespace: ns, Name: name}
 	switch r.Method {
 	case http.MethodGet:
-		k.mu.Lock()
-		sts, ok := k.statefulSets[kubeoperator.NamespacedName{Namespace: ns, Name: name}]
-		k.mu.Unlock()
-		if !ok {
-			writeQualifyNotFound(w, "sts not found")
-			return
-		}
-		writeQualifyJSON(w, http.StatusOK, sts)
-	case http.MethodPost:
+		getQualifyResource(k, w, key, k.statefulSets, "sts not found")
+	case http.MethodPost, http.MethodPatch:
 		var sts kubeoperator.StatefulSet
 		_ = json.NewDecoder(r.Body).Decode(&sts)
 		k.mu.Lock()
-		sts.Metadata.ResourceVersion = k.nextRVLocked()
-		k.statefulSets[kubeoperator.NamespacedName{Namespace: ns, Name: sts.Metadata.Name}] = &sts
-		k.materializeSTSLocked(&sts)
-		k.mu.Unlock()
-		writeQualifyJSON(w, http.StatusCreated, &sts)
-	case http.MethodPatch:
-		key := kubeoperator.NamespacedName{Namespace: ns, Name: name}
-		var sts kubeoperator.StatefulSet
-		_ = json.NewDecoder(r.Body).Decode(&sts)
-		k.mu.Lock()
-		cur, ok := k.statefulSets[key]
-		if !ok {
+		status := http.StatusOK
+		if r.Method == http.MethodPost {
+			key.Name = sts.Metadata.Name
+			status = http.StatusCreated
+		} else if cur, ok := k.statefulSets[key]; !ok {
 			k.mu.Unlock()
 			writeQualifyNotFound(w, "sts not found")
 			return
-		}
-		if cur.Spec.Replicas != nil && sts.Spec.Replicas != nil && *cur.Spec.Replicas != *sts.Spec.Replicas {
+		} else if cur.Spec.Replicas != nil && sts.Spec.Replicas != nil && *cur.Spec.Replicas != *sts.Spec.Replicas {
 			k.log.Record(fmt.Sprintf("sts-scale:%s:%d->%d", name, *cur.Spec.Replicas, *sts.Spec.Replicas))
 		}
 		sts.Metadata.ResourceVersion = k.nextRVLocked()
 		k.statefulSets[key] = &sts
 		k.materializeSTSLocked(&sts)
 		k.mu.Unlock()
-		writeQualifyJSON(w, http.StatusOK, &sts)
+		writeQualifyJSON(w, status, &sts)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 func (k *qualifyKubeServer) handleDeployments(w http.ResponseWriter, r *http.Request, ns, name string) {
-	switch r.Method {
-	case http.MethodPost:
-		var dep kubeoperator.Deployment
-		_ = json.NewDecoder(r.Body).Decode(&dep)
-		k.mu.Lock()
-		dep.Metadata.ResourceVersion = k.nextRVLocked()
-		k.deployments[kubeoperator.NamespacedName{Namespace: ns, Name: dep.Metadata.Name}] = &dep
-		cbs := k.materializeDeployLocked(&dep)
-		k.mu.Unlock()
-		for _, cb := range cbs {
-			cb()
-		}
-		writeQualifyJSON(w, http.StatusCreated, &dep)
-	case http.MethodPatch:
-		key := kubeoperator.NamespacedName{Namespace: ns, Name: name}
-		var dep kubeoperator.Deployment
-		_ = json.NewDecoder(r.Body).Decode(&dep)
-		k.mu.Lock()
-		if _, ok := k.deployments[key]; !ok {
-			k.mu.Unlock()
-			writeQualifyNotFound(w, "deployment not found")
-			return
-		}
-		dep.Metadata.ResourceVersion = k.nextRVLocked()
-		k.deployments[key] = &dep
-		cbs := k.materializeDeployLocked(&dep)
-		k.mu.Unlock()
-		for _, cb := range cbs {
-			cb()
-		}
-		writeQualifyJSON(w, http.StatusOK, &dep)
-	default:
+	if r.Method != http.MethodPost && r.Method != http.MethodPatch {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	key := kubeoperator.NamespacedName{Namespace: ns, Name: name}
+	var dep kubeoperator.Deployment
+	_ = json.NewDecoder(r.Body).Decode(&dep)
+	k.mu.Lock()
+	status := http.StatusOK
+	if r.Method == http.MethodPost {
+		key.Name = dep.Metadata.Name
+		status = http.StatusCreated
+	} else if _, ok := k.deployments[key]; !ok {
+		k.mu.Unlock()
+		writeQualifyNotFound(w, "deployment not found")
+		return
+	}
+	dep.Metadata.ResourceVersion = k.nextRVLocked()
+	k.deployments[key] = &dep
+	cbs := k.materializeDeployLocked(&dep)
+	k.mu.Unlock()
+	for _, cb := range cbs {
+		cb()
+	}
+	writeQualifyJSON(w, status, &dep)
+}
+
+func getQualifyResource[T any](k *qualifyKubeServer, w http.ResponseWriter, key kubeoperator.NamespacedName, objects map[kubeoperator.NamespacedName]*T, missing string) {
+	k.mu.Lock()
+	obj, ok := objects[key]
+	k.mu.Unlock()
+	if !ok {
+		writeQualifyNotFound(w, missing)
+		return
+	}
+	writeQualifyJSON(w, http.StatusOK, obj)
 }
 
 // A create uses the name in the body. An update addresses an existing
@@ -354,34 +342,23 @@ func (k *qualifyKubeServer) handlePods(w http.ResponseWriter, r *http.Request, n
 }
 
 func (k *qualifyKubeServer) handleLeases(w http.ResponseWriter, r *http.Request, ns, name string) {
+	key := kubeoperator.NamespacedName{Namespace: ns, Name: name}
 	switch r.Method {
 	case http.MethodGet:
-		k.mu.Lock()
-		l, ok := k.leases[kubeoperator.NamespacedName{Namespace: ns, Name: name}]
-		k.mu.Unlock()
-		if !ok {
-			writeQualifyNotFound(w, "lease not found")
-			return
+		getQualifyResource(k, w, key, k.leases, "lease not found")
+	case http.MethodPost, http.MethodPut:
+		var l kubeoperator.Lease
+		_ = json.NewDecoder(r.Body).Decode(&l)
+		status := http.StatusOK
+		if r.Method == http.MethodPost {
+			key.Name = l.Metadata.Name
+			status = http.StatusCreated
 		}
-		writeQualifyJSON(w, http.StatusOK, l)
-	case http.MethodPost:
-		var l kubeoperator.Lease
-		_ = json.NewDecoder(r.Body).Decode(&l)
-		key := kubeoperator.NamespacedName{Namespace: ns, Name: l.Metadata.Name}
 		k.mu.Lock()
 		l.Metadata.ResourceVersion = k.nextRVLocked()
 		k.leases[key] = &l
 		k.mu.Unlock()
-		writeQualifyJSON(w, http.StatusCreated, &l)
-	case http.MethodPut:
-		var l kubeoperator.Lease
-		_ = json.NewDecoder(r.Body).Decode(&l)
-		key := kubeoperator.NamespacedName{Namespace: ns, Name: name}
-		k.mu.Lock()
-		l.Metadata.ResourceVersion = k.nextRVLocked()
-		k.leases[key] = &l
-		k.mu.Unlock()
-		writeQualifyJSON(w, http.StatusOK, &l)
+		writeQualifyJSON(w, status, &l)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

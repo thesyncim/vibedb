@@ -684,28 +684,42 @@ func waitRF3SchemaGenerationQuiesced(ctx context.Context, owners rf3SchemaOwner,
 	}
 }
 
+func (a *rf3SchemaActivator) drainPreflight(
+	ctx context.Context, request schemainstall.Request, authorization schemainstall.Authorization,
+	proof schemainstall.DrainProof, installation [32]byte,
+) (*rf3SchemaGeneration, replicatedstate.SchemaTransitionView, bool, error) {
+	state, err := a.generation(request)
+	if err != nil {
+		return nil, replicatedstate.SchemaTransitionView{}, false, err
+	}
+	state.mu.Lock()
+	_, raw, err := a.exactInstallation(ctx, request, authorization, installation)
+	clear(raw)
+	if err != nil || proof.ActivationAuthorizationDigest != schemainstall.AuthorizationDigest(authorization) {
+		state.mu.Unlock()
+		return nil, replicatedstate.SchemaTransitionView{}, false, errors.Join(err, schemainstall.ErrConflict)
+	}
+	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	if err != nil || !found {
+		state.mu.Unlock()
+		return nil, replicatedstate.SchemaTransitionView{}, false, err
+	}
+	if err := validateRF3SchemaTransition(request, authorization, transition); err != nil {
+		state.mu.Unlock()
+		return nil, replicatedstate.SchemaTransitionView{}, false, err
+	}
+	return state, transition, true, nil
+}
+
 func (a *rf3SchemaActivator) ObserveDrained(
 	ctx context.Context, request schemainstall.Request, authorization schemainstall.Authorization,
 	proof schemainstall.DrainProof, installation [32]byte,
 ) (bool, error) {
-	state, err := a.generation(request)
-	if err != nil {
-		return false, err
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	_, raw, err := a.exactInstallation(ctx, request, authorization, installation)
-	clear(raw)
-	if err != nil || proof.ActivationAuthorizationDigest != schemainstall.AuthorizationDigest(authorization) {
-		return false, errors.Join(err, schemainstall.ErrConflict)
-	}
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	state, transition, found, err := a.drainPreflight(ctx, request, authorization, proof, installation)
 	if err != nil || !found {
 		return false, err
 	}
-	if err := validateRF3SchemaTransition(request, authorization, transition); err != nil {
-		return false, err
-	}
+	defer state.mu.Unlock()
 	drained, err := sqldriver.ObserveDrainedReplicatedSchemaSource(state.path, transition.Bytes())
 	if err != nil || !drained {
 		return false, err
@@ -717,24 +731,14 @@ func (a *rf3SchemaActivator) DrainOld(
 	ctx context.Context, request schemainstall.Request, authorization schemainstall.Authorization,
 	proof schemainstall.DrainProof, installation [32]byte,
 ) error {
-	state, err := a.generation(request)
+	state, transition, found, err := a.drainPreflight(ctx, request, authorization, proof, installation)
 	if err != nil {
 		return err
 	}
-	state.mu.Lock()
+	if !found {
+		return schemainstall.ErrConflict
+	}
 	defer state.mu.Unlock()
-	_, raw, err := a.exactInstallation(ctx, request, authorization, installation)
-	clear(raw)
-	if err != nil || proof.ActivationAuthorizationDigest != schemainstall.AuthorizationDigest(authorization) {
-		return errors.Join(err, schemainstall.ErrConflict)
-	}
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
-	if err != nil || !found {
-		return errors.Join(err, schemainstall.ErrConflict)
-	}
-	if err := validateRF3SchemaTransition(request, authorization, transition); err != nil {
-		return err
-	}
 	if _, err = sqldriver.DrainPublishedReplicatedSchemaSource(state.path, transition.Bytes()); err != nil {
 		return err
 	}

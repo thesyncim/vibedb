@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -85,19 +86,8 @@ type scaleEmptyNodeReplicaControl struct {
 	Migration              scaleEmptyNodeMigration `json:"migration"`
 }
 
-type scaleEmptyNodeMigration struct {
-	MaxActive      int                     `json:"max_active"`
-	CPU            scaleEmptyNodeRateLimit `json:"cpu"`
-	DiskRead       scaleEmptyNodeRateLimit `json:"disk_read"`
-	DiskWrite      scaleEmptyNodeRateLimit `json:"disk_write"`
-	NetworkSend    scaleEmptyNodeRateLimit `json:"network_send"`
-	NetworkReceive scaleEmptyNodeRateLimit `json:"network_receive"`
-}
-
-type scaleEmptyNodeRateLimit struct {
-	BytesPerSecond uint64 `json:"bytes_per_second"`
-	BurstBytes     uint64 `json:"burst_bytes"`
-}
+type scaleEmptyNodeMigration = rf3spec.MigrationBudget
+type scaleEmptyNodeRateLimit = rf3spec.RateLimit
 
 type scaleEmptyNodeSplitControl struct {
 	JournalPath   string                `json:"journal_path"`
@@ -107,10 +97,7 @@ type scaleEmptyNodeSplitControl struct {
 	MaxOperations int                   `json:"max_operations"`
 }
 
-type scaleEmptyNodeGrant struct {
-	NodeID  string `json:"node_id"`
-	Actions uint16 `json:"actions"`
-}
+type scaleEmptyNodeGrant = rf3spec.ActionGrant
 
 // runClusterInitOperator mints an authenticated operator leaf certificate,
 // private key, and canonical clustercontrol.Profile JSON file, optionally

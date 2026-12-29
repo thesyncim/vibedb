@@ -402,6 +402,11 @@ func runVerifySQLCatalog(catalog string) int {
 
 func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 	report := txnVerifyReport{TxnLog: "absent"}
+	addFinding := func(kind string, logical uint64, offset int64, format string, args ...any) {
+		report.Findings = append(report.Findings, txnVerifyFinding{
+			Kind: kind, Logical: logical, Offset: offset, Detail: fmt.Sprintf(format, args...),
+		})
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return report, err
@@ -431,10 +436,7 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 		if _, ok := tablename.DecodeJournal(base); ok {
 			id, conds, err := scanJournalPairing(path)
 			if err != nil {
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:   "journal_unreadable",
-					Detail: fmt.Sprintf("%s: %v", base, err),
-				})
+				addFinding("journal_unreadable", 0, 0, "%s: %v", base, err)
 				continue
 			}
 			journals[id.JournalID] = id
@@ -447,20 +449,14 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 		}
 	}
 	// A clean close leaves no orphan journal: database open removes them. A
-	// journal whose primary is absent therefore names a table the copy
-	// lost.
+	// journal whose primary is absent therefore names a table the copy lost.
 	for _, journal := range journals {
 		if _, ok := primaries[journal.StoreID]; ok {
 			continue
 		}
 		name, _ := tablename.DecodeJournal(filepath.Base(journal.Path))
-		report.Findings = append(report.Findings, txnVerifyFinding{
-			Kind: "missing_table",
-			Detail: fmt.Sprintf(
-				"journal %s names table %q (store %x) but its primary is absent",
-				filepath.Base(journal.Path), name, journal.StoreID,
-			),
-		})
+		addFinding("missing_table", 0, 0, "journal %s names table %q (store %x) but its primary is absent",
+			filepath.Base(journal.Path), name, journal.StoreID)
 	}
 
 	markerPath := filepath.Join(dir, txnMarkerFilename)
@@ -470,25 +466,14 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			return report, statErr
 		}
 		report.TxnLog = "absent"
-		if len(conditionals) > 0 {
-			for _, cond := range conditionals {
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:    "in_doubt",
-					Logical: cond.TxnID,
-					Detail: fmt.Sprintf(
-						"journal %x holds conditional txn=%d but decision log is absent",
-						cond.JournalID, cond.TxnID,
-					),
-				})
-			}
+		for _, cond := range conditionals {
+			addFinding("in_doubt", cond.TxnID, 0, "journal %x holds conditional txn=%d but decision log is absent",
+				cond.JournalID, cond.TxnID)
 		}
 		return report, nil
 	}
 	if !markerInfo.Mode().IsRegular() {
-		report.Findings = append(report.Findings, txnVerifyFinding{
-			Kind:   "txn_log_corrupt",
-			Detail: "txn.vtm is not a regular file",
-		})
+		addFinding("txn_log_corrupt", 0, 0, "txn.vtm is not a regular file")
 		report.TxnLog = "unusable"
 		return report, nil
 	}
@@ -497,13 +482,7 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 	if openErr != nil {
 		if len(conditionals) > 0 {
 			report.TxnLog = "unusable"
-			report.Findings = append(report.Findings, txnVerifyFinding{
-				Kind: "in_doubt",
-				Detail: fmt.Sprintf(
-					"decision log unusable (%v) while journals hold conditional records",
-					openErr,
-				),
-			})
+			addFinding("in_doubt", 0, 0, "decision log unusable (%v) while journals hold conditional records", openErr)
 			return report, nil
 		}
 		if errors.Is(openErr, storeio.ErrTxnMarkerNoValidHeader) {
@@ -512,27 +491,18 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			return report, nil
 		}
 		report.TxnLog = "unusable"
-		report.Findings = append(report.Findings, txnVerifyFinding{
-			Kind:   "txn_log_corrupt",
-			Detail: openErr.Error(),
-		})
+		addFinding("txn_log_corrupt", 0, 0, "%s", openErr.Error())
 		return report, nil
 	}
 	defer marker.Close()
 	report.TxnLog = "present"
 
 	if offset, torn := txnMarkerTornTail(markerPath, marker); torn {
-		report.Findings = append(report.Findings, txnVerifyFinding{
-			Kind:   "torn_decision",
-			Offset: offset,
-			Detail: "decision log record region ends in a torn append",
-		})
+		addFinding("torn_decision", 0, offset, "decision log record region ends in a torn append")
 	}
 
-	markerID := decisions.MarkerID()
-	epoch := decisions.Epoch()
-	decisions.RangeDecisions(func(
-		txnID uint64, targets []storeio.TxnTableRef) bool {
+	markerID, epoch := decisions.MarkerID(), decisions.Epoch()
+	decisions.RangeDecisions(func(txnID uint64, targets []storeio.TxnTableRef) bool {
 		report.Decisions++
 		for _, p := range targets {
 			if decisions.Retired(p.StoreID) {
@@ -542,41 +512,13 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			journal, hasJournal := journals[p.JournalID]
 			switch {
 			case !hasPrimary:
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:    "missing_participant",
-					Logical: txnID,
-					Detail: fmt.Sprintf(
-						"decision txn=%d names missing store %x",
-						txnID, p.StoreID,
-					),
-				})
+				addFinding("missing_participant", txnID, 0, "decision txn=%d names missing store %x", txnID, p.StoreID)
 			case primary.JournalID != p.JournalID:
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:    "missing_participant",
-					Logical: txnID,
-					Detail: fmt.Sprintf(
-						"decision txn=%d store %x journal identity mismatch",
-						txnID, p.StoreID,
-					),
-				})
+				addFinding("missing_participant", txnID, 0, "decision txn=%d store %x journal identity mismatch", txnID, p.StoreID)
 			case !hasJournal:
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:    "missing_participant",
-					Logical: txnID,
-					Detail: fmt.Sprintf(
-						"decision txn=%d names missing journal %x for store %x",
-						txnID, p.JournalID, p.StoreID,
-					),
-				})
+				addFinding("missing_participant", txnID, 0, "decision txn=%d names missing journal %x for store %x", txnID, p.JournalID, p.StoreID)
 			case journal.StoreID != p.StoreID:
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:    "missing_participant",
-					Logical: txnID,
-					Detail: fmt.Sprintf(
-						"decision txn=%d journal %x store identity mismatch",
-						txnID, p.JournalID,
-					),
-				})
+				addFinding("missing_participant", txnID, 0, "decision txn=%d journal %x store identity mismatch", txnID, p.JournalID)
 			}
 		}
 		return true
@@ -584,28 +526,14 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 
 	for _, cond := range conditionals {
 		if cond.MarkerID != markerID || cond.MarkerEpoch != epoch {
-			report.Findings = append(report.Findings, txnVerifyFinding{
-				Kind:    "epoch_mismatch",
-				Logical: cond.TxnID,
-				Detail: fmt.Sprintf(
-					"journal %x conditional txn=%d marker/epoch (%x,%d) != log (%x,%d)",
-					cond.JournalID, cond.TxnID,
-					cond.MarkerID, cond.MarkerEpoch,
-					markerID, epoch,
-				),
-			})
+			addFinding("epoch_mismatch", cond.TxnID, 0, "journal %x conditional txn=%d marker/epoch (%x,%d) != log (%x,%d)",
+				cond.JournalID, cond.TxnID, cond.MarkerID, cond.MarkerEpoch, markerID, epoch)
 			continue
 		}
 		targets, ok := decisions.Lookup(markerID, epoch, cond.TxnID)
 		if !ok {
-			report.Findings = append(report.Findings, txnVerifyFinding{
-				Kind:    "in_doubt",
-				Logical: cond.TxnID,
-				Detail: fmt.Sprintf(
-					"journal %x holds same-epoch conditional txn=%d with no decision",
-					cond.JournalID, cond.TxnID,
-				),
-			})
+			addFinding("in_doubt", cond.TxnID, 0, "journal %x holds same-epoch conditional txn=%d with no decision",
+				cond.JournalID, cond.TxnID)
 			continue
 		}
 		bound := false
@@ -616,14 +544,8 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			}
 		}
 		if !bound {
-			report.Findings = append(report.Findings, txnVerifyFinding{
-				Kind:    "in_doubt",
-				Logical: cond.TxnID,
-				Detail: fmt.Sprintf(
-					"journal %x holds conditional txn=%d not named by the decision",
-					cond.JournalID, cond.TxnID,
-				),
-			})
+			addFinding("in_doubt", cond.TxnID, 0, "journal %x holds conditional txn=%d not named by the decision",
+				cond.JournalID, cond.TxnID)
 		}
 	}
 	return report, nil

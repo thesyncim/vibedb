@@ -162,151 +162,45 @@ func parseRF3ManifestSplitChildRegistry(node vibejson.Node) (rf3ManifestSplitChi
 	if !ok {
 		return rf3ManifestSplitChildRegistry{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestSplitChildRegistry
-	value, err := nextRF3Field(&fields, `"root"`)
-	if err != nil {
-		return result, err
+	o := newRF3Obj(&fields)
+	r := rf3ManifestSplitChildRegistry{
+		Root:                 o.absPath(`"root"`, false),
+		MaxOperations:        int(o.u64(`"max_operations"`, 1, maxRF3SplitChildOperations)),
+		StageCheckpointBytes: o.u64(`"stage_checkpoint_bytes"`, rangesplit.MaxChildArtifactChunkBytes, maxRF3StageCheckpointBytes),
+		Table:                o.str(`"table"`, maxRF3ManifestStringBytes),
 	}
-	if result.Root, err = rf3ManifestCanonicalAbsolutePath(value); err != nil ||
-		result.Root == string(filepath.Separator) {
+	if v := o.next(`"create_table"`); o.err == nil {
+		r.CreateTable, o.err = rf3ManifestSQLText(v, maxRF3SplitChildDDLBytes)
+	}
+	if v, ok := o.take(`"schema_statements"`); ok {
+		r.SchemaStatements, o.err = parseRF3ChildSchemaStatements(v, len(r.CreateTable))
+	}
+	if v, ok := o.take(`"global_indexes"`); ok {
+		r.GlobalIndexes, o.err = parseRF3ChildGlobalIndexes(v)
+	}
+	if v := o.next(`"wal"`); o.err == nil {
+		r.WAL, o.err = parseRF3ManifestSplitChildWAL(v)
+	}
+	if v := o.next(`"apply"`); o.err == nil {
+		r.Apply, o.err = parseRF3ManifestSplitChildApply(v)
+	}
+	r.StaticBootstrapPath = o.absPath(`"static_bootstrap_path"`, false)
+	r.ReplicaSetVersion = o.posU64(`"replica_set_version"`)
+	if v := o.next(`"members"`); o.err == nil {
+		r.Members, r.MemberCount, o.err = parseRF3ManifestMembers(v, true)
+	}
+	if err := o.end(); err != nil || r.StaticBootstrapPath != filepath.Join(r.Root, "static-bootstrap.pb") {
 		return rf3ManifestSplitChildRegistry{}, errInvalidRF3Manifest
 	}
-	value, err = nextRF3Field(&fields, `"max_operations"`)
-	if err != nil {
-		return result, err
-	}
-	if result.MaxOperations, err = rf3ManifestPositiveInt(value); err != nil ||
-		result.MaxOperations > maxRF3SplitChildOperations {
-		return rf3ManifestSplitChildRegistry{}, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"stage_checkpoint_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	if result.StageCheckpointBytes, err = rf3ManifestPositiveUint64(value); err != nil ||
-		result.StageCheckpointBytes < rangesplit.MaxChildArtifactChunkBytes ||
-		result.StageCheckpointBytes > maxRF3StageCheckpointBytes {
-		return rf3ManifestSplitChildRegistry{}, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"table"`)
-	if err != nil {
-		return result, err
-	}
-	if result.Table, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"create_table"`)
-	if err != nil {
-		return result, err
-	}
-	if result.CreateTable, err = rf3ManifestSQLText(value, maxRF3SplitChildDDLBytes); err != nil {
-		return result, err
-	}
-	name, value, present := fields.Next()
-	if present && bytes.Equal(name.Raw().Bytes(), []byte(`"schema_statements"`)) {
-		if result.SchemaStatements, err = parseRF3ChildSchemaStatements(value, len(result.CreateTable)); err != nil {
-			return result, err
-		}
-		name, value, present = fields.Next()
-	}
-	if present && bytes.Equal(name.Raw().Bytes(), []byte(`"global_indexes"`)) {
-		if result.GlobalIndexes, err = parseRF3ChildGlobalIndexes(value); err != nil {
-			return result, err
-		}
-		name, value, present = fields.Next()
-	}
-	if !present || !bytes.Equal(name.Raw().Bytes(), []byte(`"wal"`)) {
-		return result, errInvalidRF3Manifest
-	}
-	if result.WAL, err = parseRF3ManifestSplitChildWAL(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"apply"`)
-	if err != nil {
-		return result, err
-	}
-	if result.Apply, err = parseRF3ManifestSplitChildApply(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"static_bootstrap_path"`)
-	if err != nil {
-		return result, err
-	}
-	if result.StaticBootstrapPath, err = rf3ManifestCanonicalAbsolutePath(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"replica_set_version"`)
-	if err != nil {
-		return result, err
-	}
-	if result.ReplicaSetVersion, err = rf3ManifestPositiveUint64(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"members"`)
-	if err != nil {
-		return result, err
-	}
-	var count uint8
-	if result.Members, count, err = parseRF3ManifestMembers(value, true); err != nil {
-		return rf3ManifestSplitChildRegistry{}, errInvalidRF3Manifest
-	}
-	result.MemberCount = count
-	if _, _, extra := fields.Next(); extra ||
-		result.StaticBootstrapPath != filepath.Join(result.Root, "static-bootstrap.pb") {
-		return rf3ManifestSplitChildRegistry{}, errInvalidRF3Manifest
-	}
-	return result, nil
+	return r, nil
 }
 
 func parseRF3ManifestSplitChildWAL(node vibejson.Node) (rf3ManifestSplitChildWAL, error) {
-	fields, ok := node.ObjectIter()
-	if !ok {
-		return rf3ManifestSplitChildWAL{}, errInvalidRF3Manifest
-	}
-	var result rf3ManifestSplitChildWAL
-	value, err := nextRF3Field(&fields, `"key_id"`)
+	w, _, err := parseRF3WALFields(node, false)
 	if err != nil {
-		return result, err
+		return rf3ManifestSplitChildWAL{}, err
 	}
-	if result.KeyID, err = rf3ManifestString(value, raftstore.MaxKeyIDBytes); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"key_material_path"`)
-	if err != nil {
-		return result, err
-	}
-	if result.KeyMaterialPath, err = rf3ManifestCanonicalAbsolutePath(value); err != nil {
-		return result, err
-	}
-	values := []struct {
-		name string
-		set  func(v vibejson.Node) error
-	}{
-		{`"max_file_bytes"`, func(v vibejson.Node) error {
-			result.Options.MaxFileBytes, err = rf3ManifestPositiveInt64(v)
-			return err
-		}},
-		{`"max_record_bytes"`, func(v vibejson.Node) error {
-			result.Options.MaxRecordBytes, err = rf3ManifestPositiveInt(v)
-			return err
-		}},
-		{`"max_records"`, func(v vibejson.Node) error { result.Options.MaxRecords, err = rf3ManifestPositiveUint64(v); return err }},
-		{`"max_entries"`, func(v vibejson.Node) error { result.Options.MaxEntries, err = rf3ManifestPositiveUint64(v); return err }},
-		{`"max_live_bytes"`, func(v vibejson.Node) error {
-			result.Options.MaxLiveBytes, err = rf3ManifestPositiveInt64(v)
-			return err
-		}},
-	}
-	for _, field := range values {
-		value, err = nextRF3Field(&fields, field.name)
-		if err != nil || field.set(value) != nil {
-			return rf3ManifestSplitChildWAL{}, errInvalidRF3Manifest
-		}
-	}
-	if _, _, extra := fields.Next(); extra {
-		return rf3ManifestSplitChildWAL{}, errInvalidRF3Manifest
-	}
-	return result, nil
+	return rf3ManifestSplitChildWAL{KeyID: w.KeyID, KeyMaterialPath: w.KeyMaterialPath, Options: w.Options}, nil
 }
 
 func parseRF3ManifestSplitChildApply(node vibejson.Node) (rf3ManifestSplitChildApply, error) {
@@ -314,127 +208,44 @@ func parseRF3ManifestSplitChildApply(node vibejson.Node) (rf3ManifestSplitChildA
 	if !ok {
 		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestSplitChildApply
-	value, err := nextRF3Field(&fields, `"max_sessions"`)
-	if err != nil {
-		return result, err
+	o := newRF3Obj(&fields)
+	r := rf3ManifestSplitChildApply{
+		MaxSessions: o.posU64(`"max_sessions"`),
+		RetryWindow: uint16(o.u64(`"retry_window"`, 1, math.MaxUint16)),
+		TxnLimits: durable.TxnLimits{
+			MaxTables:    o.posInt(`"max_collections"`),
+			MaxDocuments: o.posInt(`"max_documents"`),
+			MaxBytes:     o.posI64(`"max_bytes"`),
+		},
+		RequestLedgerCapacityBytes:       o.u64(`"request_ledger_capacity_bytes"`, 0, math.MaxUint64),
+		RequestLedgerCleanupReserveBytes: o.u64(`"request_ledger_cleanup_reserve_bytes"`, 0, math.MaxUint64),
 	}
-	if result.MaxSessions, err = rf3ManifestPositiveUint64(value); err != nil {
-		return result, err
+	rangeStart := o.optStr(`"request_ledger_range_start"`, sha256.Size*2)
+	rangeEnd := o.optStr(`"request_ledger_range_end"`, sha256.Size*2)
+	rangeIdentity := o.optStr(`"request_ledger_range_identity"`, sha256.Size*2)
+	format := o.u64(`"format"`, uint64(sqldriver.ReplicatedPlacementProfileFormat), uint64(sqldriver.ReplicatedPlacementProfileFormat))
+	if v := o.next(`"shard_keys"`); o.err == nil {
+		r.ShardKeys, o.err = parseRF3ShardKeys(v)
 	}
-	value, err = nextRF3Field(&fields, `"retry_window"`)
-	if err != nil {
-		return result, err
+	tuple := o.u64(`"tuple_version"`, uint64(distribution.CurrentTupleVersion), uint64(distribution.CurrentTupleVersion))
+	mapper := o.u64(`"mapper_version"`, uint64(distribution.NativeMapperVersion), uint64(distribution.NativeMapperVersion))
+	if err := o.end(); err != nil {
+		return rf3ManifestSplitChildApply{}, err
 	}
-	retry, err := rf3ManifestPositiveUint64(value)
-	if err != nil || retry > math.MaxUint16 {
+	ledgerEnabled := r.RequestLedgerCapacityBytes != 0 || r.RequestLedgerCleanupReserveBytes != 0 ||
+		rangeStart != "" || rangeEnd != "" || rangeIdentity != ""
+	if ledgerEnabled && (r.RequestLedgerCapacityBytes == 0 || r.RequestLedgerCapacityBytes > math.MaxInt64 ||
+		r.RequestLedgerCleanupReserveBytes == 0 || r.RequestLedgerCleanupReserveBytes >= r.RequestLedgerCapacityBytes ||
+		!decodeRF3FixedHex(rangeStart, r.RequestLedgerRangeStart[:], true) ||
+		!decodeRF3FixedHex(rangeEnd, r.RequestLedgerRangeEnd[:], true) ||
+		!decodeRF3FixedHex(rangeIdentity, r.RequestLedgerRangeIdentity[:], false) ||
+		(r.RequestLedgerRangeEnd != ([sha256.Size]byte{}) && bytes.Compare(r.RequestLedgerRangeStart[:], r.RequestLedgerRangeEnd[:]) >= 0)) {
 		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
 	}
-	result.RetryWindow = uint16(retry)
-	value, err = nextRF3Field(&fields, `"max_collections"`)
-	if err != nil {
-		return result, err
-	}
-	if result.TxnLimits.MaxTables, err = rf3ManifestPositiveInt(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"max_documents"`)
-	if err != nil {
-		return result, err
-	}
-	if result.TxnLimits.MaxDocuments, err = rf3ManifestPositiveInt(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"max_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	if result.TxnLimits.MaxBytes, err = rf3ManifestPositiveInt64(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"request_ledger_capacity_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	if result.RequestLedgerCapacityBytes, ok = value.Uint64(); !ok {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"request_ledger_cleanup_reserve_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	if result.RequestLedgerCleanupReserveBytes, ok = value.Uint64(); !ok {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	var ledgerRangeStart, ledgerRangeEnd, ledgerRangeIdentity string
-	for _, field := range [...]struct {
-		name string
-		dst  *string
-	}{
-		{`"request_ledger_range_start"`, &ledgerRangeStart},
-		{`"request_ledger_range_end"`, &ledgerRangeEnd},
-		{`"request_ledger_range_identity"`, &ledgerRangeIdentity},
-	} {
-		value, err = nextRF3Field(&fields, field.name)
-		if err != nil {
-			return result, err
-		}
-		if *field.dst, err = rf3ManifestOptionalString(value, sha256.Size*2); err != nil {
-			return result, err
-		}
-	}
-	ledgerEnabled := result.RequestLedgerCapacityBytes != 0 ||
-		result.RequestLedgerCleanupReserveBytes != 0 || ledgerRangeStart != "" ||
-		ledgerRangeEnd != "" || ledgerRangeIdentity != ""
-	if ledgerEnabled && (result.RequestLedgerCapacityBytes == 0 ||
-		result.RequestLedgerCapacityBytes > math.MaxInt64 ||
-		result.RequestLedgerCleanupReserveBytes == 0 ||
-		result.RequestLedgerCleanupReserveBytes >= result.RequestLedgerCapacityBytes ||
-		!decodeRF3FixedHex(ledgerRangeStart, result.RequestLedgerRangeStart[:], true) ||
-		!decodeRF3FixedHex(ledgerRangeEnd, result.RequestLedgerRangeEnd[:], true) ||
-		!decodeRF3FixedHex(ledgerRangeIdentity, result.RequestLedgerRangeIdentity[:], false) ||
-		(result.RequestLedgerRangeEnd != ([sha256.Size]byte{}) &&
-			bytes.Compare(result.RequestLedgerRangeStart[:], result.RequestLedgerRangeEnd[:]) >= 0)) {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"format"`)
-	if err != nil {
-		return result, err
-	}
-	format, ok := value.Uint64()
-	if !ok || format > math.MaxUint16 || format != uint64(sqldriver.ReplicatedPlacementProfileFormat) {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	result.Format = uint16(format)
-	value, err = nextRF3Field(&fields, `"shard_keys"`)
-	if err != nil {
-		return result, err
-	}
-	if result.ShardKeys, err = parseRF3ShardKeys(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"tuple_version"`)
-	if err != nil {
-		return result, err
-	}
-	tuple, err := rf3ManifestPositiveUint64(value)
-	if err != nil || tuple != uint64(distribution.CurrentTupleVersion) {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	result.TupleVersion = distribution.TupleVersion(tuple)
-	value, err = nextRF3Field(&fields, `"mapper_version"`)
-	if err != nil {
-		return result, err
-	}
-	mapper, err := rf3ManifestPositiveUint64(value)
-	if err != nil || mapper != uint64(distribution.NativeMapperVersion) {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	result.MapperVersion = distribution.MapperVersion(mapper)
-	if _, _, extra := fields.Next(); extra {
-		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
-	}
-	return result, nil
+	r.Format = uint16(format)
+	r.TupleVersion = distribution.TupleVersion(tuple)
+	r.MapperVersion = distribution.MapperVersion(mapper)
+	return r, nil
 }
 
 func parseRF3ShardKeys(node vibejson.Node) ([]string, error) {
@@ -456,14 +267,6 @@ func parseRF3ShardKeys(node vibejson.Node) ([]string, error) {
 		keys = append(keys, key)
 	}
 	return keys, nil
-}
-
-func rf3ManifestCanonicalAbsolutePath(node vibejson.Node) (string, error) {
-	value, err := rf3ManifestString(node, maxRF3ManifestStringBytes)
-	if err != nil || !filepath.IsAbs(value) || filepath.Clean(value) != value {
-		return "", errInvalidRF3Manifest
-	}
-	return value, nil
 }
 
 func validateRF3SplitChildRegistryRoster(

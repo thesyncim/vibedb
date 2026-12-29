@@ -217,6 +217,34 @@ func (preparer *rf3GroupChildPreparer) PrepareChild(
 	return selected.PrepareChild(ctx, preparation)
 }
 
+func (preparer *rf3GroupChildPreparer) findSlot(operation [32]byte, group, child int, certificate, request [32]byte) (int, bool, error) {
+	empty, existing := -1, -1
+	for index := 0; index < preparer.manifest.SplitControl.operationLimit(); index++ {
+		slot := preparer.slots[index]
+		if slot.operation == operation {
+			if slot.group != group || (slot.certificates[child] != ([32]byte{}) &&
+				(slot.certificates[child] != certificate || slot.requests[child] != request)) {
+				return 0, false, splitcontroller.ErrChildPreparation
+			}
+			existing = index
+			break
+		}
+		if empty < 0 && slot.operation == ([32]byte{}) {
+			empty = index
+		}
+	}
+	if existing >= 0 {
+		return existing, true, nil
+	}
+	if empty < 0 {
+		return 0, false, errRF3SplitChildRegistryBound
+	}
+	if err := preparer.checkPriorPreparation(operation, group); err != nil {
+		return 0, false, err
+	}
+	return empty, false, nil
+}
+
 func (preparer *rf3GroupChildPreparer) preflightDynamicAdmission(operation [32]byte, child int, certificate, request [32]byte) error {
 	if preparer.store == nil || preparer.store.failed || preparer.store.root == nil {
 		return errRF3Serving
@@ -225,32 +253,13 @@ func (preparer *rf3GroupChildPreparer) preflightDynamicAdmission(operation [32]b
 		certificate == ([32]byte{}) || request == ([32]byte{}) || preparer.dynamic == nil {
 		return splitcontroller.ErrChildPreparation
 	}
-	empty := -1
-	for index := 0; index < preparer.manifest.SplitControl.operationLimit(); index++ {
-		slot := preparer.slots[index]
-		if slot.operation == operation {
-			if slot.group != rf3DynamicTemplateSlot || slot.certificates[child] != ([32]byte{}) &&
-				(slot.certificates[child] != certificate || slot.requests[child] != request) {
-				return splitcontroller.ErrChildPreparation
-			}
-			empty = index
-			break
-		}
-		if empty < 0 && slot.operation == ([32]byte{}) {
-			empty = index
-		}
-	}
-	if empty < 0 {
-		return errRF3SplitChildRegistryBound
-	}
-	if preparer.slots[empty].operation == ([32]byte{}) {
-		if err := preparer.checkPriorPreparation(operation, rf3DynamicTemplateSlot); err != nil {
-			return err
-		}
+	slot, _, err := preparer.findSlot(operation, rf3DynamicTemplateSlot, child, certificate, request)
+	if err != nil {
+		return err
 	}
 	next := preparer.slots
-	next[empty].operation, next[empty].group = operation, rf3DynamicTemplateSlot
-	next[empty].certificates[child], next[empty].requests[child] = certificate, request
+	next[slot].operation, next[slot].group = operation, rf3DynamicTemplateSlot
+	next[slot].certificates[child], next[slot].requests[child] = certificate, request
 	return preparer.inventory.checkCapacity(next)
 }
 
@@ -300,39 +309,13 @@ func (preparer *rf3GroupChildPreparer) reserve(operation [32]byte, group, child 
 	if terminal {
 		return 0, splitcontroller.ErrRuntimeTerminal
 	}
-	empty := -1
-	existing := -1
-	for index := 0; index < preparer.manifest.SplitControl.operationLimit(); index++ {
-		slot := preparer.slots[index]
-		if slot.operation == operation {
-			if slot.group != group {
-				return 0, splitcontroller.ErrChildPreparation
-			}
-			existing = index
-			break
-		}
-		if empty < 0 && slot.operation == ([32]byte{}) {
-			empty = index
-		}
-	}
-	if existing >= 0 {
-		empty = existing
-	}
-	if empty < 0 {
-		return 0, errRF3SplitChildRegistryBound
-	}
-	if existing < 0 {
-		if err := preparer.checkPriorPreparation(operation, group); err != nil {
-			return 0, err
-		}
+	empty, existing, err := preparer.findSlot(operation, group, child, certificate, request)
+	if err != nil {
+		return 0, err
 	}
 	next := preparer.slots
-	if existing < 0 {
+	if !existing {
 		next[empty] = rf3GroupChildPrepareSlot{operation: operation, group: group}
-	}
-	old := next[empty]
-	if old.certificates[child] != ([32]byte{}) && (old.certificates[child] != certificate || old.requests[child] != request) {
-		return 0, splitcontroller.ErrChildPreparation
 	}
 	next[empty].certificates[child], next[empty].requests[child] = certificate, request
 	if err := preparer.inventory.checkCapacity(next); err != nil {

@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"time"
 
@@ -46,13 +46,7 @@ func rf3NativePeerNodes(policy *serviceauthz.Policy) []rafttransport.NodeID {
 }
 
 func (left *rf3ManifestReadAuthority) equal(right *rf3ManifestReadAuthority) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return left.Enabled == right.Enabled && left.FeatureVersion == right.FeatureVersion &&
-		left.PolicyVersion == right.PolicyVersion && left.MaxGrantMillis == right.MaxGrantMillis &&
-		left.ClockRatePPM == right.ClockRatePPM && left.RoundingMarginMillis == right.RoundingMarginMillis &&
-		equalRF3List(left.Voters, right.Voters) && equalRF3List(left.Capabilities, right.Capabilities)
+	return reflect.DeepEqual(left, right)
 }
 
 // rf3ReadAuthorityPolicy returns the core protocol policy only after the
@@ -169,29 +163,12 @@ func readRF3ReadAuthorityState(path string) (rf3ReadAuthorityState, error) {
 	if !linkInfo.Mode().IsRegular() {
 		return rf3ReadAuthorityState{}, errRF3ReadAuthorityState
 	}
-	file, err := os.Open(path)
+	raw, err := readRF3BoundedFile(path, rf3ReadAuthorityMarkerBytes)
 	if err != nil {
-		return rf3ReadAuthorityState{}, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > rf3ReadAuthorityMarkerBytes {
 		return rf3ReadAuthorityState{}, errors.Join(errRF3ReadAuthorityState, err)
 	}
-	raw := make([]byte, int(info.Size()))
-	if _, err := io.ReadFull(file, raw); err != nil {
-		return rf3ReadAuthorityState{}, errors.Join(errRF3ReadAuthorityState, err)
-	}
-	var trailing [1]byte
-	if count, readErr := file.Read(trailing[:]); count != 0 || !errors.Is(readErr, io.EOF) {
-		return rf3ReadAuthorityState{}, errRF3ReadAuthorityState
-	}
-	var state rf3ReadAuthorityState
-	if err := vibejson.Unmarshal(raw, &state); err != nil {
-		return rf3ReadAuthorityState{}, errors.Join(errRF3ReadAuthorityState, err)
-	}
-	canonical, err := vibejson.Marshal(&state)
-	if err != nil || !bytes.Equal(raw, canonical) || !state.Enabled ||
+	state, err := decodeCanonicalRF3[rf3ReadAuthorityState](raw)
+	if err != nil || !state.Enabled ||
 		state.FeatureVersion != rf3ReadAuthorityFeatureVersion || state.PolicyVersion == 0 ||
 		len(state.PolicyDigest) != hex.EncodedLen(32) || len(state.Voters) == 0 {
 		return rf3ReadAuthorityState{}, errRF3ReadAuthorityState
@@ -209,42 +186,19 @@ func readRF3ReadAuthorityState(path string) (rf3ReadAuthorityState, error) {
 
 func writeRF3ReadAuthorityState(path string, state rf3ReadAuthorityState) error {
 	raw, err := vibejson.Marshal(&state)
-	if err != nil {
+	if err != nil || len(raw) > rf3ReadAuthorityMarkerBytes {
 		return errors.Join(errRF3ReadAuthorityState, err)
 	}
-	if len(raw) > rf3ReadAuthorityMarkerBytes {
-		return errRF3ReadAuthorityState
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = file.Close()
+	if err := writePrepareRF3File(path, raw, 0o600); err != nil {
+		if !errors.Is(err, os.ErrExist) {
 			_ = os.Remove(path)
 		}
-	}()
-	if _, err := file.Write(raw); err != nil {
 		return err
 	}
-	if err := file.Sync(); err != nil {
+	if err := syncPrepareRF3Directory(filepath.Dir(path)); err != nil {
+		_ = os.Remove(path)
 		return err
 	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	syncErr := directory.Sync()
-	closeErr := directory.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
-		return err
-	}
-	ok = true
 	return nil
 }
 

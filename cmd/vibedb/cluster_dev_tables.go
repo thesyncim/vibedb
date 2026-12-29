@@ -117,17 +117,12 @@ func (inventory *devTableInventory) hasDeclaration(declared devTableProvision) (
 
 func readDevTableInventory(inventoryPath string) (devTableInventory, error) {
 	var inventory devTableInventory
-	raw, err := readDevFile(inventoryPath, 4<<20)
-	if err == nil {
-		err = vibejson.Unmarshal(raw, &inventory)
-		if err == nil {
-			canonical, canonicalErr := vibejson.Marshal(&inventory)
-			if canonicalErr != nil || !bytes.Equal(canonical, raw) {
-				err = errors.Join(errDevCluster, canonicalErr)
-			}
+	if raw, err := readDevFile(inventoryPath, 4<<20); err == nil {
+		inventory, err = decodeCanonicalDev[devTableInventory](raw)
+		if err != nil {
+			return devTableInventory{}, err
 		}
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return devTableInventory{}, err
 	}
 	return inventory, nil

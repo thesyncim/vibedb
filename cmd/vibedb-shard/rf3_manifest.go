@@ -5,12 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -95,22 +95,8 @@ type rf3ManifestGroup struct {
 // binary cannot silently ignore an enabled authority policy. The restart
 // marker is derived from the member root and is checked before Raft starts;
 // deployment must keep older binaries from restoring pre-enrollment files.
-type rf3ManifestReadAuthority struct {
-	Enabled              bool                         `json:"enabled"`
-	FeatureVersion       uint32                       `json:"feature_version"`
-	PolicyVersion        uint32                       `json:"policy_version"`
-	MaxGrantMillis       uint64                       `json:"max_grant_millis"`
-	ClockRatePPM         uint32                       `json:"clock_rate_ppm"`
-	RoundingMarginMillis uint64                       `json:"rounding_margin_millis"`
-	Voters               []uint64                     `json:"voters"`
-	Capabilities         []rf3ManifestVoterCapability `json:"capabilities"`
-}
-
-type rf3ManifestVoterCapability struct {
-	MemberID      uint64 `json:"member_id"`
-	PolicyVersion uint32 `json:"policy_version"`
-	Enabled       bool   `json:"enabled"`
-}
+type rf3ManifestReadAuthority rf3spec.ReadAuthority
+type rf3ManifestVoterCapability = rf3spec.VoterCapability
 
 func (manifest rf3Manifest) groupBundles() []rf3ManifestGroup {
 	// A node log makes the grouped grammar unambiguous, including the valid
@@ -204,19 +190,8 @@ type rf3ManifestReplicaControl struct {
 // node-wide transfer budget. It intentionally lives below replica_control so
 // a grouped RF3 manifest has exactly one copy for the physical node rather
 // than one allocation per group.
-type rf3ManifestMigrationBudget struct {
-	MaxActive      int                  `json:"max_active"`
-	CPU            rf3ManifestRateLimit `json:"cpu"`
-	DiskRead       rf3ManifestRateLimit `json:"disk_read"`
-	DiskWrite      rf3ManifestRateLimit `json:"disk_write"`
-	NetworkSend    rf3ManifestRateLimit `json:"network_send"`
-	NetworkReceive rf3ManifestRateLimit `json:"network_receive"`
-}
-
-type rf3ManifestRateLimit struct {
-	BytesPerSecond uint64 `json:"bytes_per_second"`
-	BurstBytes     uint64 `json:"burst_bytes"`
-}
+type rf3ManifestMigrationBudget rf3spec.MigrationBudget
+type rf3ManifestRateLimit = rf3spec.RateLimit
 
 func defaultRF3ManifestMigrationBudget() rf3ManifestMigrationBudget {
 	return rf3ManifestMigrationBudgetFromConfig(migrationbudget.DefaultConfig())
@@ -257,12 +232,7 @@ type rf3ManifestSQL struct {
 	ApplyIdentityPath string
 }
 
-type rf3ManifestListeners struct {
-	Peer     string `json:"peer"`
-	Native   string `json:"native"`
-	Snapshot string `json:"snapshot"`
-	Control  string `json:"control"`
-}
+type rf3ManifestListeners = rf3spec.Listeners
 
 type rf3ManifestTLS struct {
 	Certificate string               `json:"certificate"`
@@ -308,25 +278,9 @@ func loadRF3Manifest(path string) (rf3Manifest, error) {
 }
 
 func readRF3ManifestFile(path string) ([]byte, error) {
-	if path == "" {
-		return nil, errInvalidRF3Manifest
-	}
-	file, err := os.Open(path)
+	data, err := readRF3BoundedFile(path, maxRF3ManifestBytes)
 	if err != nil {
 		return nil, errors.Join(errInvalidRF3Manifest, err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || info.Size() <= 0 || info.Size() > maxRF3ManifestBytes {
-		return nil, errors.Join(errInvalidRF3Manifest, err)
-	}
-	data := make([]byte, int(info.Size()))
-	if _, err := io.ReadFull(file, data); err != nil {
-		return nil, errors.Join(errInvalidRF3Manifest, err)
-	}
-	var trailing [1]byte
-	if count, readErr := file.Read(trailing[:]); count != 0 || !errors.Is(readErr, io.EOF) {
-		return nil, errInvalidRF3Manifest
 	}
 	return data, nil
 }
@@ -363,21 +317,20 @@ func takeRF3Field(fields *vibejson.ObjectIter, canonical string) (vibejson.Node,
 }
 
 func (manifest *rf3Manifest) parseFields(fields *vibejson.ObjectIter) error {
-	var err error
-	if node, ok := takeRF3Field(fields, `"node_log"`); ok {
-		if manifest.NodeLog, err = parseRF3NodeLogManifest(node); err != nil {
-			return err
+	o := newRF3Obj(fields)
+	if node, ok := o.take(`"node_log"`); ok {
+		if manifest.NodeLog, o.err = parseRF3NodeLogManifest(node); o.err != nil {
+			return o.err
 		}
-		if node, ok := takeRF3Field(fields, `"node_incarnation"`); ok {
-			if manifest.NodeIncarnation, err = rf3ManifestPositiveUint64(node); err != nil {
+		if node, ok := o.take(`"node_incarnation"`); ok {
+			if manifest.NodeIncarnation, o.err = rf3ManifestPositiveUint64(node); o.err != nil {
 				return errInvalidRF3Manifest
 			}
 		}
 	}
-
 	// A single-group manifest puts storage before the shared service
 	// settings. Grouped manifests put it inside each group at the end.
-	wal, single := takeRF3Field(fields, `"wal"`)
+	wal, single := o.take(`"wal"`)
 	if single {
 		var group rf3ManifestGroup
 		if err := group.parseStorage(fields, wal); err != nil {
@@ -385,64 +338,41 @@ func (manifest *rf3Manifest) parseFields(fields *vibejson.ObjectIter) error {
 		}
 		manifest.WAL, manifest.SQL, manifest.Route = group.WAL, group.SQL, group.Route
 	}
-	node, err := nextRF3Field(fields, `"listeners"`)
-	if err != nil {
-		return err
+	if v := o.next(`"listeners"`); o.err == nil {
+		manifest.Listeners, o.err = parseRF3ManifestListeners(v)
 	}
-	if manifest.Listeners, err = parseRF3ManifestListeners(node); err != nil {
-		return err
+	if v := o.next(`"tls"`); o.err == nil {
+		manifest.TLS, o.err = parseRF3ManifestTLS(v)
 	}
-	node, err = nextRF3Field(fields, `"tls"`)
-	if err != nil {
-		return err
-	}
-	if manifest.TLS, err = parseRF3ManifestTLS(node); err != nil {
-		return err
-	}
-	node, err = nextRF3Field(fields, `"authorization_policy"`)
-	if err != nil {
-		return err
-	}
-	if manifest.AuthorizationPolicy, err = rf3ManifestString(node, maxRF3ManifestStringBytes); err != nil {
-		return err
-	}
+	manifest.AuthorizationPolicy = o.str(`"authorization_policy"`, maxRF3ManifestStringBytes)
 	if !single {
-		if node, ok := takeRF3Field(fields, `"bootstrap_gateway_seeds"`); ok {
-			if manifest.GatewaySeeds, err = parseRF3BootstrapGatewaySeeds(node); err != nil {
-				return err
-			}
+		if v, ok := o.take(`"bootstrap_gateway_seeds"`); ok {
+			manifest.GatewaySeeds, o.err = parseRF3BootstrapGatewaySeeds(v)
 		}
-		if node, ok := takeRF3Field(fields, `"canonical_source_seeds"`); ok {
-			if manifest.CanonicalSourceSeeds, err = parseRF3BootstrapGatewaySeeds(node); err != nil {
-				return err
-			}
+		if v, ok := o.take(`"canonical_source_seeds"`); ok {
+			manifest.CanonicalSourceSeeds, o.err = parseRF3BootstrapGatewaySeeds(v)
 		}
 	}
-	node, err = nextRF3Field(fields, `"replica_control"`)
-	if err != nil {
-		return err
+	if v := o.next(`"replica_control"`); o.err == nil {
+		manifest.ReplicaControl, o.err = parseRF3ManifestReplicaControl(v)
 	}
-	if manifest.ReplicaControl, err = parseRF3ManifestReplicaControl(node); err != nil {
-		return err
+	if v := o.next(`"split_control"`); o.err == nil {
+		manifest.SplitControl, o.err = parseRF3ManifestSplitControl(v, !single)
 	}
-	node, err = nextRF3Field(fields, `"split_control"`)
-	if err != nil {
-		return err
-	}
-	if manifest.SplitControl, err = parseRF3ManifestSplitControl(node, !single); err != nil {
-		return err
+	if o.err != nil {
+		return o.err
 	}
 	if single && manifest.SplitControl.ChildRegistry.Root != filepath.Join(manifest.Route.MemberRoot, "split-children") {
 		return errInvalidRF3Manifest
 	}
-	if node, ok := takeRF3Field(fields, `"catalog_genesis"`); ok {
-		if manifest.CatalogGenesis, err = parseRF3ManifestCatalogGenesis(node); err != nil {
-			return err
+	if v, ok := o.take(`"catalog_genesis"`); ok {
+		if manifest.CatalogGenesis, o.err = parseRF3ManifestCatalogGenesis(v); o.err != nil {
+			return o.err
 		}
 	}
-	if node, ok := takeRF3Field(fields, `"read_authority"`); ok {
-		if manifest.ReadAuthority, err = parseRF3ManifestReadAuthority(node); err != nil {
-			return err
+	if v, ok := o.take(`"read_authority"`); ok {
+		if manifest.ReadAuthority, o.err = parseRF3ManifestReadAuthority(v); o.err != nil {
+			return o.err
 		}
 	}
 	if single {
@@ -548,6 +478,131 @@ func (manifest *rf3Manifest) parseSingleRoster(fields *vibejson.ObjectIter) erro
 	return nil
 }
 
+type rf3Obj struct {
+	fields *vibejson.ObjectIter
+	err    error
+}
+
+func newRF3Obj(fields *vibejson.ObjectIter) rf3Obj {
+	return rf3Obj{fields: fields}
+}
+
+func (o *rf3Obj) next(canonical string) vibejson.Node {
+	if o.err != nil {
+		return vibejson.Node{}
+	}
+	v, err := nextRF3Field(o.fields, canonical)
+	if err != nil {
+		o.err = err
+	}
+	return v
+}
+
+func (o *rf3Obj) take(canonical string) (vibejson.Node, bool) {
+	if o.err != nil {
+		return vibejson.Node{}, false
+	}
+	return takeRF3Field(o.fields, canonical)
+}
+
+func (o *rf3Obj) str(canonical string, max int) string {
+	v := o.next(canonical)
+	if o.err != nil {
+		return ""
+	}
+	s, err := rf3ManifestString(v, max)
+	if err != nil {
+		o.err = err
+	}
+	return s
+}
+
+func (o *rf3Obj) optStr(canonical string, max int) string {
+	v := o.next(canonical)
+	if o.err != nil {
+		return ""
+	}
+	s, err := rf3ManifestOptionalString(v, max)
+	if err != nil {
+		o.err = err
+	}
+	return s
+}
+
+func (o *rf3Obj) absPath(canonical string, optional bool) string {
+	v := o.next(canonical)
+	if o.err != nil {
+		return ""
+	}
+	s, err := rf3ManifestAbsolutePath(v, optional)
+	if err != nil {
+		o.err = err
+	}
+	return s
+}
+
+func (o *rf3Obj) bool(canonical string) bool {
+	v := o.next(canonical)
+	if o.err != nil {
+		return false
+	}
+	b, ok := v.Bool()
+	if !ok {
+		o.err = errInvalidRF3Manifest
+	}
+	return b
+}
+
+func (o *rf3Obj) u64(canonical string, min, max uint64) uint64 {
+	v := o.next(canonical)
+	if o.err != nil {
+		return 0
+	}
+	n, ok := v.Uint64()
+	if !ok || n < min || n > max {
+		o.err = errInvalidRF3Manifest
+	}
+	return n
+}
+
+func (o *rf3Obj) posU64(canonical string) uint64 { return o.u64(canonical, 1, math.MaxUint64) }
+func (o *rf3Obj) posI64(canonical string) int64  { return int64(o.u64(canonical, 1, math.MaxInt64)) }
+func (o *rf3Obj) posInt(canonical string) int    { return int(o.u64(canonical, 1, uint64(math.MaxInt))) }
+
+func (o *rf3Obj) nodeID(canonical string) rafttransport.NodeID {
+	v := o.next(canonical)
+	if o.err != nil {
+		return rafttransport.NodeID{}
+	}
+	id, err := rf3ManifestNodeID(v)
+	if err != nil {
+		o.err = err
+	}
+	return id
+}
+
+func (o *rf3Obj) hexStr(canonical string, bytesCount int, allowZero bool) string {
+	v := o.next(canonical)
+	if o.err != nil {
+		return ""
+	}
+	s, err := rf3ManifestHexString(v, bytesCount, allowZero)
+	if err != nil {
+		o.err = err
+	}
+	return s
+}
+
+func (o *rf3Obj) end() error {
+	if o.err != nil {
+		return o.err
+	}
+	if _, _, extra := o.fields.Next(); extra {
+		return errInvalidRF3Manifest
+	}
+	return nil
+}
+
 func nextRF3Field(fields *vibejson.ObjectIter, canonical string) (vibejson.Node, error) {
 	key, value, ok := fields.Next()
 	if !ok || !bytes.Equal(key.Raw().Bytes(), []byte(canonical)) {
@@ -572,28 +627,27 @@ func rf3ManifestOptionalString(node vibejson.Node, maximum int) (string, error) 
 	return string(value), nil
 }
 
+func decodeCanonicalRF3[T any](raw []byte) (T, error) {
+	var v T
+	if err := vibejson.Unmarshal(raw, &v); err != nil {
+		return v, err
+	}
+	canon, err := vibejson.Marshal(&v)
+	if err != nil || !bytes.Equal(canon, raw) {
+		if err == nil {
+			err = errInvalidRF3Manifest
+		}
+		return v, err
+	}
+	return v, nil
+}
+
 func rf3ManifestPositiveUint64(node vibejson.Node) (uint64, error) {
 	value, ok := node.Uint64()
 	if !ok || value == 0 {
 		return 0, errInvalidRF3Manifest
 	}
 	return value, nil
-}
-
-func rf3ManifestPositiveInt64(node vibejson.Node) (int64, error) {
-	value, err := rf3ManifestPositiveUint64(node)
-	if err != nil || value > math.MaxInt64 {
-		return 0, errInvalidRF3Manifest
-	}
-	return int64(value), nil
-}
-
-func rf3ManifestPositiveInt(node vibejson.Node) (int, error) {
-	value, err := rf3ManifestPositiveUint64(node)
-	if err != nil || value > uint64(math.MaxInt) {
-		return 0, errInvalidRF3Manifest
-	}
-	return int(value), nil
 }
 
 func rf3ManifestNodeID(node vibejson.Node) (rafttransport.NodeID, error) {

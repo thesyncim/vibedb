@@ -574,60 +574,46 @@ func deriveDevLogicalRangeAuthority(
 		deriveDevAuthorityDigest("vibedb/dev/forwarding-rule/format-0\x00", group, distributionName, shard, relationManifestDigest)
 }
 
-func deriveDevLedgerHomeIdentity(
-	group raftmember.GroupKey,
-) replication.Digest {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/dev/request-ledger-home/format-0\x00"))
-	appendDevGroupAuthority(hash, group)
-	var width [4]byte
-	binary.BigEndian.PutUint32(width[:], uint32(len(devLedgerDistribution)))
-	_, _ = hash.Write(width[:])
-	_, _ = hash.Write([]byte(devLedgerDistribution))
-	binary.BigEndian.PutUint32(width[:], uint32(len(devLedgerShard)))
-	_, _ = hash.Write(width[:])
-	_, _ = hash.Write([]byte(devLedgerShard))
+func deriveDevLedgerHomeIdentity(group raftmember.GroupKey) replication.Digest {
 	var fullRange [sha256.Size * 2]byte
-	_, _ = hash.Write(fullRange[:])
-	var result replication.Digest
-	copy(result[:], hash.Sum(nil))
-	return result
+	return deriveDevScopedDigest("vibedb/dev/request-ledger-home/format-0\x00", group, devLedgerDistribution, devLedgerShard, fullRange[:])
 }
 
 func deriveDevAuthorityDigest(
-	domain string,
-	group raftmember.GroupKey,
-	distributionName distribution.DistributionName,
-	shard distribution.ShardID,
+	domain string, group raftmember.GroupKey,
+	distributionName distribution.DistributionName, shard distribution.ShardID,
 	relationManifestDigest [32]byte,
 ) replication.Digest {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte(domain))
-	appendDevGroupAuthority(hash, group)
-	var width [4]byte
-	binary.BigEndian.PutUint32(width[:], uint32(len(distributionName)))
-	_, _ = hash.Write(width[:])
-	_, _ = hash.Write([]byte(distributionName))
-	binary.BigEndian.PutUint32(width[:], uint32(len(shard)))
-	_, _ = hash.Write(width[:])
-	_, _ = hash.Write([]byte(shard))
 	// The bootstrap manifest is generation one and covers [0,+infinity).
 	var generation [16]byte
 	binary.BigEndian.PutUint64(generation[0:8], 1)
 	binary.BigEndian.PutUint64(generation[8:16], 1)
-	_, _ = hash.Write(generation[:])
-	_, _ = hash.Write(relationManifestDigest[:])
+	return deriveDevScopedDigest(domain, group, distributionName, shard, generation[:], relationManifestDigest[:])
+}
+
+func deriveDevScopedDigest(
+	domain string, group raftmember.GroupKey,
+	distributionName distribution.DistributionName, shard distribution.ShardID,
+	extra ...[]byte,
+) replication.Digest {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(domain))
+	_, _ = hash.Write(group.ClusterID[:])
+	_, _ = hash.Write(group.ClusterIncarnation[:])
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], group.TopologyRecoveryEpoch)
+	_, _ = hash.Write(buf[:])
+	_, _ = hash.Write(group.ShardIncarnation[:])
+	_, _ = hash.Write(group.GroupID[:])
+	for _, s := range [...]string{string(distributionName), string(shard)} {
+		binary.BigEndian.PutUint32(buf[:4], uint32(len(s)))
+		_, _ = hash.Write(buf[:4])
+		_, _ = hash.Write([]byte(s))
+	}
+	for _, part := range extra {
+		_, _ = hash.Write(part)
+	}
 	var result replication.Digest
 	copy(result[:], hash.Sum(nil))
 	return result
-}
-
-func appendDevGroupAuthority(hash interface{ Write([]byte) (int, error) }, group raftmember.GroupKey) {
-	_, _ = hash.Write(group.ClusterID[:])
-	_, _ = hash.Write(group.ClusterIncarnation[:])
-	var epoch [8]byte
-	binary.BigEndian.PutUint64(epoch[:], group.TopologyRecoveryEpoch)
-	_, _ = hash.Write(epoch[:])
-	_, _ = hash.Write(group.ShardIncarnation[:])
-	_, _ = hash.Write(group.GroupID[:])
 }

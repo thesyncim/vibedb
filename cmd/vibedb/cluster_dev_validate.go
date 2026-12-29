@@ -1,17 +1,31 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibejson"
 	"net"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+func decodeCanonicalDev[T any](raw []byte) (T, error) {
+	var v T
+	if err := vibejson.Unmarshal(raw, &v); err != nil {
+		return v, errors.Join(errDevCluster, err)
+	}
+	canon, err := vibejson.Marshal(&v)
+	if err != nil || !bytes.Equal(canon, raw) {
+		return v, errors.Join(errDevCluster, err)
+	}
+	return v, nil
+}
 
 func validDevManifest(m devClusterManifest, root string) bool {
 	validAddress := physicalAddressValidator(root)

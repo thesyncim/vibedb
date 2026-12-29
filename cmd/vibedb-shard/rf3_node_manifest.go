@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"path/filepath"
 
@@ -27,14 +26,9 @@ type rf3NodeLogManifest struct {
 }
 
 func parseRF3NodeLogManifest(node vibejson.Node) (*rf3NodeLogManifest, error) {
-	var result rf3NodeLogManifest
-	raw := node.Raw().Bytes()
-	if err := vibejson.Unmarshal(raw, &result); err != nil {
+	result, err := decodeCanonicalRF3[rf3NodeLogManifest](node.Raw().Bytes())
+	if err != nil || result.Format != 1 || result.KeyID == "" || len(result.KeyID) > maxRF3ManifestStringBytes {
 		return nil, errors.Join(errInvalidRF3Manifest, err)
-	}
-	canonical, err := vibejson.Marshal(&result)
-	if err != nil || !bytes.Equal(raw, canonical) || result.Format != 1 || result.KeyID == "" || len(result.KeyID) > maxRF3ManifestStringBytes {
-		return nil, errInvalidRF3Manifest
 	}
 	for _, path := range []string{result.Path, result.KeyMaterialPath} {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || len(path) > maxRF3ManifestStringBytes {

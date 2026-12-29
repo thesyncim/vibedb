@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -259,32 +260,15 @@ func (cache *rf3ReadAuthorityIncarnationCache) refresh(ctx context.Context) {
 	}
 	cache.mu.RUnlock()
 	slices.SortFunc(targets, func(a, b rf3ReadAuthorityProbeTarget) int {
-		if a.key.node != b.key.node {
-			return bytes.Compare(a.key.node[:], b.key.node[:])
-		}
-		for _, groups := range [][2][16]byte{
-			{a.key.group.ClusterID, b.key.group.ClusterID},
-			{a.key.group.ClusterIncarnation, b.key.group.ClusterIncarnation},
-			{a.key.group.ShardIncarnation, b.key.group.ShardIncarnation},
-			{a.key.group.GroupID, b.key.group.GroupID},
-		} {
-			if comparison := bytes.Compare(groups[0][:], groups[1][:]); comparison != 0 {
-				return comparison
-			}
-		}
-		if a.key.group.TopologyRecoveryEpoch != b.key.group.TopologyRecoveryEpoch {
-			if a.key.group.TopologyRecoveryEpoch < b.key.group.TopologyRecoveryEpoch {
-				return -1
-			}
-			return 1
-		}
-		if a.key.member < b.key.member {
-			return -1
-		}
-		if a.key.member > b.key.member {
-			return 1
-		}
-		return 0
+		return cmp.Or(
+			bytes.Compare(a.key.node[:], b.key.node[:]),
+			bytes.Compare(a.key.group.ClusterID[:], b.key.group.ClusterID[:]),
+			bytes.Compare(a.key.group.ClusterIncarnation[:], b.key.group.ClusterIncarnation[:]),
+			bytes.Compare(a.key.group.ShardIncarnation[:], b.key.group.ShardIncarnation[:]),
+			bytes.Compare(a.key.group.GroupID[:], b.key.group.GroupID[:]),
+			cmp.Compare(a.key.group.TopologyRecoveryEpoch, b.key.group.TopologyRecoveryEpoch),
+			cmp.Compare(a.key.member, b.key.member),
+		)
 	})
 	peerTargets := make(map[rafttransport.NodeID][]rf3ReadAuthorityProbeTarget)
 	peerOrder := make([]rafttransport.NodeID, 0)

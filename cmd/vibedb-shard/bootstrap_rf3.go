@@ -5,11 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,11 +20,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/internal/servicemetrics"
-	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -122,42 +117,6 @@ func bootstrapPreparedRF3(
 	if err := validateBootstrapRF3Topology(bootstrap, member); err != nil {
 		return err
 	}
-	migrationBudget, err := openRF3MigrationBudget(member)
-	if err != nil {
-		return err
-	}
-	defer migrationBudget.Close()
-	profile, err := servicetls.LoadProfile(
-		member.TLS.Certificate, member.TLS.Key, member.TLS.Roots,
-		member.TLS.IdentityOID, time.Now,
-	)
-	if err != nil {
-		return err
-	}
-	policy, err := serviceauthz.LoadFile(member.AuthorizationPolicy)
-	if err != nil {
-		return err
-	}
-	gate, err := serviceauthz.NewGate(policy)
-	if err != nil {
-		return err
-	}
-	authorizer, err := servicetls.NewNodeAuthorizer(policy.NodesWith(serviceauthz.CapabilityTopology))
-	if err != nil {
-		return err
-	}
-	controlTLS, err := servicetls.NewServer(
-		profile, rafttransport.TrafficShardControl, authorizer,
-	)
-	if err != nil {
-		return err
-	}
-	listener, err := net.Listen("tcp", bootstrap.ControlListener)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-
 	base, _, err := loadRF3RetainedIdentities(member)
 	if err != nil {
 		return err
@@ -166,8 +125,7 @@ func bootstrapPreparedRF3(
 	wantDomain := rafttransport.TrustDomain{
 		ClusterID: base.Binding.ClusterID, ClusterIncarnation: base.Binding.ClusterIncarnation,
 	}
-	if target == nil || profile.LocalIdentity().Node != target.NodeID ||
-		profile.LocalIdentity().TrustDomain != wantDomain {
+	if target == nil {
 		return errInvalidBootstrapRF3Manifest
 	}
 	grantInstaller, err := openDurableRF3GrantInstaller(
@@ -178,156 +136,45 @@ func bootstrapPreparedRF3(
 	if err != nil {
 		return err
 	}
-	deadline := func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) }
-	membershipControl, err := shardservice.NewMembershipGrantControlService(
-		grantInstaller, policy, deadline, deadline,
-	)
-	if err != nil {
-		return err
-	}
-	// A cold target is already visible in the physical control directory while
-	// it waits for its snapshot. Gateway capacity and health loops therefore
-	// continue to send the ordinary metrics and observation discriminators to
-	// this listener. Keep those requests on authenticated handlers during the
-	// cold interval; the observation handler reports the absence of an adopted
-	// replica instead of rejecting a valid control stream at the mux boundary.
-	metricsControl, err := servicemetrics.NewService(servicemetrics.ServiceOptions{
-		Provider: &coldRF3MetricsProvider{},
-		Authorize: func(identity rafttransport.PeerIdentity) bool {
-			return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
-				policy.Check(identity.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow
-		},
-		ReadDeadline: deadline, WriteDeadline: deadline,
-	})
-	if err != nil {
-		return err
-	}
-	observationControl, err := replicacontrol.NewService(replicacontrol.ServiceOptions{
-		Observer: rf3RetiredControlOwner{},
-		Authorize: func(identity rafttransport.PeerIdentity, request replicacontrol.Request) bool {
-			return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
-				policy.Check(identity.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow &&
-				request.Group == groupFromBinding(base.Binding) && request.TargetMember == base.Binding.MemberID
-		},
-		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 4,
-	})
-	if err != nil {
-		return err
-	}
-	host, err := multiraft.NewHost(rf3HostLimits())
-	if err != nil {
-		return err
-	}
-	hostOwned := true
-	defer func() {
-		if hostOwned {
-			resultErr = errors.Join(resultErr, host.Close())
-		}
-	}()
-	openOptions := sqldriver.ReplicatedOpenOptions{
-		WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait),
-	}
-	prepared, err := prepareColdRF3Group(
-		bootstrap, member, profile, gate, deadline, host, openOptions, migrationBudget, false,
-	)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		resultErr = errors.Join(resultErr, prepared.close())
-	}()
-	var capacityRevision atomic.Uint64
-	capacityDirectory, err := (*rf3SchemaActivator)(nil).newCapacitySourceDirectory([]*preparedColdRF3Group{prepared}, nil,
-		func(ctx context.Context, _ replicacontrol.CapacityRequest, samples []replicacontrol.CapacitySourceSample) (replicacontrol.NodeCapacity, error) {
-			return RF3CapacityNodeFromPhysical(ctx, profile.LocalIdentity().Node, target.NodeIncarnation,
-				uint64(max(raftstore.DefaultMaxFileBytes, int64(member.WAL.Options.MaxFileBytes))), migrationBudget, &capacityRevision, samples)
-		})
-	if err != nil {
-		return err
-	}
-	capacityProvider, err := replicacontrol.NewCapacityProvider(capacityDirectory)
-	if err != nil {
-		return err
-	}
-	capacityControl, err := replicacontrol.NewCapacityService(replicacontrol.CapacityServiceOptions{
-		Observer: capacityProvider,
-		Authorize: func(identity rafttransport.PeerIdentity, request replicacontrol.CapacityRequest) bool {
-			return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
-				policy.Check(identity.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow &&
-				request.Group == groupFromBinding(base.Binding) && request.TargetMember == base.Binding.MemberID
-		},
-		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 4,
-	})
-	if err != nil {
-		return err
-	}
-	preparedAckControl, preparedAckReader, preparedAckTransport, err := newRF3NonmanagedPreparedAckService(
-		profile, policy, target.NodeIncarnation, deadline,
-	)
-	if err != nil {
-		return err
-	}
-	if preparedAckTransport != nil {
-		defer func() { _ = preparedAckTransport.Close() }()
-	}
-	if preparedAckReader != nil {
-		defer func() { _ = preparedAckReader.Close() }()
-	}
-	complete := make(chan struct{}, 1)
-	controlMux, err := shardcontrol.New(
-		shardcontrol.Route{
-			Discriminator: shardservice.MembershipGrantRequestDiscriminator(),
-			Handler:       membershipControl,
-		},
-		shardcontrol.Route{
-			Discriminator: snapshottransfer.BootstrapRequestDiscriminator(),
-			Handler: rf3BootstrapCompletionHandler{
-				Handler: prepared.service, Complete: complete,
-			},
-		},
-		shardcontrol.Route{Discriminator: replicacontrol.CapacityRequestDiscriminator(), Handler: capacityControl},
-		shardcontrol.Route{Discriminator: replicacontrol.RequestDiscriminator(), Handler: observationControl},
-		shardcontrol.Route{Discriminator: servicemetrics.RequestDiscriminator(), Handler: metricsControl},
-		shardcontrol.Route{Discriminator: frontenddrain.PreparedAckDiscriminator, Handler: preparedAckControl},
-	)
-	if err != nil {
-		return err
-	}
-
-	controlCtx, stopControl := context.WithCancelCause(parent)
-	defer stopControl(context.Canceled)
-	done := make(chan error, 1)
-	go func() {
-		done <- controlTLS.Serve(controlCtx, listener, servicetls.Limits{
-			MaxConnections: 8, MaxHandshakes: 4,
-			HandshakeDeadline: deadline,
-		}, func(ctx context.Context, connection rafttransport.PeerConnection) {
-			if err := controlMux.Serve(ctx, connection); err != nil && ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "RF3 cold bootstrap control failed: %v\n", err)
+	return runColdRF3Bootstrap(parent, bootstrap, member, []rf3Manifest{member}, []int{0}, false, grantInstaller,
+		func(profile *rafttransport.PeerTLS, policy *serviceauthz.Policy, deadline rafttransport.DeadlineFunc,
+			prepared []*preparedColdRF3Group, complete chan<- struct{}) ([]shardcontrol.Route, func(), error) {
+			if profile.LocalIdentity().Node != target.NodeID || profile.LocalIdentity().TrustDomain != wantDomain {
+				return nil, nil, errInvalidBootstrapRF3Manifest
 			}
+			observationControl, err := replicacontrol.NewService(replicacontrol.ServiceOptions{
+				Observer: rf3RetiredControlOwner{},
+				Authorize: func(identity rafttransport.PeerIdentity, request replicacontrol.Request) bool {
+					return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
+						policy.Check(identity.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow &&
+						request.Group == groupFromBinding(base.Binding) && request.TargetMember == base.Binding.MemberID
+				},
+				ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 4,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			preparedAckControl, preparedAckReader, preparedAckTransport, err := newRF3NonmanagedPreparedAckService(
+				profile, policy, target.NodeIncarnation, deadline,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			cleanup := func() {
+				if preparedAckTransport != nil {
+					_ = preparedAckTransport.Close()
+				}
+				if preparedAckReader != nil {
+					_ = preparedAckReader.Close()
+				}
+			}
+			return []shardcontrol.Route{
+				{Discriminator: snapshottransfer.BootstrapRequestDiscriminator(),
+					Handler: rf3BootstrapCompletionHandler{Handler: prepared[0].service, Complete: complete}},
+				{Discriminator: replicacontrol.RequestDiscriminator(), Handler: observationControl},
+				{Discriminator: frontenddrain.PreparedAckDiscriminator, Handler: preparedAckControl},
+			}, cleanup, nil
 		})
-	}()
-	fmt.Fprintf(os.Stderr, "vibedb-shard RF3 cold bootstrap ready member=%d control=%s\n",
-		base.Binding.MemberID, listener.Addr())
-	select {
-	case <-parent.Done():
-		stopControl(context.Cause(parent))
-		return componentShutdownError(<-done)
-	case err = <-done:
-		return err
-	case <-complete:
-		stopControl(context.Canceled)
-		<-done
-	}
-	if err = host.Close(); err != nil {
-		return err
-	}
-	hostOwned = false
-	if err = prepared.close(); err != nil {
-		return err
-	}
-	prepared = nil
-	return servePreparedRF3(parent, member)
 }
 
 type rf3BootstrapCompletionHandler struct {

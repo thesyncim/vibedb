@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -38,15 +38,7 @@ var (
 // rf3CatalogGenesisPlan mirrors the producer's sidecar. It is deliberately
 // decoded and compared canonically; a changed operator input must require a
 // new physical preparation rather than silently changing startup authority.
-type rf3CatalogGenesisPlan struct {
-	Format                     uint16 `json:"format"`
-	CatalogPath                string `json:"catalog_path"`
-	InitialNodeDirectoryPath   string `json:"initial_node_directory"`
-	CatalogDigest              string `json:"catalog_digest"`
-	InitialNodeDirectoryDigest string `json:"initial_node_directory_digest"`
-	ConfigDigest               string `json:"config_digest"`
-	CombinedDigest             string `json:"combined_digest"`
-}
+type rf3CatalogGenesisPlan = rf3spec.CatalogGenesisPlan
 
 type rf3CatalogGenesisInputs struct {
 	Snapshot  *gateway.Snapshot
@@ -69,16 +61,12 @@ func (config *rf3CatalogGenesisConfig) loadInputs() (rf3CatalogGenesisInputs, er
 	if err != nil {
 		return rf3CatalogGenesisInputs{}, errors.Join(errRF3CatalogGenesis, err)
 	}
-	var plan rf3CatalogGenesisPlan
-	if err = vibejson.Unmarshal(planRaw, &plan); err != nil {
-		return rf3CatalogGenesisInputs{}, errors.Join(errRF3CatalogGenesis, err)
-	}
-	canonicalPlan, err := vibejson.Marshal(&plan)
-	if err != nil || !bytes.Equal(canonicalPlan, planRaw) ||
+	plan, err := decodeCanonicalRF3[rf3CatalogGenesisPlan](planRaw)
+	if err != nil ||
 		plan.Format != rf3CatalogGenesisPlanFormat ||
 		plan.CatalogPath != config.CatalogPath ||
 		plan.InitialNodeDirectoryPath != config.InitialNodeDirectoryPath {
-		return rf3CatalogGenesisInputs{}, errRF3CatalogGenesis
+		return rf3CatalogGenesisInputs{}, errors.Join(errRF3CatalogGenesis, err)
 	}
 	configRaw, err := vibejson.Marshal(config)
 	if err != nil || !rf3CatalogGenesisDigestMatches(plan.ConfigDigest, configRaw) {
@@ -108,12 +96,8 @@ func (config *rf3CatalogGenesisConfig) loadInputs() (rf3CatalogGenesisInputs, er
 	if err != nil || snapshot.Generation() != 1 {
 		return rf3CatalogGenesisInputs{}, errors.Join(errRF3CatalogGenesis, err)
 	}
-	var records []gateway.NodeRecord
-	if err = vibejson.Unmarshal(directoryRaw, &records); err != nil || len(records) == 0 {
-		return rf3CatalogGenesisInputs{}, errors.Join(errRF3CatalogGenesis, err)
-	}
-	canonicalDirectory, err := vibejson.Marshal(&records)
-	if err != nil || !bytes.Equal(canonicalDirectory, directoryRaw) {
+	records, err := decodeCanonicalRF3[[]gateway.NodeRecord](directoryRaw)
+	if err != nil || len(records) == 0 {
 		return rf3CatalogGenesisInputs{}, errors.Join(errRF3CatalogGenesis, err)
 	}
 	mutations, err := gateway.BuildReplicatedCatalogGenesisMutations(snapshot, records)
@@ -134,27 +118,16 @@ func (config *rf3CatalogGenesisConfig) loadInputs() (rf3CatalogGenesisInputs, er
 }
 
 func rf3CatalogGenesisDigestMatches(encoded string, raw []byte) bool {
-	if len(encoded) != hex.EncodedLen(sha256.Size) {
-		return false
-	}
-	want, err := hex.DecodeString(encoded)
-	if err != nil || len(want) != sha256.Size {
-		return false
-	}
-	got := sha256.Sum256(raw)
-	return bytes.Equal(want, got[:])
+	return rf3CatalogGenesisHashMatches(encoded, sha256.Sum256(raw))
 }
 
 func rf3CatalogGenesisCombinedDigestMatches(encoded string, catalog, directory []byte) bool {
-	if len(encoded) != hex.EncodedLen(sha256.Size) {
-		return false
-	}
-	want, err := hex.DecodeString(encoded)
-	if err != nil || len(want) != sha256.Size {
-		return false
-	}
-	got := rf3CatalogGenesisCombinedDigest(catalog, directory)
-	return bytes.Equal(want, got[:])
+	return rf3CatalogGenesisHashMatches(encoded, rf3CatalogGenesisCombinedDigest(catalog, directory))
+}
+
+func rf3CatalogGenesisHashMatches(encoded string, got [sha256.Size]byte) bool {
+	var want [sha256.Size]byte
+	return decodeRF3FixedHex(encoded, want[:], true) && want == got
 }
 
 func rf3CatalogGenesisCombinedDigest(catalog, directory []byte) [sha256.Size]byte {
@@ -830,23 +803,16 @@ func initializeRF3CatalogGenesisSession(
 		phase = "journal-destroy"
 	}
 	if err = session.RetireReleaseAndDestroy(ctx); err != nil {
-		statusAfterRetireRelease := session.Status()
+		st := session.Status()
 		if client.lastSubmitErr != nil {
 			// Wrap the local owner's refusal: a pre-admission election remains a
 			// definite NotLeader result, while an admitted loss carries explicit
 			// outcome-unknown state into the retry classifier.
-			return fmt.Errorf("rf3 catalog genesis session %s: client=%x retry=%x epoch=%d next=%d ack=%d pending=%t active=%t retired=%t released=%t local owner: %w: %w",
-				phase, client.clientID, client.retryHome, statusAfterRetireRelease.Epoch,
-				statusAfterRetireRelease.NextSequence, statusAfterRetireRelease.AckThrough,
-				statusAfterRetireRelease.Pending, statusAfterRetireRelease.Active,
-				statusAfterRetireRelease.Retired, statusAfterRetireRelease.Released,
-				client.lastSubmitErr, err)
+			err = fmt.Errorf("local owner: %w: %w", client.lastSubmitErr, err)
 		}
 		return fmt.Errorf("rf3 catalog genesis session %s: client=%x retry=%x epoch=%d next=%d ack=%d pending=%t active=%t retired=%t released=%t: %w",
-			phase, client.clientID, client.retryHome, statusAfterRetireRelease.Epoch,
-			statusAfterRetireRelease.NextSequence, statusAfterRetireRelease.AckThrough,
-			statusAfterRetireRelease.Pending, statusAfterRetireRelease.Active,
-			statusAfterRetireRelease.Retired, statusAfterRetireRelease.Released, err)
+			phase, client.clientID, client.retryHome, st.Epoch, st.NextSequence, st.AckThrough,
+			st.Pending, st.Active, st.Retired, st.Released, err)
 	}
 	return nil
 }

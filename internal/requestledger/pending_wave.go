@@ -160,41 +160,65 @@ func (view PendingWaveView) Steps() []StepRef {
 }
 func (view PendingWaveView) Record() PendingWaveRecord { return view.record }
 
+func openPendingWaveHeader(raw []byte) (PendingWaveRecord, uint64, error) {
+	if len(raw) < pendingWaveHeaderBytes+stepRefBytes+checksumBytes || len(raw) > MaxCommandBytes ||
+		!magicOK(raw, pendingWaveMagic) || !zeroBytes(raw[4:8]) || !checksumOK(raw) {
+		return PendingWaveRecord{}, 0, ErrCorrupt
+	}
+	count := binary.LittleEndian.Uint64(raw[24:32])
+	if count == 0 || count > MaxPendingWaveSteps ||
+		count > uint64((len(raw)-pendingWaveHeaderBytes-checksumBytes)/stepRefBytes) ||
+		pendingWaveHeaderBytes+int(count)*stepRefBytes+checksumBytes != len(raw) {
+		return PendingWaveRecord{}, 0, ErrCorrupt
+	}
+	return PendingWaveRecord{
+		Revision:                binary.LittleEndian.Uint64(raw[8:16]),
+		WaveOrdinal:             binary.LittleEndian.Uint64(raw[16:24]),
+		KeyDigest:               readDigest(raw[32:64]),
+		RequestDigest:           readDigest(raw[64:96]),
+		PlanRoot:                readDigest(raw[96:128]),
+		PriorContinuationDigest: readDigest(raw[128:160]),
+		WaveDigest:              readDigest(raw[160:192]),
+		PayloadBuildDigest:      readDigest(raw[192:224]),
+	}, count, nil
+}
+
+func validPendingWaveStep(step StepRef, totalPlanBytes uint64) bool {
+	return (step.TargetSource == PayloadSourcePlan || step.TargetSource == PayloadSourceDynamic) &&
+		(step.CommandSource == PayloadSourcePlan || step.CommandSource == PayloadSourceDynamic) &&
+		step.TargetLength != 0 && step.TargetLength <= MaxTargetBytes &&
+		step.CommandLength != 0 && step.CommandLength <= MaxCommandBytes &&
+		validPayloadRef(step.TargetSource, step.TargetOffset, step.TargetLength, totalPlanBytes) &&
+		validPayloadRef(step.CommandSource, step.CommandOffset, step.CommandLength, totalPlanBytes) &&
+		nonzeroDigest(step.TargetDigest) && nonzeroDigest(step.CommandDigest)
+}
+
+func decodeStepRef(entry []byte) StepRef {
+	return StepRef{
+		TargetSource:  PayloadSource(entry[0]),
+		CommandSource: PayloadSource(entry[1]),
+		TargetOffset:  binary.LittleEndian.Uint64(entry[8:16]),
+		TargetLength:  binary.LittleEndian.Uint64(entry[16:24]),
+		CommandOffset: binary.LittleEndian.Uint64(entry[24:32]),
+		CommandLength: binary.LittleEndian.Uint64(entry[32:40]),
+		TargetDigest:  readDigest(entry[40:72]),
+		CommandDigest: readDigest(entry[72:104]),
+	}
+}
+
 // OpenPendingWaveInto performs every length/count/checksum admission check
 // before writing caller scratch. No attacker-controlled allocation occurs.
 func OpenPendingWaveInto(raw []byte, scratch []StepRef) (PendingWaveView, error) {
-	if len(raw) < pendingWaveHeaderBytes+stepRefBytes+checksumBytes || len(raw) > MaxCommandBytes ||
-		!magicOK(raw, pendingWaveMagic) || !zeroBytes(raw[4:8]) || !checksumOK(raw) {
-		return PendingWaveView{}, ErrCorrupt
-	}
-	count := binary.LittleEndian.Uint64(raw[24:32])
-	if count == 0 || count > MaxPendingWaveSteps || count > uint64(len(scratch)) ||
-		count > uint64((len(raw)-pendingWaveHeaderBytes-checksumBytes)/stepRefBytes) ||
-		pendingWaveHeaderBytes+int(count)*stepRefBytes+checksumBytes != len(raw) {
+	record, count, err := openPendingWaveHeader(raw)
+	if err != nil || count > uint64(len(scratch)) {
 		return PendingWaveView{}, ErrCorrupt
 	}
 	steps := scratch[:int(count)]
-	at := pendingWaveHeaderBytes
 	for i := range steps {
-		entry := raw[at : at+stepRefBytes]
-		steps[i] = StepRef{
-			TargetSource:  PayloadSource(entry[0]),
-			CommandSource: PayloadSource(entry[1]),
-			TargetOffset:  binary.LittleEndian.Uint64(entry[8:16]),
-			TargetLength:  binary.LittleEndian.Uint64(entry[16:24]),
-			CommandOffset: binary.LittleEndian.Uint64(entry[24:32]),
-			CommandLength: binary.LittleEndian.Uint64(entry[32:40]),
-			TargetDigest:  readDigest(entry[40:72]), CommandDigest: readDigest(entry[72:104]),
-		}
-		at += stepRefBytes
+		at := pendingWaveHeaderBytes + i*stepRefBytes
+		steps[i] = decodeStepRef(raw[at : at+stepRefBytes])
 	}
-	record := PendingWaveRecord{
-		Revision:    binary.LittleEndian.Uint64(raw[8:16]),
-		WaveOrdinal: binary.LittleEndian.Uint64(raw[16:24]),
-		KeyDigest:   readDigest(raw[32:64]), RequestDigest: readDigest(raw[64:96]),
-		PlanRoot: readDigest(raw[96:128]), PriorContinuationDigest: readDigest(raw[128:160]),
-		WaveDigest: readDigest(raw[160:192]), PayloadBuildDigest: readDigest(raw[192:224]), Steps: steps,
-	}
+	record.Steps = steps
 	if err := validatePendingWave(record, MaxPlanBytes); err != nil {
 		return PendingWaveView{}, ErrCorrupt
 	}
@@ -205,24 +229,9 @@ func OpenPendingWaveInto(raw []byte, scratch []StepRef) (PendingWaveView, error)
 // materializing StepRefs. Outer replication envelopes use this seam to remain
 // allocation-free; apply callers reopen into their own fixed scratch.
 func ValidatePendingWaveBytes(raw []byte) error {
-	if len(raw) < pendingWaveHeaderBytes+stepRefBytes+checksumBytes || len(raw) > MaxCommandBytes ||
-		!magicOK(raw, pendingWaveMagic) || !zeroBytes(raw[4:8]) || !checksumOK(raw) {
-		return ErrCorrupt
-	}
-	count := binary.LittleEndian.Uint64(raw[24:32])
-	if count == 0 || count > MaxPendingWaveSteps ||
-		count > uint64((len(raw)-pendingWaveHeaderBytes-checksumBytes)/stepRefBytes) ||
-		pendingWaveHeaderBytes+int(count)*stepRefBytes+checksumBytes != len(raw) {
-		return ErrCorrupt
-	}
-	record := PendingWaveRecord{Revision: binary.LittleEndian.Uint64(raw[8:16]),
-		WaveOrdinal: binary.LittleEndian.Uint64(raw[16:24]), KeyDigest: readDigest(raw[32:64]),
-		RequestDigest: readDigest(raw[64:96]), PlanRoot: readDigest(raw[96:128]),
-		PriorContinuationDigest: readDigest(raw[128:160]), WaveDigest: readDigest(raw[160:192]),
-		PayloadBuildDigest: readDigest(raw[192:224])}
-	if !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) ||
-		!nonzeroDigest(record.PlanRoot) ||
-		record.Revision == 0 ||
+	record, count, err := openPendingWaveHeader(raw)
+	if err != nil || !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) ||
+		!nonzeroDigest(record.PlanRoot) || record.Revision == 0 ||
 		(record.WaveOrdinal == 0) != !nonzeroDigest(record.PriorContinuationDigest) {
 		return ErrCorrupt
 	}
@@ -232,21 +241,11 @@ func ValidatePendingWaveBytes(raw []byte) error {
 	for index := uint64(0); index < count; index++ {
 		at := pendingWaveHeaderBytes + int(index)*stepRefBytes
 		entry := raw[at : at+stepRefBytes]
-		if !zeroBytes(entry[2:8]) {
+		step := decodeStepRef(entry)
+		if !zeroBytes(entry[2:8]) || !validPendingWaveStep(step, MaxPlanBytes) {
 			return ErrCorrupt
 		}
-		targetSource, commandSource := PayloadSource(entry[0]), PayloadSource(entry[1])
-		targetOffset, targetLength := binary.LittleEndian.Uint64(entry[8:16]), binary.LittleEndian.Uint64(entry[16:24])
-		commandOffset, commandLength := binary.LittleEndian.Uint64(entry[24:32]), binary.LittleEndian.Uint64(entry[32:40])
-		if (targetSource != PayloadSourcePlan && targetSource != PayloadSourceDynamic) ||
-			(commandSource != PayloadSourcePlan && commandSource != PayloadSourceDynamic) ||
-			targetLength == 0 || targetLength > MaxTargetBytes || commandLength == 0 || commandLength > MaxCommandBytes ||
-			!validPayloadRef(targetSource, targetOffset, targetLength, MaxPlanBytes) ||
-			!validPayloadRef(commandSource, commandOffset, commandLength, MaxPlanBytes) ||
-			!nonzeroDigest(readDigest(entry[40:72])) || !nonzeroDigest(readDigest(entry[72:104])) {
-			return ErrCorrupt
-		}
-		hasDynamic = hasDynamic || targetSource == PayloadSourceDynamic || commandSource == PayloadSourceDynamic
+		hasDynamic = hasDynamic || step.TargetSource == PayloadSourceDynamic || step.CommandSource == PayloadSourceDynamic
 		copy(framed[:sha256.Size], chain[:])
 		copy(framed[sha256.Size:], entry)
 		chain = Digest(sha256.Sum256(framed[:]))
@@ -267,22 +266,13 @@ func validatePendingWave(record PendingWaveRecord, totalPlanBytes uint64) error 
 	}
 	hasDynamic := false
 	for i := range record.Steps {
-		step := &record.Steps[i]
-		hasDynamic = hasDynamic || step.TargetSource == PayloadSourceDynamic || step.CommandSource == PayloadSourceDynamic
-		if (step.TargetSource != PayloadSourcePlan && step.TargetSource != PayloadSourceDynamic) ||
-			(step.CommandSource != PayloadSourcePlan && step.CommandSource != PayloadSourceDynamic) ||
-			step.TargetLength == 0 || step.TargetLength > MaxTargetBytes ||
-			step.CommandLength == 0 || step.CommandLength > MaxCommandBytes ||
-			!validPayloadRef(step.TargetSource, step.TargetOffset, step.TargetLength, totalPlanBytes) ||
-			!validPayloadRef(step.CommandSource, step.CommandOffset, step.CommandLength, totalPlanBytes) ||
-			!nonzeroDigest(step.TargetDigest) || !nonzeroDigest(step.CommandDigest) {
+		step := record.Steps[i]
+		if !validPendingWaveStep(step, totalPlanBytes) {
 			return ErrCorrupt
 		}
+		hasDynamic = hasDynamic || step.TargetSource == PayloadSourceDynamic || step.CommandSource == PayloadSourceDynamic
 	}
-	if hasDynamic != nonzeroDigest(record.PayloadBuildDigest) {
-		return ErrCorrupt
-	}
-	if record.WaveDigest != pendingWaveDigest(record) {
+	if hasDynamic != nonzeroDigest(record.PayloadBuildDigest) || record.WaveDigest != pendingWaveDigest(record) {
 		return ErrCorrupt
 	}
 	return nil

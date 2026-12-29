@@ -64,26 +64,12 @@ func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInvento
 		return nil, errRF3Serving
 	}
 	path := manifest.ReplicaControl.SourceDataRoot
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.Join(errRF3Serving, err)
-	}
-	root, err := os.OpenRoot(path)
+	root, lock, err := openRF3LockedRoot(path, "adopted-groups.lock")
 	if err != nil {
 		return nil, err
 	}
-	result := &rf3AdoptedGroupInventory{manifest: manifest, root: root}
+	result := &rf3AdoptedGroupInventory{manifest: manifest, root: root, lock: lock}
 	fail := func(cause error) (*rf3AdoptedGroupInventory, error) { return nil, errors.Join(cause, result.Close()) }
-	if info, err := root.Lstat("adopted-groups.lock"); err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fail(errors.Join(errRF3Serving, err))
-	}
-	result.lock, err = root.OpenFile("adopted-groups.lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fail(err)
-	}
-	if err = storeio.LockWriter(result.lock); err != nil {
-		return fail(err)
-	}
 	// Only the exclusive inventory owner may discard an interrupted transfer.
 	if err = discardReceiptStage(root); err != nil {
 		return fail(err)
@@ -92,7 +78,7 @@ func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInvento
 	if err != nil {
 		return fail(err)
 	}
-	info, err = root.Lstat("adopted-groups.state")
+	info, err := root.Lstat("adopted-groups.state")
 	if errors.Is(err, os.ErrNotExist) {
 		if err = result.save(&result.entries); err != nil {
 			return fail(err)
@@ -206,10 +192,40 @@ func (inventory *rf3AdoptedGroupInventory) save(entries *[maxRF3ManifestGroups]r
 	digest := sha256.Sum256(raw[:len(raw)-32])
 	copy(raw[len(raw)-32:], digest[:])
 	inventory.failed = true
-	if err := inventory.root.Remove("adopted-groups.tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := writeRF3RootAtomic(inventory.root, "adopted-groups.tmp", "adopted-groups.state", raw); err != nil {
 		return err
 	}
-	file, err := inventory.root.OpenFile("adopted-groups.tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	inventory.entries, inventory.failed = *entries, false
+	return nil
+}
+
+func openRF3LockedRoot(path, lockName string) (*os.Root, *os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errors.Join(errRF3Serving, err)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if info, err := root.Lstat(lockName); err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, errors.Join(errRF3Serving, err, root.Close())
+	}
+	lock, err := root.OpenFile(lockName, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, nil, errors.Join(err, root.Close())
+	}
+	if err = storeio.LockWriter(lock); err != nil {
+		return nil, nil, errors.Join(err, lock.Close(), root.Close())
+	}
+	return root, lock, nil
+}
+
+func writeRF3RootAtomic(root *os.Root, tmpName, dstName string, raw []byte) error {
+	if err := root.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -220,18 +236,14 @@ func (inventory *rf3AdoptedGroupInventory) save(entries *[maxRF3ManifestGroups]r
 	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if err = inventory.root.Rename("adopted-groups.tmp", "adopted-groups.state"); err != nil {
+	if err = root.Rename(tmpName, dstName); err != nil {
 		return err
 	}
-	directory, err := inventory.root.Open(".")
+	directory, err := root.Open(".")
 	if err != nil {
 		return err
 	}
-	if err = errors.Join(directory.Sync(), directory.Close()); err != nil {
-		return err
-	}
-	inventory.entries, inventory.failed = *entries, false
-	return nil
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 func (inventory *rf3AdoptedGroupInventory) Close() error {

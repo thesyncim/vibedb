@@ -91,12 +91,9 @@ func runPrepareNodeRF3(args []string) int {
 	raw, err := readPrepareRF3File(*path, maxRF3ManifestBytes)
 	var input prepareRF3NodeManifest
 	if err == nil {
-		err = vibejson.Unmarshal(raw, &input)
-	}
-	if err == nil {
-		canonical, marshalErr := vibejson.Marshal(&input)
-		if marshalErr != nil || !bytes.Equal(raw, canonical) {
-			err = errors.Join(errPrepareRF3, marshalErr)
+		input, err = decodeCanonicalRF3[prepareRF3NodeManifest](raw)
+		if err != nil {
+			err = errors.Join(errPrepareRF3, err)
 		}
 	}
 	if err == nil {

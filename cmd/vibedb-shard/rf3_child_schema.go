@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -309,10 +310,7 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 		wantChecks = append(wantChecks, rf3NormalizedCheck{name: name, sql: chk})
 	}
 	cmpCheck := func(a, b rf3NormalizedCheck) int {
-		if c := strings.Compare(a.name, b.name); c != 0 {
-			return c
-		}
-		return strings.Compare(a.sql, b.sql)
+		return cmp.Or(strings.Compare(a.name, b.name), strings.Compare(a.sql, b.sql))
 	}
 	slices.SortFunc(gotChecks, cmpCheck)
 	slices.SortFunc(wantChecks, cmpCheck)
@@ -367,22 +365,11 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 		})
 	}
 	cmpFK := func(a, b rf3NormalizedFK) int {
-		if c := strings.Compare(a.name, b.name); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.cols, b.cols); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.refTable, b.refTable); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.refCols, b.refCols); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.onDelete, b.onDelete); c != 0 {
-			return c
-		}
-		return strings.Compare(a.onUpdate, b.onUpdate)
+		return cmp.Or(
+			strings.Compare(a.name, b.name), strings.Compare(a.cols, b.cols),
+			strings.Compare(a.refTable, b.refTable), strings.Compare(a.refCols, b.refCols),
+			strings.Compare(a.onDelete, b.onDelete), strings.Compare(a.onUpdate, b.onUpdate),
+		)
 	}
 	slices.SortFunc(gotFKs, cmpFK)
 	slices.SortFunc(wantFKs, cmpFK)
@@ -558,64 +545,26 @@ func parseRF3ChildGlobalIndexes(node vibejson.Node) ([]sqldriver.ReplicatedGloba
 	iter, _ := node.ArrayIter()
 	for i := range result {
 		value, present := iter.Next()
-		if !present {
+		fields, objOK := value.ObjectIter()
+		if !present || !objOK {
 			return nil, errInvalidRF3Manifest
 		}
-		fields, ok := value.ObjectIter()
-		if !ok {
-			return nil, errInvalidRF3Manifest
+		o := newRF3Obj(&fields)
+		result[i] = sqldriver.ReplicatedGlobalIndexRelation{
+			Relation:      uint16(o.u64(`"relation"`, uint64(i+2), uint64(i+2))),
+			Table:         o.str(`"table"`, maxRF3ManifestStringBytes),
+			IndexID:       o.posU64(`"index_id"`),
+			Incarnation:   o.posU64(`"incarnation"`),
+			LocatorCount:  uint8(o.u64(`"locator_count"`, 1, 8)),
+			Unique:        o.bool(`"unique"`),
+			KeyEncoding:   sqldriver.ReplicatedRelationKeyEncoding(o.u64(`"key_encoding"`, 1, 255)),
+			KeyArity:      uint8(o.u64(`"key_arity"`, 1, 255)),
+			TupleVersion:  distribution.TupleVersion(o.u64(`"tuple_version"`, 1, 255)),
+			MapperVersion: distribution.MapperVersion(o.u64(`"mapper_version"`, 1, 255)),
+			BucketBits:    uint8(o.u64(`"bucket_bits"`, 1, 255)),
 		}
-		value, err := nextRF3Field(&fields, `"relation"`)
-		relation, valid := value.Uint64()
-		if err != nil || !valid || relation != uint64(i+2) {
-			return nil, errInvalidRF3Manifest
-		}
-		result[i].Relation = uint16(relation)
-		value, err = nextRF3Field(&fields, `"table"`)
-		if err != nil {
+		if err := o.end(); err != nil {
 			return nil, err
-		}
-		if result[i].Table, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-			return nil, err
-		}
-		for _, field := range []struct {
-			name   string
-			target *uint64
-		}{
-			{`"index_id"`, &result[i].IndexID}, {`"incarnation"`, &result[i].Incarnation},
-		} {
-			value, err = nextRF3Field(&fields, field.name)
-			if err != nil {
-				return nil, err
-			}
-			if *field.target, err = rf3ManifestPositiveUint64(value); err != nil {
-				return nil, err
-			}
-		}
-		value, err = nextRF3Field(&fields, `"locator_count"`)
-		locator, valid := value.Uint64()
-		if err != nil || !valid || locator < 1 || locator > 8 {
-			return nil, errInvalidRF3Manifest
-		}
-		result[i].LocatorCount = uint8(locator)
-		value, err = nextRF3Field(&fields, `"unique"`)
-		if result[i].Unique, ok = value.Bool(); err != nil || !ok {
-			return nil, errInvalidRF3Manifest
-		}
-		var numbers [5]uint8
-		for j, key := range []string{`"key_encoding"`, `"key_arity"`, `"tuple_version"`, `"mapper_version"`, `"bucket_bits"`} {
-			value, err = nextRF3Field(&fields, key)
-			number, valid := value.Uint64()
-			if err != nil || !valid || number < 1 || number > 255 {
-				return nil, errInvalidRF3Manifest
-			}
-			numbers[j] = uint8(number)
-		}
-		result[i].KeyEncoding, result[i].KeyArity = sqldriver.ReplicatedRelationKeyEncoding(numbers[0]), numbers[1]
-		result[i].TupleVersion, result[i].MapperVersion = distribution.TupleVersion(numbers[2]), distribution.MapperVersion(numbers[3])
-		result[i].BucketBits = numbers[4]
-		if _, _, extra := fields.Next(); extra {
-			return nil, errInvalidRF3Manifest
 		}
 	}
 	return result, nil

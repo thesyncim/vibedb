@@ -368,28 +368,10 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 	if err := writeDevPolicy(policyPath, nodes[:clientIndex], nodes[clientIndex]); err != nil {
 		return devClusterManifest{}, err
 	}
-	durableAckKeyPath := filepath.Join(options.root, "durable-ack-key")
-	var durableAckKey [sha256.Size]byte
-	if _, err := io.ReadFull(cryptorand.Reader, durableAckKey[:]); err != nil {
+	durableAckKeyPath, keySource, err := writeDevRandomSecrets(options.root)
+	if err != nil {
 		return devClusterManifest{}, err
 	}
-	var durableAckKeyHex [sha256.Size * 2]byte
-	hex.Encode(durableAckKeyHex[:], durableAckKey[:])
-	clear(durableAckKey[:])
-	if err := writeDevExclusive(durableAckKeyPath, durableAckKeyHex[:]); err != nil {
-		clear(durableAckKeyHex[:])
-		return devClusterManifest{}, err
-	}
-	clear(durableAckKeyHex[:])
-	keySource := filepath.Join(options.root, "wal-key-source")
-	keyMaterial := make([]byte, 32)
-	if _, err := io.ReadFull(cryptorand.Reader, keyMaterial); err != nil {
-		return devClusterManifest{}, err
-	}
-	if err := writeDevExclusive(keySource, keyMaterial); err != nil {
-		return devClusterManifest{}, err
-	}
-	clear(keyMaterial)
 	m := devClusterManifest{Format: devClusterFormat, Nodes: uint8(options.replicas), NodeLog: options.nodeLog, ReadAuthority: newDevReadAuthority(options.readAuthority), ClientEndpoint: ports[0], CatalogPath: filepath.Join(options.root, "catalog.vibejson"), GatewayCertificate: credentials[gatewayIndex][0], GatewayKey: credentials[gatewayIndex][1], Roots: roots, AuthorizationPolicy: policyPath, HotShardCapacity: filepath.Join(options.root, "hot-shard-capacity.vibejson"), ReplicaControl: filepath.Join(options.root, "replica-control.vibejson"), DurableAckKey: durableAckKeyPath, GatewayNode: hex.EncodeToString(nodes[gatewayIndex][:]), GatewayControl: ports[1+options.replicas*12], Members: make([]devClusterMember, options.replicas), LedgerMembers: make([]devClusterMember, options.replicas), DataMembers: make([]devClusterMember, options.replicas)}
 	m.ClientCertificate, m.ClientKey = credentials[clientIndex][0], credentials[clientIndex][1]
 	m.ClientNode = hex.EncodeToString(nodes[clientIndex][:])
@@ -569,82 +551,58 @@ func completeDevCluster(options devClusterOptions, manifest devClusterManifest) 
 	} else if err != nil {
 		return err
 	}
-	raw, err := readDevFile(filepath.Join(options.root, "prepare-catalog-member-1.vibejson"), 1<<20)
+	loadRoleGroup := func(role string) (raftmember.GroupKey, error) {
+		raw, err := readDevFile(filepath.Join(options.root, "prepare-"+role+"-member-1.vibejson"), 1<<20)
+		if err != nil {
+			return raftmember.GroupKey{}, err
+		}
+		var p devPrepareManifest
+		if err := vibejson.Unmarshal(raw, &p); err != nil {
+			return raftmember.GroupKey{}, errors.Join(errDevCluster, err)
+		}
+		clusterID, err := decodeDev16(p.ClusterID)
+		if err != nil {
+			return raftmember.GroupKey{}, err
+		}
+		inc, err := decodeDev16(p.ClusterIncarnation)
+		if err != nil {
+			return raftmember.GroupKey{}, err
+		}
+		shardInc, err := decodeDev16(p.ShardIncarnation)
+		if err != nil {
+			return raftmember.GroupKey{}, err
+		}
+		gid, err := decodeDev16(p.GroupID)
+		if err != nil {
+			return raftmember.GroupKey{}, err
+		}
+		return raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: inc, TopologyRecoveryEpoch: 1, ShardIncarnation: shardInc, GroupID: gid}, nil
+	}
+	catalogGroup, err := loadRoleGroup("catalog")
 	if err != nil {
 		return err
 	}
-	var prepare devPrepareManifest
-	if err := vibejson.Unmarshal(raw, &prepare); err != nil {
-		return errors.Join(errDevCluster, err)
-	}
-	clusterID, err := decodeDev16(prepare.ClusterID)
+	ledgerGroup, err := loadRoleGroup("ledger")
 	if err != nil {
 		return err
 	}
-	clusterIncarnation, err := decodeDev16(prepare.ClusterIncarnation)
-	if err != nil {
-		return err
-	}
-	catalogShardIncarnation, err := decodeDev16(prepare.ShardIncarnation)
-	if err != nil {
-		return err
-	}
-	catalogGroupID, err := decodeDev16(prepare.GroupID)
-	if err != nil {
-		return err
-	}
-	ledgerRaw, err := readDevFile(filepath.Join(options.root, "prepare-ledger-member-1.vibejson"), 1<<20)
-	if err != nil {
-		return err
-	}
-	var ledgerPrepare devPrepareManifest
-	if err := vibejson.Unmarshal(ledgerRaw, &ledgerPrepare); err != nil {
-		return errors.Join(errDevCluster, err)
-	}
-	ledgerShardIncarnation, err := decodeDev16(ledgerPrepare.ShardIncarnation)
-	if err != nil {
-		return err
-	}
-	ledgerGroupID, err := decodeDev16(ledgerPrepare.GroupID)
-	if err != nil {
-		return err
-	}
-	if ledgerPrepare.ClusterID != prepare.ClusterID || ledgerPrepare.ClusterIncarnation != prepare.ClusterIncarnation {
+	if ledgerGroup.ClusterID != catalogGroup.ClusterID || ledgerGroup.ClusterIncarnation != catalogGroup.ClusterIncarnation {
 		return fmt.Errorf("%w: request-ledger group belongs to another cluster", errDevCluster)
 	}
-	dataRaw, err := readDevFile(filepath.Join(options.root, "prepare-data-member-1.vibejson"), 1<<20)
+	dataGroup, err := loadRoleGroup("data")
 	if err != nil {
 		return err
 	}
-	var dataPrepare devPrepareManifest
-	if err := vibejson.Unmarshal(dataRaw, &dataPrepare); err != nil {
-		return errors.Join(errDevCluster, err)
-	}
-	dataShardIncarnation, err := decodeDev16(dataPrepare.ShardIncarnation)
-	if err != nil {
-		return err
-	}
-	dataGroupID, err := decodeDev16(dataPrepare.GroupID)
-	if err != nil {
-		return err
-	}
-	if dataPrepare.ClusterID != prepare.ClusterID || dataPrepare.ClusterIncarnation != prepare.ClusterIncarnation {
+	if dataGroup.ClusterID != catalogGroup.ClusterID || dataGroup.ClusterIncarnation != catalogGroup.ClusterIncarnation {
 		return fmt.Errorf("%w: data group belongs to another cluster", errDevCluster)
 	}
-	catalogGroup := raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: 1, ShardIncarnation: catalogShardIncarnation, GroupID: catalogGroupID}
-	ledgerGroup := raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: 1, ShardIncarnation: ledgerShardIncarnation, GroupID: ledgerGroupID}
-	dataGroup := raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: 1, ShardIncarnation: dataShardIncarnation, GroupID: dataGroupID}
 	if _, err := os.Stat(manifest.CatalogPath); err == nil {
-		return validateExistingDevCatalog(
-			manifest.CatalogPath, manifest, catalogGroup, ledgerGroup, dataGroup,
-		)
+		return validateExistingDevCatalog(manifest.CatalogPath, manifest, catalogGroup, ledgerGroup, dataGroup)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return writeDevCatalog(
-		manifest, clusterID, clusterIncarnation,
-		catalogShardIncarnation, catalogGroupID,
-		ledgerShardIncarnation, ledgerGroupID,
-		dataShardIncarnation, dataGroupID,
-	)
+	return writeDevCatalog(manifest, catalogGroup.ClusterID, catalogGroup.ClusterIncarnation,
+		catalogGroup.ShardIncarnation, catalogGroup.GroupID,
+		ledgerGroup.ShardIncarnation, ledgerGroup.GroupID,
+		dataGroup.ShardIncarnation, dataGroup.GroupID)
 }

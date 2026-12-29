@@ -32,29 +32,15 @@ func openRF3ChildAdmissionStore(path string, manifest [32]byte, limit int, succe
 	if manifest == ([32]byte{}) || limit < 1 || limit > maxRF3SplitChildOperations {
 		return nil, slots, errRF3Serving
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, slots, errors.Join(errRF3Serving, err)
-	}
-	root, err := os.OpenRoot(path)
+	root, lock, err := openRF3LockedRoot(path, "child-preparations.lock")
 	if err != nil {
 		return nil, slots, err
 	}
-	store := &rf3ChildAdmissionStore{root: root, manifest: manifest, limit: limit}
+	store := &rf3ChildAdmissionStore{root: root, lock: lock, manifest: manifest, limit: limit}
 	closeError := func(err error) (*rf3ChildAdmissionStore, [maxRF3SplitChildOperations]rf3GroupChildPrepareSlot, error) {
 		return nil, slots, errors.Join(err, store.Close())
 	}
-	if info, err := root.Lstat("child-preparations.lock"); err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
-		return closeError(errors.Join(errRF3Serving, err))
-	}
-	store.lock, err = root.OpenFile("child-preparations.lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return closeError(err)
-	}
-	if err = storeio.LockWriter(store.lock); err != nil {
-		return closeError(err)
-	}
-	info, err = root.Lstat("child-preparations.state")
+	info, err := root.Lstat("child-preparations.state")
 	if errors.Is(err, os.ErrNotExist) {
 		if err = store.save(slots); err != nil {
 			return closeError(err)
@@ -156,28 +142,7 @@ func (store *rf3ChildAdmissionStore) save(slots [maxRF3SplitChildOperations]rf3G
 	// A failed publication poisons this handle; restart authenticates either
 	// old or new complete checkpoint before another admission is possible.
 	store.failed = true
-	if err := store.root.Remove("child-preparations.tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	file, err := store.root.OpenFile("child-preparations.tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	n, writeErr := file.Write(raw[:])
-	if writeErr == nil && n != len(raw) {
-		writeErr = io.ErrShortWrite
-	}
-	if err = errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
-		return err
-	}
-	if err = store.root.Rename("child-preparations.tmp", "child-preparations.state"); err != nil {
-		return err
-	}
-	directory, err := store.root.Open(".")
-	if err != nil {
-		return err
-	}
-	if err = errors.Join(directory.Sync(), directory.Close()); err != nil {
+	if err := writeRF3RootAtomic(store.root, "child-preparations.tmp", "child-preparations.state", raw[:]); err != nil {
 		return err
 	}
 	store.failed = false

@@ -108,33 +108,12 @@ func checkMemoryAndPageCache(p targetProbe, opts doctorOptions) DoctorFinding {
 		}
 	}
 
-	if len(crits) > 0 {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "memory_pagecache",
-			Target:      p.target.URL,
-			Summary:     "critical memory or page-cache pressure",
-			Detail:      strings.Join(append(crits, warns...), "; "),
-			Remediation: "increase node memory budget (--node-max-memory-bytes), scale out shards, or terminate heavy queries",
-		}
-	}
-	if len(warns) > 0 {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "memory_pagecache",
-			Target:      p.target.URL,
-			Summary:     "elevated memory or page-cache pressure",
-			Detail:      strings.Join(warns, "; "),
-			Remediation: "monitor page-cache eviction rate and memory share headroom; consider scaling capacity",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "memory_pagecache",
-		Target:  p.target.URL,
-		Summary: "memory and page-cache utilization within thresholds",
-		Detail:  strings.Join(info, ", "),
-	}
+	return doctorOutcome("memory_pagecache", p.target.URL, crits, warns,
+		"critical memory or page-cache pressure",
+		"increase node memory budget (--node-max-memory-bytes), scale out shards, or terminate heavy queries",
+		"elevated memory or page-cache pressure",
+		"monitor page-cache eviction rate and memory share headroom; consider scaling capacity",
+		"memory and page-cache utilization within thresholds", strings.Join(info, ", "))
 }
 
 func formatDiskGuardFinding(prefix string, freeBytes float64, hasFree bool, usedRatio float64, hasRatio bool) string {
@@ -209,32 +188,12 @@ func checkWALAndBackup(p targetProbe, opts doctorOptions, now time.Time) DoctorF
 		warns = append(warns, fmt.Sprintf("last backup error: %s", p.status.LastBackupError))
 	}
 
-	if len(crits) > 0 {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "wal_backup",
-			Target:      p.target.URL,
-			Summary:     "WAL archive or backup freshness critical",
-			Detail:      strings.Join(append(crits, warns...), "; "),
-			Remediation: "inspect PITR archive storage with 'vibedb cluster pitr status' and take a fresh consistent backup via 'vibedb cluster backup create'",
-		}
-	}
-	if len(warns) > 0 {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "wal_backup",
-			Target:      p.target.URL,
-			Summary:     "WAL retention or backup freshness warning",
-			Detail:      strings.Join(warns, "; "),
-			Remediation: "verify archive sink health and schedule a cluster backup soon",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "wal_backup",
-		Target:  p.target.URL,
-		Summary: "WAL retention and backup freshness OK",
-	}
+	return doctorOutcome("wal_backup", p.target.URL, crits, warns,
+		"WAL archive or backup freshness critical",
+		"inspect PITR archive storage with 'vibedb cluster pitr status' and take a fresh consistent backup via 'vibedb cluster backup create'",
+		"WAL retention or backup freshness warning",
+		"verify archive sink health and schedule a cluster backup soon",
+		"WAL retention and backup freshness OK", "")
 }
 
 // --- Check 7: TLS Certificate Expiry ---
@@ -288,34 +247,17 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 	}
 
 	if len(expiries) == 0 {
-		if p.isHTTPS {
+		switch {
+		case p.isHTTPS:
 			detail := "unable to inspect TLS peer certificate chain"
 			if p.tlsDialErr != nil {
 				detail = p.tlsDialErr.Error()
 			}
-			return DoctorFinding{
-				Status:      DoctorCRIT,
-				Check:       "tls_cert_expiry",
-				Target:      p.target.URL,
-				Summary:     "TLS certificate inspection failed",
-				Detail:      detail,
-				Remediation: "verify TLS listener configuration and network connectivity",
-			}
-		}
-		if !p.isLoopback {
-			return DoctorFinding{
-				Status:      DoctorWARN,
-				Check:       "tls_cert_expiry",
-				Target:      p.target.URL,
-				Summary:     "non-loopback endpoint using plaintext HTTP without TLS telemetry",
-				Remediation: "enable TLS/mTLS on non-loopback observability endpoints",
-			}
-		}
-		return DoctorFinding{
-			Status:  DoctorOK,
-			Check:   "tls_cert_expiry",
-			Target:  p.target.URL,
-			Summary: "loopback plaintext endpoint (no TLS certificates to verify)",
+			return doctorFinding(DoctorCRIT, "tls_cert_expiry", p.target.URL, "TLS certificate inspection failed", detail, "verify TLS listener configuration and network connectivity")
+		case !p.isLoopback:
+			return doctorFinding(DoctorWARN, "tls_cert_expiry", p.target.URL, "non-loopback endpoint using plaintext HTTP without TLS telemetry", "", "enable TLS/mTLS on non-loopback observability endpoints")
+		default:
+			return doctorFinding(DoctorOK, "tls_cert_expiry", p.target.URL, "loopback plaintext endpoint (no TLS certificates to verify)", "", "")
 		}
 	}
 
@@ -328,43 +270,17 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 
 	remaining := earliest.notAfter.Sub(now)
 	critWindow, warnWindow := tlsExpiryWindows(earliest.notBefore, earliest.notAfter, opts)
+	detail := fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339))
 
-	if remaining <= 0 {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "tls_cert_expiry",
-			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("TLS certificate EXPIRED (%s ago)", (-remaining).Truncate(time.Minute)),
-			Detail:      fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
-			Remediation: "rotate certificate immediately with 'vibedb cluster rotate-cert --reuse-key' and send SIGHUP to reload",
-		}
-	}
-	if remaining < critWindow {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "tls_cert_expiry",
-			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("TLS certificate expires in %.1f days (< %s)", remaining.Hours()/24, formatDoctorDays(critWindow)),
-			Detail:      fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
-			Remediation: "rotate certificate urgently with 'vibedb cluster rotate-cert --reuse-key' and reload via SIGHUP",
-		}
-	}
-	if remaining < warnWindow {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "tls_cert_expiry",
-			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("TLS certificate expires in %.1f days (< %s)", remaining.Hours()/24, formatDoctorDays(warnWindow)),
-			Detail:      fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
-			Remediation: "schedule certificate rotation with 'vibedb cluster rotate-cert --reuse-key' and SIGHUP reload",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "tls_cert_expiry",
-		Target:  p.target.URL,
-		Summary: fmt.Sprintf("TLS certificate valid for %.1f days", remaining.Hours()/24),
-		Detail:  fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
+	switch {
+	case remaining <= 0:
+		return doctorFinding(DoctorCRIT, "tls_cert_expiry", p.target.URL, fmt.Sprintf("TLS certificate EXPIRED (%s ago)", (-remaining).Truncate(time.Minute)), detail, "rotate certificate immediately with 'vibedb cluster rotate-cert --reuse-key' and send SIGHUP to reload")
+	case remaining < critWindow:
+		return doctorFinding(DoctorCRIT, "tls_cert_expiry", p.target.URL, fmt.Sprintf("TLS certificate expires in %.1f days (< %s)", remaining.Hours()/24, formatDoctorDays(critWindow)), detail, "rotate certificate urgently with 'vibedb cluster rotate-cert --reuse-key' and reload via SIGHUP")
+	case remaining < warnWindow:
+		return doctorFinding(DoctorWARN, "tls_cert_expiry", p.target.URL, fmt.Sprintf("TLS certificate expires in %.1f days (< %s)", remaining.Hours()/24, formatDoctorDays(warnWindow)), detail, "schedule certificate rotation with 'vibedb cluster rotate-cert --reuse-key' and SIGHUP reload")
+	default:
+		return doctorFinding(DoctorOK, "tls_cert_expiry", p.target.URL, fmt.Sprintf("TLS certificate valid for %.1f days", remaining.Hours()/24), detail, "")
 	}
 }
 
@@ -456,32 +372,12 @@ func checkQueryHealth(p targetProbe, opts doctorOptions) DoctorFinding {
 		warns = append(warns, fmt.Sprintf("OTel exporter dropped %.0f span(s)", dropped))
 	}
 
-	if len(crits) > 0 {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "query_health",
-			Target:      p.target.URL,
-			Summary:     "stuck transactions or critical query error rate detected",
-			Detail:      strings.Join(append(crits, warns...), "; "),
-			Remediation: "inspect '/debug/v1/stat_activity?cluster=true' and '/debug/v1/stat_statements?cluster=true'; cancel stuck sessions or address failing queries",
-		}
-	}
-	if len(warns) > 0 {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "query_health",
-			Target:      p.target.URL,
-			Summary:     "slow queries or elevated query error rate detected",
-			Detail:      strings.Join(warns, "; "),
-			Remediation: "review top slow/failing fingerprints via '/debug/v1/stat_statements?sort=total_time'",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "query_health",
-		Target:  p.target.URL,
-		Summary: "query latency, active transactions, and error rates healthy",
-	}
+	return doctorOutcome("query_health", p.target.URL, crits, warns,
+		"stuck transactions or critical query error rate detected",
+		"inspect '/debug/v1/stat_activity?cluster=true' and '/debug/v1/stat_statements?cluster=true'; cancel stuck sessions or address failing queries",
+		"slow queries or elevated query error rate detected",
+		"review top slow/failing fingerprints via '/debug/v1/stat_statements?sort=total_time'",
+		"query latency, active transactions, and error rates healthy", "")
 }
 
 func truncateSnippet(s string, maxLen int) string {

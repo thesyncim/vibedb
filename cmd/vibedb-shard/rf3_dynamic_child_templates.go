@@ -73,25 +73,11 @@ func openRF3DynamicChildTemplateCatalog(manifest rf3Manifest) (*rf3DynamicChildT
 	if err = syncRF3TemplateDirectory(parent); err != nil {
 		return nil, err
 	}
-	root, err := parent.OpenRoot(name)
+	root, lock, err := openRF3LockedRoot(filepath.Join(path, name), "templates.lock")
 	if err != nil {
 		return nil, err
 	}
-	result := &rf3DynamicChildTemplateCatalog{manifest: manifest, root: root, syncDirectory: syncRF3TemplateDirectory}
-	fail := func(cause error) (*rf3DynamicChildTemplateCatalog, error) {
-		return nil, errors.Join(cause, result.Close())
-	}
-	if info, err = root.Lstat("templates.lock"); err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fail(errors.Join(errRF3Serving, err))
-	}
-	result.lock, err = root.OpenFile("templates.lock", os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
-		return fail(err)
-	}
-	if err = storeio.LockWriter(result.lock); err != nil {
-		return fail(err)
-	}
-	return result, nil
+	return &rf3DynamicChildTemplateCatalog{manifest: manifest, root: root, lock: lock, syncDirectory: syncRF3TemplateDirectory}, nil
 }
 
 func syncRF3TemplateDirectory(root *os.Root) error {
@@ -196,24 +182,7 @@ func (catalog *rf3DynamicChildTemplateCatalog) Publish(preparation splitcontroll
 	}
 	defer operationRoot.Close()
 	base := "child-" + strconv.Itoa(int(preparation.Child()))
-	if err = operationRoot.Remove(base + ".tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return rf3SplitChildResources{}, err
-	}
-	f, err := operationRoot.OpenFile(base+".tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return rf3SplitChildResources{}, err
-	}
-	n, writeErr := f.Write(raw)
-	if writeErr == nil && n != len(raw) {
-		writeErr = io.ErrShortWrite
-	}
-	if err = errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
-		return rf3SplitChildResources{}, err
-	}
-	if err = operationRoot.Rename(base+".tmp", base+".template"); err != nil {
-		return rf3SplitChildResources{}, err
-	}
-	if err = catalog.syncDirectory(operationRoot); err != nil {
+	if err = writeRF3RootAtomic(operationRoot, base+".tmp", base+".template", raw); err != nil {
 		return rf3SplitChildResources{}, err
 	}
 	catalog.failed = false
@@ -291,19 +260,15 @@ func (catalog *rf3DynamicChildTemplateCatalog) openRecord(raw []byte, operation 
 	if sha256.Sum256(payload) != [32]byte(raw[len(payload):]) {
 		return rf3SplitChildResources{}, errRF3Serving
 	}
-	var record rf3DynamicChildTemplateRecord
-	if err := vibejson.Unmarshal(payload, &record); err != nil {
+	record, err := decodeCanonicalRF3[rf3DynamicChildTemplateRecord](payload)
+	if err != nil || record.Version != 1 || record.NodeIncarnation == 0 || record.NodeIncarnation != catalog.manifest.NodeIncarnation {
 		return rf3SplitChildResources{}, errors.Join(errRF3Serving, err)
-	}
-	canonical, err := vibejson.Marshal(&record)
-	if err != nil || !bytes.Equal(canonical, payload) || record.Version != 1 || record.NodeIncarnation == 0 || record.NodeIncarnation != catalog.manifest.NodeIncarnation {
-		return rf3SplitChildResources{}, errRF3Serving
 	}
 	preparation, err := splitcontroller.OpenChildPreparation(record.Preparation)
 	if err != nil || [32]byte(preparation.OperationID()) != operation || preparation.Child() != child {
 		return rf3SplitChildResources{}, errors.Join(errRF3Serving, err)
 	}
-	canonical, err = splitcontroller.AppendChildPreparation(nil, preparation)
+	canonical, err := splitcontroller.AppendChildPreparation(nil, preparation)
 	if err != nil || !bytes.Equal(canonical, record.Preparation) {
 		return rf3SplitChildResources{}, errRF3Serving
 	}

@@ -11,54 +11,35 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 )
 
+func doctorOutcome(check, target string, crits, warns []string, critSum, critRem, warnSum, warnRem, okSum, okDetail string) DoctorFinding {
+	switch {
+	case len(crits) > 0:
+		return DoctorFinding{Status: DoctorCRIT, Check: check, Target: target, Summary: critSum, Detail: strings.Join(append(crits, warns...), "; "), Remediation: critRem}
+	case len(warns) > 0:
+		return DoctorFinding{Status: DoctorWARN, Check: check, Target: target, Summary: warnSum, Detail: strings.Join(warns, "; "), Remediation: warnRem}
+	default:
+		return DoctorFinding{Status: DoctorOK, Check: check, Target: target, Summary: okSum, Detail: okDetail}
+	}
+}
+
+func doctorFinding(status DoctorStatus, check, target, summary, detail, remediation string) DoctorFinding {
+	return DoctorFinding{Status: status, Check: check, Target: target, Summary: summary, Detail: detail, Remediation: remediation}
+}
+
 // --- Check 1: Endpoint Reachability & Healthz/Readyz ---
 
 func checkEndpointHealth(p targetProbe) DoctorFinding {
-	if p.healthzErr != nil {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "endpoint_health",
-			Target:      p.target.URL,
-			Summary:     "endpoint unreachable",
-			Detail:      p.healthzErr.Error(),
-			Remediation: "verify node process liveness, network reachability, and TLS/mTLS credentials",
-		}
-	}
-	if p.healthzStatus != http.StatusOK {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "endpoint_health",
-			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("/healthz returned HTTP %d", p.healthzStatus),
-			Detail:      "node reports unhealthy or closing",
-			Remediation: "inspect node logs and restart or replace the unhealthy node",
-		}
-	}
-	if p.readyzErr != nil {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "endpoint_health",
-			Target:      p.target.URL,
-			Summary:     "/readyz probe failed",
-			Detail:      p.readyzErr.Error(),
-			Remediation: "check whether node is draining, starting up, or experiencing Raft unavailability",
-		}
-	}
-	if p.readyzStatus != http.StatusOK {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "endpoint_health",
-			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("/readyz returned HTTP %d (not ready)", p.readyzStatus),
-			Detail:      p.readyzBody,
-			Remediation: "node is live but not serving traffic; verify drain status or catalog/quorum readiness",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "endpoint_health",
-		Target:  p.target.URL,
-		Summary: "healthz and readyz OK",
+	switch {
+	case p.healthzErr != nil:
+		return doctorFinding(DoctorCRIT, "endpoint_health", p.target.URL, "endpoint unreachable", p.healthzErr.Error(), "verify node process liveness, network reachability, and TLS/mTLS credentials")
+	case p.healthzStatus != http.StatusOK:
+		return doctorFinding(DoctorCRIT, "endpoint_health", p.target.URL, fmt.Sprintf("/healthz returned HTTP %d", p.healthzStatus), "node reports unhealthy or closing", "inspect node logs and restart or replace the unhealthy node")
+	case p.readyzErr != nil:
+		return doctorFinding(DoctorWARN, "endpoint_health", p.target.URL, "/readyz probe failed", p.readyzErr.Error(), "check whether node is draining, starting up, or experiencing Raft unavailability")
+	case p.readyzStatus != http.StatusOK:
+		return doctorFinding(DoctorWARN, "endpoint_health", p.target.URL, fmt.Sprintf("/readyz returned HTTP %d (not ready)", p.readyzStatus), p.readyzBody, "node is live but not serving traffic; verify drain status or catalog/quorum readiness")
+	default:
+		return doctorFinding(DoctorOK, "endpoint_health", p.target.URL, "healthz and readyz OK", "", "")
 	}
 }
 
@@ -132,32 +113,12 @@ func checkRaftQuorum(p targetProbe) DoctorFinding {
 		}
 	}
 
-	if len(crits) > 0 {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "raft_quorum",
-			Target:      p.target.URL,
-			Summary:     "Raft quorum or apply health critical",
-			Detail:      strings.Join(append(crits, warns...), "; "),
-			Remediation: "check peer connectivity, disk I/O, and failed replicas; restore quorum before draining any additional nodes",
-		}
-	}
-	if len(warns) > 0 {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "raft_quorum",
-			Target:      p.target.URL,
-			Summary:     "Raft group health degraded",
-			Detail:      strings.Join(warns, "; "),
-			Remediation: "inspect under-replicated peers and Raft faults; run 'vibedb cluster nodes' to verify member health",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "raft_quorum",
-		Target:  p.target.URL,
-		Summary: "Raft quorum and apply progress healthy",
-	}
+	return doctorOutcome("raft_quorum", p.target.URL, crits, warns,
+		"Raft quorum or apply health critical",
+		"check peer connectivity, disk I/O, and failed replicas; restore quorum before draining any additional nodes",
+		"Raft group health degraded",
+		"inspect under-replicated peers and Raft faults; run 'vibedb cluster nodes' to verify member health",
+		"Raft quorum and apply progress healthy", "")
 }
 
 // --- Check 3: Leader Balance Skew ---
@@ -208,32 +169,13 @@ func checkLeaderBalance(probes []targetProbe, opts doctorOptions) DoctorFinding 
 		total, len(nodes), maxNode.count, maxNode.target, sharePct, minNode.count, minNode.target, ratio)
 
 	// Severe concentration: one node owns 100% of leaders across >=3 nodes and >=3 groups.
-	if len(nodes) >= 3 && total >= 3 && maxNode.count == total {
-		return DoctorFinding{
-			Status:      DoctorCRIT,
-			Check:       "leader_balance",
-			Target:      "cluster",
-			Summary:     fmt.Sprintf("all %d Raft leaders concentrated on %s", total, maxNode.target),
-			Detail:      detail,
-			Remediation: "verify peer health and run 'vibedb cluster rebalance' to redistribute Raft leadership",
-		}
-	}
-	if ratio >= opts.leaderSkewWarn && maxNode.count-minNode.count >= 2 {
-		return DoctorFinding{
-			Status:      DoctorWARN,
-			Check:       "leader_balance",
-			Target:      "cluster",
-			Summary:     fmt.Sprintf("leader balance skew detected (%.1f%% on %s)", sharePct, maxNode.target),
-			Detail:      detail,
-			Remediation: "run 'vibedb cluster rebalance' to even out Raft leadership across nodes",
-		}
-	}
-	return DoctorFinding{
-		Status:  DoctorOK,
-		Check:   "leader_balance",
-		Target:  "cluster",
-		Summary: "Raft leaders balanced across nodes",
-		Detail:  detail,
+	switch {
+	case len(nodes) >= 3 && total >= 3 && maxNode.count == total:
+		return doctorFinding(DoctorCRIT, "leader_balance", "cluster", fmt.Sprintf("all %d Raft leaders concentrated on %s", total, maxNode.target), detail, "verify peer health and run 'vibedb cluster rebalance' to redistribute Raft leadership")
+	case ratio >= opts.leaderSkewWarn && maxNode.count-minNode.count >= 2:
+		return doctorFinding(DoctorWARN, "leader_balance", "cluster", fmt.Sprintf("leader balance skew detected (%.1f%% on %s)", sharePct, maxNode.target), detail, "run 'vibedb cluster rebalance' to even out Raft leadership across nodes")
+	default:
+		return doctorFinding(DoctorOK, "leader_balance", "cluster", "Raft leaders balanced across nodes", detail, "")
 	}
 }
 
@@ -362,23 +304,8 @@ func checkVersionSkew(probes []targetProbe) DoctorFinding {
 
 	if parseOK && len(parsedNodes) >= 2 {
 		if _, err := clusterversion.Negotiate(parsedNodes); err != nil {
-			return DoctorFinding{
-				Status:      DoctorCRIT,
-				Check:       "version_skew",
-				Target:      "cluster",
-				Summary:     "incompatible protocol version skew across nodes",
-				Detail:      fmt.Sprintf("%v (%s)", err, strings.Join(parts, ", ")),
-				Remediation: "upgrade lagging nodes immediately to a mutually compatible release; verify with 'vibedb cluster version --check-peers'",
-			}
+			return doctorFinding(DoctorCRIT, "version_skew", "cluster", "incompatible protocol version skew across nodes", fmt.Sprintf("%v (%s)", err, strings.Join(parts, ", ")), "upgrade lagging nodes immediately to a mutually compatible release; verify with 'vibedb cluster version --check-peers'")
 		}
 	}
-
-	return DoctorFinding{
-		Status:      DoctorWARN,
-		Check:       "version_skew",
-		Target:      "cluster",
-		Summary:     fmt.Sprintf("version skew detected (%d distinct versions across %d nodes)", uniqueCurrent.Len(), len(observed)),
-		Detail:      strings.Join(parts, ", "),
-		Remediation: "complete the rolling upgrade so all nodes converge on the target binary version",
-	}
+	return doctorFinding(DoctorWARN, "version_skew", "cluster", fmt.Sprintf("version skew detected (%d distinct versions across %d nodes)", uniqueCurrent.Len(), len(observed)), strings.Join(parts, ", "), "complete the rolling upgrade so all nodes converge on the target binary version")
 }

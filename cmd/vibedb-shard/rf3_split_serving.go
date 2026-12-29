@@ -177,10 +177,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 					sourceNodes[replicaIndex] = route.Replicas[replicaIndex].Node
 				}
 				opener, openErr := newRF3SplitStreamOpener(
-					options.profile, options.deadline,
-					func(ctx context.Context, address string) (net.Conn, error) {
-						return (&net.Dialer{Timeout: rf3NetworkTimeout}).DialContext(ctx, "tcp", address)
-					}, catalog, plan, 8,
+					options.profile, options.deadline, rf3DialTCP, catalog, plan, 8,
 				)
 				if openErr != nil {
 					return nil, openErr
@@ -277,10 +274,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 			}, replay.Close), nil
 		}
 		opener, openErr := newRF3SplitStreamOpener(
-			options.profile, options.deadline,
-			func(ctx context.Context, address string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: rf3NetworkTimeout}).DialContext(ctx, "tcp", address)
-			}, catalog, plan, 8,
+			options.profile, options.deadline, rf3DialTCP, catalog, plan, 8,
 		)
 		if openErr != nil {
 			return nil, openErr
@@ -468,6 +462,10 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 	return result, nil
 }
 
+func rf3DialTCP(ctx context.Context, address string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: rf3NetworkTimeout}).DialContext(ctx, "tcp", address)
+}
+
 // A node-backed source has no per-group WAL handle. Authenticate the child
 // provider key against the physical log that actually retains its metadata.
 func loadRF3SplitChildWALKey(registry rf3ManifestSplitChildRegistry, source *preparedRF3Group) (raftstore.Key, error) {
@@ -477,30 +475,25 @@ func loadRF3SplitChildWALKey(registry rf3ManifestSplitChildRegistry, source *pre
 	if source.nodeOwner != nil {
 		return loadRF3SplitChildNodeWALKey(registry, source.nodeOwner)
 	}
-	key, err := loadRF3WALKey(registry.WAL.KeyID, registry.WAL.KeyMaterialPath)
-	if err != nil {
-		return raftstore.Key{}, err
-	}
-	key.Wrapped, err = source.wal.AuthenticatedWrappedKeyMetadata(key)
-	if err != nil {
-		clear(key.Material[:])
-		return raftstore.Key{}, fmt.Errorf("authenticate split child WAL key metadata: %w", err)
-	}
-	return key, nil
+	return loadAuthenticatedRF3WALKey(registry, "WAL", source.wal.AuthenticatedWrappedKeyMetadata)
 }
 
 func loadRF3SplitChildNodeWALKey(registry rf3ManifestSplitChildRegistry, owner *rf3NodeOwner) (raftstore.Key, error) {
 	if owner == nil || owner.store == nil {
 		return raftstore.Key{}, errRF3Serving
 	}
+	return loadAuthenticatedRF3WALKey(registry, "node WAL", owner.store.AuthenticatedWrappedKeyMetadata)
+}
+
+func loadAuthenticatedRF3WALKey(registry rf3ManifestSplitChildRegistry, label string, auth func(raftstore.Key) ([]byte, error)) (raftstore.Key, error) {
 	key, err := loadRF3WALKey(registry.WAL.KeyID, registry.WAL.KeyMaterialPath)
 	if err != nil {
 		return raftstore.Key{}, err
 	}
-	key.Wrapped, err = owner.store.AuthenticatedWrappedKeyMetadata(key)
+	key.Wrapped, err = auth(key)
 	if err != nil {
 		clear(key.Material[:])
-		return raftstore.Key{}, fmt.Errorf("authenticate split child node WAL key metadata: %w", err)
+		return raftstore.Key{}, fmt.Errorf("authenticate split child %s key metadata: %w", label, err)
 	}
 	return key, nil
 }

@@ -76,7 +76,7 @@ func (router coldRF3GrantAuthorityRouter) InstallTransitionGrant(grant membershi
 
 func bootstrapPreparedRF3Groups(
 	parent context.Context, bootstrap bootstrapRF3Manifest, members []rf3Manifest,
-) (resultErr error) {
+) error {
 	if parent == nil || len(members) < 2 || len(members) != len(bootstrap.Groups) {
 		return errInvalidBootstrapRF3Manifest
 	}
@@ -95,6 +95,70 @@ func bootstrapPreparedRF3Groups(
 	if len(pending) == 0 {
 		return servePreparedRF3(parent, combined)
 	}
+	authorities := make(coldRF3GrantAuthorityRouter, len(members))
+	for _, member := range members {
+		base, _, loadErr := loadRF3RetainedIdentities(member)
+		if loadErr != nil {
+			return loadErr
+		}
+		target := member.EnrolledTarget
+		if target == nil {
+			return errInvalidBootstrapRF3Manifest
+		}
+		group := groupFromBinding(base.Binding)
+		authorities[group] = coldRF3GrantAuthority{group: group, members: member.Members, target: *target}
+	}
+	grantRouter, err := openDurableRF3GrantRouter(combined.groupBundles(), authorities)
+	if err != nil {
+		return err
+	}
+	return runColdRF3Bootstrap(parent, bootstrap, combined, members, pending, true, grantRouter,
+		func(profile *rafttransport.PeerTLS, _ *serviceauthz.Policy, deadline rafttransport.DeadlineFunc,
+			prepared []*preparedColdRF3Group, complete chan<- struct{}) ([]shardcontrol.Route, func(), error) {
+			services := make([]snapshottransfer.GroupBootstrapControlService, len(prepared))
+			for i, group := range prepared {
+				services[i] = snapshottransfer.GroupBootstrapControlService{Group: group.group, Service: group.service}
+			}
+			completed := make(map[raftmember.GroupKey]struct{}, len(prepared))
+			var completeMu sync.Mutex
+			bootstrapControl, err := snapshottransfer.NewGroupBootstrapControlRegistry(
+				snapshottransfer.GroupBootstrapControlRegistryOptions{
+					TrustDomain: profile.LocalIdentity().TrustDomain, Services: services,
+					ReadDeadline: deadline, MaxConnections: min(8, len(services)),
+					Complete: func(group raftmember.GroupKey) {
+						completeMu.Lock()
+						completed[group] = struct{}{}
+						all := len(completed) == len(services)
+						completeMu.Unlock()
+						if all {
+							select {
+							case complete <- struct{}{}:
+							default:
+							}
+						}
+					},
+				},
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			return []shardcontrol.Route{
+				{Discriminator: snapshottransfer.BootstrapRequestDiscriminator(), Handler: bootstrapControl},
+			}, nil, nil
+		})
+}
+
+func runColdRF3Bootstrap(
+	parent context.Context,
+	bootstrap bootstrapRF3Manifest,
+	combined rf3Manifest,
+	members []rf3Manifest,
+	pending []int,
+	strictGroup bool,
+	grants shardservice.TransitionGrantInstaller,
+	extraRoutes func(*rafttransport.PeerTLS, *serviceauthz.Policy, rafttransport.DeadlineFunc,
+		[]*preparedColdRF3Group, chan<- struct{}) ([]shardcontrol.Route, func(), error),
+) (resultErr error) {
 	migrationBudget, err := openRF3MigrationBudget(combined)
 	if err != nil {
 		return err
@@ -127,8 +191,11 @@ func bootstrapPreparedRF3Groups(
 	}
 	defer listener.Close()
 	deadline := func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) }
-	prepared := make([]*preparedColdRF3Group, 0, len(pending))
-	host, err := multiraft.NewHost(rf3HostLimitsForGroups(len(pending)))
+	limits := rf3HostLimits()
+	if strictGroup {
+		limits = rf3HostLimitsForGroups(len(pending))
+	}
+	host, err := multiraft.NewHost(limits)
 	if err != nil {
 		return err
 	}
@@ -138,92 +205,48 @@ func bootstrapPreparedRF3Groups(
 			resultErr = errors.Join(resultErr, host.Close())
 		}
 	}()
+	prepared := make([]*preparedColdRF3Group, 0, len(pending))
 	defer func() {
 		for _, group := range prepared {
 			resultErr = errors.Join(resultErr, group.close())
 		}
 	}()
-	authorities := make(coldRF3GrantAuthorityRouter, len(pending))
-	services := make([]snapshottransfer.GroupBootstrapControlService, 0, len(pending))
-	// A killed io_uring owner can retain a kernel file reference briefly after
-	// waitpid. Share the serving startup lock budget across every cold group;
-	// recovery is still attempted only once, after acquiring the real lock.
-	openOptions := sqldriver.ReplicatedOpenOptions{WriterLockContext: parent,
-		WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait)}
+	openOptions := sqldriver.ReplicatedOpenOptions{
+		WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait),
+	}
 	for _, index := range pending {
-		group, prepareErr := prepareColdRF3Group(bootstrap.withGroup(bootstrap.Groups[index]),
-			members[index], profile, gate, deadline, host, openOptions, migrationBudget, true)
+		b := bootstrap
+		if strictGroup {
+			b = bootstrap.withGroup(bootstrap.Groups[index])
+		}
+		group, prepareErr := prepareColdRF3Group(b, members[index], profile, gate, deadline, host, openOptions, migrationBudget, strictGroup)
 		if prepareErr != nil {
 			return prepareErr
 		}
 		prepared = append(prepared, group)
-		authorities[group.group] = group.authority
-		services = append(services, snapshottransfer.GroupBootstrapControlService{
-			Group: group.group, Service: group.service,
-		})
 	}
-	for _, member := range members {
-		base, _, loadErr := loadRF3RetainedIdentities(member)
-		if loadErr != nil {
-			return loadErr
-		}
-		group := groupFromBinding(base.Binding)
-		if _, found := authorities[group]; !found {
-			target := member.EnrolledTarget
-			if target == nil {
-				return errInvalidBootstrapRF3Manifest
-			}
-			authorities[group] = coldRF3GrantAuthority{group: group, members: member.Members, target: *target}
-		}
-	}
-	grantRouter, err := openDurableRF3GrantRouter(combined.groupBundles(), authorities)
+	membershipControl, err := shardservice.NewMembershipGrantControlService(grants, policy, deadline, deadline)
 	if err != nil {
 		return err
 	}
-	membershipControl, err := shardservice.NewMembershipGrantControlService(
-		grantRouter, policy, deadline, deadline,
-	)
-	if err != nil {
-		return err
+	metricsProvider := &coldRF3MetricsProvider{}
+	if strictGroup {
+		metricsProvider.groups = prepared
 	}
 	metricsControl, err := servicemetrics.NewService(servicemetrics.ServiceOptions{
-		Provider: &coldRF3MetricsProvider{groups: prepared},
+		Provider: metricsProvider,
 		Authorize: func(identity rafttransport.PeerIdentity) bool {
-			return policy.Check(identity.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow
-		}, ReadDeadline: deadline, WriteDeadline: deadline,
+			return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
+				policy.Check(identity.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow
+		},
+		ReadDeadline: deadline, WriteDeadline: deadline,
 	})
 	if err != nil {
 		return err
 	}
-	complete := make(chan struct{}, 1)
-	completed := make(map[raftmember.GroupKey]struct{}, len(prepared))
-	var completeMu sync.Mutex
-	bootstrapControl, err := snapshottransfer.NewGroupBootstrapControlRegistry(
-		snapshottransfer.GroupBootstrapControlRegistryOptions{
-			TrustDomain: profile.LocalIdentity().TrustDomain, Services: services,
-			ReadDeadline: deadline, MaxConnections: min(8, len(services)),
-			Complete: func(group raftmember.GroupKey) {
-				completeMu.Lock()
-				completed[group] = struct{}{}
-				all := len(completed) == len(services)
-				completeMu.Unlock()
-				if all {
-					select {
-					case complete <- struct{}{}:
-					default:
-					}
-				}
-			},
-		},
-	)
-	if err != nil {
-		return err
-	}
-	var capacityRevision atomic.Uint64
 	physicalCapacity := uint64(0)
 	for _, index := range pending {
-		configured := int64(members[index].WAL.Options.MaxFileBytes)
-		configured = max(configured, int64(raftstore.DefaultMaxFileBytes))
+		configured := max(int64(members[index].WAL.Options.MaxFileBytes), int64(raftstore.DefaultMaxFileBytes))
 		if configured <= 0 {
 			return replicacontrol.ErrCapacityUnavailable
 		}
@@ -233,13 +256,18 @@ func bootstrapPreparedRF3Groups(
 			return replicacontrol.ErrCapacityUnavailable
 		}
 	}
+	var capacityRevision atomic.Uint64
 	capacityDirectory, err := (*rf3SchemaActivator)(nil).newCapacitySourceDirectory(prepared, nil,
 		func(ctx context.Context, _ replicacontrol.CapacityRequest, samples []replicacontrol.CapacitySourceSample) (replicacontrol.NodeCapacity, error) {
 			if len(samples) == 0 {
 				return replicacontrol.NodeCapacity{}, replicacontrol.ErrCapacityUnavailable
 			}
-			return RF3CapacityNodeFromPhysical(ctx, profile.LocalIdentity().Node,
-				samples[0].Identity.NodeIncarnation, physicalCapacity, migrationBudget, &capacityRevision, samples)
+			inc := samples[0].Identity.NodeIncarnation
+			if !strictGroup && members[0].EnrolledTarget != nil {
+				inc = members[0].EnrolledTarget.NodeIncarnation
+			}
+			return RF3CapacityNodeFromPhysical(ctx, profile.LocalIdentity().Node, inc,
+				physicalCapacity, migrationBudget, &capacityRevision, samples)
 		})
 	if err != nil {
 		return err
@@ -262,17 +290,25 @@ func bootstrapPreparedRF3Groups(
 			}
 			return false
 		},
-		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: min(8, len(prepared)),
+		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: max(4, min(8, len(prepared))),
 	})
 	if err != nil {
 		return err
 	}
-	controlMux, err := shardcontrol.New(
-		shardcontrol.Route{Discriminator: shardservice.MembershipGrantRequestDiscriminator(), Handler: membershipControl},
-		shardcontrol.Route{Discriminator: servicemetrics.RequestDiscriminator(), Handler: metricsControl},
-		shardcontrol.Route{Discriminator: snapshottransfer.BootstrapRequestDiscriminator(), Handler: bootstrapControl},
-		shardcontrol.Route{Discriminator: replicacontrol.CapacityRequestDiscriminator(), Handler: capacityControl},
-	)
+	complete := make(chan struct{}, 1)
+	moreRoutes, cleanup, err := extraRoutes(profile, policy, deadline, prepared, complete)
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	routes := append([]shardcontrol.Route{
+		{Discriminator: shardservice.MembershipGrantRequestDiscriminator(), Handler: membershipControl},
+		{Discriminator: replicacontrol.CapacityRequestDiscriminator(), Handler: capacityControl},
+		{Discriminator: servicemetrics.RequestDiscriminator(), Handler: metricsControl},
+	}, moreRoutes...)
+	controlMux, err := shardcontrol.New(routes...)
 	if err != nil {
 		return err
 	}
@@ -288,7 +324,12 @@ func bootstrapPreparedRF3Groups(
 			}
 		})
 	}()
-	fmt.Fprintf(os.Stderr, "vibedb-shard RF3 cold bootstrap ready groups=%d control=%s\n", len(members), listener.Addr())
+	if strictGroup {
+		fmt.Fprintf(os.Stderr, "vibedb-shard RF3 cold bootstrap ready groups=%d control=%s\n", len(members), listener.Addr())
+	} else {
+		fmt.Fprintf(os.Stderr, "vibedb-shard RF3 cold bootstrap ready member=%d control=%s\n",
+			prepared[0].authority.target.MemberID, listener.Addr())
+	}
 	select {
 	case <-parent.Done():
 		stopControl(context.Cause(parent))

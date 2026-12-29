@@ -7,12 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -74,27 +74,9 @@ type prepareRF3Manifest struct {
 	TargetMember *prepareRF3Member `json:"-"`
 }
 
-type prepareRF3SplitControl struct {
-	MaxRecords           int                     `json:"max_records"`
-	MaxFileBytes         int64                   `json:"max_file_bytes"`
-	Grants               []prepareRF3ActionGrant `json:"grants"`
-	MaxChildOperations   int                     `json:"max_child_operations"`
-	StageCheckpointBytes uint64                  `json:"stage_checkpoint_bytes"`
-}
-
-type prepareRF3ActionGrant struct {
-	NodeID  string `json:"node_id"`
-	Actions uint16 `json:"actions"`
-}
-
-type prepareRF3Authority struct {
-	ActivePolicyGeneration uint64 `json:"active_policy_generation"`
-	ProtectionEpoch        uint64 `json:"protection_epoch"`
-	OwnershipEpoch         uint64 `json:"ownership_epoch"`
-	SchemaGeneration       uint64 `json:"schema_generation"`
-	RoutingVersion         uint64 `json:"routing_version"`
-	RouteGeneration        uint64 `json:"route_generation"`
-}
+type prepareRF3SplitControl = rf3spec.SplitControl
+type prepareRF3ActionGrant = rf3spec.ActionGrant
+type prepareRF3Authority = rf3spec.Authority
 
 type prepareRF3WAL struct {
 	KeyID           string `json:"key_id"`
@@ -107,27 +89,38 @@ type prepareRF3WAL struct {
 	MaxLiveBytes    int64  `json:"max_live_bytes"`
 }
 
-type prepareRF3Apply struct {
-	MaxSessions                      uint64   `json:"max_sessions"`
-	RetryWindow                      uint16   `json:"retry_window"`
-	MaxTables                        int      `json:"max_collections"`
-	MaxDocuments                     int      `json:"max_documents"`
-	MaxBytes                         int64    `json:"max_bytes"`
-	ShardKeys                        []string `json:"shard_keys"`
-	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
-	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
-	RequestLedgerRangeStart          string   `json:"request_ledger_range_start"`
-	RequestLedgerRangeEnd            string   `json:"request_ledger_range_end"`
-	RequestLedgerRangeIdentity       string   `json:"request_ledger_range_identity"`
+func (w prepareRF3WAL) bounds() rf3spec.WALBounds {
+	return rf3spec.WALBounds{
+		MaxFileBytes: w.MaxFileBytes, MaxRecordBytes: w.MaxRecordBytes,
+		MaxRecords: w.MaxRecords, MaxEntries: w.MaxEntries, MaxLiveBytes: w.MaxLiveBytes,
+	}
 }
 
-type prepareRF3Member struct {
-	MemberID      uint64 `json:"member_id"`
-	NodeID        string `json:"node_id"`
-	PeerAddress   string `json:"peer_address"`
-	StoreID       string `json:"store_id,omitempty"`
-	NativeAddress string `json:"native_address,omitempty"`
+func (w prepareRF3WAL) options() raftstore.Options {
+	return raftstore.Options{
+		MaxFileBytes: w.MaxFileBytes, MaxRecordBytes: w.MaxRecordBytes,
+		MaxRecords: w.MaxRecords, MaxEntries: w.MaxEntries, MaxLiveBytes: w.MaxLiveBytes,
+	}
 }
+
+type persistedRF3SplitChildWAL struct {
+	KeyID           string `json:"key_id"`
+	KeyMaterialPath string `json:"key_material_path"`
+	rf3spec.WALBounds
+}
+
+type persistedRF3WAL struct {
+	Path            string `json:"path"`
+	KeyID           string `json:"key_id"`
+	KeyMaterialPath string `json:"key_material_path"`
+	rf3spec.WALBounds
+}
+
+type prepareRF3Apply = rf3spec.Apply
+type prepareRF3Member = rf3spec.Member
+
+type persistedRF3Member = prepareRF3Member
+type persistedRF3ActionGrant = prepareRF3ActionGrant
 
 type persistedRF3Manifest struct {
 	NodeLog             *rf3NodeLogManifest        `json:"node_log,omitempty"`
@@ -167,16 +160,6 @@ type persistedRF3SplitChildRegistry struct {
 	Members              []persistedRF3Member                      `json:"members"`
 }
 
-type persistedRF3SplitChildWAL struct {
-	KeyID           string `json:"key_id"`
-	KeyMaterialPath string `json:"key_material_path"`
-	MaxFileBytes    int64  `json:"max_file_bytes"`
-	MaxRecordBytes  int    `json:"max_record_bytes"`
-	MaxRecords      uint64 `json:"max_records"`
-	MaxEntries      uint64 `json:"max_entries"`
-	MaxLiveBytes    int64  `json:"max_live_bytes"`
-}
-
 type persistedRF3SplitChildApply struct {
 	MaxSessions                      uint64   `json:"max_sessions"`
 	RetryWindow                      uint16   `json:"retry_window"`
@@ -192,11 +175,6 @@ type persistedRF3SplitChildApply struct {
 	ShardKeys                        []string `json:"shard_keys"`
 	TupleVersion                     uint32   `json:"tuple_version"`
 	MapperVersion                    uint32   `json:"mapper_version"`
-}
-
-type persistedRF3ActionGrant struct {
-	NodeID  string `json:"node_id"`
-	Actions uint16 `json:"actions"`
 }
 
 type persistedRF3GroupRoute struct {
@@ -215,16 +193,6 @@ type persistedRF3GroupRoute struct {
 	MembershipGrantPath   string `json:"membership_grant_path"`
 }
 
-type persistedRF3WAL struct {
-	Path            string `json:"path"`
-	KeyID           string `json:"key_id"`
-	KeyMaterialPath string `json:"key_material_path"`
-	MaxFileBytes    int64  `json:"max_file_bytes"`
-	MaxRecordBytes  int    `json:"max_record_bytes"`
-	MaxRecords      uint64 `json:"max_records"`
-	MaxEntries      uint64 `json:"max_entries"`
-	MaxLiveBytes    int64  `json:"max_live_bytes"`
-}
 type persistedRF3SQL struct {
 	Path              string `json:"path"`
 	IdentityPath      string `json:"identity_path"`
@@ -243,13 +211,6 @@ type persistedRF3ReplicaControl struct {
 	MaxSourceDiskBytes     uint64                     `json:"max_source_disk_bytes"`
 	SourceChunkBytes       uint32                     `json:"source_chunk_bytes"`
 	Migration              rf3ManifestMigrationBudget `json:"migration_budget"`
-}
-type persistedRF3Member struct {
-	MemberID      uint64 `json:"member_id"`
-	NodeID        string `json:"node_id"`
-	PeerAddress   string `json:"peer_address"`
-	StoreID       string `json:"store_id,omitempty"`
-	NativeAddress string `json:"native_address,omitempty"`
 }
 
 func runPrepareRF3(args []string) int {
@@ -279,13 +240,9 @@ func loadPrepareRF3Manifest(path string) (prepareRF3Manifest, error) {
 	if err != nil {
 		return prepareRF3Manifest{}, errors.Join(errPrepareRF3, err)
 	}
-	var result prepareRF3Manifest
-	if err := vibejson.Unmarshal(raw, &result); err != nil {
+	result, err := decodeCanonicalRF3[prepareRF3Manifest](raw)
+	if err != nil {
 		return result, errors.Join(errPrepareRF3, err)
-	}
-	canonical, err := vibejson.Marshal(&result)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return result, errPrepareRF3
 	}
 	return result, nil
 }
@@ -684,9 +641,6 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 		(!input.DevelopmentOnly || len(input.Members) != 1) {
 		return bad()
 	}
-	if input.DevelopmentOnly && len(input.Members) != 1 {
-		return bad()
-	}
 	var nodes [3]rafttransport.NodeID
 	found := false
 	for i, member := range input.Members {
@@ -770,7 +724,7 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 		clear(material)
 		return bad()
 	}
-	o := raftstore.Options{MaxFileBytes: input.WAL.MaxFileBytes, MaxRecordBytes: input.WAL.MaxRecordBytes, MaxRecords: input.WAL.MaxRecords, MaxEntries: input.WAL.MaxEntries, MaxLiveBytes: input.WAL.MaxLiveBytes}
+	o := input.WAL.options()
 	ap, err := prepareRF3ApplyOptions(input.Apply)
 	if err != nil {
 		clear(material)
@@ -820,18 +774,8 @@ func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOpt
 
 func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.NodeID, p preparedRF3Paths) persistedRF3Manifest {
 	childRoot := filepath.Join(input.Root, "split-children")
-	wal := persistedRF3WAL{
-		Path: p.wal, KeyID: input.WAL.KeyID, KeyMaterialPath: p.key,
-		MaxFileBytes: input.WAL.MaxFileBytes, MaxRecordBytes: input.WAL.MaxRecordBytes,
-		MaxRecords: input.WAL.MaxRecords, MaxEntries: input.WAL.MaxEntries,
-		MaxLiveBytes: input.WAL.MaxLiveBytes,
-	}
-	childWAL := persistedRF3SplitChildWAL{
-		KeyID: input.WAL.KeyID, KeyMaterialPath: p.key,
-		MaxFileBytes: input.WAL.MaxFileBytes, MaxRecordBytes: input.WAL.MaxRecordBytes,
-		MaxRecords: input.WAL.MaxRecords, MaxEntries: input.WAL.MaxEntries,
-		MaxLiveBytes: input.WAL.MaxLiveBytes,
-	}
+	wal := persistedRF3WAL{Path: p.wal, KeyID: input.WAL.KeyID, KeyMaterialPath: p.key, WALBounds: input.WAL.bounds()}
+	childWAL := persistedRF3SplitChildWAL{KeyID: input.WAL.KeyID, KeyMaterialPath: p.key, WALBounds: input.WAL.bounds()}
 	childApply := persistedRF3SplitChildApply{
 		MaxSessions: input.Apply.MaxSessions, RetryWindow: input.Apply.RetryWindow,
 		MaxTables: input.Apply.MaxTables, MaxDocuments: input.Apply.MaxDocuments,
@@ -932,22 +876,12 @@ func decodeRF3FixedHex(value string, dst []byte, allowZero bool) bool {
 	return false
 }
 func readPrepareRF3File(path string, maximum int) ([]byte, error) {
-	f, err := os.Open(path)
+	b, err := readRF3BoundedFile(path, maximum)
 	if err != nil {
+		if errors.Is(err, errRF3Serving) {
+			return nil, errPrepareRF3
+		}
 		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(maximum) {
-		return nil, errPrepareRF3
-	}
-	b := make([]byte, info.Size())
-	if _, err = io.ReadFull(f, b); err != nil {
-		return nil, err
-	}
-	var extra [1]byte
-	if n, e := f.Read(extra[:]); n != 0 || !errors.Is(e, io.EOF) {
-		return nil, errPrepareRF3
 	}
 	return b, nil
 }

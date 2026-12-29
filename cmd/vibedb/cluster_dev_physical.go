@@ -48,6 +48,33 @@ type devPhysicalRole struct {
 // designated controller (node zero) additionally owns membership and backup.
 // Other frontends can forward schema requests; only node zero owns recovery
 // and performs the authenticated schema operations.
+func writeDevRandomSecrets(root string) (ackPath, keySource string, err error) {
+	ackPath = filepath.Join(root, "durable-ack-key")
+	var ack [32]byte
+	if _, err = io.ReadFull(cryptorand.Reader, ack[:]); err != nil {
+		return "", "", err
+	}
+	var ackHex [64]byte
+	hex.Encode(ackHex[:], ack[:])
+	clear(ack[:])
+	err = writeDevExclusive(ackPath, ackHex[:])
+	clear(ackHex[:])
+	if err != nil {
+		return "", "", err
+	}
+	keySource = filepath.Join(root, "wal-key-source")
+	var keyMaterial [32]byte
+	if _, err = io.ReadFull(cryptorand.Reader, keyMaterial[:]); err != nil {
+		return "", "", err
+	}
+	err = writeDevExclusive(keySource, keyMaterial[:])
+	clear(keyMaterial[:])
+	if err != nil {
+		return "", "", err
+	}
+	return ackPath, keySource, nil
+}
+
 func writeDevPhysicalPolicy(path string, storage, gateways []rafttransport.NodeID, client rafttransport.NodeID, controller bool) error {
 	if len(storage) == 0 || len(gateways) == 0 || client == (rafttransport.NodeID{}) {
 		return errDevCluster
@@ -210,29 +237,10 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	if err := writeDevPhysicalPolicy(policyPath, storageNodes, gatewayNodes, clientNode, true); err != nil {
 		return devClusterManifest{}, err
 	}
-	ackPath := filepath.Join(options.root, "durable-ack-key")
-	var ack [32]byte
-	if _, err := io.ReadFull(cryptorand.Reader, ack[:]); err != nil {
+	ackPath, keySource, err := writeDevRandomSecrets(options.root)
+	if err != nil {
 		return devClusterManifest{}, err
 	}
-	ackHex := make([]byte, hex.EncodedLen(len(ack)))
-	hex.Encode(ackHex, ack[:])
-	clear(ack[:])
-	if err := writeDevExclusive(ackPath, ackHex); err != nil {
-		clear(ackHex)
-		return devClusterManifest{}, err
-	}
-	clear(ackHex)
-	keySource := filepath.Join(options.root, "wal-key-source")
-	keyMaterial := make([]byte, 32)
-	if _, err := io.ReadFull(cryptorand.Reader, keyMaterial); err != nil {
-		return devClusterManifest{}, err
-	}
-	if err := writeDevExclusive(keySource, keyMaterial); err != nil {
-		clear(keyMaterial)
-		return devClusterManifest{}, err
-	}
-	clear(keyMaterial)
 
 	frontend := make([]string, physical)
 	for i := range frontend {
