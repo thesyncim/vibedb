@@ -62,13 +62,7 @@ type scalar struct {
 	raw  []byte // original JSON bytes, for projection passthrough and containers
 }
 
-// classifyRawInto classifies one extracted cell with caller-owned decoded-string
-// storage. An invalid RawValue (the absence convention of AppendField /
-// AppendPointer) and an explicit JSON null both classify as kindNull, so absent
-// and null paths are indistinguishable to every downstream operation, as
-// documented.
-// The caller must reserve enough capacity before the first call if previously
-// returned escaped-string views must survive later calls.
+// classifyRawInto classifies one extracted cell using caller-owned scratch.
 func classifyRawInto(r vibejson.RawValue, scratch *[]byte) scalar {
 	b := r.Bytes()
 	if len(b) == 0 {
@@ -87,6 +81,9 @@ func classifyRawInto(r vibejson.RawValue, scratch *[]byte) scalar {
 		}
 		return s
 	case document.String:
+		if scratch == nil && len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+			return scalar{kind: kindString, sval: byteview.String(b[1 : len(b)-1]), raw: b}
+		}
 		if content, clean := r.StringBytes(); clean {
 			return scalar{kind: kindString, sval: byteview.String(content), raw: b}
 		}

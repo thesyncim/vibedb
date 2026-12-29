@@ -91,7 +91,7 @@ func (p *plan) selectsRow(e *Exec, raw []byte) (selected, complete bool, err err
 		need += escaped
 	}
 	w.text = w.text[:0]
-	if err := ctx.classifyColumns(p, p.filterCols, &w.text, need, false, w); err != nil {
+	if err := ctx.classifyColumns(p, p.filterCols, &w.text, need, 0, false, w); err != nil {
 		return false, true, err
 	}
 	rows, err := p.selectRows(ctx, nil, false, w)

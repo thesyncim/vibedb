@@ -29,24 +29,50 @@ func skipFlatJSONWS(raw []byte, i int) int {
 	return i
 }
 
+// skipFlatJSONContainer advances past a trusted '{'/']' container (ASCII +2).
+func skipFlatJSONContainer(raw []byte, i int) int {
+	var stack [64]byte
+	if i >= len(raw) || (raw[i] != '{' && raw[i] != '[') {
+		return -1
+	}
+	stack[0], i = raw[i]+2, i+1
+	for sp := 1; i < len(raw); i++ {
+		switch b := raw[i]; b {
+		case '"':
+			for i++; i < len(raw) && raw[i] != '"'; i++ {
+				if raw[i] == '\\' {
+					i++
+				}
+			}
+			if i >= len(raw) {
+				return -1
+			}
+		case '{', '[':
+			if sp >= len(stack) {
+				return -1
+			}
+			stack[sp], sp = b+2, sp+1
+		case '}', ']':
+			if sp == 0 || stack[sp-1] != b {
+				return -1
+			}
+			if sp--; sp == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
 // findFlatObjectKeyLastWins scans a trusted top-level JSON object for key
-// without allocating or constructing a vibejson trustedSeeker. It enforces
-// exact last-wins duplicate-key semantics and returns ok=false on nested
-// containers, escaped keys, or unexpected syntax so callers fall back to
-// CompiledPointer.GetRawTrusted.
+// without allocating; skips nested containers and falls back on escaped keys.
 func findFlatObjectKeyLastWins(raw []byte, key string) (resolved []byte, found bool, ok bool) {
 	n := len(raw)
-	i := 0
-	if i < n && raw[i] <= ' ' {
-		i = skipFlatJSONWS(raw, i)
-	}
+	i := skipFlatJSONWS(raw, 0)
 	if i >= n || raw[i] != '{' {
 		return nil, false, false
 	}
-	i++
-	if i < n && raw[i] <= ' ' {
-		i = skipFlatJSONWS(raw, i)
-	}
+	i = skipFlatJSONWS(raw, i+1)
 	if i < n && raw[i] == '}' {
 		return nil, false, true
 	}
@@ -60,51 +86,36 @@ func findFlatObjectKeyLastWins(raw []byte, key string) (resolved []byte, found b
 			return nil, false, false
 		}
 		kStart := i + 1
-		i = kStart
-		for i < n {
-			b := raw[i]
-			if b == '"' {
-				break
-			}
-			if b == '\\' {
+		for i = kStart; i < n && raw[i] != '"'; i++ {
+			if raw[i] == '\\' {
 				return nil, false, false
 			}
-			i++
 		}
 		if i >= n {
 			return nil, false, false
 		}
 		match := i-kStart == keyLen && (keyLen == 0 || (raw[kStart] == keyFirst && string(raw[kStart:i]) == key))
-		i++
-		if i < n && raw[i] <= ' ' {
-			i = skipFlatJSONWS(raw, i)
-		}
+		i = skipFlatJSONWS(raw, i+1)
 		if i >= n || raw[i] != ':' {
 			return nil, false, false
 		}
-		i++
-		if i < n && raw[i] <= ' ' {
-			i = skipFlatJSONWS(raw, i)
-		}
+		i = skipFlatJSONWS(raw, i+1)
 		if i >= n {
 			return nil, false, false
 		}
 		vStart := i
 		switch raw[i] {
 		case '{', '[':
-			return nil, false, false
+			end := skipFlatJSONContainer(raw, i)
+			if end < 0 {
+				return nil, false, false
+			}
+			i = end
 		case '"':
-			i++
-			for i < n {
-				b := raw[i]
-				if b == '"' {
-					break
+			for i++; i < n && raw[i] != '"'; i++ {
+				if raw[i] == '\\' {
+					i++
 				}
-				if b == '\\' {
-					i += 2
-					continue
-				}
-				i++
 			}
 			if i >= n {
 				return nil, false, false
@@ -130,17 +141,12 @@ func findFlatObjectKeyLastWins(raw []byte, key string) (resolved []byte, found b
 			resolved = raw[vStart:i]
 			found = true
 		}
-		if i < n && raw[i] <= ' ' {
-			i = skipFlatJSONWS(raw, i)
-		}
+		i = skipFlatJSONWS(raw, i)
 		if i >= n {
 			return nil, false, false
 		}
 		if raw[i] == ',' {
-			i++
-			if i < n && raw[i] <= ' ' {
-				i = skipFlatJSONWS(raw, i)
-			}
+			i = skipFlatJSONWS(raw, i+1)
 			continue
 		}
 		if raw[i] == '}' {

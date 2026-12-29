@@ -287,6 +287,7 @@ func (ctx *execCtx) extractValues(p *plan, cols []int, rows []int, gather bool, 
 		return nil
 	}
 	textNeed := 0
+	var cleanMask uint64
 	for at, c := range cols {
 		if err := w.cancel.checkpoint(at); err != nil {
 			return err
@@ -317,9 +318,12 @@ func (ctx *execCtx) extractValues(p *plan, cols []int, rows []int, gather bool, 
 		if err != nil {
 			return err
 		}
+		if escaped == 0 && c < 64 {
+			cleanMask |= uint64(1) << c
+		}
 		textNeed += escaped
 	}
-	return ctx.classifyColumns(p, cols, text, textNeed, true, w)
+	return ctx.classifyColumns(p, cols, text, textNeed, cleanMask, true, w)
 }
 
 func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols []int, rows []store.Location, gather bool, text *[]byte, w *Workspace) error {
@@ -329,6 +333,7 @@ func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols
 		return nil
 	}
 	textNeed := 0
+	var cleanMask uint64
 	for at, c := range cols {
 		if err := w.cancel.checkpoint(at); err != nil {
 			return err
@@ -345,14 +350,15 @@ func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols
 		if err != nil {
 			return err
 		}
+		if escaped == 0 && c < 64 {
+			cleanMask |= uint64(1) << c
+		}
 		textNeed += escaped
 	}
-	return ctx.classifyColumns(p, cols, text, textNeed, false, w)
+	return ctx.classifyColumns(p, cols, text, textNeed, cleanMask, false, w)
 }
 
-// escapedTextBytes is the exact decoded-text budget a column needs: only a
-// string carrying a backslash decodes into the arena, and its decoding is never
-// longer than its source.
+// escapedTextBytes returns the decoded-text budget for backslash-escaped strings.
 func escapedTextBytes(raws []vibejson.RawValue) int {
 	need := 0
 	for _, r := range raws {
@@ -404,7 +410,7 @@ func (ctx *execCtx) classifyDenseCol(p *plan, c int, raws []vibejson.RawValue, d
 	return false, nil
 }
 
-func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed int, denseReady bool, w *Workspace) error {
+func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed int, cleanMask uint64, denseReady bool, w *Workspace) error {
 	if err := w.joinPairBudget.admitText(textNeed); err != nil {
 		return err
 	}
@@ -431,13 +437,21 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 			ctx.invalidateDenseCol(c)
 		}
 		col := resize(ctx.values[c], len(raws))
-		for j, r := range raws {
-			if cancel != nil {
+		colScratch := text
+		if textNeed == 0 || (c < 64 && cleanMask&(uint64(1)<<c) != 0) {
+			colScratch = nil
+		}
+		if cancel == nil {
+			for j, r := range raws {
+				col[j] = classifyRawInto(r, colScratch)
+			}
+		} else {
+			for j, r := range raws {
 				if err := cancel.checkpoint(j); err != nil {
 					return err
 				}
+				col[j] = classifyRawInto(r, colScratch)
 			}
-			col[j] = classifyRawInto(r, text)
 		}
 		ctx.values[c] = col
 	}
@@ -466,9 +480,7 @@ func (ctx *execCtx) extractSnapshotNums(p *plan, snapshot store.Snapshot, rows [
 	return ctx.extractSnapshotNumCols(p, snapshot, p.lateNums, rows, gather, w)
 }
 
-// extractSnapshotNumCols is extractSnapshotNums restricted to a column list, so
-// a fan-out clause can fill its own numeric columns from its own table
-// through the same routine the driving side uses.
+// extractSnapshotNumCols fills numeric columns from a snapshot table.
 func (ctx *execCtx) extractSnapshotNumCols(p *plan, snapshot store.Snapshot, cols []int, rows []store.Location, gather bool, w *Workspace) error {
 	ctx.nums = resize(ctx.nums, len(p.numPaths))
 	for at, i := range cols {
@@ -491,13 +503,7 @@ func (ctx *execCtx) extractSnapshotNumCols(p *plan, snapshot store.Snapshot, col
 	return nil
 }
 
-// rawSnapshotColumn is rawColumn over a heap snapshot. A single top-level
-// field goes through the fused shape-routed column primitive in both the dense
-// and gathered phases: the pointer walk and the field primitive disagree on a
-// document whose root is an array, where a named pointer token is a pointer
-// error and an absent member is simply absent. Routing every single-field
-// extraction through one primitive keeps results independent of how much of
-// the table the planner chose to read.
+// rawSnapshotColumn reads one column from a heap snapshot via the fused field primitive.
 func (ctx *execCtx) rawSnapshotColumn(dst []vibejson.RawValue, snapshot store.Snapshot, cp compiledPath, rows []store.Location, gather bool) ([]vibejson.RawValue, error) {
 	if gather {
 		if cp.single {
@@ -511,11 +517,7 @@ func (ctx *execCtx) rawSnapshotColumn(dst []vibejson.RawValue, snapshot store.Sn
 	return snapshot.AppendPointer(dst, cp.pointerForStore())
 }
 
-// rawColumn reads one value column, either as a fused sequential pass over
-// every row or as a sparse gather of exactly rows. The choice is an explicit
-// flag rather than a nil check on rows, because an empty gather is a real
-// answer: a filter that selected nothing must read nothing, not fall back to
-// scanning the whole column.
+// rawColumn reads one value column densely or via sparse gather.
 func (ctx *execCtx) rawColumn(dst []vibejson.RawValue, cp compiledPath, rows []int, gather bool) ([]vibejson.RawValue, error) {
 	if gather {
 		if cp.single {
