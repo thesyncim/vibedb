@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -164,19 +163,6 @@ func (cache *complexDBCache) returnSemiJoinFTSResult(res *semiJoinFTSResult, sj 
 	rows.ranks = rows.ranks[:0]
 	rows.pos = 0
 	rows.withMin = false
-
-	cache.explainMu.Lock()
-	cache.explainVal = query.ComplexExplain{
-		Kind:       query.ComplexFastPathSemiJoinTopK,
-		Engine:     query.ComplexFastPathSemiJoinTopK.ExplainEngine(),
-		Driving:    res.driver,
-		Candidates: res.cands,
-		RowsOut:    uint64(res.numRows),
-		Limit:      sj.limit,
-		Offset:     sj.offset,
-	}
-	cache.hasExplain = true
-	cache.explainMu.Unlock()
 	return rows
 }
 

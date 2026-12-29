@@ -406,21 +406,6 @@ func (cache *complexDBCache) execOnIndexWithRows(idx *complexSnapIndex, plan *co
 		evalSortedUnion(pList, aList, rowOK, emit)
 	}
 	rows.ranks = out
-
-	ek := plan.kind.explainKind()
-	cache.explainMu.Lock()
-	cache.explainVal = query.ComplexExplain{
-		Kind:           ek,
-		Engine:         ek.ExplainEngine(),
-		Driving:        plan.memberTable,
-		RowsOut:        uint64(len(out)),
-		Limit:          limit,
-		Offset:         offset,
-		ElideRowNumber: plan.kind == complexKindMaterializedCTELateral,
-		ElideOrderBy:   plan.kind == complexKindMaterializedCTELateral,
-	}
-	cache.hasExplain = true
-	cache.explainMu.Unlock()
 	return rows
 }
 
