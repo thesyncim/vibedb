@@ -824,7 +824,7 @@ func (b *literalBinder) funcType(e *ScalarExpr, base int) SQLType {
 		if t := arg(0); t.IsNumeric() {
 			return t
 		}
-	case "mod":
+	case "mod", "gcd", "lcm":
 		if t := ArithmeticType(arg(0), arg(1)); t != SQLTypeUnknown {
 			return t
 		}

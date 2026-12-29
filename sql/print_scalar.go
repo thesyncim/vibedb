@@ -97,7 +97,7 @@ func (e *ScalarExpr) precedence() int {
 		return 4
 	case ScalarBinary:
 		switch e.Op {
-		case ScalarConcat, ScalarVecCosineDist, ScalarVecL2Dist, ScalarVecInnerProduct:
+		case ScalarConcat, ScalarShiftLeft, ScalarShiftRight, ScalarVecCosineDist, ScalarVecL2Dist, ScalarVecInnerProduct:
 			return 1
 		case ScalarAdd, ScalarSubtract:
 			return 2
@@ -213,6 +213,7 @@ var binaryOpSpellings = [...]struct {
 }{
 	{ScalarAdd, "+"}, {ScalarSubtract, "-"}, {ScalarMultiply, "*"},
 	{ScalarDivide, "/"}, {ScalarModulo, "%"}, {ScalarConcat, "||"},
+	{ScalarShiftLeft, "<<"}, {ScalarShiftRight, ">>"},
 	{ScalarVecCosineDist, "<=>"}, {ScalarVecL2Dist, "<->"}, {ScalarVecInnerProduct, "<#>"},
 }
 
@@ -228,6 +229,9 @@ func binaryOpSpelling(op ScalarOp) string {
 func textTypeName(hint ScalarCastHint) string {
 	if hint == ScalarCastHintBPChar {
 		return "bpchar"
+	}
+	if hint == ScalarCastHintQChar {
+		return `"char"`
 	}
 	if s := [...]string{
 		ScalarCastHintInterval: "interval", ScalarCastHintTimestamp: "timestamp",
@@ -251,7 +255,11 @@ func (p *printer) typedConstant(target ScalarCastTarget, hint ScalarCastHint, va
 	text := value.Text
 	switch target {
 	case ScalarCastText:
-		p.word(textTypeName(hint))
+		if hint == ScalarCastHintBPChar {
+			p.word("char")
+		} else {
+			p.word(textTypeName(hint))
+		}
 	case ScalarCastBoolean:
 		p.word("bool")
 		text = strconv.FormatBool(value.Bool)

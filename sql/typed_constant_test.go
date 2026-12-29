@@ -300,7 +300,6 @@ func TestPostgreSQLUnsupportedTypedConstantSpellingsArePositioned0A000(t *testin
 		`SELECT bool[] 't'`,
 		`SELECT BOOL U&'t'`,
 		`SELECT VARCHAR 'x'`,
-		`SELECT CHAR 'x'`,
 		`SELECT CHARACTER 'x'`,
 		`SELECT flag FROM docs WHERE flag = pg_catalog.bool 't'`,
 	} {

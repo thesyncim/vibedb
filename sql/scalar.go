@@ -64,12 +64,18 @@ const (
 	ScalarSubscript
 	// ScalarTSMatch is PostgreSQL's @@ tsvector/tsquery full-text match operator.
 	ScalarTSMatch
+	// ScalarShiftLeft and ScalarShiftRight are PostgreSQL's integer << and >> operators.
+	ScalarShiftLeft
+	ScalarShiftRight
 )
 
 // Conditional reports whether op selects among its operands. Variadic SQL
 // conditional expressions are represented by balanced binary trees, retaining
 // argument order and evaluating each argument at most once.
 func (op ScalarOp) Conditional() bool { return op >= ScalarCoalesce && op <= ScalarNotDistinct }
+
+// BitShift reports whether op is an integer bitwise shift (<< or >>).
+func (op ScalarOp) BitShift() bool { return op == ScalarShiftLeft || op == ScalarShiftRight }
 
 // NullSafeComparison reports a total equality predicate: NULL compares equal
 // to NULL and different from a live scalar value.
@@ -123,6 +129,9 @@ const (
 	// whose trailing spaces are insignificant in comparisons and length(),
 	// while octet_length() reports the blank-padded byte length.
 	ScalarCastHintBPChar
+	// ScalarCastHintQChar marks a cast to PostgreSQL's quoted 1-byte "char"
+	// type (pg_catalog."char", OID 18), which interprets \NNN octal escapes.
+	ScalarCastHintQChar
 	// ScalarCastHintJSONB marks a cast to JSONB (canonical sorted-key,
 	// whitespace-free JSON), distinct from text-preserving JSON.
 	ScalarCastHintJSONB

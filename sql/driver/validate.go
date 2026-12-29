@@ -293,6 +293,11 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 					relation.Name, relation.Pos, false,
 				)
 			}
+			if relation.ColumnAliasCount > 0 {
+				if err := w.conn.validateColumnAliasCount(relation.Name, relation.Alias, relation.ColumnAliasCount, relation.Pos); err != nil {
+					return err
+				}
+			}
 		case sqlast.RelationDerived, sqlast.RelationCTE:
 			// Derived and CTE relations have no physical Name. The visited set
 			// makes a lexical CTE definition cheap when its reference reaches it
@@ -302,6 +307,14 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 			}
 			if err := w.selectStmt(relation.Query); err != nil {
 				return err
+			}
+			if relation.ColumnAliasCount > 0 && relation.Kind == sqlast.RelationDerived &&
+				relation.Query.Set != nil && relation.Query.Set.Root.Kind == sqlast.SetTableExpr &&
+				relation.Query.Set.Root.Select != nil && len(relation.Query.Set.Root.Select.From) == 1 {
+				srcName := relation.Query.Set.Root.Select.From[0].Name
+				if err := w.conn.validateColumnAliasCount(srcName, relation.Alias, relation.ColumnAliasCount, relation.Pos); err != nil {
+					return err
+				}
 			}
 		case sqlast.RelationFunction:
 			// A FROM function reads no table; its argument paths name earlier
@@ -359,6 +372,44 @@ func (c *conn) selectTableExists(name string) bool {
 		}
 	}
 	return isVirtualCatalogTable(name) || (c.virtualStatsMode && canonicalVirtualStatTable(name) != "")
+}
+
+type columnAliasCountError struct {
+	alias string
+	avail int
+	want  int
+}
+
+func (e *columnAliasCountError) Error() string {
+	return fmt.Sprintf("table %q has %d columns available but %d columns specified", e.alias, e.avail, e.want)
+}
+func (e *columnAliasCountError) SQLState() string { return "42P10" }
+
+func (c *conn) tableColumnCount(name string) (int, bool) {
+	if tt := c.lookupTempTable(name); tt != nil && tt.meta != nil && tt.meta.Schema != nil {
+		return len(tt.meta.Schema.Fields), true
+	}
+	if c.tx != nil {
+		if meta, exists := c.tx.tableLayoutAtBegin(name); exists && meta.incarnation != nil && meta.incarnation.meta != nil && meta.incarnation.meta.Schema != nil {
+			return len(meta.incarnation.meta.Schema.Fields), true
+		}
+	}
+	if c.db != nil {
+		if entry, exists := c.db.tables.find(name); exists && entry != nil && entry.meta != nil && entry.meta.Schema != nil {
+			return len(entry.meta.Schema.Fields), true
+		}
+	}
+	return 0, false
+}
+
+func (c *conn) validateColumnAliasCount(tableName, alias string, want, pos int) error {
+	if avail, ok := c.tableColumnCount(tableName); ok && want > avail {
+		return &columnAliasCountError{alias: alias, avail: avail, want: want}
+	}
+	return sqlast.NewFeatureNotSupportedError(
+		"", pos,
+		"table column alias lists are not supported yet; name each SELECT output with AS instead",
+	)
 }
 
 func validateExprSubqueries(

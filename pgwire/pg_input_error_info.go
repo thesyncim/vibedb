@@ -130,7 +130,7 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 			return "", "", false, true
 		}
 		if errors.Is(err, pginput.ErrIntegerRange) {
-			return name + " out of range", "22003", true, true
+			return fmt.Sprintf("value %q is out of range for type %s", val, name), "22003", true, true
 		}
 		return fmt.Sprintf("invalid input syntax for type %s: %q", name, val), "22P02", true, true
 	}
@@ -174,6 +174,15 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 			return fmt.Sprintf("value %q is out of range for type oid", val), "22003", true, true
 		}
 		return fmt.Sprintf("invalid input syntax for type oid: %q", val), "22P02", true, true
+	case "int2vector":
+		for _, tok := range strings.Fields(val) {
+			if _, err := pginput.Integer(tok, 16, nil); errors.Is(err, pginput.ErrIntegerRange) {
+				return fmt.Sprintf("value %q is out of range for type smallint", tok), "22003", true, true
+			} else if err != nil {
+				return fmt.Sprintf("invalid input syntax for type smallint: %q", tok), "22P02", true, true
+			}
+		}
+		return "", "", false, true
 	case "oidvector":
 		for _, tok := range strings.Fields(val) {
 			if _, errCode := validatePGOID(tok); errCode == "22003" {

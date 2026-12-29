@@ -198,6 +198,9 @@ func (lx *lexer) next() token {
 		if lx.accept('@') {
 			return token{kind: tokContainedBy, pos: start}
 		}
+		if lx.accept('<') {
+			return token{kind: tokLShift, pos: start}
+		}
 		if lx.pos+1 < len(lx.src) && lx.src[lx.pos] == '-' && lx.src[lx.pos+1] == '>' {
 			lx.pos += 2
 			return token{kind: tokVecL2Dist, pos: start}
@@ -210,6 +213,9 @@ func (lx *lexer) next() token {
 	case '>':
 		if lx.accept('=') {
 			return token{kind: tokGe, pos: start}
+		}
+		if lx.accept('>') {
+			return token{kind: tokRShift, pos: start}
 		}
 		return token{kind: tokGt, pos: start}
 	case '@':

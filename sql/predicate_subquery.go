@@ -113,7 +113,7 @@ func (p *Parser) parseSubqueryScopedInternal(
 ) (*SelectStmt, error) {
 	start := p.tok.pos
 	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && p.tok.kind != tokLParen &&
-		(!allowValues || !p.atKeyword(kwValues)) {
+		(!allowValues || (!p.atKeyword(kwValues) && !p.atKeyword(kwTable))) {
 		return nil, p.errHere("expected SELECT, WITH ... SELECT, or a parenthesized query expression in a subquery")
 	}
 	end, err := p.scanSubqueryEnd(start)

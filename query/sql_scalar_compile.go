@@ -59,7 +59,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			}
 			return root, err
 		}
-		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() &&
+		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() && !expr.Op.BitShift() &&
 			expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
 			expr.Op != sqlast.ScalarOverlaps {
 			return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
@@ -116,7 +116,13 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			isInterval = r.nodes[left].isInterval
 		}
 		var sqlType sqlast.SQLType
-		if isInterval {
+		if expr.Op.BitShift() {
+			if l := r.nodes[left].sqlType; l.IsInteger() {
+				sqlType = l
+			} else {
+				sqlType = sqlast.SQLTypeInt8
+			}
+		} else if isInterval {
 			sqlType = sqlast.SQLTypeInterval
 		} else if _, arithmetic := decimalOperation(expr.Op); arithmetic && tsKind == sqlast.TimestampTypeNone {
 			r.inferParameterOperand(left, right)
@@ -151,6 +157,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
 				isJSON:        expr.Cast == sqlast.ScalarCastJSON,
 				isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
+				isQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
 				isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 				isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 				timestampKind: castTSKind,
@@ -167,6 +174,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
 			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
 			isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
+			isQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
 			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 			timestampKind: castTSKind,
@@ -370,6 +378,11 @@ func foldTextBooleanConstant(expr *sqlast.ScalarExpr) (sqlast.Operand, bool, boo
 				if canonical, ok := sqlast.CanonicalizeTimestampForKind(operand.Text, tsKind); ok {
 					operand.Text = canonical
 				}
+			} else if expr.CastHint == sqlast.ScalarCastHintBPChar && expr.TypeMod > 0 {
+				operand.Text = trimRightASCIISpace(truncateRunes(operand.Text, int(expr.TypeMod)))
+			} else if expr.CastHint == sqlast.ScalarCastHintQChar {
+				var buf [4]byte
+				operand.Text = string(appendPGQChar(buf[:0], operand.Text))
 			}
 			return operand, true, true, nil
 		case sqlast.OperandBool:

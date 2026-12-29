@@ -598,19 +598,25 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 		s.advance()
 		return value, nil
 	}
+	paren := false
+	if s.tok.kind == tokLParen {
+		paren = true
+		s.advance()
+	}
+	parsed := false
 	switch s.tok.kind {
 	case tokNumber:
 		value.Operand = Operand{
 			Kind: OperandNumber, Text: s.owner.internString(s.tok.text), Pos: pos,
 		}
 		s.advance()
-		return value, nil
+		parsed = true
 	case tokString:
 		value.Operand = Operand{
 			Kind: OperandString, Text: s.owner.internToken(s.tok), Pos: pos,
 		}
 		s.advance()
-		return value, nil
+		parsed = true
 	case tokParam:
 		if s.params >= maxParams {
 			return SetValue{}, s.owner.errfAt(
@@ -622,21 +628,21 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 		}
 		s.params++
 		s.advance()
-		return value, nil
+		parsed = true
 	case tokIdent:
 		switch s.tok.kw {
 		case kwTrue:
 			value.Operand = Operand{Kind: OperandBool, Bool: true, Pos: pos}
 			s.advance()
-			return value, nil
+			parsed = true
 		case kwFalse:
 			value.Operand = Operand{Kind: OperandBool, Pos: pos}
 			s.advance()
-			return value, nil
+			parsed = true
 		case kwNull:
 			value.Null = true
 			s.advance()
-			return value, nil
+			parsed = true
 		case kwDefault:
 			return SetValue{}, newFeatureNotSupportedError(
 				s.owner.lx.src, pos,
@@ -644,10 +650,39 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 			)
 		}
 	}
-	return SetValue{}, newFeatureNotSupportedError(
-		s.owner.lx.src, pos,
-		"VALUES set operands accept scalar literals, NULL, and placeholders; use a SELECT operand for expressions",
-	)
+	if !parsed {
+		return SetValue{}, newFeatureNotSupportedError(
+			s.owner.lx.src, pos,
+			"VALUES set operands accept scalar literals, NULL, and placeholders; use a SELECT operand for expressions",
+		)
+	}
+	if paren {
+		if s.tok.kind != tokRParen {
+			return SetValue{}, s.errHere("expected ')' after parenthesized VALUES scalar")
+		}
+		s.advance()
+	}
+	if s.tok.kind == tokDoubleColon {
+		s.advance()
+		if s.tok.kind != tokIdent {
+			return SetValue{}, newFeatureNotSupportedError(
+				s.owner.lx.src, s.tok.pos,
+				"unsupported cast target in VALUES operand",
+			)
+		}
+		typeName := s.tok.text
+		target, ok := scalarCastTargetOf(typeName)
+		if !ok {
+			return SetValue{}, newFeatureNotSupportedError(
+				s.owner.lx.src, s.tok.pos,
+				"unsupported cast target "+typeName+" in VALUES operand",
+			)
+		}
+		hint := castTargetHint(target, typeName)
+		s.advance()
+		value.Operand.Type = CastType(target, hint)
+	}
+	return value, nil
 }
 
 func (s *setExpressionParser) valuesFirst(

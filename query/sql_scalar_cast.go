@@ -73,6 +73,11 @@ func (r *statementScalar) evalCast(
 			*arena = (*arena)[:start]
 		}
 		out := castScalarText(left)
+		if node.cast == sqlast.ScalarCastText && node.isQChar && out.value.kind == kindString {
+			start := len(*arena)
+			*arena = appendPGQChar(*arena, out.value.sval)
+			return arenaStringValue(arena, start), nil
+		}
 		if node.cast == sqlast.ScalarCastText && node.sqlType == sqlast.SQLTypeBPChar && out.value.kind == kindString {
 			s := out.value.sval
 			if n := int(node.typeMod); n > 0 {
@@ -126,6 +131,25 @@ func (r *statementScalar) evalCast(
 	default:
 		return statementScalarValue{}, fmt.Errorf("query: invalid scalar CAST target %d", node.cast)
 	}
+}
+
+func appendPGQChar(dst []byte, s string) []byte {
+	var b byte
+	if len(s) >= 4 && s[0] == '\\' &&
+		s[1] >= '0' && s[1] <= '3' &&
+		s[2] >= '0' && s[2] <= '7' &&
+		s[3] >= '0' && s[3] <= '7' {
+		b = (s[1]-'0')<<6 | (s[2]-'0')<<3 | (s[3] - '0')
+	} else if len(s) > 0 {
+		b = s[0]
+	}
+	if b == 0 {
+		return dst
+	}
+	if b >= 0x20 && b <= 0x7e {
+		return append(dst, b)
+	}
+	return append(dst, '\\', '0'+(b>>6), '0'+((b>>3)&7), '0'+(b&7))
 }
 
 func castScalarText(left statementScalarValue) statementScalarValue {

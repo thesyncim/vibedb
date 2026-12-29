@@ -16,7 +16,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 	switch name {
 	case "length", "char_length", "character_length", "octet_length", "strpos", "ascii",
 		"abs", "ceil", "ceiling", "floor", "round", "trunc", "power", "pow", "sqrt",
-		"mod", "sign", "ln", "log", "log10", "exp", "pi",
+		"mod", "gcd", "lcm", "sign", "ln", "log", "log10", "exp", "pi",
 		"extract", "json_array_length", "jsonb_array_length",
 		"array_length", "array_lower", "array_ndims", "array_upper", "cardinality", "regexp_count",
 		"graph_cost", "graph_distance", "graph_node_count", "nextval", "currval", "setval", "lastval":
@@ -236,7 +236,7 @@ func (r *statementScalar) evalFunc(
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Abs(n))}, nil
 	case "ceil", "ceiling", "floor", "round", "trunc",
-		"power", "pow", "sqrt", "mod", "sign", "ln", "log", "log10", "exp":
+		"power", "pow", "sqrt", "mod", "gcd", "lcm", "sign", "ln", "log", "log10", "exp":
 		return r.evalMathFunc(name, argIdx, argc, arena)
 	case "to_timestamp", "date_trunc", "extract":
 		return r.evalDateTimeFunc(name, argIdx, argc, arena)

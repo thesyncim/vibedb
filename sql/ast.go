@@ -369,6 +369,11 @@ type TableRef struct {
 	// HasAlias records whether Alias was written explicitly, purely so a
 	// diagnostic can echo the statement back accurately.
 	HasAlias bool
+	// ColumnAliasCount records the arity of an explicit table or derived-table
+	// column alias list like `FROM t AS f(a, b)` when the list is not lowered
+	// into VALUES column names, so catalog-aware validation can report exact
+	// PostgreSQL arity mismatches (SQLSTATE 42P10) before failing closed.
+	ColumnAliasCount int
 	// Lateral is non-nil only when the statement explicitly wrote LATERAL. It
 	// owns both the stable outer-value slots and every correlated path occurrence
 	// that consumes one.

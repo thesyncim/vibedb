@@ -177,7 +177,6 @@ func TestPostgreSQLTypedStringConstantsWireMetadataValuesAndErrors(t *testing.T)
 		`SELECT bool[] 't'`,
 		`SELECT BOOL U&'t'`,
 		`SELECT VARCHAR 'x'`,
-		`SELECT CHAR 'x'`,
 		`SELECT CHARACTER 'x'`,
 	} {
 		fields := expectError(t, c.query(source), sqlstateFeatureNotSupported)

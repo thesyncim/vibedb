@@ -92,7 +92,7 @@ func TestSOTAAppendSelectAndUnsupportedZeroAllocs(t *testing.T) {
 		{"numeric", 0, false, true},
 		{"decimal", 0, false, true},
 		{"varchar", 0, false, true},
-		{"char", 0, false, true},
+		{"char", ScalarCastText, true, true},
 		{"character", 0, false, true},
 		{"pg_catalog", 0, false, true},
 		{"u", 0, false, false},

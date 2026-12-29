@@ -97,12 +97,22 @@ func scalarOutputName(expr *sqlast.ScalarExpr) string {
 			return outputName(&sub.Columns[0])
 		}
 	case sqlast.ScalarCast:
-		if name := scalarOutputName(expr.Left); name != "" {
+		if name := scalarNonCastOutputName(expr.Left); name != "" {
 			return name
 		}
 		return expr.CastTypeName()
 	}
 	return ""
+}
+
+func scalarNonCastOutputName(expr *sqlast.ScalarExpr) string {
+	for expr != nil && expr.Kind == sqlast.ScalarCast {
+		expr = expr.Left
+	}
+	if expr == nil {
+		return ""
+	}
+	return scalarOutputName(expr)
 }
 
 func hasCandidateColumn(sel *sqlast.SelectStmt) bool {

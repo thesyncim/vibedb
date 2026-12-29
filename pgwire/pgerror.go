@@ -573,6 +573,10 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		clone.withCause(err)
 		return &clone
 	}
+	var intRangeAST *sqlast.IntegerRangeError
+	if errors.As(err, &intRangeAST) {
+		return newError(sqlstateNumericValueOutOfRange, intRangeAST.Msg).withCause(err)
+	}
 	var diagnostic interface{ SQLState() string }
 	if errors.As(err, &diagnostic) && validSQLState(diagnostic.SQLState()) {
 		result := newError(diagnostic.SQLState(), err.Error())
@@ -788,6 +792,12 @@ func asPGErrorIn(err error, src string) *pgError {
 	if e.code == sqlstateDivisionByZero {
 		return e
 	}
+	if e.code == sqlstateNumericValueOutOfRange {
+		var integerRange *query.ScalarIntegerRangeError
+		if errors.As(err, &integerRange) {
+			return e
+		}
+	}
 	var diagnosticPosition interface{ SQLPosition() (int, bool) }
 	if e.position == 0 && errors.As(err, &diagnosticPosition) {
 		if position, ok := diagnosticPosition.SQLPosition(); ok {
@@ -802,13 +812,83 @@ func asPGErrorIn(err error, src string) *pgError {
 	if e.position == 0 && errors.As(err, &parse) {
 		e.position = charPosition(src, parse.Pos)
 	}
-	if e.position == 0 && (e.code == sqlstateInvalidTextRepresentation || e.code == sqlstateNumericValueOutOfRange) &&
-		strings.Contains(e.message, "for type oid") {
-		if pos := findSingleInsertLiteralPos(src); pos > 0 {
-			e.position = pos
+	if e.position == 0 && (e.code == sqlstateInvalidTextRepresentation || e.code == sqlstateNumericValueOutOfRange) {
+		if strings.Contains(e.message, "for type oid") {
+			if pos := findSingleInsertLiteralPos(src); pos > 0 {
+				e.position = pos
+			}
+		} else if typ, ok := singleInsertIntegerErrorType(e.message); ok {
+			if lit, pos, found := extractSingleInsertLiteral(src); found {
+				if e.code == sqlstateInvalidTextRepresentation {
+					e.message = `invalid input syntax for type ` + typ + `: "` + lit + `"`
+				} else {
+					e.message = `value "` + lit + `" is out of range for type ` + typ
+				}
+				e.position = pos
+			}
 		}
 	}
 	return e
+}
+
+func singleInsertIntegerErrorType(msg string) (string, bool) {
+	for _, typ := range [...]string{"smallint", "integer", "bigint"} {
+		if strings.HasPrefix(msg, "invalid input syntax for type "+typ+" on column ") ||
+			msg == typ+" out of range" {
+			return typ, true
+		}
+	}
+	return "", false
+}
+
+func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {
+	upper := strings.ToUpper(src)
+	idx := strings.Index(upper, "VALUES")
+	if idx < 0 {
+		return "", 0, false
+	}
+	i := idx + len("VALUES")
+	for i < len(src) && src[i] != '(' {
+		i++
+	}
+	if i >= len(src) {
+		return "", 0, false
+	}
+	i++
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	if i >= len(src) || src[i] != '\'' {
+		return "", 0, false
+	}
+	start := i
+	i++
+	var buf strings.Builder
+	closed := false
+	for i < len(src) {
+		if src[i] == '\'' {
+			if i+1 < len(src) && src[i+1] == '\'' {
+				buf.WriteByte('\'')
+				i += 2
+				continue
+			}
+			closed = true
+			i++
+			break
+		}
+		buf.WriteByte(src[i])
+		i++
+	}
+	if !closed {
+		return "", 0, false
+	}
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	if i >= len(src) || src[i] != ')' {
+		return "", 0, false
+	}
+	return buf.String(), charPosition(src, start), true
 }
 
 func findSingleInsertLiteralPos(src string) int {
