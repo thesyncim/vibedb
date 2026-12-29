@@ -4,16 +4,14 @@ package driver
 
 import (
 	"crypto/sha256"
-	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	"github.com/thesyncim/vibedb/store"
 )
 
 // ReplicatedRelationManifestDigest returns the portable SQL relation descriptor
 // digest. It excludes member-local storage identities, but is not the machine
-// schema digest exposed by CapacityQualificationProfile: that also binds the
-// mutation-validation and placement profiles.
+// schema digest exposed by CapacityQualificationProfile.
 func ReplicatedRelationManifestDigest(
 	identity ReplicatedShardStoreIdentity,
 ) ([sha256.Size]byte, error) {
@@ -36,9 +34,7 @@ type InitialReplicatedRelationSchema struct {
 }
 
 // InitialReplicatedRelationManifest computes the exact machine-schema digest
-// exposed by a replica created with this binding, placement, and schema. It
-// does not create storage or grant authority. Member/store identifiers are
-// validated but excluded from the portable digest by the shared hash grammar.
+// exposed by a replica created with this binding, placement, and schema.
 func InitialReplicatedRelationManifest(
 	binding ReplicatedShardStoreBinding,
 	placement ReplicatedPlacementProfile,
@@ -48,17 +44,15 @@ func InitialReplicatedRelationManifest(
 	if err != nil {
 		return [sha256.Size]byte{}, ReplicatedShardStoreLimits{}, err
 	}
-	digest, err := replicatedstate.InitialJSONRelationManifest(binding.Authority.SchemaGeneration,
-		schema.Table, replicatedStateTableLimits(identity.UserLimits), replicatedApplyProfileDigest(identity, placement), schema.LocalIndexes)
+	digest, limits, err := replapply.InitialRelationManifest(toReplStoreIdentity(identity), placement, schema.Table, schema.LocalIndexes)
 	if err != nil {
-		return [sha256.Size]byte{}, ReplicatedShardStoreLimits{}, fmt.Errorf("initial replicated schema: %w", err)
+		return [sha256.Size]byte{}, ReplicatedShardStoreLimits{}, err
 	}
-	return digest, identity.UserLimits, nil
+	return digest, fromReplLimits(limits), nil
 }
 
 // InitialReplicatedLogicalSchemaDigest computes the portable SQL schema
-// commitment before storage exists. It shares the bound identity's exact hash
-// grammar, but never invents log IDs, storage names, or serving authority.
+// commitment before storage exists.
 func InitialReplicatedLogicalSchemaDigest(binding ReplicatedShardStoreBinding,
 	placement ReplicatedPlacementProfile, schema InitialReplicatedRelationSchema,
 ) ([sha256.Size]byte, error) {
@@ -103,8 +97,6 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 	if err := description.validateReplicatedTriggers(); err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}
-	// This value is only a hashing input. It deliberately has no fabricated
-	// log/storage IDs and is never passed off as a bound durable identity.
 	identity := ReplicatedShardStoreIdentity{
 		Binding: binding, UserTable: schema.Table, UserPrimaryKeys: cloneStringSlice(schema.PrimaryKeys),
 		UserLimits: limits, RelationCount: 1, RelationSchemaGeneration: binding.Authority.SchemaGeneration,

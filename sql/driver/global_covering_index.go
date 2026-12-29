@@ -6,16 +6,9 @@ import (
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
-// clusterKeyspaceWidth matches distribution.KeyspaceWidth (verified at compile
-// time in !norepl builds) without importing distribution in untagged core.
+// clusterKeyspaceWidth matches distribution.KeyspaceWidth without importing
+// distribution.
 const clusterKeyspaceWidth = 8
-
-// A non-unique CREATE INDEX with INCLUDE on the cluster endpoint is a global
-// covering index. Its hidden relation is placed by the index key, and each
-// entry key holds tuple(key...) || tuple(locator...). The locator is the
-// row's primary key followed by the INCLUDE columns, so one key range lists
-// every matching row together with those columns. A property graph walk uses
-// such an index on the edge source as a source-partitioned adjacency.
 
 // ClusterCoveringIndex reports whether index is a global covering index on
 // the cluster endpoint.

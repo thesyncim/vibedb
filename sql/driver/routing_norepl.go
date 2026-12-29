@@ -10,19 +10,19 @@ import (
 
 type clusterRouting struct{}
 
-func (*clusterRouting) binding(string) *placementBinding                 { return nil }
-func (*clusterRouting) validatePlacementLocality(string, []string) error { return nil }
-func (*clusterRouting) validateUniqueIndexLocality(string, string, []string) error {
+func (*clusterRouting) Binding(string) *placementBinding                 { return nil }
+func (*clusterRouting) ValidatePlacementLocality(string, []string) error { return nil }
+func (*clusterRouting) ValidateUniqueIndexLocality(string, string, []string) error {
 	return nil
 }
 
 type placementBinding struct{}
 
 type insertPreflightState struct {
-	text []byte
+	Text []byte
 }
 
-func (*insertPreflightState) add(*placementBinding, []byte, int) error {
+func (*insertPreflightState) Add(*placementBinding, []byte, int) error {
 	return nil
 }
 

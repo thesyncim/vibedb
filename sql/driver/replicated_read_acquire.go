@@ -6,9 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -17,7 +15,7 @@ import (
 // it to an idle prepared slot or builds one ordinary session and preparation.
 func (a *ReplicatedApply) AcquireReplicatedDataRead(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
@@ -28,12 +26,10 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 	)
 }
 
-// AcquireReplicatedDataReadInto uses caller-owned lease storage. dst must be
-// zero or finished, must not be copied while active, and must remain alive until
-// Finish. The allocating API remains available for independently retained handles.
+// AcquireReplicatedDataReadInto uses caller-owned lease storage.
 func (a *ReplicatedApply) AcquireReplicatedDataReadInto(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
@@ -92,7 +88,7 @@ func (a *ReplicatedApply) acquireReplicatedReadLease(
 
 func (a *ReplicatedApply) acquireReplicatedDataRead(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
@@ -124,11 +120,10 @@ func (a *ReplicatedApply) acquireReplicatedDataRead(
 	)
 }
 
-// AcquireReplicatedPointRead is the point-read counterpart. Point bytes are
-// copied only into the fresh transaction state and are released on Finish.
+// AcquireReplicatedPointRead is the point-read counterpart.
 func (a *ReplicatedApply) AcquireReplicatedPointRead(
 	ctx context.Context,
-	relation replication.RelationID,
+	relation replread.RelationID,
 	keyBytes []byte,
 	found bool,
 	raw []byte,
@@ -142,11 +137,9 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 		text, parameterTypes, partialAggregate, options, nil, false, [32]byte{}, false)
 }
 
-// AcquireReplicatedPointReadInto uses caller-owned lease storage. dst must be
-// zero or finished, must not be copied while active, and must remain alive until
-// Finish. The allocating API remains available for independently retained handles.
+// AcquireReplicatedPointReadInto uses caller-owned lease storage.
 func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
+	relation replread.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
@@ -158,28 +151,24 @@ func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
 	return err
 }
 
-// AcquireReplicatedTrustedPointReadInto is the trusted RF3 leader point-read
-// fast path for a PointReadResult produced directly by Machine.PointReadInto.
-// Because PointReadInto already validated key ownership against the live range
-// and read a validated stored document, verifying the fence's manifest digest
-// avoids re-parsing and re-validating the JSON payload before query execution.
+// AcquireReplicatedTrustedPointReadInto is the trusted RF3 leader point-read fast path.
 func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, point replicatedstate.PointReadResult, primaryPaths [][]byte,
+	relation replread.RelationID, keyBytes []byte, point replread.PointReadResult, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
 	if dst == nil || dst.cache != nil || dst.slot != nil {
 		return ErrReplicatedReadLeaseClosed
 	}
-	if point.Fence.Applied == 0 || point.Fence.RelationManifestDigest == ([32]byte{}) {
+	if !replread.HasTrustedPointFence(point) {
 		return ErrReplicatedApplyMismatch
 	}
 	manifest, err := a.machine.RelationManifestDigest()
 	if err != nil {
 		return err
 	}
-	if point.Fence.RelationManifestDigest != manifest {
-		return ErrReplicatedApplyMismatch
+	if err := replread.CheckTrustedPointFence(point, manifest, ErrReplicatedApplyMismatch); err != nil {
+		return err
 	}
 	_, err = a.acquireReplicatedPointRead(ctx, relation, keyBytes, point.Found, point.Value, primaryPaths,
 		text, parameterTypes, partialAggregate, options, dst, true, manifest, true)
@@ -187,27 +176,22 @@ func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Cont
 }
 
 func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
+	relation replread.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease, trustedPoint bool, knownManifest [32]byte, hasManifest bool,
 ) (*ReplicatedReadLease, error) {
 	if partialAggregate || !replicatedReadReuseTextBound(text) ||
-		!replicatedReadReuseParamTypesBound(parameterTypes) ||
-		len(primaryPaths) == 0 || len(primaryPaths) > distribution.KeyspaceWidth {
+		!replicatedReadReuseParamTypesBound(parameterTypes) {
 		return nil, ErrReplicatedReadReuseUnsupported
 	}
-	for _, p := range primaryPaths {
-		if len(p) == 0 || len(p) > replicatedReadReuseMaxPath {
-			return nil, ErrReplicatedReadReuseUnsupported
-		}
+	if err := replread.ValidatePrimaryPaths(primaryPaths, replicatedReadReuseMaxPath, ErrReplicatedReadReuseUnsupported); err != nil {
+		return nil, err
 	}
 	var manifest [32]byte
 	if hasManifest {
 		manifest = knownManifest
 	}
-	key, err := a.readReuseKey(
-		relation, primaryPaths, text, parameterTypes, manifest,
-	)
+	key, err := a.readReuseKey(relation, primaryPaths, text, parameterTypes, manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +210,6 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	)
 }
 
-// A panic can happen before or after install publishes the reader. Retire
-// the reservation and close each distinct reader once.
 func (c *replicatedReadReuseCache) retirePendingOnPanic(slot *replicatedReadReuseSlot, pending **ReplicatedReadSession) {
 	if cause := recover(); cause != nil {
 		installed := c.retire(slot)
@@ -251,8 +233,6 @@ func (a *ReplicatedApply) installReadLease(
 ) (*ReplicatedReadLease, error) {
 	prepared, err := prepareReplicatedRead(ctx, reader, text, parameterTypes)
 	if err == nil {
-		// Preparation already succeeded. An unsupported shape can use this
-		// lease once, then Finish retires it instead of parking it for reuse.
 		cacheable := prepared.statement.replicatedReadReuseEligible()
 		if cacheable {
 			err = a.validateReadReuseKey(key, prepared)
@@ -273,18 +253,7 @@ func (a *ReplicatedApply) installReadLease(
 }
 
 func setReadPreparationCancellation(parser *sqlast.Parser, ctx context.Context, cancel *query.CancelFlag) {
-	if ctx.Done() == nil && cancel == nil {
-		return
-	}
-	parser.SetCancellationCheck(func() error {
-		if err := contextCheckpoint(ctx); err != nil {
-			return err
-		}
-		if cancel != nil && cancel.Canceled() {
-			return query.ErrCanceled
-		}
-		return nil
-	})
+	replread.SetReadPreparationCancellation(parser, ctx, cancel, contextCheckpoint)
 }
 
 func prepareReplicatedRead(

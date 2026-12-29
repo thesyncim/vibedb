@@ -83,7 +83,7 @@ type shardStoreOpenPolicy struct {
 	schemaCheckpointAuthority   [32]byte
 	schemaAuthorization         [32]byte
 	schemaCatalogCAS            [32]byte
-	schemaSourceRecovery        *driverSourceRecovery
+	schemaSourceRecovery        any
 }
 
 type ShardStoreBinding struct {
@@ -210,6 +210,10 @@ type ReplicatedOpenOptions struct {
 
 func (o ReplicatedOpenOptions) lockWriter(file *os.File) error {
 	return storeio.LockWriterUntil(file, o.WriterLockContext, o.WriterLockDeadline)
+}
+
+func lockReplicatedWriter(o ReplicatedOpenOptions, file *os.File) error {
+	return o.lockWriter(file)
 }
 
 type replicatedPointExecution struct{}

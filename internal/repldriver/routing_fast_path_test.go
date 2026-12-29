@@ -1,6 +1,4 @@
-//go:build !norepl
-
-package driver
+package repldriver
 
 import (
 	"errors"
@@ -9,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 )
 
-func compositeFastPathBinding(t *testing.T) *placementBinding {
+func compositeFastPathBinding(t *testing.T) *PlacementBinding {
 	t.Helper()
 	var first, second distribution.KeyspacePoint
 	first[0] = 0x55
@@ -50,14 +48,14 @@ func TestNativePointFastPathMatchesGenericRouter(t *testing.T) {
 	var textScratch []byte
 
 	for _, document := range documents {
-		key, text, err := documentShardKey(
+		key, text, err := DocumentShardKey(
 			document, binding, scalarScratch[:0], textScratch[:0],
 		)
 		textScratch = text
 		if err != nil {
-			t.Fatalf("documentShardKey(%s): %v", document, err)
+			t.Fatalf("DocumentShardKey(%s): %v", document, err)
 		}
-		got, err := binding.routeShardKey(key)
+		got, err := binding.RouteShardKey(key)
 		if err != nil {
 			t.Fatalf("routeShardKey(%s): %v", document, err)
 		}
@@ -70,7 +68,7 @@ func TestNativePointFastPathMatchesGenericRouter(t *testing.T) {
 			}
 		}
 		generic, err := router.Route(
-			cons, binding.mapper, binding.manifest, binding.policy,
+			cons, binding.Mapper, binding.Manifest, binding.Policy,
 		)
 		if err != nil {
 			t.Fatalf("generic Route(%s): %v", document, err)
@@ -88,14 +86,14 @@ func TestNativePointFastPathMatchesGenericRouter(t *testing.T) {
 func TestPlacedWriteComparesCompleteFencedTarget(t *testing.T) {
 	binding := compositeFastPathBinding(t)
 	document := []byte(`{"tenant":"alpha\u002dbeta","channel":"gamma\u002ddelta"}`)
-	var state insertPreflightState
-	if err := state.add(binding, document, 0); err != nil {
+	var state InsertPreflightState
+	if err := state.Add(binding, document, 0); err != nil {
 		t.Fatal(err)
 	}
 	good := distribution.Route{
-		Kind: distribution.RouteSingle, Targets: []distribution.Target{state.target},
+		Kind: distribution.RouteSingle, Targets: []distribution.Target{state.Target},
 	}
-	if err := binding.checkShardKeyImmutable(nil, good, document); err != nil {
+	if err := binding.CheckShardKeyImmutable(nil, good, document); err != nil {
 		t.Fatalf("exact fenced target rejected: %v", err)
 	}
 
@@ -110,12 +108,12 @@ func TestPlacedWriteComparesCompleteFencedTarget(t *testing.T) {
 			stale := good
 			stale.Targets = append([]distribution.Target(nil), good.Targets...)
 			mutate(&stale.Targets[0])
-			if err := binding.checkShardKeyImmutable(nil, stale, document); !errors.Is(err, ErrShardKeyImmutable) {
-				t.Fatalf("stale %s target: err=%v, want ErrShardKeyImmutable", name, err)
+			if err := binding.CheckShardKeyImmutable(nil, stale, document); !errors.Is(err, ErrShardKeyImmutable) {
+				t.Fatalf("stale %s Target: err=%v, want ErrShardKeyImmutable", name, err)
 			}
 
-			batch := insertPreflightState{target: stale.Targets[0], set: true}
-			if err := batch.add(binding, document, 1); !errors.Is(err, ErrCrossShardWrite) {
+			batch := InsertPreflightState{Target: stale.Targets[0], Set: true}
+			if err := batch.Add(binding, document, 1); !errors.Is(err, ErrCrossShardWrite) {
 				t.Fatalf("stale %s batch fence: err=%v, want ErrCrossShardWrite", name, err)
 			}
 		})
@@ -125,14 +123,14 @@ func TestPlacedWriteComparesCompleteFencedTarget(t *testing.T) {
 func TestEscapedCompositePointFastPathWarmZeroAllocation(t *testing.T) {
 	binding := compositeFastPathBinding(t)
 	document := []byte(`{"tenant":"alpha\u002dbeta","channel":"gamma\u002ddelta"}`)
-	state := insertPreflightState{}
-	if err := state.add(binding, document, 0); err != nil {
+	state := InsertPreflightState{}
+	if err := state.Add(binding, document, 0); err != nil {
 		t.Fatal(err)
 	}
 	var routeErr error
 	allocs := testing.AllocsPerRun(1_000, func() {
-		state.set = false
-		routeErr = state.add(binding, document, 0)
+		state.Set = false
+		routeErr = state.Add(binding, document, 0)
 	})
 	if routeErr != nil {
 		t.Fatal(routeErr)

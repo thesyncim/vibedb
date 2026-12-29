@@ -167,8 +167,8 @@ func BenchmarkDriverDocumentShardKeyNumeric(b *testing.B) {
 		b.Fatal(err)
 	}
 	binding := &placementBinding{
-		placement: distribution.TablePlacement{Columns: []string{"/tenant_id"}},
-		pointers:  []vibejson.CompiledPointer{ptr},
+		Placement: distribution.TablePlacement{Columns: []string{"/tenant_id"}},
+		Pointers:  []vibejson.CompiledPointer{ptr},
 	}
 	doc := []byte(`{"tenant_id":123456,"id":7,"name":"alice"}`)
 	var scratch [distribution.KeyspaceWidth]distribution.Scalar

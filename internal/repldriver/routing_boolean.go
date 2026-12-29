@@ -1,6 +1,4 @@
-//go:build !norepl
-
-package driver
+package repldriver
 
 import (
 	"github.com/thesyncim/vibedb/distribution"
@@ -29,6 +27,7 @@ func containsRoutingDisjunction(e *sqlast.Expr) bool {
 	}
 	return false
 }
+
 func compileBooleanConstraints(columns []string, e *sqlast.Expr) *booleanConstraintProgram {
 	if containsRuntimeSQLPathComparison(e) || !containsRoutingDisjunction(e) {
 		return nil
@@ -39,6 +38,7 @@ func compileBooleanConstraints(columns []string, e *sqlast.Expr) *booleanConstra
 	}
 	return node
 }
+
 func (p *booleanConstraintProgram) bind(args []any) (distribution.BoundConstraints, error) {
 	var result distribution.BoundConstraints
 	for i := range p.children {

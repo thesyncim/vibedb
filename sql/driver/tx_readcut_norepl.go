@@ -2,14 +2,12 @@
 
 package driver
 
-type driverReadCut struct{}
+type driverReadCut interface {
+	FullOwnership() bool
+	OwnsKey(relation uint16, key []byte) bool
+}
 
-func (*driverReadCut) FullOwnership() bool                   { return true }
-func (*driverReadCut) OwnsKey(driverRelationID, []byte) bool { return true }
-
-type driverRelationID uint16
-
-type driverSourceRecovery struct{}
+type driverRelationID = uint16
 
 const (
 	driverSystemTableName            = ""

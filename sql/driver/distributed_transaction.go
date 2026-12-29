@@ -4,42 +4,32 @@ package driver
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
-	"math/bits"
 	"os"
-	"path/filepath"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
 const (
-	distributedTransactionStateFile = "distributed-transaction-state.vjc"
-	distributedTransactionMember    = "\x00distributed-transaction-state"
-
-	// The target apply record belongs to the repository's single
-	// unreleased format-0 image. The codec byte selects its sole current
-	// grammar; it is a corruption sentinel, not a released format version.
-	distributedTargetStateCodecSentinel = uint8(0)
-	distributedTargetStateHeaderBytes   = 8
-	distributedTargetStateMaxBytes      = distributedTargetStateHeaderBytes +
-		binary.MaxVarintLen64 + 9 // uint64 revision plus MaxInt64 rows: 8+10+9 = 27.
-	distributedTransactionStateKeyBytes   = len(distributedtxn.ID{})
-	distributedTransactionStateBatchBytes = distributedTransactionStateKeyBytes +
-		distributedTargetStateMaxBytes
+	distributedTransactionStateFile       = replread.DistributedTransactionStateFile
+	distributedTransactionMember          = replread.DistributedTransactionMember
+	distributedTargetStateCodecSentinel   = replread.DistributedTargetStateCodecSentinel
+	distributedTargetStateHeaderBytes     = replread.DistributedTargetStateHeaderBytes
+	distributedTargetStateMaxBytes        = replread.DistributedTargetStateMaxBytes
+	distributedTransactionStateKeyBytes   = replread.DistributedTransactionStateKeyBytes
+	distributedTransactionStateBatchBytes = replread.DistributedTransactionStateBatch
 )
 
 var (
-	ErrDistributedTransactionConflict = errors.New("vibedb: distributed transaction state conflicts with durable state")
-	errDistributedAlreadyApplied      = errors.New("vibedb: distributed participant was already applied")
-	distributedTargetStateMagic       = [4]byte{'V', 'D', 'P', 'A'}
+	ErrDistributedTransactionConflict = replread.ErrDistributedTransactionConflict
+	errDistributedAlreadyApplied      = replread.ErrDistributedAlreadyApplied
+	distributedTargetStateMagic       = replread.DistributedTargetStateMagic
 )
 
 type distributedTargetCommit struct {
-	id           distributedtxn.ID
+	id           replread.DistributedTxnID
 	revision     uint64
 	rowsAffected int64
 	document     []byte
@@ -51,56 +41,26 @@ func (t *tx) checkDistributedTargetLocked() error {
 	if commit == nil {
 		return nil
 	}
-	collection := t.conn.db.getDistributedTxnTable()
-	if collection == nil {
-		return errors.New("vibedb: distributed transaction state table is not open")
+	rows, err := replread.CheckDistributedTarget(commit.id, commit.revision, t.conn.db.getDistributedTxnTable())
+	if errors.Is(err, errDistributedAlreadyApplied) {
+		commit.rowsAffected = rows
 	}
-	var rawBuf [distributedTargetStateMaxBytes]byte
-	raw, found, err := collection.AppendRaw(rawBuf[:0], commit.id[:])
-	if err != nil {
-		return err
-	}
-	if !found {
-		return nil
-	}
-	revision, rowsAffected, err := openDistributedTargetState(raw)
-	if err != nil || revision != commit.revision {
-		return ErrDistributedTransactionConflict
-	}
-	commit.rowsAffected = rowsAffected
-	return errDistributedAlreadyApplied
+	return err
 }
 
 func distributedTransactionStateOptions() durable.Options {
-	return durable.Options{
-		Durability:        durable.DurabilitySync,
-		OpaqueValues:      true,
-		MaxKeyBytes:       distributedTransactionStateKeyBytes,
-		InlineValueBytes:  distributedTargetStateMaxBytes,
-		MaxDocumentBytes:  distributedTargetStateMaxBytes,
-		MaxBatchDocuments: 1,
-		MaxBatchBytes:     distributedTransactionStateBatchBytes,
-	}
+	return replread.DistributedTransactionStateOptions()
 }
 
 func validateDistributedTransactionStateTable(collection *durable.Table) error {
-	if collection == nil || !collection.HasOpaqueValues() ||
-		collection.HasSchema() || collection.HasIndexes() || collection.HasTinIndexes() ||
-		!collection.HasSynchronousDurability() || !collection.SupportsUpdate() ||
-		collection.MaxKeyBytes() != distributedTransactionStateKeyBytes ||
-		collection.MaxDocumentBytes() != distributedTargetStateMaxBytes ||
-		collection.MaxBatchDocuments() != 1 ||
-		collection.MaxBatchBytes() != distributedTransactionStateBatchBytes {
-		return errors.New("vibedb: distributed transaction state table profile mismatch")
-	}
-	return nil
+	return replread.ValidateDistributedTransactionStateTable(collection)
 }
 
 func (d *database) distributedTransactionStatePath() string {
-	if d == nil || !d.catalog.hasShardStore() {
+	if d == nil {
 		return ""
 	}
-	return filepath.Join(d.dataDir, distributedTransactionStateFile)
+	return replread.DistributedTransactionStatePath(d.dataDir, d.catalog.hasShardStore())
 }
 
 func (d *database) ensureDistributedTransactionStateLocked() error {
@@ -145,52 +105,16 @@ func (d *database) ensureDistributedTransactionStateLocked() error {
 }
 
 func appendDistributedTargetState(dst []byte, revision uint64, rowsAffected int64) []byte {
-	dst = append(dst, distributedTargetStateMagic[:]...)
-	dst = append(dst,
-		distributedTargetStateCodecSentinel,
-		byte(distributedtxn.TargetApplied),
-		0, 0,
-	)
-	dst = binary.AppendUvarint(dst, revision)
-	return binary.AppendUvarint(dst, uint64(rowsAffected))
+	return replread.AppendDistributedTargetState(dst, revision, rowsAffected)
 }
 
 func openDistributedTargetState(src []byte) (revision uint64, rowsAffected int64, err error) {
-	if len(src) < distributedTargetStateHeaderBytes+2 ||
-		len(src) > distributedTargetStateMaxBytes ||
-		src[0] != distributedTargetStateMagic[0] ||
-		src[1] != distributedTargetStateMagic[1] ||
-		src[2] != distributedTargetStateMagic[2] ||
-		src[3] != distributedTargetStateMagic[3] ||
-		src[4] != distributedTargetStateCodecSentinel ||
-		src[5] != byte(distributedtxn.TargetApplied) ||
-		src[6] != 0 || src[7] != 0 {
-		return 0, 0, ErrDistributedTransactionConflict
-	}
-	revision, n := binary.Uvarint(src[distributedTargetStateHeaderBytes:])
-	if n <= 0 || revision == 0 || n != distributedTargetUvarintBytes(revision) {
-		return 0, 0, ErrDistributedTransactionConflict
-	}
-	position := distributedTargetStateHeaderBytes + n
-	rows, n := binary.Uvarint(src[position:])
-	if n <= 0 || rows > math.MaxInt64 || n != distributedTargetUvarintBytes(rows) {
-		return 0, 0, ErrDistributedTransactionConflict
-	}
-	if position+n != len(src) {
-		return 0, 0, ErrDistributedTransactionConflict
-	}
-	return revision, int64(rows), nil
-}
-
-func distributedTargetUvarintBytes(value uint64) int {
-	return max(1, (bits.Len64(value)+6)/7)
+	return replread.OpenDistributedTargetState(src)
 }
 
 // OpenDistributedTransactionJournal opens the shard-local transaction journal
-// next to this catalog's owned table storage. ShardStoreServingClaim provides
-// the single live writer exclusion; the journal remains separate from SQL data
-// until target apply joins both through the catalog transaction log.
-func (d *Database) OpenDistributedTransactionJournal() (*distributedtxn.Journal, error) {
+// next to this catalog's owned table storage.
+func (d *Database) OpenDistributedTransactionJournal() (*replread.DistributedTxnJournal, error) {
 	if d == nil || d.connector == nil {
 		return nil, ErrDatabaseClosed
 	}
@@ -211,19 +135,13 @@ func (d *Database) OpenDistributedTransactionJournal() (*distributedtxn.Journal,
 		core.mu.Unlock()
 		return nil, err
 	}
-	path := filepath.Join(core.dataDir, "distributed-transactions.vtj")
+	dataDir := core.dataDir
 	core.mu.Unlock()
-	journal, err := distributedtxn.OpenJournal(path)
-	if err != nil {
-		return nil, errors.Join(errors.New("vibedb: open distributed transaction journal"), err)
-	}
-	return journal, nil
+	return replread.OpenDistributedTransactionJournal(dataDir)
 }
 
-// DistributedTargetStatus reads the SQL-atomic target state by raw
-// transaction ID. Warm inline reads decode through bounded stack scratch and
-// do not allocate a payload copy.
-func (d *Database) DistributedTargetStatus(id distributedtxn.ID) (revision uint64, rowsAffected int64, found bool, err error) {
+// DistributedTargetStatus reads the SQL-atomic target state by raw transaction ID.
+func (d *Database) DistributedTargetStatus(id replread.DistributedTxnID) (revision uint64, rowsAffected int64, found bool, err error) {
 	if d == nil || d.connector == nil {
 		return 0, 0, false, ErrDatabaseClosed
 	}
@@ -240,29 +158,19 @@ func (d *Database) DistributedTargetStatus(id distributedtxn.ID) (revision uint6
 	if core.closed || distTable == nil {
 		return 0, 0, false, ErrDatabaseClosed
 	}
-	var rawBuf [distributedTargetStateMaxBytes]byte
-	raw, found, err := distTable.AppendRaw(rawBuf[:0], id[:])
-	if err != nil || !found {
-		return 0, 0, found, err
-	}
-	revision, rowsAffected, err = openDistributedTargetState(raw)
-	return revision, rowsAffected, true, err
+	return replread.ReadDistributedTargetStatus(distTable, id)
 }
 
 // CommitDistributedTarget publishes the active SQL transaction and its
-// APPLIED target state in one database transaction. An exact retry returns
-// the retained affected-row count without republishing the user mutation.
+// APPLIED target state in one database transaction.
 func (s *Session) CommitDistributedTarget(
 	ctx context.Context,
-	id distributedtxn.ID,
+	id replread.DistributedTxnID,
 	expectedRevision uint64,
 	rowsAffected int64,
 ) (int64, error) {
 	if err := s.live(); err != nil {
 		return 0, err
-	}
-	if id.IsZero() || expectedRevision == 0 || expectedRevision == math.MaxUint64 || rowsAffected < 0 {
-		return 0, ErrDistributedTransactionConflict
 	}
 	if s.current != nil {
 		return 0, ErrCursorOpen
@@ -270,19 +178,24 @@ func (s *Session) CommitDistributedTarget(
 	if s.state != SessionInTransaction || s.conn.tx == nil {
 		return 0, ErrNoTransaction
 	}
+	meta, err := replread.NewDistributedTargetCommit(id, expectedRevision, rowsAffected)
+	if err != nil {
+		return 0, err
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		s.state = SessionFailedTransaction
 		return 0, err
 	}
 	commit := &distributedTargetCommit{
-		id: id, revision: expectedRevision + 1, rowsAffected: rowsAffected,
+		id:           meta.ID,
+		revision:     meta.Revision,
+		rowsAffected: meta.RowsAffected,
+		documentBuf:  meta.DocumentBuf,
 	}
-	commit.document = appendDistributedTargetState(
-		commit.documentBuf[:0], commit.revision, rowsAffected,
-	)
+	commit.document = commit.documentBuf[:len(meta.Document)]
 	tx := s.conn.tx
 	tx.distributedTarget = commit
-	err := tx.Commit()
+	err = tx.Commit()
 	s.state = SessionIdle
 	if errors.Is(err, errDistributedAlreadyApplied) {
 		return commit.rowsAffected, nil

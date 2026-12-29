@@ -51,7 +51,7 @@ type insertWork struct {
 func (w *insertWork) begin(ctx context.Context, placement *placementBinding, batch int) *valuesInsert {
 	w.placement, w.row, w.batch = placement, 0, batch
 	if placement != nil {
-		w.route = insertPreflightState{text: w.route.text[:0]}
+		w.route = insertPreflightState{Text: w.route.Text[:0]}
 	}
 	w.after, w.cancels = w.after[:0], contextCanCancel(ctx)
 	return &w.values
@@ -110,7 +110,7 @@ func (w *insertWork) encodeRow(ctx context.Context) ([]byte, string, error) {
 	w.values.rows.refused = false
 	document, key, err := w.next()
 	if err == nil && w.placement != nil {
-		err = w.route.add(w.placement, document, w.row)
+		err = w.route.Add(w.placement, document, w.row)
 	}
 	return document, key, err
 }

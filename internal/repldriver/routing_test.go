@@ -1,6 +1,4 @@
-//go:build !norepl
-
-package driver
+package repldriver
 
 import (
 	"errors"
@@ -45,8 +43,8 @@ func splitManifest(t *testing.T) *distribution.Manifest {
 	return m
 }
 
-// newTestBinding builds a placementBinding over columns routed by manifest.
-func newTestBinding(t *testing.T, columns []string, manifest *distribution.Manifest) *placementBinding {
+// newTestBinding builds a PlacementBinding over columns routed by manifest.
+func newTestBinding(t *testing.T, columns []string, manifest *distribution.Manifest) *PlacementBinding {
 	t.Helper()
 	pointers := make([]vibejson.CompiledPointer, len(columns))
 	for i, col := range columns {
@@ -57,13 +55,13 @@ func newTestBinding(t *testing.T, columns []string, manifest *distribution.Manif
 		pointers[i] = p
 	}
 	native := distribution.NewNativeMapper(len(columns))
-	return &placementBinding{
-		placement: distribution.TablePlacement{Table: "t", Distribution: "d", Columns: columns},
-		spec:      distribution.DistributionSpec{Name: "d", Arity: len(columns), MapperVersion: distribution.NativeMapperVersion},
-		mapper:    native,
-		native:    native,
-		manifest:  manifest,
-		pointers:  pointers,
+	return &PlacementBinding{
+		Placement: distribution.TablePlacement{Table: "t", Distribution: "d", Columns: columns},
+		Spec:      distribution.DistributionSpec{Name: "d", Arity: len(columns), MapperVersion: distribution.NativeMapperVersion},
+		Mapper:    native,
+		Native:    native,
+		Manifest:  manifest,
+		Pointers:  pointers,
 	}
 }
 
@@ -111,7 +109,7 @@ func TestConstraintProgramBind(t *testing.T) {
 
 	cases := []struct {
 		name    string
-		binding *placementBinding
+		binding *PlacementBinding
 		where   *sqlast.Expr
 		args    []any
 		want    []distribution.DomainKind
@@ -314,7 +312,7 @@ func TestConstraintProgramBind(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			prog := c.binding.compileConstraintProgram(c.where)
+			prog := c.binding.CompileBoundConstraintProgram(c.where)
 			cons, err := prog.Bind(c.args)
 			if err != nil {
 				t.Fatalf("Bind: %v", err)
@@ -343,7 +341,7 @@ func TestConstraintProgramConstantsAndParamsRouteIdentically(t *testing.T) {
 
 	route := func(where *sqlast.Expr, args []any) distribution.Route {
 		t.Helper()
-		r, err := binding.compileConstraintProgram(where).Route(router, args)
+		r, err := binding.CompileBoundConstraintProgram(where).Route(router, args)
 		if err != nil {
 			t.Fatalf("Route: %v", err)
 		}
@@ -352,7 +350,7 @@ func TestConstraintProgramConstantsAndParamsRouteIdentically(t *testing.T) {
 
 	stringLit := route(eqExpr("tenant_id", strOp("acme")), nil)
 	stringParam := route(eqExpr("tenant_id", paramOp(0)), []any{"acme"})
-	if !sameShardSet(stringLit, stringParam) {
+	if !SameShardSet(stringLit, stringParam) {
 		t.Fatalf("string literal and parameter routed differently: %v vs %v", stringLit.Targets, stringParam.Targets)
 	}
 
@@ -361,7 +359,7 @@ func TestConstraintProgramConstantsAndParamsRouteIdentically(t *testing.T) {
 	numParamSpelled := route(eqExpr("tenant_id", paramOp(0)), []any{query.Number("5.0")})
 	numLitExp := route(eqExpr("tenant_id", numOp("5e0")), nil)
 	for _, other := range []distribution.Route{numParamInt, numParamSpelled, numLitExp} {
-		if !sameShardSet(numLit, other) {
+		if !SameShardSet(numLit, other) {
 			t.Fatalf("number spellings routed differently: %v vs %v", numLit.Targets, other.Targets)
 		}
 	}
@@ -380,7 +378,7 @@ func TestValidateShardKeyLocality(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validateShardKeyLocality("t", c.shardColumns, []string{c.primaryKey})
+			err := ValidateShardKeyLocality("t", c.shardColumns, []string{c.primaryKey})
 			if c.wantErr {
 				if !errors.Is(err, ErrShardKeyNotLocal) {
 					t.Fatalf("err = %v, want ErrShardKeyNotLocal", err)
@@ -403,7 +401,7 @@ func doc(t *testing.T, value string) []byte {
 // from the reference mapper's own routed points, so the returned same-shard pair
 // and cross-shard pair are partitioned deterministically regardless of the
 // mapper's hash distribution.
-func twoShardFixture(t *testing.T) (binding *placementBinding, router *distribution.Router, same, diff [2]string) {
+func twoShardFixture(t *testing.T) (binding *PlacementBinding, router *distribution.Router, same, diff [2]string) {
 	t.Helper()
 	mapper := distribution.NewNativeMapper(1)
 	type valuePoint struct {
@@ -453,7 +451,7 @@ func TestInsertPreflight(t *testing.T) {
 	binding, _, same, diff := twoShardFixture(t)
 
 	t.Run("single row", func(t *testing.T) {
-		route, err := binding.insertPreflight([][]byte{doc(t, same[0])})
+		route, err := binding.InsertPreflight([][]byte{doc(t, same[0])})
 		if err != nil {
 			t.Fatalf("insertPreflight: %v", err)
 		}
@@ -463,7 +461,7 @@ func TestInsertPreflight(t *testing.T) {
 	})
 
 	t.Run("same-shard multi row accepted", func(t *testing.T) {
-		route, err := binding.insertPreflight([][]byte{doc(t, same[0]), doc(t, same[1])})
+		route, err := binding.InsertPreflight([][]byte{doc(t, same[0]), doc(t, same[1])})
 		if err != nil {
 			t.Fatalf("insertPreflight: %v", err)
 		}
@@ -473,28 +471,28 @@ func TestInsertPreflight(t *testing.T) {
 	})
 
 	t.Run("cross-shard multi row rejected", func(t *testing.T) {
-		_, err := binding.insertPreflight([][]byte{doc(t, diff[0]), doc(t, diff[1])})
+		_, err := binding.InsertPreflight([][]byte{doc(t, diff[0]), doc(t, diff[1])})
 		if !errors.Is(err, ErrCrossShardWrite) {
 			t.Fatalf("err = %v, want ErrCrossShardWrite", err)
 		}
 	})
 
 	t.Run("missing shard-key column", func(t *testing.T) {
-		_, err := binding.insertPreflight([][]byte{[]byte(`{"other":1}`)})
+		_, err := binding.InsertPreflight([][]byte{[]byte(`{"other":1}`)})
 		if err == nil {
 			t.Fatalf("expected an error for a missing shard-key column")
 		}
 	})
 
 	t.Run("null shard-key column", func(t *testing.T) {
-		_, err := binding.insertPreflight([][]byte{[]byte(`{"tenant_id":null}`)})
+		_, err := binding.InsertPreflight([][]byte{[]byte(`{"tenant_id":null}`)})
 		if err == nil {
 			t.Fatalf("expected an error for a null shard-key column")
 		}
 	})
 
 	t.Run("bool shard-key value", func(t *testing.T) {
-		_, err := binding.insertPreflight([][]byte{[]byte(`{"tenant_id":true}`)})
+		_, err := binding.InsertPreflight([][]byte{[]byte(`{"tenant_id":true}`)})
 		if err == nil {
 			t.Fatalf("expected an error for a non-scalar shard-key value")
 		}
@@ -505,7 +503,7 @@ func TestSingleShardRoute(t *testing.T) {
 	binding, router, _, diff := twoShardFixture(t)
 
 	t.Run("equality single shard", func(t *testing.T) {
-		route, err := binding.compileConstraintProgram(eqExpr("tenant_id", strOp(diff[0]))).singleShardRoute(router, nil)
+		route, err := binding.CompileBoundConstraintProgram(eqExpr("tenant_id", strOp(diff[0]))).SingleShardRoute(router, nil)
 		if err != nil {
 			t.Fatalf("singleShardRoute: %v", err)
 		}
@@ -516,14 +514,14 @@ func TestSingleShardRoute(t *testing.T) {
 
 	t.Run("membership across shards rejected", func(t *testing.T) {
 		where := inExpr("tenant_id", strOp(diff[0]), strOp(diff[1]))
-		_, err := binding.compileConstraintProgram(where).singleShardRoute(router, nil)
+		_, err := binding.CompileBoundConstraintProgram(where).SingleShardRoute(router, nil)
 		if !errors.Is(err, ErrScatterWrite) {
 			t.Fatalf("err = %v, want ErrScatterWrite", err)
 		}
 	})
 
 	t.Run("unknown predicate rejected", func(t *testing.T) {
-		_, err := binding.compileConstraintProgram(nil).singleShardRoute(router, nil)
+		_, err := binding.CompileBoundConstraintProgram(nil).SingleShardRoute(router, nil)
 		if !errors.Is(err, ErrScatterWrite) {
 			t.Fatalf("err = %v, want ErrScatterWrite", err)
 		}
@@ -531,7 +529,7 @@ func TestSingleShardRoute(t *testing.T) {
 
 	t.Run("contradiction is an accepted empty route", func(t *testing.T) {
 		where := andExpr(eqExpr("tenant_id", strOp(diff[0])), eqExpr("tenant_id", strOp(diff[1])))
-		route, err := binding.compileConstraintProgram(where).singleShardRoute(router, nil)
+		route, err := binding.CompileBoundConstraintProgram(where).SingleShardRoute(router, nil)
 		if err != nil {
 			t.Fatalf("singleShardRoute: %v", err)
 		}
@@ -544,19 +542,19 @@ func TestSingleShardRoute(t *testing.T) {
 func TestCheckShardKeyImmutable(t *testing.T) {
 	binding, router, _, diff := twoShardFixture(t)
 
-	target, err := binding.insertPreflight([][]byte{doc(t, diff[0])})
+	target, err := binding.InsertPreflight([][]byte{doc(t, diff[0])})
 	if err != nil {
 		t.Fatalf("insertPreflight: %v", err)
 	}
 
 	t.Run("same shard key unchanged", func(t *testing.T) {
-		if err := binding.checkShardKeyImmutable(router, target, doc(t, diff[0])); err != nil {
+		if err := binding.CheckShardKeyImmutable(router, target, doc(t, diff[0])); err != nil {
 			t.Fatalf("checkShardKeyImmutable: %v", err)
 		}
 	})
 
 	t.Run("shard-key move rejected", func(t *testing.T) {
-		err := binding.checkShardKeyImmutable(router, target, doc(t, diff[1]))
+		err := binding.CheckShardKeyImmutable(router, target, doc(t, diff[1]))
 		if !errors.Is(err, ErrShardKeyImmutable) {
 			t.Fatalf("err = %v, want ErrShardKeyImmutable", err)
 		}
@@ -564,7 +562,7 @@ func TestCheckShardKeyImmutable(t *testing.T) {
 
 	t.Run("empty target is a no-op", func(t *testing.T) {
 		empty := distribution.Route{Kind: distribution.RouteEmpty}
-		if err := binding.checkShardKeyImmutable(router, empty, doc(t, diff[1])); err != nil {
+		if err := binding.CheckShardKeyImmutable(router, empty, doc(t, diff[1])); err != nil {
 			t.Fatalf("checkShardKeyImmutable(empty target): %v", err)
 		}
 	})
@@ -578,15 +576,15 @@ func TestInsertAndPredicateRouteConsistently(t *testing.T) {
 	router := distribution.NewRouter()
 
 	for _, v := range []string{"acme", "globex", "initech"} {
-		insertRoute, err := binding.insertPreflight([][]byte{doc(t, v)})
+		insertRoute, err := binding.InsertPreflight([][]byte{doc(t, v)})
 		if err != nil {
 			t.Fatalf("insertPreflight(%q): %v", v, err)
 		}
-		predRoute, err := binding.compileConstraintProgram(eqExpr("tenant_id", strOp(v))).Route(router, nil)
+		predRoute, err := binding.CompileBoundConstraintProgram(eqExpr("tenant_id", strOp(v))).Route(router, nil)
 		if err != nil {
 			t.Fatalf("predicate Route(%q): %v", v, err)
 		}
-		if !sameShardSet(insertRoute, predRoute) {
+		if !SameShardSet(insertRoute, predRoute) {
 			t.Fatalf("value %q: insert routed to %v but predicate routed to %v", v, insertRoute.Targets, predRoute.Targets)
 		}
 	}

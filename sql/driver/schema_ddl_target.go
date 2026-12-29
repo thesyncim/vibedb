@@ -5,20 +5,13 @@ package driver
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/schemachange"
+	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -29,33 +22,12 @@ import (
 // The coordinator must retain Catalog and SourceApplied in its operation
 // journal before preparing the existing replicated schema rollout. Building
 // this artifact alone never authorizes activation or changes serving data.
-type ReplicatedSchemaDDLTarget struct {
-	Catalog []byte
-	Proof   ReplicatedSchemaTargetProof
-	NoOp    bool
-}
+type ReplicatedSchemaDDLTarget = schemacat.DDLTarget
 
 // ValidateReplicatedSchemaDDLTarget checks a detached build receipt. It does
 // not open images or grant serving authority; prepare still verifies the files.
 func ValidateReplicatedSchemaDDLTarget(target ReplicatedSchemaDDLTarget, applied, sourceSchema uint64) error {
-	if applied == 0 || sourceSchema == 0 || sourceSchema == ^uint64(0) {
-		return ErrReplicatedSchemaCatalogImage
-	}
-	if target.NoOp {
-		if len(target.Catalog) != 0 || target.Proof != (ReplicatedSchemaTargetProof{}) {
-			return ErrReplicatedSchemaCatalogImage
-		}
-		return nil
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(target.Catalog)
-	proof := target.Proof
-	if err != nil || image.SchemaGeneration != sourceSchema+1 || proof.Catalog != image ||
-		proof.SourceApplied != applied || proof.Membership != (durable.CheckpointMembershipWitness{}) ||
-		proof.ApplyContract == ([32]byte{}) || proof.Relations.Witness == ([32]byte{}) ||
-		proof.Witness != replicatedSchemaTargetProofDigest(proof) {
-		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	return nil
+	return schemacat.ValidateDDLTarget(target, applied, sourceSchema, ValidateReplicatedSchemaCatalogImage, ErrReplicatedSchemaCatalogImage)
 }
 
 // BuildReplicatedSchemaDDLTarget builds CREATE/DROP INDEX and TRUNCATE images
@@ -85,9 +57,9 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLTarget(
 }
 
 type schemaDDLOnlineCopy struct {
-	capture *schemachange.SourceCapture
+	capture *schemaddl.SourceCapture
 	source  []byte
-	cursor  schemachange.Cursor
+	cursor  schemaddl.Cursor
 }
 
 func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
@@ -105,7 +77,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	defer statement.Release()
-	var cut replicatedstate.DataReadCut
+	var cut schemaddl.DataReadCut
 	core := a.database
 	core.mu.RLock()
 	err = a.checkLocked()
@@ -148,10 +120,10 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	}
 	target := catalogFile(decoded)
 	identity := target.getReplicatedShardStore()
-	var sourceRelByTable bytemap.Table[replication.RelationID]
+	var sourceRelByTable bytemap.Table[schemaddl.RelationID]
 	sourceRelByTable.Reserve(len(identity.Relations))
 	for _, rel := range identity.Relations {
-		sourceRelByTable.PutString(rel.Table, replication.RelationID(rel.Relation))
+		sourceRelByTable.PutString(rel.Table, schemaddl.RelationID(rel.Relation))
 	}
 	transform, noOp, err := target.lowerReplicatedSchemaDDLForIdentity(statement, identity)
 	defer transform.close()
@@ -228,7 +200,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		created = append(created, path)
 		collection, err := durable.Create(file, candidate.durableOptions())
 		if err == nil && !truncate {
-			var sourceID replication.RelationID
+			var sourceID schemaddl.RelationID
 			var existed bool
 			if ordinal == 0 {
 				sourceID, existed = 1, true
@@ -266,7 +238,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		// A mutable shadow is not a certified rollout target. Its distinct
 		// public receipt carries the snapshot cursor, never a target proof.
 		d, err := online.capture.Descriptor()
-		if err != nil || d.Abort != schemachange.NotAborted {
+		if err != nil || d.Abort != schemaddl.NotAborted {
 			return result, errors.Join(err, ErrTransactionConflict)
 		}
 		file, err := os.Open(directory)
@@ -324,93 +296,30 @@ func (target *catalogFile) refreshSchemaDDLTargetIdentity(identity *ReplicatedSh
 
 // ReplicatedGlobalIndexDDLDirective carries coordinator-allocated global-index
 // identity into shard schema target building via a leading SQL block comment.
-// Because SQL lexers skip /* ... */ comments, existing schemainstall RPCs,
-// digests, and crash-recovery resumes authenticate it without wire changes.
-type ReplicatedGlobalIndexDDLDirective struct {
-	IndexID    uint64
-	Relation   string
-	BucketBits uint8
-}
-
-const replicatedGlobalIndexDirectivePrefix = "/* vibedb:global_index "
+type ReplicatedGlobalIndexDDLDirective = schemaddl.GlobalIndexDDLDirective
 
 // HasInternalReplicatedDDLDirective reports whether user-supplied SQL embeds
 // an internal vibedb directive comment.
 func HasInternalReplicatedDDLDirective(text string) bool {
-	return strings.Contains(text, "/* vibedb:")
+	return schemaddl.HasInternalReplicatedDDLDirective(text)
 }
 
 // FormatReplicatedGlobalIndexDDLSQL prefixes sql with a canonical internal
 // global-index directive comment.
 func FormatReplicatedGlobalIndexDDLSQL(text string, dir ReplicatedGlobalIndexDDLDirective) string {
-	return fmt.Sprintf("%sid=%d relation=%s bucket_bits=%d */ %s",
-		replicatedGlobalIndexDirectivePrefix, dir.IndexID, dir.Relation, dir.BucketBits, text)
+	return schemaddl.FormatReplicatedGlobalIndexDDLSQL(text, dir)
 }
 
 // ParseReplicatedGlobalIndexDDLDirective parses a leading internal global-index
 // directive comment if present.
 func ParseReplicatedGlobalIndexDDLDirective(text string) (ReplicatedGlobalIndexDDLDirective, bool, error) {
-	trimmed := strings.TrimSpace(text)
-	if !strings.HasPrefix(trimmed, replicatedGlobalIndexDirectivePrefix) {
-		return ReplicatedGlobalIndexDDLDirective{}, false, nil
-	}
-	end := strings.Index(trimmed, "*/")
-	if end < len(replicatedGlobalIndexDirectivePrefix) {
-		return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-	}
-	body := strings.TrimSpace(trimmed[len(replicatedGlobalIndexDirectivePrefix):end])
-	var dir ReplicatedGlobalIndexDDLDirective
-	for _, field := range strings.Fields(body) {
-		key, val, ok := strings.Cut(field, "=")
-		if !ok || val == "" {
-			return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-		}
-		switch key {
-		case "id":
-			parsed, err := strconv.ParseUint(val, 10, 64)
-			if err != nil || parsed == 0 {
-				return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-			}
-			dir.IndexID = parsed
-		case "relation":
-			if err := validateReplicatedBundleRelationName(val); err != nil {
-				return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-			}
-			dir.Relation = val
-		case "bucket_bits":
-			parsed, err := strconv.ParseUint(val, 10, 8)
-			if err != nil || !distribution.ValidVirtualBucketBits(uint8(parsed)) {
-				return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-			}
-			dir.BucketBits = uint8(parsed)
-		default:
-			return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-		}
-	}
-	if dir.IndexID == 0 || dir.Relation == "" || !distribution.ValidVirtualBucketBits(dir.BucketBits) {
-		return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
-	}
-	return dir, true, nil
+	return schemaddl.ParseReplicatedGlobalIndexDDLDirective(text, validateReplicatedBundleRelationName, ErrReplicatedSchemaCatalogImage)
 }
 
 // UniqueGlobalIndexRelationName derives a deterministic, valid, <=63-byte
 // hidden relation name for a colocated global unique index on table.
 func UniqueGlobalIndexRelationName(table, indexName string) string {
-	candidate := table + "__" + indexName
-	if len(candidate) <= 63 && validateReplicatedBundleRelationName(candidate) == nil {
-		return candidate
-	}
-	sum := sha256.Sum256([]byte(table + "\x00" + indexName))
-	suffix := "__" + hex.EncodeToString(sum[:4])
-	maxPrefix := 63 - len(suffix)
-	prefix := table
-	if len(prefix) > maxPrefix {
-		prefix = prefix[:maxPrefix]
-	}
-	if prefix == "" {
-		prefix = "idx"
-	}
-	return prefix + suffix
+	return schemaddl.UniqueGlobalIndexRelationName(table, indexName, validateReplicatedBundleRelationName)
 }
 
 func (t *table) resolveColumnarSkipTextCols() []int {
@@ -435,123 +344,33 @@ func (t *table) resolveColumnarSkipTextCols() []int {
 	return skipCols
 }
 
-func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
-	snapshot, ok := cut.Relation(id)
-	if !ok {
-		return ErrReplicatedSchemaCatalogImage
+func copyReplicatedSchemaRelation(ctx context.Context, cut *schemaddl.DataReadCut, id schemaddl.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
+	var shouldExpire func([]byte) (bool, error)
+	if transform != nil && transform.expirePartitions {
+		shouldExpire = transform.shouldExpireDocument
 	}
-	batch := newRawSeedBatch(target.MaxBatchDocuments(), target.MaxBatchBytes())
-	err := snapshot.RangeDocuments(func(key, value []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !cut.OwnsKey(id, key) {
-			return nil
-		}
-		if transform != nil && transform.expirePartitions {
-			expired, expErr := transform.shouldExpireDocument(value)
-			if expErr != nil {
-				return expErr
-			}
-			if expired {
-				return nil
-			}
-		}
-		doc, rewriteErr := transform.copyDocument(value, maxDocumentBytes)
-		if rewriteErr != nil {
-			return rewriteErr
-		}
-		if checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := checkMeta.validateRowChecks(doc, false, ExprEnv{}); err != nil {
-				return err
-			}
-		}
-		if err := batch.addContext(ctx, nil, target, bytes.Clone(key), doc); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err == nil {
-		err = batch.flushContext(ctx, nil, target)
+	var copyDocument func([]byte, int) ([]byte, error)
+	if transform != nil {
+		copyDocument = transform.copyDocument
 	}
-	return err
+	var validateChecks func([]byte) error
+	if checkMeta != nil && len(checkMeta.Checks) != 0 {
+		validateChecks = func(doc []byte) error {
+			return checkMeta.validateRowChecks(doc, false, ExprEnv{})
+		}
+	}
+	return schemaddl.CopySchemaRelation(ctx, cut, id, target, maxDocumentBytes, ErrReplicatedSchemaCatalogImage, shouldExpire, copyDocument, validateChecks)
 }
 
 // ColumnReferencedByGeneratedSQL reports the first generated column name in
 // columns whose expression references colPath (e.g. "/price"), or "" if none.
 func ColumnReferencedByGeneratedSQL(columns []sqlast.ColumnDef, colPath string) string {
-	targetCol := strings.TrimPrefix(colPath, "/")
-	if targetCol == "" {
-		return ""
-	}
-	for i := range columns {
-		c := columns[i]
-		if !c.HasGenerated || strings.TrimSpace(c.GeneratedSQL) == "" || c.Path == nil {
-			continue
-		}
-		cPtr := string(c.Path.AppendPointer(nil))
-		if cPtr == colPath {
-			continue
-		}
-		var p sqlast.Parser
-		var stmt sqlast.Statement
-		if err := p.ParseStatement(&stmt, "SELECT ("+c.GeneratedSQL+") FROM _gen"); err != nil {
-			continue
-		}
-		if stmt.Select != nil && len(stmt.Select.Columns) > 0 {
-			col := stmt.Select.Columns[0]
-			if scalarReferencesColumn(col.Scalar, targetCol) || pathReferencesColumn(col.Path, targetCol) {
-				return strings.TrimPrefix(cPtr, "/")
-			}
-		}
-	}
-	return ""
+	return schemaddl.ColumnReferencedByGeneratedSQL(columns, colPath)
 }
 
 // RewriteCheckColumnName rewrites standalone column references matching oldCol
 // to newCol in a CHECK constraint SQL expression, leaving string literals,
 // comments, function names, and dotted field paths untouched.
 func RewriteCheckColumnName(checkSQL, oldCol, newCol string) string {
-	if checkSQL == "" || oldCol == "" || newCol == "" || oldCol == newCol {
-		return checkSQL
-	}
-	var out strings.Builder
-	out.Grow(len(checkSQL))
-	scanCheckSQLTokens(checkSQL, &out, func(raw, ident string, quoted bool) bool {
-		if quoted {
-			if ident == oldCol {
-				out.WriteByte('"')
-				out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
-				out.WriteByte('"')
-			} else {
-				out.WriteString(raw)
-			}
-			return true
-		}
-		if strings.EqualFold(ident, oldCol) {
-			if isPlainSQLIdent(newCol) {
-				out.WriteString(newCol)
-			} else {
-				out.WriteByte('"')
-				out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
-				out.WriteByte('"')
-			}
-		} else {
-			out.WriteString(raw)
-		}
-		return true
-	})
-	return out.String()
-}
-
-func isPlainSQLIdent(s string) bool {
-	if len(s) == 0 || !isSQLIdentStart(s[0]) {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		if !isSQLIdentPart(s[i]) {
-			return false
-		}
-	}
-	return true
+	return schemaddl.RewriteCheckColumnName(checkSQL, oldCol, newCol)
 }

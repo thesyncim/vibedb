@@ -28,7 +28,7 @@ func twoShardClusterConfig(t *testing.T, table string) (cfg distribution.Cluster
 		Placements: []distribution.TablePlacement{
 			{Table: table, Distribution: "d", Columns: []string{"/tenant_id"}},
 		},
-		Manifests: []*distribution.Manifest{binding.manifest},
+		Manifests: []*distribution.Manifest{binding.Manifest},
 	}
 	return cfg, same, diff
 }

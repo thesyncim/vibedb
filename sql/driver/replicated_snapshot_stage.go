@@ -3,40 +3,29 @@
 package driver
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
 )
 
 var (
-	ErrReplicatedSnapshotStageBusy   = errors.New("vibedb: replicated snapshot stage already has an owner")
-	ErrReplicatedSnapshotStageClosed = errors.New("vibedb: replicated snapshot stage is closed")
-	ErrReplicatedSnapshotStageProof  = errors.New("vibedb: replicated snapshot stage proof mismatch")
-	replicatedSnapshotStageFaultHook func(replicatedSnapshotStageFaultPoint) error
+	ErrReplicatedSnapshotStageBusy   = repldriver.ErrSnapshotStageBusy
+	ErrReplicatedSnapshotStageClosed = repldriver.ErrSnapshotStageClosed
+	ErrReplicatedSnapshotStageProof  = repldriver.ErrSnapshotStageProof
 )
 
-type replicatedSnapshotStageFaultPoint uint8
+type replicatedSnapshotStageFaultPoint = repldriver.SnapshotStageFaultPoint
 
 const (
-	replicatedSnapshotStageAfterGroupCreate replicatedSnapshotStageFaultPoint = iota + 1
-	replicatedSnapshotStageAfterSeed
-	replicatedSnapshotStageAfterMachineOpen
-	replicatedSnapshotStageAfterSnapshotInstall
+	replicatedSnapshotStageAfterGroupCreate     = repldriver.SnapshotStageAfterGroupCreate
+	replicatedSnapshotStageAfterSeed            = repldriver.SnapshotStageAfterSeed
+	replicatedSnapshotStageAfterMachineOpen     = repldriver.SnapshotStageAfterMachineOpen
+	replicatedSnapshotStageAfterSnapshotInstall = repldriver.SnapshotStageAfterSnapshotInstall
 )
-
-func replicatedSnapshotStageFault(point replicatedSnapshotStageFaultPoint) error {
-	if replicatedSnapshotStageFaultHook == nil {
-		return nil
-	}
-	return replicatedSnapshotStageFaultHook(point)
-}
 
 // ResumeReplicatedSnapshotActivation reclaims an already-certified snapshot
 // activation after process restart. resumed is false only while no complete
@@ -44,7 +33,7 @@ func replicatedSnapshotStageFault(point replicatedSnapshotStageFaultPoint) error
 // artifact stage. A completed but non-matching transition fails closed.
 func (d *Database) ResumeReplicatedSnapshotActivation(
 	expected ReplicatedShardStoreIdentity,
-	manifest replicatedstate.SnapshotArtifactManifest,
+	manifest repldriver.SnapshotArtifactManifest,
 	staticBootstrap *pb.Snapshot,
 	applyOptions ReplicatedApplyOptions,
 ) (activation ReplicatedChildActivation, resumed bool, err error) {
@@ -105,11 +94,11 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if err != nil {
 		return activation, false, err
 	}
-	snapshotBase, err := replicatedstate.BuildSnapshotBase(manifest, staticBootstrap)
+	snapshotBase, err := repldriver.BuildSnapshotBase(manifest, staticBootstrap)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	certificate, err := replicatedstate.OpenSnapshotBase(snapshotBase)
+	certificate, err := repldriver.OpenSnapshotBase(snapshotBase)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
@@ -119,40 +108,20 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	machine, err := replicatedstate.OpenBundle(
+	machine, err := repldriver.OpenBundle(
 		replicatedStateBindingAt(expected, applyOptions.Placement.Range), staticBootstrap,
-		replicatedstate.TableTarget{Table: core.getReplicatedApplyTable(),
-			Validation: replicatedstate.ValidationOpaqueBinary,
+		repldriver.TableTarget{Table: core.getReplicatedApplyTable(),
+			Validation: repldriver.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits)},
 		relations, core.txnLog, claim.servingMachineOptions(expected),
 	)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	cut, err := machine.Snapshot()
-	if err != nil {
-		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
-	}
-	current, writeErr := replicatedstate.WriteSnapshotArtifact(io.Discard, cut,
-		replicatedstate.SnapshotArtifactOptions{TargetChunkBytes: int(manifest.TargetChunkBytes)})
-	closeErr := cut.Close()
-	currentState := current.State
-	if currentState.SnapshotBaseDigest != certificate.Digest {
-		return activation, false, errors.Join(
-			fmt.Errorf("%w: durable snapshot-base digest", ErrReplicatedSnapshotStageProof),
-			writeErr, closeErr,
-		)
-	}
-	currentState.SnapshotBaseDigest = manifest.State.SnapshotBaseDigest
-	currentEnvelope, currentErr := replicatedstate.AppendState(nil, currentState)
-	expectedEnvelope, expectedErr := replicatedstate.AppendState(nil, manifest.State)
-	if writeErr != nil || closeErr != nil || currentErr != nil || expectedErr != nil ||
-		!bytes.Equal(currentEnvelope, expectedEnvelope) ||
-		!equalReplicatedActivatedSnapshotImage(current, manifest, core.getReplicatedCaptureTable() != nil) {
-		return activation, false, errors.Join(
-			fmt.Errorf("%w: durable activation image", ErrReplicatedSnapshotStageProof),
-			writeErr, closeErr, currentErr, expectedErr,
-		)
+	if err := repldriver.VerifyResumedSnapshotMachine(
+		machine, manifest, certificate.Digest, core.getReplicatedCaptureTable() != nil,
+	); err != nil {
+		return activation, false, err
 	}
 	claim.machine = machine
 	claim.activationBasePending = certificate.Digest
@@ -161,40 +130,94 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	connector.setExclusive(true)
 	connector.refs++
 	return ReplicatedChildActivation{Apply: claim, ApplyIdentity: identity,
-		SnapshotBase: snapshotBase, ArtifactManifest: ownedReplicatedSnapshotManifest(manifest)}, true, nil
+		SnapshotBase: snapshotBase, ArtifactManifest: repldriver.OwnedSnapshotManifest(manifest)}, true, nil
 }
 
 // ReplicatedSnapshotStage is the exclusive non-serving owner of an empty
 // replica while one authenticated snapshot artifact is written directly into
-// its final hidden and dense relation tables. Artifact memory is bounded by the
-// replicated-state verifier; no complete artifact copy is retained here.
-type replicatedSnapshotStageState uint8
-
-const (
-	snapshotStageReceiving replicatedSnapshotStageState = iota
-	snapshotStageCandidateProved
-	snapshotStageInstalled
-	snapshotStageActivated
-	snapshotStageClosed
-)
-
+// its final hidden and dense relation tables.
 type ReplicatedSnapshotStage struct {
-	mu sync.Mutex
+	owner    *dbConnector
+	database *database
+	table    *table
+	base     ReplicatedShardStoreIdentity
+	identity ReplicatedApplyIdentity
+	expected repldriver.SnapshotArtifactManifest
+	core     *repldriver.SnapshotStage
+}
 
-	owner        *dbConnector
-	database     *database
-	table        *table
-	base         ReplicatedShardStoreIdentity
-	identity     ReplicatedApplyIdentity
-	expected     replicatedstate.SnapshotArtifactManifest
-	stage        *replicatedstate.SnapshotArtifactStage
-	seedEnvelope []byte
-	seedKey      []byte
-	claim        *ReplicatedApply
-	machine      *replicatedstate.Machine
-	snapshotBase *pb.Snapshot
-	activation   ReplicatedChildActivation
-	state        replicatedSnapshotStageState
+type replSnapshotStageHost struct {
+	stage *ReplicatedSnapshotStage
+}
+
+func (h replSnapshotStageHost) ConnectorLock()   { h.stage.owner.mu.Lock() }
+func (h replSnapshotStageHost) ConnectorUnlock() { h.stage.owner.mu.Unlock() }
+func (h replSnapshotStageHost) DriverLock()      { h.stage.database.mu.Lock() }
+func (h replSnapshotStageHost) DriverUnlock()    { h.stage.database.mu.Unlock() }
+
+func (h replSnapshotStageHost) ActiveForActivate() bool {
+	c, core := h.stage.owner, h.stage.database
+	return !c.closed && c.db == core && c.isExclusive() && c.refs == 1 &&
+		!core.closed && core.getReplicatedSnapshotStageClaim() == h.stage && core.getReplicatedApplyClaim() == nil
+}
+
+func (h replSnapshotStageHost) ActiveForClose() bool {
+	return h.stage.database.getReplicatedSnapshotStageClaim() == h.stage && h.stage.owner.isExclusive()
+}
+
+func (h replSnapshotStageHost) ApplyTable() *durable.Table {
+	return h.stage.database.getReplicatedApplyTable()
+}
+func (h replSnapshotStageHost) CaptureTable() *durable.Table {
+	return h.stage.database.getReplicatedCaptureTable()
+}
+func (h replSnapshotStageHost) TxnLog() *durable.TxnLog { return h.stage.database.txnLog }
+func (h replSnapshotStageHost) CheckpointGroup() *durable.CheckpointGroup {
+	return h.stage.database.checkpointGroup
+}
+func (h replSnapshotStageHost) SetCheckpointGroup(group *durable.CheckpointGroup) {
+	h.stage.database.checkpointGroup = group
+}
+func (h replSnapshotStageHost) CheckpointMembers() ([]durable.NamedTable, error) {
+	return replicatedApplyCheckpointMembers(h.stage.base, h.stage.database)
+}
+func (h replSnapshotStageHost) EnsureClaim() any {
+	s := h.stage
+	return &ReplicatedApply{owner: s.owner, database: s.database, table: s.table,
+		identity: s.identity, exclusiveConnector: true}
+}
+func (h replSnapshotStageHost) OpenMachine(claimAny any, staticBootstrap *pb.Snapshot) (*repldriver.Machine, error) {
+	s := h.stage
+	claim := claimAny.(*ReplicatedApply)
+	relations, err := replicatedApplyRelations(s.base, s.identity, s.database, claim)
+	if err != nil {
+		return nil, err
+	}
+	return repldriver.OpenBundle(
+		replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
+		repldriver.TableTarget{
+			Table:      s.database.getReplicatedApplyTable(),
+			Validation: repldriver.ValidationOpaqueBinary,
+			Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
+		},
+		relations,
+		s.database.txnLog, claim.servingMachineOptions(s.base),
+	)
+}
+func (h replSnapshotStageHost) CommitActivation(claimAny any, machine *repldriver.Machine, activationBaseDigest [32]byte) {
+	claim := claimAny.(*ReplicatedApply)
+	claim.machine = machine
+	claim.activationBasePending = activationBaseDigest
+	h.stage.database.setReplicatedSnapshotStageClaim(nil)
+	h.stage.database.setReplicatedApplyClaim(claim)
+	h.stage.database.setReplicatedSeedPending(true)
+}
+func (h replSnapshotStageHost) ClearClaim() {
+	h.stage.database.setReplicatedSnapshotStageClaim(nil)
+	h.stage.owner.setExclusive(false)
+}
+func (h replSnapshotStageHost) Release() error {
+	return h.stage.owner.release()
 }
 
 // OpenReplicatedSnapshotStage creates or resumes the sole non-serving snapshot
@@ -203,10 +226,10 @@ type ReplicatedSnapshotStage struct {
 // remain fail-closed until Activate installs the exact immutable snapshot base.
 func (d *Database) OpenReplicatedSnapshotStage(
 	expected ReplicatedShardStoreIdentity,
-	manifest replicatedstate.SnapshotArtifactManifest,
+	manifest repldriver.SnapshotArtifactManifest,
 	persistedCursor []byte,
 	applyOptions ReplicatedApplyOptions,
-	stageOptions replicatedstate.SnapshotArtifactStageOptions,
+	stageOptions repldriver.SnapshotArtifactStageOptions,
 ) (*ReplicatedSnapshotStage, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
@@ -265,13 +288,13 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		}
 	}
 	if core.checkpointGroup != nil {
-		cursor, cursorErr := replicatedstate.OpenSnapshotArtifactCursor(persistedCursor)
+		cursor, cursorErr := repldriver.OpenSnapshotArtifactCursor(persistedCursor)
 		members, membersErr := replicatedApplyCheckpointMembers(expected, core)
 		offset := cursor.Offset()
 		owns := membersErr == nil && core.checkpointGroup.Owns(members)
-		footerOffset, footerBound := uint64(0), manifest.EncodedBytes >= replicatedstate.SnapshotArtifactFooterBytes
+		footerOffset, footerBound := uint64(0), manifest.EncodedBytes >= repldriver.SnapshotArtifactFooterBytes
 		if footerBound {
-			footerOffset = manifest.EncodedBytes - replicatedstate.SnapshotArtifactFooterBytes
+			footerOffset = manifest.EncodedBytes - repldriver.SnapshotArtifactFooterBytes
 		}
 		if !footerBound || cursorErr != nil || membersErr != nil || offset != footerOffset || !owns {
 			return nil, ReplicatedApplyIdentity{}, errors.Join(
@@ -299,10 +322,10 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
 	if capture := core.getReplicatedCaptureTable(); capture != nil {
-		stageOptions.Capture = replicatedstate.TableTarget{
+		stageOptions.Capture = repldriver.TableTarget{
 			Table:      capture,
-			Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits: replicatedstate.TableLimits{
+			Validation: repldriver.ValidationOpaqueBinary,
+			Limits: repldriver.TableLimits{
 				MaxKeyBytes:          capture.MaxKeyBytes(),
 				MaxDocumentBytes:     capture.MaxDocumentBytes(),
 				MaxDistinctMutations: capture.MaxBatchDocuments(),
@@ -310,29 +333,39 @@ func (d *Database) OpenReplicatedSnapshotStage(
 			},
 		}
 	}
-	systemTarget := replicatedstate.TableTarget{
+	systemTarget := repldriver.TableTarget{
 		Table:      core.getReplicatedApplyTable(),
-		Validation: replicatedstate.ValidationOpaqueBinary,
+		Validation: repldriver.ValidationOpaqueBinary,
 		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
-	var stage *replicatedstate.SnapshotArtifactStage
+	var stage *repldriver.SnapshotArtifactStage
 	if expected.RelationCount == 1 {
 		stageOptions.LocalIndexes = relations[0].LocalIndexes
-		stage, err = replicatedstate.NewSnapshotArtifactStageWithOptions(
+		stage, err = repldriver.NewSnapshotArtifactStageWithOptions(
 			manifest, systemTarget, relations[0].Target, persistedCursor, stageOptions,
 		)
 	} else {
-		stage, err = replicatedstate.NewBundleSnapshotArtifactStageWithOptions(
+		stage, err = repldriver.NewBundleSnapshotArtifactStageWithOptions(
 			manifest, systemTarget, relations, persistedCursor, stageOptions,
 		)
 	}
 	if err != nil {
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	manifest = ownedReplicatedSnapshotManifest(manifest)
-	claim := &ReplicatedSnapshotStage{owner: connector, database: core, table: t,
-		base: expected, identity: identity,
-		expected: manifest, stage: stage}
+	manifest = repldriver.OwnedSnapshotManifest(manifest)
+	claim := &ReplicatedSnapshotStage{
+		owner: connector, database: core, table: t,
+		base: expected, identity: identity, expected: manifest,
+	}
+	config := repldriver.SnapshotStageConfig{
+		RelationCount: int(expected.RelationCount),
+		Expected:      manifest,
+		TxnLimits:     identity.TxnLimits,
+		MaxSessions:   identity.MaxSessions,
+		RetryWindow:   identity.RetryWindow,
+		Ledger:        snapshotLedgerContract(identity),
+	}
+	claim.core = repldriver.NewSnapshotStage(replSnapshotStageHost{stage: claim}, config, stage)
 	core.setReplicatedSnapshotStageClaim(claim)
 	core.setReplicatedSeedPending(true)
 	connector.setExclusive(true)
@@ -340,292 +373,47 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	return claim, identity, nil
 }
 
-func ownedReplicatedSnapshotManifest(
-	manifest replicatedstate.SnapshotArtifactManifest,
-) replicatedstate.SnapshotArtifactManifest {
-	return manifest.Clone()
-}
-
-func equalReplicatedSnapshotImage(
-	left, right replicatedstate.SnapshotArtifactManifest,
-) bool {
-	if left.Bundle != right.Bundle ||
-		left.RelationManifestDigest != right.RelationManifestDigest ||
-		!bytes.Equal(left.UserTable, right.UserTable) ||
-		left.SystemRows != right.SystemRows || left.UserRows != right.UserRows ||
-		left.CaptureRows != right.CaptureRows || left.ImageDigest != right.ImageDigest ||
-		left.CaptureImageDigest != right.CaptureImageDigest ||
-		len(left.Relations) != len(right.Relations) {
-		return false
-	}
-	for ordinal := range left.Relations {
-		a, b := left.Relations[ordinal], right.Relations[ordinal]
-		if a.Relation != b.Relation || a.Kind != b.Kind || a.Rows != b.Rows ||
-			a.ImageDigest != b.ImageDigest || !bytes.Equal(a.Table, b.Table) {
-			return false
-		}
-	}
-	return true
-}
-
-// A compact singleton seed certifies the fresh user image before its one
-// imported State row is materialized. Its authenticated grammar requires
-// SystemRows=0; a streamed export of the activated image must contain exactly
-// that one row. Similarly, a non-streamed bundle certificate without a
-// materialized capture member represents that absent capture as zero rows plus
-// a zero CaptureImageDigest, whereas a streamed export always authenticates an
-// empty/absent capture with EmptyCaptureImageDigest. All other image fields
-// remain exact, and the caller separately compares the canonical State against
-// the authenticated snapshot base.
-func equalReplicatedActivatedSnapshotImage(
-	current, certified replicatedstate.SnapshotArtifactManifest,
-	hasCapture bool,
-) bool {
-	if certified.Seeded {
-		if certified.Bundle || current.Seeded || current.Bundle ||
-			certified.SystemRows != 0 || current.SystemRows != 1 {
-			return false
-		}
-		certified.SystemRows = 1
-	}
-	if certified.Bundle && certified.TargetChunkBytes == 0 {
-		if !hasCapture {
-			if certified.CaptureRows != 0 ||
-				certified.CaptureImageDigest != ([32]byte{}) ||
-				current.CaptureRows != 0 ||
-				current.CaptureImageDigest != replicatedstate.EmptyCaptureImageDigest() {
-				return false
-			}
-			certified.CaptureImageDigest = replicatedstate.EmptyCaptureImageDigest()
-		} else if certified.CaptureImageDigest == ([32]byte{}) {
-			return false
-		}
-	}
-	return equalReplicatedSnapshotImage(current, certified)
-}
-
 func (s *ReplicatedSnapshotStage) Offset() uint64 {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return 0
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state >= snapshotStageActivated || s.stage == nil {
-		return 0
-	}
-	return s.stage.Offset()
+	return s.core.Offset()
 }
 
 func (s *ReplicatedSnapshotStage) Receive(
 	r io.Reader,
-	persist replicatedstate.SnapshotCursorPersistence,
-) (replicatedstate.SnapshotArtifactManifest, error) {
-	if s == nil {
-		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedSnapshotStageClosed
+	persist repldriver.SnapshotCursorPersistence,
+) (repldriver.SnapshotArtifactManifest, error) {
+	if s == nil || s.core == nil {
+		return repldriver.SnapshotArtifactManifest{}, ErrReplicatedSnapshotStageClosed
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state != snapshotStageReceiving || s.stage == nil {
-		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedSnapshotStageClosed
-	}
-	return s.stage.Receive(r, persist)
+	return s.core.Receive(r, persist)
 }
 
 // Activate authenticates every final table image, installs the exact
-// snapshot base, and transfers the exclusive stage to ReplicatedApply. It does
-// not create a WAL, mint a node incarnation, join multiraft, promote the
-// learner, or grant serving authority.
+// snapshot base, and transfers the exclusive stage to ReplicatedApply.
 func (s *ReplicatedSnapshotStage) Activate(
 	staticBootstrap *pb.Snapshot,
 ) (ReplicatedChildActivation, error) {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return ReplicatedChildActivation{}, ErrReplicatedSnapshotStageClosed
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch s.state {
-	case snapshotStageActivated:
-		return ownedReplicatedSnapshotActivation(s.activation), nil
-	case snapshotStageClosed:
-		return ReplicatedChildActivation{}, ErrReplicatedSnapshotStageClosed
-	}
-	if s.stage == nil || s.owner == nil || s.database == nil {
-		return ReplicatedChildActivation{}, ErrReplicatedSnapshotStageClosed
-	}
-	connector, core := s.owner, s.database
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if connector.closed || connector.db != core || !connector.isExclusive() || connector.refs != 1 ||
-		core.closed || core.getReplicatedSnapshotStageClaim() != s || core.getReplicatedApplyClaim() != nil {
-		return ReplicatedChildActivation{}, ErrReplicatedSnapshotStageClosed
-	}
-	members, err := replicatedApplyCheckpointMembers(s.base, core)
-	if err != nil {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-	}
-	if s.snapshotBase == nil {
-		s.snapshotBase, err = replicatedstate.BuildSnapshotBase(s.expected, staticBootstrap)
-		if err != nil {
-			return ReplicatedChildActivation{}, err
-		}
-	} else {
-		candidate, buildErr := replicatedstate.BuildSnapshotBase(s.expected, staticBootstrap)
-		if buildErr != nil || !proto.Equal(candidate, s.snapshotBase) {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, buildErr)
-		}
-	}
-	if s.state < snapshotStageCandidateProved && core.checkpointGroup == nil {
-		var captureTarget replicatedstate.TransitionCaptureTarget
-		if capture := core.getReplicatedCaptureTable(); capture != nil {
-			captureTarget = replicatedstate.TransitionCaptureTarget{
-				Name:  replicatedstate.TransitionCaptureTableName,
-				Table: capture,
-			}
-		}
-		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
-			TxnLimits: s.identity.TxnLimits, MaxSessions: s.identity.MaxSessions,
-			RetryWindow:             s.identity.RetryWindow,
-			TransitionCaptureTarget: captureTarget,
-		})
-		if s.base.RelationCount == 1 {
-			_, err = s.stage.OpenCandidate(staticBootstrap, core.txnLog, candidateOptions)
-		} else {
-			_, err = s.stage.OpenCandidateBundle(staticBootstrap, core.txnLog, candidateOptions)
-		}
-		if err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-		s.seedEnvelope = s.stage.AppendSeedEnvelope(s.seedEnvelope[:0])
-		s.seedKey = s.stage.AppendSeedKey(s.seedKey[:0])
-		s.state = snapshotStageCandidateProved
-	} else if s.state < snapshotStageCandidateProved {
-		s.seedKey, s.seedEnvelope, err = s.stage.AppendRecoveredSeed(
-			nil, nil, core.checkpointGroup, replicatedstate.SystemTableName,
-		)
-		if err != nil || !core.checkpointGroup.Owns(members) {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-		s.state = snapshotStageCandidateProved
-	}
-	if len(s.seedEnvelope) == 0 || len(s.seedKey) == 0 {
-		return ReplicatedChildActivation{}, ErrReplicatedSnapshotStageProof
-	}
-	seedImages := make([]durable.CheckpointGroupSeedImage, 0, len(members))
-	for i := range members {
-		seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-			Table: members[i].Table, Generation: members[i].Table.Generation(),
-		})
-	}
-	seed := durable.CheckpointGroupSeed{
-		Applied: s.expected.State.Applied, Member: replicatedstate.SystemTableName,
-		Envelope: s.seedEnvelope,
-		Images:   seedImages,
-	}
-	if core.checkpointGroup == nil {
-		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(core.txnLog, members, seed, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
-		if err != nil || !core.checkpointGroup.Owns(members) {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-		if err = replicatedSnapshotStageFault(replicatedSnapshotStageAfterGroupCreate); err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-	}
-	if s.state < snapshotStageInstalled && core.checkpointGroup.SeedActivationPending() {
-		if err = core.checkpointGroup.Seed(seed, members[0], s.identity.TxnLimits, s.seedKey); err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-		if err = replicatedSnapshotStageFault(replicatedSnapshotStageAfterSeed); err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-	}
-	if s.claim == nil {
-		s.claim = &ReplicatedApply{owner: connector, database: core, table: s.table,
-			identity: s.identity, exclusiveConnector: true}
-	}
-	if s.machine == nil {
-		relations, relationErr := replicatedApplyRelations(s.base, s.identity, core, s.claim)
-		if relationErr != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, relationErr)
-		}
-		s.machine, err = replicatedstate.OpenBundle(
-			replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
-			replicatedstate.TableTarget{
-				Table:      core.getReplicatedApplyTable(),
-				Validation: replicatedstate.ValidationOpaqueBinary,
-				Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
-			},
-			relations,
-			core.txnLog, s.claim.servingMachineOptions(s.base),
-		)
-		if err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-		if err = replicatedSnapshotStageFault(replicatedSnapshotStageAfterMachineOpen); err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-		}
-	}
-	publication, err := s.machine.InstallSnapshot(s.snapshotBase)
-	if err != nil || publication.Applied != s.expected.State.Applied ||
-		publication.ReplicaSetVersion != s.expected.State.ReplicaSetVersion {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-	}
-	s.state = snapshotStageInstalled
-	if err = replicatedSnapshotStageFault(replicatedSnapshotStageAfterSnapshotInstall); err != nil {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
-	}
-	certificate, err := replicatedstate.OpenSnapshotBase(s.snapshotBase)
+	res, err := s.core.Activate(staticBootstrap)
 	if err != nil {
 		return ReplicatedChildActivation{}, err
 	}
-	s.claim.machine = s.machine
-	s.claim.activationBasePending = certificate.Digest
-	core.setReplicatedSnapshotStageClaim(nil)
-	core.setReplicatedApplyClaim(s.claim)
-	core.setReplicatedSeedPending(true)
-	result := ReplicatedChildActivation{Apply: s.claim, ApplyIdentity: s.identity,
-		SnapshotBase: s.snapshotBase, ArtifactManifest: s.expected}
-	s.activation = ownedReplicatedSnapshotActivation(result)
-	s.state, s.stage = snapshotStageActivated, nil
-	return ownedReplicatedSnapshotActivation(result), nil
-}
-
-func ownedReplicatedSnapshotActivation(
-	activation ReplicatedChildActivation,
-) ReplicatedChildActivation {
-	activation.ArtifactManifest = ownedReplicatedSnapshotManifest(activation.ArtifactManifest)
-	if activation.SnapshotBase != nil {
-		activation.SnapshotBase = proto.Clone(activation.SnapshotBase).(*pb.Snapshot)
-	}
-	return activation
+	claim, _ := res.Claim.(*ReplicatedApply)
+	return ReplicatedChildActivation{
+		Apply:            claim,
+		ApplyIdentity:    s.identity,
+		SnapshotBase:     res.SnapshotBase,
+		ArtifactManifest: res.ArtifactManifest,
+	}, nil
 }
 
 func (s *ReplicatedSnapshotStage) Close() error {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state >= snapshotStageActivated {
-		return nil
-	}
-	connector, core := s.owner, s.database
-	if connector == nil || core == nil {
-		s.state = snapshotStageClosed
-		return nil
-	}
-	connector.mu.Lock()
-	core.mu.Lock()
-	if core.getReplicatedSnapshotStageClaim() != s || !connector.isExclusive() {
-		core.mu.Unlock()
-		connector.mu.Unlock()
-		return ErrReplicatedSnapshotStageClosed
-	}
-	core.setReplicatedSnapshotStageClaim(nil)
-	connector.setExclusive(false)
-	s.state, s.stage = snapshotStageClosed, nil
-	core.mu.Unlock()
-	connector.mu.Unlock()
-	return connector.release()
+	return s.core.Close()
 }

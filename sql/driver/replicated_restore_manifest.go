@@ -3,8 +3,9 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"io"
+
+	"github.com/thesyncim/vibedb/internal/repldriver"
 )
 
 // ReplicatedRelationManifestForBinding computes the exact state-machine schema
@@ -35,15 +36,15 @@ func (core *database) replicatedRestoreManifestAt(identity ReplicatedShardStoreI
 	if projected.RelationSchemaGeneration != binding.Authority.SchemaGeneration {
 		return [32]byte{}, ErrReplicatedRestoreStageProof
 	}
-	apply := ReplicatedApplyIdentity{ValidationProfile: uint8(replicatedstate.ValidationDeterministicMutation), ValidationDigest: replicatedApplyProfileDigest(projected, placement), Placement: placement}
+	apply := ReplicatedApplyIdentity{ValidationProfile: uint8(repldriver.ValidationDeterministicMutation), ValidationDigest: replicatedApplyProfileDigest(projected, placement), Placement: placement}
 	relations, err := replicatedApplyRelations(projected, apply, core, &ReplicatedApply{})
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return replicatedstate.RelationTableManifestDigest(replicatedStateBindingAt(projected, placement.Range), relations)
+	return repldriver.RestoreRelationManifest(replicatedStateBindingAt(projected, placement.Range), relations)
 }
 
-func restoreSourceSchemaBinding(target ReplicatedShardStoreBinding, source replicatedstate.Binding) ReplicatedShardStoreBinding {
+func restoreSourceSchemaBinding(target ReplicatedShardStoreBinding, source repldriver.Binding) ReplicatedShardStoreBinding {
 	target.ClusterID = [16]byte(source.ClusterID)
 	target.ClusterIncarnation = [16]byte(source.ClusterIncarnation)
 	target.TopologyRecoveryEpoch = source.TopologyRecoveryEpoch
@@ -59,14 +60,14 @@ func restoreSourceSchemaBinding(target ReplicatedShardStoreBinding, source repli
 // VerifyReplicatedRestoreImage authenticates source bytes and computes the
 // unchanged relation image under the destination validation domain. This can
 // verify sealed receipts without opening live SQL/WAL files.
-func VerifyReplicatedRestoreImage(identity ReplicatedShardStoreIdentity, apply ReplicatedApplyIdentity, reader io.Reader) (replicatedstate.SnapshotArtifactManifest, [32]byte, error) {
+func VerifyReplicatedRestoreImage(identity ReplicatedShardStoreIdentity, apply ReplicatedApplyIdentity, reader io.Reader) (repldriver.SnapshotArtifactManifest, [32]byte, error) {
 	if err := validateReplicatedShardStoreIdentity(identity); err != nil {
-		return replicatedstate.SnapshotArtifactManifest{}, [32]byte{}, err
+		return repldriver.SnapshotArtifactManifest{}, [32]byte{}, err
 	}
 	if apply.ValidationDigest != replicatedApplyProfileDigest(identity, apply.Placement) {
-		return replicatedstate.SnapshotArtifactManifest{}, [32]byte{}, ErrReplicatedRestoreStageProof
+		return repldriver.SnapshotArtifactManifest{}, [32]byte{}, ErrReplicatedRestoreStageProof
 	}
-	profiles := make([]replicatedstate.RestoreImageProfile, len(identity.Relations))
+	profiles := make([]repldriver.RestoreImageProfile, len(identity.Relations))
 	logical := replicatedRelationApplyManifestDigest(identity)
 	for i, r := range identity.Relations {
 		profiles[i].Name = r.Table
@@ -75,5 +76,5 @@ func VerifyReplicatedRestoreImage(identity ReplicatedShardStoreIdentity, apply R
 			profiles[i].ValidationDigest = replicatedGlobalIndexValidationDigest(identity, r, logical)
 		}
 	}
-	return replicatedstate.RehashSnapshotArtifact(reader, profiles)
+	return repldriver.RehashRestoreImage(reader, profiles)
 }

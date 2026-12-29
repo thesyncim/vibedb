@@ -303,7 +303,7 @@ func (t *tx) streamInsertSelect(
 		if cap(rowDoc) > 64<<10 {
 			rowDoc = nil
 		}
-		*s = insertSelectStream{rowDoc: rowDoc[:0], route: insertPreflightState{text: s.route.text[:0]}}
+		*s = insertSelectStream{rowDoc: rowDoc[:0], route: insertPreflightState{Text: s.route.Text[:0]}}
 		c.resetInsertKeyRaw()
 	}()
 	if s.mark == nil {
@@ -538,7 +538,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		return err
 	}
 	if s.placement != nil {
-		if err := s.route.add(s.placement, document, row); err != nil {
+		if err := s.route.Add(s.placement, document, row); err != nil {
 			return err
 		}
 	}

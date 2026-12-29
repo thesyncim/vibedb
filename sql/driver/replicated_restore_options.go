@@ -3,77 +3,57 @@
 package driver
 
 import (
-	"errors"
-
-	"github.com/thesyncim/vibedb/internal/rangesplit"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/internal/repldriver"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// The ledger budget/range participates in the replicated apply contract, so
-// snapshot preparation and every recovery constructor must retain it exactly.
-func replicatedSnapshotLedgerOptions(identity ReplicatedApplyIdentity, options replicatedstate.Options) replicatedstate.Options {
-	options.RequestLedgerCapacityBytes = identity.RequestLedgerCapacityBytes
-	options.RequestLedgerCleanupReserveBytes = identity.RequestLedgerCleanupReserveBytes
-	options.RequestLedgerRange = replicatedstate.RequestLedgerRange{
-		Start:    requestledger.LedgerHome(identity.RequestLedgerRangeStart),
-		End:      requestledger.LedgerHome(identity.RequestLedgerRangeEnd),
-		Identity: requestledger.Digest(identity.RequestLedgerRangeIdentity),
+func snapshotLedgerContract(identity ReplicatedApplyIdentity) repldriver.SnapshotLedgerContract {
+	return repldriver.SnapshotLedgerContract{
+		CapacityBytes:       identity.RequestLedgerCapacityBytes,
+		CleanupReserveBytes: identity.RequestLedgerCleanupReserveBytes,
+		RangeStart:          identity.RequestLedgerRangeStart,
+		RangeEnd:            identity.RequestLedgerRangeEnd,
+		RangeIdentity:       identity.RequestLedgerRangeIdentity,
 	}
-	return options
+}
+
+type replSplitCaptureHost struct {
+	apply *ReplicatedApply
+	base  ReplicatedShardStoreIdentity
+}
+
+func (h replSplitCaptureHost) CheckpointGroup() *durable.CheckpointGroup {
+	return h.apply.database.checkpointGroup
+}
+
+func (h replSplitCaptureHost) CaptureTable() *durable.Table {
+	return h.apply.database.getReplicatedCaptureTable()
+}
+
+func (h replSplitCaptureHost) ValidateSplitRelations(partitioner *repldriver.Partitioner, proofErr error) error {
+	return validateReplicatedSplitRelations(h.apply.database.replicatedBundleIdentityLocked(h.base), partitioner, proofErr)
+}
+
+func (h replSplitCaptureHost) EnsureCaptureTable() (*durable.Table, error) {
+	return h.apply.database.ensureReplicatedCaptureStorageLocked()
+}
+
+func (h replSplitCaptureHost) RelationStorage() repldriver.RelationStorage {
+	return h.apply
 }
 
 // servingMachineOptions is the configuration every serving state machine of
 // this claim shares, however the claim was minted: opened from disk, activated
-// from a split child, installed from a snapshot, or restored. A split-capture
-// activation is a replicated command, so a serving machine without the capture
-// factory fails the moment it applies one; no minting path may omit it.
-func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) replicatedstate.Options {
-	core, identity := a.database, a.identity
-	var captureTarget replicatedstate.TransitionCaptureTarget
-	if capture := core.getReplicatedCaptureTable(); capture != nil {
-		captureTarget = replicatedstate.TransitionCaptureTarget{
-			Name:  replicatedstate.TransitionCaptureTableName,
-			Table: capture,
-		}
-	}
-	return replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
-		TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
-		RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-		TransitionCaptureTarget:  captureTarget,
-		TransitionCaptureFactory: a.splitCaptureFactory(base),
-		SplitCaptureHeader:       rangesplit.RecognizesSourceCaptureHeader,
-		RelationStorage:          a,
-	})
-}
-
-// splitCaptureFactory rebuilds the source capture a committed activation
-// names. The machine owns which capture is attached.
-func (a *ReplicatedApply) splitCaptureFactory(
-	base ReplicatedShardStoreIdentity,
-) func(replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
-	base = base.Clone()
-	return func(activation replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
-		partitioner, err := rangesplit.OpenPortablePartitioner(activation.Command.Spec)
-		if err != nil || partitioner.Digest() != activation.Command.PartitionerDigest {
-			return nil, errors.Join(err, replicatedstate.ErrSplitCaptureActivation)
-		}
-		if err := validateReplicatedSplitRelations(
-			a.database.replicatedBundleIdentityLocked(base), partitioner, replicatedstate.ErrSplitCaptureActivation,
-		); err != nil {
-			return nil, err
-		}
-		captureTable, err := a.database.ensureReplicatedCaptureStorageLocked()
-		if err != nil {
-			return nil, errors.Join(err, replicatedstate.ErrSplitCaptureActivation)
-		}
-		capture, err := rangesplit.NewSourceCapture(
-			partitioner, replicatedstate.TransitionCaptureTableName,
-			captureTable,
-		)
-		if err != nil {
-			return nil, err
-		}
-		return capture, nil
-	}
+// from a split child, installed from a snapshot, or restored.
+func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) repldriver.Options {
+	identity := a.identity
+	return repldriver.BuildServingMachineOptions(
+		replSplitCaptureHost{apply: a, base: base.Clone()},
+		repldriver.ServingMachineSpec{
+			TxnLimits:   identity.TxnLimits,
+			MaxSessions: identity.MaxSessions,
+			RetryWindow: identity.RetryWindow,
+			Ledger:      snapshotLedgerContract(identity),
+		},
+	)
 }

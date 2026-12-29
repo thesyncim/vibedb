@@ -2,18 +2,14 @@
 
 package driver
 
-import (
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
-)
+type driverReadCut interface {
+	FullOwnership() bool
+	OwnsKey(relation uint16, key []byte) bool
+}
 
-type (
-	driverReadCut        = replicatedstate.DataReadCut
-	driverRelationID     = replication.RelationID
-	driverSourceRecovery = replicatedstate.SchemaSourceRecoveryProof
-)
+type driverRelationID = uint16
 
 const (
-	driverSystemTableName            = replicatedstate.SystemTableName
-	driverTransitionCaptureTableName = replicatedstate.TransitionCaptureTableName
+	driverSystemTableName            = clusterSystemTableName
+	driverTransitionCaptureTableName = clusterTransitionCaptureTableName
 )

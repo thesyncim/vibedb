@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -343,9 +344,9 @@ func TestReplicatedSnapshotTargetResumesCertifiedActivationCuts(t *testing.T) {
 			stage, target, bootstrap, artifact, cursor := newReplicatedSnapshotStageFixture(t)
 			path, base, identity, manifest := target.connector.db.path, stage.base, stage.identity, stage.expected
 			fault := errors.New("certified activation cut")
-			previous := replicatedSnapshotStageFaultHook
+			previous := repldriver.SnapshotStageFaultHook
 			fired := false
-			replicatedSnapshotStageFaultHook = func(got replicatedSnapshotStageFaultPoint) error {
+			repldriver.SnapshotStageFaultHook = func(got replicatedSnapshotStageFaultPoint) error {
 				if got == point && !fired {
 					fired = true
 					return fault
@@ -353,7 +354,7 @@ func TestReplicatedSnapshotTargetResumesCertifiedActivationCuts(t *testing.T) {
 				return nil
 			}
 			_, err := stage.Activate(bootstrap)
-			replicatedSnapshotStageFaultHook = previous
+			repldriver.SnapshotStageFaultHook = previous
 			if !fired || !errors.Is(err, fault) {
 				t.Fatalf("cut fired=%v err=%v", fired, err)
 			}

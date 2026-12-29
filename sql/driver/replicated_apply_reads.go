@@ -4,206 +4,81 @@ package driver
 
 import (
 	"crypto/sha256"
-	"errors"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/rangesplit"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-// BeginRangeSplitCapture installs or recovers the exact source transition log
-// in the capture target reserved at first apply activation. The database
-// lock orders this cold control operation before subsequent committed apply.
-func (a *ReplicatedApply) BeginRangeSplitCapture(
-	partitioner *rangesplit.Partitioner,
-) (*rangesplit.SourceCapture, error) {
-	if a == nil || a.database == nil || partitioner == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	base := a.database.cachedReplicatedShardStore()
-	if err := a.checkLocked(); err != nil || base == nil {
-		return nil, errors.Join(err, ErrReplicatedApplyMismatch)
-	}
-	if err := validateReplicatedSplitRelations(
-		a.database.replicatedBundleIdentityLocked(*base),
-		partitioner, ErrReplicatedApplyMismatch,
-	); err != nil {
-		return nil, err
-	}
-	if attached := a.machine.ActiveTransitionCapture(); attached != nil {
-		active, ok := attached.(*rangesplit.SourceCapture)
-		if !ok || active.PartitionerDigest() != partitioner.Digest() {
-			return nil, replicatedstate.ErrSplitCaptureActivation
-		}
-		return active, nil
-	}
-	captureTable, err := a.database.ensureReplicatedCaptureStorageLocked()
-	if err != nil {
-		return nil, err
-	}
-	if err := a.machine.AttachTransitionCaptureTarget(replicatedstate.TransitionCaptureTarget{
-		Name:  replicatedstate.TransitionCaptureTableName,
-		Table: captureTable,
-	}); err != nil {
-		return nil, err
-	}
-	capture, err := rangesplit.NewSourceCapture(
-		partitioner, replicatedstate.TransitionCaptureTableName,
-		captureTable,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if err = a.machine.BeginTransitionCapture(capture); err != nil {
-		return nil, err
-	}
-	return capture, nil
+// BeginRangeSplitCapture installs or recovers the exact source transition log.
+func (a *ReplicatedApply) BeginRangeSplitCapture(partitioner *replapply.Partitioner) (*replapply.SourceCapture, error) {
+	return replapply.BeginRangeSplitCapture(a.replApplyHost(), partitioner)
 }
 
-// RangeSplitSourceCut returns one coherent apply cut. When ancestor names the
-// plan of the split capture attached at that cut, it also returns the capture
-// head proven at exactly that cut. Apply holds the database write lock, so the
-// cut and the capture cannot straddle an applied entry. A capture recording
-// another plan, or none, yields head zero.
-func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *rangesplit.SourceCaptureDescriptor) (*replicatedstate.ReadSnapshot, uint64, error) {
-	if a == nil || a.database == nil {
-		return nil, 0, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return nil, 0, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return nil, 0, err
-	}
-	if base := a.database.cachedReplicatedShardStore(); base == nil || base.RelationCount == 0 {
-		return nil, 0, ErrReplicatedApplyMismatch
-	}
-	cut, err := a.machine.Snapshot()
-	if err != nil || ancestor == nil {
-		return cut, 0, err
-	}
-	capture, ok := a.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
-	if !ok || capture == nil || capture.PartitionerDigest() != ancestor.PlanDigest {
-		return cut, 0, nil
-	}
-	head, err := rangeSplitCaptureHeadAtLocked(capture, cut.State(), *ancestor)
-	if err != nil {
-		return nil, 0, errors.Join(err, cut.Close())
-	}
-	return cut, head, nil
+// RangeSplitSourceCut returns one coherent apply cut and optional capture head.
+func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *replapply.SourceCaptureDescriptor) (*replapply.ReadSnapshot, uint64, error) {
+	return replapply.RangeSplitSourceCut(a.replApplyHost(), ancestor)
 }
 
-// rangeSplitCaptureHeadAtLocked proves a retained descriptor is an ancestor of
-// the exact observed source publication. Controller files can lag committed
-// Raft entries (including the terminal seal); they are not the live capture
-// head.
 func rangeSplitCaptureHeadAtLocked(
-	capture *rangesplit.SourceCapture, state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor,
+	capture *replapply.SourceCapture, state replapply.State, ancestor replapply.SourceCaptureDescriptor,
 ) (uint64, error) {
-	current, err := capture.Descriptor()
-	if err != nil {
-		return 0, err
-	}
-	if current.Head.Applied != state.Applied || current.Head.Term != state.LastTerm ||
-		current.Head.EntryDigest != state.LastEntryDigest || current.Head.DataChainDigest != state.DataChainDigest ||
-		current.Head.BaseDigest != state.SnapshotBaseDigest || current.Head.RouteGeneration != state.Binding.RouteGeneration ||
-		current.Coordinates.OwnershipEpoch != state.Binding.OwnershipEpoch ||
-		current.Coordinates.RoutingVersion != state.Binding.RoutingVersion || current.Coordinates.RouteGeneration != state.Binding.RouteGeneration {
-		return 0, rangesplit.ErrSourceCapture
-	}
-	var workspace rangesplit.SourceCaptureWorkspace
-	if err := capture.ValidateDescriptorAncestor(ancestor, &workspace); err != nil {
-		return 0, err
-	}
-	return current.Head.Applied, nil
+	return replapply.RangeSplitCaptureHeadAt(capture, state, ancestor)
 }
 
-// PointReadInto serves one dense relation from an exact replicated publication
-// cut. It does not resolve table names and the applied floor is explicit.
+// PointReadInto serves one dense relation from an exact replicated publication cut.
 func (a *ReplicatedApply) PointReadInto(
-	relation replication.RelationID,
+	relation replapply.RelationID,
 	key []byte,
 	minimumApplied uint64,
 	maxValueBytes int,
 	dst []byte,
-) (replicatedstate.PointReadResult, error) {
+) (replapply.PointReadResult, error) {
 	return a.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, nil)
 }
 
-// PointReadAdmittedInto is PointReadInto with the machine's exact response
-// admission; see replicatedstate.Machine.PointReadAdmittedInto.
+// PointReadAdmittedInto is PointReadInto with the machine's exact response admission.
 func (a *ReplicatedApply) PointReadAdmittedInto(
-	relation replication.RelationID,
+	relation replapply.RelationID,
 	key []byte,
 	minimumApplied uint64,
 	maxValueBytes int,
 	dst []byte,
-	admission replicatedstate.PointReadAdmission,
-) (replicatedstate.PointReadResult, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.PointReadResult, error) {
+	admission replapply.PointReadAdmission,
+) (replapply.PointReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replapply.PointReadResult, error) {
 		return a.machine.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, admission)
 	})
 }
 
-// TransactionRecoveryReadInto forwards the closed hidden-state recovery read
-// to the replicated machine under the same live apply/activation fence as an
-// ordinary replicated point read. The caller owns both bounded arenas; SQL
-// names, planning, and the legacy local transaction journal are not involved.
+// TransactionRecoveryReadInto forwards the closed hidden-state recovery read.
 func (a *ReplicatedApply) TransactionRecoveryReadInto(
-	request replicatedstate.TransactionRecoveryReadRequest,
-	records []replicatedstate.TransactionRecoveryRecord,
+	request replapply.TransactionRecoveryReadRequest,
+	records []replapply.TransactionRecoveryRecord,
 	payload []byte,
-) (replicatedstate.TransactionRecoveryReadResult, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.TransactionRecoveryReadResult, error) {
+) (replapply.TransactionRecoveryReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replapply.TransactionRecoveryReadResult, error) {
 		return a.machine.TransactionRecoveryReadInto(request, records, payload)
 	})
 }
 
 func replicatedApplyRead[R any](a *ReplicatedApply, activeOnly bool, fn func() (R, error)) (R, error) {
-	var zero R
-	if a == nil || a.database == nil {
-		return zero, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if activeOnly {
-		if err := a.checkActiveLocked(); err != nil {
-			return zero, err
-		}
-	} else {
-		if err := a.checkLocked(); err != nil {
-			return zero, err
-		}
-		if err := a.checkActivationBaseLocked(); err != nil {
-			return zero, err
-		}
-	}
-	return fn()
+	return replapply.ApplyRead(a.replApplyHost(), activeOnly, fn)
 }
 
-// RequestLedgerReadInto forwards one full-key hidden request-ledger read under
-// the same live apply/activation fence as transaction recovery. The result
-// aliases dst and never exposes the private system table or relation ID.
+// RequestLedgerReadInto forwards one full-key hidden request-ledger read.
 func (a *ReplicatedApply) RequestLedgerReadInto(
-	request replicatedstate.RequestLedgerReadRequest,
+	request replapply.RequestLedgerReadRequest,
 	dst []byte,
-) (replicatedstate.RequestLedgerReadResult, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.RequestLedgerReadResult, error) {
+) (replapply.RequestLedgerReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replapply.RequestLedgerReadResult, error) {
 		return a.machine.RequestLedgerReadInto(request, dst)
 	})
 }
 
-// DataReadCutInto captures a data-only cut under the live apply and catalog
-// activation fences. The caller supplies a quorum-derived floor and reusable
-// storage, and must enforce the captured ownership range before SQL evaluation.
+// DataReadCutInto captures a data-only cut under the live apply and activation fences.
 func (a *ReplicatedApply) DataReadCutInto(
-	relations []replication.RelationID, minimumApplied uint64, dst *replicatedstate.DataReadCut,
+	relations []replapply.RelationID, minimumApplied uint64, dst *replapply.DataReadCut,
 ) error {
 	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
 		return struct{}{}, a.machine.DataReadCutInto(relations, minimumApplied, dst)
@@ -211,10 +86,9 @@ func (a *ReplicatedApply) DataReadCutInto(
 	return err
 }
 
-// CommittedReadCutInto is DataReadCutInto of every relation under read's intent
-// rule.
+// CommittedReadCutInto is DataReadCutInto of every relation under read's intent rule.
 func (a *ReplicatedApply) CommittedReadCutInto(
-	read replicatedstate.CommittedRead, minimumApplied uint64, dst *replicatedstate.DataReadCut,
+	read replapply.CommittedRead, minimumApplied uint64, dst *replapply.DataReadCut,
 ) error {
 	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
 		return struct{}{}, a.machine.CommittedReadCutInto(read, minimumApplied, dst)
@@ -222,250 +96,89 @@ func (a *ReplicatedApply) CommittedReadCutInto(
 	return err
 }
 
-// ArmAsOf arms the underlying replicated state machine's before-image history
-// window and returns its history floor timestamp.
+// ArmAsOf arms the state machine's before-image history window.
 func (a *ReplicatedApply) ArmAsOf() (hlc.Timestamp, error) {
-	if a == nil || a.database == nil {
-		return hlc.Timestamp{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return hlc.Timestamp{}, err
-	}
-	return a.machine.ArmAsOf()
+	return replicatedApplyRead(a, true, func() (hlc.Timestamp, error) {
+		return a.machine.ArmAsOf()
+	})
 }
 
-// AsOfFloor reports the underlying state machine's before-image history floor
-// and whether the before-image window is currently armed.
+// AsOfFloor reports the state machine's before-image history floor and armed state.
 func (a *ReplicatedApply) AsOfFloor() (hlc.Timestamp, bool) {
-	if a == nil || a.database == nil {
+	type res struct {
+		ts    hlc.Timestamp
+		armed bool
+	}
+	v, err := replicatedApplyRead(a, true, func() (res, error) {
+		ts, armed := a.machine.AsOfFloor()
+		return res{ts: ts, armed: armed}, nil
+	})
+	if err != nil {
 		return hlc.Timestamp{}, false
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return hlc.Timestamp{}, false
-	}
-	return a.machine.AsOfFloor()
+	return v.ts, v.armed
 }
 
-// DataReadCutAsOfInto captures a timestamped historical cut at at under the
-// live apply and catalog activation fences.
+// DataReadCutAsOfInto captures a timestamped historical cut at at.
 func (a *ReplicatedApply) DataReadCutAsOfInto(
-	relations []replication.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *replicatedstate.AsOfReadCut,
+	relations []replapply.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *replapply.AsOfReadCut,
 ) error {
-	if a == nil || a.database == nil {
-		return ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return err
-	}
-	return a.machine.DataReadCutAsOfInto(relations, at, minimumApplied, dst)
+	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
+		return struct{}{}, a.machine.DataReadCutAsOfInto(relations, at, minimumApplied, dst)
+	})
+	return err
 }
 
-// SnapshotArtifactCut captures one coherent, read-only system/relation/capture
-// cut for streaming snapshot export. The returned handle owns every durable
-// table snapshot until Close; it carries no SQL session or serving authority.
-func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, error) {
-	if a == nil || a.database == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return nil, err
-	}
-	base := a.database.cachedReplicatedShardStore()
-	if base == nil || base.RelationCount == 0 {
-		return nil, ErrReplicatedApplyMismatch
-	}
-	// An artifact cut is exported, backed up, or split from: it must name the
-	// group's durable cut. A snapshot cut alone is device-silent and may sit
-	// above the certificate, so certify first.
-	if group := a.database.checkpointGroup; group != nil {
-		if err := group.Checkpoint(); err != nil {
-			return nil, err
-		}
-	}
-	return a.machine.Snapshot()
+// SnapshotArtifactCut captures one coherent, read-only cut for streaming snapshot export.
+func (a *ReplicatedApply) SnapshotArtifactCut() (*replapply.ReadSnapshot, error) {
+	return replapply.SnapshotArtifactCut(a.replApplyHost())
 }
 
-// SnapshotArtifactCutAt is the live-backup source boundary. The floor must be
-// obtained from the serving leader's quorum ReadIndex; a behind local apply is
-// rejected rather than silently weakening the cut.
-func (a *ReplicatedApply) SnapshotArtifactCutAt(minimumApplied uint64) (*replicatedstate.ReadSnapshot, error) {
-	if minimumApplied == 0 {
-		return nil, replicatedstate.ErrReadBehind
-	}
-	cut, err := a.SnapshotArtifactCut()
-	if err != nil {
-		return nil, err
-	}
-	if cut.Fence().Applied < minimumApplied {
-		_ = cut.Close()
-		return nil, replicatedstate.ErrReadBehind
-	}
-	return cut, nil
+// SnapshotArtifactCutAt is the live-backup source boundary requiring minimumApplied.
+func (a *ReplicatedApply) SnapshotArtifactCutAt(minimumApplied uint64) (*replapply.ReadSnapshot, error) {
+	return replapply.SnapshotArtifactCutAt(a.replApplyHost(), minimumApplied)
 }
 
-// RangeSplitSnapshot returns the same coherent full apply cut through the
-// narrow split-source capability consumed by the distributed split runtime.
-func (a *ReplicatedApply) RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error) {
-	return a.SnapshotArtifactCut()
+// RangeSplitSnapshot returns the same coherent full apply cut for range splits.
+func (a *ReplicatedApply) RangeSplitSnapshot() (*replapply.ReadSnapshot, error) {
+	return replapply.SnapshotArtifactCut(a.replApplyHost())
 }
 
-// RangeSplitRelationManifestDigest returns the machine-authenticated logical
-// relation bundle identity without exposing the machine itself.
+// RangeSplitRelationManifestDigest returns the machine-authenticated logical relation bundle identity.
 func (a *ReplicatedApply) RangeSplitRelationManifestDigest() ([sha256.Size]byte, error) {
-	if a == nil || a.database == nil {
-		return [sha256.Size]byte{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	return a.machine.RelationManifestDigest()
+	return replapply.ApplyRead(a.replApplyHost(), false, func() ([sha256.Size]byte, error) {
+		return a.machine.RelationManifestDigest()
+	})
 }
 
-// SchemaApplyContractDigest returns the exact replicated command/result
-// contract for schema rollout fencing. It never exposes the underlying state
-// machine and fails once an ordered schema transition has fenced this bundle.
+// SchemaApplyContractDigest returns the exact replicated command/result contract digest.
 func (a *ReplicatedApply) SchemaApplyContractDigest() ([sha256.Size]byte, error) {
-	if a == nil || a.database == nil {
-		return [sha256.Size]byte{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	return a.machine.ApplyContractDigest()
+	return replapply.ApplyRead(a.replApplyHost(), false, func() ([sha256.Size]byte, error) {
+		return a.machine.ApplyContractDigest()
+	})
 }
 
-// RangeSplitCaptureCount is an O(1) recovery guard for a persisted capture
-// descriptor. Zero proves that no matching capture target exists locally.
+// RangeSplitCaptureCount is an O(1) recovery guard for a persisted capture descriptor.
 func (a *ReplicatedApply) RangeSplitCaptureCount() (uint64, error) {
-	if a == nil || a.database == nil {
-		return 0, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return 0, errors.Join(err, ErrReplicatedApplyMismatch)
-	}
-	if a.database.getReplicatedCaptureTable() == nil {
-		return 0, nil
-	}
-	return a.database.getReplicatedCaptureTable().Len(), nil
+	return replapply.RangeSplitCaptureCount(a.replApplyHost())
 }
 
-// ActiveRangeSplitCapture returns the currently attached split capture when it
-// matches partitioner, nil when no capture is attached, or an error if another
-// capture is active or the apply handle is unusable.
-func (a *ReplicatedApply) ActiveRangeSplitCapture(
-	partitioner *rangesplit.Partitioner,
-) (*rangesplit.SourceCapture, error) {
-	if a == nil || a.database == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	if partitioner == nil {
-		return nil, ErrReplicatedApplyMismatch
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return nil, err
-	}
-	attached := a.machine.ActiveTransitionCapture()
-	if attached == nil {
-		return nil, nil
-	}
-	active, ok := attached.(*rangesplit.SourceCapture)
-	if !ok || active == nil || active.PartitionerDigest() != partitioner.Digest() {
-		return nil, replicatedstate.ErrSplitCaptureActivation
-	}
-	return active, nil
+// ActiveRangeSplitCapture returns the currently attached split capture when matching partitioner.
+func (a *ReplicatedApply) ActiveRangeSplitCapture(partitioner *replapply.Partitioner) (*replapply.SourceCapture, error) {
+	return replapply.ActiveRangeSplitCapture(a.replApplyHost(), partitioner)
 }
 
-// ReclaimRetiredSplitCapture removes one bounded batch of records from the
-// retired split capture table once CommandSplitCaptureRetire has detached
-// the capture and the shard's ownership epoch has advanced past
-// sourceOwnershipEpoch. Apply drains the same backlog one batch per entry.
-func (a *ReplicatedApply) ReclaimRetiredSplitCapture(
-	header [32]byte,
-	sourceOwnershipEpoch uint64,
-	limit int,
-) (bool, error) {
-	if a == nil || a.database == nil {
-		return false, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return false, err
-	}
-	return a.machine.ReclaimRetiredSplitCapture(header, sourceOwnershipEpoch, limit)
+// ReclaimRetiredSplitCapture removes one bounded batch of records from the retired capture table.
+func (a *ReplicatedApply) ReclaimRetiredSplitCapture(header [32]byte, sourceOwnershipEpoch uint64, limit int) (bool, error) {
+	return replapply.ReclaimRetiredSplitCapture(a.replApplyHost(), header, sourceOwnershipEpoch, limit)
 }
 
-// RangeSplitCaptureHeaderDigest verifies the persisted split capture header
-// against partitioner and returns its SHA-256 digest for fenced reclamation.
-func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(
-	partitioner *rangesplit.Partitioner,
-) ([32]byte, bool, error) {
-	if a == nil || a.database == nil {
-		return [32]byte{}, false, ErrReplicatedApplyClosed
-	}
-	if partitioner == nil {
-		return [32]byte{}, false, ErrReplicatedApplyMismatch
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return [32]byte{}, false, err
-	}
-	capture := a.database.getReplicatedCaptureTable()
-	if capture == nil {
-		return [32]byte{}, false, nil
-	}
-	var zero [8]byte
-	raw, found, err := capture.AppendRaw(nil, zero[:])
-	if err != nil || !found {
-		return [32]byte{}, false, err
-	}
-	digest, err := partitioner.VerifyCaptureHeaderDigest(raw)
-	if err != nil {
-		return [32]byte{}, false, err
-	}
-	return digest, true, nil
+// RangeSplitCaptureHeaderDigest verifies the persisted split capture header against partitioner.
+func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(partitioner *replapply.Partitioner) ([32]byte, bool, error) {
+	return replapply.RangeSplitCaptureHeaderDigest(a.replApplyHost(), partitioner)
 }
 
-// BuildBundleSnapshotBase captures and certifies the hidden apply image plus
-// every fixed bundle relation at one database-snapshot cut. The certificate is
-// small; the durable member images are transported under its authenticated
-// relation manifest and checkpoint-group membership.
-func (a *ReplicatedApply) BuildBundleSnapshotBase() (
-	*pb.Snapshot,
-	replicatedstate.SnapshotArtifactManifest,
-	error,
-) {
-	if a == nil || a.database == nil {
-		return nil, replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return nil, replicatedstate.SnapshotArtifactManifest{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return nil, replicatedstate.SnapshotArtifactManifest{}, err
-	}
-	base := a.database.cachedReplicatedShardStore()
-	if base == nil || base.RelationCount == 0 {
-		return nil, replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedApplyMismatch
-	}
-	return a.machine.BuildBundleSnapshotBase()
+// BuildBundleSnapshotBase captures and certifies the bundle snapshot base.
+func (a *ReplicatedApply) BuildBundleSnapshotBase() (*pb.Snapshot, replapply.SnapshotArtifactManifest, error) {
+	return replapply.BuildBundleSnapshotBase(a.replApplyHost())
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
@@ -135,15 +136,15 @@ func TestReplicatedSnapshotStageResumedActivationAppliesSplitCaptureActivation(t
 	path := target.connector.db.path
 	base, identity, manifest := stage.base, stage.identity, stage.expected
 	fault := errors.New("snapshot activation after snapshot install")
-	previous := replicatedSnapshotStageFaultHook
-	replicatedSnapshotStageFaultHook = func(point replicatedSnapshotStageFaultPoint) error {
+	previous := repldriver.SnapshotStageFaultHook
+	repldriver.SnapshotStageFaultHook = func(point replicatedSnapshotStageFaultPoint) error {
 		if point == replicatedSnapshotStageAfterSnapshotInstall {
 			return fault
 		}
 		return nil
 	}
 	_, err := stage.Activate(bootstrap)
-	replicatedSnapshotStageFaultHook = previous
+	repldriver.SnapshotStageFaultHook = previous
 	if !errors.Is(err, fault) {
 		t.Fatalf("faulted activation err=%v", err)
 	}

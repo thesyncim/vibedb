@@ -1,6 +1,4 @@
-//go:build !norepl
-
-package driver
+package repldriver
 
 import (
 	"testing"
@@ -15,7 +13,7 @@ func TestReplicatedActivatedSnapshotImageAccountsForSeedStateRow(t *testing.T) {
 	}
 	current := seed.Clone()
 	current.Seeded, current.SystemRows = false, 1
-	if !equalReplicatedActivatedSnapshotImage(current, seed, false) || seed.SystemRows != 0 {
+	if !EqualActivatedSnapshotImage(current, seed, false) || seed.SystemRows != 0 {
 		t.Fatal("exact activated seed rejected or authenticated manifest mutated")
 	}
 	for _, test := range []struct {
@@ -36,20 +34,20 @@ func TestReplicatedActivatedSnapshotImageAccountsForSeedStateRow(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			bad := current.Clone()
 			test.change(&bad)
-			if equalReplicatedActivatedSnapshotImage(bad, seed, false) {
+			if EqualActivatedSnapshotImage(bad, seed, false) {
 				t.Fatal("different activated image accepted")
 			}
 		})
 	}
 	badSeed := seed.Clone()
 	badSeed.SystemRows = 1
-	if equalReplicatedActivatedSnapshotImage(current, badSeed, false) {
+	if EqualActivatedSnapshotImage(current, badSeed, false) {
 		t.Fatal("noncanonical seeded row count accepted")
 	}
 	streamed := current.Clone()
 	streamed.SystemRows = 4
-	if !equalReplicatedActivatedSnapshotImage(streamed, streamed, false) ||
-		equalReplicatedActivatedSnapshotImage(current, streamed, false) {
+	if !EqualActivatedSnapshotImage(streamed, streamed, false) ||
+		EqualActivatedSnapshotImage(current, streamed, false) {
 		t.Fatal("streamed row counts no longer compared exactly")
 	}
 }
@@ -70,34 +68,34 @@ func TestReplicatedActivatedSnapshotImageNonStreamedBundleLazyCapture(t *testing
 	current.CaptureImageDigest = emptyCapture
 
 	// Absent capture: non-streamed bundle zero CaptureImageDigest matches streamed EmptyCaptureImageDigest.
-	if !equalReplicatedActivatedSnapshotImage(current, certified, false) {
+	if !EqualActivatedSnapshotImage(current, certified, false) {
 		t.Fatal("non-streamed bundle with absent capture rejected")
 	}
 	// Present capture: zero certified CaptureImageDigest MUST be rejected.
-	if equalReplicatedActivatedSnapshotImage(current, certified, true) {
+	if EqualActivatedSnapshotImage(current, certified, true) {
 		t.Fatal("non-streamed bundle with present capture accepted zero CaptureImageDigest")
 	}
 	// Absent capture: forged non-zero certified CaptureImageDigest MUST be rejected.
 	forgedPresent := certified.Clone()
 	forgedPresent.CaptureImageDigest = emptyCapture
-	if equalReplicatedActivatedSnapshotImage(current, forgedPresent, false) {
+	if EqualActivatedSnapshotImage(current, forgedPresent, false) {
 		t.Fatal("non-streamed bundle with absent capture accepted non-zero CaptureImageDigest")
 	}
 	// Present capture: matching EmptyCaptureImageDigest accepted.
-	if !equalReplicatedActivatedSnapshotImage(current, forgedPresent, true) {
+	if !EqualActivatedSnapshotImage(current, forgedPresent, true) {
 		t.Fatal("non-streamed bundle with present empty capture rejected")
 	}
 	// Absent capture: non-empty streamed capture MUST be rejected.
 	nonEmptyCurrent := current.Clone()
 	nonEmptyCurrent.CaptureRows = 1
 	nonEmptyCurrent.CaptureImageDigest[0] ^= 1
-	if equalReplicatedActivatedSnapshotImage(nonEmptyCurrent, certified, false) {
+	if EqualActivatedSnapshotImage(nonEmptyCurrent, certified, false) {
 		t.Fatal("non-empty streamed capture matched absent-capture bundle certificate")
 	}
 	// Streamed certified bundle MUST NOT accept zero CaptureImageDigest even without capture.
 	streamedZero := certified.Clone()
 	streamedZero.TargetChunkBytes = replicatedstate.DefaultSnapshotArtifactChunkBytes
-	if equalReplicatedActivatedSnapshotImage(current, streamedZero, false) {
+	if EqualActivatedSnapshotImage(current, streamedZero, false) {
 		t.Fatal("streamed bundle accepted zero CaptureImageDigest")
 	}
 }

@@ -3,17 +3,11 @@
 package driver
 
 import (
-	"crypto/sha256"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -30,20 +24,11 @@ func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 // before the first snapshot computes its data-chain commitment.
 func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot, options ReplicatedApplyOptions, image dbimage.File) (*Database, *ReplicatedApply, ReplicatedApplyIdentity, error) {
 	var zero ReplicatedApplyIdentity
-	if id.RelationCount != 1 || !options.WALBacked || !storageIdentityValid(id.UserStorage) {
-		return nil, nil, zero, ErrReplicatedApplyMismatch
-	}
-	dst := filepath.Join(path+".tables", id.UserStorage+".vjc")
-	opts := durable.Options{
-		Durability:                 durable.DurabilitySync,
-		SealedRecoveryJournalBytes: id.Sidecars.UserRecoveryJournalBytes,
-		PortableSealedCapacity:     true,
-		MaxBatchDocuments:          replicatedMaxDistinctMutations,
-		MaxBatchBytes:              replicatedMaxBatchBytes,
-	}
-	block := imageblock.Borrow()
-	defer block.Release()
-	if err := durable.InstallImage(dst, image, block[:], opts); err != nil {
+	if err := replread.InstallBootstrapImage(
+		path, id.RelationCount, options.WALBacked, id.UserStorage, storageIdentityValid(id.UserStorage),
+		id.Sidecars.UserRecoveryJournalBytes, replicatedMaxDistinctMutations, replicatedMaxBatchBytes,
+		image, ErrReplicatedApplyMismatch,
+	); err != nil {
 		return nil, nil, zero, err
 	}
 	db, err := OpenReplicatedShardStore(path, id)
@@ -75,48 +60,12 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	if err = validateReplicatedApplyIdentity(apply, store); err != nil {
 		return image, store, apply, err
 	}
-	vector, err := durable.ReadExactRootVector(filepath.Join(dir, durable.ExactRootVectorFilename))
-	if err != nil || vector.Cut.Applied != 1 {
-		return image, store, apply, errors.Join(err, ErrReplicatedApplyMismatch)
+	rels := make([]replread.RelationDescriptor, len(store.Relations))
+	for i, r := range store.Relations {
+		rels[i] = relationDescriptorToReplRead(r)
 	}
-	block := imageblock.Borrow()
-	defer block.Release()
-	scratch := block[:]
-	check := func(name, storage string) error {
-		if !storageIdentityValid(storage) {
-			return ErrReplicatedApplyMismatch
-		}
-		hash := sha256.Sum256([]byte(name))
-		for _, m := range vector.Members {
-			if m.NameDigest != hash {
-				continue
-			}
-			if m.Root.State.MaxPageSize > storeio.MaxPhysicalPageSize {
-				return ErrReplicatedApplyMismatch
-			}
-			scratch = slices.Grow(scratch[:0], int(m.Root.State.MaxPageSize))
-			f, e := os.Open(filepath.Join(dir, storage+".vjc"))
-			if e != nil {
-				return e
-			}
-			return errors.Join(storeio.ValidateInlineSuperblockForRecovery(f, m.Root, scratch[:cap(scratch)]), f.Close())
-		}
-		return ErrReplicatedApplyMismatch
-	}
-	if err = check(replicatedstate.SystemTableName, applyMeta.Storage); err == nil {
-		for _, r := range store.Relations {
-			if err = check(r.Table, r.Storage); err != nil {
-				break
-			}
-		}
-	}
-	count := 1 + len(store.Relations)
-	if err == nil && len(vector.Members) > count {
-		count++
-		err = check(replicatedstate.TransitionCaptureTableName, applyMeta.CaptureStorage)
-	}
-	if count != len(vector.Members) {
-		err = ErrReplicatedApplyMismatch
-	}
+	err = replread.VerifyFreshBootstrapVector(
+		dir, applyMeta.Storage, rels, applyMeta.CaptureStorage, storageIdentityValid, ErrReplicatedApplyMismatch,
+	)
 	return image, store, apply, err
 }

@@ -3,74 +3,29 @@
 package driver
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
-	"fmt"
-	"io"
-	"os"
-	"path/filepath"
-	"slices"
 
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-const (
-	replicatedSchemaActivationName        = ".schema-activation"
-	replicatedSchemaActivationTemp        = ".schema-activation.tmp"
-	replicatedSchemaActivationHeaderBytes = 56
-)
-
-var replicatedSchemaActivationMagic = [8]byte{'V', 'D', 'B', 'S', 'A', 'C', 'T', 0}
-var replicatedSchemaActivationChecksumDomain = []byte(
-	"vibedb/sql/schema-activation/format-0\x00",
-)
-var replicatedSchemaCatalogCASDomain = []byte(
-	"vibedb/sql/schema-catalog-cas/format-0\x00",
-)
+const replicatedSchemaActivationName = schemacat.ActivationName
 
 func replicatedSchemaCatalogCASDigest(
 	currentDigest, targetDigest, requestDigest, authorizationDigest [sha256.Size]byte,
 ) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(replicatedSchemaCatalogCASDomain)
-	_, _ = h.Write(currentDigest[:])
-	_, _ = h.Write(targetDigest[:])
-	_, _ = h.Write(requestDigest[:])
-	_, _ = h.Write(authorizationDigest[:])
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	return schemacat.CatalogCASDigest(currentDigest, targetDigest, requestDigest, authorizationDigest)
 }
 
 type replicatedSchemaActivation struct {
-	targetDigest [sha256.Size]byte
-	// committedApplied is the Raft index the command committed at. It is zero
-	// until publication reads it from the source that applied the command.
+	targetDigest     [sha256.Size]byte
 	committedApplied uint64
 	command          []byte
 }
 
 func replicatedSchemaActivationMatchesCatalog(catalogPath string) (bool, error) {
-	if _, selected, err := selectedSchemaLineage(catalogPath); err != nil || selected {
-		return false, err
-	}
-	raw, found, err := readCatalogFile(catalogPath)
-	if err != nil || !found {
-		return false, err
-	}
-	record, activationFound, err := readReplicatedSchemaActivation(catalogPath + ".tables")
-	if err != nil || !activationFound {
-		return false, err
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
-	if err != nil {
-		return false, err
-	}
-	return record.targetDigest == image.Digest, nil
+	return schemacat.ActivationMatchesCatalog(catalogPath, schemaCatActivationDeps())
 }
 
 // PublishedReplicatedSchemaActivationIdentity returns the exact SQL and apply
@@ -88,9 +43,6 @@ func PublishedReplicatedSchemaActivationIdentity(
 	if err != nil || !found {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
-	// A cold snapshot target has a reserved child apply identity, not an active
-	// schema image. Only an actual activation record authorizes interpreting
-	// the catalog as a published schema transition.
 	record, activationFound, err := readReplicatedSchemaActivation(absolute + ".tables")
 	if err != nil || !activationFound {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
@@ -99,7 +51,7 @@ func PublishedReplicatedSchemaActivationIdentity(
 	if err != nil || record.targetDigest != image.Digest {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
+	transition, err := schemacat.OpenSchemaTransition(record.command)
 	rs := catalog.getReplicatedShardStore()
 	applyMeta := catalog.getReplicatedApply()
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
@@ -115,134 +67,27 @@ func PublishedReplicatedSchemaActivationIdentity(
 }
 
 func encodeReplicatedSchemaActivation(record replicatedSchemaActivation) ([]byte, error) {
-	if record.targetDigest == ([sha256.Size]byte{}) || len(record.command) == 0 ||
-		len(record.command) > replicatedstate.MaxSchemaTransitionBytes {
-		return nil, ErrReplicatedSchemaCatalogImage
-	}
-	if _, err := replicatedstate.OpenSchemaTransition(record.command); err != nil {
-		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	total := replicatedSchemaActivationHeaderBytes + len(record.command) + sha256.Size
-	raw := make([]byte, total)
-	copy(raw[:8], replicatedSchemaActivationMagic[:])
-	binary.LittleEndian.PutUint16(raw[10:12], uint16(len(record.command)))
-	binary.LittleEndian.PutUint32(raw[12:16], uint32(total))
-	copy(raw[16:48], record.targetDigest[:])
-	binary.LittleEndian.PutUint64(raw[48:56], record.committedApplied)
-	copy(raw[replicatedSchemaActivationHeaderBytes:], record.command)
-	h := sha256.New()
-	_, _ = h.Write(replicatedSchemaActivationChecksumDomain)
-	_, _ = h.Write(raw[:total-sha256.Size])
-	_ = h.Sum(raw[total-sha256.Size : total-sha256.Size])
-	return raw, nil
+	return schemacat.EncodeActivation(activationToSchemacat(record), ErrReplicatedSchemaCatalogImage)
 }
 
 func decodeReplicatedSchemaActivation(raw []byte) (replicatedSchemaActivation, error) {
-	if len(raw) < replicatedSchemaActivationHeaderBytes+sha256.Size ||
-		!bytes.Equal(raw[:8], replicatedSchemaActivationMagic[:]) ||
-		binary.LittleEndian.Uint32(raw[12:16]) != uint32(len(raw)) {
-		return replicatedSchemaActivation{}, ErrReplicatedSchemaCatalogImage
+	r, err := schemacat.DecodeActivation(raw, ErrReplicatedSchemaCatalogImage)
+	if err != nil {
+		return replicatedSchemaActivation{}, err
 	}
-	commandBytes := int(binary.LittleEndian.Uint16(raw[10:12]))
-	if commandBytes == 0 || commandBytes > replicatedstate.MaxSchemaTransitionBytes ||
-		replicatedSchemaActivationHeaderBytes+commandBytes+sha256.Size != len(raw) {
-		return replicatedSchemaActivation{}, ErrReplicatedSchemaCatalogImage
-	}
-	checksumAt := len(raw) - sha256.Size
-	h := sha256.New()
-	_, _ = h.Write(replicatedSchemaActivationChecksumDomain)
-	_, _ = h.Write(raw[:checksumAt])
-	var checksum [sha256.Size]byte
-	_ = h.Sum(checksum[:0])
-	if !bytes.Equal(checksum[:], raw[checksumAt:]) {
-		return replicatedSchemaActivation{}, ErrReplicatedSchemaCatalogImage
-	}
-	record := replicatedSchemaActivation{command: make([]byte, commandBytes)}
-	copy(record.targetDigest[:], raw[16:48])
-	record.committedApplied = binary.LittleEndian.Uint64(raw[48:56])
-	copy(record.command, raw[replicatedSchemaActivationHeaderBytes:checksumAt])
-	canonical, err := encodeReplicatedSchemaActivation(record)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return replicatedSchemaActivation{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	record.command = record.command[:len(record.command):len(record.command)]
-	return record, nil
+	return activationFromSchemacat(r), nil
 }
 
 func readReplicatedSchemaActivation(dataDir string) (replicatedSchemaActivation, bool, error) {
-	root, err := os.OpenRoot(dataDir)
-	if err != nil {
-		return replicatedSchemaActivation{}, false, err
+	r, found, err := schemacat.ReadActivation(dataDir, ErrReplicatedSchemaCatalogImage)
+	if err != nil || !found {
+		return replicatedSchemaActivation{}, found, err
 	}
-	defer root.Close()
-	file, err := root.Open(replicatedSchemaActivationName)
-	if os.IsNotExist(err) {
-		return replicatedSchemaActivation{}, false, nil
-	}
-	if err != nil {
-		return replicatedSchemaActivation{}, false, err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file,
-		int64(replicatedSchemaActivationHeaderBytes+replicatedstate.MaxSchemaTransitionBytes+
-			sha256.Size+1)))
-	err = errors.Join(readErr, file.Close())
-	if err != nil {
-		return replicatedSchemaActivation{}, false, err
-	}
-	record, err := decodeReplicatedSchemaActivation(raw)
-	return record, err == nil, err
+	return activationFromSchemacat(r), true, nil
 }
 
 func writeReplicatedSchemaActivation(dataDir string, record replicatedSchemaActivation) error {
-	if existing, found, readErr := readReplicatedSchemaActivation(dataDir); readErr != nil {
-		return readErr
-	} else if found {
-		if existing.targetDigest == record.targetDigest && bytes.Equal(existing.command, record.command) {
-			return fenceReplicatedSchemaFiles(dataDir, replicatedSchemaActivationName)
-		}
-		old, err := replicatedstate.OpenSchemaTransition(existing.command)
-		if err != nil {
-			return err
-		}
-		retired, err := schemaProofRetired(dataDir, existing.targetDigest, old.ToSchemaGeneration)
-		next, openErr := replicatedstate.OpenSchemaTransition(record.command)
-		if err != nil || openErr != nil || !retired || next.From.SchemaGeneration != old.ToSchemaGeneration {
-			return errors.Join(err, openErr, ErrReplicatedSchemaCatalogImage)
-		}
-	}
-	return replaceReplicatedSchemaActivation(dataDir, record)
-}
-
-func replaceReplicatedSchemaActivation(dataDir string, record replicatedSchemaActivation) error {
-	raw, err := encodeReplicatedSchemaActivation(record)
-	if err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(dataDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	_ = root.Remove(replicatedSchemaActivationTemp)
-	file, err := root.OpenFile(
-		replicatedSchemaActivationTemp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600,
-	)
-	if err == nil {
-		_, err = file.Write(raw)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if file != nil {
-		err = errors.Join(err, file.Close())
-	}
-	if err == nil {
-		err = root.Rename(replicatedSchemaActivationTemp, replicatedSchemaActivationName)
-	}
-	if err == nil {
-		err = syncReplicatedSchemaDirectory(dataDir)
-	}
-	return err
+	return schemacat.WriteActivation(dataDir, activationToSchemacat(record), schemaCatActivationDeps())
 }
 
 // ReplicatedSchemaCatalogCASDigest authenticates one exact canonical current
@@ -263,152 +108,24 @@ func (a *ReplicatedApply) ReplicatedSchemaCatalogCASDigest(
 	}
 	path := a.database.path
 	a.database.mu.RUnlock()
-	raw, found, err := readCatalogFile(path)
-	if err != nil || !found {
-		return [sha256.Size]byte{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	currentDigest := sha256.Sum256(raw)
-	return replicatedSchemaCatalogCASDigest(
-		currentDigest, proof.Catalog.Digest, requestDigest, authorizationDigest,
-	), nil
+	return schemacat.ComputeCatalogCASDigest(path, proof, requestDigest, authorizationDigest, schemaCatActivationDeps())
 }
 
 // ObservePublishedReplicatedSchemaTransition returns the exact authenticated
-// command only when its target catalog is the currently durable catalog. This
-// settles activation after a process crash without trusting retained CLI
-// identity files or controller memory.
-func openReplicatedSchemaActivation(
-	path string,
-) (absolute string, record replicatedSchemaActivation, transition replicatedstate.SchemaTransitionView, found bool, err error) {
-	absolute, err = canonicalCatalogPath(path)
-	if err != nil {
-		return "", record, transition, false, err
-	}
-	record, found, err = readReplicatedSchemaActivation(absolute + ".tables")
-	if err != nil || !found {
-		return absolute, record, transition, found, err
-	}
-	transition, err = replicatedstate.OpenSchemaTransition(record.command)
-	if err != nil {
-		return absolute, record, transition, false, err
-	}
-	return absolute, record, transition, true, nil
-}
-
-func readValidatedSchemaCatalogImage(path string) ([]byte, ReplicatedSchemaCatalogImage, error) {
-	raw, found, err := readCatalogFile(path)
-	if err != nil || !found {
-		return nil, ReplicatedSchemaCatalogImage{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
-	if err != nil {
-		return nil, ReplicatedSchemaCatalogImage{}, err
-	}
-	return raw, image, nil
-}
-
+// command only when its target catalog is the currently durable catalog.
 func ObservePublishedReplicatedSchemaTransition(
 	path string,
-) (replicatedstate.SchemaTransitionView, bool, error) {
-	absolute, record, transition, found, err := openReplicatedSchemaActivation(path)
-	if err != nil || !found {
-		return replicatedstate.SchemaTransitionView{}, found, err
-	}
-	_, image, err := readValidatedSchemaCatalogImage(absolute)
-	if err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
-	}
-	if image.SchemaGeneration == transition.From.SchemaGeneration &&
-		image.RelationManifestDigest == transition.FromManifest &&
-		replicatedSchemaCatalogCASDigest(image.Digest, record.targetDigest,
-			transition.RequestDigest, transition.AuthorizationDigest) == transition.CatalogCASDigest {
-		// Persist-before-proposal is a normal restart cut. Only the exact CAS
-		// source is an unpublished rollout; an unrelated catalog remains an error.
-		return replicatedstate.SchemaTransitionView{}, false, nil
-	}
-	if image.Digest != record.targetDigest ||
-		image.SchemaGeneration != transition.ToSchemaGeneration ||
-		image.RelationManifestDigest != transition.ToManifest {
-		return replicatedstate.SchemaTransitionView{}, false,
-			errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	if err := fencePublishedReplicatedSchemaCatalog(absolute); err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
-	}
-	return transition, true, nil
+) (schemacat.SchemaTransitionView, bool, error) {
+	return schemacat.ObservePublishedTransition(path, schemaCatActivationDeps())
 }
 
 // ObservePersistedReplicatedSchemaTransition returns the exact prepared
 // command, including at the crash cut after its Raft commit but before catalog
-// publication. Recovery must observe/propose these original bytes instead of
-// rebuilding a command against an already advanced source applied index.
+// publication.
 func ObservePersistedReplicatedSchemaTransition(
 	path string,
-) (replicatedstate.SchemaTransitionView, bool, error) {
-	absolute, record, transition, found, err := openReplicatedSchemaActivation(path)
-	if err != nil || !found {
-		return replicatedstate.SchemaTransitionView{}, found, err
-	}
-	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
-	lineageSelected := false
-	if err == nil && found && (marker.catalogDigest != record.targetDigest ||
-		marker.schemaGeneration != transition.ToSchemaGeneration ||
-		marker.authorization != transition.RequestDigest ||
-		marker.applyContract != transition.ToApplyContract ||
-		marker.placementDigest != transition.ToPlacementDigest) {
-		// A completed N rollout may remain the selected restart authority while
-		// N+1 has only staged its target/marker. The bounded lineage slot retains
-		// N's exact marker and activation before the single staging slot is
-		// replaced. Recover N from that selected proof; N+1 has no persisted
-		// transition yet and cannot supersede it.
-		lineage, selected, lineageErr := selectedSchemaLineage(absolute)
-		if lineageErr != nil || !selected ||
-			!bytes.Equal(lineage.activation.command, record.command) ||
-			lineage.activation.targetDigest != record.targetDigest {
-			return replicatedstate.SchemaTransitionView{}, false,
-				errors.Join(err, lineageErr, ErrReplicatedSchemaCatalogImage)
-		}
-		marker, lineageSelected = lineage.marker, true
-	}
-	if err != nil || !found || marker.catalogDigest != record.targetDigest ||
-		marker.schemaGeneration != transition.ToSchemaGeneration ||
-		marker.authorization != transition.RequestDigest ||
-		marker.applyContract != transition.ToApplyContract ||
-		marker.placementDigest != transition.ToPlacementDigest {
-		return replicatedstate.SchemaTransitionView{}, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	var raw []byte
-	if lineageSelected {
-		raw, found, err = readCatalogFile(absolute)
-		if err != nil || !found {
-			return replicatedstate.SchemaTransitionView{}, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-		}
-	} else {
-		root, openErr := os.OpenRoot(absolute + ".tables")
-		if openErr != nil {
-			return replicatedstate.SchemaTransitionView{}, false, openErr
-		}
-		file, openErr := root.Open(replicatedSchemaTargetCatalogName)
-		if openErr != nil {
-			return replicatedstate.SchemaTransitionView{}, false, errors.Join(openErr, root.Close())
-		}
-		raw, openErr = io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
-		openErr = errors.Join(openErr, file.Close(), root.Close())
-		if openErr != nil {
-			return replicatedstate.SchemaTransitionView{}, false, openErr
-		}
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
-	if err != nil || image.Digest != record.targetDigest ||
-		image.SchemaGeneration != transition.ToSchemaGeneration ||
-		image.RelationManifestDigest != transition.ToManifest {
-		return replicatedstate.SchemaTransitionView{}, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	if err := fenceReplicatedSchemaFiles(absolute+".tables", replicatedSchemaActivationName,
-		replicatedSchemaStageMarkerName, replicatedSchemaTargetCatalogName); err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
-	}
-	return transition, true, nil
+) (schemacat.SchemaTransitionView, bool, error) {
+	return schemacat.ObservePersistedTransition(path, schemaCatActivationDeps())
 }
 
 // ObservePersistedReplicatedSchemaCut returns the source cut the activation
@@ -417,272 +134,27 @@ func ObservePersistedReplicatedSchemaTransition(
 func ObservePersistedReplicatedSchemaCut(
 	path string, command []byte,
 ) (sourceApplied, committedApplied uint64, err error) {
-	record, marker, err := persistedReplicatedSchemaActivation(path, command)
-	if err != nil {
-		return 0, 0, err
-	}
-	if record.committedApplied != 0 && record.committedApplied <= marker.sourceApplied {
-		return 0, 0, ErrReplicatedSchemaCatalogImage
-	}
-	return marker.sourceApplied, record.committedApplied, nil
-}
-
-func persistedReplicatedSchemaActivation(
-	path string, command []byte,
-) (record replicatedSchemaActivation, marker replicatedSchemaStageMarker, err error) {
-	transition, found, err := ObservePersistedReplicatedSchemaTransition(path)
-	if err != nil || !found || !bytes.Equal(transition.Bytes(), command) {
-		return record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	absolute, err := canonicalCatalogPath(path)
-	if err != nil {
-		return record, marker, err
-	}
-	dataDir := absolute + ".tables"
-	record, found, err = readReplicatedSchemaActivation(dataDir)
-	if err != nil || !found || !bytes.Equal(record.command, command) {
-		return record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	marker, found, err = readReplicatedSchemaStageMarker(dataDir)
-	if err != nil || !found {
-		return record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	return record, marker, nil
+	return schemacat.ObservePersistedCut(path, command, schemaCatActivationDeps())
 }
 
 // ObserveDrainedReplicatedSchemaSource reports whether every source relation
-// protected by the exact activation certificate has been reclaimed. Hidden
-// apply sidecars are intentionally outside this relation-generation drain.
+// protected by the exact activation certificate has been reclaimed.
 func ObserveDrainedReplicatedSchemaSource(path string, command []byte) (bool, error) {
-	return drainPublishedReplicatedSchemaSource(path, command, false)
+	return schemacat.DrainPublishedSource(path, command, false, schemaCatActivationDeps())
 }
 
 // DrainPublishedReplicatedSchemaSource reclaims only old relation files after
 // the caller has validated the catalog DrainProof and quiesced every old
-// execution pin. The activation and current target catalog are reauthenticated
-// locally before any removal; target storage identities can never be removed.
+// execution pin.
 func DrainPublishedReplicatedSchemaSource(path string, command []byte) (bool, error) {
-	return drainPublishedReplicatedSchemaSource(path, command, true)
-}
-
-func drainPublishedReplicatedSchemaSource(
-	path string, command []byte, remove bool,
-) (bool, error) {
-	absolute, err := canonicalCatalogPath(path)
-	if err != nil || len(command) == 0 || len(command) > replicatedstate.MaxSchemaTransitionBytes {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	if lineage, selected, err := selectedSchemaLineage(absolute); err != nil {
-		return false, fmt.Errorf("observe selected schema lineage: %w", err)
-	} else if selected && bytes.Equal(lineage.activation.command, command) {
-		return true, nil
-	}
-	record, found, err := readReplicatedSchemaActivation(absolute + ".tables")
-	if err != nil || !found || !bytes.Equal(record.command, command) {
-		return false, fmt.Errorf("%w: drain activation found=%t command=%t: %v",
-			ErrReplicatedSchemaCatalogImage, found, bytes.Equal(record.command, command), err)
-	}
-	if _, active, observeErr := ObservePublishedReplicatedSchemaTransition(path); observeErr != nil || !active {
-		return false, fmt.Errorf("%w: drain published active=%t: %v", ErrReplicatedSchemaCatalogImage, active, observeErr)
-	}
-	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
-	if err != nil || !found || len(marker.sourceStorages) == 0 {
-		return false, fmt.Errorf("%w: drain marker found=%t source-storages=%d: %v",
-			ErrReplicatedSchemaCatalogImage, found, len(marker.sourceStorages), err)
-	}
-	if err := durable.ValidateSelectedCheckpointMembershipTransition(
-		absolute+".tables", marker.membership, marker.authorization,
-		record.committedApplied, sha256.Sum256(record.command),
-	); err != nil {
-		return false, fmt.Errorf("validate selected drain checkpoint: %w", err)
-	}
-	root, err := os.OpenRoot(filepath.Join(absolute+".tables", replicatedSchemaSourcesDirectory))
-	if err != nil {
-		return false, fmt.Errorf("open drain source directory: %w", err)
-	}
-	defer root.Close()
-	for _, storage := range marker.sourceStorages {
-		if slices.Contains(marker.storages, storage) {
-			return false, fmt.Errorf("%w: drain source aliases target", ErrReplicatedSchemaCatalogImage)
-		}
-		base := hex.EncodeToString(storage[:]) + ".vjc"
-		for _, name := range [...]string{base, base + ".rjournal"} {
-			_, statErr := root.Stat(name)
-			if os.IsNotExist(statErr) {
-				continue
-			}
-			if statErr != nil {
-				return false, fmt.Errorf("stat drain source %q: %w", name, statErr)
-			}
-			if !remove {
-				return false, nil
-			}
-			if err = root.Remove(name); err != nil && !os.IsNotExist(err) {
-				return false, fmt.Errorf("remove drain source %q: %w", name, err)
-			}
-		}
-	}
-	// Absence on a retry can be the readable result of an unfenced deletion.
-	// Fence even when this attempt removed nothing before authorizing GC.
-	if err = syncReplicatedSchemaDirectory(filepath.Join(absolute+".tables", replicatedSchemaSourcesDirectory)); err != nil {
-		return false, fmt.Errorf("fence drained source directory: %w", err)
-	}
-	// Absence of old files is not yet completed drain authority: the prior
-	// attempt may have failed before retaining the restart lineage. Observe
-	// must force the authorized Drain caller to finish that publication.
-	if !remove {
-		return false, nil
-	}
-	if err := retainDrainedSchemaLineage(absolute, marker, record); err != nil {
-		return false, fmt.Errorf("retain drained schema lineage: %w", err)
-	}
-	return true, nil
+	return schemacat.DrainPublishedSource(path, command, true, schemaCatActivationDeps())
 }
 
 // PublishReplicatedSchemaCatalog performs the exact old->new catalog CAS only
 // after the persisted machine proves the authorized schema command is its
-// final durable Raft entry. Success deliberately leaves the old in-process
-// bundle fenced; the runtime must close it and activate the target membership
-// before serving resumes.
-func (a *ReplicatedApply) PublishReplicatedSchemaCatalog() (published bool, err error) {
-	if a == nil || a.database == nil {
-		return false, ErrReplicatedApplyClosed
-	}
-	record, found, err := readReplicatedSchemaActivation(a.database.dataDir)
-	if err != nil || !found {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
-	if err != nil || record.targetDigest == ([32]byte{}) {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	marker, markerFound, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !markerFound || marker.catalogDigest != record.targetDigest ||
-		marker.placementDigest != transition.ToPlacementDigest ||
-		marker.sourceApplied == ^uint64(0) {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	if err := fenceReplicatedSchemaFiles(a.database.dataDir, replicatedSchemaActivationName,
-		replicatedSchemaStageMarkerName, replicatedSchemaTargetCatalogName); err != nil {
-		return false, err
-	}
-	root, err := os.OpenRoot(a.database.dataDir)
-	if err != nil {
-		return false, err
-	}
-	file, err := root.Open(replicatedSchemaTargetCatalogName)
-	if err != nil {
-		_ = root.Close()
-		return false, err
-	}
-	targetRaw, err := io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
-	err = errors.Join(err, file.Close(), root.Close())
-	if err != nil {
-		return false, err
-	}
-	targetImage, err := ValidateReplicatedSchemaCatalogImage(targetRaw)
-	if err != nil || targetImage.Digest != record.targetDigest ||
-		targetImage.SchemaGeneration != transition.ToSchemaGeneration ||
-		targetImage.RelationManifestDigest != transition.ToManifest {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-
-	d := a.database
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return false, err
-	}
-	applied, committed, err := a.machine.ObserveSchemaTransition(record.command)
-	if err != nil || !committed || applied <= marker.sourceApplied ||
-		record.committedApplied != 0 && record.committedApplied != applied {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	if d.checkpointGroup == nil {
-		return false, ErrReplicatedSchemaCatalogImage
-	}
-	commandDigest := sha256.Sum256(record.command)
-	if record.committedApplied == 0 {
-		// Restart opens the target against this index, so it must be durable
-		// before the membership or the catalog names the target.
-		record.committedApplied = applied
-		if err := replaceReplicatedSchemaActivation(d.dataDir, record); err != nil {
-			return false, err
-		}
-	}
-	if err := d.checkpointGroup.FinalizeMembershipTransition(
-		marker.membership, marker.authorization, applied, commandDigest,
-	); err != nil {
-		return false, err
-	}
-	bound, err := catalogSizeUpperBound(d.catalog)
-	if err != nil {
-		return false, err
-	}
-	currentMemory, err := appendCatalogJSON(make([]byte, 0, bound), d.catalog)
-	if err != nil {
-		return false, err
-	}
-	currentDisk, exists, err := readCatalogFile(d.path)
-	if err != nil || !exists ||
-		!bytes.Equal(currentMemory, currentDisk) && !bytes.Equal(targetRaw, currentDisk) {
-		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	currentDigest := sha256.Sum256(currentMemory)
-	wantCAS := replicatedSchemaCatalogCASDigest(
-		currentDigest, targetImage.Digest, transition.RequestDigest,
-		transition.AuthorizationDigest,
-	)
-	if wantCAS != transition.CatalogCASDigest {
-		return false, ErrReplicatedSchemaCatalogImage
-	}
-	if bytes.Equal(targetRaw, currentDisk) {
-		// A previous rename may be visible despite a failed directory fence.
-		// Retain the source in-memory CAS witness and settle that exact rename.
-		if err := d.directorySync(filepath.Dir(d.path)); err != nil {
-			return true, errors.Join(durable.ErrCommitOutcomeUnknown, err)
-		}
-		return true, nil
-	}
-	envelopedTarget := wrapCatalogEnvelope(targetRaw)
-	if len(envelopedTarget) > maxCatalogBytes {
-		return false, fmt.Errorf(
-			"%w: encoded catalog is %d bytes, maximum is %d",
-			ErrCatalogTooLarge, len(envelopedTarget), maxCatalogBytes,
-		)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(d.path), "."+filepath.Base(d.path)+".schema-*")
-	if err != nil {
-		return false, err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		_ = tmp.Close()
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err = tmp.Chmod(0o600); err == nil {
-		_, err = tmp.Write(envelopedTarget)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return false, err
-	}
-	if err = replaceCatalogFile(tmpName, d.path); err != nil {
-		return false, err
-	}
-	cleanup = false
-	if err = d.directorySync(filepath.Dir(d.path)); err != nil {
-		return true, errors.Join(durable.ErrCommitOutcomeUnknown, err)
-	}
-	return true, nil
+// final durable Raft entry.
+func (a *ReplicatedApply) PublishReplicatedSchemaCatalog() (bool, error) {
+	return schemacat.PublishCatalog(schemaCatPublishHost{a: a}, schemaCatActivationDeps())
 }
 
 func validateReplicatedOpenRequest(
@@ -709,18 +181,11 @@ func validateReplicatedOpenRequest(
 }
 
 func resolveCommittedSchemaTransition(
-	transition replicatedstate.SchemaTransitionView,
+	transition schemacat.SchemaTransitionView,
 	rawCommand []byte,
 	committedRaw string,
-) ([]byte, replicatedstate.SchemaTransitionView, error) {
-	if committedRaw == "" {
-		return rawCommand, transition, nil
-	}
-	committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(committedRaw))
-	if committedErr != nil || !transition.SameChange(committed) {
-		return nil, replicatedstate.SchemaTransitionView{}, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
-	}
-	return []byte(committedRaw), committed, nil
+) ([]byte, schemacat.SchemaTransitionView, error) {
+	return schemacat.ResolveCommittedTransition(transition, rawCommand, committedRaw, ErrReplicatedSchemaCatalogImage)
 }
 
 func verifyReplicatedSchemaCatalogIdentity(
@@ -739,9 +204,7 @@ func verifyReplicatedSchemaCatalogIdentity(
 }
 
 // OpenReplicatedShardStoreWithSchemaTransition is the sole target-generation
-// opener after catalog publication. It recovers the exact checkpoint
-// membership and authenticates the persisted Raft transition while opening;
-// ordinary replicated open continues to reject the unselected target slot.
+// opener after catalog publication.
 func OpenReplicatedShardStoreWithSchemaTransition(
 	path string,
 	expected ReplicatedShardStoreIdentity,
@@ -766,14 +229,14 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	if err != nil || !activationFound || record.targetDigest != image.Digest {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
+	transition, err := schemacat.OpenSchemaTransition(record.command)
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
 		transition.ToManifest != image.RelationManifestDigest ||
 		transition.ToApplyContract == ([32]byte{}) {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	machineCommand, machineTransition, err := resolveCommittedSchemaTransition(
-		transition, record.command, openOptions.SchemaCommittedTransition,
+	machineCommand, machineTransition, err := schemacat.ResolveCommittedTransition(
+		transition, record.command, openOptions.SchemaCommittedTransition, ErrReplicatedSchemaCatalogImage,
 	)
 	if err != nil {
 		return nil, err
@@ -817,60 +280,10 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 }
 
 // PersistReplicatedSchemaTransition records the exact authorized command
-// before proposal. A committed transition can therefore be recovered without
-// consulting an external controller or reconstructing semantically equivalent
-// bytes.
+// before proposal.
 func (a *ReplicatedApply) PersistReplicatedSchemaTransition(command []byte) error {
 	if a == nil || a.database == nil {
 		return ErrReplicatedApplyClosed
 	}
-	transition, err := replicatedstate.OpenSchemaTransition(command)
-	if err != nil {
-		return fmt.Errorf("persist schema transition decode: %w", err)
-	}
-	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || marker.schemaGeneration != transition.ToSchemaGeneration ||
-		marker.catalogDigest == ([32]byte{}) || marker.applyContract != transition.ToApplyContract ||
-		marker.placementDigest != transition.ToPlacementDigest ||
-		marker.sourceApplied != transition.SourceApplied ||
-		marker.authorization != transition.RequestDigest {
-		return fmt.Errorf("persist schema transition stage marker found=%t generation=%t catalog=%t contract=%t placement=%t cut=%t request=%t: %w",
-			found, marker.schemaGeneration == transition.ToSchemaGeneration,
-			marker.catalogDigest != ([32]byte{}), marker.applyContract == transition.ToApplyContract,
-			marker.placementDigest == transition.ToPlacementDigest,
-			marker.sourceApplied == transition.SourceApplied,
-			marker.authorization == transition.RequestDigest,
-			errors.Join(err, ErrReplicatedSchemaCatalogImage))
-	}
-	root, err := os.OpenRoot(a.database.dataDir)
-	if err != nil {
-		return fmt.Errorf("persist schema transition open target: %w", err)
-	}
-	file, err := root.Open(replicatedSchemaTargetCatalogName)
-	if err != nil {
-		_ = root.Close()
-		return err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
-	err = errors.Join(readErr, file.Close(), root.Close())
-	if err != nil {
-		return fmt.Errorf("persist schema transition read target: %w", err)
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
-	if err != nil || image.Digest != marker.catalogDigest ||
-		image.SchemaGeneration != marker.schemaGeneration ||
-		image.RelationManifestDigest != transition.ToManifest {
-		return fmt.Errorf("persist schema transition target identity: %w", errors.Join(err, ErrReplicatedSchemaCatalogImage))
-	}
-	if err := fenceReplicatedSchemaFiles(a.database.dataDir,
-		replicatedSchemaStageMarkerName, replicatedSchemaTargetCatalogName); err != nil {
-		return fmt.Errorf("persist schema transition fence target: %w", err)
-	}
-	err = writeReplicatedSchemaActivation(a.database.dataDir, replicatedSchemaActivation{
-		targetDigest: marker.catalogDigest, command: command,
-	})
-	if err != nil {
-		return fmt.Errorf("persist schema transition activation record: %w", err)
-	}
-	return nil
+	return schemacat.PersistTransition(a.database.dataDir, command, schemaCatActivationDeps())
 }

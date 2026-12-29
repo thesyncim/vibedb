@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -220,7 +221,7 @@ func TestReplicatedSnapshotStageInstallsCompleteRelationBundle(t *testing.T) {
 		activatedManifest.State.SnapshotBaseDigest != certificate.Digest ||
 		activatedEnvelopeErr != nil || sourceEnvelopeErr != nil ||
 		!bytes.Equal(activatedEnvelope, sourceEnvelope) ||
-		!equalReplicatedSnapshotImage(activatedManifest, manifest) ||
+		!repldriver.EqualSnapshotImage(activatedManifest, manifest) ||
 		!activatedManifest.Bundle || len(activatedManifest.Relations) != 2 {
 		t.Fatalf("activated bundle re-export=%+v write=%v close=%v",
 			activatedManifest, writeErr, closeErr)
@@ -447,8 +448,8 @@ func TestReplicatedSnapshotStageSameHandleFaultSettlement(t *testing.T) {
 			defer stage.Close()
 			fault := errors.New("snapshot activation boundary")
 			fired := false
-			previous := replicatedSnapshotStageFaultHook
-			replicatedSnapshotStageFaultHook = func(point replicatedSnapshotStageFaultPoint) error {
+			previous := repldriver.SnapshotStageFaultHook
+			repldriver.SnapshotStageFaultHook = func(point replicatedSnapshotStageFaultPoint) error {
 				if !fired && point == tc.point {
 					fired = true
 					return fault
@@ -456,7 +457,7 @@ func TestReplicatedSnapshotStageSameHandleFaultSettlement(t *testing.T) {
 				return nil
 			}
 			_, err := stage.Activate(bootstrap)
-			replicatedSnapshotStageFaultHook = previous
+			repldriver.SnapshotStageFaultHook = previous
 			if !fired || !errors.Is(err, fault) {
 				t.Fatalf("fault fired=%v err=%v", fired, err)
 			}
@@ -487,8 +488,8 @@ func TestReplicatedSnapshotStageProcessReopenResumesEveryActivationBoundary(t *t
 			base, identity, manifest := stage.base, stage.identity, stage.expected
 			fault := errors.New("snapshot activation process boundary")
 			fired := false
-			previous := replicatedSnapshotStageFaultHook
-			replicatedSnapshotStageFaultHook = func(point replicatedSnapshotStageFaultPoint) error {
+			previous := repldriver.SnapshotStageFaultHook
+			repldriver.SnapshotStageFaultHook = func(point replicatedSnapshotStageFaultPoint) error {
 				if !fired && point == tc.point {
 					fired = true
 					return fault
@@ -496,7 +497,7 @@ func TestReplicatedSnapshotStageProcessReopenResumesEveryActivationBoundary(t *t
 				return nil
 			}
 			_, err := stage.Activate(bootstrap)
-			replicatedSnapshotStageFaultHook = previous
+			repldriver.SnapshotStageFaultHook = previous
 			if !fired || !errors.Is(err, fault) {
 				t.Fatalf("fault fired=%v err=%v", fired, err)
 			}

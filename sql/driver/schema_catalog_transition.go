@@ -3,125 +3,21 @@
 package driver
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"errors"
-
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
 )
 
 // ReplicatedSchemaTransitionAuthority is the three independently authenticated
-// control-plane witnesses carried by the ordered Raft entry. RequestDigest
-// identifies the prepared rollout and checkpoint membership; AuthorizationDigest
-// proves the catalog authority crossed its no-return boundary; CatalogCASDigest
-// binds the exact old->new catalog compare-and-swap.
-type ReplicatedSchemaTransitionAuthority struct {
-	RequestDigest       [sha256.Size]byte
-	AuthorizationDigest [sha256.Size]byte
-	CatalogCASDigest    [sha256.Size]byte
-	// Coordination* is identical for every physical replica in the Raft
-	// group. Replica-local checkpoint membership remains in the authenticated
-	// stage marker and must never make the replicated command bytes diverge.
-	CoordinationSequence uint64
-	CoordinationSource   [sha256.Size]byte
-	CoordinationTarget   [sha256.Size]byte
-}
-
-func matchesStageMarkerBase(
-	marker replicatedSchemaStageMarker,
-	proof ReplicatedSchemaTargetProof,
-	requestDigest [sha256.Size]byte,
-) bool {
-	return marker.schemaGeneration == proof.Catalog.SchemaGeneration &&
-		marker.sourceApplied == proof.SourceApplied &&
-		marker.membership == proof.Membership &&
-		marker.catalogDigest == proof.Catalog.Digest &&
-		marker.relationWitness == proof.Relations.Witness &&
-		marker.placementDigest == proof.Relations.PlacementDigest &&
-		marker.applyContract == proof.ApplyContract &&
-		marker.authorization == requestDigest
-}
-
-func resolveTransitionMembership(
-	proof ReplicatedSchemaTargetProof,
-	authority ReplicatedSchemaTransitionAuthority,
-) (uint64, [sha256.Size]byte, [sha256.Size]byte, error) {
-	if authority.CoordinationSequence != 0 || authority.CoordinationSource != ([sha256.Size]byte{}) ||
-		authority.CoordinationTarget != ([sha256.Size]byte{}) {
-		if authority.CoordinationSequence == 0 || authority.CoordinationSource == ([sha256.Size]byte{}) ||
-			authority.CoordinationTarget == ([sha256.Size]byte{}) || authority.CoordinationSource == authority.CoordinationTarget {
-			return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, ErrReplicatedSchemaCatalogImage
-		}
-		return authority.CoordinationSequence, authority.CoordinationSource, authority.CoordinationTarget, nil
-	}
-	return proof.Membership.Sequence, proof.Membership.Source, proof.Membership.Target, nil
-}
+// control-plane witnesses carried by the ordered Raft entry.
+type ReplicatedSchemaTransitionAuthority = schemacat.TransitionAuthority
 
 // AppendReplicatedSchemaTransition appends the canonical Raft command for one
-// durably prepared target. It is allocation-free when dst has sufficient
-// capacity and does not propose or publish anything by itself.
+// durably prepared target.
 func (a *ReplicatedApply) AppendReplicatedSchemaTransition(
 	dst []byte,
 	proof ReplicatedSchemaTargetProof,
 	authority ReplicatedSchemaTransitionAuthority,
 ) ([]byte, error) {
-	if a == nil || a.database == nil || proof.SourceApplied == 0 ||
-		proof.Catalog.SchemaGeneration == 0 || proof.Catalog.RelationManifestDigest == ([32]byte{}) ||
-		proof.ApplyContract == ([32]byte{}) || proof.Membership.Sequence == 0 ||
-		!proof.Relations.Valid() ||
-		authority.RequestDigest == ([32]byte{}) ||
-		authority.AuthorizationDigest == ([32]byte{}) ||
-		authority.CatalogCASDigest == ([32]byte{}) {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || !matchesStageMarkerBase(marker, proof, authority.RequestDigest) {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil || !a.machine.ContentUnchangedSince(proof.SourceApplied) {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	base := a.database.catalog.getReplicatedShardStore()
-	apply := a.database.catalog.getReplicatedApply()
-	if base == nil || apply == nil ||
-		proof.Catalog.SchemaGeneration != base.RelationSchemaGeneration+1 {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	fromManifest, err := a.machine.RelationManifestDigest()
-	if err != nil {
-		return dst, err
-	}
-	fromContract, err := a.machine.ApplyContractDigest()
-	if err != nil {
-		return dst, err
-	}
-	fromPlacement, err := a.machine.RelationPlacementDigest()
-	if err != nil {
-		return dst, err
-	}
-	publication := a.machine.Published()
-	if publication.ReplicaSetVersion == 0 {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	from := replicatedStateBindingAt(*base, apply.Placement.Range)
-	membershipSequence, membershipSource, membershipTarget, err := resolveTransitionMembership(proof, authority)
-	if err != nil {
-		return dst, err
-	}
-	return replicatedstate.AppendSchemaTransition(dst, replicatedstate.SchemaTransition{
-		From: from, ToSchemaGeneration: proof.Catalog.SchemaGeneration,
-		SourceApplied: proof.SourceApplied, ExpectedReplicaSetVersion: publication.ReplicaSetVersion,
-		MembershipSequence: membershipSequence,
-		MembershipSource:   membershipSource, MembershipTarget: membershipTarget,
-		FromManifest: fromManifest, FromApplyContract: fromContract,
-		ToManifest: proof.Catalog.RelationManifestDigest, ToApplyContract: proof.ApplyContract,
-		FromPlacementDigest: fromPlacement, ToPlacementDigest: proof.Relations.PlacementDigest,
-		RequestDigest:       authority.RequestDigest,
-		AuthorizationDigest: authority.AuthorizationDigest,
-		CatalogCASDigest:    authority.CatalogCASDigest,
-	})
+	return schemacat.AppendTransition(dst, proof, authority, schemaCatTransitionHost{a: a}, schemaCatActivationDeps())
 }
 
 // ObserveReplicatedSchemaTransition proves command is the exact durable final
@@ -157,12 +53,7 @@ func (a *ReplicatedApply) ObserveReplicatedSchemaTransitionAlias(
 }
 
 // AppendReplicatedSchemaTransitionAlias builds this replica's canonical
-// activation envelope for an already-applied RF3 transition. The committed
-// command is authoritative for every replicated field; only the local
-// CatalogCASDigest is recomputed from this replica's exact source catalog and
-// prepared target. Before returning, the method proves the exact committed
-// command/index against the live machine through ObserveSchemaTransitionAlias.
-// It does not persist, propose, or publish the alias.
+// activation envelope for an already-applied RF3 transition.
 func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 	dst []byte,
 	proof ReplicatedSchemaTargetProof,
@@ -170,119 +61,9 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 	committed []byte,
 	expectedApplied uint64,
 ) ([]byte, error) {
-	if a == nil || a.database == nil || expectedApplied == 0 ||
-		proof.SourceApplied == 0 || expectedApplied <= proof.SourceApplied ||
-		proof.Catalog.Digest == ([sha256.Size]byte{}) ||
-		proof.Catalog.SchemaGeneration == 0 ||
-		proof.Catalog.RelationManifestDigest == ([sha256.Size]byte{}) ||
-		proof.ApplyContract == ([sha256.Size]byte{}) ||
-		proof.Membership.Sequence == 0 || !proof.Relations.Valid() ||
-		proof.Witness == ([sha256.Size]byte{}) ||
-		authority.RequestDigest == ([sha256.Size]byte{}) ||
-		authority.AuthorizationDigest == ([sha256.Size]byte{}) {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-
-	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || !matchesStageMarkerBase(marker, proof, authority.RequestDigest) ||
-		marker.targetWitness != proof.Witness || proof.Witness != replicatedSchemaTargetProofDigest(proof) {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-
-	committedView, err := replicatedstate.OpenSchemaTransition(committed)
-	if err != nil {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	transition := committedView.SchemaTransition
-	if transition.RequestDigest != authority.RequestDigest ||
-		transition.AuthorizationDigest != authority.AuthorizationDigest ||
-		transition.SourceApplied != proof.SourceApplied ||
-		transition.ToSchemaGeneration != proof.Catalog.SchemaGeneration ||
-		transition.ToManifest != proof.Catalog.RelationManifestDigest ||
-		transition.ToApplyContract != proof.ApplyContract ||
-		transition.ToPlacementDigest != proof.Relations.PlacementDigest {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	membershipSequence, membershipSource, membershipTarget, err := resolveTransitionMembership(proof, authority)
-	if err != nil {
-		return dst, err
-	}
-	if transition.MembershipSequence != membershipSequence ||
-		transition.MembershipSource != membershipSource || transition.MembershipTarget != membershipTarget {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-
-	// Capture a bounded canonical image of the complete in-memory catalog while
-	// it is read-locked. The persisted image must match this byte-for-byte before
-	// it can supply the replica-local CAS input. ObserveSchemaTransitionAlias
-	// does the final locked live-machine proof immediately before returning.
-	d := a.database
-	d.mu.RLock()
-	dRS := d.catalog.getReplicatedShardStore()
-	dApply := d.catalog.getReplicatedApply()
-	if err := a.checkLocked(); err != nil || a.machine.Applied() != expectedApplied ||
-		dRS == nil || dApply == nil {
-		d.mu.RUnlock()
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	canonicalBound, err := catalogSizeUpperBound(d.catalog)
-	if err != nil {
-		d.mu.RUnlock()
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	sourceCanonical, err := appendCatalogJSON(make([]byte, 0, canonicalBound), d.catalog)
-	if err != nil {
-		d.mu.RUnlock()
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	dataDir, path := d.dataDir, d.path
-	base := *dRS
-	applyProfile := *dApply
-	from := replicatedStateBindingAt(base, applyProfile.Placement.Range)
-	d.mu.RUnlock()
-
-	sourceRaw, sourceFound, err := readCatalogFile(path)
-	if err != nil || !sourceFound || !bytes.Equal(sourceRaw, sourceCanonical) {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	sourceCatalog, sourceImage, err := openReplicatedSchemaCatalogImage(sourceRaw)
-	sourceRS := sourceCatalog.getReplicatedShardStore()
-	sourceApply := sourceCatalog.getReplicatedApply()
-	if err != nil || sourceImage.SchemaGeneration != transition.From.SchemaGeneration ||
-		sourceImage.RelationManifestDigest != transition.FromManifest || transition.From != from ||
-		!sourceRS.Equal(base) ||
-		sourceApply == nil || !sourceApply.equal(applyProfile) ||
-		(sourceApply.Placement.ShardKeys == nil) != (applyProfile.Placement.ShardKeys == nil) {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	targetRaw, err := readReplicatedSchemaTargetCatalog(dataDir, proof.Catalog)
-	if err != nil {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	_, targetImage, err := openReplicatedSchemaCatalogImage(targetRaw)
-	if err != nil || targetImage != proof.Catalog {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	sourceDigest := sha256.Sum256(sourceCanonical)
-	if sourceImage.Digest != sourceDigest {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	localCAS := replicatedSchemaCatalogCASDigest(
-		sourceDigest, targetImage.Digest, authority.RequestDigest, authority.AuthorizationDigest,
+	host := schemaCatTransitionHost{a: a}
+	return schemacat.AppendTransitionAlias(
+		dst, proof, authority, committed, expectedApplied,
+		host, schemaCatActivationDeps(), host.VerifySourceCatalogMatchesLocked,
 	)
-	if localCAS == ([sha256.Size]byte{}) {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	transition.CatalogCASDigest = localCAS
-	start := len(dst)
-	local, err := replicatedstate.AppendSchemaTransition(dst, transition)
-	if err != nil {
-		return dst, err
-	}
-	command := local[start:]
-	applied, observed, err := a.ObserveReplicatedSchemaTransitionAlias(command, committed)
-	if err != nil || !observed || applied != expectedApplied {
-		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	return local, nil
 }
