@@ -4,13 +4,9 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
@@ -81,92 +77,11 @@ func isDirectColumnarTypeSupported(t columnbatch.ColType) bool {
 }
 
 func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
-	meta, sel := t.meta, s.tree.Select
-	if t.collection == nil || meta == nil || meta.Schema == nil || !meta.Columnar || meta.isMaterializedView() ||
-		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 ||
-		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 {
+	if t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 {
 		return
 	}
-	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || sel.With != nil || sel.Set != nil ||
-		sel.Distinct || sel.DistinctGrouped || len(sel.GroupBy) != 0 || sel.Having != nil ||
-		len(sel.Windows) != 0 || sel.Offset != nil || sel.FetchWithTies() || sel.LockMode != 0 || sel.Correlation != nil ||
-		!strings.HasPrefix(meta.PrimaryKey, "/") {
-		return
-	}
-	key := meta.PrimaryKey[1:]
-	d.bounds = appendDirectBounds(d.bounds, sel.Where, key)
-	desc := false
-	switch {
-	case len(d.bounds) == 0:
-		return
-	case d.bounds[0].op == sqlast.OpEq:
-		if len(d.bounds) != 1 || len(sel.OrderBy) != 0 || sel.Limit != nil {
-			return
-		}
-		d.value, d.bounds = d.bounds[0].value, nil
-	case len(d.bounds) == 1 && sel.Limit == nil || len(sel.OrderBy) > 1:
-		return
-	case len(sel.OrderBy) == 1:
-		term := &sel.OrderBy[0]
-		if name, ok := directColumn(term.Path); !ok || name != key || term.Scalar != nil || term.Output != 0 {
-			return
-		}
-		desc = term.Desc
-	}
-	d.limit = sel.Limit
-
-	var names bytemap.Set
-	useNamesSet := len(meta.Schema.Fields) > 16
-	if useNamesSet {
-		names.Reserve(len(meta.Schema.Fields))
-	}
-	all := make([]string, 0, len(meta.Schema.Fields))
-	for i := range meta.Schema.Fields {
-		f := &meta.Schema.Fields[i]
-		name := strings.TrimPrefix(f.Path, "/")
-		if strings.ContainsAny(name, "/~") {
-			return
-		}
-		if name == key && store.SchemaType(f.Types)&^store.SchemaNull != store.SchemaInteger {
-			return
-		}
-		if useNamesSet {
-			names.AddString(name)
-		}
-		all = append(all, name)
-	}
-	headers := s.query.Columns()
-	var cols []string
-	for _, c := range sel.Columns {
-		if c.Window != nil || c.Scalar != nil || c.Agg != sqlast.AggNone || c.Path == nil {
-			return
-		}
-		if len(c.Path.Segments) == 0 {
-			if len(sel.Columns) != 1 || len(headers) != len(all) {
-				return
-			}
-			for i, name := range all {
-				if headers[i] != name {
-					return
-				}
-			}
-			cols = all
-			break
-		}
-		name, ok := directColumn(c.Path)
-		if !ok {
-			return
-		}
-		if useNamesSet {
-			if !names.HasString(name) {
-				return
-			}
-		} else if !slices.Contains(all, name) {
-			return
-		}
-		cols = append(cols, name)
-	}
-	if len(cols) == 0 || len(cols) > dirtyJSONMaxProjCols || len(cols) != len(headers) {
+	key, cols, desc, ok := d.validatePlanBase(s, t, true)
+	if !ok {
 		return
 	}
 
@@ -221,20 +136,16 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 
 	d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
 	if d.bounds == nil {
-		switch {
-		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 0:
-			d.valueKind = directValueParam0
-		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 1:
-			d.valueKind = directValueParam1
-		default:
-			if lit, ok := extractInt64OperandRaw(d.value, [2]int64{}, 0); ok {
-				d.valueKind = directValueLiteral
-				binary.LittleEndian.PutUint64(d.literalKey[:8], uint64(lit))
-				d.literalKeyLen = 8
-			}
-		}
+		d.initPointValue(true)
 	}
 	d.table = t.collection
+}
+
+func (c *directColumnarCache) resetCols() {
+	for i := range c.cols {
+		c.cols[i].reset(c.cols[i].typ)
+	}
+	c.arena = c.arena[:0]
 }
 
 func (c *directColumnarCache) ensure(table *durable.Table) bool {
@@ -265,19 +176,11 @@ func (c *directColumnarCache) ensure(table *durable.Table) bool {
 	if total > directColumnarMaxCachedRows {
 		return false
 	}
+	c.resetCols()
 	if total == 0 {
-		for i := range c.cols {
-			c.cols[i].reset(c.cols[i].typ)
-		}
-		c.arena = c.arena[:0]
 		c.eligible = true
 		return true
 	}
-
-	for i := range c.cols {
-		c.cols[i].reset(c.cols[i].typ)
-	}
-	c.arena = c.arena[:0]
 
 	rowCount := 0
 	var prevPK int64
@@ -335,19 +238,22 @@ func (c *directColumnarCache) ensure(table *durable.Table) bool {
 	return true
 }
 
+func growBitmap(dst []uint64, words int) []uint64 {
+	if cap(dst) < words {
+		next := make([]uint64, words)
+		copy(next, dst)
+		return next
+	}
+	prev := len(dst)
+	dst = dst[:words]
+	clear(dst[prev:words])
+	return dst
+}
+
 func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Column, n, rowBase int, arena *[]byte) bool {
 	if src.HasNulls() {
 		dst.hasNulls = true
-		words := columnbatch.NullWords(rowBase + n)
-		if cap(dst.nulls) < words {
-			next := make([]uint64, words)
-			copy(next, dst.nulls)
-			dst.nulls = next
-		} else {
-			prev := len(dst.nulls)
-			dst.nulls = dst.nulls[:words]
-			clear(dst.nulls[prev:words])
-		}
+		dst.nulls = growBitmap(dst.nulls, columnbatch.NullWords(rowBase+n))
 		for i := range n {
 			if src.IsNull(i) {
 				r := rowBase + i
@@ -361,16 +267,7 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 	case columnbatch.TypeFloat64:
 		dst.floats = append(dst.floats, src.F64[:n]...)
 	case columnbatch.TypeBool:
-		words := columnbatch.NullWords(rowBase + n)
-		if cap(dst.bools) < words {
-			next := make([]uint64, words)
-			copy(next, dst.bools)
-			dst.bools = next
-		} else {
-			prev := len(dst.bools)
-			dst.bools = dst.bools[:words]
-			clear(dst.bools[prev:words])
-		}
+		dst.bools = growBitmap(dst.bools, columnbatch.NullWords(rowBase+n))
 		for i := range n {
 			if !src.IsNull(i) && src.Bool(i) {
 				r := rowBase + i
@@ -400,29 +297,16 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 }
 
 func searchInt64GE(vals []int64, target int64) int {
-	lo, hi := 0, len(vals)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if vals[mid] < target {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo
+	idx, _ := slices.BinarySearch(vals, target)
+	return idx
 }
 
 func searchInt64GT(vals []int64, target int64) int {
-	lo, hi := 0, len(vals)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if vals[mid] <= target {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	idx, found := slices.BinarySearch(vals, target)
+	if found {
+		idx++
 	}
-	return lo
+	return idx
 }
 
 func (d *directRead) appendColumnarPoint(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) ([]byte, int64, bool) {
@@ -531,51 +415,34 @@ func (c *directColumnarCache) encodeRows(
 				perCol = 12
 			}
 			rowMax := 7 + width*perCol
-			buf := dst[:start]
-			if cap(buf)-start >= nRows*rowMax && nRows*rowMax <= maxBytes {
-				buf = buf[:start+nRows*rowMax]
+			limit := maxBytes
+			if singleRow {
+				limit = maxBytes + 1
+			}
+			if !desc && fmtCode == 0 && width == 3 && cap(dst)-start >= nRows*rowMax && nRows*rowMax <= maxBytes {
+				buf := dst[:start+nRows*rowMax]
 				pos := start
-				if !desc && fmtCode == 0 && width == 3 {
-					c0 := cols[projPos[0]].ints[lo:hi]
-					c1 := cols[projPos[1]].ints[lo:hi]
-					c2 := cols[projPos[2]].ints[lo:hi]
-					for k := range nRows {
-						rowStart := pos
-						buf[pos] = 'D'
-						buf[pos+5], buf[pos+6] = 0, 3
-						pos += 7
-						pos = writeDirectInt64TextAt(buf, pos, c0[k])
-						pos = writeDirectInt64TextAt(buf, pos, c1[k])
-						pos = writeDirectInt64TextAt(buf, pos, c2[k])
-						binary.BigEndian.PutUint32(buf[rowStart+1:rowStart+5], uint32(pos-rowStart-1))
-					}
-					return buf[:pos], int64(nRows), true
-				}
+				c0 := cols[projPos[0]].ints[lo:hi]
+				c1 := cols[projPos[1]].ints[lo:hi]
+				c2 := cols[projPos[2]].ints[lo:hi]
 				for k := range nRows {
-					row := lo + k
-					if desc {
-						row = hi - 1 - k
-					}
 					rowStart := pos
 					buf[pos] = 'D'
-					binary.BigEndian.PutUint16(buf[pos+5:pos+7], uint16(width))
+					buf[pos+5], buf[pos+6] = 0, 3
 					pos += 7
-					if fmtCode == 0 {
-						for i := range width {
-							pos = writeDirectInt64TextAt(buf, pos, cols[projPos[i]].ints[row])
-						}
-					} else {
-						for i := range width {
-							buf[pos], buf[pos+1], buf[pos+2], buf[pos+3] = 0, 0, 0, 8
-							binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(cols[projPos[i]].ints[row]))
-							pos += 12
-						}
-					}
+					pos = writeDirectInt64TextAt(buf, pos, c0[k])
+					pos = writeDirectInt64TextAt(buf, pos, c1[k])
+					pos = writeDirectInt64TextAt(buf, pos, c2[k])
 					binary.BigEndian.PutUint32(buf[rowStart+1:rowStart+5], uint32(pos-rowStart-1))
 				}
 				return buf[:pos], int64(nRows), true
 			}
-			out := dst
+			out := dst[:start]
+			if cap(out)-start < nRows*rowMax && cap(out)-start < rowMax {
+				next := make([]byte, start, max(cap(out)*2, start+rowMax))
+				copy(next, out)
+				out = next
+			}
 			for k := range nRows {
 				row := lo + k
 				if desc {
@@ -603,10 +470,6 @@ func (c *directColumnarCache) encodeRows(
 					}
 				}
 				binary.BigEndian.PutUint32(buf[pos+1:pos+5], uint32(cur-pos-1))
-				limit := maxBytes
-				if singleRow {
-					limit = maxBytes + 1
-				}
 				if cur-start > limit {
 					return dst[:start], 0, false
 				}

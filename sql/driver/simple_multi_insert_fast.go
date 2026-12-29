@@ -488,27 +488,18 @@ func matchOptionalJSONCast(src string, i int) (next int, isJSONCast bool) {
 	return i, false
 }
 
+func isASCIIWS(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 func trimASCIIBytes(b []byte) []byte {
-	start := 0
-	for start < len(b) {
-		switch b[start] {
-		case ' ', '\t', '\r', '\n':
-			start++
-		default:
-			goto endTrim
-		}
+	for len(b) > 0 && isASCIIWS(b[0]) {
+		b = b[1:]
 	}
-endTrim:
-	end := len(b)
-	for end > start {
-		switch b[end-1] {
-		case ' ', '\t', '\r', '\n':
-			end--
-		default:
-			return b[start:end]
-		}
+	for len(b) > 0 && isASCIIWS(b[len(b)-1]) {
+		b = b[:len(b)-1]
 	}
-	return b[start:end]
+	return b
 }
 
 // scanSimpleSQLNumber scans a strict RFC 8259 numeric literal from src[i:].

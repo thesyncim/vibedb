@@ -283,37 +283,22 @@ func parseSimpleMultiColumnValue(
 	pkSlot := sc.colPKSlot[si]
 	cKind := sc.colKind[si]
 	ch := src[i]
+	hitTSV := false
+	var next int
+	var ok bool
 	switch {
 	case ch == '\'':
-		next, gsb, ok := parseSimpleMultiStringOrJSON(src, i, si, sc, pkParts, genSrcBytes)
-		if !ok {
-			return 0, nil, false, false
-		}
-		if si == plan.idxTSVColPos {
-			plan.idxTSVAllHit = false
-		}
-		return next, gsb, rowHasIdxTSV, true
+		next, genSrcBytes, ok = parseSimpleMultiStringOrJSON(src, i, si, sc, pkParts, genSrcBytes)
 	case ch == '-' || (ch >= '0' && ch <= '9'):
-		next, ok := parseSimpleMultiNumber(src, i, si, sc, pkParts)
-		if !ok {
-			return 0, nil, false, false
-		}
-		if si == plan.idxTSVColPos {
-			plan.idxTSVAllHit = false
-		}
-		return next, genSrcBytes, rowHasIdxTSV, true
+		next, ok = parseSimpleMultiNumber(src, i, si, sc, pkParts)
 	case ch == 'n' || ch == 'N':
-		next, mok := matchASCIIKeyword(src, i, "null")
-		if !mok || sc.colReq[si] || pkSlot >= 0 {
-			return 0, nil, false, false
+		if next, ok = matchASCIIKeyword(src, i, "null"); ok && !sc.colReq[si] && pkSlot < 0 {
+			sc.docArena = append(sc.docArena, "null"...)
+		} else {
+			ok = false
 		}
-		sc.docArena = append(sc.docArena, "null"...)
-		if si == plan.idxTSVColPos {
-			plan.idxTSVAllHit = false
-		}
-		return next, genSrcBytes, rowHasIdxTSV, true
 	case ch == 't' || ch == 'T':
-		if next, mok := matchASCIIKeyword(src, i, "true"); mok {
+		if next, ok = matchASCIIKeyword(src, i, "true"); ok {
 			if cKind != smColBool && cKind != smColUntyped {
 				return 0, nil, false, false
 			}
@@ -321,32 +306,26 @@ func parseSimpleMultiColumnValue(
 			if pkSlot >= 0 {
 				pkParts[pkSlot] = simpleMultiPKPart{kind: smPKBool, boolVal: true}
 			}
-			if si == plan.idxTSVColPos {
-				plan.idxTSVAllHit = false
-			}
-			return next, genSrcBytes, rowHasIdxTSV, true
+		} else {
+			next, hitTSV, ok = parseSimpleMultiTSVector(src, i, si, sc, plan, rowCount)
 		}
-		next, hitTSV, ok := parseSimpleMultiTSVector(src, i, si, sc, plan, rowCount)
-		if !ok {
-			return 0, nil, false, false
-		}
-		return next, genSrcBytes, rowHasIdxTSV || hitTSV, true
 	case ch == 'f' || ch == 'F':
-		next, mok := matchASCIIKeyword(src, i, "false")
-		if !mok || (cKind != smColBool && cKind != smColUntyped) {
-			return 0, nil, false, false
+		if next, ok = matchASCIIKeyword(src, i, "false"); ok && (cKind == smColBool || cKind == smColUntyped) {
+			sc.docArena = append(sc.docArena, "false"...)
+			if pkSlot >= 0 {
+				pkParts[pkSlot] = simpleMultiPKPart{kind: smPKBool, boolVal: false}
+			}
+		} else {
+			ok = false
 		}
-		sc.docArena = append(sc.docArena, "false"...)
-		if pkSlot >= 0 {
-			pkParts[pkSlot] = simpleMultiPKPart{kind: smPKBool, boolVal: false}
-		}
-		if si == plan.idxTSVColPos {
-			plan.idxTSVAllHit = false
-		}
-		return next, genSrcBytes, rowHasIdxTSV, true
-	default:
+	}
+	if !ok {
 		return 0, nil, false, false
 	}
+	if si == plan.idxTSVColPos && !hitTSV {
+		plan.idxTSVAllHit = false
+	}
+	return next, genSrcBytes, rowHasIdxTSV || hitTSV, true
 }
 
 func parseSimpleMultiStringOrJSON(
@@ -522,14 +501,18 @@ func parseSimpleMultiTSVector(
 		targetTSV = &sc.tsvSlice[rowCount]
 		hitIdxTSV = true
 	}
+	if !appendFormattedTSV(sc, targetTSV, cfg, textBytes) {
+		return 0, false, false
+	}
+	return a1Next + 1, hitIdxTSV, true
+}
+
+func appendFormattedTSV(sc *simpleMultiInsertScratch, targetTSV *pgfts.TSVector, cfg pgfts.Config, textBytes []byte) bool {
 	pgfts.ToTSVectorBytesInto(targetTSV, cfg, textBytes)
 	sc.tsvFmtBuf = pgfts.FormatTSVectorAppend(sc.tsvFmtBuf[:0], targetTSV)
 	var aok bool
 	sc.docArena, aok = appendPlainOrEscapedJSONString(sc.docArena, sc.tsvFmtBuf, plainInsertText(sc.tsvFmtBuf))
-	if !aok {
-		return 0, false, false
-	}
-	return a1Next + 1, hitIdxTSV, true
+	return aok
 }
 
 func appendSimpleMultiGeneratedTSV(sc *simpleMultiInsertScratch, plan *simpleMultiInsertPlan, rowCount int, genSrcBytes []byte, rowHasIdxTSV *bool) bool {
@@ -538,15 +521,10 @@ func appendSimpleMultiGeneratedTSV(sc *simpleMultiInsertScratch, plan *simpleMul
 		targetTSV = &sc.tsvSlice[rowCount]
 		*rowHasIdxTSV = true
 	}
-	pgfts.ToTSVectorBytesInto(targetTSV, sc.genCfg, genSrcBytes)
-	sc.tsvFmtBuf = pgfts.FormatTSVectorAppend(sc.tsvFmtBuf[:0], targetTSV)
-	sc.docArena = append(sc.docArena, ',')
-	sc.docArena = append(sc.docArena, '"')
+	sc.docArena = append(sc.docArena, ',', '"')
 	sc.docArena = append(sc.docArena, sc.genColName...)
 	sc.docArena = append(sc.docArena, '"', ':')
-	var aok bool
-	sc.docArena, aok = appendPlainOrEscapedJSONString(sc.docArena, sc.tsvFmtBuf, plainInsertText(sc.tsvFmtBuf))
-	return aok
+	return appendFormattedTSV(sc, targetTSV, sc.genCfg, genSrcBytes)
 }
 
 func encodeSimpleMultiPrimaryKey(sc *simpleMultiInsertScratch, pkParts *[simpleMultiInsertMaxPKCols]simpleMultiPKPart, maxKeyBytes int) (int, int, bool) {
@@ -585,23 +563,18 @@ func encodeSimpleMultiPrimaryKey(sc *simpleMultiInsertScratch, pkParts *[simpleM
 	return keyStart, keyLen, true
 }
 
+func ensureSliceLen[T any](dst []T, n int) []T {
+	if cap(dst) < n {
+		return make([]T, n)
+	}
+	return dst[:n]
+}
+
 func prepareSimpleMultiSeedsAndCheckDup(sc *simpleMultiInsertScratch, rowCount int) bool {
 	// Build zero-alloc seedDocument & key slice views backed by arenas.
-	if cap(sc.seeds) < rowCount {
-		sc.seeds = make([]seedDocument, rowCount)
-	} else {
-		sc.seeds = sc.seeds[:rowCount]
-	}
-	if cap(sc.keyPtrs) < rowCount {
-		sc.keyPtrs = make([][]byte, rowCount)
-	} else {
-		sc.keyPtrs = sc.keyPtrs[:rowCount]
-	}
-	if cap(sc.foundBuf) < rowCount {
-		sc.foundBuf = make([]bool, rowCount)
-	} else {
-		sc.foundBuf = sc.foundBuf[:rowCount]
-	}
+	sc.seeds = ensureSliceLen(sc.seeds, rowCount)
+	sc.keyPtrs = ensureSliceLen(sc.keyPtrs, rowCount)
+	sc.foundBuf = ensureSliceLen(sc.foundBuf, rowCount)
 	for r := range rowCount {
 		sp := sc.rows[r]
 		kb := sc.keyArena[sp.keyOff : sp.keyOff+sp.keyLen]
@@ -685,21 +658,9 @@ func commitSimpleMultiInsert(ctx context.Context, d *database, sc *simpleMultiIn
 	}
 	t.conflicts.recordSeeds(sc.seeds)
 	if plan.hasPGFTS {
-		if cap(sc.entries) < rowCount {
-			sc.entries = make([]durable.TypedInsertEntry, rowCount)
-		} else {
-			sc.entries = sc.entries[:rowCount]
-		}
-		if cap(sc.pubBuf) < rowCount {
-			sc.pubBuf = make([]bool, rowCount)
-		} else {
-			sc.pubBuf = sc.pubBuf[:rowCount]
-		}
-		if cap(sc.rowIdxs) < rowCount {
-			sc.rowIdxs = make([]int, rowCount)
-		} else {
-			sc.rowIdxs = sc.rowIdxs[:rowCount]
-		}
+		sc.entries = ensureSliceLen(sc.entries, rowCount)
+		sc.pubBuf = ensureSliceLen(sc.pubBuf, rowCount)
+		sc.rowIdxs = ensureSliceLen(sc.rowIdxs, rowCount)
 		for r := range rowCount {
 			sc.entries[r] = durable.TypedInsertEntry{
 				Key: sc.keyPtrs[r],

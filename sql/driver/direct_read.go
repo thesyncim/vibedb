@@ -181,39 +181,36 @@ func (s *stmt) directRead() *directRead {
 	return d
 }
 
-func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
+func (d *directRead) validatePlanBase(s *stmt, t *table, allowDesc bool) (key string, cols []string, desc bool, ok bool) {
 	meta, sel := t.meta, s.tree.Select
-	if meta != nil && meta.Columnar {
-		d.planColumnar(s, t, prev)
-		return
-	}
 	if t.collection == nil || meta == nil || meta.Schema == nil || meta.isMaterializedView() ||
 		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 {
-		return
+		return "", nil, false, false
 	}
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || sel.With != nil || sel.Set != nil ||
 		sel.Distinct || sel.DistinctGrouped || len(sel.GroupBy) != 0 || sel.Having != nil ||
 		len(sel.Windows) != 0 || sel.Offset != nil || sel.FetchWithTies() || sel.LockMode != 0 || sel.Correlation != nil ||
 		!strings.HasPrefix(meta.PrimaryKey, "/") {
-		return
+		return "", nil, false, false
 	}
-	key := meta.PrimaryKey[1:]
+	key = meta.PrimaryKey[1:]
 	d.bounds = appendDirectBounds(d.bounds, sel.Where, key)
 	switch {
 	case len(d.bounds) == 0:
-		return
+		return "", nil, false, false
 	case d.bounds[0].op == sqlast.OpEq:
 		if len(d.bounds) != 1 || len(sel.OrderBy) != 0 || sel.Limit != nil {
-			return
+			return "", nil, false, false
 		}
 		d.value, d.bounds = d.bounds[0].value, nil
 	case len(d.bounds) == 1 && sel.Limit == nil || len(sel.OrderBy) > 1:
-		return
+		return "", nil, false, false
 	case len(sel.OrderBy) == 1:
 		term := &sel.OrderBy[0]
-		if name, ok := directColumn(term.Path); !ok || name != key || term.Desc || term.Scalar != nil || term.Output != 0 {
-			return
+		if name, tok := directColumn(term.Path); !tok || name != key || (!allowDesc && term.Desc) || term.Scalar != nil || term.Output != 0 {
+			return "", nil, false, false
 		}
+		desc = term.Desc
 	}
 	d.limit = sel.Limit
 	var names bytemap.Set
@@ -226,10 +223,10 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 		f := &meta.Schema.Fields[i]
 		name := strings.TrimPrefix(f.Path, "/")
 		if strings.ContainsAny(name, "/~") {
-			return
+			return "", nil, false, false
 		}
 		if name == key && store.SchemaType(f.Types)&^store.SchemaNull != store.SchemaInteger {
-			return
+			return "", nil, false, false
 		}
 		if useNamesSet {
 			names.AddString(name)
@@ -237,55 +234,73 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 		all = append(all, name)
 	}
 	headers := s.query.Columns()
-	var cols []string
 	for _, c := range sel.Columns {
 		if c.Window != nil || c.Scalar != nil || c.Agg != sqlast.AggNone || c.Path == nil {
-			return
+			return "", nil, false, false
 		}
 		if len(c.Path.Segments) == 0 {
 			if len(sel.Columns) != 1 || len(headers) != len(all) {
-				return
+				return "", nil, false, false
 			}
 			for i, name := range all {
 				if headers[i] != name {
-					return
+					return "", nil, false, false
 				}
 			}
 			cols = all
 			break
 		}
-		name, ok := directColumn(c.Path)
-		if !ok {
-			return
+		name, tok := directColumn(c.Path)
+		if !tok {
+			return "", nil, false, false
 		}
 		if useNamesSet {
 			if !names.HasString(name) {
-				return
+				return "", nil, false, false
 			}
 		} else if !slices.Contains(all, name) {
-			return
+			return "", nil, false, false
 		}
 		cols = append(cols, name)
 	}
 	if len(cols) == 0 || len(cols) > dirtyJSONMaxProjCols || len(cols) != len(headers) {
+		return "", nil, false, false
+	}
+	return key, cols, desc, true
+}
+
+func (d *directRead) initPointValue(columnar bool) {
+	switch {
+	case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 0:
+		d.valueKind = directValueParam0
+	case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 1:
+		d.valueKind = directValueParam1
+	default:
+		if lit, ok := extractInt64OperandRaw(d.value, [2]int64{}, 0); ok {
+			if columnar {
+				d.valueKind = directValueLiteral
+				binary.LittleEndian.PutUint64(d.literalKey[:8], uint64(lit))
+				d.literalKeyLen = 8
+			} else if k := orderedkey.AppendInt64Ascending(d.literalKey[:0], lit); len(k) <= len(d.literalKey) {
+				d.valueKind = directValueLiteral
+				d.literalKeyLen = uint8(len(k))
+			}
+		}
+	}
+}
+
+func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
+	if t.meta != nil && t.meta.Columnar {
+		d.planColumnar(s, t, prev)
+		return
+	}
+	key, cols, _, ok := d.validatePlanBase(s, t, false)
+	if !ok {
 		return
 	}
 	d.key, d.cols, d.computed = key, cols, s.computed
 	if d.bounds == nil {
-		switch {
-		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 0:
-			d.valueKind = directValueParam0
-		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 1:
-			d.valueKind = directValueParam1
-		default:
-			if lit, ok := extractInt64OperandRaw(d.value, [2]int64{}, 0); ok {
-				k := orderedkey.AppendInt64Ascending(d.literalKey[:0], lit)
-				if len(k) <= len(d.literalKey) {
-					d.valueKind = directValueLiteral
-					d.literalKeyLen = uint8(len(k))
-				}
-			}
-		}
+		d.initPointValue(false)
 		if prev != nil && cap(prev.vals) >= len(cols) {
 			d.vals = prev.vals[:len(cols)]
 		} else {
@@ -420,38 +435,21 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 			buf[start] = 'D'
 			binary.BigEndian.PutUint16(buf[start+5:start+7], uint16(width))
 			pos := start + 7
-			if fmtCode == 0 {
-				for i := range width {
-					v := &vals[i]
-					if v.Kind == durable.PointFieldInt64 && oids[i] == pgDirectOIDInt8 {
-						pos = writeDirectInt64TextAt(buf, pos, v.IntVal)
-						continue
-					}
-					out = buf[:pos]
-					for j := i; j < width; j++ {
-						if out, ok = d.appendValue(out, &vals[j], oids[j], 0); !ok {
-							return dst, 0, false
-						}
-					}
-					if len(out)-start-1 > pgDirectMaxDataRowBytes {
-						return dst, 0, false
-					}
-					return pgv3enc.FinishDataRow(out, start), 1, true
-				}
-				binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(pos-start-1))
-				return buf[:pos], 1, true
-			}
 			for i := range width {
 				v := &vals[i]
 				if v.Kind == durable.PointFieldInt64 && oids[i] == pgDirectOIDInt8 {
-					buf[pos], buf[pos+1], buf[pos+2], buf[pos+3] = 0, 0, 0, 8
-					binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v.IntVal))
-					pos += 12
+					if fmtCode == 0 {
+						pos = writeDirectInt64TextAt(buf, pos, v.IntVal)
+					} else {
+						buf[pos], buf[pos+1], buf[pos+2], buf[pos+3] = 0, 0, 0, 8
+						binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v.IntVal))
+						pos += 12
+					}
 					continue
 				}
 				out = buf[:pos]
 				for j := i; j < width; j++ {
-					if out, ok = d.appendValue(out, &vals[j], oids[j], 1); !ok {
+					if out, ok = d.appendValue(out, &vals[j], oids[j], fmtCode); !ok {
 						return dst, 0, false
 					}
 				}

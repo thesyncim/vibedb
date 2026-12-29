@@ -359,6 +359,16 @@ func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, up
 	return handled, updated, retry, err
 }
 
+func (dc *directWriteCombiner) resetBatchStats() {
+	dc.lastBatchSize.Store(0)
+	dc.peakBatch.Store(0)
+	dc.smallStreak = 0
+}
+
+func (d *database) recordDirectConflict(t *table, key []byte) bool {
+	return !t.conflicts.recordWriteNoActiveAtomic() && d.enqueuePendingConflict(t, key, nil, 0)
+}
+
 func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *directWriteReq) {
 	dc.mu.Lock()
 	head := dc.head
@@ -368,9 +378,7 @@ func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *dir
 	dc.queueLen.Store(0)
 	dc.running = false
 	dc.leaderState.Store(0)
-	dc.lastBatchSize.Store(0)
-	dc.peakBatch.Store(0)
-	dc.smallStreak = 0
+	dc.resetBatchStats()
 	dc.mu.Unlock()
 	d.mu.RUnlock()
 
@@ -564,9 +572,7 @@ func (dc *directWriteCombiner) finishWave(n int, fullSync bool) *directWriteReq 
 			dc.peakBatch.Store(qn + 1)
 		}
 	} else {
-		dc.lastBatchSize.Store(0)
-		dc.peakBatch.Store(0)
-		dc.smallStreak = 0
+		dc.resetBatchStats()
 	}
 	if dc.queued > 0 {
 		nextLeader = dc.popLeaderLocked()
@@ -598,9 +604,7 @@ func (dc *directWriteCombiner) updateBatchStats(n int) {
 			}
 		}
 	} else {
-		dc.lastBatchSize.Store(0)
-		dc.peakBatch.Store(0)
-		dc.smallStreak = 0
+		dc.resetBatchStats()
 	}
 }
 
@@ -625,7 +629,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 		r.updated = updated
 		r.err = derr
 		return h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(t.collection, before, derr))) &&
-			!t.conflicts.recordWriteNoActiveAtomic() && d.enqueuePendingConflict(t, r.key, nil, 0)
+			d.recordDirectConflict(t, r.key)
 	}
 	col := t.collection
 	found, err := col.LatestContainsKey(r.key)
@@ -641,9 +645,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 			_, err = col.Put(r.key, r.doc)
 		}
 		if collectionMutationPublished(col, before, err) {
-			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = d.enqueuePendingConflict(t, r.key, nil, 0)
-			}
+			drainNow = d.recordDirectConflict(t, r.key)
 			if r.hasGen {
 				d.pgftsOnPutNewTSVLocked(r.tableName, t, r.key, r.genColPath, r.tsv, r.doc)
 			} else {
@@ -681,7 +683,7 @@ func (d *database) applyDirectUpdateRunLocked(t *table, local *[directWriteMaxBa
 			r.err = batchErr
 		}
 		if ops[i].Handled && ((ops[i].Updated && r.err == nil) || (r.err != nil && collectionMutationPublished(t.collection, before, r.err))) &&
-			!t.conflicts.recordWriteNoActiveAtomic() && d.enqueuePendingConflict(t, r.key, nil, 0) {
+			d.recordDirectConflict(t, r.key) {
 			drainNow = true
 		}
 	}
@@ -750,16 +752,13 @@ func (d *database) applyDirectInsertRunLocked(t *table, local *[directWriteMaxBa
 			r.err = err
 		}
 		if !pub[i] {
-			if errs[i] != nil && col.PersistenceError() != nil &&
-				!t.conflicts.recordWriteNoActiveAtomic() &&
-				d.enqueuePendingConflict(t, r.key, nil, 0) {
+			if errs[i] != nil && col.PersistenceError() != nil && d.recordDirectConflict(t, r.key) {
 				drainNow = true
 			}
 			continue
 		}
 		anyPub = true
-		if !t.conflicts.recordWriteNoActiveAtomic() &&
-			d.enqueuePendingConflict(t, r.key, nil, 0) {
+		if d.recordDirectConflict(t, r.key) {
 			drainNow = true
 		}
 	}
