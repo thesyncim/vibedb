@@ -14,7 +14,7 @@ import (
 func openPreparedApplyWith(
 	binding clusterdriver.ReplicatedShardStoreBinding,
 	bootstrap *pb.Snapshot,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	options clusterdriver.ReplicatedApplyOptions,
 ) (*clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
@@ -37,9 +37,9 @@ func openBoundSQLPair(
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	options clusterdriver.ReplicatedApplyOptions,
-	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
+	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error),
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if expectedSQL.Binding != binding {
 		return nil, nil, ErrBindingMismatch
 	}
@@ -73,7 +73,7 @@ func openBoundSQLPair(
 // Node, or grant serving authority.
 func OpenPreparedApply(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	options clusterdriver.ReplicatedApplyOptions,
@@ -90,7 +90,7 @@ func OpenPreparedApply(
 // incarnation.
 func OpenPreparedNodeApply(
 	group *raftstore.GroupView,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	options clusterdriver.ReplicatedApplyOptions,
@@ -142,7 +142,7 @@ func OpenBoundSQLWithApply(
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	return openBoundSQLWithApply(path, wal, authority, expectedSQL, expectedApply, clusterdriver.OpenReplicatedShardStoreWithApply, opening...)
 }
 
@@ -155,7 +155,7 @@ func OpenBoundNodeSQLWithApply(
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	return openBoundNodeSQLWithApply(
 		path, group, authority, expectedSQL, expectedApply,
 		clusterdriver.OpenReplicatedShardStoreWithApply, opening...,
@@ -168,9 +168,9 @@ func openBoundNodeSQLWithApply(
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
-	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
+	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error),
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	binding, bootstrap, err := nodeApplyPrerequisites(group, authority)
 	if err != nil {
 		return nil, nil, err
@@ -197,9 +197,9 @@ func openBoundSQLWithApply(
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
-	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
+	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error),
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	binding, bootstrap, err := applyPrerequisites(wal, authority)
 	if err != nil {
 		return nil, nil, err
@@ -217,7 +217,7 @@ func OpenBoundSQLWithApplyForSettlement(
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	options clusterdriver.ReplicatedApplyOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
 	binding, bootstrap, err := applyPrerequisites(wal, authority)
 	if err != nil {
 		return nil, nil, clusterdriver.ReplicatedApplyIdentity{}, err

@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -42,7 +41,7 @@ type RequestLedgerVoter struct {
 
 type ledgerPrivateVoter struct {
 	wal     *raftstore.Store
-	db      *driver.Database
+	db      *clusterdriver.Database
 	apply   *clusterdriver.ReplicatedApply
 	machine *replicatedstate.Machine
 	runtime *raftmember.Runtime

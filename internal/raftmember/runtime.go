@@ -13,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/pkg/hlc"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/nodemem"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -258,7 +257,7 @@ type Runtime struct {
 	proposalMemoryReserved int64
 	wal                    *raftstore.Store
 	stable                 runtimeStableStore
-	database               *sqldriver.Database
+	database               *clusterdriver.Database
 	apply                  *clusterdriver.ReplicatedApply
 	node                   *raftmodel.Node
 	identity               RuntimeIdentity
@@ -452,7 +451,7 @@ func (runtime *Runtime) ObserveSchemaTransition(command []byte) (uint64, bool, e
 // apply identities are checked before Node publication; failure leaves Runtime
 // quiesced and serving-fenced for a retry or process recovery.
 func (runtime *Runtime) InstallSQLGeneration(
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	apply *clusterdriver.ReplicatedApply,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,

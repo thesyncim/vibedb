@@ -5,7 +5,6 @@ import (
 
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // OpenBoundSQLWithApplyForSchemaSourceTransition opens only an authenticated
@@ -19,7 +18,7 @@ func OpenBoundSQLWithApplyForSchemaSourceTransition(
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	command []byte,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if wal == nil {
 		return nil, nil, ErrWALUnavailable
 	}
@@ -30,7 +29,7 @@ func OpenBoundSQLWithApplyForSchemaSourceTransition(
 		return nil, nil, err
 	}
 	return openBoundSQLWithApply(path, wal, authority, expectedSQL, expectedApply,
-		func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, options ...clusterdriver.ReplicatedOpenOptions) (*sqldriver.Database, error) {
+		func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, options ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error) {
 			return clusterdriver.OpenReplicatedShardStoreWithSchemaSourceTransition(path, base, apply, command, options...)
 		}, opening...)
 }
@@ -46,10 +45,10 @@ func OpenBoundNodeSQLWithApplyForSchemaSourceTransition(
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	command []byte,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	return openBoundNodeSQLWithApply(
 		path, group, authority, expectedSQL, expectedApply,
-		func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, options ...clusterdriver.ReplicatedOpenOptions) (*sqldriver.Database, error) {
+		func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, options ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error) {
 			return clusterdriver.OpenReplicatedShardStoreWithSchemaSourceTransition(path, base, apply, command, options...)
 		}, opening...,
 	)

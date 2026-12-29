@@ -26,7 +26,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/resourceguard"
 )
@@ -130,7 +129,7 @@ type nodeShardMeta struct {
 	descriptor    raftstore.GroupDescriptor
 	identity      raftmember.RuntimeIdentity
 	commandFence  raftservice.CommandFence
-	db            *sqldriver.Database
+	db            *clusterdriver.Database
 	apply         *clusterdriver.ReplicatedApply
 }
 

@@ -101,18 +101,7 @@ func validateGlobalIndexRelationLocked(
 			ErrGlobalIndexRelation, relation,
 		)
 	}
-	var replicatedRelation ReplicatedShardRelationIdentity
-	replicated := false
-	if identity := sqldriver.DriverCachedReplicatedStore(core); identity != nil && identity.RelationCount >= 2 && relation != "" {
-		for ordinal := 1; ordinal < int(identity.RelationCount); ordinal++ {
-			candidate := identity.Relations[ordinal]
-			if candidate.Table == relation {
-				replicatedRelation = relationIdentityFromDriver(candidate)
-				replicated = true
-				break
-			}
-		}
-	}
+	replicatedRelation, replicated := cachedReplicatedStore(core).globalIndexRelation(relation)
 	checkLimits := requireReplicated || table.Durable() != nil
 	maxKeyBytes := 0
 	if checkLimits {

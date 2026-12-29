@@ -3,6 +3,7 @@ package shardservice
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -32,7 +33,7 @@ func (c *shardConn) executeGlobalIndexLookup(req *ShardRequest) *ShardResponse {
 	defer cancel()
 	maxRows, maxBytes := c.server.resultLimits(req)
 	rows := make([][]Cell, 0, initialRecordCapacity(maxRows))
-	err := c.sess.LookupGlobalIndexKeys(
+	err := clusterdriver.LookupGlobalIndexKeys(c.sess,
 		ctx, byteview.String(lookup.Relation), lookup.IndexID,
 		lookup.Incarnation, lookup.KeyTuples, lookup.LocatorCount,
 		lookup.Unique, maxRows, maxBytes,

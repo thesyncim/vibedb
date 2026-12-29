@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -54,8 +55,8 @@ func (r *replicatedOpenRelation) relationTable(slot uint16, placement replapply.
 	return toReplOpenRelation(*r).RelationTable(slot, placement)
 }
 
-func (d *database) replicatedRelationPath(storage string) string {
-	return filepath.Join(d.dataDir, storage+".vjc")
+func replicatedRelationPath(dataDir, storage string) string {
+	return filepath.Join(dataDir, storage+".vjc")
 }
 
 func readReplicatedRelationDirectory(dataDir string) ([]replicatedAddedRelation, error) {
@@ -73,8 +74,8 @@ func (a *ReplicatedApply) CreateRelation(
 	return replapply.CreateRelation(a.replRelationDirHost(), applied, relation)
 }
 
-func (d *database) replicatedBundleIdentityLocked(base ReplicatedShardStoreIdentity) ReplicatedShardStoreIdentity {
-	relations := d.getReplicatedRelations()
+func replicatedBundleIdentityLocked(core sqldriver.DriverStoreOps, base ReplicatedShardStoreIdentity) ReplicatedShardStoreIdentity {
+	relations, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation)
 	if len(relations) == 0 {
 		return base
 	}
@@ -89,7 +90,7 @@ func (d *database) replicatedBundleIdentityLocked(base ReplicatedShardStoreIdent
 }
 
 func (a *ReplicatedApply) baseRelations() []ReplicatedShardRelationIdentity {
-	if store := a.database.catalog.getReplicatedShardStore(); store != nil {
+	if store := catalogGetReplicatedShardStore(a.database.Catalog()); store != nil {
 		return store.Relations
 	}
 	return nil

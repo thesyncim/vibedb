@@ -20,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -357,7 +356,7 @@ func (c *Cluster) prepareShardOnNode(
 	}, nil
 }
 
-func execSchemaStatements(ctx context.Context, db *sqldriver.Database, stmts ...string) error {
+func execSchemaStatements(ctx context.Context, db *clusterdriver.Database, stmts ...string) error {
 	sess, err := db.NewSession(ctx)
 	if err != nil {
 		return err

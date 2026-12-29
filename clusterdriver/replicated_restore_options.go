@@ -2,6 +2,7 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -29,8 +30,17 @@ func (h replSplitCaptureHost) CaptureTable() *durable.Table {
 }
 
 func (h replSplitCaptureHost) ValidateSplitRelations(partitioner *repldriver.Partitioner, proofErr error) error {
-	// TODO(seam): replicatedBundleIdentityLocked currently has receiver *database in replicated_relation_directory.go; expose on DriverStoreOps or switch receiver to DriverStoreOps
-	return validateReplicatedSplitRelations(h.apply.database.Core().replicatedBundleIdentityLocked(h.base), partitioner, proofErr)
+	base := h.base
+	if relations, _ := h.apply.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation); len(relations) > 0 {
+		base = base.Clone()
+		for i := range relations {
+			relation := relations[i].entry.identity()
+			relation.Relation = uint16(len(base.Relations) + 1)
+			base.Relations = append(base.Relations, relation)
+		}
+		base.RelationCount = uint16(len(base.Relations))
+	}
+	return validateReplicatedSplitRelations(base, partitioner, proofErr)
 }
 
 func (h replSplitCaptureHost) EnsureCaptureTable() (*durable.Table, error) {

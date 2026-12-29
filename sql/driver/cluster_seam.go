@@ -720,6 +720,9 @@ func (c *catalogFile) setReplicatedChildApply(v *replicatedApplyMeta) {
 	encodeClusterExt(c, &c.replicatedChildApplyRaw, v, nil, func(m replicatedApplyMeta) replicatedApplyMetaVibe { return replicatedApplyMetaVibe{meta: m} })
 }
 
+// CatalogHost exposes the CatalogHost view of c.
+func (c *catalogFile) CatalogHost() CatalogHost { return c.catalogHost() }
+
 // Exported catalogFile extension accessors for clusterdriver staging and validation paths.
 func (c *catalogFile) GetShardStore() *ShardStoreIdentity { return c.getShardStore() }
 func (c *catalogFile) GetShardStoreErr() (*ShardStoreIdentity, error) {

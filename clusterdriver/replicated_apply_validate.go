@@ -92,8 +92,7 @@ func (v *replicatedSQLMutationValidator) ValidateTableSchema(schema *store.Schem
 	if v.schema == nil || schema == nil {
 		return false
 	}
-	// TODO(seam): SchemaMetaFrom returns unexported *schemaMeta; expose SchemaReplicatedDigest(*store.Schema) [32]byte.
-	return sqldriver.SchemaMetaFrom(v.schema).replicatedDigest() == sqldriver.SchemaMetaFrom(schema).replicatedDigest()
+	return sqldriver.SchemaReplicatedDigest(v.schema) == sqldriver.SchemaReplicatedDigest(schema)
 }
 
 func newReplicatedSQLMutationValidator(
@@ -174,48 +173,26 @@ func (v *replicatedSQLMutationValidator) ValidatePutDetailed(key, value []byte, 
 }
 
 func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value []byte, times *hlc.StatementTimes, refusal *replapply.MutationRefusal) replapply.MutationValidation {
-	// TODO(seam): CompiledConstraintsFor returns unexported *compiledTableConstraints; expose ValidateRowChecksDetailed or check/trigger runners.
-	cc := v.metaOps.CompiledConstraintsFor()
-	if cc == nil || len(cc.checks) == 0 {
-		return replapply.MutationValidationAccept
+	fire := !(v.metaOps.HasTriggers() && v.metaOps.HasTriggerActions())
+	failedSQL, compileErr, runErr, violated := v.metaOps.ValidateRowChecksDetailed(value, fire, replayEnv(times))
+	if compileErr {
+		if refusal != nil {
+			refusal.SQLState = replapply.SQLStateInternalError()
+		}
+		return replapply.MutationValidationInvalid
 	}
-	first := 0
-	if v.metaOps.HasTriggers() && v.metaOps.HasTriggerActions() {
-		first = len(cc.triggers)
+	if runErr != nil {
+		if refusal != nil {
+			refusal.SQLState = replapply.SQLStateDataException()
+		}
+		return replapply.MutationValidationInvalid
 	}
-	env := replayEnv(times)
-	for i := first; i < len(cc.checks); i++ {
-		check := &cc.checks[i]
-		if check.runner.compileErr != nil {
-			if refusal != nil {
-				refusal.SQLState = replapply.SQLStateInternalError()
-			}
-			return replapply.MutationValidationInvalid
+	if violated {
+		if refusal != nil {
+			refusal.SQLState = replapply.SQLStateCheckViolation()
+			refusal.SetDetailString(failedSQL)
 		}
-		r, err := check.runner.acquire()
-		if err != nil {
-			if refusal != nil {
-				refusal.SQLState = replapply.SQLStateInternalError()
-			}
-			return replapply.MutationValidationInvalid
-		}
-		r.rawSrc.Bind(value)
-		env.bind(&r.exec.Options)
-		violated, runErr := r.stmt.SelectsRow(&r.exec, &r.rawSrc)
-		check.runner.release(r)
-		if runErr != nil {
-			if refusal != nil {
-				refusal.SQLState = replapply.SQLStateDataException()
-			}
-			return replapply.MutationValidationInvalid
-		}
-		if violated {
-			if refusal != nil {
-				refusal.SQLState = replapply.SQLStateCheckViolation()
-				refusal.SetDetailString(check.sql)
-			}
-			return replapply.MutationValidationType
-		}
+		return replapply.MutationValidationType
 	}
 	return replapply.MutationValidationAccept
 }

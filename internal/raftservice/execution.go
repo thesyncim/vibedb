@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 var ErrExecutionGroup = errors.New("raftservice: group is not assigned to an execution lane owner")
@@ -644,7 +643,7 @@ func (owners *ExecutionOwners) QuiesceCommittedSchemaGeneration(ctx context.Cont
 func (owners *ExecutionOwners) FenceCommittedSchemaGeneration(ctx context.Context, group raftmember.GroupKey, command []byte) error {
 	return routeErr(owners, group, func(o *Owner) error { return o.FenceCommittedSchemaGeneration(ctx, group, command) })
 }
-func (owners *ExecutionOwners) InstallSchemaGeneration(ctx context.Context, group raftmember.GroupKey, database *sqldriver.Database, apply *clusterdriver.ReplicatedApply, expectedSQL clusterdriver.ReplicatedShardStoreIdentity, expectedApply clusterdriver.ReplicatedApplyIdentity) error {
+func (owners *ExecutionOwners) InstallSchemaGeneration(ctx context.Context, group raftmember.GroupKey, database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply, expectedSQL clusterdriver.ReplicatedShardStoreIdentity, expectedApply clusterdriver.ReplicatedApplyIdentity) error {
 	return routeErr(owners, group, func(o *Owner) error {
 		return o.InstallSchemaGeneration(ctx, group, database, apply, expectedSQL, expectedApply)
 	})

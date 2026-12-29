@@ -93,7 +93,7 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 		indexes[i] = meta
 	}
 	description := &tableMeta{Schema: sqldriver.SchemaMetaFrom(schema.Schema), Triggers: schema.Triggers, Columnar: schema.Columnar}
-	if err := description.validateReplicatedTriggers(); err != nil {
+	if err := description.ValidateReplicatedTriggers(); err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}
 	identity := ReplicatedShardStoreIdentity{
@@ -102,7 +102,7 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 		Relations: []ReplicatedShardRelationIdentity{{
 			Relation: 1, Kind: ReplicatedShardRelationJSON, Table: schema.Table, Limits: limits,
 			LocalIndexDigest: replicatedLocalIndexDigest(indexes),
-			SchemaDigest:     description.replicatedDigest(),
+			SchemaDigest:     description.ReplicatedDigest(),
 			Columnar:         schema.Columnar,
 		}},
 	}

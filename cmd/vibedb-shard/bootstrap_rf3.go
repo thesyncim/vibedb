@@ -23,7 +23,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -252,7 +251,7 @@ func sourceMemberForBootstrap(bootstrap bootstrapRF3Manifest, member rf3Manifest
 type coldRF3Installer struct {
 	repository      *snapshottransfer.Repository
 	cursor          *replicatedstate.SnapshotCursorStore
-	database        *sqldriver.Database
+	database        *clusterdriver.Database
 	base            clusterdriver.ReplicatedShardStoreIdentity
 	apply           clusterdriver.ReplicatedApplyIdentity
 	staticBootstrap *pb.Snapshot

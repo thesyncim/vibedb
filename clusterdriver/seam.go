@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -30,6 +31,9 @@ func (clusterSeam) HasReplicatedBinding(c sqldriver.CatalogHost) bool {
 }
 func (clusterSeam) HasActiveApply(sqldriver.DriverHost) bool      { return false }
 func (clusterSeam) HasActiveChildStage(sqldriver.DriverHost) bool { return false }
+func (clusterSeam) SchemaDigest(m *sqldriver.SchemaMeta) [32]byte {
+	return replstore.SchemaDigest(toRSSchemaView(m))
+}
 
 type routingAdapter struct {
 	inner    *repldriver.ClusterRouting

@@ -11,7 +11,6 @@ import (
 
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 var (
@@ -150,7 +149,7 @@ func bindingFromIdentity(
 func bindPrepared(
 	binding clusterdriver.ReplicatedShardStoreBinding,
 	err error,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	userTable string,
 ) (clusterdriver.ReplicatedShardStoreIdentity, error) {
 	if err != nil {
@@ -164,7 +163,7 @@ func bindPrepared(
 
 func BindPreparedSQL(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	userTable string,
 ) (clusterdriver.ReplicatedShardStoreIdentity, error) {
@@ -176,7 +175,7 @@ func BindPreparedSQL(
 // authenticated group in a node-wide log.
 func BindPreparedNodeSQL(
 	group *raftstore.GroupView,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	userTable string,
 ) (clusterdriver.ReplicatedShardStoreIdentity, error) {
@@ -203,7 +202,7 @@ func OpenBoundSQLForSettlement(
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedLogID [16]byte,
 	userTable string,
-) (*sqldriver.Database, clusterdriver.ReplicatedShardStoreIdentity, error) {
+) (*clusterdriver.Database, clusterdriver.ReplicatedShardStoreIdentity, error) {
 	binding, err := BindingFromWAL(wal, authority)
 	if err != nil {
 		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
@@ -234,7 +233,7 @@ func OpenBoundSQL(
 	wal *raftstore.Store,
 	authority clusterdriver.ReplicatedAuthorityProfile,
 	expected clusterdriver.ReplicatedShardStoreIdentity,
-) (*sqldriver.Database, error) {
+) (*clusterdriver.Database, error) {
 	binding, err := BindingFromWAL(wal, authority)
 	if err != nil {
 		return nil, err

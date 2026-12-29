@@ -99,9 +99,11 @@ func openReplicatedShardStoreWithApplyMode(
 	if err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	// TODO(seam): CatalogHost does not expose decoded getReplicatedApply() helper (use ExtensionRaw("replicated_apply") or export helper).
-	identity := core.catalog.getReplicatedApply().identity()
-	return wrapOpenedDatabase(core), identity, nil
+	applyMeta := catalogGetReplicatedApply(core.Catalog())
+	if applyMeta == nil {
+		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyUninitialized
+	}
+	return wrapOpenedDatabase(core), applyMeta.identity(), nil
 }
 
 func OpenReplicatedShardStoreWithApplyForSettlement(
@@ -209,11 +211,11 @@ func (d *Database) openReplicatedApplyMachine(
 	if core.ReplicatedSeedPending() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedChildStageBusy
 	}
-	if core.getReplicatedApplyClaim() != nil {
+	if core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyBusy
 	}
-	if core.catalog.getReplicatedShardStore() == nil ||
-		!core.catalog.getReplicatedShardStore().Equal(expected) {
+	storedRS := catalogGetReplicatedShardStore(core.Catalog())
+	if storedRS == nil || !storedRS.Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if err := core.SettleCatalogLocked(); err != nil {
@@ -237,10 +239,10 @@ func (d *Database) openReplicatedApplyMachine(
 	if !tOK || t == nil || t.Durable() == nil {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: replicated user table is unavailable", ErrReplicatedApplyMismatch)
 	}
-	if bootstrapRows != 0 && (core.catalog.getReplicatedApply() != nil || expected.RelationCount != 1) {
+	if bootstrapRows != 0 && (catalogGetReplicatedApply(core.Catalog()) != nil || expected.RelationCount != 1) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	if core.catalog.getReplicatedApply() == nil {
+	if catalogGetReplicatedApply(core.Catalog()) == nil {
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
 			relation := expected.Relations[ordinal]
 			table, ok := core.LookupTableHost(relation.Table)
@@ -282,10 +284,10 @@ func (d *Database) openReplicatedApplyMachine(
 	}
 	initialBinding := replicatedStateBindingAt(expected, options.Placement.Range)
 	machineOptions := claim.servingMachineOptions(expected)
-	machineOptions.SchemaTransition = core.getSchemaTransition()
-	machineOptions.SchemaMembershipWitness = core.getSchemaMembership()
-	machineOptions.SchemaAuthorizationDigest = core.getSchemaAuthorization()
-	machineOptions.SchemaCatalogCASDigest = core.getSchemaCatalogCAS()
+	machineOptions.SchemaTransition = core.GetSchemaTransition()
+	machineOptions.SchemaMembershipWitness = core.GetSchemaMembership()
+	machineOptions.SchemaAuthorizationDigest = core.GetSchemaAuthorization()
+	machineOptions.SchemaCatalogCASDigest = core.GetSchemaCatalogCAS()
 	if raw := core.SchemaSourceRecovery(); raw != nil {
 		machineOptions.SchemaSourceRecovery = raw.(*replapply.SchemaSourceRecoveryProof)
 	}
@@ -308,8 +310,8 @@ func (d *Database) openReplicatedApplyMachine(
 	if err := claim.restoreSchemaCaptureLocked(); err != nil {
 		return nil, identity, fmt.Errorf("vibedb: recover schema capture: %w", err)
 	}
-	core.setReplicatedApplyClaim(claim)
-	connector.refs++
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, claim)
+	connector.AddRef()
 	return claim, identity, nil
 }
 
@@ -367,7 +369,7 @@ func replicatedApplyRelations(
 			return nil, ErrReplicatedApplyMismatch
 		}
 	}
-	relations := database.getReplicatedRelations()
+	relations, _ := database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation)
 	for i := range relations {
 		slot := len(base.Relations) + i + 1
 		if slot > replapply.MaxRelationsPerBundle {
@@ -385,6 +387,7 @@ func replicatedApplyCheckpointMembers(
 	if database == nil {
 		return nil, ErrReplicatedApplyMismatch
 	}
+	openRels, _ := database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation)
 	return replapply.ApplyCheckpointMembers(
 		toReplStoreIdentity(base),
 		database.ReplicatedApplyTable(),
@@ -392,7 +395,7 @@ func replicatedApplyCheckpointMembers(
 		func(name string) *durable.Table {
 			return database.TableDurable(name)
 		},
-		toReplOpenRelations(database.getReplicatedRelations()),
+		toReplOpenRelations(openRels),
 		ErrReplicatedApplyMismatch,
 	)
 }

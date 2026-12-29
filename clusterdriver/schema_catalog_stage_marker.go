@@ -48,8 +48,7 @@ func readReplicatedSchemaStageMarker(dataDir string) (replicatedSchemaStageMarke
 }
 
 func addReplicatedSchemaStageProtection(dataDir string, protected *driver.ProtectedStoragePaths) error {
-	// TODO(seam): export ProtectedStoragePaths.Set(path, name string) in sql/driver/cluster_seam_store.go
-	return schemacat.AddStageProtection(dataDir, driver.SyncDirectory, ErrReplicatedSchemaCatalogImage, protected.set)
+	return schemacat.AddStageProtection(dataDir, driver.SyncDirectory, ErrReplicatedSchemaCatalogImage, protected.Set)
 }
 
 func writeReplicatedSchemaStageMarker(dataDir string, marker replicatedSchemaStageMarker) error {

@@ -7,7 +7,6 @@ import (
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ErrApplyCapacity reports that an immutable-base WAL and its bounded apply
@@ -37,7 +36,7 @@ func validateLiveCapacity(
 	isNode bool,
 ) error {
 	if apply == nil {
-		return sqldriver.ErrReplicatedApplyClosed
+		return clusterdriver.ErrReplicatedApplyClosed
 	}
 	applyProfile, err := apply.CapacityQualificationProfile()
 	if err != nil {

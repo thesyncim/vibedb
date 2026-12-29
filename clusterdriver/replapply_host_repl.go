@@ -1,13 +1,235 @@
 package clusterdriver
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"os"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
+
+const (
+	replCatalogKeyShardStore           = "shard_store"
+	replCatalogKeyShardStoreFence      = "shard_store_fence"
+	replCatalogKeyReplicatedShardStore = "replicated_shard_store"
+	replCatalogKeyReplicatedApply      = "replicated_apply"
+	replCatalogKeyReplicatedChildApply = "replicated_child_apply"
+)
+
+func catalogGetReplicatedShardStore(c sqldriver.CatalogHost) *ReplicatedShardStoreIdentity {
+	v, _ := catalogGetReplicatedShardStoreErr(c)
+	return v
+}
+
+func catalogGetReplicatedShardStoreErr(c sqldriver.CatalogHost) (*ReplicatedShardStoreIdentity, error) {
+	if c == nil {
+		return nil, nil
+	}
+	raw := c.ExtensionRaw(replCatalogKeyReplicatedShardStore)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded replicatedStoreIdentityVibe
+	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	v := decoded.identity
+	return &v, nil
+}
+
+func catalogSetReplicatedShardStore(c sqldriver.CatalogHost, s *ReplicatedShardStoreIdentity) {
+	if c == nil {
+		return
+	}
+	if s == nil {
+		c.SetExtensionRaw(replCatalogKeyReplicatedShardStore, nil)
+		return
+	}
+	encoded := replicatedStoreIdentityVibe{identity: *s}
+	raw, err := vibejson.Marshal(&encoded)
+	if err != nil {
+		c.SetExtensionRaw(replCatalogKeyReplicatedShardStore, json.RawMessage(`{invalid}`))
+		return
+	}
+	c.SetExtensionRaw(replCatalogKeyReplicatedShardStore, raw)
+}
+
+type cachedReplicatedStoreEntry struct {
+	mu       sync.RWMutex
+	raw      []byte
+	identity *ReplicatedShardStoreIdentity
+}
+
+const clusterSlotCachedReplicatedStore = "clusterdriver.cached_replicated_store"
+
+func cachedReplicatedStore(db sqldriver.DriverHost) *ReplicatedShardStoreIdentity {
+	if db == nil {
+		return nil
+	}
+	cat := db.Catalog()
+	if cat == nil || !cat.HasReplicatedShardStore() {
+		return nil
+	}
+	raw := cat.ExtensionRaw(replCatalogKeyReplicatedShardStore)
+	entry, _ := db.GetClusterSlot(clusterSlotCachedReplicatedStore).(*cachedReplicatedStoreEntry)
+	if entry != nil {
+		entry.mu.RLock()
+		match := entry.identity != nil && bytes.Equal(entry.raw, raw)
+		id := entry.identity
+		entry.mu.RUnlock()
+		if match {
+			return id
+		}
+	}
+	id := catalogGetReplicatedShardStore(cat)
+	if id == nil {
+		return nil
+	}
+	if entry == nil {
+		entry = &cachedReplicatedStoreEntry{}
+		db.SetClusterSlot(clusterSlotCachedReplicatedStore, entry)
+	}
+	entry.mu.Lock()
+	entry.identity = id
+	entry.raw = bytes.Clone(raw)
+	entry.mu.Unlock()
+	return id
+}
+
+func catalogGetReplicatedApply(c sqldriver.CatalogHost) *replicatedApplyMeta {
+	v, _ := catalogGetReplicatedApplyErr(c)
+	return v
+}
+
+func catalogGetReplicatedApplyErr(c sqldriver.CatalogHost) (*replicatedApplyMeta, error) {
+	if c == nil {
+		return nil, nil
+	}
+	raw := c.ExtensionRaw(replCatalogKeyReplicatedApply)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded replicatedApplyMetaVibe
+	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	v := decoded.meta
+	return &v, nil
+}
+
+func catalogSetReplicatedApply(c sqldriver.CatalogHost, m *replicatedApplyMeta) {
+	if c == nil {
+		return
+	}
+	if m == nil {
+		c.SetExtensionRaw(replCatalogKeyReplicatedApply, nil)
+		return
+	}
+	encoded := replicatedApplyMetaVibe{meta: *m}
+	raw, err := vibejson.Marshal(&encoded)
+	if err != nil {
+		c.SetExtensionRaw(replCatalogKeyReplicatedApply, json.RawMessage(`{invalid}`))
+		return
+	}
+	c.SetExtensionRaw(replCatalogKeyReplicatedApply, raw)
+}
+
+func catalogGetReplicatedChildApply(c sqldriver.CatalogHost) *replicatedApplyMeta {
+	v, _ := catalogGetReplicatedChildApplyErr(c)
+	return v
+}
+
+func catalogGetReplicatedChildApplyErr(c sqldriver.CatalogHost) (*replicatedApplyMeta, error) {
+	if c == nil {
+		return nil, nil
+	}
+	raw := c.ExtensionRaw(replCatalogKeyReplicatedChildApply)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded replicatedApplyMetaVibe
+	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	v := decoded.meta
+	return &v, nil
+}
+
+func catalogSetReplicatedChildApply(c sqldriver.CatalogHost, m *replicatedApplyMeta) {
+	if c == nil {
+		return
+	}
+	if m == nil {
+		c.SetExtensionRaw(replCatalogKeyReplicatedChildApply, nil)
+		return
+	}
+	encoded := replicatedApplyMetaVibe{meta: *m}
+	raw, err := vibejson.Marshal(&encoded)
+	if err != nil {
+		c.SetExtensionRaw(replCatalogKeyReplicatedChildApply, json.RawMessage(`{invalid}`))
+		return
+	}
+	c.SetExtensionRaw(replCatalogKeyReplicatedChildApply, raw)
+}
+
+func catalogGetShardStore(c sqldriver.CatalogHost) *ShardStoreIdentity {
+	v, _ := catalogGetShardStoreErr(c)
+	return v
+}
+
+func catalogGetShardStoreErr(c sqldriver.CatalogHost) (*ShardStoreIdentity, error) {
+	if c == nil {
+		return nil, nil
+	}
+	raw := c.ExtensionRaw(replCatalogKeyShardStore)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded shardStoreIdentityVibe
+	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	v := ShardStoreIdentity(decoded)
+	return &v, nil
+}
+
+func catalogGetShardStoreFence(c sqldriver.CatalogHost) *ShardStoreFence {
+	if c == nil {
+		return nil
+	}
+	raw := c.ExtensionRaw(replCatalogKeyShardStoreFence)
+	if len(raw) == 0 {
+		return nil
+	}
+	var decoded shardStoreFenceVibe
+	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
+		return nil
+	}
+	v := ShardStoreFence(decoded)
+	return &v
+}
+
+func catalogSetShardStoreFence(c sqldriver.CatalogHost, f *ShardStoreFence) {
+	if c == nil {
+		return
+	}
+	if f == nil {
+		c.SetExtensionRaw(replCatalogKeyShardStoreFence, nil)
+		return
+	}
+	encoded := shardStoreFenceVibe(*f)
+	raw, err := vibejson.Marshal(&encoded)
+	if err != nil {
+		c.SetExtensionRaw(replCatalogKeyShardStoreFence, json.RawMessage(`{invalid}`))
+		return
+	}
+	c.SetExtensionRaw(replCatalogKeyShardStoreFence, raw)
+}
 
 func replApplyErrors() replapply.Errors {
 	return replapply.Errors{
@@ -331,17 +553,15 @@ func (h replApplyHost) CheckpointGroup() *durable.CheckpointGroup {
 	return h.a.database.CheckpointGroup()
 }
 func (h replApplyHost) BaseIdentity() (replapply.StoreIdentity, bool) {
-	base := h.a.database.cachedReplicatedShardStore()
-	if base == nil {
-		base = h.a.database.catalog.getReplicatedShardStore()
-	}
+	base := catalogGetReplicatedShardStore(h.a.database.Catalog())
 	if base == nil {
 		return replapply.StoreIdentity{}, false
 	}
 	return toReplStoreIdentity(*base), true
 }
 func (h replApplyHost) BundleIdentityLocked(base replapply.StoreIdentity) replapply.StoreIdentity {
-	return replapply.BundleIdentity(base, toReplOpenRelations(h.a.database.getReplicatedRelations()))
+	rels, _ := h.a.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation)
+	return replapply.BundleIdentity(base, toReplOpenRelations(rels))
 }
 func (h replApplyHost) ApplyTable() *durable.Table {
 	return h.a.database.ReplicatedApplyTable()
@@ -428,7 +648,7 @@ func (h replStorageHost) MetaCallbacks() replapply.MetaCallbacks {
 	}
 }
 func (h replStorageHost) ExistingApply() (*replapply.ApplyMeta, bool) {
-	m := h.d.catalog.getReplicatedApply()
+	m := catalogGetReplicatedApply(h.d.Catalog())
 	if m == nil {
 		return nil, false
 	}
@@ -436,7 +656,7 @@ func (h replStorageHost) ExistingApply() (*replapply.ApplyMeta, bool) {
 	return &conv, true
 }
 func (h replStorageHost) ReservedChildApply() (*replapply.ApplyMeta, bool) {
-	m := h.d.catalog.getReplicatedChildApply()
+	m := catalogGetReplicatedChildApply(h.d.Catalog())
 	if m == nil {
 		return nil, false
 	}
@@ -457,22 +677,22 @@ func (h replStorageHost) SetCaptureStorage(table *durable.Table, file *os.File) 
 }
 func (h replStorageHost) SetApplyMeta(meta *replapply.ApplyMeta) {
 	if meta == nil {
-		h.d.catalog.setReplicatedApply(nil)
+		catalogSetReplicatedApply(h.d.Catalog(), nil)
 		return
 	}
 	conv := fromReplApplyMeta(*meta)
-	h.d.catalog.setReplicatedApply(&conv)
+	catalogSetReplicatedApply(h.d.Catalog(), &conv)
 }
 func (h replStorageHost) SetChildApplyMeta(meta *replapply.ApplyMeta) {
 	if meta == nil {
-		h.d.catalog.setReplicatedChildApply(nil)
+		catalogSetReplicatedChildApply(h.d.Catalog(), nil)
 		return
 	}
 	conv := fromReplApplyMeta(*meta)
-	h.d.catalog.setReplicatedChildApply(&conv)
+	catalogSetReplicatedChildApply(h.d.Catalog(), &conv)
 }
-func (h replStorageHost) CatalogWritePending() bool     { return h.d.catalogWritePending }
-func (h replStorageHost) SetCatalogWritePending(p bool) { h.d.catalogWritePending = p }
+func (h replStorageHost) CatalogWritePending() bool     { return h.d.CatalogWritePending() }
+func (h replStorageHost) SetCatalogWritePending(p bool) { h.d.SetCatalogWritePending(p) }
 func (h replStorageHost) PersistCatalogLocked(custom func() (bool, error)) (bool, error) {
 	if custom != nil {
 		return custom()
@@ -518,7 +738,7 @@ func (a *ReplicatedApply) replRelationDirHost() replRelationDirHost {
 func (h replRelationDirHost) Errors() replapply.Errors { return replApplyErrors() }
 func (h replRelationDirHost) DataDir() string          { return h.a.database.DataDir() }
 func (h replRelationDirHost) ApplyMeta() (*replapply.ApplyMeta, bool) {
-	m := h.a.database.catalog.getReplicatedApply()
+	m := catalogGetReplicatedApply(h.a.database.Catalog())
 	if m == nil {
 		return nil, false
 	}
@@ -532,20 +752,24 @@ func (h replRelationDirHost) BaseRelations() []replapply.RelationIdentity {
 	return toReplRelations(h.a.baseRelations())
 }
 func (h replRelationDirHost) OpenRelations() []replapply.OpenRelation {
-	return toReplOpenRelations(h.a.database.getReplicatedRelations())
+	rels, _ := h.a.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation)
+	return toReplOpenRelations(rels)
 }
 func (h replRelationDirHost) AppendOpenRelation(rel replapply.OpenRelation) {
-	h.a.database.appendReplicatedRelation(replicatedOpenRelation{
+	rels, _ := h.a.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelations).([]replicatedOpenRelation)
+	rels = append(rels, replicatedOpenRelation{
 		entry: fromReplAddedRelation(rel.Entry),
 		file:  rel.File,
 		table: rel.Table,
 	})
+	h.a.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedRelations, rels)
 }
 func (h replRelationDirHost) RelationDirectory() []replapply.AddedRelation {
-	return toReplAddedRelations(h.a.database.getReplicatedRelationDirectory())
+	dir, _ := h.a.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRelationDirectory).([]replicatedAddedRelation)
+	return toReplAddedRelations(dir)
 }
 func (h replRelationDirHost) SetRelationDirectory(entries []replapply.AddedRelation) {
-	h.a.database.setReplicatedRelationDirectory(fromReplAddedRelations(entries))
+	h.a.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedRelationDirectory, fromReplAddedRelations(entries))
 }
 func (h replRelationDirHost) DirectorySync(dir string) error {
 	return h.a.database.DirectorySync(dir)
@@ -560,7 +784,7 @@ func (h replRelationDirHost) ValidateBundleRelationName(name string) error {
 // replShardStoreHost adapts *sqldriver.Database to replapply.ShardStoreHost.
 type replShardStoreHost struct {
 	d    *sqldriver.Database
-	core sqldriver.DriverHost
+	core sqldriver.DriverStoreOps
 }
 
 func (h *replShardStoreHost) Errors() replapply.Errors { return replApplyErrors() }
@@ -577,8 +801,12 @@ func (h *replShardStoreHost) ConnectorReady() (bool, error) {
 		connector.Unlock()
 		return false, sqldriver.ErrDatabaseClosed
 	}
-	h.core = connector.Driver()
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
 	connector.Unlock()
+	if !ok {
+		return false, sqldriver.ErrDatabaseClosed
+	}
+	h.core = core
 	return true, nil
 }
 func (h *replShardStoreHost) Lock()        { h.core.Lock() }
@@ -589,27 +817,30 @@ func (h *replShardStoreHost) HasReplicatedShardStore() bool {
 	return h.core.Catalog().HasReplicatedShardStore()
 }
 func (h *replShardStoreHost) ShardStore() (*replapply.ShardStoreIdentity, bool) {
-	ss := h.core.catalog.getShardStore()
+	ss := catalogGetShardStore(h.core.Catalog())
 	if ss == nil {
 		return nil, false
 	}
 	return ss, true
 }
 func (h *replShardStoreHost) ShardStoreFence() (replapply.ShardStoreFence, bool) {
-	f := h.core.catalog.getShardStoreFence()
+	f := catalogGetShardStoreFence(h.core.Catalog())
 	if f == nil {
 		return replapply.ShardStoreFence{}, false
 	}
 	return *f, true
 }
-func (h *replShardStoreHost) HasServingClaim() bool { return h.core.getServingClaim() != nil }
+func (h *replShardStoreHost) HasServingClaim() bool {
+	claim, _ := h.core.GetClusterSlot(sqldriver.ClusterSlotServingClaim).(*ShardStoreServingClaim)
+	return claim != nil
+}
 func (h *replShardStoreHost) SettleCatalogLocked() error {
 	return h.core.SettleCatalogLocked()
 }
-func (h *replShardStoreHost) CatalogWritePending() bool     { return h.core.catalogWritePending }
-func (h *replShardStoreHost) SetCatalogWritePending(p bool) { h.core.catalogWritePending = p }
+func (h *replShardStoreHost) CatalogWritePending() bool     { return h.core.CatalogWritePending() }
+func (h *replShardStoreHost) SetCatalogWritePending(p bool) { h.core.SetCatalogWritePending(p) }
 func (h *replShardStoreHost) SetShardStoreFence(fence *replapply.ShardStoreFence) {
-	h.core.catalog.setShardStoreFence(fence)
+	catalogSetShardStoreFence(h.core.Catalog(), fence)
 }
 func (h *replShardStoreHost) PersistCatalogLocked(custom func() (bool, error)) (bool, error) {
 	if custom != nil {
@@ -618,7 +849,7 @@ func (h *replShardStoreHost) PersistCatalogLocked(custom func() (bool, error)) (
 	return h.core.PersistCatalogLocked()
 }
 func (h *replShardStoreHost) InstallServingClaim(identity replapply.ShardStoreIdentity, fence replapply.ShardStoreFence) {
-	h.core.setServingClaim(&ShardStoreServingClaim{
+	h.core.SetClusterSlot(sqldriver.ClusterSlotServingClaim, &ShardStoreServingClaim{
 		database: h.core,
 		identity: identity,
 		fence:    fence,

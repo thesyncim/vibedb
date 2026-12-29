@@ -74,7 +74,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	if options.Workers == 0 {
 		options.Workers = sqldriver.DriverQueryWorkers
 	}
-	base := sqldriver.DriverCachedReplicatedStore(a.database)
+	base := cachedReplicatedStore(a.database)
 	var reuseHandle *sqldriver.ReadSessionHandle
 	if reuse != nil {
 		reuseHandle = reuse.handle
@@ -110,20 +110,18 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	proof *replicatedPointSessionProof,
 	trustedPoint bool,
 ) (int, sqldriver.TableHost, ReplicatedShardRelationIdentity, error) {
-	base := sqldriver.DriverCachedReplicatedStore(a.database)
+	base := cachedReplicatedStore(a.database)
 	if base == nil {
 		return 0, nil, ReplicatedShardRelationIdentity{},
 			ErrReplicatedApplyMismatch
 	}
-	warmProof := proof.valid && replicatedStoreEqualDriver(proof.base, base) && proof.apply.Equal(a.identity)
-	var baseLocal ReplicatedShardStoreIdentity
+	warmProof := proof.valid && proof.base.Equal(*base) && proof.apply.Equal(a.identity)
 	if !warmProof {
-		baseLocal = replicatedStoreFromDriver(base)
-		if err := validateReplicatedShardStoreIdentity(baseLocal); err != nil {
+		if err := validateReplicatedShardStoreIdentity(*base); err != nil {
 			return 0, nil, ReplicatedShardRelationIdentity{},
 				fmt.Errorf("%w: invalid replicated shard store identity: %v", ErrReplicatedApplyMismatch, err)
 		}
-		if err := validateReplicatedApplyIdentity(a.identity, baseLocal); err != nil {
+		if err := validateReplicatedApplyIdentity(a.identity, *base); err != nil {
 			return 0, nil, ReplicatedShardRelationIdentity{},
 				fmt.Errorf("%w: invalid replicated apply identity: %v", ErrReplicatedApplyMismatch, err)
 		}
@@ -133,7 +131,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		return 0, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: relation %d is outside the live manifest", ErrReplicatedApplyMismatch, relation)
 	}
-	descriptor := relationIdentityFromDriver(base.Relations[int(relation)-1])
+	descriptor := base.Relations[int(relation)-1]
 	if relation != 1 || descriptor.Relation != uint16(relation) ||
 		descriptor.Kind != ReplicatedShardRelationJSON ||
 		descriptor.Table != base.UserTable {
@@ -160,7 +158,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	expectedManifest := proof.manifest
 	if !warmProof {
 		expectedManifest, err = replicatedSchemaManifestValidated(
-			baseLocal, a.identity, replicatedApplyLocalIndexes(table),
+			*base, a.identity, replicatedApplyLocalIndexes(table),
 		)
 	}
 	if err != nil || manifest != expectedManifest {
@@ -168,7 +166,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 			fmt.Errorf("%w: live relation manifest differs from the apply claim", ErrReplicatedApplyMismatch)
 	}
 	if !warmProof {
-		proof.base = baseLocal.Clone()
+		proof.base = base.Clone()
 		proof.apply = a.identity
 		proof.apply.Storage = strings.Clone(a.identity.Storage)
 		proof.apply.CaptureStorage = strings.Clone(a.identity.CaptureStorage)

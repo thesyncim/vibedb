@@ -51,14 +51,13 @@ func DescribeReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogDe
 	if err != nil {
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
-	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() and CatalogFile.Tables lookup in sql/driver/cluster_seam_schema.go
-	identity := catalog.getReplicatedShardStore().Clone()
+	identity := catalogFileReplicatedShardStore(&catalog).Clone()
 	logical, err := ReplicatedRelationManifestDigest(identity)
 	if err != nil {
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
-	return ReplicatedSchemaCatalogDescription{Store: identity, Placement: catalog.getReplicatedApply().Placement,
-		LogicalSchemaDigest: logical, Table: driver.TableInfoFromMeta(identity.UserTable, catalog.Tables.get(identity.UserTable))}, nil
+	return ReplicatedSchemaCatalogDescription{Store: identity, Placement: catalogFileReplicatedApply(&catalog).Placement,
+		LogicalSchemaDigest: logical, Table: driver.TableInfoFromMeta(identity.UserTable, catalog.Tables.Get(identity.UserTable))}, nil
 }
 
 // DescribeReplicatedSchemaCatalog reads one retained, bounded canonical catalog
@@ -99,8 +98,8 @@ func openReplicatedSchemaCatalogImage(
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
 	catalog := catalogFile(decoded)
-	catalogRS := catalog.getReplicatedShardStore()
-	catalogApply := catalog.getReplicatedApply()
+	catalogRS := catalogFileReplicatedShardStore(&catalog)
+	catalogApply := catalogFileReplicatedApply(&catalog)
 	if catalog.Version != driver.CatalogVersion || catalog.Tables == nil ||
 		catalogRS == nil || catalogApply == nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
@@ -119,9 +118,8 @@ func openReplicatedSchemaCatalogImage(
 		)
 	}
 	identity := *catalogRS
-	// TODO(seam): export CatalogFile.Tables.Get(name) in sql/driver/cluster_seam_schema.go
 	manifest, err := ReplicatedSchemaManifest(identity, catalogApply.Placement,
-		replicatedApplyLocalIndexes(driver.AsTableHost(driver.CloneTableForReplacement(nil, catalog.Tables.get(identity.UserTable)))))
+		replicatedApplyLocalIndexes(driver.AsTableHost(driver.CloneTableForReplacement(nil, catalog.Tables.Get(identity.UserTable)))))
 	if err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
@@ -161,16 +159,16 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	if core.Closed() {
 		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
 	}
-	current := core.Catalog().getReplicatedShardStore()
+	current := catalogGetReplicatedShardStore(core.Catalog())
 	if current == nil || !core.Catalog().HasReplicatedApply() ||
 		current.RelationSchemaGeneration == ^uint64(0) {
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
 	wantBinding := current.Binding
 	wantBinding.Authority.SchemaGeneration++
-	next := target.getReplicatedShardStore()
-	targetSS := target.getShardStore()
-	coreSS := core.Catalog().getShardStore()
+	next := catalogGetReplicatedShardStore(target.CatalogHost())
+	targetSS := catalogGetShardStore(target.CatalogHost())
+	coreSS := catalogGetShardStore(core.Catalog())
 	if next.Binding != wantBinding || next.LogID != current.LogID ||
 		next.RelationSchemaGeneration != current.RelationSchemaGeneration+1 ||
 		validateReplicatedUserTableName(next.UserTable) != nil ||
@@ -180,4 +178,26 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
 	return image, nil
+}
+
+func catalogFileReplicatedShardStore(c *catalogFile) *ReplicatedShardStoreIdentity {
+	if c == nil {
+		return nil
+	}
+	return catalogGetReplicatedShardStore(c.CatalogHost())
+}
+
+func catalogHostReplicatedShardStore(c driver.CatalogHost) *ReplicatedShardStoreIdentity {
+	return catalogGetReplicatedShardStore(c)
+}
+
+func catalogHostReplicatedApply(c driver.CatalogHost) *replicatedApplyMeta {
+	return catalogGetReplicatedApply(c)
+}
+
+func catalogFileReplicatedApply(c *catalogFile) *replicatedApplyMeta {
+	if c == nil {
+		return nil
+	}
+	return catalogGetReplicatedApply(c.CatalogHost())
 }

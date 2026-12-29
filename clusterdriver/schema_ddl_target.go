@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -118,18 +119,18 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	target := catalogFile(decoded)
-	identity := target.getReplicatedShardStore()
+	identity := catalogFileReplicatedShardStore(&target)
 	var sourceRelByTable bytemap.Table[schemaddl.RelationID]
 	sourceRelByTable.Reserve(len(identity.Relations))
 	for _, rel := range identity.Relations {
 		sourceRelByTable.PutString(rel.Table, schemaddl.RelationID(rel.Relation))
 	}
 	transform, noOp, err := lowerReplicatedSchemaDDLForIdentity(&target, statement, identity)
-	defer transform.close()
+	defer transform.Close()
 	if err != nil || noOp {
 		return ReplicatedSchemaDDLTarget{NoOp: noOp}, err
 	}
-	truncate := transform.truncate
+	truncate := transform.Truncate()
 	if identity.RelationSchemaGeneration == ^uint64(0) || identity.Binding.Authority.SchemaGeneration == ^uint64(0) {
 		return result, ErrReplicatedSchemaCatalogImage
 	}
@@ -139,15 +140,15 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	if err != nil {
 		return result, err
 	}
-	// TODO(seam): *database / *table staging construction; use driver.NewNameTable / TableHost when CatalogHost staging constructor is exported
-	staged := &database{dataDir: directory, catalog: target}
+	staged := driver.NewStagingDatabase(directory, &target)
+	stagedOps := driver.DatabaseCoreStoreOps(staged)
 	for ordinal := range identity.Relations {
 		relation := &identity.Relations[ordinal]
-		storage, err := staged.newStorageIdentityLocked()
+		storage, err := stagedOps.NewStorageIdentityLocked()
 		if err != nil {
 			return result, err
 		}
-		meta := target.Tables.get(relation.Table)
+		meta := target.Tables.Get(relation.Table)
 		meta.Storage, relation.Storage, meta.Materialized = storage, storage, true
 	}
 	refreshSchemaDDLTargetIdentity(&target, identity)
@@ -155,7 +156,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		if err := reserve(&target); err != nil {
 			return result, err
 		}
-		identity = target.getReplicatedShardStore()
+		identity = catalogFileReplicatedShardStore(&target)
 	}
 	created := make([]string, 0, len(identity.Relations))
 	defer func() {
@@ -182,14 +183,13 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 			return result, err
 		}
 		relation := &identity.Relations[ordinal]
-		meta := target.Tables.get(relation.Table)
-		candidate := driver.CloneTableForReplacement(nil, meta)
-		candHost := driver.AsTableHost(candidate)
-		// TODO(seam): export TableHost.SetSchema / CompileSchemaMeta in sql/driver/cluster_seam_apply.go
-		candidate.schema, err = meta.Schema.compile()
+		meta := target.Tables.Get(relation.Table)
+		compiledSchema, err := compileSchemaMeta(meta.Schema)
 		if err != nil {
 			return result, err
 		}
+		candidate := driver.NewStagingTable(meta, compiledSchema, nil, nil)
+		candHost := driver.AsTableHost(candidate)
 		if err := candHost.InitColumnarLayout(); err != nil {
 			return result, err
 		}
@@ -218,7 +218,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 					rowTransform = &transform
 				}
 				err = copyReplicatedSchemaRelation(ctx, &cut, sourceID, collection, checkMeta, rowTransform, relation.Limits.MaxDocumentBytes)
-				if err == nil && ordinal == 0 && candHost.IsColumnar() && (transform.seal || transform.expirePartitions) {
+				if err == nil && ordinal == 0 && candHost.IsColumnar() && (transform.Seal() || transform.ExpirePartitions()) {
 					_, err = collection.SealWideColumnar(nil, resolveColumnarSkipTextCols(candidate))
 				}
 			}
@@ -280,20 +280,30 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 }
 
 func refreshSchemaDDLTargetIdentity(target *catalogFile, identity *ReplicatedShardStoreIdentity) {
-	// TODO(seam): export CatalogFile.Get/SetReplicatedShardStore(), Get/SetReplicatedApply(), and Tables.Get() in sql/driver/cluster_seam_schema.go
 	if identity == nil {
-		identity = target.getReplicatedShardStore()
+		identity = catalogFileReplicatedShardStore(target)
 	}
 	identity.RelationCount = uint16(len(identity.Relations))
 	identity.UserStorage = identity.Relations[0].Storage
-	meta := target.Tables.get(identity.UserTable)
+	meta := target.Tables.Get(identity.UserTable)
 	identity.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(meta.Indexes)
 	identity.Relations[0].SchemaDigest = driver.AsTableMetaOps(meta).ReplicatedDigest()
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(*identity)
-	target.setReplicatedShardStore(identity)
-	apply := target.getReplicatedApply()
-	apply.ValidationDigest = replicatedApplyProfileDigest(*identity, apply.Placement)
-	target.setReplicatedApply(apply)
+	catalogSetReplicatedShardStore(target.CatalogHost(), identity)
+	if apply := catalogGetReplicatedApply(target.CatalogHost()); apply != nil {
+		apply.ValidationDigest = replicatedApplyProfileDigest(*identity, apply.Placement)
+		catalogSetReplicatedApply(target.CatalogHost(), apply)
+	}
+}
+
+func compileSchemaMeta(meta *schemaMeta) (*store.Schema, error) {
+	if meta == nil {
+		return nil, nil
+	}
+	return store.CompileSchema(store.SchemaDefinition{
+		Root:   store.SchemaType(meta.Root),
+		Fields: driver.SchemaMetaFields(meta),
+	})
 }
 
 // ReplicatedGlobalIndexDDLDirective carries coordinator-allocated global-index
@@ -324,22 +334,27 @@ func UniqueGlobalIndexRelationName(table, indexName string) string {
 	return schemaddl.UniqueGlobalIndexRelationName(table, indexName, validateReplicatedBundleRelationName)
 }
 
-// TODO(seam): export TableHost.ColumnarCols() (or ResolveColumnarSkipTextCols) in sql/driver/cluster_seam_apply.go
 func resolveColumnarSkipTextCols(t *table) []int {
-	if t == nil || len(t.columnarCols) == 0 {
+	if t == nil {
 		return nil
 	}
+	th := driver.AsTableHost(t)
+	cols := th.ColumnarCols()
+	if len(cols) == 0 {
+		return nil
+	}
+	meta := th.Meta()
 	var skipCols []int
-	if t.meta != nil && t.meta.Partitioning != nil {
-		for _, colName := range t.meta.Partitioning.SkipColumns {
-			if idx := driver.FindColumnarColIndex(t.columnarCols, colName); idx >= 0 && t.columnarCols[idx].Type == columnbatch.TypeBytes {
+	if meta != nil && meta.Partitioning != nil {
+		for _, colName := range meta.Partitioning.SkipColumns {
+			if idx := driver.FindColumnarColIndex(cols, colName); idx >= 0 && cols[idx].Type == columnbatch.TypeBytes {
 				skipCols = append(skipCols, idx)
 			}
 		}
 	}
 	if len(skipCols) == 0 {
-		for i := range t.columnarCols {
-			if t.columnarCols[i].Type == columnbatch.TypeBytes {
+		for i := range cols {
+			if cols[i].Type == columnbatch.TypeBytes {
 				skipCols = append(skipCols, i)
 			}
 		}
@@ -349,12 +364,12 @@ func resolveColumnarSkipTextCols(t *table) []int {
 
 func copyReplicatedSchemaRelation(ctx context.Context, cut *schemaddl.DataReadCut, id schemaddl.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
 	var shouldExpire func([]byte) (bool, error)
-	if transform != nil && transform.expirePartitions {
-		shouldExpire = transform.shouldExpireDocument
+	if transform != nil && transform.ExpirePartitions() {
+		shouldExpire = transform.ShouldExpireDocument
 	}
 	var copyDocument func([]byte, int) ([]byte, error)
 	if transform != nil {
-		copyDocument = transform.copyDocument
+		copyDocument = transform.CopyDocument
 	}
 	var validateChecks func([]byte) error
 	if checkMeta != nil && len(checkMeta.Checks) != 0 {

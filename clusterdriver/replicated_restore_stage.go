@@ -41,13 +41,15 @@ func (h replRestoreStageHost) DriverUnlock()    { h.stage.database.Unlock() }
 
 func (h replRestoreStageHost) ActiveForActivate() bool {
 	c, core := h.stage.owner, h.stage.database
-	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
+	restoreClaim, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedRestoreStageClaim).(*ReplicatedRestoreStage)
+	applyClaim, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim).(*ReplicatedApply)
 	return !c.Closed() && c.Driver() == core && c.Exclusive() && c.Refs() == 1 &&
-		!core.Closed() && core.Core().getReplicatedRestoreStageClaim() == h.stage && core.Core().getReplicatedApplyClaim() == nil
+		!core.Closed() && restoreClaim == h.stage && applyClaim == nil
 }
 
 func (h replRestoreStageHost) ActiveForClose() bool {
-	return h.stage.database.Core().getReplicatedRestoreStageClaim() == h.stage && h.stage.owner.Exclusive()
+	restoreClaim, _ := h.stage.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedRestoreStageClaim).(*ReplicatedRestoreStage)
+	return restoreClaim == h.stage && h.stage.owner.Exclusive()
 }
 
 func (h replRestoreStageHost) RelationTable(name string) *durable.Table {
@@ -94,13 +96,13 @@ func (h replRestoreStageHost) CommitActivation(claimAny any, machine *repldriver
 	claim := claimAny.(*ReplicatedApply)
 	claim.machine = machine
 	claim.activationBasePending = activationBaseDigest
-	h.stage.database.Core().setReplicatedRestoreStageClaim(nil)
-	h.stage.database.Core().setReplicatedApplyClaim(claim)
+	h.stage.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedRestoreStageClaim, nil)
+	h.stage.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, claim)
 	h.stage.database.SetReplicatedSeedPending(true)
 }
 
 func (h replRestoreStageHost) ClearClaim() {
-	h.stage.database.Core().setReplicatedRestoreStageClaim(nil)
+	h.stage.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedRestoreStageClaim, nil)
 	h.stage.owner.SetExclusive(false)
 }
 
@@ -173,11 +175,13 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	}
 	core.Lock()
 	defer core.Unlock()
-	if core.Closed() || core.Core().getReplicatedApplyClaim() != nil || core.Core().getReplicatedChildStageClaim() != nil ||
-		core.Core().getReplicatedSnapshotStageClaim() != nil || core.Core().getReplicatedRestoreStageClaim() != nil {
+	if core.Closed() || core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedRestoreStageClaim) != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageBusy
 	}
-	if core.Catalog().getReplicatedShardStore() == nil || !core.Catalog().getReplicatedShardStore().Equal(expected) {
+	if rs := catalogGetReplicatedShardStore(core.Catalog()); rs == nil || !rs.Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if expected.RelationCount > 1 {
@@ -202,7 +206,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 			return nil, ReplicatedApplyIdentity{}, errors.Join(ErrReplicatedRestoreStageProof, err)
 		}
 	}
-	if core.Catalog().getReplicatedApply() == nil {
+	if catalogGetReplicatedApply(core.Catalog()) == nil {
 		for i := range expected.Relations {
 			tbl := core.TableDurable(expected.Relations[i].Table)
 			if tbl == nil || tbl.Len() != 0 {
@@ -267,10 +271,10 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 		owner: connector, database: core, table: table, base: expected, identity: identity,
 	}
 	stage.core = repldriver.NewRestoreStage(replRestoreStageHost{stage: stage}, spec, source, cursor, projection)
-	core.Core().setReplicatedRestoreStageClaim(stage)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedRestoreStageClaim, stage)
 	core.SetReplicatedSeedPending(true)
 	connector.SetExclusive(true)
-	connector.IncrementRefs()
+	connector.AddRef()
 	return stage, identity, nil
 }
 

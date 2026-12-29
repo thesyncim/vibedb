@@ -586,13 +586,30 @@ func (f *GraphPredicateFilter) Match(doc []byte, budget int64) (bool, error) {
 	return f.p.match(doc, budget)
 }
 
+// DistributedTargetCommit exports distributedTargetCommit for clusterdriver.
+type DistributedTargetCommit = distributedTargetCommit
+
+// NewDistributedTargetCommit constructs a DistributedTargetCommit with owned document slice.
+func NewDistributedTargetCommit(
+	id [16]byte, revision uint64, rowsAffected int64, doc []byte,
+) *DistributedTargetCommit {
+	c := &distributedTargetCommit{
+		id:           id,
+		revision:     revision,
+		rowsAffected: rowsAffected,
+	}
+	n := copy(c.documentBuf[:], doc)
+	c.document = c.documentBuf[:n]
+	return c
+}
+
 // RunDistributedTargetCommit validates session/transaction readiness, pins the
 // distributed target commit record onto the active tx, commits, and updates
 // session state.
 func RunDistributedTargetCommit(
 	s *Session,
 	ctx context.Context,
-	build func() (*distributedTargetCommit, int64, error),
+	build func() (*DistributedTargetCommit, int64, error),
 	errAlreadyApplied error,
 ) (int64, error) {
 	if err := s.live(); err != nil {
@@ -617,7 +634,7 @@ func RunDistributedTargetCommit(
 	err = t.Commit()
 	s.state = SessionIdle
 	if errAlreadyApplied != nil && errors.Is(err, errAlreadyApplied) {
-		return rowsAffected, nil
+		return commit.rowsAffected, nil
 	}
 	if err != nil {
 		return 0, err

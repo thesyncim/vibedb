@@ -13,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/pkg/hlc"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/coremesh"
 )
 
@@ -357,7 +356,7 @@ func (set *ExecutionLanes) ObserveSchemaTransition(
 }
 
 func (set *ExecutionLanes) InstallSQLGeneration(
-	key raftmember.GroupKey, database *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	key raftmember.GroupKey, database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {

@@ -15,9 +15,8 @@ import (
 
 func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement) (truncate, noOp bool, err error) {
 	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(target, statement)
-	// TODO(seam): export SchemaDDLTransform field accessors and Close/PrepareExpireTransform in sql/driver/cluster_seam_schema.go
-	defer transform.close()
-	return transform.truncate, noOp, err
+	defer transform.Close()
+	return transform.Truncate(), noOp, err
 }
 
 func checkColumnNotReferenced(meta *tableMeta, tableName, colPtr, verb string) error {
@@ -39,24 +38,23 @@ func checkColumnNotReferenced(meta *tableMeta, tableName, colPtr, verb string) e
 }
 
 func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query.DMLStatement) (transform schemaDDLTransform, noOp bool, err error) {
-	// TODO(seam): export CatalogFile.Get/SetReplicatedShardStore(), HasReplicatedApply(), and Tables.Get/Set/Remove in sql/driver/cluster_seam_schema.go
-	rs := target.getReplicatedShardStore()
-	if rs == nil || !target.hasReplicatedApply() {
+	rs := catalogFileReplicatedShardStore(target)
+	if rs == nil || !target.HasReplicatedApply() {
 		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
 	transform, noOp, err = lowerReplicatedSchemaDDLForIdentity(target, statement, rs)
 	if err == nil && !noOp {
-		target.setReplicatedShardStore(rs)
+		catalogSetReplicatedShardStore(target.CatalogHost(), rs)
 	}
 	return transform, noOp, err
 }
 
 func lowerReplicatedSchemaDDLForIdentity(target *catalogFile, statement *query.DMLStatement, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
-	if rs == nil || !target.hasReplicatedApply() {
+	if rs == nil || !target.HasReplicatedApply() {
 		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
 	name := rs.UserTable
-	meta := target.Tables.get(name)
+	meta := target.Tables.Get(name)
 	if meta == nil {
 		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
@@ -72,7 +70,7 @@ func lowerReplicatedSchemaDDLForIdentity(target *catalogFile, statement *query.D
 		if tree.Truncate.Table != name {
 			return transform, false, driver.ErrTableNotFound
 		}
-		transform.truncate = true
+		transform.SetTruncate(true)
 		return transform, false, nil
 	default:
 		return transform, false, fmt.Errorf("%w: DDL target requires ALTER TABLE, CREATE INDEX, DROP INDEX or TRUNCATE", ErrReplicatedSchemaCatalogImage)
@@ -123,14 +121,13 @@ func lowerReplicatedAlterTable(target *catalogFile, statement *query.DMLStatemen
 	case sqlast.AlterRenameConstraint:
 		return lowerAlterRenameConstraint(name, meta, alt)
 	case sqlast.AlterSeal:
-		transform.seal = true
+		transform.SetSeal(true)
 		return transform, false, nil
 	case sqlast.AlterExpirePartitions:
-		// TODO(seam): export Partitioning.IsParent() in sql/driver/cluster_seam_schema.go
-		if meta.Partitioning == nil || !meta.Partitioning.isParent() {
+		if meta.Partitioning == nil || !meta.Partitioning.IsParent() {
 			return transform, false, fmt.Errorf("vibedb: table %q is not a partitioned table", name)
 		}
-		if err := transform.prepareExpireTransform(meta.Partitioning, alt.ExpireBefore); err != nil {
+		if err := transform.PrepareExpireTransform(meta.Partitioning, alt.ExpireBefore); err != nil {
 			return transform, false, err
 		}
 		return transform, false, nil
@@ -174,8 +171,8 @@ func lowerAlterAddColumn(target *catalogFile, name string, meta *tableMeta, alt 
 		if len(defaultVal) != 0 {
 			addCol := strings.TrimPrefix(colPtr, "/")
 			if !strings.Contains(addCol, "/") {
-				transform.addDefaultKey = addCol
-				transform.addDefaultVal = defaultVal
+				transform.SetAddDefaultKey(addCol)
+				transform.SetAddDefaultVal(defaultVal)
 			}
 		}
 	}
@@ -189,11 +186,11 @@ func lowerAlterRenameTable(target *catalogFile, name string, meta *tableMeta, al
 	if err := validateReplicatedUserTableName(newName); err != nil {
 		return transform, false, err
 	}
-	if newName == name || target.Tables.get(newName) != nil {
+	if newName == name || target.Tables.Get(newName) != nil {
 		return transform, false, fmt.Errorf("%w: %q", driver.ErrTableExists, newName)
 	}
-	target.Tables.set(newName, meta)
-	target.Tables.remove(name)
+	target.Tables.Set(newName, meta)
+	target.Tables.Remove(name)
 	rs.UserTable = newName
 	if len(rs.Relations) > 0 {
 		rs.Relations[0].Table = newName
@@ -257,7 +254,7 @@ func lowerAlterDropColumn(name string, meta *tableMeta, definition query.AlterTa
 		ops.InvalidateCompiledConstraints()
 	}
 	if !strings.Contains(dropCol, "/") {
-		transform.dropKey = dropCol
+		transform.SetDropKey(dropCol)
 	}
 	return transform, false, nil
 }
@@ -292,8 +289,8 @@ func lowerAlterRenameColumn(sqlText, name string, meta *tableMeta, alt *sqlast.A
 		meta.Checks[i] = RewriteCheckColumnName(meta.Checks[i], oldCol, newCol)
 	}
 	ops.InvalidateCompiledConstraints()
-	transform.renameOldKey = oldCol
-	transform.renameNewKey = newCol
+	transform.SetRenameOldKey(oldCol)
+	transform.SetRenameNewKey(newCol)
 	return transform, false, nil
 }
 
@@ -379,7 +376,7 @@ func lowerAlterSetType(sqlText, name string, meta *tableMeta, alt *sqlast.AlterT
 		if convErr != nil {
 			return transform, false, convErr
 		}
-		transform.typeConv = conv
+		transform.SetTypeConv(conv)
 	}
 	return transform, false, nil
 }
@@ -605,7 +602,7 @@ func lowerReplicatedCreateGlobalIndex(target *catalogFile, sqlText, name string,
 		BucketBits:    bucketBits,
 	})
 	rs.RelationCount = uint16(len(rs.Relations))
-	target.Tables.set(relName, relMeta)
+	target.Tables.Set(relName, relMeta)
 	return transform, false, nil
 }
 
@@ -633,7 +630,7 @@ func lowerReplicatedDropIndex(target *catalogFile, statement *query.DMLStatement
 		if !matched {
 			continue
 		}
-		target.Tables.remove(rel.Table)
+		target.Tables.Remove(rel.Table)
 		rs.Relations = append(
 			rs.Relations[:i],
 			rs.Relations[i+1:]...,

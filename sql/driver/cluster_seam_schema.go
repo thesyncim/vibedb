@@ -19,6 +19,7 @@ import (
 // unexported *tableMeta methods across the package boundary.
 type TableMetaOps interface {
 	TableMetaHost
+	Meta() *tableMeta
 	Clone() *tableMeta
 	PrimaryKeyPointers() []string
 	AddCheckConstraint(name, checkSQL string)
@@ -57,6 +58,7 @@ type tableMetaOps struct {
 	tableMetaHost
 }
 
+func (h tableMetaOps) Meta() *tableMeta                       { return h.m }
 func (h tableMetaOps) Clone() *tableMeta                      { return h.m.clone() }
 func (h tableMetaOps) PrimaryKeyPointers() []string           { return h.m.primaryKeyPointers() }
 func (h tableMetaOps) AddCheckConstraint(n, sql string)       { h.m.addCheckConstraint(n, sql) }

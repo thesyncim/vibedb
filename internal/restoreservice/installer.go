@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -30,7 +29,7 @@ var ErrInstaller = errors.New("restoreservice: group install failed")
 // and returns a unique physical-root digest; on success it takes ownership of
 // Database and the activation claim.
 type ReplicaRoot struct {
-	Database     *sqldriver.Database
+	Database     *clusterdriver.Database
 	Identity     clusterdriver.ReplicatedShardStoreIdentity
 	ApplyOptions clusterdriver.ReplicatedApplyOptions
 	Bootstrap    *pb.Snapshot

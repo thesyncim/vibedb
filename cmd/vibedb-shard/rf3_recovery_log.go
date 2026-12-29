@@ -4,7 +4,6 @@ import (
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -34,7 +33,7 @@ func validateRF3RecoveryLog(log rf3RecoveryLog) error {
 func openRF3SelectedLog(path string, log rf3RecoveryLog,
 	base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	switch value := log.(type) {
 	case *raftstore.Store:
 		return raftmember.OpenBoundSQLWithApplyRecoveringGeneration(path, value, base.Binding.Authority, base, apply, opening...)
@@ -48,7 +47,7 @@ func openRF3SelectedLog(path string, log rf3RecoveryLog,
 func openRF3SchemaSourceLog(path string, log rf3RecoveryLog,
 	base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity,
 	command []byte, opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	switch value := log.(type) {
 	case *raftstore.Store:
 		return raftmember.OpenBoundSQLWithApplyForSchemaSourceTransition(path, value, base.Binding.Authority, base, apply, command, opening...)

@@ -107,7 +107,7 @@ func (a *ReplicatedApply) BuildJournaledReplicatedSchemaDDLTarget(
 }
 
 func removeReservedSchemaDDLImages(directory string, catalog catalogFile) error {
-	rels := catalog.getReplicatedShardStore().Relations
+	rels := catalogGetReplicatedShardStore(catalog.CatalogHost()).Relations
 	storages := make([]string, len(rels))
 	for i := range rels {
 		storages[i] = rels[i].Storage
@@ -121,9 +121,8 @@ func openSchemaDDLRegular(root *os.Root, name string, flags int) (*os.File, erro
 
 func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previousCatalog []byte) error {
 	retained, image, err := openReplicatedSchemaCatalogImage(previousCatalog)
-	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / Tables lookup in sql/driver/cluster_seam_schema.go
-	retainedRS := retained.getReplicatedShardStore()
-	targetRS := target.getReplicatedShardStore()
+	retainedRS := catalogFileReplicatedShardStore(&retained)
+	targetRS := catalogFileReplicatedShardStore(target)
 	if err != nil || len(retainedRS.Relations) != len(targetRS.Relations) {
 		return fmt.Errorf("%w: retained target shape differs: %v", ErrReplicatedSchemaDDLConflict, err)
 	}
@@ -133,7 +132,7 @@ func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previou
 		if old.Table != relation.Table || driver.ValidateStorageIdentity(old.Storage) != nil {
 			return fmt.Errorf("%w: retained relation %d identity differs", ErrReplicatedSchemaDDLConflict, i)
 		}
-		relation.Storage, target.Tables.get(relation.Table).Storage = old.Storage, old.Storage
+		relation.Storage, target.Tables.Get(relation.Table).Storage = old.Storage, old.Storage
 	}
 	refreshSchemaDDLTargetIdentity(target, targetRS)
 	raw, err := driver.AppendCatalogJSON(nil, *target)

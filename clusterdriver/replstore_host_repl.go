@@ -422,20 +422,20 @@ func (v *replicatedSQLMutationValidator) conflictHost() replstore.ConflictHost {
 		},
 		MaterializeUpdate: func(stmt *query.DMLStatement, exec *query.Exec, current, candidate []byte, args []any, maxDocBytes int, times *hlc.StatementTimes) ([]byte, bool, error) {
 			env := replayEnv(times)
-			env.bind(&exec.Options)
-			return sqldriver.MaterializeConflictUpdateWithMeta(stmt, exec, current, candidate, args, maxDocBytes, v.meta, env)
+			env.Bind(&exec.Options)
+			return sqldriver.MaterializeConflictUpdateWithMeta(stmt, exec, current, candidate, args, maxDocBytes, v.metaOps.Meta(), env)
 		},
 		TypedInputReadsClock: func() bool {
-			return v != nil && v.meta != nil && sqldriver.AsTableMetaOps(v.meta).TypedInputReadsClock()
+			return v != nil && v.metaOps != nil && v.metaOps.TypedInputReadsClock()
 		},
 		CoerceTypedColumnsAt: func(value []byte, maxDocBytes int, times *hlc.StatementTimes) ([]byte, error) {
-			return sqldriver.CoerceTypedColumnsAt(value, v.meta, maxDocBytes, time.UnixMicro(times.Transaction()).UTC())
+			return sqldriver.CoerceTypedColumnsAt(value, v.metaOps.Meta(), maxDocBytes, time.UnixMicro(times.Transaction()).UTC())
 		},
 		ApplyGeneratedColumns: func(value []byte, maxDocBytes int) ([]byte, error) {
-			if v == nil || v.meta == nil {
+			if v == nil || v.metaOps == nil {
 				return value, nil
 			}
-			return sqldriver.ApplyGeneratedColumns(value, v.meta, maxDocBytes, false)
+			return sqldriver.ApplyGeneratedColumns(value, v.metaOps.Meta(), maxDocBytes, false)
 		},
 		CanonicalCapturePostimage: sqldriver.CanonicalMutationCapturePostimage,
 		IsTargetBoundError: func(err error) bool {
@@ -474,7 +474,7 @@ func (h *bindHostAdapter) CoreClosed() bool    { return h.core.Closed() }
 func (h *bindHostAdapter) CorePath() string    { return h.core.Path() }
 func (h *bindHostAdapter) CoreDataDir() string { return h.core.DataDir() }
 func (h *bindHostAdapter) CurrentReplicated() *replstore.StoreIdentity {
-	cur := h.core.Catalog().getReplicatedShardStore()
+	cur := catalogGetReplicatedShardStore(h.core.Catalog())
 	if cur == nil {
 		return nil
 	}
@@ -483,20 +483,21 @@ func (h *bindHostAdapter) CurrentReplicated() *replstore.StoreIdentity {
 }
 func (h *bindHostAdapter) SetCurrentReplicated(id *replstore.StoreIdentity) {
 	if id == nil {
-		h.core.Catalog().setReplicatedShardStore(nil)
+		catalogSetReplicatedShardStore(h.core.Catalog(), nil)
 		return
 	}
 	stored := fromRSIdentity(*id)
-	h.core.Catalog().setReplicatedShardStore(&stored)
+	catalogSetReplicatedShardStore(h.core.Catalog(), &stored)
 }
 func (h *bindHostAdapter) SettleCatalogLocked() error { return h.core.SettleCatalogLocked() }
 func (h *bindHostAdapter) TxnLog() *durable.TxnLog    { return h.core.TxnLog() }
 func (h *bindHostAdapter) HasServingClaimOrFenceOrRetired() bool {
-	// TODO(seam): DriverStoreOps does not expose getServingClaim() or len(retired).
-	return h.core.Core().getServingClaim() != nil || h.core.Catalog().HasShardStoreFence() || len(h.core.Core().retired) != 0
+	return h.core.GetClusterSlot(sqldriver.ClusterSlotServingClaim) != nil ||
+		h.core.Catalog().HasShardStoreFence() ||
+		h.core.RetiredLen() != 0
 }
 func (h *bindHostAdapter) LocalShardStore() *replstore.ShardStoreIdentity {
-	local := h.core.Catalog().getShardStore()
+	local := catalogGetShardStore(h.core.Catalog())
 	if local == nil {
 		return nil
 	}
@@ -545,21 +546,19 @@ func (h *bindHostAdapter) PrepareCandidate(name, storage string, isBundle bool, 
 	meta.Storage = storage
 	meta.Materialized = false
 	meta.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
-	// TODO(seam): TableHost does not expose underlying *table for CloneTableForReplacement/BuildReplacementStorageLocked/DiscardTableStorageLocked.
-	candidate := sqldriver.CloneTableForReplacement(orig.(*table), meta)
-	candHost := sqldriver.AsTableHost(candidate)
+	candHost := h.core.CloneTableForReplacementHost(orig, meta)
 	if err := durable.ValidateOptions(candHost.DurableOptions()); err != nil {
 		return candHost, nil, fmt.Errorf("%w: relation %q sealed options: %v", ErrReplicatedShardStoreProfile, name, err)
 	}
-	if err := h.core.BuildReplacementStorageLocked(
-		context.Background(), name, orig.(*table), candidate, false,
+	if err := h.core.BuildReplacementStorageLockedHost(
+		context.Background(), name, orig, candHost, false,
 	); err != nil {
 		return candHost, nil, err
 	}
 	if err := h.core.TxnLog().AdoptTable(candHost.Durable()); err != nil {
-		cleanupErr := h.core.DiscardTableStorageLocked(name, candidate)
-		candidate.collection = nil
-		candidate.file = nil
+		cleanupErr := h.core.DiscardTableStorageLockedHost(name, candHost)
+		candHost.SetCollection(nil)
+		candHost.SetFile(nil)
 		return candHost, nil, errors.Join(err, cleanupErr)
 	}
 	return candHost, candHost.Durable(), nil
@@ -571,15 +570,16 @@ func (h *bindHostAdapter) RollbackCandidate(name string, candidate any, unpubTag
 	}
 	if detachErr := h.core.TxnLog().DetachTable(candHost.Durable()); detachErr != nil {
 		candPath := h.core.TablePathForMeta(candHost.Meta())
-		// TODO(seam): DriverStoreOps does not expose retired-table queue append or TableCore field setters.
-		h.core.Core().retired = append(h.core.Core().retired, retiredTable{
-			name: name + unpubTag, path: candPath,
-			journal: durable.RecoveryJournalPath(candPath),
-			file:    candHost.File(), collection: candHost.Durable(),
-		})
+		h.core.AppendRetired(
+			name+unpubTag, candPath,
+			durable.RecoveryJournalPath(candPath),
+			candHost.File(), candHost.Durable(),
+		)
+		candHost.SetFile(nil)
+		candHost.SetCollection(nil)
 		return []error{detachErr}
 	}
-	return []error{h.core.DiscardTableStorageLocked(name, candHost.(*table))}
+	return []error{h.core.DiscardTableStorageLockedHost(name, candHost)}
 }
 func (h *bindHostAdapter) IdentityForCandidate(binding replstore.StoreBinding, logID [16]byte, userTable string, candidate any, sidecars replstore.SidecarProfile) (replstore.StoreIdentity, error) {
 	id, err := replicatedIdentityForTable(fromRSBinding(binding), logID, userTable, candidate.(sqldriver.TableHost), fromRSSidecars(sidecars), true)
@@ -600,35 +600,30 @@ func (h *bindHostAdapter) CandidateRelationMeta(candidate any) (storage string, 
 	}, replicatedLocalIndexDigest(cand.Meta().Indexes), ops.ReplicatedDigest(), ops.IsColumnar()
 }
 func (h *bindHostAdapter) ApplyPublished(names []string, candidates []any, stored replstore.StoreIdentity) bool {
-	// TODO(seam): DriverStoreOps/CatalogHost do not expose SetTableMeta/SetTable or catalogWritePending getter/setter.
-	core := h.core.Core()
-	prev := core.catalogWritePending
+	prev := h.core.CatalogWritePending()
 	for i, name := range names {
 		cand := candidates[i].(sqldriver.TableHost)
-		core.catalog.Tables.set(name, cand.Meta())
-		core.tables.set(name, cand.(*table))
+		h.core.SetTableMeta(name, cand.Meta())
+		h.core.SetTable(name, cand)
 	}
 	s := fromRSIdentity(stored)
-	h.core.Catalog().setReplicatedShardStore(&s)
-	core.catalogWritePending = true
+	catalogSetReplicatedShardStore(h.core.Catalog(), &s)
+	h.core.SetCatalogWritePending(true)
 	h.core.AdvanceLayoutEpochLocked()
 	return prev
 }
 func (h *bindHostAdapter) RestorePrevious(names []string, previousPending bool) {
-	// TODO(seam): DriverStoreOps/CatalogHost do not expose SetTableMeta/SetTable or catalogWritePending setter.
-	core := h.core.Core()
 	for _, name := range names {
 		orig := h.origs[name]
-		core.catalog.Tables.set(name, orig.Meta())
-		core.tables.set(name, orig.(*table))
+		h.core.SetTableMeta(name, orig.Meta())
+		h.core.SetTable(name, orig)
 	}
-	h.core.Catalog().setReplicatedShardStore(nil)
-	core.catalogWritePending = previousPending
+	catalogSetReplicatedShardStore(h.core.Catalog(), nil)
+	h.core.SetCatalogWritePending(previousPending)
 	h.core.AdvanceLayoutEpochLocked()
 }
 func (h *bindHostAdapter) MarkCatalogPending() {
-	// TODO(seam): DriverStoreOps does not expose catalogWritePending setter.
-	h.core.Core().catalogWritePending = true
+	h.core.SetCatalogWritePending(true)
 }
 func (h *bindHostAdapter) PersistCatalogLocked(custom bool) (bool, error) {
 	if custom && h.persist != nil {
@@ -669,14 +664,15 @@ func (h *childReservationHostAdapter) CoreUnlock()  { h.core.Unlock() }
 func (h *childReservationHostAdapter) CoreRUnlock() { h.core.RUnlock() }
 func (h *childReservationHostAdapter) CanReserve(expected replstore.StoreIdentity, coldSnapshot bool) (bool, error) {
 	exp := fromRSIdentity(expected)
-	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
-	if h.core.Closed() || h.core.Core().getReplicatedChildStageClaim() != nil || h.core.Core().getReplicatedApplyClaim() != nil ||
-		h.core.Catalog().getReplicatedShardStore() == nil || !h.core.Catalog().getReplicatedShardStore().Equal(exp) {
+	rs := catalogGetReplicatedShardStore(h.core.Catalog())
+	if h.core.Closed() || h.core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil ||
+		h.core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil ||
+		rs == nil || !rs.Equal(exp) {
 		return false, nil
 	}
 	if coldSnapshot {
 		if h.core.CheckpointGroup() != nil || h.core.Catalog().HasReplicatedApply() ||
-			h.core.Core().getReplicatedSnapshotStageClaim() != nil {
+			h.core.GetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim) != nil {
 			return false, ErrReplicatedSnapshotStageProof
 		}
 		for ordinal := 0; ordinal < int(exp.RelationCount); ordinal++ {
@@ -690,13 +686,13 @@ func (h *childReservationHostAdapter) CanReserve(expected replstore.StoreIdentit
 	return true, nil
 }
 func (h *childReservationHostAdapter) CheckApplyAndReservation(_ replstore.StoreIdentity, _, _ func() bool) (bool, error) {
-	if apply := h.core.Catalog().getReplicatedApply(); apply != nil {
+	if apply := catalogGetReplicatedApply(h.core.Catalog()); apply != nil {
 		if apply.identity().Equal(h.reserved) {
 			return true, h.core.SettleCatalogLocked()
 		}
 		return false, ErrReplicatedApplyMismatch
 	}
-	if current := h.core.Catalog().getReplicatedChildApply(); current != nil {
+	if current := catalogGetReplicatedChildApply(h.core.Catalog()); current != nil {
 		if current.identity().Equal(h.reserved) {
 			return true, h.core.SettleCatalogLocked()
 		}
@@ -712,24 +708,22 @@ func (h *childReservationHostAdapter) ReservationPaths() [2]string {
 }
 func (h *childReservationHostAdapter) PublishReservation() (bool, error) {
 	owned := h.meta
-	h.core.Catalog().setReplicatedChildApply(&owned)
-	// TODO(seam): DriverStoreOps does not expose catalogWritePending setter.
-	h.core.Core().catalogWritePending = true
+	catalogSetReplicatedChildApply(h.core.Catalog(), &owned)
+	h.core.SetCatalogWritePending(true)
 	return h.core.PersistCatalogLocked()
 }
 func (h *childReservationHostAdapter) ReservationState(expected replstore.StoreIdentity) (found, pending bool, err error) {
 	exp := fromRSIdentity(expected)
-	if h.core.Catalog().getReplicatedShardStore() == nil || !h.core.Catalog().getReplicatedShardStore().Equal(exp) {
+	if rs := catalogGetReplicatedShardStore(h.core.Catalog()); rs == nil || !rs.Equal(exp) {
 		return false, false, ErrReplicatedShardStoreIdentityMismatch
 	}
-	// TODO(seam): DriverStoreOps does not expose catalogWritePending / catalogFencePending getters.
-	if h.core.Core().catalogWritePending || h.core.Core().catalogFencePending {
+	if h.core.CatalogWritePending() || h.core.CatalogFencePending() {
 		return false, true, nil
 	}
 	return h.core.Catalog().HasReplicatedChildApply(), false, nil
 }
 func (h *childReservationHostAdapter) ReadReservation(dst any) error {
-	*(dst.(*ReplicatedApplyIdentity)) = h.core.Catalog().getReplicatedChildApply().identity()
+	*(dst.(*ReplicatedApplyIdentity)) = catalogGetReplicatedChildApply(h.core.Catalog()).identity()
 	return nil
 }
 
@@ -762,12 +756,12 @@ func (h *childStageOpenHostAdapter) CoreLock() {
 func (h *childStageOpenHostAdapter) CoreUnlock()      { h.core.Unlock() }
 func (h *childStageOpenHostAdapter) CoreClosed() bool { return h.core.Closed() }
 func (h *childStageOpenHostAdapter) HasStageOrApplyClaim() bool {
-	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
-	return h.core.Core().getReplicatedChildStageClaim() != nil || h.core.Core().getReplicatedApplyClaim() != nil
+	return h.core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil ||
+		h.core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil
 }
 func (h *childStageOpenHostAdapter) MatchesBaseIdentity(expected replstore.StoreIdentity) bool {
-	return h.core.Catalog().getReplicatedShardStore() != nil &&
-		h.core.Catalog().getReplicatedShardStore().Equal(fromRSIdentity(expected))
+	rs := catalogGetReplicatedShardStore(h.core.Catalog())
+	return rs != nil && rs.Equal(fromRSIdentity(expected))
 }
 func (h *childStageOpenHostAdapter) SettleCatalogLocked() error { return h.core.SettleCatalogLocked() }
 func (h *childStageOpenHostAdapter) TxnLog() *durable.TxnLog    { return h.core.TxnLog() }
@@ -782,7 +776,7 @@ func (h *childStageOpenHostAdapter) RelationCollection(name string) *durable.Tab
 	return h.core.TableDurable(name)
 }
 func (h *childStageOpenHostAdapter) ValidatePublishedApplyForStage(expected replstore.StoreIdentity, stage *replstore.ChildStage) error {
-	if apply := h.core.Catalog().getReplicatedApply(); apply != nil {
+	if apply := catalogGetReplicatedApply(h.core.Catalog()); apply != nil {
 		cursor, ok := stage.Cursor()
 		if !ok || cursor.Phase() != replstore.ChildStageSealed ||
 			!apply.matchesOptions(fromRSIdentity(expected), h.applyOptions) || h.core.ReplicatedApplyTable() == nil {
@@ -799,10 +793,9 @@ func (h *childStageOpenHostAdapter) InstallStageClaim(stage *replstore.ChildStag
 	h.claim.table = t
 	h.claim.stage = stage
 	h.claim.owned = owned
-	// TODO(seam): DriverStoreOps does not expose setReplicatedChildStageClaim().
-	h.core.Core().setReplicatedChildStageClaim(h.claim)
+	h.core.SetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim, h.claim)
 	c.SetExclusive(true)
-	c.IncrementRefs()
+	c.AddRef()
 }
 
 type childStageActivateHostAdapter struct {
@@ -830,11 +823,12 @@ func (h *childStageActivateHostAdapter) LockAndVerifyForActivate() (bool, error)
 	core := h.s.database
 	core.Lock()
 	t, _ := core.LookupTableHost(h.s.base.UserTable)
-	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
+	curClaim, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim).(*ReplicatedChildStage)
+	rs := catalogGetReplicatedShardStore(core.Catalog())
 	if connector.Closed() || connector.Driver() != core || !connector.Exclusive() ||
-		connector.Refs() != 1 || core.Closed() || core.Core().getReplicatedChildStageClaim() != h.s ||
-		core.Core().getReplicatedApplyClaim() != nil || core.Catalog().getReplicatedShardStore() == nil ||
-		!core.Catalog().getReplicatedShardStore().Equal(h.s.base) ||
+		connector.Refs() != 1 || core.Closed() || curClaim != h.s ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil ||
+		rs == nil || !rs.Equal(h.s.base) ||
 		t != h.s.table {
 		core.Unlock()
 		connector.Unlock()
@@ -955,9 +949,8 @@ func (h *childStageActivateHostAdapter) PrepareBundleTarget(
 func (h *childStageActivateHostAdapter) InstallActivatedClaim(machine *replstore.Machine, baseDigest [32]byte) {
 	h.claim.machine = machine
 	h.claim.activationBasePending = baseDigest
-	// TODO(seam): DriverStoreOps does not expose setReplicatedChildStageClaim()/setReplicatedApplyClaim().
-	h.s.database.Core().setReplicatedChildStageClaim(nil)
-	h.s.database.Core().setReplicatedApplyClaim(h.claim)
+	h.s.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim, nil)
+	h.s.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, h.claim)
 	h.s.closed = true
 	h.s.stage = nil
 	h.result.Apply = h.claim
@@ -968,10 +961,10 @@ func (h *childStageActivateHostAdapter) UnlockAndReleaseForClose() error {
 }
 
 func replstoreCatalogFileView(catalog catalogFile) replstore.CatalogFileView {
-	r, rErr := catalog.getReplicatedShardStoreErr()
-	apply, applyErr := catalog.getReplicatedApplyErr()
-	childApply, childApplyErr := catalog.getReplicatedChildApplyErr()
-	local, localErr := catalog.getShardStoreErr()
+	r, rErr := catalogGetReplicatedShardStoreErr(catalog.CatalogHost())
+	apply, applyErr := catalogGetReplicatedApplyErr(catalog.CatalogHost())
+	childApply, childApplyErr := catalogGetReplicatedChildApplyErr(catalog.CatalogHost())
+	local, localErr := catalogGetShardStoreErr(catalog.CatalogHost())
 	var rsPtr *replstore.StoreIdentity
 	if r != nil {
 		v := toRSIdentity(*r)
@@ -1007,16 +1000,16 @@ func replstoreCatalogFileView(catalog catalogFile) replstore.CatalogFileView {
 		},
 		Local:              localPtr,
 		LocalErr:           localErr,
-		HasShardStoreFence: catalog.hasShardStoreFence(),
-		TableCount:         catalog.Tables.len(),
-		ViewCount:          catalog.Views.len(),
+		HasShardStoreFence: catalog.HasShardStoreFence(),
+		TableCount:         catalog.Tables.Len(),
+		ViewCount:          catalog.Views.Len(),
 		TableMeta: func(name string) replstore.TableMetaValidationView {
-			meta := catalog.Tables.get(name)
+			meta := catalog.Tables.Get(name)
 			if meta == nil {
 				return replstore.TableMetaValidationView{}
 			}
 			ops := sqldriver.AsTableMetaOps(meta)
-			normalized, err := durable.NormalizeOptions(sqldriver.AsTableHost(sqldriver.CloneTableForReplacement(nil, meta)).DurableOptions())
+			normalized, err := durable.NormalizeOptions(sqldriver.AsTableHost(sqldriver.NewStagingTable(meta, nil, nil, nil)).DurableOptions())
 			return replstore.TableMetaValidationView{
 				Exists:                     true,
 				Materialized:               meta.Materialized,
@@ -1040,13 +1033,13 @@ func replstoreCatalogFileView(catalog catalogFile) replstore.CatalogFileView {
 }
 
 func replstoreOpenedDBView(d sqldriver.DriverStoreOps) replstore.OpenedDatabaseView {
-	r := d.Catalog().getReplicatedShardStore()
+	r := catalogGetReplicatedShardStore(d.Catalog())
 	var rsPtr *replstore.StoreIdentity
 	if r != nil {
 		v := toRSIdentity(*r)
 		rsPtr = &v
 	}
-	apply := d.Catalog().getReplicatedApply()
+	apply := catalogGetReplicatedApply(d.Catalog())
 	var captureLimits replstore.StoreLimits
 	if apply != nil {
 		captureLimits = toRSLimits(apply.CaptureLimits)

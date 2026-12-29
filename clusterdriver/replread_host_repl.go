@@ -100,14 +100,14 @@ func (h replReadKeyHost) HasReplicatedShardStore() bool {
 	return h.a.database.Catalog().HasReplicatedShardStore()
 }
 func (h replReadKeyHost) BaseStoreMeta() (userTable string, relationCount uint16, schemaGen, allocationGen uint64, layoutToken any, ok bool) {
-	base := sqldriver.DriverCachedReplicatedStore(h.a.database)
+	base := cachedReplicatedStore(h.a.database)
 	if base == nil {
 		return "", 0, 0, 0, nil, false
 	}
 	return base.UserTable, base.RelationCount, uint64(base.Binding.Authority.SchemaGeneration), uint64(base.Binding.AllocationGeneration), sqldriver.DriverLayoutTokenPtr(h.a.database), true
 }
 func (h replReadKeyHost) RelationTableAt(id uint16) (string, bool) {
-	base := sqldriver.DriverCachedReplicatedStore(h.a.database)
+	base := cachedReplicatedStore(h.a.database)
 	if base == nil || id == 0 || int(id) > len(base.Relations) {
 		return "", false
 	}
@@ -137,103 +137,6 @@ func (h replReadKeyHost) RelationManifestDigest() ([32]byte, error) {
 }
 func (h replReadKeyHost) Errors() replread.Errors { return replReadErrors() }
 
-func relationIdentityFromDriver(r sqldriver.ReplicatedShardRelationIdentity) ReplicatedShardRelationIdentity {
-	return ReplicatedShardRelationIdentity{
-		Relation:         r.Relation,
-		Kind:             ReplicatedShardRelationKind(r.Kind),
-		Table:            r.Table,
-		Storage:          r.Storage,
-		Limits:           ReplicatedShardStoreLimits(r.Limits),
-		LocalIndexDigest: r.LocalIndexDigest,
-		SchemaDigest:     r.SchemaDigest,
-		Columnar:         r.Columnar,
-		IndexID:          r.IndexID,
-		Incarnation:      r.Incarnation,
-		LocatorCount:     r.LocatorCount,
-		Unique:           r.Unique,
-		KeyEncoding:      ReplicatedRelationKeyEncoding(r.KeyEncoding),
-		KeyArity:         r.KeyArity,
-		TupleVersion:     r.TupleVersion,
-		MapperVersion:    r.MapperVersion,
-		BucketBits:       r.BucketBits,
-	}
-}
-
-func replicatedStoreFromDriver(s *sqldriver.ReplicatedShardStoreIdentity) ReplicatedShardStoreIdentity {
-	if s == nil {
-		return ReplicatedShardStoreIdentity{}
-	}
-	rels := make([]ReplicatedShardRelationIdentity, len(s.Relations))
-	for i, r := range s.Relations {
-		rels[i] = relationIdentityFromDriver(r)
-	}
-	return ReplicatedShardStoreIdentity{
-		Format: s.Format,
-		Binding: ReplicatedShardStoreBinding{
-			ClusterID:             s.Binding.ClusterID,
-			ClusterIncarnation:    s.Binding.ClusterIncarnation,
-			TopologyRecoveryEpoch: s.Binding.TopologyRecoveryEpoch,
-			Distribution:          s.Binding.Distribution,
-			Shard:                 s.Binding.Shard,
-			AllocationGeneration:  s.Binding.AllocationGeneration,
-			ShardIncarnation:      s.Binding.ShardIncarnation,
-			GroupID:               s.Binding.GroupID,
-			MemberID:              s.Binding.MemberID,
-			StoreID:               s.Binding.StoreID,
-			Authority:             ReplicatedAuthorityProfile(s.Binding.Authority),
-		},
-		LogID:                    s.LogID,
-		UserTable:                s.UserTable,
-		UserStorage:              s.UserStorage,
-		UserPrimaryKeys:          s.UserPrimaryKeys,
-		UserLimits:               ReplicatedShardStoreLimits(s.UserLimits),
-		Sidecars:                 s.Sidecars,
-		RelationCount:            s.RelationCount,
-		RelationSchemaGeneration: s.RelationSchemaGeneration,
-		RelationManifestDigest:   s.RelationManifestDigest,
-		Relations:                rels,
-	}
-}
-
-func replicatedStoreEqualDriver(local ReplicatedShardStoreIdentity, s *sqldriver.ReplicatedShardStoreIdentity) bool {
-	if s == nil ||
-		local.Format != s.Format ||
-		local.LogID != s.LogID ||
-		local.UserTable != s.UserTable ||
-		local.UserStorage != s.UserStorage ||
-		local.UserLimits != ReplicatedShardStoreLimits(s.UserLimits) ||
-		local.Sidecars != s.Sidecars ||
-		local.RelationCount != s.RelationCount ||
-		local.RelationSchemaGeneration != s.RelationSchemaGeneration ||
-		local.RelationManifestDigest != s.RelationManifestDigest ||
-		len(local.UserPrimaryKeys) != len(s.UserPrimaryKeys) ||
-		len(local.Relations) != len(s.Relations) ||
-		local.Binding.ClusterID != s.Binding.ClusterID ||
-		local.Binding.ClusterIncarnation != s.Binding.ClusterIncarnation ||
-		local.Binding.TopologyRecoveryEpoch != s.Binding.TopologyRecoveryEpoch ||
-		local.Binding.Distribution != s.Binding.Distribution ||
-		local.Binding.Shard != s.Binding.Shard ||
-		local.Binding.AllocationGeneration != s.Binding.AllocationGeneration ||
-		local.Binding.ShardIncarnation != s.Binding.ShardIncarnation ||
-		local.Binding.GroupID != s.Binding.GroupID ||
-		local.Binding.MemberID != s.Binding.MemberID ||
-		local.Binding.StoreID != s.Binding.StoreID ||
-		local.Binding.Authority != ReplicatedAuthorityProfile(s.Binding.Authority) {
-		return false
-	}
-	for i := range local.UserPrimaryKeys {
-		if local.UserPrimaryKeys[i] != s.UserPrimaryKeys[i] {
-			return false
-		}
-	}
-	for i := range local.Relations {
-		if local.Relations[i] != relationIdentityFromDriver(s.Relations[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 // replReadGraphHost adapts *ReplicatedApply + *graphPredicate to replread.GraphHost.
 type replReadGraphHost struct {
 	a      *ReplicatedApply
@@ -251,11 +154,11 @@ func (h *replReadGraphHost) OwnsDataReadCut(cut *replread.DataReadCut) bool {
 	return h.a.machine.OwnsDataReadCut(cut)
 }
 func (h *replReadGraphHost) RelationDescriptorAt(id uint16) (replread.RelationDescriptor, uint64, uint16, bool) {
-	base := sqldriver.DriverCachedReplicatedStore(h.a.database)
+	base := cachedReplicatedStore(h.a.database)
 	if base == nil || id == 0 || id > base.RelationCount {
 		return replread.RelationDescriptor{}, 0, 0, false
 	}
-	return relationDescriptorToReplRead(relationIdentityFromDriver(base.Relations[id-1])), uint64(base.Binding.Authority.SchemaGeneration), base.RelationCount, true
+	return relationDescriptorToReplRead(base.Relations[id-1]), uint64(base.Binding.Authority.SchemaGeneration), base.RelationCount, true
 }
 func (h *replReadGraphHost) GraphRelationInfo(tableName string) (
 	schema *store.Schema, primaryKey string, primaryKeyCount int, primaryIsInt bool,

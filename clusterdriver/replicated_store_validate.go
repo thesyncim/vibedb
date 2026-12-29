@@ -7,7 +7,7 @@ import (
 
 func validateReplicatedCatalog(catalog catalogFile) error {
 	return replstore.ValidateCatalog(replstoreValidationHost(), replstoreCatalogFileView(catalog), func(name string) [32]byte {
-		if meta := catalog.Tables.get(name); meta != nil {
+		if meta := catalog.Tables.Get(name); meta != nil {
 			return sqldriver.AsTableMetaOps(meta).ReplicatedDigest()
 		}
 		return [32]byte{}

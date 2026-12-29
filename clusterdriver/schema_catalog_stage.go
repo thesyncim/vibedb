@@ -58,7 +58,7 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 		a.database.CheckpointGroup() == nil {
 		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	currentRS := a.database.Catalog().getReplicatedShardStore()
+	currentRS := catalogGetReplicatedShardStore(a.database.Catalog())
 	if currentRS == nil {
 		return ErrReplicatedSchemaCatalogImage
 	}
@@ -75,10 +75,10 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 		raw, expectedApplied, authorization,
 		target.RelationSchemaGeneration, targetStorages, sourceStorages,
 		func() (durable.CheckpointMembershipWitness, error) {
-			// TODO(seam): *database staged apply/capture table setters & DriverStoreOps adapter not exported for staged *database
-			staged.setReplicatedApplyTable(a.database.ReplicatedApplyTable())
-			staged.setReplicatedCaptureTable(a.database.ReplicatedCaptureTable())
-			members, err := replicatedApplyCheckpointMembers(target, staged)
+			stagedOps := driver.DatabaseCoreStoreOps(staged)
+			stagedOps.SetReplicatedApplyTable(a.database.ReplicatedApplyTable())
+			stagedOps.SetReplicatedCaptureTable(a.database.ReplicatedCaptureTable())
+			members, err := replicatedApplyCheckpointMembers(target, stagedOps)
 			if err != nil {
 				return durable.CheckpointMembershipWitness{}, err
 			}
@@ -168,12 +168,12 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		a.database.RUnlock()
 		return proof, err
 	}
-	current := a.database.Catalog().getReplicatedShardStore()
-	targetRS := targetCatalog.getReplicatedShardStore()
-	targetApply := targetCatalog.getReplicatedApply()
-	currentSS := a.database.Catalog().getShardStore()
-	currentApply := a.database.Catalog().getReplicatedApply()
-	targetSS := targetCatalog.getShardStore()
+	current := catalogHostReplicatedShardStore(a.database.Catalog())
+	targetRS := catalogFileReplicatedShardStore(&targetCatalog)
+	targetApply := catalogFileReplicatedApply(&targetCatalog)
+	currentSS := catalogGetShardStore(a.database.Catalog())
+	currentApply := catalogHostReplicatedApply(a.database.Catalog())
+	targetSS := catalogGetShardStore(targetCatalog.CatalogHost())
 	if current == nil || targetRS == nil ||
 		targetApply == nil || currentSS == nil || currentApply == nil {
 		a.database.RUnlock()
@@ -209,15 +209,16 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		return proof, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
 
-	// TODO(seam): *database / *table staging construction; use driver.NewNameTable when TableHost/CatalogHost staging constructor is exported
-	staged := &database{catalog: targetCatalog, tables: driver.NewNameTable[*table](len(targetIdentity.Relations))}
+	staged := driver.NewStagingDatabase(dataDir, &targetCatalog)
+	stagedOps := driver.DatabaseCoreStoreOps(staged)
 	opened := make([]*table, 0, len(targetIdentity.Relations))
 	defer func() {
 		if handoff != nil && handoff.staged == staged && resultErr == nil {
 			return
 		}
 		for i := len(opened) - 1; i >= 0; i-- {
-			resultErr = errors.Join(resultErr, opened[i].collection.Close(), opened[i].file.Close())
+			th := driver.AsTableHost(opened[i])
+			resultErr = errors.Join(resultErr, th.Durable().Close(), th.File().Close())
 		}
 	}()
 	for ordinal := range targetIdentity.Relations {
@@ -228,43 +229,43 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 				ErrReplicatedSchemaCatalogImage, relation.Table,
 			)
 		}
-		meta := targetCatalog.Tables.get(relation.Table)
+		meta := targetCatalog.Tables.Get(relation.Table)
 		if meta == nil || meta.Storage != relation.Storage || !meta.Materialized {
 			return proof, ErrReplicatedSchemaCatalogImage
 		}
-		staged.dataDir = dataDir
-		path := staged.tablePathForMeta(meta)
+		path := stagedOps.TablePathForMeta(meta)
 		file, openErr := os.OpenFile(path, os.O_RDWR, 0)
 		if openErr != nil {
 			return proof, openErr
 		}
-		// TODO(seam): export TableHost.SetSchema/SetDurable/SetPrimary/File constructor for unpublished relation staging in sql/driver/cluster_seam_store.go
-		candidate := &table{meta: meta, file: file}
-		candidate.schema, openErr = meta.Schema.compile()
+		schema, openErr := compileSchemaMeta(meta.Schema)
 		if openErr != nil {
 			_ = file.Close()
 			return proof, openErr
 		}
-		options := driver.AsTableHost(candidate).DurableOptions()
+		candidate := driver.NewStagingTable(meta, schema, file, nil)
+		candHost := driver.AsTableHost(candidate)
+		options := candHost.DurableOptions()
 		options.Indexes = nil
-		candidate.collection, openErr = durable.Open(file, options)
+		collection, openErr := durable.Open(file, options)
 		if openErr != nil {
 			_ = file.Close()
 			return proof, openErr
 		}
+		candHost.SetCollection(collection)
 		if relation.Kind == ReplicatedShardRelationJSON {
-			candidate.primary, openErr = vibejson.CompilePointer(meta.PrimaryKey)
-			if openErr != nil {
-				_ = candidate.collection.Close()
+			// TODO(seam): TableHost.SetPrimary not yet exported; validate pointer compilation here (primary pointer is unused by downstream AuditSchemaImages)
+			if _, openErr = vibejson.CompilePointer(meta.PrimaryKey); openErr != nil {
+				_ = collection.Close()
 				_ = file.Close()
 				return proof, openErr
 			}
 		}
-		staged.tables.set(relation.Table, candidate)
+		stagedOps.SetTable(relation.Table, candHost)
 		opened = append(opened, candidate)
 	}
 	applyIdentity := targetApply.identity()
-	relations, err := replicatedApplyRelations(targetIdentity, applyIdentity, staged, a)
+	relations, err := replicatedApplyRelations(targetIdentity, applyIdentity, stagedOps, a)
 	if err != nil {
 		return proof, err
 	}
@@ -274,7 +275,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		identities = make([]durable.ImageIdentity, len(opened))
 		for i, candidate := range opened {
 			var ok bool
-			identities[i], ok = candidate.collection.DurableImageIdentity()
+			identities[i], ok = driver.AsTableHost(candidate).Durable().DurableImageIdentity()
 			if !ok {
 				return proof, ErrReplicatedSchemaCatalogImage
 			}
@@ -292,7 +293,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		return proof, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	for i := range identities {
-		if !opened[i].collection.MatchesDurableImage(identities[i]) {
+		if !driver.AsTableHost(opened[i]).Durable().MatchesDurableImage(identities[i]) {
 			return proof, driver.ErrTransactionConflict
 		}
 	}

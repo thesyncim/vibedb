@@ -113,7 +113,6 @@ func openDistributedTargetState(src []byte) (revision uint64, rowsAffected int64
 
 // OpenDistributedTransactionJournal opens the shard-local transaction journal
 // next to this catalog's owned table storage.
-// TODO(seam): Database.ConnectorHost() is exported; remove stale comment.
 func OpenDistributedTransactionJournal(d *sqldriver.Database) (*replread.DistributedTxnJournal, error) {
 	if d == nil {
 		return nil, sqldriver.ErrDatabaseClosed
@@ -184,40 +183,13 @@ func CommitDistributedTarget(
 	expectedRevision uint64,
 	rowsAffected int64,
 ) (int64, error) {
-	// TODO(seam): Session unexported live/current/state/conn/tx/distributedTarget are not exposed.
-	if err := s.live(); err != nil {
-		return 0, err
-	}
-	if s.current != nil {
-		return 0, sqldriver.ErrCursorOpen
-	}
-	if s.State() != sqldriver.SessionInTransaction || s.conn.tx == nil {
-		return 0, sqldriver.ErrNoTransaction
-	}
-	meta, err := replread.NewDistributedTargetCommit(id, expectedRevision, rowsAffected)
-	if err != nil {
-		return 0, err
-	}
-	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
-		s.state = sqldriver.SessionFailedTransaction
-		return 0, err
-	}
-	commit := &distributedTargetCommit{
-		id:           meta.ID,
-		revision:     meta.Revision,
-		rowsAffected: meta.RowsAffected,
-		documentBuf:  meta.DocumentBuf,
-	}
-	commit.document = commit.documentBuf[:len(meta.Document)]
-	tx := s.conn.tx
-	tx.distributedTarget = commit
-	err = tx.Commit()
-	s.state = sqldriver.SessionIdle
-	if errors.Is(err, errDistributedAlreadyApplied) {
-		return commit.rowsAffected, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	return rowsAffected, nil
+	return sqldriver.RunDistributedTargetCommit(s, ctx, func() (*sqldriver.DistributedTargetCommit, int64, error) {
+		meta, err := replread.NewDistributedTargetCommit(id, expectedRevision, rowsAffected)
+		if err != nil {
+			return nil, 0, err
+		}
+		return sqldriver.NewDistributedTargetCommit(
+			meta.ID, meta.Revision, meta.RowsAffected, meta.Document,
+		), rowsAffected, nil
+	}, errDistributedAlreadyApplied)
 }

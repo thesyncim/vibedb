@@ -50,7 +50,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := sqldriver.DriverCachedReplicatedStore(a.database)
+	base := cachedReplicatedStore(a.database)
 	baseCut := cut.BaseDataCut()
 	if base == nil || baseCut == nil || !a.machine.OwnsAsOfReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
@@ -101,7 +101,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := sqldriver.DriverCachedReplicatedStore(a.database)
+	base := cachedReplicatedStore(a.database)
 	if base == nil || !a.machine.OwnsDataReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return nil, ErrReplicatedApplyMismatch

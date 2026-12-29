@@ -12,7 +12,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -33,7 +32,7 @@ var learnerInstallFaultHook func(learnerInstallFaultPoint) error
 var (
 	learnerInstallCloseStage    = (*clusterdriver.ReplicatedSnapshotStage).Close
 	learnerInstallCloseApply    = (*clusterdriver.ReplicatedApply).Close
-	learnerInstallCloseDatabase = (*sqldriver.Database).Close
+	learnerInstallCloseDatabase = (*clusterdriver.Database).Close
 	learnerInstallCloseWAL      = (*raftstore.Store).Close
 	learnerInstallCloseRuntime  = (*raftmember.Runtime).Close
 )
@@ -53,7 +52,7 @@ type LearnerInstallSettlement struct {
 	mu       sync.Mutex
 	stage    *clusterdriver.ReplicatedSnapshotStage
 	apply    *clusterdriver.ReplicatedApply
-	database *sqldriver.Database
+	database *clusterdriver.Database
 	wal      *raftstore.Store
 	runtime  *raftmember.Runtime
 }
@@ -68,7 +67,7 @@ type LearnerInstallSettlement struct {
 // bootstrap journal.
 type NodeLearnerInstallFunc func(
 	context.Context, Descriptor, replicatedstate.SnapshotArtifactManifest, *pb.Snapshot,
-	*sqldriver.Database, *clusterdriver.ReplicatedApply,
+	*clusterdriver.Database, *clusterdriver.ReplicatedApply,
 ) (raftmember.RuntimeIdentity, error)
 
 // Close retries cleanup of the exact retained owner. It is monotonic: a
@@ -120,7 +119,7 @@ type LearnerInstallPlan struct {
 	Repository *Repository
 	Descriptor Descriptor
 	Cursor     *replicatedstate.SnapshotCursorStore
-	Database   *sqldriver.Database
+	Database   *clusterdriver.Database
 	// Context and Budget carry cancellation and node-wide pacing into the
 	// target-side artifact stage. Context is optional for legacy callers.
 	Context context.Context

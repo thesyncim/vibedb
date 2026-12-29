@@ -211,13 +211,13 @@ func (s *ReplicatedChildStage) Close() error {
 	}
 	connector.Lock()
 	core.Lock()
-	// TODO(seam): DriverStoreOps does not expose ReplicatedChildStageClaim()/SetReplicatedChildStageClaim() or unlocked connector.release().
-	if core.Core().getReplicatedChildStageClaim() != s || !connector.Exclusive() {
+	curClaim, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim).(*ReplicatedChildStage)
+	if curClaim != s || !connector.Exclusive() {
 		core.Unlock()
 		connector.Unlock()
 		return ErrReplicatedChildStageClosed
 	}
-	core.Core().setReplicatedChildStageClaim(nil)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim, nil)
 	connector.SetExclusive(false)
 	s.closed = true
 	s.stage = nil

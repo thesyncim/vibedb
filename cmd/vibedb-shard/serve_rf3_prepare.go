@@ -13,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
 	"github.com/thesyncim/vibedb/pkg/dbimage"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"net"
 	"path/filepath"
 	"slices"
@@ -29,7 +28,7 @@ type preparedRF3Group struct {
 	wal                *raftstore.Store
 	nodeLog            *raftstore.GroupView
 	nodeOwner          *rf3NodeOwner
-	database           *sqldriver.Database
+	database           *clusterdriver.Database
 	apply              *clusterdriver.ReplicatedApply
 	publication        raftmodel.Publication
 	restoreOperation   [32]byte

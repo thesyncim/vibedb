@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -131,7 +130,7 @@ type rf3NodeAdoption struct {
 
 // Prove the SQL binding and apply capacity before either allocating a new
 // incarnation or reopening the one certified by a snapshot registration.
-func (owner *rf3NodeOwner) validateAdoption(group *raftstore.GroupView, database *sqldriver.Database,
+func (owner *rf3NodeOwner) validateAdoption(group *raftstore.GroupView, database *clusterdriver.Database,
 	apply *clusterdriver.ReplicatedApply,
 ) (rf3NodeAdoption, error) {
 	if owner == nil || group == nil || database == nil || apply == nil {
@@ -159,7 +158,7 @@ func (owner *rf3NodeOwner) validateAdoption(group *raftstore.GroupView, database
 	return rf3NodeAdoption{bound: bound, logKey: expected.LogKey, profile: profile}, nil
 }
 
-func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *sqldriver.Database, apply *clusterdriver.ReplicatedApply) (*raftmember.Runtime, error) {
+func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply) (*raftmember.Runtime, error) {
 	adoption, err := owner.validateAdoption(group, database, apply)
 	if err != nil {
 		return nil, err
@@ -196,7 +195,7 @@ func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *sqldriver
 // counter after the directory has committed it.
 func (owner *rf3NodeOwner) registerAndAdoptDynamic(
 	descriptor raftstore.GroupDescriptor, snapshot *pb.Snapshot, expectedIncarnation uint64,
-	database *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 ) (*raftmember.Runtime, error) {
 	if owner == nil || owner.store == nil || owner.sequencer == nil || database == nil || apply == nil ||
 		snapshot == nil || expectedIncarnation == 0 || descriptor.LogKey != 0 {
@@ -281,7 +280,7 @@ func (owner *rf3NodeOwner) descriptorRetired(ctx context.Context, descriptor raf
 // already durably contains the certified snapshot and exact incarnation, so
 // this method must not mint another incarnation while recovering a retry.
 func (owner *rf3NodeOwner) adoptRegistered(
-	group *raftstore.GroupView, database *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	group *raftstore.GroupView, database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 ) (*raftmember.Runtime, error) {
 	adoption, err := owner.validateAdoption(group, database, apply)
 	if err != nil {
@@ -300,7 +299,7 @@ func (owner *rf3NodeOwner) adoptRegistered(
 	}, database, apply)
 }
 
-func (owner *rf3NodeOwner) bindRuntime(identity raftmember.RuntimeIdentity, database *sqldriver.Database,
+func (owner *rf3NodeOwner) bindRuntime(identity raftmember.RuntimeIdentity, database *clusterdriver.Database,
 	apply *clusterdriver.ReplicatedApply,
 ) (*raftmember.Runtime, error) {
 	persistence, err := raftmember.BindNodeRuntimePersistence(owner.store, owner.sequencer, identity)

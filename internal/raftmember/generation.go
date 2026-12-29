@@ -6,7 +6,6 @@ import (
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -84,7 +83,7 @@ func OpenBoundSQLWithApplyForGenerationActivation(
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	binding, bootstrap, err := pendingGenerationApplyPrerequisites(wal, authority)
 	if err != nil {
 		return nil, nil, err

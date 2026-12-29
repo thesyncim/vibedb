@@ -362,7 +362,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 					return err
 				}
 			}
-			if err := src.VerifyDeclaration(decl.CreateTable, tables); err != nil {
+			if err := clusterdriver.ImageTableVerifyDeclaration(src, decl.CreateTable, tables); err != nil {
 				return fmt.Errorf("table %q: %w", decl.Table, err)
 			}
 			image := src.File
@@ -480,7 +480,7 @@ func verifyMember(src sqldriver.ImageTable, name, member string, image dbimage.F
 	if err = id.UnmarshalJSON(raw); err != nil {
 		return err
 	}
-	if id.UserTable != name || checkSchema && !src.Matches(id) {
+	if id.UserTable != name || checkSchema && !clusterdriver.ImageTableMatches(src, id) {
 		return fmt.Errorf("incompatible schema or indexes for %q", name)
 	}
 	if image.Path != "" {

@@ -9,7 +9,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
@@ -21,7 +20,7 @@ import (
 func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, *sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, *clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if err := validateRF3RecoveryLog(wal); err != nil {
 		return base, applyID, nil, nil, err
 	}

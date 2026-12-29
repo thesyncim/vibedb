@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/restoreservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -452,7 +451,7 @@ func (f *restoreReplicaFactory) binding(
 func (f *restoreReplicaFactory) openOrCreateRoot(
 	path, allocationPath string, operation clusterrestore.Operation, group uint32, replica uint8,
 	binding clusterdriver.ReplicatedShardStoreBinding,
-) (restoreReplicaAllocation, *sqldriver.Database, clusterdriver.ReplicatedShardStoreIdentity, error) {
+) (restoreReplicaAllocation, *clusterdriver.Database, clusterdriver.ReplicatedShardStoreIdentity, error) {
 	allocation, found, err := readRestoreAllocation(allocationPath, operation, group, replica)
 	if err != nil {
 		return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
@@ -514,7 +513,7 @@ func (f *restoreReplicaFactory) openOrCreateRoot(
 	return allocation, database, identity, nil
 }
 
-func executeRestoreDDLs(database *sqldriver.Database, ddls []string) error {
+func executeRestoreDDLs(database *clusterdriver.Database, ddls []string) error {
 	session, err := database.NewSession(context.Background())
 	if err != nil {
 		return err
@@ -575,7 +574,7 @@ func restoreRF3Bootstrap(operation clusterrestore.Operation, group uint32, templ
 }
 
 func recoverRestoreReplica(
-	ctx context.Context, receiptPath string, database *sqldriver.Database, identity clusterdriver.ReplicatedShardStoreIdentity,
+	ctx context.Context, receiptPath string, database *clusterdriver.Database, identity clusterdriver.ReplicatedShardStoreIdentity,
 	options clusterdriver.ReplicatedApplyOptions, bootstrap *pb.Snapshot,
 	operation clusterrestore.Operation, group uint32, replica uint8,
 	source replicatedstate.SnapshotArtifactManifest,

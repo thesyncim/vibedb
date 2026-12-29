@@ -1,5 +1,3 @@
-//go:build norepl
-
 package driver
 
 import (
@@ -16,16 +14,15 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-// Standalone norepl builds intentionally omit Raft, replicatedstate, protobuf,
-// rangesplit, requestledger, distributedtxn, and schemachange. Any attempt to
-// open or decode replicated shard metadata fails closed with errNoReplBuild.
-
+// Core standalone defaults and sentinel errors for optional cluster bindings.
+// Zero cluster packages are imported here; clusterdriver registers its
+// implementation via RegisterClusterSeam.
 var (
-	errNoReplBuild = errors.New("vibedb: replication support is disabled in norepl builds")
+	errNoReplBuild = errors.New("vibedb: replication support is disabled in standalone core")
 
 	ErrShardStoreUnbound                    = errors.New("vibedb: SQL catalog is not initialized as a shard store")
 	ErrShardStoreIdentityMismatch           = errors.New("vibedb: shard store identity mismatch")
@@ -219,8 +216,11 @@ func lockReplicatedWriter(o ReplicatedOpenOptions, file *os.File) error {
 type replicatedPointExecution struct{}
 
 type distributedTargetCommit struct {
-	id       [32]byte
-	document []byte
+	id           [16]byte
+	revision     uint64
+	rowsAffected int64
+	documentBuf  [128]byte
+	document     []byte
 }
 
 type shardStoreIdentityVibe ShardStoreIdentity
@@ -228,7 +228,6 @@ type shardStoreIdentityVibe ShardStoreIdentity
 func (*shardStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
 }
-
 func (*shardStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	return c, errNoReplBuild
 }
@@ -238,7 +237,6 @@ type shardStoreFenceVibe ShardStoreFence
 func (*shardStoreFenceVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
 }
-
 func (*shardStoreFenceVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	return c, errNoReplBuild
 }
@@ -246,7 +244,6 @@ func (*shardStoreFenceVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson
 func decodeShardStoreIdentityVibe(*vibejson.DecodeCursor, *ShardStoreIdentity) error {
 	return errNoReplBuild
 }
-
 func decodeShardStoreFenceVibe(*vibejson.DecodeCursor, *ShardStoreFence) error {
 	return errNoReplBuild
 }
@@ -258,7 +255,6 @@ type replicatedStoreIdentityVibe struct {
 func (v *replicatedStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
 }
-
 func (v *replicatedStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	return c, errNoReplBuild
 }
@@ -270,7 +266,6 @@ type replicatedApplyMetaVibe struct {
 func (v *replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
 }
-
 func (v *replicatedApplyMetaVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	return c, errNoReplBuild
 }
@@ -280,24 +275,31 @@ func (d *database) replicatedCapturePath(*replicatedApplyMeta) string { return "
 func (d *database) replicatedRelationPath(string) string              { return "" }
 func (d *database) distributedTransactionStatePath() string           { return "" }
 func (t *tx) checkDistributedTargetLocked() error                     { return nil }
+
 func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (*rows, error) {
-	return nil, errNoReplBuild
+	return nil, ErrReplicatedReadReuseUnsupported
 }
 
 func validateShardStoreIdentity(ShardStoreIdentity) error { return errNoReplBuild }
 func validateShardStoreFence(ShardStoreFence) error       { return errNoReplBuild }
+
 func validateReplicatedCatalog(c catalogFile) error {
+	if codec := currentClusterCodec(); codec != nil {
+		return codec.ValidateCatalogExtensions(c.catalogHost())
+	}
 	if c.hasAnyClusterMetadata() {
 		return errNoReplBuild
 	}
 	return nil
 }
+
 func (d *database) validateReplicatedCatalog() error {
-	if d != nil && (d.catalog.hasReplicatedShardStore() || d.catalog.hasReplicatedApply() || d.catalog.hasReplicatedChildApply()) {
-		return errNoReplBuild
+	if d == nil {
+		return nil
 	}
-	return nil
+	return validateReplicatedCatalog(d.catalog)
 }
+
 func (*replicatedApplyMeta) validate(*ReplicatedShardStoreIdentity) error {
 	return errNoReplBuild
 }
@@ -319,6 +321,13 @@ func validateDistributedTransactionStateTable(*durable.Table) error { return err
 func validateReplicatedApplyTable(*durable.Table, struct{}, replicatedStoreSidecars) error {
 	return errNoReplBuild
 }
+func decodeReplicatedStoreIdentityVibe(*vibejson.DecodeCursor, *ReplicatedShardStoreIdentity) error {
+	return errNoReplBuild
+}
+func decodeReplicatedApplyMetaVibe(*vibejson.DecodeCursor, *replicatedApplyMeta) error {
+	return errNoReplBuild
+}
+
 func setReadPreparationCancellation(parser *sqlast.Parser, ctx context.Context, cancel *query.CancelFlag) {
 	if ctx.Done() == nil && cancel == nil {
 		return
@@ -332,20 +341,6 @@ func setReadPreparationCancellation(parser *sqlast.Parser, ctx context.Context, 
 		}
 		return nil
 	})
-}
-func appendReplicatedHexString(w vibejson.TrustedAppender, _ []byte) vibejson.TrustedAppender {
-	return w.RawUnchecked(`""`)
-}
-func decodeReplicatedLowerHex(*vibejson.DecodeCursor, []byte, string, string) error {
-	return errNoReplBuild
-}
-func requireReplicatedFields(uint64, []string, string) error { return errNoReplBuild }
-
-func decodeReplicatedStoreIdentityVibe(*vibejson.DecodeCursor, *ReplicatedShardStoreIdentity) error {
-	return errNoReplBuild
-}
-func decodeReplicatedApplyMetaVibe(*vibejson.DecodeCursor, *replicatedApplyMeta) error {
-	return errNoReplBuild
 }
 
 type relationDigestScratch struct {
@@ -379,6 +374,11 @@ var relationDigestPool = memlife.NewPool[relationDigestScratch](func() *relation
 	return true
 })
 
-func (*schemaMeta) replicatedDigest() [sha256.Size]byte {
+func (m *schemaMeta) replicatedDigest() [sha256.Size]byte {
+	if seam := currentClusterSeam(); seam != nil {
+		if sd, ok := seam.(interface{ SchemaDigest(*SchemaMeta) [32]byte }); ok {
+			return sd.SchemaDigest(m)
+		}
+	}
 	return [sha256.Size]byte{}
 }

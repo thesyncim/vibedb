@@ -26,7 +26,7 @@ func (d *Database) reserveReplicatedChildApply(
 	if err := meta.validate(&expected); err != nil {
 		return err
 	}
-	if d == nil || d.connector == nil {
+	if d == nil || d.ConnectorHost() == nil {
 		return sqldriver.ErrDatabaseClosed
 	}
 	adapter := &childReservationHostAdapter{d: d, meta: meta, reserved: reserved}
@@ -37,7 +37,7 @@ func (d *Database) reserveReplicatedChildApply(
 func (d *Database) ReplicatedChildApplyReservation(
 	expected ReplicatedShardStoreIdentity,
 ) (ReplicatedApplyIdentity, bool, error) {
-	if d == nil || d.connector == nil {
+	if d == nil || d.ConnectorHost() == nil {
 		return ReplicatedApplyIdentity{}, false, sqldriver.ErrDatabaseClosed
 	}
 	adapter := &childReservationHostAdapter{d: d}

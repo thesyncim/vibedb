@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -51,7 +50,7 @@ type LocalChildLifecycleOptions struct {
 	Child    uint8
 	Replica  *ChildReplicaTarget
 	Stage    *clusterdriver.ReplicatedChildStage
-	Database *sqldriver.Database
+	Database *clusterdriver.Database
 
 	StaticBootstrap *pb.Snapshot
 	ArtifactOptions replicatedstate.SnapshotArtifactOptions

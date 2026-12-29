@@ -27,12 +27,11 @@ func (a *ReplicatedApply) observeMutationAttempt(
 			!(a.attemptState == replicatedAttemptBatch && updateErr == nil)) {
 		return
 	}
-	// TODO(seam): TableHost does not expose table.conflicts (recordWriteIfNoActive / recordBinary).
-	if a.table.conflicts.recordWriteIfNoActive() {
+	if a.table.RecordWriteIfNoActive() {
 		return
 	}
 	a.attemptKeys.keys = keys
-	a.table.conflicts.recordBinary(&a.attemptKeys)
+	a.table.RecordBinary(&a.attemptKeys)
 	a.attemptKeys.keys = replapply.AttemptedMutationKeys{}
 }
 

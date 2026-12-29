@@ -17,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3SchemaOwner interface {
@@ -27,7 +26,7 @@ type rf3SchemaOwner interface {
 	QuiesceSchemaGeneration(context.Context, raftservice.ServingFence, []byte) error
 	QuiesceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error
 	FenceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error
-	InstallSchemaGeneration(context.Context, raftmember.GroupKey, *sqldriver.Database,
+	InstallSchemaGeneration(context.Context, raftmember.GroupKey, *clusterdriver.Database,
 		*clusterdriver.ReplicatedApply, clusterdriver.ReplicatedShardStoreIdentity,
 		clusterdriver.ReplicatedApplyIdentity) error
 }

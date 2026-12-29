@@ -8,7 +8,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/pkg/hlc"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -422,7 +421,7 @@ func (host *Host) ObserveSchemaTransition(
 // group and resumes its existing Raft runtime without reconstructing RawNode.
 func (host *Host) InstallSQLGeneration(
 	key raftmember.GroupKey,
-	database *sqldriver.Database,
+	database *clusterdriver.Database,
 	apply *clusterdriver.ReplicatedApply,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,

@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -247,7 +246,7 @@ type ownerRequest struct {
 	install               ExecutionGroup
 	pointReadSlot         *pointReadViewSlot
 	registryChange        func(func(func()) error) error
-	database              *sqldriver.Database
+	database              *clusterdriver.Database
 	apply                 *clusterdriver.ReplicatedApply
 	schemaSQL             clusterdriver.ReplicatedShardStoreIdentity
 	schemaApply           clusterdriver.ReplicatedApplyIdentity
@@ -583,7 +582,7 @@ type ownerHost interface {
 	FenceCommittedSchemaGeneration(raftmember.GroupKey) error
 	ObserveSchemaTransition(raftmember.GroupKey, []byte) (uint64, bool, error)
 	InstallSQLGeneration(
-		raftmember.GroupKey, *sqldriver.Database, *clusterdriver.ReplicatedApply,
+		raftmember.GroupKey, *clusterdriver.Database, *clusterdriver.ReplicatedApply,
 		clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity,
 	) error
 	RunOne() (multiraft.Progress, bool, error)

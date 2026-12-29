@@ -8,8 +8,8 @@ type replSnapshotAuthHost struct {
 	a *ReplicatedApply
 }
 
-func (h replSnapshotAuthHost) RLock()                  { h.a.database.mu.RLock() }
-func (h replSnapshotAuthHost) RUnlock()                { h.a.database.mu.RUnlock() }
+func (h replSnapshotAuthHost) RLock()                  { h.a.database.RLock() }
+func (h replSnapshotAuthHost) RUnlock()                { h.a.database.RUnlock() }
 func (h replSnapshotAuthHost) CheckReadyLocked() error { return h.a.checkLocked() }
 func (h replSnapshotAuthHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()

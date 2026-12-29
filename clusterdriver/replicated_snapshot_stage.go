@@ -57,9 +57,9 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	}
 	core.Lock()
 	defer core.Unlock()
-	// TODO(seam): DriverStoreOps does not expose claim getters/setters (*Claim()).
-	if core.Closed() || core.Core().getReplicatedApplyClaim() != nil || core.Core().getReplicatedChildStageClaim() != nil ||
-		core.Core().getReplicatedSnapshotStageClaim() != nil {
+	if core.Closed() || core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim) != nil {
 		return activation, false, ErrReplicatedSnapshotStageBusy
 	}
 	if core.CheckpointGroup() == nil {
@@ -75,9 +75,9 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if core.CheckpointGroup().SeedActivationPending() {
 		return activation, false, nil
 	}
-	if core.Catalog().getReplicatedShardStore() == nil ||
-		!core.Catalog().getReplicatedShardStore().Equal(expected) ||
-		core.Catalog().getReplicatedApply() == nil ||
+	if rs := catalogGetReplicatedShardStore(core.Catalog()); rs == nil ||
+		!rs.Equal(expected) ||
+		catalogGetReplicatedApply(core.Catalog()) == nil ||
 		manifest.State.Binding != replicatedStateBindingAt(expected, applyOptions.Placement.Range) ||
 		!equalWALBaseManifestShape(manifest, expected) {
 		return activation, false, fmt.Errorf("%w: durable activation identity", ErrReplicatedSnapshotStageProof)
@@ -128,10 +128,10 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	}
 	claim.machine = machine
 	claim.activationBasePending = certificate.Digest
-	core.Core().setReplicatedApplyClaim(claim)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, claim)
 	core.SetReplicatedSeedPending(true)
 	connector.SetExclusive(true)
-	connector.IncrementRefs()
+	connector.AddRef()
 	return ReplicatedChildActivation{Apply: claim, ApplyIdentity: identity,
 		SnapshotBase: snapshotBase, ArtifactManifest: repldriver.OwnedSnapshotManifest(manifest)}, true, nil
 }
@@ -160,13 +160,15 @@ func (h replSnapshotStageHost) DriverUnlock()    { h.stage.database.Unlock() }
 
 func (h replSnapshotStageHost) ActiveForActivate() bool {
 	c, core := h.stage.owner, h.stage.database
-	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
+	snapClaim, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim).(*ReplicatedSnapshotStage)
+	applyClaim, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim).(*ReplicatedApply)
 	return !c.Closed() && c.Driver() == core && c.Exclusive() && c.Refs() == 1 &&
-		!core.Closed() && core.Core().getReplicatedSnapshotStageClaim() == h.stage && core.Core().getReplicatedApplyClaim() == nil
+		!core.Closed() && snapClaim == h.stage && applyClaim == nil
 }
 
 func (h replSnapshotStageHost) ActiveForClose() bool {
-	return h.stage.database.Core().getReplicatedSnapshotStageClaim() == h.stage && h.stage.owner.Exclusive()
+	snapClaim, _ := h.stage.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim).(*ReplicatedSnapshotStage)
+	return snapClaim == h.stage && h.stage.owner.Exclusive()
 }
 
 func (h replSnapshotStageHost) ApplyTable() *durable.Table {
@@ -212,12 +214,12 @@ func (h replSnapshotStageHost) CommitActivation(claimAny any, machine *repldrive
 	claim := claimAny.(*ReplicatedApply)
 	claim.machine = machine
 	claim.activationBasePending = activationBaseDigest
-	h.stage.database.Core().setReplicatedSnapshotStageClaim(nil)
-	h.stage.database.Core().setReplicatedApplyClaim(claim)
+	h.stage.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim, nil)
+	h.stage.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, claim)
 	h.stage.database.SetReplicatedSeedPending(true)
 }
 func (h replSnapshotStageHost) ClearClaim() {
-	h.stage.database.Core().setReplicatedSnapshotStageClaim(nil)
+	h.stage.database.SetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim, nil)
 	h.stage.owner.SetExclusive(false)
 }
 func (h replSnapshotStageHost) Release() error {
@@ -267,12 +269,13 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	}
 	core.Lock()
 	defer core.Unlock()
-	if core.Closed() || core.Core().getReplicatedApplyClaim() != nil ||
-		core.Core().getReplicatedChildStageClaim() != nil || core.Core().getReplicatedSnapshotStageClaim() != nil {
+	if core.Closed() || core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim) != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageBusy
 	}
-	if core.Catalog().getReplicatedShardStore() == nil ||
-		!core.Catalog().getReplicatedShardStore().Equal(expected) {
+	if rs := catalogGetReplicatedShardStore(core.Catalog()); rs == nil ||
+		!rs.Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if err := core.SettleCatalogLocked(); err != nil {
@@ -285,7 +288,7 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if !ok || t == nil || t.Durable() == nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	if core.Catalog().getReplicatedApply() == nil {
+	if catalogGetReplicatedApply(core.Catalog()) == nil {
 		for ordinal := range expected.Relations {
 			tbl, ok := core.LookupTableHost(expected.Relations[ordinal].Table)
 			if !ok || tbl == nil || tbl.Durable() == nil || tbl.Durable().Len() != 0 {
@@ -375,10 +378,10 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		Ledger:        snapshotLedgerContract(identity),
 	}
 	claim.core = repldriver.NewSnapshotStage(replSnapshotStageHost{stage: claim}, config, stage)
-	core.Core().setReplicatedSnapshotStageClaim(claim)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedSnapshotStageClaim, claim)
 	core.SetReplicatedSeedPending(true)
 	connector.SetExclusive(true)
-	connector.IncrementRefs()
+	connector.AddRef()
 	return claim, identity, nil
 }
 

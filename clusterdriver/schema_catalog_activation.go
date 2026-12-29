@@ -51,9 +51,8 @@ func PublishedReplicatedSchemaActivationIdentity(
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
 	transition, err := schemacat.OpenSchemaTransition(record.command)
-	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() in sql/driver/cluster_seam_schema.go
-	rs := catalog.getReplicatedShardStore()
-	applyMeta := catalog.getReplicatedApply()
+	rs := catalogFileReplicatedShardStore(&catalog)
+	applyMeta := catalogFileReplicatedApply(&catalog)
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
 		transition.ToManifest != image.RelationManifestDigest ||
 		rs == nil || applyMeta == nil {
@@ -194,9 +193,8 @@ func verifyReplicatedSchemaCatalogIdentity(
 	expectedApply ReplicatedApplyIdentity,
 ) error {
 	selected, _, err := openReplicatedSchemaCatalogImage(raw)
-	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() in sql/driver/cluster_seam_schema.go
-	selectedRS := selected.getReplicatedShardStore()
-	selectedApply := selected.getReplicatedApply()
+	selectedRS := catalogFileReplicatedShardStore(&selected)
+	selectedApply := catalogFileReplicatedApply(&selected)
 	if err != nil || selectedRS == nil || selectedApply == nil ||
 		!selectedRS.Equal(expected) || !selectedApply.identity().Equal(expectedApply) {
 		return errors.Join(err, ErrReplicatedSchemaCatalogImage)

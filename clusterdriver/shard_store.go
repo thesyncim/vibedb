@@ -69,9 +69,8 @@ func (c *ShardStoreServingClaim) Close() error {
 			return
 		}
 		core.Lock()
-		// TODO(seam): DriverStoreOps does not expose getServingClaim()/setServingClaim().
-		if core.Core().getServingClaim() == c {
-			core.Core().setServingClaim(nil)
+		if cur, _ := core.GetClusterSlot(sqldriver.ClusterSlotServingClaim).(*ShardStoreServingClaim); cur == c {
+			core.SetClusterSlot(sqldriver.ClusterSlotServingClaim, nil)
 		}
 		core.Unlock()
 		c.database = nil
@@ -202,7 +201,7 @@ func (d *Database) ShardStoreIdentity() (ShardStoreIdentity, error) {
 			core.Path(), ErrDirectWriteFenced,
 		)
 	}
-	shardStore := core.Catalog().getShardStore()
+	shardStore := catalogGetShardStore(core.Catalog())
 	if shardStore == nil {
 		return ShardStoreIdentity{}, &ShardStoreError{
 			Op: "inspect", Path: core.Path(), Err: ErrShardStoreUnbound,
@@ -250,7 +249,8 @@ func (d *Database) claimShardStoreServing(
 		return nil, err
 	}
 	ops, _ := sqldriver.AsDriverStoreOps(host.core)
-	return ops.Core().getServingClaim(), nil
+	claim, _ := ops.GetClusterSlot(sqldriver.ClusterSlotServingClaim).(*ShardStoreServingClaim)
+	return claim, nil
 }
 
 func validateShardStoreBinding(binding ShardStoreBinding) error {

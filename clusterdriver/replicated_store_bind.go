@@ -113,7 +113,7 @@ func (d *Database) bindReplicatedShardStoreCore(
 	)
 	if err != nil {
 		if errors.Is(err, ErrShardStoreUnbound) || errors.Is(err, ErrReplicatedShardStoreIdentityMismatch) {
-			if adapter.core != nil && adapter.core.Catalog().getShardStore() == nil && errors.Is(err, ErrShardStoreUnbound) {
+			if adapter.core != nil && catalogGetShardStore(adapter.core.Catalog()) == nil && errors.Is(err, ErrShardStoreUnbound) {
 				bindLabel := "replicated"
 				if isBundle {
 					bindLabel = "replicated bundle"
@@ -123,7 +123,7 @@ func (d *Database) bindReplicatedShardStoreCore(
 				}
 			}
 			if adapter.core != nil && errors.Is(err, ErrReplicatedShardStoreIdentityMismatch) {
-				if local := adapter.core.Catalog().getShardStore(); local != nil &&
+				if local := catalogGetShardStore(adapter.core.Catalog()); local != nil &&
 					(string(local.Distribution) != binding.Distribution ||
 						string(local.Shard) != binding.Shard ||
 						uint64(local.AllocationGeneration) != binding.AllocationGeneration) {

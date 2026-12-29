@@ -185,8 +185,7 @@ func (a *ReplicatedApply) checkLocked() error {
 		a.database.Closed() {
 		return ErrReplicatedApplyClosed
 	}
-	// TODO(seam): DriverHost does not expose getReplicatedApplyClaim() for singleton claim check.
-	if a.database.getReplicatedApplyClaim() != a {
+	if cur, _ := a.database.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim).(*ReplicatedApply); cur != a {
 		return ErrReplicatedApplyClosed
 	}
 	return nil
@@ -297,8 +296,7 @@ func (a *ReplicatedApply) Close() error {
 		core.Unlock()
 		return nil
 	}
-	// TODO(seam): DriverHost does not expose getReplicatedApplyClaim()/setReplicatedApplyClaim().
-	if core.getReplicatedApplyClaim() != a {
+	if cur, _ := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim).(*ReplicatedApply); cur != a {
 		core.Unlock()
 		return ErrReplicatedApplyClosed
 	}
@@ -320,7 +318,7 @@ func (a *ReplicatedApply) Close() error {
 	}
 	a.closed = true
 	a.wakeWALBaseWaitersLocked()
-	core.setReplicatedApplyClaim(nil)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, nil)
 	core.Unlock()
 	a.readReuseMu.Lock()
 	readReuse := a.readReuse

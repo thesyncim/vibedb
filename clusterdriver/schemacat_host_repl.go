@@ -160,9 +160,8 @@ func (h schemaCatTransitionHost) CheckLocked() error {
 }
 func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64) (schemacat.TransitionSourceState, error) {
 	d := h.a.database
-	// TODO(seam): export CatalogHost / CatalogFile GetReplicatedShardStore() and GetReplicatedApply() in sql/driver/cluster_seam_schema.go
-	base := d.Catalog().getReplicatedShardStore()
-	apply := d.Catalog().getReplicatedApply()
+	base := catalogHostReplicatedShardStore(d.Catalog())
+	apply := catalogHostReplicatedApply(d.Catalog())
 	if base == nil || apply == nil {
 		return schemacat.TransitionSourceState{}, ErrReplicatedSchemaCatalogImage
 	}
@@ -203,13 +202,13 @@ func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64
 }
 func (h schemaCatTransitionHost) VerifySourceCatalogMatchesLocked(sourceRaw []byte, expectedFrom schemacat.Binding, expectedManifest [32]byte) error {
 	h.a.database.RLock()
-	base := *h.a.database.Catalog().getReplicatedShardStore()
-	applyProfile := *h.a.database.Catalog().getReplicatedApply()
+	base := *catalogHostReplicatedShardStore(h.a.database.Catalog())
+	applyProfile := *catalogHostReplicatedApply(h.a.database.Catalog())
 	from := replicatedStateBindingAt(base, applyProfile.Placement.Range)
 	h.a.database.RUnlock()
 	sourceCatalog, sourceImage, err := openReplicatedSchemaCatalogImage(sourceRaw)
-	sourceRS := sourceCatalog.getReplicatedShardStore()
-	sourceApply := sourceCatalog.getReplicatedApply()
+	sourceRS := catalogFileReplicatedShardStore(&sourceCatalog)
+	sourceApply := catalogFileReplicatedApply(&sourceCatalog)
 	if err != nil || sourceImage.SchemaGeneration != expectedFrom.SchemaGeneration ||
 		sourceImage.RelationManifestDigest != expectedManifest || expectedFrom != from ||
 		!sourceRS.Equal(base) ||
@@ -239,7 +238,7 @@ func (h schemaCatDiscardHost) CheckActivationBaseLocked() error {
 func (h schemaCatDiscardHost) Path() string    { return h.a.database.Path() }
 func (h schemaCatDiscardHost) DataDir() string { return h.a.database.DataDir() }
 func (h schemaCatDiscardHost) SchemaGeneration() (uint64, bool) {
-	rs := h.a.database.Catalog().getReplicatedShardStore()
+	rs := catalogGetReplicatedShardStore(h.a.database.Catalog())
 	if rs == nil {
 		return 0, false
 	}
@@ -317,7 +316,7 @@ func (h schemaCatJournalBuildHost) ReadBuildSource(expectedApplied uint64) (stri
 	var unchanged bool
 	if err == nil {
 		source, err = driver.AppendCatalogHostJSON(nil, core.Catalog())
-		generation = core.Catalog().getReplicatedShardStore().RelationSchemaGeneration
+		generation = catalogGetReplicatedShardStore(core.Catalog()).RelationSchemaGeneration
 		unchanged = h.a.machine.ContentUnchangedSince(expectedApplied)
 	}
 	directory := core.DataDir()

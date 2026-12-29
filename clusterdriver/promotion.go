@@ -10,9 +10,9 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-// Matches rejects any change in the physical interpretation of existing pages.
-func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
-	m := t.meta
+// ImageTableMatches rejects any change in the physical interpretation of existing pages.
+func ImageTableMatches(t driver.ImageTable, id ReplicatedShardStoreIdentity) bool {
+	m := t.Meta()
 	if m == nil || len(id.Relations) != 1 {
 		return false
 	}
@@ -39,7 +39,6 @@ func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.
 	if err != nil {
 		return nil, nil, zero, err
 	}
-	// TODO(seam): use driver.ImageTable once clusterdriver promotion helpers accept it or expose ImageTable alias/wrapper in clusterdriver
 	apply, identity, err := db.openReplicatedApplyWithSchemaAudit(id, bootstrap, options, nil, nil, image.Rows)
 	if err != nil {
 		return nil, nil, zero, errors.Join(err, db.Close())
@@ -59,9 +58,8 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	if err = validateReplicatedCatalog(c); err != nil {
 		return image, store, apply, err
 	}
-	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() (or replicated metadata decode helpers) in sql/driver/cluster_seam_schema.go
-	store = *c.getReplicatedShardStore()
-	applyMeta := c.getReplicatedApply()
+	store = *catalogFileReplicatedShardStore(&c)
+	applyMeta := catalogFileReplicatedApply(&c)
 	apply = applyMeta.identity()
 	if err = validateReplicatedApplyIdentity(apply, store); err != nil {
 		return image, store, apply, err

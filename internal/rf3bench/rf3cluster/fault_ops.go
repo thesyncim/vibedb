@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // TransferLeader forces a real Raft leadership change on an active range by
@@ -227,7 +226,7 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 	type reopenRes struct {
 		r        *rangeInfo
 		prev     *nodeShardMeta
-		db       *sqldriver.Database
+		db       *clusterdriver.Database
 		apply    *clusterdriver.ReplicatedApply
 		identity raftmember.RuntimeIdentity
 		err      error

@@ -42,7 +42,7 @@ type MemberOptions struct {
 // three handles to raftmember.AdoptRuntime.
 type PreparedMember struct {
 	WAL           *raftstore.Store
-	Database      *sqldriver.Database
+	Database      *clusterdriver.Database
 	Apply         *clusterdriver.ReplicatedApply
 	Base          clusterdriver.ReplicatedShardStoreIdentity
 	ApplyIdentity clusterdriver.ReplicatedApplyIdentity

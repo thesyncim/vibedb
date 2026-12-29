@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/pkg/hlc"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ExecutionLane is a narrow single-owner view of one lane. Group-addressed
@@ -288,7 +287,7 @@ func (lane *ExecutionLane) ObserveSchemaTransition(key raftmember.GroupKey, comm
 }
 
 func (lane *ExecutionLane) InstallSQLGeneration(
-	key raftmember.GroupKey, database *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	key raftmember.GroupKey, database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {

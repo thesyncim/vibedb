@@ -10,7 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 var (
@@ -784,7 +783,7 @@ func OpenBoundSQLWithApplyRecoveringGeneration(
 	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
 	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	opening ...clusterdriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if wal == nil {
 		return nil, nil, ErrWALUnavailable
 	}

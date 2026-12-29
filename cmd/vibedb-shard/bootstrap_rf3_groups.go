@@ -26,7 +26,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -38,7 +37,7 @@ type preparedColdRF3Group struct {
 	repository *snapshottransfer.Repository
 	cursor     *replicatedstate.SnapshotCursorStore
 	journal    *snapshottransfer.BootstrapFileJournal
-	database   *sqldriver.Database
+	database   *clusterdriver.Database
 	key        raftstore.Key
 	installer  *coldRF3Installer
 }

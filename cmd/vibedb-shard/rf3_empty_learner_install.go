@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -38,7 +37,7 @@ type rf3DynamicLearnerInstaller struct {
 	installed       *raftmember.RuntimeIdentity
 	recovery        *nodecontrol.BootstrapReadReply
 	settlement      snapshottransfer.LearnerInstallSettlement
-	database        *sqldriver.Database
+	database        *clusterdriver.Database
 }
 
 func (installer *rf3DynamicLearnerInstaller) close() error {
@@ -395,7 +394,7 @@ func (installer *rf3DynamicLearnerInstaller) InstallPublishedLearner(
 func (installer *rf3DynamicLearnerInstaller) installNode(
 	ctx context.Context, descriptor snapshottransfer.Descriptor,
 	manifest replicatedstate.SnapshotArtifactManifest, snapshot *pb.Snapshot,
-	database *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 ) (raftmember.RuntimeIdentity, error) {
 	// The callback is entered after snapshottransfer has activated the exact
 	// SQL apply image. Build the node descriptor from that authenticated apply
