@@ -1,10 +1,6 @@
 package planner
 
-import (
-	"fmt"
-	"slices"
-	"strings"
-)
+import "slices"
 
 // JoinType classifies logical and physical join semantics.
 type JoinType uint8
@@ -42,12 +38,6 @@ const (
 	AggCountDistinct
 	AggCustom
 )
-
-// Decomposable reports whether the aggregate can be split into two-phase
-// partial + final aggregation across distributed partitions.
-func (a AggFunc) Decomposable() bool {
-	return a <= AggAvg
-}
 
 // ProjectItem describes one output column produced by OpLogicalProject.
 type ProjectItem struct {
@@ -201,47 +191,6 @@ func cloneUniqueKeys(keys [][]ColumnID) [][]ColumnID {
 		out[i] = slices.Clone(k)
 	}
 	return out
-}
-
-// FormatTree renders a concise multi-line representation of n for EXPLAIN and tests.
-func (n *RelNode) FormatTree() string {
-	var b strings.Builder
-	n.formatTree(&b, 0)
-	return b.String()
-}
-
-func (n *RelNode) formatTree(b *strings.Builder, depth int) {
-	if n == nil {
-		return
-	}
-	b.WriteString(strings.Repeat("  ", depth))
-	b.WriteString(n.Op.String())
-	switch n.Op {
-	case OpLogicalScan:
-		fmt.Fprintf(b, " %s cols=%v filters=%d", n.Table, n.Columns, len(n.PushedFilters))
-		if n.HasPushedLim {
-			fmt.Fprintf(b, " limit=%d", n.PushedLimit)
-		}
-	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin, OpLogicalMarkJoin, OpLogicalApply:
-		fmt.Fprintf(b, " (%s)", n.JoinType)
-	case OpLogicalAggregate:
-		fmt.Fprintf(b, " keys=%v aggs=%d", n.GroupKeys, len(n.Aggs))
-		if n.IsSinglePhase {
-			b.WriteString(" [single-phase]")
-		} else if n.IsPartial {
-			b.WriteString(" [partial]")
-		} else if n.IsFinal {
-			b.WriteString(" [final]")
-		}
-	case OpLogicalTopN:
-		fmt.Fprintf(b, " limit=%d offset=%d order=%d", n.Limit, n.Offset, len(n.OrderBy))
-	case OpLogicalLimit:
-		fmt.Fprintf(b, " limit=%d offset=%d", n.Limit, n.Offset)
-	}
-	for _, c := range n.Children {
-		b.WriteByte('\n')
-		c.formatTree(b, depth+1)
-	}
 }
 
 const relCatalogChunkSize = 8

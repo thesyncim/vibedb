@@ -841,15 +841,6 @@ func (s ColumnStatistic) MostCommonAt(i int) (value string, frequency float64, o
 	return s.catalog.string(vf.value), vf.frequency, true
 }
 
-// MostCommonTotal returns the summed frequency of all published heavy hitters.
-func (s ColumnStatistic) MostCommonTotal() float64 {
-	e, ok := s.colEntry()
-	if !ok {
-		return 0
-	}
-	return e.commonTotal
-}
-
 // HistogramCount returns the number of equi-depth histogram buckets for this column.
 func (s ColumnStatistic) HistogramCount() int {
 	e, ok := s.colEntry()

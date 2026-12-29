@@ -19,28 +19,18 @@ const (
 	storeProbeContains
 )
 
-// WhereExistsKeys returns the keys whose root object contains path. path is a
-// decoded top-level member name, matching [Segment.WhereExists].
-func (s Snapshot) WhereExistsKeys(path string) []string {
-	return s.AppendWhereExistsKeys(nil, path)
-}
-
-// AppendWhereExistsKeys is [Snapshot.WhereExistsKeys] with caller-owned
-// result storage. It appends to dst and, given sufficient capacity, performs
-// no heap allocation on either the posting or scan path.
+// AppendWhereExistsKeys returns the keys whose root object contains path,
+// appending to dst. path is a decoded top-level member name, matching
+// [Segment.WhereExists]. Given sufficient capacity, it performs no heap
+// allocation on either the posting or scan path.
 func (s Snapshot) AppendWhereExistsKeys(dst []string, path string) []string {
 	return s.appendWhereKeys(dst, storeProbeExists, path, vibejson.Index{})
 }
 
-// WhereContainsKeys returns the keys whose top-level value at path contains
-// needle according to [Node.Contains]. Invalid JSON returns an error.
-func (s Snapshot) WhereContainsKeys(path string, needle []byte) ([]string, error) {
-	return s.AppendWhereContainsKeys(nil, path, needle)
-}
-
-// AppendWhereContainsKeys is [Snapshot.WhereContainsKeys] with caller-owned
-// result storage. It leaves dst unchanged when needle is invalid. Repeated hot
-// paths should build the needle once and call AppendWhereContainsIndexKeys.
+// AppendWhereContainsKeys returns the keys whose top-level value at path
+// contains needle according to [Node.Contains], appending to dst. Invalid JSON
+// returns an error and leaves dst unchanged. Repeated hot paths should build
+// the needle once and call AppendWhereContainsIndexKeys.
 func (s Snapshot) AppendWhereContainsKeys(dst []string, path string, needle []byte) ([]string, error) {
 	index, err := vibejson.ContainsIndex(needle)
 	if err != nil {
@@ -49,17 +39,11 @@ func (s Snapshot) AppendWhereContainsKeys(dst []string, path string, needle []by
 	return s.AppendWhereContainsIndexKeys(dst, path, index), nil
 }
 
-// WhereContainsIndexKeys returns the keys whose top-level value at path
-// contains needle according to [Node.Contains]. A prebuilt needle avoids parse
-// and allocation work across repeated calls.
-func (s Snapshot) WhereContainsIndexKeys(path string, needle vibejson.Index) []string {
-	return s.AppendWhereContainsIndexKeys(nil, path, needle)
-}
-
-// AppendWhereContainsIndexKeys is [Snapshot.WhereContainsIndexKeys] with
-// caller-owned result storage. With sufficient dst capacity it allocates
-// nothing. Build needle once with caller-owned IndexEntry storage when the
-// complete operation must be allocation-free.
+// AppendWhereContainsIndexKeys returns the keys whose top-level value at path
+// contains needle according to [Node.Contains], appending to dst. With
+// sufficient dst capacity it allocates nothing. Build needle once with
+// caller-owned IndexEntry storage when the complete operation must be
+// allocation-free.
 func (s Snapshot) AppendWhereContainsIndexKeys(dst []string, path string, needle vibejson.Index) []string {
 	return s.appendWhereKeys(dst, storeProbeContains, path, needle)
 }
@@ -101,32 +85,14 @@ func (c *Table) AppendWhereExistsKeys(dst []string, path string) []string {
 	return s.AppendWhereExistsKeys(dst, path)
 }
 
-// WhereExistsKeys probes the current snapshot. See the Snapshot method.
-func (c *Table) WhereExistsKeys(path string) []string {
-	s, _ := c.Snapshot()
-	return s.WhereExistsKeys(path)
-}
-
 // AppendWhereContainsKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) AppendWhereContainsKeys(dst []string, path string, needle []byte) ([]string, error) {
 	s, _ := c.Snapshot()
 	return s.AppendWhereContainsKeys(dst, path, needle)
 }
 
-// WhereContainsKeys probes the current snapshot. See the Snapshot method.
-func (c *Table) WhereContainsKeys(path string, needle []byte) ([]string, error) {
-	s, _ := c.Snapshot()
-	return s.WhereContainsKeys(path, needle)
-}
-
 // AppendWhereContainsIndexKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) AppendWhereContainsIndexKeys(dst []string, path string, needle vibejson.Index) []string {
 	s, _ := c.Snapshot()
 	return s.AppendWhereContainsIndexKeys(dst, path, needle)
-}
-
-// WhereContainsIndexKeys probes the current snapshot. See the Snapshot method.
-func (c *Table) WhereContainsIndexKeys(path string, needle vibejson.Index) []string {
-	s, _ := c.Snapshot()
-	return s.WhereContainsIndexKeys(path, needle)
 }

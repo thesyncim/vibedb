@@ -211,7 +211,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 			}
 			if ref.Rec != nil || !storeDocumentTemplateEligible(index) {
 				var ok bool
-				tb.total, ok = storeOwnedDocumentEnd(tb.total, index, ref, narrowKind, narrowWidth, false)
+				tb.total, ok = storeOwnedDocumentEnd(tb.total, index, ref, narrowKind, narrowWidth)
 				if !ok {
 					valid = false
 					return false
@@ -250,7 +250,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 					head++
 				}
 				if !matched && len(tb.candidates) < storeDocumentTemplateLimit {
-					classicEnd, ok := storeOwnedDocumentEnd(tb.total, index, ref, narrowKind, narrowWidth, false)
+					classicEnd, ok := storeOwnedDocumentEnd(tb.total, index, ref, narrowKind, narrowWidth)
 					if !ok {
 						valid = false
 						return false
@@ -301,7 +301,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 				last := len(tb.candidates) - 1
 				if last < 0 || tb.candidates[last].firstRow != row {
 					var ok bool
-					tb.total, ok = storeOwnedDocumentEnd(tb.total, index, ref, narrowKind, narrowWidth, false)
+					tb.total, ok = storeOwnedDocumentEnd(tb.total, index, ref, narrowKind, narrowWidth)
 					if !ok {
 						valid = false
 						return false
@@ -319,7 +319,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 	return tb.templates, tb.layouts, int(tb.total), nil
 }
 
-func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef, narrowKind uint8, narrowWidth uint64, template bool) (uint64, bool) {
+func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef, narrowKind uint8, narrowWidth uint64) (uint64, bool) {
 	if uint64(len(index.Src)) > uint64(math.MaxInt)-start {
 		return 0, false
 	}
@@ -327,14 +327,12 @@ func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef,
 	kind := uint8(persistDocClassic)
 	count, width := len(index.Entries), uint64(unsafe.Sizeof(vibejson.IndexEntry{}))
 	switch {
-	case template:
-		kind, width, count = storeDocumentTemplateMetrics(index)
 	case ref.Narrow:
 		kind, count, width = narrowKind, len(ref.Rec.Fields), narrowWidth
 	case ref.Rec != nil:
 		kind = persistDocWide
 	}
-	return storeOwnedPayloadEnd(end, kind, width, count, template)
+	return storeOwnedPayloadEnd(end, kind, width, count, false)
 }
 
 func storeOwnedPayloadEnd(srcEnd uint64, kind uint8, width uint64, count int, alignEnd bool) (uint64, bool) {

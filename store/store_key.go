@@ -11,8 +11,7 @@ import (
 // table's hash seed and current stable slot. It is a precompiled
 // accessor, not a key: [CompiledKey.String] returns the spelling it was
 // compiled from. Compile it once with [Table.CompileKey] or
-// [Snapshot.CompileKey], then use [Snapshot.GetRawKey] or [Snapshot.GetKey] on
-// repeated reads.
+// [Snapshot.CompileKey], then use [Snapshot.GetRawKey] on repeated reads.
 //
 // A CompiledKey remains correct across updates and snapshots. When its key is
 // still live at the cached stable slot, lookup bypasses both byte hashing and
@@ -102,26 +101,10 @@ func (s Snapshot) GetRawKey(key CompiledKey) (vibejson.RawValue, bool) {
 	return vibejson.RawValue{Src: chunk.Docs.RawAt(ord)}, true
 }
 
-// GetKey returns key's navigable Index through a compiled table lookup. Shape-
-// tape widening has the same one-time allocation behavior as Get.
-func (s Snapshot) GetKey(key CompiledKey) (vibejson.Index, bool) {
-	chunk, ord, ok := s.resolveCompiledKey(key)
-	if !ok {
-		return vibejson.Index{}, false
-	}
-	return chunk.Docs.Doc(ord), true
-}
-
 // GetRawKey is the current-snapshot convenience form of Snapshot.GetRawKey.
 func (c *Table) GetRawKey(key CompiledKey) (vibejson.RawValue, bool) {
 	snap4, _ := c.Snapshot()
 	return snap4.GetRawKey(key)
-}
-
-// GetKey is the current-snapshot convenience form of Snapshot.GetKey.
-func (c *Table) GetKey(key CompiledKey) (vibejson.Index, bool) {
-	snap, _ := c.Snapshot()
-	return snap.GetKey(key)
 }
 
 // AppendRaw appends key's exact JSON spelling to caller-owned storage. It is
@@ -136,24 +119,8 @@ func (s Snapshot) AppendRaw(dst []byte, key []byte) ([]byte, bool) {
 	return append(dst, raw.Bytes()...), true
 }
 
-// AppendRawKey is AppendRaw through a reusable compiled table key.
-func (s Snapshot) AppendRawKey(dst []byte, key CompiledKey) ([]byte, bool) {
-	raw, ok := s.GetRawKey(key)
-	if !ok {
-		return dst, false
-	}
-	return append(dst, raw.Bytes()...), true
-}
-
 // AppendRaw is the current-snapshot convenience form of Snapshot.AppendRaw.
 func (c *Table) AppendRaw(dst []byte, key []byte) ([]byte, bool) {
 	snap2, _ := c.Snapshot()
 	return snap2.AppendRaw(dst, key)
-}
-
-// AppendRawKey is the current-snapshot convenience form of
-// Snapshot.AppendRawKey.
-func (c *Table) AppendRawKey(dst []byte, key CompiledKey) ([]byte, bool) {
-	snap1, _ := c.Snapshot()
-	return snap1.AppendRawKey(dst, key)
 }

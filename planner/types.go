@@ -93,12 +93,6 @@ const (
 	FirstUserOperator Operator = 1024
 )
 
-// IsLogical reports whether o is a built-in logical operator.
-func (o Operator) IsLogical() bool {
-	return (o >= OpLogicalScan && o <= OpLogicalRemoteQuery) ||
-		(o >= OpLogicalUnion && o <= OpLogicalDistinct)
-}
-
 // IsBuiltInPhysical reports whether o is a built-in physical operator.
 func (o Operator) IsBuiltInPhysical() bool {
 	return (o >= OpTableScan && o <= OpBroadcast) ||
@@ -589,36 +583,6 @@ func logicalHasConstants(logical LogicalProperties) bool {
 		}
 	}
 	return false
-}
-
-// CoversGroupKeys reports whether a distributed stream with this Distribution
-// guarantees that all rows sharing the same groupKeys reside on the same
-// partition, allowing single-phase local aggregation without final re-agg.
-func (d Distribution) CoversGroupKeys(groupKeys []ColumnID, equiv *EquivClasses) bool {
-	switch d.Kind {
-	case DistributionSingleton:
-		return true
-	case DistributionHash, DistributionRange:
-		if len(d.Keys) == 0 {
-			return false
-		}
-		// Every distribution key must be covered by groupKeys (distKeys ⊆ groupKeys).
-		for _, dk := range d.Keys {
-			covered := false
-			for _, gk := range groupKeys {
-				if dk == gk || equiv.Equivalent(dk, gk) {
-					covered = true
-					break
-				}
-			}
-			if !covered {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
 }
 
 func distributionSatisfies(provided, required Distribution) bool {

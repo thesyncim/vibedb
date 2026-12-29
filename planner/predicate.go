@@ -193,24 +193,6 @@ func (p *Pred) UsedCols() ColSet {
 	return out
 }
 
-// HasSubquery reports whether p contains any subquery predicate.
-func (p *Pred) HasSubquery() bool {
-	if p == nil {
-		return false
-	}
-	switch p.Kind {
-	case PredExists, PredNotExists, PredInSubquery, PredNotInSubquery:
-		return true
-	case PredAnd, PredOr, PredNot:
-		for i := range p.Kids {
-			if p.Kids[i].HasSubquery() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // RejectsNulls reports whether p definitely evaluates to FALSE or UNKNOWN
 // whenever every column in cols is NULL (used for outer-to-inner join
 // simplification: e.g. LEFT JOIN followed by WHERE right.x = 5 => INNER JOIN).
@@ -246,69 +228,6 @@ func (p *Pred) RejectsNulls(cols ColSet) bool {
 		return p.CustomStrict && p.CustomCols.Overlaps(cols)
 	default:
 		return false
-	}
-}
-
-// RemapCols rewrites column references in p according to mapping. Returns nil
-// if any referenced column is not in mapping.
-func (p *Pred) RemapCols(mapping map[ColumnID]ColumnID) *Pred {
-	if p == nil {
-		return nil
-	}
-	switch p.Kind {
-	case PredTrue, PredFalse:
-		return p.Clone()
-	case PredAnd, PredOr, PredNot:
-		kids := make([]Pred, len(p.Kids))
-		for i := range p.Kids {
-			mapped := p.Kids[i].RemapCols(mapping)
-			if mapped == nil {
-				return nil
-			}
-			kids[i] = *mapped
-		}
-		return &Pred{Kind: p.Kind, Kids: kids}
-	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull, PredLike:
-		dst, ok := mapping[p.Col]
-		if !ok {
-			return nil
-		}
-		cp := p.Clone()
-		cp.Col = dst
-		return cp
-	case PredColEq, PredColCmp:
-		l, okL := mapping[p.Col]
-		r, okR := mapping[p.RightCol]
-		if !okL || !okR {
-			return nil
-		}
-		cp := p.Clone()
-		cp.Col = l
-		cp.RightCol = r
-		return cp
-	case PredCustom:
-		if p.CustomCols.Empty() {
-			return p.Clone()
-		}
-		var newCols ColSet
-		okAll := true
-		p.CustomCols.ForEach(func(c ColumnID) bool {
-			dst, ok := mapping[c]
-			if !ok {
-				okAll = false
-				return false
-			}
-			newCols.Add(dst)
-			return true
-		})
-		if !okAll {
-			return nil
-		}
-		cp := p.Clone()
-		cp.CustomCols = newCols
-		return cp
-	default:
-		return nil
 	}
 }
 
