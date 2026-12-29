@@ -7,8 +7,6 @@ import (
 	"math/big"
 	"strconv"
 	"sync/atomic"
-
-	"github.com/thesyncim/vibedb/internal/filterterm"
 )
 
 const (
@@ -358,23 +356,7 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 				return nil
 			}
 
-			d := filterterm.ParseDecimal(value.num)
-			digitCount := len(d.IntDigits) + len(d.FracDigits)
-			termSmall := d.Zero || digitCount <= 18 && !d.Weight.Wide
-			var termCoeff int64
-			var termScale int64
-			if termSmall && !d.Zero {
-				for i := 0; i < digitCount; i++ {
-					digit, _ := filterterm.SignificantDigit(&d, i)
-					termCoeff = termCoeff*10 + int64(digit-'0')
-				}
-				if d.Neg {
-					termCoeff = -termCoeff
-				}
-				var ok bool
-				termScale, ok = checkedAddInt64(d.Weight.Compact, -int64(digitCount-1))
-				termSmall = ok
-			}
+			_, _, termCoeff, termScale, termSmall := parseCompactDecimal(value.num)
 			if termSmall {
 				if a.flags&aggFlagInlineSum == 0 {
 					a.flags |= aggFlagInlineSum
@@ -400,12 +382,13 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 		}
 		n.n++
 		return nil
-	case aggMin:
+	case aggMin, aggMax:
+		isMax := kind == aggMax
 		if a.flags&aggFlagOverflow == 0 && isCanonicalInlineInt64(value) {
 			if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(len(value.num))); err != nil {
 				return err
 			}
-			if a.flags&aggFlagInlineExtreme == 0 || value.ival < a.smallCoeff {
+			if a.flags&aggFlagInlineExtreme == 0 || (value.ival > a.smallCoeff) == isMax && value.ival != a.smallCoeff {
 				a.smallCoeff = value.ival
 				a.flags |= aggFlagInlineExtreme
 			}
@@ -417,34 +400,13 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			return err
 		}
 		// Compare in place: this is the per-row path of every non-int64
-		// numeric MIN; only a replacement leaves it.
+		// numeric MIN/MAX; only a replacement leaves it.
 		if n.n != 0 {
-			if c := compareScalar(value, n.extreme); c > 0 || c == 0 && sameExtremeSpelling(value, n.extreme) {
-				n.n++
-				return nil
+			c := compareScalar(value, n.extreme)
+			if isMax {
+				c = -c
 			}
-		}
-		return a.replaceExtreme(n, value, 1, b)
-	case aggMax:
-		if a.flags&aggFlagOverflow == 0 && isCanonicalInlineInt64(value) {
-			if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(len(value.num))); err != nil {
-				return err
-			}
-			if a.flags&aggFlagInlineExtreme == 0 || value.ival > a.smallCoeff {
-				a.smallCoeff = value.ival
-				a.flags |= aggFlagInlineExtreme
-			}
-			a.numN++
-			return nil
-		}
-		n, err := a.number(b)
-		if err != nil {
-			return err
-		}
-		// Compare in place: this is the per-row path of every non-int64
-		// numeric MAX; only a replacement leaves it.
-		if n.n != 0 {
-			if c := compareScalar(value, n.extreme); c < 0 || c == 0 && sameExtremeSpelling(value, n.extreme) {
+			if c > 0 || c == 0 && sameExtremeSpelling(value, n.extreme) {
 				n.n++
 				return nil
 			}

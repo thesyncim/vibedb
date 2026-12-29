@@ -22,6 +22,62 @@ import (
 // END. A row the filter rejects therefore never evaluates the argument, which
 // is PostgreSQL's evaluation order, and the outer FILTER keeps the row out of
 // the reduction. The caller's resolved tree is immutable.
+type stagePathMapper struct {
+	cols   *[]sqlast.ResultColumn
+	prefix string
+	paths  []*sqlast.PathExpr
+	mapped []*sqlast.PathExpr
+}
+
+func stageColumnPath(name string, pos int, typ sqlast.SQLType) *sqlast.PathExpr {
+	return &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: pos, Type: typ}
+}
+
+func (m *stagePathMapper) mapPath(path *sqlast.PathExpr) *sqlast.PathExpr {
+	if path == nil {
+		return nil
+	}
+	for i, prior := range m.paths {
+		if prior != nil && sameWindowPath(path, prior) {
+			return m.mapped[i]
+		}
+	}
+	name := m.prefix + strconv.Itoa(len(m.mapped))
+	*m.cols = append(*m.cols, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
+	out := stageColumnPath(name, path.Pos, path.Type)
+	m.paths, m.mapped = append(m.paths, path), append(m.mapped, out)
+	return out
+}
+
+func rewriteOrderTerms(terms []sqlast.OrderTerm, mapPath func(*sqlast.PathExpr) *sqlast.PathExpr, scalarFn func(*sqlast.ScalarExpr) (*sqlast.ScalarExpr, error)) error {
+	for i := range terms {
+		order := &terms[i]
+		if order.Output != 0 {
+			continue
+		}
+		order.Path = mapPath(order.Path)
+		var err error
+		if order.Scalar, err = scalarFn(order.Scalar); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rewriteScalarSlice(src []*sqlast.ScalarExpr, scalarFn func(*sqlast.ScalarExpr) (*sqlast.ScalarExpr, error)) ([]*sqlast.ScalarExpr, error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	dst := make([]*sqlast.ScalarExpr, len(src))
+	for i, key := range src {
+		var err error
+		if dst[i], err = scalarFn(key); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
 func rewritePredicateChildren(
 	out *sqlast.Expr,
 	expr *sqlast.Expr,
@@ -115,29 +171,11 @@ func stageAggregateArguments(
 	outer.OrderBy = append([]sqlast.OrderTerm(nil), tree.OrderBy...)
 
 	var (
-		paths, mappedPaths []*sqlast.PathExpr
-		args               []*sqlast.ScalarExpr
-		mappedArgs         []*sqlast.PathExpr
+		args       []*sqlast.ScalarExpr
+		mappedArgs []*sqlast.PathExpr
 	)
-	column := func(name string, pos int) *sqlast.PathExpr {
-		return &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: pos}
-	}
-	mapPath := func(path *sqlast.PathExpr) *sqlast.PathExpr {
-		if path == nil {
-			return nil
-		}
-		for i, prior := range paths {
-			if sameWindowPath(path, prior) {
-				return mappedPaths[i]
-			}
-		}
-		name := "__value" + strconv.Itoa(len(paths))
-		input.Columns = append(input.Columns, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
-		mapped := column(name, path.Pos)
-		mapped.Type = path.Type
-		paths, mappedPaths = append(paths, path), append(mappedPaths, mapped)
-		return mapped
-	}
+	pm := stagePathMapper{cols: &input.Columns, prefix: "__value"}
+	mapPath := pm.mapPath
 	mapArgument := func(arg *sqlast.ScalarExpr) *sqlast.PathExpr {
 		for i, prior := range args {
 			if sqlast.SameScalarExpr(arg, prior) {
@@ -146,11 +184,10 @@ func stageAggregateArguments(
 		}
 		name := "__argument" + strconv.Itoa(len(args))
 		input.Columns = append(input.Columns, sqlast.ResultColumn{Scalar: arg, Alias: name, Pos: arg.Pos})
-		mapped := column(name, arg.Pos)
 		// The staged column keeps its argument's static type, so the
 		// outer aggregate resolves its result type, ordering and
 		// undefined-function errors as over the expression itself.
-		mapped.Type = sqlast.ScalarType(arg)
+		mapped := stageColumnPath(name, arg.Pos, sqlast.ScalarType(arg))
 		args, mappedArgs = append(args, arg), append(mappedArgs, mapped)
 		return mapped
 	}
@@ -244,23 +281,12 @@ func stageAggregateArguments(
 	if tree.Extensions != nil {
 		ext := *tree.Extensions
 		ext.AsOf, ext.LockTables = nil, nil
-		if len(ext.GroupByScalars) != 0 {
-			ext.GroupByScalars = make([]*sqlast.ScalarExpr, len(tree.Extensions.GroupByScalars))
-			for i, key := range tree.Extensions.GroupByScalars {
-				var err error
-				if ext.GroupByScalars[i], err = scalar(key); err != nil {
-					return nil, err
-				}
-			}
+		var err error
+		if ext.GroupByScalars, err = rewriteScalarSlice(tree.Extensions.GroupByScalars, scalar); err != nil {
+			return nil, err
 		}
-		if len(ext.DistinctOn) != 0 {
-			ext.DistinctOn = make([]*sqlast.ScalarExpr, len(tree.Extensions.DistinctOn))
-			for i, key := range tree.Extensions.DistinctOn {
-				var err error
-				if ext.DistinctOn[i], err = scalar(key); err != nil {
-					return nil, err
-				}
-			}
+		if ext.DistinctOn, err = rewriteScalarSlice(tree.Extensions.DistinctOn, scalar); err != nil {
+			return nil, err
 		}
 		outer.Extensions = &ext
 	}
@@ -268,12 +294,8 @@ func stageAggregateArguments(
 	if outer.Having, err = predicate(outer.Having); err != nil {
 		return nil, err
 	}
-	for i := range outer.OrderBy {
-		order := &outer.OrderBy[i]
-		order.Path = mapPath(order.Path)
-		if order.Scalar, err = scalar(order.Scalar); err != nil {
-			return nil, err
-		}
+	if err := rewriteOrderTerms(outer.OrderBy, mapPath, scalar); err != nil {
+		return nil, err
 	}
 	return &outer, nil
 }

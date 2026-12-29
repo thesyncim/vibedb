@@ -1,6 +1,8 @@
 package query
 
 import (
+	"slices"
+
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -465,13 +467,7 @@ func (s *fileSmallScan) prepareOrderedTopKProjection(
 				}
 			}
 			name := vp.name
-			found := -1
-			for j := range keys {
-				if keys[j] == name {
-					found = j
-					break
-				}
-			}
+			found := slices.Index(keys, name)
 			if found < 0 {
 				found = len(keys)
 				keys = append(keys, name)

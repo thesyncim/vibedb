@@ -495,6 +495,14 @@ func (e *windowExecutor) alignWindowBig(
 	return cmp, shift, predicted, nil
 }
 
+func (e *windowExecutor) reserveWideWindowInput(inputBytes int64) error {
+	initialNeed := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(saturatedBytes(inputBytes, 64), 16))
+	if initialNeed == math.MaxInt64 {
+		return errWindowSize
+	}
+	return e.aggregateLease.reserve(&e.aggregateBudget, initialNeed)
+}
+
 func (e *windowExecutor) setWideWindowRangeTarget(
 	current, offset scalar,
 	subtract bool,
@@ -502,11 +510,7 @@ func (e *windowExecutor) setWideWindowRangeTarget(
 ) error {
 	s := &e.rangeTarget
 	inputBytes := saturatedBytes(int64(len(current.num)), int64(len(offset.num)))
-	initialNeed := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(saturatedBytes(inputBytes, 64), 16))
-	if initialNeed == math.MaxInt64 {
-		return errWindowSize
-	}
-	if err := e.aggregateLease.reserve(&e.aggregateBudget, initialNeed); err != nil {
+	if err := e.reserveWideWindowInput(inputBytes); err != nil {
 		return err
 	}
 	curDec := filterterm.ParseDecimal(current.num)
@@ -562,11 +566,7 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 	}
 	c := &e.rangeCandidate
 	c.reset()
-	initialNeed := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(saturatedBytes(int64(len(candidate.num)), 64), 16))
-	if initialNeed == math.MaxInt64 {
-		return 0, errWindowSize
-	}
-	if err := e.aggregateLease.reserve(&e.aggregateBudget, initialNeed); err != nil {
+	if err := e.reserveWideWindowInput(int64(len(candidate.num))); err != nil {
 		return 0, err
 	}
 	parsed := filterterm.ParseDecimal(candidate.num)

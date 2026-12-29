@@ -1,7 +1,6 @@
 package query
 
 import (
-	"strconv"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -30,35 +29,17 @@ func stageGroupedScalarPredicate(text string, tree *sqlast.SelectStmt, correlati
 	outer.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
 	outer.GroupBy = append([]*sqlast.PathExpr(nil), tree.GroupBy...)
 	outer.OrderBy = append([]sqlast.OrderTerm(nil), tree.OrderBy...)
-	var paths, mapped []*sqlast.PathExpr
-	mapPath := func(path *sqlast.PathExpr) *sqlast.PathExpr {
-		if path == nil {
-			return nil
-		}
-		for i, prior := range paths {
-			if sameWindowPath(path, prior) {
-				return mapped[i]
-			}
-		}
-		name := "__value" + strconv.Itoa(len(paths))
-		input.Columns = append(input.Columns, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
-		result := &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: path.Pos, Type: path.Type}
-		paths, mapped = append(paths, path), append(mapped, result)
-		return result
-	}
+	pm := stagePathMapper{cols: &input.Columns, prefix: "__value"}
+	mapPath := pm.mapPath
 	var scalar func(*sqlast.ScalarExpr) (*sqlast.ScalarExpr, error)
 	var predicate func(*sqlast.Expr) (*sqlast.Expr, error)
 	predicate = func(expr *sqlast.Expr) (*sqlast.Expr, error) {
 		if expr == nil {
 			return nil, nil
 		}
-		if expr.Subquery != nil {
-			var correlated bool
-			_ = sqlast.WalkSelectStatements(expr.Subquery, func(s *sqlast.SelectStmt) error { correlated = correlated || s.Correlation != nil; return nil })
-			if correlated {
-				return nil, sqlast.NewFeatureNotSupportedError(text, expr.Pos,
-					"a correlated post-group subquery requires staged outer reference remapping")
-			}
+		if expr.Subquery != nil && selectTreeCorrelated(expr.Subquery) {
+			return nil, sqlast.NewFeatureNotSupportedError(text, expr.Pos,
+				"a correlated post-group subquery requires staged outer reference remapping")
 		}
 		out := *expr
 		out.Path, out.RightPath = mapPath(expr.Path), mapPath(expr.RightPath)
@@ -100,12 +81,8 @@ func stageGroupedScalarPredicate(text string, tree *sqlast.SelectStmt, correlati
 	if outer.Having, err = predicate(outer.Having); err != nil {
 		return nil, err
 	}
-	for i := range outer.OrderBy {
-		order := &outer.OrderBy[i]
-		order.Path = mapPath(order.Path)
-		if order.Scalar, err = scalar(order.Scalar); err != nil {
-			return nil, err
-		}
+	if err := rewriteOrderTerms(outer.OrderBy, mapPath, scalar); err != nil {
+		return nil, err
 	}
 	if len(input.Columns) == 0 {
 		input.Columns = []sqlast.ResultColumn{{Alias: "__row", Scalar: &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: sqlast.Operand{Kind: sqlast.OperandNumber, Text: "1"}}}}

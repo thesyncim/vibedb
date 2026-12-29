@@ -14,6 +14,31 @@ import "slices"
 // Callers requiring stable ordering must break equal sort keys deterministically
 // inside cmp (for example by original row ordinal or ascending index).
 func topNFunc[T any](items []T, k int, cmp func(a, b T) int) []T {
+	return topNRun(items, k, nil, cmp)
+}
+
+// topNFuncCancelable is topNFunc with cooperative cancellation checkpoints
+// when cancel is non-nil. A nil cancel flag runs the zero-overhead fast path.
+func topNFuncCancelable[T any](
+	items []T,
+	k int,
+	cancel *CancelFlag,
+	cmp func(a, b T) int,
+) ([]T, error) {
+	if cancel == nil {
+		return topNRun(items, k, nil, cmp), nil
+	}
+	if err := cancel.err(); err != nil {
+		return nil, err
+	}
+	res := topNRun(items, k, cancel, cmp)
+	if err := cancel.err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func topNRun[T any](items []T, k int, cancel *CancelFlag, cmp func(a, b T) int) []T {
 	n := len(items)
 	if k <= 0 || n == 0 {
 		return items[:0]
@@ -31,10 +56,16 @@ func topNFunc[T any](items []T, k int, cmp func(a, b T) int) []T {
 
 	heap := items[:k]
 	for i := k/2 - 1; i >= 0; i-- {
+		if cancel != nil && cancel.checkpoint(i) != nil {
+			return nil
+		}
 		topNSiftDown(heap, i, cmp)
 	}
 	rootVal := heap[0]
 	for i := k; i < n; i++ {
+		if cancel != nil && cancel.checkpoint(i) != nil {
+			return nil
+		}
 		if cmp(items[i], rootVal) < 0 {
 			heap[0], items[i] = items[i], heap[0]
 			topNSiftDown(heap, 0, cmp)
@@ -42,71 +73,13 @@ func topNFunc[T any](items []T, k int, cmp func(a, b T) int) []T {
 		}
 	}
 	for end := k - 1; end > 0; end-- {
+		if cancel != nil && cancel.checkpoint(end) != nil {
+			return nil
+		}
 		heap[0], heap[end] = heap[end], heap[0]
 		topNSiftDown(heap[:end], 0, cmp)
 	}
 	return heap
-}
-
-// topNFuncCancelable is topNFunc with cooperative cancellation checkpoints
-// when cancel is non-nil. A nil cancel flag runs the zero-overhead fast path.
-func topNFuncCancelable[T any](
-	items []T,
-	k int,
-	cancel *CancelFlag,
-	cmp func(a, b T) int,
-) ([]T, error) {
-	if cancel == nil {
-		return topNFunc(items, k, cmp), nil
-	}
-	if err := cancel.err(); err != nil {
-		return nil, err
-	}
-	n := len(items)
-	if k <= 0 || n == 0 {
-		return items[:0], nil
-	}
-	if n <= 1 {
-		return items, nil
-	}
-	if k >= n || n <= 32 || k > n/4 {
-		slices.SortFunc(items, cmp)
-		if err := cancel.err(); err != nil {
-			return nil, err
-		}
-		if k < n {
-			return items[:k], nil
-		}
-		return items, nil
-	}
-
-	heap := items[:k]
-	for i := k/2 - 1; i >= 0; i-- {
-		if err := cancel.checkpoint(i); err != nil {
-			return nil, err
-		}
-		topNSiftDown(heap, i, cmp)
-	}
-	for i := k; i < n; i++ {
-		if err := cancel.checkpoint(i); err != nil {
-			return nil, err
-		}
-		if cmp(items[i], heap[0]) < 0 {
-			heap[0], items[i] = items[i], heap[0]
-			topNSiftDown(heap, 0, cmp)
-		}
-	}
-	for end := k - 1; end > 0; end-- {
-		if err := cancel.checkpoint(end); err != nil {
-			return nil, err
-		}
-		heap[0], heap[end] = heap[end], heap[0]
-		topNSiftDown(heap[:end], 0, cmp)
-	}
-	if err := cancel.err(); err != nil {
-		return nil, err
-	}
-	return heap, nil
 }
 
 func topNSiftDown[T any](heap []T, root int, cmp func(a, b T) int) {

@@ -367,6 +367,136 @@ func readVRT1CompactPointValue(vrt *durable.TypedTupleSchema, raw []byte, colIdx
 	}
 }
 
+func (s *fileSmallScan) prepareMaskProjectedPlan(p *plan, coveredEq []string) bool {
+	coveredSame := len(coveredEq) == s.maskProjCoveredN && len(coveredEq) <= len(s.maskProjCovered) &&
+		slices.Equal(s.maskProjCovered[:len(coveredEq)], coveredEq)
+	if s.maskProjPlan == p && coveredSame && s.maskProjMode == 1 {
+		return true
+	}
+	isSkippedPredOnlyCol := func(vpIdx int) bool {
+		if (!p.singleRow && !p.grouped) || len(coveredEq) == 0 ||
+			!slices.Contains(coveredEq, p.valuePaths[vpIdx].indexPath()) {
+			return false
+		}
+		if slices.Contains(p.groupCols, vpIdx) {
+			return false
+		}
+		for _, col := range p.columns {
+			if col.value == vpIdx {
+				return false
+			}
+		}
+		return p.where.onlySafeEqOnCol(vpIdx)
+	}
+	keys := s.maskProjKeys[:0]
+	addKey := func(name string) int {
+		if found := slices.Index(keys, name); found >= 0 {
+			return found
+		}
+		keys = append(keys, name)
+		return len(keys) - 1
+	}
+	valMap := resize(s.maskValColMap, len(p.valuePaths))
+	valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
+	for i, vp := range p.valuePaths {
+		if isSkippedPredOnlyCol(i) {
+			valMap[i], valRaw[i] = -1, false
+			continue
+		}
+		valMap[i] = addKey(vp.name)
+		valRaw[i] = p.where.needsRaw(i)
+	}
+	numMap := resize(s.maskNumColMap, len(p.numPaths))
+	numRaw := resize(s.maskNumNeedsRaw, len(p.numPaths))
+	for i, np := range p.numPaths {
+		numMap[i] = addKey(np.name)
+		numRaw[i] = false
+	}
+	if len(keys) == 0 || len(keys) > 64 {
+		return false
+	}
+	s.maskProjPlan = p
+	s.maskProjKeys = keys
+	s.maskValColMap, s.maskNumColMap = valMap, numMap
+	s.maskValNeedsRaw, s.maskNumNeedsRaw = valRaw, numRaw
+	s.maskProjCoveredN = len(coveredEq)
+	copy(s.maskProjCovered[:], coveredEq)
+	s.maskProjMode = 1
+	return true
+}
+
+func (s *fileSmallScan) runMaskFusedAgg(
+	p *plan,
+	e *Exec,
+	snapshot *durable.Snapshot,
+	vrtSchema *durable.TypedTupleSchema,
+	masks []store.Mask,
+	slot *fileSlot,
+	fusedAgg maskAggPlan,
+	lower, upper []byte,
+	lowerExclusive, withKeys bool,
+) (bool, error) {
+	s.maskAgg = fusedAgg
+	clear(s.maskTotals.counts[:fusedAgg.colCount])
+	clear(s.maskTotals.sums[:fusedAgg.colCount])
+	var err error
+	if vrtSchema != nil {
+		var vrtCols [64]int
+		for i, name := range s.maskProjKeys {
+			vrtCols[i] = vrtSchema.ColumnIndex(name)
+		}
+		e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(
+			masks, lower, upper, e.file.overflow[:0], lowerExclusive,
+			func(key, value []byte) error {
+				if err := s.work.cancel.err(); err != nil {
+					return err
+				}
+				if withKeys && !s.span.kept(key) {
+					return nil
+				}
+				if !durable.IsTypedTuple(value) {
+					s.maskFellBack = true
+					return errFileSmallDeclined
+				}
+				s.maskRows++
+				return s.evalMaskAggRow(func(col int) (storeio.CompactPointValue, bool) {
+					return readVRT1CompactPointValue(vrtSchema, value, vrtCols[col])
+				})
+			},
+		)
+	} else {
+		e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
+			masks, s.maskProjKeys, lower, upper, lowerExclusive, withKeys,
+			s.maskProject(), e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
+		)
+	}
+	if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
+		s.clearStats()
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	s.stats.RowsScanned, s.stats.PeakBatchRows, s.stats.Workers, s.stats.Batches = uint64(s.maskRows), s.maskRows, 1, 1
+	for c := range fusedAgg.colCount {
+		if fusedAgg.aggKind[c] == aggCount {
+			slot.accs[c].count = s.maskTotals.counts[c]
+		} else if s.maskTotals.counts[c] > 0 {
+			slot.accs[c].flags = aggFlagInlineSum
+			slot.accs[c].smallCoeff = s.maskTotals.sums[c]
+			slot.accs[c].smallScale = 0
+			slot.accs[c].numN = s.maskTotals.counts[c]
+		}
+	}
+	if err := e.Result.prepare(p, 1); err != nil {
+		return true, err
+	}
+	if err := p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace); err != nil {
+		return true, err
+	}
+	return true, s.work.cancel.err()
+}
+
 // tryRunFileMasksProjected executes a bounded single-table masked query by
 // decoding ONLY referenced column streams directly from each
 // CompactPrimaryStripeView without reconstructing untouched columns or
@@ -388,10 +518,7 @@ func (p *plan) tryRunFileMasksProjected(
 	if opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows) {
 		return false, nil
 	}
-	if !snapshot.HasDocuments() {
-		return false, nil
-	}
-	if !validateSmallRawPaths(p) {
+	if !snapshot.HasDocuments() || !validateSmallRawPaths(p) {
 		return false, nil
 	}
 	s := e.ensureSmallScan()
@@ -402,81 +529,13 @@ func (p *plan) tryRunFileMasksProjected(
 		s.maskRawFn = s.onMaskProjectedRaw
 	}
 	coveredEq := e.Workspace.storeCoveredEqCols
-	coveredSame := len(coveredEq) == s.maskProjCoveredN && len(coveredEq) <= len(s.maskProjCovered) &&
-		slices.Equal(s.maskProjCovered[:len(coveredEq)], coveredEq)
-	// Decide whether a column can be omitted because an exact index prefix already proved col = const.
-	isSkippedPredOnlyCol := func(vpIdx int) bool {
-		if !p.singleRow && !p.grouped {
-			return false
-		}
-		if len(coveredEq) == 0 || !slices.Contains(coveredEq, p.valuePaths[vpIdx].indexPath()) {
-			return false
-		}
-		// Never skip a column referenced by SELECT, GROUP BY, or ORDER BY.
-		for _, gc := range p.groupCols {
-			if gc == vpIdx {
-				return false
-			}
-		}
-		for _, col := range p.columns {
-			if col.value == vpIdx {
-				return false
-			}
-		}
-		// Verify p.where references vpIdx only in top-level AND equality conjuncts with safe literals.
-		return p.where.onlySafeEqOnCol(vpIdx)
-	}
-	if s.maskProjPlan != p || !coveredSame || s.maskProjMode != 1 {
-		keys := s.maskProjKeys[:0]
-		valMap := resize(s.maskValColMap, len(p.valuePaths))
-		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
-		for i, vp := range p.valuePaths {
-			if isSkippedPredOnlyCol(i) {
-				valMap[i] = -1
-				valRaw[i] = false
-				continue
-			}
-			name := vp.name
-			found := slices.Index(keys, name)
-			if found < 0 {
-				found = len(keys)
-				keys = append(keys, name)
-			}
-			valMap[i] = found
-			valRaw[i] = p.where.needsRaw(i)
-		}
-		numMap := resize(s.maskNumColMap, len(p.numPaths))
-		numRaw := resize(s.maskNumNeedsRaw, len(p.numPaths))
-		for i, np := range p.numPaths {
-			name := np.name
-			found := slices.Index(keys, name)
-			if found < 0 {
-				found = len(keys)
-				keys = append(keys, name)
-			}
-			numMap[i] = found
-			numRaw[i] = false
-		}
-		if len(keys) == 0 || len(keys) > 64 {
-			return false, nil
-		}
-		s.maskProjPlan = p
-		s.maskProjKeys = keys
-		s.maskValColMap = valMap
-		s.maskNumColMap = numMap
-		s.maskValNeedsRaw = valRaw
-		s.maskNumNeedsRaw = numRaw
-		s.maskProjCoveredN = len(coveredEq)
-		copy(s.maskProjCovered[:], coveredEq)
-		s.maskProjMode = 1
+	if !s.prepareMaskProjectedPlan(p, coveredEq) {
+		return false, nil
 	}
 
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, false, false, 0
-	s.maskText = s.maskText[:0]
-	s.maskSpans = s.maskSpans[:0]
-	s.maskNumSpans = s.maskNumSpans[:0]
-	s.maskRows = 0
-	s.maskFellBack = false
+	s.maskText, s.maskSpans, s.maskNumSpans = s.maskText[:0], s.maskSpans[:0], s.maskNumSpans[:0]
+	s.maskRows, s.maskFellBack = 0, false
 	s.bindWork(e)
 	w := &s.work
 	ctx := &w.ctx
@@ -490,9 +549,7 @@ func (p *plan) tryRunFileMasksProjected(
 		ctx.nums[i].vals = ctx.nums[i].vals[:0]
 		ctx.nums[i].i64 = ctx.nums[i].i64[:0]
 		ctx.nums[i].nulls = ctx.nums[i].nulls[:0]
-		ctx.nums[i].rows = 0
-		ctx.nums[i].hasNulls = false
-		ctx.nums[i].denseInt = false
+		ctx.nums[i].rows, ctx.nums[i].hasNulls, ctx.nums[i].denseInt = 0, false, false
 	}
 	slot := &s.slots[0]
 	slot.byKey.reset()
@@ -502,10 +559,9 @@ func (p *plan) tryRunFileMasksProjected(
 	resetAggs(slot.accs)
 	s.arena.rewind()
 	s.span = span
-	s.vrtSchema = snapshot.TypedTupleSchema()
+	s.vrtSchema = vrtSchema
 	defer func() {
-		s.span = nil
-		s.vrtSchema = nil
+		s.span, s.vrtSchema = nil, nil
 		slot.byKey.reset()
 		clear(slot.groups)
 		slot.groups = slot.groups[:0]
@@ -530,75 +586,13 @@ func (p *plan) tryRunFileMasksProjected(
 		lower, upper, lowerExclusive = span.lower, span.upper, span.lowerExclusive
 	}
 	withKeys := span != nil && span.keep.filter != nil
-	var err error
 	if fusedAgg, aggOK := p.compileMaskSingleRowAgg(s.maskValColMap, s.maskNumColMap, coveredEq); aggOK {
-		s.maskAgg = fusedAgg
-		clear(s.maskTotals.counts[:fusedAgg.colCount])
-		clear(s.maskTotals.sums[:fusedAgg.colCount])
-		if vrtSchema != nil {
-			var vrtCols [64]int
-			for i, name := range s.maskProjKeys {
-				vrtCols[i] = vrtSchema.ColumnIndex(name)
-			}
-			filterKeys := s.span != nil && s.span.keep.filter != nil
-			e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(
-				masks, lower, upper, e.file.overflow[:0], lowerExclusive,
-				func(key, value []byte) error {
-					if err := s.work.cancel.err(); err != nil {
-						return err
-					}
-					if filterKeys && !s.span.kept(key) {
-						return nil
-					}
-					if !durable.IsTypedTuple(value) {
-						s.maskFellBack = true
-						return errFileSmallDeclined
-					}
-					s.maskRows++
-					return s.evalMaskAggRow(func(col int) (storeio.CompactPointValue, bool) {
-						return readVRT1CompactPointValue(vrtSchema, value, vrtCols[col])
-					})
-				},
-			)
-		} else {
-			e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
-				masks, s.maskProjKeys, lower, upper, lowerExclusive, withKeys,
-				s.maskProject(), e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
-			)
-		}
-		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
-			s.clearStats()
-			return false, nil
-		}
-		if err != nil {
-			return true, err
-		}
-		rows := s.maskRows
-		s.stats.RowsScanned = uint64(rows)
-		s.stats.PeakBatchRows = rows
-		s.stats.Workers = 1
-		s.stats.Batches = 1
-		for c := range fusedAgg.colCount {
-			if fusedAgg.aggKind[c] == aggCount {
-				slot.accs[c].count = s.maskTotals.counts[c]
-			} else if s.maskTotals.counts[c] > 0 {
-				slot.accs[c].flags = aggFlagInlineSum
-				slot.accs[c].smallCoeff = s.maskTotals.sums[c]
-				slot.accs[c].smallScale = 0
-				slot.accs[c].numN = s.maskTotals.counts[c]
-			}
-		}
-		if err := e.Result.prepare(p, 1); err != nil {
-			return true, err
-		}
-		if err := p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace); err != nil {
-			return true, err
-		}
-		return true, s.work.cancel.err()
+		return s.runMaskFusedAgg(p, e, snapshot, vrtSchema, masks, slot, fusedAgg, lower, upper, lowerExclusive, withKeys)
 	}
 	if vrtSchema != nil {
 		return false, nil
 	}
+	var err error
 	if fusedGrp, grpOK := p.compileMaskGroupAgg(s.maskValColMap, s.maskNumColMap, coveredEq); grpOK {
 		if s.maskGroup == nil {
 			s.maskGroup = &maskGroupAggState{}
@@ -616,10 +610,7 @@ func (p *plan) tryRunFileMasksProjected(
 		if err != nil {
 			return true, err
 		}
-		s.stats.RowsScanned = uint64(s.maskRows)
-		s.stats.PeakBatchRows = s.maskRows
-		s.stats.Workers = 1
-		s.stats.Batches = 1
+		s.stats.RowsScanned, s.stats.PeakBatchRows, s.stats.Workers, s.stats.Batches = uint64(s.maskRows), s.maskRows, 1, 1
 		if err := p.fillMaskGroupResult(&e.Result, s.maskGroup, e.Options.Cancel); err != nil {
 			return true, err
 		}
@@ -627,10 +618,8 @@ func (p *plan) tryRunFileMasksProjected(
 	}
 	// If any valuePath was skipped as covered-eq and neither fused path accepted
 	// the plan, decline cleanly rather than reading valMap[i] == -1.
-	for _, m := range s.maskValColMap {
-		if m < 0 {
-			return false, nil
-		}
+	if slices.ContainsFunc(s.maskValColMap, func(m int) bool { return m < 0 }) {
+		return false, nil
 	}
 	e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
 		masks, s.maskProjKeys, lower, upper, lowerExclusive, withKeys,
@@ -646,11 +635,7 @@ func (p *plan) tryRunFileMasksProjected(
 
 	rows := s.maskRows
 	ctx.rows = rows
-	s.stats.RowsScanned = uint64(rows)
-	s.stats.PeakBatchRows = rows
-	s.stats.Workers = 1
-	s.stats.Batches = 1
-
+	s.stats.RowsScanned, s.stats.PeakBatchRows, s.stats.Workers, s.stats.Batches = uint64(rows), rows, 1, 1
 	if rows == 0 {
 		switch {
 		case p.grouped:
@@ -672,11 +657,7 @@ func (p *plan) tryRunFileMasksProjected(
 		sp := s.maskSpans[i]
 		raw := s.maskText[sp.start:sp.end:sp.end]
 		if sp.isStr {
-			ctx.values[sp.col][sp.row] = scalar{
-				kind: kindString,
-				sval: byteview.String(raw[1 : len(raw)-1]),
-				raw:  raw,
-			}
+			ctx.values[sp.col][sp.row] = scalar{kind: kindString, sval: byteview.String(raw[1 : len(raw)-1]), raw: raw}
 		} else {
 			ctx.values[sp.col][sp.row] = classifyRawInto(vibejson.RawValue{Src: raw}, &w.text)
 		}

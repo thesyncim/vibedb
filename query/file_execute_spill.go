@@ -263,30 +263,31 @@ func (s *spillManager) cleanup() (*bytemap.Set, error) {
 	return s.files, cleanupErr
 }
 
-func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
-	if err := s.cancel.err(); err != nil {
-		return spillRun{}, err
+func (s *spillManager) createRunWriter(prefix string, bufSize int, magic [4]byte) (*os.File, *bufio.Writer, error) {
+	f, err := s.create(prefix)
+	if err != nil {
+		return nil, nil, err
 	}
-	slices.SortStableFunc(rows, p.compareFileRows)
-	if err := s.cancel.err(); err != nil {
-		return spillRun{}, err
+	w := s.runWriter(f, bufSize)
+	if _, err := w.Write(magic[:]); err != nil {
+		_ = f.Close()
+		return nil, nil, err
 	}
-	f, err := s.create("vibejson-query-rows-*")
+	return f, w, nil
+}
+
+func (s *spillManager) writeSpillStream(prefix string, bufSize int, magic [4]byte, count int, encode func([]byte, int) []byte) (spillRun, error) {
+	f, w, err := s.createRunWriter(prefix, bufSize, magic)
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := s.runWriter(f, 64<<10)
-	if _, err := w.Write(spillRowsMagic[:]); err != nil {
-		_ = f.Close()
-		return spillRun{}, err
-	}
 	buf := make([]byte, 4, 4096)
-	for i := range rows {
+	for i := range count {
 		if err := s.cancel.checkpoint(i); err != nil {
 			_ = f.Close()
 			return spillRun{}, err
 		}
-		buf = appendSpillRow(buf[:4], rows[i])
+		buf = encode(buf[:4], i)
 		if err := writeSpillFrame(w, buf); err != nil {
 			_ = f.Close()
 			return spillRun{}, err
@@ -297,6 +298,19 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 		return spillRun{}, err
 	}
 	return s.finish(f)
+}
+
+func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
+	if err := s.cancel.err(); err != nil {
+		return spillRun{}, err
+	}
+	slices.SortStableFunc(rows, p.compareFileRows)
+	if err := s.cancel.err(); err != nil {
+		return spillRun{}, err
+	}
+	return s.writeSpillStream("vibejson-query-rows-*", 64<<10, spillRowsMagic, len(rows), func(buf []byte, i int) []byte {
+		return appendSpillRow(buf, rows[i])
+	})
 }
 
 // writeGroups sorts the group frontier by key and streams it to a run file.
@@ -320,31 +334,8 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if b := s.batch[s.phase]; b != nil && b.used < maxSpillFanIn {
 		return b.write(s, groups)
 	}
-	f, err := s.create("vibejson-query-groups-*")
-	if err != nil {
-		return spillRun{}, err
-	}
-	w := s.runWriter(f, 16<<10)
-	if _, err := w.Write(spillGroupsMagic[:]); err != nil {
-		_ = f.Close()
-		return spillRun{}, err
-	}
-	buf := make([]byte, 4, 4096)
 	var numScratch []byte
-	for i := range groups {
-		if err := s.cancel.checkpoint(i); err != nil {
-			_ = f.Close()
-			return spillRun{}, err
-		}
-		buf = appendSpillGroup(buf[:4], groups[i], &numScratch)
-		if err := writeSpillFrame(w, buf); err != nil {
-			_ = f.Close()
-			return spillRun{}, err
-		}
-	}
-	if err := w.Flush(); err != nil {
-		_ = f.Close()
-		return spillRun{}, err
-	}
-	return s.finish(f)
+	return s.writeSpillStream("vibejson-query-groups-*", 16<<10, spillGroupsMagic, len(groups), func(buf []byte, i int) []byte {
+		return appendSpillGroup(buf, groups[i], &numScratch)
+	})
 }

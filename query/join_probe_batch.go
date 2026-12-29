@@ -80,54 +80,57 @@ func (t joinProbeTask) runParallel(arena *joinProbeArena, n, workers, morselSize
 }
 
 func (b *joinBuild) runProbeBatchPairs(dst []joinProbePair, scalarKeys []scalar, intKeys []int64, useInt bool, kind joinProbeKind, opts joinProbeOptions, arena *joinProbeArena) ([]joinProbePair, joinProbeStats) {
-	dst = dst[:0]
-	task := joinProbeTask{
-		build: b, scalarKeys: scalarKeys, intKeys: intKeys,
-		useInt: useInt, kind: kind, useBloom: !opts.DisableBloom,
-	}
-	n := task.len()
-	if n == 0 {
-		return dst, joinProbeStats{}
-	}
-	if !b.active {
-		if kind == joinProbeLeft {
+	return runProbeBatch(b, dst, scalarKeys, intKeys, useInt, kind, opts, arena, true,
+		func(dst []joinProbePair, n int) []joinProbePair {
+			if kind != joinProbeLeft {
+				return dst
+			}
 			dst = resizeJoinProbePairs(dst, n)
 			for i := range n {
 				dst[i] = makeJoinProbeUnmatched(uint32(i))
 			}
-		}
-		return dst, joinProbeStats{}
-	}
-	workers, morselSize := opts.normalize(n)
-	if workers == 1 {
-		local, pooled := arena.acquireScratch()
-		dst = task.runPairsMorsel(dst, 0, n, local)
-		stats := local.stats
-		if pooled {
-			joinProbeScratchPool.Put(local)
-		}
-		return dst, stats
-	}
-	runArena, pooled, nMorsels, stats := task.runParallel(arena, n, workers, morselSize, true)
-	total := 0
-	for i := range workers {
-		total += len(runArena.workers[i].pairs)
-	}
-	dst = ensureSliceCap(dst, total)
-	for m := range nMorsels {
-		loc := runArena.morselMap[m]
-		if loc.length == 0 {
-			continue
-		}
-		dst = append(dst, runArena.workers[loc.worker].pairs[loc.start:loc.start+loc.length]...)
-	}
-	if pooled {
-		joinProbeArenaPool.Put(runArena)
-	}
-	return dst, stats
+			return dst
+		},
+		func(t joinProbeTask, dst []joinProbePair, n int, sc *joinProbeScratch) []joinProbePair {
+			return t.runPairsMorsel(dst, 0, n, sc)
+		},
+		func(w *joinProbeWorker) []joinProbePair { return w.pairs },
+	)
 }
 
 func (b *joinBuild) runProbeBatchRows(dst []uint32, scalarKeys []scalar, intKeys []int64, useInt bool, kind joinProbeKind, opts joinProbeOptions, arena *joinProbeArena) ([]uint32, joinProbeStats) {
+	return runProbeBatch(b, dst, scalarKeys, intKeys, useInt, kind, opts, arena, false,
+		func(dst []uint32, n int) []uint32 {
+			if kind != joinProbeAnti {
+				return dst
+			}
+			dst = ensureSliceCap(dst, n)
+			for i := range n {
+				dst = append(dst, uint32(i))
+			}
+			return dst
+		},
+		func(t joinProbeTask, dst []uint32, n int, sc *joinProbeScratch) []uint32 {
+			return t.runRowsMorsel(dst, 0, n, sc)
+		},
+		func(w *joinProbeWorker) []uint32 { return w.rows },
+	)
+}
+
+func runProbeBatch[T any](
+	b *joinBuild,
+	dst []T,
+	scalarKeys []scalar,
+	intKeys []int64,
+	useInt bool,
+	kind joinProbeKind,
+	opts joinProbeOptions,
+	arena *joinProbeArena,
+	isPairs bool,
+	emptyFn func([]T, int) []T,
+	singleFn func(joinProbeTask, []T, int, *joinProbeScratch) []T,
+	workerBuf func(*joinProbeWorker) []T,
+) ([]T, joinProbeStats) {
 	dst = dst[:0]
 	task := joinProbeTask{
 		build: b, scalarKeys: scalarKeys, intKeys: intKeys,
@@ -138,28 +141,22 @@ func (b *joinBuild) runProbeBatchRows(dst []uint32, scalarKeys []scalar, intKeys
 		return dst, joinProbeStats{}
 	}
 	if !b.active {
-		if kind == joinProbeAnti {
-			dst = ensureSliceCap(dst, n)
-			for i := range n {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, joinProbeStats{}
+		return emptyFn(dst, n), joinProbeStats{}
 	}
 	workers, morselSize := opts.normalize(n)
 	if workers == 1 {
 		local, pooled := arena.acquireScratch()
-		dst = task.runRowsMorsel(dst, 0, n, local)
+		dst = singleFn(task, dst, n, local)
 		stats := local.stats
 		if pooled {
 			joinProbeScratchPool.Put(local)
 		}
 		return dst, stats
 	}
-	runArena, pooled, nMorsels, stats := task.runParallel(arena, n, workers, morselSize, false)
+	runArena, pooled, nMorsels, stats := task.runParallel(arena, n, workers, morselSize, isPairs)
 	total := 0
 	for i := range workers {
-		total += len(runArena.workers[i].rows)
+		total += len(workerBuf(&runArena.workers[i]))
 	}
 	dst = ensureSliceCap(dst, total)
 	for m := range nMorsels {
@@ -167,7 +164,7 @@ func (b *joinBuild) runProbeBatchRows(dst []uint32, scalarKeys []scalar, intKeys
 		if loc.length == 0 {
 			continue
 		}
-		dst = append(dst, runArena.workers[loc.worker].rows[loc.start:loc.start+loc.length]...)
+		dst = append(dst, workerBuf(&runArena.workers[loc.worker])[loc.start:loc.start+loc.length]...)
 	}
 	if pooled {
 		joinProbeArenaPool.Put(runArena)
