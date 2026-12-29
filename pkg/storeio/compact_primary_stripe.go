@@ -58,6 +58,7 @@ type CompactPrimaryStripeView struct {
 	hasTableDict bool
 	dict         *TableDict
 	stampBytes   int
+	learned      *learnedStripeIndex
 }
 
 // HasStamps reports whether every row of the stripe carries a stamp.
@@ -245,6 +246,7 @@ type compactStripeHeaderCacheEntry struct {
 	stampLogLen  uint32
 	stampIdxOff  uint32
 	stampIdxLen  uint32
+	learned      learnedStripeIndex
 }
 
 func (e *compactStripeHeaderCacheEntry) matches(
@@ -314,6 +316,11 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 		v.stamps.walls = p[e.stampWallOff : e.stampWallOff+e.stampWallLen]
 		v.stamps.logicals = p[e.stampLogOff : e.stampLogOff+e.stampLogLen]
 		v.stamps.indexes = p[e.stampIdxOff : e.stampIdxOff+e.stampIdxLen]
+	}
+	if e.learned.valid() {
+		v.learned = &e.learned
+	} else {
+		v.learned = nil
 	}
 }
 
@@ -418,6 +425,11 @@ func (c *PageCache) buildCompactStripeHeaderCacheEntry(
 		e.stampLogLen = uint32(lLen)
 		e.stampIdxOff = uint32(iOff)
 		e.stampIdxLen = uint32(iLen)
+	}
+	if v.rows >= learnedStripeMinRows {
+		e.learned = buildLearnedStripeIndex(v)
+	} else {
+		e.learned = learnedStripeIndex{}
 	}
 	return e, true
 }
