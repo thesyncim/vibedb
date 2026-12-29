@@ -6,8 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/pkg/imageblock"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 	"github.com/thesyncim/vibemem/spill"
 )
 

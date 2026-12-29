@@ -5,8 +5,8 @@ import (
 	"slices"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/pkg/imageblock"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 )
 
 // Only physical journal appends can be packed. The high offset bit

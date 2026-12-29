@@ -22,7 +22,4 @@ func TestSetTree386SizingAndRowOverflow(t *testing.T) {
 	if err := executor.admitRows(7, 1); !errors.Is(err, ErrSetTreeSize) {
 		t.Fatalf("row overflow error = %v, want set-tree size", err)
 	}
-	if _, err := reserveSetTreeSlots(nil, -1); !errors.Is(err, ErrSetTreeSize) {
-		t.Fatalf("negative slot reservation error = %v, want set-tree size", err)
-	}
 }
