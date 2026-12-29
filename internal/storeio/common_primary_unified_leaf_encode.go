@@ -85,7 +85,7 @@ func (b *UnifiedPrimaryLeafBuilder) planPrefix(count int) (*unifiedPrefixPlan, e
 		canonical := b.canonicalOf(i)
 		for _, span := range b.spans[row.spanStart:row.spanEnd] {
 			value := canonical[span.Start:span.End]
-			if !unifiedDictionaryEligible(value) {
+			if _, scalar := unifiedScalarPatchValueClass(value); scalar {
 				continue
 			}
 			if p, ok := b.counts.GetPtr(value); ok {
@@ -125,7 +125,7 @@ func (b *UnifiedPrimaryLeafBuilder) selectUnifiedDictionary() int {
 		b.dictionaryID.Reserve(unifiedTokenDictLimit)
 	}
 	b.counts.Iterate(func(value []byte, n int) bool {
-		cost := unifiedTypedTokenCost(value)
+		cost, _ := unifiedScalarPatchValueClass(value)
 		saving := n*cost - (n + 4 + len(value))
 		if saving > 0 {
 			b.dictionary = append(b.dictionary, unifiedDictionaryCandidate{
@@ -170,7 +170,8 @@ func (b *UnifiedPrimaryLeafBuilder) rowBodyBytes(i int, plan *unifiedPrefixPlan)
 			body++
 			continue
 		}
-		body += unifiedTypedTokenCost(value)
+		cost, _ := unifiedScalarPatchValueClass(value)
+		body += cost
 	}
 	return body
 }

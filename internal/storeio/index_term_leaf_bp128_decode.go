@@ -116,11 +116,7 @@ func (v IndexTermLeafView) admitBP128Block(position, end, count int) bool {
 					maxRowOff = rOff
 				}
 				row := int(minRow) + int(rOff)
-				if row >= TermPostingTileRows {
-					return false
-				}
-				live := v.live(tile)
-				if live == nil || live[row>>6]&(uint64(1)<<uint(row&63)) == 0 {
+				if row >= TermPostingTileRows || !validLiveRow(v.live(tile), row) {
 					return false
 				}
 			}
@@ -182,11 +178,7 @@ func (v IndexTermLeafView) admitBP128Block(position, end, count int) bool {
 					allSameMask = false
 				}
 			}
-			if ch >= TermPostingTileChunks || bits.OnesCount64(m) <= 1 {
-				return false
-			}
-			live := v.live(tile)
-			if live == nil || m&^live[ch] != 0 {
+			if !validLiveMultiMask(v.live(tile), ch, m) {
 				return false
 			}
 		}
@@ -340,36 +332,21 @@ func (b IndexTermLeafDirectBlockView) ForEachBP128(
 	for off := 0; off < count; off += 128 {
 		chunk := min(128, count-off)
 		bp128UnpackDeltaChunk(h.deltaSrc, tileScratch[:], off, chunk, h.tileBW)
-		switch {
-		case sameMask:
-			pm := TermPostingMask{Chunk: sharedChunk, Bits: sharedMask}
-			for i := range chunk {
-				if off+i > 0 {
-					tile += 1 + tileScratch[i]
-				}
-				if !fn(tile, pm) {
-					return true
-				}
+		for i := range chunk {
+			idx := off + i
+			if idx > 0 {
+				tile += 1 + tileScratch[i]
 			}
-		case sameChunk:
-			for i := range chunk {
-				idx := off + i
-				if idx > 0 {
-					tile += 1 + tileScratch[i]
-				}
-				if !fn(tile, TermPostingMask{Chunk: sharedChunk, Bits: binary.LittleEndian.Uint64(h.masks[idx*8 : idx*8+8])}) {
-					return true
-				}
+			ch := sharedChunk
+			if !sameChunk {
+				ch = h.chunks[idx]
 			}
-		default:
-			for i := range chunk {
-				idx := off + i
-				if idx > 0 {
-					tile += 1 + tileScratch[i]
-				}
-				if !fn(tile, TermPostingMask{Chunk: h.chunks[idx], Bits: binary.LittleEndian.Uint64(h.masks[idx*8 : idx*8+8])}) {
-					return true
-				}
+			m := sharedMask
+			if !sameMask {
+				m = binary.LittleEndian.Uint64(h.masks[idx*8 : idx*8+8])
+			}
+			if !fn(tile, TermPostingMask{Chunk: ch, Bits: m}) {
+				return true
 			}
 		}
 	}
@@ -378,14 +355,11 @@ func (b IndexTermLeafDirectBlockView) ForEachBP128(
 
 func openIndexTermLeafBP128Block(encoded []byte, position int, count uint16) IndexTermLeafDirectBlockView {
 	h := parseTrustedBP128Block(encoded, position, int(count))
-	var end int
+	end := position + 1 + indexTermLeafUvarintBytes(uint64(h.baseTile)) + 2 + len(h.deltaSrc)
 	if h.kind == indexTermLeafDirect1BP128 {
-		// end = start of rowSrc + len(rowSrc)
-		baseEnd := position + 1 + indexTermLeafUvarintBytes(uint64(h.baseTile)) + 2 + len(h.deltaSrc) + 2
-		end = baseEnd + len(h.rowSrc)
+		end += 2 + len(h.rowSrc)
 	} else {
-		baseEnd := position + 1 + indexTermLeafUvarintBytes(uint64(h.baseTile)) + 2 + len(h.deltaSrc)
-		end = baseEnd + len(h.chunks) + len(h.masks)
+		end += len(h.chunks) + len(h.masks)
 	}
 	return IndexTermLeafDirectBlockView{
 		payload: encoded[position:end:end],

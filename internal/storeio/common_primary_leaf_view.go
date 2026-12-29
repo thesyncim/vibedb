@@ -528,15 +528,6 @@ func (v *CommonPrimaryLeafView) lookupRankRaw(
 	return v.payload[valueStart:end:end], v.rankOverflow(rank), true
 }
 
-func (v *CommonPrimaryLeafView) stashMask() uint64 {
-	if v.layout.stashBitmapLen == 4 {
-		return uint64(binary.LittleEndian.Uint32(
-			v.payload[v.layout.stashBitmap:],
-		))
-	}
-	return binary.LittleEndian.Uint64(v.payload[v.layout.stashBitmap:])
-}
-
 func (v *CommonPrimaryLeafView) slotRank(slot uint8) (int, bool) {
 	if v == nil || int(slot) >= v.class.slots() {
 		return 0, false
@@ -718,41 +709,4 @@ func (it *CommonPrimaryLeafIterator) NextRawBorrowed() (
 		it.finished = true
 	}
 	return key, raw, overflow, true
-}
-
-func (v *CommonPrimaryLeafView) rankSlots() (
-	[CommonPrimaryLeafWideSlots]uint8, bool,
-) {
-	var slots [CommonPrimaryLeafWideSlots]uint8
-	var seen [4]uint64
-	for slot := range CommonPrimaryLeafNormalSlots {
-		if v.payload[v.layout.controlStart+slot] == 0 {
-			continue
-		}
-		rank := v.payload[v.layout.normalRankStart+slot]
-		bit := uint64(1) << uint(rank&63)
-		if int(rank) >= int(v.count) || seen[rank>>6]&bit != 0 {
-			return slots, false
-		}
-		seen[rank>>6] |= bit
-		slots[rank] = uint8(slot)
-	}
-	mask := v.stashMask()
-	for mask != 0 {
-		stash := bits.TrailingZeros64(mask)
-		rank := v.payload[v.layout.stashRankStart+stash]
-		bit := uint64(1) << uint(rank&63)
-		if int(rank) >= int(v.count) || seen[rank>>6]&bit != 0 {
-			return slots, false
-		}
-		seen[rank>>6] |= bit
-		slots[rank] = uint8(CommonPrimaryLeafNormalSlots + stash)
-		mask &= mask - 1
-	}
-	for rank := 0; rank < int(v.count); rank++ {
-		if seen[rank>>6]&(uint64(1)<<uint(rank&63)) == 0 {
-			return slots, false
-		}
-	}
-	return slots, true
 }

@@ -161,11 +161,7 @@ func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) erro
 	a.start = len(d)
 	a.payload = len(d) + 21 + len(name)
 	a.out = slices.Grow(d, 21+len(name))[:a.payload]
-	header := a.out[a.start:]
-	header[0] = byte(len(name))
-	binary.LittleEndian.PutUint64(header[1:], off|packedImageOffset)
-	binary.LittleEndian.PutUint64(header[9:], length)
-	copy(header[21:], name)
+	encodeImageEntryHeader(a.out[a.start:], name, off|packedImageOffset, length, 0)
 	return nil
 }
 

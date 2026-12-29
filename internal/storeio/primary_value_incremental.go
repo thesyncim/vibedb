@@ -148,7 +148,7 @@ type leafPrefixSearch struct {
 // next returns the prefix to measure, or false when low is the answer.
 func (s *leafPrefixSearch) next() (int, bool) {
 	span := s.high - s.low
-	if span <= 1 || s.low > 0 && s.limit-s.lowSize <= s.slack {
+	if span <= 1 || s.slack > 0 && s.low > 0 && s.limit-s.lowSize <= s.slack {
 		return 0, false
 	}
 	s.tries++
@@ -209,34 +209,8 @@ func (p *PrimaryValueLeafWindowPlanner) Stage(
 	if err != nil {
 		return PrimaryGraphLeafEmission{}, err
 	}
-	bucketValue, ok := MakeTabletLocalIdentityBucket(tabletID, uint32(localID))
-	if !ok {
-		return PrimaryGraphLeafEmission{}, ErrInvalidWrite
-	}
-	bucket := BucketID(bucketValue)
-	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
-	if !ok {
-		return PrimaryGraphLeafEmission{}, ErrInvalidWrite
-	}
-	page, err := sink.AllocatePage(PagePrimaryLeaf, uint32(extent), logicalID)
-	if err != nil {
-		return PrimaryGraphLeafEmission{}, err
-	}
-	if _, err := encodeCompactPrimaryStripePayload(
-		page.Bytes(),
-		CommonPrimaryLeafHeader{
-			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-			Bucket: bucket, PageSize: uint32(extent),
-		},
-		payload,
-	); err != nil {
-		return PrimaryGraphLeafEmission{}, err
-	}
-	if err := page.Stage(); err != nil {
-		return PrimaryGraphLeafEmission{}, err
-	}
-	return PrimaryGraphLeafEmission{
-		Bucket: bucket, Ref: page.Ref(), Count: count,
-		FirstKey: records[0].Key, LastKey: records[count-1].Key,
-	}, nil
+	return stageCompactPrimaryLeafPayload(
+		sink, tabletID, localID, extent, count, payload,
+		records[0].Key, records[count-1].Key,
+	)
 }

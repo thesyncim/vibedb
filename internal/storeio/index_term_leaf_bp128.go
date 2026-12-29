@@ -339,43 +339,38 @@ func bp128BitWidth(v uint32) uint8 {
 }
 
 func (p *indexTermLeafDerivedPosting) bp128Row() uint16 {
-	return uint16(int(p.direct[0].Chunk)*64 + bits.TrailingZeros64(p.direct[0].Bits))
+	return uint16(rowOfPostingMask(p.direct[0]))
+}
+
+func bp128MaxTileDelta(postings []indexTermLeafDerivedPosting) uint32 {
+	var maxDelta uint32
+	for i := 1; i < len(postings); i++ {
+		if delta := postings[i].tileID - postings[i-1].tileID - 1; delta > maxDelta {
+			maxDelta = delta
+		}
+	}
+	return maxDelta
 }
 
 func bp128Direct1Stats(postings []indexTermLeafDerivedPosting) (tileBW, rowBW uint8, minRow uint16, contiguous bool) {
 	firstRow := postings[0].bp128Row()
 	minR, maxR := firstRow, firstRow
-	var maxDelta uint32
 	for i := 1; i < len(postings); i++ {
-		delta := postings[i].tileID - postings[i-1].tileID - 1
-		if delta > maxDelta {
-			maxDelta = delta
-		}
 		r := postings[i].bp128Row()
-		if r < minR {
-			minR = r
-		}
-		if r > maxR {
-			maxR = r
-		}
+		minR = min(minR, r)
+		maxR = max(maxR, r)
 	}
+	maxDelta := bp128MaxTileDelta(postings)
 	return bp128BitWidth(maxDelta), bp128BitWidth(uint32(maxR - minR)), minR, maxDelta == 0
 }
 
 func bp128DirectN1Stats(postings []indexTermLeafDerivedPosting) (tileBW uint8, flags byte, contiguous bool) {
 	firstMask := postings[0].direct[0]
-	sameChunk := true
-	sameMask := true
-	var maxDelta uint32
+	sameChunk, sameMask := true, true
 	for i := 1; i < len(postings); i++ {
-		delta := postings[i].tileID - postings[i-1].tileID - 1
-		if delta > maxDelta {
-			maxDelta = delta
-		}
 		m := postings[i].direct[0]
 		if m.Chunk != firstMask.Chunk {
-			sameChunk = false
-			sameMask = false
+			sameChunk, sameMask = false, false
 		} else if m.Bits != firstMask.Bits {
 			sameMask = false
 		}
@@ -386,6 +381,7 @@ func bp128DirectN1Stats(postings []indexTermLeafDerivedPosting) (tileBW uint8, f
 	if sameMask {
 		flags |= bp128FlagSameMask
 	}
+	maxDelta := bp128MaxTileDelta(postings)
 	return bp128BitWidth(maxDelta), flags, maxDelta == 0
 }
 
@@ -480,6 +476,18 @@ func indexTermLeafBP128BlockBytes(kind byte, postings []indexTermLeafDerivedPost
 	return bp128DirectN1Size(baseTile, n, tileBW, flags)
 }
 
+func bp128SliceBuf(stack []uint32, pooled *[]uint32, n int) []uint32 {
+	if n <= len(stack) {
+		return stack[:n]
+	}
+	if cap(*pooled) < n {
+		*pooled = make([]uint32, n)
+		return *pooled
+	}
+	*pooled = (*pooled)[:n]
+	return *pooled
+}
+
 func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings []indexTermLeafDerivedPosting) int {
 	n := len(postings)
 	dst[position] = kind
@@ -489,20 +497,16 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 	// Reuse a pointer-free stack buffer for common lists and a bounded pool for
 	// larger lists (> 256 postings) to keep BP128 leaf emission zero-alloc warm.
 	var stackDeltas [256]uint32
-	var deltas []uint32
 	var sc *bp128PackScratch
-	if n-1 <= len(stackDeltas) {
-		deltas = stackDeltas[:n-1]
-	} else {
+	if n-1 > len(stackDeltas) {
 		sc = bp128PackScratchPool.Get()
 		defer bp128PackScratchPool.Put(sc)
-		if cap(sc.deltas) < n-1 {
-			sc.deltas = make([]uint32, n-1)
-		} else {
-			sc.deltas = sc.deltas[:n-1]
-		}
-		deltas = sc.deltas
 	}
+	var pooledDeltas *[]uint32
+	if sc != nil {
+		pooledDeltas = &sc.deltas
+	}
+	deltas := bp128SliceBuf(stackDeltas[:], pooledDeltas, n-1)
 	for i := 1; i < n; i++ {
 		deltas[i-1] = postings[i].tileID - postings[i-1].tileID - 1
 	}
@@ -517,21 +521,15 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 		position += 2
 		if rowBW > 0 {
 			var stackRows [256]uint32
-			var rows []uint32
-			if n <= len(stackRows) {
-				rows = stackRows[:n]
-			} else {
+			var pooledRows *[]uint32
+			if n > len(stackRows) {
 				if sc == nil {
 					sc = bp128PackScratchPool.Get()
 					defer bp128PackScratchPool.Put(sc)
 				}
-				if cap(sc.rows) < n {
-					sc.rows = make([]uint32, n)
-				} else {
-					sc.rows = sc.rows[:n]
-				}
-				rows = sc.rows
+				pooledRows = &sc.rows
 			}
+			rows := bp128SliceBuf(stackRows[:], pooledRows, n)
 			for i := range n {
 				rows[i] = uint32(postings[i].bp128Row() - minRow)
 			}

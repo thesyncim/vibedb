@@ -56,6 +56,7 @@ func (cache *PageCache) AppendPrimaryTabletKeyBounds(
 		if err != nil {
 			return dst, err
 		}
+		defer leafLease.Release()
 		leafBounds := CommonPrimaryLeafBounds{
 			FileEnd: bounds.FileEnd, NextLogicalID: bounds.NextLogicalID,
 			AllocationQuantum: uint32(cache.options.PageSize),
@@ -63,7 +64,6 @@ func (cache *PageCache) AppendPrimaryTabletKeyBounds(
 		if PrimaryLeafClass(leafLease.Page()) == CommonPrimaryLeafColumnar {
 			leaf, err := OpenColumnarPrimaryLeaf(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, leafBounds)
 			if err != nil {
-				leafLease.Release()
 				return dst, err
 			}
 			if row < 0 {
@@ -73,7 +73,6 @@ func (cache *PageCache) AppendPrimaryTabletKeyBounds(
 		} else {
 			leaf, err := OpenCompactPrimaryStripe(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, leafBounds)
 			if err != nil {
-				leafLease.Release()
 				return dst, err
 			}
 			if row < 0 {
@@ -81,7 +80,6 @@ func (cache *PageCache) AppendPrimaryTabletKeyBounds(
 			}
 			dst, ok = leaf.AppendKey(dst, row)
 		}
-		leafLease.Release()
 		if !ok {
 			return dst, ErrGlobalTabletCatalogCorrupt
 		}
@@ -279,32 +277,28 @@ func (w *primaryGraphRefWalker) leaf(route SegmentedTabletRouterRoute) error {
 	if err != nil {
 		return err
 	}
+	defer lease.Release()
 	if PrimaryLeafClass(lease.Page()) == CommonPrimaryLeafColumnar {
 		colView, err := OpenColumnarPrimaryLeaf(
 			lease.Page(), w.bounds.StoreID, route.Bucket, route.Ref,
 			w.bounds.SelectedRootGeneration, w.leafBounds,
 		)
 		if err != nil {
-			lease.Release()
 			return err
 		}
 		if err := w.visit(route.Ref); err != nil {
-			lease.Release()
 			return err
 		}
 		if colView.HasStripeOverflow() {
 			if err := w.overflow(colView.StripeOverflowHead()); err != nil {
-				lease.Release()
 				return err
 			}
 		}
 		if colView.HasKeysOverflow() {
 			if err := w.overflow(colView.KeyOverflowHead()); err != nil {
-				lease.Release()
 				return err
 			}
 		}
-		lease.Release()
 		return nil
 	}
 	view, err := OpenCompactPrimaryStripe(
@@ -312,24 +306,18 @@ func (w *primaryGraphRefWalker) leaf(route SegmentedTabletRouterRoute) error {
 		w.bounds.SelectedRootGeneration, w.leafBounds,
 	)
 	if err != nil {
-		lease.Release()
 		return err
 	}
 	if err := w.visit(route.Ref); err != nil {
-		lease.Release()
 		return err
 	}
 	for row := 0; row < view.Len(); row++ {
-		overflow, ok := view.OverflowRef(row)
-		if !ok {
-			continue
-		}
-		if err := w.overflow(overflow); err != nil {
-			lease.Release()
-			return err
+		if overflow, ok := view.OverflowRef(row); ok {
+			if err := w.overflow(overflow); err != nil {
+				return err
+			}
 		}
 	}
-	lease.Release()
 	return nil
 }
 

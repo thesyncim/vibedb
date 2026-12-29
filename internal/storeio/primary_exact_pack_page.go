@@ -21,26 +21,18 @@ func EncodePrimaryExactPackPage(dst []byte, storeID [16]byte, generation, logica
 	if len(dst) > PrimaryExactPackMaxDecodedBytes || len(pack) > len(dst)-PageHeaderSize-PageTrailerSize {
 		return nil, fmt.Errorf("%w: exact pack extent", ErrInvalidWrite)
 	}
-	payload, err := InitPage(dst, PageHeader{StoreID: storeID, Generation: generation, LogicalID: logicalID, PageSize: uint32(len(dst)), PayloadLength: uint32(len(pack)), Kind: PagePrimaryExactPack})
-	if err != nil {
-		return nil, err
-	}
-	copy(payload, pack)
-	if _, err := sealInitializedPage(dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
+	return copyAndSealPrimaryExactPage(dst, storeID, generation, logicalID, PagePrimaryExactPack, pack)
 }
 
 // OpenPrimaryExactPackPage validates the envelope and opens the pack using the
 // caller's prepared decoder. Member views follow the decoder's borrow lifetime.
 func OpenPrimaryExactPackPage(src []byte, expected PageRef, bounds PrimaryExactIndexBounds, decoder *PrimaryExactPackDecoder) error {
-	if decoder == nil || expected.Length > PrimaryExactPackMaxDecodedBytes || !validPrimaryExactRef(expected, PagePrimaryExactPack, bounds) {
+	if decoder == nil || expected.Length > PrimaryExactPackMaxDecodedBytes {
 		return primaryExactCorrupt("pack reference")
 	}
-	header, payload, err := OpenPage(src)
+	header, payload, err := openPrimaryExactPage(src, expected, PagePrimaryExactPack, bounds, "pack")
 	if err != nil {
-		return primaryExactCorrupt("pack envelope")
+		return err
 	}
 	return ValidatePrimaryExactPackPageLoaded(header, payload, expected, bounds, decoder)
 }
@@ -48,11 +40,13 @@ func OpenPrimaryExactPackPage(src []byte, expected PageRef, bounds PrimaryExactI
 // ValidatePrimaryExactPackPageLoaded validates an already CRC-verified exact
 // pack payload during PageCache admission using the caller's prepared decoder.
 func ValidatePrimaryExactPackPageLoaded(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds, decoder *PrimaryExactPackDecoder) error {
-	if decoder == nil || expected.Length > PrimaryExactPackMaxDecodedBytes || !validPrimaryExactRef(expected, PagePrimaryExactPack, bounds) {
+	if decoder == nil || expected.Length > PrimaryExactPackMaxDecodedBytes {
 		return primaryExactCorrupt("pack reference")
 	}
-	if !header.matches(bounds.StoreID, expected) ||
-		header.PayloadLength != uint32(len(payload)) {
+	if err := checkPrimaryExactLoaded(header, payload, expected, PagePrimaryExactPack, bounds, "pack"); err != nil {
+		return err
+	}
+	if !header.matches(bounds.StoreID, expected) {
 		return primaryExactCorrupt("pack envelope")
 	}
 	if err := decoder.Open(payload); err != nil {
@@ -100,12 +94,9 @@ func EncodePrimaryExactInventoryPage(dst []byte, storeID [16]byte, generation, l
 }
 
 func OpenPrimaryExactInventoryPage(src []byte, expected PageRef, bounds PrimaryExactIndexBounds) (PrimaryExactInventoryView, error) {
-	if !validPrimaryExactRef(expected, PagePrimaryExactInventory, bounds) {
-		return PrimaryExactInventoryView{}, primaryExactCorrupt("inventory reference")
-	}
-	header, payload, err := OpenPage(src)
+	header, payload, err := openPrimaryExactPage(src, expected, PagePrimaryExactInventory, bounds, "inventory")
 	if err != nil {
-		return PrimaryExactInventoryView{}, primaryExactCorrupt("inventory envelope")
+		return PrimaryExactInventoryView{}, err
 	}
 	return openPrimaryExactInventoryPagePayload(header, payload, expected, bounds)
 }
@@ -113,11 +104,8 @@ func OpenPrimaryExactInventoryPage(src []byte, expected PageRef, bounds PrimaryE
 // ValidatePrimaryExactInventoryPageLoaded validates an already CRC-verified
 // exact inventory payload during PageCache admission.
 func ValidatePrimaryExactInventoryPageLoaded(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds) error {
-	if !validPrimaryExactRef(expected, PagePrimaryExactInventory, bounds) {
-		return primaryExactCorrupt("inventory reference")
-	}
-	if header.PayloadLength != uint32(len(payload)) {
-		return primaryExactCorrupt("inventory envelope")
+	if err := checkPrimaryExactLoaded(header, payload, expected, PagePrimaryExactInventory, bounds, "inventory"); err != nil {
+		return err
 	}
 	_, err := openPrimaryExactInventoryPagePayload(header, payload, expected, bounds)
 	return err

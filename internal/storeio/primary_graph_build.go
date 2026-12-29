@@ -23,6 +23,72 @@ var tabletStageScratchPool = memlife.NewPool[tabletStageScratch](nil, func(s *ta
 	return true
 })
 
+func growSlice[T any](buf []T, n int) []T {
+	if cap(buf) >= n {
+		return buf[:n]
+	}
+	return make([]T, n)
+}
+
+func buildTabletRouterLeavesFromPlans(
+	records []PrimaryGraphRecord,
+	plans []primaryLeafPlan,
+	routerBuf []SegmentedTabletRouterLeaf,
+	fenceBuf []byte,
+) ([]SegmentedTabletRouterLeaf, []byte, error) {
+	n := len(plans)
+	routerLeaves := growSlice(routerBuf, n)
+	fenceNeed := 0
+	for rank := 1; rank < n; rank++ {
+		fenceNeed += len(records[plans[rank].first].Key)
+	}
+	fenceBuf = growSlice(fenceBuf, fenceNeed)
+	fenceOff := 0
+	for rank := range routerLeaves {
+		var fence []byte
+		if rank != 0 {
+			right := records[plans[rank].first].Key
+			var err error
+			fence, err = ShortestPrimaryFence(fenceBuf[fenceOff:fenceOff+len(right)], []byte(records[plans[rank-1].last-1].Key), []byte(right))
+			if err != nil {
+				return nil, fenceBuf, err
+			}
+			fenceOff += len(right)
+		}
+		routerLeaves[rank] = SegmentedTabletRouterLeaf{LocalID: uint16(rank), Fence: fence}
+	}
+	return routerLeaves, fenceBuf, nil
+}
+
+func buildTabletRouterLeaves(
+	leaves []primaryBuiltLeaf,
+	routerBuf []SegmentedTabletRouterLeaf,
+	fenceBuf []byte,
+) ([]SegmentedTabletRouterLeaf, []byte, error) {
+	n := len(leaves)
+	routerLeaves := growSlice(routerBuf, n)
+	fenceNeed := 0
+	for rank := 1; rank < n; rank++ {
+		fenceNeed += len(leaves[rank].firstKey)
+	}
+	fenceBuf = growSlice(fenceBuf, fenceNeed)
+	fenceOff := 0
+	for rank := range routerLeaves {
+		var fence []byte
+		if rank != 0 {
+			need := len(leaves[rank].firstKey)
+			var err error
+			fence, err = ShortestPrimaryFence(fenceBuf[fenceOff:fenceOff+need], leaves[rank-1].lastKey, leaves[rank].firstKey)
+			if err != nil {
+				return nil, fenceBuf, err
+			}
+			fenceOff += need
+		}
+		routerLeaves[rank] = SegmentedTabletRouterLeaf{LocalID: uint16(rank), Fence: fence, Ref: leaves[rank].ref}
+	}
+	return routerLeaves, fenceBuf, nil
+}
+
 func buildPrimaryLeaves(
 	sink PrimaryGraphBuildSink,
 	input []PrimaryGraphRecord,
@@ -31,12 +97,7 @@ func buildPrimaryLeaves(
 	summaries []vibejson.CompiledPointer,
 	builtBuf []primaryBuiltLeaf,
 ) ([]primaryBuiltLeaf, error) {
-	var built []primaryBuiltLeaf
-	if cap(builtBuf) >= len(plans) {
-		built = builtBuf[:len(plans)]
-	} else {
-		built = make([]primaryBuiltLeaf, len(plans))
-	}
+	built := growSlice(builtBuf, len(plans))
 	var unifiedBuilder *UnifiedPrimaryLeafBuilder
 	defer func() {
 		if unifiedBuilder != nil {
@@ -137,14 +198,8 @@ func buildPrimaryTablets(
 	if tabletCount > TabletLocalIdentityTabletCount {
 		return nil, fmt.Errorf("%w: tablet namespace exhausted", ErrInvalidWrite)
 	}
-	var tablets []primaryCatalogChild
-	if cap(tabletsBuf) >= tabletCount {
-		tablets = tabletsBuf[:tabletCount]
-	} else {
-		tablets = make([]primaryCatalogChild, tabletCount)
-	}
+	tablets := growSlice(tabletsBuf, tabletCount)
 	var (
-		fencesStack       [64][]byte
 		routerStack       [64]SegmentedTabletRouterLeaf
 		locatorStack      [64]GlobalTabletCatalogLocatorEntry
 		fenceBufStack     [512]byte
@@ -159,52 +214,27 @@ func buildPrimaryTablets(
 		tabletID := uint32(tabletAt)
 		n := len(tabletLeaves)
 		var (
-			fences         [][]byte
-			routerLeaves   []SegmentedTabletRouterLeaf
+			routerBuf      []SegmentedTabletRouterLeaf
 			locatorEntries []GlobalTabletCatalogLocatorEntry
 		)
-		if n <= len(fencesStack) {
-			fences = fencesStack[:n]
-			routerLeaves = routerStack[:n]
+		if n <= len(routerStack) {
+			routerBuf = routerStack[:0]
 			locatorEntries = locatorStack[:n]
-			clear(fences)
 		} else {
-			fences = make([][]byte, n)
-			routerLeaves = make([]SegmentedTabletRouterLeaf, n)
 			locatorEntries = make([]GlobalTabletCatalogLocatorEntry, n)
 		}
-		fenceNeed := 0
-		for rank := 1; rank < n; rank++ {
-			fenceNeed += len(tabletLeaves[rank].firstKey)
+		fenceBuf := fenceBufStack[:0]
+		if cap(fenceBufHeap) > len(fenceBufStack) {
+			fenceBuf = fenceBufHeap
 		}
-		var fenceBuf []byte
-		if fenceNeed <= len(fenceBufStack) {
-			fenceBuf = fenceBufStack[:fenceNeed]
-		} else {
-			if cap(fenceBufHeap) < fenceNeed {
-				fenceBufHeap = make([]byte, fenceNeed)
-			}
-			fenceBuf = fenceBufHeap[:fenceNeed]
+		var err error
+		var routerLeaves []SegmentedTabletRouterLeaf
+		routerLeaves, fenceBuf, err = buildTabletRouterLeaves(tabletLeaves, routerBuf, fenceBuf)
+		if err != nil {
+			return nil, err
 		}
-		fenceOff := 0
-		for rank := range tabletLeaves {
-			if rank != 0 {
-				need := len(tabletLeaves[rank].firstKey)
-				var err error
-				fences[rank], err = ShortestPrimaryFence(
-					fenceBuf[fenceOff:fenceOff+need], tabletLeaves[rank-1].lastKey,
-					tabletLeaves[rank].firstKey,
-				)
-				if err != nil {
-					return nil, err
-				}
-				fenceOff += need
-			}
-			localID := uint16(rank)
-			routerLeaves[rank] = SegmentedTabletRouterLeaf{
-				LocalID: localID, Fence: fences[rank],
-				Ref: tabletLeaves[rank].ref,
-			}
+		if cap(fenceBuf) > len(fenceBufStack) {
+			fenceBufHeap = fenceBuf
 		}
 
 		layout, err := PlanTabletLayout(routerLeaves)
@@ -452,12 +482,7 @@ func buildPrimaryCatalogLevel(
 	if count > limit {
 		return nil, fmt.Errorf("%w: primary catalog level capacity", ErrInvalidWrite)
 	}
-	var result []primaryCatalogChild
-	if cap(resultBuf) >= count {
-		result = resultBuf[:count]
-	} else {
-		result = make([]primaryCatalogChild, count)
-	}
+	result := growSlice(resultBuf, count)
 	for pageID := range count {
 		first := pageID * fanout
 		last := min(first+fanout, len(children))
@@ -474,12 +499,7 @@ func primaryCatalogEntriesInto(
 	dst []GlobalTabletCatalogNodeEntry,
 	children []primaryCatalogChild,
 ) []GlobalTabletCatalogNodeEntry {
-	var entries []GlobalTabletCatalogNodeEntry
-	if cap(dst) >= len(children) {
-		entries = dst[:len(children)]
-	} else {
-		entries = make([]GlobalTabletCatalogNodeEntry, len(children))
-	}
+	entries := growSlice(dst, len(children))
 	for at := range children {
 		entries[at] = GlobalTabletCatalogNodeEntry{
 			ID: children[at].id, Ref: children[at].ref,

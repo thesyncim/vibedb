@@ -60,6 +60,50 @@ func (b PrimaryExactIndexBounds) valid() bool {
 		b.MaxPageSize >= b.AllocationQuantum && b.IndexCount != 0
 }
 
+func copyAndSealPrimaryExactPage(
+	dst []byte, storeID [16]byte, generation, logicalID uint64,
+	kind PageKind, encoded []byte,
+) ([]byte, error) {
+	payload, err := InitPage(dst, PageHeader{
+		StoreID: storeID, Generation: generation, LogicalID: logicalID,
+		PageSize: uint32(len(dst)), PayloadLength: uint32(len(encoded)),
+		Kind: kind,
+	})
+	if err != nil {
+		return nil, err
+	}
+	copy(payload, encoded)
+	if _, err := sealInitializedPage(dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func openPrimaryExactPage(
+	src []byte, expected PageRef, kind PageKind, bounds PrimaryExactIndexBounds, label string,
+) (PageHeader, []byte, error) {
+	if !validPrimaryExactRef(expected, kind, bounds) {
+		return PageHeader{}, nil, primaryExactCorrupt(label + " reference")
+	}
+	header, payload, err := OpenPage(src)
+	if err != nil {
+		return PageHeader{}, nil, primaryExactCorrupt(label + " envelope")
+	}
+	return header, payload, nil
+}
+
+func checkPrimaryExactLoaded(
+	header PageHeader, payload []byte, expected PageRef, kind PageKind, bounds PrimaryExactIndexBounds, label string,
+) error {
+	if !validPrimaryExactRef(expected, kind, bounds) {
+		return primaryExactCorrupt(label + " reference")
+	}
+	if header.PayloadLength != uint32(len(payload)) {
+		return primaryExactCorrupt(label + " envelope")
+	}
+	return nil
+}
+
 // EncodePrimaryExactLeafPage wraps one already canonical IndexTermLeaf in the
 // common page envelope. encoded is exactly AppendIndexTermLeaf output.
 func EncodePrimaryExactLeafPage(
@@ -70,21 +114,7 @@ func EncodePrimaryExactLeafPage(
 		len(encoded) > IndexTermLeafMaxBytes {
 		return nil, fmt.Errorf("%w: term leaf length", ErrInvalidWrite)
 	}
-	header := PageHeader{
-		StoreID: storeID, Generation: generation, LogicalID: logicalID,
-		PageSize: uint32(len(dst)), PayloadLength: uint32(len(encoded)),
-		Kind: PagePrimaryExactLeaf,
-	}
-	payload, err := InitPage(dst, header)
-	if err != nil {
-		return nil, err
-	}
-	copy(payload, encoded)
-	page := dst
-	if _, err := sealInitializedPage(page); err != nil {
-		return nil, err
-	}
-	return page, nil
+	return copyAndSealPrimaryExactPage(dst, storeID, generation, logicalID, PagePrimaryExactLeaf, encoded)
 }
 
 // OpenPrimaryExactLeafPage validates the common envelope and returns the exact
@@ -93,12 +123,9 @@ func EncodePrimaryExactLeafPage(
 func OpenPrimaryExactLeafPage(
 	src []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) ([]byte, error) {
-	if !validPrimaryExactRef(expected, PagePrimaryExactLeaf, bounds) {
-		return nil, primaryExactCorrupt("leaf reference")
-	}
-	header, payload, err := OpenPage(src)
+	header, payload, err := openPrimaryExactPage(src, expected, PagePrimaryExactLeaf, bounds, "leaf")
 	if err != nil {
-		return nil, primaryExactCorrupt("leaf envelope")
+		return nil, err
 	}
 	return openPrimaryExactLeafPagePayload(header, payload, expected, bounds)
 }
@@ -108,11 +135,8 @@ func OpenPrimaryExactLeafPage(
 func ValidatePrimaryExactLeafPageLoaded(
 	header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) error {
-	if !validPrimaryExactRef(expected, PagePrimaryExactLeaf, bounds) {
-		return primaryExactCorrupt("leaf reference")
-	}
-	if header.PayloadLength != uint32(len(payload)) {
-		return primaryExactCorrupt("leaf envelope")
+	if err := checkPrimaryExactLoaded(header, payload, expected, PagePrimaryExactLeaf, bounds, "leaf"); err != nil {
+		return err
 	}
 	_, err := openPrimaryExactLeafPagePayload(header, payload, expected, bounds)
 	return err
@@ -189,13 +213,12 @@ type PrimaryExactRootView struct {
 func OpenPrimaryExactRootPage(
 	src []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) (PrimaryExactRootView, error) {
-	if !bounds.valid() || bounds.IndexCount > fileFormatMaxExactIndexes ||
-		!validPrimaryExactRef(expected, PagePrimaryExactRoot, bounds) {
+	if !bounds.valid() || bounds.IndexCount > fileFormatMaxExactIndexes {
 		return PrimaryExactRootView{}, primaryExactCorrupt("root reference")
 	}
-	header, payload, err := OpenPage(src)
+	header, payload, err := openPrimaryExactPage(src, expected, PagePrimaryExactRoot, bounds, "root")
 	if err != nil {
-		return PrimaryExactRootView{}, primaryExactCorrupt("root envelope")
+		return PrimaryExactRootView{}, err
 	}
 	return openPrimaryExactRootPagePayload(header, payload, expected, bounds, true)
 }
@@ -205,12 +228,11 @@ func OpenPrimaryExactRootPage(
 func ValidatePrimaryExactRootPageLoaded(
 	header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) error {
-	if !bounds.valid() || bounds.IndexCount > fileFormatMaxExactIndexes ||
-		!validPrimaryExactRef(expected, PagePrimaryExactRoot, bounds) {
+	if !bounds.valid() || bounds.IndexCount > fileFormatMaxExactIndexes {
 		return primaryExactCorrupt("root reference")
 	}
-	if header.PayloadLength != uint32(len(payload)) {
-		return primaryExactCorrupt("root envelope")
+	if err := checkPrimaryExactLoaded(header, payload, expected, PagePrimaryExactRoot, bounds, "root"); err != nil {
+		return err
 	}
 	_, err := openPrimaryExactRootPagePayload(header, payload, expected, bounds, false)
 	return err
@@ -436,13 +458,9 @@ type PrimaryExactCatalogView struct {
 func OpenPrimaryExactCatalogPage(
 	src []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) (PrimaryExactCatalogView, error) {
-	if !bounds.valid() ||
-		!validPrimaryExactRef(expected, PagePrimaryExactCatalog, bounds) {
-		return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog reference")
-	}
-	header, payload, err := OpenPage(src)
+	header, payload, err := openPrimaryExactPage(src, expected, PagePrimaryExactCatalog, bounds, "catalog")
 	if err != nil {
-		return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog envelope")
+		return PrimaryExactCatalogView{}, err
 	}
 	return openPrimaryExactCatalogPagePayload(header, payload, expected, bounds)
 }
@@ -452,12 +470,8 @@ func OpenPrimaryExactCatalogPage(
 func ValidatePrimaryExactCatalogPageLoaded(
 	header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) error {
-	if !bounds.valid() ||
-		!validPrimaryExactRef(expected, PagePrimaryExactCatalog, bounds) {
-		return primaryExactCorrupt("catalog reference")
-	}
-	if header.PayloadLength != uint32(len(payload)) {
-		return primaryExactCorrupt("catalog envelope")
+	if err := checkPrimaryExactLoaded(header, payload, expected, PagePrimaryExactCatalog, bounds, "catalog"); err != nil {
+		return err
 	}
 	_, err := openPrimaryExactCatalogPagePayload(header, payload, expected, bounds)
 	return err
@@ -633,18 +647,8 @@ func (stripe *CompactPrimaryStripeView) VisitPostingRows(scratch []byte, fn func
 // OpenPostingStripe checks the indexed leaf identity and posting slot bound.
 // Its view borrows the admitted page until the caller releases the page.
 func OpenPostingStripe(page []byte, storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, error) {
-	header, headerOK := decodePageHeader(page)
-	if !headerOK || int(header.PageSize) != len(page) ||
-		PageHeaderSize+int(header.PayloadLength)+PageTrailerSize > len(page) {
-		return CompactPrimaryStripeView{}, primaryExactCorrupt("compact indexed leaf")
-	}
-	payloadEnd := PageHeaderSize + int(header.PayloadLength)
-	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
-	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
-		return CompactPrimaryStripeView{}, primaryExactCorrupt("non-compact leaf")
-	}
-	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
-	if !ok || stripe.Len() > CommonPrimaryLeafWideSlots {
+	stripe, err := admittedCompactStripePage(page, storeID, bucket)
+	if err != nil || stripe.Len() > CommonPrimaryLeafWideSlots {
 		return CompactPrimaryStripeView{}, primaryExactCorrupt("compact indexed leaf")
 	}
 	return stripe, nil

@@ -170,40 +170,16 @@ func planPrimaryGraph(
 	for first := 0; first < len(leaves); first += TabletLocalIdentityLocalCount {
 		last := min(first+TabletLocalIdentityLocalCount, len(leaves))
 		n := last - first
-		var routerLeaves []SegmentedTabletRouterLeaf
-		if n <= len(routerStack) {
-			routerLeaves = routerStack[:n]
-		} else {
+		routerLeaves := routerStack[:0]
+		if n > len(routerStack) {
 			if cap(routerHeap) < n {
 				routerHeap = make([]SegmentedTabletRouterLeaf, n)
 			}
-			routerLeaves = routerHeap[:n]
+			routerLeaves = routerHeap[:0]
 		}
-		fenceNeed := 0
-		for rank := 1; rank < n; rank++ {
-			fenceNeed += len(records[leaves[first+rank].first].Key)
-		}
-		if cap(fenceBuf) < fenceNeed {
-			fenceBuf = make([]byte, fenceNeed)
-		} else {
-			fenceBuf = fenceBuf[:fenceNeed]
-		}
-		fenceOff := 0
-		for rank := range routerLeaves {
-			routerLeaves[rank].LocalID = uint16(rank)
-			if rank == 0 {
-				routerLeaves[rank].Fence = nil
-				continue
-			}
-			left := records[leaves[first+rank-1].last-1].Key
-			right := records[leaves[first+rank].first].Key
-			dst := fenceBuf[fenceOff : fenceOff+len(right)]
-			fenceOff += len(right)
-			fence, err := ShortestPrimaryFence(dst, []byte(left), []byte(right))
-			if err != nil {
-				return PrimaryGraphPlan{}, err
-			}
-			routerLeaves[rank].Fence = fence
+		routerLeaves, fenceBuf, err = buildTabletRouterLeavesFromPlans(records, leaves[first:last], routerLeaves, fenceBuf)
+		if err != nil {
+			return PrimaryGraphPlan{}, err
 		}
 		_, count, err := PlanSegmentedTabletRouterAnchors(routerLeaves)
 		if err != nil {
@@ -375,17 +351,16 @@ func PromotePrimaryLeavesToCatalog(
 		len(leaves) < 1 || len(leaves) > TabletLocalIdentityLocalCount {
 		return PageRef{}, fmt.Errorf("%w: promote primary leaves to catalog", ErrInvalidWrite)
 	}
-	sink := transactionPrimaryGraphSink{tx: tx}
 	const tabletID = uint32(0)
 	layout, err := PlanTabletLayout(leaves)
 	if err != nil {
 		return PageRef{}, err
 	}
-	route, err := layout.stagePrimaryTablet(sink, tabletID, nil)
+	route, err := layout.stagePrimaryTablet(tx, tabletID, nil)
 	if err != nil {
 		return PageRef{}, err
 	}
-	return buildPrimaryCatalog(sink, []primaryCatalogChild{{
+	return buildPrimaryCatalog(tx, []primaryCatalogChild{{
 		floor: nil, id: tabletID, ref: route,
 	}})
 }
@@ -417,8 +392,7 @@ func BuildPlannedPrimaryGraph(
 			return PageRef{}, fmt.Errorf("%w: planned primary graph extent", ErrInvalidWrite)
 		}
 	}
-	sink := transactionPrimaryGraphSink{tx: tx}
-	return BuildPlannedPrimaryGraphToSink(sink, plan, placements)
+	return BuildPlannedPrimaryGraphToSink(tx, plan, placements)
 }
 
 // BuildPlannedPrimaryGraphToSink emits an already planned graph through a
@@ -459,14 +433,6 @@ func BuildPlannedPrimaryGraphToSink(
 	}
 	return buildPrimaryCatalog(sink, tablets)
 }
-
-// PrimaryGraphPageCount returns the exact number of transaction pages
-// BuildPrimaryGraph will stage for records. Bulk callers use it to
-// reserve one bounded commit without guessing from document count or average
-// value width.
-
-// PrimaryGraphPlacedPageCount is the exact graph-page count for a build that
-// also emits uint8 ordinal placements for exact-index posting tiles.
 
 func validatePrimaryGraphRecords(
 	storeID [16]byte,
@@ -542,9 +508,6 @@ type PrimaryGraphLeafSpan struct {
 	Ordinal bool
 }
 
-// PrimaryGraphLeafSpans plans the leaves BuildPrimaryGraph will stage for
-// records — identical planning, no staging.
-
 // planCompactPrimaryLeaves packs records into the largest compact stripe that
 // fits the configured row and extent bounds. There is no fallback format.
 func planCompactPrimaryLeaves(
@@ -613,107 +576,66 @@ func planCompactPrimaryLeavesSummarizedSlab(
 		}
 		builtCount := 0
 		var builtPayload []byte
-		fits := func(count int) (int, bool, error) {
+		fits := func(count int) (need, extent int, ok bool, err error) {
 			// A failed larger probe may have reused the builder's payload backing
 			// array before returning. Invalidate the preceding borrowed result so
 			// final selection rebuilds it rather than retaining mutated scratch.
 			builtCount = 0
 			payload, err := buildPreparedCompactPrimaryGraphStripePayload(window[:count], builder)
 			if err == ErrCommonPrimaryLeafFull {
-				return maxExtent + int(physicalPageQuantum), false, nil
+				return leafSizeUnknown, maxExtent + int(physicalPageQuantum), false, nil
 			}
 			if err != nil {
-				return 0, false, err
+				return 0, 0, false, err
 			}
 			builtCount, builtPayload = count, payload
-			need := PageHeaderSize + len(payload) + PageTrailerSize
-			quantum := int(physicalPageQuantum)
-			extent := (need + quantum - 1) &^ (quantum - 1)
-			return extent, extent <= maxExtent, nil
+			need = PageHeaderSize + len(payload) + PageTrailerSize
+			extent = compactPrimaryStripeExtentClass(need)
+			return need, extent, extent <= maxExtent, nil
 		}
 		count, extent := 0, 0
+		search := leafPrefixSearch{limit: maxExtent &^ (int(physicalPageQuantum) - 1)}
 		if countHint == 0 {
-			// Prove the common complete-window case before paying a search. The
-			// first oversized window establishes the exact hint used below.
-			candidate, fullWindowFits, err := fits(hi)
+			need, candidate, fullWindowFits, err := fits(hi)
 			if err != nil {
 				return fail(err)
 			}
 			if fullWindowFits {
 				count, extent = hi, candidate
-			}
-			for lo, high := 1, hi-1; count != hi && lo <= high; {
-				mid := (lo + high) / 2
-				candidate, ok, err := fits(mid)
-				if err != nil {
-					return fail(err)
-				}
-				if ok {
-					count, extent = mid, candidate
-					lo = mid + 1
-				} else {
-					high = mid - 1
-				}
+			} else {
+				search.high, search.highSize = hi, need
 			}
 		} else {
-			// Neighbouring ordered leaves normally have similar encoded density.
-			// Probe the preceding exact count, expand until one fitting and one
-			// failing bound are proved, then binary-search only that bracket. A
-			// phase change merely expands farther; it cannot change the selected
-			// largest prefix.
 			probe := min(countHint, hi)
-			candidate, ok, err := fits(probe)
+			need, candidate, ok, err := fits(probe)
 			if err != nil {
 				return fail(err)
 			}
-			step := max(countHint/8, 1)
-			failed := hi + 1
 			if ok {
 				count, extent = probe, candidate
-				for count < hi {
-					next := min(hi, count+step)
-					candidate, ok, err = fits(next)
-					if err != nil {
-						return fail(err)
-					}
-					if !ok {
-						failed = next
-						break
-					}
-					count, extent = next, candidate
-					step = min(step*2, hi)
-				}
+				search.low, search.lowSize = probe, need
+				search.high, search.highSize = hi+1, leafSizeUnknown
 			} else {
-				failed = probe
-				for count == 0 {
-					next := max(1, failed-step)
-					candidate, ok, err = fits(next)
-					if err != nil {
-						return fail(err)
-					}
-					if ok {
-						count, extent = next, candidate
-						break
-					}
-					if next == 1 {
-						break
-					}
-					failed = next
-					step = min(step*2, hi)
-				}
+				search.high, search.highSize = probe, need
 			}
-			for lo, high := count+1, failed-1; count != 0 && lo <= high; {
-				mid := (lo + high) / 2
-				candidate, ok, err = fits(mid)
+		}
+		if count != hi {
+			if search.high == 0 {
+				search.high, search.highSize = hi+1, leafSizeUnknown
+			}
+			for {
+				next, ok := search.next()
+				if !ok {
+					break
+				}
+				need, candidate, fit, err := fits(next)
 				if err != nil {
 					return fail(err)
 				}
-				if ok {
-					count, extent = mid, candidate
-					lo = mid + 1
-				} else {
-					high = mid - 1
+				if fit {
+					count, extent = next, candidate
 				}
+				search.add(next, need)
 			}
 		}
 		if count == 0 {
@@ -726,8 +648,7 @@ func planCompactPrimaryLeavesSummarizedSlab(
 				return fail(err)
 			}
 		}
-		need := PageHeaderSize + len(builtPayload) + PageTrailerSize
-		plannedExtent := (need + int(physicalPageQuantum) - 1) &^ (int(physicalPageQuantum) - 1)
+		plannedExtent := compactPrimaryStripeExtentClass(PageHeaderSize + len(builtPayload) + PageTrailerSize)
 		if plannedExtent != extent || plannedExtent > maxExtent {
 			return fail(fmt.Errorf("%w: compact primary plan drift", ErrInvalidWrite))
 		}

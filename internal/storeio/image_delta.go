@@ -23,6 +23,14 @@ func (d *ImageDelta) add(f *os.File, name string, off, size, n uint64) error {
 	return err
 }
 
+func encodeImageEntryHeader(dst []byte, name string, off, size uint64, length uint32) {
+	dst[0] = byte(len(name))
+	binary.LittleEndian.PutUint64(dst[1:], off)
+	binary.LittleEndian.PutUint64(dst[9:], size)
+	binary.LittleEndian.PutUint32(dst[17:], length)
+	copy(dst[21:], name)
+}
+
 func (d *ImageDelta) reserve(name string, off, size, n uint64) ([]byte, error) {
 	if len(name) > 255 || n == 0 || n > uint64(MaxImageDelta) {
 		return nil, ErrJournalGap
@@ -42,11 +50,7 @@ func (d *ImageDelta) reserve(name string, off, size, n uint64) ([]byte, error) {
 	start := len(*d)
 	*d = slices.Grow(*d, k)[:start+k]
 	b := (*d)[start:]
-	b[0] = byte(len(name))
-	binary.LittleEndian.PutUint64(b[1:], off)
-	binary.LittleEndian.PutUint64(b[9:], size)
-	binary.LittleEndian.PutUint32(b[17:], uint32(n))
-	copy(b[21:], name)
+	encodeImageEntryHeader(b, name, off, size, uint32(n))
 	return b[21+len(name):], nil
 }
 

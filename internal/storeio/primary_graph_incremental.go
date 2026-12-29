@@ -61,9 +61,7 @@ func (p *PrimaryGraphLeafWindowPlanner) Plan(
 		if buildErr != nil {
 			return 0, false, buildErr
 		}
-		need := PageHeaderSize + len(built) + PageTrailerSize
-		quantum := int(physicalPageQuantum)
-		candidate := (need + quantum - 1) &^ (quantum - 1)
+		candidate := compactPrimaryStripeExtentClass(PageHeaderSize + len(built) + PageTrailerSize)
 		return candidate, candidate <= maxExtent, nil
 	}
 	for lo, hi := 1, len(records); lo <= hi; {
@@ -90,6 +88,45 @@ func (p *PrimaryGraphLeafWindowPlanner) Plan(
 	return
 }
 
+func stageCompactPrimaryLeafPayload(
+	sink PrimaryGraphBuildSink,
+	tabletID uint32,
+	localID uint16,
+	extent, count int,
+	payload, firstKey, lastKey []byte,
+) (PrimaryGraphLeafEmission, error) {
+	bucketValue, ok := MakeTabletLocalIdentityBucket(tabletID, uint32(localID))
+	if !ok {
+		return PrimaryGraphLeafEmission{}, fmt.Errorf("%w: incremental primary identity", ErrInvalidWrite)
+	}
+	bucket := BucketID(bucketValue)
+	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
+	if !ok {
+		return PrimaryGraphLeafEmission{}, fmt.Errorf("%w: incremental primary logical ID", ErrInvalidWrite)
+	}
+	page, err := sink.AllocatePage(PagePrimaryLeaf, uint32(extent), logicalID)
+	if err != nil {
+		return PrimaryGraphLeafEmission{}, err
+	}
+	if _, err := encodeCompactPrimaryStripePayload(
+		page.Bytes(),
+		CommonPrimaryLeafHeader{
+			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
+			Bucket: bucket, PageSize: uint32(extent),
+		},
+		payload,
+	); err != nil {
+		return PrimaryGraphLeafEmission{}, err
+	}
+	if err := page.Stage(); err != nil {
+		return PrimaryGraphLeafEmission{}, err
+	}
+	return PrimaryGraphLeafEmission{
+		Bucket: bucket, Ref: page.Ref(), Count: count,
+		FirstKey: firstKey, LastKey: lastKey,
+	}, nil
+}
+
 // Stage plans and emits the largest prefix of records as one immutable leaf.
 // It never builds a dataset-sized plan or record copy: the planner scratch and
 // one sink page are the only mutable memory on this path.
@@ -112,52 +149,22 @@ func (p *PrimaryGraphLeafWindowPlanner) Stage(
 	if err != nil {
 		return PrimaryGraphLeafEmission{}, err
 	}
-	bucketValue, ok := MakeTabletLocalIdentityBucket(tabletID, uint32(localID))
-	if !ok {
-		return PrimaryGraphLeafEmission{}, fmt.Errorf(
-			"%w: incremental primary identity", ErrInvalidWrite,
-		)
+	if placements != nil && (!p.placed || count > CommonPrimaryLeafWideSlots) {
+		return PrimaryGraphLeafEmission{}, fmt.Errorf("%w: incremental primary placements", ErrInvalidWrite)
 	}
-	bucket := BucketID(bucketValue)
-	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
-	if !ok {
-		return PrimaryGraphLeafEmission{}, fmt.Errorf(
-			"%w: incremental primary logical ID", ErrInvalidWrite,
-		)
-	}
-	page, err := sink.AllocatePage(PagePrimaryLeaf, uint32(extent), logicalID)
+	emission, err := stageCompactPrimaryLeafPayload(
+		sink, tabletID, localID, extent, count, payload,
+		records[0].keyBytes(), records[count-1].keyBytes(),
+	)
 	if err != nil {
 		return PrimaryGraphLeafEmission{}, err
 	}
-	if _, err := encodeCompactPrimaryStripePayload(
-		page.Bytes(),
-		CommonPrimaryLeafHeader{
-			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-			Bucket: bucket, PageSize: uint32(extent),
-		},
-		payload,
-	); err != nil {
-		return PrimaryGraphLeafEmission{}, err
-	}
 	if placements != nil {
-		if !p.placed || count > CommonPrimaryLeafWideSlots {
-			return PrimaryGraphLeafEmission{}, fmt.Errorf(
-				"%w: incremental primary placements", ErrInvalidWrite,
-			)
-		}
 		for row := range count {
-			placements[row] = PrimaryGraphPlacement{
-				Bucket: bucket, Slot: uint8(row),
-			}
+			placements[row] = PrimaryGraphPlacement{Bucket: emission.Bucket, Slot: uint8(row)}
 		}
 	}
-	if err := page.Stage(); err != nil {
-		return PrimaryGraphLeafEmission{}, err
-	}
-	return PrimaryGraphLeafEmission{
-		Bucket: bucket, Ref: page.Ref(), Count: count,
-		FirstKey: records[0].keyBytes(), LastKey: records[count-1].keyBytes(),
-	}, nil
+	return emission, nil
 }
 
 // stagePrimaryTabletWindow folds at most one format tablet of leaf witnesses.
@@ -175,25 +182,11 @@ func stagePrimaryTabletWindow(
 			"%w: incremental primary tablet", ErrInvalidWrite,
 		)
 	}
-	fences := make([][]byte, len(leaves))
-	routerLeaves := make([]SegmentedTabletRouterLeaf, len(leaves))
-	locatorEntries := make([]GlobalTabletCatalogLocatorEntry, len(leaves))
-	for rank := range leaves {
-		if rank != 0 {
-			fence := make([]byte, len(leaves[rank].firstKey))
-			var err error
-			fences[rank], err = ShortestPrimaryFence(
-				fence, leaves[rank-1].lastKey, leaves[rank].firstKey,
-			)
-			if err != nil {
-				return primaryCatalogChild{}, err
-			}
-		}
-		localID := uint16(rank)
-		routerLeaves[rank] = SegmentedTabletRouterLeaf{
-			LocalID: localID, Fence: fences[rank], Ref: leaves[rank].ref,
-		}
+	routerLeaves, _, err := buildTabletRouterLeaves(leaves, nil, nil)
+	if err != nil {
+		return primaryCatalogChild{}, err
 	}
+	locatorEntries := make([]GlobalTabletCatalogLocatorEntry, len(leaves))
 
 	layout, err := PlanTabletLayout(routerLeaves)
 	if err != nil {

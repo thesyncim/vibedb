@@ -400,35 +400,22 @@ func zigzagVarintLen(v int64) int {
 	return n
 }
 
-// unifiedTypedTokenCost is the token byte cost of one hole spelling without
-// dictionary participation.
-func unifiedTypedTokenCost(v []byte) int {
-	cost, _ := unifiedScalarPatchValueClass(v)
-	return cost
-}
-
-// unifiedDictionaryEligible is the single policy gate shared by the full
-// planner and the checkpoint patch certificate. Canonical integers and the
-// one-byte typed spellings are excluded so width-changing integer updates
-// remain locally plan-stable and dictionary slots only hold compressible values.
-func unifiedDictionaryEligible(v []byte) bool {
-	_, scalar := unifiedScalarPatchValueClass(v)
-	return !scalar
-}
-
-// unifiedStaticSegmentsEqual reports whether a (with aSpans) has the same
-// static byte segments between/around its spans as b (with bSpans).
-func unifiedStaticSegmentsEqual(a []byte, aSpans []UnifiedTokenSpan, b []byte, bSpans []UnifiedTokenSpan) bool {
+// shapeEqual reports whether rows a and b share one skeleton: identical hole
+// counts and identical static bytes between (and around) the holes.
+func (b *UnifiedPrimaryLeafBuilder) shapeEqual(a, bi int) bool {
+	ra, rb := &b.rows[a], &b.rows[bi]
+	ca, cb := b.canonicalOf(a), b.canonicalOf(bi)
+	aSpans, bSpans := b.spans[ra.spanStart:ra.spanEnd], b.spans[rb.spanStart:rb.spanEnd]
 	if len(aSpans) != len(bSpans) {
 		return false
 	}
 	pa, pb := uint32(0), uint32(0)
 	for i := 0; i <= len(aSpans); i++ {
-		ea, eb := uint32(len(a)), uint32(len(b))
+		ea, eb := uint32(len(ca)), uint32(len(cb))
 		if i < len(aSpans) {
 			ea, eb = aSpans[i].Start, bSpans[i].Start
 		}
-		if !bytes.Equal(a[pa:ea], b[pb:eb]) {
+		if !bytes.Equal(ca[pa:ea], cb[pb:eb]) {
 			return false
 		}
 		if i < len(aSpans) {
@@ -436,16 +423,6 @@ func unifiedStaticSegmentsEqual(a []byte, aSpans []UnifiedTokenSpan, b []byte, b
 		}
 	}
 	return true
-}
-
-// shapeEqual reports whether rows a and b share one skeleton: identical hole
-// counts and identical static bytes between (and around) the holes.
-func (b *UnifiedPrimaryLeafBuilder) shapeEqual(a, bi int) bool {
-	ra, rb := &b.rows[a], &b.rows[bi]
-	return unifiedStaticSegmentsEqual(
-		b.canonicalOf(a), b.spans[ra.spanStart:ra.spanEnd],
-		b.canonicalOf(bi), b.spans[rb.spanStart:rb.spanEnd],
-	)
 }
 
 // extract canonicalizes every record of one window and derives its holes and
@@ -488,23 +465,23 @@ func (b *UnifiedPrimaryLeafBuilder) extractPrimaryGraph(
 	return b.extractRows(len(records))
 }
 
-func (b *UnifiedPrimaryLeafBuilder) extractRows(count int) error {
+func (b *UnifiedPrimaryLeafBuilder) resetExtractState() {
 	b.heap = b.heap[:0]
 	b.spans = b.spans[:0]
-	b.rows = slices.Grow(b.rows[:0], count)[:0]
+	b.rows = b.rows[:0]
 	b.shapes = b.shapes[:0]
 	b.vrt1Shape = 0
 	b.resetCompactPrimarySummaries()
+}
+
+func (b *UnifiedPrimaryLeafBuilder) extractRows(count int) error {
+	b.rows = slices.Grow(b.rows[:0], count)[:0]
+	b.resetExtractState()
 	if b.compact.bulkShapeOn && !b.opaqueValues && len(b.compactSummaryPointers) == 0 && count > 0 {
 		if b.extractRowsFixedSchema(count) {
 			return nil
 		}
-		b.heap = b.heap[:0]
-		b.spans = b.spans[:0]
-		b.rows = b.rows[:0]
-		b.shapes = b.shapes[:0]
-		b.vrt1Shape = 0
-		b.resetCompactPrimarySummaries()
+		b.resetExtractState()
 	}
 	for i := range count {
 		if err := b.extractRow(i, count); err != nil {
@@ -692,7 +669,8 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 	tokens := 0
 	staticBytes := int(row.length)
 	for _, span := range b.spans[row.spanStart:row.spanEnd] {
-		tokens += unifiedTypedTokenCost(canonical[span.Start:span.End])
+		cost, _ := unifiedScalarPatchValueClass(canonical[span.Start:span.End])
+		tokens += cost
 		staticBytes -= int(span.End - span.Start)
 	}
 	row.tokensNoDict = int32(tokens)
@@ -726,33 +704,25 @@ func (b *UnifiedPrimaryLeafBuilder) findShape(at int) int {
 	return -1
 }
 
-// unifiedTemplateView resolves one template entry: hole count, the cumulative
-// static-segment end table, and the static bytes.
-type unifiedTemplateView struct {
-	holes  int
-	ends   []byte
-	static []byte
-}
-
-func unifiedMatchesTemplate(
-	canonical []byte,
-	spans []UnifiedTokenSpan,
-	entry unifiedTemplateView,
-) bool {
-	if len(spans) != entry.holes {
+// rowMatchesTemplate reports whether row at has the static bytes of a stored
+// template.
+func (b *UnifiedPrimaryLeafBuilder) rowMatchesTemplate(at int, shape *unifiedPrimaryLeafShape) bool {
+	row := &b.rows[at]
+	canonical := b.canonicalOf(at)
+	spans := b.spans[row.spanStart:row.spanEnd]
+	if len(spans) != shape.holes {
 		return false
 	}
+	ends := shape.template[8:]
+	static := ends[(shape.holes+1)*4:]
 	canonicalPrevious, staticPrevious := uint32(0), uint32(0)
 	for i := 0; i <= len(spans); i++ {
 		canonicalEnd := uint32(len(canonical))
 		if i < len(spans) {
 			canonicalEnd = spans[i].Start
 		}
-		staticEnd := binary.LittleEndian.Uint32(entry.ends[i*4:])
-		if !bytes.Equal(
-			canonical[canonicalPrevious:canonicalEnd],
-			entry.static[staticPrevious:staticEnd],
-		) {
+		staticEnd := binary.LittleEndian.Uint32(ends[i*4:])
+		if !bytes.Equal(canonical[canonicalPrevious:canonicalEnd], static[staticPrevious:staticEnd]) {
 			return false
 		}
 		if i < len(spans) {
@@ -761,17 +731,6 @@ func unifiedMatchesTemplate(
 		staticPrevious = staticEnd
 	}
 	return true
-}
-
-// rowMatchesTemplate reports whether row at has the static bytes of a stored
-// template.
-func (b *UnifiedPrimaryLeafBuilder) rowMatchesTemplate(at int, shape *unifiedPrimaryLeafShape) bool {
-	row := &b.rows[at]
-	ends := shape.template[8:]
-	return unifiedMatchesTemplate(
-		b.canonicalOf(at), b.spans[row.spanStart:row.spanEnd],
-		unifiedTemplateView{holes: shape.holes, ends: ends, static: ends[(shape.holes+1)*4:]},
-	)
 }
 
 const (

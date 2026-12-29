@@ -2,11 +2,6 @@ package storeio
 
 import "fmt"
 
-// VisitPrimaryExactPackInventory validates and streams an authoritative pack
-// inventory with bounded memory. Exact page and pack counts turn cycles,
-// premature tails, and trailing links into corruption. Pack refs must remain
-// globally sorted and nonoverlapping across inventory-page boundaries.
-
 // VisitPrimaryExactIndexRefs authenticates and streams every page reachable
 // from one exact-index root. The walk keeps at most the root and catalog depth
 // leased, allowing a post-publication retirement driver to enqueue extents
@@ -34,7 +29,7 @@ func VisitPrimaryExactIndexRefs(
 		return err
 	}
 	walker := primaryExactRefWalker{
-		cache: cache, bounds: bounds, visit: visit,
+		cache: cache, bounds: bounds, visit: visit, seenPacks: make(map[PageRef]struct{}),
 	}
 	for index := uint32(0); index < uint32(view.Len()); index++ {
 		entry, ok := view.Entry(index)
@@ -59,57 +54,11 @@ func VisitPrimaryExactIndexRefs(
 	return nil
 }
 
-type seenPageRefSet struct {
-	slots []PageRef
-	used  int
-}
-
-func hashPageRef(ref PageRef) uint64 {
-	h := ref.Offset ^ (ref.LogicalID * 0x9e3779b97f4a7c15) ^ (ref.Generation << 17) ^ uint64(ref.Length) ^ (uint64(ref.Kind) << 40)
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	return h
-}
-
-func (s *seenPageRefSet) add(ref PageRef) bool {
-	if len(s.slots) == 0 {
-		s.slots = make([]PageRef, 16)
-	} else if (s.used+1)*2 > len(s.slots) {
-		old := s.slots
-		s.slots = make([]PageRef, len(old)*2)
-		mask := uint64(len(s.slots) - 1)
-		for _, prev := range old {
-			if prev == (PageRef{}) {
-				continue
-			}
-			for pos := hashPageRef(prev) & mask; ; pos = (pos + 1) & mask {
-				if s.slots[pos] == (PageRef{}) {
-					s.slots[pos] = prev
-					break
-				}
-			}
-		}
-	}
-	mask := uint64(len(s.slots) - 1)
-	for pos := hashPageRef(ref) & mask; ; pos = (pos + 1) & mask {
-		cur := s.slots[pos]
-		if cur == ref {
-			return false
-		}
-		if cur == (PageRef{}) {
-			s.slots[pos] = ref
-			s.used++
-			return true
-		}
-	}
-}
-
 type primaryExactRefWalker struct {
 	cache     *PageCache
 	bounds    PrimaryExactIndexBounds
 	visit     func(PageRef) error
-	seenPacks seenPageRefSet
+	seenPacks map[PageRef]struct{}
 }
 
 func (w *primaryExactRefWalker) catalog(ref PageRef, indexID uint32) (uint64, error) {
@@ -175,7 +124,8 @@ func (w *primaryExactRefWalker) catalog(ref PageRef, indexID uint32) (uint64, er
 			}
 		}
 		leafLease.Release()
-		if w.seenPacks.add(entry.Leaf) {
+		if _, seen := w.seenPacks[entry.Leaf]; !seen {
+			w.seenPacks[entry.Leaf] = struct{}{}
 			if err := w.visit(entry.Leaf); err != nil {
 				return err
 			}
