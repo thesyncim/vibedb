@@ -10,7 +10,7 @@ import (
 
 func configurePGTLS(pgOpts *pgwire.Options, cfg *tls.Config) {
 	if cfg != nil {
-		pgOpts.TLSConfig = cfg.Clone()
+		pgOpts.TLSConfig = clonePGTLSConfigWithALPN(cfg)
 		pgOpts.RequireTLS = true
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/nodemem"
 )
@@ -365,6 +366,12 @@ type postgresSession struct {
 	// share; active between beginStatement and endStatement when the process
 	// installed a node memory ledger.
 	memory nodemem.Reservation
+	// settings forwards current_setting() / set_config() inside arbitrary SQL
+	// expressions to pgwire's per-session parameter registry.
+	settings query.SessionSettingProvider
+	// virtualStats materializes pg_stat_activity and pg_stat_statements rows
+	// for arbitrary SQL queries prepared via PrepareVirtualStats.
+	virtualStats func(canonical string, col *store.Table) error
 }
 
 func (s *postgresSession) releaseMaterialized() error {
@@ -670,6 +677,8 @@ func (s *postgresSession) Close() error {
 	s.copyBatchStmt = nil
 	s.copyBatchSQL = ""
 	s.copyBatchEpoch = 0
+	s.settings = nil
+	s.virtualStats = nil
 	return nil
 }
 

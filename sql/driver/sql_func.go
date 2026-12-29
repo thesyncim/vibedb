@@ -45,13 +45,14 @@ func (s *sqlFuncScratch) resetForPool() bool {
 // LANGUAGE plpgsql stored function in sqlfunc.Registry to query.CustomFunc with
 // 0 B/op, 0 allocs/op on warm evaluations.
 type compiledSQLFunc struct {
-	reg         *sqlfunc.Registry
-	name        string
-	single      *sqlfunc.CompiledFunc // non-nil when there is a single overload
-	singleIsArr [8]bool
-	singleMin   int
-	singleMax   int
-	retKind     ext.Kind
+	reg              *sqlfunc.Registry
+	name             string
+	single           *sqlfunc.CompiledFunc // non-nil when there is a single overload
+	singleIsArr      [8]bool
+	singleIsArrSlice []bool // heap fallback when len(params) > 8
+	singleMin        int
+	singleMax        int
+	retKind          ext.Kind
 }
 
 var _ query.CustomFunc = (*compiledSQLFunc)(nil)
@@ -67,10 +68,14 @@ func (f *compiledSQLFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, ex
 	defer sqlFuncScratchPool.Put(sc)
 
 	var fn *sqlfunc.CompiledFunc
-	var paramIsArr *[8]bool
+	var paramIsArr []bool
 	if f.single != nil && len(args) >= f.singleMin && len(args) <= f.singleMax {
 		fn = f.single
-		paramIsArr = &f.singleIsArr
+		if f.singleIsArrSlice != nil {
+			paramIsArr = f.singleIsArrSlice
+		} else {
+			paramIsArr = f.singleIsArr[:]
+		}
 	} else {
 		var ok bool
 		fn, ok = f.reg.Lookup(f.name, len(args))
@@ -89,7 +94,7 @@ func (f *compiledSQLFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, ex
 		sfArgs = sc.sfSlice[:len(args)]
 	}
 	for i := range args {
-		isArr := paramIsArr != nil && i < len(paramIsArr) && paramIsArr[i]
+		isArr := i < len(paramIsArr) && paramIsArr[i]
 		sfArgs[i] = extArgToSQLFuncValue(args[i], isArr)
 	}
 
@@ -307,9 +312,18 @@ func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []compiledSQLFunc {
 				entry.single = fn
 				entry.singleMin = sp.MinArgs()
 				entry.singleMax = len(sp.Params)
-				for k, p := range sp.Params {
-					if k < len(entry.singleIsArr) && strings.HasSuffix(strings.TrimSpace(p.Type), "[]") {
-						entry.singleIsArr[k] = true
+				if len(sp.Params) <= len(entry.singleIsArr) {
+					for k, p := range sp.Params {
+						if strings.HasSuffix(strings.TrimSpace(p.Type), "[]") {
+							entry.singleIsArr[k] = true
+						}
+					}
+				} else {
+					entry.singleIsArrSlice = make([]bool, len(sp.Params))
+					for k, p := range sp.Params {
+						if strings.HasSuffix(strings.TrimSpace(p.Type), "[]") {
+							entry.singleIsArrSlice[k] = true
+						}
 					}
 				}
 			}

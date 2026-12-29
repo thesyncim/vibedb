@@ -224,6 +224,10 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			} else if eqFoldASCIIUpper(word, "SET") || eqFoldASCIIUpper(word, "RESET") {
 				// SET ROLE / RESET ROLE modify session state without opening
 				// an implicit transaction.
+			} else if isSessionControlSQLWord(word) {
+				// Session-scoped PREPARE/EXECUTE/DEALLOCATE and DECLARE/FETCH/
+				// MOVE/CLOSE must not be wrapped in an implicit transaction so
+				// non-HOLD DECLARE outside a transaction block returns 25P01.
 			} else {
 				dml = true
 			}
@@ -471,8 +475,18 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "DO"...)
 	case sqlast.KindFetch:
 		return strconv.AppendInt(append(dst, "FETCH "...), rows, 10)
+	case sqlast.KindMove:
+		return strconv.AppendInt(append(dst, "MOVE "...), rows, 10)
+	case sqlast.KindDeclareCursor:
+		return append(dst, "DECLARE CURSOR"...)
 	case sqlast.KindCloseCursor:
 		return append(dst, "CLOSE CURSOR"...)
+	case sqlast.KindPrepare:
+		return append(dst, "PREPARE"...)
+	case sqlast.KindExecute:
+		return append(dst, "EXECUTE"...)
+	case sqlast.KindDeallocate:
+		return append(dst, "DEALLOCATE"...)
 	case sqlast.KindCall:
 		return append(dst, "CALL"...)
 	case sqlast.KindCreateFunction:
@@ -495,6 +509,21 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "ALTER FUNCTION"...)
 	default:
 		return append(dst, kind.String()...)
+	}
+}
+
+func isSessionControlSQLWord(word string) bool {
+	switch len(word) {
+	case 4:
+		return eqFoldASCIIUpper(word, "MOVE")
+	case 5:
+		return eqFoldASCIIUpper(word, "FETCH") || eqFoldASCIIUpper(word, "CLOSE")
+	case 7:
+		return eqFoldASCIIUpper(word, "PREPARE") || eqFoldASCIIUpper(word, "EXECUTE") || eqFoldASCIIUpper(word, "DECLARE")
+	case 10:
+		return eqFoldASCIIUpper(word, "DEALLOCATE")
+	default:
+		return false
 	}
 }
 

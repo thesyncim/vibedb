@@ -312,19 +312,20 @@ const (
 // wasmScalarScratch avoids slice-to-heap escapes during 1-row scalar calls into
 // BatchRunner or arbitrary-arity CallWithStack invocations (0 B/op, 0 allocs/op).
 type wasmScalarScratch struct {
-	i64InA [1]int64
-	i64InB [1]int64
-	i64Out [1]int64
-	f64In  [1]float64
-	f64Out [1]float64
-	f32In  [1]float32
-	f32Out [1]float32
-	stack  [8]uint64
-	inOff  [2]uint32
-	outOff [2]uint32
-	outBuf []byte
-	vecA   []float32
-	vecB   []float32
+	i64InA     [1]int64
+	i64InB     [1]int64
+	i64Out     [1]int64
+	f64In      [1]float64
+	f64Out     [1]float64
+	f32In      [1]float32
+	f32Out     [1]float32
+	stack      [8]uint64
+	stackSlice []uint64
+	inOff      [2]uint32
+	outOff     [2]uint32
+	outBuf     []byte
+	vecA       []float32
+	vecB       []float32
 }
 
 var wasmScalarScratchPool = memlife.NewPool[wasmScalarScratch](func() *wasmScalarScratch {
@@ -334,6 +335,7 @@ var wasmScalarScratchPool = memlife.NewPool[wasmScalarScratch](func() *wasmScala
 		vecB:   make([]float32, 0, 128),
 	}
 }, func(sc *wasmScalarScratch) bool {
+	sc.stackSlice = memlife.ReuseCap(sc.stackSlice, 256)
 	sc.vecA = memlife.ReuseCap(sc.vecA, 16384)
 	sc.vecB = memlife.ReuseCap(sc.vecB, 16384)
 	return cap(sc.outBuf) <= 64<<10
@@ -638,6 +640,15 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 	defer wasmScalarScratchPool.Put(sc)
 
 	stackLen := max(len(f.paramKinds), 1)
+	var stack []uint64
+	if stackLen <= len(sc.stack) {
+		stack = sc.stack[:stackLen]
+	} else {
+		if cap(sc.stackSlice) < stackLen {
+			sc.stackSlice = make([]uint64, stackLen)
+		}
+		stack = sc.stackSlice[:stackLen]
+	}
 	for i, pk := range f.paramKinds {
 		switch pk {
 		case wasmScalarI64:
@@ -645,51 +656,51 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			sc.stack[i] = uint64(v)
+			stack[i] = uint64(v)
 		case wasmScalarI32:
 			v, err := wasmArgToI64(args[i])
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			sc.stack[i] = uint64(uint32(int32(v)))
+			stack[i] = uint64(uint32(int32(v)))
 		case wasmScalarF64:
 			v, err := wasmArgToF64(args[i])
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			sc.stack[i] = math.Float64bits(v)
+			stack[i] = math.Float64bits(v)
 		case wasmScalarF32:
 			v, err := wasmArgToF64(args[i])
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			sc.stack[i] = uint64(math.Float32bits(float32(v)))
+			stack[i] = uint64(math.Float32bits(float32(v)))
 		case wasmScalarBool:
 			if args[i].Kind == ext.KindBool && args[i].Bool {
-				sc.stack[i] = 1
+				stack[i] = 1
 			} else if args[i].Kind == ext.KindInt64 && args[i].Int64 != 0 {
-				sc.stack[i] = 1
+				stack[i] = 1
 			} else {
-				sc.stack[i] = 0
+				stack[i] = 0
 			}
 		}
 	}
-	if err := f.scalar.CallWithStack(backgroundContext, sc.stack[:stackLen]); err != nil {
+	if err := f.scalar.CallWithStack(backgroundContext, stack); err != nil {
 		return dst, ext.KindNull, false, err
 	}
 	switch f.retScalar {
 	case wasmScalarI64:
-		return ext.AppendInt64(dst, int64(sc.stack[0])), ext.KindInt64, false, nil
+		return ext.AppendInt64(dst, int64(stack[0])), ext.KindInt64, false, nil
 	case wasmScalarI32:
-		return ext.AppendInt64(dst, int64(int32(sc.stack[0]))), ext.KindInt64, false, nil
+		return ext.AppendInt64(dst, int64(int32(stack[0]))), ext.KindInt64, false, nil
 	case wasmScalarF64:
-		return ext.AppendFloat64(dst, math.Float64frombits(sc.stack[0])), ext.KindFloat64, false, nil
+		return ext.AppendFloat64(dst, math.Float64frombits(stack[0])), ext.KindFloat64, false, nil
 	case wasmScalarF32:
-		return ext.AppendFloat64(dst, float64(math.Float32frombits(uint32(sc.stack[0])))), ext.KindFloat64, false, nil
+		return ext.AppendFloat64(dst, float64(math.Float32frombits(uint32(stack[0])))), ext.KindFloat64, false, nil
 	case wasmScalarBool:
-		return ext.AppendBool(dst, uint32(sc.stack[0]) != 0), ext.KindBool, false, nil
+		return ext.AppendBool(dst, uint32(stack[0]) != 0), ext.KindBool, false, nil
 	default:
-		return ext.AppendInt64(dst, int64(sc.stack[0])), ext.KindInt64, false, nil
+		return ext.AppendInt64(dst, int64(stack[0])), ext.KindInt64, false, nil
 	}
 }
 

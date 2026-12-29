@@ -12,21 +12,20 @@ JSON quotes.
 
 ## Check the limits first
 
-- Create triggers in autocommit mode on declared row tables; inside an
-  explicit transaction, `CREATE TRIGGER` fails with `25001`. On RF3,
-  trigger creation requires coordinated DDL and, when role checks are
-  enabled, a superuser role.
+- Create triggers on declared row tables in autocommit mode or inside an
+  explicit transaction (trigger DDL participates in transaction commit and
+  rollback). On RF3, trigger creation requires coordinated DDL and, when
+  role checks are enabled, a superuser role.
 - Temporary tables accept both row and statement triggers scoped to their
   session, and their actions may write to durable or temporary tables.
-  `DROP FUNCTION` returns `2BP01` while a trigger depends on the function.
-  **Known defect:** another session can still drop or replace that function;
-  existing triggers continue executing the body recorded at creation time.
+  `DROP FUNCTION` returns `2BP01` while a trigger depends on the function,
+  including across concurrent sessions.
 - Each table supports up to 128 triggers, executed in trigger-name order
   within the same timing and event. Nesting deeper than 664 levels aborts
   the statement with `54001` (matching PostgreSQL 16's default limit).
 - Trigger rewrites may modify non-key columns on tables without generated
   columns, while audit writes must target a different table. Trigger
-  functions support a subset of PL/pgSQL without dynamic SQL.
+  functions support a subset of PL/pgSQL, including dynamic `EXECUTE`.
 - [Transition tables](#transition-tables) capture a single event, and
   buffered joins and grouped summaries remain in memory until the statement
   completes.
@@ -391,8 +390,8 @@ Bound as a `BEFORE INSERT` row trigger in place of `charge_fee`, it stores
 
 This path supports a single distinct rewrite target or static audit inserts;
 keep rewrites and audit inserts in separate functions. The interpreter caps
-loops at 100,000 iterations. Trigger context constants inside loops and
-dynamic SQL remain unsupported in triggers.
+loops at 100,000 iterations. Trigger functions can execute dynamic SQL via
+`EXECUTE`, while trigger context constants inside loops remain unsupported.
 
 ## Recovering from a trigger error
 

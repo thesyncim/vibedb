@@ -80,7 +80,16 @@ func (s *stmt) queryRowsCandidates(
 		}
 		return s.queryMutationCTEArgs(ctx, args)
 	}
-	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
+	if s.sqlPrepare != nil && s.sqlPrepare.returnsRows() {
+		if candidateRead {
+			return nil, errors.New("vibedb: candidate keys do not support EXECUTE")
+		}
+		if err := s.checkQueryReady(ctx); err != nil {
+			return nil, err
+		}
+		return s.conn.querySQLPrepare(ctx, s.sqlPrepare)
+	}
+	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose || s.portal.IsMove) {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {

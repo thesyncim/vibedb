@@ -27,7 +27,7 @@ type DistributedTopKPlan struct {
 // pushdown (non-aggregate, non-grouped, non-distinct, non-window, with ORDER BY
 // and LIMIT) and returns the prepared per-shard rewrite plan.
 func PlanDistributedTopK(stmt *sqlast.SelectStmt, owner string) (*DistributedTopKPlan, bool) {
-	if stmt == nil || stmt.Limit == nil || len(stmt.OrderBy) == 0 ||
+	if stmt == nil || stmt.Limit == nil || stmt.FetchWithTies() || len(stmt.OrderBy) == 0 ||
 		stmt.Set != nil || stmt.With != nil || len(stmt.From) == 0 ||
 		len(stmt.GroupBy) != 0 || len(stmt.GroupByScalarExprs()) != 0 ||
 		stmt.Distinct || len(stmt.DistinctOnExprs()) != 0 ||

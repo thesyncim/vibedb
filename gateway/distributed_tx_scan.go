@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -110,6 +111,50 @@ func errUnfilteredMutation(sel query.RowSelection) error {
 	return fmt.Errorf("gateway: mutation selects its rows by %s, which a table scan cannot evaluate", sel)
 }
 
+// exprDeclinesFilterPushdown reports predicates that must run through the full
+// query engine rather than storage-layer raw filter pushdown:
+//   - INTERVAL, TIMETZ, and JSONB comparisons (semantic equality/ordering
+//     differs from raw byte/JSON representation), and
+//   - 3VL comparisons against NULL literals or nil bound parameters (PushEval
+//     ranks LitNull below non-null values instead of returning UNKNOWN).
+//
+// IS NULL / IS NOT NULL (ExprIsNull) remains pushable.
+func exprDeclinesFilterPushdown(expr *sqlast.Expr, args []any) bool {
+	if expr == nil {
+		return false
+	}
+	switch expr.Kind {
+	case sqlast.ExprCompare:
+		if expr.Value.Kind == sqlast.OperandNull {
+			return true
+		}
+		if expr.Value.Kind == sqlast.OperandParam && expr.Value.Ordinal >= 0 && expr.Value.Ordinal < len(args) && args[expr.Value.Ordinal] == nil {
+			return true
+		}
+		if (expr.Path != nil && requiresSemanticComparison(expr.Path.Type)) ||
+			(expr.RightPath != nil && requiresSemanticComparison(expr.RightPath.Type)) {
+			return true
+		}
+	case sqlast.ExprIn, sqlast.ExprBetween:
+		if expr.Path != nil && requiresSemanticComparison(expr.Path.Type) {
+			return true
+		}
+		for i := range expr.List {
+			item := expr.List[i]
+			if item.Kind == sqlast.OperandNull ||
+				(item.Kind == sqlast.OperandParam && item.Ordinal >= 0 && item.Ordinal < len(args) && args[item.Ordinal] == nil) {
+				return true
+			}
+		}
+	}
+	for _, kid := range expr.Kids {
+		if exprDeclinesFilterPushdown(kid, args) {
+			return true
+		}
+	}
+	return false
+}
+
 // forEachDMLTarget visits each row an UPDATE or DELETE selects, as it is
 // read. An exact primary-key predicate on a table sharded by its key is a
 // point read; any other predicate streams the table. A WHERE that only the
@@ -142,9 +187,16 @@ func (s *DistributedTxSession) forEachDMLTarget(
 	default:
 		return errUnfilteredMutation(sel)
 	case query.SelectsByRowFilter:
-		terms, complete, err := dml.FilterTerms(args, nil)
-		if err != nil {
-			return err
+		var (
+			terms    []filterterm.Term
+			complete bool
+			err      error
+		)
+		if where == nil || !exprDeclinesFilterPushdown(where.Where, args) {
+			terms, complete, err = dml.FilterTerms(args, nil)
+			if err != nil {
+				return err
+			}
 		}
 		if complete {
 			if push, err = tableaccess.PushdownFromFilter(terms, nil); err != nil {
@@ -187,7 +239,7 @@ func (s *DistributedTxSession) forEachDMLTarget(
 		return filter.Done()
 	}
 
-	if where != nil && !exprHasSubquery(where.Where) && snap.tableShardedByPrimaryKey(table, pkPointers) {
+	if where != nil && !dmlExprHasSubquery(where.Where) && snap.tableShardedByPrimaryKey(table, pkPointers) {
 		if orderedKey, ok := exactPrimaryKeyFromExpr(where.Where, pkCols, args); ok {
 			groupID, _, err := snap.routeTableKey(table, orderedKey)
 			if err != nil {

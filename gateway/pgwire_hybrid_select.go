@@ -430,6 +430,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		SpillBytes:        s.tempFileLimit,
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
+		Settings:          s.settings,
 	}
 	cursor, runErr := p.compiled.RunInto(exec, src, args)
 	if runErr != nil {

@@ -147,6 +147,9 @@ func appendLimitOffsetSQLInto(
 // with no shard-local OFFSET, allowing mergeRowsWindow on the gateway to slice
 // [OFFSET : OFFSET+LIMIT] with exact global semantics.
 func planDistributedLimitOffset(stmt *sqlast.SelectStmt, _ string) (*preparedLimitOffsetPlan, bool) {
+	if stmt == nil || stmt.FetchWithTies() {
+		return nil, false
+	}
 	var stack [512]byte
 	var scratch limitOffsetScratch
 	out, keptParams, useLimitParam, hasLimit, ok := appendLimitOffsetSQLInto(stack[:0], &scratch, stmt)

@@ -249,11 +249,11 @@ func (p *Parser) parseRoutineParamList(procedure bool) ([]FunctionParam, error) 
 	var params []FunctionParam
 	if p.tok.kind != tokRParen {
 		for {
-			if procedure && len(params) >= MaxProcedureParams {
-				return nil, p.errHere("CREATE PROCEDURE supports at most 100 arguments")
-			}
-			if !procedure && len(params) >= 8 {
-				return nil, p.errHere("CREATE FUNCTION supports at most 8 arguments")
+			if len(params) >= MaxProcedureParams {
+				if procedure {
+					return nil, p.errHere("CREATE PROCEDURE supports at most 100 arguments")
+				}
+				return nil, p.errHere("CREATE FUNCTION supports at most 100 arguments")
 			}
 			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 				return nil, p.errHere("expected a parameter name or type")

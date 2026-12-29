@@ -1,6 +1,10 @@
 package sql
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestProcedureGrammar(t *testing.T) {
 	for src, k := range map[string]Kind{
@@ -70,5 +74,25 @@ func TestProcedureRefcursorGrammar(t *testing.T) {
 		if _, err := ParseStatement(src); err == nil {
 			t.Errorf("accepted %q", src)
 		}
+	}
+}
+
+func TestCreateFunctionParamLimit100(t *testing.T) {
+	build := func(n int) string {
+		params := make([]string, n)
+		for i := range n {
+			params[i] = fmt.Sprintf("a%d INTEGER", i)
+		}
+		return "CREATE FUNCTION wide_fn(" + strings.Join(params, ", ") + ") RETURNS INTEGER LANGUAGE sql AS $$ SELECT $1 $$"
+	}
+	st, err := ParseStatement(build(100))
+	if err != nil {
+		t.Fatalf("100-param CREATE FUNCTION failed: %v", err)
+	}
+	if len(st.CreateFunction.Params) != 100 {
+		t.Fatalf("got %d params, want 100", len(st.CreateFunction.Params))
+	}
+	if _, err := ParseStatement(build(101)); err == nil || !strings.Contains(err.Error(), "at most 100 arguments") {
+		t.Fatalf("101-param CREATE FUNCTION err = %v, want at most 100 arguments", err)
 	}
 }

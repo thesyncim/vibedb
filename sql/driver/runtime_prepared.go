@@ -128,6 +128,9 @@ func (p *Prepared) Kind() sqlast.Kind {
 	if p.statement.explain {
 		return sqlast.KindSelect
 	}
+	if p.statement.sqlPrepare != nil {
+		return p.statement.sqlPrepare.targetKind()
+	}
 	return p.statement.tree.Kind
 }
 
@@ -138,7 +141,7 @@ func (p *Prepared) ReturnsRows() bool {
 	if p != nil && p.backend != nil {
 		return p.backend.ReturnsRows()
 	}
-	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE || p.statement.outputProcedure() != nil || p.statement.portal != nil && !p.statement.portal.IsClose)
+	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE || p.statement.outputProcedure() != nil || p.statement.portal != nil && !p.statement.portal.IsClose && !p.statement.portal.IsMove || p.statement.sqlPrepare != nil && p.statement.sqlPrepare.returnsRows())
 }
 
 // NumParams reports the statement's placeholder count.
@@ -266,9 +269,24 @@ func (p *Prepared) Columns() []string {
 	if p.statement.mutationCTE {
 		return p.statement.mutCTECols
 	}
-	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose {
+	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose && !cmd.IsMove {
 		cols, _ := cmd.Columns(&p.statement.conn.portals)
 		return cols
+	}
+	if sp := p.statement.sqlPrepare; sp != nil && sp.returnsRows() {
+		t := sp.target
+		if t.explain {
+			return []string{"QUERY PLAN"}
+		}
+		if t.mutationCTE {
+			return t.mutCTECols
+		}
+		if proc := t.outputProcedure(); proc != nil {
+			return proc.OutputColumns()
+		}
+		if t.query != nil {
+			return t.query.Columns()
+		}
 	}
 	if proc := p.statement.outputProcedure(); proc != nil {
 		return proc.OutputColumns()
@@ -298,8 +316,30 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	if proc := p.statement.outputProcedure(); proc != nil {
 		return proc.AppendOutputSchema(dst)
 	}
-	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose {
+	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose && !cmd.IsMove {
 		return append(dst, cmd.Schema(&p.statement.conn.portals)...)
+	}
+	if sp := p.statement.sqlPrepare; sp != nil && sp.returnsRows() {
+		t := sp.target
+		if t.explain {
+			return append(dst, query.OutputColumn{
+				Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString, Representation: query.OutputSQLText,
+			})
+		}
+		if t.mutationCTE {
+			return append(dst, t.mutCTESchema...)
+		}
+		if proc := t.outputProcedure(); proc != nil {
+			return proc.AppendOutputSchema(dst)
+		}
+		if t.query != nil {
+			start := len(dst)
+			dst = t.query.AppendSchema(dst)
+			if t.virtualCatalog {
+				t.applyVirtualCatalogOutputSchema(dst[start:])
+			}
+			return dst
+		}
 	}
 	if p.statement.query == nil {
 		return dst

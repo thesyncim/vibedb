@@ -26,15 +26,16 @@ before retrying.
 
 `psql`, pgx, lib/pq, JDBC, and Bun can connect over PostgreSQL v3,
 though **SQL compatibility is partial**. The
-[server](../pgwire/server.go) advertises `16.0` during startup while
+[server](../pgwire/server.go) advertises `16.0` by default during startup
+(overridable via `Options.ServerVersion`) while
 the [comparison suite](../integration/pgcompat/README.md) runs against
 PostgreSQL 18.6; neither version implies full parity.
 
 | Surface | Support and restrictions |
 | --- | --- |
-| [`pgwire`](api/pgwire.md#limitations) | TLS, SCRAM-SHA-256, simple and extended queries, `COPY`, and selected catalog views. Logical replication, large objects, and holdable cursors are unsupported. |
-| [SQL dialect](reference/sql.md) | Joins, CTEs, window functions, `RETURNING`, `JSON`, and `JSONB`. Verify types, operators, and error codes against the target workload. |
-| [Procedures](reference/procedures.md#check-the-limits-first) and [triggers](reference/triggers.md#check-the-limits-first) | Both implement subsets of PL/pgSQL. Dynamic commands in procedures cannot run DDL, and trigger functions exclude dynamic SQL. |
+| [`pgwire`](api/pgwire.md#limitations) | `SSLRequest` and direct TLS (`alpn=postgresql`), RFC 4013 SASLprep SCRAM-SHA-256, simple and extended queries, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`, holdable `DECLARE`/`FETCH`/`MOVE`/`CLOSE` cursors, `COPY`, and arbitrary SQL over `pg_stat_activity`, `pg_stat_statements`, and `pg_prepared_statements`. Logical replication and large objects are unsupported. |
+| [SQL dialect](reference/sql.md) | Joins, CTEs, window functions, `FETCH ... WITH TIES`, three-valued `x = NULL`, semantic `INTERVAL`/`JSONB`/`TIMETZ` comparison and interval arithmetic, joined DML `RETURNING`, and `JSON`/`JSONB`. Verify types, operators, and error codes against the target workload. |
+| [Procedures](reference/procedures.md#check-the-limits-first) and [triggers](reference/triggers.md#check-the-limits-first) | Both implement subsets of PL/pgSQL. Procedures and functions accept up to 100 parameters, procedures support overloading, `DO` blocks can write tables (including on RF3), and dynamic `EXECUTE` supports DDL in both procedures and triggers. |
 
 Before relying on a client driver,
 [compare a migration, a write, a read, and a failed write](compatibility/sql-workload.md)
@@ -60,14 +61,16 @@ cover specific PostgreSQL cases, and SQLite comparisons cover shared
 [Partitioned tables](reference/sql.md#range-partitioned-tables) are a
 file-catalog feature with several remaining boundaries. `BEGIN`,
 `COPY ... FROM STDIN`, and `INSERT ... SELECT` route into child
-partitions, and multi-partition DML executes atomically (autocommit
+partitions, `UPDATE` moves rows across partitions when the partition key
+changes, `ATTACH PARTITION` validates existing rows, global `LIMIT` applies
+across partitions, and multi-partition DML executes atomically (autocommit
 statements run inside an implicit transaction and in-transaction writes
 run under an internal savepoint, preserving native `VCSB` layout on
 columnar children via the transaction log). `EXPIRE PARTITIONS` without
 `BEFORE` (and `NOW()`-relative cutoffs) is rejected on non-temporal keys,
 so always [give an explicit cutoff](reference/sql.md#range-partitioned-tables)
 when expiring partitions by an integer key. Keys are unique only within
-a partition, and `UPDATE` does not move rows across partitions. Check
+a partition. Check
 [where partitions work](reference/sql.md#where-partitions-work) before
 loading data.
 
@@ -112,8 +115,7 @@ execution limits still apply:
 | Path | Limit |
 | --- | --- |
 | [Native TCP](reference/native-wire.md#frame-layout) | A frame body can contain at most 16 MiB. |
-| [RF3 streaming](reference/sql.md#distributed-result-streaming) | Eligible plans stream without a total result row or byte cap. Single-table scalar `DISTINCT` can spill and paginate when ordered by a projected output. |
-| **Known RF3 autocommit defect** | A `SELECT` with a duplicate-eliminating set operation, predicate subquery, or recursive CTE cannot stream; results above 4 MiB fail with `54000`. |
+| [RF3 streaming](reference/sql.md#distributed-result-streaming) | Eligible plans stream without a total result row or byte cap. Single-table scalar `DISTINCT` can spill and paginate when ordered by a projected output, and duplicate-eliminating set operations, predicate subqueries, and recursive CTEs fall back to disk-spilling streams above the 4 MiB wire buffer threshold. |
 
 A read-write transaction on RF3 has no fixed bound on the keys it scans,
 because the coordinator spills large read sets to disk. Each scan records a

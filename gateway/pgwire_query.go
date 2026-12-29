@@ -133,6 +133,9 @@ func (s *postgresSession) prepareStatement(
 	if parsed.Kind == sqlast.KindCall {
 		return s.prepareProcedureCall(ctx, parsed.Call)
 	}
+	if parsed.Kind == sqlast.KindDo {
+		return s.prepareDo(ctx, text, parsed.Do)
+	}
 	if isClusterRBACStatementKind(parsed.Kind) {
 		return s.prepareRBAC(ctx, text, &parsed)
 	}
@@ -140,7 +143,7 @@ func (s *postgresSession) prepareStatement(
 		return &liveGraphStatement{s: s, tree: &parsed}, nil
 	}
 	rbacPlan := driver.ExtractStatementRBAC(&parsed)
-	refusal := joinedReturningRefusal(&parsed, text)
+	var refusal error
 	if rbacPlan.WritesInWith {
 		refusal = sqlast.NewFeatureNotSupportedError(text, 0, sqlast.WriteInWithReason)
 	}
@@ -298,6 +301,7 @@ func (s *postgresSession) prepareStatement(
 	statement := &postgresStatement{
 		session: s, compiled: compiled, tree: tree, local: local, cacheText: cacheText,
 		columnTypes: columnTypes, clockBound: parsed.ClockBound,
+		hasSettingFunc:    parsed.ClockBound && containsSettingFunc(text),
 		referencesGraph:   referencesGraph,
 		singleGraphName:   singleGraphName,
 		explain:           parsed.Explain,
@@ -396,6 +400,10 @@ type postgresStatement struct {
 	// clockBound keeps a plan holding a literal such as 'today' out of the
 	// session cache.
 	clockBound bool
+	// hasSettingFunc marks a statement calling current_setting() or
+	// set_config() so distributed execution keeps it on the gateway session
+	// where the GUC registry lives.
+	hasSettingFunc bool
 	// cacheParameterTypes is the exact input-hint vector for an eligible
 	// distributed SELECT. It moves with compiled into the session's one-entry
 	// cache and is reused without allocating on an exact hit.
@@ -515,6 +523,7 @@ func (s *postgresSession) execOptions(withLimits bool, graph *query.GraphBinding
 		Graph:             graph,
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
+		Settings:          s.settings,
 	}
 	if withLimits {
 		opts.ResultRows = s.rows

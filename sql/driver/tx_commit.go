@@ -31,6 +31,13 @@ func (t *tx) Commit() (err error) {
 	defer t.finish()
 	committed := false
 	defer func() {
+		if t.conn != nil {
+			if committed {
+				t.conn.portals.CommitTx()
+			} else {
+				t.conn.portals.RollbackTo(0)
+			}
+		}
 		if t.conn != nil && t.conn.temps != nil {
 			if committed {
 				t.conn.temps.commitTx()

@@ -22,10 +22,34 @@ var updateRowKey = []byte("row")
 // the table's prefix and the primary key's ordered tuple, so stored keys of
 // one table sort in primary-key order.
 type distributedCandidateRow struct {
-	groupID uint64
-	key     []byte
-	pk      []byte
-	doc     []byte
+	groupID         uint64
+	key             []byte
+	pk              []byte
+	doc             []byte
+	returningValues []byte // comma-prefixed JSON values for joined ReturningSources
+}
+
+func captureReturningSources(cursor *query.Cursor, offset int, sources []sqlast.PathExpr) []byte {
+	if len(sources) == 0 {
+		return nil
+	}
+	var buf []byte
+	for i := range sources {
+		buf = append(buf, ',')
+		buf = cursor.Cell(offset + i).AppendJSON(buf)
+	}
+	return buf
+}
+
+func formatReturningDocument(targetDoc, returningValues []byte) []byte {
+	if len(returningValues) == 0 {
+		return targetDoc
+	}
+	buf := make([]byte, 0, len(targetDoc)+len(returningValues)+2)
+	buf = append(buf, '[')
+	buf = append(buf, targetDoc...)
+	buf = append(buf, returningValues...)
+	return append(buf, ']')
 }
 
 func (s *DistributedTxSession) execUpdateRows(
@@ -74,7 +98,7 @@ func (s *DistributedTxSession) execUpdateRows(
 			pairs = append(pairs, parentUpdateDocs{oldDoc: bytes.Clone(row.doc), newDoc: newDoc})
 		}
 		if wantReturning {
-			returningDocs = append(returningDocs, newDoc)
+			returningDocs = append(returningDocs, formatReturningDocument(newDoc, row.returningValues))
 		}
 		affected++
 	}
@@ -182,7 +206,7 @@ func (s *DistributedTxSession) execUpdateRows(
 		if mutationNeedsSelect(dml, update.OrderBy, update.Limit) {
 			matched, err := s.selectDistributedMutationCandidates(
 				ctx, snap, table, pkPointers, text, update.Pos,
-				update.Filter, update.OrderBy, update.Limit, args,
+				update.Filter, update.OrderBy, update.Limit, update.ReturningSources, args,
 			)
 			if err != nil {
 				return driver.Result{}, nil, err
@@ -402,6 +426,7 @@ func (s *DistributedTxSession) buildMutationTargetSelect(
 	orderBy []sqlast.OrderTerm,
 	limit *sqlast.Operand,
 	assignments []sqlast.UpdateAssignment,
+	returningSources []sqlast.PathExpr,
 	paramCount int,
 ) sqlast.SelectStmt {
 	var proj sqlast.SelectStmt
@@ -415,7 +440,7 @@ func (s *DistributedTxSession) buildMutationTargetSelect(
 			Pos:   pos,
 		}}
 	}
-	cols := make([]sqlast.ResultColumn, 0, 1+len(assignments))
+	cols := make([]sqlast.ResultColumn, 0, 1+len(assignments)+len(returningSources))
 	cols = append(cols, sqlast.ResultColumn{
 		Path: &sqlast.PathExpr{Source: 0, Pos: pos},
 		Pos:  pos,
@@ -436,6 +461,10 @@ func (s *DistributedTxSession) buildMutationTargetSelect(
 				Pos:    a.Pos,
 			})
 		}
+	}
+	for i := range returningSources {
+		path := &returningSources[i]
+		cols = append(cols, sqlast.ResultColumn{Path: path, Pos: path.Pos})
 	}
 	proj.Columns = cols
 	proj.OrderBy = orderBy
@@ -459,9 +488,10 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 	filter *sqlast.SelectStmt,
 	orderBy []sqlast.OrderTerm,
 	limit *sqlast.Operand,
+	returningSources []sqlast.PathExpr,
 	args []any,
 ) ([]distributedCandidateRow, error) {
-	proj := s.buildMutationTargetSelect(table, pos, filter, orderBy, limit, nil, len(args))
+	proj := s.buildMutationTargetSelect(table, pos, filter, orderBy, limit, nil, returningSources, len(args))
 	compiled, err := query.PrepareParsedStatement(text, &proj)
 	if err != nil {
 		return nil, err
@@ -490,6 +520,7 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 			continue
 		}
 		doc := bytes.Clone(rawDoc)
+		retVals := captureReturningSources(&cursor, 1, returningSources)
 		groupID, _, routeErr := snap.routeTableKey(table, orderedKey)
 		if routeErr != nil {
 			return nil, routeErr
@@ -499,10 +530,11 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 			return nil, keyErr
 		}
 		rows = append(rows, distributedCandidateRow{
-			groupID: groupID,
-			key:     distKey,
-			pk:      distKey[len(table)+1:],
-			doc:     doc,
+			groupID:         groupID,
+			key:             distKey,
+			pk:              distKey[len(table)+1:],
+			doc:             doc,
+			returningValues: retVals,
 		})
 	}
 	return rows, nil
@@ -523,7 +555,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 	args []any,
 	constraints *driver.ClusterTableConstraints,
 ) ([]distributedRowUpdate, error) {
-	proj := s.buildMutationTargetSelect(table, update.Pos, update.Filter, update.OrderBy, update.Limit, update.Assignments, len(args))
+	proj := s.buildMutationTargetSelect(table, update.Pos, update.Filter, update.OrderBy, update.Limit, update.Assignments, update.ReturningSources, len(args))
 	compiled, err := query.PrepareParsedStatement(text, &proj)
 	if err != nil {
 		return nil, err
@@ -553,6 +585,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			continue
 		}
 		oldDoc := bytes.Clone(rawDoc)
+		retVals := captureReturningSources(&cursor, 1+len(update.Assignments), update.ReturningSources)
 
 		for i := range update.Assignments {
 			a := &update.Assignments[i]
@@ -631,10 +664,11 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		}
 		staged = append(staged, distributedRowUpdate{
 			row: distributedCandidateRow{
-				groupID: groupID,
-				key:     distKey,
-				pk:      distKey[len(table)+1:],
-				doc:     oldDoc,
+				groupID:         groupID,
+				key:             distKey,
+				pk:              distKey[len(table)+1:],
+				doc:             oldDoc,
+				returningValues: retVals,
 			},
 			newDoc:        newDoc,
 			newOrderedKey: newOrderedKey,

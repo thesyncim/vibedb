@@ -100,6 +100,16 @@ const (
 	KindFetch
 	// KindCloseCursor releases an exported cursor.
 	KindCloseCursor
+	// KindDeclareCursor declares a session-local SQL cursor.
+	KindDeclareCursor
+	// KindMove repositions a session-local SQL cursor without returning rows.
+	KindMove
+	// KindPrepare registers a session-scoped SQL-level prepared statement.
+	KindPrepare
+	// KindExecute runs a session-scoped SQL-level prepared statement.
+	KindExecute
+	// KindDeallocate removes one or all session-scoped SQL-level prepared statements.
+	KindDeallocate
 	// KindAlterSetting is ALTER SYSTEM / DATABASE / ROLE ... SET | RESET,
 	// carried in [Statement.AlterSetting].
 	KindAlterSetting
@@ -112,6 +122,16 @@ func (k Kind) String() string {
 		return "FETCH"
 	case KindCloseCursor:
 		return "CLOSE CURSOR"
+	case KindDeclareCursor:
+		return "DECLARE CURSOR"
+	case KindMove:
+		return "MOVE"
+	case KindPrepare:
+		return "PREPARE"
+	case KindExecute:
+		return "EXECUTE"
+	case KindDeallocate:
+		return "DEALLOCATE"
 	case KindAlterSetting:
 		return "ALTER SETTING"
 	case KindInsert:

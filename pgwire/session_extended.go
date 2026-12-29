@@ -208,20 +208,35 @@ func (s *session) execute(p *portal, limit int32) error {
 	case stmt.kind == kindDeallocate:
 		if stmt.deallocateAll {
 			s.deallocateAllStatements(stmt)
+			if dealloc, ok := s.sql.(BackendSQLDeallocator); ok {
+				if _, err := dealloc.DeallocateSQL("", true); err != nil {
+					return s.backendError(err, stmt.sql)
+				}
+			}
 		} else {
 			target, ok := s.statements.get(stmt.deallocateName)
-			if !ok {
+			if ok {
+				if target != stmt {
+					s.closePortalsOf(target)
+				}
+				target.release()
+				s.statements.delete(stmt.deallocateName)
+				s.statementBytes -= target.retainedBytes
+				s.statementBindBytes -= target.bindBytes
+				_ = s.syncConnMem()
+			} else if dealloc, ok := s.sql.(BackendSQLDeallocator); ok {
+				found, err := dealloc.DeallocateSQL(stmt.deallocateName, false)
+				if err != nil {
+					return s.backendError(err, stmt.sql)
+				}
+				if !found {
+					return newError(sqlstateInvalidStatementName,
+						fmt.Sprintf("prepared statement %q does not exist", stmt.deallocateName))
+				}
+			} else {
 				return newError(sqlstateInvalidStatementName,
 					fmt.Sprintf("prepared statement %q does not exist", stmt.deallocateName))
 			}
-			if target != stmt {
-				s.closePortalsOf(target)
-			}
-			target.release()
-			s.statements.delete(stmt.deallocateName)
-			s.statementBytes -= target.retainedBytes
-			s.statementBindBytes -= target.bindBytes
-			_ = s.syncConnMem()
 		}
 		_ = s.takeCancel()
 		s.w.commandComplete(stmt.tag)

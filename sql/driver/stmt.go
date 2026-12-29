@@ -14,6 +14,8 @@ import (
 
 type stmt struct {
 	portal          *PortalCommand
+	sqlPrepare      *sqlPrepareCommand
+	sqlCursor       *sqlCursorCommand
 	transitionChild *tableMeta
 	triggerPlan     *localTriggerPlan
 	conn            *conn
@@ -229,7 +231,13 @@ func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
 	}
-	if s.portal != nil && s.portal.IsClose {
+	if s.portal != nil && (s.portal.IsClose || s.portal.IsMove) {
+		return s.checkArgumentCount(got)
+	}
+	if s.sqlPrepare != nil && !s.sqlPrepare.returnsRows() {
+		return s.checkArgumentCount(got)
+	}
+	if s.sqlCursor != nil {
 		return s.checkArgumentCount(got)
 	}
 	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig || s.tree.Kind == sqlast.KindComment || s.tree.Kind == sqlast.KindAlterOwner || s.tree.Kind == sqlast.KindCreatePropertyGraph || s.tree.Kind == sqlast.KindDropPropertyGraph) {
@@ -324,7 +332,9 @@ func (s *stmt) checkQueryCall(n int) error {
 		if err := s.checkRBAC(); err != nil {
 			return err
 		}
-	} else if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
+	} else if s.sqlPrepare != nil && s.sqlPrepare.returnsRows() {
+		return s.checkArgumentCount(n)
+	} else if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose || s.portal.IsMove) {
 		return fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	return s.checkArgumentCount(n)
@@ -333,6 +343,12 @@ func (s *stmt) checkQueryCall(n int) error {
 func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 	if err := s.checkQueryCall(len(values)); err != nil {
 		return nil, err
+	}
+	if s.sqlPrepare != nil && s.sqlPrepare.returnsRows() {
+		if err := s.checkQueryReady(backgroundContext); err != nil {
+			return nil, err
+		}
+		return s.conn.querySQLPrepare(backgroundContext, s.sqlPrepare)
 	}
 	if err := checkSQLValues(values); err != nil {
 		return nil, err
@@ -356,6 +372,19 @@ func (s *stmt) QueryContext(
 ) (rowset sqldriver.Rows, err error) {
 	if err := s.checkQueryCall(len(values)); err != nil {
 		return nil, err
+	}
+	if s.sqlPrepare != nil && s.sqlPrepare.returnsRows() {
+		scope, err := s.conn.beginContextCancellation(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if scope != nil {
+			defer func() { err = scope.finish(err) }()
+		}
+		if err := s.checkQueryReady(ctx); err != nil {
+			return nil, err
+		}
+		return s.conn.querySQLPrepare(ctx, s.sqlPrepare)
 	}
 	if err := checkSQLNamedValues(values); err != nil {
 		return nil, err
@@ -454,8 +483,20 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		return nil, errors.New("vibedb: close the current rows before executing another statement on this connection")
 	}
 	s.conn.applyTrgmExecOptions()
-	if s.portal != nil && s.portal.IsClose {
-		return sqldriver.RowsAffected(0), s.portal.Close(&s.conn.portals)
+	if s.portal != nil {
+		if s.portal.IsClose {
+			return sqldriver.RowsAffected(0), s.portal.Close(&s.conn.portals)
+		}
+		if s.portal.IsMove {
+			moved, err := s.portal.Move(&s.conn.portals)
+			return sqldriver.RowsAffected(moved), err
+		}
+	}
+	if s.sqlPrepare != nil {
+		return s.conn.execSQLPrepare(ctx, s.sqlPrepare)
+	}
+	if s.sqlCursor != nil {
+		return s.conn.execSQLDeclareCursor(ctx, s.sqlCursor, args)
 	}
 	if s.tree != nil && (s.tree.Kind == sqlast.KindSetRole || s.tree.Kind == sqlast.KindResetRole) {
 		return s.conn.execRBACStatement(ctx, s.tree)

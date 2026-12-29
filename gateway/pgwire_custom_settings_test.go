@@ -105,7 +105,8 @@ func TestPostgreSQLCustomSettingsMatchPostgres(t *testing.T) {
 			val(`SELECT current_setting('foo.b')`, "2"),
 			ok(`COMMIT`),
 			val(`SHOW foo.b`, ""),
-			fail(`SELECT set_config('foo.c', upper('x'), false)`, "0A000", "set_config arguments must be literals, NULL, TRUE, FALSE or bound parameters"),
+			val(`SELECT set_config('foo.c', upper('x'), false)`, "X"),
+			val(`SHOW foo.c`, "X"),
 		}},
 		{"discard_all_resets_placeholders", []settingStep{
 			ok(`SET app.tenant = 'acme'`), ok(`DISCARD ALL`), val(`SHOW app.tenant`, ""),

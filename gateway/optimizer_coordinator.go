@@ -382,12 +382,12 @@ func planCoordinatorTwoStageAgg(stmt *bootstrap.SelectStmt) (PartialAggSpec, boo
 			}
 			op = PartialAggSum
 		case bootstrap.AggMin:
-			if inputCol < 0 {
+			if inputCol < 0 || requiresSemanticComparison(c.Path.Type) {
 				return PartialAggSpec{}, false
 			}
 			op = PartialAggMin
 		case bootstrap.AggMax:
-			if inputCol < 0 {
+			if inputCol < 0 || requiresSemanticComparison(c.Path.Type) {
 				return PartialAggSpec{}, false
 			}
 			op = PartialAggMax
@@ -405,7 +405,8 @@ func planCoordinatorTwoStageAgg(stmt *bootstrap.SelectStmt) (PartialAggSpec, boo
 		return PartialAggSpec{}, false
 	}
 	for i := range stmt.GroupBy {
-		if stmt.GroupBy[i] == nil || len(stmt.GroupBy[i].Segments) == 0 {
+		if stmt.GroupBy[i] == nil || len(stmt.GroupBy[i].Segments) == 0 ||
+			requiresSemanticComparison(stmt.GroupBy[i].Type) {
 			return PartialAggSpec{}, false
 		}
 		spec.GroupKeyCols = append(spec.GroupKeyCols, i)

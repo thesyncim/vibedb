@@ -1,6 +1,9 @@
 package driver
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -113,22 +116,45 @@ func (r *PortalRegistry) release() {
 }
 
 type exportedPortal struct {
-	name   string
-	serial uint64
+	name     string
+	serial   uint64
+	withHold bool
+	held     bool
+	noScroll bool
 	procedurePortal
 }
 
 func (r *PortalRegistry) Mark() uint64 { return r.serial }
+func (r *PortalRegistry) CloseAll() {
+	for len(r.entries) > 0 {
+		r.remove(len(r.entries) - 1)
+	}
+}
 func (r *PortalRegistry) Reset() {
-	r.RollbackTo(0)
+	r.CloseAll()
 	r.serial = 0
 	if cap(r.entries) > 8 {
 		r.entries = nil
 	}
 }
+func (r *PortalRegistry) CommitTx() {
+	for i := len(r.entries) - 1; i >= 0; i-- {
+		if r.entries[i].held {
+			continue
+		}
+		if r.entries[i].withHold {
+			r.entries[i].held = true
+			r.entries[i].serial = 0
+			continue
+		}
+		r.remove(i)
+	}
+}
 func (r *PortalRegistry) RollbackTo(mark uint64) {
-	for len(r.entries) > 0 && r.entries[len(r.entries)-1].serial > mark {
-		r.remove(len(r.entries) - 1)
+	for i := len(r.entries) - 1; i >= 0; i-- {
+		if !r.entries[i].held && r.entries[i].serial > mark {
+			r.remove(i)
+		}
 	}
 }
 func (r *PortalRegistry) remove(i int) {
@@ -212,7 +238,7 @@ func (p *Procedure) exportPortals(s *ProcedureCursors, inputs []sqlfunc.Value) e
 			s.bytes -= slot.bytes
 			slot.bytes += int64(len(name))
 			previous := r.entries
-			r.entries = append(r.entries, exportedPortal{name, serial, *slot})
+			r.entries = append(r.entries, exportedPortal{name: name, serial: serial, procedurePortal: *slot})
 			if len(previous) == cap(previous) && r.buffers != nil {
 				clear(r.buffers.entries[:])
 			}
@@ -224,13 +250,90 @@ func (p *Procedure) exportPortals(s *ProcedureCursors, inputs []sqlfunc.Value) e
 	return nil
 }
 
-// PortalCommand is a session-local SQL FETCH or CLOSE.
+func (r *PortalRegistry) openSQLPortal(
+	ctx context.Context,
+	name string,
+	withHold, held, noScroll bool,
+	columns []string,
+	schema []query.OutputColumn,
+	src ProcedureRows,
+) (err error) {
+	var p procedurePortal
+	defer func() {
+		if e := src.Close(); e != nil {
+			err = errors.Join(e, err)
+		}
+		if err != nil {
+			_ = p.Close()
+		}
+	}()
+	if len(columns) == 0 {
+		return &wasmFuncError{"42804", "cursor requires a projection"}
+	}
+	if r.find(name) != nil {
+		return &wasmFuncError{"42P03", fmt.Sprintf("cursor %q already exists", name)}
+	}
+	if len(r.entries) >= maxSQLCursors {
+		return &wasmFuncError{"54000", "too many open cursors"}
+	}
+	p.bytes = 128 + int64(len(columns))*16 + int64(len(schema))*128
+	for _, col := range columns {
+		p.bytes += int64(len(col))
+	}
+	metadata := p.bytes
+	limit := int64(cursorMemory) - r.bytes
+	if len(columns) > cap(p.columns) || len(schema) > cap(p.schema) {
+		p.borrowHeaders(len(columns), len(schema))
+	}
+	p.columns = append(p.columns, columns...)
+	p.schema = append(p.schema, schema...)
+	for src.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.appendRow(src, limit, metadata); err != nil {
+			return err
+		}
+	}
+	if p.spill != nil {
+		p.releasePrefix()
+		clear(p.cells[:cap(p.cells)])
+		p.cells = nil
+		if err := p.spill.Seal(); err != nil {
+			return err
+		}
+	}
+	ownedName := strings.Clone(name)
+	var serial uint64
+	if !held {
+		r.serial++
+		serial = r.serial
+	}
+	p.bytes += int64(len(ownedName))
+	previous := r.entries
+	r.entries = append(r.entries, exportedPortal{
+		name:            ownedName,
+		serial:          serial,
+		withHold:        withHold,
+		held:            held,
+		noScroll:        noScroll,
+		procedurePortal: p,
+	})
+	if len(previous) == cap(previous) && r.buffers != nil {
+		clear(r.buffers.entries[:])
+	}
+	r.bytes += p.bytes
+	return nil
+}
+
+// PortalCommand is a session-local SQL FETCH, MOVE, or CLOSE.
 type PortalCommand struct {
-	Name         string
-	IsClose, All bool
-	count        int
-	backwards    bool
-	direction    string
+	Name                 string
+	IsClose, IsMove, All bool
+	count                int
+	backwards            bool
+	zero                 bool
+	direction            string
 }
 
 // ParsePortalCommand recognizes transaction cursor commands before the
@@ -238,17 +341,33 @@ type PortalCommand struct {
 func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 	var c PortalCommand
 	text = strings.TrimSpace(text)
-	if len(text) < 5 {
+	if len(text) < 4 {
 		return c, false, nil
 	}
-	head := text[:5]
-	isFetch := eqFoldASCII(head, "fetch")
-	isClose := !isFetch && eqFoldASCII(head, "close")
-	if (!isFetch && !isClose) || (len(text) > 5 && text[5] != ' ' && text[5] != '\t' && text[5] != '\n' && text[5] != '\r' && text[5] != ';') {
+	var headLen int
+	var isClose, isMove bool
+	switch text[0] {
+	case 'f', 'F':
+		if len(text) >= 5 && eqFoldASCII(text[:5], "fetch") {
+			headLen = 5
+		}
+	case 'c', 'C':
+		if len(text) >= 5 && eqFoldASCII(text[:5], "close") {
+			headLen = 5
+			isClose = true
+		}
+	case 'm', 'M':
+		if eqFoldASCII(text[:4], "move") {
+			headLen = 4
+			isMove = true
+		}
+	}
+	if headLen == 0 || (len(text) > headLen && text[headLen] != ' ' && text[headLen] != '\t' && text[headLen] != '\n' && text[headLen] != '\r' && text[headLen] != ';') {
 		return c, false, nil
 	}
 	c.IsClose = isClose
-	t := strings.TrimSpace(strings.TrimSuffix(text[5:], ";"))
+	c.IsMove = isMove
+	t := strings.TrimSpace(strings.TrimSuffix(text[headLen:], ";"))
 	bad := func() (PortalCommand, bool, error) { return c, true, &wasmFuncError{"42601", "invalid cursor command"} }
 	var prefix string
 	if i := strings.IndexByte(t, '"'); i >= 0 {
@@ -312,6 +431,9 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 				var err error
 				c.count, err = strconv.Atoi(parts[0])
 				if err != nil {
+					if errors.Is(err, strconv.ErrRange) {
+						return c, true, &wasmFuncError{"54000", "cursor fetch count out of range"}
+					}
 					return bad()
 				}
 				parts = nil
@@ -332,15 +454,113 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 			c.All = true
 		} else {
 			n, err := strconv.Atoi(parts[0])
-			if err != nil || n < 0 {
+			if err != nil {
+				if errors.Is(err, strconv.ErrRange) {
+					return c, true, &wasmFuncError{"54000", "cursor fetch count out of range"}
+				}
+				return bad()
+			}
+			if n < 0 {
 				return bad()
 			}
 			c.count = n
+			if n == 0 {
+				c.zero = true
+			}
 		}
 	}
 	return c, true, nil
 }
 func missingPortal() error { return &wasmFuncError{"34000", "cursor is not open"} }
+func (c PortalCommand) isBackward(pos int) bool {
+	switch c.direction {
+	case "prior", "first", "last":
+		return true
+	case "relative":
+		return c.count < 0
+	case "absolute":
+		if c.count < 0 {
+			return true
+		}
+		if c.count == 0 {
+			return pos > 0
+		}
+		return c.count < pos
+	default:
+		return c.backwards
+	}
+}
+func (c PortalCommand) planMove(p *exportedPortal) (at, step, count, size int, err error) {
+	if p.noScroll && c.isBackward(p.position) {
+		return 0, 0, 0, 0, &wasmFuncError{"55000", "cursor can only scan forward"}
+	}
+	n := p.rowCount
+	at, step, count = p.position, 1, c.count
+	if c.backwards {
+		step = -1
+	}
+	if c.zero {
+		return max(0, min(at, n+1)), step, 0, 0, nil
+	}
+	if c.All {
+		count = n + 1
+	}
+	switch c.direction {
+	case "first":
+		if n == 0 {
+			at = 0
+		} else {
+			at = 1
+		}
+	case "last":
+		at = n
+	case "absolute":
+		if count < 0 {
+			if count < -n-1 {
+				at = 0
+			} else {
+				at = n + 1 + count
+			}
+		} else {
+			at = count
+		}
+	case "relative":
+		at += max(-n-1, min(count, n+1))
+	case "prior":
+		at--
+	case "next":
+		at++
+	default:
+		if count > 0 {
+			at += step
+		}
+	}
+	at = max(0, min(at, n+1))
+	if c.direction != "" {
+		count = 1
+	}
+	available := n - at + 1
+	if step < 0 {
+		available = at
+	}
+	if at == 0 || at > n {
+		available = 0
+	}
+	size = min(count, available)
+	return at, step, count, size, nil
+}
+func (c PortalCommand) applyMove(p *exportedPortal, at, step, count, size int) {
+	if c.zero {
+		return
+	}
+	p.position = at
+	if size > 0 {
+		p.position += step * (size - 1)
+		if count > size {
+			p.position += step
+		}
+	}
+}
 func (c PortalCommand) Columns(r *PortalRegistry) ([]string, error) {
 	p := r.find(c.Name)
 	if p == nil {
@@ -356,7 +576,7 @@ func (c PortalCommand) Schema(r *PortalRegistry) []query.OutputColumn {
 }
 func (c PortalCommand) Close(r *PortalRegistry) error {
 	if c.All {
-		r.RollbackTo(0)
+		r.CloseAll()
 		return nil
 	}
 	for i, p := range r.entries {
@@ -367,67 +587,37 @@ func (c PortalCommand) Close(r *PortalRegistry) error {
 	}
 	return missingPortal()
 }
+func (c PortalCommand) Move(r *PortalRegistry) (int64, error) {
+	p := r.find(c.Name)
+	if p == nil {
+		return 0, missingPortal()
+	}
+	at, step, count, size, err := c.planMove(p)
+	if err != nil {
+		return 0, err
+	}
+	c.applyMove(p, at, step, count, size)
+	return int64(size), nil
+}
 func (c PortalCommand) Fetch(r *PortalRegistry, e *query.Exec) (query.Cursor, error) {
 	p := r.find(c.Name)
 	if p == nil {
 		return query.Cursor{}, missingPortal()
 	}
-	n := p.rowCount
-	at, step, count := p.position, 1, c.count
-	if c.backwards {
-		step = -1
+	at, step, count, size, err := c.planMove(p)
+	if err != nil {
+		return query.Cursor{}, err
 	}
-	if c.All {
-		count = n + 1
-	}
-	switch c.direction {
-	case "first":
-		at = 1
-	case "last":
-		at = n
-	case "absolute":
-		at = count
-		if at < 0 {
-			at += n + 1
-		}
-	case "relative":
-		at += max(-n-1, min(count, n+1))
-	case "prior":
-		at--
-	case "next":
-		at++
-	default:
-		if count > 0 {
-			at += step
-		}
-	}
-	at = max(0, min(at, n+1))
-	if c.direction != "" || count == 0 {
-		count = 1
-	}
-	available := n - at + 1
-	if step < 0 {
-		available = at
-	}
-	if at == 0 || at > n {
-		available = 0
-	}
-	size := min(count, available)
 	var cur query.Cursor
-	var err error
-	if p.spill != nil {
+	if size == 0 {
+		cur, err = e.PortalRows(p.columns, p.cells, 0, 1, 0)
+	} else if p.spill != nil {
 		cur, err = p.spill.Fetch(e, p.columns, at-1, step, size)
 	} else {
 		cur, err = e.PortalRows(p.columns, p.cells, at-1, step, size)
 	}
 	if err == nil {
-		p.position = at
-		if size > 0 {
-			p.position += step * (size - 1)
-			if count > size {
-				p.position += step
-			}
-		}
+		c.applyMove(p, at, step, count, size)
 	}
 	return cur, err
 }

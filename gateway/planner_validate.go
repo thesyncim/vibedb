@@ -114,6 +114,14 @@ func planOrder(stmt *sqlast.SelectStmt, reason string) ([]OrderKey, string) {
 			return nil, firstPlanReason(reason,
 				"ORDER BY keys outside the projected row require hidden merge columns")
 		}
+		col := &stmt.Columns[output]
+		if (term.Path != nil && requiresSemanticComparison(term.Path.Type)) ||
+			(col.Path != nil && requiresSemanticComparison(col.Path.Type)) ||
+			scalarRequiresSemanticComparison(term.Scalar) ||
+			scalarRequiresSemanticComparison(col.Scalar) {
+			return nil, firstPlanReason(reason,
+				"ORDER BY on INTERVAL, TIMETZ, or JSONB requires coordinator semantic ordering")
+		}
 		order[i] = OrderKey{Column: output, Desc: term.Desc, Nulls: term.Nulls}
 	}
 	return order, reason
@@ -168,6 +176,8 @@ func multiShardSemanticBoundary(
 		return firstPlanReason(reason, "window functions require global partition planning")
 	case stmt.Offset != nil && !groupedAggregateSupported && !ftsSupported && !limitOffsetSupported:
 		return firstPlanReason(reason, "OFFSET requires distributed top-k rewriting")
+	case stmt.FetchWithTies():
+		return firstPlanReason(reason, "FETCH ... WITH TIES requires coordinator evaluation")
 	case aggregateSupported && !groupedAggregateSupported && (stmt.Limit != nil || stmt.Offset != nil):
 		return firstPlanReason(reason, "aggregate LIMIT/OFFSET requires coordinator-side rewriting")
 	case selectHasScore(stmt) && !ftsSupported:

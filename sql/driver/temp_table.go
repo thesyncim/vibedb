@@ -339,6 +339,9 @@ func (tc *tempCatalog) commitTx() {
 	if tc.txBase.valid {
 		tc.readSet = nil
 	}
+	if tc.portals != nil {
+		tc.portals.CommitTx()
+	}
 	tc.endTx()
 	tc.applyOnCommitActions()
 }
@@ -347,6 +350,9 @@ func (tc *tempCatalog) rollbackTx() {
 	if tc == nil {
 		return
 	}
+	if tc.portals != nil {
+		tc.portals.RollbackTo(0)
+	}
 	if tc.inTx && tc.txBase.valid {
 		tc.restore(tc.txBase)
 	}
@@ -354,10 +360,7 @@ func (tc *tempCatalog) rollbackTx() {
 }
 
 func (tc *tempCatalog) endTx() {
-	if tc.portals != nil {
-		tc.portals.Reset()
-		tc.portals = nil
-	}
+	tc.portals = nil
 	tc.inTx = false
 	tc.txReadOnly = false
 	tc.txBase = tempCatalogSnapshot{}

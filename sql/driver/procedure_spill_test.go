@@ -38,7 +38,7 @@ func openSpilledPortal(t testing.TB, n int) *PortalRegistry {
 	if !ok || err != nil || locals[0].Int64 != int64(n) {
 		t.Fatalf("absolute -1: got %v %v %v", ok, locals, err)
 	}
-	r := &PortalRegistry{entries: []exportedPortal{{"c", 1, *p}}, bytes: p.bytes}
+	r := &PortalRegistry{entries: []exportedPortal{{name: "c", serial: 1, procedurePortal: *p}}, bytes: p.bytes}
 	*p = procedurePortal{}
 	s.bytes = 0
 	t.Cleanup(r.Reset)

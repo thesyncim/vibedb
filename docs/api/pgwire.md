@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Compatibility](../status.md#postgresql-compatibility)
 
-The PostgreSQL v3 listener serves clients such as `psql`, JDBC, Bun, and other PostgreSQL drivers against either a local file catalog or a replicated RF3 cluster. It advertises server version `16.0` during startup; review the [SQL dialect reference](../reference/sql.md) before migrating an existing workload.
+The PostgreSQL v3 listener serves clients such as `psql`, JDBC, Bun, and other PostgreSQL drivers against either a local file catalog or a replicated RF3 cluster. It advertises server version `16.0` by default during startup (configurable with `Options.ServerVersion`); review the [SQL dialect reference](../reference/sql.md) before migrating an existing workload.
 
 Against a [local development cluster](../operations/local-cluster.md) listening on its example port, verify connectivity from the same host:
 
@@ -46,7 +46,7 @@ func serve(listener net.Listener, tlsConfig *tls.Config, password string) error 
 }
 ```
 
-Clients must negotiate TLS using PostgreSQL's `SSLRequest` message; direct TLS startup, MD5, GSS, and SCRAM-SHA-256-PLUS are not supported. Use printable ASCII passwords because the verifier does not perform SASLprep. `RequireTLS` applies to both startup connections and separate `CancelRequest` connections, and clients should verify the server's certificate and hostname.
+Clients can negotiate TLS using either PostgreSQL's `SSLRequest` message or direct TLS startup (`sslnegotiation=direct` with ALPN `postgresql`); MD5, GSS, and SCRAM-SHA-256-PLUS are not supported. SCRAM-SHA-256 normalizes passwords using RFC 4013 SASLprep (with a zero-alloc ASCII fast path). `RequireTLS` applies to both startup connections and separate `CancelRequest` connections, and clients should verify the server's certificate and hostname.
 
 Authentication is required. `pgwire.Trust()` accepts every connection and must be restricted to isolated loopback or Unix domain sockets. For custom backends, `NewServerWithBackend` forwards the authenticated `SessionIdentity` to the backend responsible for authorization.
 
@@ -102,7 +102,7 @@ VIBEDB_TEST_CLUSTER_PGX=1 go test -timeout=8m -run '^TestBun$' -v .
 
 ## Protocol, timeouts, and live introspection
 
-Simple Query supports bounded statement batches, while the extended query protocol implements `Parse`, `Bind`, `Describe`, `Execute`, `Close`, `Flush`, and `Sync` for both named and unnamed statements and portals. Bind parameters use `$1` through `$32767`; mixing `$n` and `?` placeholders in one statement fails.
+Simple Query supports bounded statement batches, while the extended query protocol implements `Parse`, `Bind`, `Describe`, `Execute`, `Close`, `Flush`, and `Sync` for both named and unnamed statements and portals. SQL-level `PREPARE`, `EXECUTE`, `DEALLOCATE [ALL]`, and `DECLARE [SCROLL | NO SCROLL] CURSOR [WITH HOLD]` / `FETCH` / `MOVE` / `CLOSE [ALL]` are also supported and interoperate with `pg_prepared_statements` and transactions/savepoints. Bind parameters use `$1` through `$32767`; mixing `$n` and `?` placeholders in one statement fails.
 
 ### Choose a transaction mode
 
@@ -150,7 +150,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
 
 Verify the login, client address, and application name before terminating a session. Pass the observed PID to `SELECT pg_cancel_backend(12345)` to cancel the active statement, or to `SELECT pg_terminate_backend(12345)` to close the session. Call `pg_stat_statements_reset()` only when clearing accumulated statement statistics is intended.
 
-The wire adapter serves these two views directly and recognizes column projections like the queries above; arbitrary query shapes are not supported, so `SELECT COUNT(*) FROM pg_stat_activity` returns `42P01`. In addition to the projected columns, `pg_stat_activity` exposes `datname`, `client_addr`, `application_name`, and `backend_start`, while `pg_stat_statements` exposes `datname`, `usename`, `total_exec_time`, `min_exec_time`, and `max_exec_time`. Statement tracking retains 1,024 normalized statements by default; set `Options.MaxStatementStats` to `-1` to disable collection.
+Both the wire adapter and the RF3 gateway evaluate arbitrary SQL over `pg_stat_activity`, `pg_stat_statements`, and `pg_prepared_statements` (joins, filters, aggregates, ordering, and pagination). In addition to the projected columns, `pg_stat_activity` exposes `datname`, `client_addr`, `application_name`, and `backend_start`, while `pg_stat_statements` exposes `datname`, `usename`, `total_exec_time`, `min_exec_time`, and `max_exec_time`. Statement tracking retains 1,024 normalized statements by default; set `Options.MaxStatementStats` to `-1` to disable collection.
 
 ### Keep session state on one connection
 
@@ -171,7 +171,7 @@ Inspect options with `SHOW`, modify them with `SET`, and issue `RESET` or `DISCA
 
 The `pg_dump` preamble settings `check_function_bodies`, `xmloption`, `row_security`, `default_tablespace`, and `default_table_access_method` are accepted as no-ops. Validation rules for every setting live in the [parameter table](../../pgwire/command_params.go). Unimplemented PostgreSQL parameters return `0A000` on `SET` rather than being silently ignored, session-immutable PostgreSQL parameters such as `shared_buffers` and `server_version` return `55P02`, and unknown parameter names return `42704`. `SHOW server_version` and `SHOW server_version_num` match `version()`.
 
-Custom dotted parameters work as in PostgreSQL—for example, `SET app.tenant = 'acme'`, read via `SHOW app.tenant` or `current_setting('app.tenant')`, and written via `set_config('app.tenant', 'acme', is_local)`. `SET` reverts on `ROLLBACK`, `SET LOCAL` reverts when the transaction ends, and `DISCARD ALL` clears custom parameters alongside `RESET ALL`. Calling `current_setting` on an unset name returns `42704` (or `NULL` when the optional second argument is `true`). Malformed names and names under reserved prefixes (`vibedb`, `hnsw`, `pg_trgm`, `ivfflat`, `sparsevec`) return `42602`. The wire server evaluates `current_setting` and `set_config` only when they form the entire `SELECT` list with literal or bound arguments; other argument expressions return `0A000`, and inside other queries `current_setting` does not inspect session parameters.
+Custom dotted parameters work as in PostgreSQL—for example, `SET app.tenant = 'acme'`, read via `SHOW app.tenant` or `current_setting('app.tenant')`, and written via `set_config('app.tenant', 'acme', is_local)`. `SET` reverts on `ROLLBACK`, `SET LOCAL` reverts when the transaction ends, and `DISCARD ALL` clears custom parameters alongside `RESET ALL`. Calling `current_setting` on an unset name returns `42704` (or `NULL` when the optional second argument is `true`). Malformed names and names under reserved prefixes (`vibedb`, `hnsw`, `pg_trgm`, `ivfflat`, `sparsevec`) return `42602`. Both the embedded wire server and RF3 gateway evaluate `current_setting` and `set_config` inside general SQL expressions as well as standalone `SELECT` lists.
 
 ### Writes on the cluster endpoint
 
@@ -306,7 +306,7 @@ The parameter types below are accepted; strings must be valid UTF-8 with no NUL 
 
 ## Limitations
 
-Import bulk data with `COPY FROM STDIN`; server-side file paths, logical replication, large objects, and holdable cursors are not supported. Exercise both text and binary parameter bindings against your target driver, particularly when the driver caches OID metadata.
+Import bulk data with `COPY FROM STDIN`; server-side file paths, logical replication, and large objects are not supported. Exercise both text and binary parameter bindings against your target driver, particularly when the driver caches OID metadata.
 
 Catalog introspection covers a subset of PostgreSQL tailored to captured queries from `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC; verify against the exact client version you deploy.
 

@@ -513,11 +513,23 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 	// ever sees them; see command_scanner.go for why that happens here rather
 	// than in the parser. The rewrite preserves byte offsets, so the error
 	// reported below still points at the byte the client wrote.
-	lowered, order, highest, err := rewriteNumberedParameters(
-		text, s.cancelCheck,
+	var (
+		lowered string
+		order   []int
+		highest int
+		err     error
 	)
-	if err != nil {
-		return nil, s.backendError(err, text)
+	sc := newScanner(text, s.cancelCheck)
+	if eqFoldASCIIUpper(sc.word(), "PREPARE") {
+		// Keep $1..$n intact for the inner statement compiled by sql/driver.
+		lowered = text
+	} else {
+		lowered, order, highest, err = rewriteNumberedParameters(
+			text, s.cancelCheck,
+		)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
 	}
 	// Resolve the one wire namespace before Prepare: a failed Prepare can
 	// poison an embedded transaction and must never be retried in that state.

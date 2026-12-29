@@ -37,12 +37,13 @@ type postgresCall struct {
 	call       *sqlast.CallStmt
 	record     []byte
 	generation uint64
+	overloaded bool
 }
 
 func (s *postgresSession) prepareProcedureCall(ctx context.Context, call *sqlast.CallStmt) (pgwire.BackendStatement, error) {
 	p := &postgresCall{call: call}
 	p.host = postgresProcedureHost{postgresSession: s, cursors: &p.ProcedureCursors}
-	if err := p.refresh(ctx); err != nil {
+	if err := p.refreshArgs(ctx, nil); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -62,7 +63,21 @@ func (s *postgresSession) readCallDefinition(ctx context.Context, call *sqlast.C
 	return s.backend.resolveProcedure(auth, call.Schema, call.Name, cached)
 }
 
-func (p *postgresCall) refresh(ctx context.Context) error {
+// readCallDefinitions uses the session's current authority, cancellation
+// flag and reusable RPC workspace. Release it before preparing nested DML.
+func (s *postgresSession) readCallDefinitions(ctx context.Context, call *sqlast.CallStmt, cached []byte) ([]byte, []sqlfunc.FuncSpec, error) {
+	auth, err := s.beginStatement(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer s.endStatement()
+	if err := auth.Err(); err != nil {
+		return nil, nil, err
+	}
+	return s.backend.resolveProcedureSpecs(auth, call.Schema, call.Name, cached)
+}
+
+func (p *postgresCall) refreshArgs(ctx context.Context, args []any) error {
 	s := p.host.postgresSession
 	if err := s.checkNotFailed(); err != nil {
 		return err
@@ -79,18 +94,39 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 		return sqlast.NewFeatureNotSupportedError("CALL", 0, "distributed CALL requires a committed table catalog without temporary tables")
 	}
 	var cached []byte
-	if p.generation == generation {
+	if !p.overloaded && p.generation == generation {
 		cached = p.record
 	}
-	record, spec, err := s.readCallDefinition(ctx, p.call, cached)
+	record, specs, err := s.readCallDefinitions(ctx, p.call, cached)
 	if err != nil {
 		return err
 	}
-	if spec == nil {
+	if len(specs) == 0 {
 		return nil
 	}
-	if len(spec.Params) != len(p.call.Args) {
-		return sqlStateError{"42883", "procedure with these arguments does not exist"}
+	overloaded := len(specs) > 1
+	var spec *sqlfunc.FuncSpec
+	if !overloaded {
+		if len(specs[0].Params) != len(p.call.Args) {
+			return sqlStateError{"42883", "procedure with these arguments does not exist"}
+		}
+		spec = &specs[0]
+	} else {
+		procName, err := driver.ProcedureName(p.call.Schema, p.call.Name)
+		if err != nil {
+			return err
+		}
+		var deferred bool
+		spec, deferred, err = driver.ResolveProcedureSpecOverload(procName, specs, p.call.Args, args)
+		if err != nil {
+			return err
+		}
+		if deferred {
+			p.overloaded = true
+			p.record = nil
+			p.generation = generation
+			return nil
+		}
 	}
 	def, err := driver.CompileProcedure(*spec)
 	if err != nil {
@@ -98,7 +134,7 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 	}
 	// A prepared portal has already described its columns. Do not execute a
 	// replaced definition against that description, even after DROP/CREATE.
-	if p.Def != nil && !slices.Equal(p.Def.AppendOutputSchema(nil), def.AppendOutputSchema(nil)) {
+	if p.Def != nil && !overloaded && !p.overloaded && !slices.Equal(p.Def.AppendOutputSchema(nil), def.AppendOutputSchema(nil)) {
 		return sqlStateError{"0A000", "cached plan must not change result type"}
 	}
 	if def.Steps() > 0 && s.backend.DistributedTxn == nil && s.backend.WriteBatch == nil {
@@ -111,17 +147,25 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 	if err := p.ProcedureRun.Close(); err != nil {
 		return errors.Join(err, run.Close())
 	}
-	p.ProcedureRun, p.record, p.generation = run, record, generation
+	p.ProcedureRun, p.record, p.generation, p.overloaded = run, record, generation, overloaded
 	return nil
 }
 
 func (*postgresCall) Kind() sqlast.Kind              { return sqlast.KindCall }
-func (p *postgresCall) ReturnsRows() bool            { return len(p.Columns()) != 0 }
+func (p *postgresCall) ReturnsRows() bool            { return p.Def != nil && len(p.Columns()) != 0 }
 func (p *postgresCall) NumParams() int               { return p.call.Params }
 func (*postgresCall) ParamKind(int) driver.ParamKind { return driver.ParamScalar }
 func (*postgresCall) ParamPosition(int) int          { return 0 }
-func (p *postgresCall) Columns() []string            { return p.Def.OutputColumns() }
+func (p *postgresCall) Columns() []string {
+	if p.Def == nil {
+		return nil
+	}
+	return p.Def.OutputColumns()
+}
 func (p *postgresCall) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	if p.Def == nil {
+		return dst
+	}
 	return p.Def.AppendOutputSchema(dst)
 }
 
@@ -159,7 +203,7 @@ func (p *postgresCall) QueryInto(ctx context.Context, args []any, rows *pgwire.B
 	}
 	o := acquireCallOutput()
 	s := p.host.postgresSession
-	o.exec.Options = query.ExecOptions{Clock: s.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Extensions: s.queryExtensions()}
+	o.exec.Options = query.ExecOptions{Clock: s.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Extensions: s.queryExtensions(), Settings: s.settings}
 	if _, err := p.execute(ctx, args, &o.exec); err != nil {
 		_ = o.release()
 		return err
@@ -219,13 +263,22 @@ func (h *postgresProcedureHost) QueryStep(ctx context.Context, step pgwire.Backe
 // so authorized, under the current identity every time.
 func (h *postgresProcedureHost) ReusePlans() bool { return !h.backend.rbacEnabled() }
 
+// SupportsDynamicDDL enables dynamic DDL EXECUTE inside PL/pgSQL procedures and
+// DO blocks when the backend supports coordinated transactional DDL.
+func (h *postgresProcedureHost) SupportsDynamicDDL() bool {
+	return h.backend != nil && (h.backend.DDL != nil || h.backend.DDLBatch != nil)
+}
+
 func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, error) {
 	return p.execute(ctx, args, nil)
 }
 
 func (p *postgresCall) execute(ctx context.Context, args []any, out *query.Exec) (driver.Result, error) {
-	if err := p.refresh(ctx); err != nil {
+	if err := p.refreshArgs(ctx, args); err != nil {
 		return driver.Result{}, err
+	}
+	if p.Def == nil {
+		return driver.Result{}, sqlStateError{"42725", "procedure " + p.call.Name + " is not unique"}
 	}
 	s := p.host.postgresSession
 	if p.Def.Steps() == 0 {

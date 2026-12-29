@@ -16,6 +16,10 @@ import (
 // A page boundary must preserve every operator's state. Unsupported plans
 // stay on the ordinary executor, including locking and volatile statements.
 func streamSelectEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bool {
+	return pageDriverStreamEligible(tree, compiled) || fallbackSpillStreamEligible(tree, compiled)
+}
+
+func pageDriverStreamEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bool {
 	if tree == nil || compiled == nil || tree.Extensions != nil || (tree.Distinct && !compiled.CanPageAggregate()) || tree.LockMode != sqlast.RowLockNone ||
 		len(tree.From) == 0 || tree.Correlation != nil {
 		return false
@@ -207,6 +211,7 @@ type distributedRowStream struct {
 	colOK     bool
 	colCols   []string
 	*streamBuffers
+	fallback *spilledRowStream
 	oversize bool
 }
 
@@ -231,6 +236,20 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	snap := dtx.executor.catalog.Current()
 	if snap == nil {
 		return nil, ErrNoCatalog
+	}
+	if !pageDriverStreamEligible(p.tree, p.compiled) {
+		if !fallbackSpillStreamEligible(p.tree, p.compiled) {
+			return nil, ErrPlanParameters
+		}
+		return &distributedRowStream{
+			stmt:      p,
+			ctx:       ctx,
+			dtx:       dtx,
+			ephemeral: ephemeral,
+			args:      args,
+			snap:      snap,
+			fallback:  newSpilledRowStream(ctx, dtx, p, args, opts),
+		}, nil
 	}
 	// Alternating OPEN statements in one CALL would otherwise evict each
 	// other's scan scratch. Reuse only with the identical compiled plan.
@@ -299,6 +318,10 @@ func (s *distributedRowStream) table(input int) string {
 }
 
 func (s *distributedRowStream) NextBatch() (query.Cursor, bool, error) {
+	if s.fallback != nil {
+		cur, ok, err := s.fallback.next()
+		return cur, ok, s.stmt.session.statementError(err)
+	}
 	cur, ok, err := s.next()
 	if err != nil {
 		s.oversize = true
@@ -516,6 +539,15 @@ func (s *distributedRowStream) ReadPage(input, rows int, sink *query.PageSink) (
 
 func (s *distributedRowStream) Close() error {
 	p := s.stmt
+	if s.fallback != nil {
+		err := s.fallback.close()
+		if s.ephemeral {
+			_ = s.dtx.Rollback(context.WithoutCancel(s.ctx))
+		}
+		p.session.endStatement()
+		s.ctx, s.dtx, s.snap, s.args, s.fallback = nil, nil, nil, nil, nil
+		return err
+	}
 	s.oversize = s.oversize || s.driver.Oversized()
 	err := s.driver.Close()
 	small := s.scan.release()

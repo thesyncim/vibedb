@@ -29,7 +29,7 @@ Each session serves a single caller and at most one open result at a time, so cl
 
 ### Prepare a statement
 
-Use `Exec` for one-off commands, `PrepareInsert` for repeated inserts with a fixed column list, and `Prepare` for arbitrary repeated SQL. Starting from a fresh table:
+Use `Exec` for one-off commands, `PrepareInsert` for repeated inserts with a fixed column list, and `Prepare` for arbitrary repeated SQL. Embedded `sql/driver` sessions also support SQL-level `PREPARE` / `EXECUTE` / `DEALLOCATE [ALL]` and `DECLARE [SCROLL | NO SCROLL] CURSOR [WITH HOLD]` / `FETCH` / `MOVE` / `CLOSE [ALL]`; `DISCARD ALL` (via `DiscardTemp`) clears both session SQL prepares and open portals, while `COMMIT` preserves `WITH HOLD` cursors and `ROLLBACK` closes cursors opened inside the aborted transaction. Starting from a fresh table:
 
 ```sql
 CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, team STRING);
