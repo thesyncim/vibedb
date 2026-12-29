@@ -3,7 +3,7 @@ package driver
 import (
 	"database/sql/driver"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 )
 
 // Extension catalogs are immutable after publication. Only DDL forks the

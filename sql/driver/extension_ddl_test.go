@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 )
 
 func requireExtSQLState(t *testing.T, err error, want string) {

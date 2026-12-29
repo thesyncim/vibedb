@@ -508,7 +508,7 @@ remove indexes with `DROP INDEX`.
   columns. Because memory sessions maintain exact row counts, `ANALYZE`
   there only validates its target.
 - `CREATE EXTENSION` installs registered extensions from
-  [ext/registry.go](../../ext/registry.go). See
+  [vibedb-ext/registry.go](https://github.com/thesyncim/vibedb-ext/blob/main/registry.go). See
   [extending SQL](../api/sql.md#extending-sql) for SQL, PL/pgSQL, and Wasm
   functions, replacement, and removal.
 - Role DDL accepts `ROLE` or `USER`; `GRANT` and `REVOKE` manage memberships

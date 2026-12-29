@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 	dml "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
