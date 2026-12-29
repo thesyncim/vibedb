@@ -8,9 +8,6 @@ const (
 	// EddiesReorderInterval is the default number of morsels between dynamic
 	// AND predicate reordering epochs.
 	EddiesReorderInterval = 16
-	// AdaptiveGroupDirectCap is the default L1d-resident direct flat array capacity
-	// (2048 slots * 16 B = 32 KiB for counts+sums).
-	AdaptiveGroupDirectCap = 2048
 )
 
 // EddiesPredKind identifies a zero-dispatch predicate kernel evaluated inside EddiesFilter.

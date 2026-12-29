@@ -449,8 +449,6 @@ func vecCmpOrdered[T int64 | float64 | uint32](op VecCmpOp, a, b T) bool {
 	}
 }
 
-func vecCmpI64(op VecCmpOp, a, b int64) bool { return vecCmpOrdered(op, a, b) }
-
 func vecBoolU64(b bool) uint64 {
 	if b {
 		return 1

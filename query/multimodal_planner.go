@@ -59,30 +59,6 @@ func MeasureRoaringSelectivity(mask interface{ Count() uint64 }, corpusRows uint
 	return multimodal.MeasureRoaringSelectivity(mask, corpusRows)
 }
 
-// MeasureBSIEqSelectivity evaluates exact BSI1 equality into caller-owned dst
-// and returns the exact matching cardinality and selectivity in [0, 1].
-func MeasureBSIEqSelectivity(
-	bsi *storeio.BSIView,
-	target int64,
-	mask *storeio.RoaringView,
-	dst []byte,
-	sc *storeio.BSIScratch,
-) (exactCount uint64, sel float64, out []byte, err error) {
-	if bsi == nil || bsi.Rows() == 0 {
-		return 0, 0, dst[:0], nil
-	}
-	out, err = bsi.EqInto(dst[:0], target, mask, sc)
-	if err != nil {
-		return 0, 0, out, err
-	}
-	var view storeio.RoaringView
-	if err = storeio.OpenVRP1Into(out, &view); err != nil {
-		return 0, 0, out, err
-	}
-	cnt := view.Count()
-	return cnt, float64(cnt) / float64(bsi.Rows()), out, nil
-}
-
 // MeasureBSIRangeSelectivity evaluates exact BSI1 range selectivity into
 // caller-owned dst and returns the exact matching cardinality and selectivity.
 func MeasureBSIRangeSelectivity(

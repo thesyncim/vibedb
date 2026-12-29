@@ -4,10 +4,7 @@ package query
 // deduplication, hashing, bitset, and bounded heap helpers reused across the
 // complex Top-K engines. Zero unsafe is used; warm operations allocate 0 B/op.
 
-import (
-	"math"
-	"math/bits"
-)
+import "math/bits"
 
 // OrderSpec describes a deterministic total order over (valid, sortKey, id).
 type OrderSpec struct {
@@ -107,83 +104,6 @@ func tkBitIsSet(bm []uint64, row uint32) bool {
 
 // SetBit sets row's bit in a uint64 bitset slice.
 func SetBit(bm []uint64, row int) { bm[row>>6] |= uint64(1) << (uint(row) & 63) }
-
-// CountBits returns the number of set bits in bm.
-func CountBits(bm []uint64) int {
-	n := 0
-	for _, w := range bm {
-		n += bits.OnesCount64(w)
-	}
-	return n
-}
-
-// tkU64Map is a compact open-addressed uint64->uint32 build-time map.
-type tkU64Map struct {
-	keys    []uint64
-	vals    []uint32
-	hasZero bool
-	zeroVal uint32
-	mask    uint64
-}
-
-func newTKU64Map(hint int) tkU64Map {
-	sz := tkNextPow2((hint*10)/7 + 1)
-	return tkU64Map{keys: make([]uint64, sz), vals: make([]uint32, sz), mask: uint64(sz - 1)}
-}
-
-func (m *tkU64Map) put(k uint64, v uint32, unique bool) bool {
-	if k == 0 {
-		if unique && m.hasZero {
-			return false
-		}
-		m.hasZero, m.zeroVal = true, v
-		return true
-	}
-	for pos := tkHash64(k) & m.mask; ; pos = (pos + 1) & m.mask {
-		cur := m.keys[pos]
-		if cur == k {
-			if unique {
-				return false
-			}
-			m.vals[pos] = v
-			return true
-		}
-		if cur == 0 {
-			m.keys[pos], m.vals[pos] = k, v
-			return true
-		}
-	}
-}
-
-func (m *tkU64Map) get(k uint64) (uint32, bool) {
-	if k == 0 {
-		return m.zeroVal, m.hasZero
-	}
-	for pos := tkHash64(k) & m.mask; ; pos = (pos + 1) & m.mask {
-		cur := m.keys[pos]
-		if cur == k {
-			return m.vals[pos], true
-		}
-		if cur == 0 {
-			return 0, false
-		}
-	}
-}
-
-// tkEpochSlot is a pointer-free generation-stamped open-addressed key slot.
-type tkEpochSlot[K comparable] struct {
-	epoch uint32
-	_     uint32
-	key   K
-}
-
-func tkEnsureEpochSlots[K comparable](slots []tkEpochSlot[K], need int) ([]tkEpochSlot[K], uint64) {
-	sz := tkNextPow2(need * 2)
-	if len(slots) < sz {
-		slots = make([]tkEpochSlot[K], sz)
-	}
-	return slots, uint64(len(slots) - 1)
-}
 
 // EpochSeen is a pointer-free generation-stamped seen table supporting O(1)
 // reset and 0 B/op, 0 allocs/op warm membership checks.
@@ -313,45 +233,4 @@ func TopKDrainAppend[T any](dst, heap []T, better func(a, b T) bool) []T {
 // TopKDrainInto drains heap into best-first order overwriting dst[:len(heap)].
 func TopKDrainInto[T any](dst, heap []T, better func(a, b T) bool) []T {
 	return TopKDrainAppend(dst[:0], heap, better)
-}
-
-// TopKPushMaxUint32 inserts rank into a bounded max-heap (root = worst/largest
-// rank among the best maxK entries) and returns updated heap and cutoff.
-func TopKPushMaxUint32(heap []uint32, maxK int, rank uint32) ([]uint32, uint32) {
-	if len(heap) < maxK {
-		heap = append(heap, rank)
-		for i := len(heap) - 1; i > 0; {
-			p := (i - 1) >> 1
-			if heap[p] >= heap[i] {
-				break
-			}
-			heap[p], heap[i] = heap[i], heap[p]
-			i = p
-		}
-		if len(heap) == maxK {
-			return heap, heap[0]
-		}
-		return heap, math.MaxUint32
-	}
-	if rank >= heap[0] {
-		return heap, heap[0]
-	}
-	heap[0] = rank
-	n := len(heap)
-	for i := 0; ; {
-		l := i*2 + 1
-		if l >= n {
-			break
-		}
-		largest := l
-		if r := l + 1; r < n && heap[r] > heap[l] {
-			largest = r
-		}
-		if heap[i] >= heap[largest] {
-			break
-		}
-		heap[i], heap[largest] = heap[largest], heap[i]
-		i = largest
-	}
-	return heap, heap[0]
 }
