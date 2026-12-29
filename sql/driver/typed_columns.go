@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibedb/internal/memlife"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"

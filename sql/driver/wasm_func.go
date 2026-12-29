@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"

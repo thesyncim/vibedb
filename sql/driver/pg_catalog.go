@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/store"
 )

@@ -3,7 +3,7 @@ package gateway
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 )
 
 // The enabled-extension set is part of the catalog document: it survives a

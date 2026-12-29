@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 )
 
 // builtinID identifies a pre-resolved scalar builtin function dispatched by

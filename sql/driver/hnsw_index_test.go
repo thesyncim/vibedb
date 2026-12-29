@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/ext"
+	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 )
 
