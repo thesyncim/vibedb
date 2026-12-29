@@ -10,12 +10,9 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-// preparedFTSPlan holds the compile-once metadata for a multi-shard full-text
-// search query with exact cluster-wide BM25 SCORE() evaluation.
-type preparedFTSPlan struct {
+type ftsPlanCore struct {
 	table            string
 	matchPath        string // JSON pointer, e.g. "/body"
-	queryOperand     sqlast.Operand
 	shardSQL         string
 	shardParamCount  int
 	outputCols       []shardservice.Column
@@ -29,23 +26,18 @@ type preparedFTSPlan struct {
 	scoreAsc         bool
 }
 
+// preparedFTSPlan holds the compile-once metadata for a multi-shard full-text
+// search query with exact cluster-wide BM25 SCORE() evaluation.
+type preparedFTSPlan struct {
+	ftsPlanCore
+	queryOperand sqlast.Operand
+}
+
 // boundFTSPlan holds the per-execution bound TINQL query for a distributed FTS
 // plan.
 type boundFTSPlan struct {
-	table            string
-	matchPath        string
-	query            string
-	shardSQL         string
-	shardParamCount  int
-	outputCols       []shardservice.Column
-	scoreCols        []int32
-	mergeScoreCol    int32
-	textCol          int32
-	stripTextCol     bool
-	stripScoreCol    bool
-	orderByScore     bool
-	orderByScoreOnly bool
-	scoreAsc         bool
+	ftsPlanCore
+	query string
 }
 
 // planDistributedFTS recognizes single-table SELECT statements with a single
@@ -78,10 +70,18 @@ func planDistributedFTS(stmt *sqlast.SelectStmt, sqlText string) (*preparedFTSPl
 
 	var scoreCols []int32
 	existingTextCol := -1
+	starIdx := -1
 	for i := range stmt.Columns {
 		col := &stmt.Columns[i]
 		if col.Agg != sqlast.AggNone || col.Window != nil || scalarHasAggregate(col.Scalar) {
 			return nil, nil, false
+		}
+		if col.Path != nil && len(col.Path.Segments) == 0 {
+			if starIdx >= 0 {
+				return nil, nil, false
+			}
+			starIdx = i
+			continue
 		}
 		if col.Scalar != nil {
 			if col.Scalar.Kind == sqlast.ScalarScore {
@@ -177,6 +177,33 @@ func planDistributedFTS(stmt *sqlast.SelectStmt, sqlText string) (*preparedFTSPl
 		return nil, nil, false
 	}
 
+	if starIdx >= 0 {
+		// Wildcard expansion changes column count on the shard, so any column
+		// after '*' is addressed relative to the end of the expanded row.
+		if !orderByScoreOnly {
+			for _, k := range order {
+				if k.Column >= starIdx {
+					return nil, nil, false
+				}
+			}
+		}
+		for i, sc := range scoreCols {
+			if int(sc) >= starIdx {
+				scoreCols[i] = int32(int(sc) - nextCol)
+			}
+		}
+		outCols := nextCol
+		if stripTextCol {
+			outCols--
+		}
+		if int(mergeScoreCol) >= starIdx {
+			mergeScoreCol = int32(int(mergeScoreCol) - outCols)
+		}
+		if int(textCol) >= starIdx {
+			textCol = int32(int(textCol) - nextCol)
+		}
+	}
+
 	const oidJSON int32 = 114
 	outputCols := make([]shardservice.Column, len(stmt.Columns))
 	for i := range stmt.Columns {
@@ -193,20 +220,14 @@ func planDistributedFTS(stmt *sqlast.SelectStmt, sqlText string) (*preparedFTSPl
 	}
 
 	return &preparedFTSPlan{
-		table:            stmt.From[0].Name,
-		matchPath:        string(match.Path.AppendPointer(nil)),
-		queryOperand:     match.Value,
-		shardSQL:         shardSQL,
-		shardParamCount:  shardParamCount,
-		outputCols:       outputCols,
-		scoreCols:        scoreCols,
-		mergeScoreCol:    mergeScoreCol,
-		textCol:          textCol,
-		stripTextCol:     stripTextCol,
-		stripScoreCol:    stripScoreCol,
-		orderByScore:     orderByScore,
-		orderByScoreOnly: orderByScoreOnly,
-		scoreAsc:         scoreAsc,
+		ftsPlanCore: ftsPlanCore{
+			table: stmt.From[0].Name, matchPath: string(match.Path.AppendPointer(nil)),
+			shardSQL: shardSQL, shardParamCount: shardParamCount, outputCols: outputCols,
+			scoreCols: scoreCols, mergeScoreCol: mergeScoreCol, textCol: textCol,
+			stripTextCol: stripTextCol, stripScoreCol: stripScoreCol,
+			orderByScore: orderByScore, orderByScoreOnly: orderByScoreOnly, scoreAsc: scoreAsc,
+		},
+		queryOperand: match.Value,
 	}, order, true
 }
 
@@ -244,22 +265,7 @@ func (p *preparedFTSPlan) bind(args []any) (*boundFTSPlan, error) {
 	default:
 		return nil, fmt.Errorf("%w: unsupported FTS ==> query operand", ErrPlanParameters)
 	}
-	return &boundFTSPlan{
-		table:            p.table,
-		matchPath:        p.matchPath,
-		query:            tinql,
-		shardSQL:         p.shardSQL,
-		shardParamCount:  p.shardParamCount,
-		outputCols:       p.outputCols,
-		scoreCols:        p.scoreCols,
-		mergeScoreCol:    p.mergeScoreCol,
-		textCol:          p.textCol,
-		stripTextCol:     p.stripTextCol,
-		stripScoreCol:    p.stripScoreCol,
-		orderByScore:     p.orderByScore,
-		orderByScoreOnly: p.orderByScoreOnly,
-		scoreAsc:         p.scoreAsc,
-	}, nil
+	return &boundFTSPlan{ftsPlanCore: p.ftsPlanCore, query: tinql}, nil
 }
 
 // findSingleTopLevelMatch returns the unique non-negated ExprMatch in expr, or
@@ -411,6 +417,22 @@ func writeSQLPath(b *strings.Builder, p *sqlast.PathExpr) {
 //
 // It skips single-quoted strings, double-quoted identifiers, line/block
 // comments, parenthesized sub-expressions, and dot-prefixed path segments.
+func skipSQLQuoted(s string, i int, quote byte) int {
+	i++
+	for i < len(s) {
+		if s[i] == quote {
+			i++
+			if i < len(s) && s[i] == quote {
+				i++
+				continue
+			}
+			break
+		}
+		i++
+	}
+	return i
+}
+
 func findSelectClauseBounds(s string) (selectEnd, fromStart, tailStart int, ok bool) {
 	n := len(s)
 	depth := 0
@@ -420,36 +442,9 @@ func findSelectClauseBounds(s string) (selectEnd, fromStart, tailStart int, ok b
 	var prevNonSpace byte
 	for i := 0; i < n; {
 		c := s[i]
-		if c == '\'' {
-			i++
-			for i < n {
-				if s[i] == '\'' {
-					i++
-					if i < n && s[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			prevNonSpace = '\''
-			continue
-		}
-		if c == '"' {
-			i++
-			for i < n {
-				if s[i] == '"' {
-					i++
-					if i < n && s[i] == '"' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			prevNonSpace = '"'
+		if c == '\'' || c == '"' {
+			i = skipSQLQuoted(s, i, c)
+			prevNonSpace = c
 			continue
 		}
 		if c == '-' && i+1 < n && s[i+1] == '-' {
@@ -469,14 +464,10 @@ func findSelectClauseBounds(s string) (selectEnd, fromStart, tailStart int, ok b
 			}
 			continue
 		}
-		if c == '(' {
-			depth++
-			prevNonSpace = c
-			i++
-			continue
-		}
-		if c == ')' {
-			if depth > 0 {
+		if c == '(' || c == ')' {
+			if c == '(' {
+				depth++
+			} else if depth > 0 {
 				depth--
 			}
 			prevNonSpace = c
@@ -535,49 +526,15 @@ func splitTopLevelCSV(s string) []string {
 	start := 0
 	for i := 0; i < n; {
 		c := s[i]
-		if c == '\'' {
-			i++
-			for i < n {
-				if s[i] == '\'' {
-					i++
-					if i < n && s[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if c == '"' {
-			i++
-			for i < n {
-				if s[i] == '"' {
-					i++
-					if i < n && s[i] == '"' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
+		if c == '\'' || c == '"' {
+			i = skipSQLQuoted(s, i, c)
 			continue
 		}
 		if c == '(' {
 			depth++
-			i++
-			continue
-		}
-		if c == ')' {
-			if depth > 0 {
-				depth--
-			}
-			i++
-			continue
-		}
-		if depth == 0 && c == ',' {
+		} else if c == ')' && depth > 0 {
+			depth--
+		} else if depth == 0 && c == ',' {
 			parts = append(parts, s[start:i])
 			start = i + 1
 		}

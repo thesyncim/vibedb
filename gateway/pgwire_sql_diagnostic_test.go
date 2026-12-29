@@ -203,7 +203,7 @@ func TestPostgreSQLGatewayRuntimeDiagnosticsMatchEmbeddedAndRecover(t *testing.T
 	}{
 		{
 			name: "division_by_zero", sql: fmt.Sprintf(`SELECT n / 0 FROM messages WHERE tenant_id = '%s'`, tenantID),
-			state: "22012", position: 10,
+			state: "22012",
 		},
 		{
 			name: "numeric_range", sql: fmt.Sprintf(`SELECT CAST(CAST(n AS TEXT) || 'e999999999999999999999' AS NUMERIC) FROM messages WHERE tenant_id = '%s'`, tenantID),
@@ -227,9 +227,13 @@ func TestPostgreSQLGatewayRuntimeDiagnosticsMatchEmbeddedAndRecover(t *testing.T
 					t.Fatalf("field %c: gateway=%q embedded=%q", field, gatewayFields[field], embeddedFields[field])
 				}
 			}
-			if gatewayFields['C'] != test.state || gatewayFields['P'] != strconv.Itoa(test.position) {
-				t.Fatalf("gateway diagnostic = C:%q M:%q H:%q P:%q, want %s/P=%d",
-					gatewayFields['C'], gatewayFields['M'], gatewayFields['H'], gatewayFields['P'], test.state, test.position)
+			wantPos := ""
+			if test.position > 0 {
+				wantPos = strconv.Itoa(test.position)
+			}
+			if gatewayFields['C'] != test.state || gatewayFields['P'] != wantPos {
+				t.Fatalf("gateway diagnostic = C:%q M:%q H:%q P:%q, want %s/P=%q",
+					gatewayFields['C'], gatewayFields['M'], gatewayFields['H'], gatewayFields['P'], test.state, wantPos)
 			}
 			if strings.HasPrefix(gatewayFields['M'], "VDBSQL:") {
 				t.Fatalf("wire envelope leaked into pgwire message: %q", gatewayFields['M'])

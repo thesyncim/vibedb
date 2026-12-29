@@ -45,6 +45,14 @@ func OpenBootstrapFileJournal(path string, maxRecords int) (*BootstrapFileJourna
 	return &BootstrapFileJournal{fileJournal: j}, nil
 }
 
+// Close releases the journal lock and directory handle.
+func (journal *BootstrapFileJournal) Close() error {
+	if journal == nil {
+		return nil
+	}
+	return journal.fileJournal.Close()
+}
+
 func (journal *BootstrapFileJournal) ReadBootstrap(ctx context.Context, operation [32]byte) (BootstrapRecord, error) {
 	if journal == nil {
 		return BootstrapRecord{}, ErrBootstrapControl

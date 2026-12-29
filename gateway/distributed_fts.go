@@ -8,10 +8,10 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 const maxPooledFTSTerms = 256
@@ -201,9 +201,13 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 		return nil, err
 	}
 
+	mergeScoreCol := int(pl.fts.mergeScoreCol)
+	if mergeScoreCol < 0 {
+		mergeScoreCol += len(columns)
+	}
 	if pl.hasLimit && pl.limit == 0 {
 		if pl.fts.stripScoreCol {
-			columns = stripGatewayColumnAt(columns, int(pl.fts.mergeScoreCol))
+			columns = stripGatewayColumnAt(columns, mergeScoreCol)
 		}
 		e.metrics.observeResult(totalRows, totalBytes)
 		return &Result{Kind: shardservice.ResponseRows, Columns: columns}, nil
@@ -211,23 +215,27 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 
 	var rows colwire.Rows
 	if pl.fts.orderByScoreOnly && !pl.fts.scoreAsc {
-		rows, err = scratch.mergeTopK(results, int(pl.fts.mergeScoreCol), pl.offset, pl.limit, pl.hasLimit)
+		rows, err = scratch.mergeTopK(results, mergeScoreCol, pl.offset, pl.limit, pl.hasLimit)
 	} else {
+		order := pl.order
+		if pl.fts.orderByScoreOnly && len(order) == 1 && order[0].Column != mergeScoreCol {
+			order = []OrderKey{{Column: mergeScoreCol, Desc: order[0].Desc, Nulls: order[0].Nulls}}
+		}
 		total := 0
 		for _, resp := range results {
 			total += resp.Rows.Len()
 		}
 		rows, err = finalizeGroupedRowsWindow(
-			concatRows(results, 0, total), pl.order, pl.offset, pl.limit, pl.hasLimit, p.MaxAggregateBytes,
+			concatRows(results, 0, total), order, pl.offset, pl.limit, pl.hasLimit, p.MaxAggregateBytes,
 		)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if pl.fts.stripScoreCol {
-		columns = stripGatewayColumnAt(columns, int(pl.fts.mergeScoreCol))
-		if score := int(pl.fts.mergeScoreCol); score >= 0 && score < rows.Columns() {
-			rows = rows.DropColumn(score)
+		columns = stripGatewayColumnAt(columns, mergeScoreCol)
+		if mergeScoreCol >= 0 && mergeScoreCol < rows.Columns() {
+			rows = rows.DropColumn(mergeScoreCol)
 		}
 	}
 	e.metrics.observeResult(totalRows, totalBytes)

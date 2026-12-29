@@ -222,6 +222,10 @@ func openRF3LockedRoot(path, lockName string) (*os.Root, *os.File, error) {
 }
 
 func writeRF3RootAtomic(root *os.Root, tmpName, dstName string, raw []byte) error {
+	return writeRF3RootAtomicWithSync(root, tmpName, dstName, raw, syncRF3TemplateDirectory)
+}
+
+func writeRF3RootAtomicWithSync(root *os.Root, tmpName, dstName string, raw []byte, syncDir func(*os.Root) error) error {
 	if err := root.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -239,11 +243,7 @@ func writeRF3RootAtomic(root *os.Root, tmpName, dstName string, raw []byte) erro
 	if err = root.Rename(tmpName, dstName); err != nil {
 		return err
 	}
-	directory, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return syncDir(root)
 }
 
 func (inventory *rf3AdoptedGroupInventory) Close() error {
