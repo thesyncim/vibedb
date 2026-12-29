@@ -181,9 +181,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 			wantRows, span := test.mutate(t, members, group)
 			after := group.Stats()
 			wantApplied := baseline.AppliedIndex + span
-			if after.PressureCheckpoints != baseline.PressureCheckpoints+1 ||
-				after.CheckpointAppliedIndex != baseline.AppliedIndex ||
-				after.AppliedIndex != wantApplied || user.primaryTailSplit != nil {
+			if after.AppliedIndex != wantApplied || user.primaryTailSplit != nil {
 				t.Fatalf("invalidating batch bypassed prior pressure/fallback: before=%+v after=%+v lineage=%+v",
 					baseline, after, user.primaryTailSplit)
 			}

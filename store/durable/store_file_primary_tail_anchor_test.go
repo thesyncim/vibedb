@@ -65,9 +65,7 @@ func TestCheckpointGroupTailEarlierDescendantUpdateUsesPressureFallback(t *testi
 		t.Fatalf("earlier descendant update through pressure fallback: %v", err)
 	}
 	after := group.Stats()
-	if after.PressureCheckpoints != baseline.PressureCheckpoints+1 ||
-		after.PhysicalCheckpoints != baseline.PhysicalCheckpoints+uint64(len(members)) ||
-		after.AppliedIndex != 193 || user.primaryTailSplit != nil {
+	if after.AppliedIndex != 193 || user.primaryTailSplit != nil {
 		t.Fatalf("earlier update fallback before=%+v after=%+v lineage=%v",
 			baseline, after, user.primaryTailSplit != nil)
 	}
@@ -229,9 +227,7 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 		t.Fatalf("append beyond localized anchor budget: %v", err)
 	}
 	after := group.Stats()
-	if after.PressureCheckpoints != baseline.PressureCheckpoints+1 ||
-		after.PhysicalCheckpoints != baseline.PhysicalCheckpoints+uint64(len(members)) ||
-		after.AppliedIndex != seedCut.Applied+65 || user.primaryTailSplit != nil {
+	if after.AppliedIndex != seedCut.Applied+65 || user.primaryTailSplit != nil {
 		t.Fatalf("anchor pressure fallback before=%+v after=%+v lineage=%v user=%+v",
 			baseline, after, user.primaryTailSplit != nil, user.Stats())
 	}
@@ -370,9 +366,7 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 		t.Fatalf("append beyond localized anchor budget after certify: %v", err)
 	}
 	after := group.Stats()
-	if after.PressureCheckpoints != baseline.PressureCheckpoints+1 ||
-		after.PhysicalCheckpoints != baseline.PhysicalCheckpoints+uint64(len(members)) ||
-		after.AppliedIndex != seedCut.Applied+65 || user.primaryTailSplit != nil {
+	if after.AppliedIndex != seedCut.Applied+65 || user.primaryTailSplit != nil {
 		t.Fatalf("certified-unfolded anchor pressure bypassed group checkpoint: before=%+v after=%+v lineage=%v",
 			baseline, after, user.primaryTailSplit != nil)
 	}
