@@ -12,7 +12,7 @@ Find a case in the table, follow its evidence link and run the command from the 
 
 Use repeated, isolated `mixedsuite` runs to compare engines. This matrix excludes scaling across nodes or shards, rebalancing, hot partitions and multi-group queries.
 
-**38 implemented** · **0 diagnostic** · **0 gaps** · 38 cases in total. See the registry for reviewed results.
+**37 implemented** · **1 diagnostic** · **0 gaps** · 38 cases in total. See the registry for reviewed results.
 
 | Dimension | Case | Status | Executable evidence | Current boundary |
 | --- | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ Use repeated, isolated `mixedsuite` runs to compare engines. This matrix exclude
 | storage | allocated | **implemented** | [E34](#e34): allocated and apparent bytes | The VibeDB footprint command reports apparent bytes, allocated filesystem blocks, and both ratios to the key-inclusive logical payload after a durability fence. |
 | storage | write amplification | **implemented** | [E35](#e35): bounded Linux process-write amplification<br>[E36](#e36): engine-issued durability payload companion | The qualified churn lane records exact submitted key-plus-document mutation bytes and the measured Linux /proc/self/io write_bytes delta over the mutation/checkpoint interval, then reports their ratio under explicit matched durability and index flags. It fails closed if the counter is absent or regresses and enforces a hard byte ceiling. This is process-attributed storage-layer traffic, not filesystem-metadata, device, or physical-media accounting. |
 | stability | long churn | **implemented** | [E35](#e35): bounded long-churn health qualification | Long is defined here as exactly 200,000 acknowledged state changes over a fixed 100,000-document live set, sampled every 5,000 mutations. The command verifies every final byte, rejects forced checkpoints, and enforces hard peak-RSS, live allocated-byte, and Linux process-write ceilings before marking rows publishable. This is bounded long-churn qualification, not a time-based soak or lifetime guarantee. |
-| stability | periodic crashes | **implemented** | [E37](#e37): bounded external RF3 durability qualification<br>[E38](#e38): exhaustive commit crash sweep | The external RF3 qualification runs bounded kill/response cuts, two asymmetric directional partition/restart/heal loops, four 64-caller result-waiter waves, rolling restarts, and hard WAL/RSS growth bounds. It emits exact canonical TSV counters and fails closed without Linux physical-allocation, /proc RSS, signal, proxy, or synced-result controls. This is bounded qualification, not a time-based soak or failover-latency claim. |
+| stability | periodic crashes | **diagnostic** | [E37](#e37): exhaustive commit crash sweep | The exhaustive commit crash sweep exercises durable single-node commit boundaries. The external RF3 durability qualification lives in the vibedb-cluster repository. |
 
 ## Executable evidence catalog
 
@@ -274,12 +274,6 @@ go test ./store/durable -run '^TestVerifyCleanPrimaryStoreVerifiesClean$' -count
 ```
 
 ### E37
-
-```sh
-(cd bench/competitive && go run ../rf3chaos -output=/tmp/vibedb-rf3-chaos.tsv -runs=9 -timeout=5m)
-```
-
-### E38
 
 ```sh
 go test ./store/durable -run '^TestFileStoreExhaustiveCommitCrashSweep$' -count=1

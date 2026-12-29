@@ -73,8 +73,9 @@ func TestBenchmarkCoverageExitGateIsComplete(t *testing.T) {
 			gaps++
 		}
 	}
-	if implemented != 38 || diagnostic != 0 || gaps != 0 {
-		t.Fatalf("competitive evidence exit gate = %d implemented/%d diagnostic/%d gaps; want 38/0/0",
+	// stability/periodic crashes is diagnostic in core after bench/rf3chaos moved to vibedb-cluster.
+	if implemented != 37 || diagnostic != 1 || gaps != 0 {
+		t.Fatalf("competitive evidence exit gate = %d implemented/%d diagnostic/%d gaps; want 37/1/0",
 			implemented, diagnostic, gaps)
 	}
 }
@@ -167,25 +168,6 @@ func TestBenchmarkCoverageEvidenceCatalogIsComplete(t *testing.T) {
 	}
 }
 
-func TestBenchmarkCoverageRF3CommandIsRelativeToCompetitiveModule(t *testing.T) {
-	const want = "(cd bench/competitive && go run ../rf3chaos -output=/tmp/vibedb-rf3-chaos.tsv -runs=9 -timeout=5m)"
-	found := false
-	for _, lane := range BenchmarkCoverageManifest() {
-		for _, target := range lane.Targets {
-			if target.Kind != CoverageCommand || target.Package != "bench/rf3chaos" {
-				continue
-			}
-			found = true
-			if got := coverageCommand(target); got != want {
-				t.Fatalf("RF3 evidence command = %q, want %q", got, want)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("RF3 evidence command is absent from the coverage manifest")
-	}
-}
-
 func benchmarkCoverageRepoRoot(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
@@ -220,7 +202,7 @@ func validateCoverageTarget(t *testing.T, repoRoot string, target CoverageTarget
 		if target.Symbol != "" {
 			t.Fatalf("command target unexpectedly names symbol %q", target.Symbol)
 		}
-		if !strings.HasPrefix(target.Package, "bench/competitive/cmd/") && target.Package != "bench/rf3chaos" {
+		if !strings.HasPrefix(target.Package, "bench/competitive/cmd/") {
 			t.Fatalf("command target %q is outside the competitive command module", target.Package)
 		}
 		flags, hasMain := coverageCommandSurface(t, packageDir)
