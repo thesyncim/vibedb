@@ -11,8 +11,8 @@ import (
 
 	vibejson "github.com/thesyncim/vibejson"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func hasMutationCTE(sel *sqlast.SelectStmt) bool {

@@ -12,8 +12,8 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"

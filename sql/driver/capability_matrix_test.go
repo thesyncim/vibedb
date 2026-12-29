@@ -8,8 +8,8 @@ import (
 	"slices"
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/internal/conformance"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // TestDatabaseSQLCapabilityMatrix executes every database/sql row in the

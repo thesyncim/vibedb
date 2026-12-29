@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
 

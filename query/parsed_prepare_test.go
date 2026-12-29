@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestPrepareParsedStatementRetainsOneAST(t *testing.T) {

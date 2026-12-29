@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // A SELECT with window functions compiles into two blocks. The inner one is

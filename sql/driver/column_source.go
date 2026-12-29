@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // LookupColumn answers from the declarations visible to this session,

@@ -6,7 +6,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

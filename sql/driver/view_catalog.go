@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )

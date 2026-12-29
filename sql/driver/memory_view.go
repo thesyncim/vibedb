@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // Memory sessions are single-consumer. The view catalog is stable throughout

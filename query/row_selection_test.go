@@ -3,7 +3,7 @@ package query
 import (
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // TestRowSelectionSeparatesNoWhereFromUnfilteredWhere checks that a WHERE the

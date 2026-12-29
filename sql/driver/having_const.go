@@ -3,7 +3,7 @@ package driver
 import (
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // foldDegenerateConstHaving implements SQL's degenerate HAVING without GROUP BY

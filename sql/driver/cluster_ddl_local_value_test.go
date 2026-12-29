@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // Each replica of a cluster rewrites the rows of an ALTER TABLE itself, so a

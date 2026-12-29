@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // stageAggregateResults plans an expression over a DISTINCT, FILTER, ordered

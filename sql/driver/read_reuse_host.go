@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unsafe"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // Bounded replicated read-reuse constants and host helpers kept unconditional

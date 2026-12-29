@@ -73,7 +73,7 @@ func TestEngineDependencyBoundaries(t *testing.T) {
 	repo := repositoryRoot(t)
 	cache := map[string][]string{}
 	adapters := []string{"database/sql", "go.etcd.io/raft", "github.com/thesyncim/vibedb-cluster", mod + "sql/driver", mod + "pgwire"}
-	storage := append(adapters, mod+"query", mod+"sql", "net/http")
+	storage := append(adapters, mod+"query", "github.com/thesyncim/vibedb-ext/sql", mod+"sql", "net/http")
 	physical := append(storage, mod+"store", "encoding/json")
 	// vibecodec/columnbatch lives in an external standalone module with zero
 	// VibeDB imports and is therefore enforced structurally outside this module.

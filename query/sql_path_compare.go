@@ -3,7 +3,7 @@ package query
 import (
 	"errors"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // sqlPathComparisonError is the source-free runtime diagnostic carried through

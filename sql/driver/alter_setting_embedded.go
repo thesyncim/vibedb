@@ -8,7 +8,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/settings"
 )
 

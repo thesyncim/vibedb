@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func checkCatalogPropertyGraphCount(count int) error {

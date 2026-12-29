@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // stageAggregateArguments plans an aggregate whose argument is an expression

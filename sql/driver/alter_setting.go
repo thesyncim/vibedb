@@ -3,7 +3,7 @@ package driver
 import (
 	"fmt"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/settings"
 )
 

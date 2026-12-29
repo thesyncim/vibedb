@@ -10,9 +10,9 @@ import (
 	"os"
 	"time"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibemem/memlife"
@@ -274,6 +274,7 @@ func (v *replicatedApplyMetaVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 func (d *database) replicatedApplyPath(*replicatedApplyMeta) string   { return "" }
 func (d *database) replicatedCapturePath(*replicatedApplyMeta) string { return "" }
 func (d *database) replicatedRelationPath(string) string              { return "" }
+
 type distributedTxnSeam interface {
 	DistributedTransactionMember() string
 	DistributedTransactionStatePath(DriverHost) string
@@ -307,7 +308,7 @@ func (d *database) distributedTransactionStatePath() string {
 	}
 	return ""
 }
-func (t *tx) checkDistributedTargetLocked() error                     { return nil }
+func (t *tx) checkDistributedTargetLocked() error { return nil }
 
 func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (*rows, error) {
 	return nil, ErrReplicatedReadReuseUnsupported
@@ -355,8 +356,8 @@ func distributedTransactionStateOptions() durable.Options {
 	}
 	return durable.Options{}
 }
-func replicatedApplyDurableOptions(struct{}) durable.Options                  { return durable.Options{} }
-func replicatedCaptureDurableOptions(struct{}) durable.Options                { return durable.Options{} }
+func replicatedApplyDurableOptions(struct{}) durable.Options   { return durable.Options{} }
+func replicatedCaptureDurableOptions(struct{}) durable.Options { return durable.Options{} }
 func readReplicatedRelationDirectory(string) ([]replicatedAddedRelation, error) {
 	return nil, errNoReplBuild
 }

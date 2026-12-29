@@ -5,8 +5,8 @@ import (
 	"errors"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // Only a hint for choosing scratch storage. A cache miss always goes through the parser.

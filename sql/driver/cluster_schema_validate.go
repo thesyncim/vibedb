@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	vibesql "github.com/thesyncim/vibedb/sql"
+	vibesql "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // ClusterSchemaPath names the entry through which a schema statement reaches

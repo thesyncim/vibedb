@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // Prepare compiles q now instead of at its first execution, so a malformed

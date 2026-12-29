@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibeexpr/sqldecimal"
 )

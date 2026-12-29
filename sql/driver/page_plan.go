@@ -1,6 +1,6 @@
 package driver
 
-import ast "github.com/thesyncim/vibedb/sql"
+import ast "github.com/thesyncim/vibedb-ext/sql"
 
 type pagesMode uint8
 

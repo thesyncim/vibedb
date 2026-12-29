@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func (ext *statementExtAgg) resetWorkingSlabs() {

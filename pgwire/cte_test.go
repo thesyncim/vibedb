@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestCTEGrammarSQLStatesAndExactPositions(t *testing.T) {

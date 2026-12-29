@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // integerWidthDB declares the three PostgreSQL integer widths. Every

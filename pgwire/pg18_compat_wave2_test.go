@@ -3,8 +3,8 @@ package pgwire
 import (
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func TestPG18Wave2PGInputErrorInfo(t *testing.T) {

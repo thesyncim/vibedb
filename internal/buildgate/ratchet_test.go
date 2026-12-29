@@ -20,12 +20,12 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down after Stage 4B vibedb-cluster extraction.
-	maxProdLibLOC = 550_072
+	// files. Ratcheted down after adopting github.com/thesyncim/vibedb-ext/sql.
+	maxProdLibLOC = 514_428
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
-	maxUnsafeProdFiles = 40
+	maxUnsafeProdFiles = 39
 
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.

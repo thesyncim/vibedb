@@ -3,7 +3,7 @@ package driver
 import (
 	"slices"
 
-	vibesql "github.com/thesyncim/vibedb/sql"
+	vibesql "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // clusterKeyspaceWidth matches distribution.KeyspaceWidth without importing

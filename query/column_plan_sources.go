@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func (c *colCompiler) sources(e *colExpr) uint64 {

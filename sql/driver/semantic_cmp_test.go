@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func querySemanticRowsText(t *testing.T, db *sql.DB, q string, args ...any) (string, error) {

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestMergeSourceTableColumnAlias(t *testing.T) {

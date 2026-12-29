@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 const recursiveCTEDriverSQL = `WITH RECURSIVE reachable(node) AS (

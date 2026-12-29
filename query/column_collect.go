@@ -3,7 +3,7 @@ package query
 import (
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // colCollect is the state of an aggregate that keeps its inputs: string_agg,

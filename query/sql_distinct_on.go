@@ -1,7 +1,7 @@
 package query
 
 import (
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 type statementDistinctOn struct {

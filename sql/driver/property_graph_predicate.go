@@ -4,8 +4,8 @@ import (
 	"errors"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // Each walker owns one compiled row predicate. Only filtered graphs pay

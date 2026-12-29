@@ -10,7 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb-corpus/rangeidx"
 	"github.com/thesyncim/vibedb-ext/indexcodec"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"

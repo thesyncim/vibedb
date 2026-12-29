@@ -1,6 +1,6 @@
 package driver
 
-import sqlast "github.com/thesyncim/vibedb/sql"
+import sqlast "github.com/thesyncim/vibedb-ext/sql"
 
 // appendSelectScalarSubqueryDependencies discovers physical table
 // dependencies referenced inside executable subqueries of any expression

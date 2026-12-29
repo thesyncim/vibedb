@@ -1,6 +1,6 @@
 package pgwire
 
-import sqlast "github.com/thesyncim/vibedb/sql"
+import sqlast "github.com/thesyncim/vibedb-ext/sql"
 
 // inferColumnParamOIDs inspects a lowered prepared statement and populates
 // p.colParamOIDs (for specialized typed columns and BOOL columns so Describe

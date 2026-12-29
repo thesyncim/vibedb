@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // statementCorrelatedKey is one top-level child equality proved to consume one

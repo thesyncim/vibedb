@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // partitionError attaches an explicit PostgreSQL SQLSTATE code while keeping

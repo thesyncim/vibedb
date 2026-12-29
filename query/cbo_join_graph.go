@@ -4,8 +4,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb-ext/planner"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // OptimizeJoinsFromVCS1 drives Statement.OptimizeJoinsWithFilterStatus directly

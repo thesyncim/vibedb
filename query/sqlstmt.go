@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // The prepared-statement front end: a parsed [sqlast.SelectStmt] lowered onto

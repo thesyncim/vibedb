@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestRewriteDriverNumberedParametersDollarIdentGuard(t *testing.T) {

@@ -5,7 +5,7 @@ package query
 import (
 	"errors"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func (r *statementScalar) evalTrgmSimilarityOp(_, _ statementScalarValue) (statementScalarValue, error) {

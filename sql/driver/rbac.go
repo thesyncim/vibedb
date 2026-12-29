@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/settings"
 	"github.com/thesyncim/vibemem/memlife"

@@ -15,8 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	ast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibeexpr/sqlfunc"
 	"github.com/thesyncim/vibekit/bytemap"
 )

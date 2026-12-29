@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	ast "github.com/thesyncim/vibedb/sql"
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 

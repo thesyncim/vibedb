@@ -1,6 +1,6 @@
 package query
 
-import sqlast "github.com/thesyncim/vibedb/sql"
+import sqlast "github.com/thesyncim/vibedb-ext/sql"
 
 // A Column is one entry in a SELECT list: either a projection of a JSON path
 // or an aggregate over one. Columns are plain values built by the constructors

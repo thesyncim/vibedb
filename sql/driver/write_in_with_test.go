@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // A write inside WITH either changes its table or fails. PostgreSQL 16 runs

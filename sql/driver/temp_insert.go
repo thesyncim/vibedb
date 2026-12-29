@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func (c *conn) execInsertTemp(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (res sqldriver.Result, resultErr error) {

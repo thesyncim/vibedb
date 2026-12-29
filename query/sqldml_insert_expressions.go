@@ -1,6 +1,6 @@
 package query
 
-import sqlast "github.com/thesyncim/vibedb/sql"
+import sqlast "github.com/thesyncim/vibedb-ext/sql"
 
 // InsertRowExpressions evaluates the computed values of one VALUES row.
 type InsertRowExpressions struct {

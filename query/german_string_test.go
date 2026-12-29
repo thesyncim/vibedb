@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func assertPointerFreeType(t *testing.T, typ reflect.Type) {

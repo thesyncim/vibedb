@@ -5,7 +5,7 @@ package driver
 import (
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestSota5ApplyColumnAssignmentsParityAndZeroAllocs(t *testing.T) {

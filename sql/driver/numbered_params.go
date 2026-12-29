@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 const maxDriverNumberedParams = 65535

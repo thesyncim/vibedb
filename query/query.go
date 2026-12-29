@@ -66,7 +66,7 @@ import (
 	"strings"
 	"sync"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // A Direction is an ORDER BY sort direction.

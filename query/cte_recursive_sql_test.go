@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 const recursiveSQLGraphStatement = `WITH RECURSIVE reachable(node) AS MATERIALIZED (

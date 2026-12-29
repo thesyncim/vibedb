@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // lateralPrepareFrame links a LATERAL child being prepared to its containing

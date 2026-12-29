@@ -6,7 +6,7 @@ import (
 	"math"
 	"math/bits"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 const relationJoinEmpty = int32(-1)

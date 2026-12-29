@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func eachEmbeddedMode(t *testing.T, run func(*testing.T, *sql.DB)) {
