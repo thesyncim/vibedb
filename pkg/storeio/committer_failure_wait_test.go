@@ -120,17 +120,18 @@ func TestCommitterLockFrameWritesOrdersAndRejectsDuplicates(t *testing.T) {
 		if !cache.Invalidate(ref) {
 			t.Fatalf("Invalidate[%d] failed", i)
 		}
-		if err := cache.AdmitDirty(ref, pageCopy, ref.Generation); err != nil {
-			t.Fatalf("AdmitDirty[%d]: %v", i, err)
+		idx, buf, rErr := cache.reserveDirtyFrame(ref, ref.Generation)
+		if rErr != nil {
+			t.Fatalf("reserveDirtyFrame[%d]: %v", i, rErr)
 		}
-		key, _ := cache.validateRef(ref)
-		cache.mu.Lock()
-		idx, ok := cache.lookupLocked(cacheKeyHash(key), key)
-		cache.mu.Unlock()
-		if !ok {
-			t.Fatalf("dirty frame %d missing", i)
+		copy(buf, pageCopy)
+		hdr, _, oErr := OpenPage(buf)
+		if oErr != nil {
+			t.Fatalf("OpenPage[%d]: %v", i, oErr)
 		}
-		cache.frameAt(idx).flags.Or(pageCacheFrameWritePinned)
+		if err := cache.sealDirtyFrame(idx, ref, ref.Generation, hdr, buf); err != nil {
+			t.Fatalf("sealDirtyFrame[%d]: %v", i, err)
+		}
 		writes[i] = Write{
 			Offset:       int64(ref.Offset),
 			Length:       ref.Length,

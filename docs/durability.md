@@ -352,7 +352,7 @@ concurrent callers borrow reclaimable storage.
 
 The resident budget covers page data; frame records, dirty tracking,
 lookups, and the
-[free-space directory](../pkg/storeio/page_cache_blocks.go)
+[free-space directory](https://github.com/thesyncim/vibemem/blob/v0.3.3/pagecache/blocks.go)
 require additional memory (one run-length byte and two links per slot,
 costing 5 bytes per slot through 65,535 slots and 9 bytes per slot for
 larger caches).
@@ -412,5 +412,5 @@ can hide occasional allocations; prefer `bytes/batch` and
 | --- | --- | --- |
 | Write barriers | [Options](../store/durable/store_file_options.go) and [durability](../store/durable/store_file_durability.go) | [Journal crash tests](../store/durable/store_file_journal_crash_test.go) |
 | Cross-table decisions | [Decision log](../store/durable/store_database_txn.go) | [Cross-table crash tests](../store/durable/store_database_txn_crash_test.go) |
-| Page placement | [Dirty zones](../pkg/storeio/page_cache_dirty_zones.go) and [fold placement](../store/durable/store_file_fold_placement.go) | [Placement tests](../store/durable/store_file_fold_placement_test.go) |
+| Page placement | [Dirty zones](https://github.com/thesyncim/vibemem/blob/v0.3.3/pagecache/dirty_zones.go) and [fold placement](../store/durable/store_file_fold_placement.go) | [Placement tests](../store/durable/store_file_fold_placement_test.go) |
 | Replicated read visibility | [Checkpoint groups](../store/durable/checkpoint_group.go) | [Crash tests](../store/durable/checkpoint_group_read_fence_crash_test.go) and [uncertified reads](../store/durable/checkpoint_group_uncertified_read_test.go) |
