@@ -6,13 +6,10 @@ import (
 )
 
 var (
-	tabletAnchorMapBenchmarkRoute    TabletAnchorMapRoute
-	tabletAnchorMapBenchmarkID       BucketID
-	tabletAnchorMapBenchmarkImage    []byte
-	tabletAnchorMapBenchmarkCursor   TabletAnchorMapCursor
-	tabletAnchorHandleBenchmarkRoute TabletAnchorHandleRoute
-	tabletAnchorHandleBenchmarkRef   PageRef
-	tabletAnchorHandleBenchmarkZone  BucketZone
+	tabletAnchorMapBenchmarkRoute  TabletAnchorMapRoute
+	tabletAnchorMapBenchmarkID     BucketID
+	tabletAnchorMapBenchmarkImage  []byte
+	tabletAnchorMapBenchmarkCursor TabletAnchorMapCursor
 )
 
 func BenchmarkTabletAnchorMapRoute(b *testing.B) {
@@ -71,85 +68,6 @@ func BenchmarkTabletAnchorMapRoute(b *testing.B) {
 		b.ReportMetric(view.BytesPerAnchor(), "B/anchor")
 		b.ReportMetric(view.BytesPerAnchor()/230, "B/document")
 	})
-}
-
-func BenchmarkTabletAnchorHandleCombinedRoute(b *testing.B) {
-	for _, geometry := range []struct {
-		name      string
-		localBits uint8
-		leafCount int
-		rows      int
-	}{
-		{name: "18-12/3072-leaves", localBits: 12, leafCount: 3072, rows: 187},
-		{name: "17-13/4300-leaves", localBits: 13, leafCount: 4300, rows: 187},
-	} {
-		b.Run(geometry.name, func(b *testing.B) {
-			view, leaves := tabletAnchorHandleTest(
-				b, geometry.localBits, geometry.leafCount,
-			)
-			target := geometry.leafCount / 2
-			key := []byte(fmt.Sprintf(
-				"tenant/0042/document/%08d", target*230,
-			))
-			hash := KeyHashBytes(tabletAnchorMapTestSeed, key)
-			b.ReportMetric(
-				view.CombinedBytesPerAnchor(), "B/anchor",
-			)
-			b.ReportMetric(
-				view.CombinedBytesPerAnchor()/float64(geometry.rows),
-				"B/document",
-			)
-			b.Run("hash-included", func(b *testing.B) {
-				b.ReportAllocs()
-				var route TabletAnchorHandleRoute
-				for b.Loop() {
-					route = view.Route(tabletAnchorMapTestSeed, key)
-				}
-				tabletAnchorHandleBenchmarkRoute = route
-				b.ReportMetric(
-					view.CombinedBytesPerAnchor(), "B/anchor",
-				)
-				b.ReportMetric(
-					view.CombinedBytesPerAnchor()/float64(geometry.rows),
-					"B/document",
-				)
-			})
-			b.Run("reused-hash", func(b *testing.B) {
-				b.ReportAllocs()
-				var route TabletAnchorHandleRoute
-				for b.Loop() {
-					route = view.RouteHashed(hash, key)
-				}
-				tabletAnchorHandleBenchmarkRoute = route
-				b.ReportMetric(
-					view.CombinedBytesPerAnchor(), "B/anchor",
-				)
-				b.ReportMetric(
-					view.CombinedBytesPerAnchor()/float64(geometry.rows),
-					"B/document",
-				)
-			})
-			b.Run("resolve-bucket-id", func(b *testing.B) {
-				b.ReportAllocs()
-				var ref PageRef
-				var zone BucketZone
-				for b.Loop() {
-					ref, zone, _ = view.ResolveBucketID(
-						leaves[target].Bucket,
-					)
-				}
-				tabletAnchorHandleBenchmarkRef = ref
-				tabletAnchorHandleBenchmarkZone = zone
-				b.ReportMetric(
-					view.CombinedBytesPerAnchor(), "B/anchor",
-				)
-				b.ReportMetric(
-					view.CombinedBytesPerAnchor()/float64(geometry.rows),
-					"B/document",
-				)
-			})
-		})
-	}
 }
 
 func BenchmarkTabletAnchorMapCOWBatchRewrite(b *testing.B) {

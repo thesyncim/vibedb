@@ -40,11 +40,6 @@ var (
 	ErrTabletAnchorMapScratch = errors.New(
 		"vibedb: tablet anchor-map lab scratch is too small",
 	)
-	// ErrTabletAnchorHandleCorrupt reports that an anchor-handle image failed
-	// checksum or structural admission.
-	ErrTabletAnchorHandleCorrupt = errors.New(
-		"vibedb: corrupt tablet anchor-handle lab image",
-	)
 )
 
 // TabletAnchorMapHeader is the stable identity of one immutable macro

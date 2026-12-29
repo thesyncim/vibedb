@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -117,53 +116,9 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 	encodeRecoveryConditionalHeader(
 		buf[cursor:headerEnd], rec.Conditional,
 	)
-	cursor = headerEnd
-	var prevKey []byte
-	for i := range rec.Entries {
-		entry := rec.Entries[i]
-		if !recoveryBatchEntryKindAllowed(recoveryRecordKindConditionalBatch, entry.Kind) ||
-			!recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
-			return 0, fmt.Errorf(
-				"%w: conditional batch entry kind", ErrInvalidWrite,
-			)
-		}
-		if len(entry.Key) == 0 ||
-			uint64(len(entry.Key)) > uint64(^uint32(0)) ||
-			uint64(len(entry.Value)) > uint64(^uint32(0)) {
-			return 0, fmt.Errorf(
-				"%w: conditional batch entry key or value length",
-				ErrInvalidWrite,
-			)
-		}
-		if i != 0 && bytes.Compare(prevKey, entry.Key) >= 0 {
-			return 0, fmt.Errorf(
-				"%w: conditional batch plan", ErrInvalidWrite,
-			)
-		}
-		prevKey = entry.Key
-		entryEnd := cursor + RecoveryBatchEntryHeaderSize +
-			uint64(len(entry.Key)) + uint64(len(entry.Value))
-		if entryEnd > bodyEnd {
-			return 0, fmt.Errorf(
-				"%w: conditional batch plan no longer matches entries",
-				ErrInvalidWrite,
-			)
-		}
-		eh := buf[cursor : cursor+RecoveryBatchEntryHeaderSize]
-		_ = eh[11]
-		binary.LittleEndian.PutUint16(eh[0:2], entry.Kind)
-		eh[2], eh[3] = 0, 0
-		binary.LittleEndian.PutUint32(eh[4:8], uint32(len(entry.Key)))
-		binary.LittleEndian.PutUint32(eh[8:12], uint32(len(entry.Value)))
-		cursor += RecoveryBatchEntryHeaderSize
-		cursor += uint64(copy(buf[cursor:], entry.Key))
-		cursor += uint64(copy(buf[cursor:], entry.Value))
-	}
-	if cursor != bodyEnd {
-		return 0, fmt.Errorf(
-			"%w: conditional batch plan no longer matches entries",
-			ErrInvalidWrite,
-		)
+	cursor, err := encodeRecoveryBatchEntries(buf, headerEnd, bodyEnd, recoveryRecordKindConditionalBatch, rec.Entries)
+	if err != nil {
+		return 0, err
 	}
 	checksum := PageChecksum(buf[:cursor])
 	writeRecoveryRecordTrailer(buf, int(cursor), rec.Generation, checksum)
@@ -365,13 +320,5 @@ func (rj *RecoveryJournal) AppendPreparedConditionalBatch(
 	}); err != nil {
 		return 0, err
 	}
-	rj.cursor = end
-	rj.family = nextFamily
-	rj.deltaEndGeneration = nextDeltaEnd
-	rj.atomicLastGeneration = nextAtomicGeneration
-	rj.atomicLastKind = nextAtomicKind
-	rj.conditionalChain = nextConditional
-	sequence := rj.nextSequence
-	rj.nextSequence++
-	return sequence, nil
+	return rj.commitAppendWindow(uint64(plan.padded), nextFamily, nextDeltaEnd, nextAtomicGeneration, nextAtomicKind, nextConditional), nil
 }

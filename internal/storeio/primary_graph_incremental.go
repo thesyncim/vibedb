@@ -401,11 +401,9 @@ type PrimaryGraphCatalogFolder struct {
 // window at a time. StageWindow consumes every record before returning, so an
 // online reconciler may immediately release the immutable source-leaf pin.
 // Only one format tablet of compact first/last-key witnesses is retained.
-type PrimaryGraphStreamBuilder struct {
+type primaryTabletStream struct {
 	sink              PrimaryGraphBuildSink
-	planner           *PrimaryGraphLeafWindowPlanner
 	catalog           *PrimaryGraphCatalogFolder
-	placed            bool
 	tabletID          uint32
 	localID           uint16
 	leaves            []primaryBuiltLeaf
@@ -418,6 +416,78 @@ type PrimaryGraphStreamBuilder struct {
 	finished          bool
 }
 
+func newPrimaryTabletStream(sink PrimaryGraphBuildSink) (primaryTabletStream, error) {
+	catalog, err := NewPrimaryGraphCatalogFolder(sink)
+	if err != nil {
+		return primaryTabletStream{}, err
+	}
+	return primaryTabletStream{
+		sink: sink, catalog: catalog,
+		leaves: make([]primaryBuiltLeaf, 0, TabletLocalIdentityLocalCount),
+		keyArena: make([]byte, 0,
+			2*TabletLocalIdentityLocalCount*CommonPrimaryLeafMaxKeyBytes),
+	}, nil
+}
+
+func (b *primaryTabletStream) recordEmission(emission PrimaryGraphLeafEmission) error {
+	startFirst := len(b.keyArena)
+	b.keyArena = append(b.keyArena, emission.FirstKey...)
+	first := b.keyArena[startFirst:len(b.keyArena):len(b.keyArena)]
+	startLast := len(b.keyArena)
+	b.keyArena = append(b.keyArena, emission.LastKey...)
+	last := b.keyArena[startLast:len(b.keyArena):len(b.keyArena)]
+	b.leaves = append(b.leaves, primaryBuiltLeaf{firstKey: first, lastKey: last, ref: emission.Ref})
+	b.lastKeyLen = copy(b.lastKey[:], emission.LastKey)
+	b.records += uint64(emission.Count)
+	b.localID++
+	if int(b.localID) == TabletLocalIdentityLocalCount {
+		return b.flushTablet()
+	}
+	return nil
+}
+
+func (b *primaryTabletStream) flushTablet() error {
+	if len(b.leaves) == 0 {
+		return nil
+	}
+	child, err := stagePrimaryTabletWindow(
+		b.sink, b.tabletID, b.leaves, b.priorTabletMax[:b.priorTabletMaxLen],
+	)
+	if err != nil {
+		return err
+	}
+	if err := b.catalog.AddTablet(child); err != nil {
+		return err
+	}
+	b.priorTabletMaxLen = copy(b.priorTabletMax[:], b.leaves[len(b.leaves)-1].lastKey)
+	b.tabletID++
+	b.localID = 0
+	b.leaves = b.leaves[:0]
+	b.keyArena = b.keyArena[:0]
+	return nil
+}
+
+func (b *primaryTabletStream) Finish() (PageRef, error) {
+	if b == nil || b.finished || b.records == 0 {
+		return PageRef{}, ErrBatchState
+	}
+	b.finished = true
+	if b.tabletID == 0 && len(b.leaves) == 1 &&
+		b.leaves[0].ref.Length <= DirectPrimaryLeafMaxBytes {
+		return b.leaves[0].ref, nil
+	}
+	if err := b.flushTablet(); err != nil {
+		return PageRef{}, err
+	}
+	return b.catalog.Finish()
+}
+
+type PrimaryGraphStreamBuilder struct {
+	primaryTabletStream
+	planner *PrimaryGraphLeafWindowPlanner
+	placed  bool
+}
+
 func NewPrimaryGraphStreamBuilder(
 	sink PrimaryGraphBuildSink,
 	placed bool,
@@ -427,16 +497,11 @@ func NewPrimaryGraphStreamBuilder(
 	if err != nil {
 		return nil, err
 	}
-	catalog, err := NewPrimaryGraphCatalogFolder(sink)
+	st, err := newPrimaryTabletStream(sink)
 	if err != nil {
 		return nil, err
 	}
-	return &PrimaryGraphStreamBuilder{
-		sink: sink, planner: planner, catalog: catalog, placed: placed,
-		leaves: make([]primaryBuiltLeaf, 0, TabletLocalIdentityLocalCount),
-		keyArena: make([]byte, 0,
-			2*TabletLocalIdentityLocalCount*CommonPrimaryLeafMaxKeyBytes),
-	}, nil
+	return &PrimaryGraphStreamBuilder{primaryTabletStream: st, planner: planner, placed: placed}, nil
 }
 
 // StageWindow synchronously consumes one ordered borrowed source window. A
@@ -473,68 +538,12 @@ func (b *PrimaryGraphStreamBuilder) StageWindow(
 		if err != nil {
 			return err
 		}
-		first := b.copyTabletKey(emission.FirstKey)
-		last := b.copyTabletKey(emission.LastKey)
-		b.leaves = append(b.leaves, primaryBuiltLeaf{
-			firstKey: first, lastKey: last, ref: emission.Ref,
-		})
-		copy(b.lastKey[:], emission.LastKey)
-		b.lastKeyLen = len(emission.LastKey)
-		b.records += uint64(emission.Count)
-		consumed += emission.Count
-		b.localID++
-		if int(b.localID) == TabletLocalIdentityLocalCount {
-			if err := b.flushTablet(); err != nil {
-				return err
-			}
+		if err := b.recordEmission(emission); err != nil {
+			return err
 		}
+		consumed += emission.Count
 	}
 	return nil
-}
-
-func (b *PrimaryGraphStreamBuilder) copyTabletKey(key []byte) []byte {
-	start := len(b.keyArena)
-	b.keyArena = append(b.keyArena, key...)
-	return b.keyArena[start:len(b.keyArena):len(b.keyArena)]
-}
-
-func (b *PrimaryGraphStreamBuilder) flushTablet() error {
-	if len(b.leaves) == 0 {
-		return nil
-	}
-	child, err := stagePrimaryTabletWindow(
-		b.sink, b.tabletID, b.leaves,
-		b.priorTabletMax[:b.priorTabletMaxLen],
-	)
-	if err != nil {
-		return err
-	}
-	if err := b.catalog.AddTablet(child); err != nil {
-		return err
-	}
-	last := b.leaves[len(b.leaves)-1].lastKey
-	copy(b.priorTabletMax[:], last)
-	b.priorTabletMaxLen = len(last)
-	b.tabletID++
-	b.localID = 0
-	b.leaves = b.leaves[:0]
-	b.keyArena = b.keyArena[:0]
-	return nil
-}
-
-func (b *PrimaryGraphStreamBuilder) Finish() (PageRef, error) {
-	if b == nil || b.finished || b.records == 0 {
-		return PageRef{}, ErrBatchState
-	}
-	b.finished = true
-	if b.tabletID == 0 && len(b.leaves) == 1 &&
-		b.leaves[0].ref.Length <= DirectPrimaryLeafMaxBytes {
-		return b.leaves[0].ref, nil
-	}
-	if err := b.flushTablet(); err != nil {
-		return PageRef{}, err
-	}
-	return b.catalog.Finish()
 }
 
 func NewPrimaryGraphCatalogFolder(

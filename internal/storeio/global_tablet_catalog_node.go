@@ -250,6 +250,24 @@ func openGlobalTabletCatalogNodePayload(
 	return view, nil
 }
 
+func makeAdmittedCatalogNode(header PageHeader, payload, image []byte, level, childLevel GlobalTabletCatalogNodeLevel, mapBytes, count, headBytes int, bounds GlobalTabletCatalogBounds) GlobalTabletCatalogNodeView {
+	handleAt := GlobalTabletCatalogNodePayloadHeaderBytes + mapBytes
+	headAt := handleAt + count*GlobalTabletCatalogHandleBytes
+	return GlobalTabletCatalogNodeView{
+		image: image, payload: payload,
+		handles: payload[handleAt:headAt], heads: payload[headAt:],
+		floors: AdmittedTabletAnchorMap(
+			payload[GlobalTabletCatalogNodePayloadHeaderBytes:handleAt],
+		),
+		header: header, level: level, childLevel: childLevel,
+		pageID:      binary.LittleEndian.Uint32(payload[8:12]),
+		childKind:   PageKind(payload[5]),
+		childLength: binary.LittleEndian.Uint32(payload[16:20]),
+		headBytes:   uint8(headBytes),
+		bounds:      bounds,
+	}
+}
+
 // AdmittedGlobalTabletCatalogNode reconstructs a node whose common envelope,
 // exact floor map, child handles, identities, and bounds were already checked
 // by PageCache admission. Calling it on arbitrary bytes is invalid.
@@ -263,24 +281,12 @@ func AdmittedGlobalTabletCatalogNode(
 	childLevel, _ := globalTabletCatalogChildLevel(
 		level, GlobalTabletCatalogNodeLevel(payload[6]),
 	)
-	mapBytes := int(binary.LittleEndian.Uint32(payload[12:16]))
-	count := int(binary.LittleEndian.Uint16(payload[22:24]))
-	headBytes := int(payload[24])
-	handleAt := GlobalTabletCatalogNodePayloadHeaderBytes + mapBytes
-	headAt := handleAt + count*GlobalTabletCatalogHandleBytes
-	return GlobalTabletCatalogNodeView{
-		image: src[:header.PageSize], payload: payload,
-		handles: payload[handleAt:headAt], heads: payload[headAt:],
-		floors: AdmittedTabletAnchorMap(
-			payload[GlobalTabletCatalogNodePayloadHeaderBytes:handleAt],
-		),
-		header: header, level: level, childLevel: childLevel,
-		pageID:      binary.LittleEndian.Uint32(payload[8:12]),
-		childKind:   PageKind(payload[5]),
-		childLength: binary.LittleEndian.Uint32(payload[16:20]),
-		headBytes:   uint8(headBytes),
-		bounds:      bounds,
-	}
+	return makeAdmittedCatalogNode(
+		header, payload, src[:header.PageSize], level, childLevel,
+		int(binary.LittleEndian.Uint32(payload[12:16])),
+		int(binary.LittleEndian.Uint16(payload[22:24])),
+		int(payload[24]), bounds,
+	)
 }
 
 // AdmittedCachedGlobalTabletCatalogNode reconstructs a read-only catalog node
@@ -312,21 +318,7 @@ func AdmittedCachedGlobalTabletCatalogNode(
 			count*(GlobalTabletCatalogHandleBytes+headBytes) != len(payload) {
 		return GlobalTabletCatalogNodeView{}, false
 	}
-	handleAt := GlobalTabletCatalogNodePayloadHeaderBytes + mapBytes
-	headAt := handleAt + count*GlobalTabletCatalogHandleBytes
-	return GlobalTabletCatalogNodeView{
-		payload: payload,
-		handles: payload[handleAt:headAt], heads: payload[headAt:],
-		floors: AdmittedTabletAnchorMap(
-			payload[GlobalTabletCatalogNodePayloadHeaderBytes:handleAt],
-		),
-		header: header, level: level, childLevel: childLevel,
-		pageID:      binary.LittleEndian.Uint32(payload[8:12]),
-		childKind:   PageKind(payload[5]),
-		childLength: binary.LittleEndian.Uint32(payload[16:20]),
-		headBytes:   uint8(headBytes),
-		bounds:      bounds,
-	}, true
+	return makeAdmittedCatalogNode(header, payload, nil, level, childLevel, mapBytes, count, headBytes, bounds), true
 }
 
 func (v *GlobalTabletCatalogNodeView) Level() GlobalTabletCatalogNodeLevel {
@@ -738,6 +730,41 @@ func (v *GlobalTabletCatalogNodeView) entriesWithInsertedChild(
 	return entries, nil
 }
 
+func encodeCatalogSplitHalves(
+	entries []GlobalTabletCatalogNodeEntry,
+	leftBuf, rightBuf []byte,
+	leftHeader, rightHeader GlobalTabletCatalogNodeHeader,
+) (left, right, promoted []byte, err error) {
+	middle := len(entries) / 2
+	for distance := 0; distance < len(entries); distance++ {
+		cuts := [...]int{middle - distance, middle + distance}
+		for side, cut := range cuts {
+			if side == 1 && cuts[0] == cuts[1] || cut <= 0 || cut >= len(entries) {
+				continue
+			}
+			rightEntries := append([]GlobalTabletCatalogNodeEntry(nil), entries[cut:]...)
+			promoted = bytes.Clone(rightEntries[0].Floor)
+			rightEntries[0].Floor = nil
+			left, err = EncodeGlobalTabletCatalogNode(leftBuf, leftHeader, entries[:cut])
+			if errors.Is(err, ErrGlobalTabletCatalogNoSpace) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			right, err = EncodeGlobalTabletCatalogNode(rightBuf, rightHeader, rightEntries)
+			if errors.Is(err, ErrGlobalTabletCatalogNoSpace) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			return left, right, promoted, nil
+		}
+	}
+	return nil, nil, nil, ErrGlobalTabletCatalogNoSpace
+}
+
 // SplitInsertChildReplacing applies one structural insertion plus handle
 // rewrites while splitting a full leaf or branch into two canonical nodes.
 // The source keeps its stable ID; Right receives the caller-authorized ID.
@@ -778,45 +805,19 @@ func (v *GlobalTabletCatalogNodeView) SplitInsertChildReplacing(
 			ChildKind: v.childKind, ChildLength: v.childLength,
 		}
 	}
-	leftScratch := make([]byte, len(v.image))
-	rightScratch := make([]byte, len(v.image))
-	middle := len(entries) / 2
-	for distance := 0; distance < len(entries); distance++ {
-		cuts := [...]int{middle - distance, middle + distance}
-		for side, cut := range cuts {
-			if side == 1 && cuts[0] == cuts[1] || cut <= 0 || cut >= len(entries) {
-				continue
-			}
-			rightEntries := append([]GlobalTabletCatalogNodeEntry(nil), entries[cut:]...)
-			promoted := bytes.Clone(rightEntries[0].Floor)
-			rightEntries[0].Floor = nil
-			left, leftErr := EncodeGlobalTabletCatalogNode(
-				leftScratch, header(v.pageID, v.header.LogicalID), entries[:cut],
-			)
-			if errors.Is(leftErr, ErrGlobalTabletCatalogNoSpace) {
-				continue
-			}
-			if leftErr != nil {
-				return result, leftErr
-			}
-			right, rightErr := EncodeGlobalTabletCatalogNode(
-				rightScratch, header(rightPageID, rightLogicalID), rightEntries,
-			)
-			if errors.Is(rightErr, ErrGlobalTabletCatalogNoSpace) {
-				continue
-			}
-			if rightErr != nil {
-				return result, rightErr
-			}
-			copy(leftDst, left)
-			copy(rightDst, right)
-			return GlobalTabletCatalogNodeSplitResult{
-				Left: leftDst[:len(left)], Right: rightDst[:len(right)],
-				PromotedFloor: promoted,
-			}, nil
-		}
+	left, right, promoted, err := encodeCatalogSplitHalves(
+		entries, make([]byte, len(v.image)), make([]byte, len(v.image)),
+		header(v.pageID, v.header.LogicalID), header(rightPageID, rightLogicalID),
+	)
+	if err != nil {
+		return result, err
 	}
-	return result, ErrGlobalTabletCatalogNoSpace
+	copy(leftDst, left)
+	copy(rightDst, right)
+	return GlobalTabletCatalogNodeSplitResult{
+		Left: leftDst[:len(left)], Right: rightDst[:len(right)],
+		PromotedFloor: promoted,
+	}, nil
 }
 
 // PromoteRootInsertChildReplacing converts a full root->leaf catalog into a
@@ -865,66 +866,39 @@ func (v *GlobalTabletCatalogNodeView) PromoteRootInsertChildReplacing(
 			ChildLength: GlobalTabletCatalogNodeBytes,
 		}
 	}
-	leftScratch := make([]byte, GlobalTabletCatalogNodeBytes)
-	rightScratch := make([]byte, GlobalTabletCatalogNodeBytes)
-	rootScratch := make([]byte, len(v.image))
-	middle := len(entries) / 2
-	for distance := 0; distance < len(entries); distance++ {
-		cuts := [...]int{middle - distance, middle + distance}
-		for side, cut := range cuts {
-			if side == 1 && cuts[0] == cuts[1] || cut <= 0 || cut >= len(entries) {
-				continue
-			}
-			rightEntries := append([]GlobalTabletCatalogNodeEntry(nil), entries[cut:]...)
-			promoted := bytes.Clone(rightEntries[0].Floor)
-			rightEntries[0].Floor = nil
-			left, leftErr := EncodeGlobalTabletCatalogNode(
-				leftScratch, branchHeader(leftBranchID, leftLogical), entries[:cut],
-			)
-			if errors.Is(leftErr, ErrGlobalTabletCatalogNoSpace) {
-				continue
-			}
-			if leftErr != nil {
-				return result, leftErr
-			}
-			right, rightErr := EncodeGlobalTabletCatalogNode(
-				rightScratch, branchHeader(rightBranchID, rightLogical), rightEntries,
-			)
-			if errors.Is(rightErr, ErrGlobalTabletCatalogNoSpace) {
-				continue
-			}
-			if rightErr != nil {
-				return result, rightErr
-			}
-			root, rootErr := EncodeGlobalTabletCatalogNode(
-				rootScratch,
-				GlobalTabletCatalogNodeHeader{
-					StoreID: v.bounds.StoreID, Generation: generation,
-					LogicalID: v.header.LogicalID, PageID: v.pageID,
-					Level:          GlobalTabletCatalogRoot,
-					RootChildLevel: GlobalTabletCatalogBranch,
-					Bounds:         bounds, Kind: PagePrimaryCatalog,
-					ChildKind:   PagePrimaryCatalog,
-					ChildLength: GlobalTabletCatalogNodeBytes,
-				},
-				[]GlobalTabletCatalogNodeEntry{
-					{ID: leftBranchID, Ref: leftBranchRef},
-					{Floor: promoted, ID: rightBranchID, Ref: rightBranchRef},
-				},
-			)
-			if rootErr != nil {
-				return result, rootErr
-			}
-			copy(leftBranchDst, left)
-			copy(rightBranchDst, right)
-			copy(rootDst, root)
-			result.LeftBranch = leftBranchDst[:GlobalTabletCatalogNodeBytes]
-			result.RightBranch = rightBranchDst[:GlobalTabletCatalogNodeBytes]
-			result.Root = rootDst[:len(v.image)]
-			return result, nil
-		}
+	left, right, promoted, err := encodeCatalogSplitHalves(
+		entries, make([]byte, GlobalTabletCatalogNodeBytes), make([]byte, GlobalTabletCatalogNodeBytes),
+		branchHeader(leftBranchID, leftLogical), branchHeader(rightBranchID, rightLogical),
+	)
+	if err != nil {
+		return result, err
 	}
-	return result, ErrGlobalTabletCatalogNoSpace
+	root, rootErr := EncodeGlobalTabletCatalogNode(
+		make([]byte, len(v.image)),
+		GlobalTabletCatalogNodeHeader{
+			StoreID: v.bounds.StoreID, Generation: generation,
+			LogicalID: v.header.LogicalID, PageID: v.pageID,
+			Level:          GlobalTabletCatalogRoot,
+			RootChildLevel: GlobalTabletCatalogBranch,
+			Bounds:         bounds, Kind: PagePrimaryCatalog,
+			ChildKind:   PagePrimaryCatalog,
+			ChildLength: GlobalTabletCatalogNodeBytes,
+		},
+		[]GlobalTabletCatalogNodeEntry{
+			{ID: leftBranchID, Ref: leftBranchRef},
+			{Floor: promoted, ID: rightBranchID, Ref: rightBranchRef},
+		},
+	)
+	if rootErr != nil {
+		return result, rootErr
+	}
+	copy(leftBranchDst, left)
+	copy(rightBranchDst, right)
+	copy(rootDst, root)
+	result.LeftBranch = leftBranchDst[:GlobalTabletCatalogNodeBytes]
+	result.RightBranch = rightBranchDst[:GlobalTabletCatalogNodeBytes]
+	result.Root = rootDst[:len(v.image)]
+	return result, nil
 }
 
 // RewriteHandles performs one immutable node rewrite containing every listed

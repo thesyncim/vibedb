@@ -99,36 +99,32 @@ func (m IndexTermLeafMatch) Iterator() IndexTermLeafPostingIterator {
 	}
 }
 
-func (m IndexTermLeafMatch) iteratorDirect() IndexTermLeafPostingIterator {
+func (m IndexTermLeafMatch) directCursor() (position int, remaining uint16, kind byte, tile uint32, chunk uint8, row uint16, mask uint64) {
 	v := m.leaf
 	idx := int(m.first)
 	if v.descriptorAt == 0 {
 		if idx >= 0 && idx < int(v.termCount) {
 			pos := v.densePosition(idx)
-			return IndexTermLeafPostingIterator{
-				leaf: v, remaining: 1,
-				sequenceKind: indexTermLeafDirect1SameRow,
-				sequenceTile: uint32(pos >> 6),
-				sequenceRow:  uint16(pos & 63),
-			}
+			return 0, 1, indexTermLeafDirect1SameRow, uint32(pos >> 6), 0, uint16(pos & 63), 0
 		}
 	} else if idx >= 0 && idx < int(v.termCount) {
-		if kind := indexTermLeafGlobalDirectKind(v.flags); kind != indexTermLeafNoDirectBlock {
-			position := int(v.globalPayloadAt)
+		if kind = indexTermLeafGlobalDirectKind(v.flags); kind != indexTermLeafNoDirectBlock {
+			position = int(v.globalPayloadAt)
 			if kind != indexTermLeafDirect1SameRow && kind != indexTermLeafDirectN1SameMask {
 				position += idx * int(v.globalStride)
 			}
-			return IndexTermLeafPostingIterator{
-				leaf: v, position: position, remaining: 1,
-				sequenceKind: kind, sequenceTile: v.globalBase + uint32(idx),
-				sequenceChunk: v.globalChunk, sequenceRow: v.globalRow,
-				sequenceMask: v.globalMask,
-			}
+			return position, 1, kind, v.globalBase + uint32(idx), v.globalChunk, v.globalRow, v.globalMask
 		}
 	}
+	return int(v.postingAt) + idx, m.count, 0, 0, 0, 0, 0
+}
+
+func (m IndexTermLeafMatch) iteratorDirect() IndexTermLeafPostingIterator {
+	pos, rem, kind, tile, chunk, row, mask := m.directCursor()
 	return IndexTermLeafPostingIterator{
-		leaf: v, position: int(v.postingAt) + idx,
-		remaining: m.count,
+		leaf: m.leaf, position: pos, remaining: rem,
+		sequenceKind: kind, sequenceTile: tile,
+		sequenceChunk: chunk, sequenceRow: row, sequenceMask: mask,
 	}
 }
 
@@ -145,35 +141,11 @@ func (m IndexTermLeafMatch) MaskIterator() IndexTermLeafAggregateIterator {
 }
 
 func (m IndexTermLeafMatch) maskIteratorDirect() IndexTermLeafAggregateIterator {
-	v := m.leaf
-	idx := int(m.first)
-	if v.descriptorAt == 0 {
-		if idx >= 0 && idx < int(v.termCount) {
-			pos := v.densePosition(idx)
-			return IndexTermLeafAggregateIterator{
-				leaf: v, remaining: 1,
-				sequenceKind: indexTermLeafDirect1SameRow,
-				sequenceTile: uint32(pos >> 6),
-				sequenceRow:  uint16(pos & 63),
-			}
-		}
-	} else if idx >= 0 && idx < int(v.termCount) {
-		if kind := indexTermLeafGlobalDirectKind(v.flags); kind != indexTermLeafNoDirectBlock {
-			position := int(v.globalPayloadAt)
-			if kind != indexTermLeafDirect1SameRow && kind != indexTermLeafDirectN1SameMask {
-				position += idx * int(v.globalStride)
-			}
-			return IndexTermLeafAggregateIterator{
-				leaf: v, position: position, remaining: 1,
-				sequenceKind: kind, sequenceTile: v.globalBase + uint32(idx),
-				sequenceChunk: v.globalChunk, sequenceRow: v.globalRow,
-				sequenceMask: v.globalMask,
-			}
-		}
-	}
+	pos, rem, kind, tile, chunk, row, mask := m.directCursor()
 	return IndexTermLeafAggregateIterator{
-		leaf: v, position: int(v.postingAt) + idx,
-		remaining: m.count,
+		leaf: m.leaf, position: pos, remaining: rem,
+		sequenceKind: kind, sequenceTile: tile,
+		sequenceChunk: chunk, sequenceRow: row, sequenceMask: mask,
 	}
 }
 
@@ -645,35 +617,15 @@ func (it *IndexTermLeafMaskIterator) Next() (TermPostingMask, bool) {
 	}
 	switch it.kind {
 	case indexTermLeafDirect1, indexTermLeafDirect1Contiguous,
-		indexTermLeafDirect1SameRow:
+		indexTermLeafDirect1SameRow, indexTermLeafDirectN1SameChunk,
+		indexTermLeafDirectN1SameMask, indexTermLeafDirect1BP128,
+		indexTermLeafDirectN1BP128:
 		if !it.haveOne {
 			return TermPostingMask{}, false
 		}
 		it.haveOne = false
 		return it.one, true
-	case indexTermLeafDirectN1SameChunk:
-		if !it.haveOne {
-			return TermPostingMask{}, false
-		}
-		it.haveOne = false
-		return it.one, true
-	case indexTermLeafDirectN1SameMask,
-		indexTermLeafDirect1BP128, indexTermLeafDirectN1BP128:
-		if !it.haveOne {
-			return TermPostingMask{}, false
-		}
-		it.haveOne = false
-		return it.one, true
-	case indexTermLeafDirectN:
-		if it.position >= len(it.direct) {
-			return TermPostingMask{}, false
-		}
-		record := it.direct[it.position:]
-		it.position += 9
-		return TermPostingMask{
-			Chunk: record[0], Bits: binary.LittleEndian.Uint64(record[1:9]),
-		}, true
-	case indexTermLeafDirectN1Contiguous,
+	case indexTermLeafDirectN, indexTermLeafDirectN1Contiguous,
 		indexTermLeafDirectN2Contiguous:
 		if it.position >= len(it.direct) {
 			return TermPostingMask{}, false

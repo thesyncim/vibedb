@@ -93,6 +93,34 @@ func (v *ColumnarPrimaryLeafView) FirstKey() ([]byte, bool) {
 	return v.keyBlock[off+n : off+n+int(klen)], true
 }
 
+func decodeFrontKeyDelta(data []byte, cursor, prevLen int) (shared, suffixLen, next int, ok bool) {
+	if cursor >= len(data) {
+		return 0, 0, 0, false
+	}
+	tag := data[cursor]
+	cursor++
+	if tag != 0xff {
+		shared = int(tag >> 4)
+		suffixLen = int(tag & 0x0f)
+	} else {
+		s, sn := binary.Uvarint(data[cursor:])
+		if sn <= 0 || s > CommonPrimaryLeafMaxKeyBytes {
+			return 0, 0, 0, false
+		}
+		cursor += sn
+		l, ln := binary.Uvarint(data[cursor:])
+		if ln <= 0 || l > CommonPrimaryLeafMaxKeyBytes {
+			return 0, 0, 0, false
+		}
+		cursor += ln
+		shared, suffixLen = int(s), int(l)
+	}
+	if shared > prevLen || suffixLen > len(data)-cursor || shared+suffixLen > CommonPrimaryLeafMaxKeyBytes {
+		return 0, 0, 0, false
+	}
+	return shared, suffixLen, cursor, true
+}
+
 // FindKey performs an O(log N) binary search over restart anchors followed by a
 // bounded front-coded scan (at most 15 entries) with 0 heap allocations.
 func (v *ColumnarPrimaryLeafView) FindKey(key []byte) (int, bool) {
@@ -148,32 +176,11 @@ func (v *ColumnarPrimaryLeafView) FindKey(key []byte) (int, bool) {
 	candidate := append(scratch[:0], data[cursor:cursor+int(klen)]...)
 	cursor += int(klen)
 	for row := rowStart + 1; row < rowEnd; row++ {
-		if cursor >= len(data) {
+		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(candidate))
+		if !ok {
 			return 0, false
 		}
-		tag := data[cursor]
-		cursor++
-		var shared, suffixLen int
-		if tag != 0xff {
-			shared = int(tag >> 4)
-			suffixLen = int(tag & 0x0f)
-		} else {
-			s, sn := binary.Uvarint(data[cursor:])
-			if sn <= 0 || s > CommonPrimaryLeafMaxKeyBytes {
-				return 0, false
-			}
-			cursor += sn
-			l, ln := binary.Uvarint(data[cursor:])
-			if ln <= 0 || l > CommonPrimaryLeafMaxKeyBytes {
-				return 0, false
-			}
-			cursor += ln
-			shared = int(s)
-			suffixLen = int(l)
-		}
-		if shared > len(candidate) || suffixLen > len(data)-cursor || shared+suffixLen > CommonPrimaryLeafMaxKeyBytes {
-			return 0, false
-		}
+		cursor = next
 		candidate = append(candidate[:shared], data[cursor:cursor+suffixLen]...)
 		cursor += suffixLen
 		cmp := bytes.Compare(candidate, key)
@@ -225,32 +232,11 @@ func (v *ColumnarPrimaryLeafView) AppendKey(dst []byte, row int) ([]byte, bool) 
 	cursor += int(klen)
 	rowStart := block * columnarKeyRestartInterval
 	for r := rowStart + 1; r <= row; r++ {
-		if cursor >= len(data) {
+		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(candidate))
+		if !ok {
 			return dst, false
 		}
-		tag := data[cursor]
-		cursor++
-		var shared, suffixLen int
-		if tag != 0xff {
-			shared = int(tag >> 4)
-			suffixLen = int(tag & 0x0f)
-		} else {
-			s, sn := binary.Uvarint(data[cursor:])
-			if sn <= 0 || s > CommonPrimaryLeafMaxKeyBytes {
-				return dst, false
-			}
-			cursor += sn
-			l, ln := binary.Uvarint(data[cursor:])
-			if ln <= 0 || l > CommonPrimaryLeafMaxKeyBytes {
-				return dst, false
-			}
-			cursor += ln
-			shared = int(s)
-			suffixLen = int(l)
-		}
-		if shared > len(candidate) || suffixLen > len(data)-cursor || shared+suffixLen > CommonPrimaryLeafMaxKeyBytes {
-			return dst, false
-		}
+		cursor = next
 		candidate = append(candidate[:shared], data[cursor:cursor+suffixLen]...)
 		cursor += suffixLen
 	}
@@ -286,33 +272,11 @@ func (v *ColumnarPrimaryLeafView) DecodeKeysInto(dst [][]byte, arena []byte) ([]
 			dst = append(dst, arena[prevStart:prevEnd])
 			continue
 		}
-		if cursor >= len(data) {
+		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, prevEnd-prevStart)
+		if !ok {
 			return dst, arena, false
 		}
-		tag := data[cursor]
-		cursor++
-		var shared, suffixLen int
-		if tag != 0xff {
-			shared = int(tag >> 4)
-			suffixLen = int(tag & 0x0f)
-		} else {
-			s, sn := binary.Uvarint(data[cursor:])
-			if sn <= 0 || s > CommonPrimaryLeafMaxKeyBytes {
-				return dst, arena, false
-			}
-			cursor += sn
-			l, ln := binary.Uvarint(data[cursor:])
-			if ln <= 0 || l > CommonPrimaryLeafMaxKeyBytes {
-				return dst, arena, false
-			}
-			cursor += ln
-			shared = int(s)
-			suffixLen = int(l)
-		}
-		prevLen := prevEnd - prevStart
-		if shared > prevLen || suffixLen > len(data)-cursor || shared+suffixLen > CommonPrimaryLeafMaxKeyBytes {
-			return dst, arena, false
-		}
+		cursor = next
 		start := len(arena)
 		arena = append(arena, arena[prevStart:prevStart+shared]...)
 		arena = append(arena, data[cursor:cursor+suffixLen]...)

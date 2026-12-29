@@ -340,14 +340,15 @@ func (v *BSIView) BetweenInto(dst []byte, lo, hi int64, loIncl, hiIncl bool, mas
 		}
 
 		// Filter >= loU and <= hiU directly on 8 KiB bitmaps (zero CRC32C, zero EF16 re-encode!).
+		getSlice := func(b int) []byte { return resolveChunkBM(&sc.bmSlice, &v.slices[b], key, &rp.arrBuf) }
 		if hasLo {
-			cnt = v.bsiChunkFilterGE(sc.bmCand[:], cnt, key, loU, bw, &sc.bmSlice, &sc.bmTmp, &rp.arrBuf)
+			cnt = bsiFilterChunkRange(sc.bmCand[:], cnt, loU, bw, true, getSlice, &sc.bmTmp)
 			if cnt == 0 {
 				continue
 			}
 		}
 		if hasHi {
-			cnt = v.bsiChunkFilterLE(sc.bmCand[:], cnt, key, hiU, bw, &sc.bmSlice, &sc.bmTmp, &rp.arrBuf)
+			cnt = bsiFilterChunkRange(sc.bmCand[:], cnt, hiU, bw, false, getSlice, &sc.bmTmp)
 			if cnt == 0 {
 				continue
 			}
@@ -357,80 +358,6 @@ func (v *BSIView) BetweenInto(dst []byte, lo, hi int64, loIncl, hiIncl bool, mas
 		total += uint64(cnt)
 	}
 	return finalizeVRP1(dst, chunks, total, rp.dirBuf, rp.payloadBuf), nil
-}
-
-func (v *BSIView) bsiChunkFilterGE(cur []byte, curCnt int, key uint16, loU uint64, bw int, sBuf, tmp *[8192]byte, arrScratch *[]uint16) int {
-	if loU == 0 {
-		return curCnt
-	}
-	var out [8192]byte
-	hasOut := false
-	for b := bw - 1; b >= 0 && curCnt > 0; b-- {
-		sb := resolveChunkBM(sBuf, &v.slices[b], key, arrScratch)
-		if (loU>>uint(b))&1 != 0 {
-			if sb == nil {
-				curCnt = 0
-				break
-			}
-			curCnt = rpBitmapAndInto(cur, cur, sb)
-		} else if sb != nil {
-			if rpBitmapAndInto(tmp[:], cur, sb) > 0 {
-				rpBitmapOrInto(out[:], out[:], tmp[:])
-				hasOut = true
-			}
-			curCnt = rpBitmapAndNotInto(cur, cur, sb)
-		}
-	}
-	if curCnt > 0 {
-		if hasOut {
-			rpBitmapOrInto(cur, cur, out[:])
-			return rpBitmapPopCount(cur)
-		}
-		return curCnt
-	}
-	if hasOut {
-		copy(cur, out[:])
-		return rpBitmapPopCount(cur)
-	}
-	return 0
-}
-
-func (v *BSIView) bsiChunkFilterLE(cur []byte, curCnt int, key uint16, hiU uint64, bw int, sBuf, tmp *[8192]byte, arrScratch *[]uint16) int {
-	var out [8192]byte
-	hasOut := false
-	for b := bw - 1; b >= 0 && curCnt > 0; b-- {
-		sb := resolveChunkBM(sBuf, &v.slices[b], key, arrScratch)
-		if (hiU>>uint(b))&1 == 0 {
-			if sb == nil {
-				continue
-			}
-			curCnt = rpBitmapAndNotInto(cur, cur, sb)
-		} else {
-			if sb == nil {
-				rpBitmapOrInto(out[:], out[:], cur)
-				hasOut = true
-				curCnt = 0
-				break
-			}
-			if rpBitmapAndNotInto(tmp[:], cur, sb) > 0 {
-				rpBitmapOrInto(out[:], out[:], tmp[:])
-				hasOut = true
-			}
-			curCnt = rpBitmapAndInto(cur, cur, sb)
-		}
-	}
-	if curCnt > 0 {
-		if hasOut {
-			rpBitmapOrInto(cur, cur, out[:])
-			return rpBitmapPopCount(cur)
-		}
-		return curCnt
-	}
-	if hasOut {
-		copy(cur, out[:])
-		return rpBitmapPopCount(cur)
-	}
-	return 0
 }
 
 // --- Zero-Decode Analytical Aggregations (pure NEON/AVX2 CountAnd!) ---

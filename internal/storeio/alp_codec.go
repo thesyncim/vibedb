@@ -390,16 +390,21 @@ func EncodeALPFloat64Into(dst []byte, vals []float64, withCRC bool, scratch *ALP
 	return finalizeALPFrame(dst, start, bestMode, flags, n, scratch.bestBuf), bestMode
 }
 
-func appendALPFloatExc(dst []byte, pos []uint32, bitsArr []uint64, pw uint8) []byte {
+func appendALPExcPos(dst []byte, pos []uint32, pw uint8) []byte {
 	if pw == 2 {
 		for _, p := range pos {
 			dst = binary.LittleEndian.AppendUint16(dst, uint16(p))
 		}
-	} else {
-		for _, p := range pos {
-			dst = binary.LittleEndian.AppendUint32(dst, p)
-		}
+		return dst
 	}
+	for _, p := range pos {
+		dst = binary.LittleEndian.AppendUint32(dst, p)
+	}
+	return dst
+}
+
+func appendALPFloatExc(dst []byte, pos []uint32, bitsArr []uint64, pw uint8) []byte {
+	dst = appendALPExcPos(dst, pos, pw)
 	for _, b := range bitsArr {
 		dst = binary.LittleEndian.AppendUint64(dst, b)
 	}

@@ -289,26 +289,22 @@ func (v *CompactPrimaryStripeView) resolveShapeHoleStream(
 	return entry, stream, false, ok
 }
 
-func (v *CompactPrimaryStripeView) CountDictionaryHoleEqual(
-	holes []int,
-	needle []byte,
+func (v *CompactPrimaryStripeView) countResolvedShapes(
+	resolver *UnifiedHoleResolver,
+	fn func(shape int, stream compactStreamView) (int, bool),
 ) (matched int, ok bool) {
-	if v == nil || v.hasUnion || len(v.overflow) != 0 || len(holes) != v.shapeCount {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
-	for shape, hole := range holes {
-		if hole == UnifiedHoleAbsent {
-			continue
-		}
-		entry, found := v.shapeEntry(shape)
-		if !found {
-			return 0, false
-		}
-		stream, admitted := entry.streamAtHole(hole)
+	for shape := 0; shape < v.shapeCount; shape++ {
+		_, stream, absent, admitted := v.resolveShapeHoleStream(shape, resolver)
 		if !admitted {
 			return 0, false
 		}
-		count, supported := stream.countDictionaryEqual(needle)
+		if absent {
+			continue
+		}
+		count, supported := fn(shape, stream)
 		if !supported {
 			return 0, false
 		}
@@ -324,24 +320,9 @@ func (v *CompactPrimaryStripeView) CountResolvedDictionaryEqual(
 	resolver *UnifiedHoleResolver,
 	needle []byte,
 ) (matched int, ok bool) {
-	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
-		return 0, false
-	}
-	for shape := 0; shape < v.shapeCount; shape++ {
-		_, stream, absent, admitted := v.resolveShapeHoleStream(shape, resolver)
-		if !admitted {
-			return 0, false
-		}
-		if absent {
-			continue
-		}
-		count, supported := stream.countDictionaryEqual(needle)
-		if !supported {
-			return 0, false
-		}
-		matched += count
-	}
-	return matched, true
+	return v.countResolvedShapes(resolver, func(_ int, stream compactStreamView) (int, bool) {
+		return stream.countDictionaryEqual(needle)
+	})
 }
 
 // CountResolvedSpellingEqual evaluates exact canonical-spelling equality over
@@ -351,27 +332,17 @@ func (v *CompactPrimaryStripeView) CountResolvedSpellingEqual(
 	resolver *UnifiedHoleResolver,
 	needle, scratch []byte,
 ) (matched int, out []byte, ok bool) {
-	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
-		return 0, scratch, false
-	}
-	for shape := 0; shape < v.shapeCount; shape++ {
-		_, stream, absent, admitted := v.resolveShapeHoleStream(shape, resolver)
-		if !admitted {
-			return 0, scratch, false
-		}
-		if absent {
-			continue
+	matched, ok = v.countResolvedShapes(resolver, func(shape int, stream compactStreamView) (int, bool) {
+		if stream.kind == compactStreamRankAffine {
+			return v.rankAffineShapeSpelling(stream, shape, needle), true
 		}
 		var count int
-		if stream.kind == compactStreamRankAffine {
-			count, ok = v.rankAffineShapeSpelling(stream, shape, needle), true
-		} else {
-			count, scratch, ok = stream.countSpellingEqual(needle, scratch)
-		}
-		if !ok {
-			return 0, scratch, false
-		}
-		matched += count
+		var supported bool
+		count, scratch, supported = stream.countSpellingEqual(needle, scratch)
+		return count, supported
+	})
+	if !ok {
+		return 0, scratch, false
 	}
 	return matched, scratch, true
 }
@@ -384,31 +355,12 @@ func (v *CompactPrimaryStripeView) CountResolvedIntegerEqual(
 	resolver *UnifiedHoleResolver,
 	needle int64,
 ) (matched int, ok bool) {
-	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
-		return 0, false
-	}
-	for shape := 0; shape < v.shapeCount; shape++ {
-		_, stream, absent, admitted := v.resolveShapeHoleStream(shape, resolver)
-		if !admitted {
-			return 0, false
-		}
-		if absent {
-			continue
-		}
-		var count int
-		var supported bool
+	return v.countResolvedShapes(resolver, func(shape int, stream compactStreamView) (int, bool) {
 		if stream.kind == compactStreamRankAffine {
-			count = v.rankAffineShapeEqual(stream, shape, needle)
-			supported = stream.rankAffineIsNumber()
-		} else {
-			count, supported = stream.countIntegerEqual(needle)
+			return v.rankAffineShapeEqual(stream, shape, needle), stream.rankAffineIsNumber()
 		}
-		if !supported {
-			return 0, false
-		}
-		matched += count
-	}
-	return matched, true
+		return stream.countIntegerEqual(needle)
+	})
 }
 
 // CountResolvedIntegerOrdered evaluates one exact signed-integer ordering
@@ -431,32 +383,18 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerOrdered(
 	op UnifiedIntegerOrder,
 	allowPrefix bool,
 ) (matched int, ok bool) {
-	if v == nil || v.hasUnion || resolver == nil || !validUnifiedIntegerOrder(op) ||
-		len(v.overflow) != 0 {
+	if !validUnifiedIntegerOrder(op) {
 		return 0, false
 	}
-	for shape := 0; shape < v.shapeCount; shape++ {
-		_, stream, absent, admitted := v.resolveShapeHoleStream(shape, resolver)
-		if !admitted {
-			return 0, false
-		}
-		if absent {
-			continue
-		}
-		var count int
-		var supported bool
+	return v.countResolvedShapes(resolver, func(shape int, stream compactStreamView) (int, bool) {
 		if stream.kind == compactStreamRankAffine {
-			count, supported = v.rankAffineShapeOrdered(stream, shape, needle, op)
-		} else if stream.kind == compactStreamFOR ||
-			(stream.kind == compactStreamPrefixInt && allowPrefix) {
-			count, supported = stream.countIntegerOrdered(needle, op)
+			return v.rankAffineShapeOrdered(stream, shape, needle, op)
 		}
-		if !supported {
-			return 0, false
+		if stream.kind == compactStreamFOR || (stream.kind == compactStreamPrefixInt && allowPrefix) {
+			return stream.countIntegerOrdered(needle, op)
 		}
-		matched += count
-	}
-	return matched, true
+		return 0, false
+	})
 }
 
 // CountResolvedIntegerInterval evaluates one normalized signed interval over
@@ -475,31 +413,15 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerInterval(
 	interval UnifiedIntegerInterval,
 	allowPrefix bool,
 ) (matched int, ok bool) {
-	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
-		return 0, false
-	}
-	for shape := 0; shape < v.shapeCount; shape++ {
-		_, stream, absent, admitted := v.resolveShapeHoleStream(shape, resolver)
-		if !admitted {
-			return 0, false
-		}
-		if absent {
-			continue
-		}
-		var count int
-		var supported bool
+	return v.countResolvedShapes(resolver, func(shape int, stream compactStreamView) (int, bool) {
 		if stream.kind == compactStreamRankAffine {
-			count, supported = v.rankAffineShapeInterval(stream, shape, interval)
-		} else if stream.kind == compactStreamFOR ||
-			(stream.kind == compactStreamPrefixInt && allowPrefix) {
-			count, supported = stream.countIntegerInterval(interval)
+			return v.rankAffineShapeInterval(stream, shape, interval)
 		}
-		if !supported {
-			return 0, false
+		if stream.kind == compactStreamFOR || (stream.kind == compactStreamPrefixInt && allowPrefix) {
+			return stream.countIntegerInterval(interval)
 		}
-		matched += count
-	}
-	return matched, true
+		return 0, false
+	})
 }
 
 // CountResolvedIntegerExtrema reduces one resolved path over eligible compact

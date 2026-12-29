@@ -20,91 +20,64 @@ func (r *RawStreamView) DecodeStructuralColumnInto(dst *StructuralColumn) error 
 	return nil
 }
 
+func (r *RawStreamView) evalIntRange(dst []uint32, lo, hi int64, collect bool) ([]uint32, int, error) {
+	if r == nil || !r.IsIntStream() {
+		return dst[:0], 0, ErrRawStreamInvalid
+	}
+	dst = dst[:0]
+	if r.rows == 0 || lo > hi {
+		return dst, 0, nil
+	}
+	switch r.kind {
+	case RawStreamFOR:
+		if collect {
+			return r.filterFORRangeInto(dst, lo, hi), 0, nil
+		}
+		return dst, r.countFORRange(lo, hi), nil
+	case RawStreamPrefixInt:
+		switch {
+		case r.view.data[0]&2 != 0:
+			if len(r.view.data) != 18 {
+				return dst, 0, ErrRawStreamInvalid
+			}
+			base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
+			step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
+			return evalAffineRange(dst, base, step, r.rows, lo, hi, collect)
+		case r.view.data[0]&4 != 0:
+			return evalPackedDeltaRange(dst, r.view.data, r.rows, 2, lo, hi, collect)
+		default:
+			return evalVarintDeltaRange(dst, r.view.data, r.rows, 2, lo, hi, collect)
+		}
+	case RawStreamRankAffine:
+		if len(r.view.data) != 18 {
+			return dst, 0, ErrRawStreamInvalid
+		}
+		base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
+		step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
+		return evalAffineRange(dst, base, step, r.rows, lo, hi, collect)
+	case RawStreamDelta:
+		return evalVarintDeltaRange(dst, r.view.data, r.rows, 0, lo, hi, collect)
+	case RawStreamDeltaPack:
+		return evalPackedDeltaRange(dst, r.view.data, r.rows, 0, lo, hi, collect)
+	default:
+		return dst, 0, ErrRawStreamInvalid
+	}
+}
+
 // CountIntRange counts rows with int64 value in [lo, hi] directly over the
 // compressed stream (FOR, Delta, DeltaPack, PrefixInt, RankAffine) with zero
 // decompression buffers and zero heap allocations. Skips entire FOR or affine
 // columns in O(1) when header bounds prove zero or full overlap.
 func (r *RawStreamView) CountIntRange(lo, hi int64) (int, error) {
-	if r == nil || !r.IsIntStream() {
-		return 0, ErrRawStreamInvalid
-	}
-	if r.rows == 0 || lo > hi {
-		return 0, nil
-	}
-	switch r.kind {
-	case RawStreamFOR:
-		return r.countFORRange(lo, hi), nil
-	case RawStreamPrefixInt:
-		switch {
-		case r.view.data[0]&2 != 0:
-			if len(r.view.data) != 18 {
-				return 0, ErrRawStreamInvalid
-			}
-			base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
-			step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
-			return countAffineRange(base, step, r.rows, lo, hi), nil
-		case r.view.data[0]&4 != 0:
-			return countPackedDeltaRange(r.view.data, r.rows, 2, lo, hi)
-		default:
-			return countVarintDeltaRange(r.view.data, r.rows, 2, lo, hi)
-		}
-	case RawStreamRankAffine:
-		if len(r.view.data) != 18 {
-			return 0, ErrRawStreamInvalid
-		}
-		base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
-		step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
-		return countAffineRange(base, step, r.rows, lo, hi), nil
-	case RawStreamDelta:
-		return countVarintDeltaRange(r.view.data, r.rows, 0, lo, hi)
-	case RawStreamDeltaPack:
-		return countPackedDeltaRange(r.view.data, r.rows, 0, lo, hi)
-	default:
-		return 0, ErrRawStreamInvalid
-	}
+	_, n, err := r.evalIntRange(nil, lo, hi, false)
+	return n, err
 }
 
 // FilterIntRangeInto appends ascending row indices whose int64 value lies in
 // [lo, hi] directly into dst[:0], reusing dst capacity (zero allocs warm).
 func (r *RawStreamView) FilterIntRangeInto(dst []uint32, lo, hi int64) ([]uint32, error) {
-	if r == nil || !r.IsIntStream() {
-		return dst[:0], ErrRawStreamInvalid
-	}
-	dst = dst[:0]
-	if r.rows == 0 || lo > hi {
-		return dst, nil
-	}
-	switch r.kind {
-	case RawStreamFOR:
-		return r.filterFORRangeInto(dst, lo, hi), nil
-	case RawStreamPrefixInt:
-		switch {
-		case r.view.data[0]&2 != 0:
-			if len(r.view.data) != 18 {
-				return dst, ErrRawStreamInvalid
-			}
-			base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
-			step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
-			return filterAffineRangeInto(dst, base, step, r.rows, lo, hi), nil
-		case r.view.data[0]&4 != 0:
-			return filterPackedDeltaRangeInto(dst, r.view.data, r.rows, 2, lo, hi)
-		default:
-			return filterVarintDeltaRangeInto(dst, r.view.data, r.rows, 2, lo, hi)
-		}
-	case RawStreamRankAffine:
-		if len(r.view.data) != 18 {
-			return dst, ErrRawStreamInvalid
-		}
-		base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
-		step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
-		return filterAffineRangeInto(dst, base, step, r.rows, lo, hi), nil
-	case RawStreamDelta:
-		return filterVarintDeltaRangeInto(dst, r.view.data, r.rows, 0, lo, hi)
-	case RawStreamDeltaPack:
-		return filterPackedDeltaRangeInto(dst, r.view.data, r.rows, 0, lo, hi)
-	default:
-		return dst, ErrRawStreamInvalid
-	}
+	out, _, err := r.evalIntRange(dst, lo, hi, true)
+	return out, err
 }
 
 func (r *RawStreamView) forDeltaBounds(lo, hi int64) (loU, hiU uint64, all, none bool) {
@@ -332,32 +305,16 @@ func affineRangeBounds(base, step int64, rows int, lo, hi int64) (iLo, iHi int, 
 	return iLo, iHi, iLo <= iHi, false
 }
 
-func countAffineRange(base, step int64, rows int, lo, hi int64) int {
+func evalAffineRange(dst []uint32, base, step int64, rows int, lo, hi int64, collect bool) ([]uint32, int, error) {
 	iLo, iHi, nonEmpty, ov := affineRangeBounds(base, step, rows, lo, hi)
 	if !ov {
 		if !nonEmpty {
-			return 0
-		}
-		return iHi - iLo + 1
-	}
-	span := uint64(hi) - uint64(lo)
-	matched := 0
-	for i := range rows {
-		v := base + step*int64(i)
-		if uint64(v)-uint64(lo) <= span {
-			matched++
-		}
-	}
-	return matched
-}
-
-func filterAffineRangeInto(dst []uint32, base, step int64, rows int, lo, hi int64) []uint32 {
-	iLo, iHi, nonEmpty, ov := affineRangeBounds(base, step, rows, lo, hi)
-	if !ov {
-		if !nonEmpty {
-			return dst
+			return dst, 0, nil
 		}
 		n := iHi - iLo + 1
+		if !collect {
+			return dst, n, nil
+		}
 		if cap(dst) < n {
 			dst = make([]uint32, n)
 		} else {
@@ -366,72 +323,54 @@ func filterAffineRangeInto(dst []uint32, base, step int64, rows int, lo, hi int6
 		for k := range n {
 			dst[k] = uint32(iLo + k)
 		}
-		return dst
+		return dst, n, nil
 	}
 	span := uint64(hi) - uint64(lo)
+	matched := 0
 	for i := range rows {
-		v := base + step*int64(i)
-		if uint64(v)-uint64(lo) <= span {
-			dst = append(dst, uint32(i))
+		if uint64(base+step*int64(i))-uint64(lo) <= span {
+			if collect {
+				dst = append(dst, uint32(i))
+			} else {
+				matched++
+			}
 		}
 	}
-	return dst
+	return dst, matched, nil
 }
 
-func countVarintDeltaRange(data []byte, count, prefix int, lo, hi int64) (int, error) {
+func evalVarintDeltaRange(dst []uint32, data []byte, count, prefix int, lo, hi int64, collect bool) ([]uint32, int, error) {
 	span := uint64(hi) - uint64(lo)
 	loU := uint64(lo)
 	matched := 0
 	for start := 0; start < count; start += compactStreamRestart {
 		value, cursor, ok := columnRestart(data, count, start/compactStreamRestart, prefix)
 		if !ok {
-			return 0, ErrRawStreamInvalid
+			return dst[:0], 0, ErrRawStreamInvalid
 		}
 		stop := min(compactStreamRestart, count-start)
 		for i := range stop {
 			if i != 0 {
 				u, n, ok := readCompactUvarint(data[cursor:])
 				if !ok {
-					return 0, ErrRawStreamInvalid
+					return dst[:0], 0, ErrRawStreamInvalid
 				}
 				cursor += n
 				value += int64(u>>1) ^ -int64(u&1)
 			}
 			if uint64(value)-loU <= span {
-				matched++
-			}
-		}
-	}
-	return matched, nil
-}
-
-func filterVarintDeltaRangeInto(dst []uint32, data []byte, count, prefix int, lo, hi int64) ([]uint32, error) {
-	span := uint64(hi) - uint64(lo)
-	loU := uint64(lo)
-	for start := 0; start < count; start += compactStreamRestart {
-		value, cursor, ok := columnRestart(data, count, start/compactStreamRestart, prefix)
-		if !ok {
-			return dst[:0], ErrRawStreamInvalid
-		}
-		stop := min(compactStreamRestart, count-start)
-		for i := range stop {
-			if i != 0 {
-				u, n, ok := readCompactUvarint(data[cursor:])
-				if !ok {
-					return dst[:0], ErrRawStreamInvalid
+				if collect {
+					dst = append(dst, uint32(start+i))
+				} else {
+					matched++
 				}
-				cursor += n
-				value += int64(u>>1) ^ -int64(u&1)
-			}
-			if uint64(value)-loU <= span {
-				dst = append(dst, uint32(start+i))
 			}
 		}
 	}
-	return dst, nil
+	return dst, matched, nil
 }
 
-func countPackedDeltaRange(data []byte, count, prefix int, lo, hi int64) (int, error) {
+func evalPackedDeltaRange(dst []uint32, data []byte, count, prefix int, lo, hi int64, collect bool) ([]uint32, int, error) {
 	span := uint64(hi) - uint64(lo)
 	loU := uint64(lo)
 	var steps [compactStreamRestart]int64
@@ -439,14 +378,14 @@ func countPackedDeltaRange(data []byte, count, prefix int, lo, hi int64) (int, e
 	for start := 0; start < count; start += compactStreamRestart {
 		value, cursor, ok := columnRestart(data, count, start/compactStreamRestart, prefix)
 		if !ok || cursor >= len(data) {
-			return 0, ErrRawStreamInvalid
+			return dst[:0], 0, ErrRawStreamInvalid
 		}
 		width := int(data[cursor])
 		cursor++
 		stop := min(compactStreamRestart, count-start)
 		n := columnbatch.PackedByteLen(stop-1, width)
 		if width > 64 || n > len(data)-cursor {
-			return 0, ErrRawStreamInvalid
+			return dst[:0], 0, ErrRawStreamInvalid
 		}
 		steps[0] = 0
 		columnbatch.UnpackFORInt64(steps[1:stop], data[cursor:cursor+n], 0, width)
@@ -454,40 +393,15 @@ func countPackedDeltaRange(data []byte, count, prefix int, lo, hi int64) (int, e
 			step := steps[i]
 			value += int64(uint64(step)>>1) ^ -(step & 1)
 			if uint64(value)-loU <= span {
-				matched++
+				if collect {
+					dst = append(dst, uint32(start+i))
+				} else {
+					matched++
+				}
 			}
 		}
 	}
-	return matched, nil
-}
-
-func filterPackedDeltaRangeInto(dst []uint32, data []byte, count, prefix int, lo, hi int64) ([]uint32, error) {
-	span := uint64(hi) - uint64(lo)
-	loU := uint64(lo)
-	var steps [compactStreamRestart]int64
-	for start := 0; start < count; start += compactStreamRestart {
-		value, cursor, ok := columnRestart(data, count, start/compactStreamRestart, prefix)
-		if !ok || cursor >= len(data) {
-			return dst[:0], ErrRawStreamInvalid
-		}
-		width := int(data[cursor])
-		cursor++
-		stop := min(compactStreamRestart, count-start)
-		n := columnbatch.PackedByteLen(stop-1, width)
-		if width > 64 || n > len(data)-cursor {
-			return dst[:0], ErrRawStreamInvalid
-		}
-		steps[0] = 0
-		columnbatch.UnpackFORInt64(steps[1:stop], data[cursor:cursor+n], 0, width)
-		for i := range stop {
-			step := steps[i]
-			value += int64(uint64(step)>>1) ^ -(step & 1)
-			if uint64(value)-loU <= span {
-				dst = append(dst, uint32(start+i))
-			}
-		}
-	}
-	return dst, nil
+	return dst, matched, nil
 }
 
 // CountTimestampRange counts rows in the specified nanosecond interval directly
@@ -646,40 +560,16 @@ func (r *RawStreamView) FilterDictEqInto(dst []uint32, needle []byte) ([]uint32,
 	w := int(r.view.width)
 	want := uint64(target)
 	data := r.view.data
-	switch w {
-	case 1:
-		wantBit := byte(want)
-		for i := range r.rows {
-			if (data[i>>3]>>uint(i&7))&1 == wantBit {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
-	case 2:
-		want2 := byte(want)
-		for i := range r.rows {
-			if (data[i>>2]>>uint((i&3)*2))&3 == want2 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
-	case 4:
-		want4 := byte(want)
-		for i := range r.rows {
-			if (data[i>>1]>>uint((i&1)*4))&0xf == want4 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
-	case 8:
+	if w == 8 {
 		want8 := byte(want)
-		for i := range r.rows {
-			if data[i] == want8 {
+		for i, b := range data[:r.rows] {
+			if b == want8 {
 				dst = append(dst, uint32(i))
 			}
 		}
 		return dst, nil
-	case 16:
+	}
+	if w == 16 {
 		want16 := uint16(want)
 		for i := range r.rows {
 			if binary.LittleEndian.Uint16(data[i*2:]) == want16 {
@@ -736,26 +626,8 @@ func (r *RawStreamView) FilterDictInInto(dst []uint32, needles [][]byte, scratch
 	}
 	w := int(r.view.width)
 	data := r.view.data
-	switch w {
-	case 2:
-		for i := range r.rows {
-			code := (data[i>>2] >> uint((i&3)*2)) & 3
-			if scratch[0]&(uint64(1)<<code) != 0 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, scratch, nil
-	case 4:
-		for i := range r.rows {
-			code := (data[i>>1] >> uint((i&1)*4)) & 0xf
-			if scratch[0]&(uint64(1)<<code) != 0 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, scratch, nil
-	case 8:
-		for i := range r.rows {
-			code := data[i]
+	if w == 8 {
+		for i, code := range data[:r.rows] {
 			if scratch[code>>6]&(uint64(1)<<uint(code&63)) != 0 {
 				dst = append(dst, uint32(i))
 			}
@@ -771,14 +643,13 @@ func (r *RawStreamView) FilterDictInInto(dst []uint32, needles [][]byte, scratch
 	return dst, scratch, nil
 }
 
-// CountIPEq counts rows whose binary IP address equals addr[:size] (size 4 for
-// IPv4, 16 for IPv6) with zero ASCII formatting.
-func (r *RawStreamView) CountIPEq(addr [16]byte, size uint8) (int, error) {
+func (r *RawStreamView) evalIPEq(dst []uint32, addr [16]byte, size uint8, collect bool) ([]uint32, int, error) {
 	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralIP || (size != 4 && size != 16) {
-		return 0, ErrRawStreamInvalid
+		return dst[:0], 0, ErrRawStreamInvalid
 	}
+	dst = dst[:0]
 	if r.rows == 0 || r.st.ipSize != size {
-		return 0, nil
+		return dst, 0, nil
 	}
 	data := r.st.ipData
 	matched := 0
@@ -786,54 +657,49 @@ func (r *RawStreamView) CountIPEq(addr [16]byte, size uint8) (int, error) {
 		want := binary.LittleEndian.Uint32(addr[:4])
 		for i := range r.rows {
 			if binary.LittleEndian.Uint32(data[i*4:]) == want {
-				matched++
+				if collect {
+					dst = append(dst, uint32(i))
+				} else {
+					matched++
+				}
 			}
 		}
-		return matched, nil
+		return dst, matched, nil
 	}
-	wantLo := binary.LittleEndian.Uint64(addr[0:8])
-	wantHi := binary.LittleEndian.Uint64(addr[8:16])
-	for i := range r.rows {
+	return evalEq16(dst, data, r.rows, addr, collect)
+}
+
+func evalEq16(dst []uint32, data []byte, rows int, want [16]byte, collect bool) ([]uint32, int, error) {
+	wantLo := binary.LittleEndian.Uint64(want[0:8])
+	wantHi := binary.LittleEndian.Uint64(want[8:16])
+	matched := 0
+	for i := range rows {
 		off := i * 16
 		if binary.LittleEndian.Uint64(data[off:]) == wantLo &&
 			binary.LittleEndian.Uint64(data[off+8:]) == wantHi {
-			matched++
+			if collect {
+				dst = append(dst, uint32(i))
+			} else {
+				matched++
+			}
 		}
 	}
-	return matched, nil
+	return dst, matched, nil
+}
+
+// CountIPEq counts rows whose binary IP address equals addr[:size] (size 4 for
+// IPv4, 16 for IPv6) with zero ASCII formatting.
+func (r *RawStreamView) CountIPEq(addr [16]byte, size uint8) (int, error) {
+	_, n, err := r.evalIPEq(nil, addr, size, false)
+	return n, err
 }
 
 // FilterIPEqInto appends ascending row indices whose binary IP address equals
 // addr[:size] (size 4 for IPv4, 16 for IPv6) directly into dst[:0], with zero
 // ASCII formatting.
 func (r *RawStreamView) FilterIPEqInto(dst []uint32, addr [16]byte, size uint8) ([]uint32, error) {
-	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralIP || (size != 4 && size != 16) {
-		return dst[:0], ErrRawStreamInvalid
-	}
-	dst = dst[:0]
-	if r.rows == 0 || r.st.ipSize != size {
-		return dst, nil
-	}
-	data := r.st.ipData
-	if size == 4 {
-		want := binary.LittleEndian.Uint32(addr[:4])
-		for i := range r.rows {
-			if binary.LittleEndian.Uint32(data[i*4:]) == want {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
-	}
-	wantLo := binary.LittleEndian.Uint64(addr[0:8])
-	wantHi := binary.LittleEndian.Uint64(addr[8:16])
-	for i := range r.rows {
-		off := i * 16
-		if binary.LittleEndian.Uint64(data[off:]) == wantLo &&
-			binary.LittleEndian.Uint64(data[off+8:]) == wantHi {
-			dst = append(dst, uint32(i))
-		}
-	}
-	return dst, nil
+	out, _, err := r.evalIPEq(dst, addr, size, true)
+	return out, err
 }
 
 // CountUUIDEq counts rows whose raw 16-byte UUID value equals uuid
@@ -842,21 +708,8 @@ func (r *RawStreamView) CountUUIDEq(uuid [16]byte) (int, error) {
 	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralUUID {
 		return 0, ErrRawStreamInvalid
 	}
-	if r.rows == 0 {
-		return 0, nil
-	}
-	data := r.st.uuidData
-	wantLo := binary.LittleEndian.Uint64(uuid[0:8])
-	wantHi := binary.LittleEndian.Uint64(uuid[8:16])
-	matched := 0
-	for i := range r.rows {
-		off := i * 16
-		if binary.LittleEndian.Uint64(data[off:]) == wantLo &&
-			binary.LittleEndian.Uint64(data[off+8:]) == wantHi {
-			matched++
-		}
-	}
-	return matched, nil
+	_, n, err := evalEq16(nil, r.st.uuidData, r.rows, uuid, false)
+	return n, err
 }
 
 // FilterUUIDEqInto appends ascending row indices whose raw 16-byte UUID value
@@ -866,21 +719,8 @@ func (r *RawStreamView) FilterUUIDEqInto(dst []uint32, uuid [16]byte) ([]uint32,
 	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralUUID {
 		return dst[:0], ErrRawStreamInvalid
 	}
-	dst = dst[:0]
-	if r.rows == 0 {
-		return dst, nil
-	}
-	data := r.st.uuidData
-	wantLo := binary.LittleEndian.Uint64(uuid[0:8])
-	wantHi := binary.LittleEndian.Uint64(uuid[8:16])
-	for i := range r.rows {
-		off := i * 16
-		if binary.LittleEndian.Uint64(data[off:]) == wantLo &&
-			binary.LittleEndian.Uint64(data[off+8:]) == wantHi {
-			dst = append(dst, uint32(i))
-		}
-	}
-	return dst, nil
+	out, _, err := evalEq16(dst[:0], r.st.uuidData, r.rows, uuid, true)
+	return out, err
 }
 
 // CountALPDecimalRange counts rows whose exact JSON decimal (StructuralALP)
@@ -901,139 +741,4 @@ func (r *RawStreamView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecima
 		return dst[:0], ErrRawStreamInvalid
 	}
 	return r.st.alp.FilterALPDecimalRangeInto(dst, lo, hi, loIncl, hiIncl)
-}
-
-func (v *ALPView) countDecimalRange(lo, hi ALPDecimal, loIncl, hiIncl bool) (int, error) {
-	if v == nil || v.mode < ALPModeDecimalRaw {
-		return 0, ErrALPWrongMode
-	}
-	if v.rows == 0 || lo.Scale > alpMaxScale || hi.Scale > alpMaxScale {
-		return 0, nil
-	}
-	if v.mode == ALPModeDecimalRaw {
-		matched := 0
-		off := 0
-		for range v.rows {
-			l := int(binary.LittleEndian.Uint16(v.raw[off : off+2]))
-			if decimalSpellingInRange(v.raw[off+2:off+2+l], lo, hi, loIncl, hiIncl) {
-				matched++
-			}
-			off += 2 + l
-		}
-		return matched, nil
-	}
-	mLo, okLo := alignDecimalBoundLo(lo, v.scale, loIncl, v.minVal, v.maxVal)
-	mHi, okHi := alignDecimalBoundHi(hi, v.scale, hiIncl, v.minVal, v.maxVal)
-	if !okLo || !okHi || mLo > mHi {
-		matched := 0
-		excOff := 0
-		for i := range v.excCount {
-			l := int(binary.LittleEndian.Uint16(v.excLens[i*2:]))
-			if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-				matched++
-			}
-			excOff += l
-		}
-		return matched, nil
-	}
-	if mLo == v.minVal && mHi == v.maxVal {
-		if v.excCount == 0 {
-			return v.rows, nil
-		}
-		matched := v.rows - v.excCount
-		excOff := 0
-		for i := range v.excCount {
-			l := int(binary.LittleEndian.Uint16(v.excLens[i*2:]))
-			if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-				matched++
-			}
-			excOff += l
-		}
-		return matched, nil
-	}
-	span := uint64(mHi) - uint64(mLo)
-	loU := uint64(mLo)
-	matched := 0
-	excAt := 0
-	excOff := 0
-	nextExc := uint32(math.MaxUint32)
-	if v.excCount > 0 {
-		nextExc = v.excPosAt(0)
-	}
-	var buf [64]int64
-	if v.mode == ALPModeDecimalFOR {
-		w := int(v.width)
-		for start := 0; start < v.rows; start += len(buf) {
-			n := min(len(buf), v.rows-start)
-			at := (start / 8) * w
-			bn := columnbatch.PackedByteLen(n, w)
-			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.base, w)
-			for i := range n {
-				row := uint32(start + i)
-				if row == nextExc {
-					l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
-					if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-						matched++
-					}
-					excOff += l
-					excAt++
-					if excAt < v.excCount {
-						nextExc = v.excPosAt(excAt)
-					} else {
-						nextExc = math.MaxUint32
-					}
-					continue
-				}
-				if uint64(buf[i])-loU <= span {
-					matched++
-				}
-			}
-		}
-		return matched, nil
-	}
-	w := int(v.width)
-	val := v.base
-	if uint32(0) == nextExc {
-		l := int(binary.LittleEndian.Uint16(v.excLens[0:2]))
-		if decimalSpellingInRange(v.excData[:l], lo, hi, loIncl, hiIncl) {
-			matched++
-		}
-		excOff += l
-		excAt++
-		if excAt < v.excCount {
-			nextExc = v.excPosAt(excAt)
-		} else {
-			nextExc = math.MaxUint32
-		}
-	} else if uint64(val)-loU <= span {
-		matched++
-	}
-	for start := 0; start < v.rows-1; start += len(buf) {
-		n := min(len(buf), v.rows-1-start)
-		at := (start / 8) * w
-		bn := columnbatch.PackedByteLen(n, w)
-		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.dBase, w)
-		for i := range n {
-			val += buf[i]
-			row := uint32(start + i + 1)
-			if row == nextExc {
-				l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
-				if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-					matched++
-				}
-				excOff += l
-				excAt++
-				if excAt < v.excCount {
-					nextExc = v.excPosAt(excAt)
-				} else {
-					nextExc = math.MaxUint32
-				}
-				continue
-			}
-			if uint64(val)-loU <= span {
-				matched++
-			}
-		}
-	}
-	return matched, nil
 }

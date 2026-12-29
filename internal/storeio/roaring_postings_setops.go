@@ -5,6 +5,14 @@ import (
 	"math/bits"
 )
 
+func efToBytesNorm(efBuf []uint16, rawBuf []byte, kind RoaringKind, card uint32, elem uint16, data []byte) (RoaringKind, int, []byte) {
+	if kind != RoaringEliasFano {
+		return kind, int(elem), data
+	}
+	vals := efDecodeInto(efBuf, data, int(card))
+	return RoaringArray, len(vals), efToBytes(rawBuf, vals)
+}
+
 // CountAnd returns the exact cardinality of (a ∩ b) with zero output buffer
 // and zero heap allocations (ideal for SELECT COUNT(*) WHERE a=X AND b=Y).
 func CountAnd(a, b *RoaringView) uint64 {
@@ -35,19 +43,8 @@ func CountAnd(a, b *RoaringView) uint64 {
 			ib++
 			continue
 		}
-		iNA, iNB := int(nA), int(nB)
-		if kindA == RoaringEliasFano {
-			vals := efDecodeInto(efA[:], dataA, int(cardA))
-			dataA = efToBytes(rawA[:0], vals)
-			kindA = RoaringArray
-			iNA = len(vals)
-		}
-		if kindB == RoaringEliasFano {
-			vals := efDecodeInto(efB[:], dataB, int(cardB))
-			dataB = efToBytes(rawB[:0], vals)
-			kindB = RoaringArray
-			iNB = len(vals)
-		}
+		kindA, iNA, dataA := efToBytesNorm(efA[:], rawA[:0], kindA, cardA, nA, dataA)
+		kindB, iNB, dataB := efToBytesNorm(efB[:], rawB[:0], kindB, cardB, nB, dataB)
 		total += uint64(containerAndCount(kindA, iNA, dataA, kindB, iNB, dataB))
 		ia++
 		ib++
@@ -153,14 +150,18 @@ func runRunAndCount(a []byte, nA int, b []byte, nB int) int {
 	return cnt
 }
 
+func (sc *RoaringScratch) beginVRP1() {
+	sc.ensureBuilder()
+	sc.dirBuf = sc.dirBuf[:0]
+	sc.payloadBuf = sc.payloadBuf[:0]
+}
+
 // AndInto writes the CRC32C-checked VRP1 encoding of (a ∩ b) into dst.
 func AndInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, error) {
 	if sc == nil {
 		sc = &RoaringScratch{}
 	}
-	sc.ensureBuilder()
-	sc.dirBuf = sc.dirBuf[:0]
-	sc.payloadBuf = sc.payloadBuf[:0]
+	sc.beginVRP1()
 	if a == nil || b == nil || a.chunkCount == 0 || b.chunkCount == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
@@ -182,6 +183,7 @@ func AndInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, error) 
 		}
 		_, kA, cA, nA, dA := a.chunkMeta(ia)
 		_, kB, cB, nB, dB := b.chunkMeta(ib)
+		var card int
 		if kA == RoaringEliasFano && kB == RoaringEliasFano {
 			valsA := efDecodeInto(sc.arrBuf[:], dA, int(cA))
 			valsB := efDecodeInto(sc.arrBufB[:], dB, int(cB))
@@ -189,27 +191,13 @@ func AndInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, error) 
 			sc.arrOut = out
 			if len(out) > 0 {
 				sc.emitOptimalFromArray(ka, out)
-				chunks++
-				total += uint64(len(out))
+				card = len(out)
 			}
-			ia++
-			ib++
-			continue
+		} else {
+			kA, iNA, dA := efToBytesNorm(sc.arrBuf[:], rawA[:0], kA, cA, nA, dA)
+			kB, iNB, dB := efToBytesNorm(sc.arrBufB[:], rawB[:0], kB, cB, nB, dB)
+			card = sc.emitContainerAnd(ka, kA, iNA, dA, kB, iNB, dB)
 		}
-		iNA, iNB := int(nA), int(nB)
-		if kA == RoaringEliasFano {
-			vals := efDecodeInto(sc.arrBuf[:], dA, int(cA))
-			dA = efToBytes(rawA[:0], vals)
-			kA = RoaringArray
-			iNA = len(vals)
-		}
-		if kB == RoaringEliasFano {
-			vals := efDecodeInto(sc.arrBufB[:], dB, int(cB))
-			dB = efToBytes(rawB[:0], vals)
-			kB = RoaringArray
-			iNB = len(vals)
-		}
-		card := sc.emitContainerAnd(ka, kA, iNA, dA, kB, iNB, dB)
 		if card > 0 {
 			chunks++
 			total += uint64(card)
@@ -225,9 +213,7 @@ func OrInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, error) {
 	if sc == nil {
 		sc = &RoaringScratch{}
 	}
-	sc.ensureBuilder()
-	sc.dirBuf = sc.dirBuf[:0]
-	sc.payloadBuf = sc.payloadBuf[:0]
+	sc.beginVRP1()
 	var rawA, rawB [vrpMaxArr * 2]byte
 	var chunks uint32
 	var total uint64
@@ -258,19 +244,8 @@ func OrInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, error) {
 		}
 		ka, kA, cA, nA, dA := a.chunkMeta(ia)
 		_, kB, cB, nB, dB := b.chunkMeta(ib)
-		iNA, iNB := int(nA), int(nB)
-		if kA == RoaringEliasFano {
-			vals := efDecodeInto(sc.arrBuf[:], dA, int(cA))
-			dA = efToBytes(rawA[:0], vals)
-			kA = RoaringArray
-			iNA = len(vals)
-		}
-		if kB == RoaringEliasFano {
-			vals := efDecodeInto(sc.arrBufB[:], dB, int(cB))
-			dB = efToBytes(rawB[:0], vals)
-			kB = RoaringArray
-			iNB = len(vals)
-		}
+		kA, iNA, dA := efToBytesNorm(sc.arrBuf[:], rawA[:0], kA, cA, nA, dA)
+		kB, iNB, dB := efToBytesNorm(sc.arrBufB[:], rawB[:0], kB, cB, nB, dB)
 		card := sc.emitContainerOr(ka, kA, iNA, dA, kB, iNB, dB)
 		if card > 0 {
 			chunks++
@@ -287,9 +262,7 @@ func AndNotInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, erro
 	if sc == nil {
 		sc = &RoaringScratch{}
 	}
-	sc.ensureBuilder()
-	sc.dirBuf = sc.dirBuf[:0]
-	sc.payloadBuf = sc.payloadBuf[:0]
+	sc.beginVRP1()
 	if a == nil || a.chunkCount == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
@@ -314,19 +287,8 @@ func AndNotInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, erro
 			continue
 		}
 		_, kB, cB, nB, dB := b.chunkMeta(ib)
-		iNA, iNB := int(nA), int(nB)
-		if kA == RoaringEliasFano {
-			vals := efDecodeInto(sc.arrBuf[:], dA, int(cA))
-			dA = efToBytes(rawA[:0], vals)
-			kA = RoaringArray
-			iNA = len(vals)
-		}
-		if kB == RoaringEliasFano {
-			vals := efDecodeInto(sc.arrBufB[:], dB, int(cB))
-			dB = efToBytes(rawB[:0], vals)
-			kB = RoaringArray
-			iNB = len(vals)
-		}
+		kA, iNA, dA := efToBytesNorm(sc.arrBuf[:], rawA[:0], kA, cA, nA, dA)
+		kB, iNB, dB := efToBytesNorm(sc.arrBufB[:], rawB[:0], kB, cB, nB, dB)
 		card := sc.emitContainerAndNot(ka, kA, iNA, dA, kB, iNB, dB)
 		if card > 0 {
 			chunks++
@@ -583,60 +545,57 @@ func andNotFromBitmap(dst []byte, k RoaringKind, n int, d []byte) {
 	}
 }
 
-func setBitmapRange(dst []byte, s, e uint32) {
-	w0, w1 := int(s>>6), int(e>>6)
-	m0 := ^uint64(0) << (s & 63)
-	m1 := ^uint64(0) >> (63 - (e & 63))
-	if w0 == w1 {
-		v := binary.LittleEndian.Uint64(dst[w0*8:]) | (m0 & m1)
-		binary.LittleEndian.PutUint64(dst[w0*8:], v)
-		return
-	}
-	binary.LittleEndian.PutUint64(dst[w0*8:], binary.LittleEndian.Uint64(dst[w0*8:])|m0)
-	for wi := w0 + 1; wi < w1; wi++ {
-		binary.LittleEndian.PutUint64(dst[wi*8:], ^uint64(0))
-	}
-	binary.LittleEndian.PutUint64(dst[w1*8:], binary.LittleEndian.Uint64(dst[w1*8:])|m1)
+func bitmapRangeBounds(s, e uint32) (w0, w1 int, m0, m1 uint64) {
+	return int(s >> 6), int(e >> 6), ^uint64(0) << (s & 63), ^uint64(0) >> (63 - (e & 63))
 }
 
-func clearBitmapRange(dst []byte, s, e uint32) {
-	w0, w1 := int(s>>6), int(e>>6)
-	m0 := ^uint64(0) << (s & 63)
-	m1 := ^uint64(0) >> (63 - (e & 63))
+func updateBitmapRange(dst []byte, s, e uint32, set bool) {
+	w0, w1, m0, m1 := bitmapRangeBounds(s, e)
+	apply := func(wi int, mask uint64) {
+		v := binary.LittleEndian.Uint64(dst[wi*8:])
+		if set {
+			v |= mask
+		} else {
+			v &^= mask
+		}
+		binary.LittleEndian.PutUint64(dst[wi*8:], v)
+	}
 	if w0 == w1 {
-		v := binary.LittleEndian.Uint64(dst[w0*8:]) &^ (m0 & m1)
-		binary.LittleEndian.PutUint64(dst[w0*8:], v)
+		apply(w0, m0&m1)
 		return
 	}
-	binary.LittleEndian.PutUint64(dst[w0*8:], binary.LittleEndian.Uint64(dst[w0*8:])&^m0)
-	for wi := w0 + 1; wi < w1; wi++ {
-		binary.LittleEndian.PutUint64(dst[wi*8:], 0)
+	apply(w0, m0)
+	fill := uint64(0)
+	if set {
+		fill = ^uint64(0)
 	}
-	binary.LittleEndian.PutUint64(dst[w1*8:], binary.LittleEndian.Uint64(dst[w1*8:])&^m1)
+	for wi := w0 + 1; wi < w1; wi++ {
+		binary.LittleEndian.PutUint64(dst[wi*8:], fill)
+	}
+	apply(w1, m1)
 }
+
+func setBitmapRange(dst []byte, s, e uint32) { updateBitmapRange(dst, s, e, true) }
+
+func clearBitmapRange(dst []byte, s, e uint32) { updateBitmapRange(dst, s, e, false) }
 
 func copyBitmapRange(dst, src []byte, s, e uint32) int {
-	w0, w1 := int(s>>6), int(e>>6)
-	m0 := ^uint64(0) << (s & 63)
-	m1 := ^uint64(0) >> (63 - (e & 63))
-	if w0 == w1 {
-		v := binary.LittleEndian.Uint64(src[w0*8:]) & m0 & m1
-		binary.LittleEndian.PutUint64(dst[w0*8:], binary.LittleEndian.Uint64(dst[w0*8:])|v)
+	w0, w1, m0, m1 := bitmapRangeBounds(s, e)
+	orWord := func(wi int, mask uint64) int {
+		v := binary.LittleEndian.Uint64(src[wi*8:]) & mask
+		binary.LittleEndian.PutUint64(dst[wi*8:], binary.LittleEndian.Uint64(dst[wi*8:])|v)
 		return bits.OnesCount64(v)
 	}
-	cnt := 0
-	v := binary.LittleEndian.Uint64(src[w0*8:]) & m0
-	binary.LittleEndian.PutUint64(dst[w0*8:], binary.LittleEndian.Uint64(dst[w0*8:])|v)
-	cnt += bits.OnesCount64(v)
+	if w0 == w1 {
+		return orWord(w0, m0&m1)
+	}
+	cnt := orWord(w0, m0)
 	for wi := w0 + 1; wi < w1; wi++ {
 		w := binary.LittleEndian.Uint64(src[wi*8:])
 		binary.LittleEndian.PutUint64(dst[wi*8:], w)
 		cnt += bits.OnesCount64(w)
 	}
-	v = binary.LittleEndian.Uint64(src[w1*8:]) & m1
-	binary.LittleEndian.PutUint64(dst[w1*8:], binary.LittleEndian.Uint64(dst[w1*8:])|v)
-	cnt += bits.OnesCount64(v)
-	return cnt
+	return cnt + orWord(w1, m1)
 }
 
 func (sc *RoaringScratch) emitOptimalFromArray(key uint16, vals []uint16) {

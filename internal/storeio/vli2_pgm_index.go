@@ -289,14 +289,12 @@ func OpenVLI2ViewInto(raw []byte, dst *VLI2View) error {
 	return nil
 }
 
-// findSegInSlice returns the last segment index in [0, n) with seg.key <= key
-// using a bounded branchless binary search inside [lo, hi).
-func findSegInSlice(segBuf []byte, n, lo, hi int, key uint64) int {
+func clampSegRange(n, lo, hi int) (int, int, int, bool) {
 	if n <= 1 {
-		return 0
+		return 0, 0, 0, true
 	}
 	if lo >= n {
-		return n - 1
+		return 0, 0, n - 1, true
 	}
 	if lo < 0 {
 		lo = 0
@@ -306,9 +304,19 @@ func findSegInSlice(segBuf []byte, n, lo, hi int, key uint64) int {
 	}
 	if hi <= lo {
 		if lo > 0 {
-			return lo - 1
+			return 0, 0, lo - 1, true
 		}
-		return 0
+		return 0, 0, 0, true
+	}
+	return lo, hi, 0, false
+}
+
+// findSegInSlice returns the last segment index in [0, n) with seg.key <= key
+// using a bounded branchless binary search inside [lo, hi).
+func findSegInSlice(segBuf []byte, n, lo, hi int, key uint64) int {
+	lo, hi, early, done := clampSegRange(n, lo, hi)
+	if done {
+		return early
 	}
 	base := lo
 	size := hi - lo
@@ -329,23 +337,9 @@ func findSegInSlice(segBuf []byte, n, lo, hi int, key uint64) int {
 // within [lo, hi) by probing hint first and galloping outward before falling
 // back to branchless binary search. Worst-case cost stays O(log(hi-lo)).
 func findSegAround(segBuf []byte, n, lo, hi, hint int, key uint64) int {
-	if n <= 1 {
-		return 0
-	}
-	if lo >= n {
-		return n - 1
-	}
-	if lo < 0 {
-		lo = 0
-	}
-	if hi > n {
-		hi = n
-	}
-	if hi <= lo {
-		if lo > 0 {
-			return lo - 1
-		}
-		return 0
+	lo, hi, early, done := clampSegRange(n, lo, hi)
+	if done {
+		return early
 	}
 	if hint < lo {
 		hint = lo
@@ -463,11 +457,7 @@ func (v *VLI2View) PredictInt64(key int64) (lo, hi int) {
 	return v.PredictUint64(int64ToOrderedUint64(key))
 }
 
-// LowerBoundUint64 returns the exact first index i in [0, len(keys)] with
-// keys[i] >= key by binary-searching inside PredictUint64's bounded window.
-// Executes with 0 B/op, 0 allocs/op.
-func (v *VLI2View) LowerBoundUint64(keys []uint64, key uint64) int {
-	lo, hi := v.PredictUint64(key)
+func vli2LowerBoundWindow[T uint64 | int64](keys []T, lo, hi int, key T) int {
 	if hi > len(keys) {
 		hi = len(keys)
 	}
@@ -487,6 +477,14 @@ func (v *VLI2View) LowerBoundUint64(keys []uint64, key uint64) int {
 		base++
 	}
 	return lo + base
+}
+
+// LowerBoundUint64 returns the exact first index i in [0, len(keys)] with
+// keys[i] >= key by binary-searching inside PredictUint64's bounded window.
+// Executes with 0 B/op, 0 allocs/op.
+func (v *VLI2View) LowerBoundUint64(keys []uint64, key uint64) int {
+	lo, hi := v.PredictUint64(key)
+	return vli2LowerBoundWindow(keys, lo, hi, key)
 }
 
 // SearchUint64 searches for key in keys using the VLI2 index, returning the
@@ -503,25 +501,7 @@ func (v *VLI2View) SearchUint64(keys []uint64, key uint64) (int, bool) {
 // keys[i] >= key. Executes with 0 B/op, 0 allocs/op.
 func (v *VLI2View) LowerBoundInt64(keys []int64, key int64) int {
 	lo, hi := v.PredictInt64(key)
-	if hi > len(keys) {
-		hi = len(keys)
-	}
-	if lo >= hi {
-		return hi
-	}
-	sub := keys[lo:hi]
-	base := 0
-	for size := len(sub); size > 1; {
-		half := size >> 1
-		if sub[base+half] < key {
-			base += half
-		}
-		size -= half
-	}
-	if sub[base] < key {
-		base++
-	}
-	return lo + base
+	return vli2LowerBoundWindow(keys, lo, hi, key)
 }
 
 // SearchInt64 searches for key in keys using the VLI2 index, returning the

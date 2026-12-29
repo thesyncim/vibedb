@@ -32,6 +32,29 @@ func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPo
 	return v.FindKey(key)
 }
 
+func readFrontBlockHead(data []byte, block int) (head []byte, cursor int, ok bool) {
+	cursor = int(binary.LittleEndian.Uint32(data[block*4:]))
+	if cursor < 0 || cursor >= len(data) {
+		return nil, 0, false
+	}
+	var length int
+	if b := data[cursor]; b < 0x80 {
+		length = int(b)
+		cursor++
+	} else {
+		l, n, ok := readCompactUvarint(data[cursor:])
+		if !ok || l > uint64(len(data)-cursor-n) {
+			return nil, 0, false
+		}
+		length = int(l)
+		cursor += n
+	}
+	if length > len(data)-cursor {
+		return nil, 0, false
+	}
+	return data[cursor : cursor+length], cursor + length, true
+}
+
 // frontLowerBoundFast is a zero-allocation, inline-first lower bound search
 // for compactStreamFront keys that eliminates out-of-line uvarint, bytes.Compare,
 // and compactCommonPrefix calls on common short keys and 1-byte suffixes.
@@ -62,77 +85,13 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 	}
 	for loBlock < hiBlock {
 		midBlock := int(uint(loBlock+hiBlock) >> 1)
-		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
-		if cursor < 0 || cursor >= len(data) {
+		head, _, ok := readFrontBlockHead(data, midBlock)
+		if !ok {
 			return -1, false
 		}
-		var length int
-		if b := data[cursor]; b < 0x80 {
-			length = int(b)
-			cursor++
-		} else {
-			l, n, ok := readCompactUvarint(data[cursor:])
-			if !ok || l > uint64(len(data)-cursor-n) {
-				return -1, false
-			}
-			length = int(l)
-			cursor += n
-		}
-		if length > len(data)-cursor {
-			return -1, false
-		}
-		head := data[cursor : cursor+length]
-		cmpLen := length
-		if keyLen < cmpLen {
-			cmpLen = keyLen
-		}
-		cmp := 0
-		i := 0
-		for ; i+8 <= cmpLen; i += 8 {
-			hw := binary.BigEndian.Uint64(head[i:])
-			kw := binary.BigEndian.Uint64(key[i:])
-			if hw != kw {
-				if hw < kw {
-					cmp = -1
-				} else {
-					cmp = 1
-				}
-				goto headCmpDone
-			}
-		}
-		if i+4 <= cmpLen {
-			hw := binary.BigEndian.Uint32(head[i:])
-			kw := binary.BigEndian.Uint32(key[i:])
-			if hw != kw {
-				if hw < kw {
-					cmp = -1
-				} else {
-					cmp = 1
-				}
-				goto headCmpDone
-			}
-			i += 4
-		}
-		for ; i < cmpLen; i++ {
-			if head[i] != key[i] {
-				if head[i] < key[i] {
-					cmp = -1
-				} else {
-					cmp = 1
-				}
-				break
-			}
-		}
-	headCmpDone:
+		cmp := bytes.Compare(head, key)
 		if cmp == 0 {
-			if length == keyLen {
-				return midBlock * compactStreamRestart, true
-			}
-			if length < keyLen {
-				cmp = -1
-			} else {
-				cmp = 1
-			}
+			return midBlock * compactStreamRestart, true
 		}
 		if cmp < 0 {
 			loBlock = midBlock + 1
@@ -145,39 +104,17 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 	}
 	block := loBlock - 1
 	rowStart := block * compactStreamRestart
-	rowEnd := rowStart + compactStreamRestart
-	if rowEnd > rows {
-		rowEnd = rows
-	}
+	rowEnd := min(rowStart+compactStreamRestart, rows)
 	if rowStart+1 >= rowEnd {
 		return rowEnd, false
 	}
-	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
-	if cursor < 0 || cursor >= len(data) {
+	head, cursor, ok := readFrontBlockHead(data, block)
+	if !ok {
 		return -1, false
 	}
-	var length int
-	if b := data[cursor]; b < 0x80 {
-		length = int(b)
-		cursor++
-	} else {
-		l, n, ok := readCompactUvarint(data[cursor:])
-		if !ok || l > uint64(len(data)-cursor-n) {
-			return -1, false
-		}
-		length = int(l)
-		cursor += n
-	}
-	if length > len(data)-cursor {
-		return -1, false
-	}
-	head := data[cursor : cursor+length]
-	previousLen := length
+	previousLen := len(head)
 	matched := 0
-	minHead := length
-	if keyLen < minHead {
-		minHead = keyLen
-	}
+	minHead := min(len(head), keyLen)
 	for matched+8 <= minHead {
 		diff := binary.LittleEndian.Uint64(head[matched:]) ^ binary.LittleEndian.Uint64(key[matched:])
 		if diff != 0 {
@@ -198,7 +135,6 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 		matched++
 	}
 headMatchedDone:
-	cursor += length
 	limit := len(data) - 16
 	// Invariant: whenever we have not returned on k[row-1], k[row-1] < key
 	// strictly, so matched < keyLen and key[matched] is always in bounds.
@@ -244,69 +180,21 @@ headMatchedDone:
 			}
 		}
 		var prefix, suffix, tailStart int
+		var tc byte
+		havePair := false
 		if cursor <= limit {
 			pair := binary.LittleEndian.Uint16(data[cursor:])
-			packed := byte(pair)
-			if packed != 0xff {
-				prefix = int(packed >> 4)
-				suffix = int(packed & 15)
+			if packed := byte(pair); packed != 0xff {
+				prefix, suffix = int(packed>>4), int(packed&15)
 				if prefix > previousLen {
 					return -1, false
 				}
-				previousLen = prefix + suffix
 				tailStart = cursor + 1
-				cursor = tailStart + suffix
-				if prefix > matched {
-					continue
-				}
-				if prefix == matched {
-					if suffix == 0 {
-						continue
-					}
-					tc := byte(pair >> 8)
-					if tc < keyAtMatched {
-						continue
-					}
-					if tc > keyAtMatched {
-						return row, false
-					}
-					if suffix == 1 {
-						matched = prefix + 1
-						if matched == keyLen {
-							return row, true
-						}
-						keyAtMatched = key[matched]
-						continue
-					}
-					goto tailMatchFrom1
-				}
-				if suffix == 0 {
-					matched = prefix
-					keyAtMatched = key[matched]
-					continue
-				}
-				tc := byte(pair >> 8)
-				kc := key[prefix]
-				if tc > kc {
-					return row, false
-				}
-				if tc < kc {
-					matched = prefix
-					keyAtMatched = kc
-					continue
-				}
-				if suffix == 1 {
-					matched = prefix + 1
-					if matched == keyLen {
-						return row, true
-					}
-					keyAtMatched = key[matched]
-					continue
-				}
-				goto tailMatchFrom1
+				tc = byte(pair >> 8)
+				havePair = true
 			}
 		}
-		{
+		if !havePair {
 			rem := len(data) - cursor
 			if rem <= 0 {
 				return -1, false
@@ -315,8 +203,7 @@ headMatchedDone:
 			cursor++
 			rem--
 			if packed != 0xff {
-				prefix = int(packed >> 4)
-				suffix = int(packed & 15)
+				prefix, suffix = int(packed>>4), int(packed&15)
 			} else {
 				p, pn, ok := readCompactUvarint(data[cursor:])
 				if !ok {
@@ -325,48 +212,52 @@ headMatchedDone:
 				cursor += pn
 				rem -= pn
 				s, sn, ok := readCompactUvarint(data[cursor:])
-				if !ok {
+				if !ok || p > uint64(^uint(0)>>1) || s > uint64(^uint(0)>>1) {
 					return -1, false
 				}
 				cursor += sn
 				rem -= sn
-				if p > uint64(^uint(0)>>1) || s > uint64(^uint(0)>>1) {
-					return -1, false
-				}
 				prefix, suffix = int(p), int(s)
 			}
 			if prefix > previousLen || suffix > rem {
 				return -1, false
 			}
+			tailStart = cursor
+			if suffix > 0 {
+				tc = data[tailStart]
+			}
 		}
 		previousLen = prefix + suffix
-		tailStart = cursor
-		cursor += suffix
+		cursor = tailStart + suffix
 		if prefix > matched {
 			continue
 		}
 		if suffix == 0 {
-			if prefix == keyLen {
+			if !havePair && prefix == keyLen {
 				return row, true
 			}
-			matched = prefix
-			keyAtMatched = key[matched]
+			if prefix < matched {
+				matched = prefix
+				keyAtMatched = key[matched]
+			}
 			continue
 		}
-		if prefix == keyLen {
+		if !havePair && prefix == keyLen {
 			return row, false
 		}
-		{
-			tc := data[tailStart]
-			kc := key[prefix]
-			if tc > kc {
-				return row, false
-			}
-			if tc < kc {
+		kc := keyAtMatched
+		if prefix < matched {
+			kc = key[prefix]
+		}
+		if tc > kc {
+			return row, false
+		}
+		if tc < kc {
+			if prefix < matched {
 				matched = prefix
 				keyAtMatched = kc
-				continue
 			}
+			continue
 		}
 		if suffix == 1 {
 			matched = prefix + 1
@@ -376,7 +267,6 @@ headMatchedDone:
 			keyAtMatched = key[matched]
 			continue
 		}
-	tailMatchFrom1:
 		restLen := keyLen - prefix
 		cmpLen := suffix
 		if restLen < cmpLen {
@@ -600,6 +490,12 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 			}
 		}
 	}
+	cmpAt := func(bitPos, candLen int) (int, bool) {
+		if useWord && candLen == targetLen {
+			return cmpAlphabetWord(data, dataBits, bitPos, targetLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
+		}
+		return cmpAlphabetCodes(data, dataBits, bitPos, candLen, symWidth, symMask, alphaLen, codes)
+	}
 	for loBlock < hiBlock {
 		midBlock := int(uint(loBlock+hiBlock) >> 1)
 		base, lengthWidth, headerEnd, bitPos, ok := decodeAlphabetBlockHeader(data, midBlock, v.rows)
@@ -613,13 +509,7 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		if length > CommonPrimaryLeafMaxExtentBytes {
 			return 0, false, false
 		}
-		var cmp int
-		var valid bool
-		if useWord && int(length) == targetLen {
-			cmp, valid = cmpAlphabetWord(data, dataBits, bitPos, targetLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
-		} else {
-			cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, int(length), symWidth, symMask, alphaLen, codes)
-		}
+		cmp, valid := cmpAt(bitPos, int(length))
 		if !valid {
 			return 0, false, false
 		}
@@ -659,14 +549,7 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		strideBits := middleLen * symWidth
 		for lo, hi := 1, rowsInBlock; lo < hi; {
 			mid := int(uint(lo+hi) >> 1)
-			bitPos := dataBit + mid*strideBits
-			var cmp int
-			var valid bool
-			if useWord {
-				cmp, valid = cmpAlphabetWord(data, dataBits, bitPos, middleLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
-			} else {
-				cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, middleLen, symWidth, symMask, alphaLen, codes)
-			}
+			cmp, valid := cmpAt(dataBit+mid*strideBits, middleLen)
 			if !valid {
 				return 0, false, false
 			}
@@ -715,13 +598,7 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		}
 	gotLen:
 		if r > 0 && l == targetLen {
-			var cmp int
-			var valid bool
-			if useWord {
-				cmp, valid = cmpAlphabetWord(data, dataBits, bitPos, l, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
-			} else {
-				cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, l, symWidth, symMask, alphaLen, codes)
-			}
+			cmp, valid := cmpAt(bitPos, l)
 			if !valid {
 				return 0, false, false
 			}

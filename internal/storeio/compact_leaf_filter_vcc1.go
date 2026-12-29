@@ -225,41 +225,37 @@ func appendStreamValueVCC1(dst []byte, st *compactStreamView, row int, sc *LateM
 	}
 }
 
-// vcc1CrossFDExcCursor advances monotonically across sorted CrossFD exceptions.
-func vcc1CrossFDExcSeek(excData []byte, excCount, stride, targetRow int, curIdx *int) (bID int, hit bool) {
+func vcc1SeekRow(excData []byte, excCount, stride, targetRow int, curIdx *int) (int, bool) {
 	idx := *curIdx
-	for idx < excCount {
-		r := int(binary.LittleEndian.Uint16(excData[idx*stride:]))
-		if r >= targetRow {
-			break
-		}
+	for idx < excCount && int(binary.LittleEndian.Uint16(excData[idx*stride:])) < targetRow {
 		idx++
 	}
 	*curIdx = idx
 	if idx < excCount && int(binary.LittleEndian.Uint16(excData[idx*stride:])) == targetRow {
-		if stride == 3 {
-			return int(excData[idx*stride+2]), true
-		}
-		return int(binary.LittleEndian.Uint16(excData[idx*stride+2:])), true
+		return idx * stride, true
 	}
 	return 0, false
 }
 
+// vcc1CrossFDExcCursor advances monotonically across sorted CrossFD exceptions.
+func vcc1CrossFDExcSeek(excData []byte, excCount, stride, targetRow int, curIdx *int) (bID int, hit bool) {
+	off, ok := vcc1SeekRow(excData, excCount, stride, targetRow, curIdx)
+	if !ok {
+		return 0, false
+	}
+	if stride == 3 {
+		return int(excData[off+2]), true
+	}
+	return int(binary.LittleEndian.Uint16(excData[off+2:])), true
+}
+
 // vcc1CrossDeltaExcSeek advances monotonically across sorted CrossDelta exceptions.
 func vcc1CrossDeltaExcSeek(excData []byte, excCount, targetRow int, curIdx *int) (val int64, hit bool) {
-	idx := *curIdx
-	for idx < excCount {
-		r := int(binary.LittleEndian.Uint16(excData[idx*vccCrossDeltaExcBytes:]))
-		if r >= targetRow {
-			break
-		}
-		idx++
+	off, ok := vcc1SeekRow(excData, excCount, vccCrossDeltaExcBytes, targetRow, curIdx)
+	if !ok {
+		return 0, false
 	}
-	*curIdx = idx
-	if idx < excCount && int(binary.LittleEndian.Uint16(excData[idx*vccCrossDeltaExcBytes:])) == targetRow {
-		return int64(binary.LittleEndian.Uint64(excData[idx*vccCrossDeltaExcBytes+2:])), true
-	}
-	return 0, false
+	return int64(binary.LittleEndian.Uint64(excData[off+2:])), true
 }
 
 func vcc1MapDictMatch(dst, src *[4]uint64, mapData []byte, refDictCount, colDictCount, mapWidth int) {
@@ -283,6 +279,77 @@ func vcc1ExcLowerBound(excData []byte, excCount, stride, base int) int {
 		}
 	}
 	return lo
+}
+
+type vcc1FORRef struct {
+	ok     bool
+	base   int64
+	width  int
+	packed []byte
+}
+
+func vcc1DirectFOR(ref *compactStreamView) vcc1FORRef {
+	if ref.kind != compactStreamFOR || len(ref.data) < 8 {
+		return vcc1FORRef{}
+	}
+	return vcc1FORRef{
+		ok:     true,
+		base:   int64(binary.LittleEndian.Uint64(ref.data)),
+		width:  int(ref.width),
+		packed: ref.data[8:],
+	}
+}
+
+func (f vcc1FORRef) at(row int) int64 {
+	switch f.width {
+	case 0:
+		return f.base
+	case 8:
+		return int64(uint64(f.base) + uint64(f.packed[row]))
+	case 16:
+		return int64(uint64(f.base) + uint64(binary.LittleEndian.Uint16(f.packed[row*2:row*2+2])))
+	case 32:
+		return int64(uint64(f.base) + uint64(binary.LittleEndian.Uint32(f.packed[row*4:row*4+4])))
+	default:
+		return int64(uint64(f.base) + compactReadBits(f.packed, row*f.width, f.width))
+	}
+}
+
+func vcc1CrossDeltaRow(ref *vcc1FORRef, refs *[vccMaxRefHoles]compactStreamView, refCount, refHole, row int, minDelta int64, wBits int, packed []byte) (int64, bool) {
+	var refVal int64
+	if ref.ok {
+		refVal = ref.at(row)
+	} else {
+		var ok bool
+		refVal, _, ok = resolveVCC1IntAt(refs, refCount, refHole, row)
+		if !ok {
+			return 0, false
+		}
+	}
+	switch wBits {
+	case 0:
+		return refVal + minDelta, true
+	case 8:
+		return refVal + minDelta + int64(packed[row]), true
+	case 16:
+		return refVal + minDelta + int64(binary.LittleEndian.Uint16(packed[row*2:row*2+2])), true
+	default:
+		return refVal + minDelta + int64(compactReadBits(packed, row*wBits, wBits)), true
+	}
+}
+
+func vcc1CrossFDRowOK(ref *compactStreamView, directRef bool, rw int, rData []byte, refs *[vccMaxRefHoles]compactStreamView, refCount, refHole, refDictCount, row int, vccDictMatch *[4]uint64) bool {
+	var aID uint32
+	if directRef {
+		aID = uint32(compactReadBits(rData, row*rw, rw))
+	} else {
+		var ok bool
+		aID, ok = resolveVCC1DictIDAt(refs, refCount, refHole, row)
+		if !ok {
+			return false
+		}
+	}
+	return int(aID) < refDictCount && vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) != 0
 }
 
 // evalCrossFDPredicateOnChunk evaluates predicates over a CrossFD column by
@@ -384,18 +451,7 @@ func (st *compactStreamView) evalCrossFDPredicateOnChunk(
 							continue
 						}
 					}
-					var aID uint32
-					if directRef {
-						aID = uint32(compactReadBits(rData, row*rw, rw))
-					} else {
-						var ok bool
-						aID, ok = resolveVCC1DictIDAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
-						if !ok {
-							mask.clearBit(local)
-							continue
-						}
-					}
-					if int(aID) >= refDictCount || sc.vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) == 0 {
+					if !vcc1CrossFDRowOK(ref, directRef, rw, rData, &sc.vccRefs, sc.vccRefCount, refHole, refDictCount, row, &sc.vccDictMatch) {
 						mask.clearBit(local)
 					}
 				}
@@ -467,15 +523,7 @@ func (st *compactStreamView) evalCrossDeltaPredicateOnChunk(
 		isEq := p.Op == LeafPredEqInt
 		lo, hi, loIncl, hiIncl, neg := p.IntLo, p.IntHi, p.LoIncl, p.HiIncl, p.Negate
 		excIdx := 0
-		directFOR := ref.kind == compactStreamFOR && len(ref.data) >= 8
-		var refBase int64
-		var refW int
-		var refPacked []byte
-		if directFOR {
-			refBase = int64(binary.LittleEndian.Uint64(ref.data))
-			refW = int(ref.width)
-			refPacked = ref.data[8:]
-		}
+		forRef := vcc1DirectFOR(ref)
 		wBits := int(bw)
 		for wi := range aw {
 			w := mask.words[wi]
@@ -492,25 +540,11 @@ func (st *compactStreamView) evalCrossDeltaPredicateOnChunk(
 					}
 				}
 				{
-					var refVal int64
-					if directFOR {
-						if refW == 0 {
-							refVal = refBase
-						} else {
-							refVal = int64(uint64(refBase) + compactReadBits(refPacked, row*refW, refW))
-						}
-					} else {
-						var ok bool
-						refVal, _, ok = resolveVCC1IntAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
-						if !ok {
-							mask.clearBit(local)
-							continue
-						}
-					}
-					if wBits == 0 {
-						iv = refVal + minDelta
-					} else {
-						iv = refVal + minDelta + int64(compactReadBits(packed, row*wBits, wBits))
+					var ok bool
+					iv, ok = vcc1CrossDeltaRow(&forRef, &sc.vccRefs, sc.vccRefCount, refHole, row, minDelta, wBits, packed)
+					if !ok {
+						mask.clearBit(local)
+						continue
 					}
 				}
 			check:
@@ -637,16 +671,7 @@ func (st *compactStreamView) aggCrossDeltaGroupOnChunk(
 	packedLen := vccCrossDeltaPackedBytes(st.count, bw)
 	packed := st.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen]
 	excData := st.data[vccCrossDeltaHdrBytes+packedLen:]
-	ref := &sc.vccRefs[refHole]
-	directFOR := ref.kind == compactStreamFOR && len(ref.data) >= 8
-	var refBase int64
-	var refW int
-	var refPacked []byte
-	if directFOR {
-		refBase = int64(binary.LittleEndian.Uint64(ref.data))
-		refW = int(ref.width)
-		refPacked = ref.data[8:]
-	}
+	forRef := vcc1DirectFOR(&sc.vccRefs[refHole])
 	wBits := int(bw)
 	excIdx := 0
 	if excCount != 0 {
@@ -671,36 +696,10 @@ func (st *compactStreamView) aggCrossDeltaGroupOnChunk(
 				}
 			}
 			{
-				var refVal int64
-				if directFOR {
-					switch refW {
-					case 0:
-						refVal = refBase
-					case 8:
-						refVal = int64(uint64(refBase) + uint64(refPacked[row]))
-					case 16:
-						refVal = int64(uint64(refBase) + uint64(binary.LittleEndian.Uint16(refPacked[row*2:row*2+2])))
-					case 32:
-						refVal = int64(uint64(refBase) + uint64(binary.LittleEndian.Uint32(refPacked[row*4:row*4+4])))
-					default:
-						refVal = int64(uint64(refBase) + compactReadBits(refPacked, row*refW, refW))
-					}
-				} else {
-					var ok bool
-					refVal, _, ok = resolveVCC1IntAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
-					if !ok {
-						return false
-					}
-				}
-				switch wBits {
-				case 0:
-					iv = refVal + minDelta
-				case 8:
-					iv = refVal + minDelta + int64(packed[row])
-				case 16:
-					iv = refVal + minDelta + int64(binary.LittleEndian.Uint16(packed[row*2:row*2+2]))
-				default:
-					iv = refVal + minDelta + int64(compactReadBits(packed, row*wBits, wBits))
+				var ok bool
+				iv, ok = vcc1CrossDeltaRow(&forRef, &sc.vccRefs, sc.vccRefCount, refHole, row, minDelta, wBits, packed)
+				if !ok {
+					return false
 				}
 			}
 		accum:

@@ -676,15 +676,9 @@ func makeIndexTermLeafPosting(
 	codec TermPostingCodec,
 	payload []byte,
 ) (TermPosting, []byte) {
-	record := TermPosting{
-		TileID: tileID, Rows: rows, EncodedBytes: uint16(len(payload)),
-		Codec: codec, Placement: TermPostingInline,
+	record, component := makeIndexTermLeafPostingNoID(tileID, rows, codec, payload)
+	if component != nil {
+		record.ComponentID = termPostingComponentID(codec, rows, payload)
 	}
-	if len(payload) <= TermPostingInlineBytes {
-		copy(record.Inline[:], payload)
-		return record, nil
-	}
-	record.Placement = TermPostingManifest
-	record.ComponentID = termPostingComponentID(codec, rows, payload)
-	return record, payload
+	return record, component
 }

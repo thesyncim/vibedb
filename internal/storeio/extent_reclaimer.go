@@ -176,9 +176,7 @@ func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
 	}
 	if !r.indexed && len(pending) == 0 && len(extents) == 1 {
 		extent := extents[0]
-		if extent.Offset == 0 || extent.Length == 0 ||
-			extent.RetiredGeneration == 0 ||
-			extent.Offset > ^uint64(0)-extent.Length {
+		if !validRetiredExtent(extent) {
 			return fmt.Errorf("%w: retired extent", ErrInvalidWrite)
 		}
 		if r.pendingBytes > ^uint64(0)-extent.Length {
@@ -196,8 +194,7 @@ func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
 	}
 	addedBytes := uint64(0)
 	for _, extent := range extents {
-		if extent.Offset == 0 || extent.Length == 0 || extent.RetiredGeneration == 0 ||
-			extent.Offset > ^uint64(0)-extent.Length {
+		if !validRetiredExtent(extent) {
 			return fmt.Errorf("%w: retired extent", ErrInvalidWrite)
 		}
 		if addedBytes > ^uint64(0)-extent.Length {
@@ -323,9 +320,7 @@ func (r *ExtentReclaimer) ExtractRetiredExact(
 		if len(dst) == cap(dst) {
 			break
 		}
-		if candidate.Offset == 0 || candidate.Length == 0 ||
-			candidate.RetiredGeneration == 0 ||
-			candidate.Offset > ^uint64(0)-candidate.Length {
+		if !validRetiredExtent(candidate) {
 			continue
 		}
 		duplicate := false
@@ -376,6 +371,33 @@ func (r *ExtentReclaimer) ExtractRetiredExact(
 	return dst
 }
 
+func validRetiredExtent(extent FreeExtent) bool {
+	return extent.Offset != 0 && extent.Length != 0 &&
+		extent.RetiredGeneration != 0 &&
+		extent.Offset <= ^uint64(0)-extent.Length
+}
+
+func (r *ExtentReclaimer) eligiblePendingLocked(floor uint64) ([]FreeExtent, int) {
+	pending := r.activePendingLocked()
+	eligible := len(pending)
+	if eligible == 0 || pending[eligible-1].RetiredGeneration < floor {
+		return pending, eligible
+	}
+	if pending[0].RetiredGeneration >= floor {
+		return pending, 0
+	}
+	low, high := 0, eligible
+	for low < high {
+		middle := int(uint(low+high) >> 1)
+		if pending[middle].RetiredGeneration < floor {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return pending, low
+}
+
 // AppendReusable appends and removes extents whose retired generation is
 // older than both every active reader and oldestRecoveryGeneration. dst lets
 // the serialized allocator reuse its own scratch without allocation.
@@ -410,25 +432,7 @@ func (r *ExtentReclaimer) AppendReusable(
 		oldestRecoveryGeneration,
 	)
 	r.mu.Lock()
-	pending := r.activePendingLocked()
-	eligible := len(pending)
-	if eligible != 0 {
-		switch {
-		case pending[0].RetiredGeneration >= floor:
-			eligible = 0
-		case pending[eligible-1].RetiredGeneration >= floor:
-			low, high := 0, eligible
-			for low < high {
-				middle := int(uint(low+high) >> 1)
-				if pending[middle].RetiredGeneration < floor {
-					low = middle + 1
-				} else {
-					high = middle
-				}
-				eligible = low
-			}
-		}
-	}
+	pending, eligible := r.eligiblePendingLocked(floor)
 	moved := min(eligible, limit, cap(dst)-len(dst))
 	if moved == 0 {
 		r.mu.Unlock()
@@ -528,25 +532,7 @@ func (r *ExtentReclaimer) AppendPunchableAfter(
 		oldestRecoveryGeneration,
 	)
 	r.mu.Lock()
-	pending := r.activePendingLocked()
-	eligible := len(pending)
-	if eligible != 0 {
-		switch {
-		case pending[0].RetiredGeneration >= floor:
-			eligible = 0
-		case pending[eligible-1].RetiredGeneration >= floor:
-			low, high := 0, eligible
-			for low < high {
-				middle := int(uint(low+high) >> 1)
-				if pending[middle].RetiredGeneration < floor {
-					low = middle + 1
-				} else {
-					high = middle
-				}
-			}
-			eligible = low
-		}
-	}
+	pending, eligible := r.eligiblePendingLocked(floor)
 	// Find the first identity strictly greater than the last copied extent. The
 	// complete tuple is important when a future format permits more than one
 	// physical shape at the same generation and offset.

@@ -409,23 +409,12 @@ func (v *compactStreamView) packedDeltaIntegerSeq(
 }
 
 func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte, keepRaw bool) (CompactPointValue, bool) {
+	var val CompactPointValue
+	if decodeCompactPointNumericInto(stream.kind, stream.width, stream.count, stream.data, coord, &val) {
+		return val, true
+	}
 	switch stream.kind {
-	case compactStreamFOR:
-		if len(stream.data) < 8 {
-			return CompactPointValue{}, false
-		}
-		base := int64(binary.LittleEndian.Uint64(stream.data))
-		iv := base + int64(compactReadBits(stream.data[8:], coord*int(stream.width), int(stream.width)))
-		return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-	case compactStreamDelta:
-		if iv, ok := stream.restartInteger(coord, 0); ok {
-			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-		}
-		return CompactPointValue{}, false
-	case compactStreamDeltaPack:
-		if iv, ok := packedDeltaIntegerFast(stream, coord); ok {
-			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-		}
+	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack:
 		return CompactPointValue{}, false
 	case compactStreamRankAffine:
 		if stream.rankAffineIsNumber() {

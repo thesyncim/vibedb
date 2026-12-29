@@ -225,6 +225,85 @@ func (f *CompactPrimaryScanFast) ClearBorrowed() {
 	}
 }
 
+func (f *CompactPrimaryScanFast) finalizeFixedSkeleton(
+	s, opsBase, holes, baseOff, pos, maxRow int,
+	meta *compactPrimaryScanShape, tail []byte, hOps []scanSkeletonHole,
+) (newSkelUsed, newMaxRow int, ok bool) {
+	if pos+len(tail) > len(f.skelBuf) {
+		return baseOff, maxRow, false
+	}
+	pos += copy(f.skelBuf[pos:], tail)
+	f.skelOff[s] = uint16(baseOff)
+	f.skelLen[s] = uint16(pos - baseOff)
+	copy(f.fixedOps[opsBase:opsBase+holes], hOps[:holes])
+	if n := opsBase + holes; n > int(f.opsUsed) {
+		f.opsUsed = uint8(n)
+	}
+	f.fixedMask |= 1 << uint(s)
+	if sl := int(f.skelLen[s]); sl > maxRow {
+		maxRow = sl
+	}
+	return pos, maxRow, true
+}
+
+func (f *CompactPrimaryScanFast) packFixedHole(
+	baseOff, pos int,
+	kind, pad, width uint8,
+	dFirst, dCount uint16,
+	mask uint64,
+	base, step int64,
+	static, prefix, suffix, data []byte,
+	dictOL []uint32,
+	frags []byte,
+) (hole scanSkeletonHole, newPos int, ok bool) {
+	switch kind {
+	case scanHoleDictFrag16, scanHoleDictFrag32, scanHoleDictFrag:
+		if dCount == 0 {
+			return hole, pos, false
+		}
+		first := int(dFirst)
+		w := int(dictOL[first] >> 16)
+		for id := 1; id < int(dCount); id++ {
+			if int(dictOL[first+id]>>16) != w {
+				return hole, pos, false
+			}
+		}
+		if pos+w > len(f.skelBuf) {
+			return hole, pos, false
+		}
+		fs0 := int(dictOL[first] & 0xffff)
+		copy(f.skelBuf[pos:pos+w], frags[fs0:fs0+w])
+		return scanSkeletonHole{
+			off: uint16(pos - baseOff), width: width, kind: kind,
+			dFirst: dFirst, dCount: dCount, mask: mask, data: data,
+		}, pos + w, true
+	case scanHoleDate:
+		if pos+len(static)+12 > len(f.skelBuf) {
+			return hole, pos, false
+		}
+		pos += copy(f.skelBuf[pos:], static)
+		return scanSkeletonHole{
+			off: uint16(pos - baseOff), width: width, kind: scanHoleDate,
+			mask: mask, base: base, data: data,
+		}, pos + 12, true
+	case scanHoleRankAffine, scanExtPrefixIntLinear:
+		if pad == 0 || width != 8 || pos+len(static)+len(prefix)+8+len(suffix) > len(f.skelBuf) {
+			return hole, pos, false
+		}
+		pos += copy(f.skelBuf[pos:], static)
+		pos += copy(f.skelBuf[pos:], prefix)
+		hole = scanSkeletonHole{
+			off: uint16(pos - baseOff), width: width, kind: kind,
+			base: base, step: step,
+		}
+		pos += 8
+		pos += copy(f.skelBuf[pos:], suffix)
+		return hole, pos, true
+	default:
+		return hole, pos, false
+	}
+}
+
 func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, bucket BucketID) {
 	if f.prepared && f.bucket == bucket && f.generation == v.header.Generation {
 		return
@@ -343,15 +422,12 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						dFirst: plan.dictionaryFirst, dCount: plan.dictionaryCount,
 						mask: uint64(1)<<uint(sv.width) - 1, data: sv.data,
 					}
-					if okFixed && sameW && pos+w <= len(f.skelBuf) {
-						fs0 := int(f.dictOL[first] & 0xffff)
-						copy(f.skelBuf[pos:pos+w], d.fragments[fs0:fs0+w])
-						hOps[h] = scanSkeletonHole{
-							off: uint16(pos - baseOff), width: uint8(sv.width), kind: scanHoleDictFrag,
-							dFirst: plan.dictionaryFirst, dCount: plan.dictionaryCount,
-							mask: uint64(1)<<uint(sv.width) - 1, data: sv.data,
-						}
-						pos += w
+					if okFixed && sameW {
+						hOps[h], pos, okFixed = f.packFixedHole(
+							baseOff, pos, scanHoleDictFrag, 0, uint8(sv.width),
+							plan.dictionaryFirst, plan.dictionaryCount, uint64(1)<<uint(sv.width)-1,
+							0, 0, nil, nil, nil, sv.data, f.dictOL[:], d.fragments[:],
+						)
 					} else {
 						okFixed = false
 					}
@@ -386,17 +462,11 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						step:   int64(binary.LittleEndian.Uint64(sv.data[10:])),
 						static: joinedStatic, prefix: joinedPfx, suffix: sfx,
 					}
-					if okFixed && pad != 0 && width == 8 && pos+len(static)+len(pfx)+8+len(sfx) <= len(f.skelBuf) {
-						pos += copy(f.skelBuf[pos:], static)
-						pos += copy(f.skelBuf[pos:], pfx)
-						hOps[h] = scanSkeletonHole{
-							off: uint16(pos - baseOff), width: width, kind: scanHoleRankAffine,
-							base: eOps[h].base, step: eOps[h].step,
-						}
-						pos += 8
-						pos += copy(f.skelBuf[pos:], sfx)
-					} else {
-						okFixed = false
+					if okFixed {
+						hOps[h], pos, okFixed = f.packFixedHole(
+							baseOff, pos, scanHoleRankAffine, pad, width, 0, 0, 0,
+							eOps[h].base, eOps[h].step, static, pfx, sfx, nil, nil, nil,
+						)
 					}
 				case sv.kind == compactStreamFOR && len(sv.data) >= 8 && sv.width <= 56:
 					estMax += len(static) + 21
@@ -433,15 +503,11 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						base:   int64(int32(binary.LittleEndian.Uint32(sv.data))),
 						static: static, data: sv.data[4:],
 					}
-					if okFixed && pos+len(static)+12 <= len(f.skelBuf) {
-						pos += copy(f.skelBuf[pos:], static)
-						hOps[h] = scanSkeletonHole{
-							off: uint16(pos - baseOff), width: sv.width, kind: scanHoleDate,
-							mask: eOps[h].mask, base: eOps[h].base, data: sv.data[4:],
-						}
-						pos += 12
-					} else {
-						okFixed = false
+					if okFixed {
+						hOps[h], pos, okFixed = f.packFixedHole(
+							baseOff, pos, scanHoleDate, 0, sv.width, 0, 0, eOps[h].mask,
+							eOps[h].base, 0, static, nil, nil, sv.data[4:], nil, nil,
+						)
 					}
 				case sv.kind == compactStreamPrefixInt && sv.dictCount == 2 && len(sv.data) >= 2:
 					pfx, ok1 := sv.dictionaryEntry(0)
@@ -468,17 +534,11 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 							step:   int64(binary.LittleEndian.Uint64(sv.data[10:])),
 							static: static, prefix: pfx, suffix: sfx,
 						}
-						if okFixed && pad != 0 && width == 8 && pos+len(static)+len(pfx)+8+len(sfx) <= len(f.skelBuf) {
-							pos += copy(f.skelBuf[pos:], static)
-							pos += copy(f.skelBuf[pos:], pfx)
-							hOps[h] = scanSkeletonHole{
-								off: uint16(pos - baseOff), width: width, kind: scanExtPrefixIntLinear,
-								base: eOps[h].base, step: eOps[h].step,
-							}
-							pos += 8
-							pos += copy(f.skelBuf[pos:], sfx)
-						} else {
-							okFixed = false
+						if okFixed {
+							hOps[h], pos, okFixed = f.packFixedHole(
+								baseOff, pos, scanExtPrefixIntLinear, pad, width, 0, 0, 0,
+								eOps[h].base, eOps[h].step, static, pfx, sfx, nil, nil, nil,
+							)
 						}
 					} else {
 						kind := scanExtPrefixIntRestart
@@ -621,18 +681,9 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 					f.extSeqUsed = uint8(seqEnd)
 				}
 				f.extMask |= 1 << uint(s)
-				if okFixed && pos+len(tail) <= len(f.skelBuf) {
-					pos += copy(f.skelBuf[pos:], tail)
-					f.skelOff[s] = uint16(baseOff)
-					f.skelLen[s] = uint16(pos - baseOff)
-					copy(f.fixedOps[opsBase:opsBase+holes], hOps[:holes])
-					if n := opsBase + holes; n > int(f.opsUsed) {
-						f.opsUsed = uint8(n)
-					}
-					f.fixedMask |= 1 << uint(s)
-					skelUsed = pos
-					if sl := int(f.skelLen[s]); sl > maxRow {
-						maxRow = sl
+				if okFixed {
+					if sl, newPos, ok := f.finalizeFixedSkeleton(s, opsBase, holes, baseOff, pos, maxRow, meta, tail, hOps[:]); ok {
+						skelUsed, maxRow = sl, newPos
 					}
 				} else if !hasDyn && seqEnd == 0 && s < scanCompiledMaxShapes {
 					skelUsed = f.compileExtShape(d, s, eOps[:holes], tail, refNeed, skelUsed)
@@ -649,81 +700,28 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 		for h := range holes {
 			sa := int(meta.first) + h
 			op := &d.holeOps[sa]
-			switch op.kind {
-			case scanHoleDictFrag16, scanHoleDictFrag32, scanHoleDictFrag:
-				if op.dCount == 0 {
-					okFixed = false
-					break
-				}
-				first := int(op.dFirst)
-				w := int(f.dictOL[first] >> 16)
-				for id := 1; id < int(op.dCount); id++ {
-					if int(f.dictOL[first+id]>>16) != w {
-						okFixed = false
-						break
-					}
-				}
-				if !okFixed || pos+w > len(f.skelBuf) {
-					okFixed = false
-					break
-				}
-				fs0 := int(f.dictOL[first] & 0xffff)
-				copy(f.skelBuf[pos:pos+w], d.fragments[fs0:fs0+w])
-				hOps[h] = scanSkeletonHole{
-					off: uint16(pos - baseOff), width: op.width, kind: op.kind,
-					dFirst: op.dFirst, dCount: op.dCount, mask: op.mask, data: op.data,
-				}
-				pos += w
-			case scanHoleDate:
-				if pos+len(op.prefix)+12 > len(f.skelBuf) {
-					okFixed = false
-					break
-				}
-				pos += copy(f.skelBuf[pos:], op.prefix)
-				hOps[h] = scanSkeletonHole{
-					off: uint16(pos - baseOff), width: op.width, kind: scanHoleDate,
-					mask: op.mask, base: op.base, data: op.data,
-				}
-				pos += 12
-			case scanHoleRankAffine:
-				if op.pad == 0 || op.width != 8 || pos+len(op.data)+len(op.prefix)+8+len(op.suffix) > len(f.skelBuf) {
-					okFixed = false
-					break
-				}
-				pos += copy(f.skelBuf[pos:], op.data)
-				pos += copy(f.skelBuf[pos:], op.prefix)
-				hOps[h] = scanSkeletonHole{
-					off: uint16(pos - baseOff), width: op.width, kind: scanHoleRankAffine,
-					base: op.base, step: op.step,
-				}
-				pos += 8
-				pos += copy(f.skelBuf[pos:], op.suffix)
-			default:
-				okFixed = false
+			static := op.prefix
+			if op.kind == scanHoleRankAffine {
+				static = op.data
 			}
+			var hole scanSkeletonHole
+			hole, pos, okFixed = f.packFixedHole(
+				baseOff, pos, op.kind, op.pad, op.width,
+				op.dFirst, op.dCount, op.mask, op.base, op.step,
+				static, op.prefix, op.suffix, op.data, f.dictOL[:], d.fragments[:],
+			)
 			if !okFixed {
 				break
 			}
+			hOps[h] = hole
 		}
 		if okFixed {
 			tailStart := uint32(0)
 			if holes != 0 {
 				tailStart = meta.ends[holes-1]
 			}
-			tail := meta.static[tailStart:meta.ends[holes]]
-			if pos+len(tail) <= len(f.skelBuf) {
-				pos += copy(f.skelBuf[pos:], tail)
-				f.skelOff[s] = uint16(baseOff)
-				f.skelLen[s] = uint16(pos - baseOff)
-				copy(f.fixedOps[opsBase:opsBase+holes], hOps[:holes])
-				if n := opsBase + holes; n > int(f.opsUsed) {
-					f.opsUsed = uint8(n)
-				}
-				f.fixedMask |= 1 << uint(s)
-				skelUsed = pos
-				if sl := int(f.skelLen[s]); sl > maxRow {
-					maxRow = sl
-				}
+			if sl, newPos, ok := f.finalizeFixedSkeleton(s, opsBase, holes, baseOff, pos, maxRow, meta, meta.static[tailStart:meta.ends[holes]], hOps[:]); ok {
+				skelUsed, maxRow = sl, newPos
 			}
 		}
 	}

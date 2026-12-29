@@ -129,105 +129,46 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 		}
 		key = key[compared:]
 	}
-	switch p.headBytes {
-	case 4:
-		if len(key) >= 4 {
-			want := binary.BigEndian.Uint32(key)
-			heads := p.heads
-			headValid := p.headValid
-			low, high := 1, int(p.count)
-			for low < high {
-				mid := int(uint(low+high) >> 1)
-				if headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
-					got := binary.BigEndian.Uint32(heads[mid*4:])
-					if got < want {
-						low = mid + 1
-						continue
-					}
-					if got > want {
-						high = mid
-						continue
-					}
-				}
-				restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
-				if segmentedTabletRouterCompareFenceSuffixKey(
-					restartPrefix, suffix, key,
-				) <= 0 {
-					low = mid + 1
-				} else {
-					high = mid
-				}
-			}
-			return low
-		}
-	case 2:
-		if len(key) >= 2 {
-			want := binary.BigEndian.Uint16(key)
-			heads := p.heads
-			headValid := p.headValid
-			low, high := 1, int(p.count)
-			for low < high {
-				mid := int(uint(low+high) >> 1)
-				if headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
-					got := binary.BigEndian.Uint16(heads[mid*2:])
-					if got < want {
-						low = mid + 1
-						continue
-					}
-					if got > want {
-						high = mid
-						continue
-					}
-				}
-				restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
-				if segmentedTabletRouterCompareFenceSuffixKey(
-					restartPrefix, suffix, key,
-				) <= 0 {
-					low = mid + 1
-				} else {
-					high = mid
-				}
-			}
-			return low
-		}
-	case 1:
-		if len(key) >= 1 {
-			want := key[0]
-			heads := p.heads
-			headValid := p.headValid
-			low, high := 1, int(p.count)
-			for low < high {
-				mid := int(uint(low+high) >> 1)
-				if headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
-					got := heads[mid]
-					if got < want {
-						low = mid + 1
-						continue
-					}
-					if got > want {
-						high = mid
-						continue
-					}
-				}
-				restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
-				if segmentedTabletRouterCompareFenceSuffixKey(
-					restartPrefix, suffix, key,
-				) <= 0 {
-					low = mid + 1
-				} else {
-					high = mid
-				}
-			}
-			return low
+	var want uint32
+	headBytes := int(p.headBytes)
+	useHead := headBytes > 0 && len(key) >= headBytes
+	if useHead {
+		switch headBytes {
+		case 4:
+			want = binary.BigEndian.Uint32(key)
+		case 2:
+			want = uint32(binary.BigEndian.Uint16(key))
+		case 1:
+			want = uint32(key[0])
+		default:
+			useHead = false
 		}
 	}
+	heads, headValid := p.heads, p.headValid
 	low, high := 1, int(p.count)
 	for low < high {
 		mid := int(uint(low+high) >> 1)
+		if useHead && headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
+			var got uint32
+			switch headBytes {
+			case 4:
+				got = binary.BigEndian.Uint32(heads[mid*4:])
+			case 2:
+				got = uint32(binary.BigEndian.Uint16(heads[mid*2:]))
+			default:
+				got = uint32(heads[mid])
+			}
+			if got < want {
+				low = mid + 1
+				continue
+			}
+			if got > want {
+				high = mid
+				continue
+			}
+		}
 		restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
-		if segmentedTabletRouterCompareFenceSuffixKey(
-			restartPrefix, suffix, key,
-		) <= 0 {
+		if segmentedTabletRouterCompareFenceSuffixKey(restartPrefix, suffix, key) <= 0 {
 			low = mid + 1
 		} else {
 			high = mid

@@ -151,7 +151,7 @@ func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder
 	}
 }
 
-func unpackReservoirDict(dst *[32]int64, dict *[256]int64, data []byte, cursor, w, n int) {
+func unpackReservoir(dst *[32]int64, base int64, dict *[256]int64, data []byte, cursor, w, n int) {
 	mask := uint64(1)<<uint(w) - 1
 	var reservoir uint64
 	available := 0
@@ -161,25 +161,29 @@ func unpackReservoirDict(dst *[32]int64, dict *[256]int64, data []byte, cursor, 
 			cursor++
 			available += 8
 		}
-		dst[i] = dict[reservoir&mask]
+		code := reservoir & mask
+		if dict != nil {
+			dst[i] = dict[code]
+		} else {
+			dst[i] = base + int64(code)
+		}
 		reservoir >>= uint(w)
 		available -= w
 	}
 }
 
-func unpackReservoirFOR(dst *[32]int64, base int64, data []byte, cursor, w, n int) {
-	mask := uint64(1)<<uint(w) - 1
-	var reservoir uint64
-	available := 0
-	for i := range n {
-		for available < w {
-			reservoir |= uint64(data[cursor]) << uint(available)
-			cursor++
-			available += 8
+func unpack7x32(dst *[32]int64, base int64, dict *[256]int64, data []byte, byteOff int) {
+	var u0, u1 [16]uint16
+	compactUnpackPacked7x16SIMD(&u0, (*[16]uint8)(data[byteOff:]))
+	compactUnpackPacked7x16SIMD(&u1, (*[16]uint8)(data[byteOff+14:]))
+	for i := range 16 {
+		if dict != nil {
+			dst[i] = dict[u0[i]]
+			dst[16+i] = dict[u1[i]]
+		} else {
+			dst[i] = base + int64(u0[i])
+			dst[16+i] = base + int64(u1[i])
 		}
-		dst[i] = base + int64(reservoir&mask)
-		reservoir >>= uint(w)
-		available -= w
 	}
 }
 
@@ -191,10 +195,9 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 		return n == 0
 	case intFastRankAffine:
 		val := d.base + d.step*int64(row)
-		step := d.step
 		for i := range n {
 			dst[i] = val
-			val += step
+			val += d.step
 		}
 		return true
 	case intFastDict:
@@ -202,110 +205,52 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 		w := int(d.width)
 		switch w {
 		case 0:
-			val := dict[0]
 			for i := range n {
-				dst[i] = val
+				dst[i] = dict[0]
 			}
-			return true
 		case 1:
 			src := d.data[row>>3:]
-			full := n >> 3
-			d0, d1 := dict[0], dict[1]
-			for i := range full {
-				b := src[i]
-				o := i << 3
-				dst[o] = dict[b&1]
-				dst[o+1] = dict[(b>>1)&1]
-				dst[o+2] = dict[(b>>2)&1]
-				dst[o+3] = dict[(b>>3)&1]
-				dst[o+4] = dict[(b>>4)&1]
-				dst[o+5] = dict[(b>>5)&1]
-				dst[o+6] = dict[(b>>6)&1]
-				dst[o+7] = dict[(b>>7)&1]
+			for i := range n {
+				dst[i] = dict[(src[i>>3]>>uint(i&7))&1]
 			}
-			for i := full << 3; i < n; i++ {
-				if (src[i>>3]>>uint(i&7))&1 == 0 {
-					dst[i] = d0
-				} else {
-					dst[i] = d1
-				}
-			}
-			return true
 		case 2:
 			src := d.data[row>>2:]
-			full := n >> 2
-			for i := range full {
-				b := src[i]
-				o := i << 2
-				dst[o] = dict[b&3]
-				dst[o+1] = dict[(b>>2)&3]
-				dst[o+2] = dict[(b>>4)&3]
-				dst[o+3] = dict[b>>6]
-			}
-			for i := full << 2; i < n; i++ {
+			for i := range n {
 				dst[i] = dict[(src[i>>2]>>uint((i&3)*2))&3]
 			}
-			return true
 		case 4:
 			if n == 32 {
 				var codes [32]uint8
 				compactUnpackPacked4x32SIMD(&codes, (*[16]uint8)(d.data[row>>1:]))
-				for i := 0; i < 32; i += 4 {
+				for i := range 32 {
 					dst[i] = dict[codes[i]]
-					dst[i+1] = dict[codes[i+1]]
-					dst[i+2] = dict[codes[i+2]]
-					dst[i+3] = dict[codes[i+3]]
 				}
 				return true
 			}
 			src := d.data[row>>1:]
-			pairs := n >> 1
-			for i := range pairs {
-				b := src[i]
-				dst[2*i] = dict[b&0x0f]
-				dst[2*i+1] = dict[b>>4]
+			for i := range n {
+				b := src[i>>1]
+				if i&1 != 0 {
+					b >>= 4
+				}
+				dst[i] = dict[b&0x0f]
 			}
-			if n&1 != 0 {
-				dst[n-1] = dict[src[pairs]&0x0f]
-			}
-			return true
 		case 7:
 			byteOff := (row >> 3) * 7
 			if n == 32 && byteOff+30 <= len(d.data) {
-				var u0, u1 [16]uint16
-				compactUnpackPacked7x16SIMD(&u0, (*[16]uint8)(d.data[byteOff:]))
-				compactUnpackPacked7x16SIMD(&u1, (*[16]uint8)(d.data[byteOff+14:]))
-				for i := 0; i < 16; i += 4 {
-					dst[i] = dict[u0[i]]
-					dst[i+1] = dict[u0[i+1]]
-					dst[i+2] = dict[u0[i+2]]
-					dst[i+3] = dict[u0[i+3]]
-					dst[16+i] = dict[u1[i]]
-					dst[17+i] = dict[u1[i+1]]
-					dst[18+i] = dict[u1[i+2]]
-					dst[19+i] = dict[u1[i+3]]
-				}
+				unpack7x32(dst, 0, dict, d.data, byteOff)
 				return true
 			}
-			unpackReservoirDict(dst, dict, d.data, byteOff, 7, n)
-			return true
+			unpackReservoir(dst, 0, dict, d.data, byteOff, 7, n)
 		case 8:
 			src := d.data[row : row+n]
-			i := 0
-			for ; i+4 <= n; i += 4 {
-				dst[i] = dict[src[i]]
-				dst[i+1] = dict[src[i+1]]
-				dst[i+2] = dict[src[i+2]]
-				dst[i+3] = dict[src[i+3]]
+			for i, b := range src {
+				dst[i] = dict[b]
 			}
-			for ; i < n; i++ {
-				dst[i] = dict[src[i]]
-			}
-			return true
 		default:
-			unpackReservoirDict(dst, dict, d.data, (row*w)>>3, w, n)
-			return true
+			unpackReservoir(dst, 0, dict, d.data, (row*w)>>3, w, n)
 		}
+		return true
 	case intFastFOR:
 		base := d.base
 		w := int(d.width)
@@ -314,145 +259,87 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			for i := range n {
 				dst[i] = base
 			}
-			return true
 		case 4:
 			if n == 32 {
 				compactUnpackFOR4x32SIMD(dst, (*[16]uint8)(d.data[row>>1:]), base)
 				return true
 			}
 			src := d.data[row>>1:]
-			pairs := n >> 1
-			for i := range pairs {
-				b := src[i]
-				dst[2*i] = base + int64(b&0x0f)
-				dst[2*i+1] = base + int64(b>>4)
+			for i := range n {
+				b := src[i>>1]
+				if i&1 != 0 {
+					b >>= 4
+				}
+				dst[i] = base + int64(b&0x0f)
 			}
-			if n&1 != 0 {
-				dst[n-1] = base + int64(src[pairs]&0x0f)
-			}
-			return true
 		case 7:
 			byteOff := (row >> 3) * 7
 			if n == 32 && byteOff+30 <= len(d.data) {
-				var u0, u1 [16]uint16
-				compactUnpackPacked7x16SIMD(&u0, (*[16]uint8)(d.data[byteOff:]))
-				compactUnpackPacked7x16SIMD(&u1, (*[16]uint8)(d.data[byteOff+14:]))
-				for i := 0; i < 16; i += 4 {
-					dst[i] = base + int64(u0[i])
-					dst[i+1] = base + int64(u0[i+1])
-					dst[i+2] = base + int64(u0[i+2])
-					dst[i+3] = base + int64(u0[i+3])
-					dst[16+i] = base + int64(u1[i])
-					dst[17+i] = base + int64(u1[i+1])
-					dst[18+i] = base + int64(u1[i+2])
-					dst[19+i] = base + int64(u1[i+3])
-				}
+				unpack7x32(dst, base, nil, d.data, byteOff)
 				return true
 			}
-			unpackReservoirFOR(dst, base, d.data, byteOff, 7, n)
-			return true
+			unpackReservoir(dst, base, nil, d.data, byteOff, 7, n)
 		case 8:
 			if n == 32 {
 				compactUnpackFOR8x32SIMD(dst, (*[32]uint8)(d.data[row:row+32]), base)
 				return true
 			}
-			src := d.data[row : row+n]
-			i := 0
-			for ; i+4 <= n; i += 4 {
-				dst[i] = base + int64(src[i])
-				dst[i+1] = base + int64(src[i+1])
-				dst[i+2] = base + int64(src[i+2])
-				dst[i+3] = base + int64(src[i+3])
+			for i, b := range d.data[row : row+n] {
+				dst[i] = base + int64(b)
 			}
-			for ; i < n; i++ {
-				dst[i] = base + int64(src[i])
-			}
-			return true
 		case 10:
 			byteOff := (row >> 2) * 5
 			if n == 32 {
 				compactUnpackFOR10x32SIMD(dst, (*[40]uint8)(d.data[byteOff:]), base)
 				return true
 			}
-			unpackReservoirFOR(dst, base, d.data, byteOff, 10, n)
-			return true
+			unpackReservoir(dst, base, nil, d.data, byteOff, 10, n)
 		case 16:
 			if n == 32 {
 				compactUnpackFOR16x32SIMD(dst, (*[64]uint8)(d.data[row*2:(row+32)*2]), base)
 				return true
 			}
 			src := d.data[row*2 : (row+n)*2]
-			i := 0
-			for ; i+4 <= n; i += 4 {
-				dst[i] = base + int64(binary.LittleEndian.Uint16(src[i*2:]))
-				dst[i+1] = base + int64(binary.LittleEndian.Uint16(src[i*2+2:]))
-				dst[i+2] = base + int64(binary.LittleEndian.Uint16(src[i*2+4:]))
-				dst[i+3] = base + int64(binary.LittleEndian.Uint16(src[i*2+6:]))
-			}
-			for ; i < n; i++ {
+			for i := range n {
 				dst[i] = base + int64(binary.LittleEndian.Uint16(src[i*2:]))
 			}
-			return true
 		case 32:
 			src := d.data[row*4 : (row+n)*4]
-			i := 0
-			for ; i+4 <= n; i += 4 {
-				dst[i] = base + int64(binary.LittleEndian.Uint32(src[i*4:]))
-				dst[i+1] = base + int64(binary.LittleEndian.Uint32(src[i*4+4:]))
-				dst[i+2] = base + int64(binary.LittleEndian.Uint32(src[i*4+8:]))
-				dst[i+3] = base + int64(binary.LittleEndian.Uint32(src[i*4+12:]))
-			}
-			for ; i < n; i++ {
+			for i := range n {
 				dst[i] = base + int64(binary.LittleEndian.Uint32(src[i*4:]))
 			}
-			return true
 		default:
 			if w <= 56 {
-				unpackReservoirFOR(dst, base, d.data, (row*w)>>3, w, n)
+				unpackReservoir(dst, base, nil, d.data, (row*w)>>3, w, n)
 				return true
 			}
 			for i := range n {
 				dst[i] = base + int64(compactReadBits(d.data, (row+i)*w, w))
 			}
-			return true
 		}
+		return true
 	case intFastDelta:
 		// compactStreamRestart == 64, and row is a multiple of 32.
 		// Even batches (row&63 == 0) begin at a restart block header;
 		// odd batches (row&63 == 32) continue directly from d.deltaCursor.
+		cursor, value, i := d.deltaCursor, d.deltaValue, 0
 		if row&63 == 0 || d.deltaRow != row {
 			block := row / compactStreamRestart
-			cursor := int(binary.LittleEndian.Uint32(d.data[block*4:]))
-			value := int64(binary.LittleEndian.Uint64(d.data[cursor:]))
+			cursor = int(binary.LittleEndian.Uint32(d.data[block*4:]))
+			value = int64(binary.LittleEndian.Uint64(d.data[cursor:]))
 			cursor += 8
-			at := block * compactStreamRestart
-			for at < row {
+			for at := block * compactStreamRestart; at < row; at++ {
 				u, k, ok := readCompactUvarint(d.data[cursor:])
 				if !ok || k <= 0 {
 					return false
 				}
 				cursor += k
 				value += int64(u>>1) ^ -int64(u&1)
-				at++
 			}
 			dst[0] = value
-			for i := 1; i < n; i++ {
-				u, k, ok := readCompactUvarint(d.data[cursor:])
-				if !ok || k <= 0 {
-					return false
-				}
-				cursor += k
-				value += int64(u>>1) ^ -int64(u&1)
-				dst[i] = value
-			}
-			d.deltaRow = row + n
-			d.deltaCursor = cursor
-			d.deltaValue = value
-			return true
+			i = 1
 		}
-		cursor := d.deltaCursor
-		value := d.deltaValue
-		for i := range n {
+		for ; i < n; i++ {
 			u, k, ok := readCompactUvarint(d.data[cursor:])
 			if !ok || k <= 0 {
 				return false
@@ -466,6 +353,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 		d.deltaValue = value
 		return true
 	case intFastDeltaPack:
+		i := 0
 		if row&63 == 0 || d.deltaRow != row {
 			block := row / compactStreamRestart
 			cursor := int(binary.LittleEndian.Uint32(d.data[block*4:]))
@@ -473,30 +361,19 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			width := int(d.data[cursor+8])
 			packed := d.data[cursor+9:]
 			start := block * compactStreamRestart
-			at := start
-			for at < row {
+			for at := start; at < row; at++ {
 				u := compactReadBits(packed, (at-start)*width, width)
 				value += int64(u>>1) ^ -int64(u&1)
-				at++
 			}
 			dst[0] = value
-			for i := 1; i < n; i++ {
-				u := compactReadBits(packed, (row+i-start-1)*width, width)
-				value += int64(u>>1) ^ -int64(u&1)
-				dst[i] = value
-			}
-			d.deltaRow = row + n
 			d.deltaValue = value
 			d.deltaPacked = packed
 			d.deltaWidth = width
 			d.deltaBlock = start
-			return true
+			i = 1
 		}
-		value := d.deltaValue
-		packed := d.deltaPacked
-		width := d.deltaWidth
-		start := d.deltaBlock
-		for i := range n {
+		value, packed, width, start := d.deltaValue, d.deltaPacked, d.deltaWidth, d.deltaBlock
+		for ; i < n; i++ {
 			u := compactReadBits(packed, (row+i-start-1)*width, width)
 			value += int64(u>>1) ^ -int64(u&1)
 			dst[i] = value

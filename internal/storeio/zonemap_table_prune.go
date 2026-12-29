@@ -1,6 +1,9 @@
 package storeio
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // --- Compound multi-column SIMD leaf pruner ---
 
@@ -116,6 +119,51 @@ func (p *LeafZonePruner) PruneLeavesInto(t *LeafZoneTable, dst []uint32, expr Le
 	return p.evalAll(t, dst[:0], expr)
 }
 
+func intExprRange(expr LeafZoneExpr) (lo, hi int64, valid bool) {
+	switch expr.Op {
+	case LeafZoneOpIntRange:
+		return normalizeClosedIntRange(expr.Lo, expr.Hi, expr.LoIncl, expr.HiIncl)
+	case LeafZoneOpIntLt:
+		if expr.Hi == math.MinInt64 {
+			return 0, 0, false
+		}
+		return math.MinInt64, expr.Hi - 1, true
+	case LeafZoneOpIntLe:
+		return math.MinInt64, expr.Hi, true
+	case LeafZoneOpIntGt:
+		if expr.Lo == math.MaxInt64 {
+			return 0, 0, false
+		}
+		return expr.Lo + 1, math.MaxInt64, true
+	case LeafZoneOpIntGe:
+		return expr.Lo, math.MaxInt64, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func bytesExprRange(expr LeafZoneExpr) (lo, hi uint64, valid bool) {
+	hi = math.MaxUint64
+	if len(expr.ByteLo) > 0 {
+		lo = zoneBytesPrefix8(expr.ByteLo)
+	}
+	if len(expr.ByteHi) > 0 {
+		hi = zoneBytesPrefix8(expr.ByteHi)
+	}
+	return lo, hi, lo <= hi
+}
+
+func filterCandsInPlace(cands []uint32, keep func(uint32) bool) []uint32 {
+	write := 0
+	for _, id := range cands {
+		if keep(id) {
+			cands[write] = id
+			write++
+		}
+	}
+	return cands[:write]
+}
+
 func (p *LeafZonePruner) evalAll(t *LeafZoneTable, dst []uint32, expr LeafZoneExpr) []uint32 {
 	switch expr.Op {
 	case LeafZoneOpAnd:
@@ -148,7 +196,7 @@ func (p *LeafZonePruner) evalAll(t *LeafZoneTable, dst []uint32, expr LeafZoneEx
 		for wi, w := range p.orSeen {
 			for w != 0 {
 				bit := w & -w
-				id := wi*64 + bitsCountTrailingZeros64(w)
+				id := wi*64 + bits.TrailingZeros64(w)
 				if id < t.leaves {
 					dst = append(dst, uint32(id))
 				}
@@ -163,46 +211,16 @@ func (p *LeafZonePruner) evalAll(t *LeafZoneTable, dst []uint32, expr LeafZoneEx
 		}
 		mask := zoneBloomMask(zoneHashUint64(uint64(expr.Lo)))
 		return vzmFilterIntEqImpl(c.mins[:t.leaves], c.maxs[:t.leaves], c.blooms[:t.leaves], expr.Lo, mask, dst[:0])
-	case LeafZoneOpIntRange:
+	case LeafZoneOpIntRange, LeafZoneOpIntLt, LeafZoneOpIntLe, LeafZoneOpIntGt, LeafZoneOpIntGe:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
 			return appendAllLeaves(dst[:0], t.leaves)
 		}
-		lo, hi, valid := normalizeClosedIntRange(expr.Lo, expr.Hi, expr.LoIncl, expr.HiIncl)
+		lo, hi, valid := intExprRange(expr)
 		if !valid {
 			return dst[:0]
 		}
 		return vzmFilterIntRangeImpl(c.mins[:t.leaves], c.maxs[:t.leaves], lo, hi, dst[:0])
-	case LeafZoneOpIntLt:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return appendAllLeaves(dst[:0], t.leaves)
-		}
-		if expr.Hi == math.MinInt64 {
-			return dst[:0]
-		}
-		return vzmFilterIntRangeImpl(c.mins[:t.leaves], c.maxs[:t.leaves], math.MinInt64, expr.Hi-1, dst[:0])
-	case LeafZoneOpIntLe:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return appendAllLeaves(dst[:0], t.leaves)
-		}
-		return vzmFilterIntRangeImpl(c.mins[:t.leaves], c.maxs[:t.leaves], math.MinInt64, expr.Hi, dst[:0])
-	case LeafZoneOpIntGt:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return appendAllLeaves(dst[:0], t.leaves)
-		}
-		if expr.Lo == math.MaxInt64 {
-			return dst[:0]
-		}
-		return vzmFilterIntRangeImpl(c.mins[:t.leaves], c.maxs[:t.leaves], expr.Lo+1, math.MaxInt64, dst[:0])
-	case LeafZoneOpIntGe:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return appendAllLeaves(dst[:0], t.leaves)
-		}
-		return vzmFilterIntRangeImpl(c.mins[:t.leaves], c.maxs[:t.leaves], expr.Lo, math.MaxInt64, dst[:0])
 	case LeafZoneOpIntIn:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
@@ -230,15 +248,8 @@ func (p *LeafZonePruner) evalAll(t *LeafZoneTable, dst []uint32, expr LeafZoneEx
 		if !ok {
 			return appendAllLeaves(dst[:0], t.leaves)
 		}
-		lo8 := uint64(0)
-		if len(expr.ByteLo) > 0 {
-			lo8 = zoneBytesPrefix8(expr.ByteLo)
-		}
-		hi8 := uint64(math.MaxUint64)
-		if len(expr.ByteHi) > 0 {
-			hi8 = zoneBytesPrefix8(expr.ByteHi)
-		}
-		if lo8 > hi8 {
+		lo8, hi8, valid := bytesExprRange(expr)
+		if !valid {
 			return dst[:0]
 		}
 		return vzmFilterBytesRangeImpl(c.min8s[:t.leaves], c.max8s[:t.leaves], lo8, hi8, dst[:0])
@@ -295,113 +306,35 @@ func (p *LeafZonePruner) filterCands(t *LeafZoneTable, cands []uint32, expr Leaf
 		if len(expr.Children) == 1 {
 			return p.filterCands(t, cands, expr.Children[0])
 		}
-		// Evaluate OR only over surviving candidates!
-		write := 0
-		for _, id := range cands {
-			matched := false
+		return filterCandsInPlace(cands, func(id uint32) bool {
 			for i := range expr.Children {
 				if p.leafMayMatch(t, id, expr.Children[i]) {
-					matched = true
-					break
+					return true
 				}
 			}
-			if matched {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
+			return false
+		})
 	case LeafZoneOpIntEq:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
 			return cands
 		}
 		mask := zoneBloomMask(zoneHashUint64(uint64(expr.Lo)))
-		write := 0
-		for _, id := range cands {
-			if c.mins[id] <= expr.Lo && c.maxs[id] >= expr.Lo && c.blooms[id]&mask == mask {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
-	case LeafZoneOpIntRange:
+		return filterCandsInPlace(cands, func(id uint32) bool {
+			return c.mins[id] <= expr.Lo && c.maxs[id] >= expr.Lo && c.blooms[id]&mask == mask
+		})
+	case LeafZoneOpIntRange, LeafZoneOpIntLt, LeafZoneOpIntLe, LeafZoneOpIntGt, LeafZoneOpIntGe:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
 			return cands
 		}
-		lo, hi, valid := normalizeClosedIntRange(expr.Lo, expr.Hi, expr.LoIncl, expr.HiIncl)
+		lo, hi, valid := intExprRange(expr)
 		if !valid {
 			return cands[:0]
 		}
-		write := 0
-		for _, id := range cands {
-			if c.maxs[id] >= lo && c.mins[id] <= hi {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
-	case LeafZoneOpIntLt:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return cands
-		}
-		if expr.Hi == math.MinInt64 {
-			return cands[:0]
-		}
-		hi := expr.Hi - 1
-		write := 0
-		for _, id := range cands {
-			if c.mins[id] <= hi {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
-	case LeafZoneOpIntLe:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return cands
-		}
-		write := 0
-		for _, id := range cands {
-			if c.mins[id] <= expr.Hi {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
-	case LeafZoneOpIntGt:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return cands
-		}
-		if expr.Lo == math.MaxInt64 {
-			return cands[:0]
-		}
-		lo := expr.Lo + 1
-		write := 0
-		for _, id := range cands {
-			if c.maxs[id] >= lo {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
-	case LeafZoneOpIntGe:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return cands
-		}
-		write := 0
-		for _, id := range cands {
-			if c.maxs[id] >= expr.Lo {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
+		return filterCandsInPlace(cands, func(id uint32) bool {
+			return c.maxs[id] >= lo && c.mins[id] <= hi
+		})
 	case LeafZoneOpIntIn:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
@@ -411,21 +344,18 @@ func (p *LeafZonePruner) filterCands(t *LeafZoneTable, cands []uint32, expr Leaf
 			return cands[:0]
 		}
 		envMin, envMax, masks := p.prepareIntIn(expr.IntVals)
-		write := 0
-		for _, id := range cands {
+		return filterCandsInPlace(cands, func(id uint32) bool {
 			mn, mx, bl := c.mins[id], c.maxs[id], c.blooms[id]
 			if mx < envMin || mn > envMax {
-				continue
+				return false
 			}
 			for j, v := range expr.IntVals {
 				if v >= mn && v <= mx && bl&masks[j] == masks[j] {
-					cands[write] = id
-					write++
-					break
+					return true
 				}
 			}
-		}
-		return cands[:write]
+			return false
+		})
 	case LeafZoneOpBytesEq:
 		c, ok := t.byteCol(expr.Col)
 		if !ok {
@@ -433,38 +363,21 @@ func (p *LeafZonePruner) filterCands(t *LeafZoneTable, cands []uint32, expr Leaf
 		}
 		pfx := zoneBytesPrefix8(expr.ByteVal)
 		mask := zoneBloomMask(zoneHashBytes(expr.ByteVal))
-		write := 0
-		for _, id := range cands {
-			if c.min8s[id] <= pfx && c.max8s[id] >= pfx && c.blooms[id]&mask == mask {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
+		return filterCandsInPlace(cands, func(id uint32) bool {
+			return c.min8s[id] <= pfx && c.max8s[id] >= pfx && c.blooms[id]&mask == mask
+		})
 	case LeafZoneOpBytesRange:
 		c, ok := t.byteCol(expr.Col)
 		if !ok {
 			return cands
 		}
-		lo8 := uint64(0)
-		if len(expr.ByteLo) > 0 {
-			lo8 = zoneBytesPrefix8(expr.ByteLo)
-		}
-		hi8 := uint64(math.MaxUint64)
-		if len(expr.ByteHi) > 0 {
-			hi8 = zoneBytesPrefix8(expr.ByteHi)
-		}
-		if lo8 > hi8 {
+		lo8, hi8, valid := bytesExprRange(expr)
+		if !valid {
 			return cands[:0]
 		}
-		write := 0
-		for _, id := range cands {
-			if c.max8s[id] >= lo8 && c.min8s[id] <= hi8 {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
+		return filterCandsInPlace(cands, func(id uint32) bool {
+			return c.max8s[id] >= lo8 && c.min8s[id] <= hi8
+		})
 	case LeafZoneOpBytesIn:
 		c, ok := t.byteCol(expr.Col)
 		if !ok {
@@ -474,47 +387,34 @@ func (p *LeafZonePruner) filterCands(t *LeafZoneTable, cands []uint32, expr Leaf
 			return cands[:0]
 		}
 		envMin, envMax, pfxs, masks := p.prepareBytesIn(expr.ByteVals)
-		write := 0
-		for _, id := range cands {
+		return filterCandsInPlace(cands, func(id uint32) bool {
 			mn, mx, bl := c.min8s[id], c.max8s[id], c.blooms[id]
 			if mx < envMin || mn > envMax {
-				continue
+				return false
 			}
 			for j, pfx := range pfxs {
 				if pfx >= mn && pfx <= mx && bl&masks[j] == masks[j] {
-					cands[write] = id
-					write++
-					break
+					return true
 				}
 			}
-		}
-		return cands[:write]
+			return false
+		})
 	case LeafZoneOpIsNull:
 		nulls, ok := t.colNulls(expr.Col)
 		if !ok {
 			return cands
 		}
-		write := 0
-		for _, id := range cands {
-			if vzmGetNullFlag(nulls, int(id))&(vzmNullHas|vzmNullAll) != 0 {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
+		return filterCandsInPlace(cands, func(id uint32) bool {
+			return vzmGetNullFlag(nulls, int(id))&(vzmNullHas|vzmNullAll) != 0
+		})
 	case LeafZoneOpNotNull:
 		nulls, ok := t.colNulls(expr.Col)
 		if !ok {
 			return cands
 		}
-		write := 0
-		for _, id := range cands {
-			if vzmGetNullFlag(nulls, int(id))&vzmNullAll == 0 {
-				cands[write] = id
-				write++
-			}
-		}
-		return cands[:write]
+		return filterCandsInPlace(cands, func(id uint32) bool {
+			return vzmGetNullFlag(nulls, int(id))&vzmNullAll == 0
+		})
 	default:
 		return cands
 	}
@@ -543,40 +443,13 @@ func (p *LeafZonePruner) leafMayMatch(t *LeafZoneTable, id uint32, expr LeafZone
 		}
 		mask := zoneBloomMask(zoneHashUint64(uint64(expr.Lo)))
 		return c.mins[id] <= expr.Lo && c.maxs[id] >= expr.Lo && c.blooms[id]&mask == mask
-	case LeafZoneOpIntRange:
+	case LeafZoneOpIntRange, LeafZoneOpIntLt, LeafZoneOpIntLe, LeafZoneOpIntGt, LeafZoneOpIntGe:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
 			return true
 		}
-		lo, hi, valid := normalizeClosedIntRange(expr.Lo, expr.Hi, expr.LoIncl, expr.HiIncl)
-		if !valid {
-			return false
-		}
-		return c.maxs[id] >= lo && c.mins[id] <= hi
-	case LeafZoneOpIntLt:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return true
-		}
-		return expr.Hi != math.MinInt64 && c.mins[id] < expr.Hi
-	case LeafZoneOpIntLe:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return true
-		}
-		return c.mins[id] <= expr.Hi
-	case LeafZoneOpIntGt:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return true
-		}
-		return expr.Lo != math.MaxInt64 && c.maxs[id] > expr.Lo
-	case LeafZoneOpIntGe:
-		c, ok := t.intCol(expr.Col)
-		if !ok {
-			return true
-		}
-		return c.maxs[id] >= expr.Lo
+		lo, hi, valid := intExprRange(expr)
+		return valid && c.maxs[id] >= lo && c.mins[id] <= hi
 	case LeafZoneOpIntIn:
 		c, ok := t.intCol(expr.Col)
 		if !ok {
@@ -605,15 +478,8 @@ func (p *LeafZonePruner) leafMayMatch(t *LeafZoneTable, id uint32, expr LeafZone
 		if !ok {
 			return true
 		}
-		lo8 := uint64(0)
-		if len(expr.ByteLo) > 0 {
-			lo8 = zoneBytesPrefix8(expr.ByteLo)
-		}
-		hi8 := uint64(math.MaxUint64)
-		if len(expr.ByteHi) > 0 {
-			hi8 = zoneBytesPrefix8(expr.ByteHi)
-		}
-		return lo8 <= hi8 && c.max8s[id] >= lo8 && c.min8s[id] <= hi8
+		lo8, hi8, valid := bytesExprRange(expr)
+		return valid && c.max8s[id] >= lo8 && c.min8s[id] <= hi8
 	case LeafZoneOpBytesIn:
 		c, ok := t.byteCol(expr.Col)
 		if !ok {

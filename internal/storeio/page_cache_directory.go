@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"math/bits"
 	"sync/atomic"
 )
 
@@ -187,6 +188,25 @@ func (c *PageCache) dropStripe(i int) {
 }
 
 // --- S3-FIFO scan-resistant eviction wired onto PageCache frames ---
+
+const (
+	s3TableEmpty uint32 = 0
+	s3TableTomb  uint32 = ^uint32(0)
+)
+
+func s3MixHash(k uint64) uint64 {
+	k ^= k >> 30
+	k *= 0xbf58476d1ce4e5b9
+	k ^= k >> 27
+	k *= 0x94d049bb133111eb
+	k ^= k >> 31
+	return k
+}
+
+func s3TableSize(n int) int {
+	need := max(8, n*2)
+	return 1 << bits.Len(uint(need-1))
+}
 
 func pageCacheGhostKey(key pageCacheKey) uint64 {
 	h := s3MixHash(key.offset ^ (key.logicalID * 0x9e3779b97f4a7c15))
@@ -403,20 +423,8 @@ func (c *PageCache) reserveS3FIFOLocked(span int) (int, bool) {
 			c.s3GhostPushLocked(pageCacheGhostKey(key), activeCap)
 			c.evictions++
 			c.s3.smallEvicts++
-			if c.reservedSlots+span <= c.maxActiveSlots {
-				if start, got := c.blocks.take(span); got {
-					if shrunk {
-						c.reclaimUncoveredSlotsLocked(index, evictedSpan, start, span, pageSize)
-					}
-					return start, true
-				}
-			}
-			if shrunk && evictedSpan > 0 {
-				startByte := index * pageSize
-				endByte := startByte + evictedSpan*pageSize
-				if endByte <= len(c.arena) {
-					reclaimArena(c.arena[startByte:endByte])
-				}
+			if start, got := c.finishEvictedReserveLocked(index, evictedSpan, span, pageSize, shrunk); got {
+				return start, true
 			}
 			continue
 		}
@@ -435,20 +443,8 @@ func (c *PageCache) reserveS3FIFOLocked(span int) (int, bool) {
 		frame.lock.Unlock()
 		c.evictions++
 		c.s3.mainEvicts++
-		if c.reservedSlots+span <= c.maxActiveSlots {
-			if start, got := c.blocks.take(span); got {
-				if shrunk {
-					c.reclaimUncoveredSlotsLocked(index, evictedSpan, start, span, pageSize)
-				}
-				return start, true
-			}
-		}
-		if shrunk && evictedSpan > 0 {
-			startByte := index * pageSize
-			endByte := startByte + evictedSpan*pageSize
-			if endByte <= len(c.arena) {
-				reclaimArena(c.arena[startByte:endByte])
-			}
+		if start, got := c.finishEvictedReserveLocked(index, evictedSpan, span, pageSize, shrunk); got {
+			return start, true
 		}
 	}
 	return 0, false

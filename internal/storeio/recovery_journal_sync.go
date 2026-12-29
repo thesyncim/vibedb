@@ -112,14 +112,41 @@ func (rj *RecoveryJournal) writeEncoded(
 	return n, nil
 }
 
-func roundUpRecoveryCapacity(capacity, sector uint64) (uint64, bool) {
-	if capacity == 0 || capacity > RecoveryJournalMaxCapacityBytes || sector == 0 {
+func (rj *RecoveryJournal) commitHeader(next RecoveryJournalHeader, powerSafe, ordered bool) error {
+	slot := rj.headerSlot ^ 1
+	if err := rj.writeHeader(slot, next); err != nil {
+		return err
+	}
+	sync := rj.journalSync
+	if powerSafe {
+		sync = rj.journalDataSync
+	}
+	if ordered {
+		sync = rj.journalBarrier
+	}
+	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
+		return err
+	}
+	rj.header = next
+	rj.headerSlot = slot
+	return nil
+}
+
+func alignRecoveryUp(target, limit, sector uint64) (uint64, bool) {
+	if sector == 0 || target > limit {
 		return 0, false
 	}
-	if remainder := capacity % sector; remainder != 0 {
-		return checkedSizeAdd(capacity, sector-remainder, RecoveryJournalMaxCapacityBytes)
+	if rem := target % sector; rem != 0 {
+		return checkedSizeAdd(target, sector-rem, limit)
 	}
-	return capacity, true
+	return target, true
+}
+
+func roundUpRecoveryCapacity(capacity, sector uint64) (uint64, bool) {
+	if capacity == 0 {
+		return 0, false
+	}
+	return alignRecoveryUp(capacity, RecoveryJournalMaxCapacityBytes, sector)
 }
 
 func nextAdaptiveJournalCapacity(current, needed, maxCap, sector uint64) (uint64, bool) {
@@ -491,19 +518,9 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 	}
 	next.RecycleCount++
 	rj.imageEpoch.Add(1)
-	slot := rj.headerSlot ^ 1
-	if err := rj.writeHeader(slot, next); err != nil {
+	if err := rj.commitHeader(next, powerSafe, false); err != nil {
 		return err
 	}
-	sync := rj.journalSync
-	if powerSafe {
-		sync = rj.journalDataSync
-	}
-	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
-		return err
-	}
-	rj.header = next
-	rj.headerSlot = slot
 	if cap(rj.scratch) > max(int(target), 64<<10) {
 		rj.scratch = make([]byte, RecoveryJournalHeaderSize)
 	}
@@ -801,22 +818,9 @@ func (rj *RecoveryJournal) recycleHeader(
 	}
 	next.RecycleCount++
 	rj.imageEpoch.Add(1)
-	slot := rj.headerSlot ^ 1
-	if err := rj.writeHeader(slot, next); err != nil {
+	if err := rj.commitHeader(next, powerSafe, ordered); err != nil {
 		return err
 	}
-	sync := rj.journalSync
-	if powerSafe {
-		sync = rj.journalDataSync
-	}
-	if ordered {
-		sync = rj.journalBarrier
-	}
-	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
-		return err
-	}
-	rj.header = next
-	rj.headerSlot = slot
 	rj.foldOnReplay = false
 	rj.imageAnchor = nil
 	rj.cursor = 0

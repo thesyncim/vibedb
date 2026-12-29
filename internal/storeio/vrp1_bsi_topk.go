@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"slices"
 )
@@ -262,17 +263,7 @@ func emitBMNulls(dst []BSITopKEntry, bm []byte, base, totalRows uint32, need int
 	return dst, need
 }
 
-func readU64LE(b []byte, off int) uint64 {
-	_ = b[off+7]
-	return uint64(b[off]) |
-		uint64(b[off+1])<<8 |
-		uint64(b[off+2])<<16 |
-		uint64(b[off+3])<<24 |
-		uint64(b[off+4])<<32 |
-		uint64(b[off+5])<<40 |
-		uint64(b[off+6])<<48 |
-		uint64(b[off+7])<<56
-}
+func readU64LE(b []byte, off int) uint64 { return binary.LittleEndian.Uint64(b[off:]) }
 
 func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, desc bool, sc *BSITopKScratch) []BSITopKEntry {
 	if k <= 0 {
@@ -467,45 +458,46 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 	}
 
 	// Extract strictly-better rows (if any), reconstructing ONLY those <= k values.
+	loadSlices := func(key uint16) {
+		limit := bw
+		if live == 1 {
+			limit = cachedLow
+			cachedLow = 0
+		}
+		for b := range limit {
+			sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+		}
+	}
+	reconstructBM := func(bm []byte, key uint16, limit int) int {
+		loadSlices(key)
+		base := uint32(key) << 16
+		minU := uint64(v.minVal)
+		emitted := 0
+		for w := 0; w < 1024 && (limit < 0 || emitted < limit); w++ {
+			word := readU64LE(bm, w*8)
+			for word != 0 && (limit < 0 || emitted < limit) {
+				bit := bits.TrailingZeros64(word)
+				local := (w << 6) + bit
+				byteIdx, bitMask := local>>3, byte(1)<<uint(local&7)
+				var u uint64
+				for b := range bw {
+					if sb := sc.slicePtrs[b]; sb != nil && (sb[byteIdx]&bitMask) != 0 {
+						u |= uint64(1) << uint(b)
+					}
+				}
+				dst = append(dst, BSITopKEntry{RowID: base + uint32(local), Value: int64(minU + u)})
+				emitted++
+				word &= word - 1
+			}
+		}
+		return emitted
+	}
 	strictStart := len(dst)
 	if hasStrict {
 		for i := range live {
-			key := sc.chunkKeys[i]
 			wBM := sc.winBM[i][:]
-			if rpBitmapPopCount(wBM) == 0 {
-				continue
-			}
-			if live == 1 {
-				for b := range cachedLow {
-					sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
-				}
-				cachedLow = 0
-			} else {
-				for b := range bw {
-					sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
-				}
-			}
-			base := uint32(key) << 16
-			minU := uint64(v.minVal)
-			for w := range 1024 {
-				word := readU64LE(wBM, w*8)
-				for word != 0 {
-					bit := bits.TrailingZeros64(word)
-					local := (w << 6) + bit
-					byteIdx := local >> 3
-					bitMask := byte(1) << uint(local&7)
-					var u uint64
-					for b := range bw {
-						if sb := sc.slicePtrs[b]; sb != nil && (sb[byteIdx]&bitMask) != 0 {
-							u |= uint64(1) << uint(b)
-						}
-					}
-					dst = append(dst, BSITopKEntry{
-						RowID: base + uint32(local),
-						Value: int64(minU + u),
-					})
-					word &= word - 1
-				}
+			if rpBitmapPopCount(wBM) > 0 {
+				reconstructBM(wBM, sc.chunkKeys[i], -1)
 			}
 		}
 	}
@@ -521,52 +513,18 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 			}
 			key := sc.chunkKeys[i]
 			cBM := sc.curBM[i][:]
-			base := uint32(key) << 16
 			if earlyStop && bw > 0 {
-				if live == 1 {
-					for b := range cachedLow {
-						sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
-					}
-					cachedLow = 0
-				} else {
-					for b := range bw {
-						sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
-					}
-				}
-				minU := uint64(v.minVal)
-				for w := 0; w < 1024 && rem > 0; w++ {
-					word := readU64LE(cBM, w*8)
-					for word != 0 && rem > 0 {
-						bit := bits.TrailingZeros64(word)
-						local := (w << 6) + bit
-						byteIdx := local >> 3
-						bitMask := byte(1) << uint(local&7)
-						var u uint64
-						for b := range bw {
-							if sb := sc.slicePtrs[b]; sb != nil && (sb[byteIdx]&bitMask) != 0 {
-								u |= uint64(1) << uint(b)
-							}
-						}
-						dst = append(dst, BSITopKEntry{
-							RowID: base + uint32(local),
-							Value: int64(minU + u),
-						})
-						rem--
-						word &= word - 1
-					}
-				}
-			} else {
-				for w := 0; w < 1024 && rem > 0; w++ {
-					word := readU64LE(cBM, w*8)
-					for word != 0 && rem > 0 {
-						bit := bits.TrailingZeros64(word)
-						dst = append(dst, BSITopKEntry{
-							RowID: base + uint32((w<<6)+bit),
-							Value: threshVal,
-						})
-						rem--
-						word &= word - 1
-					}
+				rem -= reconstructBM(cBM, key, rem)
+				continue
+			}
+			base := uint32(key) << 16
+			for w := 0; w < 1024 && rem > 0; w++ {
+				word := readU64LE(cBM, w*8)
+				for word != 0 && rem > 0 {
+					bit := bits.TrailingZeros64(word)
+					dst = append(dst, BSITopKEntry{RowID: base + uint32((w<<6)+bit), Value: threshVal})
+					rem--
+					word &= word - 1
 				}
 			}
 		}
@@ -586,34 +544,12 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 				}
 				win[j+1] = cur
 			}
-		} else if desc {
-			slices.SortFunc(win, func(a, b BSITopKEntry) int {
-				if a.Value != b.Value {
-					if a.Value > b.Value {
-						return -1
-					}
-					return 1
-				}
-				if a.RowID < b.RowID {
-					return -1
-				}
-				if a.RowID > b.RowID {
-					return 1
-				}
-				return 0
-			})
 		} else {
 			slices.SortFunc(win, func(a, b BSITopKEntry) int {
-				if a.Value != b.Value {
-					if a.Value < b.Value {
-						return -1
-					}
-					return 1
-				}
-				if a.RowID < b.RowID {
+				if topKEntryLess(a, b, desc) {
 					return -1
 				}
-				if a.RowID > b.RowID {
+				if topKEntryLess(b, a, desc) {
 					return 1
 				}
 				return 0

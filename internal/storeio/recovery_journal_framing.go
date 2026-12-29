@@ -849,10 +849,10 @@ func validateRecoveryRecord(rec RecoveryRecord) error {
 			return recoveryJournalSemanticError("invalid field-delta value")
 		}
 		return nil
-	case recoveryRecordKindBatch:
+	case recoveryRecordKindBatch, recoveryRecordKindConditionalBatch:
 		if !recoveryBatchEntriesAllowed(rec.Kind, rec.Entries) {
 			return recoveryJournalSemanticError(
-				"atomic batch entries are not canonical unique-key order",
+				"batch entries are not canonical unique-key order",
 			)
 		}
 		return nil
@@ -872,13 +872,6 @@ func validateRecoveryRecord(rec RecoveryRecord) error {
 					"unsupported delta-batch entry",
 				)
 			}
-		}
-		return nil
-	case recoveryRecordKindConditionalBatch:
-		if !recoveryBatchEntriesAllowed(rec.Kind, rec.Entries) {
-			return recoveryJournalSemanticError(
-				"conditional batch entries are not canonical unique-key order",
-			)
 		}
 		return nil
 	default:

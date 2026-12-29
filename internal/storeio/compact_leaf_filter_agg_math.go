@@ -148,6 +148,67 @@ func sumMinMaxPacked32Scalar(data []byte, count int) (sum uint64, mn, mx uint64)
 	return sum, mn, mx
 }
 
+func forGroupOps(specs []LeafAggSpec, groupMask uint32) (allInt, needSum, needMin, needMax bool) {
+	allInt = true
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		switch specs[idx].Op {
+		case LeafAggCount:
+		case LeafAggSumInt:
+			needSum = true
+		case LeafAggMinInt:
+			needMin = true
+		case LeafAggMaxInt:
+			needMax = true
+		default:
+			allInt = false
+		}
+	}
+	return allInt, needSum, needMin, needMax
+}
+
+func finalizeFORSum(fBase int64, count int, sumD uint64, checkedSum int64, useSafe bool) (int64, bool) {
+	if !useSafe {
+		return checkedSum, true
+	}
+	if sumD > math.MaxInt64 {
+		return 0, false
+	}
+	baseSum, good := checkedMulAddInt64(0, fBase, count)
+	if !good {
+		return 0, false
+	}
+	return checkedAddInt64(baseSum, int64(sumD))
+}
+
+func commitFORDeltaGroupAggs(
+	specs []LeafAggSpec, acc []LeafAggAcc, groupMask uint32,
+	fBase int64, count int, sumD, minD, maxD uint64, checkedSum int64,
+	needSum, useSafe bool,
+) bool {
+	var finalSum int64
+	if needSum {
+		var ok bool
+		finalSum, ok = finalizeFORSum(fBase, count, sumD, checkedSum, useSafe)
+		if !ok {
+			return false
+		}
+	}
+	return commitFORGroupAggs(specs, acc, groupMask, count, int64(uint64(fBase)+minD), int64(uint64(fBase)+maxD), finalSum, needSum)
+}
+
+func readPackedFORWord(packed []byte, width, idx int) uint64 {
+	switch width {
+	case 8:
+		return uint64(packed[idx])
+	case 16:
+		return uint64(binary.LittleEndian.Uint16(packed[idx*2:]))
+	default:
+		return uint64(binary.LittleEndian.Uint32(packed[idx*4:]))
+	}
+}
+
 // fusedFORPredAgg evaluates a single non-negated int equality/range predicate
 // and accumulates all int aggs in groupMask on the exact same bare FOR column
 // in one branch-lean pass with zero intermediate bitmasks.
@@ -214,19 +275,7 @@ func (st *compactStreamView) fusedFORPredAgg(
 	}
 	span := hiD - loD
 
-	var needSum, needMin, needMax bool
-	for gm := groupMask; gm != 0; {
-		idx := bits.TrailingZeros32(gm)
-		gm &= gm - 1
-		switch specs[idx].Op {
-		case LeafAggSumInt:
-			needSum = true
-		case LeafAggMinInt:
-			needMin = true
-		case LeafAggMaxInt:
-			needMax = true
-		}
-	}
+	_, needSum, needMin, needMax := forGroupOps(specs, groupMask)
 	// Only accumulate delta sums without per-row overflow checks when max sum fits in uint64 safely.
 	safeBatchSum := width <= 32 && uint64(n) <= (1<<24)
 	var sumD uint64
@@ -239,15 +288,7 @@ func (st *compactStreamView) fusedFORPredAgg(
 		matched, sumD, minD, maxHit, hasVal = n, 0, 0, 0, n > 0
 	} else if width == 8 || width == 16 || width == 32 {
 		for i := range n {
-			var d uint64
-			switch width {
-			case 8:
-				d = uint64(packed[i])
-			case 16:
-				d = uint64(binary.LittleEndian.Uint16(packed[i*2:]))
-			default:
-				d = uint64(binary.LittleEndian.Uint32(packed[i*4:]))
-			}
+			d := readPackedFORWord(packed, width, i)
 			if d-loD <= span {
 				matched++
 				sumD += d
@@ -291,26 +332,7 @@ func (st *compactStreamView) fusedFORPredAgg(
 	if !hasVal {
 		return 0, true, true
 	}
-	var finalSum int64
-	if needSum {
-		if safeBatchSum || width == 0 {
-			if sumD > math.MaxInt64 {
-				return 0, true, false
-			}
-			var good bool
-			finalSum, good = checkedMulAddInt64(0, fBase, matched)
-			if !good {
-				return 0, true, false
-			}
-			finalSum, good = checkedAddInt64(finalSum, int64(sumD))
-			if !good {
-				return 0, true, false
-			}
-		} else {
-			finalSum = checkedSum
-		}
-	}
-	if !commitFORGroupAggs(specs, acc, groupMask, matched, int64(uint64(fBase)+minD), int64(uint64(fBase)+maxHit), finalSum, needSum) {
+	if !commitFORDeltaGroupAggs(specs, acc, groupMask, fBase, matched, sumD, minD, maxHit, checkedSum, needSum, safeBatchSum || width == 0) {
 		return 0, true, false
 	}
 	return matched, true, true

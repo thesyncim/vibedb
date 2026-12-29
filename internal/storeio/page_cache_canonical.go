@@ -17,6 +17,106 @@ var (
 	ErrCanonicalPageChanged = errors.New("vibedb: canonical Store page changed during materialization")
 )
 
+func (c *PageCache) validateCanonicalSwap(
+	ref PageRef, expected, target []byte, dirtyGeneration uint64,
+) (pageCacheKey, PageHeader, []byte, error) {
+	if c == nil {
+		return pageCacheKey{}, PageHeader{}, nil, ErrPageCacheClosed
+	}
+	key, err := c.validateRef(ref)
+	if err != nil || dirtyGeneration <= ref.Generation ||
+		len(expected) < int(ref.Length) || len(target) < int(ref.Length) {
+		return pageCacheKey{}, PageHeader{}, nil, fmt.Errorf("%w: canonical reference, generation, or bytes", ErrPageCacheReference)
+	}
+	expected = expected[:int(ref.Length)]
+	target = target[:int(ref.Length)]
+	expectedHeader, _, err := OpenPage(expected)
+	if err != nil {
+		return pageCacheKey{}, PageHeader{}, nil, err
+	}
+	targetHeader, targetPayload, err := OpenPage(target)
+	if err != nil {
+		return pageCacheKey{}, PageHeader{}, nil, err
+	}
+	if !expectedHeader.matches(c.options.StoreID, ref) ||
+		!targetHeader.matches(c.options.StoreID, ref) {
+		return pageCacheKey{}, PageHeader{}, nil, fmt.Errorf("%w: canonical image identity does not match reference", ErrPageCacheReference)
+	}
+	if c.options.ValidateLoaded != nil {
+		err = c.options.ValidateLoaded(targetHeader, targetPayload, ref)
+	} else if c.options.Validate != nil {
+		err = c.options.Validate(target, ref)
+	}
+	if err != nil {
+		return pageCacheKey{}, PageHeader{}, nil, err
+	}
+	return key, targetHeader, target, nil
+}
+
+func (c *PageCache) swapCanonicalDirty(
+	ref PageRef, before, after []byte, dirtyGeneration uint64, restore bool,
+) error {
+	expected, target := before, after
+	busyErr := ErrCanonicalPageBusy
+	if restore {
+		expected, target = after, before
+		busyErr = ErrCanonicalPageChanged
+	}
+	key, targetHeader, targetImg, err := c.validateCanonicalSwap(ref, expected, target, dirtyGeneration)
+	if err != nil {
+		return err
+	}
+	expectedImg := expected[:int(ref.Length)]
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing.Load() || c.closed {
+		return ErrPageCacheClosed
+	}
+	index, ok := c.lookupLocked(cacheKeyHash(key), key)
+	if !ok {
+		return busyErr
+	}
+	frame := c.frameAt(index)
+	frame.lock.Lock()
+	defer frame.lock.Unlock()
+	eligible := frame.state.Load() == uint32(pageCacheReady) && !c.framePinned(index, frame)
+	if restore {
+		eligible = eligible && frame.dirty == dirtyGeneration
+	} else {
+		eligible = eligible && frame.dirty == 0 && frame.flags.Load()&(pageCacheFrameWritePinned|pageCacheFrameDoomed) == 0
+	}
+	if !eligible {
+		return busyErr
+	}
+	frame.state.Store(pageCacheExclusive)
+	if !c.drainFramePins(index, frame) || c.framePinned(index, frame) {
+		frame.state.Store(pageCacheReady)
+		return busyErr
+	}
+	page := c.extentBytes(index, ref.Length)
+	if !bytes.Equal(page, expectedImg) {
+		frame.state.Store(pageCacheReady)
+		return ErrCanonicalPageChanged
+	}
+	copy(page, targetImg)
+	frame.payloadLength = targetHeader.PayloadLength
+	frame.referenced.Store(true)
+	if restore {
+		frame.dirty = 0
+		c.dirtyBytes -= uint64(frame.length())
+		c.dischargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
+		c.removeDirtyFrameLocked(index)
+	} else {
+		frame.dirty = dirtyGeneration
+		c.dirtyBytes += uint64(frame.length())
+		c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
+		c.recordDirtyFrameLocked(index)
+	}
+	frame.state.Store(pageCacheReady)
+	return nil
+}
+
 // ReplaceCanonicalDirty atomically swaps one clean, unpinned resident page to
 // an encoded after-image without changing its PageRef. It is a writer-only
 // operation for recovery-journaled canonical materialization. Ordinary reads
@@ -29,80 +129,7 @@ var (
 func (c *PageCache) ReplaceCanonicalDirty(
 	ref PageRef, before, after []byte, dirtyGeneration uint64,
 ) error {
-	if c == nil {
-		return ErrPageCacheClosed
-	}
-	key, err := c.validateRef(ref)
-	if err != nil || dirtyGeneration <= ref.Generation ||
-		len(before) < int(ref.Length) || len(after) < int(ref.Length) {
-		return fmt.Errorf("%w: canonical reference, generation, or bytes", ErrPageCacheReference)
-	}
-	before = before[:int(ref.Length)]
-	after = after[:int(ref.Length)]
-	beforeHeader, _, err := OpenPage(before)
-	if err != nil {
-		return err
-	}
-	afterHeader, afterPayload, err := OpenPage(after)
-	if err != nil {
-		return err
-	}
-	if !beforeHeader.matches(c.options.StoreID, ref) ||
-		!afterHeader.matches(c.options.StoreID, ref) {
-		return fmt.Errorf("%w: canonical image identity does not match reference", ErrPageCacheReference)
-	}
-	if c.options.ValidateLoaded != nil {
-		if err := c.options.ValidateLoaded(afterHeader, afterPayload, ref); err != nil {
-			return err
-		}
-	} else if c.options.Validate != nil {
-		if err := c.options.Validate(after, ref); err != nil {
-			return err
-		}
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing.Load() || c.closed {
-		return ErrPageCacheClosed
-	}
-	index, ok := c.lookupLocked(cacheKeyHash(key), key)
-	if !ok {
-		return ErrCanonicalPageBusy
-	}
-	frame := c.frameAt(index)
-	frame.lock.Lock()
-	defer frame.lock.Unlock()
-	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 ||
-		frame.flags.Load()&(pageCacheFrameWritePinned|pageCacheFrameDoomed) != 0 ||
-		c.framePinned(index, frame) {
-		return ErrCanonicalPageBusy
-	}
-	// Lock-free pins announce before validating, so a reader can validate
-	// against this ready frame after the check above and read torn bytes
-	// during the copy below. Exclude new validators with the exclusive
-	// state first, then drain: the drain observes every pre-exclusion
-	// announcement (they abort on the exclusive state, or finish a bounded
-	// read), and key/dirty cannot move under c.mu plus the frame lock.
-	frame.state.Store(pageCacheExclusive)
-	if !c.drainFramePins(index, frame) || c.framePinned(index, frame) {
-		frame.state.Store(pageCacheReady)
-		return ErrCanonicalPageBusy
-	}
-	page := c.extentBytes(index, ref.Length)
-	if !bytes.Equal(page, before) {
-		frame.state.Store(pageCacheReady)
-		return ErrCanonicalPageChanged
-	}
-	copy(page, after)
-	frame.payloadLength = afterHeader.PayloadLength
-	frame.dirty = dirtyGeneration
-	frame.referenced.Store(true)
-	c.dirtyBytes += uint64(frame.length())
-	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	c.recordDirtyFrameLocked(index)
-	frame.state.Store(pageCacheReady)
-	return nil
+	return c.swapCanonicalDirty(ref, before, after, dirtyGeneration, false)
 }
 
 // RestoreCanonicalDirty reverses the exact successful replacement identified
@@ -112,70 +139,5 @@ func (c *PageCache) ReplaceCanonicalDirty(
 func (c *PageCache) RestoreCanonicalDirty(
 	ref PageRef, before, after []byte, dirtyGeneration uint64,
 ) error {
-	if c == nil {
-		return ErrPageCacheClosed
-	}
-	key, err := c.validateRef(ref)
-	if err != nil || dirtyGeneration <= ref.Generation ||
-		len(before) < int(ref.Length) || len(after) < int(ref.Length) {
-		return fmt.Errorf("%w: canonical rollback reference, generation, or bytes", ErrPageCacheReference)
-	}
-	before = before[:int(ref.Length)]
-	after = after[:int(ref.Length)]
-	header, beforePayload, err := OpenPage(before)
-	if err != nil {
-		return err
-	}
-	if !header.matches(c.options.StoreID, ref) {
-		return fmt.Errorf("%w: canonical rollback identity does not match reference", ErrPageCacheReference)
-	}
-	afterHeader, _, err := OpenPage(after)
-	if err != nil || !afterHeader.matches(c.options.StoreID, ref) {
-		return fmt.Errorf("%w: canonical replacement identity does not match reference", ErrPageCacheReference)
-	}
-	if c.options.ValidateLoaded != nil {
-		if err := c.options.ValidateLoaded(header, beforePayload, ref); err != nil {
-			return err
-		}
-	} else if c.options.Validate != nil {
-		if err := c.options.Validate(before, ref); err != nil {
-			return err
-		}
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing.Load() || c.closed {
-		return ErrPageCacheClosed
-	}
-	index, ok := c.lookupLocked(cacheKeyHash(key), key)
-	if !ok {
-		return ErrCanonicalPageChanged
-	}
-	frame := c.frameAt(index)
-	frame.lock.Lock()
-	defer frame.lock.Unlock()
-	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != dirtyGeneration || c.framePinned(index, frame) {
-		return ErrCanonicalPageChanged
-	}
-	// Same lock-free exclusion as the replace path: new validators must see
-	// the exclusive state before this rollback copy becomes visible.
-	frame.state.Store(pageCacheExclusive)
-	if !c.drainFramePins(index, frame) || c.framePinned(index, frame) {
-		frame.state.Store(pageCacheReady)
-		return ErrCanonicalPageChanged
-	}
-	if !bytes.Equal(c.extentBytes(index, ref.Length), after) {
-		frame.state.Store(pageCacheReady)
-		return ErrCanonicalPageChanged
-	}
-	copy(c.extentBytes(index, ref.Length), before)
-	frame.payloadLength = header.PayloadLength
-	frame.dirty = 0
-	frame.referenced.Store(true)
-	c.dirtyBytes -= uint64(frame.length())
-	c.dischargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	c.removeDirtyFrameLocked(index)
-	frame.state.Store(pageCacheReady)
-	return nil
+	return c.swapCanonicalDirty(ref, before, after, dirtyGeneration, true)
 }

@@ -2,6 +2,42 @@ package storeio
 
 import "encoding/binary"
 
+func decodeAlphabet8(dst8 []byte, packed uint64, width int, mask uint64, alphaLen int, base byte, alpha []byte) bool {
+	u := uint(width)
+	var codes [8]int
+	hi := 0
+	for k := range 8 {
+		c := int((packed >> (uint(k) * u)) & mask)
+		codes[k] = c
+		if c > hi {
+			hi = c
+		}
+	}
+	if hi >= alphaLen {
+		return false
+	}
+	if alpha == nil {
+		for k := range 8 {
+			dst8[k] = base + byte(codes[k])
+		}
+	} else {
+		for k := range 8 {
+			dst8[k] = alpha[codes[k]]
+		}
+	}
+	return true
+}
+
+func readAlphabetCode(data []byte, bit, width int, mask uint64, alphaLen int) (uint64, bool) {
+	var code uint64
+	if (bit>>3)+8 <= len(data) {
+		code = (binary.LittleEndian.Uint64(data[bit>>3:]) >> uint(bit&7)) & mask
+	} else {
+		code = compactReadBits(data, bit, width)
+	}
+	return code, int(code) < alphaLen
+}
+
 func readScanExtBits(data []byte, width uint8, mask uint64, ordinal int) (uint64, bool) {
 	w := int(width)
 	if w == 0 {
@@ -258,20 +294,9 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 							bit += 40
 							continue
 						}
-						a := int(packed & mask)
-						b := int(packed >> uint(width) & mask)
-						c := int(packed >> uint(2*width) & mask)
-						d := int(packed >> uint(3*width) & mask)
-						e := int(packed >> uint(4*width) & mask)
-						g := int(packed >> uint(5*width) & mask)
-						h := int(packed >> uint(6*width) & mask)
-						j := int(packed >> uint(7*width) & mask)
-						if max(a, b, c, d, e, g, h, j) >= alphaLen {
+						if !decodeAlphabet8(out[pos+char:pos+char+8], packed, width, mask, alphaLen, base, nil) {
 							return out, pos, false
 						}
-						dst8 := out[pos+char : pos+char+8]
-						dst8[0], dst8[1], dst8[2], dst8[3] = base+byte(a), base+byte(b), base+byte(c), base+byte(d)
-						dst8[4], dst8[5], dst8[6], dst8[7] = base+byte(e), base+byte(g), base+byte(h), base+byte(j)
 						char += 8
 						bit += 8 * width
 					}
@@ -287,14 +312,8 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 						char = length
 					}
 					for ; char < length; char++ {
-						byteAt := bit >> 3
-						var code uint64
-						if byteAt+8 <= dataLen {
-							code = (binary.LittleEndian.Uint64(data[byteAt:]) >> uint(bit&7)) & mask
-						} else {
-							code = compactReadBits(data, bit, width)
-						}
-						if int(code) >= alphaLen {
+						code, ok := readAlphabetCode(data, bit, width, mask, alphaLen)
+						if !ok {
 							return out, pos, false
 						}
 						out[pos+char] = base + byte(code)
@@ -303,32 +322,15 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				} else {
 					for char+8 <= length && bit>>3+8 <= dataLen {
 						packed := binary.LittleEndian.Uint64(data[bit>>3:]) >> uint(bit&7)
-						a := int(packed & mask)
-						b := int(packed >> uint(width) & mask)
-						c := int(packed >> uint(2*width) & mask)
-						d := int(packed >> uint(3*width) & mask)
-						e := int(packed >> uint(4*width) & mask)
-						g := int(packed >> uint(5*width) & mask)
-						h := int(packed >> uint(6*width) & mask)
-						j := int(packed >> uint(7*width) & mask)
-						if max(a, b, c, d, e, g, h, j) >= alphaLen {
+						if !decodeAlphabet8(out[pos+char:pos+char+8], packed, width, mask, alphaLen, 0, alpha) {
 							return out, pos, false
 						}
-						dst8 := out[pos+char : pos+char+8]
-						dst8[0], dst8[1], dst8[2], dst8[3] = alpha[a], alpha[b], alpha[c], alpha[d]
-						dst8[4], dst8[5], dst8[6], dst8[7] = alpha[e], alpha[g], alpha[h], alpha[j]
 						char += 8
 						bit += 8 * width
 					}
 					for ; char < length; char++ {
-						byteAt := bit >> 3
-						var code uint64
-						if byteAt+8 <= dataLen {
-							code = (binary.LittleEndian.Uint64(data[byteAt:]) >> uint(bit&7)) & mask
-						} else {
-							code = compactReadBits(data, bit, width)
-						}
-						if int(code) >= alphaLen {
+						code, ok := readAlphabetCode(data, bit, width, mask, alphaLen)
+						if !ok {
 							return out, pos, false
 						}
 						out[pos+char] = alpha[code]

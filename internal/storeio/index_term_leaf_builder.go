@@ -759,10 +759,7 @@ func indexTermLeafGlobalDirectKind(flags uint16) byte {
 	}
 }
 
-func indexTermLeafGlobalDirectBytes(
-	kind byte,
-	terms []indexTermLeafDerivedTerm,
-) int {
+func indexTermLeafDirectBlockLayoutBytes(kind byte, baseTile uint32, count int) int {
 	bytesPerTerm := 2
 	switch kind {
 	case indexTermLeafDirectN1Contiguous:
@@ -770,21 +767,54 @@ func indexTermLeafGlobalDirectBytes(
 	case indexTermLeafDirectN2Contiguous:
 		bytesPerTerm = 18
 	case indexTermLeafDirectN1SameChunk:
-		return 1 + indexTermLeafUvarintBytes(
-			uint64(terms[0].postings[0].tileID),
-		) + 1 + len(terms)*8
+		return 1 + indexTermLeafUvarintBytes(uint64(baseTile)) + 1 + count*8
 	case indexTermLeafDirect1SameRow:
-		return 1 + indexTermLeafUvarintBytes(
-			uint64(terms[0].postings[0].tileID),
-		) + 2
+		return 1 + indexTermLeafUvarintBytes(uint64(baseTile)) + 2
 	case indexTermLeafDirectN1SameMask:
-		return 1 + indexTermLeafUvarintBytes(
-			uint64(terms[0].postings[0].tileID),
-		) + 9
+		return 1 + indexTermLeafUvarintBytes(uint64(baseTile)) + 9
 	}
-	return 1 + indexTermLeafUvarintBytes(
-		uint64(terms[0].postings[0].tileID),
-	) + len(terms)*bytesPerTerm
+	return 1 + indexTermLeafUvarintBytes(uint64(baseTile)) + count*bytesPerTerm
+}
+
+func indexTermLeafGlobalDirectBytes(
+	kind byte,
+	terms []indexTermLeafDerivedTerm,
+) int {
+	return indexTermLeafDirectBlockLayoutBytes(kind, terms[0].postings[0].tileID, len(terms))
+}
+
+func appendIndexTermLeafDirectHeader(dst []byte, position int, kind byte, first *indexTermLeafDerivedPosting) (int, bool) {
+	dst[position] = kind
+	position++
+	position += putIndexTermLeafUvarint(dst[position:], uint64(first.tileID))
+	switch kind {
+	case indexTermLeafDirect1SameRow:
+		row := int(first.direct[0].Chunk)*64 + bits.TrailingZeros64(first.direct[0].Bits)
+		binary.LittleEndian.PutUint16(dst[position:position+2], uint16(row))
+		return position + 2, true
+	case indexTermLeafDirectN1SameMask:
+		mask := first.direct[0]
+		dst[position] = mask.Chunk
+		binary.LittleEndian.PutUint64(dst[position+1:position+9], mask.Bits)
+		return position + 9, true
+	}
+	return position, false
+}
+
+func appendIndexTermLeafDirectItem(dst []byte, position int, kind byte, posting *indexTermLeafDerivedPosting) int {
+	switch kind {
+	case indexTermLeafDirect1Contiguous:
+		row := int(posting.direct[0].Chunk)*64 + bits.TrailingZeros64(posting.direct[0].Bits)
+		binary.LittleEndian.PutUint16(dst[position:position+2], uint16(row))
+		return position + 2
+	case indexTermLeafDirectN1Contiguous, indexTermLeafDirectN2Contiguous:
+		for mask := 0; mask < int(posting.directCount); mask++ {
+			dst[position] = posting.direct[mask].Chunk
+			binary.LittleEndian.PutUint64(dst[position+1:position+9], posting.direct[mask].Bits)
+			position += 9
+		}
+	}
+	return position
 }
 
 func appendIndexTermLeafGlobalDirect(
@@ -793,61 +823,25 @@ func appendIndexTermLeafGlobalDirect(
 	kind byte,
 	terms []indexTermLeafDerivedTerm,
 ) int {
-	dst[position] = kind
-	position++
-	position += putIndexTermLeafUvarint(
-		dst[position:], uint64(terms[0].postings[0].tileID),
-	)
 	if kind == indexTermLeafDirectN1SameChunk {
+		dst[position] = kind
+		position++
+		position += putIndexTermLeafUvarint(dst[position:], uint64(terms[0].postings[0].tileID))
 		dst[position] = terms[0].postings[0].direct[0].Chunk
 		position++
 		position += indexTermLeafAlign8Padding(position)
 		for i := range terms {
-			binary.LittleEndian.PutUint64(
-				dst[position:position+8],
-				terms[i].postings[0].direct[0].Bits,
-			)
+			binary.LittleEndian.PutUint64(dst[position:position+8], terms[i].postings[0].direct[0].Bits)
 			position += 8
 		}
 		return position
 	}
-	if kind == indexTermLeafDirect1SameRow {
-		posting := &terms[0].postings[0]
-		row := int(posting.direct[0].Chunk)*64 +
-			bits.TrailingZeros64(posting.direct[0].Bits)
-		binary.LittleEndian.PutUint16(
-			dst[position:position+2], uint16(row),
-		)
-		return position + 2
-	}
-	if kind == indexTermLeafDirectN1SameMask {
-		mask := terms[0].postings[0].direct[0]
-		dst[position] = mask.Chunk
-		binary.LittleEndian.PutUint64(
-			dst[position+1:position+9], mask.Bits,
-		)
-		return position + 9
+	position, done := appendIndexTermLeafDirectHeader(dst, position, kind, &terms[0].postings[0])
+	if done {
+		return position
 	}
 	for i := range terms {
-		posting := &terms[i].postings[0]
-		switch kind {
-		case indexTermLeafDirect1Contiguous:
-			row := int(posting.direct[0].Chunk)*64 +
-				bits.TrailingZeros64(posting.direct[0].Bits)
-			binary.LittleEndian.PutUint16(
-				dst[position:position+2], uint16(row),
-			)
-			position += 2
-		case indexTermLeafDirectN1Contiguous,
-			indexTermLeafDirectN2Contiguous:
-			for mask := 0; mask < int(posting.directCount); mask++ {
-				dst[position] = posting.direct[mask].Chunk
-				binary.LittleEndian.PutUint64(
-					dst[position+1:position+9], posting.direct[mask].Bits,
-				)
-				position += 9
-			}
-		}
+		position = appendIndexTermLeafDirectItem(dst, position, kind, &terms[i].postings[0])
 	}
 	return position
 }
@@ -859,27 +853,7 @@ func indexTermLeafDirectBlockBytes(
 	if isIndexTermLeafBP128Block(kind) {
 		return indexTermLeafBP128BlockBytes(kind, postings)
 	}
-	bytesPerPosting := 2
-	switch kind {
-	case indexTermLeafDirectN1Contiguous:
-		bytesPerPosting = 9
-	case indexTermLeafDirectN2Contiguous:
-		bytesPerPosting = 18
-	case indexTermLeafDirectN1SameChunk:
-		return 1 + indexTermLeafUvarintBytes(
-			uint64(postings[0].tileID),
-		) + 1 + len(postings)*8
-	case indexTermLeafDirect1SameRow:
-		return 1 + indexTermLeafUvarintBytes(
-			uint64(postings[0].tileID),
-		) + 2
-	case indexTermLeafDirectN1SameMask:
-		return 1 + indexTermLeafUvarintBytes(
-			uint64(postings[0].tileID),
-		) + 9
-	}
-	return 1 + indexTermLeafUvarintBytes(uint64(postings[0].tileID)) +
-		len(postings)*bytesPerPosting
+	return indexTermLeafDirectBlockLayoutBytes(kind, postings[0].tileID, len(postings))
 }
 
 func appendIndexTermLeafDirectBlock(
@@ -891,48 +865,12 @@ func appendIndexTermLeafDirectBlock(
 	if isIndexTermLeafBP128Block(kind) {
 		return appendIndexTermLeafBP128Block(dst, position, kind, postings)
 	}
-	dst[position] = kind
-	position++
-	position += putIndexTermLeafUvarint(
-		dst[position:], uint64(postings[0].tileID),
-	)
-	if kind == indexTermLeafDirect1SameRow {
-		posting := &postings[0]
-		row := int(posting.direct[0].Chunk)*64 +
-			bits.TrailingZeros64(posting.direct[0].Bits)
-		binary.LittleEndian.PutUint16(
-			dst[position:position+2], uint16(row),
-		)
-		return position + 2
-	}
-	if kind == indexTermLeafDirectN1SameMask {
-		mask := postings[0].direct[0]
-		dst[position] = mask.Chunk
-		binary.LittleEndian.PutUint64(
-			dst[position+1:position+9], mask.Bits,
-		)
-		return position + 9
+	position, done := appendIndexTermLeafDirectHeader(dst, position, kind, &postings[0])
+	if done {
+		return position
 	}
 	for i := range postings {
-		posting := &postings[i]
-		switch kind {
-		case indexTermLeafDirect1Contiguous:
-			row := int(posting.direct[0].Chunk)*64 +
-				bits.TrailingZeros64(posting.direct[0].Bits)
-			binary.LittleEndian.PutUint16(
-				dst[position:position+2], uint16(row),
-			)
-			position += 2
-		case indexTermLeafDirectN1Contiguous,
-			indexTermLeafDirectN2Contiguous:
-			for mask := 0; mask < int(posting.directCount); mask++ {
-				dst[position] = posting.direct[mask].Chunk
-				binary.LittleEndian.PutUint64(
-					dst[position+1:position+9], posting.direct[mask].Bits,
-				)
-				position += 9
-			}
-		}
+		position = appendIndexTermLeafDirectItem(dst, position, kind, &postings[i])
 	}
 	return position
 }

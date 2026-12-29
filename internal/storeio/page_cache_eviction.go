@@ -328,20 +328,27 @@ func (c *PageCache) reserveClockLocked(span int) (int, bool) {
 		}
 		frame.lock.Unlock()
 		c.evictions++
-		if c.reservedSlots+span <= c.maxActiveSlots {
-			if start, ok := c.blocks.take(span); ok {
-				if shrunk {
-					c.reclaimUncoveredSlotsLocked(index, evictedSpan, start, span, pageSize)
-				}
-				return start, true
-			}
+		if start, ok := c.finishEvictedReserveLocked(index, evictedSpan, span, pageSize, shrunk); ok {
+			return start, true
 		}
-		if shrunk && evictedSpan > 0 {
-			startByte := index * pageSize
-			endByte := startByte + evictedSpan*pageSize
-			if endByte <= len(c.arena) {
-				reclaimArena(c.arena[startByte:endByte])
+	}
+	return 0, false
+}
+
+func (c *PageCache) finishEvictedReserveLocked(index, evictedSpan, span, pageSize int, shrunk bool) (int, bool) {
+	if c.reservedSlots+span <= c.maxActiveSlots {
+		if start, ok := c.blocks.take(span); ok {
+			if shrunk {
+				c.reclaimUncoveredSlotsLocked(index, evictedSpan, start, span, pageSize)
 			}
+			return start, true
+		}
+	}
+	if shrunk && evictedSpan > 0 {
+		startByte := index * pageSize
+		endByte := startByte + evictedSpan*pageSize
+		if endByte <= len(c.arena) {
+			reclaimArena(c.arena[startByte:endByte])
 		}
 	}
 	return 0, false

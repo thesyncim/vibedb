@@ -336,6 +336,33 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupByWithJoinFilter(
 	return v.executeLateMatGroupBy(query, group, specs, filter, gs)
 }
 
+func decodeGroupRowCode(grpStream *compactStreamView, kind uint8, row int, sc *LateMatScratch) (uint32, bool) {
+	wBits := int(grpStream.width)
+	switch kind {
+	case compactStreamDictionary:
+		if wBits == 8 {
+			return uint32(grpStream.data[row]), true
+		}
+		if wBits == 0 {
+			return 0, true
+		}
+		return uint32(compactReadBits(grpStream.data, row*wBits, wBits)), true
+	case compactStreamCrossFD:
+		bID, ok := grpStream.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
+		return uint32(bID), ok
+	case compactStreamFOR:
+		if wBits == 0 {
+			return 0, true
+		}
+		if wBits == 8 {
+			return uint32(grpStream.data[8+row]), true
+		}
+		return uint32(compactReadBits(grpStream.data[8:], row*wBits, wBits)), true
+	default:
+		return uint32(row), true
+	}
+}
+
 func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	query *LeafQuery,
 	group LeafGroupKey,
@@ -499,29 +526,19 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 					anyAllowed = true
 				}
 			}
-		case compactStreamFOR:
-			domain := 1 << grpStream.width
-			forMax := forBase + int64(domain-1)
-			if !filter.MayOverlapInt64Range(forBase, forMax) {
-				sc.SkippedByTemplate = true
-				return 0, true, nil
+		case compactStreamFOR, compactStreamPrefixInt:
+			first, step, domain := forBase, int64(1), 1<<grpStream.width
+			if kind == compactStreamPrefixInt {
+				first, step, domain = pFirst, pStep, v.rows
 			}
-			for id := range domain {
-				if filter.MayContainInt64(forBase + int64(id)) {
-					allowedCodes[id>>6] |= uint64(1) << (uint(id) & 63)
-					anyAllowed = true
-				}
-			}
-		case compactStreamPrefixInt:
-			if pStep == 0 || (v.rows > 1 && pFirst >= 0 && int64(v.rows-1) <= (math.MaxInt64-pFirst)/pStep) {
-				lastVal := pFirst + int64(v.rows-1)*pStep
-				if !filter.MayOverlapInt64Range(pFirst, lastVal) {
+			if step == 0 || (domain > 1 && first >= 0 && int64(domain-1) <= (math.MaxInt64-first)/step) {
+				if !filter.MayOverlapInt64Range(first, first+int64(domain-1)*step) {
 					sc.SkippedByTemplate = true
 					return 0, true, nil
 				}
 			}
-			for id := range v.rows {
-				if filter.MayContainInt64(pFirst + int64(id)*pStep) {
+			for id := range domain {
+				if filter.MayContainInt64(first + int64(id)*step) {
 					allowedCodes[id>>6] |= uint64(1) << (uint(id) & 63)
 					anyAllowed = true
 				}
@@ -555,7 +572,6 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 		if useJoinFilter {
 			// Reject non-matching rows directly on encoded group codes before
 			// decoding any aggregate/payload columns.
-			wBits := int(grpStream.width)
 			aw := mask.activeWords()
 			for wi := range aw {
 				w := mask.words[wi]
@@ -563,33 +579,9 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 				for w != 0 {
 					bit := bits.TrailingZeros64(w)
 					w &= w - 1
-					row := base + wi*64 + bit
-					var code uint32
-					switch kind {
-					case compactStreamDictionary:
-						if wBits == 8 {
-							code = uint32(grpStream.data[row])
-						} else if wBits == 0 {
-							code = 0
-						} else {
-							code = uint32(compactReadBits(grpStream.data, row*wBits, wBits))
-						}
-					case compactStreamCrossFD:
-						bID, bOK := grpStream.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
-						if !bOK {
-							return 0, false, nil
-						}
-						code = uint32(bID)
-					case compactStreamFOR:
-						if wBits == 0 {
-							code = 0
-						} else if wBits == 8 {
-							code = uint32(grpStream.data[8+row])
-						} else {
-							code = uint32(compactReadBits(grpStream.data[8:], row*wBits, wBits))
-						}
-					case compactStreamPrefixInt:
-						code = uint32(row)
+					code, cOK := decodeGroupRowCode(&grpStream, kind, base+wi*64+bit, sc)
+					if !cOK {
+						return 0, false, nil
 					}
 					if (allowedCodes[code>>6]>>(uint(code)&63))&1 != 0 {
 						kept |= uint64(1) << uint(bit)
@@ -635,35 +627,15 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 
 		// Process selected rows and PrefixInt keys individually.
 		aw := mask.activeWords()
-		wBits := int(grpStream.width)
 		for wi := range aw {
 			w := mask.words[wi]
 			for w != 0 {
 				bit := bits.TrailingZeros64(w)
 				w &= w - 1
 				row := base + wi*64 + bit
-				var code uint32
-				switch kind {
-				case compactStreamDictionary:
-					if wBits == 8 {
-						code = uint32(grpStream.data[row])
-					} else {
-						code = uint32(compactReadBits(grpStream.data, row*wBits, wBits))
-					}
-				case compactStreamCrossFD:
-					bID, bOK := grpStream.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
-					if !bOK {
-						return 0, false, nil
-					}
-					code = uint32(bID)
-				case compactStreamFOR:
-					if wBits == 0 {
-						code = 0
-					} else {
-						code = uint32(compactReadBits(grpStream.data[8:], row*wBits, wBits))
-					}
-				case compactStreamPrefixInt:
-					code = uint32(row)
+				code, cOK := decodeGroupRowCode(&grpStream, kind, row, sc)
+				if !cOK {
+					return 0, false, nil
 				}
 				sl := gs.touchLocal(code, gen)
 				sl.matched++
@@ -768,11 +740,7 @@ func (gs *GroupByScratch) decodeFullGroupCodes(grpStream *compactStreamView, bas
 			if int(aID) >= refDictCount {
 				return false
 			}
-			if mapWidth == 1 {
-				c = uint32(mapData[aID])
-			} else {
-				c = uint32(binary.LittleEndian.Uint16(mapData[int(aID)*2:]))
-			}
+			c = uint32(readCrossFDMapID(mapData, int(aID), mapWidth))
 			if int(c) >= grpStream.dictCount {
 				return false
 			}
@@ -882,36 +850,7 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 		if st.kind == compactStreamDictionary && st.dictCount <= 256 {
 			var nonNull [256]bool
 			var dVals [256]int64
-			parsed := true
-			for id := range st.dictCount {
-				de, dOK := st.dictionaryEntry(id)
-				if !dOK {
-					parsed = false
-					break
-				}
-				if bytes.Equal(de, []byte("null")) {
-					continue
-				}
-				nonNull[id] = true
-				switch sp.Op {
-				case LeafAggCount:
-				case LeafAggSumInt, LeafAggMinInt, LeafAggMaxInt:
-					iv, iOK := CanonicalIntValue(de)
-					if !iOK {
-						parsed = false
-					}
-					dVals[id] = iv
-				case LeafAggSumDecimal, LeafAggMinDecimal, LeafAggMaxDecimal:
-					dv, dOK2 := parseDecimalAtScale(de, sp.Scale)
-					if !dOK2 {
-						parsed = false
-					}
-					dVals[id] = dv
-				default:
-					parsed = false
-				}
-			}
-			if parsed {
+			if st.prepareDictAggTable(sp, &nonNull, &dVals) {
 				vw := int(st.width)
 				dData := st.data
 				if sp.Op == LeafAggCount {

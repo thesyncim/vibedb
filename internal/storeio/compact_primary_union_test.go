@@ -830,9 +830,6 @@ func TestCompactPrimaryUnionShapeEntryFallback(t *testing.T) {
 	if _, ok := view.ResolveHoles(nil, &resolver); ok {
 		t.Fatal("ResolveHoles unexpectedly accepted union stripe")
 	}
-	if _, ok := view.CountDictionaryHoleEqual(make([]int, view.shapeCount), []byte("0")); ok {
-		t.Fatal("CountDictionaryHoleEqual unexpectedly accepted union stripe")
-	}
 	if _, ok := view.CountResolvedDictionaryEqual(&resolver, []byte("0")); ok {
 		t.Fatal("CountResolvedDictionaryEqual unexpectedly accepted union stripe")
 	}
