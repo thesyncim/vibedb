@@ -86,7 +86,7 @@ for compressed-domain pushdown.
 Implemented in
 [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go)
 (with direct `pgwire` consumer helpers in
-[`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go)).
+[`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go)).
 
 **`CSD1` (cross-frame delta dictionary, 24-byte header + deltas + bitpacked IDs + 4-byte CRC32C):**
 
@@ -169,7 +169,7 @@ Produced by `sqlReadSink.tryAppendCSBA` in
 [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go)
 and validated by `parseCSBAFrame` in
 [`shardservice/result_rows.go`](../../shardservice/result_rows.go) and
-[`pgwire/csba.go`](../../pgwire/csba.go).
+[`pgwire/csba.go`](../../internal/pgwirecluster/csba.go).
 
 When a filtered `CWPT` leaf selects strictly fewer than half its rows
 (`keepRows * 2 < frame.Rows`), the shard attempts to repack only the surviving
@@ -765,9 +765,9 @@ validated against `replicatedFrameByteBudget` before allocation;
 | Topic | Source |
 | --- | --- |
 | `CSB2` multi-column stream frame | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`, `OpenCSB2FrameView`) |
-| `CSD1` delta dict & `CSW1` structural/ALP1 | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`, `StreamDictDecoder`, `OpenALPWire`), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) |
+| `CSD1` delta dict & `CSW1` structural/ALP1 | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`, `StreamDictDecoder`, `OpenALPWire`), [`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go) |
 | `CWPT` passthrough & masked/multi-shape | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go) (`PassthroughDecoder`) |
-| `CSBA` adaptive sparse-filter envelope | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go) (`tryAppendCSBA`), [`shardservice/result_rows.go`](../../shardservice/result_rows.go) (`parseCSBAFrame`), [`pgwire/csba.go`](../../pgwire/csba.go) |
+| `CSBA` adaptive sparse-filter envelope | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go) (`tryAppendCSBA`), [`shardservice/result_rows.go`](../../shardservice/result_rows.go) (`parseCSBAFrame`), [`pgwire/csba.go`](../../internal/pgwirecluster/csba.go) |
 | `XCB2` exchange block & mailbox | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go), [`internal/exchange/block.go`](../../internal/exchange/block.go), [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
 | `VZT1` zero-transcode tunnel | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go), [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/distributed_agg_vzt1.go`](../../gateway/distributed_agg_vzt1.go) |
 | `DBLM1` predicate-transfer Bloom filter | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) (`DistBloomFilter`, `DecodeDistBloomInto`, `distBloomFrame`) |
