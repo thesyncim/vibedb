@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqldecimal"
 )
 
 // ScalarIntegerRangeError is PostgreSQL's "integer out of range" family
@@ -53,42 +54,7 @@ func scalarInt64(value scalar) (int64, bool) {
 // parseExactInt64 reads a JSON number spelling whose value is a whole number
 // within int64, in any exact spelling (12, 1.2e1, 12.0).
 func parseExactInt64(raw []byte) (int64, bool) {
-	d := filterterm.ParseDecimal(raw)
-	if d.Zero {
-		return 0, true
-	}
-	if d.Weight.Wide {
-		return 0, false
-	}
-	digits := len(d.IntDigits) + len(d.FracDigits)
-	// value = 0.d0d1...dk × 10^(weight+1); it is whole when every digit sits
-	// at or above the units position.
-	if d.Weight.Compact < int64(digits-1) || d.Weight.Compact > 18 {
-		return 0, false
-	}
-	var v uint64
-	for _, c := range d.IntDigits {
-		v = v*10 + uint64(c-'0')
-	}
-	for _, c := range d.FracDigits {
-		v = v*10 + uint64(c-'0')
-	}
-	for i := int64(digits - 1); i < d.Weight.Compact; i++ {
-		if v > math.MaxUint64/10 {
-			return 0, false
-		}
-		v *= 10
-	}
-	if d.Neg {
-		if v > 1<<63 {
-			return 0, false
-		}
-		return int64(-v), true
-	}
-	if v > math.MaxInt64 {
-		return 0, false
-	}
-	return int64(v), true
+	return sqldecimal.ParseExactInt64JSON(raw)
 }
 
 // evalIntegerBinary applies an integer-typed + - * / % with PostgreSQL's
@@ -328,14 +294,7 @@ func (node *statementScalarNode) coerceIntegerParameter() error {
 // isWholeNumber reports whether an exact JSON number spelling has no
 // fractional part.
 func isWholeNumber(raw []byte) bool {
-	d := filterterm.ParseDecimal(raw)
-	if d.Zero {
-		return true
-	}
-	if d.Weight.Wide {
-		return !d.Weight.Neg
-	}
-	return d.Weight.Compact >= int64(len(d.IntDigits)+len(d.FracDigits)-1)
+	return sqldecimal.IsWholeNumber(raw)
 }
 
 // RoundNumberToInt64 is PostgreSQL's numeric-to-integer assignment cast over
@@ -343,9 +302,5 @@ func isWholeNumber(raw []byte) bool {
 // to the nearest integer with ties away from zero. ok is false outside int64.
 // Only a number with a fraction or an exponent reaches the decimal path.
 func RoundNumberToInt64(raw []byte) (int64, bool) {
-	if v, ok := parseExactInt64JSON(raw); ok {
-		return v, true
-	}
-	var d sqlScalarDecimal
-	return d.roundToInt64(raw, false)
+	return sqldecimal.RoundNumberToInt64(raw)
 }
