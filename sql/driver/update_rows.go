@@ -26,18 +26,19 @@ type updateRows struct {
 	// document replaces the whole row when the statement has no SET list.
 	document []byte
 	// joined holds the SET values of a join-selected statement.
-	joined     *joinTargets
-	meta       *tableMeta
-	schema     *store.Schema
-	primary    vibejson.CompiledPointer
-	primaries  []vibejson.CompiledPointer
-	limits     durable.Options
-	env        ExprEnv
-	extensions *ext.Manager
-	functions  *wasmFuncRegistry
-	triggers   bool
-	synthetic  bool
-	tape       *[]vibejson.IndexEntry
+	joined      *joinTargets
+	meta        *tableMeta
+	schema      *store.Schema
+	primary     vibejson.CompiledPointer
+	primaries   []vibejson.CompiledPointer
+	limits      durable.Options
+	env         ExprEnv
+	extensions  *ext.Manager
+	functions   *wasmFuncRegistry
+	triggers    bool
+	synthetic   bool
+	triggerPlan *localTriggerPlan
+	tape        *[]vibejson.IndexEntry
 
 	// Reused from row to row and between statements.
 	set       columnUpdateScratch
@@ -213,7 +214,7 @@ func (u *updateRows) end() {
 }
 
 // UpdateRow implements dml.RowUpdater.
-func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]byte, []byte, error) {
+func (u *updateRows) UpdateRow(ctx context.Context, row int, key, old []byte) ([]byte, []byte, error) {
 	maxBytes := u.limits.MaxDocumentBytes
 	if u.plan == updateUnplanned {
 		u.plan = u.planUpdate()
@@ -259,7 +260,16 @@ func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]b
 		}
 	}
 	if u.triggers {
-		document, err = rewriteTriggerImageReusing(&u.image, u.meta, document, old, sqlast.TriggerUpdate, maxBytes)
+		var txBuf [1]TriggerTransaction
+		var tx []TriggerTransaction
+		if u.triggerPlan != nil {
+			prev := u.triggerPlan.ctx
+			u.triggerPlan.ctx = ctx
+			defer func() { u.triggerPlan.ctx = prev }()
+			txBuf[0] = u.triggerPlan
+			tx = txBuf[:]
+		}
+		document, err = rewriteTriggerImageReusing(&u.image, u.meta, document, old, sqlast.TriggerUpdate, maxBytes, tx...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -303,16 +313,26 @@ func (u *updateRows) appendKey(dst, document []byte) ([]byte, error) {
 
 // rowRemovals runs the BEFORE ROW triggers of a DELETE.
 type rowRemovals struct {
-	meta     *tableMeta
-	maxBytes int
-	image    []byte
+	meta        *tableMeta
+	maxBytes    int
+	image       []byte
+	triggerPlan *localTriggerPlan
 }
 
 // Apply implements dml.Rules.
-func (r *rowRemovals) Apply(_ context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (int, error) {
+func (r *rowRemovals) Apply(ctx context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (int, error) {
+	var txBuf [1]TriggerTransaction
+	var tx []TriggerTransaction
+	if r.triggerPlan != nil {
+		prev := r.triggerPlan.ctx
+		r.triggerPlan.ctx = ctx
+		defer func() { r.triggerPlan.ctx = prev }()
+		txBuf[0] = r.triggerPlan
+		tx = txBuf[:]
+	}
 	for i := from; i < in.Len(); i++ {
 		key, old := in.Old(i)
-		if _, err := rewriteTriggerImageReusing(&r.image, r.meta, nil, old, sqlast.TriggerDelete, r.maxBytes); err != nil {
+		if _, err := rewriteTriggerImageReusing(&r.image, r.meta, nil, old, sqlast.TriggerDelete, r.maxBytes, tx...); err != nil {
 			return i - from, err
 		}
 		out.Delete(key, old)

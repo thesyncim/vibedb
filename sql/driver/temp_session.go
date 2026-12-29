@@ -552,6 +552,7 @@ func (s *Session) DiscardTemp() {
 		return
 	}
 	s.conn.temps.discardAll()
+	s.conn.syncTriggerFuncRefs()
 }
 
 // SessionLocal reports whether this prepared statement operates on or depends

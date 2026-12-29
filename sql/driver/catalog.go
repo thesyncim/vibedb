@@ -572,6 +572,7 @@ type retiredTable struct {
 
 type database struct {
 	triggerFunctions *nameTable[string]
+	tempTriggerFuncs map[*conn]map[string]int
 	procedures       procedureCatalog
 	jobs             dbjob.Registry
 	catalogCommitBuf []byte

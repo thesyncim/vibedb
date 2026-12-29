@@ -62,6 +62,15 @@ func (r *statementScalar) evalNodes(
 				value.value = scalar{kind: kindNull}
 				break
 			}
+			if left.value.kind == kindString && r.nodes[node.left].isInterval {
+				if out, ok, err := evalIntervalUnary(arena, left.value.sval, node.op == sqlast.ScalarNegative); ok {
+					if err != nil {
+						return err
+					}
+					value.value = out
+					break
+				}
+			}
 			if left.value.kind != kindNumber {
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
 			}
@@ -170,6 +179,15 @@ func (r *statementScalar) evalNodes(
 			}
 			if (node.op == sqlast.ScalarAdd || node.op == sqlast.ScalarSubtract) &&
 				left.value.kind == kindString && right.value.kind == kindString {
+				if r.nodes[node.left].isInterval && r.nodes[node.right].isInterval {
+					if out, ok, err := evalIntervalBinary(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
+						if err != nil {
+							return err
+						}
+						value.value = out
+						break
+					}
+				}
 				if out, ok := evalTimestampIntervalArith(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
 					value.value = out
 					break

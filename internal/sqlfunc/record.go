@@ -17,16 +17,20 @@ type recordField struct {
 
 const missingRecordField ValueKind = 255
 
-func (c *compiler) loadRecordField(b localBinding, name string) {
+func (c *compiler) ensureRecordField(b localBinding, name string) recordField {
 	r := b.record
 	for _, f := range r.fields {
 		if f.name == name {
-			c.emit(opRecordLoad, f.slot, b.slot)
-			return
+			return f
 		}
 	}
 	f := recordField{name: name, slot: c.allocLocal(), stage: c.allocLocal()}
 	r.fields = append(r.fields, f)
+	return f
+}
+
+func (c *compiler) loadRecordField(b localBinding, name string) {
+	f := c.ensureRecordField(b, name)
 	c.emit(opRecordLoad, f.slot, b.slot)
 }
 

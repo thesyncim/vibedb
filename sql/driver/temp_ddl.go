@@ -338,6 +338,7 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 		}
 	}
 	c.temps.dropTableMetadata(bare)
+	c.syncTriggerFuncRefs()
 	c.finishTempDDL(false)
 	return result{}, nil
 }

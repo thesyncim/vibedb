@@ -438,6 +438,31 @@ func (p *parser) parseStmt() (stmtNode, error) {
 			}
 			return &assignStmt{varName: p.names.lower(varTok.lit), expr: e}, nil
 		}
+		if p2.kind == tokDot {
+			l := *p.l
+			_, _ = l.next() // var
+			_, _ = l.next() // .
+			if fieldTok, err := l.next(); err == nil && fieldTok.kind == tokIdent {
+				if op, err := l.next(); err == nil && (op.kind == tokAssign || op.kind == tokEq) {
+					varTok, _ := p.l.next()
+					_, _ = p.l.next()
+					fieldTok, _ = p.l.next()
+					_, _ = p.l.next()
+					e, err := p.parseExpr()
+					if err != nil {
+						return nil, err
+					}
+					if err := p.expectSemi("assignment"); err != nil {
+						return nil, err
+					}
+					return &assignStmt{
+						varName:   p.names.lower(varTok.lit),
+						fieldName: p.names.lower(fieldTok.lit),
+						expr:      e,
+					}, nil
+				}
+			}
+		}
 		return nil, fmt.Errorf("%w starting with %q", ErrUnsupportedBlock, pk.raw)
 
 	default:

@@ -262,6 +262,19 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				goto fail
 			}
 			s.stack = append(s.stack, locals[in.arg])
+		case opRecordStore:
+			top := len(s.stack) - 1
+			val := s.stack[top]
+			s.stack = s.stack[:top]
+			if locals[in.aux].Kind == KindNull {
+				retErr = &blockError{"55000", fmt.Errorf("%w: record is not assigned yet", ErrRuntime)}
+				goto fail
+			}
+			if locals[in.arg].Kind == missingRecordField {
+				retErr = &blockError{"42703", fmt.Errorf("%w: record has no such field", ErrRuntime)}
+				goto fail
+			}
+			locals[in.arg] = val
 		case opLoadLocal:
 			s.stack = append(s.stack, locals[in.arg])
 		case opStoreLocal:

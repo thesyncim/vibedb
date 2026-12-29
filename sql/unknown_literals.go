@@ -774,6 +774,8 @@ func (b *literalBinder) scalarType(e *ScalarExpr, base int) SQLType {
 				return left
 			case e.Op == ScalarAdd && (right == SQLTypeTimestamp || right == SQLTypeTimestampTZ) && offset(left):
 				return right
+			case left == SQLTypeInterval && right == SQLTypeInterval:
+				return SQLTypeInterval
 			}
 		}
 	}

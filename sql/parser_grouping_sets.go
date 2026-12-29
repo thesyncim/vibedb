@@ -257,7 +257,7 @@ func (p *Parser) parseGroupingElement() (sets []groupingSet, isExt bool, err err
 				return []groupingSet{{keys: []groupingKey{{scalar: expr}}}}, false, nil
 			}
 		}
-		return []groupingSet{{keys: keys}}, true, nil
+		return []groupingSet{{keys: keys}}, len(keys) != 1, nil
 	}
 	k, err := p.parseSingleGroupKey(true)
 	if err != nil {

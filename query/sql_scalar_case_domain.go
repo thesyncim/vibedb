@@ -326,6 +326,9 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	case statementScalarNull:
 		return caseDomainNull
 	case statementScalarUnary:
+		if node.isInterval {
+			return caseDomainText
+		}
 		return caseDomainNumeric
 	case statementScalarBinary:
 		switch node.op {

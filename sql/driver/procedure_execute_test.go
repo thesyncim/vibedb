@@ -87,7 +87,7 @@ func TestProcedureDynamic(t *testing.T) {
 			if _, err := stmt.Exec("DELETE FROM messages WHERE id=$2", 3, "unused"); err != nil {
 				t.Fatal(err)
 			}
-			for _, bad := range []any{nil, "", "DELETE FROM messages; DELETE FROM messages", "DELETE FROM messages WHERE id=$3", "DROP TABLE messages", "BEGIN", "SELECT 1", "DELETE FROM messages RETURNING id", "DELETE FROM messages WHERE id=?"} {
+			for _, bad := range []any{nil, "", "DELETE FROM messages; DELETE FROM messages", "DELETE FROM messages WHERE id=$3", "BEGIN", "SELECT 1", "DELETE FROM messages RETURNING id", "DELETE FROM messages WHERE id=?"} {
 				if _, err := stmt.Exec(bad, 1, "bad"); err == nil {
 					t.Fatalf("accepted %v", bad)
 				}

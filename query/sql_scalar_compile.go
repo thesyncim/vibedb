@@ -45,9 +45,11 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if err != nil {
 			return 0, err
 		}
+		isInterval := r.nodes[left].isInterval
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarUnary, op: expr.Op, left: left, right: -1, pos: expr.Pos,
-			sqlType: sqlast.NegateType(r.nodes[left].sqlType),
+			isInterval: isInterval,
+			sqlType:    sqlast.NegateType(r.nodes[left].sqlType),
 		})
 	case sqlast.ScalarBinary:
 		if expr.Op.Conditional() {
@@ -91,6 +93,8 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				if tsKind == sqlast.TimestampTypeNone {
 					tsKind = sqlast.TimestampTypeWithTZ
 				}
+			} else if r.nodes[left].isInterval && r.nodes[right].isInterval {
+				isInterval = true
 			}
 		case sqlast.ScalarAdd:
 			if r.nodes[left].isTimestamp && r.nodes[right].isInterval {
@@ -103,6 +107,8 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				if tsKind == sqlast.TimestampTypeNone {
 					tsKind = sqlast.TimestampTypeWithTZ
 				}
+			} else if r.nodes[left].isInterval && r.nodes[right].isInterval {
+				isInterval = true
 			}
 		case sqlast.ScalarMultiply:
 			isInterval = r.nodes[left].isInterval || r.nodes[right].isInterval
@@ -110,7 +116,9 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			isInterval = r.nodes[left].isInterval
 		}
 		var sqlType sqlast.SQLType
-		if _, arithmetic := decimalOperation(expr.Op); arithmetic && !isInterval && tsKind == sqlast.TimestampTypeNone {
+		if isInterval {
+			sqlType = sqlast.SQLTypeInterval
+		} else if _, arithmetic := decimalOperation(expr.Op); arithmetic && tsKind == sqlast.TimestampTypeNone {
 			r.inferParameterOperand(left, right)
 			r.inferParameterOperand(right, left)
 			sqlType = sqlast.ArithmeticType(r.nodes[left].sqlType, r.nodes[right].sqlType)
@@ -411,12 +419,13 @@ func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlas
 	if agg != sqlast.AggNone {
 		sqlType = sqlast.AggregateType(agg, pathType)
 	}
+	isInterval := sqlType == sqlast.SQLTypeInterval
 	for i := range r.deps {
 		dep := &r.deps[i]
 		if dep.agg == agg && dep.spec == spec {
 			r.nodes = append(r.nodes, statementScalarNode{
 				kind: statementScalarDependency, dependency: int32(i), right: -1, pos: pos,
-				sqlType: sqlType, jsonStep: jsonStep,
+				sqlType: sqlType, jsonStep: jsonStep, isInterval: isInterval,
 			})
 			return int32(len(r.nodes) - 1)
 		}
@@ -427,7 +436,7 @@ func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlas
 	}
 	r.nodes = append(r.nodes, statementScalarNode{
 		kind: statementScalarDependency, dependency: int32(len(r.deps) - 1), right: -1, pos: pos,
-		sqlType: sqlType, jsonStep: jsonStep,
+		sqlType: sqlType, jsonStep: jsonStep, isInterval: isInterval,
 	})
 	return int32(len(r.nodes) - 1)
 }

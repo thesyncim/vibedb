@@ -56,7 +56,7 @@ func (c *conn) execInsertTemp(
 		triggers = s.dmlTriggers(meta, sqlast.TriggerInsert, tree.OnConflictUpdate != nil)
 	}
 	if actions {
-		if (triggers.beforeStatement || triggers.afterStatement || triggers.afterRows) && c.triggerDepth == 0 {
+		if (triggers.beforeStatement || triggers.afterStatement || triggers.afterRows || triggers.beforeDynamic) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err

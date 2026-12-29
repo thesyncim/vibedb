@@ -304,8 +304,13 @@ func (s *stmt) Close() error {
 	}
 	s.seqDDL = nil
 	s.extDDL = nil
-	if s.funcDDL != nil && s.funcDDL.call != nil {
-		_ = s.funcDDL.call.Close()
+	if s.funcDDL != nil {
+		if s.funcDDL.call != nil {
+			_ = s.funcDDL.call.Close()
+		}
+		if s.funcDDL.doBlock != nil {
+			_ = s.funcDDL.doBlock.Close()
+		}
 	}
 	s.funcDDL = nil
 	s.hnswDDL = nil
@@ -676,6 +681,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		// A primary-key change removes one key and writes another; the
 		// transaction write set stages both atomically.
 		return s.conn.inImplicitTx(ctx, func() (sqldriver.Result, error) {
+			if handled, res, pErr := s.conn.tryExecPartitionedInTx(ctx, s.mutation, args, s, nil, nil); handled {
+				return res, pErr
+			}
 			return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 		})
 	}

@@ -11,6 +11,7 @@ const (
 	opPushText
 	opRecordApply
 	opRecordLoad
+	opRecordStore
 	opLoadLocal
 	opStoreLocal
 	opPop

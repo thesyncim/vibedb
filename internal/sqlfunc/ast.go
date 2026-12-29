@@ -133,8 +133,9 @@ type blockStmt struct {
 func (*blockStmt) stmtTag() {}
 
 type assignStmt struct {
-	varName string // lowercase
-	expr    exprNode
+	varName   string // lowercase
+	fieldName string // lowercase, non-empty for rec.field := expr
+	expr      exprNode
 }
 
 func (*assignStmt) stmtTag() {}

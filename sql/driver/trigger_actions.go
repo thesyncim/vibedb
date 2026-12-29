@@ -145,13 +145,14 @@ type triggerSlot struct {
 }
 
 type triggerProgram struct {
-	pair       *transitionPair
-	transition *transitionQueryPlan
-	variants   *[3]*compiledCheckConstraint
-	inserts    []*ast.Statement
-	block      *compiledTriggerBlock
-	fn         *sqlfunc.Trigger
-	insert     *ast.Statement
+	pair        *transitionPair
+	transition  *transitionQueryPlan
+	variants    *[3]*compiledCheckConstraint
+	inserts     []*ast.Statement
+	dynamicProc Procedure
+	block       *compiledTriggerBlock
+	fn          *sqlfunc.Trigger
+	insert      *ast.Statement
 }
 
 // compileRowTrigger compiles one trigger. table types the NEW and OLD columns
@@ -468,8 +469,8 @@ func (c *ClusterTableConstraints) AfterRow(doc []byte, event ast.TriggerEvent, e
 	return c.AfterImages(doc, nil, event, emit)
 }
 
-func rewriteTriggerImagesInto(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
-	return rowTriggers(dst, m, doc, old, event, false, maxBytes, nil)
+func rewriteTriggerImagesInto(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int, tx ...TriggerTransaction) ([]byte, error) {
+	return rowTriggers(dst, m, doc, old, event, false, maxBytes, nil, tx...)
 }
 func (m *tableMeta) fireAfterImages(doc, old []byte, event ast.TriggerEvent, emit triggerEmitter, tx ...TriggerTransaction) error {
 	_, err := rowTriggers(nil, m, doc, old, event, true, 0, emit, tx...)

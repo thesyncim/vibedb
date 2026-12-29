@@ -53,7 +53,7 @@ func (p *localTriggerPlan) BeginTriggerException(inserts []*ast.Statement) error
 	sub := localTriggerPlan{owner: p.owner, marks: m.tables[start:]}
 	ok := true
 	for _, ins := range inserts {
-		if !sub.addMemoryTarget(c.temps.tables.get(ins.Table())) {
+		if ins == nil || !sub.addMemoryTarget(c.temps.tables.get(ins.Table())) {
 			ok = false
 			break
 		}

@@ -609,7 +609,7 @@ func (c *conn) changeRowsMemory(
 	if actions {
 		c.temps.beforeWrite()
 		triggers = s.dmlTriggers(tbl.meta, event, false)
-		if (triggers.afterRows || triggers.afterStatement || triggers.beforeStatement) && c.triggerDepth == 0 {
+		if (triggers.afterRows || triggers.afterStatement || triggers.beforeStatement || triggers.beforeDynamic) && c.triggerDepth == 0 {
 			mark, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err
@@ -663,6 +663,9 @@ func (c *conn) changeRowsMemory(
 			return nil, err
 		}
 		w.rows.synthetic = tbl.syntheticPK
+		if triggers.beforeDynamic {
+			w.rows.triggerPlan, _ = triggers.Engine.(*localTriggerPlan)
+		}
 		if c.temps != nil && c.temps.extensions != nil {
 			w.rows.extensions = c.temps.extensions
 		}
@@ -672,6 +675,9 @@ func (c *conn) changeRowsMemory(
 	} else {
 		if actions {
 			w.removals = rowRemovals{meta: tbl.meta, maxBytes: limits.MaxDocumentBytes}
+			if triggers.beforeDynamic {
+				w.removals.triggerPlan, _ = triggers.Engine.(*localTriggerPlan)
+			}
 			rules = &w.removals
 		}
 		filter = s.tree.Delete.Filter

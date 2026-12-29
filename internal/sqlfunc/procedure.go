@@ -86,6 +86,28 @@ func (fn *CompiledFunc) EvalProcedure(ctx context.Context, args []Value, scratch
 	return nil
 }
 
+// EvalProcedureInto evaluates a PL/pgSQL trigger body with mutation callbacks
+// enabled and returns the scalar value passed to RETURN.
+func (fn *CompiledFunc) EvalProcedureInto(ctx context.Context, args []Value, scratch *EvalScratch, exec MutationExecutor) (Value, error) {
+	if err := ctx.Err(); err != nil {
+		return NullValue(), err
+	}
+	if scratch == nil {
+		scratch = NewEvalScratch()
+	}
+	scratch.mutation = exec
+	scratch.blockCtx = ctx
+	defer func() {
+		scratch.mutation = nil
+		scratch.blockCtx = nil
+	}()
+	v, err := fn.EvalInto(args, scratch)
+	if err != nil {
+		return NullValue(), mapBlockError(err)
+	}
+	return v, nil
+}
+
 func (s *EvalScratch) execMutation(index uint32, locals []Value) error {
 	if s.mutation == nil || s.blockCtx == nil || s.depth != 1 {
 		return fmt.Errorf("%w: procedure requires a transaction", ErrRuntime)
