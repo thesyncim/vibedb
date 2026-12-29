@@ -380,7 +380,7 @@ func (s *session) flushFusedReadBurst(base int, sentAny bool) (bool, error) {
 	}
 
 	s.endCancelable()
-	pipelineWait := !sentAny && s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
+	pipelineWait := !sentAny && s.r.hasBufferedSyncOrFlush() && w.available() >= 256 && !s.failed
 	if pipelineWait {
 		return true, nil
 	}

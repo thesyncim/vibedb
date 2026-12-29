@@ -153,6 +153,42 @@ func (r *reader) hasCompleteMessage() bool {
 	return int64(length)+1 <= int64(rem)
 }
 
+// hasBufferedSyncOrFlush reports whether a complete Sync, Flush, or Terminate
+// message is already sitting unread in br without issuing any I/O. Only those
+// frames guarantee that buffered output (including a just-written
+// ReadyForQuery) will be flushed before the session blocks waiting for more
+// input from the client.
+func (r *reader) hasBufferedSyncOrFlush() bool {
+	if r == nil || r.br == nil {
+		return false
+	}
+	avail := r.br.Buffered()
+	if avail-r.pending < 5 {
+		return false
+	}
+	buf, err := r.br.Peek(avail)
+	if err != nil {
+		return false
+	}
+	pos := r.pending
+	for len(buf)-pos >= 5 {
+		tag := buf[pos]
+		length := int32(binary.BigEndian.Uint32(buf[pos+1:]))
+		if length < 4 {
+			return false
+		}
+		frame := int64(length) + 1
+		if frame > int64(len(buf)-pos) {
+			return false
+		}
+		if tag == msgSync || tag == msgFlush || tag == msgTerminate {
+			return length == 4
+		}
+		pos += int(frame)
+	}
+	return false
+}
+
 // syncFollows reports whether the next frontend message is a Sync that has
 // already arrived, without issuing any I/O.
 func (r *reader) syncFollows() bool {
