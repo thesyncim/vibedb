@@ -154,12 +154,7 @@ func storeIndexTupleHash(seed maphash.Seed, values []vibejson.RawValue) (uint64,
 	// correlated low bits, which would create needlessly deep HAMT paths for
 	// ordinary enum columns. A final bijective avalanche preserves equality
 	// while spreading every input bit across the directory address.
-	h ^= h >> 30
-	h *= 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	return h, true
+	return storeMix64(h), true
 }
 
 func storeIndexRawValueHash(seed maphash.Seed, v vibejson.RawValue) (uint64, bool) {

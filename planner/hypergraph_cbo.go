@@ -243,10 +243,7 @@ type HyperDPhypScratch struct {
 // NewHyperDPhypScratch allocates a reusable scratch buffer sized for
 // initialBuckets DP entries (rounded up to a power of two; minimum 1024).
 func NewHyperDPhypScratch(initialBuckets int) *HyperDPhypScratch {
-	capPow2 := 1024
-	if initialBuckets > capPow2 {
-		capPow2 = 1 << bits.Len(uint(initialBuckets-1))
-	}
+	capPow2 := max(1024, nextIndexPow2(initialBuckets))
 	return &HyperDPhypScratch{
 		buckets:      make([]hyperDPBucket, capPow2),
 		mask:         uint64(capPow2 - 1),

@@ -162,91 +162,90 @@ func (d *analysisDecoder) str() string {
 	return string(d.take(n))
 }
 
+var errMalformedAnalysis = fmt.Errorf("%w: malformed analysis synopsis", ErrInvalidStatistics)
+
 // UnmarshalPartitionAnalysis rejects truncated, over-budget, noncanonical, or
 // internally inconsistent synopses before they can enter a distributed union.
 // The result owns every retained byte; callers may immediately reuse data.
 func UnmarshalPartitionAnalysis(data []byte) (*PartitionAnalysis, error) {
-	invalid := func() (*PartitionAnalysis, error) {
-		return nil, fmt.Errorf("%w: malformed analysis synopsis", ErrInvalidStatistics)
-	}
 	if len(data) < len(analysisMagic)+4 || len(data) > MaxAnalysisWireBytes || string(data[:len(analysisMagic)]) != analysisMagic {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	body := data[:len(data)-4]
 	if crc32.Checksum(body, analysisCRC) != binary.LittleEndian.Uint32(data[len(data)-4:]) {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	d := analysisDecoder{data: body[len(analysisMagic):]}
 	generation, table, partition := d.u64(), d.str(), d.str()
 	if !d.alloc(uint64(len(table)) + 3*uint64(len(partition)) + 9) {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	opts := AnalyzeOptions{SampleRows: int(d.u32()), DistinctEntries: int(d.u32()), MostCommon: int(d.u32())}
 	maxSampleBytes := d.u64()
 	if maxSampleBytes > uint64(^uint(0)>>1) {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	opts.MaxSampleBytes = int(maxSampleBytes)
 	canonical, err := opts.defaults()
 	if d.bad || err != nil || opts != canonical {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	rows, rowBytes := d.u64(), d.u64()
 	n := d.count(256, 4)
 	if n == 0 || !d.alloc(uint64(n)*256) {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	paths := make([]string, n)
 	for i := range paths {
 		paths[i] = d.str()
 		if !d.alloc(uint64(len(paths[i]))) {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 	}
 	ng := d.count(256, 4)
 	if !d.alloc(uint64(ng) * 512) {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	groups := make([][]string, ng)
 	for i := range groups {
 		arity := d.count(MaxStatisticsGroupColumns, 4)
 		if arity < 2 {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 		groups[i] = make([]string, arity)
 		for j := range groups[i] {
 			ordinal := d.u32()
 			if d.bad || uint64(ordinal) >= uint64(len(paths)) {
-				return invalid()
+				return nil, errMalformedAnalysis
 			}
 			groups[i][j] = paths[ordinal]
 			if !d.alloc(uint64(len(groups[i][j]))) {
-				return invalid()
+				return nil, errMalformedAnalysis
 			}
 		}
 		if !slices.IsSorted(groups[i]) {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 	}
 	if d.bad {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	a, err := newPartitionAnalysis(generation, table, partition, paths, groups, opts, true)
 	if err != nil {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	a.rows, a.bytes = rows, rowBytes
 	for i := range paths {
 		a.nulls[i], a.valueBytes[i] = d.u64(), d.u64()
 		if a.nulls[i] > rows || a.nulls[i] == rows && a.valueBytes[i] != 0 {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 	}
 	for i := range a.distinct {
 		flag := d.u32()
 		count := d.count(opts.DistinctEntries, 8)
 		if flag > 1 || uint64(count) > rows || rows != 0 && count == 0 || flag == 1 && (count != opts.DistinctEntries || rows <= uint64(count)) || !d.alloc(uint64(count)*8) {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 		s := &a.distinct[i]
 		s.full = flag == 1
@@ -254,13 +253,13 @@ func UnmarshalPartitionAnalysis(data []byte) (*PartitionAnalysis, error) {
 		for j := range s.hashes {
 			s.hashes[j] = d.u64()
 			if j > 0 && s.hashes[j] <= s.hashes[j-1] {
-				return invalid()
+				return nil, errMalformedAnalysis
 			}
 		}
 	}
 	count := d.count(opts.SampleRows, 16+4*len(paths))
 	if uint64(count) != min(rows, uint64(opts.SampleRows)) || !d.alloc(uint64(count)*(128+uint64(len(paths))*16)) {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	a.sample = make([]analyzedSampleRow, count)
 	key := make([]byte, 0, len(partition)+9)
@@ -268,23 +267,23 @@ func UnmarshalPartitionAnalysis(data []byte) (*PartitionAnalysis, error) {
 		r := &a.sample[i]
 		r.priority, r.ordinal, r.partition = d.u64(), d.u64(), a.partition
 		if r.ordinal == 0 || r.ordinal > rows {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 		key = append(key[:0], partition...)
 		key = append(key, 0)
 		key = binary.LittleEndian.AppendUint64(key, r.ordinal)
 		if xxhash.Sum64(key) != r.priority || i > 0 && compareSampleRow(a.sample[i-1], *r) >= 0 {
-			return invalid()
+			return nil, errMalformedAnalysis
 		}
 		r.values = make([]string, len(paths))
 		for j := range r.values {
 			v := d.str()
 			if d.bad || len(v) > opts.MaxSampleBytes-a.sampleBytes {
-				return invalid()
+				return nil, errMalformedAnalysis
 			}
 			canonical, err := CanonicalScalarJSON(v)
 			if err != nil || canonical != v {
-				return invalid()
+				return nil, errMalformedAnalysis
 			}
 			r.values[j] = v
 			r.bytes += len(v)
@@ -292,7 +291,7 @@ func UnmarshalPartitionAnalysis(data []byte) (*PartitionAnalysis, error) {
 		}
 	}
 	if d.bad || len(d.data) != 0 {
-		return invalid()
+		return nil, errMalformedAnalysis
 	}
 	return a, nil
 }

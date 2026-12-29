@@ -363,24 +363,25 @@ func schemaAcceptsKind(types SchemaType, kind document.Kind) bool {
 	return types&schemaKindBits[kind] != 0
 }
 
+func fnv1aByte(h uint64, v byte) uint64  { return (h ^ uint64(v)) * 1099511628211 }
+func fnv1aU16(h uint64, v uint16) uint64 { return fnv1aByte(fnv1aByte(h, byte(v)), byte(v>>8)) }
+func fnv1aU32(h uint64, v uint32) uint64 { return fnv1aU16(fnv1aU16(h, uint16(v)), uint16(v>>16)) }
+
 func (s *Schema) identityHash() uint64 {
 	hash := uint64(14695981039346656037)
-	addByte := func(v byte) { hash = (hash ^ uint64(v)) * 1099511628211 }
-	addU16 := func(v uint16) { addByte(byte(v)); addByte(byte(v >> 8)) }
-	addU32 := func(v uint32) { addU16(uint16(v)); addU16(uint16(v >> 16)) }
-	addByte(0x53)
-	addU16(uint16(s.root))
-	addU32(uint32(len(s.fields)))
+	hash = fnv1aByte(hash, 0x53)
+	hash = fnv1aU16(hash, uint16(s.root))
+	hash = fnv1aU32(hash, uint32(len(s.fields)))
 	for _, field := range s.fields {
-		addU32(uint32(len(field.path)))
+		hash = fnv1aU32(hash, uint32(len(field.path)))
 		for i := range field.path {
-			addByte(field.path[i])
+			hash = fnv1aByte(hash, field.path[i])
 		}
-		addU16(uint16(field.types))
+		hash = fnv1aU16(hash, uint16(field.types))
 		if field.required {
-			addByte(1)
+			hash = fnv1aByte(hash, 1)
 		} else {
-			addByte(0)
+			hash = fnv1aByte(hash, 0)
 		}
 	}
 	if hash == 0 {

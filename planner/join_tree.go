@@ -103,26 +103,23 @@ func (n *JoinTreeNode) appendLeaves(dst []int) []int {
 	return n.Right.appendLeaves(dst)
 }
 
+func (n *JoinTreeNode) checkReordered(expected *int) bool {
+	if n == nil {
+		return false
+	}
+	if n.IsLeaf {
+		if n.RelIdx != *expected {
+			return true
+		}
+		*expected++
+		return false
+	}
+	return n.Left.checkReordered(expected) || n.Right.checkReordered(expected)
+}
+
 func (root *JoinTreeNode) isReordered() bool {
 	expected := 0
-	reordered := false
-	var walk func(n *JoinTreeNode)
-	walk = func(n *JoinTreeNode) {
-		if n == nil || reordered {
-			return
-		}
-		if n.IsLeaf {
-			if n.RelIdx != expected {
-				reordered = true
-			}
-			expected++
-			return
-		}
-		walk(n.Left)
-		walk(n.Right)
-	}
-	walk(root)
-	return reordered
+	return root.checkReordered(&expected)
 }
 
 // String renders a readable multi-line representation of the physical join tree.
@@ -446,27 +443,47 @@ func copySubSlice[T any](buf []T, pos *int, src []T) []T {
 	return out
 }
 
+func (a *joinNodeArena) countTree(ref joinNodeRef, numNodes, numEdges, numCols *int) {
+	if ref == 0 {
+		return
+	}
+	*numNodes++
+	n := &a.nodes[ref-1]
+	if !n.IsLeaf {
+		*numEdges += len(n.Edges)
+		*numCols += len(n.OutputDistCols) + len(n.OutputOrdering)
+		lk := a.links[ref-1]
+		a.countTree(lk.left, numNodes, numEdges, numCols)
+		a.countTree(lk.right, numNodes, numEdges, numCols)
+	}
+}
+
+func (a *joinNodeArena) cloneTree(ref joinNodeRef, nodes []JoinTreeNode, edges []JoinEdgeInput, cols []string, ni, ei, ci *int) *JoinTreeNode {
+	if ref == 0 {
+		return nil
+	}
+	n := &a.nodes[ref-1]
+	dst := &nodes[*ni]
+	*ni++
+	*dst = *n
+	if n.IsLeaf {
+		return dst
+	}
+	dst.Edges = copySubSlice(edges, ei, n.Edges)
+	dst.OutputDistCols = copySubSlice(cols, ci, n.OutputDistCols)
+	dst.OutputOrdering = copySubSlice(cols, ci, n.OutputOrdering)
+	lk := a.links[ref-1]
+	dst.Left = a.cloneTree(lk.left, nodes, edges, cols, ni, ei, ci)
+	dst.Right = a.cloneTree(lk.right, nodes, edges, cols, ni, ei, ci)
+	return dst
+}
+
 func (a *joinNodeArena) materializeTree(root joinNodeRef) *JoinTreeNode {
 	if root == 0 {
 		return nil
 	}
 	var numNodes, numEdges, numCols int
-	var count func(joinNodeRef)
-	count = func(ref joinNodeRef) {
-		if ref == 0 {
-			return
-		}
-		numNodes++
-		n := &a.nodes[ref-1]
-		if !n.IsLeaf {
-			numEdges += len(n.Edges)
-			numCols += len(n.OutputDistCols) + len(n.OutputOrdering)
-			lk := a.links[ref-1]
-			count(lk.left)
-			count(lk.right)
-		}
-	}
-	count(root)
+	a.countTree(root, &numNodes, &numEdges, &numCols)
 	nodes := make([]JoinTreeNode, numNodes)
 	var edges []JoinEdgeInput
 	if numEdges > 0 {
@@ -476,52 +493,29 @@ func (a *joinNodeArena) materializeTree(root joinNodeRef) *JoinTreeNode {
 	if numCols > 0 {
 		cols = make([]string, numCols)
 	}
-	ni, ei, ci := 0, 0, 0
-	var clone func(joinNodeRef) *JoinTreeNode
-	clone = func(ref joinNodeRef) *JoinTreeNode {
-		if ref == 0 {
-			return nil
-		}
-		n := &a.nodes[ref-1]
-		dst := &nodes[ni]
-		ni++
-		*dst = *n
-		if n.IsLeaf {
-			return dst
-		}
-		dst.Edges = copySubSlice(edges, &ei, n.Edges)
-		dst.OutputDistCols = copySubSlice(cols, &ci, n.OutputDistCols)
-		dst.OutputOrdering = copySubSlice(cols, &ci, n.OutputOrdering)
-		lk := a.links[ref-1]
-		dst.Left = clone(lk.left)
-		dst.Right = clone(lk.right)
-		return dst
+	var ni, ei, ci int
+	return a.cloneTree(root, nodes, edges, cols, &ni, &ei, &ci)
+}
+
+func (a *joinNodeArena) checkReordered(ref joinNodeRef, expected *int) bool {
+	if ref == 0 {
+		return false
 	}
-	return clone(root)
+	n := &a.nodes[ref-1]
+	if n.IsLeaf {
+		if n.RelIdx != *expected {
+			return true
+		}
+		*expected++
+		return false
+	}
+	lk := a.links[ref-1]
+	return a.checkReordered(lk.left, expected) || a.checkReordered(lk.right, expected)
 }
 
 func (a *joinNodeArena) isReordered(root joinNodeRef) bool {
 	expected := 0
-	reordered := false
-	var walk func(joinNodeRef)
-	walk = func(ref joinNodeRef) {
-		if ref == 0 || reordered {
-			return
-		}
-		n := &a.nodes[ref-1]
-		if n.IsLeaf {
-			if n.RelIdx != expected {
-				reordered = true
-			}
-			expected++
-			return
-		}
-		lk := a.links[ref-1]
-		walk(lk.left)
-		walk(lk.right)
-	}
-	walk(root)
-	return reordered
+	return a.checkReordered(root, &expected)
 }
 
 func (a *joinNodeArena) reset() {

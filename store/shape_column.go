@@ -355,6 +355,16 @@ func appendFieldGet(dst []vibejson.RawValue, root vibejson.Node, key vibejson.Co
 // worker.
 const shapeColumnStackFields = 16
 
+func allocShapeOrds(cur []int32, buf *[shapeColumnStackFields]int32, n int) []int32 {
+	if cur != nil {
+		return cur
+	}
+	if n <= shapeColumnStackFields {
+		return buf[:n]
+	}
+	return make([]int32, n)
+}
+
 func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names ...string) [][]vibejson.RawValue {
 	for len(dst) < len(names) {
 		dst = append(dst, nil)
@@ -401,15 +411,6 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 		templateOrds []int32
 		templateBuf  [shapeColumnStackFields]int32
 	)
-	allocOrds := func(cur []int32, buf *[shapeColumnStackFields]int32) []int32 {
-		if cur != nil {
-			return cur
-		}
-		if len(names) <= shapeColumnStackFields {
-			return buf[:len(names)]
-		}
-		return make([]int32, len(names))
-	}
 	pureClassic := s.mappedDocs == nil && len(s.tapeRefs) == 0
 	n := s.Len()
 	for i := 0; i < n; i++ {
@@ -417,7 +418,7 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 			if template, templateOK := s.TemplateAt(i); templateOK {
 				if template != templateRec {
 					templateRec = template
-					templateOrds = allocOrds(templateOrds, &templateBuf)
+					templateOrds = allocShapeOrds(templateOrds, &templateBuf, len(names))
 					for j := range keys {
 						var hint storeTemplateFieldHint
 						templateOrds[j] = int32(hint.lookup(templateRec, keys[j]))
@@ -436,7 +437,7 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 				doc := s.DocAt(i)
 				if r.Rec != tapeRec {
 					tapeRec = r.Rec
-					tapeOrds = allocOrds(tapeOrds, &tapeOrdsBuf)
+					tapeOrds = allocShapeOrds(tapeOrds, &tapeOrdsBuf, len(names))
 					for j := range keys {
 						tapeOrds[j] = -1
 						if o, ok := tapeRec.fieldOrd(keys[j].Key, keys[j].Hash); ok {

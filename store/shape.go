@@ -335,26 +335,27 @@ func (c *ShapeCache) resolveFingerprint(v vibejson.Node, count int, fp uint64) (
 // combine keeps either lane's difference alive because the odd-constant
 // multiply is a bijection. Both hash sources use the identical formula, so
 // one layout fingerprints alike however it was built.
+func shapeKeyHash(src *byte, ke *vibejson.IndexEntry, hashed bool) uint32 {
+	if hashed {
+		return ke.Next
+	}
+	return hashKeyContent(byteview.SliceRange(src, ke.Start+1, ke.End-1))
+}
+
 func (c *ShapeCache) fingerprint(v vibejson.Node, count int) uint64 {
 	h1 := shapeSeed ^ uint64(count)*keyHashMul
 	h2 := shapeMul2 ^ uint64(count)*keyHashSeed
 	hashed := v.Entry.KeysHashed()
-	keyHash := func(ke *vibejson.IndexEntry) uint32 {
-		if hashed {
-			return ke.Next
-		}
-		return hashKeyContent(byteview.SliceRange(v.Src, ke.Start+1, ke.End-1))
-	}
 	m := 0
 	for ; m+1 < count; m += 2 {
 		ke1 := entryAt(v.Entry, uintptr(2*m)+1)
 		ke2 := entryAt(v.Entry, uintptr(2*m)+3)
-		h1 = (h1 ^ (uint64(keyHash(ke1)) | uint64(ke1.End-ke1.Start)<<32)) * keyHashMul
-		h2 = (h2 ^ (uint64(keyHash(ke2)) | uint64(ke2.End-ke2.Start)<<32)) * keyHashMul
+		h1 = (h1 ^ (uint64(shapeKeyHash(v.Src, ke1, hashed)) | uint64(ke1.End-ke1.Start)<<32)) * keyHashMul
+		h2 = (h2 ^ (uint64(shapeKeyHash(v.Src, ke2, hashed)) | uint64(ke2.End-ke2.Start)<<32)) * keyHashMul
 	}
 	if m < count {
 		ke := entryAt(v.Entry, uintptr(2*m)+1)
-		h1 = (h1 ^ (uint64(keyHash(ke)) | uint64(ke.End-ke.Start)<<32)) * keyHashMul
+		h1 = (h1 ^ (uint64(shapeKeyHash(v.Src, ke, hashed)) | uint64(ke.End-ke.Start)<<32)) * keyHashMul
 	}
 	return shapeFinish(h1 ^ h2*shapeMul2)
 }

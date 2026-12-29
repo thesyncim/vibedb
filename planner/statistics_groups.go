@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
@@ -446,17 +447,10 @@ func (s TableStatistic) ConjunctionSelectivity(constraints []EqualityConstraint)
 
 func combineEstimatesBackoff(factors []Estimate, sortByUpper bool) Estimate {
 	slices.SortFunc(factors, func(a, b Estimate) int {
-		av, bv := a.Value, b.Value
 		if sortByUpper {
-			av, bv = a.Upper, b.Upper
+			return cmp.Compare(a.Upper, b.Upper)
 		}
-		if av < bv {
-			return -1
-		}
-		if av > bv {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.Value, b.Value)
 	})
 	result, exponent := ExactEstimate(1), 1.0
 	for _, e := range factors {
@@ -495,30 +489,25 @@ func tableColumnEqualitySetEstimate(s TableStatistic, q EqualityConstraint) Esti
 	return e
 }
 
+func (c *StatisticsCatalog) groupBound(table uint32, partition string, inclusive bool) int {
+	lo, hi := 0, len(c.groups)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		g := c.groups[mid]
+		part := c.groupString(g.partition)
+		if g.table < table || (g.table == table && (part < partition || (inclusive && part == partition))) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // Directories are ordered by table, partition, then path set. A hot lookup
 // searches only one publication's group run, never every shard in the catalog.
 func (c *StatisticsCatalog) groupEntries(table uint32, partition string) []compactGroupStatistic {
-	n := len(c.groups)
-	lo, hi := 0, n
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		g := c.groups[mid]
-		if g.table < table || (g.table == table && c.groupString(g.partition) < partition) {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	start := lo
-	hi = n
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		g := c.groups[mid]
-		if g.table < table || (g.table == table && c.groupString(g.partition) <= partition) {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return c.groups[start:lo]
+	start := c.groupBound(table, partition, false)
+	end := c.groupBound(table, partition, true)
+	return c.groups[start:end]
 }

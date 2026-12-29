@@ -119,12 +119,10 @@ func (c *Table) dropTinIndexLocked(name string) bool {
 		return false
 	}
 	last := len(c.tinDefs) - 1
+	c.tinDefs = swapRemoveAt(c.tinDefs, int(idx))
 	if int(idx) != last {
-		c.tinDefs[idx] = c.tinDefs[last]
 		c.tinDefByName.PutString(c.tinDefs[idx].name, idx)
 	}
-	c.tinDefs[last] = tinDefinition{}
-	c.tinDefs = c.tinDefs[:last]
 	return true
 }
 
@@ -187,6 +185,25 @@ func findTinState[T any](items []T, target *State, stateOf func(*T) *State) int 
 	return -1
 }
 
+func (c *Table) resolveTinStateLocked(s Snapshot, name string) (tinDefinition, *State, error) {
+	tdef, ok := c.tinDefLookupLocked(name)
+	if !ok {
+		return tinDefinition{}, nil, ErrIndexNotFound
+	}
+	if s.state == nil {
+		return tinDefinition{}, nil, fmt.Errorf("%w: snapshot has no state", ErrIndexNotFound)
+	}
+	return tdef, s.state, nil
+}
+
+func swapRemoveAt[T any](items []T, idx int) []T {
+	last := len(items) - 1
+	items[idx] = items[last]
+	var zero T
+	items[last] = zero
+	return items[:last]
+}
+
 func evictTinState[T any](items []T, cur, keep *State, stateOf func(*T) *State) []T {
 	if len(items) < maxTinCacheStates {
 		return items
@@ -196,11 +213,7 @@ func evictTinState[T any](items []T, cur, keep *State, stateOf func(*T) *State) 
 	}
 	for i := range items {
 		if stateOf(&items[i]) != cur {
-			last := len(items) - 1
-			items[i] = items[last]
-			var zero T
-			items[last] = zero
-			items = items[:last]
+			items = swapRemoveAt(items, i)
 			break
 		}
 	}
@@ -235,13 +248,9 @@ func (c *Table) TinIndex(s Snapshot, name string) (*tin.Index, error) {
 // tinIndexLocked returns the cached tin index for state, building incrementally
 // from the closest cached state when available.
 func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
-	tdef, ok := c.tinDefLookupLocked(name)
-	if !ok {
-		return nil, ErrIndexNotFound
-	}
-	state := s.state
-	if state == nil {
-		return nil, fmt.Errorf("%w: snapshot has no state", ErrIndexNotFound)
+	tdef, state, err := c.resolveTinStateLocked(s, name)
+	if err != nil {
+		return nil, err
 	}
 	if i := c.findTinCacheLocked(state); i >= 0 {
 		if cached, ok := c.tinCache[i].cache.get(name); ok && cached.path == tdef.path {
@@ -270,7 +279,6 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 	var (
 		ix          *tin.Index
 		incremental bool
-		err         error
 	)
 	if baseState != nil {
 		if ix, incremental, err = baseState.buildTinIndexIncremental(baseIx, state, tdef); err != nil {
@@ -332,14 +340,20 @@ func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error
 	return c.tinSegmentsLocked(s, name, n)
 }
 
-func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index, error) {
-	tdef, ok := c.tinDefLookupLocked(name)
-	if !ok {
-		return nil, ErrIndexNotFound
+func buildTinSegment(state *State, chunkIDs []uint32, pointer vibejson.CompiledPointer) (*tin.Index, error) {
+	ix := tin.NewIndex()
+	for _, id := range chunkIDs {
+		if err := addChunkToIndex(ix, id, state.Chunks.Get(id), pointer); err != nil {
+			return nil, err
+		}
 	}
-	state := s.state
-	if state == nil {
-		return nil, fmt.Errorf("%w: snapshot has no state", ErrIndexNotFound)
+	return ix, nil
+}
+
+func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index, error) {
+	tdef, state, err := c.resolveTinStateLocked(s, name)
+	if err != nil {
+		return nil, err
 	}
 	if state.ChunkCount == 0 {
 		return nil, nil
@@ -368,26 +382,16 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 	}
 	segs := make([]*tin.Index, n)
 	errs := make([]error, n)
-	buildSeg := func(i int, chunkIDs []uint32) {
-		ix := tin.NewIndex()
-		for _, id := range chunkIDs {
-			if err := addChunkToIndex(ix, id, state.Chunks.Get(id), tdef.pointer); err != nil {
-				errs[i] = err
-				return
-			}
-		}
-		segs[i] = ix
-	}
 	var wg sync.WaitGroup
 	for i := range n - 1 {
 		lo, hi := len(ids)*i/n, len(ids)*(i+1)/n
 		wg.Add(1)
 		go func(i int, chunkIDs []uint32) {
 			defer wg.Done()
-			buildSeg(i, chunkIDs)
+			segs[i], errs[i] = buildTinSegment(state, chunkIDs, tdef.pointer)
 		}(i, ids[lo:hi])
 	}
-	buildSeg(n-1, ids[len(ids)*(n-1)/n:])
+	segs[n-1], errs[n-1] = buildTinSegment(state, ids[len(ids)*(n-1)/n:], tdef.pointer)
 	wg.Wait()
 	for _, err := range errs {
 		if err != nil {
@@ -475,6 +479,12 @@ func sameRawSlice(a, b []byte) bool {
 	return len(a) == 0 || &a[0] == &b[0]
 }
 
+func removeTinSlots(ix *tin.Index, chunkID uint32, mask uint64) {
+	for m := mask; m != 0; m &= m - 1 {
+		ix.Remove(TinDocID(chunkID, bits.TrailingZeros64(m)))
+	}
+}
+
 // buildTinIndexIncremental derives state's tin index from prevIx by diffing
 // persistent chunk pointers between prevState and state. Unchanged chunks
 // share identical *Chunk pointers and are skipped without decoding or
@@ -518,21 +528,16 @@ func (prevState *State) buildTinIndexIncremental(
 		return nil, false, nil
 	}
 	ix := prevIx.Clone()
-	removeSlots := func(chunkID uint32, mask uint64) {
-		for m := mask; m != 0; m &= m - 1 {
-			ix.Remove(TinDocID(chunkID, bits.TrailingZeros64(m)))
-		}
-	}
 	for _, id := range removed {
 		if prevChunk := prevState.Chunks.Get(id); prevChunk != nil {
-			removeSlots(id, prevChunk.Live)
+			removeTinSlots(ix, id, prevChunk.Live)
 		}
 	}
 	var scratch []byte
 	for _, id := range changed {
 		prevChunk, nextChunk := prevState.Chunks.Get(id), state.Chunks.Get(id)
 		if prevChunk != nil {
-			removeSlots(id, prevChunk.Live&^nextChunk.Live)
+			removeTinSlots(ix, id, prevChunk.Live&^nextChunk.Live)
 		}
 		for live := nextChunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)

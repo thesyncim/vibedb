@@ -311,6 +311,52 @@ func hasNullPairConflict(kids []Pred) bool {
 	return isNullCols.Overlaps(isNotNullCols)
 }
 
+func tightenIndexedBound(drop []bool, has *bool, idx *int, val *string, incFlag *bool, i int, v string, inc, wantGreater bool) bool {
+	if !*has {
+		*has, *idx, *val, *incFlag = true, i, v, inc
+		return false
+	}
+	cmp, err := compareScalarJSON(v, *val)
+	if err != nil {
+		return false
+	}
+	if (wantGreater && cmp > 0) || (!wantGreater && cmp < 0) || (cmp == 0 && !inc) {
+		drop[*idx] = true
+		*idx, *val, *incFlag = i, v, inc
+	} else {
+		drop[i] = true
+	}
+	return true
+}
+
+type colBounds struct {
+	col          ColumnID
+	loIdx, hiIdx int
+	scalarRange
+}
+
+func matchColBound(x *colBounds, col ColumnID) bool { return x.col == col }
+
+func findColBound(bounds []colBounds, col ColumnID) ([]colBounds, *colBounds) {
+	for i := range bounds {
+		if matchColBound(&bounds[i], col) {
+			return bounds, &bounds[i]
+		}
+	}
+	bounds = append(bounds, colBounds{col: col, loIdx: -1, hiIdx: -1})
+	return bounds, &bounds[len(bounds)-1]
+}
+
+func findFilterDomain(states []filterDomain, col ColumnID) ([]filterDomain, *filterDomain) {
+	for i := range states {
+		if states[i].col == col {
+			return states, &states[i]
+		}
+	}
+	states = append(states, filterDomain{col: col})
+	return states, &states[len(states)-1]
+}
+
 func simplifyAndThreeValued(kids []Pred) ([]Pred, bool) {
 	if len(kids) < 2 {
 		return kids, false
@@ -321,21 +367,8 @@ func simplifyAndThreeValued(kids []Pred) ([]Pred, bool) {
 	}
 
 	// Tighten multiple lower bounds or multiple upper bounds on the same column.
-	type colBounds struct {
-		col          ColumnID
-		loIdx, hiIdx int
-		scalarRange
-	}
 	var boundsBuf [8]colBounds
 	bounds := boundsBuf[:0]
-	findBound := func(col ColumnID) *colBounds {
-		var b *colBounds
-		bounds, b = findOrAddCol(bounds,
-			func(x *colBounds) bool { return x.col == col },
-			func() colBounds { return colBounds{col: col, loIdx: -1, hiIdx: -1} },
-		)
-		return b
-	}
 
 	var dropBuf [16]bool
 	var drop []bool
@@ -345,31 +378,23 @@ func simplifyAndThreeValued(kids []Pred) ([]Pred, bool) {
 		drop = make([]bool, len(kids))
 	}
 	anyDrop := false
-	tighten := func(has *bool, idx *int, val *string, incFlag *bool, i int, v string, inc, wantGreater bool) {
-		if !*has {
-			*has, *idx, *val, *incFlag = true, i, v, inc
-		} else if cmp, err := compareScalarJSON(v, *val); err == nil {
-			better := (wantGreater && cmp > 0) || (!wantGreater && cmp < 0) || (cmp == 0 && !inc)
-			if better {
-				drop[*idx], anyDrop = true, true
-				*idx, *val, *incFlag = i, v, inc
-			} else {
-				drop[i], anyDrop = true, true
-			}
-		}
-	}
 	for i := range kids {
 		k := &kids[i]
 		if k.ValueJSON == "" || isNullScalarJSON(k.ValueJSON) {
 			continue
 		}
+		var b *colBounds
 		switch k.Kind {
 		case PredGt, PredGte:
-			b := findBound(k.Col)
-			tighten(&b.hasLo, &b.loIdx, &b.loVal, &b.loInc, i, k.ValueJSON, k.Kind == PredGte, true)
+			bounds, b = findColBound(bounds, k.Col)
+			if tightenIndexedBound(drop, &b.hasLo, &b.loIdx, &b.loVal, &b.loInc, i, k.ValueJSON, k.Kind == PredGte, true) {
+				anyDrop = true
+			}
 		case PredLt, PredLte:
-			b := findBound(k.Col)
-			tighten(&b.hasHi, &b.hiIdx, &b.hiVal, &b.hiInc, i, k.ValueJSON, k.Kind == PredLte, false)
+			bounds, b = findColBound(bounds, k.Col)
+			if tightenIndexedBound(drop, &b.hasHi, &b.hiIdx, &b.hiVal, &b.hiInc, i, k.ValueJSON, k.Kind == PredLte, false) {
+				anyDrop = true
+			}
 		}
 	}
 
@@ -600,34 +625,39 @@ func simplifyAndPositiveFilter(kids []Pred) *Pred {
 
 	var statesBuf [8]filterDomain
 	states := statesBuf[:0]
-	findState := func(col ColumnID) *filterDomain {
-		var st *filterDomain
-		states, st = findOrAddCol(states,
-			func(s *filterDomain) bool { return s.col == col },
-			func() filterDomain { return filterDomain{col: col} },
-		)
-		return st
-	}
 	for i := range kids {
 		k := &kids[i]
+		if k.Kind == PredColEq || k.Kind == PredColCmp {
+			var st *filterDomain
+			states, st = findFilterDomain(states, k.Col)
+			st.hasStrict = true
+			if k.RightCol != k.Col {
+				states, st = findFilterDomain(states, k.RightCol)
+				st.hasStrict = true
+			}
+			continue
+		}
+		var st *filterDomain
 		switch k.Kind {
 		case PredIsNull:
-			findState(k.Col).hasIsNull = true
-		case PredEq:
-			st := findState(k.Col)
+			states, st = findFilterDomain(states, k.Col)
+			st.hasIsNull = true
+		case PredEq, PredIn, PredGt, PredGte, PredLt, PredLte, PredNeq, PredLike:
+			states, st = findFilterDomain(states, k.Col)
 			st.hasStrict = true
+		default:
+			continue
+		}
+		switch k.Kind {
+		case PredEq:
 			if k.ValueJSON != "" && !st.addEqSingle(k.ValueJSON) {
 				return FalsePred()
 			}
 		case PredIn:
-			st := findState(k.Col)
-			st.hasStrict = true
 			if !st.addEqValues(k.ValuesJSON) {
 				return FalsePred()
 			}
 		case PredGt, PredGte, PredLt, PredLte:
-			st := findState(k.Col)
-			st.hasStrict = true
 			if k.ValueJSON != "" {
 				if isNullScalarJSON(k.ValueJSON) {
 					return FalsePred()
@@ -635,21 +665,12 @@ func simplifyAndPositiveFilter(kids []Pred) *Pred {
 				st.addComparison(k)
 			}
 		case PredNeq:
-			st := findState(k.Col)
-			st.hasStrict = true
 			if k.ValueJSON != "" && !st.addNeq(k.ValueJSON) {
 				return FalsePred()
 			}
 		case PredLike:
-			st := findState(k.Col)
-			st.hasStrict = true
 			if k.ValueJSON != "" && !st.addLike(k.ValueJSON) {
 				return FalsePred()
-			}
-		case PredColEq, PredColCmp:
-			findState(k.Col).hasStrict = true
-			if k.RightCol != k.Col {
-				findState(k.RightCol).hasStrict = true
 			}
 		}
 	}
