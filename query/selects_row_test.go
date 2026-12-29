@@ -3,7 +3,7 @@ package query
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 // TestSelectsRowMatchesRun checks SelectsRow against running the statement,

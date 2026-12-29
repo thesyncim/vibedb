@@ -9,7 +9,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibetin/pgfts"

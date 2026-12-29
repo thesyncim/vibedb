@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestDatabaseRCUZeroAllocsAndStress(t *testing.T) {

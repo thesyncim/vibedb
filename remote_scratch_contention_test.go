@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 )
 
 func BenchmarkRemoteScratchOverlapping(b *testing.B) {

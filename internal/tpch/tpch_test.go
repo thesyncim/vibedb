@@ -1,4 +1,4 @@
-package tpch
+package tpch_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb-ext/tpch"
 	_ "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -27,9 +28,9 @@ func openTPCHDB(tb testing.TB, name string) *stdsql.DB {
 
 func TestTPCHGeneratorDeterministic(t *testing.T) {
 	t.Parallel()
-	cfg := DefaultTestConfig()
-	ds1 := Generate(cfg)
-	ds2 := Generate(cfg)
+	cfg := tpch.DefaultTestConfig()
+	ds1 := tpch.Generate(cfg)
+	ds2 := tpch.Generate(cfg)
 	if !reflect.DeepEqual(ds1, ds2) {
 		t.Fatal("Generate is not deterministic for identical Config")
 	}
@@ -45,20 +46,20 @@ func TestTPCHDataCoverage(t *testing.T) {
 	t.Parallel()
 	configs := []struct {
 		name string
-		cfg  Config
+		cfg  tpch.Config
 	}{
-		{"DefaultTestConfig", DefaultTestConfig()},
-		{"DefaultBenchConfig", DefaultBenchConfig()},
-		{"ZeroConfig", Config{}},
+		{"DefaultTestConfig", tpch.DefaultTestConfig()},
+		{"DefaultBenchConfig", tpch.DefaultBenchConfig()},
+		{"ZeroConfig", tpch.Config{}},
 	}
 
 	for _, tc := range configs {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ds := Generate(tc.cfg)
+			ds := tpch.Generate(tc.cfg)
 
-			for _, q := range Queries() {
+			for _, q := range tpch.Queries() {
 				rows := q.Reference(ds)
 				if len(rows) == 0 {
 					t.Errorf("%s (%s): produced 0 rows", q.ID, q.Name)
@@ -111,7 +112,7 @@ func TestTPCHDataCoverage(t *testing.T) {
 			}
 
 			// Verify all 3 disjunctive OR branches of Q19 are exercised.
-			partByKey := make(map[int64]Part, len(ds.Parts))
+			partByKey := make(map[int64]tpch.Part, len(ds.Parts))
 			for _, p := range ds.Parts {
 				partByKey[p.PartKey] = p
 			}
@@ -145,46 +146,46 @@ func TestTPCHDataCoverage(t *testing.T) {
 
 func TestTPCHCompareResults(t *testing.T) {
 	t.Parallel()
-	spec := QuerySpec{
+	spec := tpch.QuerySpec{
 		ID:      "TEST",
 		Name:    "CompareResults",
-		Columns: []ColKind{ColString, ColInt, ColNumeric, ColApproxNumeric},
+		Columns: []tpch.ColKind{tpch.ColString, tpch.ColInt, tpch.ColNumeric, tpch.ColApproxNumeric},
 	}
 	base := [][]any{{"A", int64(42), big.NewRat(12345, 100), big.NewRat(1, 3)}}
-	if err := CompareResults(spec, base, [][]any{{"A", int64(42), "123.45", "0.3333333333"}}); err != nil {
+	if err := tpch.CompareResults(spec, base, [][]any{{"A", int64(42), "123.45", "0.3333333333"}}); err != nil {
 		t.Fatalf("expected match, got %v", err)
 	}
-	if err := CompareResults(spec, base, nil); err == nil {
+	if err := tpch.CompareResults(spec, base, nil); err == nil {
 		t.Fatal("expected error on row count mismatch")
 	}
-	if err := CompareResults(spec, base, [][]any{{"B", int64(42), "123.45", "0.3333333333"}}); err == nil {
+	if err := tpch.CompareResults(spec, base, [][]any{{"B", int64(42), "123.45", "0.3333333333"}}); err == nil {
 		t.Fatal("expected error on string mismatch")
 	}
-	if err := CompareResults(spec, base, [][]any{{"A", int64(43), "123.45", "0.3333333333"}}); err == nil {
+	if err := tpch.CompareResults(spec, base, [][]any{{"A", int64(43), "123.45", "0.3333333333"}}); err == nil {
 		t.Fatal("expected error on int mismatch")
 	}
-	if err := CompareResults(spec, base, [][]any{{"A", int64(42), "123.46", "0.3333333333"}}); err == nil {
+	if err := tpch.CompareResults(spec, base, [][]any{{"A", int64(42), "123.46", "0.3333333333"}}); err == nil {
 		t.Fatal("expected error on exact numeric mismatch")
 	}
-	if err := CompareResults(spec, base, [][]any{{"A", int64(42), "123.45", "0.34"}}); err == nil {
+	if err := tpch.CompareResults(spec, base, [][]any{{"A", int64(42), "123.45", "0.34"}}); err == nil {
 		t.Fatal("expected error on approx numeric mismatch")
 	}
-	if err := CompareResults(spec, base, [][]any{{"A", int64(42), nil, "0.3333333333"}}); err == nil {
+	if err := tpch.CompareResults(spec, base, [][]any{{"A", int64(42), nil, "0.3333333333"}}); err == nil {
 		t.Fatal("expected error on null mismatch")
 	}
 }
 
-func verifyTPCHParity(t *testing.T, ctx context.Context, db *stdsql.DB, queries []QuerySpec, expected [][][]any) {
+func verifyTPCHParity(t *testing.T, ctx context.Context, db *stdsql.DB, queries []tpch.QuerySpec, expected [][][]any) {
 	t.Helper()
 	for i, q := range queries {
 		q := q
 		exp := expected[i]
 		t.Run(q.ID, func(t *testing.T) {
-			got, err := ExecuteQuery(ctx, db, q)
+			got, err := tpch.ExecuteQuery(ctx, db, q)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := CompareResults(q, exp, got); err != nil {
+			if err := tpch.CompareResults(q, exp, got); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -193,9 +194,9 @@ func verifyTPCHParity(t *testing.T, ctx context.Context, db *stdsql.DB, queries 
 
 func TestTPCHGroundTruthParity(t *testing.T) {
 	ctx := context.Background()
-	cfg := DefaultTestConfig()
-	ds := Generate(cfg)
-	queries := Queries()
+	cfg := tpch.DefaultTestConfig()
+	ds := tpch.Generate(cfg)
+	queries := tpch.Queries()
 
 	expected := make([][][]any, len(queries))
 	for i, q := range queries {
@@ -208,10 +209,10 @@ func TestTPCHGroundTruthParity(t *testing.T) {
 	t.Run("unindexed", func(t *testing.T) {
 		t.Parallel()
 		dbUnindexed := openTPCHDB(t, "tpch_unindexed.vdb")
-		if err := CreateTables(ctx, dbUnindexed); err != nil {
+		if err := tpch.CreateTables(ctx, dbUnindexed); err != nil {
 			t.Fatalf("CreateTables (unindexed): %v", err)
 		}
-		if err := Load(ctx, dbUnindexed, ds); err != nil {
+		if err := tpch.Load(ctx, dbUnindexed, ds); err != nil {
 			t.Fatalf("Load (unindexed): %v", err)
 		}
 		verifyTPCHParity(t, ctx, dbUnindexed, queries, expected)
@@ -220,13 +221,13 @@ func TestTPCHGroundTruthParity(t *testing.T) {
 	t.Run("indexed", func(t *testing.T) {
 		t.Parallel()
 		dbIndexed := openTPCHDB(t, "tpch_indexed.vdb")
-		if err := CreateTables(ctx, dbIndexed); err != nil {
+		if err := tpch.CreateTables(ctx, dbIndexed); err != nil {
 			t.Fatalf("CreateTables (indexed): %v", err)
 		}
-		if err := CreateIndexes(ctx, dbIndexed); err != nil {
+		if err := tpch.CreateIndexes(ctx, dbIndexed); err != nil {
 			t.Fatalf("CreateIndexes (indexed): %v", err)
 		}
-		if err := Load(ctx, dbIndexed, ds); err != nil {
+		if err := tpch.Load(ctx, dbIndexed, ds); err != nil {
 			t.Fatalf("Load (indexed): %v", err)
 		}
 		verifyTPCHParity(t, ctx, dbIndexed, queries, expected)
@@ -236,15 +237,15 @@ func TestTPCHGroundTruthParity(t *testing.T) {
 func TestTPCHEmptyTablesParity(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	empty := &DataSet{}
+	empty := &tpch.DataSet{}
 	db := openTPCHDB(t, "tpch_empty.vdb")
-	if err := CreateTables(ctx, db); err != nil {
+	if err := tpch.CreateTables(ctx, db); err != nil {
 		t.Fatalf("CreateTables: %v", err)
 	}
-	if err := CreateIndexes(ctx, db); err != nil {
+	if err := tpch.CreateIndexes(ctx, db); err != nil {
 		t.Fatalf("CreateIndexes: %v", err)
 	}
-	queries := Queries()
+	queries := tpch.Queries()
 	expected := make([][][]any, len(queries))
 	for i, q := range queries {
 		expected[i] = q.Reference(empty)
@@ -254,26 +255,26 @@ func TestTPCHEmptyTablesParity(t *testing.T) {
 
 func BenchmarkTPCHQueries(b *testing.B) {
 	ctx := context.Background()
-	ds := Generate(DefaultBenchConfig())
+	ds := tpch.Generate(tpch.DefaultBenchConfig())
 	db := openTPCHDB(b, "tpch_bench.vdb")
-	if err := CreateTables(ctx, db); err != nil {
+	if err := tpch.CreateTables(ctx, db); err != nil {
 		b.Fatalf("CreateTables: %v", err)
 	}
-	if err := CreateIndexes(ctx, db); err != nil {
+	if err := tpch.CreateIndexes(ctx, db); err != nil {
 		b.Fatalf("CreateIndexes: %v", err)
 	}
-	if err := Load(ctx, db, ds); err != nil {
+	if err := tpch.Load(ctx, db, ds); err != nil {
 		b.Fatalf("Load: %v", err)
 	}
 
-	for _, q := range Queries() {
+	for _, q := range tpch.Queries() {
 		q := q
 		exp := q.Reference(ds)
-		got, err := ExecuteQuery(ctx, db, q)
+		got, err := tpch.ExecuteQuery(ctx, db, q)
 		if err != nil {
 			b.Fatalf("preflight %s: %v", q.ID, err)
 		}
-		if err := CompareResults(q, exp, got); err != nil {
+		if err := tpch.CompareResults(q, exp, got); err != nil {
 			b.Logf("WARNING: preflight parity discrepancy on %s (continuing benchmark): %v", q.ID, err)
 		}
 
@@ -281,7 +282,7 @@ func BenchmarkTPCHQueries(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				rows, err := ExecuteQuery(ctx, db, q)
+				rows, err := tpch.ExecuteQuery(ctx, db, q)
 				if err != nil {
 					b.Fatal(err)
 				}

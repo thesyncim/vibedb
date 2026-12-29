@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 // Measure a whole block in one run. AllocsPerRun rounds fractional counts

@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 	"github.com/thesyncim/vibedb/pgwire"
 )
 

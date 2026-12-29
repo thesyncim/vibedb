@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/pipe"
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 

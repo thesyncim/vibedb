@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 // naiveJoinedRow materializes full row state upfront to serve as an exact SQL

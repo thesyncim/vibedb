@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func qError(est, actual float64) float64 {

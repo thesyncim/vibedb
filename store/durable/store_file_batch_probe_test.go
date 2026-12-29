@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func openBatchProbeTestTable(tb testing.TB, name string, n int) (*Table, [][]byte, [][]byte) {

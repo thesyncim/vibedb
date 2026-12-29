@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchstats"
+	"github.com/thesyncim/vibedb-ext/benchstats"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 

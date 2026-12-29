@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func bruteASOFJoin(leftPart []uint64, leftTS []int64, rightPart []uint64, rightTS []int64, dir ASOFDirection, tol int64) []int32 {

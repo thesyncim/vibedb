@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 )
 
 // CALL, a scroll into the middle of a spilled snapshot, and CLOSE use

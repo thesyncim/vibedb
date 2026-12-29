@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/loopbackport"
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 )
 
 // A fresh development cluster is discoverable from its root alone and its

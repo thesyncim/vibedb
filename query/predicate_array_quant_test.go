@@ -5,7 +5,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestEvalArrayQuantZeroAlloc(t *testing.T) {

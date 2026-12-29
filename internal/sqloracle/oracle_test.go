@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	extsqloracle "github.com/thesyncim/vibedb-ext/sqloracle"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -62,7 +63,7 @@ func TestSQLOracleTLP(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=0x%016x", seed), func(t *testing.T) {
 			t.Parallel()
 			db := openOracleDB(t)
-			if err := RunTLPSeed(db, seed, queriesPerSeed); err != nil {
+			if err := extsqloracle.RunTLPSeed(db, seed, queriesPerSeed); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -78,7 +79,7 @@ func TestSQLOracleNoREC(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=0x%016x", seed), func(t *testing.T) {
 			t.Parallel()
 			db := openOracleDB(t)
-			if err := RunNoRECSeed(db, seed, queriesPerSeed); err != nil {
+			if err := extsqloracle.RunNoRECSeed(db, seed, queriesPerSeed); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -94,7 +95,7 @@ func TestSQLOracleDQPIndexedVsScan(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=0x%016x", seed), func(t *testing.T) {
 			t.Parallel()
 			db := openOracleDB(t)
-			if err := RunDQPSeed(db, seed, queriesPerSeed); err != nil {
+			if err := extsqloracle.RunDQPSeed(db, seed, queriesPerSeed); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -107,9 +108,9 @@ func TestSQLOracleDQPIndexedVsScan(t *testing.T) {
 func TestSQLOracleDQPExercisesExactIndexes(t *testing.T) {
 	t.Parallel()
 	db := openOracleDB(t)
-	gen := NewGenerator(0x01d3c0de00000001)
+	gen := extsqloracle.NewGenerator(0x01d3c0de00000001)
 	schema := gen.GenerateSchema(1, 1)
-	if err := ExecSchema(db, schema); err != nil {
+	if err := extsqloracle.ExecSchema(db, schema); err != nil {
 		t.Fatal(err)
 	}
 	tbl := schema.Tables[0]
@@ -194,20 +195,20 @@ func TestSQLOracleNoRECRegressionSeed(t *testing.T) {
 	t.Run("seed=0x002000632a32002c", func(t *testing.T) {
 		t.Parallel()
 		db := openOracleDB(t)
-		if err := RunNoRECSeed(db, 0x002000632a32002c, 4); err != nil {
+		if err := extsqloracle.RunNoRECSeed(db, 0x002000632a32002c, 4); err != nil {
 			t.Fatal(err)
 		}
 	})
 	t.Run("int4_boundary_arithmetic", func(t *testing.T) {
 		t.Parallel()
 		db := openOracleDB(t)
-		schema := Schema{
+		schema := extsqloracle.Schema{
 			Seed: 0x002000632a32002c,
-			Tables: []Table{{
+			Tables: []extsqloracle.Table{{
 				Name: "t0",
-				Columns: []Column{
-					{Name: "id", Type: ColInteger, PrimaryKey: true, NotNull: true},
-					{Name: "i1", Type: ColInteger},
+				Columns: []extsqloracle.Column{
+					{Name: "id", Type: extsqloracle.ColInteger, PrimaryKey: true, NotNull: true},
+					{Name: "i1", Type: extsqloracle.ColInteger},
 				},
 			}},
 			DDL: []string{
@@ -218,11 +219,11 @@ func TestSQLOracleNoRECRegressionSeed(t *testing.T) {
 				"INSERT INTO t0 (i1) VALUES (2147483647)",
 			},
 		}
-		if err := ExecSchema(db, schema); err != nil {
+		if err := extsqloracle.ExecSchema(db, schema); err != nil {
 			t.Fatal(err)
 		}
-		pred := Predicate{SQL: "(CAST(i1 AS BIGINT) - 3 != i1) AND (id < -9)"}
-		if err := CheckNoREC(db, schema, schema.Tables[0], pred); err != nil {
+		pred := extsqloracle.Predicate{SQL: "(CAST(i1 AS BIGINT) - 3 != i1) AND (id < -9)"}
+		if err := extsqloracle.CheckNoREC(db, schema, schema.Tables[0], pred); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -251,15 +252,15 @@ func FuzzSQLOracle(f *testing.F) {
 		db := openOracleDB(t)
 		switch mode {
 		case 0:
-			if err := RunTLPSeed(db, seed, 4); err != nil {
+			if err := extsqloracle.RunTLPSeed(db, seed, 4); err != nil {
 				t.Fatal(err)
 			}
 		case 1:
-			if err := RunNoRECSeed(db, seed, 4); err != nil {
+			if err := extsqloracle.RunNoRECSeed(db, seed, 4); err != nil {
 				t.Fatal(err)
 			}
 		case 2:
-			if err := RunDQPSeed(db, seed, 5); err != nil {
+			if err := extsqloracle.RunDQPSeed(db, seed, 5); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -276,7 +277,7 @@ func TestSQLOracleDMLMaintenance(t *testing.T) {
 			t.Parallel()
 			plainDB := openOracleDB(t)
 			indexedDB := openOracleDB(t)
-			if err := RunDMLMaintenanceSeed(plainDB, indexedDB, seed, opsPerSeed); err != nil {
+			if err := extsqloracle.RunDMLMaintenanceSeed(plainDB, indexedDB, seed, opsPerSeed); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -311,7 +312,7 @@ func TestSQLOracleColumnarVCSBVsDocumentVCS1AndWindowJSONB(t *testing.T) {
 			docDB := openOracleDB(t)
 			colDB := openOracleDB(t)
 			idxDB := openOracleDB(t)
-			if err := RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB, seed, queriesPerSeed); err != nil {
+			if err := extsqloracle.RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB, seed, queriesPerSeed); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -333,7 +334,7 @@ func FuzzSQLOracleDML(f *testing.F) {
 		seed := binary.LittleEndian.Uint64(data[:8])
 		plainDB := openOracleDB(t)
 		indexedDB := openOracleDB(t)
-		if err := RunDMLMaintenanceSeed(plainDB, indexedDB, seed, 4); err != nil {
+		if err := extsqloracle.RunDMLMaintenanceSeed(plainDB, indexedDB, seed, 4); err != nil {
 			t.Fatal(err)
 		}
 	})

@@ -8,15 +8,132 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
 	"time"
 
+	extsqloracle "github.com/thesyncim/vibedb-ext/sqloracle"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
+
+type canonicalRow string
+
+func projectionList(tbl extsqloracle.Table, qualified bool) string {
+	cols := make([]string, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		if qualified {
+			cols[i] = tbl.Name + "." + c.Name
+		} else {
+			cols[i] = c.Name
+		}
+	}
+	return strings.Join(cols, ", ")
+}
+
+func parseExactRat(v any) (*big.Rat, bool, error) {
+	switch x := v.(type) {
+	case nil:
+		return nil, false, nil
+	case int64:
+		return new(big.Rat).SetInt64(x), true, nil
+	case []byte:
+		r, ok := new(big.Rat).SetString(string(x))
+		if !ok {
+			return nil, false, fmt.Errorf("invalid numeric value %q", string(x))
+		}
+		return r, true, nil
+	case string:
+		r, ok := new(big.Rat).SetString(x)
+		if !ok {
+			return nil, false, fmt.Errorf("invalid numeric value %q", x)
+		}
+		return r, true, nil
+	case float64:
+		r := new(big.Rat).SetFloat64(x)
+		if r == nil {
+			return nil, false, fmt.Errorf("non-finite float64 %v", x)
+		}
+		return r, true, nil
+	default:
+		return nil, false, fmt.Errorf("unexpected numeric type %T (%v)", v, v)
+	}
+}
+
+func queryRows(db *stdsql.DB, query string) ([][]any, error) {
+	rows, err := db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	n := len(cols)
+	var rawRows [][]any
+	scanVals := make([]any, n)
+	scanPtrs := make([]any, n)
+	for i := range scanVals {
+		scanPtrs[i] = &scanVals[i]
+	}
+	for rows.Next() {
+		for i := range scanVals {
+			scanVals[i] = nil
+		}
+		if err := rows.Scan(scanPtrs...); err != nil {
+			return nil, err
+		}
+		copied := make([]any, n)
+		for i, v := range scanVals {
+			if bs, ok := v.([]byte); ok {
+				cp := make([]byte, len(bs))
+				copy(cp, bs)
+				copied[i] = cp
+			} else {
+				copied[i] = v
+			}
+		}
+		rawRows = append(rawRows, copied)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return rawRows, nil
+}
+
+func multisetEqual(a, b []canonicalRow) (bool, string) {
+	if len(a) != len(b) {
+		return false, fmt.Sprintf("row count mismatch: got %d vs %d", len(a), len(b))
+	}
+	counts := make(map[canonicalRow]int, len(a))
+	for _, r := range a {
+		counts[r]++
+	}
+	for _, r := range b {
+		counts[r]--
+		if counts[r] < 0 {
+			return false, fmt.Sprintf("row %q count mismatch", r)
+		}
+	}
+	return true, ""
+}
+
+func orderedEqual(a, b []canonicalRow) (bool, string) {
+	if len(a) != len(b) {
+		return false, fmt.Sprintf("ordered row count mismatch: got %d vs %d", len(a), len(b))
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false, fmt.Sprintf("ordered row[%d] mismatch: left=%q right=%q", i, a[i], b[i])
+		}
+	}
+	return true, ""
+}
 
 const (
 	pgOIDNumeric int32 = 1700
@@ -537,7 +654,7 @@ func encodePGWireCell(col pgColDesc, cell pgWireCell) (string, error) {
 	}
 }
 
-func encodeDriverCellForDiff(v any, colType ColType) (string, error) {
+func encodeDriverCellForDiff(v any, colType extsqloracle.ColType) (string, error) {
 	if v == nil {
 		return "N", nil
 	}
@@ -556,7 +673,7 @@ func encodeDriverCellForDiff(v any, colType ColType) (string, error) {
 		}
 		return "Q:" + r.RatString(), nil
 	case []byte:
-		if colType == ColNumeric || colType == ColInteger {
+		if colType == extsqloracle.ColNumeric || colType == extsqloracle.ColInteger {
 			r, ok, err := parseExactRat(x)
 			if err != nil || !ok {
 				return "", fmt.Errorf("invalid driver numeric %q: %v", string(x), err)
@@ -566,7 +683,7 @@ func encodeDriverCellForDiff(v any, colType ColType) (string, error) {
 		s := string(x)
 		return "S:" + strconv.Itoa(len(s)) + ":" + s, nil
 	case string:
-		if colType == ColNumeric || colType == ColInteger {
+		if colType == extsqloracle.ColNumeric || colType == extsqloracle.ColInteger {
 			r, ok, err := parseExactRat(x)
 			if err != nil || !ok {
 				return "", fmt.Errorf("invalid driver numeric %q: %v", x, err)
@@ -602,7 +719,7 @@ func encodePGWireRows(cols []pgColDesc, rows [][]pgWireCell) ([]canonicalRow, er
 	return out, nil
 }
 
-func encodeDriverRowsForDiff(rows [][]any, colTypes []ColType) ([]canonicalRow, error) {
+func encodeDriverRowsForDiff(rows [][]any, colTypes []extsqloracle.ColType) ([]canonicalRow, error) {
 	out := make([]canonicalRow, 0, len(rows))
 	for _, row := range rows {
 		if len(row) != len(colTypes) {
@@ -624,7 +741,7 @@ func encodeDriverRowsForDiff(rows [][]any, colTypes []ColType) ([]canonicalRow, 
 	return out, nil
 }
 
-func execSchemaOnPGClient(pg *pgPipeClient, schema Schema) error {
+func execSchemaOnPGClient(pg *pgPipeClient, schema extsqloracle.Schema) error {
 	for _, stmt := range schema.DDL {
 		if _, _, err := pg.Query(stmt); err != nil {
 			return fmt.Errorf("seed=0x%016x pgwire DDL failed: %s: %w", schema.Seed, stmt, err)
@@ -648,8 +765,8 @@ func execSchemaOnPGClient(pg *pgPipeClient, schema Schema) error {
 	return nil
 }
 
-func tableColTypes(tbl Table) []ColType {
-	out := make([]ColType, len(tbl.Columns))
+func tableColTypes(tbl extsqloracle.Table) []extsqloracle.ColType {
+	out := make([]extsqloracle.ColType, len(tbl.Columns))
 	for i, c := range tbl.Columns {
 		out[i] = c.Type
 	}
@@ -664,10 +781,11 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 	if queriesPerSeed <= 0 {
 		queriesPerSeed = 12
 	}
-	gen := NewGenerator(seed)
+	gen := extsqloracle.NewGenerator(seed)
+	rng := rand.New(rand.NewPCG(seed^0x9e3779b97f4a7c15, seed^0xbf58476d1ce4e5b9))
 	schema := gen.GenerateSchema(2, 2)
 
-	if err := ExecSchema(sqlDB, schema); err != nil {
+	if err := extsqloracle.ExecSchema(sqlDB, schema); err != nil {
 		return err
 	}
 
@@ -685,24 +803,24 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 		tbl := schema.Tables[q%len(schema.Tables)]
 
 		var query string
-		var colTypes []ColType
+		var colTypes []extsqloracle.ColType
 		ordered := false
 
 		switch q % 6 {
 		case 0:
 			// SELECT ... WHERE (P)
-			var pred Predicate
-			if gen.rng.IntN(2) == 0 {
+			var pred extsqloracle.Predicate
+			if rng.IntN(2) == 0 {
 				pred = gen.GenerateIndexTargetedPredicate(tbl, false)
 			} else {
-				pred = gen.GeneratePredicate([]Table{tbl}, false, 2)
+				pred = gen.GeneratePredicate([]extsqloracle.Table{tbl}, false, 2)
 			}
 			query = fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", projectionList(tbl, false), tbl.Name, pred.SQL)
 			colTypes = tableColTypes(tbl)
 
 		case 1:
 			// SELECT ... WHERE (P) ORDER BY col ASC/DESC, id ASC
-			pred := gen.GeneratePredicate([]Table{tbl}, false, 2)
+			pred := gen.GeneratePredicate([]extsqloracle.Table{tbl}, false, 2)
 			orderCol := gen.PickAnyColumn(tbl)
 			dir := "ASC"
 			if q%2 == 1 {
@@ -715,28 +833,28 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 
 		case 2:
 			// GROUP BY with COUNT(*), SUM, MIN, MAX
-			pred := gen.GeneratePredicate([]Table{tbl}, false, 2)
+			pred := gen.GeneratePredicate([]extsqloracle.Table{tbl}, false, 2)
 			groupCol := gen.PickAnyColumn(tbl)
-			aggCol, ok := gen.PickColumn(tbl, ColNumeric)
-			if !ok || gen.rng.IntN(2) == 0 {
-				aggCol, ok = gen.PickColumn(tbl, ColInteger)
+			aggCol, ok := gen.PickColumn(tbl, extsqloracle.ColNumeric)
+			if !ok || rng.IntN(2) == 0 {
+				aggCol, ok = gen.PickColumn(tbl, extsqloracle.ColInteger)
 				if !ok {
 					aggCol = tbl.Columns[0]
 				}
 			}
 			query = fmt.Sprintf("SELECT %s, COUNT(*), SUM(%s), MIN(%s), MAX(%s) FROM %s WHERE (%s) GROUP BY %s",
 				groupCol.Name, aggCol.Name, aggCol.Name, aggCol.Name, tbl.Name, pred.SQL, groupCol.Name)
-			colTypes = []ColType{groupCol.Type, ColInteger, ColNumeric, ColNumeric, ColNumeric}
+			colTypes = []extsqloracle.ColType{groupCol.Type, extsqloracle.ColInteger, extsqloracle.ColNumeric, extsqloracle.ColNumeric, extsqloracle.ColNumeric}
 
 		case 3:
 			// INNER JOIN or LEFT JOIN
 			left, right := schema.Tables[0], schema.Tables[1]
 			lc, rc := gen.PickJoinColumns(left, right)
 			joinType := "INNER JOIN"
-			if gen.rng.IntN(2) == 0 {
+			if rng.IntN(2) == 0 {
 				joinType = "LEFT JOIN"
 			}
-			pred := gen.GeneratePredicate([]Table{left, right}, true, 2)
+			pred := gen.GeneratePredicate([]extsqloracle.Table{left, right}, true, 2)
 			proj := projectionList(left, true) + ", " + projectionList(right, true)
 			query = fmt.Sprintf("SELECT %s FROM %s %s %s ON %s.%s = %s.%s WHERE (%s)",
 				proj, left.Name, joinType, right.Name, left.Name, lc.Name, right.Name, rc.Name, pred.SQL)
@@ -744,40 +862,40 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 
 		case 4:
 			// Scalar functions & CASTs (exercises oidText, oidBool, oidInt8, oidJSON).
-			pred := gen.GeneratePredicate([]Table{tbl}, false, 2)
+			pred := gen.GeneratePredicate([]extsqloracle.Table{tbl}, false, 2)
 			query = fmt.Sprintf(
 				"SELECT id, LOWER(s1), UPPER(s1), LENGTH(s1), COALESCE(i1, -999), NULLIF(i1, 0), ABS(i1), "+
 					"n1 * 2, CASE WHEN b1 THEN 'yes' ELSE 'no' END, CAST(i1 AS TEXT), CAST(b1 AS BOOLEAN) "+
 					"FROM %s WHERE (%s) ORDER BY id ASC",
 				tbl.Name, pred.SQL,
 			)
-			colTypes = []ColType{
-				ColInteger, // id
-				ColString,  // LOWER(s1)
-				ColString,  // UPPER(s1)
-				ColInteger, // LENGTH(s1)
-				ColInteger, // COALESCE(i1, -999)
-				ColInteger, // NULLIF(i1, 0)
-				ColInteger, // ABS(i1)
-				ColNumeric, // n1 * 2
-				ColString,  // CASE WHEN ...
-				ColString,  // CAST(i1 AS TEXT)
-				ColBoolean, // CAST(b1 AS BOOLEAN)
+			colTypes = []extsqloracle.ColType{
+				extsqloracle.ColInteger, // id
+				extsqloracle.ColString,  // LOWER(s1)
+				extsqloracle.ColString,  // UPPER(s1)
+				extsqloracle.ColInteger, // LENGTH(s1)
+				extsqloracle.ColInteger, // COALESCE(i1, -999)
+				extsqloracle.ColInteger, // NULLIF(i1, 0)
+				extsqloracle.ColInteger, // ABS(i1)
+				extsqloracle.ColNumeric, // n1 * 2
+				extsqloracle.ColString,  // CASE WHEN ...
+				extsqloracle.ColString,  // CAST(i1 AS TEXT)
+				extsqloracle.ColBoolean, // CAST(b1 AS BOOLEAN)
 			}
 			ordered = true
 
 		default:
 			// ORDER BY + LIMIT + OFFSET
 			orderCol := gen.PickAnyColumn(tbl)
-			limit := 1 + gen.rng.IntN(6)
-			offset := gen.rng.IntN(4)
+			limit := 1 + rng.IntN(6)
+			offset := rng.IntN(4)
 			query = fmt.Sprintf("SELECT %s FROM %s ORDER BY %s ASC, id ASC LIMIT %d OFFSET %d",
 				projectionList(tbl, false), tbl.Name, orderCol.Name, limit, offset)
 			colTypes = tableColTypes(tbl)
 			ordered = true
 		}
 
-		rawDriver, _, errDriver := queryRows(sqlDB, query)
+		rawDriver, errDriver := queryRows(sqlDB, query)
 		var pgCols []pgColDesc
 		var pgRows [][]pgWireCell
 		var errPG error
@@ -794,8 +912,8 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 			pgCols, pgRows, errPG = pg.QueryExtended(query, true)
 		}
 
-		mismatch := func(detail string) *Discrepancy {
-			return &Discrepancy{
+		mismatch := func(detail string) *extsqloracle.Discrepancy {
+			return &extsqloracle.Discrepancy{
 				Oracle:  "PGWire-Diff(" + protoMode + ")",
 				Seed:    seed,
 				DDL:     schema.DDL,

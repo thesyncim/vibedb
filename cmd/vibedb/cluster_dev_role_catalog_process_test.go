@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/loopbackport"
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 )
 
 // Roles, grants and ALTER ROLE ... SET defaults are cluster catalog state:

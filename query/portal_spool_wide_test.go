@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 )
 
 func wideSnapshotRow(width, payload int) []Cell {

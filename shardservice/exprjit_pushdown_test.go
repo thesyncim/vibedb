@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/codec"
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/crc32c"
 )

@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/loopbackport"
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 )
 
 func TestReserveDevPortsHoldsRequestedPGEndpointsDuringEveryAllocation(t *testing.T) {

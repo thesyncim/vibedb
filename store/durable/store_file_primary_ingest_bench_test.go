@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/benchstats"
+	"github.com/thesyncim/vibedb-ext/benchstats"
 )
 
 // ingestLetters is a fixed table of pseudo-random letters the generator

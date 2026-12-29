@@ -8,7 +8,7 @@ import (
 
 	"github.com/thesyncim/vibejson/x/keyhash"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestFileGroupIndexBasicAndEdgeCases(t *testing.T) {
