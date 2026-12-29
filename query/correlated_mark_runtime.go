@@ -14,17 +14,14 @@ import (
 )
 
 const (
-	markEmpty = int32(-1)
-
+	markEmpty        = int32(-1)
 	markCellKindMask = uint8(0x07)
 	markCellBoolBit  = uint8(0x08)
 	markCellIsIntBit = uint8(0x10)
 )
 
 // markCell is a 24-byte pointer-free retained scalar inside markBinding.
-// Variable-width payloads live in markBinding.text at [off : off+size], so
-// growing b.text never invalidates any cell and the Go GC never scans groups,
-// keys, or values.
+// Variable-width payloads live in markBinding.text at [off : off+size].
 type markCell struct {
 	flags uint8
 	_     [3]byte
@@ -65,10 +62,8 @@ func (b *markBinding) scalarOf(c markCell) scalar {
 
 var correlatedMarkCardinalityError = &CardinalityViolationError{}
 
-// markGroup is one non-NULL composite correlation tuple. rows is capped at
-// two: EXISTS needs only presence, while scalar comparison needs to distinguish
-// zero, one, and more-than-one authored rows (including duplicate and NULL
-// projections). key addresses width consecutive retained markCells.
+// markGroup is one non-NULL composite correlation tuple (48 bytes, pointer-free).
+// rows is capped at 2 so scalar comparisons distinguish 0, 1, and >1 rows.
 type markGroup struct {
 	hash       uint64
 	key        int
@@ -79,7 +74,7 @@ type markGroup struct {
 	first      markCell
 }
 
-// markValue is one deduplicated non-NULL IN projection within a group.
+// markValue is one deduplicated non-NULL IN projection (40 bytes, pointer-free).
 type markValue struct {
 	hash  uint64
 	group int32
@@ -94,23 +89,17 @@ type markFileSide struct {
 	overflow []byte
 }
 
-// markBinding is built completely on the caller goroutine and then shared
-// read-only by every outer filter worker. All retained variable-width values
-// live in text; the nested scan workspace and durable batch are private to the
-// build and never participate in probes.
+// markBinding is built on the caller goroutine and shared read-only by workers.
 type markBinding struct {
-	plan     planMark
-	keyKinds []uint8
-
-	groups       []markGroup
-	keys         []markCell
-	groupBuckets []int32
-	groupMask    uint32
-
-	values       []markValue
-	valueBuckets []int32
-	valueMask    uint32
-
+	plan          planMark
+	keyKinds      []uint8
+	groups        []markGroup
+	keys          []markCell
+	groupBuckets  []int32
+	groupMask     uint32
+	values        []markValue
+	valueBuckets  []int32
+	valueMask     uint32
 	text          []byte
 	textReserved  int64
 	groupReserved int64
@@ -121,39 +110,29 @@ type markBinding struct {
 	rightReserved int64
 	seed          maphash.Seed
 	seeded        bool
-
-	scan  Workspace
-	masks []store.Mask
-	rows  []store.Location
-	file  markFileSide
+	scan          Workspace
+	masks         []store.Mask
+	rows          []store.Location
+	file          markFileSide
 }
 
 func (b *markBinding) reset() {
-	b.groups = b.groups[:0]
-	b.keys = b.keys[:0]
-	b.values = b.values[:0]
-	b.groupBuckets = b.groupBuckets[:0]
-	b.valueBuckets = b.valueBuckets[:0]
-	b.groupMask = 0
-	b.valueMask = 0
+	b.groups, b.keys, b.values = b.groups[:0], b.keys[:0], b.values[:0]
+	b.groupBuckets, b.valueBuckets = b.groupBuckets[:0], b.valueBuckets[:0]
+	b.groupMask, b.valueMask = 0, 0
 	b.text = b.text[:0]
-	b.textReserved = 0
-	b.groupReserved = 0
-	b.valueReserved = 0
-	b.leftReserved = 0
-	b.rightReserved = 0
+	b.textReserved, b.groupReserved, b.valueReserved = 0, 0, 0
+	b.leftReserved, b.rightReserved = 0, 0
 	b.plan = planMark{}
 	clear(b.keyKinds)
 	b.keyKinds = b.keyKinds[:0]
-	b.masks = b.masks[:0]
-	b.rows = b.rows[:0]
+	b.masks, b.rows = b.masks[:0], b.rows[:0]
 	b.scan.clearBorrowedViews()
 	b.scan.cancel = nil
 	b.scan.heapWorkParent = nil
 	b.scan.heapWorkTextReserved = 0
 	b.file.docs.Reset()
-	b.file.data = b.file.data[:0]
-	b.file.ends = b.file.ends[:0]
+	b.file.data, b.file.ends = b.file.data[:0], b.file.ends[:0]
 }
 
 func (w *Workspace) resetMarkBindings() {
@@ -182,12 +161,7 @@ func markDirectorySize(entries int) (int, error) {
 	if entries < 0 || int64(entries) > maxJoinBuildEntries || entries > maxInt/2 {
 		return 0, fmt.Errorf("query: correlated mark exceeds %d addressable entries", maxJoinBuildEntries)
 	}
-	// resize uses an eight-element minimum capacity. Starting the logical
-	// directory at four keeps the 2x directory reservation large enough to
-	// cover that first physical allocation as well as every later geometric
-	// replacement peak.
-	want := 4
-	target := entries * 2
+	want, target := 4, entries*2
 	for want < target {
 		if want > maxInt/2 {
 			return 0, fmt.Errorf("query: correlated mark hash directory overflows int")
@@ -198,21 +172,15 @@ func markDirectorySize(entries int) (int, error) {
 }
 
 func growMarkBuckets[T any](
-	entries []T,
-	wantEntries int,
-	buckets *[]int32,
-	mask *uint32,
-	reserved *int64,
-	resource string,
-	work *heapWorkBudget,
-	link func(e *T, b []int32, mask uint32, i int32),
+	entries []T, wantEntries int, buckets *[]int32, mask *uint32, reserved *int64,
+	resource string, work *heapWorkBudget, link func(e *T, b []int32, mask uint32, i int32),
 ) error {
 	want, err := markDirectorySize(wantEntries)
 	if err != nil || want <= len(*buckets) {
 		return err
 	}
 	if work != nil {
-		if err := work.admitHighWater(resource, saturatedProduct(int64(want), 4*2), reserved); err != nil {
+		if err := work.admitHighWater(resource, saturatedProduct(int64(want), 8), reserved); err != nil {
 			return err
 		}
 	}
@@ -224,32 +192,28 @@ func growMarkBuckets[T any](
 	for i := len(entries) - 1; i >= 0; i-- {
 		link(&entries[i], b, m, int32(i))
 	}
-	*buckets = b
-	*mask = m
+	*buckets, *mask = b, m
 	return nil
 }
 
 func (b *markBinding) growGroups(entries int, work *heapWorkBudget) error {
-	return growMarkBuckets(b.groups, entries, &b.groupBuckets, &b.groupMask, &b.groupReserved, "correlated mark group directory", work, func(g *markGroup, buckets []int32, mask uint32, i int32) {
-		slot := uint32(g.hash) & mask
-		g.next = buckets[slot]
-		buckets[slot] = i
-	})
+	return growMarkBuckets(b.groups, entries, &b.groupBuckets, &b.groupMask, &b.groupReserved, "correlated mark group directory", work,
+		func(g *markGroup, buckets []int32, mask uint32, i int32) {
+			slot := uint32(g.hash) & mask
+			g.next, buckets[slot] = buckets[slot], i
+		})
 }
 
 func (b *markBinding) growValues(entries int, work *heapWorkBudget) error {
-	return growMarkBuckets(b.values, entries, &b.valueBuckets, &b.valueMask, &b.valueReserved, "correlated mark value directory", work, func(v *markValue, buckets []int32, mask uint32, i int32) {
-		slot := uint32(v.hash) & mask
-		v.next = buckets[slot]
-		buckets[slot] = i
-	})
+	return growMarkBuckets(b.values, entries, &b.valueBuckets, &b.valueMask, &b.valueReserved, "correlated mark value directory", work,
+		func(v *markValue, buckets []int32, mask uint32, i int32) {
+			slot := uint32(v.hash) & mask
+			v.next, buckets[slot] = buckets[slot], i
+		})
 }
 
 func buildMarkIndex(
-	src []byte,
-	entries *[]vibejson.IndexEntry,
-	reserved *int64,
-	work *heapWorkBudget,
+	src []byte, entries *[]vibejson.IndexEntry, reserved *int64, work *heapWorkBudget,
 ) (vibejson.Index, error) {
 	need, err := vibejson.RequiredIndexEntries(src)
 	if err != nil {
@@ -270,13 +234,9 @@ func buildMarkIndex(
 }
 
 // reserveBudgetedText grows a byte arena under an explicit high-water admission
-// callback, returning (newArena, true, nil) when it reallocated so callers that
-// hold direct slice views can rebase them.
+// callback, returning (newArena, true, nil) when it reallocated.
 func reserveBudgetedText(
-	buf []byte,
-	additional int,
-	overflowMsg string,
-	admit func(bytes int64) error,
+	buf []byte, additional int, overflowMsg string, admit func(bytes int64) error,
 ) ([]byte, bool, error) {
 	if additional < 0 || len(buf) > int(^uint(0)>>1)-additional {
 		return buf, false, fmt.Errorf("%s", overflowMsg)
@@ -304,10 +264,6 @@ func reserveBudgetedText(
 	return next, true, nil
 }
 
-// reserveText makes the next retained-value append fit within controlled
-// capacity so growing under our budget admits the exact old+new peak, copies
-// once, and leaves the final arena reusable by a warm execution. Retained
-// markCells address b.text by offset and length, so no rebasing is needed.
 func (b *markBinding) reserveText(additional int, work *heapWorkBudget) error {
 	var admit func(int64) error
 	if work != nil {
@@ -400,8 +356,7 @@ func (b *markBinding) hasValueBuild(group int32, hash uint64, value scalar, work
 	for entry := b.valueBuckets[uint32(hash)&b.valueMask]; entry != markEmpty; entry = b.values[entry].next {
 		candidate := &b.values[entry]
 		if candidate.group == group && candidate.hash == hash {
-			equal, err := b.equalBuildCell(candidate.value, value, work)
-			if err != nil || equal {
+			if equal, err := b.equalBuildCell(candidate.value, value, work); err != nil || equal {
 				return equal, err
 			}
 		}
@@ -423,8 +378,7 @@ func (b *markBinding) hasValueProbe(group int32, hash uint64, value scalar, scra
 	}
 	for entry := b.valueBuckets[uint32(hash)&b.valueMask]; entry != markEmpty; entry = b.values[entry].next {
 		candidate := &b.values[entry]
-		if candidate.group == group && candidate.hash == hash &&
-			scratch.equalMarkCell(b, candidate.value, value) {
+		if candidate.group == group && candidate.hash == hash && scratch.equalMarkCell(b, candidate.value, value) {
 			return true
 		}
 	}
@@ -436,12 +390,8 @@ func (b *markBinding) addValue(group int32, value scalar, work *heapWorkBudget) 
 	if err != nil {
 		return err
 	}
-	found, err := b.hasValueBuild(group, hash, value, work)
-	if err != nil {
+	if found, err := b.hasValueBuild(group, hash, value, work); err != nil || found {
 		return err
-	}
-	if found {
-		return nil
 	}
 	if len(b.values) >= int64ToInt(maxJoinBuildEntries) {
 		return fmt.Errorf("query: correlated mark exceeds %d distinct values", maxJoinBuildEntries)
@@ -450,10 +400,7 @@ func (b *markBinding) addValue(group int32, value scalar, work *heapWorkBudget) 
 		return err
 	}
 	if work != nil {
-		if err := work.admit(
-			"correlated mark membership state",
-			saturatedProduct(int64(reflect.TypeFor[markValue]().Size()), 2),
-		); err != nil {
+		if err := work.admit("correlated mark membership state", saturatedProduct(int64(reflect.TypeFor[markValue]().Size()), 2)); err != nil {
 			return err
 		}
 	}
@@ -463,28 +410,22 @@ func (b *markBinding) addValue(group int32, value scalar, work *heapWorkBudget) 
 	}
 	id := int32(len(b.values))
 	slot := uint32(hash) & b.valueMask
-	b.values = append(b.values, markValue{
-		hash: hash, group: group, next: b.valueBuckets[slot], value: owned,
-	})
+	b.values = append(b.values, markValue{hash: hash, group: group, next: b.valueBuckets[slot], value: owned})
 	b.valueBuckets[slot] = id
 	return nil
 }
 
 func (b *markBinding) addInnerRow(cols [][]scalar, row int, work *heapWorkBudget) error {
 	hash, addressable, err := b.hashInner(cols, row, work)
-	if err != nil {
+	if err != nil || !addressable {
 		return err
-	}
-	if !addressable {
-		return nil
 	}
 	group, err := b.findInnerGroup(hash, cols, row, work)
 	if err != nil {
 		return err
 	}
 	if group == markEmpty {
-		group, err = b.addGroup(hash, cols, row, work)
-		if err != nil {
+		if group, err = b.addGroup(hash, cols, row, work); err != nil {
 			return err
 		}
 	}
@@ -519,29 +460,34 @@ func (b *markBinding) addInnerRow(cols [][]scalar, row int, work *heapWorkBudget
 	return nil
 }
 
-func (p *plan) validateHeapMarkDependencies(catalog heapCatalog) error {
+func (p *plan) validateMarkDependencies(hasTable func(string) bool) error {
 	for i := range p.marks {
-		if _, ok := catalog.Table(p.marks[i].collection); !ok {
-			return fmt.Errorf(
-				"query: correlated subquery: table %q is not in the database snapshot",
-				p.marks[i].collection,
-			)
+		if !hasTable(p.marks[i].collection) {
+			return fmt.Errorf("query: correlated subquery: table %q is not in the database snapshot", p.marks[i].collection)
 		}
 	}
 	return nil
 }
 
+func (p *plan) validateHeapMarkDependencies(catalog heapCatalog) error {
+	return p.validateMarkDependencies(func(name string) bool { _, ok := catalog.Table(name); return ok })
+}
+
+func (p *plan) validateFileMarkDependencies(catalog durable.DatabaseSnapshot) error {
+	return p.validateMarkDependencies(func(name string) bool { _, ok := catalog.Table(name); return ok })
+}
+
 func (p *plan) bindMarksWith(
 	w *Workspace,
 	outerEmpty bool,
-	validate func() error,
+	hasTable func(string) bool,
 	collect func(b *markBinding, collection string) error,
 ) error {
 	if len(p.marks) == 0 {
 		w.eval.bindMarks(nil)
 		return nil
 	}
-	if err := validate(); err != nil {
+	if err := p.validateMarkDependencies(hasTable); err != nil {
 		return err
 	}
 	for len(w.marks) < len(p.marks) {
@@ -571,21 +517,28 @@ func (p *plan) bindMarksWith(
 	return nil
 }
 
-func (p *plan) bindMarks(
-	w *Workspace,
-	outer store.Snapshot,
-	catalog heapCatalog,
-	work *heapWorkBudget,
-) error {
+func (p *plan) bindMarks(w *Workspace, outer store.Snapshot, catalog heapCatalog, work *heapWorkBudget) error {
 	return p.bindMarksWith(w, outer.Len() == 0,
-		func() error { return p.validateHeapMarkDependencies(catalog) },
+		func(name string) bool { _, ok := catalog.Table(name); return ok },
 		func(b *markBinding, collection string) error {
 			inner, _ := catalog.Table(collection)
 			return b.collectHeap(inner, work)
 		})
 }
 
-func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) error {
+func (p *plan) bindFileMarks(w *Workspace, outer *durable.Snapshot, catalog durable.DatabaseSnapshot, work *heapWorkBudget) error {
+	return p.bindMarksWith(w, outer == nil || outer.Len() == 0,
+		func(name string) bool { _, ok := catalog.Table(name); return ok },
+		func(b *markBinding, collection string) error {
+			inner, _ := catalog.Table(collection)
+			if inner == nil {
+				return nil
+			}
+			return b.collectFile(inner, work)
+		})
+}
+
+func (b *markBinding) prepareScan(work *heapWorkBudget) *Workspace {
 	scan := &b.scan
 	scan.heapWorkParent = work
 	scan.heapWorkTextReserved = 0
@@ -593,19 +546,40 @@ func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) er
 	scan.eval.bindTo(nil)
 	scan.eval.bindMarks(nil)
 	scan.text = scan.text[:0]
+	return scan
+}
+
+func (b *markBinding) drainSelected(isHeap bool, work *heapWorkBudget) error {
+	scan := &b.scan
+	ctx := &scan.ctx
+	selected, err := b.plan.inner.selectRows(ctx, nil, isHeap, scan)
+	if err != nil {
+		return err
+	}
+	if err := scan.eval.firstError(); err != nil {
+		return err
+	}
+	for at, row := range selected {
+		if err := scan.cancel.checkpoint(at); err != nil {
+			return err
+		}
+		if err := b.addInnerRow(ctx.values, row, work); err != nil {
+			return err
+		}
+	}
+	scan.text = scan.text[:0]
+	return nil
+}
+
+func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) error {
+	scan := b.prepareScan(work)
 	if work != nil {
-		if err := work.admit(
-			"correlated mark live-mask workspace",
-			saturatedProduct(
-				saturatedProduct(int64(inner.Chunks()), int64(reflect.TypeFor[store.Mask]().Size())),
-				2,
-			),
+		if err := work.admit("correlated mark live-mask workspace",
+			saturatedProduct(saturatedProduct(int64(inner.Chunks()), int64(reflect.TypeFor[store.Mask]().Size())), 2),
 		); err != nil {
 			return err
 		}
-		if err := work.admitJoinBatch(
-			b.plan.inner, min(inner.Len(), joinBatchRows), heapWorkSnapshot, false,
-		); err != nil {
+		if err := work.admitJoinBatch(b.plan.inner, min(inner.Len(), joinBatchRows), heapWorkSnapshot, false); err != nil {
 			return err
 		}
 	}
@@ -636,83 +610,31 @@ func (b *markBinding) drainHeap(inner store.Snapshot, work *heapWorkBudget) erro
 		return nil
 	}
 	scan := &b.scan
-	ctx := &scan.ctx
-	ctx.s, ctx.rows = nil, len(b.rows)
-	if err := ctx.extractSnapshotValues(
-		b.plan.inner, inner, b.plan.inner.filterCols, b.rows, true, &scan.text, scan,
-	); err != nil {
+	scan.ctx.s, scan.ctx.rows = nil, len(b.rows)
+	if err := scan.ctx.extractSnapshotValues(b.plan.inner, inner, b.plan.inner.filterCols, b.rows, true, &scan.text, scan); err != nil {
 		return err
 	}
-	selected, err := b.plan.inner.selectRows(ctx, nil, true, scan)
-	if err != nil {
+	if err := b.drainSelected(true, work); err != nil {
 		return err
-	}
-	if err := scan.eval.firstError(); err != nil {
-		return err
-	}
-	for at, row := range selected {
-		if err := scan.cancel.checkpoint(at); err != nil {
-			return err
-		}
-		if err := b.addInnerRow(ctx.values, row, work); err != nil {
-			return err
-		}
 	}
 	b.rows = b.rows[:0]
-	scan.text = scan.text[:0]
 	return nil
-}
-
-func (p *plan) validateFileMarkDependencies(catalog durable.DatabaseSnapshot) error {
-	for i := range p.marks {
-		if _, ok := catalog.Table(p.marks[i].collection); !ok {
-			return fmt.Errorf(
-				"query: correlated subquery: table %q is not in the database snapshot",
-				p.marks[i].collection,
-			)
-		}
-	}
-	return nil
-}
-
-func (p *plan) bindFileMarks(
-	w *Workspace,
-	outer *durable.Snapshot,
-	catalog durable.DatabaseSnapshot,
-	work *heapWorkBudget,
-) error {
-	return p.bindMarksWith(w, outer == nil || outer.Len() == 0,
-		func() error { return p.validateFileMarkDependencies(catalog) },
-		func(b *markBinding, collection string) error {
-			inner, _ := catalog.Table(collection)
-			if inner == nil {
-				return nil
-			}
-			return b.collectFile(inner, work)
-		})
 }
 
 func (b *markBinding) collectFile(inner *durable.Snapshot, work *heapWorkBudget) error {
-	scan := &b.scan
-	scan.heapWorkParent = work
-	scan.heapWorkTextReserved = 0
-	scan.eval.setWork(work)
-	scan.eval.bindTo(nil)
-	scan.eval.bindMarks(nil)
-	scan.text = scan.text[:0]
-	b.file.data = b.file.data[:0]
-	b.file.ends = b.file.ends[:0]
+	scan := b.prepareScan(work)
+	b.file.data, b.file.ends = b.file.data[:0], b.file.ends[:0]
 	var batchBudget fileJoinBatchBudget
 	vrtSchema := inner.TypedTupleSchema()
 	var vrtBuf []byte
-	appendRow := func(_ []byte, value []byte) error {
+	var err error
+	b.file.overflow, err = inner.RangeRawBuffer(b.file.overflow[:0], func(_, value []byte) error {
 		if err := scan.cancel.err(); err != nil {
 			return err
 		}
 		if vrtSchema != nil && durable.IsTypedTuple(value) {
 			var derr error
-			vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrtSchema, value)
-			if derr != nil {
+			if vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrtSchema, value); derr != nil {
 				return derr
 			}
 			value = vrtBuf
@@ -730,9 +652,7 @@ func (b *markBinding) collectFile(inner *durable.Snapshot, work *heapWorkBudget)
 		}
 		batchBudget.resetBatch()
 		return nil
-	}
-	var err error
-	b.file.overflow, err = inner.RangeRawBuffer(b.file.overflow[:0], appendRow)
+	})
 	if err != nil {
 		return err
 	}
@@ -759,29 +679,14 @@ func (b *markBinding) drainFile(work *heapWorkBudget) error {
 		}
 		start = end
 	}
-	ctx := &scan.ctx
-	ctx.s, ctx.rows = &b.file.docs, b.file.docs.Len()
+	scan.ctx.s, scan.ctx.rows = &b.file.docs, b.file.docs.Len()
 	scan.text = scan.text[:0]
-	if err := ctx.extract(b.plan.inner, nil, scan); err != nil {
+	if err := scan.ctx.extract(b.plan.inner, nil, scan); err != nil {
 		return err
 	}
-	selected, err := b.plan.inner.selectRows(ctx, nil, false, scan)
-	if err != nil {
+	if err := b.drainSelected(false, work); err != nil {
 		return err
 	}
-	if err := scan.eval.firstError(); err != nil {
-		return err
-	}
-	for at, row := range selected {
-		if err := scan.cancel.checkpoint(at); err != nil {
-			return err
-		}
-		if err := b.addInnerRow(ctx.values, row, work); err != nil {
-			return err
-		}
-	}
-	b.file.data = b.file.data[:0]
-	b.file.ends = b.file.ends[:0]
-	scan.text = scan.text[:0]
+	b.file.data, b.file.ends = b.file.data[:0], b.file.ends[:0]
 	return nil
 }

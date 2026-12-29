@@ -9,18 +9,31 @@ import (
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
-func (b *markBinding) hashBuildScalar(value scalar, work *heapWorkBudget) (uint64, error) {
+func markHashScalar(
+	seed maphash.Seed,
+	value scalar,
+	entries *[]vibejson.IndexEntry,
+	reserved *int64,
+	work *heapWorkBudget,
+) (uint64, error) {
 	if value.kind != kindContainer {
-		return hashJoinValue(b.seed, value), nil
+		return hashJoinValue(seed, value), nil
 	}
-	index, err := buildMarkIndex(value.raw, &b.leftEntries, &b.leftReserved, work)
+	index, err := buildMarkIndex(value.raw, entries, reserved, work)
 	if err != nil {
 		return 0, err
 	}
-	return hashMarkNode(b.seed, index.Root()), nil
+	return hashMarkNode(seed, index.Root()), nil
 }
 
-func (b *markBinding) equalBuildCell(c markCell, v scalar, work *heapWorkBudget) (bool, error) {
+func markEqualCell(
+	b *markBinding,
+	c markCell,
+	v scalar,
+	leftEntries *[]vibejson.IndexEntry, leftReserved *int64,
+	rightEntries *[]vibejson.IndexEntry, rightReserved *int64,
+	work *heapWorkBudget,
+) (bool, error) {
 	ck := c.kind()
 	if ck != v.kind {
 		return false, nil
@@ -38,23 +51,46 @@ func (b *markBinding) equalBuildCell(c markCell, v scalar, work *heapWorkBudget)
 	case kindString:
 		return string(b.cellBytes(c)) == v.sval, nil
 	default:
-		return b.equalBuildScalars(b.scalarOf(c), v, work)
+		a := b.scalarOf(c)
+		if a.kind != kindContainer || v.kind != kindContainer {
+			return compareScalar(a, v) == 0, nil
+		}
+		left, err := buildMarkIndex(a.raw, leftEntries, leftReserved, work)
+		if err != nil {
+			return false, err
+		}
+		right, err := buildMarkIndex(v.raw, rightEntries, rightReserved, work)
+		if err != nil {
+			return false, err
+		}
+		return equalMarkNodes(left.Root(), right.Root()), nil
 	}
 }
 
-func (b *markBinding) equalBuildScalars(a, c scalar, work *heapWorkBudget) (bool, error) {
-	if a.kind != kindContainer || c.kind != kindContainer {
-		return compareScalar(a, c) == 0, nil
-	}
-	left, err := buildMarkIndex(a.raw, &b.leftEntries, &b.leftReserved, work)
+func (b *markBinding) hashBuildScalar(value scalar, work *heapWorkBudget) (uint64, error) {
+	return markHashScalar(b.seed, value, &b.leftEntries, &b.leftReserved, work)
+}
+
+func (b *markBinding) equalBuildCell(c markCell, v scalar, work *heapWorkBudget) (bool, error) {
+	return markEqualCell(b, c, v, &b.leftEntries, &b.leftReserved, &b.rightEntries, &b.rightReserved, work)
+}
+
+func (s *evalScratch) hashMarkScalar(seed maphash.Seed, value scalar) (uint64, bool) {
+	hash, err := markHashScalar(seed, value, &s.markLeftEntries, &s.markLeftReserved, s.work)
 	if err != nil {
-		return false, err
+		s.parkError(err)
+		return 0, false
 	}
-	right, err := buildMarkIndex(c.raw, &b.rightEntries, &b.rightReserved, work)
+	return hash, true
+}
+
+func (s *evalScratch) equalMarkCell(b *markBinding, c markCell, v scalar) bool {
+	eq, err := markEqualCell(b, c, v, &s.markLeftEntries, &s.markLeftReserved, &s.markRightEntries, &s.markRightReserved, s.work)
 	if err != nil {
-		return false, err
+		s.parkError(err)
+		return false
 	}
-	return equalMarkNodes(left.Root(), right.Root()), nil
+	return eq
 }
 
 func hashMarkNode(seed maphash.Seed, node vibejson.Node) uint64 {
@@ -62,8 +98,7 @@ func hashMarkNode(seed maphash.Seed, node vibejson.Node) uint64 {
 	case document.Null:
 		return 0x243f6a8885a308d3
 	case document.Bool:
-		value, _ := node.Bool()
-		if value {
+		if v, _ := node.Bool(); v {
 			return 0x9e3779b97f4a7c15
 		}
 		return 0xbf58476d1ce4e5b9
@@ -100,8 +135,7 @@ func hashMarkNode(seed maphash.Seed, node vibejson.Node) uint64 {
 		}
 	case document.Object:
 		// Three commutative accumulators make member order irrelevant while
-		// retaining count and multiplicity. The hash only chooses a chain;
-		// equalMarkNodes remains authoritative on every candidate.
+		// retaining count and multiplicity; equalMarkNodes remains authoritative.
 		var sum, xor, square uint64
 		count := 0
 		iter, _ := node.ObjectIter()
@@ -146,9 +180,7 @@ func equalMarkNodes(a, b vibejson.Node) bool {
 		bv, _ := b.NumberBytes()
 		return jsoncmp.NumberEqual(av, bv)
 	case document.String:
-		return jsoncmp.RawStringEqual(
-			a.Raw().Bytes(), a.Entry.Flags(), b.Raw().Bytes(), b.Entry.Flags(),
-		)
+		return jsoncmp.RawStringEqual(a.Raw().Bytes(), a.Entry.Flags(), b.Raw().Bytes(), b.Entry.Flags())
 	case document.Array:
 		ai, _ := a.ArrayIter()
 		bi, _ := b.ArrayIter()
@@ -171,13 +203,9 @@ func equalMarkNodes(a, b vibejson.Node) bool {
 		if an != bn {
 			return false
 		}
-		// Canonical object order sorts decoded keys stably: order between
-		// different keys is irrelevant, while duplicate values under one key
-		// retain their authored order. Locate the corresponding occurrence of
-		// each key without allocating a sort or matched bitmap.
+		// Match duplicate keys by occurrence order without allocating.
 		outer, _ := a.ObjectIter()
-		outerIndex := 0
-		for {
+		for outerIndex := 0; ; outerIndex++ {
 			key, value, ok := outer.Next()
 			if !ok {
 				return true
@@ -185,8 +213,7 @@ func equalMarkNodes(a, b vibejson.Node) bool {
 			occurrence := 0
 			prefix, _ := a.ObjectIter()
 			for index := 0; index <= outerIndex; index++ {
-				candidate, _, _ := prefix.Next()
-				if equalMarkNodes(key, candidate) {
+				if candidate, _, _ := prefix.Next(); equalMarkNodes(key, candidate) {
 					occurrence++
 				}
 			}
@@ -197,72 +224,19 @@ func equalMarkNodes(a, b vibejson.Node) bool {
 				if !ok {
 					break
 				}
-				if !equalMarkNodes(key, rk) {
-					continue
-				}
-				seen++
-				if seen == occurrence {
-					found = equalMarkNodes(value, rv)
-					break
+				if equalMarkNodes(key, rk) {
+					seen++
+					if seen == occurrence {
+						found = equalMarkNodes(value, rv)
+						break
+					}
 				}
 			}
 			if !found {
 				return false
 			}
-			outerIndex++
 		}
 	default:
 		return false
 	}
-}
-
-func (s *evalScratch) hashMarkScalar(seed maphash.Seed, value scalar) (uint64, bool) {
-	if value.kind != kindContainer {
-		return hashJoinValue(seed, value), true
-	}
-	index, err := buildMarkIndex(value.raw, &s.markLeftEntries, &s.markLeftReserved, s.work)
-	if err != nil {
-		s.parkError(err)
-		return 0, false
-	}
-	return hashMarkNode(seed, index.Root()), true
-}
-
-func (s *evalScratch) equalMarkCell(b *markBinding, c markCell, v scalar) bool {
-	ck := c.kind()
-	if ck != v.kind {
-		return false
-	}
-	switch ck {
-	case kindNull:
-		return true
-	case kindBool:
-		return c.bval() == v.bval
-	case kindNumber:
-		if c.isInt() && v.isInt {
-			return c.ival == v.ival
-		}
-		return compareScalar(b.scalarOf(c), v) == 0
-	case kindString:
-		return string(b.cellBytes(c)) == v.sval
-	default:
-		return s.equalMarkScalars(b.scalarOf(c), v)
-	}
-}
-
-func (s *evalScratch) equalMarkScalars(a, b scalar) bool {
-	if a.kind != kindContainer || b.kind != kindContainer {
-		return compareScalar(a, b) == 0
-	}
-	left, err := buildMarkIndex(a.raw, &s.markLeftEntries, &s.markLeftReserved, s.work)
-	if err != nil {
-		s.parkError(err)
-		return false
-	}
-	right, err := buildMarkIndex(b.raw, &s.markRightEntries, &s.markRightReserved, s.work)
-	if err != nil {
-		s.parkError(err)
-		return false
-	}
-	return equalMarkNodes(left.Root(), right.Root())
 }

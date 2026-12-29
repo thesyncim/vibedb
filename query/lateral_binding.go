@@ -22,38 +22,31 @@ func (l *statementLateral) bindArguments(rootArgs []any, base int) error {
 }
 
 func (l *statementLateral) bind(
-	left *relationSpool,
-	row int,
-	parent *Exec,
-	frame *statementFrame,
-	cancel *CancelFlag,
+	left *relationSpool, row int, parent *Exec, frame *statementFrame, cancel *CancelFlag,
 ) error {
-	if l == nil || len(l.bindings) != len(l.slots) ||
-		len(l.values) != len(l.bindings) ||
-		len(l.argUse) != len(l.bindings) ||
-		len(l.inherited) != len(l.bindings) {
+	if l == nil || len(l.bindings) != len(l.slots) || len(l.values) != len(l.bindings) ||
+		len(l.argUse) != len(l.bindings) || len(l.inherited) != len(l.bindings) {
 		return fmt.Errorf("query: invalid prepared LATERAL binding state")
 	}
 	l.bindingReady = false
 	for i := range l.bindings {
 		slot := &l.slots[i]
-		var value scalar
-		var err error
+		var (
+			value scalar
+			err   error
+		)
 		if l.inherited[i].apply != nil {
 			if parent == nil {
 				return fmt.Errorf("query: inherited LATERAL binding has no parent execution")
 			}
 			value, err = parent.Workspace.correlationScalar(l.inherited[i].binding)
 		} else {
-			value, err = l.bindingScalar(
-				left, row, l.bindings[i], slot, frame, cancel,
-			)
+			value, err = l.bindingScalar(left, row, l.bindings[i], slot, frame, cancel)
 		}
 		if err != nil {
 			return err
 		}
-		slot.value = value
-		l.values[i] = value
+		slot.value, l.values[i] = value, value
 		if l.argUse[i] {
 			argVal, err := slot.argument(value, i, l.spec.Bindings[i].Pos)
 			if err != nil {
@@ -69,26 +62,20 @@ func (l *statementLateral) bind(
 }
 
 func (l *statementLateral) bindingScalar(
-	left *relationSpool,
-	row int,
-	path relationJoinPath,
-	slot *lateralBindingSlot,
-	frame *statementFrame,
-	cancel *CancelFlag,
+	left *relationSpool, row int, path relationJoinPath,
+	slot *lateralBindingSlot, frame *statementFrame, cancel *CancelFlag,
 ) (scalar, error) {
-	if left == nil || path.column < 0 || path.column >= len(left.columns) ||
-		row < 0 || row >= left.rows {
+	if left == nil || path.column < 0 || path.column >= len(left.columns) || row < 0 || row >= left.rows {
 		return scalar{kind: kindNull}, nil
 	}
 	root := left.scalarAt(path.column, row)
 	if path.root {
 		return root, cancel.err()
 	}
-	raw := root.raw
-	if len(raw) == 0 {
+	if len(root.raw) == 0 {
 		return scalar{kind: kindNull}, nil
 	}
-	resolved, ok, err := path.suffix.GetRawTrusted(raw)
+	resolved, ok, err := path.suffix.GetRawTrusted(root.raw)
 	if err != nil || !ok {
 		return scalar{kind: kindNull}, err
 	}
@@ -97,37 +84,30 @@ func (l *statementLateral) bindingScalar(
 		return classifyRawInto(resolved, &slot.lookup), cancel.err()
 	}
 	if content, clean := resolved.StringBytes(); clean {
-		return scalar{
-			kind: kindString, sval: byteview.String(content), raw: resolved.Bytes(),
-		}, cancel.err()
+		return scalar{kind: kindString, sval: byteview.String(content), raw: resolved.Bytes()}, cancel.err()
 	}
-	bytes, err := lateralDecodedJSONStringBytes(resolved.Bytes(), cancel)
+	raw := resolved.Bytes()
+	_, size, err := lateralDecodeJSONString(nil, raw, false, cancel)
 	if err != nil {
 		return scalar{}, err
 	}
-	if err := l.reserveBinding(frame, bytes); err != nil {
+	if err := l.reserveBinding(frame, size); err != nil {
 		return scalar{}, err
 	}
-	if cap(slot.lookup) < bytes {
-		slot.lookup = make([]byte, 0, bytes)
+	if cap(slot.lookup) < size {
+		slot.lookup = make([]byte, 0, size)
 	} else {
 		slot.lookup = slot.lookup[:0]
 	}
-	decoded, err := lateralAppendDecodedJSONString(
-		slot.lookup, resolved.Bytes(), cancel,
-	)
+	decoded, _, err := lateralDecodeJSONString(slot.lookup, raw, true, cancel)
 	if err != nil {
 		return scalar{}, err
 	}
-	if len(decoded) != bytes {
-		return scalar{}, fmt.Errorf(
-			"query: captured JSON string changed between sizing and binding",
-		)
+	if len(decoded) != size {
+		return scalar{}, fmt.Errorf("query: captured JSON string changed between sizing and binding")
 	}
 	slot.lookup = decoded
-	return scalar{
-		kind: kindString, sval: byteview.String(decoded), raw: resolved.Bytes(),
-	}, nil
+	return scalar{kind: kindString, sval: byteview.String(decoded), raw: raw}, nil
 }
 
 func lateralDecodeJSONString(dst, raw []byte, emit bool, cancel *CancelFlag) ([]byte, int, error) {
@@ -252,8 +232,7 @@ func (l *statementLateral) releaseBinding(frame *statementFrame) {
 		return
 	}
 	frame.intermediate.release(l.bindingActive)
-	l.bindingActive = 0
-	l.bindingReady = false
+	l.bindingActive, l.bindingReady = 0, false
 	clear(l.values)
 	for i := range l.slots {
 		l.slots[i].value = scalar{}
@@ -274,8 +253,6 @@ func (s *lateralBindingSlot) argument(value scalar, binding, pos int) (any, erro
 		s.s = value.sval
 		return &s.s, nil
 	default:
-		return nil, &LateralBindingValueError{
-			Binding: binding, Pos: pos, Kind: cellFromScalar(value).Kind(),
-		}
+		return nil, &LateralBindingValueError{Binding: binding, Pos: pos, Kind: cellFromScalar(value).Kind()}
 	}
 }

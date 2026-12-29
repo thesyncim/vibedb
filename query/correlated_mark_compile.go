@@ -4,10 +4,6 @@ import "fmt"
 
 // compileMarks lowers proof-backed correlated predicate subqueries into one
 // immutable address map per mark and one hidden predicate leaf per binding.
-// The leaf itself carries only a slot. Its children are non-evaluated column
-// references used by readsColumn, keeping the ordinary compiledPredicate and
-// scalar layouts unchanged while still pulling every composite key and value
-// probe into the driving filter phase.
 func (c *compiler) compileMarks(
 	q *Query,
 	p *plan,
@@ -24,7 +20,6 @@ func (c *compiler) compileMarks(
 			return nil, err
 		}
 		p.marks = append(p.marks, compiled)
-
 		refs := c.kids.alloc(len(compiled.outer) + btoi(compiled.probe >= 0))[:0]
 		for _, col := range compiled.outer {
 			ref := c.nodes.one()
@@ -60,11 +55,7 @@ func hasMarkRef(refs []*compiledPredicate, col int) bool {
 	return false
 }
 
-func (c *compiler) compileMark(
-	m correlatedMark,
-	index int,
-	values *pathRegistry,
-) (planMark, error) {
+func (c *compiler) compileMark(m correlatedMark, index int, values *pathRegistry) (planMark, error) {
 	if m.collection == "" {
 		return planMark{}, fmt.Errorf("query: correlated mark[%d] has no inner table", index)
 	}
@@ -74,27 +65,21 @@ func (c *compiler) compileMark(
 	if m.kind > correlatedMarkScalar {
 		return planMark{}, fmt.Errorf("query: correlated mark[%d] has invalid mode %d", index, m.kind)
 	}
-
 	var outerCols, innerCols, keyPositions []int
 	var keyOuterFirst []bool
 	if index < len(c.planMarks) {
-		outerCols = c.planMarks[index].outer[:0]
-		innerCols = c.planMarks[index].innerKeys[:0]
-		keyPositions = c.planMarks[index].keyPositions[:0]
-		keyOuterFirst = c.planMarks[index].keyOuterFirst[:0]
+		pm := &c.planMarks[index]
+		outerCols, innerCols = pm.outer[:0], pm.innerKeys[:0]
+		keyPositions, keyOuterFirst = pm.keyPositions[:0], pm.keyOuterFirst[:0]
 	}
 	outerCols = reserve(outerCols, len(m.keys))
 	innerCols = reserve(innerCols, len(m.keys))
 	keyPositions = reserve(keyPositions, len(m.keys))
 	keyOuterFirst = reserve(keyOuterFirst, len(m.keys))
 	innerReg := c.markRegistry(index)
-	for keyIndex := range m.keys {
-		key := m.keys[keyIndex]
+	for keyIndex, key := range m.keys {
 		if key.outer == "" || key.inner == "" {
-			return planMark{}, fmt.Errorf(
-				"query: correlated mark[%d] key[%d] must name both outer and inner paths",
-				index, keyIndex,
-			)
+			return planMark{}, fmt.Errorf("query: correlated mark[%d] key[%d] must name both outer and inner paths", index, keyIndex)
 		}
 		outer, err := c.addPath(values, key.outer)
 		if err != nil {
@@ -111,12 +96,9 @@ func (c *compiler) compileMark(
 	}
 
 	probe, value := -1, -1
-	switch m.kind {
-	case correlatedMarkIn, correlatedMarkNotIn, correlatedMarkScalar:
+	if m.kind == correlatedMarkIn || m.kind == correlatedMarkNotIn || m.kind == correlatedMarkScalar {
 		if m.probe == "" || m.project == "" {
-			return planMark{}, fmt.Errorf(
-				"query: correlated mark[%d] value mode requires probe and projection paths", index,
-			)
+			return planMark{}, fmt.Errorf("query: correlated mark[%d] value mode requires probe and projection paths", index)
 		}
 		var err error
 		if probe, err = c.addPath(values, m.probe); err != nil {
@@ -146,19 +128,11 @@ func (c *compiler) compileMark(
 	innerPlan.filterCols = filterCols
 
 	return planMark{
-		collection:    m.collection,
-		inner:         innerPlan,
-		outer:         outerCols,
-		innerKeys:     innerCols,
-		keyPositions:  keyPositions,
-		keyOuterFirst: keyOuterFirst,
-		probe:         probe,
-		value:         value,
-		slot:          index,
-		kind:          m.kind,
-		op:            m.op,
-		authoredOp:    m.authoredOp,
-		valuePos:      m.valuePos,
+		collection: m.collection, inner: innerPlan,
+		outer: outerCols, innerKeys: innerCols,
+		keyPositions: keyPositions, keyOuterFirst: keyOuterFirst,
+		probe: probe, value: value, slot: index,
+		kind: m.kind, op: m.op, authoredOp: m.authoredOp, valuePos: m.valuePos,
 	}, nil
 }
 

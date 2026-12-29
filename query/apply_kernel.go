@@ -11,14 +11,11 @@ import (
 const (
 	// DefaultApplyRows bounds the complete APPLY output when MaxRows is zero.
 	DefaultApplyRows = noRowLimit
-	// DefaultApplyBytes bounds owned output and per-left-row workspace when
-	// MaxBytes is zero.
+	// DefaultApplyBytes bounds owned output and per-left-row workspace when MaxBytes is zero.
 	DefaultApplyBytes = NoByteLimit
-	// DefaultApplyCacheEntries bounds exact parameter tuples when
-	// MaxCacheEntries is zero.
+	// DefaultApplyCacheEntries bounds exact parameter tuples when MaxCacheEntries is zero.
 	DefaultApplyCacheEntries = 4_096
-	// DefaultApplyCacheBytes bounds owned memoized keys and right relations when
-	// MaxCacheBytes is zero.
+	// DefaultApplyCacheBytes bounds owned memoized keys and right relations when MaxCacheBytes is zero.
 	DefaultApplyCacheBytes int64 = 32 << 20
 )
 
@@ -53,11 +50,9 @@ var (
 type ApplyJoinKind uint8
 
 const (
-	// ApplyCross implements CROSS APPLY: an empty right relation removes its
-	// corresponding left row.
+	// ApplyCross implements CROSS APPLY.
 	ApplyCross ApplyJoinKind = iota
-	// ApplyLeft implements OUTER APPLY / LEFT JOIN LATERAL: an empty right
-	// relation emits one row with explicit SQL NULLs on the right.
+	// ApplyLeft implements OUTER APPLY / LEFT JOIN LATERAL.
 	ApplyLeft
 	// ApplyOuter is the SQL Server spelling alias for ApplyLeft.
 	ApplyOuter = ApplyLeft
@@ -65,16 +60,13 @@ const (
 
 func (k ApplyJoinKind) valid() bool { return k == ApplyCross || k == ApplyLeft }
 
-// ApplyMemoization selects whether equal parameter tuples share one right-side
-// evaluation inside a Run.
+// ApplyMemoization selects whether equal parameter tuples share one right-side evaluation.
 type ApplyMemoization uint8
 
 const (
-	// ApplyMemoizationNone evaluates Right once per left row and performs no
-	// cache-specific hashing, copying, or allocation.
+	// ApplyMemoizationNone evaluates Right once per left row without caching.
 	ApplyMemoizationNone ApplyMemoization = iota
 	// ApplyMemoizationExact memoizes by SQL IS NOT DISTINCT FROM row identity.
-	// Equal decimal spellings and NULL/missing keys share an entry.
 	ApplyMemoizationExact
 )
 
@@ -83,10 +75,6 @@ func (m ApplyMemoization) valid() bool {
 }
 
 // ApplyOptions describes one physical APPLY execution.
-//
-// Zero selects a finite default for every limit. Minus one disables that one
-// limit; values below minus one are invalid. At least one output limit must be
-// finite. Exact memoization additionally requires a finite entry or byte limit.
 type ApplyOptions struct {
 	Kind             ApplyJoinKind
 	RightColumns     int
@@ -116,36 +104,23 @@ func normalizeApplyLimit[T ~int | ~int64](value, def T, name string) (T, error) 
 		return def, nil
 	}
 	if value < -1 {
-		return 0, fmt.Errorf(
-			"query: apply %s must be -1, zero, or positive, got %d: %w",
-			name, value, ErrApplyConfig,
-		)
+		return 0, fmt.Errorf("query: apply %s must be -1, zero, or positive, got %d: %w", name, value, ErrApplyConfig)
 	}
 	return value, nil
 }
 
 func normalizeApplyOptions(options ApplyOptions) (applyOptions, error) {
 	if !options.Kind.valid() {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply kind %d is invalid: %w", options.Kind, ErrApplyConfig,
-		)
+		return applyOptions{}, fmt.Errorf("query: apply kind %d is invalid: %w", options.Kind, ErrApplyConfig)
 	}
 	if options.RightColumns <= 0 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply needs a positive right column count, got %d: %w",
-			options.RightColumns, ErrApplyConfig,
-		)
+		return applyOptions{}, fmt.Errorf("query: apply needs a positive right column count, got %d: %w", options.RightColumns, ErrApplyConfig)
 	}
 	if options.ParameterColumns < 0 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply parameter column count is negative: %w", ErrApplyConfig,
-		)
+		return applyOptions{}, fmt.Errorf("query: apply parameter column count is negative: %w", ErrApplyConfig)
 	}
 	if !options.Memoization.valid() {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply memoization mode %d is invalid: %w",
-			options.Memoization, ErrApplyConfig,
-		)
+		return applyOptions{}, fmt.Errorf("query: apply memoization mode %d is invalid: %w", options.Memoization, ErrApplyConfig)
 	}
 	rows, err := normalizeApplyLimit(options.MaxRows, DefaultApplyRows, "MaxRows")
 	if err != nil {
@@ -156,10 +131,7 @@ func normalizeApplyOptions(options ApplyOptions) (applyOptions, error) {
 		return applyOptions{}, err
 	}
 	if rows < 0 && bytes < 0 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply execution must retain a finite row or byte limit: %w",
-			ErrApplyConfig,
-		)
+		return applyOptions{}, fmt.Errorf("query: apply execution must retain a finite row or byte limit: %w", ErrApplyConfig)
 	}
 	cacheEntries, err := normalizeApplyLimit(options.MaxCacheEntries, DefaultApplyCacheEntries, "MaxCacheEntries")
 	if err != nil {
@@ -169,92 +141,51 @@ func normalizeApplyOptions(options ApplyOptions) (applyOptions, error) {
 	if err != nil {
 		return applyOptions{}, err
 	}
-	if options.Memoization == ApplyMemoizationExact &&
-		cacheEntries < 0 && cacheBytes < 0 {
-		return applyOptions{}, fmt.Errorf(
-			"query: memoized apply must retain a finite cache limit: %w",
-			ErrApplyConfig,
-		)
+	if options.Memoization == ApplyMemoizationExact && cacheEntries < 0 && cacheBytes < 0 {
+		return applyOptions{}, fmt.Errorf("query: memoized apply must retain a finite cache limit: %w", ErrApplyConfig)
 	}
 	return applyOptions{
-		kind:             options.Kind,
-		rightColumns:     options.RightColumns,
-		parameterColumns: options.ParameterColumns,
-		memoization:      options.Memoization,
-		maxRows:          rows,
-		maxBytes:         bytes,
-		maxCacheEntries:  cacheEntries,
-		maxCacheBytes:    cacheBytes,
-		cancel:           options.Cancel,
+		kind: options.Kind, rightColumns: options.RightColumns, parameterColumns: options.ParameterColumns,
+		memoization: options.Memoization, maxRows: rows, maxBytes: bytes,
+		maxCacheEntries: cacheEntries, maxCacheBytes: cacheBytes, cancel: options.Cancel,
 	}, nil
 }
 
-// ApplySource is a synchronous read-only left relation. Cell storage must stay
-// valid until Run returns. RecursiveResult and ApplyResult satisfy this shape,
-// allowing physical APPLY chains without adapter allocation.
+// ApplySource is a synchronous read-only left relation.
 type ApplySource interface {
 	Rows() int
 	Columns() int
 	Cell(row, column int) Cell
 }
 
-// ApplyProgram is the lowering-neutral correlated-right boundary. Bind emits
-// the positional parameter tuple for one left row. Right evaluates the lateral
-// relation for that tuple and emits zero or more right rows.
-//
-// Calls are synchronous, serial, and left-major. Bind is skipped when
-// ParameterColumns is zero; exact memoization then evaluates Right once and
-// replays that uncorrelated relation for every left row. Implementations may
-// lend Cell storage only until Append returns because the kernel immediately
-// owns every materialized value.
+// ApplyProgram is the lowering-neutral correlated-right boundary.
 type ApplyProgram interface {
 	Bind(ApplyLeftRow, *ApplyParameterBinder) error
 	Right(ApplyParameters, *ApplyRightAppender) error
 }
 
 // ApplyParameterCountError reports the prepared tuple width and emitted width.
-type ApplyParameterCountError struct {
-	Columns int
-	Got     int
-}
+type ApplyParameterCountError struct{ Columns, Got int }
 
 func (e *ApplyParameterCountError) Error() string {
-	return fmt.Sprintf(
-		"query: apply bound %d parameters, want %d: %v",
-		e.Got, e.Columns, ErrApplyParameterCount,
-	)
+	return fmt.Sprintf("query: apply bound %d parameters, want %d: %v", e.Got, e.Columns, ErrApplyParameterCount)
 }
-
 func (e *ApplyParameterCountError) Unwrap() error { return ErrApplyParameterCount }
 
 // ApplyRightArityError reports the prepared right width and emitted width.
-type ApplyRightArityError struct {
-	Columns int
-	Got     int
-}
+type ApplyRightArityError struct{ Columns, Got int }
 
 func (e *ApplyRightArityError) Error() string {
-	return fmt.Sprintf(
-		"query: apply right row has %d columns, want %d: %v",
-		e.Got, e.Columns, ErrApplyRightArity,
-	)
+	return fmt.Sprintf("query: apply right row has %d columns, want %d: %v", e.Got, e.Columns, ErrApplyRightArity)
 }
-
 func (e *ApplyRightArityError) Unwrap() error { return ErrApplyRightArity }
 
 // ApplyRowBudgetError reports the first output cardinality that was refused.
-type ApplyRowBudgetError struct {
-	Rows  int
-	Limit int
-}
+type ApplyRowBudgetError struct{ Rows, Limit int }
 
 func (e *ApplyRowBudgetError) Error() string {
-	return fmt.Sprintf(
-		"query: apply needs %d output rows, exceeding the limit of %d: %v",
-		e.Rows, e.Limit, ErrApplyRows,
-	)
+	return fmt.Sprintf("query: apply needs %d output rows, exceeding the limit of %d: %v", e.Rows, e.Limit, ErrApplyRows)
 }
-
 func (e *ApplyRowBudgetError) Unwrap() error { return ErrApplyRows }
 
 // ApplyByteBudgetError reports the first owned resource that was refused.
@@ -265,12 +196,8 @@ type ApplyByteBudgetError struct {
 }
 
 func (e *ApplyByteBudgetError) Error() string {
-	return fmt.Sprintf(
-		"query: apply %s needs %d bytes, exceeding the limit of %d: %v",
-		e.Resource, e.Bytes, e.Limit, ErrApplyBytes,
-	)
+	return fmt.Sprintf("query: apply %s needs %d bytes, exceeding the limit of %d: %v", e.Resource, e.Bytes, e.Limit, ErrApplyBytes)
 }
-
 func (e *ApplyByteBudgetError) Unwrap() error { return ErrApplyBytes }
 
 // ApplyCacheBudgetError reports the projected exact memoization footprint.
@@ -283,31 +210,20 @@ type ApplyCacheBudgetError struct {
 
 func (e *ApplyCacheBudgetError) Error() string {
 	if e.EntryLimit >= 0 && e.Entries > e.EntryLimit {
-		return fmt.Sprintf(
-			"query: apply memoization needs %d entries, exceeding the limit of %d: %v",
-			e.Entries, e.EntryLimit, ErrApplyCacheBudget,
-		)
+		return fmt.Sprintf("query: apply memoization needs %d entries, exceeding the limit of %d: %v", e.Entries, e.EntryLimit, ErrApplyCacheBudget)
 	}
-	return fmt.Sprintf(
-		"query: apply memoization needs %d bytes, exceeding the limit of %d: %v",
-		e.Bytes, e.ByteLimit, ErrApplyCacheBudget,
-	)
+	return fmt.Sprintf("query: apply memoization needs %d bytes, exceeding the limit of %d: %v", e.Bytes, e.ByteLimit, ErrApplyCacheBudget)
 }
-
 func (e *ApplyCacheBudgetError) Unwrap() error { return ErrApplyCacheBudget }
 
 // ApplyKernel is a reusable single-owner physical CROSS/LEFT APPLY executor.
-// Its zero value is ready. Concurrent or re-entrant Run calls on one kernel are
-// rejected; independent kernels have no shared mutable execution state.
 type ApplyKernel struct {
-	running atomic.Bool
-
-	options applyOptions
-	result  recursiveSpool
-	inner   recursiveSpool
-	key     recursiveSpool
-	cache   applyMemoCache
-
+	running        atomic.Bool
+	options        applyOptions
+	result         recursiveSpool
+	inner          recursiveSpool
+	key            recursiveSpool
+	cache          applyMemoCache
 	leftCells      []Cell
 	parameterCells []Cell
 	outputCells    []Cell
@@ -315,18 +231,12 @@ type ApplyKernel struct {
 	pendingRows    int
 	pendingBytes   int64
 	scratchBytes   int64
-
-	binder   ApplyParameterBinder
-	appender ApplyRightAppender
+	binder         ApplyParameterBinder
+	appender       ApplyRightAppender
 }
 
 // Run executes a lateral physical relation in deterministic left-major order.
-// The returned relation remains valid until the next Run or Release on k.
-func (k *ApplyKernel) Run(
-	source ApplySource,
-	program ApplyProgram,
-	options ApplyOptions,
-) (result ApplyResult, err error) {
+func (k *ApplyKernel) Run(source ApplySource, program ApplyProgram, options ApplyOptions) (result ApplyResult, err error) {
 	if k == nil {
 		return ApplyResult{}, fmt.Errorf("query: nil apply kernel: %w", ErrApplyConfig)
 	}
@@ -342,15 +252,12 @@ func (k *ApplyKernel) Run(
 	if program == nil {
 		return ApplyResult{}, ErrApplyProgram
 	}
-	k.options, err = normalizeApplyOptions(options)
-	if err != nil {
+	if k.options, err = normalizeApplyOptions(options); err != nil {
 		return ApplyResult{}, err
 	}
 	leftRows, leftColumns := source.Rows(), source.Columns()
 	if leftRows < 0 || leftColumns < 0 {
-		return ApplyResult{}, fmt.Errorf(
-			"query: apply source shape is %dx%d: %w", leftRows, leftColumns, ErrApplySource,
-		)
+		return ApplyResult{}, fmt.Errorf("query: apply source shape is %dx%d: %w", leftRows, leftColumns, ErrApplySource)
 	}
 	outputColumns, ok := checkedSizeAdd(leftColumns, k.options.rightColumns)
 	if !ok || outputColumns <= 0 {
@@ -380,7 +287,6 @@ func (k *ApplyKernel) Run(
 		if err = k.options.cancel.err(); err != nil {
 			return ApplyResult{}, err
 		}
-		left := ApplyLeftRow{cells: k.leftCells}
 		if err = k.loadLeft(source, leftRow); err != nil {
 			return ApplyResult{}, err
 		}
@@ -388,8 +294,7 @@ func (k *ApplyKernel) Run(
 		if k.options.parameterColumns != 0 {
 			k.parameterCells = k.parameterCells[:0]
 			k.binder.activate(k)
-			callbackErr := program.Bind(left, &k.binder)
-			if err = k.binder.finish(callbackErr); err != nil {
+			if err = k.binder.finish(program.Bind(ApplyLeftRow{cells: k.leftCells}, &k.binder)); err != nil {
 				return ApplyResult{}, err
 			}
 			parameters.cells = k.parameterCells
@@ -400,20 +305,15 @@ func (k *ApplyKernel) Run(
 			if err = k.ownKey(parameters); err != nil {
 				return ApplyResult{}, err
 			}
-			hash, err = k.cache.hashKey(&k.key, k.options.cancel)
-			if err != nil {
+			if hash, err = k.cache.hashKey(&k.key, k.options.cancel); err != nil {
 				return ApplyResult{}, err
 			}
-			entry, found, findErr := k.cache.find(
-				hash, &k.key, k.options.cancel,
-			)
+			entry, found, findErr := k.cache.find(hash, &k.key, k.options.cancel)
 			if findErr != nil {
 				return ApplyResult{}, findErr
 			}
 			if found {
-				if err = k.publishRight(
-					&k.cache.values, entry.valueStart, entry.valueRows, false,
-				); err != nil {
+				if err = k.publishRight(&k.cache.values, entry.valueStart, entry.valueRows, false); err != nil {
 					return ApplyResult{}, err
 				}
 				continue
@@ -424,11 +324,9 @@ func (k *ApplyKernel) Run(
 		}
 
 		k.inner.reset()
-		k.pendingRows = 0
-		k.pendingBytes = 0
+		k.pendingRows, k.pendingBytes = 0, 0
 		k.appender.activate(k)
-		callbackErr := program.Right(parameters, &k.appender)
-		if err = k.appender.finish(callbackErr); err != nil {
+		if err = k.appender.finish(program.Right(parameters, &k.appender)); err != nil {
 			return ApplyResult{}, err
 		}
 		if k.options.memoization == ApplyMemoizationExact {
@@ -443,9 +341,7 @@ func (k *ApplyKernel) Run(
 	if err = k.options.cancel.err(); err != nil {
 		return ApplyResult{}, err
 	}
-	return ApplyResult{view: recursiveView{
-		spool: &k.result, rows: k.result.rows,
-	}}, nil
+	return ApplyResult{view: recursiveView{spool: &k.result, rows: k.result.rows}}, nil
 }
 
 func (k *ApplyKernel) resetRun() {
@@ -454,10 +350,7 @@ func (k *ApplyKernel) resetRun() {
 	k.key.reset()
 	k.cache.reset()
 	k.parameterCells = k.parameterCells[:0]
-	k.leftPayload = 0
-	k.pendingRows = 0
-	k.pendingBytes = 0
-	k.scratchBytes = 0
+	k.leftPayload, k.pendingRows, k.pendingBytes, k.scratchBytes = 0, 0, 0, 0
 	k.binder.deactivate()
 	k.appender.deactivate()
 }
@@ -467,36 +360,27 @@ func (k *ApplyKernel) prepareRunStorage(leftColumns, outputColumns int) error {
 	if !ok {
 		return ErrApplySize
 	}
-	scratchCells, ok = checkedSizeAdd(scratchCells, k.options.parameterColumns)
-	if !ok {
+	if scratchCells, ok = checkedSizeAdd(scratchCells, k.options.parameterColumns); !ok {
 		return ErrApplySize
 	}
-	k.scratchBytes = saturatedProduct(int64(scratchCells), applyCellBytes)
-	if k.scratchBytes == math.MaxInt64 {
+	if k.scratchBytes = saturatedProduct(int64(scratchCells), applyCellBytes); k.scratchBytes == math.MaxInt64 {
 		return ErrApplySize
 	}
 	if err := k.admitBytes("tuple workspace", k.scratchBytes); err != nil {
 		return err
 	}
 	var err error
-	k.leftCells, err = applyCellScratch(k.leftCells, leftColumns)
-	if err != nil {
+	if k.leftCells, err = applyCellScratch(k.leftCells, leftColumns); err != nil {
 		return err
 	}
-	k.parameterCells, err = applyCellScratch(
-		k.parameterCells, k.options.parameterColumns,
-	)
-	if err != nil {
+	if k.parameterCells, err = applyCellScratch(k.parameterCells, k.options.parameterColumns); err != nil {
 		return err
 	}
 	k.parameterCells = k.parameterCells[:0]
-	k.outputCells, err = applyCellScratch(k.outputCells, outputColumns)
-	if err != nil {
+	if k.outputCells, err = applyCellScratch(k.outputCells, outputColumns); err != nil {
 		return err
 	}
-	k.result.columns = outputColumns
-	k.inner.columns = k.options.rightColumns
-	k.key.columns = k.options.parameterColumns
+	k.result.columns, k.inner.columns, k.key.columns = outputColumns, k.options.rightColumns, k.options.parameterColumns
 	return nil
 }
 
@@ -505,8 +389,7 @@ func applyCellScratch(cells []Cell, need int) ([]Cell, error) {
 		return cells, ErrApplySize
 	}
 	var err error
-	cells, err = reserveRecursiveSlice(cells[:0], need)
-	if err != nil {
+	if cells, err = reserveRecursiveSlice(cells[:0], need); err != nil {
 		return cells, ErrApplySize
 	}
 	return cells[:need], nil
@@ -518,8 +401,7 @@ func (k *ApplyKernel) loadLeft(source ApplySource, row int) error {
 			return err
 		}
 		cell := source.Cell(row, column)
-		k.leftCells[column] = cell
-		k.outputCells[column] = cell
+		k.leftCells[column], k.outputCells[column] = cell, cell
 	}
 	payload, err := measureRecursiveRow(k.leftCells, k.options.cancel)
 	if err != nil {
@@ -538,11 +420,7 @@ func (k *ApplyKernel) ownKey(parameters ApplyParameters) error {
 	if err != nil {
 		return err
 	}
-	bytes := recursiveRowRetainedBytes(k.options.parameterColumns, payload)
-	if bytes == math.MaxInt64 {
-		return ErrApplySize
-	}
-	bytes = saturatedBytes(k.scratchBytes, bytes)
+	bytes := saturatedBytes(k.scratchBytes, recursiveRowRetainedBytes(k.options.parameterColumns, payload))
 	if bytes == math.MaxInt64 {
 		return ErrApplySize
 	}
@@ -563,15 +441,10 @@ func (k *ApplyKernel) appendRight(row []Cell) error {
 	innerRowBytes := recursiveRowRetainedBytes(k.options.rightColumns, payload)
 	outputPayload := saturatedBytes(k.leftPayload, payload)
 	outputRowBytes := recursiveRowRetainedBytes(k.result.columns, outputPayload)
-	if innerRowBytes == math.MaxInt64 || outputPayload == math.MaxInt64 ||
-		outputRowBytes == math.MaxInt64 {
+	if innerRowBytes == math.MaxInt64 || outputPayload == math.MaxInt64 || outputRowBytes == math.MaxInt64 {
 		return ErrApplySize
 	}
-	innerBytes := saturatedBytes(
-		k.scratchBytes,
-		saturatedBytes(k.result.retainedBytes(),
-			saturatedBytes(k.inner.retainedBytes(), innerRowBytes)),
-	)
+	innerBytes := saturatedBytes(k.scratchBytes, saturatedBytes(k.result.retainedBytes(), saturatedBytes(k.inner.retainedBytes(), innerRowBytes)))
 	if innerBytes == math.MaxInt64 {
 		return ErrApplySize
 	}
@@ -585,8 +458,7 @@ func (k *ApplyKernel) appendRight(row []Cell) error {
 		return err
 	}
 	k.pendingRows++
-	k.pendingBytes = saturatedBytes(k.pendingBytes, outputRowBytes)
-	if k.pendingBytes == math.MaxInt64 {
+	if k.pendingBytes = saturatedBytes(k.pendingBytes, outputRowBytes); k.pendingBytes == math.MaxInt64 {
 		return ErrApplySize
 	}
 	return k.options.cancel.err()
@@ -597,16 +469,13 @@ func (k *ApplyKernel) admitOutput(rowBytes int64) error {
 	if !ok {
 		return ErrApplySize
 	}
-	rows, ok = checkedSizeAdd(rows, 1)
-	if !ok {
+	if rows, ok = checkedSizeAdd(rows, 1); !ok {
 		return ErrApplySize
 	}
 	if k.options.maxRows >= 0 && rows > k.options.maxRows {
 		return &ApplyRowBudgetError{Rows: rows, Limit: k.options.maxRows}
 	}
-	bytes := saturatedBytes(k.scratchBytes, saturatedBytes(
-		saturatedBytes(k.result.retainedBytes(), k.pendingBytes), rowBytes,
-	))
+	bytes := saturatedBytes(k.scratchBytes, saturatedBytes(saturatedBytes(k.result.retainedBytes(), k.pendingBytes), rowBytes))
 	if bytes == math.MaxInt64 {
 		return ErrApplySize
 	}
@@ -618,30 +487,26 @@ func (k *ApplyKernel) admitBytes(resource string, bytes int64) error {
 		return ErrApplySize
 	}
 	if k.options.maxBytes >= 0 && bytes > k.options.maxBytes {
-		return &ApplyByteBudgetError{
-			Resource: resource, Bytes: bytes, Limit: k.options.maxBytes,
-		}
+		return &ApplyByteBudgetError{Resource: resource, Bytes: bytes, Limit: k.options.maxBytes}
 	}
 	return nil
 }
 
-func (k *ApplyKernel) publishRight(
-	relation *recursiveSpool,
-	start, rows int,
-	reserved bool,
-) error {
+func (k *ApplyKernel) publishRight(relation *recursiveSpool, start, rows int, reserved bool) error {
+	leftColumns := len(k.leftCells)
 	if rows == 0 {
 		if k.options.kind == ApplyCross {
 			return k.options.cancel.err()
 		}
-		// The right callback cannot reserve a row it did not emit. Null
-		// extension therefore always performs its own output admission.
-		return k.publishNullExtended(false)
+		for column := 0; column < k.options.rightColumns; column++ {
+			k.outputCells[leftColumns+column] = nullCell()
+		}
+		payload := saturatedBytes(k.leftPayload, saturatedProduct(int64(k.options.rightColumns), int64(len(nullBytes))))
+		return k.appendOutputRow(payload, false)
 	}
 	if relation == nil || start < 0 || rows < 0 || start > relation.rows-rows {
 		return ErrApplySize
 	}
-	leftColumns := len(k.leftCells)
 	for offset := 0; offset < rows; offset++ {
 		if err := k.options.cancel.checkpoint(offset); err != nil {
 			return err
@@ -650,31 +515,12 @@ func (k *ApplyKernel) publishRight(
 		for column := 0; column < k.options.rightColumns; column++ {
 			k.outputCells[leftColumns+column] = relation.cell(rightRow, column)
 		}
-		payload := saturatedBytes(k.leftPayload, relation.rowPayload(rightRow))
-		if err := k.appendOutputRow(payload, reserved); err != nil {
+		if err := k.appendOutputRow(saturatedBytes(k.leftPayload, relation.rowPayload(rightRow)), reserved); err != nil {
 			return err
 		}
 	}
 	if reserved {
-		k.pendingRows = 0
-		k.pendingBytes = 0
-	}
-	return k.options.cancel.err()
-}
-
-func (k *ApplyKernel) publishNullExtended(reserved bool) error {
-	leftColumns := len(k.leftCells)
-	for column := 0; column < k.options.rightColumns; column++ {
-		k.outputCells[leftColumns+column] = nullCell()
-	}
-	nullPayload := saturatedProduct(int64(k.options.rightColumns), int64(len(nullBytes)))
-	payload := saturatedBytes(k.leftPayload, nullPayload)
-	if err := k.appendOutputRow(payload, reserved); err != nil {
-		return err
-	}
-	if reserved {
-		k.pendingRows = 0
-		k.pendingBytes = 0
+		k.pendingRows, k.pendingBytes = 0, 0
 	}
 	return k.options.cancel.err()
 }
@@ -715,16 +561,10 @@ func (k *ApplyKernel) Release() {
 	k.inner.release()
 	k.key.release()
 	k.cache.release()
-	k.leftCells = nil
-	k.parameterCells = nil
-	k.outputCells = nil
+	k.leftCells, k.parameterCells, k.outputCells = nil, nil, nil
 	k.options = applyOptions{}
-	k.leftPayload = 0
-	k.pendingRows = 0
-	k.pendingBytes = 0
-	k.scratchBytes = 0
-	k.binder = ApplyParameterBinder{}
-	k.appender = ApplyRightAppender{}
+	k.leftPayload, k.pendingRows, k.pendingBytes, k.scratchBytes = 0, 0, 0, 0
+	k.binder, k.appender = ApplyParameterBinder{}, ApplyRightAppender{}
 }
 
 func applyTupleCell(cells []Cell, column int) Cell {
@@ -735,8 +575,7 @@ func applyTupleCell(cells []Cell, column int) Cell {
 }
 
 func applyTupleMissing(cells []Cell, column int) bool {
-	return column >= 0 && column < len(cells) &&
-		cells[column].kind == TypeNull && cells[column].flag&cellMissing != 0
+	return column >= 0 && column < len(cells) && cells[column].kind == TypeNull && cells[column].flag&cellMissing != 0
 }
 
 // ApplyLeftRow is the current left tuple passed to Bind.
@@ -763,24 +602,39 @@ func (p ApplyParameters) Cell(column int) Cell { return applyTupleCell(p.cells, 
 // Missing reports whether a NULL parameter came from an absent JSON path.
 func (p ApplyParameters) Missing(column int) bool { return applyTupleMissing(p.cells, column) }
 
-// ApplyParameterBinder emits one positional parameter tuple during Bind.
-type ApplyParameterBinder struct {
+type applyCallbackState struct {
 	kernel *ApplyKernel
 	err    error
 	active bool
 }
 
-func (b *ApplyParameterBinder) activate(kernel *ApplyKernel) {
-	b.kernel = kernel
-	b.err = nil
-	b.active = true
+func (s *applyCallbackState) activate(kernel *ApplyKernel) {
+	s.kernel, s.err, s.active = kernel, nil, true
+}
+func (s *applyCallbackState) deactivate() { s.kernel, s.err, s.active = nil, nil, false }
+
+func (s *applyCallbackState) checkpoint(inactiveErr error) error {
+	if s == nil || !s.active || s.kernel == nil {
+		return inactiveErr
+	}
+	if s.err == nil {
+		s.err = s.kernel.options.cancel.err()
+	}
+	return s.err
 }
 
-func (b *ApplyParameterBinder) deactivate() {
-	b.kernel = nil
-	b.err = nil
-	b.active = false
+func finishApplyCallbackErr(primary, callbackErr error) error {
+	if primary != nil && callbackErr != nil && !errors.Is(callbackErr, primary) {
+		return errors.Join(callbackErr, primary)
+	}
+	if primary != nil {
+		return primary
+	}
+	return callbackErr
 }
+
+// ApplyParameterBinder emits one positional parameter tuple during Bind.
+type ApplyParameterBinder struct{ applyCallbackState }
 
 // Append binds the next positional parameter.
 func (b *ApplyParameterBinder) Append(cell Cell) error {
@@ -795,10 +649,7 @@ func (b *ApplyParameterBinder) Append(cell Cell) error {
 		return err
 	}
 	if len(b.kernel.parameterCells) >= b.kernel.options.parameterColumns {
-		b.err = &ApplyParameterCountError{
-			Columns: b.kernel.options.parameterColumns,
-			Got:     len(b.kernel.parameterCells) + 1,
-		}
+		b.err = &ApplyParameterCountError{Columns: b.kernel.options.parameterColumns, Got: len(b.kernel.parameterCells) + 1}
 		return b.err
 	}
 	b.kernel.parameterCells = append(b.kernel.parameterCells, cell)
@@ -807,55 +658,23 @@ func (b *ApplyParameterBinder) Append(cell Cell) error {
 
 // Checkpoint observes cooperative cancellation during a long Bind callback.
 func (b *ApplyParameterBinder) Checkpoint() error {
-	if b == nil || !b.active || b.kernel == nil {
+	if b == nil {
 		return ErrApplyBinderInactive
 	}
-	if b.err == nil {
-		b.err = b.kernel.options.cancel.err()
-	}
-	return b.err
-}
-
-func finishApplyCallbackErr(primary, callbackErr error) error {
-	if primary != nil && callbackErr != nil && !errors.Is(callbackErr, primary) {
-		return errors.Join(callbackErr, primary)
-	}
-	if primary != nil {
-		return primary
-	}
-	return callbackErr
+	return b.checkpoint(ErrApplyBinderInactive)
 }
 
 func (b *ApplyParameterBinder) finish(callbackErr error) error {
 	b.active = false
 	bindErr := b.err
 	if bindErr == nil && len(b.kernel.parameterCells) != b.kernel.options.parameterColumns {
-		bindErr = &ApplyParameterCountError{
-			Columns: b.kernel.options.parameterColumns,
-			Got:     len(b.kernel.parameterCells),
-		}
+		bindErr = &ApplyParameterCountError{Columns: b.kernel.options.parameterColumns, Got: len(b.kernel.parameterCells)}
 	}
 	return finishApplyCallbackErr(bindErr, callbackErr)
 }
 
 // ApplyRightAppender owns right rows emitted during Right.
-type ApplyRightAppender struct {
-	kernel *ApplyKernel
-	err    error
-	active bool
-}
-
-func (a *ApplyRightAppender) activate(kernel *ApplyKernel) {
-	a.kernel = kernel
-	a.err = nil
-	a.active = true
-}
-
-func (a *ApplyRightAppender) deactivate() {
-	a.kernel = nil
-	a.err = nil
-	a.active = false
-}
+type ApplyRightAppender struct{ applyCallbackState }
 
 // AppendRow copies one positional right row.
 func (a *ApplyRightAppender) AppendRow(row []Cell) error {
@@ -871,13 +690,10 @@ func (a *ApplyRightAppender) AppendRow(row []Cell) error {
 
 // Checkpoint observes cooperative cancellation during a long Right callback.
 func (a *ApplyRightAppender) Checkpoint() error {
-	if a == nil || !a.active || a.kernel == nil {
+	if a == nil {
 		return ErrApplyAppenderInactive
 	}
-	if a.err == nil {
-		a.err = a.kernel.options.cancel.err()
-	}
-	return a.err
+	return a.checkpoint(ErrApplyAppenderInactive)
 }
 
 func (a *ApplyRightAppender) finish(callbackErr error) error {
@@ -885,8 +701,7 @@ func (a *ApplyRightAppender) finish(callbackErr error) error {
 	return finishApplyCallbackErr(a.err, callbackErr)
 }
 
-// ApplyResult is the complete left-major physical relation. It borrows its
-// kernel's owned result spool until the next Run or Release.
+// ApplyResult is the complete left-major physical relation.
 type ApplyResult struct{ view recursiveView }
 
 // Rows returns the output cardinality.
