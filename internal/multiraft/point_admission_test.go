@@ -344,7 +344,7 @@ func TestHostPointAdmissionRefreshesIdentityAfterSQLGenerationInstall(t *testing
 	group.schemaQuiesced = true
 	oldIdentity := runtime.identity
 	if err := host.InstallSQLGeneration(
-		key, &sqldriver.Database{}, &clusterdriver.ReplicatedApply{},
+		key, &clusterdriver.Database{}, &clusterdriver.ReplicatedApply{},
 		clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{},
 	); err != nil {
 		t.Fatalf("install SQL generation: %v", err)

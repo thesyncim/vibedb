@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // This guard needs no Linux-only sealed journals: the catalog and live apply
@@ -19,10 +20,10 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 	} {
 		t.Run(shape.name, func(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
-			base := catalog.getReplicatedShardStore()
+			base := catalogGetReplicatedShardStore(catalog.CatalogHost())
 			if shape.local {
-				catalog.Tables.get(base.UserTable).Indexes = []indexMeta{{Name: "by_email", Paths: []string{"/email"}}}
-				base.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(catalog.Tables.get(base.UserTable).Indexes)
+				catalog.Tables.Get(base.UserTable).Indexes = []indexMeta{{Name: "by_email", Paths: []string{"/email"}}}
+				base.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(catalog.Tables.Get(base.UserTable).Indexes)
 			}
 			if shape.global {
 				schema, _, _ := childSchemaIdentity(t, false, true)
@@ -31,11 +32,11 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				global.Limits = base.UserLimits
 				base.Relations = append(base.Relations, global)
 				base.RelationCount++
-				meta := catalog.Tables.get(base.UserTable).clone()
+				meta := sqldriver.AsTableMetaOps(catalog.Tables.Get(base.UserTable)).Clone()
 				meta.PrimaryKey = "/key"
 				meta.Storage = global.Storage
 				meta.Indexes = nil
-				catalog.Tables.set(global.Table, meta)
+				catalog.Tables.Set(global.Table, meta)
 			}
 			for generation := 0; generation < 2; generation++ {
 				if generation != 0 {
@@ -48,9 +49,9 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 					t.Fatal(err)
 				}
 				meta := replicatedApplyMetaFromIdentity(apply)
-				catalog.setReplicatedShardStore(base)
-				catalog.setReplicatedApply(&meta)
-				catalog.setReplicatedChildApply(nil)
+				catalogSetReplicatedShardStore(catalog.CatalogHost(), base)
+				catalogSetReplicatedApply(catalog.CatalogHost(), &meta)
+				catalogSetReplicatedChildApply(catalog.CatalogHost(), nil)
 				raw, err := appendCatalogJSON(nil, catalog)
 				if err != nil {
 					t.Fatal(err)
@@ -59,7 +60,7 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				want, err := ReplicatedSchemaManifest(*base, apply.Placement, (&table{meta: catalog.Tables.get(base.UserTable)}).replicatedApplyLocalIndexes())
+				want, err := ReplicatedSchemaManifest(*base, apply.Placement, t3bTableLocalIndexes(catalog.Tables.Get(base.UserTable)))
 				if err != nil || image.RelationManifestDigest != want || image.LocalRelationManifestDigest != base.RelationManifestDigest {
 					t.Fatalf("schema domains got=%x want=%x err=%v", image.RelationManifestDigest, want, err)
 				}
@@ -72,10 +73,10 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				if err != nil || !bytes.Equal(again, raw) {
 					t.Fatalf("catalog roundtrip changed: %v", err)
 				}
-				applyMeta := catalog.getReplicatedApply()
+				applyMeta := catalogGetReplicatedApply(catalog.CatalogHost())
 				applyMeta.Placement.Range.Start = distribution.KeyspacePoint{0x80}
 				applyMeta.ValidationDigest = replicatedApplyProfileDigest(*base, applyMeta.Placement)
-				catalog.setReplicatedApply(applyMeta)
+				catalogSetReplicatedApply(catalog.CatalogHost(), applyMeta)
 				narrowRaw, err := appendCatalogJSON(nil, catalog)
 				if err != nil {
 					t.Fatal(err)

@@ -23,17 +23,17 @@ import (
 // preceding cut is certified separately from the local structural fold.
 func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	database, claim, identity, group := newReplicatedApplyBatch64Fixture(t)
-	core := database.connector.db
-	core.mu.RLock()
-	system := core.getReplicatedApplyTable()
-	capture := core.getReplicatedCaptureTable()
-	userTable := core.tables.get(identity.UserTable)
+	core := t2aStoreOps(database)
+	core.RLock()
+	system := core.ReplicatedApplyTable()
+	capture := core.ReplicatedCaptureTable()
+	userTable := t2aTableHost(core, identity.UserTable)
 	if userTable == nil {
-		core.mu.RUnlock()
+		core.RUnlock()
 		t.Fatal("replicated user table is unavailable")
 	}
-	user := userTable.collection
-	core.mu.RUnlock()
+	user := userTable.Durable()
+	core.RUnlock()
 	if system == nil || capture != nil || user == nil {
 		t.Fatal("replicated checkpoint members are unavailable or capture was created eagerly")
 	}
@@ -66,7 +66,7 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	const maxBatches = storeio.CompactPrimaryStripeMaxRows/batch64Rows + 1
 	keys := make([][]byte, batch64Rows*maxBatches)
 	values := make([][]byte, batch64Rows*maxBatches)
-	userOptions, err := durable.NormalizeOptions(userTable.durableOptions())
+	userOptions, err := durable.NormalizeOptions(userTable.DurableOptions())
 	if err != nil {
 		t.Fatalf("normalize fixture user options: %v", err)
 	}

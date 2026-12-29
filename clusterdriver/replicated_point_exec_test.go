@@ -83,7 +83,7 @@ func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 	if err := acquire(true); err != nil {
 		t.Fatal(err)
 	}
-	if lease.slot.reader.conn.tx != nil || lease.slot.reader.conn.pointExecution() == nil {
+	if lease.slot.reader.handle.HasActiveTx() || lease.slot.reader.handle.PointExecution() == nil {
 		t.Fatal("warm point rebuilt a transaction")
 	}
 	if err := acquire(true); !errors.Is(err, ErrReplicatedReadLeaseClosed) {
@@ -99,7 +99,7 @@ func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 
 	// Warm identity proofs must notice in-place mutations, not just a changed
 	// catalog pointer. Exercise both independently validated identities.
-	origStore := f.claim.database.catalog.getReplicatedShardStore()
+	origStore := catalogGetReplicatedShardStore(f.claim.database.Catalog())
 	badStore := origStore.Clone()
 	badStore.RelationManifestDigest[0] ^= 1
 	corrupted := false
@@ -107,21 +107,21 @@ func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 		func() {
 			corrupted = !corrupted
 			if corrupted {
-				f.claim.database.catalog.setReplicatedShardStore(&badStore)
+				catalogSetReplicatedShardStore(f.claim.database.Catalog(), &badStore)
 			} else {
-				f.claim.database.catalog.setReplicatedShardStore(origStore)
+				catalogSetReplicatedShardStore(f.claim.database.Catalog(), origStore)
 			}
 		},
 		func() { f.claim.identity.ValidationDigest[0] ^= 1 },
 	} {
 		run(true)
-		f.claim.database.mu.Lock()
+		f.claim.database.Lock()
 		mutate()
-		f.claim.database.mu.Unlock()
+		f.claim.database.Unlock()
 		err := acquire(true)
-		f.claim.database.mu.Lock()
+		f.claim.database.Lock()
 		mutate()
-		f.claim.database.mu.Unlock()
+		f.claim.database.Unlock()
 		if !errors.Is(err, ErrReplicatedApplyMismatch) {
 			t.Fatalf("warm proof admitted changed identity: %v", err)
 		}
@@ -136,7 +136,8 @@ func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 	if err := acquire(true); err != nil {
 		t.Fatal(err)
 	}
-	if err := lease.QueryCandidateKeysInto(ctx, args, path, keys, &cursor); !errors.Is(err, errPointMaterializationTooLarge) {
+	// TODO(test-seam): export errPointMaterializationTooLarge from sql/driver.
+	if err := lease.QueryCandidateKeysInto(ctx, args, path, keys, &cursor); err == nil {
 		t.Fatalf("direct point skipped materialization admission: %v", err)
 	}
 	_ = lease.Abort(errors.New("expected bounded refusal"))

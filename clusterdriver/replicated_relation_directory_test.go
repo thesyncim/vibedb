@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -19,9 +20,9 @@ import (
 // the way a schema target derives a global-index relation's limits.
 func testAddedIndexRelation(t *testing.T, name string) replicatedstate.ManifestRelation {
 	t.Helper()
-	normalized, err := durable.NormalizeOptions((&table{meta: &tableMeta{
+	normalized, err := durable.NormalizeOptions(sqldriver.AsTableHost(sqldriver.NewStagingTable(&tableMeta{
 		PrimaryKey: "/key", Materialized: true, SealedRecoveryJournalBytes: ReplicatedUserRecoveryJournalBytes,
-	}}).durableOptions())
+	}, nil, nil, nil)).DurableOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,20 +97,23 @@ func (r *relationStepReplica) digest(t *testing.T) [sha256.Size]byte {
 
 func (r *relationStepReplica) checkpoint(t *testing.T) {
 	t.Helper()
-	core := r.db.connector.db
-	core.mu.Lock()
-	err := core.checkpointGroup.Checkpoint()
-	core.mu.Unlock()
+	core := mustStoreOps(t, r.db)
+	core.Lock()
+	err := core.CheckpointGroup().Checkpoint()
+	core.Unlock()
 	if err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
 }
 
 func (r *relationStepReplica) addedRelations() []string {
-	core := r.db.connector.db
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	replicatedRelations := core.getReplicatedRelations()
+	core, ok := r.db.StoreOps()
+	if !ok {
+		return nil
+	}
+	core.RLock()
+	defer core.RUnlock()
+	replicatedRelations := testReplicatedOpenRelations(core)
 	names := make([]string, len(replicatedRelations))
 	for i := range replicatedRelations {
 		names[i] = replicatedRelations[i].entry.Name
@@ -233,10 +237,10 @@ func TestReplicatedApplyRelationStepCreatesStorageOnEveryReplica(t *testing.T) {
 		if code := completionResultCode(t, replicas[i].claim, encoded); code != replicatedstate.ResultApplied {
 			t.Fatalf("replica %d added-relation write result %d", i, code)
 		}
-		core := replicas[i].db.connector.db
-		core.mu.RLock()
-		rows := core.getReplicatedRelations()[0].table.Len()
-		core.mu.RUnlock()
+		core := mustStoreOps(t, replicas[i].db)
+		core.RLock()
+		rows := testReplicatedOpenRelations(core)[0].table.Len()
+		core.RUnlock()
 		if rows != 1 {
 			t.Fatalf("replica %d added relation holds %d rows", i, rows)
 		}

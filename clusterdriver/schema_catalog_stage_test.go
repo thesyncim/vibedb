@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -58,34 +59,34 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 	if err != nil {
 		t.Fatal(err)
 	}
-	core := database.connector.db
-	core.mu.Lock()
-	raw, err := appendCatalogJSON(nil, core.catalog)
+	core := database.ConnectorHost().Driver().(sqldriver.DriverStoreOps)
+	core.Lock()
+	raw, err := sqldriver.AppendCatalogHostJSON(nil, core.Catalog())
 	if err != nil {
-		core.mu.Unlock()
+		core.Unlock()
 		t.Fatal(err)
 	}
 	var decoded catalogFileVibe
 	if err = decodeCatalogJSON(raw, &decoded); err != nil {
-		core.mu.Unlock()
+		core.Unlock()
 		t.Fatal(err)
 	}
 	target := catalogFile(decoded)
-	rs := target.getReplicatedShardStore()
-	apply := target.getReplicatedApply()
+	rs := catalogGetReplicatedShardStore(target.CatalogHost())
+	apply := catalogGetReplicatedApply(target.CatalogHost())
 	rs.Binding.Authority.SchemaGeneration++
 	rs.RelationSchemaGeneration++
-	candidates := make([]*table, len(rs.Relations))
+	candidates := make([]sqldriver.TableHost, len(rs.Relations))
 	for i := range rs.Relations {
 		relation := &rs.Relations[i]
-		storage, err := core.newStorageIdentityLocked()
+		storage, err := core.NewStorageIdentityLocked()
 		if err != nil {
-			core.mu.Unlock()
+			core.Unlock()
 			t.Fatal(err)
 		}
 		relation.Storage = storage
-		target.Tables.get(relation.Table).Storage = storage
-		candidates[i] = &table{meta: target.Tables.get(relation.Table)}
+		target.Tables.Get(relation.Table).Storage = storage
+		candidates[i] = sqldriver.AsTableHost(sqldriver.NewStagingTable(target.Tables.Get(relation.Table), nil, nil, nil))
 	}
 	storage := rs.Relations[0].Storage
 	rs.UserStorage = storage
@@ -94,32 +95,34 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 	apply.ValidationDigest = replicatedApplyProfileDigest(
 		*rs, apply.Placement,
 	)
-	target.setReplicatedShardStore(rs)
-	target.setReplicatedApply(apply)
-	core.mu.Unlock()
+	catalogSetReplicatedShardStore(target.CatalogHost(), rs)
+	catalogSetReplicatedApply(target.CatalogHost(), apply)
+	core.Unlock()
 	// Build exact replacement images in the non-serving target namespace.
 	for ordinal, candidate := range candidates {
-		candidate.file, err = os.OpenFile(filepath.Join(targetDirectory, candidate.meta.Storage+".vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			t.Fatal(err)
+		f, fErr := os.OpenFile(filepath.Join(targetDirectory, candidate.Meta().Storage+".vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if fErr != nil {
+			t.Fatal(fErr)
 		}
-		candidate.collection, err = durable.Create(candidate.file, candidate.durableOptions())
-		if err != nil {
-			_ = candidate.file.Close()
-			t.Fatal(err)
+		candidate.SetFile(f)
+		col, cErr := durable.Create(f, candidate.DurableOptions())
+		if cErr != nil {
+			_ = f.Close()
+			t.Fatal(cErr)
 		}
+		candidate.SetCollection(col)
 		if ordinal < len(seeded) {
-			if err := candidate.collection.Update(func(batch *durable.WriteBatch) error {
+			if err := col.Update(func(batch *durable.WriteBatch) error {
 				mutation := seeded[ordinal].Mutations[0]
 				return batch.Put(mutation.Key, mutation.Value)
 			}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err = candidate.collection.Close(); err != nil {
+		if err = col.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err = candidate.file.Close(); err != nil {
+		if err = f.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -196,8 +199,8 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 	if err = claim.PersistReplicatedSchemaTransition(command); err != nil {
 		t.Fatal(err)
 	}
-	targetIdentity := target.getReplicatedShardStore().Clone()
-	targetApplyIdentity := target.getReplicatedApply().identity()
+	targetIdentity := catalogGetReplicatedShardStore(target.CatalogHost()).Clone()
+	targetApplyIdentity := catalogGetReplicatedApply(target.CatalogHost()).identity()
 	assertUnselected := func() {
 		t.Helper()
 		opened, err := OpenReplicatedShardStoreWithSchemaTransition(path, targetIdentity, targetApplyIdentity)
@@ -375,7 +378,8 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		t.Fatal(err)
 	}
 	assertUnselected()
-	testPublishSchemaCatalogFence(t, reopenedClaim, reopened.connector.db)
+	reopenedOps, _ := reopened.StoreOps()
+	testPublishSchemaCatalogFence(t, reopenedClaim, reopenedOps)
 	published, err := reopenedClaim.PublishReplicatedSchemaCatalog()
 	if err != nil || !published {
 		t.Fatalf("catalog publish=%t err=%v", published, err)
@@ -454,10 +458,10 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		if len(seeded) == 0 {
 			return
 		}
-		activeCore := activated.connector.db
-		activeCore.mu.RLock()
-		collection := activeCore.tables.get(targetIdentity.UserTable).collection
-		activeCore.mu.RUnlock()
+		activeCore := activated.ConnectorHost().Driver()
+		activeCore.RLock()
+		collection := activeCore.TableDurable(targetIdentity.UserTable)
+		activeCore.RUnlock()
 		snapshot, err := collection.Snapshot()
 		if err != nil {
 			t.Fatal(err)

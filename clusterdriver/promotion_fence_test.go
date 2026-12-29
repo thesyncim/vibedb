@@ -10,6 +10,7 @@ import (
 )
 
 func TestPromotionFenceRetryChecksEnvelope(t *testing.T) {
+	const promotionMarker = "VIBEDB-PROMOTED-1 "
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	job := strings.Repeat("a", 64)
 	header := []byte(promotionMarker + job + "\n")

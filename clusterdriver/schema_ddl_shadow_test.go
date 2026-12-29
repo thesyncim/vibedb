@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -45,17 +46,14 @@ func schemaShadowTable(t *testing.T, claim *ReplicatedApply, shadow ReplicatedSc
 	if err != nil {
 		t.Fatal(err)
 	}
-	relation := catalog.getReplicatedShardStore().Relations[0]
-	file, err := os.OpenFile(filepath.Join(claim.database.dataDir, replicatedSchemaTargetsDirectory, relation.Storage+".vjc"), os.O_RDWR, 0)
+	relation := catalogGetReplicatedShardStore(catalog.CatalogHost()).Relations[0]
+	file, err := os.OpenFile(filepath.Join(claim.database.DataDir(), replicatedSchemaTargetsDirectory, relation.Storage+".vjc"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate := &table{meta: catalog.Tables.get(relation.Table)}
-	candidate.schema, err = candidate.meta.Schema.compile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	collection, err := durable.Open(file, candidate.durableOptions())
+	candMeta := catalog.Tables.Get(relation.Table)
+	candHost := sqldriver.AsTableHost(sqldriver.NewStagingTable(candMeta, nil, nil, nil))
+	collection, err := durable.Open(file, candHost.DurableOptions())
 	if err != nil {
 		file.Close()
 		t.Fatal(err)
@@ -519,13 +517,13 @@ func TestReplicatedSchemaDDLShadowBundleRestartBetweenRelationCommits(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	relation := catalog.getReplicatedShardStore().Relations[1]
-	file, err := os.OpenFile(filepath.Join(active.database.dataDir, replicatedSchemaTargetsDirectory, relation.Storage+".vjc"), os.O_RDWR, 0)
+	relation := catalogGetReplicatedShardStore(catalog.CatalogHost()).Relations[1]
+	file, err := os.OpenFile(filepath.Join(active.database.DataDir(), replicatedSchemaTargetsDirectory, relation.Storage+".vjc"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	collection, err := durable.Open(file, (&table{meta: catalog.Tables.get(relation.Table)}).durableOptions())
+	collection, err := durable.Open(file, t3bTableDurableOptions(catalog.Tables.Get(relation.Table)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +556,7 @@ func TestSchemaJobDiscardShadow(t *testing.T) {
 	if claim.Applied() != 4 || !identity.Equal(claim.identity) || claim.schemaCapture != nil {
 		t.Fatal("source changed or capture retained")
 	}
-	if claim.database.getReplicatedCaptureTable().Len() != 0 {
+	if claim.database.ReplicatedCaptureTable().Len() != 0 {
 		t.Fatal("capture retained")
 	}
 	schemaShadowApply(t, claim, db, base, 5, `{"id":"two","city":"Porto"}`)
@@ -603,7 +601,7 @@ func TestSchemaJobRecoverInterruptedDiscard(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer claim.Close()
-	if claim.Applied() != 4 || claim.schemaCapture != nil || claim.database.getReplicatedCaptureTable().Len() != 0 {
+	if claim.Applied() != 4 || claim.schemaCapture != nil || claim.database.ReplicatedCaptureTable().Len() != 0 {
 		t.Fatal("capture survived restart")
 	}
 	next, err := claim.BuildReplicatedSchemaDDLShadow(ctx, [32]byte{112}, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)

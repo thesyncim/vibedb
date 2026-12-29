@@ -35,7 +35,7 @@ func TestReplicatedRestoreProjectionDropsSourceRowsAndResumes(t *testing.T) {
 		t.Fatal("truncated artifact accepted or cursor absent")
 	}
 	offset := stage.Offset()
-	if stage.table.collection.Len() != 0 {
+	if stage.table.Durable().Len() != 0 {
 		t.Fatal("source catalog authority imported")
 	}
 	if err = stage.Close(); err != nil {
@@ -49,11 +49,11 @@ func TestReplicatedRestoreProjectionDropsSourceRowsAndResumes(t *testing.T) {
 	if _, err = stage.Receive(bytes.NewReader(artifact[offset:]), func(raw []byte) error { cursor = bytes.Clone(raw); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if stage.table.collection.Len() != 0 {
+	if stage.table.Durable().Len() != 0 {
 		t.Fatal("source rows survived full verification")
 	}
 	// Crash after a projection row is durable but before the seeded checkpoint.
-	if err = stage.table.collection.Update(func(batch *durable.WriteBatch) error { return batch.Put(key, document) }); err != nil {
+	if err = stage.table.Durable().Update(func(batch *durable.WriteBatch) error { return batch.Put(key, document) }); err != nil {
 		t.Fatal(err)
 	}
 	offset = stage.Offset()
@@ -103,8 +103,8 @@ func TestReplicatedRestoreProjectionDropsSourceRowsAndResumes(t *testing.T) {
 	if writeErr != nil || closeErr != nil || streamed.SystemRows != 1 || streamed.UserRows != 1 || streamed.ImageDigest != expected {
 		t.Fatalf("streamed projection target: %+v, %v, %v", streamed, writeErr, closeErr)
 	}
-	value, found, err := stage.table.collection.AppendRaw(nil, key)
-	if err != nil || !found || !bytes.Equal(value, document) || stage.table.collection.Len() != 1 {
+	value, found, err := stage.table.Durable().AppendRaw(nil, key)
+	if err != nil || !found || !bytes.Equal(value, document) || stage.table.Durable().Len() != 1 {
 		t.Fatal("fresh projection missing or source authority retained")
 	}
 	if err = activation.Apply.Close(); err != nil {

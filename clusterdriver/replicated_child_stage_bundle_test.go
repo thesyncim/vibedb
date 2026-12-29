@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -378,7 +379,7 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	var publication func(*database) (bool, error)
 	if unknownPublication {
 		publication = func(database *database) (bool, error) {
-			published, persistErr := database.persistCatalogLocked()
+			published, persistErr := sqldriver.DatabaseCoreStoreOps(database).PersistCatalogLocked()
 			if persistErr != nil {
 				return published, persistErr
 			}
@@ -446,13 +447,13 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 		t.Fatalf("certified relation rows = %d/%d, want %d/%d",
 			got[0].Rows, got[1].Rows, wantBase, wantIndex)
 	}
-	core := db.connector.db
-	core.mu.RLock()
+	core := t2aStoreOps(db)
+	core.RLock()
 	members, membersErr := replicatedApplyCheckpointMembers(childBase, core)
-	group := core.checkpointGroup
-	baseTable := core.tables.get("docs").collection
-	indexTable := core.tables.get("email_claims").collection
-	core.mu.RUnlock()
+	group := core.CheckpointGroup()
+	baseTable := t2aTableHost(core, "docs").Durable()
+	indexTable := t2aTableHost(core, "email_claims").Durable()
+	core.RUnlock()
 	if membersErr != nil || group == nil || len(members) != 3 || !group.Owns(members) {
 		t.Fatalf("bundle child checkpoint group members=%d err=%v", len(members), membersErr)
 	}

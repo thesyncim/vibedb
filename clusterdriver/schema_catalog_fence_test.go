@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -17,8 +18,8 @@ import (
 func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaStageMarker, replicatedSchemaActivation) {
 	t.Helper()
 	catalog, _ := childReservationCatalogFixture(t)
-	catalog.setReplicatedApply(catalog.getReplicatedChildApply())
-	catalog.setReplicatedChildApply(nil)
+	catalogSetReplicatedApply(catalog.CatalogHost(), catalogGetReplicatedChildApply(catalog.CatalogHost()))
+	catalogSetReplicatedChildApply(catalog.CatalogHost(), nil)
 	source, err := appendCatalogJSON(nil, catalog)
 	if err != nil {
 		t.Fatal(err)
@@ -27,15 +28,15 @@ func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaS
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs := catalog.getReplicatedShardStore()
-	apply := catalog.getReplicatedApply()
+	rs := catalogGetReplicatedShardStore(catalog.CatalogHost())
+	apply := catalogGetReplicatedApply(catalog.CatalogHost())
 	from := replicatedStateBindingAt(*rs, apply.Placement.Range)
 	rs.Binding.Authority.SchemaGeneration++
 	rs.RelationSchemaGeneration++
 	rs.RelationManifestDigest = replicatedRelationManifestDigest(*rs)
 	apply.ValidationDigest = replicatedApplyProfileDigest(*rs, apply.Placement)
-	catalog.setReplicatedShardStore(rs)
-	catalog.setReplicatedApply(apply)
+	catalogSetReplicatedShardStore(catalog.CatalogHost(), rs)
+	catalogSetReplicatedApply(catalog.CatalogHost(), apply)
 	target, err := appendCatalogJSON(nil, catalog)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +62,7 @@ func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaS
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "schema.vdb")
-	path, err = canonicalCatalogPath(path)
+	path, err = sqldriver.CanonicalCatalogPath(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,24 +209,24 @@ func TestReplicatedSchemaObservationsFenceAuthorityAndResumeExactSource(t *testi
 	}
 }
 
-func testPublishSchemaCatalogFence(t *testing.T, claim *ReplicatedApply, core *database) {
+func testPublishSchemaCatalogFence(t *testing.T, claim *ReplicatedApply, core sqldriver.DriverStoreOps) {
 	t.Helper()
 	injected := errors.New("catalog directory fence unavailable")
-	oldSync := core.syncDir
-	core.syncDir = func(string) error { return injected }
-	t.Cleanup(func() { core.syncDir = oldSync })
+	oldSync := core.DirectorySyncFunc()
+	core.SetDirectorySync(func(string) error { return injected })
+	t.Cleanup(func() { core.SetDirectorySync(oldSync) })
 	for range 3 {
 		published, err := claim.PublishReplicatedSchemaCatalog()
 		if !published || !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, injected) {
 			t.Fatalf("catalog CAS retry did not retain uncertain publication: %t %v", published, err)
 		}
 	}
-	core.syncDir = oldSync
+	core.SetDirectorySync(oldSync)
 }
 
 func testSchemaTargetSelectionFence(t *testing.T, path string, source, target ReplicatedShardStoreIdentity, apply ReplicatedApplyIdentity) {
 	t.Helper()
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := sqldriver.CanonicalCatalogPath(path)
 	if err != nil {
 		t.Fatal(err)
 	}

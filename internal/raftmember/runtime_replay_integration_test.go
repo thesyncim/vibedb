@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"google.golang.org/protobuf/proto"
 )
@@ -29,7 +28,7 @@ type runtimeReplayImage struct {
 type runtimeReplayHandles struct {
 	runtime  *Runtime
 	wal      *raftstore.Store
-	database *sqldriver.Database
+	database *clusterdriver.Database
 	apply    *clusterdriver.ReplicatedApply
 }
 

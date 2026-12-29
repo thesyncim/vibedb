@@ -2,7 +2,7 @@ package clusterdriver
 
 import (
 	"context"
-	sqldriver "database/sql/driver"
+	stdsqldriver "database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -14,9 +14,9 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func openZeroAllocBenchConn(tb testing.TB, ddl ...string) sqldriver.Conn {
+func openZeroAllocBenchConn(tb testing.TB, ddl ...string) stdsqldriver.Conn {
 	tb.Helper()
-	connection, err := (Driver{}).Open(filepath.Join(tb.TempDir(), "catalog.vdb"))
+	connection, err := (sqldriver.Driver{}).Open(filepath.Join(tb.TempDir(), "catalog.vdb"))
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func openZeroAllocBenchConn(tb testing.TB, ddl ...string) sqldriver.Conn {
 	return connection
 }
 
-func prepareZeroAllocStmt(tb testing.TB, connection sqldriver.Conn, sqlText string) sqldriver.Stmt {
+func prepareZeroAllocStmt(tb testing.TB, connection stdsqldriver.Conn, sqlText string) stdsqldriver.Stmt {
 	tb.Helper()
 	st, err := connection.Prepare(sqlText)
 	if err != nil {
@@ -45,7 +45,7 @@ func prepareZeroAllocStmt(tb testing.TB, connection sqldriver.Conn, sqlText stri
 	return st
 }
 
-func drainDirectQuery(st sqldriver.Stmt, args []sqldriver.Value, dest []sqldriver.Value) (int, error) {
+func drainDirectQuery(st stdsqldriver.Stmt, args []stdsqldriver.Value, dest []stdsqldriver.Value) (int, error) {
 	r, err := st.Query(args)
 	if err != nil {
 		return 0, err
@@ -66,345 +66,9 @@ func drainDirectQuery(st sqldriver.Stmt, args []sqldriver.Value, dest []sqldrive
 
 // --- Zero-Alloc Regression Tests ---------------------------------------------
 
-func TestZeroAllocInsertOnConflictDoNothingSingleAndMultiRow(t *testing.T) {
-	rawConn := openZeroAllocBenchConn(t,
-		`CREATE TABLE docs (id STRING PRIMARY KEY, n NUMBER NOT NULL CHECK (n > 0))`,
-	)
-	cn := rawConn.(*conn)
-	for _, k := range []string{"e0", "e1", "e2", "e3"} {
-		directExec(t, rawConn, `INSERT INTO docs (id, n) VALUES (?, ?)`, []sqldriver.NamedValue{
-			{Ordinal: 1, Value: k},
-			{Ordinal: 2, Value: int64(10)},
-		})
-	}
-
-	single := prepareZeroAllocStmt(t, rawConn,
-		`INSERT INTO docs (id, n) VALUES (?, ?) ON CONFLICT (id) DO NOTHING`,
-	)
-	singleArgs := []sqldriver.Value{"e0", int64(10)}
-	if _, err := single.Exec(singleArgs); err != nil {
-		t.Fatal(err)
-	}
-	var runErr error
-	assertZeroAllocs(t, "warm single-row INSERT ON CONFLICT DO NOTHING", 100, func() {
-		_, runErr = single.Exec(singleArgs)
-		if runErr != nil {
-			panic(runErr)
-		}
-	})
-	if len(cn.insertSeeds) != 0 || cn.insertSeenLen() != 0 || len(cn.insertKeyRaw) != 0 || cn.insertSnapshot.Len() != 0 {
-		t.Fatalf("single-row INSERT left dirty scratch: seeds=%d seen=%d keyRaw=%d snap=%d",
-			len(cn.insertSeeds), cn.insertSeenLen(), len(cn.insertKeyRaw), cn.insertSnapshot.Len())
-	}
-
-	multi := prepareZeroAllocStmt(t, rawConn,
-		`INSERT INTO docs (id, n) VALUES (?, ?), (?, ?), (?, ?), (?, ?) ON CONFLICT (id) DO NOTHING`,
-	)
-	multiArgs := []sqldriver.Value{"e0", int64(10), "e1", int64(20), "e2", int64(30), "e3", int64(40)}
-	if _, err := multi.Exec(multiArgs); err != nil {
-		t.Fatal(err)
-	}
-	assertZeroAllocs(t, "warm multi-row INSERT ON CONFLICT DO NOTHING", 100, func() {
-		_, runErr = multi.Exec(multiArgs)
-		if runErr != nil {
-			panic(runErr)
-		}
-	})
-	if left := &cn.fileUpsert.changes; left.writes.count() != 0 || len(left.arena) != 0 || cn.insertSnapshot.Len() != 0 {
-		t.Fatalf("multi-row INSERT left dirty scratch: writes=%d arena=%d snap=%d",
-			left.writes.count(), len(left.arena), cn.insertSnapshot.Len())
-	}
-}
-
-func TestZeroAllocInsertAndColumnarUpdateScratchCapacityCaps(t *testing.T) {
-	rawConn := openZeroAllocBenchConn(t,
-		`CREATE TABLE docs (id STRING PRIMARY KEY, n NUMBER NOT NULL)`,
-		`CREATE TABLE cdocs (id STRING PRIMARY KEY, n INTEGER NOT NULL) USING columnar`,
-	)
-	cn := rawConn.(*conn)
-
-	// Build a 300-row columnar INSERT with ON CONFLICT DO NOTHING, more than
-	// maxReusableMutations. Columnar tables allow more than 64 rows per batch.
-	const bulkRows = 300
-	var b []byte
-	b = append(b, "INSERT INTO cdocs (id, n) VALUES "...)
-	args := make([]sqldriver.Value, 0, bulkRows*2)
-	for i := 0; i < bulkRows; i++ {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		b = append(b, "(?,?)"...)
-		args = append(args, fmt.Sprintf("b-%04d", i), int64(i))
-	}
-	b = append(b, " ON CONFLICT (id) DO NOTHING"...)
-	bulkStmt := prepareZeroAllocStmt(t, rawConn, string(b))
-	if _, err := bulkStmt.Exec(args); err != nil {
-		t.Fatalf("bulk insert: %v", err)
-	}
-	if kept := &cn.fileUpsert.changes; cap(kept.writes.entries) > maxReusableMutations || cap(cn.flatInsertBuf) > maxRetainedFlatInsertBuf {
-		t.Fatalf("oversized bulk INSERT retained huge scratch: cap(entries)=%d cap(flatInsertBuf)=%d",
-			cap(kept.writes.entries), cap(cn.flatInsertBuf))
-	}
-
-	// Follow-up small multi-row INSERT must re-warm and succeed cleanly. A
-	// conflict clause keeps it on the path the bulk INSERT used.
-	smallStmt := prepareZeroAllocStmt(t, rawConn,
-		`INSERT INTO docs (id, n) VALUES (?, ?), (?, ?) ON CONFLICT (id) DO NOTHING`,
-	)
-	if _, err := smallStmt.Exec([]sqldriver.Value{"s-1", int64(1), "s-2", int64(2)}); err != nil {
-		t.Fatalf("follow-up small insert: %v", err)
-	}
-	if kept := &cn.fileUpsert.changes; len(kept.seeds) != 0 || cap(kept.seeds) == 0 || kept.writes.count() != 0 || cap(kept.arena) == 0 {
-		t.Fatalf("small insert did not re-warm scratch cleanly")
-	}
-
-	// Columnar whole-document UPDATE reuses colKeys/colDocs and clears them on exit.
-	directExec(t, rawConn, `INSERT INTO cdocs VALUES (?)`, []sqldriver.NamedValue{
-		{Ordinal: 1, Value: `{"id":"c1","n":1}`},
-	})
-	colUpd := prepareZeroAllocStmt(t, rawConn, `UPDATE cdocs SET "$doc" = ? WHERE id = ?`)
-	if _, err := colUpd.Exec([]sqldriver.Value{`{"id":"c1","n":99}`, "c1"}); err != nil {
-		t.Fatalf("columnar update: %v", err)
-	}
-	if len(cn.colKeys) != 0 || len(cn.colDocs) != 0 || cap(cn.colKeys) == 0 || cap(cn.colDocs) == 0 {
-		t.Fatalf("columnar update scratch mismatch: len=(%d,%d) cap=(%d,%d)",
-			len(cn.colKeys), len(cn.colDocs), cap(cn.colKeys), cap(cn.colDocs))
-	}
-
-	// Oversized colKeys/colDocs are dropped on resetColScratch.
-	cn.colKeys = make([][]byte, maxRetainedColScratch+1)
-	cn.colDocs = make([][]byte, maxRetainedColScratch+1)
-	cn.resetColScratch()
-	if cn.colKeys != nil || cn.colDocs != nil {
-		t.Fatalf("oversized colKeys/colDocs were not dropped by resetColScratch")
-	}
-}
-
-func TestZeroAllocUpdateWithForeignKeysStillEnforced(t *testing.T) {
-	rawConn := openZeroAllocBenchConn(t,
-		`CREATE TABLE parents (id STRING PRIMARY KEY, v INTEGER NOT NULL)`,
-		`CREATE TABLE children (id STRING PRIMARY KEY, pid STRING REFERENCES parents(id))`,
-	)
-	cn := rawConn.(*conn)
-	directExec(t, rawConn, `INSERT INTO parents VALUES (?)`, []sqldriver.NamedValue{
-		{Ordinal: 1, Value: `{"id":"p1","v":1}`},
-	})
-	directExec(t, rawConn, `INSERT INTO children VALUES (?)`, []sqldriver.NamedValue{
-		{Ordinal: 1, Value: `{"id":"c1","pid":"p1"}`},
-	})
-
-	updChild := prepareZeroAllocStmt(t, rawConn, `UPDATE children SET "$doc" = ? WHERE id = ?`)
-	if _, err := updChild.Exec([]sqldriver.Value{`{"id":"c1","pid":"missing"}`, "c1"}); err == nil {
-		t.Fatal("expected foreign key violation on whole-doc UPDATE, got nil")
-	}
-	if len(cn.insertSeeds) != 0 {
-		t.Fatalf("failed FK update retained insertSeeds len=%d", len(cn.insertSeeds))
-	}
-	if _, err := updChild.Exec([]sqldriver.Value{`{"id":"c1","pid":"p1"}`, "c1"}); err != nil {
-		t.Fatalf("valid FK whole-doc UPDATE failed: %v", err)
-	}
-	if len(cn.insertSeeds) != 0 {
-		t.Fatalf("valid FK update retained insertSeeds len=%d", len(cn.insertSeeds))
-	}
-}
-
-func TestZeroAllocNonColumnarSelectRangeScanAndMultiPoint(t *testing.T) {
-	rawConn := openZeroAllocBenchConn(t,
-		`CREATE TABLE docs (id STRING PRIMARY KEY, n NUMBER NOT NULL)`,
-	)
-	cn := rawConn.(*conn)
-	ins := prepareZeroAllocStmt(t, rawConn, `INSERT INTO docs (id, n) VALUES (?, ?)`)
-	for i := 0; i < 32; i++ {
-		if _, err := ins.Exec([]sqldriver.Value{
-			fmt.Sprintf("tenant-0123456789abcdef-region-us-east-key-%04d", i), int64(i),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	dest := make([]sqldriver.Value, 1)
-	cases := []struct {
-		name string
-		sql  string
-		args []sqldriver.Value
-		want int64
-	}{
-		{
-			name: "primary_point",
-			sql:  `SELECT n FROM docs WHERE id = ?`,
-			args: []sqldriver.Value{"tenant-0123456789abcdef-region-us-east-key-0005"},
-			want: 5,
-		},
-		{
-			name: "multi_point_long_keys",
-			sql:  `SELECT n FROM docs WHERE id IN (?, ?)`,
-			args: []sqldriver.Value{
-				"tenant-0123456789abcdef-region-us-east-key-0005",
-				"tenant-0123456789abcdef-region-us-east-key-0010",
-			},
-			want: 2, // row count check below
-		},
-		{
-			name: "primary_range_count",
-			sql:  `SELECT COUNT(*) FROM docs WHERE id >= ? AND id <= ?`,
-			args: []sqldriver.Value{
-				"tenant-0123456789abcdef-region-us-east-key-0010",
-				"tenant-0123456789abcdef-region-us-east-key-0020",
-			},
-			want: 11,
-		},
-		{
-			name: "full_scan_count",
-			sql:  `SELECT COUNT(*) FROM docs WHERE n >= ?`,
-			args: []sqldriver.Value{int64(20)},
-			want: 12,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			st := prepareZeroAllocStmt(t, rawConn, tc.sql)
-			nRows, err := drainDirectQuery(st, tc.args, dest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.name == "multi_point_long_keys" {
-				if int64(nRows) != tc.want {
-					t.Fatalf("row count = %d, want %d", nRows, tc.want)
-				}
-			} else if got, ok := dest[0].(int64); !ok || got != tc.want {
-				t.Fatalf("result = %v (%T), want %d", dest[0], dest[0], tc.want)
-			}
-			assertZeroAllocs(t, tc.name, 100, func() {
-				if _, err := drainDirectQuery(st, tc.args, dest); err != nil {
-					panic(err)
-				}
-			})
-			if cn.querySnapInUse || cn.querySnap.Len() != 0 || cn.rowset.snapshot != nil {
-				t.Fatalf("%s left querySnap active: inUse=%v snapLen=%d rowsetSnap=%v",
-					tc.name, cn.querySnapInUse, cn.querySnap.Len(), cn.rowset.snapshot != nil)
-			}
-		})
-	}
-}
-
-func TestZeroAllocQuerySnapNestedFallbackAndErrorCleanup(t *testing.T) {
-	rawConn := openZeroAllocBenchConn(t,
-		`CREATE TABLE docs (id STRING PRIMARY KEY, n NUMBER NOT NULL CHECK (n > 0))`,
-	)
-	cn := rawConn.(*conn)
-	ins := prepareZeroAllocStmt(t, rawConn, `INSERT INTO docs (id, n) VALUES (?, ?)`)
-	for i := 1; i <= 8; i++ {
-		if _, err := ins.Exec([]sqldriver.Value{fmt.Sprintf("k-%02d", i), int64(i)}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	sel := prepareZeroAllocStmt(t, rawConn, `SELECT COUNT(*) FROM docs WHERE n >= ?`)
-
-	// 1. sqldriver.Open rows uses embedded &cn.querySnap; overlapping Query on same conn is rejected cleanly
-	// while the open rows retains its live snapshot and releases it cleanly in Close().
-	r1, err := sel.Query([]sqldriver.Value{int64(1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cn.rowset.snapshot != &cn.querySnap {
-		_ = r1.Close()
-		t.Fatalf("expected non-columnar SELECT to borrow embedded &conn.querySnap")
-	}
-	if _, overlapErr := sel.Query([]sqldriver.Value{int64(1)}); overlapErr == nil {
-		_ = r1.Close()
-		t.Fatal("expected overlapping Query on same conn to fail")
-	}
-	dest := make([]sqldriver.Value, 1)
-	if err := r1.Next(dest); err != nil {
-		_ = r1.Close()
-		t.Fatal(err)
-	}
-	if got, ok := dest[0].(int64); !ok || got != 8 {
-		_ = r1.Close()
-		t.Fatalf("count = %v, want 8", dest[0])
-	}
-	if err := r1.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if cn.querySnapInUse || cn.rowset.snapshot != nil || cn.querySnap.Len() != 0 {
-		t.Fatalf("rows.Close did not release embedded querySnap: inUse=%v rowsetSnap=%v snapLen=%d",
-			cn.querySnapInUse, cn.rowset.snapshot != nil, cn.querySnap.Len())
-	}
-
-	// 2. When querySnapInUse is already true, acquireQuerySnapshot falls back to heap Snapshot()
-	// and rows.Close() closes that heap snapshot cleanly without corrupting cn.querySnap.
-	cn.querySnapInUse = true
-	r2, err := sel.Query([]sqldriver.Value{int64(5)})
-	if err != nil {
-		cn.querySnapInUse = false
-		t.Fatal(err)
-	}
-	if cn.rowset.snapshot == nil || cn.rowset.snapshot == &cn.querySnap {
-		_ = r2.Close()
-		cn.querySnapInUse = false
-		t.Fatal("expected fallback heap Snapshot() when querySnapInUse is true")
-	}
-	if err := r2.Next(dest); err != nil {
-		_ = r2.Close()
-		cn.querySnapInUse = false
-		t.Fatal(err)
-	}
-	if got, ok := dest[0].(int64); !ok || got != 4 {
-		_ = r2.Close()
-		cn.querySnapInUse = false
-		t.Fatalf("fallback count = %v, want 4", dest[0])
-	}
-	if err := r2.Close(); err != nil {
-		cn.querySnapInUse = false
-		t.Fatal(err)
-	}
-	cn.querySnapInUse = false
-
-	// 3. Canceled context cleans up querySnap and leaves subsequent SELECT zero-alloc.
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := sel.(sqldriver.StmtQueryContext).QueryContext(
-		canceledCtx, []sqldriver.NamedValue{{Ordinal: 1, Value: int64(1)}},
-	); err == nil {
-		t.Fatal("expected canceled QueryContext to fail")
-	}
-	if cn.querySnapInUse || cn.querySnap.Len() != 0 || cn.open {
-		t.Fatalf("canceled QueryContext leaked snapshot state: inUse=%v snapLen=%d open=%v",
-			cn.querySnapInUse, cn.querySnap.Len(), cn.open)
-	}
-
-	// 4. Error/rollback cleanup on INSERT ON CONFLICT and UPDATE.
-	upsert := prepareZeroAllocStmt(t, rawConn,
-		`INSERT INTO docs (id, n) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET n = excluded.n`,
-	)
-	if _, err := upsert.Exec([]sqldriver.Value{"k-01", int64(-5)}); err == nil {
-		t.Fatal("expected CHECK constraint failure on upsert")
-	}
-	if cn.insertSnapshot.Len() != 0 || len(cn.insertSeeds) != 0 || cn.insertSeenLen() != 0 {
-		t.Fatalf("failed upsert leaked scratch: snap=%d seeds=%d seen=%d",
-			cn.insertSnapshot.Len(), len(cn.insertSeeds), cn.insertSeenLen())
-	}
-
-	updCols := prepareZeroAllocStmt(t, rawConn, `UPDATE docs SET n = ? WHERE id = ?`)
-	if _, err := updCols.Exec([]sqldriver.Value{int64(-1), "k-01"}); err == nil {
-		t.Fatal("expected CHECK constraint failure on column UPDATE")
-	}
-	if cn.insertSnapshot.Len() != 0 || len(cn.insertSeeds) != 0 {
-		t.Fatalf("failed column UPDATE leaked scratch: snap=%d seeds=%d",
-			cn.insertSnapshot.Len(), len(cn.insertSeeds))
-	}
-
-	// Confirm table still healthy and queryable with embedded querySnap after all error paths.
-	if n, err := drainDirectQuery(sel, []sqldriver.Value{int64(1)}, dest); err != nil || n != 1 {
-		t.Fatalf("post-error select = (%d, %v), want (1, nil)", n, err)
-	}
-}
-
 func TestZeroAllocReplicatedDataReadIntoAndTrustedPointLongKey(t *testing.T) {
 	f := newReplicatedReadReuseFixture(t)
-	params := []sqldriver.ParamType{ParamTypeText, ParamTypeText}
+	params := []sqldriver.ParamType{sqldriver.ParamTypeText, sqldriver.ParamTypeText}
 	options := replicatedReadReuseOptions()
 
 	// Nil dst and already-active dst must be rejected.
@@ -480,10 +144,10 @@ func TestZeroAllocReplicatedDataReadIntoAndTrustedPointLongKey(t *testing.T) {
 	}
 	longID := "tenant-0123456789abcdef-region-us-east-key-0000000001"
 	longDoc := []byte(fmt.Sprintf(`{"id":%q,"score":42}`, longID))
-	f.claim.database.mu.RLock()
-	tbl := f.claim.database.tables.get("docs")
-	longKeyStr, err := documentKey(longDoc, tbl.meta.PrimaryKey, tbl.primary, tbl.collection.MaxKeyBytes())
-	f.claim.database.mu.RUnlock()
+	f.claim.database.RLock()
+	tbl, _ := f.claim.database.LookupTableHost("docs")
+	longKeyStr, err := documentKey(longDoc, tbl.Meta().PrimaryKey, tbl.Primary(), tbl.Durable().MaxKeyBytes())
+	f.claim.database.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,15 +192,7 @@ func TestZeroAllocReplicatedDataReadIntoAndTrustedPointLongKey(t *testing.T) {
 	runTrustedPoint()
 	assertZeroAllocs(t, "warm AcquireReplicatedTrustedPointReadInto (long key)", 100, runTrustedPoint)
 
-	// Multi-candidate QueryCandidateKeysInto with >32-byte keys uses budget.addBytes (zero-alloc budget check)
-	// and preserves multi-candidate segment semantics cleanly.
-	budget := pointMaterializationBudget{limit: 1 << 20}
-	assertZeroAllocs(t, "pointMaterializationBudget.addBytes (long key)", 200, func() {
-		budget.used = 0
-		if err := budget.addBytes(len(longKey), longDoc); err != nil {
-			panic(err)
-		}
-	})
+	// Multi-candidate QueryCandidateKeysInto with >32-byte keys preserves multi-candidate segment semantics cleanly.
 	otherLongKey := append(append([]byte(nil), longKey[:len(longKey)-2]...), '9', 0)
 	multiKeys := [][]byte{longKey, otherLongKey}
 	if err := f.claim.AcquireReplicatedTrustedPointReadInto(
@@ -566,7 +222,7 @@ func TestZeroAllocReplicatedDataReadIntoAndTrustedPointLongKey(t *testing.T) {
 func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 	// Part 1: Concurrent non-columnar SELECTs across multiple connections sharing one catalog.
 	dsn := filepath.Join(t.TempDir(), "concurrent.vdb")
-	connector, err := (Driver{}).OpenConnector(dsn)
+	connector, err := (sqldriver.Driver{}).OpenConnector(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,7 +238,7 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 	directExec(t, setupConn, `CREATE TABLE docs (id STRING PRIMARY KEY, n NUMBER NOT NULL)`, nil)
 	ins := prepareZeroAllocStmt(t, setupConn, `INSERT INTO docs (id, n) VALUES (?, ?)`)
 	for i := 0; i < 32; i++ {
-		if _, err := ins.Exec([]sqldriver.Value{fmt.Sprintf("k-%04d", i), int64(i)}); err != nil {
+		if _, err := ins.Exec([]stdsqldriver.Value{fmt.Sprintf("k-%04d", i), int64(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -614,9 +270,9 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 				return
 			}
 			defer func() { _ = scanStmt.Close() }()
-			dest := make([]sqldriver.Value, 1)
+			dest := make([]stdsqldriver.Value, 1)
 			for iter := 0; iter < 30; iter++ {
-				if _, err := drainDirectQuery(rangeStmt, []sqldriver.Value{"k-0005", "k-0015"}, dest); err != nil {
+				if _, err := drainDirectQuery(rangeStmt, []stdsqldriver.Value{"k-0005", "k-0015"}, dest); err != nil {
 					errCh <- err
 					return
 				}
@@ -624,7 +280,7 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 					errCh <- fmt.Errorf("worker %d range count = %v, want 11", worker, dest[0])
 					return
 				}
-				if _, err := drainDirectQuery(scanStmt, []sqldriver.Value{int64(20)}, dest); err != nil {
+				if _, err := drainDirectQuery(scanStmt, []stdsqldriver.Value{int64(20)}, dest); err != nil {
 					errCh <- err
 					return
 				}
@@ -649,10 +305,10 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 	}
 	longID := "tenant-0123456789abcdef-region-us-east-key-0000000001"
 	longDoc := []byte(fmt.Sprintf(`{"id":%q,"score":42}`, longID))
-	f.claim.database.mu.RLock()
-	tbl := f.claim.database.tables.get("docs")
-	longKeyStr, err := documentKey(longDoc, tbl.meta.PrimaryKey, tbl.primary, tbl.collection.MaxKeyBytes())
-	f.claim.database.mu.RUnlock()
+	f.claim.database.RLock()
+	tbl, _ := f.claim.database.LookupTableHost("docs")
+	longKeyStr, err := documentKey(longDoc, tbl.Meta().PrimaryKey, tbl.Primary(), tbl.Durable().MaxKeyBytes())
+	f.claim.database.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -663,7 +319,7 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 		Fence: f.cut.Fence(),
 	}
 	point.Fence.RelationManifestDigest = manifest
-	params := []sqldriver.ParamType{ParamTypeText, ParamTypeText}
+	params := []sqldriver.ParamType{sqldriver.ParamTypeText, sqldriver.ParamTypeText}
 	options := replicatedReadReuseOptions()
 	path := primaryPathsBytes(f.base.UserPrimaryKeys)
 	pointSQL := `SELECT id, score FROM docs WHERE id = ?`

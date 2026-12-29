@@ -43,7 +43,7 @@ func TestReplicatedShardStoreSettlementMarkerMintFaultRetry(t *testing.T) {
 			path, db, binding, local := prepareReplicatedTestRoot(t, "settlement-mint-"+test.name, false)
 			identity, err := db.bindReplicatedShardStore(
 				binding, "docs", func(core *database) (bool, error) {
-					published, persistErr := core.persistCatalogLocked()
+					published, persistErr := sqldriver.DatabaseCoreStoreOps(core).PersistCatalogLocked()
 					if persistErr != nil {
 						return published, persistErr
 					}
@@ -55,7 +55,7 @@ func TestReplicatedShardStoreSettlementMarkerMintFaultRetry(t *testing.T) {
 				!errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 				t.Fatalf("published unminted bind = %+v, %v", identity, err)
 			}
-			markerPath := filepath.Join(db.connector.db.dataDir, "txn.vtm")
+			markerPath := filepath.Join(mustStoreOps(t, db).DataDir(), "txn.vtm")
 			if _, statErr := os.Lstat(markerPath); !os.IsNotExist(statErr) {
 				t.Fatalf("published unminted bind marker = %v, want absent", statErr)
 			}
@@ -119,7 +119,7 @@ func TestReplicatedShardStoreSettlementMarkerMintFaultRetry(t *testing.T) {
 			markerInfo, err := os.Stat(markerPath)
 			wantMarkerSize := int64(2*storeio.TxnMarkerHeaderSize) +
 				int64(ReplicatedTransactionMarkerBytes)
-			markerOptions := settled.connector.db.txnLog.Options()
+			markerOptions := mustStoreOps(t, settled).TxnLog().Options()
 			if err != nil || markerInfo.Size() != wantMarkerSize ||
 				markerOptions != (durable.TxnLogOptions{
 					Capacity: ReplicatedTransactionMarkerBytes, SealedCapacity: true, PortableCapacity: true,
@@ -167,16 +167,17 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = session.Close()
-		if database.connector.db.tables.get("docs").collection != nil {
+		if testTableDurable(mustStoreOps(t, database), "docs") != nil {
 			t.Fatal("test table unexpectedly materialized")
 		}
 		// A declaration is supported, but its compiled and retained profiles
 		// must agree before any durable materialization.
-		database.connector.db.tables.get("docs").schema = nil
+		tbl, _ := mustStoreOps(t, database).LookupTableHost("docs")
+		tbl.SetSchema(nil)
 		if _, err := database.BindReplicatedShardStore(binding, "docs"); !errors.Is(err, ErrReplicatedShardStoreProfile) {
 			t.Fatalf("schemaful bind = %v", err)
 		}
-		if database.connector.db.tables.get("docs").collection != nil {
+		if testTableDurable(mustStoreOps(t, database), "docs") != nil {
 			t.Fatal("rejected bind materialized schemaful table")
 		}
 	})
@@ -197,8 +198,8 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 	t.Run("materialized_empty", func(t *testing.T) {
 		_, database, binding, _ := prepareReplicatedTestRoot(t, "materialized-empty", true)
 		defer database.Close()
-		table := database.connector.db.tables.get("docs")
-		if table == nil || table.collection == nil || table.collection.Len() != 0 {
+		tblCol := testTableDurable(mustStoreOps(t, database), "docs")
+		if tblCol == nil || tblCol.Len() != 0 {
 			t.Fatal("fixture is not an empty materialized table")
 		}
 		if _, err := database.BindReplicatedShardStore(binding, "docs"); !errors.Is(err, ErrReplicatedShardStoreProfile) {
@@ -267,7 +268,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 			err     error
 		}, 1)
 		bindResults := make(chan bindResult, 1)
-		database.connector.mu.Lock()
+		database.ConnectorHost().Lock()
 		go func() {
 			session, err := database.NewSession(context.Background())
 			connectResult <- struct {
@@ -279,7 +280,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 			identity, err := database.BindReplicatedShardStore(binding, "docs")
 			bindResults <- bindResult{identity, err}
 		}()
-		database.connector.mu.Unlock()
+		database.ConnectorHost().Unlock()
 		connected := <-connectResult
 		bound := <-bindResults
 		if connected.err != nil {
@@ -287,7 +288,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 		}
 		unsupported := errors.Is(bound.err, storeio.ErrStrictAllocationUnsupported)
 		if bound.err == nil {
-			if !connected.session.conn.isDirectWritesFenced() {
+			if !connected.session.ConnHost().IsDirectWritesFenced() {
 				t.Fatal("bind-first connection did not inherit direct-write fence")
 			}
 			if err := testRuntimeExec(connected.session, `INSERT INTO docs VALUES (?)`, []any{[]byte(`{"id":"race"}`)}); !errors.Is(err, ErrDirectWriteFenced) {
@@ -297,7 +298,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 			if !errors.Is(bound.err, ErrReplicatedShardStoreBusy) {
 				t.Fatalf("session-first bind = %v, want Busy", bound.err)
 			}
-			if connected.session.conn.isDirectWritesFenced() {
+			if connected.session.ConnHost().IsDirectWritesFenced() {
 				t.Fatal("session-first connection unexpectedly fenced before bind")
 			}
 		}
@@ -662,12 +663,12 @@ func TestBindReplicatedShardStoreBundleRejectsOverlongRelationBeforeMutation(t *
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	beforeOptions := core.txnLog.Options()
-	baseBefore := core.tables.get("docs").collection
-	globalBefore := core.tables.get(name).collection
-	core.mu.RUnlock()
+	core := mustStoreOps(t, database)
+	core.RLock()
+	beforeOptions := core.TxnLog().Options()
+	baseBefore := testTableDurable(core, "docs")
+	globalBefore := testTableDurable(core, name)
+	core.RUnlock()
 	if baseBefore != nil || globalBefore != nil {
 		t.Fatal("fixture relations were materialized before bundle bind")
 	}
@@ -684,12 +685,12 @@ func TestBindReplicatedShardStoreBundleRejectsOverlongRelationBeforeMutation(t *
 	if !errors.Is(err, ErrReplicatedShardStoreProfile) {
 		t.Fatalf("overlong bundle relation bind = %v", err)
 	}
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	if core.catalog.hasReplicatedShardStore() ||
-		core.tables.get("docs").collection != baseBefore ||
-		core.tables.get(name).collection != globalBefore ||
-		core.txnLog.Options() != beforeOptions {
+	core.RLock()
+	defer core.RUnlock()
+	if core.Catalog().HasReplicatedShardStore() ||
+		testTableDurable(core, "docs") != baseBefore ||
+		testTableDurable(core, name) != globalBefore ||
+		core.TxnLog().Options() != beforeOptions {
 		t.Fatal("rejected overlong relation changed catalog, storage, or transaction-log profile")
 	}
 }
@@ -754,7 +755,7 @@ func TestPrimaryOnlySQLTableHasSchemaFreeDurableProfile(t *testing.T) {
 	if err := testRuntimeExec(session, `CREATE TABLE docs (PRIMARY KEY (id))`, nil); err != nil {
 		t.Fatal(err)
 	}
-	if table := database.connector.db.tables.get("docs"); table == nil || table.schema != nil || table.meta.Schema != nil {
+	if table, _ := mustStoreOps(t, WrapDatabase(database)).LookupTableHost("docs"); table == nil || table.Schema() != nil || table.Meta().Schema != nil {
 		t.Fatalf("primary-only table durable schema = %+v", table)
 	}
 	for _, document := range []string{`{"value":1}`, `{"id":null}`, `{"id":{}}`} {
@@ -775,7 +776,7 @@ func TestPrimaryOnlySQLTableHasSchemaFreeDurableProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if table := reopened.connector.db.tables.get("docs"); table.schema != nil || table.collection.HasSchema() {
+	if table, _ := mustStoreOps(t, WrapDatabase(reopened)).LookupTableHost("docs"); table.Schema() != nil || table.Durable().HasSchema() {
 		t.Fatal("schema-free primary table reopened with a durable schema")
 	}
 	if err := reopened.Close(); err != nil {
@@ -797,12 +798,12 @@ func TestReplicatedDirtyCommitDefense(t *testing.T) {
 	if err := testRuntimeExec(session, `INSERT INTO docs VALUES (?)`, []any{[]byte(`{"id":"staged"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	session.conn.setDirectWritesFenced(true)
+	session.ConnHost().SetDirectWritesFenced(true)
 	if err := session.Commit(context.Background()); !errors.Is(err, ErrDirectWriteFenced) {
 		t.Fatalf("dirty Commit = %v, want direct fence", err)
 	}
-	session.conn.setDirectWritesFenced(false)
-	if got := database.connector.db.tables.get("docs").collection.Len(); got != 0 {
+	session.ConnHost().SetDirectWritesFenced(false)
+	if got := testTableDurable(mustStoreOps(t, database), "docs").Len(); got != 0 {
 		t.Fatalf("dirty fenced Commit published %d rows", got)
 	}
 }

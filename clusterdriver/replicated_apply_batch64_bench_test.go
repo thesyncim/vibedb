@@ -86,7 +86,7 @@ func benchmarkReplicatedApplyBatch64SequentialInsert(
 		b.Fatal(err)
 	}
 	beforeUser := replicatedApplyBatch64UserStats(b, beforeResources, identity)
-	dataRoot := database.connector.db.dataDir
+	dataRoot := t2aStoreOps(database).DataDir()
 	beforeFootprint, err := rf3bench.MeasureFootprint(dataRoot)
 	if err != nil {
 		b.Fatalf("measure initial storage footprint: %v", err)
@@ -330,19 +330,19 @@ func newReplicatedApplyBatch64Fixture(
 	if _, err := claim.InstallSnapshot(testReplicatedApplyBootstrap()); err != nil {
 		b.Fatal(err)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	group := core.checkpointGroup
-	system := core.getReplicatedApplyTable()
-	capture := core.getReplicatedCaptureTable()
-	userTable := core.tables.get(identity.UserTable)
-	core.mu.RUnlock()
-	if group == nil || system == nil || capture != nil || userTable == nil || userTable.collection == nil {
+	core := t2aStoreOps(database)
+	core.RLock()
+	group := core.CheckpointGroup()
+	system := core.ReplicatedApplyTable()
+	capture := core.ReplicatedCaptureTable()
+	userTable := t2aTableHost(core, identity.UserTable)
+	core.RUnlock()
+	if group == nil || system == nil || capture != nil || userTable == nil || userTable.Durable() == nil {
 		b.Fatal("replicated apply did not create a checkpoint group with lazy capture")
 	}
 	if !group.Owns([]durable.NamedTable{
 		{Name: replicatedstate.SystemTableName, Table: system},
-		{Name: identity.UserTable, Table: userTable.collection},
+		{Name: identity.UserTable, Table: userTable.Durable()},
 	}) {
 		b.Fatal("replicated apply group does not own the system/user members")
 	}
@@ -478,11 +478,11 @@ func fillReplicatedApplyBatch64RowsWithPayload(
 	values [][]byte,
 	payload func(int) string,
 ) error {
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get("docs")
-	if table == nil || table.collection == nil {
-		core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	table := t2aTableHost(core, "docs")
+	if table == nil || table.Durable() == nil {
+		core.RUnlock()
 		return fmt.Errorf("docs table is unavailable")
 	}
 	for row := range values {
@@ -491,15 +491,15 @@ func fillReplicatedApplyBatch64RowsWithPayload(
 			`{"id":"key-%08d","bucket":%d,"score":%d,"payload":%q}`,
 			ordinal, ordinal%16, ordinal%100, payload(ordinal),
 		))
-		key, err := documentKey(value, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes())
+		key, err := documentKey(value, table.Meta().PrimaryKey, table.Primary(), table.Durable().MaxKeyBytes())
 		if err != nil {
-			core.mu.RUnlock()
+			core.RUnlock()
 			return err
 		}
 		values[row] = value
 		keys[row] = append(keys[row][:0], key...)
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	return nil
 }
 
@@ -549,15 +549,15 @@ func verifyReplicatedApplyBatch64RowsWithPayload(
 	identity ReplicatedShardStoreIdentity,
 	payload func(int) string,
 ) error {
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get(identity.UserTable)
-	if table == nil || table.collection == nil {
-		core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	table := t2aTableHost(core, identity.UserTable)
+	if table == nil || table.Durable() == nil {
+		core.RUnlock()
 		return fmt.Errorf("user table is unavailable")
 	}
-	collection := table.collection
-	core.mu.RUnlock()
+	collection := table.Durable()
+	core.RUnlock()
 	snapshot, err := collection.Snapshot()
 	if err != nil {
 		return err
@@ -576,7 +576,7 @@ func verifyReplicatedApplyBatch64RowsWithPayload(
 			return err
 		}
 		value = canonical
-		key, err := documentKey(value, table.meta.PrimaryKey, table.primary, collection.MaxKeyBytes())
+		key, err := documentKey(value, table.Meta().PrimaryKey, table.Primary(), collection.MaxKeyBytes())
 		if err != nil {
 			return err
 		}

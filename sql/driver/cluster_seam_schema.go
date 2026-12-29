@@ -170,6 +170,12 @@ func (c *ClusterTableConstraints) FKs() []ClusterForeignKey {
 	return c.fks
 }
 
+func NewClusterTableConstraintsFromMeta(meta *tableMeta) *ClusterTableConstraints {
+	return &ClusterTableConstraints{meta: meta}
+}
+
+func (m *tableMeta) HasAfterTriggers() bool { return m.hasAfterTriggers() }
+
 func (t *schemaDDLTransform) Truncate() bool                    { return t != nil && t.truncate }
 func (t *schemaDDLTransform) SetTruncate(v bool)                { t.truncate = v }
 func (t *schemaDDLTransform) Seal() bool                        { return t != nil && t.seal }

@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // TestSegmentedExecBatchAcross65RealShardServers is the public regression gate
@@ -406,7 +405,7 @@ type restartableSegmentedShard struct {
 	mu   sync.RWMutex
 	path string
 	own  shardservice.Ownership
-	db   *sqldriver.Database
+	db   *clusterdriver.Database
 	srv  *shardservice.Server
 }
 

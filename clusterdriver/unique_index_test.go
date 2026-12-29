@@ -1,9 +1,9 @@
 package clusterdriver
 
 import (
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	stdsql "database/sql"
 	"errors"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"path/filepath"
 	"testing"
 
@@ -51,7 +51,7 @@ func TestUniqueIndexBuildRejectsExistingDuplicatesAtomically(t *testing.T) {
 	if got := uniqueIndexCount(t, db, "docs"); got != 2 {
 		t.Fatalf("failed build changed row count to %d, want 2", got)
 	}
-	if _, err := db.Exec(`DROP INDEX by_email ON docs`); !errors.Is(err, ErrIndexNotFound) {
+	if _, err := db.Exec(`DROP INDEX by_email ON docs`); !errors.Is(err, sqldriver.ErrIndexNotFound) {
 		t.Fatalf("failed build left catalog index: %v", err)
 	}
 
@@ -137,7 +137,7 @@ func TestUniqueIndexRejectsPresentContainersOnBuildAndMutation(t *testing.T) {
 		); !errors.Is(err, store.ErrIndexScalar) {
 			t.Fatalf("container build = %v, want ErrIndexScalar", err)
 		}
-		if _, err := db.Exec(`DROP INDEX by_email ON docs`); !errors.Is(err, ErrIndexNotFound) {
+		if _, err := db.Exec(`DROP INDEX by_email ON docs`); !errors.Is(err, sqldriver.ErrIndexNotFound) {
 			t.Fatalf("container build left catalog index: %v", err)
 		}
 	})

@@ -89,24 +89,31 @@ func TestProcedurePagedPartialOwnership(t *testing.T) {
 	if len(expected) != 65 {
 		t.Fatal(len(expected))
 	}
-	var call procedureCall
-	defer call.ResetCursors()
-	if err := call.openLocal(ctx, 1, p.statement, nil); err != nil {
+	var pages sqldriver.ReplicatedPages
+	if err := p.OpenPages(ctx, nil, &pages); err != nil {
 		t.Fatal(err)
 	}
-	if call.pages == nil {
-		t.Fatal("partial cursor materialized")
+	defer pages.Close()
+	var got []int64
+	for {
+		c, ok, err := pages.Next(ctx, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		for c.Next() {
+			id, _ := c.Cell(0).Int64()
+			got = append(got, id)
+		}
 	}
-	result := &call.slots[0]
-	if result.rowCount != len(expected) {
-		t.Fatal(result.rowCount)
+	if len(got) != len(expected) {
+		t.Fatal(len(got))
 	}
 	for i, id := range expected {
-		if !result.Next() {
-			t.Fatal("missing row", i)
-		}
-		if got, _ := result.Cell(0).Int64(); got != id {
-			t.Fatalf("row %d got %d want %d", i, got, id)
+		if got[i] != id {
+			t.Fatalf("row %d got %d want %d", i, got[i], id)
 		}
 	}
 }
@@ -114,16 +121,28 @@ func TestProcedurePagedPartialOwnership(t *testing.T) {
 func BenchmarkProcedurePagedPartialOwnership(b *testing.B) {
 	ctx := b.Context()
 	p, owned := partialCursorInput(b, "SELECT id FROM docs")
-	var call procedureCall
-	defer call.ResetCursors()
+	var pages sqldriver.ReplicatedPages
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := call.openLocal(ctx, 1, p.statement, nil); err != nil {
+		if err := p.OpenPages(ctx, nil, &pages); err != nil {
 			b.Fatal(err)
 		}
-		if call.pages == nil || call.slots[0].rowCount != owned {
+		count := 0
+		for {
+			c, ok, err := pages.Next(ctx, 64)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			for c.Next() {
+				count++
+			}
+		}
+		if count != owned {
 			b.Fatal("wrong cursor")
 		}
-		call.closePortal(&call.slots[0])
+		_ = pages.Close()
 	}
 }

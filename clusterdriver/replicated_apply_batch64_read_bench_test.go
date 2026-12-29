@@ -72,15 +72,15 @@ func newReplicatedApplyBatch64ReadCorpus(
 		tb.Fatalf("invalid runtime-read corpus rows=%d fillRows=%t", rows, fillRows != nil)
 	}
 	database, claim, identity, group := newReplicatedApplyBatch64Fixture(tb)
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get(identity.UserTable)
-	if table == nil || table.collection == nil {
-		core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	table := t2aTableHost(core, identity.UserTable)
+	if table == nil || table.Durable() == nil {
+		core.RUnlock()
 		tb.Fatalf("replicated user table %q is unavailable", identity.UserTable)
 	}
-	collection := table.collection
-	core.mu.RUnlock()
+	collection := table.Durable()
+	core.RUnlock()
 
 	corpus := &replicatedApplyBatch64ReadCorpus{
 		database: database, identity: identity, collection: collection,
@@ -169,7 +169,7 @@ func newReplicatedApplyBatch64ReadCorpus(
 		tb.Fatalf("runtime-read corpus group cut = %+v", groupStats)
 	}
 	corpus.setupStats = collection.Stats()
-	footprint, err := rf3bench.MeasureFootprint(database.connector.db.dataDir)
+	footprint, err := rf3bench.MeasureFootprint(t2aStoreOps(database).DataDir())
 	if err != nil {
 		tb.Fatalf("measure runtime-read corpus footprint: %v", err)
 	}
@@ -312,20 +312,20 @@ func runtimeReadCorpusMissingKey(
 	id string,
 ) []byte {
 	tb.Helper()
-	core := corpus.database.connector.db
-	core.mu.RLock()
-	table := core.tables.get(corpus.identity.UserTable)
-	if table == nil || table.collection == nil {
-		core.mu.RUnlock()
+	core := t2aStoreOps(corpus.database)
+	core.RLock()
+	table := t2aTableHost(core, corpus.identity.UserTable)
+	if table == nil || table.Durable() == nil {
+		core.RUnlock()
 		tb.Fatal("runtime-read user table is unavailable")
 	}
 	raw := fmt.Appendf(nil,
 		`{"id":%q,"bucket":0,"score":0,"payload":""}`, id)
 	key, err := documentKey(
-		raw, table.meta.PrimaryKey, table.primary,
-		table.collection.MaxKeyBytes(),
+		raw, table.Meta().PrimaryKey, table.Primary(),
+		table.Durable().MaxKeyBytes(),
 	)
-	core.mu.RUnlock()
+	core.RUnlock()
 	if err != nil {
 		tb.Fatalf("encode missing runtime-read key %q: %v", id, err)
 	}

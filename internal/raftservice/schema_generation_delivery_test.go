@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestInstallSchemaGenerationCanceledBeforeAdmission(t *testing.T) {
@@ -20,7 +19,7 @@ func TestInstallSchemaGenerationCanceledBeforeAdmission(t *testing.T) {
 	cause := errors.New("schema installation canceled")
 	cancel(cause)
 	err := owner.InstallSchemaGeneration(ctx, peerServerTestGroup(),
-		&sqldriver.Database{}, &clusterdriver.ReplicatedApply{},
+		&clusterdriver.Database{}, &clusterdriver.ReplicatedApply{},
 		clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{})
 	if !errors.Is(err, cause) {
 		t.Fatalf("installation error = %v, want %v", err, cause)
@@ -130,7 +129,7 @@ func TestInstallSchemaGenerationCancellationWaitsForOwnershipOutcome(t *testing.
 				owner.done = make(chan struct{})
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				database := &sqldriver.Database{}
+				database := &clusterdriver.Database{}
 				apply := &clusterdriver.ReplicatedApply{}
 				done := make(chan error, 1)
 				go func() {

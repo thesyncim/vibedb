@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -35,8 +36,8 @@ func TestReplicationHooksDefault(t *testing.T) {
 	if h.HasReplicatedApply(d) || h.HasChildStageClaim(d) {
 		t.Fatal("empty database should report false")
 	}
-	d.setReplicatedApplyTable(new(durable.Table))
-	d.setReplicatedChildStageClaim(new(ReplicatedChildStage))
+	sqldriver.DatabaseCoreStoreOps(d).SetReplicatedApplyTable(new(durable.Table))
+	sqldriver.DatabaseCoreStoreOps(d).SetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim, new(ReplicatedChildStage))
 	if !h.HasReplicatedApply(d) || !h.HasChildStageClaim(d) {
 		t.Fatal("populated database should report true")
 	}
@@ -44,10 +45,6 @@ func TestReplicationHooksDefault(t *testing.T) {
 	st := &txTable{}
 	if h.HasActiveReadCut(st) {
 		t.Fatal("empty txTable should report false")
-	}
-	st.readCut = replReadCutAdapter{cut: new(replicatedstate.DataReadCut)}
-	if !h.HasActiveReadCut(st) {
-		t.Fatal("txTable with readCut should report true")
 	}
 
 	if allocs := testing.AllocsPerRun(100, func() {

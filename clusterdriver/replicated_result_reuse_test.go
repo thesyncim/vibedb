@@ -15,14 +15,14 @@ func TestReplicatedReadReuseRetainsScrubbedResultWithinCacheBudget(t *testing.T)
 	if err := queryReplicatedReadReuseData(t, lease, values, f.rows); err != nil {
 		t.Fatal(err)
 	}
-	capacity := slot.reader.conn.exec.Result.ReuseCapacityBytes()
+	capacity := slot.reader.handle.ExecResult().ReuseCapacityBytes()
 	if capacity == 0 || capacity > sqldriver.ReplicatedReadReuseResultBytes {
 		t.Fatalf("fixture result capacity=%d", capacity)
 	}
 	if err := lease.Finish(nil); err != nil {
 		t.Fatal(err)
 	}
-	result := &slot.reader.conn.exec.Result
+	result := slot.reader.handle.ExecResult()
 	if result.ReuseCapacityBytes() != capacity || len(result.Columns) != 0 || result.RowCount != 0 {
 		t.Fatal("result capacity lost or rows retained")
 	}
@@ -46,10 +46,10 @@ func TestReplicatedReadReuseRetainsScrubbedResultWithinCacheBudget(t *testing.T)
 	if next.slot != slot {
 		t.Fatal("updated cut did not reuse result slot")
 	}
-	if got := next.slot.reader.conn.exec.Result.ReuseCapacityBytes(); got != capacity {
+	if got := next.slot.reader.handle.ExecResult().ReuseCapacityBytes(); got != capacity {
 		t.Fatalf("fresh cut discarded retained result arrays: %d, want %d", got, capacity)
 	}
-	if &next.slot.reader.conn.exec.Result.Columns[:1][0] != &retained.Columns[:1][0] {
+	if &next.slot.reader.handle.ExecResult().Columns[:1][0] != &retained.Columns[:1][0] {
 		t.Fatal("fresh cut replaced retained result backing")
 	}
 	if err := queryReplicatedReadReuseData(t, next, values, want); err != nil {

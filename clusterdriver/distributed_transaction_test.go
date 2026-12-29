@@ -37,7 +37,7 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitializeShardStore: %v", err)
 	}
-	journal, err := db.OpenDistributedTransactionJournal()
+	journal, err := OpenDistributedTransactionJournal(db.Core())
 	if err != nil {
 		t.Fatalf("OpenDistributedTransactionJournal: %v", err)
 	}
@@ -66,16 +66,16 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 		t.Fatalf("INSERT: %v", err)
 	}
 	id := driverTransactionID(1)
-	rows, err := session.CommitDistributedTarget(ctx, id, 1, result.RowsAffected)
+	rows, err := CommitDistributedTarget(session, ctx, id, 1, result.RowsAffected)
 	if err != nil || rows != 1 {
 		t.Fatalf("CommitDistributedParticipant = %d,%v, want 1,nil", rows, err)
 	}
-	revision, rows, found, err := db.DistributedTargetStatus(id)
+	revision, rows, found, err := DistributedTargetStatus(db.Core(), id)
 	if err != nil || !found || revision != 2 || rows != 1 {
 		t.Fatalf("status = revision %d rows %d found %v err %v", revision, rows, found, err)
 	}
 	if allocations := testing.AllocsPerRun(1000, func() {
-		revision, rows, found, err = db.DistributedTargetStatus(id)
+		revision, rows, found, err = DistributedTargetStatus(db.Core(), id)
 	}); allocations != 0 {
 		t.Fatalf("warm participant status allocations = %.2f, want 0", allocations)
 	}
@@ -89,7 +89,7 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 	if _, err := insert.Exec(ctx, []any{"retry-must-not-publish", int64(2)}); err != nil {
 		t.Fatalf("retry INSERT: %v", err)
 	}
-	rows, err = session.CommitDistributedTarget(ctx, id, 1, 9)
+	rows, err = CommitDistributedTarget(session, ctx, id, 1, 9)
 	if err != nil || rows != 1 {
 		t.Fatalf("exact retry = %d,%v, want retained 1,nil", rows, err)
 	}
@@ -103,7 +103,7 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 	if _, err := insert.Exec(ctx, []any{"conflict-must-not-publish", int64(3)}); err != nil {
 		t.Fatalf("conflicting INSERT: %v", err)
 	}
-	if _, err := session.CommitDistributedTarget(ctx, id, 2, 1); !errors.Is(err, ErrDistributedTransactionConflict) {
+	if _, err := CommitDistributedTarget(session, ctx, id, 2, 1); !errors.Is(err, ErrDistributedTransactionConflict) {
 		t.Fatalf("revision mismatch = %v, want ErrDistributedTransactionConflict", err)
 	}
 	assertDistributedTargetCount(t, count, "conflict-must-not-publish", 0)
@@ -119,11 +119,15 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 		t.Fatalf("OpenShardStore: %v", err)
 	}
 	defer db.Close()
-	revision, rows, found, err = db.DistributedTargetStatus(id)
+	revision, rows, found, err = DistributedTargetStatus(db.Core(), id)
 	if err != nil || !found || revision != 2 || rows != 1 {
 		t.Fatalf("reopened status = revision %d rows %d found %v err %v", revision, rows, found, err)
 	}
-	assertDistributedTransactionStateProfile(t, db.connector.db.getDistributedTxnTable())
+	core, ok := db.StoreOps()
+	if !ok {
+		t.Fatal("missing store ops")
+	}
+	assertDistributedTransactionStateProfile(t, core.DistributedTxnTable())
 }
 
 func TestDistributedTargetStateCodecGoldenBoundaries(t *testing.T) {

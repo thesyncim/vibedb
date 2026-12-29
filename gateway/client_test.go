@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // testOwnership is the static identity the in-process shard server adopts; every
@@ -42,7 +41,7 @@ func initializeTestShardStore(
 	t *testing.T,
 	path string,
 	own shardservice.Ownership,
-) *sqldriver.Database {
+) *clusterdriver.Database {
 	t.Helper()
 	db, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution: own.Distribution, Shard: own.Shard,

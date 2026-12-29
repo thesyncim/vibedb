@@ -105,10 +105,10 @@ func TestReplicatedSchemaCatalogTargetFencesNonSchemaLineageChanges(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	raw, err := appendCatalogJSON(nil, core.catalog)
-	core.mu.RUnlock()
+	core := database.ConnectorHost().Driver()
+	core.RLock()
+	raw, err := sqldriver.AppendCatalogHostJSON(nil, core.Catalog())
+	core.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,8 +117,8 @@ func TestReplicatedSchemaCatalogTargetFencesNonSchemaLineageChanges(t *testing.T
 		t.Fatal(err)
 	}
 	target := catalogFile(decoded)
-	rs := target.getReplicatedShardStore()
-	apply := target.getReplicatedApply()
+	rs := catalogGetReplicatedShardStore(target.CatalogHost())
+	apply := catalogGetReplicatedApply(target.CatalogHost())
 	rs.Binding.Authority.SchemaGeneration++
 	rs.RelationSchemaGeneration++
 	rs.RelationManifestDigest =
@@ -126,8 +126,8 @@ func TestReplicatedSchemaCatalogTargetFencesNonSchemaLineageChanges(t *testing.T
 	apply.ValidationDigest = replicatedApplyProfileDigest(
 		*rs, apply.Placement,
 	)
-	target.setReplicatedShardStore(rs)
-	target.setReplicatedApply(apply)
+	catalogSetReplicatedShardStore(target.CatalogHost(), rs)
+	catalogSetReplicatedApply(target.CatalogHost(), apply)
 	targetRaw, err := appendCatalogJSON(nil, target)
 	if err != nil {
 		t.Fatal(err)
@@ -138,16 +138,16 @@ func TestReplicatedSchemaCatalogTargetFencesNonSchemaLineageChanges(t *testing.T
 		t.Fatalf("target witness = %+v, %v", witness, err)
 	}
 
-	rs = target.getReplicatedShardStore()
-	apply = target.getReplicatedApply()
+	rs = catalogGetReplicatedShardStore(target.CatalogHost())
+	apply = catalogGetReplicatedApply(target.CatalogHost())
 	rs.Binding.Authority.RoutingVersion++
 	rs.RelationManifestDigest =
 		replicatedRelationManifestDigest(*rs)
 	apply.ValidationDigest = replicatedApplyProfileDigest(
 		*rs, apply.Placement,
 	)
-	target.setReplicatedShardStore(rs)
-	target.setReplicatedApply(apply)
+	catalogSetReplicatedShardStore(target.CatalogHost(), rs)
+	catalogSetReplicatedApply(target.CatalogHost(), apply)
 	targetRaw, err = appendCatalogJSON(nil, target)
 	if err != nil {
 		t.Fatal(err)

@@ -171,19 +171,19 @@ func TestReplicatedPointReadSessionRejectsStaleIdentityAndPath(t *testing.T) {
 	}
 
 	core := fixture.claim.database
-	core.mu.Lock()
-	origStore := core.catalog.getReplicatedShardStore()
+	core.Lock()
+	origStore := catalogGetReplicatedShardStore(core.Catalog())
 	staleStore := origStore.Clone()
 	staleStore.RelationSchemaGeneration++
-	core.catalog.setReplicatedShardStore(&staleStore)
-	core.mu.Unlock()
+	catalogSetReplicatedShardStore(core.Catalog(), &staleStore)
+	core.Unlock()
 	_, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, fixture.raw,
 		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{},
 	)
-	core.mu.Lock()
-	core.catalog.setReplicatedShardStore(origStore)
-	core.mu.Unlock()
+	core.Lock()
+	catalogSetReplicatedShardStore(core.Catalog(), origStore)
+	core.Unlock()
 	if !errors.Is(err, ErrReplicatedApplyMismatch) {
 		t.Fatalf("stale schema identity = %v, want mismatch", err)
 	}

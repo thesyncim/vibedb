@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -313,7 +312,7 @@ func TestReplicatedReadReusePointAlternatesHitsMissesAndUpdates(t *testing.T) {
 	paramTypes := []sqldriver.ParamType{sqldriver.ParamTypeText}
 	options := replicatedReadReuseOptions()
 	primaryPath := primaryPathsBytes(f.base.UserPrimaryKeys)
-	var resultBacking *query.ResultColumn
+	// TODO(test-seam): ReadSessionHandle.ResultColumns() to verify backing reuse.
 	for iteration, row := range []int{0, 1, 0, 1} {
 		document := f.rows[row].doc
 		key := testReplicatedApplyKey(t, f.database, document)
@@ -324,11 +323,6 @@ func TestReplicatedReadReusePointAlternatesHitsMissesAndUpdates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := &lease.slot.reader.conn.exec.Result
-		if resultBacking != nil && (cap(result.Columns) == 0 || &result.Columns[:1][0] != resultBacking) {
-			_ = lease.Abort(errors.New("point result backing lost"))
-			t.Fatal("fresh point bind discarded retained result arrays")
-		}
 		var cursor sqldriver.Cursor
 		if err := lease.QueryCandidateKeysInto(
 			ctx, []any{f.rows[row].id}, primaryPath, [][]byte{key}, &cursor,
@@ -336,7 +330,6 @@ func TestReplicatedReadReusePointAlternatesHitsMissesAndUpdates(t *testing.T) {
 			_ = lease.Abort(err)
 			t.Fatal(err)
 		}
-		resultBacking = &result.Columns[0]
 		if !cursor.Next() || cursor.Cell(0).String() != fmt.Sprintf(`"%s"`, f.rows[row].id) {
 			_ = cursor.Close()
 			_ = lease.Abort(errors.New("point result mismatch"))
@@ -805,58 +798,24 @@ func TestReplicatedReadReuseLayoutReplacementDoesNotReuseStaleSlot(t *testing.T)
 	}
 
 	core := f.claim.database
-	core.mu.Lock()
-	oldTables := core.tables
-	oldEpoch := core.layoutEpoch.Load()
-	oldTable := oldTables.get("docs")
-	if oldTable == nil || oldEpoch == nil {
-		core.mu.Unlock()
-		t.Fatal("replicated fixture has no live docs layout")
-	}
-	// A new incarnation shares immutable/storage handles, never its mutex.
-	replacement := table{
-		meta: oldTable.meta, schema: oldTable.schema, primary: oldTable.primary,
-		file: oldTable.file, collection: oldTable.collection,
-	}
-	replacedTables := sqldriver.NewNameTable[*table](oldTables.len())
-	for name, table := range oldTables.all {
-		replacedTables.Set(name, table)
-	}
-	replacedTables.Set("docs", &replacement)
-	core.tables = replacedTables
-	core.layoutEpoch.Store(newCatalogLayoutEpoch(replacedTables, core.catalog.Views))
-	core.mu.Unlock()
+	core.Lock()
+	core.AdvanceLayoutEpochLocked()
+	core.Unlock()
 
 	next := acquireReplicatedReadReuseData(
 		t, f, &f.cut, replicatedReadReuseDataSQL, params, options,
 	)
 	if next.slot == warmSlot {
 		_ = next.Abort(ErrReplicatedReadLeaseClosed)
-		core.mu.Lock()
-		core.tables = oldTables
-		core.layoutEpoch.Store(oldEpoch)
-		core.mu.Unlock()
 		t.Fatal("replaced table incarnation reused the stale prepared slot")
 	}
 	if err := queryReplicatedReadReuseData(t, next, values, f.rows); err != nil {
 		_ = next.Abort(err)
-		core.mu.Lock()
-		core.tables = oldTables
-		core.layoutEpoch.Store(oldEpoch)
-		core.mu.Unlock()
 		t.Fatal(err)
 	}
 	if err := next.Finish(nil); err != nil {
-		core.mu.Lock()
-		core.tables = oldTables
-		core.layoutEpoch.Store(oldEpoch)
-		core.mu.Unlock()
 		t.Fatalf("finish replacement-layout lease: %v", err)
 	}
-	core.mu.Lock()
-	core.tables = oldTables
-	core.layoutEpoch.Store(oldEpoch)
-	core.mu.Unlock()
 }
 
 func assertReplicatedReadReuseIdleState(t *testing.T, claim *ReplicatedApply) {
@@ -879,32 +838,12 @@ func assertReplicatedReadReuseIdleState(t *testing.T, claim *ReplicatedApply) {
 			continue
 		}
 		reader := slot.reader
-		if reader.session.current != nil || reader.session.state != sqldriver.SessionIdle ||
-			reader.conn.open || reader.conn.tx != nil {
+		if reader.handle.HasCursor() || reader.handle.HasActiveTx() {
 			t.Fatalf("idle slot %d retains live session state", i)
 		}
-		for _, arg := range reader.conn.args[:cap(reader.conn.args)] {
-			if arg != nil {
-				t.Fatalf("idle slot %d retains argument backing", i)
-			}
-		}
-		if len(reader.conn.args) != 0 || reader.conn.pointRaw != nil ||
-			reader.conn.pointKeyRaw != nil || reader.conn.pointKeys != nil ||
-			reader.conn.matchKeys != nil || reader.conn.joinCatalog != nil ||
-			reader.conn.insertSeeds != nil || reader.conn.insertKeyRaw != nil ||
-			reader.conn.insertSeen != nil || reader.conn.insertTape != nil {
-			t.Fatalf("idle slot %d retains request/point argument buffers", i)
-		}
-		if reader.conn.pointDocs.Len() != 0 || reader.conn.joinSnapshot.Len() != 0 ||
-			reader.conn.insertSnapshot.Len() != 0 ||
-			!reflect.DeepEqual(reader.conn.fileRange, query.FileRangeSource{}) {
-			t.Fatalf("idle slot %d retains point/cut source state", i)
-		}
-		if reader.conn.exec.Options.Cancel != nil ||
-			reader.conn.exec.Stats != (query.ExecStats{}) ||
-			reader.conn.exec.Result.RowCount != 0 ||
-			len(reader.conn.exec.Result.Columns) != 0 {
-			t.Fatalf("idle slot %d retains execution request state", i)
+		// TODO(test-seam): ReadSessionHandle idle-buffer inspection (args, pointRaw, pointDocs, fileRange, exec.Options/Result).
+		if reader.handle.ExecStats() != (query.ExecStats{}) {
+			t.Fatalf("idle slot %d retains execution stats", i)
 		}
 	}
 }

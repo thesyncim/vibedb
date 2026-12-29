@@ -32,15 +32,15 @@ func TestReplicatedSnapshotStageInstallsExactBaseAndRetriesActivation(t *testing
 	if err != nil || activation.Apply == nil || activation.SnapshotBase == nil {
 		t.Fatalf("activation=%+v err=%v", activation, err)
 	}
-	core := target.connector.db
-	core.mu.RLock()
+	core := mustStoreOps(t, target)
+	core.RLock()
 	members := []durable.NamedTable{
-		{Name: replicatedstate.SystemTableName, Table: core.getReplicatedApplyTable()},
-		{Name: "docs", Table: core.tables.get("docs").collection},
-		{Name: replicatedstate.TransitionCaptureTableName, Table: core.getReplicatedCaptureTable()},
+		{Name: replicatedstate.SystemTableName, Table: core.ReplicatedApplyTable()},
+		{Name: "docs", Table: testTableDurable(core, "docs")},
+		{Name: replicatedstate.TransitionCaptureTableName, Table: core.ReplicatedCaptureTable()},
 	}
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	if group == nil || !group.Owns(members) {
 		t.Fatal("snapshot activation omitted fixed capture membership")
 	}
@@ -180,13 +180,13 @@ func TestReplicatedSnapshotStageInstallsCompleteRelationBundle(t *testing.T) {
 		t.Fatalf("detached activation retry=%+v err=%v", retried, err)
 	}
 	activation = retried
-	core := target.connector.db
-	core.mu.RLock()
-	baseTable := core.tables.get("docs").collection
-	globalTable := core.tables.get("email_claims").collection
+	core := mustStoreOps(t, target)
+	core.RLock()
+	baseTable := testTableDurable(core, "docs")
+	globalTable := testTableDurable(core, "email_claims")
 	members, membersErr := replicatedApplyCheckpointMembers(targetIdentity, core)
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	if membersErr != nil || group == nil || !group.Owns(members) {
 		t.Fatalf("bundle checkpoint ownership members=%v group=%v", membersErr, group)
 	}
@@ -482,7 +482,7 @@ func TestReplicatedSnapshotStageProcessReopenResumesEveryActivationBoundary(t *t
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stage, target, bootstrap, artifact, cursor := newReplicatedSnapshotStageFixture(t)
-			path := target.connector.db.path
+			path := mustStoreOps(t, target).Path()
 			base, identity, manifest := stage.base, stage.identity, stage.expected
 			fault := errors.New("snapshot activation process boundary")
 			fired := false

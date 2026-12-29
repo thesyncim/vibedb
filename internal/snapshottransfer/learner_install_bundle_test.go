@@ -17,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -27,7 +26,7 @@ func learnerBundleDatabase(
 	t *testing.T,
 	name string,
 	binding clusterdriver.ReplicatedShardStoreBinding,
-) (string, *sqldriver.Database, clusterdriver.ReplicatedShardStoreIdentity) {
+) (string, *clusterdriver.Database, clusterdriver.ReplicatedShardStoreIdentity) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name+".vdb")
 	database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{

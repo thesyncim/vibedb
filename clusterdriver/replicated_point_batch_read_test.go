@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
@@ -14,9 +15,9 @@ import (
 // belongs to the mandatory Linux external-process gate.
 func TestReplicatedPointBatchReadUsesCoherentCutAndActivationFences(t *testing.T) {
 	fixture := newReplicatedChildSourceFixture(t)
-	core := &database{}
+	core := newStubBatchReadStoreOps()
 	apply := &ReplicatedApply{database: core, machine: fixture.machine}
-	core.setReplicatedApplyClaim(apply)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, apply)
 	missing, ok := orderedkey.AppendString(nil, []byte("batch-missing"), orderedkey.Ascending)
 	if !ok {
 		t.Fatal("encode missing typed key")
@@ -65,7 +66,7 @@ func TestReplicatedPointBatchReadUsesCoherentCutAndActivationFences(t *testing.T
 		want  error
 	}{
 		{"closed", func() { apply.closed = true }, func() { apply.closed = false }, ErrReplicatedApplyClosed},
-		{"foreign-claim", func() { core.setReplicatedApplyClaim(nil) }, func() { core.setReplicatedApplyClaim(apply) }, ErrReplicatedApplyClosed},
+		{"foreign-claim", func() { core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, (*ReplicatedApply)(nil)) }, func() { core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, apply) }, ErrReplicatedApplyClosed},
 		{"closed-database", func() { core.closed = true }, func() { core.closed = false }, ErrReplicatedApplyClosed},
 		{"activation", func() { apply.activationBasePending[0] = 1 }, func() { apply.activationBasePending = [32]byte{} }, ErrReplicatedApplyBasePending},
 		{"wal-active", func() { apply.walBaseState = walBaseSelectActive }, func() { apply.walBaseState = walBaseIdle }, ErrReplicatedApplyBusy},

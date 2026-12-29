@@ -596,7 +596,7 @@ func TestExecutionLanePerGroupReadAuthorityImmediateRevocation(t *testing.T) {
 	}
 	assertSiblingStillWarm("after QuiesceSQLGeneration")
 	if err := lane.InstallSQLGeneration(
-		target.identity.Group, &sqldriver.Database{}, &clusterdriver.ReplicatedApply{},
+		target.identity.Group, &clusterdriver.Database{}, &clusterdriver.ReplicatedApply{},
 		clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{},
 	); err != nil {
 		t.Fatal(err)

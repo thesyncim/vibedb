@@ -192,13 +192,13 @@ func benchmarkReplicatedApplyKey(
 	document []byte,
 ) []byte {
 	t.Helper()
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get("docs")
+	core, _ := database.StoreOps()
+	core.RLock()
+	table, _ := core.LookupTableHost("docs")
 	key, err := documentKey(
-		document, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes(),
+		document, table.Meta().PrimaryKey, table.Primary(), table.Durable().MaxKeyBytes(),
 	)
-	core.mu.RUnlock()
+	core.RUnlock()
 	if err != nil {
 		t.Fatalf("documentKey(%s): %v", document, err)
 	}
@@ -314,7 +314,7 @@ func validateReplicatedReadExecutorRangeStats(
 	rows int,
 ) {
 	t.Helper()
-	stats := reader.conn.exec.Stats
+	stats := reader.handle.ExecStats()
 	if !stats.PrimaryRangeBounded || stats.ProjectedRows != uint64(rows) {
 		t.Fatalf("range stats = %+v, want bounded projected %d-row read", stats, rows)
 	}

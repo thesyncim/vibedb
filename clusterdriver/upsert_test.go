@@ -1,10 +1,10 @@
 package clusterdriver
 
 import (
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"context"
 	stdsql "database/sql"
 	"errors"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"slices"
 	"testing"
 
@@ -188,9 +188,10 @@ func TestInsertOnConflictDoUpdateMaintainsLocalExactIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	database.connector.db.mu.RLock()
-	collection := database.connector.db.tables.get("docs").collection
-	database.connector.db.mu.RUnlock()
+	ops, _ := database.StoreOps()
+	ops.RLock()
+	collection := ops.TableDurable("docs")
+	ops.RUnlock()
 	if collection == nil {
 		t.Fatal("indexed table was not materialized")
 	}
@@ -256,7 +257,7 @@ func TestInsertOnConflictDoUpdateDuplicateCanonicalCandidateIsAtomic(t *testing.
 		`{"id":1,"value":"first"}`,
 		`{"id":1e0,"value":"second"}`,
 	)
-	if !errors.Is(err, ErrUpsertCardinality) ||
+	if !errors.Is(err, sqldriver.ErrUpsertCardinality) ||
 		!errors.Is(err, query.ErrCardinalityViolation) {
 		t.Fatalf("duplicate canonical upsert error = %T %v, want ErrUpsertCardinality/ErrCardinalityViolation", err, err)
 	}
@@ -533,7 +534,7 @@ func TestInsertOnConflictDoUpdateTransactionReturningSavepointAndConflict(t *tes
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
-	if err := tx.Commit(); !errors.Is(err, ErrTransactionConflict) {
+	if err := tx.Commit(); !errors.Is(err, sqldriver.ErrTransactionConflict) {
 		t.Fatalf("conflicting upsert Commit = %v, want ErrTransactionConflict", err)
 	}
 	assertUpsertState(t, db, "a", "winner", "winner")

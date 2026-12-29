@@ -235,8 +235,8 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 					Limits:   ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 1024, MaxBatchDocuments: 1, MaxBatchBytes: 2048},
 				}},
 			}
-			target.setReplicatedShardStore(rs)
-			target.setReplicatedApply(&replicatedApplyMeta{Format: ReplicatedApplyFormat})
+			catalogSetReplicatedShardStore(target.CatalogHost(), rs)
+			setReplicatedApply(target, &replicatedApplyMeta{Format: ReplicatedApplyFormat})
 			dirSQL := FormatReplicatedGlobalIndexDDLSQL(tc.sql, ReplicatedGlobalIndexDDLDirective{
 				IndexID:    42,
 				Relation:   "items__" + tc.name,
@@ -247,7 +247,7 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 				t.Fatalf("PrepareDML: %v", err)
 			}
 			defer stmt.Release()
-			_, noOp, err := target.lowerReplicatedSchemaDDLForIdentity(stmt, rs)
+			_, noOp, err := lowerReplicatedSchemaDDLForIdentity(target, stmt, rs)
 			if err != nil || noOp {
 				t.Fatalf("lowerReplicatedSchemaDDL: noOp=%t err=%v", noOp, err)
 			}

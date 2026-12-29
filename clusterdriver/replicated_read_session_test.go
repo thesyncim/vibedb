@@ -66,7 +66,7 @@ func TestReplicatedReadSessionUsesBorrowedImmutableCut(t *testing.T) {
 			if err := p.QueryInto(ctx, nil, &cur); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(test.sql, "id >=") && !reader.conn.exec.Stats.PrimaryRangeBounded {
+			if strings.Contains(test.sql, "id >=") && !reader.handle.ExecStats().PrimaryRangeBounded {
 				t.Fatal("RF3 range scanned the full snapshot")
 			}
 			if !cur.Next() {

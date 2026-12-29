@@ -56,7 +56,8 @@ func schemaCaptureReclaimFixture(t *testing.T) (string, *Database, *ReplicatedAp
 	if err := verified.Close(); err != nil {
 		t.Fatal(err)
 	}
-	testPublishSchemaCatalogFence(t, claim, db.connector.db)
+	ops, _ := db.StoreOps()
+	testPublishSchemaCatalogFence(t, claim, ops)
 	if published, err := claim.PublishReplicatedSchemaCatalog(); err != nil || !published {
 		t.Fatalf("publish=%v err=%v", published, err)
 	}
@@ -64,7 +65,7 @@ func schemaCaptureReclaimFixture(t *testing.T) (string, *Database, *ReplicatedAp
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, applyID := *catalog.getReplicatedShardStore(), catalog.getReplicatedApply().identity()
+	target, applyID := *catalogGetReplicatedShardStore(catalog.CatalogHost()), catalogGetReplicatedApply(catalog.CatalogHost()).identity()
 	if err := errors.Join(claim.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func schemaCaptureReclaimFixture(t *testing.T) (string, *Database, *ReplicatedAp
 
 func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 	path, db, claim, command := schemaCaptureReclaimFixture(t)
-	collection := claim.database.getReplicatedCaptureTable()
+	collection := claim.database.ReplicatedCaptureTable()
 	initial := collection.Len()
 	if initial < 3 {
 		t.Fatalf("missing retained stream: %d rows", initial)
@@ -156,7 +157,7 @@ func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 		if err != nil || found != (remaining > 1) || found && !bytes.Equal(got, header) {
 			t.Fatalf("header removed before prefix: remaining=%d found=%v err=%v", remaining, found, err)
 		}
-		base := claim.database.catalog.getReplicatedShardStore().Clone()
+		base := catalogGetReplicatedShardStore(claim.database.Catalog()).Clone()
 		if err := errors.Join(claim.Close(), db.Close()); err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +171,7 @@ func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 			t.Fatalf("partial cleanup restart: %v", err)
 		}
 		t.Cleanup(func() { _ = claim.Close() })
-		collection = claim.database.getReplicatedCaptureTable()
+		collection = claim.database.ReplicatedCaptureTable()
 		if got, err := claim.Identity(); err != nil || !got.Equal(identity) {
 			t.Fatalf("identity changed: %v", err)
 		}
@@ -243,10 +244,10 @@ func TestReplicatedSchemaCaptureReclaimJournalInterruption(t *testing.T) {
 				}
 			}
 			schemaDDLShadowFaultHook = nil
-			if claim.database.getReplicatedCaptureTable().Len() != 0 {
+			if claim.database.ReplicatedCaptureTable().Len() != 0 {
 				t.Fatal("header not deleted before journal interruption")
 			}
-			base := claim.database.catalog.getReplicatedShardStore().Clone()
+			base := catalogGetReplicatedShardStore(claim.database.Catalog()).Clone()
 			identity, err := claim.Identity()
 			if err != nil {
 				t.Fatal(err)

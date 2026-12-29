@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func openGlobalIndexTestSession(t *testing.T) (*Database, *sqldriver.Session) {
@@ -35,7 +37,7 @@ func openGlobalIndexTestSession(t *testing.T) (*Database, *sqldriver.Session) {
 		_ = session.Close()
 		_ = database.Close()
 	})
-	return database, session
+	return WrapDatabase(database), session
 }
 
 func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
@@ -45,8 +47,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 	uniqueValue := []byte(`["tenant-7",7]`)
 
 	visited := false
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 3, key, 2, true, 8, 1024,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 3, key, 2, true, 8, 1024,
 		func([]byte) error { visited = true; return nil },
 	); err != nil || visited {
 		t.Fatalf("unmaterialized lookup = visited %v, err %v; want exact empty", visited, err)
@@ -55,8 +57,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key, uniqueValue, 2, true, false,
+	if _, err := ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key, uniqueValue, 2, true, false,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -69,8 +71,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 		got = append(got, append([]byte(nil), locator...))
 		return nil
 	}
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 3, key, 2, true, 8, 1024, collect,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 3, key, 2, true, 8, 1024, collect,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +84,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key2, uniqueValue2, 2, true, false,
+	if _, err := ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key2, uniqueValue2, 2, true, false,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +93,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = got[:0]
-	if err := session.LookupGlobalIndexKeys(
-		ctx, "messages_by_email", 17, 3, [][]byte{key, key2},
+	if err := LookupGlobalIndexKeys(
+		session, ctx, "messages_by_email", 17, 3, [][]byte{key, key2},
 		2, true, 8, 1024, collect,
 	); err != nil {
 		t.Fatal(err)
@@ -102,21 +104,21 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 		t.Fatalf("batched unique lookup = %q, want %q/%q", got, uniqueValue, uniqueValue2)
 	}
 	got = got[:0]
-	if err := session.LookupGlobalIndexKeys(
-		ctx, "messages_by_email", 17, 3, [][]byte{key, key2},
+	if err := LookupGlobalIndexKeys(
+		session, ctx, "messages_by_email", 17, 3, [][]byte{key, key2},
 		2, true, 1, 1024, collect,
 	); !errors.Is(err, ErrGlobalIndexLookupTooLarge) {
 		t.Fatalf("batched row bound = %v, want lookup-too-large", err)
 	}
 	got = got[:0]
 	missing := append(append([]byte(nil), key...), 99)
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 3, missing, 2, true, 8, 1024, collect,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 3, missing, 2, true, 8, 1024, collect,
 	); err != nil || len(got) != 0 {
 		t.Fatalf("missing unique lookup = %q,%v", got, err)
 	}
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 4, key, 2, true, 8, 1024, collect,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 4, key, 2, true, 8, 1024, collect,
 	); !errors.Is(err, ErrGlobalIndexFence) {
 		t.Fatalf("stale lookup = %v, want incarnation fence", err)
 	}
@@ -128,8 +130,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 	}
 	for i := range values {
 		entry := append(append([]byte(nil), prefix...), byte(i+1))
-		if _, err := session.ApplyGlobalIndexMutation(
-			ctx, "messages_by_email", 17, 3, entry, values[i], 2, false, false,
+		if _, err := ApplyGlobalIndexMutation(
+			session, ctx, "messages_by_email", 17, 3, entry, values[i], 2, false, false,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -138,8 +140,8 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = got[:0]
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 3, prefix, 2, false, 8, 1024, collect,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 3, prefix, 2, false, 8, 1024, collect,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -152,13 +154,13 @@ func TestGlobalIndexLookupPointPrefixFenceAndBounds(t *testing.T) {
 		}
 	}
 	got = got[:0]
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 3, prefix, 2, false, 2, 1024, collect,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 3, prefix, 2, false, 2, 1024, collect,
 	); !errors.Is(err, ErrGlobalIndexLookupTooLarge) {
 		t.Fatalf("row bound = %v, want lookup-too-large", err)
 	}
-	if err := session.LookupGlobalIndex(
-		ctx, "messages_by_email", 17, 3, prefix, 2, false, 8, 1, collect,
+	if err := LookupGlobalIndex(
+		session, ctx, "messages_by_email", 17, 3, prefix, 2, false, 8, 1, collect,
 	); !errors.Is(err, ErrGlobalIndexLookupTooLarge) {
 		t.Fatalf("byte bound = %v, want lookup-too-large", err)
 	}
@@ -169,8 +171,7 @@ func globalIndexEntry(t *testing.T, session *sqldriver.Session, key []byte) ([]b
 	if err := session.Begin(context.Background(), sqldriver.TxOptions{ReadOnly: true, Isolation: sqldriver.IsolationSnapshot}); err != nil {
 		t.Fatal(err)
 	}
-	state := session.conn.tx.tables.get("messages_by_email")
-	raw, found, err := state.appendRaw(nil, string(key))
+	raw, found, err := session.TxTableAppendRaw("messages_by_email", nil, string(key))
 	if rollbackErr := session.Rollback(context.Background()); err == nil {
 		err = rollbackErr
 	}
@@ -189,8 +190,8 @@ func TestGlobalIndexMutationFenceUniquenessAndDelete(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key, value, 2, true, false,
+	changed, err := ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key, value, 2, true, false,
 	)
 	if err != nil || !changed {
 		t.Fatalf("initial put = %v,%v", changed, err)
@@ -199,7 +200,7 @@ func TestGlobalIndexMutationFenceUniquenessAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, found := globalIndexEntry(t, session, key); !found ||
-		!globalIndexLocatorsEqual(got, value, 2) {
+		!replread.GlobalIndexLocatorsEqual(got, value, 2) {
 		t.Fatalf("entry = %s,%v", got, found)
 	}
 
@@ -208,8 +209,8 @@ func TestGlobalIndexMutationFenceUniquenessAndDelete(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	changed, err = session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key,
+	changed, err = ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key,
 		[]byte(`["tenant-7",7]`), 2, true, false,
 	)
 	if err != nil || changed {
@@ -222,8 +223,8 @@ func TestGlobalIndexMutationFenceUniquenessAndDelete(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key,
+	_, err = ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key,
 		[]byte(`["other",7]`), 2, true, false,
 	)
 	if !errors.Is(err, ErrGlobalIndexUniqueConflict) ||
@@ -237,8 +238,8 @@ func TestGlobalIndexMutationFenceUniquenessAndDelete(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 4, key, value, 2, true, false,
+	_, err = ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 4, key, value, 2, true, false,
 	)
 	if !errors.Is(err, ErrGlobalIndexFence) {
 		t.Fatalf("incarnation conflict = %v", err)
@@ -250,8 +251,8 @@ func TestGlobalIndexMutationFenceUniquenessAndDelete(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	changed, err = session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key,
+	changed, err = ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key,
 		[]byte(`["tenant-7",7]`), 2, false, true,
 	)
 	if err != nil || !changed {

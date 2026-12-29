@@ -32,7 +32,7 @@ func TestVerifiedSchemaTargetPreparesThousandRowsWithoutRescanning(t *testing.T)
 		t.Fatal(err)
 	}
 	defer verified.Close()
-	before := verified.opened[0].collection.Stats().SnapshotFullScanCalls
+	before := sqldriver.AsTableHost(verified.opened[0]).Durable().Stats().SnapshotFullScanCalls
 	if before == 0 || verified.proof.Relations.TotalRows != 1000 {
 		t.Fatalf("missing preflight audit: scans=%d rows=%d", before, verified.proof.Relations.TotalRows)
 	}
@@ -40,13 +40,13 @@ func TestVerifiedSchemaTargetPreparesThousandRowsWithoutRescanning(t *testing.T)
 	if err != nil || proof.SourceApplied != applied-1 || proof.Membership.Sequence == 0 || proof.Relations.TotalRows != 1000 {
 		t.Fatalf("prepare=%+v err=%v", proof, err)
 	}
-	if after := verified.opened[0].collection.Stats().SnapshotFullScanCalls; after != before {
+	if after := sqldriver.AsTableHost(verified.opened[0]).Durable().Stats().SnapshotFullScanCalls; after != before {
 		t.Fatalf("prepare rescanned target: before=%d after=%d", before, after)
 	}
 	if repeated, err := verified.Prepare(t.Context(), op); err != nil || repeated != proof {
 		t.Fatalf("idempotent prepare changed proof: %v", err)
 	}
-	if after := verified.opened[0].collection.Stats().SnapshotFullScanCalls; after != before {
+	if after := sqldriver.AsTableHost(verified.opened[0]).Durable().Stats().SnapshotFullScanCalls; after != before {
 		t.Fatal("prepare retry rescanned target")
 	}
 	if err := verified.Close(); err != nil {
@@ -188,7 +188,7 @@ func TestVerifiedSchemaTargetRefusesSourceAdvanceAndChangedTarget(t *testing.T) 
 			defer verified.Close()
 			if mutateTarget {
 				key := testReplicatedApplyKey(t, db, []byte(`{"id":"one"}`))
-				if _, err := verified.opened[0].collection.Put(key, []byte(`{"id":"one","city":"Madrid"}`)); err != nil {
+				if _, err := sqldriver.AsTableHost(verified.opened[0]).Durable().Put(key, []byte(`{"id":"one","city":"Madrid"}`)); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -198,7 +198,7 @@ func TestVerifiedSchemaTargetRefusesSourceAdvanceAndChangedTarget(t *testing.T) 
 			if _, err := verified.Prepare(t.Context(), op); err == nil {
 				t.Fatal("stale image/cut authorized preparation")
 			}
-			if _, found, err := readReplicatedSchemaStageMarker(claim.database.dataDir); err != nil || found {
+			if _, found, err := readReplicatedSchemaStageMarker(claim.database.DataDir()); err != nil || found {
 				t.Fatalf("failed preflight selected membership: %v", err)
 			}
 			if err := verified.Close(); err != nil {
@@ -341,7 +341,8 @@ func TestVerifiedSchemaTargetPublishesCapturedShadowAndReopens(t *testing.T) {
 	if err := verified.Close(); err != nil {
 		t.Fatal(err)
 	}
-	testPublishSchemaCatalogFence(t, claim, db.connector.db)
+	ops, _ := db.StoreOps()
+	testPublishSchemaCatalogFence(t, claim, ops)
 	if published, err := claim.PublishReplicatedSchemaCatalog(); err != nil || !published {
 		t.Fatalf("publish=%v err=%v", published, err)
 	}
@@ -349,7 +350,7 @@ func TestVerifiedSchemaTargetPublishesCapturedShadowAndReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, applyID := *catalog.getReplicatedShardStore(), catalog.getReplicatedApply().identity()
+	target, applyID := *catalogGetReplicatedShardStore(catalog.CatalogHost()), catalogGetReplicatedApply(catalog.CatalogHost()).identity()
 	if err := errors.Join(claim.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -359,13 +360,13 @@ func TestVerifiedSchemaTargetPublishesCapturedShadowAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	before := reopened.connector.db.tables.get(target.UserTable).collection.Stats().SnapshotFullScanCalls
+	before := reopened.ConnectorHost().Driver().TableDurable(target.UserTable).Stats().SnapshotFullScanCalls
 	active, _, err := verified.OpenActivatedApply(reopened, target, testReplicatedApplyBootstrap(), testReplicatedApplyOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer active.Close()
-	if after := reopened.connector.db.tables.get(target.UserTable).collection.Stats().SnapshotFullScanCalls; after != before {
+	if after := reopened.ConnectorHost().Driver().TableDurable(target.UserTable).Stats().SnapshotFullScanCalls; after != before {
 		t.Fatalf("activation rescanned audited target: before=%d after=%d", before, after)
 	}
 	var cut replicatedstate.DataReadCut

@@ -114,7 +114,7 @@ func TestReplicatedConflictConditionMatchesLocalAndSkipsLazyAssignments(t *testi
 			defer local.Release()
 			var exec query.Exec
 			defer exec.Release()
-			want, matched, err := materializeConflictUpdate(local, &exec, current, candidate, tc.args, 4096)
+			want, matched, err := sqldriver.MaterializeConflictUpdateWithMeta(local, &exec, current, candidate, tc.args, 4096, nil, sqldriver.ExprEnv{})
 			if err != nil || matched != tc.matched {
 				t.Fatalf("local matched=%v err=%v", matched, err)
 			}
@@ -270,7 +270,7 @@ func TestReplicatedConflictExpressionsShareLocalSemantics(t *testing.T) {
 			defer local.Release()
 			var exec query.Exec
 			defer exec.Release()
-			want, _, err := materializeConflictUpdate(local, &exec, current, candidate, tc.args, v.maxDocumentBytes)
+			want, _, err := sqldriver.MaterializeConflictUpdateWithMeta(local, &exec, current, candidate, tc.args, v.maxDocumentBytes, nil, sqldriver.ExprEnv{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -511,8 +511,7 @@ func TestReplicatedConflictProgramOwnershipAndEnvelopeBound(t *testing.T) {
 
 func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
 	v, key, current := employeeValidator(t)
-	// Attach DEFAULT metadata onto the validator's tableMeta (city DEFAULT 'Lisbon', score DEFAULT 42; team has no DEFAULT).
-	v.meta = &tableMeta{
+	m := &tableMeta{
 		PrimaryKey: "/id",
 		Schema: &schemaMeta{
 			Fields: []schemaFieldMeta{
@@ -525,6 +524,7 @@ func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
 			},
 		},
 	}
+	v.metaOps = sqldriver.AsTableMetaOps(m)
 	parsed, err := sqlast.ParseStatement(`INSERT INTO employees VALUES (?) ON CONFLICT DO UPDATE SET city = DEFAULT, score = DEFAULT, team = DEFAULT`)
 	if err != nil {
 		t.Fatalf("ParseStatement: %v", err)
@@ -533,7 +533,7 @@ func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
 		t.Fatal("ReplicatedConflictProgram rejected ON CONFLICT DO UPDATE SET col = DEFAULT")
 	}
 	candidate := []byte(`{"active":false,"city":"Porto","id":"employee-0001","name":"Candidate","score":1,"team":"Ops"}`)
-	action, err := BindConflictDefaults(parsed.Insert.OnConflictUpdate, &sqldriver.ClusterTableConstraints{meta: v.meta}, 4096, sqldriver.ExprEnv{})
+	action, err := BindConflictDefaults(parsed.Insert.OnConflictUpdate, sqldriver.NewClusterTableConstraintsFromMeta(m), 4096, sqldriver.ExprEnv{})
 	if err != nil {
 		t.Fatalf("BindConflictDefaults: %v", err)
 	}

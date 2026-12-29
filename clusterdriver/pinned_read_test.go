@@ -72,7 +72,7 @@ func TestBeginPinnedReadScopesSnapshotLeases(t *testing.T) {
 	if err := session.BeginPinnedRead(ctx, read); err != nil {
 		t.Fatalf("BeginPinnedRead: %v", err)
 	}
-	if got := session.conn.tx.tables.len(); got != 1 {
+	if got := session.TxTableCount(); got != 1 {
 		t.Fatalf("pinned transaction tables = %d, want 1 scoped lease", got)
 	}
 	var cursor sqldriver.Cursor

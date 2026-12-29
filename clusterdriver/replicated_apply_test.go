@@ -69,20 +69,20 @@ func corruptReplicatedApplyTableForTest(
 	mutate func(*durable.WriteBatch) error,
 ) {
 	t.Helper()
-	core := database.connector.db
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	table := core.tables.get(identity.UserTable)
-	if core.checkpointGroup == nil || core.getReplicatedApplyTable() == nil ||
-		table == nil || table.collection == nil {
+	core := t2aStoreOps(database)
+	core.Lock()
+	defer core.Unlock()
+	table := t2aTableHost(core, identity.UserTable)
+	if core.CheckpointGroup() == nil || core.ReplicatedApplyTable() == nil ||
+		table == nil || table.Durable() == nil {
 		t.Fatal("replicated apply checkpoint group is unavailable")
 	}
 	members, err := replicatedApplyCheckpointMembers(identity, core)
-	if err != nil || !core.checkpointGroup.Owns(members) {
+	if err != nil || !core.CheckpointGroup().Owns(members) {
 		t.Fatalf("replicated apply checkpoint group has unexpected membership: %v", err)
 	}
-	if err := core.checkpointGroup.Update(
-		core.checkpointGroup.AppliedIndex(), members, limits,
+	if err := core.CheckpointGroup().Update(
+		core.CheckpointGroup().AppliedIndex(), members, limits,
 		func(batch *durable.DatabaseBatch) error {
 			collection, err := batch.Table(name)
 			if err != nil {
@@ -192,11 +192,11 @@ func testReplicatedApplyMeta(index uint64) raftmodel.ApplyMeta {
 
 func testReplicatedApplyKey(t testing.TB, database *Database, document []byte) []byte {
 	t.Helper()
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get("docs")
-	key, err := documentKey(document, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes())
-	core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	table := t2aTableHost(core, "docs")
+	key, err := documentKey(document, table.Meta().PrimaryKey, table.Primary(), table.Durable().MaxKeyBytes())
+	core.RUnlock()
 	if err != nil {
 		t.Fatalf("documentKey(%s): %v", document, err)
 	}
@@ -221,13 +221,13 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 		t.Fatalf("bootstrap cuts = applied %d checkpoint %d",
 			claim.Applied(), claim.CheckpointAppliedIndex())
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	group := core.checkpointGroup
-	system := core.getReplicatedApplyTable()
-	user := core.tables.get(base.UserTable).collection
-	capture := core.getReplicatedCaptureTable()
-	core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	group := core.CheckpointGroup()
+	system := core.ReplicatedApplyTable()
+	user := t2aTableHost(core, base.UserTable).Durable()
+	capture := core.ReplicatedCaptureTable()
+	core.RUnlock()
 	if group == nil {
 		t.Fatal("replicated apply did not attach a checkpoint group")
 	}
@@ -329,10 +329,10 @@ func TestReplicatedApplyAuthenticatesAndMaintainsNativeExactIndexes(t *testing.T
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(3), command); err != nil {
 		t.Fatal(err)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	if group == nil {
 		t.Fatal("native exact index apply has no checkpoint group")
 	}
@@ -342,9 +342,9 @@ func TestReplicatedApplyAuthenticatesAndMaintainsNativeExactIndexes(t *testing.T
 
 	probe := func(raw []byte) [][]byte {
 		t.Helper()
-		core.mu.RLock()
-		collection := core.tables.get(base.UserTable).collection
-		core.mu.RUnlock()
+		core.RLock()
+		collection := t2aTableHost(core, base.UserTable).Durable()
+		core.RUnlock()
 		snapshot, err := collection.Snapshot()
 		if err != nil {
 			t.Fatal(err)
@@ -515,14 +515,14 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	if capture.Head() != 3 {
 		t.Fatalf("bundle capture mutation head=%d", capture.Head())
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	baseTable := core.tables.get("docs").collection
-	globalTable := core.tables.get("email_claims").collection
-	systemTable := core.getReplicatedApplyTable()
-	captureTable := core.getReplicatedCaptureTable()
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	baseTable := t2aTableHost(core, "docs").Durable()
+	globalTable := t2aTableHost(core, "email_claims").Durable()
+	systemTable := core.ReplicatedApplyTable()
+	captureTable := core.ReplicatedCaptureTable()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	if group == nil || !group.Owns([]durable.NamedTable{
 		{Name: replicatedstate.SystemTableName, Table: systemTable},
 		{Name: "docs", Table: baseTable},
@@ -703,12 +703,12 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	if err != nil || !reopenedIdentity.Equal(applyIdentity) || reopenedClaim.Applied() != 4 {
 		t.Fatalf("bundle reopen = %+v,%v", reopenedIdentity, err)
 	}
-	reopenedCore := reopened.connector.db
-	reopenedCore.mu.RLock()
-	reopenedBase := reopenedCore.tables.get("docs").collection
-	reopenedGlobal := reopenedCore.tables.get("email_claims").collection
-	reopenedGroup := reopenedCore.checkpointGroup
-	reopenedCore.mu.RUnlock()
+	reopenedCore := t2aStoreOps(reopened)
+	reopenedCore.RLock()
+	reopenedBase := t2aTableHost(reopenedCore, "docs").Durable()
+	reopenedGlobal := t2aTableHost(reopenedCore, "email_claims").Durable()
+	reopenedGroup := reopenedCore.CheckpointGroup()
+	reopenedCore.RUnlock()
 	if value, found, readErr := reopenedBase.AppendRaw(nil, baseKey); readErr != nil ||
 		!found || !bytes.Equal(value, document) {
 		t.Fatalf("reopened base value = %q,%v,%v", value, found, readErr)
@@ -756,14 +756,14 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 		locators = append(locators, bytes.Clone(value))
 		return nil
 	}
-	if err := reader.LookupGlobalIndex(
-		context.Background(), "email_claims", 41, 7, globalKey, 1, true,
+	if err := LookupGlobalIndex(
+		reader, context.Background(), "email_claims", 41, 7, globalKey, 1, true,
 		8, 1024, collect,
 	); err != nil || len(locators) != 1 || !bytes.Equal(locators[0], locator) {
 		t.Fatalf("replicated global lookup = %q,%v", locators, err)
 	}
-	if err := reader.LookupGlobalIndex(
-		context.Background(), "email_claims", 41, 8, globalKey, 1, true,
+	if err := LookupGlobalIndex(
+		reader, context.Background(), "email_claims", 41, 8, globalKey, 1, true,
 		8, 1024, collect,
 	); !errors.Is(err, ErrGlobalIndexFence) {
 		t.Fatalf("replicated global stale-incarnation lookup = %v", err)

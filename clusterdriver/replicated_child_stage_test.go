@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -168,10 +169,10 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatal(err)
 	}
 
-	core := db.connector.db
-	core.mu.RLock()
-	finalTable := core.tables.get("docs").collection
-	core.mu.RUnlock()
+	core := t2aStoreOps(db)
+	core.RLock()
+	finalTable := t2aTableHost(core, "docs").Durable()
+	core.RUnlock()
 	stage, err := db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, nil,
 		applyOptions, rangesplit.ChildStageOptions{},
@@ -215,17 +216,17 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		result.SnapshotBase != nil || result.ArtifactManifest.Digest != ([32]byte{}) {
 		t.Fatalf("invalid artifact options activation = %+v, %v", result, err)
 	}
-	core.mu.RLock()
-	if core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil {
-		core.mu.RUnlock()
+	core.RLock()
+	if core.Catalog().HasReplicatedApply() || core.ReplicatedApplyTable() != nil {
+		core.RUnlock()
 		t.Fatal("artifact preflight failure published hidden apply storage")
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 
 	var publication func(*database) (bool, error)
 	if unknownPublication {
 		publication = func(database *database) (bool, error) {
-			published, persistErr := database.persistCatalogLocked()
+			published, persistErr := sqldriver.DatabaseCoreStoreOps(database).PersistCatalogLocked()
 			if persistErr != nil {
 				return published, persistErr
 			}
@@ -242,7 +243,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("unknown descriptor publication = %+v, %v", unknown, err)
 	}
 	if unknown.Apply != nil {
-		if unknown.Apply.table.collection != finalTable {
+		if unknown.Apply.table.Durable() != finalTable {
 			t.Fatal("fresh activation copied the sealed user table")
 		}
 		if err := unknown.Apply.Close(); err != nil {
@@ -289,7 +290,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	); apply != nil || !errors.Is(err, ErrReplicatedChildStageBusy) {
 		t.Fatalf("ordinary apply before sealed-stage reclaim = %v, %v", apply, err)
 	}
-	core = db.connector.db
+	core = t2aStoreOps(db)
 	stage, err = db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, persisted,
 		applyOptions, rangesplit.ChildStageOptions{},
@@ -308,10 +309,10 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		settledSeed.SnapshotBase == nil || err != nil {
 		t.Fatalf("settled initial seed certificate = %+v, %v", settledSeed, err)
 	}
-	core.mu.RLock()
+	core.RLock()
 	seedMembers, seedMembersErr := replicatedApplyCheckpointMembers(base, core)
-	seedGroup := core.checkpointGroup
-	core.mu.RUnlock()
+	seedGroup := core.CheckpointGroup()
+	core.RUnlock()
 	if seedMembersErr != nil || seedGroup == nil || !seedGroup.Owns(seedMembers) {
 		t.Fatalf("child seed checkpoint membership mismatch: %v", seedMembersErr)
 	}
@@ -335,10 +336,10 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("initial-certificate child resume = %+v, %v", resumedIdentity, err)
 	}
 	db = resumed
-	core = db.connector.db
-	core.mu.RLock()
-	finalTable = core.tables.get("docs").collection
-	core.mu.RUnlock()
+	core = t2aStoreOps(db)
+	core.RLock()
+	finalTable = t2aTableHost(core, "docs").Durable()
+	core.RUnlock()
 	stage, err = db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, persisted,
 		applyOptions, rangesplit.ChildStageOptions{},
@@ -362,7 +363,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	expectedDigest, err := replicatedstate.InitialJSONRelationManifest(
 		base.Binding.Authority.SchemaGeneration, base.UserTable,
 		replicatedStateTableLimits(base.UserLimits), activated.ApplyIdentity.ValidationDigest,
-		stage.table.replicatedApplyLocalIndexes(),
+		replicatedApplyLocalIndexes(stage.table),
 	)
 	actualDigest, actualErr := activated.Apply.machine.RelationManifestDigest()
 	if err != nil || actualErr != nil || actualDigest != expectedDigest {
@@ -396,13 +397,14 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	if _, err := activated.Apply.InstallSnapshot(fixture.targetBootstrap); !errors.Is(err, ErrReplicatedApplyBasePending) {
 		t.Fatalf("wrong InstallSnapshot before base install = %v", err)
 	}
-	core.mu.RLock()
-	if core.tables.get("docs").collection != finalTable ||
-		core.getReplicatedChildStageClaim() != nil || core.getReplicatedApplyClaim() != activated.Apply {
-		core.mu.RUnlock()
+	core.RLock()
+	if t2aTableHost(core, "docs").Durable() != finalTable ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil ||
+		core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim) != activated.Apply {
+		core.RUnlock()
 		t.Fatal("activation copied user storage or failed claim handoff")
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if opened, err := db.NewSession(context.Background()); opened != nil ||
 		!errors.Is(err, ErrReplicatedChildStageBusy) {
 		t.Fatalf("SQL session before runtime ownership = %v, %v", opened, err)
@@ -450,10 +452,10 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("retried snapshot base = %+v, %v", retriedBase, err)
 	}
 	activated = retried
-	core = db.connector.db
-	core.mu.RLock()
-	finalTable = core.tables.get("docs").collection
-	core.mu.RUnlock()
+	core = t2aStoreOps(db)
+	core.RLock()
+	finalTable = t2aTableHost(core, "docs").Durable()
+	core.RUnlock()
 	if _, err := activated.Apply.InstallSnapshot(activated.SnapshotBase); err != nil {
 		t.Fatal(err)
 	}

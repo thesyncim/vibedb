@@ -48,6 +48,7 @@ type TableHost interface {
 	MutationLimits() (durable.Options, error)
 	RecordWriteIfNoActive() bool
 	RecordBinary(keys txnclock.BinaryKeys)
+	ConflictsObserve() uint64
 }
 
 // AsTableHost wraps t in a TableHost adapter. Returns nil when t is nil.
@@ -100,6 +101,9 @@ func (h tableHost) RecordWriteIfNoActive() bool {
 }
 func (h tableHost) RecordBinary(keys txnclock.BinaryKeys) {
 	h.t.conflicts.recordBinary(keys)
+}
+func (h tableHost) ConflictsObserve() uint64 {
+	return h.t.conflicts.observe()
 }
 
 // StmtHost exposes the narrow prepared statement execution and read-reuse
@@ -441,6 +445,62 @@ func (h *ReadSessionHandle) ExecStats() query.ExecStats {
 		return query.ExecStats{}
 	}
 	return h.conn.exec.Stats
+}
+
+func (h *ReadSessionHandle) ExecResult() *query.Result {
+	if h == nil {
+		return nil
+	}
+	return &h.conn.exec.Result
+}
+
+func (s *Session) ConnHost() ConnHost {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	return s.conn.connHost()
+}
+
+func (s *Session) TxHasTable(name string) bool {
+	return s != nil && s.conn != nil && s.conn.tx != nil && s.conn.tx.tables.get(name) != nil
+}
+
+func (s *Session) TxTableCount() int {
+	if s == nil || s.conn == nil || s.conn.tx == nil {
+		return 0
+	}
+	return s.conn.tx.tables.len()
+}
+
+func (s *Session) TxTableReadCut(name string) any {
+	if s == nil || s.conn == nil || s.conn.tx == nil {
+		return nil
+	}
+	st := s.conn.tx.tables.get(name)
+	if st == nil {
+		return nil
+	}
+	return st.readCut
+}
+
+func (s *Session) SetTxTableReadCut(name string, cut driverReadCut) {
+	if s == nil || s.conn == nil || s.conn.tx == nil {
+		return
+	}
+	if st := s.conn.tx.tables.get(name); st != nil {
+		st.readCut = cut
+	}
+}
+
+func (s *Session) TxTableAppendRaw(name string, dst []byte, key string) ([]byte, bool, error) {
+	if s == nil || s.conn == nil || s.conn.tx == nil {
+		return dst, false, ErrNoTransaction
+	}
+	st := s.conn.tx.tables.get(name)
+	if st == nil {
+		return dst, false, ErrTableNotFound
+	}
+	return st.appendRaw(dst, key)
 }
 
 func (h *ReadSessionHandle) Close() error {

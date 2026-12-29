@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -16,21 +17,21 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 		PrimaryKey: "/id",
 		Storage:    strings.Repeat("a", storageIdentityBytes*2),
 	}
-	candidate := &table{meta: meta}
-	database := &database{dataDir: directory}
-	path := database.tablePathForMeta(meta)
+	candidate := sqldriver.AsTableHost(sqldriver.NewStagingTable(meta, nil, nil, nil))
+	database := sqldriver.DatabaseCoreStoreOps(sqldriver.NewStagingDatabaseWithPath("", directory, nil, nil))
+	path := database.TablePathForMeta(meta)
 	journal := durable.RecoveryJournalPath(path)
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection, err := durable.Create(file, candidate.durableOptions())
+	collection, err := durable.Create(file, candidate.DurableOptions())
 	if err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
-	candidate.file = file
-	candidate.collection = collection
+	candidate.SetFile(file)
+	candidate.SetCollection(collection)
 	t.Cleanup(func() {
 		if !collection.CloseCompleted() {
 			_ = collection.Close()
@@ -41,7 +42,7 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 	})
 
 	blocker := filepath.Join(journal, "blocker")
-	database.closeTable = func(got *durable.Table) error {
+	database.SetCloseTableHook(func(got *durable.Table) error {
 		if got != collection {
 			return errors.New("closed the wrong unpublished table")
 		}
@@ -55,27 +56,28 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 			return err
 		}
 		return os.WriteFile(blocker, []byte("keep namespace busy"), 0o600)
-	}
+	})
 
-	err = database.discardTableStorageLocked("docs", candidate)
+	err = database.DiscardTableStorageLockedHost("docs", candidate)
 	if err == nil || !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("discard with blocked journal removal = %v", err)
 	}
 	if !collection.CloseCompleted() {
 		t.Fatal("discard did not complete table close")
 	}
-	if candidate.collection != nil || candidate.file != nil {
+	if candidate.Durable() != nil || candidate.File() != nil {
 		t.Fatalf(
 			"discard retained completed resources on candidate: collection=%p file=%p",
-			candidate.collection, candidate.file,
+			candidate.Durable(), candidate.File(),
 		)
 	}
-	if len(database.retired) != 1 {
-		t.Fatalf("namespace retry entries = %d, want 1", len(database.retired))
+	retiredList := database.RetiredTables()
+	if len(retiredList) != 1 {
+		t.Fatalf("namespace retry entries = %d, want 1", len(retiredList))
 	}
-	retired := database.retired[0]
-	if retired.collection != nil || retired.file != nil || retired.removed ||
-		retired.path != path || retired.journal != journal {
+	retired := retiredList[0]
+	if retired.Collection() != nil || retired.File() != nil || retired.Removed() ||
+		retired.Path() != path || retired.Journal() != journal {
 		t.Fatalf("namespace retry ownership = %+v", retired)
 	}
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
@@ -85,15 +87,15 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 		t.Fatalf("blocked journal namespace = %v", statErr)
 	}
 
-	database.closeTable = nil
+	database.SetCloseTableHook(nil)
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.settleDroppedTablesLocked(); err != nil {
+	if err := database.SettleDroppedTablesLocked(); err != nil {
 		t.Fatalf("settle namespace-only retirement: %v", err)
 	}
-	if len(database.retired) != 0 {
-		t.Fatalf("settled namespace retry entries = %+v", database.retired)
+	if retiredList = database.RetiredTables(); len(retiredList) != 0 {
+		t.Fatalf("settled namespace retry entries = %+v", retiredList)
 	}
 	if _, statErr := os.Stat(journal); !os.IsNotExist(statErr) {
 		t.Fatalf("settled journal path = %v, want absent", statErr)
@@ -102,19 +104,19 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 
 func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 	_, db, base := bindReplicatedApplyTestRoot(t, "apply-remove-retry")
-	core := db.connector.db
+	core, _ := db.StoreOps()
 	injected := errors.New("injected definite apply catalog failure")
 	var failedPath, failedJournal, blocker string
 	var injectedCleanupErr error
 
 	claim, identity, err := db.openReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
-		func(current *database) (bool, error) {
-			failedPath = current.getReplicatedApplyFile().Name()
+		func(current sqldriver.DriverStoreOps) (bool, error) {
+			failedPath = current.ReplicatedApplyFile().Name()
 			failedJournal = durable.RecoveryJournalPath(failedPath)
 			blocker = filepath.Join(failedJournal, "blocker")
-			failedTable := current.getReplicatedApplyTable()
-			current.closeTable = func(got *durable.Table) error {
+			failedTable := current.ReplicatedApplyTable()
+			current.SetCloseTableHook(func(got *durable.Table) error {
 				if got != failedTable {
 					return errors.New("closed the wrong replicated apply table")
 				}
@@ -134,13 +136,13 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 				)
 				injectedCleanupErr = writeErr
 				return writeErr
-			}
+			})
 			return false, injected
 		},
 	)
-	core.mu.Lock()
-	core.closeTable = nil
-	core.mu.Unlock()
+	core.Lock()
+	core.SetCloseTableHook(nil)
+	core.Unlock()
 	if injectedCleanupErr != nil {
 		t.Fatalf("install replicated cleanup blocker: %v", injectedCleanupErr)
 	}
@@ -150,21 +152,21 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 		t.Fatalf("failed activation = %p,%+v,%v", claim, identity, err)
 	}
 
-	core.mu.RLock()
-	applyMeta := core.catalog.getReplicatedApply()
-	applyTable := core.getReplicatedApplyTable()
-	applyFile := core.getReplicatedApplyFile()
-	retired := append([]retiredTable(nil), core.retired...)
-	core.mu.RUnlock()
+	core.RLock()
+	applyMeta := core.Catalog().GetReplicatedApply()
+	applyTable := core.ReplicatedApplyTable()
+	applyFile := core.ReplicatedApplyFile()
+	retired := core.RetiredTables()
+	core.RUnlock()
 	if applyMeta != nil || applyTable != nil || applyFile != nil {
 		t.Fatalf(
 			"failed activation retained published ownership: meta=%+v collection=%p file=%p",
 			applyMeta, applyTable, applyFile,
 		)
 	}
-	if len(retired) != 1 || retired[0].path != failedPath ||
-		retired[0].collection != nil || retired[0].file != nil || retired[0].removed ||
-		retired[0].journal != failedJournal {
+	if len(retired) != 1 || retired[0].Path() != failedPath ||
+		retired[0].Collection() != nil || retired[0].File() != nil || retired[0].Removed() ||
+		retired[0].Journal() != failedJournal {
 		t.Fatalf("replicated namespace retry ownership = %+v", retired)
 	}
 	if _, statErr := os.Stat(failedPath); !os.IsNotExist(statErr) {

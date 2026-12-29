@@ -74,15 +74,13 @@ func TestReplicatedSQLMutationValidatorEnforcesCheckConstraints(t *testing.T) {
 		UserPrimaryKeys: []string{"/id"},
 		UserLimits:      ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 64 << 10},
 	}
-	tbl := &table{
-		primary: primary,
-		schema:  schema,
-		meta: &tableMeta{
-			PrimaryKey: "/id",
-			Schema:     sqldriver.SchemaMetaFrom(schema),
-			Checks:     []string{"balance >= 0", "balance <= 1000"},
-		},
+	meta := &tableMeta{
+		PrimaryKey: "/id",
+		Schema:     sqldriver.SchemaMetaFrom(schema),
+		Checks:     []string{"balance >= 0", "balance <= 1000"},
 	}
+	tbl := sqldriver.AsTableHost(sqldriver.NewStagingTable(meta, schema, nil, nil))
+	// TODO(test-seam): NewStagingTable does not accept compiled primary pointer; validator compiles from identity.UserPrimaryKeys
 	profile := testReplicatedApplyOptions().Placement
 	validator := newReplicatedSQLMutationValidator(identity, tbl, profile)
 

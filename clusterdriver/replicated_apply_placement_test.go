@@ -299,8 +299,8 @@ func TestReplicatedApplyCapacityQualificationProfile(t *testing.T) {
 	var storageKey [33]byte
 	storageKey[0] = 1
 	copy(storageKey[1:], digest[:])
-	core := database.connector.db
-	document, found, err := core.getReplicatedApplyTable().AppendRaw(nil, storageKey[:])
+	core := t2aStoreOps(database)
+	document, found, err := core.ReplicatedApplyTable().AppendRaw(nil, storageKey[:])
 	if err != nil || !found {
 		t.Fatalf("retained completion = %q, %t, %v", document, found, err)
 	}
@@ -368,7 +368,7 @@ func TestReplicatedApplyMaximumRetryWindowCreatesAndReopens(t *testing.T) {
 	if identity.SystemLimits != limits {
 		t.Fatalf("created maximum retry-window limits = %+v, want %+v", identity.SystemLimits, limits)
 	}
-	collection := database.connector.db.getReplicatedApplyTable()
+	collection := t2aStoreOps(database).ReplicatedApplyTable()
 	if collection.MaxBatchDocuments() != limits.MaxBatchDocuments ||
 		collection.MaxBatchBytes() != limits.MaxBatchBytes {
 		t.Fatalf(
@@ -428,19 +428,19 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	if got, err := claim.Identity(); err != nil || !got.Equal(identity) {
 		t.Fatalf("claim.Identity = %+v,%v; want %+v", got, err, identity)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	applyMeta := core.catalog.getReplicatedApply()
-	hiddenPath := core.replicatedApplyPath(applyMeta)
-	if applyMeta == nil || core.getReplicatedApplyTable() == nil ||
+	core := t2aStoreOps(database)
+	core.RLock()
+	applyMeta := catalogGetReplicatedApply(core.Catalog())
+	hiddenPath := replicatedApplyPath(core, applyMeta)
+	if applyMeta == nil || core.ReplicatedApplyTable() == nil ||
 		applyMeta.Sidecars != canonicalReplicatedApplySidecarsForLimits(identity.SystemLimits) ||
-		core.getReplicatedApplyTable().SealedRecoveryJournalBytes() !=
+		core.ReplicatedApplyTable().SealedRecoveryJournalBytes() !=
 			identity.Sidecars.SystemRecoveryJournalBytes ||
-		core.catalog.Tables.len() != 1 || core.tables.get("docs") == nil {
-		core.mu.RUnlock()
+		core.Catalog().TableCount() != 1 || t2aTableHost(core, "docs") == nil {
+		core.RUnlock()
 		t.Fatal("activation did not retain one visible table plus hidden participant")
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if _, err := os.Stat(hiddenPath); err != nil {
 		t.Fatalf("hidden storage: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	valid := testReplicatedApplyCommand(base, epoch, 2, replication.Mutation{
 		Kind: replication.MutationPut, Key: validKey, Value: validDocument,
 	})
-	beforeClock := core.tables.get("docs").conflicts.observe()
+	beforeClock := t2aTableHost(core, "docs").ConflictsObserve()
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(3), valid); err != nil {
 		t.Fatalf("apply valid PUT: %v", err)
 	}
@@ -467,10 +467,10 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	if _, format := completionResult(t, claim, valid); format != replicatedstate.ResultFormatMutation {
 		t.Fatalf("valid result format = %d, want current format", format)
 	}
-	if after := core.tables.get("docs").conflicts.observe(); after <= beforeClock {
+	if after := t2aTableHost(core, "docs").ConflictsObserve(); after <= beforeClock {
 		t.Fatalf("conflict clock did not advance: before=%d after=%d", beforeClock, after)
 	}
-	got, found, err := core.tables.get("docs").collection.AppendRaw(nil, validKey)
+	got, found, err := t2aTableHost(core, "docs").Durable().AppendRaw(nil, validKey)
 	if err != nil || !found || !bytes.Equal(got, validDocument) {
 		t.Fatalf("stored row = %q,%v,%v", got, found, err)
 	}
@@ -479,18 +479,18 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	invalid := testReplicatedApplyCommand(base, epoch, 3, replication.Mutation{
 		Kind: replication.MutationPut, Key: wrongKey, Value: []byte(`{"id":"b"}`),
 	})
-	beforeRefusalClock := core.tables.get("docs").conflicts.observe()
+	beforeRefusalClock := t2aTableHost(core, "docs").ConflictsObserve()
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(4), invalid); err != nil {
 		t.Fatalf("apply invalid PUT refusal: %v", err)
 	}
-	if after := core.tables.get("docs").conflicts.observe(); after != beforeRefusalClock {
+	if after := t2aTableHost(core, "docs").ConflictsObserve(); after != beforeRefusalClock {
 		t.Fatalf("definite pre-user refusal advanced conflict clock: before=%d after=%d",
 			beforeRefusalClock, after)
 	}
 	if got := completionResultCode(t, claim, invalid); got != replicatedstate.ResultInvalidDocument {
 		t.Fatalf("invalid result = %d, want invalid-document", got)
 	}
-	if _, found, err := core.tables.get("docs").collection.AppendRaw(nil, wrongKey); err != nil || found {
+	if _, found, err := t2aTableHost(core, "docs").Durable().AppendRaw(nil, wrongKey); err != nil || found {
 		t.Fatalf("invalid PUT durable row found=%v err=%v", found, err)
 	}
 
@@ -726,7 +726,7 @@ func TestReplicatedApplyPlacementRangeAndAdmissionParity(t *testing.T) {
 		t.Fatalf("present in-range DELETE = %d", code)
 	}
 	validator := newReplicatedSQLMutationValidator(
-		base, database.connector.db.tables.get("docs"), options.Placement,
+		base, t2aTableHost(t2aStoreOps(database), "docs"), options.Placement,
 	)
 	if got := validator.ValidateDelete(upper.key, upper.document, true); got != replicatedstate.MutationValidationWrongShard {
 		t.Fatalf("pure present wrong-shard DELETE validation = %d", got)
@@ -753,12 +753,12 @@ func TestReplicatedApplyPlacementRangeAndAdmissionParity(t *testing.T) {
 func TestReplicatedSQLPlacementValidatorEscapedStringAndClosedScalarSet(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "placement-validator")
 	defer database.Close()
-	table := database.connector.db.tables.get("docs")
+	table := t2aTableHost(t2aStoreOps(database), "docs")
 	profile := testReplicatedApplyOptions().Placement
 	validator := newReplicatedSQLMutationValidator(base, table, profile)
 
 	escaped := []byte(`{"id":"quote\\\" slash\\\\ line\\n"}`)
-	escapedKey, err := documentKey(escaped, "/id", table.primary, base.UserLimits.MaxKeyBytes)
+	escapedKey, err := documentKey(escaped, "/id", table.Primary(), base.UserLimits.MaxKeyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -780,7 +780,7 @@ func TestReplicatedSQLPlacementValidatorEscapedStringAndClosedScalarSet(t *testi
 	}
 
 	boolean := []byte(`{"id":true}`)
-	booleanKey, err := documentKey(boolean, "/id", table.primary, base.UserLimits.MaxKeyBytes)
+	booleanKey, err := documentKey(boolean, "/id", table.Primary(), base.UserLimits.MaxKeyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +792,7 @@ func TestReplicatedSQLPlacementValidatorEscapedStringAndClosedScalarSet(t *testi
 func TestReplicatedSQLPlacementValidatorCanonicalNumberParity(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "placement-number")
 	defer database.Close()
-	table := database.connector.db.tables.get("docs")
+	table := t2aTableHost(t2aStoreOps(database), "docs")
 	number, err := distribution.NewNumber("1")
 	if err != nil {
 		t.Fatal(err)
@@ -810,7 +810,7 @@ func TestReplicatedSQLPlacementValidatorCanonicalNumberParity(t *testing.T) {
 	documents := [][]byte{[]byte(`{"id":1}`), []byte(`{"id":1.0}`), []byte(`{"id":1e0}`)}
 	var canonicalKey []byte
 	for _, document := range documents {
-		key, err := documentKey(document, "/id", table.primary, base.UserLimits.MaxKeyBytes)
+		key, err := documentKey(document, "/id", table.Primary(), base.UserLimits.MaxKeyBytes)
 		if err != nil {
 			t.Fatalf("documentKey(%s): %v", document, err)
 		}
@@ -850,7 +850,7 @@ func TestReplicatedSQLPlacementValidatorScratchIsConcurrentAndAllocationFree(t *
 		UserLimits:      ReplicatedShardStoreLimits{MaxKeyBytes: 256},
 	}
 	validator := newReplicatedSQLMutationValidator(
-		identity, &table{primary: primary}, testReplicatedApplyOptions().Placement,
+		identity, t2aValidatorTable(nil, nil, primary), testReplicatedApplyOptions().Placement,
 	)
 	escaped := []byte(`{"id":"quote\\\" slash\\\\ line\\n"}`)
 	escapedKeyText, err := documentKey(escaped, "/id", primary, identity.UserLimits.MaxKeyBytes)

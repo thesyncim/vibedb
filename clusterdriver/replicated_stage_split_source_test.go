@@ -131,7 +131,7 @@ func TestReplicatedSnapshotStageInstalledReplicaAppliesSplitCaptureActivation(t 
 
 func TestReplicatedSnapshotStageResumedActivationAppliesSplitCaptureActivation(t *testing.T) {
 	stage, target, bootstrap, _, _ := newReplicatedSnapshotStageSourceFixture(t, false)
-	path := target.connector.db.path
+	path := mustStoreOps(t, target).Path()
 	base, identity, manifest := stage.base, stage.identity, stage.expected
 	fault := errors.New("snapshot activation after snapshot install")
 	previous := repldriver.SnapshotStageFaultHook
@@ -275,7 +275,7 @@ func requireStageMintedSplitSource(t *testing.T, s stageSplitSource) {
 			t.Fatal(err)
 		}
 	}
-	path := s.database.connector.db.path
+	path := mustStoreOps(t, s.database).Path()
 	if err := s.database.Close(); err != nil {
 		t.Fatal(err)
 	}

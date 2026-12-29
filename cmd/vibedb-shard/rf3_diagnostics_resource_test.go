@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -151,7 +150,7 @@ func TestRF3DiagnosticResourceFailuresAreUnavailable(t *testing.T) {
 	for _, group := range groups {
 		expected[group] = struct{}{}
 	}
-	closed := &rf3DiagnosticResourceApply{err: sqldriver.ErrReplicatedApplyClosed}
+	closed := &rf3DiagnosticResourceApply{err: clusterdriver.ErrReplicatedApplyClosed}
 	malformed := &rf3DiagnosticResourceApply{resources: clusterdriver.ReplicatedApplyResourceStats{}}
 	tooMany := &rf3DiagnosticResourceApply{resources: clusterdriver.ReplicatedApplyResourceStats{
 		RelationCount: uint16(len((clusterdriver.ReplicatedApplyResourceStats{}).Relations)) + 1,
@@ -219,13 +218,13 @@ func TestRF3DiagnosticResourceOverflowFailsClosed(t *testing.T) {
 }
 
 func TestRF3DiagnosticResourceErrorIdentity(t *testing.T) {
-	apply := &rf3DiagnosticResourceApply{err: sqldriver.ErrReplicatedApplyClosed}
+	apply := &rf3DiagnosticResourceApply{err: clusterdriver.ErrReplicatedApplyClosed}
 	group := rf3DiagnosticTestGroup(1)
 	totals := aggregateRF3DiagnosticResources(
 		map[raftmember.GroupKey]struct{}{group: {}},
 		map[raftmember.GroupKey]rf3DiagnosticApply{group: apply}, false,
 	)
-	if totals.available || totals.covered != 0 || totals.failures != 1 || !errors.Is(apply.err, sqldriver.ErrReplicatedApplyClosed) {
+	if totals.available || totals.covered != 0 || totals.failures != 1 || !errors.Is(apply.err, clusterdriver.ErrReplicatedApplyClosed) {
 		t.Fatalf("closed apply totals available=%t covered=%d failures=%d err=%v", totals.available, totals.covered, totals.failures, apply.err)
 	}
 }

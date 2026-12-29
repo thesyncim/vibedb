@@ -154,10 +154,10 @@ func TestWALBaseBundleManifestBindsReplicatedStateDigestDomain(t *testing.T) {
 
 func walBaseDataFiles(t testing.TB, database *Database) []string {
 	t.Helper()
-	core := database.connector.db
-	core.mu.RLock()
-	root := core.dataDir
-	core.mu.RUnlock()
+	core, _ := database.StoreOps()
+	core.RLock()
+	root := core.DataDir()
+	core.RUnlock()
 	var paths []string
 	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -178,19 +178,19 @@ func walBaseDataFiles(t testing.TB, database *Database) []string {
 
 func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) {
 	_, database, claim, _ := newWALBaseTestClaim(t, "capture")
-	core := database.connector.db
-	core.mu.RLock()
-	group := core.checkpointGroup
+	core, _ := database.StoreOps()
+	core.RLock()
+	group := core.CheckpointGroup()
 	members := []durable.NamedTable{
-		{Name: replicatedstate.SystemTableName, Table: core.getReplicatedApplyTable()},
-		{Name: "docs", Table: core.tables.get("docs").collection},
+		{Name: replicatedstate.SystemTableName, Table: core.ReplicatedApplyTable()},
+		{Name: "docs", Table: core.TableDurable("docs")},
 	}
-	if core.getReplicatedCaptureTable() != nil {
+	if core.ReplicatedCaptureTable() != nil {
 		members = append(members, durable.NamedTable{
-			Name: replicatedstate.TransitionCaptureTableName, Table: core.getReplicatedCaptureTable(),
+			Name: replicatedstate.TransitionCaptureTableName, Table: core.ReplicatedCaptureTable(),
 		})
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if group == nil || !group.Owns(members) {
 		t.Fatal("WAL-base capture checkpoint membership mismatch")
 	}
@@ -450,7 +450,7 @@ func TestPendingWALGenerationCloseRetiresDatabaseBeforeClaimRelease(t *testing.T
 	if err := claim.Close(); err != nil {
 		t.Fatalf("close pending claim: %v", err)
 	}
-	if !database.connector.closed {
+	if core, _ := database.StoreOps(); !core.Closed() {
 		t.Fatal("pending claim release did not retire its connector")
 	}
 	if replacement, _, err := database.OpenReplicatedApply(
@@ -514,10 +514,10 @@ func TestGenerationSettlementRejectsWrongBindingBeforeCheckpointMutation(t *test
 
 func TestReplicatedApplyCaptureWALBaseRejectsWorkspaceBeforeSeal(t *testing.T) {
 	_, database, claim, base := newWALBaseTestClaim(t, "workspace")
-	core := database.connector.db
-	core.mu.RLock()
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	core, _ := database.StoreOps()
+	core.RLock()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	before := group.Stats()
 	required := requiredWALBaseWorkspaceBytes(t, claim, base)
 	if required != replicatedstate.DefaultSnapshotArtifactChunkBytes {
@@ -541,9 +541,9 @@ func TestReplicatedApplyCaptureWALBaseMaxLegalRowHasNoPayloadGrowth(t *testing.T
 	_, database, claim, base := newWALBaseTestClaim(t, "max-row")
 	var key []byte
 	var id []byte
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get(base.UserTable)
+	core, _ := database.StoreOps()
+	core.RLock()
+	table, _ := core.LookupTableHost(base.UserTable)
 	for idBytes := 1; idBytes <= base.UserLimits.MaxKeyBytes; idBytes++ {
 		candidateID := bytes.Repeat([]byte{'k'}, idBytes)
 		candidateDocument := make([]byte, 0, idBytes+9)
@@ -552,8 +552,8 @@ func TestReplicatedApplyCaptureWALBaseMaxLegalRowHasNoPayloadGrowth(t *testing.T
 		candidateDocument = append(candidateDocument, `"}`...)
 		candidateKey, err := documentKey(
 			candidateDocument,
-			table.meta.PrimaryKey,
-			table.primary,
+			table.Meta().PrimaryKey,
+			table.Primary(),
 			base.UserLimits.MaxKeyBytes,
 		)
 		if err == nil && len(candidateKey) == base.UserLimits.MaxKeyBytes {
@@ -562,7 +562,7 @@ func TestReplicatedApplyCaptureWALBaseMaxLegalRowHasNoPayloadGrowth(t *testing.T
 			break
 		}
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if len(key) != base.UserLimits.MaxKeyBytes {
 		t.Fatalf("could not construct exact maximum key: got %d", len(key))
 	}
@@ -688,10 +688,10 @@ func TestReplicatedApplyWALBaseWitnessSurvivesPeriodicSlotRewrite(t *testing.T) 
 		t.Fatalf("uncertified suffix invalidated preparation: %v", err)
 	}
 
-	core := database.connector.db
-	core.mu.Lock()
-	err = core.checkpointGroup.Checkpoint()
-	core.mu.Unlock()
+	core, _ := database.StoreOps()
+	core.Lock()
+	err = core.CheckpointGroup().Checkpoint()
+	core.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -745,10 +745,10 @@ func TestReplicatedApplyCaptureWALBaseProgressesAcrossCheckpointChurn(t *testing
 	case <-time.After(15 * time.Second):
 		t.Fatal("capture did not release the publication lock before scanning")
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	core, _ := database.StoreOps()
+	core.RLock()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	checkpointStart := group.Stats()
 
 	applied := make(chan error, 1)
@@ -766,9 +766,9 @@ func TestReplicatedApplyCaptureWALBaseProgressesAcrossCheckpointChurn(t *testing
 				applied <- errors.New("concurrent apply returned the wrong publication")
 				return
 			}
-			core.mu.Lock()
-			err = core.checkpointGroup.Checkpoint()
-			core.mu.Unlock()
+			core.Lock()
+			err = core.CheckpointGroup().Checkpoint()
+			core.Unlock()
 			if err != nil {
 				applied <- err
 				return
@@ -801,7 +801,7 @@ func TestReplicatedApplyCaptureWALBaseProgressesAcrossCheckpointChurn(t *testing
 	if err := claim.Close(); !errors.Is(err, ErrReplicatedApplyBusy) {
 		t.Fatalf("Close during capture = %v", err)
 	}
-	if err := claim.ClaimRuntimeOwnership(database); !errors.Is(err, ErrReplicatedApplyBusy) {
+	if err := claim.ClaimRuntimeOwnership(database.Core()); !errors.Is(err, ErrReplicatedApplyBusy) {
 		t.Fatalf("ClaimRuntimeOwnership during capture = %v", err)
 	}
 	releaseCapture()
@@ -819,7 +819,7 @@ func TestReplicatedApplyCaptureWALBaseProgressesAcrossCheckpointChurn(t *testing
 	if scans.Load() != 1 || claim.walBaseState == walBaseCaptureActive {
 		t.Fatalf("capture cleanup = scans %d state %v", scans.Load(), claim.walBaseState)
 	}
-	if err := claim.ClaimRuntimeOwnership(database); err != nil {
+	if err := claim.ClaimRuntimeOwnership(database.Core()); err != nil {
 		t.Fatalf("retry ClaimRuntimeOwnership after capture: %v", err)
 	}
 	if err := claim.Close(); err != nil {

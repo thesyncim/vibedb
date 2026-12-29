@@ -1,7 +1,6 @@
-package clusterdriver
+package driver
 
 import (
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"context"
 	"errors"
 	"fmt"
@@ -316,17 +315,6 @@ func TestQueryColumnsMatchesCursor(t *testing.T) {
 		}
 	}
 	finish()
-}
-
-// TestQueryColumnsKeepsOwnedRows reads a replica that still stores rows of a
-// range it gave away: only owned rows may leave it.
-func TestQueryColumnsKeepsOwnedRows(t *testing.T) {
-	for _, sql := range []string{"SELECT id, target_id FROM docs", "SELECT id FROM docs WHERE id >= 0 AND id < 256"} {
-		p, owned := partialCursorInput(t, sql)
-		if rows, streamed := readBothWays(t, p); streamed || len(rows) != owned {
-			t.Fatalf("%s: streamed %v, %d rows, owns %d", sql, streamed, len(rows), owned)
-		}
-	}
 }
 
 // TestQueryColumnsErrors leaves the session usable after a read that failed

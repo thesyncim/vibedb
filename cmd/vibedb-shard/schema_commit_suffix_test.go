@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -62,7 +61,7 @@ func (o *scriptedSchemaOwner) applyCopies(apply *clusterdriver.ReplicatedApply) 
 }
 
 func (o *scriptedSchemaOwner) InstallSchemaGeneration(ctx context.Context, group raftmember.GroupKey,
-	db *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	db *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	o.applyCopies(apply)

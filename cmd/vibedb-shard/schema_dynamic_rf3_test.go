@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -34,7 +33,7 @@ func (path dynamicSchemaArtifact) OpenArtifact(schemainstall.Request) (*os.File,
 type dynamicSchemaOwner struct {
 	rf3SchemaOwner
 	log       *raftstore.GroupView
-	db        *sqldriver.Database
+	db        *clusterdriver.Database
 	apply     *clusterdriver.ReplicatedApply
 	identity  raftmember.RuntimeIdentity
 	committed bool
@@ -110,7 +109,7 @@ func (o *dynamicSchemaOwner) QuiesceCommittedSchemaGeneration(context.Context, r
 }
 
 func (o *dynamicSchemaOwner) InstallSchemaGeneration(_ context.Context, _ raftmember.GroupKey,
-	db *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	db *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 	_ clusterdriver.ReplicatedShardStoreIdentity, _ clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	profile, err := apply.CapacityQualificationProfile()

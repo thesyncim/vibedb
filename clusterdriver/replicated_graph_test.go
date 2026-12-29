@@ -60,7 +60,9 @@ func graphProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cut.Close() })
-	schema := db.connector.db.tables.get("docs").schema
+	core, _ := db.StoreOps()
+	th, _ := core.LookupTableHost("docs")
+	schema := th.Schema()
 	src, _ := schema.FieldOrdinal("/source_id")
 	dst, _ := schema.FieldOrdinal("/target_id")
 	return a, cut, graphprobe.Probe{Relation: 1, SchemaHash: schema.Hash, Source: uint16(src + 1), Target: uint16(dst + 1), IDs: make([]byte, 4)}

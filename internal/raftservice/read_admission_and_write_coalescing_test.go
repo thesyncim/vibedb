@@ -21,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -509,7 +508,7 @@ func TestLockFreeReadAdmissionConcurrentShutdownAndFenceRaces(t *testing.T) {
 					if errors.Is(err, ErrOwnerClosed) || errors.Is(err, multiraft.ErrHostClosed) ||
 						errors.Is(err, context.Canceled) ||
 						(stopWriters.Load() && (errors.Is(err, ErrServingFence) ||
-							errors.Is(err, sqldriver.ErrReplicatedApplyClosed))) {
+							errors.Is(err, clusterdriver.ErrReplicatedApplyClosed))) {
 						return
 					}
 					t.Errorf("unexpected cut.PointReadInto error: %v", err)

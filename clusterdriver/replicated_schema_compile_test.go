@@ -1,7 +1,6 @@
 package clusterdriver
 
 import (
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"

@@ -41,7 +41,7 @@ func schemaDDLJournalFixture(t *testing.T) (string, *Database, ReplicatedShardSt
 
 func openSchemaDDLJournalTestRoot(t *testing.T, claim *ReplicatedApply) *os.Root {
 	t.Helper()
-	root, err := os.OpenRoot(claim.database.dataDir)
+	root, err := os.OpenRoot(claim.database.DataDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestReplicatedSchemaDDLJournalRecoversReservedImages(t *testing.T) {
 				t.Fatal(err)
 			}
 			if partial {
-				name := filepath.Join(replicatedSchemaTargetsDirectory, catalog.getReplicatedShardStore().UserStorage+".vjc")
+				name := filepath.Join(replicatedSchemaTargetsDirectory, catalogGetReplicatedShardStore(catalog.CatalogHost()).UserStorage+".vjc")
 				file, err := root.OpenFile(name, os.O_WRONLY|os.O_TRUNC, 0600)
 				if err != nil {
 					t.Fatal(err)
@@ -217,7 +217,7 @@ func TestReplicatedSchemaDDLJournalRecoversReservedImages(t *testing.T) {
 				t.Fatalf("recovered images are not valid: %v", err)
 			}
 			entries, err := fs.ReadDir(root.FS(), replicatedSchemaTargetsDirectory)
-			if err != nil || len(entries) != 2*len(catalog.getReplicatedShardStore().Relations) {
+			if err != nil || len(entries) != 2*len(catalogGetReplicatedShardStore(catalog.CatalogHost()).Relations) {
 				t.Fatalf("orphaned target images: %d err=%v", len(entries), err)
 			}
 		})
@@ -231,7 +231,7 @@ func TestReplicatedSchemaDDLJournalRefusesSymlink(t *testing.T) {
 	if err := os.WriteFile(outside, []byte(sentinel), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(claim.database.dataDir, schemaDDLJournalName)); err != nil {
+	if err := os.Symlink(outside, filepath.Join(claim.database.DataDir(), schemaDDLJournalName)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := claim.BuildJournaledReplicatedSchemaDDLTarget(t.Context(), [32]byte{1}, 3, "TRUNCATE docs"); !errors.Is(err, ErrReplicatedSchemaDDLConflict) {

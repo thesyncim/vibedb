@@ -18,31 +18,32 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
-			base := *catalog.getReplicatedShardStore()
-			catalog.setReplicatedChildApply(nil)
+			base := *catalogGetReplicatedShardStore(catalog.CatalogHost())
+			catalogSetReplicatedChildApply(catalog.CatalogHost(), nil)
 			root := t.TempDir()
 			parent := filepath.Join(root, "catalog-parent")
 			injected := errors.New("injected directory fence")
 			blocked, fences := true, 0
-			core := &database{path: filepath.Join(parent, "catalog.vdb"), dataDir: root, catalog: catalog,
-				syncDir: func(string) error {
+			core := sqldriver.NewStagingDatabaseWithPath(
+				filepath.Join(parent, "catalog.vdb"), root, &catalog,
+				func(string) error {
 					fences++
 					if blocked && afterRename {
 						return injected
 					}
 					return nil
 				},
-			}
+			)
 			if afterRename {
 				if err := os.Mkdir(parent, 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
-			db := &Database{connector: &dbConnector{db: core}}
+			db := wrapOpenedDatabase(sqldriver.DatabaseCoreStoreOps(core))
 			if err := db.ReserveReplicatedChildApply(base, reserved); err == nil {
 				t.Fatal("faulted reservation acknowledged")
 			}
-			if !core.catalog.hasReplicatedChildApply() {
+			if !sqldriver.DatabaseCoreStoreOps(core).Catalog().HasReplicatedChildApply() {
 				t.Fatal("lost pending reservation")
 			}
 			for range 2 {
@@ -62,14 +63,14 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 			if err := db.ReserveReplicatedChildApply(base, reserved); err != nil {
 				t.Fatal(err)
 			}
-			if core.catalogWritePending || core.catalogFencePending {
+			if sqldriver.DatabaseCoreStoreOps(core).CatalogWritePending() || sqldriver.DatabaseCoreStoreOps(core).CatalogFencePending() {
 				t.Fatal("acknowledged pending publication")
 			}
 			got, found, err := db.ReplicatedChildApplyReservation(base)
 			if err != nil || !found || !got.Equal(reserved) {
 				t.Fatalf("settled reservation: %+v %t %v", got, found, err)
 			}
-			raw, exists, err := sqldriver.ReadCatalogFile(core.path)
+			raw, exists, err := sqldriver.ReadCatalogFile(sqldriver.DatabaseCoreStoreOps(core).Path())
 			if err != nil || !exists {
 				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
@@ -78,7 +79,7 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 				t.Fatal(err)
 			}
 			reopenedCat := catalogFile(reopened)
-			if childApply := reopenedCat.getReplicatedChildApply(); childApply == nil || !childApply.identity().Equal(reserved) {
+			if childApply := catalogGetReplicatedChildApply(reopenedCat.CatalogHost()); childApply == nil || !childApply.identity().Equal(reserved) {
 				t.Fatal("acknowledged reservation missing from persisted catalog")
 			}
 			before := fences

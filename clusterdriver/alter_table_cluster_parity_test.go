@@ -520,14 +520,17 @@ func TestReplicatedSchemaDDLShadowAlterColumnTypeEndToEnd(t *testing.T) {
 
 func testReplicatedApplyKeyForTable(t *testing.T, database *Database, tableName string, document []byte) []byte {
 	t.Helper()
-	core := database.connector.db
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	table := core.tables.get(tableName)
-	if table == nil {
+	core, ok := database.StoreOps()
+	if !ok {
+		t.Fatalf("database store ops unavailable")
+	}
+	core.RLock()
+	defer core.RUnlock()
+	table, ok := core.LookupTableHost(tableName)
+	if !ok || table == nil {
 		t.Fatalf("table %q not found in database", tableName)
 	}
-	key, err := documentKey(document, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes())
+	key, err := documentKey(document, table.Meta().PrimaryKey, table.Primary(), table.Durable().MaxKeyBytes())
 	if err != nil {
 		t.Fatalf("documentKey(%s, %s): %v", tableName, document, err)
 	}

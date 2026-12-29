@@ -1,9 +1,9 @@
 package clusterdriver
 
 import (
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"bytes"
 	"fmt"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"strings"
 	"testing"
 
@@ -12,13 +12,14 @@ import (
 
 func testCanonicalCatalogImage(t testing.TB) []byte {
 	t.Helper()
+	// TODO(test-seam): viewMeta is unexported in sql/driver (export ViewMeta alias in sql/driver/cluster_seam_schema.go)
 	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{
 		"zeta":  {PrimaryKey: "/id", Storage: "zeta-0000000000000001"},
 		"alpha": {PrimaryKey: "/key", Indexes: []indexMeta{{Name: "by_kind", Paths: []string{"/kind"}}}},
-	}), Views: testNameTable(map[string]*viewMeta{
+	}), Views: testNameTable(map[string]*sqldriver.ViewMeta{
 		"active": {Query: "SELECT id FROM zeta", Outputs: []string{"id"}, TableDependencies: []string{"zeta"}},
 	})}
-	catalog.setShardStore(&ShardStoreIdentity{
+	catalog.SetShardStore(&sqldriver.ShardStoreIdentity{
 		Distribution: "catalog-distribution", Shard: "catalog-shard",
 		AllocationGeneration: 1, LogID: [16]byte{1},
 	})
@@ -40,11 +41,11 @@ func TestCatalogVibeJSONCanonicalOwnershipAndTrailingRejection(t *testing.T) {
 	for i := range raw {
 		raw[i] = ' '
 	}
-	if got := catalogFile(decoded).Tables.get("alpha").PrimaryKey; got != "/key" {
+	if got := catalogFile(decoded).Tables.Get("alpha").PrimaryKey; got != "/key" {
 		t.Fatalf("decoded catalog aliases caller bytes: %q", got)
 	}
 	cat := catalogFile(decoded)
-	if got := cat.getShardStore().Distribution; got != "catalog-distribution" {
+	if got := cat.GetShardStore().Distribution; got != "catalog-distribution" {
 		t.Fatalf("nested identity aliases caller bytes: %q", got)
 	}
 	reencoded, err := vibejson.Marshal(&decoded)
@@ -60,7 +61,7 @@ func TestCatalogVibeJSONCanonicalOwnershipAndTrailingRejection(t *testing.T) {
 }
 
 func TestCatalogVibeJSONRejectsDeepValueAtGrammarDepth(t *testing.T) {
-	const extra = maxCatalogJSONDepth + 2
+	const extra = sqldriver.MaxCatalogJSONDepth + 2
 	raw := []byte(`{"version":0,"tables":{"docs":` +
 		strings.Repeat("[", extra) + "0" + strings.Repeat("]", extra) + `}}`)
 	var decoded catalogFileVibe
@@ -120,10 +121,10 @@ func TestCatalogVibeJSONRejectsNullVersionDirectly(t *testing.T) {
 }
 
 func representativeLargeCatalog() catalogFile {
-	catalog := catalogFile{Version: catalogVersion, Tables: newNameTable[*tableMeta](128)}
+	catalog := catalogFile{Version: catalogVersion, Tables: sqldriver.NewNameTable[*tableMeta](128)}
 	for i := 0; i < 128; i++ {
 		name := fmt.Sprintf("table_%03d", i)
-		catalog.Tables.set(name, &tableMeta{PrimaryKey: "/id", Indexes: []indexMeta{{Name: "by_payload", Paths: []string{"/payload", "/kind"}}}, Storage: name + "-0000000000000001", Materialized: true})
+		catalog.Tables.Set(name, &tableMeta{PrimaryKey: "/id", Indexes: []indexMeta{{Name: "by_payload", Paths: []string{"/payload", "/kind"}}}, Storage: name + "-0000000000000001", Materialized: true})
 	}
 	return catalog
 }
@@ -139,7 +140,7 @@ func TestCatalogVibeEncoderUsesCallerCapacityAndRejectsMalformedNestedMetadata(t
 		t.Fatalf("catalog encoder did not retain caller capacity: bytes=%d cap=%d bound=%d err=%v", len(raw), cap(raw), bound, encodeErr)
 	}
 	malformed := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{})}
-	malformed.setReplicatedShardStore(&ReplicatedShardStoreIdentity{Format: ReplicatedShardStoreFormat, RelationCount: 2})
+	catalogSetReplicatedShardStore(malformed.CatalogHost(), &ReplicatedShardStoreIdentity{Format: ReplicatedShardStoreFormat, RelationCount: 2})
 	deferred := func() (raw []byte, err error, recovered any) {
 		defer func() { recovered = recover() }()
 		raw, err = malformed.MarshalJSON()
@@ -223,7 +224,7 @@ func TestCatalogVibeJSONKeepsIndexMethod(t *testing.T) {
 	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{
 		"stations": {PrimaryKey: "/id", Indexes: []indexMeta{
 			{Name: "by_code", Paths: []string{"/code"}, Unique: true},
-			{Name: "by_guide", Paths: []string{"/guide"}, Method: indexMethodTin},
+			{Name: "by_guide", Paths: []string{"/guide"}, Method: sqldriver.IndexMethodTin},
 		}},
 	})}
 	encoded := catalogFileVibe(catalog)
@@ -235,8 +236,8 @@ func TestCatalogVibeJSONKeepsIndexMethod(t *testing.T) {
 	if err := decodeCatalogJSON(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	indexes := catalogFile(decoded).Tables.get("stations").Indexes
-	if len(indexes) != 2 || indexes[0].Method != "" || indexes[1].Method != indexMethodTin {
+	indexes := catalogFile(decoded).Tables.Get("stations").Indexes
+	if len(indexes) != 2 || indexes[0].Method != "" || indexes[1].Method != sqldriver.IndexMethodTin {
 		t.Fatalf("decoded indexes = %+v", indexes)
 	}
 	reencoded, err := vibejson.Marshal(&decoded)

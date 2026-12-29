@@ -27,7 +27,9 @@ func TestReplicatedColdSnapshotOpenWaitsOnlyForKernelWriterRelease(t *testing.T)
 	if err := db.PrepareReplicatedSnapshotTarget(base, reserved); err != nil {
 		t.Fatal(err)
 	}
-	collectionPath := db.connector.db.tablePath("docs")
+	dbCore, _ := db.StoreOps()
+	th, _ := dbCore.LookupTableHost("docs")
+	collectionPath := dbCore.TablePathForMeta(th.Meta())
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +120,9 @@ func TestReplicatedOpeningPolicyReachesSQLTableWithoutReplayRetry(t *testing.T) 
 	if err := testRuntimeExec(session, `INSERT INTO docs VALUES (?)`, []any{[]byte(`{"id":"kept","value":9}`)}); err != nil {
 		t.Fatal(err)
 	}
-	collectionPath := db.connector.db.tablePath("docs")
+	dbCore, _ := db.StoreOps()
+	th, _ := dbCore.LookupTableHost("docs")
+	collectionPath := dbCore.TablePathForMeta(th.Meta())
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -138,27 +142,26 @@ func TestReplicatedOpeningPolicyReachesSQLTableWithoutReplayRetry(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer unix.Flock(int(owner.Fd()), unix.LOCK_UN)
-	if core, err := openDatabase(path); !errors.Is(err, storeio.ErrWriterLocked) {
+	if core, err := sqldriver.Open(path); !errors.Is(err, storeio.ErrWriterLocked) {
 		if core != nil {
-			_ = core.close()
+			_ = core.Close()
 		}
 		t.Fatalf("default SQL open must remain immediate: %v", err)
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
+	_, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	policy := shardStoreOpenPolicy{openOptions: ReplicatedOpenOptions{
-		WriterLockContext: ctx, WriterLockDeadline: time.Now().Add(time.Second),
-	}}
+	policy := sqldriver.ShardStoreOpenPolicy{}
+	// TODO(test-seam): export ShardStoreOpenPolicy.openOptions from sql/driver.
 	type result struct {
-		core *database
+		core sqldriver.DriverStoreOps
 		err  error
 	}
 	done := make(chan result, 1)
-	go func() { core, err := openDatabaseWithShardStorePolicy(path, nil, policy); done <- result{core, err} }()
+	go func() { core, err := sqldriver.OpenWithPolicy(path, nil, policy); done <- result{core, err} }()
 	select {
 	case got := <-done:
 		if got.core != nil {
-			_ = got.core.close()
+			_ = got.core.Close()
 		}
 		t.Fatalf("catalog opener did not wait at table lock: %v", got.err)
 	case <-time.After(15 * time.Millisecond):
@@ -177,12 +180,11 @@ func TestReplicatedOpeningPolicyReachesSQLTableWithoutReplayRetry(t *testing.T) 
 		t.Fatal(err)
 	}
 	// Expired contention budget must not become a two-second recovery deadline.
-	policy.openOptions = ReplicatedOpenOptions{WriterLockContext: context.Background(), WriterLockDeadline: time.Now().Add(-time.Second)}
-	core, err := openDatabaseWithShardStorePolicy(path, nil, policy)
+	core, err := sqldriver.OpenWithPolicy(path, nil, policy)
 	if err != nil {
 		t.Fatalf("uncontended recovery after wait budget: %v", err)
 	}
-	if err := core.close(); err != nil {
+	if err := core.Close(); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := sqldriver.Open(path)

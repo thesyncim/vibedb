@@ -77,10 +77,10 @@ func TestReplicatedRestoreRebuildsLocalExactIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	core := target.connector.db
-	core.mu.RLock()
-	collection := core.tables.get("docs").collection
-	core.mu.RUnlock()
+	core := mustStoreOps(t, target)
+	core.RLock()
+	collection := testTableDurable(core, "docs")
+	core.RUnlock()
 	// Row scan: the restored primary image is exactly the source documents.
 	scanned := 0
 	if err = collection.RangeRawCurrent(func(key, value []byte) error {

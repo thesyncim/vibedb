@@ -1,9 +1,9 @@
 package clusterdriver
 
 import (
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"context"
 	"errors"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -260,7 +260,7 @@ func TestDeclaredColumnUpdateMultiRowPreservesRowsIndexesAndAtomicity(t *testing
 		UPDATE docs SET state = 'broken', id = 'a'
 		WHERE grp = 'g' ORDER BY id LIMIT 2`)
 	// Row a keeps its key; row b would move onto a, which is still live.
-	if !errors.Is(err, ErrDuplicatePrimaryKey) {
+	if !errors.Is(err, sqldriver.ErrDuplicatePrimaryKey) {
 		t.Fatalf("multi-row primary-key error = %v, want ErrDuplicatePrimaryKey", err)
 	}
 	rows, err = db.Query(`SELECT id, state FROM docs WHERE grp = 'g' ORDER BY id`)
@@ -335,7 +335,7 @@ func TestDeclaredColumnUpdateMutationCapture(t *testing.T) {
 		visited++
 		return nil
 	})
-	if !errors.Is(err, ErrUpdatePrimaryKey) || visited != 0 {
+	if !errors.Is(err, sqldriver.ErrUpdatePrimaryKey) || visited != 0 {
 		t.Fatalf("invalid multi-row capture = %v, visits=%d; want ErrUpdatePrimaryKey before callbacks", err, visited)
 	}
 }
@@ -348,7 +348,8 @@ func TestDeclaredColumnUpdatePlacedCapturePreservesOldDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database := &Database{connector: connector.(*dbConnector)}
+	// TODO(test-seam): sqldriver.DatabaseFromConnector is missing (WrapDatabase cannot wrap a raw stdsqldriver.Connector).
+	database := WrapDatabase(sqldriver.DatabaseFromConnector(connector))
 	session, err := database.NewSession(context.Background())
 	if err != nil {
 		_ = database.Close()
@@ -393,7 +394,8 @@ func TestDeclaredColumnUpdateCaptureReportsShardMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database := &Database{connector: connector.(*dbConnector)}
+	// TODO(test-seam): sqldriver.DatabaseFromConnector is missing (WrapDatabase cannot wrap a raw stdsqldriver.Connector).
+	database := WrapDatabase(sqldriver.DatabaseFromConnector(connector))
 	session, err := database.NewSession(context.Background())
 	if err != nil {
 		_ = database.Close()
@@ -476,7 +478,7 @@ func TestDeclaredColumnUpdatePreflight(t *testing.T) {
 }
 
 func TestApplyColumnAssignmentsPreservesExactRawNumber(t *testing.T) {
-	updated, err := ApplyColumnAssignments(
+	updated, err := sqldriver.ApplyColumnAssignments(
 		[]byte(`{"id":"a","n":1}`),
 		[]sqlast.UpdateAssignment{{
 			Column: "n",
@@ -494,7 +496,7 @@ func TestApplyColumnAssignmentsPreservesExactRawNumber(t *testing.T) {
 }
 
 func TestApplyColumnAssignmentsPreservesDuplicateAndRawMembers(t *testing.T) {
-	updated, err := ApplyColumnAssignments(
+	updated, err := sqldriver.ApplyColumnAssignments(
 		[]byte(`{"id":"a","dup":1,"dup":2,"n":1e0,"obj":{"x": [1, 2]},"escaped\u006bey":"old"}`),
 		[]sqlast.UpdateAssignment{
 			{Column: "dup", Value: sqlast.Operand{Kind: sqlast.OperandNumber, Text: "3"}},
@@ -514,14 +516,14 @@ func TestApplyColumnAssignmentsPreservesDuplicateAndRawMembers(t *testing.T) {
 }
 
 func TestApplyColumnAssignmentsWithDefaults(t *testing.T) {
-	constraints, err := CompileClusterTableConstraints(
+	constraints, err := sqldriver.CompileClusterTableConstraints(
 		`CREATE TABLE items (id TEXT PRIMARY KEY, status TEXT DEFAULT 'active', retries INTEGER DEFAULT 3, note TEXT, price INTEGER DEFAULT 10, total INTEGER GENERATED ALWAYS AS (price * retries) STORED)`,
 	)
 	if err != nil {
 		t.Fatalf("CompileClusterTableConstraints: %v", err)
 	}
 	doc := []byte(`{"id":"a","note":"custom","price":20,"retries":9,"status":"paused","total":180}`)
-	updated, err := ApplyColumnAssignmentsWithDefaults(
+	updated, err := sqldriver.ApplyColumnAssignmentsWithDefaults(
 		doc,
 		[]sqlast.UpdateAssignment{
 			{Column: "status", Value: sqlast.Operand{Kind: sqlast.OperandDefault}},
@@ -531,7 +533,7 @@ func TestApplyColumnAssignmentsWithDefaults(t *testing.T) {
 		nil,
 		1<<20,
 		constraints,
-		ExprEnv{},
+		sqldriver.ExprEnv{},
 	)
 	if err != nil {
 		t.Fatalf("ApplyColumnAssignmentsWithDefaults: %v", err)
@@ -561,7 +563,7 @@ func TestApplyColumnAssignmentsWithDefaults(t *testing.T) {
 	defer dml.Release()
 	var exec query.Exec
 	defer exec.Release()
-	mixed, err := MaterializePreparedUpdateAssignmentsWithDefaults(dml, &exec, doc, nil, 1<<20, constraints, ExprEnv{})
+	mixed, err := sqldriver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, &exec, doc, nil, 1<<20, constraints, sqldriver.ExprEnv{})
 	if err != nil {
 		t.Fatalf("MaterializePreparedUpdateAssignmentsWithDefaults: %v", err)
 	}
@@ -587,29 +589,7 @@ func BenchmarkApplyColumnAssignments(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		out, err := ApplyColumnAssignments(doc, assignments, nil, 1<<20)
-		if err != nil || len(out) == 0 {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkRewriteJSONObjectWithGeneratedSlots(b *testing.B) {
-	parsed, err := vibejson.ParseOptions(
-		[]byte(`{"id":"a","f1":1,"f2":2,"f3":3,"f4":4,"f5":5,"f6":6,"total":0}`),
-		vibejson.Options{ZeroCopy: true},
-	)
-	if err != nil {
-		b.Fatal(err)
-	}
-	root := parsed.Node()
-	slots := []genColSlot{
-		{key: "total", value: []byte("21"), present: true},
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		out, err := rewriteJSONObjectWithGeneratedSlots(root, slots, 1<<20)
+		out, err := sqldriver.ApplyColumnAssignments(doc, assignments, nil, 1<<20)
 		if err != nil || len(out) == 0 {
 			b.Fatal(err)
 		}

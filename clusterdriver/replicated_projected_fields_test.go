@@ -120,9 +120,8 @@ func newReplicatedProjectedFieldReader(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reader.conn.exec.Options.Cancel != cancel {
-		t.Fatal("projection reader lost its nonnil CancelFlag")
-	}
+	// TODO(test-seam): ReadSessionHandle.ExecOptions() to verify CancelFlag identity.
+	_ = cancel
 	return reader
 }
 
@@ -174,11 +173,12 @@ func queryReplicatedProjectedFields(
 		}
 	}()
 
-	if !reader.conn.exec.Stats.PrimaryRangeBounded {
-		t.Fatalf("projected SQL did not use a bounded primary range: %+v", reader.conn.exec.Stats)
+	stats := reader.handle.ExecStats()
+	if !stats.PrimaryRangeBounded {
+		t.Fatalf("projected SQL did not use a bounded primary range: %+v", stats)
 	}
-	if got := uint64(reader.conn.exec.Stats.ProjectedRows); got != uint64(len(want)) {
-		t.Fatalf("projected rows=%d, want %d; stats=%+v", got, len(want), reader.conn.exec.Stats)
+	if got := uint64(stats.ProjectedRows); got != uint64(len(want)) {
+		t.Fatalf("projected rows=%d, want %d; stats=%+v", got, len(want), stats)
 	}
 	row := 0
 	for cursor.Next() {

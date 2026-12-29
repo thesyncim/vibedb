@@ -211,7 +211,8 @@ func TestReplicatedSchemaLineageRepeatedDDLAndRestart(t *testing.T) {
 			if _, err := claim.ApplyNormal(testReplicatedApplyMeta(before+1), command); err != nil {
 				t.Fatal(err)
 			}
-			testPublishSchemaCatalogFence(t, claim, db.connector.db)
+			ops, _ := db.StoreOps()
+			testPublishSchemaCatalogFence(t, claim, ops)
 			if published, err := claim.PublishReplicatedSchemaCatalog(); err != nil || !published {
 				t.Fatalf("publish=%v: %v", published, err)
 			}
@@ -221,7 +222,7 @@ func TestReplicatedSchemaLineageRepeatedDDLAndRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			previous := base
-			base, applyID = catalog.getReplicatedShardStore().Clone(), catalog.getReplicatedApply().identity()
+			base, applyID = catalogGetReplicatedShardStore(catalog.CatalogHost()).Clone(), catalogGetReplicatedApply(catalog.CatalogHost()).identity()
 			if err := errors.Join(claim.Close(), db.Close()); err != nil {
 				t.Fatal(err)
 			}

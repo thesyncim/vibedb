@@ -74,8 +74,8 @@ func prepareReservedReplicatedBundle(t *testing.T) (string, *Database, Replicate
 		Relations:                make([]ReplicatedShardRelationIdentity, 3),
 	}
 	for i, name := range []string{"docs", "emails", "names"} {
-		table := db.connector.db.tables.get(name)
-		sealedOpts := table.durableOptions()
+		table := t2aTableHost(t2aStoreOps(db), name)
+		sealedOpts := table.DurableOptions()
 		sealedOpts.SealedRecoveryJournalBytes = ReplicatedUserRecoveryJournalBytes
 		sealedOpts.PortableSealedCapacity = true
 		sealedOpts.MaxBatchDocuments = replicatedMaxDistinctMutations
@@ -91,7 +91,7 @@ func prepareReservedReplicatedBundle(t *testing.T) (string, *Database, Replicate
 		}
 		if i == 0 {
 			relation.Kind = ReplicatedShardRelationJSON
-			relation.LocalIndexDigest = replicatedLocalIndexDigest(table.meta.Indexes)
+			relation.LocalIndexDigest = replicatedLocalIndexDigest(table.Meta().Indexes)
 			expected.UserLimits = relation.Limits
 		} else {
 			global := globals[i-1]
@@ -268,10 +268,10 @@ func TestBindReplicatedShardStoreBundleIdentityRejectsReservedNamespaceCollision
 	for _, kind := range []string{"table", "journal", "catalog"} {
 		t.Run(kind, func(t *testing.T) {
 			path, db, expected, globals := prepareReservedReplicatedBundle(t)
-			core := db.connector.db
-			reserved := filepath.Join(core.dataDir, expected.Relations[2].Storage+".vjc")
+			core := t2aStoreOps(db)
+			reserved := filepath.Join(core.DataDir(), expected.Relations[2].Storage+".vjc")
 			if kind == "catalog" {
-				expected.Relations[2].Storage = core.tables.get("names").meta.Storage
+				expected.Relations[2].Storage = t2aTableHost(core, "names").Meta().Storage
 				expected.RelationManifestDigest = replicatedRelationManifestDigest(expected)
 			} else {
 				if kind == "journal" {
@@ -285,7 +285,7 @@ func TestBindReplicatedShardStoreBundleIdentityRejectsReservedNamespaceCollision
 			if err != nil {
 				t.Fatal(err)
 			}
-			entries, err := os.ReadDir(core.dataDir)
+			entries, err := os.ReadDir(core.DataDir())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -340,20 +340,24 @@ func TestBindReplicatedShardStoreBundleIdentityRejectsMalformedManifest(t *testi
 
 func assertReservedBundleUnchanged(t *testing.T, db *Database, path string, before []byte, entries []os.DirEntry) {
 	t.Helper()
-	core := db.connector.db
+	core := t2aStoreOps(db)
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("catalog changed: %v", err)
 	}
-	if core.catalog.hasReplicatedShardStore() || core.catalogWritePending || core.txnLog.Options() != (durable.TxnLogOptions{}) {
+	if core.Catalog().HasReplicatedShardStore() || core.CatalogWritePending() || core.TxnLog().Options() != (durable.TxnLogOptions{}) {
 		t.Fatal("rejected identity changed publication/transaction state")
 	}
-	for name, table := range core.tables.all {
-		if table.collection != nil || table.file != nil || table.meta.Materialized || table.meta.SealedRecoveryJournalBytes != 0 {
+	for _, name := range []string{"docs", "emails", "names"} {
+		table := t2aTableHost(core, name)
+		if table == nil {
+			continue
+		}
+		if table.Durable() != nil || table.File() != nil || table.Meta().Materialized || table.Meta().SealedRecoveryJournalBytes != 0 {
 			t.Fatalf("rejected identity materialized %s", name)
 		}
 	}
-	afterEntries, err := os.ReadDir(core.dataDir)
+	afterEntries, err := os.ReadDir(core.DataDir())
 	if err != nil || len(entries) != len(afterEntries) {
 		t.Fatalf("namespace changed: %v, %v", afterEntries, err)
 	}

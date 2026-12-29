@@ -24,7 +24,7 @@ type runtimeFixture struct {
 	walPath  string
 	walKey   raftstore.Key
 	walID    raftstore.Identity
-	database *sqldriver.Database
+	database *clusterdriver.Database
 	apply    *clusterdriver.ReplicatedApply
 	base     clusterdriver.ReplicatedShardStoreIdentity
 	applyID  clusterdriver.ReplicatedApplyIdentity
@@ -297,7 +297,7 @@ func TestAdoptStagedRuntimeResumesExactPristineIncarnationOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopen := func() (*raftstore.Store, *sqldriver.Database, *clusterdriver.ReplicatedApply) {
+	reopen := func() (*raftstore.Store, *clusterdriver.Database, *clusterdriver.ReplicatedApply) {
 		t.Helper()
 		reopenedWAL, openErr := raftstore.Open(walPath, identity,
 			testTopologyRecoveryEpoch, testWALKey(), options)

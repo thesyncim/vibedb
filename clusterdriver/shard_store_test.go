@@ -24,14 +24,14 @@ func testShardStoreBinding() ShardStoreBinding {
 }
 
 func TestShardStoreMaximumEscapedIdentityInitializeReopenAndRoundTrip(t *testing.T) {
-	name := strings.Repeat("\x01", maxCatalogTableNameBytes)
+	name := strings.Repeat("\x01", t3bMaxCatalogTableNameBytes)
 	binding := ShardStoreBinding{Distribution: distribution.DistributionName(name), Shard: distribution.ShardID(name), AllocationGeneration: 1}
 	path := filepath.Join(t.TempDir(), "max-identity.vdb")
 	database, err := InitializeShardStore(path, binding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := *database.connector.db.catalog.getShardStore()
+	identity := *catalogGetShardStore(database.ConnectorHost().Driver().Catalog())
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -46,8 +46,8 @@ func TestShardStoreMaximumEscapedIdentityInitializeReopenAndRoundTrip(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) > maxShardStoreIdentityJSONBytes {
-		t.Fatalf("identity bytes = %d, bound %d", len(raw), maxShardStoreIdentityJSONBytes)
+	if len(raw) > t3bMaxShardStoreIdentityJSONBytes {
+		t.Fatalf("identity bytes = %d, bound %d", len(raw), t3bMaxShardStoreIdentityJSONBytes)
 	}
 	var roundTrip ShardStoreIdentity
 	if err := json.Unmarshal(raw, &roundTrip); err != nil {
@@ -177,13 +177,13 @@ func TestShardStoreInitializationPublishesBindingBeforeStorageRecovery(t *testin
 	binding := testShardStoreBinding()
 	fenceFailure := errors.New("injected initial catalog fence failure")
 	syncCalls := 0
-	_, err := openDatabaseWithShardStorePolicy(path, func(string) error {
+	_, err := sqldriver.OpenWithPolicySpec(path, func(string) error {
 		syncCalls++
 		if syncCalls == 1 {
 			return fenceFailure
 		}
 		return nil
-	}, shardStoreOpenPolicy{mode: shardStoreOpenInitialize, expected: binding})
+	}, sqldriver.OpenPolicy{Mode: sqldriver.ShardStoreOpenInitialize, Expected: binding})
 	if !errors.Is(err, fenceFailure) {
 		t.Fatalf("InitializeShardStore fence failure = %v, want injected failure", err)
 	}
@@ -198,7 +198,7 @@ func TestShardStoreInitializationPublishesBindingBeforeStorageRecovery(t *testin
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	shardStore := catalog.getShardStore()
+	shardStore := catalogGetShardStore(catalog.CatalogHost())
 	if shardStore == nil || shardStore.Binding() != binding ||
 		shardStore.LogID == ([16]byte{}) {
 		t.Fatalf("published identity = %+v, want binding %+v and nonzero LogID", shardStore, binding)
@@ -225,11 +225,11 @@ func TestShardStoreInitializationPrePublishFailureIsNotRetriedByCleanup(t *testi
 	binding := testShardStoreBinding()
 	injected := errors.New("injected pre-publication failure")
 	persistCalls := 0
-	_, err := openDatabaseWithShardStorePolicy(
+	_, err := sqldriver.OpenWithPolicySpec(
 		path, nil,
-		shardStoreOpenPolicy{
-			mode: shardStoreOpenInitialize, expected: binding,
-			persistIdentity: func(*database) (bool, error) {
+		sqldriver.OpenPolicy{
+			Mode: sqldriver.ShardStoreOpenInitialize, Expected: binding,
+			PersistIdentity: func(sqldriver.DriverStoreOps) (bool, error) {
 				persistCalls++
 				return false, injected
 			},
@@ -282,9 +282,9 @@ func TestShardStoreOpenRejectsMissingUnboundAndGenericAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		execShardStoreDDL(t, ordinary, `CREATE TABLE docs (id STRING PRIMARY KEY)`)
-		execShardStoreDDL(t, ordinary, `DROP TABLE docs`)
-		if _, err := ordinary.ShardStoreIdentity(); !errors.Is(err, ErrShardStoreUnbound) {
+		execShardStoreDDL(t, WrapDatabase(ordinary), `CREATE TABLE docs (id STRING PRIMARY KEY)`)
+		execShardStoreDDL(t, WrapDatabase(ordinary), `DROP TABLE docs`)
+		if _, err := WrapDatabase(ordinary).ShardStoreIdentity(); !errors.Is(err, ErrShardStoreUnbound) {
 			t.Fatalf("ordinary ShardStoreIdentity = %v, want ErrShardStoreUnbound", err)
 		}
 		if err := ordinary.Close(); err != nil {
@@ -348,7 +348,7 @@ func TestShardStoreOpenRejectsMissingUnboundAndGenericAccess(t *testing.T) {
 		}
 		_, err = sqldriver.Open(path)
 		assertMismatch("Open", err)
-		_, err = (Driver{}).Open(path)
+		_, err = (&sqldriver.Driver{}).Open(path)
 		assertMismatch("Driver.Open", err)
 		_, err = OpenCluster(path, distribution.ClusterConfig{})
 		assertMismatch("OpenCluster", err)
@@ -389,11 +389,11 @@ func TestShardStoreIdentitySurvivesDDLPublication(t *testing.T) {
 		if err := json.Unmarshal(raw, &catalog); err != nil {
 			t.Fatalf("decode catalog after %q: %v", statement, err)
 		}
-		shardStore := catalog.getShardStore()
+		shardStore := catalogGetShardStore(catalog.CatalogHost())
 		if shardStore == nil || *shardStore != identity {
 			t.Fatalf("identity after %q = %+v, want %+v", statement, shardStore, identity)
 		}
-		shardFence := catalog.getShardStoreFence()
+		shardFence := catalogGetShardStoreFence(catalog.CatalogHost())
 		if shardFence == nil || *shardFence != fence {
 			t.Fatalf("serving fence after %q = %+v, want %+v", statement, shardFence, fence)
 		}
@@ -556,7 +556,7 @@ func TestShardStoreServingClaimValidatesCoordinatesAndBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ordinary.Close()
-	if _, err := ordinary.ClaimShardStoreServing(binding, ShardStoreFence{
+	if _, err := WrapDatabase(ordinary).ClaimShardStoreServing(binding, ShardStoreFence{
 		OwnershipEpoch: 1, RoutingVersion: 1,
 	}); !errors.Is(err, ErrShardStoreUnbound) {
 		t.Fatalf("unbound claim = %v, want ErrShardStoreUnbound", err)
@@ -584,11 +584,11 @@ func TestShardStoreServingClaimDefiniteFailureRollsBack(t *testing.T) {
 	}); !errors.Is(err, cause) {
 		t.Fatalf("definite failure = %v, want injected cause", err)
 	}
-	core := storeDB.connector.db
-	core.mu.RLock()
-	gotFence := *core.catalog.getShardStoreFence()
-	pending := core.catalogWritePending
-	core.mu.RUnlock()
+	core := storeDB.ConnectorHost().Driver()
+	core.RLock()
+	gotFence := *catalogGetShardStoreFence(core.Catalog())
+	pending := core.CatalogWritePending()
+	core.RUnlock()
 	if gotFence != baseline || pending {
 		t.Fatalf("tentative state survived: fence=%+v pending=%t", gotFence, pending)
 	}
@@ -606,10 +606,10 @@ func TestShardStoreServingClaimDefiniteFailureRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	core = reopened.connector.db
-	core.mu.RLock()
-	gotFence = *core.catalog.getShardStoreFence()
-	core.mu.RUnlock()
+	core = reopened.ConnectorHost().Driver()
+	core.RLock()
+	gotFence = *catalogGetShardStoreFence(core.Catalog())
+	core.RUnlock()
 	if gotFence != baseline {
 		t.Fatalf("failed-close cleanup published tentative fence %+v, want %+v", gotFence, baseline)
 	}
@@ -630,20 +630,20 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 	}
 	_ = claim.Close()
 
-	core := storeDB.connector.db
+	ops, _ := storeDB.StoreOps()
 	fenceFailure := errors.New("injected catalog directory fence failure")
-	core.mu.Lock()
-	core.syncDir = func(string) error { return fenceFailure }
-	core.mu.Unlock()
+	ops.Lock()
+	ops.SetDirectorySync(func(string) error { return fenceFailure })
+	ops.Unlock()
 	advanced := ShardStoreFence{OwnershipEpoch: 9, RoutingVersion: 10}
 	if claim, err := storeDB.ClaimShardStoreServing(binding, advanced); claim != nil ||
 		!errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("ambiguous claim = (%v, %v), want nil ErrCommitOutcomeUnknown", claim, err)
 	}
-	core.mu.RLock()
-	gotFence := *core.catalog.getShardStoreFence()
-	pendingFence := core.catalogFencePending
-	core.mu.RUnlock()
+	ops.RLock()
+	gotFence := *catalogGetShardStoreFence(ops.Catalog())
+	pendingFence := ops.CatalogFencePending()
+	ops.RUnlock()
 	if gotFence != advanced || !pendingFence {
 		t.Fatalf("ambiguous state = fence %+v pending=%t, want %+v,true", gotFence, pendingFence, advanced)
 	}
@@ -651,9 +651,9 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 		t.Fatalf("stale claim after ambiguity = %v, want ErrOwnershipEpoch", err)
 	}
 
-	core.mu.Lock()
-	core.syncDir = nil
-	core.mu.Unlock()
+	ops.Lock()
+	ops.SetDirectorySync(nil)
+	ops.Unlock()
 	retried, err := storeDB.ClaimShardStoreServing(binding, advanced)
 	if err != nil {
 		t.Fatalf("equal retry after settling ambiguity: %v", err)
@@ -669,10 +669,10 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 	}); claim != nil || !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("unresolved claim = (%v, %v), want nil ErrCommitOutcomeUnknown", claim, err)
 	}
-	core.mu.RLock()
-	gotFence = *core.catalog.getShardStoreFence()
-	pendingWrite := core.catalogWritePending
-	core.mu.RUnlock()
+	ops.RLock()
+	gotFence = *catalogGetShardStoreFence(ops.Catalog())
+	pendingWrite := ops.CatalogWritePending()
+	ops.RUnlock()
 	if gotFence != uncertain || !pendingWrite {
 		t.Fatalf("unresolved state = fence %+v pending=%t, want %+v,true", gotFence, pendingWrite, uncertain)
 	}
@@ -688,11 +688,11 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 
 func TestShardStoreFenceStrictCatalogDecodeAndBounds(t *testing.T) {
 	standaloneFence := ShardStoreFence{OwnershipEpoch: 1, RoutingVersion: 1}
-	if err := checkCatalogSize(func() catalogFile {
+	if err := t3bCheckCatalogSize(func() catalogFile {
 		c := catalogFile{
 			Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{}),
 		}
-		c.setShardStoreFence(&standaloneFence)
+		catalogSetShardStoreFence(c.CatalogHost(), &standaloneFence)
 		return c
 	}()); err == nil {
 		t.Fatal("catalog encoder accepted a shard store fence without identity")
@@ -726,7 +726,7 @@ func TestShardStoreFenceStrictCatalogDecodeAndBounds(t *testing.T) {
 	if err := json.Unmarshal([]byte(max), &catalog); err != nil {
 		t.Fatalf("maximum uint64 fence rejected: %v", err)
 	}
-	shardFence := catalog.getShardStoreFence()
+	shardFence := catalogGetShardStoreFence(catalog.CatalogHost())
 	if shardFence == nil ||
 		shardFence.OwnershipEpoch != distribution.OwnershipEpoch(^uint64(0)) ||
 		shardFence.RoutingVersion != distribution.RoutingVersion(^uint64(0)) {

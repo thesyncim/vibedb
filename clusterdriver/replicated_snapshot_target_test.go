@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -24,8 +25,8 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 	for _, kind := range []string{"empty", "dirty", "initialized"} {
 		t.Run(kind, func(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
-			base := *catalog.getReplicatedShardStore()
-			catalog.setReplicatedChildApply(nil)
+			base := *getReplicatedShardStore(&catalog)
+			setCatalogReplicatedChildApplyForTest(catalog.CatalogHost(), nil)
 			root := t.TempDir()
 			file, err := os.OpenFile(filepath.Join(root, "portable-user.vdb"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 			if err != nil {
@@ -37,15 +38,17 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer collection.Close()
-			core := &database{path: filepath.Join(root, "catalog.vdb"), dataDir: root, catalog: catalog,
-				tables: testNameTable(map[string]*table{"docs": {meta: catalog.Tables.get("docs"), collection: collection}}), syncDir: func(path string) error {
+			core := sqldriver.DatabaseCoreStoreOps(sqldriver.NewStagingDatabaseWithPath(
+				filepath.Join(root, "catalog.vdb"), root, &catalog, func(path string) error {
 					directory, openErr := os.Open(path)
 					if openErr != nil {
 						return openErr
 					}
 					return errors.Join(directory.Sync(), directory.Close())
-				}}
-			database := &Database{connector: &dbConnector{db: core}}
+				},
+			))
+			core.SetTable("docs", sqldriver.AsTableHost(sqldriver.NewStagingTable(catalog.Tables.Get("docs"), nil, nil, collection)))
+			database := WrapDatabase(sqldriver.WrapStagingDatabase(core.Core()))
 			if kind == "dirty" {
 				if _, err = collection.Put([]byte("row"), []byte(`{"id":"row"}`)); err != nil {
 					t.Fatal(err)
@@ -53,14 +56,14 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			}
 			if kind == "initialized" {
 				meta := replicatedApplyMetaFromIdentity(reserved)
-				core.catalog.setReplicatedApply(&meta)
+				catalogSetReplicatedApply(core.Catalog(), &meta)
 			}
 			err = database.PrepareReplicatedSnapshotTarget(base, reserved)
 			if kind != "empty" {
 				if !errors.Is(err, ErrReplicatedSnapshotStageProof) {
 					t.Fatalf("accepted %s target: %v", kind, err)
 				}
-				if _, statErr := os.Stat(core.path); !errors.Is(statErr, os.ErrNotExist) {
+				if _, statErr := os.Stat(core.Path()); !errors.Is(statErr, os.ErrNotExist) {
 					t.Fatalf("rejected target wrote catalog: %v", statErr)
 				}
 				return
@@ -74,14 +77,14 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			if _, err = database.NewSession(context.Background()); !errors.Is(err, ErrReplicatedChildStageBusy) {
 				t.Fatalf("unfenced target: %v", err)
 			}
-			raw, exists, err := readCatalogFile(core.path)
+			raw, exists, err := readCatalogFile(core.Path())
 			if err != nil || !exists {
 				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
 			var decoded catalogFileVibe
 			err = decodeCatalogJSON(raw, &decoded)
 			decodedCat := catalogFile(decoded)
-			if err != nil || decodedCat.hasReplicatedApply() || decodedCat.getReplicatedChildApply() == nil || !decodedCat.getReplicatedChildApply().identity().Equal(reserved) {
+			if err != nil || decodedCat.CatalogHost().HasReplicatedApply() || catalogGetReplicatedChildApply(decodedCat.CatalogHost()) == nil || !catalogGetReplicatedChildApply(decodedCat.CatalogHost()).identity().Equal(reserved) {
 				t.Fatalf("exact empty reservation not durable: %v", err)
 			}
 			wrong := reserved
@@ -89,7 +92,7 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			if err = database.PrepareReplicatedSnapshotTarget(base, wrong); !errors.Is(err, ErrReplicatedApplyMismatch) {
 				t.Fatalf("mismatched retry: %v", err)
 			}
-			if core.checkpointGroup != nil || core.getReplicatedApplyTable() != nil {
+			if core.CheckpointGroup() != nil || core.ReplicatedApplyTable() != nil {
 				t.Fatal("reservation initialized apply")
 			}
 		})
@@ -99,10 +102,10 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 func TestReplicatedSnapshotTargetHostIdentityBeforeRecovery(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		catalog, reserved := childReservationCatalogFixture(t)
-		base := *catalog.getReplicatedShardStore()
+		base := *getReplicatedShardStore(&catalog)
 		if active {
-			catalog.setReplicatedApply(catalog.getReplicatedChildApply())
-			catalog.setReplicatedChildApply(nil)
+			setReplicatedApply(&catalog, catalogGetReplicatedChildApply(catalog.CatalogHost()))
+			setCatalogReplicatedChildApplyForTest(catalog.CatalogHost(), nil)
 		}
 		root := t.TempDir()
 		path := filepath.Join(root, "catalog.vdb")
@@ -155,8 +158,8 @@ func TestReplicatedSnapshotTargetPrepareColdOpenInstallReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	core := target.connector.db
-	if core.checkpointGroup != nil || core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil {
+	core := mustStoreOps(t, target)
+	if core.CheckpointGroup() != nil || core.Catalog().HasReplicatedApply() || core.ReplicatedApplyTable() != nil {
 		t.Fatal("cold preparation initialized a replicated state machine")
 	}
 	if _, err = target.NewSession(context.Background()); !errors.Is(err, ErrReplicatedChildStageBusy) {
@@ -253,7 +256,7 @@ func TestReplicatedSnapshotTargetCrashWithUncheckpointedRows(t *testing.T) {
 			stage, target, bootstrap, artifact, cursor := newReplicatedSnapshotStageFixture(t)
 			base, identity, manifest := stage.base, stage.identity, stage.expected
 			root := t.TempDir()
-			path := target.connector.db.path
+			path := mustStoreOps(t, target).Path()
 			if err := os.CopyFS(root, os.DirFS(filepath.Dir(path))); err != nil {
 				t.Fatal(err)
 			}
@@ -340,7 +343,7 @@ func TestReplicatedSnapshotTargetResumesCertifiedActivationCuts(t *testing.T) {
 	} {
 		t.Run(string(rune('0'+point)), func(t *testing.T) {
 			stage, target, bootstrap, artifact, cursor := newReplicatedSnapshotStageFixture(t)
-			path, base, identity, manifest := target.connector.db.path, stage.base, stage.identity, stage.expected
+			path, base, identity, manifest := mustStoreOps(t, target).Path(), stage.base, stage.identity, stage.expected
 			fault := errors.New("certified activation cut")
 			previous := repldriver.SnapshotStageFaultHook
 			fired := false

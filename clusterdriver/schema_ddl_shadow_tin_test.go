@@ -23,10 +23,10 @@ func TestReplicatedSchemaDDLShadowBuildsTinIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open shadow catalog image: %v", err)
 	}
-	meta := catalog.Tables.get(catalog.getReplicatedShardStore().UserTable)
+	meta := catalog.Tables.Get(catalogGetReplicatedShardStore(catalog.CatalogHost()).UserTable)
 	found := false
 	for _, index := range meta.Indexes {
-		found = found || index.Name == "by_city_text" && index.Method == indexMethodTin
+		found = found || index.Name == "by_city_text" && index.Method == t3bIndexMethodTin
 	}
 	if !found {
 		t.Fatalf("shadow catalog indexes = %+v, want by_city_text USING tin", meta.Indexes)

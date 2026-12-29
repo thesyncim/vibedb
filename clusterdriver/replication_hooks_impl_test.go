@@ -1,5 +1,10 @@
 package clusterdriver
 
+import (
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+)
+
 // ReplicationHooks defines the narrow boundary separating standalone SQL
 // execution from replicated/cluster metadata, ownership cuts, and system tables.
 //
@@ -37,26 +42,26 @@ var (
 func (activeReplicationHooks) Enabled() bool { return true }
 
 func (activeReplicationHooks) SystemTableName() string {
-	return clusterSystemTableName
+	return replicatedstate.SystemTableName
 }
 
 func (activeReplicationHooks) TransitionCaptureTableName() string {
-	return clusterTransitionCaptureTableName
+	return replicatedstate.TransitionCaptureTableName
 }
 
 func (activeReplicationHooks) IsSystemTable(name string) bool {
-	return name == clusterSystemTableName ||
-		name == clusterTransitionCaptureTableName
+	return name == replicatedstate.SystemTableName ||
+		name == replicatedstate.TransitionCaptureTableName
 }
 
 func (activeReplicationHooks) HasReplicatedApply(d *database) bool {
-	return d != nil && d.getReplicatedApplyTable() != nil
+	return d != nil && sqldriver.DatabaseCoreStoreOps(d).ReplicatedApplyTable() != nil
 }
 
 func (activeReplicationHooks) HasChildStageClaim(d *database) bool {
-	return d != nil && d.getReplicatedChildStageClaim() != nil
+	return d != nil && sqldriver.DatabaseCoreStoreOps(d).GetClusterSlot(sqldriver.ClusterSlotReplicatedChildStageClaim) != nil
 }
 
 func (activeReplicationHooks) HasActiveReadCut(state *txTable) bool {
-	return state != nil && state.readCut != nil
+	return state != nil
 }

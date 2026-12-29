@@ -127,15 +127,15 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 		t.Fatalf("resumed receive digest=%x err=%v", received.Digest, err)
 	}
 
-	core := target.connector.db
-	core.mu.RLock()
-	if core.getReplicatedApplyTable().Len() != 0 || core.getReplicatedCaptureTable().Len() != 0 {
-		core.mu.RUnlock()
+	core := mustStoreOps(t, target)
+	core.RLock()
+	if core.ReplicatedApplyTable().Len() != 0 || core.ReplicatedCaptureTable().Len() != 0 {
+		core.RUnlock()
 		t.Fatal("restore copied source system or capture authority")
 	}
-	baseTable := core.tables.get("docs").collection
-	globalTable := core.tables.get("email_claims").collection
-	core.mu.RUnlock()
+	baseTable := testTableDurable(core, "docs")
+	globalTable := testTableDurable(core, "email_claims")
+	core.RUnlock()
 	if value, found, readErr := baseTable.AppendRaw(nil, baseKey); readErr != nil ||
 		!found || !bytes.Equal(value, document) {
 		t.Fatalf("base image value=%q found=%v err=%v", value, found, readErr)
@@ -171,7 +171,7 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	if err := activation.Apply.Close(); err != nil {
 		t.Fatal(err)
 	}
-	targetPath := target.connector.db.path
+	targetPath := mustStoreOps(t, target).Path()
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -205,10 +205,10 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	if _, err := resumedActivation.Apply.InstallSnapshot(activation.SnapshotBase); err != nil {
 		t.Fatalf("resumed bundle InstallSnapshot: %v", err)
 	}
-	reopenedCore := reopened.connector.db
-	reopenedCore.mu.RLock()
-	capCol := reopenedCore.getReplicatedCaptureTable()
-	reopenedCore.mu.RUnlock()
+	reopenedCore := mustStoreOps(t, reopened)
+	reopenedCore.RLock()
+	capCol := reopenedCore.ReplicatedCaptureTable()
+	reopenedCore.RUnlock()
 	if capCol != nil {
 		t.Fatalf("resumed restored bundle unexpectedly materialized capture table %p", capCol)
 	}

@@ -20,7 +20,7 @@ func childReservationCatalogFixture(t testing.TB) (catalogFile, ReplicatedApplyI
 	binding := testReplicatedBinding(181)
 	meta := &tableMeta{PrimaryKey: "/id", Storage: strings.Repeat("1", storageIdentityBytes*2),
 		Materialized: true, SealedRecoveryJournalBytes: ReplicatedUserRecoveryJournalBytes}
-	options, err := durable.NormalizeOptions((&table{meta: meta}).durableOptions())
+	options, err := durable.NormalizeOptions(sqldriver.AsTableHost(sqldriver.NewStagingTable(meta, nil, nil, nil)).DurableOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,16 +43,16 @@ func childReservationCatalogFixture(t testing.TB) (catalogFile, ReplicatedApplyI
 	}
 	reservedMeta := replicatedApplyMetaFromIdentity(reserved)
 	catalog := catalogFile{Version: sqldriver.CatalogVersion, Tables: testNameTable(map[string]*tableMeta{"docs": meta})}
-	catalog.setShardStore(&ShardStoreIdentity{Distribution: distribution.DistributionName(binding.Distribution),
-		Shard: distribution.ShardID(binding.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration), LogID: base.LogID})
-	catalog.setReplicatedShardStore(&base)
-	catalog.setReplicatedChildApply(&reservedMeta)
+	catalog.SetShardStore(&sqldriver.ShardStoreIdentity{Distribution: binding.Distribution,
+		Shard: binding.Shard, AllocationGeneration: binding.AllocationGeneration, LogID: base.LogID})
+	catalogSetReplicatedShardStore(catalog.CatalogHost(), &base)
+	catalogSetReplicatedChildApply(catalog.CatalogHost(), &reservedMeta)
 	return catalog, reserved
 }
 
 func TestReplicatedChildReservationCatalogCodec(t *testing.T) {
 	catalog, reserved := childReservationCatalogFixture(t)
-	reservedMeta := *catalog.getReplicatedChildApply()
+	reservedMeta := *catalogGetReplicatedChildApply(catalog.CatalogHost())
 	raw, err := sqldriver.AppendCatalogJSON(nil, catalog)
 	if err != nil || !bytes.Contains(raw, []byte(`"replicated_child_apply":`)) {
 		t.Fatalf("reservation omitted from catalog: %s, %v", raw, err)
@@ -62,15 +62,15 @@ func TestReplicatedChildReservationCatalogCodec(t *testing.T) {
 		t.Fatal(err)
 	}
 	decodedCat := catalogFile(decoded)
-	if childApply := decodedCat.getReplicatedChildApply(); childApply == nil || !childApply.identity().Equal(reserved) || decodedCat.hasReplicatedApply() {
-		t.Fatalf("reservation changed on roundtrip: %+v", decodedCat.getReplicatedChildApply())
+	if childApply := catalogGetReplicatedChildApply(decodedCat.CatalogHost()); childApply == nil || !childApply.identity().Equal(reserved) || decodedCat.HasReplicatedApply() {
+		t.Fatalf("reservation changed on roundtrip: %+v", catalogGetReplicatedChildApply(decodedCat.CatalogHost()))
 	}
 	again, err := sqldriver.AppendCatalogJSON(nil, catalogFile(decoded))
 	if err != nil || !bytes.Equal(again, raw) {
 		t.Fatalf("noncanonical reservation roundtrip: %v", err)
 	}
 	decodedCat = catalogFile(decoded)
-	retained := decodedCat.getReplicatedChildApply()
+	retained := catalogGetReplicatedChildApply(decodedCat.CatalogHost())
 	encodedMeta, err := vibejson.Marshal(&reservedMeta)
 	if err != nil {
 		t.Fatal(err)

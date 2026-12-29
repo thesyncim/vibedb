@@ -17,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -72,7 +71,7 @@ func dirTotalBytes(t *testing.T, root string) int64 {
 type stagedSplitChildFixture struct {
 	plan            *Plan
 	target          ChildTarget
-	database        *sqldriver.Database
+	database        *clusterdriver.Database
 	stage           *clusterdriver.ReplicatedChildStage
 	staticBootstrap *pb.Snapshot
 	certificate     rangesplit.CutoverCertificate
@@ -690,7 +689,7 @@ func TestLocalChildLifecycleSharedNodeStoreValidation(t *testing.T) {
 	baseOpts := LocalChildLifecycleOptions{
 		Child:                 1,
 		Stage:                 new(clusterdriver.ReplicatedChildStage),
-		Database:              new(sqldriver.Database),
+		Database:              new(clusterdriver.Database),
 		StaticBootstrap:       new(pb.Snapshot),
 		NodeStore:             nodeStore,
 		WALPath:               "", // empty WALPath must be allowed when NodeStore != nil

@@ -467,7 +467,7 @@ type liveRF3AlterReplica struct {
 	walKey         raftstore.Key
 	identity       raftstore.Identity
 	wal            *raftstore.Store
-	db             *sqldriver.Database
+	db             *clusterdriver.Database
 	genesisBase    clusterdriver.ReplicatedShardStoreIdentity
 	genesisApplyID clusterdriver.ReplicatedApplyIdentity
 	base           clusterdriver.ReplicatedShardStoreIdentity

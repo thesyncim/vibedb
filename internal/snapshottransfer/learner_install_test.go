@@ -21,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -51,7 +50,7 @@ func TestExactLearnerConfStateRequiresTargetLearnerAndSourceVoter(t *testing.T) 
 
 func TestLearnerInstallSettlementRetainsApplyUntilCloseSuccess(t *testing.T) {
 	settlement := &LearnerInstallSettlement{
-		apply: &clusterdriver.ReplicatedApply{}, database: &sqldriver.Database{},
+		apply: &clusterdriver.ReplicatedApply{}, database: &clusterdriver.Database{},
 	}
 	fault := errors.New("apply close retry")
 	previousApply, previousDatabase := learnerInstallCloseApply, learnerInstallCloseDatabase
@@ -66,7 +65,7 @@ func TestLearnerInstallSettlementRetainsApplyUntilCloseSuccess(t *testing.T) {
 		}
 		return nil
 	}
-	learnerInstallCloseDatabase = func(*sqldriver.Database) error {
+	learnerInstallCloseDatabase = func(*clusterdriver.Database) error {
 		databaseCalls++
 		return nil
 	}
@@ -115,7 +114,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
 	}
-	prepare := func(t *testing.T, name string, bind clusterdriver.ReplicatedShardStoreBinding) (string, *sqldriver.Database, clusterdriver.ReplicatedShardStoreIdentity) {
+	prepare := func(t *testing.T, name string, bind clusterdriver.ReplicatedShardStoreBinding) (string, *clusterdriver.Database, clusterdriver.ReplicatedShardStoreIdentity) {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), name+".vdb")
 		database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{

@@ -115,7 +115,12 @@ func activateAndReopenReplicatedSchemaTarget(
 	if _, err = claim.ApplyNormal(testReplicatedApplyMeta(before+1), command); err != nil {
 		t.Fatal(err)
 	}
-	testPublishSchemaCatalogFence(t, claim, db.connector.db)
+	core, ok := db.StoreOps()
+	if !ok {
+		t.Fatal("missing store ops")
+	}
+	// TODO(test-seam): testPublishSchemaCatalogFence in schema_catalog_fence_test.go takes *database instead of sqldriver.DriverStoreOps.
+	testPublishSchemaCatalogFence(t, claim, core)
 	if published, err := claim.PublishReplicatedSchemaCatalog(); err != nil || !published {
 		t.Fatalf("PublishReplicatedSchemaCatalog: published=%t err=%v", published, err)
 	}
@@ -123,8 +128,8 @@ func activateAndReopenReplicatedSchemaTarget(
 	if err != nil {
 		t.Fatal(err)
 	}
-	nextIdentity := catalog.getReplicatedShardStore().Clone()
-	applyID := catalog.getReplicatedApply().identity()
+	nextIdentity := getReplicatedShardStore(&catalog).Clone()
+	applyID := getReplicatedApply(&catalog).identity()
 	if err = errors.Join(claim.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +376,7 @@ func TestReplicatedSchemaDDLShadowRenameColumnEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docsMeta := targetCat.Tables.get("docs")
+	docsMeta := targetCat.Tables.Get("docs")
 	foundPoints := false
 	for _, f := range docsMeta.Schema.Fields {
 		if f.Path == "/score" {
@@ -520,11 +525,11 @@ func TestReplicatedSchemaDDLTargetRenameConstraintAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cat4.Tables.get("docs").ForeignKeys) != 0 {
-		t.Fatalf("ForeignKeys after DROP fk_parent = %+v, want empty", cat4.Tables.get("docs").ForeignKeys)
+	if len(cat4.Tables.Get("docs").ForeignKeys) != 0 {
+		t.Fatalf("ForeignKeys after DROP fk_parent = %+v, want empty", cat4.Tables.Get("docs").ForeignKeys)
 	}
-	if !slices.Equal(cat4.Tables.get("docs").CheckNames, []string{"chk_inline"}) {
-		t.Fatalf("CheckNames = %q, want [chk_inline]", cat4.Tables.get("docs").CheckNames)
+	if !slices.Equal(cat4.Tables.Get("docs").CheckNames, []string{"chk_inline"}) {
+		t.Fatalf("CheckNames = %q, want [chk_inline]", cat4.Tables.Get("docs").CheckNames)
 	}
 	_ = id3
 	_ = errors.Join(claim.Close(), db.Close())

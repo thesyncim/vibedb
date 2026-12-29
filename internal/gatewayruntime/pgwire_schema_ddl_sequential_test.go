@@ -28,7 +28,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -64,7 +63,7 @@ type sequentialSchemaReplica struct {
 	node        rafttransport.NodeID
 	storeID     [16]byte
 	vdbPath     string
-	db          *sqldriver.Database
+	db          *clusterdriver.Database
 	apply       *clusterdriver.ReplicatedApply
 	base        clusterdriver.ReplicatedShardStoreIdentity
 	applyID     clusterdriver.ReplicatedApplyIdentity

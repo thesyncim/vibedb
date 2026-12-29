@@ -187,6 +187,7 @@ type ConnHost interface {
 	SetClusterRouter(router any)
 	PointRaw() []byte
 	SetPointRaw(buf []byte)
+	IsDirectWritesFenced() bool
 	SetDirectWritesFenced(fenced bool)
 	ResetForReadReuse() error
 }
@@ -902,6 +903,7 @@ func (h connHost) ClusterRouterRaw() any        { return h.c.clusterRouterRaw() 
 func (h connHost) SetClusterRouter(router any)  { h.c.setClusterRouter(router) }
 func (h connHost) PointRaw() []byte             { return h.c.pointRaw }
 func (h connHost) SetPointRaw(buf []byte)       { h.c.pointRaw = buf }
+func (h connHost) IsDirectWritesFenced() bool   { return h.c.isDirectWritesFenced() }
 func (h connHost) SetDirectWritesFenced(v bool) { h.c.setDirectWritesFenced(v) }
 func (h connHost) ResetForReadReuse() error     { return h.c.resetForReadReuse() }
 

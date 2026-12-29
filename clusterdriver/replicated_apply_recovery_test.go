@@ -159,22 +159,22 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 		bootstrap := testReplicatedApplyBootstrap()
 		claim, identity, err := db.openReplicatedApply(
 			base, bootstrap, options,
-			func(*database) (bool, error) {
+			func(sqldriver.DriverStoreOps) (bool, error) {
 				return false, errors.New("injected definite catalog failure")
 			},
 		)
 		if claim != nil || !identity.IsZero() || err == nil {
 			t.Fatalf("definite activation = %p,%+v,%v", claim, identity, err)
 		}
-		core := db.connector.db
-		core.mu.RLock()
-		if core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil ||
-			core.getReplicatedApplyFile() != nil || core.getReplicatedCaptureTable() != nil ||
-			core.getReplicatedCaptureFile() != nil {
-			core.mu.RUnlock()
+		core := t2aStoreOps(db)
+		core.RLock()
+		if core.Catalog().HasReplicatedApply() || core.ReplicatedApplyTable() != nil ||
+			core.ReplicatedApplyFile() != nil || core.ReplicatedCaptureTable() != nil ||
+			core.ReplicatedCaptureFile() != nil {
+			core.RUnlock()
 			t.Fatal("definite failure retained a published apply descriptor or handle")
 		}
-		core.mu.RUnlock()
+		core.RUnlock()
 
 		// The failed candidate was adopted into the catalog-scoped transaction
 		// log before descriptor persistence. Definite failure must detach it before
@@ -199,7 +199,7 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 		if got := completionResultCode(t, claim, command); got != replicatedstate.ResultApplied {
 			t.Fatalf("transaction result after definite cleanup = %d, want applied", got)
 		}
-		stored, found, readErr := core.tables.get("docs").collection.AppendRaw(nil, key)
+		stored, found, readErr := t2aTableHost(core, "docs").Durable().AppendRaw(nil, key)
 		if readErr != nil || !found || !bytes.Equal(stored, document) {
 			t.Fatalf(
 				"row after definite cleanup = %q,%v,%v, want %s",
@@ -219,7 +219,7 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 		options := testReplicatedApplyOptions()
 		claim, identity, err := db.openReplicatedApply(
 			base, testReplicatedApplyBootstrap(), options,
-			func(*database) (bool, error) {
+			func(sqldriver.DriverStoreOps) (bool, error) {
 				return false, durable.ErrCommitOutcomeUnknown
 			},
 		)
@@ -246,18 +246,18 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 	for failAt := 1; failAt <= 2; failAt++ {
 		t.Run(fmt.Sprintf("table_directory_fence_%d", failAt), func(t *testing.T) {
 			_, db, base := bindReplicatedApplyTestRoot(t, fmt.Sprintf("two-store-fence-%d", failAt))
-			core := db.connector.db
+			core := mustStoreOps(t, db)
 			calls := 0
 			fault := errors.New("injected two-store namespace fence failure")
-			core.syncDir = func(path string) error {
-				if path == core.dataDir {
+			core.SetDirectorySync(func(path string) error {
+				if path == core.DataDir() {
 					calls++
 					if calls == failAt {
 						return fault
 					}
 				}
 				return sqldriver.SyncDirectory(path)
-			}
+			})
 			claim, identity, err := db.OpenReplicatedApply(
 				base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 			)
@@ -265,15 +265,15 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 				!errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, fault) {
 				t.Fatalf("faulted two-store activation = %p,%+v,%v", claim, identity, err)
 			}
-			core.mu.RLock()
-			published := core.catalog.hasReplicatedApply()
-			live := core.getReplicatedApplyTable() != nil || core.getReplicatedApplyFile() != nil ||
-				core.getReplicatedCaptureTable() != nil || core.getReplicatedCaptureFile() != nil
-			core.mu.RUnlock()
+			core.RLock()
+			published := core.Catalog().HasReplicatedApply()
+			live := core.ReplicatedApplyTable() != nil || core.ReplicatedApplyFile() != nil ||
+				core.ReplicatedCaptureTable() != nil || core.ReplicatedCaptureFile() != nil
+			core.RUnlock()
 			if published || live {
 				t.Fatalf("faulted activation retained catalog=%t live=%t", published, live)
 			}
-			core.syncDir = nil
+			core.SetDirectorySync(nil)
 			claim, identity, err = db.OpenReplicatedApply(
 				base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 			)
@@ -292,26 +292,26 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 
 func TestReplicatedApplySecondAdoptionFailureDetachesAndRecovers(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "apply-adoption-fault")
-	core := database.connector.db
+	core := mustStoreOps(t, database)
 	adoptFault := errors.New("injected apply adoption failure")
-	core.adoptTable = func(*durable.Table) error {
+	core.SetAdoptTableHook(func(*durable.Table) error {
 		return adoptFault
-	}
+	})
 	claim, identity, err := database.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 	)
 	if claim != nil || !identity.IsZero() || !errors.Is(err, adoptFault) {
 		t.Fatalf("failed adoption = %p,%+v,%v", claim, identity, err)
 	}
-	core.mu.RLock()
-	published := core.catalog.hasReplicatedApply()
-	retained := core.getReplicatedApplyTable() != nil || core.getReplicatedApplyFile() != nil ||
-		core.getReplicatedCaptureTable() != nil || core.getReplicatedCaptureFile() != nil
-	core.mu.RUnlock()
+	core.RLock()
+	published := core.Catalog().HasReplicatedApply()
+	retained := core.ReplicatedApplyTable() != nil || core.ReplicatedApplyFile() != nil ||
+		core.ReplicatedCaptureTable() != nil || core.ReplicatedCaptureFile() != nil
+	core.RUnlock()
 	if published || retained {
 		t.Fatalf("failure ownership: published=%t retained=%t, want both false", published, retained)
 	}
-	core.adoptTable = nil
+	core.SetAdoptTableHook(nil)
 	claim, identity, err = database.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 	)
@@ -392,17 +392,17 @@ func TestReplicatedApplyRejectsForeignCaptureStore(t *testing.T) {
 
 func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "adopt-without-reopen")
-	core := database.connector.db
+	core := mustStoreOps(t, database)
 	closeCalls := 0
 	var temporary [1]*durable.Table
-	core.closeTable = func(collection *durable.Table) error {
+	core.SetCloseTableHook(func(collection *durable.Table) error {
 		if closeCalls >= len(temporary) {
 			return errors.New("activation closed a post-publication hidden table")
 		}
 		temporary[closeCalls] = collection
 		closeCalls++
 		return collection.Close()
-	}
+	})
 	claim, identity, err := database.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 	)
@@ -412,16 +412,16 @@ func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 	if closeCalls != 1 {
 		t.Fatalf("activation close calls = %d, want one temporary close", closeCalls)
 	}
-	core.mu.RLock()
-	if core.getReplicatedApplyTable() == nil || core.getReplicatedApplyFile() == nil ||
-		core.getReplicatedCaptureTable() != nil || core.getReplicatedCaptureFile() != nil ||
-		core.getReplicatedApplyTable() == temporary[0] ||
-		!core.catalog.hasReplicatedApply() || len(core.retired) != 0 {
-		core.mu.RUnlock()
+	core.RLock()
+	if core.ReplicatedApplyTable() == nil || core.ReplicatedApplyFile() == nil ||
+		core.ReplicatedCaptureTable() != nil || core.ReplicatedCaptureFile() != nil ||
+		core.ReplicatedApplyTable() == temporary[0] ||
+		!core.Catalog().HasReplicatedApply() || core.RetiredLen() != 0 {
+		core.RUnlock()
 		t.Fatal("activation did not directly adopt the published hidden table with lazy capture")
 	}
-	core.mu.RUnlock()
-	core.closeTable = nil
+	core.RUnlock()
+	core.SetCloseTableHook(nil)
 	if err := claim.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -444,11 +444,11 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 			!errors.Is(err, ErrReplicatedApplyMismatch) {
 			t.Fatalf("reserved activation = %p,%+v,%v", claim, identity, err)
 		}
-		core := database.connector.db
-		core.mu.RLock()
-		defer core.mu.RUnlock()
-		if core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil ||
-			core.getReplicatedApplyFile() != nil {
+		core := t2aStoreOps(database)
+		core.RLock()
+		defer core.RUnlock()
+		if core.Catalog().HasReplicatedApply() || core.ReplicatedApplyTable() != nil ||
+			core.ReplicatedApplyFile() != nil {
 			t.Fatal("reserved name mutated apply catalog or storage ownership")
 		}
 	})
@@ -472,16 +472,17 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 		syncCalls := 0
 		wrong := identity
 		wrong.ValidationDigest[0] ^= 0x80
-		opened, err := openDatabaseWithShardStorePolicy(path, func(string) error {
+		// TODO(test-seam): OpenWithPolicySpec needs ExpectedReplicatedApply forwarding
+		opened, err := sqldriver.OpenWithPolicySpec(path, func(string) error {
 			syncCalls++
 			return nil
-		}, shardStoreOpenPolicy{
-			mode:                    shardStoreOpenReplicatedApplyExisting,
-			expectedReplicated:      base,
-			expectedReplicatedApply: wrong,
+		}, sqldriver.OpenPolicy{
+			Mode:                    sqldriver.ShardStoreOpenReplicatedApplyExisting,
+			ExpectedReplicated:      base,
+			ExpectedReplicatedApply: wrong,
 		})
 		if opened != nil {
-			_ = opened.closeTerminal()
+			_ = opened.Close()
 		}
 		if !errors.Is(err, ErrReplicatedApplyMismatch) || syncCalls != 0 {
 			t.Fatalf("exact mismatch = %v, sync calls=%d", err, syncCalls)
@@ -545,16 +546,16 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 				wrongApply, wrongBase := identity, base
 				test.mutate(&wrongApply, &wrongBase)
 				syncCalls = 0
-				opened, err := openDatabaseWithShardStorePolicy(path, func(string) error {
+				opened, err := sqldriver.OpenWithPolicySpec(path, func(string) error {
 					syncCalls++
 					return nil
-				}, shardStoreOpenPolicy{
-					mode:                    shardStoreOpenReplicatedApplyExisting,
-					expectedReplicated:      wrongBase,
-					expectedReplicatedApply: wrongApply,
+				}, sqldriver.OpenPolicy{
+					Mode:                    sqldriver.ShardStoreOpenReplicatedApplyExisting,
+					ExpectedReplicated:      wrongBase,
+					ExpectedReplicatedApply: wrongApply,
 				})
 				if opened != nil {
-					_ = opened.closeTerminal()
+					_ = opened.Close()
 				}
 				if err == nil || syncCalls != 0 {
 					t.Fatalf("pre-recovery mismatch = %v, sync calls=%d", err, syncCalls)
@@ -565,16 +566,16 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 		syncCalls = 0
 		wrongOptions := options
 		wrongOptions.MaxSessions++
-		opened, err = openDatabaseWithShardStorePolicy(path, func(string) error {
+		opened, err = sqldriver.OpenWithPolicySpec(path, func(string) error {
 			syncCalls++
 			return nil
-		}, shardStoreOpenPolicy{
-			mode:                      shardStoreOpenReplicatedApplySettlement,
-			expectedReplicated:        base,
-			expectedReplicatedOptions: wrongOptions,
+		}, sqldriver.OpenPolicy{
+			Mode:                      sqldriver.ShardStoreOpenReplicatedApplySettlement,
+			ExpectedReplicated:        base,
+			ExpectedReplicatedOptions: wrongOptions,
 		})
 		if opened != nil {
-			_ = opened.closeTerminal()
+			_ = opened.Close()
 		}
 		if !errors.Is(err, ErrReplicatedApplyMismatch) || syncCalls != 0 {
 			t.Fatalf("settlement mismatch = %v, sync calls=%d", err, syncCalls)
@@ -583,16 +584,16 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 		syncCalls = 0
 		wrongOptions = options
 		wrongOptions.Placement.Range.Start[0] = 1
-		opened, err = openDatabaseWithShardStorePolicy(path, func(string) error {
+		opened, err = sqldriver.OpenWithPolicySpec(path, func(string) error {
 			syncCalls++
 			return nil
-		}, shardStoreOpenPolicy{
-			mode:                      shardStoreOpenReplicatedApplySettlement,
-			expectedReplicated:        base,
-			expectedReplicatedOptions: wrongOptions,
+		}, sqldriver.OpenPolicy{
+			Mode:                      sqldriver.ShardStoreOpenReplicatedApplySettlement,
+			ExpectedReplicated:        base,
+			ExpectedReplicatedOptions: wrongOptions,
 		})
 		if opened != nil {
-			_ = opened.closeTerminal()
+			_ = opened.Close()
 		}
 		if !errors.Is(err, ErrReplicatedApplyMismatch) || syncCalls != 0 {
 			t.Fatalf("settlement placement mismatch = %v, sync calls=%d", err, syncCalls)

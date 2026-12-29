@@ -2,10 +2,12 @@ package driver
 
 import (
 	"context"
+	sqldriver "database/sql/driver"
 	"os"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
 
 // ShardStoreOpenMode identifies the catalog/store open policy used by OpenWithPolicy.
@@ -38,6 +40,7 @@ type (
 	ConnectorCore          = dbConnector
 	TableCore              = table
 	RetiredTable           = retiredTable
+	ViewMeta               = viewMeta
 	TxCore                 = tx
 	TxTableCore            = txTable
 	TxMutation             = txMutation
@@ -64,7 +67,13 @@ type DriverStoreOps interface {
 	SetTable(name string, t TableHost)
 	SetTableMeta(name string, meta *tableMeta)
 	RetiredLen() int
+	RetiredTables() []RetiredTable
 	AppendRetired(name, path, journal string, file *os.File, collection *durable.Table)
+	SettleDroppedTablesLocked() error
+	DirectorySyncFunc() func(string) error
+	SetDirectorySync(fn func(string) error)
+	SetCloseTableHook(fn func(*durable.Table) error)
+	SetAdoptTableHook(fn func(*durable.Table) error)
 	CloneTableForReplacementHost(orig TableHost, meta *tableMeta) TableHost
 	BuildReplacementStorageLockedHost(ctx context.Context, name string, old, candidate TableHost, copyDocuments bool) error
 	DiscardTableStorageLockedHost(name string, t TableHost) error
@@ -163,6 +172,36 @@ func (h driverStoreOps) RetiredLen() int {
 		return 0
 	}
 	return len(h.d.retired)
+}
+func (h driverStoreOps) RetiredTables() []RetiredTable {
+	if h.d == nil || len(h.d.retired) == 0 {
+		return nil
+	}
+	return append([]RetiredTable(nil), h.d.retired...)
+}
+func (h driverStoreOps) SettleDroppedTablesLocked() error {
+	return h.d.settleDroppedTablesLocked()
+}
+func (h driverStoreOps) DirectorySyncFunc() func(string) error {
+	if h.d == nil {
+		return nil
+	}
+	return h.d.syncDir
+}
+func (h driverStoreOps) SetDirectorySync(fn func(string) error) {
+	if h.d != nil {
+		h.d.syncDir = fn
+	}
+}
+func (h driverStoreOps) SetCloseTableHook(fn func(*durable.Table) error) {
+	if h.d != nil {
+		h.d.closeTable = fn
+	}
+}
+func (h driverStoreOps) SetAdoptTableHook(fn func(*durable.Table) error) {
+	if h.d != nil {
+		h.d.adoptTable = fn
+	}
 }
 func (h driverStoreOps) AppendRetired(name, path, journal string, file *os.File, collection *durable.Table) {
 	if h.d != nil {
@@ -331,20 +370,68 @@ func NewUint64Map[V any](hint int) uint64Map[V] {
 
 // Exported staging constructors and collection/path helpers for clusterdriver.
 func NewStagingDatabase(dataDir string, catalog *CatalogFile) *database {
+	return NewStagingDatabaseWithPath("", dataDir, catalog, nil)
+}
+
+func NewStagingDatabaseWithPath(path, dataDir string, catalog *CatalogFile, syncDir func(string) error) *database {
 	var c catalogFile
 	if catalog != nil {
 		c = *catalog
 	}
 	return &database{
+		path:    path,
 		dataDir: dataDir,
 		catalog: c,
 		tables:  newNameTable[*table](c.Tables.len()),
+		syncDir: syncDir,
 	}
 }
 
 func NewStagingTable(meta *tableMeta, schema *store.Schema, file *os.File, collection *durable.Table) *table {
 	return &table{meta: meta, schema: schema, file: file, collection: collection}
 }
+
+func NewStagingTableFull(
+	meta *tableMeta, schema *store.Schema,
+	primary vibejson.CompiledPointer, primaries []vibejson.CompiledPointer,
+	file *os.File, collection *durable.Table,
+) *table {
+	return &table{
+		meta: meta, schema: schema, primary: primary, primaries: primaries,
+		file: file, collection: collection,
+	}
+}
+
+func WrapStagingDatabase(d *database) *Database {
+	if d == nil {
+		return nil
+	}
+	return &Database{connector: &dbConnector{db: d}}
+}
+
+func DatabaseConnector(d *Database) sqldriver.Connector {
+	if d == nil || d.connector == nil {
+		return nil
+	}
+	return d.connector
+}
+
+func DatabaseFromConnector(c sqldriver.Connector) *Database {
+	dc, ok := c.(*dbConnector)
+	if !ok || dc == nil {
+		return nil
+	}
+	return &Database{connector: dc}
+}
+
+func (r RetiredTable) Name() string              { return r.name }
+func (r RetiredTable) Path() string              { return r.path }
+func (r RetiredTable) Journal() string           { return r.journal }
+func (r RetiredTable) File() *os.File            { return r.file }
+func (r RetiredTable) Collection() *durable.Table { return r.collection }
+func (r RetiredTable) Removed() bool             { return r.removed }
+
+const MaxCatalogJSONDepth = maxCatalogJSONDepth
 
 func NewRetiredTable(name, path, journal string, file *os.File, collection *durable.Table) retiredTable {
 	return retiredTable{name: name, path: path, journal: journal, file: file, collection: collection}

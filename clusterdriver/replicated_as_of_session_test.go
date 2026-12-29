@@ -151,9 +151,22 @@ func TestReplicatedAsOfReadSessionReconstructsHistoricalSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, streamed := readBothWays(t, p)
-		if got := strings.Join(rows, " "); streamed || got != `"a"|10| "b"|20| "c"|30|` {
-			t.Fatalf("%s = %s (streamed %v)", sql, got, streamed)
+		var cur Cursor
+		if err := p.QueryInto(ctx, nil, &cur); err != nil {
+			t.Fatal(err)
+		}
+		var rows []string
+		for cur.Next() {
+			var b strings.Builder
+			for i := range p.Columns() {
+				b.Write(cur.Cell(i).AppendJSON(nil))
+				b.WriteByte('|')
+			}
+			rows = append(rows, b.String())
+		}
+		_ = cur.Close()
+		if got := strings.Join(rows, " "); got != `"a"|10| "b"|20| "c"|30|` {
+			t.Fatalf("%s = %s", sql, got)
 		}
 		if err := p.Close(); err != nil {
 			t.Fatal(err)

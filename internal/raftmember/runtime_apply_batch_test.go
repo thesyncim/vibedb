@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -195,7 +194,7 @@ func memoryRuntimeAtApplyBoundary(
 				t.Fatalf("committed batch count = %d, want %d", progress.CommittedCount, len(commands))
 			}
 			return &Runtime{
-				wal: &raftstore.Store{}, database: &sqldriver.Database{},
+				wal: &raftstore.Store{}, database: &clusterdriver.Database{},
 				apply: &clusterdriver.ReplicatedApply{}, node: node,
 				identity: RuntimeIdentity{MemberID: 1},
 			}, machine

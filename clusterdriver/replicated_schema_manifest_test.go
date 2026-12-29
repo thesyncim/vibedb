@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/query"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -151,7 +152,7 @@ func TestReplicatedSchemaManifestRejectsMalformedAndOversizedIndexes(t *testing.
 func TestReplicatedSchemaManifestPointValidationGuards(t *testing.T) {
 	fixture := newReplicatedPointSessionFixture(t, `{"id":"a","value":10}`)
 	claim, core := fixture.claim, fixture.claim.database
-	base := core.catalog.getReplicatedShardStore()
+	base := catalogGetReplicatedShardStore(core.Catalog())
 	for _, test := range []struct {
 		name       string
 		mutate     func()
@@ -166,17 +167,17 @@ func TestReplicatedSchemaManifestPointValidationGuards(t *testing.T) {
 		}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			core.mu.Lock()
+			core.Lock()
 			oldBase, oldApply := base.Clone(), claim.identity
 			test.mutate()
-			core.catalog.setReplicatedShardStore(base)
+			setCatalogReplicatedShardStoreForTest(core.Catalog(), base)
 			validationErr := validateReplicatedApplyIdentity(claim.identity, *base)
-			core.mu.Unlock()
+			core.Unlock()
 			defer func() {
-				core.mu.Lock()
+				core.Lock()
 				*base, claim.identity = oldBase, oldApply
-				core.catalog.setReplicatedShardStore(&oldBase)
-				core.mu.Unlock()
+				setCatalogReplicatedShardStoreForTest(core.Catalog(), &oldBase)
+				core.Unlock()
 			}()
 			if test.validApply && validationErr != nil {
 				t.Fatalf("live-manifest test did not preserve valid apply identity: %v", validationErr)
@@ -212,14 +213,14 @@ func TestReplicatedSchemaManifestRejectsLocalUniqueIndex(t *testing.T) {
 // over identical names and paths, and the initial manifest builds with tin.
 func TestReplicatedSchemaManifestCarriesTinMethod(t *testing.T) {
 	tin := store.IndexDefinition{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin}
-	meta, err := compileReplicatedLocalIndex(tin)
+	meta, err := sqldriver.CompileReplicatedLocalIndex(tin)
 	if err != nil {
 		t.Fatalf("compile tin: %v", err)
 	}
-	if meta.Method != indexMethodTin || len(meta.Paths) != 1 || meta.Paths[0] != "/body" {
+	if meta.Method != sqldriver.IndexMethodTin || len(meta.Paths) != 1 || meta.Paths[0] != "/body" {
 		t.Fatalf("tin meta = %+v, want method tin over /body", meta)
 	}
-	exact, err := compileReplicatedLocalIndex(store.IndexDefinition{Name: "body_tin", Paths: []string{"/body"}})
+	exact, err := sqldriver.CompileReplicatedLocalIndex(store.IndexDefinition{Name: "body_tin", Paths: []string{"/body"}})
 	if err != nil {
 		t.Fatalf("compile exact: %v", err)
 	}
@@ -229,7 +230,7 @@ func TestReplicatedSchemaManifestCarriesTinMethod(t *testing.T) {
 	if replicatedLocalIndexDigest([]indexMeta{meta}) == replicatedLocalIndexDigest([]indexMeta{exact}) {
 		t.Fatal("tin and exact digests collide over identical names and paths")
 	}
-	if _, err := compileReplicatedLocalIndex(store.IndexDefinition{
+	if _, err := sqldriver.CompileReplicatedLocalIndex(store.IndexDefinition{
 		Name: "bad_tin", Paths: []string{"/a", "/b"}, Kind: store.IndexTin,
 	}); err == nil {
 		t.Fatal("two-path tin compiled")

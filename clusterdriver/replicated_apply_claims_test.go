@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -80,12 +81,13 @@ func TestReplicatedApplyObserverConservativelyPublishesUnknownOutcome(t *testing
 	// the durability contract this regression exercises.
 	restore := durable.InstallCheckpointGroupDecisionAppendFaultForFacadeTest()
 	t.Cleanup(restore)
-	clock := &database.connector.db.tables.get("docs").conflicts
-	before := clock.observe()
+	opsClaims := mustStoreOps(t, database)
+	tblClaims, _ := opsClaims.LookupTableHost("docs")
+	before := tblClaims.ConflictsObserve()
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(3), command); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("decision-append apply = %v, want unknown outcome", err)
 	}
-	if after := clock.observe(); after <= before {
+	if after := tblClaims.ConflictsObserve(); after <= before {
 		t.Fatalf("unknown publication did not advance conflict clock: before=%d after=%d",
 			before, after)
 	}
@@ -140,10 +142,10 @@ func TestReplicatedApplyNormalBatchPublishesNetNoopConflictUnion(t *testing.T) {
 		{Meta: testReplicatedApplyMeta(4), Data: put},
 		{Meta: testReplicatedApplyMeta(5), Data: deleteCommand},
 	}
-	core := database.connector.db
-	clock := &core.tables.get("docs").conflicts
-	beforeClock := clock.observe()
-	beforeStats := core.checkpointGroup.Stats()
+	core := mustStoreOps(t, database)
+	tblBatch, _ := core.LookupTableHost("docs")
+	beforeClock := tblBatch.ConflictsObserve()
+	beforeStats := core.CheckpointGroup().Stats()
 	witnesses := make([][32]byte, len(entries))
 	applied, publication, err := claim.ApplyNormalBatch(entries, witnesses)
 	if err != nil || applied != len(entries) || publication.Applied != 5 {
@@ -153,16 +155,16 @@ func TestReplicatedApplyNormalBatchPublishesNetNoopConflictUnion(t *testing.T) {
 		t.Fatalf("final batch witness = %x, want %x",
 			witnesses[len(entries)-1], publication.DataChainDigest)
 	}
-	if afterClock := clock.observe(); afterClock <= beforeClock {
+	if afterClock := tblBatch.ConflictsObserve(); afterClock <= beforeClock {
 		t.Fatalf("net-noop batch conflict clock = before %d after %d",
 			beforeClock, afterClock)
 	}
-	afterStats := core.checkpointGroup.Stats()
+	afterStats := core.CheckpointGroup().Stats()
 	if afterStats.TransactionHighWater != beforeStats.TransactionHighWater+1 ||
 		afterStats.Updates != beforeStats.Updates+1 {
 		t.Fatalf("batch group stats = before %+v after %+v", beforeStats, afterStats)
 	}
-	if _, found, err := core.tables.get("docs").collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := tblBatch.Durable().AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("net-noop user row = found %v, err %v", found, err)
 	}
 }
@@ -189,35 +191,35 @@ func TestReplicatedApplyNormalBatchClearsWitnessesOnEveryWrapperEarlyReturn(t *t
 		assertCleared(t, &ReplicatedApply{})
 	})
 
-	core := &database{}
+	core := sqldriver.DatabaseCoreStoreOps(&database{})
 	claim := &ReplicatedApply{database: core, machine: new(replicatedstate.Machine)}
-	core.setReplicatedApplyClaim(claim)
+	core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, claim)
 	t.Run("locked-check", func(t *testing.T) {
 		claim.closed = true
 		defer func() { claim.closed = false }()
 		assertCleared(t, claim)
 	})
 	t.Run("claim-mismatch", func(t *testing.T) {
-		core.mu.Lock()
-		owner := core.getReplicatedApplyClaim()
-		core.setReplicatedApplyClaim(nil)
-		core.mu.Unlock()
+		core.Lock()
+		owner := core.GetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim)
+		core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, nil)
+		core.Unlock()
 		defer func() {
-			core.mu.Lock()
-			core.setReplicatedApplyClaim(owner)
-			core.mu.Unlock()
+			core.Lock()
+			core.SetClusterSlot(sqldriver.ClusterSlotReplicatedApplyClaim, owner)
+			core.Unlock()
 		}()
 		assertCleared(t, claim)
 	})
 	t.Run("nil-machine", func(t *testing.T) {
-		core.mu.Lock()
+		core.Lock()
 		machine := claim.machine
 		claim.machine = nil
-		core.mu.Unlock()
+		core.Unlock()
 		defer func() {
-			core.mu.Lock()
+			core.Lock()
 			claim.machine = machine
-			core.mu.Unlock()
+			core.Unlock()
 		}()
 		assertCleared(t, claim)
 	})
@@ -239,34 +241,34 @@ func TestReplicatedApplyRetainsHiddenIncompleteClose(t *testing.T) {
 	if err := claim.Close(); err != nil {
 		t.Fatal(err)
 	}
-	core := database.connector.db
-	hidden := core.getReplicatedApplyTable()
-	hiddenFile := core.getReplicatedApplyFile()
+	core := mustStoreOps(t, database)
+	hidden := core.ReplicatedApplyTable()
+	hiddenFile := core.ReplicatedApplyFile()
 	injected := errors.New("injected retryable hidden close")
 	failed := false
-	core.closeTable = func(collection *durable.Table) error {
+	core.SetCloseTableHook(func(collection *durable.Table) error {
 		if collection == hidden && !failed {
 			failed = true
 			return injected
 		}
 		return collection.Close()
-	}
-	if err := core.close(); !errors.Is(err, injected) {
+	})
+	if err := core.Close(); !errors.Is(err, injected) {
 		t.Fatalf("first close = %v, want injected retryable error", err)
 	}
-	if core.closeCompleted() || core.getReplicatedApplyTable() != hidden ||
-		core.getReplicatedApplyFile() != hiddenFile {
+	if core.Closed() || core.ReplicatedApplyTable() != hidden ||
+		core.ReplicatedApplyFile() != hiddenFile {
 		t.Fatal("retryable hidden close dropped ownership")
 	}
 	if _, err := hiddenFile.Stat(); err != nil {
 		t.Fatalf("retained hidden descriptor: %v", err)
 	}
-	core.closeTable = nil
-	if err := core.close(); err != nil {
+	core.SetCloseTableHook(nil)
+	if err := core.Close(); err != nil {
 		t.Fatalf("retry hidden close: %v", err)
 	}
-	if !core.closeCompleted() || core.getReplicatedApplyTable() != nil ||
-		core.getReplicatedApplyFile() != nil {
+	if !core.Closed() || core.ReplicatedApplyTable() != nil ||
+		core.ReplicatedApplyFile() != nil {
 		t.Fatal("successful hidden close retained ownership")
 	}
 	if err := database.Close(); err != nil {
@@ -722,20 +724,20 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 		t, "capture-transaction-floor", true,
 	)
 	defer database.Close()
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get("docs")
-	if table == nil || table.collection == nil || table.meta == nil {
-		core.mu.RUnlock()
+	core := t2aStoreOps(database)
+	core.RLock()
+	table := t2aTableHost(core, "docs")
+	if table == nil || table.Durable() == nil || table.Meta() == nil {
+		core.RUnlock()
 		t.Fatal("prepared base table is unavailable")
 	}
 	base := ReplicatedShardStoreIdentity{
 		Format: ReplicatedShardStoreFormat, Binding: binding, LogID: local.LogID,
-		UserTable: "docs", UserStorage: table.meta.Storage,
-		UserPrimaryKeys: []string{table.meta.PrimaryKey},
+		UserTable: "docs", UserStorage: table.Meta().Storage,
+		UserPrimaryKeys: []string{table.Meta().PrimaryKey},
 		UserLimits: ReplicatedShardStoreLimits{
-			MaxKeyBytes:       table.collection.MaxKeyBytes(),
-			MaxDocumentBytes:  table.collection.MaxDocumentBytes(),
+			MaxKeyBytes:       table.Durable().MaxKeyBytes(),
+			MaxDocumentBytes:  table.Durable().MaxDocumentBytes(),
 			MaxBatchDocuments: replicatedMaxDistinctMutations,
 			MaxBatchBytes:     replicatedMaxBatchBytes,
 		},
@@ -746,7 +748,7 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 	base.Relations[0] = ReplicatedShardRelationIdentity{
 		Relation: 1, Kind: ReplicatedShardRelationJSON,
 		Table: base.UserTable, Storage: base.UserStorage, Limits: base.UserLimits,
-		LocalIndexDigest: replicatedLocalIndexDigest(table.meta.Indexes),
+		LocalIndexDigest: replicatedLocalIndexDigest(table.Meta().Indexes),
 	}
 	base.Relations[1] = ReplicatedShardRelationIdentity{
 		Relation: 2, Kind: ReplicatedShardRelationGlobalIndex,
@@ -757,7 +759,7 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 		MapperVersion: distribution.NativeMapperVersion,
 		BucketBits:    distribution.DefaultVirtualBucketBits,
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	base.RelationManifestDigest = replicatedRelationManifestDigest(base)
 	if err := validateReplicatedShardStoreIdentity(base); err != nil {
 		t.Fatalf("synthetic retained identity: %v", err)

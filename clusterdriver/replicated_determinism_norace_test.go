@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestReplicaTimedCheckAllocationFree(t *testing.T) {
 	v, key, row := employeeValidator(t)
-	v.meta = determinismMeta(schemaFieldMeta{Path: "/name"}, "'2002-01-01T00:00:00Z'::timestamptz > now()")
+	v.metaOps = sqldriver.AsTableMetaOps(determinismMeta(schemaFieldMeta{Path: "/name"}, "'2002-01-01T00:00:00Z'::timestamptz > now()"))
 	times := timesAt("2001-06-01T00:00:00Z")
 	validate := func() {
 		if got := v.ValidatePutAt(key, row, times); got != replicatedstate.MutationValidationAccept {

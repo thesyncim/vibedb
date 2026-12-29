@@ -9,7 +9,6 @@ import (
 	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -46,7 +45,7 @@ func TestLocalChildLifecycleRejectsActionBeforeExactCertifiedPredecessor(t *test
 		t.Fatal("missing child target")
 	}
 	lifecycle, err := NewLocalChildLifecycle(LocalChildLifecycleOptions{
-		Child: 1, Stage: new(clusterdriver.ReplicatedChildStage), Database: new(sqldriver.Database),
+		Child: 1, Stage: new(clusterdriver.ReplicatedChildStage), Database: new(clusterdriver.Database),
 		StaticBootstrap: new(pb.Snapshot), WALPath: filepath.Join(t.TempDir(), "child.wal"),
 		WALIdentity: target.WAL, TopologyRecoveryEpoch: target.TopologyRecoveryEpoch,
 		Authority: target.Authority, SQL: target.SQL,
@@ -71,7 +70,7 @@ func TestLocalChildLifecycleRequiresExactPlanTargetAndAbsoluteWAL(t *testing.T) 
 	plan, _, _, _ := testPlan(t)
 	target, _ := plan.Target(1)
 	options := LocalChildLifecycleOptions{
-		Child: 1, Stage: new(clusterdriver.ReplicatedChildStage), Database: new(sqldriver.Database),
+		Child: 1, Stage: new(clusterdriver.ReplicatedChildStage), Database: new(clusterdriver.Database),
 		StaticBootstrap: new(pb.Snapshot), WALPath: "relative.wal",
 		WALIdentity: target.WAL, TopologyRecoveryEpoch: target.TopologyRecoveryEpoch,
 		Authority: target.Authority, SQL: target.SQL,

@@ -52,7 +52,7 @@ func (o *aliasDynamicSchemaOwner) FenceCommittedSchemaGeneration(_ context.Conte
 }
 
 func (o *aliasDynamicSchemaOwner) InstallSchemaGeneration(
-	ctx context.Context, group raftmember.GroupKey, db *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	ctx context.Context, group raftmember.GroupKey, db *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	if err := o.dynamicSchemaOwner.InstallSchemaGeneration(ctx, group, db, apply, base, applyID); err != nil {

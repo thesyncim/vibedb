@@ -93,20 +93,21 @@ func rejectReplicatedStrictAllocationUnsupported(
 	if !errors.Is(err, storeio.ErrStrictAllocationUnsupported) {
 		return
 	}
-	if database == nil || database.connector == nil || database.connector.db == nil {
+	ops, hasOps := database.StoreOps()
+	if database == nil || !hasOps {
 		t.Fatalf("strict-allocation refusal lost the database owner: %v", err)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	table := core.tables.get("docs")
+	core := ops
+	core.RLock()
+	table, _ := core.LookupTableHost("docs")
 	invalid := !identity.IsZero() ||
-		core.catalog.hasReplicatedShardStore() || core.catalogWritePending ||
-		table == nil || table.meta.Materialized ||
-		table.meta.SealedRecoveryJournalBytes != 0 ||
-		table.collection != nil || table.file != nil ||
-		core.txnLog.Options() != (durable.TxnLogOptions{})
-	dataDir := core.dataDir
-	core.mu.RUnlock()
+		core.Catalog().HasReplicatedShardStore() || core.CatalogWritePending() ||
+		table == nil || table.Meta().Materialized ||
+		table.Meta().SealedRecoveryJournalBytes != 0 ||
+		table.Durable() != nil || table.File() != nil ||
+		core.TxnLog().Options() != (durable.TxnLogOptions{})
+	dataDir := core.DataDir()
+	core.RUnlock()
 	entries, readErr := os.ReadDir(dataDir)
 	_, markerErr := os.Stat(filepath.Join(dataDir, "txn.vtm"))
 	if invalid || readErr != nil || len(entries) != 0 || !os.IsNotExist(markerErr) {
@@ -147,11 +148,11 @@ func TestReplicatedShardStorePortableSealedBind(t *testing.T) {
 	if identity.Sidecars != canonicalReplicatedShardStoreSidecars() {
 		t.Fatalf("sealed sidecars = %+v", identity.Sidecars)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	table := core.tables.get("docs")
-	if table.collection == nil || !table.durableOptions().PortableSealedCapacity || !core.txnLog.Options().PortableCapacity {
+	core := mustStoreOps(t, database)
+	core.RLock()
+	defer core.RUnlock()
+	table, _ := core.LookupTableHost("docs")
+	if table.Durable() == nil || !table.DurableOptions().PortableSealedCapacity || !core.TxnLog().Options().PortableCapacity {
 		t.Fatal("RF3 bind did not select portable journals and transaction marker")
 	}
 }
@@ -292,7 +293,7 @@ func prepareReplicatedTestRoot(
 	}
 	// Fault hooks compare directory identities with the opened catalog's
 	// canonical path (macOS temporary directories may have a /var alias).
-	return database.connector.db.path, database, binding, local
+	return mustStoreOps(t, database).Path(), database, binding, local
 }
 
 func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
@@ -304,21 +305,21 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 		identity.Sidecars != canonicalReplicatedShardStoreSidecars() {
 		t.Fatalf("bound identity = %+v, local = %+v", identity, local)
 	}
-	core := database.connector.db
-	core.mu.RLock()
-	boundTable := core.tables.get("docs")
-	if boundTable == nil || !boundTable.meta.Materialized ||
-		boundTable.meta.Storage != identity.UserStorage ||
-		boundTable.meta.SealedRecoveryJournalBytes != ReplicatedUserRecoveryJournalBytes ||
-		boundTable.collection == nil ||
-		boundTable.collection.SealedRecoveryJournalBytes() != ReplicatedUserRecoveryJournalBytes ||
-		core.txnLog.Options() != (durable.TxnLogOptions{
+	core := mustStoreOps(t, database)
+	core.RLock()
+	boundTable, _ := core.LookupTableHost("docs")
+	if boundTable == nil || !boundTable.MetaOps().IsColumnar() && !boundTable.Meta().Materialized ||
+		boundTable.Meta().Storage != identity.UserStorage ||
+		boundTable.Meta().SealedRecoveryJournalBytes != ReplicatedUserRecoveryJournalBytes ||
+		boundTable.Durable() == nil ||
+		boundTable.Durable().SealedRecoveryJournalBytes() != ReplicatedUserRecoveryJournalBytes ||
+		core.TxnLog().Options() != (durable.TxnLogOptions{
 			Capacity: ReplicatedTransactionMarkerBytes, SealedCapacity: true, PortableCapacity: true,
 		}) {
-		core.mu.RUnlock()
+		core.RUnlock()
 		t.Fatalf("bound storage did not retain exact sealed sidecar profile")
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if retried, err := database.BindReplicatedShardStore(binding, "docs"); err != nil || !retried.Equal(identity) {
 		t.Fatalf("exact bind retry = %+v, %v; want %+v", retried, err, identity)
 	}
@@ -393,7 +394,7 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 	// Model a trusted replicated apply below the SQL surface, then prove reopen
 	// validates the frozen profile without incorrectly requiring the table to
 	// remain empty forever.
-	if _, err := reopened.connector.db.tables.get("docs").collection.Put(
+	if _, err := testTableDurable(mustStoreOps(t, reopened), "docs").Put(
 		[]byte("applied"), []byte(`{"id":"applied"}`),
 	); err != nil {
 		t.Fatalf("trusted test apply: %v", err)
@@ -506,12 +507,12 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 	}
 	for _, isolation := range []struct {
 		name  string
-		level IsolationLevel
+		level sqldriver.IsolationLevel
 	}{
-		{"read_committed", IsolationReadCommitted},
-		{"repeatable_read", IsolationRepeatableRead},
-		{"snapshot", IsolationSnapshot},
-		{"serializable", IsolationSerializable},
+		{"read_committed", sqldriver.IsolationReadCommitted},
+		{"repeatable_read", sqldriver.IsolationRepeatableRead},
+		{"snapshot", sqldriver.IsolationSnapshot},
+		{"serializable", sqldriver.IsolationSerializable},
 	} {
 		t.Run("typed_read_only_"+isolation.name, func(t *testing.T) {
 			if err := session.Begin(context.Background(), sqldriver.TxOptions{
@@ -543,7 +544,7 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 
 	// database/sql and its prepared-statement/transaction adapters retain the
 	// same typed fence; the runtime checks above are not a privileged path.
-	sqlDB := stdsql.OpenDB(reopened.connector)
+	sqlDB := stdsql.OpenDB(sqldriver.DatabaseConnector(reopened.Core()))
 	if _, err := sqlDB.ExecContext(context.Background(),
 		`INSERT INTO docs VALUES (?)`, []byte(`{"id":"database-sql"}`),
 	); !errors.Is(err, ErrDirectWriteFenced) {
@@ -612,13 +613,13 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 	t.Run("definite", func(t *testing.T) {
 		_, db, binding, _ := prepareReplicatedTestRoot(t, "definite", false)
 		defer db.Close()
-		core := db.connector.db
-		core.mu.RLock()
-		priorTable := core.tables.get("docs")
-		priorStorage := priorTable.meta.Storage
-		priorMarkerOptions := core.txnLog.Options()
-		priorEntries, readErr := os.ReadDir(core.dataDir)
-		core.mu.RUnlock()
+		core := mustStoreOps(t, db)
+		core.RLock()
+		priorTable, _ := core.LookupTableHost("docs")
+		priorStorage := priorTable.Meta().Storage
+		priorMarkerOptions := core.TxnLog().Options()
+		priorEntries, readErr := os.ReadDir(core.DataDir())
+		core.RUnlock()
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
@@ -633,18 +634,18 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 		if _, err := db.ReplicatedShardStoreIdentity(); !errors.Is(err, ErrReplicatedShardStoreUnbound) {
 			t.Fatalf("identity after definite failure = %v", err)
 		}
-		core.mu.RLock()
-		afterTable := core.tables.get("docs")
-		afterMarkerOptions := core.txnLog.Options()
-		published := core.catalog.getReplicatedShardStore()
-		core.mu.RUnlock()
-		afterEntries, readErr := os.ReadDir(core.dataDir)
+		core.RLock()
+		afterTable, _ := core.LookupTableHost("docs")
+		afterMarkerOptions := core.TxnLog().Options()
+		published := catalogGetReplicatedShardStore(core.Catalog())
+		core.RUnlock()
+		afterEntries, readErr := os.ReadDir(core.DataDir())
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
 		if afterMarkerOptions != priorMarkerOptions || published != nil ||
-			afterTable != priorTable || afterTable.meta.Storage != priorStorage ||
-			afterTable.meta.Materialized || afterTable.collection != nil || afterTable.file != nil ||
+			afterTable.Meta() != priorTable.Meta() || afterTable.Meta().Storage != priorStorage ||
+			afterTable.Meta().Materialized || afterTable.Durable() != nil || afterTable.File() != nil ||
 			len(afterEntries) != len(priorEntries) {
 			t.Fatalf(
 				"definite rollback retained state: options=%+v want=%+v published=%+v table=%+v entries=%d want=%d",
@@ -672,7 +673,7 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 		if !errors.Is(err, durable.ErrCommitOutcomeUnknown) || identity.IsZero() {
 			t.Fatalf("unknown hook bind = %+v, %v", identity, err)
 		}
-		markerPath := filepath.Join(db.connector.db.dataDir, "txn.vtm")
+		markerPath := filepath.Join(mustStoreOps(t, db).DataDir(), "txn.vtm")
 		if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
 			t.Fatalf("unknown catalog outcome minted transaction marker: %v", statErr)
 		}
@@ -687,12 +688,12 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 		wantMarkerSize := int64(2*storeio.TxnMarkerHeaderSize) +
 			int64(ReplicatedTransactionMarkerBytes)
 		if markerInfo.Size() != wantMarkerSize ||
-			db.connector.db.txnLog.Options() != (durable.TxnLogOptions{
+			mustStoreOps(t, db).TxnLog().Options() != (durable.TxnLogOptions{
 				Capacity: ReplicatedTransactionMarkerBytes, SealedCapacity: true, PortableCapacity: true,
 			}) {
 			t.Fatalf(
 				"exact retry marker = size %d options %+v; want size %d sealed profile",
-				markerInfo.Size(), db.connector.db.txnLog.Options(), wantMarkerSize,
+				markerInfo.Size(), mustStoreOps(t, db).TxnLog().Options(), wantMarkerSize,
 			)
 		}
 	})
@@ -700,8 +701,8 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 	t.Run("rename_then_directory_fence_unknown", func(t *testing.T) {
 		path, database, binding, local := prepareReplicatedTestRoot(t, "unknown", false)
 		injected := errors.New("directory fence failure")
-		core := database.connector.db
-		markerPath := filepath.Join(core.dataDir, "txn.vtm")
+		core := mustStoreOps(t, database)
+		markerPath := filepath.Join(core.DataDir(), "txn.vtm")
 		requireMarkerAbsent := func(label string) {
 			t.Helper()
 			if _, statErr := os.Lstat(markerPath); !os.IsNotExist(statErr) {
@@ -709,19 +710,19 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 			}
 		}
 		catalogParent := filepath.Clean(filepath.Dir(path))
-		core.syncDir = func(candidate string) error {
+		core.SetDirectorySync(func(candidate string) error {
 			if filepath.Clean(candidate) == catalogParent {
 				return injected
 			}
-			return syncDirectory(candidate)
-		}
+			return sqldriver.SyncDirectory(candidate)
+		})
 		identity, err := database.BindReplicatedShardStore(binding, "docs")
 		rejectReplicatedStrictAllocationUnsupported(t, database, identity, err)
 		if !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, injected) ||
 			identity.IsZero() {
 			t.Fatalf("unknown bind = %+v, %v", identity, err)
 		}
-		core.syncDir = nil
+		core.SetDirectorySync(nil)
 		if err := database.Close(); err != nil {
 			t.Fatalf("close unknown-outcome root: %v", err)
 		}
@@ -765,17 +766,17 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 		}
 		requireMarkerAbsent("wrong-binding settlement")
 		recoveryCalls := 0
-		if wrong, err := openDatabaseWithShardStorePolicy(path, func(string) error {
+		if wrong, err := sqldriver.OpenWithPolicySpec(path, func(string) error {
 			recoveryCalls++
 			return errors.New("recovery must not run")
-		}, shardStoreOpenPolicy{
-			mode:                        shardStoreOpenReplicatedSettlement,
-			expectedReplicated:          ReplicatedShardStoreIdentity{Binding: wrongBinding},
-			expectedReplicatedLogID:     local.LogID,
-			expectedReplicatedUserTable: "docs",
+		}, sqldriver.OpenPolicy{
+			Mode:                        sqldriver.ShardStoreOpenReplicatedSettlement,
+			ExpectedReplicated:          ReplicatedShardStoreIdentity{Binding: wrongBinding},
+			ExpectedReplicatedLogID:     local.LogID,
+			ExpectedReplicatedUserTable: "docs",
 		}); wrong != nil || !errors.Is(err, ErrReplicatedShardStoreIdentityMismatch) {
 			if wrong != nil {
-				_ = wrong.closeTerminal()
+				_ = wrong.Close()
 			}
 			t.Fatalf("private wrong-binding settlement = %v", err)
 		}
@@ -801,11 +802,11 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 func TestBindReplicatedShardStoreRejectsLivePreexistingMarker(t *testing.T) {
 	_, db, binding, _ := prepareReplicatedTestRoot(t, "preexisting-marker", false)
 	defer db.Close()
-	core := db.connector.db
-	priorTable := core.tables.get("docs")
-	priorStorage := priorTable.meta.Storage
-	priorOptions := core.txnLog.Options()
-	if err := core.txnLog.EnsureMinted(); err != nil {
+	core := mustStoreOps(t, db)
+	priorTable, _ := core.LookupTableHost("docs")
+	priorStorage := priorTable.Meta().Storage
+	priorOptions := core.TxnLog().Options()
+	if err := core.TxnLog().EnsureMinted(); err != nil {
 		t.Fatalf("mint ordinary marker fixture: %v", err)
 	}
 	persistCalls := 0
@@ -820,23 +821,24 @@ func TestBindReplicatedShardStoreRejectsLivePreexistingMarker(t *testing.T) {
 		!errors.Is(err, durable.ErrTransactionLogRecoveryRequired) {
 		t.Fatalf("bind with live ordinary marker = %+v, %v", identity, err)
 	}
-	if persistCalls != 0 || core.catalog.hasReplicatedShardStore() ||
-		core.tables.get("docs") != priorTable || priorTable.meta.Storage != priorStorage ||
-		priorTable.meta.Materialized || priorTable.collection != nil || priorTable.file != nil ||
-		core.txnLog.Options() != priorOptions {
+	afterLiveTable, _ := core.LookupTableHost("docs")
+	if persistCalls != 0 || core.Catalog().HasReplicatedShardStore() ||
+		afterLiveTable.Meta() != priorTable.Meta() || priorTable.Meta().Storage != priorStorage ||
+		priorTable.Meta().Materialized || priorTable.Durable() != nil || priorTable.File() != nil ||
+		core.TxnLog().Options() != priorOptions {
 		t.Fatalf(
 			"live-marker refusal mutated state: persist=%d catalog=%+v table=%+v options=%+v",
-			persistCalls, core.catalog.getReplicatedShardStore(), priorTable, core.txnLog.Options(),
+			persistCalls, catalogGetReplicatedShardStore(core.Catalog()), priorTable, core.TxnLog().Options(),
 		)
 	}
-	if _, statErr := os.Stat(filepath.Join(core.dataDir, "txn.vtm")); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(core.DataDir(), "txn.vtm")); statErr != nil {
 		t.Fatalf("live-marker refusal removed marker: %v", statErr)
 	}
 }
 
 func TestBindReplicatedShardStoreMarkerMintResidueSettlesExactly(t *testing.T) {
 	path, database, binding, local := prepareReplicatedTestRoot(t, "marker-mint-residue", false)
-	core := database.connector.db
+	core := mustStoreOps(t, database)
 	storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{
 		Phase: storeio.TxnMarkerFaultCreateParentDirSync,
 	})
@@ -856,26 +858,26 @@ func TestBindReplicatedShardStoreMarkerMintResidueSettlesExactly(t *testing.T) {
 		t.Fatalf("post-catalog marker mint fault = %+v, %v; fired=%t",
 			identity, err, storeio.TxnMarkerCreateFaulted())
 	}
-	markerPath := filepath.Join(core.dataDir, "txn.vtm")
+	markerPath := filepath.Join(core.DataDir(), "txn.vtm")
 	markerInfo, statErr := os.Stat(markerPath)
 	if statErr != nil {
 		t.Fatalf("valid marker mint residue is absent: %v", statErr)
 	}
 	wantMarkerSize := int64(2*storeio.TxnMarkerHeaderSize) +
 		int64(ReplicatedTransactionMarkerBytes)
-	core.mu.RLock()
-	published := core.catalog.getReplicatedShardStore()
-	table := core.tables.get("docs")
+	core.RLock()
+	published := catalogGetReplicatedShardStore(core.Catalog())
+	table, _ := core.LookupTableHost("docs")
 	publishedExactly := published != nil && published.Equal(identity) &&
-		table != nil && table.meta.Materialized &&
-		table.meta.Storage == identity.UserStorage &&
-		table.meta.SealedRecoveryJournalBytes == ReplicatedUserRecoveryJournalBytes &&
-		table.collection != nil &&
-		table.collection.SealedRecoveryJournalBytes() == ReplicatedUserRecoveryJournalBytes &&
-		core.txnLog.Options() == (durable.TxnLogOptions{
+		table != nil && table.Meta().Materialized &&
+		table.Meta().Storage == identity.UserStorage &&
+		table.Meta().SealedRecoveryJournalBytes == ReplicatedUserRecoveryJournalBytes &&
+		table.Durable() != nil &&
+		table.Durable().SealedRecoveryJournalBytes() == ReplicatedUserRecoveryJournalBytes &&
+		core.TxnLog().Options() == (durable.TxnLogOptions{
 			Capacity: ReplicatedTransactionMarkerBytes, SealedCapacity: true, PortableCapacity: true,
 		})
-	core.mu.RUnlock()
+	core.RUnlock()
 	if !publishedExactly || markerInfo.Size() != wantMarkerSize {
 		t.Fatalf(
 			"marker mint failure did not retain the exact published recovery identity: published=%+v size=%d want=%d",
@@ -897,11 +899,11 @@ func TestBindReplicatedShardStoreMarkerMintResidueSettlesExactly(t *testing.T) {
 		t.Fatalf("settle valid marker mint residue = %+v, %v; want %+v",
 			settledIdentity, err, identity)
 	}
-	settledCore := settled.connector.db
-	if settledCore.txnLog.Options() != (durable.TxnLogOptions{
+	settledCore := mustStoreOps(t, settled)
+	if settledCore.TxnLog().Options() != (durable.TxnLogOptions{
 		Capacity: ReplicatedTransactionMarkerBytes, SealedCapacity: true, PortableCapacity: true,
 	}) {
-		t.Fatalf("settled marker options = %+v", settledCore.txnLog.Options())
+		t.Fatalf("settled marker options = %+v", settledCore.TxnLog().Options())
 	}
 	settledInfo, err := os.Stat(markerPath)
 	if err != nil || settledInfo.Size() != wantMarkerSize {

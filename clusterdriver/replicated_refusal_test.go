@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -29,15 +30,14 @@ func testRefusalValidator(t testing.TB) (*replicatedSQLMutationValidator, []byte
 		UserPrimaryKeys: []string{"/id"},
 		UserLimits:      ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 4096},
 	}
-	tbl := &table{
-		primary: primary,
-		schema:  schema,
-		meta: &tableMeta{
+	tbl := sqldriver.AsTableHost(sqldriver.NewStagingTableFull(
+		&tableMeta{
 			PrimaryKey: "/id",
 			Checks:     []string{"qty > 0"},
 			CheckNames: []string{"qty_positive"},
 		},
-	}
+		schema, primary, nil, nil, nil,
+	))
 	v := newReplicatedSQLMutationValidator(identity, tbl, testReplicatedApplyOptions().Placement)
 	goodDoc := []byte(`{"id":"employee-0001","name":"ok","qty":5}`)
 	badCheck := []byte(`{"id":"employee-0001","name":"bad","qty":-1}`)

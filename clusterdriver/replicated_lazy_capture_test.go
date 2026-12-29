@@ -94,16 +94,16 @@ func TestReplicatedApplyLazyCaptureZeroFilesBeforeSplit(t *testing.T) {
 				t.Fatalf("InstallSnapshot: %v", err)
 			}
 
-			core := db.connector.db
+			core, _ := db.StoreOps()
 			tablesDir := path + ".tables"
 			capturePath := filepath.Join(tablesDir, identity.CaptureStorage+".vjc")
 			captureJournalPath := durable.RecoveryJournalPath(capturePath)
 
-			core.mu.RLock()
-			capCol := core.getReplicatedCaptureTable()
-			capFile := core.getReplicatedCaptureFile()
-			isWALBacked := core.checkpointGroup != nil && core.checkpointGroup.IsWALBacked()
-			core.mu.RUnlock()
+			core.RLock()
+			capCol := core.ReplicatedCaptureTable()
+			capFile := core.ReplicatedCaptureFile()
+			isWALBacked := core.CheckpointGroup() != nil && core.CheckpointGroup().IsWALBacked()
+			core.RUnlock()
 			if capCol != nil || capFile != nil {
 				t.Fatalf("fresh shard eagerly created capture handle: col=%p file=%p", capCol, capFile)
 			}

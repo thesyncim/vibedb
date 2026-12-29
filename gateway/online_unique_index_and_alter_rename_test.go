@@ -354,7 +354,7 @@ func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]b
 
 	type replicaHandle struct {
 		dir   string
-		db    *sqldriver.Database
+		db    *clusterdriver.Database
 		base  clusterdriver.ReplicatedShardStoreIdentity
 		apply *clusterdriver.ReplicatedApply
 	}
