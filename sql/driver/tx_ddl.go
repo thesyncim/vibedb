@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,9 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibemem/memlife"
@@ -145,26 +144,31 @@ type ddlTableRecord struct {
 }
 
 const (
-	ddlViewHasBase uint8 = 1 << iota
-	ddlViewCreated
-	ddlViewDropped
+	ddlMetaHasBase uint8 = 1 << iota
+	ddlMetaCreated
+	ddlMetaDropped
 )
 
-type ddlViewRecord struct {
+type ddlMetaRecord[T any] struct {
 	flags uint8
-	base  *viewMeta
+	base  *T
 }
 
 const (
-	ddlGraphHasBase uint8 = 1 << iota
-	ddlGraphCreated
-	ddlGraphDropped
+	ddlViewHasBase = ddlMetaHasBase
+	ddlViewCreated = ddlMetaCreated
+	ddlViewDropped = ddlMetaDropped
 )
 
-type ddlPropGraphRecord struct {
-	flags uint8
-	base  *propertyGraphMeta
-}
+type ddlViewRecord = ddlMetaRecord[viewMeta]
+
+const (
+	ddlGraphHasBase = ddlMetaHasBase
+	ddlGraphCreated = ddlMetaCreated
+	ddlGraphDropped = ddlMetaDropped
+)
+
+type ddlPropGraphRecord = ddlMetaRecord[propertyGraphMeta]
 
 const (
 	ddlSeqHasBase uint8 = 1 << iota
@@ -194,29 +198,8 @@ type txDDLState struct {
 }
 
 type txTableDDLSnapshot struct {
-	incarnation       *table
-	origIncarnation   *table
-	snapshot          *durable.Snapshot
-	writes            txWriteSet
-	primaryKey        string
-	primaryKeys       []string
-	primary           vibejson.CompiledPointer
-	schema            *store.Schema
-	uniqueIndexes     []indexMeta
-	limits            durable.Options
-	batchDocuments    int
-	batchBytes        int
-	conflicts         *txConflictClock
-	conflictRevision  uint64
-	statementRevision uint64
-	serialReadCoarse  bool
-	serialReadSet     *bytemap.Set
-	serialReadOrder   []string
-	serialReadBytes   int
-	stagedBytes       int
-	highWaterKeys     int
-	highWaterBytes    int
-	truncated         bool
+	state           *txTable
+	origIncarnation *table
 }
 
 type txTableDDLSnapshotEntry struct {
@@ -279,13 +262,84 @@ func (ddl *txDDLState) setTableInfo(name string, info txShadowTableMeta) {
 	rec.info = info
 }
 
-func (ddl *txDDLState) markTableAltered(name string) {
-	info, hasInfo := ddl.tableInfo(name)
-	if !hasInfo {
-		info = txShadowTableMeta{originName: name}
+func (ddl *txDDLState) tableInfoOrOrigin(name string) txShadowTableMeta {
+	if info, ok := ddl.tableInfo(name); ok {
+		return info
 	}
+	return txShadowTableMeta{originName: name}
+}
+
+func (ddl *txDDLState) markTableAltered(name string) {
+	info := ddl.tableInfoOrOrigin(name)
 	info.altered = true
 	ddl.setTableInfo(name, info)
+}
+
+func (t *tx) truncateShadowTableLocked(ddl *txDDLState, name string, state *txTable) {
+	if state.snapshot != nil {
+		ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, state.snapshot)
+	}
+	state.truncated = true
+	state.writes.clear()
+	state.stagedBytes = 0
+}
+
+func (t *tx) installNewShadowTable(name string, state *txTable) {
+	t.ensureTables()
+	state.overlaySource = query.NewFileOverlaySource(state)
+	t.tables.set(name, state)
+	t.attachTableToSavepoints(state)
+	ddl := t.ensureDDLState()
+	ddl.unmarkTableDropped(name)
+	ddl.setTableInfo(name, txShadowTableMeta{originName: ""})
+	ddl.opCount++
+}
+
+func (t *tx) prepareDDLTableChangeLocked(ctx context.Context, name string) (*txTable, *table, error) {
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, nil, err
+	}
+	state, err := t.ensureShadowTableMaterializedLocked(ctx, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.recordBaseTableLocked(name)
+	return state, state.incarnation.cloneShadow(), nil
+}
+
+func (t *tx) applyDDLTableChange(name string, state *txTable, nextTable *table, nextLimits durable.Options) {
+	ddl := t.ensureDDLState()
+	state.incarnation = nextTable
+	state.schema = nextTable.schema
+	state.uniqueIndexes = cloneUniqueIndexMeta(nextTable.meta.Indexes)
+	state.limits = nextLimits
+	ddl.markTableAltered(name)
+	ddl.opCount++
+}
+
+func isTxDDLKind(kind query.DMLKind) bool {
+	switch kind {
+	case query.DDLCreateTable, query.DDLCreateIndex, query.DDLAlterTable, query.DDLDropTable,
+		query.DDLTruncate, query.DDLDropIndex:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *tx) ensureSeqRecordLocked(name string) *ddlSeqRecord {
+	t.recordBaseSequenceLocked(name)
+	return t.ensureDDLState().seqs.getOrAdd(name)
+}
+
+func (t *tx) checkWritableDDL(ctx context.Context) error {
+	if t.done {
+		return errors.New("vibedb: transaction is finished")
+	}
+	if t.refusesWrites() {
+		return ErrReadOnlyTransaction
+	}
+	return contextCheckpoint(ctx)
 }
 
 func (t *tx) dropShadowTableEntry(ddl *txDDLState, name string, cascade bool) {
@@ -309,11 +363,15 @@ func (t *tx) dropShadowTableEntry(ddl *txDDLState, name string, cascade bool) {
 	ddl.markTableDropped(name)
 }
 
-func (t *tx) validateTableDDLTargetLocked(tree *sqlast.Statement, name string, ifExists bool) (*table, bool, error) {
+func (t *tx) checkNotViewOrGraphTargetLocked(tree *sqlast.Statement, name string) error {
 	if _, isView := t.views.find(name); isView {
-		return nil, false, wrongViewTableTarget(tree, t.views)
+		return wrongViewTableTarget(tree, t.views)
 	}
-	if err := wrongPropertyGraphTableTarget(tree, t.effectivePropertyGraphsLocked()); err != nil {
+	return wrongPropertyGraphTableTarget(tree, t.effectivePropertyGraphsLocked())
+}
+
+func (t *tx) validateTableDDLTargetLocked(tree *sqlast.Statement, name string, ifExists bool) (*table, bool, error) {
+	if err := t.checkNotViewOrGraphTargetLocked(tree, name); err != nil {
 		return nil, false, err
 	}
 	tbl, ok := t.effectiveTableLocked(name)
@@ -350,16 +408,22 @@ func (ddl *txDDLState) isTableDropped(name string) bool {
 	return ok && rec.flags&ddlTableDropped != 0
 }
 
+func (ddl *txDDLState) markMetaCreated(recFlags *uint8) {
+	*recFlags |= ddlMetaCreated
+	*recFlags &^= ddlMetaDropped
+}
+
+func (ddl *txDDLState) markMetaDropped(recFlags *uint8) {
+	*recFlags &^= ddlMetaCreated
+	*recFlags |= ddlMetaDropped
+}
+
 func (ddl *txDDLState) markViewCreated(name string) {
-	rec := ddl.views.getOrAdd(name)
-	rec.flags |= ddlViewCreated
-	rec.flags &^= ddlViewDropped
+	ddl.markMetaCreated(&ddl.views.getOrAdd(name).flags)
 }
 
 func (ddl *txDDLState) markViewDropped(name string) {
-	rec := ddl.views.getOrAdd(name)
-	rec.flags &^= ddlViewCreated
-	rec.flags |= ddlViewDropped
+	ddl.markMetaDropped(&ddl.views.getOrAdd(name).flags)
 }
 
 func (ddl *txDDLState) viewChanged(name string) bool {
@@ -371,15 +435,11 @@ func (ddl *txDDLState) viewChanged(name string) bool {
 }
 
 func (ddl *txDDLState) markGraphCreated(name string) {
-	rec := ddl.graphs.getOrAdd(name)
-	rec.flags |= ddlGraphCreated
-	rec.flags &^= ddlGraphDropped
+	ddl.markMetaCreated(&ddl.graphs.getOrAdd(name).flags)
 }
 
 func (ddl *txDDLState) markGraphDropped(name string) {
-	rec := ddl.graphs.getOrAdd(name)
-	rec.flags &^= ddlGraphCreated
-	rec.flags |= ddlGraphDropped
+	ddl.markMetaDropped(&ddl.graphs.getOrAdd(name).flags)
 }
 
 func (ddl *txDDLState) shadowSequence(name string) *localSequence {
@@ -722,63 +782,58 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 }
 
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
+	return t.captureDDLSavepointFrom(frame)
+}
+
+func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
+	return t.captureDDLSavepointFrom(nil)
+}
+
+func (t *tx) captureDDLSavepointFrom(frame *savepointFrame) *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
-		opCount:        0,
 		views:          t.views.snapshot(),
 		propertyGraphs: t.propertyGraphs.snapshot(),
 		tables:         make([]txTableDDLSnapshotEntry, 0, t.tables.len()),
+	}
+	if frame == nil {
+		if ddl := t.ddl; ddl != nil {
+			backup.opCount = ddl.opCount
+			backup.tableRecords = ddl.tables.clone()
+			backup.viewRecords = ddl.views.clone()
+			backup.graphRecords = ddl.graphs.clone()
+			backup.seqRecords = ddl.seqs.clone()
+			backup.viewsCloned = ddl.viewsCloned
+			backup.propertyGraphsCloned = ddl.propertyGraphsCloned
+		}
 	}
 	for name, state := range t.tables.all {
 		if state == nil {
 			continue
 		}
 		snap := state.cloneForDDLSavepoint(t.isShadowManagedTable(name))
-		if mark := frame.tableMark(name); mark != nil {
-			// Rewind cloned pending/order back to the exact state at frame.
-			snap.writes.truncate(mark.orderLen)
-			if mark.undo != nil {
-				mark.undo.Iterate(func(keyBytes []byte, prev txMutation) bool {
-					if entry, ok := snap.writes.entry(byteview.String(keyBytes)); ok {
-						entry.existed = prev.existed
-						entry.remove = prev.remove
-						entry.conflictRevision = prev.conflictRevision
-						if prev.remove {
-							entry.bytes = nil
-						} else {
-							entry.bytes = append([]byte(nil), prev.document()...)
+		if frame != nil {
+			if mark := frame.tableMark(name); mark != nil {
+				// Rewind cloned pending/order back to the exact state at frame.
+				snap.state.writes.truncate(mark.orderLen)
+				if mark.undo != nil {
+					mark.undo.Iterate(func(keyBytes []byte, prev txMutation) bool {
+						if entry, ok := snap.state.writes.entry(byteview.String(keyBytes)); ok {
+							entry.existed = prev.existed
+							entry.remove = prev.remove
+							entry.conflictRevision = prev.conflictRevision
+							if prev.remove {
+								entry.bytes = nil
+							} else {
+								entry.bytes = append([]byte(nil), prev.document()...)
+							}
 						}
-					}
-					return true
-				})
+						return true
+					})
+				}
+				snap.state.stagedBytes = mark.stagedBytes
 			}
-			snap.stagedBytes = mark.stagedBytes
 		}
 		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: snap})
-	}
-	return backup
-}
-
-func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
-	ddl := t.ddl
-	backup := &txSavepointDDLBackup{
-		views:          t.views.snapshot(),
-		propertyGraphs: t.propertyGraphs.snapshot(),
-		tables:         make([]txTableDDLSnapshotEntry, 0, t.tables.len()),
-	}
-	if ddl != nil {
-		backup.opCount = ddl.opCount
-		backup.tableRecords = ddl.tables.clone()
-		backup.viewRecords = ddl.views.clone()
-		backup.graphRecords = ddl.graphs.clone()
-		backup.seqRecords = ddl.seqs.clone()
-		backup.viewsCloned = ddl.viewsCloned
-		backup.propertyGraphsCloned = ddl.propertyGraphsCloned
-	}
-	for name, state := range t.tables.all {
-		if state == nil {
-			continue
-		}
-		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: state.cloneForDDLSavepoint(t.isShadowManagedTable(name))})
 	}
 	return backup
 }
@@ -820,41 +875,45 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	for i := range backup.tables {
 		name := backup.tables[i].name
 		snap := &backup.tables[i].snap
-		inc := snap.incarnation.cloneShadow()
+		inc := snap.state.incarnation.cloneShadow()
 		if snap.origIncarnation != nil {
 			if _, managed := ddl.tableInfo(name); !managed {
 				inc = snap.origIncarnation
 			}
 		}
-		st := &txTable{
-			name:              name,
-			incarnation:       inc,
-			snapshot:          snap.snapshot,
-			writes:            snap.writes.cloneHeap(),
-			primaryKey:        snap.primaryKey,
-			primaryKeys:       slices.Clone(snap.primaryKeys),
-			primary:           snap.primary,
-			schema:            snap.schema,
-			uniqueIndexes:     cloneIndexMeta(snap.uniqueIndexes),
-			limits:            snap.limits,
-			batchDocuments:    snap.batchDocuments,
-			batchBytes:        snap.batchBytes,
-			conflicts:         snap.conflicts,
-			conflictRevision:  snap.conflictRevision,
-			statementRevision: snap.statementRevision,
-			serialReadCoarse:  snap.serialReadCoarse,
-			serialReadSet:     cloneBytemapSet(snap.serialReadSet),
-			serialReadOrder:   slices.Clone(snap.serialReadOrder),
-			serialReadBytes:   snap.serialReadBytes,
-			stagedBytes:       snap.stagedBytes,
-			highWaterKeys:     snap.highWaterKeys,
-			highWaterBytes:    snap.highWaterBytes,
-			truncated:         snap.truncated,
-		}
+		st := cloneDDLSavepointTable(snap.state, name, inc)
 		st.overlaySource = query.NewFileOverlaySource(st)
 		restoredTables.set(name, st)
 	}
 	t.tables = restoredTables
+}
+
+func cloneDDLSavepointTable(src *txTable, name string, inc *table) *txTable {
+	return &txTable{
+		name:              name,
+		incarnation:       inc,
+		snapshot:          src.snapshot,
+		writes:            src.writes.cloneHeap(),
+		primaryKey:        src.primaryKey,
+		primaryKeys:       slices.Clone(src.primaryKeys),
+		primary:           src.primary,
+		schema:            src.schema,
+		uniqueIndexes:     cloneIndexMeta(src.uniqueIndexes),
+		limits:            src.limits,
+		batchDocuments:    src.batchDocuments,
+		batchBytes:        src.batchBytes,
+		conflicts:         src.conflicts,
+		conflictRevision:  src.conflictRevision,
+		statementRevision: src.statementRevision,
+		serialReadCoarse:  src.serialReadCoarse,
+		serialReadSet:     cloneBytemapSet(src.serialReadSet),
+		serialReadOrder:   slices.Clone(src.serialReadOrder),
+		serialReadBytes:   src.serialReadBytes,
+		stagedBytes:       src.stagedBytes,
+		highWaterKeys:     src.highWaterKeys,
+		highWaterBytes:    src.highWaterBytes,
+		truncated:         src.truncated,
+	}
 }
 
 func cloneBytemapSet(src *bytemap.Set) *bytemap.Set {
@@ -875,29 +934,8 @@ func (state *txTable) cloneForDDLSavepoint(managed bool) txTableDDLSnapshot {
 		orig = state.incarnation
 	}
 	return txTableDDLSnapshot{
-		incarnation:       state.incarnation.cloneShadow(),
-		origIncarnation:   orig,
-		snapshot:          state.snapshot,
-		writes:            state.writes.cloneHeap(),
-		primaryKey:        state.primaryKey,
-		primaryKeys:       slices.Clone(state.primaryKeys),
-		primary:           state.primary,
-		schema:            state.schema,
-		uniqueIndexes:     cloneIndexMeta(state.uniqueIndexes),
-		limits:            state.limits,
-		batchDocuments:    state.batchDocuments,
-		batchBytes:        state.batchBytes,
-		conflicts:         state.conflicts,
-		conflictRevision:  state.conflictRevision,
-		statementRevision: state.statementRevision,
-		serialReadCoarse:  state.serialReadCoarse,
-		serialReadSet:     cloneBytemapSet(state.serialReadSet),
-		serialReadOrder:   slices.Clone(state.serialReadOrder),
-		serialReadBytes:   state.serialReadBytes,
-		stagedBytes:       state.stagedBytes,
-		highWaterKeys:     state.highWaterKeys,
-		highWaterBytes:    state.highWaterBytes,
-		truncated:         state.truncated,
+		state:           cloneDDLSavepointTable(state, state.name, state.incarnation.cloneShadow()),
+		origIncarnation: orig,
 	}
 }
 
@@ -966,49 +1004,21 @@ func (t *tx) shadowViewsInfoLocked() []ViewInfo {
 
 func (t *tx) hasReferencingShadowForeignKeysLocked(tableName string) bool {
 	found := false
-	t.forEachEffectiveTableLocked(func(_ string, tbl *table) bool {
-		if tbl.meta == nil {
-			return true
-		}
-		for _, fk := range tbl.meta.ForeignKeys {
-			if fk.RefTable == tableName {
-				found = true
-				return false
-			}
-		}
-		return true
+	t.forEachReferencingFKLocked(tableName, false, func(string, foreignKeyMeta) bool {
+		found = true
+		return false
 	})
 	return found
 }
 
 func (t *tx) referencingShadowForeignKeysLocked(targetTable string) []referencingFK {
-	type childEntry struct {
-		name string
-		tbl  *table
-	}
-	var children []childEntry
-	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
-		if tbl.meta == nil || len(tbl.meta.ForeignKeys) == 0 {
-			return true
-		}
-		for i := range tbl.meta.ForeignKeys {
-			if tbl.meta.ForeignKeys[i].RefTable == targetTable {
-				children = append(children, childEntry{name: name, tbl: tbl})
-				break
-			}
-		}
+	var out []referencingFK
+	t.forEachReferencingFKLocked(targetTable, false, func(childName string, fk foreignKeyMeta) bool {
+		out = append(out, referencingFK{childTable: childName, fk: fk})
 		return true
 	})
-	slices.SortFunc(children, func(a, b childEntry) int {
-		return strings.Compare(a.name, b.name)
+	slices.SortFunc(out, func(a, b referencingFK) int {
+		return strings.Compare(a.childTable, b.childTable)
 	})
-	var out []referencingFK
-	for _, child := range children {
-		for _, fk := range child.tbl.meta.ForeignKeys {
-			if fk.RefTable == targetTable {
-				out = append(out, referencingFK{childTable: child.name, fk: fk})
-			}
-		}
-	}
 	return out
 }

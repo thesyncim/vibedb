@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
-	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
@@ -20,20 +19,14 @@ func (t *tx) execViewDDL(
 	ctx context.Context,
 	prepared *preparedViewDDL,
 ) (sqldriver.Result, error) {
-	if t.done {
-		return nil, errors.New("vibedb: transaction is finished")
+	if err := t.checkWritableDDL(ctx); err != nil {
+		return nil, err
 	}
 	if prepared == nil {
 		return nil, fmt.Errorf("vibedb: missing prepared view DDL")
 	}
 	if prepared.analyze != nil {
 		return nil, ErrDDLInTransaction
-	}
-	if t.refusesWrites() {
-		return nil, ErrReadOnlyTransaction
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, err
 	}
 	if prepared.create != nil {
 		if prepared.create.Materialized {
@@ -222,11 +215,9 @@ func (t *tx) stageCreateMaterializedView(
 		d.mu.RUnlock()
 		return nil, err
 	}
-	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(name)
 	d.mu.RUnlock()
 
-	t.ensureTables()
 	state := &txTable{
 		name:        name,
 		incarnation: candidate,
@@ -234,17 +225,12 @@ func (t *tx) stageCreateMaterializedView(
 		primary:     primary,
 		limits:      limits,
 	}
-	state.overlaySource = query.NewFileOverlaySource(state)
 	for _, doc := range docs {
 		if err := t.stageKnown(state, doc.key, doc.document, false, false); err != nil {
 			return nil, err
 		}
 	}
-	t.tables.set(name, state)
-	t.attachTableToSavepoints(state)
-	ddl.unmarkTableDropped(name)
-	ddl.setTableInfo(name, txShadowTableMeta{originName: ""})
-	ddl.opCount++
+	t.installNewShadowTable(name, state)
 	return result{}, nil
 }
 
@@ -323,24 +309,16 @@ func (t *tx) stageRefreshMaterializedView(
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(name)
 
-	if state.snapshot != nil {
-		ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, state.snapshot)
-	}
 	nextTable := state.incarnation.cloneShadow()
 	nextTable.meta.MaterializedView.Populated = !refresh.WithNoData
 	state.incarnation = nextTable
-	state.truncated = true
-	state.writes.clear()
-	state.stagedBytes = 0
+	t.truncateShadowTableLocked(ddl, name, state)
 	for _, doc := range docs {
 		if err := t.stageKnown(state, doc.key, doc.document, false, false); err != nil {
 			return nil, err
 		}
 	}
-	info, hasInfo := ddl.tableInfo(name)
-	if !hasInfo {
-		info = txShadowTableMeta{originName: name}
-	}
+	info := ddl.tableInfoOrOrigin(name)
 	info.altered = true
 	info.truncated = true
 	ddl.setTableInfo(name, info)
@@ -354,17 +332,11 @@ func (t *tx) execSequenceDDL(
 	ctx context.Context,
 	prepared *preparedSequenceDDL,
 ) (sqldriver.Result, error) {
-	if t.done {
-		return nil, errors.New("vibedb: transaction is finished")
+	if err := t.checkWritableDDL(ctx); err != nil {
+		return nil, err
 	}
 	if prepared == nil {
 		return nil, fmt.Errorf("vibedb: missing prepared sequence DDL")
-	}
-	if t.refusesWrites() {
-		return nil, ErrReadOnlyTransaction
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, err
 	}
 	d, err := t.rlockDBForDDL(ctx)
 	if err != nil {
@@ -497,18 +469,13 @@ func (t *tx) createSequenceLocked(name string, state sequence.State) {
 
 // putSequenceLocked adds a sequence the transaction made.
 func (t *tx) putSequenceLocked(seq *localSequence) {
-	name := seq.Name()
-	t.recordBaseSequenceLocked(name)
-	ddl := t.ensureDDLState()
-	rec := ddl.seqs.getOrAdd(name)
+	rec := t.ensureSeqRecordLocked(seq.Name())
 	rec.flags &^= ddlSeqDropped
 	rec.shadow = seq
 }
 
 func (t *tx) dropSequenceLocked(name string) {
-	t.recordBaseSequenceLocked(name)
-	ddl := t.ensureDDLState()
-	rec := ddl.seqs.getOrAdd(name)
+	rec := t.ensureSeqRecordLocked(name)
 	rec.shadow = nil
 	rec.flags |= ddlSeqDropped
 }
@@ -527,9 +494,7 @@ func (t *tx) alterSequenceLocked(name string, restart bool, change func(sequence
 	if err != nil {
 		return err
 	}
-	t.recordBaseSequenceLocked(name)
-	ddl := t.ensureDDLState()
-	rec := ddl.seqs.getOrAdd(name)
+	rec := t.ensureSeqRecordLocked(name)
 	if seq.Sequence == t.conn.db.sequence(name) {
 		rec.base.altered, rec.base.state = true, at
 	}

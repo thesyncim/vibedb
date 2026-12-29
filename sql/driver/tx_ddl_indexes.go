@@ -50,10 +50,7 @@ func (t *tx) stageCreateIndex(
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	if _, isView := t.views.find(definition.Table); isView {
-		return nil, wrongViewTableTarget(statement.Tree(), t.views)
-	}
-	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+	if err := t.checkNotViewOrGraphTargetLocked(statement.Tree(), definition.Table); err != nil {
 		return nil, err
 	}
 	tbl, exists := t.effectiveTableLocked(definition.Table)
@@ -67,25 +64,17 @@ func (t *tx) stageCreateIndex(
 			return nil, err
 		}
 	}
-	for _, index := range tbl.meta.Indexes {
-		if index.Name == definition.Definition.Name {
-			if definition.IfNotExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrIndexExists, index.Name)
+	if hasIndexNamed(tbl.meta.Indexes, definition.Definition.Name) {
+		if definition.IfNotExists {
+			return result{}, nil
 		}
+		return nil, fmt.Errorf("%w: %q", ErrIndexExists, definition.Definition.Name)
 	}
 
-	if err := t.prepareSavepointsForDDL(); err != nil {
-		return nil, err
-	}
-	state, err := t.ensureShadowTableMaterializedLocked(ctx, definition.Table)
+	state, nextTable, err := t.prepareDDLTableChangeLocked(ctx, definition.Table)
 	if err != nil {
 		return nil, err
 	}
-	t.recordBaseTableLocked(definition.Table)
-
-	nextTable := state.incarnation.cloneShadow()
 	newIdx := indexMeta{
 		Name:   definition.Definition.Name,
 		Paths:  append([]string(nil), definition.Definition.Paths...),
@@ -109,13 +98,17 @@ func (t *tx) stageCreateIndex(
 		return nil, err
 	}
 
-	ddl := t.ensureDDLState()
-	state.incarnation = nextTable
-	state.uniqueIndexes = cloneUniqueIndexMeta(nextTable.meta.Indexes)
-	state.limits = nextLimits
-	ddl.markTableAltered(definition.Table)
-	ddl.opCount++
+	t.applyDDLTableChange(definition.Table, state, nextTable, nextLimits)
 	return result{}, nil
+}
+
+func hasIndexNamed(indexes []indexMeta, name string) bool {
+	for i := range indexes {
+		if indexes[i].Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *tx) resolveShadowDropIndexLocked(drop *sqlast.DropIndexStmt) (string, bool, error) {
@@ -130,10 +123,8 @@ func (t *tx) resolveShadowDropIndexLocked(drop *sqlast.DropIndexStmt) (string, b
 			}
 			return "", false, fmt.Errorf("%w: %q", ErrTableNotFound, drop.Table)
 		}
-		for i := range tbl.meta.Indexes {
-			if tbl.meta.Indexes[i].Name == drop.Name {
-				return drop.Table, true, nil
-			}
+		if hasIndexNamed(tbl.meta.Indexes, drop.Name) {
+			return drop.Table, true, nil
 		}
 		if drop.IfExists {
 			return "", false, nil
@@ -142,17 +133,7 @@ func (t *tx) resolveShadowDropIndexLocked(drop *sqlast.DropIndexStmt) (string, b
 	}
 	var first, second string
 	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
-		if tbl.meta == nil {
-			return true
-		}
-		hasIdx := false
-		for i := range tbl.meta.Indexes {
-			if tbl.meta.Indexes[i].Name == drop.Name {
-				hasIdx = true
-				break
-			}
-		}
-		if !hasIdx {
+		if tbl.meta == nil || !hasIndexNamed(tbl.meta.Indexes, drop.Name) {
 			return true
 		}
 		if first == "" || name < first {
@@ -182,10 +163,7 @@ func (t *tx) stageDropIndex(
 	}
 	defer d.mu.Unlock()
 	if drop.HasTable {
-		if _, isView := t.views.find(drop.Table); isView {
-			return nil, wrongViewTableTarget(statement.Tree(), t.views)
-		}
-		if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+		if err := t.checkNotViewOrGraphTargetLocked(statement.Tree(), drop.Table); err != nil {
 			return nil, err
 		}
 	}
@@ -239,27 +217,16 @@ func (t *tx) stageDropIndex(
 			}
 		}
 	}
-	if err := t.prepareSavepointsForDDL(); err != nil {
-		return nil, err
-	}
-	state, err := t.ensureShadowTableMaterializedLocked(ctx, tableName)
+	state, nextTable, err := t.prepareDDLTableChangeLocked(ctx, tableName)
 	if err != nil {
 		return nil, err
 	}
-	t.recordBaseTableLocked(tableName)
-
-	nextTable := state.incarnation.cloneShadow()
 	nextTable.meta.Indexes = remaining
 	nextLimits, err := nextTable.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
 
-	ddl := t.ensureDDLState()
-	state.incarnation = nextTable
-	state.uniqueIndexes = cloneUniqueIndexMeta(remaining)
-	state.limits = nextLimits
-	ddl.markTableAltered(tableName)
-	ddl.opCount++
+	t.applyDDLTableChange(tableName, state, nextTable, nextLimits)
 	return result{}, nil
 }
