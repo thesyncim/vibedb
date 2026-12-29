@@ -1,19 +1,14 @@
 package query
 
-import (
-	"math/bits"
-	"slices"
-)
+import "slices"
 
-// AttrPair is one compact dictionary-coded key/value entry for exact attrs @>
-// containment checks without allocating maps or decoding JSON documents.
+// AttrPair is one dictionary-coded key/value entry for exact attrs @> checks.
 type AttrPair struct {
 	Key uint32
 	Val uint32
 }
 
-// EntityPayload represents wide parent columns that must only be materialized
-// for the final Limit winning rows.
+// EntityPayload holds wide parent columns materialized only for winning rows.
 type EntityPayload struct {
 	Title    string
 	Metadata string
@@ -23,44 +18,30 @@ type EntityPayload struct {
 	Extra1   uint64
 }
 
-// EntityColumns stores parent entities in dense, pointer-free (noscan) columnar
-// arrays so selective semi-joins filter and rank solely over compact hot arrays.
-//
-// Optional *Valid bitsets use 1 bit per row (LSB-first per uint64 word):
-// when a *Valid slice is nil, every row in that column is treated as non-null.
+// EntityColumns stores parent entities in dense, pointer-free columnar arrays.
 type EntityColumns struct {
-	RowCount int
-
-	EntityID []uint64
-	TenantID []uint32
-	Kind     []uint16
-	AttrBits []uint64
-
-	// Optional CSR dictionary-coded key/value pairs per entity, sorted by Key.
-	AttrKVOffs []uint32
-	AttrKVData []AttrPair
-
-	// SQL 3-valued boolean columns (valid=0 => NULL, valid=1 & true=0 => false,
-	// valid=1 & true=1 => true). Evaluated with exact IS NOT true semantics.
-	DisabledValid []uint64
-	DisabledTrue  []uint64
-	HiddenValid   []uint64
-	HiddenTrue    []uint64
-	DeletedValid  []uint64
-	DeletedTrue   []uint64
-
-	// Nullable event/creation timestamps for GREATEST(last_event_at, created_at).
+	RowCount         int
+	EntityID         []uint64
+	TenantID         []uint32
+	Kind             []uint16
+	AttrBits         []uint64
+	AttrKVOffs       []uint32
+	AttrKVData       []AttrPair
+	DisabledValid    []uint64
+	DisabledTrue     []uint64
+	HiddenValid      []uint64
+	HiddenTrue       []uint64
+	DeletedValid     []uint64
+	DeletedTrue      []uint64
 	LastEventAt      []int64
 	LastEventAtValid []uint64
 	CreatedAt        []int64
 	CreatedAtValid   []uint64
-
-	// Wide row payload accessed exclusively during final winner materialization.
-	Payload []EntityPayload
+	Payload          []EntityPayload
 }
 
 // MembershipIndex maps (tenant_id, account_id) to compact entityRowID slices
-// stored in a single pointer-free CSR array for cache-friendly semi-join probes.
+// stored in a single pointer-free CSR array.
 type MembershipIndex struct {
 	entityRows []uint32
 	keys       []membershipKey
@@ -80,20 +61,18 @@ type membershipSpan struct {
 	len uint32
 }
 
-// MembershipEntry is one child row linking (tenant_id, account_id) -> entityRowID.
+// MembershipEntry links (tenant_id, account_id) -> entityRowID.
 type MembershipEntry struct {
 	TenantID    uint32
 	AccountID   uint64
 	EntityRowID uint32
 }
 
-// BuildMembershipIndex packs child membership rows into an immutable CSR
-// lookup index with zero pointers in its bucket or row arrays.
+// BuildMembershipIndex packs child membership rows into an immutable CSR index.
 func BuildMembershipIndex(entries []MembershipEntry) *MembershipIndex {
 	if len(entries) == 0 {
 		return &MembershipIndex{}
 	}
-	// Group entries by (tenant_id, account_id) via a temporary slice sort.
 	sorted := slices.Clone(entries)
 	slices.SortFunc(sorted, func(a, b MembershipEntry) int {
 		if a.TenantID != b.TenantID {
@@ -116,7 +95,6 @@ func BuildMembershipIndex(entries []MembershipEntry) *MembershipIndex {
 		}
 		return 0
 	})
-
 	entityRows := make([]uint32, len(sorted))
 	uniqueKeys := 1
 	entityRows[0] = sorted[0].EntityRowID
@@ -126,98 +104,54 @@ func BuildMembershipIndex(entries []MembershipEntry) *MembershipIndex {
 			uniqueKeys++
 		}
 	}
-
-	capPow2 := 1
-	for capPow2 < uniqueKeys*2 {
-		capPow2 <<= 1
-	}
-	keys := make([]membershipKey, capPow2)
-	spans := make([]membershipSpan, capPow2)
-	used := make([]uint32, capPow2)
-	mask := uint64(capPow2 - 1)
-
-	insert := func(k membershipKey, sp membershipSpan) {
-		slot := hashMembershipKey(k) & mask
-		for used[slot] != 0 {
-			slot = (slot + 1) & mask
-		}
-		used[slot] = 1
-		keys[slot] = k
-		spans[slot] = sp
-	}
-
+	sz := tkNextPow2(uniqueKeys * 2)
+	keys := make([]membershipKey, sz)
+	spans := make([]membershipSpan, sz)
+	used := make([]uint32, sz)
+	mask := uint64(sz - 1)
 	start := 0
 	for i := 1; i <= len(sorted); i++ {
 		if i == len(sorted) || sorted[i].TenantID != sorted[start].TenantID || sorted[i].AccountID != sorted[start].AccountID {
-			insert(
-				membershipKey{tenantID: sorted[start].TenantID, accountID: sorted[start].AccountID},
-				membershipSpan{off: uint32(start), len: uint32(i - start)},
-			)
+			k := membershipKey{tenantID: sorted[start].TenantID, accountID: sorted[start].AccountID}
+			slot := tkHashPair(uint64(k.tenantID), k.accountID) & mask
+			for used[slot] != 0 {
+				slot = (slot + 1) & mask
+			}
+			used[slot], keys[slot], spans[slot] = 1, k, membershipSpan{off: uint32(start), len: uint32(i - start)}
 			start = i
 		}
 	}
-
-	return &MembershipIndex{
-		entityRows: entityRows,
-		keys:       keys,
-		spans:      spans,
-		used:       used,
-		mask:       mask,
-	}
-}
-
-func hashMembershipKey(k membershipKey) uint64 {
-	h := k.accountID ^ (uint64(k.tenantID) * 0x9e3779b97f4a7c15)
-	h ^= h >> 30
-	h *= 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	return h
+	return &MembershipIndex{entityRows: entityRows, keys: keys, spans: spans, used: used, mask: mask}
 }
 
 // Lookup returns the compact entityRowID slice for (tenant_id, account_id).
-// Executes with 0 B/op, 0 allocs/op.
 func (idx *MembershipIndex) Lookup(tenantID uint32, accountID uint64) []uint32 {
 	if idx == nil || len(idx.used) == 0 {
 		return nil
 	}
 	k := membershipKey{tenantID: tenantID, accountID: accountID}
-	slot := hashMembershipKey(k) & idx.mask
-	for idx.used[slot] != 0 {
+	for slot := tkHashPair(uint64(tenantID), accountID) & idx.mask; idx.used[slot] != 0; slot = (slot + 1) & idx.mask {
 		if idx.keys[slot] == k {
 			sp := idx.spans[slot]
 			return idx.entityRows[sp.off : sp.off+sp.len]
 		}
-		slot = (slot + 1) & idx.mask
 	}
 	return nil
 }
 
-// SemiJoinTopKQuery specifies predicates and ranking bounds for a selective
-// child semi-join with late materialization and GREATEST(...) DESC NULLS LAST.
+// SemiJoinTopKQuery specifies predicates and ranking bounds for semi-join Top-K.
 type SemiJoinTopKQuery struct {
-	TenantID uint32
-
-	HasKind bool
-	Kind    uint16
-
-	// Bitmask attrs @> check: row passes iff (AttrBits[r] & RequiredAttrBits) == RequiredAttrBits.
-	RequiredAttrBits uint64
-
-	// Optional exact dictionary-coded KV containment check (sorted or unsorted).
-	RequiredAttrPairs []AttrPair
-
-	// SQL 3-valued boolean filters using exact IS NOT true semantics (false & NULL match).
+	TenantID           uint32
+	HasKind            bool
+	Kind               uint16
+	RequiredAttrBits   uint64
+	RequiredAttrPairs  []AttrPair
 	RequireNotDisabled bool
 	RequireNotHidden   bool
 	RequireNotDeleted  bool
-
-	// Deduplicate eliminates duplicate entityRowIDs in the driving child slice.
-	Deduplicate bool
-
-	Limit  int
-	Offset int
+	Deduplicate        bool
+	Limit              int
+	Offset             int
 }
 
 // MaterializedEntity is one final winning parent row materialized after Top-K.
@@ -239,8 +173,7 @@ type semiJoinHeapEntry struct {
 	entityID  uint64
 }
 
-// SemiJoinTopKScratch holds reusable, pointer-free scratch buffers so warm
-// LateMatSemiJoinTopK calls run with 0 B/op, 0 allocs/op.
+// SemiJoinTopKScratch holds reusable scratch buffers for 0-alloc warm calls.
 type SemiJoinTopKScratch struct {
 	heap      []semiJoinHeapEntry
 	dedupKeys []uint32
@@ -250,14 +183,7 @@ type SemiJoinTopKScratch struct {
 }
 
 func (sc *SemiJoinTopKScratch) resetDedup(candidates int) uint64 {
-	need := 16
-	target := candidates * 2
-	if target < 16 {
-		target = 16
-	}
-	for need < target {
-		need <<= 1
-	}
+	need := tkNextPow2(max(candidates*2, 16))
 	if cap(sc.dedupKeys) < need {
 		sc.dedupKeys = make([]uint32, need)
 		sc.dedupGen = make([]uint32, need)
@@ -276,72 +202,34 @@ func (sc *SemiJoinTopKScratch) resetDedup(candidates int) uint64 {
 
 func (sc *SemiJoinTopKScratch) dedupInsert(rowID uint32, mask uint64) bool {
 	h := uint64(rowID) * 0x9e3779b1
-	slot := (h ^ (h >> 16)) & mask
 	gen := sc.gen
-	for {
+	for slot := (h ^ (h >> 16)) & mask; ; slot = (slot + 1) & mask {
 		if sc.dedupGen[slot] != gen {
-			sc.dedupGen[slot] = gen
-			sc.dedupKeys[slot] = rowID
+			sc.dedupGen[slot], sc.dedupKeys[slot] = gen, rowID
 			return true
 		}
 		if sc.dedupKeys[slot] == rowID {
 			return false
 		}
-		slot = (slot + 1) & mask
 	}
 }
 
-// entityRanksBetter reports whether candidate a precedes candidate b under
-// GREATEST(last_event_at, created_at) DESC NULLS LAST, entity_id ASC.
-func entityRanksBetter(aValid uint8, aTS int64, aID uint64, bValid uint8, bTS int64, bID uint64) bool {
-	return DefaultRecencyOrder().Outranks(aTS, aValid != 0, aID, bTS, bValid != 0, bID)
-}
+func entityBitIsSet(bm []uint64, row uint32) bool { return tkBitIsSet(bm, row) }
 
 func semiJoinEntryBetter(a, b semiJoinHeapEntry) bool {
 	return DefaultRecencyOrder().Outranks(a.sortTS, a.sortValid != 0, a.entityID, b.sortTS, b.sortValid != 0, b.entityID)
 }
 
-func entitySiftUp(h []semiJoinHeapEntry, i int) {
-	TopKSiftUp(h, i, semiJoinEntryBetter)
-}
-
-func entitySiftDown(h []semiJoinHeapEntry, i int) {
-	TopKSiftDown(h, i, semiJoinEntryBetter)
-}
-
-func entityBitIsSet(bm []uint64, row uint32) bool {
-	word := int(row >> 6)
-	if word >= len(bm) {
-		return false
-	}
-	return (bm[word] & (uint64(1) << (row & 63))) != 0
-}
-
-// colIsTrue evaluates SQL 3-valued boolean truthiness for row: true iff the
-// value is non-null AND true. Both false and NULL yield false, so !colIsTrue
-// matches exact SQL `col IS NOT true`.
 func colIsTrue(valid, val []uint64, row uint32) bool {
-	if len(val) == 0 {
+	if len(val) == 0 || (valid != nil && !tkBitIsSet(valid, row)) {
 		return false
 	}
-	word := int(row >> 6)
-	if word >= len(val) {
-		return false
-	}
-	bit := uint64(1) << (row & 63)
-	if valid != nil {
-		if word >= len(valid) || (valid[word]&bit) == 0 {
-			return false // NULL
-		}
-	}
-	return (val[word] & bit) != 0
+	return tkBitIsSet(val, row)
 }
 
-// greatestPair implements exact PostgreSQL GREATEST(a, b) over nullable int64s:
-// ignores NULLs and returns NULL only when both operands are NULL.
 func greatestPair(aVal []int64, aValid []uint64, bVal []int64, bValid []uint64, row uint32) (uint8, int64) {
-	hasA := int(row) < len(aVal) && (aValid == nil || entityBitIsSet(aValid, row))
-	hasB := int(row) < len(bVal) && (bValid == nil || entityBitIsSet(bValid, row))
+	hasA := int(row) < len(aVal) && (aValid == nil || tkBitIsSet(aValid, row))
+	hasB := int(row) < len(bVal) && (bValid == nil || tkBitIsSet(bValid, row))
 	var av, bv int64
 	if hasA {
 		av = aVal[row]
@@ -360,26 +248,24 @@ func attrPairsContain(offs []uint32, data []AttrPair, row uint32, required []Att
 	if int(row)+1 >= len(offs) {
 		return false
 	}
-	lo := int(offs[row])
-	hi := int(offs[row+1])
+	lo, hi := int(offs[row]), int(offs[row+1])
 	if lo < 0 || hi < lo || hi > len(data) {
 		return false
 	}
-	rowPairs := data[lo:hi]
+	pairs := data[lo:hi]
 	for _, req := range required {
-		// Binary search on Key (CSR slice is sorted by Key).
-		l, r := 0, len(rowPairs)
+		l, r := 0, len(pairs)
 		for l < r {
 			m := int(uint(l+r) >> 1)
-			if rowPairs[m].Key < req.Key {
+			if pairs[m].Key < req.Key {
 				l = m + 1
 			} else {
 				r = m
 			}
 		}
 		found := false
-		for i := l; i < len(rowPairs) && rowPairs[i].Key == req.Key; i++ {
-			if rowPairs[i].Val == req.Val {
+		for i := l; i < len(pairs) && pairs[i].Key == req.Key; i++ {
+			if pairs[i].Val == req.Val {
 				found = true
 				break
 			}
@@ -391,24 +277,13 @@ func attrPairsContain(offs []uint32, data []AttrPair, row uint32, required []Att
 	return true
 }
 
-// LateMatSemiJoinTopK executes a selective child-driven semi-join against
-// dense noscan parent EntityColumns using exact SQL 3-valued logic and
-// GREATEST(last_event_at, created_at) DESC NULLS LAST ordering, materializing
-// ONLY the final Limit winning rows after Offset.
-//
-// With a pre-warmed caller-owned scratch, this runs at 0 B/op, 0 allocs/op.
-func (entities *EntityColumns) LateMatSemiJoinTopK(
-	candidateEntityRows []uint32,
-	q SemiJoinTopKQuery,
-	sc *SemiJoinTopKScratch,
-) []MaterializedEntity {
+// LateMatSemiJoinTopK executes a selective child-driven semi-join with exact
+// SQL 3VL semantics and GREATEST DESC NULLS LAST ordering.
+func (entities *EntityColumns) LateMatSemiJoinTopK(candidateEntityRows []uint32, q SemiJoinTopKQuery, sc *SemiJoinTopKScratch) []MaterializedEntity {
 	if entities == nil || entities.RowCount <= 0 || len(candidateEntityRows) == 0 || q.Limit <= 0 {
 		return nil
 	}
-	offset := q.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	offset := max(q.Offset, 0)
 	heapCap := q.Limit + offset
 	if heapCap <= 0 {
 		return nil
@@ -416,147 +291,73 @@ func (entities *EntityColumns) LateMatSemiJoinTopK(
 	if sc == nil {
 		sc = &SemiJoinTopKScratch{}
 	}
-
 	if cap(sc.heap) < heapCap {
 		sc.heap = make([]semiJoinHeapEntry, 0, heapCap)
-	} else {
-		sc.heap = sc.heap[:0]
 	}
-	heap := sc.heap
+	heap := sc.heap[:0]
 
 	var dedupMask uint64
 	if q.Deduplicate {
 		dedupMask = sc.resetDedup(len(candidateEntityRows))
 	}
-
 	rowCount := uint32(entities.RowCount)
-	tenantIDs := entities.TenantID
-	entityIDs := entities.EntityID
-	kinds := entities.Kind
-	attrBits := entities.AttrBits
-	reqBits := q.RequiredAttrBits
-	reqPairs := q.RequiredAttrPairs
-	hasPairs := len(reqPairs) > 0
-	hasKind := q.HasKind
-	wantKind := q.Kind
-	wantTenant := q.TenantID
-	checkDisabled := q.RequireNotDisabled
-	checkHidden := q.RequireNotHidden
-	checkDeleted := q.RequireNotDeleted
-
-	disValid, disTrue := entities.DisabledValid, entities.DisabledTrue
-	hidValid, hidTrue := entities.HiddenValid, entities.HiddenTrue
-	delValid, delTrue := entities.DeletedValid, entities.DeletedTrue
-	lastTS, lastValid := entities.LastEventAt, entities.LastEventAtValid
-	creTS, creValid := entities.CreatedAt, entities.CreatedAtValid
-
-	hasTenantCol := len(tenantIDs) >= entities.RowCount
-	hasKindCol := len(kinds) >= entities.RowCount
-	hasAttrBitsCol := len(attrBits) >= entities.RowCount
-
-	var worstValid uint8
-	var worstTS int64
-	var worstID uint64
+	hasTenant := len(entities.TenantID) >= entities.RowCount
+	hasKind := len(entities.Kind) >= entities.RowCount
+	hasBits := len(entities.AttrBits) >= entities.RowCount
+	hasPairs := len(q.RequiredAttrPairs) > 0
+	order := DefaultRecencyOrder()
+	var worst semiJoinHeapEntry
 	full := false
 
 	for _, row := range candidateEntityRows {
-		if row >= rowCount {
+		if row >= rowCount ||
+			(hasTenant && entities.TenantID[row] != q.TenantID) ||
+			(q.HasKind && (!hasKind || entities.Kind[row] != q.Kind)) ||
+			(q.RequireNotDisabled && colIsTrue(entities.DisabledValid, entities.DisabledTrue, row)) ||
+			(q.RequireNotHidden && colIsTrue(entities.HiddenValid, entities.HiddenTrue, row)) ||
+			(q.RequireNotDeleted && colIsTrue(entities.DeletedValid, entities.DeletedTrue, row)) ||
+			(q.RequiredAttrBits != 0 && (!hasBits || (entities.AttrBits[row]&q.RequiredAttrBits) != q.RequiredAttrBits)) {
 			continue
 		}
-		if hasTenantCol && tenantIDs[row] != wantTenant {
+		sv, sts := greatestPair(entities.LastEventAt, entities.LastEventAtValid, entities.CreatedAt, entities.CreatedAtValid, row)
+		eid := entities.EntityID[row]
+		if full && !order.Outranks(sts, sv != 0, eid, worst.sortTS, worst.sortValid != 0, worst.entityID) {
 			continue
 		}
-		if hasKind && (!hasKindCol || kinds[row] != wantKind) {
+		if (hasPairs && !attrPairsContain(entities.AttrKVOffs, entities.AttrKVData, row, q.RequiredAttrPairs)) ||
+			(q.Deduplicate && !sc.dedupInsert(row, dedupMask)) {
 			continue
 		}
-		if checkDisabled && colIsTrue(disValid, disTrue, row) {
-			continue
-		}
-		if checkHidden && colIsTrue(hidValid, hidTrue, row) {
-			continue
-		}
-		if checkDeleted && colIsTrue(delValid, delTrue, row) {
-			continue
-		}
-		if reqBits != 0 && (!hasAttrBitsCol || (attrBits[row]&reqBits) != reqBits) {
-			continue
-		}
-
-		// Compute GREATEST(last_event_at, created_at) and check the heap threshold
-		// BEFORE any expensive KV containment check or duplicate-table probe.
-		sv, sts := greatestPair(lastTS, lastValid, creTS, creValid, row)
-		eid := entityIDs[row]
-		if full && !entityRanksBetter(sv, sts, eid, worstValid, worstTS, worstID) {
-			continue
-		}
-		if hasPairs && !attrPairsContain(entities.AttrKVOffs, entities.AttrKVData, row, reqPairs) {
-			continue
-		}
-		if q.Deduplicate && !sc.dedupInsert(row, dedupMask) {
-			continue
-		}
-
-		entry := semiJoinHeapEntry{
-			rowID:     row,
-			sortValid: sv,
-			sortTS:    sts,
-			entityID:  eid,
-		}
+		entry := semiJoinHeapEntry{rowID: row, sortValid: sv, sortTS: sts, entityID: eid}
 		if !full {
 			heap = append(heap, entry)
-			entitySiftUp(heap, len(heap)-1)
+			TopKSiftUp(heap, len(heap)-1, semiJoinEntryBetter)
 			if len(heap) == heapCap {
-				full = true
-				worstValid = heap[0].sortValid
-				worstTS = heap[0].sortTS
-				worstID = heap[0].entityID
+				full, worst = true, heap[0]
 			}
 		} else {
 			heap[0] = entry
-			entitySiftDown(heap, 0)
-			worstValid = heap[0].sortValid
-			worstTS = heap[0].sortTS
-			worstID = heap[0].entityID
+			TopKSiftDown(heap, 0, semiJoinEntryBetter)
+			worst = heap[0]
 		}
 	}
 	sc.heap = heap
-
 	if len(heap) <= offset {
 		return sc.out[:0]
 	}
-
-	// Extract winners in strictly ascending rank order (best first) via heap pop
-	// in-place (0 allocations, O(H log H) where H = Limit+Offset).
-	n := len(heap)
-	for end := n - 1; end > 0; end-- {
-		heap[0], heap[end] = heap[end], heap[0]
-		entitySiftDown(heap[:end], 0)
-	}
-	// After min-heap sort, heap[0] is BEST (highest priority) and heap[n-1] is WORST.
-	winEnd := n
-	if winEnd > offset+q.Limit {
-		winEnd = offset + q.Limit
-	}
-	winCount := winEnd - offset
+	tkHeapSort(heap, semiJoinEntryBetter)
+	winCount := min(len(heap), offset+q.Limit) - offset
 	if cap(sc.out) < winCount {
 		sc.out = make([]MaterializedEntity, winCount)
 	} else {
 		sc.out = sc.out[:winCount]
 	}
-
-	// Late materialization: touch wide Payload ONLY for the final winning rows.
 	hasPayload := len(entities.Payload) >= entities.RowCount
 	for i := range winCount {
 		e := heap[offset+i]
-		m := MaterializedEntity{
-			RowID:       e.rowID,
-			EntityID:    e.entityID,
-			TenantID:    wantTenant,
-			SortValid:   e.sortValid != 0,
-			SortEventAt: e.sortTS,
-		}
-		if hasKindCol {
-			m.Kind = kinds[e.rowID]
+		m := MaterializedEntity{RowID: e.rowID, EntityID: e.entityID, TenantID: q.TenantID, SortValid: e.sortValid != 0, SortEventAt: e.sortTS}
+		if hasKind {
+			m.Kind = entities.Kind[e.rowID]
 		}
 		if hasPayload {
 			m.Payload = entities.Payload[e.rowID]
@@ -566,31 +367,10 @@ func (entities *EntityColumns) LateMatSemiJoinTopK(
 	return sc.out
 }
 
-// LookupAndLateMatSemiJoinTopK probes MembershipIndex for (tenant_id, account_id)
-// and executes LateMatSemiJoinTopK in one zero-alloc call.
-func (entities *EntityColumns) LookupAndLateMatSemiJoinTopK(
-	memberships *MembershipIndex,
-	accountID uint64,
-	q SemiJoinTopKQuery,
-	sc *SemiJoinTopKScratch,
-) []MaterializedEntity {
-	rows := memberships.Lookup(q.TenantID, accountID)
-	if len(rows) == 0 {
-		return nil
+// LookupAndLateMatSemiJoinTopK probes MembershipIndex and runs LateMatSemiJoinTopK.
+func (entities *EntityColumns) LookupAndLateMatSemiJoinTopK(memberships *MembershipIndex, accountID uint64, q SemiJoinTopKQuery, sc *SemiJoinTopKScratch) []MaterializedEntity {
+	if rows := memberships.Lookup(q.TenantID, accountID); len(rows) > 0 {
+		return entities.LateMatSemiJoinTopK(rows, q, sc)
 	}
-	return entities.LateMatSemiJoinTopK(rows, q, sc)
-}
-
-// SetBit sets row's bit in a uint64 bitset slice.
-func SetBit(bm []uint64, row int) {
-	bm[row>>6] |= uint64(1) << (uint(row) & 63)
-}
-
-// CountBits returns the number of set bits in bm.
-func CountBits(bm []uint64) int {
-	n := 0
-	for _, w := range bm {
-		n += bits.OnesCount64(w)
-	}
-	return n
+	return nil
 }

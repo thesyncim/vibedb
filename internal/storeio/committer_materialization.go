@@ -475,16 +475,7 @@ func (c *Committer) validateMaterializedBatch(batch *Batch, generation uint64) (
 		}
 		write.kind = pageHeader.Kind
 	}
-	slices.SortFunc(fullWrites, func(a, b Write) int {
-		switch {
-		case a.Offset < b.Offset:
-			return -1
-		case a.Offset > b.Offset:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(fullWrites, compareWriteOffset)
 	if err := validateMaterializationDataWrites(
 		c.bufferCount, c.bufferSize, c.producerSeen,
 		patchWrites, fullWrites, batch.root,

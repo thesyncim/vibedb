@@ -220,7 +220,6 @@ func admittedPrimaryLeafForMutation(
 		class    CommonPrimaryLeafClass
 		pageSize uint32
 	}{
-		{CommonPrimaryLeafNarrow, CommonPrimaryLeafNarrowBytes},
 		{CommonPrimaryLeafWide, CommonPrimaryLeafWideBytes},
 		{CommonPrimaryLeafWide, 16 << 10},
 		{CommonPrimaryLeafWide, 32 << 10},

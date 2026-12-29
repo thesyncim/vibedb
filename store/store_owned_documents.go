@@ -76,9 +76,7 @@ func (b *Builder) compactDocuments(state *State) error {
 				rootStart, rootEnd = index.Entries[0].Start, index.Entries[0].End
 				position = writeTemplateRow(data, position, kind, &templates[templateID], index.Entries)
 			case ref.Rec == nil:
-				position = int(storeMappedTapeOffset(uint64(position), kind))
-				copyStoreOwnedEntries(data[position:], index.Entries)
-				position += len(index.Entries) * int(unsafe.Sizeof(vibejson.IndexEntry{}))
+				position = writeOwnedEntries(data, position, kind, index.Entries)
 			case ref.Narrow:
 				kind, count = narrowKind, len(ref.Rec.Fields)
 				id, ok := b.shapeIdx.find(b.shapes, ref.Rec)
@@ -102,9 +100,7 @@ func (b *Builder) compactDocuments(state *State) error {
 					return false
 				}
 				shapeID = id
-				position = int(storeMappedTapeOffset(uint64(position), kind))
-				copyStoreOwnedEntries(data[position:], index.Entries)
-				position += len(index.Entries) * int(unsafe.Sizeof(vibejson.IndexEntry{}))
+				position = writeOwnedEntries(data, position, kind, index.Entries)
 			}
 			owned.setRef(rowBase+uint64(i), storeMappedDocRef{
 				sourceOff: uint64(start), srcLen: uint32(len(index.Src)),
@@ -267,6 +263,12 @@ func writeNarrowRow(data []byte, position int, kind uint8, width, count int, doc
 		}
 	}
 	return position + count*width, true
+}
+
+func writeOwnedEntries(data []byte, position int, kind uint8, entries []vibejson.IndexEntry) int {
+	position = int(storeMappedTapeOffset(uint64(position), kind))
+	copyStoreOwnedEntries(data[position:], entries)
+	return position + len(entries)*int(unsafe.Sizeof(vibejson.IndexEntry{}))
 }
 
 func copyStoreOwnedEntries(dst []byte, entries []vibejson.IndexEntry) {

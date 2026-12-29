@@ -332,15 +332,7 @@ func (s *Segment) synthShapeTape(i int, r ShapeTapeRef) []vibejson.IndexEntry {
 		} else {
 			entries[2*m+2] = values[m]
 		}
-		j := int(entries[2*m+2].Start) - 1
-		for isJSONWhitespace(src[j]) {
-			j-- // back over any space between the colon and the value
-		}
-		j-- // src[j] was the colon
-		for isJSONWhitespace(src[j]) {
-			j-- // back over any space between the key and the colon
-		}
-		keyEnd := uint32(j) + 1 // src[j] is the key's closing quote
+		keyEnd := keyEndBeforeColon(src, entries[2*m+2].Start)
 		f := &fields[m]
 		entries[2*m+1] = vibejson.IndexEntry{
 			Start: keyEnd - uint32(len(f.raw)) - 2,

@@ -501,35 +501,27 @@ func (r *ResidentPrimaryRouter) AdvanceGeneration(generation uint64) {
 	r.generation.Store(generation)
 }
 
-// MarkEmpty records one phase-7 empty leaf for session-local accounting.
-func (r *ResidentPrimaryRouter) MarkEmpty(
-	route ResidentPrimaryRoute,
-) bool {
+func (r *ResidentPrimaryRouter) casEmpty(route ResidentPrimaryRoute, old, next uint32) bool {
 	if r != nil && route.cell != nil {
 		entry, ok := r.tree.at(int(route.rank))
 		if !ok || entry.cell != route.cell {
 			return false
 		}
-		return route.cell.empty.CompareAndSwap(0, 1)
+		return route.cell.empty.CompareAndSwap(old, next)
 	}
 	return r != nil && int(route.rank) < len(r.empty) &&
-		r.empty[route.rank].CompareAndSwap(0, 1)
+		r.empty[route.rank].CompareAndSwap(old, next)
+}
+
+// MarkEmpty records one phase-7 empty leaf for session-local accounting.
+func (r *ResidentPrimaryRouter) MarkEmpty(route ResidentPrimaryRoute) bool {
+	return r.casEmpty(route, 0, 1)
 }
 
 // ClearEmpty clears a session-local empty marker when an insertion refills the
 // same routed leaf.
-func (r *ResidentPrimaryRouter) ClearEmpty(
-	route ResidentPrimaryRoute,
-) bool {
-	if r != nil && route.cell != nil {
-		entry, ok := r.tree.at(int(route.rank))
-		if !ok || entry.cell != route.cell {
-			return false
-		}
-		return route.cell.empty.CompareAndSwap(1, 0)
-	}
-	return r != nil && int(route.rank) < len(r.empty) &&
-		r.empty[route.rank].CompareAndSwap(1, 0)
+func (r *ResidentPrimaryRouter) ClearEmpty(route ResidentPrimaryRoute) bool {
+	return r.casEmpty(route, 1, 0)
 }
 
 // AcquireLeaf pins route's selected leaf, consulting its per-router frame hint

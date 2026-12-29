@@ -233,65 +233,45 @@ func appendUniquePatchGroup(groups []compactPrimaryStreamPatch, shape, hole uint
 	return append(groups, compactPrimaryStreamPatch{shape: shape, hole: hole})
 }
 
-// PatchCompactPrimaryStripeReplacements is the exact existing-row COW fast
-// path for compact stripes. Every replacement must retain its admitted JSON
-// shape and change at most one scalar hole. Each affected shape/hole column is
-// decoded once and run through the complete compact-stream planner; the page
-// is then assembled from the unchanged source ranges and the replanned
-// streams. Those certificates make the result identical to a complete compact
-// rebuild except for the requested generation. Any shape, slot, overflow, or
-// maximum-extent violation declines to the ordinary full planner.
-func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
-	dst []byte,
-	generation uint64,
+func (v *CompactPrimaryStripeView) collectReplacementPatches(
 	replacements []CommonPrimaryUnifiedReplacement,
 	builder *UnifiedPrimaryLeafBuilder,
-) (page []byte, ok bool, err error) {
+) (stampChanged bool, ok bool, err error) {
 	corrupt := func(what string) error {
 		return fmt.Errorf("%w: compact patch %s", ErrCommonPrimaryLeafCorrupt, what)
-	}
-	// A stamped stripe re-encodes only its trailing stamp section from the
-	// replacements' stamps; every other section is patched as for an
-	// unstamped stripe.
-	if v == nil || builder == nil || v.hasUnion || len(v.page) == 0 ||
-		len(dst) < len(v.page) || len(replacements) == 0 ||
-		generation <= v.header.Generation || generation >= uint64(1)<<48 ||
-		commonPrimaryLeafOverlaps(dst[:len(v.page)], v.page) {
-		return nil, false, nil
 	}
 	patch := &builder.compact
 	patch.patchHeap = patch.patchHeap[:0]
 	patch.patchMods = patch.patchMods[:0]
-	stampChanged := false
 	patch.stamp.ranks = patch.stamp.ranks[:0]
 	for replacementIndex := range replacements {
 		replacement := &replacements[replacementIndex]
 		if len(replacement.Key) == 0 || len(replacement.Value) == 0 {
-			return nil, false, nil
+			return false, false, nil
 		}
 		for previous := 0; previous < replacementIndex; previous++ {
 			if bytes.Equal(replacements[previous].Key, replacement.Key) {
-				return nil, false, nil
+				return false, false, nil
 			}
 		}
 		rank, found := v.FindKey(replacement.Key)
 		if !found || v.IsOverflow(rank) {
-			return nil, false, nil
+			return false, false, nil
 		}
 		if v.rows <= CommonPrimaryLeafWideSlots {
 			admittedSlot, slotOK := v.PostingSlot(rank)
 			if !slotOK {
-				return nil, false, corrupt("posting slot")
+				return false, false, corrupt("posting slot")
 			}
 			if admittedSlot != replacement.Slot {
-				return nil, false, nil
+				return false, false, nil
 			}
 		}
 		// A stripe is stamped as a whole. An unstamped replacement on a
 		// stamped stripe, or the reverse, declines to the complete planner,
 		// which refuses the mix; it never keeps the old stamp.
 		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.valid() {
-			return nil, false, nil
+			return false, false, nil
 		}
 		if v.stamped {
 			patch.stamp.ranks = append(patch.stamp.ranks, int32(rank))
@@ -304,11 +284,11 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			var decoded bool
 			patch.patchHeap, decoded = v.AppendValue(patch.patchHeap, rank)
 			if !decoded {
-				return nil, false, corrupt("certified base value")
+				return false, false, corrupt("certified base value")
 			}
 			if replacement.ScalarPatch.exact() {
 				if !bytes.Equal(patch.patchHeap, replacement.Value) {
-					return nil, false, nil
+					return false, false, nil
 				}
 				continue
 			}
@@ -322,13 +302,13 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				ordinal < 0 || ordinal > int(^uint16(0)) ||
 				shape < 0 || shape > int(^uint16(0)) || start < 0 ||
 				end <= start || end > len(replacement.Value) {
-				return nil, false, nil
+				return false, false, nil
 			}
 			var oldRefs [vccMaxRefHoles]compactStreamView
 			hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
 			oldStream, _, admitted := readShapeStreamAt(candidate, v.dict, hole, hasVCC1Flag, &oldRefs)
 			if !admitted {
-				return nil, false, corrupt("certified source stream")
+				return false, false, corrupt("certified source stream")
 			}
 			baseBytes := len(patch.patchHeap)
 			oldLength := replacement.ScalarPatch.oldBodyLength()
@@ -339,16 +319,13 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				!bytes.Equal(
 					patch.patchHeap[start+oldLength:], replacement.Value[end:],
 				) {
-				return nil, false, nil
+				return false, false, nil
 			}
+			coord := oldStream.shapeCoordinate(rank, ordinal)
 			if hasVCC1Flag {
-				patch.patchHeap, decoded = appendStreamHoleWithOldRefs(
-					patch.patchHeap, oldStream, hole, oldStream.shapeCoordinate(rank, ordinal), &oldRefs,
-				)
+				patch.patchHeap, decoded = appendStreamHoleWithOldRefs(patch.patchHeap, oldStream, hole, coord, &oldRefs)
 			} else {
-				patch.patchHeap, decoded = oldStream.appendValue(
-					patch.patchHeap, oldStream.shapeCoordinate(rank, ordinal),
-				)
+				patch.patchHeap, decoded = oldStream.appendValue(patch.patchHeap, coord)
 			}
 			oldValue := patch.patchHeap[baseBytes:]
 			newValue := replacement.Value[start:end:end]
@@ -358,43 +335,39 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				len(oldValue) != oldLength ||
 				!bytes.Equal(oldValue, patch.patchHeap[start:start+oldLength]) ||
 				bytes.Equal(oldValue, newValue) {
-				return nil, false, nil
+				return false, false, nil
 			}
-			patch.patchMods = append(
-				patch.patchMods,
-				compactPrimaryReplacementPatch{
-					shape: uint16(shape), hole: uint16(hole),
-					ordinal: uint16(ordinal), value: newValue,
-				},
-			)
+			patch.patchMods = append(patch.patchMods, compactPrimaryReplacementPatch{
+				shape: uint16(shape), hole: uint16(hole),
+				ordinal: uint16(ordinal), value: newValue,
+			})
 			continue
 		}
-		canonical, canonicalOK, canonicalErr :=
-			builder.canonicalSpanIndex(replacement.Value)
+		canonical, canonicalOK, canonicalErr := builder.canonicalSpanIndex(replacement.Value)
 		if canonicalErr != nil {
-			return nil, false, canonicalErr
+			return false, false, canonicalErr
 		}
 		if !canonicalOK {
-			return nil, false, nil
+			return false, false, nil
 		}
 		shape := v.rowShape(rank)
 		candidate, entryOK := v.shapeEntry(shape)
 		if !entryOK {
-			return nil, false, corrupt("shape entry")
+			return false, false, corrupt("shape entry")
 		}
 		ordinal := v.shapeOrdinal(rank, shape)
 		if ordinal < 0 || ordinal >= candidate.rows {
-			return nil, false, corrupt("shape ordinal")
+			return false, false, corrupt("shape ordinal")
 		}
 		status, changedHole, changedValue, _, _, out, matchErr := v.matchCompactSingleHole(
 			rank, shape, ordinal, candidate, canonical, patch.patchHeap, false,
 		)
 		patch.patchHeap = out
 		if matchErr != nil {
-			return nil, false, matchErr
+			return false, false, matchErr
 		}
 		if status == singleHoleDeclined {
-			return nil, false, nil
+			return false, false, nil
 		}
 		if status == singleHoleUnchanged {
 			continue
@@ -402,138 +375,93 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		if shape < 0 || shape > int(^uint16(0)) ||
 			changedHole > int(^uint16(0)) ||
 			ordinal < 0 || ordinal > int(^uint16(0)) {
-			return nil, false, corrupt("replacement coordinates")
+			return false, false, corrupt("replacement coordinates")
 		}
-		patch.patchMods = append(
-			patch.patchMods,
-			compactPrimaryReplacementPatch{
-				shape: uint16(shape), hole: uint16(changedHole),
-				ordinal: uint16(ordinal), value: changedValue,
-			},
-		)
+		patch.patchMods = append(patch.patchMods, compactPrimaryReplacementPatch{
+			shape: uint16(shape), hole: uint16(changedHole),
+			ordinal: uint16(ordinal), value: changedValue,
+		})
 	}
-	valuesChanged := len(patch.patchMods) != 0
-	if !valuesChanged && !stampChanged {
-		// Same values and stamps (a replayed write): only the generation moves.
-		page, err := CloneCompactPrimaryStripeGeneration(dst, v.page, generation)
-		return page, err == nil, err
-	}
-	if valuesChanged {
-		if summariesFit, summaryErr := v.prepareCompactPrimarySummaryWiden(
-			builder, replacements,
-		); summaryErr != nil || !summariesFit {
-			return nil, false, summaryErr
-		}
-	}
-	// The stamp section is the last section. Re-encode it whole from the
-	// stripe's stamps with the replacements applied: the new stamp is usually
-	// above the leaf's newest, so widths and the mode can change, and the
-	// replaced row may have held the only minimum.
-	stampSection := patch.stamp.section[:0]
-	if stampChanged {
-		patch.stamp.stamps = slices.Grow(patch.stamp.stamps[:0], v.rows)[:v.rows]
-		for row := range patch.stamp.stamps {
-			patch.stamp.stamps[row] = v.stamps.at(row)
-		}
-		for i, rank := range patch.stamp.ranks {
-			patch.stamp.stamps[rank] = replacements[i].Stamp
-		}
-		var stampErr error
-		stampSection, patch.stamp.entries, stampErr = appendCompactPrimaryStampSection(
-			stampSection, patch.stamp.stamps, patch.stamp.entries,
-		)
-		if stampErr != nil {
-			return nil, false, stampErr
-		}
-		patch.stamp.section = stampSection
-	} else if v.stamped {
-		stampSection = v.payload[len(v.payload)-v.stampBytes:]
-	}
-	sourceEnd := len(v.payload) - v.stampBytes
+	return stampChanged, true, nil
+}
 
-	patch.patchGroups = patch.patchGroups[:0]
-	for _, modification := range patch.patchMods {
-		patch.patchGroups = appendUniquePatchGroup(patch.patchGroups, modification.shape, modification.hole)
+func (v *CompactPrimaryStripeView) expandVCC1PatchGroups(patch *compactPrimaryBuildScratch) (uint64, error) {
+	corrupt := func(what string) error {
+		return fmt.Errorf("%w: compact patch %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
-	hasVCC1Source := v.payload[11]&compactPrimaryHasVCC1 != 0
-	var vccExpandedMask uint64
-	if hasVCC1Source {
-		// Expand a modified shape to all holes 0..holes-1 ONLY when at least
-		// one modified hole is CrossDelta/CrossFD or is referenced by one.
-		// Independent holes (e.g. score on a leaf with correlated timestamps)
-		// replan strictly alone so untouched FSST/dict/prefix columns never
-		// re-decode or re-train.
-		var checkedShapes uint64
-		for _, m := range patch.patchMods {
-			s := int(m.shape)
-			if s < 64 && checkedShapes&(1<<uint(s)) != 0 {
-				continue
+	// Expand a modified shape to all holes 0..holes-1 ONLY when at least
+	// one modified hole is CrossDelta/CrossFD or is referenced by one.
+	// Independent holes replan strictly alone so untouched FSST/dict/prefix
+	// columns never re-decode or re-train.
+	var checkedShapes, vccExpandedMask uint64
+	for _, m := range patch.patchMods {
+		s := int(m.shape)
+		if s < 64 && checkedShapes&(1<<uint(s)) != 0 {
+			continue
+		}
+		if s < 64 {
+			checkedShapes |= 1 << uint(s)
+		}
+		entry, entryOK := v.shapeEntry(s)
+		if !entryOK {
+			return 0, corrupt("group shape")
+		}
+		var depOrRefMask uint16
+		sr := entry.streamRaw
+		for h := range entry.template.holes {
+			st, adm := admittedCompactStreamWithDict(sr, v.dict)
+			if !adm {
+				return 0, corrupt("group stream")
 			}
-			if s < 64 {
-				checkedShapes |= 1 << uint(s)
-			}
-			entry, entryOK := v.shapeEntry(s)
-			if !entryOK {
-				return nil, false, corrupt("group shape")
-			}
-			var depOrRefMask uint16
-			sr := entry.streamRaw
-			for h := range entry.template.holes {
-				st, adm := admittedCompactStreamWithDict(sr, v.dict)
-				if !adm {
-					return nil, false, corrupt("group stream")
+			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+				if h < vccMaxRefHoles {
+					depOrRefMask |= 1 << uint(h)
 				}
-				if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-					if h < vccMaxRefHoles {
-						depOrRefMask |= 1 << uint(h)
-					}
-					minHdr := vccCrossDeltaHdrBytes
-					if st.kind == compactStreamCrossFD {
-						minHdr = vccCrossFDHdrBytes
-					}
-					if len(st.data) < minHdr {
-						return nil, false, corrupt("group vcc1 stream")
-					}
-					refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-					if refHole < h && refHole < vccMaxRefHoles {
-						depOrRefMask |= 1 << uint(refHole)
-					}
+				minHdr := vccCrossDeltaHdrBytes
+				if st.kind == compactStreamCrossFD {
+					minHdr = vccCrossFDHdrBytes
 				}
-				sr = sr[st.encoded:]
-			}
-			needsExpand := false
-			for _, mm := range patch.patchMods {
-				if int(mm.shape) != s {
-					continue
+				if len(st.data) < minHdr {
+					return 0, corrupt("group vcc1 stream")
 				}
-				h := int(mm.hole)
-				if h < vccMaxRefHoles && depOrRefMask&(1<<uint(h)) != 0 {
-					needsExpand = true
-					break
+				refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+				if refHole < h && refHole < vccMaxRefHoles {
+					depOrRefMask |= 1 << uint(refHole)
 				}
 			}
-			if !needsExpand {
-				continue
-			}
-			if s < 64 {
-				vccExpandedMask |= 1 << uint(s)
-			}
-			for h := range entry.template.holes {
-				patch.patchGroups = appendUniquePatchGroup(patch.patchGroups, m.shape, uint16(h))
+			sr = sr[st.encoded:]
+		}
+		needsExpand := false
+		for _, mm := range patch.patchMods {
+			if int(mm.shape) == s && int(mm.hole) < vccMaxRefHoles && depOrRefMask&(1<<uint(mm.hole)) != 0 {
+				needsExpand = true
+				break
 			}
 		}
-	}
-	slices.SortFunc(patch.patchGroups, func(a, b compactPrimaryStreamPatch) int {
-		if a.shape != b.shape {
-			return int(a.shape) - int(b.shape)
+		if !needsExpand {
+			continue
 		}
-		return int(a.hole) - int(b.hole)
-	})
+		if s < 64 {
+			vccExpandedMask |= 1 << uint(s)
+		}
+		for h := range entry.template.holes {
+			patch.patchGroups = appendUniquePatchGroup(patch.patchGroups, m.shape, uint16(h))
+		}
+	}
+	return vccExpandedMask, nil
+}
+
+func (v *CompactPrimaryStripeView) replanPatchGroups(
+	patch *compactPrimaryBuildScratch,
+	hasVCC1Source bool,
+	vccExpandedMask uint64,
+) (patchHasStructural, patchHasVCC1 bool, err error) {
+	corrupt := func(what string) error {
+		return fmt.Errorf("%w: compact patch %s", ErrCommonPrimaryLeafCorrupt, what)
+	}
 	patch.patchStreams = patch.patchStreams[:0]
 	rankShape := -1
 	shapeRanks := patch.shapeOrder[:0]
-	patchHasStructural := false
-	patchHasVCC1 := false
 	vccShapeCur := -1
 	var oldShapeRefs [vccMaxRefHoles]compactStreamView
 	for groupIndex := range patch.patchGroups {
@@ -545,48 +473,36 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		}
 		entry, entryOK := v.shapeEntry(shape)
 		if !entryOK || int(group.hole) >= entry.template.holes {
-			return nil, false, corrupt("group shape")
+			return false, false, corrupt("group shape")
 		}
 		shapeOffset := 0
 		if shape != 0 {
 			shapeOffset = int(binary.LittleEndian.Uint32(v.shapeDir[(shape-1)*4:]))
 		}
 		if shapeOffset < 0 || shapeOffset+compactPrimaryShapeHeader > len(v.shapeData) {
-			return nil, false, corrupt("group shape header")
+			return false, false, corrupt("group shape header")
 		}
 		templateBytes := int(binary.LittleEndian.Uint32(v.shapeData[shapeOffset+8:]))
 		if templateBytes < 0 || compactPrimaryShapeHeader+templateBytes > len(v.shapeData)-shapeOffset {
-			return nil, false, corrupt("group template bounds")
+			return false, false, corrupt("group template bounds")
 		}
 		oldStream, oldStreamOffset, admitted := readShapeStreamAt(entry, v.dict, int(group.hole), hasVCC1Source, &oldShapeRefs)
 		if !admitted {
-			return nil, false, corrupt("group stream")
+			return false, false, corrupt("group stream")
 		}
-		group.offset = v.shapeStart + shapeOffset + compactPrimaryShapeHeader +
-			templateBytes + oldStreamOffset
+		group.offset = v.shapeStart + shapeOffset + compactPrimaryShapeHeader + templateBytes + oldStreamOffset
 		group.oldBytes = oldStream.encoded
 		if group.offset < 0 || group.offset+group.oldBytes > len(v.payload) {
-			return nil, false, corrupt("group bounds")
+			return false, false, corrupt("group bounds")
 		}
 		if !oldStream.matchesShapeRows(entry.rows, v.rows) {
-			return nil, false, corrupt("group row coordinates")
+			return false, false, corrupt("group row coordinates")
 		}
-		// The rank candidate is only possible for a long sparse shape. Keep
-		// this context local so ordinary streams never scan the leaf to build a
-		// map that their planner cannot use. An existing rank-affine stream
-		// resolves immediately because its physical coordinates are required
-		// for decoding; a newly planned candidate resolves only after the
-		// prefix parser rejects the local ordinal-affine form and its exact
-		// witness checks pass.
 		var rankContext compactRankContext
 		var ranks []uint16
 		rankCandidateEligible := entry.rows >= compactStreamRestart && entry.rows < v.rows
-		rankContextNeeded := entry.rows < v.rows &&
-			(oldStream.kind == compactStreamRankAffine || rankCandidateEligible)
-		if rankContextNeeded {
-			rankContext = compactRankContext{
-				shape: shape, shapeRows: entry.rows, storage: shapeRanks,
-			}
+		if entry.rows < v.rows && (oldStream.kind == compactStreamRankAffine || rankCandidateEligible) {
+			rankContext = compactRankContext{shape: shape, shapeRows: entry.rows, storage: shapeRanks}
 			if rankShape == shape {
 				rankContext.ranks = shapeRanks
 				rankContext.resolved = true
@@ -595,7 +511,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				rankContext.resolve(v)
 				ranks = rankContext.ranks
 				if len(ranks) != entry.rows {
-					return nil, false, corrupt("group rank map")
+					return false, false, corrupt("group rank map")
 				}
 				shapeRanks = ranks
 				patch.shapeOrder = shapeRanks
@@ -605,41 +521,22 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			}
 		}
 		patch.patchHeap = patch.patchHeap[:0]
-		patch.patchEnds = slices.Grow(
-			patch.patchEnds[:0], entry.rows,
-		)[:entry.rows]
-		if oldStream.kind == compactStreamRankAffine && len(ranks) != 0 {
-			for row := 0; row < entry.rows; row++ {
-				var decoded bool
-				patch.patchHeap, decoded = oldStream.appendValue(
-					patch.patchHeap, int(ranks[row]),
-				)
-				if !decoded || uint64(len(patch.patchHeap)) > uint64(^uint32(0)) {
-					return nil, false, corrupt("group value")
-				}
-				patch.patchEnds[row] = uint32(len(patch.patchHeap))
+		patch.patchEnds = slices.Grow(patch.patchEnds[:0], entry.rows)[:entry.rows]
+		for row := 0; row < entry.rows; row++ {
+			var decoded bool
+			if oldStream.kind == compactStreamRankAffine && len(ranks) != 0 {
+				patch.patchHeap, decoded = oldStream.appendValue(patch.patchHeap, int(ranks[row]))
+			} else if hasVCC1Source {
+				patch.patchHeap, decoded = appendStreamHoleWithOldRefs(patch.patchHeap, oldStream, int(group.hole), row, &oldShapeRefs)
+			} else {
+				patch.patchHeap, decoded = oldStream.appendValue(patch.patchHeap, row)
 			}
-		} else {
-			for row := 0; row < entry.rows; row++ {
-				var decoded bool
-				if hasVCC1Source {
-					patch.patchHeap, decoded = appendStreamHoleWithOldRefs(
-						patch.patchHeap, oldStream, int(group.hole), row, &oldShapeRefs,
-					)
-				} else {
-					patch.patchHeap, decoded = oldStream.appendValue(
-						patch.patchHeap, row,
-					)
-				}
-				if !decoded || uint64(len(patch.patchHeap)) > uint64(^uint32(0)) {
-					return nil, false, corrupt("group value")
-				}
-				patch.patchEnds[row] = uint32(len(patch.patchHeap))
+			if !decoded || uint64(len(patch.patchHeap)) > uint64(^uint32(0)) {
+				return false, false, corrupt("group value")
 			}
+			patch.patchEnds[row] = uint32(len(patch.patchHeap))
 		}
-		patch.patchValues = slices.Grow(
-			patch.patchValues[:0], entry.rows,
-		)[:entry.rows]
+		patch.patchValues = slices.Grow(patch.patchValues[:0], entry.rows)[:entry.rows]
 		start := uint32(0)
 		for row, end := range patch.patchEnds {
 			patch.patchValues[row] = patch.patchHeap[start:end:end]
@@ -650,7 +547,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				continue
 			}
 			if int(modification.ordinal) >= entry.rows {
-				return nil, false, corrupt("group ordinal")
+				return false, false, corrupt("group ordinal")
 			}
 			patch.patchValues[modification.ordinal] = modification.value
 		}
@@ -658,12 +555,8 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		if rankCandidateEligible {
 			rankContextPtr = &rankContext
 		}
-		encoded := patch.stream.encodeShapeWithRankContext(
-			patch.patchValues, ranks, v.rows, rankContextPtr, v,
-		)
+		encoded := patch.stream.encodeShapeWithRankContext(patch.patchValues, ranks, v.rows, rankContextPtr, v)
 		if hasVCC1Source && (shape >= 64 || vccExpandedMask&(1<<uint(shape)) != 0) {
-			// Re-evaluate VCC1 only when the shape's holes 0..holes-1 were
-			// expanded in order so patch.vcc holds every prior reference hole.
 			if vccStream, used := patch.vcc.maybeEncodeShapeVCC1(int(group.hole), encoded); used {
 				encoded = vccStream
 				patchHasVCC1 = true
@@ -678,10 +571,25 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		group.newStart = len(patch.patchStreams)
 		patch.patchStreams, err = encoded.appendBinary(patch.patchStreams)
 		if err != nil {
-			return nil, false, err
+			return false, false, err
 		}
 		group.newEnd = len(patch.patchStreams)
 	}
+	return patchHasStructural, patchHasVCC1, nil
+}
+
+func (v *CompactPrimaryStripeView) assemblePatchedStripe(
+	dst []byte,
+	generation uint64,
+	builder *UnifiedPrimaryLeafBuilder,
+	stampSection []byte,
+	sourceEnd int,
+	valuesChanged, hasVCC1Source, patchHasStructural, patchHasVCC1 bool,
+) ([]byte, bool, error) {
+	corrupt := func(what string) error {
+		return fmt.Errorf("%w: compact patch %s", ErrCommonPrimaryLeafCorrupt, what)
+	}
+	patch := &builder.compact
 	slices.SortFunc(patch.patchGroups, func(a, b compactPrimaryStreamPatch) int {
 		return a.offset - b.offset
 	})
@@ -714,9 +622,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			return nil, false, corrupt("assembly bounds")
 		}
 		cursor += copy(payload[cursor:], v.payload[sourceCursor:group.offset])
-		cursor += copy(
-			payload[cursor:], patch.patchStreams[group.newStart:group.newEnd],
-		)
+		cursor += copy(payload[cursor:], patch.patchStreams[group.newStart:group.newEnd])
 		sourceCursor = group.offset + group.oldBytes
 	}
 	cursor += copy(payload[cursor:], v.payload[sourceCursor:sourceEnd])
@@ -729,8 +635,6 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			payload[11] |= compactPrimaryHasStructural
 		}
 		if hasVCC1Source {
-			// Keep compactPrimaryHasVCC1 if any replanned OR untouched shape still
-			// contains a CrossDelta/CrossFD stream.
 			for s := range v.shapeCount {
 				if patchHasVCC1 {
 					break
@@ -773,13 +677,10 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			return nil, false, corrupt("shape bytes")
 		}
 		binary.LittleEndian.PutUint32(payload[24:], uint32(shapeBytes))
-		patch.shapeDeltas = slices.Grow(
-			patch.shapeDeltas[:0], v.shapeCount,
-		)[:v.shapeCount]
+		patch.shapeDeltas = slices.Grow(patch.shapeDeltas[:0], v.shapeCount)[:v.shapeCount]
 		clear(patch.shapeDeltas)
 		for _, group := range patch.patchGroups {
-			patch.shapeDeltas[group.shape] +=
-				group.newEnd - group.newStart - group.oldBytes
+			patch.shapeDeltas[group.shape] += group.newEnd - group.newStart - group.oldBytes
 		}
 		cumulative := 0
 		for shape := 0; shape < v.shapeCount; shape++ {
@@ -789,19 +690,15 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			}
 			if patch.shapeDeltas[shape] != 0 {
 				streamBytesAt := v.shapeStart + shapeOffset + cumulative + 12
-				streamBytes := int64(binary.LittleEndian.Uint32(payload[streamBytesAt:])) +
-					int64(patch.shapeDeltas[shape])
+				streamBytes := int64(binary.LittleEndian.Uint32(payload[streamBytesAt:])) + int64(patch.shapeDeltas[shape])
 				if streamBytes < 0 || streamBytes > int64(^uint32(0)) {
 					return nil, false, corrupt("stream bytes")
 				}
-				binary.LittleEndian.PutUint32(
-					payload[streamBytesAt:], uint32(streamBytes),
-				)
+				binary.LittleEndian.PutUint32(payload[streamBytesAt:], uint32(streamBytes))
 			}
 			cumulative += patch.shapeDeltas[shape]
 			at := compactPrimaryHeaderBytes + shape*4
-			end := int64(binary.LittleEndian.Uint32(v.shapeDir[shape*4:])) +
-				int64(cumulative)
+			end := int64(binary.LittleEndian.Uint32(v.shapeDir[shape*4:])) + int64(cumulative)
 			if end <= 0 || end > int64(^uint32(0)) {
 				return nil, false, corrupt("shape directory")
 			}
@@ -810,15 +707,98 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	}
 	if valuesChanged && v.summaryCount != 0 {
 		summaryStart := len(payload) - len(stampSection) - len(v.summaryRaw)
-		if summaryStart < 0 || !v.rewriteCompactPrimarySummaries(
-			payload[summaryStart:], builder,
-		) {
+		if summaryStart < 0 || !v.rewriteCompactPrimarySummaries(payload[summaryStart:], builder) {
 			return nil, false, corrupt("summary rewrite")
 		}
 	}
-	page = dst[:extent]
+	page := dst[:extent]
 	if _, err := sealInitializedPage(page); err != nil {
 		return nil, false, err
 	}
 	return page, true, nil
+}
+
+// PatchCompactPrimaryStripeReplacements is the exact existing-row COW fast
+// path for compact stripes. Every replacement must retain its admitted JSON
+// shape and change at most one scalar hole. Each affected shape/hole column is
+// decoded once and run through the complete compact-stream planner; the page
+// is then assembled from the unchanged source ranges and the replanned
+// streams. Those certificates make the result identical to a complete compact
+// rebuild except for the requested generation. Any shape, slot, overflow, or
+// maximum-extent violation declines to the ordinary full planner.
+func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
+	dst []byte,
+	generation uint64,
+	replacements []CommonPrimaryUnifiedReplacement,
+	builder *UnifiedPrimaryLeafBuilder,
+) (page []byte, ok bool, err error) {
+	if v == nil || builder == nil || v.hasUnion || len(v.page) == 0 ||
+		len(dst) < len(v.page) || len(replacements) == 0 ||
+		generation <= v.header.Generation || generation >= uint64(1)<<48 ||
+		commonPrimaryLeafOverlaps(dst[:len(v.page)], v.page) {
+		return nil, false, nil
+	}
+	stampChanged, ok, err := v.collectReplacementPatches(replacements, builder)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	patch := &builder.compact
+	valuesChanged := len(patch.patchMods) != 0
+	if !valuesChanged && !stampChanged {
+		page, err := CloneCompactPrimaryStripeGeneration(dst, v.page, generation)
+		return page, err == nil, err
+	}
+	if valuesChanged {
+		if summariesFit, summaryErr := v.prepareCompactPrimarySummaryWiden(builder, replacements); summaryErr != nil || !summariesFit {
+			return nil, false, summaryErr
+		}
+	}
+	stampSection := patch.stamp.section[:0]
+	if stampChanged {
+		patch.stamp.stamps = slices.Grow(patch.stamp.stamps[:0], v.rows)[:v.rows]
+		for row := range patch.stamp.stamps {
+			patch.stamp.stamps[row] = v.stamps.at(row)
+		}
+		for i, rank := range patch.stamp.ranks {
+			patch.stamp.stamps[rank] = replacements[i].Stamp
+		}
+		var stampErr error
+		stampSection, patch.stamp.entries, stampErr = appendCompactPrimaryStampSection(
+			stampSection, patch.stamp.stamps, patch.stamp.entries,
+		)
+		if stampErr != nil {
+			return nil, false, stampErr
+		}
+		patch.stamp.section = stampSection
+	} else if v.stamped {
+		stampSection = v.payload[len(v.payload)-v.stampBytes:]
+	}
+	sourceEnd := len(v.payload) - v.stampBytes
+
+	patch.patchGroups = patch.patchGroups[:0]
+	for _, modification := range patch.patchMods {
+		patch.patchGroups = appendUniquePatchGroup(patch.patchGroups, modification.shape, modification.hole)
+	}
+	hasVCC1Source := v.payload[11]&compactPrimaryHasVCC1 != 0
+	var vccExpandedMask uint64
+	if hasVCC1Source {
+		vccExpandedMask, err = v.expandVCC1PatchGroups(patch)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	slices.SortFunc(patch.patchGroups, func(a, b compactPrimaryStreamPatch) int {
+		if a.shape != b.shape {
+			return int(a.shape) - int(b.shape)
+		}
+		return int(a.hole) - int(b.hole)
+	})
+	patchHasStructural, patchHasVCC1, err := v.replanPatchGroups(patch, hasVCC1Source, vccExpandedMask)
+	if err != nil {
+		return nil, false, err
+	}
+	return v.assemblePatchedStripe(
+		dst, generation, builder, stampSection, sourceEnd,
+		valuesChanged, hasVCC1Source, patchHasStructural, patchHasVCC1,
+	)
 }

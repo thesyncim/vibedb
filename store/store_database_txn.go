@@ -593,10 +593,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	working := *state
 	free := cowStoreIDSet{src: &c.free}
 	nextChunkID := working.Chunks.Count
-	limitMask := ^uint64(0)
-	if working.StateOptions.ChunkDocuments < 64 {
-		limitMask = uint64(1)<<uint(working.StateOptions.ChunkDocuments) - 1
-	}
+	limitMask := chunkLimitMask(working.StateOptions.ChunkDocuments)
 
 	var stageIDsBuf [8]uint32
 	stageIDs := stageIDsBuf[:0]
@@ -786,13 +783,7 @@ func (c *Table) publishWriteBatchLocked(pub *heapTxnPublish) {
 	for _, edit := range pub.extraEdits {
 		apply(edit)
 	}
-	if catalogChanged {
-		pub.next.Indexes = c.indexInfosLocked()
-	}
-	if secondaryChanged {
-		pub.next.secondary = c.indexSnapshotsLocked()
-	}
-	c.state.Store(pub.next)
+	c.storePublishedStateLocked(pub.next, catalogChanged, secondaryChanged)
 }
 
 type cowStoreIDSet struct {

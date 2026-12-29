@@ -694,6 +694,41 @@ func runeEqual(a, b rune, insensitive bool) bool {
 	return false
 }
 
+func foldASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func likeMatchBytes(pattern string, text []byte, insensitive bool) bool {
+	pi, ti, star, starText := 0, 0, -1, -1
+	for ti < len(text) {
+		kind, r, next, ok := likeToken(pattern, pi)
+		tr, tsz := utf8.DecodeRune(text[ti:])
+		switch {
+		case ok && kind == '%':
+			star, starText, pi = next, ti, next
+		case ok && (kind == '_' || (kind == 'c' && runeEqual(r, tr, insensitive))):
+			pi, ti = next, ti+tsz
+		case star >= 0:
+			_, ssz := utf8.DecodeRune(text[starText:])
+			starText += ssz
+			ti, pi = starText, star
+		default:
+			return false
+		}
+	}
+	for pi < len(pattern) {
+		kind, _, next, ok := likeToken(pattern, pi)
+		if !ok || kind != '%' {
+			return false
+		}
+		pi = next
+	}
+	return true
+}
+
 // member reports whether cell equals one of a membership's sorted, deduplicated
 // alternatives. A null or absent cell satisfies none of them, the same rule
 // evalCmp applies. Small sets compare linearly because the branch predictor

@@ -1,6 +1,10 @@
-package query
+package olapbench
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"github.com/thesyncim/vibedb/query"
+)
 
 func vecDictEqAndGroupSumU32(
 	dcol, gcol []uint32,
@@ -125,7 +129,7 @@ func vecDictEqAndGroupSumU32(
 	return maxUsed, nil
 }
 
-func (vm *VecVM) execFilterAndTopKI64(op VecCmpOp, fcol, vcol []int64, fnulls, vnulls []uint64, offset int, target int64, k int, isMin bool) {
+func (vm *VecVM) execFilterAndTopKI64(op query.VecCmpOp, fcol, vcol []int64, fnulls, vnulls []uint64, offset int, target int64, k int, isMin bool) {
 	n := min(len(fcol), len(vcol))
 	if fnulls == nil && vnulls == nil {
 		fcol, vcol = fcol[:n], vcol[:n]
@@ -188,42 +192,42 @@ func (vm *VecVM) execFilterAndTopKI64(op VecCmpOp, fcol, vcol []int64, fnulls, v
 		}
 		if !isMin {
 			switch op {
-			case VecCmpGT:
+			case query.VecCmpGT:
 				for ; i < n; i++ {
 					v := vcol[i]
 					if v > cutVal && fcol[i] > target {
 						replaceRoot(v, int64(offset+i))
 					}
 				}
-			case VecCmpGE:
+			case query.VecCmpGE:
 				for ; i < n; i++ {
 					v := vcol[i]
 					if v > cutVal && fcol[i] >= target {
 						replaceRoot(v, int64(offset+i))
 					}
 				}
-			case VecCmpLT:
+			case query.VecCmpLT:
 				for ; i < n; i++ {
 					v := vcol[i]
 					if v > cutVal && fcol[i] < target {
 						replaceRoot(v, int64(offset+i))
 					}
 				}
-			case VecCmpLE:
+			case query.VecCmpLE:
 				for ; i < n; i++ {
 					v := vcol[i]
 					if v > cutVal && fcol[i] <= target {
 						replaceRoot(v, int64(offset+i))
 					}
 				}
-			case VecCmpEQ:
+			case query.VecCmpEQ:
 				for ; i < n; i++ {
 					v := vcol[i]
 					if v > cutVal && fcol[i] == target {
 						replaceRoot(v, int64(offset+i))
 					}
 				}
-			case VecCmpNE:
+			case query.VecCmpNE:
 				for ; i < n; i++ {
 					v := vcol[i]
 					if v > cutVal && fcol[i] != target {
@@ -234,42 +238,42 @@ func (vm *VecVM) execFilterAndTopKI64(op VecCmpOp, fcol, vcol []int64, fnulls, v
 			return
 		}
 		switch op {
-		case VecCmpGT:
+		case query.VecCmpGT:
 			for ; i < n; i++ {
 				v := vcol[i]
 				if v < cutVal && fcol[i] > target {
 					replaceRoot(v, int64(offset+i))
 				}
 			}
-		case VecCmpGE:
+		case query.VecCmpGE:
 			for ; i < n; i++ {
 				v := vcol[i]
 				if v < cutVal && fcol[i] >= target {
 					replaceRoot(v, int64(offset+i))
 				}
 			}
-		case VecCmpLT:
+		case query.VecCmpLT:
 			for ; i < n; i++ {
 				v := vcol[i]
 				if v < cutVal && fcol[i] < target {
 					replaceRoot(v, int64(offset+i))
 				}
 			}
-		case VecCmpLE:
+		case query.VecCmpLE:
 			for ; i < n; i++ {
 				v := vcol[i]
 				if v < cutVal && fcol[i] <= target {
 					replaceRoot(v, int64(offset+i))
 				}
 			}
-		case VecCmpEQ:
+		case query.VecCmpEQ:
 			for ; i < n; i++ {
 				v := vcol[i]
 				if v < cutVal && fcol[i] == target {
 					replaceRoot(v, int64(offset+i))
 				}
 			}
-		case VecCmpNE:
+		case query.VecCmpNE:
 			for ; i < n; i++ {
 				v := vcol[i]
 				if v < cutVal && fcol[i] != target {

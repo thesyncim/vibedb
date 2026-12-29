@@ -551,20 +551,18 @@ func (prevState *State) buildTinIndexIncremental(
 	return ix, true, nil
 }
 
-func addTinRawValue(ix *tin.Index, id uint32, slot int, v vibejson.RawValue, scratch []byte) ([]byte, bool) {
+func decodeTinRawValue(v vibejson.RawValue, scratch []byte) (text, next []byte, ok bool) {
 	if len(v.Bytes()) == 0 {
-		return scratch, false
+		return nil, scratch, false
 	}
 	if b, ok := v.StringBytes(); ok {
-		ix.AddBytes(TinDocID(id, slot), b)
-		return scratch, true
+		return b, scratch, true
 	}
 	dec, ok, err := v.AppendText(scratch[:0])
 	if err != nil || !ok {
-		return scratch, false
+		return nil, scratch, false
 	}
-	ix.AddBytes(TinDocID(id, slot), dec)
-	return dec, true
+	return dec, dec, true
 }
 
 // addChunkToIndex indexes one chunk's live text slots into ix with global
@@ -579,18 +577,15 @@ func addChunkToIndex(ix *tin.Index, id uint32, chunk *Chunk, pointer vibejson.Co
 		slots   [MaxChunkDocuments]uint8
 		ords    [MaxChunkDocuments]int
 		vals    [MaxChunkDocuments]vibejson.RawValue
-		n       int
 	)
-	for live := chunk.Live; live != 0; live &= live - 1 {
-		slot := bits.TrailingZeros64(live)
-		slots[n] = uint8(slot)
-		ords[n] = int(chunk.Ord[slot])
-		n++
-	}
+	n := chunk.collectLiveSlots(&slots, &ords)
 	extracted, err := chunk.Docs.AppendPointerRows(vals[:0], ords[:n], pointer)
 	if err == nil && len(extracted) == n {
 		for i := range n {
-			scratch, _ = addTinRawValue(ix, id, int(slots[i]), extracted[i], scratch)
+			if text, next, ok := decodeTinRawValue(extracted[i], scratch); ok {
+				scratch = next
+				ix.AddBytes(TinDocID(id, int(slots[i])), text)
+			}
 		}
 		return nil
 	}
@@ -620,14 +615,7 @@ func (c *Chunk) tinSlotBytes(slot int, pointer vibejson.CompiledPointer, scratch
 	if err != nil || len(values) != 1 {
 		return nil, scratch, false
 	}
-	if b, ok := values[0].StringBytes(); ok {
-		return b, scratch, true
-	}
-	dec, ok, err := values[0].AppendText(scratch[:0])
-	if err != nil || !ok {
-		return nil, scratch, false
-	}
-	return dec, dec, true
+	return decodeTinRawValue(values[0], scratch)
 }
 
 // TinIndexForPath returns the tin index built over snapshot s for the first

@@ -555,6 +555,18 @@ func appendArenaRaw(arena *[]byte, src []byte, intermediate *intermediateBudget,
 	return nil
 }
 
+func appendJSONArraySep(arena *[]byte, first *bool, intermediate *intermediateBudget, charge *int64, resource string) error {
+	if *first {
+		*first = false
+		return nil
+	}
+	if err := intermediate.reserveScalarArena(charge, arena, 1, resource); err != nil {
+		return err
+	}
+	*arena = append(*arena, ',')
+	return nil
+}
+
 func appendJSONObjectKeyPrefix(arena *[]byte, k string, first *bool, intermediate *intermediateBudget, charge *int64, resource string) error {
 	if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(jsonStringEncodedLen(k), 2), resource); err != nil {
 		return err
@@ -647,21 +659,8 @@ func appendJSONSetPath(
 		}
 		*arena = append(*arena, '[')
 		first := true
-		emitSep := func() error {
-			if first {
-				first = false
-				return nil
-			}
-			if err := intermediate.reserveScalarArena(charge, arena, 1, resource); err != nil {
-				return err
-			}
-			*arena = append(*arena, ',')
-			return nil
-		}
 		if outOfBounds && idx < 0 {
-			if err := emitSep(); err != nil {
-				return err
-			}
+			first = false
 			if err := appendArenaRaw(arena, newVal, intermediate, charge, resource); err != nil {
 				return err
 			}
@@ -670,7 +669,7 @@ func appendJSONSetPath(
 			if err := cancel.checkpoint(i); err != nil {
 				return err
 			}
-			if err := emitSep(); err != nil {
+			if err := appendJSONArraySep(arena, &first, intermediate, charge, resource); err != nil {
 				return err
 			}
 			if !outOfBounds && i == idx {
@@ -681,7 +680,7 @@ func appendJSONSetPath(
 			return err
 		}
 		if outOfBounds && idx >= arrLen {
-			if err := emitSep(); err != nil {
+			if err := appendJSONArraySep(arena, &first, intermediate, charge, resource); err != nil {
 				return err
 			}
 			if err := appendArenaRaw(arena, newVal, intermediate, charge, resource); err != nil {

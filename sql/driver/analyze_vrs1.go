@@ -31,92 +31,21 @@ func computeTableStatsFromVRS1(
 	nRows := idx.RowCount
 
 	// Determine target columns in sorted order (matching TableStats.Columns).
-	type targetCol struct {
-		name string
-		ord  int
-		kind durable.TypedColumnKind
+	targets, ok := selectVRS1StatsTargets(schema, colNames, selectedColumns)
+	if !ok {
+		return nil, nil, false, nil
 	}
-	var targets []targetCol
-	if len(selectedColumns) > 0 {
-		var byName bytemap.Table[uint32]
-		if len(colNames) > 16 {
-			byName.Reserve(len(colNames))
-			for i, nm := range colNames {
-				byName.PutString(nm, uint32(i))
-			}
-		}
-		var seenInline [2]uint64
-		var seenWide []bool
-		if len(colNames) > 128 {
-			seenWide = make([]bool, len(colNames))
-		}
-		targets = make([]targetCol, 0, len(selectedColumns))
-		for _, sel := range selectedColumns {
-			ord := -1
-			if len(colNames) <= 16 {
-				for i, nm := range colNames {
-					if nm == sel {
-						ord = i
-						break
-					}
-				}
-			} else if idx, ok := byName.GetString(sel); ok {
-				ord = int(idx)
-			}
-			if ord < 0 {
-				return nil, nil, false, nil
-			}
-			if seenWide != nil {
-				if seenWide[ord] {
-					continue
-				}
-				seenWide[ord] = true
-			} else {
-				bit := uint64(1) << (uint(ord) & 63)
-				if seenInline[ord>>6]&bit != 0 {
-					continue
-				}
-				seenInline[ord>>6] |= bit
-			}
-			k, err := schema.ColumnKind(ord)
-			if err != nil {
-				return nil, nil, false, nil
-			}
-			targets = append(targets, targetCol{name: sel, ord: ord, kind: k})
-		}
-	} else {
-		targets = make([]targetCol, 0, len(colNames))
-		for i, nm := range colNames {
-			k, err := schema.ColumnKind(i)
-			if err != nil {
-				return nil, nil, false, nil
-			}
-			targets = append(targets, targetCol{name: nm, ord: i, kind: k})
-		}
-	}
-	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].name < targets[j].name
-	})
-
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, nil, false, err
 	}
 
 	fullSample := rowCount <= vcs1FullSampleCap
-	var scratch storeio.VRT1StripeScratch
-	var intBuf []int64
-	var floatBuf []float64
-	var boolBuf []bool
-	var textBytes []byte
-	var textSpans [][]byte
-	var uuidBuf [][16]byte
-	var nullBuf []byte
+	var bufs vrs1StatsScratch
 	if nRows > 0 {
-		nullBuf = make([]byte, (nRows+7)/8)
+		bufs.nullBuf = make([]byte, (nRows+7)/8)
 	}
 
 	colStats := make([]ColumnStats, len(targets))
-
 	var builder storeio.VCS1Builder
 	builder.Reset(idx.Identity.Generation, rowCount)
 
@@ -124,242 +53,13 @@ func computeTableStatsFromVRS1(
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, nil, false, err
 		}
-		var spec storeio.VCS1ColSpec
-		var nullCount, nonNullCount uint64
-		var hasMinMax bool
-		var minJSON, maxJSON string
-		var colKind storeio.VCS1Kind
-
-		switch tc.kind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			colKind = storeio.VCS1KindInt64
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				intBuf, nullBuf, err = idx.ProjectInt64ColumnInto(intBuf[:0], nullBuf[:0], tc.ord)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				var minV, maxV int64
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := intBuf[r]
-					nonNullCount++
-					if fullSample {
-						spec.AddInt64(v)
-					} else {
-						spec.HLL.AddUint64(storeio.VCS1OrderKeyInt64(v))
-					}
-					if !hasMinMax {
-						minV, maxV, hasMinMax = v, v, true
-					} else {
-						if v < minV {
-							minV = v
-						}
-						if v > maxV {
-							maxV = v
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = strconv.FormatInt(minV, 10)
-					maxJSON = strconv.FormatInt(maxV, 10)
-				}
-			}
-		case durable.TypedColFloat64:
-			colKind = storeio.VCS1KindFloat64
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				floatBuf, nullBuf, err = idx.ProjectFloat64ColumnInto(floatBuf[:0], nullBuf[:0], tc.ord, &scratch)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				var minV, maxV float64
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := floatBuf[r]
-					if math.IsNaN(v) {
-						nonNullCount++
-						spec.AddFloat64(0)
-						continue
-					}
-					nonNullCount++
-					if fullSample {
-						spec.AddFloat64(v)
-					} else {
-						spec.HLL.AddUint64(storeio.VCS1OrderKeyFloat64(v))
-					}
-					if !hasMinMax {
-						minV, maxV, hasMinMax = v, v, true
-					} else {
-						if v < minV {
-							minV = v
-						}
-						if v > maxV {
-							maxV = v
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = strconv.FormatFloat(minV, 'g', -1, 64)
-					maxJSON = strconv.FormatFloat(maxV, 'g', -1, 64)
-				}
-			}
-		case durable.TypedColBool:
-			colKind = storeio.VCS1KindBool
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				boolBuf, nullBuf, err = idx.ProjectBoolColumnInto(boolBuf[:0], nullBuf[:0], tc.ord)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				var minV, maxV bool
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := boolBuf[r]
-					nonNullCount++
-					if fullSample {
-						spec.AddBool(v)
-					} else {
-						spec.HLL.AddUint64(storeio.VCS1OrderKeyBool(v))
-					}
-					if !hasMinMax {
-						minV, maxV, hasMinMax = v, v, true
-					} else {
-						if !v {
-							minV = false
-						}
-						if v {
-							maxV = true
-						}
-					}
-				}
-				if hasMinMax {
-					if minV {
-						minJSON = "true"
-					} else {
-						minJSON = "false"
-					}
-					if maxV {
-						maxJSON = "true"
-					} else {
-						maxJSON = "false"
-					}
-				}
-			}
-		case durable.TypedColText:
-			colKind = storeio.VCS1KindString
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				textBytes, textSpans, nullBuf, err = idx.ProjectTextColumnInto(textBytes[:0], textSpans[:0], nullBuf[:0], tc.ord, &scratch)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				var minB, maxB []byte
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := textSpans[r]
-					nonNullCount++
-					if fullSample {
-						spec.AddString(string(v))
-					} else {
-						hk := storeio.VCS1HashString(string(v))
-						spec.HLL.AddHash(vcs1Mix64(hk))
-					}
-					if !hasMinMax {
-						minB = append(minB[:0], v...)
-						maxB = append(maxB[:0], v...)
-						hasMinMax = true
-					} else {
-						if bytes.Compare(v, minB) < 0 {
-							minB = append(minB[:0], v...)
-						}
-						if bytes.Compare(v, maxB) > 0 {
-							maxB = append(maxB[:0], v...)
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = formatJSONString(string(minB))
-					maxJSON = formatJSONString(string(maxB))
-				}
-			}
-		case durable.TypedColUUID:
-			colKind = storeio.VCS1KindString
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				uuidBuf, nullBuf, err = idx.ProjectUUIDColumnInto(uuidBuf[:0], nullBuf[:0], tc.ord)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				var minU, maxU [16]byte
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					u := uuidBuf[r]
-					s := formatUUIDBytes(u)
-					nonNullCount++
-					if fullSample {
-						spec.AddString(s)
-					} else {
-						hk := storeio.VCS1HashString(s)
-						spec.HLL.AddHash(vcs1Mix64(hk))
-					}
-					if !hasMinMax {
-						minU, maxU, hasMinMax = u, u, true
-					} else {
-						if bytes.Compare(u[:], minU[:]) < 0 {
-							minU = u
-						}
-						if bytes.Compare(u[:], maxU[:]) > 0 {
-							maxU = u
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = formatJSONString(formatUUIDBytes(minU))
-					maxJSON = formatJSONString(formatUUIDBytes(maxU))
-				}
-			}
-		default:
-			return nil, nil, false, nil
-		}
-
-		cs := ColumnStats{
-			Name:             tc.name,
-			NullCount:        nullCount,
-			NonNullCount:     nonNullCount,
-			DistinctEstimate: clampHLL(spec.HLL.Estimate(), nonNullCount),
-			MinJSON:          minJSON,
-			MaxJSON:          maxJSON,
+		cs, spec, handled, err := bufs.collectColumn(idx, tc, uint32(ti), nRows, fullSample)
+		if err != nil || !handled {
+			return nil, nil, false, err
 		}
 		colStats[ti] = cs
 		if fullSample {
 			builder.Cols = append(builder.Cols, spec)
-
 		}
 	}
 
@@ -385,12 +85,299 @@ func computeTableStatsFromVRS1(
 		}
 	}
 
-	stats := &TableStats{
+	return &TableStats{
 		RowCount:        rowCount,
 		UpdatedUnixNano: time.Now().UnixNano(),
 		Columns:         colStats,
+	}, vcs1Raw, true, nil
+}
+
+type vrs1StatsTarget struct {
+	name string
+	ord  int
+	kind durable.TypedColumnKind
+}
+
+func selectVRS1StatsTargets(
+	schema *durable.TypedTupleSchema, colNames, selectedColumns []string,
+) ([]vrs1StatsTarget, bool) {
+	var targets []vrs1StatsTarget
+	if len(selectedColumns) > 0 {
+		var byName bytemap.Table[uint32]
+		if len(colNames) > 16 {
+			byName.Reserve(len(colNames))
+			for i, nm := range colNames {
+				byName.PutString(nm, uint32(i))
+			}
+		}
+		var seenInline [2]uint64
+		var seenWide []bool
+		if len(colNames) > 128 {
+			seenWide = make([]bool, len(colNames))
+		}
+		targets = make([]vrs1StatsTarget, 0, len(selectedColumns))
+		for _, sel := range selectedColumns {
+			ord := -1
+			if len(colNames) <= 16 {
+				for i, nm := range colNames {
+					if nm == sel {
+						ord = i
+						break
+					}
+				}
+			} else if idx, ok := byName.GetString(sel); ok {
+				ord = int(idx)
+			}
+			if ord < 0 {
+				return nil, false
+			}
+			if seenWide != nil {
+				if seenWide[ord] {
+					continue
+				}
+				seenWide[ord] = true
+			} else {
+				bit := uint64(1) << (uint(ord) & 63)
+				if seenInline[ord>>6]&bit != 0 {
+					continue
+				}
+				seenInline[ord>>6] |= bit
+			}
+			k, err := schema.ColumnKind(ord)
+			if err != nil {
+				return nil, false
+			}
+			targets = append(targets, vrs1StatsTarget{name: sel, ord: ord, kind: k})
+		}
+	} else {
+		targets = make([]vrs1StatsTarget, 0, len(colNames))
+		for i, nm := range colNames {
+			k, err := schema.ColumnKind(i)
+			if err != nil {
+				return nil, false
+			}
+			targets = append(targets, vrs1StatsTarget{name: nm, ord: i, kind: k})
+		}
 	}
-	return stats, vcs1Raw, true, nil
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].name < targets[j].name
+	})
+	return targets, true
+}
+
+type vrs1StatsScratch struct {
+	stripe    storeio.VRT1StripeScratch
+	intBuf    []int64
+	floatBuf  []float64
+	boolBuf   []bool
+	textBytes []byte
+	textSpans [][]byte
+	uuidBuf   [][16]byte
+	nullBuf   []byte
+}
+
+func (b *vrs1StatsScratch) isNull(r int) bool {
+	return len(b.nullBuf) > 0 && (b.nullBuf[r>>3]&(1<<(uint(r)&7))) != 0
+}
+
+func (b *vrs1StatsScratch) collectColumn(
+	idx *durable.TableVRS1Index, tc vrs1StatsTarget, colID uint32, nRows int, fullSample bool,
+) (ColumnStats, storeio.VCS1ColSpec, bool, error) {
+	var spec storeio.VCS1ColSpec
+	var nullCount, nonNullCount uint64
+	var hasMinMax bool
+	var minJSON, maxJSON string
+	var err error
+
+	switch tc.kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		spec.Reset(colID, storeio.VCS1KindInt64)
+		if nRows > 0 {
+			b.intBuf, b.nullBuf, err = idx.ProjectInt64ColumnInto(b.intBuf[:0], b.nullBuf[:0], tc.ord)
+			if err != nil {
+				return ColumnStats{}, spec, false, err
+			}
+			var minV, maxV int64
+			for r := 0; r < nRows; r++ {
+				if b.isNull(r) {
+					nullCount++
+					spec.AddNull()
+					continue
+				}
+				v := b.intBuf[r]
+				nonNullCount++
+				if fullSample {
+					spec.AddInt64(v)
+				} else {
+					spec.HLL.AddUint64(storeio.VCS1OrderKeyInt64(v))
+				}
+				if !hasMinMax {
+					minV, maxV, hasMinMax = v, v, true
+				} else if v < minV {
+					minV = v
+				} else if v > maxV {
+					maxV = v
+				}
+			}
+			if hasMinMax {
+				minJSON = strconv.FormatInt(minV, 10)
+				maxJSON = strconv.FormatInt(maxV, 10)
+			}
+		}
+	case durable.TypedColFloat64:
+		spec.Reset(colID, storeio.VCS1KindFloat64)
+		if nRows > 0 {
+			b.floatBuf, b.nullBuf, err = idx.ProjectFloat64ColumnInto(b.floatBuf[:0], b.nullBuf[:0], tc.ord, &b.stripe)
+			if err != nil {
+				return ColumnStats{}, spec, false, err
+			}
+			var minV, maxV float64
+			for r := 0; r < nRows; r++ {
+				if b.isNull(r) {
+					nullCount++
+					spec.AddNull()
+					continue
+				}
+				v := b.floatBuf[r]
+				nonNullCount++
+				if math.IsNaN(v) {
+					spec.AddFloat64(0)
+					continue
+				}
+				if fullSample {
+					spec.AddFloat64(v)
+				} else {
+					spec.HLL.AddUint64(storeio.VCS1OrderKeyFloat64(v))
+				}
+				if !hasMinMax {
+					minV, maxV, hasMinMax = v, v, true
+				} else if v < minV {
+					minV = v
+				} else if v > maxV {
+					maxV = v
+				}
+			}
+			if hasMinMax {
+				minJSON = strconv.FormatFloat(minV, 'g', -1, 64)
+				maxJSON = strconv.FormatFloat(maxV, 'g', -1, 64)
+			}
+		}
+	case durable.TypedColBool:
+		spec.Reset(colID, storeio.VCS1KindBool)
+		if nRows > 0 {
+			b.boolBuf, b.nullBuf, err = idx.ProjectBoolColumnInto(b.boolBuf[:0], b.nullBuf[:0], tc.ord)
+			if err != nil {
+				return ColumnStats{}, spec, false, err
+			}
+			var minV, maxV bool
+			for r := 0; r < nRows; r++ {
+				if b.isNull(r) {
+					nullCount++
+					spec.AddNull()
+					continue
+				}
+				v := b.boolBuf[r]
+				nonNullCount++
+				if fullSample {
+					spec.AddBool(v)
+				} else {
+					spec.HLL.AddUint64(storeio.VCS1OrderKeyBool(v))
+				}
+				if !hasMinMax {
+					minV, maxV, hasMinMax = v, v, true
+				} else if !v {
+					minV = false
+				} else {
+					maxV = true
+				}
+			}
+			if hasMinMax {
+				minJSON = strconv.FormatBool(minV)
+				maxJSON = strconv.FormatBool(maxV)
+			}
+		}
+	case durable.TypedColText:
+		spec.Reset(colID, storeio.VCS1KindString)
+		if nRows > 0 {
+			b.textBytes, b.textSpans, b.nullBuf, err = idx.ProjectTextColumnInto(b.textBytes[:0], b.textSpans[:0], b.nullBuf[:0], tc.ord, &b.stripe)
+			if err != nil {
+				return ColumnStats{}, spec, false, err
+			}
+			var minB, maxB []byte
+			for r := 0; r < nRows; r++ {
+				if b.isNull(r) {
+					nullCount++
+					spec.AddNull()
+					continue
+				}
+				v := b.textSpans[r]
+				nonNullCount++
+				if fullSample {
+					spec.AddString(string(v))
+				} else {
+					spec.HLL.AddHash(vcs1Mix64(storeio.VCS1HashString(string(v))))
+				}
+				if !hasMinMax {
+					minB = append(minB[:0], v...)
+					maxB = append(maxB[:0], v...)
+					hasMinMax = true
+				} else if bytes.Compare(v, minB) < 0 {
+					minB = append(minB[:0], v...)
+				} else if bytes.Compare(v, maxB) > 0 {
+					maxB = append(maxB[:0], v...)
+				}
+			}
+			if hasMinMax {
+				minJSON = formatJSONString(string(minB))
+				maxJSON = formatJSONString(string(maxB))
+			}
+		}
+	case durable.TypedColUUID:
+		spec.Reset(colID, storeio.VCS1KindString)
+		if nRows > 0 {
+			b.uuidBuf, b.nullBuf, err = idx.ProjectUUIDColumnInto(b.uuidBuf[:0], b.nullBuf[:0], tc.ord)
+			if err != nil {
+				return ColumnStats{}, spec, false, err
+			}
+			var minU, maxU [16]byte
+			for r := 0; r < nRows; r++ {
+				if b.isNull(r) {
+					nullCount++
+					spec.AddNull()
+					continue
+				}
+				u := b.uuidBuf[r]
+				s := formatUUIDBytes(u)
+				nonNullCount++
+				if fullSample {
+					spec.AddString(s)
+				} else {
+					spec.HLL.AddHash(vcs1Mix64(storeio.VCS1HashString(s)))
+				}
+				if !hasMinMax {
+					minU, maxU, hasMinMax = u, u, true
+				} else if bytes.Compare(u[:], minU[:]) < 0 {
+					minU = u
+				} else if bytes.Compare(u[:], maxU[:]) > 0 {
+					maxU = u
+				}
+			}
+			if hasMinMax {
+				minJSON = formatJSONString(formatUUIDBytes(minU))
+				maxJSON = formatJSONString(formatUUIDBytes(maxU))
+			}
+		}
+	default:
+		return ColumnStats{}, spec, false, nil
+	}
+	return ColumnStats{
+		Name:             tc.name,
+		NullCount:        nullCount,
+		NonNullCount:     nonNullCount,
+		DistinctEstimate: clampHLL(spec.HLL.Estimate(), nonNullCount),
+		MinJSON:          minJSON,
+		MaxJSON:          maxJSON,
+	}, spec, true, nil
 }
 
 func formatUUIDBytes(u [16]byte) string {

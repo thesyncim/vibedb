@@ -141,6 +141,13 @@ func (c *Table) diffOnlineCompactionChangedLeavesLocked(
 // graph while writer is held. It returns (superseded, true, nil) when every
 // dirty key fits without splitting/merging leaves; otherwise it declines
 // cleanly with ok=false so the caller falls back to retry/starvation.
+type onlineCompactionDirtyMutation struct {
+	bucket storeio.BucketID
+	key    []byte
+	value  []byte
+	found  bool
+}
+
 func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 	current *fileStoreState,
 	manifest storeio.GenerationMigrationManifest,
@@ -151,16 +158,10 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 	if current == nil || sink == nil || build == nil || build.router == nil || len(dirtyKeys) == 0 {
 		return nil, false, nil
 	}
-	type dirtyMutation struct {
-		bucket storeio.BucketID
-		key    []byte
-		value  []byte
-		found  bool
-	}
-	var mutStack [onlineCompactionCatchupMaxKeys]dirtyMutation
+	var mutStack [onlineCompactionCatchupMaxKeys]onlineCompactionDirtyMutation
 	mutsAll := mutStack[:0]
 	if len(dirtyKeys) > len(mutStack) {
-		mutsAll = make([]dirtyMutation, 0, len(dirtyKeys))
+		mutsAll = make([]onlineCompactionDirtyMutation, 0, len(dirtyKeys))
 	}
 	for _, key := range dirtyKeys {
 		val, found, lookupErr := c.resolvePrimaryGraphPageWalkAdmitted(nil, current, key, nil)
@@ -171,11 +172,11 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		if !routed {
 			return nil, false, nil
 		}
-		mutsAll = append(mutsAll, dirtyMutation{
+		mutsAll = append(mutsAll, onlineCompactionDirtyMutation{
 			bucket: route.Bucket, key: key, value: val, found: found,
 		})
 	}
-	slices.SortFunc(mutsAll, func(a, b dirtyMutation) int {
+	slices.SortFunc(mutsAll, func(a, b onlineCompactionDirtyMutation) int {
 		if a.bucket < b.bucket {
 			return -1
 		}
@@ -192,318 +193,15 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		for end < len(mutsAll) && mutsAll[end].bucket == bucket {
 			end++
 		}
-		muts := mutsAll[start:end]
+		var caughtUp bool
+		superseded, updated, caughtUp, err = c.catchupOnlineCompactionBucketLocked(
+			current, sink, build, gen, bucket, mutsAll[start:end], updated, superseded,
+		)
 		start = end
-		_, targetFloor, foundFloor := build.router.ResolveBucketFloor(bucket)
-		if !foundFloor {
-			return nil, false, nil
-		}
-		routeKey := targetFloor
-		if len(routeKey) == 0 {
-			routeKey = muts[0].key
-		}
-		targetRoute, routed := build.router.Route(routeKey)
-		if !routed || targetRoute.Bucket != bucket {
-			return nil, false, nil
+		if err != nil || !caughtUp {
+			return nil, false, err
 		}
 		curState := c.state.Load()
-		stagedState := &fileStoreState{
-			root:     curState.root,
-			fileEnd:  curState.fileEnd,
-			freeHead: curState.freeHead,
-		}
-		stagedState.root.PrimaryRoot = build.primary
-		var path filePrimaryMutationPath
-		if pathErr := c.acquirePrimaryRoutingPath(&path, stagedState, routeKey, targetRoute); pathErr != nil {
-			return nil, false, pathErr
-		}
-		if storeio.PrimaryLeafClassPayload(path.leafLease.Payload()) != storeio.CommonPrimaryLeafCompact {
-			path.Release()
-			return nil, false, nil
-		}
-		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
-			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, bucket,
-		)
-		if !stripeOK {
-			path.Release()
-			return nil, false, nil
-		}
-		records, renderErr := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
-		if renderErr != nil {
-			path.Release()
-			return nil, false, renderErr
-		}
-		leafBounds := c.primaryLeafBounds(stagedState)
-		updated = slices.Grow(updated[:0], len(records)+len(muts))[:0]
-		ri, mi := 0, 0
-		for ri < len(records) || mi < len(muts) {
-			cmp := 0
-			switch {
-			case ri >= len(records):
-				cmp = 1
-			case mi >= len(muts):
-				cmp = -1
-			default:
-				cmp = bytes.Compare(records[ri].Key, muts[mi].key)
-			}
-			if cmp < 0 {
-				updated = append(updated, records[ri])
-				ri++
-				continue
-			}
-			m := muts[mi]
-			mi++
-			if cmp == 0 {
-				oldRec := records[ri]
-				ri++
-				if oldRec.Value.IsOverflow() {
-					exts, ovErr := c.collectPrimaryOverflowExtents(nil, oldRec.Value.Overflow, leafBounds)
-					if ovErr != nil {
-						path.Release()
-						return nil, false, ovErr
-					}
-					for _, ref := range exts {
-						superseded = append(superseded, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
-					}
-				}
-				if !m.found {
-					if build.documents == 0 {
-						path.Release()
-						return nil, false, nil
-					}
-					build.documents--
-					continue
-				}
-			} else {
-				if !m.found {
-					continue
-				}
-				build.documents++
-			}
-			rec := storeio.CommonPrimaryLeafRecord{Key: m.key}
-			if len(m.value) <= c.options.InlineValueBytes {
-				rec.Value.Inline = m.value
-			} else {
-				head, ovErr := c.stagePrimaryOverflowChainToSink(sink, m.value, gen)
-				if ovErr != nil {
-					path.Release()
-					return nil, false, ovErr
-				}
-				rec.Value.Overflow = head
-			}
-			updated = append(updated, rec)
-		}
-		if len(updated) == 0 {
-			path.Release()
-			return nil, false, nil
-		}
-		if primarySlotGeometryMaintained(current.root) && len(updated) > storeio.CommonPrimaryLeafWideSlots {
-			path.Release()
-			return nil, false, nil
-		}
-		// build.primary is a brand-new unrooted generation with no pinned
-		// index postings yet; assign fresh dense slots when within 256-slot
-		// geometry and clear slot markers on wider unindexed stripes.
-		if len(updated) <= storeio.CommonPrimaryLeafWideSlots {
-			for i := range updated {
-				updated[i].Slot = uint8(i)
-			}
-		} else {
-			for i := range updated {
-				updated[i].Slot = 0
-			}
-		}
-		leafHeader := stripe.Header()
-		leafHeader.Generation = gen
-		image, encErr := storeio.EncodeBestCompactPrimaryStripe(
-			c.primaryLeafScratch, leafHeader, c.storeID,
-			updated, c.primaryUnifiedBuilder,
-		)
-		if encErr != nil {
-			path.Release()
-			if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
-				return nil, false, nil
-			}
-			return nil, false, encErr
-		}
-		if path.directLeaf && uint32(len(image)) > storeio.DirectPrimaryLeafMaxBytes {
-			path.Release()
-			return nil, false, nil
-		}
-		leafPage, allocErr := sink.AllocatePage(
-			storeio.PagePrimaryLeaf, uint32(len(image)), path.leafRoute.Ref.LogicalID,
-		)
-		if allocErr != nil {
-			path.Release()
-			return nil, false, allocErr
-		}
-		copy(leafPage.Bytes(), image)
-		if stageErr := leafPage.Stage(); stageErr != nil {
-			path.Release()
-			return nil, false, stageErr
-		}
-		nextLeaf := leafPage.Ref()
-		superseded = append(superseded, storeio.FreeExtent{
-			Offset: path.leafRoute.Ref.Offset, Length: uint64(path.leafRoute.Ref.Length),
-		})
-		if path.directLeaf {
-			build.primary = nextLeaf
-			path.Release()
-		} else {
-			anchorPage, allocErr := sink.AllocatePage(
-				storeio.PagePrimaryAnchor,
-				storeio.SegmentedTabletRouterAnchorPageBytes,
-				path.anchorRoute.Ref.LogicalID,
-			)
-			if allocErr != nil {
-				path.Release()
-				return nil, false, allocErr
-			}
-			cow, cowErr := path.tablet.RewriteHandleSameGeneration(
-				c.primaryRootScratch,
-				anchorPage.Bytes(),
-				gen, path.leafRoute, nextLeaf,
-				path.leafRoute.Zone, anchorPage.Ref(), &path.anchor,
-			)
-			if cowErr != nil {
-				path.Release()
-				return nil, false, cowErr
-			}
-			if stageErr := anchorPage.Stage(); stageErr != nil {
-				path.Release()
-				return nil, false, stageErr
-			}
-
-			tabletPage, allocErr := sink.AllocatePage(
-				storeio.PageTabletRoute,
-				storeio.GlobalTabletCatalogTabletBytes,
-				path.tabletRoute.Ref.LogicalID,
-			)
-			if allocErr != nil {
-				path.Release()
-				return nil, false, allocErr
-			}
-			locator, locOK := path.tablet.LocatorRef()
-			if !locOK {
-				path.Release()
-				return nil, false, storeio.ErrGlobalTabletCatalogCorrupt
-			}
-			bounds := storeio.GlobalTabletCatalogBounds{
-				StoreID:                c.storeID,
-				SelectedRootGeneration: curState.root.Generation,
-				FileEnd:                max(curState.fileEnd, sink.BuildFileEnd()),
-				NextLogicalID:          max(curState.root.NextLogicalID, sink.BuildNextLogicalID()),
-			}
-			if _, encErr := storeio.EncodeGlobalTabletCatalogTabletRoot(
-				tabletPage.Bytes(),
-				storeio.PageHeader{
-					StoreID: c.storeID, Generation: gen,
-					LogicalID: tabletPage.Ref().LogicalID,
-					PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-					PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-						storeio.SegmentedTabletRouterRootBytes,
-					Kind: storeio.PageTabletRoute,
-				},
-				bounds, locator, cow.Root,
-			); encErr != nil {
-				path.Release()
-				return nil, false, encErr
-			}
-			if stageErr := tabletPage.Stage(); stageErr != nil {
-				path.Release()
-				return nil, false, stageErr
-			}
-
-			catalogPage, allocErr := sink.AllocatePage(
-				storeio.PagePrimaryCatalog,
-				storeio.GlobalTabletCatalogNodeBytes,
-				path.catalogLease.Header().LogicalID,
-			)
-			if allocErr != nil {
-				path.Release()
-				return nil, false, allocErr
-			}
-			bounds.FileEnd = max(bounds.FileEnd, sink.BuildFileEnd())
-			bounds.NextLogicalID = max(bounds.NextLogicalID, sink.BuildNextLogicalID())
-			if _, rwErr := path.catalog.RewriteHandleSameGeneration(
-				catalogPage.Bytes(), gen, bounds,
-				path.tabletRoute.ID, tabletPage.Ref(),
-			); rwErr != nil {
-				path.Release()
-				return nil, false, rwErr
-			}
-			if stageErr := catalogPage.Stage(); stageErr != nil {
-				path.Release()
-				return nil, false, stageErr
-			}
-
-			childID := path.catalogRoute.ID
-			childRef := catalogPage.Ref()
-			if path.hasBranch {
-				branchPage, allocErr := sink.AllocatePage(
-					storeio.PagePrimaryCatalog,
-					storeio.GlobalTabletCatalogNodeBytes,
-					path.branchLease.Header().LogicalID,
-				)
-				if allocErr != nil {
-					path.Release()
-					return nil, false, allocErr
-				}
-				bounds.FileEnd = max(bounds.FileEnd, sink.BuildFileEnd())
-				bounds.NextLogicalID = max(bounds.NextLogicalID, sink.BuildNextLogicalID())
-				if _, rwErr := path.branch.RewriteHandleSameGeneration(
-					branchPage.Bytes(), gen, bounds,
-					path.catalogRoute.ID, catalogPage.Ref(),
-				); rwErr != nil {
-					path.Release()
-					return nil, false, rwErr
-				}
-				if stageErr := branchPage.Stage(); stageErr != nil {
-					path.Release()
-					return nil, false, stageErr
-				}
-				childID = path.rootRoute.ID
-				childRef = branchPage.Ref()
-				superseded = append(superseded, storeio.FreeExtent{
-					Offset: path.branchRef.Offset, Length: uint64(path.branchRef.Length),
-				})
-			}
-
-			rootPage, allocErr := sink.AllocatePage(
-				storeio.PagePrimaryCatalog,
-				build.primary.Length,
-				build.primary.LogicalID,
-			)
-			if allocErr != nil {
-				path.Release()
-				return nil, false, allocErr
-			}
-			bounds.FileEnd = max(bounds.FileEnd, sink.BuildFileEnd())
-			bounds.NextLogicalID = max(bounds.NextLogicalID, sink.BuildNextLogicalID())
-			if _, rwErr := path.root.RewriteHandleSameGeneration(
-				rootPage.Bytes(), gen, bounds, childID, childRef,
-			); rwErr != nil {
-				path.Release()
-				return nil, false, rwErr
-			}
-			if stageErr := rootPage.Stage(); stageErr != nil {
-				path.Release()
-				return nil, false, stageErr
-			}
-			for _, ref := range [...]storeio.PageRef{
-				path.anchorRoute.Ref,
-				path.tabletRoute.Ref,
-				path.catalogRef,
-				build.primary,
-			} {
-				superseded = append(superseded, storeio.FreeExtent{
-					Offset: ref.Offset, Length: uint64(ref.Length),
-				})
-			}
-			build.primary = rootPage.Ref()
-			path.Release()
-		}
-		curState = c.state.Load()
 		rebuiltRouter, routerErr := storeio.BuildResidentPrimaryRouter(
 			c.cache, build.primary, storeio.GlobalTabletCatalogBounds{
 				StoreID:                c.storeID,
@@ -518,4 +216,292 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		build.router = rebuiltRouter
 	}
 	return superseded, true, nil
+}
+
+func (c *Table) catchupOnlineCompactionBucketLocked(
+	current *fileStoreState,
+	sink *storeio.GenerationMigrationChainedSink,
+	build *onlineCompactionBuild,
+	gen uint64,
+	bucket storeio.BucketID,
+	muts []onlineCompactionDirtyMutation,
+	updated []storeio.CommonPrimaryLeafRecord,
+	superseded []storeio.FreeExtent,
+) ([]storeio.FreeExtent, []storeio.CommonPrimaryLeafRecord, bool, error) {
+	_, targetFloor, foundFloor := build.router.ResolveBucketFloor(bucket)
+	if !foundFloor {
+		return superseded, updated, false, nil
+	}
+	routeKey := targetFloor
+	if len(routeKey) == 0 {
+		routeKey = muts[0].key
+	}
+	targetRoute, routed := build.router.Route(routeKey)
+	if !routed || targetRoute.Bucket != bucket {
+		return superseded, updated, false, nil
+	}
+	curState := c.state.Load()
+	stagedState := &fileStoreState{
+		root:     curState.root,
+		fileEnd:  curState.fileEnd,
+		freeHead: curState.freeHead,
+	}
+	stagedState.root.PrimaryRoot = build.primary
+	var path filePrimaryMutationPath
+	if pathErr := c.acquirePrimaryRoutingPath(&path, stagedState, routeKey, targetRoute); pathErr != nil {
+		return superseded, updated, false, pathErr
+	}
+	defer path.Release()
+	if storeio.PrimaryLeafClassPayload(path.leafLease.Payload()) != storeio.CommonPrimaryLeafCompact {
+		return superseded, updated, false, nil
+	}
+	stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
+		path.leafLease.Header(), path.leafLease.Payload(), c.storeID, bucket,
+	)
+	if !stripeOK {
+		return superseded, updated, false, nil
+	}
+	records, renderErr := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
+	if renderErr != nil {
+		return superseded, updated, false, renderErr
+	}
+	leafBounds := c.primaryLeafBounds(stagedState)
+	updated = slices.Grow(updated[:0], len(records)+len(muts))[:0]
+	ri, mi := 0, 0
+	for ri < len(records) || mi < len(muts) {
+		cmp := 0
+		switch {
+		case ri >= len(records):
+			cmp = 1
+		case mi >= len(muts):
+			cmp = -1
+		default:
+			cmp = bytes.Compare(records[ri].Key, muts[mi].key)
+		}
+		if cmp < 0 {
+			updated = append(updated, records[ri])
+			ri++
+			continue
+		}
+		m := muts[mi]
+		mi++
+		if cmp == 0 {
+			oldRec := records[ri]
+			ri++
+			if oldRec.Value.IsOverflow() {
+				exts, ovErr := c.collectPrimaryOverflowExtents(nil, oldRec.Value.Overflow, leafBounds)
+				if ovErr != nil {
+					return superseded, updated, false, ovErr
+				}
+				for _, ref := range exts {
+					superseded = append(superseded, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+				}
+			}
+			if !m.found {
+				if build.documents == 0 {
+					return superseded, updated, false, nil
+				}
+				build.documents--
+				continue
+			}
+		} else {
+			if !m.found {
+				continue
+			}
+			build.documents++
+		}
+		rec := storeio.CommonPrimaryLeafRecord{Key: m.key}
+		if len(m.value) <= c.options.InlineValueBytes {
+			rec.Value.Inline = m.value
+		} else {
+			head, ovErr := c.stagePrimaryOverflowChainToSink(sink, m.value, gen)
+			if ovErr != nil {
+				return superseded, updated, false, ovErr
+			}
+			rec.Value.Overflow = head
+		}
+		updated = append(updated, rec)
+	}
+	if len(updated) == 0 || (primarySlotGeometryMaintained(current.root) && len(updated) > storeio.CommonPrimaryLeafWideSlots) {
+		return superseded, updated, false, nil
+	}
+	if len(updated) <= storeio.CommonPrimaryLeafWideSlots {
+		for i := range updated {
+			updated[i].Slot = uint8(i)
+		}
+	} else {
+		for i := range updated {
+			updated[i].Slot = 0
+		}
+	}
+	leafHeader := stripe.Header()
+	leafHeader.Generation = gen
+	image, encErr := storeio.EncodeBestCompactPrimaryStripe(
+		c.primaryLeafScratch, leafHeader, c.storeID,
+		updated, c.primaryUnifiedBuilder,
+	)
+	if encErr != nil {
+		if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
+			return superseded, updated, false, nil
+		}
+		return superseded, updated, false, encErr
+	}
+	if path.directLeaf && uint32(len(image)) > storeio.DirectPrimaryLeafMaxBytes {
+		return superseded, updated, false, nil
+	}
+	leafPage, allocErr := sink.AllocatePage(
+		storeio.PagePrimaryLeaf, uint32(len(image)), path.leafRoute.Ref.LogicalID,
+	)
+	if allocErr != nil {
+		return superseded, updated, false, allocErr
+	}
+	copy(leafPage.Bytes(), image)
+	if stageErr := leafPage.Stage(); stageErr != nil {
+		return superseded, updated, false, stageErr
+	}
+	nextLeaf := leafPage.Ref()
+	superseded = append(superseded, storeio.FreeExtent{
+		Offset: path.leafRoute.Ref.Offset, Length: uint64(path.leafRoute.Ref.Length),
+	})
+	if path.directLeaf {
+		build.primary = nextLeaf
+		return superseded, updated, true, nil
+	}
+	nextRoot, superseded, err := c.rewriteCatchupPathToSink(sink, curState, build.primary, gen, &path, nextLeaf, superseded)
+	if err != nil {
+		return superseded, updated, false, err
+	}
+	build.primary = nextRoot
+	return superseded, updated, true, nil
+}
+
+func (c *Table) rewriteCatchupPathToSink(
+	sink *storeio.GenerationMigrationChainedSink,
+	curState *fileStoreState,
+	oldPrimary storeio.PageRef,
+	gen uint64,
+	path *filePrimaryMutationPath,
+	nextLeaf storeio.PageRef,
+	superseded []storeio.FreeExtent,
+) (storeio.PageRef, []storeio.FreeExtent, error) {
+	anchorPage, allocErr := sink.AllocatePage(
+		storeio.PagePrimaryAnchor,
+		storeio.SegmentedTabletRouterAnchorPageBytes,
+		path.anchorRoute.Ref.LogicalID,
+	)
+	if allocErr != nil {
+		return storeio.PageRef{}, superseded, allocErr
+	}
+	cow, cowErr := path.tablet.RewriteHandleSameGeneration(
+		c.primaryRootScratch, anchorPage.Bytes(), gen,
+		path.leafRoute, nextLeaf, path.leafRoute.Zone, anchorPage.Ref(), &path.anchor,
+	)
+	if cowErr != nil {
+		return storeio.PageRef{}, superseded, cowErr
+	}
+	if stageErr := anchorPage.Stage(); stageErr != nil {
+		return storeio.PageRef{}, superseded, stageErr
+	}
+	tabletPage, allocErr := sink.AllocatePage(
+		storeio.PageTabletRoute,
+		storeio.GlobalTabletCatalogTabletBytes,
+		path.tabletRoute.Ref.LogicalID,
+	)
+	if allocErr != nil {
+		return storeio.PageRef{}, superseded, allocErr
+	}
+	locator, locOK := path.tablet.LocatorRef()
+	if !locOK {
+		return storeio.PageRef{}, superseded, storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	bounds := storeio.GlobalTabletCatalogBounds{
+		StoreID:                c.storeID,
+		SelectedRootGeneration: curState.root.Generation,
+		FileEnd:                max(curState.fileEnd, sink.BuildFileEnd()),
+		NextLogicalID:          max(curState.root.NextLogicalID, sink.BuildNextLogicalID()),
+	}
+	if _, encErr := storeio.EncodeGlobalTabletCatalogTabletRoot(
+		tabletPage.Bytes(),
+		storeio.PageHeader{
+			StoreID: c.storeID, Generation: gen,
+			LogicalID: tabletPage.Ref().LogicalID,
+			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
+			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
+				storeio.SegmentedTabletRouterRootBytes,
+			Kind: storeio.PageTabletRoute,
+		},
+		bounds, locator, cow.Root,
+	); encErr != nil {
+		return storeio.PageRef{}, superseded, encErr
+	}
+	if stageErr := tabletPage.Stage(); stageErr != nil {
+		return storeio.PageRef{}, superseded, stageErr
+	}
+	catalogRef, rwErr := rewriteCatalogNodeToSink(
+		sink, curState, &bounds, gen, path.catalog,
+		path.catalogLease.Header().LogicalID, storeio.GlobalTabletCatalogNodeBytes,
+		path.tabletRoute.ID, tabletPage.Ref(),
+	)
+	if rwErr != nil {
+		return storeio.PageRef{}, superseded, rwErr
+	}
+	childID, childRef := path.catalogRoute.ID, catalogRef
+	if path.hasBranch {
+		branchRef, bErr := rewriteCatalogNodeToSink(
+			sink, curState, &bounds, gen, path.branch,
+			path.branchLease.Header().LogicalID, storeio.GlobalTabletCatalogNodeBytes,
+			path.catalogRoute.ID, catalogRef,
+		)
+		if bErr != nil {
+			return storeio.PageRef{}, superseded, bErr
+		}
+		childID, childRef = path.rootRoute.ID, branchRef
+		superseded = append(superseded, storeio.FreeExtent{
+			Offset: path.branchRef.Offset, Length: uint64(path.branchRef.Length),
+		})
+	}
+	rootRef, rErr := rewriteCatalogNodeToSink(
+		sink, curState, &bounds, gen, path.root,
+		oldPrimary.LogicalID, oldPrimary.Length, childID, childRef,
+	)
+	if rErr != nil {
+		return storeio.PageRef{}, superseded, rErr
+	}
+	for _, ref := range [...]storeio.PageRef{
+		path.anchorRoute.Ref,
+		path.tabletRoute.Ref,
+		path.catalogRef,
+		oldPrimary,
+	} {
+		superseded = append(superseded, storeio.FreeExtent{
+			Offset: ref.Offset, Length: uint64(ref.Length),
+		})
+	}
+	return rootRef, superseded, nil
+}
+
+func rewriteCatalogNodeToSink(
+	sink *storeio.GenerationMigrationChainedSink,
+	curState *fileStoreState,
+	bounds *storeio.GlobalTabletCatalogBounds,
+	gen uint64,
+	node storeio.GlobalTabletCatalogNodeView,
+	logicalID uint64,
+	pageBytes uint32,
+	childID uint32,
+	childRef storeio.PageRef,
+) (storeio.PageRef, error) {
+	page, err := sink.AllocatePage(storeio.PagePrimaryCatalog, pageBytes, logicalID)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	bounds.FileEnd = max(bounds.FileEnd, max(curState.fileEnd, sink.BuildFileEnd()))
+	bounds.NextLogicalID = max(bounds.NextLogicalID, max(curState.root.NextLogicalID, sink.BuildNextLogicalID()))
+	if _, err := node.RewriteHandleSameGeneration(page.Bytes(), gen, *bounds, childID, childRef); err != nil {
+		return storeio.PageRef{}, err
+	}
+	if err := page.Stage(); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return page.Ref(), nil
 }

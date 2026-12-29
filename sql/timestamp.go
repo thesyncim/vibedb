@@ -420,16 +420,19 @@ func InfiniteTimestamp(s string) (string, bool) {
 	return "", false
 }
 
-// CanonicalizeTimestamptzUTC parses s and returns its fixed-width UTC
-// microsecond spelling (shifting any timezone offset to UTC). Results whose
-// UTC year falls outside [0000, 9999] are rejected so the 27-byte fixed-width
-// bytewise-orderable invariant always holds. If s is already canonical, it
-// returns s without allocating.
-func CanonicalizeTimestamptzUTC(s string) (string, bool) {
+func canonicalizeTimestamp(s string, noTZ bool) (string, bool) {
 	if IsCanonicalTimestamptzString(s) {
 		return s, true
 	}
-	t, ok := ParseTimestamp(s)
+	var (
+		t  time.Time
+		ok bool
+	)
+	if noTZ {
+		t, ok = ParseTimestampNoTZ(s)
+	} else {
+		t, ok = ParseTimestamp(s)
+	}
 	if !ok {
 		return InfiniteTimestamp(s)
 	}
@@ -441,25 +444,22 @@ func CanonicalizeTimestamptzUTC(s string) (string, bool) {
 	return string(AppendCanonicalTimestamptzUTC(buf[:0], utc)), true
 }
 
+// CanonicalizeTimestamptzUTC parses s and returns its fixed-width UTC
+// microsecond spelling (shifting any timezone offset to UTC). Results whose
+// UTC year falls outside [0000, 9999] are rejected so the 27-byte fixed-width
+// bytewise-orderable invariant always holds. If s is already canonical, it
+// returns s without allocating.
+func CanonicalizeTimestamptzUTC(s string) (string, bool) {
+	return canonicalizeTimestamp(s, false)
+}
+
 // CanonicalizeTimestampNoTZ parses s using PostgreSQL TIMESTAMP WITHOUT TIME
 // ZONE semantics (discarding any timezone offset rather than shifting to UTC)
 // and returns its fixed-width microsecond spelling. Results whose year falls
 // outside [0000, 9999] are rejected. If s is already canonical, it returns s
 // without allocating.
 func CanonicalizeTimestampNoTZ(s string) (string, bool) {
-	if IsCanonicalTimestamptzString(s) {
-		return s, true
-	}
-	t, ok := ParseTimestampNoTZ(s)
-	if !ok {
-		return InfiniteTimestamp(s)
-	}
-	utc := t.UTC()
-	if y := utc.Year(); y < 0 || y > 9999 {
-		return "", false
-	}
-	var buf [len(CanonicalTimestamptzLayout)]byte
-	return string(AppendCanonicalTimestamptzUTC(buf[:0], utc)), true
+	return canonicalizeTimestamp(s, true)
 }
 
 // CanonicalizeTimestampForKind canonicalizes s according to kind

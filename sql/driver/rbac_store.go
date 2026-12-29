@@ -81,12 +81,7 @@ func (s *MemoryRBACStore) Generation(ctx context.Context) (uint64, error) {
 	return 0, nil
 }
 
-// SaveCAS implements RBACStore.
-func (s *MemoryRBACStore) SaveCAS(
-	ctx context.Context,
-	expectedGen uint64,
-	next RBACCatalogSnapshot,
-) (RBACCatalogSnapshot, error) {
+func prepareRBACCAS(ctx context.Context, expectedGen uint64, next RBACCatalogSnapshot) (RBACCatalogSnapshot, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return RBACCatalogSnapshot{}, ctx.Err()
 	}
@@ -98,6 +93,19 @@ func (s *MemoryRBACStore) SaveCAS(
 	if cp.Generation != expectedGen+1 {
 		return RBACCatalogSnapshot{}, fmt.Errorf("%w: expected next generation %d, got %d",
 			ErrRBACCASConflict, expectedGen+1, cp.Generation)
+	}
+	return cp, nil
+}
+
+// SaveCAS implements RBACStore.
+func (s *MemoryRBACStore) SaveCAS(
+	ctx context.Context,
+	expectedGen uint64,
+	next RBACCatalogSnapshot,
+) (RBACCatalogSnapshot, error) {
+	cp, err := prepareRBACCAS(ctx, expectedGen, next)
+	if err != nil {
+		return RBACCatalogSnapshot{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -250,23 +258,15 @@ func (s *FileRBACStore) SaveCAS(
 	expectedGen uint64,
 	next RBACCatalogSnapshot,
 ) (RBACCatalogSnapshot, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return RBACCatalogSnapshot{}, ctx.Err()
-	}
-	cp := next.Clone()
-	cp.Normalize()
-	if err := cp.Validate(); err != nil {
+	cp, err := prepareRBACCAS(ctx, expectedGen, next)
+	if err != nil {
 		return RBACCatalogSnapshot{}, err
-	}
-	if cp.Generation != expectedGen+1 {
-		return RBACCatalogSnapshot{}, fmt.Errorf("%w: expected next generation %d, got %d",
-			ErrRBACCASConflict, expectedGen+1, cp.Generation)
 	}
 	var (
 		observed RBACCatalogSnapshot
 		conflict bool
 	)
-	err := s.withLock(ctx, func() error {
+	err = s.withLock(ctx, func() error {
 		cur, rerr := s.readLocked()
 		if rerr != nil {
 			return rerr

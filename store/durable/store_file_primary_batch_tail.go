@@ -535,33 +535,10 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	leaf.pending = lineage.source
 	leaf.pending.volatileRef = previous
 	leaf.pendingIndex = 0 // the original source parent represents the lineage
-	extra, ok := c.primaryTailSplitAdmissionCharge(stage.nextLineage, 0)
-	if !ok {
-		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-	}
-	stage.reservationBytes, ok = c.primaryTailBatchReservationBytes(extra)
-	if !ok {
-		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-	}
-	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(
-		!c.primaryExactActive(), extra, false,
+	if _, err := c.chargeAndReserveTailStageLocked(
+		stage.nextLineage, stage, 0, 0, !c.primaryExactActive(),
 	); err != nil {
 		return stagedPrimaryBatch{}, err
 	}
-	if !c.recordPrimaryTailAdmissionPeak(stage.reservationBytes) {
-		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-	}
-	c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
-	if err := c.admitPrimaryBatchOverflow(); err != nil {
-		c.unadmitPrimaryBatchLeaves()
-		return stagedPrimaryBatch{}, err
-	}
-	if err := c.admitPrimaryBatchLeaves(); err != nil {
-		c.unadmitPrimaryBatchLeaves()
-		return stagedPrimaryBatch{}, err
-	}
-	return stagedPrimaryBatch{
-		state: state, generation: generation,
-		tailSplit: stage, live: true,
-	}, nil
+	return c.admitAndFinishBatchLeaves(state, generation, primaryExactPrepared{}, stage)
 }

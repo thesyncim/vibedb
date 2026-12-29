@@ -100,15 +100,36 @@ func validatePrimaryBulkCreate(
 	return normalized, requestedBuffers, nil
 }
 
-func createFromBorrowedRecords(
-	recordsIn []PrimaryBulkRecord,
-	byteRecordsIn []PrimaryBulkBytesRecord,
+func appendValidatedBulkRecord[K ~string | ~[]byte](
+	dst *storeio.PrimaryGraphRecord,
+	key K,
+	value []byte,
+	maxKey, maxDoc, maxInline int,
+	borrow bool,
+) error {
+	if len(key) == 0 || len(key) > maxKey {
+		return ErrKeyTooLarge
+	}
+	if len(value) == 0 || len(value) > maxDoc {
+		return ErrDocumentTooLarge
+	}
+	if len(value) > maxInline {
+		return ErrPrimaryCutoverUnsupported
+	}
+	if borrow {
+		*dst = storeio.BorrowPrimaryGraphRecord([]byte(key), value)
+	} else {
+		*dst = storeio.PrimaryGraphRecord{Key: string(key), Value: byteview.String(value)}
+	}
+	return nil
+}
+
+func withPrimaryBulkFileLock(
+	op string,
 	file *os.File,
 	options Options,
+	fn func(normalizedFileStoreOptions, int) (int64, error),
 ) (fileEnd int64, err error) {
-	if file == nil {
-		return 0, fmt.Errorf("vibedb: CreateFromRecords requires a non-nil file")
-	}
 	releaseNamespace, err := acquireCheckpointGroupGenericNamespace(file)
 	if err != nil {
 		return 0, err
@@ -122,65 +143,61 @@ func createFromBorrowedRecords(
 			err = errors.Join(err, unlockErr)
 		}
 	}()
-	normalized, requestedBuffers, err := validatePrimaryBulkCreate("CreateFromRecords", file, options)
+	normalized, requestedBuffers, err := validatePrimaryBulkCreate(op, file, options)
 	if err != nil {
 		return 0, err
 	}
-	count := len(recordsIn)
-	var source any = recordsIn
-	if byteRecordsIn != nil {
-		count = len(byteRecordsIn)
-		source = byteRecordsIn
+	return fn(normalized, requestedBuffers)
+}
+
+func createFromBorrowedRecords(
+	recordsIn []PrimaryBulkRecord,
+	byteRecordsIn []PrimaryBulkBytesRecord,
+	file *os.File,
+	options Options,
+) (int64, error) {
+	if file == nil {
+		return 0, fmt.Errorf("vibedb: CreateFromRecords requires a non-nil file")
 	}
-	if count == 0 {
-		return 0, fmt.Errorf(
-			"%w: CreateFromRecords requires at least one document",
-			ErrPrimaryCutoverUnsupported,
+	return withPrimaryBulkFileLock("CreateFromRecords", file, options, func(normalized normalizedFileStoreOptions, requestedBuffers int) (int64, error) {
+		count := len(recordsIn)
+		var source any = recordsIn
+		if byteRecordsIn != nil {
+			count = len(byteRecordsIn)
+			source = byteRecordsIn
+		}
+		if count == 0 {
+			return 0, fmt.Errorf(
+				"%w: CreateFromRecords requires at least one document",
+				ErrPrimaryCutoverUnsupported,
+			)
+		}
+		maxKey := min(normalized.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes)
+		maxDoc := normalized.MaxDocumentBytes
+		maxInline := normalized.InlineValueBytes
+		pooledRecords := acquireFileStoreBulkRecords(count)
+		defer releaseFileStoreBulkRecords(pooledRecords)
+		records := *pooledRecords
+		if byteRecordsIn != nil {
+			for i := range byteRecordsIn {
+				if err := appendValidatedBulkRecord(&records[i], byteRecordsIn[i].Key, byteRecordsIn[i].Value, maxKey, maxDoc, maxInline, true); err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			for i := range recordsIn {
+				if err := appendValidatedBulkRecord(&records[i], recordsIn[i].Key, recordsIn[i].Value, maxKey, maxDoc, maxInline, false); err != nil {
+					return 0, err
+				}
+			}
+		}
+		if err := sortPrimaryBulkRecords(records); err != nil {
+			return 0, err
+		}
+		return createFromPrimaryGraphRecords(
+			records, source, file, normalized, requestedBuffers,
 		)
-	}
-	maxKey := min(normalized.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes)
-	maxDoc := normalized.MaxDocumentBytes
-	maxInline := normalized.InlineValueBytes
-	pooledRecords := acquireFileStoreBulkRecords(count)
-	defer releaseFileStoreBulkRecords(pooledRecords)
-	records := *pooledRecords
-	if byteRecordsIn != nil {
-		for i := range byteRecordsIn {
-			key, value := byteRecordsIn[i].Key, byteRecordsIn[i].Value
-			if len(key) == 0 || len(key) > maxKey {
-				return 0, ErrKeyTooLarge
-			}
-			if len(value) == 0 || len(value) > maxDoc {
-				return 0, ErrDocumentTooLarge
-			}
-			if len(value) > maxInline {
-				return 0, ErrPrimaryCutoverUnsupported
-			}
-			records[i] = storeio.BorrowPrimaryGraphRecord(key, value)
-		}
-	} else {
-		for i := range recordsIn {
-			key, value := recordsIn[i].Key, recordsIn[i].Value
-			if len(key) == 0 || len(key) > maxKey {
-				return 0, ErrKeyTooLarge
-			}
-			if len(value) == 0 || len(value) > maxDoc {
-				return 0, ErrDocumentTooLarge
-			}
-			if len(value) > maxInline {
-				return 0, ErrPrimaryCutoverUnsupported
-			}
-			records[i] = storeio.PrimaryGraphRecord{
-				Key: key, Value: byteview.String(value),
-			}
-		}
-	}
-	if err := sortPrimaryBulkRecords(records); err != nil {
-		return 0, err
-	}
-	return createFromPrimaryGraphRecords(
-		records, source, file, normalized, requestedBuffers,
-	)
+	})
 }
 
 // CreateFromPrimary writes one immutable ordered primary graph and publishes it
@@ -189,60 +206,44 @@ func CreateFromPrimary(
 	collection *store.Table,
 	file *os.File,
 	options Options,
-) (fileEnd int64, err error) {
+) (int64, error) {
 	if collection == nil || file == nil {
 		return 0, fmt.Errorf(
 			"vibedb: CreateFromPrimary requires non-nil table and file",
 		)
 	}
-	releaseNamespace, err := acquireCheckpointGroupGenericNamespace(file)
-	if err != nil {
-		return 0, err
-	}
-	defer releaseNamespace()
-	if err := storeio.LockWriter(file); err != nil {
-		return 0, err
-	}
-	defer func() {
-		if unlockErr := unlockTableWriter(file); unlockErr != nil {
-			err = errors.Join(err, unlockErr)
-		}
-	}()
-	normalized, requestedBuffers, err := validatePrimaryBulkCreate("CreateFromPrimary", file, options)
-	if err != nil {
-		return 0, err
-	}
-
-	var (
-		source        *store.State
-		pooledRecords *[]storeio.PrimaryGraphRecord
-		records       []storeio.PrimaryGraphRecord
-	)
-	err = collection.WithBulkSnapshot(func(snapshot *store.State) error {
-		source = snapshot
-		var collectErr error
-		pooledRecords, collectErr = collectFileStoreBulkRecords(snapshot, normalized)
-		if collectErr != nil {
-			return collectErr
-		}
-		records = *pooledRecords
-		return sortPrimaryBulkRecords(records)
-	})
-	if pooledRecords != nil {
-		defer releaseFileStoreBulkRecords(pooledRecords)
-	}
-	if err != nil {
-		return 0, err
-	}
-	if len(records) == 0 {
-		return 0, fmt.Errorf(
-			"%w: CreateFromPrimary requires at least one document",
-			ErrPrimaryCutoverUnsupported,
+	return withPrimaryBulkFileLock("CreateFromPrimary", file, options, func(normalized normalizedFileStoreOptions, requestedBuffers int) (int64, error) {
+		var (
+			source        *store.State
+			pooledRecords *[]storeio.PrimaryGraphRecord
+			records       []storeio.PrimaryGraphRecord
 		)
-	}
-	return createFromPrimaryGraphRecords(
-		records, source, file, normalized, requestedBuffers,
-	)
+		err := collection.WithBulkSnapshot(func(snapshot *store.State) error {
+			source = snapshot
+			var collectErr error
+			pooledRecords, collectErr = collectFileStoreBulkRecords(snapshot, normalized)
+			if collectErr != nil {
+				return collectErr
+			}
+			records = *pooledRecords
+			return sortPrimaryBulkRecords(records)
+		})
+		if pooledRecords != nil {
+			defer releaseFileStoreBulkRecords(pooledRecords)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if len(records) == 0 {
+			return 0, fmt.Errorf(
+				"%w: CreateFromPrimary requires at least one document",
+				ErrPrimaryCutoverUnsupported,
+			)
+		}
+		return createFromPrimaryGraphRecords(
+			records, source, file, normalized, requestedBuffers,
+		)
+	})
 }
 
 // Test seams for offline-verification tests that need an exact index which
@@ -344,13 +345,11 @@ func createFromPrimaryGraphRecords(
 	committer, err := storeio.NewCommitter(
 		file,
 		storeio.DeviceOptions{
-			Backend:     storeio.Backend(normalized.Backend),
-			BufferCount: bufferCount,
-			BufferSize:  max(normalized.MaxPageSize, os.Getpagesize()),
-			QueueDepth:  bufferCount,
-			CheckpointSync: storeio.CheckpointSync(
-				normalized.CheckpointStrength,
-			),
+			Backend:        storeio.Backend(normalized.Backend),
+			BufferCount:    bufferCount,
+			BufferSize:     max(normalized.MaxPageSize, os.Getpagesize()),
+			QueueDepth:     bufferCount,
+			CheckpointSync: storeio.CheckpointSync(normalized.CheckpointStrength),
 		},
 		storeio.CommitterOptions{
 			QueueSlots: 1, MaxPagesPerBatch: pageCount, GroupLimit: 1,
@@ -373,28 +372,24 @@ func createFromPrimaryGraphRecords(
 		_ = committer.Close()
 		return 0, err
 	}
+	published := false
+	defer func() {
+		if !published {
+			_ = tx.Abort()
+			_ = committer.Close()
+		}
+	}()
 	var placements []storeio.PrimaryGraphPlacement
-	var primaryRoot storeio.PageRef
-	if !placed {
-		primaryRoot, err = storeio.BuildPlannedPrimaryGraph(
-			tx, &primaryPlan, nil,
-		)
-	} else {
+	if placed {
 		placements = make([]storeio.PrimaryGraphPlacement, len(records))
-		primaryRoot, err = storeio.BuildPlannedPrimaryGraph(
-			tx, &primaryPlan, placements,
-		)
 	}
+	primaryRoot, err := storeio.BuildPlannedPrimaryGraph(tx, &primaryPlan, placements)
 	if err != nil {
-		_ = tx.Abort()
-		_ = committer.Close()
 		return 0, err
 	}
 	exactRecords, exactPlacements := records, placements
 	if primaryBulkTestExactInput != nil {
-		exactRecords, exactPlacements = primaryBulkTestExactInput(
-			records, placements,
-		)
+		exactRecords, exactPlacements = primaryBulkTestExactInput(records, placements)
 	}
 	exactIndexRoot, err := buildPrimaryExactIndexes(
 		tx, exactRecords, exactPlacements, normalized.indexes,
@@ -402,111 +397,63 @@ func createFromPrimaryGraphRecords(
 	)
 	runtime.KeepAlive(source)
 	if err != nil {
-		_ = tx.Abort()
-		_ = committer.Close()
 		return 0, err
 	}
 	root := storeio.StateRoot{
 		StoreID: storeID, Generation: 1,
-		PageSize:         uint32(normalized.PageSize),
-		DocumentCount:    uint64(len(records)),
-		NextLogicalID:    tx.NextLogicalID(),
-		IndexCount:       uint32(len(normalized.indexes)),
-		IndexCatalogHash: normalized.indexCatalogHash,
-		IndexMaxDepth: uint32(max(
-			normalized.Table.IndexOptions.MaxDepth, 0,
-		)),
+		PageSize:              uint32(normalized.PageSize),
+		DocumentCount:         uint64(len(records)),
+		NextLogicalID:         tx.NextLogicalID(),
+		IndexCount:            uint32(len(normalized.indexes)),
+		IndexCatalogHash:      normalized.indexCatalogHash,
+		IndexMaxDepth:         uint32(max(normalized.Table.IndexOptions.MaxDepth, 0)),
 		MaxKeyBytes:           uint32(normalized.MaxKeyBytes),
 		InlineValueBytes:      uint32(normalized.InlineValueBytes),
 		MaxDocumentBytes:      uint32(normalized.MaxDocumentBytes),
 		PhysicalCapacityBytes: normalized.PhysicalCapacityBytes,
 		PrimaryRoot:           primaryRoot,
 		ExactIndexRoot:        exactIndexRoot,
+		Options: fileStoreTableOptionFlags(
+			normalized.Table, len(normalized.SkipIndexes) != 0,
+			len(normalized.tinIndexes) != 0, normalized.OpaqueValues,
+		),
 	}
-	root.Options = fileStoreTableOptionFlags(
-		normalized.Table, len(normalized.SkipIndexes) != 0,
-		len(normalized.tinIndexes) != 0, normalized.OpaqueValues,
-	)
 	if normalized.MaterializationDamageGranule != 0 {
 		root.Options |= storeio.StateOptionCanonicalMaterialization
-		root.MaterializationDamageGranule =
-			uint32(normalized.MaterializationDamageGranule)
+		root.MaterializationDamageGranule = uint32(normalized.MaterializationDamageGranule)
 	}
-	if err := catalog.apply(
-		&root, uint32(normalized.MaxPageSize),
-	); err != nil {
-		_ = tx.Abort()
-		_ = committer.Close()
+	if err := catalog.apply(&root, uint32(normalized.MaxPageSize)); err != nil {
 		return 0, err
 	}
-	// Every graph and index page is staged only in committer memory up to this
-	// point. Provision the exact final main-file prefix before writing the
-	// catalog or allowing PublishInline to issue its first data write.
 	physicalEnd := tx.FileEnd()
 	if normalized.PhysicalCapacityBytes != 0 {
 		if physicalEnd > normalized.PhysicalCapacityBytes {
-			_ = tx.Abort()
-			_ = committer.Close()
-			return 0, fmt.Errorf(
-				"%w: bulk build needs=%d ceiling=%d",
-				ErrPhysicalCapacity, physicalEnd,
-				normalized.PhysicalCapacityBytes,
-			)
+			return 0, fmt.Errorf("%w: bulk build needs=%d ceiling=%d",
+				ErrPhysicalCapacity, physicalEnd, normalized.PhysicalCapacityBytes)
 		}
-		if err := fileStoreCapacityOps.allocate(
-			file, 0, int64(physicalEnd),
-		); err != nil {
-			_ = tx.Abort()
-			_ = committer.Close()
-			return 0, fmt.Errorf(
-				"%w: strictly allocate bulk main file: %w",
-				ErrPhysicalCapacity, err,
-			)
+		if err := fileStoreCapacityOps.allocate(file, 0, int64(physicalEnd)); err != nil {
+			return 0, fmt.Errorf("%w: strictly allocate bulk main file: %w", ErrPhysicalCapacity, err)
 		}
 		if err := fileStoreCapacityOps.sync(file); err != nil {
-			_ = tx.Abort()
-			_ = committer.Close()
-			return 0, fmt.Errorf(
-				"%w: sync strictly allocated bulk main file: %w",
-				ErrPhysicalCapacity, err,
-			)
+			return 0, fmt.Errorf("%w: sync strictly allocated bulk main file: %w", ErrPhysicalCapacity, err)
 		}
 	} else if err := file.Truncate(int64(catalog.fileEnd)); err != nil {
-		_ = tx.Abort()
-		_ = committer.Close()
 		return 0, err
 	}
 	if catalog.segments != 0 {
 		scratch := make([]byte, normalized.PageSize)
-		if err := catalog.write(
-			file, catalog.fileEnd, catalog.nextID, scratch,
-		); err != nil {
-			_ = tx.Abort()
-			_ = committer.Close()
+		if err := catalog.write(file, catalog.fileEnd, catalog.nextID, scratch); err != nil {
 			return 0, err
 		}
 		if err := pageio.DataSync(file); err != nil {
-			_ = tx.Abort()
-			_ = committer.Close()
 			return 0, err
 		}
 	}
-	// Mint the paired journal before the root that names it is published, so a
-	// crash after the root is durable finds the journal file present.
-	// DurabilitySync is journal-backed on the primary graph unconditionally — it
-	// is how sync acknowledges — and explicit RecoveryJournal mode needs one for
-	// per-mutation acknowledgement. Ordinary buffered-visible bulk stores defer
-	// the sibling until their first valid mutation, preserving the compact
-	// immutable/log-serving footprint. Async-visible never carries one.
 	if normalized.Durability == DurabilitySync ||
-		normalized.Durability == DurabilityBufferedVisible &&
-			normalized.RecoveryJournal {
+		normalized.Durability == DurabilityBufferedVisible && normalized.RecoveryJournal {
 		var journalID [16]byte
 		if _, err := rand.Read(journalID[:]); err != nil {
-			_ = tx.Abort()
-			_ = committer.Close()
-			return 0, fmt.Errorf(
-				"vibedb: mint recovery journal identity: %w", err)
+			return 0, fmt.Errorf("vibedb: mint recovery journal identity: %w", err)
 		}
 		if err := createSiblingRecoveryJournal(
 			file.Name(),
@@ -514,33 +461,18 @@ func createFromPrimaryGraphRecords(
 				storeID, journalID, uint32(normalized.PageSize),
 				normalized.MaxKeyBytes, normalized.InlineValueBytes,
 				recoveryJournalInitialDocumentBytes(
-					normalized.Durability,
-					normalized.InlineValueBytes,
-					normalized.MaxDocumentBytes,
-				), 1,
-				func() int {
-					if normalized.Durability == DurabilityBufferedVisible &&
-						!normalized.RecoveryJournal {
-						return normalized.primaryUnifiedOverlayBytes
-					}
-					return 0
-				}(), normalized.SealedRecoveryJournalBytes, normalized.PortableSealedCapacity,
+					normalized.Durability, normalized.InlineValueBytes, normalized.MaxDocumentBytes,
+				), 1, 0, normalized.SealedRecoveryJournalBytes, normalized.PortableSealedCapacity,
 			),
 		); err != nil {
-			_ = tx.Abort()
-			_ = committer.Close()
 			return 0, err
 		}
 		root.JournalID = journalID
 	}
-	if err := tx.PublishInline(
-		root,
-		storeio.NewInlineFreeDelta(storeio.PageRef{}, storeio.PageRef{}),
-	); err != nil {
-		_ = tx.Abort()
-		_ = committer.Close()
+	if err := tx.PublishInline(root, storeio.NewInlineFreeDelta(storeio.PageRef{}, storeio.PageRef{})); err != nil {
 		return 0, err
 	}
+	published = true
 	fileEnd := int64(tx.FileEnd())
 	if err := committer.Wait(root.Generation); err != nil {
 		_ = committer.Close()

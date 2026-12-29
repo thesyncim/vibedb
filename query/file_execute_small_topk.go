@@ -268,45 +268,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	// Match a ready composite exact index: [m equality cols] + [len(p.order) order cols].
 	e.Workspace.storeIndexes = snapshot.AppendIndexes(e.Workspace.storeIndexes[:0])
 	indexes := e.Workspace.storeIndexes
-	bestIdxPos := -1
-	bestPrefixLen := 0
-	var bestPrefix [store.MaxIndexColumns]vibejson.Index
-	var curPrefix [store.MaxIndexColumns]vibejson.Index
-	for ii := range indexes {
-		idx := &indexes[ii]
-		if idx.Kind != store.IndexExact || idx.State != store.IndexReady || int(idx.ColumnCount) < 1+len(p.order) {
-			continue
-		}
-		maxPrefix := int(idx.ColumnCount) - len(p.order)
-		m := 0
-		for m < maxPrefix {
-			v, _, ok := p.where.findEquality(idx.Columns[m], p.valuePaths, &e.Workspace)
-			if !ok {
-				break
-			}
-			curPrefix[m] = v
-			m++
-		}
-		if m == 0 {
-			continue
-		}
-		matchedOrder := true
-		for j, ord := range p.order {
-			if idx.Columns[m+j] != p.valuePaths[ord.value].indexPath() {
-				matchedOrder = false
-				break
-			}
-		}
-		if !matchedOrder {
-			continue
-		}
-		if bestIdxPos < 0 || m > bestPrefixLen ||
-			(m == bestPrefixLen && idx.ColumnCount < indexes[bestIdxPos].ColumnCount) {
-			bestIdxPos = ii
-			bestPrefixLen = m
-			bestPrefix = curPrefix
-		}
-	}
+	bestIdxPos, bestPrefixLen, bestPrefix := p.matchOrderedTopKIndex(indexes, &e.Workspace)
 	if bestIdxPos < 0 {
 		return Result{}, ExecStats{}, false, nil
 	}
@@ -331,87 +293,8 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	if s.topKDirectRowFn == nil {
 		s.topKDirectRowFn = s.onOrderedTopKRowDirect
 	}
-	if s.maskProjPlan != p || s.maskProjMode != 2 || s.topKPrefixIdx != bestIdxPos || s.topKPrefixLen != bestPrefixLen ||
-		len(s.topKConst) != len(p.valuePaths) || len(s.topKIsConst) != len(p.valuePaths) {
-		keys := s.maskProjKeys[:0]
-		valMap := resize(s.maskValColMap, len(p.valuePaths))
-		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
-		isConst := resize(s.topKIsConst, len(p.valuePaths))
-		constVals := resize(s.topKConst, len(p.valuePaths))
-		clear(isConst)
-		clear(constVals)
-		for i, vp := range p.valuePaths {
-			needRaw := p.where.needsRaw(i)
-			valRaw[i] = needRaw
-			// Columns proven equal to a constant by the matched exact index
-			// prefix do not need to be decoded from each compact primary leaf.
-			if !needRaw {
-				pName := vp.indexPath()
-				covered := false
-				for m := range bestPrefixLen {
-					if indexes[bestIdxPos].Columns[m] == pName {
-						isConst[i] = true
-						valMap[i] = -1
-						covered = true
-						break
-					}
-				}
-				if covered {
-					continue
-				}
-			}
-			name := vp.name
-			found := -1
-			for j := range keys {
-				if keys[j] == name {
-					found = j
-					break
-				}
-			}
-			if found < 0 {
-				found = len(keys)
-				keys = append(keys, name)
-			}
-			valMap[i] = found
-		}
-		if len(keys) == 0 || len(keys) > 64 {
-			return Result{}, ExecStats{}, false, nil
-		}
-		s.maskProjPlan = p
-		s.topKPrefixIdx = bestIdxPos
-		s.topKPrefixLen = bestPrefixLen
-		s.maskProjKeys = keys
-		s.maskValColMap = valMap
-		s.maskValNeedsRaw = valRaw
-		s.topKIsConst = isConst
-		s.topKConst = constVals
-		orderKeyCols := resize(s.topKOrderCols, len(keys))
-		for ki, kname := range keys {
-			orderKeyCols[ki] = -1
-			for j := range p.order {
-				if indexes[bestIdxPos].Columns[bestPrefixLen+j] == "/"+kname &&
-					p.where.topKPathHasStringCmp(p.valuePaths, "/"+kname) {
-					orderKeyCols[ki] = j
-					break
-				}
-			}
-		}
-		s.topKOrderCols = orderKeyCols
-		s.maskProjMode = 2
-	}
-	// Refresh constant scalars on every call so parameterized plans never reuse stale bounds.
-	s.topKConstBuf = s.topKConstBuf[:0]
-	for i, vp := range p.valuePaths {
-		if !s.topKIsConst[i] {
-			continue
-		}
-		pName := vp.indexPath()
-		for m := range bestPrefixLen {
-			if indexes[bestIdxPos].Columns[m] == pName {
-				s.topKConst[i] = classifyRawInto(vibejson.RawValue{Src: bestPrefix[m].Src}, &s.topKConstBuf)
-				break
-			}
-		}
+	if !s.prepareOrderedTopKProjection(p, indexes, bestIdxPos, bestPrefixLen, &bestPrefix) {
+		return Result{}, ExecStats{}, false, nil
 	}
 	// Compile flat direct CompactPointValue predicate (dropping prefix-proven
 	// equalities and short-circuiting OR/AND branches).
@@ -457,74 +340,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	if directResult {
 		rowFn = s.topKDirectRowFn
 	}
-	hasOrderCovered := false
-	for _, oc := range s.topKOrderCols {
-		if oc >= 0 && oc < len(p.order) {
-			hasOrderCovered = true
-			break
-		}
-	}
-	s.topKSubfields = s.topKSubfields[:0]
-	if s.topKPredRoot >= 0 && !hasOrderCovered {
-		var outMask uint64
-		for col := range s.topKOutCols {
-			vc := p.columns[col].value
-			if vc >= 0 && vc < len(s.maskValColMap) {
-				if mi := s.maskValColMap[vc]; mi >= 0 && mi < 64 {
-					outMask |= uint64(1) << uint(mi)
-				}
-			}
-		}
-		var colUses [64]uint8
-		var stack [32]int
-		sp := 1
-		stack[0] = s.topKPredRoot
-		var liveLeaves [32]int
-		nLeaves := 0
-		walkOK := true
-		for sp > 0 && walkOK {
-			sp--
-			ni := stack[sp]
-			nd := &s.topKPredNodes[ni]
-			if nd.op == topKPredAnd || nd.op == topKPredOr {
-				for k := range nd.kidCount {
-					if sp >= len(stack) {
-						walkOK = false
-						break
-					}
-					stack[sp] = nd.firstKid + k
-					sp++
-				}
-				continue
-			}
-			if nd.colIdx >= 0 && nd.colIdx < 64 {
-				colUses[nd.colIdx]++
-			}
-			if nLeaves >= len(liveLeaves) {
-				walkOK = false
-				break
-			}
-			liveLeaves[nLeaves] = ni
-			nLeaves++
-		}
-		if walkOK {
-			for _, ni := range liveLeaves[:nLeaves] {
-				nd := &s.topKPredNodes[ni]
-				if nd.op != topKPredContains || !nd.hasFlat || nd.colIdx < 0 || nd.colIdx >= 64 {
-					continue
-				}
-				if outMask&(uint64(1)<<uint(nd.colIdx)) != 0 || colUses[nd.colIdx] != 1 {
-					continue
-				}
-				if len(s.topKSubfields) < 4 {
-					s.topKSubfields = append(s.topKSubfields, storeio.MaskSubfieldSpec{
-						ColIdx: nd.colIdx,
-						SubKey: nd.flatKey,
-					})
-				}
-			}
-		}
-	}
+	s.collectOrderedTopKSubfields(p)
 	res, err := snapshot.VisitIndexPrefixOrderedTopKWithOptions(
 		indexes[bestIdxPos].Name,
 		bestPrefix[:bestPrefixLen],
@@ -555,42 +371,8 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	if err := s.work.eval.firstError(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
-
-	outRows := s.topKOutRows
-	if directResult {
-		for col := range s.topKOutCols {
-			e.Result.Columns[col].Cells = e.Result.Columns[col].Cells[:outRows]
-		}
-		e.Result.RowCount = outRows
-	} else {
-		if err := e.Result.prepare(p, outRows); err != nil {
-			return Result{}, ExecStats{}, true, err
-		}
-		// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
-		for i := range s.topKOutSpans {
-			sp := s.topKOutSpans[i]
-			raw := s.topKOutText[sp.start:sp.end:sp.end]
-			if sp.isStr {
-				s.topKOutCells[sp.row*s.topKOutCols+sp.col] = scalar{
-					kind: kindString,
-					sval: byteview.String(raw[1 : len(raw)-1]),
-					raw:  raw,
-				}
-			} else {
-				s.topKOutCells[sp.row*s.topKOutCols+sp.col] = classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
-			}
-		}
-		numCols := s.topKOutCols
-		for row := range outRows {
-			base := row * numCols
-			for col := range numCols {
-				cell := cellFromScalar(s.topKOutCells[base+col])
-				if err := e.Result.admitResultCell(cell); err != nil {
-					return Result{}, ExecStats{}, true, err
-				}
-				e.Result.Columns[col].Cells[row] = e.Result.ownFileCell(cell)
-			}
-		}
+	if err := s.materializeOrderedTopKResult(p, e, directResult); err != nil {
+		return Result{}, ExecStats{}, true, err
 	}
 	stats.Workers = 1
 	stats.IndexBounded = true
@@ -602,6 +384,247 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	stats.Batches = 1
 	stats.PeakBatchRows = 1
 	return e.Result, stats, true, s.work.cancel.err()
+}
+
+func (p *plan) matchOrderedTopKIndex(indexes []store.IndexInfo, ws *Workspace) (int, int, [store.MaxIndexColumns]vibejson.Index) {
+	bestIdxPos := -1
+	bestPrefixLen := 0
+	var bestPrefix [store.MaxIndexColumns]vibejson.Index
+	var curPrefix [store.MaxIndexColumns]vibejson.Index
+	for ii := range indexes {
+		idx := &indexes[ii]
+		if idx.Kind != store.IndexExact || idx.State != store.IndexReady || int(idx.ColumnCount) < 1+len(p.order) {
+			continue
+		}
+		maxPrefix := int(idx.ColumnCount) - len(p.order)
+		m := 0
+		for m < maxPrefix {
+			v, _, ok := p.where.findEquality(idx.Columns[m], p.valuePaths, ws)
+			if !ok {
+				break
+			}
+			curPrefix[m] = v
+			m++
+		}
+		if m == 0 {
+			continue
+		}
+		matchedOrder := true
+		for j, ord := range p.order {
+			if idx.Columns[m+j] != p.valuePaths[ord.value].indexPath() {
+				matchedOrder = false
+				break
+			}
+		}
+		if !matchedOrder {
+			continue
+		}
+		if bestIdxPos < 0 || m > bestPrefixLen ||
+			(m == bestPrefixLen && idx.ColumnCount < indexes[bestIdxPos].ColumnCount) {
+			bestIdxPos = ii
+			bestPrefixLen = m
+			bestPrefix = curPrefix
+		}
+	}
+	return bestIdxPos, bestPrefixLen, bestPrefix
+}
+
+func (s *fileSmallScan) prepareOrderedTopKProjection(
+	p *plan,
+	indexes []store.IndexInfo,
+	bestIdxPos, bestPrefixLen int,
+	bestPrefix *[store.MaxIndexColumns]vibejson.Index,
+) bool {
+	if s.maskProjPlan != p || s.maskProjMode != 2 || s.topKPrefixIdx != bestIdxPos || s.topKPrefixLen != bestPrefixLen ||
+		len(s.topKConst) != len(p.valuePaths) || len(s.topKIsConst) != len(p.valuePaths) {
+		keys := s.maskProjKeys[:0]
+		valMap := resize(s.maskValColMap, len(p.valuePaths))
+		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
+		isConst := resize(s.topKIsConst, len(p.valuePaths))
+		constVals := resize(s.topKConst, len(p.valuePaths))
+		clear(isConst)
+		clear(constVals)
+		for i, vp := range p.valuePaths {
+			needRaw := p.where.needsRaw(i)
+			valRaw[i] = needRaw
+			// Columns proven equal to a constant by the matched exact index
+			// prefix do not need to be decoded from each compact primary leaf.
+			if !needRaw {
+				pName := vp.indexPath()
+				covered := false
+				for m := range bestPrefixLen {
+					if indexes[bestIdxPos].Columns[m] == pName {
+						isConst[i] = true
+						valMap[i] = -1
+						covered = true
+						break
+					}
+				}
+				if covered {
+					continue
+				}
+			}
+			name := vp.name
+			found := -1
+			for j := range keys {
+				if keys[j] == name {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				found = len(keys)
+				keys = append(keys, name)
+			}
+			valMap[i] = found
+		}
+		if len(keys) == 0 || len(keys) > 64 {
+			return false
+		}
+		s.maskProjPlan = p
+		s.topKPrefixIdx = bestIdxPos
+		s.topKPrefixLen = bestPrefixLen
+		s.maskProjKeys = keys
+		s.maskValColMap = valMap
+		s.maskValNeedsRaw = valRaw
+		s.topKIsConst = isConst
+		s.topKConst = constVals
+		orderKeyCols := resize(s.topKOrderCols, len(keys))
+		for ki, kname := range keys {
+			orderKeyCols[ki] = -1
+			for j := range p.order {
+				if indexes[bestIdxPos].Columns[bestPrefixLen+j] == "/"+kname &&
+					p.where.topKPathHasStringCmp(p.valuePaths, "/"+kname) {
+					orderKeyCols[ki] = j
+					break
+				}
+			}
+		}
+		s.topKOrderCols = orderKeyCols
+		s.maskProjMode = 2
+	}
+	// Refresh constant scalars on every call so parameterized plans never reuse stale bounds.
+	s.topKConstBuf = s.topKConstBuf[:0]
+	for i, vp := range p.valuePaths {
+		if !s.topKIsConst[i] {
+			continue
+		}
+		pName := vp.indexPath()
+		for m := range bestPrefixLen {
+			if indexes[bestIdxPos].Columns[m] == pName {
+				s.topKConst[i] = classifyRawInto(vibejson.RawValue{Src: bestPrefix[m].Src}, &s.topKConstBuf)
+				break
+			}
+		}
+	}
+	return true
+}
+
+func (s *fileSmallScan) collectOrderedTopKSubfields(p *plan) {
+	hasOrderCovered := false
+	for _, oc := range s.topKOrderCols {
+		if oc >= 0 && oc < len(p.order) {
+			hasOrderCovered = true
+			break
+		}
+	}
+	s.topKSubfields = s.topKSubfields[:0]
+	if s.topKPredRoot < 0 || hasOrderCovered {
+		return
+	}
+	var outMask uint64
+	for col := range s.topKOutCols {
+		vc := p.columns[col].value
+		if vc >= 0 && vc < len(s.maskValColMap) {
+			if mi := s.maskValColMap[vc]; mi >= 0 && mi < 64 {
+				outMask |= uint64(1) << uint(mi)
+			}
+		}
+	}
+	var colUses [64]uint8
+	var stack [32]int
+	sp := 1
+	stack[0] = s.topKPredRoot
+	var liveLeaves [32]int
+	nLeaves := 0
+	for sp > 0 {
+		sp--
+		ni := stack[sp]
+		nd := &s.topKPredNodes[ni]
+		if nd.op == topKPredAnd || nd.op == topKPredOr {
+			for k := range nd.kidCount {
+				if sp >= len(stack) {
+					return
+				}
+				stack[sp] = nd.firstKid + k
+				sp++
+			}
+			continue
+		}
+		if nd.colIdx >= 0 && nd.colIdx < 64 {
+			colUses[nd.colIdx]++
+		}
+		if nLeaves >= len(liveLeaves) {
+			return
+		}
+		liveLeaves[nLeaves] = ni
+		nLeaves++
+	}
+	for _, ni := range liveLeaves[:nLeaves] {
+		nd := &s.topKPredNodes[ni]
+		if nd.op != topKPredContains || !nd.hasFlat || nd.colIdx < 0 || nd.colIdx >= 64 {
+			continue
+		}
+		if outMask&(uint64(1)<<uint(nd.colIdx)) != 0 || colUses[nd.colIdx] != 1 {
+			continue
+		}
+		if len(s.topKSubfields) < 4 {
+			s.topKSubfields = append(s.topKSubfields, storeio.MaskSubfieldSpec{
+				ColIdx: nd.colIdx,
+				SubKey: nd.flatKey,
+			})
+		}
+	}
+}
+
+func (s *fileSmallScan) materializeOrderedTopKResult(p *plan, e *Exec, directResult bool) error {
+	outRows := s.topKOutRows
+	if directResult {
+		for col := range s.topKOutCols {
+			e.Result.Columns[col].Cells = e.Result.Columns[col].Cells[:outRows]
+		}
+		e.Result.RowCount = outRows
+		return nil
+	}
+	if err := e.Result.prepare(p, outRows); err != nil {
+		return err
+	}
+	// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
+	for i := range s.topKOutSpans {
+		sp := s.topKOutSpans[i]
+		raw := s.topKOutText[sp.start:sp.end:sp.end]
+		if sp.isStr {
+			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = scalar{
+				kind: kindString,
+				sval: byteview.String(raw[1 : len(raw)-1]),
+				raw:  raw,
+			}
+		} else {
+			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
+		}
+	}
+	numCols := s.topKOutCols
+	for row := range outRows {
+		base := row * numCols
+		for col := range numCols {
+			cell := cellFromScalar(s.topKOutCells[base+col])
+			if err := e.Result.admitResultCell(cell); err != nil {
+				return err
+			}
+			e.Result.Columns[col].Cells[row] = e.Result.ownFileCell(cell)
+		}
+	}
+	return nil
 }
 
 func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.CompactPointValue) (bool, error) {

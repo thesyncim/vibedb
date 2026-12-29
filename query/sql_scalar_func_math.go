@@ -217,20 +217,23 @@ func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
 	return res, nil
 }
 
-func parseASCIIInt64(raw []byte) (int64, bool) {
+func parseLeadingSign(raw []byte) (int, bool, bool) {
 	if len(raw) == 0 {
-		return 0, false
+		return 0, false, false
 	}
-	i := 0
-	neg := false
+	i, neg := 0, false
 	switch raw[0] {
 	case '-':
-		neg = true
-		i = 1
+		neg, i = true, 1
 	case '+':
 		i = 1
 	}
-	if i == len(raw) {
+	return i, neg, i < len(raw)
+}
+
+func parseASCIIInt64(raw []byte) (int64, bool) {
+	i, neg, ok := parseLeadingSign(raw)
+	if !ok {
 		return 0, false
 	}
 	const maxPos = uint64(math.MaxInt64)
@@ -241,10 +244,7 @@ func parseASCIIInt64(raw []byte) (int64, bool) {
 	var acc uint64
 	for ; i < len(raw); i++ {
 		d := raw[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		if acc > (limit-uint64(d))/10 {
+		if d > 9 || acc > (limit-uint64(d))/10 {
 			return 0, false
 		}
 		acc = acc*10 + uint64(d)
@@ -270,19 +270,8 @@ var pow10Exact = [23]float64{
 }
 
 func parseScalarFloat64(raw []byte) (float64, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	i := 0
-	neg := false
-	switch raw[0] {
-	case '-':
-		neg = true
-		i = 1
-	case '+':
-		i = 1
-	}
-	if i == len(raw) {
+	i, neg, ok := parseLeadingSign(raw)
+	if !ok {
 		return 0, false
 	}
 	const maxExactMant = uint64(1) << 53

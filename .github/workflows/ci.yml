@@ -753,7 +753,7 @@ jobs:
         if: ${{ !cancelled() && steps.go.outcome == 'success' }}
         run: |
           rf3_evidence_path="${RUNNER_TEMP}/rf3-chaos.tsv"
-          go run ./bench/rf3chaos -output "${rf3_evidence_path}" -runs 1 -timeout 5m
+          go -C bench run ./rf3chaos -output "${rf3_evidence_path}" -runs 1 -timeout 5m
           test -s "${rf3_evidence_path}"
           grep -F $'schema\tvibedb.rf3.chaos-evidence\t2' "${rf3_evidence_path}"
           grep -F $'summary\tpassed\t1\tfailed\t0' "${rf3_evidence_path}"

@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
@@ -72,24 +72,9 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		return nil, false, nil
 	}
 
-	var seen bytemap.Table[int]
-	useSeenMap := len(cols) > 16
-	if useSeenMap {
-		seen.Reserve(len(cols))
-		for i, name := range cols {
-			if _, dup := seen.GetString(name); dup {
-				return nil, false, nil
-			}
-			seen.PutString(name, i)
-		}
-	} else {
-		for i := range cols {
-			for j := range i {
-				if cols[j] == cols[i] {
-					return nil, false, nil
-				}
-			}
-		}
+	var input copyInputColumns
+	if !input.init(cols) {
+		return nil, false, nil
 	}
 
 	meta := make([]memoryBulkCol, 0, len(schema.Fields))
@@ -108,23 +93,9 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		if f.SQLType != "" && width < typedInt2 && width != typedVarchar {
 			return nil, false, nil
 		}
-		inIdx := -1
-		if useSeenMap {
-			var ok bool
-			inIdx, ok = seen.GetString(fName)
-			if !ok {
-				return nil, false, nil
-			}
-		} else {
-			for j, name := range cols {
-				if name == fName {
-					inIdx = j
-					break
-				}
-			}
-			if inIdx < 0 {
-				return nil, false, nil
-			}
+		inIdx := input.position(fName)
+		if inIdx < 0 {
+			return nil, false, nil
 		}
 		st := store.SchemaType(f.Types) &^ store.SchemaNull
 		lo, hi := int64(math.MinInt64), int64(math.MaxInt64)
@@ -167,13 +138,9 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 	}
 
 	// Sort strictly ascending by column name to match memoryColumns layout.
-	for i := 1; i < len(meta); i++ {
-		j := i
-		for j > 0 && meta[j-1].name > meta[j].name {
-			meta[j-1], meta[j] = meta[j], meta[j-1]
-			j--
-		}
-	}
+	slices.SortFunc(meta, func(a, b memoryBulkCol) int {
+		return strings.Compare(a.name, b.name)
+	})
 	for i := range meta {
 		sep := byte(',')
 		if i == 0 {
@@ -233,13 +200,26 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 	}, true, nil
 }
 
-// cutText reads the column's text in row and enforces its VARCHAR(n).
-func (mc *memoryBulkCol) cutText(cb *CopyColumnBatch, row int) ([]byte, error) {
+// readValidText reads the column's text in row, enforces VARCHAR(n), and validates UTF-8.
+func (mc *memoryBulkCol) readValidText(cb *CopyColumnBatch, row int) ([]byte, error) {
 	raw := cb.BytesAt(row)
-	if int64(len(raw)) <= mc.hi {
-		return raw, nil
+	if int64(len(raw)) > mc.hi {
+		var err error
+		if raw, err = (&typedColumn{key: mc.name, kind: typedVarchar, dim: int(mc.hi)}).cutText(raw); err != nil {
+			return nil, err
+		}
 	}
-	return (&typedColumn{key: mc.name, kind: typedVarchar, dim: int(mc.hi)}).cutText(raw)
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
+	}
+	return raw, nil
+}
+
+func (mc *memoryBulkCol) checkIntRange(v int64, tableName string) error {
+	if v < mc.lo || v > mc.hi {
+		return fmt.Errorf("integer out of range in column %q of relation %q", mc.name, tableName)
+	}
+	return nil
 }
 
 // WriteBatch appends one column-major batch into the owning tempTable.
@@ -253,10 +233,7 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 		for i := range w.cols {
 			mc := &w.cols[i]
 			cb := &cols[mc.inputIdx]
-			if mc.isText && cb.Kind != CopyColumnBytes {
-				return fmt.Errorf("vibedb: COPY column %q kind mismatch", mc.name)
-			}
-			if !mc.isText && cb.Kind != CopyColumnInt64 {
+			if mc.isText && cb.Kind != CopyColumnBytes || !mc.isText && cb.Kind != CopyColumnInt64 {
 				return fmt.Errorf("vibedb: COPY column %q kind mismatch", mc.name)
 			}
 		}
@@ -266,13 +243,8 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 	// Fast NOT NULL check over each column's null bitmap.
 	for i := range w.cols {
 		mc := &w.cols[i]
-		cb := &cols[mc.inputIdx]
-		if cb.NullCount > 0 {
-			for r := range rows {
-				if cb.IsNull(r) {
-					return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", mc.name, w.tbl.name)
-				}
-			}
+		if err := checkCopyColumnNotNull(&cols[mc.inputIdx], rows, mc.name, w.tbl.name); err != nil {
+			return err
 		}
 	}
 
@@ -295,15 +267,23 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 			marks[i] = dictionaryMark{uint16(len(dict.values)), uint32(len(dict.raw))}
 		}
 	}
+	rewind := func() {
+		d.rewind(prevCount, marks[:len(d.fields)])
+		d.gap = prevGap
+		m.first = prevFirst
+		m.count = prevCount
+	}
 	committed := false
 	defer func() {
 		if !committed && m.columns == d {
-			d.rewind(prevCount, marks[:len(d.fields)])
-			d.gap = prevGap
-			m.first = prevFirst
-			m.count = prevCount
+			rewind()
 		}
 	}()
+	fallback := func() error {
+		rewind()
+		committed = true
+		return w.unpackAndWriteBatch(cols, rows)
+	}
 
 	first := m.first
 	pkCol := &w.cols[d.primary]
@@ -312,37 +292,23 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 	for r := range rows {
 		at := prevCount + r
 		if d.keys != nil {
-			raw, err := pkCol.cutText(pkBatch, r)
+			raw, err := pkCol.readValidText(pkBatch, r)
 			if err != nil {
 				return err
 			}
-			if !utf8.Valid(raw) {
-				return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
-			}
-			keyStr := byteview.String(raw)
 			if len(raw) > maxPageKeyBytes {
-				d.rewind(prevCount, marks[:len(d.fields)])
-				d.gap = prevGap
-				m.first = prevFirst
-				m.count = prevCount
-				committed = true
-				return w.unpackAndWriteBatch(cols, rows)
+				return fallback()
 			}
-			if !d.keys.insert(keyStr) {
+			if !d.keys.insert(byteview.String(raw)) {
 				return fmt.Errorf("duplicate key value violates unique constraint %q", w.tbl.name+"_pkey")
 			}
 		} else {
 			id := pkBatch.Ints[r]
-			if id < pkCol.lo || id > pkCol.hi {
-				return fmt.Errorf("integer out of range in column %q of relation %q", pkCol.name, w.tbl.name)
+			if err := pkCol.checkIntRange(id, w.tbl.name); err != nil {
+				return err
 			}
 			if id <= -1e18 || id >= 1e18 {
-				d.rewind(prevCount, marks[:len(d.fields)])
-				d.gap = prevGap
-				m.first = prevFirst
-				m.count = prevCount
-				committed = true
-				return w.unpackAndWriteBatch(cols, rows)
+				return fallback()
 			}
 			if at == 0 {
 				first = id
@@ -351,12 +317,7 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 				if d.idMatches(at-1, first, id) {
 					return fmt.Errorf("duplicate key value violates unique constraint %q", w.tbl.name+"_pkey")
 				}
-				d.rewind(prevCount, marks[:len(d.fields)])
-				d.gap = prevGap
-				m.first = prevFirst
-				m.count = prevCount
-				committed = true
-				return w.unpackAndWriteBatch(cols, rows)
+				return fallback()
 			}
 		}
 
@@ -368,27 +329,19 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 			f := &d.fields[i]
 			cb := &cols[mc.inputIdx]
 			if mc.isText {
-				raw, err := mc.cutText(cb, r)
+				raw, err := mc.readValidText(cb, r)
 				if err != nil {
 					return err
 				}
-				if !utf8.Valid(raw) {
-					return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
-				}
 				code, ok := f.text.code(byteview.String(raw))
 				if !ok {
-					d.rewind(prevCount, marks[:len(d.fields)])
-					d.gap = prevGap
-					m.first = prevFirst
-					m.count = prevCount
-					committed = true
-					return w.unpackAndWriteBatch(cols, rows)
+					return fallback()
 				}
 				f.set(at, code)
 			} else {
 				v := cb.Ints[r]
-				if v < mc.lo || v > mc.hi {
-					return fmt.Errorf("integer out of range in column %q of relation %q", mc.name, w.tbl.name)
+				if err := mc.checkIntRange(v, w.tbl.name); err != nil {
+					return err
 				}
 				f.set(at, uint64(v<<1)^uint64(v>>63))
 			}
@@ -468,12 +421,9 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 		pkMC := &w.cols[pkIdx]
 		pkCB := &cols[pkMC.inputIdx]
 		if pkMC.isTextPK {
-			raw, err := pkMC.cutText(pkCB, r)
+			raw, err := pkMC.readValidText(pkCB, r)
 			if err != nil {
 				return err
-			}
-			if !utf8.Valid(raw) {
-				return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
 			}
 			var ok bool
 			key, ok = orderedkey.AppendString(key, raw, orderedkey.Ascending)
@@ -482,8 +432,8 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			}
 		} else {
 			v := pkCB.Ints[r]
-			if v < pkMC.lo || v > pkMC.hi {
-				return fmt.Errorf("integer out of range in column %q of relation %q", pkMC.name, w.tbl.name)
+			if err := pkMC.checkIntRange(v, w.tbl.name); err != nil {
+				return err
 			}
 			var num [20]byte
 			key, _ = orderedkey.AppendNumber(key, strconv.AppendInt(num[:0], v, 10), orderedkey.Ascending)
@@ -496,18 +446,15 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			cb := &cols[mc.inputIdx]
 			doc = append(doc, mc.prefix...)
 			if mc.isText {
-				raw, err := mc.cutText(cb, r)
+				raw, err := mc.readValidText(cb, r)
 				if err != nil {
 					return err
-				}
-				if !utf8.Valid(raw) {
-					return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
 				}
 				doc = appendJSONString(doc, byteview.String(raw))
 			} else {
 				v := cb.Ints[r]
-				if v < mc.lo || v > mc.hi {
-					return fmt.Errorf("integer out of range in column %q of relation %q", mc.name, w.tbl.name)
+				if err := mc.checkIntRange(v, w.tbl.name); err != nil {
+					return err
 				}
 				doc = strconv.AppendInt(doc, v, 10)
 			}

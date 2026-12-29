@@ -240,27 +240,60 @@ func hasASCIIUpper(s string) bool {
 	return false
 }
 
-func (c *rowDescCatalog) initTables(tables []sqldriver.TableInfo) {
-	byName := func(a, b sqldriver.TableInfo) int {
-		return strings.Compare(a.Name, b.Name)
+func buildCatalogNameIndex[T any](items []T, nameOf func(*T) string, cached bool) ([]T, *bytemap.Table[uint32], bool) {
+	cmpName := func(a, b T) int {
+		return strings.Compare(nameOf(&a), nameOf(&b))
 	}
-	if !slices.IsSortedFunc(tables, byName) {
-		tables = slices.Clone(tables)
-		slices.SortFunc(tables, byName)
+	if !slices.IsSortedFunc(items, cmpName) {
+		items = slices.Clone(items)
+		slices.SortFunc(items, cmpName)
 	}
-	c.tables = tables
-	if len(tables) > len(c.tableOIDsInline) {
-		c.tableOIDsExtra = make([]uint32, len(tables)-len(c.tableOIDsInline))
+	if !cached || len(items) == 0 {
+		return items, nil, false
 	}
-	if c.cached && len(tables) > 0 {
-		c.tableByName = bytemap.NewTable[uint32](len(tables))
-		for i := range tables {
-			name := tables[i].Name
-			c.tableByName.PutString(name, uint32(i))
-			if !c.hasMixedCaseTables && hasASCIIUpper(name) {
-				c.hasMixedCaseTables = true
-			}
+	byName := bytemap.NewTable[uint32](len(items))
+	mixed := false
+	for i := range items {
+		name := nameOf(&items[i])
+		byName.PutString(name, uint32(i))
+		if !mixed && hasASCIIUpper(name) {
+			mixed = true
 		}
+	}
+	return items, byName, mixed
+}
+
+func findCatalogNameIndex[T any](items []T, byName *bytemap.Table[uint32], mixed bool, nameOf func(*T) string, target string) (int, bool) {
+	if len(items) == 0 {
+		return -1, false
+	}
+	if byName != nil {
+		if idx, ok := byName.GetString(target); ok {
+			return int(idx), true
+		}
+		if !mixed && !hasASCIIUpper(target) {
+			return -1, false
+		}
+	} else if idx, ok := slices.BinarySearchFunc(items, target, func(item T, want string) int {
+		return strings.Compare(nameOf(&item), want)
+	}); ok {
+		return idx, true
+	}
+	for i := range items {
+		if strings.EqualFold(nameOf(&items[i]), target) {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func tableInfoName(t *sqldriver.TableInfo) string { return t.Name }
+func viewInfoName(v *sqldriver.ViewInfo) string   { return v.Name }
+
+func (c *rowDescCatalog) initTables(tables []sqldriver.TableInfo) {
+	c.tables, c.tableByName, c.hasMixedCaseTables = buildCatalogNameIndex(tables, tableInfoName, c.cached)
+	if len(c.tables) > len(c.tableOIDsInline) {
+		c.tableOIDsExtra = make([]uint32, len(c.tables)-len(c.tableOIDsInline))
 	}
 }
 
@@ -273,27 +306,10 @@ func hasVirtualCatalogPrefix(name string) bool {
 }
 
 func (c *rowDescCatalog) findTable(name string) (int, bool) {
-	if name == "" || hasVirtualCatalogPrefix(name) || len(c.tables) == 0 {
+	if name == "" || hasVirtualCatalogPrefix(name) {
 		return -1, false
 	}
-	if c.tableByName != nil {
-		if idx, ok := c.tableByName.GetString(name); ok {
-			return int(idx), true
-		}
-		if !c.hasMixedCaseTables && !hasASCIIUpper(name) {
-			return -1, false
-		}
-	} else if idx, ok := slices.BinarySearchFunc(c.tables, name, func(t sqldriver.TableInfo, target string) int {
-		return strings.Compare(t.Name, target)
-	}); ok {
-		return idx, true
-	}
-	for i := range c.tables {
-		if strings.EqualFold(c.tables[i].Name, name) {
-			return i, true
-		}
-	}
-	return -1, false
+	return findCatalogNameIndex(c.tables, c.tableByName, c.hasMixedCaseTables, tableInfoName, name)
 }
 
 func (c *rowDescCatalog) advanceTablesTo(count int) {
@@ -362,25 +378,8 @@ func (c *rowDescCatalog) loadViews() {
 	if len(views) == 0 {
 		return
 	}
-	byName := func(a, b sqldriver.ViewInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	}
-	if !slices.IsSortedFunc(views, byName) {
-		views = slices.Clone(views)
-		slices.SortFunc(views, byName)
-	}
-	c.views = views
-	c.viewOIDs = make([]uint32, len(views))
-	if c.cached {
-		c.viewByName = bytemap.NewTable[uint32](len(views))
-		for i := range views {
-			name := views[i].Name
-			c.viewByName.PutString(name, uint32(i))
-			if !c.hasMixedCaseViews && hasASCIIUpper(name) {
-				c.hasMixedCaseViews = true
-			}
-		}
-	}
+	c.views, c.viewByName, c.hasMixedCaseViews = buildCatalogNameIndex(views, viewInfoName, c.cached)
+	c.viewOIDs = make([]uint32, len(c.views))
 }
 
 func (c *rowDescCatalog) findView(name string) (int, bool) {
@@ -388,27 +387,7 @@ func (c *rowDescCatalog) findView(name string) (int, bool) {
 		return -1, false
 	}
 	c.loadViews()
-	if len(c.views) == 0 {
-		return -1, false
-	}
-	if c.viewByName != nil {
-		if idx, ok := c.viewByName.GetString(name); ok {
-			return int(idx), true
-		}
-		if !c.hasMixedCaseViews && !hasASCIIUpper(name) {
-			return -1, false
-		}
-	} else if idx, ok := slices.BinarySearchFunc(c.views, name, func(v sqldriver.ViewInfo, target string) int {
-		return strings.Compare(v.Name, target)
-	}); ok {
-		return idx, true
-	}
-	for i := range c.views {
-		if strings.EqualFold(c.views[i].Name, name) {
-			return i, true
-		}
-	}
-	return -1, false
+	return findCatalogNameIndex(c.views, c.viewByName, c.hasMixedCaseViews, viewInfoName, name)
 }
 
 func (c *rowDescCatalog) viewOID(idx int) uint32 {

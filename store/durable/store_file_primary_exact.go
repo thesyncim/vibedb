@@ -239,6 +239,24 @@ func (c *Table) hydratePrimaryExactLeaves(
 	return leaves, nil
 }
 
+func primaryExactCatalogPrefix(firstKey []byte) []byte {
+	if len(firstKey) > storeio.PrimaryExactCatalogPrefixBytes {
+		return firstKey[:storeio.PrimaryExactCatalogPrefixBytes]
+	}
+	return firstKey
+}
+
+func primaryExactCatalogFlags(piece, runCut bool) uint8 {
+	var flags uint8
+	if piece {
+		flags |= storeio.PrimaryExactCatalogPiece
+	}
+	if runCut {
+		flags |= storeio.PrimaryExactCatalogRunCut
+	}
+	return flags
+}
+
 func (c *Table) admitPrimaryExactEncodedLeaf(
 	encoded []byte,
 	entry storeio.PrimaryExactCatalogEntry,
@@ -256,17 +274,11 @@ func (c *Table) admitPrimaryExactEncodedLeaf(
 	}
 	leaf.ref = entry.Leaf
 	leaf.member = entry.Member
-	prefix := leaf.firstKey
-	if len(prefix) > storeio.PrimaryExactCatalogPrefixBytes {
-		prefix = prefix[:storeio.PrimaryExactCatalogPrefixBytes]
-	}
-	wantFlags := uint8(0)
-	if leaf.piece {
-		wantFlags |= storeio.PrimaryExactCatalogPiece
-	}
-	if storeio.CatalogRunCut(storeio.IndexTermRouteHash(c.storeID, leaf.firstKey), entry.LegacyCuts) {
-		wantFlags |= storeio.PrimaryExactCatalogRunCut
-	}
+	prefix := primaryExactCatalogPrefix(leaf.firstKey)
+	wantFlags := primaryExactCatalogFlags(
+		leaf.piece,
+		storeio.CatalogRunCut(storeio.IndexTermRouteHash(c.storeID, leaf.firstKey), entry.LegacyCuts),
+	)
 	if !bytes.Equal(entry.Prefix, prefix) ||
 		entry.FirstTile != leaf.firstTile || entry.Flags != wantFlags ||
 		leaf.piece && view.Len() != 1 {

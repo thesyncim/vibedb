@@ -23,6 +23,10 @@ func TestLikeBacktrackingVisitsEveryRuneBoundary(t *testing.T) {
 			t.Errorf("likeMatch(%q, %q, %v) = %v, want %v",
 				tc.pattern, tc.text, tc.insensitive, got, tc.want)
 		}
+		if got := likeMatchBytes(tc.pattern, []byte(tc.text), tc.insensitive); got != tc.want {
+			t.Errorf("likeMatchBytes(%q, %q, %v) = %v, want %v",
+				tc.pattern, tc.text, tc.insensitive, got, tc.want)
+		}
 	}
 }
 
@@ -37,6 +41,10 @@ func TestLikeMatcherExhaustiveAgainstReference(t *testing.T) {
 				want := referenceLike(pattern, value, insensitive)
 				if got := likeMatch(pattern, value, insensitive); got != want {
 					t.Fatalf("likeMatch(%q, %q, %v) = %v, want %v",
+						pattern, value, insensitive, got, want)
+				}
+				if got := likeMatchBytes(pattern, []byte(value), insensitive); got != want {
+					t.Fatalf("likeMatchBytes(%q, %q, %v) = %v, want %v",
 						pattern, value, insensitive, got, want)
 				}
 			}

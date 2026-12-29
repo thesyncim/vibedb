@@ -235,21 +235,25 @@ func (t *tinOrdinalTable) ordinalOf(key []byte) (uint64, bool) {
 	return t.baseKeyToOrdinal.Get(key)
 }
 
+func unshareMap[K comparable, V any](m *map[K]V, shared *bool, extra int) {
+	if !*shared && *m != nil {
+		return
+	}
+	if len(*m)+extra == 0 {
+		*m = nil
+		*shared = false
+		return
+	}
+	cp := make(map[K]V, len(*m)+extra)
+	for k, v := range *m {
+		cp[k] = v
+	}
+	*m = cp
+	*shared = false
+}
+
 func (t *tinOrdinalTable) unshareKeyOverrides(extra int) {
-	if !t.keyOverridesShared && t.keyOverrides != nil {
-		return
-	}
-	if len(t.keyOverrides)+extra == 0 {
-		t.keyOverrides = nil
-		t.keyOverridesShared = false
-		return
-	}
-	cp := make(map[uint64]struct{}, len(t.keyOverrides)+extra)
-	for ord := range t.keyOverrides {
-		cp[ord] = struct{}{}
-	}
-	t.keyOverrides = cp
-	t.keyOverridesShared = false
+	unshareMap(&t.keyOverrides, &t.keyOverridesShared, extra)
 }
 
 func (t *tinOrdinalTable) unshareKeyAppended(extra int) {
@@ -261,20 +265,7 @@ func (t *tinOrdinalTable) unshareKeyAppended(extra int) {
 }
 
 func (t *tinOrdinalTable) unshareSlotOverrides(extra int) {
-	if !t.slotOverridesShared && t.slotOverrides != nil {
-		return
-	}
-	if len(t.slotOverrides)+extra == 0 {
-		t.slotOverrides = nil
-		t.slotOverridesShared = false
-		return
-	}
-	cp := make(map[uint64]TinSlotHit, len(t.slotOverrides)+extra)
-	for ord, hit := range t.slotOverrides {
-		cp[ord] = hit
-	}
-	t.slotOverrides = cp
-	t.slotOverridesShared = false
+	unshareMap(&t.slotOverrides, &t.slotOverridesShared, extra)
 }
 
 func (t *tinOrdinalTable) unshareSlotAppended(extra int) {
@@ -303,37 +294,11 @@ func (t *tinOrdinalTable) unshareDeltaKeyToOrdinal(extra int) {
 }
 
 func (t *tinOrdinalTable) unshareDeltaLeafRefs(extra int) {
-	if !t.deltaLeafRefsShared && t.deltaLeafRefs != nil {
-		return
-	}
-	if len(t.deltaLeafRefs)+extra == 0 {
-		t.deltaLeafRefs = nil
-		t.deltaLeafRefsShared = false
-		return
-	}
-	cp := make(map[storeio.BucketID]tinLeafRefDelta, len(t.deltaLeafRefs)+extra)
-	for b, d := range t.deltaLeafRefs {
-		cp[b] = d
-	}
-	t.deltaLeafRefs = cp
-	t.deltaLeafRefsShared = false
+	unshareMap(&t.deltaLeafRefs, &t.deltaLeafRefsShared, extra)
 }
 
 func (t *tinOrdinalTable) unshareDeltaBucketKeys(extra int) {
-	if !t.deltaBucketShared && t.deltaBucketKeys != nil {
-		return
-	}
-	if len(t.deltaBucketKeys)+extra == 0 {
-		t.deltaBucketKeys = nil
-		t.deltaBucketShared = false
-		return
-	}
-	cp := make(map[storeio.BucketID][][]byte, len(t.deltaBucketKeys)+extra)
-	for b, ks := range t.deltaBucketKeys {
-		cp[b] = ks
-	}
-	t.deltaBucketKeys = cp
-	t.deltaBucketShared = false
+	unshareMap(&t.deltaBucketKeys, &t.deltaBucketShared, extra)
 }
 
 func (t *tinOrdinalTable) deleteOrdinal(key []byte) {

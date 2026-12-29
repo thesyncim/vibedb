@@ -369,6 +369,28 @@ func (s *session) writeBinaryWrites(n int) bool {
 	return true
 }
 
+func decodeBinaryInt64Header(frame []byte) (flags byte, nParams int, stmtID uint32, params [2]int64, step int, ok bool) {
+	if len(frame) < binExecReq1Len || frame[0] != binOpExecInt64 {
+		return 0, 0, 0, params, 0, false
+	}
+	flags = frame[1]
+	nParams = int(binary.BigEndian.Uint16(frame[2:4]))
+	stmtID = binary.BigEndian.Uint32(frame[4:8])
+	if nParams > 2 {
+		return 0, 0, 0, params, 0, false
+	}
+	step = binExecReq1Len
+	params[0] = int64(binary.BigEndian.Uint64(frame[8:16]))
+	if nParams == 2 {
+		if len(frame) < binExecReq2Len {
+			return 0, 0, 0, params, 0, false
+		}
+		step = binExecReq2Len
+		params[1] = int64(binary.BigEndian.Uint64(frame[16:24]))
+	}
+	return flags, nParams, stmtID, params, step, true
+}
+
 func scanBinaryInt64DMLBatch(
 	data []byte,
 	flags byte,
@@ -378,28 +400,17 @@ func scanBinaryInt64DMLBatch(
 	paramsBuf *[pipeDMLMaxBatch][2]int64,
 	startOff int,
 ) (k, off int) {
-	reqLen := binExecReq1Len
-	if nParams == 2 {
-		reqLen = binExecReq2Len
-	}
 	paramsBuf[0] = firstParams
 	k = 1
 	off = startOff
-	for k < pipeDMLMaxBatch && off+reqLen <= len(data) {
-		f := data[off : off+reqLen]
-		if f[0] != binOpExecInt64 || f[1] != flags ||
-			int(binary.BigEndian.Uint16(f[2:4])) != nParams ||
-			binary.BigEndian.Uint32(f[4:8]) != stmtID {
+	for k < pipeDMLMaxBatch {
+		fFlags, fParams, fStmtID, opParams, step, ok := decodeBinaryInt64Header(data[off:])
+		if !ok || fFlags != flags || fParams != nParams || fStmtID != stmtID {
 			break
-		}
-		var opParams [2]int64
-		opParams[0] = int64(binary.BigEndian.Uint64(f[8:16]))
-		if nParams == 2 {
-			opParams[1] = int64(binary.BigEndian.Uint64(f[16:24]))
 		}
 		paramsBuf[k] = opParams
 		k++
-		off += reqLen
+		off += step
 	}
 	return k, off
 }
@@ -498,9 +509,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 			return true
 		}
 		var out [binReplyHdrLen]byte
-		out[0] = binStatusOK
-		binary.BigEndian.PutUint32(out[1:5], uint32(res.RowsAffected))
-		binary.BigEndian.PutUint32(out[5:9], 0)
+		putBinaryReplyHdr(out[:], 0, uint32(res.RowsAffected))
 		_, werr := s.conn.Write(out[:])
 		return werr == nil
 	}
@@ -600,25 +609,9 @@ func (s *session) execBinaryInlineFrames(in, dst []byte, maxFrames int) ([]byte,
 	)
 	pos := 0
 	for frames := 0; frames < maxFrames && len(in)-pos >= binExecReq1Len; frames++ {
-		frame := in[pos:]
-		if frame[0] != binOpExecInt64 {
+		flags, nParams, stmtID, params, step, ok := decodeBinaryInt64Header(in[pos:])
+		if !ok || stmtID >= nStmts {
 			break
-		}
-		flags := frame[1]
-		nParams := int(binary.BigEndian.Uint16(frame[2:4]))
-		stmtID := binary.BigEndian.Uint32(frame[4:8])
-		if nParams > 2 || stmtID >= nStmts {
-			break
-		}
-		step := binExecReq1Len
-		var params [2]int64
-		params[0] = int64(binary.BigEndian.Uint64(frame[8:16]))
-		if nParams == 2 {
-			if len(frame) < binExecReq2Len {
-				break
-			}
-			step = binExecReq2Len
-			params[1] = int64(binary.BigEndian.Uint64(frame[16:24]))
 		}
 		if stmtID != lastStmtID {
 			stmt := stmts[stmtID]
@@ -679,24 +672,9 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 	}
 	switch data[0] {
 	case binOpExecInt64:
-		if len(data) < binExecReq1Len {
+		flags, nParams, stmtID, firstParams, reqLen, ok := decodeBinaryInt64Header(data)
+		if !ok || int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
 			return 0, false, true
-		}
-		flags := data[1]
-		nParams := int(binary.BigEndian.Uint16(data[2:4]))
-		stmtID := binary.BigEndian.Uint32(data[4:8])
-		if nParams > 2 || int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
-			return 0, false, true
-		}
-		reqLen := binExecReq1Len
-		var firstParams [2]int64
-		firstParams[0] = int64(binary.BigEndian.Uint64(data[8:16]))
-		if nParams == 2 {
-			if len(data) < binExecReq2Len {
-				return 0, false, true
-			}
-			reqLen = binExecReq2Len
-			firstParams[1] = int64(binary.BigEndian.Uint64(data[16:24]))
 		}
 		stmt := s.binaryStmts[stmtID]
 		if stmt.runtime == nil || stmt.runtime.ReturnsRows() {
@@ -857,25 +835,40 @@ func growDst(dst []byte, need int) ([]byte, int) {
 	return dst[:start+need], start
 }
 
+func decodeBufferedBinaryReply(hdr, dst []byte) (rows uint32, next []byte, step int, ok bool, err error) {
+	if len(hdr) < binReplyHdrLen {
+		return 0, dst, 0, false, nil
+	}
+	if hdr[0] != binStatusOK {
+		return 0, dst, binReplyHdrLen, false, fmt.Errorf("pgwire binary exec error (status=%d)", hdr[0])
+	}
+	rows = binary.BigEndian.Uint32(hdr[1:5])
+	plen := int(binary.BigEndian.Uint32(hdr[5:9]))
+	step = binReplyHdrLen + plen
+	if len(hdr) < step {
+		return 0, dst, 0, false, nil
+	}
+	var start int
+	dst, start = growDst(dst, plen)
+	if plen > 0 {
+		copy(dst[start:], hdr[binReplyHdrLen:step])
+	}
+	return rows, dst, step, true, nil
+}
+
 func (c *BinaryClient) readOneReply(dst []byte) (uint32, []byte, error) {
 	if peek, err := c.br.Peek(binReplyHdrLen); err == nil {
 		if avail := c.br.Buffered(); avail > len(peek) {
 			peek, _ = c.br.Peek(avail)
 		}
-		if peek[0] != binStatusOK {
-			_, _ = c.br.Discard(binReplyHdrLen)
-			return 0, dst, fmt.Errorf("pgwire binary exec error (status=%d)", peek[0])
+		rows, next, step, ok, derr := decodeBufferedBinaryReply(peek, dst)
+		if derr != nil {
+			_, _ = c.br.Discard(step)
+			return 0, next, derr
 		}
-		rows := binary.BigEndian.Uint32(peek[1:5])
-		plen := int(binary.BigEndian.Uint32(peek[5:9]))
-		if len(peek) >= binReplyHdrLen+plen {
-			var start int
-			dst, start = growDst(dst, plen)
-			if plen > 0 {
-				copy(dst[start:], peek[binReplyHdrLen:binReplyHdrLen+plen])
-			}
-			_, _ = c.br.Discard(binReplyHdrLen + plen)
-			return rows, dst, nil
+		if ok {
+			_, _ = c.br.Discard(step)
+			return rows, next, nil
 		}
 	}
 	if _, err := io.ReadFull(c.br, c.hdrBuf[:]); err != nil {
@@ -936,22 +929,15 @@ func (c *BinaryClient) ExecInt64Pipeline(stmtID uint32, ids []int64, dst []byte)
 		}
 		off := 0
 		for done < len(ids) && len(peek)-off >= binReplyHdrLen {
-			hdr := peek[off:]
-			if hdr[0] != binStatusOK {
-				_, _ = c.br.Discard(off + binReplyHdrLen)
-				return total, dst, fmt.Errorf("pgwire binary exec error (status=%d)", hdr[0])
+			rows, next, step, ok, derr := decodeBufferedBinaryReply(peek[off:], dst)
+			if derr != nil {
+				_, _ = c.br.Discard(off + step)
+				return total, next, derr
 			}
-			rows := binary.BigEndian.Uint32(hdr[1:5])
-			plen := int(binary.BigEndian.Uint32(hdr[5:9]))
-			step := binReplyHdrLen + plen
-			if len(hdr) < step {
+			if !ok {
 				break
 			}
-			var start int
-			dst, start = growDst(dst, plen)
-			if plen > 0 {
-				copy(dst[start:], hdr[binReplyHdrLen:step])
-			}
+			dst = next
 			total += uint64(rows)
 			off += step
 			done++

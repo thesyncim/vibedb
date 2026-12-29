@@ -11,20 +11,27 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
+func (t *tx) forEachReferencingFKLocked(targetTable string, excludeSelf bool, visit func(childName string, fk foreignKeyMeta) bool) {
+	t.forEachEffectiveTableLocked(func(childName string, childTbl *table) bool {
+		if (excludeSelf && childName == targetTable) || childTbl.meta == nil {
+			return true
+		}
+		for _, fk := range childTbl.meta.ForeignKeys {
+			if fk.RefTable == targetTable {
+				if !visit(childName, fk) {
+					return false
+				}
+			}
+		}
+		return true
+	})
+}
+
 func (t *tx) firstReferencingShadowFK(name string, excludeSelf bool) (string, string) {
 	var bestTable, bestFK string
-	t.forEachEffectiveTableLocked(func(tblName string, tbl *table) bool {
-		if (excludeSelf && tblName == name) || tbl.meta == nil {
-			return true
-		}
-		if bestTable != "" && tblName >= bestTable {
-			return true
-		}
-		for _, fk := range tbl.meta.ForeignKeys {
-			if fk.RefTable == name {
-				bestTable, bestFK = tblName, fk.Name
-				break
-			}
+	t.forEachReferencingFKLocked(name, excludeSelf, func(tblName string, fk foreignKeyMeta) bool {
+		if bestTable == "" || tblName < bestTable {
+			bestTable, bestFK = tblName, fk.Name
 		}
 		return true
 	})
@@ -60,12 +67,7 @@ func (t *tx) rewriteReferencingShadowFKsLocked(
 		cloned := otherState.incarnation.cloneShadow()
 		cloned.meta.ForeignKeys = rewrite(cloned.meta.ForeignKeys)
 		otherState.incarnation = cloned
-		info, ok := ddl.tableInfo(otherName)
-		if !ok {
-			info = txShadowTableMeta{originName: otherName}
-		}
-		info.altered = true
-		ddl.setTableInfo(otherName, info)
+		ddl.markTableAltered(otherName)
 	}
 	return nil
 }
@@ -76,30 +78,15 @@ func (t *tx) stageDropTable(
 ) (sqldriver.Result, error) {
 	drop := statement.Tree().DropTable
 	name := drop.Table
-	d := t.conn.db
-	if err := lockContext(ctx, &d.mu); err != nil {
+	d, err := t.lockDBForWriteDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	d.drainPendingConflictsLocked()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
-	if _, isView := t.views.find(name); isView {
-		return nil, wrongViewTableTarget(statement.Tree(), t.views)
-	}
-	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+	if _, exists, err := t.validateTableDDLTargetLocked(statement.Tree(), name, drop.IfExists); err != nil {
 		return nil, err
-	}
-	tbl, exists := t.effectiveTableLocked(name)
-	if !exists {
-		if drop.IfExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
-	}
-	if tbl.meta.isMaterializedView() {
-		return nil, wrongMaterializedViewTableTarget(statement.Tree(), t.effectiveTablesLocked())
+	} else if !exists {
+		return result{}, nil
 	}
 	if !drop.Cascade {
 		if dep := firstDependentView(t.views, name, false); dep != "" {
@@ -154,27 +141,7 @@ func (t *tx) stageDropTable(
 		}
 	}
 
-	// Track whether an original committed table needs to be dropped on commit.
-	origName := name
-	if info, ok := ddl.tableInfo(name); ok {
-		origName = info.originName
-	}
-	if origName != "" {
-		rec := ddl.tables.getOrAdd(origName)
-		rec.flags |= ddlTableDroppedOrig
-		if drop.Cascade {
-			rec.flags |= ddlTableDroppedCascade
-		}
-	}
-
-	// Retain any snapshot from t.tables[name] so ROLLBACK TO SAVEPOINT can restore it.
-	if st := t.tables.get(name); st != nil {
-		if st.snapshot != nil {
-			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, st.snapshot)
-		}
-		t.tables.remove(name)
-	}
-	ddl.markTableDropped(name)
+	t.dropShadowTableEntry(ddl, name, drop.Cascade)
 
 	for _, seqName := range t.ownedSequencesLocked(name, "") {
 		t.dropSequenceLocked(seqName)
@@ -200,15 +167,11 @@ func (t *tx) stageTruncate(
 		return nil, errors.New("vibedb: TRUNCATE requires at least one table")
 	}
 
-	d := t.conn.db
-	if err := lockContext(ctx, &d.mu); err != nil {
+	d, err := t.lockDBForWriteDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	d.drainPendingConflictsLocked()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
 	targets := make([]string, 0, len(rawTargets))
 	var targetSet bytemap.Set
 	if len(rawTargets) > 0 {
@@ -245,17 +208,9 @@ func (t *tx) stageTruncate(
 	// Check FK RESTRICT / CASCADE against effective tables.
 	if trunc.Cascade {
 		for i := 0; i < len(targets); i++ {
-			parent := targets[i]
-			t.forEachEffectiveTableLocked(func(childName string, childTbl *table) bool {
-				if childTbl.meta == nil {
-					return true
-				}
-				for _, fk := range childTbl.meta.ForeignKeys {
-					if fk.RefTable == parent {
-						if targetSet.AddString(childName) {
-							targets = append(targets, childName)
-						}
-					}
+			t.forEachReferencingFKLocked(targets[i], false, func(childName string, _ foreignKeyMeta) bool {
+				if targetSet.AddString(childName) {
+					targets = append(targets, childName)
 				}
 				return true
 			})
@@ -263,20 +218,13 @@ func (t *tx) stageTruncate(
 	} else {
 		for _, name := range targets {
 			var depErr error
-			t.forEachEffectiveTableLocked(func(childName string, childTbl *table) bool {
-				if childName == name || childTbl.meta == nil {
-					return true
-				}
-				for _, fk := range childTbl.meta.ForeignKeys {
-					if fk.RefTable == name {
-						if !targetSet.HasString(childName) {
-							depErr = fmt.Errorf(
-								"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
-								ErrDependentObjects, name, fk.Name, childName,
-							)
-							return false
-						}
-					}
+			t.forEachReferencingFKLocked(name, true, func(childName string, fk foreignKeyMeta) bool {
+				if !targetSet.HasString(childName) {
+					depErr = fmt.Errorf(
+						"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
+						ErrDependentObjects, name, fk.Name, childName,
+					)
+					return false
 				}
 				return true
 			})

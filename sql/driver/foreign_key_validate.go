@@ -185,6 +185,32 @@ func (c *fkSnapshotCache) close() {
 	}
 }
 
+func probeUniqueIndexExists(
+	parentSnap *durable.Snapshot,
+	workspace *durable.IndexWorkspace,
+	masks []store.Mask,
+	indexName string,
+	rawVals [][]byte,
+	perm []int,
+) (bool, []store.Mask, error) {
+	var values [store.MaxIndexColumns]vibejson.Index
+	var entries [store.MaxIndexColumns]vibejson.IndexEntry
+	probes, err := buildIndexProbesFromRaw(rawVals, perm, &values, &entries)
+	if err != nil {
+		return false, masks, err
+	}
+	masks, err = parentSnap.AppendIndexMasksInto(masks[:0], workspace, indexName, probes...)
+	if err != nil {
+		return false, masks, fmt.Errorf("vibedb: probe parent unique index %q: %w", indexName, err)
+	}
+	for _, m := range masks {
+		if bits.OnesCount64(m.Bits) != 0 {
+			return true, masks, nil
+		}
+	}
+	return false, masks, nil
+}
+
 // validateInsertForeignKeysAutocommitLocked validates outgoing FKs for an
 // autocommit INSERT batch (VALUES or INSERT ... SELECT). Uses direct O(log N)
 // PK ContainsKey / unique index probes with zero full-table scans on parent.
@@ -328,21 +354,12 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				if parentSnap == nil {
 					return fkViolationError(childName, fk.Name, fk.RefTable)
 				}
-				var values [store.MaxIndexColumns]vibejson.Index
-				var entries [store.MaxIndexColumns]vibejson.IndexEntry
-				probes, err := buildIndexProbesFromRaw(rawVals, perm, &values, &entries)
+				var matched bool
+				matched, masks, err = probeUniqueIndexExists(parentSnap, &workspace, masks, indexName, rawVals, perm)
 				if err != nil {
 					return err
 				}
-				masks, err = parentSnap.AppendIndexMasksInto(masks[:0], &workspace, indexName, probes...)
-				if err != nil {
-					return fmt.Errorf("vibedb: probe parent unique index %q: %w", indexName, err)
-				}
-				matches := 0
-				for _, m := range masks {
-					matches += bits.OnesCount64(m.Bits)
-				}
-				if matches == 0 {
+				if !matched {
 					return fkViolationError(childName, fk.Name, fk.RefTable)
 				}
 			}
@@ -424,21 +441,12 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 				return fkViolationError(childName, fk.Name, fk.RefTable)
 			}
 		} else {
-			var values [store.MaxIndexColumns]vibejson.Index
-			var entries [store.MaxIndexColumns]vibejson.IndexEntry
-			probes, err := buildIndexProbesFromRaw(rawVals, perm, &values, &entries)
+			var matched bool
+			matched, masks, err = probeUniqueIndexExists(parentSnap, &workspace, masks, indexName, rawVals, perm)
 			if err != nil {
 				return err
 			}
-			masks, err = parentSnap.AppendIndexMasksInto(masks[:0], &workspace, indexName, probes...)
-			if err != nil {
-				return err
-			}
-			matches := 0
-			for _, m := range masks {
-				matches += bits.OnesCount64(m.Bits)
-			}
-			if matches == 0 {
+			if !matched {
 				return fkViolationError(childName, fk.Name, fk.RefTable)
 			}
 		}

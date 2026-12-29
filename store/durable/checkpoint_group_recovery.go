@@ -190,84 +190,15 @@ func openTablesWithCheckpointGroup(
 			ErrCheckpointGroupSeedChanged, certificateFile.Close(), log.Close(),
 		)
 	}
-	recovery, err := log.loadDatabaseTxnRecovery(requests)
+	state, err := prepareCheckpointGroupRecovery(dir, txnOptions, requests, log, certificateFile, certificate)
 	if err != nil {
-		if !checkpointGroupMarkerRepairable(err) {
-			return nil, nil, nil, errors.Join(err, certificateFile.Close())
-		}
-		// Generic recovery deliberately fails closed when conditionals outlive a
-		// missing/torn marker. Format 0 has stronger authority: its certificate
-		// binds the resolver, so reopen may replace the implementation log after
-		// the complete fixed membership has been opened and folded.
-		log, err = newTxnLogDirectory(dir, txnOptions)
-		if err != nil {
-			return nil, nil, nil, errors.Join(err, certificateFile.Close())
-		}
-		recovery = &databaseTxnRecovery{dir: log.dir, log: log, absent: true}
+		return nil, nil, nil, err
 	}
-	markerRepair := recovery.absent || recovery.log.marker == nil || recovery.decisions == nil
-	var header storeio.TxnMarkerHeader
-	transitionalRollover := false
-	if !markerRepair {
-		header = recovery.log.marker.Header()
-		sameMarker := certificate.markerID == header.MarkerID
-		sameEpoch := certificate.markerEpoch == header.Epoch
-		transitionalRollover = sameMarker && certificate.markerEpoch != math.MaxUint64 &&
-			certificate.markerEpoch+1 == header.Epoch
-		markerRepair = !sameMarker || (!sameEpoch && !transitionalRollover)
-	}
-	// Repair and a completed-but-uncertified rollover both require a certificate
-	// successor. Repair also needs nonzero marker-epoch and transaction-anchor
-	// successors. Qualify them before deferred member opens can replay or fold a
-	// byte. An aligned terminal state is different: after member cleanup it can
-	// attach read-only without changing the selected certificate or marker.
-	if markerRepair &&
-		(certificate.sequence == math.MaxUint64 ||
-			certificate.markerEpoch == math.MaxUint64 ||
-			certificate.txnHighWater == math.MaxUint64) {
-		return nil, nil, nil, errors.Join(
-			fmt.Errorf(
-				"%w: marker repair exhausted certificate sequence, marker epoch, or transaction anchor",
-				ErrCheckpointGroupSequence,
-			),
-			certificateFile.Close(),
-			recovery.log.Close(),
-		)
-	}
-	if transitionalRollover && certificate.sequence == math.MaxUint64 {
-		return nil, nil, nil, errors.Join(
-			fmt.Errorf(
-				"%w: transitional marker rollover exhausted certificate sequence",
-				ErrCheckpointGroupSequence,
-			),
-			certificateFile.Close(),
-			recovery.log.Close(),
-		)
-	}
-	if !markerRepair {
-		if err := validateCheckpointMarkerLineage(certificate, header); err != nil {
-			return nil, nil, nil, errors.Join(
-				err,
-				certificateFile.Close(),
-				recovery.log.Close(),
-			)
-		}
-	}
-	alignedTerminal := !markerRepair && !transitionalRollover &&
-		(certificate.sequence == math.MaxUint64 ||
-			certificate.txnHighWater >= math.MaxUint64-1 ||
-			header.Epoch == math.MaxUint64 ||
-			header.RecycleCount == math.MaxUint64 ||
-			recovery.log.marker.NextSequence() == 0)
+	recovery := state.recovery
 	abort := func(collections []*Table, cause error) (
 		[]*Table, *TxnLog, *CheckpointGroup, error,
 	) {
-		cleanup := certificateFile.Close()
-		for i := len(collections) - 1; i >= 0; i-- {
-			if collections[i] != nil {
-				cleanup = errors.Join(cleanup, collections[i].closeResources())
-			}
-		}
+		cleanup := errors.Join(certificateFile.Close(), closeTablesReverse(collections))
 		if recovery.log != nil {
 			cleanup = errors.Join(cleanup, recovery.log.Close())
 			recovery.log = nil
@@ -280,42 +211,13 @@ func openTablesWithCheckpointGroup(
 		))
 	}
 
-	collections := make([]*Table, len(requests))
-	seenStores := make(map[[16]byte]int, len(requests))
-	for i := range requests {
-		collection, openErr := openTable(
-			requests[i].File, requests[i].Options,
-			collectionOpenConfig{
-				deferJournalReplay:      true,
-				decisions:               recovery.decisions,
-				checkpointGroupRecovery: true,
-			},
-		)
-		if openErr != nil {
-			return abort(collections[:i], openErr)
-		}
-		collections[i] = collection
-		if previous, duplicate := seenStores[collection.storeID]; duplicate {
-			return abort(collections[:i+1], fmt.Errorf(
-				"%w: requests %d and %d have duplicate StoreID %x",
-				ErrTxnTable, previous, i, collection.storeID,
-			))
-		}
-		seenStores[collection.storeID] = i
-	}
-	named := make([]NamedTable, len(collections))
-	for i := range collections {
-		named[i] = NamedTable{Name: names[i], Table: collections[i]}
-	}
-	members, err := options.orderedMembers(named)
+	collections, err := openDeferredCheckpointMembers(requests, recovery.decisions)
 	if err != nil {
 		return abort(collections, err)
 	}
-	// Prove the exact catalog-selected namespace before a transition-aware open
-	// can publish the target checkpoint certificate. A later namespace error
-	// must never turn a definitely unselected target into durable authority.
-	if err := recovery.log.validateCheckpointGroupDirectoryMembership(members); err != nil {
-		return abort(collections, fmt.Errorf("validate checkpoint directory membership: %w", err))
+	members, err := orderedCheckpointMembersValidated(recovery.log, collections, names, options)
+	if err != nil {
+		return abort(collections, err)
 	}
 	if err := validateCheckpointGroupCertificateMembers(certificate, members); err != nil {
 		if membershipAuthority == nil {
@@ -333,6 +235,175 @@ func openTablesWithCheckpointGroup(
 	if checkpointGroupBeforeMemberReplayHook != nil {
 		checkpointGroupBeforeMemberReplayHook(collections)
 	}
+	if err := replayOrVerifyCheckpointMembers(state, collections, members, certificate); err != nil {
+		return abort(collections, err)
+	}
+	group, err := finalizeCheckpointGroupOpen(state, certificateFile, certificate, members, options)
+	if err != nil {
+		return abort(collections, err)
+	}
+	log = recovery.log
+	recovery.log = nil
+	return collections, log, group, nil
+}
+
+type checkpointGroupOpenState struct {
+	recovery             *databaseTxnRecovery
+	header               storeio.TxnMarkerHeader
+	markerRepair         bool
+	transitionalRollover bool
+	alignedTerminal      bool
+}
+
+func closeTablesReverse(collections []*Table) error {
+	var cleanup error
+	for i := len(collections) - 1; i >= 0; i-- {
+		if collections[i] != nil {
+			cleanup = errors.Join(cleanup, collections[i].closeResources())
+		}
+	}
+	return cleanup
+}
+
+func checkDuplicateStoreID(seen map[[16]byte]int, i int, collection *Table) error {
+	if previous, duplicate := seen[collection.storeID]; duplicate {
+		return fmt.Errorf(
+			"%w: requests %d and %d have duplicate StoreID %x",
+			ErrTxnTable, previous, i, collection.storeID,
+		)
+	}
+	seen[collection.storeID] = i
+	return nil
+}
+
+// orderedCheckpointMembersValidated builds the ordered member list and proves
+// the exact catalog-selected namespace before any transition-aware open can
+// publish durable authority.
+func orderedCheckpointMembersValidated(
+	log *TxnLog,
+	collections []*Table,
+	names []string,
+	options CheckpointGroupOptions,
+) ([]checkpointGroupMember, error) {
+	named := make([]NamedTable, len(collections))
+	for i := range collections {
+		named[i] = NamedTable{Name: names[i], Table: collections[i]}
+	}
+	members, err := options.orderedMembers(named)
+	if err != nil {
+		return nil, err
+	}
+	if err := log.validateCheckpointGroupDirectoryMembership(members); err != nil {
+		return nil, fmt.Errorf("validate checkpoint directory membership: %w", err)
+	}
+	return members, nil
+}
+
+func prepareCheckpointGroupRecovery(
+	dir string,
+	txnOptions TxnLogOptions,
+	requests []TransactionTableOpen,
+	log *TxnLog,
+	certificateFile *os.File,
+	certificate checkpointGroupCertificate,
+) (checkpointGroupOpenState, error) {
+	recovery, err := log.loadDatabaseTxnRecovery(requests)
+	if err != nil {
+		if !checkpointGroupMarkerRepairable(err) {
+			return checkpointGroupOpenState{}, errors.Join(err, certificateFile.Close())
+		}
+		// Generic recovery deliberately fails closed when conditionals outlive a
+		// missing/torn marker. Format 0 has stronger authority: its certificate
+		// binds the resolver, so reopen may replace the implementation log after
+		// the complete fixed membership has been opened and folded.
+		log, err = newTxnLogDirectory(dir, txnOptions)
+		if err != nil {
+			return checkpointGroupOpenState{}, errors.Join(err, certificateFile.Close())
+		}
+		recovery = &databaseTxnRecovery{dir: log.dir, log: log, absent: true}
+	}
+	st := checkpointGroupOpenState{
+		recovery:     recovery,
+		markerRepair: recovery.absent || recovery.log.marker == nil || recovery.decisions == nil,
+	}
+	if !st.markerRepair {
+		st.header = recovery.log.marker.Header()
+		sameMarker := certificate.markerID == st.header.MarkerID
+		sameEpoch := certificate.markerEpoch == st.header.Epoch
+		st.transitionalRollover = sameMarker && certificate.markerEpoch != math.MaxUint64 &&
+			certificate.markerEpoch+1 == st.header.Epoch
+		st.markerRepair = !sameMarker || (!sameEpoch && !st.transitionalRollover)
+	}
+	fail := func(cause error) (checkpointGroupOpenState, error) {
+		return checkpointGroupOpenState{}, errors.Join(cause, certificateFile.Close(), recovery.log.Close())
+	}
+	// Repair and a completed-but-uncertified rollover both require a certificate
+	// successor. Repair also needs nonzero marker-epoch and transaction-anchor
+	// successors. Qualify them before deferred member opens can replay or fold a
+	// byte. An aligned terminal state is different: after member cleanup it can
+	// attach read-only without changing the selected certificate or marker.
+	if st.markerRepair &&
+		(certificate.sequence == math.MaxUint64 ||
+			certificate.markerEpoch == math.MaxUint64 ||
+			certificate.txnHighWater == math.MaxUint64) {
+		return fail(fmt.Errorf(
+			"%w: marker repair exhausted certificate sequence, marker epoch, or transaction anchor",
+			ErrCheckpointGroupSequence,
+		))
+	}
+	if st.transitionalRollover && certificate.sequence == math.MaxUint64 {
+		return fail(fmt.Errorf(
+			"%w: transitional marker rollover exhausted certificate sequence",
+			ErrCheckpointGroupSequence,
+		))
+	}
+	if !st.markerRepair {
+		if err := validateCheckpointMarkerLineage(certificate, st.header); err != nil {
+			return fail(err)
+		}
+	}
+	st.alignedTerminal = !st.markerRepair && !st.transitionalRollover &&
+		(certificate.sequence == math.MaxUint64 ||
+			certificate.txnHighWater >= math.MaxUint64-1 ||
+			st.header.Epoch == math.MaxUint64 ||
+			st.header.RecycleCount == math.MaxUint64 ||
+			recovery.log.marker.NextSequence() == 0)
+	return st, nil
+}
+
+func openDeferredCheckpointMembers(
+	requests []TransactionTableOpen,
+	decisions *storeio.TxnDecisions,
+) ([]*Table, error) {
+	collections := make([]*Table, len(requests))
+	seenStores := make(map[[16]byte]int, len(requests))
+	for i := range requests {
+		collection, openErr := openTable(
+			requests[i].File, requests[i].Options,
+			collectionOpenConfig{
+				deferJournalReplay:      true,
+				decisions:               decisions,
+				checkpointGroupRecovery: true,
+			},
+		)
+		if openErr != nil {
+			return collections[:i], openErr
+		}
+		collections[i] = collection
+		if err := checkDuplicateStoreID(seenStores, i, collection); err != nil {
+			return collections[:i+1], err
+		}
+	}
+	return collections, nil
+}
+
+func replayOrVerifyCheckpointMembers(
+	state checkpointGroupOpenState,
+	collections []*Table,
+	members []checkpointGroupMember,
+	certificate checkpointGroupCertificate,
+) error {
+	recovery := state.recovery
 	// Deferred member opens have not replayed or folded a journal. A clean
 	// recycle-count-terminal journal is a valid read-only endpoint, and a final
 	// DCSN-Max append must remain certifiable/foldable. Refuse only when a member
@@ -340,56 +411,60 @@ func openTablesWithCheckpointGroup(
 	// before phase two can publish any recovered root or recycle an earlier member.
 	for _, collection := range collections {
 		if collection == nil || collection.journal == nil {
-			return abort(collections, ErrCheckpointGroupCorrupt)
+			return ErrCheckpointGroupCorrupt
 		}
 		header := collection.journal.Header()
 		needsRecycle := collection.journal.Cursor() != 0 ||
 			collection.journal.BaseGeneration() < collection.committer.DurableGeneration()
 		if header.RecycleCount == math.MaxUint64 && needsRecycle {
-			return abort(collections, ErrCheckpointGroupSequence)
+			return ErrCheckpointGroupSequence
 		}
 	}
-	if transitionalRollover {
+	if state.transitionalRollover {
 		if recovery.log.marker.Cursor() != 0 {
-			return abort(collections, fmt.Errorf(
-				"%w: non-empty transitional marker", ErrCheckpointGroupCorrupt,
-			))
+			return fmt.Errorf("%w: non-empty transitional marker", ErrCheckpointGroupCorrupt)
 		}
 		for _, collection := range collections {
 			if collection.journal == nil || collection.journal.Cursor() != 0 {
-				return abort(collections, fmt.Errorf(
-					"%w: transitional marker with live journal", ErrCheckpointGroupCorrupt,
-				))
+				return fmt.Errorf("%w: transitional marker with live journal", ErrCheckpointGroupCorrupt)
 			}
 		}
 	} else {
-		if !markerRepair {
+		if !state.markerRepair {
 			if err := validateCheckpointMarkerRecords(
 				recovery.decisions, certificate.txnBase, members,
 			); err != nil {
-				return abort(collections, err)
+				return err
 			}
 			if err := validateCheckpointCommittedTargets(
 				recovery.decisions, collections, certificate.txnHighWater,
 			); err != nil {
-				return abort(collections, err)
+				return err
 			}
 		}
 		if err := recovery.replayCheckpointGroupMembers(collections, certificate); err != nil {
-			return abort(collections, err)
+			return err
 		}
 	}
 	for _, collection := range collections {
 		if collection.journal == nil || collection.journal.Cursor() != 0 {
-			return abort(collections, fmt.Errorf(
-				"%w: recovery left a live member journal", ErrCheckpointGroupCorrupt,
-			))
+			return fmt.Errorf("%w: recovery left a live member journal", ErrCheckpointGroupCorrupt)
 		}
 		recovery.log.registerTable(collection)
 	}
+	return nil
+}
 
+func finalizeCheckpointGroupOpen(
+	state checkpointGroupOpenState,
+	certificateFile *os.File,
+	certificate checkpointGroupCertificate,
+	members []checkpointGroupMember,
+	options CheckpointGroupOptions,
+) (*CheckpointGroup, error) {
+	recovery := state.recovery
 	markerRepaired := false
-	if markerRepair {
+	if state.markerRepair {
 		if err := recovery.log.replaceCheckpointGroupMarker(
 			storeio.TxnMarkerRecoveryAnchor{
 				MarkerID:     certificate.markerID,
@@ -397,9 +472,9 @@ func openTablesWithCheckpointGroup(
 				BaseSequence: certificate.txnHighWater,
 			},
 		); err != nil {
-			return abort(collections, err)
+			return nil, err
 		}
-		header = recovery.log.marker.Header()
+		header := recovery.log.marker.Header()
 		certificate.sequence++
 		certificate.markerID = header.MarkerID
 		certificate.markerEpoch = header.Epoch
@@ -411,15 +486,7 @@ func openTablesWithCheckpointGroup(
 		err = group.validateRecoveredMembersLocked(true)
 	}
 	if err != nil {
-		return abort(collections, err)
-	}
-	if markerRepaired {
-		recovery.log.commitMu.Lock()
-		err = group.writeCertificateLocked(group.certificateLocked())
-		recovery.log.commitMu.Unlock()
-		if err != nil {
-			return abort(collections, err)
-		}
+		return nil, err
 	}
 	// Recovery has now folded every certified prepare and discarded every later
 	// member suffix. An aligned terminal owner retains its authenticated marker
@@ -428,38 +495,35 @@ func openTablesWithCheckpointGroup(
 	// start from a clean implementation-log epoch. A crash after Recycle's marker
 	// fence but before the same-cut certificate rewrite re-enters
 	// transitionalRollover.
-	if markerRepaired {
-		// replaceCheckpointGroupMarker already installed a clean epoch and the
-		// same-cut certificate rewrite above made it authoritative.
-	} else if transitionalRollover {
+	switch {
+	case markerRepaired:
+		recovery.log.commitMu.Lock()
+		err = group.writeCertificateLocked(group.certificateLocked())
+		recovery.log.commitMu.Unlock()
+	case state.transitionalRollover:
 		recovery.log.commitMu.Lock()
 		group.sequence++
 		err = group.writeCertificateLocked(group.certificateLocked())
 		recovery.log.commitMu.Unlock()
-		if err != nil {
-			return abort(collections, err)
-		}
-	} else if alignedTerminal {
+	case state.alignedTerminal:
 		// Member cleanup above made the certificate cut self-contained. Retain the
 		// selected terminal marker/certificate pair exactly for idempotent reopen.
-	} else {
+	default:
 		if checkpointGroupBeforeMarkerRecoveryRecycleHook != nil {
 			checkpointGroupBeforeMarkerRecoveryRecycleHook(recovery.log.marker)
 		}
-		if err = group.recycleMarkerRecoveryLocked(); err != nil {
-			return abort(collections, err)
-		}
+		err = group.recycleMarkerRecoveryLocked()
+	}
+	if err != nil {
+		return nil, err
 	}
 	recovery.log.commitMu.Lock()
-	if err = group.attachLocked(); err != nil {
-		recovery.log.commitMu.Unlock()
-		return abort(collections, err)
-	}
+	err = group.attachLocked()
 	recovery.log.commitMu.Unlock()
-
-	log = recovery.log
-	recovery.log = nil
-	return collections, log, group, nil
+	if err != nil {
+		return nil, err
+	}
+	return group, nil
 }
 
 // validateMissingCheckpointGroupActivation distinguishes the one legitimate
@@ -498,12 +562,7 @@ func (l *TxnLog) validateMissingCheckpointGroupActivation(
 		return fmt.Errorf("%w: missing certificate has recovery state: %w", ErrCheckpointGroupCorrupt, err)
 	}
 	cleanup := func(collections []*Table) error {
-		var result error
-		for i := len(collections) - 1; i >= 0; i-- {
-			if collections[i] != nil {
-				result = errors.Join(result, collections[i].closeResources())
-			}
-		}
+		result := closeTablesReverse(collections)
 		if recovery.log != nil {
 			result = errors.Join(result, recovery.log.Close())
 			recovery.log = nil

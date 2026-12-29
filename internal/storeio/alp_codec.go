@@ -251,6 +251,90 @@ func finalizeALPFrame(dst []byte, start int, mode ALPMode, flags uint8, rows int
 	return dst
 }
 
+func alpEncodeCandidates(
+	scratch *ALPScratch,
+	n, bestLen int,
+	mn, mx int64,
+	prefix []byte,
+	excTotal int,
+	appendExc func(dst []byte, pw uint8) []byte,
+) uint8 {
+	enc := scratch.encoded[:n]
+	for _, p := range scratch.excPos {
+		enc[p] = mn
+	}
+	pw := alpPosWidth(n)
+	excCount := len(scratch.excPos)
+	choice := uint8(0) // 0: raw, 1: FOR, 2: FOR-delta
+
+	// Candidate 1: FOR bitpacking.
+	bwFOR := bits.Len64(uint64(mx) - uint64(mn))
+	if bwFOR < 64 {
+		packedLen := columnbatch.PackedByteLen(n, bwFOR)
+		candLen := len(prefix) + 29 + packedLen + excTotal
+		if candLen < bestLen {
+			buf := alpGrowBytes(scratch.bestBuf, candLen)[:0]
+			buf = append(buf, prefix...)
+			buf = append(buf, uint8(bwFOR))
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(excCount))
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(mx))
+			scratch.packed = alpGrowBytes(scratch.packed, packedLen)
+			buf = append(buf, columnbatch.PackFORInt64(scratch.packed[:0], enc, mn, bwFOR)...)
+			buf = appendExc(buf, pw)
+			scratch.bestBuf = buf
+			choice = 1
+			bestLen = len(buf)
+		}
+	}
+
+	// Candidate 2: FOR-delta bitpacking (wins on monotonic sequences).
+	if n >= 2 {
+		deltas := alpGrowI64(scratch.deltas, n-1)
+		scratch.deltas = deltas
+		first := enc[0]
+		prev := first
+		var dmn, dmx int64
+		for i := 1; i < n; i++ {
+			d := enc[i] - prev
+			prev = enc[i]
+			deltas[i-1] = d
+			if i == 1 {
+				dmn, dmx = d, d
+			} else {
+				if d < dmn {
+					dmn = d
+				}
+				if d > dmx {
+					dmx = d
+				}
+			}
+		}
+		bwDelta := bits.Len64(uint64(dmx) - uint64(dmn))
+		if bwDelta < 64 {
+			packedLen := columnbatch.PackedByteLen(n-1, bwDelta)
+			candLen := len(prefix) + 37 + packedLen + excTotal
+			if candLen < bestLen {
+				buf := alpGrowBytes(scratch.bestBuf, candLen)[:0]
+				buf = append(buf, prefix...)
+				buf = append(buf, uint8(bwDelta))
+				buf = binary.LittleEndian.AppendUint32(buf, uint32(excCount))
+				buf = binary.LittleEndian.AppendUint64(buf, uint64(first))
+				buf = binary.LittleEndian.AppendUint64(buf, uint64(dmn))
+				buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
+				buf = binary.LittleEndian.AppendUint64(buf, uint64(mx))
+				scratch.packed = alpGrowBytes(scratch.packed, packedLen)
+				buf = append(buf, columnbatch.PackFORInt64(scratch.packed[:0], deltas, dmn, bwDelta)...)
+				buf = appendExc(buf, pw)
+				scratch.bestBuf = buf
+				choice = 2
+			}
+		}
+	}
+	return choice
+}
+
 // EncodeALPFloat64Into encodes vals losslessly into dst using ALP1 (choosing the
 // smallest among FOR, FOR-delta, and raw IEEE-754). Bit-for-bit exact including
 // -0.0, NaN payloads, ±Inf, and subnormals. Zero heap allocations warm.
@@ -271,8 +355,6 @@ func EncodeALPFloat64Into(dst []byte, vals []float64, withCRC bool, scratch *ALP
 
 	rawLen := n * 8
 	bestMode := ALPModeFloat64Raw
-	bestLen := rawLen
-
 	if exp, fac, ok := alpChooseBestExpFac(vals); ok {
 		enc := alpGrowI64(scratch.encoded, n)
 		scratch.encoded = enc
@@ -301,80 +383,15 @@ func EncodeALPFloat64Into(dst []byte, vals []float64, withCRC bool, scratch *ALP
 			}
 		}
 		if hasValid {
-			// Replace exception slots with mn so packed delta range stays minimal.
-			for _, p := range scratch.excPos {
-				enc[p] = mn
-			}
-			pw := alpPosWidth(n)
-			excCount := len(scratch.excPos)
-
-			// Candidate 1: FOR bitpacking.
-			span := uint64(mx) - uint64(mn)
-			bwFOR := bits.Len64(span)
-			if bwFOR < 64 {
-				packedLen := columnbatch.PackedByteLen(n, bwFOR)
-				hdr := 1 + 1 + 1 + 4 + 8 + 8 + 8 // exp,fac,width,excCount,base,min,max
-				candLen := hdr + packedLen + excCount*(int(pw)+8)
-				if candLen < bestLen {
-					buf := alpGrowBytes(scratch.bestBuf, candLen)[:0]
-					buf = append(buf, exp, fac, uint8(bwFOR))
-					buf = binary.LittleEndian.AppendUint32(buf, uint32(excCount))
-					buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
-					buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
-					buf = binary.LittleEndian.AppendUint64(buf, uint64(mx))
-					scratch.packed = alpGrowBytes(scratch.packed, packedLen)
-					buf = append(buf, columnbatch.PackFORInt64(scratch.packed[:0], enc, mn, bwFOR)...)
-					buf = appendALPFloatExc(buf, scratch.excPos, scratch.excBits, pw)
-					scratch.bestBuf = buf
-					bestMode = ALPModeFloat64FOR
-					bestLen = len(buf)
-				}
-			}
-
-			// Candidate 2: FOR-delta bitpacking (wins on monotonic sensors/prices).
-			if n >= 2 {
-				deltas := alpGrowI64(scratch.deltas, n-1)
-				scratch.deltas = deltas
-				first := enc[0]
-				prev := first
-				var dmn, dmx int64
-				overflow := false
-				for i := 1; i < n; i++ {
-					d := enc[i] - prev
-					prev = enc[i]
-					deltas[i-1] = d
-					if i == 1 {
-						dmn, dmx = d, d
-					} else {
-						if d < dmn {
-							dmn = d
-						}
-						if d > dmx {
-							dmx = d
-						}
-					}
-				}
-				dspan := uint64(dmx) - uint64(dmn)
-				bwDelta := bits.Len64(dspan)
-				if !overflow && bwDelta < 64 {
-					packedLen := columnbatch.PackedByteLen(n-1, bwDelta)
-					hdr := 1 + 1 + 1 + 4 + 8 + 8 + 8 + 8 // exp,fac,width,excCount,base,dBase,min,max
-					candLen := hdr + packedLen + excCount*(int(pw)+8)
-					if candLen < bestLen {
-						buf := alpGrowBytes(scratch.bestBuf, candLen)[:0]
-						buf = append(buf, exp, fac, uint8(bwDelta))
-						buf = binary.LittleEndian.AppendUint32(buf, uint32(excCount))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(first))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(dmn))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(mx))
-						scratch.packed = alpGrowBytes(scratch.packed, packedLen)
-						buf = append(buf, columnbatch.PackFORInt64(scratch.packed[:0], deltas, dmn, bwDelta)...)
-						buf = appendALPFloatExc(buf, scratch.excPos, scratch.excBits, pw)
-						scratch.bestBuf = buf
-						bestMode = ALPModeFloat64Delta
-					}
-				}
+			prefix := [2]byte{exp, fac}
+			excTotal := len(scratch.excPos) * (int(alpPosWidth(n)) + 8)
+			switch alpEncodeCandidates(scratch, n, rawLen, mn, mx, prefix[:], excTotal, func(buf []byte, pw uint8) []byte {
+				return appendALPFloatExc(buf, scratch.excPos, scratch.excBits, pw)
+			}) {
+			case 1:
+				bestMode = ALPModeFloat64FOR
+			case 2:
+				bestMode = ALPModeFloat64Delta
 			}
 		}
 	}
@@ -461,60 +478,23 @@ func OpenALP(src []byte, dst *ALPView) (rest []byte, err error) {
 			return nil, ErrALPCorrupt
 		}
 	case ALPModeFloat64FOR, ALPModeFloat64Delta:
-		if rows == 0 {
-			return nil, ErrALPCorrupt
-		}
 		isDelta := mode == ALPModeFloat64Delta
-		if isDelta && rows < 2 {
+		if len(body) < 2 {
 			return nil, ErrALPCorrupt
 		}
-		hdr := 27 // exp(1)+fac(1)+width(1)+excCount(4)+base(8)+min(8)+max(8)=31
-		if isDelta {
-			hdr = 39 // +dBase(8)
-		} else {
-			hdr = 31
-		}
-		if len(body) < hdr {
+		v.exp, v.fac = body[0], body[1]
+		if v.exp > alpMaxExp || v.fac > v.exp {
 			return nil, ErrALPCorrupt
 		}
-		v.exp = body[0]
-		v.fac = body[1]
-		v.width = body[2]
-		excCountU := binary.LittleEndian.Uint32(body[3:7])
-		if v.exp > alpMaxExp || v.fac > v.exp || v.width >= 64 || uint64(excCountU) > uint64(rows) {
-			return nil, ErrALPCorrupt
+		off, err := parseALPCompressedBody(&v, body, 2, rows, isDelta)
+		if err != nil {
+			return nil, err
 		}
-		v.excCount = int(excCountU)
-		v.base = int64(binary.LittleEndian.Uint64(body[7:15]))
-		off := 15
-		if isDelta {
-			v.dBase = int64(binary.LittleEndian.Uint64(body[off : off+8]))
-			off += 8
-		}
-		v.minVal = int64(binary.LittleEndian.Uint64(body[off : off+8]))
-		v.maxVal = int64(binary.LittleEndian.Uint64(body[off+8 : off+16]))
-		off += 16
-		if v.minVal > v.maxVal {
-			return nil, ErrALPCorrupt
-		}
-		count := rows
-		if isDelta {
-			count = rows - 1
-		}
-		packedLen := columnbatch.PackedByteLen(count, int(v.width))
-		excPosLen := uint64(v.excCount) * uint64(v.posWidth)
 		excBitsLen := uint64(v.excCount) * 8
-		if uint64(off)+uint64(packedLen)+excPosLen+excBitsLen != uint64(len(body)) {
+		if uint64(off)+excBitsLen != uint64(len(body)) {
 			return nil, ErrALPCorrupt
 		}
-		v.packed = body[off : off+packedLen]
-		off += packedLen
-		v.excPos = body[off : off+int(excPosLen)]
-		off += int(excPosLen)
 		v.excBits = body[off : off+int(excBitsLen)]
-		if !validateExcPositions(v.excPos, v.excCount, rows, v.posWidth) {
-			return nil, ErrALPCorrupt
-		}
 	case ALPModeDecimalRaw:
 		off := 0
 		for range rows {
@@ -532,59 +512,25 @@ func OpenALP(src []byte, dst *ALPView) (rest []byte, err error) {
 			return nil, ErrALPCorrupt
 		}
 	case ALPModeDecimalFOR, ALPModeDecimalDelta:
-		if rows == 0 {
-			return nil, ErrALPCorrupt
-		}
 		isDelta := mode == ALPModeDecimalDelta
-		if isDelta && rows < 2 {
-			return nil, ErrALPCorrupt
-		}
-		hdr := 30 // scale(1)+width(1)+excCount(4)+base(8)+min(8)+max(8)
-		if isDelta {
-			hdr = 38 // +dBase(8)
-		}
-		if len(body) < hdr {
+		if len(body) < 1 {
 			return nil, ErrALPCorrupt
 		}
 		v.scale = body[0]
-		v.width = body[1]
-		excCountU := binary.LittleEndian.Uint32(body[2:6])
-		if v.scale > alpMaxScale || v.width >= 64 || uint64(excCountU) > uint64(rows) {
+		if v.scale > alpMaxScale {
 			return nil, ErrALPCorrupt
 		}
-		v.excCount = int(excCountU)
-		v.base = int64(binary.LittleEndian.Uint64(body[6:14]))
-		off := 14
-		if isDelta {
-			v.dBase = int64(binary.LittleEndian.Uint64(body[off : off+8]))
-			off += 8
+		off, err := parseALPCompressedBody(&v, body, 1, rows, isDelta)
+		if err != nil {
+			return nil, err
 		}
-		v.minVal = int64(binary.LittleEndian.Uint64(body[off : off+8]))
-		v.maxVal = int64(binary.LittleEndian.Uint64(body[off+8 : off+16]))
-		off += 16
-		if v.minVal > v.maxVal {
-			return nil, ErrALPCorrupt
-		}
-		count := rows
-		if isDelta {
-			count = rows - 1
-		}
-		packedLen := columnbatch.PackedByteLen(count, int(v.width))
-		excPosLen := uint64(v.excCount) * uint64(v.posWidth)
 		excLensLen := uint64(v.excCount) * 2
-		if uint64(off)+uint64(packedLen)+excPosLen+excLensLen > uint64(len(body)) {
+		if uint64(off)+excLensLen > uint64(len(body)) {
 			return nil, ErrALPCorrupt
 		}
-		v.packed = body[off : off+packedLen]
-		off += packedLen
-		v.excPos = body[off : off+int(excPosLen)]
-		off += int(excPosLen)
 		v.excLens = body[off : off+int(excLensLen)]
 		off += int(excLensLen)
 		v.excData = body[off:]
-		if !validateExcPositions(v.excPos, v.excCount, rows, v.posWidth) {
-			return nil, ErrALPCorrupt
-		}
 		sum := uint64(0)
 		for i := range v.excCount {
 			sum += uint64(binary.LittleEndian.Uint16(v.excLens[i*2:]))
@@ -598,6 +544,59 @@ func OpenALP(src []byte, dst *ALPView) (rest []byte, err error) {
 
 	*dst = v
 	return src[int(totalLen):], nil
+}
+
+func parseALPCompressedBody(v *ALPView, body []byte, prefixLen, rows int, isDelta bool) (int, error) {
+	if rows == 0 || (isDelta && rows < 2) {
+		return 0, ErrALPCorrupt
+	}
+	hdr := prefixLen + 29 // width(1)+excCount(4)+base(8)+min(8)+max(8)
+	if isDelta {
+		hdr += 8 // +dBase(8)
+	}
+	if len(body) < hdr {
+		return 0, ErrALPCorrupt
+	}
+	v.width = body[prefixLen]
+	excCountU := binary.LittleEndian.Uint32(body[prefixLen+1 : prefixLen+5])
+	if v.width >= 64 || uint64(excCountU) > uint64(rows) {
+		return 0, ErrALPCorrupt
+	}
+	v.excCount = int(excCountU)
+	v.base = int64(binary.LittleEndian.Uint64(body[prefixLen+5 : prefixLen+13]))
+	off, packedLen, excPosLen, err := parseALPFrameHeader(v, body, prefixLen+13, rows, isDelta)
+	if err != nil {
+		return 0, err
+	}
+	if uint64(off)+uint64(packedLen)+excPosLen > uint64(len(body)) {
+		return 0, ErrALPCorrupt
+	}
+	v.packed = body[off : off+packedLen]
+	off += packedLen
+	v.excPos = body[off : off+int(excPosLen)]
+	off += int(excPosLen)
+	if !validateExcPositions(v.excPos, v.excCount, rows, v.posWidth) {
+		return 0, ErrALPCorrupt
+	}
+	return off, nil
+}
+
+func parseALPFrameHeader(v *ALPView, body []byte, off, rows int, isDelta bool) (nextOff, packedLen int, excPosLen uint64, err error) {
+	if isDelta {
+		v.dBase = int64(binary.LittleEndian.Uint64(body[off : off+8]))
+		off += 8
+	}
+	v.minVal = int64(binary.LittleEndian.Uint64(body[off : off+8]))
+	v.maxVal = int64(binary.LittleEndian.Uint64(body[off+8 : off+16]))
+	off += 16
+	if v.minVal > v.maxVal {
+		return 0, 0, 0, ErrALPCorrupt
+	}
+	count := rows
+	if isDelta {
+		count = rows - 1
+	}
+	return off, columnbatch.PackedByteLen(count, int(v.width)), uint64(v.excCount) * uint64(v.posWidth), nil
 }
 
 func validateExcPositions(posBytes []byte, excCount, rows int, pw uint8) bool {
@@ -624,6 +623,26 @@ func (v *ALPView) excPosAt(i int) uint32 {
 	return binary.LittleEndian.Uint32(v.excPos[i*4:])
 }
 
+func (v *ALPView) unpackInt64(isDelta bool, scratch *ALPScratch) []int64 {
+	if scratch == nil {
+		var local ALPScratch
+		scratch = &local
+	}
+	n := v.rows
+	work := alpGrowI64(scratch.decWork, n)
+	scratch.decWork = work
+	if !isDelta {
+		columnbatch.UnpackFORInt64(work, v.packed, v.base, int(v.width))
+		return work
+	}
+	work[0] = v.base
+	columnbatch.UnpackFORInt64(work[1:], v.packed, v.dBase, int(v.width))
+	for i := 1; i < n; i++ {
+		work[i] += work[i-1]
+	}
+	return work
+}
+
 // DecodeALPFloat64Into decodes all float64 values into dst (reusing capacity)
 // using SIMD kernels when GOEXPERIMENT=simd is active. Zero allocs warm.
 func (v *ALPView) DecodeALPFloat64Into(dst []float64, scratch *ALPScratch) ([]float64, error) {
@@ -645,21 +664,7 @@ func (v *ALPView) DecodeALPFloat64Into(dst []float64, scratch *ALPScratch) ([]fl
 		}
 		return dst, nil
 	}
-	if scratch == nil {
-		var local ALPScratch
-		scratch = &local
-	}
-	work := alpGrowI64(scratch.decWork, n)
-	scratch.decWork = work
-	if v.mode == ALPModeFloat64FOR {
-		columnbatch.UnpackFORInt64(work, v.packed, v.base, int(v.width))
-	} else {
-		work[0] = v.base
-		columnbatch.UnpackFORInt64(work[1:], v.packed, v.dBase, int(v.width))
-		for i := 1; i < n; i++ {
-			work[i] += work[i-1]
-		}
-	}
+	work := v.unpackInt64(v.mode == ALPModeFloat64Delta, scratch)
 	alpInt64ToFloat64Impl(dst, work, v.exp, v.fac)
 	for i := range v.excCount {
 		p := v.excPosAt(i)

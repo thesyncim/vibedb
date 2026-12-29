@@ -117,97 +117,8 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		}
 	}
 	if meta := d.catalog.ReplicatedApply; meta != nil {
-		path := d.replicatedApplyPath(meta)
-		file, err := os.OpenFile(path, os.O_RDWR, 0)
-		if os.IsNotExist(err) {
-			return fmt.Errorf(
-				"%w: hidden table %s is missing",
-				ErrReplicatedApplyMismatch, path,
-			)
-		}
-		if err != nil {
-			return err
-		}
-		opened = append(opened, catalogTableOpen{file: file, apply: true})
-		requests = append(requests, durable.TransactionTableOpen{
-			File: file, Options: replicatedApplyDurableOptions(meta.SystemLimits),
-		})
-		capturePath := d.replicatedCapturePath(meta)
-		hasSidecar, hasCaptureMember, sidecarErr := durable.CheckpointGroupHasMember(
-			d.dataDir, driverTransitionCaptureTableName,
-		)
-		captureFile, captureErr := os.OpenFile(capturePath, os.O_RDWR, 0)
-		if os.IsNotExist(captureErr) {
-			if sidecarErr == nil && hasSidecar && hasCaptureMember {
-				return abortFiles(fmt.Errorf(
-					"%w: hidden capture table %s is missing",
-					ErrReplicatedApplyMismatch, capturePath,
-				))
-			}
-		} else if captureErr != nil {
-			return abortFiles(captureErr)
-		} else if sidecarErr == nil && hasSidecar && !hasCaptureMember {
-			// A crash between publishing a lazily created capture file and
-			// atomically adding it to the checkpoint sidecar leaves an empty
-			// generation-1 residue outside the group. Clean only that exact
-			// residue; fail closed on any non-empty or modified file.
-			report, verifyErr := durable.Verify(captureFile)
-			closeErr := captureFile.Close()
-			if verifyErr != nil || closeErr != nil || len(report.Findings) != 0 ||
-				report.Documents != 0 || report.Generation != 1 {
-				return abortFiles(errors.Join(
-					fmt.Errorf("%w: unattached hidden capture table %s", ErrReplicatedApplyMismatch, capturePath),
-					verifyErr, closeErr,
-				))
-			}
-			if rmErr := os.Remove(capturePath); rmErr != nil && !os.IsNotExist(rmErr) {
-				return abortFiles(rmErr)
-			}
-			if rmErr := os.Remove(durable.RecoveryJournalPath(capturePath)); rmErr != nil && !os.IsNotExist(rmErr) {
-				return abortFiles(rmErr)
-			}
-			if syncErr := d.directorySync(d.dataDir); syncErr != nil {
-				return abortFiles(syncErr)
-			}
-		} else {
-			opened = append(opened, catalogTableOpen{file: captureFile, capture: true})
-			requests = append(requests, durable.TransactionTableOpen{
-				File: captureFile, Options: replicatedCaptureDurableOptions(meta.CaptureLimits),
-			})
-		}
-		// Open exactly the added relations the durable membership names. An
-		// entry it does not name belongs to a step past the recovered cut:
-		// the step re-applies and creates the member again, and the group
-		// settles any file its interrupted first attempt left behind.
-		directory, err := readReplicatedRelationDirectory(d.dataDir)
-		if err != nil {
+		if err := d.appendReplicatedApplyOpensLocked(meta, &opened, &requests); err != nil {
 			return abortFiles(err)
-		}
-		d.replicatedRelationDirectory = directory
-		names := make([]string, len(directory))
-		for i := range directory {
-			names[i] = directory[i].Name
-		}
-		var named []bool
-		if len(names) != 0 {
-			if _, named, err = durable.CheckpointGroupNamesMembers(d.dataDir, names); err != nil {
-				return abortFiles(err)
-			}
-		}
-		for i := range directory {
-			entry := &directory[i]
-			if i >= len(named) || !named[i] {
-				continue
-			}
-			file, err := os.OpenFile(d.replicatedRelationPath(entry.Storage), os.O_RDWR, 0)
-			if err != nil {
-				return abortFiles(fmt.Errorf("%w: added relation %q storage: %w",
-					ErrReplicatedApplyMismatch, entry.Name, err))
-			}
-			opened = append(opened, catalogTableOpen{file: file, relation: i + 1})
-			requests = append(requests, durable.TransactionTableOpen{
-				File: file, Options: entry.durableOptions(),
-			})
 		}
 	}
 	var stackNames [linearNameLimit]string
@@ -261,79 +172,198 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			}
 		}
 	}
-	var collections []*durable.Table
-	var txnLog *durable.TxnLog
-	var checkpointGroup *durable.CheckpointGroup
-	var err error
-	if d.catalog.ReplicatedApply != nil {
-		groupNames := make([]string, len(opened))
-		for i, entry := range opened {
-			switch {
-			case entry.apply:
-				groupNames[i] = driverSystemTableName
-			case entry.capture:
-				groupNames[i] = driverTransitionCaptureTableName
-			case entry.relation != 0:
-				groupNames[i] = d.replicatedRelationDirectory[entry.relation-1].Name
-			case entry.name != "":
-				groupNames[i] = entry.name
-			default:
-				return abortFiles(fmt.Errorf(
-					"%w: unsupported checkpoint-group participant",
-					ErrReplicatedApplyMismatch,
-				))
-			}
-		}
-		replicatedCheckpointOpts := durable.CheckpointGroupOptions{
-			CheckpointEvery:       replicatedCheckpointEvery,
-			BufferedJournalWrites: true,
-			OverlaySlotGeometry:   true,
-		}
-		if len(d.schemaTransition) != 0 && !d.schemaMembershipSelected {
-			collections, txnLog, checkpointGroup, err =
-				durable.OpenTablesWithCheckpointMembershipTransition(
-					d.dataDir, txnOptions, requests, groupNames,
-					d.schemaMembership, d.schemaCheckpointAuthority,
-					durable.CheckpointGroupOptions{},
-				)
-		} else if d.replicatedSnapshotRecovery {
-			collections, txnLog, checkpointGroup, err =
-				durable.OpenTablesWithSnapshotCheckpointGroup(
-					d.dataDir, txnOptions, requests, groupNames,
-					driverSystemTableName,
-					replicatedCheckpointOpts,
-				)
-			if errors.Is(err, durable.ErrCheckpointGroupSeedChanged) {
-				err = errors.Join(ErrReplicatedSnapshotStageProof, err)
-			}
-		} else if d.replicatedSeedRecovery {
-			collections, txnLog, checkpointGroup, err =
-				durable.OpenTablesWithSeededCheckpointGroup(
-					d.dataDir, txnOptions, requests, groupNames,
-					driverSystemTableName,
-					replicatedCheckpointOpts,
-				)
-		} else {
-			collections, txnLog, checkpointGroup, err =
-				durable.OpenTablesWithCheckpointGroup(
-					d.dataDir, txnOptions, requests, groupNames,
-					replicatedCheckpointOpts,
-				)
-		}
-		if errors.Is(err, durable.ErrCheckpointGroupMissing) {
-			d.replicatedSeedPending = d.replicatedSeedRecovery
-			collections, txnLog, err = durable.OpenTablesWithTransactions(
-				d.dataDir, txnOptions, requests,
+	collections, txnLog, checkpointGroup, err := d.openCatalogTableBatchLocked(txnOptions, requests, opened)
+	if err != nil {
+		return abortFiles(err)
+	}
+	return d.attachAndValidateOpenedTablesLocked(opened, collections, txnLog, checkpointGroup, &retention)
+}
+
+func (d *database) appendReplicatedApplyOpensLocked(
+	meta *replicatedApplyMeta,
+	opened *[]catalogTableOpen,
+	requests *[]durable.TransactionTableOpen,
+) error {
+	path := d.replicatedApplyPath(meta)
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if os.IsNotExist(err) {
+		return fmt.Errorf(
+			"%w: hidden table %s is missing",
+			ErrReplicatedApplyMismatch, path,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	*opened = append(*opened, catalogTableOpen{file: file, apply: true})
+	*requests = append(*requests, durable.TransactionTableOpen{
+		File: file, Options: replicatedApplyDurableOptions(meta.SystemLimits),
+	})
+	capturePath := d.replicatedCapturePath(meta)
+	hasSidecar, hasCaptureMember, sidecarErr := durable.CheckpointGroupHasMember(
+		d.dataDir, driverTransitionCaptureTableName,
+	)
+	captureFile, captureErr := os.OpenFile(capturePath, os.O_RDWR, 0)
+	if os.IsNotExist(captureErr) {
+		if sidecarErr == nil && hasSidecar && hasCaptureMember {
+			return fmt.Errorf(
+				"%w: hidden capture table %s is missing",
+				ErrReplicatedApplyMismatch, capturePath,
 			)
 		}
+	} else if captureErr != nil {
+		return captureErr
+	} else if sidecarErr == nil && hasSidecar && !hasCaptureMember {
+		// A crash between publishing a lazily created capture file and
+		// atomically adding it to the checkpoint sidecar leaves an empty
+		// generation-1 residue outside the group. Clean only that exact
+		// residue; fail closed on any non-empty or modified file.
+		report, verifyErr := durable.Verify(captureFile)
+		closeErr := captureFile.Close()
+		if verifyErr != nil || closeErr != nil || len(report.Findings) != 0 ||
+			report.Documents != 0 || report.Generation != 1 {
+			return errors.Join(
+				fmt.Errorf("%w: unattached hidden capture table %s", ErrReplicatedApplyMismatch, capturePath),
+				verifyErr, closeErr,
+			)
+		}
+		if rmErr := os.Remove(capturePath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return rmErr
+		}
+		if rmErr := os.Remove(durable.RecoveryJournalPath(capturePath)); rmErr != nil && !os.IsNotExist(rmErr) {
+			return rmErr
+		}
+		if syncErr := d.directorySync(d.dataDir); syncErr != nil {
+			return syncErr
+		}
 	} else {
+		*opened = append(*opened, catalogTableOpen{file: captureFile, capture: true})
+		*requests = append(*requests, durable.TransactionTableOpen{
+			File: captureFile, Options: replicatedCaptureDurableOptions(meta.CaptureLimits),
+		})
+	}
+	// Open exactly the added relations the durable membership names.
+	directory, err := readReplicatedRelationDirectory(d.dataDir)
+	if err != nil {
+		return err
+	}
+	d.replicatedRelationDirectory = directory
+	names := make([]string, len(directory))
+	for i := range directory {
+		names[i] = directory[i].Name
+	}
+	var named []bool
+	if len(names) != 0 {
+		if _, named, err = durable.CheckpointGroupNamesMembers(d.dataDir, names); err != nil {
+			return err
+		}
+	}
+	for i := range directory {
+		entry := &directory[i]
+		if i >= len(named) || !named[i] {
+			continue
+		}
+		file, err := os.OpenFile(d.replicatedRelationPath(entry.Storage), os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("%w: added relation %q storage: %w",
+				ErrReplicatedApplyMismatch, entry.Name, err)
+		}
+		*opened = append(*opened, catalogTableOpen{file: file, relation: i + 1})
+		*requests = append(*requests, durable.TransactionTableOpen{
+			File: file, Options: entry.durableOptions(),
+		})
+	}
+	return nil
+}
+
+func (d *database) openCatalogTableBatchLocked(
+	txnOptions durable.TxnLogOptions,
+	requests []durable.TransactionTableOpen,
+	opened []catalogTableOpen,
+) ([]*durable.Table, *durable.TxnLog, *durable.CheckpointGroup, error) {
+	if d.catalog.ReplicatedApply == nil {
+		collections, txnLog, err := durable.OpenTablesWithTransactions(
+			d.dataDir, txnOptions, requests,
+		)
+		return collections, txnLog, nil, err
+	}
+	groupNames := make([]string, len(opened))
+	for i, entry := range opened {
+		switch {
+		case entry.apply:
+			groupNames[i] = driverSystemTableName
+		case entry.capture:
+			groupNames[i] = driverTransitionCaptureTableName
+		case entry.relation != 0:
+			groupNames[i] = d.replicatedRelationDirectory[entry.relation-1].Name
+		case entry.name != "":
+			groupNames[i] = entry.name
+		default:
+			return nil, nil, nil, fmt.Errorf(
+				"%w: unsupported checkpoint-group participant",
+				ErrReplicatedApplyMismatch,
+			)
+		}
+	}
+	replicatedCheckpointOpts := durable.CheckpointGroupOptions{
+		CheckpointEvery:       replicatedCheckpointEvery,
+		BufferedJournalWrites: true,
+		OverlaySlotGeometry:   true,
+	}
+	var (
+		collections     []*durable.Table
+		txnLog          *durable.TxnLog
+		checkpointGroup *durable.CheckpointGroup
+		err             error
+	)
+	switch {
+	case len(d.schemaTransition) != 0 && !d.schemaMembershipSelected:
+		collections, txnLog, checkpointGroup, err =
+			durable.OpenTablesWithCheckpointMembershipTransition(
+				d.dataDir, txnOptions, requests, groupNames,
+				d.schemaMembership, d.schemaCheckpointAuthority,
+				durable.CheckpointGroupOptions{},
+			)
+	case d.replicatedSnapshotRecovery:
+		collections, txnLog, checkpointGroup, err =
+			durable.OpenTablesWithSnapshotCheckpointGroup(
+				d.dataDir, txnOptions, requests, groupNames,
+				driverSystemTableName,
+				replicatedCheckpointOpts,
+			)
+		if errors.Is(err, durable.ErrCheckpointGroupSeedChanged) {
+			err = errors.Join(ErrReplicatedSnapshotStageProof, err)
+		}
+	case d.replicatedSeedRecovery:
+		collections, txnLog, checkpointGroup, err =
+			durable.OpenTablesWithSeededCheckpointGroup(
+				d.dataDir, txnOptions, requests, groupNames,
+				driverSystemTableName,
+				replicatedCheckpointOpts,
+			)
+	default:
+		collections, txnLog, checkpointGroup, err =
+			durable.OpenTablesWithCheckpointGroup(
+				d.dataDir, txnOptions, requests, groupNames,
+				replicatedCheckpointOpts,
+			)
+	}
+	if errors.Is(err, durable.ErrCheckpointGroupMissing) {
+		d.replicatedSeedPending = d.replicatedSeedRecovery
 		collections, txnLog, err = durable.OpenTablesWithTransactions(
 			d.dataDir, txnOptions, requests,
 		)
 	}
-	if err != nil {
-		return abortFiles(err)
-	}
+	return collections, txnLog, checkpointGroup, err
+}
+
+func (d *database) attachAndValidateOpenedTablesLocked(
+	opened []catalogTableOpen,
+	collections []*durable.Table,
+	txnLog *durable.TxnLog,
+	checkpointGroup *durable.CheckpointGroup,
+	retention *startupRetention,
+) error {
 	// Transfer every successful batch-open resource before the first fallible
 	// profile or catalog-mirror validation. Failed-open teardown then owns the
 	// complete set and cannot leak a later table or the transaction log.
@@ -365,8 +395,6 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		entry.table.file = entry.file
 		entry.table.collection = collection
 		entry.table.attachSQLTypedTupleSchema()
-		// After a crash the publisher may reconnect after ordinary SQL
-		// writers. Preserve the journal path for recovered columnar redo.
 		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil {
 			recoveredImage = recoveredImage || collection.CanRecoverFold()
 			if entry.table.isColumnar() && (collection.HasRecoveredImage() || collection.LiveReplayWindow()) {

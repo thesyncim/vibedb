@@ -111,6 +111,19 @@ type applyOptions struct {
 	cancel           *CancelFlag
 }
 
+func normalizeApplyLimit[T ~int | ~int64](value, def T, name string) (T, error) {
+	if value == 0 {
+		return def, nil
+	}
+	if value < -1 {
+		return 0, fmt.Errorf(
+			"query: apply %s must be -1, zero, or positive, got %d: %w",
+			name, value, ErrApplyConfig,
+		)
+	}
+	return value, nil
+}
+
 func normalizeApplyOptions(options ApplyOptions) (applyOptions, error) {
 	if !options.Kind.valid() {
 		return applyOptions{}, fmt.Errorf(
@@ -134,23 +147,13 @@ func normalizeApplyOptions(options ApplyOptions) (applyOptions, error) {
 			options.Memoization, ErrApplyConfig,
 		)
 	}
-	rows := options.MaxRows
-	if rows == 0 {
-		rows = DefaultApplyRows
-	} else if rows < -1 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply MaxRows must be -1, zero, or positive, got %d: %w",
-			rows, ErrApplyConfig,
-		)
+	rows, err := normalizeApplyLimit(options.MaxRows, DefaultApplyRows, "MaxRows")
+	if err != nil {
+		return applyOptions{}, err
 	}
-	bytes := options.MaxBytes
-	if bytes == 0 {
-		bytes = DefaultApplyBytes
-	} else if bytes < -1 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply MaxBytes must be -1, zero, or positive, got %d: %w",
-			bytes, ErrApplyConfig,
-		)
+	bytes, err := normalizeApplyLimit(options.MaxBytes, DefaultApplyBytes, "MaxBytes")
+	if err != nil {
+		return applyOptions{}, err
 	}
 	if rows < 0 && bytes < 0 {
 		return applyOptions{}, fmt.Errorf(
@@ -158,23 +161,13 @@ func normalizeApplyOptions(options ApplyOptions) (applyOptions, error) {
 			ErrApplyConfig,
 		)
 	}
-	cacheEntries := options.MaxCacheEntries
-	if cacheEntries == 0 {
-		cacheEntries = DefaultApplyCacheEntries
-	} else if cacheEntries < -1 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply MaxCacheEntries must be -1, zero, or positive, got %d: %w",
-			cacheEntries, ErrApplyConfig,
-		)
+	cacheEntries, err := normalizeApplyLimit(options.MaxCacheEntries, DefaultApplyCacheEntries, "MaxCacheEntries")
+	if err != nil {
+		return applyOptions{}, err
 	}
-	cacheBytes := options.MaxCacheBytes
-	if cacheBytes == 0 {
-		cacheBytes = DefaultApplyCacheBytes
-	} else if cacheBytes < -1 {
-		return applyOptions{}, fmt.Errorf(
-			"query: apply MaxCacheBytes must be -1, zero, or positive, got %d: %w",
-			cacheBytes, ErrApplyConfig,
-		)
+	cacheBytes, err := normalizeApplyLimit(options.MaxCacheBytes, DefaultApplyCacheBytes, "MaxCacheBytes")
+	if err != nil {
+		return applyOptions{}, err
 	}
 	if options.Memoization == ApplyMemoizationExact &&
 		cacheEntries < 0 && cacheBytes < 0 {
@@ -658,18 +651,7 @@ func (k *ApplyKernel) publishRight(
 			k.outputCells[leftColumns+column] = relation.cell(rightRow, column)
 		}
 		payload := saturatedBytes(k.leftPayload, relation.rowPayload(rightRow))
-		rowBytes := recursiveRowRetainedBytes(k.result.columns, payload)
-		if payload == math.MaxInt64 || rowBytes == math.MaxInt64 {
-			return ErrApplySize
-		}
-		if !reserved {
-			if err := k.admitOutput(rowBytes); err != nil {
-				return err
-			}
-		}
-		if err := k.result.appendMeasuredRow(
-			k.outputCells, payload, k.options.cancel,
-		); err != nil {
+		if err := k.appendOutputRow(payload, reserved); err != nil {
 			return err
 		}
 	}
@@ -687,6 +669,17 @@ func (k *ApplyKernel) publishNullExtended(reserved bool) error {
 	}
 	nullPayload := saturatedProduct(int64(k.options.rightColumns), int64(len(nullBytes)))
 	payload := saturatedBytes(k.leftPayload, nullPayload)
+	if err := k.appendOutputRow(payload, reserved); err != nil {
+		return err
+	}
+	if reserved {
+		k.pendingRows = 0
+		k.pendingBytes = 0
+	}
+	return k.options.cancel.err()
+}
+
+func (k *ApplyKernel) appendOutputRow(payload int64, reserved bool) error {
 	rowBytes := recursiveRowRetainedBytes(k.result.columns, payload)
 	if payload == math.MaxInt64 || rowBytes == math.MaxInt64 {
 		return ErrApplySize
@@ -696,14 +689,7 @@ func (k *ApplyKernel) publishNullExtended(reserved bool) error {
 			return err
 		}
 	}
-	if err := k.result.appendMeasuredRow(k.outputCells, payload, k.options.cancel); err != nil {
-		return err
-	}
-	if reserved {
-		k.pendingRows = 0
-		k.pendingBytes = 0
-	}
-	return k.options.cancel.err()
+	return k.result.appendMeasuredRow(k.outputCells, payload, k.options.cancel)
 }
 
 func (spool *recursiveSpool) rowPayload(row int) int64 {
@@ -741,6 +727,18 @@ func (k *ApplyKernel) Release() {
 	k.appender = ApplyRightAppender{}
 }
 
+func applyTupleCell(cells []Cell, column int) Cell {
+	if column < 0 || column >= len(cells) {
+		return nullCell()
+	}
+	return cells[column]
+}
+
+func applyTupleMissing(cells []Cell, column int) bool {
+	return column >= 0 && column < len(cells) &&
+		cells[column].kind == TypeNull && cells[column].flag&cellMissing != 0
+}
+
 // ApplyLeftRow is the current left tuple passed to Bind.
 type ApplyLeftRow struct{ cells []Cell }
 
@@ -748,18 +746,10 @@ type ApplyLeftRow struct{ cells []Cell }
 func (r ApplyLeftRow) Columns() int { return len(r.cells) }
 
 // Cell returns a borrowed cell or SQL NULL for an invalid ordinal.
-func (r ApplyLeftRow) Cell(column int) Cell {
-	if column < 0 || column >= len(r.cells) {
-		return nullCell()
-	}
-	return r.cells[column]
-}
+func (r ApplyLeftRow) Cell(column int) Cell { return applyTupleCell(r.cells, column) }
 
 // Missing reports whether a NULL came from an absent JSON path.
-func (r ApplyLeftRow) Missing(column int) bool {
-	return column >= 0 && column < len(r.cells) &&
-		r.cells[column].kind == TypeNull && r.cells[column].flag&cellMissing != 0
-}
+func (r ApplyLeftRow) Missing(column int) bool { return applyTupleMissing(r.cells, column) }
 
 // ApplyParameters is the immutable positional tuple passed to Right.
 type ApplyParameters struct{ cells []Cell }
@@ -768,18 +758,10 @@ type ApplyParameters struct{ cells []Cell }
 func (p ApplyParameters) Columns() int { return len(p.cells) }
 
 // Cell returns a borrowed parameter or SQL NULL for an invalid ordinal.
-func (p ApplyParameters) Cell(column int) Cell {
-	if column < 0 || column >= len(p.cells) {
-		return nullCell()
-	}
-	return p.cells[column]
-}
+func (p ApplyParameters) Cell(column int) Cell { return applyTupleCell(p.cells, column) }
 
 // Missing reports whether a NULL parameter came from an absent JSON path.
-func (p ApplyParameters) Missing(column int) bool {
-	return column >= 0 && column < len(p.cells) &&
-		p.cells[column].kind == TypeNull && p.cells[column].flag&cellMissing != 0
-}
+func (p ApplyParameters) Missing(column int) bool { return applyTupleMissing(p.cells, column) }
 
 // ApplyParameterBinder emits one positional parameter tuple during Bind.
 type ApplyParameterBinder struct {
@@ -834,6 +816,16 @@ func (b *ApplyParameterBinder) Checkpoint() error {
 	return b.err
 }
 
+func finishApplyCallbackErr(primary, callbackErr error) error {
+	if primary != nil && callbackErr != nil && !errors.Is(callbackErr, primary) {
+		return errors.Join(callbackErr, primary)
+	}
+	if primary != nil {
+		return primary
+	}
+	return callbackErr
+}
+
 func (b *ApplyParameterBinder) finish(callbackErr error) error {
 	b.active = false
 	bindErr := b.err
@@ -843,13 +835,7 @@ func (b *ApplyParameterBinder) finish(callbackErr error) error {
 			Got:     len(b.kernel.parameterCells),
 		}
 	}
-	if bindErr != nil && callbackErr != nil && !errors.Is(callbackErr, bindErr) {
-		return errors.Join(callbackErr, bindErr)
-	}
-	if bindErr != nil {
-		return bindErr
-	}
-	return callbackErr
+	return finishApplyCallbackErr(bindErr, callbackErr)
 }
 
 // ApplyRightAppender owns right rows emitted during Right.
@@ -896,14 +882,7 @@ func (a *ApplyRightAppender) Checkpoint() error {
 
 func (a *ApplyRightAppender) finish(callbackErr error) error {
 	a.active = false
-	emitErr := a.err
-	if emitErr != nil && callbackErr != nil && !errors.Is(callbackErr, emitErr) {
-		return errors.Join(callbackErr, emitErr)
-	}
-	if emitErr != nil {
-		return emitErr
-	}
-	return callbackErr
+	return finishApplyCallbackErr(a.err, callbackErr)
 }
 
 // ApplyResult is the complete left-major physical relation. It borrows its

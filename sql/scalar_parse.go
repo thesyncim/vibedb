@@ -204,6 +204,13 @@ func (p *Parser) parseSelectPredicate() (*ScalarExpr, error) {
 	return p.newScalarPredicate(pred, pos), nil
 }
 
+func (p *Parser) continueScalarPredicate(expr *ScalarExpr) (*ScalarExpr, error) {
+	if expr.Kind == ScalarPath && expr.Path != nil {
+		return p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
+	}
+	return p.continueSelectPredicate(ResultColumn{Pos: expr.Pos}, expr)
+}
+
 func (p *Parser) continueSelectPredicate(
 	leftCol ResultColumn,
 	leftScalar *ScalarExpr,
@@ -713,12 +720,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 			return nil, err
 		}
 		if ctx != scalarUpdate && p.booleanContinues() {
-			if expr.Kind == ScalarPath && expr.Path != nil {
-				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
-			} else {
-				expr, err = p.continueSelectPredicate(ResultColumn{Pos: expr.Pos}, expr)
-			}
-			if err != nil {
+			if expr, err = p.continueScalarPredicate(expr); err != nil {
 				return nil, err
 			}
 		}

@@ -75,17 +75,21 @@ type PAXTableStats struct {
 	CompressionRatio float64
 }
 
+type paxBlockSet struct {
+	sealed     []paxblock.Block
+	sealedOffs []int
+	hot        *paxblock.Block
+}
+
 // PAXSnapshot is an immutable point-in-time view over a PAXTable's sealed
 // compressed blocks and an optional cloned hot tail block.
 //
 // Sealed blocks are shared zero-copy across snapshots and safe for concurrent
 // read-only access when callers supply independent QueryScratch instances.
 type PAXSnapshot struct {
-	schema     []PAXColSpec
-	pkCol      int
-	sealed     []paxblock.Block // immutable compressed PAX1 blocks
-	sealedOffs []int            // prefix sums: len == len(sealed)+1
-	hot        *paxblock.Block  // cloned hot tail snapshot, or nil
+	schema []PAXColSpec
+	pkCol  int
+	paxBlockSet
 	sealedRows int
 	totalRows  int
 	stats      PAXTableStats
@@ -125,27 +129,33 @@ type PAXTable struct {
 	snapCache atomic.Pointer[PAXSnapshot]
 }
 
+var inMemToPAXKind = [...]paxblock.ColKind{
+	InMemColInt64:      paxblock.ColInt64,
+	InMemColFloat64:    paxblock.ColFloat64,
+	InMemColBool:       paxblock.ColBool,
+	InMemColDictString: paxblock.ColBytes,
+}
+
+var paxToInMemKind = [...]InMemColKind{
+	paxblock.ColInt64:   InMemColInt64,
+	paxblock.ColFloat64: InMemColFloat64,
+	paxblock.ColBool:    InMemColBool,
+	paxblock.ColBytes:   InMemColDictString,
+}
+
 // Compact kind conversions between InMemColKind, paxblock.ColKind, and colview.ColKind.
 func inMemKindToPAX(k InMemColKind) (paxblock.ColKind, bool) {
 	if k >= InMemColInt64 && k <= InMemColDictString {
-		return [...]paxblock.ColKind{paxblock.ColInt64, paxblock.ColFloat64, paxblock.ColBool, paxblock.ColBytes}[k-InMemColInt64], true
+		return inMemToPAXKind[k], true
 	}
 	return 0, false
 }
 
 func paxKindToInMem(k paxblock.ColKind) InMemColKind {
-	switch k {
-	case paxblock.ColInt64:
-		return InMemColInt64
-	case paxblock.ColFloat64:
-		return InMemColFloat64
-	case paxblock.ColBool:
-		return InMemColBool
-	case paxblock.ColBytes:
-		return InMemColDictString
-	default:
-		return 0
+	if int(k) < len(paxToInMemKind) {
+		return paxToInMemKind[k]
 	}
+	return 0
 }
 
 func paxKindToColView(k paxblock.ColKind) colview.ColKind {
@@ -338,22 +348,7 @@ func (t *PAXTable) InsertRow(cells []PAXCell) error {
 		return err
 	}
 	for c, cs := range t.schema {
-		cell := cells[c]
-		if cell.Null {
-			err = t.hot.SetNull(c, row)
-		} else {
-			switch cs.Kind {
-			case paxblock.ColInt64:
-				err = t.hot.SetInt64(c, row, cell.I64)
-			case paxblock.ColFloat64:
-				err = t.hot.SetFloat64(c, row, cell.F64)
-			case paxblock.ColBool:
-				err = t.hot.SetBool(c, row, cell.Bool)
-			case paxblock.ColBytes:
-				err = t.hot.SetBytes(c, row, cell.Bytes)
-			}
-		}
-		if err != nil {
+		if err = setPAXHotCell(t.hot, c, row, cs.Kind, cells[c]); err != nil {
 			return err
 		}
 	}
@@ -441,14 +436,12 @@ func (t *PAXTable) Snapshot() *PAXSnapshot {
 			q.Reset()
 			return true
 		}),
-		schema:     t.schema,
-		pkCol:      t.pkCol,
-		sealed:     t.sealed,
-		sealedOffs: t.sealedOffs,
-		hot:        hotClone,
-		sealedRows: t.sealedRows,
-		totalRows:  t.sealedRows + hotRows,
-		stats:      t.statsLocked(),
+		schema:      t.schema,
+		pkCol:       t.pkCol,
+		paxBlockSet: paxBlockSet{sealed: t.sealed, sealedOffs: t.sealedOffs, hot: hotClone},
+		sealedRows:  t.sealedRows,
+		totalRows:   t.sealedRows + hotRows,
+		stats:       t.statsLocked(),
 	}
 	t.snapCache.Store(snap)
 	return snap
@@ -490,6 +483,24 @@ func (t *PAXTable) cloneHotLocked() (*paxblock.Block, error) {
 		}
 	}
 	return dst, nil
+}
+
+func setPAXHotCell(dst *paxblock.Block, col, row int, kind paxblock.ColKind, cell PAXCell) error {
+	if cell.Null {
+		return dst.SetNull(col, row)
+	}
+	switch kind {
+	case paxblock.ColInt64:
+		return dst.SetInt64(col, row, cell.I64)
+	case paxblock.ColFloat64:
+		return dst.SetFloat64(col, row, cell.F64)
+	case paxblock.ColBool:
+		return dst.SetBool(col, row, cell.Bool)
+	case paxblock.ColBytes:
+		return dst.SetBytes(col, row, cell.Bytes)
+	default:
+		return nil
+	}
 }
 
 func paxHotNull(blk *paxblock.Block, col, row int) bool {

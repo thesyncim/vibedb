@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -123,6 +124,168 @@ func buildViewMeta[T *table | *tempTable](
 	)
 }
 
+func duplicateViewOutputError(name, output string, positionBase int) error {
+	return rebaseViewDefinitionError(fmt.Errorf(
+		"%w: view %q output %q appears more than once; use an explicit view column list",
+		ErrDuplicateViewColumn, name, output,
+	), positionBase)
+}
+
+func newMaterializedViewMeta(definition *sqlast.CreateViewStmt, outputs []string) (*tableMeta, vibejson.CompiledPointer, error) {
+	primary, err := vibejson.CompilePointer(matViewPrimaryKey)
+	if err != nil {
+		return nil, vibejson.CompiledPointer{}, fmt.Errorf("vibedb: compile materialized view key pointer: %w", err)
+	}
+	meta := &tableMeta{
+		PrimaryKey: matViewPrimaryKey,
+		MaterializedView: &materializedViewMeta{
+			Query:     strings.Clone(definition.QuerySQL),
+			Columns:   cloneStringSlice(definition.Columns),
+			Outputs:   cloneStringSlice(outputs),
+			Populated: !definition.WithNoData,
+		},
+	}
+	return meta, primary, nil
+}
+
+func isTableMatView(t *table) bool         { return t != nil && t.meta.isMaterializedView() }
+func isTempMatView(t *tempTable) bool      { return t != nil && t.materialization != nil }
+func identityTable(t *table) *table        { return t }
+func tempTableWrapper(t *tempTable) *table { return t.asTableWrapper() }
+
+func checkCreateMatViewName[T *table | *tempTable](
+	def *sqlast.CreateViewStmt,
+	tables *nameTable[T],
+	views *nameTable[*viewMeta],
+	graphs *nameTable[*propertyGraphMeta],
+	isMatView func(T) bool,
+) (skip bool, err error) {
+	name := def.Name
+	if tbl, exists := tables.find(name); exists {
+		if isMatView(tbl) && def.IfNotExists {
+			return true, nil
+		}
+		if !isMatView(tbl) {
+			return false, fmt.Errorf("%w: relation %q is a table", ErrMaterializedViewExists, name)
+		}
+		return false, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
+	}
+	if _, exists := views.find(name); exists {
+		return false, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
+	}
+	if graphs != nil {
+		if _, exists := graphs.find(name); exists {
+			return false, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
+		}
+	}
+	return false, nil
+}
+
+func checkDropMatViewTarget[T *table | *tempTable](
+	drop *sqlast.DropViewStmt,
+	tables *nameTable[T],
+	views *nameTable[*viewMeta],
+	graphExists bool,
+	isMatView func(T) bool,
+) (tbl T, exists bool, err error) {
+	if graphExists {
+		return tbl, false, wrongPropertyGraphObjectType("DROP MATERIALIZED VIEW", drop.Name, drop.Pos)
+	}
+	if _, viewExists := views.find(drop.Name); viewExists {
+		return tbl, false, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "view")
+	}
+	tbl, exists = tables.find(drop.Name)
+	if !exists {
+		if drop.IfExists {
+			return tbl, false, nil
+		}
+		return tbl, false, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, drop.Name)
+	}
+	if !isMatView(tbl) {
+		return tbl, false, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "table")
+	}
+	return tbl, true, nil
+}
+
+func checkRefreshMatViewTarget[T *table | *tempTable](
+	refresh *sqlast.RefreshMaterializedViewStmt,
+	tables *nameTable[T],
+	views *nameTable[*viewMeta],
+	graphExists bool,
+	isMatView func(T) bool,
+) (tbl T, err error) {
+	if _, viewExists := views.find(refresh.Name); viewExists {
+		return tbl, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
+	}
+	if graphExists {
+		return tbl, wrongPropertyGraphObjectType("REFRESH MATERIALIZED VIEW", refresh.Name, refresh.Pos)
+	}
+	tbl, exists := tables.find(refresh.Name)
+	if !exists {
+		return tbl, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
+	}
+	if !isMatView(tbl) {
+		return tbl, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "table")
+	}
+	return tbl, nil
+}
+
+func checkDropViewTarget[T *table | *tempTable](
+	drop *sqlast.DropViewStmt,
+	tables *nameTable[T],
+	views *nameTable[*viewMeta],
+	graphExists bool,
+	wrap func(T) *table,
+) (exists bool, err error) {
+	if graphExists {
+		return false, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
+	}
+	if tbl, tableExists := tables.find(drop.Name); tableExists {
+		return false, wrongDropViewObjectType(drop.Name, drop.Pos, wrap(tbl))
+	}
+	if _, exists = views.find(drop.Name); !exists {
+		if drop.IfExists {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: %q", ErrViewNotFound, drop.Name)
+	}
+	return true, nil
+}
+
+func checkNewViewCount(orReplace bool, name string, count int) error {
+	if err := checkCatalogViewCount(count); err != nil {
+		prefix := "CREATE VIEW"
+		if orReplace {
+			prefix = "CREATE OR REPLACE VIEW"
+		}
+		return fmt.Errorf("vibedb: %s %q: %w", prefix, name, err)
+	}
+	return nil
+}
+
+func validateAnalyzeTarget(tableName string, pos int, columns []string, isView bool, tblMeta *tableMeta, tableExists, checkUnpopulated bool) error {
+	if isView {
+		return &wrongObjectTypeError{
+			operation: "ANALYZE",
+			name:      tableName,
+			actual:    "view",
+			expected:  "table",
+			hint:      "ordinary views have no physical storage to analyze",
+			pos:       pos,
+		}
+	}
+	if !tableExists {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
+	}
+	if checkUnpopulated && tblMeta.isUnpopulatedMatView() {
+		return fmt.Errorf(
+			"%w: %q; run REFRESH MATERIALIZED VIEW before ANALYZE",
+			ErrMaterializedViewNotPopulated, tableName,
+		)
+	}
+	return validateAnalyzeColumns(tableName, tblMeta, columns)
+}
+
 func buildViewMetaWithResolver[T *table | *tempTable](
 	ctx context.Context,
 	cancel *query.CancelFlag,
@@ -184,20 +347,14 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 		if len(outputs) > 16 {
 			if !seenOutputs.AddString(outputs[i]) {
 				prepared.Release()
-				return nil, rebaseViewDefinitionError(fmt.Errorf(
-					"%w: view %q output %q appears more than once; use an explicit view column list",
-					ErrDuplicateViewColumn, name, outputs[i],
-				), positionBase)
+				return nil, duplicateViewOutputError(name, outputs[i], positionBase)
 			}
 			continue
 		}
 		for previous := 0; previous < i; previous++ {
 			if outputs[previous] == outputs[i] {
 				prepared.Release()
-				return nil, rebaseViewDefinitionError(fmt.Errorf(
-					"%w: view %q output %q appears more than once; use an explicit view column list",
-					ErrDuplicateViewColumn, name, outputs[i],
-				), positionBase)
+				return nil, duplicateViewOutputError(name, outputs[i], positionBase)
 			}
 		}
 	}

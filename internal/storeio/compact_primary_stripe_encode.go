@@ -341,33 +341,299 @@ func appendShapeRankTable(
 	return payload
 }
 
+func (scratch *compactPrimaryBuildScratch) planSingletonRawRemap(
+	builder *UnifiedPrimaryLeafBuilder,
+	counts []uint16,
+	shapeCount, restarts int,
+) (outShapeCount int, remapped bool) {
+	scratch.shapeRemap = scratch.shapeRemap[:0]
+	scratch.shapeRaw = scratch.shapeRaw[:0]
+	if builder.opaqueValues || builder.vrt1Shape != 0 || shapeCount <= 1 {
+		return shapeCount, false
+	}
+	existingRaw, eligible, saved := -1, 0, 0
+	for shape := range shapeCount {
+		if counts[shape] == 0 {
+			continue
+		}
+		plan := &builder.shapes[shape]
+		if plan.holes == 1 && plan.staticBytes == 0 {
+			existingRaw = shape
+			continue
+		}
+		if counts[shape] != 1 {
+			continue
+		}
+		if dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) + 2*restarts + compactStreamHeader*plan.holes; dedicated > 2 {
+			eligible++
+			saved += dedicated - 2
+		}
+	}
+	sharedFixed := 4 + compactPrimaryShapeHeader + 16 + 2*restarts + compactStreamHeader
+	if existingRaw >= 0 {
+		sharedFixed = 0
+	}
+	if (eligible < 2 && !(existingRaw >= 0 && eligible > 0)) || saved <= sharedFixed {
+		return shapeCount, false
+	}
+	scratch.shapeRemap = slices.Grow(scratch.shapeRemap[:0], shapeCount)[:shapeCount]
+	scratch.shapeRaw = slices.Grow(scratch.shapeRaw[:0], shapeCount)[:shapeCount]
+	clear(scratch.shapeRaw)
+	sharedRawOut, out := -1, 0
+	for shape := range shapeCount {
+		if counts[shape] == 0 {
+			scratch.shapeRemap[shape] = -1
+			continue
+		}
+		plan := &builder.shapes[shape]
+		isRaw := plan.holes == 1 && plan.staticBytes == 0
+		if !isRaw && counts[shape] == 1 {
+			dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) + 2*restarts + compactStreamHeader*plan.holes
+			isRaw = dedicated > 2
+		}
+		if isRaw {
+			if sharedRawOut < 0 {
+				sharedRawOut = out
+				scratch.shapeRaw[out] = true
+				out++
+			}
+			scratch.shapeRemap[shape] = int32(sharedRawOut)
+			continue
+		}
+		scratch.shapeRemap[shape] = int32(out)
+		out++
+	}
+	return out, true
+}
+
+func (scratch *compactPrimaryBuildScratch) encodeRawRemappedShape(
+	payload []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	shapeRows []uint16,
+	rowCount, entryStart, outShape, shapeDataStart int,
+	hasStructural, hasTableDict *bool,
+) ([]byte, error) {
+	binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
+	binary.LittleEndian.PutUint16(payload[entryStart+4:], 1)
+	templateStart := len(payload)
+	payload = appendZeroBytes(payload, 8+2*4)
+	binary.LittleEndian.PutUint16(payload[templateStart:], 1)
+	binary.LittleEndian.PutUint32(payload[entryStart+8:], 16)
+	streamsStart := len(payload)
+	scratch.rawDocs = scratch.rawDocs[:0]
+	scratch.rawEnds = slices.Grow(scratch.rawEnds[:0], len(shapeRows))[:0]
+	for _, encodedRow := range shapeRows {
+		rowIndex := int(encodedRow)
+		row := &builder.rows[rowIndex]
+		origPlan := &builder.shapes[row.shape]
+		if origPlan.template != nil {
+			scratch.rawDocs = appendCanonicalFromTemplate(
+				scratch.rawDocs, origPlan.template, builder.heap, builder.spans[row.spanStart:row.spanEnd],
+			)
+		} else if origPlan.holes == 1 && origPlan.staticBytes == 0 {
+			span := builder.spans[row.spanStart]
+			scratch.rawDocs = append(scratch.rawDocs, builder.canonicalOf(rowIndex)[span.Start:span.End]...)
+		} else {
+			scratch.rawDocs = append(scratch.rawDocs, builder.canonicalOf(rowIndex)...)
+		}
+		scratch.rawEnds = append(scratch.rawEnds, uint32(len(scratch.rawDocs)))
+	}
+	scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
+	prev := uint32(0)
+	for ordinal, end := range scratch.rawEnds {
+		scratch.streamValues[ordinal] = scratch.rawDocs[prev:end]
+		prev = end
+	}
+	stream := scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount)
+	*hasStructural = *hasStructural || stream.kind == compactStreamStructural
+	*hasTableDict = *hasTableDict || stream.kind == compactStreamDictFSST
+	var err error
+	payload, err = stream.appendBinary(payload)
+	if err != nil {
+		return nil, err
+	}
+	binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
+	binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+outShape*4:], uint32(len(payload)-shapeDataStart))
+	return payload, nil
+}
+
+func (scratch *compactPrimaryBuildScratch) findShapeFSSTHints(
+	templateRaw []byte, outShape, holes int,
+) (hintStreamRaw []byte, hintRows int, hintActive bool, bulkSlot *bulkShapeFSSTCache) {
+	if hv := scratch.stream.fsstHintView; hv != nil {
+		if he, ok := hv.shapeEntry(outShape); ok && he.template.holes == holes && bytes.Equal(he.template.raw, templateRaw) {
+			return he.streamRaw, he.rows, true, nil
+		}
+		for hi := range hv.shapeCount {
+			if hi == outShape {
+				continue
+			}
+			if he, ok := hv.shapeEntry(hi); ok && he.template.holes == holes && bytes.Equal(he.template.raw, templateRaw) {
+				return he.streamRaw, he.rows, true, nil
+			}
+		}
+	}
+	if scratch.bulkFSSTEnabled {
+		for si := range scratch.bulkShapeHints {
+			c := &scratch.bulkShapeHints[si]
+			if len(c.template) == 0 {
+				c.template = append(c.template[:0], templateRaw...)
+				c.skipMask = 0
+				for hi := range c.hints {
+					c.hints[hi] = c.hints[hi][:0]
+				}
+				return nil, 0, false, c
+			}
+			if bytes.Equal(c.template, templateRaw) {
+				return nil, 0, false, c
+			}
+		}
+	}
+	return nil, 0, false, nil
+}
+
+func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
+	payload []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	plan *unifiedPrimaryLeafShape,
+	dict *TableDict,
+	shapeRows []uint16,
+	rowCount, entryStart, outShape, shapeDataStart int,
+	hasStructural, hasTableDict, hasVCC1 *bool,
+) ([]byte, error) {
+	binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
+	binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
+
+	templateStart := len(payload)
+	payload = appendCompactPrimaryTemplate(payload, builder, plan)
+	templateBytes := len(payload) - templateStart
+	if templateBytes != plan.entryBytes {
+		return nil, fmt.Errorf("%w: compact stripe template drift", ErrInvalidWrite)
+	}
+	if dict != nil {
+		if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
+			payload = payload[:templateStart]
+			payload[entryStart+6] = compactShapeDictTpl
+			payload = binary.LittleEndian.AppendUint16(payload, tplID)
+			templateBytes = 2
+			*hasTableDict = true
+		}
+	}
+	binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(templateBytes))
+
+	streamsStart := len(payload)
+	for _, encodedRow := range shapeRows {
+		row := &builder.rows[int(encodedRow)]
+		if int(row.spanEnd-row.spanStart) != plan.holes {
+			return nil, fmt.Errorf("%w: compact stripe hole count", ErrInvalidWrite)
+		}
+	}
+	scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
+	scratch.vcc.reset()
+	var hintStreamRaw []byte
+	var hintRows int
+	var hintActive bool
+	var bulkSlot *bulkShapeFSSTCache
+	if payload[entryStart+6] == 0 {
+		hintStreamRaw, hintRows, hintActive, bulkSlot = scratch.findShapeFSSTHints(payload[templateStart:streamsStart], outShape, plan.holes)
+	}
+	var err error
+	for hole := range plan.holes {
+		scratch.stream.fsstHintBody = nil
+		scratch.stream.skipFSST = false
+		if builder.merge.from != nil {
+			stream, mErr := builder.mergeColumn(hole, shapeRows)
+			if mErr != nil {
+				return nil, mErr
+			}
+			*hasStructural = *hasStructural || stream.kind == compactStreamStructural
+			*hasTableDict = *hasTableDict || stream.kind == compactStreamDictFSST
+			if payload, err = stream.appendBinary(payload); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if hintActive {
+			if hs, adm := admittedCompactStreamWithDict(hintStreamRaw, scratch.stream.fsstHintView.dict); adm {
+				if hs.kind == compactStreamStructural && len(hs.data) >= structuralHdrLen && StructuralKind(hs.data[3]) == StructuralFSST {
+					scratch.stream.fsstHintBody = hs.data
+				} else if hs.kind != compactStreamStructural && hintRows >= 16 && len(shapeRows) < hintRows*2 {
+					scratch.stream.skipFSST = true
+				}
+				hintStreamRaw = hintStreamRaw[hs.encoded:]
+			} else {
+				hintActive = false
+			}
+		} else if bulkSlot != nil && hole < 64 {
+			if hole < len(bulkSlot.hints) && len(bulkSlot.hints[hole]) > 0 {
+				scratch.stream.fsstHintBody = bulkSlot.hints[hole]
+			} else if bulkSlot.skipMask&(uint64(1)<<uint(hole)) != 0 {
+				scratch.stream.skipFSST = true
+			}
+		} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < len(scratch.bulkFSSTHints) && len(scratch.bulkFSSTHints[hole]) > 0 {
+			scratch.stream.fsstHintBody = scratch.bulkFSSTHints[hole]
+		}
+		values := scratch.streamValues
+		for ordinal, encodedRow := range shapeRows {
+			rowIndex := int(encodedRow)
+			span := builder.spans[int(builder.rows[rowIndex].spanStart)+hole]
+			values[ordinal] = builder.canonicalOf(rowIndex)[span.Start:span.End]
+		}
+		stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+		scratch.stream.fsstHintBody = nil
+		scratch.stream.skipFSST = false
+		if bulkSlot != nil && hole < 64 {
+			if stream.kind == compactStreamStructural && len(stream.data) >= structuralHdrLen && StructuralKind(stream.data[3]) == StructuralFSST {
+				if hdr, ok := fsstSerializedHeader(stream.data); ok {
+					setFSSTHint(&bulkSlot.hints, hole, hdr)
+					bulkSlot.skipMask &^= uint64(1) << uint(hole)
+				}
+			} else if stream.kind != compactStreamStructural && len(shapeRows) >= 32 {
+				bulkSlot.skipMask |= uint64(1) << uint(hole)
+			}
+		} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
+			if hdr, ok := fsstSerializedHeader(stream.data); ok {
+				setFSSTHint(&scratch.bulkFSSTHints, hole, hdr)
+			}
+		}
+		if len(shapeRows) >= vccMinShapeRows {
+			if vccStream, used := scratch.vcc.maybeEncodeShapeVCC1(hole, stream); used {
+				stream = vccStream
+				*hasVCC1 = true
+			}
+		}
+		*hasStructural = *hasStructural || stream.kind == compactStreamStructural
+		*hasTableDict = *hasTableDict || stream.kind == compactStreamDictFSST
+		if payload, err = stream.appendBinary(payload); err != nil {
+			return nil, err
+		}
+	}
+	binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
+	binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+outShape*4:], uint32(len(payload)-shapeDataStart))
+	return payload, nil
+}
+
 func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	rowCount int,
 	builder *UnifiedPrimaryLeafBuilder,
 	dict *TableDict,
 ) ([]byte, error) {
-	shapeCount := 0
+	shapeCount, overflowCount := 0, 0
 	for row := range rowCount {
-		shape := int(builder.rows[row].shape)
-		if shape >= 0 {
+		if shape := int(builder.rows[row].shape); shape >= 0 {
 			shapeCount = max(shapeCount, shape+1)
 		}
-	}
-	if shapeCount > rowCount ||
-		shapeCount > len(builder.shapes) || shapeCount > int(^uint16(0)) {
-		return nil, fmt.Errorf("%w: compact stripe shapes", ErrInvalidWrite)
-	}
-	overflowCount := 0
-	for row := range rowCount {
 		if _, overflow := builder.overflowAt(row); overflow {
 			overflowCount++
 		}
+	}
+	if shapeCount > rowCount || shapeCount > len(builder.shapes) || shapeCount > int(^uint16(0)) {
+		return nil, fmt.Errorf("%w: compact stripe shapes", ErrInvalidWrite)
 	}
 	hasOverflow := overflowCount != 0
 	scratch := &builder.compact
 	scratch.counts = slices.Grow(scratch.counts[:0], shapeCount)[:shapeCount]
 	clear(scratch.counts)
-	counts := scratch.counts
 	for row := range rowCount {
 		shape := int(builder.rows[row].shape)
 		if shape < 0 {
@@ -379,82 +645,10 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		if shape >= shapeCount {
 			return nil, fmt.Errorf("%w: compact stripe row shape", ErrInvalidWrite)
 		}
-		counts[shape]++
+		scratch.counts[shape]++
 	}
 	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
-	// Collapse singleton JSON shapes into one shared empty-template 1-hole
-	// shape when doing so saves bytes over per-shape headers, templates, rank
-	// entries, and stream headers.
-	outShapeCount := shapeCount
-	sharedRawOut := -1
-	remapped := false
-	scratch.shapeRemap = scratch.shapeRemap[:0]
-	scratch.shapeRaw = scratch.shapeRaw[:0]
-	if !builder.opaqueValues && builder.vrt1Shape == 0 && shapeCount > 1 {
-		existingRaw := -1
-		eligible := 0
-		saved := 0
-		for shape := range shapeCount {
-			if counts[shape] == 0 {
-				continue
-			}
-			plan := &builder.shapes[shape]
-			if plan.holes == 1 && plan.staticBytes == 0 {
-				existingRaw = shape
-				continue
-			}
-			if counts[shape] != 1 {
-				continue
-			}
-			dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) +
-				2*restarts + compactStreamHeader*plan.holes
-			if dedicated > 2 {
-				eligible++
-				saved += dedicated - 2
-			}
-		}
-		sharedFixed := 4 + compactPrimaryShapeHeader + 16 + 2*restarts + compactStreamHeader
-		if existingRaw >= 0 {
-			sharedFixed = 0
-		}
-		if (eligible >= 2 || existingRaw >= 0 && eligible > 0) && saved > sharedFixed {
-			remapped = true
-			scratch.shapeRemap = slices.Grow(scratch.shapeRemap[:0], shapeCount)[:shapeCount]
-			scratch.shapeRaw = slices.Grow(scratch.shapeRaw[:0], shapeCount)[:shapeCount]
-			clear(scratch.shapeRaw)
-			out := 0
-			for shape := range shapeCount {
-				if counts[shape] == 0 {
-					scratch.shapeRemap[shape] = -1
-					continue
-				}
-				plan := &builder.shapes[shape]
-				isRaw := plan.holes == 1 && plan.staticBytes == 0
-				if !isRaw && counts[shape] == 1 {
-					dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) +
-						2*restarts + compactStreamHeader*plan.holes
-					if dedicated > 2 {
-						isRaw = true
-					}
-				}
-				if isRaw {
-					if sharedRawOut < 0 {
-						sharedRawOut = out
-						scratch.shapeRaw[out] = true
-						out++
-					}
-					scratch.shapeRemap[shape] = int32(sharedRawOut)
-					continue
-				}
-				scratch.shapeRemap[shape] = int32(out)
-				out++
-			}
-			outShapeCount = out
-			if existingRaw < 0 && sharedRawOut >= 0 && sharedRawOut >= len(scratch.shapeRaw) {
-				scratch.shapeRaw = append(scratch.shapeRaw, true)
-			}
-		}
-	}
+	outShapeCount, remapped := scratch.planSingletonRawRemap(builder, scratch.counts, shapeCount, restarts)
 	shapeWidth := 0
 	if hasOverflow {
 		shapeWidth = bits.Len(uint(outShapeCount))
@@ -468,25 +662,22 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	}
 	rankBytes := int(rankBytes64)
 
-	rowOutShape := func(row int) int {
-		shape := int(builder.rows[row].shape)
-		if shape < 0 || !remapped {
-			return shape
-		}
-		return int(scratch.shapeRemap[shape])
-	}
 	var shapeEnds, shapeOrder []uint16
 	var shapeCodes []byte
 	scratch.counts, shapeEnds, shapeOrder, shapeCodes = packShapeCodesAndOrder(
 		scratch.counts, scratch.shapeEnds, scratch.shapeOrder, scratch.shapeCodes,
-		rowCount, outShapeCount, shapeWidth, rowOutShape,
+		rowCount, outShapeCount, shapeWidth,
+		func(row int) int {
+			if shape := int(builder.rows[row].shape); shape >= 0 && remapped {
+				return int(scratch.shapeRemap[shape])
+			} else {
+				return shape
+			}
+		},
 	)
-	counts = scratch.counts
 	scratch.shapeEnds, scratch.shapeOrder, scratch.shapeCodes = shapeEnds, shapeOrder, shapeCodes
 
-	scratch.streamValues = slices.Grow(
-		scratch.streamValues[:0], rowCount,
-	)[:rowCount]
+	scratch.streamValues = slices.Grow(scratch.streamValues[:0], rowCount)[:rowCount]
 	keys := scratch.streamValues
 	for row := range rowCount {
 		keys[row] = builder.keyAt(row)
@@ -509,25 +700,23 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		keyEncoding = scratch.stream.encodeKeys(keys)
 	}
 	var err error
-	payload, err = keyEncoding.appendBinary(payload)
-	if err != nil {
+	if payload, err = keyEncoding.appendBinary(payload); err != nil {
 		return nil, err
 	}
 	binary.LittleEndian.PutUint32(payload[12:], uint32(len(payload)-keyStart))
 
 	slotStart := len(payload)
 	if rowCount <= CommonPrimaryLeafWideSlots {
-		anyNonZero := false
-		for row := range rowCount {
-			anyNonZero = anyNonZero || builder.slotAt(row) != 0
-		}
 		writeSlots := false
-		if anyNonZero {
-			for row := range rowCount {
-				if builder.slotAt(row) != uint8(row) {
-					writeSlots = true
-					break
+		for row := range rowCount {
+			if builder.slotAt(row) != 0 {
+				for r := range rowCount {
+					if builder.slotAt(r) != uint8(r) {
+						writeSlots = true
+						break
+					}
 				}
+				break
 			}
 		}
 		if writeSlots {
@@ -565,13 +754,10 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		}
 	}
 	payload = append(payload, shapeCodes...)
-
 	payload = appendShapeRankTable(payload, scratch.counts, shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)
 
 	shapeDataStart := len(payload)
-	hasStructural := false
-	hasTableDict := false
-	hasVCC1 := false
+	hasStructural, hasTableDict, hasVCC1 := false, false, false
 	prevDict := scratch.stream.tableDict
 	scratch.stream.tableDict = dict
 	defer func() { scratch.stream.tableDict = prevDict }()
@@ -584,217 +770,24 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		entryStart := len(payload)
 		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
 		if remapped && scratch.shapeRaw[outShape] {
-			binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
-			binary.LittleEndian.PutUint16(payload[entryStart+4:], 1)
-			templateStart := len(payload)
-			payload = appendZeroBytes(payload, 8+2*4)
-			binary.LittleEndian.PutUint16(payload[templateStart:], 1)
-			binary.LittleEndian.PutUint32(payload[entryStart+8:], 16)
-			streamsStart := len(payload)
-			scratch.rawDocs = scratch.rawDocs[:0]
-			scratch.rawEnds = slices.Grow(scratch.rawEnds[:0], len(shapeRows))[:0]
-			for _, encodedRow := range shapeRows {
-				rowIndex := int(encodedRow)
-				row := &builder.rows[rowIndex]
-				origPlan := &builder.shapes[row.shape]
-				if origPlan.template != nil {
-					scratch.rawDocs = appendCanonicalFromTemplate(
-						scratch.rawDocs, origPlan.template, builder.heap, builder.spans[row.spanStart:row.spanEnd],
-					)
-				} else if origPlan.holes == 1 && origPlan.staticBytes == 0 {
-					span := builder.spans[row.spanStart]
-					canonical := builder.canonicalOf(rowIndex)
-					scratch.rawDocs = append(scratch.rawDocs, canonical[span.Start:span.End]...)
-				} else {
-					scratch.rawDocs = append(scratch.rawDocs, builder.canonicalOf(rowIndex)...)
-				}
-				scratch.rawEnds = append(scratch.rawEnds, uint32(len(scratch.rawDocs)))
-			}
-			scratch.streamValues = slices.Grow(
-				scratch.streamValues[:0], len(shapeRows),
-			)[:len(shapeRows)]
-			values := scratch.streamValues
-			prev := uint32(0)
-			for ordinal, end := range scratch.rawEnds {
-				values[ordinal] = scratch.rawDocs[prev:end]
-				prev = end
-			}
-			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
-			hasStructural = hasStructural || stream.kind == compactStreamStructural
-			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-			payload, err = stream.appendBinary(payload)
-			if err != nil {
-				return nil, err
-			}
-			binary.LittleEndian.PutUint32(
-				payload[entryStart+12:], uint32(len(payload)-streamsStart),
+			payload, err = scratch.encodeRawRemappedShape(
+				payload, builder, shapeRows, rowCount, entryStart, outShape, shapeDataStart,
+				&hasStructural, &hasTableDict,
 			)
-			binary.LittleEndian.PutUint32(
-				payload[compactPrimaryHeaderBytes+outShape*4:], uint32(len(payload)-shapeDataStart),
+		} else {
+			origShape := outShape
+			if remapped {
+				origShape = int(builder.rows[shapeRows[0]].shape)
+			}
+			payload, err = scratch.encodeStandardShape(
+				payload, builder, &builder.shapes[origShape], dict,
+				shapeRows, rowCount, entryStart, outShape, shapeDataStart,
+				&hasStructural, &hasTableDict, &hasVCC1,
 			)
-			continue
 		}
-		origShape := outShape
-		if remapped {
-			origShape = int(builder.rows[shapeRows[0]].shape)
+		if err != nil {
+			return nil, err
 		}
-		plan := &builder.shapes[origShape]
-		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
-		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
-
-		templateStart := len(payload)
-		payload = appendCompactPrimaryTemplate(payload, builder, plan)
-		templateBytes := len(payload) - templateStart
-		if templateBytes != plan.entryBytes {
-			return nil, fmt.Errorf("%w: compact stripe template drift", ErrInvalidWrite)
-		}
-		if dict != nil {
-			if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
-				payload = payload[:templateStart]
-				payload[entryStart+6] = compactShapeDictTpl
-				payload = binary.LittleEndian.AppendUint16(payload, tplID)
-				templateBytes = 2
-				hasTableDict = true
-			}
-		}
-		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(templateBytes))
-
-		streamsStart := len(payload)
-		for _, encodedRow := range shapeRows {
-			rowIndex := int(encodedRow)
-			row := &builder.rows[rowIndex]
-			if int(row.spanEnd-row.spanStart) != plan.holes {
-				return nil, fmt.Errorf("%w: compact stripe hole count", ErrInvalidWrite)
-			}
-		}
-		scratch.streamValues = slices.Grow(
-			scratch.streamValues[:0], len(shapeRows),
-		)[:len(shapeRows)]
-		scratch.vcc.reset()
-		var hintStreamRaw []byte
-		hintActive := false
-		hintRows := 0
-		if hv := scratch.stream.fsstHintView; hv != nil && payload[entryStart+6] == 0 {
-			templateRaw := payload[templateStart:streamsStart]
-			if he, ok := hv.shapeEntry(outShape); ok && he.template.holes == plan.holes &&
-				bytes.Equal(he.template.raw, templateRaw) {
-				hintStreamRaw = he.streamRaw
-				hintRows = he.rows
-				hintActive = true
-			} else {
-				for hi := range hv.shapeCount {
-					if hi == outShape {
-						continue
-					}
-					if he, ok := hv.shapeEntry(hi); ok && he.template.holes == plan.holes &&
-						bytes.Equal(he.template.raw, templateRaw) {
-						hintStreamRaw = he.streamRaw
-						hintRows = he.rows
-						hintActive = true
-						break
-					}
-				}
-			}
-		}
-		var bulkSlot *bulkShapeFSSTCache
-		if scratch.bulkFSSTEnabled && !hintActive && payload[entryStart+6] == 0 {
-			templateRaw := payload[templateStart:streamsStart]
-			for si := range scratch.bulkShapeHints {
-				c := &scratch.bulkShapeHints[si]
-				if len(c.template) == 0 {
-					c.template = append(c.template[:0], templateRaw...)
-					c.skipMask = 0
-					for hi := range c.hints {
-						c.hints[hi] = c.hints[hi][:0]
-					}
-					bulkSlot = c
-					break
-				}
-				if bytes.Equal(c.template, templateRaw) {
-					bulkSlot = c
-					break
-				}
-			}
-		}
-		for hole := range plan.holes {
-			scratch.stream.fsstHintBody = nil
-			scratch.stream.skipFSST = false
-			if builder.merge.from != nil {
-				stream, err := builder.mergeColumn(hole, shapeRows)
-				if err != nil {
-					return nil, err
-				}
-				hasStructural = hasStructural || stream.kind == compactStreamStructural
-				hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-				if payload, err = stream.appendBinary(payload); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if hintActive {
-				if hs, adm := admittedCompactStreamWithDict(hintStreamRaw, scratch.stream.fsstHintView.dict); adm {
-					if hs.kind == compactStreamStructural && len(hs.data) >= structuralHdrLen && StructuralKind(hs.data[3]) == StructuralFSST {
-						scratch.stream.fsstHintBody = hs.data
-					} else if hs.kind != compactStreamStructural && hintRows >= 16 && len(shapeRows) < hintRows*2 {
-						scratch.stream.skipFSST = true
-					}
-					hintStreamRaw = hintStreamRaw[hs.encoded:]
-				} else {
-					hintActive = false
-				}
-			} else if bulkSlot != nil && hole < 64 {
-				if hole < len(bulkSlot.hints) && len(bulkSlot.hints[hole]) > 0 {
-					scratch.stream.fsstHintBody = bulkSlot.hints[hole]
-				} else if bulkSlot.skipMask&(uint64(1)<<uint(hole)) != 0 {
-					scratch.stream.skipFSST = true
-				}
-			} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < len(scratch.bulkFSSTHints) && len(scratch.bulkFSSTHints[hole]) > 0 {
-				scratch.stream.fsstHintBody = scratch.bulkFSSTHints[hole]
-			}
-			values := scratch.streamValues
-			for ordinal, encodedRow := range shapeRows {
-				rowIndex := int(encodedRow)
-				row := &builder.rows[rowIndex]
-				span := builder.spans[int(row.spanStart)+hole]
-				canonical := builder.canonicalOf(rowIndex)
-				values[ordinal] = canonical[span.Start:span.End]
-			}
-			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
-			scratch.stream.fsstHintBody = nil
-			scratch.stream.skipFSST = false
-			if bulkSlot != nil && hole < 64 {
-				if stream.kind == compactStreamStructural && len(stream.data) >= structuralHdrLen && StructuralKind(stream.data[3]) == StructuralFSST {
-					if hdr, ok := fsstSerializedHeader(stream.data); ok {
-						setFSSTHint(&bulkSlot.hints, hole, hdr)
-						bulkSlot.skipMask &^= uint64(1) << uint(hole)
-					}
-				} else if stream.kind != compactStreamStructural && len(shapeRows) >= 32 {
-					bulkSlot.skipMask |= uint64(1) << uint(hole)
-				}
-			} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
-				if hdr, ok := fsstSerializedHeader(stream.data); ok {
-					setFSSTHint(&scratch.bulkFSSTHints, hole, hdr)
-				}
-			}
-			if len(shapeRows) >= vccMinShapeRows {
-				if vccStream, used := scratch.vcc.maybeEncodeShapeVCC1(hole, stream); used {
-					stream = vccStream
-					hasVCC1 = true
-				}
-			}
-			hasStructural = hasStructural || stream.kind == compactStreamStructural
-			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-			payload, err = stream.appendBinary(payload)
-			if err != nil {
-				return nil, err
-			}
-		}
-		binary.LittleEndian.PutUint32(
-			payload[entryStart+12:], uint32(len(payload)-streamsStart),
-		)
-		binary.LittleEndian.PutUint32(
-			payload[compactPrimaryHeaderBytes+outShape*4:], uint32(len(payload)-shapeDataStart),
-		)
 	}
 	shapeBytes := len(payload) - shapeDataStart
 	binary.LittleEndian.PutUint32(payload[24:], uint32(shapeBytes))

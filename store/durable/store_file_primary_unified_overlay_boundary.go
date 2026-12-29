@@ -63,11 +63,11 @@ func (o *primaryUnifiedOverlay) checkpointDescs(
 	return dst, expected == targetGeneration+1, nil
 }
 
-func searchFoldBoundaryInline(inline []atomic.Uint64, n int, generation uint64) uint64 {
+func searchFoldBoundary[T any](n int, generation uint64, load func(int) uint64, _ []T) uint64 {
 	lo, hi := 0, n
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if inline[mid].Load() < generation {
+		if load(mid) < generation {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -76,26 +76,40 @@ func searchFoldBoundaryInline(inline []atomic.Uint64, n int, generation uint64) 
 	if lo == 0 {
 		return 0
 	}
-	return inline[lo-1].Load()
+	return load(lo - 1)
+}
+
+func searchFoldBoundaryInline(inline []atomic.Uint64, n int, generation uint64) uint64 {
+	return searchFoldBoundary(n, generation, func(i int) uint64 { return inline[i].Load() }, inline)
 }
 
 func searchFoldBoundarySlice(ov []uint64, n int, generation uint64) uint64 {
 	if len(ov) < n {
 		n = len(ov)
 	}
-	lo, hi := 0, n
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if ov[mid] < generation {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	return searchFoldBoundary(n, generation, func(i int) uint64 { return ov[i] }, ov)
+}
+
+func (b *primaryUnifiedOverlayBucket) resetPending() {
+	b.head.Store(0)
+	b.reservedBytes.Store(0)
+	b.fixedBytes.Store(0)
+	b.wideKeys.Store(0)
+	b.rawBytes.Store(0)
+	b.waitingBytes.Store(0)
+	b.rows.Store(0)
+	for i := range b.insertSlots {
+		b.insertSlots[i].Store(0)
 	}
-	if lo == 0 {
-		return 0
+	for i := range b.usedSlots {
+		b.usedSlots[i].Store(0)
 	}
-	return ov[lo-1]
+	b.usedSlotsEpoch.Store(0)
+	b.scalarBase = storeio.PageRef{}
+	b.scalarShape = 0
+	b.scalarHole = 0
+	b.scalarFixedBytes = 0
+	b.scalarSet = false
 }
 
 func (o *primaryUnifiedOverlay) staleBoundaryBefore(generation uint64) uint64 {
@@ -227,10 +241,6 @@ func (o *primaryUnifiedOverlay) recordBucketFoldBoundary(slot uint32, generation
 	appendFoldBoundary(b.foldInline[:], &b.foldCount, overflow, generation)
 }
 
-// markBucketFolded retires one bucket's pending overlay directory while leaving
-// every other waiting bucket untouched. Older concurrent readers continue to
-// observe records at or below their own generation via the bucket's fold
-// boundary list until a reader-free full recycle clears the arena.
 func (o *primaryUnifiedOverlay) markBucketFolded(bucket storeio.BucketID, generation uint64) {
 	if o == nil || !o.directoryReady.Load() {
 		return
@@ -249,25 +259,7 @@ func (o *primaryUnifiedOverlay) markBucketFolded(bucket storeio.BucketID, genera
 	o.hasBucketFold.Store(true)
 	oldReserved := uint64(entry.reservedBytes.Load())
 	oldWaiting := entry.waitingBytes.Load()
-	entry.head.Store(0)
-	entry.reservedBytes.Store(0)
-	entry.fixedBytes.Store(0)
-	entry.wideKeys.Store(0)
-	entry.rawBytes.Store(0)
-	entry.waitingBytes.Store(0)
-	entry.rows.Store(0)
-	for i := range entry.insertSlots {
-		entry.insertSlots[i].Store(0)
-	}
-	for i := range entry.usedSlots {
-		entry.usedSlots[i].Store(0)
-	}
-	entry.usedSlotsEpoch.Store(0)
-	entry.scalarBase = storeio.PageRef{}
-	entry.scalarShape = 0
-	entry.scalarHole = 0
-	entry.scalarFixedBytes = 0
-	entry.scalarSet = false
+	entry.resetPending()
 	if count := o.bucketCount.Load(); count > 0 {
 		o.bucketCount.Store(count - 1)
 	}
@@ -289,39 +281,15 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	}
 	o.folds.Add(1)
 	if !recycle {
-		// Publish the fold boundary before advancing folded: any reader that
-		// observes the new folded value also observes the full boundary prefix.
 		o.recordFoldBoundary(generation)
 	}
 	o.folded.Store(generation)
-	// The directory describes only records newer than folded. Clear it even
-	// when an old epoch reader pins the global record/hash chains; those chains
-	// retain the old reader's history while a later window starts from an empty
-	// per-bucket directory.
 	for i := range o.usedBuckets {
 		bucket := &o.buckets[i]
 		if bucket.head.Load() == 0 && (!recycle || bucket.foldedGen.Load() == 0) {
 			continue
 		}
-		bucket.head.Store(0)
-		bucket.reservedBytes.Store(0)
-		bucket.fixedBytes.Store(0)
-		bucket.wideKeys.Store(0)
-		bucket.rawBytes.Store(0)
-		bucket.waitingBytes.Store(0)
-		bucket.rows.Store(0)
-		for slot := range bucket.insertSlots {
-			bucket.insertSlots[slot].Store(0)
-		}
-		for slot := range bucket.usedSlots {
-			bucket.usedSlots[slot].Store(0)
-		}
-		bucket.usedSlotsEpoch.Store(0)
-		bucket.scalarBase = storeio.PageRef{}
-		bucket.scalarShape = 0
-		bucket.scalarHole = 0
-		bucket.scalarFixedBytes = 0
-		bucket.scalarSet = false
+		bucket.resetPending()
 		if recycle {
 			bucket.foldedGen.Store(0)
 			bucket.foldCount.Store(0)

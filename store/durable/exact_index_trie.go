@@ -80,15 +80,7 @@ type ExactIndexPlan struct {
 	indexes    []exactPlanIndex
 }
 
-func exactHashBytes(b []byte) uint32 {
-	h := uint32(2166136261)
-	for _, c := range b {
-		h = (h ^ uint32(c)) * 16777619
-	}
-	return h
-}
-
-func exactHashString(s string) uint32 {
+func exactHash[T ~string | ~[]byte](s T) uint32 {
 	h := uint32(2166136261)
 	for i := range len(s) {
 		h = (h ^ uint32(s[i])) * 16777619
@@ -144,7 +136,7 @@ func (p *ExactIndexPlan) TopLevelColID(name string) (int, bool) {
 		return -1, false
 	}
 	if root.hashMask != 0 {
-		slot := exactHashString(name) & root.hashMask
+		slot := exactHash(name) & root.hashMask
 		for {
 			entry := p.edgeHash[root.hashOff+slot]
 			if entry == 0 {
@@ -341,7 +333,7 @@ func CompileExactIndexPlan(indexes []*store.ExactIndex) (*ExactIndexPlan, error)
 			hashMask = uint32(tblSize - 1)
 			edgeHash = append(edgeHash, make([]int32, tblSize)...)
 			for k, e := range bNodes[i].edges {
-				slot := exactHashBytes(e.token) & hashMask
+				slot := exactHash(e.token) & hashMask
 				for edgeHash[hashOff+slot] != 0 {
 					slot = (slot + 1) & hashMask
 				}

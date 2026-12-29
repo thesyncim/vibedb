@@ -242,6 +242,28 @@ func primaryLeafIsCoalesceUnderfilled(rows, payloadBytes, extentBytes int) bool 
 // allocating to return an empty leaf immediately or the smallest-combined
 // eligible adjacent pair (best-fit) so leaves coalesce evenly before pairing up
 // toward the 64 KiB max extent.
+func (c *Table) inspectCoalesceLeaf(
+	router *storeio.ResidentPrimaryRouter,
+	route storeio.ResidentPrimaryRoute,
+) (rows, payload, extent int, ok bool) {
+	lease, err := router.AcquireLeaf(c.cache, route)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	stripe, admitted := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+	)
+	if !admitted {
+		lease.Release()
+		return 0, 0, 0, false
+	}
+	rows = stripe.Len()
+	payload = int(lease.Header().PayloadLength)
+	extent = int(route.Ref.Length)
+	lease.Release()
+	return rows, payload, extent, true
+}
+
 func (c *Table) findNextCoalesceCandidateLocked(
 	_ int,
 	allowMerge bool,
@@ -260,21 +282,10 @@ func (c *Table) findNextCoalesceCandidateLocked(
 		if !ok {
 			continue
 		}
-		lease, err := router.AcquireLeaf(c.cache, route)
-		if err != nil {
+		rows, payload, extent, ok := c.inspectCoalesceLeaf(router, route)
+		if !ok {
 			continue
 		}
-		stripe, admitted := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-		)
-		if !admitted {
-			lease.Release()
-			continue
-		}
-		rows := stripe.Len()
-		payload := int(lease.Header().PayloadLength)
-		extent := int(route.Ref.Length)
-		lease.Release()
 		if rows == 0 {
 			pid := coalescePairID(route.Bucket, route.Bucket)
 			if slices.Contains(sc.skipped, pid) {
@@ -354,21 +365,10 @@ func (c *Table) bestCoalesceableNeighborLocked(
 		if slices.Contains(skipped, pid) {
 			continue
 		}
-		nl, err := router.AcquireLeaf(c.cache, nr)
-		if err != nil {
+		nRows, nPayload, nExtent, ok := c.inspectCoalesceLeaf(router, nr)
+		if !ok {
 			continue
 		}
-		ns, admitted := storeio.AdmittedCachedCompactPrimaryStripe(
-			nl.Header(), nl.Payload(), c.storeID, nr.Bucket,
-		)
-		if !admitted {
-			nl.Release()
-			continue
-		}
-		nRows := ns.Len()
-		nPayload := int(nl.Header().PayloadLength)
-		nExtent := int(nr.Ref.Length)
-		nl.Release()
 		if coalescePairEligible(selfRows, selfPayload, selfExtent, nRows, nPayload, nExtent) {
 			if sum := selfPayload + nPayload; sum < bestCombined {
 				bestCombined = sum

@@ -8,6 +8,75 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+// walkSelectASTPaths visits every PathExpr referenced in tree's SELECT, WHERE,
+// HAVING, GROUP BY, and ORDER BY clauses.
+func walkSelectASTPaths(
+	tree *sqlast.SelectStmt,
+	visitPath func(*sqlast.PathExpr) bool,
+	checkCol func(*sqlast.ResultColumn) bool,
+	checkSubquery bool,
+) bool {
+	var walkScalar func(sc *sqlast.ScalarExpr) bool
+	var walkExpr func(e *sqlast.Expr) bool
+	walkScalar = func(sc *sqlast.ScalarExpr) bool {
+		if sc == nil {
+			return true
+		}
+		if checkSubquery && sc.Subquery() != nil {
+			return false
+		}
+		if !visitPath(sc.Path) || !walkScalar(sc.Left) || !walkScalar(sc.Right) || !walkScalar(sc.Else) {
+			return false
+		}
+		for i := range sc.Whens {
+			if !walkScalar(sc.Whens[i].Match) || !walkScalar(sc.Whens[i].Result) || !walkExpr(sc.Whens[i].Predicate) {
+				return false
+			}
+		}
+		return true
+	}
+	walkExpr = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return true
+		}
+		if checkSubquery && e.Subquery != nil {
+			return false
+		}
+		if !visitPath(e.Path) || !visitPath(e.RightPath) || !walkScalar(e.ScalarLeft) || !walkScalar(e.ScalarRight) {
+			return false
+		}
+		for _, k := range e.Kids {
+			if !walkExpr(k) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range tree.Columns {
+		col := &tree.Columns[i]
+		if checkCol != nil && !checkCol(col) {
+			return false
+		}
+		if !visitPath(col.Path) || !walkScalar(col.Scalar) {
+			return false
+		}
+	}
+	if !walkExpr(tree.Where) || !walkExpr(tree.Having) {
+		return false
+	}
+	for _, g := range tree.GroupBy {
+		if !visitPath(g) {
+			return false
+		}
+	}
+	for i := range tree.OrderBy {
+		if !visitPath(tree.OrderBy[i].Path) || !walkScalar(tree.OrderBy[i].Scalar) {
+			return false
+		}
+	}
+	return true
+}
+
 // collectOperandProjectedKeys gathers the sorted, deduplicated top-level field
 // names of operand opIdx referenced anywhere outside stageIdx's exact primary
 // key equality match (SELECT, WHERE, HAVING, GROUP BY, ORDER BY, and all other
@@ -50,63 +119,41 @@ func appendOperandProjectedKeys(
 		keys = append(keys, name)
 		return len(keys) <= MaxProjectedJoinFields
 	}
-	var walkScalar func(sc *sqlast.ScalarExpr) bool
-	var walkExpr func(e *sqlast.Expr) bool
-	walkScalar = func(sc *sqlast.ScalarExpr) bool {
+	checkCol := func(col *sqlast.ResultColumn) bool {
+		return col.Window == nil && col.AggFilter == nil && len(col.AggOrder) == 0
+	}
+	if !walkSelectASTPaths(tree, addKey, checkCol, true) {
+		return nil, false
+	}
+	var walkOnExpr func(e *sqlast.Expr) bool
+	var walkOnScalar func(sc *sqlast.ScalarExpr) bool
+	walkOnScalar = func(sc *sqlast.ScalarExpr) bool {
 		if sc == nil {
 			return true
 		}
-		if sc.Subquery() != nil {
-			return false
-		}
-		if !addKey(sc.Path) || !walkScalar(sc.Left) || !walkScalar(sc.Right) || !walkScalar(sc.Else) {
+		if sc.Subquery() != nil || !addKey(sc.Path) || !walkOnScalar(sc.Left) || !walkOnScalar(sc.Right) || !walkOnScalar(sc.Else) {
 			return false
 		}
 		for i := range sc.Whens {
-			if !walkScalar(sc.Whens[i].Match) || !walkScalar(sc.Whens[i].Result) || !walkExpr(sc.Whens[i].Predicate) {
+			if !walkOnScalar(sc.Whens[i].Match) || !walkOnScalar(sc.Whens[i].Result) || !walkOnExpr(sc.Whens[i].Predicate) {
 				return false
 			}
 		}
 		return true
 	}
-	walkExpr = func(e *sqlast.Expr) bool {
+	walkOnExpr = func(e *sqlast.Expr) bool {
 		if e == nil {
 			return true
 		}
-		if e.Subquery != nil {
-			return false
-		}
-		if !addKey(e.Path) || !addKey(e.RightPath) || !walkScalar(e.ScalarLeft) || !walkScalar(e.ScalarRight) {
+		if e.Subquery != nil || !addKey(e.Path) || !addKey(e.RightPath) || !walkOnScalar(e.ScalarLeft) || !walkOnScalar(e.ScalarRight) {
 			return false
 		}
 		for _, k := range e.Kids {
-			if !walkExpr(k) {
+			if !walkOnExpr(k) {
 				return false
 			}
 		}
 		return true
-	}
-	for i := range tree.Columns {
-		col := &tree.Columns[i]
-		if col.Window != nil || col.AggFilter != nil || len(col.AggOrder) > 0 {
-			return nil, false
-		}
-		if !addKey(col.Path) || !walkScalar(col.Scalar) {
-			return nil, false
-		}
-	}
-	if !walkExpr(tree.Where) || !walkExpr(tree.Having) {
-		return nil, false
-	}
-	for _, g := range tree.GroupBy {
-		if !addKey(g) {
-			return nil, false
-		}
-	}
-	for i := range tree.OrderBy {
-		if !addKey(tree.OrderBy[i].Path) || !walkScalar(tree.OrderBy[i].Scalar) {
-			return nil, false
-		}
 	}
 	reordered := j.execPlan != nil && len(j.execPlan.stages) > 0
 	for s := range j.stages {
@@ -119,7 +166,7 @@ func appendOperandProjectedKeys(
 		}
 		if s == stageIdx {
 			// Skip only stageIdx's exact PK equality keys; residual ON expressions still need their fields.
-			if st.ref.On != nil && st.ref.On.Residual && !walkExpr(st.ref.On.Expr) {
+			if st.ref.On != nil && st.ref.On.Residual && !walkOnExpr(st.ref.On.Expr) {
 				return nil, false
 			}
 			continue
@@ -130,7 +177,7 @@ func appendOperandProjectedKeys(
 					return nil, false
 				}
 			}
-			if !walkExpr(st.ref.On.Expr) {
+			if !walkOnExpr(st.ref.On.Expr) {
 				return nil, false
 			}
 		}
@@ -183,58 +230,9 @@ func selectUsesSourceOutsideOn(tree *sqlast.SelectStmt, src int) bool {
 	if tree == nil {
 		return false
 	}
-	pathUses := func(p *sqlast.PathExpr) bool {
-		return p != nil && p.Source == src
-	}
-	var scalarUses func(sc *sqlast.ScalarExpr) bool
-	var exprUses func(e *sqlast.Expr) bool
-	scalarUses = func(sc *sqlast.ScalarExpr) bool {
-		if sc == nil {
-			return false
-		}
-		if pathUses(sc.Path) || scalarUses(sc.Left) || scalarUses(sc.Right) || scalarUses(sc.Else) {
-			return true
-		}
-		for i := range sc.Whens {
-			if scalarUses(sc.Whens[i].Match) || scalarUses(sc.Whens[i].Result) || exprUses(sc.Whens[i].Predicate) {
-				return true
-			}
-		}
-		return false
-	}
-	exprUses = func(e *sqlast.Expr) bool {
-		if e == nil {
-			return false
-		}
-		if pathUses(e.Path) || pathUses(e.RightPath) || scalarUses(e.ScalarLeft) || scalarUses(e.ScalarRight) {
-			return true
-		}
-		for _, k := range e.Kids {
-			if exprUses(k) {
-				return true
-			}
-		}
-		return false
-	}
-	for i := range tree.Columns {
-		if pathUses(tree.Columns[i].Path) || scalarUses(tree.Columns[i].Scalar) {
-			return true
-		}
-	}
-	if exprUses(tree.Where) || exprUses(tree.Having) {
-		return true
-	}
-	for _, g := range tree.GroupBy {
-		if pathUses(g) {
-			return true
-		}
-	}
-	for i := range tree.OrderBy {
-		if pathUses(tree.OrderBy[i].Path) || scalarUses(tree.OrderBy[i].Scalar) {
-			return true
-		}
-	}
-	return false
+	return !walkSelectASTPaths(tree, func(p *sqlast.PathExpr) bool {
+		return p == nil || p.Source != src
+	}, nil, false)
 }
 
 func exprSupportedByJoinEval(e *sqlast.Expr) bool {
@@ -316,6 +314,21 @@ func exprSourceRange(e *sqlast.Expr) (minSrc, maxSrc int, ok bool) {
 	return minSrc, maxSrc, true
 }
 
+func appendLocalEqIfMatch(c *sqlast.Expr) (src int, eq inljLocalEq, ok bool) {
+	if c == nil || c.Kind != sqlast.ExprCompare || c.Op != sqlast.OpEq || c.Negated ||
+		c.Path == nil || c.RightPath != nil || c.Subquery != nil ||
+		c.ScalarLeft != nil || c.ScalarRight != nil || c.Agg != sqlast.AggNone ||
+		c.Path.MergedUsing != 0 {
+		return 0, inljLocalEq{}, false
+	}
+	var buf [128]byte
+	ptr := string(c.Path.AppendPointer(buf[:0]))
+	if ptr == "" {
+		return 0, inljLocalEq{}, false
+	}
+	return c.Path.Source, inljLocalEq{path: ptr, operand: c.Value, expr: c}, true
+}
+
 func extractSelectLocalEqualities(
 	where *sqlast.Expr,
 	numSources int,
@@ -328,25 +341,11 @@ func extractSelectLocalEqualities(
 	var conjuncts []*sqlast.Expr
 	collectWhereConjuncts(where, &conjuncts)
 	for _, c := range conjuncts {
-		if c == nil || c.Kind != sqlast.ExprCompare || c.Op != sqlast.OpEq || c.Negated ||
-			c.Path == nil || c.RightPath != nil || c.Subquery != nil ||
-			c.ScalarLeft != nil || c.ScalarRight != nil || c.Agg != sqlast.AggNone ||
-			c.Path.MergedUsing != 0 {
+		src, eq, ok := appendLocalEqIfMatch(c)
+		if !ok || src < 0 || src >= numSources || (src < len(nullable) && nullable[src]) {
 			continue
 		}
-		src := c.Path.Source
-		if src < 0 || src >= numSources || (src < len(nullable) && nullable[src]) {
-			continue
-		}
-		var buf [128]byte
-		ptr := string(c.Path.AppendPointer(buf[:0]))
-		if ptr != "" {
-			out[src] = append(out[src], inljLocalEq{
-				path:    ptr,
-				operand: c.Value,
-				expr:    c,
-			})
-		}
+		out[src] = append(out[src], eq)
 	}
 }
 
@@ -358,17 +357,11 @@ func appendSourceEqualities(dst []inljLocalEq, expr *sqlast.Expr, source int) []
 	collectWhereConjuncts(expr, &conjuncts)
 	out := dst[:0]
 	for _, c := range conjuncts {
-		if c == nil || c.Kind != sqlast.ExprCompare || c.Op != sqlast.OpEq || c.Negated ||
-			c.Path == nil || c.RightPath != nil || c.Subquery != nil ||
-			c.ScalarLeft != nil || c.ScalarRight != nil || c.Agg != sqlast.AggNone ||
-			c.Path.MergedUsing != 0 || c.Path.Source != source {
+		src, eq, ok := appendLocalEqIfMatch(c)
+		if !ok || src != source {
 			continue
 		}
-		var buf [128]byte
-		ptr := string(c.Path.AppendPointer(buf[:0]))
-		if ptr != "" {
-			out = append(out, inljLocalEq{path: ptr, operand: c.Value, expr: c})
-		}
+		out = append(out, eq)
 	}
 	return out
 }

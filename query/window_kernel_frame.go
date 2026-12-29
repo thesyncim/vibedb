@@ -79,9 +79,7 @@ func (e *windowExecutor) windowRatioCell(numerator, denominator int) (Cell, erro
 		}, nil
 	}
 	e.numberOut = strconv.AppendUint(e.numberOut[:0], uint64(numerator), 10)
-	cell, ok, err := e.divideWindowAverage(
-		false, e.numberOut, uint64(denominator), 0,
-	)
+	cell, ok, err := e.divideWindowRatio(e.numberOut, uint64(denominator))
 	if err != nil {
 		return Cell{}, err
 	}
@@ -464,6 +462,39 @@ func windowScaleDifference(high, low int64) (int64, bool) {
 	return checkedAddInt64(high, -low)
 }
 
+func (e *windowExecutor) alignWindowBig(
+	s *decimalSum,
+	otherScale *big.Int,
+	otherDigits int,
+	extraBytes int64,
+) (cmp int, shift int64, predicted int64, err error) {
+	cmp = s.scale.Cmp(otherScale)
+	if cmp > 0 {
+		s.tmp.Sub(&s.scale, otherScale)
+	} else if cmp < 0 {
+		s.tmp.Sub(otherScale, &s.scale)
+	}
+	if cmp != 0 {
+		var ok bool
+		shift, ok = boundedBigShift(&s.tmp, e.aggregateBudget.limit)
+		if !ok || shift > math.MaxInt {
+			return 0, 0, 0, e.aggregateBudget.budgetError(math.MaxInt64)
+		}
+	}
+	predicted = saturatedBytes(int64(max(s.digits, otherDigits)), shift)
+	need := saturatedBytes(
+		aggregateAccBaseBytes,
+		saturatedProduct(saturatedBytes(predicted, extraBytes+64), 16),
+	)
+	if need == math.MaxInt64 {
+		return 0, 0, 0, errWindowSize
+	}
+	if err = e.aggregateLease.reserve(&e.aggregateBudget, need); err != nil {
+		return 0, 0, 0, err
+	}
+	return cmp, shift, predicted, nil
+}
+
 func (e *windowExecutor) setWideWindowRangeTarget(
 	current, offset scalar,
 	subtract bool,
@@ -471,81 +502,46 @@ func (e *windowExecutor) setWideWindowRangeTarget(
 ) error {
 	s := &e.rangeTarget
 	inputBytes := saturatedBytes(int64(len(current.num)), int64(len(offset.num)))
-	initialNeed := saturatedBytes(
-		aggregateAccBaseBytes,
-		saturatedProduct(saturatedBytes(inputBytes, 64), 16),
-	)
+	initialNeed := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(saturatedBytes(inputBytes, 64), 16))
 	if initialNeed == math.MaxInt64 {
 		return errWindowSize
 	}
 	if err := e.aggregateLease.reserve(&e.aggregateBudget, initialNeed); err != nil {
 		return err
 	}
-
-	currentDecimal := filterterm.ParseDecimal(current.num)
-	offsetDecimal := filterterm.ParseDecimal(offset.num)
-	currentDigits, err := setWindowBigDecimal(
-		&s.coeff, &s.scale, &currentDecimal, &s.aux, cancel,
-	)
+	curDec := filterterm.ParseDecimal(current.num)
+	offDec := filterterm.ParseDecimal(offset.num)
+	curDigits, err := setWindowBigDecimal(&s.coeff, &s.scale, &curDec, &s.aux, cancel)
 	if err != nil {
 		return err
 	}
-	offsetDigits, err := setWindowBigDecimal(
-		&s.termCoeff, &s.termScale, &offsetDecimal, &s.aux, cancel,
-	)
+	s.digits = curDigits
+	offDigits, err := setWindowBigDecimal(&s.termCoeff, &s.termScale, &offDec, &s.aux, cancel)
 	if err != nil {
 		return err
 	}
 	if subtract {
 		s.termCoeff.Neg(&s.termCoeff)
 	}
-
-	comparison := s.scale.Cmp(&s.termScale)
-	shift := int64(0)
-	switch {
-	case comparison > 0:
-		s.tmp.Sub(&s.scale, &s.termScale)
-	case comparison < 0:
-		s.tmp.Sub(&s.termScale, &s.scale)
-	}
-	if comparison != 0 {
-		var ok bool
-		shift, ok = boundedBigShift(&s.tmp, e.aggregateBudget.limit)
-		if !ok {
-			return e.aggregateBudget.budgetError(math.MaxInt64)
-		}
-	}
-	predicted := saturatedBytes(int64(max(currentDigits, offsetDigits)), shift)
-	predicted = saturatedBytes(predicted, 1)
-	need := saturatedBytes(
-		aggregateAccBaseBytes,
-		saturatedProduct(saturatedBytes(predicted, inputBytes+64), 16),
-	)
-	if need == math.MaxInt64 {
-		return errWindowSize
-	}
-	if err := e.aggregateLease.reserve(&e.aggregateBudget, need); err != nil {
+	cmp, shift, predicted, err := e.alignWindowBig(s, &s.termScale, offDigits, inputBytes)
+	if err != nil {
 		return err
 	}
 	switch {
-	case comparison > 0:
-		if err := multiplyWindowPow10(&s.coeff, shift, &s.aux, cancel); err != nil {
-			return err
-		}
+	case cmp > 0:
+		s.mulPow10(&s.coeff, int(shift))
 		s.scale.Set(&s.termScale)
-	case comparison < 0:
-		if err := multiplyWindowPow10(&s.termCoeff, shift, &s.aux, cancel); err != nil {
-			return err
-		}
+	case cmp < 0:
+		s.mulPow10(&s.termCoeff, int(shift))
 	}
 	s.coeff.Add(&s.coeff, &s.termCoeff)
-	s.set = true
-	s.big = true
+	s.set, s.big = true, true
 	if s.coeff.Sign() == 0 {
 		s.scale.SetInt64(0)
 		s.digits = 1
 		return cancel.err()
 	}
+	predicted = saturatedBytes(predicted, 1)
 	if predicted > int64(math.MaxInt) {
 		return errWindowSize
 	}
@@ -566,10 +562,7 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 	}
 	c := &e.rangeCandidate
 	c.reset()
-	initialNeed := saturatedBytes(
-		aggregateAccBaseBytes,
-		saturatedProduct(saturatedBytes(int64(len(candidate.num)), 64), 16),
-	)
+	initialNeed := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(saturatedBytes(int64(len(candidate.num)), 64), 16))
 	if initialNeed == math.MaxInt64 {
 		return 0, errWindowSize
 	}
@@ -577,51 +570,23 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 		return 0, err
 	}
 	parsed := filterterm.ParseDecimal(candidate.num)
-	digits, err := setWindowBigDecimal(
-		&c.coeff, &c.scale, &parsed, &c.aux, cancel,
-	)
+	digits, err := setWindowBigDecimal(&c.coeff, &c.scale, &parsed, &c.aux, cancel)
 	if err != nil {
 		return 0, err
 	}
-	comparison := c.scale.Cmp(&e.rangeTarget.scale)
-	shift := int64(0)
-	if comparison > 0 {
-		c.tmp.Sub(&c.scale, &e.rangeTarget.scale)
-	} else if comparison < 0 {
-		c.tmp.Sub(&e.rangeTarget.scale, &c.scale)
-	}
-	if comparison != 0 {
-		var ok bool
-		shift, ok = boundedBigShift(&c.tmp, e.aggregateBudget.limit)
-		if !ok {
-			return 0, e.aggregateBudget.budgetError(math.MaxInt64)
-		}
-	}
-	predicted := saturatedBytes(int64(max(digits, e.rangeTarget.digits)), shift)
-	need := saturatedBytes(
-		aggregateAccBaseBytes,
-		saturatedProduct(saturatedBytes(predicted, int64(len(candidate.num))+64), 16),
-	)
-	if need == math.MaxInt64 {
-		return 0, errWindowSize
-	}
-	if err := e.aggregateLease.reserve(&e.aggregateBudget, need); err != nil {
+	c.digits = digits
+	cmp, shift, _, err := e.alignWindowBig(c, &e.rangeTarget.scale, e.rangeTarget.digits, int64(len(candidate.num)))
+	if err != nil {
 		return 0, err
 	}
-
 	var result int
 	switch {
-	case comparison > 0:
-		c.termCoeff.Set(&c.coeff)
-		if err := multiplyWindowPow10(&c.termCoeff, shift, &c.aux, cancel); err != nil {
-			return 0, err
-		}
-		result = c.termCoeff.Cmp(&e.rangeTarget.coeff)
-	case comparison < 0:
+	case cmp > 0:
+		c.mulPow10(&c.coeff, int(shift))
+		result = c.coeff.Cmp(&e.rangeTarget.coeff)
+	case cmp < 0:
 		c.termCoeff.Set(&e.rangeTarget.coeff)
-		if err := multiplyWindowPow10(&c.termCoeff, shift, &c.aux, cancel); err != nil {
-			return 0, err
-		}
+		c.mulPow10(&c.termCoeff, int(shift))
 		result = c.coeff.Cmp(&c.termCoeff)
 	default:
 		result = c.coeff.Cmp(&e.rangeTarget.coeff)
@@ -644,7 +609,7 @@ func setWindowBigDecimal(
 		return 1, cancel.err()
 	}
 	digits := len(value.IntDigits) + len(value.FracDigits)
-	for at := 0; at < digits; at++ {
+	for at := range digits {
 		if err := cancel.checkpoint(at); err != nil {
 			return 0, err
 		}
@@ -676,33 +641,6 @@ func setWindowBigDecimal(
 	return digits, cancel.err()
 }
 
-func multiplyWindowPow10(
-	value *big.Int,
-	shift int64,
-	scratch *big.Int,
-	cancel *CancelFlag,
-) error {
-	const chunkDigits = int64(18)
-	const chunk = int64(1_000_000_000_000_000_000)
-	scratch.SetInt64(chunk)
-	for at := int64(0); shift >= chunkDigits; at++ {
-		if err := cancel.checkpoint(int(at)); err != nil {
-			return err
-		}
-		value.Mul(value, scratch)
-		shift -= chunkDigits
-	}
-	if shift != 0 {
-		power := int64(1)
-		for range shift {
-			power *= 10
-		}
-		scratch.SetInt64(power)
-		value.Mul(value, scratch)
-	}
-	return cancel.err()
-}
-
 func resolveWindowFrameAt(
 	frame windowRowsFrame,
 	position, rows int,
@@ -711,68 +649,51 @@ func resolveWindowFrameAt(
 ) (int, int) {
 	if frame.unit == windowFrameGroups {
 		advanceWindowGroup(groups, position, group)
-		start := resolveWindowGroupStart(frame.start, *group, rows, groups)
-		end := resolveWindowGroupEnd(frame.end, *group, rows, groups)
+		start := resolveWindowBoundIndex(frame.start, *group, len(groups)-1, false)
+		end := resolveWindowBoundIndex(frame.end, *group, len(groups)-1, true)
 		if end < start {
-			end = start
+			return groups[start], groups[start]
 		}
-		return start, end
+		return groups[start], groups[end]
 	}
-	start := resolveWindowStart(frame.start, position, rows)
-	end := resolveWindowEnd(frame.end, position, rows)
+	start := resolveWindowBoundIndex(frame.start, position, rows, false)
+	end := resolveWindowBoundIndex(frame.end, position, rows, true)
 	if end < start {
 		end = start
 	}
 	return start, end
 }
 
-func resolveWindowGroupStart(
-	bound windowFrameBound,
-	group, rows int,
-	groups []int,
-) int {
+// resolveWindowBoundIndex resolves a ROWS or GROUPS frame bound into a
+// half-open index in [0, count]. For GROUPS, count is len(groups)-1 and the
+// caller indexes groups[idx].
+func resolveWindowBoundIndex(bound windowFrameBound, pos, count int, isEnd bool) int {
+	add := 0
+	if isEnd {
+		add = 1
+	}
 	switch bound.kind {
 	case windowUnboundedPreceding:
 		return 0
 	case windowPreceding:
-		if bound.offset > group {
+		if bound.offset > pos {
 			return 0
 		}
-		return groups[group-bound.offset]
+		return pos - bound.offset + add
 	case windowCurrentRow:
-		return groups[group]
+		return pos + add
 	case windowFollowing:
-		if bound.offset >= len(groups)-1-group {
-			return rows
+		if bound.offset >= count-add-pos {
+			return count
 		}
-		return groups[group+bound.offset]
-	default:
-		return rows
-	}
-}
-
-func resolveWindowGroupEnd(
-	bound windowFrameBound,
-	group, rows int,
-	groups []int,
-) int {
-	switch bound.kind {
-	case windowPreceding:
-		if bound.offset > group {
-			return 0
-		}
-		return groups[group-bound.offset+1]
-	case windowCurrentRow:
-		return groups[group+1]
-	case windowFollowing:
-		if bound.offset >= len(groups)-2-group {
-			return rows
-		}
-		return groups[group+bound.offset+1]
+		return pos + bound.offset + add
 	case windowUnboundedFollowing:
-		return rows
+		return count
 	default:
-		return 0
+		if isEnd {
+			return 0
+		}
+		return count
 	}
 }
 
@@ -800,46 +721,4 @@ func (e *windowExecutor) buildWindowGroups(
 	}
 	e.groups = append(e.groups, end-start)
 	return cancel.err()
-}
-
-func resolveWindowStart(bound windowFrameBound, position, rows int) int {
-	switch bound.kind {
-	case windowUnboundedPreceding:
-		return 0
-	case windowPreceding:
-		if bound.offset > position {
-			return 0
-		}
-		return position - bound.offset
-	case windowCurrentRow:
-		return position
-	case windowFollowing:
-		if bound.offset >= rows-position {
-			return rows
-		}
-		return position + bound.offset
-	default:
-		return rows
-	}
-}
-
-func resolveWindowEnd(bound windowFrameBound, position, rows int) int {
-	switch bound.kind {
-	case windowPreceding:
-		if bound.offset > position {
-			return 0
-		}
-		return position - bound.offset + 1
-	case windowCurrentRow:
-		return position + 1
-	case windowFollowing:
-		if bound.offset >= rows-1-position {
-			return rows
-		}
-		return position + bound.offset + 1
-	case windowUnboundedFollowing:
-		return rows
-	default:
-		return 0
-	}
 }

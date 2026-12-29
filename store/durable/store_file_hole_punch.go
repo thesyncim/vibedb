@@ -428,69 +428,45 @@ func (c *Table) appendHolePunchSource(
 		return 0, 0, false
 	}
 	before := len(b.ranges)
-	switch candidateSource {
-	case 0:
-		beforeCursor := b.reusableCursor
-		b.ranges, b.reusableCursor = appendHolePunchOffsetWindow(
-			b.ranges, c.reusable, b.reusableCursor, identityLimit,
-		)
-		done = b.reusableCursor == fileStoreHolePunchOffsetSweepDone
-		for rank := before; rank < len(b.ranges); rank++ {
-			b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
-		}
-		kept, _ := fileStoreHolePunchCandidatePrefix(
-			b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
-		)
-		if kept < len(b.ranges)-before {
-			b.ranges = b.ranges[:before]
-			b.reusableCursor = beforeCursor
+	beforeReusable, beforePending, beforeAbsorbed := b.reusableCursor, b.pendingCursor, b.absorbedCursor
+	appendSource := func(limit int) bool {
+		switch candidateSource {
+		case 0:
 			b.ranges, b.reusableCursor = appendHolePunchOffsetWindow(
-				b.ranges, c.reusable, b.reusableCursor, kept,
+				b.ranges, c.reusable, beforeReusable, limit,
 			)
-			for rank := before; rank < len(b.ranges); rank++ {
-				b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
-			}
-			done = false
-		}
-	case 1:
-		beforeCursor := b.pendingCursor
-		b.ranges, b.pendingCursor, done = c.reclaimer.AppendPunchableAfter(
-			b.ranges, b.current, b.fallback, b.pendingCursor, identityLimit,
-		)
-		for rank := before; rank < len(b.ranges); rank++ {
-			b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
-		}
-		kept, _ := fileStoreHolePunchCandidatePrefix(
-			b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
-		)
-		if kept < len(b.ranges)-before {
-			b.ranges = b.ranges[:before]
-			b.pendingCursor = beforeCursor
-			b.ranges, b.pendingCursor, _ = c.reclaimer.AppendPunchableAfter(
-				b.ranges, b.current, b.fallback, b.pendingCursor, kept,
+			return b.reusableCursor == fileStoreHolePunchOffsetSweepDone
+		case 1:
+			var finished bool
+			b.ranges, b.pendingCursor, finished = c.reclaimer.AppendPunchableAfter(
+				b.ranges, b.current, b.fallback, beforePending, limit,
 			)
-			for rank := before; rank < len(b.ranges); rank++ {
-				b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
-			}
-			done = false
+			return finished
+		default:
+			b.ranges, b.absorbedCursor = appendHolePunchIndexWindow(
+				b.ranges, c.retirementAbsorbed, beforeAbsorbed, limit,
+			)
+			return b.absorbedCursor >= uint64(len(c.retirementAbsorbed))
 		}
-	case 2:
-		beforeCursor := b.absorbedCursor
-		b.ranges, b.absorbedCursor = appendHolePunchIndexWindow(
-			b.ranges, c.retirementAbsorbed, b.absorbedCursor, identityLimit,
-		)
-		done = b.absorbedCursor >= uint64(len(c.retirementAbsorbed))
-		for rank := before; rank < len(b.ranges); rank++ {
-			b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
-		}
-		kept, _ := fileStoreHolePunchCandidatePrefix(
-			b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
-		)
-		if kept < len(b.ranges)-before {
+	}
+	done = appendSource(identityLimit)
+	for rank := before; rank < len(b.ranges); rank++ {
+		b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
+	}
+	if kept, _ := fileStoreHolePunchCandidatePrefix(
+		b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
+	); kept < len(b.ranges)-before {
+		if candidateSource == 2 {
 			b.ranges = b.ranges[:before+kept]
-			b.absorbedCursor = beforeCursor + uint64(kept)
-			done = false
+			b.absorbedCursor = beforeAbsorbed + uint64(kept)
+		} else {
+			b.ranges = b.ranges[:before]
+			appendSource(kept)
+			for rank := before; rank < len(b.ranges); rank++ {
+				b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
+			}
 		}
+		done = false
 	}
 	identities = len(b.ranges) - before
 	candidateRuns = recordHolePunchCandidateRuns(b, candidateSource, before)

@@ -47,16 +47,17 @@ type fastCanonSWARSpan16 struct {
 }
 
 type fastCanonSWARState struct {
-	members   [fastCanonSWARMaxMembers]fastCanonSWARMember
-	objs      [fastCanonSWARMaxObjs]fastCanonSWARNode
-	arrs      [fastCanonSWARMaxObjs]fastCanonSWARNode
-	arrElems  [fastCanonSWARMaxArrElem]fastCanonSWARSpan16
-	nMem      int
-	nObj      int
-	nArr      int
-	nElem     int
-	nSpans    int
-	allSorted bool
+	members    [fastCanonSWARMaxMembers]fastCanonSWARMember
+	objs       [fastCanonSWARMaxObjs]fastCanonSWARNode
+	arrs       [fastCanonSWARMaxObjs]fastCanonSWARNode
+	arrElems   [fastCanonSWARMaxArrElem]fastCanonSWARSpan16
+	nMem       int
+	nObj       int
+	nArr       int
+	nElem      int
+	nSpans     int
+	allSorted  bool
+	allowDupes bool
 }
 
 const (
@@ -118,6 +119,50 @@ func AppendFastCanonicalASCIISpans(
 	}, true
 }
 
+// AppendFastCanonicalASCII validates and canonicalizes a compact (no
+// whitespace) printable-ASCII JSON object in a single zero-allocation SWAR pass
+// without emitting token spans. Duplicate object keys are preserved in original
+// relative order. If ok && isCanon, src is already canonical and returned
+// without copying.
+func AppendFastCanonicalASCII(dst, src []byte, maxDepth int) (out []byte, isCanon, ok bool) {
+	if len(src) < 2 || len(src) > fastCanonSWARMaxBytes ||
+		src[0] != '{' || src[len(src)-1] != '}' || maxDepth < 1 {
+		return dst, false, false
+	}
+	if len(src) == 2 {
+		return src, true, true
+	}
+	depthLimit := min(maxDepth, fastCanonMaxDepth)
+	var st fastCanonSWARState
+	st.allSorted = true
+	st.allowDupes = true
+	rootIdx, end, status := st.parseObject(src, 0, 0, depthLimit)
+	if status != fastCanonStatusOK || end != len(src) {
+		return dst, false, false
+	}
+	if st.allSorted {
+		return src, true, true
+	}
+	if cap(dst) < len(src) {
+		dst = make([]byte, 0, len(src))
+	}
+	out = dst[:len(src)]
+	var spanScratch [0]UnifiedTokenSpan
+	off, _ := st.emitObjectInto(out, 0, src, spanScratch[:0], rootIdx, false)
+	return out[:off], false, true
+}
+
+// ScanPlainASCIIString advances past a quoted printable-ASCII JSON string
+// containing no escapes or control bytes, using 8-byte SWAR scanning.
+func ScanPlainASCIIString(src []byte, pos int) (int, bool) {
+	return fastCanonScanPlainASCIIString(src, pos)
+}
+
+// ScanASCIINumber advances past a valid JSON number starting at pos.
+func ScanASCIINumber(src []byte, pos int) (int, bool) {
+	return fastCanonScanNumber(src, pos)
+}
+
 func fastCanonSinglePassSWAR(
 	dst, src []byte,
 	spans []UnifiedTokenSpan,
@@ -149,7 +194,7 @@ func fastCanonSinglePassSWAR(
 		return dst[:base+len(src)], spans, fastCanonStatusOK
 	}
 	var off int
-	off, spans = st.emitObjectInto(out, 0, src, spans[:0], rootIdx)
+	off, spans = st.emitObjectInto(out, 0, src, spans[:0], rootIdx, true)
 	return dst[:base+off], spans, fastCanonStatusOK
 }
 
@@ -195,7 +240,7 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 				}
 			} else {
 				cmp := bytes.Compare(prevKey, curKey)
-				if cmp == 0 {
+				if cmp == 0 && !st.allowDupes {
 					return 0, 0, fastCanonStatusReject
 				}
 				if cmp > 0 {
@@ -218,6 +263,9 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 			st.nSpans++
 		case '{':
 			if vStart+1 < len(src) && src[vStart+1] == '}' {
+				if st.allowDupes && depth+1 >= depthLimit {
+					return 0, 0, fastCanonStatusReject
+				}
 				vEnd, vOK = vStart+2, true
 				st.nSpans++
 			} else {
@@ -233,6 +281,9 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 			}
 		case '[':
 			if vStart+1 < len(src) && src[vStart+1] == ']' {
+				if st.allowDupes && depth+1 >= depthLimit {
+					return 0, 0, fastCanonStatusReject
+				}
 				vEnd, vOK = vStart+2, true
 				st.nSpans++
 			} else {
@@ -303,7 +354,10 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 				} else {
 					cmp := bytes.Compare(pk, curKey)
 					if cmp == 0 {
-						return 0, 0, fastCanonStatusReject
+						if !st.allowDupes {
+							return 0, 0, fastCanonStatusReject
+						}
+						break
 					}
 					if cmp < 0 {
 						break
@@ -418,13 +472,16 @@ func (st *fastCanonSWARState) emitObjectInto(
 	src []byte,
 	spans []UnifiedTokenSpan,
 	objIdx int,
+	emitSpans bool,
 ) (int, []UnifiedTokenSpan) {
 	node := st.objs[objIdx]
 	count := int(node.count)
 	if count == 0 {
 		out[off] = '{'
 		out[off+1] = '}'
-		spans = append(spans, UnifiedTokenSpan{Start: uint32(off), End: uint32(off + 2)})
+		if emitSpans {
+			spans = append(spans, UnifiedTokenSpan{Start: uint32(off), End: uint32(off + 2)})
+		}
 		return off + 2, spans
 	}
 	members := st.members[int(node.first) : int(node.first)+count]
@@ -443,7 +500,7 @@ func (st *fastCanonSWARState) emitObjectInto(
 		off++
 		switch mem.kind {
 		case 1:
-			off, spans = st.emitObjectInto(out, off, src, spans, int(mem.childIdx))
+			off, spans = st.emitObjectInto(out, off, src, spans, int(mem.childIdx), emitSpans)
 		case 2:
 			an := st.arrs[int(mem.childIdx)]
 			elems := st.arrElems[int(an.first) : int(an.first)+int(an.count)]
@@ -457,14 +514,18 @@ func (st *fastCanonSWARState) emitObjectInto(
 				el := elems[e]
 				s := off
 				off = fastCanonCopyToken(out, off, src[el.start:el.end])
-				spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(off)})
+				if emitSpans {
+					spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(off)})
+				}
 			}
 			out[off] = ']'
 			off++
 		default:
 			s := off
 			off = fastCanonCopyToken(out, off, src[mem.valStart:mem.valEnd])
-			spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(off)})
+			if emitSpans {
+				spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(off)})
+			}
 		}
 	}
 	out[off] = '}'

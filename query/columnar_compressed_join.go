@@ -200,46 +200,19 @@ func CompressedDictHashJoin(
 	}
 
 	err = probeSnap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		stats.BlocksTotal++
-		stats.RowsTotal += uint64(v.Rows())
-		if skip, viaVTT1 := canSkipBlock(v.SkipMeta(), probePreds); skip {
-			if viaVTT1 {
-				stats.BlocksSkippedVTT1++
-			} else {
-				stats.BlocksSkippedMinMax++
-			}
-			return nil
+		pStripe, skip, merr := recordAndMaterializeBlock(&stats, sc, v, probePreds)
+		if merr != nil || skip {
+			return merr
 		}
-		stats.BlocksScanned++
-		stats.RowsScanned += uint64(v.Rows())
-		if v.HasStripeOverflow() {
-			stats.OverflowBlocksRead++
-		} else {
-			stats.InlineBlocksRead++
-		}
-		pStripe, merr := v.MaterializeStripeInto(sc.stripeBuf)
+		sel, hasSel, residual, _, merr := evalStripePreds(pStripe, v.Rows(), probePreds, sc)
 		if merr != nil {
 			return merr
 		}
-		if v.HasStripeOverflow() {
-			sc.stripeBuf = pStripe
+		if len(residual) > 0 {
+			return fmt.Errorf("vibedb: compressed dict join residual predicates unsupported")
 		}
-		var (
-			sel    []uint32
-			hasSel bool
-		)
-		if len(probePreds) > 0 {
-			var residual []CompressedPredicate
-			sel, hasSel, residual, merr = evalCompressedPreds(pStripe, v.Rows(), probePreds, sc)
-			if merr != nil {
-				return merr
-			}
-			if len(residual) > 0 {
-				return fmt.Errorf("vibedb: compressed dict join residual predicates unsupported")
-			}
-			if hasSel && len(sel) == 0 {
-				return nil
-			}
+		if hasSel && len(sel) == 0 {
+			return nil
 		}
 
 		for _, bo := range buildOffs {

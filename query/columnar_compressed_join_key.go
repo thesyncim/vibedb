@@ -46,27 +46,9 @@ func (st *columnarAggState) accumulateJoinRow(kind CompressedJoinAggKind, col *c
 		v := col.I64[row]
 		switch kind {
 		case JoinOutputSum, JoinOutputAvg:
-			total, ok := checkedAddInt64(st.sumI64, v)
-			if !ok {
-				return false
-			}
-			st.sumI64 = total
-			st.count++
-			return true
+			return st.addI64(v)
 		case JoinOutputMin, JoinOutputMax:
-			if !st.hasExtreme {
-				st.minI64 = v
-				st.maxI64 = v
-				st.hasExtreme = true
-			} else {
-				if v < st.minI64 {
-					st.minI64 = v
-				}
-				if v > st.maxI64 {
-					st.maxI64 = v
-				}
-			}
-			st.count++
+			st.updateExtremeI64(v)
 			return true
 		}
 	case columnbatch.TypeFloat64:
@@ -74,29 +56,55 @@ func (st *columnarAggState) accumulateJoinRow(kind CompressedJoinAggKind, col *c
 		v := col.F64[row]
 		switch kind {
 		case JoinOutputSum, JoinOutputAvg:
-			sum := st.sumF64 + v
-			if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
-				return false
-			}
-			st.sumF64 = sum
-			st.count++
-			return true
+			return st.addF64(v)
 		case JoinOutputMin, JoinOutputMax:
-			if !st.hasExtreme {
-				st.minF64 = v
-				st.maxF64 = v
-				st.hasExtreme = true
-			} else {
-				st.minF64 = float64MinPG(st.minF64, v)
-				st.maxF64 = float64MaxPG(st.maxF64, v)
-			}
-			st.count++
+			st.updateExtremeF64(v)
 			return true
 		}
 	default:
 		return false
 	}
 	return false
+}
+
+func (st *columnarAggState) addI64(v int64) bool {
+	total, ok := checkedAddInt64(st.sumI64, v)
+	if !ok {
+		return false
+	}
+	st.sumI64 = total
+	st.count++
+	return true
+}
+
+func (st *columnarAggState) updateExtremeI64(v int64) {
+	if !st.hasExtreme {
+		st.minI64, st.maxI64, st.hasExtreme = v, v, true
+	} else {
+		st.minI64 = min(st.minI64, v)
+		st.maxI64 = max(st.maxI64, v)
+	}
+	st.count++
+}
+
+func (st *columnarAggState) addF64(v float64) bool {
+	sum := st.sumF64 + v
+	if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
+		return false
+	}
+	st.sumF64 = sum
+	st.count++
+	return true
+}
+
+func (st *columnarAggState) updateExtremeF64(v float64) {
+	if !st.hasExtreme {
+		st.minF64, st.maxF64, st.hasExtreme = v, v, true
+	} else {
+		st.minF64 = float64MinPG(st.minF64, v)
+		st.maxF64 = float64MaxPG(st.maxF64, v)
+	}
+	st.count++
 }
 
 func cloneJoinKeyVal(col *columnbatch.Column, row int, arena *[]byte) (columnarGroupKeyVal, bool) {

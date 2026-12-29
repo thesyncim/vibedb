@@ -366,6 +366,7 @@ func scoreCompoundPlan(
 	tableRows := stats.Rows().Value
 	uniqueExact := plan.fullExact && plan.index.Unique && plan.inPos < 0
 	inFactor := float64(max(plan.inCount, 1))
+	inSmall := plan.inPos < 0 || plan.inCount <= candSmallInMax
 	switch {
 	case uniqueExact:
 		score.tier = candTierUniqueExact
@@ -377,24 +378,21 @@ func scoreCompoundPlan(
 		score.tier = candTierCompoundExact
 		score.selectivity = 0.01 / float64(max(plan.prefixLen, 2))
 	case plan.fullExact:
-		if plan.inCount <= candSmallInMax {
+		score.tier = candTierBroad
+		if inSmall {
 			score.tier = candTierSmallIn
-		} else {
-			score.tier = candTierBroad
 		}
 		score.selectivity = min(0.85, (0.01/float64(max(plan.prefixLen, 2)))*inFactor)
 	case plan.hasRange && plan.span.HasLower && plan.span.HasUpper:
-		if plan.inPos < 0 || plan.inCount <= candSmallInMax {
+		score.tier = candTierBroad
+		if inSmall {
 			score.tier = candTierCompoundPrefixRange
-		} else {
-			score.tier = candTierBroad
 		}
 		score.selectivity = min(0.85, (0.07/float64(max(plan.prefixLen, 1)))*inFactor)
 	case plan.hasRange:
-		if plan.inPos < 0 || plan.inCount <= candSmallInMax {
+		score.tier = candTierBroad
+		if inSmall {
 			score.tier = candTierCompoundOpenRange
-		} else {
-			score.tier = candTierBroad
 		}
 		score.selectivity = min(0.85, (0.28/float64(max(plan.prefixLen, 1)))*inFactor)
 	case plan.prefixLen >= 2 && plan.inPos < 0:
@@ -570,16 +568,11 @@ func (kid *compiledPredicate) scoreAndLeaf(
 		if !requireExact && caps.prefixRanges != nil {
 			if index, ok := leadingCompoundIndex(path, indexes); ok {
 				val, valPresent, valBindable := kid.comparisonScalar(w)
-				sc := scoreSingleEquality(index, val, valBindable && valPresent, caps.stats)
+				// A 1-col prefix of a multi-column UNIQUE index is not unique.
+				eff := index
+				eff.Unique = false
+				sc := scoreSingleEquality(eff, val, valBindable && valPresent, caps.stats)
 				sc.colCount = index.ColumnCount
-				if index.Unique {
-					// A 1-col prefix of a multi-column UNIQUE index is not unique.
-					sc.tier = candTierSingleExact
-					sc.selectivity = 0.05
-					if col, hasCol := lookupColumnStat(caps.stats, index.Columns[0]); hasCol {
-						sc.selectivity, sc.mcvFreq = columnEqualitySelectivity(col, val, valBindable && valPresent)
-					}
-				}
 				return sc, true
 			}
 		}
@@ -643,16 +636,8 @@ func (kid *compiledPredicate) scoreAndLeaf(
 			tier:        candTierBroad,
 			inCount:     len(kid.kids),
 		}, true
-	case predNot:
-		if !caps.hasLive || len(kid.kids) != 1 {
-			return candidateScore{}, false
-		}
-		return candidateScore{
-			selectivity: 0.90,
-			tier:        candTierComplement,
-		}, true
-	case predAntiBound, predSQLAntiBound:
-		if !caps.hasLive {
+	case predNot, predAntiBound, predSQLAntiBound:
+		if !caps.hasLive || (kid.kind == predNot && len(kid.kids) != 1) {
 			return candidateScore{}, false
 		}
 		return candidateScore{

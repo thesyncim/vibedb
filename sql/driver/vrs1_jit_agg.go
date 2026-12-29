@@ -131,35 +131,8 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 	if activePreds > 0 {
 		var ok bool
 		nodes, filterNode, ok = vrs1CompileFilterDAG(preds, r.jitNodes[:0], &colSlotMap, &slotCount)
-		if !ok {
+		if !ok || !bindVRS1JITFilterCols(vc, idx, preds, &colSlotMap, slotCount, lo, hi, &in) {
 			return false, nil
-		}
-		for i := range preds {
-			if preds[i].skip {
-				continue
-			}
-			var s uint8
-			for k := range slotCount {
-				if colSlotMap[k] == preds[i].col {
-					s = uint8(k)
-					break
-				}
-			}
-			cb, nw, _, err := vc.ensureCachedWorkCol(idx, preds[i].col, preds[i].kind)
-			if err != nil {
-				return false, nil
-			}
-			if preds[i].kind == durable.TypedColFloat64 {
-				in.F64Cols[s] = cb.floats[lo:hi]
-			} else {
-				in.Cols[s] = cb.ints[lo:hi]
-			}
-			if len(nw) != 0 {
-				if lo != 0 {
-					return false, nil
-				}
-				in.ColNulls[s] = nw
-			}
 		}
 	}
 

@@ -24,6 +24,19 @@ import (
 // General Decorrelated Semi-Join + FTS Top-K Execution (BP128 / Index / Scan)
 // ============================================================================
 
+func (cache *complexDBCache) returnEmptySemiJoinFTS(
+	pTok, mTok complexTableToken,
+	sj *semiJoinFTSPlan,
+	driver string,
+) *complexRouterRows {
+	res := &semiJoinFTSResult{
+		headers: sj.outHeaders,
+		numCols: len(sj.outCols),
+		driver:  driver,
+	}
+	return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj)
+}
+
 func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) (sqldriver.Rows, bool, error) {
 	c := s.conn
 	db := c.db
@@ -68,12 +81,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 		db.mu.RUnlock()
 		_ = pSnap.Close()
 		_ = mSnap.Close()
-		res := &semiJoinFTSResult{
-			headers: sj.outHeaders,
-			numCols: len(sj.outCols),
-			driver:  sj.memberTable,
-		}
-		return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
+		return cache.returnEmptySemiJoinFTS(pTok, mTok, sj, sj.memberTable), true, nil
 	}
 
 	keySet, strKeys, intKeys, ok := collectSemiJoinKeys(mSnap, mMeta, sj)
@@ -88,12 +96,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	if keySet.len() == 0 {
 		db.mu.RUnlock()
 		_ = pSnap.Close()
-		res := &semiJoinFTSResult{
-			headers: sj.outHeaders,
-			numCols: len(sj.outCols),
-			driver:  sj.memberTable,
-		}
-		return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
+		return cache.returnEmptySemiJoinFTS(pTok, mTok, sj, sj.memberTable), true, nil
 	}
 
 	parentIdxName, parentIdxHasOrd0 := pMeta.findSemiJoinParentIndex(sj)
@@ -108,12 +111,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 		if bpOK && bpCount == 0 {
 			db.mu.RUnlock()
 			_ = pSnap.Close()
-			res := &semiJoinFTSResult{
-				headers: sj.outHeaders,
-				numCols: len(sj.outCols),
-				driver:  sj.tsvCol,
-			}
-			return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
+			return cache.returnEmptySemiJoinFTS(pTok, mTok, sj, sj.tsvCol), true, nil
 		}
 	}
 
@@ -332,8 +330,7 @@ func collectSemiJoinKeys(
 		return nil
 	}
 
-	idxName := mMeta.findExactPrefixIndex(sj.scopeCol, sj.memberKey)
-	if idxName != "" {
+	if idxName := mMeta.findExactPrefixIndex(sj.scopeCol, sj.memberKey); idxName != "" {
 		var needleBuf []byte
 		var e0, e1 [1]vibejson.IndexEntry
 		var n0, n1 vibejson.Index
@@ -353,13 +350,7 @@ func collectSemiJoinKeys(
 				if err != nil {
 					return keySet, nil, nil, false
 				}
-				if len(strKeys) > 1 {
-					slices.Sort(strKeys)
-				}
-				if len(intKeys) > 1 {
-					slices.Sort(intKeys)
-				}
-				return keySet, strKeys, intKeys, true
+				goto sortKeys
 			}
 		}
 	}
@@ -367,6 +358,7 @@ func collectSemiJoinKeys(
 	if _, err = mSnap.RangeRawBuffer(scanScratch, visit); err != nil {
 		return keySet, nil, nil, false
 	}
+sortKeys:
 	if len(strKeys) > 1 {
 		slices.Sort(strKeys)
 	}
@@ -818,42 +810,5 @@ func unquoteJSONStringBytes(raw, dst []byte) ([]byte, bool, error) {
 }
 
 func parseJSONInt64Fast(raw []byte) (int64, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	i := 0
-	neg := false
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-		if i >= len(raw) {
-			return 0, false
-		}
-	}
-	var u uint64
-	const maxPos = uint64(1<<63 - 1)
-	const maxNeg = uint64(1 << 63)
-	for ; i < len(raw); i++ {
-		d := raw[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		if u > maxNeg/10 || (u == maxNeg/10 && d > 8) {
-			return 0, false
-		}
-		u = u*10 + uint64(d)
-	}
-	if neg {
-		if u > maxNeg {
-			return 0, false
-		}
-		if u == maxNeg {
-			return -1 << 63, true
-		}
-		return -int64(u), true
-	}
-	if u > maxPos {
-		return 0, false
-	}
-	return int64(u), true
+	return parseExactInt64JSON(raw)
 }

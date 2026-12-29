@@ -196,11 +196,3 @@ func rpArrayContainsU16(data []byte, n int, x uint16) bool {
 	}
 	return false
 }
-
-func rpArrayAndCountU16(a []byte, nA int, b []byte, nB int) int {
-	return rpArrayAndCountScalar(a, nA, b, nB)
-}
-
-func rpArrayAndU16Into(dst []uint16, a []byte, nA int, b []byte, nB int) []uint16 {
-	return rpArrayAndU16IntoScalar(dst, a, nA, b, nB)
-}

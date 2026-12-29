@@ -313,38 +313,7 @@ func (st *columnarAggState) accumulateBatch(col *columnbatch.Column, sel []uint1
 			st.count += cnt
 			return true
 		case aggMin, aggMax:
-			var mn, mx float64
-			var cnt int64
-			if sel == nil {
-				for i := 0; i < col.Rows; i++ {
-					if col.IsNull(i) {
-						continue
-					}
-					v := col.F64[i]
-					if cnt == 0 {
-						mn, mx = v, v
-					} else {
-						mn = float64MinPG(mn, v)
-						mx = float64MaxPG(mx, v)
-					}
-					cnt++
-				}
-			} else {
-				for _, r := range sel {
-					i := int(r)
-					if col.IsNull(i) {
-						continue
-					}
-					v := col.F64[i]
-					if cnt == 0 {
-						mn, mx = v, v
-					} else {
-						mn = float64MinPG(mn, v)
-						mx = float64MaxPG(mx, v)
-					}
-					cnt++
-				}
-			}
+			mn, mx, cnt := minMaxFloat64(col, sel)
 			if cnt == 0 {
 				return true
 			}
@@ -410,35 +379,52 @@ func (st *columnarAggState) finalizeCell(w *Workspace, r *Result) (Cell, error) 
 			return nullCell(), nil
 		}
 	case aggMin:
-		if !st.hasExtreme {
-			return nullCell(), nil
-		}
-		switch st.colType {
-		case columnbatch.TypeInt64:
-			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.minI64)}, nil
-		case columnbatch.TypeDecimal:
-			return columnarDecimalCell(st.minI64, st.scale, r), nil
-		case columnbatch.TypeFloat64:
-			return Cell{kind: TypeNumber, word: math.Float64bits(st.minF64)}, nil
-		default:
-			return nullCell(), nil
-		}
+		return columnarExtremeCell(st.hasExtreme, st.colType, st.minI64, st.minF64, st.scale, r), nil
 	case aggMax:
-		if !st.hasExtreme {
-			return nullCell(), nil
-		}
-		switch st.colType {
-		case columnbatch.TypeInt64:
-			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.maxI64)}, nil
-		case columnbatch.TypeDecimal:
-			return columnarDecimalCell(st.maxI64, st.scale, r), nil
-		case columnbatch.TypeFloat64:
-			return Cell{kind: TypeNumber, word: math.Float64bits(st.maxF64)}, nil
-		default:
-			return nullCell(), nil
-		}
+		return columnarExtremeCell(st.hasExtreme, st.colType, st.maxI64, st.maxF64, st.scale, r), nil
 	default:
 		return nullCell(), nil
+	}
+}
+
+func minMaxFloat64(col *columnbatch.Column, sel []uint16) (mn, mx float64, cnt int64) {
+	n := col.Rows
+	if sel != nil {
+		n = len(sel)
+	}
+	for k := range n {
+		i := k
+		if sel != nil {
+			i = int(sel[k])
+		}
+		if col.IsNull(i) {
+			continue
+		}
+		v := col.F64[i]
+		if cnt == 0 {
+			mn, mx = v, v
+		} else {
+			mn = float64MinPG(mn, v)
+			mx = float64MaxPG(mx, v)
+		}
+		cnt++
+	}
+	return mn, mx, cnt
+}
+
+func columnarExtremeCell(has bool, typ columnbatch.ColType, iv int64, fv float64, scale int8, r *Result) Cell {
+	if !has {
+		return nullCell()
+	}
+	switch typ {
+	case columnbatch.TypeInt64:
+		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(iv)}
+	case columnbatch.TypeDecimal:
+		return columnarDecimalCell(iv, scale, r)
+	case columnbatch.TypeFloat64:
+		return Cell{kind: TypeNumber, word: math.Float64bits(fv)}
+	default:
+		return nullCell()
 	}
 }
 

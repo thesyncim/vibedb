@@ -59,6 +59,31 @@ func (s *Snapshot) appendPrimaryExactMasks(
 	return s.appendPrimaryExactMasksKey(dst, workspace, indexID, key)
 }
 
+func nextPrimaryExactTermMatch(
+	leaves []primaryExactLeaf,
+	leafAt int,
+	key []byte,
+	keyRecord storeio.IndexTermKeyRecord,
+	at int,
+) (nextAt int, match storeio.IndexTermLeafMatch, found bool) {
+	for ; at < len(leaves); at++ {
+		leaf := &leaves[at]
+		if at != leafAt && !bytes.Equal(leaf.firstKey, key) {
+			return len(leaves), storeio.IndexTermLeafMatch{}, false
+		}
+		m, ok := leaf.view.LookupRecord(keyRecord)
+		if !ok {
+			if at == leafAt && at+1 < len(leaves) &&
+				bytes.Equal(leaves[at+1].firstKey, key) {
+				continue // the term begins at the next leaf
+			}
+			return len(leaves), storeio.IndexTermLeafMatch{}, false
+		}
+		return at + 1, m, true
+	}
+	return len(leaves), storeio.IndexTermLeafMatch{}, false
+}
+
 // appendPrimaryExactMasksKey is the canonical-term core shared by equality
 // and ordered range probes. key is already a validated single- or compound-
 // index term owned by the caller for this call.
@@ -118,17 +143,11 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		// is the whole answer and the only overlay cost was the two counter
 		// loads and one empty table probe above.
 		pages := 0
-		for at := leafAt; at < len(leaves); at++ {
-			leaf := &leaves[at]
-			if at != leafAt && !bytes.Equal(leaf.firstKey, key) {
-				break // the term's stripe pieces, if any, are consecutive
-			}
-			match, found := leaf.view.LookupRecord(keyRecord)
+		for at := leafAt; ; {
+			var match storeio.IndexTermLeafMatch
+			var found bool
+			at, match, found = nextPrimaryExactTermMatch(leaves, leafAt, key, keyRecord, at)
 			if !found {
-				if at == leafAt && at+1 < len(leaves) &&
-					bytes.Equal(leaves[at+1].firstKey, key) {
-					continue // the term begins at the next leaf
-				}
 				break
 			}
 			pages++
@@ -200,38 +219,30 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 	if workspace != nil {
 		base = workspace.baseTiles[:0]
 	}
-	{
-		for at := leafAt; at < len(leaves); at++ {
-			leaf := &leaves[at]
-			if at != leafAt && !bytes.Equal(leaf.firstKey, key) {
+	for at := leafAt; ; {
+		var match storeio.IndexTermLeafMatch
+		var found bool
+		at, match, found = nextPrimaryExactTermMatch(leaves, leafAt, key, keyRecord, at)
+		if !found {
+			break
+		}
+		iterator := match.MaskIterator()
+		for {
+			tileID, mask, next := iterator.Next()
+			if !next {
 				break
 			}
-			match, found := leaf.view.LookupRecord(keyRecord)
-			if !found {
-				if at == leafAt && at+1 < len(leaves) &&
-					bytes.Equal(leaves[at+1].firstKey, key) {
-					continue // the term begins at the next leaf
-				}
-				break
+			if mask.Chunk != 0 || mask.Bits == 0 {
+				return dst, storeio.ErrPrimaryExactIndexCorrupt
 			}
-			iterator := match.MaskIterator()
-			for {
-				tileID, mask, next := iterator.Next()
-				if !next {
-					break
-				}
-				if mask.Chunk != 0 || mask.Bits == 0 {
-					return dst, storeio.ErrPrimaryExactIndexCorrupt
-				}
-				if checkRebase && epoch.rebaseFloor(tileID, atGen) != 0 {
-					// Rebased bucket: base postings void; the rebase group's
-					// absolute records are the only truth for its tiles.
-					continue
-				}
-				base = append(base, primaryExactProbeTile{
-					tileID: tileID, bits: mask.Bits,
-				})
+			if checkRebase && epoch.rebaseFloor(tileID, atGen) != 0 {
+				// Rebased bucket: base postings void; the rebase group's
+				// absolute records are the only truth for its tiles.
+				continue
 			}
+			base = append(base, primaryExactProbeTile{
+				tileID: tileID, bits: mask.Bits,
+			})
 		}
 	}
 	// Sentinel-terminated two-array merge: both sides end on an impossible

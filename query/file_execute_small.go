@@ -165,6 +165,14 @@ func (s *fileSmallScan) unbindWork() {
 	s.work.cancel = nil
 }
 
+func (s *fileSmallScan) clearScratch() {
+	clear(s.arena.heads)
+	clear(s.projectionScalars)
+	clear(s.projectionSlots)
+	s.projectionFallback = s.projectionFallback[:0]
+	s.unbindWork()
+}
+
 func (s *fileSmallScan) clearStats() {
 	s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
 }
@@ -205,13 +213,9 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 	s.bindWork(e)
 	s.batch = takeFileBatch(s.slots[:], 0, 0)
 	defer func() {
-		clear(s.arena.heads) // borrowed batch values must not retain old arenas
 		clear(s.cells)
-		clear(s.projectionScalars)
-		clear(s.projectionSlots)
-		s.projectionFallback = s.projectionFallback[:0]
 		*stats = s.stats
-		s.unbindWork()
+		s.clearScratch() // borrowed batch values must not retain old arenas
 	}()
 	if err := e.Result.prepare(p, 0); err != nil {
 		return true, err
@@ -274,12 +278,8 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 	defer func() {
 		s.batch.docs.Reset() // it borrows raw
 		s.work.clearBorrowedViews()
-		clear(s.arena.heads)
-		clear(s.projectionScalars)
-		clear(s.projectionSlots)
-		s.projectionFallback = s.projectionFallback[:0]
 		e.Stats = s.stats
-		s.unbindWork()
+		s.clearScratch()
 	}()
 	if err := e.Result.prepare(p, 0); err != nil {
 		return err
@@ -604,6 +604,26 @@ func (p *plan) makeFileRawRowsPartial(
 	return p.makeFileRowsPartial(part, selected, ctx, batch, slot, arena, mode, w), true
 }
 
+func (p *plan) classifyRawPhase(ctx *execCtx, cols []int, text *[]byte, w *Workspace) error {
+	need := 0
+	for _, col := range cols {
+		escaped, err := escapedTextBytesCancelable(w.raws[col], w.cancel)
+		if err != nil {
+			return err
+		}
+		need += escaped
+	}
+	return ctx.classifyColumns(p, cols, text, need, false, w)
+}
+
+func (p *plan) classifyRawPhases(ctx *execCtx, w *Workspace) error {
+	w.text, w.lateText = w.text[:0], w.lateText[:0]
+	if err := p.classifyRawPhase(ctx, p.filterCols, &w.text, w); err != nil {
+		return err
+	}
+	return p.classifyRawPhase(ctx, p.lateCols, &w.lateText, w)
+}
+
 // prepareFileRawRows extracts and classifies a synchronous validated batch.
 // It performs all fallible shape checks before a caller publishes any cells,
 // which lets the ordered result lane materialize directly without losing the
@@ -619,22 +639,7 @@ func (p *plan) prepareFileRawRows(
 	}
 	rows := batch.docs.Len()
 	ctx.values = resize(ctx.values, len(p.valuePaths))
-	classify := func(cols []int, text *[]byte) error {
-		need := 0
-		for _, col := range cols {
-			escaped, err := escapedTextBytesCancelable(w.raws[col], w.cancel)
-			if err != nil {
-				return err
-			}
-			need += escaped
-		}
-		return ctx.classifyColumns(p, cols, text, need, false, w)
-	}
-	w.text, w.lateText = w.text[:0], w.lateText[:0]
-	if err := classify(p.filterCols, &w.text); err != nil {
-		return nil, nil, true, err
-	}
-	if err := classify(p.lateCols, &w.lateText); err != nil {
+	if err := p.classifyRawPhases(ctx, w); err != nil {
 		return nil, nil, true, err
 	}
 	var selected []int
@@ -898,7 +903,7 @@ func (p *plan) runFileSmallAgg(
 				return true, err
 			}
 			if !rawTopLevelScalars(s.batch.docs.Doc(row), allPaths, allDst, row) {
-				s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+				s.clearStats()
 				return false, nil
 			}
 		}
@@ -910,22 +915,7 @@ func (p *plan) runFileSmallAgg(
 			w.raws[col] = allDst[col][:rows]
 		}
 		ctx.values = resize(ctx.values, len(p.valuePaths))
-		classify := func(cols []int, text *[]byte) error {
-			need := 0
-			for _, col := range cols {
-				escaped, cerr := escapedTextBytesCancelable(w.raws[col], w.cancel)
-				if cerr != nil {
-					return cerr
-				}
-				need += escaped
-			}
-			return ctx.classifyColumns(p, cols, text, need, false, w)
-		}
-		w.text, w.lateText = w.text[:0], w.lateText[:0]
-		if err := classify(p.filterCols, &w.text); err != nil {
-			return true, err
-		}
-		if err := classify(p.lateCols, &w.lateText); err != nil {
+		if err := p.classifyRawPhases(ctx, w); err != nil {
 			return true, err
 		}
 		ctx.nums = resize(ctx.nums, len(p.numPaths))

@@ -74,50 +74,46 @@ func loadVCC1RefStreams(
 	return true
 }
 
-// resolveVCC1IntAt resolves an integer or date value at (hole, row) through an
-// acyclic chain of CrossDelta streams in O(depth) with zero allocations.
-func resolveVCC1IntAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (val int64, isDate, ok bool) {
+func walkVCC1Chain(refs *[vccMaxRefHoles]compactStreamView, refCount, hole int, depKind uint8, minHdr int, chain *[vccMaxRefHoles]int) (base, depth int, ok bool) {
 	if hole < 0 || hole >= refCount || hole >= vccMaxRefHoles {
-		return 0, false, false
+		return 0, 0, false
 	}
-	var chain [vccMaxRefHoles]int
-	depth := 0
 	cur := hole
 	for {
 		st := &refs[cur]
-		if st.kind != compactStreamCrossDelta {
-			if st.kind == compactStreamDate {
-				v, vOK := st.vccIntAt(row)
-				if !vOK {
-					return 0, false, false
-				}
-				val, isDate = v, true
-			} else {
-				v, vOK := st.vccIntAt(row)
-				if !vOK {
-					return 0, false, false
-				}
-				val, isDate = v, false
-			}
-			break
+		if st.kind != depKind {
+			return cur, depth, true
 		}
-		if depth >= vccMaxRefHoles || len(st.data) < vccCrossDeltaHdrBytes {
-			return 0, false, false
+		if depth >= vccMaxRefHoles || len(st.data) < minHdr {
+			return 0, 0, false
 		}
 		refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
 		if refHole >= cur || refHole >= refCount {
-			return 0, false, false
+			return 0, 0, false
 		}
 		chain[depth] = cur
 		depth++
 		cur = refHole
 	}
+}
+
+// resolveVCC1IntAt resolves an integer or date value at (hole, row) through an
+// acyclic chain of CrossDelta streams in O(depth) with zero allocations.
+func resolveVCC1IntAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (val int64, isDate, ok bool) {
+	var chain [vccMaxRefHoles]int
+	base, depth, ok := walkVCC1Chain(refs, refCount, hole, compactStreamCrossDelta, vccCrossDeltaHdrBytes, &chain)
+	if !ok {
+		return 0, false, false
+	}
+	val, ok = refs[base].vccIntAt(row)
+	if !ok {
+		return 0, false, false
+	}
+	isDate = refs[base].kind == compactStreamDate
 	for i := depth - 1; i >= 0; i-- {
-		v, d, vOK := refs[chain[i]].decodeCrossDeltaAt(row, val)
-		if !vOK {
+		if val, isDate, ok = refs[chain[i]].decodeCrossDeltaAt(row, val); !ok {
 			return 0, false, false
 		}
-		val, isDate = v, d
 	}
 	return val, isDate, true
 }
@@ -125,33 +121,14 @@ func resolveVCC1IntAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, r
 // resolveVCC1DictIDAt resolves a dictionary ID at (hole, row) through an
 // acyclic chain of CrossFD streams in O(depth) with zero allocations.
 func resolveVCC1DictIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (uint32, bool) {
-	if hole < 0 || hole >= refCount || hole >= vccMaxRefHoles {
+	var chain [vccMaxRefHoles]int
+	base, depth, ok := walkVCC1Chain(refs, refCount, hole, compactStreamCrossFD, vccCrossFDHdrBytes, &chain)
+	if !ok {
 		return 0, false
 	}
-	var chain [vccMaxRefHoles]int
-	depth := 0
-	cur := hole
-	var refID uint32
-	for {
-		st := &refs[cur]
-		if st.kind != compactStreamCrossFD {
-			id, idOK := st.vccDictIDAt(row)
-			if !idOK {
-				return 0, false
-			}
-			refID = id
-			break
-		}
-		if depth >= vccMaxRefHoles || len(st.data) < vccCrossFDHdrBytes {
-			return 0, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-		if refHole >= cur || refHole >= refCount {
-			return 0, false
-		}
-		chain[depth] = cur
-		depth++
-		cur = refHole
+	refID, ok := refs[base].vccDictIDAt(row)
+	if !ok {
+		return 0, false
 	}
 	for i := depth - 1; i >= 0; i-- {
 		bID, bOK := refs[chain[i]].crossFDIDAt(row, refID)

@@ -83,72 +83,55 @@ func (tc *tempCatalog) checkViewDependents(name string, view bool) error {
 }
 
 func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver.Result, error) {
-	tc := c.temps
 	if ddl.analyze != nil {
 		return nil, c.analyzeMemoryTarget(ddl.analyze)
 	}
-	if refresh := ddl.refresh; refresh != nil {
-		tbl := tc.tables.get(refresh.Name)
-		if tc.views.get(refresh.Name) != nil {
-			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
-		}
-		if tc.propertyGraphs.get(refresh.Name) != nil {
-			return nil, wrongPropertyGraphObjectType("REFRESH MATERIALIZED VIEW", refresh.Name, refresh.Pos)
-		}
-		if tbl == nil {
-			return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
-		}
-		if tbl.materialization == nil {
-			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "table")
-		}
-		return c.publishMemoryMaterialization(ctx, ddl, tbl.name, tbl.materialization, refresh.WithNoData, tbl)
+	if ddl.refresh != nil {
+		return c.execMemoryRefreshMatView(ctx, ddl, ddl.refresh)
 	}
-	if drop := ddl.drop; drop != nil {
-		if drop.Materialized {
-			tbl := tc.tables.get(drop.Name)
-			if tc.views.get(drop.Name) != nil {
-				return nil, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "view")
-			}
-			if tc.propertyGraphs.get(drop.Name) != nil {
-				return nil, wrongPropertyGraphObjectType("DROP MATERIALIZED VIEW", drop.Name, drop.Pos)
-			}
-			if tbl == nil {
-				if drop.IfExists {
-					return result{}, nil
-				}
-				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, drop.Name)
-			}
-			if tbl.materialization == nil {
-				return nil, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "table")
-			}
-			if err := tc.checkViewDependents(drop.Name, false); err != nil {
-				return nil, err
-			}
-			tc.tables.remove(drop.Name)
-			tc.epoch++
-			return result{}, nil
+	if ddl.drop != nil {
+		return c.execMemoryDropView(ddl.drop)
+	}
+	return c.execMemoryCreateView(ctx, ddl, ddl.create)
+}
+
+func (c *conn) execMemoryRefreshMatView(ctx context.Context, ddl *preparedViewDDL, refresh *sqlast.RefreshMaterializedViewStmt) (driver.Result, error) {
+	tc := c.temps
+	tbl, err := checkRefreshMatViewTarget(refresh, tc.tables, tc.views, tc.propertyGraphs.get(refresh.Name) != nil, isTempMatView)
+	if err != nil {
+		return nil, err
+	}
+	return c.publishMemoryMaterialization(ctx, ddl, tbl.name, tbl.materialization, refresh.WithNoData, tbl)
+}
+
+func (c *conn) execMemoryDropView(drop *sqlast.DropViewStmt) (driver.Result, error) {
+	tc := c.temps
+	if drop.Materialized {
+		_, exists, err := checkDropMatViewTarget(drop, tc.tables, tc.views, tc.propertyGraphs.get(drop.Name) != nil, isTempMatView)
+		if err != nil || !exists {
+			return result{}, err
 		}
-		if tbl := tc.tables.get(drop.Name); tbl != nil {
-			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl.asTableWrapper())
-		}
-		if tc.propertyGraphs.get(drop.Name) != nil {
-			return nil, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
-		}
-		if tc.views.get(drop.Name) == nil {
-			if drop.IfExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrViewNotFound, drop.Name)
-		}
-		if err := tc.checkViewDependents(drop.Name, true); err != nil {
+		if err := tc.checkViewDependents(drop.Name, false); err != nil {
 			return nil, err
 		}
-		tc.views.remove(drop.Name)
+		tc.tables.remove(drop.Name)
 		tc.epoch++
 		return result{}, nil
 	}
+	exists, err := checkDropViewTarget(drop, tc.tables, tc.views, tc.propertyGraphs.get(drop.Name) != nil, tempTableWrapper)
+	if err != nil || !exists {
+		return result{}, err
+	}
+	if err := tc.checkViewDependents(drop.Name, true); err != nil {
+		return nil, err
+	}
+	tc.views.remove(drop.Name)
+	tc.epoch++
+	return result{}, nil
+}
 
-	def := ddl.create
+func (c *conn) execMemoryCreateView(ctx context.Context, ddl *preparedViewDDL, def *sqlast.CreateViewStmt) (driver.Result, error) {
+	tc := c.temps
 	name := def.Name
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
@@ -361,25 +344,10 @@ func (c *conn) analyzeMemoryTarget(analyze *sqlast.AnalyzeStmt) error {
 	if analyze.Table == "" {
 		return nil
 	}
-	if tc.views.get(analyze.Table) != nil {
-		return &wrongObjectTypeError{
-			operation: "ANALYZE",
-			name:      analyze.Table,
-			actual:    "view",
-			expected:  "table",
-			hint:      "ordinary views have no physical storage to analyze",
-			pos:       analyze.Pos,
-		}
-	}
+	var meta *tableMeta
 	tbl := tc.tables.get(analyze.Table)
-	if tbl == nil {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, analyze.Table)
+	if tbl != nil {
+		meta = tbl.meta
 	}
-	if tbl.meta.isUnpopulatedMatView() {
-		return fmt.Errorf(
-			"%w: %q; run REFRESH MATERIALIZED VIEW before ANALYZE",
-			ErrMaterializedViewNotPopulated, analyze.Table,
-		)
-	}
-	return validateAnalyzeColumns(analyze.Table, tbl.meta, analyze.Columns)
+	return validateAnalyzeTarget(analyze.Table, analyze.Pos, analyze.Columns, tc.views.get(analyze.Table) != nil, meta, tbl != nil, true)
 }

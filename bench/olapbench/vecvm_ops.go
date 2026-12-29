@@ -1,6 +1,10 @@
-package query
+package olapbench
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/query"
+)
 
 func (vm *VecVM) execTile(prog []VecInstr, in *VecVMInput, offset, n int) error {
 	for pc := range len(prog) {
@@ -93,7 +97,18 @@ func (vm *VecVM) execTile(prog []VecInstr, in *VecVMInput, offset, n int) error 
 				}
 				c = int64(len(sel))
 			} else {
-				s = vecSumInt64AllImpl(src)
+				var s0, s1, s2, s3 int64
+				i := 0
+				for ; i+4 <= n; i += 4 {
+					s0 += src[i]
+					s1 += src[i+1]
+					s2 += src[i+2]
+					s3 += src[i+3]
+				}
+				s = (s0 + s1) + (s2 + s3)
+				for ; i < n; i++ {
+					s += src[i]
+				}
 				c = int64(n)
 			}
 			vm.accSum[ins.Dst] += s
@@ -175,25 +190,8 @@ func (vm *VecVM) execTile(prog []VecInstr, in *VecVMInput, offset, n int) error 
 	return nil
 }
 
-// vecFilterCmpI64Mask writes a 1024-bit predicate mask, reusing the dispatched
-// NEON/AVX2 kernels from vec_batch.go for GT/EQ/LT on non-null columns.
-func vecFilterCmpI64Mask(op VecCmpOp, col []int64, nulls []uint64, offset int, target int64, dst *[VecVMMaskWords]uint64) {
-	if nulls == nil {
-		switch op {
-		case VecCmpGT:
-			clear(dst[:])
-			vecFilterInt64GTImpl(col, target, dst)
-			return
-		case VecCmpEQ:
-			clear(dst[:])
-			vecFilterInt64EQImpl(col, target, dst)
-			return
-		case VecCmpLT:
-			clear(dst[:])
-			vecFilterInt64LTImpl(col, target, dst)
-			return
-		}
-	}
+// vecFilterCmpI64Mask writes a 1024-bit predicate mask.
+func vecFilterCmpI64Mask(op query.VecCmpOp, col []int64, nulls []uint64, offset int, target int64, dst *[VecVMMaskWords]uint64) {
 	n := len(col)
 	words := (n + 63) >> 6
 	for w := range words {
@@ -220,7 +218,7 @@ func vecFilterCmpI64Mask(op VecCmpOp, col []int64, nulls []uint64, offset int, t
 	}
 }
 
-func vecFilterCmpI64Sel(op VecCmpOp, col []int64, nulls []uint64, offset int, target int64, selIn, selOut []uint16) int {
+func vecFilterCmpI64Sel(op query.VecCmpOp, col []int64, nulls []uint64, offset int, target int64, selIn, selOut []uint16) int {
 	n := len(col)
 	out := selOut[:cap(selOut)]
 	k := 0
@@ -268,7 +266,7 @@ func vecFilterCmpI64Sel(op VecCmpOp, col []int64, nulls []uint64, offset int, ta
 	return k
 }
 
-func vecFilterCmpF64Sel(op VecCmpOp, col []float64, nulls []uint64, offset int, target float64, selIn, selOut []uint16) int {
+func vecFilterCmpF64Sel(op query.VecCmpOp, col []float64, nulls []uint64, offset int, target float64, selIn, selOut []uint16) int {
 	out := selOut[:cap(selOut)]
 	k := 0
 	if selIn != nil {
@@ -366,7 +364,7 @@ func vecArithMulAddBinI64(dst, srcA, srcB []int64, mul int64) {
 
 // vecFilterAndSumI64 fuses predicate evaluation and summation with branchless
 // 8-way unrolled accumulation (no intermediate selection vector).
-func vecFilterAndSumI64(op VecCmpOp, fcol, scol []int64, fnulls, snulls []uint64, offset int, target int64, selIn []uint16) (sum, count int64) {
+func vecFilterAndSumI64(op query.VecCmpOp, fcol, scol []int64, fnulls, snulls []uint64, offset int, target int64, selIn []uint16) (sum, count int64) {
 	n := min(len(fcol), len(scol))
 	fcol, scol = fcol[:n], scol[:n]
 	if selIn != nil {

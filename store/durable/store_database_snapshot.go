@@ -39,21 +39,23 @@ func (c *Table) snapshotOrderID() uint64 {
 	return c.snapshotOrder.Load()
 }
 
+func cmpTableSnapshotOrder(a, b *Table) int {
+	left, right := a.snapshotOrder.Load(), b.snapshotOrder.Load()
+	switch {
+	case left < right:
+		return -1
+	case left > right:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func sortTableSnapshotOrder(collections []*Table) {
 	for _, collection := range collections {
 		collection.snapshotOrderID()
 	}
-	slices.SortFunc(collections, func(a, b *Table) int {
-		left, right := a.snapshotOrder.Load(), b.snapshotOrder.Load()
-		switch {
-		case left < right:
-			return -1
-		case left > right:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(collections, cmpTableSnapshotOrder)
 }
 
 func sortNamedTableSnapshotOrder(ordered []NamedTable) {
@@ -61,15 +63,7 @@ func sortNamedTableSnapshotOrder(ordered []NamedTable) {
 		ordered[i].Table.snapshotOrderID()
 	}
 	slices.SortFunc(ordered, func(a, b NamedTable) int {
-		left, right := a.Table.snapshotOrder.Load(), b.Table.snapshotOrder.Load()
-		switch {
-		case left < right:
-			return -1
-		case left > right:
-			return 1
-		default:
-			return 0
-		}
+		return cmpTableSnapshotOrder(a.Table, b.Table)
 	})
 }
 

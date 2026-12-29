@@ -85,6 +85,255 @@ func dictBucketOp(maxLen int, exact, fused bool) (int, uint8) {
 	}
 }
 
+func validateExtHoles(eOps []scanExtHole, shapeRows, leafRows int, lastRef *[scanSkeletonMaxHoles]int8) bool {
+	holes := len(eOps)
+	for i := range holes {
+		lastRef[i] = -1
+	}
+	dateLimit := int64(compactDaysBeforeYear(10_000))
+	for h := range holes {
+		e := &eOps[h]
+		switch e.kind {
+		case scanExtDictFrag:
+		case scanExtFOR:
+			if len(e.static) >= 32 {
+				return false
+			}
+		case scanExtDate:
+			if len(e.static) > 32 || e.base < 0 || e.base+int64(e.mask) >= dateLimit || e.base < -1<<30 {
+				return false
+			}
+		case scanExtRankAffine:
+			if !validateAffineHole(e, leafRows) {
+				return false
+			}
+		case scanExtPrefixIntLinear:
+			if !validateAffineHole(e, shapeRows) {
+				return false
+			}
+		case scanExtCrossFD:
+			if e.pad == 0 || (e.width != 1 && e.width != 2) {
+				return false
+			}
+			refHole := int(e.dFirst)
+			if refHole >= h || refHole >= holes {
+				return false
+			}
+			if int8(h) > lastRef[refHole] {
+				lastRef[refHole] = int8(h)
+			}
+			refDictCount, excCount, mapWidth, dCount := int(e.mask), int(e.step), int(e.width), int(e.dCount)
+			for rID := range refDictCount {
+				if readCrossFDMapID(e.suffix, rID, mapWidth) >= dCount {
+					return false
+				}
+			}
+			if excCount != 0 {
+				stride := 2 + mapWidth
+				if excCount*stride > len(e.data) {
+					return false
+				}
+				for ex := range excCount {
+					if readCrossFDMapID(e.data[ex*stride+2:], 0, mapWidth) >= dCount {
+						return false
+					}
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (f *CompactPrimaryScanFast) tryFuseCrossFDChain(
+	d *CompactPrimaryScanDecoder,
+	eOps []scanExtHole,
+	lastRef *[scanSkeletonMaxHoles]int8,
+	h, localSkel int,
+) (op scanCompiledOp, endH, newLocalSkel int, fused bool) {
+	holes := len(eOps)
+	e := &eOps[h]
+	endH = h
+	for next := h + 1; next < holes; next++ {
+		ce := &eOps[next]
+		if ce.kind != scanExtCrossFD || ce.step != 0 || int(ce.dFirst) < h || int(ce.dFirst) >= next {
+			break
+		}
+		endH = next
+	}
+	if endH <= h || int(e.dCount) > 64 {
+		return op, h, localSkel, false
+	}
+	for r := h; r <= endH; r++ {
+		if int(lastRef[r]) > endH {
+			return op, h, localSkel, false
+		}
+	}
+	cnt, first, maxComb := int(e.dCount), int(e.dFirst), 0
+	var chainID [scanSkeletonMaxHoles]int
+	for id := range cnt {
+		chainID[0] = id
+		total := int(f.dictOL[first+id] >> 16)
+		for sub := h + 1; sub <= endH; sub++ {
+			ce := &eOps[sub]
+			rID := chainID[int(ce.dFirst)-h]
+			if rID >= int(ce.mask) {
+				return op, h, localSkel, false
+			}
+			bID := readCrossFDMapID(ce.suffix, rID, int(ce.width))
+			chainID[sub-h] = bID
+			dStart, dEnd, spanOK := crossFDDictSpan(ce, bID)
+			if !spanOK {
+				return op, h, localSkel, false
+			}
+			total += len(ce.static) + (dEnd - dStart)
+		}
+		if total > maxComb {
+			maxComb = total
+		}
+	}
+	stride, opKind := dictBucketOp(maxComb, e.pad&4 != 0 && e.width != 0, true)
+	if stride == 0 || localSkel+cnt*stride+1 > len(f.skelBuf) {
+		return op, h, localSkel, false
+	}
+	base := localSkel
+	for id := range cnt {
+		chainID[0] = id
+		p := base + id*stride
+		ol := f.dictOL[first+id]
+		fs, fl := int(ol&0xffff), int(ol>>16)
+		el := copy(f.skelBuf[p+1:p+stride], d.fragments[fs:fs+fl])
+		for sub := h + 1; sub <= endH; sub++ {
+			ce := &eOps[sub]
+			rID := chainID[int(ce.dFirst)-h]
+			bID := readCrossFDMapID(ce.suffix, rID, int(ce.width))
+			chainID[sub-h] = bID
+			dStart, dEnd, _ := crossFDDictSpan(ce, bID)
+			el += copy(f.skelBuf[p+1+el:p+stride], ce.static)
+			el += copy(f.skelBuf[p+1+el:p+stride], ce.prefix[dStart:dEnd])
+		}
+		f.skelBuf[p] = byte(el)
+	}
+	return scanCompiledOp{
+		kind: opKind, width: e.width, staticOff: uint16(base),
+		dCount: e.dCount, mask: e.mask, data: e.data,
+	}, endH, base + cnt*stride, true
+}
+
+func (f *CompactPrimaryScanFast) tryCompileShape10(
+	d *CompactPrimaryScanDecoder,
+	plan *scanCompiledPlan,
+	shapeRows, localSkel, fragsLen int,
+) int {
+	if plan.opCount != 10 || plan.tailLen != 2 ||
+		plan.ops[0].kind != cmpOpDict16Exact || plan.ops[0].width == 0 || plan.ops[0].width > 8 ||
+		plan.ops[1].kind != cmpOpDict16 || plan.ops[1].width == 0 || plan.ops[1].width > 8 ||
+		plan.ops[2].kind != cmpOpRankAffine || plan.ops[2].staticLen >= 16 || plan.ops[2].extra != 0 ||
+		plan.ops[3].kind != cmpOpRankAffine || plan.ops[3].staticLen >= 16 || plan.ops[3].extra != 1 ||
+		plan.ops[3].base != plan.ops[2].base || plan.ops[3].step != plan.ops[2].step ||
+		plan.ops[4].kind != cmpOpDict128Exact || plan.ops[4].width == 0 || plan.ops[4].width > 8 ||
+		plan.ops[5].kind != cmpOpDate1900 || plan.ops[5].width > 32 || plan.ops[5].staticLen >= 32 ||
+		plan.ops[6].kind != cmpOpDict32 || plan.ops[6].width == 0 || plan.ops[6].width > 8 ||
+		plan.ops[7].kind != cmpOpDict32Exact || plan.ops[7].width == 0 || plan.ops[7].width > 8 ||
+		(plan.ops[8].kind != cmpOpFOR1000 && plan.ops[8].kind != cmpOpFORUint6) || plan.ops[8].width == 0 || plan.ops[8].width > 32 || plan.ops[8].staticLen >= 16 {
+		return localSkel
+	}
+	switch plan.ops[9].kind {
+	case cmpOpFusedDict32Exact:
+		if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {
+			plan.fastID = 1
+		}
+	case cmpOpFusedDict64Exact:
+		if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {
+			plan.fastID = 2
+		}
+	}
+	if plan.fastID == 0 {
+		return localSkel
+	}
+	first4, cnt4 := int(plan.ops[4].dFirst), int(plan.ops[4].dCount)
+	maxFrag4, maxFS4 := 0, 0
+	for id := range cnt4 {
+		ol := f.dictOL[first4+id]
+		maxFS4 = max(maxFS4, int(ol&0xffff))
+		maxFrag4 = max(maxFrag4, int(ol>>16))
+	}
+	if maxFrag4 > 79 || maxFS4+80 > fragsLen {
+		plan.fastID = 0
+		return localSkel
+	}
+	plan.ops[4].extra = 1
+	packAt := localSkel
+	var offs [5]uint16
+	specs := [5]struct {
+		op     int
+		stride int
+	}{{0, 16}, {1, 16}, {4, 80}, {6, 32}, {7, 32}}
+	for i, sp := range specs {
+		var ok bool
+		offs[i], packAt, ok = f.packCompiledDictAlignedOff(d, &plan.ops[sp.op], sp.stride, packAt)
+		if !ok {
+			plan.fastID = 0
+			return localSkel
+		}
+	}
+	for i, sp := range specs {
+		plan.ops[sp.op].staticOff = offs[i]
+	}
+	bitsAt := f.bitsUsed
+	bitCols := [8]int{0, 1, 4, 5, 6, 7, 8, 9}
+	var bitOffs [8]uint16
+	for bi, idx := range bitCols {
+		op := &plan.ops[idx]
+		w := int(op.width)
+		if w == 0 {
+			bitOffs[bi] = 0
+			continue
+		}
+		dlen := len(op.data)
+		if dlen*8 < shapeRows*w || bitsAt+dlen > scanBitsBytes {
+			plan.fastID = 0
+			return localSkel
+		}
+		bitOffs[bi] = uint16(bitsAt)
+		copy(f.bitsBuf[bitsAt:bitsAt+dlen], op.data)
+		clear(f.bitsBuf[bitsAt+dlen : bitsAt+dlen+8])
+		bitsAt += dlen + 8
+	}
+	f.bitsUsed = bitsAt
+	plan.safeOrd = int32(shapeRows)
+	var flags uint8
+	if plan.ops[2].step == 1 {
+		flags |= 1
+	}
+	if plan.ops[1].mask >= uint64(plan.ops[1].dCount) || plan.ops[6].mask >= uint64(plan.ops[6].dCount) {
+		flags |= 2
+	}
+	plan.f10 = scanFast10{
+		w0: plan.ops[0].width, w1: plan.ops[1].width,
+		w4: plan.ops[4].width, w5: plan.ops[5].width,
+		w6: plan.ops[6].width, w7: plan.ops[7].width,
+		w8: plan.ops[8].width, w9: plan.ops[9].width,
+		l2: plan.ops[2].staticLen, l3: plan.ops[3].staticLen,
+		l5: plan.ops[5].staticLen, l8: plan.ops[8].staticLen,
+		sfx3: byte(plan.ops[3].extraOff), flags: flags,
+		dCount1: plan.ops[1].dCount, dCount6: plan.ops[6].dCount, tailOff: plan.tailOff,
+		b0: bitOffs[0], b1: bitOffs[1], b4: bitOffs[2], b5: bitOffs[3],
+		b6: bitOffs[4], b7: bitOffs[5], b8: bitOffs[6], b9: bitOffs[7],
+		s0: offs[0], s1: offs[1], s2: plan.ops[2].staticOff, s3: plan.ops[3].staticOff,
+		s4: offs[2], s5: plan.ops[5].staticOff, s6: offs[3], s7: offs[4],
+		s8: plan.ops[8].staticOff, s9: plan.ops[9].staticOff,
+		m0: uint16(plan.ops[0].mask), m1: uint16(plan.ops[1].mask),
+		m4: uint16(plan.ops[4].mask), m6: uint16(plan.ops[6].mask),
+		m7: uint16(plan.ops[7].mask), m9: uint16(plan.ops[9].mask),
+		m5: uint32(plan.ops[5].mask), m8: uint32(plan.ops[8].mask),
+		base5: int32(plan.ops[5].base), base8: int32(plan.ops[8].base),
+		base2: plan.ops[2].base, step2: plan.ops[2].step,
+	}
+	return packAt
+}
+
 func (f *CompactPrimaryScanFast) compileExtShape(
 	d *CompactPrimaryScanDecoder,
 	shape int,
@@ -94,95 +343,27 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 	skelUsed int,
 ) int {
 	holes := len(eOps)
-	if holes > scanSkeletonMaxHoles {
+	if holes > scanSkeletonMaxHoles || len(tail) > 32 {
 		return skelUsed
 	}
-	// Pre-validate holes and track the last hole index referencing each hole.
 	var lastRef [scanSkeletonMaxHoles]int8
-	for i := range holes {
-		lastRef[i] = -1
-	}
 	shapeRows := int(d.shapeRows[shape])
-	leafRows := int(d.leafRows)
-	dateLimit := int64(compactDaysBeforeYear(10_000))
-	for h := range holes {
-		e := &eOps[h]
-		switch e.kind {
-		case scanExtDictFrag:
-		case scanExtFOR:
-			if len(e.static) >= 32 {
-				return skelUsed
-			}
-		case scanExtDate:
-			if len(e.static) > 32 || e.base < 0 || e.base+int64(e.mask) >= dateLimit || e.base < -1<<30 {
-				return skelUsed
-			}
-		case scanExtRankAffine:
-			if !validateAffineHole(e, leafRows) {
-				return skelUsed
-			}
-		case scanExtPrefixIntLinear:
-			if !validateAffineHole(e, shapeRows) {
-				return skelUsed
-			}
-		case scanExtCrossFD:
-			if e.pad == 0 || (e.width != 1 && e.width != 2) {
-				return skelUsed
-			}
-			refHole := int(e.dFirst)
-			if refHole >= h || refHole >= holes {
-				return skelUsed
-			}
-			if int8(h) > lastRef[refHole] {
-				lastRef[refHole] = int8(h)
-			}
-			refDictCount := int(e.mask)
-			excCount := int(e.step)
-			mapWidth := int(e.width)
-			dCount := int(e.dCount)
-			for rID := range refDictCount {
-				if readCrossFDMapID(e.suffix, rID, mapWidth) >= dCount {
-					return skelUsed
-				}
-			}
-			if excCount != 0 {
-				stride := 2 + mapWidth
-				if excCount*stride > len(e.data) {
-					return skelUsed
-				}
-				for ex := range excCount {
-					if readCrossFDMapID(e.data[ex*stride+2:], 0, mapWidth) >= dCount {
-						return skelUsed
-					}
-				}
-			}
-		default:
-			return skelUsed
-		}
-	}
-	if len(tail) > 32 {
+	if !validateExtHoles(eOps, shapeRows, int(d.leafRows), &lastRef) {
 		return skelUsed
 	}
-
 	var plan scanCompiledPlan
-	plan.shapeRows = int32(shapeRows)
-	plan.safeOrd = int32(shapeRows)
+	plan.shapeRows, plan.safeOrd = int32(shapeRows), int32(shapeRows)
 	if len(tail) == 1 {
-		plan.tailLen = 1
-		plan.tailByte = tail[0]
+		plan.tailLen, plan.tailByte = 1, tail[0]
 	} else if len(tail) > 1 {
 		if skelUsed+32 > len(f.skelBuf) {
 			return skelUsed
 		}
 		copy(f.skelBuf[skelUsed:skelUsed+32], tail)
-		plan.tailOff = uint16(skelUsed)
-		plan.tailLen = uint16(len(tail))
+		plan.tailOff, plan.tailLen = uint16(skelUsed), uint16(len(tail))
 		skelUsed += 32
 	}
-
-	localSkel := skelUsed
-	fragsLen := len(d.fragments)
-	outOps := 0
+	localSkel, fragsLen, outOps := skelUsed, len(d.fragments), 0
 	for h := 0; h < holes; {
 		e := &eOps[h]
 		switch e.kind {
@@ -190,141 +371,38 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 			if lim := safeBitOrdinalLimit(len(e.data), int(e.width)); lim < plan.safeOrd {
 				plan.safeOrd = lim
 			}
-			// Try to fuse consecutive zero-exception CrossFD holes referencing
-			// this dict chain into a single fixed-stride entry table in skelBuf.
-			endH := h
-			for next := h + 1; next < holes; next++ {
-				ce := &eOps[next]
-				if ce.kind != scanExtCrossFD || ce.step != 0 || int(ce.dFirst) < h || int(ce.dFirst) >= next {
-					break
-				}
-				endH = next
-			}
-			if endH > h && int(e.dCount) <= 64 {
-				// Confirm no hole strictly after endH references anything in [h..endH].
-				canFuse := true
-				for r := h; r <= endH; r++ {
-					if int(lastRef[r]) > endH {
-						canFuse = false
-						break
-					}
-				}
-				cnt := int(e.dCount)
-				first := int(e.dFirst)
-				maxComb := 0
-				if canFuse {
-					var chainID [scanSkeletonMaxHoles]int
-					for id := range cnt {
-						chainID[0] = id
-						ol := f.dictOL[first+id]
-						total := int(ol >> 16)
-						for sub := h + 1; sub <= endH; sub++ {
-							ce := &eOps[sub]
-							rID := chainID[int(ce.dFirst)-h]
-							if rID >= int(ce.mask) {
-								canFuse = false
-								break
-							}
-							bID := readCrossFDMapID(ce.suffix, rID, int(ce.width))
-							chainID[sub-h] = bID
-							dStart, dEnd, spanOK := crossFDDictSpan(ce, bID)
-							if !spanOK {
-								canFuse = false
-								break
-							}
-							total += len(ce.static) + (dEnd - dStart)
-						}
-						if !canFuse {
-							break
-						}
-						if total > maxComb {
-							maxComb = total
-						}
-					}
-				}
-				if canFuse {
-					exact := e.pad&4 != 0 && e.width != 0
-					stride, opKind := dictBucketOp(maxComb, exact, true)
-					if stride != 0 && localSkel+cnt*stride+1 <= len(f.skelBuf) {
-						base := localSkel
-						var chainID [scanSkeletonMaxHoles]int
-						for id := range cnt {
-							chainID[0] = id
-							p := base + id*stride
-							ol := f.dictOL[first+id]
-							fs, fl := int(ol&0xffff), int(ol>>16)
-							el := copy(f.skelBuf[p+1:p+stride], d.fragments[fs:fs+fl])
-							for sub := h + 1; sub <= endH; sub++ {
-								ce := &eOps[sub]
-								rID := chainID[int(ce.dFirst)-h]
-								bID := readCrossFDMapID(ce.suffix, rID, int(ce.width))
-								chainID[sub-h] = bID
-								dStart, dEnd, _ := crossFDDictSpan(ce, bID)
-								el += copy(f.skelBuf[p+1+el:p+stride], ce.static)
-								el += copy(f.skelBuf[p+1+el:p+stride], ce.prefix[dStart:dEnd])
-							}
-							f.skelBuf[p] = byte(el)
-						}
-						localSkel = base + cnt*stride
-						plan.ops[outOps] = scanCompiledOp{
-							kind:      opKind,
-							width:     e.width,
-							staticOff: uint16(base),
-							dCount:    e.dCount,
-							mask:      e.mask,
-							data:      e.data,
-						}
-						outOps++
-						h = endH + 1
-						continue
-					}
-				}
-			}
-
-			if refNeed&(1<<uint(h)) != 0 {
-				plan.ops[outOps] = scanCompiledOp{
-					kind:   cmpOpDictRef,
-					width:  e.width,
-					dFirst: e.dFirst,
-					dCount: e.dCount,
-					extra:  uint16(h),
-					mask:   e.mask,
-					data:   e.data,
-				}
+			if fusedOp, endH, nextSkel, fused := f.tryFuseCrossFDChain(d, eOps, &lastRef, h, localSkel); fused {
+				plan.ops[outOps] = fusedOp
 				outOps++
-				h++
+				localSkel = nextSkel
+				h = endH + 1
 				continue
 			}
-			first := int(e.dFirst)
-			cnt := int(e.dCount)
-			maxFrag := 0
-			maxFS := 0
-			for id := range cnt {
-				ol := f.dictOL[first+id]
-				fs, fl := int(ol&0xffff), int(ol>>16)
-				if fl > maxFrag {
-					maxFrag = fl
+			if refNeed&(1<<uint(h)) != 0 {
+				plan.ops[outOps] = scanCompiledOp{
+					kind: cmpOpDictRef, width: e.width, dFirst: e.dFirst, dCount: e.dCount,
+					extra: uint16(h), mask: e.mask, data: e.data,
 				}
-				if fs > maxFS {
-					maxFS = fs
+			} else {
+				first, cnt := int(e.dFirst), int(e.dCount)
+				maxFrag, maxFS := 0, 0
+				for id := range cnt {
+					ol := f.dictOL[first+id]
+					maxFS = max(maxFS, int(ol&0xffff))
+					maxFrag = max(maxFrag, int(ol>>16))
 				}
-			}
-			exact := e.pad&4 != 0 && e.width != 0
-			stride, opKind := dictBucketOp(maxFrag, exact, false)
-			if stride == 0 || maxFS+stride > fragsLen {
-				opKind = cmpOpDictVar
-			}
-			plan.ops[outOps] = scanCompiledOp{
-				kind:   opKind,
-				width:  e.width,
-				dFirst: e.dFirst,
-				dCount: e.dCount,
-				mask:   e.mask,
-				data:   e.data,
+				stride, opKind := dictBucketOp(maxFrag, e.pad&4 != 0 && e.width != 0, false)
+				if stride == 0 || maxFS+stride > fragsLen {
+					opKind = cmpOpDictVar
+				}
+				plan.ops[outOps] = scanCompiledOp{
+					kind: opKind, width: e.width, dFirst: e.dFirst, dCount: e.dCount,
+					mask: e.mask, data: e.data,
+				}
 			}
 			outOps++
 			h++
-		case scanExtFOR:
+		case scanExtFOR, scanExtDate:
 			if lim := safeBitOrdinalLimit(len(e.data), int(e.width)); lim < plan.safeOrd {
 				plan.safeOrd = lim
 			}
@@ -333,45 +411,23 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 			}
 			sLen := copy(f.skelBuf[localSkel:localSkel+32], e.static)
 			opKind := cmpOpFOR
-			if e.base >= 0 {
-				if e.base+int64(e.mask) < 1000 && e.base+int64(e.mask) >= e.base {
-					opKind = cmpOpFOR1000
-				} else if e.base+int64(e.mask) < 1_000_000 && e.base+int64(e.mask) >= e.base {
-					opKind = cmpOpFORUint6
+			if e.kind == scanExtFOR {
+				if e.base >= 0 && e.base+int64(e.mask) >= e.base {
+					if e.base+int64(e.mask) < 1000 {
+						opKind = cmpOpFOR1000
+					} else if e.base+int64(e.mask) < 1_000_000 {
+						opKind = cmpOpFORUint6
+					}
+				}
+			} else {
+				opKind = cmpOpDate
+				if e.base >= 694020 && e.base+int64(e.mask) < 767009 {
+					opKind = cmpOpDate1900
 				}
 			}
 			plan.ops[outOps] = scanCompiledOp{
-				kind:      opKind,
-				width:     e.width,
-				staticLen: uint8(sLen),
-				staticOff: uint16(localSkel),
-				mask:      e.mask,
-				base:      e.base,
-				data:      e.data,
-			}
-			localSkel += 32
-			outOps++
-			h++
-		case scanExtDate:
-			if lim := safeBitOrdinalLimit(len(e.data), int(e.width)); lim < plan.safeOrd {
-				plan.safeOrd = lim
-			}
-			if localSkel+32 > len(f.skelBuf) {
-				return skelUsed
-			}
-			sLen := copy(f.skelBuf[localSkel:localSkel+32], e.static)
-			opKind := cmpOpDate
-			if e.base >= 694020 && e.base+int64(e.mask) < 767009 {
-				opKind = cmpOpDate1900
-			}
-			plan.ops[outOps] = scanCompiledOp{
-				kind:      opKind,
-				width:     e.width,
-				staticLen: uint8(sLen),
-				staticOff: uint16(localSkel),
-				mask:      e.mask,
-				base:      e.base,
-				data:      e.data,
+				kind: opKind, width: e.width, staticLen: uint8(sLen), staticOff: uint16(localSkel),
+				mask: e.mask, base: e.base, data: e.data,
 			}
 			localSkel += 32
 			outOps++
@@ -382,33 +438,22 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 			}
 			sLen := copy(f.skelBuf[localSkel:localSkel+32], e.static)
 			sLen += copy(f.skelBuf[localSkel+sLen:localSkel+32], e.prefix)
-			var opKind uint8
+			opKind := cmpOpPrefixIntLinear
 			if e.kind == scanExtRankAffine {
+				opKind = cmpOpRankAffine
 				if e.pad != 0 && e.width == 8 {
 					opKind = cmpOpRankAffinePad8
-				} else {
-					opKind = cmpOpRankAffine
 				}
-			} else {
-				if e.pad != 0 && e.width == 8 {
-					opKind = cmpOpPrefixIntLinearPad8
-				} else {
-					opKind = cmpOpPrefixIntLinear
-				}
+			} else if e.pad != 0 && e.width == 8 {
+				opKind = cmpOpPrefixIntLinearPad8
 			}
 			var sfxLen, sfxByte uint16
 			if len(e.suffix) == 1 {
-				sfxLen = 1
-				sfxByte = uint16(e.suffix[0])
+				sfxLen, sfxByte = 1, uint16(e.suffix[0])
 			}
 			plan.ops[outOps] = scanCompiledOp{
-				kind:      opKind,
-				staticLen: uint8(sLen),
-				staticOff: uint16(localSkel),
-				extra:     sfxLen,
-				extraOff:  sfxByte,
-				base:      e.base,
-				step:      e.step,
+				kind: opKind, staticLen: uint8(sLen), staticOff: uint16(localSkel),
+				extra: sfxLen, extraOff: sfxByte, base: e.base, step: e.step,
 			}
 			localSkel += 32
 			outOps++
@@ -426,164 +471,15 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 				return skelUsed
 			}
 			plan.ops[outOps] = scanCompiledOp{
-				kind:      opKind,
-				width:     e.width,
-				staticOff: e.alphaBase,
-				dFirst:    e.dFirst,
-				dCount:    uint16(e.step),
-				extra:     uint16(e.mask),
-				data:      e.data,
-				aux:       e.suffix,
+				kind: opKind, width: e.width, staticOff: e.alphaBase, dFirst: e.dFirst,
+				dCount: uint16(e.step), extra: uint16(e.mask), data: e.data, aux: e.suffix,
 			}
 			outOps++
 			h++
 		}
 	}
 	plan.opCount = uint8(outOps)
-	if outOps == 10 && plan.tailLen == 2 &&
-		plan.ops[0].kind == cmpOpDict16Exact && plan.ops[0].width > 0 && plan.ops[0].width <= 8 &&
-		plan.ops[1].kind == cmpOpDict16 && plan.ops[1].width > 0 && plan.ops[1].width <= 8 &&
-		plan.ops[2].kind == cmpOpRankAffine && plan.ops[2].staticLen < 16 && plan.ops[2].extra == 0 &&
-		plan.ops[3].kind == cmpOpRankAffine && plan.ops[3].staticLen < 16 && plan.ops[3].extra == 1 &&
-		plan.ops[3].base == plan.ops[2].base && plan.ops[3].step == plan.ops[2].step &&
-		plan.ops[4].kind == cmpOpDict128Exact && plan.ops[4].width > 0 && plan.ops[4].width <= 8 &&
-		plan.ops[5].kind == cmpOpDate1900 && plan.ops[5].width <= 32 && plan.ops[5].staticLen < 32 &&
-		plan.ops[6].kind == cmpOpDict32 && plan.ops[6].width > 0 && plan.ops[6].width <= 8 &&
-		plan.ops[7].kind == cmpOpDict32Exact && plan.ops[7].width > 0 && plan.ops[7].width <= 8 &&
-		(plan.ops[8].kind == cmpOpFOR1000 || plan.ops[8].kind == cmpOpFORUint6) && plan.ops[8].width != 0 && plan.ops[8].width <= 32 && plan.ops[8].staticLen < 16 {
-		switch plan.ops[9].kind {
-		case cmpOpFusedDict32Exact:
-			if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {
-				plan.fastID = 1
-			}
-		case cmpOpFusedDict64Exact:
-			if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {
-				plan.fastID = 2
-			}
-		}
-		if plan.fastID != 0 {
-			// Check whether op4 fits in stride 80 (true for standard shapes)
-			// so the fast emitter executes straight-line with zero stride switch.
-			first4 := int(plan.ops[4].dFirst)
-			cnt4 := int(plan.ops[4].dCount)
-			maxFrag4, maxFS4 := 0, 0
-			for id := range cnt4 {
-				ol := f.dictOL[first4+id]
-				fs, fl := int(ol&0xffff), int(ol>>16)
-				if fl > maxFrag4 {
-					maxFrag4 = fl
-				}
-				if fs > maxFS4 {
-					maxFS4 = fs
-				}
-			}
-			if maxFrag4 > 79 || maxFS4+80 > fragsLen {
-				plan.fastID = 0
-			} else {
-				plan.ops[4].extra = 1
-				stride4 := 80
-				// Pack ops 0, 1, 4, 6, 7 into aligned fixed-stride tables in
-				// skelBuf so the fast emitter reads fixed-array slots with zero
-				// slice headers and zero bounds checks.
-				packAt := localSkel
-				var ok0, ok1, ok4, ok6, ok7 bool
-				var off0, off1, off4, off6, off7 uint16
-				off0, packAt, ok0 = f.packCompiledDictAlignedOff(d, &plan.ops[0], 16, packAt)
-				if ok0 {
-					off1, packAt, ok1 = f.packCompiledDictAlignedOff(d, &plan.ops[1], 16, packAt)
-				}
-				if ok1 {
-					off4, packAt, ok4 = f.packCompiledDictAlignedOff(d, &plan.ops[4], stride4, packAt)
-				}
-				if ok4 {
-					off6, packAt, ok6 = f.packCompiledDictAlignedOff(d, &plan.ops[6], 32, packAt)
-				}
-				if ok6 {
-					off7, packAt, ok7 = f.packCompiledDictAlignedOff(d, &plan.ops[7], 32, packAt)
-				}
-				if ok7 {
-					plan.ops[0].staticOff = off0
-					plan.ops[1].staticOff = off1
-					plan.ops[4].staticOff = off4
-					plan.ops[6].staticOff = off6
-					plan.ops[7].staticOff = off7
-					localSkel = packAt
-					// Copy the 8 bit-packed columns into f.bitsBuf with 8 zero-pad
-					// bytes each so emitCompiledShape10* reads directly from a
-					// fixed-size array with zero slice headers, zero Spectre
-					// reslice math, zero bounds checks, and zero appendExtRow tail
-					// fallbacks when columns cover all shapeRows.
-					bitsAt := f.bitsUsed
-					bitsOK := true
-					bitCols := [8]int{0, 1, 4, 5, 6, 7, 8, 9}
-					var bitOffs [8]uint16
-					fullBits := true
-					for bi, idx := range bitCols {
-						op := &plan.ops[idx]
-						w := int(op.width)
-						if w == 0 {
-							// Point at reserved zero bytes f.bitsBuf[0:8].
-							bitOffs[bi] = 0
-							continue
-						}
-						dlen := len(op.data)
-						if dlen*8 < shapeRows*w {
-							fullBits = false
-						}
-						if bitsAt+dlen > scanBitsBytes {
-							bitsOK = false
-							break
-						}
-						bitOffs[bi] = uint16(bitsAt)
-						copy(f.bitsBuf[bitsAt:bitsAt+dlen], op.data)
-						clear(f.bitsBuf[bitsAt+dlen : bitsAt+dlen+8])
-						bitsAt += dlen + 8
-					}
-					if bitsOK && fullBits {
-						f.bitsUsed = bitsAt
-						plan.safeOrd = int32(shapeRows)
-						var flags uint8
-						if plan.ops[2].step == 1 {
-							flags |= 1
-						}
-						if plan.ops[1].mask >= uint64(plan.ops[1].dCount) || plan.ops[6].mask >= uint64(plan.ops[6].dCount) {
-							flags |= 2
-						}
-						plan.f10 = scanFast10{
-							w0: plan.ops[0].width, w1: plan.ops[1].width,
-							w4: plan.ops[4].width, w5: plan.ops[5].width,
-							w6: plan.ops[6].width, w7: plan.ops[7].width,
-							w8: plan.ops[8].width, w9: plan.ops[9].width,
-							l2: plan.ops[2].staticLen, l3: plan.ops[3].staticLen,
-							l5: plan.ops[5].staticLen, l8: plan.ops[8].staticLen,
-							sfx3:    byte(plan.ops[3].extraOff),
-							flags:   flags,
-							dCount1: plan.ops[1].dCount,
-							dCount6: plan.ops[6].dCount,
-							tailOff: plan.tailOff,
-							b0:      bitOffs[0], b1: bitOffs[1], b4: bitOffs[2], b5: bitOffs[3],
-							b6: bitOffs[4], b7: bitOffs[5], b8: bitOffs[6], b9: bitOffs[7],
-							s0: off0, s1: off1, s2: plan.ops[2].staticOff, s3: plan.ops[3].staticOff,
-							s4: off4, s5: plan.ops[5].staticOff, s6: off6, s7: off7,
-							s8: plan.ops[8].staticOff, s9: plan.ops[9].staticOff,
-							m0: uint16(plan.ops[0].mask), m1: uint16(plan.ops[1].mask),
-							m4: uint16(plan.ops[4].mask), m6: uint16(plan.ops[6].mask),
-							m7: uint16(plan.ops[7].mask), m9: uint16(plan.ops[9].mask),
-							m5: uint32(plan.ops[5].mask), m8: uint32(plan.ops[8].mask),
-							base5: int32(plan.ops[5].base),
-							base8: int32(plan.ops[8].base),
-							base2: plan.ops[2].base,
-							step2: plan.ops[2].step,
-						}
-					} else {
-						plan.fastID = 0
-					}
-				} else {
-					plan.fastID = 0
-				}
-			}
-		}
-	}
+	localSkel = f.tryCompileShape10(d, &plan, shapeRows, localSkel, fragsLen)
 	f.extCompiled[shape] = plan
 	if shape+1 > int(f.compiledUsed) {
 		f.compiledUsed = uint8(shape + 1)

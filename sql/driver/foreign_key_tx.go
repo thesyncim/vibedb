@@ -3,7 +3,6 @@ package driver
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"slices"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -299,82 +298,20 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	return nil
 }
 
-func (t *tx) buildShadowForeignKeysMetaLocked(
-	tableName string,
-	selfMeta *tableMeta,
-	fkDefs []sqlast.ForeignKeyDef,
-) ([]foreignKeyMeta, error) {
-	result := make([]foreignKeyMeta, 0, len(fkDefs))
-	for _, fkDef := range fkDefs {
-		fk, err := t.buildShadowForeignKeyMetaLocked(tableName, selfMeta, fkDef, result)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, fk)
+func (t *tx) parentShadowMetaLocked(name string) (*tableMeta, bool) {
+	parentTbl, ok := t.effectiveTableLocked(name)
+	if !ok {
+		return nil, false
 	}
-	return result, nil
+	return parentTbl.meta, true
 }
 
-func (t *tx) buildShadowForeignKeyMetaLocked(
-	tableName string,
-	selfMeta *tableMeta,
-	fkDef sqlast.ForeignKeyDef,
-	existing []foreignKeyMeta,
-) (foreignKeyMeta, error) {
-	if len(fkDef.Columns) == 0 || len(fkDef.Columns) > store.MaxIndexColumns {
-		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key must reference between 1 and %d columns", ErrInvalidForeignKey, store.MaxIndexColumns)
-	}
-	cols := make([]string, len(fkDef.Columns))
-	for i, p := range fkDef.Columns {
-		if p == nil {
-			return foreignKeyMeta{}, fmt.Errorf("%w: invalid foreign key column", ErrInvalidForeignKey)
-		}
-		cols[i] = string(p.AppendPointer(nil))
-	}
-	var parentMeta *tableMeta
-	if fkDef.RefTable == tableName {
-		parentMeta = selfMeta
-	} else {
-		parentTbl, ok := t.effectiveTableLocked(fkDef.RefTable)
-		if !ok || parentTbl.meta == nil {
-			return foreignKeyMeta{}, fmt.Errorf("%w: referenced table %q does not exist", ErrTableNotFound, fkDef.RefTable)
-		}
-		parentMeta = parentTbl.meta
-	}
-	var refCols []string
-	if len(fkDef.RefColumns) > 0 {
-		if len(fkDef.RefColumns) != len(cols) {
-			return foreignKeyMeta{}, fmt.Errorf("%w: foreign key column count (%d) does not match referenced columns (%d)", ErrInvalidForeignKey, len(cols), len(fkDef.RefColumns))
-		}
-		refCols = make([]string, len(fkDef.RefColumns))
-		for i, p := range fkDef.RefColumns {
-			if p == nil {
-				return foreignKeyMeta{}, fmt.Errorf("%w: invalid referenced column", ErrInvalidForeignKey)
-			}
-			refCols[i] = string(p.AppendPointer(nil))
-		}
-	} else {
-		pkPtrs := parentMeta.primaryKeyPointers()
-		if len(pkPtrs) != len(cols) {
-			return foreignKeyMeta{}, fmt.Errorf("%w: foreign key column count (%d) does not match primary key of %q (%d)", ErrInvalidForeignKey, len(cols), fkDef.RefTable, len(pkPtrs))
-		}
-		refCols = pkPtrs
-	}
-	if _, _, _, ok := parentMeta.matchUniqueBacking(refCols); !ok {
-		return foreignKeyMeta{}, fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q", ErrInvalidForeignKey, fkDef.RefTable)
-	}
-	name := fkDef.Name
-	if name == "" {
-		name = allocateForeignKeyName(tableName, cols, existing)
-	}
-	return foreignKeyMeta{
-		Name:       name,
-		Columns:    cols,
-		RefTable:   fkDef.RefTable,
-		RefColumns: refCols,
-		OnDelete:   referentialActionToMeta(fkDef.OnDelete),
-		OnUpdate:   referentialActionToMeta(fkDef.OnUpdate),
-	}, nil
+func (t *tx) buildShadowForeignKeysMetaLocked(tableName string, selfMeta *tableMeta, fkDefs []sqlast.ForeignKeyDef) ([]foreignKeyMeta, error) {
+	return buildForeignKeysMeta(tableName, selfMeta, fkDefs, t.parentShadowMetaLocked, false)
+}
+
+func (t *tx) buildShadowForeignKeyMetaLocked(tableName string, selfMeta *tableMeta, fkDef sqlast.ForeignKeyDef, existing []foreignKeyMeta) (foreignKeyMeta, error) {
+	return buildForeignKeyMeta(tableName, selfMeta, fkDef, existing, t.parentShadowMetaLocked, false)
 }
 
 // validateVisibleRowsForForeignKeyLocked checks every row the transaction

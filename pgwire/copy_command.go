@@ -105,24 +105,11 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 		cmd.table = tbl
 		s.skip()
 		if s.pos < len(s.src) && s.src[s.pos] == '(' {
-			s.pos++
-			for {
-				col, err := s.parseCopyIdent()
-				if err != nil {
-					return nil, err
-				}
-				cmd.columns = append(cmd.columns, col)
-				s.skip()
-				if s.pos < len(s.src) && s.src[s.pos] == ',' {
-					s.pos++
-					continue
-				}
-				if s.pos < len(s.src) && s.src[s.pos] == ')' {
-					s.pos++
-					break
-				}
-				return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in COPY column list")
+			cols, err := s.parseCopyParenIdents("COPY column list")
+			if err != nil {
+				return nil, err
 			}
+			cmd.columns = cols
 		}
 	}
 
@@ -339,23 +326,11 @@ func (s *scanner) parseCopyIdent() (string, error) {
 		return "", newError(sqlstateSyntaxError, "unexpected end of COPY statement")
 	}
 	if s.src[s.pos] == '"' {
-		s.pos++
-		var stack [128]byte
-		buf := stack[:0]
-		for s.pos < len(s.src) {
-			if s.src[s.pos] == '"' {
-				if s.pos+1 < len(s.src) && s.src[s.pos+1] == '"' {
-					buf = append(buf, '"')
-					s.pos += 2
-					continue
-				}
-				s.pos++
-				return string(buf), nil
-			}
-			buf = append(buf, s.src[s.pos])
-			s.pos++
+		name, ok := s.readDoubleQuoted()
+		if !ok {
+			return "", newError(sqlstateSyntaxError, "unterminated quoted identifier in COPY")
 		}
-		return "", newError(sqlstateSyntaxError, "unterminated quoted identifier in COPY")
+		return name, nil
 	}
 	w := s.word()
 	if w == "" {
@@ -549,15 +524,7 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 	return nil
 }
 
-func (s *scanner) parseCopyColumnList() ([]string, error) {
-	s.skip()
-	if s.pos < len(s.src) && s.src[s.pos] == '*' {
-		s.pos++
-		return []string{"*"}, nil
-	}
-	if s.pos >= len(s.src) || s.src[s.pos] != '(' {
-		return nil, newError(sqlstateSyntaxError, "expected '(' or '*' in COPY column list option")
-	}
+func (s *scanner) parseCopyParenIdents(what string) ([]string, error) {
 	s.pos++
 	var cols []string
 	for {
@@ -575,8 +542,20 @@ func (s *scanner) parseCopyColumnList() ([]string, error) {
 			s.pos++
 			return cols, nil
 		}
-		return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in COPY column list option")
+		return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in "+what)
 	}
+}
+
+func (s *scanner) parseCopyColumnList() ([]string, error) {
+	s.skip()
+	if s.pos < len(s.src) && s.src[s.pos] == '*' {
+		s.pos++
+		return []string{"*"}, nil
+	}
+	if s.pos >= len(s.src) || s.src[s.pos] != '(' {
+		return nil, newError(sqlstateSyntaxError, "expected '(' or '*' in COPY column list option")
+	}
+	return s.parseCopyParenIdents("COPY column list option")
 }
 
 func resolveCopyForceFlags(cols []string, names []string) ([]bool, error) {

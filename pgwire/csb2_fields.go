@@ -161,15 +161,9 @@ func appendCSB2DecimalFORTextBounded(dst []byte, mant int64, scale uint8) []byte
 func appendCSB2BytesField(dst, raw []byte, op wireOp, end int) ([]byte, error) {
 	switch op {
 	case opString, opJSON, opNumeric:
-		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, raw), nil
+		return appendBoundedField(dst, raw, end)
 	case opJSONBBinary:
-		if len(dst)+5+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
+		return appendBoundedJSONBField(dst, raw, end)
 	case opNumericBinary:
 		return appendCSB2DecimalField(dst, raw, op, end)
 	default:
@@ -183,18 +177,9 @@ func appendCSB2DecimalField(dst, raw []byte, op wireOp, end int) ([]byte, error)
 		if hasExponent(raw) {
 			return appendJSONNumberField(dst, raw)
 		}
-		if len(raw) > 1 && raw[0] == '-' && raw[1] == '0' && isZero(raw) {
-			raw = raw[1:]
-		}
-		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, raw), nil
+		return appendBoundedField(dst, trimNegZero(raw), end)
 	case opString, opJSON:
-		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, raw), nil
+		return appendBoundedField(dst, raw, end)
 	case opNumericBinary:
 		if neg, digits, scale, ok := parsePlainDecimalBytes(raw); ok {
 			return appendNumericField(dst, neg, digits, scale), nil

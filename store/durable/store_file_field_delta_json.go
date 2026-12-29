@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"math"
 	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func fieldNameFromKeyToken(fieldKey []byte) []byte {
@@ -72,34 +74,22 @@ func (c *Table) mutateIntFieldRow(
 	return spliceCanonicalJSONIntField(dst[:0], oldRaw, fieldKey, op, operand)
 }
 
-func parseCanonicalJSONIntFieldValue(doc, fieldKey []byte) (int64, bool) {
+func findCanonicalJSONIntFieldSpan(doc, fieldKey []byte) (valStart, valEnd int, oldVal int64, ok bool) {
 	n := len(doc)
 	if n < 2 || doc[0] != '{' || doc[n-1] != '}' {
-		return 0, false
+		return 0, 0, 0, false
 	}
 	i := 1
 	for i < n-1 {
-		if doc[i] != '"' {
-			return 0, false
+		keyEnd, _, valid := storeio.ScanJSONString(doc, i, n, false)
+		if !valid || keyEnd >= n || doc[keyEnd] != ':' {
+			return 0, 0, 0, false
 		}
-		keyStart := i
-		i++
-		for i < n && doc[i] != '"' {
-			if doc[i] == '\\' {
-				i += 2
-				continue
-			}
-			i++
-		}
-		if i+1 >= n || doc[i] != '"' || doc[i+1] != ':' {
-			return 0, false
-		}
-		keyEnd := i + 2
-		valStart := keyEnd
-		if bytes.Equal(doc[keyStart:keyEnd], fieldKey) {
-			valEnd := valStart
+		valStart = keyEnd + 1
+		if bytes.Equal(doc[i:valStart], fieldKey) {
+			valEnd = valStart
 			if valEnd >= n {
-				return 0, false
+				return 0, 0, 0, false
 			}
 			if doc[valEnd] == '-' {
 				valEnd++
@@ -109,27 +99,39 @@ func parseCanonicalJSONIntFieldValue(doc, fieldKey []byte) (int64, bool) {
 				valEnd++
 			}
 			if valEnd == digitsStart || valEnd >= n {
-				return 0, false
+				return 0, 0, 0, false
 			}
+			// Reject floats, exponents, strings, booleans, nulls, or trailing tokens.
 			if doc[valEnd] != ',' && doc[valEnd] != '}' {
-				return 0, false
+				return 0, 0, 0, false
 			}
+			// Reject leading zeros (e.g. 00, -01).
 			if valEnd-digitsStart > 1 && doc[digitsStart] == '0' {
-				return 0, false
+				return 0, 0, 0, false
 			}
-			return parseStrictInt64ASCII(doc[valStart:valEnd])
+			oldVal, ok = parseStrictInt64ASCII(doc[valStart:valEnd])
+			if !ok {
+				return 0, 0, 0, false
+			}
+			return valStart, valEnd, oldVal, true
 		}
-		next, ok := skipCanonicalJSONValue(doc, valStart)
-		if !ok || next >= n {
-			return 0, false
+		// Skip non-matching value cleanly (strings with escapes, nested objects/arrays, scalars).
+		next := storeio.SkipJSONValue(doc, valStart, n, false)
+		if next < 0 || next >= n {
+			return 0, 0, 0, false
 		}
 		if doc[next] == ',' {
 			i = next + 1
 			continue
 		}
-		return 0, false
+		return 0, 0, 0, false
 	}
-	return 0, false
+	return 0, 0, 0, false
+}
+
+func parseCanonicalJSONIntFieldValue(doc, fieldKey []byte) (int64, bool) {
+	_, _, oldVal, ok := findCanonicalJSONIntFieldSpan(doc, fieldKey)
+	return oldVal, ok
 }
 
 // spliceCanonicalJSONIntField locates top-level fieldKey (formatted `"name":`)
@@ -142,84 +144,20 @@ func spliceCanonicalJSONIntField(
 	op FieldDeltaOp,
 	operand int64,
 ) (out []byte, newVal int64, unchanged bool, spliced bool) {
-	n := len(doc)
-	if n < 2 || doc[0] != '{' || doc[n-1] != '}' {
+	valStart, valEnd, oldVal, ok := findCanonicalJSONIntFieldSpan(doc, fieldKey)
+	if !ok {
 		return dst, 0, false, false
 	}
-	i := 1
-	for i < n-1 {
-		if doc[i] != '"' {
-			return dst, 0, false, false
-		}
-		keyStart := i
-		i++
-		for i < n && doc[i] != '"' {
-			if doc[i] == '\\' {
-				i += 2
-				continue
-			}
-			i++
-		}
-		if i+1 >= n || doc[i] != '"' || doc[i+1] != ':' {
-			return dst, 0, false, false
-		}
-		keyEnd := i + 2
-		valStart := keyEnd
-		matched := bytes.Equal(doc[keyStart:keyEnd], fieldKey)
-		if matched {
-			valEnd := valStart
-			if valEnd >= n {
-				return dst, 0, false, false
-			}
-			if doc[valEnd] == '-' {
-				valEnd++
-			}
-			digitsStart := valEnd
-			for valEnd < n && doc[valEnd] >= '0' && doc[valEnd] <= '9' {
-				valEnd++
-			}
-			if valEnd == digitsStart || valEnd >= n {
-				return dst, 0, false, false
-			}
-			// Reject floats, exponents, strings, booleans, nulls, or trailing tokens.
-			if doc[valEnd] != ',' && doc[valEnd] != '}' {
-				return dst, 0, false, false
-			}
-			// Reject leading zeros (e.g. 00, -01).
-			if valEnd-digitsStart > 1 && doc[digitsStart] == '0' {
-				return dst, 0, false, false
-			}
-			oldVal, ok := parseStrictInt64ASCII(doc[valStart:valEnd])
-			if !ok {
-				return dst, 0, false, false
-			}
-			if newVal, ok = applyFieldDeltaInt64(oldVal, op, operand); !ok {
-				return dst, 0, false, false
-			}
-			if newVal == oldVal {
-				return dst, newVal, true, true
-			}
-			dst = append(dst, doc[:valStart]...)
-			dst = strconv.AppendInt(dst, newVal, 10)
-			dst = append(dst, doc[valEnd:]...)
-			return dst, newVal, false, true
-		}
-
-		// Skip non-matching value cleanly (strings with escapes, nested objects/arrays, scalars).
-		next, ok := skipCanonicalJSONValue(doc, valStart)
-		if !ok || next >= n {
-			return dst, 0, false, false
-		}
-		if doc[next] == ',' {
-			i = next + 1
-			continue
-		}
-		if doc[next] == '}' && next == n-1 {
-			return dst, 0, false, false
-		}
+	if newVal, ok = applyFieldDeltaInt64(oldVal, op, operand); !ok {
 		return dst, 0, false, false
 	}
-	return dst, 0, false, false
+	if newVal == oldVal {
+		return dst, newVal, true, true
+	}
+	dst = append(dst, doc[:valStart]...)
+	dst = strconv.AppendInt(dst, newVal, 10)
+	dst = append(dst, doc[valEnd:]...)
+	return dst, newVal, false, true
 }
 
 func parseStrictInt64ASCII(b []byte) (int64, bool) {
@@ -261,64 +199,4 @@ func parseStrictInt64ASCII(b []byte) (int64, bool) {
 		return 0, false
 	}
 	return int64(u), true
-}
-
-func skipCanonicalJSONValue(doc []byte, i int) (int, bool) {
-	n := len(doc)
-	if i >= n {
-		return 0, false
-	}
-	switch doc[i] {
-	case '"':
-		i++
-		for i < n {
-			c := doc[i]
-			if c == '"' {
-				return i + 1, true
-			}
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			i++
-		}
-		return 0, false
-	case '{', '[':
-		depth := 1
-		i++
-		for i < n && depth > 0 {
-			c := doc[i]
-			switch c {
-			case '"':
-				i++
-				for i < n {
-					sc := doc[i]
-					if sc == '"' {
-						i++
-						break
-					}
-					if sc == '\\' {
-						i += 2
-						continue
-					}
-					i++
-				}
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-			i++
-		}
-		if depth != 0 {
-			return 0, false
-		}
-		return i, true
-	default:
-		for i < n && doc[i] != ',' && doc[i] != '}' && doc[i] != ']' {
-			i++
-		}
-		return i, true
-	}
 }

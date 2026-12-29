@@ -84,17 +84,21 @@ func (r *statementSetSQL) explainExpr(
 		return nil, fmt.Errorf("query: cannot explain a nil set node: %w", ErrSetTreePlan)
 	}
 	switch expr.Kind {
-	case sqlast.SetSelectExpr:
+	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
+		kind, label := "scan", "leaf"
+		if expr.Kind == sqlast.SetTableExpr {
+			kind, label = "table", "TABLE leaf"
+		}
 		leaf := r.findLeaf(expr.Select)
 		if leaf == nil {
-			return nil, fmt.Errorf("query: set explain lost a prepared leaf: %w", ErrSetTreePlan)
+			return nil, fmt.Errorf("query: set explain lost a prepared %s: %w", label, ErrSetTreePlan)
 		}
 		plan, err := leaf.explainSourcePlan()
 		if err != nil {
 			return nil, err
 		}
 		return &explainSQLSetNode{
-			Kind: "scan", Table: leaf.Table(), Output: leaf.Columns(),
+			Kind: kind, Table: leaf.Table(), Output: leaf.Columns(),
 			AccessPath: plan.where.explainAccessPath(plan.valuePaths, len(plan.joins), options),
 		}, nil
 
@@ -106,20 +110,6 @@ func (r *statementSetSQL) explainExpr(
 		return &explainSQLSetNode{
 			Kind: "values", AccessPath: "constructed-rows",
 			Output: value.Columns(), Rows: value.rows,
-		}, nil
-
-	case sqlast.SetTableExpr:
-		leaf := r.findLeaf(expr.Select)
-		if leaf == nil {
-			return nil, fmt.Errorf("query: set explain lost a prepared TABLE leaf: %w", ErrSetTreePlan)
-		}
-		plan, err := leaf.explainSourcePlan()
-		if err != nil {
-			return nil, err
-		}
-		return &explainSQLSetNode{
-			Kind: "table", Table: leaf.Table(), Output: leaf.Columns(),
-			AccessPath: plan.where.explainAccessPath(plan.valuePaths, len(plan.joins), options),
 		}, nil
 
 	case sqlast.SetBinaryExpr:

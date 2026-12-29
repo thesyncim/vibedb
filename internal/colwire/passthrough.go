@@ -57,6 +57,19 @@ func AppendPassthroughBatch(dst []byte, rows int, cols []storeio.RawColumnStream
 		}
 		bodyLen += step
 	}
+	dst, start, pos := beginPassthroughFrame(dst, 0, len(cols), rows, bodyLen)
+	for i := range cols {
+		c := &cols[i]
+		dst[pos] = byte(c.Kind)
+		dst[pos+1] = c.SubKind
+		binary.LittleEndian.PutUint32(dst[pos+2:pos+6], uint32(len(c.Raw)))
+		pos += passthroughColHdr
+		pos += copy(dst[pos:], c.Raw)
+	}
+	return finishPassthroughFrame(dst, start, int(bodyLen)), nil
+}
+
+func beginPassthroughFrame(dst []byte, flags byte, ncols, rows int, bodyLen uint64) ([]byte, int, int) {
 	start := len(dst)
 	total := passthroughHdrLen + int(bodyLen)
 	dst = slices.Grow(dst, total)[:start+total]
@@ -66,23 +79,17 @@ func AppendPassthroughBatch(dst []byte, rows int, cols []storeio.RawColumnStream
 	hdr[2] = passthroughMagic2
 	hdr[3] = passthroughMagic3
 	hdr[4] = passthroughVersion
-	hdr[5] = 0
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(cols)))
+	hdr[5] = flags
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(ncols))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
 	binary.LittleEndian.PutUint32(hdr[12:16], uint32(bodyLen))
+	return dst, start, start + passthroughHdrLen
+}
 
-	pos := start + passthroughHdrLen
-	for i := range cols {
-		c := &cols[i]
-		dst[pos] = byte(c.Kind)
-		dst[pos+1] = c.SubKind
-		binary.LittleEndian.PutUint32(dst[pos+2:pos+6], uint32(len(c.Raw)))
-		pos += passthroughColHdr
-		pos += copy(dst[pos:], c.Raw)
-	}
-	body := dst[start+passthroughHdrLen : start+total]
-	binary.LittleEndian.PutUint32(hdr[16:20], crc32.Checksum(body, castagnoli))
-	return dst, nil
+func finishPassthroughFrame(dst []byte, start, bodyLen int) []byte {
+	body := dst[start+passthroughHdrLen : start+passthroughHdrLen+bodyLen]
+	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
+	return dst
 }
 
 // PassthroughBlockScratch holds reusable buffers for DecodeToBlocks so warm

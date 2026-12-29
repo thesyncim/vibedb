@@ -1,8 +1,8 @@
 package durable
 
 import (
+	"math/rand/v2"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -43,9 +43,7 @@ type primaryRCUEpoch struct {
 }
 
 func primaryRCUSlotHint() uint32 {
-	var marker byte
-	address := uintptr(unsafe.Pointer(&marker))
-	return uint32(((uint64(address) >> 4) * 0x9e3779b97f4a7c15) >> 58)
+	return rand.Uint32() & primaryRCUEpochMask
 }
 
 func (e *primaryRCUEpochs) Enter(generation uint64) (primaryRCUEpoch, bool) {

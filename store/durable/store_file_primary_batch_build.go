@@ -589,7 +589,7 @@ func (c *Table) admitPrimaryBatchLeaves() error {
 		if leaf.skip {
 			continue
 		}
-		image := c.batchPrimaryLeafArena[leaf.imageOffset : leaf.imageOffset+leaf.imageLength]
+		image := c.primaryBatchLeafImage(leaf)
 		if err := c.cache.AdmitBufferedDirty(leaf.nextLeaf, image, math.MaxUint64); err != nil {
 			return err
 		}

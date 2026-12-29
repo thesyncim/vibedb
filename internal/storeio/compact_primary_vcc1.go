@@ -399,6 +399,16 @@ func appendStreamHoleWithOldRefs(
 	hole, coord int,
 	oldRefs *[vccMaxRefHoles]compactStreamView,
 ) ([]byte, bool) {
+	return appendStreamHoleWithCoords(dst, oldStream, hole, coord, coord, oldRefs)
+}
+
+func appendStreamHoleWithCoords(
+	dst []byte,
+	oldStream compactStreamView,
+	hole, rank, ord int,
+	oldRefs *[vccMaxRefHoles]compactStreamView,
+) ([]byte, bool) {
+	coord := oldStream.shapeCoordinate(rank, ord)
 	switch oldStream.kind {
 	case compactStreamCrossDelta:
 		if len(oldStream.data) < vccCrossDeltaHdrBytes {
@@ -408,7 +418,8 @@ func appendStreamHoleWithOldRefs(
 		if refHole >= hole || refHole >= vccMaxRefHoles {
 			return dst, false
 		}
-		refVal, ok := oldRefs[refHole].vccIntAt(coord)
+		refCoord := oldRefs[refHole].shapeCoordinate(rank, ord)
+		refVal, ok := oldRefs[refHole].vccIntAt(refCoord)
 		if !ok {
 			return dst, false
 		}
@@ -421,7 +432,8 @@ func appendStreamHoleWithOldRefs(
 		if refHole >= hole || refHole >= vccMaxRefHoles {
 			return dst, false
 		}
-		refID, ok := oldRefs[refHole].vccDictIDAt(coord)
+		refCoord := oldRefs[refHole].shapeCoordinate(rank, ord)
+		refID, ok := oldRefs[refHole].vccDictIDAt(refCoord)
 		if !ok {
 			return dst, false
 		}
@@ -429,4 +441,33 @@ func appendStreamHoleWithOldRefs(
 	default:
 		return oldStream.appendValue(dst, coord)
 	}
+}
+
+func decodeVCC1PointCell(
+	stream compactStreamView,
+	hole, rank, ord int,
+	vccRefs *[vccMaxRefHoles]compactStreamView,
+	valueBuf *[]byte,
+	keepRaw bool,
+) (CompactPointValue, bool) {
+	coord := stream.shapeCoordinate(rank, ord)
+	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
+		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+		if refHole < hole && refHole < vccMaxRefHoles {
+			refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
+			if refVal, ok := vccRefs[refHole].vccIntAt(refCoord); ok {
+				if iv, _, ok := stream.decodeCrossDeltaAt(coord, refVal); ok {
+					return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+				}
+			}
+		}
+		return CompactPointValue{}, false
+	}
+	start := len(*valueBuf)
+	out, ok := appendStreamHoleWithCoords(*valueBuf, stream, hole, rank, ord, vccRefs)
+	if !ok {
+		return CompactPointValue{}, false
+	}
+	*valueBuf = out
+	return parseCompactPointScalar(out[start:], keepRaw)
 }

@@ -436,44 +436,14 @@ func (c *Table) stagePreparedWideBlock(
 		// Keep keys inline when header + keyBlock + stripeRef + skipMeta fits in 64 KiB.
 		// Otherwise spill keyBlock to its own <= 64 KiB PageOverflow chain.
 		const headerAndStripeRef = 24 + storeio.PageRefSize + 4
-		needWithInlineKeys := uint64(headerAndStripeRef) + uint64(len(blk.keyBlock)) + uint64(len(blk.skipMeta))
 		var (
 			keysOverflow  bool
 			keyRef        storeio.PageRef
-			inlineKeyData []byte
-		)
-		if needWithInlineKeys <= uint64(maxLeafPayload) {
 			inlineKeyData = blk.keyBlock
-		} else {
-			keysOverflow = true
-			var kPages int
-			var kBytes uint64
-			keyRef, kPages, kBytes, err = c.stageColumnarOverflowChain(tx, blk.keyBlock, generation)
-			if err != nil {
-				return err
-			}
-			stats.OverflowPages += kPages
-			stats.DiskBytes += kBytes
-		}
-		page, err = storeio.BuildColumnarWideLeafExternal(
-			leafBuf, hdr, blk.rowCount, blk.colCount,
-			inlineKeyData, keysOverflow,
-			blk.firstKey, blk.lastKey,
-			keyRef, uint32(len(blk.keyBlock)),
-			nil, stripeOverflow,
-			stripeRef, uint32(len(blk.stripe)),
-			blk.skipMeta, wideBuilder,
+			meta          = blk.skipMeta
 		)
-		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-			// Last-resort safety net: strip embedded VTT1 filters while preserving
-			// every column's null flags and min/max bounds so COPY/SEAL never fails
-			// with ErrCommonPrimaryLeafFull due to skip filters.
-			var stripped []byte
-			stripped, err = storeio.StripColumnarWideSkipVTT1Into(nil, blk.skipMeta, blk.colCount)
-			if err != nil {
-				return err
-			}
-			if !keysOverflow && uint64(headerAndStripeRef)+uint64(len(blk.keyBlock))+uint64(len(stripped)) > uint64(maxLeafPayload) {
+		for attempt := 0; attempt < 2; attempt++ {
+			if !keysOverflow && uint64(headerAndStripeRef)+uint64(len(blk.keyBlock))+uint64(len(meta)) > uint64(maxLeafPayload) {
 				keysOverflow = true
 				var kPages int
 				var kBytes uint64
@@ -492,8 +462,19 @@ func (c *Table) stagePreparedWideBlock(
 				keyRef, uint32(len(blk.keyBlock)),
 				nil, stripeOverflow,
 				stripeRef, uint32(len(blk.stripe)),
-				stripped, wideBuilder,
+				meta, wideBuilder,
 			)
+			if attempt == 0 && errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+				// Last-resort safety net: strip embedded VTT1 filters while preserving
+				// every column's null flags and min/max bounds so COPY/SEAL never fails
+				// with ErrCommonPrimaryLeafFull due to skip filters.
+				meta, err = storeio.StripColumnarWideSkipVTT1Into(nil, blk.skipMeta, blk.colCount)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			break
 		}
 		if err != nil {
 			return err

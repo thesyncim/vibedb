@@ -225,6 +225,165 @@ func (st *compactStreamView) aggGroupOnChunk(
 	return true
 }
 
+type alpDecimalGroupState struct {
+	needSum, needMin, needMax bool
+	targetScale               uint8
+	rawSum, rawMin, rawMax    int64
+	excSum, excMin, excMax    int64
+	rawHas, excHas            bool
+	excAt                     int
+	nextExc                   uint32
+}
+
+func (s *alpDecimalGroupState) accum(sum, mn, mx *int64, has *bool, m int64) bool {
+	if s.needSum {
+		if !*has {
+			*sum = m
+		} else {
+			v, good := checkedAddInt64(*sum, m)
+			if !good {
+				return false
+			}
+			*sum = v
+		}
+	}
+	if s.needMin && (!*has || m < *mn) {
+		*mn = m
+	}
+	if s.needMax && (!*has || m > *mx) {
+		*mx = m
+	}
+	*has = true
+	return true
+}
+
+func (s *alpDecimalGroupState) advanceExc(alp *ALPView) {
+	s.excAt++
+	if s.excAt < alp.excCount {
+		s.nextExc = alp.excPosAt(s.excAt)
+	} else {
+		s.nextExc = math.MaxUint32
+	}
+}
+
+func (s *alpDecimalGroupState) processRowMaybeExc(alp *ALPView, sc *LateMatScratch, row uint32, val int64) bool {
+	for s.nextExc < row {
+		s.advanceExc(alp)
+	}
+	if row == s.nextExc {
+		raw, err := alp.DecodeALPDecimalStringInto(sc.rawBuf[:0], int(row))
+		if err != nil {
+			return false
+		}
+		sc.rawBuf = raw
+		m, good := parseDecimalAtScale(raw, s.targetScale)
+		if !good || !s.accum(&s.excSum, &s.excMin, &s.excMax, &s.excHas, m) {
+			return false
+		}
+		s.advanceExc(alp)
+		return true
+	}
+	return s.accum(&s.rawSum, &s.rawMin, &s.rawMax, &s.rawHas, val)
+}
+
+func (s *alpDecimalGroupState) mergeInto(specs []LeafAggSpec, acc []LeafAggAcc, groupMask uint32, surv int, factor int64) bool {
+	var chunkSum, chunkMin, chunkMax int64
+	chunkHas := false
+	if s.rawHas {
+		var good bool
+		if s.needSum {
+			if chunkSum, good = checkedScaleInt64(s.rawSum, factor); !good {
+				return false
+			}
+		}
+		if s.needMin {
+			if chunkMin, good = checkedScaleInt64(s.rawMin, factor); !good {
+				return false
+			}
+		}
+		if s.needMax {
+			if chunkMax, good = checkedScaleInt64(s.rawMax, factor); !good {
+				return false
+			}
+		}
+		chunkHas = true
+	}
+	if s.excHas {
+		if !chunkHas {
+			chunkSum, chunkMin, chunkMax, chunkHas = s.excSum, s.excMin, s.excMax, true
+		} else {
+			if s.needSum {
+				v, good := checkedAddInt64(chunkSum, s.excSum)
+				if !good {
+					return false
+				}
+				chunkSum = v
+			}
+			if s.needMin && s.excMin < chunkMin {
+				chunkMin = s.excMin
+			}
+			if s.needMax && s.excMax > chunkMax {
+				chunkMax = s.excMax
+			}
+		}
+	}
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		sp := &specs[idx]
+		if sp.Op == LeafAggCount {
+			acc[idx].Count += int64(surv)
+			continue
+		}
+		acc[idx].Scale = s.targetScale
+		if !chunkHas {
+			continue
+		}
+		switch sp.Op {
+		case LeafAggSumDecimal:
+			if !acc[idx].HasValue {
+				acc[idx].HasValue, acc[idx].IntVal = true, chunkSum
+			} else {
+				v, good := checkedAddInt64(acc[idx].IntVal, chunkSum)
+				if !good {
+					return false
+				}
+				acc[idx].IntVal = v
+			}
+		case LeafAggMinDecimal:
+			if !acc[idx].HasValue || chunkMin < acc[idx].IntVal {
+				acc[idx].HasValue, acc[idx].IntVal = true, chunkMin
+			}
+		case LeafAggMaxDecimal:
+			if !acc[idx].HasValue || chunkMax > acc[idx].IntVal {
+				acc[idx].HasValue, acc[idx].IntVal = true, chunkMax
+			}
+		}
+	}
+	return true
+}
+
+func (alp *ALPView) seekExcFrom(base int) (excAt int, nextExc uint32) {
+	nextExc = math.MaxUint32
+	if alp.excCount <= 0 {
+		return 0, nextExc
+	}
+	lo, hi := 0, alp.excCount
+	target := uint32(base)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if alp.excPosAt(mid) < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < alp.excCount {
+		nextExc = alp.excPosAt(lo)
+	}
+	return lo, nextExc
+}
+
 func (alp *ALPView) aggDecimalGroupOnChunk(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
@@ -235,51 +394,34 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 	fullChunk bool,
 	sc *LateMatScratch,
 ) bool {
-	if alp.mode != ALPModeDecimalFOR && alp.mode != ALPModeDecimalDelta {
-		return false
+	if (alp.mode != ALPModeDecimalFOR && alp.mode != ALPModeDecimalDelta) || surv == 0 {
+		return surv == 0
 	}
-	if surv == 0 {
-		return true
-	}
-	var targetScale uint8
+	var st alpDecimalGroupState
 	scaleSet := false
-	needSum, needMin, needMax := false, false, false
 	for gm := groupMask; gm != 0; {
 		idx := bits.TrailingZeros32(gm)
 		gm &= gm - 1
 		sp := &specs[idx]
 		switch sp.Op {
 		case LeafAggCount:
+			continue
 		case LeafAggSumDecimal:
-			needSum = true
-			if !scaleSet {
-				targetScale = sp.Scale
-				scaleSet = true
-			} else if sp.Scale != targetScale {
-				return false
-			}
+			st.needSum = true
 		case LeafAggMinDecimal:
-			needMin = true
-			if !scaleSet {
-				targetScale = sp.Scale
-				scaleSet = true
-			} else if sp.Scale != targetScale {
-				return false
-			}
+			st.needMin = true
 		case LeafAggMaxDecimal:
-			needMax = true
-			if !scaleSet {
-				targetScale = sp.Scale
-				scaleSet = true
-			} else if sp.Scale != targetScale {
-				return false
-			}
+			st.needMax = true
 		default:
+			return false
+		}
+		if !scaleSet {
+			st.targetScale, scaleSet = sp.Scale, true
+		} else if sp.Scale != st.targetScale {
 			return false
 		}
 	}
 	if !scaleSet {
-		// Count-only group.
 		for gm := groupMask; gm != 0; {
 			idx := bits.TrailingZeros32(gm)
 			gm &= gm - 1
@@ -287,158 +429,68 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 		}
 		return true
 	}
-	if alp.scale > targetScale {
+	if alp.scale > st.targetScale {
 		return false
 	}
-	factor, ok := pow10Int64(int(targetScale - alp.scale))
+	factor, ok := pow10Int64(int(st.targetScale - alp.scale))
 	if !ok {
 		return false
 	}
-	// Seek exception cursor to first exception >= base once per chunk.
-	excAt := 0
-	nextExc := uint32(math.MaxUint32)
-	if alp.excCount > 0 {
-		lo, hi := 0, alp.excCount
-		target := uint32(base)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if alp.excPosAt(mid) < target {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		excAt = lo
-		if excAt < alp.excCount {
-			nextExc = alp.excPosAt(excAt)
-		}
-	}
-
-	var rawSum, rawMin, rawMax, excSum, excMin, excMax int64
-	rawHas, excHas := false, false
-	accum := func(sum, mn, mx *int64, has *bool, m int64) bool {
-		if needSum {
-			if !*has {
-				*sum = m
-			} else {
-				s, good := checkedAddInt64(*sum, m)
-				if !good {
-					return false
-				}
-				*sum = s
-			}
-		}
-		if needMin && (!*has || m < *mn) {
-			*mn = m
-		}
-		if needMax && (!*has || m > *mx) {
-			*mx = m
-		}
-		*has = true
-		return true
-	}
-	advanceExc := func() {
-		excAt++
-		if excAt < alp.excCount {
-			nextExc = alp.excPosAt(excAt)
-		} else {
-			nextExc = math.MaxUint32
-		}
-	}
-	processRowVal := func(m int64) bool {
-		return accum(&rawSum, &rawMin, &rawMax, &rawHas, m)
-	}
-	processExcRow := func(row int) bool {
-		raw, err := alp.DecodeALPDecimalStringInto(sc.rawBuf[:0], row)
-		if err != nil {
-			return false
-		}
-		sc.rawBuf = raw
-		m, good := parseDecimalAtScale(raw, targetScale)
-		if !good {
-			return false
-		}
-		return accum(&excSum, &excMin, &excMax, &excHas, m)
-	}
-	processRowMaybeExc := func(row uint32, val int64) bool {
-		for nextExc < row {
-			advanceExc()
-		}
-		if row == nextExc {
-			if !processExcRow(int(row)) {
-				return false
-			}
-			advanceExc()
-			return true
-		}
-		return processRowVal(val)
-	}
-
+	st.excAt, st.nextExc = alp.seekExcFrom(base)
 	var buf [264]int64
 	w := int(alp.width)
 	if alp.mode == ALPModeDecimalFOR {
-		// Chunk rows are <= 256; unpack 8-aligned start covering [base, base+chunkRows).
 		alignedStart := (base / 8) * 8
 		skip := base - alignedStart
 		total := skip + chunkRows
-		if total <= len(buf) {
-			at := (alignedStart / 8) * w
-			bn := columnbatch.PackedByteLen(total, w)
-			if at < 0 || bn < 0 || at+bn > len(alp.packed) {
-				return false
-			}
-			columnbatch.UnpackFORInt64(buf[:total], alp.packed[at:at+bn], alp.base, w)
-			vals := buf[skip:total]
-			noExc := nextExc >= uint32(base+chunkRows)
-			if fullChunk && noExc {
-				for i := range chunkRows {
-					if !processRowVal(vals[i]) {
-						return false
-					}
-				}
-			} else if noExc {
-				aw := mask.activeWords()
-				for wi := range aw {
-					mw := mask.words[wi]
-					off := wi * 64
-					for mw != 0 {
-						bit := bits.TrailingZeros64(mw)
-						mw &= mw - 1
-						if !processRowVal(vals[off+bit]) {
-							return false
-						}
-					}
-				}
-			} else {
-				aw := mask.activeWords()
-				for wi := range aw {
-					mw := mask.words[wi]
-					off := wi * 64
-					for mw != 0 {
-						bit := bits.TrailingZeros64(mw)
-						mw &= mw - 1
-						local := off + bit
-						if !processRowMaybeExc(uint32(base+local), vals[local]) {
-							return false
-						}
-					}
+		if total > len(buf) {
+			return false
+		}
+		at := (alignedStart / 8) * w
+		bn := columnbatch.PackedByteLen(total, w)
+		if at < 0 || bn < 0 || at+bn > len(alp.packed) {
+			return false
+		}
+		columnbatch.UnpackFORInt64(buf[:total], alp.packed[at:at+bn], alp.base, w)
+		vals := buf[skip:total]
+		noExc := st.nextExc >= uint32(base+chunkRows)
+		if fullChunk && noExc {
+			for i := range chunkRows {
+				if !st.accum(&st.rawSum, &st.rawMin, &st.rawMax, &st.rawHas, vals[i]) {
+					return false
 				}
 			}
 		} else {
-			return false
+			aw := mask.activeWords()
+			for wi := range aw {
+				mw := mask.words[wi]
+				off := wi * 64
+				for mw != 0 {
+					bit := bits.TrailingZeros64(mw)
+					mw &= mw - 1
+					local := off + bit
+					if noExc {
+						if !st.accum(&st.rawSum, &st.rawMin, &st.rawMax, &st.rawHas, vals[local]) {
+							return false
+						}
+					} else if !st.processRowMaybeExc(alp, sc, uint32(base+local), vals[local]) {
+						return false
+					}
+				}
+			}
 		}
 	} else {
-		// ALPModeDecimalDelta: single forward pass over [0..base+chunkRows) in 256-row blocks.
 		endRow := base + chunkRows
 		running := alp.base
-		if base == 0 && mask.hasBit(0) {
-			if !processRowMaybeExc(0, running) {
-				return false
+		if base == 0 {
+			if mask.hasBit(0) {
+				if !st.processRowMaybeExc(alp, sc, 0, running) {
+					return false
+				}
+			} else if st.nextExc == 0 {
+				st.advanceExc(alp)
 			}
-		} else if base == 0 && nextExc == 0 {
-			advanceExc()
 		}
-		// Advance running state up to base-1 if base > 0 (using block unpack, zero per-row calls).
 		for dStart := 0; dStart < base-1; dStart += len(buf) {
 			n := min(len(buf), base-1-dStart)
 			at := (dStart / 8) * w
@@ -451,145 +503,40 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 				running += buf[i]
 			}
 		}
-		// Decode chunk [max(base,1)..endRow) sequentially.
-		startDelta := base - 1
-		if startDelta < 0 {
-			startDelta = 0
-		}
+		startDelta := max(base-1, 0)
 		deltaCount := (endRow - 1) - startDelta
 		if deltaCount > 0 {
 			alignedStart := (startDelta / 8) * 8
 			skip := startDelta - alignedStart
 			total := skip + deltaCount
-			if total <= len(buf) {
-				at := (alignedStart / 8) * w
-				bn := columnbatch.PackedByteLen(total, w)
-				if at < 0 || bn < 0 || at+bn > len(alp.packed) {
+			if total > len(buf) {
+				return false
+			}
+			at := (alignedStart / 8) * w
+			bn := columnbatch.PackedByteLen(total, w)
+			if at < 0 || bn < 0 || at+bn > len(alp.packed) {
+				return false
+			}
+			columnbatch.UnpackFORInt64(buf[:total], alp.packed[at:at+bn], alp.dBase, w)
+			deltas := buf[skip:total]
+			noExc := st.nextExc >= uint32(endRow)
+			for i := range deltaCount {
+				running += deltas[i]
+				row := startDelta + i + 1
+				if !fullChunk && !mask.hasBit(row-base) {
+					continue
+				}
+				if noExc {
+					if !st.accum(&st.rawSum, &st.rawMin, &st.rawMax, &st.rawHas, running) {
+						return false
+					}
+				} else if !st.processRowMaybeExc(alp, sc, uint32(row), running) {
 					return false
 				}
-				columnbatch.UnpackFORInt64(buf[:total], alp.packed[at:at+bn], alp.dBase, w)
-				deltas := buf[skip:total]
-				noExc := nextExc >= uint32(endRow)
-				if fullChunk && noExc {
-					for i := range deltaCount {
-						running += deltas[i]
-						if !processRowVal(running) {
-							return false
-						}
-					}
-				} else if noExc {
-					for i := range deltaCount {
-						running += deltas[i]
-						row := startDelta + i + 1
-						local := row - base
-						if mask.hasBit(local) {
-							if !processRowVal(running) {
-								return false
-							}
-						}
-					}
-				} else {
-					for i := range deltaCount {
-						running += deltas[i]
-						row := uint32(startDelta + i + 1)
-						if !mask.hasBit(int(row) - base) {
-							continue
-						}
-						if !processRowMaybeExc(row, running) {
-							return false
-						}
-					}
-				}
-			} else {
-				return false
 			}
 		}
 	}
-
-	// Merge scaled raw values + already-scaled exception values into acc.
-	var chunkSum, chunkMin, chunkMax int64
-	chunkHas := false
-	if rawHas {
-		if needSum {
-			s, good := checkedScaleInt64(rawSum, factor)
-			if !good {
-				return false
-			}
-			chunkSum = s
-		}
-		if needMin {
-			m, good := checkedScaleInt64(rawMin, factor)
-			if !good {
-				return false
-			}
-			chunkMin = m
-		}
-		if needMax {
-			m, good := checkedScaleInt64(rawMax, factor)
-			if !good {
-				return false
-			}
-			chunkMax = m
-		}
-		chunkHas = true
-	}
-	if excHas {
-		if !chunkHas {
-			chunkSum, chunkMin, chunkMax = excSum, excMin, excMax
-			chunkHas = true
-		} else {
-			if needSum {
-				s, good := checkedAddInt64(chunkSum, excSum)
-				if !good {
-					return false
-				}
-				chunkSum = s
-			}
-			if needMin && excMin < chunkMin {
-				chunkMin = excMin
-			}
-			if needMax && excMax > chunkMax {
-				chunkMax = excMax
-			}
-		}
-	}
-	for gm := groupMask; gm != 0; {
-		idx := bits.TrailingZeros32(gm)
-		gm &= gm - 1
-		sp := &specs[idx]
-		if sp.Op == LeafAggCount {
-			acc[idx].Count += int64(surv)
-			continue
-		}
-		acc[idx].Scale = targetScale
-		if !chunkHas {
-			continue
-		}
-		switch sp.Op {
-		case LeafAggSumDecimal:
-			if !acc[idx].HasValue {
-				acc[idx].HasValue = true
-				acc[idx].IntVal = chunkSum
-			} else {
-				s, good := checkedAddInt64(acc[idx].IntVal, chunkSum)
-				if !good {
-					return false
-				}
-				acc[idx].IntVal = s
-			}
-		case LeafAggMinDecimal:
-			if !acc[idx].HasValue || chunkMin < acc[idx].IntVal {
-				acc[idx].HasValue = true
-				acc[idx].IntVal = chunkMin
-			}
-		case LeafAggMaxDecimal:
-			if !acc[idx].HasValue || chunkMax > acc[idx].IntVal {
-				acc[idx].HasValue = true
-				acc[idx].IntVal = chunkMax
-			}
-		}
-	}
-	return true
+	return st.mergeInto(specs, acc, groupMask, surv, factor)
 }
 
 func (st *compactStreamView) aggOnChunk(

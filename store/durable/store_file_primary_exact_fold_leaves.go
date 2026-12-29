@@ -99,6 +99,92 @@ func growFoldCap(cur, need int) int {
 // stripes carry their leaves forward; touched stripes resolve base+overlay
 // and re-cut through the same rule-2/rule-3 path the full cutter uses, so
 // the piece set matches a from-scratch cut of the merged term byte for byte.
+func primaryExactLiveContains(liveSlots []primaryLiveTableSlot, liveMask uint32, tileID uint32) bool {
+	for at := primaryExactTileSlotHash(tileID) & liveMask; ; at = (at + 1) & liveMask {
+		slot := &liveSlots[at]
+		if !slot.occupied {
+			return false
+		}
+		if slot.tileID == tileID {
+			return true
+		}
+	}
+}
+
+func appendMergedPosting(
+	postings []storeio.IndexTermLeafPosting,
+	liveSlots []primaryLiveTableSlot,
+	liveMask uint32,
+	tileID uint32,
+	maskBits uint64,
+) ([]storeio.IndexTermLeafPosting, error) {
+	if !primaryExactLiveContains(liveSlots, liveMask, tileID) {
+		return nil, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	return append(postings, primaryExactChunk0Posting(tileID, maskBits)), nil
+}
+
+func mergeBaseMatchWithOverlay(
+	postings []storeio.IndexTermLeafPosting,
+	liveSlots []primaryLiveTableSlot,
+	liveMask uint32,
+	match storeio.IndexTermLeafMatch,
+	overlay []primaryExactProbeTile,
+	oi int,
+) ([]storeio.IndexTermLeafPosting, int, error) {
+	mi := match.MaskIterator()
+	for {
+		tileID, mask, more := mi.Next()
+		if !more {
+			return postings, oi, nil
+		}
+		if mask.Chunk != 0 {
+			return nil, 0, storeio.ErrPrimaryExactIndexCorrupt
+		}
+		for oi < len(overlay) && overlay[oi].tileID < tileID {
+			if overlay[oi].bits != 0 {
+				var err error
+				if postings, err = appendMergedPosting(postings, liveSlots, liveMask, overlay[oi].tileID, overlay[oi].bits); err != nil {
+					return nil, 0, err
+				}
+			}
+			oi++
+		}
+		if oi < len(overlay) && overlay[oi].tileID == tileID {
+			if overlay[oi].bits != 0 {
+				var err error
+				if postings, err = appendMergedPosting(postings, liveSlots, liveMask, overlay[oi].tileID, overlay[oi].bits); err != nil {
+					return nil, 0, err
+				}
+			}
+			oi++
+			continue
+		}
+		var err error
+		if postings, err = appendMergedPosting(postings, liveSlots, liveMask, tileID, mask.Bits); err != nil {
+			return nil, 0, err
+		}
+	}
+}
+
+func flushOverlayPostings(
+	postings []storeio.IndexTermLeafPosting,
+	liveSlots []primaryLiveTableSlot,
+	liveMask uint32,
+	overlay []primaryExactProbeTile,
+	oi int,
+) ([]storeio.IndexTermLeafPosting, error) {
+	for ; oi < len(overlay); oi++ {
+		if overlay[oi].bits != 0 {
+			var err error
+			if postings, err = appendMergedPosting(postings, liveSlots, liveMask, overlay[oi].tileID, overlay[oi].bits); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return postings, nil
+}
+
 func (c *Table) foldPatchGiantTerm(
 	fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
@@ -160,13 +246,11 @@ func (c *Table) foldPatchGiantTerm(
 		postings := sc.postings[:0]
 		stripeOverlay := overlay[oi:overlayEnd]
 		soi := 0
-		emit := func(tileID uint32, maskBits uint64) error {
-			if _, ok := fresh.live.lookupWord(tileID); !ok {
-				return storeio.ErrPrimaryExactIndexCorrupt
-			}
-			postings = append(postings, primaryExactChunk0Posting(tileID, maskBits))
-			return nil
+		if fresh.live == nil || len(fresh.live.slots) == 0 {
+			return nil, storeio.ErrPrimaryExactIndexCorrupt
 		}
+		liveSlots := fresh.live.slots
+		liveMask := uint32(len(liveSlots) - 1)
 		for base := pieceAt; base < basePieceEnd; base++ {
 			match, found := leaves[base].view.LookupRecord(
 				storeio.IndexTermKeyRecord{
@@ -176,51 +260,14 @@ func (c *Table) foldPatchGiantTerm(
 			if !found {
 				return nil, storeio.ErrPrimaryExactIndexCorrupt
 			}
-			mi := match.MaskIterator()
-			for {
-				tileID, mask, more := mi.Next()
-				if !more {
-					break
-				}
-				if mask.Chunk != 0 {
-					return nil, storeio.ErrPrimaryExactIndexCorrupt
-				}
-				for soi < len(stripeOverlay) &&
-					stripeOverlay[soi].tileID < tileID {
-					if stripeOverlay[soi].bits != 0 {
-						if err := emit(
-							stripeOverlay[soi].tileID, stripeOverlay[soi].bits,
-						); err != nil {
-							return nil, err
-						}
-					}
-					soi++
-				}
-				if soi < len(stripeOverlay) &&
-					stripeOverlay[soi].tileID == tileID {
-					if stripeOverlay[soi].bits != 0 {
-						if err := emit(
-							stripeOverlay[soi].tileID, stripeOverlay[soi].bits,
-						); err != nil {
-							return nil, err
-						}
-					}
-					soi++
-					continue
-				}
-				if err := emit(tileID, mask.Bits); err != nil {
-					return nil, err
-				}
+			var mErr error
+			if postings, soi, mErr = mergeBaseMatchWithOverlay(postings, liveSlots, liveMask, match, stripeOverlay, soi); mErr != nil {
+				return nil, mErr
 			}
 		}
-		for ; soi < len(stripeOverlay); soi++ {
-			if stripeOverlay[soi].bits != 0 {
-				if err := emit(
-					stripeOverlay[soi].tileID, stripeOverlay[soi].bits,
-				); err != nil {
-					return nil, err
-				}
-			}
+		var fErr error
+		if postings, fErr = flushOverlayPostings(postings, liveSlots, liveMask, stripeOverlay, soi); fErr != nil {
+			return nil, fErr
 		}
 		pieceAt = basePieceEnd
 		oi = overlayEnd
@@ -317,18 +364,6 @@ func (c *Table) foldRebuildRange(
 	}
 	liveSlots := fresh.live.slots
 	liveMask := uint32(len(liveSlots) - 1)
-	emit := func(tileID uint32, maskBits uint64) error {
-		for at := primaryExactTileSlotHash(tileID) & liveMask; ; at = (at + 1) & liveMask {
-			slot := &liveSlots[at]
-			if !slot.occupied {
-				return storeio.ErrPrimaryExactIndexCorrupt
-			}
-			if slot.tileID == tileID {
-				postings = append(postings, primaryExactChunk0Posting(tileID, maskBits))
-				return nil
-			}
-		}
-	}
 
 	// Base stream across the run's leaves; pieces of one term appear as
 	// consecutive equal keys and merge into one posting run.
@@ -399,53 +434,18 @@ func (c *Table) foldRebuildRange(
 		postingStart := len(postings)
 		oi := 0
 		for useBase {
-			// Consume every consecutive base piece of this term, merging the
-			// overlay's absolute tiles in ascending order.
-			mi := baseMatch.MaskIterator()
-			for {
-				tileID, mask, more := mi.Next()
-				if !more {
-					break
-				}
-				if mask.Chunk != 0 {
-					return nil, storeio.ErrPrimaryExactIndexCorrupt
-				}
-				for oi < len(overlay) && overlay[oi].tileID < tileID {
-					if overlay[oi].bits != 0 {
-						if err := emit(
-							overlay[oi].tileID, overlay[oi].bits,
-						); err != nil {
-							return nil, err
-						}
-					}
-					oi++
-				}
-				if oi < len(overlay) && overlay[oi].tileID == tileID {
-					if overlay[oi].bits != 0 {
-						if err := emit(
-							overlay[oi].tileID, overlay[oi].bits,
-						); err != nil {
-							return nil, err
-						}
-					}
-					oi++
-					continue
-				}
-				if err := emit(tileID, mask.Bits); err != nil {
-					return nil, err
-				}
+			var mErr error
+			if postings, oi, mErr = mergeBaseMatchWithOverlay(postings, liveSlots, liveMask, baseMatch, overlay, oi); mErr != nil {
+				return nil, mErr
 			}
 			nextBase()
 			if !baseOK || !bytes.Equal(baseKey, termBytes) {
 				break
 			}
 		}
-		for ; oi < len(overlay); oi++ {
-			if overlay[oi].bits != 0 {
-				if err := emit(overlay[oi].tileID, overlay[oi].bits); err != nil {
-					return nil, err
-				}
-			}
+		var fErr error
+		if postings, fErr = flushOverlayPostings(postings, liveSlots, liveMask, overlay, oi); fErr != nil {
+			return nil, fErr
 		}
 		if len(postings) != postingStart {
 			var record storeio.IndexTermKeyRecord

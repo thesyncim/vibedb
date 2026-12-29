@@ -25,7 +25,7 @@ when the Go heap stays flat.
 
 ## Generated root-module inventory
 
-The [audit](internal/unsafeaudit/audit.go) parses imports across all build
+The [audit](internal/unsafeaudit/audit_impl_test.go) parses imports across all build
 tags. It lists production Go files in the root module that import `unsafe`
 directly. It skips tests, `testdata`, vendor, nested modules and Git
 metadata. It does not evaluate dependencies, C code reached through cgo
@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 81 non-test Go files that import `unsafe`:
+The root module contains 77 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -76,9 +76,7 @@ internal/storeio/common_primary_leaf.go
 internal/storeio/common_primary_unified_scalar_capacity.go
 internal/storeio/compact_primary_integer_groups.go
 internal/storeio/compact_primary_merge.go
-internal/storeio/compact_primary_stripe.go
 internal/storeio/generation_leases.go
-internal/storeio/global_tablet_catalog.go
 internal/storeio/index_term_leaf.go
 internal/storeio/page_cache_inplace.go
 internal/storeio/page_checksum_simd_amd64.go
@@ -114,14 +112,12 @@ store/durable/store_file_operations.go
 store/durable/store_file_primary_batch_tail.go
 store/durable/store_file_primary_concurrent.go
 store/durable/store_file_primary_fold_parallel.go
-store/durable/store_file_primary_rcu.go
 store/durable/store_file_primary_tail_checkpoint.go
 store/durable/store_file_primary_unified_overlay.go
 store/durable/store_file_resources.go
 store/durable/store_file_tin_ref.go
 store/segment.go
 store/store_document_template.go
-store/store_document_template_read.go
 store/store_index_packed.go
 store/store_mapped_docs.go
 store/store_mapped_keys.go

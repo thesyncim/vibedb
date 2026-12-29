@@ -6,17 +6,29 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+func (sc *XCR1Scratch) parseFrame(frame []byte) (int, int, []XCR1ColumnMeta, *XCR1Scratch, error) {
+	if sc == nil {
+		sc = &XCR1Scratch{}
+	}
+	rows, ncols, metas, err := ParseXCR1Header(frame, sc.metas)
+	sc.metas = metas
+	return rows, ncols, metas, sc, err
+}
+
+func (dst *XCR1Decoded) decodeColumnPayload(ci, rows int, m XCR1ColumnMeta, pay []byte, sc *XCR1Scratch) error {
+	if m.Kind == XCR1Bytes {
+		return dst.decodeBytesCol(ci, rows, m, pay, sc)
+	}
+	return dst.decodeInt64Col(ci, rows, m, pay, sc)
+}
+
 // DecodeXCR1Into validates and decodes all columns of frame into caller-owned
 // dst with zero heap allocations once warmed.
 func DecodeXCR1Into(dst *XCR1Decoded, frame []byte, sc *XCR1Scratch) error {
 	if dst == nil {
 		return ErrXCR1Input
 	}
-	if sc == nil {
-		sc = &XCR1Scratch{}
-	}
-	rows, ncols, metas, err := ParseXCR1Header(frame, sc.metas)
-	sc.metas = metas
+	rows, ncols, _, sc, err := sc.parseFrame(frame)
 	if err != nil {
 		return err
 	}
@@ -42,15 +54,8 @@ func (dst *XCR1Decoded) decodeColumns(frame []byte, sc *XCR1Scratch) error {
 		} else {
 			dst.NullsData[ci] = dst.NullsData[ci][:0]
 		}
-		pay := frame[m.PayloadOff : m.PayloadOff+m.PayloadLen]
-		if m.Kind == XCR1Bytes {
-			if err := dst.decodeBytesCol(ci, rows, m, pay, sc); err != nil {
-				return err
-			}
-		} else {
-			if err := dst.decodeInt64Col(ci, rows, m, pay, sc); err != nil {
-				return err
-			}
+		if err := dst.decodeColumnPayload(ci, rows, m, frame[m.PayloadOff:m.PayloadOff+m.PayloadLen], sc); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -161,10 +166,7 @@ func (sc *XCR1Scratch) decodeDictionary(ci, rows int, m XCR1ColumnMeta, pay []by
 	if m.Kind == XCR1Int64 {
 		limit = int(card) * 8
 	}
-	raw, err := sc.decodeOptRANS(sc.decTmp, raw, pay[4] == xcrStreamRANS, pay[4] == 0 || pay[4] == xcrStreamRANS, limit)
-	if pay[4] == xcrStreamRANS {
-		sc.decTmp = raw
-	}
+	raw, err := sc.decodeOptRANS(&sc.decTmp, raw, pay[4] == xcrStreamRANS, pay[4] == 0 || pay[4] == xcrStreamRANS, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -220,10 +222,7 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 	if uint64(modalLen) > uint64(len(rest)-pos) {
 		return dst, ErrXCR1Corrupt
 	}
-	mRaw, err := sc.decodeOptRANS(sc.decTmp2, rest[pos:pos+int(modalLen)], (fdFlags&xcrFDModalRANS) != 0, true, xcrMaxDictCard*4)
-	if (fdFlags & xcrFDModalRANS) != 0 {
-		sc.decTmp2 = mRaw
-	}
+	mRaw, err := sc.decodeOptRANS(&sc.decTmp2, rest[pos:pos+int(modalLen)], (fdFlags&xcrFDModalRANS) != 0, true, xcrMaxDictCard*4)
 	if err != nil {
 		return dst, err
 	}
@@ -262,10 +261,7 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 		return out, ErrXCR1Corrupt
 	}
 	wantBM := (rows + 7) >> 3
-	bm, err := sc.decodeOptRANS(sc.decTmp3, rest[pos:pos+int(bmLen)], (fdFlags&xcrFDExcBMRANS) != 0, true, wantBM)
-	if (fdFlags & xcrFDExcBMRANS) != 0 {
-		sc.decTmp3 = bm
-	}
+	bm, err := sc.decodeOptRANS(&sc.decTmp3, rest[pos:pos+int(bmLen)], (fdFlags&xcrFDExcBMRANS) != 0, true, wantBM)
 	if err != nil || len(bm) != wantBM {
 		return out, ErrXCR1Corrupt
 	}
@@ -279,10 +275,7 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 	if uint64(excLen) > uint64(len(rest)-pos) || pos+int(excLen) != len(rest) {
 		return out, ErrXCR1Corrupt
 	}
-	excRaw, err := sc.decodeOptRANS(sc.excRawBuf, rest[pos:], (fdFlags&xcrFDExcVRA1) != 0, true, excCount*wb)
-	if (fdFlags & xcrFDExcVRA1) != 0 {
-		sc.excRawBuf = excRaw
-	}
+	excRaw, err := sc.decodeOptRANS(&sc.excRawBuf, rest[pos:], (fdFlags&xcrFDExcVRA1) != 0, true, excCount*wb)
 	if err != nil {
 		return out, err
 	}
@@ -315,14 +308,15 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 	return out, nil
 }
 
-func (sc *XCR1Scratch) decodeOptRANS(dst, src []byte, compressed, validFlag bool, limit int) ([]byte, error) {
+func (sc *XCR1Scratch) decodeOptRANS(dst *[]byte, src []byte, compressed, validFlag bool, limit int) ([]byte, error) {
 	if !validFlag {
-		return dst, ErrXCR1Corrupt
+		return *dst, ErrXCR1Corrupt
 	}
 	if !compressed {
 		return src, nil
 	}
-	out, _, err := storeio.DecodeRANSInto(dst[:0], src, limit, &sc.rans)
+	out, _, err := storeio.DecodeRANSInto((*dst)[:0], src, limit, &sc.rans)
+	*dst = out
 	if err != nil {
 		return out, ErrXCR1Corrupt
 	}
@@ -337,10 +331,7 @@ func (sc *XCR1Scratch) decodeDictCodesStream(dst []uint32, rows int, card uint32
 	if uint64(cLen) != uint64(len(rest)-6) {
 		return dst, ErrXCR1Corrupt
 	}
-	cRaw, err := sc.decodeOptRANS(sc.decTmp2, rest[6:], rest[0] == xcrStreamRANS, rest[0] == 0 || rest[0] == xcrStreamRANS, rows*wb)
-	if rest[0] == xcrStreamRANS {
-		sc.decTmp2 = cRaw
-	}
+	cRaw, err := sc.decodeOptRANS(&sc.decTmp2, rest[6:], rest[0] == xcrStreamRANS, rest[0] == 0 || rest[0] == xcrStreamRANS, rows*wb)
 	if err != nil {
 		return dst, err
 	}
@@ -430,10 +421,7 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 		if uint64(cLen) != uint64(len(pay)-14) {
 			return ErrXCR1Corrupt
 		}
-		cRaw, err := sc.decodeOptRANS(sc.decTmp, pay[14:], cFlag == xcrStreamRANS, cFlag == 0 || cFlag == xcrStreamRANS, rows*wb)
-		if cFlag == xcrStreamRANS {
-			sc.decTmp = cRaw
-		}
+		cRaw, err := sc.decodeOptRANS(&sc.decTmp, pay[14:], cFlag == xcrStreamRANS, cFlag == 0 || cFlag == xcrStreamRANS, rows*wb)
 		if err != nil || len(cRaw) != rows*wb {
 			return ErrXCR1Corrupt
 		}
@@ -471,10 +459,7 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 		if uint64(mLen) > uint64(len(pay)-pos) {
 			return ErrXCR1Corrupt
 		}
-		mRaw, err := sc.decodeOptRANS(sc.decTmp, pay[pos:pos+int(mLen)], mFlag == xcrStreamRANS, mFlag == 0 || mFlag == xcrStreamRANS, xcrMaxDictCard*8)
-		if mFlag == xcrStreamRANS {
-			sc.decTmp = mRaw
-		}
+		mRaw, err := sc.decodeOptRANS(&sc.decTmp, pay[pos:pos+int(mLen)], mFlag == xcrStreamRANS, mFlag == 0 || mFlag == xcrStreamRANS, xcrMaxDictCard*8)
 		if err != nil || len(mRaw)%8 != 0 {
 			return ErrXCR1Corrupt
 		}
@@ -528,11 +513,7 @@ func unpackIntDeltas(dst []int64, raw []byte, minV int64, wb int) {
 // without materializing unrelated columns. Slices returned alias sc's scratch
 // buffers until the next call using sc.
 func DecodeXCR1RowAt(frame []byte, colIdx, rowIdx int, sc *XCR1Scratch) (b []byte, v int64, isNull bool, err error) {
-	if sc == nil {
-		sc = &XCR1Scratch{}
-	}
-	rows, ncols, metas, err := ParseXCR1Header(frame, sc.metas)
-	sc.metas = metas
+	rows, ncols, metas, sc, err := sc.parseFrame(frame)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -587,13 +568,7 @@ func DecodeXCR1RowAt(frame []byte, colIdx, rowIdx int, sc *XCR1Scratch) (b []byt
 			continue
 		}
 		cm := metas[ci]
-		pay := frame[cm.PayloadOff : cm.PayloadOff+cm.PayloadLen]
-		if cm.Kind == XCR1Bytes {
-			err = sc.ptDec.decodeBytesCol(ci, rows, cm, pay, sc)
-		} else {
-			err = sc.ptDec.decodeInt64Col(ci, rows, cm, pay, sc)
-		}
-		if err != nil {
+		if err = sc.ptDec.decodeColumnPayload(ci, rows, cm, frame[cm.PayloadOff:cm.PayloadOff+cm.PayloadLen], sc); err != nil {
 			return nil, 0, false, err
 		}
 	}

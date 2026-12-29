@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"math/rand/v2"
 	"sync/atomic"
 	"unsafe"
 )
@@ -94,14 +95,11 @@ func NewReadEpochs() *ReadEpochs {
 	return &ReadEpochs{}
 }
 
-// epochSlotHint derives a goroutine-affine starting slot from the stack
-// address of its own frame. Distribution, not stability, is what matters: two
-// goroutines with distinct stacks probe different first slots, and a stale
-// hint after stack growth merely shifts the probe start.
+// epochSlotHint derives a contention-spread starting slot without taking a
+// stack pointer or bouncing a shared atomic counter. math/rand/v2 uses the
+// runtime's per-M generator with zero allocations.
 func epochSlotHint() uint32 {
-	var marker byte
-	address := uintptr(unsafe.Pointer(&marker))
-	return uint32(((uint64(address) >> 4) * 0x9e3779b97f4a7c15) >> 32)
+	return rand.Uint32()
 }
 
 // Enter claims one slot protecting generation. ok=false means the caller must

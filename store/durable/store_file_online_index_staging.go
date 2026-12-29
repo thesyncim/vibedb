@@ -287,6 +287,59 @@ func (c *Table) reserveOnlineIndexStagingLocked(
 
 // commitStagingRegionLocked publishes one generation that retires the
 // region the root names, if any, and, when bytes is non-zero, reserves and
+func (c *Table) commitInlineRootLocked(
+	tx *storeio.WriteTransaction,
+	generation uint64,
+	nextState *fileStoreState,
+	nextInline storeio.InlineFreeDelta,
+	freeLog freeLogCommit,
+	onPublish func(),
+) (published bool, err error) {
+	if err := c.reserveFileRetirements(); err != nil {
+		return false, err
+	}
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	retiring := !c.anyActiveReaders()
+	absorbedStart := len(c.retirementAbsorbed)
+	if retiring {
+		absorbed := c.retirementAbsorbed
+		var extracted []storeio.FreeExtent
+		extracted, err = tx.PublishInlineRetiring(
+			nextState.root, nextInline,
+			c.retireRefScratch, c.retireScratch,
+			c.neverDurableRetirementOutput(),
+		)
+		c.retirementAbsorbed = absorbed[:len(extracted)]
+	} else {
+		err = tx.PublishInline(nextState.root, nextInline)
+	}
+	if err != nil {
+		clear(c.retirementAbsorbed[absorbedStart:])
+		c.retirementAbsorbed = c.retirementAbsorbed[:absorbedStart]
+		c.endReaderFence()
+		c.snapshotGate.Unlock()
+		return true, err
+	}
+	if onPublish != nil {
+		onPublish()
+	}
+	c.primaryRouter.Load().AdvanceGeneration(generation)
+	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
+	c.publishFileState(nextState)
+	if retiring {
+		c.cache.MarkUnreachable(c.retireRefScratch)
+		c.extractNeverDurableRetirements(absorbedStart)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+	return true, nil
+}
+
 // names a new one. It changes nothing else.
 func (c *Table) commitStagingRegionLocked(
 	owner indexDDLOwner, bytes, ids uint64,
@@ -368,10 +421,6 @@ func (c *Table) commitStagingRegionLocked(
 		return nil, err
 	}
 	nextState.root.StagingRegion = region
-	if err := c.reserveFileRetirements(); err != nil {
-		return nil, err
-	}
-	retirementReserved = true
 	if bytes != 0 {
 		// Recovery rejects a root whose file end exceeds the apparent file
 		// size, and this root may become durable before the region is
@@ -380,43 +429,11 @@ func (c *Table) commitStagingRegionLocked(
 			return nil, err
 		}
 	}
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	retiring := !c.anyActiveReaders()
-	absorbedStart := len(c.retirementAbsorbed)
-	if retiring {
-		absorbed := c.retirementAbsorbed
-		var extracted []storeio.FreeExtent
-		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
-			c.retireRefScratch, c.retireScratch,
-			c.neverDurableRetirementOutput(),
-		)
-		c.retirementAbsorbed = absorbed[:len(extracted)]
-	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
-	}
+	retirementReserved, err = c.commitInlineRootLocked(tx, generation, nextState, nextInline, freeLog, nil)
 	if err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed = c.retirementAbsorbed[:absorbedStart]
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
 		return nil, err
 	}
 	abort = false
-	c.primaryRouter.Load().AdvanceGeneration(generation)
-	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
-	c.publishFileState(nextState)
-	if retiring {
-		c.cache.MarkUnreachable(c.retireRefScratch)
-		c.extractNeverDurableRetirements(absorbedStart)
-	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
 	if bytes != 0 {
 		staging = &onlineIndexStaging{
 			region: region, generation: generation,

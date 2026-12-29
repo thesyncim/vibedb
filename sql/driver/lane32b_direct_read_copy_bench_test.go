@@ -329,21 +329,3 @@ func TestLane32BJSONPatchWideCorrectnessAndZeroAllocs(t *testing.T) {
 		}
 	}
 }
-
-func BenchmarkLane32BMemoryPAXRebuild(b *testing.B) {
-	s := NewMemorySession()
-	defer s.Close()
-	rng := rand.New(rand.NewPCG(11, 22))
-	tbl := populateMemoryBenchTable(b, s, "pax_bench", 4096, rng)
-	exec := NewMemoryFastExecutor(0)
-	defer exec.Close()
-
-	var gen uint64
-	b.ReportAllocs()
-	for b.Loop() {
-		gen++
-		if _, err := exec.EnsurePAXSnapshot(tbl, gen); err != nil {
-			b.Fatal(err)
-		}
-	}
-}

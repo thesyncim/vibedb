@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -45,16 +46,21 @@ func (pb *widePartitionBuf) resetPendingConflictKeys() {
 	pb.pendingConflictSpans = pb.pendingConflictSpans[:0]
 }
 
-func (pb *widePartitionBuf) buildKeys() [][]byte {
-	n := len(pb.keySpans)
-	if cap(pb.keys) < n {
-		pb.keys = make([][]byte, n)
+func buildKeySlices(dst [][]byte, arena []byte, spans []wideKeySpan) [][]byte {
+	n := len(spans)
+	if cap(dst) < n {
+		dst = make([][]byte, n)
 	} else {
-		pb.keys = pb.keys[:n]
+		dst = dst[:n]
 	}
-	for i, sp := range pb.keySpans {
-		pb.keys[i] = pb.keyArena[sp.start:sp.end:sp.end]
+	for i, sp := range spans {
+		dst[i] = arena[sp.start:sp.end:sp.end]
 	}
+	return dst
+}
+
+func (pb *widePartitionBuf) buildKeys() [][]byte {
+	pb.keys = buildKeySlices(pb.keys, pb.keyArena, pb.keySpans)
 	return pb.keys
 }
 
@@ -73,6 +79,162 @@ func (pb *widePartitionBuf) resetBatchKeepPrev() {
 	pb.keyArena = pb.keyArena[:0]
 }
 
+// widePKDupSet summarizes a partition batch's primary keys for skip-meta
+// pruning and duplicate probing across both on-disk and pending wide blocks.
+type widePKDupSet struct {
+	pkType    columnbatch.ColType
+	hasMinMax bool
+	minI64    int64
+	maxI64    int64
+	minF64    float64
+	maxF64    float64
+	minB      []byte
+	maxB      []byte
+	i64Set    uint64Set
+	f64Set    uint64Set
+	strSet    *bytemap.Set
+	wantFalse bool
+	wantTrue  bool
+}
+
+func buildWidePKDupSet(pkCol *columnbatch.Column, rows int, pkType columnbatch.ColType, trackBounds bool) (widePKDupSet, bool) {
+	ds := widePKDupSet{pkType: pkType}
+	switch pkType {
+	case columnbatch.TypeInt64:
+		ds.i64Set = newUint64Set(rows)
+		for r := range rows {
+			if pkCol.IsNull(r) {
+				continue
+			}
+			v := pkCol.I64[r]
+			if trackBounds {
+				if !ds.hasMinMax {
+					ds.minI64, ds.maxI64 = v, v
+				} else {
+					ds.minI64 = min(ds.minI64, v)
+					ds.maxI64 = max(ds.maxI64, v)
+				}
+			}
+			ds.hasMinMax = true
+			ds.i64Set.add(uint64(v))
+		}
+	case columnbatch.TypeFloat64:
+		ds.f64Set = newUint64Set(rows)
+		for r := range rows {
+			if pkCol.IsNull(r) {
+				continue
+			}
+			v := pkCol.F64[r]
+			if v == 0 {
+				v = 0
+			}
+			if trackBounds {
+				if !ds.hasMinMax {
+					ds.minF64, ds.maxF64 = v, v
+				} else {
+					ds.minF64 = min(ds.minF64, v)
+					ds.maxF64 = max(ds.maxF64, v)
+				}
+			}
+			ds.hasMinMax = true
+			ds.f64Set.add(math.Float64bits(v))
+		}
+	case columnbatch.TypeBool:
+		for r := range rows {
+			if pkCol.IsNull(r) {
+				continue
+			}
+			if pkCol.Bool(r) {
+				ds.wantTrue = true
+			} else {
+				ds.wantFalse = true
+			}
+			ds.hasMinMax = true
+		}
+	case columnbatch.TypeBytes:
+		ds.strSet = bytemap.NewSet(rows)
+		for r := range rows {
+			if pkCol.IsNull(r) {
+				continue
+			}
+			b := pkCol.Bytes(r)
+			if trackBounds {
+				if !ds.hasMinMax {
+					ds.minB, ds.maxB = b, b
+				} else if bytes.Compare(b, ds.minB) < 0 {
+					ds.minB = b
+				} else if bytes.Compare(b, ds.maxB) > 0 {
+					ds.maxB = b
+				}
+			}
+			ds.hasMinMax = true
+			ds.strSet.Add(b)
+		}
+	default:
+		return ds, false
+	}
+	return ds, true
+}
+
+func (ds *widePKDupSet) canSkip(sm storeio.WideBlockSkipView, pkPhysIdx int) bool {
+	if !sm.Valid() {
+		return false
+	}
+	switch ds.pkType {
+	case columnbatch.TypeInt64:
+		return sm.CanSkipInt64Range(pkPhysIdx, ds.minI64, ds.maxI64, true, true)
+	case columnbatch.TypeFloat64:
+		return sm.CanSkipFloat64Range(pkPhysIdx, ds.minF64, ds.maxF64, true, true)
+	case columnbatch.TypeBool:
+		return (!ds.wantFalse || sm.CanSkipBoolEq(pkPhysIdx, false)) && (!ds.wantTrue || sm.CanSkipBoolEq(pkPhysIdx, true))
+	case columnbatch.TypeBytes:
+		return sm.CanSkipBytesRange(pkPhysIdx, ds.minB, ds.maxB, true, true)
+	default:
+		return false
+	}
+}
+
+func (ds *widePKDupSet) findDupInStripe(stripe []byte, rows int, pkCols []int, decodeB *columnbatch.Batch) (string, bool, error) {
+	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
+		cr := min(columnbatch.MaxBatchRows, rows-start)
+		if err := columnbatch.DecodeWideStripeChunkInto(decodeB, stripe, start, cr, pkCols); err != nil {
+			return "", false, err
+		}
+		col := &decodeB.Cols[0]
+		for r := range cr {
+			if col.IsNull(r) {
+				continue
+			}
+			switch ds.pkType {
+			case columnbatch.TypeInt64:
+				val := col.I64[r]
+				if ds.i64Set.has(uint64(val)) {
+					return strconv.FormatInt(val, 10), true, nil
+				}
+			case columnbatch.TypeFloat64:
+				val := col.F64[r]
+				if val == 0 {
+					val = 0
+				}
+				if ds.f64Set.has(math.Float64bits(val)) {
+					return strconv.FormatFloat(val, 'g', -1, 64), true, nil
+				}
+			case columnbatch.TypeBool:
+				b := col.Bool(r)
+				if (b && ds.wantTrue) || (!b && ds.wantFalse) {
+					return strconv.FormatBool(b), true, nil
+				}
+			default:
+				val := col.Bytes(r)
+				if ds.strSet.Has(val) {
+					return string(val), true, nil
+				}
+			}
+		}
+	}
+	return "", false, nil
+}
+
 // checkExistingPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
 // already exists in tbl.collection (works for both legacy VCSB leaves AND wide
 // VCSB blocks whose physical keyBlock was cluster-rekeyed).
@@ -88,102 +250,9 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 	if snap.Len() == 0 {
 		return nil
 	}
-	pkCol := &pb.wb.Cols[w.pkPhysIdx]
-	var (
-		hasMinMax bool
-		minI64    int64
-		maxI64    int64
-		minF64    float64
-		maxF64    float64
-		minB      []byte
-		maxB      []byte
-		i64Set    uint64Set
-		f64Set    uint64Set
-		strSet    *bytemap.Set
-		wantFalse bool
-		wantTrue  bool
-		rawSc     durable.ColumnarRawScanScratch
-		stripeBuf []byte
-		decodeB   = columnbatch.GetBatch()
-	)
-	defer columnbatch.PutBatch(decodeB)
-
-	switch w.pkType {
-	case columnbatch.TypeInt64:
-		i64Set = newUint64Set(pb.wb.Rows)
-		for r := 0; r < pb.wb.Rows; r++ {
-			if pkCol.IsNull(r) {
-				continue
-			}
-			v := pkCol.I64[r]
-			if !hasMinMax {
-				minI64, maxI64, hasMinMax = v, v, true
-			} else {
-				if v < minI64 {
-					minI64 = v
-				}
-				if v > maxI64 {
-					maxI64 = v
-				}
-			}
-			i64Set.add(uint64(v))
-		}
-	case columnbatch.TypeFloat64:
-		f64Set = newUint64Set(pb.wb.Rows)
-		for r := 0; r < pb.wb.Rows; r++ {
-			if pkCol.IsNull(r) {
-				continue
-			}
-			v := pkCol.F64[r]
-			if v == 0 {
-				v = 0
-			}
-			if !hasMinMax {
-				minF64, maxF64, hasMinMax = v, v, true
-			} else {
-				if v < minF64 {
-					minF64 = v
-				}
-				if v > maxF64 {
-					maxF64 = v
-				}
-			}
-			f64Set.add(math.Float64bits(v))
-		}
-	case columnbatch.TypeBool:
-		for r := 0; r < pb.wb.Rows; r++ {
-			if pkCol.IsNull(r) {
-				continue
-			}
-			if pkCol.Bool(r) {
-				wantTrue = true
-			} else {
-				wantFalse = true
-			}
-			hasMinMax = true
-		}
-	case columnbatch.TypeBytes:
-		strSet = bytemap.NewSet(pb.wb.Rows)
-		for r := 0; r < pb.wb.Rows; r++ {
-			if pkCol.IsNull(r) {
-				continue
-			}
-			b := pkCol.Bytes(r)
-			if !hasMinMax {
-				minB, maxB, hasMinMax = b, b, true
-			} else {
-				if bytes.Compare(b, minB) < 0 {
-					minB = b
-				}
-				if bytes.Compare(b, maxB) > 0 {
-					maxB = b
-				}
-			}
-			strSet.Add(b)
-		}
-	default:
-		keys := pb.buildKeys()
-		dupKey, found, derr := tbl.collection.ContainsAnyColumnarKey(keys)
+	ds, supported := buildWidePKDupSet(&pb.wb.Cols[w.pkPhysIdx], pb.wb.Rows, w.pkType, true)
+	if !supported {
+		dupKey, found, derr := tbl.collection.ContainsAnyColumnarKey(pb.buildKeys())
 		if derr != nil {
 			return derr
 		}
@@ -192,29 +261,21 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 		}
 		return nil
 	}
-	if !hasMinMax {
+	if !ds.hasMinMax {
 		return nil
 	}
-	pkCols := []int{w.pkPhysIdx}
-	var dupFound bool
-	var dupDesc string
+	decodeB := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(decodeB)
+	var (
+		rawSc     durable.ColumnarRawScanScratch
+		stripeBuf []byte
+		pkCols    = []int{w.pkPhysIdx}
+		dupFound  bool
+		dupDesc   string
+	)
 	scanErr := snap.ScanColumnarRawStripesInto(&rawSc, func(v *durable.ColumnarRawBlockView) error {
-		sm := v.SkipMeta()
-		if sm.Valid() {
-			if w.pkType == columnbatch.TypeInt64 && sm.CanSkipInt64Range(w.pkPhysIdx, minI64, maxI64, true, true) {
-				return nil
-			}
-			if w.pkType == columnbatch.TypeFloat64 && sm.CanSkipFloat64Range(w.pkPhysIdx, minF64, maxF64, true, true) {
-				return nil
-			}
-			if w.pkType == columnbatch.TypeBool {
-				if (!wantFalse || sm.CanSkipBoolEq(w.pkPhysIdx, false)) && (!wantTrue || sm.CanSkipBoolEq(w.pkPhysIdx, true)) {
-					return nil
-				}
-			}
-			if w.pkType == columnbatch.TypeBytes && sm.CanSkipBytesRange(w.pkPhysIdx, minB, maxB, true, true) {
-				return nil
-			}
+		if ds.canSkip(v.SkipMeta(), w.pkPhysIdx) {
+			return nil
 		}
 		stripe, merr := v.MaterializeStripeInto(stripeBuf)
 		if merr != nil {
@@ -223,52 +284,12 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 		if v.HasStripeOverflow() {
 			stripeBuf = stripe
 		}
-		for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-			cr := min(columnbatch.MaxBatchRows, v.Rows()-start)
-			if derr := columnbatch.DecodeWideStripeChunkInto(decodeB, stripe, start, cr, pkCols); derr != nil {
-				return derr
-			}
-			col := &decodeB.Cols[0]
-			for r := 0; r < cr; r++ {
-				if col.IsNull(r) {
-					continue
-				}
-				switch w.pkType {
-				case columnbatch.TypeInt64:
-					val := col.I64[r]
-					if i64Set.has(uint64(val)) {
-						dupFound = true
-						dupDesc = strconv.FormatInt(val, 10)
-						return ErrDuplicatePrimaryKey
-					}
-				case columnbatch.TypeFloat64:
-					val := col.F64[r]
-					if val == 0 {
-						val = 0
-					}
-					if f64Set.has(math.Float64bits(val)) {
-						dupFound = true
-						dupDesc = strconv.FormatFloat(val, 'g', -1, 64)
-						return ErrDuplicatePrimaryKey
-					}
-				case columnbatch.TypeBool:
-					b := col.Bool(r)
-					if (b && wantTrue) || (!b && wantFalse) {
-						dupFound = true
-						dupDesc = strconv.FormatBool(b)
-						return ErrDuplicatePrimaryKey
-					}
-				default:
-					val := col.Bytes(r)
-					if strSet.Has(val) {
-						dupFound = true
-						dupDesc = string(val)
-						return ErrDuplicatePrimaryKey
-					}
-				}
-			}
+		desc, dup, derr := ds.findDupInStripe(stripe, v.Rows(), pkCols, decodeB)
+		if dup {
+			dupFound, dupDesc = true, desc
+			return ErrDuplicatePrimaryKey
 		}
-		return nil
+		return derr
 	})
 	if dupFound {
 		return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, dupDesc)
@@ -282,100 +303,21 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 	if len(pb.pendingBlocks) == 0 || pb.wb.Rows == 0 {
 		return nil
 	}
-	pkCol := &pb.wb.Cols[w.pkPhysIdx]
-	var (
-		i64Set    uint64Set
-		f64Set    uint64Set
-		strSet    *bytemap.Set
-		wantFalse bool
-		wantTrue  bool
-		decodeB   = columnbatch.GetBatch()
-		pkCols    = []int{w.pkPhysIdx}
-	)
-	defer columnbatch.PutBatch(decodeB)
-
-	switch w.pkType {
-	case columnbatch.TypeInt64:
-		i64Set = newUint64Set(pb.wb.Rows)
-		for r := 0; r < pb.wb.Rows; r++ {
-			if !pkCol.IsNull(r) {
-				i64Set.add(uint64(pkCol.I64[r]))
-			}
-		}
-	case columnbatch.TypeFloat64:
-		f64Set = newUint64Set(pb.wb.Rows)
-		for r := 0; r < pb.wb.Rows; r++ {
-			if !pkCol.IsNull(r) {
-				v := pkCol.F64[r]
-				if v == 0 {
-					v = 0
-				}
-				f64Set.add(math.Float64bits(v))
-			}
-		}
-	case columnbatch.TypeBool:
-		for r := 0; r < pb.wb.Rows; r++ {
-			if !pkCol.IsNull(r) {
-				if pkCol.Bool(r) {
-					wantTrue = true
-				} else {
-					wantFalse = true
-				}
-			}
-		}
-		if !wantFalse && !wantTrue {
-			return nil
-		}
-	case columnbatch.TypeBytes:
-		strSet = bytemap.NewSet(pb.wb.Rows)
-		for r := 0; r < pb.wb.Rows; r++ {
-			if !pkCol.IsNull(r) {
-				strSet.Add(pkCol.Bytes(r))
-			}
-		}
-	default:
+	ds, supported := buildWidePKDupSet(&pb.wb.Cols[w.pkPhysIdx], pb.wb.Rows, w.pkType, false)
+	if !supported || !ds.hasMinMax {
 		return nil
 	}
+	decodeB := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(decodeB)
+	pkCols := []int{w.pkPhysIdx}
 	for bi := range pb.pendingBlocks {
 		blk := &pb.pendingBlocks[bi]
-		stripe := blk.Stripe()
-		rows := blk.Rows()
-		for start := 0; start < rows; start += columnbatch.MaxBatchRows {
-			cr := min(columnbatch.MaxBatchRows, rows-start)
-			if err := columnbatch.DecodeWideStripeChunkInto(decodeB, stripe, start, cr, pkCols); err != nil {
-				return err
-			}
-			col := &decodeB.Cols[0]
-			for r := 0; r < cr; r++ {
-				if col.IsNull(r) {
-					continue
-				}
-				switch w.pkType {
-				case columnbatch.TypeInt64:
-					val := col.I64[r]
-					if i64Set.has(uint64(val)) {
-						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatInt(val, 10))
-					}
-				case columnbatch.TypeFloat64:
-					val := col.F64[r]
-					if val == 0 {
-						val = 0
-					}
-					if f64Set.has(math.Float64bits(val)) {
-						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatFloat(val, 'g', -1, 64))
-					}
-				case columnbatch.TypeBool:
-					b := col.Bool(r)
-					if (b && wantTrue) || (!b && wantFalse) {
-						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatBool(b))
-					}
-				default:
-					val := col.Bytes(r)
-					if strSet.Has(val) {
-						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(val))
-					}
-				}
-			}
+		desc, dup, err := ds.findDupInStripe(blk.Stripe(), blk.Rows(), pkCols, decodeB)
+		if err != nil {
+			return err
+		}
+		if dup {
+			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, desc)
 		}
 	}
 	return nil

@@ -2,7 +2,6 @@ package colwire
 
 import (
 	"encoding/binary"
-	"hash/crc32"
 	"math"
 	"math/bits"
 	"slices"
@@ -153,52 +152,13 @@ func (d *PassthroughDecoder) decodeMultiShape(body []byte, ncols, rows int) erro
 	}
 	// Verify every shapeCode is < shapeCount and exact histogram matches shapeRows.
 	w := int(shapeWidth)
-	switch w {
-	case 1:
-		if shapeCount == 2 {
-			ones := countSetBits(shapeCodes)
-			d.shapeSeen[1] = ones
-			d.shapeSeen[0] = rows - ones
-		} else {
-			for r := range rows {
-				sc := int((shapeCodes[r>>3] >> uint(r&7)) & 1)
-				if sc >= shapeCount {
-					d.Release()
-					return ErrCorrupt
-				}
-				d.shapeSeen[sc]++
-			}
-		}
-	case 2:
+	if w == 1 && shapeCount == 2 {
+		ones := countSetBits(shapeCodes)
+		d.shapeSeen[1] = ones
+		d.shapeSeen[0] = rows - ones
+	} else {
 		for r := range rows {
-			sc := int((shapeCodes[r>>2] >> uint((r&3)*2)) & 3)
-			if sc >= shapeCount {
-				d.Release()
-				return ErrCorrupt
-			}
-			d.shapeSeen[sc]++
-		}
-	case 4:
-		for r := range rows {
-			sc := int((shapeCodes[r>>1] >> uint((r&1)*4)) & 0x0f)
-			if sc >= shapeCount {
-				d.Release()
-				return ErrCorrupt
-			}
-			d.shapeSeen[sc]++
-		}
-	case 8:
-		for _, b := range shapeCodes[:rows] {
-			sc := int(b)
-			if sc >= shapeCount {
-				d.Release()
-				return ErrCorrupt
-			}
-			d.shapeSeen[sc]++
-		}
-	default:
-		for r := range rows {
-			sc := int(readPackedBitsU16(shapeCodes, r*w, w))
+			sc := int(shapeCodeAt(shapeCodes, r, w))
 			if sc >= shapeCount {
 				d.Release()
 				return ErrCorrupt
@@ -334,6 +294,22 @@ func (d *PassthroughDecoder) decodeOneMaskedCol(body []byte, pos, idx, shapeRows
 	}
 }
 
+// prependPassthroughBytes inserts prefixLen bytes at the front of the CWPT
+// frame body starting at start, sets flag, and updates bodyLen + CRC32C.
+func prependPassthroughBytes(dst []byte, start int, flag byte, prefixLen int) ([]byte, int, int, error) {
+	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
+	if bodyLen+uint64(prefixLen) > math.MaxUint32 {
+		return dst[:start], 0, 0, ErrCorrupt
+	}
+	dst = slices.Grow(dst, prefixLen)[:len(dst)+prefixLen]
+	bodyStart := start + passthroughHdrLen
+	copy(dst[bodyStart+prefixLen:], dst[bodyStart:len(dst)-prefixLen])
+	dst[start+5] |= flag
+	newBodyLen := int(bodyLen) + prefixLen
+	binary.LittleEndian.PutUint32(dst[start+12:start+16], uint32(newBodyLen))
+	return dst, bodyStart, newBodyLen, nil
+}
+
 // applyPassthroughTake wraps the frame starting at start with passthroughFlagLimit
 // and a 4-byte little-endian takeRows prefix inside the CRC32C-protected body.
 func applyPassthroughTake(dst []byte, start, rows, takeRows int) ([]byte, error) {
@@ -343,20 +319,12 @@ func applyPassthroughTake(dst []byte, start, rows, takeRows int) ([]byte, error)
 	if takeRows == rows {
 		return dst, nil
 	}
-	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
-	if bodyLen+4 > math.MaxUint32 {
-		return dst[:start], ErrCorrupt
+	dst, bodyStart, newBodyLen, err := prependPassthroughBytes(dst, start, passthroughFlagLimit, 4)
+	if err != nil {
+		return dst, err
 	}
-	dst = slices.Grow(dst, 4)[:len(dst)+4]
-	bodyStart := start + passthroughHdrLen
-	copy(dst[bodyStart+4:], dst[bodyStart:len(dst)-4])
 	binary.LittleEndian.PutUint32(dst[bodyStart:bodyStart+4], uint32(takeRows))
-	dst[start+5] |= passthroughFlagLimit
-	newBodyLen := uint32(bodyLen + 4)
-	binary.LittleEndian.PutUint32(dst[start+12:start+16], newBodyLen)
-	body := dst[bodyStart : bodyStart+int(newBodyLen)]
-	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
-	return dst, nil
+	return finishPassthroughFrame(dst, start, newBodyLen), nil
 }
 
 // AppendPassthroughBatchTake appends a single-shape CWPT frame capped to takeRows
@@ -394,21 +362,13 @@ func applyPassthroughSlice(dst []byte, start, rows, skipRows, takeRows int) ([]b
 	if skipRows == 0 {
 		return applyPassthroughTake(dst, start, rows, takeRows)
 	}
-	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
-	if bodyLen+8 > math.MaxUint32 {
-		return dst[:start], ErrCorrupt
+	dst, bodyStart, newBodyLen, err := prependPassthroughBytes(dst, start, passthroughFlagSlice, 8)
+	if err != nil {
+		return dst, err
 	}
-	dst = slices.Grow(dst, 8)[:len(dst)+8]
-	bodyStart := start + passthroughHdrLen
-	copy(dst[bodyStart+8:], dst[bodyStart:len(dst)-8])
 	binary.LittleEndian.PutUint32(dst[bodyStart:bodyStart+4], uint32(skipRows))
 	binary.LittleEndian.PutUint32(dst[bodyStart+4:bodyStart+8], uint32(takeRows))
-	dst[start+5] |= passthroughFlagSlice
-	newBodyLen := uint32(bodyLen + 8)
-	binary.LittleEndian.PutUint32(dst[start+12:start+16], newBodyLen)
-	body := dst[bodyStart : bodyStart+int(newBodyLen)]
-	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
-	return dst, nil
+	return finishPassthroughFrame(dst, start, newBodyLen), nil
 }
 
 // AppendPassthroughBatchSlice appends a single-shape CWPT frame clipped to
@@ -470,21 +430,13 @@ func applyPassthroughRowMask(dst []byte, start, rows, keepRows int, mask []byte)
 		return dst, nil
 	}
 	prefixLen := 4 + len(mask)
-	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
-	if bodyLen+uint64(prefixLen) > math.MaxUint32 {
-		return dst[:start], ErrCorrupt
+	dst, bodyStart, newBodyLen, err := prependPassthroughBytes(dst, start, passthroughFlagRowMask, prefixLen)
+	if err != nil {
+		return dst, err
 	}
-	dst = slices.Grow(dst, prefixLen)[:len(dst)+prefixLen]
-	bodyStart := start + passthroughHdrLen
-	copy(dst[bodyStart+prefixLen:], dst[bodyStart:len(dst)-prefixLen])
 	binary.LittleEndian.PutUint32(dst[bodyStart:bodyStart+4], uint32(keepRows))
 	copy(dst[bodyStart+4:bodyStart+prefixLen], mask)
-	dst[start+5] |= passthroughFlagRowMask
-	newBodyLen := uint32(bodyLen + uint64(prefixLen))
-	binary.LittleEndian.PutUint32(dst[start+12:start+16], newBodyLen)
-	body := dst[bodyStart : bodyStart+int(newBodyLen)]
-	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
-	return dst, nil
+	return finishPassthroughFrame(dst, start, newBodyLen), nil
 }
 
 // AppendPassthroughBatchRowMask appends a single-shape CWPT frame filtered by

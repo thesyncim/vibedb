@@ -197,19 +197,9 @@ func (s *Statement) FillDirectPointValues(
 	res := &e.Result
 	res.borrowed = resultBorrow{}
 	res.beginResultBudget(resultRows, resultBytes)
-	if cap(res.Columns) < nCols {
-		res.Columns = make([]ResultColumn, nCols)
-	} else {
-		res.Columns = res.Columns[:nCols]
-	}
+	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
 	for i := 0; i < nCols; i++ {
 		col := &res.Columns[i]
-		col.Header = prog.projHeaders[i]
-		if cap(col.Cells) < 1 {
-			col.Cells = make([]Cell, 1)
-		} else {
-			col.Cells = col.Cells[:1]
-		}
 		val := vals[i]
 		switch val.Kind {
 		case durable.PointFieldInt64:
@@ -440,19 +430,9 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 
 	res := &e.Result
 	res.beginResultBudget(resultRows, resultBytes)
-	if cap(res.Columns) < nCols {
-		res.Columns = make([]ResultColumn, nCols)
-	} else {
-		res.Columns = res.Columns[:nCols]
-	}
+	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
 	for i := 0; i < nCols; i++ {
 		col := &res.Columns[i]
-		col.Header = prog.projHeaders[i]
-		if cap(col.Cells) < 1 {
-			col.Cells = make([]Cell, 1)
-		} else {
-			col.Cells = col.Cells[:1]
-		}
 		if projSeen[i] {
 			col.Cells[0] = projCells[i]
 		} else {
@@ -470,6 +450,24 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 	}
 	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
 	return s.cursor(res), true, nil
+}
+
+func prepareSingleRowColumns(res *Result, headers []string) {
+	nCols := len(headers)
+	if cap(res.Columns) < nCols {
+		res.Columns = make([]ResultColumn, nCols)
+	} else {
+		res.Columns = res.Columns[:nCols]
+	}
+	for i := range nCols {
+		col := &res.Columns[i]
+		col.Header = headers[i]
+		if cap(col.Cells) < 1 {
+			col.Cells = make([]Cell, 1)
+		} else {
+			col.Cells = col.Cells[:1]
+		}
+	}
 }
 
 func skipJSONWS(b []byte, i int) int {

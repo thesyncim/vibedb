@@ -726,38 +726,26 @@ func (p *Parser) parseStatement() error {
 func (p *Parser) validateSourceIndependentColumns() error {
 	for i := range p.out.Columns {
 		column := &p.out.Columns[i]
+		var msg string
 		switch {
 		case column.Window != nil:
-			return newFeatureNotSupportedError(
-				p.lx.src, column.Pos,
-				"a window expression requires a FROM relation",
-			)
+			msg = "a window expression requires a FROM relation"
 		case column.Agg != AggNone:
-			return newFeatureNotSupportedError(
-				p.lx.src, column.Pos,
-				"an aggregate requires a FROM relation",
-			)
+			msg = "an aggregate requires a FROM relation"
 		case column.Scalar != nil:
 			hasPath, hasAggregate := column.Scalar.dependencyKinds()
 			if hasPath {
-				return newFeatureNotSupportedError(
-					p.lx.src, column.Pos,
-					"a FROM-less SELECT cannot read a document path; add FROM to name its relation",
-				)
-			}
-			if hasAggregate {
-				return newFeatureNotSupportedError(
-					p.lx.src, column.Pos,
-					"an aggregate requires a FROM relation",
-				)
+				msg = "a FROM-less SELECT cannot read a document path; add FROM to name its relation"
+			} else if hasAggregate {
+				msg = "an aggregate requires a FROM relation"
 			}
 		case column.Path != nil:
-			return newFeatureNotSupportedError(
-				p.lx.src, column.Pos,
-				"a FROM-less SELECT cannot read a document path or wildcard; add FROM to name its relation",
-			)
+			msg = "a FROM-less SELECT cannot read a document path or wildcard; add FROM to name its relation"
 		default:
 			return p.errAt(column.Pos, "a FROM-less SELECT output must be a scalar expression")
+		}
+		if msg != "" {
+			return newFeatureNotSupportedError(p.lx.src, column.Pos, msg)
 		}
 	}
 	return nil

@@ -154,6 +154,37 @@ func stageExactPage(
 	return page.Ref(), page.Stage()
 }
 
+func stagePrimaryExactRootPage(
+	sink storeio.PrimaryGraphBuildSink,
+	storeID [16]byte,
+	generation uint64,
+	pageSize uint32,
+	rootEntries []storeio.PrimaryExactRootEntry,
+) (storeio.PageRef, error) {
+	return stageExactPage(sink, storeio.PagePrimaryExactRoot, pageSize,
+		func(dst []byte, logicalID uint64) ([]byte, error) {
+			return storeio.EncodePrimaryExactRootPage(
+				dst, storeID, generation, logicalID, rootEntries,
+			)
+		})
+}
+
+func stagePrimaryExactCatalogPage(
+	sink storeio.PrimaryGraphBuildSink,
+	pageSize, maxPageSize uint32,
+	payloadBytes int,
+	fill func(dst []byte, logicalID uint64) ([]byte, error),
+) (storeio.PageRef, error) {
+	extent, ok := primaryExactExtent(
+		payloadBytes+storeio.PageHeaderSize+storeio.PageTrailerSize,
+		pageSize, maxPageSize,
+	)
+	if !ok {
+		return storeio.PageRef{}, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	return stageExactPage(sink, storeio.PagePrimaryExactCatalog, extent, fill)
+}
+
 func (b *primaryExactPackBuilder) writePack() (storeio.PageRef, error) {
 	wire, err := b.encoder.Encode(b.wire[:0], int(b.pageSize))
 	if err != nil {

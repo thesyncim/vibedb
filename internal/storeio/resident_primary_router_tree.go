@@ -61,47 +61,8 @@ func (n *residentRouteNode) initOwnedLeaf(owned []residentRouteEntry) *residentR
 }
 
 func newResidentRouteBranch(children []residentRouteNode) *residentRouteNode {
-	var n *residentRouteNode
-	switch len(children) {
-	case 2:
-		// The first branch after a split owns all three arrays for its lifetime.
-		image := new(struct {
-			node   residentRouteNode
-			kids   [2]residentRouteNode
-			counts [2]int
-			keys   [2]uint64
-		})
-		n = &image.node
-		copy(image.kids[:], children)
-		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
-	case 3:
-		image := new(struct {
-			node   residentRouteNode
-			kids   [3]residentRouteNode
-			counts [3]int
-			keys   [3]uint64
-		})
-		n = &image.node
-		copy(image.kids[:], children)
-		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
-	case 4:
-		image := new(struct {
-			node   residentRouteNode
-			kids   [4]residentRouteNode
-			counts [4]int
-			keys   [4]uint64
-		})
-		n = &image.node
-		copy(image.kids[:], children)
-		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
-	default:
-		n = &residentRouteNode{
-			children:   append([]residentRouteNode(nil), children...),
-			counts:     make([]int, len(children)),
-			searchKeys: make([]uint64, len(children)),
-		}
-	}
-	n.finalizeBranch(children)
+	n := new(residentRouteNode)
+	n.initBranch(children)
 	return n
 }
 
@@ -171,29 +132,28 @@ func (n *residentRouteNode) finalizeBranch(children []residentRouteNode) {
 	n.bytes += nodeSize + cap(n.children)*nodeSize + cap(n.counts)*int(unsafe.Sizeof(int(0))) + cap(n.searchKeys)*8
 }
 
-func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
-	count := len(owned)
+func (n *residentRouteNode) initSearch(count int, fenceAt func(int) []byte) {
 	if n.searchKeys == nil {
 		n.searchKeys = make([]uint64, count)
 	}
 	first := 0
-	for first < count && len(owned[first].fence) == 0 {
+	for first < count && len(fenceAt(first)) == 0 {
 		first++
 	}
 	if first == count {
 		return
 	}
-	a, b := owned[first].fence, owned[count-1].fence
+	a, b := fenceAt(first), fenceAt(count-1)
 	skip := 0
 	for skip < len(a) && skip < len(b) && a[skip] == b[skip] {
 		skip++
 	}
 	n.searchPrefix = a[:skip]
-	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, func(i int) []byte { return owned[i].fence }) {
+	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, fenceAt) {
 		return
 	}
 	for i := range count {
-		f := owned[i].fence
+		f := fenceAt(i)
 		if len(f) >= skip {
 			n.searchKeys[i] = packLexicalWindow(f[skip:])
 		}
@@ -201,34 +161,12 @@ func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
 	n.vli1.build(n.searchKeys, first)
 }
 
+func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
+	n.initSearch(len(owned), func(i int) []byte { return owned[i].fence })
+}
+
 func (n *residentRouteNode) initSearchBranches(children []residentRouteNode) {
-	count := len(children)
-	if n.searchKeys == nil {
-		n.searchKeys = make([]uint64, count)
-	}
-	first := 0
-	for first < count && len(children[first].first) == 0 {
-		first++
-	}
-	if first == count {
-		return
-	}
-	a, b := children[first].first, children[count-1].first
-	skip := 0
-	for skip < len(a) && skip < len(b) && a[skip] == b[skip] {
-		skip++
-	}
-	n.searchPrefix = a[:skip]
-	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, func(i int) []byte { return children[i].first }) {
-		return
-	}
-	for i := range count {
-		f := children[i].first
-		if len(f) >= skip {
-			n.searchKeys[i] = packLexicalWindow(f[skip:])
-		}
-	}
-	n.vli1.build(n.searchKeys, first)
+	n.initSearch(len(children), func(i int) []byte { return children[i].first })
 }
 
 func matchSearchPrefix(key, prefix []byte, count int) (int, bool) {

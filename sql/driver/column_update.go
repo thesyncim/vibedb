@@ -332,6 +332,14 @@ func applyColumnAssignments(
 	return (*columnUpdateScratch)(nil).applyAssignments(document, excluded, assignments, args, evaluated, maxBytes, meta, env)
 }
 
+type materializedAssignment struct {
+	key        []byte
+	value      []byte
+	lastMember int
+}
+
+const inlineAssignLimit = 8
+
 // A non-nil scratch borrows the result until the next point update.
 func (scratch *columnUpdateScratch) applyAssignments(
 	document []byte,
@@ -346,11 +354,6 @@ func (scratch *columnUpdateScratch) applyAssignments(
 	if len(assignments) == 0 {
 		return nil, errors.New("vibedb: column UPDATE has no assignments")
 	}
-	type materializedAssignment struct {
-		key        []byte
-		value      []byte
-		lastMember int
-	}
 	var local [4]materializedAssignment
 	var materialized []materializedAssignment
 	if len(assignments) <= len(local) {
@@ -358,172 +361,17 @@ func (scratch *columnUpdateScratch) applyAssignments(
 	} else {
 		materialized = make([]materializedAssignment, len(assignments))
 	}
-	const inlineAssignLimit = 8
 	var byColumn bytemap.Table[uint32]
 	if len(assignments) > inlineAssignLimit {
 		byColumn.Reserve(len(assignments))
 	}
-	hasExcluded := false
-	expressions := 0
-	for i := range assignments {
-		switch {
-		case assignments[i].Expr != nil &&
-			assignments[i].Value.Kind != sqlast.OperandExpression:
-			return nil, fmt.Errorf(
-				"vibedb: UPDATE assignment %q carries an expression without its expression marker",
-				assignments[i].Column,
-			)
-		case assignments[i].Expr == nil &&
-			assignments[i].Value.Kind == sqlast.OperandExpression:
-			return nil, fmt.Errorf(
-				"vibedb: UPDATE assignment %q requires a computed expression",
-				assignments[i].Column,
-			)
-		case assignments[i].Expr != nil:
-			expressions++
-		}
-	}
-	if expressions != 0 {
-		if evaluated == nil {
-			return nil, fmt.Errorf(
-				"vibedb: UPDATE has %d computed assignment(s) but no evaluated row",
-				expressions,
-			)
-		}
-		if !evaluated.Next() {
-			return nil, fmt.Errorf(
-				"vibedb: UPDATE computed assignment projection returned no row: %w",
-				query.ErrScalarResultShape,
-			)
-		}
-	} else if evaluated != nil {
-		return nil, errors.New(
-			"vibedb: direct UPDATE assignments were given an expression result",
-		)
-	}
-	expression := 0
-	for i := range assignments {
-		var value []byte
-		if assignments[i].Expr != nil {
-			cell := evaluated.Cell(expression)
-			expression++
-			value = cell.JSON()
-			if cell.Kind() == query.TypeNumber {
-				buf := scratch.scalarBuf(i, len(assignments))
-				if integer, ok := canonicalComputedIntegerInto(
-					buf, value, maxBytes,
-				); ok {
-					value = integer
-				}
-			}
-			kind := (vibejson.RawValue{Src: value}).Kind()
-			if kind == jsondoc.Object || kind == jsondoc.Array {
-				allowed, declared := meta.lookupJSONContainerColumn(assignments[i].Column)
-				if !declared {
-					allowed = assignments[i].Expr.Kind == sqlast.ScalarFunc ||
-						assignments[i].Expr.Kind == sqlast.ScalarCast
-				}
-				if !allowed {
-					return nil, &query.ScalarTypeError{
-						Pos:       assignments[i].Expr.Pos,
-						Operation: "UPDATE SET",
-						Left:      cell.Kind(),
-						Right:     query.TypeAny,
-					}
-				}
-			}
-		} else if assignments[i].Value.Kind == sqlast.OperandExcluded {
-			if excluded == nil {
-				return nil, errors.New("vibedb: EXCLUDED is only available to ON CONFLICT DO UPDATE")
-			}
-			value = []byte("null")
-			hasExcluded = true
-		} else if assignments[i].Value.Kind == sqlast.OperandDefault {
-			var err error
-			value, err = meta.resolveUpdateAssignmentDefault(assignments[i].Column, maxBytes, env)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			var err error
-			buf := scratch.scalarBuf(i, len(assignments))
-			value, err = encodeAssignmentScalarInto(buf, assignments[i].Value, args, meta, assignments[i].Column)
-			if err != nil {
-				return nil, err
-			}
-		}
-		materialized[i] = materializedAssignment{
-			value:      value,
-			lastMember: -1,
-		}
-		if len(assignments) > inlineAssignLimit {
-			byColumn.PutString(assignments[i].Column, uint32(i))
-		}
-	}
-	if expression != expressions {
-		return nil, fmt.Errorf(
-			"vibedb: UPDATE consumed %d of %d computed assignments: %w",
-			expression, expressions, query.ErrScalarResultShape,
-		)
-	}
-	if evaluated != nil && evaluated.Next() {
-		return nil, fmt.Errorf(
-			"vibedb: UPDATE computed assignment projection returned more than one row: %w",
-			query.ErrScalarResultShape,
-		)
+	hasExcluded, err := scratch.materializeAssignmentsInto(materialized, &byColumn, excluded, assignments, args, evaluated, maxBytes, meta, env)
+	if err != nil {
+		return nil, err
 	}
 	if hasExcluded {
-		candidate, err := vibejson.ParseOptions(excluded, vibejson.Options{ZeroCopy: true})
-		if err != nil {
-			return nil, fmt.Errorf("vibedb: EXCLUDED requires an object document: %w", err)
-		}
-		candidateIter, ok := candidate.Node().ObjectIter()
-		if !ok {
-			return nil, errors.New("vibedb: EXCLUDED requires an object document")
-		}
-		var keyScratch [64]byte
-		keyText := keyScratch[:0]
-		for {
-			key, value, ok := candidateIter.NextRaw()
-			if !ok {
-				break
-			}
-			var keyBytes []byte
-			if raw, clean := key.StringBytes(); clean {
-				keyBytes = raw
-			} else {
-				var textErr error
-				keyText, _, textErr = key.AppendText(keyText[:0])
-				if textErr != nil {
-					return nil, fmt.Errorf(
-						"vibedb: decode EXCLUDED column name: %w", textErr,
-					)
-				}
-				keyBytes = keyText
-			}
-			for i := range assignments {
-				if assignments[i].Value.Kind == sqlast.OperandExcluded &&
-					assignments[i].Value.Text == byteview.String(keyBytes) {
-					// Candidate JSON follows the engine's established
-					// last-occurrence-wins lookup rule. The borrowed bytes
-					// remain live until this materialization returns.
-					materialized[i].value = value.Bytes()
-				}
-			}
-		}
-		for i := range assignments {
-			if assignments[i].Value.Kind != sqlast.OperandExcluded {
-				continue
-			}
-			kind := (vibejson.RawValue{Src: materialized[i].value}).Kind()
-			if kind == jsondoc.Object || kind == jsondoc.Array {
-				if meta != nil && !meta.isJSONColumn(assignments[i].Value.Text) && !meta.isJSONColumn(assignments[i].Column) {
-					return nil, fmt.Errorf(
-						"vibedb: EXCLUDED column %q is not a scalar",
-						assignments[i].Value.Text,
-					)
-				}
-			}
+		if err := applyExcludedAssignmentValues(excluded, assignments, materialized, meta); err != nil {
+			return nil, err
 		}
 	}
 
@@ -540,6 +388,182 @@ func (scratch *columnUpdateScratch) applyAssignments(
 		}
 		root = parsed.Node()
 	}
+	return scratch.rewriteObjectWithAssignments(root, assignments, materialized, &byColumn, maxBytes)
+}
+
+func (scratch *columnUpdateScratch) materializeAssignmentsInto(
+	materialized []materializedAssignment,
+	byColumn *bytemap.Table[uint32],
+	excluded []byte,
+	assignments []sqlast.UpdateAssignment,
+	args []any,
+	evaluated *query.Cursor,
+	maxBytes int,
+	meta *tableMeta,
+	env ExprEnv,
+) (bool, error) {
+	hasExcluded := false
+	expressions := 0
+	for i := range assignments {
+		switch {
+		case assignments[i].Expr != nil &&
+			assignments[i].Value.Kind != sqlast.OperandExpression:
+			return false, fmt.Errorf(
+				"vibedb: UPDATE assignment %q carries an expression without its expression marker",
+				assignments[i].Column,
+			)
+		case assignments[i].Expr == nil &&
+			assignments[i].Value.Kind == sqlast.OperandExpression:
+			return false, fmt.Errorf(
+				"vibedb: UPDATE assignment %q requires a computed expression",
+				assignments[i].Column,
+			)
+		case assignments[i].Expr != nil:
+			expressions++
+		}
+	}
+	if expressions != 0 {
+		if evaluated == nil {
+			return false, fmt.Errorf(
+				"vibedb: UPDATE has %d computed assignment(s) but no evaluated row",
+				expressions,
+			)
+		}
+		if !evaluated.Next() {
+			return false, fmt.Errorf(
+				"vibedb: UPDATE computed assignment projection returned no row: %w",
+				query.ErrScalarResultShape,
+			)
+		}
+	} else if evaluated != nil {
+		return false, errors.New(
+			"vibedb: direct UPDATE assignments were given an expression result",
+		)
+	}
+	expression := 0
+	for i := range assignments {
+		var value []byte
+		if assignments[i].Expr != nil {
+			cell := evaluated.Cell(expression)
+			expression++
+			value = cell.JSON()
+			if cell.Kind() == query.TypeNumber {
+				buf := scratch.scalarBuf(i, len(assignments))
+				if integer, ok := canonicalComputedIntegerInto(buf, value, maxBytes); ok {
+					value = integer
+				}
+			}
+			kind := (vibejson.RawValue{Src: value}).Kind()
+			if kind == jsondoc.Object || kind == jsondoc.Array {
+				allowed, declared := meta.lookupJSONContainerColumn(assignments[i].Column)
+				if !declared {
+					allowed = assignments[i].Expr.Kind == sqlast.ScalarFunc ||
+						assignments[i].Expr.Kind == sqlast.ScalarCast
+				}
+				if !allowed {
+					return false, &query.ScalarTypeError{
+						Pos:       assignments[i].Expr.Pos,
+						Operation: "UPDATE SET",
+						Left:      cell.Kind(),
+						Right:     query.TypeAny,
+					}
+				}
+			}
+		} else if assignments[i].Value.Kind == sqlast.OperandExcluded {
+			if excluded == nil {
+				return false, errors.New("vibedb: EXCLUDED is only available to ON CONFLICT DO UPDATE")
+			}
+			value = []byte("null")
+			hasExcluded = true
+		} else if assignments[i].Value.Kind == sqlast.OperandDefault {
+			var err error
+			value, err = meta.resolveUpdateAssignmentDefault(assignments[i].Column, maxBytes, env)
+			if err != nil {
+				return false, err
+			}
+		} else {
+			var err error
+			buf := scratch.scalarBuf(i, len(assignments))
+			value, err = encodeAssignmentScalarInto(buf, assignments[i].Value, args, meta, assignments[i].Column)
+			if err != nil {
+				return false, err
+			}
+		}
+		materialized[i] = materializedAssignment{value: value, lastMember: -1}
+		if len(assignments) > inlineAssignLimit {
+			byColumn.PutString(assignments[i].Column, uint32(i))
+		}
+	}
+	if expression != expressions {
+		return false, fmt.Errorf(
+			"vibedb: UPDATE consumed %d of %d computed assignments: %w",
+			expression, expressions, query.ErrScalarResultShape,
+		)
+	}
+	if evaluated != nil && evaluated.Next() {
+		return false, fmt.Errorf(
+			"vibedb: UPDATE computed assignment projection returned more than one row: %w",
+			query.ErrScalarResultShape,
+		)
+	}
+	return hasExcluded, nil
+}
+
+func applyExcludedAssignmentValues(
+	excluded []byte,
+	assignments []sqlast.UpdateAssignment,
+	materialized []materializedAssignment,
+	meta *tableMeta,
+) error {
+	candidate, err := vibejson.ParseOptions(excluded, vibejson.Options{ZeroCopy: true})
+	if err != nil {
+		return fmt.Errorf("vibedb: EXCLUDED requires an object document: %w", err)
+	}
+	candidateIter, ok := candidate.Node().ObjectIter()
+	if !ok {
+		return errors.New("vibedb: EXCLUDED requires an object document")
+	}
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
+	for {
+		key, value, ok := candidateIter.NextRaw()
+		if !ok {
+			break
+		}
+		var keyBytes []byte
+		var textErr error
+		keyBytes, keyText, textErr = decodeJSONObjectKey(key, keyText)
+		if textErr != nil {
+			return fmt.Errorf("vibedb: decode EXCLUDED column name: %w", textErr)
+		}
+		for i := range assignments {
+			if assignments[i].Value.Kind == sqlast.OperandExcluded &&
+				assignments[i].Value.Text == byteview.String(keyBytes) {
+				materialized[i].value = value.Bytes()
+			}
+		}
+	}
+	for i := range assignments {
+		if assignments[i].Value.Kind != sqlast.OperandExcluded {
+			continue
+		}
+		kind := (vibejson.RawValue{Src: materialized[i].value}).Kind()
+		if kind == jsondoc.Object || kind == jsondoc.Array {
+			if meta != nil && !meta.isJSONColumn(assignments[i].Value.Text) && !meta.isJSONColumn(assignments[i].Column) {
+				return fmt.Errorf("vibedb: EXCLUDED column %q is not a scalar", assignments[i].Value.Text)
+			}
+		}
+	}
+	return nil
+}
+
+func (scratch *columnUpdateScratch) rewriteObjectWithAssignments(
+	root vibejson.Node,
+	assignments []sqlast.UpdateAssignment,
+	materialized []materializedAssignment,
+	byColumn *bytemap.Table[uint32],
+	maxBytes int,
+) ([]byte, error) {
 	iter, ok := root.ObjectIter()
 	if !ok {
 		return nil, errors.New("vibedb: column UPDATE requires an object document")
@@ -548,21 +572,14 @@ func (scratch *columnUpdateScratch) applyAssignments(
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
 	for member := 0; ; member++ {
-		key, _, ok := iter.Next()
+		key, _, ok := iter.NextRaw()
 		if !ok {
 			break
 		}
 		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			keyText, _ = key.AppendText(keyText[:0])
-			keyBytes = keyText
-		}
+		keyBytes, keyText, _ = decodeJSONObjectKey(key, keyText)
 		if len(assignments) > inlineAssignLimit {
 			if assignment, assigned := byColumn.Get(keyBytes); assigned {
-				// JSON lookup semantics are last-occurrence-wins. Replacing only the
-				// effective member preserves every shadowed duplicate byte-for-byte.
 				materialized[assignment].lastMember = member
 			}
 		} else {
@@ -592,10 +609,7 @@ func (scratch *columnUpdateScratch) applyAssignments(
 		}
 	}
 
-	// Compute the exact compact output size before allocating it. This both
-	// enforces the document limit and prevents a large assignment from causing
-	// an over-limit transient allocation.
-	updatedBytes := 2 // opening and closing braces
+	updatedBytes := 2
 	outputMembers := memberCount + missing
 	if outputMembers > 1 {
 		updatedBytes += outputMembers - 1
@@ -646,8 +660,6 @@ func (scratch *columnUpdateScratch) applyAssignments(
 	if cap(updated) < updatedBytes {
 		size := updatedBytes
 		if scratch != nil && size <= maxRetainedFlatInsertBuf {
-			// Reserve room for wider numbers and keys. Growing by a byte
-			// on each new digit defeats reuse across variable-width rows.
 			size = min(maxRetainedFlatInsertBuf, max(size, 64, cap(updated)*2))
 		}
 		updated = make([]byte, 0, size)
@@ -701,8 +713,7 @@ func (scratch *columnUpdateScratch) applyAssignments(
 		updated = append(updated, materialized[i].value...)
 		wrote++
 	}
-	updated = append(updated, '}')
-	return updated, nil
+	return append(updated, '}'), nil
 }
 
 func appendUpdateColumnPointer(dst []byte, column string) []byte {

@@ -44,7 +44,7 @@ func (s *PAXSnapshot) LookupPK(pk int64, q *paxblock.QueryScratch) (uint32, bool
 	if s == nil || s.pkCol < 0 {
 		return 0, false, nil
 	}
-	return lookupPKMulti(s.sealed, s.sealedOffs, s.hot, pk, q)
+	return s.paxBlockSet.lookupPK(pk, q)
 }
 
 // ScanRange appends global rowIDs matching lo <= col <= hi into dst[:0],
@@ -53,7 +53,7 @@ func (s *PAXSnapshot) ScanRange(col int, lo, hi int64, dst []uint32, tmp []uint1
 	if s == nil {
 		return dst[:0], tmp, 0, nil
 	}
-	return scanRangeMulti(s.sealed, s.sealedOffs, s.hot, col, lo, hi, dst, tmp, q)
+	return s.paxBlockSet.scanRange(col, lo, hi, dst, tmp, q)
 }
 
 // SumColI64 computes exact non-null SUM and COUNT over int64 column col.
@@ -61,7 +61,7 @@ func (s *PAXSnapshot) SumColI64(col int, q *paxblock.QueryScratch) (int64, uint6
 	if s == nil {
 		return 0, 0, nil
 	}
-	return sumColI64Multi(s.sealed, s.hot, col, q)
+	return s.paxBlockSet.sumColI64(col, q)
 }
 
 // CountNonNull returns the number of non-NULL rows in col, skipping full
@@ -70,7 +70,7 @@ func (s *PAXSnapshot) CountNonNull(col int, q *paxblock.QueryScratch) (uint64, e
 	if s == nil || col < 0 || col >= len(s.schema) {
 		return 0, paxblock.ErrOutOfRange
 	}
-	return countNonNullMulti(s.sealed, s.hot, col, q)
+	return s.paxBlockSet.countNonNull(col, q)
 }
 
 // HotColView returns a zero-copy colview.TableView over s's immutable cloned hot
@@ -211,49 +211,38 @@ func (s *PAXSnapshot) isNullWith(col, row int, q *paxblock.QueryScratch, buf []b
 	}
 }
 
-func (s *PAXSnapshot) int64With(col, row int, q *paxblock.QueryScratch) (int64, bool) {
-	if !s.hasKind(col, paxblock.ColInt64) {
-		return 0, false
+func paxReadWith[T any](s *PAXSnapshot, col, row int, kind paxblock.ColKind, q *paxblock.QueryScratch, fn func(*paxblock.Block, int, int, *paxblock.QueryScratch) (T, bool, error)) (T, bool) {
+	var zero T
+	if !s.hasKind(col, kind) {
+		return zero, false
 	}
 	blk, local, ok := s.resolve(row)
 	if !ok {
-		return 0, false
+		return zero, false
 	}
-	v, isNull, err := blk.ReadCellI64(col, local, q)
+	v, isNull, err := fn(blk, col, local, q)
 	if err != nil || isNull {
-		return 0, false
+		return zero, false
 	}
 	return v, true
+}
+
+func paxSnapRead[T any](s *PAXSnapshot, col, row int, kind paxblock.ColKind, fn func(*paxblock.Block, int, int, *paxblock.QueryScratch) (T, bool, error)) (T, bool) {
+	q := s.borrowScratch()
+	defer s.returnScratch(q)
+	return paxReadWith(s, col, row, kind, q, fn)
+}
+
+func (s *PAXSnapshot) int64With(col, row int, q *paxblock.QueryScratch) (int64, bool) {
+	return paxReadWith(s, col, row, paxblock.ColInt64, q, (*paxblock.Block).ReadCellI64)
 }
 
 func (s *PAXSnapshot) float64With(col, row int, q *paxblock.QueryScratch) (float64, bool) {
-	if !s.hasKind(col, paxblock.ColFloat64) {
-		return 0, false
-	}
-	blk, local, ok := s.resolve(row)
-	if !ok {
-		return 0, false
-	}
-	v, isNull, err := blk.ReadCellF64(col, local, q)
-	if err != nil || isNull {
-		return 0, false
-	}
-	return v, true
+	return paxReadWith(s, col, row, paxblock.ColFloat64, q, (*paxblock.Block).ReadCellF64)
 }
 
 func (s *PAXSnapshot) boolWith(col, row int, q *paxblock.QueryScratch) (bool, bool) {
-	if !s.hasKind(col, paxblock.ColBool) {
-		return false, false
-	}
-	blk, local, ok := s.resolve(row)
-	if !ok {
-		return false, false
-	}
-	v, isNull, err := blk.ReadCellBool(col, local, q)
-	if err != nil || isNull {
-		return false, false
-	}
-	return v, true
+	return paxReadWith(s, col, row, paxblock.ColBool, q, (*paxblock.Block).ReadCellBool)
 }
 
 func (s *PAXSnapshot) bytesWith(col, row int, dst []byte, q *paxblock.QueryScratch) ([]byte, bool) {
@@ -282,23 +271,17 @@ func (s *PAXSnapshot) IsNull(col, row int) bool {
 
 // Int64 reads one non-NULL int64 cell from s.
 func (s *PAXSnapshot) Int64(col, row int) (int64, bool) {
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
-	return s.int64With(col, row, q)
+	return paxSnapRead(s, col, row, paxblock.ColInt64, (*paxblock.Block).ReadCellI64)
 }
 
 // Float64 reads one non-NULL float64 cell from s.
 func (s *PAXSnapshot) Float64(col, row int) (float64, bool) {
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
-	return s.float64With(col, row, q)
+	return paxSnapRead(s, col, row, paxblock.ColFloat64, (*paxblock.Block).ReadCellF64)
 }
 
 // Bool reads one non-NULL bool cell from s.
 func (s *PAXSnapshot) Bool(col, row int) (bool, bool) {
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
-	return s.boolWith(col, row, q)
+	return paxSnapRead(s, col, row, paxblock.ColBool, (*paxblock.Block).ReadCellBool)
 }
 
 // DictBytes reads one non-NULL byte/text cell from s. Returns a freshly copied

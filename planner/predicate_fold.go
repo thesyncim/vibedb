@@ -313,20 +313,24 @@ func deduplicateCanonicalValues(vals []string) []string {
 //   - x IS NULL AND x IS NOT NULL => FALSE (both 2-valued)
 //   - tighten redundant lower/upper bounds on the same column (x > 5 AND x > 10 => x > 10)
 //   - collapse x >= v AND x <= v => x = v
+func hasNullPairConflict(kids []Pred) bool {
+	var isNullCols, isNotNullCols ColSet
+	for i := range kids {
+		switch kids[i].Kind {
+		case PredIsNull:
+			isNullCols.Add(kids[i].Col)
+		case PredIsNotNull:
+			isNotNullCols.Add(kids[i].Col)
+		}
+	}
+	return isNullCols.Overlaps(isNotNullCols)
+}
+
 func simplifyAndThreeValued(kids []Pred) ([]Pred, bool) {
 	if len(kids) < 2 {
 		return kids, false
 	}
-	var isNullCols, isNotNullCols ColSet
-	for i := range kids {
-		k := &kids[i]
-		if k.Kind == PredIsNull {
-			isNullCols.Add(k.Col)
-		} else if k.Kind == PredIsNotNull {
-			isNotNullCols.Add(k.Col)
-		}
-	}
-	if isNullCols.Overlaps(isNotNullCols) {
+	if hasNullPairConflict(kids) {
 		kids[0] = Pred{Kind: PredFalse}
 		return kids[:1], true
 	}
@@ -433,16 +437,7 @@ func simplifyAndThreeValued(kids []Pred) ([]Pred, bool) {
 //   - common-factor extraction: (A AND B) OR (A AND C) => A AND (B OR C)
 //     (and absorption: A OR (A AND B) => A)
 func simplifyOrThreeValued(kids []Pred) Pred {
-	var isNullCols, isNotNullCols ColSet
-	for i := range kids {
-		k := &kids[i]
-		if k.Kind == PredIsNull {
-			isNullCols.Add(k.Col)
-		} else if k.Kind == PredIsNotNull {
-			isNotNullCols.Add(k.Col)
-		}
-	}
-	if isNullCols.Overlaps(isNotNullCols) {
+	if hasNullPairConflict(kids) {
 		return Pred{Kind: PredTrue}
 	}
 

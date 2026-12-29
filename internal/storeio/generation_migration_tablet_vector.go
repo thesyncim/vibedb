@@ -173,10 +173,7 @@ func encodeGenerationMigrationTabletVectorPage(dst []byte, storeID, migrationID 
 		encodePageRef(dst[at:at+PageRefSize], entries[index].Source)
 		encodePageRef(dst[at+PageRefSize:at+2*PageRefSize], entries[index].Target)
 	}
-	trailer := len(dst) - generationMigrationTabletVectorTrailer
-	checksum := PageChecksum(dst[:trailer])
-	binary.LittleEndian.PutUint32(dst[trailer:trailer+4], checksum)
-	binary.LittleEndian.PutUint32(dst[trailer+4:], ^checksum)
+	segmentedTabletRouterSeal(dst, len(dst)-generationMigrationTabletVectorTrailer)
 }
 
 func openGenerationMigrationTabletVectorPage(src []byte, storeID, migrationID [16]byte, block uint32) ([GenerationMigrationTabletVectorFanout]GenerationMigrationTabletRef, uint64, error) {
@@ -184,9 +181,7 @@ func openGenerationMigrationTabletVectorPage(src []byte, storeID, migrationID [1
 	if len(src) != generationMigrationTabletVectorPageBytes || !bytes.Equal(src[:8], []byte(generationMigrationTabletVectorMagic)) || binary.LittleEndian.Uint32(src[8:12]) != DevelopmentFormatVersion || binary.LittleEndian.Uint32(src[12:16]) != block || !bytes.Equal(src[24:40], storeID[:]) || !bytes.Equal(src[40:56], migrationID[:]) || binary.LittleEndian.Uint16(src[56:58]) != GenerationMigrationTabletVectorFanout || !allZero(src[58:64]) {
 		return entries, 0, ErrGenerationMigrationManifestCorrupt
 	}
-	trailer := len(src) - generationMigrationTabletVectorTrailer
-	checksum := binary.LittleEndian.Uint32(src[trailer : trailer+4])
-	if binary.LittleEndian.Uint32(src[trailer+4:]) != ^checksum || PageChecksum(src[:trailer]) != checksum {
+	if !segmentedTabletRouterChecksumOK(src, len(src)-generationMigrationTabletVectorTrailer) {
 		return entries, 0, ErrGenerationMigrationManifestCorrupt
 	}
 	sequence := binary.LittleEndian.Uint64(src[16:24])

@@ -5,8 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 )
 
 var (
@@ -687,32 +688,20 @@ func materializePipelineBind(in []byte, op *pipelineOp, sc *PipelineBatchScratch
 // directly into dst with zero allocations when dst has sufficient capacity.
 // Nil elements encode SQL NULL (-1); empty non-nil slices encode length 0.
 func AppendPipelineTextDataRow(dst []byte, values [][]byte) []byte {
-	ncols := len(values)
-	bodyLen := 4 + 2
+	need := 7
 	for i := range values {
-		bodyLen += 4 + len(values[i])
+		need += 4 + len(values[i])
 	}
-	start := len(dst)
-	need := 1 + bodyLen
-	if cap(dst)-start < need {
-		dst = slices.Grow(dst, need)
-	}
-	dst = dst[:start+need]
-	dst[start] = msgDataRow
-	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(bodyLen))
-	binary.BigEndian.PutUint16(dst[start+5:start+7], uint16(ncols))
-	pos := start + 7
+	dst = slices.Grow(dst, need)
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(len(values)))
 	for _, v := range values {
 		if v == nil {
-			binary.BigEndian.PutUint32(dst[pos:pos+4], math.MaxUint32) // -1
-			pos += 4
-			continue
+			dst = pgv3enc.AppendNull(dst)
+		} else {
+			dst = pgv3enc.AppendBytes(dst, v)
 		}
-		binary.BigEndian.PutUint32(dst[pos:pos+4], uint32(len(v)))
-		pos += 4
-		pos += copy(dst[pos:], v)
 	}
-	return dst
+	return pgv3enc.FinishDataRow(dst, start)
 }
 
 // AppendPipelineBinaryDataRows appends nRows PostgreSQL binary DataRow ('D')
@@ -721,18 +710,18 @@ func AppendPipelineBinaryDataRows(dst []byte, cols []BlitColumn, nRows int) ([]b
 	return BlitBinaryDataRowsInto(dst, cols, nRows)
 }
 
-func appendPipelineCommandComplete(dst []byte, tag string) []byte {
-	bodyLen := 4 + len(tag) + 1
+func allocPipelineFrame(dst []byte, tag byte, bodyLen int) ([]byte, int) {
 	start := len(dst)
-	need := 1 + bodyLen
-	if cap(dst)-start < need {
-		dst = slices.Grow(dst, need)
-	}
-	dst = dst[:start+need]
-	dst[start] = msgCommandComplete
+	dst = slices.Grow(dst, 1+bodyLen)[:start+1+bodyLen]
+	dst[start] = tag
 	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(bodyLen))
-	n := copy(dst[start+5:], tag)
-	dst[start+5+n] = 0
+	return dst, start + 5
+}
+
+func appendPipelineCommandComplete(dst []byte, tag string) []byte {
+	dst, pos := allocPipelineFrame(dst, msgCommandComplete, 4+len(tag)+1)
+	pos += copy(dst[pos:], tag)
+	dst[pos] = 0
 	return dst
 }
 
@@ -778,11 +767,8 @@ func appendPipelineError(dst []byte, perr *PipelineError) []byte {
 	if perr.Detail != "" {
 		bodyLen += len(perr.Detail) + 2
 	}
-	start := len(dst)
-	dst = slices.Grow(dst, 1+bodyLen)[:start+1+bodyLen]
-	dst[start] = msgErrorResponse
-	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(bodyLen))
-	pos := appendPipelineErrorField(dst, start+5, 'S', sev)
+	dst, pos := allocPipelineFrame(dst, msgErrorResponse, bodyLen)
+	pos = appendPipelineErrorField(dst, pos, 'S', sev)
 	pos = appendPipelineErrorField(dst, pos, 'C', code)
 	pos = appendPipelineErrorField(dst, pos, 'M', msg)
 	if perr.Detail != "" {

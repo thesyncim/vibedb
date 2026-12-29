@@ -72,23 +72,30 @@ func (o *primaryUnifiedOverlay) bucketSlot(
 	return 0, false
 }
 
-// pendingBucketInfo resolves a bucket's directory slot and live pending
-// aggregates in one probe so Put/Delete do not repeat bucketSlot four times.
+func (o *primaryUnifiedOverlay) pendingBucketEntry(
+	bucket storeio.BucketID, folded uint64,
+) (*primaryUnifiedOverlayBucket, uint32, uint32, bool) {
+	slot, found := o.bucketSlot(bucket)
+	if !found {
+		return nil, slot, 0, false
+	}
+	entry := &o.buckets[slot]
+	head := entry.head.Load()
+	if head == 0 || int(head) > len(o.records) || o.records[head-1].generation <= folded {
+		return nil, slot, 0, true
+	}
+	return entry, slot, head, true
+}
+
 func (o *primaryUnifiedOverlay) pendingBucketInfo(
 	bucket storeio.BucketID,
 ) primaryUnifiedOverlayBucketInfo {
 	if o == nil {
 		return primaryUnifiedOverlayBucketInfo{}
 	}
-	slot, found := o.bucketSlot(bucket)
+	entry, slot, _, found := o.pendingBucketEntry(bucket, o.folded.Load())
 	info := primaryUnifiedOverlayBucketInfo{slot: slot, found: found}
-	if !found {
-		return info
-	}
-	entry := &o.buckets[slot]
-	head := entry.head.Load()
-	if head == 0 || int(head) > len(o.records) ||
-		o.records[head-1].generation <= o.folded.Load() {
+	if entry == nil {
 		return info
 	}
 	info.active = true
@@ -104,15 +111,7 @@ func (o *primaryUnifiedOverlay) pendingBucketInfo(
 func (o *primaryUnifiedOverlay) pendingBucketHead(
 	bucket storeio.BucketID, folded uint64,
 ) uint32 {
-	slot, found := o.bucketSlot(bucket)
-	if !found {
-		return 0
-	}
-	head := o.buckets[slot].head.Load()
-	if head == 0 || int(head) > len(o.records) ||
-		o.records[head-1].generation <= folded {
-		return 0
-	}
+	_, _, head, _ := o.pendingBucketEntry(bucket, folded)
 	return head
 }
 
@@ -123,10 +122,6 @@ func (o *primaryUnifiedOverlay) pendingBucket(bucket storeio.BucketID) bool {
 	return o.pendingBucketHead(bucket, o.folded.Load()) != 0
 }
 
-// bucketVersion is the generation of the newest visible row-overlay record
-// for bucket. It is a per-leaf reconciliation token: an unchanged durable
-// PageRef is not enough to prove an online-index scan is current because
-// VCS1 replaces rows in this append-only overlay between checkpoints.
 func (o *primaryUnifiedOverlay) bucketVersion(
 	bucket storeio.BucketID, generation uint64,
 ) uint64 {
@@ -154,69 +149,37 @@ func (o *primaryUnifiedOverlay) pendingBucketDeltas(
 	if o == nil {
 		return 0, 0
 	}
-	folded := o.folded.Load()
-	slot, found := o.bucketSlot(bucket)
-	if !found {
-		return 0, 0
-	}
-	entry := &o.buckets[slot]
-	head := entry.head.Load()
-	if head == 0 || int(head) > len(o.records) ||
-		o.records[head-1].generation <= folded {
+	entry, _, _, _ := o.pendingBucketEntry(bucket, o.folded.Load())
+	if entry == nil {
 		return 0, 0
 	}
 	return int(entry.rawBytes.Load()), int(entry.rows.Load())
 }
 
-// scalarColumnForBatch returns the one numeric shape/hole bound retained for a
-// pending bucket. A base-ref mismatch means the routed immutable leaf changed
-// underneath the pending epoch and the caller must re-enter the complete COW
-// path; it is never safe to reuse the old envelope against a new PageRef.
 func (o *primaryUnifiedOverlay) scalarColumnForBatch(
 	bucket storeio.BucketID, base storeio.PageRef,
 ) (shape, hole int, fixedBytes uint32, bound, compatible bool) {
 	if o == nil {
 		return 0, 0, 0, false, true
 	}
-	slot, found := o.bucketSlot(bucket)
-	if !found {
-		return 0, 0, 0, false, true
-	}
-	entry := &o.buckets[slot]
-	head := entry.head.Load()
-	if head == 0 || int(head) > len(o.records) ||
-		o.records[head-1].generation <= o.folded.Load() {
-		return 0, 0, 0, false, true
-	}
-	if !entry.scalarSet {
+	entry, _, _, _ := o.pendingBucketEntry(bucket, o.folded.Load())
+	if entry == nil || !entry.scalarSet {
 		return 0, 0, 0, false, true
 	}
 	if entry.scalarBase != base || entry.scalarFixedBytes == 0 {
 		return 0, 0, 0, false, false
 	}
-	return int(entry.scalarShape), int(entry.scalarHole),
-		entry.scalarFixedBytes, true, true
+	return int(entry.scalarShape), int(entry.scalarHole), entry.scalarFixedBytes, true, true
 }
 
-// pendingInsertSlots returns every slot claimed by an overlay-native insert
-// since the last fold. Deleted insert slots deliberately remain reserved until
-// the fold so a different key cannot claim the same stable slot while an old
-// generation may still resolve the first key through the overlay.
 func (o *primaryUnifiedOverlay) pendingInsertSlots(
 	bucket storeio.BucketID,
 ) (occupied [4]uint64) {
 	if o == nil {
 		return occupied
 	}
-	folded := o.folded.Load()
-	slot, found := o.bucketSlot(bucket)
-	if !found {
-		return occupied
-	}
-	entry := &o.buckets[slot]
-	head := entry.head.Load()
-	if head == 0 || int(head) > len(o.records) ||
-		o.records[head-1].generation <= folded {
+	entry, _, _, _ := o.pendingBucketEntry(bucket, o.folded.Load())
+	if entry == nil {
 		return occupied
 	}
 	for i := range occupied {

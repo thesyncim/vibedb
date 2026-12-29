@@ -251,11 +251,7 @@ func appendDecodedBinaryNumeric(dst, raw []byte) ([]byte, error) {
 			if k >= 0 && k < count {
 				d = digitAt(k)
 			}
-			var group [4]byte
-			group[0] = byte('0' + d/1000)
-			group[1] = byte('0' + (d/100)%10)
-			group[2] = byte('0' + (d/10)%10)
-			group[3] = byte('0' + d%10)
+			group := format4Digits(d)
 			take := min(rem, 4)
 			dst = append(dst, group[:take]...)
 			rem -= take
@@ -264,34 +260,38 @@ func appendDecodedBinaryNumeric(dst, raw []byte) ([]byte, error) {
 	return dst, nil
 }
 
+func format4Digits(d uint16) [4]byte {
+	return [4]byte{
+		byte('0' + (d/1000)%10),
+		byte('0' + (d/100)%10),
+		byte('0' + (d/10)%10),
+		byte('0' + d%10),
+	}
+}
+
 func appendBase10000Leading(dst []byte, d uint16) []byte {
+	group := format4Digits(d)
 	switch {
 	case d >= 1000:
-		return append(dst,
-			byte('0'+d/1000),
-			byte('0'+(d/100)%10),
-			byte('0'+(d/10)%10),
-			byte('0'+d%10))
+		return append(dst, group[:]...)
 	case d >= 100:
-		return append(dst,
-			byte('0'+d/100),
-			byte('0'+(d/10)%10),
-			byte('0'+d%10))
+		return append(dst, group[1:]...)
 	case d >= 10:
-		return append(dst,
-			byte('0'+d/10),
-			byte('0'+d%10))
+		return append(dst, group[2:]...)
 	default:
-		return append(dst, byte('0'+d))
+		return append(dst, group[3])
 	}
 }
 
 func appendBase10000Padded(dst []byte, d uint16) []byte {
-	return append(dst,
-		byte('0'+d/1000),
-		byte('0'+(d/100)%10),
-		byte('0'+(d/10)%10),
-		byte('0'+d%10))
+	group := format4Digits(d)
+	return append(dst, group[:]...)
+}
+
+func storeDecodedText(slot *boundValueSlot, decodeStore *[]byte, decoded []byte, start int) *string {
+	*decodeStore = decoded
+	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
+	return &slot.text
 }
 
 // bindBinaryDate decodes PostgreSQL's 4-byte big-endian int32 days since
@@ -302,9 +302,7 @@ func bindBinaryDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any,
 	if err != nil {
 		return nil, err
 	}
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
 // bindTextDate validates a text-format PostgreSQL date parameter and
@@ -329,10 +327,7 @@ func bindTextDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, e
 				"date parameter year is out of supported range")
 		}
 		start := len(*decodeStore)
-		decoded := appendISODate(*decodeStore, y, m, d)
-		*decodeStore = decoded
-		slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-		return &slot.text, nil
+		return storeDecodedText(slot, decodeStore, appendISODate(*decodeStore, y, m, d), start), nil
 	}
 	return nil, newError(sqlstateInvalidTextRepresentation,
 		"invalid input syntax for type date")
@@ -371,10 +366,7 @@ func storeCanonicalTime(us int64, slot *boundValueSlot, decodeStore *[]byte) any
 	minute := int((totalSec % 3600) / 60)
 	second := int(totalSec % 60)
 	start := len(*decodeStore)
-	decoded := appendISOTime(*decodeStore, hour, minute, second, frac)
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text
+	return storeDecodedText(slot, decodeStore, appendISOTime(*decodeStore, hour, minute, second, frac), start)
 }
 
 // bindBinaryTimestamp decodes PostgreSQL's 8-byte big-endian int64
@@ -387,9 +379,7 @@ func bindBinaryTimestamp(raw []byte, withTZ bool, slot *boundValueSlot, decodeSt
 	if err != nil {
 		return nil, err
 	}
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
 // bindTextTimestamp validates a text-format PostgreSQL timestamp or
@@ -446,9 +436,7 @@ func storeCanonicalTimestampParts(
 	if withTZ {
 		decoded = append(decoded, 'Z')
 	}
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text
+	return storeDecodedText(slot, decodeStore, decoded, start)
 }
 
 func parsePGTimestampText(s []byte) (y, m, d, h, mi, se, micros, offsetSec int, ok bool) {
@@ -564,10 +552,7 @@ func parse2Digits(a, b byte) (int, bool) {
 
 func formatUUIDIntoSlot(u [16]byte, slot *boundValueSlot, decodeStore *[]byte) any {
 	start := len(*decodeStore)
-	decoded := appendFormattedUUID(*decodeStore, u)
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text
+	return storeDecodedText(slot, decodeStore, pginput.AppendUUID(*decodeStore, &u), start)
 }
 
 // bindBinaryUUID decodes PostgreSQL's 16-byte binary UUID into canonical
@@ -603,9 +588,7 @@ func bindBinaryBytea(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any
 	for _, b := range raw {
 		decoded = append(decoded, hexLower[b>>4], hexLower[b&0x0f])
 	}
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
 // bindTextBytea validates PostgreSQL text bytea input (either `\x` hex format
@@ -656,9 +639,7 @@ func bindTextByteaHex(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (an
 		}
 		decoded = append(decoded, b)
 	}
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
 func bindTextByteaEscape(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
@@ -691,9 +672,7 @@ func bindTextByteaEscape(raw []byte, slot *boundValueSlot, decodeStore *[]byte) 
 		decoded = append(decoded, hexLower[val>>4], hexLower[val&0x0f])
 		i += 4
 	}
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
 func append2Digits(dst []byte, v int) []byte {
@@ -701,11 +680,8 @@ func append2Digits(dst []byte, v int) []byte {
 }
 
 func append4Digits(dst []byte, v int) []byte {
-	return append(dst,
-		byte('0'+(v/1000)%10),
-		byte('0'+(v/100)%10),
-		byte('0'+(v/10)%10),
-		byte('0'+v%10))
+	group := format4Digits(uint16(v))
+	return append(dst, group[:]...)
 }
 
 func appendISODate(dst []byte, year, month, day int) []byte {
@@ -737,16 +713,6 @@ func appendISOTime(dst []byte, hour, minute, second, micros int) []byte {
 			end--
 		}
 		dst = append(dst, frac[:end]...)
-	}
-	return dst
-}
-
-func appendFormattedUUID(dst []byte, u [16]byte) []byte {
-	for i, b := range u {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			dst = append(dst, '-')
-		}
-		dst = append(dst, hexLower[b>>4], hexLower[b&0x0f])
 	}
 	return dst
 }
@@ -803,10 +769,13 @@ func parsePGTimeText(s []byte) (int64, bool) {
 		return 0, false
 	}
 	i++
-	if i+2 > len(s) || s[i] < '0' || s[i] > '9' || s[i+1] < '0' || s[i+1] > '9' {
+	if i+2 > len(s) {
 		return 0, false
 	}
-	minute := int(s[i]-'0')*10 + int(s[i+1]-'0')
+	minute, ok := parse2Digits(s[i], s[i+1])
+	if !ok {
+		return 0, false
+	}
 	i += 2
 
 	second := 0
@@ -817,10 +786,13 @@ func parsePGTimeText(s []byte) (int64, bool) {
 			return 0, false
 		}
 		i++
-		if i+2 > len(s) || s[i] < '0' || s[i] > '9' || s[i+1] < '0' || s[i+1] > '9' {
+		if i+2 > len(s) {
 			return 0, false
 		}
-		second = int(s[i]-'0')*10 + int(s[i+1]-'0')
+		second, ok = parse2Digits(s[i], s[i+1])
+		if !ok {
+			return 0, false
+		}
 		i += 2
 		if i < len(s) {
 			if s[i] != '.' {
@@ -883,7 +855,7 @@ func isPGWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
 }
 
-func trimASCIIBytes(raw []byte) []byte {
+func trimASCII[S ~[]byte | ~string](raw S) S {
 	start := 0
 	for start < len(raw) && isPGWhitespace(raw[start]) {
 		start++
@@ -892,7 +864,12 @@ func trimASCIIBytes(raw []byte) []byte {
 	for end > start && isPGWhitespace(raw[end-1]) {
 		end--
 	}
-	return raw[start:end:end]
+	return raw[start:end]
+}
+
+func trimASCIIBytes(raw []byte) []byte {
+	trimmed := trimASCII(raw)
+	return trimmed[:len(trimmed):len(trimmed)]
 }
 
 func isPGInfinity(trimmed []byte) bool {

@@ -432,9 +432,7 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 			if err := cancel.checkpoint(column); err != nil {
 				return err
 			}
-			cell := cursor.Cell(column)
-			cell = ownRecursiveStatementCell(cell, data)
-			exec.Result.Columns[column].Cells[write] = cell
+			exec.Result.Columns[column].Cells[write] = data.ownResultCell(cursor.Cell(column))
 		}
 		write++
 	}
@@ -463,10 +461,6 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 	exec.Result.fileData = *data
 	t.current = destination
 	return cancel.err()
-}
-
-func ownRecursiveStatementCell(cell Cell, data *byteSlabArena) Cell {
-	return data.ownResultCell(cell)
 }
 
 // Release drops adapter-owned result arenas and schema copies. It does not
@@ -522,34 +516,23 @@ func (b *statementRecursiveBinding) materializeInto(
 	}
 	source := b.relation
 	rows, columns := source.rows, len(source.columns)
-	destination.reset()
-	charge = relationSpoolRetainedBytes(rows, columns, 0)
-	if charge == math.MaxInt64 {
-		return 0, ErrRecursiveSize
-	}
-	if err = frame.intermediate.reserve(resource, charge); err != nil {
-		return 0, err
-	}
-	reserved := charge
-	defer func() {
-		if err != nil {
-			destination.reset()
-			frame.intermediate.release(reserved)
-			charge = 0
-		}
-	}()
-	if err = cancel.err(); err != nil {
-		return 0, err
-	}
-	if err = destination.begin(rows, columns, 0); err != nil {
+	charge, err = beginRecursiveSpool(destination, frame, cancel, rows, columns, 0, resource, true)
+	if err != nil {
 		return 0, err
 	}
 	for column := 0; column < columns; column++ {
 		destination.columns[column].owner = source.colOwner(column)
 		copy(destination.columns[column].cells, source.columns[column].cells[:rows])
 		if err = cancel.checkpoint(column); err != nil {
+			destination.reset()
+			frame.intermediate.release(charge)
 			return 0, err
 		}
 	}
-	return charge, cancel.err()
+	if err = cancel.err(); err != nil {
+		destination.reset()
+		frame.intermediate.release(charge)
+		return 0, err
+	}
+	return charge, nil
 }

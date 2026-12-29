@@ -381,88 +381,11 @@ func (p *plan) runFileSnapshotBatched(
 	}
 	pool := e.file.poolFor(n.workers, inline, columns != nil)
 	m.pool = pool
-	// The ring is sized from the credit channel's capacity rather than from the
-	// worker count, because the capacity is what the soundness argument is
-	// actually about and the two are only equal by construction. See fileSlot.
 	slotCount := 1
 	if !inline {
 		slotCount = fileSlotCount(cap(pool.credits))
 	}
-	slots := resize(e.file.slots, slotCount)
-	e.file.slots = slots
-	e.file.workers = resize(e.file.workers, n.workers)
-	e.file.segments = resize(e.file.segments, n.workers)
-	e.file.arenas = resize(e.file.arenas, n.workers)
-	if columns != nil {
-		e.file.spans = resize(e.file.spans, n.workers)
-	}
-	// The previous execution's group keys are views into the arenas, and the
-	// index and frontier holding them are dropped here — before the arenas are
-	// rewound and, more importantly, before any worker is woken to overwrite the
-	// bytes those keys address. Doing it after would leave a live map whose keys
-	// mutate underneath it: harmless today because clear neither hashes nor
-	// compares, and a silent corruption the moment anything else touches the map
-	// in that window.
-	byKey := &e.file.groupIndex
-	byKey.reset()
-	clear(e.file.groupSet)
-	m.groups = e.file.groupSet[:0]
-	m.rows, m.rowRuns, m.groupRuns = e.file.rows[:0], e.file.rowRuns[:0], e.file.groupRuns[:0]
-	// The arenas are rewound here, on the driver, before any worker is woken.
-	// This is the point at which nothing can still be reading them: the previous
-	// execution's Result copied every cell it kept into its own storage, and the
-	// merge frontier it was built from has just been cleared.
-	for i := range e.file.arenas {
-		e.file.arenas[i].reset()
-	}
-	for i := range e.file.compact {
-		e.file.compact[i].rewind()
-	}
-	// Each worker's evaluator is pointed at the one set of bindings the binder
-	// produced, on this goroutine, before any worker is woken. That is the same
-	// read-only/per-worker split bindScanWorkers performs for the heap filter
-	// phase: the collected set and the Bloom filter are immutable after bind and
-	// are shared, and everything a probe writes — its copy-out buffer, its
-	// one-row columns, its tallies, its parked I/O error — lands in the
-	// per-worker scratch installed here.
-	//
-	// A plan with no joins passes nil rather than the Workspace's retained
-	// bindings. That is not tidiness: the pool parks its workers and their
-	// Workspaces across executions by design, so an Exec reused for an unjoined
-	// query after a joined one would otherwise leave every parked evaluator
-	// still aliasing the previous execution's collected sets and Bloom filters,
-	// pinning the inner table they were read from for the Exec's lifetime.
-	var binds []joinBinding
-	if len(p.joins) != 0 {
-		binds = e.Workspace.joins
-	}
-	var marks []markBinding
-	if len(p.marks) != 0 {
-		marks = e.Workspace.marks
-	}
-	// Workers this execution won't use must not keep the last one's bindings.
-	for worker := n.workers; worker < e.file.bound; worker++ {
-		eval := &e.file.workers[:e.file.bound][worker].eval
-		eval.setWork(nil)
-		eval.bindTo(nil)
-		eval.bindMarks(nil)
-		eval.bindMatches(nil)
-		eval.bindCorrelations(nil)
-	}
-	e.file.bound = n.workers
-	for worker := range e.file.workers {
-		e.file.workers[worker].heapWorkParent = work
-		e.file.workers[worker].heapWorkTextReserved = 0
-		e.file.workers[worker].cancel = e.Options.Cancel
-		e.file.workers[worker].eval.setWork(work)
-		e.file.workers[worker].eval.bindTo(binds)
-		e.file.workers[worker].eval.bindMarks(marks)
-		// Statement-global ==> queries, parsed against the driving and
-		// inner generations before any worker woke. A plan without ==>
-		// binds nil, so a reused Exec never leaks a previous execution.
-		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
-		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
-	}
+	slots := e.prepareFilePoolState(m, n.workers, slotCount, columns != nil, work)
 	if columns != nil && p.grouped && rangeSource == nil && skipFilter == nil &&
 		((inline && (e.Options.Workers <= 1 || n.memoryBytes <= 0)) ||
 			(p.where == nil && len(p.groupCols) == 1 && e.Options.MemoryBytes == 0 && snapshot.Len() <= hyperDefaultRadixThreshold)) {
@@ -503,73 +426,12 @@ func (p *plan) runFileSnapshotBatched(
 	}
 	pool.stopped.Store(false)
 	pool.dropped.Store(0)
-	var scan fileScanResult
-	if inline && columns != nil {
-		pool.scanSpans(m)
-		scan = pool.scan.out
-		pool.job = fileJob{}
-	} else if inline {
-		pool.scanRows(m.sink)
-		scan = pool.scan.out
-		pool.job = fileJob{}
-	} else {
-		// Partials arrive in completion order and must be consumed in sequence
-		// order. The reorder buffer is the batch ring rather than a map keyed by
-		// sequence: the credit protocol already bounds the number of in-flight
-		// sequences to the ring's length, so a slot is always free when its
-		// sequence arrives, and a fixed ring costs no hashing and no per-execution
-		// map.
-		//
-		// The loop ends when the scanner has reported how many batches it published
-		// and every one of them has been consumed. That is the same termination
-		// condition closing the partials channel used to express, restated as a
-		// count so the channel can outlive the execution — and it is what makes the
-		// balance argument on filePool a fact about this loop rather than a hope:
-		// every credit taken is released here, exactly once, before the loop can
-		// decide it is finished. scanDone is read through a local the receive nils
-		// out, so the arm stops being selectable once it has fired.
-		pool.start()
-		scanDone := pool.scanDone
-		for scanDone != nil || m.seq < scan.batches {
-			select {
-			case part := <-pool.partials:
-				slots[part.seq%uint64(len(slots))].partial = part
-				slots[part.seq%uint64(len(slots))].ready = true
-				for {
-					slot := &slots[m.seq%uint64(len(slots))]
-					if !slot.ready {
-						break
-					}
-					slot.ready = false
-					part := slot.partial
-					slot.partial = filePartial{}
-					m.consume(part)
-					if part.more {
-						part.reader.resume <- m.err == nil && !m.done
-						break
-					}
-					<-pool.credits
-					m.seq++
-				}
-			case done := <-scanDone:
-				scan, scanDone = done, nil
-			}
-		}
-		if !pool.finish() && m.err == nil {
-			m.err = errFileExecutionUnbalanced
-		}
-	}
+	scan := runFilePool(pool, m, slots, inline, columns != nil)
 	firstErr, rows, groups, accs, resultRows := m.err, m.rows, m.groups, m.accs, m.resultRows
 	rowRuns, groupRuns := m.rowRuns, m.groupRuns
 	stats.BufferedBytes = m.buffered
-	// The frontier grew by append; handing its backing arrays back to
-	// the Exec is what makes the next execution of the same shape find them
-	// warm. The group frontier goes back here rather than in the grouped arm
-	// below, because the error return between the two would otherwise leave
-	// e.file.groupSet at a previous execution's length with this one's entries
-	// past it — reachable through the retained capacity, never cleared by the
-	// next execution's clear, and each pinning the arena storage of a group it
-	// names, for the Exec's whole lifetime.
+	// Hand frontier backing arrays back to Exec before any error return so warm
+	// executions retain capacity without pinning previous-run arena entries.
 	e.file.rows, e.file.rowRuns, e.file.groupRuns = rows, rowRuns, groupRuns
 	e.file.groupSet = groups
 	stats.RowsScanned = scan.rows + m.scanned
@@ -589,29 +451,144 @@ func (p *plan) runFileSnapshotBatched(
 	if firstErr != nil {
 		clear(rows)
 		e.file.rows = rows[:0]
-		byKey.reset()
+		e.file.groupIndex.reset()
 		clear(groups)
 		e.file.groupSet = groups[:0]
 		return result, stats, firstErr
 	}
+	result, err = p.finalizeFileBatchedResult(e, result, spills, rows, groups, accs, rowRuns, groupRuns, resultRows, n.memoryBytes)
+	return result, stats, err
+}
 
+func (e *Exec) prepareFilePoolState(m *fileMerge, nWorkers, slotCount int, hasColumns bool, work *heapWorkBudget) []fileSlot {
+	slots := resize(e.file.slots, slotCount)
+	e.file.slots = slots
+	e.file.workers = resize(e.file.workers, nWorkers)
+	e.file.segments = resize(e.file.segments, nWorkers)
+	e.file.arenas = resize(e.file.arenas, nWorkers)
+	if hasColumns {
+		e.file.spans = resize(e.file.spans, nWorkers)
+	}
+	// Reset group index and frontier before rewinding arenas and waking workers.
+	e.file.groupIndex.reset()
+	clear(e.file.groupSet)
+	m.groups = e.file.groupSet[:0]
+	m.rows, m.rowRuns, m.groupRuns = e.file.rows[:0], e.file.rowRuns[:0], e.file.groupRuns[:0]
+	for i := range e.file.arenas {
+		e.file.arenas[i].reset()
+	}
+	for i := range e.file.compact {
+		e.file.compact[i].rewind()
+	}
+	var binds []joinBinding
+	if len(m.p.joins) != 0 {
+		binds = e.Workspace.joins
+	}
+	var marks []markBinding
+	if len(m.p.marks) != 0 {
+		marks = e.Workspace.marks
+	}
+	// Workers this execution won't use must not keep the last one's bindings.
+	for worker := nWorkers; worker < e.file.bound; worker++ {
+		eval := &e.file.workers[:e.file.bound][worker].eval
+		eval.setWork(nil)
+		eval.bindTo(nil)
+		eval.bindMarks(nil)
+		eval.bindMatches(nil)
+		eval.bindCorrelations(nil)
+	}
+	e.file.bound = nWorkers
+	for worker := range e.file.workers {
+		e.file.workers[worker].heapWorkParent = work
+		e.file.workers[worker].heapWorkTextReserved = 0
+		e.file.workers[worker].cancel = e.Options.Cancel
+		e.file.workers[worker].eval.setWork(work)
+		e.file.workers[worker].eval.bindTo(binds)
+		e.file.workers[worker].eval.bindMarks(marks)
+		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
+		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
+	}
+	return slots
+}
+
+func runFilePool(pool *filePool, m *fileMerge, slots []fileSlot, inline, hasColumns bool) fileScanResult {
+	if inline && hasColumns {
+		pool.scanSpans(m)
+		scan := pool.scan.out
+		pool.job = fileJob{}
+		return scan
+	}
+	if inline {
+		pool.scanRows(m.sink)
+		scan := pool.scan.out
+		pool.job = fileJob{}
+		return scan
+	}
+	// Partials arrive in completion order and must be consumed in sequence
+	// order through the credit-bounded batch ring.
+	var scan fileScanResult
+	pool.start()
+	scanDone := pool.scanDone
+	for scanDone != nil || m.seq < scan.batches {
+		select {
+		case part := <-pool.partials:
+			slots[part.seq%uint64(len(slots))].partial = part
+			slots[part.seq%uint64(len(slots))].ready = true
+			for {
+				slot := &slots[m.seq%uint64(len(slots))]
+				if !slot.ready {
+					break
+				}
+				slot.ready = false
+				part := slot.partial
+				slot.partial = filePartial{}
+				m.consume(part)
+				if part.more {
+					part.reader.resume <- m.err == nil && !m.done
+					break
+				}
+				<-pool.credits
+				m.seq++
+			}
+		case done := <-scanDone:
+			scan, scanDone = done, nil
+		}
+	}
+	if !pool.finish() && m.err == nil {
+		m.err = errFileExecutionUnbalanced
+	}
+	return scan
+}
+
+func (p *plan) finalizeFileBatchedResult(
+	e *Exec,
+	result Result,
+	spills *spillManager,
+	rows []fileRow,
+	groups []fileGroup,
+	accs []aggAcc,
+	rowRuns, groupRuns []spillRun,
+	resultRows int,
+	memoryBytes int64,
+) (Result, error) {
+	var err error
 	switch {
 	case p.grouped:
 		if len(groupRuns) != 0 {
 			if len(groups) != 0 {
 				run, spillErr := spills.writeGroups(groups)
 				if spillErr != nil {
-					return result, stats, spillErr
+					return result, spillErr
 				}
 				groupRuns = append(groupRuns, run)
 			}
 			groupRuns, err = spills.reduceGroupRuns(groupRuns)
 			e.file.groupRuns = groupRuns
 			if err != nil {
-				return result, stats, err
+				return result, err
 			}
 			merged, err := spills.readMergedGroups(
-				p, &result, e.file.mergedGroups[:0], groupRuns, n.memoryBytes,
+				p, &result, e.file.mergedGroups[:0], groupRuns, memoryBytes,
 			)
 			if err == nil {
 				result, err = p.fileGroupResultInto(result, merged, &e.Workspace)
@@ -620,37 +597,36 @@ func (p *plan) runFileSnapshotBatched(
 			// pinning the decoded frames and numeric state until the next query.
 			clear(merged)
 			e.file.mergedGroups = merged[:0]
-			return result, stats, err
+			return result, err
 		}
 		// Unspilled, the frontier is already the group set, so materialization
 		// sorts it where it stands rather than through a copy.
-		result, err = p.fileGroupResultInto(result, groups, &e.Workspace)
-		return result, stats, err
+		return p.fileGroupResultInto(result, groups, &e.Workspace)
 	case p.singleRow:
 		if accs == nil {
 			accs = resize(e.file.accs, len(p.columns))
 			resetAggs(accs)
 			e.file.accs = accs
 		}
-		resultRows := 1
+		outRows := 1
 		if p.hasLimit && p.limit == 0 {
-			resultRows = 0
+			outRows = 0
 		}
-		if err := result.prepare(p, resultRows); err != nil {
-			return result, stats, err
+		if err := result.prepare(p, outRows); err != nil {
+			return result, err
 		}
-		if resultRows != 0 {
+		if outRows != 0 {
 			if err := p.fillAggregateCells(&result, 0, accs, nil, &e.Workspace); err != nil {
-				return result, stats, err
+				return result, err
 			}
 		}
-		return result, stats, nil
+		return result, nil
 	default:
 		if len(rowRuns) != 0 {
 			if len(rows) != 0 {
 				run, spillErr := spills.writeRows(p, rows)
 				if spillErr != nil {
-					return result, stats, spillErr
+					return result, spillErr
 				}
 				rowRuns = append(rowRuns, run)
 				clear(rows)
@@ -659,11 +635,10 @@ func (p *plan) runFileSnapshotBatched(
 			rowRuns, err = spills.reduceRowRuns(p, rowRuns)
 			e.file.rowRuns = rowRuns
 			if err != nil {
-				return result, stats, err
+				return result, err
 			}
 			e.file.rows = rows[:0]
-			err = spills.readMergedRows(p, &result, rowRuns, resultRows)
-			return result, stats, err
+			return result, spills.readMergedRows(p, &result, rowRuns, resultRows)
 		} else if len(p.order) != 0 {
 			if limit := p.resultLimit(); limit >= 0 && limit < len(rows) {
 				if top, handled := p.tryFileRowsVecTopK(rows, limit, &e.file); handled {
@@ -674,7 +649,7 @@ func (p *plan) runFileSnapshotBatched(
 					if topErr != nil {
 						clear(rows)
 						e.file.rows = rows[:0]
-						return result, stats, topErr
+						return result, topErr
 					}
 					clear(rows[len(top):])
 					rows = top
@@ -688,7 +663,7 @@ func (p *plan) runFileSnapshotBatched(
 				if topErr != nil {
 					clear(rows)
 					e.file.rows = rows[:0]
-					return result, stats, topErr
+					return result, topErr
 				}
 				clear(rows[len(top):])
 				rows = top
@@ -697,11 +672,6 @@ func (p *plan) runFileSnapshotBatched(
 			}
 		}
 		if limit := p.resultLimit(); limit >= 0 && len(rows) > limit {
-			// Clearing before truncating, not after: the rows past the limit
-			// are dropped here and the clear below only reaches the ones that
-			// survive, so without this each of them would stay reachable
-			// through the retained capacity and pin the arena generation its
-			// scalars were packed into.
 			clear(rows[limit:])
 			rows = rows[:limit]
 		}
@@ -709,15 +679,10 @@ func (p *plan) runFileSnapshotBatched(
 		if err != nil {
 			clear(rows)
 			e.file.rows = rows[:0]
-			return result, stats, err
+			return result, err
 		}
-		// Every cell now owns its bytes inside the Result's arena, so the
-		// frontier's detached scalars have no reader left. Keeping the header
-		// array but clearing it retains the capacity that makes the next
-		// execution allocation-free without pinning a whole result's worth of
-		// copied document bytes between calls.
 		clear(rows)
 		e.file.rows = rows[:0]
-		return result, stats, nil
+		return result, nil
 	}
 }

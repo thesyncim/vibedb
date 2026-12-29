@@ -257,6 +257,17 @@ type storeIndexHashMask struct {
 	mask uint64
 }
 
+func (c *Chunk) collectLiveSlots(slots *[MaxChunkDocuments]uint8, ords *[MaxChunkDocuments]int) int {
+	n := 0
+	for live := c.Live; live != 0; live &= live - 1 {
+		slot := bits.TrailingZeros64(live)
+		slots[n] = uint8(slot)
+		ords[n] = int(c.Ord[slot])
+		n++
+	}
+	return n
+}
+
 func (c *Chunk) appendIndexMasks(dst []storeIndexHashMask, exact *ExactIndex) []storeIndexHashMask {
 	if c == nil || c.Live == 0 {
 		return dst
@@ -264,14 +275,8 @@ func (c *Chunk) appendIndexMasks(dst []storeIndexHashMask, exact *ExactIndex) []
 	var (
 		slots [MaxChunkDocuments]uint8
 		ords  [MaxChunkDocuments]int
-		n     int
 	)
-	for live := c.Live; live != 0; live &= live - 1 {
-		slot := bits.TrailingZeros64(live)
-		slots[n] = uint8(slot)
-		ords[n] = int(c.Ord[slot])
-		n++
-	}
+	n := c.collectLiveSlots(&slots, &ords)
 	var colVals [MaxIndexColumns][MaxChunkDocuments]vibejson.RawValue
 	batchOK := true
 	for col := 0; col < int(exact.N); col++ {
@@ -352,17 +357,17 @@ func storeIndexScalarEqual(a, b vibejson.RawValue) bool {
 		return jsoncmp.NumberEqual(a.Bytes(), b.Bytes())
 	case document.String:
 		aRaw, bRaw := a.Bytes(), b.Bytes()
-		var af, bf uint8
-		if bytes.IndexByte(aRaw, '\\') >= 0 {
-			af = document.TapeFlagEscaped
-		}
-		if bytes.IndexByte(bRaw, '\\') >= 0 {
-			bf = document.TapeFlagEscaped
-		}
-		return rawJSONStringEqual(aRaw, af, bRaw, bf)
+		return rawJSONStringEqual(aRaw, jsonEscapedFlag(aRaw), bRaw, jsonEscapedFlag(bRaw))
 	default:
 		return false
 	}
+}
+
+func jsonEscapedFlag(raw []byte) uint8 {
+	if bytes.IndexByte(raw, '\\') >= 0 {
+		return document.TapeFlagEscaped
+	}
+	return 0
 }
 
 func (c *Chunk) indexSlotEqual(slot int, exact *ExactIndex, want []vibejson.RawValue) bool {

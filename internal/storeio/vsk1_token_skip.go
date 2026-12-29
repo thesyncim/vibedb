@@ -177,15 +177,10 @@ func vsk1BuildFuse8FilterDistinct(
 			sc.fp = make([]uint8, capacity)
 		}
 		fp = sc.fp[:capacity]
-		clear(fp)
 	} else {
 		fp = make([]uint8, capacity)
 	}
-	for i := len(order) - 1; i >= 0; i-- {
-		ent := order[i]
-		h0, h1, h2 := vsk1FuseSlots(ent.key, seed, segLen, segCount)
-		fp[ent.slot] = vsk1Fingerprint8(ent.key) ^ fp[h0] ^ fp[h1] ^ fp[h2]
-	}
+	vsk1FillFuse8(fp, order, segLen, segCount, seed)
 	return fp, segLen, segCount, seed, distinct, true
 }
 
@@ -198,36 +193,36 @@ func vsk1ProbeFuse8(fb []byte, segLen uint32, segCount uint16, seed uint32, h ui
 	return got == vsk1Fingerprint8(h)
 }
 
-func vsk1ExtractTokensInto(values [][]byte, sc *VSK1TokenScratch) (hashes []uint64, hasFoldToASCII bool) {
-	if sc != nil {
-		hashes = sc.tokHashes[:0]
+func vsk1ExtractHashesInto(values [][]byte, dst *[]uint64, appendFn func([]uint64, []byte) []uint64) (hashes []uint64, hasFoldToASCII bool) {
+	if dst != nil {
+		hashes = (*dst)[:0]
 	}
 	for _, s := range values {
 		if !hasFoldToASCII && vsk1TextHasFoldToASCII(s) {
 			hasFoldToASCII = true
 		}
-		hashes = vsk1AppendValueTokenHashes(hashes, s)
+		hashes = appendFn(hashes, s)
 	}
-	if sc != nil {
-		sc.tokHashes = hashes
+	if dst != nil {
+		*dst = hashes
 	}
 	return hashes, hasFoldToASCII
 }
 
-func vsk1ExtractTrigramsInto(values [][]byte, sc *VSK1TokenScratch) (hashes []uint64, hasFoldToASCII bool) {
+func vsk1ExtractTokensInto(values [][]byte, sc *VSK1TokenScratch) ([]uint64, bool) {
+	var dst *[]uint64
 	if sc != nil {
-		hashes = sc.triHashes[:0]
+		dst = &sc.tokHashes
 	}
-	for _, s := range values {
-		if !hasFoldToASCII && vsk1TextHasFoldToASCII(s) {
-			hasFoldToASCII = true
-		}
-		hashes = vsk1AppendValueTrigramHashes(hashes, s)
-	}
+	return vsk1ExtractHashesInto(values, dst, vsk1AppendValueTokenHashes)
+}
+
+func vsk1ExtractTrigramsInto(values [][]byte, sc *VSK1TokenScratch) ([]uint64, bool) {
+	var dst *[]uint64
 	if sc != nil {
-		sc.triHashes = hashes
+		dst = &sc.triHashes
 	}
-	return hashes, hasFoldToASCII
+	return vsk1ExtractHashesInto(values, dst, vsk1AppendValueTrigramHashes)
 }
 
 func (b *VSK1Builder) addLeafTextFilter(
@@ -319,27 +314,35 @@ func vsk1FuseSlice(fb []byte, filterOff uint32, segLen uint32, segCount uint16) 
 	return fb[start : start+need]
 }
 
+func (v *VSK1View) textFilterMeta(leafID, colID int) (flags uint8, kind VSK1FilterKind, fb []byte, segLen uint32, segCount uint16, seed uint32, inBounds bool) {
+	if v == nil || leafID < 0 || leafID >= v.numLeaves || colID < 0 || colID >= v.numCols {
+		return 0, VSK1FilterNone, nil, 0, 0, 0, false
+	}
+	off := v.descOffset(leafID, colID)
+	flags = v.rawDescs[off+35]
+	kind = VSK1FilterKind(v.rawDescs[off+34])
+	if flags&VSK1ColAllNull != 0 || (kind != VSK1FilterTokenFuse8 && kind != VSK1FilterTrigramFuse8) {
+		return flags, kind, nil, 0, 0, 0, true
+	}
+	var filterOff int
+	seed, filterOff, segLen, segCount = v.fuseDescArgs(off)
+	return flags, kind, vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount), segLen, segCount, seed, true
+}
+
 // MayContainAllTokens reports whether every checkable ASCII token in tokens may
 // appear in (leafID, colID). Guaranteed zero false negatives and 0 allocs warm.
 func (v *VSK1View) MayContainAllTokens(leafID, colID int, tokens [][]byte) bool {
-	if v == nil || leafID < 0 || leafID >= v.numLeaves || colID < 0 || colID >= v.numCols {
+	flags, kind, fb, segLen, segCount, seed, ok := v.textFilterMeta(leafID, colID)
+	if !ok {
 		return true
 	}
-	off := v.descOffset(leafID, colID)
-	flags := v.rawDescs[off+35]
 	if flags&VSK1ColAllNull != 0 {
 		return len(tokens) == 0
 	}
-	if VSK1FilterKind(v.rawDescs[off+34]) != VSK1FilterTokenFuse8 {
+	if kind != VSK1FilterTokenFuse8 {
 		return true
 	}
-	seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
-	return vsk1ProbeAllTokens(
-		vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount),
-		segLen, segCount, seed,
-		flags&VSK1ColHasFoldToASCII != 0,
-		tokens,
-	)
+	return vsk1ProbeAllTokens(fb, segLen, segCount, seed, flags&VSK1ColHasFoldToASCII != 0, tokens)
 }
 
 // MayContainAllTrigrams reports whether all required 3-byte trigrams of needle
@@ -347,24 +350,17 @@ func (v *VSK1View) MayContainAllTokens(leafID, colID int, tokens [][]byte) bool 
 // non-ASCII case-fold edge cases (e.g. Kelvin sign U+212A, long s U+017F).
 // Guaranteed zero false negatives and 0 allocs warm.
 func (v *VSK1View) MayContainAllTrigrams(leafID, colID int, needle []byte, caseInsensitive bool) bool {
-	if v == nil || leafID < 0 || leafID >= v.numLeaves || colID < 0 || colID >= v.numCols {
+	flags, kind, fb, segLen, segCount, seed, ok := v.textFilterMeta(leafID, colID)
+	if !ok {
 		return true
 	}
-	off := v.descOffset(leafID, colID)
-	flags := v.rawDescs[off+35]
 	if flags&VSK1ColAllNull != 0 {
 		return false
 	}
-	if VSK1FilterKind(v.rawDescs[off+34]) != VSK1FilterTrigramFuse8 {
+	if kind != VSK1FilterTrigramFuse8 {
 		return true
 	}
-	seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
-	return vsk1ProbeAllTrigrams(
-		vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount),
-		segLen, segCount, seed,
-		flags&VSK1ColHasFoldToASCII != 0,
-		needle, caseInsensitive,
-	)
+	return vsk1ProbeAllTrigrams(fb, segLen, segCount, seed, flags&VSK1ColHasFoldToASCII != 0, needle, caseInsensitive)
 }
 
 // MayContainLikePattern reports whether any text value in (leafID, colID) may
@@ -373,25 +369,20 @@ func (v *VSK1View) MayContainAllTrigrams(leafID, colID int, needle []byte, caseI
 // whole-word tokens for VSK1FilterTokenFuse8. Guaranteed zero false negatives
 // and 0 allocs warm.
 func (v *VSK1View) MayContainLikePattern(leafID, colID int, pattern []byte, caseInsensitive bool) bool {
-	if v == nil || leafID < 0 || leafID >= v.numLeaves || colID < 0 || colID >= v.numCols {
+	flags, kind, fb, segLen, segCount, seed, ok := v.textFilterMeta(leafID, colID)
+	if !ok {
 		return true
 	}
-	off := v.descOffset(leafID, colID)
-	flags := v.rawDescs[off+35]
 	if flags&VSK1ColAllNull != 0 {
 		return false
 	}
-	kind := VSK1FilterKind(v.rawDescs[off+34])
-	if kind != VSK1FilterTrigramFuse8 && kind != VSK1FilterTokenFuse8 {
-		return true
-	}
-	seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
-	fb := vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount)
-	hasFold := flags&VSK1ColHasFoldToASCII != 0
 	if kind == VSK1FilterTrigramFuse8 {
-		return vsk1ProbeLikeTrigrams(fb, segLen, segCount, seed, hasFold, pattern, caseInsensitive)
+		return vsk1ProbeLikeTrigrams(fb, segLen, segCount, seed, flags&VSK1ColHasFoldToASCII != 0, pattern, caseInsensitive)
 	}
-	return vsk1ProbeLikeTokens(fb, segLen, segCount, seed, hasFold, pattern, caseInsensitive)
+	if kind == VSK1FilterTokenFuse8 {
+		return vsk1ProbeLikeTokens(fb, segLen, segCount, seed, flags&VSK1ColHasFoldToASCII != 0, pattern, caseInsensitive)
+	}
+	return true
 }
 
 func vsk1ProbeAllTokens(
@@ -429,6 +420,28 @@ func vsk1SliceHasKOrS(b []byte) bool {
 	return false
 }
 
+func vsk1FeedTrigramByte(
+	fb []byte, segLen uint32, segCount uint16, seed uint32,
+	b byte, w0, w1, w2 *byte, runLen *int,
+) bool {
+	*w0, *w1, *w2 = *w1, *w2, b
+	*runLen++
+	return *runLen < 3 || vsk1ProbeFuse8(fb, segLen, segCount, seed, vsk1HashTrigramLower(*w0, *w1, *w2))
+}
+
+func vsk1FeedTrigramRune(
+	fb []byte, segLen uint32, segCount uint16, seed uint32,
+	r rune, enc *[utf8.UTFMax]byte, w0, w1, w2 *byte, runLen *int,
+) bool {
+	m := utf8.EncodeRune(enc[:], r)
+	for j := range m {
+		if !vsk1FeedTrigramByte(fb, segLen, segCount, seed, enc[j], w0, w1, w2, runLen) {
+			return false
+		}
+	}
+	return true
+}
+
 func vsk1ProbeAllTrigrams(
 	fb []byte, segLen uint32, segCount uint16, seed uint32,
 	hasFoldToASCII bool, needle []byte, caseInsensitive bool,
@@ -449,9 +462,7 @@ func vsk1ProbeAllTrigrams(
 		b := needle[i]
 		if b < 0x80 {
 			i++
-			w0, w1, w2 = w1, w2, b
-			runLen++
-			if runLen >= 3 && !vsk1ProbeFuse8(fb, segLen, segCount, seed, vsk1HashTrigramLower(w0, w1, w2)) {
+			if !vsk1FeedTrigramByte(fb, segLen, segCount, seed, b, &w0, &w1, &w2, &runLen) {
 				return false
 			}
 			continue
@@ -462,13 +473,8 @@ func vsk1ProbeAllTrigrams(
 			runLen = 0
 			continue
 		}
-		m := utf8.EncodeRune(enc[:], r)
-		for j := range m {
-			w0, w1, w2 = w1, w2, enc[j]
-			runLen++
-			if runLen >= 3 && !vsk1ProbeFuse8(fb, segLen, segCount, seed, vsk1HashTrigramLower(w0, w1, w2)) {
-				return false
-			}
+		if !vsk1FeedTrigramRune(fb, segLen, segCount, seed, r, &enc, &w0, &w1, &w2, &runLen) {
+			return false
 		}
 	}
 	return true
@@ -533,20 +539,13 @@ func vsk1ProbeLikeTrigrams(
 			continue
 		}
 		if r < 0x80 {
-			w0, w1, w2 = w1, w2, byte(r)
-			runLen++
-			if runLen >= 3 && !vsk1ProbeFuse8(fb, segLen, segCount, seed, vsk1HashTrigramLower(w0, w1, w2)) {
+			if !vsk1FeedTrigramByte(fb, segLen, segCount, seed, byte(r), &w0, &w1, &w2, &runLen) {
 				return false
 			}
 			continue
 		}
-		m := utf8.EncodeRune(enc[:], r)
-		for j := range m {
-			w0, w1, w2 = w1, w2, enc[j]
-			runLen++
-			if runLen >= 3 && !vsk1ProbeFuse8(fb, segLen, segCount, seed, vsk1HashTrigramLower(w0, w1, w2)) {
-				return false
-			}
+		if !vsk1FeedTrigramRune(fb, segLen, segCount, seed, r, &enc, &w0, &w1, &w2, &runLen) {
+			return false
 		}
 	}
 	return true
@@ -669,40 +668,39 @@ func EncodeTokenTrigramFilterInto(
 	hasFold := false
 	start := len(dst)
 	dst = slices.Grow(dst, vsk1TTHdrLen)[:start+vsk1TTHdrLen]
-	if wantTokens && len(values) > 0 {
-		hashes, fold := vsk1ExtractTokensInto(values, scratch)
+	encodeOne := func(want bool, extract func([][]byte, *VSK1TokenScratch) ([]uint64, bool), salt uint32, flag uint8) (uint32, uint16, uint32) {
+		if !want || len(values) == 0 {
+			return 0, 0, 0
+		}
+		hashes, fold := extract(values, scratch)
 		if fold {
 			hasFold = true
 		}
-		if len(hashes) > 0 {
-			if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(hashes, 0x544f4b4e, scratch); ok {
-				flags |= VSK1TTFlagHasToken
-				tokSegLen = sl
-				tokSegCount = sc
-				tokSeed = sd
-				dst = append(dst, fp...)
-			}
+		if len(hashes) == 0 {
+			return 0, 0, 0
 		}
+		if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(hashes, salt, scratch); ok {
+			flags |= flag
+			dst = append(dst, fp...)
+			return sl, sc, sd
+		}
+		return 0, 0, 0
 	}
-	if wantTrigrams && len(values) > 0 {
-		hashes, fold := vsk1ExtractTrigramsInto(values, scratch)
-		if fold {
-			hasFold = true
-		}
-		if len(hashes) > 0 {
-			if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(hashes, 0x54524947, scratch); ok {
-				flags |= VSK1TTFlagHasTrigram
-				triSegLen = sl
-				triSegCount = sc
-				triSeed = sd
-				dst = append(dst, fp...)
-			}
-		}
-	}
+	tokSegLen, tokSegCount, tokSeed = encodeOne(wantTokens, vsk1ExtractTokensInto, 0x544f4b4e, VSK1TTFlagHasToken)
+	triSegLen, triSegCount, triSeed = encodeOne(wantTrigrams, vsk1ExtractTrigramsInto, 0x54524947, VSK1TTFlagHasTrigram)
 	if hasFold {
 		flags |= VSK1TTFlagHasFoldToASCII
 	}
 
+	finalizeVTT1Header(dst, start, flags, tokSegLen, tokSegCount, tokSeed, triSegLen, triSegCount, triSeed)
+	return dst, nil
+}
+
+func finalizeVTT1Header(
+	dst []byte, start int, flags uint8,
+	tokSegLen uint32, tokSegCount uint16, tokSeed uint32,
+	triSegLen uint32, triSegCount uint16, triSeed uint32,
+) {
 	hdr := dst[start : start+vsk1TTHdrLen]
 	hdr[0] = vsk1TTMagic0
 	hdr[1] = vsk1TTMagic1
@@ -718,19 +716,15 @@ func EncodeTokenTrigramFilterInto(
 	binary.LittleEndian.PutUint32(hdr[16:20], tokSeed)
 	binary.LittleEndian.PutUint32(hdr[20:24], triSegLen)
 	binary.LittleEndian.PutUint32(hdr[24:28], triSeed)
-
 	sum := vsk1CRC32(hdr[:vsk1TTCRCOffset], dst[start+vsk1TTHdrLen:])
 	binary.LittleEndian.PutUint32(hdr[vsk1TTCRCOffset:vsk1TTHdrLen], sum)
-	return dst, nil
 }
 
 // DecodeTokenTrigramFilter strictly validates a VTT1 standalone token+trigram
 // trailer (magic, version, reserved bytes, flags, geometry, overflow-safe slice
 // bounds, and Castagnoli CRC32C) and returns a zero-copy immutable view.
 func DecodeTokenTrigramFilter(src []byte) (VSK1TokenTrigramView, error) {
-	if len(src) < vsk1TTHdrLen ||
-		src[0] != vsk1TTMagic0 || src[1] != vsk1TTMagic1 || src[2] != vsk1TTMagic2 || src[3] != vsk1TTMagic3 ||
-		src[4] != vsk1TTVersion {
+	if !vsk1CheckMagicHeader(src, vsk1TTHdrLen, vsk1TTMagic0, vsk1TTMagic1, vsk1TTMagic2, vsk1TTMagic3, vsk1TTVersion) {
 		return VSK1TokenTrigramView{}, ErrVSK1Corrupt
 	}
 	flags := src[5]

@@ -450,6 +450,28 @@ func (e *windowExecutor) prepareSharedScratch(shape windowExecutionShape, cancel
 	return nil
 }
 
+func (e *windowExecutor) nextPartitionEnd(
+	input *relationSpool,
+	partition []int,
+	start int,
+	cancel *CancelFlag,
+) (int, error) {
+	end := start + 1
+	for end < len(e.order) {
+		equal, err := input.windowPartitionEqual(
+			partition, e.order[start], e.order[end], cancel,
+		)
+		if err != nil {
+			return 0, err
+		}
+		if !equal {
+			break
+		}
+		end++
+	}
+	return end, nil
+}
+
 func (e *windowExecutor) walk(
 	input *relationSpool,
 	plan *windowPlan,
@@ -463,18 +485,9 @@ func (e *windowExecutor) walk(
 			return err
 		}
 		for start := 0; start < len(e.order); {
-			end := start + 1
-			for end < len(e.order) {
-				equal, err := input.windowPartitionEqual(
-					plan.partition, e.order[start], e.order[end], cancel,
-				)
-				if err != nil {
-					return err
-				}
-				if !equal {
-					break
-				}
-				end++
+			end, err := e.nextPartitionEnd(input, plan.partition, start, cancel)
+			if err != nil {
+				return err
 			}
 			if err := e.walkPartition(
 				input, plan.order, function, column, start, end, writer, cancel,
@@ -627,18 +640,15 @@ func (e *windowExecutor) walkPartition(
 		}
 	case windowCount:
 		if function.distinct {
-			return e.walkDistinct(
-				input, order, function, outputColumn, start, end, writer, cancel,
+			return e.walkSliding(
+				input, order, function, outputColumn, start, end, writer, true, cancel,
 			)
 		}
 		return e.walkCount(input, order, function, outputColumn, start, end, writer, cancel)
 	case windowSum, windowAvg:
-		if function.distinct {
-			return e.walkDistinct(
-				input, order, function, outputColumn, start, end, writer, cancel,
-			)
-		}
-		return e.walkExact(input, order, function, outputColumn, start, end, writer, cancel)
+		return e.walkSliding(
+			input, order, function, outputColumn, start, end, writer, function.distinct, cancel,
+		)
 	case windowMin, windowMax:
 		return e.walkExtreme(input, order, function, outputColumn, start, end, writer, cancel)
 	case windowFirstValue, windowLastValue, windowNthValue:

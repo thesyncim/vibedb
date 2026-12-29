@@ -101,10 +101,11 @@ const (
 // serves, the literal segments of its text, the capture discipline for the
 // spans between them, and the responder that answers it from the catalog.
 type catalogShape struct {
-	command  string
-	segments []string
-	capture  catalogCapture
-	respond  func(ctx *catalogAnswer, capture string) *fixedResult
+	command   string
+	segments  []string
+	capture   catalogCapture
+	respond   func(ctx *catalogAnswer, capture string) *fixedResult
+	emptyCols []column
 }
 
 // catalogShapes is the complete recognition table. It is a data table rather
@@ -123,6 +124,14 @@ func buildCatalogShapes() []catalogShape {
 			respond:  respond,
 		}
 	}
+	emptyShape := func(command, template string, capture catalogCapture, cols []column) catalogShape {
+		return catalogShape{
+			command:   command,
+			segments:  strings.Split(template, catalogMarker),
+			capture:   capture,
+			emptyCols: cols,
+		}
+	}
 	return []catalogShape{
 		shape(`\l`, psqlListDatabases, captureNone, (*catalogAnswer).listDatabases),
 		shape(`\dn`, psqlListSchemas, captureNone, (*catalogAnswer).listSchemas),
@@ -130,19 +139,41 @@ func buildCatalogShapes() []catalogShape {
 		shape(`\di`, psqlListIndexes, captureNone, (*catalogAnswer).listIndexes),
 		shape(`\d`, psqlListRelations, captureNone, (*catalogAnswer).listRelations),
 		shape(`\dv`, psqlListViews, captureNone, (*catalogAnswer).listViews),
-		shape(`\df`, psqlListFunctions, captureNone, (*catalogAnswer).listFunctions),
+		// There are no user-defined functions; empty shapes answer with column
+		// headers and zero rows so psql prints nothing rather than failing.
+		emptyShape(`\df`, psqlListFunctions, captureNone,
+			textCols("Schema", "Name", "Result data type", "Argument data types", "Type")),
 		shape(`\du`, psqlListRoles, captureNone, (*catalogAnswer).listRoles),
 		shape(`\d name: resolve oid`, psqlResolveOid, captureRelName, (*catalogAnswer).resolveOID),
 		shape(`\d name: pg_class row`, psqlTableDetail, captureOID, (*catalogAnswer).tableDetail),
 		shape(`\d name: pg_attribute rows`, psqlTableColumns, captureOID, (*catalogAnswer).tableColumns),
 		shape(`\d name: index list`, psqlTableIndexes, captureOID, (*catalogAnswer).tableIndexes),
-		shape(`\d name: foreign keys`, psqlTableForeignKeys, captureOID, (*catalogAnswer).tableForeignKeys),
-		shape(`\d name: referencing foreign keys`, psqlTableReferencedBy, captureOID, (*catalogAnswer).tableReferencedBy),
-		shape(`\d name: row policies`, psqlTablePolicies, captureOID, (*catalogAnswer).tablePolicies),
-		shape(`\d name: extended statistics`, psqlTableStatistics, captureOID, (*catalogAnswer).tableStatistics),
-		shape(`\d name: publications`, psqlTablePublications, captureOID, (*catalogAnswer).tablePublications),
-		shape(`\d name: inheritance parents`, psqlTableInheritanceParents, captureOID, (*catalogAnswer).tableInheritanceParents),
-		shape(`\d name: partition children`, psqlTablePartitionChildren, captureOID, (*catalogAnswer).tablePartitionChildren),
+		emptyShape(`\d name: foreign keys`, psqlTableForeignKeys, captureOID, []column{
+			{name: "sametable", typ: typeBool}, {name: "conname", typ: typeText},
+			{name: "condef", typ: typeText}, {name: "ontable", typ: typeText},
+		}),
+		emptyShape(`\d name: referencing foreign keys`, psqlTableReferencedBy, captureOID,
+			textCols("conname", "ontable", "condef")),
+		emptyShape(`\d name: row policies`, psqlTablePolicies, captureOID, []column{
+			{name: "polname", typ: typeText}, {name: "polpermissive", typ: typeBool},
+			{name: "roles", typ: typeText}, {name: "qual", typ: typeText},
+			{name: "withcheck", typ: typeText}, {name: "cmd", typ: typeText},
+		}),
+		emptyShape(`\d name: extended statistics`, psqlTableStatistics, captureOID, []column{
+			{name: "oid", typ: typeInt8}, {name: "stxrelid", typ: typeText},
+			{name: "nsp", typ: typeText}, {name: "stxname", typ: typeText},
+			{name: "columns", typ: typeText}, {name: "ndist_enabled", typ: typeBool},
+			{name: "deps_enabled", typ: typeBool}, {name: "mcv_enabled", typ: typeBool},
+			{name: "stxstattarget", typ: typeInt8},
+		}),
+		emptyShape(`\d name: publications`, psqlTablePublications, captureOID,
+			textCols("pubname", "rowfilter", "collist")),
+		emptyShape(`\d name: inheritance parents`, psqlTableInheritanceParents, captureOID,
+			textCols("inhparent")),
+		emptyShape(`\d name: partition children`, psqlTablePartitionChildren, captureOID, []column{
+			{name: "oid", typ: typeText}, {name: "relkind", typ: typeText},
+			{name: "inhdetachpending", typ: typeBool}, {name: "partbound", typ: typeText},
+		}),
 		shape(`JDBC tables public`, jdbcPublicTables, captureNone, (*catalogAnswer).jdbcPublicTables),
 	}
 }
@@ -342,6 +373,9 @@ func (s *session) catalogShim(
 		}
 		return s.virtualCatalogShim(text, check)
 	}
+	if shape.respond == nil {
+		return catalogResult(shape.emptyCols, fixedRows{}), true, nil
+	}
 	tables, err := s.sql.Tables(s.operationContext())
 	if err != nil {
 		return nil, false, nil
@@ -472,15 +506,6 @@ func (a *catalogAnswer) listViews(_ string) *fixedResult {
 		b.addAll("public", a.views[i].Name, "view", a.user)
 	}
 	return catalogResult(cols, b.materialize())
-}
-
-func (*catalogAnswer) listFunctions(string) *fixedResult {
-	// There are no user-defined functions, and pretending the built-in shim
-	// expressions are cataloged functions would invent oids for them.
-	return catalogResult(
-		textCols("Schema", "Name", "Result data type", "Argument data types", "Type"),
-		fixedRows{},
-	)
 }
 
 func (a *catalogAnswer) listRoles(_ string) *fixedResult {
@@ -671,55 +696,6 @@ func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 		b.addNull()
 	}
 	return catalogResult(cols, b.materialize())
-}
-
-// The remaining \d follow-up queries ask about catalogs that have no
-// counterpart here at all. Each answers with its column shape and zero rows —
-// the same result a bare PostgreSQL table produces — so psql prints nothing
-// rather than failing the whole \d.
-
-func (*catalogAnswer) tableForeignKeys(string) *fixedResult {
-	return catalogResult([]column{
-		{name: "sametable", typ: typeBool}, {name: "conname", typ: typeText},
-		{name: "condef", typ: typeText}, {name: "ontable", typ: typeText},
-	}, fixedRows{})
-}
-
-func (*catalogAnswer) tableReferencedBy(string) *fixedResult {
-	return catalogResult(textCols("conname", "ontable", "condef"), fixedRows{})
-}
-
-func (*catalogAnswer) tablePolicies(string) *fixedResult {
-	return catalogResult([]column{
-		{name: "polname", typ: typeText}, {name: "polpermissive", typ: typeBool},
-		{name: "roles", typ: typeText}, {name: "qual", typ: typeText},
-		{name: "withcheck", typ: typeText}, {name: "cmd", typ: typeText},
-	}, fixedRows{})
-}
-
-func (*catalogAnswer) tableStatistics(string) *fixedResult {
-	return catalogResult([]column{
-		{name: "oid", typ: typeInt8}, {name: "stxrelid", typ: typeText},
-		{name: "nsp", typ: typeText}, {name: "stxname", typ: typeText},
-		{name: "columns", typ: typeText}, {name: "ndist_enabled", typ: typeBool},
-		{name: "deps_enabled", typ: typeBool}, {name: "mcv_enabled", typ: typeBool},
-		{name: "stxstattarget", typ: typeInt8},
-	}, fixedRows{})
-}
-
-func (*catalogAnswer) tablePublications(string) *fixedResult {
-	return catalogResult(textCols("pubname", "rowfilter", "collist"), fixedRows{})
-}
-
-func (*catalogAnswer) tableInheritanceParents(string) *fixedResult {
-	return catalogResult(textCols("inhparent"), fixedRows{})
-}
-
-func (*catalogAnswer) tablePartitionChildren(string) *fixedResult {
-	return catalogResult([]column{
-		{name: "oid", typ: typeText}, {name: "relkind", typ: typeText},
-		{name: "inhdetachpending", typ: typeBool}, {name: "partbound", typ: typeText},
-	}, fixedRows{})
 }
 
 // pointerDisplayName renders a catalog RFC 6901 pointer the way its SQL

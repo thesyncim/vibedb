@@ -196,15 +196,11 @@ func OpenVSB1Into(raw []byte, dst *VSB1View) error {
 	return nil
 }
 
-// WriteVSB1FileAtomic writes a validated VSB1 byte slice via temp file + fsync +
-// atomic rename in path's parent directory.
-func WriteVSB1FileAtomic(path string, data []byte) error {
-	var check VSB1View
-	if err := OpenVSB1Into(data, &check); err != nil {
-		return err
-	}
+// WriteFileAtomic writes data to a temporary file in path's parent directory,
+// fsyncs it, and atomically renames it into place.
+func WriteFileAtomic(path, pattern string, data []byte) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".vsb1-*.tmp")
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
@@ -231,6 +227,16 @@ func WriteVSB1FileAtomic(path string, data []byte) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// WriteVSB1FileAtomic writes a validated VSB1 byte slice via temp file + fsync +
+// atomic rename in path's parent directory.
+func WriteVSB1FileAtomic(path string, data []byte) error {
+	var check VSB1View
+	if err := OpenVSB1Into(data, &check); err != nil {
+		return err
+	}
+	return WriteFileAtomic(path, ".vsb1-*.tmp", data)
 }
 
 // VSB1MmapFile owns a read-only mapping (or fallback slice) backing a VSB1View.

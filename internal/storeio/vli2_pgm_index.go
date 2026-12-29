@@ -388,6 +388,13 @@ func findSegAround(segBuf []byte, n, lo, hi, hint int, key uint64) int {
 	return findSegInSlice(segBuf, n, lo, hi, key)
 }
 
+func vli2LevelSpan(offsBuf, segBase []byte, lvl int) ([]byte, int) {
+	off := lvl * 4
+	s0 := binary.LittleEndian.Uint32(offsBuf[off : off+4])
+	s1 := binary.LittleEndian.Uint32(offsBuf[off+4 : off+8])
+	return segBase[int(s0)*vli2SegmentLen : int(s1)*vli2SegmentLen], int(s1 - s0)
+}
+
 // PredictUint64 returns guaranteed inclusive-lo, exclusive-hi bounds [lo, hi)
 // within [0, numKeys] such that lower_bound(keys, key) ∈ [lo, hi].
 // Executes with 0 B/op, 0 allocs/op.
@@ -411,21 +418,13 @@ func (v *VLI2View) PredictUint64(key uint64) (lo, hi int) {
 
 	// Top level: tiny bounded binary search.
 	topLvl := v.numLevels - 1
-	topOff := topLvl * 4
-	s0 := binary.LittleEndian.Uint32(offsBuf[topOff : topOff+4])
-	s1 := binary.LittleEndian.Uint32(offsBuf[topOff+4 : topOff+8])
-	topBuf := segBase[int(s0)*vli2SegmentLen : int(s1)*vli2SegmentLen]
-	topLen := int(s1 - s0)
+	topBuf, topLen := vli2LevelSpan(offsBuf, segBase, topLvl)
 	seg := vli2SegAt(topBuf, findSegInSlice(topBuf, topLen, 0, topLen, key))
 
 	// Descend levels top-1 .. 0 (each segment predicts the next level's segment index).
 	for lvl := topLvl - 1; lvl >= 0; lvl-- {
 		pred := seg.predict(key)
-		off := lvl * 4
-		l0 := binary.LittleEndian.Uint32(offsBuf[off : off+4])
-		l1 := binary.LittleEndian.Uint32(offsBuf[off+4 : off+8])
-		lvlLen := int(l1 - l0)
-		lvlBuf := segBase[int(l0)*vli2SegmentLen : int(l1)*vli2SegmentLen]
+		lvlBuf, lvlLen := vli2LevelSpan(offsBuf, segBase, lvl)
 		if lvlLen <= 1 {
 			seg = vli2SegAt(lvlBuf, 0)
 			continue
@@ -433,14 +432,8 @@ func (v *VLI2View) PredictUint64(key uint64) (lo, hi int) {
 		lvlLen64 := int64(lvlLen)
 		searchLo := int(vli2SubClamp(pred, eps+2, 0, lvlLen64))
 		searchHi := int(vli2AddClamp(pred, eps+2, 0, lvlLen64))
-		hint := pred
-		if hint < 0 {
-			hint = 0
-		} else if hint >= lvlLen64 {
-			hint = lvlLen64 - 1
-		}
-		idx := findSegAround(lvlBuf, lvlLen, searchLo, searchHi, int(hint), key)
-		seg = vli2SegAt(lvlBuf, idx)
+		hint := min(max(pred, 0), lvlLen64-1)
+		seg = vli2SegAt(lvlBuf, findSegAround(lvlBuf, lvlLen, searchLo, searchHi, int(hint), key))
 	}
 
 	// If numLevels == 1, seg is already from level 0.

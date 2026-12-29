@@ -156,19 +156,20 @@ func (snap *InMemSnapshot) GetDictBytes(col int, rowID uint32) ([]byte, bool) {
 
 var _ colview.TableReader = (*InMemSnapshot)(nil)
 
+var inMemColViewKinds = [...]colview.ColKind{
+	InMemColInt64:      colview.ColInt64,
+	InMemColFloat64:    colview.ColFloat64,
+	InMemColBool:       colview.ColBool,
+	InMemColDictString: colview.ColDictText,
+}
+
 func inMemColKindToView(k InMemColKind) colview.ColKind {
-	switch k {
-	case InMemColInt64:
-		return colview.ColInt64
-	case InMemColFloat64:
-		return colview.ColFloat64
-	case InMemColBool:
-		return colview.ColBool
-	case InMemColDictString:
-		return colview.ColDictText
-	default:
-		return colview.ColInvalid
+	if int(k) < len(inMemColViewKinds) {
+		if v := inMemColViewKinds[k]; v != 0 {
+			return v
+		}
 	}
+	return colview.ColInvalid
 }
 
 // AsColView exposes snap through the shared zero-allocation colview.TableReader
@@ -272,28 +273,23 @@ func (snap *InMemSnapshot) ColName(col int) string {
 
 // IsNull reports whether (col, row) is NULL, deleted, or out of bounds.
 func (snap *InMemSnapshot) IsNull(col, row int) bool {
-	if snap == nil || col < 0 || col >= len(snap.colSlot) || row < 0 || uint64(row) >= snap.totalRows {
+	if snap == nil || uint(col) >= uint(len(snap.colSlot)) || uint(row) >= uint(snap.totalRows) {
 		return true
 	}
-	st := &snap.stripes[uint64(row)>>inMemStripeShift]
-	r := row & inMemStripeMask
-	if !st.isLive(r) {
+	st, r, ok := snap.liveRow(col, row, snap.schema.Cols[col].Kind)
+	if !ok {
 		return true
 	}
 	slot := snap.colSlot[col]
 	switch snap.schema.Cols[col].Kind {
 	case InMemColInt64:
-		ic := &st.ints[slot]
-		return !inMemValid(ic.allValid, &ic.validity, r)
+		return !inMemValid(st.ints[slot].allValid, &st.ints[slot].validity, r)
 	case InMemColFloat64:
-		fc := &st.floats[slot]
-		return !inMemValid(fc.allValid, &fc.validity, r)
+		return !inMemValid(st.floats[slot].allValid, &st.floats[slot].validity, r)
 	case InMemColBool:
-		bc := &st.bools[slot]
-		return !inMemValid(bc.allValid, &bc.validity, r)
+		return !inMemValid(st.bools[slot].allValid, &st.bools[slot].validity, r)
 	case InMemColDictString:
-		dc := &st.dicts[slot]
-		return !inMemValid(dc.allValid, &dc.validity, r)
+		return !inMemValid(st.dicts[slot].allValid, &st.dicts[slot].validity, r)
 	default:
 		return true
 	}
@@ -498,52 +494,51 @@ func (t *InMemColumnarTable) NewBuilder() *InMemColumnarBuilder {
 	return b
 }
 
+func (b *InMemColumnarBuilder) markValid(validity *[inMemBitWords]uint64, col int, jsonOverhead int) int {
+	r := b.rowsInStripe
+	validity[r>>6] |= uint64(1) << uint(r&63)
+	b.rawJSONBytes += uint64(len(b.table.schema.Cols[col].Name) + jsonOverhead)
+	return r
+}
+
 // SetInt64 sets an int64 value for the current pending row.
 func (b *InMemColumnarBuilder) SetInt64(col int, v int64) {
 	slot := b.colSlot[col]
-	r := b.rowsInStripe
+	r := b.markValid(&b.curIntV[slot], col, 12)
 	b.curInts[slot][r] = v
-	b.curIntV[slot][r>>6] |= uint64(1) << uint(r&63)
 	if col == b.table.schema.PKCol {
 		b.pkKeys = append(b.pkKeys, v)
 	}
-	b.rawJSONBytes += uint64(len(b.table.schema.Cols[col].Name) + 12)
 }
 
 // SetFloat64 sets a float64 value for the current pending row.
 func (b *InMemColumnarBuilder) SetFloat64(col int, v float64) {
 	slot := b.colSlot[col]
-	r := b.rowsInStripe
+	r := b.markValid(&b.curFloatV[slot], col, 14)
 	b.curFloats[slot][r] = v
-	b.curFloatV[slot][r>>6] |= uint64(1) << uint(r&63)
-	b.rawJSONBytes += uint64(len(b.table.schema.Cols[col].Name) + 14)
 }
 
 // SetBool sets a boolean value for the current pending row.
 func (b *InMemColumnarBuilder) SetBool(col int, v bool) {
 	slot := b.colSlot[col]
-	r := b.rowsInStripe
+	r := b.markValid(&b.curBoolV[slot], col, 8)
 	if v {
 		b.curBools[slot][r>>6] |= uint64(1) << uint(r&63)
 	}
-	b.curBoolV[slot][r>>6] |= uint64(1) << uint(r&63)
-	b.rawJSONBytes += uint64(len(b.table.schema.Cols[col].Name) + 8)
 }
 
 // SetDictBytes sets a string/bytes value for the current pending row.
 func (b *InMemColumnarBuilder) SetDictBytes(col int, v []byte) {
 	slot := b.colSlot[col]
-	r := b.rowsInStripe
 	arena := b.curDictArena[slot]
 	if uint64(len(arena))+uint64(len(v)) > math.MaxUint32 {
 		panic(bytemap.ErrArenaOverflow)
 	}
+	r := b.markValid(&b.curDictV[slot], col, len(v)+6)
 	off := uint32(len(arena))
 	b.curDictArena[slot] = append(arena, v...)
 	b.curDictOff[slot][r] = off
 	b.curDictLen[slot][r] = uint32(len(v))
-	b.curDictV[slot][r>>6] |= uint64(1) << uint(r&63)
-	b.rawJSONBytes += uint64(len(b.table.schema.Cols[col].Name) + len(v) + 6)
 }
 
 // CommitRow finalizes the current row and flushes the stripe when full.

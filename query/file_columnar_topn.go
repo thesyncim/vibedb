@@ -682,33 +682,10 @@ func (p *plan) runFileColumnarTopN(
 		return true, scanErr
 	}
 
-	// Sort the <= k winners in exact ORDER BY order.
-	winners := sc.topN.slots
-	slices.SortFunc(winners, func(a, b int) int {
-		baseA := a * numOrder
-		baseB := b * numOrder
-		for i := 0; i < numOrder; i++ {
-			c := sc.topN.orderVals[baseA+i].compare(&sc.topN.orderVals[baseB+i], sc.topN.arena, sc.topN.arena, sc.topN.orderDirs[i])
-			if c != 0 {
-				return c
-			}
-		}
-		return 0
-	})
-
-	outRows := len(winners)
-	r := &e.Result
-	if err := r.prepare(p, outRows); err != nil {
+	outRows, err := p.emitColumnarTopNWinners(e, &sc.topN, sc.topN.slots)
+	if err != nil {
 		return true, err
 	}
-	numProj := len(p.columns)
-	for rowOut, slot := range winners {
-		pBase := slot * numProj
-		for ci := 0; ci < numProj; ci++ {
-			r.Columns[ci].Cells[rowOut] = sc.topN.projVals[pBase+ci].cell(sc.topN.arena, r)
-		}
-	}
-	r.RowCount = outRows
 
 	stats.Workers = workers
 	stats.RowsScanned = rowsScanned
@@ -719,6 +696,34 @@ func (p *plan) runFileColumnarTopN(
 	stats.ColumnarProjectedCols = len(projCols)
 	e.Stats = stats
 	return true, nil
+}
+
+func (p *plan) emitColumnarTopNWinners(e *Exec, h *columnarTopNHeap, winners []int) (int, error) {
+	numOrder := h.numOrder
+	slices.SortFunc(winners, func(a, b int) int {
+		baseA := a * numOrder
+		baseB := b * numOrder
+		for i := 0; i < numOrder; i++ {
+			if c := h.orderVals[baseA+i].compare(&h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i]); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+	outRows := len(winners)
+	r := &e.Result
+	if err := r.prepare(p, outRows); err != nil {
+		return 0, err
+	}
+	numProj := len(p.columns)
+	for rowOut, slot := range winners {
+		pBase := slot * numProj
+		for ci := range numProj {
+			r.Columns[ci].Cells[rowOut] = h.projVals[pBase+ci].cell(h.arena, r)
+		}
+	}
+	r.RowCount = outRows
+	return outRows, nil
 }
 
 func rowBeatsHeapRoot(

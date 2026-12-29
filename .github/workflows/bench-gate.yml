@@ -68,4 +68,4 @@ jobs:
         # cannot fail the job. See bench/gate/README.md.
         env:
           GATE_BASE: ${{ github.event.pull_request.base.sha }}
-        run: go run ./bench/gate
+        run: go -C bench run ./gate

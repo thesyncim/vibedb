@@ -293,43 +293,7 @@ func checkCatalogSize(catalog catalogFile) error {
 }
 
 func catalogSizeUpperBound(catalog catalogFile) (int, error) {
-	if catalog.ShardStore != nil {
-		if err := validateShardStoreIdentity(*catalog.ShardStore); err != nil {
-			return maxCatalogBytes + 1, fmt.Errorf(
-				"vibedb: invalid shard store identity: %w", err,
-			)
-		}
-	}
-	if catalog.ShardStoreFence != nil {
-		if catalog.ShardStore == nil {
-			return maxCatalogBytes + 1, errors.New(
-				"vibedb: shard store fence requires a shard store identity",
-			)
-		}
-		if err := validateShardStoreFence(*catalog.ShardStoreFence); err != nil {
-			return maxCatalogBytes + 1, fmt.Errorf(
-				"vibedb: invalid shard store fence: %w", err,
-			)
-		}
-	}
-	if err := validateReplicatedCatalog(catalog); err != nil {
-		return maxCatalogBytes + 1, fmt.Errorf(
-			"vibedb: invalid replicated shard store identity: %w", err,
-		)
-	}
-	if err := checkCatalogTableCount(catalog.Tables.len()); err != nil {
-		return maxCatalogBytes + 1, err
-	}
-	if err := checkCatalogViewCount(catalog.Views.len()); err != nil {
-		return maxCatalogBytes + 1, err
-	}
-	if err := checkCatalogPropertyGraphCount(catalog.PropertyGraphs.len()); err != nil {
-		return maxCatalogBytes + 1, err
-	}
-	if err := checkCatalogSequenceCount(catalog.Sequences.len()); err != nil {
-		return maxCatalogBytes + 1, err
-	}
-	if err := checkCatalogRoleCount(catalog.Roles.len()); err != nil {
+	if err := validateCatalogSizePreconditions(catalog); err != nil {
 		return maxCatalogBytes + 1, err
 	}
 	size := 256 + integrityEnvelopeHeaderBytes
@@ -341,16 +305,61 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 		size += part
 		return true
 	}
+	if err := addCatalogIdentitySize(catalog, add); err != nil {
+		return size, err
+	}
+	for name, meta := range catalog.Tables.all {
+		if err := addTableMetaSize(name, meta, add); err != nil {
+			return size, err
+		}
+	}
+	if err := addCatalogObjectsSize(catalog, add); err != nil {
+		return size, err
+	}
+	return size, nil
+}
+
+func validateCatalogSizePreconditions(catalog catalogFile) error {
 	if catalog.ShardStore != nil {
-		if !add(encodedJSONStringBytes(string(catalog.ShardStore.Distribution)) +
-			encodedJSONStringBytes(string(catalog.ShardStore.Shard)) + 512) {
-			return size, catalogSizeError(size)
+		if err := validateShardStoreIdentity(*catalog.ShardStore); err != nil {
+			return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
 		}
 	}
 	if catalog.ShardStoreFence != nil {
-		if !add(256) {
-			return size, catalogSizeError(size)
+		if catalog.ShardStore == nil {
+			return errors.New("vibedb: shard store fence requires a shard store identity")
 		}
+		if err := validateShardStoreFence(*catalog.ShardStoreFence); err != nil {
+			return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
+		}
+	}
+	if err := validateReplicatedCatalog(catalog); err != nil {
+		return fmt.Errorf("vibedb: invalid replicated shard store identity: %w", err)
+	}
+	if err := checkCatalogTableCount(catalog.Tables.len()); err != nil {
+		return err
+	}
+	if err := checkCatalogViewCount(catalog.Views.len()); err != nil {
+		return err
+	}
+	if err := checkCatalogPropertyGraphCount(catalog.PropertyGraphs.len()); err != nil {
+		return err
+	}
+	if err := checkCatalogSequenceCount(catalog.Sequences.len()); err != nil {
+		return err
+	}
+	return checkCatalogRoleCount(catalog.Roles.len())
+}
+
+func addCatalogIdentitySize(catalog catalogFile, add func(int) bool) error {
+	if catalog.ShardStore != nil {
+		if !add(encodedJSONStringBytes(string(catalog.ShardStore.Distribution)) +
+			encodedJSONStringBytes(string(catalog.ShardStore.Shard)) + 512) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+	}
+	if catalog.ShardStoreFence != nil && !add(256) {
+		return catalogSizeError(maxCatalogBytes + 1)
 	}
 	if catalog.ReplicatedShardStore != nil {
 		r := catalog.ReplicatedShardStore
@@ -374,174 +383,150 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			encodedJSONStringBytes(r.UserTable) +
 			encodedJSONStringBytes(r.UserStorage) +
 			primaryKeyBytes + relationBytes + 4096) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
-	if catalog.ReplicatedApply != nil {
-		if !add(catalog.ReplicatedApply.sizeBound()) {
-			return size, catalogSizeError(size)
+	if catalog.ReplicatedApply != nil && !add(catalog.ReplicatedApply.sizeBound()) {
+		return catalogSizeError(maxCatalogBytes + 1)
+	}
+	if catalog.ReplicatedChildApply != nil && !add(catalog.ReplicatedChildApply.sizeBound()) {
+		return catalogSizeError(maxCatalogBytes + 1)
+	}
+	return nil
+}
+
+func addStringSliceSize(values []string, perItem int, add func(int) bool) bool {
+	for _, value := range values {
+		if !add(encodedJSONStringBytes(value) + perItem) {
+			return false
 		}
 	}
-	if catalog.ReplicatedChildApply != nil {
-		if !add(catalog.ReplicatedChildApply.sizeBound()) {
-			return size, catalogSizeError(size)
-		}
+	return true
+}
+
+func addTableMetaSize(name string, meta *tableMeta, add func(int) bool) error {
+	if !add(encodedJSONStringBytes(name) + catalogTableOverhead) {
+		return catalogSizeError(maxCatalogBytes + 1)
 	}
-	for name, meta := range catalog.Tables.all {
-		if !add(encodedJSONStringBytes(name) + catalogTableOverhead) {
-			return size, catalogSizeError(size)
+	if meta == nil {
+		return nil
+	}
+	if !add(encodedJSONStringBytes(meta.PrimaryKey)) ||
+		!add(encodedJSONStringBytes(meta.Storage)+32) {
+		return catalogSizeError(maxCatalogBytes + 1)
+	}
+	if meta.Schema != nil {
+		if !add(256) {
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
-		if meta == nil {
-			continue
-		}
-		if !add(encodedJSONStringBytes(meta.PrimaryKey)) {
-			return size, catalogSizeError(size)
-		}
-		if !add(encodedJSONStringBytes(meta.Storage) + 32) {
-			return size, catalogSizeError(size)
-		}
-		if meta.Schema != nil {
-			if !add(256) {
-				return size, catalogSizeError(size)
-			}
-			for i := range meta.Schema.Fields {
-				f := &meta.Schema.Fields[i]
-				part := encodedJSONStringBytes(f.Path) + encodedJSONStringBytes(f.DefaultSQL) +
-					encodedJSONStringBytes(f.Identity) + encodedJSONStringBytes(f.IdentitySequence) +
-					encodedJSONStringBytes(f.GeneratedExpr) + encodedJSONStringBytes(f.SQLType) + 256
-				if !add(part) {
-					return size, catalogSizeError(size)
-				}
-			}
-		}
-		for i := range meta.Indexes {
-			index := &meta.Indexes[i]
-			part := encodedJSONStringBytes(index.Name) + 256
-			if index.Unique {
-				part += len(`,"unique":true`)
-			}
-			if index.Method != "" {
-				part += len(`,"method":""`) + len(index.Method)
-			}
+		for i := range meta.Schema.Fields {
+			f := &meta.Schema.Fields[i]
+			part := encodedJSONStringBytes(f.Path) + encodedJSONStringBytes(f.DefaultSQL) +
+				encodedJSONStringBytes(f.Identity) + encodedJSONStringBytes(f.IdentitySequence) +
+				encodedJSONStringBytes(f.GeneratedExpr) + encodedJSONStringBytes(f.SQLType) + 256
 			if !add(part) {
-				return size, catalogSizeError(size)
-			}
-			for _, path := range index.Paths {
-				if !add(encodedJSONStringBytes(path) + 64) {
-					return size, catalogSizeError(size)
-				}
-			}
-		}
-		for _, tr := range meta.Triggers {
-			if !add(encodedJSONStringBytes(tr.Name) + encodedJSONStringBytes(tr.Function) + encodedJSONStringBytes(tr.Predicate) + encodedJSONStringBytes(tr.Message) + encodedJSONStringBytes(tr.Body) + 64) {
-				return size, catalogSizeError(size)
-			}
-		}
-		for _, chk := range meta.Checks {
-			if !add(encodedJSONStringBytes(chk) + 32) {
-				return size, catalogSizeError(size)
-			}
-		}
-		for _, chkName := range meta.CheckNames {
-			if !add(encodedJSONStringBytes(chkName) + 32) {
-				return size, catalogSizeError(size)
-			}
-		}
-		for i := range meta.ForeignKeys {
-			fk := &meta.ForeignKeys[i]
-			part := encodedJSONStringBytes(fk.Name) +
-				encodedJSONStringBytes(fk.RefTable) +
-				encodedJSONStringBytes(fk.OnDelete) +
-				encodedJSONStringBytes(fk.OnUpdate) + 256
-			if !add(part) {
-				return size, catalogSizeError(size)
-			}
-			for _, col := range fk.Columns {
-				if !add(encodedJSONStringBytes(col) + 32) {
-					return size, catalogSizeError(size)
-				}
-			}
-			for _, col := range fk.RefColumns {
-				if !add(encodedJSONStringBytes(col) + 32) {
-					return size, catalogSizeError(size)
-				}
-			}
-		}
-		if mv := meta.MaterializedView; mv != nil {
-			if !add(encodedJSONStringBytes(mv.Query) + 256) {
-				return size, catalogSizeError(size)
-			}
-			for _, values := range [...][]string{mv.Columns, mv.Outputs} {
-				for _, value := range values {
-					if !add(encodedJSONStringBytes(value) + 32) {
-						return size, catalogSizeError(size)
-					}
-				}
-			}
-		}
-		if st := meta.Stats; st != nil {
-			if !add(256) {
-				return size, catalogSizeError(size)
-			}
-			for i := range st.Columns {
-				col := &st.Columns[i]
-				part := encodedJSONStringBytes(col.Name) +
-					encodedJSONStringBytes(col.MinJSON) +
-					encodedJSONStringBytes(col.MaxJSON) + 256
-				if !add(part) {
-					return size, catalogSizeError(size)
-				}
-			}
-		}
-		if p := meta.Partitioning; p != nil {
-			part := encodedJSONStringBytes(p.KeyColumn) +
-				encodedJSONStringBytes(p.KeyType) +
-				encodedJSONStringBytes(p.DefaultChild) +
-				encodedJSONStringBytes(p.Parent) + 256
-			for _, s := range p.ClusterBy {
-				part += encodedJSONStringBytes(s) + 8
-			}
-			for _, s := range p.SkipColumns {
-				part += encodedJSONStringBytes(s) + 8
-			}
-			if !add(part) {
-				return size, catalogSizeError(size)
-			}
-			for i := range p.Children {
-				ch := &p.Children[i]
-				cpart := encodedJSONStringBytes(ch.Name) +
-					encodedJSONStringBytes(ch.Lower) +
-					encodedJSONStringBytes(ch.Upper) + 128
-				if !add(cpart) {
-					return size, catalogSizeError(size)
-				}
+				return catalogSizeError(maxCatalogBytes + 1)
 			}
 		}
 	}
+	for i := range meta.Indexes {
+		index := &meta.Indexes[i]
+		part := encodedJSONStringBytes(index.Name) + 256
+		if index.Unique {
+			part += len(`,"unique":true`)
+		}
+		if index.Method != "" {
+			part += len(`,"method":""`) + len(index.Method)
+		}
+		if !add(part) || !addStringSliceSize(index.Paths, 64, add) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+	}
+	for _, tr := range meta.Triggers {
+		if !add(encodedJSONStringBytes(tr.Name) + encodedJSONStringBytes(tr.Function) + encodedJSONStringBytes(tr.Predicate) + encodedJSONStringBytes(tr.Message) + encodedJSONStringBytes(tr.Body) + 64) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+	}
+	if !addStringSliceSize(meta.Checks, 32, add) || !addStringSliceSize(meta.CheckNames, 32, add) {
+		return catalogSizeError(maxCatalogBytes + 1)
+	}
+	for i := range meta.ForeignKeys {
+		fk := &meta.ForeignKeys[i]
+		part := encodedJSONStringBytes(fk.Name) +
+			encodedJSONStringBytes(fk.RefTable) +
+			encodedJSONStringBytes(fk.OnDelete) +
+			encodedJSONStringBytes(fk.OnUpdate) + 256
+		if !add(part) || !addStringSliceSize(fk.Columns, 32, add) || !addStringSliceSize(fk.RefColumns, 32, add) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+	}
+	if mv := meta.MaterializedView; mv != nil {
+		if !add(encodedJSONStringBytes(mv.Query)+256) ||
+			!addStringSliceSize(mv.Columns, 32, add) ||
+			!addStringSliceSize(mv.Outputs, 32, add) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+	}
+	if st := meta.Stats; st != nil {
+		if !add(256) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+		for i := range st.Columns {
+			col := &st.Columns[i]
+			part := encodedJSONStringBytes(col.Name) +
+				encodedJSONStringBytes(col.MinJSON) +
+				encodedJSONStringBytes(col.MaxJSON) + 256
+			if !add(part) {
+				return catalogSizeError(maxCatalogBytes + 1)
+			}
+		}
+	}
+	if p := meta.Partitioning; p != nil {
+		part := encodedJSONStringBytes(p.KeyColumn) +
+			encodedJSONStringBytes(p.KeyType) +
+			encodedJSONStringBytes(p.DefaultChild) +
+			encodedJSONStringBytes(p.Parent) + 256
+		for _, s := range p.ClusterBy {
+			part += encodedJSONStringBytes(s) + 8
+		}
+		for _, s := range p.SkipColumns {
+			part += encodedJSONStringBytes(s) + 8
+		}
+		if !add(part) {
+			return catalogSizeError(maxCatalogBytes + 1)
+		}
+		for i := range p.Children {
+			ch := &p.Children[i]
+			cpart := encodedJSONStringBytes(ch.Name) +
+				encodedJSONStringBytes(ch.Lower) +
+				encodedJSONStringBytes(ch.Upper) + 128
+			if !add(cpart) {
+				return catalogSizeError(maxCatalogBytes + 1)
+			}
+		}
+	}
+	return nil
+}
+
+func addCatalogObjectsSize(catalog catalogFile, add func(int) bool) error {
 	for name, meta := range catalog.Views.all {
 		if !add(encodedJSONStringBytes(name) + 512) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 		if meta == nil {
 			continue
 		}
-		if !add(encodedJSONStringBytes(meta.Query) + 256) {
-			return size, catalogSizeError(size)
-		}
-		for _, values := range [...][]string{
-			meta.Columns, meta.Outputs,
-			meta.ViewDependencies, meta.TableDependencies,
-		} {
-			for _, value := range values {
-				if !add(encodedJSONStringBytes(value) + 32) {
-					return size, catalogSizeError(size)
-				}
-			}
+		if !add(encodedJSONStringBytes(meta.Query)+256) ||
+			!addStringSliceSize(meta.Columns, 32, add) ||
+			!addStringSliceSize(meta.Outputs, 32, add) ||
+			!addStringSliceSize(meta.ViewDependencies, 32, add) ||
+			!addStringSliceSize(meta.TableDependencies, 32, add) {
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
 	for name, meta := range catalog.PropertyGraphs.all {
 		if !add(encodedJSONStringBytes(name) + 256) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 		if meta == nil {
 			continue
@@ -551,50 +536,43 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			encodedJSONStringBytes(meta.Source) + encodedJSONStringBytes(meta.Target) +
 			encodedJSONStringBytes(meta.EdgeAlias) + encodedJSONStringBytes(meta.EdgeWhere) + 256
 		if !add(part) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
 	if !add(settingsCatalogSizeBound(catalog.Settings)) {
-		return size, catalogSizeError(size)
+		return catalogSizeError(maxCatalogBytes + 1)
 	}
 	for name, meta := range catalog.Sequences.all {
 		if !add(encodedJSONStringBytes(name) + 512) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
-		if meta == nil {
-			continue
-		}
-		if !add(encodedJSONStringBytes(meta.OwnerTable) + encodedJSONStringBytes(meta.OwnerColumn) + 256) {
-			return size, catalogSizeError(size)
+		if meta != nil && !add(encodedJSONStringBytes(meta.OwnerTable)+encodedJSONStringBytes(meta.OwnerColumn)+256) {
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
 	for name, meta := range catalog.Roles.all {
 		if !add(encodedJSONStringBytes(name) + 512) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 		if meta == nil {
 			continue
 		}
-		if !add(encodedJSONStringBytes(meta.PasswordHash) + encodedJSONStringBytes(meta.ValidUntil)) {
-			return size, catalogSizeError(size)
-		}
-		for _, parent := range meta.InRoles {
-			if !add(encodedJSONStringBytes(parent) + 32) {
-				return size, catalogSizeError(size)
-			}
+		if !add(encodedJSONStringBytes(meta.PasswordHash)+encodedJSONStringBytes(meta.ValidUntil)) ||
+			!addStringSliceSize(meta.InRoles, 32, add) {
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
 	for role, tableGrants := range catalog.Grants.all {
 		if !add(encodedJSONStringBytes(role) + 64) {
-			return size, catalogSizeError(size)
+			return catalogSizeError(maxCatalogBytes + 1)
 		}
 		for tbl := range tableGrants.all {
 			if !add(encodedJSONStringBytes(tbl) + 32) {
-				return size, catalogSizeError(size)
+				return catalogSizeError(maxCatalogBytes + 1)
 			}
 		}
 	}
-	return size, nil
+	return nil
 }
 
 func (apply *replicatedApplyMeta) sizeBound() int {

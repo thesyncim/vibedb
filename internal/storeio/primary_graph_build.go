@@ -250,6 +250,14 @@ func (layout *TabletLayout) stagePrimaryTablet(
 	if anchorPagesCount == 0 || anchorPagesCount > SegmentedTabletRouterMaxPages {
 		return PageRef{}, fmt.Errorf("%w: primary anchor count", ErrInvalidWrite)
 	}
+	if contiguous, ok := sink.(interface{ EnsureContiguousBuildBytes(uint64) error }); ok {
+		need := uint64(anchorPagesCount)*uint64(SegmentedTabletRouterAnchorPageBytes) +
+			uint64(GlobalTabletCatalogLocatorBytes) +
+			uint64(GlobalTabletCatalogTabletBytes)
+		if err := contiguous.EnsureContiguousBuildBytes(need); err != nil {
+			return PageRef{}, err
+		}
+	}
 	var (
 		anchorPagesBuf [SegmentedTabletRouterMaxPages]PrimaryGraphBuildPage
 		anchorRefsBuf  [SegmentedTabletRouterMaxPages]PageRef
@@ -364,14 +372,9 @@ func buildPrimaryCatalog(
 	sink PrimaryGraphBuildSink,
 	tablets []primaryCatalogChild,
 ) (PageRef, error) {
-	leafFanout := GlobalTabletCatalogWorstCaseFanout(
-		GlobalTabletCatalogNodeBytes, CommonPrimaryLeafMaxKeyBytes,
-	)
-	rootFanout := GlobalTabletCatalogWorstCaseFanout(
-		GlobalTabletCatalogRootBytes, CommonPrimaryLeafMaxKeyBytes,
-	)
-	if leafFanout == 0 || rootFanout == 0 {
-		return PageRef{}, fmt.Errorf("%w: primary catalog geometry", ErrInvalidWrite)
+	leafFanout, rootFanout, err := primaryCatalogFanouts()
+	if err != nil {
+		return PageRef{}, err
 	}
 	var (
 		leafStack   [4]primaryCatalogChild
@@ -397,6 +400,14 @@ func buildPrimaryCatalog(
 	if len(rootChildren) > rootFanout {
 		return PageRef{}, fmt.Errorf("%w: primary catalog root capacity", ErrInvalidWrite)
 	}
+	return stagePrimaryCatalogRoot(sink, rootChildLevel, rootChildren)
+}
+
+func stagePrimaryCatalogRoot(
+	sink PrimaryGraphBuildSink,
+	rootChildLevel GlobalTabletCatalogNodeLevel,
+	rootChildren []primaryCatalogChild,
+) (PageRef, error) {
 	rootPage, err := sink.AllocatePage(
 		PagePrimaryCatalog, primaryCatalogRootExtent(len(rootChildren)),
 		GlobalTabletCatalogRootLogicalID,
@@ -447,47 +458,14 @@ func buildPrimaryCatalogLevel(
 	} else {
 		result = make([]primaryCatalogChild, count)
 	}
-	var entriesStack [16]GlobalTabletCatalogNodeEntry
 	for pageID := range count {
 		first := pageID * fanout
 		last := min(first+fanout, len(children))
-		logicalID, ok := GlobalTabletCatalogCatalogLeafLogicalID(uint32(pageID))
-		if level == GlobalTabletCatalogBranch {
-			logicalID, ok = GlobalTabletCatalogCatalogBranchLogicalID(uint32(pageID))
-		}
-		if !ok {
-			return nil, fmt.Errorf("%w: primary catalog logical ID", ErrInvalidWrite)
-		}
-		page, err := sink.AllocatePage(
-			PagePrimaryCatalog, GlobalTabletCatalogNodeBytes, logicalID,
-		)
+		child, err := stagePrimaryCatalogWindow(sink, level, uint32(pageID), children[first:last])
 		if err != nil {
 			return nil, err
 		}
-		childKind := PageTabletRoute
-		childLength := uint32(GlobalTabletCatalogTabletBytes)
-		if level == GlobalTabletCatalogBranch {
-			childKind = PagePrimaryCatalog
-			childLength = GlobalTabletCatalogNodeBytes
-		}
-		if _, err := EncodeGlobalTabletCatalogNode(
-			page.Bytes(),
-			GlobalTabletCatalogNodeHeader{
-				StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-				LogicalID: logicalID, PageID: uint32(pageID), Level: level,
-				Kind: PagePrimaryCatalog, ChildKind: childKind,
-				ChildLength: childLength, Bounds: primaryCatalogBounds(sink),
-			},
-			primaryCatalogEntriesInto(entriesStack[:0], children[first:last]),
-		); err != nil {
-			return nil, err
-		}
-		if err := page.Stage(); err != nil {
-			return nil, err
-		}
-		result[pageID] = primaryCatalogChild{
-			floor: children[first].floor, id: uint32(pageID), ref: page.Ref(),
-		}
+		result[pageID] = child
 	}
 	return result, nil
 }

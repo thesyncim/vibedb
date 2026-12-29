@@ -11,17 +11,25 @@ import (
 	"github.com/thesyncim/vibekit/pageio"
 )
 
-// CreateTxnMarker mints a fresh decision log at path and returns it open only
-// after the complete creation fence is durable.
-func CreateTxnMarker(path string, opts TxnMarkerOptions) (*TxnMarker, error) {
+func openTxnMarkerRoot(path string) (*os.Root, string, error) {
 	if path == "" {
-		return nil, fmt.Errorf("%w: empty decision log path", ErrInvalidWrite)
+		return nil, "", fmt.Errorf("%w: empty decision log path", ErrInvalidWrite)
 	}
 	sourceDir, err := canonicalTxnMarkerDir(path)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	root, err := os.OpenRoot(sourceDir)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, sourceDir, nil
+}
+
+// CreateTxnMarker mints a fresh decision log at path and returns it open only
+// after the complete creation fence is durable.
+func CreateTxnMarker(path string, opts TxnMarkerOptions) (*TxnMarker, error) {
+	root, sourceDir, err := openTxnMarkerRoot(path)
 	if err != nil {
 		return nil, err
 	}
@@ -192,14 +200,7 @@ func createTxnMarkerInRoot(
 // A checksum-authenticated invalid header slot fails closed rather than falling
 // back to an older epoch.
 func OpenTxnMarker(path string, opts TxnMarkerOptions) (*TxnMarker, *TxnDecisions, error) {
-	if path == "" {
-		return nil, nil, fmt.Errorf("%w: empty decision log path", ErrInvalidWrite)
-	}
-	sourceDir, err := canonicalTxnMarkerDir(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	root, err := os.OpenRoot(sourceDir)
+	root, sourceDir, err := openTxnMarkerRoot(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -213,14 +214,7 @@ func OpenTxnMarker(path string, opts TxnMarkerOptions) (*TxnMarker, *TxnDecision
 func InspectTxnMarker(
 	path string,
 ) (*TxnMarkerInspection, *TxnDecisions, error) {
-	if path == "" {
-		return nil, nil, fmt.Errorf("%w: empty decision log path", ErrInvalidWrite)
-	}
-	sourceDir, err := canonicalTxnMarkerDir(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	root, err := os.OpenRoot(sourceDir)
+	root, sourceDir, err := openTxnMarkerRoot(path)
 	if err != nil {
 		return nil, nil, err
 	}

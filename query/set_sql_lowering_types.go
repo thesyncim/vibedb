@@ -429,6 +429,24 @@ func (r *statementSetSQL) resolveSetSQLBinary(
 	return resolved, nil
 }
 
+func setSQLSelectOutputPosition(tree *sqlast.SelectStmt, column int, paramOnly bool) int {
+	if tree == nil || column < 0 || column >= len(tree.Columns) {
+		return 0
+	}
+	output := &tree.Columns[column]
+	expr := output.Scalar
+	if expr == nil {
+		return output.Pos
+	}
+	if expr.Kind == sqlast.ScalarCast && expr.TypedConstant {
+		return expr.TargetPos
+	}
+	if expr.Kind == sqlast.ScalarLiteral && (!paramOnly || expr.Value.Kind == sqlast.OperandParam) {
+		return expr.Value.Pos
+	}
+	return expr.Pos
+}
+
 func (r *statementSetSQL) setSQLSourceColumnPosition(
 	source setSQLLowered,
 	column int,
@@ -444,19 +462,7 @@ func (r *statementSetSQL) setSQLSourceColumnPosition(
 		if entry.index >= 0 && entry.index < len(r.leaves) {
 			tree := r.leaves[entry.index].tree
 			if tree != nil && column >= 0 && column < len(tree.Columns) {
-				output := &tree.Columns[column]
-				expr := output.Scalar
-				if expr == nil {
-					return output.Pos
-				}
-				if expr.Kind == sqlast.ScalarCast && expr.TypedConstant {
-					return expr.TargetPos
-				}
-				if expr.Kind == sqlast.ScalarLiteral &&
-					expr.Value.Kind == sqlast.OperandParam {
-					return expr.Value.Pos
-				}
-				return expr.Pos
+				return setSQLSelectOutputPosition(tree, column, true)
 			}
 		}
 	case setSQLValuesSource:

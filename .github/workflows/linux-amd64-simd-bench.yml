@@ -80,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/linux-amd64-simd-bench"
-          go run ./bench/scale \
+          go -C bench run ./scale \
             -rows=40000 \
             -cache-mb=8 \
             -payload-bytes=1024 \

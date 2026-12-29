@@ -28,44 +28,21 @@ func (v *DictBSIView) CountDistinct(mask *RoaringView, sc *BSITopKScratch) uint6
 		return 0
 	}
 
-	words := (card + 63) >> 6
-	if cap(sc.seenBits) < words {
-		sc.seenBits = make([]uint64, words)
-	}
-	seen := sc.seenBits[:words]
-	clear(seen)
-
+	seen := sc.prepSeenBits(card)
 	bw := v.bsi.BitWidth()
 	sc.ensureGrpSlices(bw)
 	minID := uint64(v.bsi.MinBound())
 	var distinct uint64
 
-	nChunks := v.bsi.ebm.Chunks()
-	for ci := range nChunks {
+	for ci := range v.bsi.ebm.Chunks() {
 		if distinct == uint64(card) {
 			break
 		}
-		key, eKind, eCard, eCount, eData := v.bsi.ebm.chunkMeta(ci)
-		var root []byte
-		var rootCnt int
-		if mask != nil {
-			mBM := resolveChunkBM(&sc.maskBM, mask, key, &sc.arrScratch)
-			if mBM == nil {
-				continue
-			}
-			eBM := fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
-			rootCnt = rpBitmapAndInto(sc.tmpBM[:], eBM, mBM)
-			if rootCnt == 0 {
-				continue
-			}
-			root = sc.tmpBM[:]
-		} else {
-			root = fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
-			rootCnt = int(eCard)
+		key, root, rootCnt := loadRootChunkBM(&sc.ebmBM, &sc.maskBM, &v.bsi.ebm, ci, mask, &sc.arrScratch)
+		if rootCnt == 0 {
+			continue
 		}
-		for b := range bw {
-			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.bsi.slices[b], key, &sc.arrScratch)
-		}
+		resolveSliceBMs(sc.grpPtrs, sc.grpBM, v.bsi.slices, key, &sc.arrScratch)
 		countDistinctRecurse(root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, seen, card, &distinct)
 	}
 	return distinct
@@ -258,9 +235,7 @@ func evalBSIRangeChunkBM(curBM *[8192]byte, v *BSIView, key uint16, loVal, hiVal
 
 	bw := v.BitWidth()
 	sc.ensureGrpSlices(bw)
-	for b := range bw {
-		sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.slices[b], key, &sc.arrScratch)
-	}
+	resolveSliceBMs(sc.grpPtrs, sc.grpBM, v.slices, key, &sc.arrScratch)
 	if loU == hiU {
 		for b := bw - 1; b >= 0; b-- {
 			sb := sc.grpPtrs[b]
@@ -368,24 +343,13 @@ func evalBSIInChunkBM(curBM *[8192]byte, v *BSIView, key uint16, ids []int64, sc
 		return 0
 	}
 	bw := v.BitWidth()
-	minBound := v.MinBound()
-	maxBound := v.MaxBound()
-	minU := uint64(minBound)
-	keys := sc.dictKeys[:0]
-	for _, id := range ids {
-		if id < minBound || id > maxBound {
-			continue
-		}
-		keys = append(keys, uint64(id)-minU)
-	}
+	keys := appendMappedInKeys(sc.dictKeys, ids, v.MinBound(), v.MaxBound(), false)
 	sc.dictKeys = keys
 	if len(keys) == 0 {
 		return 0
 	}
 	sc.ensureGrpSlices(bw)
-	for b := range bw {
-		sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.slices[b], key, &sc.arrScratch)
-	}
+	resolveSliceBMs(sc.grpPtrs, sc.grpBM, v.slices, key, &sc.arrScratch)
 	clear(sc.compOut[:])
 	hasAny := false
 	inChunkBMRecurse(keys, curBM[:], bw-1, sc.grpPtrs, sc.lvlBM, &sc.compOut, &hasAny)
@@ -395,6 +359,22 @@ func evalBSIInChunkBM(curBM *[8192]byte, v *BSIView, key uint16, ids []int64, sc
 	cnt := rpBitmapPopCount(sc.compOut[:])
 	if cnt > 0 {
 		copy(curBM[:], sc.compOut[:])
+	}
+	return cnt
+}
+
+func evalCompoundChunk(cand *[8192]byte, key uint16, dictPreds []CompoundDictPred, intPreds []CompoundIntPred, cnt int, sc *BSITopKScratch) int {
+	for i := range dictPreds {
+		cnt = evalDictChunkBM(cand, key, &dictPreds[i], sc)
+		if cnt == 0 {
+			return 0
+		}
+	}
+	for i := range intPreds {
+		cnt = evalBSIRangeChunkBM(cand, intPreds[i].View, key, intPreds[i].Lo, intPreds[i].Hi, sc)
+		if cnt == 0 {
+			return 0
+		}
 	}
 	return cnt
 }
@@ -421,70 +401,44 @@ func CompoundCountSum(
 			return 0, 0, false, true
 		}
 	}
-	// Pick driver EBM from the first predicate (or agg).
 	var driver *RoaringView
-	if len(dictPreds) > 0 {
+	switch {
+	case len(dictPreds) > 0:
 		driver = dictPreds[0].View.bsi.EBM()
-	} else if len(intPreds) > 0 {
+	case len(intPreds) > 0:
 		driver = intPreds[0].View.EBM()
-	} else if agg != nil {
+	case agg != nil:
 		driver = agg.EBM()
-	} else {
+	default:
 		return 0, 0, false, true
 	}
 	if driver.Count() == 0 {
 		return 0, 0, false, true
 	}
 	sumOK = true
-	nChunks := driver.Chunks()
-	var aggEBM []byte
-	var aggBW int
 	var aggMin int64
 	if agg != nil && agg.ebm.Count() > 0 {
-		aggBW = agg.BitWidth()
 		aggMin = agg.MinBound()
-		sc.ensureSlices(aggBW)
+		sc.ensureSlices(agg.BitWidth())
 	}
-
 	var accHi int64
 	var accLo uint64
-	for ci := range nChunks {
-		key, dKind, dCard, dCount, dData := driver.chunkMeta(ci)
-		bm := fillChunkBM(&sc.candBM, dKind, dCard, dCount, dData, &sc.arrScratch)
-		copy(sc.candBM[:], bm)
-		cnt := int(dCard)
-
-		for i := range dictPreds {
-			cnt = evalDictChunkBM(&sc.candBM, key, &dictPreds[i], sc)
-			if cnt == 0 {
-				break
-			}
-		}
-		if cnt == 0 {
-			continue
-		}
-		for i := range intPreds {
-			cnt = evalBSIRangeChunkBM(&sc.candBM, intPreds[i].View, key, intPreds[i].Lo, intPreds[i].Hi, sc)
-			if cnt == 0 {
-				break
-			}
-		}
+	for ci := range driver.Chunks() {
+		key, cnt := loadMaskedChunkBM(&sc.candBM, &sc.ebmBM, &sc.maskBM, driver, ci, nil, &sc.arrScratch)
+		cnt = evalCompoundChunk(&sc.candBM, key, dictPreds, intPreds, cnt, sc)
 		if cnt == 0 {
 			continue
 		}
 		matchCount += uint64(cnt)
-		if agg != nil && aggBW >= 0 && agg.ebm.Count() > 0 {
-			aggEBM = resolveChunkBM(&sc.ebmBM, &agg.ebm, key, &sc.arrScratch)
+		if agg != nil && agg.ebm.Count() > 0 {
+			aggEBM := resolveChunkBM(&sc.ebmBM, &agg.ebm, key, &sc.arrScratch)
 			if aggEBM != nil {
-				for b := range aggBW {
-					sc.slicePtrs[b] = resolveChunkBM(&sc.sliceBM[b], &agg.slices[b], key, &sc.arrScratch)
-				}
+				resolveSliceBMs(sc.slicePtrs, sc.sliceBM, agg.slices, key, &sc.arrScratch)
 				cHi, cLo, cnn, cok := sumChunkBM128Raw(sc.candBM[:], aggEBM, aggMin, sc.slicePtrs)
 				if !cok {
 					sumOK = false
 				} else if cnn {
 					sumNonNull = true
-					// Exact 128-bit accumulation across chunks to avoid false intermediate overflow.
 					newLo, carry := bits.Add64(accLo, cLo, 0)
 					accLo = newLo
 					accHi += cHi + int64(carry)
@@ -517,52 +471,22 @@ func CompoundCountDistinct(
 		sc = &BSITopKScratch{}
 	}
 	card := int(target.card)
-	words := (card + 63) >> 6
-	if cap(sc.seenBits) < words {
-		sc.seenBits = make([]uint64, words)
-	}
-	seen := sc.seenBits[:words]
-	clear(seen)
-
+	seen := sc.prepSeenBits(card)
 	driver := target.bsi.EBM()
 	bw := target.bsi.BitWidth()
-	sc.ensureSlices(bw)
+	sc.ensureGrpSlices(bw)
 	minID := uint64(target.bsi.MinBound())
 	var distinct uint64
-
-	nChunks := driver.Chunks()
-	for ci := range nChunks {
+	for ci := range driver.Chunks() {
 		if distinct == uint64(card) {
 			break
 		}
-		key, dKind, dCard, dCount, dData := driver.chunkMeta(ci)
-		bm := fillChunkBM(&sc.candBM, dKind, dCard, dCount, dData, &sc.arrScratch)
-		copy(sc.candBM[:], bm)
-		cnt := int(dCard)
-
-		for i := range dictPreds {
-			cnt = evalDictChunkBM(&sc.candBM, key, &dictPreds[i], sc)
-			if cnt == 0 {
-				break
-			}
-		}
+		key, cnt := loadMaskedChunkBM(&sc.candBM, &sc.ebmBM, &sc.maskBM, driver, ci, nil, &sc.arrScratch)
+		cnt = evalCompoundChunk(&sc.candBM, key, dictPreds, intPreds, cnt, sc)
 		if cnt == 0 {
 			continue
 		}
-		for i := range intPreds {
-			cnt = evalBSIRangeChunkBM(&sc.candBM, intPreds[i].View, key, intPreds[i].Lo, intPreds[i].Hi, sc)
-			if cnt == 0 {
-				break
-			}
-		}
-		if cnt == 0 {
-			continue
-		}
-		// Materialize target slices only for surviving chunks.
-		sc.ensureGrpSlices(bw)
-		for b := range bw {
-			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &target.bsi.slices[b], key, &sc.arrScratch)
-		}
+		resolveSliceBMs(sc.grpPtrs, sc.grpBM, target.bsi.slices, key, &sc.arrScratch)
 		countDistinctRecurse(sc.candBM[:], cnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, seen, card, &distinct)
 	}
 	return distinct

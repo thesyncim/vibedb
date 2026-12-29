@@ -175,12 +175,10 @@ func nextAdaptiveJournalCapacity(current, needed, maxCap, sector uint64) (uint64
 	if target < needed {
 		target = needed
 	}
-	if remainder := target % sector; remainder != 0 {
-		var ok bool
-		target, ok = checkedSizeAdd(target, sector-remainder, maxCap)
-		if !ok {
-			target = maxCap
-		}
+	if aligned, ok := alignRecoveryUp(target, maxCap, sector); ok {
+		target = aligned
+	} else {
+		target = maxCap
 	}
 	return target, target >= needed && target <= maxCap && target%sector == 0
 }
@@ -223,20 +221,7 @@ func (rj *RecoveryJournal) PromoteAdaptiveToFixedCapacity(powerSafe bool) error 
 	next.InitialCapacity = 0
 	next.MaxCapacity = 0
 	next.RecycleCount++
-	slot := rj.headerSlot ^ 1
-	if err := rj.writeHeader(slot, next); err != nil {
-		return err
-	}
-	sync := rj.journalSync
-	if powerSafe {
-		sync = rj.journalDataSync
-	}
-	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
-		return err
-	}
-	rj.header = next
-	rj.headerSlot = slot
-	return nil
+	return rj.commitHeader(next, powerSafe, false)
 }
 func (rj *RecoveryJournal) capacityLimit() uint64 {
 	if rj.windowEnded {
@@ -249,6 +234,10 @@ func (rj *RecoveryJournal) capacityLimit() uint64 {
 }
 
 func (rj *RecoveryJournal) ensureAppendCapacity(end uint64) error {
+	return rj.ensureAppendCapacityWith(end, rj.adaptivePowerSafe)
+}
+
+func (rj *RecoveryJournal) ensureAppendCapacityWith(end uint64, powerSafe bool) error {
 	if end <= rj.header.Capacity {
 		return nil
 	}
@@ -261,7 +250,7 @@ func (rj *RecoveryJournal) ensureAppendCapacity(end uint64) error {
 	if !ok {
 		return ErrRecoveryJournalFull
 	}
-	return rj.GrowCapacity(target, rj.adaptivePowerSafe)
+	return rj.GrowCapacity(target, powerSafe)
 }
 
 func (rj *RecoveryJournal) writeHeader(slot uint32, header RecoveryJournalHeader) error {
@@ -322,12 +311,10 @@ func (rj *RecoveryJournal) RaiseAdaptiveFloor(target uint64, powerSafe bool) err
 	if sector == 0 || target <= rj.header.Capacity {
 		return nil
 	}
-	if remainder := target % sector; remainder != 0 {
-		var ok bool
-		target, ok = checkedSizeAdd(target, sector-remainder, rj.header.MaxCapacity)
-		if !ok {
-			target = rj.header.MaxCapacity
-		}
+	if aligned, ok := alignRecoveryUp(target, rj.header.MaxCapacity, sector); ok {
+		target = aligned
+	} else {
+		target = rj.header.MaxCapacity
 	}
 	if target <= rj.header.Capacity {
 		return nil
@@ -394,16 +381,9 @@ func (rj *RecoveryJournal) GrowCapacity(
 	if sector == 0 || minimum > RecoveryJournalMaxCapacityBytes {
 		return fmt.Errorf("%w: journal growth capacity", ErrInvalidWrite)
 	}
-	if remainder := minimum % sector; remainder != 0 {
-		var ok bool
-		minimum, ok = checkedSizeAdd(
-			minimum,
-			sector-remainder,
-			RecoveryJournalMaxCapacityBytes,
-		)
-		if !ok {
-			return fmt.Errorf("%w: journal growth capacity", ErrInvalidWrite)
-		}
+	minimum, ok := alignRecoveryUp(minimum, RecoveryJournalMaxCapacityBytes, sector)
+	if !ok {
+		return fmt.Errorf("%w: journal growth capacity", ErrInvalidWrite)
 	}
 	// Growth publishes through the same alternating recycle generation as a
 	// header recycle. Refuse exhaustion before preallocation: growing the file
@@ -432,20 +412,7 @@ func (rj *RecoveryJournal) GrowCapacity(
 		next.InitialCapacity = max(next.InitialCapacity, rj.adaptiveWorkingCapacity)
 	}
 	next.RecycleCount++
-	slot := rj.headerSlot ^ 1
-	if err := rj.writeHeader(slot, next); err != nil {
-		return err
-	}
-	sync := rj.journalSync
-	if powerSafe {
-		sync = rj.journalDataSync
-	}
-	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
-		return err
-	}
-	rj.header = next
-	rj.headerSlot = slot
-	return nil
+	return rj.commitHeader(next, powerSafe, false)
 }
 
 // zeroNewSpace writes the file's new space once. A file system marks reserved
@@ -488,19 +455,12 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 		return fmt.Errorf("%w: cannot shrink non-empty recovery journal", ErrInvalidWrite)
 	}
 	sector := uint64(rj.header.SectorSize)
-	if sector == 0 || target == 0 || target > RecoveryJournalMaxCapacityBytes {
+	if target == 0 {
 		return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
 	}
-	if remainder := target % sector; remainder != 0 {
-		var ok bool
-		target, ok = checkedSizeAdd(
-			target,
-			sector-remainder,
-			RecoveryJournalMaxCapacityBytes,
-		)
-		if !ok {
-			return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
-		}
+	target, ok := alignRecoveryUp(target, RecoveryJournalMaxCapacityBytes, sector)
+	if !ok {
+		return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
 	}
 	if target >= rj.header.Capacity {
 		return nil

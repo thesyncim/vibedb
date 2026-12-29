@@ -60,7 +60,7 @@ func containerAndCount(kA RoaringKind, nA int, dA []byte, kB RoaringKind, nB int
 	}
 	switch {
 	case kA == RoaringArray && kB == RoaringArray:
-		return rpArrayAndCountU16(dA, nA, dB, nB)
+		return rpArrayAndCountScalar(dA, nA, dB, nB)
 	case kA == RoaringArray && kB == RoaringBitmap:
 		cnt := 0
 		for i := range nA {
@@ -115,9 +115,7 @@ func bitmapRunAndCount(bmp []byte, runs []byte, nR int) int {
 }
 
 func bitmapRangePopCount(bmp []byte, s, e uint32) int {
-	w0, w1 := int(s>>6), int(e>>6)
-	m0 := ^uint64(0) << (s & 63)
-	m1 := ^uint64(0) >> (63 - (e & 63))
+	w0, w1, m0, m1 := bitmapRangeBounds(s, e)
 	if w0 == w1 {
 		return bits.OnesCount64(binary.LittleEndian.Uint64(bmp[w0*8:]) & m0 & m1)
 	}
@@ -125,8 +123,7 @@ func bitmapRangePopCount(bmp []byte, s, e uint32) int {
 	for wi := w0 + 1; wi < w1; wi++ {
 		cnt += bits.OnesCount64(binary.LittleEndian.Uint64(bmp[wi*8:]))
 	}
-	cnt += bits.OnesCount64(binary.LittleEndian.Uint64(bmp[w1*8:]) & m1)
-	return cnt
+	return cnt + bits.OnesCount64(binary.LittleEndian.Uint64(bmp[w1*8:])&m1)
 }
 
 func runRunAndCount(a []byte, nA int, b []byte, nB int) int {
@@ -306,6 +303,23 @@ func (sc *RoaringScratch) copyContainer(key uint16, kind RoaringKind, card uint3
 	sc.dirBuf = appendVRP1Dir(sc.dirBuf, key, kind, uint16(card-1), elemCount, off)
 }
 
+func (sc *RoaringScratch) finishArrayOut(key uint16, out []uint16) int {
+	sc.arrOut = out
+	if len(out) == 0 {
+		return 0
+	}
+	sc.emitOptimalFromArray(key, out)
+	return len(out)
+}
+
+func (sc *RoaringScratch) finishBitmapOut(key uint16, card int) int {
+	if card == 0 {
+		return 0
+	}
+	sc.emitOptimalFromBitmap(key, sc.bmpOut[:], card)
+	return card
+}
+
 func (sc *RoaringScratch) emitContainerAnd(key uint16, kA RoaringKind, nA int, dA []byte, kB RoaringKind, nB int, dB []byte) int {
 	if kA > kB {
 		kA, kB = kB, kA
@@ -314,13 +328,7 @@ func (sc *RoaringScratch) emitContainerAnd(key uint16, kA RoaringKind, nA int, d
 	}
 	switch {
 	case kA == RoaringArray && kB == RoaringArray:
-		out := rpArrayAndU16Into(sc.arrOut[:0], dA, nA, dB, nB)
-		sc.arrOut = out
-		if len(out) == 0 {
-			return 0
-		}
-		sc.emitOptimalFromArray(key, out)
-		return len(out)
+		return sc.finishArrayOut(key, rpArrayAndU16IntoScalar(sc.arrOut[:0], dA, nA, dB, nB))
 	case kA == RoaringArray && kB == RoaringBitmap:
 		out := sc.arrOut[:0]
 		for i := range nA {
@@ -329,12 +337,7 @@ func (sc *RoaringScratch) emitContainerAnd(key uint16, kA RoaringKind, nA int, d
 				out = append(out, x)
 			}
 		}
-		sc.arrOut = out
-		if len(out) == 0 {
-			return 0
-		}
-		sc.emitOptimalFromArray(key, out)
-		return len(out)
+		return sc.finishArrayOut(key, out)
 	case kA == RoaringArray && kB == RoaringRun:
 		out := sc.arrOut[:0]
 		ir := 0
@@ -356,19 +359,9 @@ func (sc *RoaringScratch) emitContainerAnd(key uint16, kA RoaringKind, nA int, d
 				break
 			}
 		}
-		sc.arrOut = out
-		if len(out) == 0 {
-			return 0
-		}
-		sc.emitOptimalFromArray(key, out)
-		return len(out)
+		return sc.finishArrayOut(key, out)
 	case kA == RoaringBitmap && kB == RoaringBitmap:
-		card := rpBitmapAndInto(sc.bmpOut[:], dA, dB)
-		if card == 0 {
-			return 0
-		}
-		sc.emitOptimalFromBitmap(key, sc.bmpOut[:], card)
-		return card
+		return sc.finishBitmapOut(key, rpBitmapAndInto(sc.bmpOut[:], dA, dB))
 	case kA == RoaringBitmap && kB == RoaringRun:
 		clear(sc.bmpOut[:])
 		card := 0
@@ -377,11 +370,7 @@ func (sc *RoaringScratch) emitContainerAnd(key uint16, kA RoaringKind, nA int, d
 			re := rs + uint32(binary.LittleEndian.Uint16(dB[i*4+2:]))
 			card += copyBitmapRange(sc.bmpOut[:], dA, rs, re)
 		}
-		if card == 0 {
-			return 0
-		}
-		sc.emitOptimalFromBitmap(key, sc.bmpOut[:], card)
-		return card
+		return sc.finishBitmapOut(key, card)
 	case kA == RoaringRun && kB == RoaringRun:
 		runs := sc.runsOut[:0]
 		card := 0
@@ -471,12 +460,7 @@ func (sc *RoaringScratch) emitContainerOr(key uint16, kA RoaringKind, nA int, dA
 
 func (sc *RoaringScratch) emitContainerAndNot(key uint16, kA RoaringKind, nA int, dA []byte, kB RoaringKind, nB int, dB []byte) int {
 	if kA == RoaringBitmap && kB == RoaringBitmap {
-		card := rpBitmapAndNotInto(sc.bmpOut[:], dA, dB)
-		if card == 0 {
-			return 0
-		}
-		sc.emitOptimalFromBitmap(key, sc.bmpOut[:], card)
-		return card
+		return sc.finishBitmapOut(key, rpBitmapAndNotInto(sc.bmpOut[:], dA, dB))
 	}
 	if kA == RoaringArray && kB == RoaringArray {
 		out := sc.arrOut[:0]
@@ -491,58 +475,42 @@ func (sc *RoaringScratch) emitContainerAndNot(key uint16, kA RoaringKind, nA int
 			}
 			ia++
 		}
-		sc.arrOut = out
-		if len(out) == 0 {
-			return 0
-		}
-		sc.emitOptimalFromArray(key, out)
-		return len(out)
+		return sc.finishArrayOut(key, out)
 	}
 	clear(sc.bmpOut[:])
-	orIntoBitmap(sc.bmpOut[:], kA, nA, dA)
-	andNotFromBitmap(sc.bmpOut[:], kB, nB, dB)
-	card := rpBitmapPopCount(sc.bmpOut[:])
-	if card == 0 {
-		return 0
+	applyToBitmap(sc.bmpOut[:], kA, nA, dA, true)
+	applyToBitmap(sc.bmpOut[:], kB, nB, dB, false)
+	return sc.finishBitmapOut(key, rpBitmapPopCount(sc.bmpOut[:]))
+}
+
+func applyToBitmap(dst []byte, k RoaringKind, n int, d []byte, set bool) {
+	switch k {
+	case RoaringBitmap:
+		if set {
+			rpBitmapOrInto(dst, dst, d)
+		} else {
+			rpBitmapAndNotInto(dst, dst, d)
+		}
+	case RoaringArray:
+		for i := range n {
+			x := binary.LittleEndian.Uint16(d[i*2:])
+			if set {
+				dst[x>>3] |= 1 << (x & 7)
+			} else {
+				dst[x>>3] &^= 1 << (x & 7)
+			}
+		}
+	case RoaringRun:
+		for i := range n {
+			rs := uint32(binary.LittleEndian.Uint16(d[i*4:]))
+			re := rs + uint32(binary.LittleEndian.Uint16(d[i*4+2:]))
+			updateBitmapRange(dst, rs, re, set)
+		}
 	}
-	sc.emitOptimalFromBitmap(key, sc.bmpOut[:], card)
-	return card
 }
 
 func orIntoBitmap(dst []byte, k RoaringKind, n int, d []byte) {
-	switch k {
-	case RoaringBitmap:
-		rpBitmapOrInto(dst, dst, d)
-	case RoaringArray:
-		for i := range n {
-			x := binary.LittleEndian.Uint16(d[i*2:])
-			dst[x>>3] |= 1 << (x & 7)
-		}
-	case RoaringRun:
-		for i := range n {
-			rs := uint32(binary.LittleEndian.Uint16(d[i*4:]))
-			re := rs + uint32(binary.LittleEndian.Uint16(d[i*4+2:]))
-			setBitmapRange(dst, rs, re)
-		}
-	}
-}
-
-func andNotFromBitmap(dst []byte, k RoaringKind, n int, d []byte) {
-	switch k {
-	case RoaringBitmap:
-		rpBitmapAndNotInto(dst, dst, d)
-	case RoaringArray:
-		for i := range n {
-			x := binary.LittleEndian.Uint16(d[i*2:])
-			dst[x>>3] &^= 1 << (x & 7)
-		}
-	case RoaringRun:
-		for i := range n {
-			rs := uint32(binary.LittleEndian.Uint16(d[i*4:]))
-			re := rs + uint32(binary.LittleEndian.Uint16(d[i*4+2:]))
-			clearBitmapRange(dst, rs, re)
-		}
-	}
+	applyToBitmap(dst, k, n, d, true)
 }
 
 func bitmapRangeBounds(s, e uint32) (w0, w1 int, m0, m1 uint64) {
@@ -576,8 +544,6 @@ func updateBitmapRange(dst []byte, s, e uint32, set bool) {
 }
 
 func setBitmapRange(dst []byte, s, e uint32) { updateBitmapRange(dst, s, e, true) }
-
-func clearBitmapRange(dst []byte, s, e uint32) { updateBitmapRange(dst, s, e, false) }
 
 func copyBitmapRange(dst, src []byte, s, e uint32) int {
 	w0, w1, m0, m1 := bitmapRangeBounds(s, e)

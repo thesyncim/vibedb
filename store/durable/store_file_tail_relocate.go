@@ -538,6 +538,30 @@ func (c *Table) stageTailRelocatedTabletLocked(
 	return tabletPage.Ref(), locator, retiredLocator, nil
 }
 
+func (c *Table) rewriteTailCatalogNode(
+	tx *storeio.WriteTransaction,
+	generation uint64,
+	node storeio.GlobalTabletCatalogNodeView,
+	logicalID uint64,
+	pageBytes uint32,
+	childID uint32,
+	childRef storeio.PageRef,
+) (storeio.PageRef, error) {
+	page, err := tx.AllocateLow(storeio.PagePrimaryCatalog, pageBytes, logicalID)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	if _, err = node.RewriteHandle(
+		page.Bytes(), generation, c.primaryMutationBounds(tx), childID, childRef,
+	); err != nil {
+		return storeio.PageRef{}, err
+	}
+	if err = page.Stage(); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return page.Ref(), nil
+}
+
 func (c *Table) stageTailRelocatedCatalogPathLocked(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
@@ -574,60 +598,29 @@ func (c *Table) stageTailRelocatedCatalogPathLocked(
 	if err != nil {
 		return storeio.PageRef{}, false, err
 	}
-	catalogPage, err := tx.AllocateLow(
-		storeio.PagePrimaryCatalog,
-		storeio.GlobalTabletCatalogNodeBytes,
-		path.catalogLease.Header().LogicalID,
+	catalogRef, err := c.rewriteTailCatalogNode(
+		tx, generation, path.catalog, path.catalogLease.Header().LogicalID,
+		storeio.GlobalTabletCatalogNodeBytes, path.tabletRoute.ID, tabletRef,
 	)
 	if err != nil {
 		return storeio.PageRef{}, false, err
 	}
-	if _, err = path.catalog.RewriteHandle(
-		catalogPage.Bytes(), generation, c.primaryMutationBounds(tx),
-		path.tabletRoute.ID, tabletRef,
-	); err != nil {
-		return storeio.PageRef{}, false, err
-	}
-	if err = catalogPage.Stage(); err != nil {
-		return storeio.PageRef{}, false, err
-	}
-	childID := path.catalogRoute.ID
-	childRef := catalogPage.Ref()
+	childID, childRef := path.catalogRoute.ID, catalogRef
 	if path.hasBranch {
-		branchPage, allocateErr := tx.AllocateLow(
-			storeio.PagePrimaryCatalog,
-			storeio.GlobalTabletCatalogNodeBytes,
-			path.branchLease.Header().LogicalID,
+		branchRef, allocateErr := c.rewriteTailCatalogNode(
+			tx, generation, path.branch, path.branchLease.Header().LogicalID,
+			storeio.GlobalTabletCatalogNodeBytes, path.catalogRoute.ID, catalogRef,
 		)
 		if allocateErr != nil {
 			return storeio.PageRef{}, false, allocateErr
 		}
-		if _, err = path.branch.RewriteHandle(
-			branchPage.Bytes(), generation, c.primaryMutationBounds(tx),
-			path.catalogRoute.ID, catalogPage.Ref(),
-		); err != nil {
-			return storeio.PageRef{}, false, err
-		}
-		if err = branchPage.Stage(); err != nil {
-			return storeio.PageRef{}, false, err
-		}
-		childID = path.rootRoute.ID
-		childRef = branchPage.Ref()
+		childID, childRef = path.rootRoute.ID, branchRef
 	}
-	rootPage, err := tx.AllocateLow(
-		storeio.PagePrimaryCatalog,
-		state.root.PrimaryRoot.Length,
-		state.root.PrimaryRoot.LogicalID,
+	rootRef, err := c.rewriteTailCatalogNode(
+		tx, generation, path.root, state.root.PrimaryRoot.LogicalID,
+		state.root.PrimaryRoot.Length, childID, childRef,
 	)
 	if err != nil {
-		return storeio.PageRef{}, false, err
-	}
-	if _, err = path.root.RewriteHandle(
-		rootPage.Bytes(), generation, c.primaryMutationBounds(tx), childID, childRef,
-	); err != nil {
-		return storeio.PageRef{}, false, err
-	}
-	if err = rootPage.Stage(); err != nil {
 		return storeio.PageRef{}, false, err
 	}
 	if !router.CanUpdateLeaf(plan.route, nextLeaf, generation) {
@@ -639,9 +632,9 @@ func (c *Table) stageTailRelocatedCatalogPathLocked(
 		nextLeaf.Offset+uint64(nextLeaf.Length),
 		anchorPage.Ref().Offset+uint64(anchorPage.Ref().Length),
 		tabletRef.Offset+uint64(tabletRef.Length),
-		catalogPage.Ref().Offset+uint64(catalogPage.Ref().Length),
+		catalogRef.Offset+uint64(catalogRef.Length),
 		childRef.Offset+uint64(childRef.Length),
-		rootPage.Ref().Offset+uint64(rootPage.Ref().Length),
+		rootRef.Offset+uint64(rootRef.Length),
 	)
 	if retiredLocator != (storeio.PageRef{}) {
 		newMaxEnd = max(newMaxEnd, locator.Offset+uint64(locator.Length))
@@ -652,7 +645,7 @@ func (c *Table) stageTailRelocatedCatalogPathLocked(
 	if err = c.retireTailRelocatedCatalogPagesLocked(state, path, ovReloc, retiredLocator); err != nil {
 		return storeio.PageRef{}, false, err
 	}
-	return rootPage.Ref(), false, nil
+	return rootRef, false, nil
 }
 
 func (c *Table) retireTailRelocatedCatalogPagesLocked(

@@ -351,11 +351,8 @@ func (destination *relationSpool) materializeRecursiveDefinitionResult(
 			}
 		}
 	}
-	charge = relationSpoolRetainedBytes(rows, columns, payload)
-	if charge == math.MaxInt64 {
-		return 0, ErrRecursiveSize
-	}
-	if err = frame.intermediate.reserve(resource, charge); err != nil {
+	charge, err = beginRecursiveSpool(destination, frame, cancel, rows, columns, payload, resource, true)
+	if err != nil {
 		return 0, err
 	}
 	reserved := charge
@@ -366,12 +363,6 @@ func (destination *relationSpool) materializeRecursiveDefinitionResult(
 			charge = 0
 		}
 	}()
-	if err = cancel.err(); err != nil {
-		return 0, err
-	}
-	if err = destination.begin(rows, columns, payload); err != nil {
-		return 0, err
-	}
 	for column := 0; column < columns; column++ {
 		for row := 0; row < rows; row++ {
 			if err = cancel.checkpoint(row); err != nil {
@@ -402,16 +393,10 @@ func (d *statementRecursiveDefinition) releaseExecution() {
 	clear(d.arguments)
 }
 
-func (d *statementRecursiveDefinition) release() {
-	if d == nil {
-		return
-	}
-	d.runtime.Release()
-	if d.definition != nil && d.definition.recursiveDefinition == d {
-		d.definition.recursiveDefinition = nil
-	}
-	anchor, recursive := d.anchor, d.recursive
-	anchorStmt, recursiveStmt := d.anchorStmt, d.recursiveStmt
+func releaseRecursiveTermPair(
+	anchor, recursive *RecursiveCTEStatementTerm,
+	anchorStmt, recursiveStmt *Statement,
+) {
 	if anchor != nil {
 		anchor.Release()
 	}
@@ -424,5 +409,16 @@ func (d *statementRecursiveDefinition) release() {
 	if recursiveStmt != nil && recursiveStmt != anchorStmt {
 		recursiveStmt.Release()
 	}
+}
+
+func (d *statementRecursiveDefinition) release() {
+	if d == nil {
+		return
+	}
+	d.runtime.Release()
+	if d.definition != nil && d.definition.recursiveDefinition == d {
+		d.definition.recursiveDefinition = nil
+	}
+	releaseRecursiveTermPair(d.anchor, d.recursive, d.anchorStmt, d.recursiveStmt)
 	*d = statementRecursiveDefinition{}
 }

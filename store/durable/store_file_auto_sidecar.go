@@ -730,116 +730,21 @@ func (s *Snapshot) discoverAutoSidecarOptions() (SidecarBundleOptions, bool) {
 }
 
 func skipAutoJSONWS(b []byte, i int) int {
-	for i < len(b) {
-		switch b[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
+	return storeio.SkipJSONWS(b, i)
 }
 
 func scanAutoJSONString(b []byte, i int) (end int, hasEsc bool, ok bool) {
-	if i >= len(b) || b[i] != '"' {
-		return 0, false, false
-	}
-	for j := i + 1; j < len(b); j++ {
-		c := b[j]
-		if c == '"' {
-			return j + 1, hasEsc, true
-		}
-		if c == '\\' {
-			hasEsc = true
-			j++
-			if j >= len(b) {
-				return 0, false, false
-			}
-			continue
-		}
-		if c < 0x20 {
-			return 0, false, false
-		}
-	}
-	return 0, false, false
+	return storeio.ScanJSONString(b, i, len(b), true)
 }
 
 func skipAutoJSONValue(b []byte, i int) (int, bool) {
-	i = skipAutoJSONWS(b, i)
-	if i >= len(b) {
-		return 0, false
-	}
-	switch b[i] {
-	case '"':
-		end, _, ok := scanAutoJSONString(b, i)
-		return end, ok
-	case '{', '[':
-		depth := 0
-		for i < len(b) {
-			switch b[i] {
-			case '"':
-				end, _, ok := scanAutoJSONString(b, i)
-				if !ok {
-					return 0, false
-				}
-				i = end
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					return i + 1, true
-				}
-			}
-			i++
-		}
-		return 0, false
-	default:
-		j := i
-		for j < len(b) {
-			switch b[j] {
-			case ',', '}', ']', ' ', '\t', '\n', '\r':
-				return j, j > i
-			}
-			j++
-		}
-		return j, j > i
-	}
+	next := storeio.SkipJSONValue(b, i, len(b), true)
+	return next, next >= 0
 }
 
 func parseAutoJSONInt64Ok(val []byte) bool {
-	if len(val) == 0 {
-		return false
-	}
-	i := 0
-	neg := false
-	if val[0] == '-' {
-		neg = true
-		i = 1
-		if i >= len(val) {
-			return false
-		}
-	}
-	const maxPos = uint64(1<<63 - 1)
-	const maxNeg = uint64(1 << 63)
-	limit := maxPos
-	if neg {
-		limit = maxNeg
-	}
-	var acc uint64
-	for ; i < len(val); i++ {
-		d := val[i] - '0'
-		if d > 9 {
-			return false
-		}
-		if acc > (limit-uint64(d))/10 {
-			return false
-		}
-		acc = acc*10 + uint64(d)
-	}
-	return true
+	_, ok := parseStrictInt64ASCII(val)
+	return ok
 }
 
 func scanTopLevelJSONKinds(doc []byte, kinds *bytemap.Table[sampleColKind]) {

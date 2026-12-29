@@ -20,17 +20,17 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down in Stage 4B-1d (leaves headroom for PG-01..PG-10
-	// before tightening to exact measured LOC after PR PG-C).
-	maxProdLibLOC = 1_306_760
+	// files. Ratcheted down in S5 waves 1+2+3 (leaves ~9k headroom for
+	// PG-A/B/C and colwire).
+	maxProdLibLOC = 1_270_000
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
-	maxUnsafeProdFiles = 81
+	maxUnsafeProdFiles = 77
 
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.
-	maxLargeFuncs300 = 117
+	maxLargeFuncs300 = 55
 )
 
 type ratchetFunc struct {

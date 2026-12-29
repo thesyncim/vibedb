@@ -301,17 +301,13 @@ func (c *PrimaryGraphCursor) FilterCountEq(
 	}
 }
 
-// FilterCountIntegerOrdered scans every compact leaf with an all-or-nothing
-// compact integer ordering counter. allowPrefix controls the newly admitted
-// PrefixInt lane when a persisted skip index needs the generic executor to
-// apply stripe pruning; FOR and RankAffine remain eligible either way. A
-// false result means no count is authoritative: the caller must discard
-// progress and execute the original predicate generically.
-func (c *PrimaryGraphCursor) FilterCountIntegerOrdered(
-	f *UnifiedIntegerOrderFilter, progress *UnifiedFilterProgress,
+func (c *PrimaryGraphCursor) filterCountInteger(
+	progress *UnifiedFilterProgress,
+	order *UnifiedIntegerOrderFilter,
+	interval *UnifiedIntegerIntervalFilter,
 	allowPrefix bool,
 ) (supported bool, err error) {
-	if c == nil || f == nil || progress == nil {
+	if c == nil || progress == nil || (order == nil && interval == nil) {
 		return false, nil
 	}
 	if c.done {
@@ -319,9 +315,13 @@ func (c *PrimaryGraphCursor) FilterCountIntegerOrdered(
 	}
 	for {
 		if c.row == 0 {
-			matched, ok := c.leaf.countResolvedIntegerOrdered(
-				&f.resolver, f.needle, f.op, allowPrefix,
-			)
+			var matched int
+			var ok bool
+			if order != nil {
+				matched, ok = c.leaf.countResolvedIntegerOrdered(&order.resolver, order.needle, order.op, allowPrefix)
+			} else {
+				matched, ok = c.leaf.countResolvedIntegerInterval(&interval.resolver, interval.interval, allowPrefix)
+			}
 			if !ok {
 				return false, nil
 			}
@@ -339,43 +339,33 @@ func (c *PrimaryGraphCursor) FilterCountIntegerOrdered(
 	}
 }
 
+// FilterCountIntegerOrdered scans every compact leaf with an all-or-nothing
+// compact integer ordering counter. allowPrefix controls the newly admitted
+// PrefixInt lane when a persisted skip index needs the generic executor to
+// apply stripe pruning; FOR and RankAffine remain eligible either way.
+func (c *PrimaryGraphCursor) FilterCountIntegerOrdered(
+	f *UnifiedIntegerOrderFilter, progress *UnifiedFilterProgress,
+	allowPrefix bool,
+) (supported bool, err error) {
+	if f == nil {
+		return false, nil
+	}
+	return c.filterCountInteger(progress, f, nil, allowPrefix)
+}
+
 // FilterCountIntegerInterval scans every compact leaf with an all-or-nothing
 // compact integer interval counter. allowPrefix controls the newly admitted
 // PrefixInt lane when a persisted skip index needs the generic executor to
-// apply stripe pruning; FOR and RankAffine remain eligible either way. A
-// false result means no count is authoritative: the caller must discard
-// progress and execute the original predicate generically.
+// apply stripe pruning; FOR and RankAffine remain eligible either way.
 func (c *PrimaryGraphCursor) FilterCountIntegerInterval(
 	f *UnifiedIntegerIntervalFilter,
 	progress *UnifiedFilterProgress,
 	allowPrefix bool,
 ) (supported bool, err error) {
-	if c == nil || f == nil || progress == nil {
+	if f == nil {
 		return false, nil
 	}
-	if c.done {
-		return true, nil
-	}
-	for {
-		if c.row == 0 {
-			matched, ok := c.leaf.countResolvedIntegerInterval(
-				&f.resolver, f.interval, allowPrefix,
-			)
-			if !ok {
-				return false, nil
-			}
-			progress.Scanned += c.leaf.Len()
-			progress.Matched += matched
-			c.row = c.leaf.Len()
-		}
-		if err := c.advanceLeaf(); err != nil {
-			c.Close()
-			return false, err
-		}
-		if c.done {
-			return true, nil
-		}
-	}
+	return c.filterCountInteger(progress, nil, f, allowPrefix)
 }
 
 // FilterIntegerExtrema scans every compact leaf with an all-or-nothing compact

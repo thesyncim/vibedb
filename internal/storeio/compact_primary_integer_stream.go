@@ -10,21 +10,30 @@ import (
 // extrema lane: full-width and wrapping streams are exact JSON data, but their
 // packed unsigned deltas do not preserve the signed ordering that the native
 // path relies on, so the complete query declines to the ordinary executor.
-func unifiedIntegerFORValue(v compactStreamView, row int) (int64, bool) {
+func (v compactStreamView) validOrderedIntegerFOR() (base int64, ok bool) {
 	if !v.validIntegerFORData() || v.width == 64 || v.dictCount != 0 ||
-		len(v.dictDir) != 0 || len(v.dictData) != 0 || row < 0 || row >= v.count {
+		len(v.dictDir) != 0 || len(v.dictData) != 0 {
 		return 0, false
 	}
-	base := int64(binary.LittleEndian.Uint64(v.data))
+	base = int64(binary.LittleEndian.Uint64(v.data))
 	if v.width > 0 {
 		maxDelta := (uint64(1) << v.width) - 1
-		const maxInt64Value = uint64(1<<63 - 1)
-		if base >= 0 && maxDelta > maxInt64Value-uint64(base) {
+		if base >= 0 && maxDelta > uint64(1<<63-1)-uint64(base) {
 			return 0, false
 		}
 	}
-	delta := compactReadBits(v.data[8:], row*int(v.width), int(v.width))
-	return base + int64(delta), true
+	return base, true
+}
+
+func unifiedIntegerFORValue(v compactStreamView, row int) (int64, bool) {
+	if row < 0 || row >= v.count {
+		return 0, false
+	}
+	base, ok := v.validOrderedIntegerFOR()
+	if !ok {
+		return 0, false
+	}
+	return base + int64(compactReadBits(v.data[8:], row*int(v.width), int(v.width))), true
 }
 
 // unifiedCanonicalInt64Value admits only the canonical JSON integer spelling,
@@ -83,38 +92,49 @@ func unifiedCheckedIntegerAdd(a, b int64) (int64, bool) {
 	return a + b, true
 }
 
-func unifiedDeltaIntegerValue(v compactStreamView, row int) (int64, bool) {
-	if v.kind != compactStreamDelta || row < 0 || row >= v.count {
+func compactZigzagDecode(u uint64) int64 {
+	return int64(u>>1) ^ -int64(u&1)
+}
+
+func walkDeltaBlock(data []byte, cursor, steps int, packed bool) (int64, bool) {
+	if packed {
+		if cursor < 0 || cursor > len(data)-9 {
+			return 0, false
+		}
+		value := int64(binary.LittleEndian.Uint64(data[cursor:]))
+		width := int(data[cursor+8])
+		bits := data[cursor+9:]
+		if width > 64 || uint64(len(bits)) < (uint64(steps)*uint64(width)+7)/8 {
+			return 0, false
+		}
+		for i := range steps {
+			var ok bool
+			if value, ok = unifiedCheckedIntegerAdd(value, compactZigzagDecode(compactReadBits(bits, i*width, width))); !ok {
+				return 0, false
+			}
+		}
+		return value, true
+	}
+	if cursor < 0 || cursor > len(data)-8 {
 		return 0, false
 	}
-	blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
-	block := row / compactStreamRestart
-	if block < 0 || block >= blocks || len(v.data) < 4*blocks {
-		return 0, false
-	}
-	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-	if cursor < 0 || cursor > len(v.data)-8 {
-		return 0, false
-	}
-	value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
+	value := int64(binary.LittleEndian.Uint64(data[cursor:]))
 	cursor += 8
-	for at := block * compactStreamRestart; at < row; at++ {
-		u, n, ok := readCompactUvarint(v.data[cursor:])
-		if !ok || n <= 0 || n > len(v.data)-cursor {
+	for range steps {
+		u, n, ok := readCompactUvarint(data[cursor:])
+		if !ok || n <= 0 || n > len(data)-cursor {
 			return 0, false
 		}
 		cursor += n
-		delta := int64(u>>1) ^ -int64(u&1)
-		value, ok = unifiedCheckedIntegerAdd(value, delta)
-		if !ok {
+		if value, ok = unifiedCheckedIntegerAdd(value, compactZigzagDecode(u)); !ok {
 			return 0, false
 		}
 	}
 	return value, true
 }
 
-func unifiedPackedDeltaIntegerValue(v compactStreamView, row int) (int64, bool) {
-	if v.kind != compactStreamDeltaPack || row < 0 || row >= v.count {
+func unifiedDeltaValue(v compactStreamView, row int, packed bool) (int64, bool) {
+	if row < 0 || row >= v.count {
 		return 0, false
 	}
 	blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
@@ -123,22 +143,25 @@ func unifiedPackedDeltaIntegerValue(v compactStreamView, row int) (int64, bool) 
 		return 0, false
 	}
 	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-	if cursor < 0 || cursor > len(v.data)-9 {
-		return 0, false
+	return walkDeltaBlock(v.data, cursor, row-block*compactStreamRestart, packed)
+}
+
+func unifiedCompactIntegerStreamExactDeltaKind(v compactStreamView, packed bool) bool {
+	if v.count == 0 {
+		return true
 	}
-	value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-	width := int(v.data[cursor+8])
-	packed := v.data[cursor+9:]
-	for at := block * compactStreamRestart; at < row; at++ {
-		u := compactReadBits(packed, (at-block*compactStreamRestart)*width, width)
-		delta := int64(u>>1) ^ -int64(u&1)
-		var ok bool
-		value, ok = unifiedCheckedIntegerAdd(value, delta)
-		if !ok {
-			return 0, false
+	blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
+	if len(v.data) < 4*blocks {
+		return false
+	}
+	for block := range blocks {
+		cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
+		steps := min((block+1)*compactStreamRestart, v.count) - block*compactStreamRestart - 1
+		if _, ok := walkDeltaBlock(v.data, cursor, steps, packed); !ok {
+			return false
 		}
 	}
-	return value, true
+	return true
 }
 
 // bareIntegerSpelling reports whether a decoded nonnegative component
@@ -160,9 +183,9 @@ func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
 	case compactStreamFOR:
 		return unifiedIntegerFORValue(v, row)
 	case compactStreamDelta:
-		return unifiedDeltaIntegerValue(v, row)
+		return unifiedDeltaValue(v, row, false)
 	case compactStreamDeltaPack:
-		return unifiedPackedDeltaIntegerValue(v, row)
+		return unifiedDeltaValue(v, row, true)
 	case compactStreamDictionary:
 		id := int(compactReadBits(v.data, row*int(v.width), int(v.width)))
 		raw, ok := v.dictionaryEntry(id)
@@ -417,76 +440,6 @@ func compactPackedMaxBelow(data []byte, count, width, limit int) bool {
 	return true
 }
 
-func unifiedCompactIntegerStreamExactDelta(v compactStreamView) bool {
-	if v.count == 0 {
-		return true
-	}
-	blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
-	if len(v.data) < 4*blocks {
-		return false
-	}
-	for block := range blocks {
-		cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-		if cursor < 0 || cursor > len(v.data)-8 {
-			return false
-		}
-		value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-		cursor += 8
-		end := min((block+1)*compactStreamRestart, v.count)
-		for at := block*compactStreamRestart + 1; at < end; at++ {
-			u, n, ok := readCompactUvarint(v.data[cursor:])
-			if !ok || n <= 0 || n > len(v.data)-cursor {
-				return false
-			}
-			cursor += n
-			delta := int64(u>>1) ^ -int64(u&1)
-			value, ok = unifiedCheckedIntegerAdd(value, delta)
-			if !ok {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func unifiedCompactIntegerStreamExactDeltaPack(v compactStreamView) bool {
-	if v.count == 0 {
-		return true
-	}
-	blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
-	if len(v.data) < 4*blocks {
-		return false
-	}
-	for block := range blocks {
-		cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-		if cursor < 0 || cursor > len(v.data)-9 {
-			return false
-		}
-		value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-		width := int(v.data[cursor+8])
-		packed := v.data[cursor+9:]
-		end := min((block+1)*compactStreamRestart, v.count)
-		start := block * compactStreamRestart
-		if width > 64 {
-			return false
-		}
-		deltas := end - start - 1
-		if uint64(len(packed)) < (uint64(deltas)*uint64(width)+7)/8 {
-			return false
-		}
-		for i := range deltas {
-			u := compactReadBits(packed, i*width, width)
-			delta := int64(u>>1) ^ -int64(u&1)
-			var ok bool
-			value, ok = unifiedCheckedIntegerAdd(value, delta)
-			if !ok {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func unifiedCompactIntegerStreamExactFront(v compactStreamView) bool {
 	if v.count == 0 {
 		return true
@@ -567,39 +520,15 @@ func unifiedCompactIntegerStreamExact(v compactStreamView) bool {
 	}
 	switch v.kind {
 	case compactStreamFOR:
-		if !v.validIntegerFORData() || v.width == 64 || v.dictCount != 0 ||
-			len(v.dictDir) != 0 || len(v.dictData) != 0 {
-			return false
-		}
-		base := int64(binary.LittleEndian.Uint64(v.data))
-		if v.width > 0 {
-			maxDelta := (uint64(1) << v.width) - 1
-			const maxInt64Value = uint64(1<<63 - 1)
-			if base >= 0 && maxDelta > maxInt64Value-uint64(base) {
-				return false
-			}
-		}
-		return true
+		_, ok := v.validOrderedIntegerFOR()
+		return ok
 	case compactStreamDictionary:
-		if v.dictCount <= 0 || !compactPackedMaxBelow(v.data, v.count, int(v.width), v.dictCount) {
-			return false
-		}
-		for id := range v.dictCount {
-			raw, ok := v.dictionaryEntry(id)
-			if !ok {
-				return false
-			}
-			if _, ok := unifiedCanonicalInt64Value(raw); !ok {
-				// Preserve exact semantics if an unreferenced dictionary entry
-				// carries a non-integer spelling.
-				return unifiedCompactIntegerStreamExactSlow(v)
-			}
-		}
-		return true
+		valid, _ := unifiedCompactIntegerStreamExactDict(v, nil)
+		return valid
 	case compactStreamDelta:
-		return unifiedCompactIntegerStreamExactDelta(v)
+		return unifiedCompactIntegerStreamExactDeltaKind(v, false)
 	case compactStreamDeltaPack:
-		return unifiedCompactIntegerStreamExactDeltaPack(v)
+		return unifiedCompactIntegerStreamExactDeltaKind(v, true)
 	case compactStreamPrefixInt:
 		_, _, linear := v.barePrefixIntegerArithmetic()
 		return linear || unifiedCompactIntegerStreamExactSlow(v)
@@ -610,27 +539,38 @@ func unifiedCompactIntegerStreamExact(v compactStreamView) bool {
 	}
 }
 
+func unifiedCompactIntegerStreamExactDict(v compactStreamView, dstDict *[256]int64) (valid, allExact bool) {
+	if v.dictCount <= 0 || !compactPackedMaxBelow(v.data, v.count, int(v.width), v.dictCount) {
+		return false, false
+	}
+	fill := dstDict != nil && v.dictCount <= len(dstDict)
+	for id := range v.dictCount {
+		raw, ok := v.dictionaryEntry(id)
+		if !ok {
+			return false, false
+		}
+		val, ok := unifiedCanonicalInt64Value(raw)
+		if !ok {
+			return unifiedCompactIntegerStreamExactSlow(v), false
+		}
+		if fill {
+			dstDict[id] = val
+		}
+	}
+	return true, true
+}
+
 // compactIntegerStreamRawAt locates the stream view at hole without running
 // integer-exactness validation, allowing callers that pre-decode into a fast
 // stack decoder to validate and build lookup tables in one pass.
 func compactIntegerStreamRawAt(
 	entry compactPrimaryShapeView, hole, leafRows int,
 ) (compactStreamView, bool) {
-	if hole < 0 || hole >= entry.template.holes {
+	stream, ok := entry.streamAtHole(hole)
+	if !ok || !stream.matchesShapeRows(entry.rows, leafRows) {
 		return compactStreamView{}, false
 	}
-	raw := entry.streamRaw
-	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStreamWithDict(raw, entry.dict)
-		if !admitted || !stream.matchesShapeRows(entry.rows, leafRows) {
-			return compactStreamView{}, false
-		}
-		if at == hole {
-			return stream, true
-		}
-		raw = raw[stream.encoded:]
-	}
-	return compactStreamView{}, false
+	return stream, true
 }
 
 // compactIntegerStreamAt resolves one scalar hole in a compact shape and

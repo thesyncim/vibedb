@@ -365,14 +365,12 @@ func (c *conn) execMemoryPropertyGraphDDL(ctx context.Context, src string, tree 
 		return result{}, ErrReadOnlyTransaction
 	}
 	if drop := tree.DropPropertyGraph; drop != nil {
+		var tblKind string
 		if tbl := tc.tables.get(drop.Name); tbl != nil {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tbl.objectKind())
+			tblKind = tbl.objectKind()
 		}
-		if tc.views.get(drop.Name) != nil {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
-		}
-		if tc.sequences.get(drop.Name) != nil {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
+		if err := checkDropPropertyGraphTarget(drop.Name, drop.Pos, tblKind, tc.views.get(drop.Name) != nil, tc.sequences.get(drop.Name) != nil); err != nil {
+			return result{}, err
 		}
 		if tc.propertyGraphs.get(drop.Name) == nil {
 			if drop.IfExists {
@@ -419,11 +417,28 @@ func (c *conn) execMemoryPropertyGraphDDL(ctx context.Context, src string, tree 
 }
 
 func (tc *tempCatalog) checkPropertyGraphNameAvailable(name string, pos int) error {
-	if tc.propertyGraphs.get(name) != nil {
+	return checkPropertyGraphNameConflict(name, tc.propertyGraphs.get(name) != nil, tc.tables.get(name) != nil || tc.views.get(name) != nil || tc.sequences.get(name) != nil)
+}
+
+func checkPropertyGraphNameConflict(name string, graphExists, otherExists bool) error {
+	if graphExists {
 		return fmt.Errorf("%w: %q", ErrPropertyGraphExists, name)
 	}
-	if tc.tables.get(name) != nil || tc.views.get(name) != nil || tc.sequences.get(name) != nil {
+	if otherExists {
 		return fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, name)
+	}
+	return nil
+}
+
+func checkDropPropertyGraphTarget(name string, pos int, tableKind string, isView, isSeq bool) error {
+	if tableKind != "" {
+		return wrongDropPropertyGraphObjectType(name, pos, tableKind)
+	}
+	if isView {
+		return wrongDropPropertyGraphObjectType(name, pos, "view")
+	}
+	if isSeq {
+		return wrongDropPropertyGraphObjectType(name, pos, "sequence")
 	}
 	return nil
 }
@@ -442,17 +457,13 @@ func (d *database) createPropertyGraphLocked(ctx context.Context, src string, st
 	if stmt.IfNotExists && d.catalog.PropertyGraphs.get(stmt.Name) != nil {
 		return result{}, nil
 	}
-	if _, exists := d.catalog.PropertyGraphs.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphExists, stmt.Name)
-	}
-	if _, exists := d.tables.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
-	}
-	if _, exists := d.catalog.Views.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
-	}
-	if _, exists := d.catalog.Sequences.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
+	if _, gExists := d.catalog.PropertyGraphs.find(stmt.Name); true {
+		_, tExists := d.tables.find(stmt.Name)
+		_, vExists := d.catalog.Views.find(stmt.Name)
+		_, sExists := d.catalog.Sequences.find(stmt.Name)
+		if err := checkPropertyGraphNameConflict(stmt.Name, gExists, tExists || vExists || sExists); err != nil {
+			return result{}, err
+		}
 	}
 	if err := checkCatalogPropertyGraphCount(d.catalog.PropertyGraphs.len() + 1); err != nil {
 		return result{}, err
@@ -492,14 +503,12 @@ func (d *database) dropPropertyGraphLocked(ctx context.Context, drop *sqlast.Dro
 	if err := contextCheckpoint(ctx); err != nil {
 		return result{}, err
 	}
+	var tblKind string
 	if tbl, exists := d.tables.find(drop.Name); exists {
-		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tbl.objectKind())
+		tblKind = tbl.objectKind()
 	}
-	if _, exists := d.catalog.Views.find(drop.Name); exists {
-		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
-	}
-	if _, exists := d.catalog.Sequences.find(drop.Name); exists {
-		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
+	if err := checkDropPropertyGraphTarget(drop.Name, drop.Pos, tblKind, d.catalog.Views.get(drop.Name) != nil, d.catalog.Sequences.get(drop.Name) != nil); err != nil {
+		return result{}, err
 	}
 	oldMeta, exists := d.catalog.PropertyGraphs.find(drop.Name)
 	if !exists {
@@ -841,14 +850,12 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 		}
 	}
 	if drop := tree.DropPropertyGraph; drop != nil {
+		var tblKind string
 		if tbl, exists := effTables.find(drop.Name); exists {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tbl.objectKind())
+			tblKind = tbl.objectKind()
 		}
-		if _, exists := effViews.find(drop.Name); exists {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
-		}
-		if t.effectiveSequenceExistsLocked(drop.Name) {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
+		if err := checkDropPropertyGraphTarget(drop.Name, drop.Pos, tblKind, effViews.get(drop.Name) != nil, t.effectiveSequenceExistsLocked(drop.Name)); err != nil {
+			return result{}, err
 		}
 		if effGraphs.get(drop.Name) == nil {
 			if drop.IfExists {
@@ -867,17 +874,8 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 	if stmt.IfNotExists && effGraphs.get(stmt.Name) != nil {
 		return result{}, nil
 	}
-	if _, exists := effGraphs.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphExists, stmt.Name)
-	}
-	if _, exists := effTables.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
-	}
-	if _, exists := effViews.find(stmt.Name); exists {
-		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
-	}
-	if t.effectiveSequenceExistsLocked(stmt.Name) {
-		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
+	if err := checkPropertyGraphNameConflict(stmt.Name, effGraphs.get(stmt.Name) != nil, effTables.get(stmt.Name) != nil || effViews.get(stmt.Name) != nil || t.effectiveSequenceExistsLocked(stmt.Name)); err != nil {
+		return result{}, err
 	}
 	if err := checkCatalogPropertyGraphCount(effGraphs.len() + 1); err != nil {
 		return result{}, err

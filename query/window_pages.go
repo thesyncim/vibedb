@@ -272,6 +272,34 @@ func (a *WindowPages) Add(seg *store.Segment, args []any) error {
 	return err
 }
 
+func (a *WindowPages) rowKeysEqual(keys []int, in *Result, rowA, rowB int) bool {
+	a.scratch = a.scratch[:0]
+	for _, k := range keys {
+		cells := in.Columns[k].Cells
+		if compareScalar(scalarFromResultCell(cells[rowA], &a.scratch), scalarFromResultCell(cells[rowB], &a.scratch)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func accumulatePageWindow(st *pageWindowColumn, kind sqlast.WindowFunctionKind, v scalar, budget *aggregateBudget) error {
+	if kind == sqlast.WindowCount {
+		if st.input < 0 || v.kind != kindNull {
+			st.acc.count++
+		}
+		return nil
+	}
+	if v.kind != kindNumber {
+		return nil
+	}
+	ak := aggSum
+	if kind == sqlast.WindowAvg {
+		ak = aggAvg
+	}
+	return st.acc.accumulateNumber(ak, v, budget)
+}
+
 func (a *WindowPages) Next(e *Exec, n int) (Cursor, bool, error) {
 	n = a.window.PageSize(n)
 	if n == 0 {
@@ -290,15 +318,8 @@ func (a *WindowPages) Next(e *Exec, n int) (Cursor, bool, error) {
 		end := in.RowCount
 		np := len(a.owner.window().stages[0].spec.PartitionBy)
 		for j := in.RowCount - 1; j >= 0; j-- {
-			if j+1 < in.RowCount {
-				a.scratch = a.scratch[:0]
-				for _, k := range a.keys[:np] {
-					cells := in.Columns[k].Cells
-					if compareScalar(scalarFromResultCell(cells[j], &a.scratch), scalarFromResultCell(cells[j+1], &a.scratch)) != 0 {
-						end = j + 1
-						break
-					}
-				}
+			if j+1 < in.RowCount && !a.rowKeysEqual(a.keys[:np], in, j, j+1) {
+				end = j + 1
 			}
 			a.ends[j] = end
 		}
@@ -408,10 +429,6 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 				}
 				v = e.Result.ownFileCell(st.held)
 			case sqlast.WindowCount, sqlast.WindowSum, sqlast.WindowAvg:
-				kind := aggSum
-				if x.Kind == sqlast.WindowAvg {
-					kind = aggAvg
-				}
 				// Advance each accumulator once per input row, including when
 				// the following frame crosses a page or clips at a partition end.
 				end := a.row
@@ -423,14 +440,12 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 						v = in.Columns[st.input].Cells[row+1+st.through-a.row]
 					}
 					st.through++
-					if x.Kind == sqlast.WindowCount {
-						if st.input < 0 || !v.IsNull() {
-							st.acc.count++
-						}
-					} else if v.Kind() == TypeNumber {
-						if err := st.acc.accumulateNumber(kind, scalarFromResultCell(v, &a.scratch), &w.aggregateBudget); err != nil {
-							return err
-						}
+					var sv scalar
+					if st.input >= 0 {
+						sv = scalarFromResultCell(v, &a.scratch)
+					}
+					if err := accumulatePageWindow(st, x.Kind, sv, &w.aggregateBudget); err != nil {
+						return err
 					}
 				}
 				if x.Kind == sqlast.WindowCount {
@@ -438,7 +453,7 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 					break
 				}
 				var err error
-				if kind == aggSum {
+				if x.Kind == sqlast.WindowSum {
 					v, err = w.exactSumCell(&st.acc)
 				} else {
 					v, err = w.exactAverageCell(&st.acc)
@@ -493,5 +508,113 @@ func (a *WindowPages) Close() error {
 	a.row, a.rank, a.dense = 0, 0, 0
 	a.budget = PageBudget{}
 	w.idlePages = a
+	return nil
+}
+
+// Each distinct distant offset advances one position through the sorted
+// input. It never retains the intervening rows. Positions across a partition
+// boundary stay on the next partition's first row until output catches up.
+type futureWindow struct {
+	cols    []int
+	at      int
+	reader  *rowCursor
+	pending bool
+}
+
+func (a *WindowPages) prepareFuture() {
+outer:
+	for i := range a.state {
+		offset := a.state[i].ahead
+		if offset <= windowPageLookahead {
+			continue
+		}
+		for j := range a.future {
+			f := &a.future[j]
+			if a.state[f.cols[0]].ahead == offset {
+				f.cols = append(f.cols, i)
+				continue outer
+			}
+		}
+		a.future = append(a.future, futureWindow{cols: []int{i}})
+	}
+}
+
+func (st *pageWindowColumn) resetPartition() {
+	if st.acc.num != nil {
+		st.acc.num.reset()
+	}
+	st.acc = aggAcc{num: st.acc.num, lease: st.acc.lease}
+	st.held = nullCell()
+	st.through = 0
+}
+
+// peek borrows one row until the reader advances. In-memory sorts already
+// own their rows. For spilled runs reuse a single decode buffer per offset.
+func (f *futureWindow) peek(o *OrderedPages) ([]scalar, error) {
+	if o.merge == nil {
+		return o.rows[f.at].values, nil
+	}
+	if f.reader == nil {
+		c, err := o.p.openRowCursor(o.sortedRun)
+		if err != nil {
+			return nil, err
+		}
+		f.reader = c
+	} else if !f.pending {
+		c := f.reader
+		frame, err := c.fr.readFrame()
+		if err != nil {
+			return nil, spillDecodeError(err)
+		}
+		c.row, err = decodeSpillRowInto(frame, c.row.values[:cap(c.row.values)], len(o.p.columns), len(o.p.order))
+		if err != nil {
+			return nil, err
+		}
+	}
+	f.pending = true
+	return f.reader.row.values, nil
+}
+
+func (f *futureWindow) advance(a *WindowPages, e *Exec, partition bool, np int) error {
+	if partition {
+		for _, i := range f.cols {
+			a.state[i].resetPartition()
+		}
+	}
+	first := &a.state[f.cols[0]]
+	for first.through-a.row < first.ahead && uint64(f.at) < a.sorted.ordinal {
+		if err := e.Options.Cancel.checkpoint(f.at); err != nil {
+			return err
+		}
+		vals, err := f.peek(&a.sorted)
+		if err != nil {
+			return err
+		}
+		a.scratch = a.scratch[:0]
+		for j, k := range a.keys[:np] {
+			if compareScalar(scalarFromResultCell(a.prev[j], &a.scratch), vals[k]) != 0 {
+				return nil
+			}
+		}
+		for _, i := range f.cols {
+			st := &a.state[i]
+			st.through++
+			var sv scalar
+			if st.input >= 0 {
+				sv = vals[st.input]
+			}
+			kind := a.owner.tree.Columns[i].Window.Kind
+			switch kind {
+			case sqlast.WindowCount, sqlast.WindowSum, sqlast.WindowAvg:
+				if err := accumulatePageWindow(st, kind, sv, &e.Workspace.aggregateBudget); err != nil {
+					return err
+				}
+			case sqlast.WindowLastValue, sqlast.WindowLead:
+				st.held, st.data = OwnCellInto(st.data[:0], cellFromScalar(sv))
+			}
+		}
+		f.at++
+		f.pending = false
+	}
 	return nil
 }

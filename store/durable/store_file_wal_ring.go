@@ -493,76 +493,96 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 	walRingBatchWaiterPool.Put(bw)
 }
 
-func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, outPublished []bool, outErr []error) (ticket uint64, needsFallback bool) {
-	n := len(entries)
-	if c.closed {
-		for i := range n {
-			outPublished[i] = false
-			outErr[i] = ErrClosed
-		}
-		return 0, false
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		for i := range n {
-			outPublished[i] = false
-			outErr[i] = failure
-		}
-		return 0, false
-	}
-	var order [walRingMaxBatch]int
+func (c *Table) stageWALRingBatchLocked(
+	order []int,
+	keyAt func(int) []byte,
+	docAt func(int) []byte,
+	reset func(int),
+	fail func(int, error),
+) (staged, deferred int, published bool, ticket uint64, batchErr error) {
+	n := len(order)
 	sorted := true
 	for i := range n {
-		order[i] = i
-		outPublished[i] = false
-		outErr[i] = nil
-		if sorted && i > 0 && bytes.Compare(entries[i-1].Key, entries[i].Key) > 0 {
-			sorted = false
+		idx := order[i]
+		reset(idx)
+		if sorted && i > 0 {
+			cmp := bytes.Compare(keyAt(order[i-1]), keyAt(idx))
+			if cmp > 0 || (cmp == 0 && order[i-1] > idx) {
+				sorted = false
+			}
 		}
 	}
 	if !sorted {
-		slices.SortFunc(order[:n], func(a, b int) int {
-			if cmp := bytes.Compare(entries[a].Key, entries[b].Key); cmp != 0 {
+		slices.SortFunc(order, func(a, b int) int {
+			if cmp := bytes.Compare(keyAt(a), keyAt(b)); cmp != 0 {
 				return cmp
 			}
 			return a - b
 		})
 	}
+	if c.closed {
+		for _, idx := range order {
+			fail(idx, ErrClosed)
+		}
+		return 0, 0, false, 0, ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		for _, idx := range order {
+			fail(idx, failure)
+		}
+		return 0, 0, false, 0, failure
+	}
 	batch := c.filePrivateWriteBatch()
-	staged := 0
-	deferred := 0
 	var prevKey []byte
 	hasPrev := false
-	for _, idx := range order[:n] {
-		e := &entries[idx]
-		if len(e.Key) == 0 || len(e.Key) > c.options.MaxKeyBytes {
-			outErr[idx] = ErrKeyTooLarge
+	for _, idx := range order {
+		key, doc := keyAt(idx), docAt(idx)
+		if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
+			fail(idx, ErrKeyTooLarge)
 			continue
 		}
-		if len(e.Doc) > c.options.MaxDocumentBytes {
-			outErr[idx] = ErrDocumentTooLarge
+		if len(doc) > c.options.MaxDocumentBytes {
+			fail(idx, ErrDocumentTooLarge)
 			continue
 		}
-		if hasPrev && bytes.Equal(e.Key, prevKey) {
+		if hasPrev && bytes.Equal(key, prevKey) {
 			deferred++
 			continue
 		}
-		if err := batch.appendRecovery(e.Key, e.Doc, false); err != nil {
-			outErr[idx] = err
+		if err := batch.appendRecovery(key, doc, false); err != nil {
+			fail(idx, err)
 			continue
 		}
-		prevKey = e.Key
+		prevKey = key
 		hasPrev = true
 		staged++
 	}
-	var batchErr error
-	var published bool
 	if staged > 0 {
 		published, ticket, batchErr = c.applyPrimaryBatch(batch)
 	}
 	c.releasePrivateFileWriteBatch(batch)
+	return staged, deferred, published, ticket, batchErr
+}
+
+func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, outPublished []bool, outErr []error) (ticket uint64, needsFallback bool) {
+	var order [walRingMaxBatch]int
+	n := len(entries)
+	for i := range n {
+		order[i] = i
+	}
+	_, deferred, published, ticket, batchErr := c.stageWALRingBatchLocked(
+		order[:n],
+		func(i int) []byte { return entries[i].Key },
+		func(i int) []byte { return entries[i].Doc },
+		func(i int) { outPublished[i], outErr[i] = false, nil },
+		func(i int, err error) { outPublished[i], outErr[i] = false, err },
+	)
+	if batchErr == ErrClosed || (batchErr != nil && !published && c.PersistenceError() != nil) {
+		return 0, false
+	}
 	if batchErr == nil {
-		prevKey = nil
-		hasPrev = false
+		var prevKey []byte
+		hasPrev := false
 		for _, idx := range order[:n] {
 			if outErr[idx] != nil {
 				continue
@@ -698,88 +718,21 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 }
 
 func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) (syncedOK bool) {
-	// Sort indices by key ascending for optimal VJW front-coding and leaf
-	// locality, breaking ties by FIFO enqueue index so duplicate keys keep
-	// their exact submission order. Skip sorting when already ordered.
-	sorted := true
-	for i := 1; i < len(order); i++ {
-		cmp := bytes.Compare(group[order[i-1]].key, group[order[i]].key)
-		if cmp > 0 || (cmp == 0 && order[i-1] > order[i]) {
-			sorted = false
-			break
-		}
-	}
-	if !sorted {
-		slices.SortFunc(order, func(a, b int) int {
-			if cmp := bytes.Compare(group[a].key, group[b].key); cmp != 0 {
-				return cmp
-			}
-			return a - b
-		})
-	}
-
 	c.writer.Lock()
-	if c.closed {
-		c.writer.Unlock()
-		for _, s := range group {
-			s.published = false
-			s.err = ErrClosed
-		}
-		return false
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		c.writer.Unlock()
-		for _, s := range group {
-			s.published = false
-			s.err = failure
-		}
-		return false
-	}
-
-	batch := c.filePrivateWriteBatch()
-	staged := 0
-	deferred := 0
-	var prevKey []byte
-	hasPrev := false
-	for _, idx := range order {
-		s := group[idx]
-		if len(s.key) == 0 || len(s.key) > c.options.MaxKeyBytes {
-			s.err = ErrKeyTooLarge
-			s.published = false
-			continue
-		}
-		if len(s.doc) > c.options.MaxDocumentBytes {
-			s.err = ErrDocumentTooLarge
-			s.published = false
-			continue
-		}
-		if hasPrev && bytes.Equal(s.key, prevKey) {
-			// Defer duplicate keys in the same wave so appendRecovery stays
-			// strictly duplicate-free while preserving per-slot semantics.
-			deferred++
-			s.published = false
-			continue
-		}
-		if err := batch.appendRecovery(s.key, s.doc, false); err != nil {
-			s.err = err
-			s.published = false
-			continue
-		}
-		prevKey = s.key
-		hasPrev = true
-		staged++
-	}
-	var batchErr error
-	var published bool
-	var ticket uint64
-	if staged > 0 {
-		published, ticket, batchErr = c.applyPrimaryBatch(batch)
-	}
-	c.releasePrivateFileWriteBatch(batch)
+	staged, deferred, published, ticket, batchErr := c.stageWALRingBatchLocked(
+		order,
+		func(i int) []byte { return group[i].key },
+		func(i int) []byte { return group[i].doc },
+		func(i int) { group[i].published, group[i].err = false, nil },
+		func(i int, err error) { group[i].published, group[i].err = false, err },
+	)
 	if ticket != 0 {
 		c.durabilityWait.Add(1)
 	}
 	c.writer.Unlock()
+	if batchErr == ErrClosed || (batchErr != nil && !published && c.PersistenceError() != nil) {
+		return false
+	}
 	if ticket != 0 {
 		syncErr := c.journalGroupAwait(ticket)
 		c.durabilityWait.Done()
@@ -796,8 +749,8 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) (syncedOK b
 	}
 
 	if batchErr == nil {
-		prevKey = nil
-		hasPrev = false
+		var prevKey []byte
+		hasPrev := false
 		for _, idx := range order {
 			s := group[idx]
 			if s.err != nil {
@@ -817,7 +770,6 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) (syncedOK b
 		}
 		return staged > 0
 	}
-	// Poisoned durability error applies to all staged rows cleanly.
 	if published || c.PersistenceError() != nil {
 		for _, idx := range order {
 			s := group[idx]
@@ -828,7 +780,6 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) (syncedOK b
 		}
 		return false
 	}
-	// Pre-publish failure without poison: isolate per-row so valid siblings commit.
 	allOK := true
 	for _, idx := range order {
 		s := group[idx]

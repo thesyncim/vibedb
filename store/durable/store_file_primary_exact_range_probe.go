@@ -133,155 +133,468 @@ func (s *Snapshot) appendPrimaryExactRangeMasks(
 // ordered posting masks. The resident exact leaves already persist
 // prefix-compressed ordered keys, so this adds no second index copy or leaf
 // grammar.
-func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
-	dst []store.Mask,
+// encodePrimaryExactPrefixRangeBounds validates prefix and optional range span
+// and encodes [lower, upper) into the caller's reusable buffers.
+func encodePrimaryExactPrefixRangeBounds(
+	prefix []vibejson.Index,
+	span store.IndexRange,
+	dstLower, dstUpper []byte,
+	components *[store.MaxIndexColumns]storeio.IndexTermComponent,
+) (lower, upper []byte, ok bool) {
+	prefixLen := len(prefix)
+	for i := range prefix {
+		comp, cok := primaryExactComponent(prefix[i].Root().Raw())
+		if !cok {
+			return nil, nil, false
+		}
+		components[i] = comp
+	}
+	if span.HasLower {
+		comp, cok := primaryExactComponent(span.Lower.Root().Raw())
+		if !cok {
+			return nil, nil, false
+		}
+		components[prefixLen] = comp
+		if span.LowerInclusive {
+			lower, ok = storeio.AppendIndexTermPrefixLower(dstLower[:0], components[:prefixLen+1])
+		} else {
+			lower, ok = storeio.AppendIndexTermPrefixUpper(dstLower[:0], components[:prefixLen+1])
+		}
+		if !ok {
+			return nil, nil, false
+		}
+	} else if prefixLen > 0 {
+		lower, ok = storeio.AppendIndexTermPrefixLower(dstLower[:0], components[:prefixLen])
+		if !ok {
+			return nil, nil, false
+		}
+	}
+	if span.HasUpper {
+		comp, cok := primaryExactComponent(span.Upper.Root().Raw())
+		if !cok {
+			return nil, nil, false
+		}
+		components[prefixLen] = comp
+		if span.UpperInclusive {
+			upper, ok = storeio.AppendIndexTermPrefixUpper(dstUpper[:0], components[:prefixLen+1])
+		} else {
+			upper, ok = storeio.AppendIndexTermPrefixLower(dstUpper[:0], components[:prefixLen+1])
+		}
+		if !ok {
+			return nil, nil, false
+		}
+	} else if prefixLen > 0 {
+		upper, ok = storeio.AppendIndexTermPrefixUpper(dstUpper[:0], components[:prefixLen])
+		if !ok {
+			return nil, nil, false
+		}
+	}
+	return lower, upper, true
+}
+
+// primaryExactRangeScan runs a prefix/range exact-index union using stack state
+// and methods instead of capturing closures.
+type primaryExactRangeScan struct {
+	snapshot      *Snapshot
+	workspace     *IndexWorkspace
+	epoch         *primaryExactEpoch
+	resident      *primaryExactResident
+	indexID       uint32
+	lower, upper  []byte
+	bs            *ExactPrefixBitsetScratch
+	bsSlot        int
+	pooledBS      bool
+	acc           []store.Mask
+	merge         []store.Mask
+	probe         []store.Mask
+	last          []byte
+	terms         int
+	mergeWork     int
+	postingPages  int
+	useBitset     bool
+	allowFallback bool
+	maxTerms      int // 0 = unbounded
+	maxMergeWork  int // 0 = unbounded
+	corrupt       bool
+	workLimit     bool
+	bitsetFull    bool
+}
+
+func (rs *primaryExactRangeScan) releaseBS() {
+	if rs.pooledBS {
+		rs.bs.releaseRangeBitset(rs.bsSlot)
+		rs.pooledBS = false
+	}
+}
+
+func (rs *primaryExactRangeScan) flushBitset() {
+	if !rs.useBitset {
+		return
+	}
+	rs.acc, _ = rs.bs.drain(rs.acc[:0])
+	rs.useBitset = false
+}
+
+func (rs *primaryExactRangeScan) saveWorkspace() {
+	rs.workspace.rangeProbe = rs.probe
+	rs.workspace.rangeAcc = rs.acc
+	rs.workspace.rangeMerge = rs.merge
+	rs.workspace.rangeLast = rs.last
+}
+
+func (rs *primaryExactRangeScan) saveWorkLimit(dst []store.Mask) ([]store.Mask, bool, error) {
+	rs.saveWorkspace()
+	rs.workspace.lastProbe = IndexProbeStats{}
+	rs.releaseBS()
+	return dst, false, nil
+}
+
+func (rs *primaryExactRangeScan) mergeProbeIntoAcc() bool {
+	if rs.maxMergeWork > 0 {
+		remainingWork := rs.maxMergeWork - rs.mergeWork
+		if len(rs.acc) > remainingWork || len(rs.probe) > remainingWork-len(rs.acc) {
+			return false
+		}
+	}
+	rs.mergeWork += len(rs.acc) + len(rs.probe)
+	if len(rs.acc) == 0 {
+		rs.acc, rs.probe = rs.probe, rs.acc[:0]
+	} else {
+		rs.merge = unionPrimaryExactRangeMasks(rs.merge[:0], rs.acc, rs.probe)
+		rs.acc, rs.merge = rs.merge, rs.acc[:0]
+	}
+	return true
+}
+
+func (rs *primaryExactRangeScan) addProbeMasks() bool {
+	if rs.useBitset {
+		for _, m := range rs.probe {
+			if rs.maxMergeWork > 0 && rs.mergeWork >= rs.maxMergeWork {
+				return false
+			}
+			rs.mergeWork++
+			if !rs.bs.add(m.Chunk, m.Bits) {
+				if !rs.allowFallback {
+					rs.bitsetFull = true
+					return false
+				}
+				rs.flushBitset()
+				return rs.mergeProbeIntoAcc()
+			}
+		}
+		return true
+	}
+	return rs.mergeProbeIntoAcc()
+}
+
+func (rs *primaryExactRangeScan) addTerm(key []byte) (bool, error) {
+	if bytes.Equal(rs.last, key) {
+		return true, nil
+	}
+	if rs.maxTerms > 0 && rs.terms == rs.maxTerms {
+		return false, nil
+	}
+	rs.last = append(rs.last[:0], key...)
+	rs.workspace.lastProbe = IndexProbeStats{}
+	var err error
+	rs.probe, err = rs.snapshot.appendPrimaryExactMasksKey(
+		rs.probe[:0], rs.workspace, rs.indexID, key,
+	)
+	if err != nil {
+		return false, err
+	}
+	rs.postingPages += rs.workspace.lastProbe.PostingPages
+	if !rs.addProbeMasks() {
+		return false, nil
+	}
+	rs.terms++
+	return true, nil
+}
+
+func (rs *primaryExactRangeScan) visitLeafMask(tileID uint32, chunk uint8, bits uint64) bool {
+	if chunk != 0 || bits == 0 || bits&^rs.epoch.live.word(tileID) != 0 {
+		rs.corrupt = true
+		return false
+	}
+	if rs.maxMergeWork > 0 && rs.mergeWork >= rs.maxMergeWork {
+		rs.workLimit = true
+		return false
+	}
+	rs.mergeWork++
+	if !rs.bs.add(tileID, bits) {
+		rs.bitsetFull = true
+		return false
+	}
+	return true
+}
+
+func (rs *primaryExactRangeScan) scanNoOverlay(start int) (fallbackAt int, err error) {
+	fallbackAt = -1
+	for at := start; at < len(rs.resident.leaves); at++ {
+		leaf := &rs.resident.leaves[at]
+		if len(rs.upper) != 0 && bytes.Compare(leaf.firstKey, rs.upper) >= 0 {
+			break
+		}
+		if !rs.useBitset {
+			return at, nil
+		}
+		startIdx, endIdx := leaf.view.RangeBounds(rs.lower, rs.upper)
+		if endIdx <= startIdx {
+			continue
+		}
+		prevTerms := rs.terms
+		if rs.maxTerms > 0 {
+			newTerms := endIdx - startIdx
+			if startIdx == 0 && len(rs.last) != 0 && bytes.Equal(rs.last, leaf.firstKey) {
+				newTerms--
+			}
+			if newTerms > rs.maxTerms-rs.terms {
+				rs.workLimit = true
+				return -1, nil
+			}
+			rs.terms += newTerms
+		}
+		rs.corrupt, rs.workLimit, rs.bitsetFull = false, false, false
+		leaf.view.VisitRangeMasks(startIdx, endIdx, rs.visitLeafMask)
+		if rs.corrupt {
+			return -1, storeio.ErrPrimaryExactIndexCorrupt
+		}
+		if rs.workLimit {
+			return -1, nil
+		}
+		if rs.bitsetFull {
+			rs.terms = prevTerms
+			if !rs.allowFallback {
+				rs.workLimit = true
+				return -1, nil
+			}
+			rs.flushBitset()
+			return at, nil
+		}
+		if rs.maxTerms > 0 && at+1 < len(rs.resident.leaves) &&
+			(len(rs.upper) == 0 || bytes.Compare(rs.resident.leaves[at+1].firstKey, rs.upper) < 0) {
+			rs.last, _ = leaf.view.AppendKeyAt(endIdx-1, rs.last[:0])
+		} else if rs.maxTerms > 0 {
+			rs.last = rs.last[:0]
+		}
+		rs.postingPages++
+	}
+	return fallbackAt, nil
+}
+
+func (rs *primaryExactRangeScan) scanNoOverlayFallback(fallbackAt int) error {
+	for at := fallbackAt; at < len(rs.resident.leaves); at++ {
+		leaf := &rs.resident.leaves[at]
+		if len(rs.upper) != 0 && bytes.Compare(leaf.firstKey, rs.upper) >= 0 {
+			break
+		}
+		iterator := leaf.view.Range(rs.lower, rs.upper)
+		leafHit := false
+		firstInLeaf := true
+		var lastInLeaf []byte
+		for {
+			key, match, next := iterator.Next()
+			if !next {
+				break
+			}
+			leafHit = true
+			lastInLeaf = key
+			if !firstInLeaf || !bytes.Equal(rs.last, key) {
+				if rs.maxTerms > 0 && rs.terms == rs.maxTerms {
+					rs.workLimit = true
+					return nil
+				}
+				rs.terms++
+			}
+			firstInLeaf = false
+			maskIt := match.MaskIterator()
+			rs.probe = rs.probe[:0]
+			for {
+				tileID, mask, ok := maskIt.Next()
+				if !ok {
+					break
+				}
+				if mask.Chunk != 0 || mask.Bits == 0 ||
+					mask.Bits&^rs.epoch.live.word(tileID) != 0 {
+					return storeio.ErrPrimaryExactIndexCorrupt
+				}
+				rs.probe = append(rs.probe, store.Mask{Chunk: tileID, Bits: mask.Bits})
+			}
+			if len(rs.probe) == 0 {
+				continue
+			}
+			if !rs.mergeProbeIntoAcc() {
+				rs.workLimit = true
+				return nil
+			}
+		}
+		if leafHit {
+			rs.last = append(rs.last[:0], lastInLeaf...)
+			rs.postingPages++
+		}
+	}
+	return nil
+}
+
+func (rs *primaryExactRangeScan) scanWithOverlay(start int) (bool, error) {
+	for at := start; at < len(rs.resident.leaves); at++ {
+		leaf := &rs.resident.leaves[at]
+		if len(rs.upper) != 0 && bytes.Compare(leaf.firstKey, rs.upper) >= 0 {
+			break
+		}
+		iterator := leaf.view.Range(rs.lower, rs.upper)
+		for {
+			key, _, next := iterator.Next()
+			if !next {
+				break
+			}
+			bounded, err := rs.addTerm(key)
+			if err != nil || !bounded {
+				return bounded, err
+			}
+		}
+	}
+	if rs.epoch.termRecordCount.Load() != 0 {
+		for id := rs.epoch.firstTerm(rs.indexID, rs.lower); id != primaryExactNilIdx; id = rs.epoch.nextTerm(id) {
+			entry := rs.epoch.termEntries.at(id)
+			key := rs.epoch.termBytesFor(entry)
+			if len(rs.upper) != 0 && bytes.Compare(key, rs.upper) >= 0 {
+				break
+			}
+			if rs.resident.hasTerm(rs.snapshot.collection.storeID, key) ||
+				!rs.epoch.entryVisible(entry, rs.snapshot.state.root.Generation) {
+				continue
+			}
+			bounded, err := rs.addTerm(key)
+			if err != nil || !bounded {
+				return bounded, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func (rs *primaryExactRangeScan) cleanupBS() {
+	if !rs.pooledBS {
+		rs.bs.reset()
+	}
+	rs.releaseBS()
+}
+
+func (rs *primaryExactRangeScan) run(dst []store.Mask, start int) ([]store.Mask, bool, error) {
+	noOverlay := rs.epoch.termRecordCount.Load() == 0 && rs.epoch.tileRecordCount.Load() == 0
+	if noOverlay {
+		fallbackAt, err := rs.scanNoOverlay(start)
+		if err != nil {
+			rs.cleanupBS()
+			return dst, false, err
+		}
+		if rs.workLimit {
+			if !rs.pooledBS {
+				rs.bs.reset()
+			}
+			return rs.saveWorkLimit(dst)
+		}
+		if fallbackAt >= 0 {
+			if err := rs.scanNoOverlayFallback(fallbackAt); err != nil {
+				rs.releaseBS()
+				return dst, false, err
+			}
+			if rs.workLimit {
+				return rs.saveWorkLimit(dst)
+			}
+		}
+	} else {
+		bounded, err := rs.scanWithOverlay(start)
+		if err != nil {
+			rs.saveWorkspace()
+			rs.cleanupBS()
+			return dst, false, err
+		}
+		if !bounded {
+			if !rs.pooledBS {
+				rs.bs.reset()
+			}
+			return rs.saveWorkLimit(dst)
+		}
+	}
+	return dst, true, nil
+}
+
+func (s *Snapshot) preparePrimaryExactPrefixRange(
 	workspace *IndexWorkspace,
 	name string,
 	prefix []vibejson.Index,
 	span store.IndexRange,
-) ([]store.Mask, bool, error) {
+	dst []store.Mask,
+) (indexID uint32, components [store.MaxIndexColumns]storeio.IndexTermComponent, lower, upper []byte, direct []store.Mask, done, bounded bool, err error) {
 	workspace.lastProbe = IndexProbeStats{}
 	hasRange := span.HasLower || span.HasUpper
-	if len(prefix) == 0 && !hasRange {
-		return dst, false, nil
+	prefixLen := len(prefix)
+	if prefixLen == 0 && !hasRange {
+		return 0, components, nil, nil, dst, true, false, nil
 	}
 	indexID, ok := lookupIndexNameID(s.indexNameIDs, name)
 	if !ok {
-		return dst, false, store.ErrIndexNotFound
+		return 0, components, nil, nil, dst, true, false, store.ErrIndexNotFound
 	}
 	if int(indexID) >= len(s.indexes) || s.indexes[indexID].N == 0 {
-		return dst, false, store.ErrIndexArity
+		return 0, components, nil, nil, dst, true, false, store.ErrIndexArity
 	}
 	exact := s.indexes[indexID]
-	prefixLen := len(prefix)
-	if hasRange {
-		if prefixLen >= int(exact.N) {
-			return dst, false, store.ErrIndexArity
-		}
-	} else if prefixLen > int(exact.N) {
-		return dst, false, store.ErrIndexArity
+	if hasRange && prefixLen >= int(exact.N) || !hasRange && prefixLen > int(exact.N) {
+		return 0, components, nil, nil, dst, true, false, store.ErrIndexArity
 	}
-
-	var components [store.MaxIndexColumns]storeio.IndexTermComponent
-	for i := range prefix {
-		component, ok := primaryExactComponent(prefix[i].Root().Raw())
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		components[i] = component
-	}
-
-	// Full-arity pure prefix equality resolves directly to one exact term lookup.
 	if !hasRange && prefixLen == int(exact.N) {
-		key, ok := storeio.AppendIndexTermKey(
-			workspace.needle[:0], components[:prefixLen],
-		)
+		for i := range prefix {
+			comp, cok := primaryExactComponent(prefix[i].Root().Raw())
+			if !cok {
+				return 0, components, nil, nil, dst, true, false, store.ErrIndexScalar
+			}
+			components[i] = comp
+		}
+		key, kok := storeio.AppendIndexTermKey(workspace.needle[:0], components[:prefixLen])
 		if cap(key) > cap(workspace.needle) {
 			workspace.needle = key
 		}
-		if !ok {
-			return dst, false, store.ErrIndexScalar
+		if !kok {
+			return 0, components, nil, nil, dst, true, false, store.ErrIndexScalar
 		}
 		out, err := s.appendPrimaryExactMasksKey(dst, workspace, indexID, key)
-		if err != nil {
-			return dst, false, err
-		}
-		return out, true, nil
+		return 0, components, nil, nil, out, true, err == nil, err
 	}
-
-	var lower, upper []byte
-	if span.HasLower {
-		component, ok := primaryExactComponent(span.Lower.Root().Raw())
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		components[prefixLen] = component
-		var key []byte
-		if span.LowerInclusive {
-			key, ok = storeio.AppendIndexTermPrefixLower(
-				workspace.rangeLower[:0], components[:prefixLen+1],
-			)
-		} else {
-			key, ok = storeio.AppendIndexTermPrefixUpper(
-				workspace.rangeLower[:0], components[:prefixLen+1],
-			)
-		}
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		workspace.rangeLower = key
-		lower = key
-	} else if prefixLen > 0 {
-		key, ok := storeio.AppendIndexTermPrefixLower(
-			workspace.rangeLower[:0], components[:prefixLen],
-		)
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		workspace.rangeLower = key
-		lower = key
+	lower, upper, ok = encodePrimaryExactPrefixRangeBounds(
+		prefix, span, workspace.rangeLower, workspace.rangeUpper, &components,
+	)
+	if !ok {
+		return 0, components, nil, nil, dst, true, false, store.ErrIndexScalar
 	}
-
-	if span.HasUpper {
-		component, ok := primaryExactComponent(span.Upper.Root().Raw())
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		components[prefixLen] = component
-		var key []byte
-		if span.UpperInclusive {
-			key, ok = storeio.AppendIndexTermPrefixUpper(
-				workspace.rangeUpper[:0], components[:prefixLen+1],
-			)
-		} else {
-			key, ok = storeio.AppendIndexTermPrefixLower(
-				workspace.rangeUpper[:0], components[:prefixLen+1],
-			)
-		}
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		workspace.rangeUpper = key
-		upper = key
-	} else if prefixLen > 0 {
-		key, ok := storeio.AppendIndexTermPrefixUpper(
-			workspace.rangeUpper[:0], components[:prefixLen],
-		)
-		if !ok {
-			return dst, false, store.ErrIndexScalar
-		}
-		workspace.rangeUpper = key
-		upper = key
+	if len(lower) != 0 {
+		workspace.rangeLower = lower
 	}
-
+	if len(upper) != 0 {
+		workspace.rangeUpper = upper
+	}
 	if len(lower) != 0 && len(upper) != 0 && bytes.Compare(lower, upper) >= 0 {
-		return dst, true, nil
+		return 0, components, nil, nil, dst, true, true, nil
 	}
+	return indexID, components, lower, upper, dst, false, false, nil
+}
 
+func (s *Snapshot) resolveExactPrefixEpoch(indexID uint32, lower []byte) (*primaryExactEpoch, *primaryExactResident, int, error) {
 	epoch := s.epoch
 	if epoch == nil {
-		return dst, true, nil
+		return nil, nil, 0, nil
 	}
 	if !epoch.hydrated.Load() {
 		if err := epoch.ensureHydrated(s.collection); err != nil {
-			return dst, false, err
+			return nil, nil, 0, err
 		}
 	}
 	if int(indexID) >= len(epoch.exact) {
-		return dst, true, nil
+		return nil, nil, 0, nil
 	}
 	resident := &epoch.exact[indexID]
-	acc := workspace.rangeAcc[:0]
-	merge := workspace.rangeMerge[:0]
-	probe := workspace.rangeProbe[:0]
-	last := workspace.rangeLast[:0]
-	terms := 0
-	mergeWork := 0
-	postingPages := 0
-
-	// Start at the predecessor leaf because it may contain lower after a first
-	// term smaller than lower. Upper terminates the leaf walk before any later
-	// prefix-compressed key is reconstructed.
 	start := 0
 	if len(lower) != 0 && len(resident.leaves) != 0 {
 		start = primaryExactLeafAt(resident.leaves, lower, 0)
@@ -289,7 +602,29 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			start = 0
 		}
 	}
+	return epoch, resident, start, nil
+}
 
+func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
+	dst []store.Mask,
+	workspace *IndexWorkspace,
+	name string,
+	prefix []vibejson.Index,
+	span store.IndexRange,
+) ([]store.Mask, bool, error) {
+	indexID, components, lower, upper, out, done, bounded, err := s.preparePrimaryExactPrefixRange(
+		workspace, name, prefix, span, dst,
+	)
+	if done {
+		return out, bounded, err
+	}
+	epoch, resident, start, err := s.resolveExactPrefixEpoch(indexID, lower)
+	if err != nil {
+		return dst, false, err
+	}
+	if epoch == nil {
+		return dst, true, nil
+	}
 	if workspace.estimating {
 		covered := 0
 		for at := start; at < len(resident.leaves); at++ {
@@ -297,8 +632,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
 				break
 			}
-			terms := leaf.view.Range(lower, upper)
-			covered += terms.Len()
+			it := leaf.view.Range(lower, upper)
+			covered += it.Len()
 		}
 		if covered > primaryExactCountedTerms {
 			workspace.terms = covered
@@ -306,310 +641,72 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		}
 	}
 
-	// O(T + C) flat chunk-bitset accumulator avoids O(T * C) repeated
-	// unionPrimaryExactRangeMasks merges across many distinct index terms.
 	bs, bsSlot := acquireExactRangeBitset()
-	useBitset := true
-	releaseBS := func() {
-		bs.releaseRangeBitset(bsSlot)
+	rs := primaryExactRangeScan{
+		snapshot:      s,
+		workspace:     workspace,
+		epoch:         epoch,
+		resident:      resident,
+		indexID:       indexID,
+		lower:         lower,
+		upper:         upper,
+		bs:            bs,
+		bsSlot:        bsSlot,
+		pooledBS:      true,
+		acc:           workspace.rangeAcc[:0],
+		merge:         workspace.rangeMerge[:0],
+		probe:         workspace.rangeProbe[:0],
+		last:          workspace.rangeLast[:0],
+		useBitset:     true,
+		allowFallback: true,
+		maxTerms:      primaryExactRangeMaxTerms,
+		maxMergeWork:  primaryExactRangeMaxMaskMergeWork,
 	}
-
-	flushBitset := func() {
-		if !useBitset {
-			return
-		}
-		acc, _ = bs.drain(acc[:0])
-		useBitset = false
-	}
-
-	saveWorkLimit := func() ([]store.Mask, bool, error) {
-		workspace.rangeProbe = probe
-		workspace.rangeAcc = acc
-		workspace.rangeMerge = merge
-		workspace.rangeLast = last
-		workspace.lastProbe = IndexProbeStats{}
-		releaseBS()
-		return dst, false, nil
-	}
-	mergeProbeIntoAcc := func() bool {
-		remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-		if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-			return false
-		}
-		mergeWork += len(acc) + len(probe)
-		if len(acc) == 0 {
-			acc, probe = probe, acc[:0]
-		} else {
-			merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-			acc, merge = merge, acc[:0]
-		}
-		return true
-	}
-
-	noOverlay := epoch.termRecordCount.Load() == 0 && epoch.tileRecordCount.Load() == 0
-	if noOverlay {
-		fallbackAt := -1
-		for at := start; at < len(resident.leaves); at++ {
-			leaf := &resident.leaves[at]
-			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
-				break
-			}
-			if !useBitset {
-				fallbackAt = at
-				break
-			}
-			startIdx, endIdx := leaf.view.RangeBounds(lower, upper)
-			if endIdx <= startIdx {
-				continue
-			}
-			prevTerms := terms
-			newTerms := endIdx - startIdx
-			if startIdx == 0 && len(last) != 0 && bytes.Equal(last, leaf.firstKey) {
-				newTerms--
-			}
-			if newTerms > primaryExactRangeMaxTerms-terms {
-				return saveWorkLimit()
-			}
-			terms += newTerms
-			var corrupt, workLimit, bitsetFull bool
-			leaf.view.VisitRangeMasks(startIdx, endIdx, func(tileID uint32, chunk uint8, bits uint64) bool {
-				if chunk != 0 || bits == 0 || bits&^epoch.live.word(tileID) != 0 {
-					corrupt = true
-					return false
-				}
-				if mergeWork >= primaryExactRangeMaxMaskMergeWork {
-					workLimit = true
-					return false
-				}
-				mergeWork++
-				if !bs.add(tileID, bits) {
-					bitsetFull = true
-					return false
-				}
-				return true
-			})
-			if corrupt {
-				releaseBS()
-				return dst, false, storeio.ErrPrimaryExactIndexCorrupt
-			}
-			if workLimit {
-				return saveWorkLimit()
-			}
-			if bitsetFull {
-				terms = prevTerms
-				flushBitset()
-				fallbackAt = at
-				break
-			}
-			if at+1 < len(resident.leaves) &&
-				(len(upper) == 0 || bytes.Compare(resident.leaves[at+1].firstKey, upper) < 0) {
-				last, _ = leaf.view.AppendKeyAt(endIdx-1, last[:0])
-			} else {
-				last = last[:0]
-			}
-			postingPages++
-		}
-		if fallbackAt >= 0 {
-			for at := fallbackAt; at < len(resident.leaves); at++ {
-				leaf := &resident.leaves[at]
-				if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
-					break
-				}
-				iterator := leaf.view.Range(lower, upper)
-				leafHit := false
-				firstInLeaf := true
-				var lastInLeaf []byte
-				for {
-					key, match, next := iterator.Next()
-					if !next {
-						break
-					}
-					leafHit = true
-					lastInLeaf = key
-					if !firstInLeaf || !bytes.Equal(last, key) {
-						if terms == primaryExactRangeMaxTerms {
-							return saveWorkLimit()
-						}
-						terms++
-					}
-					firstInLeaf = false
-					maskIt := match.MaskIterator()
-					probe = probe[:0]
-					for {
-						tileID, mask, ok := maskIt.Next()
-						if !ok {
-							break
-						}
-						if mask.Chunk != 0 || mask.Bits == 0 ||
-							mask.Bits&^epoch.live.word(tileID) != 0 {
-							releaseBS()
-							return dst, false, storeio.ErrPrimaryExactIndexCorrupt
-						}
-						probe = append(probe, store.Mask{Chunk: tileID, Bits: mask.Bits})
-					}
-					if len(probe) == 0 {
-						continue
-					}
-					if !mergeProbeIntoAcc() {
-						return saveWorkLimit()
-					}
-				}
-				if leafHit {
-					last = append(last[:0], lastInLeaf...)
-					postingPages++
-				}
-			}
-		}
-	} else {
-		appendTerm := func(key []byte) (bool, error) {
-			if bytes.Equal(last, key) {
-				return true, nil
-			}
-			if terms == primaryExactRangeMaxTerms {
-				return false, nil
-			}
-			last = append(last[:0], key...)
-			workspace.lastProbe = IndexProbeStats{}
-			var err error
-			probe, err = s.appendPrimaryExactMasksKey(
-				probe[:0], workspace, indexID, key,
-			)
-			if err != nil {
-				return false, err
-			}
-			postingPages += workspace.lastProbe.PostingPages
-			if useBitset {
-				for _, m := range probe {
-					if mergeWork >= primaryExactRangeMaxMaskMergeWork {
-						return false, nil
-					}
-					mergeWork++
-					if !bs.add(m.Chunk, m.Bits) {
-						flushBitset()
-						if !mergeProbeIntoAcc() {
-							return false, nil
-						}
-						break
-					}
-				}
-				terms++
-				return true, nil
-			}
-			if !mergeProbeIntoAcc() {
-				return false, nil
-			}
-			terms++
-			return true, nil
-		}
-
-		for at := start; at < len(resident.leaves); at++ {
-			leaf := &resident.leaves[at]
-			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
-				break
-			}
-			iterator := leaf.view.Range(lower, upper)
-			for {
-				key, _, next := iterator.Next()
-				if !next {
-					break
-				}
-				bounded, err := appendTerm(key)
-				if err != nil {
-					releaseBS()
-					return dst, false, err
-				}
-				if !bounded {
-					return saveWorkLimit()
-				}
-			}
-		}
-
-		if epoch.termRecordCount.Load() != 0 {
-			for id := epoch.firstTerm(indexID, lower); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
-				entry := epoch.termEntries.at(id)
-				key := epoch.termBytesFor(entry)
-				if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
-					break
-				}
-				if resident.hasTerm(s.collection.storeID, key) ||
-					!epoch.entryVisible(entry, s.state.root.Generation) {
-					continue
-				}
-				bounded, err := appendTerm(key)
-				if err != nil {
-					releaseBS()
-					return dst, false, err
-				}
-				if !bounded {
-					return saveWorkLimit()
-				}
-			}
-		}
+	out, bounded, err = rs.run(dst, start)
+	if err != nil || !bounded {
+		return out, bounded, err
 	}
 
 	// Open-upper-bound soundness on compound prefix+range (e.g. a = ? AND b > ?):
-	// JSON containers (arrays/objects) sort above all scalars under evalCmp, so
-	// documents with matching leading scalar prefix components[:prefixLen] and a
-	// container at column prefixLen are stored at the truncated prefix key
-	// [ver][c_0]...[c_{prefixLen-1}][0x00] which sorts strictly before lower.
-	// Union that single exact term so container values are never dropped.
+	// JSON containers sort above all scalars under evalCmp, so documents with
+	// matching leading scalar prefix and a container at column len(prefix) live
+	// at the truncated prefix key [ver][c_0]...[c_{prefixLen-1}][0x00].
+	prefixLen := len(prefix)
 	if prefixLen > 0 && span.HasLower && !span.HasUpper {
-		truncKey, truncOK := storeio.AppendIndexTermKey(
-			workspace.needle[:0], components[:prefixLen],
-		)
+		truncKey, truncOK := storeio.AppendIndexTermKey(workspace.needle[:0], components[:prefixLen])
 		if cap(truncKey) > cap(workspace.needle) {
 			workspace.needle = truncKey
 		}
 		if truncOK {
 			workspace.lastProbe = IndexProbeStats{}
-			var err error
-			probe, err = s.appendPrimaryExactMasksKey(
-				probe[:0], workspace, indexID, truncKey,
-			)
+			rs.probe, err = s.appendPrimaryExactMasksKey(rs.probe[:0], workspace, indexID, truncKey)
 			if err != nil {
-				releaseBS()
+				rs.releaseBS()
 				return dst, false, err
 			}
-			if len(probe) != 0 {
-				if terms == primaryExactRangeMaxTerms {
-					return saveWorkLimit()
+			if len(rs.probe) != 0 {
+				if rs.terms == primaryExactRangeMaxTerms {
+					return rs.saveWorkLimit(dst)
 				}
-				postingPages += workspace.lastProbe.PostingPages
-				if useBitset {
-					for _, m := range probe {
-						if mergeWork >= primaryExactRangeMaxMaskMergeWork {
-							return saveWorkLimit()
-						}
-						mergeWork++
-						if !bs.add(m.Chunk, m.Bits) {
-							flushBitset()
-							if !mergeProbeIntoAcc() {
-								return saveWorkLimit()
-							}
-							break
-						}
-					}
-				} else if !mergeProbeIntoAcc() {
-					return saveWorkLimit()
+				rs.postingPages += workspace.lastProbe.PostingPages
+				if !rs.addProbeMasks() {
+					return rs.saveWorkLimit(dst)
 				}
-				terms++
+				rs.terms++
 			}
 		}
 	}
 
-	workspace.rangeProbe = probe
-	workspace.rangeAcc = acc
-	workspace.rangeMerge = merge
-	workspace.rangeLast = last
-	if useBitset {
-		out, stats := bs.drain(dst)
-		stats.PostingPages = postingPages
+	rs.saveWorkspace()
+	if rs.useBitset {
+		out, stats := rs.bs.drain(dst)
+		stats.PostingPages = rs.postingPages
 		workspace.lastProbe = stats
-		releaseBS()
+		rs.releaseBS()
 		return out, true, nil
 	}
-	stats := IndexProbeStats{PostingPages: postingPages}
-	for _, mask := range acc {
+	stats := IndexProbeStats{PostingPages: rs.postingPages}
+	for _, mask := range rs.acc {
 		if mask.Bits == 0 {
 			continue
 		}
@@ -617,8 +714,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		stats.CandidateChunks++
 	}
 	workspace.lastProbe = stats
-	releaseBS()
-	return append(dst, acc...), true, nil
+	rs.releaseBS()
+	return append(dst, rs.acc...), true, nil
 }
 
 func (r *primaryExactResident) hasTerm(

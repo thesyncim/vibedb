@@ -483,19 +483,26 @@ func (t *LateralPKTable) Lookup(tenantID uint64, id int64) (uint32, bool) {
 		return 0, false
 	}
 	h := lateralPKHash(tenantID, id)
+	g := h & t.groupMask
+	return t.probeFrom(tenantID, id, h, g, t.ctrls[g])
+}
+
+func (t *LateralPKTable) probeFrom(tenantID uint64, id int64, h, g, cw uint64) (uint32, bool) {
 	tag := uint8((h >> 32) & 0x7f)
 	rep := lateralPKOnes * uint64(tag)
-	g := h & t.groupMask
+	ctrls := t.ctrls
+	slots := t.slots
+	tenants := t.tenants
+	ids := t.ids
 	mask := t.groupMask
 	for {
-		cw := t.ctrls[g]
 		x := cw ^ rep
 		match := ^(((x & lateralPKLows) + lateralPKLows) | x) & lateralPKCtrlEmpty
 		base := g * 8
 		for match != 0 {
 			lane := bits.TrailingZeros64(match) >> 3
-			idx := t.slots[base+uint64(lane)] - 1
-			if t.tenants[idx] == tenantID && t.ids[idx] == id {
+			idx := slots[base+uint64(lane)] - 1
+			if tenants[idx] == tenantID && ids[idx] == id {
 				return idx, true
 			}
 			match &= match - 1
@@ -504,6 +511,7 @@ func (t *LateralPKTable) Lookup(tenantID uint64, id int64) (uint32, bool) {
 			return 0, false
 		}
 		g = (g + 1) & mask
+		cw = ctrls[g]
 	}
 }
 
@@ -548,9 +556,6 @@ func (table *LateralPKTable) ExecuteInner(
 	}
 	out := sc.Out
 	ctrls := table.ctrls
-	slots := table.slots
-	tenants := table.tenants
-	ids := table.ids
 	hasDelete := table.hasDelete
 	scores := table.scores
 	mask := table.groupMask
@@ -573,35 +578,14 @@ func (table *LateralPKTable) ExecuteInner(
 			Score:     scores[idx],
 		})
 	}
-	probeFrom := func(id int64, g, cw uint64) (uint32, bool) {
-		tag := uint8((lateralPKHash(tenantID, id) >> 32) & 0x7f)
-		rep := lateralPKOnes * uint64(tag)
-		for {
-			x := cw ^ rep
-			match := ^(((x & lateralPKLows) + lateralPKLows) | x) & lateralPKCtrlEmpty
-			base := g * 8
-			for match != 0 {
-				lane := bits.TrailingZeros64(match) >> 3
-				cand := slots[base+uint64(lane)] - 1
-				if tenants[cand] == tenantID && ids[cand] == id {
-					return cand, true
-				}
-				match &= match - 1
-			}
-			if cw&lateralPKCtrlEmpty != 0 {
-				return 0, false
-			}
-			g = (g + 1) & mask
-			cw = ctrls[g]
-		}
-	}
 	probeOne := func(outerIdx int, orow LateralPKOuterRow) {
 		if orow.IsNull {
 			sc.NullSkipped++
 			return
 		}
-		g := lateralPKHash(tenantID, orow.EntityID) & mask
-		idx, ok := probeFrom(orow.EntityID, g, ctrls[g])
+		h := lateralPKHash(tenantID, orow.EntityID)
+		g := h & mask
+		idx, ok := table.probeFrom(tenantID, orow.EntityID, h, g, ctrls[g])
 		emit(outerIdx, orow, idx, ok)
 	}
 
@@ -611,16 +595,18 @@ func (table *LateralPKTable) ExecuteInner(
 	for ; i+4 <= n; i += 4 {
 		o0, o1, o2, o3 := outer[i], outer[i+1], outer[i+2], outer[i+3]
 		if !o0.IsNull && !o1.IsNull && !o2.IsNull && !o3.IsNull {
-			g0 := lateralPKHash(tenantID, o0.EntityID) & mask
-			g1 := lateralPKHash(tenantID, o1.EntityID) & mask
-			g2 := lateralPKHash(tenantID, o2.EntityID) & mask
-			g3 := lateralPKHash(tenantID, o3.EntityID) & mask
+			h0 := lateralPKHash(tenantID, o0.EntityID)
+			h1 := lateralPKHash(tenantID, o1.EntityID)
+			h2 := lateralPKHash(tenantID, o2.EntityID)
+			h3 := lateralPKHash(tenantID, o3.EntityID)
+			g0, g1, g2, g3 := h0&mask, h1&mask, h2&mask, h3&mask
 			cw0, cw1, cw2, cw3 := ctrls[g0], ctrls[g1], ctrls[g2], ctrls[g3]
+			hs := [4]uint64{h0, h1, h2, h3}
 			gs := [4]uint64{g0, g1, g2, g3}
 			cws := [4]uint64{cw0, cw1, cw2, cw3}
 			os := [4]LateralPKOuterRow{o0, o1, o2, o3}
 			for j := range 4 {
-				idx, ok := probeFrom(os[j].EntityID, gs[j], cws[j])
+				idx, ok := table.probeFrom(tenantID, os[j].EntityID, hs[j], gs[j], cws[j])
 				emit(i+j, os[j], idx, ok)
 			}
 			continue

@@ -331,7 +331,7 @@ for buffers just produced inside `storeio`. SIMD set ops dispatch via
 
 ### 3.2.6 In-Memory `ExactPostingSet`
 
-Authoritative source: [`store/durable/exact_posting_hybrid.go`](../../store/durable/exact_posting_hybrid.go).
+Prior source: `store/durable/exact_posting_hybrid.go` (removed).
 
 `ExactPostingSet` is the mutable/in-memory counterpart used by secondary
 indexes inside `store/durable`. Each 65,536-docID chunk selects among three
@@ -955,7 +955,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | Shared sidecar ID maps | [`sql/driver/sidecar_map.go`](../../sql/driver/sidecar_map.go), [`sql/driver/sidecar_vector_map.go`](../../sql/driver/sidecar_vector_map.go) | `sidecarMapHeaderSize`, `sidecarMapWriter`, `saveVectorMap`, `loadVectorMap` |
 | Exact index extraction plan | [`store/durable/exact_index_trie.go`](../../store/durable/exact_index_trie.go) | `ExactIndexPlan`, `ExactTypedColumn`, `MaxExactTrieCols`, `MaxExactTrieDepth` |
 | Exact index epoch residency | [`store/durable/store_file_primary_exact.go`](../../store/durable/store_file_primary_exact.go), [`store/durable/store_file_index_bound.go`](../../store/durable/store_file_index_bound.go) | `primaryExactLeaf`, `primaryExactResident`, `primaryExactLeafAt`, `IndexProbeMemoryBound` |
-| Adaptive in-RAM postings | [`store/durable/exact_posting_hybrid.go`](../../store/durable/exact_posting_hybrid.go) | `ExactPostingSet`, `ExactPostingScratch`, `postingKindArray`, `postingKindRun`, `postingKindBitset` |
+| Adaptive in-RAM postings | `store/durable/exact_posting_hybrid.go` (removed) | `ExactPostingSet`, `ExactPostingScratch`, `postingKindArray`, `postingKindRun`, `postingKindBitset` |
 | `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go), [`internal/storeio/index_term_leaf_builder.go`](../../internal/storeio/index_term_leaf_builder.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `indexTermLeafChecksum` |
 | `VJDS` dense term leaf | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
 | `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |

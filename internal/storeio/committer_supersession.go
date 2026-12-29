@@ -126,15 +126,8 @@ func (c *Committer) coalesceManualPagesLocked(
 				end := uint64(write.Offset) + uint64(write.Length)
 				if end == highest {
 					write.pendingFlags |= pendingWriteTailWitness
-					for _, extent := range retirements {
-						if extent.Offset == ref.Offset &&
-							extent.Length == uint64(ref.Length) &&
-							extent.RetiredGeneration != 0 &&
-							extent.RetiredGeneration < generation {
-							write.retiredGeneration =
-								extent.RetiredGeneration
-							break
-						}
+					if extent, ok := findExactRetirement(retirements, ref, generation); ok {
+						write.retiredGeneration = extent.RetiredGeneration
 					}
 					break
 				}
@@ -149,16 +142,8 @@ func (c *Committer) coalesceManualPagesLocked(
 				// report is conservative: normal generation/fallback
 				// reclamation still owns the extent.
 				if len(superseded) < cap(superseded) {
-					for _, extent := range retirements {
-						if extent.Offset == ref.Offset &&
-							extent.Length == uint64(ref.Length) &&
-							extent.RetiredGeneration != 0 &&
-							extent.RetiredGeneration < generation {
-							superseded = append(
-								superseded, extent,
-							)
-							break
-						}
+					if extent, ok := findExactRetirement(retirements, ref, generation); ok {
+						superseded = append(superseded, extent)
 					}
 				}
 				write.retiredGeneration = 0
@@ -296,4 +281,16 @@ func (c *Committer) mergeManualBatchLocked(
 func (c *Committer) recycleMergedBatchLocked(batch *Batch) {
 	clear(batch.pages)
 	c.recycleBatchCoreLocked(batch)
+}
+
+func findExactRetirement(retirements []FreeExtent, ref PageRef, generation uint64) (FreeExtent, bool) {
+	for _, extent := range retirements {
+		if extent.Offset == ref.Offset &&
+			extent.Length == uint64(ref.Length) &&
+			extent.RetiredGeneration != 0 &&
+			extent.RetiredGeneration < generation {
+			return extent, true
+		}
+	}
+	return FreeExtent{}, false
 }

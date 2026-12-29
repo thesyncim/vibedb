@@ -342,18 +342,7 @@ func (recovery *databaseTxnRecovery) preflightAndReplay(
 		if c == nil || !c.journalEnabled() {
 			continue
 		}
-		var resolve recoveryJournalDecisionResolver
-		var epoch uint64
-		if recovery.absent {
-			resolve = absentLogResolver()
-			last, _ := c.journal.LastConditional()
-			epoch = last.MarkerEpoch
-		} else {
-			resolve = targetBindingResolver(
-				recovery.decisions, c.storeID, c.journalID,
-			)
-			epoch = recovery.decisions.Epoch()
-		}
+		resolve, epoch := recovery.resolverFor(c)
 		if err := c.preflightRecoveryJournalResolved(resolve, epoch); err != nil {
 			return err
 		}
@@ -366,18 +355,7 @@ func (recovery *databaseTxnRecovery) preflightAndReplay(
 			continue
 		}
 		rootGeneration := c.committer.DurableGeneration()
-		var resolve recoveryJournalDecisionResolver
-		var epoch uint64
-		if recovery.absent {
-			resolve = absentLogResolver()
-			last, _ := c.journal.LastConditional()
-			epoch = last.MarkerEpoch
-		} else {
-			resolve = targetBindingResolver(
-				recovery.decisions, c.storeID, c.journalID,
-			)
-			epoch = recovery.decisions.Epoch()
-		}
+		resolve, epoch := recovery.resolverFor(c)
 		keep := false
 		if i < len(requests) && requests[i].RetainJournal != nil && c.journal.Cursor() != 0 && rootGeneration <= c.journal.LiveEndGeneration() {
 			h := c.journal.Header()
@@ -426,6 +404,22 @@ func loadDatabaseTxnRecovery(
 	return log.loadDatabaseTxnRecovery(nil)
 }
 
+func (recovery *databaseTxnRecovery) resolverFor(c *Table) (recoveryJournalDecisionResolver, uint64) {
+	if recovery.absent {
+		last, _ := c.journal.LastConditional()
+		return absentLogResolver(), last.MarkerEpoch
+	}
+	return targetBindingResolver(recovery.decisions, c.storeID, c.journalID), recovery.decisions.Epoch()
+}
+
+func (l *TxnLog) anyConditionalHeld(requests []TransactionTableOpen) (bool, error) {
+	holds, holdErr := directoryHoldsAnyConditional(l.root)
+	if holdErr == nil && !holds {
+		holds, holdErr = requestsHoldAnyConditional(requests)
+	}
+	return holds, holdErr
+}
+
 func (l *TxnLog) loadDatabaseTxnRecovery(requests []TransactionTableOpen) (*databaseTxnRecovery, error) {
 	recovery := &databaseTxnRecovery{dir: l.dir, log: l}
 
@@ -435,10 +429,7 @@ func (l *TxnLog) loadDatabaseTxnRecovery(requests []TransactionTableOpen) (*data
 			_ = l.Close()
 			return nil, statErr
 		}
-		holds, holdErr := directoryHoldsAnyConditional(l.root)
-		if holdErr == nil && !holds {
-			holds, holdErr = requestsHoldAnyConditional(requests)
-		}
+		holds, holdErr := l.anyConditionalHeld(requests)
 		if holdErr != nil {
 			_ = l.Close()
 			return nil, holdErr
@@ -466,10 +457,7 @@ func (l *TxnLog) loadDatabaseTxnRecovery(requests []TransactionTableOpen) (*data
 	)
 	if err != nil {
 		if errors.Is(err, storeio.ErrTxnMarkerNoValidHeader) {
-			holds, holdErr := directoryHoldsAnyConditional(l.root)
-			if holdErr == nil && !holds {
-				holds, holdErr = requestsHoldAnyConditional(requests)
-			}
+			holds, holdErr := l.anyConditionalHeld(requests)
 			if holdErr != nil {
 				_ = l.Close()
 				return nil, holdErr

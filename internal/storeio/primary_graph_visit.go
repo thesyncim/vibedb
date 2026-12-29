@@ -70,21 +70,17 @@ func (cache *PageCache) AppendPrimaryTabletKeyBounds(
 				row = leaf.Len() - 1
 			}
 			dst, ok = leaf.AppendKey(dst, row)
-			leafLease.Release()
-			if !ok {
-				return dst, ErrGlobalTabletCatalogCorrupt
+		} else {
+			leaf, err := OpenCompactPrimaryStripe(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, leafBounds)
+			if err != nil {
+				leafLease.Release()
+				return dst, err
 			}
-			return dst, nil
+			if row < 0 {
+				row = leaf.Len() - 1
+			}
+			dst, ok = leaf.AppendKey(dst, row)
 		}
-		leaf, err := OpenCompactPrimaryStripe(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, leafBounds)
-		if err != nil {
-			leafLease.Release()
-			return dst, err
-		}
-		if row < 0 {
-			row = leaf.Len() - 1
-		}
-		dst, ok = leaf.AppendKey(dst, row)
 		leafLease.Release()
 		if !ok {
 			return dst, ErrGlobalTabletCatalogCorrupt

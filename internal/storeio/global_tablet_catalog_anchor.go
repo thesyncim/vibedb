@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -56,6 +55,12 @@ func ValidateGlobalTabletCatalogAnchorLoaded(
 	if err != nil {
 		return err
 	}
+	return validateGlobalTabletAnchorLeafBounds(page, tabletID, bounds)
+}
+
+func validateGlobalTabletAnchorLeafBounds(
+	page segmentedTabletRouterAnchorView, tabletID uint32, bounds GlobalTabletCatalogBounds,
+) error {
 	for rank := 0; rank < int(page.count); rank++ {
 		slot := page.ranks[rank]
 		localID := binary.LittleEndian.Uint16(page.localIDs[int(slot)*2:])
@@ -94,17 +99,8 @@ func OpenGlobalTabletCatalogAnchor(
 	if err != nil {
 		return GlobalTabletCatalogAnchorView{}, err
 	}
-	for rank := 0; rank < int(page.count); rank++ {
-		slot := page.ranks[rank]
-		localID := binary.LittleEndian.Uint16(page.localIDs[int(slot)*2:])
-		bucket, bucketOK := MakeTabletLocalIdentityBucket(
-			root.inner.tabletID, uint32(localID),
-		)
-		leaf, _, leafOK := page.handleAt(slot, BucketID(bucket))
-		if !bucketOK || !leafOK || !root.bounds.contains(leaf) {
-			return GlobalTabletCatalogAnchorView{},
-				globalTabletCatalogCorrupt("anchor leaf bounds")
-		}
+	if err := validateGlobalTabletAnchorLeafBounds(page, root.inner.tabletID, root.bounds); err != nil {
+		return GlobalTabletCatalogAnchorView{}, err
 	}
 	return GlobalTabletCatalogAnchorView{
 		page: page, ref: ref, locator: root.locator,
@@ -179,13 +175,7 @@ func (v *GlobalTabletCatalogAnchorView) leafSplitNeedsNewAnchor(
 			"%w: localized leaf split route", ErrInvalidWrite,
 		)
 	}
-	sourceRank := -1
-	for rank := 0; rank < int(v.page.count); rank++ {
-		if v.page.ranks[rank] == route.RowSlot {
-			sourceRank = rank
-			break
-		}
-	}
+	sourceRank := v.rankOfSlot(route.RowSlot)
 	if sourceRank < 0 {
 		return false, fmt.Errorf(
 			"%w: localized leaf split rank", ErrInvalidWrite,
@@ -291,58 +281,22 @@ func (v *GlobalTabletCatalogAnchorView) ResolveBucket(
 }
 
 func (v *globalTabletCatalogSegmentedRootView) rootUpperBound(key []byte) int {
-	low, high := 1, int(v.pageCount)
-	for low < high {
-		mid := int(uint(low+high) >> 1)
-		fence := v.rootFence(mid).a
-		if bytes.Compare(fence, key) <= 0 {
-			low = mid + 1
-		} else {
-			high = mid
-		}
-	}
-	return low
+	return segmentedTabletRouterRootUpperBound(v.rootOffsets, v.rootKeys, v.pageCount, key)
 }
 
 func (v *globalTabletCatalogSegmentedRootView) rootFence(
 	rank int,
 ) segmentedTabletRouterFence {
-	start := int(binary.LittleEndian.Uint16(v.rootOffsets[rank*2:]))
-	end := int(binary.LittleEndian.Uint16(v.rootOffsets[(rank+1)*2:]))
-	return segmentedTabletRouterFence{a: v.rootKeys[start:end]}
+	return segmentedTabletRouterRootFence(v.rootOffsets, v.rootKeys, rank)
 }
 
 func (v *globalTabletCatalogSegmentedRootView) anchorRef(
 	pageID uint8,
 ) (PageRef, bool) {
-	if pageID >= SegmentedTabletRouterMaxPages {
-		return PageRef{}, false
-	}
-	start := int(pageID) * segmentedTabletRouterRootRefBytes
-	src := v.rootRefs[start : start+segmentedTabletRouterRootRefBytes]
-	if allZero(src) {
-		return PageRef{}, false
-	}
-	logicalID, ok := GlobalTabletCatalogAnchorLogicalID(v.tabletID, pageID)
-	if !ok {
-		return PageRef{}, false
-	}
-	ref := PageRef{
-		Offset:     segmentedTabletRouterGetUint48(src) << 12,
-		LogicalID:  logicalID,
-		Generation: segmentedTabletRouterGetUint48(src[6:]),
-		Length:     uint32(4096) << src[12],
-		Kind:       v.anchorKind,
-	}
-	return ref, segmentedTabletRouterValidateAnchorRef(
-		ref,
-		SegmentedTabletRouterHeader{
-			StoreID: v.storeID, TabletID: v.tabletID,
-			Generation: v.generation,
-			AnchorKind: v.anchorKind, LeafKind: v.leafKind,
-		},
-		pageID,
-	) == nil
+	return segmentedTabletRouterDecodeAnchorRef(
+		v.rootRefs, v.storeID, v.tabletID, v.generation,
+		v.anchorKind, v.leafKind, pageID,
+	)
 }
 
 func (v globalTabletCatalogSegmentedRootView) segmentedView() SegmentedTabletRouterView {
@@ -371,56 +325,22 @@ func globalTabletCatalogRootRefsWithinBounds(
 func globalTabletCatalogOpenSegmentedRootOnly(
 	root []byte,
 ) (globalTabletCatalogSegmentedRootView, error) {
-	var view globalTabletCatalogSegmentedRootView
-	if len(root) != SegmentedTabletRouterRootBytes ||
-		string(root[:8]) != segmentedTabletRouterRootMagic ||
-		binary.LittleEndian.Uint32(root[8:12]) != segmentedTabletRouterVersion ||
-		binary.LittleEndian.Uint16(root[12:14]) != segmentedTabletRouterRootHeaderBytes ||
-		root[14] == 0 || root[14] > SegmentedTabletRouterMaxPages ||
-		PageKind(root[15]) != PagePrimaryAnchor ||
-		PageKind(root[16]) != PagePrimaryLeaf ||
-		!allZero(root[17:20]) || allZero(root[44:60]) ||
-		!allZero(root[60:segmentedTabletRouterRootHeaderBytes]) ||
-		!segmentedTabletRouterChecksumOK(root, segmentedTabletRouterRootTrailerAt) {
-		return view, globalTabletCatalogCorrupt("segmented root envelope")
-	}
-	pageCount := int(root[14])
-	tabletID := binary.LittleEndian.Uint32(root[20:24])
-	generation := binary.LittleEndian.Uint64(root[24:32])
-	keyBytes := int(binary.LittleEndian.Uint16(root[32:34]))
-	if tabletID >= TabletLocalIdentityTabletCount ||
-		generation == 0 || generation >= uint64(1)<<48 ||
-		int(binary.LittleEndian.Uint16(root[34:36])) != pageCount ||
-		binary.LittleEndian.Uint32(root[40:44]) != SegmentedTabletRouterRootBytes ||
-		keyBytes > segmentedTabletRouterRootTrailerAt-segmentedTabletRouterRootKeysAt {
+	raw, err := parseSegmentedTabletRouterRootHeader(root)
+	if err != nil {
 		return globalTabletCatalogSegmentedRootView{},
-			globalTabletCatalogCorrupt("segmented root identity")
+			globalTabletCatalogCorrupt("segmented root envelope")
 	}
-	view = globalTabletCatalogSegmentedRootView{
-		root:        root,
-		rootRefs:    root[segmentedTabletRouterRootRefsAt:segmentedTabletRouterRootRanksAt],
-		rootRanks:   root[segmentedTabletRouterRootRanksAt:segmentedTabletRouterRootOffsetsAt],
-		rootOffsets: root[segmentedTabletRouterRootOffsetsAt:segmentedTabletRouterRootKeysAt],
-		rootKeys:    root[segmentedTabletRouterRootKeysAt : segmentedTabletRouterRootKeysAt+keyBytes],
-		storeID:     [16]byte(root[44:60]),
-		tabletID:    tabletID, generation: generation, pageCount: uint8(pageCount),
-		anchorKind: PageKind(root[15]), leafKind: PageKind(root[16]),
-	}
-	if binary.LittleEndian.Uint16(view.rootOffsets[pageCount*2:]) != uint16(keyBytes) ||
-		!allZero(root[segmentedTabletRouterRootRanksAt+pageCount:segmentedTabletRouterRootOffsetsAt]) ||
-		!allZero(root[segmentedTabletRouterRootOffsetsAt+(pageCount+1)*2:segmentedTabletRouterRootKeysAt]) ||
-		!allZero(root[segmentedTabletRouterRootKeysAt+keyBytes:segmentedTabletRouterRootTrailerAt]) {
-		return globalTabletCatalogSegmentedRootView{},
-			globalTabletCatalogCorrupt("segmented root sections")
+	view := globalTabletCatalogSegmentedRootView{
+		root: raw.root, rootRefs: raw.rootRefs, rootRanks: raw.rootRanks,
+		rootOffsets: raw.rootOffsets, rootKeys: raw.rootKeys,
+		storeID: raw.storeID, tabletID: raw.tabletID, generation: raw.generation,
+		pageCount: raw.pageCount, anchorKind: raw.anchorKind, leafKind: raw.leafKind,
 	}
 	var seen uint16
 	var previous segmentedTabletRouterFence
-	for rank := range pageCount {
-		start := int(binary.LittleEndian.Uint16(view.rootOffsets[rank*2:]))
-		end := int(binary.LittleEndian.Uint16(view.rootOffsets[(rank+1)*2:]))
+	for rank := range int(view.pageCount) {
 		pageID := view.rootRanks[rank]
-		if start > end || end > keyBytes ||
-			pageID >= SegmentedTabletRouterMaxPages ||
+		if pageID >= SegmentedTabletRouterMaxPages ||
 			seen&(uint16(1)<<pageID) != 0 {
 			return globalTabletCatalogSegmentedRootView{},
 				globalTabletCatalogCorrupt("segmented root order")

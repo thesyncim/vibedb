@@ -232,12 +232,6 @@ func TestStampedRecordsRefusedOutsideTheCompactStripe(t *testing.T) {
 	); !errors.Is(err, ErrPrimaryLeafStampUnsupported) {
 		t.Fatalf("common leaf: err=%v, want ErrPrimaryLeafStampUnsupported", err)
 	}
-	if _, err := EncodeCommonPrimaryUnifiedLeaf(
-		make([]byte, CommonPrimaryLeafWideBytes), header, storeID, records, unifiedTestBounds(),
-		NewUnifiedPrimaryLeafBuilder(),
-	); !errors.Is(err, ErrPrimaryLeafStampUnsupported) {
-		t.Fatalf("unified leaf: err=%v, want ErrPrimaryLeafStampUnsupported", err)
-	}
 
 	_, view := openStampedCompactTestPage(t, records)
 	unstampedReplacement := []CommonPrimaryUnifiedReplacement{{Key: records[3].Key, Value: records[3].Value.Inline, Slot: 3}}

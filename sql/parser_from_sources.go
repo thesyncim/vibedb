@@ -5,6 +5,42 @@ import (
 	"strconv"
 )
 
+func (p *Parser) acceptWithOrdinality() bool {
+	if p.atKeyword(kwWith) {
+		peek := p.lx
+		if tokenTextEqual(peek.next(), "ORDINALITY") {
+			p.advance() // WITH
+			p.advance() // ORDINALITY
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Parser) parseUnnestColumnAliases(colNames []string) error {
+	if p.tok.kind != tokLParen {
+		return nil
+	}
+	p.advance()
+	n := 0
+	for {
+		cn, err := p.parseAliasName("column alias after UNNEST(...) AS alias(")
+		if err != nil {
+			return err
+		}
+		if n >= len(colNames) {
+			return p.errHere("too many column aliases for UNNEST(...)")
+		}
+		colNames[n] = cn
+		n++
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	return p.expect(tokRParen, "')' after UNNEST column alias")
+}
+
 // parseDerivedTableRef parses the parenthesized SELECT of a derived relation.
 func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	p.advance() // '('
@@ -63,15 +99,7 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	if err := p.expect(tokRParen, "')' after UNNEST(...)"); err != nil {
 		return ref, err
 	}
-	withOrdinality := false
-	if p.atKeyword(kwWith) {
-		peek := p.lx
-		if tokenTextEqual(peek.next(), "ORDINALITY") {
-			p.advance() // WITH
-			p.advance() // ORDINALITY
-			withOrdinality = true
-		}
-	}
+	withOrdinality := p.acceptWithOrdinality()
 	alias, err := p.parseTableAlias()
 	if err != nil {
 		return ref, err
@@ -96,28 +124,8 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 			colNames[numCols-1] = "ordinality"
 		}
 	}
-	if p.tok.kind == tokLParen {
-		p.advance()
-		var parsedBuf [8]string
-		parsed := parsedBuf[:0]
-		for {
-			cn, err := p.parseAliasName("column alias after UNNEST(...) AS alias(")
-			if err != nil {
-				return ref, err
-			}
-			parsed = append(parsed, cn)
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
-		}
-		if err := p.expect(tokRParen, "')' after UNNEST column alias"); err != nil {
-			return ref, err
-		}
-		if len(parsed) > numCols {
-			return ref, p.errHere("too many column aliases for UNNEST(...)")
-		}
-		copy(colNames, parsed)
+	if err := p.parseUnnestColumnAliases(colNames); err != nil {
+		return ref, err
 	}
 	state := p.setState()
 	rows := state.rows.allocDirty(maxLen)
@@ -224,14 +232,7 @@ func (p *Parser) parseUnnestFunctionRef(ref TableRef, pos int) (TableRef, error)
 	if scope.end > scope.start {
 		p.funcArgScopes = append(p.funcArgScopes, scope)
 	}
-	if p.atKeyword(kwWith) {
-		peek := p.lx
-		if tokenTextEqual(peek.next(), "ORDINALITY") {
-			p.advance() // WITH
-			p.advance() // ORDINALITY
-			fn.Ordinality = true
-		}
-	}
+	fn.Ordinality = p.acceptWithOrdinality()
 	alias, err := p.parseTableAlias()
 	if err != nil {
 		return ref, err
@@ -256,27 +257,8 @@ func (p *Parser) parseUnnestFunctionRef(ref TableRef, pos int) (TableRef, error)
 	if fn.Ordinality {
 		fn.Columns[numCols-1] = "ordinality"
 	}
-	if p.tok.kind == tokLParen {
-		p.advance()
-		n := 0
-		for {
-			cn, err := p.parseAliasName("column alias after UNNEST(...) AS alias(")
-			if err != nil {
-				return ref, err
-			}
-			if n >= numCols {
-				return ref, p.errHere("too many column aliases for UNNEST(...)")
-			}
-			fn.Columns[n] = cn
-			n++
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
-		}
-		if err := p.expect(tokRParen, "')' after UNNEST column alias"); err != nil {
-			return ref, err
-		}
+	if err := p.parseUnnestColumnAliases(fn.Columns); err != nil {
+		return ref, err
 	}
 	ref.Kind = RelationFunction
 	ref.Function = fn
@@ -517,13 +499,15 @@ func (p *Parser) finishCorrelationCapture(
 		return nil
 	}
 	state := p.correlation
-	bindings := state.bindingScratch[capture.bindingBase:]
-	if len(bindings) == 0 && !keepEmpty {
+	defer func() {
 		state.bindingScratch = state.bindingScratch[:capture.bindingBase]
 		state.referenceScratch = state.referenceScratch[:capture.referenceBase]
 		if !keepForward {
 			state.forward = state.forward[:capture.forwardBase]
 		}
+	}()
+	bindings := state.bindingScratch[capture.bindingBase:]
+	if len(bindings) == 0 && !keepEmpty {
 		return nil
 	}
 	var run []CorrelationBinding
@@ -572,11 +556,6 @@ func (p *Parser) finishCorrelationCapture(
 	spec.References = referenceRun
 	spec.Decorrelated = keepEmpty && len(run) == 0
 	spec.Pos = capture.pos
-	state.bindingScratch = state.bindingScratch[:capture.bindingBase]
-	state.referenceScratch = state.referenceScratch[:capture.referenceBase]
-	if !keepForward {
-		state.forward = state.forward[:capture.forwardBase]
-	}
 	return spec
 }
 

@@ -90,14 +90,6 @@ type SOTACBOScratch struct {
 	colIdx  [sotaMaxBMSlots]int
 	inSort  [8]int64
 
-	// Zero-CRC32C L1-resident chunk-word scratch (8 KiB each) for < 1 us BSI1/VRP1 PopCount(AND).
-	curWords   [1024]uint64
-	sliceWords [1024]uint64
-	rangeOut   [1024]uint64
-	rangeTmp   [1024]uint64
-	efTmpA     [4096]uint16
-	efTmpB     [4096]uint16
-
 	gbKeys       []uint32
 	gbDropped    []DependentCarry
 	fdCodes      []uint32
@@ -280,32 +272,21 @@ func (tbl *BSITableIndex) EstimateExactCardinality(
 	var mask *storeio.RoaringView
 	useA := true
 
-	// Fast path 0: pure RoaringView intersection without 32 KB stack zeroing or CRC32C.
-	if bmCount > 0 && colCount == 0 {
+	// Fast path 0: pure RoaringView intersection (1 or 2 bitmaps) via storeio SIMD CountAnd.
+	if bmCount > 0 && colCount == 0 && bmCount <= 2 {
 		sc.sortBitmapOrder(bmCount)
 		first := sc.bmPtrs[sc.bmOrder[0]]
 		if first.Count() == 0 {
 			exact = 0
 		} else if bmCount == 1 {
 			exact = first.Count()
-		} else if bmCount == 2 {
-			exact = vrp1CountAndFast(first, sc.bmPtrs[sc.bmOrder[1]], totalRows, sc)
 		} else {
-			exact = vrp1CountAndManyFast(&sc.bmPtrs, bmCount, sc.bmOrder[:bmCount], totalRows, sc)
+			exact = storeio.CountAnd(first, sc.bmPtrs[sc.bmOrder[1]])
 		}
 		return finalizeBSICardEstimate(stats, preds, totalRows, exact), true
 	}
 
-	// Fast path 0b: pure live BSI1 conjunction evaluated chunk-by-chunk directly
-	// on L1-resident [1024]uint64 words — zero VRP1 encoding, zero CRC32C!
-	if tbl.allLiveBSIWords(preds, colCount, sc.colIdx[:colCount]) {
-		if cnt, ok := tbl.evalLiveBSIWordPopCount(preds, bmCount, &sc.bmPtrs, colCount, sc.colIdx[:colCount], totalRows, sc); ok {
-			return finalizeBSICardEstimate(stats, preds, totalRows, cnt), true
-		}
-	}
-
-	// Fast path 1: intersect pre-indexed RoaringView bitmaps smallest-first.
-	// Fast path 0 already handled bmCount > 0 && colCount == 0, so colCount > 0 here.
+	// Fast path 1: intersect pre-indexed RoaringView bitmaps smallest-first via storeio.AndInto.
 	if bmCount > 0 {
 		sc.sortBitmapOrder(bmCount)
 		first := sc.bmPtrs[sc.bmOrder[0]]
@@ -316,11 +297,13 @@ func (tbl *BSITableIndex) EstimateExactCardinality(
 			mask = first
 		} else {
 			cur := first
+			shortCircuited := false
 			for s := 1; s < bmCount; s++ {
 				next := sc.bmPtrs[sc.bmOrder[s]]
 				if next.Count() == 0 {
 					exact = 0
 					colCount = 0
+					shortCircuited = true
 					break
 				}
 				var err error
@@ -347,11 +330,16 @@ func (tbl *BSITableIndex) EstimateExactCardinality(
 				if cur.Count() == 0 {
 					exact = 0
 					colCount = 0
+					shortCircuited = true
 					break
 				}
 			}
-			if colCount > 0 {
-				mask = cur
+			if !shortCircuited {
+				if colCount == 0 {
+					exact = cur.Count()
+				} else {
+					mask = cur
+				}
 			}
 		}
 	}

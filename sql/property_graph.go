@@ -212,15 +212,22 @@ func RefusePropertyGraphDDL(src string, s *Statement) error {
 	return nil
 }
 
-// parseCreatePropertyGraph parses CREATE PROPERTY GRAPH. The current token is
-// PROPERTY.
-func (p *Parser) parseCreatePropertyGraph() error {
-	p.createGraph = CreatePropertyGraphStmt{}
+func (p *Parser) expectPropertyGraphKeyword() error {
 	p.advance() // PROPERTY
 	if !tokenTextEqual(p.tok, "GRAPH") {
 		return p.errHere("expected GRAPH after PROPERTY")
 	}
 	p.advance()
+	return nil
+}
+
+// parseCreatePropertyGraph parses CREATE PROPERTY GRAPH. The current token is
+// PROPERTY.
+func (p *Parser) parseCreatePropertyGraph() error {
+	p.createGraph = CreatePropertyGraphStmt{}
+	if err := p.expectPropertyGraphKeyword(); err != nil {
+		return err
+	}
 	exists, err := p.parseIfNotExists()
 	if err != nil {
 		return err
@@ -256,11 +263,9 @@ func (p *Parser) parseCreatePropertyGraph() error {
 // PROPERTY.
 func (p *Parser) parseDropPropertyGraph() error {
 	p.dropGraph = DropPropertyGraphStmt{}
-	p.advance() // PROPERTY
-	if !tokenTextEqual(p.tok, "GRAPH") {
-		return p.errHere("expected GRAPH after PROPERTY")
+	if err := p.expectPropertyGraphKeyword(); err != nil {
+		return err
 	}
-	p.advance()
 	exists, err := p.parseIfExists()
 	if err != nil {
 		return err

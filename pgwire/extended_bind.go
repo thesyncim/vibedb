@@ -628,9 +628,7 @@ func bindJSONScalar(raw []byte, allowContainer bool, slot *boundValueSlot, decod
 			return nil, newError(sqlstateInvalidParameterValue,
 				"parameter declared as json/jsonb is not a JSON string")
 		}
-		*decodeStore = decoded
-		slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-		return &slot.text, nil
+		return storeDecodedText(slot, decodeStore, decoded, start), nil
 	case 't':
 		if len(raw) == 4 && string(raw) == "true" {
 			slot.boolean = true

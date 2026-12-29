@@ -52,6 +52,21 @@ func skipSpace(src []byte, pos int) int {
 	return pos
 }
 
+// keyEndBeforeColon scans backward from a member value's start offset across
+// whitespace, the colon separator, and whitespace to return one past the key's
+// closing quote.
+func keyEndBeforeColon(src []byte, valueStart uint32) uint32 {
+	j := int(valueStart) - 1
+	for j >= 0 && isJSONWhitespace(src[j]) {
+		j--
+	}
+	j--
+	for j >= 0 && isJSONWhitespace(src[j]) {
+		j--
+	}
+	return uint32(j) + 1
+}
+
 func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
 }

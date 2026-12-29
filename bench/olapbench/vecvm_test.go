@@ -1,4 +1,4 @@
-package query
+package olapbench
 
 import (
 	"cmp"
@@ -10,7 +10,24 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/query"
 )
+
+func typeContainsPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Map, reflect.Slice, reflect.String, reflect.Func, reflect.Chan, reflect.Interface:
+		return true
+	case reflect.Array:
+		return typeContainsPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if typeContainsPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func makeNullBitmap(n int, every int) []uint64 {
 	if every <= 0 {
@@ -95,7 +112,7 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 	}
 	vm := NewVecVM()
 	const threshold = int64(125)
-	ops := []VecCmpOp{VecCmpEQ, VecCmpNE, VecCmpLT, VecCmpLE, VecCmpGT, VecCmpGE}
+	ops := []query.VecCmpOp{query.VecCmpEQ, query.VecCmpNE, query.VecCmpLT, query.VecCmpLE, query.VecCmpGT, query.VecCmpGE}
 
 	for _, withNulls := range []bool{false, true} {
 		curIn := inNoNull
@@ -165,7 +182,7 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 	vm.Reset()
 	if err := vm.execTile([]VecInstr{
 		{Op: VecOpScanF64, Dst: 0, Aux: 0},
-		{Op: VecOpFilterCmpF64, Dst: 0, SrcA: 0, Cmp: VecCmpEQ, Imm: int64(math.Float64bits(0.0))},
+		{Op: VecOpFilterCmpF64, Dst: 0, SrcA: 0, Cmp: query.VecCmpEQ, Imm: int64(math.Float64bits(0.0))},
 	}, inNoNull, 0, VecVMVectorLen); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +197,7 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 	}
 	vm.Reset()
 	if err := vm.execTile([]VecInstr{
-		{Op: VecOpFilterCmpF64, Dst: 0, SrcA: 0, Cmp: VecCmpNE, Flags: VecFlagDirectCol, Imm: int64(math.Float64bits(0.0))},
+		{Op: VecOpFilterCmpF64, Dst: 0, SrcA: 0, Cmp: query.VecCmpNE, Flags: VecFlagDirectCol, Imm: int64(math.Float64bits(0.0))},
 	}, inNoNull, 0, VecVMVectorLen); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +217,7 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 	if err := vm.Run([]VecInstr{
 		{Op: VecOpScanDictU32, Dst: 0, Aux: 0},
 		{Op: VecOpFilterDictEqU32, Dst: 0, SrcA: 0, Imm: int64(wantCode)},
-		{Op: VecOpFilterAndSumI64, Dst: 1, SrcA: 0, Aux: 1, SrcB: 0, Cmp: VecCmpGT, Flags: VecFlagDirectCol | VecFlagUseSel, Imm: 0},
+		{Op: VecOpFilterAndSumI64, Dst: 1, SrcA: 0, Aux: 1, SrcB: 0, Cmp: query.VecCmpGT, Flags: VecFlagDirectCol | VecFlagUseSel, Imm: 0},
 	}, inNoNull, n); err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +376,7 @@ func TestVecVMFilterAndTopKI64Parity(t *testing.T) {
 				}
 				vm.Reset()
 				if err := vm.Run([]VecInstr{
-					{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: VecCmpGE, Flags: flags, Aux: uint16(k), Imm: 50},
+					{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: query.VecCmpGE, Flags: flags, Aux: uint16(k), Imm: 50},
 				}, in, n); err != nil {
 					t.Fatal(err)
 				}
@@ -395,12 +412,12 @@ func TestVecVMZeroAllocWarm(t *testing.T) {
 		prog []VecInstr
 	}{
 		{"FilterAndSumI64", []VecInstr{
-			{Op: VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 1, Cmp: VecCmpGT, Flags: VecFlagDirectCol, Imm: 50},
+			{Op: VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 1, Cmp: query.VecCmpGT, Flags: VecFlagDirectCol, Imm: 50},
 		}},
 		{"ScanFilterArithSum", []VecInstr{
 			{Op: VecOpScanI64, Dst: 0, Aux: 0},
 			{Op: VecOpScanI64, Dst: 1, Aux: 1},
-			{Op: VecOpFilterCmpI64, Dst: 0, SrcA: 0, Cmp: VecCmpGT, Imm: 50},
+			{Op: VecOpFilterCmpI64, Dst: 0, SrcA: 0, Cmp: query.VecCmpGT, Imm: 50},
 			{Op: VecOpArithMulAddI64, Dst: 2, SrcA: 1, SrcB: 0, Flags: VecFlagUseSel, Imm: 3, Imm2: 11},
 			{Op: VecOpSumI64, Dst: 0, SrcA: 2, SrcB: 0, Flags: VecFlagUseSel},
 		}},
@@ -408,7 +425,7 @@ func TestVecVMZeroAllocWarm(t *testing.T) {
 			{Op: VecOpDictEqAndGroupSumU32, SrcA: 0, SrcB: 1, Aux: 1, Flags: VecFlagDirectCol, Imm: 3},
 		}},
 		{"FilterAndTopKI64", []VecInstr{
-			{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: VecCmpGE, Flags: VecFlagDirectCol, Aux: 16, Imm: 50},
+			{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: query.VecCmpGE, Flags: VecFlagDirectCol, Aux: 16, Imm: 50},
 		}},
 	}
 	for _, tc := range cases {
@@ -554,7 +571,7 @@ func BenchmarkVecVMFilterAndSum(b *testing.B) {
 		})
 		b.Run(tc.name+"/FusedVecVM", func(b *testing.B) {
 			prog := []VecInstr{
-				{Op: VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 1, Cmp: VecCmpGT, Flags: VecFlagDirectCol, Imm: tc.threshold},
+				{Op: VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 1, Cmp: query.VecCmpGT, Flags: VecFlagDirectCol, Imm: tc.threshold},
 			}
 			b.ResetTimer()
 			for range b.N {
@@ -640,7 +657,7 @@ func BenchmarkVecVMFilterAndTopK(b *testing.B) {
 	vm := NewVecVM()
 	out := make([]VecTopKEntry, 0, topK)
 	prog := []VecInstr{
-		{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: VecCmpGE, Flags: VecFlagDirectCol, Aux: topK, Imm: 50},
+		{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: query.VecCmpGE, Flags: VecFlagDirectCol, Aux: topK, Imm: 50},
 	}
 	b.ResetTimer()
 	for range b.N {
@@ -654,4 +671,70 @@ func BenchmarkVecVMFilterAndTopK(b *testing.B) {
 	el := b.Elapsed().Seconds()
 	b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
 	b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
+}
+
+func TestLane30IVecVMFilterTopKDuplicatesAndMin(t *testing.T) {
+	const totalRows = 4096
+	const topK = 16
+	rng := rand.New(rand.NewPCG(30, 99))
+	fcol := make([]int64, totalRows)
+	vcol := make([]int64, totalRows)
+	for i := range totalRows {
+		fcol[i] = int64(rng.IntN(10))
+		// Heavy duplicates force frequent tie-breaking against cutVal.
+		vcol[i] = int64(rng.IntN(5))
+	}
+	in := &VecVMInput{I64: [][]int64{fcol, vcol}}
+	vm := NewVecVM()
+
+	for _, op := range []query.VecCmpOp{query.VecCmpGT, query.VecCmpGE, query.VecCmpLT, query.VecCmpLE, query.VecCmpEQ, query.VecCmpNE} {
+		for _, isMin := range []bool{false, true} {
+			var flags uint8 = VecFlagDirectCol
+			if isMin {
+				flags |= VecFlagTopKMin
+			}
+			prog := []VecInstr{
+				{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: op, Flags: flags, Aux: topK, Imm: 5},
+			}
+			vm.Reset()
+			if err := vm.Run(prog, in, totalRows); err != nil {
+				t.Fatalf("op=%d isMin=%v run err: %v", op, isMin, err)
+			}
+			got := vm.TopKResults(nil)
+
+			var want []VecTopKEntry
+			for i := range totalRows {
+				if vecCmpI64(op, fcol[i], 5) {
+					want = append(want, VecTopKEntry{Val: vcol[i], RowID: int64(i)})
+				}
+			}
+			slices.SortFunc(want, func(a, b VecTopKEntry) int {
+				if a.Val != b.Val {
+					if isMin {
+						if a.Val < b.Val {
+							return -1
+						}
+						return 1
+					}
+					if a.Val > b.Val {
+						return -1
+					}
+					return 1
+				}
+				if a.RowID < b.RowID {
+					return -1
+				}
+				if a.RowID > b.RowID {
+					return 1
+				}
+				return 0
+			})
+			if len(want) > topK {
+				want = want[:topK]
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("op=%d isMin=%v mismatch: got %v want %v", op, isMin, got, want)
+			}
+		}
+	}
 }

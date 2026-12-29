@@ -317,6 +317,19 @@ func copyCatalogLocator(dst, src []byte, generation uint64, live uint16) ([]byte
 	return image, payload[GlobalTabletCatalogLocatorHeader:]
 }
 
+func (v *GlobalTabletCatalogTabletRootView) rewriteCatalogRootHeader(
+	root []byte, generation uint64, locatorImage []byte, pageID uint8, anchorRef PageRef,
+) {
+	copy(root, v.inner.root)
+	binary.LittleEndian.PutUint64(root[24:32], generation)
+	binary.LittleEndian.PutUint32(root[36:40], PageChecksum(locatorImage))
+	segmentedTabletRouterEncodeAnchorRef(
+		root[segmentedTabletRouterRootRefsAt+int(pageID)*segmentedTabletRouterRootRefBytes:],
+		anchorRef,
+	)
+	segmentedTabletRouterSeal(root, segmentedTabletRouterRootTrailerAt)
+}
+
 func (v *GlobalTabletCatalogTabletRootView) baseEditValid(
 	locator *GlobalTabletCatalogLocatorView,
 	anchor *GlobalTabletCatalogAnchorView,
@@ -457,14 +470,7 @@ func (v *GlobalTabletCatalogTabletRootView) InsertSplitLeaf(
 
 	root := rootDst[:SegmentedTabletRouterRootBytes]
 	if rightPageID == leftPageID {
-		copy(root, v.inner.root)
-		binary.LittleEndian.PutUint64(root[24:32], generation)
-		binary.LittleEndian.PutUint32(root[36:40], PageChecksum(locatorImage))
-		segmentedTabletRouterEncodeAnchorRef(
-			root[segmentedTabletRouterRootRefsAt+int(leftPageID)*segmentedTabletRouterRootRefBytes:],
-			leftAnchorRef,
-		)
-		segmentedTabletRouterSeal(root, segmentedTabletRouterRootTrailerAt)
+		v.rewriteCatalogRootHeader(root, generation, locatorImage, leftPageID, leftAnchorRef)
 	} else {
 		router := v.inner.segmentedView()
 		if err := router.encodeSplitRoot(

@@ -1,14 +1,12 @@
 package durable
 
 import (
-	"bytes"
 	"math/bits"
 	"slices"
 	"sync/atomic"
 
 	vibejson "github.com/thesyncim/vibejson"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -134,199 +132,40 @@ func (s *Snapshot) AppendIndexPrefixCandidateMasksUnboundedInto(
 		var local ExactPrefixBitsetScratch
 		sc = &local
 	}
-	sc.ws.lastProbe = IndexProbeStats{}
-	if len(prefix) == 0 {
-		return dst, false, nil
+	indexID, _, lower, upper, out, done, bounded, err := s.preparePrimaryExactPrefixRange(
+		&sc.ws, name, prefix, store.IndexRange{}, dst,
+	)
+	if done {
+		return out, bounded, err
 	}
-	indexID, ok := lookupIndexNameID(s.indexNameIDs, name)
-	if !ok {
-		return dst, false, store.ErrIndexNotFound
+	epoch, resident, start, err := s.resolveExactPrefixEpoch(indexID, lower)
+	if err != nil {
+		return dst, false, err
 	}
-	if int(indexID) >= len(s.indexes) || s.indexes[indexID].N == 0 {
-		return dst, false, store.ErrIndexArity
-	}
-	exact := s.indexes[indexID]
-	prefixLen := len(prefix)
-	if prefixLen > int(exact.N) {
-		return dst, false, store.ErrIndexArity
-	}
-	var components [store.MaxIndexColumns]storeio.IndexTermComponent
-	for i := range prefix {
-		component, cok := primaryExactComponent(prefix[i].Root().Raw())
-		if !cok {
-			return dst, false, store.ErrIndexScalar
-		}
-		components[i] = component
-	}
-	// Full-arity equality resolves directly to one exact term lookup.
-	if prefixLen == int(exact.N) {
-		key, kok := storeio.AppendIndexTermKey(sc.ws.needle[:0], components[:prefixLen])
-		if cap(key) > cap(sc.ws.needle) {
-			sc.ws.needle = key
-		}
-		if !kok {
-			return dst, false, store.ErrIndexScalar
-		}
-		out, err := s.appendPrimaryExactMasksKey(dst, &sc.ws, indexID, key)
-		if err != nil {
-			return dst, false, err
-		}
-		return out, true, nil
-	}
-
-	lower, lok := storeio.AppendIndexTermPrefixLower(sc.ws.rangeLower[:0], components[:prefixLen])
-	if !lok {
-		return dst, false, store.ErrIndexScalar
-	}
-	sc.ws.rangeLower = lower
-	upper, uok := storeio.AppendIndexTermPrefixUpper(sc.ws.rangeUpper[:0], components[:prefixLen])
-	if !uok {
-		return dst, false, store.ErrIndexScalar
-	}
-	sc.ws.rangeUpper = upper
-	if bytes.Compare(lower, upper) >= 0 {
-		return dst, true, nil
-	}
-
-	epoch := s.epoch
 	if epoch == nil {
 		return dst, true, nil
 	}
-	if !epoch.hydrated.Load() {
-		if err := epoch.ensureHydrated(s.collection); err != nil {
-			return dst, false, err
-		}
-	}
-	if int(indexID) >= len(epoch.exact) {
-		return dst, true, nil
-	}
-	resident := &epoch.exact[indexID]
-	start := 0
-	if len(resident.leaves) != 0 {
-		start = primaryExactLeafAt(resident.leaves, lower, 0)
-		if start < 0 {
-			start = 0
-		}
-	}
-
 	sc.reset()
-	postingPages := 0
-	noOverlay := epoch.termRecordCount.Load() == 0 && epoch.tileRecordCount.Load() == 0
-	if noOverlay {
-		for at := start; at < len(resident.leaves); at++ {
-			leaf := &resident.leaves[at]
-			if bytes.Compare(leaf.firstKey, upper) >= 0 {
-				break
-			}
-			iterator := leaf.view.Range(lower, upper)
-			leafHit := false
-			for {
-				_, match, next := iterator.Next()
-				if !next {
-					break
-				}
-				leafHit = true
-				maskIt := match.MaskIterator()
-				for {
-					tileID, mask, mok := maskIt.Next()
-					if !mok {
-						break
-					}
-					if mask.Chunk != 0 || mask.Bits == 0 ||
-						mask.Bits&^epoch.live.word(tileID) != 0 {
-						sc.reset()
-						return dst, false, storeio.ErrPrimaryExactIndexCorrupt
-					}
-					if !sc.add(tileID, mask.Bits) {
-						sc.reset()
-						return dst, false, nil
-					}
-				}
-			}
-			if leafHit {
-				postingPages++
-			}
-		}
-	} else {
-		probe := sc.ws.rangeProbe[:0]
-		last := sc.ws.rangeLast[:0]
-		addKey := func(key []byte) (bool, error) {
-			if bytes.Equal(last, key) {
-				return true, nil
-			}
-			last = append(last[:0], key...)
-			sc.ws.lastProbe = IndexProbeStats{}
-			var err error
-			probe, err = s.appendPrimaryExactMasksKey(probe[:0], &sc.ws, indexID, key)
-			if err != nil {
-				return false, err
-			}
-			postingPages += sc.ws.lastProbe.PostingPages
-			for _, m := range probe {
-				if !sc.add(m.Chunk, m.Bits) {
-					return false, nil
-				}
-			}
-			return true, nil
-		}
-		for at := start; at < len(resident.leaves); at++ {
-			leaf := &resident.leaves[at]
-			if bytes.Compare(leaf.firstKey, upper) >= 0 {
-				break
-			}
-			iterator := leaf.view.Range(lower, upper)
-			for {
-				key, _, next := iterator.Next()
-				if !next {
-					break
-				}
-				bounded, err := addKey(key)
-				if err != nil {
-					sc.reset()
-					sc.ws.rangeProbe = probe
-					sc.ws.rangeLast = last
-					return dst, false, err
-				}
-				if !bounded {
-					sc.reset()
-					sc.ws.rangeProbe = probe
-					sc.ws.rangeLast = last
-					return dst, false, nil
-				}
-			}
-		}
-		if epoch.termRecordCount.Load() != 0 {
-			for id := epoch.firstTerm(indexID, lower); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
-				entry := epoch.termEntries.at(id)
-				key := epoch.termBytesFor(entry)
-				if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
-					break
-				}
-				if resident.hasTerm(s.collection.storeID, key) ||
-					!epoch.entryVisible(entry, s.state.root.Generation) {
-					continue
-				}
-				bounded, err := addKey(key)
-				if err != nil {
-					sc.reset()
-					sc.ws.rangeProbe = probe
-					sc.ws.rangeLast = last
-					return dst, false, err
-				}
-				if !bounded {
-					sc.reset()
-					sc.ws.rangeProbe = probe
-					sc.ws.rangeLast = last
-					return dst, false, nil
-				}
-			}
-		}
-		sc.ws.rangeProbe = probe
-		sc.ws.rangeLast = last
+	rs := primaryExactRangeScan{
+		snapshot:  s,
+		workspace: &sc.ws,
+		epoch:     epoch,
+		resident:  resident,
+		indexID:   indexID,
+		lower:     lower,
+		upper:     upper,
+		bs:        sc,
+		probe:     sc.ws.rangeProbe[:0],
+		last:      sc.ws.rangeLast[:0],
+		useBitset: true,
 	}
-
+	out, bounded, err = rs.run(dst, start)
+	if err != nil || !bounded {
+		return out, bounded, err
+	}
+	rs.saveWorkspace()
 	out, stats := sc.drain(dst)
-	stats.PostingPages = postingPages
+	stats.PostingPages = rs.postingPages
 	sc.ws.lastProbe = stats
 	return out, true, nil
 }

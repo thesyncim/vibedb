@@ -3,7 +3,6 @@ package store
 import (
 	"encoding/binary"
 	"runtime"
-	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -140,15 +139,7 @@ func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vi
 		if entry.Flags()&document.TapeFlagKey == 0 {
 			continue
 		}
-		j := int(out[ordinal+1].Start) - 1
-		for j >= 0 && isJSONWhitespace(src[j]) {
-			j--
-		}
-		j--
-		for j >= 0 && isJSONWhitespace(src[j]) {
-			j--
-		}
-		end := uint32(j) + 1
+		end := keyEndBeforeColon(src, out[ordinal+1].Start)
 		representative := &entries[ordinal]
 		entry.Start = end - (representative.End - representative.Start)
 		entry.End = end
@@ -172,10 +163,13 @@ func (s *Segment) widenStoreTemplate(i int, template *DocumentTemplate) vibejson
 }
 
 func templateEntryOrdinal(template *DocumentTemplate, entry *vibejson.IndexEntry) (int, bool) {
-	base := unsafe.Pointer(unsafe.SliceData(template.Index.Entries))
-	delta := uintptr(unsafe.Pointer(entry)) - uintptr(base)
-	ordinal := int(delta / unsafe.Sizeof(vibejson.IndexEntry{}))
-	return ordinal, ordinal >= 0 && ordinal < len(template.Index.Entries)
+	entries := template.Index.Entries
+	for i := range entries {
+		if &entries[i] == entry {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 type storeTemplatePointerHint struct {

@@ -10,8 +10,8 @@ import (
 )
 
 func TestFused3WayLeftPKHeapOrderingAndZeroAllocs(t *testing.T) {
-	var fs inljFused3WayLeftPKState
-	fs.plan = inljLeftPKPlan{
+	var fs inljFusedPKState
+	fs.plan = inljFusedPKPlan{
 		bSortDesc: true,
 		hasTie:    true,
 		tieDesc:   false,

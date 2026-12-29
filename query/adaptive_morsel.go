@@ -39,7 +39,7 @@ type EddiesPredicate struct {
 	Imm2   int64
 }
 
-// EddiesBatch provides borrowed column slices for a single morsel (up to VecVMVectorLen rows).
+// EddiesBatch provides borrowed column slices for a single morsel (up to VecBatchSize rows).
 // RowOffset is the starting row index into the optional null bitmaps (0 when bitmaps match row 0).
 type EddiesBatch struct {
 	I64       [][]int64
@@ -129,10 +129,10 @@ func NewEddiesFilter(preds []EddiesPredicate, interval int) *EddiesFilter {
 		order:    order,
 		win:      make([]eddiesWindowStat, n),
 		cum:      make([]eddiesCumStat, n),
-		selA:     make([]uint16, VecVMVectorLen),
-		selB:     make([]uint16, VecVMVectorLen),
+		selA:     make([]uint16, VecBatchSize),
+		selB:     make([]uint16, VecBatchSize),
 		interval: uint64(interval),
-		maxBatch: VecVMVectorLen,
+		maxBatch: VecBatchSize,
 		ranks:    make([]float64, n),
 	}
 }
@@ -200,7 +200,7 @@ func (ef *EddiesFilter) Snapshot() EddiesSnapshot {
 }
 
 // EvalMorsel evaluates all predicates in the current adaptive order over batch
-// (up to VecVMVectorLen rows), writing surviving row indices into outSel[:n].
+// (up to VecBatchSize rows), writing surviving row indices into outSel[:n].
 // Every ef.interval morsels, updates EWMA selectivity/cost and reorders predicates
 // cheapest/most-selective first. Warm execution allocates 0 B / 0 allocs.
 func (ef *EddiesFilter) EvalMorsel(batch *EddiesBatch, outSel []uint16) int {
@@ -271,7 +271,7 @@ func (ef *EddiesFilter) EvalMorsel(batch *EddiesBatch, outSel []uint16) int {
 	return curLen
 }
 
-// EvalAllMorsels processes an arbitrary-length input in VecVMVectorLen tiles,
+// EvalAllMorsels processes an arbitrary-length input in VecBatchSize tiles,
 // passing each morsel's surviving relative indices to consume(offset, sel).
 // Zero allocations warm.
 func (ef *EddiesFilter) EvalAllMorsels(batch *EddiesBatch, consume func(offset int, sel []uint16)) {
@@ -294,14 +294,14 @@ func (ef *EddiesFilter) EvalAllMorsels(batch *EddiesBatch, consume func(offset i
 	if len(batch.U32Nulls) > 0 {
 		sub.U32Nulls = batch.U32Nulls
 	}
-	if cap(ef.outBuf) < VecVMVectorLen {
-		ef.outBuf = make([]uint16, VecVMVectorLen)
+	if cap(ef.outBuf) < VecBatchSize {
+		ef.outBuf = make([]uint16, VecBatchSize)
 	}
-	out := ef.outBuf[:VecVMVectorLen]
-	for off := 0; off < total; off += VecVMVectorLen {
+	out := ef.outBuf[:VecBatchSize]
+	for off := 0; off < total; off += VecBatchSize {
 		m := total - off
-		if m > VecVMVectorLen {
-			m = VecVMVectorLen
+		if m > VecBatchSize {
+			m = VecBatchSize
 		}
 		for i, col := range batch.I64 {
 			sub.I64[i] = col[off : off+m]

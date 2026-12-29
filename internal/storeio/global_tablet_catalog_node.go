@@ -29,10 +29,7 @@ func EncodeGlobalTabletCatalogNode(
 	childLevel, childLevelOK := globalTabletCatalogChildLevel(
 		header.Level, header.RootChildLevel,
 	)
-	childKind := PagePrimaryCatalog
-	if header.Level == GlobalTabletCatalogLeaf {
-		childKind = PageTabletRoute
-	}
+	childKind := globalTabletCatalogChildKind(header.Level)
 	wantLogicalID, wantChildLength, ok := globalTabletCatalogNodeIdentity(
 		header.Level, header.PageID,
 	)
@@ -174,10 +171,7 @@ func openGlobalTabletCatalogNodePayload(
 	childLevel, childLevelOK := globalTabletCatalogChildLevel(
 		level, GlobalTabletCatalogNodeLevel(payload[6]),
 	)
-	childKind := PagePrimaryCatalog
-	if level == GlobalTabletCatalogLeaf {
-		childKind = PageTabletRoute
-	}
+	childKind := globalTabletCatalogChildKind(level)
 	pageID := binary.LittleEndian.Uint32(payload[8:12])
 	wantLogicalID, childLength, ok := globalTabletCatalogNodeIdentity(level, pageID)
 	count := int(binary.LittleEndian.Uint16(payload[22:24]))
@@ -628,7 +622,7 @@ func (v *GlobalTabletCatalogNodeView) insertChild(
 	if v == nil || len(v.image) == 0 || len(floor) == 0 ||
 		generation <= v.header.Generation || generation >= uint64(1)<<48 ||
 		len(dst) < len(v.image) || !bounds.extends(v.bounds) ||
-		globalTabletCatalogSlicesOverlap(dst[:len(v.image)], v.image) {
+		fixedStorageRangesOverlap(dst, len(v.image), v.image, len(v.image)) {
 		return nil, fmt.Errorf("%w: catalog insert generation or destination", ErrInvalidWrite)
 	}
 	entries, err := v.entriesWithInsertedChild(floor, id, ref, rewrites)
@@ -783,9 +777,9 @@ func (v *GlobalTabletCatalogNodeView) SplitInsertChildReplacing(
 		len(floor) == 0 || generation <= v.header.Generation ||
 		generation >= uint64(1)<<48 || len(leftDst) < len(v.image) ||
 		len(rightDst) < len(v.image) || !bounds.extends(v.bounds) ||
-		globalTabletCatalogSlicesOverlap(leftDst[:len(v.image)], v.image) ||
-		globalTabletCatalogSlicesOverlap(rightDst[:len(v.image)], v.image) ||
-		globalTabletCatalogSlicesOverlap(leftDst[:len(v.image)], rightDst[:len(v.image)]) {
+		fixedStorageRangesOverlap(leftDst, len(v.image), v.image, len(v.image)) ||
+		fixedStorageRangesOverlap(rightDst, len(v.image), v.image, len(v.image)) ||
+		fixedStorageRangesOverlap(leftDst, len(v.image), rightDst, len(v.image)) {
 		return result, fmt.Errorf("%w: catalog split destination", ErrInvalidWrite)
 	}
 	rightLogicalID, rightBytes, ok := globalTabletCatalogNodeIdentity(v.level, rightPageID)
@@ -931,7 +925,7 @@ func (v *GlobalTabletCatalogNodeView) rewriteHandles(
 		len(rewrites) > v.Count() {
 		return nil, fmt.Errorf("%w: catalog COW generation or destination", ErrInvalidWrite)
 	}
-	if globalTabletCatalogSlicesOverlap(dst[:len(v.image)], v.image) {
+	if fixedStorageRangesOverlap(dst, len(v.image), v.image, len(v.image)) {
 		return nil, fmt.Errorf("%w: catalog COW source/destination overlap", ErrInvalidWrite)
 	}
 	// Prove the complete batch before InitPage clears dst. Callers may reuse
@@ -1017,6 +1011,13 @@ func (v *GlobalTabletCatalogNodeView) rewriteHandles(
 		return nil, err
 	}
 	return dst[:len(v.image)], nil
+}
+
+func globalTabletCatalogChildKind(level GlobalTabletCatalogNodeLevel) PageKind {
+	if level == GlobalTabletCatalogLeaf {
+		return PageTabletRoute
+	}
+	return PagePrimaryCatalog
 }
 
 func (v *GlobalTabletCatalogNodeView) refAt(

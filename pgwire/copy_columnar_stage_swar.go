@@ -183,6 +183,57 @@ func swarFindCSVSpecial(src []byte, delim, quote, escape byte) int {
 	return -1
 }
 
+// swarNextQuoteOrEscape advances pos to the next byte matching quote (or
+// escape when !sameEsc) using 8-byte SWAR scanning.
+func swarNextQuoteOrEscape(buf []byte, pos int, sameEsc bool, quoteMask, escMask uint64) int {
+	n := len(buf)
+	for n-pos >= 8 {
+		w := binary.LittleEndian.Uint64(buf[pos : pos+8])
+		xq := w ^ quoteMask
+		m := (xq - swarMask01) &^ xq
+		if !sameEsc {
+			xe := w ^ escMask
+			m |= (xe - swarMask01) &^ xe
+		}
+		if m &= swarMask80; m != 0 {
+			return pos + bits.TrailingZeros64(m)>>3
+		}
+		pos += 8
+	}
+	return pos
+}
+
+// swarNext3CarryFree advances (i, wordPos, wordMask) to the next byte matching
+// any of the three replicated byte masks using carry-free 8-byte SWAR matching.
+// When wordMask holds remaining hits from wordPos, it pops the lowest match
+// without reloading buf.
+func swarNext3CarryFree(buf []byte, i, wordPos int, wordMask, m1, m2, m3 uint64) (pos, nextI, nextWordPos int, nextMask uint64, ok bool) {
+	if wordMask != 0 {
+		off := bits.TrailingZeros64(wordMask) >> 3
+		return wordPos + off, i, wordPos, wordMask & (wordMask - 1), true
+	}
+	n := len(buf)
+	for n-i >= 8 {
+		w := binary.LittleEndian.Uint64(buf[i : i+8])
+		x1, x2, x3 := w^m1, w^m2, w^m3
+		m := ^((((x1&swarMask7F)+swarMask7F)|x1)&
+			(((x2&swarMask7F)+swarMask7F)|x2)&
+			(((x3&swarMask7F)+swarMask7F)|x3) | swarMask7F)
+		if m != 0 {
+			off := bits.TrailingZeros64(m) >> 3
+			return i + off, i + 8, i, m & (m - 1), true
+		}
+		i += 8
+	}
+	b1, b2, b3 := byte(m1), byte(m2), byte(m3)
+	for ; i < n; i++ {
+		if c := buf[i]; c == b1 || c == b2 || c == b3 {
+			return i, i + 1, wordPos, 0, true
+		}
+	}
+	return i, i, wordPos, 0, false
+}
+
 // swarFindCSVRecord returns the index of the first unquoted '\n' in buf using
 // 8-byte SWAR scanning, or -1 if buf ends mid-record.
 func swarFindCSVRecord(buf []byte, delim, quote, escape byte) int {
@@ -197,20 +248,7 @@ func swarFindCSVRecord(buf []byte, delim, quote, escape byte) int {
 	i := 0
 	for i < n {
 		if inQuote {
-			for n-i >= 8 {
-				w := binary.LittleEndian.Uint64(buf[i : i+8])
-				xq := w ^ quoteMask
-				m := (xq - swarMask01) &^ xq
-				if !sameEsc {
-					xe := w ^ escMask
-					m |= (xe - swarMask01) &^ xe
-				}
-				if m &= swarMask80; m != 0 {
-					i += bits.TrailingZeros64(m) >> 3
-					break
-				}
-				i += 8
-			}
+			i = swarNextQuoteOrEscape(buf, i, sameEsc, quoteMask, escMask)
 			if i >= n {
 				return -1
 			}

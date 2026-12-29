@@ -162,14 +162,7 @@ func (v IndexTermLeafView) admitBP128Block(position, end, count int) bool {
 	tile := uint32(base)
 	for off := 0; off < count; off += len(batch) {
 		chunk := min(len(batch), count-off)
-		if off == 0 {
-			batch[0] = 0
-			if chunk > 1 {
-				bp128UnpackSlice(deltaSrc, batch[1:chunk], 0, chunk-1, tileBW)
-			}
-		} else {
-			bp128UnpackSlice(deltaSrc, batch[:chunk], off-1, chunk, tileBW)
-		}
+		bp128UnpackDeltaChunk(deltaSrc, batch[:], off, chunk, tileBW)
 		for i := range chunk {
 			idx := off + i
 			if idx > 0 {
@@ -310,14 +303,7 @@ func (b IndexTermLeafDirectBlockView) ForEachBP128(
 	if h.kind == indexTermLeafDirect1BP128 {
 		for off := 0; off < count; off += 128 {
 			chunk := min(128, count-off)
-			if off == 0 {
-				tileScratch[0] = 0
-				if chunk > 1 {
-					bp128UnpackSlice(h.deltaSrc, tileScratch[1:chunk], 0, chunk-1, h.tileBW)
-				}
-			} else {
-				bp128UnpackSlice(h.deltaSrc, tileScratch[:chunk], off-1, chunk, h.tileBW)
-			}
+			bp128UnpackDeltaChunk(h.deltaSrc, tileScratch[:], off, chunk, h.tileBW)
 			if h.rowBW > 0 {
 				bp128UnpackSlice(h.rowSrc, rowScratch[:chunk], off, chunk, h.rowBW)
 				for i := range chunk {

@@ -63,6 +63,14 @@ func (c *PageCache) growTableLocked() {
 		mask:  uint64(nextSize - 1),
 	}
 	c.table = next.slots
+	c.repopulateTableLocked()
+	// Publish atomically after populating; any lock-free reader holding the
+	// previous table simply falls back to c.mu on a miss and still validates
+	// full frame identity + epoch on a hit.
+	c.tableView.Store(next)
+}
+
+func (c *PageCache) repopulateTableLocked() {
 	c.tombs = 0
 	c.tableLive = 0
 	for index := range c.frameHigh {
@@ -76,10 +84,6 @@ func (c *PageCache) growTableLocked() {
 			c.tableLive++
 		}
 	}
-	// Publish atomically after populating; any lock-free reader holding the
-	// previous table simply falls back to c.mu on a miss and still validates
-	// full frame identity + epoch on a hit.
-	c.tableView.Store(next)
 }
 
 // A small table can have a large residency budget. Reserve only the first
@@ -512,44 +516,38 @@ func (c *PageCache) s3GhostPopLocked(fp uint64) bool {
 	if len(s.ghostTable) == 0 || s.ghostCount == 0 {
 		return false
 	}
-	h := s3MixHash(fp)
+	pos, slot, ok := s.ghostFindSlotLocked(fp, s3MixHash(fp))
+	if !ok {
+		return false
+	}
+	s.ghostTable[pos] = s3TableTomb
+	s.ghostTombs++
+	s.ghostLive[slot] = 0
+	s.ghostCount--
+	return true
+}
+
+func (s *pageCacheS3State) ghostFindSlotLocked(fp, h uint64) (uint64, uint32, bool) {
 	pos := h & s.ghostMask
 	for range len(s.ghostTable) {
 		e := s.ghostTable[pos]
 		if e == s3TableEmpty {
-			return false
+			return 0, 0, false
 		}
 		if e != s3TableTomb {
 			slot := e - 1
 			if s.ghostLive[slot] != 0 && s.ghostKeys[slot] == fp {
-				s.ghostTable[pos] = s3TableTomb
-				s.ghostTombs++
-				s.ghostLive[slot] = 0
-				s.ghostCount--
-				return true
+				return pos, slot, true
 			}
 		}
 		pos = (pos + 1) & s.ghostMask
 	}
-	return false
+	return 0, 0, false
 }
 
 func (s *pageCacheS3State) ghostContainsLocked(fp, h uint64) bool {
-	pos := h & s.ghostMask
-	for range len(s.ghostTable) {
-		e := s.ghostTable[pos]
-		if e == s3TableEmpty {
-			return false
-		}
-		if e != s3TableTomb {
-			slot := e - 1
-			if s.ghostLive[slot] != 0 && s.ghostKeys[slot] == fp {
-				return true
-			}
-		}
-		pos = (pos + 1) & s.ghostMask
-	}
-	return false
+	_, _, ok := s.ghostFindSlotLocked(fp, h)
+	return ok
 }
 
 func (s *pageCacheS3State) ghostTableInsertLocked(h uint64, slot uint32) {

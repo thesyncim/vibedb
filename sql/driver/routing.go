@@ -370,6 +370,15 @@ func (p *ConstraintProgram) BindAppend(scratch *ConstraintBindScratch, args []an
 		copy(next, scratch.scalars)
 		scratch.scalars = next
 	}
+	return p.bindSlotsInto(cons, args, scratch, true)
+}
+
+func (p *ConstraintProgram) bindSlotsInto(
+	cons distribution.BoundConstraints,
+	args []any,
+	scratch *ConstraintBindScratch,
+	reuseSingle bool,
+) (distribution.BoundConstraints, error) {
 	for i := range p.slots {
 		slot := &p.slots[i]
 		if len(slot.constraints) == 0 {
@@ -385,7 +394,7 @@ func (p *ConstraintProgram) BindAppend(scratch *ConstraintBindScratch, args []an
 				cons[i] = distribution.EmptyDomain()
 				continue
 			}
-			scalar, ok, err := scalarFromValueScratch(value, &scratch.numBuf, true)
+			scalar, ok, err := scalarFromValueScratch(value, &scratch.numBuf, reuseSingle)
 			if err != nil {
 				return nil, err
 			}
@@ -393,11 +402,18 @@ func (p *ConstraintProgram) BindAppend(scratch *ConstraintBindScratch, args []an
 				cons[i] = distribution.UnknownDomain()
 				continue
 			}
-			idx := len(scratch.scalars)
-			scratch.scalars = append(scratch.scalars, scalar)
-			cons[i] = distribution.ValueDomain{
-				Kind:   distribution.DomainFinite,
-				Values: scratch.scalars[idx : idx+1 : idx+1],
+			if reuseSingle {
+				idx := len(scratch.scalars)
+				scratch.scalars = append(scratch.scalars, scalar)
+				cons[i] = distribution.ValueDomain{
+					Kind:   distribution.DomainFinite,
+					Values: scratch.scalars[idx : idx+1 : idx+1],
+				}
+			} else {
+				cons[i] = distribution.ValueDomain{
+					Kind:   distribution.DomainFinite,
+					Values: []distribution.Scalar{scalar},
+				}
 			}
 			continue
 		}
@@ -410,7 +426,7 @@ func (p *ConstraintProgram) BindAppend(scratch *ConstraintBindScratch, args []an
 				scratch.builder.AddUnbindable()
 				continue
 			}
-			scalars, unbindable, err := bindOperandScalarsScratch(c.operands, args, scratch.opScratch[:0], &scratch.numBuf, true)
+			scalars, unbindable, err := bindOperandScalarsScratch(c.operands, args, scratch.opScratch[:0], &scratch.numBuf, reuseSingle)
 			if err != nil {
 				scratch.builder.Reset()
 				return nil, err
@@ -439,65 +455,10 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 	if p.boolean != nil {
 		return p.boolean.bind(args)
 	}
+	scratch := constraintBindScratchPool.Get()
+	defer constraintBindScratchPool.Put(scratch)
 	cons := make(distribution.BoundConstraints, len(p.slots))
-	var builder *distribution.ConstraintBuilder
-	var inlineScratch [4]distribution.Scalar
-	scratch := inlineScratch[:0]
-	for i := range p.slots {
-		slot := &p.slots[i]
-		if len(slot.constraints) == 0 {
-			cons[i] = distribution.UnknownDomain()
-			continue
-		}
-		if len(slot.constraints) == 1 && !slot.constraints[0].unbindable && len(slot.constraints[0].operands) == 1 {
-			value, err := operandValue(slot.constraints[0].operands[0], args)
-			if err != nil {
-				return nil, err
-			}
-			if value == nil {
-				cons[i] = distribution.EmptyDomain()
-				continue
-			}
-			scalar, ok, err := scalarFromValue(value)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				cons[i] = distribution.UnknownDomain()
-				continue
-			}
-			cons[i] = distribution.ValueDomain{
-				Kind:   distribution.DomainFinite,
-				Values: []distribution.Scalar{scalar},
-			}
-			continue
-		}
-		if builder == nil {
-			builder = constraintBuilderPool.Get()
-			defer constraintBuilderPool.Put(builder)
-		}
-		builder.Reset()
-		for _, c := range slot.constraints {
-			if c.unbindable {
-				builder.AddUnbindable()
-				continue
-			}
-			scalars, unbindable, err := bindOperandScalars(c.operands, args, scratch[:0])
-			if err != nil {
-				return nil, err
-			}
-			scratch = scalars
-			if unbindable {
-				builder.AddUnbindable()
-				continue
-			}
-			if err := builder.AddMembership(scalars); err != nil {
-				return nil, err
-			}
-		}
-		cons[i] = builder.Domain()
-	}
-	return cons, nil
+	return p.bindSlotsInto(cons, args, scratch, false)
 }
 
 func (p *constraintProgram) Bind(args []any) (distribution.BoundConstraints, error) {

@@ -221,6 +221,269 @@ func BuildTableVRS1FromTuples(
 	return finalizeTableVRS1Index(id, schema, pkCol, raw)
 }
 
+func (sc *vrs1BuildScratch) ensureColumnCaps(schema *TypedTupleSchema, estRows int) (int, error) {
+	textCols := 0
+	for i, c := range schema.cols {
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			sc.ints[i] = growSliceCap(sc.ints[i], estRows)
+		case TypedColFloat64:
+			sc.floats[i] = growSliceCap(sc.floats[i], estRows)
+		case TypedColBool:
+			sc.bools[i] = growSliceCap(sc.bools[i], estRows)
+		case TypedColText:
+			textCols++
+			sc.texts[i] = growSliceCap(sc.texts[i], estRows)
+		default:
+			return 0, fmt.Errorf("%w: snapshot build does not support kind %d", ErrTableVRS1Schema, c.kind)
+		}
+	}
+	return textCols, nil
+}
+
+func growSliceCap[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, 0, n)
+	}
+	return s[:0]
+}
+
+func (sc *vrs1BuildScratch) appendNullCol(col, row int, kind TypedColumnKind) {
+	sc.setNull(col, row)
+	switch kind {
+	case TypedColInt64, TypedColTimestamp:
+		sc.ints[col] = append(sc.ints[col], 0)
+	case TypedColFloat64:
+		sc.floats[col] = append(sc.floats[col], 0)
+	case TypedColBool:
+		sc.bools[col] = append(sc.bools[col], false)
+	case TypedColText:
+		sc.texts[col] = append(sc.texts[col], nil)
+	}
+}
+
+func (sc *vrs1BuildScratch) appendTextCol(col, row int, raw []byte) error {
+	off := len(sc.textArena)
+	if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(row) > math.MaxUint32 {
+		return ErrTableVRS1Schema
+	}
+	sc.textArena = append(sc.textArena, raw...)
+	sc.textSpans = append(sc.textSpans, vrs1TextSpan{
+		col: uint32(col), row: uint32(row), off: uint32(off), n: uint32(len(raw)),
+	})
+	sc.texts[col] = append(sc.texts[col], nil)
+	return nil
+}
+
+func (sc *vrs1BuildScratch) ingestVRS1Columnar(s *Snapshot, schema *TypedTupleSchema) (int, error) {
+	ncols := len(schema.cols)
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	sc.colIdx = growSliceLen(sc.colIdx, ncols)
+	for i, name := range schema.names {
+		found := -1
+		for bi, spec := range s.collection.options.ColumnarCols {
+			if spec.Name == name {
+				found = bi
+				break
+			}
+		}
+		if found < 0 {
+			return 0, fmt.Errorf("%w: columnar column %q missing", ErrTableVRS1Schema, name)
+		}
+		sc.colIdx[i] = found
+	}
+	rowCount := 0
+	err := s.ScanColumnarInto(sc.colIdx, batch, func(b *columnbatch.Batch) error {
+		for r := range b.Rows {
+			for i, c := range schema.cols {
+				bc := &b.Cols[i]
+				if bc.IsNull(r) {
+					sc.appendNullCol(i, rowCount, c.kind)
+					continue
+				}
+				switch c.kind {
+				case TypedColInt64, TypedColTimestamp:
+					if bc.Type != columnbatch.TypeInt64 {
+						return ErrTableVRS1Schema
+					}
+					sc.ints[i] = append(sc.ints[i], bc.I64[r])
+				case TypedColFloat64:
+					switch bc.Type {
+					case columnbatch.TypeFloat64:
+						sc.floats[i] = append(sc.floats[i], bc.F64[r])
+					case columnbatch.TypeInt64:
+						sc.floats[i] = append(sc.floats[i], float64(bc.I64[r]))
+					default:
+						return ErrTableVRS1Schema
+					}
+				case TypedColBool:
+					if bc.Type != columnbatch.TypeBool {
+						return ErrTableVRS1Schema
+					}
+					sc.bools[i] = append(sc.bools[i], bc.Bool(r))
+				case TypedColText:
+					if bc.Type != columnbatch.TypeBytes {
+						return ErrTableVRS1Schema
+					}
+					if err := sc.appendTextCol(i, rowCount, bc.Bytes(r)); err != nil {
+						return err
+					}
+				}
+			}
+			rowCount++
+		}
+		return nil
+	})
+	return rowCount, err
+}
+
+func (sc *vrs1BuildScratch) ingestVRS1TupleRow(
+	schema *TypedTupleSchema, pkCol int, trackKeys *bool, keyTracker *vrs1KeyTracker,
+	rowCount int, rawKey, doc []byte,
+) error {
+	if err := schema.validateHeader(doc); err != nil {
+		return err
+	}
+	bitmap := doc[typedTupleHeaderBytes:schema.fixedStart]
+	fixed := doc[schema.fixedStart:schema.varOffStart]
+	varOff := doc[schema.varOffStart:schema.varDataOff]
+	varData := doc[schema.varDataOff:]
+	varLen := uint32(len(varData))
+	var prev uint32
+	for i, c := range schema.cols {
+		isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
+		if c.kind == TypedColText {
+			end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])
+			if end < prev || end > varLen {
+				return ErrTableVRS1Schema
+			}
+			if isNull {
+				if end != prev {
+					return ErrTableVRS1Schema
+				}
+				sc.appendNullCol(i, rowCount, c.kind)
+			} else if err := sc.appendTextCol(i, rowCount, varData[prev:end]); err != nil {
+				return err
+			}
+			prev = end
+			continue
+		}
+		if isNull {
+			if i == pkCol {
+				*trackKeys = false
+			}
+			sc.appendNullCol(i, rowCount, c.kind)
+			continue
+		}
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			v := int64(binary.LittleEndian.Uint64(fixed[c.offset:]))
+			sc.ints[i] = append(sc.ints[i], v)
+			if *trackKeys && i == pkCol {
+				keyTracker.observe(rawKey, v)
+			}
+		case TypedColFloat64:
+			sc.floats[i] = append(sc.floats[i], math.Float64frombits(binary.LittleEndian.Uint64(fixed[c.offset:])))
+		case TypedColBool:
+			b := fixed[c.offset]
+			if b > 1 {
+				return ErrTableVRS1Schema
+			}
+			sc.bools[i] = append(sc.bools[i], b == 1)
+		default:
+			return ErrTableVRS1Schema
+		}
+	}
+	if prev != varLen {
+		return ErrTableVRS1Schema
+	}
+	return nil
+}
+
+func (sc *vrs1BuildScratch) ingestVRS1Documents(
+	s *Snapshot, schema *TypedTupleSchema, pkCol int, trackKeys *bool, keyTracker *vrs1KeyTracker,
+) (int, error) {
+	var entries [32]vibejson.IndexEntry
+	rowCount := 0
+	err := s.RangeRaw(func(rawKey, doc []byte) error {
+		if IsTypedTuple(doc) {
+			if err := sc.ingestVRS1TupleRow(schema, pkCol, trackKeys, keyTracker, rowCount, rawKey, doc); err != nil {
+				return err
+			}
+			rowCount++
+			return nil
+		}
+		idx, err := vibejson.BuildIndex(doc, entries[:])
+		var root vibejson.Node
+		if errors.Is(err, document.ErrIndexFull) {
+			parsed, parseErr := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
+			if parseErr != nil {
+				return parseErr
+			}
+			root = parsed.Node()
+		} else if err != nil {
+			return err
+		} else {
+			root = idx.Root()
+		}
+		for i, c := range schema.cols {
+			node, ok := root.Get(schema.names[i])
+			if !ok || node.Kind() == document.Null {
+				if i == pkCol {
+					*trackKeys = false
+				}
+				sc.appendNullCol(i, rowCount, c.kind)
+				continue
+			}
+			switch c.kind {
+			case TypedColInt64, TypedColTimestamp:
+				v, ok := node.Int64()
+				if node.Kind() != document.Number || !ok {
+					return ErrTableVRS1Schema
+				}
+				sc.ints[i] = append(sc.ints[i], v)
+				if *trackKeys && i == pkCol {
+					keyTracker.observe(rawKey, v)
+				}
+			case TypedColFloat64:
+				f, ok := node.Float64()
+				if node.Kind() != document.Number || !ok {
+					return ErrTableVRS1Schema
+				}
+				sc.floats[i] = append(sc.floats[i], f)
+			case TypedColBool:
+				b, ok := node.Bool()
+				if node.Kind() != document.Bool || !ok {
+					return ErrTableVRS1Schema
+				}
+				sc.bools[i] = append(sc.bools[i], b)
+			case TypedColText:
+				if node.Kind() != document.String {
+					return ErrTableVRS1Schema
+				}
+				var raw []byte
+				if cleanRaw, clean := node.StringBytes(); clean {
+					raw = cleanRaw
+				} else {
+					var ok bool
+					sc.unescBuf, ok = node.AppendText(sc.unescBuf[:0])
+					if !ok {
+						return ErrTableVRS1Schema
+					}
+					raw = sc.unescBuf
+				}
+				if err := sc.appendTextCol(i, rowCount, raw); err != nil {
+					return err
+				}
+			}
+		}
+		rowCount++
+		return nil
+	})
+	return rowCount, err
+}
+
 // BuildVRS1 builds a snapshot-pinned TableVRS1Index from s.
 // Columnar VCSB tables transpose straight from columnbatch.Batch with zero JSON;
 // VCS1 document tables parse top-level fields with stack-backed vibejson index.
@@ -234,341 +497,52 @@ func (s *Snapshot) BuildVRS1(
 	if schema == nil || schema.stripe == nil {
 		return nil, ErrTableVRS1Schema
 	}
-	estRows := int(s.Len())
-	if estRows < 0 {
-		estRows = 0
-	}
+	estRows := max(0, int(s.Len()))
 	ncols := len(schema.cols)
 	sc := vrs1BuildScratchPool.Get()
 	defer vrs1BuildScratchPool.Put(sc)
 	sc.prepare(ncols)
-	estNullBytes := (estRows + 7) / 8
-	if estNullBytes > 0 {
+	if estNullBytes := (estRows + 7) / 8; estNullBytes > 0 {
 		sc.ensureNullStride(estNullBytes)
 	}
-	textCols := 0
-	for i, c := range schema.cols {
-		switch c.kind {
-		case TypedColInt64, TypedColTimestamp:
-			if cap(sc.ints[i]) < estRows {
-				sc.ints[i] = make([]int64, 0, estRows)
-			} else {
-				sc.ints[i] = sc.ints[i][:0]
-			}
-		case TypedColFloat64:
-			if cap(sc.floats[i]) < estRows {
-				sc.floats[i] = make([]float64, 0, estRows)
-			} else {
-				sc.floats[i] = sc.floats[i][:0]
-			}
-		case TypedColBool:
-			if cap(sc.bools[i]) < estRows {
-				sc.bools[i] = make([]bool, 0, estRows)
-			} else {
-				sc.bools[i] = sc.bools[i][:0]
-			}
-		case TypedColText:
-			textCols++
-			if cap(sc.texts[i]) < estRows {
-				sc.texts[i] = make([][]byte, 0, estRows)
-			} else {
-				sc.texts[i] = sc.texts[i][:0]
-			}
-		default:
-			return nil, fmt.Errorf("%w: snapshot build does not support kind %d", ErrTableVRS1Schema, c.kind)
-		}
+	textCols, err := sc.ensureColumnCaps(schema, estRows)
+	if err != nil {
+		return nil, err
 	}
 	if textCols > 0 && estRows > 0 {
-		estArena := min(estRows*32*textCols, 1<<20)
-		if cap(sc.textArena) < estArena {
+		if estArena := min(estRows*32*textCols, 1<<20); cap(sc.textArena) < estArena {
 			sc.textArena = make([]byte, 0, estArena)
 		}
-		estSpans := min(estRows*textCols, 65536)
-		if cap(sc.textSpans) < estSpans {
+		if estSpans := min(estRows*textCols, 65536); cap(sc.textSpans) < estSpans {
 			sc.textSpans = make([]vrs1TextSpan, 0, estSpans)
 		}
 	}
-	ints := sc.ints
-	floats := sc.floats
-	bools := sc.bools
-	texts := sc.texts
-	textArena := sc.textArena[:0]
-	textSpans := sc.textSpans[:0]
+	sc.textArena = sc.textArena[:0]
+	sc.textSpans = sc.textSpans[:0]
+	sc.unescBuf = sc.unescBuf[:0]
 
-	rowCount := 0
 	var keyTracker vrs1KeyTracker
 	trackKeys := pkCol >= 0 && pkCol < ncols &&
 		(schema.cols[pkCol].kind == TypedColInt64 || schema.cols[pkCol].kind == TypedColTimestamp)
 	if trackKeys {
 		keyTracker.reset()
 	}
+
+	var rowCount int
 	if s.collection.isColumnar() {
-		batch := columnbatch.GetBatch()
-		defer columnbatch.PutBatch(batch)
-		if cap(sc.colIdx) < ncols {
-			sc.colIdx = make([]int, ncols)
-		} else {
-			sc.colIdx = sc.colIdx[:ncols]
-		}
-		colIdx := sc.colIdx
-		for i, name := range schema.names {
-			found := -1
-			for bi, spec := range s.collection.options.ColumnarCols {
-				if spec.Name == name {
-					found = bi
-					break
-				}
-			}
-			if found < 0 {
-				return nil, fmt.Errorf("%w: columnar column %q missing", ErrTableVRS1Schema, name)
-			}
-			colIdx[i] = found
-		}
-		err := s.ScanColumnarInto(colIdx, batch, func(b *columnbatch.Batch) error {
-			for r := range b.Rows {
-				for i, c := range schema.cols {
-					bc := &b.Cols[i]
-					if bc.IsNull(r) {
-						sc.setNull(i, rowCount)
-						switch c.kind {
-						case TypedColInt64, TypedColTimestamp:
-							ints[i] = append(ints[i], 0)
-						case TypedColFloat64:
-							floats[i] = append(floats[i], 0)
-						case TypedColBool:
-							bools[i] = append(bools[i], false)
-						case TypedColText:
-							texts[i] = append(texts[i], nil)
-						}
-						continue
-					}
-					switch c.kind {
-					case TypedColInt64, TypedColTimestamp:
-						if bc.Type != columnbatch.TypeInt64 {
-							return ErrTableVRS1Schema
-						}
-						ints[i] = append(ints[i], bc.I64[r])
-					case TypedColFloat64:
-						switch bc.Type {
-						case columnbatch.TypeFloat64:
-							floats[i] = append(floats[i], bc.F64[r])
-						case columnbatch.TypeInt64:
-							floats[i] = append(floats[i], float64(bc.I64[r]))
-						default:
-							return ErrTableVRS1Schema
-						}
-					case TypedColBool:
-						if bc.Type != columnbatch.TypeBool {
-							return ErrTableVRS1Schema
-						}
-						bools[i] = append(bools[i], bc.Bool(r))
-					case TypedColText:
-						if bc.Type != columnbatch.TypeBytes {
-							return ErrTableVRS1Schema
-						}
-						raw := bc.Bytes(r)
-						off := len(textArena)
-						if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(rowCount) > math.MaxUint32 {
-							return ErrTableVRS1Schema
-						}
-						textArena = append(textArena, raw...)
-						textSpans = append(textSpans, vrs1TextSpan{col: uint32(i), row: uint32(rowCount), off: uint32(off), n: uint32(len(raw))})
-						texts[i] = append(texts[i], nil)
-					}
-				}
-				rowCount++
-			}
-			return nil
-		})
-		sc.textArena = textArena
-		sc.textSpans = textSpans
-		if err != nil {
-			return nil, err
-		}
+		rowCount, err = sc.ingestVRS1Columnar(s, schema)
 	} else {
-		var entries [32]vibejson.IndexEntry
-		unescBuf := sc.unescBuf[:0]
-		err := s.RangeRaw(func(rawKey, doc []byte) error {
-			if IsTypedTuple(doc) {
-				if err := schema.validateHeader(doc); err != nil {
-					return err
-				}
-				bitmap := doc[typedTupleHeaderBytes:schema.fixedStart]
-				fixed := doc[schema.fixedStart:schema.varOffStart]
-				varOff := doc[schema.varOffStart:schema.varDataOff]
-				varData := doc[schema.varDataOff:]
-				varLen := uint32(len(varData))
-				var prev uint32
-				for i, c := range schema.cols {
-					isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
-					if c.kind == TypedColText {
-						end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])
-						if end < prev || end > varLen {
-							return ErrTableVRS1Schema
-						}
-						if isNull {
-							if end != prev {
-								return ErrTableVRS1Schema
-							}
-							sc.setNull(i, rowCount)
-							texts[i] = append(texts[i], nil)
-						} else {
-							raw := varData[prev:end]
-							off := len(textArena)
-							if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(rowCount) > math.MaxUint32 {
-								return ErrTableVRS1Schema
-							}
-							textArena = append(textArena, raw...)
-							textSpans = append(textSpans, vrs1TextSpan{col: uint32(i), row: uint32(rowCount), off: uint32(off), n: uint32(len(raw))})
-							texts[i] = append(texts[i], nil)
-						}
-						prev = end
-						continue
-					}
-					if isNull {
-						if i == pkCol {
-							trackKeys = false
-						}
-						sc.setNull(i, rowCount)
-						switch c.kind {
-						case TypedColInt64, TypedColTimestamp:
-							ints[i] = append(ints[i], 0)
-						case TypedColFloat64:
-							floats[i] = append(floats[i], 0)
-						case TypedColBool:
-							bools[i] = append(bools[i], false)
-						}
-						continue
-					}
-					switch c.kind {
-					case TypedColInt64, TypedColTimestamp:
-						v := int64(binary.LittleEndian.Uint64(fixed[c.offset:]))
-						ints[i] = append(ints[i], v)
-						if trackKeys && i == pkCol {
-							keyTracker.observe(rawKey, v)
-						}
-					case TypedColFloat64:
-						floats[i] = append(floats[i], math.Float64frombits(binary.LittleEndian.Uint64(fixed[c.offset:])))
-					case TypedColBool:
-						b := fixed[c.offset]
-						if b > 1 {
-							return ErrTableVRS1Schema
-						}
-						bools[i] = append(bools[i], b == 1)
-					default:
-						return ErrTableVRS1Schema
-					}
-				}
-				if prev != varLen {
-					return ErrTableVRS1Schema
-				}
-				rowCount++
-				return nil
-			}
-			idx, err := vibejson.BuildIndex(doc, entries[:])
-			var root vibejson.Node
-			if errors.Is(err, document.ErrIndexFull) {
-				parsed, parseErr := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
-				if parseErr != nil {
-					return parseErr
-				}
-				root = parsed.Node()
-			} else if err != nil {
-				return err
-			} else {
-				root = idx.Root()
-			}
-			for i, c := range schema.cols {
-				node, ok := root.Get(schema.names[i])
-				if !ok || node.Kind() == document.Null {
-					if i == pkCol {
-						trackKeys = false
-					}
-					sc.setNull(i, rowCount)
-					switch c.kind {
-					case TypedColInt64, TypedColTimestamp:
-						ints[i] = append(ints[i], 0)
-					case TypedColFloat64:
-						floats[i] = append(floats[i], 0)
-					case TypedColBool:
-						bools[i] = append(bools[i], false)
-					case TypedColText:
-						texts[i] = append(texts[i], nil)
-					}
-					continue
-				}
-				switch c.kind {
-				case TypedColInt64, TypedColTimestamp:
-					if node.Kind() != document.Number {
-						return ErrTableVRS1Schema
-					}
-					v, ok := node.Int64()
-					if !ok {
-						return ErrTableVRS1Schema
-					}
-					ints[i] = append(ints[i], v)
-					if trackKeys && i == pkCol {
-						keyTracker.observe(rawKey, v)
-					}
-				case TypedColFloat64:
-					if node.Kind() != document.Number {
-						return ErrTableVRS1Schema
-					}
-					f, ok := node.Float64()
-					if !ok {
-						return ErrTableVRS1Schema
-					}
-					floats[i] = append(floats[i], f)
-				case TypedColBool:
-					if node.Kind() != document.Bool {
-						return ErrTableVRS1Schema
-					}
-					b, ok := node.Bool()
-					if !ok {
-						return ErrTableVRS1Schema
-					}
-					bools[i] = append(bools[i], b)
-				case TypedColText:
-					if node.Kind() != document.String {
-						return ErrTableVRS1Schema
-					}
-					var raw []byte
-					if cleanRaw, clean := node.StringBytes(); clean {
-						raw = cleanRaw
-					} else {
-						var ok bool
-						unescBuf, ok = node.AppendText(unescBuf[:0])
-						if !ok {
-							return ErrTableVRS1Schema
-						}
-						raw = unescBuf
-					}
-					off := len(textArena)
-					if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(rowCount) > math.MaxUint32 {
-						return ErrTableVRS1Schema
-					}
-					textArena = append(textArena, raw...)
-					textSpans = append(textSpans, vrs1TextSpan{col: uint32(i), row: uint32(rowCount), off: uint32(off), n: uint32(len(raw))})
-					texts[i] = append(texts[i], nil)
-				}
-			}
-			rowCount++
-			return nil
-		})
-		sc.unescBuf = unescBuf
-		sc.textArena = textArena
-		sc.textSpans = textSpans
-		if err != nil {
-			return nil, err
-		}
+		rowCount, err = sc.ingestVRS1Documents(s, schema, pkCol, &trackKeys, &keyTracker)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	// Materialize borrowed text spans after textArena stops growing.
-	for _, sp := range textSpans {
-		texts[sp.col][sp.row] = textArena[sp.off : sp.off+sp.n]
+	for _, sp := range sc.textSpans {
+		sc.texts[sp.col][sp.row] = sc.textArena[sp.off : sp.off+sp.n]
 	}
 
-	// Pack per-column NULL bitmaps and VRT1ColumnInputs.
 	inputs := sc.inputs
 	nb := (rowCount + 7) / 8
 	for i, c := range schema.cols {
@@ -582,13 +556,13 @@ func (s *Snapshot) BuildVRS1(
 		}
 		switch c.kind {
 		case TypedColInt64, TypedColTimestamp:
-			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColumnKind(c.kind), Nulls: bm, Ints: ints[i]}
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColumnKind(c.kind), Nulls: bm, Ints: sc.ints[i]}
 		case TypedColFloat64:
-			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColFloat64, Nulls: bm, Floats: floats[i]}
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColFloat64, Nulls: bm, Floats: sc.floats[i]}
 		case TypedColBool:
-			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColBool, Nulls: bm, Bools: bools[i]}
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColBool, Nulls: bm, Bools: sc.bools[i]}
 		case TypedColText:
-			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColText, Nulls: bm, Texts: texts[i]}
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColText, Nulls: bm, Texts: sc.texts[i]}
 		}
 	}
 

@@ -336,25 +336,25 @@ func (g *lateralGroupProgram) resolve(starts, widths []int) error {
 		}
 		g.countColumn = starts[g.countColumn]
 	}
-	var resolveNode func(*lateralHavingNode) error
-	resolveNode = func(node *lateralHavingNode) error {
-		if node == nil {
-			return nil
-		}
-		if node.source == lateralHavingChild {
-			if node.ordinal < 0 || node.ordinal >= len(starts) || widths[node.ordinal] != 1 {
-				return fmt.Errorf("query: correlated LATERAL HAVING child column is unstable")
-			}
-			node.ordinal = starts[node.ordinal]
-		}
-		for i := range node.kids {
-			if err := resolveNode(&node.kids[i]); err != nil {
-				return err
-			}
-		}
+	return resolveLateralHavingNode(g.having, starts, widths)
+}
+
+func resolveLateralHavingNode(node *lateralHavingNode, starts, widths []int) error {
+	if node == nil {
 		return nil
 	}
-	return resolveNode(g.having)
+	if node.source == lateralHavingChild {
+		if node.ordinal < 0 || node.ordinal >= len(starts) || widths[node.ordinal] != 1 {
+			return fmt.Errorf("query: correlated LATERAL HAVING child column is unstable")
+		}
+		node.ordinal = starts[node.ordinal]
+	}
+	for i := range node.kids {
+		if err := resolveLateralHavingNode(&node.kids[i], starts, widths); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g *lateralGroupProgram) begin(options ExecOptions) error {
@@ -413,29 +413,14 @@ func (l *statementLateral) evalHaving(
 	cancel *CancelFlag,
 ) (tri, error) {
 	switch node.kind {
-	case sqlast.ExprAnd:
-		out := triTrue
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		out, short := lateralTriInit(node.kind)
 		for i := range node.kids {
 			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := l.evalHaving(join, cursor, &node.kids[i], cancel)
-			if err != nil || value == triFalse {
-				return value, err
-			}
-			if value == triUnknown {
-				out = triUnknown
-			}
-		}
-		return out, nil
-	case sqlast.ExprOr:
-		out := triFalse
-		for i := range node.kids {
-			if err := cancel.checkpoint(i); err != nil {
-				return triFalse, err
-			}
-			value, err := l.evalHaving(join, cursor, &node.kids[i], cancel)
-			if err != nil || value == triTrue {
+			if err != nil || value == short {
 				return value, err
 			}
 			if value == triUnknown {
@@ -459,52 +444,16 @@ func (l *statementLateral) evalHaving(
 	case sqlast.ExprIsNull:
 		out = boolTri(value.kind == kindNull)
 	case sqlast.ExprCompare:
-		literal, known, err := join.joinOperand(node.value, l.args)
-		if err != nil {
-			return triFalse, err
-		}
-		out = compareTri(value, havingLit{value: literal, known: known}, Op(node.op))
+		out, err = l.evalCompareLiteral(join, value, node.op, node.value)
 	case sqlast.ExprBetween:
-		if len(node.list) != 2 {
-			return triFalse, fmt.Errorf("query: invalid correlated LATERAL HAVING BETWEEN")
-		}
-		lower, known, err := join.joinOperand(node.list[0], l.args)
-		if err != nil {
-			return triFalse, err
-		}
-		lo := compareTri(value, havingLit{value: lower, known: known}, Ge)
-		upper, known, err := join.joinOperand(node.list[1], l.args)
-		if err != nil {
-			return triFalse, err
-		}
-		out = andTri(lo, compareTri(value, havingLit{value: upper, known: known}, Le))
+		out, err = l.evalBetween(join, value, node.list, "correlated LATERAL HAVING")
 	case sqlast.ExprIn:
-		if value.kind == kindNull {
-			out = triUnknown
-			break
-		}
-		out = triFalse
-		for i := range node.list {
-			if err := cancel.checkpoint(i); err != nil {
-				return triFalse, err
-			}
-			literal, known, err := join.joinOperand(node.list[i], l.args)
-			if err != nil {
-				return triFalse, err
-			}
-			if !known {
-				if out == triFalse {
-					out = triUnknown
-				}
-				continue
-			}
-			if compareScalar(value, literal) == 0 {
-				out = triTrue
-				break
-			}
-		}
+		out, err = l.evalIn(join, value, node.list, cancel)
 	default:
 		return triFalse, fmt.Errorf("query: unsupported correlated LATERAL HAVING kind %d", node.kind)
+	}
+	if err != nil {
+		return triFalse, err
 	}
 	if node.negated {
 		out = notTri(out)

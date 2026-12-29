@@ -150,8 +150,15 @@ func appendJSONDocumentToColumnarBatch(
 
 func appendColumnarJSONString[S ~[]byte | ~string](dst []byte, raw S) []byte {
 	dst = append(dst, '"')
+	start := 0
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		if i > start {
+			dst = append(dst, raw[start:i]...)
+		}
 		switch c {
 		case '"':
 			dst = append(dst, '\\', '"')
@@ -168,13 +175,13 @@ func appendColumnarJSONString[S ~[]byte | ~string](dst []byte, raw S) []byte {
 		case '\t':
 			dst = append(dst, '\\', 't')
 		default:
-			if c < 0x20 {
-				const hex = "0123456789abcdef"
-				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-			} else {
-				dst = append(dst, c)
-			}
+			const hex = "0123456789abcdef"
+			dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
 		}
+		start = i + 1
+	}
+	if start < len(raw) {
+		dst = append(dst, raw[start:]...)
 	}
 	return append(dst, '"')
 }

@@ -214,12 +214,7 @@ func (p *Parser) parseWindowScalarOrPath(reason string) (*PathExpr, *ScalarExpr,
 			return nil, nil, err
 		}
 		if p.booleanContinues() {
-			if expr.Kind == ScalarPath && expr.Path != nil {
-				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
-			} else {
-				expr, err = p.continueSelectPredicate(ResultColumn{Pos: expr.Pos}, expr)
-			}
-			if err != nil {
+			if expr, err = p.continueScalarPredicate(expr); err != nil {
 				return nil, nil, err
 			}
 		}

@@ -262,59 +262,49 @@ func DecodeTypedTupleInto(dst []TypedValue, schema *TypedTupleSchema, src []byte
 	return dst, nil
 }
 
+func (s *TypedTupleSchema) resolveCol(src []byte, col int, want TypedColumnKind) (typedColumnLayout, bool, error) {
+	if err := s.validateHeader(src); err != nil {
+		return typedColumnLayout{}, false, err
+	}
+	if col < 0 || col >= len(s.cols) {
+		return typedColumnLayout{}, false, ErrTypedTupleSchema
+	}
+	c := s.cols[col]
+	if want == TypedColInt64 {
+		if c.kind != TypedColInt64 && c.kind != TypedColTimestamp {
+			return typedColumnLayout{}, false, ErrTypedTupleType
+		}
+	} else if c.kind != want {
+		return typedColumnLayout{}, false, ErrTypedTupleType
+	}
+	isNull := (src[typedTupleHeaderBytes+(col>>3)] & (1 << (uint(col) & 7))) != 0
+	return c, isNull, nil
+}
+
 // ReadTypedInt64 projects one int64 (or timestamp) column in O(1) without
 // decoding any other column.
 func ReadTypedInt64(schema *TypedTupleSchema, src []byte, col int) (int64, bool, error) {
-	if err := schema.validateHeader(src); err != nil {
-		return 0, false, err
+	c, isNull, err := schema.resolveCol(src, col, TypedColInt64)
+	if err != nil || isNull {
+		return 0, isNull, err
 	}
-	if col < 0 || col >= len(schema.cols) {
-		return 0, false, ErrTypedTupleSchema
-	}
-	c := schema.cols[col]
-	if c.kind != TypedColInt64 && c.kind != TypedColTimestamp {
-		return 0, false, ErrTypedTupleType
-	}
-	if (src[typedTupleHeaderBytes+(col>>3)] & (1 << (uint(col) & 7))) != 0 {
-		return 0, true, nil
-	}
-	off := schema.fixedStart + int(c.offset)
-	return int64(binary.LittleEndian.Uint64(src[off:])), false, nil
+	return int64(binary.LittleEndian.Uint64(src[schema.fixedStart+int(c.offset):])), false, nil
 }
 
 // ReadTypedFloat64 projects one float64 column in O(1).
 func ReadTypedFloat64(schema *TypedTupleSchema, src []byte, col int) (float64, bool, error) {
-	if err := schema.validateHeader(src); err != nil {
-		return 0, false, err
+	c, isNull, err := schema.resolveCol(src, col, TypedColFloat64)
+	if err != nil || isNull {
+		return 0, isNull, err
 	}
-	if col < 0 || col >= len(schema.cols) {
-		return 0, false, ErrTypedTupleSchema
-	}
-	c := schema.cols[col]
-	if c.kind != TypedColFloat64 {
-		return 0, false, ErrTypedTupleType
-	}
-	if (src[typedTupleHeaderBytes+(col>>3)] & (1 << (uint(col) & 7))) != 0 {
-		return 0, true, nil
-	}
-	off := schema.fixedStart + int(c.offset)
-	return math.Float64frombits(binary.LittleEndian.Uint64(src[off:])), false, nil
+	return math.Float64frombits(binary.LittleEndian.Uint64(src[schema.fixedStart+int(c.offset):])), false, nil
 }
 
 // ReadTypedBool projects one bool column in O(1).
 func ReadTypedBool(schema *TypedTupleSchema, src []byte, col int) (bool, bool, error) {
-	if err := schema.validateHeader(src); err != nil {
-		return false, false, err
-	}
-	if col < 0 || col >= len(schema.cols) {
-		return false, false, ErrTypedTupleSchema
-	}
-	c := schema.cols[col]
-	if c.kind != TypedColBool {
-		return false, false, ErrTypedTupleType
-	}
-	if (src[typedTupleHeaderBytes+(col>>3)] & (1 << (uint(col) & 7))) != 0 {
-		return false, true, nil
+	c, isNull, err := schema.resolveCol(src, col, TypedColBool)
+	if err != nil || isNull {
+		return false, isNull, err
 	}
 	b := src[schema.fixedStart+int(c.offset)]
 	if b > 1 {
@@ -325,18 +315,9 @@ func ReadTypedBool(schema *TypedTupleSchema, src []byte, col int) (bool, bool, e
 
 // ReadTypedUUID projects one 16-byte UUID column in O(1).
 func ReadTypedUUID(schema *TypedTupleSchema, src []byte, col int) ([16]byte, bool, error) {
-	if err := schema.validateHeader(src); err != nil {
-		return [16]byte{}, false, err
-	}
-	if col < 0 || col >= len(schema.cols) {
-		return [16]byte{}, false, ErrTypedTupleSchema
-	}
-	c := schema.cols[col]
-	if c.kind != TypedColUUID {
-		return [16]byte{}, false, ErrTypedTupleType
-	}
-	if (src[typedTupleHeaderBytes+(col>>3)] & (1 << (uint(col) & 7))) != 0 {
-		return [16]byte{}, true, nil
+	c, isNull, err := schema.resolveCol(src, col, TypedColUUID)
+	if err != nil || isNull {
+		return [16]byte{}, isNull, err
 	}
 	var id [16]byte
 	off := schema.fixedStart + int(c.offset)
@@ -347,18 +328,9 @@ func ReadTypedUUID(schema *TypedTupleSchema, src []byte, col int) ([16]byte, boo
 // ReadTypedText projects one variable-length text column in O(1), returning a
 // borrowed slice into src with zero copying.
 func ReadTypedText(schema *TypedTupleSchema, src []byte, col int) ([]byte, bool, error) {
-	if err := schema.validateHeader(src); err != nil {
-		return nil, false, err
-	}
-	if col < 0 || col >= len(schema.cols) {
-		return nil, false, ErrTypedTupleSchema
-	}
-	c := schema.cols[col]
-	if c.kind != TypedColText {
-		return nil, false, ErrTypedTupleType
-	}
-	if (src[typedTupleHeaderBytes+(col>>3)] & (1 << (uint(col) & 7))) != 0 {
-		return nil, true, nil
+	c, isNull, err := schema.resolveCol(src, col, TypedColText)
+	if err != nil || isNull {
+		return nil, isNull, err
 	}
 	varIdx := int(c.offset)
 	varOff := src[schema.varOffStart:schema.varDataOff]

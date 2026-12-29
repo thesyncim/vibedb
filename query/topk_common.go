@@ -1,11 +1,13 @@
 package query
 
 // Shared PostgreSQL-exact Top-K ordering, GREATEST timestamp, epoch-stamped
-// deduplication, and bounded heap helpers reused across disjunctive OR+EXISTS,
-// late-materialization semi-join, anti-join/OR-union, and multi-member bitmap
-// Top-K engines. Zero unsafe is used; all warm operations allocate 0 B/op.
+// deduplication, hashing, bitset, and bounded heap helpers reused across the
+// complex Top-K engines. Zero unsafe is used; warm operations allocate 0 B/op.
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // OrderSpec describes a deterministic total order over (valid, sortKey, id).
 type OrderSpec struct {
@@ -17,29 +19,25 @@ type OrderSpec struct {
 // DefaultRecencyOrder returns the canonical total order:
 // ORDER BY GREATEST(last_event_at, created_at) DESC NULLS LAST, id ASC.
 func DefaultRecencyOrder() OrderSpec {
-	return OrderSpec{
-		Desc:        true,
-		NullsLast:   true,
-		TieBreakAsc: true,
-	}
+	return OrderSpec{Desc: true, NullsLast: true, TieBreakAsc: true}
 }
 
 // GreatestTS implements PostgreSQL GREATEST(a, b): NULL inputs are ignored,
 // and valid=false is returned only when both inputs are NULL.
 func GreatestTS(a int64, aValid bool, b int64, bValid bool) (key int64, valid bool) {
-	if aValid && bValid {
+	switch {
+	case aValid && bValid:
 		if a >= b {
 			return a, true
 		}
 		return b, true
-	}
-	if aValid {
+	case aValid:
 		return a, true
-	}
-	if bValid {
+	case bValid:
 		return b, true
+	default:
+		return 0, false
 	}
-	return 0, false
 }
 
 // Outranks reports whether candidate a strictly precedes candidate b under spec.
@@ -62,9 +60,133 @@ func (spec OrderSpec) Outranks(aKey int64, aValid bool, aID uint64, bKey int64, 
 	return aID > bID
 }
 
+// tkCmpNullableInt64 compares nullable int64 values with explicit DESC/NULLS FIRST order.
+func tkCmpNullableInt64(av int64, aNull bool, bv int64, bNull bool, desc, nullsFirst bool) int {
+	if aNull || bNull {
+		if aNull && bNull {
+			return 0
+		}
+		if aNull == nullsFirst {
+			return -1
+		}
+		return 1
+	}
+	if av == bv {
+		return 0
+	}
+	if (av < bv) != desc {
+		return -1
+	}
+	return 1
+}
+
+// Shared splitmix64 hashing and power-of-two sizing helpers.
+func tkHash64(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+func tkHashPair(a, b uint64) uint64 {
+	return tkHash64(b ^ (tkHash64(a) * 0x9e3779b97f4a7c15))
+}
+
+func tkNextPow2(n int) int {
+	if n < 16 {
+		return 16
+	}
+	return 1 << bits.Len(uint(n-1))
+}
+
+// tkBitIsSet reports whether bit row (LSB-first) is set in bm.
+func tkBitIsSet(bm []uint64, row uint32) bool {
+	w := int(row >> 6)
+	return w < len(bm) && (bm[w]&(uint64(1)<<(row&63))) != 0
+}
+
+// SetBit sets row's bit in a uint64 bitset slice.
+func SetBit(bm []uint64, row int) { bm[row>>6] |= uint64(1) << (uint(row) & 63) }
+
+// CountBits returns the number of set bits in bm.
+func CountBits(bm []uint64) int {
+	n := 0
+	for _, w := range bm {
+		n += bits.OnesCount64(w)
+	}
+	return n
+}
+
+// tkU64Map is a compact open-addressed uint64->uint32 build-time map.
+type tkU64Map struct {
+	keys    []uint64
+	vals    []uint32
+	hasZero bool
+	zeroVal uint32
+	mask    uint64
+}
+
+func newTKU64Map(hint int) tkU64Map {
+	sz := tkNextPow2((hint*10)/7 + 1)
+	return tkU64Map{keys: make([]uint64, sz), vals: make([]uint32, sz), mask: uint64(sz - 1)}
+}
+
+func (m *tkU64Map) put(k uint64, v uint32, unique bool) bool {
+	if k == 0 {
+		if unique && m.hasZero {
+			return false
+		}
+		m.hasZero, m.zeroVal = true, v
+		return true
+	}
+	for pos := tkHash64(k) & m.mask; ; pos = (pos + 1) & m.mask {
+		cur := m.keys[pos]
+		if cur == k {
+			if unique {
+				return false
+			}
+			m.vals[pos] = v
+			return true
+		}
+		if cur == 0 {
+			m.keys[pos], m.vals[pos] = k, v
+			return true
+		}
+	}
+}
+
+func (m *tkU64Map) get(k uint64) (uint32, bool) {
+	if k == 0 {
+		return m.zeroVal, m.hasZero
+	}
+	for pos := tkHash64(k) & m.mask; ; pos = (pos + 1) & m.mask {
+		cur := m.keys[pos]
+		if cur == k {
+			return m.vals[pos], true
+		}
+		if cur == 0 {
+			return 0, false
+		}
+	}
+}
+
+// tkEpochSlot is a pointer-free generation-stamped open-addressed key slot.
+type tkEpochSlot[K comparable] struct {
+	epoch uint32
+	_     uint32
+	key   K
+}
+
+func tkEnsureEpochSlots[K comparable](slots []tkEpochSlot[K], need int) ([]tkEpochSlot[K], uint64) {
+	sz := tkNextPow2(need * 2)
+	if len(slots) < sz {
+		slots = make([]tkEpochSlot[K], sz)
+	}
+	return slots, uint64(len(slots) - 1)
+}
+
 // EpochSeen is a pointer-free generation-stamped seen table supporting O(1)
-// reset (zero memory cleared on steady-state queries) and 0 B/op, 0 allocs/op
-// warm membership checks.
+// reset and 0 B/op, 0 allocs/op warm membership checks.
 type EpochSeen struct {
 	stamps []uint32
 	epoch  uint32
@@ -85,9 +207,7 @@ func (e *EpochSeen) Reset(n int) {
 }
 
 // Has reports whether id was already marked during the current epoch.
-func (e *EpochSeen) Has(id uint32) bool {
-	return e.stamps[id] == e.epoch
-}
+func (e *EpochSeen) Has(id uint32) bool { return e.stamps[id] == e.epoch }
 
 // Mark marks id in the current epoch and returns true if it was previously unseen.
 func (e *EpochSeen) Mark(id uint32) bool {
@@ -98,8 +218,7 @@ func (e *EpochSeen) Mark(id uint32) bool {
 	return true
 }
 
-// TopKSiftUp restores the bounded Top-K min-heap property (root = worst kept
-// element according to better) after appending at index i.
+// TopKSiftUp restores the bounded Top-K heap (root = worst kept element).
 func TopKSiftUp[T any](heap []T, i int, better func(a, b T) bool) {
 	item := heap[i]
 	for i > 0 {
@@ -113,8 +232,7 @@ func TopKSiftUp[T any](heap []T, i int, better func(a, b T) bool) {
 	heap[i] = item
 }
 
-// TopKSiftDown restores the bounded Top-K min-heap property (root = worst kept
-// element according to better) from index i downward.
+// TopKSiftDown restores the bounded Top-K heap (root = worst kept element).
 func TopKSiftDown[T any](heap []T, i int, better func(a, b T) bool) {
 	n := len(heap)
 	item := heap[i]
@@ -136,8 +254,19 @@ func TopKSiftDown[T any](heap []T, i int, better func(a, b T) bool) {
 	heap[i] = item
 }
 
-// TopKPush inserts cand into a bounded Top-limit heap (root = worst retained
-// item according to better). Returns the updated heap and whether cand was kept.
+// tkHeapSort builds a worst-at-root heap over h and sorts in place into
+// best-first order (0 allocs).
+func tkHeapSort[T any](h []T, better func(a, b T) bool) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		TopKSiftDown(h, i, better)
+	}
+	for end := len(h) - 1; end > 0; end-- {
+		h[0], h[end] = h[end], h[0]
+		TopKSiftDown(h[:end], 0, better)
+	}
+}
+
+// TopKPush inserts cand into a bounded Top-limit heap (root = worst retained).
 func TopKPush[T any](heap []T, limit int, cand T, better func(a, b T) bool) ([]T, bool) {
 	if limit <= 0 {
 		return heap, false
@@ -187,13 +316,11 @@ func TopKDrainInto[T any](dst, heap []T, better func(a, b T) bool) []T {
 }
 
 // TopKPushMaxUint32 inserts rank into a bounded max-heap (root = worst/largest
-// rank among the best maxK entries) and returns the updated heap and cutoff
-// (math.MaxUint32 until len(heap) == maxK).
+// rank among the best maxK entries) and returns updated heap and cutoff.
 func TopKPushMaxUint32(heap []uint32, maxK int, rank uint32) ([]uint32, uint32) {
 	if len(heap) < maxK {
 		heap = append(heap, rank)
-		i := len(heap) - 1
-		for i > 0 {
+		for i := len(heap) - 1; i > 0; {
 			p := (i - 1) >> 1
 			if heap[p] >= heap[i] {
 				break
@@ -210,9 +337,8 @@ func TopKPushMaxUint32(heap []uint32, maxK int, rank uint32) ([]uint32, uint32) 
 		return heap, heap[0]
 	}
 	heap[0] = rank
-	i := 0
 	n := len(heap)
-	for {
+	for i := 0; ; {
 		l := i*2 + 1
 		if l >= n {
 			break

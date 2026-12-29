@@ -146,7 +146,7 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 	if hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD) {
 		refs := &sc.shapeVCCRefs[shape]
 		for ri, rank := range ranks {
-			val, ok := decodeMaskDirectHoleVCC1(*st, hole, rank, ords[ri], refs, &sc.valueBuf, sc.KeepRaw)
+			val, ok := decodeVCC1PointCell(*st, hole, rank, ords[ri], refs, &sc.valueBuf, sc.KeepRaw)
 			if !ok {
 				return false
 			}
@@ -435,74 +435,4 @@ func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte,
 	}
 	*valueBuf = out
 	return parseCompactPointScalar(out[start:], keepRaw)
-}
-
-func decodeMaskDirectHoleVCC1(
-	stream compactStreamView,
-	hole, rank, ord int,
-	vccRefs *[vccMaxRefHoles]compactStreamView,
-	valueBuf *[]byte,
-	keepRaw bool,
-) (CompactPointValue, bool) {
-	coord := stream.shapeCoordinate(rank, ord)
-	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole < hole && refHole < vccMaxRefHoles {
-			refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
-			if refVal, ok := vccRefs[refHole].vccIntAt(refCoord); ok {
-				if iv, _, ok := stream.decodeCrossDeltaAt(coord, refVal); ok {
-					return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-				}
-			}
-		}
-		return CompactPointValue{}, false
-	}
-	start := len(*valueBuf)
-	out, ok := appendMaskHoleVCC1(*valueBuf, stream, hole, rank, ord, vccRefs)
-	if !ok {
-		return CompactPointValue{}, false
-	}
-	*valueBuf = out
-	return parseCompactPointScalar(out[start:], keepRaw)
-}
-
-func appendMaskHoleVCC1(
-	dst []byte,
-	stream compactStreamView,
-	hole, rank, ord int,
-	vccRefs *[vccMaxRefHoles]compactStreamView,
-) ([]byte, bool) {
-	coord := stream.shapeCoordinate(rank, ord)
-	switch stream.kind {
-	case compactStreamCrossDelta:
-		if len(stream.data) < vccCrossDeltaHdrBytes {
-			return dst, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole >= hole || refHole >= vccMaxRefHoles {
-			return dst, false
-		}
-		refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
-		refVal, ok := vccRefs[refHole].vccIntAt(refCoord)
-		if !ok {
-			return dst, false
-		}
-		return stream.appendCrossDeltaAt(dst, coord, refVal)
-	case compactStreamCrossFD:
-		if len(stream.data) < vccCrossFDHdrBytes {
-			return dst, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole >= hole || refHole >= vccMaxRefHoles {
-			return dst, false
-		}
-		refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
-		refID, ok := vccRefs[refHole].vccDictIDAt(refCoord)
-		if !ok {
-			return dst, false
-		}
-		return stream.appendCrossFDAt(dst, coord, refID)
-	default:
-		return stream.appendValue(dst, coord)
-	}
 }

@@ -230,9 +230,7 @@ func OpenTabletAnchorMap(src []byte) (TabletAnchorMapView, error) {
 	if layout.trailerAt+TabletAnchorMapTrailerSize != len(src) {
 		return TabletAnchorMapView{}, tabletAnchorMapCorrupt("section geometry")
 	}
-	checksum := binary.LittleEndian.Uint32(src[layout.trailerAt:])
-	if binary.LittleEndian.Uint32(src[layout.trailerAt+4:]) != ^checksum ||
-		PageChecksum(src[:layout.trailerAt]) != checksum {
+	if !segmentedTabletRouterChecksumOK(src, layout.trailerAt) {
 		return TabletAnchorMapView{}, tabletAnchorMapCorrupt("checksum")
 	}
 	view := TabletAnchorMapView{
@@ -492,10 +490,7 @@ func tabletAnchorMapWriteHeader(
 }
 
 func tabletAnchorMapSeal(image []byte) {
-	trailer := len(image) - TabletAnchorMapTrailerSize
-	checksum := PageChecksum(image[:trailer])
-	binary.LittleEndian.PutUint32(image[trailer:trailer+4], checksum)
-	binary.LittleEndian.PutUint32(image[trailer+4:], ^checksum)
+	segmentedTabletRouterSeal(image, len(image)-TabletAnchorMapTrailerSize)
 }
 
 func tabletAnchorMapMeasure(
@@ -705,35 +700,7 @@ func (v TabletAnchorMapView) compareStrippedFence(
 	rank int, target []byte,
 ) int {
 	_, prefix, suffix := v.fenceParts(rank)
-	at := 0
-	if len(prefix) > 0 {
-		limit := min(len(prefix), len(target))
-		if limit > 0 {
-			if prefix[0] != target[0] {
-				if prefix[0] < target[0] {
-					return -1
-				}
-				return 1
-			}
-			if limit > 1 {
-				if c := bytes.Compare(prefix[1:limit], target[1:limit]); c != 0 {
-					return c
-				}
-			}
-			at = limit
-		}
-		if limit != len(prefix) {
-			return 1
-		}
-	}
-	rem := target[at:]
-	if len(suffix) > 0 && len(rem) > 0 && suffix[0] != rem[0] {
-		if suffix[0] < rem[0] {
-			return -1
-		}
-		return 1
-	}
-	return bytes.Compare(suffix, rem)
+	return segmentedTabletRouterCompareFenceSuffixKey(prefix, suffix, target)
 }
 
 func (v TabletAnchorMapView) fenceParts(

@@ -125,9 +125,7 @@ func (c *Table) primaryTailBatchCandidate(
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
 		!indexed && c.options.OpaqueValues || c.overlay() == nil ||
 		c.overlay().hasPending() && (!indexed || !c.absorbOverlayOnCOW || c.overlay().bucketCount.Load() != 1) ||
-		len(c.primaryPendingOverflowRetire) != 0 ||
-		len(c.primaryMutationAdmitted) != 0 ||
-		len(c.batchPrimaryAdmitted) != 0 ||
+		!c.batchAdmissionSlicesClean() ||
 		len(c.batchPrimaryLeaves) != 1 ||
 		len(c.batchPrimaryMutations) == 0 {
 		return false

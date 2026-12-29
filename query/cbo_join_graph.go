@@ -55,123 +55,29 @@ func (s *Statement) OptimizeJoinsFromVCS1(
 // JoinGraphSOTAInfo summarizes S1 join-graph structural properties used to
 // gate PredicateTransfer semi-join filtering and cyclic FreeJoin WCOJ plans.
 // Strictly pointer-free and stack-allocatable.
-type JoinGraphSOTAInfo struct {
-	RelationCount        uint8
-	EdgeCount            uint8
-	EquiEdgeCount        uint8
-	DistinctVarClasses   uint8
-	ConnectedComponents  uint8
-	IsConnected          bool
-	HasCycle             bool
-	UsePredicateTransfer bool
-	UseFreeJoinWCOJ      bool
-}
+type JoinGraphSOTAInfo = planner.JoinGraphSOTAInfo
 
 // AnalyzeJoinGraphSOTA inspects an equijoin graph with zero heap allocations
 // using fixed stack union-find arrays, detecting cycles, variable equivalence
 // classes, PredicateTransfer eligibility, and cyclic FreeJoin WCOJ eligibility.
 func AnalyzeJoinGraphSOTA(edges []CBOJoinEdge, relCount int) JoinGraphSOTAInfo {
-	var info JoinGraphSOTAInfo
-	if relCount <= 0 || relCount > 32 {
-		return info
+	var descBuf [32]planner.JoinGraphEdgeDesc
+	var desc []planner.JoinGraphEdgeDesc
+	if len(edges) <= len(descBuf) {
+		desc = descBuf[:len(edges)]
+	} else {
+		desc = make([]planner.JoinGraphEdgeDesc, len(edges))
 	}
-	info.RelationCount = uint8(relCount)
-
-	var parent [32]uint8
-	for i := range relCount {
-		parent[i] = uint8(i)
-	}
-	find := func(x uint8) uint8 {
-		for parent[x] != x {
-			parent[x] = parent[parent[x]]
-			x = parent[x]
-		}
-		return x
-	}
-
-	const maxVarNodes = 64
-	var (
-		varRel    [maxVarNodes]uint8
-		varCol    [maxVarNodes]uint32
-		varParent [maxVarNodes]uint8
-		varLen    int
-		varOver   bool
-	)
-	findVar := func(x uint8) uint8 {
-		for varParent[x] != x {
-			varParent[x] = varParent[varParent[x]]
-			x = varParent[x]
-		}
-		return x
-	}
-	internVar := func(rel uint8, col uint32) (uint8, bool) {
-		for i := range varLen {
-			if varRel[i] == rel && varCol[i] == col {
-				return uint8(i), true
-			}
-		}
-		if varLen >= maxVarNodes {
-			varOver = true
-			return 0, false
-		}
-		idx := uint8(varLen)
-		varRel[varLen] = rel
-		varCol[varLen] = col
-		varParent[varLen] = idx
-		varLen++
-		return idx, true
-	}
-
-	components := relCount
-	for _, e := range edges {
-		if int(e.Left) >= relCount || int(e.Right) >= relCount || e.Left == e.Right {
-			continue
-		}
-		if info.EdgeCount < 255 {
-			info.EdgeCount++
-		}
-		ra, rb := find(e.Left), find(e.Right)
-		if ra == rb {
-			if e.EquiJoin {
-				info.HasCycle = true
-			}
-		} else {
-			parent[rb] = ra
-			components--
-		}
-		if e.EquiJoin {
-			if info.EquiEdgeCount < 255 {
-				info.EquiEdgeCount++
-			}
-			la, okL := internVar(e.Left, e.LeftColID)
-			rbv, okR := internVar(e.Right, e.RightColID)
-			if okL && okR {
-				va, vb := findVar(la), findVar(rbv)
-				if va != vb {
-					varParent[vb] = va
-				}
-			}
+	for i, e := range edges {
+		desc[i] = planner.JoinGraphEdgeDesc{
+			Left:       e.Left,
+			Right:      e.Right,
+			LeftColID:  e.LeftColID,
+			RightColID: e.RightColID,
+			EquiJoin:   e.EquiJoin,
 		}
 	}
-
-	info.ConnectedComponents = uint8(components)
-	info.IsConnected = components == 1
-	if !varOver {
-		classes := 0
-		for i := range varLen {
-			if varParent[i] == uint8(i) {
-				classes++
-			}
-		}
-		info.DistinctVarClasses = uint8(classes)
-	}
-	if info.IsConnected && relCount >= 3 && info.EquiEdgeCount >= 2 {
-		info.UsePredicateTransfer = true
-		if info.HasCycle && relCount <= freeJoinMaxRels && !varOver && int(info.DistinctVarClasses) <= freeJoinMaxVars {
-			info.UseFreeJoinWCOJ = true
-		}
-	}
-	return info
+	return planner.AnalyzeJoinGraphSOTA(desc, relCount)
 }
 
 // SOTAJoinTableInput supplies S2 statistics, optional BSI1/Roaring bitmaps,

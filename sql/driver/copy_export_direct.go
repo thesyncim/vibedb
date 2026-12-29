@@ -76,7 +76,6 @@ type copyExportCol struct {
 type copyExportPreDict struct {
 	data    []byte
 	offsets []uint32
-	isNull  []bool
 }
 
 func (p *copyExportPreDict) reset() {
@@ -87,7 +86,16 @@ func (p *copyExportPreDict) reset() {
 		p.offsets = p.offsets[:1]
 	}
 	p.offsets[0] = 0
-	p.isNull = p.isNull[:0]
+}
+
+func (p *copyExportPreDict) appendEntry(sc *copyExportScratch, raw []byte, kind copyExportColKind, opts CopyExportOptions, isLast bool, sep byte) error {
+	var err error
+	p.data, sc.tmp, sc.unescape, err = appendFormattedJSONField(p.data, sc.tmp, sc.unescape, raw, kind, opts, isLast, sep)
+	if err != nil {
+		return err
+	}
+	p.offsets = append(p.offsets, uint32(len(p.data)))
+	return nil
 }
 
 type copyExportScratch struct {
@@ -138,7 +146,7 @@ func (sc *copyExportScratch) resetForPool() bool {
 	budget := 4 << 20
 	for i := range sc.preDict[:cap(sc.preDict)] {
 		d := &sc.preDict[:cap(sc.preDict)][i]
-		budget -= cap(d.data) + 4*cap(d.offsets) + cap(d.isNull)
+		budget -= cap(d.data) + 4*cap(d.offsets)
 		if budget < 0 {
 			return false
 		}
@@ -384,13 +392,7 @@ func (s *Session) ExportCopyDirect(
 	sc.ensureCols(len(cols))
 	defer copyExportScratchPool.Put(sc)
 
-	exp := copyDirectEmitter{
-		cols:       cols,
-		opts:       opts,
-		sc:         sc,
-		flushFrame: flushFrame,
-		frame:      sc.frame[:CopyExportFrameHeader],
-	}
+	exp := newCopyDirectEmitter(cols, opts, sc, flushFrame)
 	if err := begin(len(cols), opts.Format == CopyExportBinary); err != nil {
 		return 0, true, err
 	}
@@ -456,13 +458,7 @@ func exportMemoryCopyDirect(
 	sc.ensureCols(len(cols))
 	defer copyExportScratchPool.Put(sc)
 
-	exp := copyDirectEmitter{
-		cols:       cols,
-		opts:       opts,
-		sc:         sc,
-		flushFrame: flushFrame,
-		frame:      sc.frame[:CopyExportFrameHeader],
-	}
+	exp := newCopyDirectEmitter(cols, opts, sc, flushFrame)
 	if err := begin(len(cols), opts.Format == CopyExportBinary); err != nil {
 		return 0, true, err
 	}
@@ -479,10 +475,7 @@ func exportMemoryCopyDirect(
 		}
 		pd := &sc.preDict[ci]
 		pd.reset()
-		sep := opts.Delim
-		if ci == numCols-1 {
-			sep = '\n'
-		}
+		isLast, sep := copyExportColSep(ci, numCols, opts.Delim)
 		for di := range f.text.values {
 			cell := f.text.values[di]
 			var raw []byte
@@ -493,13 +486,10 @@ func exportMemoryCopyDirect(
 					raw = sc.tmp
 				}
 			}
-			var err error
-			pd.data, sc.tmp, sc.unescape, err = appendFormattedJSONField(pd.data, sc.tmp, sc.unescape, raw, cols[ci].kind, opts, ci == numCols-1, sep)
-			if err != nil {
+			if err := pd.appendEntry(sc, raw, cols[ci].kind, opts, isLast, sep); err != nil {
 				sc.frame = exp.frame
 				return exp.rows, true, err
 			}
-			pd.offsets = append(pd.offsets, uint32(len(pd.data)))
 		}
 	}
 
@@ -530,19 +520,14 @@ func exportMemoryCopyDirect(
 				exp.frame = appendBinaryInt(exp.frame, v, cols[ci].kind)
 			} else {
 				exp.frame = appendInt64Fast(exp.frame, v)
-				if ci == numCols-1 {
-					exp.frame = append(exp.frame, '\n')
-				} else {
-					exp.frame = append(exp.frame, opts.Delim)
-				}
+				_, sep := copyExportColSep(ci, numCols, opts.Delim)
+				exp.frame = append(exp.frame, sep)
 			}
 		}
 		exp.rows++
-		if len(exp.frame) >= CopyExportFrameTarget+CopyExportFrameHeader {
-			if err := exp.flush(); err != nil {
-				sc.frame = exp.frame
-				return exp.rows, true, err
-			}
+		if err := exp.flushIfFull(); err != nil {
+			sc.frame = exp.frame
+			return exp.rows, true, err
 		}
 	}
 	sc.frame = exp.frame

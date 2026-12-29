@@ -379,7 +379,14 @@ func (p *printer) tableRef(ref *TableRef, index int) {
 		p.word("unnest(")
 		inner := p.scope
 		p.scope = inner.before(index)
-		p.list(len(fn.Args), func(i int) { p.scalar(fn.Args[i], 1) })
+		wrapFirst := len(fn.Args) > 0 && allUnnestArgsLiteralArrays(fn.Args)
+		p.list(len(fn.Args), func(i int) {
+			if i == 0 && wrapFirst {
+				p.group(fn.Args[i])
+			} else {
+				p.scalar(fn.Args[i], 1)
+			}
+		})
 		p.scope = inner
 		p.raw(")")
 		if fn.Ordinality {
@@ -519,8 +526,83 @@ func (p *printer) groupBy(s *SelectStmt, scalars []*ScalarExpr) {
 			p.wordInt(int64(column))
 			return
 		}
-		p.key(path, scalar)
+		p.groupKey(path, scalar)
 	})
+}
+
+func allUnnestArgsLiteralArrays(args []*ScalarExpr) bool {
+	for _, arg := range args {
+		if arg == nil || arg.Kind != ScalarFunc || arg.Value.Text != "jsonb_build_array" || arg.Value.Type != SQLTypeArray {
+			return false
+		}
+		for i := range arg.Whens {
+			el := arg.Whens[i].Result
+			if el == nil {
+				return false
+			}
+			switch el.Kind {
+			case ScalarNull:
+			case ScalarLiteral:
+				switch el.Value.Kind {
+				case OperandString, OperandNumber, OperandParam, OperandBool:
+				default:
+					return false
+				}
+			case ScalarUnary:
+				if el.Op != ScalarNegative || el.Left == nil || el.Left.Kind != ScalarLiteral ||
+					(el.Left.Value.Kind != OperandNumber && el.Left.Value.Kind != OperandParam) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func scalarStartsWithNumber(e *ScalarExpr) bool {
+	for e != nil {
+		switch e.Kind {
+		case ScalarLiteral:
+			return e.Value.Kind == OperandNumber
+		case ScalarBinary:
+			if e.Op.Conditional() {
+				return false
+			}
+			e = e.Left
+		case ScalarCast:
+			if e.TypedConstant || (e.Left != nil && e.Left.Kind == ScalarLiteral && e.Left.Value.Kind == OperandBool) {
+				return false
+			}
+			e = e.Left
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// groupKey prints a plain GROUP BY key. Unlike ORDER BY / PARTITION BY,
+// wrapping a non-numeric-leading expression in parentheses would be parsed as
+// a GROUPING SETS element.
+func (p *printer) groupKey(path *PathExpr, scalar *ScalarExpr) {
+	if scalar == nil || scalar.Kind == ScalarPath {
+		if scalar != nil {
+			path = scalar.Path
+		}
+		p.path(path)
+		return
+	}
+	if !scalarStartsWithNumber(scalar) && scalar.Kind != ScalarFunc {
+		p.scalar(scalar, 1)
+		return
+	}
+	if scalar.Kind == ScalarFunc && !(scalar.Value.Text == "jsonb_build_array" && scalar.Value.Type == SQLTypeArray) {
+		p.scalar(scalar, 1)
+		return
+	}
+	p.group(scalar)
 }
 
 func (p *printer) orderBy(s *SelectStmt, distinctOn []*ScalarExpr) {

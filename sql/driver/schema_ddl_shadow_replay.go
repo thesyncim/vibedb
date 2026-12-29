@@ -129,70 +129,8 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	}
 	var rowTransform schemaDDLTransform
 	defer rowTransform.close()
-	if parsed, pErr := sqlast.ParseStatement(record.SQL); pErr == nil &&
-		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil {
-		alt := parsed.AlterTable
-		switch alt.Action {
-		case sqlast.AlterAddColumn:
-			if alt.Column.Path != nil && alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
-				addCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
-				if !strings.Contains(addCol, "/") {
-					defaultVal, evalErr := evalClusterAddedColumnDefault(&alt.Column, catalog.ReplicatedShardStore.UserLimits.MaxDocumentBytes)
-					if evalErr != nil {
-						return result, evalErr
-					}
-					rowTransform.addDefaultKey = addCol
-					rowTransform.addDefaultVal = defaultVal
-				}
-			}
-		case sqlast.AlterRenameColumn:
-			if alt.Column.Path != nil {
-				rowTransform.renameOldKey = strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
-				rowTransform.renameNewKey = alt.NewName
-			}
-		case sqlast.AlterDropColumn:
-			if alt.Column.Path != nil {
-				dropCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
-				if !strings.Contains(dropCol, "/") {
-					rowTransform.dropKey = dropCol
-				}
-			}
-		case sqlast.AlterSetType:
-			if alt.Column.Path != nil {
-				colPtr := string(alt.Column.Path.AppendPointer(nil))
-				colName := strings.TrimPrefix(colPtr, "/")
-				srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
-				dstMeta := catalog.Tables.get(catalog.ReplicatedShardStore.UserTable)
-				if srcMeta != nil && srcMeta.Schema != nil && dstMeta != nil && dstMeta.Schema != nil {
-					var oldSQLType sqlast.JSONType
-					var required bool
-					foundOld := false
-					for _, f := range srcMeta.Schema.Fields {
-						if f.Path == colPtr {
-							oldSQLType = jsonTypeFromStore(store.SchemaType(f.Types))
-							required = f.Required
-							foundOld = true
-							break
-						}
-					}
-					if foundOld && AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
-						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL, srcMeta)
-						if convErr != nil {
-							return result, convErr
-						}
-						rowTransform.typeConv = conv
-					}
-				}
-			}
-		case sqlast.AlterExpirePartitions:
-			srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
-			if srcMeta == nil || srcMeta.Partitioning == nil || !srcMeta.Partitioning.isParent() {
-				return result, ErrReplicatedSchemaDDLConflict
-			}
-			if expErr := rowTransform.prepareExpireTransform(srcMeta.Partitioning, alt.ExpireBefore); expErr != nil {
-				return result, expErr
-			}
-		}
+	if err := prepareShadowReplayTransform(record.SQL, sourceCatalog, catalog, &rowTransform); err != nil {
+		return result, err
 	}
 	var workspace schemachange.CaptureWorkspace
 	for n := 0; n < maxEntries && record.Shadow.Cursor.Publication.Applied < min(through, d.Head.Publication.Applied); n++ {
@@ -248,6 +186,68 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		}
 	}
 	return record.Shadow, nil
+}
+
+func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalogFile, rowTransform *schemaDDLTransform) error {
+	parsed, pErr := sqlast.ParseStatement(sqlText)
+	if pErr != nil || parsed.Kind != sqlast.KindAlterTable || parsed.AlterTable == nil {
+		return nil
+	}
+	alt := parsed.AlterTable
+	switch alt.Action {
+	case sqlast.AlterAddColumn:
+		if alt.Column.Path != nil && alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
+			addCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
+			if !strings.Contains(addCol, "/") {
+				defaultVal, evalErr := evalClusterAddedColumnDefault(&alt.Column, catalog.ReplicatedShardStore.UserLimits.MaxDocumentBytes)
+				if evalErr != nil {
+					return evalErr
+				}
+				rowTransform.addDefaultKey = addCol
+				rowTransform.addDefaultVal = defaultVal
+			}
+		}
+	case sqlast.AlterRenameColumn:
+		if alt.Column.Path != nil {
+			rowTransform.renameOldKey = strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
+			rowTransform.renameNewKey = alt.NewName
+		}
+	case sqlast.AlterDropColumn:
+		if alt.Column.Path != nil {
+			dropCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
+			if !strings.Contains(dropCol, "/") {
+				rowTransform.dropKey = dropCol
+			}
+		}
+	case sqlast.AlterSetType:
+		if alt.Column.Path != nil {
+			colPtr := string(alt.Column.Path.AppendPointer(nil))
+			colName := strings.TrimPrefix(colPtr, "/")
+			srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
+			dstMeta := catalog.Tables.get(catalog.ReplicatedShardStore.UserTable)
+			if srcMeta != nil && dstMeta != nil && dstMeta.Schema != nil {
+				if f, foundOld := srcMeta.Schema.findField(colPtr); foundOld {
+					oldSQLType := jsonTypeFromStore(store.SchemaType(f.Types))
+					if AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
+						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, f.Required, alt.UsingSQL, srcMeta)
+						if convErr != nil {
+							return convErr
+						}
+						rowTransform.typeConv = conv
+					}
+				}
+			}
+		}
+	case sqlast.AlterExpirePartitions:
+		srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
+		if srcMeta == nil || srcMeta.Partitioning == nil || !srcMeta.Partitioning.isParent() {
+			return ErrReplicatedSchemaDDLConflict
+		}
+		if expErr := rowTransform.prepareExpireTransform(srcMeta.Partitioning, alt.ExpireBefore); expErr != nil {
+			return expErr
+		}
+	}
+	return nil
 }
 
 // FinalizeReplicatedSchemaDDLShadow catches an online target up to the exact

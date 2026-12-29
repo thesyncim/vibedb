@@ -450,13 +450,13 @@ func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 // OLAPRunner holds reusable VecVM, TieredExprExecutor JIT, L1-WCB SWAR radix,
 // and HyperExec arenas for zero-alloc warm execution.
 type OLAPRunner struct {
-	VM        *query.VecVM
-	JIT       *query.OLAPJITEngine
+	VM        *VecVM
+	JIT       *OLAPJITEngine
 	Radix     pipe.FastRadixScratch
 	JoinArena query.HyperJoinArena
 	AggArena  query.HyperAggArena
 	HyperCfg  query.HyperConfig
-	TopKOut   []query.VecTopKEntry
+	TopKOut   []VecTopKEntry
 	SelKeys   []int64
 	SelVals   []int64
 	SelRowIDs []uint32
@@ -470,13 +470,13 @@ type OLAPRunner struct {
 
 // NewOLAPRunner constructs a reusable OLAPRunner configured for JIT + SWAR radix + HyperExec + VecVM.
 func NewOLAPRunner(workers int) *OLAPRunner {
-	vm := query.NewVecVM()
+	vm := NewVecVM()
 	vm.ConfigureGroupDomain(256)
 	return &OLAPRunner{
 		VM:       vm,
-		JIT:      query.NewOLAPJITEngine(),
+		JIT:      NewOLAPJITEngine(),
 		HyperCfg: query.HyperConfig{Workers: workers},
-		TopKOut:  make([]query.VecTopKEntry, 0, 16),
+		TopKOut:  make([]VecTopKEntry, 0, 16),
 	}
 }
 
@@ -633,7 +633,7 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 		aggKeys[i] = ds.LineOrderKey[li]
 		aggVals[i] = ds.LineExtPriceCents[li] * (100 - ds.LineDiscPct[li])
 	}
-	groups := query.FastRadixGroupSum(&r.Radix, aggKeys, aggVals)
+	groups := FastRadixGroupSum(&r.Radix, aggKeys, aggVals)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -755,7 +755,7 @@ func (r *OLAPRunner) RunTPCHQ9(ds *TPCHDataSet) (QueryResult, error) {
 
 // RunTPCHQ18: Large Volume Customer using L1-WCB SWAR radix agg + HAVING + Top-10 heap.
 func (r *OLAPRunner) RunTPCHQ18(ds *TPCHDataSet) (QueryResult, error) {
-	groups := query.FastRadixGroupSum(&r.Radix, ds.LineOrderKey, ds.LineQty)
+	groups := FastRadixGroupSum(&r.Radix, ds.LineOrderKey, ds.LineQty)
 	thresh := ds.Cfg.Q18Threshold
 	type q18Row struct {
 		okey  int64
@@ -848,7 +848,7 @@ func (r *OLAPRunner) RunHitsQ3(ds *HitsDataSet) QueryResult {
 // RunHitsQ4: SELECT COUNT(DISTINCT UserID) FROM hits (L1-WCB 256-way SWAR radix).
 func (r *OLAPRunner) RunHitsQ4(ds *HitsDataSet) (QueryResult, error) {
 	ones := ensureOnes(r, len(ds.UserID))
-	cnt := uint64(query.FastRadixCountDistinct(&r.Radix, ds.UserID, ones))
+	cnt := uint64(FastRadixCountDistinct(&r.Radix, ds.UserID, ones))
 	return QueryResult{Name: "CB-Q4", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt)}, nil
 }
 
@@ -915,7 +915,7 @@ func (r *OLAPRunner) RunHitsQ8(ds *HitsDataSet) (QueryResult, error) {
 		composite[i] = (ds.RegionID[i] << 48) ^ (ds.UserID[i] & ((1 << 48) - 1))
 	}
 	ones := ensureOnes(r, n)
-	groups := query.FastRadixGroupSum(&r.Radix, composite, ones)
+	groups := FastRadixGroupSum(&r.Radix, composite, ones)
 	var regCnt [256]uint64
 	for _, g := range groups {
 		reg := uint64(g.Key) >> 48
@@ -967,7 +967,7 @@ func (r *OLAPRunner) RunHitsQ18(ds *HitsDataSet) (QueryResult, error) {
 		composite[i] = (int64(ds.PhraseCode[i]) << 48) ^ (ds.UserID[i] & ((1 << 48) - 1))
 	}
 	ones := ensureOnes(r, n)
-	groups := query.FastRadixGroupSum(&r.Radix, composite, ones)
+	groups := FastRadixGroupSum(&r.Radix, composite, ones)
 	// Bounded Top-10 min-heap replaces full O(G log G) sort over 100k+ groups.
 	var topBuf [10]pipe.GroupAgg
 	top := topBuf[:0]
@@ -993,11 +993,11 @@ func (r *OLAPRunner) RunHitsQ18(ds *HitsDataSet) (QueryResult, error) {
 
 // RunHitsQ23: Top-10 EventTime WHERE SearchPhrase <> ” AND Title LIKE '%google%' (FusedVecVM FilterAndTopKI64).
 func (r *OLAPRunner) RunHitsQ23(ds *HitsDataSet) (QueryResult, error) {
-	in := query.VecVMInput{
+	in := VecVMInput{
 		I64: [][]int64{ds.GoogleFilterVals, ds.EventTime},
 	}
-	prog := []query.VecInstr{
-		{Op: query.VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: query.VecCmpEQ, Flags: query.VecFlagDirectCol | query.VecFlagTopKMin, Aux: 10, Imm: 1},
+	prog := []VecInstr{
+		{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: query.VecCmpEQ, Flags: VecFlagDirectCol | VecFlagTopKMin, Aux: 10, Imm: 1},
 	}
 	r.VM.Reset()
 	if err := r.VM.Run(prog, &in, len(ds.PK)); err != nil {

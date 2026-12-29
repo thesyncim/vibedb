@@ -46,20 +46,10 @@ func stagePrimaryExactCatalog(
 	budget := int(maxPageSize) - storeio.PageHeaderSize - storeio.PageTrailerSize
 	entryBytes := 0
 	for i := range staged {
-		prefix := staged[i].firstKey
-		if len(prefix) > storeio.PrimaryExactCatalogPrefixBytes {
-			prefix = prefix[:storeio.PrimaryExactCatalogPrefixBytes]
-		}
-		flags := uint8(0)
-		if staged[i].piece {
-			flags |= storeio.PrimaryExactCatalogPiece
-		}
-		if staged[i].runCut {
-			flags |= storeio.PrimaryExactCatalogRunCut
-		}
+		prefix := primaryExactCatalogPrefix(staged[i].firstKey)
 		entries[i] = storeio.PrimaryExactCatalogEntry{
 			Leaf: staged[i].ref, Member: staged[i].member, FirstTile: staged[i].firstTile,
-			Flags: flags, Prefix: prefix,
+			Flags: primaryExactCatalogFlags(staged[i].piece, staged[i].runCut), Prefix: prefix,
 		}
 		entryBytes += storeio.PrimaryExactCatalogEntryBytes(len(prefix))
 		if i > 0 && entries[i].Leaf.Kind == storeio.PagePrimaryExactPack && entries[i].Leaf == entries[i-1].Leaf {
@@ -70,14 +60,7 @@ func stagePrimaryExactCatalog(
 		fill func(dst []byte, logicalID uint64) ([]byte, error),
 		payloadBytes int,
 	) (storeio.PageRef, error) {
-		extent, ok := primaryExactExtent(
-			payloadBytes+storeio.PageHeaderSize+storeio.PageTrailerSize,
-			pageSize, maxPageSize,
-		)
-		if !ok {
-			return storeio.PageRef{}, storeio.ErrPrimaryExactIndexCorrupt
-		}
-		return stageExactPage(sink, storeio.PagePrimaryExactCatalog, extent, fill)
+		return stagePrimaryExactCatalogPage(sink, pageSize, maxPageSize, payloadBytes, fill)
 	}
 	single := primaryExactCatalogHeaderReserve + entryBytes
 	if single+storeio.PageHeaderSize+storeio.PageTrailerSize <= int(maxPageSize) {
@@ -205,20 +188,26 @@ func primaryExactIndexPageBound(
 			termKeys = append(termKeys, stored)
 			return id
 		}
+		extractTerm := func(row int) (uint32, bool, error) {
+			key, present, termErr := appendPrimaryExactDocumentTerm(
+				canonical[:0], components[:], exact,
+				byteview.Bytes(records[row].Value),
+			)
+			if termErr != nil || !present {
+				return 0, false, termErr
+			}
+			return intern(key), true, nil
+		}
 		for _, span := range spans {
 			if span.Ordinal {
 				for row := span.First; row < span.Last; row++ {
-					key, present, termErr := appendPrimaryExactDocumentTerm(
-						canonical[:0], components[:], exact,
-						byteview.Bytes(records[row].Value),
-					)
+					termID, present, termErr := extractTerm(row)
 					if termErr != nil {
 						return 0, termErr
 					}
 					if !present {
 						continue
 					}
-					termID := intern(key)
 					tileID := uint32(span.Bucket)<<2 |
 						uint32(row-span.First)>>6
 					pairs = append(pairs, uint64(termID)<<32|uint64(tileID))
@@ -227,17 +216,14 @@ func primaryExactIndexPageBound(
 			}
 			clear(bucketRows)
 			for row := span.First; row < span.Last; row++ {
-				key, present, termErr := appendPrimaryExactDocumentTerm(
-					canonical[:0], components[:], exact,
-					byteview.Bytes(records[row].Value),
-				)
+				termID, present, termErr := extractTerm(row)
 				if termErr != nil {
 					return 0, termErr
 				}
 				if !present {
 					continue
 				}
-				bucketRows[intern(key)]++
+				bucketRows[termID]++
 			}
 			for termID, rows := range bucketRows {
 				for q := uint32(0); q < uint32(min(rows, 4)); q++ {
@@ -438,22 +424,15 @@ func buildPrimaryExactIndexes(
 		}
 		byIndex[indexID] = exactBulkTermCollector{}
 	}
-	rootPage, err := sink.AllocatePage(storeio.PagePrimaryExactRoot, pageSize, 0)
+	ref, err := stagePrimaryExactRootPage(
+		sink, sink.StoreIdentity(), sink.BuildGeneration(), pageSize, rootEntries,
+	)
 	if err != nil {
 		return storeio.PageRef{}, fmt.Errorf(
 			"vibedb: allocate ordered-primary exact root: %w", err,
 		)
 	}
-	if _, err := storeio.EncodePrimaryExactRootPage(
-		rootPage.Bytes(), sink.StoreIdentity(), sink.BuildGeneration(),
-		rootPage.Ref().LogicalID, rootEntries,
-	); err != nil {
-		return storeio.PageRef{}, err
-	}
-	if err := rootPage.Stage(); err != nil {
-		return storeio.PageRef{}, err
-	}
-	return rootPage.Ref(), nil
+	return ref, nil
 }
 
 // stagePrimaryExactLeafPage wraps one cutter-emitted canonical leaf in a

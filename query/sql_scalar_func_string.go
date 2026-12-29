@@ -142,6 +142,10 @@ func (r *statementScalar) resolveRegex(node *statementScalarNode, name string, a
 	return cr, flags, nil
 }
 
+func scalarStrVal(s string) statementScalarValue {
+	return statementScalarValue{value: scalar{kind: kindString, sval: s}}
+}
+
 func (r *statementScalar) evalStringFunc(
 	node *statementScalarNode,
 	name string,
@@ -152,40 +156,9 @@ func (r *statementScalar) evalStringFunc(
 	intermediateCharge *int64,
 	cancel *CancelFlag,
 ) (statementScalarValue, error) {
-	strVal := func(s string) statementScalarValue {
-		return statementScalarValue{value: scalar{kind: kindString, sval: s}}
-	}
 	switch name {
 	case "trim", "btrim", "ltrim", "rtrim":
-		if argc < 1 || argc > 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: %s takes 1 or 2 arguments", ErrScalarType, name)
-		}
-		s, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if argc == 1 {
-			switch name {
-			case "ltrim":
-				return strVal(trimLeftSpaceFast(s)), nil
-			case "rtrim":
-				return strVal(trimRightSpaceFast(s)), nil
-			default:
-				return strVal(trimRightSpaceFast(trimLeftSpaceFast(s))), nil
-			}
-		}
-		cut, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		switch name {
-		case "ltrim":
-			return strVal(strings.TrimLeft(s, cut)), nil
-		case "rtrim":
-			return strVal(strings.TrimRight(s, cut)), nil
-		default:
-			return strVal(strings.Trim(s, cut)), nil
-		}
+		return r.evalTrimStringFunc(name, argIdx, argc)
 	case "replace":
 		s, oldS, newS, err := r.requireStringTriple(name, argIdx)
 		if err != nil {
@@ -195,7 +168,7 @@ func (r *statementScalar) evalStringFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return strVal(out), nil
+		return scalarStrVal(out), nil
 	case "substring", "substr":
 		if argc < 2 || argc > 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes 2 or 3 arguments", ErrScalarType, name)
@@ -218,16 +191,16 @@ func (r *statementScalar) evalStringFunc(
 				return statementScalarValue{}, fmt.Errorf("%w: negative substring length", ErrScalarNumericRange)
 			}
 		}
-		return strVal(substrSlice(s, startF, hasLen, nF)), nil
+		return scalarStrVal(substrSlice(s, startF, hasLen, nF)), nil
 	case "left", "right":
 		s, nF, err := r.requireStringNum(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
 		if name == "left" {
-			return strVal(leftSlice(s, nF)), nil
+			return scalarStrVal(leftSlice(s, nF)), nil
 		}
-		return strVal(rightSlice(s, nF)), nil
+		return scalarStrVal(rightSlice(s, nF)), nil
 	case "split_part":
 		if argc != 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: split_part requires 3 arguments", ErrScalarType)
@@ -244,7 +217,7 @@ func (r *statementScalar) evalStringFunc(
 		if field == 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: field position must not be zero", ErrScalarNumericRange)
 		}
-		return strVal(splitPartSlice(s, delim, field)), nil
+		return scalarStrVal(splitPartSlice(s, delim, field)), nil
 	case "strpos":
 		s, sub, err := r.requireStringPair(name, argIdx)
 		if err != nil {
@@ -264,65 +237,11 @@ func (r *statementScalar) evalStringFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return strVal(out), nil
+		return scalarStrVal(out), nil
 	case "repeat":
-		s, nF, err := r.requireStringNum(name, argIdx)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if nF <= 0 || len(s) == 0 {
-			return strVal(""), nil
-		}
-		if nF > float64((1<<20)/len(s)) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		n := int(nF)
-		if n <= 0 {
-			return strVal(""), nil
-		}
-		total := saturatedProduct(int64(n), int64(len(s)))
-		if err := intermediate.reserveScalarArena(intermediateCharge, arena, total, "scalar repeat workspace"); err != nil {
-			return statementScalarValue{}, err
-		}
-		need := int(total)
-		growScalarArena(arena, need)
-		start := len(*arena)
-		*arena = (*arena)[:start+need]
-		dst := (*arena)[start : start+need]
-		copied := copy(dst, s)
-		for copied < need {
-			copied += copy(dst[copied:], dst[:copied])
-		}
-		return arenaStringValue(arena, start), nil
+		return r.evalRepeatStringFunc(name, argIdx, arena, intermediate, intermediateCharge)
 	case "lpad", "rpad":
-		if argc < 2 || argc > 3 {
-			return statementScalarValue{}, fmt.Errorf("%w: %s takes 2 or 3 arguments", ErrScalarType, name)
-		}
-		s, nF, err := r.requireStringNum(name, argIdx[:2])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		fill := " "
-		if argc == 3 {
-			if fill, err = requireStringArg(name, r.values[argIdx[2]]); err != nil {
-				return statementScalarValue{}, err
-			}
-		}
-		if nF <= 0 {
-			return strVal(""), nil
-		}
-		if nF > float64(1<<20) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		n := int(nF)
-		if n <= 0 {
-			return strVal(""), nil
-		}
-		out, err := appendPad(arena, s, n, fill, name == "lpad", intermediate, intermediateCharge)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		return strVal(out), nil
+		return r.evalPadStringFunc(name, argIdx, argc, arena, intermediate, intermediateCharge)
 	case "initcap":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
@@ -332,7 +251,7 @@ func (r *statementScalar) evalStringFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return strVal(out), nil
+		return scalarStrVal(out), nil
 	case "md5":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
@@ -381,7 +300,132 @@ func (r *statementScalar) evalStringFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return strVal(out), nil
+		return scalarStrVal(out), nil
+	case "regexp_like", "regexp_count", "regexp_substr", "regexp_replace", "similar_to_escape":
+		return r.evalRegexpOrSimilarStringFunc(node, name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
+	default:
+		return r.evalExtOrCustomFunc(name, argIdx, arena)
+	}
+}
+
+func (r *statementScalar) evalTrimStringFunc(name string, argIdx []int32, argc int) (statementScalarValue, error) {
+	if argc < 1 || argc > 2 {
+		return statementScalarValue{}, fmt.Errorf("%w: %s takes 1 or 2 arguments", ErrScalarType, name)
+	}
+	s, err := requireStringArg(name, r.values[argIdx[0]])
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	if argc == 1 {
+		switch name {
+		case "ltrim":
+			return scalarStrVal(trimLeftSpaceFast(s)), nil
+		case "rtrim":
+			return scalarStrVal(trimRightSpaceFast(s)), nil
+		default:
+			return scalarStrVal(trimRightSpaceFast(trimLeftSpaceFast(s))), nil
+		}
+	}
+	cut, err := requireStringArg(name, r.values[argIdx[1]])
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	switch name {
+	case "ltrim":
+		return scalarStrVal(strings.TrimLeft(s, cut)), nil
+	case "rtrim":
+		return scalarStrVal(strings.TrimRight(s, cut)), nil
+	default:
+		return scalarStrVal(strings.Trim(s, cut)), nil
+	}
+}
+
+func (r *statementScalar) evalRepeatStringFunc(
+	name string,
+	argIdx []int32,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	intermediateCharge *int64,
+) (statementScalarValue, error) {
+	s, nF, err := r.requireStringNum(name, argIdx)
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	if nF <= 0 || len(s) == 0 {
+		return scalarStrVal(""), nil
+	}
+	if nF > float64((1<<20)/len(s)) {
+		return statementScalarValue{}, ErrScalarNumericRange
+	}
+	n := int(nF)
+	if n <= 0 {
+		return scalarStrVal(""), nil
+	}
+	total := saturatedProduct(int64(n), int64(len(s)))
+	if err := intermediate.reserveScalarArena(intermediateCharge, arena, total, "scalar repeat workspace"); err != nil {
+		return statementScalarValue{}, err
+	}
+	need := int(total)
+	growScalarArena(arena, need)
+	start := len(*arena)
+	*arena = (*arena)[:start+need]
+	dst := (*arena)[start : start+need]
+	copied := copy(dst, s)
+	for copied < need {
+		copied += copy(dst[copied:], dst[:copied])
+	}
+	return arenaStringValue(arena, start), nil
+}
+
+func (r *statementScalar) evalPadStringFunc(
+	name string,
+	argIdx []int32,
+	argc int,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	intermediateCharge *int64,
+) (statementScalarValue, error) {
+	if argc < 2 || argc > 3 {
+		return statementScalarValue{}, fmt.Errorf("%w: %s takes 2 or 3 arguments", ErrScalarType, name)
+	}
+	s, nF, err := r.requireStringNum(name, argIdx[:2])
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	fill := " "
+	if argc == 3 {
+		if fill, err = requireStringArg(name, r.values[argIdx[2]]); err != nil {
+			return statementScalarValue{}, err
+		}
+	}
+	if nF <= 0 {
+		return scalarStrVal(""), nil
+	}
+	if nF > float64(1<<20) {
+		return statementScalarValue{}, ErrScalarNumericRange
+	}
+	n := int(nF)
+	if n <= 0 {
+		return scalarStrVal(""), nil
+	}
+	out, err := appendPad(arena, s, n, fill, name == "lpad", intermediate, intermediateCharge)
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	return scalarStrVal(out), nil
+}
+
+func (r *statementScalar) evalRegexpOrSimilarStringFunc(
+	node *statementScalarNode,
+	name string,
+	argIdx []int32,
+	argc int,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	intermediateCharge *int64,
+	cancel *CancelFlag,
+) (statementScalarValue, error) {
+	switch name {
 	case "regexp_like", "regexp_count", "regexp_substr":
 		if argc < 2 || argc > 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes 2 or 3 arguments", ErrScalarType, name)
@@ -413,9 +457,9 @@ func (r *statementScalar) evalStringFunc(
 				return nullScalarValue(), nil
 			}
 			if len(m) == 0 {
-				return strVal(""), nil
+				return scalarStrVal(""), nil
 			}
-			return strVal(byteview.String(m)), nil
+			return scalarStrVal(byteview.String(m)), nil
 		}
 	case "similar_to_escape":
 		// PostgreSQL's similar_to_escape(pattern [, escape]): strict, so a
@@ -445,7 +489,7 @@ func (r *statementScalar) evalStringFunc(
 		}
 		*arena = out
 		return arenaStringValue(arena, start), nil
-	case "regexp_replace":
+	default: // regexp_replace
 		if argc < 3 || argc > 4 {
 			return statementScalarValue{}, fmt.Errorf("%w: regexp_replace takes 3 or 4 arguments", ErrScalarType)
 		}
@@ -465,8 +509,6 @@ func (r *statementScalar) evalStringFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return strVal(out), nil
-	default:
-		return r.evalExtOrCustomFunc(name, argIdx, arena)
+		return scalarStrVal(out), nil
 	}
 }

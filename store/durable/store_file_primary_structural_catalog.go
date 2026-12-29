@@ -146,6 +146,90 @@ func (c *Table) stageNewPrimaryTablet(
 	return tabletPage.Ref(), bytes, nil
 }
 
+func (c *Table) stageCatalogNodeWithSplit(
+	tx *storeio.WriteTransaction,
+	node storeio.GlobalTabletCatalogNodeView,
+	leftLogicalID, leftNearOffset uint64,
+	generation uint64,
+	replaceID uint32,
+	replaceRef storeio.PageRef,
+	insertFloor []byte,
+	insertID uint32,
+	insertRef storeio.PageRef,
+	nextID uint32,
+	maxID uint32,
+	logicalIDFn func(uint32) (uint64, bool),
+) (leftRef storeio.PageRef, split *storeio.GlobalTabletCatalogNodeSplitResult, rightRef storeio.PageRef, err error) {
+	page, err := tx.AllocateNear(
+		storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogNodeBytes,
+		leftLogicalID, leftNearOffset,
+	)
+	if err != nil {
+		return storeio.PageRef{}, nil, storeio.PageRef{}, err
+	}
+	bounds := c.primaryMutationBounds(tx)
+	if insertFloor == nil {
+		if _, err = node.RewriteHandle(page.Bytes(), generation, bounds, replaceID, replaceRef); err != nil {
+			return storeio.PageRef{}, nil, storeio.PageRef{}, err
+		}
+		if err = page.Stage(); err != nil {
+			return storeio.PageRef{}, nil, storeio.PageRef{}, err
+		}
+		return page.Ref(), nil, storeio.PageRef{}, nil
+	}
+	if node.Count() >= storeio.GlobalTabletCatalogMinimumNodeFanout {
+		err = storeio.ErrGlobalTabletCatalogNoSpace
+	} else {
+		_, err = node.InsertChildReplacing(
+			page.Bytes(), generation, bounds,
+			insertFloor, insertID, insertRef,
+			[]storeio.GlobalTabletCatalogNodeHandleRewrite{{ID: replaceID, Ref: replaceRef}},
+		)
+	}
+	var rightPage storeio.TransactionPage
+	if errors.Is(err, storeio.ErrGlobalTabletCatalogNoSpace) {
+		if nextID >= maxID {
+			c.primaryMacroSplitRequired.Add(1)
+			return storeio.PageRef{}, nil, storeio.PageRef{}, errors.Join(ErrPrimaryMacroSplitRequired, err)
+		}
+		rightLogical, ok := logicalIDFn(nextID)
+		if !ok {
+			return storeio.PageRef{}, nil, storeio.PageRef{}, ErrPrimaryMacroSplitRequired
+		}
+		rightPage, err = tx.Allocate(
+			storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogNodeBytes, rightLogical,
+		)
+		if err != nil {
+			return storeio.PageRef{}, nil, storeio.PageRef{}, err
+		}
+		bounds := c.primaryMutationBounds(tx)
+		sp, splitErr := node.SplitInsertChildReplacing(
+			page.Bytes(), rightPage.Bytes(), generation, bounds,
+			insertFloor, insertID, insertRef,
+			[]storeio.GlobalTabletCatalogNodeHandleRewrite{{ID: replaceID, Ref: replaceRef}},
+			nextID,
+		)
+		if splitErr != nil {
+			return storeio.PageRef{}, nil, storeio.PageRef{}, splitErr
+		}
+		split = &sp
+		err = nil
+	}
+	if err != nil {
+		return storeio.PageRef{}, nil, storeio.PageRef{}, err
+	}
+	if err = page.Stage(); err != nil {
+		return storeio.PageRef{}, nil, storeio.PageRef{}, err
+	}
+	if split != nil {
+		if err = rightPage.Stage(); err != nil {
+			return storeio.PageRef{}, nil, storeio.PageRef{}, err
+		}
+		rightRef = rightPage.Ref()
+	}
+	return page.Ref(), split, rightRef, nil
+}
+
 func (c *Table) stagePrimaryStructuralCatalog(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
@@ -156,168 +240,48 @@ func (c *Table) stagePrimaryStructuralCatalog(
 	macroTabletRef storeio.PageRef,
 ) (primaryCatalogStructuralResult, error) {
 	var result primaryCatalogStructuralResult
-	catalogPage, err := tx.AllocateNear(
-		storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogNodeBytes,
-		path.catalogLease.Header().LogicalID, path.catalogRef.Offset,
+	var insertFloor []byte
+	var insertID uint32
+	if macro != nil {
+		insertFloor, insertID = macro.floor, macro.tabletID
+	}
+	catalogRef, catalogSplit, catalogRightRef, err := c.stageCatalogNodeWithSplit(
+		tx, path.catalog, path.catalogLease.Header().LogicalID, path.catalogRef.Offset,
+		generation, path.tabletRoute.ID, tabletRef, insertFloor, insertID, macroTabletRef,
+		c.primaryNextCatalogLeafID, storeio.GlobalTabletCatalogMaxLeafPages,
+		storeio.GlobalTabletCatalogCatalogLeafLogicalID,
 	)
 	if err != nil {
 		return result, err
 	}
-	bounds := c.primaryMutationBounds(tx)
-	var catalogSplit *storeio.GlobalTabletCatalogNodeSplitResult
-	var catalogRight storeio.TransactionPage
-	if macro == nil {
-		_, err = path.catalog.RewriteHandle(
-			catalogPage.Bytes(), generation, bounds,
-			path.tabletRoute.ID, tabletRef,
-		)
-	} else {
-		if path.catalog.Count() >= storeio.GlobalTabletCatalogMinimumNodeFanout {
-			err = storeio.ErrGlobalTabletCatalogNoSpace
-		} else {
-			_, err = path.catalog.InsertChildReplacing(
-				catalogPage.Bytes(), generation, bounds,
-				macro.floor, macro.tabletID, macroTabletRef,
-				[]storeio.GlobalTabletCatalogNodeHandleRewrite{{
-					ID: path.tabletRoute.ID, Ref: tabletRef,
-				}},
-			)
-		}
-		if errors.Is(err, storeio.ErrGlobalTabletCatalogNoSpace) {
-			if c.primaryNextCatalogLeafID >= storeio.GlobalTabletCatalogMaxLeafPages {
-				c.primaryMacroSplitRequired.Add(1)
-				return result, errors.Join(ErrPrimaryMacroSplitRequired, err)
-			}
-			rightLogical, ok := storeio.GlobalTabletCatalogCatalogLeafLogicalID(
-				c.primaryNextCatalogLeafID,
-			)
-			if !ok {
-				return result, ErrPrimaryMacroSplitRequired
-			}
-			catalogRight, err = tx.Allocate(
-				storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogNodeBytes,
-				rightLogical,
-			)
-			if err != nil {
-				return result, err
-			}
-			bounds = c.primaryMutationBounds(tx)
-			split, splitErr := path.catalog.SplitInsertChildReplacing(
-				catalogPage.Bytes(), catalogRight.Bytes(), generation, bounds,
-				macro.floor, macro.tabletID, macroTabletRef,
-				[]storeio.GlobalTabletCatalogNodeHandleRewrite{{
-					ID: path.tabletRoute.ID, Ref: tabletRef,
-				}},
-				c.primaryNextCatalogLeafID,
-			)
-			if splitErr != nil {
-				return result, splitErr
-			}
-			catalogSplit = &split
-			result.allocatedLeaves = 1
-			err = nil
-		}
-	}
-	if err != nil {
-		return result, err
-	}
-	if err := catalogPage.Stage(); err != nil {
-		return result, err
-	}
 	if catalogSplit != nil {
-		if err := catalogRight.Stage(); err != nil {
-			return result, err
-		}
+		result.allocatedLeaves = 1
 	}
 
-	childID := path.catalogRoute.ID
-	childRef := catalogPage.Ref()
+	childID, childRef := path.catalogRoute.ID, catalogRef
 	var parentFloor []byte
 	var parentID uint32
 	var parentRef storeio.PageRef
 	if catalogSplit != nil {
-		parentFloor = catalogSplit.PromotedFloor
-		parentID = c.primaryNextCatalogLeafID
-		parentRef = catalogRight.Ref()
+		parentFloor, parentID, parentRef = catalogSplit.PromotedFloor, c.primaryNextCatalogLeafID, catalogRightRef
 	}
 	if path.hasBranch {
-		branchPage, allocateErr := tx.AllocateNear(
-			storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogNodeBytes,
-			path.branchLease.Header().LogicalID, path.branchRef.Offset,
+		branchRef, branchSplit, branchRightRef, err := c.stageCatalogNodeWithSplit(
+			tx, path.branch, path.branchLease.Header().LogicalID, path.branchRef.Offset,
+			generation, path.catalogRoute.ID, catalogRef, parentFloor, parentID, parentRef,
+			c.primaryNextCatalogBranchID, storeio.GlobalTabletCatalogMaxBranchPages,
+			storeio.GlobalTabletCatalogCatalogBranchLogicalID,
 		)
-		if allocateErr != nil {
-			return result, allocateErr
-		}
-		bounds = c.primaryMutationBounds(tx)
-		var branchSplit *storeio.GlobalTabletCatalogNodeSplitResult
-		var branchRight storeio.TransactionPage
-		if catalogSplit == nil {
-			_, err = path.branch.RewriteHandle(
-				branchPage.Bytes(), generation, bounds,
-				path.catalogRoute.ID, catalogPage.Ref(),
-			)
-		} else {
-			if path.branch.Count() >= storeio.GlobalTabletCatalogMinimumNodeFanout {
-				err = storeio.ErrGlobalTabletCatalogNoSpace
-			} else {
-				_, err = path.branch.InsertChildReplacing(
-					branchPage.Bytes(), generation, bounds,
-					parentFloor, parentID, parentRef,
-					[]storeio.GlobalTabletCatalogNodeHandleRewrite{{
-						ID: path.catalogRoute.ID, Ref: catalogPage.Ref(),
-					}},
-				)
-			}
-			if errors.Is(err, storeio.ErrGlobalTabletCatalogNoSpace) {
-				if c.primaryNextCatalogBranchID >= storeio.GlobalTabletCatalogMaxBranchPages {
-					c.primaryMacroSplitRequired.Add(1)
-					return result, errors.Join(ErrPrimaryMacroSplitRequired, err)
-				}
-				rightLogical, ok := storeio.GlobalTabletCatalogCatalogBranchLogicalID(
-					c.primaryNextCatalogBranchID,
-				)
-				if !ok {
-					return result, ErrPrimaryMacroSplitRequired
-				}
-				branchRight, err = tx.Allocate(
-					storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogNodeBytes,
-					rightLogical,
-				)
-				if err != nil {
-					return result, err
-				}
-				bounds = c.primaryMutationBounds(tx)
-				split, splitErr := path.branch.SplitInsertChildReplacing(
-					branchPage.Bytes(), branchRight.Bytes(), generation, bounds,
-					parentFloor, parentID, parentRef,
-					[]storeio.GlobalTabletCatalogNodeHandleRewrite{{
-						ID: path.catalogRoute.ID, Ref: catalogPage.Ref(),
-					}},
-					c.primaryNextCatalogBranchID,
-				)
-				if splitErr != nil {
-					return result, splitErr
-				}
-				branchSplit = &split
-				result.allocatedBranches = 1
-				err = nil
-			}
-		}
 		if err != nil {
 			return result, err
 		}
-		if err := branchPage.Stage(); err != nil {
-			return result, err
+		if branchSplit != nil {
+			result.allocatedBranches = 1
 		}
-		childID, childRef = path.rootRoute.ID, branchPage.Ref()
+		childID, childRef = path.rootRoute.ID, branchRef
 		parentFloor = nil
 		if branchSplit != nil {
-			if err := branchRight.Stage(); err != nil {
-				return result, err
-			}
-			parentFloor = branchSplit.PromotedFloor
-			parentID = c.primaryNextCatalogBranchID
-			parentRef = branchRight.Ref()
+			parentFloor, parentID, parentRef = branchSplit.PromotedFloor, c.primaryNextCatalogBranchID, branchRightRef
 		}
 	}
 
@@ -332,7 +296,7 @@ func (c *Table) stagePrimaryStructuralCatalog(
 	if err != nil {
 		return result, err
 	}
-	bounds = c.primaryMutationBounds(tx)
+	bounds := c.primaryMutationBounds(tx)
 	if len(parentFloor) == 0 {
 		_, err = path.root.RewriteHandle(
 			rootPage.Bytes(), generation, bounds, childID, childRef,
@@ -378,7 +342,7 @@ func (c *Table) stagePrimaryStructuralCatalog(
 		if allocateErr != nil {
 			return result, allocateErr
 		}
-		bounds = c.primaryMutationBounds(tx)
+		bounds := c.primaryMutationBounds(tx)
 		_, err = path.root.PromoteRootInsertChildReplacing(
 			rootPage.Bytes(), leftBranch.Bytes(), rightBranch.Bytes(),
 			generation, bounds,

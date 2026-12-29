@@ -411,25 +411,18 @@ func applyColumnarAggOps(aggs []columnarAggState, ops []columnarAggOp, b *column
 			}
 			st.colType = op.colType
 			st.scale = op.scale
-			sum, ok := checkedAddInt64(st.sumI64, col.I64[row])
-			if !ok {
+			if !st.addI64(col.I64[row]) {
 				return false
 			}
-			st.sumI64 = sum
-			st.count++
 		case aggOpSumF64:
 			col := &b.Cols[op.colSlot]
 			if col.IsNull(row) {
 				continue
 			}
-			v := col.F64[row]
-			sum := st.sumF64 + v
-			if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
+			st.colType = columnbatch.TypeFloat64
+			if !st.addF64(col.F64[row]) {
 				return false
 			}
-			st.colType = columnbatch.TypeFloat64
-			st.sumF64 = sum
-			st.count++
 		case aggOpMinMaxI64:
 			col := &b.Cols[op.colSlot]
 			if col.IsNull(row) {
@@ -437,36 +430,14 @@ func applyColumnarAggOps(aggs []columnarAggState, ops []columnarAggOp, b *column
 			}
 			st.colType = op.colType
 			st.scale = op.scale
-			v := col.I64[row]
-			if !st.hasExtreme {
-				st.minI64 = v
-				st.maxI64 = v
-				st.hasExtreme = true
-			} else {
-				if v < st.minI64 {
-					st.minI64 = v
-				}
-				if v > st.maxI64 {
-					st.maxI64 = v
-				}
-			}
-			st.count++
+			st.updateExtremeI64(col.I64[row])
 		case aggOpMinMaxF64:
 			col := &b.Cols[op.colSlot]
 			if col.IsNull(row) {
 				continue
 			}
 			st.colType = columnbatch.TypeFloat64
-			v := col.F64[row]
-			if !st.hasExtreme {
-				st.minF64 = v
-				st.maxF64 = v
-				st.hasExtreme = true
-			} else {
-				st.minF64 = float64MinPG(st.minF64, v)
-				st.maxF64 = float64MaxPG(st.maxF64, v)
-			}
-			st.count++
+			st.updateExtremeF64(col.F64[row])
 		}
 	}
 	return true

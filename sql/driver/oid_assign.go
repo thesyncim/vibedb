@@ -58,7 +58,9 @@ func (col *typedColumn) assignOID(raw []byte, val *vibejson.RawValue, textBuf, d
 	if len(raw) == 0 {
 		return nil, false, col.assignmentMismatch(raw)
 	}
-	if raw[0] == '"' {
+	var str string
+	quoted := raw[0] == '"'
+	if quoted {
 		text, clean := val.StringBytes()
 		if !clean {
 			decoded, ok, err := val.AppendText(textBuf[:0])
@@ -67,26 +69,12 @@ func (col *typedColumn) assignOID(raw []byte, val *vibejson.RawValue, textBuf, d
 			}
 			text = decoded
 		}
-		str := string(text)
-		v, errKind := parsePGOID(str)
-		if errKind == "range" {
-			return nil, false, &columnInputError{
-				code: "22003",
-				msg:  fmt.Sprintf("value %q is out of range for type oid", str),
-			}
-		}
-		if errKind != "" {
-			return nil, false, &columnInputError{
-				code: "22P02",
-				msg:  fmt.Sprintf("invalid input syntax for type oid: %q", str),
-			}
-		}
-		return strconv.AppendUint(dst[:0], uint64(v), 10), true, nil
-	}
-	if raw[0] != '-' && (raw[0] < '0' || raw[0] > '9') {
+		str = string(text)
+	} else if raw[0] != '-' && (raw[0] < '0' || raw[0] > '9') {
 		return nil, false, col.assignmentMismatch(raw)
+	} else {
+		str = strings.TrimSpace(string(raw))
 	}
-	str := strings.TrimSpace(string(raw))
 	v, errKind := parsePGOID(str)
 	if errKind == "range" {
 		return nil, false, &columnInputError{
@@ -101,7 +89,7 @@ func (col *typedColumn) assignOID(raw []byte, val *vibejson.RawValue, textBuf, d
 		}
 	}
 	out := strconv.AppendUint(dst[:0], uint64(v), 10)
-	if string(out) == string(raw) {
+	if !quoted && string(out) == string(raw) {
 		return raw, false, nil
 	}
 	return out, true, nil

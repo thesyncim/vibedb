@@ -438,12 +438,8 @@ func (e *primaryExactEpoch) resolveLiveWord(
 ) uint64 {
 	if overlayTiles {
 		if entryIdx := e.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
-			for recIdx := e.tileEntries.at(entryIdx).head.Load(); recIdx != primaryExactNilIdx; {
-				record := e.tileRecords.at(recIdx)
-				recIdx = record.next
-				if record.gen <= atGen {
-					return record.live
-				}
+			if record := e.tileRecordAt(e.tileEntries.at(entryIdx).head.Load(), atGen); record != nil {
+				return record.live
 			}
 		}
 	}
@@ -641,18 +637,14 @@ func (c *Table) resolvePrimaryExactState(
 			if dropTile(entry.tileID) {
 				continue
 			}
-			for recIdx := epoch.pendingTileHead(pending, entryIdx); recIdx != primaryExactNilIdx; {
-				record := epoch.tileRecords.at(recIdx)
-				recIdx = record.next
-				if record.gen > atGen {
-					continue
-				}
-				if record.live == 0 {
-					delete(live, entry.tileID)
-				} else {
-					live[entry.tileID] = record.live
-				}
-				break
+			record := epoch.tileRecordAt(epoch.pendingTileHead(pending, entryIdx), atGen)
+			if record == nil {
+				continue
+			}
+			if record.live == 0 {
+				delete(live, entry.tileID)
+			} else {
+				live[entry.tileID] = record.live
 			}
 		}
 	}
@@ -844,25 +836,22 @@ func (c *Table) preparePrimaryExactNewBucket(
 	generation uint64,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (ok, checkpoint bool, err error) {
-	finalLive, finalByIndex, err := c.deriveBucketExactContribution(
-		leafImage, bucket, bounds,
+	ws := getBucketDiffWorkspace()
+	defer ws.release()
+	finalLive, finalByIndex, err := c.derivePublishedContribution(
+		leafImage, bucket, bounds, nil, &ws.finalWork,
 	)
 	if err != nil {
 		return false, false, err
 	}
+	defer ws.finalWork.put(finalByIndex)
 	var emptyLive [4]uint64
-	cost := countExactContributionDiff(emptyLive, finalLive, nil, finalByIndex)
-	checkpoint = cost.fitsDrainedExactWindow(epoch)
-	if !cost.fitsExactWindowRoom(epoch.windowRoom()) {
-		return false, checkpoint, nil
-	}
-	if !c.emitExactContributionDiff(
-		epoch, prepared, emptyLive, nil,
-		finalLive, finalByIndex, bucket, generation,
-	) {
-		return false, checkpoint, nil
-	}
-	return true, false, nil
+	cost := collectExactBucketDiff(ws, emptyLive, finalLive, nil, finalByIndex)
+	ok, checkpoint = c.emitCollectedExactBucketDiffIfFits(
+		epoch, prepared, ws, cost, emptyLive, finalLive, nil, finalByIndex,
+		bucket, generation,
+	)
+	return ok, checkpoint, nil
 }
 
 // foldPrimaryExactEpochInRAMLocked folds c.primaryEpoch's overlay records

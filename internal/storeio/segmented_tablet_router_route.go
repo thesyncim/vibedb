@@ -94,11 +94,11 @@ func (c *SegmentedTabletRouterCursor) Next() bool {
 	return true
 }
 
-func (v *SegmentedTabletRouterView) rootUpperBound(key []byte) int {
-	low, high := 1, int(v.pageCount)
+func segmentedTabletRouterRootUpperBound(rootOffsets, rootKeys []byte, pageCount uint8, key []byte) int {
+	low, high := 1, int(pageCount)
 	for low < high {
 		mid := int(uint(low+high) >> 1)
-		fence := v.rootFence(mid).a
+		fence := segmentedTabletRouterRootFence(rootOffsets, rootKeys, mid).a
 		if bytes.Compare(fence, key) <= 0 {
 			low = mid + 1
 		} else {
@@ -108,10 +108,18 @@ func (v *SegmentedTabletRouterView) rootUpperBound(key []byte) int {
 	return low
 }
 
+func segmentedTabletRouterRootFence(rootOffsets, rootKeys []byte, rank int) segmentedTabletRouterFence {
+	start := int(binary.LittleEndian.Uint16(rootOffsets[rank*2:]))
+	end := int(binary.LittleEndian.Uint16(rootOffsets[(rank+1)*2:]))
+	return segmentedTabletRouterFence{a: rootKeys[start:end]}
+}
+
+func (v *SegmentedTabletRouterView) rootUpperBound(key []byte) int {
+	return segmentedTabletRouterRootUpperBound(v.rootOffsets, v.rootKeys, v.pageCount, key)
+}
+
 func (v *SegmentedTabletRouterView) rootFence(rank int) segmentedTabletRouterFence {
-	start := int(binary.LittleEndian.Uint16(v.rootOffsets[rank*2:]))
-	end := int(binary.LittleEndian.Uint16(v.rootOffsets[(rank+1)*2:]))
-	return segmentedTabletRouterFence{a: v.rootKeys[start:end]}
+	return segmentedTabletRouterRootFence(v.rootOffsets, v.rootKeys, rank)
 }
 
 func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
@@ -278,17 +286,19 @@ func (p *segmentedTabletRouterAnchorView) handleAt(
 	}, zone, true
 }
 
-func (v *SegmentedTabletRouterView) anchorRef(
-	pageID uint8,
+func segmentedTabletRouterDecodeAnchorRef(
+	rootRefs []byte, storeID [16]byte, tabletID uint32, generation uint64,
+	anchorKind, leafKind PageKind, pageID uint8,
 ) (PageRef, bool) {
+	if pageID >= SegmentedTabletRouterMaxPages {
+		return PageRef{}, false
+	}
 	start := int(pageID) * segmentedTabletRouterRootRefBytes
-	src := v.rootRefs[start : start+segmentedTabletRouterRootRefBytes]
+	src := rootRefs[start : start+segmentedTabletRouterRootRefBytes]
 	if allZero(src) {
 		return PageRef{}, false
 	}
-	logicalID, ok := SegmentedTabletRouterAnchorLogicalID(
-		v.tabletID, pageID,
-	)
+	logicalID, ok := SegmentedTabletRouterAnchorLogicalID(tabletID, pageID)
 	if !ok {
 		return PageRef{}, false
 	}
@@ -297,14 +307,25 @@ func (v *SegmentedTabletRouterView) anchorRef(
 		LogicalID:  logicalID,
 		Generation: segmentedTabletRouterGetUint48(src[6:]),
 		Length:     uint32(4096) << src[12],
-		Kind:       v.anchorKind,
+		Kind:       anchorKind,
 	}
-	return ref, v.storeID != ([16]byte{}) &&
-		v.anchorKind == PagePrimaryAnchor &&
-		v.leafKind == PagePrimaryLeaf &&
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			ref, v.tabletID, v.generation, pageID,
-		) == nil
+	return ref, segmentedTabletRouterValidateAnchorRef(
+		ref,
+		SegmentedTabletRouterHeader{
+			StoreID: storeID, TabletID: tabletID, Generation: generation,
+			AnchorKind: anchorKind, LeafKind: leafKind,
+		},
+		pageID,
+	) == nil
+}
+
+func (v *SegmentedTabletRouterView) anchorRef(
+	pageID uint8,
+) (PageRef, bool) {
+	return segmentedTabletRouterDecodeAnchorRef(
+		v.rootRefs, v.storeID, v.tabletID, v.generation,
+		v.anchorKind, v.leafKind, pageID,
+	)
 }
 
 // RewriteHandle performs the ordinary COW path. It reads the locator to find

@@ -303,6 +303,7 @@ func unsupportedRecursiveSQLTermReference(
 	if tree.With != nil {
 		return &sqlast.TableRef{Pos: tree.With.Pos}
 	}
+	var bad *sqlast.TableRef
 	for i := range tree.From {
 		ref := &tree.From[i]
 		if ref.Kind == sqlast.RelationCTE {
@@ -322,14 +323,17 @@ func unsupportedRecursiveSQLTermReference(
 			}
 		}
 	}
-	if ref := unsupportedRecursiveSQLExprReference(
-		tree.Where, selfName, selfQuery, definitions, definitionIndex,
-	); ref != nil {
-		return ref
+	if !walkExprSubqueries(tree.Where, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		bad = unsupportedRecursiveSQLTermReference(sub, selfName, selfQuery, definitions, definitionIndex)
+		return bad == nil
+	}) {
+		return bad
 	}
-	return unsupportedRecursiveSQLExprReference(
-		tree.Having, selfName, selfQuery, definitions, definitionIndex,
-	)
+	walkExprSubqueries(tree.Having, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		bad = unsupportedRecursiveSQLTermReference(sub, selfName, selfQuery, definitions, definitionIndex)
+		return bad == nil
+	})
+	return bad
 }
 
 func recursiveSQLDefinitionIndex(
@@ -343,33 +347,6 @@ func recursiveSQLDefinitionIndex(
 		}
 	}
 	return -1
-}
-
-func unsupportedRecursiveSQLExprReference(
-	expr *sqlast.Expr,
-	selfName string,
-	selfQuery *sqlast.SelectStmt,
-	definitions []sqlast.CommonTableExpr,
-	definitionIndex int,
-) *sqlast.TableRef {
-	if expr == nil {
-		return nil
-	}
-	if expr.Subquery != nil {
-		if ref := unsupportedRecursiveSQLTermReference(
-			expr.Subquery, selfName, selfQuery, definitions, definitionIndex,
-		); ref != nil {
-			return ref
-		}
-	}
-	for _, child := range expr.Kids {
-		if ref := unsupportedRecursiveSQLExprReference(
-			child, selfName, selfQuery, definitions, definitionIndex,
-		); ref != nil {
-			return ref
-		}
-	}
-	return nil
 }
 
 type recursiveSQLReferenceRewrite struct {
@@ -387,7 +364,10 @@ func rewriteRecursiveSQLReferences(
 		return
 	}
 	if tree.Set != nil {
-		rewriteRecursiveSQLSet(tree.Set.Root, from, to, journal)
+		walkSetSelects(tree.Set.Root, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+			rewriteRecursiveSQLReferences(sub, from, to, journal)
+			return true
+		})
 		return
 	}
 	if tree.With != nil {
@@ -409,45 +389,14 @@ func rewriteRecursiveSQLReferences(
 			rewriteRecursiveSQLReferences(ref.Query, from, to, journal)
 		}
 	}
-	rewriteRecursiveSQLExpr(tree.Where, from, to, journal)
-	rewriteRecursiveSQLExpr(tree.Having, from, to, journal)
-}
-
-func rewriteRecursiveSQLSet(
-	expr *sqlast.SetExpr,
-	from *sqlast.SelectStmt,
-	to *sqlast.SelectStmt,
-	journal *[]recursiveSQLReferenceRewrite,
-) {
-	if expr == nil {
-		return
-	}
-	switch expr.Kind {
-	case sqlast.SetSelectExpr:
-		rewriteRecursiveSQLReferences(expr.Select, from, to, journal)
-	case sqlast.SetBinaryExpr:
-		rewriteRecursiveSQLSet(expr.Left, from, to, journal)
-		rewriteRecursiveSQLSet(expr.Right, from, to, journal)
-	case sqlast.SetGroupExpr:
-		rewriteRecursiveSQLSet(expr.Child, from, to, journal)
-	}
-}
-
-func rewriteRecursiveSQLExpr(
-	expr *sqlast.Expr,
-	from *sqlast.SelectStmt,
-	to *sqlast.SelectStmt,
-	journal *[]recursiveSQLReferenceRewrite,
-) {
-	if expr == nil {
-		return
-	}
-	if expr.Subquery != nil {
-		rewriteRecursiveSQLReferences(expr.Subquery, from, to, journal)
-	}
-	for _, child := range expr.Kids {
-		rewriteRecursiveSQLExpr(child, from, to, journal)
-	}
+	walkExprSubqueries(tree.Where, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		rewriteRecursiveSQLReferences(sub, from, to, journal)
+		return true
+	})
+	walkExprSubqueries(tree.Having, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		rewriteRecursiveSQLReferences(sub, from, to, journal)
+		return true
+	})
 }
 
 func findNestedRecursiveSQLDefinition(
@@ -457,8 +406,13 @@ func findNestedRecursiveSQLDefinition(
 	if tree == nil {
 		return nil
 	}
+	var found *sqlast.CommonTableExpr
 	if tree.Set != nil {
-		return findNestedRecursiveSQLSet(tree.Set.Root, top)
+		walkSetSelects(tree.Set.Root, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+			found = findNestedRecursiveSQLDefinition(sub, top)
+			return found == nil
+		})
+		return found
 	}
 	if tree.With != nil {
 		for i := range tree.With.CTEs {
@@ -482,52 +436,48 @@ func findNestedRecursiveSQLDefinition(
 			}
 		}
 	}
-	if nested := findNestedRecursiveSQLExpr(tree.Where, top); nested != nil {
-		return nested
+	if !walkExprSubqueries(tree.Where, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		found = findNestedRecursiveSQLDefinition(sub, top)
+		return found == nil
+	}) {
+		return found
 	}
-	return findNestedRecursiveSQLExpr(tree.Having, top)
+	walkExprSubqueries(tree.Having, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		found = findNestedRecursiveSQLDefinition(sub, top)
+		return found == nil
+	})
+	return found
 }
 
-func findNestedRecursiveSQLSet(
-	expr *sqlast.SetExpr,
-	top *sqlast.WithClause,
-) *sqlast.CommonTableExpr {
+// walkSetSelects visits every SelectStmt in expr until fn returns false.
+func walkSetSelects(expr *sqlast.SetExpr, depth int, fn func(*sqlast.SelectStmt, int) bool) bool {
 	if expr == nil {
-		return nil
+		return true
 	}
 	switch expr.Kind {
 	case sqlast.SetSelectExpr:
-		return findNestedRecursiveSQLDefinition(expr.Select, top)
+		return fn(expr.Select, depth+1)
 	case sqlast.SetBinaryExpr:
-		if nested := findNestedRecursiveSQLSet(expr.Left, top); nested != nil {
-			return nested
-		}
-		return findNestedRecursiveSQLSet(expr.Right, top)
+		return walkSetSelects(expr.Left, depth+1, fn) && walkSetSelects(expr.Right, depth+1, fn)
 	case sqlast.SetGroupExpr:
-		return findNestedRecursiveSQLSet(expr.Child, top)
+		return walkSetSelects(expr.Child, depth+1, fn)
 	default:
-		return nil
+		return true
 	}
 }
 
-func findNestedRecursiveSQLExpr(
-	expr *sqlast.Expr,
-	top *sqlast.WithClause,
-) *sqlast.CommonTableExpr {
+// walkExprSubqueries visits every Subquery in expr until fn returns false.
+func walkExprSubqueries(expr *sqlast.Expr, depth int, fn func(*sqlast.SelectStmt, int) bool) bool {
 	if expr == nil {
-		return nil
+		return true
 	}
-	if expr.Subquery != nil {
-		if nested := findNestedRecursiveSQLDefinition(
-			expr.Subquery, top,
-		); nested != nil {
-			return nested
-		}
+	if expr.Subquery != nil && !fn(expr.Subquery, depth+1) {
+		return false
 	}
 	for _, child := range expr.Kids {
-		if nested := findNestedRecursiveSQLExpr(child, top); nested != nil {
-			return nested
+		if !walkExprSubqueries(child, depth+1, fn) {
+			return false
 		}
 	}
-	return nil
+	return true
 }

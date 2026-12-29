@@ -27,16 +27,9 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 		return nil
 	}
 	keys := pb.buildKeys()
-	tbl := w.db.tables.get(pb.tableName)
-	if tbl == nil {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
-	}
-	if tbl.collection == nil {
-		if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
-			return err
-		}
-		tbl = w.db.tables.get(pb.tableName)
-		pb.table = tbl
+	tbl, err := w.ensurePartitionTableLocked(pb)
+	if err != nil {
+		return err
 	}
 	if pb.hadExisting || pb.flushedToDisk {
 		if err := w.checkExistingPKDup(tbl, pb); err != nil {
@@ -166,23 +159,8 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 		if pb.wb.Rows == 0 {
 			continue
 		}
-		if pb.hadExisting || pb.flushedToDisk {
-			tbl := db.tables.get(pb.tableName)
-			if tbl != nil && tbl.collection != nil {
-				if err := w.checkExistingPKDup(tbl, pb); err != nil {
-					return err
-				}
-			}
-		}
-		if pb.wideNeedDupChk {
-			if err := w.waitPartitionPrep(pb); err != nil {
-				return err
-			}
-			if len(pb.pendingBlocks) > 0 {
-				if err := w.checkPendingBlocksPKDup(pb); err != nil {
-					return err
-				}
-			}
+		if err := w.preflightWideDupLocked(db.tables.get(pb.tableName), pb, true); err != nil {
+			return err
 		}
 	}
 
@@ -206,13 +184,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 			continue
 		}
 		if !pb.hadExisting && !pb.needsSeal {
-			if !tbl.conflicts.recordWriteIfNoActive() {
-				pb.appendPendingConflictSpans()
-			}
-			job := w.borrowJob(pb)
-			pb.flushCount++
-			pb.resetBatch()
-			if err := w.enqueuePrep(job); err != nil {
+			if err := w.enqueuePartitionBatchLocked(tbl, pb, false); err != nil {
 				return err
 			}
 		} else {
@@ -261,11 +233,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 
 	if len(tasks) == 1 {
 		tk := &tasks[0]
-		if tk.appendMode {
-			tk.err = tk.tbl.collection.AppendColumnarWideBlocks(tk.blocks)
-		} else {
-			tk.err = tk.tbl.collection.PutColumnarWideBlocks(tk.blocks)
-		}
+		tk.err = putOrAppendWideBlocks(tk.tbl, tk.appendMode, tk.blocks)
 	} else if len(tasks) > 1 {
 		nWorkers := min(w.poolWorkers, len(tasks))
 		if nWorkers < 1 {
@@ -283,11 +251,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 				defer wg.Done()
 				for idx := range taskCh {
 					tk := &tasks[idx]
-					if tk.appendMode {
-						tk.err = tk.tbl.collection.AppendColumnarWideBlocks(tk.blocks)
-					} else {
-						tk.err = tk.tbl.collection.PutColumnarWideBlocks(tk.blocks)
-					}
+					tk.err = putOrAppendWideBlocks(tk.tbl, tk.appendMode, tk.blocks)
 				}
 			}()
 		}
@@ -304,14 +268,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 			}
 			continue
 		}
-		pb := tk.pb
-		if !tk.tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictSpans) > 0 {
-			tk.tbl.conflicts.recordBinary(pb)
-		}
-		pb.resetPendingConflictKeys()
-		pb.pendingBlocks = nil
-		pb.pendingBytes = 0
-		pb.flushedToDisk = true
+		recordCommittedPartitionLocked(tk.tbl, tk.pb)
 	}
 	if firstCommitErr != nil {
 		return firstCommitErr

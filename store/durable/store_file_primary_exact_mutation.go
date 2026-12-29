@@ -69,12 +69,9 @@ func primaryExactTileBucket(tileID uint32) storeio.BucketID {
 func (c *Table) primaryExactBounds(
 	state *fileStoreState,
 ) storeio.PrimaryExactIndexBounds {
-	return storeio.PrimaryExactIndexBounds{
-		StoreID: c.storeID, Generation: state.root.Generation,
-		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-		MaxPageSize:       state.root.MaxPageSize, IndexCount: state.root.IndexCount,
-	}
+	bounds := primaryExactIndexBoundsFor(state)
+	bounds.StoreID = c.storeID
+	return bounds
 }
 
 // primaryExactLink is one prepared chain-head publication: head's
@@ -127,6 +124,39 @@ type primaryExactPrepared struct {
 	// resets the overlay.
 	termRecordMark int
 	tileRecordMark int
+}
+
+func (c *Table) beginPrimaryExactPrepared(epoch *primaryExactEpoch, generation uint64) primaryExactPrepared {
+	return primaryExactPrepared{
+		active:         true,
+		gen:            generation,
+		termLinks:      c.exactTermLinkScratch[:0],
+		tileLinks:      c.exactTileLinkScratch[:0],
+		termRecordMark: epoch.termRecordN,
+		tileRecordMark: epoch.tileRecordN,
+	}
+}
+
+func (c *Table) prepareFoldedPrimaryExactBucketOverride(
+	leafImage []byte,
+	bucket storeio.BucketID,
+	generation uint64,
+	bounds storeio.CommonPrimaryLeafBounds,
+) (primaryExactPrepared, error) {
+	bucketLive, byIndex, err := c.deriveBucketExactContribution(
+		leafImage, bucket, bounds,
+	)
+	if err != nil {
+		return primaryExactPrepared{}, err
+	}
+	return c.prepareFoldedPrimaryExact(
+		^uint64(0), generation,
+		func(b storeio.BucketID) bool { return b == bucket },
+		&primaryExactBucketOverride{
+			bucket: bucket, live: bucketLive, byIndex: byIndex,
+		},
+		nil, nil,
+	)
 }
 
 // Retain only private writer buffers, never slices into mapped or decoded
@@ -458,12 +488,7 @@ func (c *Table) preparePrimaryExactRebase(
 		contrib := &byIndex[indexID]
 		for i := range contrib.masks {
 			masks := contrib.masks[i]
-			var qMask uint8
-			for q := range 4 {
-				if masks[q] != 0 {
-					qMask |= 1 << uint(q)
-				}
-			}
+			qMask := exactNonZeroQMask(masks)
 			if qMask == 0 {
 				continue
 			}
@@ -495,14 +520,7 @@ func (c *Table) preparePrimaryExactBufferedMutation(
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 		return primaryExactPrepared{}, err
 	}
-	prepared := primaryExactPrepared{
-		active:         true,
-		gen:            generation,
-		termLinks:      c.exactTermLinkScratch[:0],
-		tileLinks:      c.exactTileLinkScratch[:0],
-		termRecordMark: epoch.termRecordN,
-		tileRecordMark: epoch.tileRecordN,
-	}
+	prepared := c.beginPrimaryExactPrepared(epoch, generation)
 	// The compact VCS1 leaf was rendered into an owned raw workspace and placed
 	// wholesale, so no pre-image slot can be assumed to map to the new image.
 	// Re-derive the bucket instead of attempting a slot delta.
@@ -525,20 +543,8 @@ func (c *Table) preparePrimaryExactBufferedMutation(
 	// the fold layer: never resize the tables readers are probing; swap the
 	// whole epoch instead. O(index) once, then the window restarts.
 	c.unwindPrimaryExactPrepared(&prepared)
-	bucketLive, byIndex, err := c.deriveBucketExactContribution(
-		leafImage, resident.Bucket, newBounds,
-	)
-	if err != nil {
-		return primaryExactPrepared{}, err
-	}
-	bucket := resident.Bucket
-	return c.prepareFoldedPrimaryExact(
-		^uint64(0), generation,
-		func(b storeio.BucketID) bool { return b == bucket },
-		&primaryExactBucketOverride{
-			bucket: bucket, live: bucketLive, byIndex: byIndex,
-		},
-		nil, nil,
+	return c.prepareFoldedPrimaryExactBucketOverride(
+		leafImage, resident.Bucket, generation, newBounds,
 	)
 }
 
@@ -682,29 +688,17 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 			var oldTerm, newTerm []byte
 			oldPresent, newPresent := false, false
 			if found {
-				if vrtSchema != nil && IsTypedTuple(oldRaw) {
-					oldTerm, oldPresent, err = appendVRT1ExactTerm(
-						oldCanonical[:0], oldComponents[:], exact, vrtSchema, oldRaw,
-					)
-				} else {
-					oldTerm, oldPresent, err = appendPrimaryExactDocumentTerm(
-						oldCanonical[:0], oldComponents[:], exact, oldRaw,
-					)
-				}
+				oldTerm, oldPresent, err = appendPrimaryExactRowTerm(
+					oldCanonical[:0], oldComponents[:], exact, vrtSchema, oldRaw,
+				)
 				if err != nil {
 					return false, err
 				}
 			}
 			if !deleting {
-				if vrtSchema != nil && IsTypedTuple(src) {
-					newTerm, newPresent, err = appendVRT1ExactTerm(
-						newCanonical[:0], newComponents[:], exact, vrtSchema, src,
-					)
-				} else {
-					newTerm, newPresent, err = appendPrimaryExactDocumentTerm(
-						newCanonical[:0], newComponents[:], exact, src,
-					)
-				}
+				newTerm, newPresent, err = appendPrimaryExactRowTerm(
+					newCanonical[:0], newComponents[:], exact, vrtSchema, src,
+				)
 				if err != nil {
 					return false, err
 				}
@@ -772,14 +766,7 @@ func (c *Table) preparePrimaryExactUnifiedMutation(
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 		return primaryExactPrepared{}, false, err
 	}
-	prepared = primaryExactPrepared{
-		active:         true,
-		gen:            generation,
-		termLinks:      c.exactTermLinkScratch[:0],
-		tileLinks:      c.exactTileLinkScratch[:0],
-		termRecordMark: epoch.termRecordN,
-		tileRecordMark: epoch.tileRecordN,
-	}
+	prepared = c.beginPrimaryExactPrepared(epoch, generation)
 	ok, err := c.preparePrimaryExactDeltaRaw(
 		epoch, &prepared, resident, oldRaw, src,
 		deleting, found, oldSlot, newSlot, generation,
@@ -811,19 +798,7 @@ func (c *Table) preparePrimaryExactLeaf(
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 		return primaryExactPrepared{}, err
 	}
-	bucketLive, byIndex, err := c.deriveBucketExactContribution(
-		leafImage, resident.Bucket, bounds,
-	)
-	if err != nil {
-		return primaryExactPrepared{}, err
-	}
-	bucket := resident.Bucket
-	return c.prepareFoldedPrimaryExact(
-		^uint64(0), generation,
-		func(b storeio.BucketID) bool { return b == bucket },
-		&primaryExactBucketOverride{
-			bucket: bucket, live: bucketLive, byIndex: byIndex,
-		},
-		nil, nil,
+	return c.prepareFoldedPrimaryExactBucketOverride(
+		leafImage, resident.Bucket, generation, bounds,
 	)
 }

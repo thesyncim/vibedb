@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"math/bits"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -30,13 +29,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 	escMask := uint64(escape) * swarMask01
 	sameEsc := escape == quote
 
-	arenaSafe := true
-	for c := range slabs {
-		if slabs[c].Kind == CopyStageBytes && uint64(len(slabs[c].Data))+uint64(n) > math.MaxUint32 {
-			arenaSafe = false
-			break
-		}
-	}
+	arenaSafe := s.bytesArenaSafe(uint64(n))
 
 	// wordMask retains unconsumed delimiter/quote/newline match bits from the
 	// 8-byte word loaded at wordPos so short unquoted fields avoid reloading.
@@ -73,98 +66,15 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 				break
 			}
 			if buf[pos] == quote {
-				pos++
-				start := pos
-				needScratch := false
-				closed := false
-				s.fieldScratch = s.fieldScratch[:0]
-				for pos < n {
-					chunkStart := pos
-					for n-pos >= 8 {
-						w := binary.LittleEndian.Uint64(buf[pos : pos+8])
-						xq := w ^ quoteMask
-						m := (xq - swarMask01) &^ xq
-						if !sameEsc {
-							xe := w ^ escMask
-							m |= (xe - swarMask01) &^ xe
-						}
-						if m &= swarMask80; m != 0 {
-							pos += bits.TrailingZeros64(m) >> 3
-							break
-						}
-						pos += 8
-					}
-					if needScratch && pos > chunkStart {
-						s.fieldScratch = append(s.fieldScratch, buf[chunkStart:pos]...)
-					}
-					if pos >= n {
-						break
-					}
-					c := buf[pos]
-					if c == escape {
-						if sameEsc {
-							if pos+1 >= n {
-								// Ambiguous quote at chunk end: wait for more bytes or Finish.
-								break
-							}
-							if buf[pos+1] == quote {
-								if !needScratch {
-									s.fieldScratch = append(s.fieldScratch[:0], buf[start:pos]...)
-									needScratch = true
-								}
-								s.fieldScratch = append(s.fieldScratch, quote)
-								pos += 2
-								continue
-							}
-							closed = true
-							if !needScratch {
-								if err := s.storeTextField(colIdx, row, buf[start:pos], false, nullStr, false); err != nil {
-									s.pending = s.pending[:0]
-									return err
-								}
-								pos++
-								goto afterCSVQuoted
-							}
-							pos++
-							break
-						}
-						if pos+1 >= n {
-							break
-						}
-						if !needScratch {
-							s.fieldScratch = append(s.fieldScratch[:0], buf[start:pos]...)
-							needScratch = true
-						}
-						s.fieldScratch = append(s.fieldScratch, buf[pos+1])
-						pos += 2
-						continue
-					}
-					if c == quote {
-						closed = true
-						if !needScratch {
-							if err := s.storeTextField(colIdx, row, buf[start:pos], false, nullStr, false); err != nil {
-								s.pending = s.pending[:0]
-								return err
-							}
-							pos++
-							goto afterCSVQuoted
-						}
-						pos++
-						break
-					}
-					if needScratch {
-						s.fieldScratch = append(s.fieldScratch, c)
-					}
-					pos++
+				nextPos, closed, err := s.consumeCSVQuotedField(buf, pos+1, colIdx, row, quote, escape, sameEsc, quoteMask, escMask, nullStr)
+				if err != nil {
+					s.pending = s.pending[:0]
+					return err
 				}
 				if !closed {
 					break
 				}
-				if err := s.storeTextField(colIdx, row, s.fieldScratch, false, nullStr, false); err != nil {
-					s.pending = s.pending[:0]
-					return err
-				}
-			afterCSVQuoted:
+				pos = nextPos
 				colIdx++
 				if pos >= n {
 					break
@@ -211,41 +121,10 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 			// Unquoted field: carry-free 8-byte SWAR scan retaining wordMask across short fields.
 			start := pos
 			var endPos int
-			if wordMask != 0 {
-				off := bits.TrailingZeros64(wordMask) >> 3
-				wordMask &= wordMask - 1
-				endPos = wordPos + off
-			} else {
-				found := false
-				for n-i >= 8 {
-					w := binary.LittleEndian.Uint64(buf[i : i+8])
-					xd := w ^ delimMask
-					xq := w ^ quoteMask
-					xn := w ^ nlMask
-					m := ^((((xd&swarMask7F)+swarMask7F)|xd)&
-						(((xq&swarMask7F)+swarMask7F)|xq)&
-						(((xn&swarMask7F)+swarMask7F)|xn) | swarMask7F)
-					if m != 0 {
-						off := bits.TrailingZeros64(m) >> 3
-						wordPos = i
-						wordMask = m & (m - 1)
-						endPos = i + off
-						i += 8
-						found = true
-						break
-					}
-					i += 8
-				}
-				if !found {
-					for i < n && buf[i] != delim && buf[i] != quote && buf[i] != '\n' {
-						i++
-					}
-					if i >= n {
-						break
-					}
-					endPos = i
-					i++
-				}
+			var found bool
+			endPos, i, wordPos, wordMask, found = swarNext3CarryFree(buf, i, wordPos, wordMask, delimMask, quoteMask, nlMask)
+			if !found {
+				break
 			}
 
 			c := buf[endPos]
@@ -270,10 +149,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 			raw := buf[start:fieldEnd]
 			slab := &slabs[colIdx]
 			if (nullIsEmpty && len(raw) == 0) || (!nullIsEmpty && len(raw) == len(nullStr) && byteview.String(raw) == nullStr) {
-				slab.setNull(row)
-				if slab.Kind == CopyStageBytes {
-					slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-				}
+				slab.setNullAt(row)
 			} else if ek := s.storeUnescapedScalar(colIdx, row, raw, arenaSafe); ek != 0 {
 				s.pending = s.pending[:0]
 				return copyTextParseErr(ek, s.lineNum)
@@ -311,13 +187,70 @@ doneCSV:
 	return nil
 }
 
+func (s *CopyColumnarStage) consumeCSVQuotedField(
+	buf []byte,
+	pos, colIdx, row int,
+	quote, escape byte,
+	sameEsc bool,
+	quoteMask, escMask uint64,
+	nullStr string,
+) (int, bool, error) {
+	n := len(buf)
+	start := pos
+	needScratch := false
+	s.fieldScratch = s.fieldScratch[:0]
+	for pos < n {
+		chunkStart := pos
+		pos = swarNextQuoteOrEscape(buf, pos, sameEsc, quoteMask, escMask)
+		if needScratch && pos > chunkStart {
+			s.fieldScratch = append(s.fieldScratch, buf[chunkStart:pos]...)
+		}
+		if pos >= n {
+			return pos, false, nil
+		}
+		c := buf[pos]
+		if c == escape {
+			if pos+1 >= n {
+				// Ambiguous escape/quote at chunk end: wait for more bytes or Finish.
+				return pos, false, nil
+			}
+			if !sameEsc || buf[pos+1] == quote {
+				if !needScratch {
+					s.fieldScratch = append(s.fieldScratch[:0], buf[start:pos]...)
+					needScratch = true
+				}
+				ch := buf[pos+1]
+				if sameEsc {
+					ch = quote
+				}
+				s.fieldScratch = append(s.fieldScratch, ch)
+				pos += 2
+				continue
+			}
+			c = quote
+		}
+		if c == quote {
+			field := s.fieldScratch
+			if !needScratch {
+				field = buf[start:pos]
+			}
+			if err := s.storeTextField(colIdx, row, field, false, nullStr, false); err != nil {
+				return pos, false, err
+			}
+			return pos + 1, true, nil
+		}
+		if needScratch {
+			s.fieldScratch = append(s.fieldScratch, c)
+		}
+		pos++
+	}
+	return pos, false, nil
+}
+
 func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBackslash bool, nullStr string, allowNull bool) error {
 	slab := &s.slabs[colIdx]
 	if allowNull && len(raw) == len(nullStr) && byteview.String(raw) == nullStr {
-		slab.setNull(row)
-		if slab.Kind == CopyStageBytes {
-			slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-		}
+		slab.setNullAt(row)
 		return nil
 	}
 	if hasBackslash {
@@ -413,8 +346,6 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			return newError(sqlstateCopyDataException, fmt.Sprintf("row field count is %d, expected %d", fieldCount, numCols))
 		}
 		row := s.rowsInBatch
-		rowWord := row >> 6
-		rowBit := uint64(1) << (uint(row) & 63)
 		complete := true
 		c := 0
 		for ; c < numCols; c++ {
@@ -425,12 +356,7 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			flen := int(int32(binary.BigEndian.Uint32(buf[off : off+4])))
 			off += 4
 			if flen == -1 {
-				slab := &s.slabs[c]
-				slab.Nulls[rowWord] |= rowBit
-				slab.NullCount++
-				if slab.Kind == CopyStageBytes {
-					slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-				}
+				s.slabs[c].setNullAt(row)
 				continue
 			}
 			if flen < -1 {

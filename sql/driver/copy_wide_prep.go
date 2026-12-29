@@ -7,6 +7,14 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+func (job *widePrepJob) reset() {
+	job.wb.Reset()
+	job.keys = job.keys[:0]
+	job.keySpans = job.keySpans[:0]
+	job.keyArena = job.keyArena[:0]
+	job.pb = nil
+}
+
 func (w *wideColumnarCopyWriter) ensurePoolStarted() {
 	if w.poolStarted || w.poolClosed {
 		return
@@ -29,12 +37,7 @@ func (w *wideColumnarCopyWriter) ensurePoolStarted() {
 				)
 				pb := job.pb
 				blkIdx := job.blkIdx
-				// Clear job buffers before recycling so stale slices are never retained.
-				job.wb.Reset()
-				job.keys = job.keys[:0]
-				job.keySpans = job.keySpans[:0]
-				job.keyArena = job.keyArena[:0]
-				job.pb = nil
+				job.reset()
 
 				w.resMu.Lock()
 				pb.readyPrep = append(pb.readyPrep, widePrepResult{
@@ -94,15 +97,7 @@ func (w *wideColumnarCopyWriter) borrowJob(pb *widePartitionBuf) *widePrepJob {
 	job.keySpans, pb.keySpans = pb.keySpans, job.keySpans
 	job.keyArena, pb.keyArena = pb.keyArena, job.keyArena
 	// Build key slices referencing job's finalized keyArena.
-	n := len(job.keySpans)
-	if cap(job.keys) < n {
-		job.keys = make([][]byte, n)
-	} else {
-		job.keys = job.keys[:n]
-	}
-	for i, sp := range job.keySpans {
-		job.keys[i] = job.keyArena[sp.start:sp.end:sp.end]
-	}
+	job.keys = buildKeySlices(job.keys, job.keyArena, job.keySpans)
 	job.blockBase = uint64(1) + pb.rowsFlushed
 	job.clusterByCols = w.clusterByCols
 	job.skipTextCols = w.skipTextCols
@@ -120,12 +115,7 @@ func (w *wideColumnarCopyWriter) enqueuePrep(job *widePrepJob) error {
 	}
 	w.resMu.Unlock()
 	if err != nil {
-		// Return buffers without dispatching.
-		job.wb.Reset()
-		job.keys = job.keys[:0]
-		job.keySpans = job.keySpans[:0]
-		job.keyArena = job.keyArena[:0]
-		job.pb = nil
+		job.reset()
 		w.resMu.Lock()
 		w.freeJobs = append(w.freeJobs, job)
 		w.resMu.Unlock()

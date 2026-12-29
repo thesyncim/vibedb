@@ -176,6 +176,41 @@ func (e *windowExecutor) executeParallel(
 	return charge, nil
 }
 
+func firstSliceErr(errs []error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runWindowParallelWorkers(wg *sync.WaitGroup, workers, count int, work func(int)) {
+	var next atomic.Uint64
+	run := func() {
+		for {
+			i := int(next.Add(1) - 1)
+			if i >= count {
+				break
+			}
+			work(i)
+		}
+	}
+	if workers > 1 {
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				run()
+			}()
+		}
+	}
+	run()
+	if workers > 1 {
+		wg.Wait()
+	}
+}
+
 // sortRowsParallel performs a deterministic, stable parallel merge sort over
 // e.order using workers goroutines.
 func (e *windowExecutor) sortRowsParallel(
@@ -188,26 +223,9 @@ func (e *windowExecutor) sortRowsParallel(
 	if workers <= 1 || rows < windowParallelSortMinRows || (len(plan.partition) == 0 && len(plan.order) == 0) {
 		return e.sortRows(input, plan, cancel)
 	}
-	for row := range e.order {
-		if err := cancel.checkpoint(row); err != nil {
-			return err
-		}
-		e.order[row] = row
-	}
-	// Fast check for already-ordered input (stops on first inversion).
-	ordered := true
-	for row := 1; row < rows; row++ {
-		comparison, err := input.compareWindowRows(plan, row-1, row, cancel)
-		if err != nil {
-			return err
-		}
-		if comparison > 0 {
-			ordered = false
-			break
-		}
-	}
-	if ordered {
-		return cancel.err()
+	ordered, err := e.initAndCheckOrdered(input, plan, cancel)
+	if err != nil || ordered {
+		return err
 	}
 	if workers > rows/256 {
 		workers = max(1, rows/256)
@@ -223,51 +241,23 @@ func (e *windowExecutor) sortRowsParallel(
 	if chunks > rows {
 		return e.sortRows(input, plan, cancel)
 	}
-	// Compute contiguous chunk boundaries.
 	type sortSpan struct{ lo, hi int }
 	spans := make([]sortSpan, chunks)
 	for i := range chunks {
-		lo := (i * rows) / chunks
-		hi := ((i + 1) * rows) / chunks
-		spans[i] = sortSpan{lo: lo, hi: hi}
+		spans[i] = sortSpan{lo: (i * rows) / chunks, hi: ((i + 1) * rows) / chunks}
 	}
 	errs := make([]error, chunks)
 	var wg sync.WaitGroup
-	// Phase 1: sort each chunk stably in parallel using disjoint slices of
-	// e.order and e.sortScratch.
-	sortChunk := func(idx int) {
-		sp := spans[idx]
-		errs[idx] = input.mergeSortWindowRange(plan, e.order[sp.lo:sp.hi], e.sortScratch[sp.lo:sp.hi], cancel)
-	}
+	// Phase 1: sort each chunk stably in parallel using disjoint slices.
 	if workers > chunks {
 		workers = chunks
 	}
-	var nextIdx atomic.Uint64
-	wg.Add(workers - 1)
-	for w := 1; w < workers; w++ {
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(nextIdx.Add(1) - 1)
-				if i >= chunks {
-					break
-				}
-				sortChunk(i)
-			}
-		}()
-	}
-	for {
-		i := int(nextIdx.Add(1) - 1)
-		if i >= chunks {
-			break
-		}
-		sortChunk(i)
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
+	runWindowParallelWorkers(&wg, workers, chunks, func(idx int) {
+		sp := spans[idx]
+		errs[idx] = input.mergeSortWindowRange(plan, e.order[sp.lo:sp.hi], e.sortScratch[sp.lo:sp.hi], cancel)
+	})
+	if err := firstSliceErr(errs); err != nil {
+		return err
 	}
 
 	// Phase 2: stable bottom-up pairwise merge across chunks in parallel.
@@ -278,42 +268,12 @@ func (e *windowExecutor) sortRowsParallel(
 		pairs := len(cur) / 2
 		next := make([]sortSpan, 0, pairs+(len(cur)&1))
 		pairErrs := make([]error, pairs)
-		mergeWorkers := min(workers, pairs)
-		var nextPair atomic.Uint64
-		mergeOne := func(p int) {
-			left := cur[p*2]
-			right := cur[p*2+1]
+		runWindowParallelWorkers(&wg, min(workers, pairs), pairs, func(p int) {
+			left, right := cur[p*2], cur[p*2+1]
 			pairErrs[p] = input.mergeWindowRanges(plan, src, dst, left.lo, left.hi, right.hi, cancel)
-		}
-		if mergeWorkers > 1 {
-			wg.Add(mergeWorkers - 1)
-			for w := 1; w < mergeWorkers; w++ {
-				go func() {
-					defer wg.Done()
-					for {
-						p := int(nextPair.Add(1) - 1)
-						if p >= pairs {
-							break
-						}
-						mergeOne(p)
-					}
-				}()
-			}
-		}
-		for {
-			p := int(nextPair.Add(1) - 1)
-			if p >= pairs {
-				break
-			}
-			mergeOne(p)
-		}
-		if mergeWorkers > 1 {
-			wg.Wait()
-		}
-		for _, err := range pairErrs {
-			if err != nil {
-				return err
-			}
+		})
+		if err := firstSliceErr(pairErrs); err != nil {
+			return err
 		}
 		for p := range pairs {
 			next = append(next, sortSpan{lo: cur[p*2].lo, hi: cur[p*2+1].hi})
@@ -419,18 +379,9 @@ func (e *windowExecutor) walkParallel(
 	// Discover contiguous partition spans in a single linear pass.
 	maxPartRows := 0
 	for start := 0; start < len(e.order); {
-		end := start + 1
-		for end < len(e.order) {
-			equal, err := input.windowPartitionEqual(
-				plan.partition, e.order[start], e.order[end], cancel,
-			)
-			if err != nil {
-				return err
-			}
-			if !equal {
-				break
-			}
-			end++
+		end, err := e.nextPartitionEnd(input, plan.partition, start, cancel)
+		if err != nil {
+			return err
 		}
 		arena.partitions = append(arena.partitions, windowPartitionSpan{start: start, end: end})
 		if end-start > maxPartRows {
@@ -541,7 +492,6 @@ func (e *windowExecutor) walkParallel(
 
 	// Deterministically commit each worker's pointer-free payload slabs into
 	// writer.dst under frame.intermediate budget enforcement.
-	dst := writer.dst
 	for wi := range workers {
 		w := &arena.workers[wi]
 		payload := w.local.payload
@@ -549,29 +499,16 @@ func (e *windowExecutor) walkParallel(
 		extCur := 0
 		for pIdx, p := range w.local.patches {
 			raw := payload[p.off : p.off+p.length]
-			hasExt := p.flags&windowLocalPatchHasExt != 0
-			var dOff, dLen uint32
-			if hasExt && extCur < len(ext) && int(ext[extCur].patchIdx) == pIdx {
-				dOff = ext[extCur].dOff
-				dLen = ext[extCur].dLen
+			var extSrc []byte
+			if p.flags&windowLocalPatchHasExt != 0 && extCur < len(ext) && int(ext[extCur].patchIdx) == pIdx {
+				extSrc = payload[ext[extCur].dOff : ext[extCur].dOff+ext[extCur].dLen]
 				extCur++
 			}
-			need := int64(len(raw)) + int64(dLen)
-			if err := writer.reservePayload(need); err != nil {
+			if err := writer.commitSpoolCell(
+				int(p.column), int(p.row), p.kind, p.flags&^windowLocalPatchHasExt, p.ival, raw, extSrc,
+			); err != nil {
 				return err
 			}
-			slabID, off, rawDst := writer.allocSpan(len(raw))
-			copy(rawDst, raw)
-			sc := dst.makeCell(p.kind, len(raw) != 0, slabID, off, uint32(len(raw)))
-			sc.flags |= p.flags &^ windowLocalPatchHasExt
-			if hasExt {
-				dSlab, dSlabOff, dDst := writer.allocSpan(int(dLen))
-				copy(dDst, payload[dOff:dOff+dLen])
-				sc.ival = dst.addExtString(dSlab, dSlabOff, dLen)
-			} else {
-				sc.ival = p.ival
-			}
-			dst.columns[p.column].cells[p.row] = sc
 		}
 	}
 	return cancel.err()

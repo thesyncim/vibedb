@@ -331,186 +331,55 @@ func EvalLocalColumnBlockDictFilterSum(
 		if len(valBlocks) == 1 && valBlocks[0] != nil && valBlocks[0].Count != 0 {
 			vb = valBlocks[0]
 		}
-		if hits == card {
-			for r := 0; r < rows; r++ {
-				if uint64(codes[r]) >= uint64(card) {
-					return 0, false
-				}
-			}
-			if vb == nil {
-				return int64(rows), true
-			}
-			var s int64
-			vals := vb.Ints[:rows]
-			for _, v := range vals {
-				next := s + v
-				if ((s ^ next) & (v ^ next)) < 0 {
-					return 0, false
-				}
-				s = next
-			}
-			sums[0] = s
-			return int64(rows), true
+		var sum int64
+		count, ok = evalLocalDictFilterSumSingle(codes, card, mask, firstCode, hits, vb, &sum)
+		if ok && vb != nil {
+			sums[0] = sum
 		}
-		if hits == 1 {
-			if vb == nil {
-				for _, c := range codes {
-					if uint64(c) >= uint64(card) {
-						return 0, false
-					}
-					if c == firstCode {
-						count++
-					}
-				}
-				return count, true
+		return count, ok
+	}
+
+	return evalLocalDictFilterSumMulti(codes, card, mask, hits, valBlocks, sums)
+}
+
+func evalLocalDictFilterSumSingle(
+	codes []int64,
+	card int,
+	mask []uint64,
+	firstCode int64,
+	hits int,
+	vb *storeio.ColumnBlock,
+	outSum *int64,
+) (count int64, ok bool) {
+	rows := len(codes)
+	cardU := uint64(card)
+	if hits == card {
+		for _, c := range codes {
+			if uint64(c) >= cardU {
+				return 0, false
 			}
-			var s int64
-			vals := vb.Ints[:rows]
-			for r, c := range codes {
-				if uint64(c) >= uint64(card) {
-					return 0, false
-				}
-				if c != firstCode {
-					continue
-				}
-				v := vals[r]
-				next := s + v
-				if ((s ^ next) & (v ^ next)) < 0 {
-					return 0, false
-				}
-				s = next
-				count++
-			}
-			sums[0] = s
-			return count, true
-		}
-		if len(mask) == 1 {
-			m0 := mask[0]
-			cardU := uint64(card)
-			if vb == nil {
-				var c0, c1, c2, c3, c4, c5, c6, c7 uint64
-				var orCodes uint64
-				i := 0
-				for ; i+8 <= rows; i += 8 {
-					cw := codes[i : i+8 : i+8]
-					u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
-					u4, u5, u6, u7 := uint64(cw[4]), uint64(cw[5]), uint64(cw[6]), uint64(cw[7])
-					orCodes |= u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7
-					c0 += (m0 >> (u0 & 63)) & 1
-					c1 += (m0 >> (u1 & 63)) & 1
-					c2 += (m0 >> (u2 & 63)) & 1
-					c3 += (m0 >> (u3 & 63)) & 1
-					c4 += (m0 >> (u4 & 63)) & 1
-					c5 += (m0 >> (u5 & 63)) & 1
-					c6 += (m0 >> (u6 & 63)) & 1
-					c7 += (m0 >> (u7 & 63)) & 1
-				}
-				if orCodes < cardU {
-					count = int64(c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7)
-					for ; i < rows; i++ {
-						c := codes[i]
-						if uint64(c) >= cardU {
-							return 0, false
-						}
-						count += int64((m0 >> uint(c)) & 1)
-					}
-					return count, true
-				}
-				// Exact fallback if orCodes could mask an out-of-range code (e.g. non-pow2 card).
-				for _, c := range codes {
-					if uint64(c) >= cardU {
-						return 0, false
-					}
-					count += int64((m0 >> uint(c)) & 1)
-				}
-				return count, true
-			}
-			vals := vb.Ints[:rows]
-			// Chunk into <=16384-row segments so |sum| <= 16384 * (2^48 - 1) < 2^62
-			// when (mag >> 48) == 0, enabling branchless accumulation at any row count.
-			const chunk = 16384
-			var s int64
-			for start := 0; start < rows; start += chunk {
-				end := start + chunk
-				if end > rows {
-					end = rows
-				}
-				var s0, s1, s2, s3 int64
-				var c0, c1, c2, c3 uint64
-				var orCodes, mag uint64
-				i := start
-				for ; i+4 <= end; i += 4 {
-					cw := codes[i : i+4 : i+4]
-					vw := vals[i : i+4 : i+4]
-					u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
-					v0, v1, v2, v3 := vw[0], vw[1], vw[2], vw[3]
-					orCodes |= u0 | u1 | u2 | u3
-					mag |= uint64(v0^(v0>>63)) | uint64(v1^(v1>>63)) | uint64(v2^(v2>>63)) | uint64(v3^(v3>>63))
-					h0 := (m0 >> (u0 & 63)) & 1
-					h1 := (m0 >> (u1 & 63)) & 1
-					h2 := (m0 >> (u2 & 63)) & 1
-					h3 := (m0 >> (u3 & 63)) & 1
-					s0 += v0 & -int64(h0)
-					s1 += v1 & -int64(h1)
-					s2 += v2 & -int64(h2)
-					s3 += v3 & -int64(h3)
-					c0 += h0
-					c1 += h1
-					c2 += h2
-					c3 += h3
-				}
-				if orCodes < cardU && (mag>>48) == 0 && (uint64(s^(s>>63))>>61) == 0 {
-					chunkSum := s0 + s1 + s2 + s3
-					next := s + chunkSum
-					if ((s ^ next) & (chunkSum ^ next)) < 0 {
-						return 0, false
-					}
-					s = next
-					count += int64(c0 + c1 + c2 + c3)
-					for ; i < end; i++ {
-						c := codes[i]
-						if uint64(c) >= cardU {
-							return 0, false
-						}
-						if (m0 & (uint64(1) << uint(c))) == 0 {
-							continue
-						}
-						v := vals[i]
-						next := s + v
-						if ((s ^ next) & (v ^ next)) < 0 {
-							return 0, false
-						}
-						s = next
-						count++
-					}
-					continue
-				}
-				for r := start; r < end; r++ {
-					c := codes[r]
-					if uint64(c) >= cardU {
-						return 0, false
-					}
-					if (m0 & (uint64(1) << uint(c))) == 0 {
-						continue
-					}
-					v := vals[r]
-					next := s + v
-					if ((s ^ next) & (v ^ next)) < 0 {
-						return 0, false
-					}
-					s = next
-					count++
-				}
-			}
-			sums[0] = s
-			return count, true
 		}
 		if vb == nil {
+			return int64(rows), true
+		}
+		var s int64
+		for _, v := range vb.Ints[:rows] {
+			var addOK bool
+			s, addOK = checkedAddInt64(s, v)
+			if !addOK {
+				return 0, false
+			}
+		}
+		*outSum = s
+		return int64(rows), true
+	}
+	if hits == 1 {
+		if vb == nil {
 			for _, c := range codes {
-				if uint64(c) >= uint64(card) {
+				if uint64(c) >= cardU {
 					return 0, false
 				}
-				if (mask[c>>6] & (uint64(1) << uint(c&63))) != 0 {
+				if c == firstCode {
 					count++
 				}
 			}
@@ -519,27 +388,175 @@ func EvalLocalColumnBlockDictFilterSum(
 		var s int64
 		vals := vb.Ints[:rows]
 		for r, c := range codes {
-			if uint64(c) >= uint64(card) {
+			if uint64(c) >= cardU {
 				return 0, false
 			}
-			if (mask[c>>6] & (uint64(1) << uint(c&63))) == 0 {
+			if c != firstCode {
 				continue
 			}
-			v := vals[r]
-			next := s + v
-			if ((s ^ next) & (v ^ next)) < 0 {
+			var addOK bool
+			s, addOK = checkedAddInt64(s, vals[r])
+			if !addOK {
 				return 0, false
 			}
-			s = next
 			count++
 		}
-		sums[0] = s
+		*outSum = s
+		return count, true
+	}
+	if len(mask) == 1 {
+		return evalLocalDictSingleMask64(codes, cardU, mask[0], vb, outSum)
+	}
+	if vb == nil {
+		for _, c := range codes {
+			if uint64(c) >= cardU {
+				return 0, false
+			}
+			if (mask[c>>6] & (uint64(1) << uint(c&63))) != 0 {
+				count++
+			}
+		}
+		return count, true
+	}
+	var s int64
+	vals := vb.Ints[:rows]
+	for r, c := range codes {
+		if uint64(c) >= cardU {
+			return 0, false
+		}
+		if (mask[c>>6] & (uint64(1) << uint(c&63))) == 0 {
+			continue
+		}
+		var addOK bool
+		s, addOK = checkedAddInt64(s, vals[r])
+		if !addOK {
+			return 0, false
+		}
+		count++
+	}
+	*outSum = s
+	return count, true
+}
+
+func evalLocalDictSingleMask64(
+	codes []int64,
+	cardU uint64,
+	m0 uint64,
+	vb *storeio.ColumnBlock,
+	outSum *int64,
+) (count int64, ok bool) {
+	rows := len(codes)
+	if vb == nil {
+		var c0, c1, c2, c3, c4, c5, c6, c7 uint64
+		var orCodes uint64
+		i := 0
+		for ; i+8 <= rows; i += 8 {
+			cw := codes[i : i+8 : i+8]
+			u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
+			u4, u5, u6, u7 := uint64(cw[4]), uint64(cw[5]), uint64(cw[6]), uint64(cw[7])
+			orCodes |= u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7
+			c0 += (m0 >> (u0 & 63)) & 1
+			c1 += (m0 >> (u1 & 63)) & 1
+			c2 += (m0 >> (u2 & 63)) & 1
+			c3 += (m0 >> (u3 & 63)) & 1
+			c4 += (m0 >> (u4 & 63)) & 1
+			c5 += (m0 >> (u5 & 63)) & 1
+			c6 += (m0 >> (u6 & 63)) & 1
+			c7 += (m0 >> (u7 & 63)) & 1
+		}
+		if orCodes < cardU {
+			count = int64(c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7)
+			for ; i < rows; i++ {
+				c := codes[i]
+				if uint64(c) >= cardU {
+					return 0, false
+				}
+				count += int64((m0 >> uint(c)) & 1)
+			}
+			return count, true
+		}
+		// Exact fallback if orCodes could mask an out-of-range code (e.g. non-pow2 card).
+		for _, c := range codes {
+			if uint64(c) >= cardU {
+				return 0, false
+			}
+			count += int64((m0 >> uint(c)) & 1)
+		}
 		return count, true
 	}
 
-	// Multi-SUM path (up to 8 value columns).
+	vals := vb.Ints[:rows]
+	// Chunk into <=16384-row segments so |sum| <= 16384 * (2^48 - 1) < 2^62
+	// when (mag >> 48) == 0, enabling branchless accumulation at any row count.
+	const chunk = 16384
+	var s int64
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		var s0, s1, s2, s3 int64
+		var c0, c1, c2, c3 uint64
+		var orCodes, mag uint64
+		i := start
+		for ; i+4 <= end; i += 4 {
+			cw := codes[i : i+4 : i+4]
+			vw := vals[i : i+4 : i+4]
+			u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
+			v0, v1, v2, v3 := vw[0], vw[1], vw[2], vw[3]
+			orCodes |= u0 | u1 | u2 | u3
+			mag |= uint64(v0^(v0>>63)) | uint64(v1^(v1>>63)) | uint64(v2^(v2>>63)) | uint64(v3^(v3>>63))
+			h0 := (m0 >> (u0 & 63)) & 1
+			h1 := (m0 >> (u1 & 63)) & 1
+			h2 := (m0 >> (u2 & 63)) & 1
+			h3 := (m0 >> (u3 & 63)) & 1
+			s0 += v0 & -int64(h0)
+			s1 += v1 & -int64(h1)
+			s2 += v2 & -int64(h2)
+			s3 += v3 & -int64(h3)
+			c0 += h0
+			c1 += h1
+			c2 += h2
+			c3 += h3
+		}
+		tailStart := start
+		if orCodes < cardU && (mag>>48) == 0 && (uint64(s^(s>>63))>>61) == 0 {
+			var addOK bool
+			s, addOK = checkedAddInt64(s, s0+s1+s2+s3)
+			if !addOK {
+				return 0, false
+			}
+			count += int64(c0 + c1 + c2 + c3)
+			tailStart = i
+		}
+		for r := tailStart; r < end; r++ {
+			c := codes[r]
+			if uint64(c) >= cardU {
+				return 0, false
+			}
+			if (m0 & (uint64(1) << uint(c))) == 0 {
+				continue
+			}
+			var addOK bool
+			s, addOK = checkedAddInt64(s, vals[r])
+			if !addOK {
+				return 0, false
+			}
+			count++
+		}
+	}
+	*outSum = s
+	return count, true
+}
+
+func evalLocalDictFilterSumMulti(
+	codes []int64,
+	card int,
+	mask []uint64,
+	hits int,
+	valBlocks []*storeio.ColumnBlock,
+	sums []int64,
+) (count int64, ok bool) {
+	cardU := uint64(card)
 	for r, c := range codes {
-		if uint64(c) >= uint64(card) {
+		if uint64(c) >= cardU {
 			return 0, false
 		}
 		if hits != card && (mask[c>>6]&(uint64(1)<<uint(c&63))) == 0 {
@@ -549,12 +566,11 @@ func EvalLocalColumnBlockDictFilterSum(
 			if vb == nil || vb.Count == 0 {
 				continue
 			}
-			v := vb.Ints[r]
-			next := sums[i] + v
-			if ((sums[i] ^ next) & (v ^ next)) < 0 {
+			var addOK bool
+			sums[i], addOK = checkedAddInt64(sums[i], vb.Ints[r])
+			if !addOK {
 				return 0, false
 			}
-			sums[i] = next
 		}
 		count++
 	}

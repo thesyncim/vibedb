@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -129,15 +128,66 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 	if k == 0 {
 		return true
 	}
-	if k > fastInsertBatchInlineCap || len(outAffected) < k || len(outErrs) < k || paramCount < 1 || paramCount > DirectInsertMaxParams {
+	c, ins, ok := eligibleForDirectInsertBatch(p, ctx, k, paramCount, len(outAffected), len(outErrs))
+	if !ok {
 		return false
+	}
+	db := c.db
+
+	sc := fastInsertBatchPool.Get()
+	defer fastInsertBatchPool.Put(sc)
+
+	if !bindDirectInsertSpec(sc, ins, paramCount) {
+		return false
+	}
+
+	db.mu.RLock()
+	if db.closed || db.stageHasNonPGFTSDerivedIndexesLocked(ins.Table) {
+		db.mu.RUnlock()
+		return false
+	}
+	t := db.tables.get(ins.Table)
+	if t == nil || t.collection == nil || t.meta == nil || t.meta.Schema == nil {
+		db.mu.RUnlock()
+		return false
+	}
+	meta := t.meta
+	epoch := db.layoutEpoch.Load()
+	if !coerceDirectInsertIntArgs(c, sc, meta, epoch, rows, k) {
+		db.mu.RUnlock()
+		return false
+	}
+	sc.bind(&rows[0])
+	plan, ok := c.simpleInserts.matchOrCompileDirectPlan(&sc.spec, meta, epoch)
+	if !ok {
+		db.mu.RUnlock()
+		return false
+	}
+	limits, err := t.mutationLimits()
+	if err != nil {
+		db.mu.RUnlock()
+		return false
+	}
+	if !encodeDirectInsertBatch(sc, t, meta, plan, limits, rows, k) {
+		db.mu.RUnlock()
+		return false
+	}
+	if k == 1 && !ins.OnConflictDoNothing {
+		return execDirectInsertSingleLocked(db, t, ins, epoch, sc, plan, outAffected, outErrs)
+	}
+	return execDirectInsertMultiLocked(db, t, ins, sc, plan, k, outAffected, outErrs)
+}
+
+func eligibleForDirectInsertBatch(p *Prepared, ctx context.Context, k, paramCount, affLen, errsLen int) (*conn, *sqlast.InsertStmt, bool) {
+	if k > fastInsertBatchInlineCap || affLen < k || errsLen < k || paramCount < 1 || paramCount > DirectInsertMaxParams {
+		return nil, nil, false
 	}
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil {
-		return false
+		return nil, nil, false
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return false
+		return nil, nil, false
 	}
 	s := p.statement
 	c := p.session.conn
@@ -148,25 +198,21 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
 		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
 		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return false
+		return nil, nil, false
 	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindInsert || s.tree.Insert == nil {
-		return false
+	if s.tree == nil || s.tree.Kind != sqlast.KindInsert || s.tree.Insert == nil || c.db == nil {
+		return nil, nil, false
 	}
 	ins := s.tree.Insert
 	if ins.Returning != nil || ins.OnConflictUpdate != nil || ins.ConflictTarget != nil || len(ins.ConflictTargets) != 0 || ins.Source != nil ||
 		ins.Overriding != 0 || len(ins.Rows) != 1 || len(ins.Columns) == 0 || len(ins.Columns) > simpleInsertMaxCols ||
 		len(ins.Rows[0].Exprs) != 0 || len(ins.Rows[0].Values) != len(ins.Columns) {
-		return false
+		return nil, nil, false
 	}
-	db := c.db
-	if db == nil {
-		return false
-	}
+	return c, ins, true
+}
 
-	sc := fastInsertBatchPool.Get()
-	defer fastInsertBatchPool.Put(sc)
-
+func bindDirectInsertSpec(sc *fastInsertBatchScratch, ins *sqlast.InsertStmt, paramCount int) bool {
 	spec := &sc.spec
 	spec.table = ins.Table
 	spec.nCols = len(ins.Columns)
@@ -200,36 +246,16 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			return false
 		}
 	}
-	if bound != paramCount {
-		return false
-	}
+	return bound == paramCount
+}
 
-	db.mu.RLock()
-	if db.closed || db.stageHasNonPGFTSDerivedIndexesLocked(ins.Table) {
-		db.mu.RUnlock()
-		return false
-	}
-	t := db.tables.get(ins.Table)
-	if t == nil || t.collection == nil || t.meta == nil || t.meta.Schema == nil {
-		db.mu.RUnlock()
-		return false
-	}
-	meta := t.meta
-	// When PGv3 Parse left parameter OIDs unspecified (0), text decimal values
-	// for integer columns arrive as IsText=true. Coerce them in-place against the
-	// table schema so both typed and untyped prepared INSERTs hit the fast path.
-	epoch := db.layoutEpoch.Load()
+// When PGv3 Parse left parameter OIDs unspecified (0), text decimal values
+// for integer columns arrive as IsText=true. Coerce them in-place against the
+// table schema so both typed and untyped prepared INSERTs hit the fast path.
+func coerceDirectInsertIntArgs(c *conn, sc *fastInsertBatchScratch, meta *tableMeta, epoch *catalogLayoutEpoch, rows []DirectInsertRow, k int) bool {
+	spec := &sc.spec
 	cachedPlan := &c.simpleInserts.directPlan
-	colsMatchPlan := cachedPlan.meta == meta && cachedPlan.epoch == epoch &&
-		cachedPlan.nCols == spec.nCols && cachedPlan.table == spec.table
-	if colsMatchPlan {
-		for ci := range spec.nCols {
-			if cachedPlan.cols[ci] != spec.cols[ci] {
-				colsMatchPlan = false
-				break
-			}
-		}
-	}
+	colsMatchPlan := directPlanMatchesCols(cachedPlan, spec, meta, epoch)
 	for i := range spec.nCols {
 		param := sc.params[i]
 		if param < 0 || !rows[0].Args[param].IsText {
@@ -256,93 +282,55 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			}
 			v, perr := strconv.ParseInt(byteview.String(arg.TextVal), 10, 64)
 			if perr != nil {
-				db.mu.RUnlock()
 				return false
 			}
 			*arg = DirectInsertArg{IntVal: v}
 		}
 	}
-	sc.bind(&rows[0])
-	plan, ok := c.simpleInserts.matchOrCompileDirectPlan(spec, meta, epoch)
-	if !ok {
-		db.mu.RUnlock()
-		return false
-	}
-	limits, err := t.mutationLimits()
-	if err != nil {
-		db.mu.RUnlock()
-		return false
-	}
-	col := t.collection
-	vrtSchema := col.TypedTupleSchema()
-	hasGen := plan.hasGen
+	return true
+}
 
+func appendArenaSlice(arena []byte, start int, out []byte) []byte {
+	if cap(arena)-start >= len(out) && len(out) > 0 && &out[0] == &arena[start:cap(arena)][0] {
+		return arena[:start+len(out)]
+	}
+	return append(arena[:start], out...)
+}
+
+func encodeDirectInsertBatch(sc *fastInsertBatchScratch, t *table, meta *tableMeta, plan *simpleInsertDirectPlan, limits durable.Options, rows []DirectInsertRow, k int) bool {
+	spec := &sc.spec
+	vrtSchema := t.collection.TypedTupleSchema()
+	hasGen := plan.hasGen
 	docArena := sc.docArena[:0]
 	keyArena := sc.keyArena[:0]
 	tsvArena := sc.tsvArena[:0]
 	for r := range k {
-		if sc.bind(&rows[r]); !plan.accepts(spec) {
-			db.mu.RUnlock()
-			return false
-		}
-		var tsvFmt []byte
-		if hasGen {
-			tsv := &sc.tsv[r]
-			pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
-			tsvStart := len(tsvArena)
-			tsvArena = pgfts.FormatTSVectorAppend(tsvArena, tsv)
-			tsvFmt = tsvArena[tsvStart:]
-			if !plainInsertText(tsvFmt) {
-				sc.tsvArena = tsvArena
-				db.mu.RUnlock()
-				return false
-			}
-		}
+		sc.bind(&rows[r])
 		docStart := len(docArena)
 		keyStart := len(keyArena)
-		var isVRT bool
-		if vrtSchema != nil {
-			var docOut, keyOut []byte
-			var encOK bool
-			docOut, keyOut, encOK = encodeSimpleInsertVRT1(docArena[docStart:], keyArena[keyStart:], vrtSchema, spec, plan, tsvFmt, meta.PrimaryKey)
-			if encOK {
-				isVRT = true
-				if cap(docArena)-docStart >= len(docOut) && len(docOut) > 0 && &docOut[0] == &docArena[docStart:cap(docArena)][0] {
-					docArena = docArena[:docStart+len(docOut)]
-				} else {
-					docArena = append(docArena[:docStart], docOut...)
-				}
-				if cap(keyArena)-keyStart >= len(keyOut) && len(keyOut) > 0 && &keyOut[0] == &keyArena[keyStart:cap(keyArena)][0] {
-					keyArena = keyArena[:keyStart+len(keyOut)]
-				} else {
-					keyArena = append(keyArena[:keyStart], keyOut...)
-				}
-			}
+		tsvStart := len(tsvArena)
+		var tsvDst *pgfts.TSVector
+		if hasGen {
+			tsvDst = &sc.tsv[r]
 		}
-		if !isVRT {
-			docArena = appendSimpleInsertJSONDoc(docArena, spec, plan, tsvFmt)
-			keyOut, _, kerr := appendDocumentKey(keyArena[keyStart:], docArena[docStart:], meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-			if kerr != nil {
-				db.mu.RUnlock()
-				return false
-			}
-			if cap(keyArena)-keyStart >= len(keyOut) && len(keyOut) > 0 && &keyOut[0] == &keyArena[keyStart:cap(keyArena)][0] {
-				keyArena = keyArena[:keyStart+len(keyOut)]
-			} else {
-				keyArena = append(keyArena[:keyStart], keyOut...)
-			}
+		docOut, keyOut, tsvOut, nTyped, encOK, encErr := encodeDirectInsertRow(
+			docArena[docStart:], keyArena[keyStart:], tsvArena[tsvStart:],
+			t, vrtSchema, spec, plan, tsvDst, meta.PrimaryKey, limits, &sc.typedCols[r],
+		)
+		if hasGen {
+			tsvArena = appendArenaSlice(tsvArena, tsvStart, tsvOut)
 		}
-		docLen := len(docArena) - docStart
-		keyLen := len(keyArena) - keyStart
-		if docLen > limits.MaxDocumentBytes || keyLen > limits.MaxKeyBytes {
-			db.mu.RUnlock()
+		if !encOK || encErr != nil {
+			sc.tsvArena = tsvArena
 			return false
 		}
+		docArena = appendArenaSlice(docArena, docStart, docOut)
+		keyArena = appendArenaSlice(keyArena, keyStart, keyOut)
 		sc.docOff[r] = docStart
-		sc.docLen[r] = docLen
+		sc.docLen[r] = len(docArena) - docStart
 		sc.keyOff[r] = keyStart
-		sc.keyLen[r] = keyLen
-		sc.typedCnt[r] = fillSimpleInsertTypedCols(&sc.typedCols[r], spec, plan, tsvFmt)
+		sc.keyLen[r] = len(keyArena) - keyStart
+		sc.typedCnt[r] = nTyped
 	}
 	sc.docArena = docArena
 	sc.keyArena = keyArena
@@ -354,7 +342,6 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		ks := byteview.String(kb)
 		for prev := range r {
 			if sc.keyStrs[prev] == ks {
-				db.mu.RUnlock()
 				return false
 			}
 		}
@@ -365,98 +352,44 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			TypedCols: sc.typedCols[r][:sc.typedCnt[r]],
 		}
 	}
+	return true
+}
 
-	if k == 1 && !ins.OnConflictDoNothing {
-		entry := &sc.entries[0]
-		if t.directCombiner.shouldQueue(t) {
-			req := directWriteReqPool.Get()
-			req.kind = directWriteInsert
-			req.tableName = ins.Table
-			req.epoch = epoch
-			req.key = entry.Key
-			req.doc = entry.Doc
-			req.typedCols = entry.TypedCols
-			req.hasGen = plan.hasGen
-			req.genColPath = plan.genColPath
-			if plan.hasGen {
-				req.tsv = &sc.tsv[0]
-			}
-			_, _, retry, derr := db.submitDirectWrite(t, req)
-			if retry {
-				return false
-			}
-			if derr != nil {
-				outAffected[0] = 0
-				outErrs[0] = mapDurableUniqueConstraintError(derr)
-				return true
-			}
-			outAffected[0] = 1
-			outErrs[0] = nil
-			return true
-		}
-		// shouldQueue succeeded in t.claim.TryLock(); hold table directly.
-		db.mu.list(t.collection)
-		t.collection.HoldAcks()
-		drainNow := false
-		found, err := col.LatestContainsKey(entry.Key)
-		if err == nil && found {
-			err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, entry.Key)
-		}
-		if err == nil {
-			before := col.LatestGeneration()
-			_, err = col.PutWithTypedColumns(entry.Key, entry.Doc, entry.TypedCols)
-			if collectionMutationPublished(col, before, err) {
-				if !t.conflicts.recordWriteNoActiveAtomic() {
-					drainNow = db.enqueuePendingConflict(t, entry.Key, nil, 0)
-				}
-				if plan.hasGen {
-					db.pgftsOnPutNewTSVLocked(ins.Table, t, entry.Key, plan.genColPath, &sc.tsv[0], entry.Doc)
-				} else {
-					db.pgftsOnPutNewTSVLocked(ins.Table, t, entry.Key, "", nil, entry.Doc)
-				}
-			}
-		}
-		ack := t.releaseTable()
-		db.mu.RUnlock()
-		if drainNow {
-			db.mu.Lock()
-			db.drainPendingConflictsLocked()
-			db.mu.Unlock()
-		}
-		if ackErr := ack.Wait(); err == nil {
-			err = ackErr
-		}
-		if err != nil {
-			outAffected[0] = 0
-			outErrs[0] = mapDurableUniqueConstraintError(err)
-			return true
-		}
-		outAffected[0] = 1
-		outErrs[0] = nil
+func execDirectInsertSingleLocked(db *database, t *table, ins *sqlast.InsertStmt, epoch *catalogLayoutEpoch, sc *fastInsertBatchScratch, plan *simpleInsertDirectPlan, outAffected []int64, outErrs []error) bool {
+	entry := &sc.entries[0]
+	var tsv *pgfts.TSVector
+	if plan.hasGen {
+		tsv = &sc.tsv[0]
+	}
+	retry, err := execDirectInsertSingleRLock(
+		db, t, ins.Table, epoch, entry.Key, entry.Doc, entry.TypedCols,
+		plan.hasGen, plan.genColPath, tsv,
+	)
+	if retry {
+		return false
+	}
+	if err != nil {
+		outAffected[0], outErrs[0] = 0, err
 		return true
 	}
+	outAffected[0], outErrs[0] = 1, nil
+	return true
+}
 
+func execDirectInsertMultiLocked(db *database, t *table, ins *sqlast.InsertStmt, sc *fastInsertBatchScratch, plan *simpleInsertDirectPlan, k int, outAffected []int64, outErrs []error) bool {
+	col := t.collection
 	db.claimTable(t)
 	candKeys := sc.keysBuf[:k]
 	for r := range k {
 		candKeys[r] = sc.entries[r].Key
 	}
 	foundBuf := sc.foundBuf[:k]
-	if err := col.LatestContainsKeys(candKeys, foundBuf); err != nil {
+	hasDup, err := checkNoExistingKeys(col, candKeys, foundBuf)
+	if err != nil || (!ins.OnConflictDoNothing && hasDup) {
 		ack := t.releaseTable()
 		db.mu.RUnlock()
 		_ = ack.Wait() // nothing was written
 		return false
-	}
-	if !ins.OnConflictDoNothing {
-		for r := range k {
-			if foundBuf[r] {
-				ack := t.releaseTable()
-				db.mu.RUnlock()
-				_ = ack.Wait() // nothing was written
-				return false
-			}
-		}
 	}
 	entries := sc.entries[:0]
 	for r := range k {

@@ -106,6 +106,204 @@ func (out *joinStepEval) evaluateWithSets(
 	return out.evaluateWithIncumbent(arena, leftRef, rightRef, leftSet, rightSet, joinType, preds, relations, cfg, obj, incEval)
 }
 
+type joinEvalCtx struct {
+	leftRef, rightRef joinNodeRef
+	left, right       *JoinTreeNode
+	joinType          JoinType
+	relations         []JoinRelationSpec
+	cfg               CostConfig
+	obj               Objective
+	outRows           float64
+	lBytes, rBytes    float64
+	isDistributed     bool
+	maxShards         uint32
+	crossPenalty      float64
+	colocated         bool
+	hasBest           bool
+	best              joinStepEval
+}
+
+func (ctx *joinEvalCtx) considerCost(
+	lChild, rChild joinNodeRef,
+	strategy JoinStrategy,
+	totalCost Cost,
+	outDist Distribution,
+	outDistCols, outOrdering []string,
+	buildRight bool,
+) {
+	score := ctx.obj.scoreNormalized(totalCost)
+	if math.IsNaN(score) {
+		return
+	}
+	if ctx.hasBest && !betterJoinMetrics(score, totalCost.Network, strategy, ctx.best.score, ctx.best.cost.Network, ctx.best.strategy) {
+		return
+	}
+	ctx.hasBest = true
+	ctx.best.left = lChild
+	ctx.best.right = rChild
+	ctx.best.strategy = strategy
+	ctx.best.cost = totalCost
+	ctx.best.score = score
+	ctx.best.outDist = outDist
+	ctx.best.outDistCols.set(outDistCols)
+	ctx.best.outOrdering.set(outOrdering)
+	ctx.best.buildRight = buildRight
+}
+
+func (ctx *joinEvalCtx) consider(strategy JoinStrategy, stepCost Cost, outDist Distribution, outDistCols, outOrdering []string, buildRight bool) {
+	ctx.considerCost(ctx.leftRef, ctx.rightRef, strategy, ctx.left.Cost.Plus(ctx.right.Cost).Plus(stepCost), outDist, outDistCols, outOrdering, buildRight)
+}
+
+func (ctx *joinEvalCtx) considerBroadcast(bcast, probe *JoinTreeNode, bBytes float64, strategy JoinStrategy, buildRight bool) {
+	cfg := ctx.cfg
+	if bBytes > cfg.MaxBroadcastBytes && bcast.OutputDist.Kind != DistributionReplicated {
+		return
+	}
+	netFanout := max(1.0, float64(max(1, probe.OutputDist.Partitions)))
+	rpcStartup := cfg.NetworkRPCRoundTrip
+	if bcast.OutputDist.Kind == DistributionReplicated {
+		netFanout, rpcStartup = 0, 0
+	}
+	bcastMem := bcast.EstimatedRows * (bcast.RowBytes + 32)
+	bSpillIO, bSpillCPU := cfg.spillPenalty(bcastMem)
+	ctx.consider(
+		strategy,
+		Cost{
+			Startup: rpcStartup + bcast.EstimatedRows*cfg.HashBuildRowCPU,
+			CPU:     bcast.EstimatedRows*cfg.HashBuildRowCPU + probe.EstimatedRows*cfg.HashProbeRowCPU + ctx.outRows*0.2 + bSpillCPU + ctx.crossPenalty,
+			IO:      bSpillIO,
+			Network: bBytes * netFanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty,
+			Memory:  bcastMem,
+		},
+		probe.OutputDist, probe.OutputDistCols, nil, buildRight,
+	)
+}
+
+func (ctx *joinEvalCtx) evalDistributed(leftKeys, rightKeys []string, buildRight bool, hashStartup, hashCPU, hashIO, hashMem float64) {
+	left, right, cfg := ctx.left, ctx.right, ctx.cfg
+	if ctx.colocated {
+		ctx.consider(
+			JoinStrategyColocated,
+			Cost{Startup: hashStartup, CPU: hashCPU, IO: hashIO, Memory: hashMem},
+			left.OutputDist, left.OutputDistCols, nil, buildRight,
+		)
+	}
+	if ctx.joinType != JoinRight && ctx.joinType != JoinFull {
+		ctx.considerBroadcast(right, left, ctx.rBytes, JoinStrategyBroadcastRight, true)
+	}
+	if ctx.joinType == JoinInner || ctx.joinType == JoinCross || ctx.joinType == JoinRight {
+		ctx.considerBroadcast(left, right, ctx.lBytes, JoinStrategyBroadcastLeft, false)
+	}
+	if len(leftKeys) == 0 {
+		netBytes := min(ctx.lBytes, ctx.rBytes) * float64(ctx.maxShards)
+		ctx.consider(
+			JoinStrategyNestedLoop,
+			Cost{
+				Startup: cfg.NetworkRPCRoundTrip,
+				CPU:     left.EstimatedRows*right.EstimatedRows*cfg.FilterEvalCPU + ctx.crossPenalty,
+				Network: netBytes * cfg.NetworkByteCost,
+				Memory:  min(ctx.lBytes, ctx.rBytes),
+			},
+			left.OutputDist, left.OutputDistCols, nil, buildRight,
+		)
+		return
+	}
+	// Check partial alignment: keep an already-aligned side local and shuffle only the other.
+	netBytes := ctx.lBytes + ctx.rBytes
+	outCols := leftKeys
+	if left.OutputDist.Kind == DistributionHash && left.OutputDist.Partitions == ctx.maxShards &&
+		joinKeysCover(left.OutputDistCols, leftKeys) && ctx.rBytes < netBytes {
+		netBytes, outCols = ctx.rBytes, left.OutputDistCols
+	}
+	if right.OutputDist.Kind == DistributionHash && right.OutputDist.Partitions == ctx.maxShards &&
+		joinKeysCover(right.OutputDistCols, rightKeys) && ctx.lBytes < netBytes {
+		netBytes, outCols = ctx.lBytes, right.OutputDistCols
+	}
+	ctx.consider(
+		JoinStrategyShuffle,
+		Cost{
+			Startup: cfg.NetworkRPCRoundTrip + hashStartup,
+			CPU:     hashCPU + (left.EstimatedRows+right.EstimatedRows)*0.3,
+			IO:      hashIO,
+			Network: netBytes * cfg.NetworkByteCost,
+			Memory:  hashMem,
+		},
+		Distribution{Kind: DistributionHash, Partitions: ctx.maxShards},
+		outCols, nil, buildRight,
+	)
+}
+
+func (ctx *joinEvalCtx) evalMerge(leftKeys, rightKeys []string) {
+	left, right := ctx.left, ctx.right
+	if len(left.OutputOrdering) == 0 || len(right.OutputOrdering) == 0 || len(leftKeys) == 0 ||
+		(ctx.isDistributed && !ctx.colocated) ||
+		!orderingMatchesJoinKeys(left.OutputOrdering, leftKeys) ||
+		!orderingMatchesJoinKeys(right.OutputOrdering, rightKeys) {
+		return
+	}
+	var mergeOrd []string
+	switch ctx.joinType {
+	case JoinInner, JoinLeft, JoinSemi, JoinAnti:
+		mergeOrd = left.OutputOrdering
+	case JoinRight:
+		mergeOrd = right.OutputOrdering
+	}
+	outDist := Distribution{Kind: DistributionSingleton, Partitions: 1}
+	var outDistCols []string
+	if ctx.colocated {
+		outDist, outDistCols = left.OutputDist, left.OutputDistCols
+	}
+	ctx.consider(
+		JoinStrategyMerge,
+		Cost{
+			CPU:    (left.EstimatedRows+right.EstimatedRows)*ctx.cfg.MergeJoinRowCPU + ctx.outRows*0.2,
+			Memory: (left.RowBytes + right.RowBytes) * 64,
+		},
+		outDist, outDistCols, mergeOrd, false,
+	)
+}
+
+func (ctx *joinEvalCtx) evalINLJ(outer, inner *JoinTreeNode, innerKeys []string, swapForCanonical bool) {
+	if !inner.IsLeaf || len(innerKeys) == 0 || inner.RelIdx < 0 || inner.RelIdx >= len(ctx.relations) {
+		return
+	}
+	spec := ctx.relations[inner.RelIdx]
+	if len(spec.Indexes) == 0 {
+		return
+	}
+	matchedIdx, ok := bestCoveringJoinIndex(spec.Indexes, innerKeys)
+	if !ok {
+		return
+	}
+	baseInnerRows := max(inner.EstimatedRows, relationBaseRows(spec))
+	matchesPerProbe := max(1.0, ctx.outRows/max(1.0, outer.EstimatedRows))
+	if matchedIdx.Unique && joinKeysCover(matchedIdx.Columns, innerKeys) {
+		matchesPerProbe = 1.0
+	}
+	lookupNet, lookupStartup := 0.0, 0.0
+	if ctx.isDistributed {
+		lookupNet = outer.EstimatedRows * matchesPerProbe * inner.RowBytes * ctx.cfg.NetworkByteCost * 0.25
+		lookupStartup = ctx.cfg.NetworkRPCRoundTrip * 0.5
+	}
+	probeCPU := outer.EstimatedRows * (ctx.cfg.IndexProbeCPU*math.Log2(max(2, baseInnerRows)) + (matchesPerProbe-1.0)*0.5)
+	probeIO := outer.EstimatedRows * ctx.cfg.RandomPageIO * (0.35 + 0.15*(matchesPerProbe-1.0))
+	lChild, rChild := ctx.leftRef, ctx.rightRef
+	if swapForCanonical {
+		lChild, rChild = ctx.rightRef, ctx.leftRef
+	}
+	ctx.considerCost(
+		lChild, rChild, JoinStrategyIndexNestedLoop,
+		outer.Cost.Plus(Cost{
+			Startup: lookupStartup,
+			CPU:     probeCPU + ctx.outRows*0.2,
+			IO:      probeIO,
+			Network: lookupNet,
+			Memory:  inner.RowBytes * 64,
+		}),
+		outer.OutputDist, outer.OutputDistCols, outer.OutputOrdering, false,
+	)
+}
+
 func (out *joinStepEval) evaluateWithIncumbent(
 	arena *joinNodeArena,
 	leftRef, rightRef joinNodeRef,
@@ -130,8 +328,6 @@ func (out *joinStepEval) evaluateWithIncumbent(
 
 	var lKeyBuf, rKeyBuf [4]string
 	leftKeys, rightKeys := appendSideJoinKeyNamesSets(lKeyBuf[:0], rKeyBuf[:0], preds, leftSet, rightSet)
-	lBytes := left.EstimatedRows * left.RowBytes
-	rBytes := right.EstimatedRows * right.RowBytes
 	isDistributed := left.OutputDist.Partitions > 1 || right.OutputDist.Partitions > 1
 	maxShards := max(uint32(1), max(left.OutputDist.Partitions, right.OutputDist.Partitions))
 	crossPenalty := 0.0
@@ -139,279 +335,64 @@ func (out *joinStepEval) evaluateWithIncumbent(
 		crossPenalty = 1e6
 	}
 
-	// Spill-aware build-side choice for local and partitioned hash joins.
 	buildRight, hashStartup, hashCPU, hashIO, hashMem := chooseHashBuildSide(
 		left.EstimatedRows, left.RowBytes,
 		right.EstimatedRows, right.RowBytes,
 		outRows, joinType, maxShards, cfg, obj,
 	)
-	localBuildRight, localStartup, localCPU, localIO, localMem := buildRight, hashStartup, hashCPU, hashIO, hashMem
-	if maxShards > 1 && !isDistributed {
-		localBuildRight, localStartup, localCPU, localIO, localMem = chooseHashBuildSide(
-			left.EstimatedRows, left.RowBytes,
-			right.EstimatedRows, right.RowBytes,
-			outRows, joinType, 1, cfg, obj,
-		)
+
+	ctx := joinEvalCtx{
+		leftRef: leftRef, rightRef: rightRef,
+		left: left, right: right,
+		joinType: joinType, relations: relations, cfg: cfg, obj: obj,
+		outRows:       outRows,
+		lBytes:        left.EstimatedRows * left.RowBytes,
+		rBytes:        right.EstimatedRows * right.RowBytes,
+		isDistributed: isDistributed, maxShards: maxShards, crossPenalty: crossPenalty,
+		colocated: isDistributed && len(leftKeys) > 0 &&
+			left.OutputDist.Kind == DistributionHash && right.OutputDist.Kind == DistributionHash &&
+			left.OutputDist.Partitions == right.OutputDist.Partitions &&
+			distKeysAligned(left.OutputDistCols, leftKeys, right.OutputDistCols, rightKeys),
+		best: joinStepEval{joinType: joinType, outRows: outRows, outWidth: outWidth},
 	}
 
-	hasBest := false
-	var best joinStepEval
-	best.joinType = joinType
-	best.outRows = outRows
-	best.outWidth = outWidth
-
-	considerCost := func(
-		lChild, rChild joinNodeRef,
-		strategy JoinStrategy,
-		totalCost Cost,
-		outDist Distribution,
-		outDistCols []string,
-		outOrdering []string,
-		br bool,
-	) {
-		score := obj.scoreNormalized(totalCost)
-		if math.IsNaN(score) {
-			return
-		}
-		if hasBest && !betterJoinMetrics(score, totalCost.Network, strategy, best.score, best.cost.Network, best.strategy) {
-			return
-		}
-		hasBest = true
-		best.left = lChild
-		best.right = rChild
-		best.strategy = strategy
-		best.cost = totalCost
-		best.score = score
-		best.outDist = outDist
-		best.outDistCols.set(outDistCols)
-		best.outOrdering.set(outOrdering)
-		best.buildRight = br
-	}
-	consider := func(
-		strategy JoinStrategy,
-		stepCost Cost,
-		outDist Distribution,
-		outDistCols []string,
-		outOrdering []string,
-		br bool,
-	) {
-		considerCost(leftRef, rightRef, strategy, left.Cost.Plus(right.Cost).Plus(stepCost), outDist, outDistCols, outOrdering, br)
-	}
-
-	colocated := isDistributed && len(leftKeys) > 0 &&
-		left.OutputDist.Kind == DistributionHash && right.OutputDist.Kind == DistributionHash &&
-		left.OutputDist.Partitions == right.OutputDist.Partitions &&
-		distKeysAligned(left.OutputDistCols, leftKeys, right.OutputDistCols, rightKeys)
-
-	// Strategy 1: Local Hash Join (when both sides are Singleton).
 	if !isDistributed {
-		consider(
+		localBuildRight, localStartup, localCPU, localIO, localMem := buildRight, hashStartup, hashCPU, hashIO, hashMem
+		if maxShards > 1 {
+			localBuildRight, localStartup, localCPU, localIO, localMem = chooseHashBuildSide(
+				left.EstimatedRows, left.RowBytes,
+				right.EstimatedRows, right.RowBytes,
+				outRows, joinType, 1, cfg, obj,
+			)
+		}
+		ctx.consider(
 			JoinStrategyHashLocal,
 			Cost{Startup: localStartup, CPU: localCPU + crossPenalty, IO: localIO, Memory: localMem},
-			Distribution{Kind: DistributionSingleton, Partitions: 1},
-			nil,
-			nil,
-			localBuildRight,
+			Distribution{Kind: DistributionSingleton, Partitions: 1}, nil, nil, localBuildRight,
 		)
 	} else {
-		// Strategy 2: Colocated Hash Join (zero network shuffle when both sides
-		// are hash-partitioned on matching equijoin keys with same shard count!).
-		if colocated {
-			consider(
-				JoinStrategyColocated,
-				Cost{Startup: hashStartup, CPU: hashCPU, IO: hashIO, Memory: hashMem},
-				left.OutputDist,
-				left.OutputDistCols,
-				nil,
-				buildRight,
-			)
-		}
-
-		// Strategy 3/4: Broadcast Right (valid for Inner, Cross, Left, Semi, Anti)
-		// and Broadcast Left (valid for Inner, Cross, Right).
-		considerBroadcast := func(bcast, probe *JoinTreeNode, bBytes float64, strategy JoinStrategy, buildRight bool) {
-			if bBytes > cfg.MaxBroadcastBytes && bcast.OutputDist.Kind != DistributionReplicated {
-				return
-			}
-			netFanout := max(1.0, float64(max(1, probe.OutputDist.Partitions)))
-			rpcStartup := cfg.NetworkRPCRoundTrip
-			if bcast.OutputDist.Kind == DistributionReplicated {
-				netFanout, rpcStartup = 0, 0
-			}
-			netCost := bBytes * netFanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty
-			bcastMem := bcast.EstimatedRows * (bcast.RowBytes + 32)
-			bSpillIO, bSpillCPU := cfg.spillPenalty(bcastMem)
-			consider(
-				strategy,
-				Cost{
-					Startup: rpcStartup + bcast.EstimatedRows*cfg.HashBuildRowCPU,
-					CPU:     bcast.EstimatedRows*cfg.HashBuildRowCPU + probe.EstimatedRows*cfg.HashProbeRowCPU + outRows*0.2 + bSpillCPU + crossPenalty,
-					IO:      bSpillIO,
-					Network: netCost,
-					Memory:  bcastMem,
-				},
-				probe.OutputDist, probe.OutputDistCols, nil, buildRight,
-			)
-		}
-		if joinType != JoinRight && joinType != JoinFull {
-			considerBroadcast(right, left, rBytes, JoinStrategyBroadcastRight, true)
-		}
-		if joinType == JoinInner || joinType == JoinCross || joinType == JoinRight {
-			considerBroadcast(left, right, lBytes, JoinStrategyBroadcastLeft, false)
-		}
-
-		// Strategy 5: Shuffle / Repartition Hash Join.
-		// Check partial alignment: if either side is already hash-partitioned on a
-		// non-empty subset of the equijoin keys at maxShards, keep that side local
-		// and shuffle only the other side on the matching key subset!
-		if len(leftKeys) > 0 {
-			netBytes := lBytes + rBytes
-			outCols := leftKeys
-			if left.OutputDist.Kind == DistributionHash && left.OutputDist.Partitions == maxShards &&
-				joinKeysCover(left.OutputDistCols, leftKeys) {
-				if rBytes < netBytes {
-					netBytes = rBytes
-					outCols = left.OutputDistCols
-				}
-			}
-			if right.OutputDist.Kind == DistributionHash && right.OutputDist.Partitions == maxShards &&
-				joinKeysCover(right.OutputDistCols, rightKeys) {
-				if lBytes < netBytes {
-					netBytes = lBytes
-					outCols = right.OutputDistCols
-				}
-			}
-			outDist := Distribution{Kind: DistributionHash, Partitions: maxShards}
-			consider(
-				JoinStrategyShuffle,
-				Cost{
-					Startup: cfg.NetworkRPCRoundTrip + hashStartup,
-					CPU:     hashCPU + (left.EstimatedRows+right.EstimatedRows)*0.3,
-					IO:      hashIO,
-					Network: netBytes * cfg.NetworkByteCost,
-					Memory:  hashMem,
-				},
-				outDist,
-				outCols,
-				nil,
-				buildRight,
-			)
-		} else {
-			// Distributed cross-product fallback: gather/broadcast smaller side.
-			netBytes := min(lBytes, rBytes) * float64(maxShards)
-			consider(
-				JoinStrategyNestedLoop,
-				Cost{
-					Startup: cfg.NetworkRPCRoundTrip,
-					CPU:     left.EstimatedRows*right.EstimatedRows*cfg.FilterEvalCPU + crossPenalty,
-					Network: netBytes * cfg.NetworkByteCost,
-					Memory:  min(lBytes, rBytes),
-				},
-				left.OutputDist,
-				left.OutputDistCols,
-				nil,
-				buildRight,
-			)
-		}
+		ctx.evalDistributed(leftKeys, rightKeys, buildRight, hashStartup, hashCPU, hashIO, hashMem)
+	}
+	ctx.evalMerge(leftKeys, rightKeys)
+	if joinType == JoinInner || joinType == JoinLeft || joinType == JoinSemi || joinType == JoinAnti {
+		ctx.evalINLJ(left, right, rightKeys, false)
+	}
+	if joinType == JoinInner || joinType == JoinRight {
+		ctx.evalINLJ(right, left, leftKeys, joinType == JoinInner)
 	}
 
-	// Strategy 6: Merge Join when both inputs are already sorted on equijoin keys
-	// and execute locally or colocated (zero hash-build startup/memory, preserves ordering).
-	if len(left.OutputOrdering) > 0 && len(right.OutputOrdering) > 0 && len(leftKeys) > 0 && (!isDistributed || colocated) &&
-		orderingMatchesJoinKeys(left.OutputOrdering, leftKeys) &&
-		orderingMatchesJoinKeys(right.OutputOrdering, rightKeys) {
-		var mergeOrd []string
-		switch joinType {
-		case JoinInner, JoinLeft, JoinSemi, JoinAnti:
-			mergeOrd = left.OutputOrdering
-		case JoinRight:
-			mergeOrd = right.OutputOrdering
-		}
-		outDist := Distribution{Kind: DistributionSingleton, Partitions: 1}
-		var outDistCols []string
-		if colocated {
-			outDist = left.OutputDist
-			outDistCols = left.OutputDistCols
-		}
-		consider(
-			JoinStrategyMerge,
-			Cost{
-				Startup: 0,
-				CPU:     (left.EstimatedRows+right.EstimatedRows)*cfg.MergeJoinRowCPU + outRows*0.2,
-				Memory:  (left.RowBytes + right.RowBytes) * 64,
-			},
-			outDist,
-			outDistCols,
-			mergeOrd,
-			false,
-		)
-	}
-
-	// Strategy 7: Symmetric Index Nested-Loop / Lookup Join.
-	// - Right as indexed inner is valid ONLY for Inner, Left, Semi, Anti (never Right/Full).
-	// - Left as indexed inner is valid ONLY for Inner (swapped children) and Right.
-	evalINLJ := func(outer, inner *JoinTreeNode, innerKeys []string, swapForCanonical bool) {
-		if !inner.IsLeaf || len(innerKeys) == 0 || inner.RelIdx < 0 || inner.RelIdx >= len(relations) {
-			return
-		}
-		matchedIdx, ok := bestCoveringJoinIndex(relations[inner.RelIdx].Indexes, innerKeys)
-		if !ok {
-			return
-		}
-		baseInnerRows := max(inner.EstimatedRows, relationBaseRows(relations[inner.RelIdx]))
-		matchesPerProbe := max(1.0, outRows/max(1.0, outer.EstimatedRows))
-		if matchedIdx.Unique && joinKeysCover(matchedIdx.Columns, innerKeys) {
-			matchesPerProbe = 1.0
-		}
-		lookupNet := 0.0
-		lookupStartup := 0.0
-		if isDistributed {
-			lookupNet = outer.EstimatedRows * matchesPerProbe * inner.RowBytes * cfg.NetworkByteCost * 0.25
-			lookupStartup = cfg.NetworkRPCRoundTrip * 0.5
-		}
-		probeCPU := outer.EstimatedRows * (cfg.IndexProbeCPU*math.Log2(max(2, baseInnerRows)) + (matchesPerProbe-1.0)*0.5)
-		probeIO := outer.EstimatedRows * cfg.RandomPageIO * (0.35 + 0.15*(matchesPerProbe-1.0))
-		inlCost := outer.Cost.Plus(Cost{
-			Startup: lookupStartup,
-			CPU:     probeCPU + outRows*0.2,
-			IO:      probeIO,
-			Network: lookupNet,
-			Memory:  inner.RowBytes * 64,
-		})
-		lChild, rChild := leftRef, rightRef
-		if swapForCanonical {
-			lChild, rChild = rightRef, leftRef
-		}
-		considerCost(
-			lChild, rChild,
-			JoinStrategyIndexNestedLoop,
-			inlCost,
-			outer.OutputDist,
-			outer.OutputDistCols,
-			outer.OutputOrdering,
-			false,
-		)
-	}
-	if right.IsLeaf && len(rightKeys) > 0 && right.RelIdx >= 0 && right.RelIdx < len(relations) && len(relations[right.RelIdx].Indexes) > 0 &&
-		(joinType == JoinInner || joinType == JoinLeft || joinType == JoinSemi || joinType == JoinAnti) {
-		evalINLJ(left, right, rightKeys, false)
-	}
-	if left.IsLeaf && len(leftKeys) > 0 && left.RelIdx >= 0 && left.RelIdx < len(relations) && len(relations[left.RelIdx].Indexes) > 0 {
-		if joinType == JoinInner {
-			evalINLJ(right, left, leftKeys, true)
-		} else if joinType == JoinRight {
-			evalINLJ(right, left, leftKeys, false)
-		}
-	}
-
-	if !hasBest {
+	if !ctx.hasBest {
 		return false
 	}
-	if incumbent != nil && !betterJoinMetrics(best.score, best.cost.Network, best.strategy, incumbent.score, incumbent.cost.Network, incumbent.strategy) {
+	if incumbent != nil && !betterJoinMetrics(ctx.best.score, ctx.best.cost.Network, ctx.best.strategy, incumbent.score, incumbent.cost.Network, incumbent.strategy) {
 		return false
 	}
-	*out = best
+	*out = ctx.best
 	return true
+}
+
+func preferLeftHashBuild(scoreL, scoreR, lRows, rRows float64) bool {
+	return scoreL < scoreR*(1.0-joinCostTieEpsilon) || (math.Abs(scoreL-scoreR) <= max(1.0, scoreR)*joinCostTieEpsilon && lRows < rRows)
 }
 
 func chooseHashBuildSide(
@@ -435,7 +416,7 @@ func chooseHashBuildSide(
 	if memR <= cfg.WorkMemBytes && memL <= cfg.WorkMemBytes {
 		scoreR := stR*obj.StartupWeight + cpuR*obj.CPUWeight + memR*obj.MemoryWeight
 		scoreL := stL*obj.StartupWeight + cpuL*obj.CPUWeight + memL*obj.MemoryWeight
-		if scoreL < scoreR*(1.0-joinCostTieEpsilon) || (math.Abs(scoreL-scoreR) <= max(1.0, scoreR)*joinCostTieEpsilon && lRows < rRows) {
+		if preferLeftHashBuild(scoreL, scoreR, lRows, rRows) {
 			return false, stL, cpuL, 0, memL
 		}
 		return true, stR, cpuR, 0, memR
@@ -448,7 +429,7 @@ func chooseHashBuildSide(
 	cpuL += spCPUL
 	scoreL := obj.scoreNormalized(Cost{Startup: stL, CPU: cpuL, IO: spIOL, Memory: memL})
 
-	if scoreL < scoreR*(1.0-joinCostTieEpsilon) || (math.Abs(scoreL-scoreR) <= max(1.0, scoreR)*joinCostTieEpsilon && lRows < rRows) {
+	if preferLeftHashBuild(scoreL, scoreR, lRows, rRows) {
 		return false, stL, cpuL, spIOL, memL
 	}
 	return true, stR, cpuR, spIOR, memR

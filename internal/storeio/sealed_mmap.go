@@ -620,8 +620,7 @@ func (r *MmapRegion) Slice(offset, length uint64) ([]byte, error) {
 	return ViewBytes(r.data, offset, length)
 }
 
-// MadviseRandom advises the OS that the entire region will be accessed randomly.
-func (r *MmapRegion) MadviseRandom() error {
+func (r *MmapRegion) applyRegionAdvice(fn func([]byte) error) error {
 	if !r.Pin() {
 		return ErrSealedClosed
 	}
@@ -629,111 +628,66 @@ func (r *MmapRegion) MadviseRandom() error {
 	if !r.handle.isOSMapped() {
 		return nil
 	}
-	return madviseRandomRegion(r.data)
+	return fn(r.data)
+}
+
+func (r *MmapRegion) applyRegionAdviceRange(offset, length uint64, fn func([]byte) error) error {
+	if !r.Pin() {
+		return ErrSealedClosed
+	}
+	defer r.Unpin()
+	if length == 0 || !r.handle.isOSMapped() {
+		return nil
+	}
+	sub, err := ViewBytes(r.data, offset, length)
+	if err != nil {
+		return err
+	}
+	return fn(sub)
+}
+
+// MadviseRandom advises the OS that the entire region will be accessed randomly.
+func (r *MmapRegion) MadviseRandom() error {
+	return r.applyRegionAdvice(madviseRandomRegion)
 }
 
 // MadviseRandomRange advises the OS that [offset, offset+length) will be
 // accessed randomly (best-effort on unsupported platforms).
 func (r *MmapRegion) MadviseRandomRange(offset, length uint64) error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if length == 0 || !r.handle.isOSMapped() {
-		return nil
-	}
-	sub, err := ViewBytes(r.data, offset, length)
-	if err != nil {
-		return err
-	}
-	return madviseRandomRegion(sub)
+	return r.applyRegionAdviceRange(offset, length, madviseRandomRegion)
 }
 
 // MadviseSequential advises the OS that the entire region will be scanned sequentially.
 func (r *MmapRegion) MadviseSequential() error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if !r.handle.isOSMapped() {
-		return nil
-	}
-	return madviseSequentialRegion(r.data)
+	return r.applyRegionAdvice(madviseSequentialRegion)
 }
 
 // MadviseSequentialRange advises the OS that [offset, offset+length) will be
 // accessed sequentially (best-effort on unsupported platforms).
 func (r *MmapRegion) MadviseSequentialRange(offset, length uint64) error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if length == 0 || !r.handle.isOSMapped() {
-		return nil
-	}
-	sub, err := ViewBytes(r.data, offset, length)
-	if err != nil {
-		return err
-	}
-	return madviseSequentialRegion(sub)
+	return r.applyRegionAdviceRange(offset, length, madviseSequentialRegion)
 }
 
 // Prewarm hints to the OS to fault pages of the mapped region into page cache.
 func (r *MmapRegion) Prewarm() error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if !r.handle.isOSMapped() {
-		return nil
-	}
-	return prewarmRegion(r.data)
+	return r.applyRegionAdvice(prewarmRegion)
 }
 
 // PrewarmRange hints to the OS to prefetch pages in [offset, offset+length).
 func (r *MmapRegion) PrewarmRange(offset, length uint64) error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if length == 0 || !r.handle.isOSMapped() {
-		return nil
-	}
-	sub, err := ViewBytes(r.data, offset, length)
-	if err != nil {
-		return err
-	}
-	return prewarmRegion(sub)
+	return r.applyRegionAdviceRange(offset, length, prewarmRegion)
 }
 
 // Mlock attempts to lock the entire mapped region in physical RAM.
 // Callers should treat errors as best-effort/non-fatal (for example under
 // restrictive RLIMIT_MEMLOCK settings).
 func (r *MmapRegion) Mlock() error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if !r.handle.isOSMapped() {
-		return nil
-	}
-	return mlockRegion(r.data)
+	return r.applyRegionAdvice(mlockRegion)
 }
 
 // MlockRange attempts best-effort physical memory locking on [offset, offset+length).
 func (r *MmapRegion) MlockRange(offset, length uint64) error {
-	if !r.Pin() {
-		return ErrSealedClosed
-	}
-	defer r.Unpin()
-	if length == 0 || !r.handle.isOSMapped() {
-		return nil
-	}
-	sub, err := ViewBytes(r.data, offset, length)
-	if err != nil {
-		return err
-	}
-	return mlockRegion(sub)
+	return r.applyRegionAdviceRange(offset, length, mlockRegion)
 }
 
 // SealedSectionInput describes one 64 KiB-aligned section to stream into a

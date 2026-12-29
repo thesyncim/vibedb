@@ -11,15 +11,7 @@ func (v *BSIView) activeMask(mask *RoaringView, sc *BSIScratch) (*RoaringView, e
 	if mask == nil {
 		return &v.ebm, nil
 	}
-	var err error
-	sc.curBuf, err = AndInto(sc.curBuf[:0], &v.ebm, mask, &sc.rp)
-	if err != nil {
-		return nil, err
-	}
-	if err := openVRP1TrustedInto(sc.curBuf, &sc.vCur); err != nil {
-		return nil, err
-	}
-	return &sc.vCur, nil
+	return sc.applyVRP1Op(&sc.curBuf, &sc.vCur, &v.ebm, mask, vrpOpAnd)
 }
 
 // EqInto returns a VRP1 bitmap of rows in active matching value == target.
@@ -41,33 +33,18 @@ func (v *BSIView) EqInto(dst []byte, target int64, mask *RoaringView, sc *BSIScr
 	cur := active
 	useEq := true
 	for b := int(v.bitWidth) - 1; b >= 0; b-- {
-		set := (u>>uint(b))&1 != 0
-		var nextBuf []byte
-		var nextV *RoaringView
-		if useEq {
-			nextBuf = sc.eqBuf[:0]
-			nextV = &sc.vEq
-		} else {
-			nextBuf = sc.gtBuf[:0]
-			nextV = &sc.vGt
+		op := vrpOpAndNot
+		if (u>>uint(b))&1 != 0 {
+			op = vrpOpAnd
 		}
-		if set {
-			nextBuf, err = AndInto(nextBuf, cur, &v.slices[b], &sc.rp)
+		if useEq {
+			cur, err = sc.applyVRP1Op(&sc.eqBuf, &sc.vEq, cur, &v.slices[b], op)
 		} else {
-			nextBuf, err = AndNotInto(nextBuf, cur, &v.slices[b], &sc.rp)
+			cur, err = sc.applyVRP1Op(&sc.gtBuf, &sc.vGt, cur, &v.slices[b], op)
 		}
 		if err != nil {
 			return dst, err
 		}
-		if err := openVRP1TrustedInto(nextBuf, nextV); err != nil {
-			return dst, err
-		}
-		if useEq {
-			sc.eqBuf = nextBuf
-		} else {
-			sc.gtBuf = nextBuf
-		}
-		cur = nextV
 		if cur.Count() == 0 {
 			return finalizeVRP1(dst, 0, 0, nil, nil), nil
 		}
@@ -88,7 +65,6 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 	if u == span && !inclusive {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
-	// Start eq = active, gt = empty.
 	eq := active
 	sc.gtBuf = finalizeVRP1(sc.gtBuf[:0], 0, 0, nil, nil)
 	if err := openVRP1TrustedInto(sc.gtBuf, &sc.vGt); err != nil {
@@ -96,59 +72,43 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 	}
 	gt := &sc.vGt
 	var err error
-	for b := int(v.bitWidth) - 1; b >= 0; b-- {
+	for b := int(v.bitWidth) - 1; b >= 0 && eq.Count() > 0; b-- {
 		bit := (u>>uint(b))&1 != 0
+		sc.tmpBuf, err = AndInto(sc.tmpBuf[:0], eq, &v.slices[b], &sc.rp)
+		if err != nil {
+			return dst, err
+		}
 		if bit {
-			sc.tmpBuf, err = AndInto(sc.tmpBuf[:0], eq, &v.slices[b], &sc.rp)
-			if err != nil {
-				return dst, err
-			}
-			if err := openVRP1TrustedInto(sc.tmpBuf, &sc.vTmp); err != nil {
-				return dst, err
-			}
-			sc.eqBuf = append(sc.eqBuf[:0], sc.tmpBuf...)
-			if err := openVRP1TrustedInto(sc.eqBuf, &sc.vEq); err != nil {
+			if sc.eqBuf, err = setTrustedVRP1(sc.eqBuf, &sc.vEq, sc.tmpBuf); err != nil {
 				return dst, err
 			}
 			eq = &sc.vEq
-		} else {
-			// gt = gt ∪ (eq ∩ S_b)
-			sc.tmpBuf, err = AndInto(sc.tmpBuf[:0], eq, &v.slices[b], &sc.rp)
-			if err != nil {
-				return dst, err
-			}
-			if err := openVRP1TrustedInto(sc.tmpBuf, &sc.vTmp); err != nil {
-				return dst, err
-			}
-			if sc.vTmp.Count() > 0 {
-				if gt.Count() == 0 {
-					sc.gtBuf = append(sc.gtBuf[:0], sc.tmpBuf...)
-				} else {
-					sc.nextBuf, err = OrInto(sc.nextBuf[:0], gt, &sc.vTmp, &sc.rp)
-					if err != nil {
-						return dst, err
-					}
-					sc.gtBuf = append(sc.gtBuf[:0], sc.nextBuf...)
-				}
-				if err := openVRP1TrustedInto(sc.gtBuf, &sc.vGt); err != nil {
+			continue
+		}
+		// bit == 0: gt = gt ∪ (eq ∩ S_b), then eq = eq \ S_b.
+		if err = openVRP1TrustedInto(sc.tmpBuf, &sc.vTmp); err != nil {
+			return dst, err
+		}
+		if sc.vTmp.Count() > 0 {
+			src := sc.tmpBuf
+			if gt.Count() > 0 {
+				if sc.nextBuf, err = OrInto(sc.nextBuf[:0], gt, &sc.vTmp, &sc.rp); err != nil {
 					return dst, err
 				}
-				gt = &sc.vGt
+				src = sc.nextBuf
 			}
-			// eq = eq \ S_b
-			sc.tmpBuf, err = AndNotInto(sc.tmpBuf[:0], eq, &v.slices[b], &sc.rp)
-			if err != nil {
+			if sc.gtBuf, err = setTrustedVRP1(sc.gtBuf, &sc.vGt, src); err != nil {
 				return dst, err
 			}
-			sc.eqBuf = append(sc.eqBuf[:0], sc.tmpBuf...)
-			if err := openVRP1TrustedInto(sc.eqBuf, &sc.vEq); err != nil {
-				return dst, err
-			}
-			eq = &sc.vEq
+			gt = &sc.vGt
 		}
-		if eq.Count() == 0 {
-			break
+		if sc.tmpBuf, err = AndNotInto(sc.tmpBuf[:0], eq, &v.slices[b], &sc.rp); err != nil {
+			return dst, err
 		}
+		if sc.eqBuf, err = setTrustedVRP1(sc.eqBuf, &sc.vEq, sc.tmpBuf); err != nil {
+			return dst, err
+		}
+		eq = &sc.vEq
 	}
 	if inclusive && eq.Count() > 0 {
 		if gt.Count() == 0 {
@@ -159,95 +119,56 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 	return append(dst, gt.Raw()...), nil
 }
 
-// GTInto returns rows matching value > bound.
-func (v *BSIView) GTInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScratch) ([]byte, error) {
+func (v *BSIView) cmpInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScratch, inclusive, invert bool) ([]byte, error) {
 	if sc == nil {
 		sc = &BSIScratch{}
 	}
-	if v.ebm.Count() == 0 || bound >= v.maxVal {
+	emptyMatch := (inclusive && bound > v.maxVal) || (!inclusive && bound >= v.maxVal)
+	fullMatch := (inclusive && bound <= v.minVal) || (!inclusive && bound < v.minVal)
+	if v.ebm.Count() == 0 || (emptyMatch && !invert) || (fullMatch && invert) {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
 	active, err := v.activeMask(mask, sc)
 	if err != nil {
 		return dst, err
 	}
-	if bound < v.minVal {
+	if (fullMatch && !invert) || (emptyMatch && invert) {
 		return append(dst, active.Raw()...), nil
 	}
-	return v.gtOrGEInto(dst, active, uint64(bound)-uint64(v.minVal), false, sc)
+	u := uint64(bound) - uint64(v.minVal)
+	if !invert {
+		return v.gtOrGEInto(dst, active, u, inclusive, sc)
+	}
+	sc.ppA, err = v.gtOrGEInto(sc.ppA[:0], active, u, inclusive, sc)
+	if err != nil {
+		return dst, err
+	}
+	if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
+		return dst, err
+	}
+	return AndNotInto(dst, active, &sc.vA, &sc.rp)
+}
+
+// GTInto returns rows matching value > bound.
+func (v *BSIView) GTInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScratch) ([]byte, error) {
+	return v.cmpInto(dst, bound, mask, sc, false, false)
 }
 
 // GEInto returns rows matching value >= bound.
 func (v *BSIView) GEInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScratch) ([]byte, error) {
-	if sc == nil {
-		sc = &BSIScratch{}
-	}
-	if v.ebm.Count() == 0 || bound > v.maxVal {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
-	}
-	active, err := v.activeMask(mask, sc)
-	if err != nil {
-		return dst, err
-	}
-	if bound <= v.minVal {
-		return append(dst, active.Raw()...), nil
-	}
-	return v.gtOrGEInto(dst, active, uint64(bound)-uint64(v.minVal), true, sc)
+	return v.cmpInto(dst, bound, mask, sc, true, false)
 }
 
 // LTInto returns rows matching value < bound.
 func (v *BSIView) LTInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScratch) ([]byte, error) {
-	if sc == nil {
-		sc = &BSIScratch{}
-	}
-	if v.ebm.Count() == 0 || bound <= v.minVal {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
-	}
-	active, err := v.activeMask(mask, sc)
-	if err != nil {
-		return dst, err
-	}
-	if bound > v.maxVal {
-		return append(dst, active.Raw()...), nil
-	}
-	var err2 error
-	sc.ppA, err2 = v.gtOrGEInto(sc.ppA[:0], active, uint64(bound)-uint64(v.minVal), true, sc)
-	if err2 != nil {
-		return dst, err2
-	}
-	if err2 := openVRP1TrustedInto(sc.ppA, &sc.vA); err2 != nil {
-		return dst, err2
-	}
-	return AndNotInto(dst, active, &sc.vA, &sc.rp)
+	return v.cmpInto(dst, bound, mask, sc, true, true)
 }
 
 // LEInto returns rows matching value <= bound.
 func (v *BSIView) LEInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScratch) ([]byte, error) {
-	if sc == nil {
-		sc = &BSIScratch{}
-	}
-	if v.ebm.Count() == 0 || bound < v.minVal {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
-	}
-	active, err := v.activeMask(mask, sc)
-	if err != nil {
-		return dst, err
-	}
-	if bound >= v.maxVal {
-		return append(dst, active.Raw()...), nil
-	}
-	var err2 error
-	sc.ppA, err2 = v.gtOrGEInto(sc.ppA[:0], active, uint64(bound)-uint64(v.minVal), false, sc)
-	if err2 != nil {
-		return dst, err2
-	}
-	if err2 := openVRP1TrustedInto(sc.ppA, &sc.vA); err2 != nil {
-		return dst, err2
-	}
-	return AndNotInto(dst, active, &sc.vA, &sc.rp)
+	return v.cmpInto(dst, bound, mask, sc, false, true)
 }
 
-// BetweenInto returns rows matching lo <= value <= hi (or exclusive bounds).
 // BetweenInto returns rows matching lo <= value <= hi (with independent
 // inclusive/exclusive flags). Uses a zero-CRC32C NEON/AVX2 8 KiB chunk-bitmap
 // pass (single finalizeVRP1 CRC32C on the returned bitmap) for massive speedups
@@ -313,30 +234,14 @@ func (v *BSIView) BetweenInto(dst []byte, lo, hi int64, loIncl, hiIncl bool, mas
 	// Chunk-by-chunk zero-CRC32C NEON/AVX2 8 KiB bitmap evaluation.
 	bw := int(v.bitWidth)
 	rp := &sc.rp
-	rp.ensureBuilder()
-	rp.dirBuf = rp.dirBuf[:0]
-	rp.payloadBuf = rp.payloadBuf[:0]
+	rp.beginVRP1()
 	var chunks uint32
 	var total uint64
 
-	nChunks := v.ebm.Chunks()
-	for ci := range nChunks {
-		key, eKind, eCard, eCount, eData := v.ebm.chunkMeta(ci)
-		var cnt int
-		if mask != nil {
-			mBM := resolveChunkBM(&sc.bmMask, mask, key, &rp.arrBuf)
-			if mBM == nil {
-				continue
-			}
-			eBM := fillChunkBM(&sc.bmEBM, eKind, eCard, eCount, eData, &rp.arrBuf)
-			cnt = rpBitmapAndInto(sc.bmCand[:], eBM, mBM)
-			if cnt == 0 {
-				continue
-			}
-		} else {
-			bm := fillChunkBM(&sc.bmEBM, eKind, eCard, eCount, eData, &rp.arrBuf)
-			copy(sc.bmCand[:], bm)
-			cnt = int(eCard)
+	for ci := range v.ebm.Chunks() {
+		key, cnt := loadMaskedChunkBM(&sc.bmCand, &sc.bmEBM, &sc.bmMask, &v.ebm, ci, mask, &rp.arrBuf)
+		if cnt == 0 {
+			continue
 		}
 
 		// Filter >= loU and <= hiU directly on 8 KiB bitmaps (zero CRC32C, zero EF16 re-encode!).
@@ -466,27 +371,13 @@ func (v *BSIView) extrema(mask *RoaringView, sc *BSIScratch, isMax bool) (val in
 			u |= uint64(1) << uint(b)
 		}
 		if curCnt > 1 && withB > 0 && withB < curCnt {
-			buf, dst := sc.ppA[:0], &sc.vA
-			if !useA {
-				buf, dst = sc.ppB[:0], &sc.vB
-			}
+			op := vrpOpAndNot
 			if isMax {
-				buf, err = AndInto(buf, cur, &v.slices[b], &sc.rp)
-			} else {
-				buf, err = AndNotInto(buf, cur, &v.slices[b], &sc.rp)
+				op = vrpOpAnd
 			}
-			if err != nil {
+			if cur, err = sc.pingPong(useA, cur, &v.slices[b], op); err != nil {
 				return 0, false, err
 			}
-			if err := openVRP1TrustedInto(buf, dst); err != nil {
-				return 0, false, err
-			}
-			if useA {
-				sc.ppA = buf
-			} else {
-				sc.ppB = buf
-			}
-			cur = dst
 			useA = !useA
 		}
 	}

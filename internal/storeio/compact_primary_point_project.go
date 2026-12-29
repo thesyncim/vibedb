@@ -642,24 +642,7 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 }
 
 func decodeCompactPointCellVCC1(stream *compactStreamView, hole, row int, vccRefs *[vccMaxRefHoles]compactStreamView, sc *CompactPointScratch) (CompactPointValue, bool) {
-	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole < hole && refHole < vccMaxRefHoles {
-			if refVal, ok := vccRefs[refHole].vccIntAt(row); ok {
-				if iv, _, ok := stream.decodeCrossDeltaAt(row, refVal); ok {
-					return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-				}
-			}
-		}
-		return CompactPointValue{}, false
-	}
-	start := len(sc.valueBuf)
-	out, ok := appendStreamHoleWithOldRefs(sc.valueBuf, *stream, hole, row, vccRefs)
-	if !ok {
-		return CompactPointValue{}, false
-	}
-	sc.valueBuf = out
-	return parseCompactPointScalar(out[start:], sc.KeepRaw)
+	return decodeVCC1PointCell(*stream, hole, row, row, vccRefs, &sc.valueBuf, sc.KeepRaw)
 }
 
 func decodeCompactPointStreamRawInto(src []byte, dictCount, dirEnd, dataStart, row int, dict *TableDict, sc *CompactPointScratch, out *CompactPointValue) bool {

@@ -523,26 +523,20 @@ func (c *Table) CompactOnline() (OnlineCompactionReport, error) {
 	return total, storeio.ErrGenerationMigrationStarved
 }
 
-func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
-	var report OnlineCompactionReport
-	if c == nil {
-		return report, ErrClosed
-	}
-	c.writer.Lock()
-	if c.onlineMigrationDirty != nil {
-		c.writer.Unlock()
-		return report, storeio.ErrQueueFull
-	}
+func (c *Table) openOnlineMigrationManifestAndDirty() (
+	*storeio.GenerationMigrationManifestStore,
+	storeio.GenerationMigrationManifest,
+	*storeio.GenerationMigrationDirtySet,
+	func(uint64, []byte) error,
+	error,
+) {
 	manifestStore, manifest, err := c.beginOnlineGenerationMigrationLocked()
 	if err != nil {
-		c.writer.Unlock()
-		return report, err
+		return nil, manifest, nil, nil, err
 	}
-	report.SourceFileEnd = manifest.SourceFileEnd
 	dirty, err := storeio.NewGenerationMigrationDirtySet(4096)
 	if err != nil {
-		c.writer.Unlock()
-		return report, err
+		return nil, manifest, nil, nil, err
 	}
 	keyObserver := dirty.ObservePublication(func(key []byte) (uint64, bool) {
 		router := c.primaryRouter.Load()
@@ -563,9 +557,6 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 		if _, ok, err := view.Next(); err != nil {
 			return err
 		} else if !ok {
-			// Empty descriptors are reserved for topology/allocator publications.
-			// Migration-owned allocator cuts detach this observer explicitly, so
-			// any empty descriptor observed here must conservatively invalidate.
 			return dirty.MarkTopology(generation)
 		}
 		return keyObserver(generation, descriptor)
@@ -573,9 +564,34 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	c.onlineMigrationDirty, c.onlineMigrationObserver = dirty, observer
 	if err := c.committer.SetPublicationObserver(observer); err != nil {
 		c.onlineMigrationDirty, c.onlineMigrationObserver = nil, nil
+		return nil, manifest, nil, nil, err
+	}
+	return manifestStore, manifest, dirty, observer, nil
+}
+
+func (c *Table) waitOnlineMigrationDurabilityLocked(generation uint64) error {
+	if c.deferredCanonicalLane() {
+		return c.flushPublishedPhysicalLocked()
+	}
+	return c.waitPublished(generation)
+}
+
+func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
+	var report OnlineCompactionReport
+	if c == nil {
+		return report, ErrClosed
+	}
+	c.writer.Lock()
+	if c.onlineMigrationDirty != nil {
+		c.writer.Unlock()
+		return report, storeio.ErrQueueFull
+	}
+	manifestStore, manifest, dirty, _, err := c.openOnlineMigrationManifestAndDirty()
+	if err != nil {
 		c.writer.Unlock()
 		return report, err
 	}
+	report.SourceFileEnd = manifest.SourceFileEnd
 	snapshot, err := c.pinSnapshotLocked()
 	var sourceLeafRefs []storeio.ResidentPrimaryRoute
 	if err == nil {
@@ -731,6 +747,15 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	if current == nil {
 		return report, ErrClosed
 	}
+	return c.installOnlineCompactionBuildLocked(manifestStore, current, build, report)
+}
+
+func (c *Table) installOnlineCompactionBuildLocked(
+	manifestStore *storeio.GenerationMigrationManifestStore,
+	current *fileStoreState,
+	build onlineCompactionBuild,
+	report OnlineCompactionReport,
+) (OnlineCompactionReport, error) {
 	generation := current.root.Generation + 1
 	tx, err := c.beginWriteTransaction(1, storeio.WriteTransactionOptions{
 		StoreID: c.storeID, Generation: generation,
@@ -764,16 +789,6 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	if err != nil {
 		return report, err
 	}
-	if !reconciled {
-		// The retirement list names the source cut's pages. The dirty observer
-		// already refuses an install after any publication since the cut; this
-		// makes the list's premise explicit.
-		if current.root.PrimaryRoot != ready.SourcePrimaryRoot ||
-			current.root.ExactIndexRoot != ready.SourceExactIndexRoot ||
-			current.root.PageCatalogHead != ready.SourceCatalogHead {
-			return report, storeio.ErrGenerationMigrationStarved
-		}
-	}
 	ready.Phase = storeio.GenerationMigrationReady
 	ready.CapturedSequence = current.root.Generation
 	ready.AppliedSequence = ready.CapturedSequence
@@ -782,9 +797,6 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	ready.TargetCatalogHead = build.catalog.Head
 	ready.RetirementList = build.retirement
 	ready.RetirementCursor = storeio.GenerationMigrationRetirementCursor{Page: build.retirement.Tail}
-	// From the Ready advance on, every failure is sticky: the advance or the
-	// install root may have landed despite its error, and only a reopen,
-	// which reads the install marker, settles the phase.
 	if err := manifestStore.Advance(ready); err != nil {
 		return report, c.poisonOnlineMigration("ready manifest", err)
 	}
@@ -816,16 +828,7 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
-	// Make the target superblock durable on disk BEFORE marking the migration
-	// manifest Published. Otherwise a power loss between manifest sync and
-	// superblock durability would leave a Published manifest paired with the
-	// older source superblock on reopen.
-	if c.deferredCanonicalLane() {
-		err = c.flushPublishedPhysicalLocked()
-	} else {
-		err = c.waitPublished(generation)
-	}
-	if err != nil {
+	if err := c.waitOnlineMigrationDurabilityLocked(generation); err != nil {
 		return report, c.poisonOnlineMigration("install durability", err)
 	}
 	published, err := manifestStore.Load()

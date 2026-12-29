@@ -1,4 +1,4 @@
-package query
+package olapbench
 
 import (
 	"math/rand/v2"

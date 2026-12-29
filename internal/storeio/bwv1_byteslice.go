@@ -76,6 +76,36 @@ func (c *BWV1Column) DataBytes() int { return c.count * c.StoredBanks() }
 // MinMaxKeys returns the order-preserving unsigned min and max keys.
 func (c *BWV1Column) MinMaxKeys() (minKey, maxKey uint64) { return c.minKey, c.maxKey }
 
+func bwv1InitBanks(out []byte, n, firstDiff int) [8][]byte {
+	body := out[bwv1HeaderBytes : bwv1HeaderBytes+n*(8-firstDiff)]
+	var banks [8][]byte
+	for b := firstDiff; b < 8; b++ {
+		off := (b - firstDiff) * n
+		banks[b] = body[off : off+n]
+	}
+	return banks
+}
+
+func bwv1WriteTrailer(out []byte) {
+	crc := crc32.Checksum(out[:len(out)-bwv1TrailerBytes], bwv1CRC32CTable)
+	binary.LittleEndian.PutUint32(out[len(out)-bwv1TrailerBytes:], crc)
+}
+
+func (c *BWV1Column) preparePredicate(op BWV1Op, lo, hi uint64) (loB, hiB [8]byte, verdict int) {
+	if v := c.zoneCheck(op, lo, hi); v != 0 {
+		return loB, hiB, v
+	}
+	if op == BWV1OpBetween {
+		if lo < c.minKey {
+			lo = c.minKey
+		}
+		if hi > c.maxKey {
+			hi = c.maxKey
+		}
+	}
+	return bwv1KeyBytes(lo), bwv1KeyBytes(hi), 0
+}
+
 // EncodeBWV1Int64 encodes vals as a signed BWV1 column into dst (reusing dst
 // when cap is sufficient) and returns the serialized bytes with CRC32C trailer.
 func EncodeBWV1Int64(dst []byte, vals []int64) ([]byte, error) {
@@ -90,23 +120,13 @@ func EncodeBWV1Int64(dst []byte, vals []int64) ([]byte, error) {
 	maxKey := minKey
 	for _, v := range vals[1:] {
 		k := uint64(v) ^ (1 << 63)
-		if k < minKey {
-			minKey = k
-		}
-		if k > maxKey {
-			maxKey = k
-		}
+		minKey = min(minKey, k)
+		maxKey = max(maxKey, k)
 	}
 	firstDiff := bwv1FirstDiffBank(minKey, maxKey)
-	stored := 8 - firstDiff
 	out := finalizeBWV1(dst, n, true, firstDiff, minKey, maxKey)
-	if stored > 0 {
-		body := out[bwv1HeaderBytes : bwv1HeaderBytes+n*stored]
-		var banks [8][]byte
-		for b := firstDiff; b < 8; b++ {
-			off := (b - firstDiff) * n
-			banks[b] = body[off : off+n]
-		}
+	if firstDiff < 8 {
+		banks := bwv1InitBanks(out, n, firstDiff)
 		for i, v := range vals {
 			k := uint64(v) ^ (1 << 63)
 			for b := firstDiff; b < 8; b++ {
@@ -114,8 +134,7 @@ func EncodeBWV1Int64(dst []byte, vals []int64) ([]byte, error) {
 			}
 		}
 	}
-	crc := crc32.Checksum(out[:len(out)-bwv1TrailerBytes], bwv1CRC32CTable)
-	binary.LittleEndian.PutUint32(out[len(out)-bwv1TrailerBytes:], crc)
+	bwv1WriteTrailer(out)
 	return out, nil
 }
 
@@ -129,34 +148,22 @@ func EncodeBWV1Uint64(dst []byte, vals []uint64) ([]byte, error) {
 	if n == 0 {
 		return finalizeBWV1(dst, 0, false, 0, 0, 0), nil
 	}
-	minKey := vals[0]
-	maxKey := vals[0]
+	minKey, maxKey := vals[0], vals[0]
 	for _, k := range vals[1:] {
-		if k < minKey {
-			minKey = k
-		}
-		if k > maxKey {
-			maxKey = k
-		}
+		minKey = min(minKey, k)
+		maxKey = max(maxKey, k)
 	}
 	firstDiff := bwv1FirstDiffBank(minKey, maxKey)
-	stored := 8 - firstDiff
 	out := finalizeBWV1(dst, n, false, firstDiff, minKey, maxKey)
-	if stored > 0 {
-		body := out[bwv1HeaderBytes : bwv1HeaderBytes+n*stored]
-		var banks [8][]byte
-		for b := firstDiff; b < 8; b++ {
-			off := (b - firstDiff) * n
-			banks[b] = body[off : off+n]
-		}
+	if firstDiff < 8 {
+		banks := bwv1InitBanks(out, n, firstDiff)
 		for i, k := range vals {
 			for b := firstDiff; b < 8; b++ {
 				banks[b][i] = byte(k >> uint((7-b)*8))
 			}
 		}
 	}
-	crc := crc32.Checksum(out[:len(out)-bwv1TrailerBytes], bwv1CRC32CTable)
-	binary.LittleEndian.PutUint32(out[len(out)-bwv1TrailerBytes:], crc)
+	bwv1WriteTrailer(out)
 	return out, nil
 }
 
@@ -364,22 +371,13 @@ func (c *BWV1Column) CountUint64(op BWV1Op, lo, hi uint64) (matches int, bytesRe
 }
 
 func (c *BWV1Column) countKeys(op BWV1Op, lo, hi uint64) (matches int, bytesRead int) {
-	switch c.zoneCheck(op, lo, hi) {
+	loB, hiB, verdict := c.preparePredicate(op, lo, hi)
+	switch verdict {
 	case -1:
 		return 0, 0
 	case 1:
 		return c.count, 0
 	}
-	if op == BWV1OpBetween {
-		if lo < c.minKey {
-			lo = c.minKey
-		}
-		if hi > c.maxKey {
-			hi = c.maxKey
-		}
-	}
-	loB := bwv1KeyBytes(lo)
-	hiB := bwv1KeyBytes(hi)
 	return bwv1CountDispatch(&c.banks, c.firstDiff, c.count, op, loB, hiB)
 }
 
@@ -397,7 +395,8 @@ func (c *BWV1Column) FilterUint64Into(dst []uint32, op BWV1Op, lo, hi uint64) ([
 
 func (c *BWV1Column) filterKeysInto(dst []uint32, op BWV1Op, lo, hi uint64) ([]uint32, int) {
 	dst = dst[:0]
-	switch c.zoneCheck(op, lo, hi) {
+	loB, hiB, verdict := c.preparePredicate(op, lo, hi)
+	switch verdict {
 	case -1:
 		return dst, 0
 	case 1:
@@ -411,16 +410,6 @@ func (c *BWV1Column) filterKeysInto(dst []uint32, op BWV1Op, lo, hi uint64) ([]u
 		}
 		return dst, 0
 	}
-	if op == BWV1OpBetween {
-		if lo < c.minKey {
-			lo = c.minKey
-		}
-		if hi > c.maxKey {
-			hi = c.maxKey
-		}
-	}
-	loB := bwv1KeyBytes(lo)
-	hiB := bwv1KeyBytes(hi)
 	return bwv1FilterDispatch(dst, &c.banks, c.firstDiff, c.count, op, loB, hiB)
 }
 
@@ -437,54 +426,17 @@ func bwv1EvalRowScalar(banks *[8][]byte, firstDiff, i int, op BWV1Op, loB, hiB [
 			}
 		}
 		return true, read
-	case BWV1OpGT:
+	case BWV1OpGT, BWV1OpGE, BWV1OpLT, BWV1OpLE:
+		gt := op == BWV1OpGT || op == BWV1OpGE
+		incl := op == BWV1OpGE || op == BWV1OpLE
 		for b := firstDiff; b < 8; b++ {
 			read++
 			v := banks[b][i]
-			if v > loB[b] {
-				return true, read
-			}
-			if v < loB[b] {
-				return false, read
+			if v != loB[b] {
+				return (v > loB[b]) == gt, read
 			}
 		}
-		return false, read
-	case BWV1OpGE:
-		for b := firstDiff; b < 8; b++ {
-			read++
-			v := banks[b][i]
-			if v > loB[b] {
-				return true, read
-			}
-			if v < loB[b] {
-				return false, read
-			}
-		}
-		return true, read
-	case BWV1OpLT:
-		for b := firstDiff; b < 8; b++ {
-			read++
-			v := banks[b][i]
-			if v < loB[b] {
-				return true, read
-			}
-			if v > loB[b] {
-				return false, read
-			}
-		}
-		return false, read
-	case BWV1OpLE:
-		for b := firstDiff; b < 8; b++ {
-			read++
-			v := banks[b][i]
-			if v < loB[b] {
-				return true, read
-			}
-			if v > loB[b] {
-				return false, read
-			}
-		}
-		return true, read
+		return incl, read
 	case BWV1OpBetween:
 		eqLo, eqHi := true, true
 		for b := firstDiff; b < 8; b++ {

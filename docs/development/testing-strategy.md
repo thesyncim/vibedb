@@ -36,8 +36,8 @@ noting that only approved scripts require byte-for-byte parity.
 
 ### Check SELECT results against SQLite
 
-A [small regression subset](../../internal/sqllogictest/testdata/sqlite_conditions.test)
-runs offline with `GOEXPERIMENT=simd go test ./internal/sqllogictest`. For
+A [small regression subset](../../bench/competitive/sqlitecheck/sqllogictest/testdata/sqlite_conditions.test)
+runs offline with `cd bench/competitive && GOEXPERIMENT=simd go test ./sqlitecheck/sqllogictest`. For
 broader coverage, fetch the five
 [SQLLogicTest SELECT files](https://github.com/gregrahn/sqllogictest/tree/c93ac416f05635ff5cc490009add936d9753d01d/test)
 into a temporary directory. The

@@ -509,59 +509,13 @@ func (t *statementTableFunction) walkStage(
 	pairLimit int64,
 	payload *int64,
 ) (int, error) {
-	right := &t.elems
-	pairs := 0
-	for lrow := 0; lrow < left.rows; lrow++ {
-		if err := cancel.checkpoint(lrow); err != nil {
-			return pairs, err
-		}
-		found := false
-		for rrow := int(t.bounds[lrow]); rrow < int(t.bounds[lrow+1]); rrow++ {
-			if stage.ref.Join != sqlast.JoinCross {
-				cond := stage.ref.On
-				if cond == nil || cond.Expr == nil {
-					return pairs, fmt.Errorf("query: FROM function join has no ON expression")
-				}
-				value, err := join.evalJoinExpr(stage, cond.Expr, left, right, lrow, rrow, args)
-				if err != nil {
-					return pairs, err
-				}
-				if value != triTrue {
-					continue
-				}
-			}
-			found = true
-			next, err := relationJoinNextPair(0, pairs, pairLimit)
-			if err != nil {
-				return pairs, err
-			}
-			if out != nil {
-				if err := join.writePair(stage, left, right, out, pairs, lrow, rrow); err != nil {
-					return pairs, err
-				}
-			} else if payload != nil {
-				if err := join.lateralPairPayload(stage, left, right, lrow, rrow, payload); err != nil {
-					return pairs, err
-				}
-			}
-			pairs = next
-		}
-		if !found && stage.ref.Join == sqlast.JoinLeft {
-			next, err := relationJoinNextPair(0, pairs, pairLimit)
-			if err != nil {
-				return pairs, err
-			}
-			if out != nil {
-				if err := join.writePair(stage, left, right, out, pairs, lrow, -1); err != nil {
-					return pairs, err
-				}
-			} else if payload != nil {
-				if err := join.lateralPairPayload(stage, left, right, lrow, -1, payload); err != nil {
-					return pairs, err
-				}
-			}
-			pairs = next
-		}
-	}
-	return pairs, cancel.err()
+	return walkRelationJoinRows(
+		"FROM function join", join, stage, left, out, args, cancel, pairLimit, payload,
+		func(lrow int) (*relationSpool, int, int) {
+			return &t.elems, int(t.bounds[lrow]), int(t.bounds[lrow+1])
+		},
+		func(right *relationSpool, pairs, lrow, rrow int) error {
+			return join.writePair(stage, left, right, out, pairs, lrow, rrow)
+		},
+	)
 }

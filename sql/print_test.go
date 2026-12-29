@@ -388,3 +388,37 @@ func TestPrintRoundTripsEmptyQuotedPathIdentifiers(t *testing.T) {
 		}
 	}
 }
+
+func TestPrintRoundTripsGroupByOrdinalNullAndParenthesizedUnnest(t *testing.T) {
+	for _, src := range []string{
+		`SELECT * FROM items GROUP BY 1 , NULL`,
+		`SELECT a , b , ord FROM UNNEST ( ( ARRAY [ 'x' , 'y' , 'z' ] ) , ARRAY [ 1 , 2 ] ) WITH ORDINALITY AS u ( a , b , ord )`,
+	} {
+		var p Parser
+		var stmt SelectStmt
+		if err := p.Parse(&stmt, src); err != nil {
+			t.Errorf("Parse(%s) failed: %v", src, err)
+			continue
+		}
+		if err := checkPrint(t, &stmt, src, false); err != nil {
+			t.Errorf("%s unprintable: %v", src, err)
+		}
+	}
+}
+
+func TestPrintRoundTripsInListWithComputedAndNull(t *testing.T) {
+	for _, src := range []string{
+		`SELECT count(*), sum(id) FROM items WHERE val IN (-3, 7, 60, NULL, 7 - 3, 7, 60, NULL, 7)`,
+		`SELECT count ( * ) , sum ( id ) FROM items WHERE val IN ( -3 , 7 , 60 , NULL , 7 -3 , 7 , 60 , NULL , 7 )`,
+	} {
+		var p Parser
+		var stmt SelectStmt
+		if err := p.Parse(&stmt, src); err != nil {
+			t.Errorf("Parse(%s) failed: %v", src, err)
+			continue
+		}
+		if err := checkPrint(t, &stmt, src, false); err != nil {
+			t.Errorf("%s unprintable: %v", src, err)
+		}
+	}
+}

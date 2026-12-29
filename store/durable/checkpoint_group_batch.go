@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -434,12 +435,8 @@ func (g *CheckpointGroup) updateLocked(
 	// a terminal checkpoint error after its requested publication is visible.
 	checkpointDue := g.txn-g.certTxn.Load() >= g.opts.CheckpointEvery
 	if checkpointDue {
-		before := g.physicalCheckpoints.Load()
-		if err := g.checkpointLocked(); err != nil {
+		if _, err := g.checkpointCountingLocked(&g.periodicCheckpoints); err != nil {
 			return err
-		}
-		if g.physicalCheckpoints.Load() != before {
-			g.periodicCheckpoints.Add(1)
 		}
 	}
 
@@ -479,12 +476,8 @@ func (g *CheckpointGroup) updateLocked(
 			if err := g.requireCertificateSequenceBudgetLocked(requiredSequences); err != nil {
 				return err
 			}
-			before := g.physicalCheckpoints.Load()
-			if err := g.checkpointLocked(); err != nil {
+			if _, err := g.checkpointCountingLocked(&g.markerCheckpoints); err != nil {
 				return err
-			}
-			if g.physicalCheckpoints.Load() != before {
-				g.markerCheckpoints.Add(1)
 			}
 			if err := g.recycleMarkerLocked(); err != nil {
 				return err
@@ -535,15 +528,29 @@ func (g *CheckpointGroup) updateLocked(
 		if err := g.requireCertificateSequenceBudgetLocked(requiredSequences); err != nil {
 			return err
 		}
-		before := g.physicalCheckpoints.Load()
-		if err := g.checkpointLocked(); err != nil {
+		if _, err := g.checkpointCountingLocked(&g.pressureCheckpoints); err != nil {
 			return err
-		}
-		if g.physicalCheckpoints.Load() != before {
-			g.pressureCheckpoints.Add(1)
 		}
 	}
 	return ErrCheckpointGroupPressure
+}
+
+func (g *CheckpointGroup) checkpointCountingLocked(counter *atomic.Uint64) (bool, error) {
+	before := g.physicalCheckpoints.Load()
+	var err error
+	if g.walBacked {
+		err = g.checkpointWALBackedLocked()
+	} else {
+		err = g.checkpointLocked()
+	}
+	if err != nil {
+		return false, err
+	}
+	if g.physicalCheckpoints.Load() != before {
+		counter.Add(1)
+		return true, nil
+	}
+	return false, nil
 }
 
 func (g *CheckpointGroup) commitTransitionLocked(

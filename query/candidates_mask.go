@@ -149,37 +149,19 @@ func (cp *candidatePlanner[S]) candidatesFor(p *compiledPredicate, requireExact 
 			}
 			path := p.indexPath(paths)
 			if index, ok := singleColumnIndex(path, indexes); ok {
-				out := w.nextStoreMasks()
 				out, bounded, err := caps.ranges.AppendIndexRangeCandidateMasks(
-					out, index.Name, span,
+					w.nextStoreMasks(), index.Name, span,
 				)
-				if err != nil {
-					return nil, false, false, err
-				}
-				if !bounded {
-					return nil, false, false, nil
-				}
-				w.storeIndexProbes++
-				w.keepStoreMasks(out)
 				// Range masks remain candidates: the SQL comparison's NULL behavior
 				// and complete scalar semantics are rechecked on every selected row.
-				return out, true, false, nil
+				return finishCandidateProbe(w, out, bounded, err)
 			}
 			if span.HasUpper && caps.prefixRanges != nil {
 				if index, ok := leadingCompoundIndex(path, indexes); ok {
-					out := w.nextStoreMasks()
 					out, bounded, err := caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
-						out, index.Name, nil, span,
+						w.nextStoreMasks(), index.Name, nil, span,
 					)
-					if err != nil {
-						return nil, false, false, err
-					}
-					if !bounded {
-						return nil, false, false, nil
-					}
-					w.storeIndexProbes++
-					w.keepStoreMasks(out)
-					return out, true, false, nil
+					return finishCandidateProbe(w, out, bounded, err)
 				}
 			}
 			return nil, false, false, nil
@@ -196,20 +178,11 @@ func (cp *candidatePlanner[S]) candidatesFor(p *compiledPredicate, requireExact 
 		}
 		if !requireExact && caps.prefixRanges != nil {
 			if index, ok := leadingCompoundIndex(path, indexes); ok {
-				out := w.nextStoreMasks()
 				w.needleScratch[0] = needle
 				out, bounded, err := caps.prefixRanges.AppendIndexPrefixCandidateMasks(
-					out, index.Name, w.needleScratch[:1]...,
+					w.nextStoreMasks(), index.Name, w.needleScratch[:1]...,
 				)
-				if err != nil {
-					return nil, false, false, err
-				}
-				if !bounded {
-					return nil, false, false, nil
-				}
-				w.storeIndexProbes++
-				w.keepStoreMasks(out)
-				return out, true, false, nil
+				return finishCandidateProbe(w, out, bounded, err)
 			}
 		}
 		// No exact index answers this leaf, so the catalog cannot bound it: it
@@ -358,6 +331,18 @@ func (m *maskPingPong) fold(w *Workspace, i int, probe []store.Mask) {
 	m.acc = merged
 }
 
+func finishCandidateProbe(w *Workspace, out []store.Mask, bounded bool, err error) ([]store.Mask, bool, bool, error) {
+	if err != nil {
+		return nil, false, false, err
+	}
+	if !bounded {
+		return nil, false, false, nil
+	}
+	w.storeIndexProbes++
+	w.keepStoreMasks(out)
+	return out, true, false, nil
+}
+
 func appendSingleIndexMasks[S store.IndexSource](
 	dst []store.Mask,
 	snapshot S,
@@ -418,20 +403,11 @@ func probeMembershipPrefix(
 	w *Workspace,
 ) ([]store.Mask, bool, bool, error) {
 	if len(needles) == 1 {
-		out := w.nextStoreMasks()
 		w.needleScratch[0] = needles[0]
 		out, bounded, err := prefixRanges.AppendIndexPrefixCandidateMasks(
-			out, indexName, w.needleScratch[:1]...,
+			w.nextStoreMasks(), indexName, w.needleScratch[:1]...,
 		)
-		if err != nil {
-			return nil, false, false, err
-		}
-		if !bounded {
-			return nil, false, false, nil
-		}
-		w.storeIndexProbes++
-		w.keepStoreMasks(out)
-		return out, true, false, nil
+		return finishCandidateProbe(w, out, bounded, err)
 	}
 	pp := w.newMaskPingPong()
 	for i := range needles {
@@ -683,16 +659,17 @@ func (cp *candidatePlanner[S]) intersect(p *compiledPredicate, requireExact bool
 				continue
 			}
 		case andTaskRange:
-			out := w.nextStoreMasks()
+			var out []store.Mask
 			if indexes[task.indexIdx].ColumnCount == 1 {
 				out, bounded, err = caps.ranges.AppendIndexRangeCandidateMasks(
-					out, indexes[task.indexIdx].Name, task.span,
+					w.nextStoreMasks(), indexes[task.indexIdx].Name, task.span,
 				)
 			} else {
 				out, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
-					out, indexes[task.indexIdx].Name, nil, task.span,
+					w.nextStoreMasks(), indexes[task.indexIdx].Name, nil, task.span,
 				)
 			}
+			rows, bounded, exact, err = finishCandidateProbe(w, out, bounded, err)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -700,9 +677,6 @@ func (cp *candidatePlanner[S]) intersect(p *compiledPredicate, requireExact bool
 				allExact = false
 				continue
 			}
-			w.storeIndexProbes++
-			w.keepStoreMasks(out)
-			rows, exact = out, false
 		case andTaskLeaf:
 			rows, bounded, exact, err = cp.candidatesFor(task.pred, requireExact)
 			if err != nil {

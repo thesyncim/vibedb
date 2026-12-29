@@ -100,6 +100,29 @@ func (idx *TableVRS1Index) AsColViewInto(sc *VRS1ColViewScratch) (colview.TableV
 	ncols := len(idx.schema.cols)
 	rows := idx.RowCount
 	sc.prepare(ncols)
+	setNulls := func(i int, cv *colview.ColView, nulls []byte) {
+		sc.nullBytes[i] = nulls
+		if len(nulls) != 0 {
+			words := packNullBytesToUint64Into(sc.nullWords[i][:0], nulls, rows)
+			sc.nullWords[i] = words
+			cv.Nulls = words
+		}
+	}
+	identityCodes := func(i int) []uint32 {
+		codes := sc.dictCodes[i]
+		if cap(codes) < rows {
+			codes = make([]uint32, rows)
+		} else if len(codes) == rows {
+			return codes
+		} else {
+			codes = codes[:rows]
+		}
+		for r := range rows {
+			codes[r] = uint32(r)
+		}
+		sc.dictCodes[i] = codes
+		return codes
+	}
 	for i, c := range idx.schema.cols {
 		cv := colview.ColView{
 			Name:     idx.schema.names[i],
@@ -116,13 +139,8 @@ func (idx *TableVRS1Index) AsColViewInto(sc *VRS1ColViewScratch) (colview.TableV
 					return colview.TableView{}, err
 				}
 				sc.ints[i] = vals
-				sc.nullBytes[i] = nulls
 				cv.Ints = vals
-				if len(nulls) != 0 {
-					words := packNullBytesToUint64Into(sc.nullWords[i][:0], nulls, rows)
-					sc.nullWords[i] = words
-					cv.Nulls = words
-				}
+				setNulls(i, &cv, nulls)
 			}
 		case TypedColFloat64:
 			vals, nulls, err := idx.stripe.ProjectFloat64ColumnInto(sc.floats[i][:0], sc.nullBytes[i][:0], i, &sc.stripeScratch)
@@ -130,26 +148,16 @@ func (idx *TableVRS1Index) AsColViewInto(sc *VRS1ColViewScratch) (colview.TableV
 				return colview.TableView{}, err
 			}
 			sc.floats[i] = vals
-			sc.nullBytes[i] = nulls
 			cv.Floats = vals
-			if len(nulls) != 0 {
-				words := packNullBytesToUint64Into(sc.nullWords[i][:0], nulls, rows)
-				sc.nullWords[i] = words
-				cv.Nulls = words
-			}
+			setNulls(i, &cv, nulls)
 		case TypedColBool:
 			vals, nulls, err := idx.stripe.ProjectBoolColumnInto(sc.bools[i][:0], sc.nullBytes[i][:0], i)
 			if err != nil {
 				return colview.TableView{}, err
 			}
 			sc.bools[i] = vals
-			sc.nullBytes[i] = nulls
 			cv.Bools = vals
-			if len(nulls) != 0 {
-				words := packNullBytesToUint64Into(sc.nullWords[i][:0], nulls, rows)
-				sc.nullWords[i] = words
-				cv.Nulls = words
-			}
+			setNulls(i, &cv, nulls)
 		case TypedColText:
 			arena, spans, nulls, err := idx.stripe.ProjectTextColumnInto(sc.textArenas[i][:0], sc.textSpans[i][:0], sc.nullBytes[i][:0], i, &sc.stripeScratch)
 			if err != nil {
@@ -157,34 +165,15 @@ func (idx *TableVRS1Index) AsColViewInto(sc *VRS1ColViewScratch) (colview.TableV
 			}
 			sc.textArenas[i] = arena
 			sc.textSpans[i] = spans
-			sc.nullBytes[i] = nulls
-			codes := sc.dictCodes[i]
-			if cap(codes) < rows {
-				codes = make([]uint32, rows)
-				for r := range rows {
-					codes[r] = uint32(r)
-				}
-			} else if len(codes) != rows {
-				codes = codes[:rows]
-				for r := range rows {
-					codes[r] = uint32(r)
-				}
-			}
-			sc.dictCodes[i] = codes
-			cv.DictCodes = codes
+			cv.DictCodes = identityCodes(i)
 			cv.Dict = spans
-			if len(nulls) != 0 {
-				words := packNullBytesToUint64Into(sc.nullWords[i][:0], nulls, rows)
-				sc.nullWords[i] = words
-				cv.Nulls = words
-			}
+			setNulls(i, &cv, nulls)
 		case TypedColUUID:
 			vals, nulls, err := idx.stripe.ProjectUUIDColumnInto(sc.uuids[i][:0], sc.nullBytes[i][:0], i)
 			if err != nil {
 				return colview.TableView{}, err
 			}
 			sc.uuids[i] = vals
-			sc.nullBytes[i] = nulls
 			spans := sc.textSpans[i]
 			if cap(spans) < rows {
 				spans = make([][]byte, rows)
@@ -195,26 +184,9 @@ func (idx *TableVRS1Index) AsColViewInto(sc *VRS1ColViewScratch) (colview.TableV
 				spans[r] = vals[r][:]
 			}
 			sc.textSpans[i] = spans
-			codes := sc.dictCodes[i]
-			if cap(codes) < rows {
-				codes = make([]uint32, rows)
-				for r := range rows {
-					codes[r] = uint32(r)
-				}
-			} else if len(codes) != rows {
-				codes = codes[:rows]
-				for r := range rows {
-					codes[r] = uint32(r)
-				}
-			}
-			sc.dictCodes[i] = codes
-			cv.DictCodes = codes
+			cv.DictCodes = identityCodes(i)
 			cv.Dict = spans
-			if len(nulls) != 0 {
-				words := packNullBytesToUint64Into(sc.nullWords[i][:0], nulls, rows)
-				sc.nullWords[i] = words
-				cv.Nulls = words
-			}
+			setNulls(i, &cv, nulls)
 		default:
 			return colview.TableView{}, ErrTableVRS1Schema
 		}

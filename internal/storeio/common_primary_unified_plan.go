@@ -6,6 +6,17 @@ import (
 	"fmt"
 )
 
+func validateOrderedPrimaryRecords(records []CommonPrimaryLeafRecord, label string) error {
+	for at := range records {
+		if len(records[at].Key) == 0 ||
+			len(records[at].Key) > CommonPrimaryLeafMaxKeyBytes ||
+			at != 0 && bytes.Compare(records[at-1].Key, records[at].Key) >= 0 {
+			return fmt.Errorf("%w: non-canonical %s span records", ErrInvalidWrite, label)
+		}
+	}
+	return nil
+}
+
 // AppendCommonPrimaryUnifiedLeafStarts splits an indexed mutation window
 // into independently placeable compact stripes. A full window that fits the
 // smallest extent is optimal. Larger payloads use the byte-aware planner.
@@ -19,14 +30,8 @@ func AppendCommonPrimaryUnifiedLeafStarts(
 	if builder == nil || seed == ([16]byte{}) || len(records) == 0 {
 		return dst, fmt.Errorf("%w: unified span plan input", ErrInvalidWrite)
 	}
-	for at := range records {
-		if len(records[at].Key) == 0 ||
-			len(records[at].Key) > CommonPrimaryLeafMaxKeyBytes ||
-			at != 0 && bytes.Compare(records[at-1].Key, records[at].Key) >= 0 {
-			return dst, fmt.Errorf(
-				"%w: non-canonical unified span records", ErrInvalidWrite,
-			)
-		}
+	if err := validateOrderedPrimaryRecords(records, "unified"); err != nil {
+		return dst, err
 	}
 	mark := len(dst)
 	for first := 0; first < len(records); {
@@ -78,14 +83,8 @@ func AppendCommonPrimaryCompactLeafStarts(
 	if builder == nil || seed == ([16]byte{}) || len(records) == 0 {
 		return dst, fmt.Errorf("%w: compact span plan input", ErrInvalidWrite)
 	}
-	for at := range records {
-		if len(records[at].Key) == 0 ||
-			len(records[at].Key) > CommonPrimaryLeafMaxKeyBytes ||
-			at != 0 && bytes.Compare(records[at-1].Key, records[at].Key) >= 0 {
-			return dst, fmt.Errorf(
-				"%w: non-canonical compact span records", ErrInvalidWrite,
-			)
-		}
+	if err := validateOrderedPrimaryRecords(records, "compact"); err != nil {
+		return dst, err
 	}
 	mark := len(dst)
 	planner := PrimaryValueLeafWindowPlanner{builder: builder}

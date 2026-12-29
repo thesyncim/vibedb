@@ -204,45 +204,18 @@ func ScanCompressedFiltered(
 	}
 
 	err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		stats.BlocksTotal++
-		stats.RowsTotal += uint64(v.Rows())
-		if skip, viaVTT1 := canSkipBlock(v.SkipMeta(), preds); skip {
-			if viaVTT1 {
-				stats.BlocksSkippedVTT1++
-			} else {
-				stats.BlocksSkippedMinMax++
-			}
-			return nil
-		}
-		stats.BlocksScanned++
-		stats.RowsScanned += uint64(v.Rows())
-		if v.HasStripeOverflow() {
-			stats.OverflowBlocksRead++
-		} else {
-			stats.InlineBlocksRead++
-		}
-		stripe, err := v.MaterializeStripeInto(sc.stripeBuf)
-		if err != nil {
+		stripe, skip, err := recordAndMaterializeBlock(&stats, sc, v, preds)
+		if err != nil || skip {
 			return err
 		}
-		if v.HasStripeOverflow() {
-			sc.stripeBuf = stripe
-		}
-		sel, hasSel, residual, err := evalCompressedPreds(stripe, v.Rows(), preds, sc)
-		if err != nil {
+		sel, hasSel, residual, matched, err := evalStripePreds(stripe, v.Rows(), preds, sc)
+		if err != nil || (hasSel && len(sel) == 0) {
 			return err
-		}
-		if hasSel && len(sel) == 0 {
-			return nil
 		}
 
 		// Fast path: count-only with zero residual predicates and zero projection.
 		if len(residual) == 0 && fn == nil {
-			if hasSel {
-				stats.RowsMatched += uint64(len(sel))
-			} else {
-				stats.RowsMatched += uint64(v.Rows())
-			}
+			stats.RowsMatched += matched
 			return nil
 		}
 

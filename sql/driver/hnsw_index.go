@@ -753,59 +753,8 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 			sc.hasTrgmSimThreshold = true
 		}
 		return result{}, nil
-	case "pg_trgm.word_similarity_threshold", "ivfflat.probes":
-		return result{}, nil
-	case "client_encoding":
-		if !stmt.Reset {
-			v := strings.TrimSpace(stmt.Value)
-			if v != "" && !eqFoldASCII(v, "UTF8") && !eqFoldASCII(v, "UTF-8") && !eqFoldASCII(v, "UNICODE") && !eqFoldASCII(v, "DEFAULT") {
-				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
-			}
-		}
-		return result{}, nil
-	case "standard_conforming_strings":
-		if !stmt.Reset {
-			v := strings.TrimSpace(stmt.Value)
-			if v != "" && !eqFoldASCII(v, "on") && !eqFoldASCII(v, "true") && v != "1" && !eqFoldASCII(v, "yes") && !eqFoldASCII(v, "default") {
-				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
-			}
-		}
-		return result{}, nil
-	case "search_path":
-		if !stmt.Reset {
-			for _, part := range strings.Split(stmt.Value, ",") {
-				p := strings.Trim(strings.TrimSpace(part), `"`)
-				if p == "" || eqFoldASCII(p, "public") || eqFoldASCII(p, "pg_catalog") || eqFoldASCII(p, "$user") || eqFoldASCII(p, "default") {
-					continue
-				}
-				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)
-			}
-		}
-		return result{}, nil
-	case "statement_timeout",
-		"lock_timeout",
-		"idle_in_transaction_session_timeout",
-		"idle_session_timeout",
-		"check_function_bodies",
-		"xmloption",
-		"client_min_messages",
-		"row_security",
-		"default_tablespace",
-		"default_table_access_method",
-		"default_transaction_isolation",
-		"default_transaction_read_only",
-		"application_name",
-		"bytea_output",
-		"datestyle",
-		"extra_float_digits",
-		"intervalstyle",
-		"synchronous_commit",
-		"timezone",
-		"transaction_timeout",
-		"all":
-		return result{}, nil
 	default:
-		return nil, fmt.Errorf("vibedb: unrecognized configuration parameter %q", stmt.Name)
+		return execCommonSetConfig(stmt, fold.lower(stmt.Name))
 	}
 }
 

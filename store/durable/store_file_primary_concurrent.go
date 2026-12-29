@@ -388,17 +388,7 @@ func (p *primaryConcurrentPublisher) submit(
 		var result primaryConcurrentPublishSignal
 		collection.publishSingleConcurrentPrimaryMutation(request, &result)
 
-		p.mu.Lock()
-		var next *primaryConcurrentPublishRequest
-		if p.count == 0 {
-			p.running = false
-		} else {
-			next = p.queue[0]
-		}
-		p.mu.Unlock()
-		if next != nil {
-			next.signal <- primaryConcurrentPublishSignal{leader: true}
-		}
+		p.finishLeaderTurn()
 		return result.handled, result.err
 	}
 	if p.count == len(p.queue) {
@@ -436,17 +426,7 @@ func (c *Table) publishSingleConcurrentPrimaryMutation(
 	*result = res[0]
 }
 
-func (p *primaryConcurrentPublisher) runOne(collection *Table) {
-	p.mu.Lock()
-	count := p.count
-	copy(p.batch[:count], p.queue[:count])
-	clear(p.queue[:count])
-	p.count = 0
-	p.mu.Unlock()
-
-	collection.publishConcurrentPrimaryMutations(p.batch[:count])
-	clear(p.batch[:count])
-
+func (p *primaryConcurrentPublisher) finishLeaderTurn() {
 	p.mu.Lock()
 	var next *primaryConcurrentPublishRequest
 	if p.count == 0 {
@@ -458,6 +438,20 @@ func (p *primaryConcurrentPublisher) runOne(collection *Table) {
 	if next != nil {
 		next.signal <- primaryConcurrentPublishSignal{leader: true}
 	}
+}
+
+func (p *primaryConcurrentPublisher) runOne(collection *Table) {
+	p.mu.Lock()
+	count := p.count
+	copy(p.batch[:count], p.queue[:count])
+	clear(p.queue[:count])
+	p.count = 0
+	p.mu.Unlock()
+
+	collection.publishConcurrentPrimaryMutations(p.batch[:count])
+	clear(p.batch[:count])
+
+	p.finishLeaderTurn()
 }
 
 func (c *Table) publishConcurrentPrimaryMutations(

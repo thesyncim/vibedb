@@ -350,10 +350,7 @@ func (sc *condLearnScratch) evalCandidateEdge(
 	sc.ctxCounts = ctxCounts
 	sc.tbl = tbl
 	for r := range n {
-		ctx := int(cols[p0][r])
-		if p1 >= 0 {
-			ctx = ctx*int(p1Card) + int(cols[p1][r])
-		}
+		ctx := condCtx(cols, p0, p1, p1Card, r)
 		ctxCounts[ctx]++
 		tbl[ctx*int(cardY)+int(cols[child][r])]++
 	}
@@ -394,10 +391,7 @@ func (sc *condLearnScratch) evalCandidateEdge(
 	rankHist := resizeZero(sc.rankHist, int(cardY))
 	sc.rankHist = rankHist
 	for r := range n {
-		ctx := int(cols[p0][r])
-		if p1 >= 0 {
-			ctx = ctx*int(p1Card) + int(cols[p1][r])
-		}
+		ctx := condCtx(cols, p0, p1, p1Card, r)
 		rk := inv[ctx*int(cardY)+int(cols[child][r])]
 		rankHist[rk]++
 	}
@@ -506,6 +500,21 @@ func validateDAG(edges []CondEdge, maxDepth int) error {
 	return nil
 }
 
+func condCtx(cols [][]uint32, p0, p1 int, p1Card uint32, r int) int {
+	ctx := int(cols[p0][r])
+	if p1 >= 0 {
+		return ctx*int(p1Card) + int(cols[p1][r])
+	}
+	return ctx
+}
+
+func (e *CondEdge) parentAt(k int) int {
+	if k == 1 {
+		return int(e.Parent1)
+	}
+	return int(e.Parent0)
+}
+
 func condValidateDFS(u int, edges []CondEdge, state []uint8, depth []int, maxDepth int) (int, error) {
 	if state[u] == 1 {
 		return 0, ErrCondCycle
@@ -520,10 +529,7 @@ func condValidateDFS(u int, edges []CondEdge, state []uint8, depth []int, maxDep
 	}
 	d := 0
 	for k := range int(e.ParentCount) {
-		p := int(e.Parent0)
-		if k == 1 {
-			p = int(e.Parent1)
-		}
+		p := e.parentAt(k)
 		if p >= len(edges) || p == u {
 			return 0, ErrCondCycle
 		}
@@ -551,11 +557,7 @@ func condCalcDepth(u int, edges []CondEdge) uint8 {
 	e := &edges[u]
 	var d uint8
 	for k := range int(e.ParentCount) {
-		p := int(e.Parent0)
-		if k == 1 {
-			p = int(e.Parent1)
-		}
-		d = max(d, condCalcDepth(p, edges)+1)
+		d = max(d, condCalcDepth(e.parentAt(k), edges)+1)
 	}
 	return d
 }

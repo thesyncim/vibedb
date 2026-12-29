@@ -312,17 +312,14 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 	} else if len(inSels) > 0 {
 		sel = CombineSelectivitiesBackoff(inSels)
 	}
+	return clampEstimatedRows(base, sel)
+}
+
+func clampEstimatedRows(base, sel float64) float64 {
 	if sel <= 0 {
 		return 0
 	}
-	est := base * sel
-	if est < 1.0 {
-		est = 1.0
-	}
-	if est > base {
-		est = base
-	}
-	return est
+	return min(base, max(1.0, base*sel))
 }
 
 type chunkBuf[T any] struct {

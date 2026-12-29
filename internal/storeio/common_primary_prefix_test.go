@@ -61,35 +61,30 @@ func TestCommonPrimaryPrefixMatchesCandidateOrder(t *testing.T) {
 			}
 			records[i].Key = key
 		}
-		for _, class := range []CommonPrimaryLeafClass{CommonPrimaryLeafNarrow, CommonPrimaryLeafWide} {
-			for _, size := range []int{1, 32, 191, 192, 193, class.slots()} {
-				rows := records[:size]
-				for i := range rows {
-					rows[i].Slot = 239
+		class := CommonPrimaryLeafWide
+		for _, size := range []int{1, 32, 191, 192, 193, class.slots()} {
+			rows := records[:size]
+			for i := range rows {
+				rows[i].Slot = 239
+			}
+			want, slots := referenceLeafPlacement(seed, rows, class.slots())
+			if want < size {
+				if err := PlaceCommonPrimaryLeafRecords(class, seed, rows); !errors.Is(err, ErrCommonPrimaryLeafFull) {
+					t.Fatalf("expected full leaf, got %v", err)
 				}
-				want, slots := referenceLeafPlacement(seed, rows, class.slots())
-				if want < size {
-					full := ErrCommonPrimaryLeafFull
-					if class == CommonPrimaryLeafNarrow {
-						full = ErrCommonPrimaryLeafNeedsWide
-					}
-					if err := PlaceCommonPrimaryLeafRecords(class, seed, rows); !errors.Is(err, full) {
-						t.Fatalf("expected full leaf, got %v", err)
-					}
-					for _, r := range rows {
-						if r.Slot != 239 {
-							t.Fatal("failed placement modified a slot")
-						}
+				for _, r := range rows {
+					if r.Slot != 239 {
+						t.Fatal("failed placement modified a slot")
 					}
 				}
-				got, err := placeCommonPrimaryPrefix(class, seed, rows, true)
-				if err != nil || got != want {
-					t.Fatalf("trial %d size %d got %d,%v want %d", trial, size, got, err, want)
-				}
-				for i := range got {
-					if rows[i].Slot != slots[i] {
-						t.Fatalf("trial %d row %d got slot %d want %d", trial, i, rows[i].Slot, slots[i])
-					}
+			}
+			got, err := placeCommonPrimaryPrefix(class, seed, rows, true)
+			if err != nil || got != want {
+				t.Fatalf("trial %d size %d got %d,%v want %d", trial, size, got, err, want)
+			}
+			for i := range got {
+				if rows[i].Slot != slots[i] {
+					t.Fatalf("trial %d row %d got slot %d want %d", trial, i, rows[i].Slot, slots[i])
 				}
 			}
 		}

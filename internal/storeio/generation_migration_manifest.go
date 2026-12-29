@@ -166,25 +166,28 @@ func validGenerationMigrationPrimaryRoot(ref PageRef, required bool) bool {
 	}
 }
 
+func validGenerationMigrationManifestFields(m GenerationMigrationManifest, cursorBytes int) bool {
+	return m.StoreID != ([16]byte{}) && m.MigrationID != ([16]byte{}) &&
+		m.Phase >= GenerationMigrationCopying && m.Phase <= GenerationMigrationAbandoned &&
+		m.SourceGeneration != 0 && m.TargetGeneration > m.SourceGeneration &&
+		m.AppliedSequence <= m.CapturedSequence && cursorBytes >= 0 &&
+		cursorBytes <= generationMigrationTrailerAt-generationMigrationHeaderBytes &&
+		validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) &&
+		validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) &&
+		validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) &&
+		validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase.targetRequired()) &&
+		validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) &&
+		validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) &&
+		(m.SourceCatalogBytes == 0) == (m.SourceCatalogHead == (PageRef{})) &&
+		(m.SourceIndexCount == 0) == (m.SourceExactIndexRoot == (PageRef{})) &&
+		validGenerationMigrationRetirementState(m) &&
+		validGenerationMigrationStagingState(m) &&
+		m.SourcePrimaryRoot.Generation <= m.SourceGeneration &&
+		m.TargetPrimaryRoot.Generation <= m.TargetGeneration
+}
+
 func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest) ([]byte, error) {
-	if len(dst) < GenerationMigrationManifestBytes || m.StoreID == ([16]byte{}) ||
-		m.MigrationID == ([16]byte{}) || m.Phase < GenerationMigrationCopying ||
-		m.Phase > GenerationMigrationAbandoned || m.SourceGeneration == 0 ||
-		m.TargetGeneration <= m.SourceGeneration ||
-		m.AppliedSequence > m.CapturedSequence || len(m.Cursor) >
-		generationMigrationTrailerAt-generationMigrationHeaderBytes ||
-		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
-		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
-		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
-		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase.targetRequired()) ||
-		!validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) ||
-		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
-		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
-		(m.SourceIndexCount == 0) != (m.SourceExactIndexRoot == (PageRef{})) ||
-		!validGenerationMigrationRetirementState(m) ||
-		!validGenerationMigrationStagingState(m) ||
-		m.SourcePrimaryRoot.Generation > m.SourceGeneration ||
-		m.TargetPrimaryRoot.Generation > m.TargetGeneration {
+	if len(dst) < GenerationMigrationManifestBytes || !validGenerationMigrationManifestFields(m, len(m.Cursor)) {
 		return nil, fmt.Errorf("%w: fields", ErrInvalidWrite)
 	}
 	image := dst[:GenerationMigrationManifestBytes]
@@ -232,9 +235,7 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 	encodePageRef(image[568:600], m.RetirementIntentCursor.Page)
 	binary.LittleEndian.PutUint64(image[600:608], m.RetirementIntentCursor.Entry)
 	copy(image[generationMigrationHeaderBytes:], m.Cursor)
-	checksum := PageChecksum(image[:generationMigrationTrailerAt])
-	binary.LittleEndian.PutUint32(image[generationMigrationTrailerAt:], checksum)
-	binary.LittleEndian.PutUint32(image[generationMigrationTrailerAt+4:], ^checksum)
+	segmentedTabletRouterSeal(image, generationMigrationTrailerAt)
 	return image, nil
 }
 
@@ -245,9 +246,7 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 		binary.LittleEndian.Uint32(src[8:12]) != DevelopmentFormatVersion {
 		return m, ErrGenerationMigrationManifestCorrupt
 	}
-	checksum := binary.LittleEndian.Uint32(src[generationMigrationTrailerAt:])
-	if binary.LittleEndian.Uint32(src[generationMigrationTrailerAt+4:]) != ^checksum ||
-		PageChecksum(src[:generationMigrationTrailerAt]) != checksum {
+	if !segmentedTabletRouterChecksumOK(src, generationMigrationTrailerAt) {
 		return m, ErrGenerationMigrationManifestCorrupt
 	}
 	m.Phase = GenerationMigrationPhase(src[12])
@@ -290,24 +289,8 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 	m.RetirementIntentCursor.Page = decodePageRef(src[568:600])
 	m.RetirementIntentCursor.Entry = binary.LittleEndian.Uint64(src[600:608])
 	cursorBytes := int(binary.LittleEndian.Uint32(src[320:324]))
-	if m.StoreID == ([16]byte{}) || m.MigrationID == ([16]byte{}) ||
-		m.Phase < GenerationMigrationCopying || m.Phase > GenerationMigrationAbandoned ||
-		m.SourceGeneration == 0 || m.TargetGeneration <= m.SourceGeneration ||
-		m.AppliedSequence > m.CapturedSequence || cursorBytes < 0 ||
-		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
-		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
-		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
-		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase.targetRequired()) ||
-		!validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) ||
-		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
-		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
-		(m.SourceIndexCount == 0) != (m.SourceExactIndexRoot == (PageRef{})) ||
-		!validGenerationMigrationRetirementState(m) ||
-		!validGenerationMigrationStagingState(m) ||
-		m.SourcePrimaryRoot.Generation > m.SourceGeneration ||
-		m.TargetPrimaryRoot.Generation > m.TargetGeneration ||
+	if !validGenerationMigrationManifestFields(m, cursorBytes) ||
 		!allZero(src[96:128]) || !allZero(src[332:336]) ||
-		cursorBytes > generationMigrationTrailerAt-generationMigrationHeaderBytes ||
 		!allZero(src[generationMigrationHeaderBytes+cursorBytes:generationMigrationTrailerAt]) {
 		return GenerationMigrationManifest{}, ErrGenerationMigrationManifestCorrupt
 	}

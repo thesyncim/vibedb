@@ -121,7 +121,7 @@ func (node *storeIndexPostingNode) collectSpans(
 				*arena = append(*arena, storeIndexChunkMask{chunk: m.chunks[j], mask: m.masks[j]})
 			}
 		} else {
-			m.wide.root.eachAll(m.wide.depth, 0, func(chunk uint32, mask uint64) {
+			m.wide.eachAll(func(chunk uint32, mask uint64) {
 				*arena = append(*arena, storeIndexChunkMask{chunk: chunk, mask: mask})
 			})
 		}
@@ -493,31 +493,9 @@ func (p *storePackedIndex) lookup(hash uint64) (storeio.PostingSegmentView, bool
 		case gh == hash:
 			low, high = g, g
 		case gh < hash:
-			low = g + 1
-			for step := 8; step > 0 && step < high-low; step <<= 1 {
-				if hi := low + step; refs[hi].hash < hash {
-					low = hi + 1
-				} else if refs[hi].hash == hash {
-					low, high = hi, hi
-					break
-				} else {
-					high = hi
-					break
-				}
-			}
+			low, high = gallopHash(refs, g+1, high, hash, true)
 		default:
-			high = g
-			for step := 8; step > 0 && step < high-low; step <<= 1 {
-				if lo := high - step; refs[lo].hash > hash {
-					high = lo
-				} else if refs[lo].hash == hash {
-					low, high = lo, lo
-					break
-				} else {
-					low = lo + 1
-					break
-				}
-			}
+			low, high = gallopHash(refs, low, g, hash, false)
 		}
 	}
 	for low < high {
@@ -541,6 +519,33 @@ func (p *storePackedIndex) lookup(hash uint64) (storeio.PostingSegmentView, bool
 		return storeio.PostingSegmentView{}, false
 	}
 	return segment, true
+}
+
+func gallopHash(refs []storePackedIndexRef, low, high int, hash uint64, forward bool) (int, int) {
+	for step := 8; step > 0 && step < high-low; step <<= 1 {
+		idx := high - step
+		if forward {
+			idx = low + step
+		}
+		h := refs[idx].hash
+		if h == hash {
+			return idx, idx
+		}
+		if forward {
+			if h < hash {
+				low = idx + 1
+			} else {
+				return low, idx
+			}
+		} else {
+			if h > hash {
+				high = idx
+			} else {
+				return idx + 1, high
+			}
+		}
+	}
+	return low, high
 }
 
 func (p *storePackedIndex) eachAll(hash uint64, visit func(uint32, uint64)) {

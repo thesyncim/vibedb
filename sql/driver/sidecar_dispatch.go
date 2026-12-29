@@ -280,6 +280,93 @@ func (d *database) sidecarIndexNameExistsLocked(name string) bool {
 	return false
 }
 
+// checkNewSidecarIndexNameLocked returns (skip, err) when checking whether
+// ddl.indexName collides with an existing sidecar, HNSW, or durable index.
+func (d *database) checkNewSidecarIndexNameLocked(t *table, regHas bool, ddl *preparedSidecarIndexDDL) (bool, error) {
+	if regHas || d.sidecarIndexNameExistsLocked(ddl.indexName) ||
+		(d.hnsw != nil && d.hnsw.hasIndexName(ddl.indexName)) ||
+		t.meta.hasIndexName(ddl.indexName) {
+		if ddl.ifNotExists {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
+	}
+	return false, nil
+}
+
+// decodeJSONObjectKey extracts an object member's unescaped key bytes using
+// scratch only when the raw JSON key contains escapes.
+func decodeJSONObjectKey(key vibejson.RawValue, scratch []byte) ([]byte, []byte, error) {
+	if raw, clean := key.StringBytes(); clean {
+		return raw, scratch, nil
+	}
+	next, _, err := key.AppendText(scratch[:0])
+	if err != nil {
+		return nil, scratch, err
+	}
+	return next, next, nil
+}
+
+// execCommonSetConfig handles PostgreSQL session SET/RESET parameters that do
+// not depend on build-tagged HNSW state.
+func execCommonSetConfig(stmt *sqlast.SetConfigStmt, lowerName string) (sqldriver.Result, error) {
+	switch lowerName {
+	case "client_encoding":
+		if !stmt.Reset {
+			v := strings.TrimSpace(stmt.Value)
+			if v != "" && !eqFoldASCII(v, "UTF8") && !eqFoldASCII(v, "UTF-8") && !eqFoldASCII(v, "UNICODE") && !eqFoldASCII(v, "DEFAULT") {
+				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
+			}
+		}
+		return result{}, nil
+	case "standard_conforming_strings":
+		if !stmt.Reset {
+			v := strings.TrimSpace(stmt.Value)
+			if v != "" && !eqFoldASCII(v, "on") && !eqFoldASCII(v, "true") && v != "1" && !eqFoldASCII(v, "yes") && !eqFoldASCII(v, "default") {
+				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
+			}
+		}
+		return result{}, nil
+	case "search_path":
+		if !stmt.Reset {
+			for _, part := range strings.Split(stmt.Value, ",") {
+				p := strings.Trim(strings.TrimSpace(part), `"`)
+				if p == "" || eqFoldASCII(p, "public") || eqFoldASCII(p, "pg_catalog") || eqFoldASCII(p, "$user") || eqFoldASCII(p, "default") {
+					continue
+				}
+				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)
+			}
+		}
+		return result{}, nil
+	case "pg_trgm.word_similarity_threshold",
+		"ivfflat.probes",
+		"statement_timeout",
+		"lock_timeout",
+		"idle_in_transaction_session_timeout",
+		"idle_session_timeout",
+		"check_function_bodies",
+		"xmloption",
+		"client_min_messages",
+		"row_security",
+		"default_tablespace",
+		"default_table_access_method",
+		"default_transaction_isolation",
+		"default_transaction_read_only",
+		"application_name",
+		"bytea_output",
+		"datestyle",
+		"extra_float_digits",
+		"intervalstyle",
+		"synchronous_commit",
+		"timezone",
+		"transaction_timeout",
+		"all":
+		return result{}, nil
+	default:
+		return nil, fmt.Errorf("vibedb: unrecognized configuration parameter %q", stmt.Name)
+	}
+}
+
 func (meta *tableMeta) hasIndexName(name string) bool {
 	if meta == nil {
 		return false

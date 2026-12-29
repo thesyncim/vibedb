@@ -11,6 +11,31 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
+func (t *tx) lockDBForWriteDDL(ctx context.Context) (*database, error) {
+	d := t.conn.db
+	if err := lockContext(ctx, &d.mu); err != nil {
+		return nil, err
+	}
+	d.drainPendingConflictsLocked()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, sqldriver.ErrBadConn
+	}
+	return d, nil
+}
+
+func (t *tx) rlockDBForDDL(ctx context.Context) (*database, error) {
+	d := t.conn.db
+	if err := rlockContext(ctx, &d.mu); err != nil {
+		return nil, err
+	}
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, sqldriver.ErrBadConn
+	}
+	return d, nil
+}
+
 func (t *tx) execDDLStatement(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -56,14 +81,11 @@ func (t *tx) stageCreateTable(
 	if err := validateCatalogTableName(definition.Name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE: %w", err)
 	}
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.RUnlock()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
 
 	if _, exists := t.effectiveTableLocked(definition.Name); exists {
 		if definition.IfNotExists {

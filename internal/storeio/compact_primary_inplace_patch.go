@@ -102,6 +102,23 @@ const inplaceLongDictEntry = 32
 // key, or invalid metadata) fails closed and returns (nil, 0, false, nil) so
 // callers fall back cleanly to PatchCompactPrimaryStripeReplacements or
 // MergeCompactPrimaryStripe without mutating dst.
+func canPatchCompactLeafInPlace(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	stripe *CompactPrimaryStripeView,
+	count int,
+) bool {
+	if stripe == nil || stripe.hasUnion || stripe.stamped ||
+		len(stripe.page) < PageHeaderSize+PageTrailerSize ||
+		len(dst) < len(stripe.page) || count == 0 || count > stripe.rows ||
+		header.Generation < stripe.header.Generation ||
+		header.Generation >= uint64(1)<<48 ||
+		commonPrimaryLeafOverlaps(dst[:len(stripe.page)], stripe.page) {
+		return false
+	}
+	return header.StoreID == ([16]byte{}) || header.StoreID == stripe.header.StoreID
+}
+
 func TryPatchCompactLeafInPlace(
 	dst []byte,
 	header CommonPrimaryLeafHeader,
@@ -109,15 +126,7 @@ func TryPatchCompactLeafInPlace(
 	changes []CompactPrimaryChange,
 	builder *UnifiedPrimaryLeafBuilder,
 ) (page []byte, rows int, ok bool, err error) {
-	if stripe == nil || builder == nil || stripe.hasUnion || stripe.stamped ||
-		len(stripe.page) < PageHeaderSize+PageTrailerSize ||
-		len(dst) < len(stripe.page) || len(changes) == 0 || len(changes) > stripe.rows ||
-		header.Generation < stripe.header.Generation ||
-		header.Generation >= uint64(1)<<48 ||
-		commonPrimaryLeafOverlaps(dst[:len(stripe.page)], stripe.page) {
-		return nil, 0, false, nil
-	}
-	if header.StoreID != ([16]byte{}) && header.StoreID != stripe.header.StoreID {
+	if builder == nil || !canPatchCompactLeafInPlace(dst, header, stripe, len(changes)) {
 		return nil, 0, false, nil
 	}
 	var writeStack [64]inplaceColumnWrite
@@ -131,12 +140,11 @@ func TryPatchCompactLeafInPlace(
 	for i := range changes {
 		change := &changes[i]
 		if change.Remove || change.Value.IsOverflow() ||
-			len(change.Key) == 0 || len(change.Value.Inline) == 0 {
-			inplaceDupPool.Put(dup)
-			return nil, 0, false, nil
-		}
-		if i != 0 && bytes.Compare(changes[i-1].Key, change.Key) >= 0 {
-			inplaceDupPool.Put(dup)
+			len(change.Key) == 0 || len(change.Value.Inline) == 0 ||
+			(i != 0 && bytes.Compare(changes[i-1].Key, change.Key) >= 0) {
+			if dup != nil {
+				inplaceDupPool.Put(dup)
+			}
 			return nil, 0, false, nil
 		}
 		if dup == nil && len(writes)+inplaceCacheMaxHoles > cap(writes) && len(changes) > 8 {
@@ -147,23 +155,21 @@ func TryPatchCompactLeafInPlace(
 			}
 			dup.writes = append(dup.writes[:0], writes...)
 		}
-		var ok bool
-		var err error
-		var nextMinRank int
 		if dup != nil {
-			dup.writes, nextMinRank, ok, err = stripe.collectInplaceColumnWritesCached(
+			dup.writes, minRank, ok, err = stripe.collectInplaceColumnWritesCached(
 				change.Key, change.Value.Inline, builder, &shapeCache, minRank, dup.writes, valueBuf[:0],
 			)
 		} else {
-			writes, nextMinRank, ok, err = stripe.collectInplaceColumnWritesCached(
+			writes, minRank, ok, err = stripe.collectInplaceColumnWritesCached(
 				change.Key, change.Value.Inline, builder, &shapeCache, minRank, writes, valueBuf[:0],
 			)
 		}
 		if err != nil || !ok {
-			inplaceDupPool.Put(dup)
+			if dup != nil {
+				inplaceDupPool.Put(dup)
+			}
 			return nil, 0, false, err
 		}
-		minRank = nextMinRank
 	}
 	if dup != nil {
 		page, rows, ok, err = applyInplaceColumnWrites(dst, header.Generation, stripe, dup.writes)
@@ -362,15 +368,7 @@ func TryPatchCompactLeafInPlaceReplacements(
 	replacements []CommonPrimaryUnifiedReplacement,
 	builder *UnifiedPrimaryLeafBuilder,
 ) (page []byte, rows int, ok bool, err error) {
-	if stripe == nil || builder == nil || stripe.hasUnion || stripe.stamped ||
-		len(stripe.page) < PageHeaderSize+PageTrailerSize ||
-		len(dst) < len(stripe.page) || len(replacements) == 0 || len(replacements) > stripe.rows ||
-		header.Generation < stripe.header.Generation ||
-		header.Generation >= uint64(1)<<48 ||
-		commonPrimaryLeafOverlaps(dst[:len(stripe.page)], stripe.page) {
-		return nil, 0, false, nil
-	}
-	if header.StoreID != ([16]byte{}) && header.StoreID != stripe.header.StoreID {
+	if builder == nil || !canPatchCompactLeafInPlace(dst, header, stripe, len(replacements)) {
 		return nil, 0, false, nil
 	}
 	var writeStack [64]inplaceColumnWrite
@@ -384,6 +382,7 @@ func TryPatchCompactLeafInPlaceReplacements(
 		if cap(dup.writes) < len(replacements) {
 			dup.writes = make([]inplaceColumnWrite, 0, len(replacements))
 		}
+		dup.writes = dup.writes[:0]
 		defer inplaceDupPool.Put(dup)
 	}
 	for i := range replacements {
@@ -410,8 +409,6 @@ func TryPatchCompactLeafInPlaceReplacements(
 			dup.epochs[slot] = dup.epoch
 			dup.slots[slot] = uint32(i + 1)
 		}
-		var ok bool
-		var err error
 		if rep.ScalarPatch.valid() {
 			var handled bool
 			if dup != nil {

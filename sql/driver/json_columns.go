@@ -108,15 +108,10 @@ func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) (
 			continue
 		}
 		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, textErr
-			}
-			keyBytes = keyText
+		var textErr error
+		keyBytes, keyText, textErr = decodeJSONObjectKey(key, keyText)
+		if textErr != nil {
+			return nil, textErr
 		}
 		var column *jsonColumnKey
 		for k := range jsonKeys {

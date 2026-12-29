@@ -118,6 +118,12 @@ func (p *Parser) canExpandDeclaredMultiStar(sel *SelectStmt) (bool, error) {
 	return true, nil
 }
 
+func isExpandableQualifiedStar(col ResultColumn, from []TableRef) bool {
+	return col.isStar() && col.Alias == "" && col.Path != nil &&
+		col.Path.Source >= 0 && col.Path.Source < len(from) &&
+		from[col.Path.Source].Kind == RelationTable
+}
+
 func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
 	if len(sel.Columns) == 0 || len(sel.From) == 0 || sel.Set != nil {
 		return nil
@@ -209,10 +215,7 @@ func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
 	// when the referenced FROM item is a declared table.
 	hasExpandable := false
 	for i := range sel.Columns {
-		col := sel.Columns[i]
-		if col.isStar() && col.Alias == "" && col.Path != nil &&
-			col.Path.Source >= 0 && col.Path.Source < len(sel.From) &&
-			sel.From[col.Path.Source].Kind == RelationTable {
+		if isExpandableQualifiedStar(sel.Columns[i], sel.From) {
 			hasExpandable = true
 			break
 		}
@@ -223,9 +226,7 @@ func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
 	expanded := make([]ResultColumn, 0, len(sel.Columns)+4)
 	for i := range sel.Columns {
 		col := sel.Columns[i]
-		if col.isStar() && col.Alias == "" && col.Path != nil &&
-			col.Path.Source >= 0 && col.Path.Source < len(sel.From) &&
-			sel.From[col.Path.Source].Kind == RelationTable {
+		if isExpandableQualifiedStar(col, sel.From) {
 			names, err := p.declaredColumns(sel.From[col.Path.Source].Name, col.Pos)
 			if err != nil {
 				return err
@@ -439,6 +440,23 @@ func (p *Parser) declaredOwner(from []TableRef, limit int, name string) (owner, 
 // rule. When every visible relation is declared and none local owns the name,
 // PostgreSQL looks in the enclosing query levels, nearest first, and reports
 // an undefined column when none has it.
+func (p *Parser) resolveDeclaredOutcome(path *PathExpr, name string, owner, declared int, unchecked bool, depth int) (resolved, done bool, err error) {
+	switch {
+	case owner >= 0:
+		path.Source = owner
+		if depth > 0 {
+			p.bindCorrelationPath(path, depth, owner)
+		}
+		return true, true, nil
+	case declared > 1:
+		return false, true, newAmbiguousColumnReferenceError(p.lx.src, path.Pos, name)
+	case unchecked || declared == 1:
+		return false, true, nil
+	default:
+		return false, false, nil
+	}
+}
+
 func (p *Parser) bindDeclaredColumn(entry *pendingPath, limit int) (bool, error) {
 	path := entry.path
 	name := path.Segments[0].Key
@@ -446,14 +464,8 @@ func (p *Parser) bindDeclaredColumn(entry *pendingPath, limit int) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	switch {
-	case owner >= 0:
-		path.Source = owner
-		return true, nil
-	case declared > 1:
-		return false, newAmbiguousColumnReferenceError(p.lx.src, path.Pos, name)
-	case unchecked || declared == 1:
-		return false, nil
+	if resolved, done, err := p.resolveDeclaredOutcome(path, name, owner, declared, unchecked, 0); done {
+		return resolved, err
 	}
 	if p.correlation != nil {
 		depth := 1
@@ -464,16 +476,8 @@ func (p *Parser) bindDeclaredColumn(entry *pendingPath, limit int) (bool, error)
 				if err != nil {
 					return false, err
 				}
-				switch {
-				case owner >= 0:
-					path.Source = owner
-					p.bindCorrelationPath(path, depth, owner)
-					return true, nil
-				case declared > 1:
-					return false, newAmbiguousColumnReferenceError(p.lx.src, path.Pos, name)
-				case unchecked || declared == 1:
-					// A document relation may own the name; keep the local rule.
-					return false, nil
+				if resolved, done, err := p.resolveDeclaredOutcome(path, name, owner, declared, unchecked, depth); done {
+					return resolved, err
 				}
 			}
 			depth++

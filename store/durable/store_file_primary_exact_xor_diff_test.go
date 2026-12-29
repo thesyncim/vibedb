@@ -3,11 +3,42 @@ package durable
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
+
+func unionSortedExactDiffTermRefs(
+	scratch []uint32,
+	finalContrib, baseContrib exactBucketIndexContribution,
+) []uint32 {
+	union := slices.Grow(scratch[:0], len(finalContrib.masks)+len(baseContrib.masks))
+	for i := range finalContrib.masks {
+		union = append(union, uint32(i))
+	}
+	for i := range baseContrib.masks {
+		termBytes := baseContrib.termBytes(uint16(i))
+		h := exactContribHash(termBytes)
+		if i < len(baseContrib.hashes) {
+			h = baseContrib.hashes[i]
+		}
+		if _, ok := finalContrib.lookupIDHash(termBytes, h); !ok {
+			union = append(union, (1<<16)|uint32(i))
+		}
+	}
+	refBytes := func(ref uint32) []byte {
+		if ref&(1<<16) == 0 {
+			return finalContrib.termBytes(uint16(ref))
+		}
+		return baseContrib.termBytes(uint16(ref))
+	}
+	slices.SortFunc(union, func(a, b uint32) int {
+		return bytes.Compare(refBytes(a), refBytes(b))
+	})
+	return union
+}
 
 func TestExactContributionXORDiffParityAndLargeSeenSet(t *testing.T) {
 	// Exercise >256 terms to cover the heap-backed seenBase branch alongside
