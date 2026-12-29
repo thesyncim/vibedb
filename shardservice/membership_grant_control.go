@@ -245,17 +245,7 @@ func writeMembershipGrantFull(writer io.Writer, raw []byte) error {
 	if writer == nil {
 		return ErrMembershipGrantControl
 	}
-	for len(raw) != 0 {
-		written, err := writer.Write(raw)
-		if err != nil {
-			return err
-		}
-		if written <= 0 || written > len(raw) {
-			return ErrMembershipGrantControl
-		}
-		raw = raw[written:]
-	}
-	return nil
+	return writeFullChecked(writer, raw)
 }
 
 func boundedMembershipGrantDeadline(ctx context.Context, configured time.Time) time.Time {

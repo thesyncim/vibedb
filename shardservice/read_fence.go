@@ -272,6 +272,32 @@ func (f *readFenceSet) enterWrite(
 	return f.enterWriteSlow(ctx, bucketBits, scopes)
 }
 
+func waitFenceChanged(ctx context.Context, changed <-chan struct{}, deadline time.Time) bool {
+	if deadline.IsZero() {
+		select {
+		case <-changed:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return true
+	}
+	timer := time.NewTimer(wait)
+	select {
+	case <-changed:
+		stopReadFenceTimer(timer)
+		return true
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		stopReadFenceTimer(timer)
+		return false
+	}
+}
+
 func (f *readFenceSet) enterWriteSlow(
 	ctx context.Context,
 	bucketBits uint8,
@@ -289,9 +315,7 @@ func (f *readFenceSet) enterWriteSlow(
 			if f.barrierConflictLocked(bucketBits, scopes) {
 				changed := f.changed
 				f.mu.Unlock()
-				select {
-				case <-changed:
-				case <-ctx.Done():
+				if !waitFenceChanged(ctx, changed, time.Time{}) {
 					return 0, ctx.Err()
 				}
 				f.mu.Lock()
@@ -313,29 +337,8 @@ func (f *readFenceSet) enterWriteSlow(
 		}
 		changed := f.changed
 		deadline := f.earliestFenceDeadlineLocked(bucketBits, scopes)
-		wait := time.Until(deadline)
 		f.mu.Unlock()
-		if wait <= 0 {
-			f.mu.Lock()
-			continue
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-changed:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		case <-timer.C:
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+		if !waitFenceChanged(ctx, changed, deadline) {
 			f.leaveWrite(token)
 			return 0, ctx.Err()
 		}
@@ -378,29 +381,14 @@ func (f *readFenceSet) enterTarget(
 			return token, nil
 		}
 		changed := f.changed
-		deadline := f.earliestFenceDeadlineLocked(bucketBits, scopes)
+		var deadline time.Time
+		if !writerConflict {
+			deadline = f.earliestFenceDeadlineLocked(bucketBits, scopes)
+		}
 		f.mu.Unlock()
-		if writerConflict || deadline.IsZero() {
-			select {
-			case <-changed:
-			case <-ctx.Done():
-				f.leaveTarget(token)
-				return 0, ctx.Err()
-			}
-		} else {
-			wait := time.Until(deadline)
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-changed:
-					stopReadFenceTimer(timer)
-				case <-timer.C:
-				case <-ctx.Done():
-					stopReadFenceTimer(timer)
-					f.leaveTarget(token)
-					return 0, ctx.Err()
-				}
-			}
+		if !waitFenceChanged(ctx, changed, deadline) {
+			f.leaveTarget(token)
+			return 0, ctx.Err()
 		}
 		f.mu.Lock()
 		if f.closed {

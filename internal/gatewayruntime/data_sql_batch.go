@@ -166,10 +166,7 @@ func writeNativeSQLBatchResponse(
 	if err := writer.BeginObject(); err != nil {
 		return err
 	}
-	if err := writer.Key("ok"); err != nil {
-		return err
-	}
-	if err := writer.Bool(true); err != nil {
+	if err := writeJSONBool(writer, "ok", true); err != nil {
 		return err
 	}
 	if err := writer.Key("found"); err != nil {
@@ -250,31 +247,19 @@ func writeNativeSQLBatchObservation(
 	}
 	for index := range identities {
 		if index == 2 {
-			if err := writer.Key("topology_recovery_epoch"); err != nil {
-				return err
-			}
-			if err := writer.Uint(observation.Group.TopologyRecoveryEpoch); err != nil {
+			if err := writeJSONUint(writer, "topology_recovery_epoch", observation.Group.TopologyRecoveryEpoch); err != nil {
 				return err
 			}
 		}
-		if err := writer.Key(identities[index].name); err != nil {
-			return err
-		}
-		if err := writeNativeHex(writer, identities[index].value); err != nil {
+		if err := writeJSONHex(writer, identities[index].name, identities[index].value); err != nil {
 			return err
 		}
 	}
-	if err := writer.Key("applied"); err != nil {
-		return err
-	}
-	if err := writer.Uint(observation.Applied); err != nil {
+	if err := writeJSONUint(writer, "applied", observation.Applied); err != nil {
 		return err
 	}
 	if observation.Retries != 0 {
-		if err := writer.Key("retries"); err != nil {
-			return err
-		}
-		if err := writer.Int(int64(observation.Retries)); err != nil {
+		if err := writeJSONInt(writer, "retries", int64(observation.Retries)); err != nil {
 			return err
 		}
 	}
@@ -287,16 +272,10 @@ func writeNativeSQLBatchConnResponse(
 	response *nativeSQLBatchWireResponse,
 	timeout time.Duration,
 ) error {
-	if connection == nil || writer == nil || timeout <= 0 {
+	if writer == nil {
 		return errInvalidNativeSQLBatchResponse
 	}
-	if err := connection.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-		return err
-	}
-	writeErr := writeNativeSQLBatchResponse(writer, response)
-	clearErr := connection.SetWriteDeadline(time.Time{})
-	if writeErr != nil {
-		return writeErr
-	}
-	return clearErr
+	return writeWithDeadline(connection, timeout, errInvalidNativeSQLBatchResponse, func() error {
+		return writeNativeSQLBatchResponse(writer, response)
+	})
 }

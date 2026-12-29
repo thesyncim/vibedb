@@ -283,18 +283,11 @@ func runGatewayHotShardPublisher(
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := runtime.PublishOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					logf("gateway: publish hot-shard pressure: %v", err)
-				}
+		runInterval(ctx, interval, false, func() {
+			if err := runtime.PublishOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logf("gateway: publish hot-shard pressure: %v", err)
 			}
-		}
+		})
 	}()
 	return done
 }

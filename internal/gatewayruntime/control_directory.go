@@ -844,6 +844,27 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 	return nil
 }
 
+func runInterval(ctx context.Context, interval time.Duration, immediate bool, fn func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	if immediate {
+		fn()
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fn()
+		}
+	}
+}
+
 func (runtime *Runtime) runControlDirectory() {
 	if runtime == nil || runtime.config.ControlDirectory == nil && runtime.authority == nil {
 		return
@@ -853,16 +874,9 @@ func (runtime *Runtime) runControlDirectory() {
 	if interval <= 0 {
 		interval = time.Second
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-runtime.ctx.Done():
-			return
-		case <-ticker.C:
-			if err := runtime.refreshLiveControlDirectory(runtime.ctx); err != nil {
-				runtime.config.Logf("gatewayruntime: refresh live control directory: %v", err)
-			}
+	runInterval(runtime.ctx, interval, false, func() {
+		if err := runtime.refreshLiveControlDirectory(runtime.ctx); err != nil {
+			runtime.config.Logf("gatewayruntime: refresh live control directory: %v", err)
 		}
-	}
+	})
 }

@@ -73,28 +73,16 @@ func writeIssuerOpenResponse(writer *vibejson.Writer, result gateway.ReplicatedI
 	if err := writer.BeginObject(); err != nil {
 		return err
 	}
-	if err := writer.Key("ok"); err != nil {
+	if err := writeJSONBool(writer, "ok", true); err != nil {
 		return err
 	}
-	if err := writer.Bool(true); err != nil {
+	if err := writeJSONRaw(writer, "op", []byte(`"issuer_open"`)); err != nil {
 		return err
 	}
-	if err := writer.Key("op"); err != nil {
-		return err
-	}
-	if err := writer.RawUnchecked([]byte(`"issuer_open"`)); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "installation_id", result.Installation[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "issuer_epoch", result.Epoch); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "lane_ordinal", uint64(result.LaneOrdinal)); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "grant_digest", result.GrantDigest[:]); err != nil {
+	if err := writeJSONIssuerRef(writer, gateway.ReplicatedIssuerReference{
+		Installation: result.Installation, Epoch: result.Epoch,
+		LaneOrdinal: result.LaneOrdinal, GrantDigest: result.GrantDigest,
+	}); err != nil {
 		return err
 	}
 	if err := writer.EndObject(); err != nil {

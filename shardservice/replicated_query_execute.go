@@ -160,6 +160,58 @@ func (res *fencedSQLResult) checkContext(ctx context.Context, err *error) {
 	}
 }
 
+type replicatedSQLAsOfReadSource interface {
+	NewAsOfReadSession(
+		context.Context,
+		*replicatedstate.AsOfReadCut,
+		query.ExecOptions,
+	) (*sqldriver.ReplicatedReadSession, error)
+}
+
+func (frame *replicatedSQLLease) beginAttempt(ctx context.Context, budget replicatedSQLBudget, req *ShardRequest, withExtensions bool) (query.ExecOptions, func(), error) {
+	flag := &frame.cancel
+	flag.Reset()
+	flag.BindDone(ctx.Done())
+	options := budget.execOptions(req, flag)
+	if withExtensions {
+		var err error
+		options.Extensions, err = ext.ManagerForImage(req.Extensions)
+		if err != nil {
+			flag.BindDone(nil)
+			return query.ExecOptions{}, nil, err
+		}
+	}
+	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
+	return options, func() { flag.BindDone(nil) }, nil
+}
+
+func executeFencedSQLBudgetAsOf(
+	ctx context.Context,
+	source replicatedSQLAsOfReadSource,
+	cut *replicatedstate.AsOfReadCut,
+	req *ShardRequest,
+	budget replicatedSQLBudget,
+	frame *replicatedSQLLease,
+	semanticDirect bool,
+) (res fencedSQLResult, err error) {
+	defer res.checkContext(ctx, &err)
+	if !req.validFencedSQLRead(false) {
+		return NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode").fencedSQLReply(budget.resultBytes, semanticDirect)
+	}
+	options, unbind, err := frame.beginAttempt(ctx, budget, req, false)
+	if err != nil {
+		return fencedSQLResult{}, err
+	}
+	defer unbind()
+	defer func() { err = endReplicatedSQLMemory(&frame.memory, &frame.cancel, err) }()
+
+	session, err := source.NewAsOfReadSession(ctx, cut, options)
+	if err != nil {
+		return fencedSQLResult{}, err
+	}
+	return executeFencedSQLSession(ctx, session, req, budget, frame, semanticDirect)
+}
+
 func executeFencedSQLBudget(ctx context.Context, source interface {
 	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
 }, cut *replicatedstate.DataReadCut, req *ShardRequest, budget replicatedSQLBudget, frame *replicatedSQLLease, semanticDirect bool) (res fencedSQLResult, err error) {
@@ -167,17 +219,12 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 	if !req.validFencedSQLRead(true) {
 		return NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode").fencedSQLReply(budget.resultBytes, semanticDirect)
 	}
-	flag := &frame.cancel
-	flag.Reset()
-	flag.BindDone(ctx.Done())
-	defer flag.BindDone(nil)
-	options := budget.execOptions(req, flag)
-	options.Extensions, err = ext.ManagerForImage(req.Extensions)
+	options, unbind, err := frame.beginAttempt(ctx, budget, req, true)
 	if err != nil {
 		return fencedSQLResult{}, err
 	}
-	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
-	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
+	defer unbind()
+	defer func() { err = endReplicatedSQLMemory(&frame.memory, &frame.cancel, err) }()
 	if req.GraphRead.Present() {
 		return executeGraphProbe(ctx, source, cut, req, frame, int(options.ResultBytes), budget.workingBytes, semanticDirect)
 	}
@@ -239,17 +286,12 @@ func executeFencedSQLPointBudget(
 	if !req.validFencedSQLRead(false) {
 		return NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode").fencedSQLReply(budget.resultBytes, semanticDirect)
 	}
-	flag := &frame.cancel
-	flag.Reset()
-	flag.BindDone(ctx.Done())
-	defer flag.BindDone(nil)
-	options := budget.execOptions(req, flag)
-	options.Extensions, err = ext.ManagerForImage(req.Extensions)
+	options, unbind, err := frame.beginAttempt(ctx, budget, req, true)
 	if err != nil {
 		return fencedSQLResult{}, err
 	}
-	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
-	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
+	defer unbind()
+	defer func() { err = endReplicatedSQLMemory(&frame.memory, &frame.cancel, err) }()
 	if reusable, ok := source.(interface {
 		AcquireReplicatedTrustedPointReadInto(context.Context, replication.RelationID, []byte,
 			replicatedstate.PointReadResult, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error

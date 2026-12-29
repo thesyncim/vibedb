@@ -407,18 +407,8 @@ func (r *gatewaySchemaDDLRuntime) releaseAbandonedDrain(ctx context.Context,
 			drain.State != routegate.DrainPending && drain.State != routegate.DrainActive {
 			return nil
 		}
-		session, err := r.openGateSession(ctx, operation, route)
-		if err != nil {
+		if err := r.releaseRouteGateSession(ctx, operation, route, drain, identity, binding); err != nil {
 			return err
-		}
-		command := routegate.Command{Operation: routegate.OperationReleaseExclusive,
-			Epoch: drain.Epoch, Identity: identity, Binding: binding}
-		releaseErr := r.retryDirectoryAuthorization(ctx, func() error {
-			_, routeErr := session.RouteGate(ctx, command)
-			return routeErr
-		})
-		if releaseErr = errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx)); releaseErr != nil {
-			return releaseErr
 		}
 		observed, err = r.readRouteGate(ctx, route, observed.Applied)
 		if err != nil {
@@ -549,19 +539,33 @@ func (r *gatewaySchemaDDLRuntime) releaseCompletedSchemaGate(ctx context.Context
 		if drain.Identity != identity || drain.Binding != binding {
 			continue
 		}
-		session, openErr := r.openGateSession(ctx, operation, route)
-		if openErr != nil {
-			return false, openErr
+		if err := r.releaseRouteGateSession(ctx, operation, route, drain, identity, binding); err != nil {
+			return true, err
 		}
-		command := routegate.Command{Operation: routegate.OperationReleaseExclusive,
-			Epoch: drain.Epoch, Identity: identity, Binding: binding}
-		releaseErr := r.retryDirectoryAuthorization(ctx, func() error {
-			_, routeErr := session.RouteGate(ctx, command)
-			return routeErr
-		})
-		return true, errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx))
+		return true, nil
 	}
 	return false, nil
+}
+
+func (r *gatewaySchemaDDLRuntime) releaseRouteGateSession(
+	ctx context.Context,
+	operation [32]byte,
+	route gateway.ReplicatedRoute,
+	drain routegate.DrainRecord,
+	identity routegate.Identity,
+	binding routegate.Binding,
+) error {
+	session, err := r.openGateSession(ctx, operation, route)
+	if err != nil {
+		return err
+	}
+	command := routegate.Command{Operation: routegate.OperationReleaseExclusive,
+		Epoch: drain.Epoch, Identity: identity, Binding: binding}
+	releaseErr := r.retryDirectoryAuthorization(ctx, func() error {
+		_, routeErr := session.RouteGate(ctx, command)
+		return routeErr
+	})
+	return errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx))
 }
 
 func (r *gatewaySchemaDDLRuntime) releaseGate(ctx context.Context,
@@ -583,17 +587,7 @@ func (r *gatewaySchemaDDLRuntime) releaseGate(ctx context.Context,
 		drain.Binding != gate.binding {
 		return nil
 	}
-	session, err := r.openGateSession(ctx, operation, route)
-	if err != nil {
-		return err
-	}
-	command := routegate.Command{Operation: routegate.OperationReleaseExclusive,
-		Epoch: drain.Epoch, Identity: gate.identity, Binding: gate.binding}
-	releaseErr := r.retryDirectoryAuthorization(ctx, func() error {
-		_, routeErr := session.RouteGate(ctx, command)
-		return routeErr
-	})
-	return errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx))
+	return r.releaseRouteGateSession(ctx, operation, route, drain, gate.identity, gate.binding)
 }
 
 // Recover settles every nonterminal schema operation. It runs beside new

@@ -2,8 +2,6 @@ package gatewayruntime
 
 import (
 	"bytes"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -275,69 +273,23 @@ func WriteObservabilityPrometheusMetrics(buf *bytes.Buffer, reg *statstatements.
 	}
 	if reg != nil {
 		s := reg.SummarySnapshot()
-		buf.WriteString("# HELP vibedb_stat_statements_tracked Distinct normalized SQL fingerprints currently retained in the statement stats registry.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_tracked gauge\n")
-		fmt.Fprintf(buf, "vibedb_stat_statements_tracked %d\n", s.Tracked)
-
-		buf.WriteString("# HELP vibedb_stat_statements_evictions_total Total statement fingerprints evicted via LRU when the registry reached capacity.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_evictions_total counter\n")
-		fmt.Fprintf(buf, "vibedb_stat_statements_evictions_total %d\n", s.Evictions)
-
-		buf.WriteString("# HELP vibedb_stat_statements_calls_total Total SQL executions recorded in stat_statements.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_calls_total counter\n")
-		fmt.Fprintf(buf, "vibedb_stat_statements_calls_total %d\n", s.CallsTotal)
-
-		buf.WriteString("# HELP vibedb_stat_statements_errors_total Total failed SQL executions recorded in stat_statements.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_errors_total counter\n")
-		fmt.Fprintf(buf, "vibedb_stat_statements_errors_total %d\n", s.ErrorsTotal)
-
-		buf.WriteString("# HELP vibedb_stat_statements_rows_total Total rows returned or affected across recorded SQL statements.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_rows_total counter\n")
-		fmt.Fprintf(buf, "vibedb_stat_statements_rows_total %d\n", s.RowsTotal)
-
-		buf.WriteString("# HELP vibedb_stat_statements_exec_seconds_total Cumulative SQL execution duration in seconds.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_exec_seconds_total counter\n")
-		fmt.Fprintf(buf, "vibedb_stat_statements_exec_seconds_total %s\n", strconv.FormatFloat(float64(s.ExecTimeNsTotal)/1e9, 'f', -1, 64))
-
-		buf.WriteString("# HELP vibedb_stat_statements_exec_duration_seconds Histogram of SQL statement execution durations in seconds.\n")
-		buf.WriteString("# TYPE vibedb_stat_statements_exec_duration_seconds histogram\n")
-		var cumulative uint64
-		for i, boundUS := range statstatements.LatencyBucketBoundsUS {
-			cumulative += s.LatencyBuckets[i]
-			le := strconv.FormatFloat(float64(boundUS)/1e6, 'f', -1, 64)
-			fmt.Fprintf(buf, "vibedb_stat_statements_exec_duration_seconds_bucket{le=\"%s\"} %d\n", le, cumulative)
-		}
-		cumulative += s.LatencyBuckets[statstatements.LatencyBucketCount-1]
-		fmt.Fprintf(buf, "vibedb_stat_statements_exec_duration_seconds_bucket{le=\"+Inf\"} %d\n", cumulative)
-		fmt.Fprintf(buf, "vibedb_stat_statements_exec_duration_seconds_sum %s\n", strconv.FormatFloat(float64(s.LatencySumUS)/1e6, 'f', -1, 64))
-		fmt.Fprintf(buf, "vibedb_stat_statements_exec_duration_seconds_count %d\n", s.LatencyCount)
+		promUint(buf, "vibedb_stat_statements_tracked", "gauge", "Distinct normalized SQL fingerprints currently retained in the statement stats registry.", uint64(s.Tracked))
+		promUint(buf, "vibedb_stat_statements_evictions_total", "counter", "Total statement fingerprints evicted via LRU when the registry reached capacity.", s.Evictions)
+		promUint(buf, "vibedb_stat_statements_calls_total", "counter", "Total SQL executions recorded in stat_statements.", s.CallsTotal)
+		promUint(buf, "vibedb_stat_statements_errors_total", "counter", "Total failed SQL executions recorded in stat_statements.", s.ErrorsTotal)
+		promUint(buf, "vibedb_stat_statements_rows_total", "counter", "Total rows returned or affected across recorded SQL statements.", uint64(s.RowsTotal))
+		promFloat(buf, "vibedb_stat_statements_exec_seconds_total", "counter", "Cumulative SQL execution duration in seconds.", float64(s.ExecTimeNsTotal)/1e9, -1)
+		promHistogram(buf, "vibedb_stat_statements_exec_duration_seconds", "Histogram of SQL statement execution durations in seconds.",
+			statstatements.LatencyBucketBoundsUS[:], s.LatencyBuckets[:], s.LatencySumUS, s.LatencyCount)
 	}
-
 	if exporter != nil {
 		st := exporter.Stats()
-		buf.WriteString("# HELP vibedb_otel_spans_enqueued_total Total OpenTelemetry spans accepted into the OTLP export ring buffer.\n")
-		buf.WriteString("# TYPE vibedb_otel_spans_enqueued_total counter\n")
-		fmt.Fprintf(buf, "vibedb_otel_spans_enqueued_total %d\n", st.Enqueued)
-
-		buf.WriteString("# HELP vibedb_otel_spans_exported_total Total OpenTelemetry spans delivered to the OTLP collector.\n")
-		buf.WriteString("# TYPE vibedb_otel_spans_exported_total counter\n")
-		fmt.Fprintf(buf, "vibedb_otel_spans_exported_total %d\n", st.Exported)
-
-		buf.WriteString("# HELP vibedb_otel_spans_dropped_total Total OpenTelemetry spans dropped due to a full export ring buffer or closed exporter.\n")
-		buf.WriteString("# TYPE vibedb_otel_spans_dropped_total counter\n")
-		fmt.Fprintf(buf, "vibedb_otel_spans_dropped_total %d\n", st.Dropped)
-
-		buf.WriteString("# HELP vibedb_otel_export_errors_total Total failed OTLP/HTTP batch export attempts.\n")
-		buf.WriteString("# TYPE vibedb_otel_export_errors_total counter\n")
-		fmt.Fprintf(buf, "vibedb_otel_export_errors_total %d\n", st.ExportErrors)
-
-		buf.WriteString("# HELP vibedb_otel_queue_length Current number of spans buffered in the OTLP export ring buffer.\n")
-		buf.WriteString("# TYPE vibedb_otel_queue_length gauge\n")
-		fmt.Fprintf(buf, "vibedb_otel_queue_length %d\n", st.QueueLen)
-
-		buf.WriteString("# HELP vibedb_otel_queue_capacity Configured capacity of the OTLP export ring buffer.\n")
-		buf.WriteString("# TYPE vibedb_otel_queue_capacity gauge\n")
-		fmt.Fprintf(buf, "vibedb_otel_queue_capacity %d\n", st.QueueCap)
+		promUint(buf, "vibedb_otel_spans_enqueued_total", "counter", "Total OpenTelemetry spans accepted into the OTLP export ring buffer.", st.Enqueued)
+		promUint(buf, "vibedb_otel_spans_exported_total", "counter", "Total OpenTelemetry spans delivered to the OTLP collector.", st.Exported)
+		promUint(buf, "vibedb_otel_spans_dropped_total", "counter", "Total OpenTelemetry spans dropped due to a full export ring buffer or closed exporter.", st.Dropped)
+		promUint(buf, "vibedb_otel_export_errors_total", "counter", "Total failed OTLP/HTTP batch export attempts.", st.ExportErrors)
+		promUint(buf, "vibedb_otel_queue_length", "gauge", "Current number of spans buffered in the OTLP export ring buffer.", uint64(st.QueueLen))
+		promUint(buf, "vibedb_otel_queue_capacity", "gauge", "Configured capacity of the OTLP export ring buffer.", uint64(st.QueueCap))
 	}
 }
 
@@ -347,18 +299,7 @@ func parseBoolQuery(raw string) bool {
 }
 
 func writeObservabilityJSON(w http.ResponseWriter, r *http.Request, code int, payload any) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		writeObservabilityJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	raw = append(raw, '\n')
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(code)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(raw)
-	}
+	writeJSONResponse(w, code, r.Method == http.MethodHead, payload, nil)
 }
 
 type observabilityJSONError struct {
@@ -366,8 +307,5 @@ type observabilityJSONError struct {
 }
 
 func writeObservabilityJSONError(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(observabilityJSONError{Error: msg})
+	writeJSONResponse(w, code, false, observabilityJSONError{Error: msg}, nil)
 }

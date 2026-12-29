@@ -412,32 +412,58 @@ func withGatewayDDLForwardDeadline(actorCtx context.Context) (context.Context, c
 	return ctx, cancel, deadline, nil
 }
 
-func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
-	address string, actor serviceauthz.Authority, text string,
+func sendGatewayDDLForward(
+	ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
+	address string, actor serviceauthz.Authority, maxBytes int,
+	build func(deadline time.Time) (gatewayDDLForwardRequest, error),
+	tooLargeErr error,
+	beforeWrite func(context.Context, gatewayDDLForwardRequest) error,
 ) error {
 	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
 	if err != nil {
 		return err
 	}
-	if err := validateGatewayForwardDDL(text); err != nil {
-		return err
-	}
-	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
+	fwdCtx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
 	if err != nil {
 		return err
 	}
 	defer cancel()
-	request := gatewayDDLForwardRequest{JobID: dbjob.ID(ctx), Op: "ddl_forward", Actor: hex.EncodeToString(actor.Node[:]),
-		Generation: actor.Generation, Deadline: deadline.UnixNano(), SQL: text}
+	request, err := build(deadline)
+	if err != nil {
+		return err
+	}
 	raw, err := vibejson.Marshal(&request)
-	if err != nil || len(raw) > maxGatewayDDLForwardRequest {
+	if err != nil {
 		return errors.Join(err, ErrInvalidConfig)
 	}
-	var beforeWrite func() error
-	if request.JobID == 0 {
-		beforeWrite = func() error { return gateway.SealSchemaJob(ctx) }
+	if len(raw) > maxBytes {
+		return tooLargeErr
 	}
-	return exchangeGatewayDDLForwardWithHook(ctx, dial, address, deadline, raw, beforeWrite)
+	var hook func() error
+	if beforeWrite != nil {
+		hook = func() error { return beforeWrite(fwdCtx, request) }
+	}
+	return exchangeGatewayDDLForwardWithHook(fwdCtx, dial, address, deadline, raw, hook)
+}
+
+func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
+	address string, actor serviceauthz.Authority, text string,
+) error {
+	if err := validateGatewayForwardDDL(text); err != nil {
+		return err
+	}
+	return sendGatewayDDLForward(ctx, capability, dial, address, actor, maxGatewayDDLForwardRequest,
+		func(deadline time.Time) (gatewayDDLForwardRequest, error) {
+			return gatewayDDLForwardRequest{JobID: dbjob.ID(ctx), Op: "ddl_forward", Actor: hex.EncodeToString(actor.Node[:]),
+				Generation: actor.Generation, Deadline: deadline.UnixNano(), SQL: text}, nil
+		},
+		ErrInvalidConfig,
+		func(fwdCtx context.Context, req gatewayDDLForwardRequest) error {
+			if req.JobID == 0 {
+				return gateway.SealSchemaJob(fwdCtx)
+			}
+			return nil
+		})
 }
 
 // forwardGatewayRBAC asks the DDL owner to replace the role catalog at
@@ -446,28 +472,18 @@ func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial 
 func forwardGatewayRBAC(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
 	address string, actor serviceauthz.Authority, expected uint64, payload []byte,
 ) error {
-	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
-	if err != nil {
-		return err
-	}
 	if len(payload) == 0 || len(payload) > gateway.MaxRBACCatalogPayloadBytes {
 		return errors.Join(ErrInvalidConfig, errors.New("role catalog payload is out of bounds"))
 	}
-	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
-	if err != nil {
-		return err
-	}
-	defer cancel()
-	request := gatewayDDLForwardRequest{Op: "rbac_forward", Actor: hex.EncodeToString(actor.Node[:]),
-		Generation: actor.Generation, Deadline: deadline.UnixNano(), ExpectedRBACGen: expected, RBAC: payload}
-	raw, err := vibejson.Marshal(&request)
-	if err != nil || len(raw) > maxGatewayCatalogForwardRequest {
-		return errors.Join(err, ErrInvalidConfig)
-	}
-	if err := gateway.SealSchemaJob(ctx); err != nil {
-		return err
-	}
-	return exchangeGatewayDDLForward(ctx, dial, address, deadline, raw)
+	return sendGatewayDDLForward(ctx, capability, dial, address, actor, maxGatewayCatalogForwardRequest,
+		func(deadline time.Time) (gatewayDDLForwardRequest, error) {
+			return gatewayDDLForwardRequest{Op: "rbac_forward", Actor: hex.EncodeToString(actor.Node[:]),
+				Generation: actor.Generation, Deadline: deadline.UnixNano(), ExpectedRBACGen: expected, RBAC: payload}, nil
+		},
+		ErrInvalidConfig,
+		func(fwdCtx context.Context, _ gatewayDDLForwardRequest) error {
+			return gateway.SealSchemaJob(fwdCtx)
+		})
 }
 
 // forwardGatewayCatalogObjects asks the DDL owner to apply catalog object
@@ -475,32 +491,21 @@ func forwardGatewayRBAC(ctx context.Context, capability *gateway.ClientTLS, dial
 func forwardGatewayCatalogObjects(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
 	address string, actor serviceauthz.Authority, kind string, changes []gateway.CatalogObjectChange,
 ) error {
-	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
-	if err != nil {
-		return err
-	}
-	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
-	if err != nil {
-		return err
-	}
-	defer cancel()
-	request := gatewayDDLForwardRequest{Op: "object_forward", Actor: hex.EncodeToString(actor.Node[:]),
-		Generation: actor.Generation, Deadline: deadline.UnixNano(), Object: kind,
-		Objects: make([]gatewayForwardObject, len(changes))}
-	for i, change := range changes {
-		request.Objects[i] = gatewayForwardObject{Name: change.Name, Payload: change.Payload, Delete: change.Payload == nil}
-		if change.Expected != ([32]byte{}) {
-			request.Objects[i].Expected = hex.EncodeToString(change.Expected[:])
-		}
-	}
-	raw, err := vibejson.Marshal(&request)
-	if err != nil {
-		return err
-	}
-	if len(raw) > maxGatewayCatalogForwardRequest {
-		return sqlast.NewFeatureNotSupportedError("", 0, "catalog object change exceeds one forwarded command; change fewer objects at once")
-	}
-	return exchangeGatewayDDLForward(ctx, dial, address, deadline, raw)
+	return sendGatewayDDLForward(ctx, capability, dial, address, actor, maxGatewayCatalogForwardRequest,
+		func(deadline time.Time) (gatewayDDLForwardRequest, error) {
+			request := gatewayDDLForwardRequest{Op: "object_forward", Actor: hex.EncodeToString(actor.Node[:]),
+				Generation: actor.Generation, Deadline: deadline.UnixNano(), Object: kind,
+				Objects: make([]gatewayForwardObject, len(changes))}
+			for i, change := range changes {
+				request.Objects[i] = gatewayForwardObject{Name: change.Name, Payload: change.Payload, Delete: change.Payload == nil}
+				if change.Expected != ([32]byte{}) {
+					request.Objects[i].Expected = hex.EncodeToString(change.Expected[:])
+				}
+			}
+			return request, nil
+		},
+		sqlast.NewFeatureNotSupportedError("", 0, "catalog object change exceeds one forwarded command; change fewer objects at once"),
+		nil)
 }
 
 func openGatewayForwardObjects(objects []gatewayForwardObject) ([]gateway.CatalogObjectChange, error) {

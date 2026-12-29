@@ -165,43 +165,47 @@ func hashGroupKey64(k raftmember.GroupKey) uint64 {
 	return h
 }
 
-type nodeIDSlot[V any] struct {
-	key      rafttransport.NodeID
+type tableHasher[K comparable] interface {
+	hash(K) uint64
+}
+
+type openSlot[K comparable, V any] struct {
+	key      K
 	val      V
 	occupied bool
 }
 
-// nodeIDTable is a zero-unsafe open-addressed table keyed by fixed-size
-// rafttransport.NodeID ([16]byte).
-type nodeIDTable[V any] struct {
-	slots []nodeIDSlot[V]
+// openTable is a zero-unsafe open-addressed hash table with backward-shift deletion.
+type openTable[K comparable, V any, H tableHasher[K]] struct {
+	slots []openSlot[K, V]
 	len   int
 }
 
-func newNodeIDTable[V any](hint int) nodeIDTable[V] {
-	var t nodeIDTable[V]
+func newOpenTable[K comparable, V any, H tableHasher[K]](hint int) openTable[K, V, H] {
+	var t openTable[K, V, H]
 	if hint > 0 {
 		t.grow(hint * 2)
 	}
 	return t
 }
 
-func (t *nodeIDTable[V]) grow(newCap int) {
+func (t *openTable[K, V, H]) grow(newCap int) {
 	if newCap < 8 {
 		newCap = 8
 	}
 	if newCap&(newCap-1) != 0 {
 		newCap = 1 << bits.Len(uint(newCap-1))
 	}
+	var h H
 	old := t.slots
-	t.slots = make([]nodeIDSlot[V], newCap)
+	t.slots = make([]openSlot[K, V], newCap)
 	mask := uint64(newCap - 1)
 	t.len = 0
 	for i := range old {
 		if !old[i].occupied {
 			continue
 		}
-		idx := hashNodeID64(old[i].key) & mask
+		idx := h.hash(old[i].key) & mask
 		for t.slots[idx].occupied {
 			idx = (idx + 1) & mask
 		}
@@ -210,38 +214,47 @@ func (t *nodeIDTable[V]) grow(newCap int) {
 	}
 }
 
-func (t *nodeIDTable[V]) get(key rafttransport.NodeID) (V, bool) {
-	var zero V
+func (t *openTable[K, V, H]) getPtr(key K) (*V, bool) {
 	n := len(t.slots)
 	if n == 0 {
-		return zero, false
+		return nil, false
 	}
+	var h H
 	mask := uint64(n - 1)
-	idx := hashNodeID64(key) & mask
+	idx := h.hash(key) & mask
 	for {
 		s := &t.slots[idx]
 		if !s.occupied {
-			return zero, false
+			return nil, false
 		}
 		if s.key == key {
-			return s.val, true
+			return &s.val, true
 		}
 		idx = (idx + 1) & mask
 	}
 }
 
-func (t *nodeIDTable[V]) put(key rafttransport.NodeID, val V) {
+func (t *openTable[K, V, H]) get(key K) (V, bool) {
+	if p, ok := t.getPtr(key); ok {
+		return *p, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (t *openTable[K, V, H]) put(key K, val V) {
 	if len(t.slots) == 0 {
 		t.grow(8)
 	} else if (t.len+1)*4 >= len(t.slots)*3 {
 		t.grow(len(t.slots) * 2)
 	}
+	var h H
 	mask := uint64(len(t.slots) - 1)
-	idx := hashNodeID64(key) & mask
+	idx := h.hash(key) & mask
 	for {
 		s := &t.slots[idx]
 		if !s.occupied {
-			t.slots[idx] = nodeIDSlot[V]{key: key, val: val, occupied: true}
+			t.slots[idx] = openSlot[K, V]{key: key, val: val, occupied: true}
 			t.len++
 			return
 		}
@@ -253,7 +266,38 @@ func (t *nodeIDTable[V]) put(key rafttransport.NodeID, val V) {
 	}
 }
 
-func (t *nodeIDTable[V]) forEach(fn func(key rafttransport.NodeID, val V)) {
+func (t *openTable[K, V, H]) delete(key K) {
+	n := len(t.slots)
+	if n == 0 {
+		return
+	}
+	var h H
+	mask := uint64(n - 1)
+	hole := h.hash(key) & mask
+	for {
+		s := &t.slots[hole]
+		if !s.occupied {
+			return
+		}
+		if s.key == key {
+			break
+		}
+		hole = (hole + 1) & mask
+	}
+	j := (hole + 1) & mask
+	for t.slots[j].occupied {
+		home := h.hash(t.slots[j].key) & mask
+		if (j-home)&mask >= (j-hole)&mask {
+			t.slots[hole] = t.slots[j]
+			hole = j
+		}
+		j = (j + 1) & mask
+	}
+	t.slots[hole] = openSlot[K, V]{}
+	t.len--
+}
+
+func (t *openTable[K, V, H]) forEach(fn func(key K, val V)) {
 	for i := range t.slots {
 		if t.slots[i].occupied {
 			fn(t.slots[i].key, t.slots[i].val)
@@ -261,92 +305,23 @@ func (t *nodeIDTable[V]) forEach(fn func(key rafttransport.NodeID, val V)) {
 	}
 }
 
-type groupKeySlot[V any] struct {
-	key      raftmember.GroupKey
-	val      V
-	occupied bool
-}
+type nodeIDHasher struct{}
 
-// groupKeyTable is a zero-unsafe open-addressed table keyed by fixed-size
-// raftmember.GroupKey.
-type groupKeyTable[V any] struct {
-	slots []groupKeySlot[V]
-	len   int
+func (nodeIDHasher) hash(k rafttransport.NodeID) uint64 { return hashNodeID64(k) }
+
+type groupKeyHasher struct{}
+
+func (groupKeyHasher) hash(k raftmember.GroupKey) uint64 { return hashGroupKey64(k) }
+
+type nodeIDTable[V any] = openTable[rafttransport.NodeID, V, nodeIDHasher]
+type groupKeyTable[V any] = openTable[raftmember.GroupKey, V, groupKeyHasher]
+
+func newNodeIDTable[V any](hint int) nodeIDTable[V] {
+	return newOpenTable[rafttransport.NodeID, V, nodeIDHasher](hint)
 }
 
 func newGroupKeyTable[V any](hint int) groupKeyTable[V] {
-	var t groupKeyTable[V]
-	if hint > 0 {
-		t.grow(hint * 2)
-	}
-	return t
-}
-
-func (t *groupKeyTable[V]) grow(newCap int) {
-	if newCap < 8 {
-		newCap = 8
-	}
-	if newCap&(newCap-1) != 0 {
-		newCap = 1 << bits.Len(uint(newCap-1))
-	}
-	old := t.slots
-	t.slots = make([]groupKeySlot[V], newCap)
-	mask := uint64(newCap - 1)
-	t.len = 0
-	for i := range old {
-		if !old[i].occupied {
-			continue
-		}
-		idx := hashGroupKey64(old[i].key) & mask
-		for t.slots[idx].occupied {
-			idx = (idx + 1) & mask
-		}
-		t.slots[idx] = old[i]
-		t.len++
-	}
-}
-
-func (t *groupKeyTable[V]) get(key raftmember.GroupKey) (V, bool) {
-	var zero V
-	n := len(t.slots)
-	if n == 0 {
-		return zero, false
-	}
-	mask := uint64(n - 1)
-	idx := hashGroupKey64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return zero, false
-		}
-		if s.key == key {
-			return s.val, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *groupKeyTable[V]) put(key raftmember.GroupKey, val V) {
-	if len(t.slots) == 0 {
-		t.grow(8)
-	} else if (t.len+1)*4 >= len(t.slots)*3 {
-		t.grow(len(t.slots) * 2)
-	}
-	mask := uint64(len(t.slots) - 1)
-	idx := hashGroupKey64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			t.slots[idx] = groupKeySlot[V]{key: key, val: val, occupied: true}
-			t.len++
-			return
-		}
-		if s.key == key {
-			s.val = val
-			return
-		}
-		idx = (idx + 1) & mask
-	}
+	return newOpenTable[raftmember.GroupKey, V, groupKeyHasher](hint)
 }
 
 func hexBytesString(src []byte) string {

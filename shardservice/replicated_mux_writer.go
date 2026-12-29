@@ -3,7 +3,6 @@ package shardservice
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -141,14 +140,34 @@ func (w *muxCoalescedWriter) init(
 	w.stallWatchFn = w.onStallWatch
 }
 
+func (w *muxCoalescedWriter) clearInstalledDeadlineLocked() {
+	w.installedDeadline = time.Time{}
+	w.installedDeadlineNano.Store(0)
+	w.deadlineFromCtx = false
+	w.deadlineFromCtxAtomic.Store(false)
+}
+
+func (w *muxCoalescedWriter) stopTimersLocked() {
+	w.timersStopped = true
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
+		w.idleTimerArmed = false
+	}
+}
+
+func (w *muxCoalescedWriter) stopWatchLocked() {
+	w.stopped = true
+	if w.stallWatcherTimer != nil {
+		w.stallWatcherTimer.Stop()
+		w.stallWatcherArmed = false
+	}
+}
+
 func (w *muxCoalescedWriter) onFlusherCancel() {
 	w.writeCancelMu.Lock()
 	if w.writingActive {
 		_ = w.conn.SetWriteDeadline(time.Now())
-		w.installedDeadline = time.Time{}
-		w.installedDeadlineNano.Store(0)
-		w.deadlineFromCtx = false
-		w.deadlineFromCtxAtomic.Store(false)
+		w.clearInstalledDeadlineLocked()
 	}
 	w.writeCancelMu.Unlock()
 	w.writeCancelDone <- struct{}{}
@@ -164,10 +183,7 @@ func (w *muxCoalescedWriter) onIdleClear() {
 	w.writeCancelMu.Lock()
 	if !w.stopped && !w.writingActive && !w.installedDeadline.IsZero() {
 		_ = w.conn.SetWriteDeadline(time.Time{})
-		w.installedDeadline = time.Time{}
-		w.installedDeadlineNano.Store(0)
-		w.deadlineFromCtx = false
-		w.deadlineFromCtxAtomic.Store(false)
+		w.clearInstalledDeadlineLocked()
 	}
 	w.writeCancelMu.Unlock()
 	w.mu.Unlock()
@@ -194,10 +210,7 @@ func (w *muxCoalescedWriter) onStallWatch() {
 	// enforce caller cancellation and any shorter caller deadline now.
 	if w.activeCtx != nil && w.activeCtx.Err() != nil {
 		_ = w.conn.SetWriteDeadline(time.Now())
-		w.installedDeadline = time.Time{}
-		w.installedDeadlineNano.Store(0)
-		w.deadlineFromCtx = false
-		w.deadlineFromCtxAtomic.Store(false)
+		w.clearInstalledDeadlineLocked()
 		w.writeCancelMu.Unlock()
 		return
 	}
@@ -218,36 +231,21 @@ func (w *muxCoalescedWriter) onStallWatch() {
 
 func (w *muxCoalescedWriter) stopTimers() {
 	w.mu.Lock()
-	w.timersStopped = true
-	if w.idleTimer != nil {
-		w.idleTimer.Stop()
-		w.idleTimerArmed = false
-	}
+	w.stopTimersLocked()
 	w.writeCancelMu.Lock()
-	w.stopped = true
-	w.installedDeadline = time.Time{}
-	w.installedDeadlineNano.Store(0)
-	w.deadlineFromCtx = false
-	w.deadlineFromCtxAtomic.Store(false)
-	if w.stallWatcherTimer != nil {
-		w.stallWatcherTimer.Stop()
-		w.stallWatcherArmed = false
-	}
+	w.clearInstalledDeadlineLocked()
+	w.stopWatchLocked()
 	w.writeCancelMu.Unlock()
 	w.mu.Unlock()
 }
 
 func (w *muxCoalescedWriter) markFailed(err error) {
 	w.mu.Lock()
-	w.timersStopped = true
 	if !w.failed {
 		w.failed = true
 		w.failErr = err
 	}
-	if w.idleTimer != nil {
-		w.idleTimer.Stop()
-		w.idleTimerArmed = false
-	}
+	w.stopTimersLocked()
 	if len(w.pending.buf) > 0 {
 		clear(w.pending.buf)
 		w.pending.buf = nil
@@ -260,15 +258,8 @@ func (w *muxCoalescedWriter) markFailed(err error) {
 		w.flushBuf = nil
 	}
 	w.writeCancelMu.Lock()
-	w.stopped = true
-	w.installedDeadline = time.Time{}
-	w.installedDeadlineNano.Store(0)
-	w.deadlineFromCtx = false
-	w.deadlineFromCtxAtomic.Store(false)
-	if w.stallWatcherTimer != nil {
-		w.stallWatcherTimer.Stop()
-		w.stallWatcherArmed = false
-	}
+	w.clearInstalledDeadlineLocked()
+	w.stopWatchLocked()
 	w.writeCancelMu.Unlock()
 	w.mu.Unlock()
 }
@@ -282,26 +273,18 @@ func (w *muxCoalescedWriter) waitBackground() {
 // and all waiting callers wake promptly.
 func (w *muxCoalescedWriter) failBackpressureLocked() error {
 	err := ErrReplicatedMuxWriteBackpressure
-	w.timersStopped = true
-	if w.idleTimer != nil {
-		w.idleTimer.Stop()
-		w.idleTimerArmed = false
-	}
 	if !w.failed {
 		w.failed = true
 		w.failErr = err
 	} else {
 		err = w.failErr
 	}
+	w.stopTimersLocked()
 	clear(w.pending.buf)
 	w.pending.buf = nil
 	w.pendingDeadline = time.Time{}
 	w.writeCancelMu.Lock()
-	w.stopped = true
-	if w.stallWatcherTimer != nil {
-		w.stallWatcherTimer.Stop()
-		w.stallWatcherArmed = false
-	}
+	w.stopWatchLocked()
 	w.writeCancelMu.Unlock()
 	onFail := w.onFail
 	w.mu.Unlock()
@@ -440,13 +423,10 @@ func (w *muxCoalescedWriter) writeBatch(
 			!w.deadlineFromCtxAtomic.Load() {
 			rem := installed - now.UnixNano()
 			if rem >= int64(w.writeTimeout/2) && rem <= int64(w.writeTimeout) {
-				err := writeFullNetConn(w.conn, batch)
+				err := writeFullChecked(w.conn, batch)
 				if err != nil {
 					w.writeCancelMu.Lock()
-					w.installedDeadline = time.Time{}
-					w.installedDeadlineNano.Store(0)
-					w.deadlineFromCtx = false
-					w.deadlineFromCtxAtomic.Store(false)
+					w.clearInstalledDeadlineLocked()
 					w.writeCancelMu.Unlock()
 				}
 				return err
@@ -507,7 +487,7 @@ func (w *muxCoalescedWriter) writeBatch(
 	}
 	w.writeCancelMu.Unlock()
 
-	err := writeFullNetConn(w.conn, batch)
+	err := writeFullChecked(w.conn, batch)
 
 	w.writeCancelMu.Lock()
 	w.writingActive = false
@@ -516,10 +496,7 @@ func (w *muxCoalescedWriter) writeBatch(
 	stopCancel := w.activeStopCancel
 	w.activeStopCancel = nil
 	if err != nil {
-		w.installedDeadline = time.Time{}
-		w.installedDeadlineNano.Store(0)
-		w.deadlineFromCtx = false
-		w.deadlineFromCtxAtomic.Store(false)
+		w.clearInstalledDeadlineLocked()
 	}
 	w.writeCancelMu.Unlock()
 	if stopCancel != nil && !stopCancel() {
@@ -550,20 +527,6 @@ func muxCallerExpiry(ctx context.Context) error {
 	}
 	if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
 		return context.DeadlineExceeded
-	}
-	return nil
-}
-
-func writeFullNetConn(conn net.Conn, buf []byte) error {
-	for len(buf) > 0 {
-		n, err := conn.Write(buf)
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		buf = buf[n:]
 	}
 	return nil
 }

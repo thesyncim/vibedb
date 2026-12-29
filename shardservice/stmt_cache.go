@@ -162,12 +162,6 @@ func (c *shardConn) storeStmt(key shardStmtKey, prep *sqldriver.Prepared) *cache
 	return entry
 }
 
-func (c *shardConn) evictStmt(key shardStmtKey) {
-	if idx := c.findStmtIndex(key); idx >= 0 {
-		c.evictStmtAt(idx)
-	}
-}
-
 func (c *shardConn) evictStmtAt(idx int) {
 	entry := c.stmtEntries[idx].stmt
 	_ = entry.prep.Close()

@@ -19,6 +19,90 @@ func validSQLClock(clock query.Clock) bool {
 
 var errBadCommittedRead = errors.New("shardservice: frame carries an invalid committed read")
 
+const (
+	laneSQL uint32 = 1 << iota
+	laneParams
+	laneParamTypes
+	lanePartialAgg
+	laneRowBatch
+	laneMinPos
+	laneAccessScopes
+	laneReadFence
+	laneGlobalIndex
+	lanePrimaryKey
+	laneMutationCapture
+	laneDocumentScan
+	laneRepartition
+	laneExchange
+	laneTx
+	laneGraphRead
+	laneFTSStats
+	laneFTSScore
+)
+
+func (req *ShardRequest) activeLanes() uint32 {
+	var m uint32
+	if req.SQL != "" {
+		m |= laneSQL
+	}
+	if len(req.Params) != 0 {
+		m |= laneParams
+	}
+	if len(req.ParamTypes) != 0 {
+		m |= laneParamTypes
+	}
+	if req.PartialAggregate {
+		m |= lanePartialAgg
+	}
+	if req.RowBatch.present() {
+		m |= laneRowBatch
+	}
+	if req.HasMinPosition {
+		m |= laneMinPos
+	}
+	if len(req.AccessScopes) != 0 {
+		m |= laneAccessScopes
+	}
+	if !req.ReadFenceID.IsZero() {
+		m |= laneReadFence
+	}
+	if req.GlobalIndexLookup.present() {
+		m |= laneGlobalIndex
+	}
+	if req.PrimaryKeyRead.present() {
+		m |= lanePrimaryKey
+	}
+	if req.mutationCapturePresent() {
+		m |= laneMutationCapture
+	}
+	if req.DocumentScan.present() {
+		m |= laneDocumentScan
+	}
+	if req.Repartition.present() {
+		m |= laneRepartition
+	}
+	if req.Exchange.present() {
+		m |= laneExchange
+	}
+	if req.Transaction.Operation != TransactionNone {
+		m |= laneTx
+	}
+	if req.GraphRead.Present() {
+		m |= laneGraphRead
+	}
+	if req.FTSStats.present() {
+		m |= laneFTSStats
+	}
+	if req.FTSGlobalScore.present() {
+		m |= laneFTSScore
+	}
+	return m
+}
+
+const sqlOnlyForbiddenLanes = laneRowBatch | laneDocumentScan | laneGlobalIndex |
+	lanePrimaryKey | laneMutationCapture | laneRepartition | laneExchange |
+	laneTx | laneGraphRead | laneReadFence | laneMinPos
+
 // validCommittedRead admits a committed read only on a single strong SQL
 // SELECT: no other lane applies its intent rule.
 func (req *ShardRequest) validCommittedRead() bool {
@@ -26,11 +110,8 @@ func (req *ShardRequest) validCommittedRead() bool {
 		return req.CommittedReadTransaction.IsZero() && req.CommittedReadRelation == 0
 	}
 	return req.CommittedReadTransaction.IsZero() == (req.CommittedReadRelation == 0) &&
-		req.SQL != "" && req.ExecutionMode == ExecutionReadOnly && req.ReadPolicy == ReadStrong && req.ReadCut.IsEmpty() &&
-		!req.RowBatch.present() && !req.DocumentScan.present() && !req.GlobalIndexLookup.present() &&
-		!req.PrimaryKeyRead.present() && !req.mutationCapturePresent() && !req.Repartition.present() &&
-		!req.Exchange.present() && req.Transaction.Operation == TransactionNone && !req.GraphRead.Present() &&
-		req.ReadFenceID.IsZero() && !req.HasMinPosition
+		req.SQL != "" && req.ExecutionMode == ExecutionReadOnly && req.ReadPolicy == ReadStrong &&
+		req.ReadCut.IsEmpty() && req.activeLanes()&sqlOnlyForbiddenLanes == 0
 }
 
 // validSQLCursor admits a cursor step only on an ordinary read-only
@@ -40,10 +121,7 @@ func (req *ShardRequest) validSQLCursor() bool {
 		return true
 	}
 	return req.Cursor.canonical() && req.SQL != "" && req.ExecutionMode == ExecutionReadOnly &&
-		!req.RowBatch.present() && !req.DocumentScan.present() && !req.GlobalIndexLookup.present() &&
-		!req.PrimaryKeyRead.present() && !req.mutationCapturePresent() && !req.Repartition.present() &&
-		!req.Exchange.present() && req.Transaction.Operation == TransactionNone && !req.GraphRead.Present() &&
-		req.ReadFenceID.IsZero() && !req.HasMinPosition
+		req.activeLanes()&sqlOnlyForbiddenLanes == 0
 }
 
 func (tx *TransactionRequest) validate(cacheDecodedMeta bool) error {
@@ -307,12 +385,8 @@ func (req *ShardRequest) validGraphRead() bool {
 	return req.GraphRead.Valid() && req.ExecutionMode == ExecutionReadOnly &&
 		(req.ReadPolicy == ReadStrong && req.ReadAppliedFloor == 0 ||
 			req.ReadPolicy == ReadFollower && req.ReadAppliedFloor != 0) && req.ReadCut.IsEmpty() && !req.ReadAsOf &&
-		req.SQL == "" && len(req.Params)+len(req.ParamTypes) == 0 && !req.PartialAggregate &&
-		!req.RowBatch.present() && !req.HasMinPosition && req.BucketBits == 0 && len(req.AccessScopes) == 0 &&
-		req.ReadFenceID.IsZero() && !req.GlobalIndexLookup.present() && !req.PrimaryKeyRead.present() &&
-		!req.mutationCapturePresent() && !req.DocumentScan.present() && !req.Repartition.present() &&
-		!req.Exchange.present() && req.Transaction.Operation == TransactionNone &&
-		!req.FTSStats.present() && !req.FTSGlobalScore.present() && req.MaxRows == 1 && req.MaxResultBytes >= 128
+		req.BucketBits == 0 && req.activeLanes() == laneGraphRead &&
+		req.MaxRows == 1 && req.MaxResultBytes >= 128
 }
 
 func (req *ShardRequest) validateExchange() error {
@@ -322,13 +396,8 @@ func (req *ShardRequest) validateExchange() error {
 	if !req.Exchange.present() {
 		return nil
 	}
-	if req.SQL != "" || len(req.Params) != 0 || len(req.ParamTypes) != 0 || req.PartialAggregate ||
-		req.RowBatch.present() || req.HasMinPosition || req.MinPosition != (Position{}) ||
-		req.MaxResultBytes != 0 || req.MaxRows != 0 || req.BucketBits != 0 ||
-		len(req.AccessScopes) != 0 || !req.ReadFenceID.IsZero() ||
-		req.GlobalIndexLookup.present() || req.PrimaryKeyRead.present() ||
-		req.mutationCapturePresent() || req.DocumentScan.present() || req.Repartition.present() ||
-		req.Transaction.Operation != TransactionNone {
+	if req.activeLanes()&^laneExchange != 0 || req.MinPosition != (Position{}) ||
+		req.MaxResultBytes != 0 || req.MaxRows != 0 || req.BucketBits != 0 {
 		return errBadExchange
 	}
 	wantMode := ExecutionReadWrite
@@ -348,11 +417,10 @@ func (req *ShardRequest) validateRepartition() error {
 	if !req.Repartition.present() {
 		return nil
 	}
+	const forbidden = laneRowBatch | laneGlobalIndex | lanePrimaryKey | laneMutationCapture |
+		laneDocumentScan | laneExchange | laneTx
 	if req.SQL == "" || req.ExecutionMode != ExecutionReadOnly ||
-		req.MaxRows == 0 || req.MaxResultBytes == 0 || req.RowBatch.present() ||
-		req.GlobalIndexLookup.present() || req.PrimaryKeyRead.present() ||
-		req.mutationCapturePresent() || req.DocumentScan.present() || req.Exchange.present() ||
-		req.Transaction.Operation != TransactionNone {
+		req.MaxRows == 0 || req.MaxResultBytes == 0 || req.activeLanes()&forbidden != 0 {
 		return errBadRepartition
 	}
 	return nil
@@ -365,58 +433,52 @@ func (req *ShardRequest) validateCrossFields() error {
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture
 	}
-	mutationCapture := req.mutationCapturePresent()
-	if req.Transaction.Operation != TransactionNone &&
-		(len(req.ParamTypes) != 0 || !req.ReadFenceID.IsZero() || req.GlobalIndexLookup.present() || req.PrimaryKeyRead.present() || mutationCapture || req.DocumentScan.present()) {
-		if req.GlobalIndexLookup.present() {
+	lanes := req.activeLanes()
+	if lanes&laneTx != 0 &&
+		lanes&(laneParamTypes|laneReadFence|laneGlobalIndex|lanePrimaryKey|laneMutationCapture|laneDocumentScan) != 0 {
+		if lanes&laneGlobalIndex != 0 {
 			return errBadGlobalIndexLookup
 		}
 		return errBadTransaction
 	}
-	if req.GlobalIndexLookup.present() &&
-		(req.SQL != "" || len(req.Params) != 0 || req.PrimaryKeyRead.present() || mutationCapture || req.DocumentScan.present() || req.ExecutionMode != ExecutionReadOnly) {
+	if lanes&laneGlobalIndex != 0 &&
+		(lanes&(laneSQL|laneParams|lanePrimaryKey|laneMutationCapture|laneDocumentScan) != 0 || req.ExecutionMode != ExecutionReadOnly) {
 		return errBadGlobalIndexLookup
 	}
-	if req.PrimaryKeyRead.present() && (req.SQL == "" || mutationCapture || req.DocumentScan.present() || req.ExecutionMode != ExecutionReadOnly) {
+	if lanes&lanePrimaryKey != 0 &&
+		(lanes&laneSQL == 0 || lanes&(laneMutationCapture|laneDocumentScan) != 0 || req.ExecutionMode != ExecutionReadOnly) {
 		return errBadPrimaryKeyRead
 	}
-	if mutationCapture && (req.SQL == "" || req.ExecutionMode != ExecutionReadOnly || req.DocumentScan.present() ||
-		!req.ReadFenceID.IsZero()) {
+	if lanes&laneMutationCapture != 0 &&
+		(lanes&laneSQL == 0 || req.ExecutionMode != ExecutionReadOnly || lanes&(laneDocumentScan|laneReadFence) != 0) {
 		return errBadMutationCapture
 	}
-	if req.DocumentScan.present() && (req.SQL != "" || len(req.Params) != 0 ||
-		req.ExecutionMode != ExecutionReadOnly || !req.ReadFenceID.IsZero() ||
-		req.MaxRows == 0 || req.MaxResultBytes == 0 || mutationCapture) {
+	if lanes&laneDocumentScan != 0 &&
+		(lanes&(laneSQL|laneParams|laneReadFence|laneMutationCapture) != 0 ||
+			req.ExecutionMode != ExecutionReadOnly || req.MaxRows == 0 || req.MaxResultBytes == 0) {
 		return errBadDocumentScan
 	}
-	if req.PartialAggregate && (req.SQL == "" || req.ExecutionMode != ExecutionReadOnly ||
-		mutationCapture || req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
-		req.Transaction.Operation != TransactionNone) {
+	if lanes&lanePartialAgg != 0 &&
+		(lanes&laneSQL == 0 || req.ExecutionMode != ExecutionReadOnly ||
+			lanes&(laneMutationCapture|laneDocumentScan|laneGlobalIndex|laneTx) != 0) {
 		return errBadPartialAggregate
 	}
-	if !req.RowBatch.canonical() || (req.RowBatch.present() &&
-		(req.SQL == "" || req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
-			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
-			req.Transaction.Operation != TransactionNone || req.MaxRows == 0 ||
-			req.MaxResultBytes == 0)) {
+	if !req.RowBatch.canonical() || (lanes&laneRowBatch != 0 &&
+		(lanes&laneSQL == 0 || req.ExecutionMode != ExecutionReadOnly ||
+			lanes&(laneMutationCapture|laneDocumentScan|laneGlobalIndex|laneTx) != 0 ||
+			req.MaxRows == 0 || req.MaxResultBytes == 0)) {
 		return errBadRowBatch
 	}
-	if !req.FTSStats.canonical() || (req.FTSStats.present() &&
-		(req.SQL != "" || len(req.Params) != 0 || len(req.ParamTypes) != 0 ||
-			req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
-			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
-			req.PrimaryKeyRead.present() || req.PartialAggregate ||
-			req.RowBatch.present() || req.Repartition.present() ||
-			req.Exchange.present() || req.Transaction.Operation != TransactionNone ||
-			req.FTSGlobalScore.present())) {
+	const ftsStatsForbidden = laneSQL | laneParams | laneParamTypes | laneMutationCapture | laneDocumentScan |
+		laneGlobalIndex | lanePrimaryKey | lanePartialAgg | laneRowBatch | laneRepartition | laneExchange | laneTx | laneFTSScore
+	if !req.FTSStats.canonical() || (lanes&laneFTSStats != 0 &&
+		(req.ExecutionMode != ExecutionReadOnly || lanes&ftsStatsForbidden != 0)) {
 		return errBadFTSStats
 	}
-	if !req.FTSGlobalScore.canonical() || (req.FTSGlobalScore.present() &&
-		(req.SQL == "" || req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
-			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
-			req.PartialAggregate || req.RowBatch.present() ||
-			req.Repartition.present() || req.Exchange.present() ||
-			req.Transaction.Operation != TransactionNone || req.FTSStats.present())) {
+	const ftsScoreForbidden = laneMutationCapture | laneDocumentScan | laneGlobalIndex | lanePartialAgg |
+		laneRowBatch | laneRepartition | laneExchange | laneTx | laneFTSStats
+	if !req.FTSGlobalScore.canonical() || (lanes&laneFTSScore != 0 &&
+		(lanes&laneSQL == 0 || req.ExecutionMode != ExecutionReadOnly || lanes&ftsScoreForbidden != 0)) {
 		return errBadFTSGlobalScore
 	}
 	return nil
@@ -496,13 +558,6 @@ func (req *ShardRequest) validateFields() error {
 	if !req.GlobalIndexLookup.canonical() {
 		return errBadGlobalIndexLookup
 	}
-	globalIndexLookupBytes := uint64(4)
-	for i := range req.GlobalIndexLookup.KeyTuples {
-		globalIndexLookupBytes += uint64(4 + len(req.GlobalIndexLookup.KeyTuples[i]))
-		if globalIndexLookupBytes > maxFrameBody {
-			return errFieldTooLarge
-		}
-	}
 	if len(req.PrimaryKeyRead.Keys) > maxParams {
 		return errFieldTooLarge
 	}
@@ -511,22 +566,6 @@ func (req *ShardRequest) validateFields() error {
 	}
 	if !req.DocumentScan.canonical() {
 		return errBadDocumentScan
-	}
-	primaryReadBytes := uint64(1 + 4 + 4)
-	if req.PrimaryKeyRead.Relation != 0 || req.PrimaryKeyRead.MaxDocumentBytes != 0 {
-		primaryReadBytes += 1 + 4
-	}
-	for i := range req.PrimaryKeyRead.PrimaryPaths {
-		primaryReadBytes += uint64(4 + len(req.PrimaryKeyRead.PrimaryPaths[i]))
-		if primaryReadBytes > maxFrameBody {
-			return errFieldTooLarge
-		}
-	}
-	for i := range req.PrimaryKeyRead.Keys {
-		primaryReadBytes += uint64(4 + len(req.PrimaryKeyRead.Keys[i]))
-		if primaryReadBytes > maxFrameBody {
-			return errFieldTooLarge
-		}
 	}
 	if !distributedtxn.ValidateIntentScopes(req.AccessScopes, req.BucketBits) {
 		return errBadTransaction
@@ -557,79 +596,44 @@ func (req *ShardRequest) frameBytes() (int, error) {
 		return 0, err
 	}
 	fc := frameSizeCounter{total: 1} // wire version
-	add := fc.add
-	addBytes := fc.addBytes
-	addString := fc.addString
 	if g := req.GraphRead; g.Present() {
 		if g.Weight != 0 || g.Filter != 0 {
-			if err := add(1 + 4 + 4 + len(g.Value)); err != nil {
-				return 0, err
-			}
+			fc.add(1 + 4 + 4 + len(g.Value))
 		}
 		if g.Blocks || g.Edge != 0 || len(g.Predicate) > 0 {
-			if err := add(1 + 4 + 4 + len(g.Predicate)); err != nil {
-				return 0, err
-			}
+			fc.add(1 + 4 + 4 + len(g.Predicate))
 		}
-		if err := add(1 + 4 + 4 + 8 + 4 + len(g.IDs) + 4 + len(g.Start)); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 4 + 4 + 8 + 4 + len(g.IDs) + 4 + len(g.Start))
 	}
-	if err := addString(req.SQL); err != nil {
-		return 0, err
-	}
-	if err := addString(string(req.Distribution)); err != nil {
-		return 0, err
-	}
-	if err := addString(string(req.Shard)); err != nil {
-		return 0, err
-	}
-	if err := add(8*3 + 1 + 1 + 8 + 8 + 8 + 4); err != nil {
-		return 0, err
-	}
+	fc.addString(req.SQL)
+	fc.addString(string(req.Distribution))
+	fc.addString(string(req.Shard))
+	fc.add(8*3 + 1 + 1 + 8 + 8 + 8 + 4)
 	for _, parameter := range req.Params {
-		if err := add(1); err != nil {
-			return 0, err
-		}
+		fc.add(1)
 		switch parameter.Kind {
 		case ParamBool:
-			if err := add(1); err != nil {
-				return 0, err
-			}
+			fc.add(1)
 		case ParamNumber, ParamString, ParamDocument:
-			if err := addBytes(parameter.Bytes); err != nil {
-				return 0, err
-			}
+			fc.addBytes(parameter.Bytes)
 		}
 	}
 	if req.HasMinPosition {
-		if err := add(1 + 1 + len(req.MinPosition.Distribution) + 1 + len(req.MinPosition.Shard) + 16 + 8); err != nil {
-			return 0, err
-		}
-	} else if err := add(1); err != nil {
-		return 0, err
+		fc.add(1 + 1 + len(req.MinPosition.Distribution) + 1 + len(req.MinPosition.Shard) + 16 + 8)
+	} else {
+		fc.add(1)
 	}
 	if len(req.AccessScopes) != 0 {
-		if err := add(1 + 1 + 4 + 8*len(req.AccessScopes)); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 1 + 4 + 8*len(req.AccessScopes))
 	}
 	if !req.ReadFenceID.IsZero() {
-		if err := add(1 + 16); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 16)
 	}
 	if req.GlobalIndexLookup.present() {
-		if err := add(1 + 8 + 8 + 4 + 1 + 1); err != nil {
-			return 0, err
-		}
-		if err := addBytes(req.GlobalIndexLookup.Relation); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 8 + 8 + 4 + 1 + 1)
+		fc.addBytes(req.GlobalIndexLookup.Relation)
 		for _, tuple := range req.GlobalIndexLookup.KeyTuples {
-			if err := addBytes(tuple); err != nil {
-				return 0, err
-			}
+			fc.addBytes(tuple)
 		}
 	}
 	if req.PrimaryKeyRead.present() {
@@ -637,138 +641,81 @@ func (req *ShardRequest) frameBytes() (int, error) {
 		if req.PrimaryKeyRead.Relation != 0 || req.PrimaryKeyRead.MaxDocumentBytes != 0 {
 			primaryKeyReadBytes += 1 + 4
 		}
-		if err := add(primaryKeyReadBytes); err != nil {
-			return 0, err
-		}
+		fc.add(primaryKeyReadBytes)
 		for _, path := range req.PrimaryKeyRead.PrimaryPaths {
-			if err := addBytes(path); err != nil {
-				return 0, err
-			}
+			fc.addBytes(path)
 		}
 		for _, key := range req.PrimaryKeyRead.Keys {
-			if err := addBytes(key); err != nil {
-				return 0, err
-			}
+			fc.addBytes(key)
 		}
 	}
 	if req.MutationCapture {
-		if err := add(1); err != nil {
-			return 0, err
-		}
+		fc.add(1)
 	}
 	if req.DocumentScan.present() {
-		if err := add(1); err != nil {
-			return 0, err
-		}
-		if err := addBytes(req.DocumentScan.Relation); err != nil {
-			return 0, err
-		}
-		if err := addBytes(req.DocumentScan.After); err != nil {
-			return 0, err
-		}
+		fc.add(1)
+		fc.addBytes(req.DocumentScan.Relation)
+		fc.addBytes(req.DocumentScan.After)
 	}
 	if req.PartialAggregate {
-		if err := add(1); err != nil {
-			return 0, err
-		}
+		fc.add(1)
 	}
 	if req.RowBatch.present() {
-		if err := add(1 + 4 + 4); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 4 + 4)
 	}
 	if req.Repartition.present() {
-		if err := add(1 + req.Repartition.encodedBytes()); err != nil {
-			return 0, err
-		}
+		fc.add(1 + req.Repartition.encodedBytes())
 	}
 	if req.Exchange.present() {
-		if err := add(1 + req.Exchange.encodedBytes()); err != nil {
-			return 0, err
-		}
+		fc.add(1 + req.Exchange.encodedBytes())
 	}
 	if req.Transaction.Operation != TransactionNone {
-		if err := add(1 + req.Transaction.encodedBytes()); err != nil {
-			return 0, err
-		}
+		fc.add(1 + req.Transaction.encodedBytes())
 	}
 	if req.Authority.Valid() {
-		if err := add(1 + 16 + 8); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 16 + 8)
 	}
 	if len(req.ParamTypes) != 0 {
-		if err := add(1 + 4 + len(req.ParamTypes)); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 4 + len(req.ParamTypes))
 	}
 	if req.FTSStats.present() {
-		if err := add(1 + 4); err != nil {
-			return 0, err
-		}
-		if err := addString(req.FTSStats.Table); err != nil {
-			return 0, err
-		}
-		if err := addString(req.FTSStats.Path); err != nil {
-			return 0, err
-		}
-		if err := addString(req.FTSStats.Query); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 4)
+		fc.addString(req.FTSStats.Table)
+		fc.addString(req.FTSStats.Path)
+		fc.addString(req.FTSStats.Query)
 	}
 	if req.FTSGlobalScore.present() {
-		if err := add(1 + 1 + 4 + 4 + 4 + len(req.FTSGlobalScore.ScoreCols)*4); err != nil {
-			return 0, err
-		}
-		if err := addString(req.FTSGlobalScore.Query); err != nil {
-			return 0, err
-		}
-		if err := addBytes(req.FTSGlobalScore.GlobalStats); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 1 + 4 + 4 + 4 + len(req.FTSGlobalScore.ScoreCols)*4)
+		fc.addString(req.FTSGlobalScore.Query)
+		fc.addBytes(req.FTSGlobalScore.GlobalStats)
 	}
 	if req.MutationImageCapture {
-		if err := add(1); err != nil {
-			return 0, err
-		}
+		fc.add(1)
 	}
 	if !req.ReadCut.IsEmpty() {
-		if err := add(1 + hlc.BinarySize); err != nil {
-			return 0, err
-		}
+		fc.add(1 + hlc.BinarySize)
 	}
 	if req.ReadAppliedFloor != 0 {
-		if err := add(1 + 8); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 8)
 	}
 	if req.ReadAsOf {
-		if err := add(1); err != nil {
-			return 0, err
-		}
+		fc.add(1)
 	}
 	if req.Extensions != "" {
-		if err := add(1); err != nil {
-			return 0, err
-		}
-		if err := addString(req.Extensions); err != nil {
-			return 0, err
-		}
+		fc.add(1)
+		fc.addString(req.Extensions)
 	}
 	if req.Cursor.present() {
-		if err := add(1 + 1 + 4 + 8 + 8 + 8); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 1 + 4 + 8 + 8 + 8)
 	}
 	if req.SQLClock != (query.Clock{}) {
-		if err := add(1 + 8 + 8); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 8 + 8)
 	}
 	if req.CommittedRead {
-		if err := add(1 + len(req.CommittedReadTransaction) + 4); err != nil {
-			return 0, err
-		}
+		fc.add(1 + len(req.CommittedReadTransaction) + 4)
+	}
+	if fc.err != nil {
+		return 0, fc.err
 	}
 	return fc.total + 5, nil // tag and four-byte length are included in the frame header
 }

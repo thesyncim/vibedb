@@ -86,7 +86,7 @@ func (runtime *Runtime) PrepareFrontendDrain(ctx context.Context, node gateway.N
 					!ack.NativeAdmissionDrained || ack.Revision == 0 {
 					return gateway.ErrScalingIdentity
 				}
-				if err := runtime.ensurePreparedFrontendProof(ctx, prior); err != nil {
+				if err := runtime.publishPreparedFrontendProof(ctx, prior); err != nil {
 					return err
 				}
 				prior, err = runtime.refreshPreparedFrontendDrainRosterFence(ctx, node, prior)
@@ -431,7 +431,10 @@ func (runtime *Runtime) refreshPreparedFrontendDrainRosterFence(
 func (runtime *Runtime) publishPreparedFrontendDrainRoster(
 	ctx context.Context, node gateway.NodeRecord, record gateway.FrontendDrainRecord,
 ) error {
-	if err := runtime.acknowledgePreparedFrontendDrainRoster(ctx, node, record); err != nil {
+	if record.Lifecycle != gateway.FrontendDrainPrepared {
+		return gateway.ErrScalingState
+	}
+	if err := runtime.acknowledgeFrontendDrainLifecycleRoster(ctx, node, record); err != nil {
 		return err
 	}
 	if record.ContinuationGrant == nil {
@@ -516,18 +519,12 @@ func (frontend *frontendAdmission) acceptedTokens() []serviceauthz.FrontendConnT
 	frontend.mu.Lock()
 	accepted := make([]serviceauthz.FrontendConnToken, 0, frontend.tokens.len)
 	for i := range frontend.tokens.slots {
-		if frontend.tokens.slots[i].occupied && frontend.tokens.slots[i].state.eligible {
-			accepted = append(accepted, frontend.tokens.slots[i].token)
+		if frontend.tokens.slots[i].occupied && frontend.tokens.slots[i].val.state.eligible {
+			accepted = append(accepted, frontend.tokens.slots[i].key)
 		}
 	}
 	frontend.mu.Unlock()
 	return accepted
-}
-
-func (runtime *Runtime) ensurePreparedFrontendProof(
-	ctx context.Context, record gateway.FrontendDrainRecord,
-) error {
-	return runtime.publishPreparedFrontendProof(ctx, record)
 }
 
 func (runtime *Runtime) publishPreparedFrontendProof(

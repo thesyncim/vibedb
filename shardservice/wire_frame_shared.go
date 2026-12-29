@@ -27,28 +27,40 @@ func discardRefusedFrameBody(r io.Reader, n int64) error {
 // without allocating a frame buffer.
 type frameSizeCounter struct {
 	total int
+	err   error
 }
 
-func (c *frameSizeCounter) add(n int) error {
+func (c *frameSizeCounter) add(n int) {
+	if c.err != nil {
+		return
+	}
 	if n < 0 || n > maxFrameBody-c.total {
-		return errFrameTooLarge
+		c.err = errFrameTooLarge
+		return
 	}
 	c.total += n
-	return nil
 }
 
-func (c *frameSizeCounter) addBytes(p []byte) error {
+func (c *frameSizeCounter) addBytes(p []byte) {
+	if c.err != nil {
+		return
+	}
 	if len(p) > maxFrameBody {
-		return errFieldTooLarge
+		c.err = errFieldTooLarge
+		return
 	}
-	return c.add(4 + len(p))
+	c.add(4 + len(p))
 }
 
-func (c *frameSizeCounter) addString(s string) error {
-	if len(s) > maxFrameBody {
-		return errFieldTooLarge
+func (c *frameSizeCounter) addString(s string) {
+	if c.err != nil {
+		return
 	}
-	return c.add(4 + len(s))
+	if len(s) > maxFrameBody {
+		c.err = errFieldTooLarge
+		return
+	}
+	c.add(4 + len(s))
 }
 
 // encbuf accumulates a frame body. Its appenders never fail on a well-formed
@@ -57,6 +69,24 @@ func (c *frameSizeCounter) addString(s string) error {
 type encbuf struct {
 	b   []byte
 	err error
+}
+
+func resizeSlice[T any](s []T, n int) []T {
+	if n == 0 {
+		return nil
+	}
+	if cap(s) >= n {
+		return s[:n]
+	}
+	return make([]T, n)
+}
+
+func (e *encbuf) bool(v bool) {
+	if v {
+		e.b = append(e.b, 1)
+	} else {
+		e.b = append(e.b, 0)
+	}
 }
 
 func (e *encbuf) u8(v uint8)         { e.b = append(e.b, v) }
@@ -414,11 +444,17 @@ func stampFrameLen(frame []byte, tag byte, totalLen int) {
 }
 
 func writeFullChecked(w io.Writer, p []byte) error {
-	n, err := w.Write(p)
-	if err == nil && n != len(p) {
-		return io.ErrShortWrite
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 || n > len(p) {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
 	}
-	return err
+	return nil
 }
 
 func writeBuffersChecked(w io.Writer, buffers net.Buffers, totalLen int) error {

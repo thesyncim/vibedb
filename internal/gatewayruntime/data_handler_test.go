@@ -212,7 +212,7 @@ func roundTripNativeDataLine(
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleConnPolicy(ctx, server, nil, reader, func(string, ...any) {}, authorize)
+		handleConnPolicyDurable(ctx, server, nil, reader, nil, func(string, ...any) {}, authorize)
 	}()
 	if deadlineErr := client.SetDeadline(time.Now().Add(5 * time.Second)); deadlineErr != nil {
 		t.Fatal(deadlineErr)

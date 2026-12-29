@@ -92,6 +92,57 @@ func AppendReplicatedTransactionReadValue(
 	return dst, nil
 }
 
+func walkReplicatedTransactionReadValue(
+	src []byte,
+	records []replicatedstate.TransactionRecoveryRecord,
+) (ReplicatedTransactionReadKind, bool, int, bool) {
+	kind, complete, count, payload, summaries, ok := inspectReplicatedTransactionReadValue(src)
+	if !ok || (records != nil && count > cap(records)) {
+		return 0, false, 0, false
+	}
+	if records == nil {
+		if !validReplicatedTransactionReadShape(kind, complete, count) {
+			return 0, false, 0, false
+		}
+		if count == 0 {
+			return kind, complete, 0, validReplicatedTransactionReadRecords(kind, complete, nil) && len(payload) == 0
+		}
+		var prior distributedtxn.ID
+		for index := 0; index < count; index++ {
+			offset := index * replicatedstate.TransactionRecoverySummaryBytes
+			summary := summaries[offset : offset+replicatedstate.TransactionRecoverySummaryBytes]
+			if !validReplicatedTransactionRecoverySummary(summary) {
+				return 0, false, 0, false
+			}
+			record := openReplicatedTransactionRecoveryRecord(summary)
+			if index == 0 {
+				record.Payload = payload
+			} else if len(payload) != 0 {
+				return 0, false, 0, false
+			}
+			if !validReplicatedTransactionRecoveryRecord(kind, record, record.Payload) ||
+				(kind == ReplicatedTransactionScanCoordinators && index != 0 && bytes.Compare(prior[:], record.ID[:]) >= 0) {
+				return 0, false, 0, false
+			}
+			prior = record.ID
+		}
+		return kind, complete, count, true
+	}
+	records = records[:count]
+	for index := range records {
+		offset := index * replicatedstate.TransactionRecoverySummaryBytes
+		summary := summaries[offset : offset+replicatedstate.TransactionRecoverySummaryBytes]
+		if !validReplicatedTransactionRecoverySummary(summary) {
+			return 0, false, 0, false
+		}
+		records[index] = openReplicatedTransactionRecoveryRecord(summary)
+	}
+	if len(payload) != 0 {
+		records[0].Payload = payload[:len(payload):len(payload)]
+	}
+	return kind, complete, count, validReplicatedTransactionReadRecords(kind, complete, records)
+}
+
 // OpenReplicatedTransactionReadValueInto opens one canonical result without
 // sizing memory from the peer. records is caller-owned and must cover the
 // encoded count before any summaries are decoded.
@@ -99,30 +150,15 @@ func OpenReplicatedTransactionReadValueInto(
 	src []byte,
 	records []replicatedstate.TransactionRecoveryRecord,
 ) (ReplicatedTransactionReadValue, error) {
-	kind, complete, count, payload, summaries, ok := inspectReplicatedTransactionReadValue(src)
-	if !ok || count > cap(records) {
-		return ReplicatedTransactionReadValue{}, ErrReplicatedWire
+	if records == nil {
+		records = []replicatedstate.TransactionRecoveryRecord{}
 	}
-	records = records[:count]
-	for index := range records {
-		offset := index * replicatedstate.TransactionRecoverySummaryBytes
-		if !validReplicatedTransactionRecoverySummary(
-			summaries[offset : offset+replicatedstate.TransactionRecoverySummaryBytes],
-		) {
-			return ReplicatedTransactionReadValue{}, ErrReplicatedWire
-		}
-		records[index] = openReplicatedTransactionRecoveryRecord(
-			summaries[offset : offset+replicatedstate.TransactionRecoverySummaryBytes],
-		)
-	}
-	if len(payload) != 0 {
-		records[0].Payload = payload[:len(payload):len(payload)]
-	}
-	if !validReplicatedTransactionReadRecords(kind, complete, records) {
+	kind, complete, count, ok := walkReplicatedTransactionReadValue(src, records)
+	if !ok {
 		return ReplicatedTransactionReadValue{}, ErrReplicatedWire
 	}
 	return ReplicatedTransactionReadValue{
-		Kind: kind, Complete: complete, Records: records[:len(records):len(records)],
+		Kind: kind, Complete: complete, Records: records[:count:count],
 	}, nil
 }
 
@@ -159,39 +195,8 @@ func inspectReplicatedTransactionReadValue(
 }
 
 func validReplicatedTransactionReadValue(src []byte) bool {
-	kind, complete, count, payload, summaries, ok := inspectReplicatedTransactionReadValue(src)
-	if !ok || !validReplicatedTransactionReadShape(kind, complete, count) {
-		return false
-	}
-	if count == 0 {
-		return validReplicatedTransactionReadRecords(kind, complete, nil) && len(payload) == 0
-	}
-	var prior distributedtxn.ID
-	for index := 0; index < count; index++ {
-		offset := index * replicatedstate.TransactionRecoverySummaryBytes
-		if !validReplicatedTransactionRecoverySummary(
-			summaries[offset : offset+replicatedstate.TransactionRecoverySummaryBytes],
-		) {
-			return false
-		}
-		record := openReplicatedTransactionRecoveryRecord(
-			summaries[offset : offset+replicatedstate.TransactionRecoverySummaryBytes],
-		)
-		if index == 0 {
-			record.Payload = payload
-		} else if len(payload) != 0 {
-			return false
-		}
-		if !validReplicatedTransactionRecoveryRecord(kind, record, record.Payload) {
-			return false
-		}
-		if kind == ReplicatedTransactionScanCoordinators && index != 0 &&
-			bytes.Compare(prior[:], record.ID[:]) >= 0 {
-			return false
-		}
-		prior = record.ID
-	}
-	return !(kind == ReplicatedTransactionScanCoordinators && !complete && count == 0)
+	_, _, _, ok := walkReplicatedTransactionReadValue(src, nil)
+	return ok
 }
 
 func appendReplicatedTransactionRecoveryRecord(

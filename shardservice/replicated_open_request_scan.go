@@ -1,7 +1,6 @@
 package shardservice
 
 import (
-	"bytes"
 	"encoding/binary"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -94,16 +93,8 @@ func OpenReplicatedOpenRequestScanValue(raw []byte) (ReplicatedOpenRequestScanVa
 }
 
 func inspectReplicatedOpenRequestScanValue(raw []byte) (int, bool) {
-	if len(raw) < ReplicatedOpenRequestScanValueHeaderBytes ||
-		!bytes.Equal(raw[:4], replicatedOpenRequestScanValueMagic[:]) {
-		return 0, false
-	}
-	count := binary.BigEndian.Uint32(raw[4:8])
-	if count > MaxReplicatedOpenRequestScanRows ||
-		len(raw) != ReplicatedOpenRequestScanValueHeaderBytes+int(count)*requestledger.OpenRequestBytes {
-		return 0, false
-	}
-	return int(count), true
+	return inspectScanPageHeader(raw, replicatedOpenRequestScanValueMagic,
+		ReplicatedOpenRequestScanValueHeaderBytes, MaxReplicatedOpenRequestScanRows, requestledger.OpenRequestBytes)
 }
 
 // validReplicatedOpenRequestScanEntries is the request-independent shape

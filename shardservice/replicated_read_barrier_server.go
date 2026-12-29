@@ -2,9 +2,7 @@ package shardservice
 
 import (
 	"context"
-	"errors"
 
-	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 )
 
@@ -57,17 +55,6 @@ func (server *ReplicatedServer) readLinearizableBarrier(
 	if !wireState.valid() {
 		return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 	}
-	switch {
-	case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
-		return &ReplicatedResponse{Kind: ReplicatedNotLeader, HasState: true, State: wireState}
-	case errors.Is(err, raftservice.ErrServingFence):
-		return &ReplicatedResponse{Kind: ReplicatedRefusal,
-			Refusal: ReplicatedRefusalStaleFence, HasState: true, State: wireState}
-	case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
-		return &ReplicatedResponse{Kind: ReplicatedRefusal,
-			Refusal: ReplicatedRefusalAdmissionBound, HasState: true, State: wireState}
-	default:
-		return &ReplicatedResponse{Kind: ReplicatedRefusal,
-			Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
-	}
+	kind, refusal := classifyReadError(err, false)
+	return &ReplicatedResponse{Kind: kind, Refusal: refusal, HasState: true, State: wireState}
 }

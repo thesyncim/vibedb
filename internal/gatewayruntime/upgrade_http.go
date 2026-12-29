@@ -54,103 +54,39 @@ func RegisterUpgradeAdminHandlers(mux *http.ServeMux, coord *UpgradeCoordinator)
 		}
 		writeUpgradeJSON(w, http.StatusOK, r.Method == http.MethodHead, resp)
 	})
-	mux.HandleFunc(UpgradePlanPath, func(w http.ResponseWriter, r *http.Request) {
-		if !allowUpgradePostMethod(w, r) {
+	handleUpgradePost(mux, UpgradePlanPath, coord.Plan)
+	handleUpgradePost(mux, UpgradePreparePath, coord.Prepare)
+	handleUpgradePost(mux, UpgradeAdvancePath, coord.Advance)
+	handleUpgradePost(mux, UpgradeFinalizePath, coord.Finalize)
+	handleUpgradePost(mux, UpgradeAbortPath, coord.Abort)
+}
+
+func handleUpgradePost[Req, Resp any](mux *http.ServeMux, path string, fn func(context.Context, Req) (Resp, error)) {
+	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+		if !allowHTTPMethod(w, r, http.MethodPost) {
 			return
 		}
-		var req UpgradePlanRequest
+		var req Req
 		if err := decodeUpgradeJSONBody(r.Body, &req); err != nil {
 			writeUpgradeJSON(w, http.StatusBadRequest, false, upgradeErrorResponse{
 				Error: err.Error(), Code: "invalid_request",
 			})
 			return
 		}
-		resp, err := coord.Plan(r.Context(), req)
+		resp, err := fn(r.Context(), req)
 		if err != nil {
 			writeUpgradeError(w, err)
 			return
 		}
 		writeUpgradeJSON(w, http.StatusOK, false, resp)
 	})
-	mux.HandleFunc(UpgradePreparePath, func(w http.ResponseWriter, r *http.Request) {
-		if !allowUpgradePostMethod(w, r) {
-			return
-		}
-		var req UpgradePrepareRequest
-		if err := decodeUpgradeJSONBody(r.Body, &req); err != nil {
-			writeUpgradeJSON(w, http.StatusBadRequest, false, upgradeErrorResponse{
-				Error: err.Error(), Code: "invalid_request",
-			})
-			return
-		}
-		state, err := coord.Prepare(r.Context(), req)
-		if err != nil {
-			writeUpgradeError(w, err)
-			return
-		}
-		writeUpgradeJSON(w, http.StatusOK, false, state)
-	})
-	mux.HandleFunc(UpgradeAdvancePath, func(w http.ResponseWriter, r *http.Request) {
-		if !allowUpgradePostMethod(w, r) {
-			return
-		}
-		var req UpgradeAdvanceRequest
-		if err := decodeUpgradeJSONBody(r.Body, &req); err != nil {
-			writeUpgradeJSON(w, http.StatusBadRequest, false, upgradeErrorResponse{
-				Error: err.Error(), Code: "invalid_request",
-			})
-			return
-		}
-		state, err := coord.Advance(r.Context(), req)
-		if err != nil {
-			writeUpgradeError(w, err)
-			return
-		}
-		writeUpgradeJSON(w, http.StatusOK, false, state)
-	})
-	mux.HandleFunc(UpgradeFinalizePath, func(w http.ResponseWriter, r *http.Request) {
-		if !allowUpgradePostMethod(w, r) {
-			return
-		}
-		var req UpgradeFinalizeRequest
-		if err := decodeUpgradeJSONBody(r.Body, &req); err != nil {
-			writeUpgradeJSON(w, http.StatusBadRequest, false, upgradeErrorResponse{
-				Error: err.Error(), Code: "invalid_request",
-			})
-			return
-		}
-		state, err := coord.Finalize(r.Context(), req)
-		if err != nil {
-			writeUpgradeError(w, err)
-			return
-		}
-		writeUpgradeJSON(w, http.StatusOK, false, state)
-	})
-	mux.HandleFunc(UpgradeAbortPath, func(w http.ResponseWriter, r *http.Request) {
-		if !allowUpgradePostMethod(w, r) {
-			return
-		}
-		var req UpgradeAbortRequest
-		if err := decodeUpgradeJSONBody(r.Body, &req); err != nil {
-			writeUpgradeJSON(w, http.StatusBadRequest, false, upgradeErrorResponse{
-				Error: err.Error(), Code: "invalid_request",
-			})
-			return
-		}
-		state, err := coord.Abort(r.Context(), req)
-		if err != nil {
-			writeUpgradeError(w, err)
-			return
-		}
-		writeUpgradeJSON(w, http.StatusOK, false, state)
-	})
 }
 
-func allowUpgradePostMethod(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method == http.MethodPost {
+func allowHTTPMethod(w http.ResponseWriter, r *http.Request, allow string) bool {
+	if r.Method == allow {
 		return true
 	}
-	w.Header().Set("Allow", http.MethodPost)
+	w.Header().Set("Allow", allow)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusMethodNotAllowed)
 	return false
@@ -182,14 +118,14 @@ func decodeUpgradeJSONBody(body io.Reader, dst any) error {
 	return nil
 }
 
-func writeUpgradeJSON(w http.ResponseWriter, status int, headOnly bool, payload any) {
+func writeJSONResponse(w http.ResponseWriter, status int, headOnly bool, payload any, errBody []byte) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusInternalServerError)
-		if !headOnly {
-			_, _ = w.Write([]byte("{\"error\":\"internal encode error\",\"code\":\"internal_error\"}\n"))
+		if !headOnly && len(errBody) != 0 {
+			_, _ = w.Write(errBody)
 		}
 		return
 	}
@@ -200,6 +136,10 @@ func writeUpgradeJSON(w http.ResponseWriter, status int, headOnly bool, payload 
 	if !headOnly {
 		_, _ = w.Write(raw)
 	}
+}
+
+func writeUpgradeJSON(w http.ResponseWriter, status int, headOnly bool, payload any) {
+	writeJSONResponse(w, status, headOnly, payload, []byte("{\"error\":\"internal encode error\",\"code\":\"internal_error\"}\n"))
 }
 
 func writeUpgradeError(w http.ResponseWriter, err error) {
@@ -235,6 +175,17 @@ func classifyUpgradeError(err error) (int, string) {
 	}
 }
 
+func newUpgradeHTTPClient(tlsConfig *tls.Config, timeout, defaultTimeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig.Clone()
+	}
+	return &http.Client{Timeout: timeout, Transport: transport}
+}
+
 // HTTPUpgradePeerProber probes peers via GET /admin/v1/upgrade/status over
 // HTTP or HTTPS.
 type HTTPUpgradePeerProber struct {
@@ -245,18 +196,8 @@ type HTTPUpgradePeerProber struct {
 // NewHTTPUpgradePeerProber creates a peer prober using optional TLS settings
 // and a bounded request timeout.
 func NewHTTPUpgradePeerProber(tlsConfig *tls.Config, timeout time.Duration) *HTTPUpgradePeerProber {
-	if timeout <= 0 {
-		timeout = defaultUpgradeProbeTimeout
-	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if tlsConfig != nil {
-		transport.TLSClientConfig = tlsConfig.Clone()
-	}
 	return &HTTPUpgradePeerProber{
-		client: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-		},
+		client:     newUpgradeHTTPClient(tlsConfig, timeout, defaultUpgradeProbeTimeout),
 		defaultTLS: tlsConfig != nil,
 	}
 }
@@ -264,27 +205,9 @@ func NewHTTPUpgradePeerProber(tlsConfig *tls.Config, timeout time.Duration) *HTT
 // ProbePeer retrieves the remote peer's NodeVersionReport via its admin HTTP
 // status endpoint.
 func (p *HTTPUpgradePeerProber) ProbePeer(ctx context.Context, endpoint string) (clusterversion.NodeVersionReport, error) {
-	urlStr := normalizeUpgradeURL(endpoint, p.defaultTLS) + UpgradeStatusPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return clusterversion.NodeVersionReport{}, err
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return clusterversion.NodeVersionReport{}, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxUpgradeAdminBodyBytes+1))
-	if err != nil {
-		return clusterversion.NodeVersionReport{}, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return clusterversion.NodeVersionReport{}, fmt.Errorf("probe %s returned HTTP %d: %s",
-			endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
 	var status UpgradeStatusResponse
-	if err := json.Unmarshal(raw, &status); err != nil {
-		return clusterversion.NodeVersionReport{}, fmt.Errorf("decode probe %s: %w", endpoint, err)
+	if err := doUpgradeJSON(ctx, p.client, p.defaultTLS, http.MethodGet, endpoint, UpgradeStatusPath, nil, &status); err != nil {
+		return clusterversion.NodeVersionReport{}, err
 	}
 	rep := status.LocalNode
 	if rep.Endpoint == "" {
@@ -302,18 +225,8 @@ type UpgradeAdminClient struct {
 
 // NewUpgradeAdminClient constructs a new UpgradeAdminClient.
 func NewUpgradeAdminClient(tlsConfig *tls.Config, timeout time.Duration) *UpgradeAdminClient {
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if tlsConfig != nil {
-		transport.TLSClientConfig = tlsConfig.Clone()
-	}
 	return &UpgradeAdminClient{
-		client: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-		},
+		client:     newUpgradeHTTPClient(tlsConfig, timeout, 10*time.Second),
 		defaultTLS: tlsConfig != nil,
 	}
 }
@@ -321,52 +234,48 @@ func NewUpgradeAdminClient(tlsConfig *tls.Config, timeout time.Duration) *Upgrad
 // Status calls GET /admin/v1/upgrade/status on endpoint.
 func (c *UpgradeAdminClient) Status(ctx context.Context, endpoint string) (UpgradeStatusResponse, error) {
 	var out UpgradeStatusResponse
-	err := c.doJSON(ctx, http.MethodGet, endpoint, UpgradeStatusPath, nil, &out)
-	return out, err
+	return out, doUpgradeJSON(ctx, c.client, c.defaultTLS, http.MethodGet, endpoint, UpgradeStatusPath, nil, &out)
 }
 
 // Plan calls POST /admin/v1/upgrade/plan on endpoint.
 func (c *UpgradeAdminClient) Plan(ctx context.Context, endpoint string, req UpgradePlanRequest) (UpgradePlanResponse, error) {
 	var out UpgradePlanResponse
-	err := c.doJSON(ctx, http.MethodPost, endpoint, UpgradePlanPath, req, &out)
-	return out, err
+	return out, doUpgradeJSON(ctx, c.client, c.defaultTLS, http.MethodPost, endpoint, UpgradePlanPath, req, &out)
 }
 
 // Prepare calls POST /admin/v1/upgrade/prepare on endpoint.
 func (c *UpgradeAdminClient) Prepare(ctx context.Context, endpoint string, req UpgradePrepareRequest) (clusterversion.ClusterUpgradeState, error) {
 	var out clusterversion.ClusterUpgradeState
-	err := c.doJSON(ctx, http.MethodPost, endpoint, UpgradePreparePath, req, &out)
-	return out, err
+	return out, doUpgradeJSON(ctx, c.client, c.defaultTLS, http.MethodPost, endpoint, UpgradePreparePath, req, &out)
 }
 
 // Advance calls POST /admin/v1/upgrade/advance on endpoint.
 func (c *UpgradeAdminClient) Advance(ctx context.Context, endpoint string, req UpgradeAdvanceRequest) (clusterversion.ClusterUpgradeState, error) {
 	var out clusterversion.ClusterUpgradeState
-	err := c.doJSON(ctx, http.MethodPost, endpoint, UpgradeAdvancePath, req, &out)
-	return out, err
+	return out, doUpgradeJSON(ctx, c.client, c.defaultTLS, http.MethodPost, endpoint, UpgradeAdvancePath, req, &out)
 }
 
 // Finalize calls POST /admin/v1/upgrade/finalize on endpoint.
 func (c *UpgradeAdminClient) Finalize(ctx context.Context, endpoint string, req UpgradeFinalizeRequest) (clusterversion.ClusterUpgradeState, error) {
 	var out clusterversion.ClusterUpgradeState
-	err := c.doJSON(ctx, http.MethodPost, endpoint, UpgradeFinalizePath, req, &out)
-	return out, err
+	return out, doUpgradeJSON(ctx, c.client, c.defaultTLS, http.MethodPost, endpoint, UpgradeFinalizePath, req, &out)
 }
 
 // Abort calls POST /admin/v1/upgrade/abort on endpoint.
 func (c *UpgradeAdminClient) Abort(ctx context.Context, endpoint string, req UpgradeAbortRequest) (clusterversion.ClusterUpgradeState, error) {
 	var out clusterversion.ClusterUpgradeState
-	err := c.doJSON(ctx, http.MethodPost, endpoint, UpgradeAbortPath, req, &out)
-	return out, err
+	return out, doUpgradeJSON(ctx, c.client, c.defaultTLS, http.MethodPost, endpoint, UpgradeAbortPath, req, &out)
 }
 
-func (c *UpgradeAdminClient) doJSON(
+func doUpgradeJSON(
 	ctx context.Context,
+	client *http.Client,
+	defaultTLS bool,
 	method, endpoint, path string,
 	reqBody any,
 	respDst any,
 ) error {
-	urlStr := normalizeUpgradeURL(endpoint, c.defaultTLS) + path
+	urlStr := normalizeUpgradeURL(endpoint, defaultTLS) + path
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -382,7 +291,7 @@ func (c *UpgradeAdminClient) doJSON(
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

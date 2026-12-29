@@ -198,6 +198,22 @@ func rawCWPTLeafSize(frame *durable.RawStreamFrame, maskLen int) int {
 	return total
 }
 
+type denseMaskCursor struct {
+	mask        []byte
+	dense, prev int
+}
+
+func (m *denseMaskCursor) next(lr int) (int, bool) {
+	m.dense += countMaskBitsRange(m.mask, m.prev, lr)
+	m.prev = lr + 1
+	if (m.mask[lr>>3]>>(lr&7))&1 == 0 {
+		return 0, false
+	}
+	idx := m.dense
+	m.dense++
+	return idx, true
+}
+
 func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, mask []byte, keepRows int) ([]byte, bool) {
 	if frame.Kind != durable.RawFrameSingle && frame.Kind != durable.RawFrameMasked {
 		return dst, false
@@ -292,18 +308,15 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 					sel[r] = vals[lr]
 				}
 			} else {
-				dense := 0
-				prev := 0
+				mc := denseMaskCursor{mask: colMask}
 				for r, lr := range c.keepLeafRow {
-					dense += countMaskBitsRange(colMask, prev, lr)
-					prev = lr + 1
-					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
+					idx, ok := mc.next(lr)
+					if !ok {
 						sel[r] = 0
 						markNull(r)
 						continue
 					}
-					sel[r] = vals[dense]
-					dense++
+					sel[r] = vals[idx]
 				}
 			}
 			c.intColOff[col] = intOff
@@ -349,37 +362,24 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			c.dictEntries = c.dictEntries[:0]
 
 			c.strColStart[col] = len(c.slab.off)
-			if mode == storeio.RawColAllPresent {
-				for r, lr := range c.keepLeafRow {
-					id := int(codes[lr])
-					ln := c.dictLn[id]
-					if ln == colByteSlabNull {
-						c.slab.appendNull()
-						markNull(r)
-					} else {
-						c.slab.appendSpan(c.dictOff[id], ln)
-					}
-				}
-			} else {
-				dense := 0
-				prev := 0
-				for r, lr := range c.keepLeafRow {
-					dense += countMaskBitsRange(colMask, prev, lr)
-					prev = lr + 1
-					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
+			mc := denseMaskCursor{mask: colMask}
+			for r, lr := range c.keepLeafRow {
+				idx := lr
+				if mode != storeio.RawColAllPresent {
+					var ok bool
+					if idx, ok = mc.next(lr); !ok {
 						c.slab.appendNull()
 						markNull(r)
 						continue
 					}
-					id := int(codes[dense])
-					dense++
-					ln := c.dictLn[id]
-					if ln == colByteSlabNull {
-						c.slab.appendNull()
-						markNull(r)
-					} else {
-						c.slab.appendSpan(c.dictOff[id], ln)
-					}
+				}
+				id := int(codes[idx])
+				ln := c.dictLn[id]
+				if ln == colByteSlabNull {
+					c.slab.appendNull()
+					markNull(r)
+				} else {
+					c.slab.appendSpan(c.dictOff[id], ln)
 				}
 			}
 			c.colTypes[col] = byte(colwire.StreamColDict)
@@ -396,20 +396,16 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			}
 			c.strColStart[col] = len(c.slab.off)
 			c.strColDec[col] = isDec
-			dense := 0
-			prev := 0
+			mc := denseMaskCursor{mask: colMask}
 			for r, lr := range c.keepLeafRow {
 				idx := lr
 				if mode == storeio.RawColMasked {
-					dense += countMaskBitsRange(colMask, prev, lr)
-					prev = lr + 1
-					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
+					var ok bool
+					if idx, ok = mc.next(lr); !ok {
 						c.slab.appendNull()
 						markNull(r)
 						continue
 					}
-					idx = dense
-					dense++
 				}
 				st := len(c.slab.data)
 				var ok bool

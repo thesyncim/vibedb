@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"math/bits"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -28,18 +27,13 @@ import (
 
 const gatewayHotSplitPrepareAttempts = 3
 
-type hotSplitSourceSlot struct {
-	key      gatewayHotSplitSourceKey
-	val      gatewaySplitSource
-	occupied bool
+type hotSplitSourceHasher struct{}
+
+func (hotSplitSourceHasher) hash(key gatewayHotSplitSourceKey) uint64 {
+	return hashHotSplitSourceKey64(key)
 }
 
-// hotSplitSourceTable is a zero-unsafe open-addressed table keyed by
-// gatewayHotSplitSourceKey, mirroring groupKeyTable.
-type hotSplitSourceTable struct {
-	slots []hotSplitSourceSlot
-	len   int
-}
+type hotSplitSourceTable = openTable[gatewayHotSplitSourceKey, gatewaySplitSource, hotSplitSourceHasher]
 
 func hashHotSplitSourceKey64(key gatewayHotSplitSourceKey) uint64 {
 	h := hashGroupKey64(key.Group)
@@ -54,107 +48,7 @@ func hashHotSplitSourceKey64(key gatewayHotSplitSourceKey) uint64 {
 }
 
 func newHotSplitSourceTable(hint int) hotSplitSourceTable {
-	var t hotSplitSourceTable
-	if hint > 0 {
-		t.grow(hint * 2)
-	}
-	return t
-}
-
-func (t *hotSplitSourceTable) grow(newCap int) {
-	if newCap < 8 {
-		newCap = 8
-	}
-	if newCap&(newCap-1) != 0 {
-		newCap = 1 << bits.Len(uint(newCap-1))
-	}
-	old := t.slots
-	t.slots = make([]hotSplitSourceSlot, newCap)
-	mask := uint64(newCap - 1)
-	t.len = 0
-	for i := range old {
-		if !old[i].occupied {
-			continue
-		}
-		idx := hashHotSplitSourceKey64(old[i].key) & mask
-		for t.slots[idx].occupied {
-			idx = (idx + 1) & mask
-		}
-		t.slots[idx] = old[i]
-		t.len++
-	}
-}
-
-func (t *hotSplitSourceTable) get(key gatewayHotSplitSourceKey) (gatewaySplitSource, bool) {
-	n := len(t.slots)
-	if n == 0 {
-		return gatewaySplitSource{}, false
-	}
-	mask := uint64(n - 1)
-	idx := hashHotSplitSourceKey64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return gatewaySplitSource{}, false
-		}
-		if s.key == key {
-			return s.val, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *hotSplitSourceTable) put(key gatewayHotSplitSourceKey, val gatewaySplitSource) {
-	if len(t.slots) == 0 {
-		t.grow(8)
-	} else if (t.len+1)*4 >= len(t.slots)*3 {
-		t.grow(len(t.slots) * 2)
-	}
-	mask := uint64(len(t.slots) - 1)
-	idx := hashHotSplitSourceKey64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			t.slots[idx] = hotSplitSourceSlot{key: key, val: val, occupied: true}
-			t.len++
-			return
-		}
-		if s.key == key {
-			s.val = val
-			return
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *hotSplitSourceTable) delete(key gatewayHotSplitSourceKey) {
-	n := len(t.slots)
-	if n == 0 {
-		return
-	}
-	mask := uint64(n - 1)
-	hole := hashHotSplitSourceKey64(key) & mask
-	for {
-		s := &t.slots[hole]
-		if !s.occupied {
-			return
-		}
-		if s.key == key {
-			break
-		}
-		hole = (hole + 1) & mask
-	}
-	j := (hole + 1) & mask
-	for t.slots[j].occupied {
-		home := hashHotSplitSourceKey64(t.slots[j].key) & mask
-		if (j-home)&mask >= (j-hole)&mask {
-			t.slots[hole] = t.slots[j]
-			hole = j
-		}
-		j = (j + 1) & mask
-	}
-	t.slots[hole] = hotSplitSourceSlot{}
-	t.len--
+	return newOpenTable[gatewayHotSplitSourceKey, gatewaySplitSource, hotSplitSourceHasher](hint)
 }
 
 type gatewayHotSplitFactory struct {

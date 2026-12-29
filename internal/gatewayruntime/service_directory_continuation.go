@@ -109,8 +109,8 @@ func (runtime *Runtime) buildFrontendContinuationGrant(
 	}
 	accepted := make([]tokenScope, 0, runtime.frontend.tokens.len)
 	for i := range runtime.frontend.tokens.slots {
-		if runtime.frontend.tokens.slots[i].occupied && runtime.frontend.tokens.slots[i].state.eligible {
-			accepted = append(accepted, tokenScope{token: runtime.frontend.tokens.slots[i].token, scope: runtime.frontend.tokens.slots[i].state.scope})
+		if runtime.frontend.tokens.slots[i].occupied && runtime.frontend.tokens.slots[i].val.state.eligible {
+			accepted = append(accepted, tokenScope{token: runtime.frontend.tokens.slots[i].key, scope: runtime.frontend.tokens.slots[i].val.state.scope})
 		}
 	}
 	runtime.frontend.mu.Unlock()

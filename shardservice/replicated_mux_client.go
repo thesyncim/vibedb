@@ -76,17 +76,11 @@ type clientRouteSnap struct {
 }
 
 func hashRouteKey64(key replicatedRouteKey) uint64 {
-	h := hashGroupKey64(key.fence.Group) ^
+	return mix64(hashGroupKey64(key.fence.Group) ^
 		(key.fence.MemberID * 0x9e3779b97f4a7c15) ^
 		(key.fence.Term * 0xbf58476d1ce4e5b9) ^
 		(key.authority.Generation * 0x94d049bb133111eb) ^
-		(uint64(key.capability) * 0x517cc1b727220a95)
-	h ^= h >> 30
-	h *= 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	return h
+		(uint64(key.capability) * 0x517cc1b727220a95))
 }
 
 func (s *clientRouteSnap) get(key replicatedRouteKey) uint32 {
@@ -599,6 +593,34 @@ func (c *ReplicatedMuxConn) RoundTripCompactHandle(
 	return dst, nil
 }
 
+func (c *ReplicatedMuxConn) abortSlot(slotIdx uint32, slot *muxStreamSlot, drainDone bool) {
+	slot.mu.Lock()
+	if drainDone && !slot.inUse {
+		select {
+		case <-slot.done:
+		default:
+		}
+	}
+	slot.inUse = false
+	slot.hasResp = false
+	slot.respVal = ReplicatedResponse{}
+	if drainDone && cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
+		slot.payloadBuf = nil
+	}
+	slot.mu.Unlock()
+	c.inFlight.Add(-1)
+	c.releaseSlotIdx(slotIdx)
+}
+
+func appendSlotPayloadField(buf []byte, src []byte) ([]byte, []byte) {
+	if len(src) == 0 {
+		return buf, nil
+	}
+	start := len(buf)
+	buf = append(buf, src...)
+	return buf, buf[start:len(buf):len(buf)]
+}
+
 func (c *ReplicatedMuxConn) roundTripOnceInto(
 	ctx context.Context,
 	request *ReplicatedRequest,
@@ -709,13 +731,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	}
 
 	if encErr != nil || writeErr != nil {
-		slot.mu.Lock()
-		slot.inUse = false
-		slot.hasResp = false
-		slot.respVal = ReplicatedResponse{}
-		slot.mu.Unlock()
-		c.inFlight.Add(-1)
-		c.releaseSlotIdx(slotIdx)
+		c.abortSlot(slotIdx, slot, false)
 		if encErr != nil {
 			return false, 0, 0, encErr
 		}
@@ -771,42 +787,11 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		return hasResp, status, flags, nil
 
 	case <-ctx.Done():
-		slot.mu.Lock()
-		if !slot.inUse {
-			// Reader completed concurrently right as ctx cancelled; drain done.
-			select {
-			case <-slot.done:
-			default:
-			}
-		}
-		slot.inUse = false
-		slot.hasResp = false
-		slot.respVal = ReplicatedResponse{}
-		if cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
-			slot.payloadBuf = nil
-		}
-		slot.mu.Unlock()
-		c.inFlight.Add(-1)
-		c.releaseSlotIdx(slotIdx)
+		c.abortSlot(slotIdx, slot, true)
 		return false, 0, 0, request.wrapMuxTransportError(context.Cause(ctx))
 
 	case <-c.closedCh:
-		slot.mu.Lock()
-		if !slot.inUse {
-			select {
-			case <-slot.done:
-			default:
-			}
-		}
-		slot.inUse = false
-		slot.hasResp = false
-		slot.respVal = ReplicatedResponse{}
-		if cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
-			slot.payloadBuf = nil
-		}
-		slot.mu.Unlock()
-		c.inFlight.Add(-1)
-		c.releaseSlotIdx(slotIdx)
+		c.abortSlot(slotIdx, slot, true)
 		return false, 0, 0, request.wrapMuxTransportError(c.closedErr())
 	}
 }
@@ -1088,40 +1073,16 @@ func (c *ReplicatedMuxConn) readLoop() {
 					if cap(buf) < total {
 						buf = make([]byte, 0, total)
 					}
-					if len(c.readDecoded.Completion) != 0 {
-						start := len(buf)
-						buf = append(buf, c.readDecoded.Completion...)
-						slot.respVal.Completion = buf[start:len(buf):len(buf)]
-					}
-					if len(c.readDecoded.Value) != 0 {
-						start := len(buf)
-						buf = append(buf, c.readDecoded.Value...)
-						slot.respVal.Value = buf[start:len(buf):len(buf)]
-					}
-					if len(c.readDecoded.MutationRefusal) != 0 {
-						start := len(buf)
-						buf = append(buf, c.readDecoded.MutationRefusal...)
-						slot.respVal.MutationRefusal = buf[start:len(buf):len(buf)]
-					}
-					if len(c.readDecoded.ReturnDocs) != 0 {
-						start := len(buf)
-						buf = append(buf, c.readDecoded.ReturnDocs...)
-						slot.respVal.ReturnDocs = buf[start:len(buf):len(buf)]
-					}
+					buf, slot.respVal.Completion = appendSlotPayloadField(buf, c.readDecoded.Completion)
+					buf, slot.respVal.Value = appendSlotPayloadField(buf, c.readDecoded.Value)
+					buf, slot.respVal.MutationRefusal = appendSlotPayloadField(buf, c.readDecoded.MutationRefusal)
+					buf, slot.respVal.ReturnDocs = appendSlotPayloadField(buf, c.readDecoded.ReturnDocs)
 					slot.payloadBuf = buf
 				} else {
-					if len(c.readDecoded.Completion) != 0 {
-						slot.respVal.Completion = detachReplicatedPayload(c.readDecoded.Completion)
-					}
-					if len(c.readDecoded.Value) != 0 {
-						slot.respVal.Value = detachReplicatedPayload(c.readDecoded.Value)
-					}
-					if len(c.readDecoded.MutationRefusal) != 0 {
-						slot.respVal.MutationRefusal = detachReplicatedPayload(c.readDecoded.MutationRefusal)
-					}
-					if len(c.readDecoded.ReturnDocs) != 0 {
-						slot.respVal.ReturnDocs = detachReplicatedPayload(c.readDecoded.ReturnDocs)
-					}
+					slot.respVal.Completion = detachReplicatedPayload(c.readDecoded.Completion)
+					slot.respVal.Value = detachReplicatedPayload(c.readDecoded.Value)
+					slot.respVal.MutationRefusal = detachReplicatedPayload(c.readDecoded.MutationRefusal)
+					slot.respVal.ReturnDocs = detachReplicatedPayload(c.readDecoded.ReturnDocs)
 				}
 			} else {
 				slot.respVal = ReplicatedResponse{}

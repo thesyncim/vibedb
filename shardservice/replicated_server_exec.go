@@ -268,20 +268,8 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			readLease = nil
 		}
 		if readErr == nil {
-			wireState = replicatedWireState(result.State)
-			wireState = wireState.replicatedReadState(request.Fence, result.Applied)
-			response := dst.ensure()
-			*response = ReplicatedResponse{Kind: ReplicatedReadBatchResult,
-				HasState: true, State: wireState, ReadApplied: result.Applied,
-				Value: result.Data, readLease: readLease}
-			if response.valid() {
-				return response
-			}
-			if readLease != nil {
-				readLease.Release()
-			}
-			return &ReplicatedResponse{Kind: ReplicatedRefusal,
-				Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+			return finishReplicatedReadInto(dst, ReplicatedReadBatchResult, request.Fence,
+				result.State, result.Applied, result.Data, readLease, true)
 		}
 		return server.pointReadFailure(ctx, request, wireState, readErr, dst)
 	}
@@ -297,23 +285,12 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			readLease = nil
 		}
 		if readErr == nil {
-			wireState = replicatedWireState(result.State)
-			wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 			kind := ReplicatedReadMissing
 			if result.Found {
 				kind = ReplicatedReadFound
 			}
-			response := dst.ensure()
-			*response = ReplicatedResponse{Kind: kind, HasState: true, State: wireState,
-				ReadApplied: result.Applied, Value: result.Value, readLease: readLease}
-			if response.valid() {
-				return response
-			}
-			if readLease != nil {
-				readLease.Release()
-			}
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
-				HasState: true, State: wireState}
+			return finishReplicatedReadInto(dst, kind, request.Fence,
+				result.State, result.Applied, result.Value, readLease, true)
 		}
 		return server.pointReadFailure(ctx, request, wireState, readErr, dst)
 	}
@@ -332,22 +309,17 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			readLease = nil
 		}
 		if readErr == nil {
-			wireState = replicatedWireState(result.State)
-			wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 			value, encodeErr := AppendReplicatedTransactionReadValue(nil,
 				ReplicatedTransactionReadValue{
 					Kind: request.TransactionRead.Kind, Complete: result.Complete,
 					Records: result.Records,
 				})
 			logicalBytes := len(value) - replicatedTransactionReadValueHeaderBytes
-			response := dst.ensure()
-			*response = ReplicatedResponse{
-				Kind: ReplicatedTransactionReadResult, HasState: true, State: wireState,
-				ReadApplied: result.Applied, Value: value, readLease: readLease,
-			}
-			return response.finishRecoveryRead(encodeErr == nil && logicalBytes >= 0 &&
-				logicalBytes <= int(request.TransactionRead.MaxBytes) &&
-				result.Applied >= request.TransactionRead.MinimumApplied)
+			return finishReplicatedReadInto(dst, ReplicatedTransactionReadResult, request.Fence,
+				result.State, result.Applied, value, readLease,
+				encodeErr == nil && logicalBytes >= 0 &&
+					logicalBytes <= int(request.TransactionRead.MaxBytes) &&
+					result.Applied >= request.TransactionRead.MinimumApplied)
 		}
 		return server.recoveryReadFailure(ctx, request, wireState, readErr, dst)
 	}
@@ -363,20 +335,15 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			readLease = nil
 		}
 		if readErr == nil {
-			wireState = replicatedWireState(result.State)
-			wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 			value, encodeErr := AppendReplicatedRequestLedgerReadValue(nil,
 				ReplicatedRequestLedgerReadValue{
 					Found: result.Found, AuthoritativeKind: result.AuthoritativeKind,
 					Value: result.Value,
 				})
-			response := dst.ensure()
-			*response = ReplicatedResponse{
-				Kind: ReplicatedRequestLedgerReadResult, HasState: true, State: wireState,
-				ReadApplied: result.Applied, Value: value, readLease: readLease,
-			}
-			return response.finishRecoveryRead(encodeErr == nil && len(result.Value) <= int(read.MaxBytes) &&
-				result.Applied >= read.MinimumApplied)
+			return finishReplicatedReadInto(dst, ReplicatedRequestLedgerReadResult, request.Fence,
+				result.State, result.Applied, value, readLease,
+				encodeErr == nil && len(result.Value) <= int(read.MaxBytes) &&
+					result.Applied >= read.MinimumApplied)
 		}
 		return server.recoveryReadFailure(ctx, request, wireState, readErr, dst)
 	}
@@ -402,18 +369,13 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			readLease = nil
 		}
 		if readErr == nil {
-			wireState = replicatedWireState(result.State)
-			wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 			value, encodeErr := AppendReplicatedExecutionPinReadValue(nil,
 				ReplicatedExecutionPinReadValue{
 					Found: result.Found, Record: result.Record, CommitClock: result.CommitClock,
 				})
-			response := dst.ensure()
-			*response = ReplicatedResponse{
-				Kind: ReplicatedExecutionPinReadResult, HasState: true, State: wireState,
-				ReadApplied: result.Applied, Value: value, readLease: readLease,
-			}
-			return response.finishRecoveryRead(encodeErr == nil && result.Applied >= wireRead.MinimumApplied)
+			return finishReplicatedReadInto(dst, ReplicatedExecutionPinReadResult, request.Fence,
+				result.State, result.Applied, value, readLease,
+				encodeErr == nil && result.Applied >= wireRead.MinimumApplied)
 		}
 		return server.recoveryReadFailure(ctx, request, wireState, readErr, dst)
 	}
@@ -872,6 +834,27 @@ func replicatedWireState(state raftservice.ServingState) ReplicatedMemberState {
 	}
 }
 
+func classifyReadError(readErr error, allowRouteGateUnauth bool) (ReplicatedResponseKind, ReplicatedRefusalCode) {
+	switch {
+	case errors.Is(readErr, raftmodel.ErrNotLeader), errors.Is(readErr, raftmodel.ErrReadLeadershipLost):
+		return ReplicatedNotLeader, ReplicatedRefusalNone
+	case errors.Is(readErr, raftservice.ErrServingFence):
+		return ReplicatedRefusal, ReplicatedRefusalStaleFence
+	case errors.Is(readErr, raftservice.ErrServingAuthorization):
+		return ReplicatedRefusal, ReplicatedRefusalUnavailable
+	case errors.Is(readErr, replicatedstate.ErrReadBehind):
+		return ReplicatedRefusal, ReplicatedRefusalReadBehind
+	case errors.Is(readErr, replicatedstate.ErrReadBufferBound):
+		return ReplicatedRefusal, ReplicatedRefusalReadBufferBound
+	case allowRouteGateUnauth && errors.Is(readErr, raftservice.ErrRouteGateUnauthorized):
+		return ReplicatedRefusal, ReplicatedRefusalUnauthorized
+	case errors.Is(readErr, raftservice.ErrIngressFull), errors.Is(readErr, raftservice.ErrPendingReadsFull):
+		return ReplicatedRefusal, ReplicatedRefusalAdmissionBound
+	default:
+		return ReplicatedRefusal, ReplicatedRefusalUnavailable
+	}
+}
+
 // pointReadFailure classifies a failed point or batch read after refreshing
 // the leader routing hint from the owner lane.
 func (server *ReplicatedServer) pointReadFailure(
@@ -884,33 +867,12 @@ func (server *ReplicatedServer) pointReadFailure(
 	if refreshed, refreshErr := server.owner.Probe(ctx, request.Fence.Group); refreshErr == nil {
 		wireState = replicatedWireState(refreshed)
 	}
-	response := dst.ensure()
-	switch {
-	case errors.Is(readErr, raftmodel.ErrNotLeader),
-		errors.Is(readErr, raftmodel.ErrReadLeadershipLost):
-		*response = ReplicatedResponse{Kind: ReplicatedNotLeader, HasState: true, State: wireState}
-	case errors.Is(readErr, raftservice.ErrServingFence):
-		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalStaleFence,
-			HasState: true, State: wireState}
-	case errors.Is(readErr, raftservice.ErrServingAuthorization):
-		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
-			HasState: true, State: wireState}
-	case errors.Is(readErr, replicatedstate.ErrReadBehind):
-		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalReadBehind,
-			HasState: true, State: wireState}
-	case errors.Is(readErr, replicatedstate.ErrReadBufferBound):
-		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalReadBufferBound,
-			HasState: true, State: wireState}
-	case errors.Is(readErr, replicatedstate.ErrTransactionIntentActive):
-		return response.intentRefusal(readErr, wireState)
-	case errors.Is(readErr, raftservice.ErrIngressFull),
-		errors.Is(readErr, raftservice.ErrPendingReadsFull):
-		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalAdmissionBound,
-			HasState: true, State: wireState}
-	default:
-		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
-			HasState: true, State: wireState}
+	if errors.Is(readErr, replicatedstate.ErrTransactionIntentActive) {
+		return dst.ensure().intentRefusal(readErr, wireState)
 	}
+	kind, refusal := classifyReadError(readErr, false)
+	response := dst.ensure()
+	*response = ReplicatedResponse{Kind: kind, Refusal: refusal, HasState: true, State: wireState}
 	return response
 }
 
@@ -983,15 +945,31 @@ func recoveryReadRefusal(op ReplicatedOperation, err error) ReplicatedRefusalCod
 	}
 }
 
-// A valid reply transfers the lease to the sender. A rejected reply
-// must leave no borrowed bytes or released lease in caller storage.
-func (response *ReplicatedResponse) finishRecoveryRead(withinBounds bool) *ReplicatedResponse {
+// finishReplicatedReadInto validates a completed read response and transfers
+// readLease to the caller on success. On failure it releases readLease and
+// leaves no borrowed bytes in dst.
+func finishReplicatedReadInto(
+	dst *ReplicatedResponse,
+	kind ReplicatedResponseKind,
+	fence ReplicatedFence,
+	state raftservice.ServingState,
+	applied uint64,
+	value []byte,
+	readLease interface{ Release() },
+	withinBounds bool,
+) *ReplicatedResponse {
+	wireState := replicatedWireState(state).replicatedReadState(fence, applied)
+	response := dst.ensure()
+	*response = ReplicatedResponse{
+		Kind: kind, HasState: true, State: wireState,
+		ReadApplied: applied, Value: value, readLease: readLease,
+	}
 	if withinBounds && response.valid() {
 		return response
 	}
-	if response.readLease != nil {
-		response.readLease.Release()
+	if readLease != nil {
+		readLease.Release()
 	}
-	*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: response.State}
+	*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
 	return response
 }

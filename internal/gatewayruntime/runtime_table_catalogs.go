@@ -1,14 +1,9 @@
 package gatewayruntime
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	vibejson "github.com/thesyncim/vibejson"
 )
 
 const (
@@ -17,32 +12,12 @@ const (
 )
 
 func loadGatewayTableCatalogPaths(path string) ([]string, error) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGatewayTableCatalogPathBytes {
-		return nil, errors.Join(ErrInvalidConfig, err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
+	paths, exists, err := readCanonicalVibeJSONFile[[]string](path, maxGatewayTableCatalogPathBytes, true, false, false, ErrInvalidConfig)
+	if err != nil || !exists || paths == nil || len(paths) > maxGatewayTableCatalogPaths {
+		if err == nil {
+			err = fmt.Errorf("%w: table catalog path list invalid or exceeds bounds", ErrInvalidConfig)
+		}
 		return nil, err
-	}
-	opened, statErr := file.Stat()
-	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, errors.Join(ErrInvalidConfig, statErr, file.Close())
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, maxGatewayTableCatalogPathBytes+1))
-	if err := errors.Join(readErr, file.Close()); err != nil {
-		return nil, err
-	}
-	if len(raw) == 0 || len(raw) > maxGatewayTableCatalogPathBytes {
-		return nil, fmt.Errorf("%w: table catalog path list exceeds bounds", ErrInvalidConfig)
-	}
-	var paths []string
-	if err := vibejson.Unmarshal(raw, &paths); err != nil || paths == nil || len(paths) > maxGatewayTableCatalogPaths {
-		return nil, errors.Join(ErrInvalidConfig, err)
-	}
-	canonical, err := vibejson.Marshal(&paths)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return nil, errors.Join(ErrInvalidConfig, err)
 	}
 	seen := bytemap.NewSet(len(paths))
 	for _, entry := range paths {

@@ -227,6 +227,32 @@ func gatewayBackupOperationDrifted(stored, record gateway.ReplicatedOperationRec
 		stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)
 }
 
+func checkExistingBackupAttempt(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+	state *gatewayBackupAttempt,
+	stored gateway.ReplicatedOperationRecord,
+	coordinator *gateway.BackupRepositoryCoordinator,
+	requireUnconsistent bool,
+	snapshotTimestamp hlc.Timestamp,
+) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, bool, error) {
+	if stored.Cursor[0] == state.record.Cursor[0] {
+		if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, requireUnconsistent, snapshotTimestamp); err != nil || found {
+			return next, published, true, err
+		}
+	}
+	if !stored.Equal(state.record) {
+		if gatewayBackupOperationDrifted(stored, state.record) && stored.Cursor[0] == state.record.Cursor[0] {
+			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, true,
+				fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
+					gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, state.record.CatalogGeneration)
+		}
+		return stored, clusterbackup.ConsistentCertificate{}, false, nil
+	}
+	state.record = stored
+	return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, false, nil
+}
+
 // runGatewayBackupAttempts collects one backup from a catalog inventory and
 // certifies it only if every exported cut still matches its catalog route and
 // the catalog generation and digest are unchanged after collection. The
@@ -245,22 +271,13 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 			return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 		}
 		if exists {
-			if stored.Cursor[0] == state.record.Cursor[0] {
-				if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, true, hlc.Timestamp{}); err != nil || found {
-					return next, published.Certificate, err
-				}
+			next, published, done, resumeErr := checkExistingBackupAttempt(ctx, operation, &state, stored, coordinator, true, hlc.Timestamp{})
+			if done {
+				return next, published.Certificate, resumeErr
 			}
-			if !stored.Equal(state.record) {
-				if gatewayBackupOperationDrifted(stored, state.record) && stored.Cursor[0] == state.record.Cursor[0] {
-					// A crashed run submitted this collection against an inventory
-					// the catalog has since replaced.
-					return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{},
-						fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
-							gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, state.record.CatalogGeneration)
-				}
-				return coordinator.ResumePartialExport(ctx, stored)
+			if next.Cursor[0] != 0 || next.CatalogGeneration != 0 {
+				return coordinator.ResumePartialExport(ctx, next)
 			}
-			state.record = stored
 		}
 		resolver, err := resolve(state.routes)
 		if err != nil {
@@ -318,20 +335,13 @@ func runGatewayConsistentBackupAttempts(
 			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 		}
 		if exists {
-			if stored.Cursor[0] == state.record.Cursor[0] {
-				if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, false, snapshotTimestamp); err != nil || found {
-					return next, published, err
-				}
+			next, published, done, resumeErr := checkExistingBackupAttempt(ctx, operation, &state, stored, coordinator, false, snapshotTimestamp)
+			if done {
+				return next, published, resumeErr
 			}
-			if !stored.Equal(state.record) {
-				if gatewayBackupOperationDrifted(stored, state.record) && stored.Cursor[0] == state.record.Cursor[0] {
-					return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
-						fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
-							gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, state.record.CatalogGeneration)
-				}
-				return resumeConsistentGatewayExport(ctx, coordinator, repository, stored, snapshotTimestamp, explicitTimestamp)
+			if next.Cursor[0] != 0 || next.CatalogGeneration != 0 {
+				return resumeConsistentGatewayExport(ctx, coordinator, repository, next, snapshotTimestamp, explicitTimestamp)
 			}
-			state.record = stored
 		}
 		resolver, err := resolve(state.routes)
 		if err != nil {

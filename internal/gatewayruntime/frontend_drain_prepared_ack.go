@@ -680,29 +680,16 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckPhysicalReceiver(
 	defer connection.Close()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
-	local := runtime.config.TLSProfile.LocalIdentity()
-	if connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		connection.PeerIdentity().TrustDomain != local.TrustDomain ||
-		connection.PeerIdentity().Node != receiver.node.NodeID ||
-		replication.Digest(connection.PeerKeyDigest()) != receiver.node.ServiceKeyDigest {
+	if !verifyControlPeer(connection, rafttransport.TrafficShardControl, runtime.config.TLSProfile.LocalIdentity().TrustDomain, receiver.node.NodeID, receiver.node.ServiceKeyDigest) {
 		return gateway.ErrScalingIdentity
 	}
 	encoded, err := request.Marshal()
 	if err != nil {
 		return errors.Join(gateway.ErrScalingState, err)
 	}
-	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlWriteDeadline, true); err != nil {
+	responseRaw, err := roundTripFixedControlFrame(ctx, connection, runtime.controlReadDeadline, runtime.controlWriteDeadline, encoded, frontenddrain.PreparedAckResponseBytes)
+	if err != nil {
 		return err
-	}
-	if err := writeFrontendParticipantFrame(connection, encoded); err != nil {
-		return frontendParticipantRemoteError(ctx, err)
-	}
-	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlReadDeadline, false); err != nil {
-		return err
-	}
-	responseRaw := make([]byte, frontenddrain.PreparedAckResponseBytes)
-	if _, err := io.ReadFull(connection, responseRaw); err != nil {
-		return frontendParticipantRemoteError(ctx, err)
 	}
 	response, err := frontenddrain.OpenPreparedAckResponse(responseRaw, request)
 	if err != nil {
@@ -715,13 +702,6 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckPhysicalReceiver(
 		return gateway.ErrScalingState
 	}
 	return nil
-}
-
-func (runtime *Runtime) acknowledgePreparedFrontendDrainRoster(ctx context.Context, node gateway.NodeRecord, record gateway.FrontendDrainRecord) error {
-	if record.Lifecycle != gateway.FrontendDrainPrepared {
-		return gateway.ErrScalingState
-	}
-	return runtime.acknowledgeFrontendDrainLifecycleRoster(ctx, node, record)
 }
 
 // acknowledgeFrontendDrainLifecycleRoster performs one exact-cut lifecycle
@@ -930,15 +910,11 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckGatewayReceiver(
 	if runtime.clusterControlOpener == nil {
 		return gateway.ErrScalingState
 	}
-	runtime.clusterControlOpener.mu.RLock()
-	address, found := runtime.clusterControlOpener.findMemberLocked(member)
-	runtime.clusterControlOpener.mu.RUnlock()
+	address, found := runtime.clusterControlAddressOf(member)
 	if !found || address != receiver.GatewayAddress {
 		if runtime.controlDirectory != nil {
 			_ = runtime.refreshLiveControlDirectory(ctx)
-			runtime.clusterControlOpener.mu.RLock()
-			address, found = runtime.clusterControlOpener.findMemberLocked(member)
-			runtime.clusterControlOpener.mu.RUnlock()
+			address, found = runtime.clusterControlAddressOf(member)
 		}
 		if !found || address != receiver.GatewayAddress {
 			if runtime.controlDirectory != nil {
@@ -954,23 +930,12 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckGatewayReceiver(
 	defer connection.Close()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
-	peer := connection.PeerIdentity()
-	if connection.TrafficClass() != rafttransport.TrafficGatewayControl || peer.TrustDomain != local.TrustDomain ||
-		peer.Node != member.Node || connection.PeerKeyDigest() != [32]byte(receiver.Gateway.ServiceKeyDigest) {
+	if !verifyControlPeer(connection, rafttransport.TrafficGatewayControl, local.TrustDomain, member.Node, receiver.Gateway.ServiceKeyDigest) {
 		return gateway.ErrScalingIdentity
 	}
-	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlWriteDeadline, true); err != nil {
+	raw, err := roundTripFixedControlFrame(ctx, connection, runtime.controlReadDeadline, runtime.controlWriteDeadline, request.marshal(), frontendDrainPreparedAckResponseWireSize)
+	if err != nil {
 		return err
-	}
-	if err := writeFrontendParticipantFrame(connection, request.marshal()); err != nil {
-		return frontendParticipantRemoteError(ctx, err)
-	}
-	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlReadDeadline, false); err != nil {
-		return err
-	}
-	raw := make([]byte, frontendDrainPreparedAckResponseWireSize)
-	if _, err := io.ReadFull(connection, raw); err != nil {
-		return frontendParticipantRemoteError(ctx, err)
 	}
 	response, err := openFrontendDrainPreparedAckResponse(raw, request)
 	if err != nil {

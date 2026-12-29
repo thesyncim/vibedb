@@ -441,90 +441,53 @@ func (response *ReplicatedResponse) valid() bool {
 			(response.HasState || response.Refusal == ReplicatedRefusalUnavailable ||
 				response.Refusal == ReplicatedRefusalUnauthorized) &&
 			response.Refusal <= ReplicatedRefusalReadIntentActive
-	case ReplicatedReadFound:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied
-	case ReplicatedReadMissing:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			len(response.Value) == 0
-	case ReplicatedReadBatchResult:
+	default:
 		if !response.HasState || response.Refusal != ReplicatedRefusalNone ||
 			response.RequestDigest != ([sha256.Size]byte{}) ||
 			response.Outcome != (raftserve.Outcome{}) || len(response.Completion) != 0 ||
-			response.ReadApplied == 0 || response.State.Applied < response.ReadApplied {
+			response.ReadApplied == 0 {
 			return false
 		}
-		_, err := replicatedstate.OpenPointReadBatchValue(response.Value)
-		return err == nil
-	case ReplicatedQueryResult:
-		if response.sqlResult != nil {
-			return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-				response.RequestDigest == ([sha256.Size]byte{}) &&
-				response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-				response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-				len(response.Value) == 0 && response.sqlResult.validSemanticSQLResult()
+		switch response.Kind {
+		case ReplicatedReadBarrierResult:
+			// The floor is bounded by the leader's commit, not its applied index.
+			return response.State.Commit >= response.ReadApplied &&
+				response.State.LeaderID == response.State.Fence.MemberID && len(response.Value) == 0
+		case ReplicatedRowLockResult:
+			return response.State.Commit >= response.ReadApplied &&
+				validReplicatedRowLockResultValue(response.Value)
 		}
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			len(response.Value) >= 5 && len(response.Value) <= MaxReplicatedSQLResultBytes
-	case ReplicatedTransactionReadResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			validReplicatedTransactionReadValue(response.Value)
-	case ReplicatedRequestLedgerReadResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			validReplicatedRequestLedgerReadValue(response.Value)
-	case ReplicatedExecutionPinReadResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			validReplicatedExecutionPinReadValue(response.Value)
-	case ReplicatedExecutionPinScanResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			validReplicatedExecutionPinScanValue(response.Value)
-	case ReplicatedOpenRequestScanResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			validReplicatedOpenRequestScanValue(response.Value)
-	case ReplicatedRouteGateReadResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-			validReplicatedRouteGateReadValue(response.Value)
-	case ReplicatedReadBarrierResult:
-		// The floor is bounded by the leader's commit, not its applied index.
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Commit >= response.ReadApplied &&
-			response.State.LeaderID == response.State.Fence.MemberID && len(response.Value) == 0
-	case ReplicatedRowLockResult:
-		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
-			response.RequestDigest == ([sha256.Size]byte{}) &&
-			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
-			response.ReadApplied != 0 && response.State.Commit >= response.ReadApplied &&
-			validReplicatedRowLockResultValue(response.Value)
-	default:
-		return false
+		if response.State.Applied < response.ReadApplied {
+			return false
+		}
+		switch response.Kind {
+		case ReplicatedReadFound:
+			return true
+		case ReplicatedReadMissing:
+			return len(response.Value) == 0
+		case ReplicatedReadBatchResult:
+			_, err := replicatedstate.OpenPointReadBatchValue(response.Value)
+			return err == nil
+		case ReplicatedQueryResult:
+			if response.sqlResult != nil {
+				return len(response.Value) == 0 && response.sqlResult.validSemanticSQLResult()
+			}
+			return len(response.Value) >= 5 && len(response.Value) <= MaxReplicatedSQLResultBytes
+		case ReplicatedTransactionReadResult:
+			return validReplicatedTransactionReadValue(response.Value)
+		case ReplicatedRequestLedgerReadResult:
+			return validReplicatedRequestLedgerReadValue(response.Value)
+		case ReplicatedExecutionPinReadResult:
+			return validReplicatedExecutionPinReadValue(response.Value)
+		case ReplicatedExecutionPinScanResult:
+			return validReplicatedExecutionPinScanValue(response.Value)
+		case ReplicatedOpenRequestScanResult:
+			return validReplicatedOpenRequestScanValue(response.Value)
+		case ReplicatedRouteGateReadResult:
+			return validReplicatedRouteGateReadValue(response.Value)
+		default:
+			return false
+		}
 	}
 }
 

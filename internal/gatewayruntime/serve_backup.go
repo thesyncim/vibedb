@@ -336,65 +336,48 @@ func backupServeResponse(operation [sha256.Size]byte, record gateway.ReplicatedO
 
 func writeGatewayBackupResponseFields(w *vibejson.Writer, resp *serveResponse) error {
 	if resp.BackupID != ([32]byte{}) {
-		if err := w.Key("backup_id"); err != nil {
-			return err
-		}
-		if err := writeNativeHex(w, resp.BackupID[:]); err != nil {
+		if err := writeJSONHex(w, "backup_id", resp.BackupID[:]); err != nil {
 			return err
 		}
 	}
 	if resp.BackupStage != 0 {
-		if err := w.Key("backup_stage"); err != nil {
-			return err
-		}
-		if err := w.Uint(resp.BackupStage); err != nil {
+		if err := writeJSONUint(w, "backup_stage", resp.BackupStage); err != nil {
 			return err
 		}
 	}
 	if resp.BackupProof != ([32]byte{}) {
-		if err := w.Key("backup_proof"); err != nil {
-			return err
-		}
-		if err := writeNativeHex(w, resp.BackupProof[:]); err != nil {
+		if err := writeJSONHex(w, "backup_proof", resp.BackupProof[:]); err != nil {
 			return err
 		}
 	}
 	if resp.BackupConsistent {
-		if err := w.Key("consistent"); err != nil {
+		if err := writeJSONBool(w, "consistent", true); err != nil {
 			return err
 		}
-		if err := w.Bool(true); err != nil {
+		if err := writeSnapshotTimestamp(w, resp.BackupSnapshotTimestamp); err != nil {
 			return err
-		}
-		if !resp.BackupSnapshotTimestamp.IsEmpty() {
-			if err := w.Key("snapshot_timestamp"); err != nil {
-				return err
-			}
-			if err := w.Uint(uint64(resp.BackupSnapshotTimestamp.WallTime)); err != nil {
-				return err
-			}
-			if resp.BackupSnapshotTimestamp.Logical != 0 {
-				if err := w.Key("snapshot_logical"); err != nil {
-					return err
-				}
-				if err := w.Uint(uint64(resp.BackupSnapshotTimestamp.Logical)); err != nil {
-					return err
-				}
-			}
 		}
 	}
 	if resp.BackupReleased {
-		if err := w.Key("backup_released"); err != nil {
-			return err
-		}
-		if err := w.Bool(true); err != nil {
+		if err := writeJSONBool(w, "backup_released", true); err != nil {
 			return err
 		}
 	}
 	if resp.BackupListed {
-		if err := writeGatewayBackupList(w, resp.BackupList); err != nil {
-			return err
-		}
+		return writeGatewayBackupList(w, resp.BackupList)
+	}
+	return nil
+}
+
+func writeSnapshotTimestamp(w *vibejson.Writer, ts hlc.Timestamp) error {
+	if ts.IsEmpty() {
+		return nil
+	}
+	if err := writeJSONUint(w, "snapshot_timestamp", uint64(ts.WallTime)); err != nil {
+		return err
+	}
+	if ts.Logical != 0 {
+		return writeJSONUint(w, "snapshot_logical", uint64(ts.Logical))
 	}
 	return nil
 }
@@ -411,56 +394,27 @@ func writeGatewayBackupList(w *vibejson.Writer, backups []clusterbackup.BackupSu
 		if err := w.BeginObject(); err != nil {
 			return err
 		}
-		if err := w.Key("backup_id"); err != nil {
+		if err := writeJSONHex(w, "backup_id", backup.Operation[:]); err != nil {
 			return err
 		}
-		if err := writeNativeHex(w, backup.Operation[:]); err != nil {
+		if err := writeJSONHex(w, "backup_proof", backup.Certificate[:]); err != nil {
 			return err
 		}
-		if err := w.Key("backup_proof"); err != nil {
+		if err := writeJSONUint(w, "catalog_generation", backup.CatalogGeneration); err != nil {
 			return err
 		}
-		if err := writeNativeHex(w, backup.Certificate[:]); err != nil {
+		if err := writeJSONUint(w, "groups", uint64(backup.Groups)); err != nil {
 			return err
 		}
-		if err := w.Key("catalog_generation"); err != nil {
+		if err := writeJSONUint(w, "bytes", backup.Bytes); err != nil {
 			return err
 		}
-		if err := w.Uint(backup.CatalogGeneration); err != nil {
+		if err := writeJSONBool(w, "consistent", backup.Consistent); err != nil {
 			return err
 		}
-		if err := w.Key("groups"); err != nil {
-			return err
-		}
-		if err := w.Uint(uint64(backup.Groups)); err != nil {
-			return err
-		}
-		if err := w.Key("bytes"); err != nil {
-			return err
-		}
-		if err := w.Uint(backup.Bytes); err != nil {
-			return err
-		}
-		if err := w.Key("consistent"); err != nil {
-			return err
-		}
-		if err := w.Bool(backup.Consistent); err != nil {
-			return err
-		}
-		if backup.Consistent && !backup.SnapshotTimestamp.IsEmpty() {
-			if err := w.Key("snapshot_timestamp"); err != nil {
+		if backup.Consistent {
+			if err := writeSnapshotTimestamp(w, backup.SnapshotTimestamp); err != nil {
 				return err
-			}
-			if err := w.Uint(uint64(backup.SnapshotTimestamp.WallTime)); err != nil {
-				return err
-			}
-			if backup.SnapshotTimestamp.Logical != 0 {
-				if err := w.Key("snapshot_logical"); err != nil {
-					return err
-				}
-				if err := w.Uint(uint64(backup.SnapshotTimestamp.Logical)); err != nil {
-					return err
-				}
 			}
 		}
 		if err := w.EndObject(); err != nil {

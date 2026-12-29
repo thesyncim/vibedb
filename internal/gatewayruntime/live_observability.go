@@ -491,30 +491,14 @@ func WriteDiskSpaceGuardPrometheusMetrics(buf *bytes.Buffer, dg *resourceguard.D
 		usedRatio = 1
 	}
 
-	buf.WriteString("# HELP vibedb_disk_guard_tier Current tiered ENOSPC disk headroom guard tier (0=normal, 1=soft_pressure, 2=hard_reserve).\n")
-	buf.WriteString("# TYPE vibedb_disk_guard_tier gauge\n")
-	fmt.Fprintf(buf, "vibedb_disk_guard_tier %d\n", snap.Tier)
-
-	buf.WriteString("# HELP vibedb_disk_guard_free_bytes Minimum available filesystem bytes across monitored data and WAL directories.\n")
-	buf.WriteString("# TYPE vibedb_disk_guard_free_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_disk_guard_free_bytes %d\n", snap.MinAvailableBytes)
-
-	buf.WriteString("# HELP vibedb_disk_guard_used_ratio Highest filesystem used-space ratio (0..1) across monitored data and WAL directories.\n")
-	buf.WriteString("# TYPE vibedb_disk_guard_used_ratio gauge\n")
-	fmt.Fprintf(buf, "vibedb_disk_guard_used_ratio %s\n", strconv.FormatFloat(usedRatio, 'f', 6, 64))
-
-	buf.WriteString("# HELP vibedb_disk_guard_rejections_total Cumulative writes rejected by DiskSpaceGuard by write class.\n")
-	buf.WriteString("# TYPE vibedb_disk_guard_rejections_total counter\n")
-	fmt.Fprintf(buf, "vibedb_disk_guard_rejections_total{class=\"user\"} %d\n", snap.UserRejections)
-	fmt.Fprintf(buf, "vibedb_disk_guard_rejections_total{class=\"bulk\"} %d\n", snap.BulkRejections)
-
-	buf.WriteString("# HELP vibedb_disk_guard_reclaim_triggers_total Cumulative compaction/reclaim hooks triggered by DiskSpaceGuard under pressure.\n")
-	buf.WriteString("# TYPE vibedb_disk_guard_reclaim_triggers_total counter\n")
-	fmt.Fprintf(buf, "vibedb_disk_guard_reclaim_triggers_total %d\n", snap.ReclaimTriggers)
-
-	buf.WriteString("# HELP vibedb_disk_guard_probe_errors_total Cumulative filesystem Statfs probe errors observed by DiskSpaceGuard.\n")
-	buf.WriteString("# TYPE vibedb_disk_guard_probe_errors_total counter\n")
-	fmt.Fprintf(buf, "vibedb_disk_guard_probe_errors_total %d\n", snap.ProbeErrors)
+	promUint(buf, "vibedb_disk_guard_tier", "gauge", "Current tiered ENOSPC disk headroom guard tier (0=normal, 1=soft_pressure, 2=hard_reserve).", uint64(snap.Tier))
+	promUint(buf, "vibedb_disk_guard_free_bytes", "gauge", "Minimum available filesystem bytes across monitored data and WAL directories.", snap.MinAvailableBytes)
+	promFloat(buf, "vibedb_disk_guard_used_ratio", "gauge", "Highest filesystem used-space ratio (0..1) across monitored data and WAL directories.", usedRatio, 6)
+	promHeader(buf, "vibedb_disk_guard_rejections_total", "counter", "Cumulative writes rejected by DiskSpaceGuard by write class.")
+	promUintLine(buf, "vibedb_disk_guard_rejections_total", "class", "user", snap.UserRejections)
+	promUintLine(buf, "vibedb_disk_guard_rejections_total", "class", "bulk", snap.BulkRejections)
+	promUint(buf, "vibedb_disk_guard_reclaim_triggers_total", "counter", "Cumulative compaction/reclaim hooks triggered by DiskSpaceGuard under pressure.", snap.ReclaimTriggers)
+	promUint(buf, "vibedb_disk_guard_probe_errors_total", "counter", "Cumulative filesystem Statfs probe errors observed by DiskSpaceGuard.", snap.ProbeErrors)
 }
 
 // ParseOTELSampleRatioEnv parses OTEL_TRACES_SAMPLER_ARG when set to a valid

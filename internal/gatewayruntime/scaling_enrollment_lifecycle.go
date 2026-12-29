@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rebalance"
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -21,50 +22,75 @@ import (
 // intent ID; no process-local queue is consulted.  The exact row is reread
 // immediately before every side effect so a CAS conflict cannot authorize a
 // stale Prepare or Adopt call.
+func visitPendingEnrollments(
+	ctx context.Context,
+	directory interface {
+		ListEnrollmentIntents(context.Context, raftmember.GroupKey) ([]gateway.GroupEnrollmentIntent, error)
+	},
+	snapshot *gateway.Snapshot,
+	parentID [32]byte,
+	errChanged string,
+	visit func(gateway.GroupEnrollmentIntent) error,
+) error {
+	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+	seen := makeScalingGroupSet(snapshot.ReplicatedRouteCount())
+	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
+		route, ok := snapshot.ReplicatedRouteAt(index, replicas[:0])
+		if !ok {
+			return errors.New(errChanged)
+		}
+		if !seen.add(route.Group) {
+			continue
+		}
+		rows, err := directory.ListEnrollmentIntents(ctx, route.Group)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.State < gateway.EnrollmentReserved || row.State >= gateway.EnrollmentComplete ||
+				scalingEnrollmentID(parentID, row) != row.IntentID {
+				continue
+			}
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (controller *ScalingController) resumeEnrollments(ctx context.Context, parent gateway.ScalingIntent) (bool, error) {
 	snapshot, err := controller.catalog.Read(ctx)
 	if err != nil || snapshot == nil {
 		return false, errors.Join(err, errors.New("catalog snapshot unavailable while resuming enrollment"))
 	}
-	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-	seen := makeScalingGroupSet(snapshot.ReplicatedRouteCount())
 	progressed := false
 	var waiting error
-	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
-		route, ok := snapshot.ReplicatedRouteAt(index, replicas[:0])
-		if !ok {
-			return progressed, errors.New("catalog route inventory changed while resuming enrollment")
-		}
-		if !seen.add(route.Group) {
-			continue
-		}
-		rows, listErr := controller.directory.ListEnrollmentIntents(ctx, route.Group)
-		if listErr != nil {
-			return progressed, listErr
-		}
-		for _, row := range rows {
-			if row.State >= gateway.EnrollmentComplete || scalingEnrollmentID(parent.ID, row) != row.IntentID {
-				continue
-			}
+	err = visitPendingEnrollments(ctx, controller.directory, snapshot, parent.ID,
+		"catalog route inventory changed while resuming enrollment",
+		func(row gateway.GroupEnrollmentIntent) error {
 			current, readErr := controller.directory.ReadEnrollmentIntent(ctx, row.IntentID)
 			if readErr != nil {
-				return progressed, readErr
+				return readErr
 			}
 			if current.Digest() != row.Digest() || current.State >= gateway.EnrollmentComplete {
-				continue
+				return nil
 			}
 			switched, stepErr := controller.resumeEnrollment(ctx, current)
 			var stale *staleReplicaError
 			if errors.As(stepErr, &stale) {
 				// This group waits for a replica to catch up; the others do not.
 				waiting = errors.Join(waiting, stepErr)
-				continue
+				return nil
 			}
 			if stepErr != nil {
-				return progressed, stepErr
+				return stepErr
 			}
 			progressed = progressed || switched
-		}
+			return nil
+		})
+	if err != nil {
+		return progressed, err
 	}
 	return progressed, waiting
 }
@@ -86,38 +112,24 @@ func (controller *ScalingController) reconcileIntentProgress(ctx context.Context
 	if err != nil || snapshot == nil {
 		return nil, errors.Join(err, errors.New("catalog snapshot unavailable while reconciling scaling progress"))
 	}
-	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-	seen := makeScalingGroupSet(snapshot.ReplicatedRouteCount())
 	// Completion is counted atomically with the terminal child write. Terminal
 	// enrollment rows leave the active directory and may later be collected;
 	// never reconstruct this durable counter from a bounded history listing.
 	planned := parent.CompletedReplicas
 	var outstanding [][32]byte
-	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
-		route, ok := snapshot.ReplicatedRouteAt(index, replicas[:0])
-		if !ok {
-			return nil, errors.New("catalog route inventory changed while reconciling scaling progress")
-		}
-		if !seen.add(route.Group) {
-			continue
-		}
-		rows, listErr := controller.directory.ListEnrollmentIntents(ctx, route.Group)
-		if listErr != nil {
-			return nil, listErr
-		}
-		for _, row := range rows {
-			if row.State < gateway.EnrollmentReserved || row.State >= gateway.EnrollmentComplete ||
-				scalingEnrollmentID(parent.ID, row) != row.IntentID {
-				continue
-			}
+	if err := visitPendingEnrollments(ctx, controller.directory, snapshot, parent.ID,
+		"catalog route inventory changed while reconciling scaling progress",
+		func(row gateway.GroupEnrollmentIntent) error {
 			if planned >= gateway.MaxScalingMovesPerIntent {
-				return nil, errors.New("scaling enrollment inventory exceeds the parent move bound")
+				return errors.New("scaling enrollment inventory exceeds the parent move bound")
 			}
 			planned++
 			if row.MoveOperationID != ([32]byte{}) {
 				outstanding = append(outstanding, row.MoveOperationID)
 			}
-		}
+			return nil
+		}); err != nil {
+		return nil, err
 	}
 	slices.SortFunc(outstanding, func(a, b [32]byte) int {
 		return bytes.Compare(a[:], b[:])
@@ -410,69 +422,37 @@ func (controller *ScalingController) admitMoves(ctx context.Context, intent gate
 		if readErr != nil || current.Digest() != enrollment.Digest() || current.State != gateway.EnrollmentReserved {
 			return errors.Join(readErr, gateway.ErrScalingRevision)
 		}
-		enrollment = current
-		if enrollment.PreparationClaim == ([32]byte{}) {
-			enrollment, err = controller.claimPreparation(ctx, enrollment.IntentID, enrollment.Revision)
-			if err != nil {
-				return err
+		// Advance Reserved -> Prepared -> Enrolled -> Moving via resumeEnrollment,
+		// re-reading before every step so a concurrent conflict never replays a
+		// side effect on stale state.
+		for current.State < gateway.EnrollmentMoving {
+			switch current.State {
+			case gateway.EnrollmentPrepared:
+				if _, ok := controller.writer.(gateway.EnrollmentReceiptPublisher); !ok {
+					return controller.recordBlocker(ctx, intent, gateway.ScalingBlocker{Code: "enrollment_receipt_unavailable", Detail: "catalog enrollment receipt publisher is not configured"})
+				}
+			case gateway.EnrollmentEnrolled:
+				if controller.moves == nil || controller.observation == nil {
+					return controller.recordBlocker(ctx, intent, gateway.ScalingBlocker{Code: "move_controller_unavailable", Detail: "authenticated replica move saga is not configured"})
+				}
 			}
-		}
-		if enrollment.PreparationClaim != gateway.EnrollmentPreparationClaim(enrollment) {
-			return gateway.ErrScalingRevision
-		}
-		proof, prepareErr := controller.provision.PrepareReplica(ctx, enrollment)
-		if prepareErr != nil {
-			return prepareErr
-		}
-		current, readErr = controller.directory.ReadEnrollmentIntent(ctx, enrollment.IntentID)
-		if readErr != nil || current.Digest() != enrollment.Digest() || current.State != gateway.EnrollmentReserved ||
-			current.PreparationClaim != enrollment.PreparationClaim {
-			return errors.Join(readErr, gateway.ErrScalingRevision)
-		}
-		prepared := enrollment
-		prepared.State = gateway.EnrollmentPrepared
-		prepared.Proof = &proof
-		prepared.PreparationClaim = [32]byte{}
-		prepared.Revision = current.Revision + 1
-		if err = controller.writer.PutEnrollmentIntent(ctx, prepared, current.Revision); err != nil {
-			return err
-		}
-		current, readErr = controller.directory.ReadEnrollmentIntent(ctx, prepared.IntentID)
-		if readErr != nil || current.Digest() != prepared.Digest() || current.State != gateway.EnrollmentPrepared || current.Proof == nil {
-			return errors.Join(readErr, gateway.ErrScalingRevision)
-		}
-		prepared = current
-		// Receipt publication is a catalog-generation transition owned by the
-		// authority.  It is intentionally left to an optional concrete adapter;
-		// without it the durable row remains Prepared and the next pass retries
-		// this exact proof rather than activating a learner early.
-		receipter, ok := controller.writer.(gateway.EnrollmentReceiptPublisher)
-		if !ok {
-			return controller.recordBlocker(ctx, intent, gateway.ScalingBlocker{Code: "enrollment_receipt_unavailable", Detail: "catalog enrollment receipt publisher is not configured"})
-		}
-		enrolled, receiptErr := receipter.PublishEnrollmentReceipt(ctx, prepared)
-		if receiptErr != nil {
-			return receiptErr
-		}
-		if !enrolled.Valid() || enrolled.State != gateway.EnrollmentEnrolled || enrolled.Receipt == nil {
-			return errors.New("catalog enrollment receipt publisher returned invalid enrolled intent")
-		}
-		current, readErr = controller.directory.ReadEnrollmentIntent(ctx, enrolled.IntentID)
-		if readErr != nil || current.Digest() != enrolled.Digest() || current.State != gateway.EnrollmentEnrolled || current.Proof == nil || current.Receipt == nil {
-			return errors.Join(readErr, gateway.ErrScalingRevision)
-		}
-		enrolled = current
-		if err = controller.provision.EnrollReplica(ctx, enrolled, *enrolled.Proof); err != nil {
-			return err
-		}
-		// Submit through the existing rebalanceexec saga. The operation ID is
-		// derived from the exact observed publication and is persisted in the
-		// enrollment row only after the journal admits the immutable move.
-		if controller.moves == nil || controller.observation == nil {
-			return controller.recordBlocker(ctx, intent, gateway.ScalingBlocker{Code: "move_controller_unavailable", Detail: "authenticated replica move saga is not configured"})
-		}
-		if _, submitErr := controller.submitEnrollmentMove(ctx, enrolled); submitErr != nil {
-			return submitErr
+			switched, stepErr := controller.resumeEnrollment(ctx, current)
+			if stepErr != nil {
+				return stepErr
+			}
+			if !switched {
+				return nil
+			}
+			if current.State == gateway.EnrollmentEnrolled {
+				break
+			}
+			current, readErr = controller.directory.ReadEnrollmentIntent(ctx, enrollment.IntentID)
+			if readErr != nil {
+				return readErr
+			}
+			if current.Digest() != enrollment.Digest() {
+				return gateway.ErrScalingRevision
+			}
 		}
 	}
 	return nil

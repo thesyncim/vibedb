@@ -449,25 +449,13 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(
 				NewErrorResponse(ErrorReadHistoryUnavailable, err.Error()), dst)
 		case errors.As(err, &asOfBound):
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-		case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState,
-				ReplicatedNotLeader, ReplicatedRefusalNone, dst), false
-		case errors.Is(err, raftservice.ErrServingFence):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
-		case errors.Is(err, raftservice.ErrServingAuthorization):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
-		case errors.Is(err, replicatedstate.ErrReadBehind):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBehind, dst), false
-		case errors.Is(err, replicatedstate.ErrReadBufferBound):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst).withIntentOwner(err), false
-		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
 		case replicatedReadSourceGone(ctx, err):
 			return dst.readSourceGone(), false
 		default:
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
+			kind, code := classifyReadError(err, false)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, kind, code, dst), false
 		}
 	}
 	var (

@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -132,17 +133,6 @@ func runInspect(args []string) int {
 		}
 	}
 	sort.Strings(ids)
-	fmt.Fprintf(os.Stdout, "%d endpoints referenced\n", len(dedup(ids)))
+	fmt.Fprintf(os.Stdout, "%d endpoints referenced\n", len(slices.Compact(ids)))
 	return 0
-}
-
-// dedup returns the sorted input with adjacent duplicates removed.
-func dedup(sorted []string) []string {
-	out := sorted[:0:0]
-	for i, s := range sorted {
-		if i == 0 || s != sorted[i-1] {
-			out = append(out, s)
-		}
-	}
-	return out
 }

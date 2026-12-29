@@ -347,6 +347,13 @@ func controlRoundRetryable(err error) bool {
 		!errors.Is(err, gateway.ErrScalingIdentity)
 }
 
+func (runtime *Runtime) clusterControlAddressOf(member gateway.ClusterCatalogDrainMember) (string, bool) {
+	runtime.clusterControlOpener.mu.RLock()
+	address, found := runtime.clusterControlOpener.findMemberLocked(member)
+	runtime.clusterControlOpener.mu.RUnlock()
+	return address, found
+}
+
 func (runtime *Runtime) scanRemoteGatewayParticipant(
 	ctx context.Context, record gateway.NodeRecord,
 ) (gateway.GatewayParticipantEvidence, error) {
@@ -356,14 +363,8 @@ func (runtime *Runtime) scanRemoteGatewayParticipant(
 			"%w: remote gateway participant control is unavailable", gateway.ErrScalingRevision,
 		)
 	}
-	addressOf := func(member gateway.ClusterCatalogDrainMember) (string, bool) {
-		runtime.clusterControlOpener.mu.RLock()
-		address, found := runtime.clusterControlOpener.findMemberLocked(member)
-		runtime.clusterControlOpener.mu.RUnlock()
-		return address, found
-	}
-	return scanRemoteGatewayParticipantOverControl(ctx, record, profile, runtime.clusterControlOpener, addressOf,
-		runtime.controlReadDeadline, runtime.controlWriteDeadline)
+	return scanRemoteGatewayParticipantOverControl(ctx, record, profile, runtime.clusterControlOpener,
+		runtime.clusterControlAddressOf, runtime.controlReadDeadline, runtime.controlWriteDeadline)
 }
 
 // prepareRemoteFrontendDrain asks the gateway that owns record.Gateway to
@@ -377,18 +378,12 @@ func (runtime *Runtime) prepareRemoteFrontendDrain(
 	if profile == nil || runtime.clusterControlOpener == nil {
 		return fmt.Errorf("%w: remote gateway frontend drain control is unavailable", ErrScalingControllerBlocked)
 	}
-	addressOf := func(member gateway.ClusterCatalogDrainMember) (string, bool) {
-		runtime.clusterControlOpener.mu.RLock()
-		address, found := runtime.clusterControlOpener.findMemberLocked(member)
-		runtime.clusterControlOpener.mu.RUnlock()
-		return address, found
-	}
 	request, err := newFrontendDrainPrepareRequest(record, intentID)
 	if err != nil {
 		return err
 	}
 	response, err := roundTripRemoteFrontendParticipant(
-		ctx, record, profile, runtime.clusterControlOpener, addressOf,
+		ctx, record, profile, runtime.clusterControlOpener, runtime.clusterControlAddressOf,
 		request.marshal(), frontendDrainPrepareDiscriminator,
 		runtime.controlReadDeadline, runtime.controlWriteDeadline,
 	)
@@ -401,26 +396,55 @@ func (runtime *Runtime) prepareRemoteFrontendDrain(
 	return nil
 }
 
+func roundTripFixedControlFrame(
+	ctx context.Context, connection rafttransport.PeerConnection,
+	readDeadline, writeDeadline rafttransport.DeadlineFunc,
+	request []byte, responseSize int,
+) ([]byte, error) {
+	if err := setFrontendParticipantDeadline(ctx, connection, writeDeadline, true); err != nil {
+		return nil, frontendParticipantRemoteError(ctx, err)
+	}
+	if err := writeFrontendParticipantFrame(connection, request); err != nil {
+		return nil, frontendParticipantRemoteError(ctx, err)
+	}
+	if err := setFrontendParticipantDeadline(ctx, connection, readDeadline, false); err != nil {
+		return nil, frontendParticipantRemoteError(ctx, err)
+	}
+	encoded := make([]byte, responseSize)
+	if _, err := io.ReadFull(connection, encoded); err != nil {
+		return nil, frontendParticipantRemoteError(ctx, err)
+	}
+	return encoded, nil
+}
+
+func verifyControlPeer(
+	connection rafttransport.PeerConnection,
+	traffic rafttransport.TrafficClass,
+	trust rafttransport.TrustDomain,
+	node rafttransport.NodeID,
+	keyDigest replication.Digest,
+) bool {
+	peer := connection.PeerIdentity()
+	return connection.TrafficClass() == traffic &&
+		peer.TrustDomain == trust && peer.Node == node &&
+		replication.Digest(connection.PeerKeyDigest()) == keyDigest
+}
+
 // roundTripRemoteFrontendParticipant performs the common authenticated
 // endpoint, peer-identity, and bounded-frame checks for participant RPCs.
-// The caller supplies the operation-specific request and discriminator; a
-// response is always parsed as the fixed-size signed participant evidence
-// envelope.
 func roundTripRemoteFrontendParticipant(
 	ctx context.Context, record gateway.NodeRecord, profile *rafttransport.PeerTLS,
 	opener frontendParticipantMemberOpener, addressOf frontendParticipantMemberAddress,
 	request []byte, responseDiscriminator [8]byte,
 	readDeadline, writeDeadline rafttransport.DeadlineFunc,
 ) (frontendParticipantScanResponse, error) {
-	if ctx == nil || !record.Valid() || profile == nil || opener == nil || addressOf == nil ||
-		len(request) == 0 {
+	if ctx == nil || !record.Valid() || profile == nil || opener == nil || addressOf == nil || len(request) == 0 {
 		return frontendParticipantScanResponse{}, fmt.Errorf(
 			"%w: remote gateway participant control is unavailable", gateway.ErrScalingRevision,
 		)
 	}
 	member := gateway.ClusterCatalogDrainMember{Node: record.Gateway.NodeID, Incarnation: record.Gateway.Incarnation}
-	address, found := addressOf(member)
-	if !found || address != record.GatewayAddress {
+	if address, found := addressOf(member); !found || address != record.GatewayAddress {
 		return frontendParticipantScanResponse{}, fmt.Errorf(
 			"%w: gateway participant endpoint is not the authenticated directory endpoint", gateway.ErrScalingRevision,
 		)
@@ -435,36 +459,12 @@ func roundTripRemoteFrontendParticipant(
 	defer connection.Close()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
-	peer := connection.PeerIdentity()
-	if connection.TrafficClass() != rafttransport.TrafficGatewayControl ||
-		peer.TrustDomain != profile.LocalIdentity().TrustDomain || peer.Node != member.Node ||
-		replication.Digest(connection.PeerKeyDigest()) != record.Gateway.ServiceKeyDigest {
+	if !verifyControlPeer(connection, rafttransport.TrafficGatewayControl, profile.LocalIdentity().TrustDomain, member.Node, record.Gateway.ServiceKeyDigest) {
 		return frontendParticipantScanResponse{}, fmt.Errorf("%w: gateway participant peer binding differs from the directory", gateway.ErrScalingIdentity)
 	}
-	var configuredWriteDeadline time.Time
-	if writeDeadline != nil {
-		configuredWriteDeadline = writeDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return frontendParticipantScanResponse{}, errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
+	encoded, err := roundTripFixedControlFrame(ctx, connection, readDeadline, writeDeadline, request, frontendParticipantResponseWireSize)
+	if err != nil {
 		return frontendParticipantScanResponse{}, err
-	}
-	if err := writeFrontendParticipantFrame(connection, request); err != nil {
-		return frontendParticipantScanResponse{}, frontendParticipantRemoteError(ctx, err)
-	}
-	var configuredReadDeadline time.Time
-	if readDeadline != nil {
-		configuredReadDeadline = readDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return frontendParticipantScanResponse{}, errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		return frontendParticipantScanResponse{}, err
-	}
-	encoded := make([]byte, frontendParticipantResponseWireSize)
-	if _, err := io.ReadFull(connection, encoded); err != nil {
-		return frontendParticipantScanResponse{}, frontendParticipantRemoteError(ctx, err)
 	}
 	response, err := unmarshalFrontendParticipantScanResponseWithDiscriminator(encoded, responseDiscriminator)
 	if err != nil {
@@ -478,65 +478,19 @@ func scanRemoteGatewayParticipantOverControl(
 	opener frontendParticipantMemberOpener, addressOf frontendParticipantMemberAddress,
 	readDeadline, writeDeadline rafttransport.DeadlineFunc,
 ) (gateway.GatewayParticipantEvidence, error) {
-	if ctx == nil || !record.Valid() || profile == nil || opener == nil || addressOf == nil {
-		return gateway.GatewayParticipantEvidence{}, fmt.Errorf(
-			"%w: remote gateway participant control is unavailable", gateway.ErrScalingRevision,
-		)
-	}
-	member := gateway.ClusterCatalogDrainMember{Node: record.Gateway.NodeID, Incarnation: record.Gateway.Incarnation}
-	address, found := addressOf(member)
-	if !found || address != record.GatewayAddress {
-		return gateway.GatewayParticipantEvidence{}, fmt.Errorf(
-			"%w: gateway participant endpoint is not the authenticated directory endpoint", gateway.ErrScalingRevision,
-		)
-	}
 	request, err := newFrontendParticipantScanRequest(record)
 	if err != nil {
 		return gateway.GatewayParticipantEvidence{}, err
 	}
-	connection, err := opener.OpenGatewayControlMember(ctx, member)
+	response, err := roundTripRemoteFrontendParticipant(
+		ctx, record, profile, opener, addressOf,
+		request.marshal(), frontendParticipantDiscriminator,
+		readDeadline, writeDeadline,
+	)
 	if err != nil {
-		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
+		return gateway.GatewayParticipantEvidence{}, err
 	}
-	if connection == nil {
-		return gateway.GatewayParticipantEvidence{}, fmt.Errorf("%w: nil gateway participant connection", gateway.ErrScalingRevision)
-	}
-	defer connection.Close()
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	peer := connection.PeerIdentity()
-	if connection.TrafficClass() != rafttransport.TrafficGatewayControl ||
-		peer.TrustDomain != profile.LocalIdentity().TrustDomain || peer.Node != member.Node ||
-		replication.Digest(connection.PeerKeyDigest()) != record.Gateway.ServiceKeyDigest {
-		return gateway.GatewayParticipantEvidence{}, fmt.Errorf("%w: gateway participant peer binding differs from the directory", gateway.ErrScalingIdentity)
-	}
-	var configuredWriteDeadline time.Time
-	if writeDeadline != nil {
-		configuredWriteDeadline = writeDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return gateway.GatewayParticipantEvidence{}, errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
-		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
-	}
-	if err := writeFrontendParticipantFrame(connection, request.marshal()); err != nil {
-		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
-	}
-	var configuredReadDeadline time.Time
-	if readDeadline != nil {
-		configuredReadDeadline = readDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return gateway.GatewayParticipantEvidence{}, errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
-	}
-	encoded := make([]byte, frontendParticipantResponseWireSize)
-	if _, err := io.ReadFull(connection, encoded); err != nil {
-		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
-	}
-	response, err := unmarshalFrontendParticipantScanResponse(encoded)
-	if err != nil || response.Nonce != request.Nonce || !response.Evidence.ValidFor(record) {
+	if response.Nonce != request.Nonce || !response.Evidence.ValidFor(record) {
 		return gateway.GatewayParticipantEvidence{}, errors.Join(gateway.ErrScalingRevision, errFrontendParticipantWire)
 	}
 	return response.Evidence, nil
@@ -600,6 +554,38 @@ func (runtime *Runtime) authorizeFrontendDrainPreparePeer(
 	) == serviceauthz.DecisionAllow
 }
 
+func serveFrontendParticipantRPC(
+	ctx context.Context, connection rafttransport.PeerConnection,
+	authorize func(rafttransport.PeerConnection) bool,
+	readDeadline, writeDeadline rafttransport.DeadlineFunc,
+	requestSize int,
+	handle func(context.Context, []byte) ([]byte, error),
+) error {
+	if ctx == nil || connection == nil || authorize == nil {
+		return errFrontendParticipantAuth
+	}
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+	if !authorize(connection) {
+		return errFrontendParticipantAuth
+	}
+	if err := setFrontendParticipantDeadline(ctx, connection, readDeadline, false); err != nil {
+		return err
+	}
+	requestBytes := make([]byte, requestSize)
+	if _, err := io.ReadFull(connection, requestBytes); err != nil {
+		return err
+	}
+	reply, err := handle(ctx, requestBytes)
+	if err != nil {
+		return err
+	}
+	if err := setFrontendParticipantDeadline(ctx, connection, writeDeadline, true); err != nil {
+		return err
+	}
+	return writeFrontendParticipantFrame(connection, reply)
+}
+
 func serveFrontendDrainPrepareConnectionWith(
 	ctx context.Context, connection rafttransport.PeerConnection,
 	authorize func(rafttransport.PeerConnection) bool,
@@ -608,60 +594,35 @@ func serveFrontendDrainPrepareConnectionWith(
 	scanLocal func(context.Context, gateway.NodeRecord) (gateway.GatewayParticipantEvidence, error),
 	readDeadline, writeDeadline rafttransport.DeadlineFunc,
 ) error {
-	if ctx == nil || connection == nil || authorize == nil || readRecord == nil ||
-		prepare == nil || scanLocal == nil {
+	if readRecord == nil || prepare == nil || scanLocal == nil {
 		return errFrontendParticipantAuth
 	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if !authorize(connection) {
-		return errFrontendParticipantAuth
-	}
-	var configuredReadDeadline time.Time
-	if readDeadline != nil {
-		configuredReadDeadline = readDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		return err
-	}
-	requestBytes := make([]byte, frontendDrainPrepareRequestWireSize)
-	if _, err := io.ReadFull(connection, requestBytes); err != nil {
-		return err
-	}
-	request, err := unmarshalFrontendDrainPrepareRequest(requestBytes)
-	if err != nil {
-		return err
-	}
-	record, err := readRecord(ctx, request.NodeID, request.Incarnation)
-	if err != nil {
-		return errors.Join(gateway.ErrScalingRevision, err)
-	}
-	if !request.frontendParticipantScanRequest.matches(record) {
-		return errors.Join(gateway.ErrScalingIdentity, errFrontendParticipantAuth)
-	}
-	if err := prepare(ctx, record, request.IntentID); err != nil {
-		return fmt.Errorf("prepare remote frontend drain: %w", err)
-	}
-	evidence, err := scanLocal(ctx, record)
-	if err != nil {
-		return fmt.Errorf("scan prepared frontend drain: %w", err)
-	}
-	response := frontendParticipantScanResponse{Nonce: request.Nonce, Evidence: evidence}
-	if !response.valid() || !evidence.ValidFor(record) {
-		return errors.Join(gateway.ErrScalingRevision, errFrontendParticipantWire)
-	}
-	var configuredWriteDeadline time.Time
-	if writeDeadline != nil {
-		configuredWriteDeadline = writeDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	return writeFrontendParticipantFrame(connection, response.marshalWithDiscriminator(frontendDrainPrepareDiscriminator))
+	return serveFrontendParticipantRPC(ctx, connection, authorize, readDeadline, writeDeadline,
+		frontendDrainPrepareRequestWireSize, func(ctx context.Context, requestBytes []byte) ([]byte, error) {
+			request, err := unmarshalFrontendDrainPrepareRequest(requestBytes)
+			if err != nil {
+				return nil, err
+			}
+			record, err := readRecord(ctx, request.NodeID, request.Incarnation)
+			if err != nil {
+				return nil, errors.Join(gateway.ErrScalingRevision, err)
+			}
+			if !request.frontendParticipantScanRequest.matches(record) {
+				return nil, errors.Join(gateway.ErrScalingIdentity, errFrontendParticipantAuth)
+			}
+			if err := prepare(ctx, record, request.IntentID); err != nil {
+				return nil, fmt.Errorf("prepare remote frontend drain: %w", err)
+			}
+			evidence, err := scanLocal(ctx, record)
+			if err != nil {
+				return nil, fmt.Errorf("scan prepared frontend drain: %w", err)
+			}
+			response := frontendParticipantScanResponse{Nonce: request.Nonce, Evidence: evidence}
+			if !response.valid() || !evidence.ValidFor(record) {
+				return nil, errors.Join(gateway.ErrScalingRevision, errFrontendParticipantWire)
+			}
+			return response.marshalWithDiscriminator(frontendDrainPrepareDiscriminator), nil
+		})
 }
 
 func serveFrontendParticipantConnectionWith(
@@ -671,56 +632,32 @@ func serveFrontendParticipantConnectionWith(
 	scanLocal func(context.Context, gateway.NodeRecord) (gateway.GatewayParticipantEvidence, error),
 	readDeadline, writeDeadline rafttransport.DeadlineFunc,
 ) error {
-	if ctx == nil || connection == nil || authorize == nil || readRecord == nil || scanLocal == nil {
+	if readRecord == nil || scanLocal == nil {
 		return errFrontendParticipantAuth
 	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if !authorize(connection) {
-		return errFrontendParticipantAuth
-	}
-	var configuredReadDeadline time.Time
-	if readDeadline != nil {
-		configuredReadDeadline = readDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		return err
-	}
-	requestBytes := make([]byte, frontendParticipantRequestWireSize)
-	if _, err := io.ReadFull(connection, requestBytes); err != nil {
-		return err
-	}
-	request, err := unmarshalFrontendParticipantScanRequest(requestBytes)
-	if err != nil {
-		return err
-	}
-	record, err := readRecord(ctx, request.NodeID, request.Incarnation)
-	if err != nil {
-		return errors.Join(gateway.ErrScalingRevision, err)
-	}
-	if !request.matches(record) {
-		return errors.Join(gateway.ErrScalingIdentity, errFrontendParticipantAuth)
-	}
-	evidence, err := scanLocal(ctx, record)
-	if err != nil {
-		return err
-	}
-	response := frontendParticipantScanResponse{Nonce: request.Nonce, Evidence: evidence}
-	if !response.valid() || !evidence.ValidFor(record) {
-		return errors.Join(gateway.ErrScalingRevision, errFrontendParticipantWire)
-	}
-	var configuredWriteDeadline time.Time
-	if writeDeadline != nil {
-		configuredWriteDeadline = writeDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	return writeFrontendParticipantFrame(connection, response.marshal())
+	return serveFrontendParticipantRPC(ctx, connection, authorize, readDeadline, writeDeadline,
+		frontendParticipantRequestWireSize, func(ctx context.Context, requestBytes []byte) ([]byte, error) {
+			request, err := unmarshalFrontendParticipantScanRequest(requestBytes)
+			if err != nil {
+				return nil, err
+			}
+			record, err := readRecord(ctx, request.NodeID, request.Incarnation)
+			if err != nil {
+				return nil, errors.Join(gateway.ErrScalingRevision, err)
+			}
+			if !request.matches(record) {
+				return nil, errors.Join(gateway.ErrScalingIdentity, errFrontendParticipantAuth)
+			}
+			evidence, err := scanLocal(ctx, record)
+			if err != nil {
+				return nil, err
+			}
+			response := frontendParticipantScanResponse{Nonce: request.Nonce, Evidence: evidence}
+			if !response.valid() || !evidence.ValidFor(record) {
+				return nil, errors.Join(gateway.ErrScalingRevision, errFrontendParticipantWire)
+			}
+			return response.marshal(), nil
+		})
 }
 
 func (runtime *Runtime) authorizeFrontendParticipantPeer(connection rafttransport.PeerConnection) bool {

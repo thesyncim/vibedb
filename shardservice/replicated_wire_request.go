@@ -103,71 +103,35 @@ func (request *ReplicatedRequest) FrameBytes() (int, error) {
 		return 0, ErrReplicatedWire
 	}
 	fc := frameSizeCounter{total: 242} // common prefix through the complete ServingFence
-	add := fc.add
-	addBytes := func(value []byte) error {
-		return fc.add(4 + len(value))
-	}
 	switch request.Operation {
 	case ReplicatedPropose:
-		if err := addBytes(request.Command); err != nil {
-			return 0, err
-		}
+		fc.add(4 + len(request.Command))
 	case ReplicatedMembership:
-		if err := add(4 + len(request.Command) + 57); err != nil {
-			return 0, err
-		}
+		fc.add(4 + len(request.Command) + 57)
 	case ReplicatedReadLeader, ReplicatedReadFollower:
-		if err := add(1 + 8 + 4); err != nil {
-			return 0, err
-		}
-		if err := addBytes(request.Key); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 8 + 4 + 4 + len(request.Key))
 	case ReplicatedReadBatchLeader:
-		if err := add(8 + 4); err != nil {
-			return 0, err
-		}
-		if err := addBytes(request.BatchRead); err != nil {
-			return 0, err
-		}
+		fc.add(8 + 4 + 4 + len(request.BatchRead))
 	case ReplicatedQueryLeader:
-		if err := add(4); err != nil {
-			return 0, err
-		}
-		if err := addBytes(request.Query); err != nil {
-			return 0, err
-		}
+		fc.add(4 + 4 + len(request.Query))
 	case ReplicatedTransactionRead:
-		if err := add(1 + 16 + 8 + 4 + 2 + 4); err != nil {
-			return 0, err
-		}
+		fc.add(1 + 16 + 8 + 4 + 2 + 4)
 	case ReplicatedRequestLedgerRead:
-		if err := add(174); err != nil {
-			return 0, err
-		}
+		fc.add(174)
 	case ReplicatedExecutionPinRead:
-		if err := add(32 + 8); err != nil {
-			return 0, err
-		}
+		fc.add(32 + 8)
 	case ReplicatedExecutionPinScan:
-		if err := add(replicatedExecutionPinScanRequestBodyBytes - 242); err != nil {
-			return 0, err
-		}
+		fc.add(replicatedExecutionPinScanRequestBodyBytes - 242)
 	case ReplicatedOpenRequestScan:
-		if err := add(replicatedOpenRequestScanRequestBodyBytes - 242); err != nil {
-			return 0, err
-		}
+		fc.add(replicatedOpenRequestScanRequestBodyBytes - 242)
 	case ReplicatedRouteGateRead:
-		if err := add(8); err != nil {
-			return 0, err
-		}
+		fc.add(8)
 	case ReplicatedRowLock:
-		if err := addBytes(request.RowLock); err != nil {
-			return 0, err
-		}
+		fc.add(4 + len(request.RowLock))
 	}
-	if err := add(request.continuationTailBytes()); err != nil {
-		return 0, err
+	fc.add(request.continuationTailBytes())
+	if fc.err != nil {
+		return 0, fc.err
 	}
 	return fc.total + 5, nil
 }
@@ -472,6 +436,27 @@ func readReplicatedRequestFrame(
 	return body, charged, tag, err
 }
 
+func replicatedPrefixedTagSpec(tag byte) (bodyBytes int, op ReplicatedOperation, ok bool) {
+	switch tag {
+	case tagReplicatedMembershipRequest:
+		return replicatedMembershipRequestBodyBytes, ReplicatedMembership, true
+	case tagReplicatedTransactionRead:
+		return replicatedTransactionReadRequestBodyBytes, ReplicatedTransactionRead, true
+	case tagReplicatedRequestLedgerRead:
+		return replicatedRequestLedgerReadRequestBodyBytes, ReplicatedRequestLedgerRead, true
+	case tagReplicatedRouteGateRead:
+		return replicatedRouteGateReadRequestBodyBytes, ReplicatedRouteGateRead, true
+	case tagReplicatedExecutionPinRead:
+		return replicatedExecutionPinReadRequestBodyBytes, ReplicatedExecutionPinRead, true
+	case tagReplicatedExecutionPinScan:
+		return replicatedExecutionPinScanRequestBodyBytes, ReplicatedExecutionPinScan, true
+	case tagReplicatedOpenRequestScan:
+		return replicatedOpenRequestScanRequestBodyBytes, ReplicatedOpenRequestScan, true
+	default:
+		return 0, 0, false
+	}
+}
+
 func readReplicatedRequestFrameInto(
 	r io.Reader,
 	budget *replicatedFrameByteBudget,
@@ -501,42 +486,13 @@ func readReplicatedRequestFrameInto(
 		return nil, false, 0, tag, errBadLength
 	}
 	size := int(length) - 4
+	if bodyBytes, op, ok := replicatedPrefixedTagSpec(tag); ok {
+		if !validContinuationBodySize(size, bodyBytes) {
+			return nil, false, 0, tag, ErrReplicatedWire
+		}
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, op)
+	}
 	switch tag {
-	case tagReplicatedMembershipRequest:
-		if !validContinuationBodySize(size, replicatedMembershipRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedMembership)
-	case tagReplicatedTransactionRead:
-		if !validContinuationBodySize(size, replicatedTransactionReadRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedTransactionRead)
-	case tagReplicatedRequestLedgerRead:
-		if !validContinuationBodySize(size, replicatedRequestLedgerReadRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedRequestLedgerRead)
-	case tagReplicatedRouteGateRead:
-		if !validContinuationBodySize(size, replicatedRouteGateReadRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedRouteGateRead)
-	case tagReplicatedExecutionPinRead:
-		if !validContinuationBodySize(size, replicatedExecutionPinReadRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedExecutionPinRead)
-	case tagReplicatedExecutionPinScan:
-		if !validContinuationBodySize(size, replicatedExecutionPinScanRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedExecutionPinScan)
-	case tagReplicatedOpenRequestScan:
-		if !validContinuationBodySize(size, replicatedOpenRequestScanRequestBodyBytes) {
-			return nil, false, 0, tag, ErrReplicatedWire
-		}
-		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedOpenRequestScan)
 	case tagReplicatedRequest:
 		if size > maxFrameBody {
 			return nil, false, 0, tag, errFrameTooLarge

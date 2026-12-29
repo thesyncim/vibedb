@@ -1,7 +1,6 @@
 package gatewayruntime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson"
 )
 
 const maxGatewaySchemaRolloutManifestBytes = 4 << 20
@@ -32,27 +30,10 @@ type gatewaySchemaRolloutReplicaConfig struct {
 }
 
 func loadGatewaySchemaRolloutManifest(path string) (gatewaySchemaRolloutManifest, error) {
-	var result gatewaySchemaRolloutManifest
-	file, err := os.Open(path)
-	if err != nil {
-		return result, err
+	result, exists, err := readCanonicalVibeJSONFile[gatewaySchemaRolloutManifest](path, maxGatewaySchemaRolloutManifestBytes, false, true, true, gateway.ErrSchemaRollout)
+	if err != nil || !exists || result.Operation == "" || result.TargetCatalog == "" || len(result.Replicas) == 0 || len(result.Replicas) > 4096 {
+		return gatewaySchemaRolloutManifest{}, errors.Join(err, gateway.ErrSchemaRollout)
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, maxGatewaySchemaRolloutManifestBytes+1))
-	err = errors.Join(readErr, file.Close())
-	if err != nil || len(raw) == 0 || len(raw) > maxGatewaySchemaRolloutManifestBytes {
-		return result, errors.Join(err, gateway.ErrSchemaRollout)
-	}
-	canonical, err := vibejson.AppendCanonicalize(nil, raw)
-	decodeErr := vibejson.Unmarshal(raw, &result)
-	if err != nil || decodeErr != nil || !bytes.Equal(canonical, raw) ||
-		result.Operation == "" || result.TargetCatalog == "" || len(result.Replicas) == 0 ||
-		len(result.Replicas) > 4096 {
-		clear(raw)
-		clear(canonical)
-		return gatewaySchemaRolloutManifest{}, errors.Join(err, decodeErr, gateway.ErrSchemaRollout)
-	}
-	clear(raw)
-	clear(canonical)
 	return result, nil
 }
 

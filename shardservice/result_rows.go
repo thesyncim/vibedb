@@ -405,6 +405,22 @@ func (s *cwptToColwireScratch) reset() bool {
 	return true
 }
 
+func (s *cwptToColwireScratch) flushSpelledRow(w *resultWriter, ncols int) error {
+	for c := range ncols {
+		if s.spans[c][0] < 0 {
+			s.spelled[c] = nil
+		} else {
+			s.spelled[c] = s.cellBuf[s.spans[c][0]:s.spans[c][1]]
+		}
+	}
+	return w.AppendSpellings(s.spelled, s.outputs)
+}
+
+func (s *cwptToColwireScratch) ensureSpelled(ncols int) {
+	s.spelled = resizeSlice(s.spelled, ncols)
+	s.spans = resizeSlice(s.spans, ncols)
+}
+
 func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCallerDst bool) ([]byte, []byte, error) {
 	s := cwptToColwirePool.Get()
 	ncols, total := limits.Columns, 0
@@ -474,11 +490,7 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			if err := s.csbDec.DecodeBatchInto(&s.csbOut, csb2Frame); err != nil {
 				return finishErr()
 			}
-			if cap(s.csbNullOff) < ncols {
-				s.csbNullOff = make([]int, ncols)
-			} else {
-				s.csbNullOff = s.csbNullOff[:ncols]
-			}
+			s.csbNullOff = resizeSlice(s.csbNullOff, ncols)
 			rowMaskBytes := (nrows + 7) / 8
 			off := 0
 			for c := range ncols {
@@ -489,13 +501,7 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 					s.csbNullOff[c] = -1
 				}
 			}
-			if cap(s.spelled) < ncols {
-				s.spelled = make([][]byte, ncols)
-				s.spans = make([][2]int, ncols)
-			} else {
-				s.spelled = s.spelled[:ncols]
-				s.spans = s.spans[:ncols]
-			}
+			s.ensureSpelled(ncols)
 			for r := range nrows {
 				s.cellBuf = s.cellBuf[:0]
 				for c := range ncols {
@@ -516,14 +522,7 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 					}
 					s.spans[c] = [2]int{start, len(s.cellBuf)}
 				}
-				for c := range ncols {
-					if s.spans[c][0] < 0 {
-						s.spelled[c] = nil
-					} else {
-						s.spelled[c] = s.cellBuf[s.spans[c][0]:s.spans[c][1]]
-					}
-				}
-				if err := w.AppendSpellings(s.spelled, s.outputs); err != nil {
+				if err := s.flushSpelledRow(&w, ncols); err != nil {
 					return finishErr()
 				}
 			}
@@ -553,20 +552,11 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			}
 		} else {
 			sc := s.dec.ShapeCount()
-			if cap(s.shapeNext) < sc {
-				s.shapeNext = make([]int, sc)
-			} else {
-				s.shapeNext = s.shapeNext[:sc]
-			}
+			s.shapeNext = resizeSlice(s.shapeNext, sc)
 			clear(s.shapeNext)
 			denseSlots := sc * ncols
-			if cap(s.shapeLastSR) < denseSlots {
-				s.shapeLastSR = make([]int, denseSlots)
-				s.shapeDense = make([]int, denseSlots)
-			} else {
-				s.shapeLastSR = s.shapeLastSR[:denseSlots]
-				s.shapeDense = s.shapeDense[:denseSlots]
-			}
+			s.shapeLastSR = resizeSlice(s.shapeLastSR, denseSlots)
+			s.shapeDense = resizeSlice(s.shapeDense, denseSlots)
 			clear(s.shapeLastSR)
 			clear(s.shapeDense)
 			skip := s.dec.SkipRows()
@@ -577,13 +567,7 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			} else {
 				s.shapeNext[0] = skip
 			}
-			if cap(s.spelled) < ncols {
-				s.spelled = make([][]byte, ncols)
-				s.spans = make([][2]int, ncols)
-			} else {
-				s.spelled = s.spelled[:ncols]
-				s.spans = s.spans[:ncols]
-			}
+			s.ensureSpelled(ncols)
 			totalLoop := rows
 			if keepMask != nil {
 				totalLoop = len(keepMask) * 8
@@ -632,14 +616,7 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 						return finishErr()
 					}
 				}
-				for c := range ncols {
-					if s.spans[c][0] < 0 {
-						s.spelled[c] = nil
-					} else {
-						s.spelled[c] = s.cellBuf[s.spans[c][0]:s.spans[c][1]]
-					}
-				}
-				if err := w.AppendSpellings(s.spelled, s.outputs); err != nil {
+				if err := s.flushSpelledRow(&w, ncols); err != nil {
 					return finishErr()
 				}
 			}
