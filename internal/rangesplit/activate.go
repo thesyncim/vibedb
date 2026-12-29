@@ -49,6 +49,19 @@ func (s *ChildStage) InitializeReplicatedChild(
 // audited stage commitment to the exact durable table image in O(1). The
 // returned preparation can first be bound to a seeded checkpoint-group
 // certificate, then finished without a child-image or canonical-image scan.
+func (s *ChildStage) prepareActivationCutLocked(
+	certificate CutoverCertificate, binding replicatedstate.Binding,
+) (replicatedstate.StagedSnapshotCut, bool) {
+	if !s.validActivationLocked(certificate, binding) || s.sealedRoot == ([sha256.Size]byte{}) {
+		return replicatedstate.StagedSnapshotCut{}, false
+	}
+	return replicatedstate.StagedSnapshotCut{
+		Applied: certificate.cut.Applied, Term: certificate.cut.Term,
+		EntryDigest: childActivationEntryDigest(certificate, s.cursor.child, binding),
+		CommitClock: certificate.commitClock,
+	}, true
+}
+
 func (s *ChildStage) PrepareReplicatedChild(
 	certificate CutoverCertificate,
 	target ChildActivationTarget,
@@ -58,26 +71,14 @@ func (s *ChildStage) PrepareReplicatedChild(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validActivationLocked(certificate, target.Binding) ||
-		target.User.Name != s.partitioner.collection ||
-		target.User.Target.Table != s.collection {
+	cut, ok := s.prepareActivationCutLocked(certificate, target.Binding)
+	if !ok || target.User.Name != s.partitioner.collection || target.User.Target.Table != s.collection {
 		return nil, ErrChildStage
 	}
-	if s.sealedRoot == ([sha256.Size]byte{}) ||
-		!s.collection.MatchesDurableImage(s.sealedIdentity) {
-		return nil, ErrChildStage
-	}
-	entryDigest := childActivationEntryDigest(
-		certificate, s.cursor.child, target.Binding,
-	)
 	return replicatedstate.PrepareStagedSnapshotFromCertifiedImage(
 		target.Binding, target.StaticBootstrap, target.System, target.User,
-		target.TxnLog, target.MachineOptions,
-		replicatedstate.StagedSnapshotCut{
-			Applied: certificate.cut.Applied, Term: certificate.cut.Term,
-			EntryDigest: entryDigest, CommitClock: certificate.commitClock,
-		},
-		target.ArtifactOptions, replicatedstate.CertifiedStagedImage{
+		target.TxnLog, target.MachineOptions, cut, target.ArtifactOptions,
+		replicatedstate.CertifiedStagedImage{
 			Rows: s.cursor.imageRows, ImageDigest: s.sealedRoot,
 			Identity: s.sealedIdentity,
 		},
@@ -127,8 +128,8 @@ func (s *ChildStage) PrepareReplicatedChildBundle(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validActivationLocked(certificate, target.Binding) ||
-		len(target.Relations) != len(s.collections) {
+	cut, ok := s.prepareActivationCutLocked(certificate, target.Binding)
+	if !ok || len(target.Relations) != len(s.collections) {
 		return nil, ErrChildStage
 	}
 	for ordinal, rel := range target.Relations {
@@ -139,20 +140,9 @@ func (s *ChildStage) PrepareReplicatedChildBundle(
 			return nil, ErrChildStage
 		}
 	}
-	if s.sealedRoot == ([sha256.Size]byte{}) || !s.matchesSealedIdentitiesLocked() {
-		return nil, ErrChildStage
-	}
-	entryDigest := childActivationEntryDigest(
-		certificate, s.cursor.child, target.Binding,
-	)
 	return replicatedstate.PrepareStagedSnapshotBundle(
 		target.Binding, target.StaticBootstrap, target.System, target.Relations,
-		target.TxnLog, target.MachineOptions,
-		replicatedstate.StagedSnapshotCut{
-			Applied: certificate.cut.Applied, Term: certificate.cut.Term,
-			EntryDigest: entryDigest, CommitClock: certificate.commitClock,
-		},
-		target.ArtifactOptions,
+		target.TxnLog, target.MachineOptions, cut, target.ArtifactOptions,
 	)
 }
 

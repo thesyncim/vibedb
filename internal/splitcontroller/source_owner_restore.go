@@ -245,9 +245,9 @@ func sourceOwnerRestoreRequest(
 	if err != nil {
 		return SourceOwnerRestore{}, nil, errors.Join(ErrSourceOwnerRestore, err)
 	}
+	var epBuf [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	route, ok := catalog.ResolveReplicatedRoute(
-		plan.source.Distribution, plan.source.Shard,
-		make([]gateway.ReplicatedEndpoint, 0, gateway.ServingReplicaCount),
+		plan.source.Distribution, plan.source.Shard, epBuf[:0],
 	)
 	if !ok || len(route.Replicas) == 0 {
 		return SourceOwnerRestore{}, nil, ErrSourceOwnerRestore
@@ -266,75 +266,58 @@ func sourceOwnerRestoreRequest(
 }
 
 func appendSourceOwnerRestore(dst []byte, value SourceOwnerRestore) []byte {
-	start := len(dst)
-	dst = append(dst, make([]byte, sourceOwnerRestoreRequestBytes)...)
-	raw := dst[start:]
-	copy(raw[:8], sourceOwnerRestoreRequestMagic[:])
-	copy(raw[8:40], value.Operation[:])
-	copy(raw[40:72], value.PlanDigest[:])
-	copy(raw[72:88], value.Group.ClusterID[:])
-	copy(raw[88:104], value.Group.ClusterIncarnation[:])
-	binary.LittleEndian.PutUint64(raw[104:112], value.Group.TopologyRecoveryEpoch)
-	copy(raw[112:128], value.Group.ShardIncarnation[:])
-	copy(raw[128:144], value.Group.GroupID[:])
-	binary.LittleEndian.PutUint64(raw[144:152], value.Owner)
-	digest := sourceOwnerRestoreDigest(raw[:152])
-	copy(raw[152:], digest[:])
-	return dst
+	return sealMagicEnvelope(dst, sourceOwnerRestoreRequestMagic, sourceOwnerRestoreRequestBytes,
+		sourceOwnerRestoreDomain, func(raw []byte) {
+			copy(raw[8:40], value.Operation[:])
+			copy(raw[40:72], value.PlanDigest[:])
+			copy(raw[72:88], value.Group.ClusterID[:])
+			copy(raw[88:104], value.Group.ClusterIncarnation[:])
+			binary.LittleEndian.PutUint64(raw[104:112], value.Group.TopologyRecoveryEpoch)
+			copy(raw[112:128], value.Group.ShardIncarnation[:])
+			copy(raw[128:144], value.Group.GroupID[:])
+			binary.LittleEndian.PutUint64(raw[144:152], value.Owner)
+		})
 }
 
 func openSourceOwnerRestore(raw []byte) (SourceOwnerRestore, error) {
-	var result SourceOwnerRestore
-	if len(raw) != sourceOwnerRestoreRequestBytes || !bytes.Equal(raw[:8], sourceOwnerRestoreRequestMagic[:]) {
-		return result, ErrSourceOwnerRestore
+	body, ok := verifyMagicEnvelope(raw, sourceOwnerRestoreRequestMagic, sourceOwnerRestoreRequestBytes, sourceOwnerRestoreDomain)
+	if !ok {
+		return SourceOwnerRestore{}, ErrSourceOwnerRestore
 	}
-	copy(result.Operation[:], raw[8:40])
-	copy(result.PlanDigest[:], raw[40:72])
-	copy(result.Group.ClusterID[:], raw[72:88])
-	copy(result.Group.ClusterIncarnation[:], raw[88:104])
-	result.Group.TopologyRecoveryEpoch = binary.LittleEndian.Uint64(raw[104:112])
-	copy(result.Group.ShardIncarnation[:], raw[112:128])
-	copy(result.Group.GroupID[:], raw[128:144])
-	result.Owner = binary.LittleEndian.Uint64(raw[144:152])
-	digest := sourceOwnerRestoreDigest(raw[:152])
-	if !validSourceOwnerRestore(result) || !bytes.Equal(digest[:], raw[152:]) {
+	var result SourceOwnerRestore
+	copy(result.Operation[:], body[8:40])
+	copy(result.PlanDigest[:], body[40:72])
+	copy(result.Group.ClusterID[:], body[72:88])
+	copy(result.Group.ClusterIncarnation[:], body[88:104])
+	result.Group.TopologyRecoveryEpoch = binary.LittleEndian.Uint64(body[104:112])
+	copy(result.Group.ShardIncarnation[:], body[112:128])
+	copy(result.Group.GroupID[:], body[128:144])
+	result.Owner = binary.LittleEndian.Uint64(body[144:152])
+	if !validSourceOwnerRestore(result) {
 		return SourceOwnerRestore{}, ErrSourceOwnerRestore
 	}
 	return result, nil
 }
 
 func appendSourceOwnerRestoreResponse(dst []byte, value SourceOwnerRestore, result SourceOwnerRestoreResult) []byte {
-	start := len(dst)
-	dst = append(dst, make([]byte, sourceOwnerRestoreResponseBytes)...)
-	raw := dst[start:]
-	copy(raw[:8], sourceOwnerRestoreResponseMagic[:])
-	copy(raw[8:40], value.Operation[:])
-	binary.LittleEndian.PutUint64(raw[40:48], value.Owner)
-	raw[48] = byte(result)
-	digest := sourceOwnerRestoreDigest(raw[:56])
-	copy(raw[56:], digest[:])
-	return dst
+	return sealMagicEnvelope(dst, sourceOwnerRestoreResponseMagic, sourceOwnerRestoreResponseBytes,
+		sourceOwnerRestoreDomain, func(raw []byte) {
+			copy(raw[8:40], value.Operation[:])
+			binary.LittleEndian.PutUint64(raw[40:48], value.Owner)
+			raw[48] = byte(result)
+			clear(raw[49:56])
+		})
 }
 
 func openSourceOwnerRestoreResponse(raw []byte, value SourceOwnerRestore) (SourceOwnerRestoreResult, error) {
-	if len(raw) != sourceOwnerRestoreResponseBytes || !bytes.Equal(raw[:8], sourceOwnerRestoreResponseMagic[:]) ||
-		!bytes.Equal(raw[8:40], value.Operation[:]) || binary.LittleEndian.Uint64(raw[40:48]) != value.Owner ||
-		!bytes.Equal(raw[49:56], make([]byte, 7)) {
+	body, ok := verifyMagicEnvelope(raw, sourceOwnerRestoreResponseMagic, sourceOwnerRestoreResponseBytes, sourceOwnerRestoreDomain)
+	if !ok || !bytes.Equal(body[8:40], value.Operation[:]) ||
+		binary.LittleEndian.Uint64(body[40:48]) != value.Owner || !allZero(body[49:56]) {
 		return 0, ErrSourceOwnerRestore
 	}
-	result := SourceOwnerRestoreResult(raw[48])
-	digest := sourceOwnerRestoreDigest(raw[:56])
-	if result < SourceOwnerRestoreIdle || result > SourceOwnerRestoreRefused || !bytes.Equal(digest[:], raw[56:]) {
+	result := SourceOwnerRestoreResult(body[48])
+	if result < SourceOwnerRestoreIdle || result > SourceOwnerRestoreRefused {
 		return 0, ErrSourceOwnerRestore
 	}
 	return result, nil
-}
-
-func sourceOwnerRestoreDigest(raw []byte) [32]byte {
-	hash := sha256.New()
-	_, _ = hash.Write(sourceOwnerRestoreDomain)
-	_, _ = hash.Write(raw)
-	var digest [32]byte
-	_ = hash.Sum(digest[:0])
-	return digest
 }

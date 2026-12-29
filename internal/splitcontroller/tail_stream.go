@@ -7,8 +7,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"sync"
-	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
@@ -384,41 +382,15 @@ func (sink *RemoteTailSink) Apply(batch rangesplit.TailBatch) error {
 	return err
 }
 
-type tailStreamByteBudget struct {
-	mu    sync.Mutex
-	limit uint64
-	used  uint64
-}
-
-func (budget *tailStreamByteBudget) acquire(bytes uint64) bool {
-	if budget == nil || bytes == 0 {
-		return false
-	}
-	budget.mu.Lock()
-	defer budget.mu.Unlock()
-	if bytes > budget.limit || budget.used > budget.limit-bytes {
-		return false
-	}
-	budget.used += bytes
-	return true
-}
-
-func (budget *tailStreamByteBudget) release(bytes uint64) {
-	budget.mu.Lock()
-	if bytes > budget.used {
-		panic("splitcontroller: tail stream byte budget underflow")
-	}
-	budget.used -= bytes
-	budget.mu.Unlock()
-}
+type tailStreamByteBudget = byteBudget
 
 func validateTailStreamRequestHeader(header []byte) (int, error) {
 	if len(header) != 32 || !bytes.Equal(header[:8], tailStreamRequestDiscriminator[:]) ||
 		binary.LittleEndian.Uint16(header[8:10]) != 0 ||
 		binary.LittleEndian.Uint16(header[10:12]) != 32 ||
 		binary.LittleEndian.Uint32(header[16:20]) != 256 ||
-		!allSplitTailZero(header[20:24]) ||
-		!allSplitTailZero(header[28:32]) {
+		!allZero(header[20:24]) ||
+		!allZero(header[28:32]) {
 		return 0, ErrTailStreamControl
 	}
 	total := uint64(binary.LittleEndian.Uint32(header[12:16]))
@@ -466,11 +438,7 @@ func setTailStreamReadDeadline(
 	connection rafttransport.PeerConnection,
 	deadline rafttransport.DeadlineFunc,
 ) error {
-	value := boundedTailStreamDeadline(ctx, deadline())
-	if value.IsZero() {
-		return ErrTailStreamControl
-	}
-	return connection.SetReadDeadline(value)
+	return setConnReadDeadline(ctx, connection, deadline(), ErrTailStreamControl)
 }
 
 func setTailStreamWriteDeadline(
@@ -478,42 +446,9 @@ func setTailStreamWriteDeadline(
 	connection rafttransport.PeerConnection,
 	deadline rafttransport.DeadlineFunc,
 ) error {
-	value := boundedTailStreamDeadline(ctx, deadline())
-	if value.IsZero() {
-		return ErrTailStreamControl
-	}
-	return connection.SetWriteDeadline(value)
-}
-
-func boundedTailStreamDeadline(ctx context.Context, fallback time.Time) time.Time {
-	if ctx == nil || fallback.IsZero() {
-		return time.Time{}
-	}
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(fallback) {
-		return deadline
-	}
-	return fallback
+	return setConnWriteDeadline(ctx, connection, deadline(), ErrTailStreamControl)
 }
 
 func writeTailStreamFull(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		written, err := writer.Write(raw)
-		if err != nil {
-			return err
-		}
-		if written <= 0 || written > len(raw) {
-			return io.ErrShortWrite
-		}
-		raw = raw[written:]
-	}
-	return nil
-}
-
-func allSplitTailZero(raw []byte) bool {
-	for _, value := range raw {
-		if value != 0 {
-			return false
-		}
-	}
-	return true
+	return writeAll(writer, raw)
 }

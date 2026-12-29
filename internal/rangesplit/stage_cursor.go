@@ -1,9 +1,7 @@
 package rangesplit
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"hash"
 	"math"
@@ -204,6 +202,37 @@ func AppendChildStageCursor(dst []byte, cursor *ChildStageCursor) ([]byte, error
 	return AppendChildStageCursorWithWorkspace(dst, cursor, &ChildStageCursorWorkspace{})
 }
 
+func visitChildStageCursor(c *frameCodec, cursor *ChildStageCursor) {
+	c.at(16)
+	phase := byte(cursor.phase)
+	c.u8(&phase)
+	if !c.encode {
+		cursor.phase = ChildStagePhase(phase)
+	}
+	c.u8(&cursor.child)
+	c.zero(6)
+	c.u64(&cursor.artifactChunks)
+	c.u64(&cursor.artifactRows)
+	c.u64(&cursor.artifactPayload)
+	c.u64(&cursor.artifactOffset)
+	c.u64(&cursor.applied)
+	c.u64(&cursor.term)
+	c.u64(&cursor.routeGeneration)
+	c.u64(&cursor.imageRows)
+	c.u64(&cursor.imageBytes)
+	c.digest(&cursor.planDigest)
+	c.digest(&cursor.placementDigest)
+	c.digest(&cursor.artifactDigest)
+	c.digest(&cursor.headerDigest)
+	c.digest(&cursor.lastChunkDigest)
+	c.digest(&cursor.dataChainDigest)
+	c.digest(&cursor.baseDigest)
+	c.digest(&cursor.entryDigest)
+	c.digest(&cursor.lastBatchDigest)
+	c.digest(&cursor.imageDigest)
+	c.digest(&cursor.pendingBatchDigest)
+}
+
 // AppendChildStageCursorWithWorkspace is AppendChildStageCursor with reusable
 // hash state.
 func AppendChildStageCursorWithWorkspace(
@@ -217,42 +246,11 @@ func AppendChildStageCursorWithWorkspace(
 	if workspace == nil {
 		return dst, fmt.Errorf("%w: nil cursor workspace", ErrChildStage)
 	}
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	start := len(dst)
-	dst = append(dst, make([]byte, childStageCursorBytes)...)
-	frame := dst[start:]
-	clear(frame)
-	copy(frame[0:8], childStageCursorMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], childStageCursorFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], childStageCursorBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], childStageCursorBytes)
-	frame[16] = byte(cursor.phase)
-	frame[17] = cursor.child
-	binary.LittleEndian.PutUint64(frame[24:32], cursor.artifactChunks)
-	binary.LittleEndian.PutUint64(frame[32:40], cursor.artifactRows)
-	binary.LittleEndian.PutUint64(frame[40:48], cursor.artifactPayload)
-	binary.LittleEndian.PutUint64(frame[48:56], cursor.artifactOffset)
-	binary.LittleEndian.PutUint64(frame[56:64], cursor.applied)
-	binary.LittleEndian.PutUint64(frame[64:72], cursor.term)
-	binary.LittleEndian.PutUint64(frame[72:80], cursor.routeGeneration)
-	binary.LittleEndian.PutUint64(frame[80:88], cursor.imageRows)
-	binary.LittleEndian.PutUint64(frame[88:96], cursor.imageBytes)
-	copy(frame[96:128], cursor.planDigest[:])
-	copy(frame[128:160], cursor.placementDigest[:])
-	copy(frame[160:192], cursor.artifactDigest[:])
-	copy(frame[192:224], cursor.headerDigest[:])
-	copy(frame[224:256], cursor.lastChunkDigest[:])
-	copy(frame[256:288], cursor.dataChainDigest[:])
-	copy(frame[288:320], cursor.baseDigest[:])
-	copy(frame[320:352], cursor.entryDigest[:])
-	copy(frame[352:384], cursor.lastBatchDigest[:])
-	copy(frame[384:416], cursor.imageDigest[:])
-	copy(frame[416:448], cursor.pendingBatchDigest[:])
-	childArtifactDigestPartsInto(
-		workspace.hasher, &workspace.digest, childStageCursorDomain, frame[:448], nil,
-	)
+	dst, frame := allocFrame(dst, childStageCursorBytes)
+	putFrameHeader(frame, childStageCursorMagic, childStageCursorFormat, childStageCursorBytes, childStageCursorBytes)
+	c := newEncoder(frame)
+	visitChildStageCursor(&c, cursor)
+	sealFrameDigest(&workspace.hasher, &workspace.digest, childStageCursorDomain, frame[:448])
 	copy(frame[448:480], workspace.digest[:])
 	return dst, nil
 }
@@ -271,52 +269,19 @@ func decodeChildStageCursor(
 	src []byte,
 	workspace *ChildStageCursorWorkspace,
 ) (ChildStageCursor, error) {
-	if len(src) != childStageCursorBytes ||
-		!bytes.Equal(src[0:8], childStageCursorMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != childStageCursorFormat ||
-		binary.LittleEndian.Uint16(src[10:12]) != childStageCursorBytes ||
-		binary.LittleEndian.Uint32(src[12:16]) != childStageCursorBytes ||
+	if !validFrameHeader(src, childStageCursorMagic, childStageCursorFormat, childStageCursorBytes, childStageCursorBytes, childStageCursorBytes) ||
 		!allChildArtifactZero(src[18:24]) {
 		return ChildStageCursor{}, fmt.Errorf("%w: stage cursor header", ErrChildStage)
 	}
 	if workspace == nil {
 		return ChildStageCursor{}, fmt.Errorf("%w: nil cursor workspace", ErrChildStage)
 	}
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	childArtifactDigestPartsInto(
-		workspace.hasher, &workspace.digest, childStageCursorDomain, src[:448], nil,
-	)
-	var stored [sha256.Size]byte
-	copy(stored[:], src[448:480])
-	if stored != workspace.digest {
+	if !verifyFrameDigest(&workspace.hasher, &workspace.digest, childStageCursorDomain, src) {
 		return ChildStageCursor{}, fmt.Errorf("%w: stage cursor digest", ErrChildStage)
 	}
-	cursor := ChildStageCursor{
-		phase:           ChildStagePhase(src[16]),
-		child:           src[17],
-		artifactChunks:  binary.LittleEndian.Uint64(src[24:32]),
-		artifactRows:    binary.LittleEndian.Uint64(src[32:40]),
-		artifactPayload: binary.LittleEndian.Uint64(src[40:48]),
-		artifactOffset:  binary.LittleEndian.Uint64(src[48:56]),
-		applied:         binary.LittleEndian.Uint64(src[56:64]),
-		term:            binary.LittleEndian.Uint64(src[64:72]),
-		routeGeneration: binary.LittleEndian.Uint64(src[72:80]),
-		imageRows:       binary.LittleEndian.Uint64(src[80:88]),
-		imageBytes:      binary.LittleEndian.Uint64(src[88:96]),
-	}
-	copy(cursor.planDigest[:], src[96:128])
-	copy(cursor.placementDigest[:], src[128:160])
-	copy(cursor.artifactDigest[:], src[160:192])
-	copy(cursor.headerDigest[:], src[192:224])
-	copy(cursor.lastChunkDigest[:], src[224:256])
-	copy(cursor.dataChainDigest[:], src[256:288])
-	copy(cursor.baseDigest[:], src[288:320])
-	copy(cursor.entryDigest[:], src[320:352])
-	copy(cursor.lastBatchDigest[:], src[352:384])
-	copy(cursor.imageDigest[:], src[384:416])
-	copy(cursor.pendingBatchDigest[:], src[416:448])
+	var cursor ChildStageCursor
+	c := newDecoder(src)
+	visitChildStageCursor(&c, &cursor)
 	if err := cursor.validate(); err != nil {
 		return ChildStageCursor{}, err
 	}

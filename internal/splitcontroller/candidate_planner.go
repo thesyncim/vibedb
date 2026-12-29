@@ -250,17 +250,7 @@ func (planner *CandidatePlanner) recordFailureLocked(key SplitCandidateKey, pres
 	if ceiling < base {
 		ceiling = max(base*16, 64)
 	}
-	delay := base
-	for step := uint8(1); step < st.failures && delay < ceiling; step++ {
-		if delay > ceiling-delay {
-			delay = ceiling
-			break
-		}
-		delay <<= 1
-	}
-	if delay > ceiling {
-		delay = ceiling
-	}
+	delay := nextExpBackoffU64(base, ceiling, st.failures)
 	if pressureCut > math.MaxUint64-delay {
 		st.backoffUntil = math.MaxUint64
 	} else {

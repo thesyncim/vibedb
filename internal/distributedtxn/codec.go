@@ -4,7 +4,6 @@
 package distributedtxn
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -345,16 +344,14 @@ func OpenCoordinatorInto(src []byte, targets []TransactionTargetRef) (Coordinato
 		cursor += distributionLength
 		p.Shard = src[cursor : cursor+shardLength]
 		cursor += shardLength
-		if !p.State.valid() || p.RoutingVersion == 0 || p.AllocationGeneration == 0 ||
-			p.OwnershipEpoch == 0 || p.MutationDigest == (Digest{}) ||
+		if p.validateFields() != nil ||
 			(!isASCIIBytes(p.Distribution) && !utf8.Valid(p.Distribution)) ||
 			(!isASCIIBytes(p.Shard) && !utf8.Valid(p.Shard)) {
 			return CoordinatorRecord{}, ErrCorrupt
 		}
 		if i != 0 {
 			prior := &record.Targets[i-1]
-			order := compareBytes(prior.Distribution, p.Distribution)
-			if order > 0 || (order == 0 && compareBytes(prior.Shard, p.Shard) >= 0) {
+			if compareIdentityBytes(prior.Distribution, prior.Shard, p.Distribution, p.Shard) >= 0 {
 				return CoordinatorRecord{}, ErrCorrupt
 			}
 		}
@@ -488,23 +485,16 @@ func OpenTargetInto(src []byte, scopes []IntentScope) (TargetRecord, error) {
 		return TargetRecord{}, ErrCorrupt
 	}
 	if scopeCount != 0 {
-		if record.BucketBits < 8 || record.BucketBits > 24 {
-			return TargetRecord{}, ErrCorrupt
-		}
-		limit := uint32(1) << record.BucketBits
 		record.IntentScopes = scopes[:scopeCount]
-		var prevEnd uint32
 		for i := range record.IntentScopes {
-			s := binary.LittleEndian.Uint32(src[cursor : cursor+4])
-			e := binary.LittleEndian.Uint32(src[cursor+4 : cursor+8])
-			if s >= e || e > limit || (i != 0 && prevEnd >= s) {
-				return TargetRecord{}, ErrCorrupt
+			record.IntentScopes[i] = IntentScope{
+				Start: binary.LittleEndian.Uint32(src[cursor : cursor+4]),
+				End:   binary.LittleEndian.Uint32(src[cursor+4 : cursor+8]),
 			}
-			record.IntentScopes[i] = IntentScope{Start: s, End: e}
-			prevEnd = e
 			cursor += 8
 		}
-	} else if record.BucketBits != 0 {
+	}
+	if !ValidateIntentScopes(record.IntentScopes, record.BucketBits) {
 		return TargetRecord{}, ErrCorrupt
 	}
 	record.Mutation = src[cursor : cursor+mutationLen]
@@ -557,10 +547,6 @@ func checksumOK(src []byte) bool {
 
 func equal4(value []byte, magic [4]byte) bool {
 	return len(value) >= 4 && binary.LittleEndian.Uint32(value) == binary.LittleEndian.Uint32(magic[:])
-}
-
-func compareBytes(a, b []byte) int {
-	return bytes.Compare(a, b)
 }
 
 // compareAndCommonPrefix returns the lexicographic ordering of a and b along

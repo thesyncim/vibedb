@@ -58,53 +58,35 @@ func AppendPlanAdmission(dst []byte, admission PlanAdmission) ([]byte, error) {
 	if !validPlanAdmission(admission) {
 		return dst, ErrPlanAdmission
 	}
-	start := len(dst)
 	total := planAdmissionHeaderSize + len(admission.Intent) + planAdmissionDigestSize
-	dst = append(dst, make([]byte, total)...)
-	raw := dst[start:]
-	copy(raw[:8], planAdmissionMagic[:])
-	binary.LittleEndian.PutUint16(raw[8:10], planAdmissionFormat)
-	binary.LittleEndian.PutUint32(raw[12:16], uint32(total))
-	copy(raw[16:48], admission.Operation[:])
-	binary.LittleEndian.PutUint64(raw[48:56], admission.CatalogGeneration)
-	copy(raw[56:88], admission.CatalogDigest[:])
-	copy(raw[88:120], admission.PlanDigest[:])
-	binary.LittleEndian.PutUint32(raw[120:124], uint32(len(admission.Intent)))
-	copy(raw[planAdmissionHeaderSize:], admission.Intent)
-	digest := sha256.New()
-	_, _ = digest.Write(planAdmissionDomain)
-	_, _ = digest.Write(raw[:total-planAdmissionDigestSize])
-	_ = digest.Sum(raw[total-planAdmissionDigestSize : total-planAdmissionDigestSize])
-	return dst, nil
+	return sealFixedEnvelope(dst, planAdmissionMagic, planAdmissionFormat, 0,
+		total, planAdmissionDomain, func(raw []byte) {
+			copy(raw[16:48], admission.Operation[:])
+			binary.LittleEndian.PutUint64(raw[48:56], admission.CatalogGeneration)
+			copy(raw[56:88], admission.CatalogDigest[:])
+			copy(raw[88:120], admission.PlanDigest[:])
+			binary.LittleEndian.PutUint32(raw[120:124], uint32(len(admission.Intent)))
+			clear(raw[124:128])
+			copy(raw[planAdmissionHeaderSize:], admission.Intent)
+		}), nil
 }
 
 func OpenPlanAdmission(raw []byte) (PlanAdmission, error) {
-	if len(raw) < planAdmissionHeaderSize+planAdmissionDigestSize ||
-		len(raw) > MaxPlanAdmissionControlBytes || !bytes.Equal(raw[:8], planAdmissionMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != planAdmissionFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != 0 ||
-		binary.LittleEndian.Uint32(raw[12:16]) != uint32(len(raw)) ||
-		binary.LittleEndian.Uint32(raw[124:128]) != 0 {
+	body, ok := verifyFixedEnvelope(raw, planAdmissionMagic, planAdmissionFormat, 0,
+		planAdmissionHeaderSize+planAdmissionDigestSize, MaxPlanAdmissionControlBytes, planAdmissionDomain)
+	if !ok || binary.LittleEndian.Uint32(body[124:128]) != 0 {
 		return PlanAdmission{}, ErrPlanAdmission
 	}
-	intentBytes := int(binary.LittleEndian.Uint32(raw[120:124]))
+	intentBytes := int(binary.LittleEndian.Uint32(body[120:124]))
 	if intentBytes == 0 || intentBytes > MaxPlanIntentBytes ||
-		planAdmissionHeaderSize+intentBytes+planAdmissionDigestSize != len(raw) {
+		planAdmissionHeaderSize+intentBytes != len(body) {
 		return PlanAdmission{}, ErrPlanAdmission
 	}
-	digest := sha256.New()
-	_, _ = digest.Write(planAdmissionDomain)
-	_, _ = digest.Write(raw[:len(raw)-planAdmissionDigestSize])
-	var computed [sha256.Size]byte
-	_ = digest.Sum(computed[:0])
-	if !bytes.Equal(computed[:], raw[len(raw)-planAdmissionDigestSize:]) {
-		return PlanAdmission{}, ErrPlanAdmission
-	}
-	admission := PlanAdmission{CatalogGeneration: binary.LittleEndian.Uint64(raw[48:56])}
-	copy(admission.Operation[:], raw[16:48])
-	copy(admission.CatalogDigest[:], raw[56:88])
-	copy(admission.PlanDigest[:], raw[88:120])
-	admission.Intent = bytes.Clone(raw[planAdmissionHeaderSize : len(raw)-planAdmissionDigestSize])
+	admission := PlanAdmission{CatalogGeneration: binary.LittleEndian.Uint64(body[48:56])}
+	copy(admission.Operation[:], body[16:48])
+	copy(admission.CatalogDigest[:], body[56:88])
+	copy(admission.PlanDigest[:], body[88:120])
+	admission.Intent = bytes.Clone(body[planAdmissionHeaderSize:])
 	if !validPlanAdmission(admission) {
 		return PlanAdmission{}, ErrPlanAdmission
 	}

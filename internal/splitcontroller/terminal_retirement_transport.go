@@ -272,66 +272,42 @@ func (client *TerminalRetirementClient) Retire(
 }
 
 func appendTerminalRetirement(dst []byte, value TerminalRetirement) []byte {
-	start := len(dst)
-	dst = append(dst, make([]byte, terminalRetirementRequestBytes)...)
-	raw := dst[start:]
-	copy(raw[:8], terminalRetirementRequestMagic[:])
-	copy(raw[8:40], value.Operation[:])
-	copy(raw[40:72], value.PlanDigest[:])
-	binary.LittleEndian.PutUint64(raw[72:80], value.CatalogGeneration)
-	copy(raw[80:112], value.CatalogDigest[:])
-	copy(raw[112:144], value.Proof[:])
-	hash := sha256.New()
-	_, _ = hash.Write(terminalRetirementDomain)
-	_, _ = hash.Write(raw[:144])
-	_ = hash.Sum(raw[144:144])
-	return dst
+	return sealMagicEnvelope(dst, terminalRetirementRequestMagic, terminalRetirementRequestBytes,
+		terminalRetirementDomain, func(raw []byte) {
+			copy(raw[8:40], value.Operation[:])
+			copy(raw[40:72], value.PlanDigest[:])
+			binary.LittleEndian.PutUint64(raw[72:80], value.CatalogGeneration)
+			copy(raw[80:112], value.CatalogDigest[:])
+			copy(raw[112:144], value.Proof[:])
+		})
 }
 
 func openTerminalRetirement(raw []byte) (TerminalRetirement, error) {
-	var result TerminalRetirement
-	if len(raw) != terminalRetirementRequestBytes || !bytes.Equal(raw[:8], terminalRetirementRequestMagic[:]) {
-		return result, ErrSplitOperationRetirement
+	body, ok := verifyMagicEnvelope(raw, terminalRetirementRequestMagic, terminalRetirementRequestBytes, terminalRetirementDomain)
+	if !ok {
+		return TerminalRetirement{}, ErrSplitOperationRetirement
 	}
-	copy(result.Operation[:], raw[8:40])
-	copy(result.PlanDigest[:], raw[40:72])
-	result.CatalogGeneration = binary.LittleEndian.Uint64(raw[72:80])
-	copy(result.CatalogDigest[:], raw[80:112])
-	copy(result.Proof[:], raw[112:144])
-	hash := sha256.New()
-	_, _ = hash.Write(terminalRetirementDomain)
-	_, _ = hash.Write(raw[:144])
-	var digest [32]byte
-	_ = hash.Sum(digest[:0])
-	if !validTerminalRetirement(result) || !bytes.Equal(digest[:], raw[144:]) {
+	var result TerminalRetirement
+	copy(result.Operation[:], body[8:40])
+	copy(result.PlanDigest[:], body[40:72])
+	result.CatalogGeneration = binary.LittleEndian.Uint64(body[72:80])
+	copy(result.CatalogDigest[:], body[80:112])
+	copy(result.Proof[:], body[112:144])
+	if !validTerminalRetirement(result) {
 		return TerminalRetirement{}, ErrSplitOperationRetirement
 	}
 	return result, nil
 }
 
 func appendTerminalRetirementResponse(dst []byte, value TerminalRetirement) []byte {
-	start := len(dst)
-	dst = append(dst, make([]byte, terminalRetirementResponseBytes)...)
-	raw := dst[start:]
-	copy(raw[:8], terminalRetirementResponseMagic[:])
-	copy(raw[8:40], value.Operation[:])
-	copy(raw[40:72], value.Proof[:])
-	hash := sha256.New()
-	_, _ = hash.Write(terminalRetirementDomain)
-	_, _ = hash.Write(raw[:72])
-	_ = hash.Sum(raw[72:72])
-	return dst
+	return sealMagicEnvelope(dst, terminalRetirementResponseMagic, terminalRetirementResponseBytes,
+		terminalRetirementDomain, func(raw []byte) {
+			copy(raw[8:40], value.Operation[:])
+			copy(raw[40:72], value.Proof[:])
+		})
 }
 
 func validTerminalRetirementResponse(raw []byte, value TerminalRetirement) bool {
-	if len(raw) != terminalRetirementResponseBytes || !bytes.Equal(raw[:8], terminalRetirementResponseMagic[:]) ||
-		!bytes.Equal(raw[8:40], value.Operation[:]) || !bytes.Equal(raw[40:72], value.Proof[:]) {
-		return false
-	}
-	hash := sha256.New()
-	_, _ = hash.Write(terminalRetirementDomain)
-	_, _ = hash.Write(raw[:72])
-	var digest [32]byte
-	_ = hash.Sum(digest[:0])
-	return bytes.Equal(digest[:], raw[72:])
+	body, ok := verifyMagicEnvelope(raw, terminalRetirementResponseMagic, terminalRetirementResponseBytes, terminalRetirementDomain)
+	return ok && bytes.Equal(body[8:40], value.Operation[:]) && bytes.Equal(body[40:72], value.Proof[:])
 }

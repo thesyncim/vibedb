@@ -13,8 +13,8 @@ func ValidateReplicatedCoordinatorAuthorityWitnesses(payload []byte) error {
 	}
 	if equal4(payload[:4], coordinatorMagic) {
 		var scratch [MaxInlineTargets]TransactionTargetRef
-		record, err := OpenCoordinatorInto(payload, scratch[:])
-		if err != nil || !canonicalCoordinatorBytes(payload) {
+		record, err := openInlineCoordinatorCanonical(payload, scratch[:])
+		if err != nil {
 			return ErrCorrupt
 		}
 		for index := range record.Targets {
@@ -55,10 +55,10 @@ func (s ManifestSegmentSequence) ValidateAuthorityWitnesses() error {
 	return nil
 }
 
-// manifestSegmentAuthorityWitnessesPresent accepts only a page already opened
-// by the canonical sequence decoder. Reusing its exact self-delimiting entry
-// lengths avoids reconstructing identities or allocating target scratch.
-func manifestSegmentAuthorityWitnessesPresent(raw []byte) bool {
+// visitManifestSegmentEntries walks an already validated canonical VTM1 page
+// using its self-delimiting entry lengths without reconstructing identities or
+// allocating target scratch.
+func visitManifestSegmentEntries(raw []byte, visit func(entry []byte) bool) bool {
 	if len(raw) < manifestSegmentHeaderBytes+manifestEntryFixedBytes+4 {
 		return false
 	}
@@ -69,7 +69,7 @@ func manifestSegmentAuthorityWitnessesPresent(raw []byte) bool {
 			return false
 		}
 		entry := raw[cursor:]
-		if binary.LittleEndian.Uint64(entry[64:72])|binary.LittleEndian.Uint64(entry[72:80]) == 0 {
+		if !visit(entry) {
 			return false
 		}
 		cursor += manifestEntryFixedBytes + int(entry[1]) + int(entry[3])
@@ -78,4 +78,10 @@ func manifestSegmentAuthorityWitnessesPresent(raw []byte) bool {
 		}
 	}
 	return cursor == end
+}
+
+func manifestSegmentAuthorityWitnessesPresent(raw []byte) bool {
+	return visitManifestSegmentEntries(raw, func(entry []byte) bool {
+		return binary.LittleEndian.Uint64(entry[64:72])|binary.LittleEndian.Uint64(entry[72:80]) != 0
+	})
 }

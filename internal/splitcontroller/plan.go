@@ -6,6 +6,7 @@ import (
 	"errors"
 	"hash"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/autosplit"
@@ -382,46 +383,61 @@ func reconstructSourceManifest(split *autosplit.SplitPlan) (*distribution.Manife
 		return nil, ErrInvalidPlan
 	}
 	target := split.Manifest()
-	start := findShardStartOrdinal(target, split.Source.Range.Start)
-	if start < 0 || start+int(split.ChildCount) > target.ShardCount() {
-		return nil, ErrTopologyConflict
-	}
-	for child := 0; child < int(split.ChildCount); child++ {
-		identity, ok := split.ChildIdentity(child)
-		descriptor, descriptorOK := split.Child(child)
-		metadata, metadataOK := target.ShardMetadataAt(start + child)
-		if !ok || !descriptorOK || !metadataOK || metadata.ID != identity.Shard ||
-			metadata.AllocationGeneration != identity.AllocationGeneration ||
-			metadata.Range != identity.Range || metadata.Epoch != identity.OwnershipEpoch ||
-			!target.ShardLeadersEqual(start+child, descriptor.Leaders) {
+	var children [autosplit.MaxSplitChildren]autosplit.SplitChild
+	for i := 0; i < int(split.ChildCount); i++ {
+		child, ok := split.Child(i)
+		if !ok {
 			return nil, ErrTopologyConflict
 		}
+		children[i] = child
 	}
+	return buildSourceManifestFromChildren(target, split.Source, children[:split.ChildCount], ErrTopologyConflict)
+}
 
-	shards := make([]distribution.Shard, 0, target.ShardCount()-int(split.ChildCount)+1)
+func buildSourceManifestFromChildren(
+	target *distribution.Manifest,
+	source autosplit.SourceIdentity,
+	children []autosplit.SplitChild,
+	errSentinel error,
+) (*distribution.Manifest, error) {
+	start := findShardStartOrdinal(target, source.Range.Start)
+	if start < 0 || start+len(children) > target.ShardCount() {
+		return nil, errSentinel
+	}
+	var retainedLeaders []distribution.EndpointID
+	for index, child := range children {
+		shard, ok := target.ShardInfo(start + index)
+		if !ok || shard.ID != child.Shard ||
+			shard.AllocationGeneration != child.AllocationGeneration ||
+			shard.Range != child.Range || shard.Epoch != child.OwnershipEpoch ||
+			!slices.Equal(shard.Leaders, child.Leaders) {
+			return nil, errSentinel
+		}
+		if child.Retained {
+			retainedLeaders = child.Leaders
+		}
+	}
+	if len(retainedLeaders) == 0 {
+		return nil, errSentinel
+	}
+	shards := make([]distribution.Shard, 0, target.ShardCount()-len(children)+1)
 	for ordinal := 0; ordinal < start; ordinal++ {
 		shard, _ := target.ShardInfo(ordinal)
 		shards = append(shards, shard)
 	}
-	retained, ok := split.Child(int(split.RetainedChild))
-	if !ok || len(retained.Leaders) == 0 {
-		return nil, ErrTopologyConflict
-	}
 	shards = append(shards, distribution.Shard{
-		ID: split.Source.Shard, AllocationGeneration: split.Source.AllocationGeneration,
-		Range: split.Source.Range, Leaders: retained.Leaders, Epoch: split.Source.OwnershipEpoch,
+		ID: source.Shard, AllocationGeneration: source.AllocationGeneration,
+		Range: source.Range, Leaders: retainedLeaders, Epoch: source.OwnershipEpoch,
 	})
-	for ordinal := start + int(split.ChildCount); ordinal < target.ShardCount(); ordinal++ {
+	for ordinal := start + len(children); ordinal < target.ShardCount(); ordinal++ {
 		shard, _ := target.ShardInfo(ordinal)
 		shards = append(shards, shard)
 	}
-	source, err := distribution.NewManifest(
-		split.Source.Distribution, split.Source.RoutingVersion, shards,
-	)
+	manifest, err := distribution.NewManifest(source.Distribution, source.RoutingVersion, shards)
 	if err != nil {
-		return nil, errors.Join(ErrTopologyConflict, err)
+		return nil, errors.Join(errSentinel, err)
 	}
-	return source, nil
+	return manifest, nil
 }
 
 // findShardStartOrdinal locates the shard starting at startPoint using O(log N)

@@ -1,7 +1,6 @@
 package rangesplit
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -41,6 +40,33 @@ func AppendTailBatch(dst []byte, batch TailBatch) ([]byte, error) {
 	return AppendTailBatchWithWorkspace(dst, batch, &TailBatchCodecWorkspace{})
 }
 
+func visitTailBatchHeader(c *frameCodec, batch *TailBatch) {
+	c.at(16)
+	c.u8(&batch.Child)
+	c.zero(7)
+	c.u64(&batch.Applied)
+	c.u64(&batch.Term)
+	c.u64(&batch.TransitionCount)
+	c.u64(&batch.Operations)
+	c.u64(&batch.Bytes)
+	c.u64(&batch.BeforeOwnershipEpoch)
+	c.u64(&batch.AfterOwnershipEpoch)
+	c.u64(&batch.BeforeRoutingVersion)
+	c.u64(&batch.AfterRoutingVersion)
+	c.u64(&batch.BeforeRouteGeneration)
+	c.u64(&batch.AfterRouteGeneration)
+	c.digest(&batch.PlanDigest)
+	c.digest(&batch.PlacementDigest)
+	c.digest(&batch.TranslationDigest)
+	c.digest(&batch.Digest)
+	c.digest(&batch.PreviousEntryDigest)
+	c.digest(&batch.EntryDigest)
+	c.digest(&batch.BeforeDataChainDigest)
+	c.digest(&batch.AfterDataChainDigest)
+	c.digest(&batch.SourceBaseDigest)
+	c.digest(&batch.ChildBaseDigest)
+}
+
 // AppendTailBatchWithWorkspace appends one canonical child-local batch. Only
 // the operations for this child cross the wire; TransitionCount and the global
 // TranslationDigest retain the exact source-entry proof without duplicating
@@ -62,32 +88,12 @@ func AppendTailBatchWithWorkspace(
 		return dst, ErrTailBatchWire
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
-	frame := dst[start:]
-	clear(frame[:tailBatchWireHeaderBytes])
-	copy(frame[:8], tailBatchWireMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], tailBatchWireFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], tailBatchWireHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
-	frame[16] = batch.Child
-	values := [...]uint64{
-		batch.Applied, batch.Term, batch.TransitionCount, batch.Operations, batch.Bytes,
-		batch.BeforeOwnershipEpoch, batch.AfterOwnershipEpoch,
-		batch.BeforeRoutingVersion, batch.AfterRoutingVersion,
-		batch.BeforeRouteGeneration, batch.AfterRouteGeneration,
-	}
-	for index, value := range values {
-		binary.LittleEndian.PutUint64(frame[24+index*8:], value)
-	}
-	digests := [...][sha256.Size]byte{
-		batch.PlanDigest, batch.PlacementDigest, batch.TranslationDigest, batch.Digest,
-		batch.PreviousEntryDigest, batch.EntryDigest, batch.BeforeDataChainDigest,
-		batch.AfterDataChainDigest, batch.SourceBaseDigest, batch.ChildBaseDigest,
-	}
-	for index := range digests {
-		copy(frame[112+index*sha256.Size:], digests[index][:])
-	}
+	dst, frame := allocFrame(dst, total)
+	putFrameHeader(frame, tailBatchWireMagic, tailBatchWireFormat, tailBatchWireHeaderBytes, uint32(total))
+	c := newEncoder(frame)
+	visitTailBatchHeader(&c, &batch)
 	binary.LittleEndian.PutUint32(frame[432:436], uint32(operationBytes))
+	clear(frame[436:440])
 	at := tailBatchWireHeaderBytes
 	iterator := batch.Iterator()
 	for iterator.Next() {
@@ -103,7 +109,7 @@ func AppendTailBatchWithWorkspace(
 	if iterator.wireInvalid || at != len(frame)-sha256.Size {
 		return dst[:start], ErrTailBatchWire
 	}
-	workspace.wireDigest(frame[:at])
+	sealFrameDigest(&workspace.hasher, &workspace.digest, tailBatchWireDomain, frame[:at])
 	copy(frame[at:], workspace.digest[:])
 	return dst, nil
 }
@@ -119,52 +125,33 @@ func OpenTailBatchWithWorkspace(
 	raw []byte,
 	workspace *TailBatchCodecWorkspace,
 ) (TailBatch, error) {
-	if workspace == nil || len(raw) < tailBatchWireHeaderBytes+sha256.Size ||
-		len(raw) > MaxTailBatchWireBytes || !bytes.Equal(raw[:8], tailBatchWireMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != tailBatchWireFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != tailBatchWireHeaderBytes ||
-		uint64(binary.LittleEndian.Uint32(raw[12:16])) != uint64(len(raw)) ||
-		!allChildArtifactZero(raw[17:24]) || !allChildArtifactZero(raw[436:440]) {
-		return TailBatch{}, ErrTailBatchWire
-	}
-	workspace.wireDigest(raw[:len(raw)-sha256.Size])
-	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
+	if workspace == nil || !validFrameHeader(raw, tailBatchWireMagic, tailBatchWireFormat, tailBatchWireHeaderBytes,
+		tailBatchWireHeaderBytes+sha256.Size, MaxTailBatchWireBytes) ||
+		!allChildArtifactZero(raw[436:440]) ||
+		!verifyFrameDigest(&workspace.hasher, &workspace.digest, tailBatchWireDomain, raw) {
 		return TailBatch{}, ErrTailBatchWire
 	}
 	operationBytes := uint64(binary.LittleEndian.Uint32(raw[432:436]))
 	if operationBytes != uint64(len(raw)-tailBatchWireHeaderBytes-sha256.Size) {
 		return TailBatch{}, ErrTailBatchWire
 	}
-	values := [11]uint64{}
-	for index := range values {
-		values[index] = binary.LittleEndian.Uint64(raw[24+index*8:])
-	}
 	batch := TailBatch{
-		Child: raw[16], Applied: values[0], Term: values[1],
-		TransitionCount: values[2], Operations: values[3], Bytes: values[4],
-		BeforeOwnershipEpoch: values[5], AfterOwnershipEpoch: values[6],
-		BeforeRoutingVersion: values[7], AfterRoutingVersion: values[8],
-		BeforeRouteGeneration: values[9], AfterRouteGeneration: values[10],
 		wireOperations: raw[tailBatchWireHeaderBytes : len(raw)-sha256.Size : len(raw)-sha256.Size],
 		wireEncoded:    true, translated: true,
 	}
-	copy(batch.PlanDigest[:], raw[112:144])
-	copy(batch.PlacementDigest[:], raw[144:176])
-	copy(batch.TranslationDigest[:], raw[176:208])
-	copy(batch.Digest[:], raw[208:240])
-	copy(batch.PreviousEntryDigest[:], raw[240:272])
-	copy(batch.EntryDigest[:], raw[272:304])
-	copy(batch.BeforeDataChainDigest[:], raw[304:336])
-	copy(batch.AfterDataChainDigest[:], raw[336:368])
-	copy(batch.SourceBaseDigest[:], raw[368:400])
-	copy(batch.ChildBaseDigest[:], raw[400:432])
-	if !validTailBatchWireIdentity(batch) {
+	c := newDecoder(raw)
+	visitTailBatchHeader(&c, &batch)
+	if !c.ok || !validTailBatchWireIdentity(batch) {
 		return TailBatch{}, ErrTailBatchWire
 	}
 	if measured, err := measureTailBatchOperations(batch); err != nil || measured != int(operationBytes) {
 		return TailBatch{}, errors.Join(ErrTailBatchWire, err)
 	}
 	return batch, nil
+}
+
+func (workspace *TailBatchCodecWorkspace) wireDigest(raw []byte) {
+	sealFrameDigest(&workspace.hasher, &workspace.digest, tailBatchWireDomain, raw)
 }
 
 func validTailBatchWireIdentity(batch TailBatch) bool {
@@ -176,7 +163,7 @@ func validTailBatchWireIdentity(batch TailBatch) bool {
 		batch.BeforeDataChainDigest != ([sha256.Size]byte{}) &&
 		batch.AfterDataChainDigest != ([sha256.Size]byte{}) &&
 		batch.SourceBaseDigest != ([sha256.Size]byte{}) && batch.ChildBaseDigest != ([sha256.Size]byte{}) &&
-		batch.Applied > 0 && batch.Applied < math.MaxUint64 && batch.Term > 0 && batch.Term < math.MaxUint64 &&
+		validAppliedTerm(batch.Applied, batch.Term) &&
 		batch.TransitionCount <= replication.MaxMutations && batch.Operations <= batch.TransitionCount &&
 		batch.Bytes <= replication.MaxCommandBytes && validTailBatchCoordinates(batch)
 }
@@ -205,14 +192,4 @@ func measureTailBatchOperations(batch TailBatch) (int, error) {
 		return 0, ErrTailBatchWire
 	}
 	return int(encoded), nil
-}
-
-func (workspace *TailBatchCodecWorkspace) wireDigest(raw []byte) {
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	workspace.hasher.Reset()
-	_, _ = workspace.hasher.Write(tailBatchWireDomain)
-	_, _ = workspace.hasher.Write(raw)
-	_ = workspace.hasher.Sum(workspace.digest[:0])
 }

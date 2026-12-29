@@ -395,13 +395,11 @@ func (j *Journal) replayCoordinatorStage(raw []byte, record CoordinatorRecord) e
 		}
 		return nil
 	}
-	rec := &journalRecord{
-		status: Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
+	j.insertCoordinatorLocked(
+		Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
 			CoordinatorState: record.State},
-		stage: bytes.Clone(raw),
-	}
-	rec.renewRecoveryLocked(journalNow())
-	j.coordinators.set(record.ID, rec)
+		raw, ManifestDescriptor{}, false, 0,
+	)
 	return nil
 }
 
@@ -409,51 +407,15 @@ func (j *Journal) replayManifestSegment(id ID, raw []byte, page ManifestPage) er
 	if id.IsZero() {
 		return ErrCorrupt
 	}
-	coordinator := j.coordinators.getOrZero(id)
-	if coordinator == nil || !coordinator.hasManifest ||
-		coordinator.status.CoordinatorState != CoordinatorStaging {
-		return ErrCorrupt
+	dup, err := j.validateManifestSegmentAppendLocked(id, raw, page, j.manifestBytes, ErrCorrupt)
+	if err != nil {
+		return err
 	}
-	manifest := j.manifests.getOrZero(id)
-	if manifest == nil {
-		manifest = &journalManifest{}
-		j.manifests.set(id, manifest)
-	}
-	index := uint64(page.Segment.Index)
-	segmentCount := uint64(len(manifest.segments))
-	if index < segmentCount {
-		if !bytes.Equal(manifest.segments[int(index)], raw) {
-			return ErrJournalConflict
-		}
+	if dup {
 		return nil
 	}
-	if index != segmentCount ||
-		page.Segment.FirstTarget != manifest.targetCount ||
-		!manifest.pageWithinDescriptor(page, len(raw), coordinator.manifest) {
-		return ErrCorrupt
-	}
-	if j.manifestBytes > MaxActiveManifestBytes ||
-		uint64(len(raw)) > MaxActiveManifestBytes-j.manifestBytes {
-		return ErrTooLarge
-	}
-	first := &page.Targets[0]
-	if manifest.targetCount != 0 && compareIdentityBytes(
-		manifest.lastDistribution[:manifest.lastDistributionLen],
-		manifest.lastShard[:manifest.lastShardLen],
-		first.Distribution, first.Shard,
-	) >= 0 {
-		return ErrCorrupt
-	}
 	last := &page.Targets[len(page.Targets)-1]
-	copy(manifest.lastDistribution[:], last.Distribution)
-	copy(manifest.lastShard[:], last.Shard)
-	manifest.lastDistributionLen = uint8(len(last.Distribution))
-	manifest.lastShardLen = uint8(len(last.Shard))
-	manifest.chain = appendManifestChain(manifest.chain, page.Segment.Index, page.Segment.Digest)
-	manifest.targetCount += uint64(page.Segment.TargetCount)
-	manifest.encodedBytes += uint64(len(raw))
-	manifest.segments = append(manifest.segments, bytes.Clone(raw))
-	j.manifestBytes += uint64(len(raw))
+	j.appendManifestSegmentLocked(id, raw, page.Segment.Index, page.Segment.TargetCount, page.Segment.Digest, last.Distribution, last.Shard)
 	return nil
 }
 
@@ -470,16 +432,11 @@ func (j *Journal) replayManifestCoordinatorStage(
 		}
 		return nil
 	}
-	rec := &journalRecord{
-		status: Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
+	j.insertCoordinatorLocked(
+		Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
 			CoordinatorState: record.State},
-		stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true,
-	}
-	rec.renewRecoveryLocked(journalNow())
-	j.coordinators.set(record.ID, rec)
-	if j.manifests.getOrZero(record.ID) == nil {
-		j.manifests.set(record.ID, &journalManifest{})
-	}
+		raw, record.Manifest, true, 0,
+	)
 	return nil
 }
 
@@ -499,8 +456,7 @@ func (j *Journal) replayManifestCoordinatorSeal(
 	if next == CoordinatorCommitted && j.manifestDescriptor(id) != descriptor {
 		return ErrCorrupt
 	}
-	record.status.Revision = revision
-	record.status.CoordinatorState = next
+	j.advanceCoordinatorLocked(id, next, false, false)
 	return nil
 }
 
@@ -545,11 +501,7 @@ func (j *Journal) replayCoordinatorTransition(id ID, revision uint64, next Coord
 		!record.status.CoordinatorState.CanTransitionTo(next) {
 		return ErrCorrupt
 	}
-	record.status.Revision = revision
-	record.status.CoordinatorState = next
-	if next == CoordinatorRetired {
-		j.releaseManifestLocked(id)
-	}
+	j.advanceCoordinatorLocked(id, next, false, false)
 	return nil
 }
 
@@ -575,11 +527,7 @@ func (j *Journal) replayTargetTransition(id ID, revision uint64, next TargetStat
 		!record.status.TargetState.CanTransitionTo(next) {
 		return ErrCorrupt
 	}
-	record.status.Revision = revision
-	record.status.TargetState = next
-	if next == TargetAborted || next == TargetReleased {
-		j.removeBarrierLocked(id)
-	}
+	j.advanceTargetLocked(id, next, false)
 	return nil
 }
 

@@ -3,7 +3,6 @@ package splitcontroller
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -118,25 +117,11 @@ var _ SourceCaptureActivationProposer = (*RF3SourceCaptureActivationProposer)(ni
 // capture is admitted on the parent route while prune runs after cutover on the
 // retained child's advanced route generation.
 func SourceCaptureClientID(operation OperationID) replication.ID128 {
-	var input [len("vibedb/split-controller/source-capture-client\x00") + sha256.Size]byte
-	copy(input[:], sourceCaptureClientDomain)
-	copy(input[len(sourceCaptureClientDomain):], operation[:])
-	sum := sha256.Sum256(input[:])
-	var id replication.ID128
-	copy(id[:], sum[:len(id)])
-	return id
+	return derivedClientID(sourceCaptureClientDomain, operation)
 }
 
 // SourceCaptureTenant returns the printable operation-scoped activation
 // authority. It is stable across source leader replacement.
 func SourceCaptureTenant(operation OperationID) []byte {
-	const prefix = "split-capture:"
-	const hex = "0123456789abcdef"
-	var tenant [len(prefix) + 2*sha256.Size]byte
-	copy(tenant[:], prefix)
-	for index, value := range operation {
-		tenant[len(prefix)+2*index] = hex[value>>4]
-		tenant[len(prefix)+2*index+1] = hex[value&15]
-	}
-	return tenant[:]
+	return derivedTenant("split-capture:", operation)
 }

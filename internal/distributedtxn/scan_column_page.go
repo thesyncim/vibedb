@@ -1,7 +1,6 @@
 package distributedtxn
 
 import (
-	"bytes"
 	"context"
 	"errors"
 
@@ -105,58 +104,12 @@ func (t *InteractiveTxn) ScanColumnPage(
 		return false, false, nil
 	}
 	defer t.exitOp(t.enterOp())
-	if err := ctx.Err(); err != nil {
-		return true, false, err
-	}
-	if err := t.RenewRowLocksIfDue(ctx); err != nil {
-		return true, false, err
-	}
 	page.Reset()
-	s.paged, s.covered = false, false
-
-	t.mu.Lock()
-	if err := t.checkActiveLocked(ctx); err != nil {
-		t.mu.Unlock()
+	prep, err := t.beginScanPage(ctx, groupID, prefix, c, s)
+	if err != nil {
 		return true, false, err
 	}
-	if !c.fenced {
-		c.fenced, c.fence, c.cuts = true, 0, 0
-		if t.ws != nil {
-			c.fence, c.cuts = t.ws.logPos(), len(t.ws.logCuts)
-		}
-	} else if t.ws != nil {
-		for _, cut := range t.ws.logCuts[c.cuts:] {
-			if cut < c.fence {
-				t.mu.Unlock()
-				return true, false, errScanFenceRolledBack
-			}
-		}
-		c.cuts = len(t.ws.logCuts)
-	}
-	t.touchActivityLocked()
-	p := t.coord.cfg.Participants
-	spans, readTS, readCut, txnID := t.recordsSpans(), t.readCut.ReadTS, t.readCut, t.id
-	guard := t.needsScanFenceLocked(groupID)
-	t.mu.Unlock()
-
-	var fence ScanFence
-	if guard {
-		var e error
-		fence, e = t.coord.scanValidator.CaptureScanFence(ctx, groupID)
-		if e != nil {
-			return true, false, e
-		}
-	}
-	if spans {
-		if err := p.(ReadSpanValidator).MarkReadSpan(ctx, groupID, prefix, readTS); err != nil {
-			return true, false, err
-		}
-	}
-	after := c.after
-	if len(after) == 0 {
-		after = nil
-	}
-	next, err := colPager.ScanColumnPageInto(ctx, groupID, prefix, after, columns, readCut, txnID, limit, page)
+	next, err := colPager.ScanColumnPageInto(ctx, groupID, prefix, prep.after, columns, prep.readCut, prep.txnID, limit, page)
 	if err != nil {
 		if errors.Is(err, ErrColumnPageFallback) {
 			page.Reset()
@@ -164,49 +117,15 @@ func (t *InteractiveTxn) ScanColumnPage(
 		}
 		return true, false, err
 	}
-	if len(page.Keys) > limit || len(page.Keys) != page.RowCount ||
-		len(page.Skip) != page.RowCount || len(page.NeedsRead) != page.RowCount ||
-		next != nil && (len(next) == 0 || bytes.Equal(c.after, next)) {
+	if len(page.Keys) != page.RowCount ||
+		len(page.Skip) != page.RowCount || len(page.NeedsRead) != page.RowCount {
 		return true, false, errInvalidPage
 	}
-	for _, k := range page.Keys {
-		if !bytes.HasPrefix(k, prefix) {
-			return true, false, errInvalidPage
-		}
-	}
-	if err := ctx.Err(); err != nil {
+	g, err := t.finishScanPageLocked(ctx, prep, c, s, page.Keys, next, limit)
+	if err != nil {
 		return true, false, err
 	}
-
-	t.mu.Lock()
 	defer t.mu.Unlock()
-	if err := t.checkActiveLocked(ctx); err != nil {
-		return true, false, err
-	}
-	if guard {
-		if err := t.recordFenceLocked(groupID, fence); err != nil {
-			return true, false, err
-		}
-	}
-	if t.recordsSpans() {
-		var lo []byte
-		if len(c.after) > 0 {
-			lo = c.after
-		}
-		if err := t.recordSpanLocked(groupID, prefix, lo, next); err != nil {
-			return true, false, err
-		}
-		s.covered = true
-	}
-	c.remoteDone = next == nil
-	c.after = append(c.after[:0], next...)
-
-	var g *txnGroupState
-	if t.ws != nil {
-		if idx := t.ws.findGroup(groupID); idx >= 0 {
-			g = &t.ws.groups[idx]
-		}
-	}
 	for i, k := range page.Keys {
 		if g != nil {
 			if _, shadowed := t.ws.stagedVersion(g, k, c.fence); shadowed {

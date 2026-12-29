@@ -1,6 +1,7 @@
 package distributedtxn
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"hash/crc32"
@@ -505,118 +506,13 @@ func openManifestSegment(
 	raw []byte,
 	scratch []TransactionTargetRef, identities []byte,
 ) (ManifestPage, error) {
-	if len(raw) < manifestSegmentHeaderBytes+manifestEntryFixedBytes+4 ||
-		len(raw) > ManifestSegmentBytes || !equal4(raw[:4], manifestSegmentMagic) ||
-		raw[4] != FormatVersion || raw[5] != 0 || raw[6] != 0 || raw[7] != 0 ||
-		!checksumOK(raw) {
-		return ManifestPage{}, ErrCorrupt
+	summary, targets, err := walkCanonicalManifestSegment(raw, scratch, identities, nil, true)
+	if err != nil {
+		return ManifestPage{}, err
 	}
-	index := binary.LittleEndian.Uint32(raw[8:12])
-	count := binary.LittleEndian.Uint32(raw[12:16])
-	first := binary.LittleEndian.Uint64(raw[16:24])
-	payloadBytes := binary.LittleEndian.Uint32(raw[24:28])
-	if binary.LittleEndian.Uint32(raw[28:32]) != 0 || count == 0 ||
-		uint64(count) > uint64(MaxManifestPageTargets) ||
-		uint64(payloadBytes)+manifestSegmentHeaderBytes+4 != uint64(len(raw)) ||
-		uint64(count) > uint64(cap(scratch)) {
-		return ManifestPage{}, ErrCorrupt
-	}
-	targets := scratch[:count]
-	clear(targets)
-	cursor, end := manifestSegmentHeaderBytes, len(raw)-4
-	identityCursor := 0
-	var prior TransactionTargetRef
-	distASCII, shardASCII := false, false
-	for i := range targets {
-		if end-cursor < manifestEntryFixedBytes {
-			return ManifestPage{}, ErrCorrupt
-		}
-		entry := raw[cursor:]
-		distPrefix, distSuffix := int(entry[0]), int(entry[1])
-		shardPrefix, shardSuffix := int(entry[2]), int(entry[3])
-		if entry[5] != 0 || entry[6] != 0 || entry[7] != 0 ||
-			(i == 0 && (distPrefix != 0 || shardPrefix != 0)) ||
-			distPrefix > len(prior.Distribution) || shardPrefix > len(prior.Shard) ||
-			distPrefix+distSuffix == 0 || distPrefix+distSuffix > MaxShardIdentityBytes ||
-			shardPrefix+shardSuffix == 0 || shardPrefix+shardSuffix > MaxShardIdentityBytes ||
-			end-cursor-manifestEntryFixedBytes < distSuffix+shardSuffix {
-			return ManifestPage{}, ErrCorrupt
-		}
-		cursor += manifestEntryFixedBytes
-		p := &targets[i]
-		p.State = TargetState(entry[4])
-		p.RoutingVersion = binary.LittleEndian.Uint64(entry[8:16])
-		p.AllocationGeneration = binary.LittleEndian.Uint64(entry[16:24])
-		p.OwnershipEpoch = binary.LittleEndian.Uint64(entry[24:32])
-		copy(p.MutationDigest[:], entry[32:64])
-		copy(p.AuthorityWitness[:], entry[64:80])
-		distLen := distPrefix + distSuffix
-		shardLen := shardPrefix + shardSuffix
-		if len(identities)-identityCursor < distLen+shardLen {
-			return ManifestPage{}, ErrTooLarge
-		}
-		distSuffixBytes := raw[cursor : cursor+distSuffix]
-		shardSuffixBytes := raw[cursor+distSuffix : cursor+distSuffix+shardSuffix]
-		cursor += distSuffix + shardSuffix
-		sameDist := i != 0 && distSuffix == 0 && distPrefix == len(prior.Distribution)
-		if i != 0 {
-			if sameDist {
-				order, maximal := comparePrefixShared(prior.Shard, shardPrefix, shardSuffixBytes)
-				if order >= 0 || !maximal {
-					return ManifestPage{}, ErrCorrupt
-				}
-			} else {
-				order, maximal := comparePrefixShared(prior.Distribution, distPrefix, distSuffixBytes)
-				if order > 0 || !maximal {
-					return ManifestPage{}, ErrCorrupt
-				}
-				if order == 0 {
-					shardOrder, shardMax := comparePrefixShared(prior.Shard, shardPrefix, shardSuffixBytes)
-					if shardOrder >= 0 || !shardMax {
-						return ManifestPage{}, ErrCorrupt
-					}
-				} else if shardPrefix < len(prior.Shard) && shardSuffix > 0 && prior.Shard[shardPrefix] == shardSuffixBytes[0] {
-					return ManifestPage{}, ErrCorrupt
-				}
-			}
-		}
-		distStart := identityCursor
-		shardStart := distStart + distLen
-		p.Distribution = identities[distStart:shardStart]
-		p.Shard = identities[shardStart : shardStart+shardLen]
-		copy(p.Distribution, prior.Distribution[:distPrefix])
-		copy(p.Distribution[distPrefix:], distSuffixBytes)
-		copy(p.Shard, prior.Shard[:shardPrefix])
-		copy(p.Shard[shardPrefix:], shardSuffixBytes)
-		identityCursor += distLen + shardLen
-		if !sameDist {
-			if (distPrefix == 0 || distASCII) && isASCIIBytes(distSuffixBytes) {
-				distASCII = true
-			} else if !utf8.Valid(p.Distribution) {
-				return ManifestPage{}, ErrCorrupt
-			} else {
-				distASCII = false
-			}
-		}
-		if (shardPrefix == 0 || shardASCII) && isASCIIBytes(shardSuffixBytes) {
-			shardASCII = true
-		} else if !utf8.Valid(p.Shard) {
-			return ManifestPage{}, ErrCorrupt
-		} else {
-			shardASCII = false
-		}
-		if p.validateFields() != nil {
-			return ManifestPage{}, ErrCorrupt
-		}
-		prior = *p
-	}
-	if cursor != end {
-		return ManifestPage{}, ErrCorrupt
-	}
-	digest := sha256.Sum256(raw)
 	return ManifestPage{
-		Segment: ManifestSegment{Index: index, FirstTarget: first,
-			TargetCount: count, Digest: digest, Raw: raw},
+		Segment: ManifestSegment{Index: summary.index, FirstTarget: summary.firstTarget,
+			TargetCount: summary.targetCount, Digest: summary.digest, Raw: raw},
 		Targets: targets,
 	}, nil
 }
@@ -735,10 +631,10 @@ func compareTargetIdentity(a, b TransactionTargetRef) int {
 }
 
 func compareIdentityBytes(aDist, aShard, bDist, bShard []byte) int {
-	if order := compareBytes(aDist, bDist); order != 0 {
+	if order := bytes.Compare(aDist, bDist); order != 0 {
 		return order
 	}
-	return compareBytes(aShard, bShard)
+	return bytes.Compare(aShard, bShard)
 }
 
 func equalTargetRef(a, b TransactionTargetRef) bool {

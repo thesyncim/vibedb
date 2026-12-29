@@ -71,7 +71,7 @@ func NewChildPrepareService(options ChildPrepareServiceOptions) (*ChildPrepareSe
 		preparer: options.Preparer, authorize: options.Authorize,
 		readDeadline: options.ReadDeadline, writeDeadline: options.WriteDeadline,
 		slots:  make(chan struct{}, options.MaxConcurrent),
-		budget: planAdmissionByteBudget{max: options.MaxInflightBytes},
+		budget: byteBudget{limit: options.MaxInflightBytes},
 	}, nil
 }
 
@@ -83,7 +83,7 @@ func NewChildPrepareClient(options ChildPrepareClientOptions) (*ChildPrepareClie
 	return &ChildPrepareClient{
 		opener: options.Opener, readDeadline: options.ReadDeadline, writeDeadline: options.WriteDeadline,
 		slots:  make(chan struct{}, options.MaxConcurrent),
-		budget: planAdmissionByteBudget{max: options.MaxInflightBytes},
+		budget: byteBudget{limit: options.MaxInflightBytes},
 	}, nil
 }
 

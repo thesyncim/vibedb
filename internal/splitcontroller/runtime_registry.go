@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -176,6 +175,54 @@ func (l *RuntimeStoreLease) sessionJournalPath(name string) (string, error) {
 	return filepath.Join(l.registry.rootPath, operation, name), nil
 }
 
+func writeAtomicRootFile(root *os.Root, name string, raw []byte, syncDir func(*os.Root) error) (afterReplace bool, err error) {
+	temporary, temporaryName, err := createRuntimeTemporary(root, name)
+	if err != nil {
+		return false, err
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = root.Remove(temporaryName)
+		}
+	}()
+	if err = writeRuntimeBytes(temporary, raw); err == nil {
+		err = temporary.Sync()
+	}
+	if closeErr := temporary.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return false, err
+	}
+	if err = replaceRuntimeState(root, temporaryName, name); err != nil {
+		return true, errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
+	}
+	renamed = true
+	if err = syncDir(root); err != nil {
+		return true, errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
+	}
+	return true, nil
+}
+
+func openVerifiedRootDir(path string, allowMissing bool) (*os.Root, bool, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, false, ErrRuntimeStore
+	}
+	info, err := os.Lstat(path)
+	if allowMissing && errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, errors.Join(ErrRuntimeStore, err)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, false, err
+	}
+	return root, true, nil
+}
+
 func bindRuntimeRegistryManifest(root *os.Root, manifest [sha256.Size]byte) error {
 	const name = "manifest.binding"
 	file, err := openRuntimeRegular(root, name, os.O_RDONLY, 0)
@@ -195,59 +242,19 @@ func bindRuntimeRegistryManifest(root *os.Root, manifest [sha256.Size]byte) erro
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	var raw [runtimeRegistryBindingBytes]byte
-	copy(raw[:8], runtimeBindingMagic[:])
-	binary.LittleEndian.PutUint16(raw[8:10], runtimeRegistryBindingFormat)
-	binary.LittleEndian.PutUint32(raw[12:16], runtimeRegistryBindingBytes)
-	copy(raw[16:48], manifest[:])
-	digest := sha256.New()
-	_, _ = digest.Write(runtimeBindingDomain)
-	_, _ = digest.Write(raw[:48])
-	_ = digest.Sum(raw[48:48])
-	temporary, temporaryName, err := createRuntimeTemporary(root, name)
-	if err != nil {
-		return err
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = root.Remove(temporaryName)
-		}
-	}()
-	if err = writeRuntimeBytes(temporary, raw[:]); err == nil {
-		err = temporary.Sync()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err = replaceRuntimeState(root, temporaryName, name); err != nil {
-		return err
-	}
-	renamed = true
-	if err = syncRuntimeRoot(root); err != nil {
-		return errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
-	}
-	return nil
+	var buf [runtimeRegistryBindingBytes]byte
+	raw := sealFixedEnvelope(buf[:0], runtimeBindingMagic, runtimeRegistryBindingFormat, 0,
+		runtimeRegistryBindingBytes, runtimeBindingDomain, func(body []byte) {
+			copy(body[16:48], manifest[:])
+		})
+	_, err = writeAtomicRootFile(root, name, raw, syncRuntimeRoot)
+	return err
 }
 
 func validRuntimeRegistryBinding(raw []byte, manifest [sha256.Size]byte) bool {
-	if len(raw) != runtimeRegistryBindingBytes ||
-		!bytes.Equal(raw[:8], runtimeBindingMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != runtimeRegistryBindingFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != 0 ||
-		binary.LittleEndian.Uint32(raw[12:16]) != runtimeRegistryBindingBytes ||
-		!bytes.Equal(raw[16:48], manifest[:]) {
-		return false
-	}
-	digest := sha256.New()
-	_, _ = digest.Write(runtimeBindingDomain)
-	_, _ = digest.Write(raw[:48])
-	var computed [sha256.Size]byte
-	_ = digest.Sum(computed[:0])
-	return bytes.Equal(raw[48:], computed[:])
+	body, ok := verifyFixedEnvelope(raw, runtimeBindingMagic, runtimeRegistryBindingFormat, 0,
+		runtimeRegistryBindingBytes, runtimeRegistryBindingBytes, runtimeBindingDomain)
+	return ok && bytes.Equal(body[16:48], manifest[:])
 }
 
 // Acquire returns a reference-counted lease for an exact operation. Repeated
@@ -393,23 +400,16 @@ func (r *RuntimeStoreRegistry) release(operation OperationID, store *DurableRunt
 // operation directory. Once that witness exists, Acquire and direct store
 // opening fail closed, including across a crash between marker publication and
 // directory removal. Table never runs while an operation is leased.
-func (r *RuntimeStoreRegistry) CollectTerminal(
-	ctx context.Context,
+func (r *RuntimeStoreRegistry) collectTerminal(
 	operation OperationID,
+	certify func() ([sha256.Size]byte, bool, error),
 ) (bool, error) {
-	if r == nil || ctx == nil || operation == (OperationID{}) {
-		return false, ErrRuntimeStore
-	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return false, ErrRuntimeStore
 	}
-	if findRuntimeRegistryEntry(r.active, operation) >= 0 {
-		r.mu.Unlock()
-		return false, ErrRuntimeRegistryInUse
-	}
-	if slices.Contains(r.collecting, operation) {
+	if findRuntimeRegistryEntry(r.active, operation) >= 0 || slices.Contains(r.collecting, operation) {
 		r.mu.Unlock()
 		return false, ErrRuntimeRegistryInUse
 	}
@@ -420,18 +420,12 @@ func (r *RuntimeStoreRegistry) CollectTerminal(
 		r.collecting = removeCollectingOp(r.collecting, operation)
 		r.mu.Unlock()
 	}()
-
 	terminal, err := runtimeTerminalExists(r.root, operation, r.manifest)
 	if err != nil {
 		return false, err
 	}
 	if !terminal {
-		if r.authority == nil {
-			return false, ErrRuntimeStore
-		}
-		proof, certified, certifyErr := r.authority.CertifyRuntimeTerminal(
-			ctx, operation, r.manifest,
-		)
+		proof, certified, certifyErr := certify()
 		if certifyErr != nil {
 			return false, certifyErr
 		}
@@ -448,6 +442,21 @@ func (r *RuntimeStoreRegistry) CollectTerminal(
 	return true, nil
 }
 
+func (r *RuntimeStoreRegistry) CollectTerminal(
+	ctx context.Context,
+	operation OperationID,
+) (bool, error) {
+	if r == nil || ctx == nil || operation == (OperationID{}) {
+		return false, ErrRuntimeStore
+	}
+	return r.collectTerminal(operation, func() ([sha256.Size]byte, bool, error) {
+		if r.authority == nil {
+			return [sha256.Size]byte{}, false, ErrRuntimeStore
+		}
+		return r.authority.CertifyRuntimeTerminal(ctx, operation, r.manifest)
+	})
+}
+
 // CollectCertifiedTerminal consumes a proof already authenticated by the
 // serving control protocol. It preserves the same marker-before-removal crash
 // ordering as authority-driven table without a shard-to-gateway RTT.
@@ -457,35 +466,9 @@ func (r *RuntimeStoreRegistry) CollectCertifiedTerminal(
 	if r == nil || operation == (OperationID{}) || proof == ([sha256.Size]byte{}) {
 		return false, ErrRuntimeStore
 	}
-	r.mu.Lock()
-	if r.closed || findRuntimeRegistryEntry(r.active, operation) >= 0 {
-		r.mu.Unlock()
-		return false, ErrRuntimeRegistryInUse
-	}
-	if slices.Contains(r.collecting, operation) {
-		r.mu.Unlock()
-		return false, ErrRuntimeRegistryInUse
-	}
-	r.collecting = append(r.collecting, operation)
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		r.collecting = removeCollectingOp(r.collecting, operation)
-		r.mu.Unlock()
-	}()
-	terminal, err := runtimeTerminalExists(r.root, operation, r.manifest)
-	if err != nil {
-		return false, err
-	}
-	if !terminal {
-		if err = persistRuntimeTerminal(r.root, operation, r.manifest, proof); err != nil {
-			return false, err
-		}
-	}
-	if err = removeRuntimeOperation(r.root, operation); err != nil {
-		return false, err
-	}
-	return true, nil
+	return r.collectTerminal(operation, func() ([sha256.Size]byte, bool, error) {
+		return proof, true, nil
+	})
 }
 
 // Close requires every lease to have been released. This avoids invalidating
@@ -516,18 +499,11 @@ func runtimeTerminalName(operation OperationID) string {
 // without acquiring execution authority or creating a runtime namespace.
 // Callers use this only with their already-authenticated operation/root cut.
 func HasRuntimeTerminalWitness(path string, operation OperationID, manifest [sha256.Size]byte) (bool, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || operation == (OperationID{}) || manifest == ([sha256.Size]byte{}) {
+	if operation == (OperationID{}) || manifest == ([sha256.Size]byte{}) {
 		return false, ErrRuntimeStore
 	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, errors.Join(ErrRuntimeStore, err)
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
+	root, ok, err := openVerifiedRootDir(path, true)
+	if err != nil || !ok {
 		return false, err
 	}
 	found, err := runtimeTerminalExists(root, operation, manifest)
@@ -539,18 +515,11 @@ func HasRuntimeTerminalWitness(path string, operation OperationID, manifest [sha
 // binding solely to check for a terminal marker; callers must not use this
 // absence check to grant execution or reclaim an active admission.
 func HasBoundRuntimeTerminalWitness(path string, operation OperationID) (bool, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || operation == (OperationID{}) {
+	if operation == (OperationID{}) {
 		return false, ErrRuntimeStore
 	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, errors.Join(ErrRuntimeStore, err)
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
+	root, ok, err := openVerifiedRootDir(path, true)
+	if err != nil || !ok {
 		return false, err
 	}
 	defer root.Close()
@@ -618,64 +587,25 @@ func persistRuntimeTerminal(
 	if exists, err := runtimeTerminalExists(root, operation, manifest); err != nil || exists {
 		return err
 	}
-	var raw [runtimeTerminalBytes]byte
-	copy(raw[:8], runtimeTerminalMagic[:])
-	binary.LittleEndian.PutUint16(raw[8:10], runtimeTerminalFormat)
-	binary.LittleEndian.PutUint32(raw[12:16], runtimeTerminalBytes)
-	copy(raw[16:48], operation[:])
-	copy(raw[48:80], manifest[:])
-	copy(raw[80:112], proof[:])
-	digest := sha256.New()
-	_, _ = digest.Write(runtimeTerminalDomain)
-	_, _ = digest.Write(raw[:112])
-	_ = digest.Sum(raw[112:112])
-	temporary, temporaryName, err := createRuntimeTemporary(root, name)
-	if err != nil {
-		return err
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = root.Remove(temporaryName)
-		}
-	}()
-	if err = writeRuntimeBytes(temporary, raw[:]); err == nil {
-		err = temporary.Sync()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err = replaceRuntimeState(root, temporaryName, name); err != nil {
-		return err
-	}
-	renamed = true
-	if err = syncRuntimeRoot(root); err != nil {
-		return errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
-	}
-	return nil
+	var buf [runtimeTerminalBytes]byte
+	raw := sealFixedEnvelope(buf[:0], runtimeTerminalMagic, runtimeTerminalFormat, 0,
+		runtimeTerminalBytes, runtimeTerminalDomain, func(body []byte) {
+			copy(body[16:48], operation[:])
+			copy(body[48:80], manifest[:])
+			copy(body[80:112], proof[:])
+		})
+	_, err := writeAtomicRootFile(root, name, raw, syncRuntimeRoot)
+	return err
 }
 
 func validRuntimeTerminal(
 	raw []byte, operation OperationID, manifest [sha256.Size]byte,
 ) bool {
 	var zero [sha256.Size]byte
-	if len(raw) != runtimeTerminalBytes || !bytes.Equal(raw[:8], runtimeTerminalMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != runtimeTerminalFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != 0 ||
-		binary.LittleEndian.Uint32(raw[12:16]) != runtimeTerminalBytes ||
-		!bytes.Equal(raw[16:48], operation[:]) || !bytes.Equal(raw[48:80], manifest[:]) ||
-		bytes.Equal(raw[80:112], zero[:]) {
-		return false
-	}
-	digest := sha256.New()
-	_, _ = digest.Write(runtimeTerminalDomain)
-	_, _ = digest.Write(raw[:112])
-	var computed [sha256.Size]byte
-	_ = digest.Sum(computed[:0])
-	return bytes.Equal(raw[112:], computed[:])
+	body, ok := verifyFixedEnvelope(raw, runtimeTerminalMagic, runtimeTerminalFormat, 0,
+		runtimeTerminalBytes, runtimeTerminalBytes, runtimeTerminalDomain)
+	return ok && bytes.Equal(body[16:48], operation[:]) &&
+		bytes.Equal(body[48:80], manifest[:]) && !bytes.Equal(body[80:112], zero[:])
 }
 
 func removeRuntimeOperation(root *os.Root, operation OperationID) error {

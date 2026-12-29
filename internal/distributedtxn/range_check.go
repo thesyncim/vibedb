@@ -72,8 +72,7 @@ func RangeCheckBytes(c RangeCheck) int {
 
 // RangeCheckCountBytes is the size of the count prefix of n checks.
 func RangeCheckCountBytes(n int) int {
-	var buf [binary.MaxVarintLen64]byte
-	return binary.PutUvarint(buf[:], uint64(n))
+	return uvarintEncodedLen(uint64(n))
 }
 
 const rangeRowDomainText = "vibedb/range-check/row\x00"

@@ -1,7 +1,6 @@
 package rangesplit
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -262,6 +261,43 @@ func AppendCutoverCertificate(
 	return AppendCutoverCertificateWithWorkspace(dst, certificate, &CutoverWorkspace{})
 }
 
+func visitCutoverBody(c *frameCodec, cert *CutoverCertificate) {
+	c.at(16)
+	c.u8(&cert.childCount)
+	c.u8(&cert.retained)
+	c.zero(6)
+	c.u64(&cert.cut.Applied)
+	c.u64(&cert.cut.Term)
+	c.u64(&cert.coordinates.OwnershipEpoch)
+	c.u64(&cert.coordinates.RoutingVersion)
+	c.u64(&cert.coordinates.RouteGeneration)
+	if !c.encode {
+		cert.cut.RouteGeneration = cert.coordinates.RouteGeneration
+	}
+	c.digest(&cert.plan)
+	c.digest(&cert.placement)
+	c.digest(&cert.cut.DataChainDigest)
+	c.digest(&cert.cut.BaseDigest)
+	c.digest(&cert.cut.EntryDigest)
+	for child := range autosplit.MaxSplitChildren {
+		c.digest(&cert.childBases[child])
+	}
+	for child := range autosplit.MaxSplitChildren {
+		c.digest(&cert.sealBatches[child])
+	}
+	for child := range autosplit.MaxSplitChildren {
+		c.digest(&cert.childImages[child])
+	}
+	wall := uint64(cert.commitClock.WallTime)
+	logical := uint32(cert.commitClock.Logical)
+	c.u64(&wall)
+	c.u32(&logical)
+	if !c.encode {
+		cert.commitClock = hlc.Timestamp{WallTime: int64(wall), Logical: int32(logical)}
+	}
+	c.zero(4)
+}
+
 // AppendCutoverCertificateWithWorkspace is AppendCutoverCertificate with
 // reusable SHA state.
 func AppendCutoverCertificateWithWorkspace(
@@ -273,103 +309,39 @@ func AppendCutoverCertificateWithWorkspace(
 		certificate.computeDigest(&workspace.verify) != certificate.digest {
 		return dst, ErrCutoverCertificate
 	}
-	start := len(dst)
-	dst = append(dst, make([]byte, cutoverCertificateBytes)...)
-	appendCutoverBody(dst[start:start], certificate)
-	copy(dst[start+cutoverCertificateBody:start+cutoverCertificateBytes], certificate.digest[:])
+	dst, frame := allocFrame(dst, cutoverCertificateBytes)
+	putFrameHeader(frame, cutoverCertificateMagic, cutoverCertificateFormat, cutoverCertificateBytes, cutoverCertificateBytes)
+	c := newEncoder(frame)
+	visitCutoverBody(&c, certificate)
+	copy(frame[cutoverCertificateBody:cutoverCertificateBytes], certificate.digest[:])
 	return dst, nil
 }
 
 // OpenCutoverCertificate strictly decodes one complete certificate.
 func OpenCutoverCertificate(raw []byte) (*CutoverCertificate, error) {
-	if len(raw) != cutoverCertificateBytes ||
-		!bytes.Equal(raw[0:8], cutoverCertificateMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != cutoverCertificateFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != cutoverCertificateBytes ||
-		binary.LittleEndian.Uint32(raw[12:16]) != cutoverCertificateBytes ||
-		!allChildArtifactZero(raw[18:24]) {
+	if !validFrameHeader(raw, cutoverCertificateMagic, cutoverCertificateFormat, cutoverCertificateBytes, cutoverCertificateBytes, cutoverCertificateBytes) {
 		return nil, ErrCutoverCertificate
 	}
-	certificate := &CutoverCertificate{
-		childCount: raw[16], retained: raw[17],
-		cut: ChildArtifactSourceCut{
-			Applied:         binary.LittleEndian.Uint64(raw[24:32]),
-			Term:            binary.LittleEndian.Uint64(raw[32:40]),
-			RouteGeneration: binary.LittleEndian.Uint64(raw[56:64]),
-		},
-		coordinates: TailSourceCoordinates{
-			OwnershipEpoch:  binary.LittleEndian.Uint64(raw[40:48]),
-			RoutingVersion:  binary.LittleEndian.Uint64(raw[48:56]),
-			RouteGeneration: binary.LittleEndian.Uint64(raw[56:64]),
-		},
-	}
-	copy(certificate.plan[:], raw[64:96])
-	copy(certificate.placement[:], raw[96:128])
-	copy(certificate.cut.DataChainDigest[:], raw[128:160])
-	copy(certificate.cut.BaseDigest[:], raw[160:192])
-	copy(certificate.cut.EntryDigest[:], raw[192:224])
-	for child := 0; child < autosplit.MaxSplitChildren; child++ {
-		copy(certificate.childBases[child][:], raw[224+child*32:256+child*32])
-		copy(certificate.sealBatches[child][:], raw[320+child*32:352+child*32])
-		copy(certificate.childImages[child][:], raw[416+child*32:448+child*32])
-	}
-	certificate.commitClock = hlc.Timestamp{
-		WallTime: int64(binary.LittleEndian.Uint64(raw[512:520])),
-		Logical:  int32(binary.LittleEndian.Uint32(raw[520:524])),
-	}
-	if !allChildArtifactZero(raw[524:528]) {
-		return nil, ErrCutoverCertificate
-	}
+	certificate := &CutoverCertificate{}
+	c := newDecoder(raw)
+	visitCutoverBody(&c, certificate)
 	copy(certificate.digest[:], raw[cutoverCertificateBody:cutoverCertificateBytes])
 	var workspace CutoverVerifyWorkspace
-	if !certificate.valid() ||
+	if !c.ok || !certificate.valid() ||
 		certificate.computeDigest(&workspace) != certificate.digest {
 		return nil, ErrCutoverCertificate
 	}
 	return certificate, nil
 }
 
-func appendCutoverBody(dst []byte, certificate *CutoverCertificate) []byte {
-	start := len(dst)
-	dst = append(dst, make([]byte, cutoverCertificateBody)...)
-	frame := dst[start:]
-	copy(frame[0:8], cutoverCertificateMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], cutoverCertificateFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], cutoverCertificateBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], cutoverCertificateBytes)
-	frame[16], frame[17] = certificate.childCount, certificate.retained
-	binary.LittleEndian.PutUint64(frame[24:32], certificate.cut.Applied)
-	binary.LittleEndian.PutUint64(frame[32:40], certificate.cut.Term)
-	binary.LittleEndian.PutUint64(frame[40:48], certificate.coordinates.OwnershipEpoch)
-	binary.LittleEndian.PutUint64(frame[48:56], certificate.coordinates.RoutingVersion)
-	binary.LittleEndian.PutUint64(frame[56:64], certificate.coordinates.RouteGeneration)
-	copy(frame[64:96], certificate.plan[:])
-	copy(frame[96:128], certificate.placement[:])
-	copy(frame[128:160], certificate.cut.DataChainDigest[:])
-	copy(frame[160:192], certificate.cut.BaseDigest[:])
-	copy(frame[192:224], certificate.cut.EntryDigest[:])
-	for child := 0; child < autosplit.MaxSplitChildren; child++ {
-		copy(frame[224+child*32:256+child*32], certificate.childBases[child][:])
-		copy(frame[320+child*32:352+child*32], certificate.sealBatches[child][:])
-		copy(frame[416+child*32:448+child*32], certificate.childImages[child][:])
-	}
-	binary.LittleEndian.PutUint64(frame[512:520], uint64(certificate.commitClock.WallTime))
-	binary.LittleEndian.PutUint32(frame[520:524], uint32(certificate.commitClock.Logical))
-	return dst
-}
-
 func (certificate *CutoverCertificate) computeDigest(
 	workspace *CutoverVerifyWorkspace,
 ) [sha256.Size]byte {
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	h := workspace.hasher
-	h.Reset()
-	_, _ = h.Write(cutoverCertificateDomain)
-	encoded := appendCutoverBody(workspace.body[:0], certificate)
-	_, _ = h.Write(encoded)
-	_ = h.Sum(workspace.digest[:0])
+	frame := workspace.body[:]
+	putFrameHeader(frame, cutoverCertificateMagic, cutoverCertificateFormat, cutoverCertificateBytes, cutoverCertificateBytes)
+	c := newEncoder(frame)
+	visitCutoverBody(&c, certificate)
+	sealFrameDigest(&workspace.hasher, &workspace.digest, cutoverCertificateDomain, frame)
 	return workspace.digest
 }
 

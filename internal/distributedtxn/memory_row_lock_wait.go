@@ -110,16 +110,7 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		now := time.Now()
 		expires := now.Add(leaseTTL)
 
-		var conflict rowLockConflict
-		for _, k := range uniqueKeys {
-			sh := &lt.shards[hashLockKeyBytes(k)]
-			slot := lt.liveSlotLocked(sh, k, now)
-			if slot.conflictsWith(txnID, req.Strength) {
-				conflict = rowLockConflict{shard: sh, key: k, strength: req.Strength}
-				conflict.captureLocked(slot, txnID)
-				break
-			}
-		}
+		conflict := lt.firstConflictLocked(uniqueKeys, txnID, req.Strength, now, false)
 
 		if conflict.shard == nil {
 			for _, k := range uniqueKeys {
@@ -143,6 +134,19 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 			return RowLockResult{}, err
 		}
 	}
+}
+
+func (lt *memRowLockTable) firstConflictLocked(keys [][]byte, txnID uint64, strength RowLockStrength, now time.Time, writeGate bool) rowLockConflict {
+	for _, k := range keys {
+		sh := &lt.shards[hashLockKeyBytes(k)]
+		slot := lt.liveSlotLocked(sh, k, now)
+		if slot.conflictsWith(txnID, strength) {
+			conflict := rowLockConflict{shard: sh, key: k, strength: strength, writeGate: writeGate}
+			conflict.captureLocked(slot, txnID)
+			return conflict
+		}
+	}
+	return rowLockConflict{}
 }
 
 func (r *RowLockResult) markAllAcquired() {

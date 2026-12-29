@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"sync"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -86,7 +85,7 @@ func NewPlanAdmissionClient(options PlanAdmissionClientOptions) (*PlanAdmissionC
 	return &PlanAdmissionClient{
 		opener: options.Opener, readDeadline: options.ReadDeadline, writeDeadline: options.WriteDeadline,
 		slots:  make(chan struct{}, options.MaxConcurrent),
-		budget: planAdmissionByteBudget{max: options.MaxInflightBytes},
+		budget: byteBudget{limit: options.MaxInflightBytes},
 	}, nil
 }
 
@@ -134,10 +133,7 @@ func (client *PlanAdmissionClient) Install(
 	return nil
 }
 
-type planAdmissionByteBudget struct {
-	mu        sync.Mutex
-	used, max uint64
-}
+type planAdmissionByteBudget = byteBudget
 
 func validBoundedTransportOptions(
 	readDeadline, writeDeadline rafttransport.DeadlineFunc,
@@ -159,7 +155,7 @@ func NewPlanAdmissionService(options PlanAdmissionServiceOptions) (*PlanAdmissio
 		installer: options.Installer, authorize: options.Authorize,
 		readDeadline: options.ReadDeadline, writeDeadline: options.WriteDeadline,
 		slots:  make(chan struct{}, options.MaxConcurrent),
-		budget: planAdmissionByteBudget{max: options.MaxInflightBytes},
+		budget: byteBudget{limit: options.MaxInflightBytes},
 	}, nil
 }
 
@@ -230,25 +226,17 @@ func AppendPlanAdmissionRequest(
 		return dst, err
 	}
 	total := planAdmissionRequestHeader + len(catalogRaw) + len(admissionRaw) + planAdmissionRequestTail
-	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
-	raw := dst[start:]
-	copy(raw[:8], planAdmissionRequestMagic[:])
-	binary.LittleEndian.PutUint16(raw[8:10], planAdmissionWireFormat)
-	binary.LittleEndian.PutUint32(raw[12:16], uint32(total))
-	binary.LittleEndian.PutUint32(raw[16:20], uint32(len(catalogRaw)))
-	binary.LittleEndian.PutUint32(raw[20:24], uint32(len(admissionRaw)))
-	copy(raw[24:56], admission.Operation[:])
-	binary.LittleEndian.PutUint64(raw[56:64], admission.CatalogGeneration)
-	copy(raw[64:96], admission.CatalogDigest[:])
-	copy(raw[96:128], admission.PlanDigest[:])
-	copy(raw[planAdmissionRequestHeader:], catalogRaw)
-	copy(raw[planAdmissionRequestHeader+len(catalogRaw):], admissionRaw)
-	digest := sha256.New()
-	_, _ = digest.Write(planAdmissionRequestDomain)
-	_, _ = digest.Write(raw[:total-planAdmissionRequestTail])
-	_ = digest.Sum(raw[total-planAdmissionRequestTail : total-planAdmissionRequestTail])
-	return dst, nil
+	return sealFixedEnvelope(dst, planAdmissionRequestMagic, planAdmissionWireFormat, 0,
+		total, planAdmissionRequestDomain, func(raw []byte) {
+			binary.LittleEndian.PutUint32(raw[16:20], uint32(len(catalogRaw)))
+			binary.LittleEndian.PutUint32(raw[20:24], uint32(len(admissionRaw)))
+			copy(raw[24:56], admission.Operation[:])
+			binary.LittleEndian.PutUint64(raw[56:64], admission.CatalogGeneration)
+			copy(raw[64:96], admission.CatalogDigest[:])
+			copy(raw[96:128], admission.PlanDigest[:])
+			copy(raw[planAdmissionRequestHeader:], catalogRaw)
+			copy(raw[planAdmissionRequestHeader+len(catalogRaw):], admissionRaw)
+		}), nil
 }
 
 func openPlanAdmissionRequestHeader(raw []byte) (PlanAdmissionEnvelope, int, error) {
@@ -352,23 +340,4 @@ func validPlanAdmissionResponse(raw []byte, admission PlanAdmission) bool {
 	var tail [32]byte
 	_ = digest.Sum(tail[:0])
 	return bytes.Equal(tail[:], raw[112:])
-}
-
-func (budget *planAdmissionByteBudget) acquire(size uint64) bool {
-	budget.mu.Lock()
-	defer budget.mu.Unlock()
-	if size == 0 || size > budget.max-budget.used {
-		return false
-	}
-	budget.used += size
-	return true
-}
-
-func (budget *planAdmissionByteBudget) release(size uint64) {
-	budget.mu.Lock()
-	if size > budget.used {
-		panic("splitcontroller: plan admission byte budget underflow")
-	}
-	budget.used -= size
-	budget.mu.Unlock()
 }

@@ -124,15 +124,15 @@ func uvarintEncodedLen(v uint64) int {
 	return (bits.Len64(v|1) + 6) / 7
 }
 
-// AppendDecisionRecord encodes rec into compact binary format with delta-uvarint
-// sorted participant IDs and a CRC32C trailer, and appends it to dst.
-// Participants must be sorted and unique.
-func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
+func decisionEncodedLen(rec DecisionRecord) (int, error) {
 	if rec.TxnID == 0 || !rec.Status.valid() {
-		return nil, ErrInvalidState
+		return 0, ErrInvalidState
 	}
 	if len(rec.Participants) > MaxDecisionParticipants {
-		return nil, ErrTooLarge
+		return 0, ErrTooLarge
+	}
+	if rec.SharedClock && (rec.Status != TxnDecisionCommitted || rec.CommitTS.IsEmpty()) {
+		return 0, ErrInvalidState
 	}
 	participantsBytes := 0
 	for i, gid := range rec.Participants {
@@ -140,44 +140,28 @@ func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
 			participantsBytes += uvarintEncodedLen(gid)
 		} else {
 			if gid <= rec.Participants[i-1] {
-				return nil, ErrCorrupt
+				return 0, ErrCorrupt
 			}
 			participantsBytes += uvarintEncodedLen(gid - rec.Participants[i-1])
 		}
 	}
+	return decisionHeaderBytes + participantsBytes + decisionTrailerSize, nil
+}
 
-	totalLen := decisionHeaderBytes + participantsBytes + decisionTrailerSize
+// AppendDecisionRecord encodes rec into compact binary format with delta-uvarint
+// sorted participant IDs and a CRC32C trailer, and appends it to dst.
+// Participants must be sorted and unique.
+func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
+	totalLen, err := decisionEncodedLen(rec)
+	if err != nil {
+		return nil, err
+	}
 	start := len(dst)
 	dst = slices.Grow(dst, totalLen)
 	dst = dst[:start+totalLen]
-	buf := dst[start:]
-
-	copy(buf[0:4], decisionMagic[:])
-	buf[4] = decisionFormatVersion
-	if rec.SharedClock {
-		if rec.Status != TxnDecisionCommitted || rec.CommitTS.IsEmpty() {
-			return nil, ErrInvalidState
-		}
-		buf[4] = decisionSharedClockVersion
+	if _, err := encodeDecisionInto(dst[start:], rec); err != nil {
+		return nil, err
 	}
-	buf[5] = byte(rec.Status)
-	buf[6] = 0
-	buf[7] = 0
-	binary.LittleEndian.PutUint64(buf[8:16], rec.TxnID)
-	binary.BigEndian.PutUint64(buf[16:24], uint64(rec.CommitTS.WallTime)^(uint64(1)<<63))
-	binary.BigEndian.PutUint32(buf[24:28], uint32(rec.CommitTS.Logical)^(uint32(1)<<31))
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(len(rec.Participants)))
-
-	off := decisionHeaderBytes
-	for i, gid := range rec.Participants {
-		v := gid
-		if i > 0 {
-			v = gid - rec.Participants[i-1]
-		}
-		off += binary.PutUvarint(buf[off:], v)
-	}
-	crc := crc32.Checksum(buf[:off], castagnoli)
-	binary.LittleEndian.PutUint32(buf[off:off+4], crc)
 	return dst, nil
 }
 
@@ -615,27 +599,10 @@ func checksumCastagnoliNoEscape(p []byte) uint32 {
 // force an escape allocation. Returns ErrTooLarge if dst is smaller than the
 // encoded record.
 func encodeDecisionInto(dst []byte, rec DecisionRecord) (int, error) {
-	if rec.TxnID == 0 || !rec.Status.valid() {
-		return 0, ErrInvalidState
+	totalLen, err := decisionEncodedLen(rec)
+	if err != nil {
+		return 0, err
 	}
-	if len(rec.Participants) > MaxDecisionParticipants {
-		return 0, ErrTooLarge
-	}
-	if rec.SharedClock && (rec.Status != TxnDecisionCommitted || rec.CommitTS.IsEmpty()) {
-		return 0, ErrInvalidState
-	}
-	participantsBytes := 0
-	for i, gid := range rec.Participants {
-		if i == 0 {
-			participantsBytes += uvarintEncodedLen(gid)
-		} else {
-			if gid <= rec.Participants[i-1] {
-				return 0, ErrCorrupt
-			}
-			participantsBytes += uvarintEncodedLen(gid - rec.Participants[i-1])
-		}
-	}
-	totalLen := decisionHeaderBytes + participantsBytes + decisionTrailerSize
 	if totalLen > len(dst) {
 		return 0, ErrTooLarge
 	}

@@ -12,9 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardcontrol"
-	vibejson "github.com/thesyncim/vibejson"
 )
 
 // ShardActionRuntime reconstructs plan and observation from local durable
@@ -138,7 +136,7 @@ func (service *RemoteActionService) ExecuteAction(
 			return shardcontrol.Response{}, err
 		}
 		resultPayload := []byte(`{"accepted":true}`)
-		resultDigest := sha256.Sum256(append(request.Step[:], resultPayload...))
+		resultDigest := controlResponseDigest(request.Step, resultPayload)
 		return shardcontrol.Response{
 			Code: shardcontrol.ResultAccepted, Operation: request.Operation, Step: request.Step,
 			ResultDigest: resultDigest, Payload: resultPayload,
@@ -186,7 +184,7 @@ func (service *RemoteActionService) ExecuteAction(
 		return shardcontrol.Response{}, err
 	}
 	resultPayload := []byte(`{"accepted":true}`)
-	resultDigest := sha256.Sum256(append(request.Step[:], resultPayload...))
+	resultDigest := controlResponseDigest(request.Step, resultPayload)
 	return shardcontrol.Response{
 		Code: shardcontrol.ResultAccepted, Operation: request.Operation, Step: request.Step,
 		ResultDigest: resultDigest, Payload: resultPayload,
@@ -194,19 +192,8 @@ func (service *RemoteActionService) ExecuteAction(
 }
 
 func openRemoteStepPayload(request shardcontrol.Request) (remoteStepPayload, error) {
-	if len(request.Payload) == 0 || len(request.Payload) > MaxRemoteStepPayloadBytes {
-		return remoteStepPayload{}, ErrRemoteExecution
-	}
-	var payload remoteStepPayload
-	if err := vibejson.Unmarshal(request.Payload, &payload); err != nil {
-		return remoteStepPayload{}, err
-	}
-	canonical, err := vibejson.Marshal(&payload)
-	if err != nil {
-		return remoteStepPayload{}, err
-	}
-	canonical, err = vibejson.AppendCanonicalize(nil, canonical)
-	if err != nil || !bytes.Equal(canonical, request.Payload) ||
+	payload, err := openCanonicalVibeJSON[remoteStepPayload](request.Payload, MaxRemoteStepPayloadBytes, ErrRemoteExecution)
+	if err != nil ||
 		payload.Action != uint8(request.Action) || payload.Child != request.Child ||
 		!payload.Target.valid() || payload.Catalog == 0 || payload.CatalogDigest == ([32]byte{}) ||
 		payload.AdmissionRevision == 0 || payload.Sequence == 0 || payload.Sequence != remoteExecutionSequence(Action{
@@ -219,48 +206,18 @@ func openRemoteStepPayload(request shardcontrol.Request) (remoteStepPayload, err
 }
 
 func openRemoteWitnessObservation(payload remoteStepPayload) (Observation, error) {
-	state, err := replicatedstate.OpenState(payload.State)
+	f, err := openObservedSourceFields(
+		payload.State, payload.Serving, payload.Release,
+		payload.Artifacts, payload.Tail, payload.Certificate, payload.Prune,
+	)
 	if err != nil {
 		return Observation{}, err
 	}
-	serving, err := openWireServingState(payload.Serving)
-	if err != nil {
-		return Observation{}, err
-	}
-	release, err := openSourceRelease(payload.Release)
-	if err != nil {
-		return Observation{}, err
-	}
-	result := Observation{SourceState: state, SourceStatus: serving.Status,
-		SourceServing: serving, SourceNode: payload.SourceNode, CaptureHead: payload.CaptureHead,
-		Release: release}
-	if len(payload.Artifacts) != 0 {
-		value, openErr := rangesplit.OpenChildArtifactSet(payload.Artifacts)
-		if openErr != nil {
-			return Observation{}, openErr
-		}
-		result.Artifacts = &value
-	}
-	if len(payload.Tail) != 0 {
-		value, openErr := rangesplit.OpenTailCursor(payload.Tail)
-		if openErr != nil {
-			return Observation{}, openErr
-		}
-		result.Tail = &value
-	}
-	if len(payload.Certificate) != 0 {
-		value, openErr := rangesplit.OpenCutoverCertificate(payload.Certificate)
-		if openErr != nil {
-			return Observation{}, openErr
-		}
-		result.Certificate = value
-	}
-	if len(payload.Prune) != 0 {
-		value, openErr := rangesplit.OpenRetainedPruneCursor(payload.Prune)
-		if openErr != nil {
-			return Observation{}, openErr
-		}
-		result.Prune = value
+	result := Observation{
+		SourceState: f.state, SourceStatus: f.serving.Status,
+		SourceServing: f.serving, SourceNode: payload.SourceNode, CaptureHead: payload.CaptureHead,
+		Release: f.release, Artifacts: f.artifacts, Tail: f.tail,
+		Certificate: f.certificate, Prune: f.prune,
 	}
 	for index, stage := range payload.Stages {
 		if stage.Child >= uint8(len(result.Stages)) || index != 0 && payload.Stages[index-1].Child >= stage.Child {

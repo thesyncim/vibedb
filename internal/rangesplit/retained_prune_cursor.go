@@ -119,6 +119,48 @@ func AppendRetainedPruneCursor(
 	)
 }
 
+func visitRetainedPruneCursor(c *frameCodec, cursor *RetainedPruneCursor) {
+	c.at(16)
+	phase := byte(cursor.phase)
+	c.u8(&phase)
+	if !c.encode {
+		cursor.phase = RetainedPrunePhase(phase)
+	}
+	c.u8(&cursor.retained)
+	rel := uint16(cursor.relation)
+	c.u16(&rel)
+	if !c.encode {
+		cursor.relation = replication.RelationID(rel)
+	}
+	c.u16(&cursor.relationCount)
+	c.zero(2)
+	c.u64(&cursor.applied)
+	c.u64(&cursor.term)
+	c.u64(&cursor.ownershipEpoch)
+	c.u64(&cursor.routingVersion)
+	c.u64(&cursor.routeGeneration)
+	c.u64(&cursor.scannedRows)
+	c.u64(&cursor.scannedBytes)
+	c.u64(&cursor.deletedRows)
+	c.u64(&cursor.deletedKeyBytes)
+	c.u64(&cursor.pendingCount)
+	c.u64(&cursor.pendingKeyBytes)
+	c.u64(&cursor.pendingApplied)
+	c.u64(&cursor.remainingRows)
+	c.u64(&cursor.remainingBytes)
+	c.u64(&cursor.snapshotGeneration)
+	c.digest(&cursor.plan)
+	c.digest(&cursor.operation)
+	c.digest(&cursor.placement)
+	c.digest(&cursor.cutover)
+	c.digest(&cursor.dataChain)
+	c.digest(&cursor.base)
+	c.digest(&cursor.entry)
+	c.digest(&cursor.pending)
+	c.digest(&cursor.pendingEntry)
+	c.digest(&cursor.retainedDigest)
+}
+
 func AppendRetainedPruneCursorWithWorkspace(
 	dst []byte,
 	cursor *RetainedPruneCursor,
@@ -132,34 +174,10 @@ func AppendRetainedPruneCursorWithWorkspace(
 	if total > MaxRetainedPruneCursorBytes {
 		return dst, ErrRetainedPrune
 	}
-	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
-	frame := dst[start:]
-	copy(frame[0:8], retainedPruneCursorMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], retainedPruneCursorFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], retainedPruneCursorHeader)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
-	frame[16], frame[17] = byte(cursor.phase), cursor.retained
-	binary.LittleEndian.PutUint16(frame[18:20], uint16(cursor.relation))
-	binary.LittleEndian.PutUint16(frame[20:22], cursor.relationCount)
-	values := [...]uint64{
-		cursor.applied, cursor.term, cursor.ownershipEpoch, cursor.routingVersion,
-		cursor.routeGeneration, cursor.scannedRows, cursor.scannedBytes,
-		cursor.deletedRows, cursor.deletedKeyBytes, cursor.pendingCount,
-		cursor.pendingKeyBytes, cursor.pendingApplied, cursor.remainingRows,
-		cursor.remainingBytes, cursor.snapshotGeneration,
-	}
-	for index, value := range values {
-		binary.LittleEndian.PutUint64(frame[24+index*8:32+index*8], value)
-	}
-	digests := [...][sha256.Size]byte{
-		cursor.plan, cursor.operation, cursor.placement, cursor.cutover, cursor.dataChain,
-		cursor.base, cursor.entry, cursor.pending, cursor.pendingEntry,
-		cursor.retainedDigest,
-	}
-	for index := range digests {
-		copy(frame[144+index*32:176+index*32], digests[index][:])
-	}
+	dst, frame := allocFrame(dst, total)
+	putFrameHeader(frame, retainedPruneCursorMagic, retainedPruneCursorFormat, retainedPruneCursorHeader, uint32(total))
+	c := newEncoder(frame)
+	visitRetainedPruneCursor(&c, cursor)
 	binary.LittleEndian.PutUint32(frame[464:468], uint32(len(cursor.scanAfter)))
 	binary.LittleEndian.PutUint32(frame[468:472], uint32(len(cursor.resumeAfter)))
 	binary.LittleEndian.PutUint32(frame[472:476], uint32(len(cursor.pendingKeys)))
@@ -170,18 +188,14 @@ func AppendRetainedPruneCursorWithWorkspace(
 	if at != total-sha256.Size {
 		panic("rangesplit: retained prune cursor size diverged")
 	}
-	workspace.digestInto(frame[:at])
+	sealFrameDigest(&workspace.hasher, &workspace.digest, retainedPruneCursorDomain, frame[:at])
 	copy(frame[at:], workspace.digest[:])
 	return dst, nil
 }
 
 func OpenRetainedPruneCursor(raw []byte) (*RetainedPruneCursor, error) {
-	if len(raw) < retainedPruneCursorHeader+sha256.Size ||
-		len(raw) > MaxRetainedPruneCursorBytes ||
-		!bytes.Equal(raw[0:8], retainedPruneCursorMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != retainedPruneCursorFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != retainedPruneCursorHeader ||
-		binary.LittleEndian.Uint32(raw[12:16]) != uint32(len(raw)) ||
+	if !validFrameHeader(raw, retainedPruneCursorMagic, retainedPruneCursorFormat, retainedPruneCursorHeader,
+		retainedPruneCursorHeader+sha256.Size, MaxRetainedPruneCursorBytes) ||
 		!allChildArtifactZero(raw[22:24]) {
 		return nil, ErrRetainedPrune
 	}
@@ -193,40 +207,13 @@ func OpenRetainedPruneCursor(raw []byte) (*RetainedPruneCursor, error) {
 		return nil, ErrRetainedPrune
 	}
 	scanBytes, resumeBytes, pendingBytes := int(scanSize), int(resumeSize), int(pendingSize)
-	if retainedPruneCursorHeader+scanBytes+resumeBytes+pendingBytes+sha256.Size != len(raw) {
+	if retainedPruneCursorHeader+scanBytes+resumeBytes+pendingBytes+sha256.Size != len(raw) ||
+		!verifyFrameDigestOneshot(retainedPruneCursorDomain, raw) {
 		return nil, ErrRetainedPrune
 	}
-	var workspace RetainedPruneCursorWorkspace
-	workspace.digestInto(raw[:len(raw)-sha256.Size])
-	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
-		return nil, ErrRetainedPrune
-	}
-	values := [15]uint64{}
-	for index := range values {
-		values[index] = binary.LittleEndian.Uint64(raw[24+index*8 : 32+index*8])
-	}
-	cursor := &RetainedPruneCursor{
-		phase: RetainedPrunePhase(raw[16]), retained: raw[17],
-		relation:      replication.RelationID(binary.LittleEndian.Uint16(raw[18:20])),
-		relationCount: binary.LittleEndian.Uint16(raw[20:22]),
-		applied:       values[0], term: values[1], ownershipEpoch: values[2],
-		routingVersion: values[3], routeGeneration: values[4],
-		scannedRows: values[5], scannedBytes: values[6],
-		deletedRows: values[7], deletedKeyBytes: values[8],
-		pendingCount: values[9], pendingKeyBytes: values[10],
-		pendingApplied: values[11], remainingRows: values[12],
-		remainingBytes: values[13], snapshotGeneration: values[14],
-	}
-	copy(cursor.plan[:], raw[144:176])
-	copy(cursor.operation[:], raw[176:208])
-	copy(cursor.placement[:], raw[208:240])
-	copy(cursor.cutover[:], raw[240:272])
-	copy(cursor.dataChain[:], raw[272:304])
-	copy(cursor.base[:], raw[304:336])
-	copy(cursor.entry[:], raw[336:368])
-	copy(cursor.pending[:], raw[368:400])
-	copy(cursor.pendingEntry[:], raw[400:432])
-	copy(cursor.retainedDigest[:], raw[432:464])
+	cursor := &RetainedPruneCursor{}
+	c := newDecoder(raw)
+	visitRetainedPruneCursor(&c, cursor)
 	at := retainedPruneCursorHeader
 	cursor.scanAfter = bytes.Clone(raw[at : at+scanBytes])
 	at += scanBytes
@@ -239,16 +226,8 @@ func OpenRetainedPruneCursor(raw []byte) (*RetainedPruneCursor, error) {
 	return cursor, nil
 }
 
-func (workspace *RetainedPruneCursorWorkspace) digestInto(
-	frame []byte,
-) {
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	workspace.hasher.Reset()
-	_, _ = workspace.hasher.Write(retainedPruneCursorDomain)
-	_, _ = workspace.hasher.Write(frame)
-	_ = workspace.hasher.Sum(workspace.digest[:0])
+func (workspace *RetainedPruneCursorWorkspace) digestInto(frame []byte) {
+	sealFrameDigest(&workspace.hasher, &workspace.digest, retainedPruneCursorDomain, frame)
 }
 
 func (cursor *RetainedPruneCursor) valid() bool {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
@@ -200,9 +199,9 @@ func (directory *CatalogPlanObservationPeerDirectory) ResolvePlanObservationPeer
 	if err != nil || digest != request.CatalogDigest {
 		return PlanObservationPeer{}, errors.Join(ErrPlanObservation, err)
 	}
+	var epBuf [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	route, found := snapshot.ResolveReplicatedRoute(
-		request.Distribution, request.Shard,
-		make([]gateway.ReplicatedEndpoint, 0, gateway.ServingReplicaCount),
+		request.Distribution, request.Shard, epBuf[:0],
 	)
 	if !found || route.Group != request.Group ||
 		route.AllocationGeneration != uint64(request.Allocation) || route.Command != request.Command {
@@ -614,25 +613,8 @@ func (runtime *ChildObservation) clone() *ChildObservation {
 }
 
 func setPlanObservationReadDeadline(ctx context.Context, connection rafttransport.PeerConnection, deadline rafttransport.DeadlineFunc) error {
-	value := boundedPlanObservationDeadline(ctx, deadline())
-	if value.IsZero() {
-		return ErrPlanObservation
-	}
-	return connection.SetReadDeadline(value)
+	return setConnReadDeadline(ctx, connection, deadline(), ErrPlanObservation)
 }
 func setPlanObservationWriteDeadline(ctx context.Context, connection rafttransport.PeerConnection, deadline rafttransport.DeadlineFunc) error {
-	value := boundedPlanObservationDeadline(ctx, deadline())
-	if value.IsZero() {
-		return ErrPlanObservation
-	}
-	return connection.SetWriteDeadline(value)
-}
-func boundedPlanObservationDeadline(ctx context.Context, configured time.Time) time.Time {
-	if configured.IsZero() {
-		return time.Time{}
-	}
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(configured) {
-		return deadline
-	}
-	return configured
+	return setConnWriteDeadline(ctx, connection, deadline(), ErrPlanObservation)
 }

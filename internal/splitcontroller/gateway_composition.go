@@ -149,9 +149,9 @@ func exactPlanAdmissionNodes(
 	if catalog == nil || plan == nil {
 		return nil, ErrPlanAdmission
 	}
+	var epBuf [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	route, ok := catalog.ResolveReplicatedRoute(
-		plan.source.Distribution, plan.source.Shard,
-		make([]gateway.ReplicatedEndpoint, 0, gateway.ServingReplicaCount),
+		plan.source.Distribution, plan.source.Shard, epBuf[:0],
 	)
 	if !ok || len(route.Replicas) != gateway.ServingReplicaCount {
 		return nil, ErrPlanAdmission

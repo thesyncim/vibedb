@@ -317,16 +317,7 @@ func (j *Journal) listDecisionsFiltered(ctx context.Context, onlyUnresolved bool
 		}
 		out = append(out, rec)
 	}
-	slices.SortFunc(out, func(a, b DecisionRecord) int {
-		switch {
-		case a.TxnID < b.TxnID:
-			return -1
-		case a.TxnID > b.TxnID:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(out, compareDecisions)
 	return out, nil
 }
 

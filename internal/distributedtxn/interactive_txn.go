@@ -145,19 +145,10 @@ func (t *InteractiveTxn) idleExpiredLocked() bool { return t.idleExpiredOwner() 
 // transaction, which may call it without t.mu: only the owner begins or
 // recycles the transaction, so its fields are stable for it.
 func (t *InteractiveTxn) idleExpiredOwner() bool {
-	c := t.coord
-	if !c.idleExpiryEnabled() {
+	if !t.coord.idleExpiryEnabled() {
 		return false
 	}
-	v := uint32(t.inFlight.Load())
-	if v&inFlightIdleExpired != 0 {
-		return true
-	}
-	if v&inFlightCountMask != 0 {
-		return false
-	}
-	idle := c.now().Sub(t.startedAt) - time.Duration(t.lastActivityOffsetNS.Load())
-	return idle >= c.cfg.IdleTimeout
+	return t.coord.idleExpiredCheck(t, t.coord.now(), true)
 }
 
 func (t *InteractiveTxn) touchActivityLocked() {
@@ -335,16 +326,16 @@ func (t *InteractiveTxn) IsClean() bool {
 	return clean
 }
 
+func (g *txnGroupState) nonEmpty() bool {
+	return g.activeWrites > 0 || g.reads.Len() > 0 || g.spans.Len() > 0
+}
+
 func (t *InteractiveTxn) hasGroupLocked(groupID uint64) bool {
 	if t.ws == nil {
 		return false
 	}
 	idx := t.ws.findGroup(groupID)
-	if idx < 0 {
-		return false
-	}
-	g := &t.ws.groups[idx]
-	return g.activeWrites > 0 || g.reads.Len() > 0 || g.spans.Len() > 0
+	return idx >= 0 && t.ws.groups[idx].nonEmpty()
 }
 
 func (t *InteractiveTxn) groupCountLocked() int {
@@ -353,27 +344,41 @@ func (t *InteractiveTxn) groupCountLocked() int {
 	}
 	n := 0
 	for i := range t.ws.groups {
-		if t.ws.groups[i].activeWrites > 0 || t.ws.groups[i].reads.Len() > 0 || t.ws.groups[i].spans.Len() > 0 {
+		if t.ws.groups[i].nonEmpty() {
 			n++
 		}
 	}
 	return n
 }
 
+func (t *InteractiveTxn) lockSavepoint(ctx context.Context, name string, requireExisting bool) (*txnWorkspace, int, error) {
+	if name == "" {
+		return nil, -1, ErrInvalidSavepoint
+	}
+	t.mu.Lock()
+	if err := t.checkActiveLocked(ctx); err != nil {
+		t.mu.Unlock()
+		return nil, -1, err
+	}
+	t.touchActivityLocked()
+	if !requireExisting {
+		return t.ensureWorkspaceLocked(), -1, nil
+	}
+	idx := t.ws.latestSavepoint(name)
+	if idx < 0 {
+		t.mu.Unlock()
+		return nil, -1, ErrSavepointNotFound
+	}
+	return t.ws, idx, nil
+}
+
 // Savepoint records the current writes, reads, locks, and commit checks.
 // Duplicate names shadow earlier savepoints.
 func (t *InteractiveTxn) Savepoint(ctx context.Context, name string) error {
-	if name == "" {
-		return ErrInvalidSavepoint
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if err := t.checkActiveLocked(ctx); err != nil {
+	ws, _, err := t.lockSavepoint(ctx, name, false)
+	if err != nil {
 		return err
 	}
-	t.touchActivityLocked()
-	ws := t.ensureWorkspaceLocked()
 	ws.savepoints = append(ws.savepoints, savepointEntry{
 		name:        name,
 		writeLogLen: ws.writeLog.Len(),
@@ -381,6 +386,7 @@ func (t *InteractiveTxn) Savepoint(ctx context.Context, name string) error {
 		lockLogLen:  len(ws.lockLog),
 		checks:      len(ws.checks),
 	})
+	t.mu.Unlock()
 	return nil
 }
 
@@ -399,21 +405,11 @@ func (ws *txnWorkspace) latestSavepoint(name string) int {
 // RollbackTo undoes changes since the most recent matching savepoint.
 // The named savepoint remains active and any nested savepoints are discarded.
 func (t *InteractiveTxn) RollbackTo(ctx context.Context, name string) error {
-	if name == "" {
-		return ErrInvalidSavepoint
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if err := t.checkActiveLocked(ctx); err != nil {
+	ws, idx, err := t.lockSavepoint(ctx, name, true)
+	if err != nil {
 		return err
 	}
-	t.touchActivityLocked()
-	ws := t.ws
-	idx := ws.latestSavepoint(name)
-	if idx < 0 {
-		return ErrSavepointNotFound
-	}
+	defer t.mu.Unlock()
 	sp := ws.savepoints[idx]
 	clear(ws.checks[sp.checks:])
 	ws.checks = ws.checks[:sp.checks]
@@ -487,21 +483,11 @@ func (t *InteractiveTxn) RollbackTo(ctx context.Context, name string) error {
 // ReleaseSavepoint destroys the most recent savepoint with the given name and
 // any nested savepoints created after it without rolling back their changes.
 func (t *InteractiveTxn) ReleaseSavepoint(ctx context.Context, name string) error {
-	if name == "" {
-		return ErrInvalidSavepoint
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if err := t.checkActiveLocked(ctx); err != nil {
+	ws, idx, err := t.lockSavepoint(ctx, name, true)
+	if err != nil {
 		return err
 	}
-	t.touchActivityLocked()
-	ws := t.ws
-	idx := ws.latestSavepoint(name)
-	if idx < 0 {
-		return ErrSavepointNotFound
-	}
+	defer t.mu.Unlock()
 	clear(ws.savepoints[idx:])
 	ws.savepoints = ws.savepoints[:idx]
 	if idx == 0 {
