@@ -61,8 +61,8 @@ func BenchmarkRecoveryReadFailure(b *testing.B) {
 
 func TestRecoveryReadInvalidLease(t *testing.T) {
 	var lease testPointReadLease
-	dst := ReplicatedResponse{Value: []byte("discard"), readLease: &lease}
-	got := dst.finishRecoveryRead(false)
+	var dst ReplicatedResponse
+	got := finishReplicatedReadInto(&dst, ReplicatedOpenRequestScanResult, ReplicatedFence{}, raftservice.ServingState{}, 0, []byte("discard"), &lease, false)
 	if got != &dst || !lease.released.Load() || got.Value != nil || got.readLease != nil || got.Refusal != ReplicatedRefusalUnavailable {
 		t.Fatal("invalid recovery response retained a lease or payload")
 	}

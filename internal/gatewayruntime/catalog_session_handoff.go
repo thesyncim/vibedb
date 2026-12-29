@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -232,31 +233,154 @@ func gatewayCatalogCommandProgression(oldRoute, nextRoute gateway.ReplicatedRout
 		nextRoute.Command.RouteGeneration >= oldRoute.Command.RouteGeneration
 }
 
+func checkRegularOrMissing(path string, errNotRegular error) error {
+	info, err := os.Lstat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		return errNotRegular
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func atomicWriteSyncedPending(path string, errNotRegular error, header, payload []byte) error {
+	name := path + ".pending"
+	if info, err := os.Lstat(name); err == nil {
+		if !info.Mode().IsRegular() {
+			return errNotRegular
+		}
+		if err = os.Remove(name); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(name)
+	if len(header) != 0 {
+		_, err = file.Write(header)
+	}
+	if err == nil && len(payload) != 0 {
+		_, err = file.Write(payload)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	if err = os.Rename(name, path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+func readChecksummedFile(path string, maxBytes int64, errInvalid error) ([]byte, bool, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err = errors.Join(readErr, file.Close()); err != nil {
+		return nil, false, err
+	}
+	if len(raw) <= sha256.Size || int64(len(raw)) > maxBytes {
+		return nil, false, errInvalid
+	}
+	digest := sha256.Sum256(raw[sha256.Size:])
+	if !bytes.Equal(digest[:], raw[:sha256.Size]) {
+		return nil, false, errInvalid
+	}
+	return raw[sha256.Size:], true, nil
+}
+
+func openRegularFileLock(path string, errNotRegular error) (*os.File, error) {
+	for _, name := range []string{path, path + ".lock"} {
+		if err := checkRegularOrMissing(name, errNotRegular); err != nil {
+			return nil, err
+		}
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err = storeio.LockWriter(lock); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+func readCanonicalVibeJSONFile[T any](path string, maxBytes int64, strictRegular bool, canonicalize, clearRaw bool, sentinel error) (T, bool, error) {
+	var zero T
+	if strictRegular {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return zero, false, nil
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return zero, false, errors.Join(err, sentinel)
+		}
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return zero, false, nil
+	}
+	if err != nil {
+		return zero, false, errors.Join(err, sentinel)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	err = errors.Join(readErr, file.Close())
+	if err != nil || len(raw) == 0 || int64(len(raw)) > maxBytes {
+		if clearRaw {
+			clear(raw)
+		}
+		return zero, false, errors.Join(err, sentinel)
+	}
+	var value T
+	var canonical []byte
+	var canonErr error
+	decodeErr := vibejson.Unmarshal(raw, &value)
+	if canonicalize {
+		canonical, canonErr = vibejson.AppendCanonicalize(nil, raw)
+	} else {
+		canonical, canonErr = vibejson.Marshal(&value)
+	}
+	if canonErr != nil || decodeErr != nil || !bytes.Equal(canonical, raw) {
+		if clearRaw {
+			clear(raw)
+			clear(canonical)
+		}
+		return zero, false, errors.Join(canonErr, decodeErr, sentinel)
+	}
+	if clearRaw {
+		clear(raw)
+		clear(canonical)
+	}
+	return value, true, nil
+}
+
 func loadCatalogSessionHandoff(path string) (catalogSessionHandoff, bool, error) {
 	if path == "" {
 		return catalogSessionHandoff{}, false, gateway.ErrReplicatedCatalog
 	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return catalogSessionHandoff{}, false, nil
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return catalogSessionHandoff{}, false, errors.Join(err, gateway.ErrReplicatedCatalog)
-	}
-	file, err := os.Open(path)
-	if err != nil {
+	handoff, exists, err := readCanonicalVibeJSONFile[catalogSessionHandoff](path, maxCatalogSessionHandoffBytes, true, true, false, gateway.ErrReplicatedCatalog)
+	if err != nil || !exists {
 		return catalogSessionHandoff{}, false, err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, maxCatalogSessionHandoffBytes+1))
-	err = errors.Join(readErr, file.Close())
-	if err != nil || len(raw) == 0 || len(raw) > maxCatalogSessionHandoffBytes {
-		return catalogSessionHandoff{}, false, errors.Join(err, gateway.ErrReplicatedCatalog)
-	}
-	canonical, canonicalErr := vibejson.AppendCanonicalize(nil, raw)
-	var handoff catalogSessionHandoff
-	decodeErr := vibejson.Unmarshal(raw, &handoff)
-	if canonicalErr != nil || decodeErr != nil || !bytes.Equal(canonical, raw) || !handoff.valid() {
-		return catalogSessionHandoff{}, false, errors.Join(canonicalErr, decodeErr, gateway.ErrReplicatedCatalog)
+	if !handoff.valid() {
+		return catalogSessionHandoff{}, false, gateway.ErrReplicatedCatalog
 	}
 	return handoff, true, nil
 }
@@ -265,12 +389,8 @@ func storeCatalogSessionHandoff(path string, handoff catalogSessionHandoff) erro
 	if path == "" || !handoff.valid() {
 		return gateway.ErrReplicatedCatalog
 	}
-	if info, statErr := os.Lstat(path); statErr == nil {
-		if !info.Mode().IsRegular() {
-			return gateway.ErrReplicatedCatalog
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
+	if err := checkRegularOrMissing(path, gateway.ErrReplicatedCatalog); err != nil {
+		return err
 	}
 	raw, err := vibejson.Marshal(&handoff)
 	if err != nil {
@@ -280,38 +400,7 @@ func storeCatalogSessionHandoff(path string, handoff catalogSessionHandoff) erro
 	if err != nil || len(raw) > maxCatalogSessionHandoffBytes {
 		return errors.Join(err, gateway.ErrReplicatedCatalog)
 	}
-	temporary := path + ".pending"
-	if info, statErr := os.Lstat(temporary); statErr == nil {
-		if !info.Mode().IsRegular() {
-			return gateway.ErrReplicatedCatalog
-		}
-		if err = os.Remove(temporary); err != nil {
-			return err
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
-	}
-	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err = file.Write(raw); err == nil {
-		err = file.Sync()
-	}
-	err = errors.Join(err, file.Close())
-	if err != nil {
-		_ = os.Remove(temporary)
-		return err
-	}
-	if err = os.Rename(temporary, path); err != nil {
-		_ = os.Remove(temporary)
-		return err
-	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return atomicWriteSyncedPending(path, gateway.ErrReplicatedCatalog, nil, raw)
 }
 
 func catalogSessionHandoffPhaseAdvance(

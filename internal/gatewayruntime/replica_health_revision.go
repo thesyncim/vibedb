@@ -1,6 +1,7 @@
 package gatewayruntime
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -283,7 +284,7 @@ func quorumHealthAgreement(cuts []gatewayHealthCut) (gatewayHealthAgreement, []g
 		}
 		if leaderAnswered && len(reporters) >= gateway.ServingReplicaCount/2+1 {
 			slices.SortFunc(reporters, func(left, right gatewayHealthCut) int {
-				return compareUint64(left.member, right.member)
+				return cmp.Compare(left.member, right.member)
 			})
 			return agreement, reporters, true
 		}
@@ -320,32 +321,17 @@ func replicaHealthRoundIdentity(
 }
 
 func compareHealthDescriptors(left, right gateway.ReplicatedShardDescriptor) int {
-	if compared := compareBytes(left.Group.ClusterID[:], right.Group.ClusterID[:]); compared != 0 {
+	if compared := slices.Compare(left.Group.ClusterID[:], right.Group.ClusterID[:]); compared != 0 {
 		return compared
 	}
-	if compared := compareBytes(left.Group.ClusterIncarnation[:], right.Group.ClusterIncarnation[:]); compared != 0 {
+	if compared := slices.Compare(left.Group.ClusterIncarnation[:], right.Group.ClusterIncarnation[:]); compared != 0 {
 		return compared
 	}
 	if left.Group.TopologyRecoveryEpoch != right.Group.TopologyRecoveryEpoch {
-		return compareUint64(left.Group.TopologyRecoveryEpoch, right.Group.TopologyRecoveryEpoch)
+		return cmp.Compare(left.Group.TopologyRecoveryEpoch, right.Group.TopologyRecoveryEpoch)
 	}
-	if compared := compareBytes(left.Group.ShardIncarnation[:], right.Group.ShardIncarnation[:]); compared != 0 {
+	if compared := slices.Compare(left.Group.ShardIncarnation[:], right.Group.ShardIncarnation[:]); compared != 0 {
 		return compared
 	}
-	return compareBytes(left.Group.GroupID[:], right.Group.GroupID[:])
-}
-
-func compareBytes(left, right []byte) int {
-	return slices.Compare(left, right)
-}
-
-func compareUint64(left, right uint64) int {
-	switch {
-	case left < right:
-		return -1
-	case left > right:
-		return 1
-	default:
-		return 0
-	}
+	return slices.Compare(left.Group.GroupID[:], right.Group.GroupID[:])
 }

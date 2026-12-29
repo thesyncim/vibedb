@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -57,16 +56,8 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 			if !wireState.valid() {
 				return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 			}
-			switch {
-			case errors.Is(barrierErr, raftmodel.ErrNotLeader), errors.Is(barrierErr, raftmodel.ErrReadLeadershipLost):
-				return &ReplicatedResponse{Kind: ReplicatedNotLeader, HasState: true, State: wireState}
-			case errors.Is(barrierErr, raftservice.ErrServingFence):
-				return wireState.refusal(ReplicatedRefusalStaleFence)
-			case errors.Is(barrierErr, raftservice.ErrIngressFull), errors.Is(barrierErr, raftservice.ErrPendingReadsFull):
-				return wireState.refusal(ReplicatedRefusalAdmissionBound)
-			default:
-				return wireState.refusal(ReplicatedRefusalUnavailable)
-			}
+			kind, refusal := classifyReadError(barrierErr, false)
+			return &ReplicatedResponse{Kind: kind, Refusal: refusal, HasState: true, State: wireState}
 		}
 		wireState = replicatedWireState(barrierRes.State)
 		wireState.Fence = request.Fence

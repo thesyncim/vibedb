@@ -119,29 +119,7 @@ func (service *FrontendDrainPreparedAckService) Serve(
 	cut, err := service.reader.ReadFrontendDrainPreparedAckCut(ctx, request)
 	if err != nil {
 		if errors.Is(err, frontenddrain.ErrPreparedAckCutMoved) {
-			if deadline := frontendDrainPreparedAckDeadline(ctx, service.write()); deadline.IsZero() {
-				return ErrFrontendDrainPreparedAck
-			} else if err := connection.SetWriteDeadline(deadline); err != nil {
-				return err
-			}
-			response := frontenddrain.PreparedAckResponse{
-				Nonce: request.Nonce, DrainID: request.DrainID, GrantDigest: request.GrantDigest,
-				ReceiverNode: request.ReceiverNode, ReceiverIncarnation: request.ReceiverIncarnation,
-				ReceiverServiceKeyDigest: request.ReceiverServiceKeyDigest,
-				ReceiverNodeRevision:     request.ReceiverNodeRevision,
-				DirectoryRevision:        request.SourceCut.DirectoryRevision,
-				DirectoryDigest:          request.SourceCut.DirectoryDigest,
-				CatalogGeneration:        request.SourceCut.CatalogGeneration,
-				CatalogHeadDigest:        request.SourceCut.CatalogHeadDigest,
-				ServiceDirectoryRevision: request.SourceCut.ServiceDirectoryRevision,
-				ServiceDirectoryDigest:   request.SourceCut.ServiceDirectoryDigestValue(),
-				AppliedRevision:          frontenddrain.PreparedAckCutMovedAppliedRevision,
-				SourceCutDigest:          request.SourceCutDigest(),
-			}
-			if !response.Valid(request) {
-				return frontenddrain.ErrPreparedAckState
-			}
-			return writeFrontendDrainPreparedAckFrame(connection, response.Marshal())
+			return service.writePreparedAckResponse(ctx, connection, request, frontenddrain.PreparedAckCutMovedAppliedRevision)
 		}
 		return err
 	}
@@ -152,9 +130,18 @@ func (service *FrontendDrainPreparedAckService) Serve(
 	if err != nil || applied == 0 {
 		return errors.Join(frontenddrain.ErrPreparedAckState, err)
 	}
-	if deadline := frontendDrainPreparedAckDeadline(ctx, service.write()); deadline.IsZero() {
+	return service.writePreparedAckResponse(ctx, connection, request, applied)
+}
+
+func (service *FrontendDrainPreparedAckService) writePreparedAckResponse(
+	ctx context.Context, connection rafttransport.PeerConnection,
+	request frontenddrain.PreparedAckRequest, applied uint64,
+) error {
+	deadline := frontendDrainPreparedAckDeadline(ctx, service.write())
+	if deadline.IsZero() {
 		return ErrFrontendDrainPreparedAck
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
+	}
+	if err := connection.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	response := frontenddrain.PreparedAckResponse{
@@ -177,19 +164,7 @@ func (service *FrontendDrainPreparedAckService) Serve(
 }
 
 func writeFrontendDrainPreparedAckFrame(connection io.Writer, frame []byte) error {
-	for len(frame) != 0 {
-		written, err := connection.Write(frame)
-		if written > 0 {
-			frame = frame[written:]
-		}
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
+	return writeFullChecked(connection, frame)
 }
 
 func frontendDrainPreparedAckDeadline(ctx context.Context, configured time.Time) time.Time {

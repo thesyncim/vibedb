@@ -93,17 +93,20 @@ func OpenReplicatedExecutionPinScanValue(raw []byte) (ReplicatedExecutionPinScan
 	return value, nil
 }
 
-func inspectReplicatedExecutionPinScanValue(raw []byte) (int, bool) {
-	if len(raw) < ReplicatedExecutionPinScanValueHeaderBytes ||
-		!bytes.Equal(raw[:4], replicatedExecutionPinScanValueMagic[:]) {
+func inspectScanPageHeader(raw []byte, magic [4]byte, headerBytes, maxRows, rowBytes int) (int, bool) {
+	if len(raw) < headerBytes || !bytes.Equal(raw[:4], magic[:]) {
 		return 0, false
 	}
 	count := binary.BigEndian.Uint32(raw[4:8])
-	if count > MaxReplicatedExecutionPinScanRows ||
-		len(raw) != ReplicatedExecutionPinScanValueHeaderBytes+int(count)*executionpin.RecordBytes {
+	if int(count) > maxRows || len(raw) != headerBytes+int(count)*rowBytes {
 		return 0, false
 	}
 	return int(count), true
+}
+
+func inspectReplicatedExecutionPinScanValue(raw []byte) (int, bool) {
+	return inspectScanPageHeader(raw, replicatedExecutionPinScanValueMagic,
+		ReplicatedExecutionPinScanValueHeaderBytes, MaxReplicatedExecutionPinScanRows, executionpin.RecordBytes)
 }
 
 // validReplicatedExecutionPinScanRecords is the request-independent shape

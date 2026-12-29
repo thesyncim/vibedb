@@ -2,12 +2,9 @@ package shardservice
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"time"
-
-	"github.com/thesyncim/vibedb/internal/raftservice"
 )
 
 // RoundTripReplicated performs one exact request/response exchange. Any
@@ -116,30 +113,17 @@ func roundTripReplicated(
 		}()
 	}
 	if err := enc.EncodeReplicatedRequestBorrowed(conn, request); err != nil {
-		if request.Operation == ReplicatedPropose {
-			return nil, &raftservice.UnknownOutcomeError{
-				Command: append([]byte(nil), request.Command...), Cause: err,
-			}
-		}
-		if request.Operation == ReplicatedMembership {
-			return nil, errors.Join(raftservice.ErrOutcomeUnknown, err)
-		}
-		return nil, err
+		return nil, request.wrapMuxTransportError(err)
 	}
 	maximumResponse, boundErr := request.maxResponseBodyValidated()
 	if boundErr != nil {
 		return nil, boundErr
 	}
 	response, err := decodeReplicatedResponseLimit(r, maximumResponse)
-	if err != nil && request.Operation == ReplicatedPropose {
-		return nil, &raftservice.UnknownOutcomeError{
-			Command: append([]byte(nil), request.Command...), Cause: err,
-		}
+	if err != nil {
+		return nil, request.wrapMuxTransportError(err)
 	}
-	if err != nil && request.Operation == ReplicatedMembership {
-		return nil, errors.Join(raftservice.ErrOutcomeUnknown, err)
-	}
-	return response, err
+	return response, nil
 }
 
 // replicatedIntentRefusal refuses a read that met an active intent, naming

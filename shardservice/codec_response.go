@@ -110,11 +110,7 @@ func (e *encbuf) shardResponse(resp *ShardResponse) error {
 			return errBadRowBatch
 		}
 		e.u32(batch.Sequence)
-		if batch.Final {
-			e.u8(1)
-		} else {
-			e.u8(0)
-		}
+		e.bool(batch.Final)
 		e.u32(batch.ColumnCount)
 		for i := range resp.Columns {
 			e.str(resp.Columns[i].Name)
@@ -137,11 +133,7 @@ func (e *encbuf) shardResponse(resp *ShardResponse) error {
 	}
 	if resp.DocumentScan.Present {
 		e.u8(documentScanMarker)
-		if resp.DocumentScan.Complete {
-			e.u8(1)
-		} else {
-			e.u8(0)
-		}
+		e.bool(resp.DocumentScan.Complete)
 		e.bytes(resp.DocumentScan.Next)
 	}
 	if resp.Exchange.present() {
@@ -311,11 +303,10 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds res
 		}
 	case ResponseRowBatch:
 		resp.RowBatch.Sequence = d.u32()
-		final := d.u8()
-		if final > 1 {
+		resp.RowBatch.Final = d.boolFlag()
+		if d.bad() {
 			return nil, errBadEnum
 		}
-		resp.RowBatch.Final = final == 1
 		nc32 := d.u32()
 		if nc32 == 0 || nc32 > maxColumns {
 			return nil, errBadRowBatch
@@ -329,13 +320,11 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds res
 				return nil, errImpossibleCount
 			}
 			var columns []Column
-			if ws != nil && cap(ws.Columns) >= nc {
-				columns = ws.Columns[:nc]
+			if ws != nil {
+				columns = resizeSlice(ws.Columns, nc)
+				ws.Columns = columns
 			} else {
 				columns = make([]Column, nc)
-			}
-			if ws != nil {
-				ws.Columns = columns
 			}
 			for i := range columns {
 				columns[i].Name = byteview.String(d.slice())

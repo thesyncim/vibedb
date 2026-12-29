@@ -211,37 +211,7 @@ func (s *FileUpgradeStateStore) writeLocked(state clusterversion.ClusterUpgradeS
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.dir, ".upgrade-state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(frame); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, s.dataPath); err != nil {
-		return err
-	}
-	cleanup = false
-	if d, err := os.Open(s.dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return atomicWriteSyncedPending(s.dataPath, ErrCorruptUpgradeState, nil, frame)
 }
 
 // Read returns the persisted state from disk.

@@ -3,7 +3,6 @@ package gatewayruntime
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -300,11 +299,7 @@ func parseGatewayReplicaNode(encoded string) (rafttransport.NodeID, error) {
 }
 
 func decodeGatewayReplicaHex(encoded string, destination []byte) error {
-	if len(encoded) != hex.EncodedLen(len(destination)) {
-		return errGatewayReplicaControlManifest
-	}
-	written, err := hex.Decode(destination, []byte(encoded))
-	if err != nil || written != len(destination) {
+	if decodeFixedHex(encoded, destination) != nil {
 		return errGatewayReplicaControlManifest
 	}
 	return nil

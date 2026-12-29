@@ -203,97 +203,131 @@ func allowObservabilityMethod(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func writePrometheusGatewayMetrics(buf *bytes.Buffer, m gateway.MetricsSnapshot) {
-	buf.WriteString("# HELP vibedb_gateway_route_total Gateway operations routed by route classification.\n")
-	buf.WriteString("# TYPE vibedb_gateway_route_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_route_total{kind=\"single\"} %d\n", m.RouteSingle)
-	fmt.Fprintf(buf, "vibedb_gateway_route_total{kind=\"targeted\"} %d\n", m.RouteTargeted)
-	fmt.Fprintf(buf, "vibedb_gateway_route_total{kind=\"scatter\"} %d\n", m.RouteScatter)
-	fmt.Fprintf(buf, "vibedb_gateway_route_total{kind=\"empty\"} %d\n", m.RouteEmpty)
-
-	buf.WriteString("# HELP vibedb_gateway_shards_fanned_total Cumulative shards selected across routed operations.\n")
-	buf.WriteString("# TYPE vibedb_gateway_shards_fanned_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_shards_fanned_total %d\n", m.ShardsFanned)
-
-	buf.WriteString("# HELP vibedb_gateway_rows_returned_total Rows returned by completed gateway operations.\n")
-	buf.WriteString("# TYPE vibedb_gateway_rows_returned_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_rows_returned_total %d\n", m.RowsReturned)
-
-	buf.WriteString("# HELP vibedb_gateway_bytes_returned_total Result bytes returned by completed gateway operations.\n")
-	buf.WriteString("# TYPE vibedb_gateway_bytes_returned_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_bytes_returned_total %d\n", m.BytesReturned)
-
-	buf.WriteString("# HELP vibedb_gateway_retries_total Total gateway retries.\n")
-	buf.WriteString("# TYPE vibedb_gateway_retries_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_retries_total %d\n", m.Retries)
-	buf.WriteString("# HELP vibedb_gateway_cursor_retries_total Reads restarted after losing a shard cursor.\n")
-	buf.WriteString("# TYPE vibedb_gateway_cursor_retries_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_cursor_retries_total %d\n", m.CursorRetries)
-	buf.WriteString("# HELP vibedb_gateway_fence_retries_total Reads retried after a serving fence change.\n")
-	buf.WriteString("# TYPE vibedb_gateway_fence_retries_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_fence_retries_total %d\n", m.FenceRetries)
-
-	buf.WriteString("# HELP vibedb_gateway_scatter_reason_total Gateway scatter operations by reason.\n")
-	buf.WriteString("# TYPE vibedb_gateway_scatter_reason_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_scatter_reason_total{reason=\"all_shards\"} %d\n", m.ScatterAllShards)
-	fmt.Fprintf(buf, "vibedb_gateway_scatter_reason_total{reason=\"unknown_route\"} %d\n", m.ScatterUnknownRoute)
-
-	writePrometheusLatencyHistogram(
-		buf,
-		"vibedb_gateway_read_duration_seconds",
-		"End-to-end latency of completed gateway read operations in seconds.",
-		m.ReadLatency,
-	)
-	writePrometheusLatencyHistogram(
-		buf,
-		"vibedb_gateway_write_duration_seconds",
-		"End-to-end latency of completed gateway write operations in seconds.",
-		m.WriteLatency,
-	)
+func promHeader(buf *bytes.Buffer, name, typ, help string) {
+	buf.WriteString("# HELP ")
+	buf.WriteString(name)
+	buf.WriteByte(' ')
+	buf.WriteString(help)
+	buf.WriteString("\n# TYPE ")
+	buf.WriteString(name)
+	buf.WriteByte(' ')
+	buf.WriteString(typ)
+	buf.WriteByte('\n')
 }
 
-func writePrometheusLatencyHistogram(
-	buf *bytes.Buffer,
-	name string,
-	help string,
-	h gateway.LatencyHistogramSnapshot,
-) {
-	fmt.Fprintf(buf, "# HELP %s %s\n", name, help)
-	fmt.Fprintf(buf, "# TYPE %s histogram\n", name)
-	var cumulative uint64
-	for i, boundUS := range gateway.LatencyBoundsUS {
-		cumulative += h.Buckets[i]
-		le := strconv.FormatFloat(float64(boundUS)/1e6, 'f', -1, 64)
-		fmt.Fprintf(buf, "%s_bucket{le=\"%s\"} %d\n", name, le, cumulative)
+func promUint(buf *bytes.Buffer, name, typ, help string, v uint64) {
+	promHeader(buf, name, typ, help)
+	promUintLine(buf, name, "", "", v)
+}
+
+func promUintLine(buf *bytes.Buffer, name, label, labelVal string, v uint64) {
+	b := buf.AvailableBuffer()
+	b = append(b, name...)
+	if label != "" {
+		b = append(b, '{')
+		b = append(b, label...)
+		b = append(b, '=')
+		b = strconv.AppendQuote(b, labelVal)
+		b = append(b, '}')
 	}
-	cumulative += h.Buckets[gateway.LatencyBucketCount-1]
-	fmt.Fprintf(buf, "%s_bucket{le=\"+Inf\"} %d\n", name, cumulative)
-	fmt.Fprintf(buf, "%s_sum %s\n", name, strconv.FormatFloat(float64(h.SumUS)/1e6, 'f', -1, 64))
-	fmt.Fprintf(buf, "%s_count %d\n", name, h.Count)
+	b = append(b, ' ')
+	b = strconv.AppendUint(b, v, 10)
+	b = append(b, '\n')
+	buf.Write(b)
+}
+
+func promFloat(buf *bytes.Buffer, name, typ, help string, v float64, prec int) {
+	promHeader(buf, name, typ, help)
+	b := buf.AvailableBuffer()
+	b = append(b, name...)
+	b = append(b, ' ')
+	b = strconv.AppendFloat(b, v, 'f', prec, 64)
+	b = append(b, '\n')
+	buf.Write(b)
+}
+
+func promBool(buf *bytes.Buffer, name, help string, v bool) {
+	var n uint64
+	if v {
+		n = 1
+	}
+	promUint(buf, name, "gauge", help, n)
+}
+
+func promBoolLine(buf *bytes.Buffer, name, label, labelVal string, v bool) {
+	var n uint64
+	if v {
+		n = 1
+	}
+	promUintLine(buf, name, label, labelVal, n)
+}
+
+func promHistogram(buf *bytes.Buffer, name, help string, boundsUS, buckets []uint64, sumUS, count uint64) {
+	promHeader(buf, name, "histogram", help)
+	var cumulative uint64
+	for i, boundUS := range boundsUS {
+		cumulative += buckets[i]
+		b := buf.AvailableBuffer()
+		b = append(b, name...)
+		b = append(b, `_bucket{le="`...)
+		b = strconv.AppendFloat(b, float64(boundUS)/1e6, 'f', -1, 64)
+		b = append(b, `"} `...)
+		b = strconv.AppendUint(b, cumulative, 10)
+		b = append(b, '\n')
+		buf.Write(b)
+	}
+	cumulative += buckets[len(boundsUS)]
+	b := buf.AvailableBuffer()
+	b = append(b, name...)
+	b = append(b, `_bucket{le="+Inf"} `...)
+	b = strconv.AppendUint(b, cumulative, 10)
+	b = append(b, '\n')
+	b = append(b, name...)
+	b = append(b, "_sum "...)
+	b = strconv.AppendFloat(b, float64(sumUS)/1e6, 'f', -1, 64)
+	b = append(b, '\n')
+	b = append(b, name...)
+	b = append(b, "_count "...)
+	b = strconv.AppendUint(b, count, 10)
+	b = append(b, '\n')
+	buf.Write(b)
+}
+
+func writePrometheusGatewayMetrics(buf *bytes.Buffer, m gateway.MetricsSnapshot) {
+	promHeader(buf, "vibedb_gateway_route_total", "counter", "Gateway operations routed by route classification.")
+	promUintLine(buf, "vibedb_gateway_route_total", "kind", "single", m.RouteSingle)
+	promUintLine(buf, "vibedb_gateway_route_total", "kind", "targeted", m.RouteTargeted)
+	promUintLine(buf, "vibedb_gateway_route_total", "kind", "scatter", m.RouteScatter)
+	promUintLine(buf, "vibedb_gateway_route_total", "kind", "empty", m.RouteEmpty)
+	promUint(buf, "vibedb_gateway_shards_fanned_total", "counter", "Cumulative shards selected across routed operations.", m.ShardsFanned)
+	promUint(buf, "vibedb_gateway_rows_returned_total", "counter", "Rows returned by completed gateway operations.", m.RowsReturned)
+	promUint(buf, "vibedb_gateway_bytes_returned_total", "counter", "Result bytes returned by completed gateway operations.", m.BytesReturned)
+	promUint(buf, "vibedb_gateway_retries_total", "counter", "Total gateway retries.", m.Retries)
+	promUint(buf, "vibedb_gateway_cursor_retries_total", "counter", "Reads restarted after losing a shard cursor.", m.CursorRetries)
+	promUint(buf, "vibedb_gateway_fence_retries_total", "counter", "Reads retried after a serving fence change.", m.FenceRetries)
+	promHeader(buf, "vibedb_gateway_scatter_reason_total", "counter", "Gateway scatter operations by reason.")
+	promUintLine(buf, "vibedb_gateway_scatter_reason_total", "reason", "all_shards", m.ScatterAllShards)
+	promUintLine(buf, "vibedb_gateway_scatter_reason_total", "reason", "unknown_route", m.ScatterUnknownRoute)
+	promHistogram(buf, "vibedb_gateway_read_duration_seconds", "End-to-end latency of completed gateway read operations in seconds.",
+		gateway.LatencyBoundsUS[:], m.ReadLatency.Buckets[:], m.ReadLatency.SumUS, m.ReadLatency.Count)
+	promHistogram(buf, "vibedb_gateway_write_duration_seconds", "End-to-end latency of completed gateway write operations in seconds.",
+		gateway.LatencyBoundsUS[:], m.WriteLatency.Buckets[:], m.WriteLatency.SumUS, m.WriteLatency.Count)
 }
 
 func writePrometheusReadServingMetrics(buf *bytes.Buffer, m gateway.ReplicatedReadServingSnapshot) {
-	buf.WriteString("# HELP vibedb_gateway_stale_reads_total Bounded-staleness target-group reads by how they were served.\n")
-	buf.WriteString("# TYPE vibedb_gateway_stale_reads_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_stale_reads_total{served=\"follower_closed\"} %d\n", m.StaleFollowerClosed)
-	fmt.Fprintf(buf, "vibedb_gateway_stale_reads_total{served=\"leader_closed\"} %d\n", m.StaleLeaderClosed)
-	fmt.Fprintf(buf, "vibedb_gateway_stale_reads_total{served=\"leader_fallback\"} %d\n", m.StaleLeaderFallback)
-
-	buf.WriteString("# HELP vibedb_gateway_follower_reads_total Linearizable follower-policy target-group reads by the replica that served them.\n")
-	buf.WriteString("# TYPE vibedb_gateway_follower_reads_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_follower_reads_total{served=\"follower\"} %d\n", m.FollowerServedFollower)
-	fmt.Fprintf(buf, "vibedb_gateway_follower_reads_total{served=\"leader\"} %d\n", m.FollowerServedLeader)
-
-	buf.WriteString("# HELP vibedb_gateway_replica_probe_hedges_total Replica-selection probes hedged because the first candidate had not answered within its hedge delay.\n")
-	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedges_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"stale\"} %d\n", m.StaleProbeHedges)
-	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"follower\"} %d\n", m.FollowerProbeHedges)
-
-	buf.WriteString("# HELP vibedb_gateway_replica_probe_hedge_wins_total Hedged replica-selection probes that answered first.\n")
-	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedge_wins_total counter\n")
-	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"stale\"} %d\n", m.StaleProbeHedgeWins)
-	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"follower\"} %d\n", m.FollowerProbeHedgeWins)
-
+	promHeader(buf, "vibedb_gateway_stale_reads_total", "counter", "Bounded-staleness target-group reads by how they were served.")
+	promUintLine(buf, "vibedb_gateway_stale_reads_total", "served", "follower_closed", m.StaleFollowerClosed)
+	promUintLine(buf, "vibedb_gateway_stale_reads_total", "served", "leader_closed", m.StaleLeaderClosed)
+	promUintLine(buf, "vibedb_gateway_stale_reads_total", "served", "leader_fallback", m.StaleLeaderFallback)
+	promHeader(buf, "vibedb_gateway_follower_reads_total", "counter", "Linearizable follower-policy target-group reads by the replica that served them.")
+	promUintLine(buf, "vibedb_gateway_follower_reads_total", "served", "follower", m.FollowerServedFollower)
+	promUintLine(buf, "vibedb_gateway_follower_reads_total", "served", "leader", m.FollowerServedLeader)
+	promHeader(buf, "vibedb_gateway_replica_probe_hedges_total", "counter", "Replica-selection probes hedged because the first candidate had not answered within its hedge delay.")
+	promUintLine(buf, "vibedb_gateway_replica_probe_hedges_total", "policy", "stale", m.StaleProbeHedges)
+	promUintLine(buf, "vibedb_gateway_replica_probe_hedges_total", "policy", "follower", m.FollowerProbeHedges)
+	promHeader(buf, "vibedb_gateway_replica_probe_hedge_wins_total", "counter", "Hedged replica-selection probes that answered first.")
+	promUintLine(buf, "vibedb_gateway_replica_probe_hedge_wins_total", "policy", "stale", m.StaleProbeHedgeWins)
+	promUintLine(buf, "vibedb_gateway_replica_probe_hedge_wins_total", "policy", "follower", m.FollowerProbeHedgeWins)
 	writePrometheusLeaderCallCounters(buf, "vibedb_gateway_leader_request_hedges_total",
 		"Leader requests whose hinted leader had not answered within the class's hedge delay, so the other members were probed.", m.LeaderHedges)
 	writePrometheusLeaderCallCounters(buf, "vibedb_gateway_leader_request_hedge_wins_total",
@@ -303,98 +337,54 @@ func writePrometheusReadServingMetrics(buf *bytes.Buffer, m gateway.ReplicatedRe
 }
 
 func writePrometheusLeaderCallCounters(buf *bytes.Buffer, name, help string, c gateway.LeaderCallCounters) {
-	fmt.Fprintf(buf, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
-	fmt.Fprintf(buf, "%s{class=\"barrier\"} %d\n", name, c.Barrier)
-	fmt.Fprintf(buf, "%s{class=\"read\"} %d\n", name, c.Read)
-	fmt.Fprintf(buf, "%s{class=\"proposal\"} %d\n", name, c.Proposal)
+	promHeader(buf, name, "counter", help)
+	promUintLine(buf, name, "class", "barrier", c.Barrier)
+	promUintLine(buf, name, "class", "read", c.Read)
+	promUintLine(buf, name, "class", "proposal", c.Proposal)
 }
 
 func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.DistributedMetricsAggregate) {
-	buf.WriteString("# HELP vibedb_rf3_samples Cached RF3 member and node metric samples.\n")
-	buf.WriteString("# TYPE vibedb_rf3_samples gauge\n")
-	fmt.Fprintf(buf, "vibedb_rf3_samples %d\n", agg.Samples)
-
-	buf.WriteString("# HELP vibedb_rf3_collection_reads_total Successful RF3 shard-control metric reads.\n")
-	buf.WriteString("# TYPE vibedb_rf3_collection_reads_total counter\n")
-	fmt.Fprintf(buf, "vibedb_rf3_collection_reads_total %d\n", agg.Reads)
-
-	buf.WriteString("# HELP vibedb_rf3_collection_faults_total Failed RF3 shard-control metric reads.\n")
-	buf.WriteString("# TYPE vibedb_rf3_collection_faults_total counter\n")
-	fmt.Fprintf(buf, "vibedb_rf3_collection_faults_total %d\n", agg.Faults)
-
-	buf.WriteString("# HELP vibedb_rf3_committed_entries_total Sum of committed Raft entries across sampled group members.\n")
-	buf.WriteString("# TYPE vibedb_rf3_committed_entries_total counter\n")
-	fmt.Fprintf(buf, "vibedb_rf3_committed_entries_total %d\n", agg.Cut.CommittedEntries)
-
-	buf.WriteString("# HELP vibedb_rf3_applied_entries_total Sum of applied Raft entries across sampled group members.\n")
-	buf.WriteString("# TYPE vibedb_rf3_applied_entries_total counter\n")
-	fmt.Fprintf(buf, "vibedb_rf3_applied_entries_total %d\n", agg.Cut.AppliedEntries)
-
-	buf.WriteString("# HELP vibedb_rf3_raft_faults_total Sum of Raft faults across sampled group members.\n")
-	buf.WriteString("# TYPE vibedb_rf3_raft_faults_total counter\n")
-	fmt.Fprintf(buf, "vibedb_rf3_raft_faults_total %d\n", agg.Cut.Faults)
+	promUint(buf, "vibedb_rf3_samples", "gauge", "Cached RF3 member and node metric samples.", uint64(agg.Samples))
+	promUint(buf, "vibedb_rf3_collection_reads_total", "counter", "Successful RF3 shard-control metric reads.", agg.Reads)
+	promUint(buf, "vibedb_rf3_collection_faults_total", "counter", "Failed RF3 shard-control metric reads.", agg.Faults)
+	promUint(buf, "vibedb_rf3_committed_entries_total", "counter", "Sum of committed Raft entries across sampled group members.", agg.Cut.CommittedEntries)
+	promUint(buf, "vibedb_rf3_applied_entries_total", "counter", "Sum of applied Raft entries across sampled group members.", agg.Cut.AppliedEntries)
+	promUint(buf, "vibedb_rf3_raft_faults_total", "counter", "Sum of Raft faults across sampled group members.", agg.Cut.Faults)
 }
 
 func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetricsSnapshot) {
-	buf.WriteString("# HELP vibedb_controller_passes_total Total gateway controller reconcile passes.\n")
-	buf.WriteString("# TYPE vibedb_controller_passes_total counter\n")
-	fmt.Fprintf(buf, "vibedb_controller_passes_total{controller=\"split\"} %d\n", c.SplitPasses)
-	fmt.Fprintf(buf, "vibedb_controller_passes_total{controller=\"replica_move\"} %d\n", c.MovePasses)
-
-	buf.WriteString("# HELP vibedb_controller_faults_total Total gateway controller reconcile faults.\n")
-	buf.WriteString("# TYPE vibedb_controller_faults_total counter\n")
-	fmt.Fprintf(buf, "vibedb_controller_faults_total{controller=\"split\"} %d\n", c.SplitFaults)
-	fmt.Fprintf(buf, "vibedb_controller_faults_total{controller=\"replica_move\"} %d\n", c.MoveFaults)
-
-	buf.WriteString("# HELP vibedb_split_barriers_total Split operations a controller pass left waiting instead of acting, by reason.\n")
-	buf.WriteString("# TYPE vibedb_split_barriers_total counter\n")
+	promHeader(buf, "vibedb_controller_passes_total", "counter", "Total gateway controller reconcile passes.")
+	promUintLine(buf, "vibedb_controller_passes_total", "controller", "split", c.SplitPasses)
+	promUintLine(buf, "vibedb_controller_passes_total", "controller", "replica_move", c.MovePasses)
+	promHeader(buf, "vibedb_controller_faults_total", "counter", "Total gateway controller reconcile faults.")
+	promUintLine(buf, "vibedb_controller_faults_total", "controller", "split", c.SplitFaults)
+	promUintLine(buf, "vibedb_controller_faults_total", "controller", "replica_move", c.MoveFaults)
+	promHeader(buf, "vibedb_split_barriers_total", "counter", "Split operations a controller pass left waiting instead of acting, by reason.")
 	for reason := splitcontroller.BarrierNone + 1; reason < splitcontroller.BarrierReasonCount; reason++ {
-		fmt.Fprintf(buf, "vibedb_split_barriers_total{reason=%q} %d\n", reason.String(), c.SplitBarriers[reason])
+		promUintLine(buf, "vibedb_split_barriers_total", "reason", reason.String(), c.SplitBarriers[reason])
 	}
-
-	buf.WriteString("# HELP vibedb_move_barriers_total Replica moves a controller pass left waiting instead of acting, by reason.\n")
-	buf.WriteString("# TYPE vibedb_move_barriers_total counter\n")
+	promHeader(buf, "vibedb_move_barriers_total", "counter", "Replica moves a controller pass left waiting instead of acting, by reason.")
 	for reason := rebalance.BarrierNone + 1; reason < rebalance.BarrierReasonCount; reason++ {
-		fmt.Fprintf(buf, "vibedb_move_barriers_total{reason=%q} %d\n", reason.String(), c.MoveBarriers[reason])
+		promUintLine(buf, "vibedb_move_barriers_total", "reason", reason.String(), c.MoveBarriers[reason])
 	}
-
-	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_sources Hot-shard sources whose latest pressure window was an unsplittable hot bucket.\n")
-	buf.WriteString("# TYPE vibedb_hot_shard_unsplittable_sources gauge\n")
-	fmt.Fprintf(buf, "vibedb_hot_shard_unsplittable_sources %d\n", c.HotUnsplittableSources)
-
-	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_windows_total Pressure windows that recommended an unsplittable hot bucket.\n")
-	buf.WriteString("# TYPE vibedb_hot_shard_unsplittable_windows_total counter\n")
-	fmt.Fprintf(buf, "vibedb_hot_shard_unsplittable_windows_total %d\n", c.HotUnsplittableWindows)
+	promUint(buf, "vibedb_hot_shard_unsplittable_sources", "gauge", "Hot-shard sources whose latest pressure window was an unsplittable hot bucket.", uint64(c.HotUnsplittableSources))
+	promUint(buf, "vibedb_hot_shard_unsplittable_windows_total", "counter", "Pressure windows that recommended an unsplittable hot bucket.", c.HotUnsplittableWindows)
 }
 
 func writePrometheusDurableRequestMetrics(buf *bytes.Buffer, stalls gateway.DurableRequestStallSnapshot) {
-	buf.WriteString("# HELP vibedb_durable_request_stalls_total Durable request calls that returned without a terminal outcome, by reason.\n")
-	buf.WriteString("# TYPE vibedb_durable_request_stalls_total counter\n")
+	promHeader(buf, "vibedb_durable_request_stalls_total", "counter", "Durable request calls that returned without a terminal outcome, by reason.")
 	for reason := gateway.DurableRequestStallNone + 1; reason < gateway.DurableRequestStallReasonCount; reason++ {
-		fmt.Fprintf(buf, "vibedb_durable_request_stalls_total{reason=%q} %d\n", reason.String(), stalls[reason])
+		promUintLine(buf, "vibedb_durable_request_stalls_total", "reason", reason.String(), stalls[reason])
 	}
 }
 
 func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease.Status) {
-	buf.WriteString("# HELP vibedb_controller_lease_leader Whether this gateway frontend currently holds the CAS-fenced controller lease (1=leader, 0=standby).\n")
-	buf.WriteString("# TYPE vibedb_controller_lease_leader gauge\n")
-	leaderVal := 0
-	if st.Leader {
-		leaderVal = 1
-	}
-	fmt.Fprintf(buf, "vibedb_controller_lease_leader{holder=%q} %d\n", st.Holder, leaderVal)
-
-	buf.WriteString("# HELP vibedb_controller_lease_epoch Monotonic CAS-fenced controller lease epoch observed by this frontend.\n")
-	buf.WriteString("# TYPE vibedb_controller_lease_epoch gauge\n")
-	fmt.Fprintf(buf, "vibedb_controller_lease_epoch{holder=%q} %d\n", st.Holder, st.Epoch)
-
-	buf.WriteString("# HELP vibedb_controller_lease_candidate Whether this gateway frontend still competes for the controller lease (0 once frontend drain retired it).\n")
-	buf.WriteString("# TYPE vibedb_controller_lease_candidate gauge\n")
-	candidateVal := 1
-	if st.Retired {
-		candidateVal = 0
-	}
-	fmt.Fprintf(buf, "vibedb_controller_lease_candidate{holder=%q} %d\n", st.Holder, candidateVal)
+	promHeader(buf, "vibedb_controller_lease_leader", "gauge", "Whether this gateway frontend currently holds the CAS-fenced controller lease (1=leader, 0=standby).")
+	promBoolLine(buf, "vibedb_controller_lease_leader", "holder", st.Holder, st.Leader)
+	promHeader(buf, "vibedb_controller_lease_epoch", "gauge", "Monotonic CAS-fenced controller lease epoch observed by this frontend.")
+	promUintLine(buf, "vibedb_controller_lease_epoch", "holder", st.Holder, st.Epoch)
+	promHeader(buf, "vibedb_controller_lease_candidate", "gauge", "Whether this gateway frontend still competes for the controller lease (0 once frontend drain retired it).")
+	promBoolLine(buf, "vibedb_controller_lease_candidate", "holder", st.Holder, !st.Retired)
 }
 
 // writePrometheusClusterVersionMetrics exports the running binary's version
@@ -402,39 +392,22 @@ func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease
 // writePrometheusClusterUpgradeMetrics additionally exports the negotiated
 // cluster-wide active version and per-state node counts.
 func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversion.NodeVersion) {
-	buf.WriteString("# HELP vibedb_cluster_binary_version_info Running VibeDB binary cluster protocol version window.\n")
-	buf.WriteString("# TYPE vibedb_cluster_binary_version_info gauge\n")
-	fmt.Fprintf(
-		buf,
-		"vibedb_cluster_binary_version_info{current=%q,min_supported=%q,max_supported=%q} 1\n",
-		local.BinaryVersion.String(),
-		local.MinSupported.String(),
-		local.MaxSupported.String(),
-	)
+	promHeader(buf, "vibedb_cluster_binary_version_info", "gauge", "Running VibeDB binary cluster protocol version window.")
+	fmt.Fprintf(buf, "vibedb_cluster_binary_version_info{current=%q,min_supported=%q,max_supported=%q} 1\n",
+		local.BinaryVersion.String(), local.MinSupported.String(), local.MaxSupported.String())
 }
 
 func writePrometheusClusterUpgradeMetrics(buf *bytes.Buffer, snap UpgradeMetricsSnapshot) {
-	buf.WriteString("# HELP vibedb_cluster_active_version_info Negotiated cluster-wide active protocol version, upgrade target version, and upgrade phase.\n")
-	buf.WriteString("# TYPE vibedb_cluster_active_version_info gauge\n")
-	fmt.Fprintf(
-		buf,
-		"vibedb_cluster_active_version_info{active_version=%q,target_version=%q,phase=%q} 1\n",
-		snap.ActiveVersion,
-		snap.TargetVersion,
-		string(snap.Phase),
-	)
-
-	buf.WriteString("# HELP vibedb_cluster_upgrade_nodes_total Number of cluster nodes observed in each rolling-upgrade state.\n")
-	buf.WriteString("# TYPE vibedb_cluster_upgrade_nodes_total gauge\n")
-	orderedStates := [...]clusterversion.NodeUpgradeState{
-		clusterversion.NodeStateReady,
-		clusterversion.NodeStateDraining,
-		clusterversion.NodeStateUpgraded,
-		clusterversion.NodeStateUnreachable,
+	promHeader(buf, "vibedb_cluster_active_version_info", "gauge", "Negotiated cluster-wide active protocol version, upgrade target version, and upgrade phase.")
+	fmt.Fprintf(buf, "vibedb_cluster_active_version_info{active_version=%q,target_version=%q,phase=%q} 1\n",
+		snap.ActiveVersion, snap.TargetVersion, string(snap.Phase))
+	promHeader(buf, "vibedb_cluster_upgrade_nodes_total", "gauge", "Number of cluster nodes observed in each rolling-upgrade state.")
+	for _, st := range [...]clusterversion.NodeUpgradeState{
+		clusterversion.NodeStateReady, clusterversion.NodeStateDraining,
+		clusterversion.NodeStateUpgraded, clusterversion.NodeStateUnreachable,
 		clusterversion.NodeStateIncompatible,
-	}
-	for _, st := range orderedStates {
-		fmt.Fprintf(buf, "vibedb_cluster_upgrade_nodes_total{state=%q} %d\n", string(st), snap.NodeStateCounts[st])
+	} {
+		promUintLine(buf, "vibedb_cluster_upgrade_nodes_total", "state", string(st), uint64(snap.NodeStateCounts[st]))
 	}
 }
 
@@ -442,70 +415,41 @@ func writePrometheusTLSMetrics(buf *bytes.Buffer, profiles []ObservedTLSProfile)
 	if len(profiles) == 0 {
 		return
 	}
-	buf.WriteString("# HELP vibedb_tls_cert_not_after_seconds Unix time after which the loaded TLS credential stops verifying (certificate=leaf: leaf NotAfter; certificate=chain: earliest NotAfter in the presented chain).\n")
-	buf.WriteString("# TYPE vibedb_tls_cert_not_after_seconds gauge\n")
+	promHeader(buf, "vibedb_tls_cert_not_after_seconds", "gauge", "Unix time after which the loaded TLS credential stops verifying (certificate=leaf: leaf NotAfter; certificate=chain: earliest NotAfter in the presented chain).")
 	for _, observed := range profiles {
-		leaf, chain := observed.Profile.CertificateNotAfter()
-		if leaf.IsZero() {
-			continue
+		if leaf, chain := observed.Profile.CertificateNotAfter(); !leaf.IsZero() {
+			fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
+			fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
 		}
-		fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
-		fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
 	}
-	buf.WriteString("# HELP vibedb_tls_cert_not_before_seconds Unix time from which the certificate behind the matching vibedb_tls_cert_not_after_seconds series is valid; the difference is its lifetime.\n")
-	buf.WriteString("# TYPE vibedb_tls_cert_not_before_seconds gauge\n")
+	promHeader(buf, "vibedb_tls_cert_not_before_seconds", "gauge", "Unix time from which the certificate behind the matching vibedb_tls_cert_not_after_seconds series is valid; the difference is its lifetime.")
 	for _, observed := range profiles {
-		leaf, chain := observed.Profile.CertificateNotBefore()
-		if leaf.IsZero() {
-			continue
+		if leaf, chain := observed.Profile.CertificateNotBefore(); !leaf.IsZero() {
+			fmt.Fprintf(buf, "vibedb_tls_cert_not_before_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
+			fmt.Fprintf(buf, "vibedb_tls_cert_not_before_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
 		}
-		fmt.Fprintf(buf, "vibedb_tls_cert_not_before_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
-		fmt.Fprintf(buf, "vibedb_tls_cert_not_before_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
 	}
 }
 
 func writePrometheusResourceGuardMetrics(buf *bytes.Buffer, s resourceguard.Snapshot) {
-	buf.WriteString("# HELP vibedb_resource_memory_bytes Latest sampled process memory in bytes: Linux resident anonymous memory (RssAnon); elsewhere, or if that read fails, Go runtime memory not released to the OS plus mapped off-heap arenas (an upper bound). See vibedb_resource_memory_sample_source.\n")
-	buf.WriteString("# TYPE vibedb_resource_memory_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_resource_memory_bytes %d\n", s.MemoryBytes)
+	promUint(buf, "vibedb_resource_memory_bytes", "gauge", "Latest sampled process memory in bytes: Linux resident anonymous memory (RssAnon); elsewhere, or if that read fails, Go runtime memory not released to the OS plus mapped off-heap arenas (an upper bound). See vibedb_resource_memory_sample_source.", s.MemoryBytes)
 	if s.MemorySource != resourceguard.MemorySourceNone {
-		buf.WriteString("# HELP vibedb_resource_memory_sample_source Measurement behind vibedb_resource_memory_bytes (rss_anon or runtime_mapped).\n")
-		buf.WriteString("# TYPE vibedb_resource_memory_sample_source gauge\n")
-		fmt.Fprintf(buf, "vibedb_resource_memory_sample_source{source=%q} 1\n", s.MemorySource.String())
+		promHeader(buf, "vibedb_resource_memory_sample_source", "gauge", "Measurement behind vibedb_resource_memory_bytes (rss_anon or runtime_mapped).")
+		promUintLine(buf, "vibedb_resource_memory_sample_source", "source", s.MemorySource.String(), 1)
 	}
-
 	if s.MaxMemoryBytes > 0 {
-		buf.WriteString("# HELP vibedb_resource_memory_limit_bytes Configured hard process memory watermark in bytes.\n")
-		buf.WriteString("# TYPE vibedb_resource_memory_limit_bytes gauge\n")
-		fmt.Fprintf(buf, "vibedb_resource_memory_limit_bytes %d\n", s.MaxMemoryBytes)
+		promUint(buf, "vibedb_resource_memory_limit_bytes", "gauge", "Configured hard process memory watermark in bytes.", s.MaxMemoryBytes)
 	}
 	if s.MinFreeDiskBytes > 0 {
-		buf.WriteString("# HELP vibedb_resource_disk_free_bytes Latest sampled available filesystem bytes.\n")
-		buf.WriteString("# TYPE vibedb_resource_disk_free_bytes gauge\n")
-		fmt.Fprintf(buf, "vibedb_resource_disk_free_bytes %d\n", s.FreeDiskBytes)
-
-		buf.WriteString("# HELP vibedb_resource_disk_min_free_bytes Configured minimum free disk space watermark in bytes.\n")
-		buf.WriteString("# TYPE vibedb_resource_disk_min_free_bytes gauge\n")
-		fmt.Fprintf(buf, "vibedb_resource_disk_min_free_bytes %d\n", s.MinFreeDiskBytes)
+		promUint(buf, "vibedb_resource_disk_free_bytes", "gauge", "Latest sampled available filesystem bytes.", s.FreeDiskBytes)
+		promUint(buf, "vibedb_resource_disk_min_free_bytes", "gauge", "Configured minimum free disk space watermark in bytes.", s.MinFreeDiskBytes)
 	}
-
-	memTrip := 0
-	if s.MemoryTripped {
-		memTrip = 1
-	}
-	diskTrip := 0
-	if s.DiskTripped {
-		diskTrip = 1
-	}
-	buf.WriteString("# HELP vibedb_resource_watermark_tripped Whether a hard resource admission watermark is currently tripped (1=tripped, 0=ok).\n")
-	buf.WriteString("# TYPE vibedb_resource_watermark_tripped gauge\n")
-	fmt.Fprintf(buf, "vibedb_resource_watermark_tripped{kind=\"memory\"} %d\n", memTrip)
-	fmt.Fprintf(buf, "vibedb_resource_watermark_tripped{kind=\"disk\"} %d\n", diskTrip)
-
-	buf.WriteString("# HELP vibedb_resource_admission_rejections_total Total requests rejected by hard resource watermarks.\n")
-	buf.WriteString("# TYPE vibedb_resource_admission_rejections_total counter\n")
-	fmt.Fprintf(buf, "vibedb_resource_admission_rejections_total{kind=\"memory\"} %d\n", s.MemoryRejections)
-	fmt.Fprintf(buf, "vibedb_resource_admission_rejections_total{kind=\"disk\"} %d\n", s.DiskRejections)
+	promHeader(buf, "vibedb_resource_watermark_tripped", "gauge", "Whether a hard resource admission watermark is currently tripped (1=tripped, 0=ok).")
+	promBoolLine(buf, "vibedb_resource_watermark_tripped", "kind", "memory", s.MemoryTripped)
+	promBoolLine(buf, "vibedb_resource_watermark_tripped", "kind", "disk", s.DiskTripped)
+	promHeader(buf, "vibedb_resource_admission_rejections_total", "counter", "Total requests rejected by hard resource watermarks.")
+	promUintLine(buf, "vibedb_resource_admission_rejections_total", "kind", "memory", s.MemoryRejections)
+	promUintLine(buf, "vibedb_resource_admission_rejections_total", "kind", "disk", s.DiskRejections)
 }
 
 // writePrometheusProcessResourceMetrics samples host limits on scrape, never
@@ -513,63 +457,34 @@ func writePrometheusResourceGuardMetrics(buf *bytes.Buffer, s resourceguard.Snap
 // their count. Unknown or unlimited values are omitted rather than reported
 // as zero.
 func writePrometheusProcessResourceMetrics(buf *bytes.Buffer) {
-	buf.WriteString("# HELP vibedb_resource_offheap_mapped_bytes Live anonymous mmap bytes of store metadata blocks and I/O arenas, invisible to the Go runtime.\n")
-	buf.WriteString("# TYPE vibedb_resource_offheap_mapped_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_resource_offheap_mapped_bytes %d\n", resourceguard.OffHeapMappedBytes())
+	promUint(buf, "vibedb_resource_offheap_mapped_bytes", "gauge", "Live anonymous mmap bytes of store metadata blocks and I/O arenas, invisible to the Go runtime.", resourceguard.OffHeapMappedBytes())
 	if limit := resourceguard.CgroupMemoryLimit(); limit != 0 {
-		buf.WriteString("# HELP vibedb_resource_cgroup_memory_limit_bytes Effective cgroup memory limit read at startup.\n")
-		buf.WriteString("# TYPE vibedb_resource_cgroup_memory_limit_bytes gauge\n")
-		fmt.Fprintf(buf, "vibedb_resource_cgroup_memory_limit_bytes %d\n", limit)
+		promUint(buf, "vibedb_resource_cgroup_memory_limit_bytes", "gauge", "Effective cgroup memory limit read at startup.", limit)
 	}
 	if limit, ok := resourceguard.FDSoftLimit(); ok {
-		buf.WriteString("# HELP vibedb_process_fd_limit Soft RLIMIT_NOFILE of the process.\n")
-		buf.WriteString("# TYPE vibedb_process_fd_limit gauge\n")
-		fmt.Fprintf(buf, "vibedb_process_fd_limit %d\n", limit)
+		promUint(buf, "vibedb_process_fd_limit", "gauge", "Soft RLIMIT_NOFILE of the process.", limit)
 	}
 	if count, ok := resourceguard.OpenFDCount(); ok {
-		buf.WriteString("# HELP vibedb_process_open_fds Open file descriptors of the process.\n")
-		buf.WriteString("# TYPE vibedb_process_open_fds gauge\n")
-		fmt.Fprintf(buf, "vibedb_process_open_fds %d\n", count)
+		promUint(buf, "vibedb_process_open_fds", "gauge", "Open file descriptors of the process.", uint64(count))
 	}
 }
 
 func writePrometheusPGWireMetrics(buf *bytes.Buffer, m pgwire.MetricsSnapshot) {
-	buf.WriteString("# HELP vibedb_pgwire_sessions Active PostgreSQL wire sessions by state.\n")
-	buf.WriteString("# TYPE vibedb_pgwire_sessions gauge\n")
-	fmt.Fprintf(buf, "vibedb_pgwire_sessions{state=\"active\"} %d\n", m.SessionsActive)
-	fmt.Fprintf(buf, "vibedb_pgwire_sessions{state=\"idle\"} %d\n", m.SessionsIdle)
-	fmt.Fprintf(buf, "vibedb_pgwire_sessions{state=\"idle_in_transaction\"} %d\n", m.SessionsIdleInTx)
-	fmt.Fprintf(buf, "vibedb_pgwire_sessions{state=\"idle_in_transaction_aborted\"} %d\n", m.SessionsIdleInTxAborted)
-
-	buf.WriteString("# HELP vibedb_pgwire_statements_tracked Distinct normalized SQL fingerprints currently tracked in pg_stat_statements.\n")
-	buf.WriteString("# TYPE vibedb_pgwire_statements_tracked gauge\n")
-	fmt.Fprintf(buf, "vibedb_pgwire_statements_tracked %d\n", m.StatementsTracked)
-
-	buf.WriteString("# HELP vibedb_pgwire_statement_calls_total Cumulative SQL statement executions recorded by pg_stat_statements.\n")
-	buf.WriteString("# TYPE vibedb_pgwire_statement_calls_total counter\n")
-	fmt.Fprintf(buf, "vibedb_pgwire_statement_calls_total %d\n", m.StatementCallsTotal)
-
-	buf.WriteString("# HELP vibedb_pgwire_statement_rows_total Cumulative SQL rows returned or affected recorded by pg_stat_statements.\n")
-	buf.WriteString("# TYPE vibedb_pgwire_statement_rows_total counter\n")
-	fmt.Fprintf(buf, "vibedb_pgwire_statement_rows_total %d\n", m.StatementRowsTotal)
-
-	buf.WriteString("# HELP vibedb_pgwire_statement_exec_seconds_total Cumulative SQL statement execution time in seconds recorded by pg_stat_statements.\n")
-	buf.WriteString("# TYPE vibedb_pgwire_statement_exec_seconds_total counter\n")
-	fmt.Fprintf(buf, "vibedb_pgwire_statement_exec_seconds_total %s\n", strconv.FormatFloat(float64(m.StatementExecNanosTotal)/1e9, 'f', -1, 64))
+	promHeader(buf, "vibedb_pgwire_sessions", "gauge", "Active PostgreSQL wire sessions by state.")
+	promUintLine(buf, "vibedb_pgwire_sessions", "state", "active", uint64(m.SessionsActive))
+	promUintLine(buf, "vibedb_pgwire_sessions", "state", "idle", uint64(m.SessionsIdle))
+	promUintLine(buf, "vibedb_pgwire_sessions", "state", "idle_in_transaction", uint64(m.SessionsIdleInTx))
+	promUintLine(buf, "vibedb_pgwire_sessions", "state", "idle_in_transaction_aborted", uint64(m.SessionsIdleInTxAborted))
+	promUint(buf, "vibedb_pgwire_statements_tracked", "gauge", "Distinct normalized SQL fingerprints currently tracked in pg_stat_statements.", uint64(m.StatementsTracked))
+	promUint(buf, "vibedb_pgwire_statement_calls_total", "counter", "Cumulative SQL statement executions recorded by pg_stat_statements.", m.StatementCallsTotal)
+	promUint(buf, "vibedb_pgwire_statement_rows_total", "counter", "Cumulative SQL rows returned or affected recorded by pg_stat_statements.", m.StatementRowsTotal)
+	promFloat(buf, "vibedb_pgwire_statement_exec_seconds_total", "counter", "Cumulative SQL statement execution time in seconds recorded by pg_stat_statements.", float64(m.StatementExecNanosTotal)/1e9, -1)
 }
 
 func writePrometheusInteractiveTxnMetrics(buf *bytes.Buffer, m InteractiveTxnMetricsSnapshot) {
-	buf.WriteString("# HELP vibedb_distributed_txn_active Currently active interactive distributed transactions.\n")
-	buf.WriteString("# TYPE vibedb_distributed_txn_active gauge\n")
-	fmt.Fprintf(buf, "vibedb_distributed_txn_active %d\n", m.Active)
-
-	buf.WriteString("# HELP vibedb_distributed_txn_begun_total Cumulative interactive distributed transactions started.\n")
-	buf.WriteString("# TYPE vibedb_distributed_txn_begun_total counter\n")
-	fmt.Fprintf(buf, "vibedb_distributed_txn_begun_total %d\n", m.Begun)
-
-	buf.WriteString("# HELP vibedb_distributed_txn_reaped_total Cumulative interactive distributed transactions aborted after their idle timeout.\n")
-	buf.WriteString("# TYPE vibedb_distributed_txn_reaped_total counter\n")
-	fmt.Fprintf(buf, "vibedb_distributed_txn_reaped_total %d\n", m.Reaped)
+	promUint(buf, "vibedb_distributed_txn_active", "gauge", "Currently active interactive distributed transactions.", uint64(m.Active))
+	promUint(buf, "vibedb_distributed_txn_begun_total", "counter", "Cumulative interactive distributed transactions started.", m.Begun)
+	promUint(buf, "vibedb_distributed_txn_reaped_total", "counter", "Cumulative interactive distributed transactions aborted after their idle timeout.", m.Reaped)
 }
 
 func startGatewayObservabilityHTTP(
@@ -627,49 +542,29 @@ func stopGatewayObservabilityHTTP(srv *http.Server, done <-chan struct{}) error 
 // share's size and current charge, refusals of the enforced shares, and the
 // shed counters. Without a plan it publishes only
 // vibedb_memory_plan_bound_bytes 0, which says the node has no finite bound.
-func writePrometheusNodeMemoryMetrics(buf *bytes.Buffer, ledger *nodemem.Ledger, pgSessions uint64) {
+func writePrometheusNodeMemoryMetrics(buf *bytes.Buffer, ledger *nodemem.Ledger, _ uint64) {
 	stats := ledger.Stats()
-	buf.WriteString("# HELP vibedb_memory_plan_bound_bytes Memory the node memory plan divides into shares (the admission watermark); 0 means no finite bound and no plan.\n")
-	buf.WriteString("# TYPE vibedb_memory_plan_bound_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_memory_plan_bound_bytes %d\n", stats.Plan.BoundBytes)
+	promUint(buf, "vibedb_memory_plan_bound_bytes", "gauge", "Memory the node memory plan divides into shares (the admission watermark); 0 means no finite bound and no plan.", stats.Plan.BoundBytes)
 	if ledger == nil {
 		return
 	}
-	_ = pgSessions
-	buf.WriteString("# HELP vibedb_memory_share_bytes Size of each node memory share.\n")
-	buf.WriteString("# TYPE vibedb_memory_share_bytes gauge\n")
+	promHeader(buf, "vibedb_memory_share_bytes", "gauge", "Size of each node memory share.")
 	for _, id := range nodemem.Shares() {
 		spec := id.Spec()
 		fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=%q,mode=%q} %d\n", spec.Name, spec.Mode.String(), stats.Plan.Bytes(id))
 	}
 	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"headroom\",mode=\"uncharged\"} %d\n", stats.Plan.HeadroomBytes)
-	buf.WriteString("# HELP vibedb_memory_share_charged_bytes Current charge of each enforced share in bytes.\n")
-	buf.WriteString("# TYPE vibedb_memory_share_charged_bytes gauge\n")
+	promHeader(buf, "vibedb_memory_share_charged_bytes", "gauge", "Current charge of each enforced share in bytes.")
 	for _, id := range nodemem.Shares() {
-		fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=%q} %d\n", id.Spec().Name, stats.Charged[id])
+		promUintLine(buf, "vibedb_memory_share_charged_bytes", "share", id.Spec().Name, uint64(stats.Charged[id]))
 	}
-	buf.WriteString("# HELP vibedb_memory_share_refusals_total Reservations refused because a share was full, and minimum grants made past the share.\n")
-	buf.WriteString("# TYPE vibedb_memory_share_refusals_total counter\n")
+	promHeader(buf, "vibedb_memory_share_refusals_total", "counter", "Reservations refused because a share was full, and minimum grants made past the share.")
 	for _, id := range nodemem.Shares() {
-		fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=%q} %d\n", id.Spec().Name, stats.Refused[id])
+		promUintLine(buf, "vibedb_memory_share_refusals_total", "share", id.Spec().Name, stats.Refused[id])
 	}
-	buf.WriteString("# HELP vibedb_memory_page_cache_grants_over_share_bytes Page-cache arena capacity granted above the page-cache share: collections opened at their dirty-transaction minimum after the share was full. Arenas are resident only as pages are cached, so this is granted capacity, not committed memory.\n")
-	buf.WriteString("# TYPE vibedb_memory_page_cache_grants_over_share_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_memory_page_cache_grants_over_share_bytes %d\n", stats.OverShare[nodemem.SharePageCache])
-	shedding := 0
-	if stats.Shedding {
-		shedding = 1
-	}
-	buf.WriteString("# HELP vibedb_memory_shedding Whether the node is shedding statements because sampled memory crossed the watermark (1) and has not yet fallen below the clear level.\n")
-	buf.WriteString("# TYPE vibedb_memory_shedding gauge\n")
-	fmt.Fprintf(buf, "vibedb_memory_shedding %d\n", shedding)
-	buf.WriteString("# HELP vibedb_memory_shed_trips_total Transitions into shedding.\n")
-	buf.WriteString("# TYPE vibedb_memory_shed_trips_total counter\n")
-	fmt.Fprintf(buf, "vibedb_memory_shed_trips_total %d\n", stats.ShedTrips)
-	buf.WriteString("# HELP vibedb_memory_shed_statements_total Statements cancelled to shed memory (SQLSTATE 53200).\n")
-	buf.WriteString("# TYPE vibedb_memory_shed_statements_total counter\n")
-	fmt.Fprintf(buf, "vibedb_memory_shed_statements_total %d\n", stats.ShedQueries)
-	buf.WriteString("# HELP vibedb_memory_shed_bytes_total Query-share bytes held by statements when they were shed.\n")
-	buf.WriteString("# TYPE vibedb_memory_shed_bytes_total counter\n")
-	fmt.Fprintf(buf, "vibedb_memory_shed_bytes_total %d\n", stats.ShedBytes)
+	promUint(buf, "vibedb_memory_page_cache_grants_over_share_bytes", "gauge", "Page-cache arena capacity granted above the page-cache share: collections opened at their dirty-transaction minimum after the share was full. Arenas are resident only as pages are cached, so this is granted capacity, not committed memory.", uint64(stats.OverShare[nodemem.SharePageCache]))
+	promBool(buf, "vibedb_memory_shedding", "Whether the node is shedding statements because sampled memory crossed the watermark (1) and has not yet fallen below the clear level.", stats.Shedding)
+	promUint(buf, "vibedb_memory_shed_trips_total", "counter", "Transitions into shedding.", stats.ShedTrips)
+	promUint(buf, "vibedb_memory_shed_statements_total", "counter", "Statements cancelled to shed memory (SQLSTATE 53200).", stats.ShedQueries)
+	promUint(buf, "vibedb_memory_shed_bytes_total", "counter", "Query-share bytes held by statements when they were shed.", uint64(stats.ShedBytes))
 }

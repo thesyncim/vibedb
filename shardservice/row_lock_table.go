@@ -115,13 +115,7 @@ type ownerTable[V any] struct {
 }
 
 func hashOwnerID64(id RowLockOwnerID) uint64 {
-	h := binary.LittleEndian.Uint64(id[0:8]) ^ (binary.LittleEndian.Uint64(id[8:16]) * 0x9e3779b97f4a7c15)
-	h ^= h >> 30
-	h *= 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	return h
+	return mix64(binary.LittleEndian.Uint64(id[0:8]) ^ (binary.LittleEndian.Uint64(id[8:16]) * 0x9e3779b97f4a7c15))
 }
 
 func (t *ownerTable[V]) size() int { return t.len }
@@ -248,14 +242,6 @@ func (t *ownerTable[V]) clear() {
 	}
 	t.len = 0
 	t.tombstones = 0
-}
-
-func (t *ownerTable[V]) forEach(fn func(key RowLockOwnerID, val V)) {
-	for i := range t.slots {
-		if t.slots[i].state == ownerSlotOccupied {
-			fn(t.slots[i].key, t.slots[i].val)
-		}
-	}
 }
 
 type rowLockOwnerShard struct {

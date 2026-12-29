@@ -125,38 +125,16 @@ func (f *FrameEncoder) EncodeReplicatedMuxResponse(
 	if sw, ok := w.(*muxSliceWriter); ok {
 		return sw.appendResponse(streamID, status, flags, response)
 	}
-	if w == nil || streamID == 0 {
+	if w == nil {
 		return ErrReplicatedWire
 	}
-	if status == muxStatusUnknownRouteHandle {
-		e := newFrameEncoder(f.arena, muxResponseHeaderBytes)
-		defer func() { f.arena = keepFrameArena(e.b) }()
-		e.u8(replicatedWireVersion)
-		e.u32(streamID)
-		e.u8(status)
-		e.u8(flags)
-		return writeEncodedFrame(w, tagReplicatedMuxResponse, e.b)
+	sw := muxSliceWriter{buf: f.arena[:0]}
+	err := sw.appendResponse(streamID, status, flags, response)
+	if err == nil {
+		err = writeFullChecked(w, sw.buf)
 	}
-	if status != muxStatusOK || !response.valid() {
-		return ErrReplicatedWire
-	}
-	isReadResponse := isReplicatedReadResponseKind(response.Kind)
-	bodyHint := muxResponseHeaderBytes + replicatedResponseFixedBodyBytes + len(response.Completion)
-	if isReadResponse {
-		bodyHint = muxResponseHeaderBytes + replicatedReadResponseFixedBodyBytes + len(response.Value)
-		if response.sqlResult != nil {
-			bodyHint += response.sqlResult.estimatedWireBytes()
-		}
-	}
-	e := newFrameEncoder(f.arena, bodyHint)
-	defer func() { f.arena = keepFrameArena(e.b) }()
-	if err := e.muxResponseBody(streamID, flags, response, isReadResponse); err != nil {
-		return err
-	}
-	if e.err != nil {
-		return e.err
-	}
-	return writeEncodedFrame(w, tagReplicatedMuxResponse, e.b)
+	f.arena = keepFrameArena(sw.buf)
+	return err
 }
 
 // EncodeReplicatedMuxCompactResponse encodes a compact read response ('Z')
@@ -171,28 +149,16 @@ func (f *FrameEncoder) EncodeReplicatedMuxCompactResponse(
 	if sw, ok := w.(*muxSliceWriter); ok {
 		return sw.appendCompactResponse(streamID, flags, fence, response)
 	}
-	if w == nil || streamID == 0 || !response.canEncodeCompact(fence) || !response.valid() {
+	if w == nil {
 		return ErrReplicatedWire
 	}
-	customLeader := response.State.LeaderID != fence.MemberID
-	if customLeader {
-		flags |= muxFlagCustomLeader
-	} else {
-		flags &^= muxFlagCustomLeader
+	sw := muxSliceWriter{buf: f.arena[:0]}
+	err := sw.appendCompactResponse(streamID, flags, fence, response)
+	if err == nil {
+		err = writeFullChecked(w, sw.buf)
 	}
-	bodyHint := 48 + len(response.Value)
-	if response.sqlResult != nil {
-		bodyHint += response.sqlResult.estimatedWireBytes()
-	}
-	e := newFrameEncoder(f.arena, bodyHint)
-	defer func() { f.arena = keepFrameArena(e.b) }()
-	if err := e.muxCompactResponseBody(streamID, flags, response, customLeader); err != nil {
-		return err
-	}
-	if e.err != nil {
-		return e.err
-	}
-	return writeEncodedFrame(w, tagReplicatedMuxCompactResp, e.b)
+	f.arena = keepFrameArena(sw.buf)
+	return err
 }
 
 func isReplicatedReadResponseKind(kind ReplicatedResponseKind) bool {

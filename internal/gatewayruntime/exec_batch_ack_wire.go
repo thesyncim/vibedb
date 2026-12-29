@@ -202,53 +202,19 @@ func writeDurableExecBatchAckResponse(
 	if err := writer.BeginObject(); err != nil {
 		return err
 	}
-	if err := writer.Key("ok"); err != nil {
+	if err := writeJSONBool(writer, "ok", true); err != nil {
 		return err
 	}
-	if err := writer.Bool(true); err != nil {
+	if err := writeJSONRaw(writer, "op", []byte(`"ack_exec_batch"`)); err != nil {
 		return err
 	}
-	if err := writer.Key("op"); err != nil {
+	if err := writeJSONDurableAckFields(writer, response.Identity, response.TerminalRevision, response.ResultDigest, response.AckToken); err != nil {
 		return err
 	}
-	if err := writer.RawUnchecked([]byte(`"ack_exec_batch"`)); err != nil {
+	if err := writeJSONUint(writer, "applied", response.Applied); err != nil {
 		return err
 	}
-	identity := &response.Identity
-	if err := writeDurableExecBatchAckHexField(writer, "request_id", identity.RequestID[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "request_digest", identity.RequestDigest[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "installation_id", identity.Reference.Installation[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "issuer_epoch", identity.Reference.Epoch); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "lane_ordinal", uint64(identity.Reference.LaneOrdinal)); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "grant_digest", identity.Reference.GrantDigest[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "issuer_sequence", identity.IssuerSequence); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "terminal_revision", response.TerminalRevision); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "result_digest", response.ResultDigest[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckHexField(writer, "ack_token", response.AckToken[:]); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "applied", response.Applied); err != nil {
-		return err
-	}
-	if err := writeDurableExecBatchAckUintField(writer, "collection_rounds", response.CollectionRounds); err != nil {
+	if err := writeJSONUint(writer, "collection_rounds", response.CollectionRounds); err != nil {
 		return err
 	}
 	if err := writer.EndObject(); err != nil {
@@ -274,31 +240,43 @@ func durableExecBatchAckString(
 	return cursor, value, nil
 }
 
-func decodeDurableExecBatchAckFixedHex(
+func decodeVibeJSONFixedHex(
 	cursor vibejson.DecodeCursor,
 	destination []byte,
+	sentinel error,
 ) (vibejson.DecodeCursor, error) {
-	cursor, encoded, err := durableExecBatchAckString(cursor)
-	if err != nil || len(encoded) != hex.EncodedLen(len(destination)) {
-		return cursor, errInvalidDurableExecBatchAckRequest
+	raw, err := cursor.Raw()
+	if err != nil {
+		return cursor, sentinel
+	}
+	encoded, ok := raw.StringBytes()
+	if !ok || len(encoded) != hex.EncodedLen(len(destination)) {
+		return cursor, sentinel
 	}
 	for _, value := range encoded {
 		if !((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')) {
-			return cursor, errInvalidDurableExecBatchAckRequest
+			return cursor, sentinel
 		}
 	}
 	decoded, decodeErr := hex.Decode(destination, encoded)
 	if decodeErr != nil || decoded != len(destination) {
-		return cursor, errInvalidDurableExecBatchAckRequest
+		return cursor, sentinel
 	}
 	var nonzero byte
 	for _, value := range destination {
 		nonzero |= value
 	}
 	if nonzero == 0 {
-		return cursor, errInvalidDurableExecBatchAckRequest
+		return cursor, sentinel
 	}
 	return cursor, nil
+}
+
+func decodeDurableExecBatchAckFixedHex(
+	cursor vibejson.DecodeCursor,
+	destination []byte,
+) (vibejson.DecodeCursor, error) {
+	return decodeVibeJSONFixedHex(cursor, destination, errInvalidDurableExecBatchAckRequest)
 }
 
 func decodeDurableExecBatchAckUint64(

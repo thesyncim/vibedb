@@ -3,7 +3,6 @@ package gatewayruntime
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"unicode/utf8"
 
@@ -289,25 +288,5 @@ func decodeNativeDataFixedHex(
 	cursor vibejson.DecodeCursor,
 	destination []byte,
 ) (vibejson.DecodeCursor, error) {
-	cursor, encoded, err := nativeDataString(cursor)
-	if err != nil || len(encoded) != hex.EncodedLen(len(destination)) {
-		return cursor, errInvalidNativeDataRequest
-	}
-	for _, value := range encoded {
-		if !((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')) {
-			return cursor, errInvalidNativeDataRequest
-		}
-	}
-	decoded, decodeErr := hex.Decode(destination, encoded)
-	if decodeErr != nil || decoded != len(destination) {
-		return cursor, errInvalidNativeDataRequest
-	}
-	var nonzero byte
-	for _, value := range destination {
-		nonzero |= value
-	}
-	if nonzero == 0 {
-		return cursor, errInvalidNativeDataRequest
-	}
-	return cursor, nil
+	return decodeVibeJSONFixedHex(cursor, destination, errInvalidNativeDataRequest)
 }

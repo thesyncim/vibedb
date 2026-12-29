@@ -57,17 +57,19 @@ type groupLockMap struct {
 	mask    uint64
 }
 
-func hashGroupKey64(k raftmember.GroupKey) uint64 {
-	h := binary.LittleEndian.Uint64(k.GroupID[0:8]) ^
-		(binary.LittleEndian.Uint64(k.GroupID[8:16]) * 0x9e3779b97f4a7c15) ^
-		binary.LittleEndian.Uint64(k.ShardIncarnation[0:8]) ^
-		(k.TopologyRecoveryEpoch * 0xbf58476d1ce4e5b9)
+func mix64(h uint64) uint64 {
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9
 	h ^= h >> 27
 	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	return h
+	return h ^ (h >> 31)
+}
+
+func hashGroupKey64(k raftmember.GroupKey) uint64 {
+	return mix64(binary.LittleEndian.Uint64(k.GroupID[0:8]) ^
+		(binary.LittleEndian.Uint64(k.GroupID[8:16]) * 0x9e3779b97f4a7c15) ^
+		binary.LittleEndian.Uint64(k.ShardIncarnation[0:8]) ^
+		(k.TopologyRecoveryEpoch * 0xbf58476d1ce4e5b9))
 }
 
 func buildGroupLockMap(items []groupLockEntry) *groupLockMap {

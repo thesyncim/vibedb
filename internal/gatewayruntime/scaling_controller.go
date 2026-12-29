@@ -162,19 +162,11 @@ func (controller *ScalingController) Run(ctx context.Context) {
 	if controller == nil || ctx == nil {
 		return
 	}
-	ticker := time.NewTicker(controller.interval)
-	defer ticker.Stop()
-	for {
-		_, err := controller.RunPass(ctx)
-		if err != nil && !errors.Is(err, context.Canceled) {
+	runInterval(ctx, controller.interval, true, func() {
+		if _, err := controller.RunPass(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			controller.logf("gateway: scaling controller: %v", err)
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
+	})
 }
 
 // RunPass rediscovers every unfinished scaling intent and advances each one

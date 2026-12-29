@@ -1,13 +1,11 @@
 package gatewayruntime
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime/trace"
@@ -151,42 +149,20 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{path, path + ".lock"} {
-		info, err := os.Lstat(name)
-		if err == nil && !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("gateway: PostgreSQL journal must be a regular file")
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := openRegularFileLock(path, fmt.Errorf("gateway: PostgreSQL journal must be a regular file"))
 	if err != nil {
-		return nil, err
-	}
-	if err = storeio.LockWriter(lock); err != nil {
-		_ = lock.Close()
 		return nil, err
 	}
 	w := &postgresDurableWriter{path: path, lock: lock, gate: make(chan struct{}, 1), service: service,
 		recoveryWindow: preAdmissionWriteRecoveryWindow}
 	w.gate <- struct{}{}
 	fail := func(err error) (*postgresDurableWriter, error) { _ = w.Close(); return nil, err }
-	file, err := os.Open(path)
-	if err == nil {
-		raw, readErr := io.ReadAll(io.LimitReader(file, maxPostgreSQLWriteJournalBytes+1))
-		err = errors.Join(readErr, file.Close())
-		if err != nil {
-			return fail(err)
-		}
-		if len(raw) <= sha256.Size || len(raw) > maxPostgreSQLWriteJournalBytes {
-			return fail(errInvalidDurableRequestAdapter)
-		}
-		digest := sha256.Sum256(raw[sha256.Size:])
-		if !bytes.Equal(digest[:], raw[:sha256.Size]) {
-			return fail(errInvalidDurableRequestAdapter)
-		}
-		if err = vibejson.Unmarshal(raw[sha256.Size:], &w.record); err != nil {
+	payload, exists, err := readChecksummedFile(path, maxPostgreSQLWriteJournalBytes, errInvalidDurableRequestAdapter)
+	if err != nil {
+		return fail(err)
+	}
+	if exists {
+		if err = vibejson.Unmarshal(payload, &w.record); err != nil {
 			return fail(err)
 		}
 		if !w.record.validJournalVersion() || w.record.Authority != authority || w.record.Installation == (replication.ID128{}) || w.record.Sequence == 0 {
@@ -221,9 +197,6 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 		w.recipeMayBeAdmitted = w.record.Query != nil
 		w.syncNeedsDrain()
 		return w, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fail(err)
 	}
 	w.record = postgresWriteRecord{Version: postgresWriteJournalVersionUntyped, Authority: authority, Sequence: 1}
 	if len(table) == 1 {
@@ -266,41 +239,7 @@ func (w *postgresDurableWriter) save() (err error) {
 	digest := sha256.Sum256(raw)
 	// The single-writer lock owns one fixed staging slot, including after a
 	// crash. Staging is never admission authority; only the synced rename is.
-	name := w.path + ".pending"
-	if info, statErr := os.Lstat(name); statErr == nil {
-		if !info.Mode().IsRegular() {
-			return errInvalidDurableRequestAdapter
-		}
-		if err = os.Remove(name); err != nil {
-			return err
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
-	}
-	file, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		w.poison = err
-		return err
-	}
-	defer os.Remove(name)
-	if _, err = file.Write(digest[:]); err == nil {
-		_, err = file.Write(raw)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	err = errors.Join(err, file.Close())
-	if err == nil {
-		err = os.Rename(name, w.path)
-	}
-	if err == nil {
-		var dir *os.File
-		dir, err = os.Open(filepath.Dir(w.path))
-		if err == nil {
-			err = errors.Join(dir.Sync(), dir.Close())
-		}
-	}
-	if err != nil {
+	if err = atomicWriteSyncedPending(w.path, errInvalidDurableRequestAdapter, digest[:], raw); err != nil {
 		w.poison = err
 	}
 	return err

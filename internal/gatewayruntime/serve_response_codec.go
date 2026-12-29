@@ -13,24 +13,126 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
+func writeWithDeadline(conn net.Conn, timeout time.Duration, invalidErr error, fn func() error) error {
+	if conn == nil || timeout <= 0 {
+		return invalidErr
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	writeErr := fn()
+	clearErr := conn.SetWriteDeadline(time.Time{})
+	if writeErr != nil {
+		return writeErr
+	}
+	return clearErr
+}
+
+type jsonUintField struct {
+	name  string
+	value uint64
+}
+
+func writeJSONUint(w *vibejson.Writer, key string, v uint64) error {
+	if err := w.Key(key); err != nil {
+		return err
+	}
+	return w.Uint(v)
+}
+
+func writeJSONInt(w *vibejson.Writer, key string, v int64) error {
+	if err := w.Key(key); err != nil {
+		return err
+	}
+	return w.Int(v)
+}
+
+func writeJSONBool(w *vibejson.Writer, key string, v bool) error {
+	if err := w.Key(key); err != nil {
+		return err
+	}
+	return w.Bool(v)
+}
+
+func writeJSONString(w *vibejson.Writer, key, v string) error {
+	if err := w.Key(key); err != nil {
+		return err
+	}
+	return w.String(v)
+}
+
+func writeJSONHex(w *vibejson.Writer, key string, raw []byte) error {
+	if err := w.Key(key); err != nil {
+		return err
+	}
+	return writeNativeHex(w, raw)
+}
+
+func writeJSONRaw(w *vibejson.Writer, key string, raw []byte) error {
+	if err := w.Key(key); err != nil {
+		return err
+	}
+	return w.RawUnchecked(raw)
+}
+
+func writeJSONUintFields(w *vibejson.Writer, fields []jsonUintField) error {
+	for _, f := range fields {
+		if err := writeJSONUint(w, f.name, f.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeJSONIssuerRef(w *vibejson.Writer, ref gateway.ReplicatedIssuerReference) error {
+	if err := writeJSONHex(w, "installation_id", ref.Installation[:]); err != nil {
+		return err
+	}
+	if err := writeJSONUint(w, "issuer_epoch", ref.Epoch); err != nil {
+		return err
+	}
+	if err := writeJSONUint(w, "lane_ordinal", uint64(ref.LaneOrdinal)); err != nil {
+		return err
+	}
+	return writeJSONHex(w, "grant_digest", ref.GrantDigest[:])
+}
+
+func writeJSONDurableAckFields(
+	w *vibejson.Writer,
+	id durableExecBatchAckIdentity,
+	terminalRevision uint64,
+	resultDigest, ackToken [32]byte,
+) error {
+	if err := writeJSONHex(w, "request_id", id.RequestID[:]); err != nil {
+		return err
+	}
+	if err := writeJSONHex(w, "request_digest", id.RequestDigest[:]); err != nil {
+		return err
+	}
+	if err := writeJSONIssuerRef(w, id.Reference); err != nil {
+		return err
+	}
+	if err := writeJSONUint(w, "issuer_sequence", id.IssuerSequence); err != nil {
+		return err
+	}
+	if err := writeJSONUint(w, "terminal_revision", terminalRevision); err != nil {
+		return err
+	}
+	if err := writeJSONHex(w, "result_digest", resultDigest[:]); err != nil {
+		return err
+	}
+	return writeJSONHex(w, "ack_token", ackToken[:])
+}
+
 func writeNativeDataConnResponse(
 	connection net.Conn,
 	response *nativeDataWireResponse,
 	scratch *nativeDataResponseScratch,
 	timeout time.Duration,
 ) error {
-	if connection == nil || timeout <= 0 {
-		return errInvalidNativeDataResponse
-	}
-	if err := connection.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-		return err
-	}
-	writeErr := writeNativeDataResponseDirect(connection, response, scratch)
-	clearErr := connection.SetWriteDeadline(time.Time{})
-	if writeErr != nil {
-		return writeErr
-	}
-	return clearErr
+	return writeWithDeadline(connection, timeout, errInvalidNativeDataResponse, func() error {
+		return writeNativeDataResponseDirect(connection, response, scratch)
+	})
 }
 
 func (request *serveRequest) capability() serviceauthz.Capability {
@@ -123,10 +225,7 @@ func writeServeResponse(w *vibejson.Writer, resp *serveResponse) error {
 		}
 	}
 	if resp.RowsAffected != 0 {
-		if err := w.Key("rows_affected"); err != nil {
-			return err
-		}
-		if err := w.Int(resp.RowsAffected); err != nil {
+		if err := writeJSONInt(w, "rows_affected", resp.RowsAffected); err != nil {
 			return err
 		}
 	}
@@ -134,83 +233,38 @@ func writeServeResponse(w *vibejson.Writer, resp *serveResponse) error {
 		return err
 	}
 	if resp.Generation != 0 {
-		if err := w.Key("generation"); err != nil {
-			return err
-		}
-		if err := w.Uint(resp.Generation); err != nil {
+		if err := writeJSONUint(w, "generation", resp.Generation); err != nil {
 			return err
 		}
 	}
 	if resp.ShardsFanned != 0 {
-		if err := w.Key("shards_fanned"); err != nil {
-			return err
-		}
-		if err := w.Int(int64(resp.ShardsFanned)); err != nil {
+		if err := writeJSONInt(w, "shards_fanned", int64(resp.ShardsFanned)); err != nil {
 			return err
 		}
 	}
 	if resp.Retries != 0 {
-		if err := w.Key("retries"); err != nil {
-			return err
-		}
-		if err := w.Int(int64(resp.Retries)); err != nil {
+		if err := writeJSONInt(w, "retries", int64(resp.Retries)); err != nil {
 			return err
 		}
 	}
 	if resp.TransactionID != (replication.ID128{}) {
-		if err := w.Key("transaction_id"); err != nil {
-			return err
-		}
-		if err := writeNativeHex(w, resp.TransactionID[:]); err != nil {
+		if err := writeJSONHex(w, "transaction_id", resp.TransactionID[:]); err != nil {
 			return err
 		}
 	}
 	if resp.Committed {
-		if err := w.Key("committed"); err != nil {
-			return err
-		}
-		if err := w.Bool(true); err != nil {
+		if err := writeJSONBool(w, "committed", true); err != nil {
 			return err
 		}
 	}
 	if resp.OutcomeUnknown {
-		if err := w.Key("outcome_unknown"); err != nil {
-			return err
-		}
-		if err := w.Bool(true); err != nil {
+		if err := writeJSONBool(w, "outcome_unknown", true); err != nil {
 			return err
 		}
 	}
 	if resp.DurableAck != nil {
 		ack := resp.DurableAck
-		if err := writeDurableExecBatchAckHexField(w, "request_id", ack.Identity.RequestID[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "request_digest", ack.Identity.RequestDigest[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "installation_id", ack.Identity.Reference.Installation[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "issuer_epoch", ack.Identity.Reference.Epoch); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "lane_ordinal", uint64(ack.Identity.Reference.LaneOrdinal)); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "grant_digest", ack.Identity.Reference.GrantDigest[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "issuer_sequence", ack.Identity.IssuerSequence); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "terminal_revision", ack.TerminalRevision); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "result_digest", ack.ResultDigest[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "ack_token", ack.AckToken[:]); err != nil {
+		if err := writeJSONDurableAckFields(w, ack.Identity, ack.TerminalRevision, ack.ResultDigest, ack.AckToken); err != nil {
 			return err
 		}
 	}

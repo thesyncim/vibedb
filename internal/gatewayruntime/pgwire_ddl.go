@@ -27,6 +27,32 @@ import (
 // refresh installs the service directory, not the schema. A gateway that
 // misses a table reads the catalog again, and a shard refuses a schema
 // generation it has replaced.
+func validateDropTableTarget(current *gateway.Snapshot, drop *sqlast.DropTableStmt) (string, error) {
+	if _, isGraph := current.PropertyGraph(drop.Table); isGraph {
+		return "", fmt.Errorf("%w: %q is a property graph, not a table", sqldriver.ErrWrongObjectType, drop.Table)
+	}
+	if dep := current.DependentPropertyGraph(drop.Table); dep != "" {
+		if !drop.Cascade {
+			return "", fmt.Errorf("%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE", sqldriver.ErrDependentObjects, drop.Table, dep)
+		}
+		return dep, nil
+	}
+	return "", nil
+}
+
+func validateCreateTablePlacement(current *gateway.Snapshot, ct *sqlast.CreateTableStmt) (bool, error) {
+	if _, exists := current.Placement(ct.Table); exists {
+		if ct.IfNotExists {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: %s", sqldriver.ErrTableExists, ct.Table)
+	}
+	if _, isGraph := current.PropertyGraph(ct.Table); isGraph {
+		return false, fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, ct.Table)
+	}
+	return false, gateway.ValidateClusterCreateTableForeignKeys(current, ct)
+}
+
 func committedRefresh(refresh func(context.Context) error, logf func(string, ...any)) func(context.Context) error {
 	if refresh == nil {
 		return nil
@@ -177,13 +203,9 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 			if readErr != nil {
 				return readErr
 			}
-			if _, isGraph := current.PropertyGraph(tree.DropTable.Table); isGraph {
-				return fmt.Errorf("%w: %q is a property graph, not a table", sqldriver.ErrWrongObjectType, tree.DropTable.Table)
-			}
-			if dep := current.DependentPropertyGraph(tree.DropTable.Table); dep != "" {
-				if !tree.DropTable.Cascade {
-					return fmt.Errorf("%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE", sqldriver.ErrDependentObjects, tree.DropTable.Table, dep)
-				}
+			if dep, err := validateDropTableTarget(current, tree.DropTable); err != nil {
+				return err
+			} else if dep != "" {
 				if err = gateway.DropPropertyGraphsForTable(ctx, authority, tree.DropTable.Table); err != nil {
 					return err
 				}
@@ -229,20 +251,13 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		if err != nil {
 			return err
 		}
-		if _, exists := current.Placement(tree.CreateTable.Table); exists {
-			if tree.CreateTable.IfNotExists {
-				if refreshDirectory == nil {
-					return errGatewayControlDirectory
-				}
-				return refreshDirectory(ctx)
-			}
-			return fmt.Errorf("%w: %s", sqldriver.ErrTableExists, tree.CreateTable.Table)
-		}
-		if _, isGraph := current.PropertyGraph(tree.CreateTable.Table); isGraph {
-			return fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, tree.CreateTable.Table)
-		}
-		if err := gateway.ValidateClusterCreateTableForeignKeys(current, tree.CreateTable); err != nil {
+		if exists, err := validateCreateTablePlacement(current, tree.CreateTable); err != nil {
 			return err
+		} else if exists {
+			if refreshDirectory == nil {
+				return errGatewayControlDirectory
+			}
+			return refreshDirectory(ctx)
 		}
 		if err := gateway.PrepareCatalogTable(ctx, authority, tree.CreateTable.Table); err != nil {
 			return err
@@ -343,20 +358,11 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 				var batchNames []string
 				for k := i; k < j; k++ {
 					ct := parsed[k].CreateTable
-					if _, exists := current.Placement(ct.Table); exists {
-						if ct.IfNotExists {
-							continue
-						}
-						compensate()
-						return fmt.Errorf("%w: %s", sqldriver.ErrTableExists, ct.Table)
-					}
-					if _, isGraph := current.PropertyGraph(ct.Table); isGraph {
-						compensate()
-						return fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, ct.Table)
-					}
-					if err := gateway.ValidateClusterCreateTableForeignKeys(current, ct); err != nil {
+					if exists, err := validateCreateTablePlacement(current, ct); err != nil {
 						compensate()
 						return err
+					} else if exists {
+						continue
 					}
 					addition, provErr := provisionCreateTable(ctx, effective[k], ct)
 					if provErr != nil {
@@ -404,15 +410,10 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 					compensate()
 					return readErr
 				}
-				if _, isGraph := current.PropertyGraph(tree.DropTable.Table); isGraph {
+				if dep, err := validateDropTableTarget(current, tree.DropTable); err != nil {
 					compensate()
-					return fmt.Errorf("%w: %q is a property graph, not a table", sqldriver.ErrWrongObjectType, tree.DropTable.Table)
-				}
-				if dep := current.DependentPropertyGraph(tree.DropTable.Table); dep != "" {
-					if !tree.DropTable.Cascade {
-						compensate()
-						return fmt.Errorf("%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE", sqldriver.ErrDependentObjects, tree.DropTable.Table, dep)
-					}
+					return err
+				} else if dep != "" {
 					if err := gateway.DropPropertyGraphsForTable(ctx, authority, tree.DropTable.Table); err != nil {
 						compensate()
 						return err

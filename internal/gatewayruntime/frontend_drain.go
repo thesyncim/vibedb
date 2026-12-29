@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/bits"
 	"net"
 	"sync"
 	"time"
@@ -89,139 +88,18 @@ const (
 	maxFrontendContinuationScopes = 4096
 )
 
-type frontendTokenSlot struct {
-	token    serviceauthz.FrontendConnToken
-	state    frontendTokenState
-	conn     net.Conn
-	occupied bool
+type frontendTokenEntry struct {
+	state frontendTokenState
+	conn  net.Conn
 }
 
-// frontendTokenTable is a zero-unsafe open-addressed table keyed by
-// cryptographically random FrontendConnToken values.
-type frontendTokenTable struct {
-	slots []frontendTokenSlot
-	len   int
-}
+type frontendTokenHasher struct{}
 
-func hashFrontendToken64(token serviceauthz.FrontendConnToken) uint64 {
+func (frontendTokenHasher) hash(token serviceauthz.FrontendConnToken) uint64 {
 	return binary.LittleEndian.Uint64(token[:8])
 }
 
-func (t *frontendTokenTable) grow(newCap int) {
-	if newCap < 8 {
-		newCap = 8
-	}
-	if newCap&(newCap-1) != 0 {
-		newCap = 1 << bits.Len(uint(newCap-1))
-	}
-	old := t.slots
-	t.slots = make([]frontendTokenSlot, newCap)
-	mask := uint64(newCap - 1)
-	t.len = 0
-	for i := range old {
-		if !old[i].occupied {
-			continue
-		}
-		idx := hashFrontendToken64(old[i].token) & mask
-		for t.slots[idx].occupied {
-			idx = (idx + 1) & mask
-		}
-		t.slots[idx] = old[i]
-		t.len++
-	}
-}
-
-func (t *frontendTokenTable) get(token serviceauthz.FrontendConnToken) (frontendTokenState, bool) {
-	n := len(t.slots)
-	if n == 0 {
-		return frontendTokenState{}, false
-	}
-	mask := uint64(n - 1)
-	idx := hashFrontendToken64(token) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return frontendTokenState{}, false
-		}
-		if s.token == token {
-			return s.state, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *frontendTokenTable) put(token serviceauthz.FrontendConnToken, state frontendTokenState) {
-	if len(t.slots) == 0 {
-		t.grow(8)
-	} else if (t.len+1)*4 >= len(t.slots)*3 {
-		t.grow(len(t.slots) * 2)
-	}
-	mask := uint64(len(t.slots) - 1)
-	idx := hashFrontendToken64(token) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			t.slots[idx] = frontendTokenSlot{token: token, state: state, occupied: true}
-			t.len++
-			return
-		}
-		if s.token == token {
-			s.state = state
-			return
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *frontendTokenTable) setConn(token serviceauthz.FrontendConnToken, conn net.Conn) {
-	n := len(t.slots)
-	if n == 0 {
-		return
-	}
-	mask := uint64(n - 1)
-	idx := hashFrontendToken64(token) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return
-		}
-		if s.token == token {
-			s.conn = conn
-			return
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *frontendTokenTable) delete(token serviceauthz.FrontendConnToken) {
-	n := len(t.slots)
-	if n == 0 {
-		return
-	}
-	mask := uint64(n - 1)
-	hole := hashFrontendToken64(token) & mask
-	for {
-		s := &t.slots[hole]
-		if !s.occupied {
-			return
-		}
-		if s.token == token {
-			break
-		}
-		hole = (hole + 1) & mask
-	}
-	j := (hole + 1) & mask
-	for t.slots[j].occupied {
-		home := hashFrontendToken64(t.slots[j].token) & mask
-		if (j-home)&mask >= (j-hole)&mask {
-			t.slots[hole] = t.slots[j]
-			hole = j
-		}
-		j = (j + 1) & mask
-	}
-	t.slots[hole] = frontendTokenSlot{}
-	t.len--
-}
+type frontendTokenTable = openTable[serviceauthz.FrontendConnToken, frontendTokenEntry, frontendTokenHasher]
 
 type frontendAdmission struct {
 	mu sync.Mutex
@@ -624,7 +502,7 @@ func (frontend *frontendAdmission) begin(native net.Listener) FrontendDrainAck {
 	}
 	for i := range frontend.tokens.slots {
 		if frontend.tokens.slots[i].occupied {
-			frontend.tokens.slots[i].state.eligible = true
+			frontend.tokens.slots[i].val.state.eligible = true
 		}
 	}
 	pg := frontend.pg
@@ -681,7 +559,9 @@ func (frontend *frontendAdmission) trackNativeConn(token serviceauthz.FrontendCo
 		return
 	}
 	frontend.mu.Lock()
-	frontend.tokens.setConn(token, conn)
+	if entry, ok := frontend.tokens.getPtr(token); ok {
+		entry.conn = conn
+	}
 	frontend.mu.Unlock()
 }
 
@@ -692,8 +572,8 @@ func (frontend *frontendAdmission) forceCloseLingering() {
 	frontend.mu.Lock()
 	conns := make([]net.Conn, 0, frontend.tokens.len)
 	for i := range frontend.tokens.slots {
-		if frontend.tokens.slots[i].occupied && frontend.tokens.slots[i].conn != nil {
-			conns = append(conns, frontend.tokens.slots[i].conn)
+		if frontend.tokens.slots[i].occupied && frontend.tokens.slots[i].val.conn != nil {
+			conns = append(conns, frontend.tokens.slots[i].val.conn)
 		}
 	}
 	pg := frontend.pg
@@ -752,7 +632,8 @@ func (frontend *frontendAdmission) FrontendContinuationCredential(
 		return serviceauthz.FrontendContinuationCredential{}, false
 	}
 	frontend.mu.Lock()
-	state, found := frontend.tokens.get(token)
+	entry, found := frontend.tokens.get(token)
+	state := entry.state
 	grant := frontend.grants[scope]
 	ready := grant.ready && state.eligible && state.scope == scope
 	digest := grant.digest
@@ -777,7 +658,7 @@ func (frontend *frontendAdmission) admit(scope serviceauthz.FrontendContinuation
 	if err != nil {
 		return serviceauthz.FrontendConnToken{}, false
 	}
-	frontend.tokens.put(token, frontendTokenState{scope: scope})
+	frontend.tokens.put(token, frontendTokenEntry{state: frontendTokenState{scope: scope}})
 	if scope == serviceauthz.FrontendScopeNative {
 		frontend.nativeActive++
 	}

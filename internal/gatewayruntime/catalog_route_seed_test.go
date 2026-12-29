@@ -16,6 +16,61 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
+type replicatedCatalogRouteSeedStartupHooks struct {
+	journalPresent   func(string) (bool, error)
+	settleOldSession func(context.Context, gateway.ReplicatedRoute) error
+}
+
+func recoverReplicatedCatalogRouteSeedStartup(
+	ctx context.Context,
+	journalPath string,
+	active *gateway.Snapshot,
+	activeRoute gateway.ReplicatedRoute,
+	state gateway.ReplicatedCatalogRouteSeedState,
+	hooks replicatedCatalogRouteSeedStartupHooks,
+) (*gateway.Snapshot, gateway.ReplicatedRoute,
+	gateway.ReplicatedCatalogRouteSeedState, error) {
+	if ctx == nil {
+		return nil, gateway.ReplicatedRoute{}, gateway.ReplicatedCatalogRouteSeedState{},
+			gateway.ErrReplicatedCatalog
+	}
+	pending, pendingExists := state.Pending()
+	if !pendingExists {
+		return active, activeRoute, state, nil
+	}
+	var pendingReplicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+	pendingRoute, ok := pending.ResolveReplicatedRoute(
+		gateway.ReplicatedCatalogDistribution,
+		gateway.ReplicatedCatalogShard,
+		pendingReplicas[:0],
+	)
+	if !ok {
+		return nil, gateway.ReplicatedRoute{}, gateway.ReplicatedCatalogRouteSeedState{},
+			gateway.ErrReplicatedCatalogMissing
+	}
+	changed := !sameReplicatedCatalogRoute(activeRoute, pendingRoute)
+	if changed {
+		if hooks.journalPresent == nil || hooks.settleOldSession == nil {
+			return nil, gateway.ReplicatedRoute{}, gateway.ReplicatedCatalogRouteSeedState{},
+				gateway.ErrReplicatedCatalog
+		}
+		present, err := hooks.journalPresent(journalPath)
+		if err != nil {
+			return nil, gateway.ReplicatedRoute{}, gateway.ReplicatedCatalogRouteSeedState{}, err
+		}
+		if present {
+			if err = hooks.settleOldSession(ctx, activeRoute); err != nil {
+				return nil, gateway.ReplicatedRoute{}, gateway.ReplicatedCatalogRouteSeedState{}, err
+			}
+		}
+	}
+	refreshed, err := state.PromotePendingAndReload()
+	if err != nil {
+		return nil, gateway.ReplicatedRoute{}, gateway.ReplicatedCatalogRouteSeedState{}, err
+	}
+	return pending, pendingRoute, refreshed, nil
+}
+
 func TestLoadReplicatedCatalogSeedsKeepsImmutableGenesisSeparate(t *testing.T) {
 	root := t.TempDir()
 	genesisPath := filepath.Join(root, "catalog-genesis.vibejson")

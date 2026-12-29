@@ -266,7 +266,7 @@ func serveFrontendDrainPreparedAckCutReadConnectionWithOptions(
 	if !cut.Valid() {
 		return fmt.Errorf("%w: invalid complete projected cut", errFrontendDrainPreparedAckSourceState)
 	}
-	if !frontendDrainPreparedAckCutAtLeastFloor(cut, request.SourceFloor) {
+	if !cut.AtLeastFloor(request.SourceFloor) {
 		return fmt.Errorf("%w: source floor mismatch directory=%d/%d catalog=%d/%d service=%d/%d",
 			errFrontendDrainPreparedAckSourceState, cut.DirectoryRevision, request.SourceFloor.DirectoryRevision,
 			cut.CatalogGeneration, request.SourceFloor.CatalogGeneration,
@@ -555,10 +555,4 @@ func frontendDrainPreparedAckSubjects(source gateway.FrontendDrainRuntimeCut) []
 		return bytes.Compare(left.DrainID[:], right.DrainID[:])
 	})
 	return result
-}
-
-func frontendDrainPreparedAckCutAtLeastFloor(
-	cut frontenddrain.PreparedAckCut, floor frontenddrain.PreparedAckCutReadFloor,
-) bool {
-	return cut.AtLeastFloor(floor)
 }

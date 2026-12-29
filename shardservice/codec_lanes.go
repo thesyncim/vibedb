@@ -9,6 +9,24 @@ import (
 	"github.com/thesyncim/vibedb/internal/exchange"
 )
 
+func (d *deccur) u16FromU32(badErr error) uint16 {
+	v := d.u32()
+	if v > math.MaxUint16 {
+		d.fail(badErr)
+		return 0
+	}
+	return uint16(v)
+}
+
+func (d *deccur) boolFlag() bool {
+	v := d.u8()
+	if v > 1 {
+		d.fail(errBadPresence)
+		return false
+	}
+	return v == 1
+}
+
 func (e *encbuf) repartitionRequest(request RepartitionRequest) {
 	e.fixed16(request.Operation)
 	e.u32(request.Stage)
@@ -36,21 +54,13 @@ func (e *encbuf) repartitionRequest(request RepartitionRequest) {
 func (d *deccur) repartitionRequest() (RepartitionRequest, error) {
 	request := RepartitionRequest{
 		Operation: exchange.ID(d.fixed16()), Stage: d.u32(), Attempt: d.u32(),
+		Producer: d.u16FromU32(errBadRepartition),
 	}
-	producer := d.u32()
-	if producer > math.MaxUint16 {
-		return RepartitionRequest{}, errBadRepartition
-	}
-	request.Producer = uint16(producer)
 	keys := d.count(4, MaxRepartitionKeyColumns)
 	if keys != 0 {
 		request.KeyColumns = make([]uint16, keys)
 		for i := range request.KeyColumns {
-			column := d.u32()
-			if column > math.MaxUint16 {
-				return RepartitionRequest{}, errBadRepartition
-			}
-			request.KeyColumns[i] = uint16(column)
+			request.KeyColumns[i] = d.u16FromU32(errBadRepartition)
 		}
 	}
 	targets := d.count(36, MaxRepartitionTargets)
@@ -132,15 +142,9 @@ func (d *deccur) exchangeRequest() (ExchangeRequest, error) {
 	}
 	switch request.Operation {
 	case ExchangeOpen:
-		producers := d.u32()
-		queued := d.u32()
-		producerBatches := d.u32()
-		if producers > math.MaxUint16 || queued > math.MaxUint16 || producerBatches > math.MaxUint16 {
-			return ExchangeRequest{}, errBadExchange
-		}
-		request.Producers = uint16(producers)
-		request.QueuedBatches = uint16(queued)
-		request.ProducerBatches = uint16(producerBatches)
+		request.Producers = d.u16FromU32(errBadExchange)
+		request.QueuedBatches = d.u16FromU32(errBadExchange)
+		request.ProducerBatches = d.u16FromU32(errBadExchange)
 		request.BufferedRows = d.u64()
 		request.BufferedBytes = d.u64()
 		request.TotalRows = d.u64()
@@ -152,17 +156,9 @@ func (d *deccur) exchangeRequest() (ExchangeRequest, error) {
 		}
 		request.Batch = batch
 	case ExchangePull:
-		present := d.u8()
-		if present > 1 {
-			return ExchangeRequest{}, errBadPresence
-		}
-		request.HasAck = present == 1
+		request.HasAck = d.boolFlag()
 		if request.HasAck {
-			producer := d.u32()
-			if producer > math.MaxUint16 {
-				return ExchangeRequest{}, errBadExchange
-			}
-			request.AckProducer = uint16(producer)
+			request.AckProducer = d.u16FromU32(errBadExchange)
 			request.AckSequence = d.u32()
 		}
 	case ExchangeCancel:
@@ -182,11 +178,7 @@ func (d *deccur) exchangeRequest() (ExchangeRequest, error) {
 		if keys > 0 {
 			request.GroupKeys = make([]uint16, keys)
 			for i := range request.GroupKeys {
-				column := d.u32()
-				if column > math.MaxUint16 {
-					return ExchangeRequest{}, errBadExchange
-				}
-				request.GroupKeys[i] = uint16(column)
+				request.GroupKeys[i] = d.u16FromU32(errBadExchange)
 			}
 		}
 		request.MaxStateBytes = d.u64()
@@ -208,24 +200,17 @@ func (e *encbuf) exchangeBatch(batch exchange.Batch) {
 	e.u32(uint32(batch.Producer))
 	e.u32(batch.Sequence)
 	e.u32(batch.Rows)
-	if batch.Final {
-		e.u8(1)
-	} else {
-		e.u8(0)
-	}
+	e.bool(batch.Final)
 	e.bytes(batch.Data)
 }
 
 func (d *deccur) exchangeBatch() (exchange.Batch, error) {
-	producer := d.u32()
-	batch := exchange.Batch{Sequence: d.u32(), Rows: d.u32()}
-	final := d.u8()
-	if producer > math.MaxUint16 || final > 1 {
-		return exchange.Batch{}, errBadExchange
+	batch := exchange.Batch{
+		Producer: d.u16FromU32(errBadExchange),
+		Sequence: d.u32(), Rows: d.u32(),
+		Final: d.boolFlag(),
+		Data:  d.slice(),
 	}
-	batch.Producer = uint16(producer)
-	batch.Final = final == 1
-	batch.Data = d.slice()
 	if d.bad() {
 		return exchange.Batch{}, d.why
 	}
@@ -254,11 +239,7 @@ func (d *deccur) exchangeReply() (ExchangeReply, error) {
 		return ExchangeReply{}, errBadEnum
 	}
 	if reply.Operation == ExchangePull {
-		eof := d.u8()
-		if eof > 1 {
-			return ExchangeReply{}, errBadPresence
-		}
-		reply.EOF = eof == 1
+		reply.EOF = d.boolFlag()
 		if !reply.EOF {
 			batch, err := d.exchangeBatch()
 			if err != nil {
@@ -337,11 +318,7 @@ func (e *encbuf) transactionReply(tx TransactionReply) {
 	e.u8(uint8(tx.Role))
 	e.fixed16(tx.ID)
 	e.u64(tx.Revision)
-	if tx.RecoveryExpired {
-		e.u8(1)
-	} else {
-		e.u8(0)
-	}
+	e.bool(tx.RecoveryExpired)
 	if tx.Role == TransactionRoleCoordinator {
 		e.u8(uint8(tx.CoordinatorState))
 	} else {
@@ -359,11 +336,7 @@ func (d *deccur) transactionReply() (TransactionReply, error) {
 	}
 	tx.ID = distributedtxn.ID(d.fixed16())
 	tx.Revision = d.u64()
-	expired := d.u8()
-	if expired > 1 {
-		return TransactionReply{}, errBadPresence
-	}
-	tx.RecoveryExpired = expired == 1
+	tx.RecoveryExpired = d.boolFlag()
 	state := d.u8()
 	if tx.Role == TransactionRoleCoordinator {
 		tx.CoordinatorState = distributedtxn.CoordinatorState(state)

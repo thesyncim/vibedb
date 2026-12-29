@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -126,68 +125,36 @@ func runDurableRequestRecoveryTopologyDemands(
 }
 
 func writePrometheusTxnRecoveryMetrics(buf *bytes.Buffer, snapshot gateway.DurableRequestRecoverySnapshot) {
-	buf.WriteString("# HELP vibedb_txn_recovery_passes_total Durable request recovery passes.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_passes_total counter\n")
-	fmt.Fprintf(buf, "vibedb_txn_recovery_passes_total %d\n", snapshot.Passes)
-
-	buf.WriteString("# HELP vibedb_txn_recovery_requests_scanned_total Open requests read from the open-request index.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_requests_scanned_total counter\n")
-	fmt.Fprintf(buf, "vibedb_txn_recovery_requests_scanned_total %d\n", snapshot.Scanned)
-
-	buf.WriteString("# HELP vibedb_txn_recovery_attempts_total Recovery attempts on stalled requests, by trigger.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_attempts_total counter\n")
+	promUint(buf, "vibedb_txn_recovery_passes_total", "counter", "Durable request recovery passes.", snapshot.Passes)
+	promUint(buf, "vibedb_txn_recovery_requests_scanned_total", "counter", "Open requests read from the open-request index.", snapshot.Scanned)
+	promHeader(buf, "vibedb_txn_recovery_attempts_total", "counter", "Recovery attempts on stalled requests, by trigger.")
 	for trigger := gateway.DurableRequestRecoveryBackground; trigger < gateway.DurableRequestRecoveryTriggerCount; trigger++ {
-		fmt.Fprintf(buf, "vibedb_txn_recovery_attempts_total{trigger=%q} %d\n", trigger.String(), snapshot.Attempts[trigger])
+		promUintLine(buf, "vibedb_txn_recovery_attempts_total", "trigger", trigger.String(), snapshot.Attempts[trigger])
 	}
-
-	buf.WriteString("# HELP vibedb_txn_recovery_resolved_total Attempts that reached a terminal outcome, by outcome.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_resolved_total counter\n")
+	promHeader(buf, "vibedb_txn_recovery_resolved_total", "counter", "Attempts that reached a terminal outcome, by outcome.")
 	for outcome := gateway.DurableRequestRecoveryCommitted; outcome < gateway.DurableRequestRecoveryOutcomeCount; outcome++ {
-		fmt.Fprintf(buf, "vibedb_txn_recovery_resolved_total{outcome=%q} %d\n", outcome.String(), snapshot.Resolved[outcome])
+		promUintLine(buf, "vibedb_txn_recovery_resolved_total", "outcome", outcome.String(), snapshot.Resolved[outcome])
 	}
-
-	buf.WriteString("# HELP vibedb_txn_recovery_advanced_total Attempts that moved a request without reaching its terminal.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_advanced_total counter\n")
-	fmt.Fprintf(buf, "vibedb_txn_recovery_advanced_total %d\n", snapshot.Advanced)
-
-	buf.WriteString("# HELP vibedb_txn_recovery_live_total Requests left alone because another party moved them.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_live_total counter\n")
-	fmt.Fprintf(buf, "vibedb_txn_recovery_live_total %d\n", snapshot.Live)
-
-	buf.WriteString("# HELP vibedb_txn_recovery_waiting_total Attempts that stopped for a reason expected to clear, by reason.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_waiting_total counter\n")
+	promUint(buf, "vibedb_txn_recovery_advanced_total", "counter", "Attempts that moved a request without reaching its terminal.", snapshot.Advanced)
+	promUint(buf, "vibedb_txn_recovery_live_total", "counter", "Requests left alone because another party moved them.", snapshot.Live)
+	promHeader(buf, "vibedb_txn_recovery_waiting_total", "counter", "Attempts that stopped for a reason expected to clear, by reason.")
 	for wait := gateway.DurableRequestRecoveryWaitNone + 1; wait < gateway.DurableRequestRecoveryWaitCount; wait++ {
-		fmt.Fprintf(buf, "vibedb_txn_recovery_waiting_total{reason=%q} %d\n", wait.String(), snapshot.Waiting[wait])
+		promUintLine(buf, "vibedb_txn_recovery_waiting_total", "reason", wait.String(), snapshot.Waiting[wait])
 	}
-
-	buf.WriteString("# HELP vibedb_txn_recovery_stuck Requests recovery cannot advance and no longer retries, by stall reason.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_stuck gauge\n")
+	promHeader(buf, "vibedb_txn_recovery_stuck", "gauge", "Requests recovery cannot advance and no longer retries, by stall reason.")
 	for reason := gateway.DurableRequestStallNone + 1; reason < gateway.DurableRequestStallReasonCount; reason++ {
-		fmt.Fprintf(buf, "vibedb_txn_recovery_stuck{reason=%q} %d\n", reason.String(), snapshot.Stuck[reason])
+		promUintLine(buf, "vibedb_txn_recovery_stuck", "reason", reason.String(), snapshot.Stuck[reason])
 	}
-
-	buf.WriteString("# HELP vibedb_txn_recovery_skipped_local_total Candidates not attempted because a call in this gateway was driving them.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_skipped_local_total counter\n")
-	fmt.Fprintf(buf, "vibedb_txn_recovery_skipped_local_total %d\n", snapshot.SkippedLocal)
-
-	buf.WriteString("# HELP vibedb_txn_recovery_open_requests Open durable requests counted by the last completed sweep of every ledger range.\n")
-	buf.WriteString("# TYPE vibedb_txn_recovery_open_requests gauge\n")
-	fmt.Fprintf(buf, "vibedb_txn_recovery_open_requests %d\n", snapshot.OpenRequests)
+	promUint(buf, "vibedb_txn_recovery_skipped_local_total", "counter", "Candidates not attempted because a call in this gateway was driving them.", snapshot.SkippedLocal)
+	promUint(buf, "vibedb_txn_recovery_open_requests", "gauge", "Open durable requests counted by the last completed sweep of every ledger range.", uint64(snapshot.OpenRequests))
 }
 
 // Keep split I/O off both the user request and abandoned transaction
 // recovery paths. Probe immediately on open, including after a crash.
 func runLedgerSplitScheduler(ctx context.Context, s *gateway.RequestLedgerSplitScheduler, interval time.Duration, logf func(string, ...any)) {
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
-	for {
+	runInterval(ctx, interval, true, func() {
 		if _, err := s.Pass(ctx); err != nil && ctx.Err() == nil {
 			logf("gateway: request ledger split: %v", err)
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
+	})
 }

@@ -565,18 +565,9 @@ func (d *deccur) requestFields(req *ShardRequest) error {
 	if len(d.b) != 0 && d.b[0] == accessScopeMarker {
 		d.u8()
 		req.BucketBits = d.u8()
-		count := d.count(8, distributedtxn.MaxIntentScopes)
-		if count != 0 {
-			if cap(req.AccessScopes) >= count {
-				req.AccessScopes = req.AccessScopes[:count]
-			} else {
-				req.AccessScopes = make([]distributedtxn.IntentScope, count)
-			}
-			for i := range req.AccessScopes {
-				req.AccessScopes[i] = distributedtxn.IntentScope{Start: d.u32(), End: d.u32()}
-			}
-		} else {
-			req.AccessScopes = nil
+		req.AccessScopes = resizeSlice(req.AccessScopes, d.count(8, distributedtxn.MaxIntentScopes))
+		for i := range req.AccessScopes {
+			req.AccessScopes[i] = distributedtxn.IntentScope{Start: d.u32(), End: d.u32()}
 		}
 		if d.bad() || !distributedtxn.ValidateIntentScopes(req.AccessScopes, req.BucketBits) {
 			return errBadTransaction
@@ -596,18 +587,9 @@ func (d *deccur) requestFields(req *ShardRequest) error {
 		req.GlobalIndexLookup.Relation = d.slice()
 		req.GlobalIndexLookup.IndexID = d.u64()
 		req.GlobalIndexLookup.Incarnation = d.u64()
-		count := d.count(4, maxParams)
-		if count != 0 {
-			if cap(req.GlobalIndexLookup.KeyTuples) >= count {
-				req.GlobalIndexLookup.KeyTuples = req.GlobalIndexLookup.KeyTuples[:count]
-			} else {
-				req.GlobalIndexLookup.KeyTuples = make([][]byte, count)
-			}
-			for i := range req.GlobalIndexLookup.KeyTuples {
-				req.GlobalIndexLookup.KeyTuples[i] = d.slice()
-			}
-		} else {
-			req.GlobalIndexLookup.KeyTuples = nil
+		req.GlobalIndexLookup.KeyTuples = resizeSlice(req.GlobalIndexLookup.KeyTuples, d.count(4, maxParams))
+		for i := range req.GlobalIndexLookup.KeyTuples {
+			req.GlobalIndexLookup.KeyTuples[i] = d.slice()
 		}
 		req.GlobalIndexLookup.LocatorCount = d.u8()
 		unique := d.u8()
@@ -628,37 +610,19 @@ func (d *deccur) requestFields(req *ShardRequest) error {
 			req.PrimaryKeyRead.Relation = replication.RelationID(d.u8())
 			req.PrimaryKeyRead.MaxDocumentBytes = d.u32()
 		}
-		pathCount := d.count(4, MaxPrimaryKeyPaths)
-		if pathCount != 0 {
-			if cap(req.PrimaryKeyRead.PrimaryPaths) >= pathCount {
-				req.PrimaryKeyRead.PrimaryPaths = req.PrimaryKeyRead.PrimaryPaths[:pathCount]
-			} else {
-				req.PrimaryKeyRead.PrimaryPaths = make([][]byte, pathCount)
+		req.PrimaryKeyRead.PrimaryPaths = resizeSlice(req.PrimaryKeyRead.PrimaryPaths, d.count(4, MaxPrimaryKeyPaths))
+		for i := range req.PrimaryKeyRead.PrimaryPaths {
+			req.PrimaryKeyRead.PrimaryPaths[i] = d.slice()
+			if len(req.PrimaryKeyRead.PrimaryPaths[i]) == 0 {
+				return errBadPrimaryKeyRead
 			}
-			for i := range req.PrimaryKeyRead.PrimaryPaths {
-				req.PrimaryKeyRead.PrimaryPaths[i] = d.slice()
-				if len(req.PrimaryKeyRead.PrimaryPaths[i]) == 0 {
-					return errBadPrimaryKeyRead
-				}
-			}
-		} else {
-			req.PrimaryKeyRead.PrimaryPaths = nil
 		}
-		count := d.count(4, maxParams)
-		if count != 0 {
-			if cap(req.PrimaryKeyRead.Keys) >= count {
-				req.PrimaryKeyRead.Keys = req.PrimaryKeyRead.Keys[:count]
-			} else {
-				req.PrimaryKeyRead.Keys = make([][]byte, count)
+		req.PrimaryKeyRead.Keys = resizeSlice(req.PrimaryKeyRead.Keys, d.count(4, maxParams))
+		for i := range req.PrimaryKeyRead.Keys {
+			req.PrimaryKeyRead.Keys[i] = d.slice()
+			if len(req.PrimaryKeyRead.Keys[i]) == 0 {
+				return errBadPrimaryKeyRead
 			}
-			for i := range req.PrimaryKeyRead.Keys {
-				req.PrimaryKeyRead.Keys[i] = d.slice()
-				if len(req.PrimaryKeyRead.Keys[i]) == 0 {
-					return errBadPrimaryKeyRead
-				}
-			}
-		} else {
-			req.PrimaryKeyRead.Keys = nil
 		}
 		if d.bad() || !req.PrimaryKeyRead.canonical() {
 			return errBadPrimaryKeyRead

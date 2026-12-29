@@ -1,17 +1,14 @@
 package gatewayruntime
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	randv2 "math/rand/v2"
 	"os"
-	"path/filepath"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
@@ -109,21 +106,8 @@ func openPostgresDirectPool(path string, authority serviceauthz.Authority, servi
 	if !ok || !authority.Valid() || path == "" {
 		return nil, errInvalidDurableRequestAdapter
 	}
-	for _, name := range []string{path, path + ".lock"} {
-		info, e := os.Lstat(name)
-		if e == nil && !info.Mode().IsRegular() {
-			return nil, errInvalidDurableRequestAdapter
-		}
-		if e != nil && !errors.Is(e, os.ErrNotExist) {
-			return nil, e
-		}
-	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := openRegularFileLock(path, errInvalidDurableRequestAdapter)
 	if err != nil {
-		return nil, err
-	}
-	if err = storeio.LockWriter(lock); err != nil {
-		_ = lock.Close()
 		return nil, err
 	}
 	p := &postgresDirectPool{path: path, lock: lock, service: service, prepared: prepared, slots: make(chan *postgresDirectSlot, postgresDirectLanes)}
@@ -133,8 +117,11 @@ func openPostgresDirectPool(path string, authority serviceauthz.Authority, servi
 			_ = p.Close()
 		}
 	}()
-	file, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
+	payload, exists, err := readChecksummedFile(path, 65536, errInvalidDurableRequestAdapter)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
 		p.record.Version, p.record.Authority = 1, authority
 		p.record.Lanes = make([]postgresDirectReservationLane, postgresDirectLanes)
 		for i := range p.record.Lanes {
@@ -142,23 +129,8 @@ func openPostgresDirectPool(path string, authority serviceauthz.Authority, servi
 				return nil, err
 			}
 		}
-	} else if err != nil {
+	} else if err = vibejson.Unmarshal(payload, &p.record); err != nil {
 		return nil, err
-	} else {
-		raw, readErr := io.ReadAll(io.LimitReader(file, 65537))
-		if err = errors.Join(readErr, file.Close()); err != nil {
-			return nil, err
-		}
-		if len(raw) <= sha256.Size || len(raw) > 65536 {
-			return nil, errInvalidDurableRequestAdapter
-		}
-		digest := sha256.Sum256(raw[sha256.Size:])
-		if !bytes.Equal(raw[:sha256.Size], digest[:]) {
-			return nil, errInvalidDurableRequestAdapter
-		}
-		if err = vibejson.Unmarshal(raw[sha256.Size:], &p.record); err != nil {
-			return nil, err
-		}
 	}
 	if p.record.Version != 1 || p.record.Authority != authority || len(p.record.Lanes) != postgresDirectLanes {
 		return nil, errInvalidDurableRequestAdapter
@@ -215,39 +187,7 @@ func (p *postgresDirectPool) save() (err error) {
 		return err
 	}
 	digest := sha256.Sum256(raw)
-	name := p.path + ".pending"
-	if info, e := os.Lstat(name); e == nil {
-		if !info.Mode().IsRegular() {
-			return errInvalidDurableRequestAdapter
-		}
-		if err = os.Remove(name); err != nil {
-			return err
-		}
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
-	}
-	file, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(name)
-	if _, err = file.Write(digest[:]); err == nil {
-		_, err = file.Write(raw)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if err = errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	if err = os.Rename(name, p.path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(p.path))
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return atomicWriteSyncedPending(p.path, errInvalidDurableRequestAdapter, digest[:], raw)
 }
 
 // Close is called only after the owner has drained active requests.

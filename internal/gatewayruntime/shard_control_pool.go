@@ -537,6 +537,19 @@ func (c *gatewayPooledPeerConnection) finishIO(conn rafttransport.PeerConnection
 	}
 }
 
+func (c *gatewayPooledPeerConnection) failIO(conn rafttransport.PeerConnection) {
+	c.mu.Lock()
+	c.canRetry = false
+	c.reqBuf = nil
+	c.tainted = true
+	c.ioActive--
+	closeNow := c.closed && c.ioActive == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = conn.Close()
+	}
+}
+
 func (c *gatewayPooledPeerConnection) abortRedial(conn rafttransport.PeerConnection) {
 	if conn != nil {
 		_ = conn.Close()
@@ -652,16 +665,7 @@ func (c *gatewayPooledPeerConnection) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	c.mu.Lock()
-	c.canRetry = false
-	c.reqBuf = nil
-	c.tainted = true
-	c.ioActive--
-	closeNow := c.closed && c.ioActive == 0
-	c.mu.Unlock()
-	if closeNow {
-		_ = conn.Close()
-	}
+	c.failIO(conn)
 	return n, err
 }
 
@@ -725,17 +729,10 @@ func (c *gatewayPooledPeerConnection) Read(dst []byte) (int, error) {
 		return n, err
 	}
 
-	c.mu.Lock()
 	if err != nil {
-		c.canRetry = false
-		c.reqBuf = nil
-		c.tainted = true
-	}
-	c.ioActive--
-	closeNow := c.closed && c.ioActive == 0
-	c.mu.Unlock()
-	if closeNow {
-		_ = conn.Close()
+		c.failIO(conn)
+	} else {
+		c.finishIO(conn, false)
 	}
 	return n, err
 }

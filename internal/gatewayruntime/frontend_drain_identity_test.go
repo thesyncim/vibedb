@@ -18,8 +18,8 @@ func TestDrainIdentityMatchesNodeRecord(t *testing.T) {
 	node := frontendParticipantWireRecord(profile)
 	node.CatalogGeneration = 1
 	runtime := &Runtime{config: Config{TLSProfile: profile}, frontend: newFrontendAdmission(FrontendDrainIdentity{}, false, false)}
-	runtime.frontend.tokens.put(serviceauthz.FrontendConnToken{1}, frontendTokenState{
-		scope: serviceauthz.FrontendScopePostgreSQL, eligible: true,
+	runtime.frontend.tokens.put(serviceauthz.FrontendConnToken{1}, frontendTokenEntry{
+		state: frontendTokenState{scope: serviceauthz.FrontendScopePostgreSQL, eligible: true},
 	})
 	identity := frontendDrainIdentityOf(node, 9)
 	runtime.SetFrontendDrainIdentity(identity)

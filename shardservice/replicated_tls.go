@@ -164,8 +164,7 @@ func (capability *ReplicatedServerTLS) release(connection net.Conn) {
 	capability.mu.Unlock()
 }
 
-func (capability *ReplicatedServerTLS) closeActive() {
-	capability.mu.Lock()
+func (capability *ReplicatedServerTLS) closeActiveLocked() {
 	for _, binding := range capability.localBindings {
 		binding.cancel()
 	}
@@ -176,6 +175,11 @@ func (capability *ReplicatedServerTLS) closeActive() {
 		delete(capability.active, connection)
 	}
 	capability.activeCount.Store(0)
+}
+
+func (capability *ReplicatedServerTLS) closeActive() {
+	capability.mu.Lock()
+	capability.closeActiveLocked()
 	capability.mu.Unlock()
 }
 
@@ -202,16 +206,7 @@ func (capability *ReplicatedServerTLS) Rotate(profile *rafttransport.PeerTLS, al
 		generation:    capability.generation,
 	})
 	capability.generationAtomic.Store(capability.generation)
-	for _, binding := range capability.localBindings {
-		binding.cancel()
-	}
-	clear(capability.localBindings)
-	capability.localBindings = capability.localBindings[:0]
-	for connection := range capability.active {
-		_ = connection.Close()
-		delete(capability.active, connection)
-	}
-	capability.activeCount.Store(0)
+	capability.closeActiveLocked()
 	capability.mu.Unlock()
 	return nil
 }
