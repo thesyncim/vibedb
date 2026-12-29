@@ -1,6 +1,8 @@
 package storeio
 
-import "strconv"
+import (
+	"github.com/thesyncim/vibecodec/compactstream"
+)
 
 // A number spelling is admitted to the typed integer token only when it
 // matches -?(0|[1-9][0-9]{0,17}) and is not -0. Such a spelling is the
@@ -30,40 +32,9 @@ const canonicalDecimalPairs = "" +
 	"80818283848586878889" +
 	"90919293949596979899"
 
-// CanonicalIntValue is the admission predicate: it reports whether spelling
-// is a canonical integer token and, when it is, the int64 value whose
-// AppendCanonicalInt spelling is byte-identical to the input.
+// CanonicalIntValue delegates to github.com/thesyncim/vibecodec/compactstream.
 func CanonicalIntValue(spelling []byte) (int64, bool) {
-	digits := spelling
-	neg := false
-	if len(digits) > 0 && digits[0] == '-' {
-		neg = true
-		digits = digits[1:]
-	}
-	if len(digits) == 0 || len(digits) > CanonicalIntMaxDigits {
-		return 0, false
-	}
-	if digits[0] == '0' {
-		// "0" alone is canonical; a leading zero before more digits is not,
-		// and -0 is excluded because AppendInt(0) spells "0".
-		if len(digits) != 1 || neg {
-			return 0, false
-		}
-		return 0, true
-	}
-	var v uint64
-	for _, c := range digits {
-		d := uint64(c - '0')
-		if d > 9 {
-			return 0, false
-		}
-		// No overflow possible: 18 digits max stays under 2^63.
-		v = v*10 + d
-	}
-	if neg {
-		return -int64(v), true
-	}
-	return int64(v), true
+	return compactstream.CanonicalIntValue(spelling)
 }
 
 // exactDecimalInt64Value reports whether a validated JSON number denotes an
@@ -183,19 +154,9 @@ func exactDecimalInt64Value(spelling []byte) (int64, bool) {
 	return int64(magnitude), true
 }
 
-// AppendCanonicalInt regenerates the canonical spelling of an admitted
-// value. For any (v, true) from CanonicalIntValue the output is
-// byte-identical to the admitted spelling — the identity the
-// differential test pins.
+// AppendCanonicalInt delegates to github.com/thesyncim/vibecodec/compactstream.
 func AppendCanonicalInt(dst []byte, v int64) []byte {
-	if v >= 0 && v < 1_000_000 {
-		return appendCanonicalUint6(dst, uint64(v))
-	}
-	if v < 0 && v > -1_000_000 {
-		dst = append(dst, '-')
-		return appendCanonicalUint6(dst, uint64(-v))
-	}
-	return strconv.AppendInt(dst, v, 10)
+	return compactstream.AppendCanonicalInt(dst, v)
 }
 
 // appendCanonicalUint6 is the scan-dominant integer renderer. IDs, counters,
@@ -259,66 +220,12 @@ func appendFixedUint8(dst []byte, v uint32) []byte {
 	return append(dst, a0, a1, b0, b1, c0, c1, d0, d1)
 }
 
-// AppendZigzagVarint appends the canonical-integer token payload: zigzag
-// mapping (small magnitudes of either sign become small unsigned values)
-// followed by base-128 varint, little-endian groups, high bit as
-// continuation. At most 10 bytes; the corpus-typical 5-digit id takes 3.
+// AppendZigzagVarint delegates to github.com/thesyncim/vibecodec/compactstream.
 func AppendZigzagVarint(dst []byte, v int64) []byte {
-	u := uint64(v)<<1 ^ uint64(v>>63)
-	for u >= 0x80 {
-		dst = append(dst, byte(u)|0x80)
-		u >>= 7
-	}
-	return append(dst, byte(u))
+	return compactstream.AppendZigzagVarint(dst, v)
 }
 
-// DecodeZigzagVarint decodes one zigzag varint from the front of b,
-// returning the value and the number of bytes consumed. A truncated,
-// oversized (more than 10 bytes), or non-minimal-length final-byte overflow
-// input returns n == 0: the decoder fails closed rather than guessing,
-// because a token stream is trusted only as far as its checksummed page and
-// a bad length here would misframe every following token.
+// DecodeZigzagVarint delegates to github.com/thesyncim/vibecodec/compactstream.
 func DecodeZigzagVarint(b []byte) (v int64, n int) {
-	if len(b) == 0 {
-		return 0, 0
-	}
-	c0 := b[0]
-	if c0 < 0x80 {
-		u := uint64(c0)
-		return int64(u>>1) ^ -int64(u&1), 1
-	}
-	if len(b) < 2 {
-		return 0, 0
-	}
-	c1 := b[1]
-	if c1 < 0x80 {
-		u := uint64(c0&0x7f) | uint64(c1)<<7
-		return int64(u>>1) ^ -int64(u&1), 2
-	}
-	if len(b) < 3 {
-		return 0, 0
-	}
-	c2 := b[2]
-	if c2 < 0x80 {
-		u := uint64(c0&0x7f) | uint64(c1&0x7f)<<7 | uint64(c2)<<14
-		return int64(u>>1) ^ -int64(u&1), 3
-	}
-	u := uint64(c0&0x7f) | uint64(c1&0x7f)<<7 | uint64(c2&0x7f)<<14
-	shift := uint(21)
-	for i := 3; i < len(b); i++ {
-		c := b[i]
-		if shift == 63 && c > 1 {
-			// The tenth byte may only contribute the top bit of a uint64.
-			return 0, 0
-		}
-		u |= uint64(c&0x7f) << shift
-		if c < 0x80 {
-			return int64(u>>1) ^ -int64(u&1), i + 1
-		}
-		shift += 7
-		if shift > 63 {
-			return 0, 0
-		}
-	}
-	return 0, 0
+	return compactstream.DecodeZigzagVarint(b)
 }
