@@ -85,48 +85,42 @@ func (s *SwizzledPageSlot) CompareAndClear(frameIdx int, epoch uint64) bool {
 	return s.packed.CompareAndSwap(want, 0)
 }
 
-// PinSwizzled acquires a lease for ref, taking the lock-free direct frame
-// index fast path when slot points at a resident frame matching ref and its
-// packed epoch. Hash directory lookup is completely bypassed on hit.
+// PinSwizzled acquires a lease for ref, taking vibemem/pagecache's direct
+// frame-index hinted fast path when slot points at a resident frame whose
+// packed epoch still matches. Hash directory lookup is bypassed on hit.
 //
-// On stale epoch, eviction, key mismatch, or non-ready frame state, slot is
-// cleared via CompareAndClear before falling back to Acquire, which refreshes
-// slot on success. Full 64-bit epoch and immutable key validation inside
-// tryPinFrameReadyActive keep even 40-bit epoch wrap fail-closed.
+// On stale epoch, eviction, key mismatch, or error, slot is cleared via
+// CompareAndClear and refreshed from the acquired lease. Full key and epoch
+// validation inside vibemem/pagecache keep even 40-bit epoch wrap fail-closed.
 func (c *PageCache) PinSwizzled(slot *SwizzledPageSlot, ref PageRef) (PageLease, error) {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return PageLease{}, ErrPageCacheClosed
 	}
 	if slot == nil {
 		return c.Acquire(ref)
 	}
-	key, err := c.validateRef(ref)
-	if err != nil {
-		return PageLease{}, err
-	}
-	if frameIdx, slotEpoch, ok := slot.Load(); ok {
-		if frameIdx < c.frameCount && !c.closing.Load() {
-			frame := c.residentFrame(frameIdx)
-			if frame != nil &&
-				(frame.epoch.Load()&swizzledEpochMask) == slotEpoch &&
-				frame.state.Load() == uint32(pageCacheReady) {
-				var lease PageLease
-				if c.tryPinFrameReadyActive(frameIdx, frame, key, &lease) {
-					if (lease.epoch & swizzledEpochMask) != slotEpoch {
-						slot.Store(lease.frame, lease.epoch)
-					}
-					return lease, nil
-				}
-			}
+	var hint pageCacheFrameHint
+	frameIdx, slotEpoch, hadSlot := slot.Load()
+	if hadSlot {
+		if frameIdx < c.frameCount && (c.frameAt(frameIdx).epoch.Load()&swizzledEpochMask) == slotEpoch {
+			hint.Store(frameIdx)
+		} else {
+			slot.CompareAndClear(frameIdx, slotEpoch)
+			hadSlot = false
 		}
-		slot.CompareAndClear(frameIdx, slotEpoch)
 	}
-	lease, err := c.Acquire(ref)
+	lease, err := c.acquireFrameHinted(ref, &hint)
 	if err != nil {
+		if hadSlot {
+			slot.CompareAndClear(frameIdx, slotEpoch)
+		}
 		return PageLease{}, err
 	}
+	epoch := lease.inner.Epoch()
 	if lease.frame <= swizzledMaxFrame {
-		slot.Store(lease.frame, lease.epoch)
+		if !hadSlot || lease.frame != frameIdx || (epoch&swizzledEpochMask) != slotEpoch {
+			slot.Store(lease.frame, epoch)
+		}
 	} else {
 		slot.Clear()
 	}

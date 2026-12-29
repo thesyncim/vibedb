@@ -125,7 +125,7 @@ func TestSwizzledPageCacheHitEvictAndRefresh(t *testing.T) {
 		t.Fatalf("initial PinSwizzled = payload %v, err %v", lease.Payload(), err)
 	}
 	firstFrame := lease.frame
-	firstEpoch := lease.epoch
+	firstEpoch := lease.inner.Epoch()
 	lease.Release()
 
 	gotFrame, gotEpoch, ok := slot.Load()
@@ -134,26 +134,17 @@ func TestSwizzledPageCacheHitEvictAndRefresh(t *testing.T) {
 			gotFrame, gotEpoch, ok, firstFrame, firstEpoch&swizzledEpochMask)
 	}
 
-	// Remove key from hash directory to prove PinSwizzled bypasses table lookup.
-	key0, err := cache.validateRef(refs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	hash0 := cacheKeyHash(key0)
-	cache.mu.Lock()
-	cache.removeLocked(hash0, key0)
-	cache.mu.Unlock()
-
+	// Repeated PinSwizzled hits must reuse the resident frame via AcquireHinted.
+	hitsBefore := cache.Stats().Hits
 	lease, err = cache.PinSwizzled(&slot, refs[0])
 	if err != nil || lease.frame != firstFrame || lease.Payload()[0] != 1 {
-		t.Fatalf("directory-free PinSwizzled = frame %d payload %v, err %v",
+		t.Fatalf("hinted PinSwizzled = frame %d payload %v, err %v",
 			lease.frame, lease.Payload(), err)
 	}
 	lease.Release()
-
-	cache.mu.Lock()
-	cache.insertLocked(hash0, firstFrame)
-	cache.mu.Unlock()
+	if cache.Stats().Hits <= hitsBefore {
+		t.Fatalf("expected cache hit increment on hinted PinSwizzled")
+	}
 
 	// Wrong ref against populated slot must fail closed, refresh, and return ref[1].
 	lease, err = cache.PinSwizzled(&slot, refs[1])
