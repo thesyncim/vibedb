@@ -383,7 +383,7 @@ func (c *rowDescCatalog) loadViews() {
 }
 
 func (c *rowDescCatalog) findView(name string) (int, bool) {
-	if name == "" || hasPGCatalogPrefix(name) {
+	if name == "" || hasVirtualCatalogPrefix(name) {
 		return -1, false
 	}
 	c.loadViews()
@@ -439,6 +439,38 @@ func (c *rowDescCatalog) viewColumns(idx, depth int) []colOrigin {
 	return out
 }
 
+func (e rowDescTableCol) origin(tableOID uint32) colOrigin {
+	return colOrigin{tableOID: tableOID, attrNum: e.attrNum, colInfo: e.colInfo, hasColInfo: e.hasColInfo}
+}
+
+// forEachTableAttr emits info's attributes in pg_attribute order: declared
+// columns, primary key, then indexed paths, skipping names for which seen is true.
+func forEachTableAttr(info sqldriver.TableInfo, seen func(string) bool, fn func(int16, string, sqldriver.ColumnInfo, bool) bool) {
+	attnum := int32(0)
+	emit := func(ptr string, col sqldriver.ColumnInfo, has bool) bool {
+		if seen(ptr) {
+			return true
+		}
+		attnum++
+		return attnum <= math.MaxInt16 && fn(int16(attnum), ptr, col, has)
+	}
+	for i := range info.Columns {
+		if !emit(info.Columns[i].Path, info.Columns[i], true) {
+			return
+		}
+	}
+	if info.PrimaryKey != "" && !emit(info.PrimaryKey, sqldriver.ColumnInfo{}, false) {
+		return
+	}
+	for ii := range info.Indexes {
+		for _, ptr := range info.Indexes[ii].Paths {
+			if !emit(ptr, sqldriver.ColumnInfo{}, false) {
+				return
+			}
+		}
+	}
+}
+
 func (c *rowDescCatalog) ensureTableCols(idx int) *rowDescTableColIndex {
 	if idx < 0 || idx >= len(c.tables) {
 		return nil
@@ -450,57 +482,15 @@ func (c *rowDescCatalog) ensureTableCols(idx int) *rowDescTableColIndex {
 	if slot.byPath != nil {
 		return slot
 	}
-	info := &c.tables[idx]
+	info := c.tables[idx]
 	capHint := len(info.Columns) + 1
 	entries := make([]rowDescTableCol, 0, capHint)
 	byPath := bytemap.NewTable[uint32](capHint)
-	attnum := int32(0)
-	// 1. Declared schema columns in catalog order, skipping duplicates.
-	for i := range info.Columns {
-		p := info.Columns[i].Path
-		if byPath.HasString(p) {
-			continue
-		}
-		attnum++
-		if attnum > math.MaxInt16 {
-			break
-		}
+	forEachTableAttr(info, byPath.HasString, func(num int16, p string, col sqldriver.ColumnInfo, has bool) bool {
 		byPath.PutString(p, uint32(len(entries)))
-		entries = append(entries, rowDescTableCol{
-			attrNum:    int16(attnum),
-			colInfo:    info.Columns[i],
-			hasColInfo: true,
-		})
-	}
-	// 2. Primary key pointer (e.g. schema-free table with PRIMARY KEY (id)).
-	if info.PrimaryKey != "" && attnum < math.MaxInt16 {
-		if !byPath.HasString(info.PrimaryKey) {
-			attnum++
-			byPath.PutString(info.PrimaryKey, uint32(len(entries)))
-			entries = append(entries, rowDescTableCol{
-				attrNum: int16(attnum),
-			})
-		}
-	}
-	// 3. Indexed pointers not in schema or primary key.
-	for ii := range info.Indexes {
-		if attnum >= math.MaxInt16 {
-			break
-		}
-		for _, ptr := range info.Indexes[ii].Paths {
-			if byPath.HasString(ptr) {
-				continue
-			}
-			attnum++
-			if attnum > math.MaxInt16 {
-				break
-			}
-			byPath.PutString(ptr, uint32(len(entries)))
-			entries = append(entries, rowDescTableCol{
-				attrNum: int16(attnum),
-			})
-		}
-	}
+		entries = append(entries, rowDescTableCol{attrNum: num, colInfo: col, hasColInfo: has})
+		return true
+	})
 	slot.entries = entries
 	slot.byPath = byPath
 	return slot
@@ -525,62 +515,29 @@ func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTab
 	if !ok {
 		return rowDescTableCol{}, false
 	}
-	return rowDescTableCol{
-		attrNum:    attrNum,
-		colInfo:    colInfo,
-		hasColInfo: hasCol,
-	}, true
-}
-
-func hasColPath(cols []sqldriver.ColumnInfo, ptr string) bool {
-	for i := range cols {
-		if cols[i].Path == ptr {
-			return true
-		}
-	}
-	return false
+	return rowDescTableCol{attrNum: attrNum, colInfo: colInfo, hasColInfo: hasCol}, true
 }
 
 // lookupTableColumn finds pointer's 1-based pg_attribute.attnum and declared
 // ColumnInfo (when present) on info, matching sql/driver's pg_attribute layout.
 func lookupTableColumn(info sqldriver.TableInfo, pointer string) (attrNum int16, col sqldriver.ColumnInfo, hasCol bool, ok bool) {
-	attnum := int32(0)
-	check := func(p string, c sqldriver.ColumnInfo, has bool) bool {
-		attnum++
-		if p == pointer && attnum <= math.MaxInt16 {
-			attrNum, col, hasCol, ok = int16(attnum), c, has, true
+	var stack [32]string
+	seen := stack[:0]
+	has := func(p string) bool {
+		if slices.Contains(seen, p) {
 			return true
 		}
+		seen = append(seen, p)
 		return false
 	}
-	for i := range info.Columns {
-		p := info.Columns[i].Path
-		if !hasColPath(info.Columns[:i], p) && check(p, info.Columns[i], true) {
-			return
+	forEachTableAttr(info, has, func(num int16, p string, c sqldriver.ColumnInfo, hc bool) bool {
+		if p == pointer {
+			attrNum, col, hasCol, ok = num, c, hc, true
+			return false
 		}
-	}
-	if info.PrimaryKey != "" && !hasColPath(info.Columns, info.PrimaryKey) && check(info.PrimaryKey, sqldriver.ColumnInfo{}, false) {
-		return
-	}
-	for ii := range info.Indexes {
-		for pi, ptr := range info.Indexes[ii].Paths {
-			if ptr == info.PrimaryKey || hasColPath(info.Columns, ptr) {
-				continue
-			}
-			seen := false
-			for prevI := 0; prevI <= ii && !seen; prevI++ {
-				limit := len(info.Indexes[prevI].Paths)
-				if prevI == ii {
-					limit = pi
-				}
-				seen = slices.Contains(info.Indexes[prevI].Paths[:limit], ptr)
-			}
-			if !seen && check(ptr, sqldriver.ColumnInfo{}, false) {
-				return
-			}
-		}
-	}
-	return 0, sqldriver.ColumnInfo{}, false, false
+		return true
+	})
+	return
 }
 
 func appendColumnPointer(dst []byte, name string) []byte {

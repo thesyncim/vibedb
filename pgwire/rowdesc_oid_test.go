@@ -751,3 +751,104 @@ func TestRowDescCatalogGenerationCacheAndDDLInvalidation(t *testing.T) {
 		t.Fatalf("fallback backend without BackendCatalogEpoch called Tables() %d times for 4 queries, want 4", got)
 	}
 }
+
+func TestRowDescWave8PG18Parity(t *testing.T) {
+	// builtinTextArgument must NOT coerce integer arguments of regexp_* functions to text.
+	if builtinTextArgument("regexp_count", 2, 4) || !builtinTextArgument("regexp_count", 3, 4) {
+		t.Fatal("regexp_count arg typing mismatch")
+	}
+	if builtinTextArgument("regexp_substr", 2, 6) || builtinTextArgument("regexp_substr", 3, 6) ||
+		!builtinTextArgument("regexp_substr", 4, 6) || builtinTextArgument("regexp_substr", 5, 6) {
+		t.Fatal("regexp_substr arg typing mismatch")
+	}
+	if !builtinTextArgument("regexp_replace", 3, 4) || builtinTextArgument("regexp_replace", 3, 5) ||
+		builtinTextArgument("regexp_replace", 4, 6) || !builtinTextArgument("regexp_replace", 5, 6) {
+		t.Fatal("regexp_replace arg typing mismatch")
+	}
+	if !builtinTextArgument("jsonb_extract_path_text", 1, 2) || builtinTextArgument("jsonb_extract_path_text", 0, 2) {
+		t.Fatal("jsonb_extract_path_text arg typing mismatch")
+	}
+	if !builtinReturnsText("chr") || !builtinReturnsText("jsonb_extract_path_text") || !builtinReturnsText("current_database") {
+		t.Fatal("builtinReturnsText missing expected text-returning built-ins")
+	}
+
+	// Wire-level RowDescription OIDs for PG 18.6 built-ins under vibedb.typed_results = on.
+	c := connectSQLCatalog(t)
+	requireWireOK(t, c.query(`SET vibedb.typed_results = on`))
+	requireWireOK(t, c.query(`CREATE TABLE docs (id INTEGER PRIMARY KEY, label TEXT NOT NULL)`))
+	requireWireOK(t, c.query(`INSERT INTO docs VALUES (1, 'hello')`))
+
+	cases := []struct {
+		sql  string
+		oids []int32
+	}{
+		{`SELECT ascii('A'), strpos('abc', 'b'), regexp_count('ababa', 'a'), cardinality(ARRAY['a','b'])`, []int32{oidInt4, oidInt4, oidInt4, oidInt4}},
+		{`SELECT starts_with('abc', 'a'), regexp_like('abc', 'b')`, []int32{oidBool, oidBool}},
+		{`SELECT gen_random_uuid()`, []int32{oidUUID}},
+		{`SELECT pi(), random()`, []int32{oidFloat8, oidFloat8}},
+		{`SELECT length('abc')`, []int32{oidInt4}},
+		{`SELECT parse_ident('a.b')`, []int32{1009}},
+		{`SELECT jsonb_array_length('[1,2,3]'::jsonb)`, []int32{oidInt4}},
+	}
+	for _, tc := range cases {
+		msgs := c.query(tc.sql)
+		requireWireOK(t, msgs)
+		desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+		if len(desc) != len(tc.oids) {
+			t.Fatalf("%s: got %d cols, want %d", tc.sql, len(desc), len(tc.oids))
+		}
+		for i, want := range tc.oids {
+			if desc[i].oid != want {
+				t.Fatalf("%s: col[%d] (%s) oid = %d, want %d", tc.sql, i, desc[i].name, desc[i].oid, want)
+			}
+		}
+	}
+
+	// Extended protocol: regexp_count integer start param stays unknown (0), not coerced to text.
+	c.send(msgParse, parseMsg("rc", `SELECT regexp_count('ababa', $1, $2, $3)`))
+	c.send(msgDescribe, describeMsg(targetStatement, "rc"))
+	c.send(msgSync, nil)
+	msgs := c.until(msgReadyForQuery)
+	requireWireOK(t, msgs)
+	pdesc := decodeParameterDescription(t, find(t, msgs, msgParameterDesc).body)
+	if len(pdesc) != 3 || pdesc[0] != oidText || pdesc[1] != 0 || pdesc[2] != oidText {
+		t.Fatalf("regexp_count ParameterDescription = %v, want [%d 0 %d]", pdesc, oidText, oidText)
+	}
+
+	// Extended protocol: ScalarLeft ExprIn + chr($1) text inference.
+	c.send(msgParse, parseMsg("in_text", `SELECT id FROM docs WHERE upper(label) IN ($1, 'WORLD')`))
+	c.send(msgDescribe, describeMsg(targetStatement, "in_text"))
+	c.send(msgSync, nil)
+	msgs = c.until(msgReadyForQuery)
+	requireWireOK(t, msgs)
+	pdesc = decodeParameterDescription(t, find(t, msgs, msgParameterDesc).body)
+	if len(pdesc) != 1 || pdesc[0] != oidText {
+		t.Fatalf("upper(label) IN ($1) ParameterDescription = %v, want [%d]", pdesc, oidText)
+	}
+
+	c.send(msgParse, parseMsg("chr_eq", `SELECT chr(65) = $1`))
+	c.send(msgDescribe, describeMsg(targetStatement, "chr_eq"))
+	c.send(msgSync, nil)
+	msgs = c.until(msgReadyForQuery)
+	requireWireOK(t, msgs)
+	pdesc = decodeParameterDescription(t, find(t, msgs, msgParameterDesc).body)
+	if len(pdesc) != 1 || pdesc[0] != oidText {
+		t.Fatalf("chr(65) = $1 ParameterDescription = %v, want [%d]", pdesc, oidText)
+	}
+
+	// Derived subquery unaliased aggregate/function output names propagate via outputName.
+	cat := &rowDescCatalog{}
+	sel, err := sqlast.Parse(`SELECT count, upper FROM (SELECT count(*), upper(label) FROM docs GROUP BY label) s`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived, ok := cat.resolveDerivedOutputs(sel.From[0].Query, 0)
+	if !ok || len(derived) != 2 || derived[0].name != "count" || derived[1].name != "upper" {
+		t.Fatalf("resolveDerivedOutputs = (%+v, %v), want [count, upper]", derived, ok)
+	}
+
+	// findView skips information_schema prefix just like findTable.
+	if _, ok := cat.findView("information_schema.tables"); ok {
+		t.Fatal("findView unexpectedly matched information_schema.tables")
+	}
+}

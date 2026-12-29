@@ -275,22 +275,27 @@ func builtinTextArgument(name string, arg, argc int) bool {
 	case "upper", "lower", "initcap", "length", "char_length", "character_length",
 		"octet_length", "md5", "ascii", "reverse", "ltrim", "rtrim", "trim", "btrim",
 		"pg_input_is_valid", "starts_with", "strpos", "translate", "replace", "string_to_array",
-		"regexp_like", "regexp_count", "regexp_substr", "regexp_replace",
-		"regexp_match", "regexp_matches", "regexp_split_to_array",
-		"unaccent", "similarity", "word_similarity", "strict_word_similarity",
+		"regexp_like", "regexp_match", "regexp_matches", "regexp_split_to_array",
+		"unaccent", "immutable_unaccent", "similar_to_escape", "pg_get_serial_sequence",
+		"similarity", "word_similarity", "strict_word_similarity",
 		"soundex", "metaphone", "dmetaphone", "dmetaphone_alt", "difference",
 		"quote_literal", "quote_ident", "quote_nullable", "bit_length":
 		return true
+	case "regexp_count":
+		return arg < 2 || arg == 3
+	case "regexp_substr":
+		return arg < 2 || arg == 4
+	case "regexp_replace":
+		return arg < 3 || (argc == 4 && arg == 3) || arg == 5
 	case "left", "right", "repeat", "substring", "substr", "date_trunc",
-		"nextval", "currval", "setval":
+		"current_setting", "parse_ident", "nextval", "currval", "setval":
 		return arg == 0
-	case "split_part":
+	case "split_part", "set_config", "levenshtein", "levenshtein_less_equal":
 		return arg < 2
 	case "lpad", "rpad":
 		return arg != 1
-	case "levenshtein", "levenshtein_less_equal":
-		return arg < 2
-	case "array_to_string":
+	case "array_to_string", "json_extract_path", "jsonb_extract_path",
+		"json_extract_path_text", "jsonb_extract_path_text":
 		return arg >= 1
 	case "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
 		"websearch_to_tsquery":
@@ -308,6 +313,10 @@ func builtinReturnsText(name string) bool {
 	case "upper", "lower", "initcap", "md5", "reverse", "ltrim", "rtrim", "trim",
 		"btrim", "translate", "replace", "left", "right", "repeat", "substring",
 		"substr", "split_part", "lpad", "rpad", "array_to_string", "unaccent",
+		"immutable_unaccent", "similar_to_escape", "chr", "jsonb_pretty", "ts_headline",
+		"json_extract_path_text", "jsonb_extract_path_text",
+		"current_setting", "set_config", "version", "current_database",
+		"current_schema", "current_user", "session_user", "current_role", "current_catalog",
 		"soundex", "metaphone", "dmetaphone", "dmetaphone_alt", "concat",
 		"concat_ws", "regexp_replace", "regexp_substr", "quote_literal",
 		"quote_ident", "quote_nullable", "to_char", "format":
@@ -445,18 +454,18 @@ func (c *rowDescCatalog) walkExprForParamOIDs(
 				record(expr.Value.Ordinal, oid, false)
 			}
 		} else if expr.ScalarLeft != nil && expr.ScalarRight != nil {
-			if expr.ScalarLeft.Kind == sqlast.ScalarPath && expr.ScalarRight.Kind == sqlast.ScalarLiteral && expr.ScalarRight.Value.Kind == sqlast.OperandParam {
-				if oid := c.resolvePredicatePathOID(sel, sources, expr.ScalarLeft.Path); oid != 0 {
-					record(expr.ScalarRight.Value.Ordinal, oid, false)
+			for _, pair := range [2][2]*sqlast.ScalarExpr{{expr.ScalarLeft, expr.ScalarRight}, {expr.ScalarRight, expr.ScalarLeft}} {
+				if !isBareParam(pair[1]) {
+					continue
 				}
-			} else if expr.ScalarRight.Kind == sqlast.ScalarPath && expr.ScalarLeft.Kind == sqlast.ScalarLiteral && expr.ScalarLeft.Value.Kind == sqlast.OperandParam {
-				if oid := c.resolvePredicatePathOID(sel, sources, expr.ScalarRight.Path); oid != 0 {
-					record(expr.ScalarLeft.Value.Ordinal, oid, false)
+				if pair[0].Kind == sqlast.ScalarPath {
+					if oid := c.resolvePredicatePathOID(sel, sources, pair[0].Path); oid != 0 {
+						record(pair[1].Value.Ordinal, oid, false)
+					}
+				} else if c.scalarIsText(sel, sources, pair[0]) {
+					record(pair[1].Value.Ordinal, oidText, false)
 				}
-			} else if isBareParam(expr.ScalarRight) && c.scalarIsText(sel, sources, expr.ScalarLeft) {
-				record(expr.ScalarRight.Value.Ordinal, oidText, false)
-			} else if isBareParam(expr.ScalarLeft) && c.scalarIsText(sel, sources, expr.ScalarRight) {
-				record(expr.ScalarLeft.Value.Ordinal, oidText, false)
+				break
 			}
 		}
 		c.walkScalarForParamOIDs(sel, sources, expr.ScalarLeft, record, depth+1)
@@ -468,12 +477,20 @@ func (c *rowDescCatalog) walkExprForParamOIDs(
 		}
 		c.walkScalarForParamOIDs(sel, sources, expr.ScalarLeft, record, depth+1)
 	case sqlast.ExprIn, sqlast.ExprBetween:
+		var oid int32
 		if expr.Path != nil {
-			if oid := c.resolvePredicatePathOID(sel, sources, expr.Path); oid != 0 {
-				for _, op := range expr.List {
-					if op.Kind == sqlast.OperandParam {
-						record(op.Ordinal, oid, false)
-					}
+			oid = c.resolvePredicatePathOID(sel, sources, expr.Path)
+		} else if expr.ScalarLeft != nil {
+			if expr.ScalarLeft.Kind == sqlast.ScalarPath {
+				oid = c.resolvePredicatePathOID(sel, sources, expr.ScalarLeft.Path)
+			} else if c.scalarIsText(sel, sources, expr.ScalarLeft) {
+				oid = oidText
+			}
+		}
+		if oid != 0 {
+			for _, op := range expr.List {
+				if op.Kind == sqlast.OperandParam {
+					record(op.Ordinal, oid, false)
 				}
 			}
 		}

@@ -36,36 +36,7 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 		return
 	}
 
-	var sel *sqlast.SelectStmt
-	var dmlTable string
-	var mergeStmt *sqlast.MergeStmt
-	switch stmt.Kind {
-	case sqlast.KindSelect:
-		sel = stmt.Select
-	case sqlast.KindInsert:
-		if stmt.Insert != nil {
-			sel = stmt.Insert.Returning
-			dmlTable = stmt.Insert.Table
-		}
-	case sqlast.KindUpdate:
-		if stmt.Update != nil {
-			sel = stmt.Update.Returning
-			dmlTable = stmt.Update.Table
-		}
-	case sqlast.KindDelete:
-		if stmt.Delete != nil {
-			sel = stmt.Delete.Returning
-			dmlTable = stmt.Delete.Table
-		}
-	case sqlast.KindMerge:
-		if stmt.Merge != nil {
-			sel = stmt.Merge.Returning
-			dmlTable = stmt.Merge.TargetTable
-			mergeStmt = stmt.Merge
-		}
-	default:
-		return
-	}
+	sel, dmlTable, mergeStmt := stmtReturning(&stmt)
 	if sel == nil {
 		return
 	}
@@ -120,16 +91,11 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 				}
 				continue
 			}
-			if expr.Kind == sqlast.ScalarFunc && expr.Value.Text == "parse_ident" {
-				cols[i].typ = columnType{oid: 1009, size: -1}
+			if expr.Kind != sqlast.ScalarFunc {
 				continue
 			}
-			if expr.Kind != sqlast.ScalarFunc || len(expr.Whens) != 1 {
-				continue
-			}
-			switch expr.Value.Text {
-			case "length", "char_length", "character_length", "octet_length":
-				cols[i].typ = typeInt4
+			if ct, ok := builtinResultType(expr.Value.Text, len(expr.Whens)); ok {
+				cols[i].typ = ct
 			}
 		}
 	}
@@ -157,6 +123,32 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 		return
 	}
 	cat.enrichSelect(cols, sel, dmlTable, allowOID, applyTyped)
+}
+
+func builtinResultType(name string, argc int) (columnType, bool) {
+	switch name {
+	case "parse_ident":
+		return columnType{oid: 1009, size: -1}, true
+	case "length", "char_length", "character_length", "octet_length":
+		return typeInt4, argc == 1
+	case "array_length", "array_lower", "array_ndims", "array_upper", "ascii", "cardinality",
+		"json_array_length", "jsonb_array_length", "levenshtein", "levenshtein_less_equal",
+		"regexp_count", "strpos", "vector_dims":
+		return typeInt4, true
+	case "currval", "lastval", "nextval", "setval":
+		return typeInt8, true
+	case "isempty", "lower_inf", "pg_input_is_valid", "pg_table_is_visible", "regexp_like",
+		"starts_with", "upper_inf":
+		return typeBool, true
+	case "gen_random_uuid":
+		return typeUUID, true
+	case "pi", "random", "cosine_distance", "inner_product", "l1_distance", "l2_distance",
+		"vector_norm", "similarity", "word_similarity", "sinh", "cosh", "tanh", "asinh",
+		"acosh", "atanh", "sind", "cosd", "tand", "asind", "acosd", "atand", "atan2d",
+		"gamma", "lgamma", "erf", "erfc":
+		return typeFloat8, true
+	}
+	return columnType{}, false
 }
 
 func (col *column) applyOrigin(origin colOrigin, allowOID, applyTyped bool) {
@@ -284,7 +276,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 			appendCol := func(name string) {
 				var ptrBuf [128]byte
 				if entry, ok := c.lookupTableColumnBytes(src.tableIdx, appendColumnPointer(ptrBuf[:0], name)); ok {
-					expanded = append(expanded, colOrigin{tableOID: src.oid, attrNum: entry.attrNum, colInfo: entry.colInfo, hasColInfo: entry.hasColInfo})
+					expanded = append(expanded, entry.origin(src.oid))
 				} else {
 					expanded = append(expanded, colOrigin{})
 				}
@@ -350,13 +342,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 			}
 			if entry, ok := c.lookupTableColumnBytes(sources[si].tableIdx, ptr); ok {
 				if found == 0 {
-					matched = colOrigin{
-						tableOID:   sources[si].oid,
-						attrNum:    entry.attrNum,
-						colInfo:    entry.colInfo,
-						hasColInfo: entry.hasColInfo,
-					}
-					found = 1
+					matched, found = entry.origin(sources[si].oid), 1
 				} else {
 					found = 2 // ambiguous across joined tables
 					break
@@ -435,14 +421,8 @@ func (c *rowDescCatalog) enrichMergeReturning(cols []column, sel *sqlast.SelectS
 		default:
 			continue
 		}
-		ptr := appendColumnPointer(ptrBuf[:0], colName)
-		if entry, ok := c.lookupTableColumnBytes(tblIdx, ptr); ok {
-			cols[i].applyOrigin(colOrigin{
-				tableOID:   tblOID,
-				attrNum:    entry.attrNum,
-				colInfo:    entry.colInfo,
-				hasColInfo: entry.hasColInfo,
-			}, allowOID, applyTyped)
+		if entry, ok := c.lookupTableColumnBytes(tblIdx, appendColumnPointer(ptrBuf[:0], colName)); ok {
+			cols[i].applyOrigin(entry.origin(tblOID), allowOID, applyTyped)
 		}
 	}
 }
