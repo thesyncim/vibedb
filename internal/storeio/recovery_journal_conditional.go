@@ -48,47 +48,16 @@ func decodeRecoveryConditionalHeader(src []byte) (RecoveryConditionalHeader, boo
 	return h, true
 }
 
-func checkedRecoveryConditionalBatchBodyLen(
-	entries []RecoveryBatchEntry,
-) (uint64, bool) {
-	entriesBody, ok := checkedRecoveryBatchEntriesAndBodyLen(
-		recoveryRecordKindConditionalBatch, entries,
-	)
-	if !ok {
-		return 0, false
-	}
-	return checkedSizeAdd(
-		RecoveryConditionalHeaderSize, entriesBody, uint64(^uint32(0)),
-	)
+func prepareRecoveryConditionalBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
+	return prepareRecoveryBatchForKind(recoveryRecordKindConditionalBatch, sectorSize, entries)
 }
 
-func prepareRecoveryConditionalBatch(
-	sectorSize uint32, entries []RecoveryBatchEntry,
-) (RecoveryBatchPlan, bool) {
-	body, ok := checkedRecoveryConditionalBatchBodyLen(entries)
-	if !ok {
-		return RecoveryBatchPlan{}, false
-	}
-	return buildRecoveryBatchPlan(recoveryRecordKindConditionalBatch, sectorSize, len(entries), body)
-}
-
-func encodeRecoveryConditionalBatchRecordPrepared(
-	dst []byte, sectorSize uint32, rec RecoveryRecord,
-	plan RecoveryBatchPlan,
-) (int, error) {
+func encodeRecoveryConditionalBatchRecordPrepared(dst []byte, sectorSize uint32, rec RecoveryRecord, plan RecoveryBatchPlan) (int, error) {
 	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, true)
 }
 
-// decodeRecoveryConditionalBatchRecord validates one kind-4 record at the start
-// of src. Framing, checksum, and sequence failures are truncatable; a
-// checksum-authenticated semantic failure (zero conditional identity, illegal
-// entry kind, body mismatch) is hard.
-func decodeRecoveryConditionalBatchRecord(
-	src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, discard bool,
-) (RecoveryRecord, int, error) {
-	return decodeRecoveryBatchFrame(
-		src, sectorSize, expectedSequence, recoveryRecordKindConditionalBatch, scratch, discard, true,
-	)
+func decodeRecoveryConditionalBatchRecord(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, discard bool) (RecoveryRecord, int, error) {
+	return decodeRecoveryBatchFrame(src, sectorSize, expectedSequence, recoveryRecordKindConditionalBatch, scratch, discard, true)
 }
 
 // RecoveryConditionalBatchRecordPaddedSize returns the on-disk byte cost of one

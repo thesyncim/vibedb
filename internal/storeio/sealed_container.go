@@ -89,6 +89,32 @@ func (s *sealedSectionSeen) add(id uint32) bool {
 // Callers must seal into generation-versioned filenames and retire old files
 // only after all active readers release their leases (for example via
 // GenerationLeases) and call Close().
+func sealedCorruptf(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrSealedCorrupt}, args...)...)
+}
+
+func validateSealedSectionCommon(seen *sealedSectionSeen, i uint32, id, flags, elemSize uint32, length uint64, allowEmpty bool) error {
+	if id == 0 {
+		return sealedCorruptf("section %d has zero ID", i)
+	}
+	if !seen.add(id) {
+		return sealedCorruptf("duplicate section ID %d", id)
+	}
+	if flags != 0 {
+		return sealedCorruptf("section %d has unsupported flags 0x%x", id, flags)
+	}
+	if elemSize == 0 {
+		return sealedCorruptf("section %d has zero ElemSize", i)
+	}
+	if !allowEmpty && length == 0 {
+		return sealedCorruptf("section %d is present with zero length", i)
+	}
+	if length%uint64(elemSize) != 0 {
+		return sealedCorruptf("section %d length %d not divisible by ElemSize %d", id, length, elemSize)
+	}
+	return nil
+}
+
 func WriteSealedV2Atomic(
 	path string,
 	magic [8]byte,
@@ -103,35 +129,23 @@ func WriteSealedV2Atomic(
 	var seenIDs sealedSectionSeen
 	nonEmpty := make([]SealedSectionInput, 0, len(sections))
 	for i, s := range sections {
-		if s.ID == 0 {
-			return fmt.Errorf("%w: section %d has zero ID", ErrSealedCorrupt, i)
-		}
-		if !seenIDs.add(s.ID) {
-			return fmt.Errorf("%w: duplicate section ID %d", ErrSealedCorrupt, s.ID)
-		}
-		if s.Flags != 0 {
-			return fmt.Errorf("%w: section %d has unsupported flags 0x%x", ErrSealedCorrupt, s.ID, s.Flags)
-		}
-		if s.ElemSize == 0 {
-			return fmt.Errorf("%w: section %d has zero ElemSize", ErrSealedCorrupt, s.ID)
-		}
-		if s.Length%uint64(s.ElemSize) != 0 {
-			return fmt.Errorf("%w: section %d length %d not divisible by ElemSize %d", ErrSealedCorrupt, s.ID, s.Length, s.ElemSize)
+		if err := validateSealedSectionCommon(&seenIDs, uint32(i), s.ID, s.Flags, s.ElemSize, s.Length, true); err != nil {
+			return err
 		}
 		if s.Length == 0 {
 			continue
 		}
 		if s.Write == nil {
-			return fmt.Errorf("%w: section %d has nil Write callback", ErrSealedCorrupt, s.ID)
+			return sealedCorruptf("section %d has nil Write callback", s.ID)
 		}
 		nonEmpty = append(nonEmpty, s)
 	}
 	if len(nonEmpty) > MaxSealedSections {
-		return fmt.Errorf("%w: section count %d exceeds max %d", ErrSealedCorrupt, len(nonEmpty), MaxSealedSections)
+		return sealedCorruptf("section count %d exceeds max %d", len(nonEmpty), MaxSealedSections)
 	}
 	headerUsed := uint64(SealedHeaderSize) + uint64(len(nonEmpty))*uint64(SealedSectionDescSize) + uint64(len(sidecarMeta))
 	if headerUsed > SectionAlign {
-		return fmt.Errorf("%w: header page payload %d exceeds %d", ErrSealedCorrupt, headerUsed, SectionAlign)
+		return sealedCorruptf("header page payload %d exceeds %d", headerUsed, SectionAlign)
 	}
 
 	descs := make([]SealedSectionDesc, len(nonEmpty))
@@ -139,19 +153,13 @@ func WriteSealedV2Atomic(
 	for i, s := range nonEmpty {
 		alignedLen, ok := AlignUpSection(s.Length)
 		if !ok {
-			return fmt.Errorf("%w: section %d aligned length overflow", ErrSealedCorrupt, s.ID)
+			return sealedCorruptf("section %d aligned length overflow", s.ID)
 		}
 		nextOff, ok := checkedSizeAdd(curOffset, alignedLen, ^uint64(0))
 		if !ok {
-			return fmt.Errorf("%w: section %d offset overflow", ErrSealedCorrupt, s.ID)
+			return sealedCorruptf("section %d offset overflow", s.ID)
 		}
-		descs[i] = SealedSectionDesc{
-			ID:       s.ID,
-			Flags:    0,
-			Offset:   curOffset,
-			Length:   s.Length,
-			ElemSize: s.ElemSize,
-		}
+		descs[i] = SealedSectionDesc{ID: s.ID, Offset: curOffset, Length: s.Length, ElemSize: s.ElemSize}
 		curOffset = nextOff
 	}
 	totalFileSize := curOffset
@@ -321,7 +329,7 @@ func (region *MmapRegion) parseAndVerifySealedContainer(wantMagic [8]byte, opts 
 	data := region.data
 	totalLen := uint64(len(data))
 	if totalLen < SectionAlign {
-		return nil, fmt.Errorf("%w: file size %d smaller than header page %d", ErrSealedCorrupt, totalLen, SectionAlign)
+		return nil, sealedCorruptf("file size %d smaller than header page %d", totalLen, SectionAlign)
 	}
 	if totalLen%SectionAlign != 0 {
 		return nil, fmt.Errorf("%w: file size %d not aligned to %d", ErrSealedMisaligned, totalLen, SectionAlign)
@@ -334,42 +342,35 @@ func (region *MmapRegion) parseAndVerifySealedContainer(wantMagic [8]byte, opts 
 	if hdr.Version != SealedContainerVersion {
 		return nil, fmt.Errorf("%w: got %d, want %d", ErrSealedBadVersion, hdr.Version, SealedContainerVersion)
 	}
-	gotHdrCRC := computeHeaderPageCRC32C(data[:SectionAlign])
-	if gotHdrCRC != hdr.HeaderCRC32C {
+	if gotHdrCRC := computeHeaderPageCRC32C(data[:SectionAlign]); gotHdrCRC != hdr.HeaderCRC32C {
 		return nil, fmt.Errorf("%w: header CRC32C got 0x%08x, want 0x%08x", ErrSealedChecksum, gotHdrCRC, hdr.HeaderCRC32C)
 	}
 	if hdr.Reserved0 != 0 || hdr.Reserved1 != [32]byte{} {
-		return nil, fmt.Errorf("%w: non-zero reserved header fields", ErrSealedCorrupt)
+		return nil, sealedCorruptf("non-zero reserved header fields")
 	}
 	if hdr.SectionAlign != SectionAlign {
 		return nil, fmt.Errorf("%w: header SectionAlign %d != %d", ErrSealedMisaligned, hdr.SectionAlign, SectionAlign)
 	}
 	if hdr.FileSize != totalLen {
-		return nil, fmt.Errorf("%w: header FileSize %d != mapped size %d", ErrSealedCorrupt, hdr.FileSize, totalLen)
+		return nil, sealedCorruptf("header FileSize %d != mapped size %d", hdr.FileSize, totalLen)
 	}
 	if hdr.SectionCount > MaxSealedSections {
-		return nil, fmt.Errorf("%w: section count %d exceeds max %d", ErrSealedCorrupt, hdr.SectionCount, MaxSealedSections)
+		return nil, sealedCorruptf("section count %d exceeds max %d", hdr.SectionCount, MaxSealedSections)
 	}
-	ordMeta := OrdinalMeta{
-		Generation: hdr.Generation,
-		Count:      hdr.OrdinalCount,
-		TierACount: hdr.TierACount,
-	}
-	if err := ordMeta.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrSealedCorrupt, err)
+	if err := (OrdinalMeta{Generation: hdr.Generation, Count: hdr.OrdinalCount, TierACount: hdr.TierACount}).Validate(); err != nil {
+		return nil, sealedCorruptf("%v", err)
 	}
 	if opts.HasExpectedGeneration && hdr.Generation != opts.ExpectedGeneration {
 		return nil, fmt.Errorf("%w: header generation %d != expected %d", ErrOrdinalSpaceMismatch, hdr.Generation, opts.ExpectedGeneration)
 	}
 
-	tableBytes := uint64(hdr.SectionCount) * uint64(SealedSectionDescSize)
-	metaStart := uint64(SealedHeaderSize) + tableBytes
+	metaStart := uint64(SealedHeaderSize) + uint64(hdr.SectionCount)*uint64(SealedSectionDescSize)
 	metaEnd, ok := checkedSizeAdd(metaStart, uint64(hdr.MetaSize), SectionAlign)
 	if !ok {
-		return nil, fmt.Errorf("%w: header metadata exceeds 64 KiB header page", ErrSealedCorrupt)
+		return nil, sealedCorruptf("header metadata exceeds 64 KiB header page")
 	}
 	if !zerospan.All(data[metaEnd:SectionAlign]) {
-		return nil, fmt.Errorf("%w: non-zero header page tail padding", ErrSealedCorrupt)
+		return nil, sealedCorruptf("non-zero header page tail padding")
 	}
 
 	descs := make([]SealedSectionDesc, hdr.SectionCount)
@@ -379,54 +380,38 @@ func (region *MmapRegion) parseAndVerifySealedContainer(wantMagic [8]byte, opts 
 	for i := uint32(0); i < hdr.SectionCount; i++ {
 		d := decodeSealedSectionDesc(data[off : off+SealedSectionDescSize])
 		off += SealedSectionDescSize
-		if d.ID == 0 {
-			return nil, fmt.Errorf("%w: section %d has zero ID", ErrSealedCorrupt, i)
-		}
-		if !seenIDs.add(d.ID) {
-			return nil, fmt.Errorf("%w: duplicate section ID %d", ErrSealedCorrupt, d.ID)
-		}
-		if d.Flags != 0 {
-			return nil, fmt.Errorf("%w: section %d has non-zero flags 0x%x", ErrSealedCorrupt, d.ID, d.Flags)
-		}
-		if d.ElemSize == 0 {
-			return nil, fmt.Errorf("%w: section %d has zero ElemSize", ErrSealedCorrupt, d.ID)
-		}
-		if d.Length == 0 {
-			return nil, fmt.Errorf("%w: section %d is present with zero length", ErrSealedCorrupt, d.ID)
-		}
-		if d.Length%uint64(d.ElemSize) != 0 {
-			return nil, fmt.Errorf("%w: section %d length %d not divisible by ElemSize %d", ErrSealedCorrupt, d.ID, d.Length, d.ElemSize)
+		if err := validateSealedSectionCommon(&seenIDs, i, d.ID, d.Flags, d.ElemSize, d.Length, false); err != nil {
+			return nil, err
 		}
 		if d.Offset < SectionAlign || d.Offset%SectionAlign != 0 {
 			return nil, fmt.Errorf("%w: section %d offset %d misaligned", ErrSealedMisaligned, d.ID, d.Offset)
 		}
 		if d.Offset != expectedOff {
-			return nil, fmt.Errorf("%w: section %d offset %d != expected %d", ErrSealedCorrupt, d.ID, d.Offset, expectedOff)
+			return nil, sealedCorruptf("section %d offset %d != expected %d", d.ID, d.Offset, expectedOff)
 		}
 		end, ok := checkedSizeAdd(d.Offset, d.Length, totalLen)
 		if !ok {
-			return nil, fmt.Errorf("%w: section %d range [%d, +%d) exceeds file size %d", ErrSealedCorrupt, d.ID, d.Offset, d.Length, totalLen)
+			return nil, sealedCorruptf("section %d range [%d, +%d) exceeds file size %d", d.ID, d.Offset, d.Length, totalLen)
 		}
 		alignedLen, ok := AlignUpSection(d.Length)
 		if !ok {
-			return nil, fmt.Errorf("%w: section %d aligned length overflow", ErrSealedCorrupt, d.ID)
+			return nil, sealedCorruptf("section %d aligned length overflow", d.ID)
 		}
 		alignedEnd, ok := checkedSizeAdd(d.Offset, alignedLen, totalLen)
 		if !ok {
-			return nil, fmt.Errorf("%w: section %d aligned end exceeds file size %d", ErrSealedCorrupt, d.ID, totalLen)
+			return nil, sealedCorruptf("section %d aligned end exceeds file size %d", d.ID, totalLen)
 		}
-		secBytes := data[d.Offset:end:end]
-		if gotCRC := CRC32C(secBytes); gotCRC != d.CRC32C {
+		if gotCRC := CRC32C(data[d.Offset:end:end]); gotCRC != d.CRC32C {
 			return nil, fmt.Errorf("%w: section %d CRC32C got 0x%08x, want 0x%08x", ErrSealedChecksum, d.ID, gotCRC, d.CRC32C)
 		}
 		if !zerospan.All(data[end:alignedEnd]) {
-			return nil, fmt.Errorf("%w: section %d has non-zero alignment padding", ErrSealedCorrupt, d.ID)
+			return nil, sealedCorruptf("section %d has non-zero alignment padding", d.ID)
 		}
 		expectedOff = alignedEnd
 		descs[i] = d
 	}
 	if expectedOff != totalLen {
-		return nil, fmt.Errorf("%w: unexpected trailing bytes (expected file size %d, got %d)", ErrSealedCorrupt, expectedOff, totalLen)
+		return nil, sealedCorruptf("unexpected trailing bytes (expected file size %d, got %d)", expectedOff, totalLen)
 	}
 
 	if opts.VerifyFullSHA256 {

@@ -95,52 +95,27 @@ func MergeGenerationMigrationExactRunPair(
 		}
 	}
 	scratch := make([]byte, int(pageBytes)*3)
-	leftSpan, next, err := scanGenerationMigrationExactRunSpan(
-		read, left, 0, scratch[:pageBytes], sink.StoreIdentity(), sink.BuildGeneration(),
-	)
-	if err != nil || next != left.Pages {
+	storeID, generation := sink.StoreIdentity(), sink.BuildGeneration()
+	inputs := [2]GenerationMigrationExactRunRegion{left, right}
+	var spans [2]generationMigrationExactRunSpan
+	for i, region := range inputs {
+		span, next, err := scanGenerationMigrationExactRunSpan(read, region, 0, scratch[:pageBytes], storeID, generation)
 		if err != nil {
 			return GenerationMigrationExactRunRegion{}, err
 		}
-		return GenerationMigrationExactRunRegion{}, ErrGenerationMigrationManifestCorrupt
-	}
-	rightSpan, next, err := scanGenerationMigrationExactRunSpan(
-		read, right, 0, scratch[:pageBytes], sink.StoreIdentity(), sink.BuildGeneration(),
-	)
-	if err != nil || next != right.Pages {
-		if err != nil {
-			return GenerationMigrationExactRunRegion{}, err
+		if next != region.Pages {
+			return GenerationMigrationExactRunRegion{}, ErrGenerationMigrationManifestCorrupt
 		}
-		return GenerationMigrationExactRunRegion{}, ErrGenerationMigrationManifestCorrupt
+		spans[i] = span
 	}
-	cursors := [2]generationMigrationExactRunCursor{
-		{read: read, span: leftSpan, page: scratch[pageBytes : 2*pageBytes]},
-		{read: read, span: rightSpan, page: scratch[2*pageBytes : 3*pageBytes]},
-	}
-	for index := range cursors {
-		if err := cursors[index].start(sink.StoreIdentity(), sink.BuildGeneration()); err != nil {
-			return GenerationMigrationExactRunRegion{}, err
-		}
-	}
+	var cursors [2]generationMigrationExactRunCursor
 	var output GenerationMigrationExactRunRegion
 	writer := generationMigrationExactOrderedRunWriter{
 		sink: sink, pageBytes: pageBytes, runID: 1, region: &output,
 		records:  make([]GenerationMigrationExactRunRecord, 0, int(pageBytes)/generationMigrationExactRunRecordBytes),
 		keyArena: make([]byte, 0, int(pageBytes)),
 	}
-	for cursors[0].valid || cursors[1].valid {
-		selected := 0
-		if !cursors[0].valid || cursors[1].valid && compareGenerationMigrationExactRunRecord(cursors[1].current, cursors[0].current) < 0 {
-			selected = 1
-		}
-		if err := writer.add(cursors[selected].current); err != nil {
-			return GenerationMigrationExactRunRegion{}, err
-		}
-		if err := cursors[selected].advance(sink.StoreIdentity(), sink.BuildGeneration()); err != nil {
-			return GenerationMigrationExactRunRegion{}, err
-		}
-	}
-	if err := writer.finish(); err != nil {
+	if err := mergeExactRunSpans(read, spans[:], cursors[:], scratch[pageBytes:], pageBytes, &writer); err != nil {
 		return GenerationMigrationExactRunRegion{}, err
 	}
 	return output, nil

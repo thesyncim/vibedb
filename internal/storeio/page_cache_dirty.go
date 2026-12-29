@@ -40,20 +40,24 @@ func (c *PageCache) reserveDirtySlotLocked(hash uint64, key pageCacheKey, reserv
 	}
 }
 
-// reserveDirtyFrame reserves the cache extent before encoding and returns its
-// exact capacity-clipped bytes. The frame is published in loading state, so it
-// cannot be evicted or observed by a reader before sealDirtyFrame validates
-// the encoder's seal and switches it to ready.
-func (c *PageCache) reserveDirtyFrame(
-	ref PageRef, dirtyGeneration uint64,
-) (int, []byte, error) {
+func (c *PageCache) clearFrameDirtyLocked(index int, frame *pageCacheFrame) {
+	c.dirtyBytes -= uint64(frame.length())
+	c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
+	c.removeDirtyFrameLocked(index)
+	frame.dirty = 0
+}
+
+func (c *PageCache) setFrameDirtyLocked(index int, frame *pageCacheFrame, dirtyGeneration uint64) {
+	frame.dirty = dirtyGeneration
+	c.dirtyBytes += uint64(frame.length())
+	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
+	c.recordDirtyFrameLocked(index)
+}
+
+func (c *PageCache) reserveDirtyFrame(ref PageRef, dirtyGeneration uint64) (int, []byte, error) {
 	key, err := c.validateRef(ref)
-	if err != nil || dirtyGeneration == 0 ||
-		dirtyGeneration < ref.Generation {
-		return 0, nil, fmt.Errorf(
-			"%w: dirty page reference or generation",
-			ErrPageCacheReference,
-		)
+	if err != nil || dirtyGeneration == 0 || dirtyGeneration < ref.Generation {
+		return 0, nil, fmt.Errorf("%w: dirty page reference or generation", ErrPageCacheReference)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -69,11 +73,8 @@ func (c *PageCache) reserveDirtyFrame(
 	frame := c.frameAt(index)
 	frame.lock.Lock()
 	c.beginExtentLocked(index, reservedSpan, key, hash)
-	frame.dirty = dirtyGeneration
 	frame.flags.Or(pageCacheFrameWritePinned)
-	c.dirtyBytes += uint64(frame.length())
-	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	c.recordDirtyFrameLocked(index)
+	c.setFrameDirtyLocked(index, frame, dirtyGeneration)
 	page := c.extentBytes(index, ref.Length)
 	frame.lock.Unlock()
 	return index, page, nil
@@ -207,12 +208,15 @@ func (c *PageCache) releaseFrameWrite(write Write, generation uint64) {
 	c.mu.Unlock()
 }
 
-// AdmitDirty copies one newly encoded immutable page into the bounded cache
-// before its asynchronous commit becomes durable. dirtyGeneration is the
-// publication whose final root will make ref reachable. Dirty frames are not
-// eviction candidates until MarkDurable advances past that generation, so a
-// following mutation never has to read an as-yet-unwritten page from disk.
 func (c *PageCache) AdmitDirty(ref PageRef, src []byte, dirtyGeneration uint64) error {
+	return c.admitDirtyChecked(ref, src, dirtyGeneration, false)
+}
+
+func (c *PageCache) AdmitBufferedDirty(ref PageRef, src []byte, dirtyGeneration uint64) error {
+	return c.admitDirtyChecked(ref, src, dirtyGeneration, true)
+}
+
+func (c *PageCache) admitDirtyChecked(ref PageRef, src []byte, dirtyGeneration uint64, bufferedOwned bool) error {
 	key, err := c.validateRef(ref)
 	if err != nil || dirtyGeneration == 0 || dirtyGeneration < ref.Generation || len(src) < int(ref.Length) {
 		return fmt.Errorf("%w: dirty page reference, generation, or bytes", ErrPageCacheReference)
@@ -222,55 +226,15 @@ func (c *PageCache) AdmitDirty(ref PageRef, src []byte, dirtyGeneration uint64) 
 	if err != nil {
 		return err
 	}
-	return c.admitDirtyValidated(
-		key, ref, src, dirtyGeneration, header, false,
-	)
+	return c.admitDirtyValidated(key, ref, src, dirtyGeneration, header, bufferedOwned)
 }
 
-// AdmitBufferedDirty admits one memory-only buffered-visible frame. It has no
-// committer descriptor, but remains writer-owned for the canonical in-place
-// lane until the table rebases or discards its router handle.
-func (c *PageCache) AdmitBufferedDirty(
-	ref PageRef, src []byte, dirtyGeneration uint64,
-) error {
+func (c *PageCache) admitDirtyTrusted(ref PageRef, src []byte, dirtyGeneration uint64, header PageHeader) error {
 	key, err := c.validateRef(ref)
-	if err != nil || dirtyGeneration == 0 ||
-		dirtyGeneration < ref.Generation ||
-		len(src) < int(ref.Length) {
-		return fmt.Errorf(
-			"%w: buffered dirty page reference, generation, or bytes",
-			ErrPageCacheReference,
-		)
+	if err != nil || dirtyGeneration == 0 || dirtyGeneration < ref.Generation || len(src) < int(ref.Length) {
+		return fmt.Errorf("%w: dirty page reference, generation, or bytes", ErrPageCacheReference)
 	}
-	src = src[:int(ref.Length)]
-	header, _, err := OpenPage(src)
-	if err != nil {
-		return err
-	}
-	return c.admitDirtyValidated(
-		key, ref, src, dirtyGeneration, header, true,
-	)
-}
-
-// admitDirtyTrusted is the narrow writer-owned admission lane. The transaction
-// authenticates src as its exact reserved, sealed buffer before calling; device
-// reads and generic callers continue through AdmitDirty and full CRC
-// verification. Reference and decoded-header consistency remain checked here.
-func (c *PageCache) admitDirtyTrusted(
-	ref PageRef, src []byte, dirtyGeneration uint64, header PageHeader,
-) error {
-	key, err := c.validateRef(ref)
-	if err != nil || dirtyGeneration == 0 || dirtyGeneration < ref.Generation ||
-		len(src) < int(ref.Length) {
-		return fmt.Errorf(
-			"%w: dirty page reference, generation, or bytes",
-			ErrPageCacheReference,
-		)
-	}
-	src = src[:int(ref.Length)]
-	return c.admitDirtyValidated(
-		key, ref, src, dirtyGeneration, header, false,
-	)
+	return c.admitDirtyValidated(key, ref, src[:int(ref.Length)], dirtyGeneration, header, false)
 }
 
 func (c *PageCache) admitDirtyValidated(
@@ -313,13 +277,10 @@ func (c *PageCache) admitDirtyValidated(
 	page := c.extentBytes(index, ref.Length)
 	copy(page, src)
 	frame.payloadLength = header.PayloadLength
-	c.dirtyBytes += uint64(frame.length())
-	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	frame.dirty = dirtyGeneration
+	c.setFrameDirtyLocked(index, frame, dirtyGeneration)
 	if bufferedOwned {
 		frame.flags.Or(pageCacheFrameBufferedOwned)
 	}
-	c.recordDirtyFrameLocked(index)
 	frame.state.Store(pageCacheReady)
 	frame.referenced.Store(true)
 	return nil
@@ -332,8 +293,6 @@ func (c *PageCache) MarkDurable(generation uint64) {
 		return
 	}
 	c.mu.Lock()
-	// Removing a slot moves the last entry into its place. Walk backwards
-	// so the moved entry has already been checked against this fence.
 	for i := len(c.dirtyFrames) - 1; i >= 0; i-- {
 		index := int(c.dirtyFrames[i])
 		frame := c.frameAt(index)
@@ -341,10 +300,7 @@ func (c *PageCache) MarkDurable(generation uint64) {
 			continue
 		}
 		frame.lock.Lock()
-		c.dirtyBytes -= uint64(frame.length())
-		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
-		c.removeDirtyFrameLocked(index)
-		frame.dirty = 0
+		c.clearFrameDirtyLocked(index, frame)
 		frame.lock.Unlock()
 	}
 	c.mu.Unlock()
@@ -394,10 +350,7 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 			released = true
 		} else {
 			if frame.dirty != 0 {
-				c.dirtyBytes -= uint64(frame.length())
-				c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
-				c.removeDirtyFrameLocked(index)
-				frame.dirty = 0
+				c.clearFrameDirtyLocked(index, frame)
 			}
 			frame.flags.Or(pageCacheFrameDoomed)
 			frame.flags.And(^(uint32(pageCacheFrameInMain) | pageCacheFrameS3FreqMask))

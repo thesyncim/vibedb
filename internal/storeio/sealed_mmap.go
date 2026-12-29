@@ -296,21 +296,7 @@ func ViewBytes(b []byte, offset, length uint64) ([]byte, error) {
 // typed scalar slice []T with cap == len. Constrained to SealedScalar so
 // pointer-containing types cannot compile.
 func ViewSlice[T SealedScalar](b []byte) ([]T, error) {
-	if err := checkSealedHostEndian(); err != nil {
-		return nil, err
-	}
-	var zero T
-	elemSize := uint64(unsafe.Sizeof(zero))
-	if elemSize == 0 {
-		return nil, fmt.Errorf("%w: zero-sized element type", ErrSealedCorrupt)
-	}
-	if len(b) == 0 {
-		return nil, nil
-	}
-	if uint64(len(b))%elemSize != 0 {
-		return nil, fmt.Errorf("%w: byte length %d is not a multiple of element size %d", ErrSealedCorrupt, len(b), elemSize)
-	}
-	return ViewSliceN[T](b, uint64(len(b))/elemSize)
+	return viewPodSlice[T](b, "element")
 }
 
 // ViewSliceN reinterprets the leading count scalar elements of b as a read-only
@@ -326,22 +312,26 @@ func ViewSliceN[T SealedScalar](b []byte, count uint64) ([]T, error) {
 // slice of pointer-free, fixed-width SealedRecord structs with cap == len.
 // Rejects big-endian hosts, pointers, bool, and architecture-sized int/uint/uintptr.
 func ViewRecords[T SealedRecord](b []byte) ([]T, error) {
-	if err := checkSealedHostEndian(); err != nil {
-		return nil, err
-	}
 	if !isAllowedSealedRecordType(reflect.TypeFor[T]()) {
 		return nil, fmt.Errorf("%w: sealed record type %T contains unsupported non-fixed-width or pointer fields", ErrSealedCorrupt, *new(T))
+	}
+	return viewPodSlice[T](b, "record")
+}
+
+func viewPodSlice[T any](b []byte, kind string) ([]T, error) {
+	if err := checkSealedHostEndian(); err != nil {
+		return nil, err
 	}
 	var zero T
 	elemSize := uint64(unsafe.Sizeof(zero))
 	if elemSize == 0 {
-		return nil, fmt.Errorf("%w: zero-sized record type", ErrSealedCorrupt)
+		return nil, fmt.Errorf("%w: zero-sized %s type", ErrSealedCorrupt, kind)
 	}
 	if len(b) == 0 {
 		return nil, nil
 	}
 	if uint64(len(b))%elemSize != 0 {
-		return nil, fmt.Errorf("%w: byte length %d is not a multiple of record size %d", ErrSealedCorrupt, len(b), elemSize)
+		return nil, fmt.Errorf("%w: byte length %d is not a multiple of %s size %d", ErrSealedCorrupt, len(b), kind, elemSize)
 	}
 	return viewUncheckedPodN[T](b, uint64(len(b))/elemSize)
 }
@@ -457,16 +447,7 @@ func OpenMmapReadOnly(path string) (*MmapRegion, error) {
 		memTrackedBytes = uint64(len(clamped))
 		memID = memlife.RecordAlloc(memlife.TagStoreIOArena, memTrackedBytes)
 	}
-	return &MmapRegion{
-		drainCh:         make(chan struct{}),
-		data:            clamped,
-		baseAddr:        uintptr(unsafe.Pointer(unsafe.SliceData(clamped))),
-		mappedLen:       uintptr(len(clamped)),
-		handle:          handle,
-		size:            size,
-		memID:           memID,
-		memTrackedBytes: memTrackedBytes,
-	}, nil
+	return newMmapRegion(clamped, handle, size, memID, memTrackedBytes), nil
 }
 
 // NewReadOnlyRegionFromBytes wraps an existing read-only byte slice as a
@@ -480,13 +461,15 @@ func NewReadOnlyRegionFromBytes(data []byte) (*MmapRegion, error) {
 		return nil, err
 	}
 	clamped := SliceBytes3(data)
+	return newMmapRegion(clamped, mmapPlatformHandle{}, int64(len(clamped)), 0, 0), nil
+}
+
+func newMmapRegion(clamped []byte, handle mmapPlatformHandle, size int64, memID, memTrackedBytes uint64) *MmapRegion {
 	return &MmapRegion{
-		drainCh:   make(chan struct{}),
-		data:      clamped,
-		baseAddr:  uintptr(unsafe.Pointer(unsafe.SliceData(clamped))),
-		mappedLen: uintptr(len(clamped)),
-		size:      int64(len(clamped)),
-	}, nil
+		drainCh: make(chan struct{}), data: clamped,
+		baseAddr: uintptr(unsafe.Pointer(unsafe.SliceData(clamped))), mappedLen: uintptr(len(clamped)),
+		handle: handle, size: size, memID: memID, memTrackedBytes: memTrackedBytes,
+	}
 }
 
 // Pin increments the in-flight reader count if r is open, preventing Close from

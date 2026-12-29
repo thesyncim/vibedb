@@ -351,24 +351,13 @@ func (c *PageCache) reserveS3FIFOLocked(span int) (int, bool) {
 		if skipped >= activeCap {
 			return 0, false
 		}
-		var (
-			fromMain bool
-			ok       bool
-		)
+		var fromMain bool
 		switch {
 		case int(c.s3.small.count) > smallTarget || (c.s3.small.count > 0 && (c.s3.main.count == 0 || mainBlocked)):
 			fromMain = false
-			ok = true
 		case c.s3.main.count > 0:
 			fromMain = true
-			ok = true
-		case c.s3.small.count > 0:
-			fromMain = false
-			ok = true
-		default:
-			return 0, false
-		}
-		if !ok {
+		case c.s3.small.count == 0:
 			return 0, false
 		}
 
@@ -498,16 +487,13 @@ func (c *PageCache) s3GhostPushLocked(fp uint64, activeCap int) {
 func (c *PageCache) s3GhostGrowLocked() {
 	s := &c.s3
 	newCap := min(len(s.ghostKeys)*2, s.ghostCap)
-	keys := make([]uint64, newCap)
-	live := make([]uint8, newCap)
+	keys, live := make([]uint64, newCap), make([]uint8, newCap)
 	copy(keys, s.ghostKeys)
 	copy(live, s.ghostLive)
 	gSize := s3TableSize(newCap)
 	s.ghostHead = len(s.ghostKeys)
-	s.ghostKeys = keys
-	s.ghostLive = live
-	s.ghostTable = make([]uint32, gSize)
-	s.ghostMask = uint64(gSize - 1)
+	s.ghostKeys, s.ghostLive = keys, live
+	s.ghostTable, s.ghostMask = make([]uint32, gSize), uint64(gSize-1)
 	s.ghostRehashLocked()
 }
 
@@ -534,11 +520,8 @@ func (s *pageCacheS3State) ghostFindSlotLocked(fp, h uint64) (uint64, uint32, bo
 		if e == s3TableEmpty {
 			return 0, 0, false
 		}
-		if e != s3TableTomb {
-			slot := e - 1
-			if s.ghostLive[slot] != 0 && s.ghostKeys[slot] == fp {
-				return pos, slot, true
-			}
+		if e != s3TableTomb && s.ghostLive[e-1] != 0 && s.ghostKeys[e-1] == fp {
+			return pos, e - 1, true
 		}
 		pos = (pos + 1) & s.ghostMask
 	}
@@ -551,17 +534,15 @@ func (s *pageCacheS3State) ghostContainsLocked(fp, h uint64) bool {
 }
 
 func (s *pageCacheS3State) ghostTableInsertLocked(h uint64, slot uint32) {
-	pos := h & s.ghostMask
-	firstTomb := -1
+	pos, firstTomb := h&s.ghostMask, -1
 	for range len(s.ghostTable) {
 		e := s.ghostTable[pos]
 		if e == s3TableEmpty {
 			if firstTomb >= 0 {
-				s.ghostTable[firstTomb] = slot + 1
+				pos = uint64(firstTomb)
 				s.ghostTombs--
-			} else {
-				s.ghostTable[pos] = slot + 1
 			}
+			s.ghostTable[pos] = slot + 1
 			return
 		}
 		if e == s3TableTomb && firstTomb < 0 {

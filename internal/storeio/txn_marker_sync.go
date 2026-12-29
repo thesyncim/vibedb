@@ -4,30 +4,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 )
 
 func (m *TxnMarker) writeHeader(slot uint32, header TxnMarkerHeader) error {
 	if _, err := EncodeTxnMarkerHeader(m.scratch, header); err != nil {
 		return err
 	}
-	off := int64(slot) * TxnMarkerHeaderSize
-	return writeTxnMarkerFull(
-		m.writeAt, m.scratch[:TxnMarkerHeaderSize], off,
-	)
-}
-
-func writeTxnMarkerFull(
-	writeAt func([]byte, int64) (int, error), p []byte, off int64,
-) error {
-	n, err := writeAt(p, off)
-	if err != nil {
-		return err
-	}
-	if n != len(p) {
-		return io.ErrShortWrite
-	}
-	return nil
+	return writeFullAtPos(m.writeAt, m.scratch[:TxnMarkerHeaderSize], int64(slot)*TxnMarkerHeaderSize)
 }
 
 func (m *TxnMarker) writeHeaderFaultable(slot uint32, header TxnMarkerHeader) error {
@@ -41,40 +24,22 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 	if err := m.Flush(); err != nil {
 		return err
 	}
-	m.cursor = 0
-	m.nextSequence = m.header.BaseSequence + 1
-	*dst = TxnDecisions{
-		sourceDir:     m.sourceDir,
-		sourceDirInfo: m.sourceDirInfo,
-		markerID:      m.header.MarkerID,
-		epoch:         m.header.Epoch,
-	}
-	// A terminal BaseSequence is a valid exhausted log. Recycle leaves the old
-	// record bytes intact, and sequence zero is never a legal successor, so do
-	// not reinterpret stale current-magic bytes after exhaustion.
+	m.cursor, m.nextSequence = 0, m.header.BaseSequence+1
+	*dst = TxnDecisions{sourceDir: m.sourceDir, sourceDirInfo: m.sourceDirInfo, markerID: m.header.MarkerID, epoch: m.header.Epoch}
 	if m.nextSequence == 0 {
 		return nil
 	}
-
-	// Empty / fully recycled logs begin with a zeroed region. Bad magic is the
-	// authoritative truncatable-tail marker, so prove that from the first word
-	// before materializing Capacity bytes.
-	if _, err := readFullAt(
-		m.file, m.scratch[:4], txnMarkerRegionStart,
-	); err != nil {
+	if _, err := readFullAt(m.file, m.scratch[:4], txnMarkerRegionStart); err != nil {
 		return err
 	}
 	if binary.LittleEndian.Uint32(m.scratch[:4]) == 0 {
 		return nil
 	}
-
 	region := make([]byte, m.header.Capacity)
 	if _, err := readFullAt(m.file, region, txnMarkerRegionStart); err != nil {
 		return err
 	}
-	cursor := uint64(0)
-	sequence := m.header.BaseSequence + 1
-	lastTxnID := uint64(0)
+	cursor, sequence, lastTxnID := uint64(0), m.header.BaseSequence+1, uint64(0)
 	var targetScratch []TxnTableRef
 	for cursor < m.header.Capacity {
 		rec, padded, err := decodeTxnMarkerInto(region[cursor:], sequence, targetScratch)
@@ -93,18 +58,14 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 		switch rec.Kind {
 		case TxnMarkerRecordKindDecision:
 			if rec.TxnID <= lastTxnID {
-				return txnMarkerSemanticError(
-					"decision txn ids are not strictly increasing",
-				)
+				return txnMarkerSemanticError("decision txn ids are not strictly increasing")
 			}
 			if dst.decisions == nil {
 				dst.decisions = make(map[uint64][]TxnTableRef)
 			}
 			for _, target := range rec.Targets {
 				if _, retired := dst.retired[target.StoreID]; retired {
-					return txnMarkerSemanticError(
-						"decision names an already-retired participant",
-					)
+					return txnMarkerSemanticError("decision names an already-retired participant")
 				}
 			}
 			if _, exists := dst.decisions[rec.TxnID]; exists {
@@ -114,8 +75,7 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 			copy(targets, rec.Targets)
 			dst.decisions[rec.TxnID] = targets
 			dst.decisionIDs = append(dst.decisionIDs, rec.TxnID)
-			dst.maxTxnID = rec.TxnID
-			lastTxnID = rec.TxnID
+			dst.maxTxnID, lastTxnID = rec.TxnID, rec.TxnID
 		case TxnMarkerRecordKindRetirement:
 			if dst.retired == nil {
 				dst.retired = make(map[[16]byte]struct{})
@@ -131,14 +91,11 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 			dst.maxDCSN = rec.Sequence
 		}
 		cursor += uint64(padded)
-		sequence++
-		if sequence == 0 {
+		if sequence++; sequence == 0 {
 			break
 		}
 	}
-	m.cursor = cursor
-	m.nextSequence = sequence
-	m.lastTxnID = lastTxnID
+	m.cursor, m.nextSequence, m.lastTxnID = cursor, sequence, lastTxnID
 	m.retired = make(map[[16]byte]struct{}, len(dst.retired))
 	for storeID := range dst.retired {
 		m.retired[storeID] = struct{}{}
@@ -266,16 +223,11 @@ func (m *TxnMarker) RecycleAtRecoveryAnchor(anchor TxnMarkerRecoveryAnchor) erro
 	if anchor.BaseSequence == m.header.BaseSequence && m.cursor != 0 {
 		sector := m.scratch[:TxnMarkerMinSectorSize]
 		clear(sector)
-		if err := writeTxnMarkerFull(m.writeAt, sector, txnMarkerRegionStart); err != nil {
-			if len(m.writeBuf) > 0 {
-				m.writeBuf = m.writeBuf[:0]
-				if m.writeBufErr == nil {
-					m.writeBufErr = err
-				}
-			}
-			return err
+		err := writeFullAtPos(m.writeAt, sector, txnMarkerRegionStart)
+		if err == nil {
+			err = m.markerSync(m.file)
 		}
-		if err := m.markerSync(m.file); err != nil {
+		if err != nil {
 			if len(m.writeBuf) > 0 {
 				m.writeBuf = m.writeBuf[:0]
 				if m.writeBufErr == nil {

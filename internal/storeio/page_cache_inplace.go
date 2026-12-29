@@ -98,16 +98,14 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 	frame.flags.Or(pageCacheFrameNeedsReseal)
 
 	if previousDirty == 0 {
-		c.dirtyBytes += uint64(frame.length())
-		c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	} else if previousDirty != dirtyGeneration {
-		c.moveDirtyGenerationLocked(index, previousDirty, dirtyGeneration)
+		c.setFrameDirtyLocked(index, frame, dirtyGeneration)
+	} else {
+		if previousDirty != dirtyGeneration {
+			c.moveDirtyGenerationLocked(index, previousDirty, dirtyGeneration)
+		}
+		frame.dirty = dirtyGeneration
 	}
-	frame.dirty = dirtyGeneration
 	frame.referenced.Store(true)
-	if previousDirty == 0 {
-		c.recordDirtyFrameLocked(index)
-	}
 	frame.state.Store(pageCacheReady)
 	return previousDirty, nil
 }

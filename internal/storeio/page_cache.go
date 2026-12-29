@@ -89,44 +89,39 @@ func (o PageCacheOptions) normalized() (PageCacheOptions, int, error) {
 	if o.PageSize == 0 {
 		o.PageSize = defaultBufferSize
 	}
-	if o.StoreID == ([16]byte{}) || o.PageSize < 0 ||
-		uint64(o.PageSize) > uint64(^uint32(0)) || !validPhysicalPageSize(uint32(o.PageSize)) {
+	if o.StoreID == ([16]byte{}) || o.PageSize < 0 || uint64(o.PageSize) > uint64(^uint32(0)) || !validPhysicalPageSize(uint32(o.PageSize)) {
 		return PageCacheOptions{}, 0, fmt.Errorf("%w: Store id or page size", ErrPageCacheReference)
 	}
 	if o.MaxPageSize == 0 {
 		o.MaxPageSize = o.PageSize
 	}
-	if o.MaxPageSize < o.PageSize || uint64(o.MaxPageSize) > uint64(^uint32(0)) ||
-		!validPhysicalPageSize(uint32(o.MaxPageSize)) || o.MaxPageSize%o.PageSize != 0 {
+	if o.MaxPageSize < o.PageSize || uint64(o.MaxPageSize) > uint64(^uint32(0)) || !validPhysicalPageSize(uint32(o.MaxPageSize)) || o.MaxPageSize%o.PageSize != 0 {
 		return PageCacheOptions{}, 0, fmt.Errorf("%w: maximum page size", ErrPageCacheReference)
 	}
 	if o.ResidentBytes < int64(o.MaxPageSize) {
-		return PageCacheOptions{}, 0, fmt.Errorf("%w: resident budget %d is smaller than one %d-byte page",
-			ErrPageCacheReference, o.ResidentBytes, o.MaxPageSize)
+		return PageCacheOptions{}, 0, fmt.Errorf("%w: resident budget %d is smaller than one %d-byte page", ErrPageCacheReference, o.ResidentBytes, o.MaxPageSize)
 	}
 	slots64 := o.ResidentBytes / int64(o.PageSize)
-	maxInt := int64(^uint(0) >> 1)
-	if slots64 <= 0 || slots64 > maxInt/int64(o.PageSize) || slots64 > maxInt/2 ||
-		slots64 >= int64(cacheTableTombstone-1) {
+	const maxInt = int64(^uint(0) >> 1)
+	if slots64 <= 0 || slots64 > maxInt/int64(o.PageSize) || slots64 > maxInt/2 || slots64 >= int64(cacheTableTombstone-1) {
 		return PageCacheOptions{}, 0, fmt.Errorf("%w: resident budget overflows address space", ErrPageCacheReference)
 	}
 	if o.PrefetchQueue == 0 {
 		o.PrefetchQueue = defaultPrefetchQueue
 	}
-	if o.PrefetchQueue < 1 || o.PrefetchQueue > maxDeviceQueueDepth {
-		return PageCacheOptions{}, 0, fmt.Errorf("%w: prefetch queue %d", ErrPageCacheReference, o.PrefetchQueue)
-	}
 	if o.ReadConcurrency == 0 {
 		o.ReadConcurrency = defaultReadConcurrency
-	}
-	if o.ReadConcurrency < 1 || o.ReadConcurrency > maxDeviceQueueDepth {
-		return PageCacheOptions{}, 0, fmt.Errorf("%w: read concurrency %d", ErrPageCacheReference, o.ReadConcurrency)
 	}
 	if o.ReadQueueDepth == 0 {
 		o.ReadQueueDepth = o.PrefetchQueue
 	}
-	if o.ReadQueueDepth < 1 || o.ReadQueueDepth > maxDeviceQueueDepth {
-		return PageCacheOptions{}, 0, fmt.Errorf("%w: read queue depth %d", ErrPageCacheReference, o.ReadQueueDepth)
+	for _, bound := range []struct {
+		v    int
+		name string
+	}{{o.PrefetchQueue, "prefetch queue"}, {o.ReadConcurrency, "read concurrency"}, {o.ReadQueueDepth, "read queue depth"}} {
+		if bound.v < 1 || bound.v > maxDeviceQueueDepth {
+			return PageCacheOptions{}, 0, fmt.Errorf("%w: %s %d", ErrPageCacheReference, bound.name, bound.v)
+		}
 	}
 	if o.Backend > BackendIOUring {
 		return PageCacheOptions{}, 0, fmt.Errorf("%w: read backend %d", ErrPageCacheReference, o.Backend)
@@ -729,36 +724,16 @@ func (c *PageCache) Stats() PageCacheStats {
 	return stats
 }
 
-// DirtyCapacityAvailable reports the bytes of the fixed frame arena not
-// currently held by pages awaiting their durability fence. It is the one
-// question the writer asks before every mutation, and it is answered from a
-// maintained counter under a single lock rather than by walking the arena, so
-// its cost does not grow with the configured cache size.
 func (c *PageCache) DirtyCapacityAvailable() uint64 {
-	if c == nil {
-		return 0
-	}
-	// Widen before multiplying: on a 32-bit build the frame count times the page
-	// size overflows int well before it overflows the byte counter it feeds.
-	capacity := uint64(c.frameCount) * uint64(c.options.PageSize)
-	c.mu.Lock()
-	dirty := c.dirtyReservedBytes
-	c.mu.Unlock()
+	dirty, capacity := c.DirtyWindow()
 	if dirty >= capacity {
 		return 0
 	}
 	return capacity - dirty
 }
 
-// DirtyReservedBytes reports the frame-arena bytes currently held by dirty
-// pages. It reads the maintained reservation counter without scanning frames.
 func (c *PageCache) DirtyReservedBytes() uint64 {
-	if c == nil {
-		return 0
-	}
-	c.mu.Lock()
-	dirty := c.dirtyReservedBytes
-	c.mu.Unlock()
+	dirty, _ := c.DirtyWindow()
 	return dirty
 }
 

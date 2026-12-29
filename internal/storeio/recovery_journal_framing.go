@@ -4,71 +4,25 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 )
 
 const (
-	// RecoveryJournalHeaderSize is one full damage-granule-aligned header
-	// sector. The header is rewritten only on create and on recycle, never per
-	// record, so an acknowledgement sync never commits journal metadata.
-	RecoveryJournalHeaderSize = 512
-	// recoveryJournalHeaderSlots is the number of alternating header sectors.
-	// Recycle rewrites the slot opposite the live one and syncs; a torn recycle
-	// therefore leaves the previous header intact, and recovery falls back to it
-	// and re-applies the records it still describes idempotently. This mirrors
-	// the store's double-root publication for exactly the same reason: a single
-	// in-place metadata sector cannot be rewritten crash-atomically.
-	recoveryJournalHeaderSlots = 2
-	// recoveryJournalRegionStart is the byte offset of the record region, past
-	// both header slots.
-	recoveryJournalRegionStart = RecoveryJournalHeaderSize * recoveryJournalHeaderSlots
-	// RecoveryJournalRecordPrefixSize is the fixed record framing that precedes
-	// the variable key and value bytes.
-	RecoveryJournalRecordPrefixSize = 32
-	// RecoveryJournalRecordTrailerSize is the CRC and its complement.
-	RecoveryJournalRecordTrailerSize = 8
-	// RecoveryJournalMinSectorSize is the smallest supported append/damage
-	// granule. Record starts are aligned to the sector so a torn multi-sector
-	// append cannot rewrite an already-synced earlier record.
-	RecoveryJournalMinSectorSize = 512
-	// RecoveryJournalPackedAlignment is the granule of a journal that packs its
-	// records. An append then writes to a sector that has synced records, as the
-	// last page of a write-ahead log does. It writes the same bytes over them, so
-	// a torn write can't change them.
-	RecoveryJournalPackedAlignment = 8
-	// RecoveryJournalMaxCapacityBytes is the authoritative upper bound for the
-	// ordinary record region and any individual record read by recovery. The maximum
-	// transaction profile stores a 16 MiB command, 15,104 exact intent rows
-	// (256 per relation), each under an ordered storage key of up to 256 bytes,
-	// relation/control/manifest framing, and 15,182 entry headers. The cross-
-	// package profile test derives this exact sector count from the codecs.
-	// Individual owners still seal only their configured document budget;
-	// this hard parsing ceiling is not the default allocation size.
-	RecoveryJournalMaxCapacityBytes = uint64(51563) * RecoveryJournalMinSectorSize
-
-	// ReplicaJournalMaxBytes bounds the cumulative records in a translated
-	// restore file. The packed offset tag uses bit 63, so the complete file
-	// must fit a signed file offset. Only read windows need to fit an int.
-	// Ordinary writes and individual recovery records retain their own bound.
-	ReplicaJournalMaxBytes = uint64(1<<63 - recoveryJournalRegionStart - RecoveryJournalMinSectorSize)
-
-	// RecoveryJournalFormat is the sole admitted recovery-journal grammar.
-	RecoveryJournalFormat = uint32(0)
-
-	// The header and record domains are covered by their enclosing checksums.
-	// Any checksum-authenticated non-current record domain is hard semantic
-	// corruption rather than a truncatable tail.
-	recoveryJournalMagic = "VJOURNAL"
-	recoveryRecordMagic  = uint32(0x44455256) // "VRED", little-endian.
-
-	// RecoveryJournalAdaptiveInitialCapacityBytes is the default compact
-	// starting record-region capacity (64 KiB) for adaptive growable journals.
-	// Tiny or idle tables start ~32x smaller than an eagerly preallocated 2 MiB
-	// journal and grow geometrically on demand up to MaxCapacity.
+	RecoveryJournalHeaderSize                   = 512
+	recoveryJournalHeaderSlots                  = 2
+	recoveryJournalRegionStart                  = RecoveryJournalHeaderSize * recoveryJournalHeaderSlots
+	RecoveryJournalRecordPrefixSize             = 32
+	RecoveryJournalRecordTrailerSize            = 8
+	RecoveryJournalMinSectorSize                = 512
+	RecoveryJournalPackedAlignment              = 8
+	RecoveryJournalMaxCapacityBytes             = uint64(51563) * RecoveryJournalMinSectorSize
+	ReplicaJournalMaxBytes                      = uint64(1<<63 - recoveryJournalRegionStart - RecoveryJournalMinSectorSize)
+	RecoveryJournalFormat                       = uint32(0)
+	recoveryJournalMagic                        = "VJOURNAL"
+	recoveryRecordMagic                         = uint32(0x44455256) // "VRED", little-endian.
 	RecoveryJournalAdaptiveInitialCapacityBytes = uint64(64 << 10)
-	// recoveryJournalAdaptiveGrowthFactor scales an adaptive journal's
-	// preallocated capacity geometrically (64 KiB -> 256 KiB -> 1 MiB ->
-	// MaxCapacity) so write bursts amortize growth syncs without eager bloat.
-	recoveryJournalAdaptiveGrowthFactor = uint64(4)
+	recoveryJournalAdaptiveGrowthFactor         = uint64(4)
 
 	// Sealed capacity fixes the file geometry. Bit 0 alone additionally requires
 	// private physical backing; bit 1 explicitly selects portable allocation.
@@ -256,12 +210,101 @@ type RecoveryBatchEntry struct {
 	Value []byte
 }
 
-// recoveryRecordPadded returns the sector-padded on-disk size of a record whose
-// key and value have the given lengths.
+// Shared framing, header, and sealed-file helpers used by both the recovery
+// journal and the transaction decision log.
+func writeFullAtPos(writeAt func([]byte, int64) (int, error), p []byte, off int64) error {
+	n, err := writeAt(p, off)
+	if err != nil {
+		return err
+	}
+	if n != len(p) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func crc32cTrailerValidAt(src []byte, bodyEnd uint64) bool {
+	if bodyEnd+8 > uint64(len(src)) {
+		return false
+	}
+	checksum := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
+	return binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) == ^checksum &&
+		PageChecksum(src[:bodyEnd]) == checksum
+}
+
+func writeCRC32CTrailer(dst []byte, bodyEnd int) uint32 {
+	checksum := PageChecksum(dst[:bodyEnd])
+	binary.LittleEndian.PutUint32(dst[bodyEnd:bodyEnd+4], checksum)
+	binary.LittleEndian.PutUint32(dst[bodyEnd+4:bodyEnd+8], ^checksum)
+	return checksum
+}
+
+func sectorHeaderAuthenticated(src []byte, size int) bool {
+	return len(src) >= size && crc32cTrailerValidAt(src[:size], uint64(size-8))
+}
+
+func selectAlternatingHeader[H comparable](
+	file *os.File, size int,
+	decode func([]byte) (H, error),
+	count func(H) uint64,
+	corruptErr, noneErr error,
+) (H, int, error) {
+	var buf [RecoveryJournalHeaderSize]byte
+	if size > len(buf) {
+		panic("storeio: header slot exceeds buffer")
+	}
+	selected := -1
+	var best H
+	for slot := 0; slot < 2; slot++ {
+		if _, err := readFullAt(file, buf[:size], int64(slot*size)); err != nil {
+			return best, -1, err
+		}
+		h, err := decode(buf[:size])
+		if err != nil {
+			if sectorHeaderAuthenticated(buf[:size], size) {
+				return best, -1, fmt.Errorf("%w: authenticated invalid header slot %d: %v", corruptErr, slot, err)
+			}
+			continue
+		}
+		if selected >= 0 && count(h) == count(best) && h != best {
+			return best, -1, fmt.Errorf("%w: conflicting equal-count header slots", corruptErr)
+		}
+		if selected < 0 || count(h) > count(best) {
+			selected, best = slot, h
+		}
+	}
+	if selected < 0 {
+		return best, -1, noneErr
+	}
+	return best, selected, nil
+}
+
+func allocateSealedTargetFile(file *os.File, total int64, portable bool, label string) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		return fmt.Errorf("%w: sealed %s create requires an empty regular file", ErrSealedCapacityMismatch, label)
+	}
+	if err := allocateSealedFile(file, total, portable); err != nil {
+		return fmt.Errorf("%w: allocate sealed %s: %w", ErrSealedCapacityMismatch, label, err)
+	}
+	return nil
+}
+
+func verifySealedRegularFile(file *os.File, total int64, reprove bool, label string) error {
+	if err := requireExactRegularFileSize(file, total); err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrSealedCapacityMismatch, label, err)
+	}
+	if reprove {
+		return reproveSealedAllocation(file, total, label)
+	}
+	return nil
+}
+
 func recoveryRecordPadded(sectorSize uint32, keyLen, valueLen int) int {
-	padded, ok := checkedRecoveryRecordPadded(
-		sectorSize, keyLen, valueLen,
-	)
+	padded, ok := checkedRecoveryRecordPadded(sectorSize, keyLen, valueLen)
 	if !ok {
 		return maxIntValue
 	}
@@ -272,41 +315,28 @@ func checkedRecoveryPadRaw(sectorSize uint32, raw uint64) (int, bool) {
 	if sectorSize == 0 {
 		return 0, false
 	}
-	sector := uint64(sectorSize)
-	if remainder := raw % sector; remainder != 0 {
+	if rem := raw % uint64(sectorSize); rem != 0 {
 		var ok bool
-		raw, ok = checkedSizeAdd(
-			raw, sector-remainder, uint64(maxIntValue),
-		)
-		if !ok {
+		if raw, ok = checkedSizeAdd(raw, uint64(sectorSize)-rem, uint64(maxIntValue)); !ok {
 			return 0, false
 		}
 	}
 	return checkedSizeInt(raw, ^uint64(0))
 }
 
-func checkedRecoveryRecordPadded(
-	sectorSize uint32, keyLen, valueLen int,
-) (int, bool) {
+func checkedRecoveryRecordPadded(sectorSize uint32, keyLen, valueLen int) (int, bool) {
 	if keyLen < 0 || valueLen < 0 {
 		return 0, false
 	}
-	wireLimit := uint64(^uint32(0))
-	keyBytes, valueBytes := uint64(keyLen), uint64(valueLen)
-	if keyBytes > wireLimit || valueBytes > wireLimit {
+	const wireLimit = uint64(^uint32(0))
+	if uint64(keyLen) > wireLimit || uint64(valueLen) > wireLimit {
 		return 0, false
 	}
-	raw := uint64(
-		RecoveryJournalRecordPrefixSize +
-			RecoveryJournalRecordTrailerSize,
-	)
-	var ok bool
-	raw, ok = checkedSizeAdd(raw, keyBytes, uint64(maxIntValue))
+	raw, ok := checkedSizeAdd(RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize, uint64(keyLen), uint64(maxIntValue))
 	if !ok {
 		return 0, false
 	}
-	raw, ok = checkedSizeAdd(raw, valueBytes, uint64(maxIntValue))
-	if !ok {
+	if raw, ok = checkedSizeAdd(raw, uint64(valueLen), uint64(maxIntValue)); !ok {
 		return 0, false
 	}
 	return checkedRecoveryPadRaw(sectorSize, raw)
@@ -395,60 +425,57 @@ func DecodeRecoveryFieldDeltaValue(raw []byte) (op uint8, operand int64, fieldKe
 	return op, operand, fk, true
 }
 
-// validateRecoveryJournalHeader enforces the geometry invariants every header
-// must satisfy regardless of provenance.
+func rjCorrupt(reason string) error {
+	return fmt.Errorf("%w: %s", ErrRecoveryJournalCorrupt, reason)
+}
+
 func validateRecoveryJournalHeader(h RecoveryJournalHeader) error {
 	if h.PortableCapacity && !h.SealedCapacity {
-		return fmt.Errorf("%w: portable capacity requires sealed geometry", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("portable capacity requires sealed geometry")
 	}
 	if h.AdaptiveCapacity && (h.SealedCapacity || h.PortableCapacity) {
-		return fmt.Errorf("%w: adaptive capacity conflicts with sealed geometry", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("adaptive capacity conflicts with sealed geometry")
 	}
 	if h.Format != RecoveryJournalFormat {
-		return fmt.Errorf("%w: format", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("format")
 	}
 	if h.StoreID == ([16]byte{}) || h.JournalID == ([16]byte{}) {
-		return fmt.Errorf("%w: zero identity", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("zero identity")
 	}
 	if err := validateRecoveryJournalGeometry(h); err != nil {
 		return err
 	}
 	if h.BaseGeneration == 0 {
-		return fmt.Errorf("%w: base generation", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("base generation")
 	}
 	sector := uint64(h.SectorSize)
-	if h.Capacity == 0 ||
-		h.Capacity > ReplicaJournalMaxBytes || (!h.AdaptiveCapacity && h.Capacity > RecoveryJournalMaxCapacityBytes) ||
-		h.Capacity%sector != 0 {
-		return fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
+	if h.Capacity == 0 || h.Capacity > ReplicaJournalMaxBytes ||
+		(!h.AdaptiveCapacity && h.Capacity > RecoveryJournalMaxCapacityBytes) || h.Capacity%sector != 0 {
+		return rjCorrupt("capacity")
 	}
 	if h.AdaptiveCapacity {
-		if h.InitialCapacity == 0 ||
-			h.InitialCapacity > RecoveryJournalMaxCapacityBytes ||
-			h.InitialCapacity%sector != 0 ||
-			h.MaxCapacity == 0 ||
-			h.MaxCapacity > RecoveryJournalMaxCapacityBytes ||
-			h.MaxCapacity%sector != 0 ||
-			h.InitialCapacity > h.MaxCapacity ||
-			h.Capacity < h.InitialCapacity {
-			return fmt.Errorf("%w: adaptive capacity bounds", ErrRecoveryJournalCorrupt)
+		if h.InitialCapacity == 0 || h.InitialCapacity > RecoveryJournalMaxCapacityBytes ||
+			h.InitialCapacity%sector != 0 || h.MaxCapacity == 0 ||
+			h.MaxCapacity > RecoveryJournalMaxCapacityBytes || h.MaxCapacity%sector != 0 ||
+			h.InitialCapacity > h.MaxCapacity || h.Capacity < h.InitialCapacity {
+			return rjCorrupt("adaptive capacity bounds")
 		}
 	} else if h.InitialCapacity != 0 || h.MaxCapacity != 0 {
-		return fmt.Errorf("%w: non-adaptive header carries adaptive bounds", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("non-adaptive header carries adaptive bounds")
 	}
 	if h.RecycleCount == 0 {
-		return fmt.Errorf("%w: recycle count", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("recycle count")
 	}
 	return nil
 }
 
 func validateRecoveryJournalGeometry(h RecoveryJournalHeader) error {
 	if !validPhysicalPageSize(h.PageSize) {
-		return fmt.Errorf("%w: page size", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("page size")
 	}
-	if h.SectorSize != RecoveryJournalMinSectorSize && h.SectorSize != RecoveryJournalPackedAlignment ||
+	if (h.SectorSize != RecoveryJournalMinSectorSize && h.SectorSize != RecoveryJournalPackedAlignment) ||
 		h.SectorSize > h.PageSize || h.PageSize%h.SectorSize != 0 {
-		return fmt.Errorf("%w: sector size", ErrRecoveryJournalCorrupt)
+		return rjCorrupt("sector size")
 	}
 	return nil
 }
@@ -496,9 +523,7 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 		binary.LittleEndian.PutUint64(sector[92:100], h.MaxCapacity)
 		binary.LittleEndian.PutUint64(sector[100:108], h.InitialCapacity)
 	}
-	checksum := PageChecksum(sector[:RecoveryJournalHeaderSize-8])
-	binary.LittleEndian.PutUint32(sector[RecoveryJournalHeaderSize-8:RecoveryJournalHeaderSize-4], checksum)
-	binary.LittleEndian.PutUint32(sector[RecoveryJournalHeaderSize-4:], ^checksum)
+	writeCRC32CTrailer(sector, RecoveryJournalHeaderSize-8)
 	return sector, nil
 }
 
@@ -508,21 +533,18 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 // can distinguish an uninitialized file from a live one.
 func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	if len(src) < RecoveryJournalHeaderSize {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: short header", ErrRecoveryJournalCorrupt)
+		return RecoveryJournalHeader{}, rjCorrupt("short header")
 	}
 	src = src[:RecoveryJournalHeaderSize]
 	if string(src[0:8]) != recoveryJournalMagic {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: magic", ErrRecoveryJournalCorrupt)
+		return RecoveryJournalHeader{}, rjCorrupt("magic")
 	}
-	checksum := binary.LittleEndian.Uint32(src[RecoveryJournalHeaderSize-8 : RecoveryJournalHeaderSize-4])
-	if binary.LittleEndian.Uint32(src[RecoveryJournalHeaderSize-4:]) != ^checksum ||
-		PageChecksum(src[:RecoveryJournalHeaderSize-8]) != checksum {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: checksum", ErrRecoveryJournalCorrupt)
+	if !crc32cTrailerValidAt(src, RecoveryJournalHeaderSize-8) {
+		return RecoveryJournalHeader{}, rjCorrupt("checksum")
 	}
 	format := binary.LittleEndian.Uint32(src[8:12])
-	if format != RecoveryJournalFormat ||
-		binary.LittleEndian.Uint32(src[12:16]) != RecoveryJournalHeaderSize {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: format or header size", ErrRecoveryJournalCorrupt)
+	if format != RecoveryJournalFormat || binary.LittleEndian.Uint32(src[12:16]) != RecoveryJournalHeaderSize {
+		return RecoveryJournalHeader{}, rjCorrupt("format or header size")
 	}
 	h := RecoveryJournalHeader{Format: format}
 	copy(h.StoreID[:], src[16:32])
@@ -536,9 +558,8 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	flags := binary.LittleEndian.Uint32(src[88:92])
 	const allowed = recoveryJournalFlagSealedCapacity | recoveryJournalFlagPortableCapacity |
 		recoveryJournalFlagAdaptiveCapacity | recoveryJournalFlagImageProof | recoveryJournalFlagExtendedImage
-	extended := flags&recoveryJournalFlagExtendedImage != 0
-	if flags&^allowed != 0 || extended != (h.Capacity > RecoveryJournalMaxCapacityBytes) {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: header flags", ErrRecoveryJournalCorrupt)
+	if flags&^allowed != 0 || (flags&recoveryJournalFlagExtendedImage != 0) != (h.Capacity > RecoveryJournalMaxCapacityBytes) {
+		return RecoveryJournalHeader{}, rjCorrupt("header flags")
 	}
 	h.SealedCapacity = flags&recoveryJournalFlagSealedCapacity != 0
 	h.PortableCapacity = flags&recoveryJournalFlagPortableCapacity != 0
@@ -547,18 +568,18 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 		h.MaxCapacity = binary.LittleEndian.Uint64(src[92:100])
 		h.InitialCapacity = binary.LittleEndian.Uint64(src[100:108])
 	} else if !allZero(src[92:108]) {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
+		return RecoveryJournalHeader{}, rjCorrupt("header reserved bytes")
 	}
 	reserved := 108
 	if flags&recoveryJournalFlagImageProof != 0 {
 		copy(h.ImageProof[:], src[108:140])
 		if h.ImageProof == ([32]byte{}) {
-			return RecoveryJournalHeader{}, fmt.Errorf("%w: empty image proof", ErrRecoveryJournalCorrupt)
+			return RecoveryJournalHeader{}, rjCorrupt("empty image proof")
 		}
 		reserved = 140
 	}
 	if !allZero(src[reserved : RecoveryJournalHeaderSize-8]) {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
+		return RecoveryJournalHeader{}, rjCorrupt("header reserved bytes")
 	}
 	if err := validateRecoveryJournalHeader(h); err != nil {
 		return RecoveryJournalHeader{}, err
@@ -566,29 +587,10 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	return h, nil
 }
 
-// recoveryJournalHeaderAuthenticated reports whether a complete header sector
-// carries a self-consistent checksum and complement. Header selection may
-// ignore an uninitialized or torn alternate slot, but it must never fall back
-// past a checksum-authenticated semantic error: doing so could select an older
-// capacity/base and hide records acknowledged under the newer header.
 func recoveryJournalHeaderAuthenticated(src []byte) bool {
-	if len(src) < RecoveryJournalHeaderSize {
-		return false
-	}
-	src = src[:RecoveryJournalHeaderSize]
-	checksum := binary.LittleEndian.Uint32(
-		src[RecoveryJournalHeaderSize-8 : RecoveryJournalHeaderSize-4],
-	)
-	return binary.LittleEndian.Uint32(src[RecoveryJournalHeaderSize-4:]) == ^checksum &&
-		PageChecksum(src[:RecoveryJournalHeaderSize-8]) == checksum
+	return sectorHeaderAuthenticated(src, RecoveryJournalHeaderSize)
 }
 
-// sealRecoveryRecordTail terminates a framed record with an 8-byte
-// epoch-inverted sentinel guard when padding holds at least 8 bytes, avoiding
-// full-sector zero-filling on small OLTP commits. Sub-8-byte remainders (such
-// as packed 8-byte alignment) are cleared in a single write. Decoders bound
-// every record by its prefix lengths and authenticate [crc32c, ^crc32c]; bytes
-// past bodyEnd+8 are never read as record payload.
 func sealRecoveryRecordTail(buf []byte, bodyEnd int, generation uint64, checksum uint32) {
 	tail := buf[bodyEnd+RecoveryJournalRecordTrailerSize:]
 	if len(tail) == 0 {
@@ -598,12 +600,9 @@ func sealRecoveryRecordTail(buf []byte, bodyEnd int, generation uint64, checksum
 		clear(tail)
 		return
 	}
-	sentinel := ^(generation ^ (uint64(checksum)<<32 | uint64(^checksum)))
-	binary.LittleEndian.PutUint64(tail[:8], sentinel)
+	binary.LittleEndian.PutUint64(tail[:8], ^(generation ^ (uint64(checksum)<<32 | uint64(^checksum))))
 }
 
-// writeRecoveryRecordPrefix writes the 32-byte VRED record header into dst.
-// Callers must guarantee len(dst) >= RecoveryJournalRecordPrefixSize.
 func writeRecoveryRecordPrefix(
 	dst []byte, kind uint16, sequence, generation uint64, word24, word28 uint32,
 ) {
@@ -618,8 +617,6 @@ func writeRecoveryRecordPrefix(
 	binary.LittleEndian.PutUint32(hdr[28:32], word28)
 }
 
-// writeRecoveryRecordTrailer writes [crc32c, ^crc32c] and seals trailing padding.
-// Callers must guarantee len(dst) >= bodyEnd+RecoveryJournalRecordTrailerSize.
 func writeRecoveryRecordTrailer(dst []byte, bodyEnd int, generation uint64, checksum uint32) {
 	trl := dst[bodyEnd : bodyEnd+RecoveryJournalRecordTrailerSize]
 	_ = trl[7]
@@ -632,14 +629,11 @@ func writeRecoveryRecordTrailer(dst []byte, bodyEnd int, generation uint64, chec
 // exact padded length. dst must be at least the padded length. The record CRC
 // covers the fixed prefix, key, and value; the complement mirrors it so a
 // single flipped bit in either fails validation.
-func EncodeRecoveryRecord(
-	dst []byte, sectorSize uint32, rec RecoveryRecord,
-) (int, error) {
+func EncodeRecoveryRecord(dst []byte, sectorSize uint32, rec RecoveryRecord) (int, error) {
 	if rec.Sequence == 0 || rec.Generation == 0 {
 		return 0, fmt.Errorf("%w: zero sequence or generation", ErrInvalidWrite)
 	}
-	if rec.Kind != recoveryRecordKindPut && rec.Kind != recoveryRecordKindDelete &&
-		rec.Kind != recoveryRecordKindFieldDelta {
+	if rec.Kind != recoveryRecordKindPut && rec.Kind != recoveryRecordKindDelete && rec.Kind != recoveryRecordKindFieldDelta {
 		return 0, fmt.Errorf("%w: record kind", ErrInvalidWrite)
 	}
 	if rec.Kind == recoveryRecordKindFieldDelta {
@@ -650,9 +644,7 @@ func EncodeRecoveryRecord(
 	if len(rec.Key) == 0 {
 		return 0, fmt.Errorf("%w: record key or value length", ErrInvalidWrite)
 	}
-	padded, ok := checkedRecoveryRecordPadded(
-		sectorSize, len(rec.Key), len(rec.Value),
-	)
+	padded, ok := checkedRecoveryRecordPadded(sectorSize, len(rec.Key), len(rec.Value))
 	if !ok {
 		return 0, fmt.Errorf("%w: record key or value length", ErrInvalidWrite)
 	}
@@ -664,8 +656,7 @@ func EncodeRecoveryRecord(
 	cursor := RecoveryJournalRecordPrefixSize
 	cursor += copy(buf[cursor:], rec.Key)
 	cursor += copy(buf[cursor:], rec.Value)
-	checksum := PageChecksum(buf[:cursor])
-	writeRecoveryRecordTrailer(buf, cursor, rec.Generation, checksum)
+	writeRecoveryRecordTrailer(buf, cursor, rec.Generation, PageChecksum(buf[:cursor]))
 	return padded, nil
 }
 
@@ -694,150 +685,82 @@ func scanRecoveryRecord(src []byte, sectorSize uint32, expectedSequence uint64, 
 
 func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, vjwSc *vjwDecodeScratch, discard bool) (RecoveryRecord, int, error) {
 	if expectedSequence == 0 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"record sequence space exhausted",
-		)
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("record sequence space exhausted")
 	}
 	if len(src) < RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize {
 		return RecoveryRecord{}, 0, recoveryJournalTailError("short record")
 	}
-	magic := binary.LittleEndian.Uint32(src[0:4])
-	if magic != recoveryRecordMagic {
+	if binary.LittleEndian.Uint32(src[0:4]) != recoveryRecordMagic {
 		if recoveryRecordHasAuthenticatedCurrentLayout(src) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"checksum-valid non-current record domain",
-			)
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid non-current record domain")
 		}
 		return RecoveryRecord{}, 0, errRecoveryTailMagic
 	}
 	kind := binary.LittleEndian.Uint16(src[4:6])
-	if kind == recoveryRecordKindBatch ||
-		kind == recoveryRecordKindDeltaBatch {
-		return decodeRecoveryBatchRecord(
-			src, sectorSize, expectedSequence, kind, scratch, discard,
-		)
-	}
-	if kind == recoveryRecordKindCompressedBatch ||
-		kind == recoveryRecordKindCompressedDeltaBatch {
-		return decodeRecoveryCompressedBatchRecord(
-			src, sectorSize, expectedSequence, kind, scratch, vjwSc, discard,
-		)
-	}
-	if kind == recoveryRecordKindConditionalBatch {
-		return decodeRecoveryConditionalBatchRecord(
-			src, sectorSize, expectedSequence, scratch, discard,
-		)
+	switch kind {
+	case recoveryRecordKindBatch, recoveryRecordKindDeltaBatch:
+		return decodeRecoveryBatchRecord(src, sectorSize, expectedSequence, kind, scratch, discard)
+	case recoveryRecordKindCompressedBatch, recoveryRecordKindCompressedDeltaBatch:
+		return decodeRecoveryCompressedBatchRecord(src, sectorSize, expectedSequence, kind, scratch, vjwSc, discard)
+	case recoveryRecordKindConditionalBatch:
+		return decodeRecoveryConditionalBatchRecord(src, sectorSize, expectedSequence, scratch, discard)
 	}
 	sequence := binary.LittleEndian.Uint64(src[8:16])
 	if sequence != expectedSequence && sequence != 0 {
 		return RecoveryRecord{}, 0, recoveryJournalTailError("sequence")
 	}
-	if kind != recoveryRecordKindPut && kind != recoveryRecordKindDelete &&
-		kind != recoveryRecordKindFieldDelta &&
-		recoveryRecordHasAuthenticatedCurrentLayout(src) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid unknown record kind",
-		)
+	standalone := kind == recoveryRecordKindPut || kind == recoveryRecordKindDelete || kind == recoveryRecordKindFieldDelta
+	if !standalone && recoveryRecordHasAuthenticatedCurrentLayout(src) {
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid unknown record kind")
 	}
 	generation := binary.LittleEndian.Uint64(src[16:24])
-	keyLen := binary.LittleEndian.Uint32(src[24:28])
-	valueLen := binary.LittleEndian.Uint32(src[28:32])
+	keyLen, valueLen := binary.LittleEndian.Uint32(src[24:28]), binary.LittleEndian.Uint32(src[28:32])
 	keyStart := uint64(RecoveryJournalRecordPrefixSize)
 	valueStart := keyStart + uint64(keyLen)
 	bodyEnd := valueStart + uint64(valueLen)
 	if bodyEnd+RecoveryJournalRecordTrailerSize > uint64(len(src)) {
 		return RecoveryRecord{}, 0, recoveryJournalTailError("length overruns region")
 	}
-	checksum := PageChecksum(src[:bodyEnd])
-	stored := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
-	if stored != checksum ||
-		binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) != ^checksum {
+	if !crc32cTrailerValidAt(src, bodyEnd) {
 		if recoveryBatchLayoutAuthenticated(src) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"standalone kind authenticates batch layout",
-			)
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("standalone kind authenticates batch layout")
 		}
 		return RecoveryRecord{}, 0, recoveryJournalTailError("checksum")
 	}
-	if sequence == 0 || generation == 0 || keyLen == 0 ||
-		binary.LittleEndian.Uint16(src[6:8]) != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid standalone record framing",
-		)
+	if sequence == 0 || generation == 0 || keyLen == 0 || binary.LittleEndian.Uint16(src[6:8]) != 0 {
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid standalone record framing")
 	}
-	if kind != recoveryRecordKindPut && kind != recoveryRecordKindDelete &&
-		kind != recoveryRecordKindFieldDelta {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid standalone record kind",
-		)
+	if !standalone {
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid standalone record kind")
 	}
 	if kind == recoveryRecordKindFieldDelta {
 		if _, _, _, valid := DecodeRecoveryFieldDeltaValue(src[valueStart:bodyEnd]); !valid {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"checksum-valid field-delta record value",
-			)
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid field-delta record value")
 		}
 	}
-	padded, ok := checkedRecoveryPadRaw(
-		sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize,
-	)
+	padded, ok := checkedRecoveryPadRaw(sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize)
 	if !ok {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid padded record length",
-		)
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid padded record length")
 	}
-	rec := RecoveryRecord{
-		Sequence:   sequence,
-		Generation: generation,
-		Kind:       kind,
-		Key:        src[keyStart:valueStart],
-		Value:      src[valueStart:bodyEnd],
-	}
-	return rec, padded, nil
+	return RecoveryRecord{Sequence: sequence, Generation: generation, Kind: kind, Key: src[keyStart:valueStart], Value: src[valueStart:bodyEnd]}, padded, nil
 }
 
-// recoveryRecordHasAuthenticatedCurrentLayout distinguishes arbitrary/torn
-// tail bytes from a complete checksummed current record whose authenticated
-// kind word was forged or corrupted. Silently truncating the latter could omit
-// an acknowledged mutation. The layouts are bounded by their own u32 framing;
-// this helper authenticates only and leaves semantic validation to the decoder
-// selected by the actual kind.
 func recoveryRecordHasAuthenticatedCurrentLayout(src []byte) bool {
-	return recoveryStandaloneLayoutAuthenticated(src) ||
-		recoveryBatchLayoutAuthenticated(src)
-}
-
-func recoveryRecordChecksumValidAt(src []byte, bodyEnd uint64) bool {
-	if len(src) < RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize {
-		return false
-	}
-	if bodyEnd+RecoveryJournalRecordTrailerSize > uint64(len(src)) {
-		return false
-	}
-	checksum := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
-	return binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) == ^checksum &&
-		PageChecksum(src[:bodyEnd]) == checksum
+	return recoveryStandaloneLayoutAuthenticated(src) || recoveryBatchLayoutAuthenticated(src)
 }
 
 func recoveryStandaloneLayoutAuthenticated(src []byte) bool {
 	if len(src) < RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize {
 		return false
 	}
-	// Standalone Put/Delete layout.
-	standaloneEnd := uint64(RecoveryJournalRecordPrefixSize) +
-		uint64(binary.LittleEndian.Uint32(src[24:28])) +
-		uint64(binary.LittleEndian.Uint32(src[28:32]))
-	return recoveryRecordChecksumValidAt(src, standaloneEnd)
+	return crc32cTrailerValidAt(src, RecoveryJournalRecordPrefixSize+uint64(binary.LittleEndian.Uint32(src[24:28]))+uint64(binary.LittleEndian.Uint32(src[28:32])))
 }
 
 func recoveryBatchLayoutAuthenticated(src []byte) bool {
 	if len(src) < RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize {
 		return false
 	}
-	// Batch, DeltaBatch, and ConditionalBatch share the bodyLen word.
-	batchEnd := uint64(RecoveryJournalRecordPrefixSize) +
-		uint64(binary.LittleEndian.Uint32(src[28:32]))
-	return recoveryRecordChecksumValidAt(src, batchEnd)
+	return crc32cTrailerValidAt(src, RecoveryJournalRecordPrefixSize+uint64(binary.LittleEndian.Uint32(src[28:32])))
 }
 
 func validateRecoveryRecord(rec RecoveryRecord) error {
@@ -849,29 +772,12 @@ func validateRecoveryRecord(rec RecoveryRecord) error {
 			return recoveryJournalSemanticError("invalid field-delta value")
 		}
 		return nil
-	case recoveryRecordKindBatch, recoveryRecordKindConditionalBatch:
-		if !recoveryBatchEntriesAllowed(rec.Kind, rec.Entries) {
-			return recoveryJournalSemanticError(
-				"batch entries are not canonical unique-key order",
-			)
+	case recoveryRecordKindBatch, recoveryRecordKindConditionalBatch, recoveryRecordKindDeltaBatch:
+		if rec.Kind == recoveryRecordKindDeltaBatch && rec.Generation < uint64(len(rec.Entries)) {
+			return recoveryJournalSemanticError("invalid delta-batch generation range")
 		}
-		return nil
-	case recoveryRecordKindDeltaBatch:
-		if len(rec.Entries) == 0 ||
-			rec.Generation < uint64(len(rec.Entries)) {
-			return recoveryJournalSemanticError(
-				"invalid delta-batch generation range",
-			)
-		}
-		for i := range rec.Entries {
-			if rec.Entries[i].Kind != recoveryRecordKindPut &&
-				rec.Entries[i].Kind != recoveryRecordKindDelete &&
-				rec.Entries[i].Kind != recoveryRecordKindStampedPut &&
-				rec.Entries[i].Kind != recoveryRecordKindFieldDelta {
-				return recoveryJournalSemanticError(
-					"unsupported delta-batch entry",
-				)
-			}
+		if _, ok := checkedRecoveryBatchEntriesAndBodyLen(rec.Kind, rec.Entries); !ok {
+			return recoveryJournalSemanticError("invalid batch entries or order")
 		}
 		return nil
 	default:

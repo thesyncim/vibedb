@@ -243,97 +243,70 @@ func (l *GenerationLeases) Minimum(current uint64) uint64 {
 	minimum := generationSuccessor(current)
 	limit := l.scanLimit()
 	for i := uint32(0); i < limit; i++ {
-		slot := l.residentSlotAt(i)
-		if slot == nil {
-			continue
-		}
-		if gen, active := slot.load(); active && gen < minimum {
-			minimum = gen
+		if slot := l.residentSlotAt(i); slot != nil {
+			if gen, active := slot.load(); active && gen < minimum {
+				minimum = gen
+			}
 		}
 	}
 	return minimum
 }
 
-// Pins reports whether a lease can still refer to this exact generation.
-// An unpublished reservation protects every generation. The caller must
-// prevent new admissions until reuse completes. This check is for records
-// owned by one generation, never for pages shared across generations.
 func (l *GenerationLeases) Pins(generation uint64) bool {
 	if l == nil {
 		return false
 	}
 	limit := l.scanLimit()
 	for i := uint32(0); i < limit; i++ {
-		slot := l.residentSlotAt(i)
-		if slot == nil {
-			continue
-		}
-		if gen, active := slot.load(); active && (gen == 0 || gen == generation) {
-			return true
+		if slot := l.residentSlotAt(i); slot != nil {
+			if gen, active := slot.load(); active && (gen == 0 || gen == generation) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// AnyActive reports whether any generation lease is currently held. The
-// scan can race with admission and release. A caller using a false result
-// as a storage-retirement proof must separately prevent a new Acquire until
-// the corresponding root publication is complete.
 func (l *GenerationLeases) AnyActive() bool {
 	if l == nil {
 		return false
 	}
 	limit := l.scanLimit()
 	for i := uint32(0); i < limit; i++ {
-		slot := l.residentSlotAt(i)
-		if slot == nil {
-			continue
-		}
-		if slot.token.Load()&leasePhaseMask != 0 {
+		if slot := l.residentSlotAt(i); slot != nil && slot.token.Load()&leasePhaseMask != 0 {
 			return true
 		}
 	}
 	return false
 }
 
-// AnyAtOrAfter reports whether a reader could hold objects created at
-// generation or later. A reservation without a generation blocks reuse.
-// As with Pins, a negative result needs an admission fence through reuse.
 func (l *GenerationLeases) AnyAtOrAfter(generation uint64) bool {
 	if l == nil {
 		return false
 	}
 	limit := l.scanLimit()
 	for i := uint32(0); i < limit; i++ {
-		slot := l.residentSlotAt(i)
-		if slot == nil {
-			continue
-		}
-		if gen, active := slot.load(); active && (gen == 0 || gen >= generation) {
-			return true
+		if slot := l.residentSlotAt(i); slot != nil {
+			if gen, active := slot.load(); active && (gen == 0 || gen >= generation) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// Stats returns bounded lease usage and the current reclamation floor.
 func (l *GenerationLeases) Stats(current uint64) GenerationLeaseStats {
 	if l == nil {
 		return GenerationLeaseStats{MinimumGeneration: generationSuccessor(current)}
 	}
-	stats := GenerationLeaseStats{
-		Capacity:          uint64(l.capacity),
-		MinimumGeneration: generationSuccessor(current),
-	}
+	stats := GenerationLeaseStats{Capacity: uint64(l.capacity), MinimumGeneration: generationSuccessor(current)}
 	limit := l.scanLimit()
 	for i := uint32(0); i < limit; i++ {
-		slot := l.residentSlotAt(i)
-		if slot == nil {
-			continue
-		}
-		if gen, active := slot.load(); active {
-			stats.Active++
-			stats.MinimumGeneration = min(stats.MinimumGeneration, gen)
+		if slot := l.residentSlotAt(i); slot != nil {
+			if gen, active := slot.load(); active {
+				stats.Active++
+				stats.MinimumGeneration = min(stats.MinimumGeneration, gen)
+			}
 		}
 	}
 	return stats

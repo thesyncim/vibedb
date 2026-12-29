@@ -179,6 +179,14 @@ func (fj *FaultJournal) sync(
 	return real(file)
 }
 
+func writeFaultPrefix(file *os.File, p []byte, off int64, prefix int, shortErr error, markFault func(int, error) (int, error)) (int, error) {
+	n, err := file.WriteAt(p[:prefix], off)
+	if err != nil {
+		return markFault(n, err)
+	}
+	return markFault(prefix, shortErr)
+}
+
 func (fj *FaultJournal) writeAt(p []byte, off int64) (int, error) {
 	fj.mu.Lock()
 	plan := fj.plan
@@ -198,12 +206,7 @@ func (fj *FaultJournal) writeAt(p []byte, off int64) (int, error) {
 		case JournalFaultENOSPCRecycle:
 			return fj.fault(0, syscall.ENOSPC)
 		case JournalFaultTornRecycle:
-			prefix := max(len(p)/2, 1)
-			n, err := fj.file.WriteAt(p[:prefix], off)
-			if err != nil {
-				return fj.fault(n, err)
-			}
-			return fj.fault(prefix, io.ErrShortWrite)
+			return writeFaultPrefix(fj.file, p, off, max(len(p)/2, 1), io.ErrShortWrite, fj.fault)
 		}
 		return fj.file.WriteAt(p, off)
 	}
@@ -215,16 +218,7 @@ func (fj *FaultJournal) writeAt(p []byte, off int64) (int, error) {
 		case JournalFaultENOSPCAppend:
 			return fj.fault(0, syscall.ENOSPC)
 		case JournalFaultTornAppend:
-			// Write only the fixed framing prefix and stop. The key, value, and
-			// CRC trailer that follow are never written, so the record's
-			// CRC-covered body is guaranteed incomplete regardless of its size and
-			// the record fails validation on the next open.
-			prefix := min(RecoveryJournalRecordPrefixSize, len(p))
-			n, err := fj.file.WriteAt(p[:prefix], off)
-			if err != nil {
-				return fj.fault(n, err)
-			}
-			return fj.fault(prefix, nil)
+			return writeFaultPrefix(fj.file, p, off, min(RecoveryJournalRecordPrefixSize, len(p)), nil, fj.fault)
 		}
 	}
 	return fj.file.WriteAt(p, off)

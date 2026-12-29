@@ -84,8 +84,11 @@ type GenerationMigrationManifest struct {
 	Cursor                     []byte
 }
 
-// RetirementListWritten reports whether the migration carries a retirement
-// list.
+func (m *GenerationMigrationManifest) clearPendingExtent() {
+	m.PendingExtentOffset, m.PendingExtentBytes = 0, 0
+	m.PendingFirstLogicalID, m.PendingLogicalIDCount = 0, 0
+}
+
 func (m GenerationMigrationManifest) RetirementListWritten() bool {
 	return m.RetirementList.Tail != (PageRef{})
 }

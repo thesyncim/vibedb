@@ -6,26 +6,28 @@ import (
 	"fmt"
 )
 
+func txnMarkerCorrupt(reason string) error {
+	return fmt.Errorf("%w: %s", ErrTxnMarkerCorrupt, reason)
+}
+
 func validateTxnMarkerHeader(h TxnMarkerHeader) error {
 	if h.PortableCapacity && !h.SealedCapacity {
-		return fmt.Errorf("%w: portable capacity requires sealed geometry", ErrTxnMarkerCorrupt)
+		return txnMarkerCorrupt("portable capacity requires sealed geometry")
 	}
 	if h.Format != TxnMarkerFormat {
-		return fmt.Errorf("%w: format", ErrTxnMarkerCorrupt)
+		return txnMarkerCorrupt("format")
 	}
 	if h.MarkerID == ([16]byte{}) {
-		return fmt.Errorf("%w: zero marker identity", ErrTxnMarkerCorrupt)
+		return txnMarkerCorrupt("zero marker identity")
 	}
 	if h.Epoch == 0 {
-		return fmt.Errorf("%w: zero epoch", ErrTxnMarkerCorrupt)
+		return txnMarkerCorrupt("zero epoch")
 	}
-	if h.Capacity == 0 ||
-		h.Capacity > TxnMarkerMaxCapacityBytes ||
-		h.Capacity%uint64(TxnMarkerMinSectorSize) != 0 {
-		return fmt.Errorf("%w: capacity", ErrTxnMarkerCorrupt)
+	if h.Capacity == 0 || h.Capacity > TxnMarkerMaxCapacityBytes || h.Capacity%uint64(TxnMarkerMinSectorSize) != 0 {
+		return txnMarkerCorrupt("capacity")
 	}
 	if h.RecycleCount == 0 {
-		return fmt.Errorf("%w: recycle count", ErrTxnMarkerCorrupt)
+		return txnMarkerCorrupt("recycle count")
 	}
 	return nil
 }
@@ -90,29 +92,25 @@ func EncodeTxnMarkerHeader(dst []byte, h TxnMarkerHeader) ([]byte, error) {
 		flags |= txnMarkerFlagPortableCapacity
 	}
 	binary.LittleEndian.PutUint32(sector[64:68], flags)
-	checksum := PageChecksum(sector[:TxnMarkerHeaderSize-8])
-	binary.LittleEndian.PutUint32(sector[TxnMarkerHeaderSize-8:TxnMarkerHeaderSize-4], checksum)
-	binary.LittleEndian.PutUint32(sector[TxnMarkerHeaderSize-4:], ^checksum)
+	writeCRC32CTrailer(sector, TxnMarkerHeaderSize-8)
 	return sector, nil
 }
 
 // DecodeTxnMarkerHeader validates one header sector.
 func DecodeTxnMarkerHeader(src []byte) (TxnMarkerHeader, error) {
 	if len(src) < TxnMarkerHeaderSize {
-		return TxnMarkerHeader{}, fmt.Errorf("%w: short header", ErrTxnMarkerCorrupt)
+		return TxnMarkerHeader{}, txnMarkerCorrupt("short header")
 	}
 	src = src[:TxnMarkerHeaderSize]
 	if string(src[0:8]) != txnMarkerMagic {
-		return TxnMarkerHeader{}, fmt.Errorf("%w: magic", ErrTxnMarkerCorrupt)
+		return TxnMarkerHeader{}, txnMarkerCorrupt("magic")
 	}
-	checksum := binary.LittleEndian.Uint32(src[TxnMarkerHeaderSize-8 : TxnMarkerHeaderSize-4])
-	if binary.LittleEndian.Uint32(src[TxnMarkerHeaderSize-4:]) != ^checksum ||
-		PageChecksum(src[:TxnMarkerHeaderSize-8]) != checksum {
-		return TxnMarkerHeader{}, fmt.Errorf("%w: checksum", ErrTxnMarkerCorrupt)
+	if !crc32cTrailerValidAt(src, TxnMarkerHeaderSize-8) {
+		return TxnMarkerHeader{}, txnMarkerCorrupt("checksum")
 	}
 	if binary.LittleEndian.Uint32(src[8:12]) != TxnMarkerFormat ||
 		binary.LittleEndian.Uint32(src[12:16]) != TxnMarkerHeaderSize {
-		return TxnMarkerHeader{}, fmt.Errorf("%w: format or header size", ErrTxnMarkerCorrupt)
+		return TxnMarkerHeader{}, txnMarkerCorrupt("format or header size")
 	}
 	h := TxnMarkerHeader{Format: TxnMarkerFormat}
 	copy(h.MarkerID[:], src[16:32])
@@ -122,10 +120,10 @@ func DecodeTxnMarkerHeader(src []byte) (TxnMarkerHeader, error) {
 	h.RecycleCount = binary.LittleEndian.Uint64(src[56:64])
 	flags := binary.LittleEndian.Uint32(src[64:68])
 	if flags&^(txnMarkerFlagSealedCapacity|txnMarkerFlagPortableCapacity) != 0 {
-		return TxnMarkerHeader{}, fmt.Errorf("%w: header flags", ErrTxnMarkerCorrupt)
+		return TxnMarkerHeader{}, txnMarkerCorrupt("header flags")
 	}
 	if !allZero(src[68 : TxnMarkerHeaderSize-8]) {
-		return TxnMarkerHeader{}, fmt.Errorf("%w: header reserved bytes", ErrTxnMarkerCorrupt)
+		return TxnMarkerHeader{}, txnMarkerCorrupt("header reserved bytes")
 	}
 	h.SealedCapacity = flags&txnMarkerFlagSealedCapacity != 0
 	h.PortableCapacity = flags&txnMarkerFlagPortableCapacity != 0
@@ -135,20 +133,8 @@ func DecodeTxnMarkerHeader(src []byte) (TxnMarkerHeader, error) {
 	return h, nil
 }
 
-// txnMarkerHeaderAuthenticated is the marker counterpart to
-// recoveryJournalHeaderAuthenticated. A checksum-valid slot is an
-// authoritative semantic statement even when its fields are invalid, so
-// selection must fail closed instead of resurrecting an older epoch.
 func txnMarkerHeaderAuthenticated(src []byte) bool {
-	if len(src) < TxnMarkerHeaderSize {
-		return false
-	}
-	src = src[:TxnMarkerHeaderSize]
-	checksum := binary.LittleEndian.Uint32(
-		src[TxnMarkerHeaderSize-8 : TxnMarkerHeaderSize-4],
-	)
-	return binary.LittleEndian.Uint32(src[TxnMarkerHeaderSize-4:]) == ^checksum &&
-		PageChecksum(src[:TxnMarkerHeaderSize-8]) == checksum
+	return sectorHeaderAuthenticated(src, TxnMarkerHeaderSize)
 }
 
 func validateTxnTableRefs(targets []TxnTableRef) error {
@@ -181,16 +167,13 @@ func writeTxnMarkerFrame(dst []byte, kind uint16, sequence uint64, padded int) [
 }
 
 func sealTxnMarkerFrame(buf []byte, bodyEnd int) {
-	checksum := PageChecksum(buf[:bodyEnd])
-	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
-	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
+	writeCRC32CTrailer(buf, bodyEnd)
 	if bodyEnd+8 < len(buf) {
 		clear(buf[bodyEnd+8:])
 	}
 }
 
-func encodeTxnDecisionRecord(
-	dst []byte, sequence, txnID uint64, targets []TxnTableRef) (int, error) {
+func encodeTxnDecisionRecord(dst []byte, sequence, txnID uint64, targets []TxnTableRef) (int, error) {
 	if sequence == 0 || txnID == 0 {
 		return 0, fmt.Errorf("%w: zero sequence or txn id", ErrInvalidWrite)
 	}
@@ -202,10 +185,7 @@ func encodeTxnDecisionRecord(
 		return 0, fmt.Errorf("%w: decision record length", ErrInvalidWrite)
 	}
 	if len(dst) < padded {
-		return 0, fmt.Errorf(
-			"%w: decision buffer has %d bytes, need %d",
-			ErrInvalidWrite, len(dst), padded,
-		)
+		return 0, fmt.Errorf("%w: decision buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), padded)
 	}
 	buf := writeTxnMarkerFrame(dst, TxnMarkerRecordKindDecision, sequence, padded)
 	binary.LittleEndian.PutUint64(buf[16:24], txnID)
@@ -215,18 +195,14 @@ func encodeTxnDecisionRecord(
 	for i := range targets {
 		copy(buf[cursor:cursor+16], targets[i].StoreID[:])
 		copy(buf[cursor+16:cursor+32], targets[i].JournalID[:])
-		binary.LittleEndian.PutUint64(
-			buf[cursor+32:cursor+40], targets[i].PreparedGeneration,
-		)
+		binary.LittleEndian.PutUint64(buf[cursor+32:cursor+40], targets[i].PreparedGeneration)
 		cursor += TxnTableRefSize
 	}
 	sealTxnMarkerFrame(buf, cursor)
 	return padded, nil
 }
 
-func encodeTxnRetirementRecord(
-	dst []byte, sequence uint64, storeID [16]byte,
-) (int, error) {
+func encodeTxnRetirementRecord(dst []byte, sequence uint64, storeID [16]byte) (int, error) {
 	if sequence == 0 {
 		return 0, fmt.Errorf("%w: zero sequence", ErrInvalidWrite)
 	}
@@ -238,10 +214,7 @@ func encodeTxnRetirementRecord(
 		return 0, fmt.Errorf("%w: retirement record length", ErrInvalidWrite)
 	}
 	if len(dst) < padded {
-		return 0, fmt.Errorf(
-			"%w: retirement buffer has %d bytes, need %d",
-			ErrInvalidWrite, len(dst), padded,
-		)
+		return 0, fmt.Errorf("%w: retirement buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), padded)
 	}
 	buf := writeTxnMarkerFrame(dst, TxnMarkerRecordKindRetirement, sequence, padded)
 	copy(buf[16:32], storeID[:])
@@ -322,31 +295,14 @@ func decodeTxnMarkerInto(src []byte, expectedSequence uint64, scratch []TxnTable
 	}
 }
 
-// txnMarkerRecordHasAuthenticatedKnownLayout distinguishes a torn/stale tail
-// with an arbitrary kind word from a complete checksummed current record whose
-// kind was corrupted or forged. The latter is semantic corruption: silently
-// truncating it could omit a durable commit decision. Both admitted record
-// layouts are bounded and share the current prefix/trailer checksum grammar.
 func txnMarkerRecordHasAuthenticatedKnownLayout(src []byte) bool {
-	if len(src) < TxnMarkerRecordPrefixSize+TxnMarkerRecordTrailerSize {
-		return false
-	}
 	return txnMarkerRecordHasAuthenticatedRetirementLayout(src) ||
 		txnMarkerRecordHasAuthenticatedDecisionLayout(src)
 }
 
-func txnMarkerChecksumValidAt(src []byte, bodyEnd uint64) bool {
-	if bodyEnd+TxnMarkerRecordTrailerSize > uint64(len(src)) {
-		return false
-	}
-	checksum := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
-	return binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) == ^checksum &&
-		PageChecksum(src[:bodyEnd]) == checksum
-}
-
 func txnMarkerRecordHasAuthenticatedRetirementLayout(src []byte) bool {
 	return len(src) >= TxnMarkerRecordPrefixSize+TxnMarkerRecordTrailerSize &&
-		txnMarkerChecksumValidAt(src, TxnMarkerRecordPrefixSize)
+		crc32cTrailerValidAt(src, TxnMarkerRecordPrefixSize)
 }
 
 func txnMarkerRecordHasAuthenticatedDecisionLayout(src []byte) bool {
@@ -357,50 +313,31 @@ func txnMarkerRecordHasAuthenticatedDecisionLayout(src []byte) bool {
 	if targetCount == 0 {
 		return false
 	}
-	body, ok := checkedSizeMul(
-		uint64(targetCount), TxnTableRefSize, uint64(maxIntValue),
-	)
+	body, ok := checkedSizeMul(uint64(targetCount), TxnTableRefSize, uint64(maxIntValue))
 	if !ok {
 		return false
 	}
-	bodyEnd, ok := checkedSizeAdd(
-		TxnMarkerRecordPrefixSize, body, uint64(maxIntValue),
-	)
-	return ok && txnMarkerChecksumValidAt(src, bodyEnd)
+	bodyEnd, ok := checkedSizeAdd(TxnMarkerRecordPrefixSize, body, uint64(maxIntValue))
+	return ok && crc32cTrailerValidAt(src, bodyEnd)
 }
 
-func decodeTxnDecisionRecord(
-	src []byte, sequence uint64, scratch []TxnTableRef,
-) (txnMarkerRecord, int, error) {
+func decodeTxnDecisionRecord(src []byte, sequence uint64, scratch []TxnTableRef) (txnMarkerRecord, int, error) {
 	txnID := binary.LittleEndian.Uint64(src[16:24])
 	targetCount := binary.LittleEndian.Uint32(src[24:28])
-	body, ok := checkedSizeMul(
-		uint64(targetCount), TxnTableRefSize, uint64(maxIntValue),
-	)
+	body, ok := checkedSizeMul(uint64(targetCount), TxnTableRefSize, uint64(maxIntValue))
 	if !ok {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("decision body")
 	}
-	crcEnd, ok := checkedSizeAdd(
-		uint64(TxnMarkerRecordPrefixSize),
-		body+TxnMarkerRecordTrailerSize,
-		uint64(maxIntValue),
-	)
+	crcEnd, ok := checkedSizeAdd(uint64(TxnMarkerRecordPrefixSize), body+TxnMarkerRecordTrailerSize, uint64(maxIntValue))
 	if !ok || uint64(len(src)) < crcEnd {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("short decision")
 	}
-	bodyEnd := TxnMarkerRecordPrefixSize + int(body)
-	checksum := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
-	if binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) != ^checksum ||
-		PageChecksum(src[:bodyEnd]) != checksum {
+	if !crc32cTrailerValidAt(src, uint64(TxnMarkerRecordPrefixSize+int(body))) {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("checksum")
 	}
-	if sequence == 0 || txnID == 0 || targetCount == 0 ||
-		targetCount > TxnMarkerMaxTables ||
-		binary.LittleEndian.Uint16(src[6:8]) != 0 ||
-		binary.LittleEndian.Uint32(src[28:32]) != 0 {
-		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
-			"checksum-valid decision framing",
-		)
+	if sequence == 0 || txnID == 0 || targetCount == 0 || targetCount > TxnMarkerMaxTables ||
+		binary.LittleEndian.Uint16(src[6:8]) != 0 || binary.LittleEndian.Uint32(src[28:32]) != 0 {
+		return txnMarkerRecord{}, 0, txnMarkerSemanticError("checksum-valid decision framing")
 	}
 	padded, ok := checkedTxnMarkerPadRaw(crcEnd)
 	if !ok || len(src) < padded {
@@ -414,62 +351,33 @@ func decodeTxnDecisionRecord(
 	for i := range targets {
 		copy(targets[i].StoreID[:], src[cursor:cursor+16])
 		copy(targets[i].JournalID[:], src[cursor+16:cursor+32])
-		targets[i].PreparedGeneration = binary.LittleEndian.Uint64(
-			src[cursor+32 : cursor+40],
-		)
-		if targets[i].StoreID == ([16]byte{}) ||
-			targets[i].JournalID == ([16]byte{}) ||
-			targets[i].PreparedGeneration == 0 {
-			return txnMarkerRecord{}, 0, txnMarkerSemanticError(
-				"checksum-valid participant identity or generation",
-			)
+		targets[i].PreparedGeneration = binary.LittleEndian.Uint64(src[cursor+32 : cursor+40])
+		if targets[i].StoreID == ([16]byte{}) || targets[i].JournalID == ([16]byte{}) || targets[i].PreparedGeneration == 0 {
+			return txnMarkerRecord{}, 0, txnMarkerSemanticError("checksum-valid participant identity or generation")
 		}
 		cursor += TxnTableRefSize
 	}
 	if err := validateTxnTableRefs(targets); err != nil {
-		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
-			"checksum-valid duplicate participant identity",
-		)
+		return txnMarkerRecord{}, 0, txnMarkerSemanticError("checksum-valid duplicate participant identity")
 	}
-	return txnMarkerRecord{
-		Sequence: sequence,
-		Kind:     TxnMarkerRecordKindDecision,
-		TxnID:    txnID,
-		Targets:  targets,
-	}, padded, nil
+	return txnMarkerRecord{Sequence: sequence, Kind: TxnMarkerRecordKindDecision, TxnID: txnID, Targets: targets}, padded, nil
 }
 
-func decodeTxnRetirementRecord(
-	src []byte, sequence uint64,
-) (txnMarkerRecord, int, error) {
+func decodeTxnRetirementRecord(src []byte, sequence uint64) (txnMarkerRecord, int, error) {
 	var storeID [16]byte
 	copy(storeID[:], src[16:32])
-	checksum := binary.LittleEndian.Uint32(
-		src[TxnMarkerRecordPrefixSize : TxnMarkerRecordPrefixSize+4],
-	)
-	if binary.LittleEndian.Uint32(
-		src[TxnMarkerRecordPrefixSize+4:TxnMarkerRecordPrefixSize+8],
-	) != ^checksum ||
-		PageChecksum(src[:TxnMarkerRecordPrefixSize]) != checksum {
+	if !crc32cTrailerValidAt(src, TxnMarkerRecordPrefixSize) {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("checksum")
 	}
 	if sequence == 0 || binary.LittleEndian.Uint16(src[6:8]) != 0 {
-		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
-			"checksum-valid retirement framing",
-		)
+		return txnMarkerRecord{}, 0, txnMarkerSemanticError("checksum-valid retirement framing")
 	}
 	padded, ok := checkedTxnRetirementPaddedSize()
 	if !ok || len(src) < padded {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("padded length")
 	}
 	if storeID == ([16]byte{}) {
-		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
-			"checksum-valid zero store identity",
-		)
+		return txnMarkerRecord{}, 0, txnMarkerSemanticError("checksum-valid zero store identity")
 	}
-	return txnMarkerRecord{
-		Sequence: sequence,
-		Kind:     TxnMarkerRecordKindRetirement,
-		StoreID:  storeID,
-	}, padded, nil
+	return txnMarkerRecord{Sequence: sequence, Kind: TxnMarkerRecordKindRetirement, StoreID: storeID}, padded, nil
 }

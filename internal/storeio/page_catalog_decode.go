@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"slices"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -70,6 +68,15 @@ func decodePageCatalogStrings(
 	return spans, string(strArena), nil
 }
 
+func lookupCatalogString(id uint16, spans []pageCatalogStrSpan, allStrings string, usedStrings []bool) (string, bool) {
+	if int(id) >= len(spans) {
+		return "", false
+	}
+	sp := spans[id]
+	usedStrings[id] = true
+	return allStrings[sp.off:sp.end], true
+}
+
 func decodePageCatalogPhysical(
 	src []byte, cursor, physicalEnd int, physicalCount uint32,
 	spans []pageCatalogStrSpan, allStrings string, usedStrings []bool,
@@ -97,16 +104,11 @@ func decodePageCatalogPhysical(
 		for range count {
 			id := binary.LittleEndian.Uint16(src[cursor : cursor+2])
 			cursor += 2
-			if int(id) >= len(spans) {
-				return nil, catalogCorrupt("physical index string")
-			}
-			sp := spans[id]
-			s := allStrings[sp.off:sp.end]
-			if pageCatalogPointerSyntax(s, true) != nil {
+			s, ok := lookupCatalogString(id, spans, allStrings, usedStrings)
+			if !ok || pageCatalogPointerSyntax(s, true) != nil {
 				return nil, catalogCorrupt("physical index string")
 			}
 			physicalArena = append(physicalArena, s)
-			usedStrings[id] = true
 		}
 		end := len(physicalArena)
 		physical[i] = pageCatalogPhysicalDefinition{paths: physicalArena[start:end:end]}
@@ -148,26 +150,16 @@ func decodePageCatalogAliases(
 		physicalID := src[cursor+2]
 		recordFlags := src[cursor+3]
 		cursor += 4
-		if int(nameID) >= len(spans) ||
-			int(physicalID) >= len(physical) ||
-			recordFlags&^pageCatalogIndexUnique != 0 {
-			return nil, 0, catalogCorrupt("logical index alias")
-		}
-		sp := spans[nameID]
-		name := allStrings[sp.off:sp.end]
-		if name == "" || i != 0 && name <= previousName {
+		name, ok := lookupCatalogString(nameID, spans, allStrings, usedStrings)
+		if !ok || int(physicalID) >= len(physical) || recordFlags&^pageCatalogIndexUnique != 0 ||
+			name == "" || (i != 0 && name <= previousName) {
 			return nil, 0, catalogCorrupt("logical index alias")
 		}
 		start := len(aliasArena)
 		aliasArena = append(aliasArena, physical[physicalID].paths...)
 		end := len(aliasArena)
-		indexes[i] = PageCatalogIndex{
-			Name:   name,
-			Paths:  aliasArena[start:end:end],
-			Unique: recordFlags&pageCatalogIndexUnique != 0,
-		}
+		indexes[i] = PageCatalogIndex{Name: name, Paths: aliasArena[start:end:end], Unique: recordFlags&pageCatalogIndexUnique != 0}
 		previousName = name
-		usedStrings[nameID] = true
 		usedPhysical[physicalID] = true
 	}
 	for _, used := range usedPhysical {
@@ -190,18 +182,12 @@ func decodePageCatalogSkipPaths(
 	for i := range skipPaths {
 		id := binary.LittleEndian.Uint16(src[cursor : cursor+2])
 		cursor += 2
-		if int(id) >= len(spans) {
-			return nil, 0, catalogCorrupt("skip path")
-		}
-		sp := spans[id]
-		path := allStrings[sp.off:sp.end]
-		if pageCatalogPointerSyntax(path, true) != nil ||
-			i != 0 && path <= previous {
+		path, ok := lookupCatalogString(id, spans, allStrings, usedStrings)
+		if !ok || pageCatalogPointerSyntax(path, true) != nil || (i != 0 && path <= previous) {
 			return nil, 0, catalogCorrupt("skip path")
 		}
 		skipPaths[i] = path
 		previous = path
-		usedStrings[id] = true
 	}
 	return skipPaths, cursor, nil
 }
@@ -220,23 +206,15 @@ func decodePageCatalogSchema(
 		required := src[cursor+4]
 		reserved := src[cursor+5]
 		cursor += 6
-		if int(id) >= len(spans) {
-			return nil, 0, catalogCorrupt("schema field")
-		}
-		sp := spans[id]
-		path := allStrings[sp.off:sp.end]
-		if pageCatalogPointerSyntax(path, false) != nil ||
+		path, ok := lookupCatalogString(id, spans, allStrings, usedStrings)
+		if !ok || pageCatalogPointerSyntax(path, false) != nil ||
 			!validPageCatalogSchemaTypes(types) ||
 			canonicalPageCatalogSchemaTypes(types) != types ||
-			required > 1 || reserved != 0 ||
-			i != 0 && path <= previous {
+			required > 1 || reserved != 0 || (i != 0 && path <= previous) {
 			return nil, 0, catalogCorrupt("schema field")
 		}
-		schema.Fields[i] = PageCatalogSchemaField{
-			Path: path, Types: types, Required: required != 0,
-		}
+		schema.Fields[i] = PageCatalogSchemaField{Path: path, Types: types, Required: required != 0}
 		previous = path
-		usedStrings[id] = true
 	}
 	return schema, cursor, nil
 }
@@ -257,29 +235,17 @@ func decodePageCatalogTin(
 		version := binary.LittleEndian.Uint16(src[cursor+4 : cursor+6])
 		reserved := binary.LittleEndian.Uint16(src[cursor+6 : cursor+8])
 		cursor += pageCatalogTinRecordSize
-		if int(nameID) >= len(spans) || int(pathID) >= len(spans) ||
-			version != pageCatalogTinEncodingVersion || reserved != 0 {
-			return nil, 0, catalogCorrupt("tin index")
-		}
-		nameSpan, pathSpan := spans[nameID], spans[pathID]
-		name := allStrings[nameSpan.off:nameSpan.end]
-		path := allStrings[pathSpan.off:pathSpan.end]
-		if name == "" ||
-			pageCatalogPointerSyntax(path, true) != nil ||
-			i != 0 && name <= previousTin {
+		name, okName := lookupCatalogString(nameID, spans, allStrings, usedStrings)
+		path, okPath := lookupCatalogString(pathID, spans, allStrings, usedStrings)
+		if !okName || !okPath || version != pageCatalogTinEncodingVersion || reserved != 0 ||
+			name == "" || pageCatalogPointerSyntax(path, true) != nil || (i != 0 && name <= previousTin) {
 			return nil, 0, catalogCorrupt("tin index")
 		}
 		tin[i] = PageCatalogTinIndex{Name: name, Path: path}
 		previousTin = name
-		usedStrings[nameID] = true
-		usedStrings[pathID] = true
 	}
-	for _, entry := range tin {
-		if _, found := slices.BinarySearchFunc(indexes, entry.Name, func(index PageCatalogIndex, name string) int {
-			return strings.Compare(index.Name, name)
-		}); found {
-			return nil, 0, catalogCorrupt("tin index shadows an exact alias")
-		}
+	if _, shadowed := findTinAliasShadow(tin, indexes); shadowed {
+		return nil, 0, catalogCorrupt("tin index shadows an exact alias")
 	}
 	return tin, cursor, nil
 }

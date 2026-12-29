@@ -57,36 +57,7 @@ func MergeGenerationMigrationExactRuns(
 				pageAt = next
 			}
 			writer.runID, writer.region = output.Runs+1, &output
-			writer.records, writer.keyArena = writer.records[:0], writer.keyArena[:0]
-			writer.usedBytes = generationMigrationExactRunHeaderBytes
-			writer.pending, writer.hasPending, writer.ordinal = GenerationMigrationExactRunRecord{}, false, 0
-			for index := 0; index < spanCount; index++ {
-				cursors[index] = generationMigrationExactRunCursor{read: read, span: spans[index], page: pageScratch[(index+1)*int(pageBytes) : (index+2)*int(pageBytes)]}
-				if err := cursors[index].start(sink.StoreIdentity(), sink.BuildGeneration()); err != nil {
-					return GenerationMigrationExactRunRegion{}, err
-				}
-			}
-			for {
-				selected := -1
-				for index := 0; index < spanCount; index++ {
-					if !cursors[index].valid {
-						continue
-					}
-					if selected < 0 || compareGenerationMigrationExactRunRecord(cursors[index].current, cursors[selected].current) < 0 {
-						selected = index
-					}
-				}
-				if selected < 0 {
-					break
-				}
-				if err := writer.add(cursors[selected].current); err != nil {
-					return GenerationMigrationExactRunRegion{}, err
-				}
-				if err := cursors[selected].advance(sink.StoreIdentity(), sink.BuildGeneration()); err != nil {
-					return GenerationMigrationExactRunRegion{}, err
-				}
-			}
-			if err := writer.finish(); err != nil {
+			if err := mergeExactRunSpans(read, spans[:spanCount], cursors[:spanCount], pageScratch[pageBytes:], pageBytes, &writer); err != nil {
 				return GenerationMigrationExactRunRegion{}, err
 			}
 		}
@@ -96,6 +67,46 @@ func MergeGenerationMigrationExactRuns(
 		input = output
 	}
 	return input, nil
+}
+
+func mergeExactRunSpans(
+	read GenerationMigrationExactRunReader,
+	spans []generationMigrationExactRunSpan,
+	cursors []generationMigrationExactRunCursor,
+	pageBuf []byte,
+	pageBytes uint32,
+	writer *generationMigrationExactOrderedRunWriter,
+) error {
+	storeID, generation := writer.sink.StoreIdentity(), writer.sink.BuildGeneration()
+	writer.records, writer.keyArena = writer.records[:0], writer.keyArena[:0]
+	writer.usedBytes = generationMigrationExactRunHeaderBytes
+	writer.pending, writer.hasPending, writer.ordinal = GenerationMigrationExactRunRecord{}, false, 0
+	for index, span := range spans {
+		cursors[index] = generationMigrationExactRunCursor{
+			read: read, span: span,
+			page: pageBuf[index*int(pageBytes) : (index+1)*int(pageBytes)],
+		}
+		if err := cursors[index].start(storeID, generation); err != nil {
+			return err
+		}
+	}
+	for {
+		selected := -1
+		for index := range spans {
+			if cursors[index].valid && (selected < 0 || compareGenerationMigrationExactRunRecord(cursors[index].current, cursors[selected].current) < 0) {
+				selected = index
+			}
+		}
+		if selected < 0 {
+			return writer.finish()
+		}
+		if err := writer.add(cursors[selected].current); err != nil {
+			return err
+		}
+		if err := cursors[selected].advance(storeID, generation); err != nil {
+			return err
+		}
+	}
 }
 
 func scanGenerationMigrationExactRunSpan(read GenerationMigrationExactRunReader, region GenerationMigrationExactRunRegion, at uint64, scratch []byte, storeID [16]byte, generation uint64) (generationMigrationExactRunSpan, uint64, error) {

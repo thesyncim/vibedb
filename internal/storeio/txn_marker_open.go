@@ -38,22 +38,26 @@ func CreateTxnMarker(path string, opts TxnMarkerOptions) (*TxnMarker, error) {
 	)
 }
 
-// CreateTxnMarkerAt mints name through a child handle of root. The returned
-// marker owns that child handle; the caller retains ownership of root.
-func CreateTxnMarkerAt(
-	root *os.Root, name string, opts TxnMarkerOptions,
-) (*TxnMarker, error) {
+func openTxnMarkerChildRoot(root *os.Root, name string) (*os.Root, string, string, error) {
 	if root == nil || !validTxnMarkerName(name) {
-		return nil, fmt.Errorf("%w: invalid decision log root or name", ErrInvalidWrite)
+		return nil, "", "", fmt.Errorf("%w: invalid decision log root or name", ErrInvalidWrite)
 	}
 	child, err := root.OpenRoot(".")
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	sourceDir := filepath.Clean(root.Name())
-	return createTxnMarkerInRoot(
-		child, filepath.Join(sourceDir, name), name, sourceDir, opts, nil,
-	)
+	return child, filepath.Join(sourceDir, name), sourceDir, nil
+}
+
+// CreateTxnMarkerAt mints name through a child handle of root. The returned
+// marker owns that child handle; the caller retains ownership of root.
+func CreateTxnMarkerAt(root *os.Root, name string, opts TxnMarkerOptions) (*TxnMarker, error) {
+	child, path, sourceDir, err := openTxnMarkerChildRoot(root, name)
+	if err != nil {
+		return nil, err
+	}
+	return createTxnMarkerInRoot(child, path, name, sourceDir, opts, nil)
 }
 
 // CreateTxnMarkerAtRecoveryAnchor creates a clean marker through the ordinary
@@ -61,27 +65,16 @@ func CreateTxnMarkerAt(
 // logical marker identity. The caller must prove the anchor from an external
 // recovery authority before this call.
 func CreateTxnMarkerAtRecoveryAnchor(
-	root *os.Root,
-	name string,
-	opts TxnMarkerOptions,
-	anchor TxnMarkerRecoveryAnchor,
+	root *os.Root, name string, opts TxnMarkerOptions, anchor TxnMarkerRecoveryAnchor,
 ) (*TxnMarker, error) {
-	if root == nil || !validTxnMarkerName(name) {
-		return nil, fmt.Errorf("%w: invalid decision log root or name", ErrInvalidWrite)
-	}
 	if anchor.Epoch <= 1 {
-		return nil, fmt.Errorf(
-			"%w: recovery anchor epoch must exceed one", ErrInvalidWrite,
-		)
+		return nil, fmt.Errorf("%w: recovery anchor epoch must exceed one", ErrInvalidWrite)
 	}
-	child, err := root.OpenRoot(".")
+	child, path, sourceDir, err := openTxnMarkerChildRoot(root, name)
 	if err != nil {
 		return nil, err
 	}
-	sourceDir := filepath.Clean(root.Name())
-	return createTxnMarkerInRoot(
-		child, filepath.Join(sourceDir, name), name, sourceDir, opts, &anchor,
-	)
+	return createTxnMarkerInRoot(child, path, name, sourceDir, opts, &anchor)
 }
 
 func createTxnMarkerInRoot(
@@ -144,18 +137,8 @@ func createTxnMarkerInRoot(
 
 	total := int64(txnMarkerRegionStart) + int64(capacity)
 	if opts.SealedCapacity {
-		info, statErr := file.Stat()
-		if statErr != nil {
-			return nil, statErr
-		}
-		if !info.Mode().IsRegular() || info.Size() != 0 {
-			return nil, fmt.Errorf(
-				"%w: sealed transaction marker create requires an empty regular file",
-				ErrSealedCapacityMismatch,
-			)
-		}
-		if err := allocateSealedFile(file, total, header.PortableCapacity); err != nil {
-			return nil, fmt.Errorf("%w: allocate sealed transaction marker: %w", ErrSealedCapacityMismatch, err)
+		if err := allocateSealedTargetFile(file, total, header.PortableCapacity, "transaction marker"); err != nil {
+			return nil, err
 		}
 	} else if err := txnMarkerPreallocate(file, total); err != nil {
 		return nil, err
@@ -211,87 +194,46 @@ func OpenTxnMarker(path string, opts TxnMarkerOptions) (*TxnMarker, *TxnDecision
 
 // InspectTxnMarker scans a decision log without changing or qualifying its
 // physical allocation. The returned inspection cannot mutate the marker.
-func InspectTxnMarker(
-	path string,
-) (*TxnMarkerInspection, *TxnDecisions, error) {
+func InspectTxnMarker(path string) (*TxnMarkerInspection, *TxnDecisions, error) {
 	root, sourceDir, err := openTxnMarkerRoot(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	file, sourceDirInfo, fileIdentity, err := openTxnMarkerEntry(
-		root, filepath.Base(path), os.O_RDONLY, 0,
-	)
-	if err != nil {
-		_ = root.Close()
-		return nil, nil, err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = file.Close()
-			_ = root.Close()
-		}
-	}()
-	header, selected, err := selectTxnMarkerHeader(file)
+	marker, decisions, err := openTxnMarkerCore(root, path, filepath.Base(path), sourceDir, TxnMarkerOptions{}, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	if header.SealedCapacity {
-		total := int64(txnMarkerRegionStart) + int64(header.Capacity)
-		if err := requireExactRegularFileSize(file, total); err != nil {
-			return nil, nil, fmt.Errorf("%w: transaction marker inspection: %w", ErrSealedCapacityMismatch, err)
-		}
-	}
-	marker, err := newTxnMarkerManager(
-		file, root, path, sourceDir, sourceDirInfo, fileIdentity, header,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	marker.headerSlot = uint32(selected)
-	decisions := &TxnDecisions{}
-	if err := marker.scanDecisions(decisions); err != nil {
-		return nil, nil, err
-	}
-	cleanup = false
 	return &TxnMarkerInspection{marker: marker}, decisions, nil
 }
 
 // OpenTxnMarkerAt opens name through a child handle of root. The returned
 // marker owns that child handle; the caller retains ownership of root.
-func OpenTxnMarkerAt(
-	root *os.Root, name string, opts TxnMarkerOptions,
-) (*TxnMarker, *TxnDecisions, error) {
-	if root == nil || !validTxnMarkerName(name) {
-		return nil, nil, fmt.Errorf(
-			"%w: invalid decision log root or name", ErrInvalidWrite,
-		)
-	}
-	child, err := root.OpenRoot(".")
+func OpenTxnMarkerAt(root *os.Root, name string, opts TxnMarkerOptions) (*TxnMarker, *TxnDecisions, error) {
+	child, path, sourceDir, err := openTxnMarkerChildRoot(root, name)
 	if err != nil {
 		return nil, nil, err
 	}
-	sourceDir := filepath.Clean(root.Name())
-	return openTxnMarkerInRoot(
-		child, filepath.Join(sourceDir, name), name, sourceDir, opts,
-	)
+	return openTxnMarkerInRoot(child, path, name, sourceDir, opts)
 }
 
-func openTxnMarkerInRoot(
-	root *os.Root,
-	path string,
-	name string,
-	sourceDir string,
-	opts TxnMarkerOptions,
-) (*TxnMarker, *TxnDecisions, error) {
-	expectedCapacity, err := normalizeTxnMarkerOptionCapacity(opts, false)
-	if err != nil {
-		_ = root.Close()
-		return nil, nil, err
+func openTxnMarkerInRoot(root *os.Root, path, name, sourceDir string, opts TxnMarkerOptions) (*TxnMarker, *TxnDecisions, error) {
+	return openTxnMarkerCore(root, path, name, sourceDir, opts, false)
+}
+
+func openTxnMarkerCore(root *os.Root, path, name, sourceDir string, opts TxnMarkerOptions, inspect bool) (*TxnMarker, *TxnDecisions, error) {
+	var expectedCapacity uint64
+	if !inspect {
+		var err error
+		if expectedCapacity, err = normalizeTxnMarkerOptionCapacity(opts, false); err != nil {
+			_ = root.Close()
+			return nil, nil, err
+		}
 	}
-	file, sourceDirInfo, fileIdentity, err := openTxnMarkerEntry(
-		root, name, os.O_RDWR, 0o600,
-	)
+	flag, perm := os.O_RDWR, os.FileMode(0o600)
+	if inspect {
+		flag, perm = os.O_RDONLY, 0
+	}
+	file, sourceDirInfo, fileIdentity, err := openTxnMarkerEntry(root, name, flag, perm)
 	if err != nil {
 		_ = root.Close()
 		return nil, nil, err
@@ -303,14 +245,13 @@ func openTxnMarkerInRoot(
 			_ = root.Close()
 		}
 	}()
-
 	header, selected, err := selectTxnMarkerHeader(file)
 	if err != nil {
 		return nil, nil, err
 	}
-	if (header.PortableCapacity && !opts.PortableCapacity) ||
+	if !inspect && ((header.PortableCapacity && !opts.PortableCapacity) ||
 		header.SealedCapacity != opts.SealedCapacity ||
-		expectedCapacity != 0 && header.Capacity != expectedCapacity {
+		expectedCapacity != 0 && header.Capacity != expectedCapacity) {
 		return nil, nil, fmt.Errorf(
 			"%w: transaction marker expected=%d sealed=%t actual=%d sealed=%t portable=%t allow-portable=%t",
 			ErrSealedCapacityMismatch, expectedCapacity, opts.SealedCapacity,
@@ -319,28 +260,11 @@ func openTxnMarkerInRoot(
 	}
 	if header.SealedCapacity {
 		total := int64(txnMarkerRegionStart) + int64(header.Capacity)
-		info, statErr := file.Stat()
-		if statErr != nil {
-			return nil, nil, statErr
-		}
-		if !info.Mode().IsRegular() || info.Size() != total {
-			return nil, nil, fmt.Errorf(
-				"%w: transaction marker size=%d want=%d",
-				ErrSealedCapacityMismatch, info.Size(), total,
-			)
-		}
-		// The portable contract requires only the exact geometry checked above.
-		// Reopen does not modify that file, so there is no new durability fence.
-		if !header.PortableCapacity {
-			if err := reproveSealedAllocation(file, total, "transaction marker"); err != nil {
-				return nil, nil, err
-			}
+		if err := verifySealedRegularFile(file, total, !inspect && !header.PortableCapacity, "transaction marker"); err != nil {
+			return nil, nil, err
 		}
 	}
-
-	m, err := newTxnMarkerManager(
-		file, root, path, sourceDir, sourceDirInfo, fileIdentity, header,
-	)
+	m, err := newTxnMarkerManager(file, root, path, sourceDir, sourceDirInfo, fileIdentity, header)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -349,45 +273,21 @@ func openTxnMarkerInRoot(
 	if err := m.scanDecisions(decisions); err != nil {
 		return nil, nil, err
 	}
-	m.directory = markerDirectory(root)
+	if !inspect {
+		m.directory = markerDirectory(root)
+	}
 	cleanup = false
 	return m, decisions, nil
 }
 
 func selectTxnMarkerHeader(file *os.File) (TxnMarkerHeader, int, error) {
-	var slots [txnMarkerHeaderSlots][TxnMarkerHeaderSize]byte
-	selected := -1
-	var header TxnMarkerHeader
-	for slot := 0; slot < txnMarkerHeaderSlots; slot++ {
-		off := int64(slot) * TxnMarkerHeaderSize
-		if _, err := readFullAt(file, slots[slot][:], off); err != nil {
-			return TxnMarkerHeader{}, -1, err
-		}
-		h, err := DecodeTxnMarkerHeader(slots[slot][:])
-		if err != nil {
-			if txnMarkerHeaderAuthenticated(slots[slot][:]) {
-				return TxnMarkerHeader{}, -1, fmt.Errorf(
-					"%w: authenticated invalid header slot %d: %v",
-					ErrTxnMarkerCorrupt, slot, err,
-				)
-			}
-			continue
-		}
-		if selected >= 0 && h.RecycleCount == header.RecycleCount && h != header {
-			return TxnMarkerHeader{}, -1, fmt.Errorf(
-				"%w: conflicting equal-count header slots",
-				ErrTxnMarkerCorrupt,
-			)
-		}
-		if selected < 0 || h.RecycleCount > header.RecycleCount {
-			selected = slot
-			header = h
-		}
-	}
-	if selected < 0 {
-		return TxnMarkerHeader{}, -1, ErrTxnMarkerNoValidHeader
-	}
-	return header, selected, nil
+	return selectAlternatingHeader(
+		file, TxnMarkerHeaderSize,
+		DecodeTxnMarkerHeader,
+		func(h TxnMarkerHeader) uint64 { return h.RecycleCount },
+		ErrTxnMarkerCorrupt,
+		ErrTxnMarkerNoValidHeader,
+	)
 }
 
 func normalizeTxnMarkerOptionCapacity(
