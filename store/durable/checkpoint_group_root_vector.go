@@ -1,8 +1,6 @@
 package durable
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -29,13 +27,6 @@ type RootVectorCut = storeio.RootVectorCut
 type RootVectorMember = storeio.RootVectorMember
 type RootVector = storeio.RootVector
 type RootVectorMemberFloor = storeio.RootVectorMemberFloor
-
-// ExactRootVectorCapture is the detached result of an owner capture.
-type ExactRootVectorCapture struct {
-	Vector  RootVector
-	Floors  []RootVectorMemberFloor
-	Changed bool
-}
 
 var (
 	ErrExactRootVectorClosed = errors.New("vibedb: exact-root vector checkpoint is closed")
@@ -389,172 +380,6 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	return c.writeBankLocked(buf, currentSlot)
 }
 
-// CaptureExactRootVector folds all fixed members through the existing
-// journal-backed checkpoint owner, captures their complete durable inline roots
-// at one applied cut, and publishes both exact-root banks. It is intentionally
-// an opt-in foundation: no normal apply path calls it and no journal/marker
-// authority is changed.
-func (g *CheckpointGroup) CaptureExactRootVector(
-	path string, cut RootVectorCut,
-) (RootVector, []RootVectorMemberFloor, error) {
-	result, err := g.CaptureExactRootVectorResult(path, cut)
-	if err != nil {
-		return RootVector{}, nil, err
-	}
-	return result.Vector, result.Floors, nil
-}
-
-// CaptureExactRootVectorResult is CaptureExactRootVector with a same-content
-// change bit. A same-applied-cut physical root change therefore still advances
-// both banks; an unchanged vector performs no sidecar write.
-func (g *CheckpointGroup) CaptureExactRootVectorResult(
-	path string, cut RootVectorCut,
-) (ExactRootVectorCapture, error) {
-	if g == nil {
-		return ExactRootVectorCapture{}, ErrCheckpointGroupOwned
-	}
-	if path == "" {
-		return ExactRootVectorCapture{}, ErrExactRootVectorPath
-	}
-	if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
-		path = filepath.Join(path, ExactRootVectorFilename)
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if err := g.checkUsableLocked(); err != nil {
-		return ExactRootVectorCapture{}, err
-	}
-	if g.walBacked {
-		return ExactRootVectorCapture{}, fmt.Errorf(
-			"%w: WAL-backed checkpoint group already owns its exact-root vector",
-			ErrCheckpointGroupSequence,
-		)
-	}
-	if cut.Applied != g.applied {
-		return ExactRootVectorCapture{}, fmt.Errorf(
-			"%w: exact-root cut %d, owner applied %d",
-			storeio.ErrRootVectorCut, cut.Applied, g.applied,
-		)
-	}
-	if err := g.checkpointLocked(); err != nil {
-		return ExactRootVectorCapture{}, err
-	}
-	lineage := checkpointGroupCertificateLineageDigest(g.certificateLocked())
-	if cut.Lineage == ([32]byte{}) {
-		cut.Lineage = lineage
-	} else if cut.Lineage != lineage {
-		return ExactRootVectorCapture{}, fmt.Errorf(
-			"%w: exact-root lineage", storeio.ErrRootVectorIdentity,
-		)
-	}
-	h := sha256.New()
-	_, _ = h.Write([]byte("vibedb/exact-root-vector/group/v1\x00"))
-	_, _ = h.Write(g.markerID[:])
-	_, _ = h.Write(lineage[:])
-	var groupID [32]byte
-	copy(groupID[:], h.Sum(nil))
-	if cut.GroupID == ([32]byte{}) {
-		cut.GroupID = groupID
-	} else if cut.GroupID != groupID {
-		return ExactRootVectorCapture{}, fmt.Errorf(
-			"%w: exact-root group", storeio.ErrRootVectorIdentity,
-		)
-	}
-	vector := RootVector{Cut: cut, Members: make([]RootVectorMember, len(g.members))}
-	// Preserve the lock order used by group publication. The owner mutex already
-	// excludes a concurrent group update; member writers protect inlineFree and
-	// durableState while this exact image is copied.
-	g.log.commitMu.Lock()
-	order := checkpointMembershipLockOrder(g.members)
-	lockCheckpointMembershipTables(order)
-	for _, collection := range order {
-		collection.snapshotGate.Lock()
-	}
-	unlockCapture := func() {
-		for index := len(order) - 1; index >= 0; index-- {
-			order[index].snapshotGate.Unlock()
-		}
-		unlockCheckpointMembershipTables(order)
-		g.log.commitMu.Unlock()
-	}
-	for i, member := range g.members {
-		image, err := member.collection.exactRootImageLocked()
-		if err != nil {
-			unlockCapture()
-			return ExactRootVectorCapture{}, err
-		}
-		vector.Members[i] = RootVectorMember{
-			NameDigest: member.nameDigest,
-			StoreID:    member.storeID,
-			JournalID:  member.journalID,
-			Root:       image,
-		}
-	}
-	unlockCapture()
-	// CheckpointGroup membership is name-sorted, while the durable vector uses
-	// the digest order required by its canonical codec. Sort only after the
-	// coherent images have been copied; the owner-to-image association is already
-	// carried by each member descriptor.
-	slices.SortFunc(vector.Members, func(left, right RootVectorMember) int {
-		if result := bytes.Compare(left.NameDigest[:], right.NameDigest[:]); result != 0 {
-			return result
-		}
-		if result := bytes.Compare(left.StoreID[:], right.StoreID[:]); result != 0 {
-			return result
-		}
-		return bytes.Compare(left.JournalID[:], right.JournalID[:])
-	})
-
-	checkpoint, err := OpenExactRootVectorCheckpoint(path, len(vector.Members))
-	if err != nil {
-		return ExactRootVectorCapture{}, err
-	}
-	defer checkpoint.Close()
-	scratch := borrowRootReader()
-	defer scratch.release()
-	previous, _, previousErr := checkpoint.ReadInto(scratch)
-	if previousErr != nil && !errors.Is(previousErr, storeio.ErrRootVectorMissing) {
-		return ExactRootVectorCapture{}, previousErr
-	}
-	if err := checkpoint.Publish(vector); err != nil {
-		if errors.Is(err, ErrCommitOutcomeUnknown) {
-			return ExactRootVectorCapture{}, g.poisonLocked(err)
-		}
-		return ExactRootVectorCapture{}, err
-	}
-	selected, floors, err := checkpoint.Read()
-	if err != nil {
-		return ExactRootVectorCapture{}, g.poisonLocked(journalCommitOutcomeUnknown(err))
-	}
-	for _, floor := range floors {
-		found := false
-		for _, member := range g.members {
-			if member.storeID == floor.StoreID && member.nameDigest == floor.NameDigest {
-				found = true
-				var floorErr error
-				if floor.MaxFileEnd != 0 {
-					floorErr = member.collection.installExactRootRecoveryFloorAndFileEnd(floor.Generation, floor.MaxFileEnd)
-				} else {
-					floorErr = member.collection.installExactRootRecoveryFloor(floor.Generation)
-				}
-				if floorErr != nil {
-					return ExactRootVectorCapture{}, g.poisonLocked(
-						journalCommitOutcomeUnknown(floorErr),
-					)
-				}
-				break
-			}
-		}
-		if !found {
-			return ExactRootVectorCapture{}, g.poisonLocked(
-				journalCommitOutcomeUnknown(storeio.ErrRootVectorMember),
-			)
-		}
-	}
-	changed := previousErr != nil || !storeio.RootVectorSameContent(previous, selected)
-	return ExactRootVectorCapture{Vector: selected, Floors: floors, Changed: changed}, nil
-}
-
 func (c *Table) exactRootImageLocked() (storeio.InlineSuperblock, error) {
 	if c == nil {
 		return storeio.InlineSuperblock{}, ErrCheckpointGroupCorrupt
@@ -574,17 +399,6 @@ func (c *Table) exactRootImageLocked() (storeio.InlineSuperblock, error) {
 		FreeDelta:  c.inlineFree,
 	}, nil
 }
-
-// openAtAuthenticatedRoot repairs one member's mutable root slots from an
-// already selected complete vector image before ordinary table bootstrap.
-// The caller must have authenticated the vector/member association; this
-// function deliberately performs no fallback or cross-member root selection.
-
-// OpenTablesAtAuthenticatedRoot opens every fixed member from one
-// selected vector. It validates the complete member set before exposing any
-// table and closes every partially opened handle on failure. Journals
-// must already be empty because this foundation selects a folded root while
-// leaving the production journal protocol authoritative.
 
 func (c *ExactRootVectorCheckpoint) readSelectedLocked(scratch *ExactRootVectorScratch) (RootVector, []RootVectorMemberFloor, int, bool, error) {
 	if c.closed || c.file == nil {
