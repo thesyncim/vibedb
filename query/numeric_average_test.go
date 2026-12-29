@@ -21,13 +21,13 @@ func TestAverageInt64MatchesNumericDivision(t *testing.T) {
 		if len(got) > averageInt64Bytes {
 			t.Fatalf("%d/%d: %d bytes", sum, count, len(got))
 		}
-		d.a.SetInt64(sum)
-		d.leftScale = 0
+		d.inner.A().SetInt64(sum)
+		d.inner.SetLeftScale(0)
 		scale, err := d.average(int(count), &budget)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, fixed := d.aggregateNumberLen(&d.result, scale)
+		_, fixed := d.aggregateNumberLen(d.inner.Result(), scale)
 		if want := d.appendAggregateNumber(nil, scale, fixed); string(got) != string(want) {
 			t.Fatalf("%d/%d = %s, want %s", sum, count, got, want)
 		}
