@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"sort"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -320,10 +319,7 @@ func (p *plan) runFileTinTopKPure(
 			return true, err
 		}
 		w.matchScored = hits
-		sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score < hits[j].Score })
-		if need > 0 && len(hits) > need {
-			hits = hits[:need]
-		}
+		hits = rankTinTopKHits(hits, false, need)
 	}
 
 	if len(hits) == 0 || (spec.offset > 0 && len(hits) <= spec.offset) {

@@ -1,12 +1,244 @@
 package query
 
 import (
+	"cmp"
+	"math"
 	"runtime"
-	"sort"
+	"slices"
 
 	"github.com/thesyncim/vibedb/store"
+	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
 	"github.com/thesyncim/vibetin/tin"
 )
+
+const (
+	tinTopKPoolMaxElems = 1 << 20
+	tinTopKVibeExprMaxK = 1024
+)
+
+type tinTopKScratch struct {
+	scores    *exprjit.OffHeapFloat64Slice
+	idx       []int32
+	outScores []float64
+	out       []tin.Scored
+}
+
+func (sc *tinTopKScratch) reset() bool {
+	if sc.scores != nil && sc.scores.Cap() > tinTopKPoolMaxElems ||
+		cap(sc.idx) > tinTopKPoolMaxElems || cap(sc.out) > tinTopKPoolMaxElems {
+		sc.scores.Release()
+		sc.scores = nil
+		return false
+	}
+	sc.scores.Reset()
+	sc.idx = sc.idx[:0]
+	sc.outScores = sc.outScores[:0]
+	sc.out = sc.out[:0]
+	return true
+}
+
+func (sc *tinTopKScratch) ensureOut(k int) ([]int32, []float64) {
+	sc.idx = resize(sc.idx[:0], k)
+	sc.outScores = resize(sc.outScores[:0], k)
+	return sc.idx, sc.outScores
+}
+
+var (
+	tinTopKCodeCache = exprjit.NewCodeCache(exprjit.DefaultCodeCacheBytes)
+	tinTopKScoreProg = &exprjit.Program{
+		Nodes:      []exprjit.Node{exprjit.F64ColRef(0)},
+		NumCols:    1,
+		FilterNode: -1,
+		ValueNode:  0,
+		Sink:       exprjit.SinkTopKF64,
+	}
+	tinTopKScratchPool = memlife.NewPool(nil, (*tinTopKScratch).reset)
+)
+
+// tinBM25TopKRequest describes a columnar hybrid BM25 + optional SQL filter
+// Top-K query executed through vibeexpr BuildTINBM25TopKProgram and
+// DynamicTopKExecutor (or the specialized no-NULL bitset-skipping kernel when
+// unfiltered). Callers may back Input slices with off-heap vibemem buffers
+// for zero-copy execution.
+type tinBM25TopKRequest struct {
+	Spec     exprjit.BM25TopKSpec
+	Input    exprjit.EvalInput
+	TopK     int
+	Offset   int
+	Desc     bool
+	ZoneMaps []exprjit.ZoneMap
+}
+
+// execTinBM25TopK executes req via vibeexpr and appends the ranked (DocID, Score)
+// window [Offset : Offset+TopK] to out. Returns ok=false for unsupported shapes
+// (overflowed window, > MaxBitsets terms, > MaxInt32 rows) so callers fall back
+// cleanly without changing semantics.
+func execTinBM25TopK(req *tinBM25TopKRequest, out []tin.Scored) ([]tin.Scored, bool, error) {
+	if req == nil || req.TopK < 0 || req.Offset < 0 || req.Input.RowCount < 0 {
+		return nil, false, nil
+	}
+	if req.TopK == 0 || req.Input.RowCount == 0 {
+		return out[:0], true, nil
+	}
+	need := req.Offset + req.TopK
+	if need < req.Offset || req.Input.RowCount > math.MaxInt32 {
+		return nil, false, nil
+	}
+	if len(req.Spec.Terms) == 0 || len(req.Spec.Terms) > exprjit.MaxBitsets {
+		return nil, false, nil
+	}
+	prog, err := exprjit.BuildTINBM25TopKProgram(req.Spec)
+	if err != nil {
+		return nil, false, err
+	}
+	sc := tinTopKScratchPool.Get()
+	defer tinTopKScratchPool.Put(sc)
+	idx, scores := sc.ensureOut(need)
+	in := req.Input
+	in.TopK = need
+	in.TopKMinMode = !req.Desc
+	in.OutTopKIdx = idx
+	in.OutTopKScore = scores
+
+	var count int
+	if len(req.ZoneMaps) > 0 || !req.Desc || len(req.Spec.Filter) > 0 {
+		exec, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+			K:        need,
+			MinMode:  !req.Desc,
+			Cache:    tinTopKCodeCache,
+			ZoneMaps: req.ZoneMaps,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = exec.Close() }()
+		count, _, err = exec.EvalTopKF64(prog, &in, idx, scores)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		cp, err := tinTopKCodeCache.Compile(prog)
+		if err != nil {
+			return nil, false, err
+		}
+		defer cp.Release()
+		var res exprjit.EvalResult
+		if err := cp.Eval(&in, &res); err != nil {
+			return nil, false, err
+		}
+		count = int(res.Count)
+	}
+	if count <= req.Offset {
+		return out[:0], true, nil
+	}
+	idx, scores = idx[:count], scores[:count]
+	sortTopKIdxScore(idx, scores, req.Desc)
+	docIDs := req.Input.Cols[req.Spec.DocIDCol]
+	base := req.Input.RowBase
+	out = out[:0]
+	for i := req.Offset; i < count; i++ {
+		out = append(out, tin.Scored{
+			Doc:   tin.DocID(docIDs[int(idx[i])-base]),
+			Score: scores[i],
+		})
+	}
+	return out, true, nil
+}
+
+// sortTopKIdxScore sorts parallel (rowIdx, score) Top-K winners in rank order
+// with deterministic lowest-rowIdx tie-breaking.
+func sortTopKIdxScore(idx []int32, scores []float64, desc bool) {
+	if desc {
+		exprjit.SortTopKF64Desc(idx, scores)
+		return
+	}
+	for i := 1; i < len(idx); i++ {
+		ki, ks := idx[i], scores[i]
+		j := i - 1
+		for j >= 0 && (scores[j] > ks || (scores[j] == ks && idx[j] > ki)) {
+			idx[j+1], scores[j+1] = idx[j], scores[j]
+			j--
+		}
+		idx[j+1], scores[j+1] = ki, ks
+	}
+}
+
+// rankTinTopKHits orders pre-scored hits (shared by heap applyTinTopK and
+// durable runFileTinTopKPure) and truncates to need when need > 0. For large
+// sets with small need it runs vibeexpr DynamicTopKExecutor over an off-heap
+// score buffer; otherwise it uses allocation-free stable sorting, preserving
+// bit-identical (score, DocID) order in both paths.
+func rankTinTopKHits(hits []tin.Scored, desc bool, need int) []tin.Scored {
+	if need > 0 && need < len(hits) && len(hits) >= exprjit.MorselRows && need <= tinTopKVibeExprMaxK {
+		if out, ok := rankTinTopKVibeExpr(hits, desc, need); ok {
+			return out
+		}
+	}
+	slices.SortStableFunc(hits, func(a, b tin.Scored) int {
+		if desc {
+			return cmp.Compare(b.Score, a.Score)
+		}
+		return cmp.Compare(a.Score, b.Score)
+	})
+	if need > 0 && len(hits) > need {
+		return hits[:need]
+	}
+	return hits
+}
+
+func rankTinTopKVibeExpr(hits []tin.Scored, desc bool, need int) ([]tin.Scored, bool) {
+	n := len(hits)
+	sc := tinTopKScratchPool.Get()
+	defer tinTopKScratchPool.Put(sc)
+	if sc.scores == nil {
+		s, err := exprjit.NewOffHeapFloat64Slice(nil, n)
+		if err != nil {
+			return nil, false
+		}
+		sc.scores = s
+	} else if sc.scores.Cap() < n {
+		if err := sc.scores.Grow(n - sc.scores.Len()); err != nil {
+			return nil, false
+		}
+	}
+	if err := sc.scores.SetLen(n); err != nil {
+		return nil, false
+	}
+	col := sc.scores.Data()
+	for i := range n {
+		s := hits[i].Score
+		if math.IsNaN(s) {
+			return nil, false
+		}
+		col[i] = s
+	}
+	exec, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+		K:       need,
+		MinMode: !desc,
+		Cache:   tinTopKCodeCache,
+	})
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = exec.Close() }()
+	idx, outScores := sc.ensureOut(need)
+	var in exprjit.EvalInput
+	in.RowCount = n
+	in.F64Cols[0] = col
+	count, _, err := exec.EvalTopKF64(tinTopKScoreProg, &in, idx, outScores)
+	if err != nil || count == 0 {
+		return nil, err == nil
+	}
+	idx, outScores = idx[:count], outScores[:count]
+	sortTopKIdxScore(idx, outScores, desc)
+	sc.out = resize(sc.out[:0], count)
+	for i := range count {
+		sc.out[i] = hits[idx[i]]
+	}
+	copy(hits[:count], sc.out)
+	return hits[:count], true
+}
 
 // tinSegPool is the process-wide worker set for segmented tin search:
 // one pool sized to the machine's threads serves every execution, so
@@ -217,20 +449,20 @@ func (w *Workspace) applyTinTopK(spec tinTopKSpec) bool {
 	}
 	var survivors []tin.Scored
 	haveSeg := !q.Expanded && spec.slot < len(w.matchShards) && len(w.matchShards[spec.slot]) > 0
+	need := spec.offset + spec.limit
+	if need < spec.offset {
+		// offset+limit overflowed past any reachable rank: the full
+		// ranking covers every rank, sliced below.
+		need = 0
+	}
+	if spec.limit == 0 {
+		if ix == nil && !haveSeg {
+			return false
+		}
+		w.storeRows = w.storeRows[:0]
+		return true
+	}
 	if spec.desc {
-		if spec.limit == 0 {
-			if ix == nil && !haveSeg {
-				return false
-			}
-			w.storeRows = w.storeRows[:0]
-			return true
-		}
-		need := spec.offset + spec.limit
-		if need < spec.offset {
-			// offset+limit overflowed past any reachable rank: the full
-			// ranking covers every rank, sliced below.
-			need = 0
-		}
 		// Segmented heap path first: one shared statistics view makes
 		// the gathered top-K exactly the single index's, with global
 		// document identities the row mapping below already speaks.
@@ -261,17 +493,16 @@ func (w *Workspace) applyTinTopK(spec tinTopKSpec) bool {
 		}
 	} else {
 		// Ascending keeps scan order inside ties, which is the reverse of
-		// nothing the descending ranking offers directly: re-sort the full
-		// ranking by score alone, stably, so equal scores retain the
+		// nothing the descending ranking offers directly: re-rank the full
+		// ranking by score alone (stably on ties, so equal scores retain the
 		// ranking's DocID order — the scan order the full sort breaks ties
-		// with. Scoring the full match set still skips every per-row
+		// with). Scoring the full match set still skips every per-row
 		// retokenization, which is where the time used to go. Segmented
 		// snapshots serve lone terms (bit-identical merge) and
 		// all-term conjunctions (shortest-first intersection summed in
 		// query-kid order, so scores are bit-identical; see
-		// tin.ScoreSegmentedFull); anything else
-		// declines to the single index, and to the ordinary scan
-		// when it is unbuilt.
+		// tin.ScoreSegmentedFull); anything else declines to the single
+		// index, and to the ordinary scan when it is unbuilt.
 		segServed := false
 		if haveSeg {
 			if hits, ok := tin.ScoreSegmentedFullPool(tinSegPool, w.matchShards[spec.slot], q, w.matchScored[:0]); ok {
@@ -289,14 +520,7 @@ func (w *Workspace) applyTinTopK(spec tinTopKSpec) bool {
 			hits = ix.Score(q, 0, w.matchScored[:0])
 			w.matchScored = hits
 		}
-		sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score < hits[j].Score })
-		// Keep the offset+limit prefix, exactly like the plan-level bound:
-		// the cursor still skips the offset itself downstream.
-		hi := spec.offset + spec.limit
-		if hi < spec.offset || hi > len(hits) {
-			hi = len(hits)
-		}
-		survivors = hits[:hi]
+		survivors = rankTinTopKHits(hits, false, need)
 	}
 	rows := w.storeRows[:0]
 	for _, hit := range survivors {
