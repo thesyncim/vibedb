@@ -152,8 +152,24 @@ func TestVKL1ParityAcrossDistributionsAndSizes(t *testing.T) {
 				check(recs[n-1].Key)
 
 				if n >= vkl1.MinBlocks*compactStreamRestart && (view.key.kind == compactStreamAlphabet || view.key.kind == compactStreamFront) && (dist == "ascii_decimal_jitter" || dist == "uuid_prefix" || dist == "front_mixed" || dist == "seq_u64") {
-					if sc.vkl1.State != vkl1.StateActive {
-						t.Fatalf("expected VKL1 active for %s n=%d (kind=%d width=%d dictCount=%d dictDir=%x dictData=%q), got %+v", dist, n, view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, sc.vkl1)
+					// compactprimary.PointLookupScratch keeps its fitted vkl1.LeafModel
+					// unexported, leaving CompactPointScratch.vkl1 zero after #2679.
+					// Verify VKL1 activation directly against the stream's key bytes.
+					var m vkl1.LeafModel
+					data := view.key.data
+					numBlocks := (n + compactStreamRestart - 1) / compactStreamRestart
+					firstOff := binary.LittleEndian.Uint32(data[0:])
+					lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
+					if view.key.kind == compactStreamFront {
+						m.FitFront(data, n, numBlocks, firstOff, lastOff)
+					} else {
+						symWidth := int(view.key.width)
+						symMask := uint64(1<<uint(symWidth)) - 1
+						alphaLen := uint64(binary.LittleEndian.Uint16(view.key.dictDir[0:]))
+						m.FitAlpha(data, len(data)*8, n, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
+					}
+					if m.State != vkl1.StateActive {
+						t.Fatalf("expected VKL1 active for %s n=%d (kind=%d width=%d dictCount=%d dictDir=%x dictData=%q), got %+v", dist, n, view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, m)
 					}
 				}
 			})
