@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
+	"github.com/thesyncim/vibedb/pkg/rf3spec"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )

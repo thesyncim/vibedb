@@ -4,8 +4,8 @@ import (
 	"math"
 	"path/filepath"
 
-	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/pkg/rf3spec"
 	"github.com/thesyncim/vibejson"
 )
 
