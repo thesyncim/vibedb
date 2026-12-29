@@ -126,6 +126,12 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 		return true, nil
 	}
 
+	if len(snaps) == 1 {
+		if handled, err := p.tryRunFileColumnarFilterAggJIT(e, snaps[0], projCols, sc, stats); handled || err != nil {
+			return handled, err
+		}
+	}
+
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 
 	workers := columnarWorkerCount(stats.Workers, len(snaps))
@@ -193,6 +199,12 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) (bool, error) {
+	if len(snaps) == 1 {
+		if handled, err := p.tryRunFileColumnarDenseInt64Group(e, snaps[0], projCols, sc, stats); handled || err != nil {
+			return handled, err
+		}
+	}
+
 	sc.groups.reset()
 
 	workers := columnarWorkerCount(stats.Workers, len(snaps))

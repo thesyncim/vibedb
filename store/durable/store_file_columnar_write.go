@@ -514,6 +514,13 @@ func (c *Table) putColumnarTabletLocked(
 		lease.Release()
 
 		splitAllocs = 0
+		var (
+			oldKeys    [][]byte
+			oldBatch   *columnbatch.Batch
+			firstLocal = leaf.localID
+			firstBkt   = leaf.bucket
+			firstFence = leaf.fence
+		)
 		if tailAppendNoRewrite {
 			// Keep existing full leaf completely untouched.
 			newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
@@ -521,69 +528,49 @@ func (c *Table) putColumnarTabletLocked(
 				Fence:   leaf.fence,
 				Ref:     leaf.ref,
 			})
-			firstLocalID, firstBucket, allocErr := allocLocalID()
+			var allocErr error
+			firstLocal, firstBkt, allocErr = allocLocalID()
 			if allocErr != nil {
 				if errors.Is(allocErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
 					return errColumnarChunkTooLarge
 				}
 				return allocErr
 			}
-			firstFence, fenceErr := w.fence(tailLastKey, inKeys[r.start])
+			var fenceErr error
+			firstFence, fenceErr = w.fence(tailLastKey, inKeys[r.start])
 			if fenceErr != nil {
 				return fenceErr
 			}
-			encoded, inserted, encErr := mergeAndEncodeColumnarLeaf(
-				nil, nil,
-				inKeys[r.start:r.end], inOrder.from(r.start), inSrc,
-				w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
-				c.storeID, generation,
-				firstBucket, firstLocalID, firstFence,
-				allocLocalID, w,
-			)
-			if encErr != nil {
-				if errors.Is(encErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
-					return errColumnarChunkTooLarge
-				}
-				return encErr
-			}
-			totalInserted += int64(inserted)
-			for _, enc := range encoded {
-				enc.position = len(newLeaves)
-				stagedImages = append(stagedImages, enc)
-				newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: enc.localID,
-					Fence:   enc.fence,
-				})
-			}
 		} else {
-			// Stream-merge existing rows with incoming rows in sorted order and
-			// encode into 1 or more <= 64 KiB "VCSB" leaves (handling > MaxBatchRows
-			// combined rows cleanly without hitting Batch row limits).
-			encoded, inserted, err := mergeAndEncodeColumnarLeaf(
-				w.decoded, existingBatch,
-				inKeys[r.start:r.end], inOrder.from(r.start), inSrc,
-				w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
-				c.storeID, generation,
-				leaf.bucket, leaf.localID, leaf.fence,
-				allocLocalID, w,
-			)
-			if err != nil {
-				if errors.Is(err, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
-					return errColumnarChunkTooLarge
-				}
-				return err
-			}
-			totalInserted += int64(inserted)
+			oldKeys = w.decoded
+			oldBatch = existingBatch
 			retiredLeaves = append(retiredLeaves, leaf.ref)
-			for _, enc := range encoded {
-				enc.position = len(newLeaves)
-				stagedImages = append(stagedImages, enc)
-				// Placeholder Ref; filled in during stage(tx).
-				newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: enc.localID,
-					Fence:   enc.fence,
-				})
+		}
+		// Stream-merge existing (or empty on tail-append) rows with incoming rows
+		// in sorted order and encode into 1 or more <= 64 KiB "VCSB" leaves.
+		encoded, inserted, encErr := mergeAndEncodeColumnarLeaf(
+			oldKeys, oldBatch,
+			inKeys[r.start:r.end], inOrder.from(r.start), inSrc,
+			w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
+			c.storeID, generation,
+			firstBkt, firstLocal, firstFence,
+			allocLocalID, w,
+		)
+		if encErr != nil {
+			if errors.Is(encErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
+				return errColumnarChunkTooLarge
 			}
+			return encErr
+		}
+		totalInserted += int64(inserted)
+		for _, enc := range encoded {
+			enc.position = len(newLeaves)
+			stagedImages = append(stagedImages, enc)
+			// Placeholder Ref; filled in during stage(tx).
+			newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
+				LocalID: enc.localID,
+				Fence:   enc.fence,
+			})
 		}
 		// Bail out early if this chunk already exceeds the bounded transaction
 		// page or retired-extent budget so PutColumnarBatches halves immediately.
