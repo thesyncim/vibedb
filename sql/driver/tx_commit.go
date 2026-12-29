@@ -312,10 +312,14 @@ func (t *tx) materializeAndValidateDirtyLocked(dirty []commitDirtyTable, allowSo
 	return singleEmptySortedIngest, nil
 }
 
-func (d *database) onTxTablePublishedLocked(name string, tbl *table, state *txTable) {
-	tbl.conflicts.recordTransaction(state)
+func (d *database) runTxTableCommitHooksLocked(name string, tbl *table, state *txTable) {
 	d.hnswOnTxTableCommitLocked(name, tbl, state)
 	d.sidecarsOnTxTableCommitLocked(name, tbl, state)
+}
+
+func (d *database) onTxTablePublishedLocked(name string, tbl *table, state *txTable) {
+	tbl.conflicts.recordTransaction(state)
+	d.runTxTableCommitHooksLocked(name, tbl, state)
 }
 
 func (t *tx) writeConflict(
@@ -419,8 +423,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 		} else {
 			table.conflicts.recordTransaction(state)
 		}
-		t.conn.db.hnswOnTxTableCommitLocked(name, table, state)
-		t.conn.db.sidecarsOnTxTableCommitLocked(name, table, state)
+		t.conn.db.runTxTableCommitHooksLocked(name, table, state)
 	}
 	return transactionBatchError(err)
 }
@@ -561,33 +564,23 @@ func (t *tx) validateWriteSet(
 	// db.mu is held throughout conflict validation and the subsequent apply, so
 	// non-columnar tables can check committed key existence directly without
 	// folding a pending primary overlay just to take a temporary snapshot.
-	if !state.incarnation.isColumnar() {
-		for wi := range state.writes.count() {
-			key, entry := state.writes.at(wi)
-			found, err := collection.LatestContainsKey(byteview.Bytes(key))
-			if err != nil {
-				return err
-			}
-			if found != entry.existed {
-				return conflictKeyError("table", tableName, key, false)
-			}
+	contains := collection.LatestContainsKey
+	if state.incarnation.isColumnar() {
+		// Commit already closed the statement cut. Rebind the owned shell
+		// to the current generation for conflict validation.
+		live := state.snapshot
+		if live == nil || t.borrowedSnapshots || !t.shellsKept {
+			live = new(durable.Snapshot)
 		}
-		return nil
+		if err := collection.SnapshotInto(live); err != nil {
+			return err
+		}
+		defer live.Close()
+		contains = func(k []byte) (bool, error) { return hasColumnarKeyInSnapshot(live, k) }
 	}
-	// Commit already closed the statement cut. Rebind the owned shell
-	// to the current generation for conflict validation.
-	live := state.snapshot
-	if live == nil || t.borrowedSnapshots || !t.shellsKept {
-		live = new(durable.Snapshot)
-	}
-	err := collection.SnapshotInto(live)
-	if err != nil {
-		return err
-	}
-	defer live.Close()
 	for wi := range state.writes.count() {
 		key, entry := state.writes.at(wi)
-		found, err := hasColumnarKeyInSnapshot(live, byteview.Bytes(key))
+		found, err := contains(byteview.Bytes(key))
 		if err != nil {
 			return err
 		}
@@ -688,6 +681,13 @@ func (d *database) rlockSettledConflicts() {
 	d.mu.RLock()
 }
 
+func (e pendingConflictEntry) finish(key []byte) {
+	e.tbl.conflicts.recordKeyBytes(key)
+	if e.finishClk != nil {
+		e.finishClk.finish(e.finishRev)
+	}
+}
+
 func (d *database) drainPendingConflictsLocked() {
 	if !pendingConflictsNonEmpty.Load() {
 		return
@@ -718,10 +718,7 @@ func (d *database) drainPendingConflictsLocked() {
 		}
 		pendingConflictsMu.Unlock()
 
-		entry.tbl.conflicts.recordKeyBytes(key)
-		if entry.finishClk != nil {
-			entry.finishClk.finish(entry.finishRev)
-		}
+		entry.finish(key)
 		return
 	}
 	d.drainPendingConflictsBatchLocked()
@@ -804,10 +801,7 @@ func (d *database) drainPendingConflictsBatchLocked() {
 			return
 		}
 		for _, entry := range mine {
-			entry.tbl.conflicts.recordKeyBytes(mineArena[entry.keyStart:entry.keyEnd])
-			if entry.finishClk != nil {
-				entry.finishClk.finish(entry.finishRev)
-			}
+			entry.finish(mineArena[entry.keyStart:entry.keyEnd])
 		}
 		if !more {
 			return

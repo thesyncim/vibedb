@@ -309,20 +309,11 @@ func (t *tx) serializablePointMutation(
 		if !prepared.serialMutationSafe {
 			return false
 		}
-		switch statement.Kind() {
-		case query.DMLInsert:
-			return true
-		case query.DMLUpdate, query.DMLDelete:
-			return prepared.pointCandidate &&
-				prepared.pointPath == state.rowKeyPath()
-		default:
-			return false
-		}
+		return statement.Kind() == query.DMLInsert ||
+			((statement.Kind() == query.DMLUpdate || statement.Kind() == query.DMLDelete) &&
+				prepared.pointCandidate && prepared.pointPath == state.rowKeyPath())
 	}
 	tree := statement.Tree()
-	if tree == nil {
-		return false
-	}
 	if !serializableDirectMutationShape(tree) {
 		return false
 	}
@@ -338,6 +329,12 @@ func (t *tx) serializablePointMutation(
 	}
 }
 
+func directTableSelectsOK(table string, filter, returning *sqlast.SelectStmt) bool {
+	return filter != nil &&
+		serializableDirectRelationSelect(filter, table) &&
+		(returning == nil || serializableDirectRelationSelect(returning, table))
+}
+
 func serializableDirectMutationShape(statement *sqlast.Statement) bool {
 	if statement == nil {
 		return false
@@ -349,21 +346,11 @@ func serializableDirectMutationShape(statement *sqlast.Statement) bool {
 				statement.Insert.Returning, statement.Insert.Table,
 			))
 	case sqlast.KindUpdate:
-		return statement.Update != nil && statement.Update.Filter != nil &&
-			serializableDirectRelationSelect(
-				statement.Update.Filter, statement.Update.Table,
-			) && (statement.Update.Returning == nil ||
-			serializableDirectRelationSelect(
-				statement.Update.Returning, statement.Update.Table,
-			))
+		return statement.Update != nil &&
+			directTableSelectsOK(statement.Update.Table, statement.Update.Filter, statement.Update.Returning)
 	case sqlast.KindDelete:
-		return statement.Delete != nil && statement.Delete.Filter != nil &&
-			serializableDirectRelationSelect(
-				statement.Delete.Filter, statement.Delete.Table,
-			) && (statement.Delete.Returning == nil ||
-			serializableDirectRelationSelect(
-				statement.Delete.Returning, statement.Delete.Table,
-			))
+		return statement.Delete != nil &&
+			directTableSelectsOK(statement.Delete.Table, statement.Delete.Filter, statement.Delete.Returning)
 	default:
 		return false
 	}

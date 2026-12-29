@@ -101,15 +101,11 @@ func (c *conn) matchingKeysTransaction(
 		clear(keys[len(present):])
 		c.pointRaw = scratch
 		c.pointKeys = present
-		if !window.limited {
-			sortMutationKeys(present)
-			return present, nil
+		out, err := c.finishMatchKeys(window, &selector, &budget, present)
+		if window.limited {
+			c.matchKeys = out
 		}
-		if err := budget.admitSelection(selector.keys); err != nil {
-			return nil, err
-		}
-		c.matchKeys = selector.keys
-		return c.matchKeys, nil
+		return out, err
 	}
 
 	clear(c.matchKeys)
@@ -164,15 +160,19 @@ func (c *conn) matchingKeysTransaction(
 	if err := filter.Done(); err != nil {
 		return nil, err
 	}
+	out, err := c.finishMatchKeys(window, &selector, &budget, keys)
+	c.matchKeys = out
+	return out, err
+}
+
+func (c *conn) finishMatchKeys(window mutationWindow, selector *mutationKeySelector, budget *transactionMatchBudget, keys []string) ([]string, error) {
 	if window.limited {
 		if err := budget.admitSelection(selector.keys); err != nil {
 			return nil, err
 		}
-		c.matchKeys = selector.keys
-		return c.matchKeys, nil
+		return selector.keys, nil
 	}
 	sortMutationKeys(keys)
-	c.matchKeys = keys
 	return keys, nil
 }
 

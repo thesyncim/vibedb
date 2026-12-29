@@ -10,7 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -39,6 +39,11 @@ func (op *alterTableOp) close() {
 	if op.fkDone != nil {
 		op.fkDone()
 	}
+}
+
+func (op *alterTableOp) applySchema(schema *store.Schema) {
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.nextTable.schema = schema
 }
 
 func (op *alterTableOp) otherTableMeta(other string) *tableMeta {
@@ -110,7 +115,8 @@ func (op *alterTableOp) dispatch() (bool, error) {
 	case sqlast.AlterRenameColumn:
 		return op.renameColumn()
 	case sqlast.AlterSetDefault, sqlast.AlterDropDefault:
-		return op.setOrDropDefault()
+		_, err := op.nextMeta.applyColumnDefaultChange(op.alt, op.def.Action, op.def.Field.Path)
+		return err == nil, err
 	case sqlast.AlterAddConstraint:
 		return op.addConstraint()
 	case sqlast.AlterDropConstraint:
@@ -152,8 +158,7 @@ func (op *alterTableOp) addColumn() (bool, error) {
 			return false, err
 		}
 	}
-	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
-	op.nextTable.schema = schema
+	op.applySchema(schema)
 	added.declare(op.nextMeta)
 	if err := added.prepare(op.nextMeta); err != nil {
 		return false, err
@@ -223,8 +228,7 @@ func (op *alterTableOp) dropColumn() (bool, error) {
 	if err != nil || noOp {
 		return false, err
 	}
-	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
-	op.nextTable.schema = schema
+	op.applySchema(schema)
 	var ok bool
 	op.dropOwnedCol, ok = unescapeTopLevelPointerKey(op.def.Field.Path)
 	if !ok {
@@ -244,8 +248,7 @@ func (op *alterTableOp) setNotNull() (bool, error) {
 	}); err != nil {
 		return false, err
 	}
-	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
-	op.nextTable.schema = schema
+	op.applySchema(schema)
 	return true, nil
 }
 
@@ -257,8 +260,7 @@ func (op *alterTableOp) dropNotNull() (bool, error) {
 	if err != nil || noOp {
 		return false, err
 	}
-	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
-	op.nextTable.schema = schema
+	op.applySchema(schema)
 	return true, nil
 }
 
@@ -309,9 +311,8 @@ func (op *alterTableOp) renameColumn() (bool, error) {
 	if err != nil || noOp {
 		return false, err
 	}
-	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.applySchema(schema)
 	op.nextMeta.Schema.copyColumnMetadata(newPtr, renamedMeta)
-	op.nextTable.schema = schema
 	var ok bool
 	op.renameColOld, ok = unescapeTopLevelPointerKey(op.def.Field.Path)
 	if !ok {
@@ -320,13 +321,6 @@ func (op *alterTableOp) renameColumn() (bool, error) {
 	op.renameColNew = op.def.NewName
 	replaceIndexPaths(op.nextMeta.Indexes, op.def.Field.Path, newPtr)
 	replaceFKColumnPaths(op.nextMeta.ForeignKeys, op.def.Field.Path, newPtr)
-	return true, nil
-}
-
-func (op *alterTableOp) setOrDropDefault() (bool, error) {
-	if _, err := op.nextMeta.applyColumnDefaultChange(op.alt, op.def.Action, op.def.Field.Path); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 
@@ -443,13 +437,7 @@ func (op *alterTableOp) renameTable() (bool, error) {
 }
 
 func (op *alterTableOp) finalize() error {
-	if err := op.nextTable.initColumnarLayout(); err != nil {
-		return err
-	}
-	if err := durable.ValidateOptions(op.nextTable.durableOptions()); err != nil {
-		return fmt.Errorf("vibedb: ALTER TABLE %q cannot be represented durably: %w", op.def.Table, err)
-	}
-	nextLimits, err := op.nextTable.mutationLimits()
+	nextLimits, err := op.nextTable.validateDurableAndLimits("ALTER TABLE", op.def.Table, true)
 	if err != nil {
 		return err
 	}

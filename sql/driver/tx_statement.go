@@ -62,6 +62,17 @@ func (t *tx) trackSerializablePointRead(state *txTable, key string) {
 	t.trackSerializablePointReads(state, keys[:])
 }
 
+func growByteChunkArena(cur *[]byte, chunks *[][]byte, need, minCap, maxCap int) {
+	if cap(*cur) != 0 {
+		*chunks = append(*chunks, *cur)
+	}
+	next := max(cap(*cur)*2, minCap, need)
+	if maxCap > 0 && next > maxCap {
+		next = max(maxCap, need)
+	}
+	*cur = make([]byte, 0, next)
+}
+
 func (t *tx) ownSerializableReadKey(
 	state *txTable,
 	key string,
@@ -74,24 +85,9 @@ func (t *tx) ownSerializableReadKey(
 		if remaining < len(key) {
 			return "", false
 		}
-		if cap(state.serialReadArena) != 0 {
-			state.serialReadChunks = append(
-				state.serialReadChunks, state.serialReadArena,
-			)
-		}
-		next := cap(state.serialReadArena) * 2
-		if next < 64 {
-			next = 64
-		}
-		if next < len(key) {
-			next = len(key)
-		}
-		if next > remaining {
-			next = remaining
-		}
-		state.serialReadArena = make([]byte, 0, next)
-		state.serialReadRetained += next
-		t.serialReadRetained += next
+		growByteChunkArena(&state.serialReadArena, &state.serialReadChunks, len(key), 64, remaining)
+		state.serialReadRetained += cap(state.serialReadArena)
+		t.serialReadRetained += cap(state.serialReadArena)
 	}
 	start := len(state.serialReadArena)
 	state.serialReadArena = append(state.serialReadArena, key...)
@@ -105,21 +101,9 @@ func (t *tx) promoteSerializableRead(state *txTable) {
 		return
 	}
 	state.serialReadCoarse = true
-	if t.serialReadKeys >= len(state.serialReadOrder) {
-		t.serialReadKeys -= len(state.serialReadOrder)
-	} else {
-		t.serialReadKeys = 0
-	}
-	if t.serialReadBytes >= state.serialReadBytes {
-		t.serialReadBytes -= state.serialReadBytes
-	} else {
-		t.serialReadBytes = 0
-	}
-	if t.serialReadRetained >= state.serialReadRetained {
-		t.serialReadRetained -= state.serialReadRetained
-	} else {
-		t.serialReadRetained = 0
-	}
+	t.serialReadKeys = max(0, t.serialReadKeys-len(state.serialReadOrder))
+	t.serialReadBytes = max(0, t.serialReadBytes-state.serialReadBytes)
+	t.serialReadRetained = max(0, t.serialReadRetained-state.serialReadRetained)
 	state.serialReadSet = nil
 	state.serialReadOrder = nil
 	state.serialReadBytes = 0

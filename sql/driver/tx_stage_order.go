@@ -54,13 +54,6 @@ type txSortRecord struct {
 // keyPrefix packs the first 16 bytes of key big-endian, zero padded, so
 // comparing prefixes orders keys except when they tie.
 func keyPrefix(key string) (uint64, uint64) {
-	if len(key) >= 16 {
-		p0 := uint64(key[0])<<56 | uint64(key[1])<<48 | uint64(key[2])<<40 | uint64(key[3])<<32 |
-			uint64(key[4])<<24 | uint64(key[5])<<16 | uint64(key[6])<<8 | uint64(key[7])
-		p1 := uint64(key[8])<<56 | uint64(key[9])<<48 | uint64(key[10])<<40 | uint64(key[11])<<32 |
-			uint64(key[12])<<24 | uint64(key[13])<<16 | uint64(key[14])<<8 | uint64(key[15])
-		return p0, p1
-	}
 	var b [16]byte
 	copy(b[:], key)
 	return binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])

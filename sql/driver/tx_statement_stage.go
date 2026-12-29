@@ -263,24 +263,7 @@ func (s *txTable) setMutationDocument(entry *txMutation, document []byte, remove
 		return
 	}
 	if cap(s.docChunk)-len(s.docChunk) < len(document) {
-		if cap(s.docChunk) != 0 {
-			s.docChunks = append(s.docChunks, s.docChunk)
-		}
-		next := cap(s.docChunk) * 2
-		if next < 4096 {
-			next = 4096
-		}
-		if next < len(document) {
-			next = len(document)
-		}
-		remaining := s.limits.MaxBatchBytes - s.stagedBytes
-		if remaining > 0 && next > remaining {
-			next = remaining
-		}
-		if next < len(document) {
-			next = len(document)
-		}
-		s.docChunk = make([]byte, 0, next)
+		growByteChunkArena(&s.docChunk, &s.docChunks, len(document), 4096, s.limits.MaxBatchBytes-s.stagedBytes)
 	}
 	start := len(s.docChunk)
 	s.docChunk = append(s.docChunk, document...)
