@@ -84,19 +84,7 @@ func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 			ensureCloned()
 			derivedRef, valPath := buildGroupedLeftJoin(plan, allocAlias(), len(newFrom), sc.Pos)
 			newFrom = append(newFrom, derivedRef)
-			valExpr := &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: valPath, Pos: sc.Pos}
-			if plan.agg == sqlast.AggCount {
-				return &sqlast.ScalarExpr{
-					Kind: sqlast.ScalarBinary, Op: sqlast.ScalarCoalesce, Left: valExpr,
-					Right: &sqlast.ScalarExpr{
-						Kind:  sqlast.ScalarLiteral,
-						Value: sqlast.Operand{Kind: sqlast.OperandNumber, Text: "0", Pos: sc.Pos},
-						Pos:   sc.Pos,
-					},
-					Pos: sc.Pos,
-				}, true, nil
-			}
-			return valExpr, true, nil
+			return aggScalarValueExpr(plan, valPath, sc.Pos), true, nil
 		}
 		return mapScalarChildren(sc, rewriteScalar, nil)
 	}
@@ -142,7 +130,10 @@ func matchCorrelatedScalarAggregate(sub *sqlast.SelectStmt) (correlatedAggPlan, 
 	if sub == nil || sub.Correlation == nil || len(sub.Correlation.Bindings) == 0 ||
 		sub.Set != nil || sub.With != nil || sub.Params > 0 ||
 		len(sub.From) != 1 || sub.From[0].Kind != sqlast.RelationTable || sub.From[0].Name == "" ||
-		sub.Distinct || len(sub.GroupBy) != 0 || sub.Having != nil ||
+		sub.From[0].Lateral != nil || sub.From[0].Function != nil || sub.From[0].Query != nil ||
+		sub.From[0].Join != sqlast.JoinNone || sub.From[0].On != nil ||
+		sub.Distinct || len(sub.DistinctOnExprs()) != 0 ||
+		len(sub.GroupBy) != 0 || sub.Having != nil ||
 		selectHasWindows(sub) || len(sub.OrderBy) != 0 ||
 		sub.Limit != nil || sub.Offset != nil || len(sub.Columns) != 1 {
 		return correlatedAggPlan{}, false
@@ -221,4 +212,23 @@ func buildGroupedLeftJoin(
 		Pos: pos, Type: sqlast.AggregateType(plan.agg, pathSQLType(plan.aggCol)),
 	}
 	return tableRef, valPath
+}
+
+// aggScalarValueExpr produces COALESCE(valPath, 0) for COUNT aggregates and
+// bare valPath for SUM/AVG/MIN/MAX to match PostgreSQL 16 NULL semantics across
+// unmatched LEFT JOIN rows.
+func aggScalarValueExpr(plan correlatedAggPlan, valPath *sqlast.PathExpr, pos int) *sqlast.ScalarExpr {
+	valExpr := &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: valPath, Pos: pos}
+	if plan.agg != sqlast.AggCount {
+		return valExpr
+	}
+	return &sqlast.ScalarExpr{
+		Kind: sqlast.ScalarBinary, Op: sqlast.ScalarCoalesce, Left: valExpr,
+		Right: &sqlast.ScalarExpr{
+			Kind:  sqlast.ScalarLiteral,
+			Value: sqlast.Operand{Kind: sqlast.OperandNumber, Text: "0", Pos: pos},
+			Pos:   pos,
+		},
+		Pos: pos,
+	}
 }

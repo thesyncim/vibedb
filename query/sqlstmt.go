@@ -631,6 +631,9 @@ func prepareTreeInCorrelationContext(
 	if s.window() == nil && s.decorrelateScalarAggregateSubqueries() {
 		tree = s.tree
 	}
+	if s.window() == nil && s.decorrelateWhereSubqueries() {
+		tree = s.tree
+	}
 	generalizedJoin := s.window() == nil && len(tree.From) > 1 &&
 		(mode.mutationJoin || mode.tableColumns != nil || requiresGeneralizedRelationJoin(tree))
 	if s.window() == nil && !generalizedJoin && len(tree.From) != 0 && tree.From[0].Kind == sqlast.RelationCTE {
