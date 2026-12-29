@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"bytes"
 	"math/bits"
 )
 
@@ -210,56 +209,14 @@ func evalDictChunkBM(curBM *[8192]byte, key uint16, p *CompoundDictPred, sc *BSI
 			}
 			return rpBitmapAndInto(curBM[:], curBM[:], eBM)
 		}
-		loID = v.lowerBound(p.Val, 0, int(v.card))
-		if loID >= int(v.card) {
-			return 0
-		}
-		lastNonFF := -1
-		for i := len(p.Val) - 1; i >= 0; i-- {
-			if p.Val[i] < 0xff {
-				lastNonFF = i
-				break
-			}
-		}
-		hiExcl := int(v.card)
-		if lastNonFF >= 0 {
-			need := lastNonFF + 1
-			var stackBuf [128]byte
-			var nextP []byte
-			if need <= len(stackBuf) {
-				nextP = stackBuf[:need]
-			} else {
-				if cap(sc.prefixBuf) < need {
-					sc.prefixBuf = make([]byte, need)
-				}
-				nextP = sc.prefixBuf[:need]
-			}
-			copy(nextP, p.Val[:need])
-			nextP[lastNonFF]++
-			hiExcl = v.lowerBound(nextP, loID, int(v.card))
-		}
+		var hiExcl int
+		loID, hiExcl = v.prefixRange(p.Val, &sc.prefixBuf)
 		if loID >= hiExcl {
 			return 0
 		}
 		hiID = hiExcl - 1
 	case DictOpInSorted:
-		ids := sc.dictIDs[:0]
-		lo := 0
-		card := int(v.card)
-		for i, s := range p.InVals {
-			if i > 0 && bytes.Equal(s, p.InVals[i-1]) {
-				continue
-			}
-			pos := v.lowerBound(s, lo, card)
-			if pos >= card {
-				break
-			}
-			lo = pos
-			if bytes.Equal(v.EntryAt(pos), s) {
-				ids = append(ids, int64(pos))
-				lo = pos + 1
-			}
-		}
+		ids := v.matchSortedInIDs(p.InVals, sc.dictIDs)
 		sc.dictIDs = ids
 		if len(ids) == 0 {
 			return 0
@@ -327,11 +284,11 @@ func evalBSIRangeChunkBM(curBM *[8192]byte, v *BSIView, key uint16, loVal, hiVal
 	}
 	// General [loU, hiU] range: (<= hiU) AND (>= loU) directly on 8 KiB bitmaps.
 	copy(sc.compBM[:], curBM[:])
-	curCnt = filterChunkGE(sc.compBM[:], curCnt, loU, bw, sc.grpPtrs, &sc.tmpBM)
+	curCnt = bsiFilterChunkRange(sc.compBM[:], curCnt, loU, bw, true, func(b int) []byte { return sc.grpPtrs[b] }, &sc.tmpBM)
 	if curCnt == 0 {
 		return 0
 	}
-	curCnt = filterChunkLE(sc.compBM[:], curCnt, hiU, bw, sc.grpPtrs, &sc.tmpBM)
+	curCnt = bsiFilterChunkRange(sc.compBM[:], curCnt, hiU, bw, false, func(b int) []byte { return sc.grpPtrs[b] }, &sc.tmpBM)
 	if curCnt == 0 {
 		return 0
 	}
@@ -339,93 +296,67 @@ func evalBSIRangeChunkBM(curBM *[8192]byte, v *BSIView, key uint16, loVal, hiVal
 	return curCnt
 }
 
-func filterChunkGE(cur []byte, curCnt int, loU uint64, bw int, slicePtrs [][]byte, tmp *[8192]byte) int {
-	if loU == 0 {
-		return curCnt
-	}
-	var out [8192]byte
-	hasOut := false
-	for b := bw - 1; b >= 0 && curCnt > 0; b-- {
-		sb := slicePtrs[b]
-		bitSet := (loU>>uint(b))&1 != 0
-		if bitSet {
-			if sb == nil {
-				curCnt = 0
-				break
-			}
-			curCnt = rpBitmapAndInto(cur, cur, sb)
-		} else {
-			if sb != nil {
-				if rpBitmapAndInto(tmp[:], cur, sb) > 0 {
-					rpBitmapOrInto(out[:], out[:], tmp[:])
-					hasOut = true
-				}
-				curCnt = rpBitmapAndNotInto(cur, cur, sb)
-			} else {
-				// All rows have bit b == 0 (equal to loU at bit b).
-				continue
-			}
-		}
-	}
+func bsiFinalizeRangeBM(cur, out []byte, curCnt int, hasOut bool) int {
 	if curCnt > 0 {
 		if hasOut {
-			rpBitmapOrInto(cur, cur, out[:])
+			rpBitmapOrInto(cur, cur, out)
 			return rpBitmapPopCount(cur)
 		}
 		return curCnt
 	}
 	if hasOut {
-		copy(cur, out[:])
+		copy(cur, out)
 		return rpBitmapPopCount(cur)
 	}
 	return 0
 }
 
-func filterChunkLE(cur []byte, curCnt int, hiU uint64, bw int, slicePtrs [][]byte, tmp *[8192]byte) int {
-	maxU := (uint64(1) << uint(bw)) - 1
-	if bw == 64 {
-		maxU = ^uint64(0)
+func bsiFilterChunkRange(cur []byte, curCnt int, bound uint64, bw int, isGE bool, getSlice func(int) []byte, tmp *[8192]byte) int {
+	if isGE && bound == 0 {
+		return curCnt
 	}
-	if hiU >= maxU {
+	if !isGE && (bw == 64 && bound == ^uint64(0) || bw < 64 && bound >= (uint64(1)<<uint(bw))-1) {
 		return curCnt
 	}
 	var out [8192]byte
 	hasOut := false
 	for b := bw - 1; b >= 0 && curCnt > 0; b-- {
-		sb := slicePtrs[b]
-		bitSet := (hiU>>uint(b))&1 != 0
-		if !bitSet {
-			if sb == nil {
-				continue
+		sb := getSlice(b)
+		bitSet := (bound>>uint(b))&1 != 0
+		if isGE {
+			if bitSet {
+				if sb == nil {
+					curCnt = 0
+					break
+				}
+				curCnt = rpBitmapAndInto(cur, cur, sb)
+			} else if sb != nil {
+				if rpBitmapAndInto(tmp[:], cur, sb) > 0 {
+					rpBitmapOrInto(out[:], out[:], tmp[:])
+					hasOut = true
+				}
+				curCnt = rpBitmapAndNotInto(cur, cur, sb)
 			}
-			curCnt = rpBitmapAndNotInto(cur, cur, sb)
 		} else {
-			if sb == nil {
-				// All rows have bit b == 0 -> all strictly < hiU!
+			if !bitSet {
+				if sb != nil {
+					curCnt = rpBitmapAndNotInto(cur, cur, sb)
+				}
+			} else if sb == nil {
 				rpBitmapOrInto(out[:], out[:], cur)
 				hasOut = true
 				curCnt = 0
 				break
+			} else {
+				if rpBitmapAndNotInto(tmp[:], cur, sb) > 0 {
+					rpBitmapOrInto(out[:], out[:], tmp[:])
+					hasOut = true
+				}
+				curCnt = rpBitmapAndInto(cur, cur, sb)
 			}
-			if rpBitmapAndNotInto(tmp[:], cur, sb) > 0 {
-				rpBitmapOrInto(out[:], out[:], tmp[:])
-				hasOut = true
-			}
-			curCnt = rpBitmapAndInto(cur, cur, sb)
 		}
 	}
-	if curCnt > 0 {
-		if hasOut {
-			rpBitmapOrInto(cur, cur, out[:])
-			return rpBitmapPopCount(cur)
-		}
-		return curCnt
-	}
-	if hasOut {
-		copy(cur, out[:])
-		return rpBitmapPopCount(cur)
-	}
-	return 0
+	return bsiFinalizeRangeBM(cur, out[:], curCnt, hasOut)
 }
 
 func evalBSIInChunkBM(curBM *[8192]byte, v *BSIView, key uint16, ids []int64, sc *BSITopKScratch) int {

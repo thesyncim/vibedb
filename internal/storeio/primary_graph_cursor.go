@@ -512,25 +512,7 @@ func (c *PrimaryGraphCursor) VisitInlineFast(
 	if len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 || fast == nil {
 		return c.VisitInlineDecoded(decoder, fn)
 	}
-	for {
-		key, ref, err := c.VisitCurrentLeafInlineUntilFast(
-			decoder, fast, c.leaf.Len(), fn,
-		)
-		if err != nil {
-			return nil, PageRef{}, err
-		}
-		if key != nil {
-			return key, ref, nil
-		}
-		c.drainedRows += uint64(c.leaf.Len())
-		if err := c.advanceLeaf(); err != nil {
-			c.Close()
-			return nil, PageRef{}, err
-		}
-		if c.done {
-			return nil, PageRef{}, nil
-		}
-	}
+	return c.visitAllInlineFast(decoder, fast, fn)
 }
 
 // VisitCurrentLeafInlineUntilDecoded is VisitCurrentLeafInlineUntil with
@@ -607,6 +589,13 @@ func (c *PrimaryGraphCursor) ConsumeCurrentLeafBaseFast(
 	return c.consumeCurrentLeafBase(decoder, expectedKey)
 }
 
+func (c *PrimaryGraphCursor) appendCurrentKey(dst []byte, decoder *CompactPrimaryScanDecoder) ([]byte, bool) {
+	if decoder == nil {
+		return c.leaf.AppendKey(dst, c.row)
+	}
+	return decoder.appendKey(dst, &c.leaf, c.leafBucket, c.row)
+}
+
 func (c *PrimaryGraphCursor) consumeCurrentLeafBase(
 	decoder *CompactPrimaryScanDecoder,
 	expectedKey []byte,
@@ -623,9 +612,6 @@ func (c *PrimaryGraphCursor) consumeCurrentLeafBase(
 	if !ok || !bytes.Equal(key, expectedKey) {
 		return ErrCommonPrimaryLeafCorrupt
 	}
-	// Keep the stale-key certificate above independent from decoder progress:
-	// failure must leave both the cursor and its caller-owned decoder at the
-	// same base row.
 	shape := c.leaf.rowShape(c.row)
 	if shape < 0 || shape >= c.leaf.shapeCount {
 		return ErrCommonPrimaryLeafCorrupt
@@ -635,16 +621,11 @@ func (c *PrimaryGraphCursor) consumeCurrentLeafBase(
 		return ErrCommonPrimaryLeafCorrupt
 	}
 	if decoder != nil {
-		// Once the row is fully certified, advance the sequential key state and
-		// prove that it names the same admitted key before advancing this shape's
-		// scalar streams.
 		c.spliceScratch, ok = decoder.appendKey(
 			c.spliceScratch[:0], &c.leaf, c.leafBucket, c.row,
 		)
-		if !ok || !bytes.Equal(c.spliceScratch, key) {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		if !decoder.skipValue(&c.leaf, c.leafBucket, c.row, shape, ordinal) {
+		if !ok || !bytes.Equal(c.spliceScratch, key) ||
+			!decoder.skipValue(&c.leaf, c.leafBucket, c.row, shape, ordinal) {
 			return ErrCommonPrimaryLeafCorrupt
 		}
 	}
@@ -859,14 +840,22 @@ func (c *PrimaryGraphCursor) upperRankFromCurrent(upper []byte) (int, error) {
 	return lo, nil
 }
 
-func (c *PrimaryGraphCursor) visitAllInline(
+func (c *PrimaryGraphCursor) visitAllInlineFast(
 	decoder *CompactPrimaryScanDecoder,
+	fast *CompactPrimaryScanFast,
 	fn func(key, value []byte) error,
 ) ([]byte, PageRef, error) {
 	for {
-		key, ref, err := c.visitCurrentLeafInlineUntil(
-			decoder, c.leaf.Len(), fn,
+		var (
+			key []byte
+			ref PageRef
+			err error
 		)
+		if fast != nil {
+			key, ref, err = c.VisitCurrentLeafInlineUntilFast(decoder, fast, c.leaf.Len(), fn)
+		} else {
+			key, ref, err = c.visitCurrentLeafInlineUntil(decoder, c.leaf.Len(), fn)
+		}
 		if err != nil {
 			return nil, PageRef{}, err
 		}
@@ -882,6 +871,13 @@ func (c *PrimaryGraphCursor) visitAllInline(
 			return nil, PageRef{}, nil
 		}
 	}
+}
+
+func (c *PrimaryGraphCursor) visitAllInline(
+	decoder *CompactPrimaryScanDecoder,
+	fn func(key, value []byte) error,
+) ([]byte, PageRef, error) {
+	return c.visitAllInlineFast(decoder, nil, fn)
 }
 
 // DrainedRows is the number of rows in the leaves an unbounded
@@ -941,14 +937,7 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 	for c.row < limit {
 		if c.keysOnly {
 			var ok bool
-			if decoder == nil {
-				c.spliceScratch, ok = c.leaf.AppendKey(c.spliceScratch[:0], c.row)
-			} else {
-				c.spliceScratch, ok = decoder.appendKey(
-					c.spliceScratch[:0], &c.leaf, c.leafBucket, c.row,
-				)
-			}
-			if !ok {
+			if c.spliceScratch, ok = c.appendCurrentKey(c.spliceScratch[:0], decoder); !ok {
 				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 			}
 			c.row++
@@ -959,14 +948,7 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 		}
 		if ref, overflow := c.leaf.OverflowRef(c.row); overflow {
 			var ok bool
-			if decoder == nil {
-				c.spliceScratch, ok = c.leaf.AppendKey(c.spliceScratch[:0], c.row)
-			} else {
-				c.spliceScratch, ok = decoder.appendKey(
-					c.spliceScratch[:0], &c.leaf, c.leafBucket, c.row,
-				)
-			}
-			if !ok {
+			if c.spliceScratch, ok = c.appendCurrentKey(c.spliceScratch[:0], decoder); !ok {
 				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 			}
 			c.row++
@@ -981,12 +963,7 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 		}
 		start := len(buf)
 		var ok bool
-		if decoder == nil {
-			buf, ok = c.leaf.AppendKey(buf, c.row)
-		} else {
-			buf, ok = decoder.appendKey(buf, &c.leaf, c.leafBucket, c.row)
-		}
-		if !ok {
+		if buf, ok = c.appendCurrentKey(buf, decoder); !ok {
 			return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 		}
 		keyEnd := len(buf)

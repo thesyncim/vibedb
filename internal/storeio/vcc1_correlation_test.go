@@ -488,8 +488,11 @@ func BenchmarkVCC1(b *testing.B) {
 	})
 	b.Run("VCD1_VAdd_Only_32k", func(b *testing.B) {
 		tmp := make([]int64, rows)
-		if dv.BitWidth() > 0 {
-			unpackU64ToI64LE(tmp, dv.packed, uint8(dv.BitWidth()))
+		if bw := dv.BitWidth(); bw > 0 {
+			mask := (uint64(1) << uint(bw)) - 1
+			for i := range rows {
+				tmp[i] = int64(vccReadTailBits(dv.packed, uint64(i)*uint64(bw), uint8(bw), mask))
+			}
 		}
 		b.ReportAllocs()
 		for b.Loop() {

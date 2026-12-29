@@ -354,6 +354,19 @@ func (v *CompactPrimaryStripeView) ExtractRowColumns(
 	return v.decodeMaskColumns(projKeys, sc)
 }
 
+func (sc *MaskProjectScratch) copyConstVal(val CompactPointValue) CompactPointValue {
+	if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
+		start := len(sc.valueBuf)
+		sc.valueBuf = append(sc.valueBuf, val.Raw...)
+		copied := sc.valueBuf[start:]
+		val.Raw = copied
+		if val.Kind == CompactPointString {
+			val.Text = copied[1 : len(copied)-1]
+		}
+	}
+	return val
+}
+
 // decodeMaskColumns fills sc's columns for the rows in sc.ranks.
 func (v *CompactPrimaryStripeView) decodeMaskColumns(
 	projKeys []string, sc *MaskProjectScratch,
@@ -542,16 +555,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 					continue
 				}
 				if subK == maskSubConst {
-					val := tpl.subConst[ci]
-					if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
-						start := len(sc.valueBuf)
-						sc.valueBuf = append(sc.valueBuf, val.Raw...)
-						copied := sc.valueBuf[start:]
-						val.Raw = copied
-						if val.Kind == CompactPointString {
-							val.Text = copied[1 : len(copied)-1]
-						}
-					}
+					val := sc.copyConstVal(tpl.subConst[ci])
 					for ri := range nRows {
 						sc.cols[colBase+ri] = val
 					}
@@ -630,17 +634,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 					continue
 				}
 				if subK == maskSubConst {
-					val := tpl.subConst[ci]
-					if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
-						start := len(sc.valueBuf)
-						sc.valueBuf = append(sc.valueBuf, val.Raw...)
-						copied := sc.valueBuf[start:]
-						val.Raw = copied
-						if val.Kind == CompactPointString {
-							val.Text = copied[1 : len(copied)-1]
-						}
-					}
-					sc.cols[colBase+ri] = val
+					sc.cols[colBase+ri] = sc.copyConstVal(tpl.subConst[ci])
 					continue
 				}
 				if subK == maskSubDirectHole {

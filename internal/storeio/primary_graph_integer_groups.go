@@ -57,23 +57,20 @@ func (c *PrimaryGraphCursor) SupportsIntegerGroups(
 	return c.leaf.SupportsIntegerGroups(&f.group, sumResolver, f.keyScratch[:])
 }
 
-// FilterIntegerGroups scans every leaf in physical order. A false return is
-// an all-or-nothing decline: any unsupported target stream, absent/null value,
-// noncompact storage, overflow row, or malformed geometry leaves no usable
-// aggregate state. visit receives the snapshot-relative physical row ordinal,
-// which lets the query layer preserve first-seen order for unordered results.
-func (c *PrimaryGraphCursor) FilterIntegerGroups(
+func (c *PrimaryGraphCursor) runIntegerGroups(
 	f *UnifiedIntegerGroupFilter,
 	progress *UnifiedIntegerGroupProgress,
-	shapeSeen []int,
-	shapeWork []IntegerGroupShapeWorkspace,
-	visit func(row uint64, group, sum int64) error,
+	step func(base int, sumResolver *UnifiedHoleResolver) (bool, error),
 ) (supported bool, err error) {
-	if c == nil || f == nil || progress == nil || visit == nil {
+	if c == nil || f == nil || progress == nil {
 		return false, nil
 	}
 	if c.done {
 		return true, nil
+	}
+	var sumResolver *UnifiedHoleResolver
+	if f.hasSum {
+		sumResolver = &f.sum
 	}
 	for {
 		base := progress.Scanned
@@ -81,20 +78,7 @@ func (c *PrimaryGraphCursor) FilterIntegerGroups(
 			*progress = UnifiedIntegerGroupProgress{}
 			return false, fmt.Errorf("%w: integer group row count", ErrCommonPrimaryLeafCorrupt)
 		}
-		ok, scanErr := c.leaf.VisitResolvedIntegerGroups(
-			&f.group, func() *UnifiedHoleResolver {
-				if f.hasSum {
-					return &f.sum
-				}
-				return nil
-			}(), shapeSeen, shapeWork,
-			func(row int, group, sum int64) error {
-				if row < 0 || base > int(^uint(0)>>1)-row {
-					return fmt.Errorf("%w: integer group row ordinal", ErrCommonPrimaryLeafCorrupt)
-				}
-				return visit(uint64(base+row), group, sum)
-			},
-		)
+		ok, scanErr := step(base, sumResolver)
 		if scanErr != nil {
 			*progress = UnifiedIntegerGroupProgress{}
 			c.Close()
@@ -120,6 +104,34 @@ func (c *PrimaryGraphCursor) FilterIntegerGroups(
 	}
 }
 
+// FilterIntegerGroups scans every leaf in physical order. A false return is
+// an all-or-nothing decline: any unsupported target stream, absent/null value,
+// noncompact storage, overflow row, or malformed geometry leaves no usable
+// aggregate state. visit receives the snapshot-relative physical row ordinal,
+// which lets the query layer preserve first-seen order for unordered results.
+func (c *PrimaryGraphCursor) FilterIntegerGroups(
+	f *UnifiedIntegerGroupFilter,
+	progress *UnifiedIntegerGroupProgress,
+	shapeSeen []int,
+	shapeWork []IntegerGroupShapeWorkspace,
+	visit func(row uint64, group, sum int64) error,
+) (supported bool, err error) {
+	if visit == nil {
+		return false, nil
+	}
+	return c.runIntegerGroups(f, progress, func(base int, sumResolver *UnifiedHoleResolver) (bool, error) {
+		return c.leaf.VisitResolvedIntegerGroups(
+			&f.group, sumResolver, shapeSeen, shapeWork,
+			func(row int, group, sum int64) error {
+				if row < 0 || base > int(^uint(0)>>1)-row {
+					return fmt.Errorf("%w: integer group row ordinal", ErrCommonPrimaryLeafCorrupt)
+				}
+				return visit(uint64(base+row), group, sum)
+			},
+		)
+	})
+}
+
 // FilterIntegerGroupsBatch is the batched counterpart of FilterIntegerGroups,
 // yielding contiguous slices of up to 32 physical rows per callback.
 func (c *PrimaryGraphCursor) FilterIntegerGroupsBatch(
@@ -129,23 +141,11 @@ func (c *PrimaryGraphCursor) FilterIntegerGroupsBatch(
 	shapeWork []IntegerGroupShapeWorkspace,
 	visitBatch func(startRow uint64, groups, sums []int64) error,
 ) (supported bool, err error) {
-	if c == nil || f == nil || progress == nil || visitBatch == nil {
+	if visitBatch == nil {
 		return false, nil
 	}
-	if c.done {
-		return true, nil
-	}
-	var sumResolver *UnifiedHoleResolver
-	if f.hasSum {
-		sumResolver = &f.sum
-	}
-	for {
-		base := progress.Scanned
-		if base < 0 {
-			*progress = UnifiedIntegerGroupProgress{}
-			return false, fmt.Errorf("%w: integer group row count", ErrCommonPrimaryLeafCorrupt)
-		}
-		ok, scanErr := c.leaf.VisitResolvedIntegerGroupsBatch(
+	return c.runIntegerGroups(f, progress, func(base int, sumResolver *UnifiedHoleResolver) (bool, error) {
+		return c.leaf.VisitResolvedIntegerGroupsBatch(
 			&f.group, sumResolver, shapeSeen, shapeWork, &f.batch,
 			func(startRow int, groups, sums []int64) error {
 				if startRow < 0 || base > int(^uint(0)>>1)-startRow {
@@ -154,27 +154,5 @@ func (c *PrimaryGraphCursor) FilterIntegerGroupsBatch(
 				return visitBatch(uint64(base+startRow), groups, sums)
 			},
 		)
-		if scanErr != nil {
-			*progress = UnifiedIntegerGroupProgress{}
-			c.Close()
-			return false, scanErr
-		}
-		if !ok {
-			*progress = UnifiedIntegerGroupProgress{}
-			return false, nil
-		}
-		if c.leaf.Len() > int(^uint(0)>>1)-progress.Scanned {
-			*progress = UnifiedIntegerGroupProgress{}
-			return false, fmt.Errorf("%w: integer group scanned rows", ErrCommonPrimaryLeafCorrupt)
-		}
-		progress.Scanned += c.leaf.Len()
-		if err := c.advanceLeaf(); err != nil {
-			*progress = UnifiedIntegerGroupProgress{}
-			c.Close()
-			return false, err
-		}
-		if c.done {
-			return true, nil
-		}
-	}
+	})
 }

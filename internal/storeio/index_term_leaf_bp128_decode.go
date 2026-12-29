@@ -5,6 +5,17 @@ import (
 	"math/bits"
 )
 
+func bp128UnpackDeltaChunk(deltaSrc []byte, dst []uint32, off, chunk int, tileBW uint8) {
+	if off == 0 {
+		dst[0] = 0
+		if chunk > 1 {
+			bp128UnpackSlice(deltaSrc, dst[1:chunk], 0, chunk-1, tileBW)
+		}
+		return
+	}
+	bp128UnpackSlice(deltaSrc, dst[:chunk], off-1, chunk, tileBW)
+}
+
 func (v IndexTermLeafView) admitBP128Block(position, end, count int) bool {
 	if count < 2 || position+4 > end {
 		return false
@@ -90,14 +101,7 @@ func (v IndexTermLeafView) admitBP128Block(position, end, count int) bool {
 		tile := uint32(base)
 		for off := 0; off < count; off += len(batch) {
 			chunk := min(len(batch), count-off)
-			if off == 0 {
-				batch[0] = 0
-				if chunk > 1 {
-					bp128UnpackSlice(deltaSrc, batch[1:chunk], 0, chunk-1, tileBW)
-				}
-			} else {
-				bp128UnpackSlice(deltaSrc, batch[:chunk], off-1, chunk, tileBW)
-			}
+			bp128UnpackDeltaChunk(deltaSrc, batch[:], off, chunk, tileBW)
 			if rowBW > 0 {
 				bp128UnpackSlice(rowSrc, rowBatch[:chunk], off, chunk, rowBW)
 			} else {
@@ -349,14 +353,7 @@ func (b IndexTermLeafDirectBlockView) ForEachBP128(
 	}
 	for off := 0; off < count; off += 128 {
 		chunk := min(128, count-off)
-		if off == 0 {
-			tileScratch[0] = 0
-			if chunk > 1 {
-				bp128UnpackSlice(h.deltaSrc, tileScratch[1:chunk], 0, chunk-1, h.tileBW)
-			}
-		} else {
-			bp128UnpackSlice(h.deltaSrc, tileScratch[:chunk], off-1, chunk, h.tileBW)
-		}
+		bp128UnpackDeltaChunk(h.deltaSrc, tileScratch[:], off, chunk, h.tileBW)
 		switch {
 		case sameMask:
 			pm := TermPostingMask{Chunk: sharedChunk, Bits: sharedMask}
@@ -471,14 +468,7 @@ func (c *bp128IterCursor) refill(encoded []byte) {
 	chunk := min(bp128IterBatch, int(c.count-c.idx))
 	deltaEnd := int(c.deltaOff) + bp128PackedBytes(int(c.count)-1, c.tileBW)
 	deltaSrc := encoded[c.deltaOff:deltaEnd]
-	if c.idx == 0 {
-		c.deltas[0] = 0
-		if chunk > 1 {
-			bp128UnpackSlice(deltaSrc, c.deltas[1:chunk], 0, chunk-1, c.tileBW)
-		}
-	} else {
-		bp128UnpackSlice(deltaSrc, c.deltas[:chunk], int(c.idx)-1, chunk, c.tileBW)
-	}
+	bp128UnpackDeltaChunk(deltaSrc, c.deltas[:], int(c.idx), chunk, c.tileBW)
 	if c.kind == indexTermLeafDirect1BP128 {
 		if c.rowBW > 0 {
 			rowEnd := int(c.rowOff) + bp128PackedBytes(int(c.count), c.rowBW)

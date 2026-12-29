@@ -6,8 +6,6 @@ import (
 	"hash/maphash"
 	"math/bits"
 	"slices"
-
-	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
@@ -451,99 +449,51 @@ func (s *compactStreamScratch) finishAlphabet(
 		packedBytes := (characters*width + 7) / 8
 		data = data[:start+packedBytes]
 		if width != 0 {
-			// The reservoir is LSB-first and spans adjacent rows. Localizing it
-			// here resets packing only at the restart boundary above.
 			dst := data[start : start+packedBytes]
 			var reservoir uint64
 			bufferedBits, packedAt := 0, 0
-			if width == 6 {
-				for _, value := range values[first:last] {
-					middle := value[plan.prefix : len(value)-plan.suffix]
-					i := 0
-					for i+8 <= len(middle) && packedAt+8 <= len(dst) {
-						if bufferedBits >= 16 {
-							binary.LittleEndian.PutUint64(dst[packedAt:], reservoir)
-							flushBytes := bufferedBits >> 3
-							packedAt += flushBytes
-							reservoir >>= uint(flushBytes << 3)
-							bufferedBits &= 7
-							if packedAt+8 > len(dst) {
-								break
-							}
-						}
-						chunk := uint64(code[middle[i]]) |
-							uint64(code[middle[i+1]])<<6 |
-							uint64(code[middle[i+2]])<<12 |
-							uint64(code[middle[i+3]])<<18 |
-							uint64(code[middle[i+4]])<<24 |
-							uint64(code[middle[i+5]])<<30 |
-							uint64(code[middle[i+6]])<<36 |
-							uint64(code[middle[i+7]])<<42
-						reservoir |= chunk << uint(bufferedBits)
-						bufferedBits += 48
-						i += 8
-					}
-					for bufferedBits >= 8 {
-						dst[packedAt] = byte(reservoir)
-						packedAt++
-						reservoir >>= 8
-						bufferedBits -= 8
-					}
-					for ; i < len(middle); i++ {
-						reservoir |= uint64(code[middle[i]]) << uint(bufferedBits)
-						bufferedBits += 6
-						if bufferedBits >= 8 {
-							dst[packedAt] = byte(reservoir)
-							packedAt++
-							reservoir >>= 8
-							bufferedBits -= 8
+			w := uint(width)
+			step := 8 * width
+			for _, value := range values[first:last] {
+				middle := value[plan.prefix : len(value)-plan.suffix]
+				i := 0
+				for i+8 <= len(middle) && packedAt+8 <= len(dst) {
+					if bufferedBits >= 16 {
+						binary.LittleEndian.PutUint64(dst[packedAt:], reservoir)
+						flushBytes := bufferedBits >> 3
+						packedAt += flushBytes
+						reservoir >>= uint(flushBytes << 3)
+						bufferedBits &= 7
+						if packedAt+8 > len(dst) {
+							break
 						}
 					}
+					chunk := uint64(code[middle[i]]) |
+						uint64(code[middle[i+1]])<<w |
+						uint64(code[middle[i+2]])<<(2*w) |
+						uint64(code[middle[i+3]])<<(3*w) |
+						uint64(code[middle[i+4]])<<(4*w) |
+						uint64(code[middle[i+5]])<<(5*w) |
+						uint64(code[middle[i+6]])<<(6*w) |
+						uint64(code[middle[i+7]])<<(7*w)
+					reservoir |= chunk << uint(bufferedBits)
+					bufferedBits += step
+					i += 8
 				}
-			} else {
-				w := uint(width)
-				step := 8 * width
-				for _, value := range values[first:last] {
-					middle := value[plan.prefix : len(value)-plan.suffix]
-					i := 0
-					for i+8 <= len(middle) && packedAt+8 <= len(dst) {
-						if bufferedBits >= 16 {
-							binary.LittleEndian.PutUint64(dst[packedAt:], reservoir)
-							flushBytes := bufferedBits >> 3
-							packedAt += flushBytes
-							reservoir >>= uint(flushBytes << 3)
-							bufferedBits &= 7
-							if packedAt+8 > len(dst) {
-								break
-							}
-						}
-						chunk := uint64(code[middle[i]]) |
-							uint64(code[middle[i+1]])<<w |
-							uint64(code[middle[i+2]])<<(2*w) |
-							uint64(code[middle[i+3]])<<(3*w) |
-							uint64(code[middle[i+4]])<<(4*w) |
-							uint64(code[middle[i+5]])<<(5*w) |
-							uint64(code[middle[i+6]])<<(6*w) |
-							uint64(code[middle[i+7]])<<(7*w)
-						reservoir |= chunk << uint(bufferedBits)
-						bufferedBits += step
-						i += 8
-					}
-					for bufferedBits >= 8 {
+				for bufferedBits >= 8 {
+					dst[packedAt] = byte(reservoir)
+					packedAt++
+					reservoir >>= 8
+					bufferedBits -= 8
+				}
+				for ; i < len(middle); i++ {
+					reservoir |= uint64(code[middle[i]]) << uint(bufferedBits)
+					bufferedBits += width
+					if bufferedBits >= 8 {
 						dst[packedAt] = byte(reservoir)
 						packedAt++
 						reservoir >>= 8
 						bufferedBits -= 8
-					}
-					for ; i < len(middle); i++ {
-						reservoir |= uint64(code[middle[i]]) << uint(bufferedBits)
-						bufferedBits += width
-						if bufferedBits >= 8 {
-							dst[packedAt] = byte(reservoir)
-							packedAt++
-							reservoir >>= 8
-							bufferedBits -= 8
-						}
 					}
 				}
 			}
@@ -625,50 +575,53 @@ func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStre
 	return compactStreamEncoding{kind: compactStreamDelta, count: len(values), data: data}
 }
 
+func deltaZigZag(a, b uint64) uint64 {
+	d := int64(b - a)
+	return uint64(d<<1) ^ uint64(d>>63)
+}
+
+func deltaBlockMaxWidth[T int64 | uint64](values []T) int {
+	width := 0
+	prev := uint64(values[0])
+	for _, v := range values[1:] {
+		cur := uint64(v)
+		width = max(width, bits.Len64(deltaZigZag(prev, cur)))
+		prev = cur
+	}
+	return width
+}
+
+func writePackedDeltaBlocks[T int64 | uint64](data []byte, values []T, cursor, dirOff int) int {
+	for first := 0; first < len(values); first += compactStreamRestart {
+		last := min(first+compactStreamRestart, len(values))
+		blk := values[first:last]
+		width := deltaBlockMaxWidth(blk)
+		block := first / compactStreamRestart
+		binary.LittleEndian.PutUint32(data[dirOff+block*4:], uint32(cursor))
+		blockStart := cursor
+		cursor += 9 + ((len(blk)-1)*width+7)/8
+		prev := uint64(blk[0])
+		binary.LittleEndian.PutUint64(data[blockStart:], prev)
+		data[blockStart+8] = byte(width)
+		for row := 1; row < len(blk); row++ {
+			cur := uint64(blk[row])
+			compactPutBits(data[blockStart+9:], (row-1)*width, width, deltaZigZag(prev, cur))
+			prev = cur
+		}
+	}
+	return cursor
+}
+
 func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
 	blocks := (len(values) + compactStreamRestart - 1) / compactStreamRestart
 	totalBytes := 4 * blocks
 	for first := 0; first < len(values); first += compactStreamRestart {
 		last := min(first+compactStreamRestart, len(values))
-		width := 0
-		previous := values[first]
-		for row := first + 1; row < last; row++ {
-			delta := values[row] - previous
-			zigzag := uint64(delta<<1) ^ uint64(delta>>63)
-			width = max(width, bits.Len64(zigzag))
-			previous = values[row]
-		}
-		totalBytes += 9 + ((last-first-1)*width+7)/8
+		totalBytes += 9 + ((last-first-1)*deltaBlockMaxWidth(values[first:last])+7)/8
 	}
 	data := slices.Grow(s.data[slot][:0], totalBytes)[:totalBytes]
 	clear(data)
-	cursor := 4 * blocks
-	for first := 0; first < len(values); first += compactStreamRestart {
-		last := min(first+compactStreamRestart, len(values))
-		width := 0
-		previous := values[first]
-		for row := first + 1; row < last; row++ {
-			delta := values[row] - previous
-			zigzag := uint64(delta<<1) ^ uint64(delta>>63)
-			width = max(width, bits.Len64(zigzag))
-			previous = values[row]
-		}
-		block := first / compactStreamRestart
-		binary.LittleEndian.PutUint32(data[block*4:], uint32(cursor))
-		blockStart := cursor
-		packedBytes := ((last-first-1)*width + 7) / 8
-		cursor += 9 + packedBytes
-		binary.LittleEndian.PutUint64(data[blockStart:], uint64(values[first]))
-		data[blockStart+8] = byte(width)
-		previous = values[first]
-		for row := first + 1; row < last; row++ {
-			delta := values[row] - previous
-			zigzag := uint64(delta<<1) ^ uint64(delta>>63)
-			compactPutBits(data[blockStart+9:], (row-first-1)*width, width, zigzag)
-			previous = values[row]
-		}
-	}
-	if cursor != len(data) {
+	if writePackedDeltaBlocks(data, values, 4*blocks, 0) != len(data) {
 		panic("compact packed delta sizing drift")
 	}
 	s.data[slot] = data
@@ -701,108 +654,24 @@ func encodeCompactDictionary(values [][]byte) compactStreamEncoding {
 	if len(values) == 0 {
 		return compactStreamEncoding{kind: compactStreamDictionary}
 	}
-	hint := min(len(values), 256)
-	ids := bytemap.NewTable[int](hint)
-	defer ids.Close()
-	rawIDs := make([]int, len(values))
-	dictArena := make([]byte, 0, hint*16)
-	dictOff := make([]int, 1, hint+1)
-	for row, value := range values {
-		if id, ok := ids.Get(value); ok {
-			rawIDs[row] = id
-			continue
-		}
-		id := len(dictOff) - 1
-		ids.Put(value, id)
-		dictArena = append(dictArena, value...)
-		dictOff = append(dictOff, len(dictArena))
-		rawIDs[row] = id
-	}
-	nDict := len(dictOff) - 1
-	order := make([]int, nDict)
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortFunc(order, func(a, b int) int {
-		return bytes.Compare(dictArena[dictOff[a]:dictOff[a+1]], dictArena[dictOff[b]:dictOff[b+1]])
-	})
-	dictionary := make([][]byte, nDict)
-	remap := make([]uint64, nDict)
-	for rank, origID := range order {
-		dictionary[rank] = dictArena[dictOff[origID]:dictOff[origID+1]:dictOff[origID+1]]
-		remap[origID] = uint64(rank)
-	}
-	width := bits.Len(uint(max(0, nDict-1)))
-	data := make([]byte, (len(values)*width+7)/8)
-	for row, rawID := range rawIDs {
-		compactPutBits(data, row*width, width, remap[rawID])
-	}
-	return compactStreamEncoding{
-		kind: compactStreamDictionary, width: uint8(width), count: len(values),
-		data: data, dict: dictionary,
-	}
+	var scratch compactStreamScratch
+	scratch.measureDictionary(values)
+	return scratch.finishDictionary(values)
 }
 
 func encodeCompactFront(values [][]byte) compactStreamEncoding {
-	restarts := (len(values) + compactStreamRestart - 1) / compactStreamRestart
-	data := make([]byte, 4*restarts)
-	var previous []byte
-	for row, value := range values {
-		if row%compactStreamRestart == 0 {
-			binary.LittleEndian.PutUint32(data[(row/compactStreamRestart)*4:], uint32(len(data)))
-			data = appendCompactUvarint(data, uint64(len(value)))
-			data = append(data, value...)
-		} else {
-			prefix := compactCommonPrefix(previous, value)
-			suffix := len(value) - prefix
-			if prefix < 15 && suffix < 15 {
-				data = append(data, byte(prefix<<4|suffix))
-			} else {
-				data = append(data, 0xff)
-				data = appendCompactUvarint(data, uint64(prefix))
-				data = appendCompactUvarint(data, uint64(suffix))
-			}
-			data = append(data, value[prefix:]...)
-		}
-		previous = value
-	}
-	return compactStreamEncoding{kind: compactStreamFront, count: len(values), data: data}
+	var scratch compactStreamScratch
+	return scratch.encodeFront(0, values)
 }
 
 func encodeCompactFOR(values []int64) compactStreamEncoding {
-	lo, hi := values[0], values[0]
-	for _, value := range values[1:] {
-		lo = min(lo, value)
-		hi = max(hi, value)
-	}
-	width := bits.Len64(uint64(hi - lo))
-	data := make([]byte, 8+(len(values)*width+7)/8)
-	binary.LittleEndian.PutUint64(data, uint64(lo))
-	for row, value := range values {
-		compactPutBits(data[8:], row*width, width, uint64(value-lo))
-	}
-	return compactStreamEncoding{
-		kind: compactStreamFOR, width: uint8(width), count: len(values), data: data,
-	}
+	var scratch compactStreamScratch
+	return scratch.encodeFOR(0, values)
 }
 
 func encodeCompactDelta(values []int64) compactStreamEncoding {
-	restarts := (len(values) + compactStreamRestart - 1) / compactStreamRestart
-	data := make([]byte, 4*restarts)
-	var previous int64
-	for row, value := range values {
-		if row%compactStreamRestart == 0 {
-			binary.LittleEndian.PutUint32(data[(row/compactStreamRestart)*4:], uint32(len(data)))
-			var fixed [8]byte
-			binary.LittleEndian.PutUint64(fixed[:], uint64(value))
-			data = append(data, fixed[:]...)
-		} else {
-			delta := value - previous
-			data = appendCompactUvarint(data, uint64(delta<<1)^uint64(delta>>63))
-		}
-		previous = value
-	}
-	return compactStreamEncoding{kind: compactStreamDelta, count: len(values), data: data}
+	var scratch compactStreamScratch
+	return scratch.encodeDelta(0, values)
 }
 
 func encodeCompactDate(values []int32) compactStreamEncoding {
@@ -993,31 +862,7 @@ func (s *compactStreamScratch) encodePrefixIntShapeWithRankContext(
 			data[0], data[1] = 1, byte(first.width)
 		}
 		data[0] |= 4
-		cursor := headerBytes
-		for blockFirst := 0; blockFirst < len(parsed); blockFirst += compactStreamRestart {
-			last := min(blockFirst+compactStreamRestart, len(parsed))
-			width := 0
-			previous := parsed[blockFirst]
-			for row := blockFirst + 1; row < last; row++ {
-				delta := int64(parsed[row] - previous)
-				zigzag := uint64(delta<<1) ^ uint64(delta>>63)
-				width = max(width, bits.Len64(zigzag))
-				previous = parsed[row]
-			}
-			block := blockFirst / compactStreamRestart
-			binary.LittleEndian.PutUint32(data[2+block*4:], uint32(cursor))
-			blockStart := cursor
-			cursor += 9 + ((last-blockFirst-1)*width+7)/8
-			binary.LittleEndian.PutUint64(data[blockStart:], parsed[blockFirst])
-			data[blockStart+8] = byte(width)
-			previous = parsed[blockFirst]
-			for row := blockFirst + 1; row < last; row++ {
-				delta := int64(parsed[row] - previous)
-				zigzag := uint64(delta<<1) ^ uint64(delta>>63)
-				compactPutBits(data[blockStart+9:], (row-blockFirst-1)*width, width, zigzag)
-				previous = parsed[row]
-			}
-		}
+		writePackedDeltaBlocks(data, parsed, headerBytes, 2)
 	} else {
 		data = slices.Grow(s.data[slot][:0], varintBytes)[:varintBytes]
 		clear(data[:headerBytes])

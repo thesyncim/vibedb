@@ -118,6 +118,32 @@ func (dec *fsstDecoder) matchPrefix(src, prefix []byte) bool {
 	return pos == pLen
 }
 
+func (c *TableDictFSSTColumn) forEachBlockLenMask(maskFn func([]byte) uint32, match func(row int, src []byte)) {
+	blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
+	for b := range blocks {
+		baseRow := b * structuralOffsetBlockRows
+		cnt := min(structuralOffsetBlockRows, c.rows-baseRow)
+		lens := c.idx.lens[baseRow : baseRow+cnt]
+		mask := maskFn(lens)
+		if mask == 0 {
+			continue
+		}
+		pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
+		i := 0
+		for mask != 0 {
+			tz := bits.TrailingZeros32(mask)
+			for ; i < tz; i++ {
+				pos += uint32(lens[i])
+			}
+			l := uint32(lens[i])
+			match(baseRow+i, c.data[pos:pos+l])
+			pos += l
+			i++
+			mask &= mask - 1
+		}
+	}
+}
+
 func (c *TableDictFSSTColumn) scanEqual(
 	dst []uint32, needle []byte, dict *TableDict, sc *FSSTFilterScratch, collect bool,
 ) ([]uint32, int, error) {
@@ -160,32 +186,14 @@ func (c *TableDictFSSTColumn) scanEqual(
 		nFirst, nLast := encNeedle[0], encNeedle[nLen-1]
 		if c.idx.lenWidth == 1 && nLen <= 0xFF {
 			targetLen := uint8(nLen)
-			blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
-			for b := range blocks {
-				baseRow := b * structuralOffsetBlockRows
-				cnt := min(structuralOffsetBlockRows, c.rows-baseRow)
-				lens := c.idx.lens[baseRow : baseRow+cnt]
-				mask := fsstBlockLenEqMaskImpl(lens, targetLen)
-				if mask == 0 {
-					continue
-				}
-				pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-				i := 0
-				for mask != 0 {
-					tz := bits.TrailingZeros32(mask)
-					for ; i < tz; i++ {
-						pos += uint32(lens[i])
+			c.forEachBlockLenMask(
+				func(lens []byte) uint32 { return fsstBlockLenEqMaskImpl(lens, targetLen) },
+				func(row int, src []byte) {
+					if src[0] == nFirst && src[nLen-1] == nLast && bytes.Equal(src, encNeedle) {
+						record(row)
 					}
-					s := int(pos)
-					row := c.data[s : s+nLen]
-					if row[0] == nFirst && row[nLen-1] == nLast && bytes.Equal(row, encNeedle) {
-						record(baseRow + i)
-					}
-					pos += uint32(nLen)
-					i++
-					mask &= mask - 1
-				}
-			}
+				},
+			)
 			return dst, hits, nil
 		}
 		for r := range c.rows {
@@ -205,35 +213,17 @@ func (c *TableDictFSSTColumn) scanEqual(
 	firstOK := &sc.firstOK
 	minComp := (len(needle) + fsstMaxSymLen - 1) / fsstMaxSymLen
 	if collect && c.idx.lenWidth == 1 && minComp <= 0xFF {
-		blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
 		minB := uint8(minComp)
-		for b := range blocks {
-			baseRow := b * structuralOffsetBlockRows
-			cnt := min(structuralOffsetBlockRows, c.rows-baseRow)
-			lens := c.idx.lens[baseRow : baseRow+cnt]
-			mask := fsstBlockLenGeMaskImpl(lens, minB)
-			if mask == 0 {
-				continue
-			}
-			pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-			i := 0
-			for mask != 0 {
-				tz := bits.TrailingZeros32(mask)
-				for ; i < tz; i++ {
-					pos += uint32(lens[i])
-				}
-				l := uint32(lens[i])
-				src := c.data[pos : pos+l]
+		c.forEachBlockLenMask(
+			func(lens []byte) uint32 { return fsstBlockLenGeMaskImpl(lens, minB) },
+			func(row int, src []byte) {
 				code := src[0]
 				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
 					c.dec.matchEqual(src, needle) {
-					record(baseRow + i)
+					record(row)
 				}
-				pos += l
-				i++
-				mask &= mask - 1
-			}
-		}
+			},
+		)
 		return dst, hits, nil
 	}
 	for r := range c.rows {
@@ -297,35 +287,17 @@ func (c *TableDictFSSTColumn) FilterPrefixInto(
 	firstOK := &sc.firstOK
 	minComp := (len(prefix) + fsstMaxSymLen - 1) / fsstMaxSymLen
 	if c.idx.lenWidth == 1 && minComp <= 0xFF {
-		blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
 		minB := uint8(minComp)
-		for b := range blocks {
-			baseRow := b * structuralOffsetBlockRows
-			cnt := min(structuralOffsetBlockRows, c.rows-baseRow)
-			lens := c.idx.lens[baseRow : baseRow+cnt]
-			mask := fsstBlockLenGeMaskImpl(lens, minB)
-			if mask == 0 {
-				continue
-			}
-			pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-			i := 0
-			for mask != 0 {
-				tz := bits.TrailingZeros32(mask)
-				for ; i < tz; i++ {
-					pos += uint32(lens[i])
-				}
-				l := uint32(lens[i])
-				src := c.data[pos : pos+l]
+		c.forEachBlockLenMask(
+			func(lens []byte) uint32 { return fsstBlockLenGeMaskImpl(lens, minB) },
+			func(row int, src []byte) {
 				code := src[0]
 				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
 					c.dec.matchPrefix(src, prefix) {
-					dst = append(dst, uint32(baseRow+i))
+					dst = append(dst, uint32(row))
 				}
-				pos += l
-				i++
-				mask &= mask - 1
-			}
-		}
+			},
+		)
 		return dst, nil
 	}
 	for r := range c.rows {
@@ -408,51 +380,40 @@ func (c *TableDictFSSTColumn) FilterInInto(
 			sc.inFirstBM[fb>>6] |= uint64(1) << (uint(fb) & 63)
 			sc.inLastBM[lb>>6] |= uint64(1) << (uint(lb) & 63)
 		}
-		if c.idx.lenWidth == 1 && minL <= 0xFF && maxL <= 0xFF {
-			lo, hi := uint8(minL), uint8(maxL)
-			blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
-			for b := range blocks {
-				baseRow := b * structuralOffsetBlockRows
-				cnt := min(structuralOffsetBlockRows, c.rows-baseRow)
-				lens := c.idx.lens[baseRow : baseRow+cnt]
-				mask := fsstBlockLenRangeMaskImpl(lens, lo, hi)
-				if mask == 0 {
-					continue
-				}
-				pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-				i := 0
-				for mask != 0 {
-					tz := bits.TrailingZeros32(mask)
-					for ; i < tz; i++ {
-						pos += uint32(lens[i])
+		matchIn := func(src []byte) bool {
+			l := len(src)
+			if l < 256 && sc.inLenMask[l>>6]&(uint64(1)<<(uint(l)&63)) == 0 {
+				return false
+			}
+			fb, lb := src[0], src[l-1]
+			if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) == 0 ||
+				sc.inLastBM[lb>>6]&(uint64(1)<<(uint(lb)&63)) == 0 {
+				return false
+			}
+			for k, nl := range sc.inLens {
+				if nl == l && sc.inFirst[k] == fb && sc.inLast[k] == lb {
+					end := sc.inEnds[k]
+					if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
+						return true
 					}
-					l := uint32(lens[i])
-					if l == 0 {
-						if hasEmpty {
-							dst = append(dst, uint32(baseRow+i))
-						}
-					} else if sc.inLenMask[l>>6]&(uint64(1)<<(uint(l)&63)) != 0 {
-						src := c.data[pos : pos+l]
-						fb := src[0]
-						lb := src[l-1]
-						if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) != 0 &&
-							sc.inLastBM[lb>>6]&(uint64(1)<<(uint(lb)&63)) != 0 {
-							for k, nl := range sc.inLens {
-								if nl == int(l) && sc.inFirst[k] == fb && sc.inLast[k] == lb {
-									end := sc.inEnds[k]
-									if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
-										dst = append(dst, uint32(baseRow+i))
-										break
-									}
-								}
-							}
-						}
-					}
-					pos += l
-					i++
-					mask &= mask - 1
 				}
 			}
+			return false
+		}
+		if c.idx.lenWidth == 1 && minL <= 0xFF && maxL <= 0xFF {
+			lo, hi := uint8(minL), uint8(maxL)
+			c.forEachBlockLenMask(
+				func(lens []byte) uint32 { return fsstBlockLenRangeMaskImpl(lens, lo, hi) },
+				func(row int, src []byte) {
+					if len(src) == 0 {
+						if hasEmpty {
+							dst = append(dst, uint32(row))
+						}
+					} else if matchIn(src) {
+						dst = append(dst, uint32(row))
+					}
+				},
+			)
 			return dst, nil
 		}
 		for r := range c.rows {
@@ -467,27 +428,8 @@ func (c *TableDictFSSTColumn) FilterInInto(
 				}
 				continue
 			}
-			if l < minL || l > maxL {
-				continue
-			}
-			if l < 256 && sc.inLenMask[l>>6]&(uint64(1)<<(uint(l)&63)) == 0 {
-				continue
-			}
-			src := c.data[s:e]
-			fb := src[0]
-			lb := src[l-1]
-			if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) == 0 ||
-				sc.inLastBM[lb>>6]&(uint64(1)<<(uint(lb)&63)) == 0 {
-				continue
-			}
-			for k, nl := range sc.inLens {
-				if nl == l && sc.inFirst[k] == fb && sc.inLast[k] == lb {
-					end := sc.inEnds[k]
-					if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
-						dst = append(dst, uint32(r))
-						break
-					}
-				}
+			if l >= minL && l <= maxL && matchIn(c.data[s:e]) {
+				dst = append(dst, uint32(r))
 			}
 		}
 		return dst, nil

@@ -570,6 +570,28 @@ func (v IndexTermLeafView) directBlockAt(
 	return openIndexTermLeafDirectBlock(v.encoded, position, count)
 }
 
+func (v IndexTermLeafView) makeGlobalDirectBlock(kind byte, base uint32, position int, count uint16, length int) IndexTermLeafDirectBlockView {
+	switch kind {
+	case indexTermLeafDirect1SameRow:
+		return IndexTermLeafDirectBlockView{
+			payload: v.encoded[position : position+2],
+			base:    base, count: count, kind: kind, row: v.globalRow,
+		}
+	case indexTermLeafDirectN1SameMask:
+		return IndexTermLeafDirectBlockView{
+			payload: v.encoded[position : position+9],
+			base:    base, count: count, kind: kind, chunk: v.globalChunk, mask: v.globalMask,
+		}
+	default:
+		end := position + length
+		return IndexTermLeafDirectBlockView{
+			payload: v.encoded[position:end:end],
+			base:    base, count: count, kind: kind,
+			chunk: v.globalChunk, row: v.globalRow, mask: v.globalMask,
+		}
+	}
+}
+
 // GlobalDirectBlock returns the leaf-wide ordered direct column when present.
 func (v IndexTermLeafView) GlobalDirectBlock() (
 	IndexTermLeafDirectBlockView,
@@ -579,30 +601,7 @@ func (v IndexTermLeafView) GlobalDirectBlock() (
 	if !ok {
 		return IndexTermLeafDirectBlockView{}, false
 	}
-	if kind == indexTermLeafDirect1SameRow {
-		return IndexTermLeafDirectBlockView{
-			payload: v.encoded[position : position+2],
-			base:    base, count: v.termCount, kind: kind,
-			row: v.globalRow,
-		}, true
-	}
-	if kind == indexTermLeafDirectN1SameMask {
-		return IndexTermLeafDirectBlockView{
-			payload: v.encoded[position : position+9],
-			base:    base, count: v.termCount, kind: kind,
-			chunk: v.globalChunk, mask: v.globalMask,
-		}, true
-	}
-	end := position + int(v.termCount)*bytesPerPosting
-	return IndexTermLeafDirectBlockView{
-		payload: v.encoded[position:end:end],
-		base:    base,
-		count:   v.termCount,
-		kind:    kind,
-		chunk:   v.globalChunk,
-		row:     v.globalRow,
-		mask:    v.globalMask,
-	}, true
+	return v.makeGlobalDirectBlock(kind, base, position, v.termCount, int(v.termCount)*bytesPerPosting), true
 }
 
 // OnlyDirectBlock returns the single term's direct posting run without
@@ -631,30 +630,10 @@ func (v IndexTermLeafView) globalDirectElementAt(
 	if !ok {
 		return IndexTermLeafDirectBlockView{}, 0, false
 	}
-	if kind == indexTermLeafDirect1SameRow {
-		return IndexTermLeafDirectBlockView{
-			payload: v.encoded[position : position+2],
-			base:    base + uint32(index), count: 1, kind: kind,
-			row: v.globalRow,
-		}, position, true
+	if kind != indexTermLeafDirect1SameRow && kind != indexTermLeafDirectN1SameMask {
+		position += index * bytesPerPosting
 	}
-	if kind == indexTermLeafDirectN1SameMask {
-		return IndexTermLeafDirectBlockView{
-			payload: v.encoded[position : position+9],
-			base:    base + uint32(index), count: 1, kind: kind,
-			chunk: v.globalChunk, mask: v.globalMask,
-		}, position, true
-	}
-	position += index * bytesPerPosting
-	return IndexTermLeafDirectBlockView{
-		payload: v.encoded[position : position+bytesPerPosting],
-		base:    base + uint32(index),
-		count:   1,
-		kind:    kind,
-		chunk:   v.globalChunk,
-		row:     v.globalRow,
-		mask:    v.globalMask,
-	}, position, true
+	return v.makeGlobalDirectBlock(kind, base+uint32(index), position, 1, bytesPerPosting), position, true
 }
 
 func (v IndexTermLeafView) globalDirectLayout() (

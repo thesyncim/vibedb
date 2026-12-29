@@ -444,6 +444,23 @@ func segmentedTabletRouterEncodeLeafHandle(
 	copy(dst[14:18], zone[:])
 }
 
+func tabletAnchorHandleExtentClass(length uint32) int {
+	switch length {
+	case 4 << 10:
+		return 0
+	case 8 << 10:
+		return 1
+	case 16 << 10:
+		return 2
+	case 32 << 10:
+		return 3
+	case 64 << 10:
+		return 4
+	default:
+		return -1
+	}
+}
+
 func segmentedTabletRouterEncodeAnchorRef(dst []byte, ref PageRef) {
 	segmentedTabletRouterPutUint48(dst, ref.Offset>>12)
 	segmentedTabletRouterPutUint48(dst[6:], ref.Generation)

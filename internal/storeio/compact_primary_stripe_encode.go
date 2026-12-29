@@ -272,6 +272,75 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 	return buildPreparedCompactPrimaryStripePayloadRowsWithDict(rowCount, builder, nil)
 }
 
+func packShapeCodesAndOrder(
+	counts, shapeEnds, shapeOrder []uint16,
+	shapeCodes []byte,
+	rowCount, outShapeCount, shapeWidth int,
+	rowShape func(row int) int,
+) (countsOut, endsOut, orderOut []uint16, codesOut []byte) {
+	shapeCodeBytes := (rowCount*shapeWidth + 7) / 8
+	counts = slices.Grow(counts[:0], outShapeCount)[:outShapeCount]
+	clear(counts)
+	shapeCodes = slices.Grow(shapeCodes[:0], shapeCodeBytes)[:shapeCodeBytes]
+	clear(shapeCodes)
+	for row := range rowCount {
+		s := rowShape(row)
+		if s < 0 {
+			compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(outShapeCount))
+			continue
+		}
+		compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(s))
+		counts[s]++
+	}
+	shapeEnds = slices.Grow(shapeEnds[:0], outShapeCount)[:outShapeCount]
+	rowsWithShape := uint16(0)
+	for s := range outShapeCount {
+		rowsWithShape += counts[s]
+		shapeEnds[s] = rowsWithShape
+	}
+	shapeOrder = slices.Grow(shapeOrder[:0], int(rowsWithShape))[:rowsWithShape]
+	for s := range outShapeCount {
+		if s == 0 {
+			counts[s] = 0
+		} else {
+			counts[s] = shapeEnds[s-1]
+		}
+	}
+	for row := range rowCount {
+		s := rowShape(row)
+		if s >= 0 {
+			shapeOrder[counts[s]] = uint16(row)
+			counts[s]++
+		}
+	}
+	return counts, shapeEnds, shapeOrder, shapeCodes
+}
+
+func appendShapeRankTable(
+	payload []byte,
+	counts []uint16,
+	shapeCodes []byte,
+	rowCount, outShapeCount, shapeWidth, restarts int,
+) []byte {
+	clear(counts)
+	for block := range restarts {
+		for s := range outShapeCount {
+			var enc [2]byte
+			binary.LittleEndian.PutUint16(enc[:], counts[s])
+			payload = append(payload, enc[:]...)
+		}
+		first := block * compactStreamRestart
+		last := min(first+compactStreamRestart, rowCount)
+		for row := first; row < last; row++ {
+			s := int(compactReadBits(shapeCodes, row*shapeWidth, shapeWidth))
+			if s < outShapeCount {
+				counts[s]++
+			}
+		}
+	}
+	return payload
+}
+
 func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	rowCount int,
 	builder *UnifiedPrimaryLeafBuilder,
@@ -406,46 +475,14 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		}
 		return int(scratch.shapeRemap[shape])
 	}
-	scratch.counts = slices.Grow(scratch.counts[:0], outShapeCount)[:outShapeCount]
-	clear(scratch.counts)
+	var shapeEnds, shapeOrder []uint16
+	var shapeCodes []byte
+	scratch.counts, shapeEnds, shapeOrder, shapeCodes = packShapeCodesAndOrder(
+		scratch.counts, scratch.shapeEnds, scratch.shapeOrder, scratch.shapeCodes,
+		rowCount, outShapeCount, shapeWidth, rowOutShape,
+	)
 	counts = scratch.counts
-	scratch.shapeCodes = slices.Grow(scratch.shapeCodes[:0], shapeCodeBytes)[:shapeCodeBytes]
-	clear(scratch.shapeCodes)
-	shapeCodes := scratch.shapeCodes
-	for row := range rowCount {
-		shape := rowOutShape(row)
-		if shape < 0 {
-			compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(outShapeCount))
-			continue
-		}
-		compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(shape))
-		counts[shape]++
-	}
-	scratch.shapeEnds = slices.Grow(scratch.shapeEnds[:0], outShapeCount)[:outShapeCount]
-	shapeEnds := scratch.shapeEnds
-	rowsWithShape := uint16(0)
-	for shape := range outShapeCount {
-		rowsWithShape += counts[shape]
-		shapeEnds[shape] = rowsWithShape
-	}
-	scratch.shapeOrder = slices.Grow(
-		scratch.shapeOrder[:0], int(rowsWithShape),
-	)[:rowsWithShape]
-	shapeOrder := scratch.shapeOrder
-	for shape := range outShapeCount {
-		if shape == 0 {
-			counts[shape] = 0
-		} else {
-			counts[shape] = shapeEnds[shape-1]
-		}
-	}
-	for row := range rowCount {
-		shape := rowOutShape(row)
-		if shape >= 0 {
-			shapeOrder[counts[shape]] = uint16(row)
-			counts[shape]++
-		}
-	}
+	scratch.shapeEnds, scratch.shapeOrder, scratch.shapeCodes = shapeEnds, shapeOrder, shapeCodes
 
 	scratch.streamValues = slices.Grow(
 		scratch.streamValues[:0], rowCount,
@@ -529,22 +566,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	}
 	payload = append(payload, shapeCodes...)
 
-	clear(scratch.counts)
-	for block := 0; block < restarts; block++ {
-		for shape := range outShapeCount {
-			var encoded [2]byte
-			binary.LittleEndian.PutUint16(encoded[:], counts[shape])
-			payload = append(payload, encoded[:]...)
-		}
-		first := block * compactStreamRestart
-		last := min(first+compactStreamRestart, rowCount)
-		for row := first; row < last; row++ {
-			shape := int(compactReadBits(shapeCodes, row*shapeWidth, shapeWidth))
-			if shape < outShapeCount {
-				counts[shape]++
-			}
-		}
-	}
+	payload = appendShapeRankTable(payload, scratch.counts, shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)
 
 	shapeDataStart := len(payload)
 	hasStructural := false
@@ -743,12 +765,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 			if bulkSlot != nil && hole < 64 {
 				if stream.kind == compactStreamStructural && len(stream.data) >= structuralHdrLen && StructuralKind(stream.data[3]) == StructuralFSST {
 					if hdr, ok := fsstSerializedHeader(stream.data); ok {
-						for len(bulkSlot.hints) <= hole {
-							bulkSlot.hints = append(bulkSlot.hints, nil)
-						}
-						if !bytes.Equal(bulkSlot.hints[hole], hdr) {
-							bulkSlot.hints[hole] = append(bulkSlot.hints[hole][:0], hdr...)
-						}
+						setFSSTHint(&bulkSlot.hints, hole, hdr)
 						bulkSlot.skipMask &^= uint64(1) << uint(hole)
 					}
 				} else if stream.kind != compactStreamStructural && len(shapeRows) >= 32 {
@@ -756,12 +773,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 				}
 			} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
 				if hdr, ok := fsstSerializedHeader(stream.data); ok {
-					for len(scratch.bulkFSSTHints) <= hole {
-						scratch.bulkFSSTHints = append(scratch.bulkFSSTHints, nil)
-					}
-					if !bytes.Equal(scratch.bulkFSSTHints[hole], hdr) {
-						scratch.bulkFSSTHints[hole] = append(scratch.bulkFSSTHints[hole][:0], hdr...)
-					}
+					setFSSTHint(&scratch.bulkFSSTHints, hole, hdr)
 				}
 			}
 			if len(shapeRows) >= vccMinShapeRows {
@@ -820,6 +832,15 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		}
 	}
 	return payload, nil
+}
+
+func setFSSTHint(hints *[][]byte, hole int, hdr []byte) {
+	for len(*hints) <= hole {
+		*hints = append(*hints, nil)
+	}
+	if !bytes.Equal((*hints)[hole], hdr) {
+		(*hints)[hole] = append((*hints)[hole][:0], hdr...)
+	}
 }
 
 func appendZeroBytes(dst []byte, n int) []byte {

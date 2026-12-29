@@ -205,6 +205,34 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 	}, out, true, nil
 }
 
+func readShapeStreamAt(entry compactPrimaryShapeView, dict *TableDict, hole int, hasVCC1 bool, refs *[vccMaxRefHoles]compactStreamView) (stream compactStreamView, offset int, ok bool) {
+	raw := entry.streamRaw
+	for at := 0; at <= hole; at++ {
+		st, admitted := admittedCompactStreamWithDict(raw, dict)
+		if !admitted {
+			return compactStreamView{}, 0, false
+		}
+		if hasVCC1 && at < vccMaxRefHoles {
+			refs[at] = st
+		}
+		if at == hole {
+			return st, offset, true
+		}
+		offset += st.encoded
+		raw = raw[st.encoded:]
+	}
+	return compactStreamView{}, 0, false
+}
+
+func appendUniquePatchGroup(groups []compactPrimaryStreamPatch, shape, hole uint16) []compactPrimaryStreamPatch {
+	for _, g := range groups {
+		if g.shape == shape && g.hole == hole {
+			return groups
+		}
+	}
+	return append(groups, compactPrimaryStreamPatch{shape: shape, hole: hole})
+}
+
 // PatchCompactPrimaryStripeReplacements is the exact existing-row COW fast
 // path for compact stripes. Every replacement must retain its admitted JSON
 // shape and change at most one scalar hole. Each affected shape/hole column is
@@ -296,23 +324,11 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				end <= start || end > len(replacement.Value) {
 				return nil, false, nil
 			}
-			streamRaw := candidate.streamRaw
-			var oldStream compactStreamView
 			var oldRefs [vccMaxRefHoles]compactStreamView
 			hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
-			for at := 0; at <= hole; at++ {
-				stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-				if !admitted {
-					return nil, false, corrupt("certified source stream")
-				}
-				if hasVCC1Flag && at < vccMaxRefHoles {
-					oldRefs[at] = stream
-				}
-				if at == hole {
-					oldStream = stream
-					break
-				}
-				streamRaw = streamRaw[stream.encoded:]
+			oldStream, _, admitted := readShapeStreamAt(candidate, v.dict, hole, hasVCC1Flag, &oldRefs)
+			if !admitted {
+				return nil, false, corrupt("certified source stream")
 			}
 			baseBytes := len(patch.patchHeap)
 			oldLength := replacement.ScalarPatch.oldBodyLength()
@@ -437,21 +453,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 
 	patch.patchGroups = patch.patchGroups[:0]
 	for _, modification := range patch.patchMods {
-		found := false
-		for _, group := range patch.patchGroups {
-			if group.shape == modification.shape && group.hole == modification.hole {
-				found = true
-				break
-			}
-		}
-		if !found {
-			patch.patchGroups = append(
-				patch.patchGroups,
-				compactPrimaryStreamPatch{
-					shape: modification.shape, hole: modification.hole,
-				},
-			)
-		}
+		patch.patchGroups = appendUniquePatchGroup(patch.patchGroups, modification.shape, modification.hole)
 	}
 	hasVCC1Source := v.payload[11]&compactPrimaryHasVCC1 != 0
 	var vccExpandedMask uint64
@@ -517,18 +519,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				vccExpandedMask |= 1 << uint(s)
 			}
 			for h := range entry.template.holes {
-				seen := false
-				for _, g := range patch.patchGroups {
-					if g.shape == m.shape && int(g.hole) == h {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					patch.patchGroups = append(patch.patchGroups, compactPrimaryStreamPatch{
-						shape: m.shape, hole: uint16(h),
-					})
-				}
+				patch.patchGroups = appendUniquePatchGroup(patch.patchGroups, m.shape, uint16(h))
 			}
 		}
 	}
@@ -567,23 +558,9 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		if templateBytes < 0 || compactPrimaryShapeHeader+templateBytes > len(v.shapeData)-shapeOffset {
 			return nil, false, corrupt("group template bounds")
 		}
-		streamRaw := entry.streamRaw
-		oldStreamOffset := 0
-		var oldStream compactStreamView
-		for hole := 0; hole <= int(group.hole); hole++ {
-			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-			if !admitted {
-				return nil, false, corrupt("group stream")
-			}
-			if hasVCC1Source && hole < vccMaxRefHoles {
-				oldShapeRefs[hole] = stream
-			}
-			if hole == int(group.hole) {
-				oldStream = stream
-				break
-			}
-			oldStreamOffset += stream.encoded
-			streamRaw = streamRaw[stream.encoded:]
+		oldStream, oldStreamOffset, admitted := readShapeStreamAt(entry, v.dict, int(group.hole), hasVCC1Source, &oldShapeRefs)
+		if !admitted {
+			return nil, false, corrupt("group stream")
 		}
 		group.offset = v.shapeStart + shapeOffset + compactPrimaryShapeHeader +
 			templateBytes + oldStreamOffset
@@ -754,35 +731,33 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		if hasVCC1Source {
 			// Keep compactPrimaryHasVCC1 if any replanned OR untouched shape still
 			// contains a CrossDelta/CrossFD stream.
-			if !patchHasVCC1 {
-				for s := range v.shapeCount {
-					se, ok := v.shapeEntry(s)
-					if !ok {
+			for s := range v.shapeCount {
+				if patchHasVCC1 {
+					break
+				}
+				se, ok := v.shapeEntry(s)
+				if !ok {
+					continue
+				}
+				sr := se.streamRaw
+				for h := range se.template.holes {
+					st, adm := admittedCompactStreamWithDict(sr, v.dict)
+					if !adm {
+						break
+					}
+					sr = sr[st.encoded:]
+					if st.kind != compactStreamCrossDelta && st.kind != compactStreamCrossFD {
 						continue
 					}
-					sr := se.streamRaw
-					for h := range se.template.holes {
-						st, adm := admittedCompactStreamWithDict(sr, v.dict)
-						if !adm {
-							break
-						}
-						sr = sr[st.encoded:]
-						replanned := false
-						for _, g := range patch.patchGroups {
-							if int(g.shape) == s && int(g.hole) == h {
-								replanned = true
-								break
-							}
-						}
-						if replanned {
-							continue
-						}
-						if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-							patchHasVCC1 = true
+					replanned := false
+					for _, g := range patch.patchGroups {
+						if int(g.shape) == s && int(g.hole) == h {
+							replanned = true
 							break
 						}
 					}
-					if patchHasVCC1 {
+					if !replanned {
+						patchHasVCC1 = true
 						break
 					}
 				}

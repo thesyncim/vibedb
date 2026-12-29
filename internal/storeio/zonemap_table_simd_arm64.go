@@ -2,10 +2,7 @@
 
 package storeio
 
-import (
-	"math/bits"
-	"simd/archsimd"
-)
+import "simd/archsimd"
 
 var (
 	vzmFilterIntRangeImpl   = vzmFilterIntRangeNEON
@@ -17,8 +14,6 @@ var (
 	vzmFilterIsNullImpl     = vzmFilterIsNullScalar
 	vzmFilterNotNullImpl    = vzmFilterNotNullScalar
 )
-
-func bitsTrailingZeros64(x uint64) int { return bits.TrailingZeros64(x) }
 
 func vzmEmit4x2(out []uint32, i int, m0, m1, m2, m3 archsimd.Int64x2, emit func(int)) []uint32 {
 	any := m0.Or(m1).Or(m2.Or(m3))
@@ -58,14 +53,6 @@ func vzmFilterIntEqNEON(mins, maxs []int64, blooms []uint64, target int64, mask 
 	}
 	n := len(mins)
 	return filterLeafZonesIntEqNEON(mins, maxs[:n], blooms[:n], target, mask, out)
-}
-
-func vzmOrMasks(masks []uint64) uint64 {
-	var u uint64
-	for _, m := range masks {
-		u |= m
-	}
-	return u
 }
 
 func vzmFilterIntInNEON(mins, maxs []int64, blooms []uint64, envMin, envMax int64, vals []int64, masks []uint64, out []uint32) []uint32 {

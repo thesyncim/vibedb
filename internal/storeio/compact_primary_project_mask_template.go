@@ -143,6 +143,90 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 	return idx
 }
 
+func scanMaskMemberKey(static, ends []byte, pos, end, h, hEnd int) (kStart, kEnd, valPos int, ok bool) {
+	if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+		return 0, 0, 0, false
+	}
+	if static[pos] != '"' {
+		return 0, 0, 0, false
+	}
+	kStart = pos + 1
+	pos++
+	for pos < end {
+		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+			return 0, 0, 0, false
+		}
+		ch := static[pos]
+		if ch == '\\' || ch < 0x20 {
+			return 0, 0, 0, false
+		}
+		if ch == '"' {
+			break
+		}
+		pos++
+	}
+	if pos >= end || static[pos] != '"' {
+		return 0, 0, 0, false
+	}
+	kEnd = pos
+	pos = skipMaskWS(static, pos+1)
+	if pos >= end || static[pos] != ':' {
+		return 0, 0, 0, false
+	}
+	return kStart, kEnd, pos + 1, true
+}
+
+func scanMaskNestedValue(static, ends []byte, pos, end, h, hEnd int) (nextPos, nextH int, ok bool) {
+	depth := 0
+	for pos < end {
+		for h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
+			if depth == 0 {
+				return 0, 0, false
+			}
+			h++
+		}
+		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) < pos {
+			return 0, 0, false
+		}
+		switch static[pos] {
+		case '"':
+			pos++
+			for pos < end {
+				if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+					return 0, 0, false
+				}
+				sc := static[pos]
+				if sc == '\\' {
+					pos += 2
+					continue
+				}
+				if sc == '"' {
+					pos++
+					break
+				}
+				pos++
+			}
+		case '{', '[':
+			depth++
+			pos++
+		case '}', ']':
+			if depth == 0 {
+				return pos, h, true
+			}
+			depth--
+			pos++
+		case ',':
+			if depth == 0 {
+				return pos, h, true
+			}
+			pos++
+		default:
+			pos++
+		}
+	}
+	return 0, 0, false
+}
+
 // resolveTemplateSubfield looks up top-level member subKey inside a nested
 // JSON object template span static[m.valStart:m.valEnd) over holes
 // [m.holeStart, m.holeEnd). Returns maskSubNone on any non-object, escape,
@@ -166,11 +250,7 @@ func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey s
 			return maskSubNone, CompactPointValue{}, 0
 		}
 		if static[pos] == '}' {
-			if h != hEnd {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			after := skipMaskWS(static, pos+1)
-			if after != end {
+			if h != hEnd || skipMaskWS(static, pos+1) != end {
 				return maskSubNone, CompactPointValue{}, 0
 			}
 			if !found {
@@ -178,37 +258,12 @@ func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey s
 			}
 			return foundKind, foundConst, foundHole
 		}
-		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+		kStart, kEnd, vPos, ok := scanMaskMemberKey(static, ends, pos, end, h, hEnd)
+		if !ok {
 			return maskSubNone, CompactPointValue{}, 0
 		}
-		if static[pos] != '"' {
-			return maskSubNone, CompactPointValue{}, 0
-		}
-		kStart := pos + 1
-		pos++
-		for pos < end {
-			if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			ch := static[pos]
-			if ch == '\\' || ch < 0x20 {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			if ch == '"' {
-				break
-			}
-			pos++
-		}
-		if pos >= end || static[pos] != '"' {
-			return maskSubNone, CompactPointValue{}, 0
-		}
-		keyMatch := byteview.String(static[kStart:pos]) == subKey
-		pos++
-		pos = skipMaskWS(static, pos)
-		if pos >= end || static[pos] != ':' {
-			return maskSubNone, CompactPointValue{}, 0
-		}
-		pos++
+		keyMatch := byteview.String(static[kStart:kEnd]) == subKey
+		pos = vPos
 		vStart := pos
 		vHoleStart := h
 		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
@@ -227,60 +282,8 @@ func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey s
 				foundHole = uint16(vHoleStart)
 			}
 		} else {
-			depth := 0
-			for pos < end {
-				for h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
-					if depth == 0 {
-						return maskSubNone, CompactPointValue{}, 0
-					}
-					h++
-				}
-				if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) < pos {
-					return maskSubNone, CompactPointValue{}, 0
-				}
-				ch := static[pos]
-				switch ch {
-				case '"':
-					pos++
-					for pos < end {
-						if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-							return maskSubNone, CompactPointValue{}, 0
-						}
-						sc := static[pos]
-						if sc == '\\' {
-							pos += 2
-							continue
-						}
-						if sc == '"' {
-							pos++
-							break
-						}
-						pos++
-					}
-					continue
-				case '{', '[':
-					depth++
-					pos++
-					continue
-				case '}', ']':
-					if depth == 0 {
-						goto subValDone
-					}
-					depth--
-					pos++
-					continue
-				case ',':
-					if depth == 0 {
-						goto subValDone
-					}
-					pos++
-					continue
-				default:
-					pos++
-				}
-			}
-		subValDone:
-			if depth != 0 || pos >= end {
+			pos, h, ok = scanMaskNestedValue(static, ends, pos, end, h, hEnd)
+			if !ok {
 				return maskSubNone, CompactPointValue{}, 0
 			}
 			if keyMatch {
@@ -305,11 +308,7 @@ func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey s
 			continue
 		}
 		if static[pos] == '}' {
-			if h != hEnd {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			after := skipMaskWS(static, pos+1)
-			if after != end {
+			if h != hEnd || skipMaskWS(static, pos+1) != end {
 				return maskSubNone, CompactPointValue{}, 0
 			}
 			if !found {
@@ -357,38 +356,11 @@ func (dst *maskShapeTemplate) parse(tpl *compactPrimaryTemplateView) bool {
 		if len(dst.members) >= maxMaskProjectMembers {
 			return false
 		}
-		// Reject holes positioned before or inside the member key.
-		if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+		keyStart, keyEnd, vPos, ok := scanMaskMemberKey(static, ends, pos, len(static), h, holes)
+		if !ok {
 			return false
 		}
-		if static[pos] != '"' {
-			return false
-		}
-		keyStart := pos + 1
-		pos++
-		for pos < len(static) {
-			if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-				return false
-			}
-			ch := static[pos]
-			if ch == '\\' || ch < 0x20 {
-				return false
-			}
-			if ch == '"' {
-				break
-			}
-			pos++
-		}
-		if pos >= len(static) || static[pos] != '"' {
-			return false
-		}
-		keyEnd := pos
-		pos++
-		pos = skipMaskWS(static, pos)
-		if pos >= len(static) || static[pos] != ':' {
-			return false
-		}
-		pos++
+		pos = vPos
 		// Advance hole pointer check: hole may sit immediately after ':'.
 		valStart := uint32(pos)
 		holeStart := h
@@ -407,62 +379,8 @@ func (dst *maskShapeTemplate) parse(tpl *compactPrimaryTemplateView) bool {
 				return false
 			}
 		} else {
-			// Static literal or nested object/array value.
-			depth := 0
-			for pos < len(static) {
-				// Holes inside nested values must be at value positions.
-				for h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
-					if depth == 0 {
-						return false
-					}
-					h++
-				}
-				if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) < pos {
-					return false
-				}
-				ch := static[pos]
-				switch ch {
-				case '"':
-					pos++
-					for pos < len(static) {
-						if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-							return false
-						}
-						sc := static[pos]
-						if sc == '\\' {
-							pos += 2
-							continue
-						}
-						if sc == '"' {
-							pos++
-							break
-						}
-						pos++
-					}
-					continue
-				case '{', '[':
-					depth++
-					pos++
-					continue
-				case '}', ']':
-					if depth == 0 {
-						goto memberDone
-					}
-					depth--
-					pos++
-					continue
-				case ',':
-					if depth == 0 {
-						goto memberDone
-					}
-					pos++
-					continue
-				default:
-					pos++
-				}
-			}
-		memberDone:
-			if depth != 0 || pos >= len(static) || (static[pos] != ',' && static[pos] != '}') {
+			pos, h, ok = scanMaskNestedValue(static, ends, pos, len(static), h, holes)
+			if !ok || (static[pos] != ',' && static[pos] != '}') {
 				return false
 			}
 			endTrim := pos

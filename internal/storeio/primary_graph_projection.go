@@ -97,6 +97,31 @@ func (c *PrimaryGraphCursor) VisitProjectedMatch(
 	)
 }
 
+func (v *CompactPrimaryStripeView) decodeProjectionField(
+	meta *UnifiedProjectionShapeWorkspace,
+	shape, row, rowOrdinal int,
+	resolver *UnifiedHoleResolver,
+	stream *UnifiedProjectionStreamWorkspace,
+	vcc *compactProjectionVCCState,
+	valueScratch []byte,
+	out *UnifiedProjectionField,
+) ([]byte, bool) {
+	switch {
+	case meta.union:
+		return v.compactProjectionUnionFieldAt(shape, rowOrdinal, resolver, stream, valueScratch, out)
+	case meta.raw:
+		return compactProjectionRawFieldAt(rowOrdinal, resolver, stream, valueScratch, out)
+	case stream.hole == UnifiedHoleAbsent:
+		*out = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
+		return valueScratch, true
+	}
+	coord := stream.view.shapeCoordinate(row, rowOrdinal)
+	if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
+		return v.projectionVCCFieldAt(shape, &stream.view, coord, vcc, valueScratch, out)
+	}
+	return stream.view.projectionFieldAt(coord, valueScratch, out, &stream.state)
+}
+
 // VisitProjectedMatchWithReserve is VisitProjectedMatch with one optional
 // callback for lazily growing the caller-owned fallback reconstruction buffer.
 // The ordinary entry point remains a thin wrapper for storage callers that do
@@ -328,83 +353,38 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 							}
 						} else {
 							valueScratch = valueScratch[:0]
-							for field := 0; field < filterCount; field++ {
-								stream := &streamWork[base+field]
-								var fieldOK bool
-								if meta.union {
-									valueScratch, fieldOK = c.leaf.compactProjectionUnionFieldAt(
-										shape, rowOrdinal, &f.resolvers[field], stream, valueScratch, &fields[field],
+							decodeFields := func(from, to int) error {
+								for field := from; field < to; field++ {
+									var fieldOK bool
+									valueScratch, fieldOK = c.leaf.decodeProjectionField(
+										meta, shape, row, rowOrdinal, &f.resolvers[field],
+										&streamWork[base+field], &vcc, valueScratch, &fields[field],
 									)
-								} else if meta.raw {
-									valueScratch, fieldOK = compactProjectionRawFieldAt(
-										rowOrdinal, &f.resolvers[field], stream, valueScratch, &fields[field],
-									)
-								} else if stream.hole == UnifiedHoleAbsent {
-									fields[field] = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
-									continue
-								} else if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-									valueScratch, fieldOK = c.leaf.projectionVCCFieldAt(
-										shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
-									)
-								} else {
-									valueScratch, fieldOK = stream.view.projectionFieldAt(
-										stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
-										&fields[field], &stream.state,
-									)
-								}
-								if !fieldOK {
-									accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-									if !handled && err == nil {
-										c.Close()
-										return false, false, valueScratch, nil
+									if !fieldOK {
+										var fbErr error
+										accepted, handled, fbErr = fallbackRow(row, ordinal, PageRef{})
+										return fbErr
 									}
-									break
 								}
+								return nil
 							}
-							if !handled && err == nil {
+							if err = decodeFields(0, filterCount); err == nil && !handled &&
+								len(fields) >= filterCount {
 								if match == nil {
 									accepted = true
 								} else {
 									accepted, err = match(ordinal, fields[:filterCount])
 								}
 								if err == nil && accepted {
-									for field := filterCount; field < fieldCount; field++ {
-										stream := &streamWork[base+field]
-										var fieldOK bool
-										if meta.union {
-											valueScratch, fieldOK = c.leaf.compactProjectionUnionFieldAt(
-												shape, rowOrdinal, &f.resolvers[field], stream, valueScratch, &fields[field],
-											)
-										} else if meta.raw {
-											valueScratch, fieldOK = compactProjectionRawFieldAt(
-												rowOrdinal, &f.resolvers[field], stream, valueScratch, &fields[field],
-											)
-										} else if stream.hole == UnifiedHoleAbsent {
-											fields[field] = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
-											continue
-										} else if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-											valueScratch, fieldOK = c.leaf.projectionVCCFieldAt(
-												shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
-											)
-										} else {
-											valueScratch, fieldOK = stream.view.projectionFieldAt(
-												stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
-												&fields[field], &stream.state,
-											)
-										}
-										if !fieldOK {
-											accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-											if !handled && err == nil {
-												c.Close()
-												return false, false, valueScratch, nil
-											}
-											break
-										}
-									}
+									err = decodeFields(filterCount, fieldCount)
 								}
 								if err == nil && !handled && accepted {
 									err = visit(ordinal, fields[:fieldCount])
 								}
+							}
+							if !handled && err == nil && !accepted && match == nil {
+								c.Close()
+								return false, false, valueScratch, nil
 							}
 						}
 					}
@@ -513,48 +493,12 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 		base := shape * len(resolvers)
 		valueScratch = valueScratch[:0]
 		for field := range resolvers {
-			stream := &streamWork[base+field]
-			if shapeWork[shape].union {
-				var ok bool
-				valueScratch, ok = v.compactProjectionUnionFieldAt(
-					shape, ordinal, &resolvers[field], stream, valueScratch, &fields[field],
-				)
-				if !ok {
-					return false, false, valueScratch, nil
-				}
-				continue
-			}
-			if shapeWork[shape].raw {
-				var ok bool
-				valueScratch, ok = compactProjectionRawFieldAt(
-					ordinal, &resolvers[field], stream, valueScratch, &fields[field],
-				)
-				if !ok {
-					return false, false, valueScratch, nil
-				}
-				continue
-			}
-			if stream.hole == UnifiedHoleAbsent {
-				fields[field] = UnifiedProjectionField{
-					Kind: UnifiedProjectionFieldMissing,
-				}
-				continue
-			}
 			var ok bool
-			coord := stream.view.shapeCoordinate(row, ordinal)
-			if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-				valueScratch, ok = v.projectionVCCFieldAt(
-					shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
-				)
-			} else {
-				valueScratch, ok = stream.view.projectionFieldAt(
-					coord, valueScratch, &fields[field], &stream.state,
-				)
-			}
+			valueScratch, ok = v.decodeProjectionField(
+				&shapeWork[shape], shape, row, ordinal, &resolvers[field],
+				&streamWork[base+field], &vcc, valueScratch, &fields[field],
+			)
 			if !ok {
-				// Native and dictionary fields do not touch valueScratch. The
-				// remaining codecs are bounded by projectionFieldAt and
-				// decline before appendValue can invalidate an earlier view.
 				return false, false, valueScratch, nil
 			}
 		}

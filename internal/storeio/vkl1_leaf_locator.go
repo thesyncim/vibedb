@@ -135,60 +135,11 @@ func (m *vkl1LeafModel) predict(val uint64, count int) int {
 	return int(p)
 }
 
-func vkl1ParseDecimal8(v uint64) (uint64, bool) {
-	if (v&0xf0f0f0f0f0f0f0f0) != 0x3030303030303030 ||
-		(((v&0x0f0f0f0f0f0f0f0f)+0x0606060606060606)&0x1010101010101010) != 0 {
-		return 0, false
-	}
-	v &= 0x0f0f0f0f0f0f0f0f
-	v = (v*10 + (v >> 8)) & 0x00ff00ff00ff00ff
-	v = (v*100 + (v >> 16)) & 0x0000ffff0000ffff
-	v = (v*10000 + (v >> 32)) & 0x00000000ffffffff
-	return v, true
-}
-
 func vkl1ParseDecimal(s []byte) (uint64, bool) {
-	n := len(s)
-	if n == 8 {
-		return vkl1ParseDecimal8(binary.LittleEndian.Uint64(s))
-	}
-	if n == 0 || n > 8 {
-		return vkl1ParseDecimalLong(s)
-	}
-	var acc uint64
-	for _, c := range s {
-		d := c - '0'
-		if d > 9 {
-			return 0, false
-		}
-		acc = acc*10 + uint64(d)
-	}
-	return acc, true
-}
-
-func vkl1ParseDecimalLong(s []byte) (uint64, bool) {
-	n := len(s)
-	if n == 0 || n > vkl1MaxDecimalDigits {
+	if len(s) > vkl1MaxDecimalDigits {
 		return 0, false
 	}
-	var acc uint64
-	i := 0
-	for i+8 <= n {
-		chunk, ok := vkl1ParseDecimal8(binary.LittleEndian.Uint64(s[i : i+8]))
-		if !ok {
-			return 0, false
-		}
-		acc = acc*100_000_000 + chunk
-		i += 8
-	}
-	for ; i < n; i++ {
-		d := s[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		acc = acc*10 + uint64(d)
-	}
-	return acc, true
+	return parseASCIIDecimal(s)
 }
 
 func vkl1PackWindow(s []byte) uint64 {

@@ -2,8 +2,6 @@
 
 package storeio
 
-import "math/bits"
-
 var (
 	vzmFilterIntRangeImpl   = vzmFilterIntRangeScalar
 	vzmFilterIntEqImpl      = vzmFilterIntEqScalar
@@ -14,5 +12,3 @@ var (
 	vzmFilterIsNullImpl     = vzmFilterIsNullScalar
 	vzmFilterNotNullImpl    = vzmFilterNotNullScalar
 )
-
-func bitsTrailingZeros64(x uint64) int { return bits.TrailingZeros64(x) }

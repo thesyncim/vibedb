@@ -99,90 +99,23 @@ var (
 	compactJSONFalse = []byte("false")
 )
 
-func compactTemplateEqual(a, b []byte) bool {
-	n := len(a)
-	if n != len(b) {
-		return false
-	}
-	if n <= 64 {
-		i := 0
-		for ; i+8 <= n; i += 8 {
-			if binary.LittleEndian.Uint64(a[i:]) != binary.LittleEndian.Uint64(b[i:]) {
-				return false
-			}
-		}
-		if i+4 <= n {
-			if binary.LittleEndian.Uint32(a[i:]) != binary.LittleEndian.Uint32(b[i:]) {
-				return false
-			}
-			i += 4
-		}
-		for ; i < n; i++ {
-			if a[i] != b[i] {
-				return false
-			}
-		}
-		return true
-	}
-	return bytes.Equal(a, b)
-}
-
 // singleShapeRaw reads shape 0's row count, raw template bytes, holes count,
-// and stream slice without constructing a full compactPrimaryShapeView or
-// re-walking the template end table already validated at admission and cached
-// on miss by ensureTemplateRaw.
+// and stream slice via shapeEntry(0).
 func (v *CompactPrimaryStripeView) singleShapeRaw() (entryRows, holes int, template, streamRaw []byte, ok bool) {
-	if len(v.shapeDir) < 4 {
+	entry, ok := v.shapeEntry(0)
+	if !ok {
 		return 0, 0, nil, nil, false
 	}
-	end := binary.LittleEndian.Uint32(v.shapeDir)
-	if end == 0 || uint64(end) > uint64(len(v.shapeData)) {
-		return 0, 0, nil, nil, false
-	}
-	raw := v.shapeData[:end]
-	if len(raw) < compactPrimaryShapeHeader || (raw[6] != 0 && raw[6] != compactShapeDictTpl) || raw[7] != 0 {
-		return 0, 0, nil, nil, false
-	}
-	entryRows = int(binary.LittleEndian.Uint32(raw))
-	holes = int(binary.LittleEndian.Uint16(raw[4:]))
-	templateBytes := int(binary.LittleEndian.Uint32(raw[8:]))
-	streamBytes := int(binary.LittleEndian.Uint32(raw[12:]))
-	if holes < 1 || compactPrimaryShapeHeader+templateBytes+streamBytes != len(raw) {
-		return 0, 0, nil, nil, false
-	}
-	if raw[6] == compactShapeDictTpl {
-		if !v.hasTableDict || v.dict == nil || templateBytes != 2 {
-			return 0, 0, nil, nil, false
-		}
-		tplID := binary.LittleEndian.Uint16(raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+2])
-		var tplOK bool
-		template, tplOK = v.dict.Template(tplID)
-		if !tplOK || len(template) < 8+(holes+1)*4 {
-			return 0, 0, nil, nil, false
-		}
-	} else {
-		if templateBytes < 8+(holes+1)*4 {
-			return 0, 0, nil, nil, false
-		}
-		template = raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+templateBytes]
-	}
-	if int(binary.LittleEndian.Uint16(template)) != holes || template[2] != 0 || template[3] != 0 {
-		return 0, 0, nil, nil, false
-	}
-	staticBytes := int(binary.LittleEndian.Uint32(template[4:]))
-	if 8+(holes+1)*4+staticBytes != len(template) {
-		return 0, 0, nil, nil, false
-	}
-	return entryRows, holes, template, raw[compactPrimaryShapeHeader+templateBytes:], true
+	return entry.rows, entry.template.holes, entry.template.raw, entry.streamRaw, true
 }
 
 func (sc *CompactPointScratch) ensureTemplateRaw(rawTemplate []byte, holes int) bool {
 	if sc.lastValid {
 		if sc.lastTemplateInline != 0 {
-			if len(rawTemplate) == int(sc.lastTemplateInline) && compactTemplateEqual(sc.lastTemplateBuf[:sc.lastTemplateInline], rawTemplate) {
+			if bytes.Equal(sc.lastTemplateBuf[:sc.lastTemplateInline], rawTemplate) {
 				return true
 			}
-		} else if compactTemplateEqual(sc.lastTemplate, rawTemplate) {
+		} else if bytes.Equal(sc.lastTemplate, rawTemplate) {
 			return true
 		}
 	}
@@ -564,51 +497,41 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 		maxHole = -1
 		whereMember = -1
 		clear(c.needed[:min(c.holes, len(c.needed))])
-		for i, pk := range projKeys {
-			mi := -1
+		findMember := func(target string) (int, bool) {
 			for m := 0; m < c.memberCount; m++ {
-				k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
-				if k == pk {
-					mi = m
-					mem := c.members[m]
-					if mem.holeEnd > mem.holeStart {
-						if !mem.isDirect {
-							return CompactPointValue{}, false, false
-						}
-						h := int(mem.holeStart)
-						if h < len(c.needed) {
-							c.needed[h] = 1
-						}
-						if h > maxHole {
-							maxHole = h
-						}
-					}
-					break
+				if byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd]) != target {
+					continue
 				}
+				mem := c.members[m]
+				if mem.holeEnd > mem.holeStart {
+					if !mem.isDirect {
+						return -1, false
+					}
+					h := int(mem.holeStart)
+					if h < len(c.needed) {
+						c.needed[h] = 1
+					}
+					if h > maxHole {
+						maxHole = h
+					}
+				}
+				return m, true
+			}
+			return -1, true
+		}
+		for i, pk := range projKeys {
+			mi, mOK := findMember(pk)
+			if !mOK {
+				return CompactPointValue{}, false, false
 			}
 			c.projMembers[i] = mi
 			c.projKeys[i] = pk
 		}
 		if whereKey != "" {
-			for m := 0; m < c.memberCount; m++ {
-				k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
-				if k == whereKey {
-					whereMember = m
-					mem := c.members[m]
-					if mem.holeEnd > mem.holeStart {
-						if !mem.isDirect {
-							return CompactPointValue{}, false, false
-						}
-						h := int(mem.holeStart)
-						if h < len(c.needed) {
-							c.needed[h] = 1
-						}
-						if h > maxHole {
-							maxHole = h
-						}
-					}
-					break
-				}
+			var mOK bool
+			whereMember, mOK = findMember(whereKey)
+			if !mOK {
+				return CompactPointValue{}, false, false
 			}
 		}
 		c.whereKey = whereKey
@@ -747,174 +670,44 @@ func decodeCompactPointStreamRawInto(src []byte, dictCount, dirEnd, dataStart, r
 		return false
 	}
 	data := src[dataStart:]
-	switch kind {
-	case compactStreamFOR:
-		if len(data) < 8 {
-			return false
-		}
-		base := int64(binary.LittleEndian.Uint64(data))
-		iv := base + int64(compactReadBits(data[8:], row*int(width), int(width)))
-		*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+	// Fast direct int64 decode for pure numeric streams without ASCII formatting.
+	if decodeCompactPointNumericInto(kind, width, count, data, row, out) {
 		return true
-	case compactStreamPrefixInt:
-		if dictCount == 2 && dirEnd == compactStreamHeader+4 && len(data) == 18 {
-			mode := data[0]
-			if mode == 2 && dataStart == dirEnd && binary.LittleEndian.Uint32(src[compactStreamHeader:]) == 0 {
-				// Bare unpadded linear PrefixInt: avoid dictionaryEntry calls, division,
-				// and constructing a full compactStreamView.
-				if iv, ok := evalLinearPrefixIntSafe(data, count, row); ok {
-					*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
-					return true
-				}
-			} else if mode == 3 && dataStart == dirEnd && binary.LittleEndian.Uint32(src[compactStreamHeader:]) == 0 {
-				// Bare fixed-width linear PrefixInt (no zero padding needed on endpoints).
+	}
+	if kind == compactStreamDictionary {
+		if decodeCompactPointDictRawInto(src, dictCount, dirEnd, dataStart, data, width, row, sc, out) {
+			return true
+		}
+		return false
+	}
+	if kind == compactStreamPrefixInt && dictCount == 2 && dirEnd == compactStreamHeader+4 && len(data) == 18 {
+		mode := data[0]
+		if mode == 2 && dataStart == dirEnd && binary.LittleEndian.Uint32(src[compactStreamHeader:]) == 0 {
+			if iv, ok := evalLinearPrefixIntSafe(data, count, row); ok {
+				*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+				return true
+			}
+		} else if mode == 3 && dataStart == dirEnd && binary.LittleEndian.Uint32(src[compactStreamHeader:]) == 0 {
+			if first, step, ok := evalLinearPrefixIntFixedBounds(data, count); ok {
+				*out = CompactPointValue{Kind: CompactPointInt64, IntVal: first + int64(row)*step}
+				return true
+			}
+		} else if mode == 3 && dataStart > dirEnd {
+			pEnd := int(binary.LittleEndian.Uint16(src[compactStreamHeader:]))
+			sEnd := int(binary.LittleEndian.Uint16(src[compactStreamHeader+2:]))
+			if pEnd <= sEnd && sEnd == dataStart-dirEnd {
+				prefix, suffix := src[dirEnd:dirEnd+pEnd], src[dirEnd+pEnd:dataStart]
 				padWidth := int(data[1])
-				if padWidth > 0 && padWidth <= 19 {
-					if first, step, ok := evalLinearPrefixIntBounds(data, count); ok {
-						last := first
-						if count > 1 {
-							last += step * int64(count-1)
-						}
-						if canonicalIntRenderedLen(first) == padWidth && canonicalIntRenderedLen(last) == padWidth {
-							*out = CompactPointValue{Kind: CompactPointInt64, IntVal: first + int64(row)*step}
+				if padWidth > 0 && padWidth <= 20 && isPlainJSONStringParts(prefix, nil, suffix) {
+					if iv, ok := evalLinearPrefixIntSafe(data, count, row); ok && iv >= 0 {
+						if raw, ok := appendPaddedDecimalAffixes(sc, prefix, iv, padWidth, suffix); ok {
+							*out = CompactPointValue{Kind: CompactPointString, Text: raw[1 : len(raw)-1], Raw: raw}
 							return true
 						}
 					}
 				}
-			} else if mode == 3 && dataStart > dirEnd {
-				// Fixed-width zero-padded linear PrefixInt string with plain JSON affixes:
-				// render directly into valueBuf and skip parseCompactPointRaw scanning.
-				pEnd := int(binary.LittleEndian.Uint16(src[compactStreamHeader:]))
-				sEnd := int(binary.LittleEndian.Uint16(src[compactStreamHeader+2:]))
-				dictLen := dataStart - dirEnd
-				if pEnd <= sEnd && sEnd == dictLen {
-					prefix := src[dirEnd : dirEnd+pEnd]
-					suffix := src[dirEnd+pEnd : dataStart]
-					padWidth := int(data[1])
-					if padWidth > 0 && padWidth <= 20 && isPlainJSONStringParts(prefix, nil, suffix) {
-						if iv, ok := evalLinearPrefixIntSafe(data, count, row); ok && iv >= 0 {
-							start := len(sc.valueBuf)
-							total := len(prefix) + padWidth + len(suffix)
-							if cap(sc.valueBuf)-start < total {
-								sc.valueBuf = slices.Grow(sc.valueBuf, total)
-							}
-							buf := sc.valueBuf[:start+total]
-							if len(prefix) <= 8 {
-								for i, b := range prefix {
-									buf[start+i] = b
-								}
-							} else {
-								copy(buf[start:], prefix)
-							}
-							u := uint64(iv)
-							floor := start + len(prefix)
-							pos := floor + padWidth
-							for pos-floor >= 2 {
-								pair := u % 100
-								u /= 100
-								pos -= 2
-								buf[pos] = canonicalDecimalPairs[pair*2]
-								buf[pos+1] = canonicalDecimalPairs[pair*2+1]
-							}
-							if pos > floor {
-								buf[floor] = byte('0' + u%10)
-								u /= 10
-							}
-							if u == 0 {
-								if len(suffix) == 1 {
-									buf[floor+padWidth] = suffix[0]
-								} else {
-									copy(buf[floor+padWidth:], suffix)
-								}
-								sc.valueBuf = buf
-								raw := buf[start:]
-								*out = CompactPointValue{Kind: CompactPointString, Text: raw[1 : len(raw)-1], Raw: raw}
-								return true
-							}
-						}
-					}
-				}
 			}
 		}
-	case compactStreamDictionary:
-		id := int(compactReadBits(data, row*int(width), int(width)))
-		if id < 0 || id >= dictCount {
-			return false
-		}
-		dictDir := src[compactStreamHeader:dirEnd]
-		dStart := uint32(0)
-		if id != 0 {
-			dStart = uint32(binary.LittleEndian.Uint16(dictDir[(id-1)*2:]))
-		}
-		dEnd := uint32(binary.LittleEndian.Uint16(dictDir[id*2:]))
-		dictLen := uint32(dataStart - dirEnd)
-		if dEnd < dStart || dEnd > dictLen {
-			return false
-		}
-		raw := src[dirEnd+int(dStart) : dirEnd+int(dEnd)]
-		// Fast path for single-digit integers, null, and booleans without calling
-		// parseCompactPointScalar.
-		switch len(raw) {
-		case 1:
-			if c := raw[0]; c >= '0' && c <= '9' {
-				*out = CompactPointValue{Kind: CompactPointInt64, IntVal: int64(c - '0')}
-				return true
-			}
-		case 4:
-			if raw[0] == 'n' && raw[1] == 'u' && raw[2] == 'l' && raw[3] == 'l' {
-				*out = CompactPointValue{Kind: CompactPointNull, Raw: compactJSONNull}
-				return true
-			}
-			if raw[0] == 't' && raw[1] == 'r' && raw[2] == 'u' && raw[3] == 'e' {
-				*out = CompactPointValue{Kind: CompactPointBool, BoolVal: true, Raw: compactJSONTrue}
-				return true
-			}
-		case 5:
-			if raw[0] == 'f' && raw[1] == 'a' && raw[2] == 'l' && raw[3] == 's' && raw[4] == 'e' {
-				*out = CompactPointValue{Kind: CompactPointBool, BoolVal: false, Raw: compactJSONFalse}
-				return true
-			}
-		}
-		val, ok := parseCompactPointScalar(raw, sc.KeepRaw)
-		if !ok {
-			return false
-		}
-		switch val.Kind {
-		case CompactPointString, CompactPointRaw:
-			start := len(sc.valueBuf)
-			sc.valueBuf = append(sc.valueBuf, raw...)
-			copied := sc.valueBuf[start:]
-			val.Raw = copied
-			if val.Kind == CompactPointString {
-				val.Text = copied[1 : len(copied)-1]
-			}
-		case CompactPointNull:
-			val.Raw = compactJSONNull
-		case CompactPointBool:
-			if val.BoolVal {
-				val.Raw = compactJSONTrue
-			} else {
-				val.Raw = compactJSONFalse
-			}
-		case CompactPointInt64:
-			val.Raw = nil
-		}
-		*out = val
-		return true
-	case compactStreamDeltaPack:
-		sv := compactStreamView{kind: kind, width: width, count: count, data: data}
-		if iv, ok := packedDeltaIntegerFast(sv, row); ok {
-			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
-			return true
-		}
-		return false
-	case compactStreamDelta:
-		sv := compactStreamView{kind: kind, width: width, count: count, data: data}
-		if iv, ok := sv.restartInteger(row, 0); ok {
-			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
-			return true
-		}
-		return false
 	}
 	sv := compactStreamView{
 		kind:      kind,
@@ -933,6 +726,145 @@ func decodeCompactPointStreamRawInto(src []byte, dictCount, dirEnd, dataStart, r
 	}
 	*out = val
 	return true
+}
+
+func decodeCompactPointNumericInto(kind, width uint8, count int, data []byte, row int, out *CompactPointValue) bool {
+	switch kind {
+	case compactStreamFOR:
+		if len(data) < 8 {
+			return false
+		}
+		base := int64(binary.LittleEndian.Uint64(data))
+		*out = CompactPointValue{Kind: CompactPointInt64, IntVal: base + int64(compactReadBits(data[8:], row*int(width), int(width)))}
+		return true
+	case compactStreamDeltaPack:
+		if iv, ok := packedDeltaIntegerFast(compactStreamView{kind: kind, width: width, count: count, data: data}, row); ok {
+			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+			return true
+		}
+	case compactStreamDelta:
+		sv := compactStreamView{kind: kind, width: width, count: count, data: data}
+		if iv, ok := sv.restartInteger(row, 0); ok {
+			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+			return true
+		}
+	}
+	return false
+}
+
+func decodeCompactPointDictRawInto(src []byte, dictCount, dirEnd, dataStart int, data []byte, width uint8, row int, sc *CompactPointScratch, out *CompactPointValue) bool {
+	id := int(compactReadBits(data, row*int(width), int(width)))
+	if id < 0 || id >= dictCount {
+		return false
+	}
+	dictDir := src[compactStreamHeader:dirEnd]
+	dStart := uint32(0)
+	if id != 0 {
+		dStart = uint32(binary.LittleEndian.Uint16(dictDir[(id-1)*2:]))
+	}
+	dEnd := uint32(binary.LittleEndian.Uint16(dictDir[id*2:]))
+	if dEnd < dStart || dEnd > uint32(dataStart-dirEnd) {
+		return false
+	}
+	raw := src[dirEnd+int(dStart) : dirEnd+int(dEnd)]
+	switch len(raw) {
+	case 1:
+		if c := raw[0]; c >= '0' && c <= '9' {
+			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: int64(c - '0')}
+			return true
+		}
+	case 4:
+		if string(raw) == "null" {
+			*out = CompactPointValue{Kind: CompactPointNull, Raw: compactJSONNull}
+			return true
+		}
+		if string(raw) == "true" {
+			*out = CompactPointValue{Kind: CompactPointBool, BoolVal: true, Raw: compactJSONTrue}
+			return true
+		}
+	case 5:
+		if string(raw) == "false" {
+			*out = CompactPointValue{Kind: CompactPointBool, BoolVal: false, Raw: compactJSONFalse}
+			return true
+		}
+	}
+	val, ok := parseCompactPointScalar(raw, sc.KeepRaw)
+	if !ok {
+		return false
+	}
+	switch val.Kind {
+	case CompactPointString, CompactPointRaw:
+		start := len(sc.valueBuf)
+		sc.valueBuf = append(sc.valueBuf, raw...)
+		copied := sc.valueBuf[start:]
+		val.Raw = copied
+		if val.Kind == CompactPointString {
+			val.Text = copied[1 : len(copied)-1]
+		}
+	case CompactPointNull:
+		val.Raw = compactJSONNull
+	case CompactPointBool:
+		if val.BoolVal {
+			val.Raw = compactJSONTrue
+		} else {
+			val.Raw = compactJSONFalse
+		}
+	case CompactPointInt64:
+		val.Raw = nil
+	}
+	*out = val
+	return true
+}
+
+func appendPaddedDecimalAffixes(sc *CompactPointScratch, prefix []byte, iv int64, padWidth int, suffix []byte) ([]byte, bool) {
+	start := len(sc.valueBuf)
+	total := len(prefix) + padWidth + len(suffix)
+	if cap(sc.valueBuf)-start < total {
+		sc.valueBuf = slices.Grow(sc.valueBuf, total)
+	}
+	buf := sc.valueBuf[:start+total]
+	copy(buf[start:], prefix)
+	u := uint64(iv)
+	floor := start + len(prefix)
+	pos := floor + padWidth
+	for pos-floor >= 2 {
+		pair := u % 100
+		u /= 100
+		pos -= 2
+		buf[pos] = canonicalDecimalPairs[pair*2]
+		buf[pos+1] = canonicalDecimalPairs[pair*2+1]
+	}
+	if pos > floor {
+		buf[floor] = byte('0' + u%10)
+		u /= 10
+	}
+	if u != 0 {
+		return nil, false
+	}
+	copy(buf[floor+padWidth:], suffix)
+	sc.valueBuf = buf
+	return buf[start:], true
+}
+
+func evalLinearPrefixIntFixedBounds(data []byte, count int) (first, step int64, ok bool) {
+	padWidth := int(data[1])
+	if padWidth <= 0 || padWidth > 19 {
+		return 0, 0, false
+	}
+	first, step, ok = evalLinearPrefixIntBounds(data, count)
+	if !ok {
+		return 0, 0, false
+	}
+	if count > 0 {
+		last := first
+		if count > 1 {
+			last += step * int64(count-1)
+		}
+		if canonicalIntRenderedLen(first) != padWidth || canonicalIntRenderedLen(last) != padWidth {
+			return 0, 0, false
+		}
+	}
+	return first, step, true
 }
 
 func evalLinearPrefixIntBounds(data []byte, count int) (first, step int64, ok bool) {
@@ -972,23 +904,12 @@ func evalLinearPrefixIntSafe(data []byte, count, row int) (int64, bool) {
 
 func decodeCompactPointCell(stream *compactStreamView, row int, sc *CompactPointScratch) (CompactPointValue, bool) {
 	// Fast direct int64 decode for pure numeric streams without ASCII formatting.
+	var val CompactPointValue
+	if decodeCompactPointNumericInto(stream.kind, stream.width, stream.count, stream.data, row, &val) {
+		return val, true
+	}
 	switch stream.kind {
-	case compactStreamFOR:
-		if len(stream.data) < 8 {
-			return CompactPointValue{}, false
-		}
-		base := int64(binary.LittleEndian.Uint64(stream.data))
-		iv := base + int64(compactReadBits(stream.data[8:], row*int(stream.width), int(stream.width)))
-		return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-	case compactStreamDelta:
-		if iv, ok := stream.restartInteger(row, 0); ok {
-			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-		}
-		return CompactPointValue{}, false
-	case compactStreamDeltaPack:
-		if iv, ok := packedDeltaIntegerFast(*stream, row); ok {
-			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-		}
+	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack:
 		return CompactPointValue{}, false
 	case compactStreamRankAffine:
 		if stream.rankAffineIsNumber() {
@@ -1019,49 +940,14 @@ func barePrefixIntegerArithmeticFast(v *compactStreamView) (first, step int64, s
 		binary.LittleEndian.Uint32(v.dictDir) != 0 || len(v.data) != 18 {
 		return 0, 0, false
 	}
-	mode := v.data[0]
-	if mode != 2 && mode != 3 {
+	switch v.data[0] {
+	case 2:
+		return evalLinearPrefixIntBounds(v.data, v.count)
+	case 3:
+		return evalLinearPrefixIntFixedBounds(v.data, v.count)
+	default:
 		return 0, 0, false
 	}
-	firstBits := binary.LittleEndian.Uint64(v.data[2:])
-	if firstBits > math.MaxInt64 {
-		return 0, 0, false
-	}
-	first = int64(firstBits)
-	step = int64(binary.LittleEndian.Uint64(v.data[10:]))
-	if v.count > 1 {
-		steps := uint64(v.count - 1)
-		if step > 0 {
-			hi, lo := bits.Mul64(uint64(step), steps)
-			if hi != 0 || lo > math.MaxInt64-uint64(first) {
-				return 0, 0, false
-			}
-		} else if step < 0 {
-			if step == math.MinInt64 {
-				return 0, 0, false
-			}
-			hi, lo := bits.Mul64(uint64(-step), steps)
-			if hi != 0 || lo > uint64(first) {
-				return 0, 0, false
-			}
-		}
-	}
-	if mode == 3 {
-		width := int(v.data[1])
-		if width <= 0 || width > 19 {
-			return 0, 0, false
-		}
-		if v.count > 0 {
-			last := first
-			if v.count > 1 {
-				last += step * int64(v.count-1)
-			}
-			if canonicalIntRenderedLen(first) != width || canonicalIntRenderedLen(last) != width {
-				return 0, 0, false
-			}
-		}
-	}
-	return first, step, true
 }
 
 // parseCompactPointScalar is parseCompactPointRaw, which may keep what that
@@ -1170,48 +1056,9 @@ func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {
 // packedDeltaIntegerFast decodes a single compactStreamDeltaPack row using a
 // rolling 64-bit little-endian word loader instead of per-row compactReadBits.
 func packedDeltaIntegerFast(v compactStreamView, row int) (int64, bool) {
-	if v.kind != compactStreamDeltaPack || row < 0 || row >= v.count {
+	if v.kind != compactStreamDeltaPack {
 		return 0, false
 	}
-	block := row / compactStreamRestart
-	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-	value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-	steps := row - block*compactStreamRestart
-	if steps == 0 {
-		return value, true
-	}
-	width := int(v.data[cursor+8])
-	if width == 0 {
-		return value, true
-	}
-	packed := v.data[cursor+9:]
-	if width <= 32 {
-		mask := (uint64(1) << uint(width)) - 1
-		uWidth := uint(width)
-		bitPos := 0
-		var word uint64
-		bitsLeft := 0
-		for i := 0; i < steps; i++ {
-			if bitsLeft < width {
-				byteOff := bitPos >> 3
-				if byteOff+8 <= len(packed) {
-					word = binary.LittleEndian.Uint64(packed[byteOff:]) >> uint(bitPos&7)
-					bitsLeft = 64 - (bitPos & 7)
-				} else {
-					u := compactReadBits(packed, bitPos, width)
-					value += int64(u>>1) ^ -int64(u&1)
-					bitPos += width
-					bitsLeft = 0
-					continue
-				}
-			}
-			u := word & mask
-			value += int64(u>>1) ^ -int64(u&1)
-			word >>= uWidth
-			bitsLeft -= width
-			bitPos += width
-		}
-		return value, true
-	}
-	return v.packedDeltaIntegerAt(row, 0)
+	val, _, _, _, _, ok := v.packedDeltaIntegerSeq(0, row, false, 0, 0, 0, 0)
+	return val, ok
 }

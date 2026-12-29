@@ -270,15 +270,7 @@ func EncodeALPDecimalStringsInto(dst []byte, rows [][]byte, withCRC bool, scratc
 }
 
 func appendALPDecimalExc(dst []byte, pos []uint32, lens []uint16, data []byte, pw uint8) []byte {
-	if pw == 2 {
-		for _, p := range pos {
-			dst = binary.LittleEndian.AppendUint16(dst, uint16(p))
-		}
-	} else {
-		for _, p := range pos {
-			dst = binary.LittleEndian.AppendUint32(dst, p)
-		}
-	}
+	dst = appendALPExcPos(dst, pos, pw)
 	for _, l := range lens {
 		dst = binary.LittleEndian.AppendUint16(dst, l)
 	}
@@ -576,180 +568,160 @@ func decimalValInRange(m int64, sc uint8, lo, hi ALPDecimal, loIncl, hiIncl bool
 	return ch < 0 || (hiIncl && ch == 0)
 }
 
-// FilterALPDecimalRangeInto appends ascending row indices whose exact decimal
-// value lies in [lo, hi] directly into dst[:0], comparing packed integer
-// mantissas directly with zero ASCII formatting and zero heap allocations warm.
-func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loIncl, hiIncl bool) ([]uint32, error) {
+func (v *ALPView) evalDecimalRange(dst []uint32, lo, hi ALPDecimal, loIncl, hiIncl, collect bool) ([]uint32, int, error) {
 	if v == nil || v.mode < ALPModeDecimalRaw {
-		return dst[:0], ErrALPWrongMode
+		return dst[:0], 0, ErrALPWrongMode
 	}
 	dst = dst[:0]
 	if v.rows == 0 || lo.Scale > alpMaxScale || hi.Scale > alpMaxScale {
-		return dst, nil
+		return dst, 0, nil
+	}
+	matched := 0
+	record := func(row uint32) {
+		if collect {
+			dst = append(dst, row)
+		} else {
+			matched++
+		}
 	}
 	if v.mode == ALPModeDecimalRaw {
 		off := 0
 		for i := range v.rows {
 			l := int(binary.LittleEndian.Uint16(v.raw[off : off+2]))
 			if decimalSpellingInRange(v.raw[off+2:off+2+l], lo, hi, loIncl, hiIncl) {
-				dst = append(dst, uint32(i))
+				record(uint32(i))
 			}
 			off += 2 + l
 		}
-		return dst, nil
+		return dst, matched, nil
 	}
 	mLo, okLo := alignDecimalBoundLo(lo, v.scale, loIncl, v.minVal, v.maxVal)
 	mHi, okHi := alignDecimalBoundHi(hi, v.scale, hiIncl, v.minVal, v.maxVal)
 	if !okLo || !okHi || mLo > mHi {
-		// Check only exceptions.
 		excOff := 0
 		for i := range v.excCount {
 			l := int(binary.LittleEndian.Uint16(v.excLens[i*2:]))
 			if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-				dst = append(dst, v.excPosAt(i))
+				record(v.excPosAt(i))
 			}
 			excOff += l
 		}
-		return dst, nil
+		return dst, matched, nil
+	}
+	excAt, nextExc := v.firstExc()
+	excOff := 0
+	nextExcDec := func() bool {
+		l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
+		hit := decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl)
+		excOff += l
+		excAt, nextExc = v.nextExcAfter(excAt)
+		return hit
 	}
 	if mLo == v.minVal && mHi == v.maxVal {
-		excAt := 0
-		excOff := 0
-		nextExc := uint32(math.MaxUint32)
-		if v.excCount > 0 {
-			nextExc = v.excPosAt(0)
+		if !collect && v.excCount == 0 {
+			return dst, v.rows, nil
+		}
+		if !collect {
+			matched = v.rows - v.excCount
+			for range v.excCount {
+				if nextExcDec() {
+					matched++
+				}
+			}
+			return dst, matched, nil
 		}
 		for r := range uint32(v.rows) {
 			if r == nextExc {
-				l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
-				if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+				if nextExcDec() {
 					dst = append(dst, r)
-				}
-				excOff += l
-				excAt++
-				if excAt < v.excCount {
-					nextExc = v.excPosAt(excAt)
-				} else {
-					nextExc = math.MaxUint32
 				}
 				continue
 			}
 			dst = append(dst, r)
 		}
-		return dst, nil
+		return dst, 0, nil
 	}
 	span := uint64(mHi) - uint64(mLo)
 	loU := uint64(mLo)
-	excAt := 0
-	excOff := 0
-	nextExc := uint32(math.MaxUint32)
-	if v.excCount > 0 {
-		nextExc = v.excPosAt(0)
-	}
+	w := int(v.width)
 	var buf [256]int64
 	var hits [256]uint32
 	if v.mode == ALPModeDecimalFOR {
-		w := int(v.width)
 		for start := 0; start < v.rows; start += len(buf) {
 			n := min(len(buf), v.rows-start)
 			at := (start / 8) * w
-			bn := columnbatch.PackedByteLen(n, w)
-			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.base, w)
-			if nextExc >= uint32(start+n) {
+			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+columnbatch.PackedByteLen(n, w)], v.base, w)
+			if collect && nextExc >= uint32(start+n) {
 				dst = alpFilterRangeInt64Into(dst, buf[:n], uint32(start), loU, span)
 				continue
 			}
 			h := 0
 			for i := range n {
 				row := uint32(start + i)
+				hit := uint64(buf[i])-loU <= span
 				if row == nextExc {
-					l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
-					if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+					hit = nextExcDec()
+				}
+				if hit {
+					if collect {
 						hits[h] = row
 						h++
-					}
-					excOff += l
-					excAt++
-					if excAt < v.excCount {
-						nextExc = v.excPosAt(excAt)
 					} else {
-						nextExc = math.MaxUint32
+						matched++
 					}
-					continue
-				}
-				hits[h] = row
-				if uint64(buf[i])-loU <= span {
-					h++
 				}
 			}
 			if h > 0 {
 				dst = append(dst, hits[:h]...)
 			}
 		}
-		return dst, nil
+		return dst, matched, nil
 	}
-	w := int(v.width)
 	val := v.base
-	if uint32(0) == nextExc {
-		l := int(binary.LittleEndian.Uint16(v.excLens[0:2]))
-		if decimalSpellingInRange(v.excData[:l], lo, hi, loIncl, hiIncl) {
-			dst = append(dst, 0)
-		}
-		excOff += l
-		excAt++
-		if excAt < v.excCount {
-			nextExc = v.excPosAt(excAt)
-		} else {
-			nextExc = math.MaxUint32
+	if nextExc == 0 {
+		if nextExcDec() {
+			record(0)
 		}
 	} else if uint64(val)-loU <= span {
-		dst = append(dst, 0)
+		record(0)
 	}
 	for start := 0; start < v.rows-1; start += len(buf) {
 		n := min(len(buf), v.rows-1-start)
 		at := (start / 8) * w
-		bn := columnbatch.PackedByteLen(n, w)
-		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.dBase, w)
+		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+columnbatch.PackedByteLen(n, w)], v.dBase, w)
 		h := 0
-		if nextExc >= uint32(start+1+n) {
-			for i := range n {
-				val += buf[i]
-				hits[h] = uint32(start + i + 1)
-				if uint64(val)-loU <= span {
-					h++
-				}
-			}
-			if h > 0 {
-				dst = append(dst, hits[:h]...)
-			}
-			continue
-		}
 		for i := range n {
 			val += buf[i]
 			row := uint32(start + i + 1)
+			hit := uint64(val)-loU <= span
 			if row == nextExc {
-				l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
-				if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+				hit = nextExcDec()
+			}
+			if hit {
+				if collect {
 					hits[h] = row
 					h++
-				}
-				excOff += l
-				excAt++
-				if excAt < v.excCount {
-					nextExc = v.excPosAt(excAt)
 				} else {
-					nextExc = math.MaxUint32
+					matched++
 				}
-				continue
-			}
-			hits[h] = row
-			if uint64(val)-loU <= span {
-				h++
 			}
 		}
 		if h > 0 {
 			dst = append(dst, hits[:h]...)
 		}
 	}
-	return dst, nil
+	return dst, matched, nil
+}
+
+// FilterALPDecimalRangeInto appends ascending row indices whose exact decimal
+// value lies in [lo, hi] directly into dst[:0], comparing packed integer
+// mantissas directly with zero ASCII formatting and zero heap allocations warm.
+func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loIncl, hiIncl bool) ([]uint32, error) {
+	out, _, err := v.evalDecimalRange(dst, lo, hi, loIncl, hiIncl, true)
+	return out, err
+}
+
+func (v *ALPView) countDecimalRange(lo, hi ALPDecimal, loIncl, hiIncl bool) (int, error) {
+	_, n, err := v.evalDecimalRange(nil, lo, hi, loIncl, hiIncl, false)
+	return n, err
 }

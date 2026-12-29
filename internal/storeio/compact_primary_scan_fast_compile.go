@@ -47,30 +47,41 @@ func readCrossFDMapID(src []byte, idx, width int) int {
 	return int(binary.LittleEndian.Uint16(src[idx*2:]))
 }
 
-func fusedDictStrideAndOp(maxComb int, exact bool) (int, uint8) {
+func crossFDDictSpan(ce *scanExtHole, bID int) (dStart, dEnd int, ok bool) {
+	if bID != 0 {
+		dStart = int(binary.LittleEndian.Uint16(ce.alpha[(bID-1)*2:]))
+	}
+	dEnd = int(binary.LittleEndian.Uint16(ce.alpha[bID*2:]))
+	return dStart, dEnd, dEnd >= dStart && dEnd <= len(ce.prefix)
+}
+
+func dictBucketOp(maxLen int, exact, fused bool) (int, uint8) {
+	var base uint8
 	switch {
-	case maxComb <= 15:
-		if exact {
-			return 16, cmpOpFusedDict16Exact
-		}
-		return 16, cmpOpFusedDict16
-	case maxComb <= 31:
-		if exact {
-			return 32, cmpOpFusedDict32Exact
-		}
-		return 32, cmpOpFusedDict32
-	case maxComb <= 63:
-		if exact {
-			return 64, cmpOpFusedDict64Exact
-		}
-		return 64, cmpOpFusedDict64
-	case maxComb <= 127:
-		if exact {
-			return 128, cmpOpFusedDict128Exact
-		}
-		return 128, cmpOpFusedDict128
+	case fused && exact:
+		base = cmpOpFusedDict16Exact
+	case fused:
+		base = cmpOpFusedDict16
+	case exact:
+		base = cmpOpDict16Exact
 	default:
-		return 0, 0
+		base = cmpOpDict16
+	}
+	limit := maxLen
+	if fused {
+		limit++
+	}
+	switch {
+	case limit <= 16:
+		return 16, base
+	case limit <= 32:
+		return 32, base + 1
+	case limit <= 64:
+		return 64, base + 2
+	case limit <= 128:
+		return 128, base + 3
+	default:
+		return 0, cmpOpDictVar
 	}
 }
 
@@ -214,19 +225,10 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 								canFuse = false
 								break
 							}
-							var bID int
-							if ce.width == 1 {
-								bID = int(ce.suffix[rID])
-							} else {
-								bID = int(binary.LittleEndian.Uint16(ce.suffix[rID*2:]))
-							}
+							bID := readCrossFDMapID(ce.suffix, rID, int(ce.width))
 							chainID[sub-h] = bID
-							dStart := 0
-							if bID != 0 {
-								dStart = int(binary.LittleEndian.Uint16(ce.alpha[(bID-1)*2:]))
-							}
-							dEnd := int(binary.LittleEndian.Uint16(ce.alpha[bID*2:]))
-							if dEnd < dStart || dEnd > len(ce.prefix) {
+							dStart, dEnd, spanOK := crossFDDictSpan(ce, bID)
+							if !spanOK {
 								canFuse = false
 								break
 							}
@@ -242,7 +244,7 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 				}
 				if canFuse {
 					exact := e.pad&4 != 0 && e.width != 0
-					stride, opKind := fusedDictStrideAndOp(maxComb, exact)
+					stride, opKind := dictBucketOp(maxComb, exact, true)
 					if stride != 0 && localSkel+cnt*stride+1 <= len(f.skelBuf) {
 						base := localSkel
 						var chainID [scanSkeletonMaxHoles]int
@@ -255,18 +257,9 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 							for sub := h + 1; sub <= endH; sub++ {
 								ce := &eOps[sub]
 								rID := chainID[int(ce.dFirst)-h]
-								var bID int
-								if ce.width == 1 {
-									bID = int(ce.suffix[rID])
-								} else {
-									bID = int(binary.LittleEndian.Uint16(ce.suffix[rID*2:]))
-								}
+								bID := readCrossFDMapID(ce.suffix, rID, int(ce.width))
 								chainID[sub-h] = bID
-								dStart := 0
-								if bID != 0 {
-									dStart = int(binary.LittleEndian.Uint16(ce.alpha[(bID-1)*2:]))
-								}
-								dEnd := int(binary.LittleEndian.Uint16(ce.alpha[bID*2:]))
+								dStart, dEnd, _ := crossFDDictSpan(ce, bID)
 								el += copy(f.skelBuf[p+1+el:p+stride], ce.static)
 								el += copy(f.skelBuf[p+1+el:p+stride], ce.prefix[dStart:dEnd])
 							}
@@ -317,33 +310,8 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 				}
 			}
 			exact := e.pad&4 != 0 && e.width != 0
-			var opKind uint8
-			switch {
-			case maxFrag <= 16 && maxFS+16 <= fragsLen:
-				if exact {
-					opKind = cmpOpDict16Exact
-				} else {
-					opKind = cmpOpDict16
-				}
-			case maxFrag <= 32 && maxFS+32 <= fragsLen:
-				if exact {
-					opKind = cmpOpDict32Exact
-				} else {
-					opKind = cmpOpDict32
-				}
-			case maxFrag <= 64 && maxFS+64 <= fragsLen:
-				if exact {
-					opKind = cmpOpDict64Exact
-				} else {
-					opKind = cmpOpDict64
-				}
-			case maxFrag <= 128 && maxFS+128 <= fragsLen:
-				if exact {
-					opKind = cmpOpDict128Exact
-				} else {
-					opKind = cmpOpDict128
-				}
-			default:
+			stride, opKind := dictBucketOp(maxFrag, exact, false)
+			if stride == 0 || maxFS+stride > fragsLen {
 				opKind = cmpOpDictVar
 			}
 			plan.ops[outOps] = scanCompiledOp{

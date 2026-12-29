@@ -368,6 +368,14 @@ func (v *CompactPrimaryStripeView) initDrainOrdinals(row int, next []int) bool {
 	return true
 }
 
+func (f *CompactPrimaryScanFast) emitShape10Buf(valBuf *[512]byte, shape, row, ordinal int) (int, bool) {
+	plan := &f.extCompiled[shape]
+	if plan.fastID == 1 {
+		return emitCompiledShape10F32Buf(valBuf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
+	}
+	return emitCompiledShape10F64Buf(valBuf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
+}
+
 // drainShape10 keeps two-bit shape codes and the four ordinal counters in
 // the inner loop. Sequential keys usually need just the last two digits updated.
 func (f *CompactPrimaryScanFast) drainShape10(
@@ -410,96 +418,23 @@ func (f *CompactPrimaryScanFast) drainShape10(
 			if batch && row&3 == 0 && row+4 <= end && pair <= 96 {
 				valBuf := (*[512]byte)(valSlice)
 				sc := codes[row>>2]
-				s0, s1 := int(sc&3), int(sc>>2&3)
-				s2, s3 := int(sc>>4&3), int(sc>>6)
-				if s0 < count && s1 < count && s2 < count && s3 < count {
-					o0 := next[s0]
-					next[s0]++
-					o1 := next[s1]
-					next[s1]++
-					o2 := next[s2]
-					next[s2]++
-					o3 := next[s3]
-					next[s3]++
-					// Row 0
-					binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
-					pair++
-					p0 := &f.extCompiled[s0]
-					var n0 int
-					var ok0 bool
-					if p0.fastID == 1 {
-						n0, ok0 = emitCompiledShape10F32Buf(valBuf, p0, row, o0, &f.skelBuf, &f.bitsBuf)
-					} else {
-						n0, ok0 = emitCompiledShape10F64Buf(valBuf, p0, row, o0, &f.skelBuf, &f.bitsBuf)
+				s := [4]int{int(sc & 3), int(sc >> 2 & 3), int(sc >> 4 & 3), int(sc >> 6)}
+				if s[0] < count && s[1] < count && s[2] < count && s[3] < count {
+					for _, shape := range s {
+						ordinal := next[shape]
+						next[shape]++
+						binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
+						pair++
+						n, ok := f.emitShape10Buf(valBuf, shape, row, ordinal)
+						if !ok {
+							return out, row, false, nil
+						}
+						key++
+						if err := fn(keySlice, valSlice[:n:n]); err != nil {
+							return out, row + 1, true, err
+						}
+						row++
 					}
-					if !ok0 {
-						return out, row, false, nil
-					}
-					key++
-					if err := fn(keySlice, valSlice[:n0:n0]); err != nil {
-						return out, row + 1, true, err
-					}
-					row++
-
-					// Row 1
-					binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
-					pair++
-					p1 := &f.extCompiled[s1]
-					var n1 int
-					var ok1 bool
-					if p1.fastID == 1 {
-						n1, ok1 = emitCompiledShape10F32Buf(valBuf, p1, row, o1, &f.skelBuf, &f.bitsBuf)
-					} else {
-						n1, ok1 = emitCompiledShape10F64Buf(valBuf, p1, row, o1, &f.skelBuf, &f.bitsBuf)
-					}
-					if !ok1 {
-						return out, row, false, nil
-					}
-					key++
-					if err := fn(keySlice, valSlice[:n1:n1]); err != nil {
-						return out, row + 1, true, err
-					}
-					row++
-
-					// Row 2
-					binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
-					pair++
-					p2 := &f.extCompiled[s2]
-					var n2 int
-					var ok2 bool
-					if p2.fastID == 1 {
-						n2, ok2 = emitCompiledShape10F32Buf(valBuf, p2, row, o2, &f.skelBuf, &f.bitsBuf)
-					} else {
-						n2, ok2 = emitCompiledShape10F64Buf(valBuf, p2, row, o2, &f.skelBuf, &f.bitsBuf)
-					}
-					if !ok2 {
-						return out, row, false, nil
-					}
-					key++
-					if err := fn(keySlice, valSlice[:n2:n2]); err != nil {
-						return out, row + 1, true, err
-					}
-					row++
-
-					// Row 3
-					binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
-					pair++
-					p3 := &f.extCompiled[s3]
-					var n3 int
-					var ok3 bool
-					if p3.fastID == 1 {
-						n3, ok3 = emitCompiledShape10F32Buf(valBuf, p3, row, o3, &f.skelBuf, &f.bitsBuf)
-					} else {
-						n3, ok3 = emitCompiledShape10F64Buf(valBuf, p3, row, o3, &f.skelBuf, &f.bitsBuf)
-					}
-					if !ok3 {
-						return out, row, false, nil
-					}
-					key++
-					if err := fn(keySlice, valSlice[:n3:n3]); err != nil {
-						return out, row + 1, true, err
-					}
-					row++
 					continue
 				}
 			}
@@ -523,14 +458,8 @@ func (f *CompactPrimaryScanFast) drainShape10(
 				keySlice, valSlice = out[:keyEnd:keyEnd], out[keyEnd:]
 				pairDst = out[prefix+6 : prefix+8]
 			} else {
-				plan := &f.extCompiled[shape]
-				buf := (*[512]byte)(valSlice)
 				var n int
-				if plan.fastID == 1 {
-					n, ok = emitCompiledShape10F32Buf(buf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
-				} else {
-					n, ok = emitCompiledShape10F64Buf(buf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
-				}
+				n, ok = f.emitShape10Buf((*[512]byte)(valSlice), shape, row, ordinal)
 				pos = keyEnd + n
 			}
 			if !ok {

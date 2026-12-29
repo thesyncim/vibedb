@@ -277,6 +277,66 @@ func RecoveryBatchRecordPaddedSizeForPayload(
 	return padded
 }
 
+func (rj *RecoveryJournal) commitAppendWindow(
+	written uint64,
+	nextFamily recoveryRecordFamily,
+	nextDeltaEnd, nextAtomicGeneration uint64,
+	nextAtomicKind uint16,
+	nextConditional recoveryConditionalChain,
+) uint64 {
+	rj.cursor += written
+	rj.family = nextFamily
+	rj.deltaEndGeneration = nextDeltaEnd
+	rj.atomicLastGeneration = nextAtomicGeneration
+	rj.atomicLastKind = nextAtomicKind
+	rj.conditionalChain = nextConditional
+	seq := rj.nextSequence
+	rj.nextSequence++
+	return seq
+}
+
+func encodeRecoveryBatchEntries(
+	buf []byte, cursor, bodyEnd uint64,
+	recordKind uint16, entries []RecoveryBatchEntry,
+) (uint64, error) {
+	var prevKey []byte
+	for i := range entries {
+		entry := entries[i]
+		if !recoveryBatchEntryKindAllowed(recordKind, entry.Kind) ||
+			!recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
+			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
+		}
+		if len(entry.Key) == 0 ||
+			uint64(len(entry.Key)) > uint64(^uint32(0)) ||
+			uint64(len(entry.Value)) > uint64(^uint32(0)) {
+			return 0, fmt.Errorf("%w: batch entry key or value length", ErrInvalidWrite)
+		}
+		if recordKind != recoveryRecordKindDeltaBatch && i != 0 &&
+			bytes.Compare(prevKey, entry.Key) >= 0 {
+			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
+		}
+		prevKey = entry.Key
+		entryEnd := cursor + RecoveryBatchEntryHeaderSize +
+			uint64(len(entry.Key)) + uint64(len(entry.Value))
+		if entryEnd > bodyEnd {
+			return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
+		}
+		eh := buf[cursor : cursor+RecoveryBatchEntryHeaderSize]
+		_ = eh[11]
+		binary.LittleEndian.PutUint16(eh[0:2], entry.Kind)
+		eh[2], eh[3] = 0, 0
+		binary.LittleEndian.PutUint32(eh[4:8], uint32(len(entry.Key)))
+		binary.LittleEndian.PutUint32(eh[8:12], uint32(len(entry.Value)))
+		cursor += RecoveryBatchEntryHeaderSize
+		cursor += uint64(copy(buf[cursor:], entry.Key))
+		cursor += uint64(copy(buf[cursor:], entry.Value))
+	}
+	if cursor != bodyEnd {
+		return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
+	}
+	return cursor, nil
+}
+
 func encodeRecoveryBatchRecordPrepared(
 	dst []byte, sectorSize uint32, rec RecoveryRecord,
 	plan RecoveryBatchPlan,
@@ -301,40 +361,9 @@ func encodeRecoveryBatchRecordPrepared(
 	writeRecoveryRecordPrefix(buf, rec.Kind, rec.Sequence, rec.Generation, uint32(len(rec.Entries)), uint32(plan.bodyLen))
 	cursor := uint64(RecoveryJournalRecordPrefixSize)
 	bodyEnd := cursor + plan.bodyLen
-	var prevKey []byte
-	for i := range rec.Entries {
-		entry := rec.Entries[i]
-		if !recoveryBatchEntryKindAllowed(rec.Kind, entry.Kind) ||
-			!recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
-			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-		}
-		if len(entry.Key) == 0 ||
-			uint64(len(entry.Key)) > uint64(^uint32(0)) ||
-			uint64(len(entry.Value)) > uint64(^uint32(0)) {
-			return 0, fmt.Errorf("%w: batch entry key or value length", ErrInvalidWrite)
-		}
-		if rec.Kind != recoveryRecordKindDeltaBatch && i != 0 &&
-			bytes.Compare(prevKey, entry.Key) >= 0 {
-			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-		}
-		prevKey = entry.Key
-		entryEnd := cursor + RecoveryBatchEntryHeaderSize +
-			uint64(len(entry.Key)) + uint64(len(entry.Value))
-		if entryEnd > bodyEnd {
-			return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
-		}
-		eh := buf[cursor : cursor+RecoveryBatchEntryHeaderSize]
-		_ = eh[11]
-		binary.LittleEndian.PutUint16(eh[0:2], entry.Kind)
-		eh[2], eh[3] = 0, 0
-		binary.LittleEndian.PutUint32(eh[4:8], uint32(len(entry.Key)))
-		binary.LittleEndian.PutUint32(eh[8:12], uint32(len(entry.Value)))
-		cursor += RecoveryBatchEntryHeaderSize
-		cursor += uint64(copy(buf[cursor:], entry.Key))
-		cursor += uint64(copy(buf[cursor:], entry.Value))
-	}
-	if cursor != bodyEnd {
-		return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
+	cursor, err := encodeRecoveryBatchEntries(buf, cursor, bodyEnd, rec.Kind, rec.Entries)
+	if err != nil {
+		return 0, err
 	}
 	checksum := PageChecksum(buf[:cursor])
 	writeRecoveryRecordTrailer(buf, int(cursor), rec.Generation, checksum)
@@ -691,15 +720,7 @@ func (rj *RecoveryJournal) Append(kind uint16, generation uint64, key, value []b
 	}); err != nil {
 		return 0, err
 	}
-	rj.cursor += uint64(padded)
-	rj.family = nextFamily
-	rj.deltaEndGeneration = nextDeltaEnd
-	rj.atomicLastGeneration = nextAtomicGeneration
-	rj.atomicLastKind = nextAtomicKind
-	rj.conditionalChain = nextConditional
-	sequence := rj.nextSequence
-	rj.nextSequence++
-	return sequence, nil
+	return rj.commitAppendWindow(uint64(padded), nextFamily, nextDeltaEnd, nextAtomicGeneration, nextAtomicKind, nextConditional), nil
 }
 
 // Fits reports whether a record of the given key and value lengths would fit in
@@ -945,13 +966,5 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 	if err != nil {
 		return 0, err
 	}
-	rj.cursor += uint64(written)
-	rj.family = nextFamily
-	rj.deltaEndGeneration = nextDeltaEnd
-	rj.atomicLastGeneration = nextAtomicGeneration
-	rj.atomicLastKind = nextAtomicKind
-	rj.conditionalChain = nextConditional
-	sequence := rj.nextSequence
-	rj.nextSequence++
-	return sequence, nil
+	return rj.commitAppendWindow(uint64(written), nextFamily, nextDeltaEnd, nextAtomicGeneration, nextAtomicKind, nextConditional), nil
 }

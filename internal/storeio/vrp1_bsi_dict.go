@@ -399,6 +399,61 @@ func (v *DictBSIView) RangeStringInto(dst []byte, lo, hi []byte, loInc, hiInc bo
 	return v.bsi.BetweenInto(dst, int64(loID), int64(hiExcl-1), true, true, mask, &sc.BSI)
 }
 
+func vbdPrefixUpperBound(prefix []byte, scratch *[]byte) ([]byte, bool) {
+	lastNonFF := -1
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] < 0xff {
+			lastNonFF = i
+			break
+		}
+	}
+	if lastNonFF < 0 {
+		return nil, false
+	}
+	need := lastNonFF + 1
+	if cap(*scratch) < need {
+		*scratch = make([]byte, need)
+	}
+	nextP := (*scratch)[:need]
+	copy(nextP, prefix[:need])
+	nextP[lastNonFF]++
+	return nextP, true
+}
+
+func (v *DictBSIView) prefixRange(prefix []byte, scratch *[]byte) (loID, hiExcl int) {
+	card := int(v.card)
+	loID = v.lowerBound(prefix, 0, card)
+	if loID >= card {
+		return loID, loID
+	}
+	hiExcl = card
+	if nextP, ok := vbdPrefixUpperBound(prefix, scratch); ok {
+		hiExcl = v.lowerBound(nextP, loID, card)
+	}
+	return loID, hiExcl
+}
+
+func (v *DictBSIView) matchSortedInIDs(sortedVals [][]byte, dst []int64) []int64 {
+	ids := dst[:0]
+	lo := 0
+	card := int(v.card)
+	for i, s := range sortedVals {
+		if i > 0 && bytes.Equal(s, sortedVals[i-1]) {
+			continue
+		}
+		pos := v.lowerBound(s, lo, card)
+		if pos >= card {
+			break
+		}
+		lo = pos
+		if bytes.Equal(v.EntryAt(pos), s) {
+			ids = append(ids, int64(pos))
+			lo = pos + 1
+		}
+	}
+	return ids
+}
+
 // PrefixInto evaluates LIKE 'prefix%' purely via O(log C) lexicographical bounds
 // and a single BSI1 BetweenInto. Exact for all byte sequences including 0xFF and "".
 func (v *DictBSIView) PrefixInto(dst []byte, prefix []byte, mask *RoaringView, sc *DictBSIScratch) ([]byte, error) {
@@ -414,37 +469,7 @@ func (v *DictBSIView) PrefixInto(dst []byte, prefix []byte, mask *RoaringView, s
 		}
 		return AndInto(dst, v.bsi.EBM(), mask, &sc.BSI.rp)
 	}
-	loID := v.lowerBound(prefix, 0, int(v.card))
-	if loID >= int(v.card) {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
-	}
-
-	// Compute exclusive upper bound prefix (increment rightmost byte < 0xFF).
-	// If all bytes are 0xFF, every string >= prefix matches through card-1.
-	lastNonFF := -1
-	for i := len(prefix) - 1; i >= 0; i-- {
-		if prefix[i] < 0xff {
-			lastNonFF = i
-			break
-		}
-	}
-	hiExcl := int(v.card)
-	if lastNonFF >= 0 {
-		need := lastNonFF + 1
-		var stackBuf [128]byte
-		var nextP []byte
-		if need <= len(stackBuf) {
-			nextP = stackBuf[:need]
-		} else {
-			if cap(sc.prefixBuf) < need {
-				sc.prefixBuf = make([]byte, need)
-			}
-			nextP = sc.prefixBuf[:need]
-		}
-		copy(nextP, prefix[:need])
-		nextP[lastNonFF]++
-		hiExcl = v.lowerBound(nextP, loID, int(v.card))
-	}
+	loID, hiExcl := v.prefixRange(prefix, &sc.prefixBuf)
 	if loID >= hiExcl {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
@@ -467,23 +492,7 @@ func (v *DictBSIView) InStringsInto(dst []byte, sortedVals [][]byte, mask *Roari
 	if sc == nil {
 		sc = &DictBSIScratch{}
 	}
-	ids := sc.idBuf[:0]
-	lo := 0
-	card := int(v.card)
-	for i, s := range sortedVals {
-		if i > 0 && bytes.Equal(s, sortedVals[i-1]) {
-			continue
-		}
-		pos := v.lowerBound(s, lo, card)
-		if pos >= card {
-			break
-		}
-		lo = pos
-		if bytes.Equal(v.EntryAt(pos), s) {
-			ids = append(ids, int64(pos))
-			lo = pos + 1
-		}
-	}
+	ids := v.matchSortedInIDs(sortedVals, sc.idBuf)
 	sc.idBuf = ids
 	if len(ids) == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
@@ -604,10 +613,13 @@ func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringVie
 			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.bsi.slices[b], key, &rp.arrBuf)
 		}
 		clear(sc.outBM[:])
-		outCnt := 0
 		hasAny := false
-		inChunkBMRecurseCount(keys, root, rootCnt, bw-1, sc.grpPtrs, sc.lvlBM, &sc.outBM, &outCnt, &hasAny)
-		if !hasAny || outCnt == 0 {
+		inChunkBMRecurse(keys, root, bw-1, sc.grpPtrs, sc.lvlBM, &sc.outBM, &hasAny)
+		if !hasAny {
+			continue
+		}
+		outCnt := rpBitmapPopCount(sc.outBM[:])
+		if outCnt == 0 {
 			continue
 		}
 		rp.emitOptimalFromBitmap(key, sc.outBM[:], outCnt)
@@ -615,53 +627,6 @@ func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringVie
 		total += uint64(outCnt)
 	}
 	return finalizeVRP1(dst, chunks, total, rp.dirBuf, rp.payloadBuf)
-}
-
-func inChunkBMRecurseCount(keys []uint64, cur []byte, curCnt int, b int, slicePtrs [][]byte, lvlBM [][8192]byte, out *[8192]byte, outCnt *int, hasAny *bool) {
-	if len(keys) == 0 || curCnt == 0 {
-		return
-	}
-	if b < 0 {
-		if !*hasAny {
-			copy(out[:], cur)
-			*outCnt = curCnt
-			*hasAny = true
-			return
-		}
-		*outCnt = rpBitmapOrInto(out[:], out[:], cur)
-		return
-	}
-	bit := uint64(1) << uint(b)
-	lo, hi := 0, len(keys)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if keys[mid]&bit == 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	mid := lo
-	sb := slicePtrs[b]
-	if sb == nil {
-		// All rows in this chunk have bit b == 0.
-		if mid > 0 {
-			inChunkBMRecurseCount(keys[:mid], cur, curCnt, b-1, slicePtrs, lvlBM, out, outCnt, hasAny)
-		}
-		return
-	}
-	// Left branch: bit b == 0.
-	if mid > 0 {
-		if cnt := rpBitmapAndNotInto(lvlBM[b][:], cur, sb); cnt > 0 {
-			inChunkBMRecurseCount(keys[:mid], lvlBM[b][:], cnt, b-1, slicePtrs, lvlBM, out, outCnt, hasAny)
-		}
-	}
-	// Right branch: bit b == 1.
-	if mid < len(keys) {
-		if cnt := rpBitmapAndInto(lvlBM[b][:], cur, sb); cnt > 0 {
-			inChunkBMRecurseCount(keys[mid:], lvlBM[b][:], cnt, b-1, slicePtrs, lvlBM, out, outCnt, hasAny)
-		}
-	}
 }
 
 func inChunkBMRecurse(keys []uint64, cur []byte, b int, slicePtrs [][]byte, lvlBM [][8192]byte, out *[8192]byte, hasAny *bool) {

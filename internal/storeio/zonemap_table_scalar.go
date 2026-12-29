@@ -25,11 +25,16 @@ func vzmFilterIntEqScalar(mins, maxs []int64, blooms []uint64, target int64, mas
 	return out
 }
 
-func vzmFilterIntInScalar(mins, maxs []int64, blooms []uint64, envMin, envMax int64, vals []int64, masks []uint64, out []uint32) []uint32 {
-	var unionMask uint64
+func vzmOrMasks(masks []uint64) uint64 {
+	var u uint64
 	for _, m := range masks {
-		unionMask |= m
+		u |= m
 	}
+	return u
+}
+
+func vzmFilterIntInScalar(mins, maxs []int64, blooms []uint64, envMin, envMax int64, vals []int64, masks []uint64, out []uint32) []uint32 {
+	unionMask := vzmOrMasks(masks)
 	for i := range mins {
 		mn, mx, bl := mins[i], maxs[i], blooms[i]
 		if mx < envMin || mn > envMax || bl&unionMask == 0 {
@@ -64,10 +69,7 @@ func vzmFilterBytesRangeScalar(min8s, max8s []uint64, lo8, hi8 uint64, out []uin
 }
 
 func vzmFilterBytesInScalar(min8s, max8s, blooms []uint64, envMin, envMax uint64, pfxs, masks []uint64, out []uint32) []uint32 {
-	var unionMask uint64
-	for _, m := range masks {
-		unionMask |= m
-	}
+	unionMask := vzmOrMasks(masks)
 	for i := range min8s {
 		mn, mx, bl := min8s[i], max8s[i], blooms[i]
 		if mx < envMin || mn > envMax || bl&unionMask == 0 {
@@ -132,10 +134,4 @@ func vzmFilterNotNullScalar(nulls []byte, leaves int, out []uint32) []uint32 {
 		}
 	}
 	return out
-}
-
-func bitsCountTrailingZeros64(x uint64) int {
-	// Branchless De Bruijn CTZ avoided: use math/bits via helper import alias?
-	// Inline directly with small loop? No, just import math/bits cleanly.
-	return bitsTrailingZeros64(x)
 }

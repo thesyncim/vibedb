@@ -364,6 +364,33 @@ func (b *pageCacheBlocks) add(index uint32, span uint8) {
 	b.addClass(index, span, b.zoneClass(index))
 }
 
+func pageCacheLinkAdd[T uint16 | uint32](head uint32, index uint32, linkAt func(uint32) *pageCacheBlockLink[T]) {
+	*linkAt(index) = pageCacheBlockLink[T]{next: T(head + 1)}
+	if head != pageCacheNoBlock {
+		linkAt(head).prev = T(index + 1)
+	}
+}
+
+func pageCacheLinkRemove[T uint16 | uint32](head *uint32, index uint32, linkAt func(uint32) *pageCacheBlockLink[T]) {
+	link := *linkAt(index)
+	if link.prev == 0 {
+		*head = uint32(link.next) - 1
+	} else {
+		linkAt(uint32(link.prev) - 1).next = link.next
+	}
+	if link.next != 0 {
+		linkAt(uint32(link.next) - 1).prev = link.prev
+	}
+}
+
+func (b *pageCacheBlocks) narrowLink(i uint32) *pageCacheBlockLink[uint16] {
+	return &b.narrowBlocks[i>>pageCacheBlockDirShift].links[i&pageCacheBlockDirMask]
+}
+
+func (b *pageCacheBlocks) wideLink(i uint32) *pageCacheBlockLink[uint32] {
+	return &b.wideBlocks[i>>pageCacheBlockDirShift].links[i&pageCacheBlockDirMask]
+}
+
 func (b *pageCacheBlocks) addClass(
 	index uint32, span uint8, class pageCacheBlockClass,
 ) {
@@ -371,17 +398,9 @@ func (b *pageCacheBlocks) addClass(
 	b.ensureBlock(index)
 	b.setSpan(index, span)
 	if !b.isWide {
-		bi, off := index>>pageCacheBlockDirShift, index&pageCacheBlockDirMask
-		b.narrowBlocks[bi].links[off] = pageCacheBlockLink[uint16]{next: uint16(head + 1)}
-		if head != pageCacheNoBlock {
-			b.narrowBlocks[head>>pageCacheBlockDirShift].links[head&pageCacheBlockDirMask].prev = uint16(index + 1)
-		}
+		pageCacheLinkAdd(head, index, b.narrowLink)
 	} else {
-		bi, off := index>>pageCacheBlockDirShift, index&pageCacheBlockDirMask
-		b.wideBlocks[bi].links[off] = pageCacheBlockLink[uint32]{next: head + 1}
-		if head != pageCacheNoBlock {
-			b.wideBlocks[head>>pageCacheBlockDirShift].links[head&pageCacheBlockDirMask].prev = index + 1
-		}
+		pageCacheLinkAdd(head, index, b.wideLink)
 	}
 	b.setHead(class, span, index)
 }
@@ -399,28 +418,8 @@ func (b *pageCacheBlocks) removeClass(
 	b.setSpan(index, 0)
 	head := &b.heads[b.listIndex(class, span)]
 	if !b.isWide {
-		link := b.narrowBlocks[index>>pageCacheBlockDirShift].links[index&pageCacheBlockDirMask]
-		if link.prev == 0 {
-			*head = uint32(link.next) - 1
-		} else {
-			prev := uint32(link.prev) - 1
-			b.narrowBlocks[prev>>pageCacheBlockDirShift].links[prev&pageCacheBlockDirMask].next = link.next
-		}
-		if link.next != 0 {
-			next := uint32(link.next) - 1
-			b.narrowBlocks[next>>pageCacheBlockDirShift].links[next&pageCacheBlockDirMask].prev = link.prev
-		}
+		pageCacheLinkRemove(head, index, b.narrowLink)
 		return
 	}
-	link := b.wideBlocks[index>>pageCacheBlockDirShift].links[index&pageCacheBlockDirMask]
-	if link.prev == 0 {
-		*head = link.next - 1
-	} else {
-		prev := link.prev - 1
-		b.wideBlocks[prev>>pageCacheBlockDirShift].links[prev&pageCacheBlockDirMask].next = link.next
-	}
-	if link.next != 0 {
-		next := link.next - 1
-		b.wideBlocks[next>>pageCacheBlockDirShift].links[next&pageCacheBlockDirMask].prev = link.prev
-	}
+	pageCacheLinkRemove(head, index, b.wideLink)
 }

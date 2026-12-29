@@ -5,6 +5,41 @@ import (
 	"fmt"
 )
 
+func (c *PageCache) reserveDirtySlotLocked(hash uint64, key pageCacheKey, reservedSpan int) (index, existing int, found bool, err error) {
+	triedGrow := false
+	triedForceGrow := false
+	for {
+		if c.closing.Load() || c.closed {
+			return 0, 0, false, ErrPageCacheClosed
+		}
+		if idx, ok := c.lookupLocked(hash, key); ok {
+			return 0, idx, true, nil
+		}
+		if !triedGrow && c.tryGrowActiveBudgetLocked(reservedSpan, false) {
+			triedGrow = true
+			continue
+		}
+		var ok bool
+		if reservedSpan == 1 {
+			index, ok = c.reserveOpenSlotLocked()
+		}
+		if !ok {
+			index, ok = c.reserveLocked(reservedSpan)
+		}
+		if ok {
+			return index, 0, false, nil
+		}
+		if !triedForceGrow && c.tryGrowActiveBudgetLocked(reservedSpan, true) {
+			triedForceGrow = true
+			continue
+		}
+		if c.activeLoads == 0 {
+			return 0, 0, false, ErrPageCachePinned
+		}
+		c.cond.Wait()
+	}
+}
+
 // reserveDirtyFrame reserves the cache extent before encoding and returns its
 // exact capacity-clipped bytes. The frame is published in loading state, so it
 // cannot be evicted or observed by a reader before sealDirtyFrame validates
@@ -22,47 +57,14 @@ func (c *PageCache) reserveDirtyFrame(
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closing.Load() || c.closed {
-		return 0, nil, ErrPageCacheClosed
-	}
 	hash := cacheKeyHash(key)
-	logicalSpan := int(ref.Length) / c.options.PageSize
-	reservedSpan := pageCacheReservedSpan(logicalSpan)
-	triedGrow := false
-	triedForceGrow := false
-	var index int
-	for {
-		if c.closing.Load() || c.closed {
-			return 0, nil, ErrPageCacheClosed
-		}
-		if _, ok := c.lookupLocked(hash, key); ok {
-			return 0, nil, fmt.Errorf(
-				"%w: duplicate dirty page reservation",
-				ErrPageCacheReference,
-			)
-		}
-		if !triedGrow && c.tryGrowActiveBudgetLocked(reservedSpan, false) {
-			triedGrow = true
-			continue
-		}
-		var ok bool
-		if reservedSpan == 1 {
-			index, ok = c.reserveOpenSlotLocked()
-		}
-		if !ok {
-			index, ok = c.reserveLocked(reservedSpan)
-		}
-		if ok {
-			break
-		}
-		if !triedForceGrow && c.tryGrowActiveBudgetLocked(reservedSpan, true) {
-			triedForceGrow = true
-			continue
-		}
-		if c.activeLoads == 0 {
-			return 0, nil, ErrPageCachePinned
-		}
-		c.cond.Wait()
+	reservedSpan := pageCacheReservedSpan(int(ref.Length) / c.options.PageSize)
+	index, _, found, err := c.reserveDirtySlotLocked(hash, key, reservedSpan)
+	if err != nil {
+		return 0, nil, err
+	}
+	if found {
+		return 0, nil, fmt.Errorf("%w: duplicate dirty page reservation", ErrPageCacheReference)
 	}
 	frame := c.frameAt(index)
 	frame.lock.Lock()
@@ -285,54 +287,24 @@ func (c *PageCache) admitDirtyValidated(
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closing.Load() || c.closed {
-		return ErrPageCacheClosed
-	}
 	hash := cacheKeyHash(key)
-	logicalSpan := int(ref.Length) / c.options.PageSize
-	reservedSpan := pageCacheReservedSpan(logicalSpan)
-	triedGrow := false
-	triedForceGrow := false
-	var index int
-	for {
-		if c.closing.Load() || c.closed {
-			return ErrPageCacheClosed
+	reservedSpan := pageCacheReservedSpan(int(ref.Length) / c.options.PageSize)
+	index, existing, found, err := c.reserveDirtySlotLocked(hash, key, reservedSpan)
+	if err != nil {
+		return err
+	}
+	if found {
+		frame := c.frameAt(existing)
+		frame.lock.Lock()
+		defer frame.lock.Unlock()
+		if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != dirtyGeneration ||
+			!bytes.Equal(c.extentBytes(existing, ref.Length), src) {
+			return fmt.Errorf("%w: conflicting dirty page", ErrPageCacheReference)
 		}
-		if existing, ok := c.lookupLocked(hash, key); ok {
-			frame := c.frameAt(existing)
-			frame.lock.Lock()
-			defer frame.lock.Unlock()
-			if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != dirtyGeneration ||
-				!bytes.Equal(c.extentBytes(existing, ref.Length), src) {
-				return fmt.Errorf("%w: conflicting dirty page", ErrPageCacheReference)
-			}
-			if bufferedOwned {
-				frame.flags.Or(pageCacheFrameBufferedOwned)
-			}
-			return nil
+		if bufferedOwned {
+			frame.flags.Or(pageCacheFrameBufferedOwned)
 		}
-		if !triedGrow && c.tryGrowActiveBudgetLocked(reservedSpan, false) {
-			triedGrow = true
-			continue
-		}
-		var ok bool
-		if reservedSpan == 1 {
-			index, ok = c.reserveOpenSlotLocked()
-		}
-		if !ok {
-			index, ok = c.reserveLocked(reservedSpan)
-		}
-		if ok {
-			break
-		}
-		if !triedForceGrow && c.tryGrowActiveBudgetLocked(reservedSpan, true) {
-			triedForceGrow = true
-			continue
-		}
-		if c.activeLoads == 0 {
-			return ErrPageCachePinned
-		}
-		c.cond.Wait()
+		return nil
 	}
 	frame := c.frameAt(index)
 	frame.lock.Lock()

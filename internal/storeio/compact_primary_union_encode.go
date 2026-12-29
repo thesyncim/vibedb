@@ -155,6 +155,37 @@ func (u *compactPrimaryUnionScratch) findOrInsertDictMask(m []byte, varMaskBytes
 	}
 }
 
+func appendEncodedUnionStream(
+	payload []byte, stream compactStreamEncoding,
+	hasStructural, hasTableDict *bool,
+) ([]byte, bool, error) {
+	*hasStructural = *hasStructural || stream.kind == compactStreamStructural
+	*hasTableDict = *hasTableDict || stream.kind == compactStreamDictFSST
+	payload, err := stream.appendBinary(payload)
+	if err == ErrCommonPrimaryLeafFull {
+		return payload, false, nil
+	}
+	if err != nil {
+		return payload, false, err
+	}
+	return payload, true, nil
+}
+
+func maybeCompactDictTemplate(
+	payload []byte, entryStart, templateStart int, dictFlag byte,
+	dict *TableDict, hasTableDict *bool,
+) []byte {
+	if dict != nil {
+		if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
+			payload = payload[:templateStart]
+			payload[entryStart+6] = dictFlag
+			payload = binary.LittleEndian.AppendUint16(payload, tplID)
+			*hasTableDict = true
+		}
+	}
+	return payload
+}
+
 // tryBuildUnionStripePayload attempts to merge overlapping top-level JSON
 // object shapes into one sparse union shape with dense-only columns and a
 // compact presence bitmask. Returns ok=true only when the resulting payload is
@@ -481,42 +512,16 @@ func tryBuildUnionStripePayload(
 	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
 	rankBytes := restarts * outShapeCount * 2
 
-	u.counts = slices.Grow(u.counts[:0], outShapeCount)[:outShapeCount]
-	clear(u.counts)
-	u.shapeCodes = slices.Grow(u.shapeCodes[:0], shapeCodeBytes)[:shapeCodeBytes]
-	clear(u.shapeCodes)
-	for row := range rowCount {
-		s := int(builder.rows[row].shape)
-		if s < 0 {
-			compactPutBits(u.shapeCodes, row*shapeWidth, shapeWidth, uint64(outShapeCount))
-			continue
-		}
-		out := int(u.shapeRemap[s])
-		compactPutBits(u.shapeCodes, row*shapeWidth, shapeWidth, uint64(out))
-		u.counts[out]++
-	}
-	u.shapeEnds = slices.Grow(u.shapeEnds[:0], outShapeCount)[:outShapeCount]
-	rowsWithShape := uint16(0)
-	for s := range outShapeCount {
-		rowsWithShape += u.counts[s]
-		u.shapeEnds[s] = rowsWithShape
-	}
-	u.shapeOrder = slices.Grow(u.shapeOrder[:0], int(rowsWithShape))[:rowsWithShape]
-	for s := range outShapeCount {
-		if s == 0 {
-			u.counts[s] = 0
-		} else {
-			u.counts[s] = u.shapeEnds[s-1]
-		}
-	}
-	for row := range rowCount {
-		s := int(builder.rows[row].shape)
-		if s >= 0 {
-			out := int(u.shapeRemap[s])
-			u.shapeOrder[u.counts[out]] = uint16(row)
-			u.counts[out]++
-		}
-	}
+	u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes = packShapeCodesAndOrder(
+		u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes,
+		rowCount, outShapeCount, shapeWidth,
+		func(row int) int {
+			if s := int(builder.rows[row].shape); s >= 0 {
+				return int(u.shapeRemap[s])
+			}
+			return -1
+		},
+	)
 
 	// Build candidate union payload reusing standard key/slot/overflow/summary/stamp sections.
 	stdHeaderSize := compactPrimaryHeaderBytes + 4*stdShapeCount
@@ -566,22 +571,7 @@ func tryBuildUnionStripePayload(
 	payload = append(payload, stdOverflow...)
 	payload = append(payload, u.shapeCodes...)
 
-	clear(u.counts)
-	for block := range restarts {
-		for s := range outShapeCount {
-			var enc [2]byte
-			binary.LittleEndian.PutUint16(enc[:], u.counts[s])
-			payload = append(payload, enc[:]...)
-		}
-		first := block * compactStreamRestart
-		last := min(first+compactStreamRestart, rowCount)
-		for row := first; row < last; row++ {
-			s := int(compactReadBits(u.shapeCodes, row*shapeWidth, shapeWidth))
-			if s < outShapeCount {
-				u.counts[s]++
-			}
-		}
-	}
+	payload = appendShapeRankTable(payload, u.counts, u.shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)
 
 	// Build dense-only value arrays for each union column in a single pass.
 	// Store flat slices per column by counting then filling.
@@ -609,14 +599,7 @@ func tryBuildUnionStripePayload(
 			payload = append(payload, kLenBuf[:]...)
 			payload = append(payload, u.keyBlock...)
 			payload = append(payload, u.always...)
-			if dict != nil {
-				if tplID, ok := dict.LookupTemplate(payload[tmplStart:]); ok {
-					payload = payload[:tmplStart]
-					payload[entryStart+6] = compactShapeUnionDictTpl
-					payload = binary.LittleEndian.AppendUint16(payload, tplID)
-					hasTableDict = true
-				}
-			}
+			payload = maybeCompactDictTemplate(payload, entryStart, tmplStart, compactShapeUnionDictTpl, dict, &hasTableDict)
 			payload = append(payload, maskPayload...)
 			binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-tmplStart))
 
@@ -670,16 +653,11 @@ func tryBuildUnionStripePayload(
 					prevEnd = end
 				}
 			}
+			var ok bool
 			for dc := range denseCols {
 				vals := u.denseValues[colOffsets[dc]:colOffsets[dc+1]]
-				stream := scratch.stream.encode(vals)
-				hasStructural = hasStructural || stream.kind == compactStreamStructural
-				hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-				payload, err = stream.appendBinary(payload)
-				if err == ErrCommonPrimaryLeafFull {
-					return standardPayload, false, nil
-				}
-				if err != nil {
+				payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encode(vals), &hasStructural, &hasTableDict)
+				if err != nil || !ok {
 					return standardPayload, false, err
 				}
 				if len(payload)+len(stdTail) >= len(standardPayload) {
@@ -692,14 +670,8 @@ func tryBuildUnionStripePayload(
 				binary.LittleEndian.PutUint32(kvTotalBuf[:], uint32(len(u.kvKeysRaw)))
 				payload = append(payload, kvTotalBuf[:]...)
 				for _, kvVals := range [3][][]byte{u.kvCountsRaw, u.kvKeysRaw, u.kvValsRaw} {
-					stream := scratch.stream.encode(kvVals)
-					hasStructural = hasStructural || stream.kind == compactStreamStructural
-					hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-					payload, err = stream.appendBinary(payload)
-					if err == ErrCommonPrimaryLeafFull {
-						return standardPayload, false, nil
-					}
-					if err != nil {
+					payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encode(kvVals), &hasStructural, &hasTableDict)
+					if err != nil || !ok {
 						return standardPayload, false, err
 					}
 				}
@@ -732,14 +704,7 @@ func tryBuildUnionStripePayload(
 		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
 		templateStart := len(payload)
 		payload = appendCompactPrimaryTemplate(payload, builder, plan)
-		if dict != nil {
-			if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
-				payload = payload[:templateStart]
-				payload[entryStart+6] = compactShapeDictTpl
-				payload = binary.LittleEndian.AppendUint16(payload, tplID)
-				hasTableDict = true
-			}
-		}
+		payload = maybeCompactDictTemplate(payload, entryStart, templateStart, compactShapeDictTpl, dict, &hasTableDict)
 		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-templateStart))
 		streamsStart := len(payload)
 		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
@@ -752,14 +717,9 @@ func tryBuildUnionStripePayload(
 				canonical := builder.canonicalOf(rowIndex)
 				values[ordinal] = canonical[span.Start:span.End]
 			}
-			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
-			hasStructural = hasStructural || stream.kind == compactStreamStructural
-			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-			payload, err = stream.appendBinary(payload)
-			if err == ErrCommonPrimaryLeafFull {
-				return standardPayload, false, nil
-			}
-			if err != nil {
+			var ok bool
+			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(values, shapeRows, rowCount), &hasStructural, &hasTableDict)
+			if err != nil || !ok {
 				return standardPayload, false, err
 			}
 		}

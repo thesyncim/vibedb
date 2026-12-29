@@ -9,6 +9,38 @@ import (
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
 
+func (st *compactStreamView) prepareDictAggTable(sp *LeafAggSpec, nonNull *[256]bool, vals *[256]int64) bool {
+	for id := range st.dictCount {
+		entry, ok := st.dictionaryEntry(id)
+		if !ok {
+			return false
+		}
+		if bytes.Equal(entry, []byte("null")) {
+			nonNull[id] = false
+			continue
+		}
+		nonNull[id] = true
+		switch sp.Op {
+		case LeafAggCount:
+		case LeafAggSumInt, LeafAggMinInt, LeafAggMaxInt:
+			iv, ok := CanonicalIntValue(entry)
+			if !ok {
+				return false
+			}
+			vals[id] = iv
+		case LeafAggSumDecimal, LeafAggMinDecimal, LeafAggMaxDecimal:
+			m, ok := parseDecimalAtScale(entry, sp.Scale)
+			if !ok {
+				return false
+			}
+			vals[id] = m
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (st *compactStreamView) aggGroupOnRange(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
@@ -32,20 +64,7 @@ func (st *compactStreamView) aggGroupOnRange(
 
 	// Fast fused FOR SIMD path for any contiguous range (128, 256, 512, ... rows).
 	if st.kind == compactStreamFOR && st.dictCount == 0 && len(st.dictDir) == 0 && len(st.dictData) == 0 && st.validIntegerFORData() {
-		allInt := true
-		needSum := false
-		for gm := groupMask; gm != 0; {
-			idx := bits.TrailingZeros32(gm)
-			gm &= gm - 1
-			switch specs[idx].Op {
-			case LeafAggCount:
-			case LeafAggSumInt:
-				needSum = true
-			case LeafAggMinInt, LeafAggMaxInt:
-			default:
-				allInt = false
-			}
-		}
+		allInt, needSum, _, _ := forGroupOps(specs, groupMask)
 		if allInt && (st.width == 0 || st.width == 8 || st.width == 16 || st.width == 32) {
 			fBase := int64(binary.LittleEndian.Uint64(st.data))
 			var sumD, mnD, mxD uint64
@@ -58,53 +77,7 @@ func (st *compactStreamView) aggGroupOnRange(
 			case 32:
 				sumD, mnD, mxD = sumMinMaxPacked32SIMD(st.data[8+base*4:8+(base+count)*4], count)
 			}
-			var finalSum int64
-			if needSum {
-				if sumD > math.MaxInt64 {
-					return false
-				}
-				var good bool
-				finalSum, good = checkedMulAddInt64(0, fBase, count)
-				if !good {
-					return false
-				}
-				finalSum, good = checkedAddInt64(finalSum, int64(sumD))
-				if !good {
-					return false
-				}
-			}
-			minVal := int64(uint64(fBase) + mnD)
-			maxVal := int64(uint64(fBase) + mxD)
-			for gm := groupMask; gm != 0; {
-				idx := bits.TrailingZeros32(gm)
-				gm &= gm - 1
-				switch specs[idx].Op {
-				case LeafAggCount:
-					acc[idx].Count += int64(count)
-				case LeafAggSumInt:
-					if !acc[idx].HasValue {
-						acc[idx].HasValue = true
-						acc[idx].IntVal = finalSum
-					} else {
-						s, good := checkedAddInt64(acc[idx].IntVal, finalSum)
-						if !good {
-							return false
-						}
-						acc[idx].IntVal = s
-					}
-				case LeafAggMinInt:
-					if !acc[idx].HasValue || minVal < acc[idx].IntVal {
-						acc[idx].HasValue = true
-						acc[idx].IntVal = minVal
-					}
-				case LeafAggMaxInt:
-					if !acc[idx].HasValue || maxVal > acc[idx].IntVal {
-						acc[idx].HasValue = true
-						acc[idx].IntVal = maxVal
-					}
-				}
-			}
-			return true
+			return commitFORDeltaGroupAggs(specs, acc, groupMask, fBase, count, sumD, mnD, mxD, 0, needSum, true)
 		}
 	}
 
@@ -154,33 +127,13 @@ func (st *compactStreamView) aggGroupOnChunk(
 ) bool {
 	// Fused FOR masked integer group (single pass over surviving rows, zero per-row overflow checks for width<=32).
 	if st.kind == compactStreamFOR && st.dictCount == 0 && len(st.dictDir) == 0 && len(st.dictData) == 0 && st.validIntegerFORData() {
-		allInt := true
-		needSum := false
-		for gm := groupMask; gm != 0; {
-			idx := bits.TrailingZeros32(gm)
-			gm &= gm - 1
-			switch specs[idx].Op {
-			case LeafAggCount, LeafAggMinInt, LeafAggMaxInt:
-			case LeafAggSumInt:
-				needSum = true
-			default:
-				allInt = false
-			}
-		}
+		allInt, needSum, _, _ := forGroupOps(specs, groupMask)
 		if allInt && st.width < 64 {
 			fBase := int64(binary.LittleEndian.Uint64(st.data))
 			width := int(st.width)
 			packed := st.data[8:]
 			if width == 0 {
-				var finalSum int64
-				if needSum {
-					var good bool
-					finalSum, good = checkedMulAddInt64(0, fBase, surv)
-					if !good {
-						return false
-					}
-				}
-				return commitFORGroupAggs(specs, acc, groupMask, surv, fBase, fBase, finalSum, needSum)
+				return commitFORDeltaGroupAggs(specs, acc, groupMask, fBase, surv, 0, 0, 0, 0, needSum, true)
 			}
 			safeSum := width <= 32
 			var sumD uint64
@@ -196,16 +149,7 @@ func (st *compactStreamView) aggGroupOnChunk(
 					for w != 0 {
 						bit := bits.TrailingZeros64(w)
 						w &= w - 1
-						idx := off + bit
-						var d uint64
-						switch width {
-						case 8:
-							d = uint64(packed[idx])
-						case 16:
-							d = uint64(binary.LittleEndian.Uint16(packed[idx*2:]))
-						default:
-							d = uint64(binary.LittleEndian.Uint32(packed[idx*4:]))
-						}
+						d := readPackedFORWord(packed, width, off+bit)
 						sumD += d
 						minD = min(minD, d)
 						maxD = max(maxD, d)
@@ -245,26 +189,7 @@ func (st *compactStreamView) aggGroupOnChunk(
 			if !hasVal {
 				return true
 			}
-			var finalSum int64
-			if needSum {
-				if safeSum {
-					if sumD > math.MaxInt64 {
-						return false
-					}
-					var good bool
-					finalSum, good = checkedMulAddInt64(0, fBase, surv)
-					if !good {
-						return false
-					}
-					finalSum, good = checkedAddInt64(finalSum, int64(sumD))
-					if !good {
-						return false
-					}
-				} else {
-					finalSum = checkedSum
-				}
-			}
-			return commitFORGroupAggs(specs, acc, groupMask, surv, int64(uint64(fBase)+minD), int64(uint64(fBase)+maxD), finalSum, needSum)
+			return commitFORDeltaGroupAggs(specs, acc, groupMask, fBase, surv, sumD, minD, maxD, checkedSum, needSum, safeSum)
 		}
 	}
 
@@ -914,32 +839,8 @@ func (st *compactStreamView) aggOnChunk(
 	if st.kind == compactStreamDictionary && st.dictCount <= 256 {
 		var isNonNull [256]bool
 		var vals [256]int64
-		for id := range st.dictCount {
-			entry, ok := st.dictionaryEntry(id)
-			if !ok {
-				return false
-			}
-			if bytes.Equal(entry, []byte("null")) {
-				continue
-			}
-			isNonNull[id] = true
-			switch sp.Op {
-			case LeafAggCount:
-			case LeafAggSumInt, LeafAggMinInt, LeafAggMaxInt:
-				iv, ok := CanonicalIntValue(entry)
-				if !ok {
-					return false
-				}
-				vals[id] = iv
-			case LeafAggSumDecimal, LeafAggMinDecimal, LeafAggMaxDecimal:
-				m, ok := parseDecimalAtScale(entry, sp.Scale)
-				if !ok {
-					return false
-				}
-				vals[id] = m
-			default:
-				return false
-			}
+		if !st.prepareDictAggTable(sp, &isNonNull, &vals) {
+			return false
 		}
 		if sp.Op == LeafAggSumDecimal || sp.Op == LeafAggMinDecimal || sp.Op == LeafAggMaxDecimal {
 			acc.Scale = sp.Scale
