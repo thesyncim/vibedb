@@ -249,7 +249,10 @@ func TestPrimaryBatchCanonicalTransactionActualBytes(t *testing.T) {
 			var group *CheckpointGroup
 			if checkpoint {
 				var err error
-				group, err = NewCheckpointGroup(log, members, CheckpointGroupOptions{CheckpointEvery: 64})
+				group, err = NewCheckpointGroup(log, members, CheckpointGroupOptions{
+					CheckpointEvery:        64,
+					WALBackedAdoptExisting: true,
+				})
 				if err != nil {
 					t.Fatal(err)
 				}

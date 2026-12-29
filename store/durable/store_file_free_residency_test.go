@@ -340,6 +340,9 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 					if err := fs.rewriteRetireFixtureRows(want, rows, 100+step); err != nil {
 						t.Fatalf("%s: rewrite: %v", label, err)
 					}
+					if err := fs.flushPhysicalForTest(); err != nil {
+						t.Fatalf("%s: physical flush: %v", label, err)
+					}
 				case op == 3:
 					for _, i := range random.Perm(fixture.rows)[:8] {
 						key := fmt.Sprintf("k%05d", i)
@@ -347,6 +350,9 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 							t.Fatalf("%s: delete: %v", label, err)
 						}
 						delete(want, key)
+					}
+					if err := fs.flushPhysicalForTest(); err != nil {
+						t.Fatalf("%s: physical flush: %v", label, err)
 					}
 				case op == 4:
 					if !fs.freeLoaded {
