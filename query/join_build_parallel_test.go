@@ -47,7 +47,7 @@ func TestJoinBuildParallelParityAllKinds(t *testing.T) {
 		if err := b.index(); err != nil {
 			t.Fatal(err)
 		}
-		if !b.bloom.active {
+		if !b.bloom.active() {
 			t.Fatal("expected Bloom filter to be active on joinBuild")
 		}
 		return &b, keys, locs
@@ -151,8 +151,8 @@ func TestJoinBuildParallelInt64ParityAndBloomRates(t *testing.T) {
 	if err := b.index(); err != nil {
 		t.Fatal(err)
 	}
-	if !b.allInt64 || !b.bloom.active {
-		t.Fatalf("expected allInt64=true and bloom.active=true, got %v %v", b.allInt64, b.bloom.active)
+	if !b.allInt64 || !b.bloom.active() {
+		t.Fatalf("expected allInt64=true and bloom.active=true, got %v %v", b.allInt64, b.bloom.active())
 	}
 
 	probe := make([]int64, probeN)
@@ -259,7 +259,7 @@ func TestJoinBuildParallelEdgeCases(t *testing.T) {
 	if err := small.index(); err != nil {
 		t.Fatal(err)
 	}
-	if small.bloom.active {
+	if small.bloom.active() {
 		t.Fatal("expected Bloom disabled below threshold")
 	}
 	// Probe with 1.0 against allInt64 build (tests canonical hash path).

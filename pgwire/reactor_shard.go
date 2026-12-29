@@ -493,10 +493,9 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 			scratch = sh.rxSlab
 		}
 		if oldLen < len(scratch) {
-			rc.rxRing.copyTo(scratch[:oldLen])
+			rc.rxRing.Read(scratch[:oldLen])
 			rn, rerr := unix.Read(rc.fd, scratch[oldLen:])
 			if rn > 0 {
-				rc.rxRing.resetEmpty()
 				total := oldLen + rn
 				data = scratch[:total]
 				if sh.rxSlab != nil && total > len(sh.rxBuf) {
@@ -507,7 +506,6 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 				sh.detachAndFinalize(rc)
 				return false
 			} else {
-				rc.rxRing.resetEmpty()
 				data = scratch[:oldLen]
 			}
 		} else {

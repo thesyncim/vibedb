@@ -20,8 +20,9 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down after adopting vibemem v0.4.0 and vibecodec v0.9.2.
-	maxProdLibLOC = 510_600
+	// files. Ratcheted down after adopting vibemem v0.4.0, vibecodec v0.9.2,
+	// and vibekit v0.9.0.
+	maxProdLibLOC = 508_196
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).

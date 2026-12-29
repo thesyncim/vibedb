@@ -414,8 +414,7 @@ func (b *joinBinding) discardJoinAttempt() {
 	b.file.masks = nil
 	b.file.batchRows = 0
 	b.file.snapshot = nil
-	b.bloom.blocks = nil
-	b.bloom.disable()
+	b.bloom.clearStorage()
 }
 
 // installStrategy turns a finished inner table into the binding the outer
@@ -442,9 +441,9 @@ func (j *planJoin) installStrategy(b *joinBinding, overflowed bool, stats *ExecS
 		b.mode = joinBindProbe
 		if stats != nil {
 			stats.JoinLookups++
-			if b.bloom.active {
+			if b.bloom.active() {
 				stats.JoinFilters++
-				stats.JoinFilterKeys += b.bloom.inserted
+				stats.JoinFilterKeys += b.bloom.inserted()
 			}
 		}
 		return

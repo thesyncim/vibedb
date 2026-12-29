@@ -505,7 +505,7 @@ func (b *joinBinding) keepFiltering() bool {
 	// Compared as full-width products: on a 64-bit build a row count times an
 	// outer row count times a ratio needs up to 189 bits, long after every
 	// individual count remains a valid int.
-	rejected := int64(b.scanned) - int64(b.bloom.inserted)
+	rejected := int64(b.scanned) - int64(b.bloom.inserted())
 	return joinProduct3GreaterThan2(
 		uint64(rejected),
 		uint64(b.outerRows),

@@ -596,7 +596,7 @@ func (t *WriteTransaction) firstReusableFit(want uint64) (int, bool) {
 		return 0, true
 	}
 	if t.options.ReusableIndex != nil {
-		return t.options.ReusableIndex.firstFitAfterFirst(t.options.Reusable, want)
+		return t.options.ReusableIndex.FirstFit(t.options.Reusable, want)
 	}
 	for i := 1; i < len(t.options.Reusable); i++ {
 		if t.options.Reusable[i].Length >= want {

@@ -110,7 +110,7 @@ func (b *joinBuild) probePairsMorselYield(
 	sc *joinProbeScratch,
 	yield *CooperativeYield,
 ) []joinProbePair {
-	bloomOn := useBloom && b.bloom.active
+	bloomOn := useBloom && b.bloom.active()
 	bloomSkipLeft := 0
 	var pr joinProbe
 	for base := start; base < end; base += joinProbeChunkSize {
@@ -183,7 +183,7 @@ func (b *joinBuild) probeRowsMorselYield(
 	sc *joinProbeScratch,
 	yield *CooperativeYield,
 ) []uint32 {
-	bloomOn := useBloom && b.bloom.active
+	bloomOn := useBloom && b.bloom.active()
 	bloomSkipLeft := 0
 	var pr joinProbe
 	for base := start; base < end; base += joinProbeChunkSize {
@@ -219,7 +219,7 @@ func (b *joinBuild) probeInt64PairsMorsel(
 	useBloom bool,
 	sc *joinProbeScratch,
 ) []joinProbePair {
-	bloomOn := useBloom && b.bloom.active
+	bloomOn := useBloom && b.bloom.active()
 	bloomSkipLeft := 0
 	var pr joinProbe
 	seed := b.seed
@@ -346,7 +346,7 @@ func (b *joinBuild) probeInt64RowsMorsel(
 	useBloom bool,
 	sc *joinProbeScratch,
 ) []uint32 {
-	bloomOn := useBloom && b.bloom.active
+	bloomOn := useBloom && b.bloom.active()
 	bloomSkipLeft := 0
 	var pr joinProbe
 	seed := b.seed
