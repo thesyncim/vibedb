@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/bp128"
+	"github.com/thesyncim/vibecodec/vli1"
 )
 
 var (
@@ -192,7 +193,8 @@ func BenchmarkLane31FVLI1UpperBound(b *testing.B) {
 		b.ReportAllocs()
 		var sum int
 		for i := 0; b.Loop(); i++ {
-			sum += vli1UpperBound(keys, 0, len(keys)-1, probes[i&1023])
+			idx, _ := vli1.SearchFloor(keys, nil, probes[i&1023])
+			sum += idx
 		}
 		lane31fIntSink = sum
 	})

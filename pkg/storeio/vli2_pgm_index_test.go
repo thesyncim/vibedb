@@ -9,6 +9,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/thesyncim/vibecodec/vli1"
 	"github.com/thesyncim/vibekit/crc32c"
 )
 
@@ -484,8 +485,8 @@ func BenchmarkVLI2(b *testing.B) {
 		cur += uint64(1 + rng.IntN(10))
 		winKeys[i] = cur
 	}
-	var m vli1Model
-	m.build(winKeys, 0)
+	var m vli1.Model
+	m.Build(winKeys, 0)
 	_, vWin, err := BuildVLI2Uint64Into(nil, winKeys, 16)
 	if err != nil {
 		b.Fatal(err)
@@ -495,9 +496,9 @@ func BenchmarkVLI2(b *testing.B) {
 		b.ResetTimer()
 		for i := range b.N {
 			k := winKeys[i&255]
-			idx, ok := vli1SearchFloor(winKeys, &m, k)
+			idx, ok := vli1.SearchFloor(winKeys, &m, k)
 			if !ok || idx >= 256 {
-				b.Fatalf("bad vli1 lookup: idx=%d ok=%v active=%d", idx, ok, m.active)
+				b.Fatalf("bad vli1 lookup: idx=%d ok=%v active=%v", idx, ok, m.Active())
 			}
 		}
 	})

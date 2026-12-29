@@ -119,7 +119,7 @@ func TestVKL1ParityAcrossDistributionsAndSizes(t *testing.T) {
 					wantR, wantOK := view.FindKey(probe)
 					gotR, gotOK := view.FindKeyPointScratch(probe, &sc)
 					if gotR != wantR || gotOK != wantOK {
-						t.Fatalf("kind=%d width=%d dictCount=%d dictDir=%x dictData=%q probe=%q got=(%d,%v) want=(%d,%v) state=%d mode=%d", view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, probe, gotR, gotOK, wantR, wantOK, sc.vkl1.State, sc.vkl1.Mode)
+						t.Fatalf("kind=%d width=%d dictCount=%d dictDir=%x dictData=%q probe=%q got=(%d,%v) want=(%d,%v) state=%d mode=%d", view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, probe, gotR, gotOK, wantR, wantOK, sc.lookup.VKL1().State, sc.lookup.VKL1().Mode)
 					}
 				}
 				check(nil)
@@ -152,24 +152,8 @@ func TestVKL1ParityAcrossDistributionsAndSizes(t *testing.T) {
 				check(recs[n-1].Key)
 
 				if n >= vkl1.MinBlocks*compactStreamRestart && (view.key.kind == compactStreamAlphabet || view.key.kind == compactStreamFront) && (dist == "ascii_decimal_jitter" || dist == "uuid_prefix" || dist == "front_mixed" || dist == "seq_u64") {
-					// compactprimary.PointLookupScratch keeps its fitted vkl1.LeafModel
-					// unexported, leaving CompactPointScratch.vkl1 zero after #2679.
-					// Verify VKL1 activation directly against the stream's key bytes.
-					var m vkl1.LeafModel
-					data := view.key.data
-					numBlocks := (n + compactStreamRestart - 1) / compactStreamRestart
-					firstOff := binary.LittleEndian.Uint32(data[0:])
-					lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
-					if view.key.kind == compactStreamFront {
-						m.FitFront(data, n, numBlocks, firstOff, lastOff)
-					} else {
-						symWidth := int(view.key.width)
-						symMask := uint64(1<<uint(symWidth)) - 1
-						alphaLen := uint64(binary.LittleEndian.Uint16(view.key.dictDir[0:]))
-						m.FitAlpha(data, len(data)*8, n, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
-					}
-					if m.State != vkl1.StateActive {
-						t.Fatalf("expected VKL1 active for %s n=%d (kind=%d width=%d dictCount=%d dictDir=%x dictData=%q), got %+v", dist, n, view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, m)
+					if m := sc.lookup.VKL1(); m.State != vkl1.StateActive {
+						t.Fatalf("expected VKL1 active for %s n=%d (kind=%d width=%d dictCount=%d dictDir=%x dictData=%q), got %+v", dist, n, view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, *m)
 					}
 				}
 			})
@@ -249,7 +233,7 @@ func FuzzVKL1LeafLocator(f *testing.F) {
 		wr, wok := view.FindKey(probe)
 		gr, gok := view.FindKeyPointScratch(probe, &sc)
 		if gr != wr || gok != wok {
-			t.Fatalf("dist=%s probe=%x got=(%d,%v) want=(%d,%v) vkl1=%+v", names[vi], probe, gr, gok, wr, wok, sc.vkl1)
+			t.Fatalf("dist=%s probe=%x got=(%d,%v) want=(%d,%v) vkl1=%+v", names[vi], probe, gr, gok, wr, wok, *sc.lookup.VKL1())
 		}
 		target := recs[int(idx)%len(recs)].Key
 		wr, wok = view.FindKey(target)
@@ -279,7 +263,7 @@ func BenchmarkVKL1LeafLocator(b *testing.B) {
 				// Warm binary-only scratch (vkl1 disabled) vs warm VKL1 scratch.
 				var scBin, scVKL CompactPointScratch
 				view.FindKeyPointScratch(probes[0], &scBin)
-				scBin.vkl1.State = vkl1.StateDisabled
+				scBin.lookup.VKL1().State = vkl1.StateDisabled
 				view.FindKeyPointScratch(probes[0], &scVKL)
 
 				b.Run("bsearch", func(b *testing.B) {
