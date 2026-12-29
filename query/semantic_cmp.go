@@ -10,7 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb-ext/filterterm"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

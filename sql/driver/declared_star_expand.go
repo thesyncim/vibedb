@@ -4,7 +4,7 @@ import (
 	"context"
 	"slices"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func (c *conn) expandStatementDeclaredStars(ctx context.Context, tree *sqlast.Statement, src string) error {

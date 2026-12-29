@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"

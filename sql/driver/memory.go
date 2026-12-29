@@ -9,9 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // OpenMemory opens an isolated SQL database backed by the in-process table

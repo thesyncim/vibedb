@@ -6,7 +6,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb-ext/extops"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // evalTrgmSimilarityOp evaluates PostgreSQL pg_trgm's `%` operator

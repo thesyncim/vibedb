@@ -8,8 +8,8 @@ import (
 	"math/bits"
 	"unicode/utf8"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // errColumnPlan makes a column plan hand its statement to the row executor,

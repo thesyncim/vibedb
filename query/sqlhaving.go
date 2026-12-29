@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // HAVING: the post-reduction filter the plan has no node for.

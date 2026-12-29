@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	_ "github.com/thesyncim/vibedb/sql/driver"
 )
 

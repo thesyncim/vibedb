@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 const recursiveSQLCaseFullFrame = `WITH RECURSIVE

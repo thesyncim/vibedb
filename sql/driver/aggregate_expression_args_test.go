@@ -8,7 +8,7 @@ import (
 	"slices"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // TestAggregateExpressionArguments checks aggregates whose argument is an

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // propertyGraphRefusals are the unsupported SQL/PGQ property graph statements

@@ -3,8 +3,8 @@ package stmt
 import (
 	"context"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 // TriggerEngine runs the trigger bodies of a table M. slot numbers the event

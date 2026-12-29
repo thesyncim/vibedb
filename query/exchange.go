@@ -3,7 +3,7 @@ package query
 import (
 	"slices"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // ExchangeOrderKey names one sort-key column of a distributed exchange stream

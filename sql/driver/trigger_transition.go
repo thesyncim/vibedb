@@ -3,8 +3,8 @@ package driver
 import (
 	"context"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	sqlstmt "github.com/thesyncim/vibedb/pkg/stmt"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 func transitionEvent(events uint8, old bool) bool {

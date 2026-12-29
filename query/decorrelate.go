@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func scalarHasDecorrelateSubquery(sc *sqlast.ScalarExpr) bool {

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func openRBACTestDB(t *testing.T) (*stdsql.DB, string) {

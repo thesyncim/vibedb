@@ -5,7 +5,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb-ext/planner"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

@@ -2,8 +2,8 @@ package driver
 
 import (
 	ext "github.com/thesyncim/vibedb-ext"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 

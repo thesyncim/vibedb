@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // An expression may read DISTINCT, FILTER, ordered and other extended

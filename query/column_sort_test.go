@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // However many keys the packed integers hold, the order is that of comparing

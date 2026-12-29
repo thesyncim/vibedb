@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 
-	ast "github.com/thesyncim/vibedb/sql"
+	ast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // TriggerTransaction isolates nested PL/pgSQL blocks in the same transaction

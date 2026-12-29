@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibetin/pgfts"

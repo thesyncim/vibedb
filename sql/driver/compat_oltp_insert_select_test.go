@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	vdbdriver "github.com/thesyncim/vibedb/sql/driver"
 )
 

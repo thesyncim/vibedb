@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestRecursiveSQLBridgeRejectsParamBaseOverflow386(t *testing.T) {

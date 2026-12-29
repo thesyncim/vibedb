@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 type lateralClone struct {

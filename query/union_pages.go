@@ -2,7 +2,7 @@ package query
 
 import (
 	"errors"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // UnionPageTable reports the physical table for a plain UNION ALL arm.

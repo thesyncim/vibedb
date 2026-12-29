@@ -4,7 +4,7 @@ import (
 	"io"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func checkRoutineTag(t *testing.T, msgs []backendMessage, want string) {

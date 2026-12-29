@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 type sumStackWASMRunner struct{}

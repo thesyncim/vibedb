@@ -3,7 +3,7 @@ package query
 import (
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // set compiles a set operation into a block with one source, which yields the

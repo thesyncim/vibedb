@@ -3,7 +3,7 @@ package query
 import (
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // stageGroupedScalarPredicate gives computed WHERE its own row stage before

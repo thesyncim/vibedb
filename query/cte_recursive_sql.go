@@ -5,7 +5,7 @@ import (
 	"math"
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // RecursiveSQLStatementOptions supplies physical limits for every recursive

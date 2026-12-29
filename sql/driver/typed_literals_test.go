@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // A Go string argument reads as the type of the column it is compared with,

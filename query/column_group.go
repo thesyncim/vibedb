@@ -1,7 +1,7 @@
 package query
 
 import (
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // colIDs numbers distinct pairs of a small integer and a key in order of

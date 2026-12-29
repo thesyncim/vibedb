@@ -11,7 +11,7 @@ import (
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func mustRunExtSQL(t testing.TB, mgr *ext.Manager, custom CustomFuncProvider, docs []string, sqlText string, args ...any) (*Result, error) {

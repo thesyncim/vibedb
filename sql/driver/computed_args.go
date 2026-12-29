@@ -4,8 +4,8 @@ import (
 	"errors"
 	"math/bits"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // computedArgs are the parameters a statement computes from its own, such as

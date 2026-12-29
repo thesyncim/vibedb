@@ -1,7 +1,7 @@
 package query
 
 import (
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // joinOnScalarEntry maps one authored computed/scalar ON leaf expression to

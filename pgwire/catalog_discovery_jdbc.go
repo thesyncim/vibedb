@@ -1,7 +1,7 @@
 package pgwire
 
 import (
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 

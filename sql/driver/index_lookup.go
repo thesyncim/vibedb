@@ -3,7 +3,7 @@ package driver
 import (
 	"slices"
 
-	ast "github.com/thesyncim/vibedb/sql"
+	ast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func aggregates(statement *ast.SelectStmt) bool {

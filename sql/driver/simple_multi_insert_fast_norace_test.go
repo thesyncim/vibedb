@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestSimpleMultiInsertAndCompositePKZeroAlloc(t *testing.T) {

@@ -8,9 +8,9 @@ import (
 	"math"
 	"slices"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/rowkey"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 // ForeignKey is one foreign key. The paths are JSON pointers of the columns,

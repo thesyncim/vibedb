@@ -5,7 +5,7 @@ import (
 	"math"
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // recursiveSQLPreparedDefinition owns cold preparation state until install

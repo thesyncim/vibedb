@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func (c *conn) validateSurfaceContext(

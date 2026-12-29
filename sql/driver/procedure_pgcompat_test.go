@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	ast "github.com/thesyncim/vibedb/sql"
+	ast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestProcedure100Params(t *testing.T) {

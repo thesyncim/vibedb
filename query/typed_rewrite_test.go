@@ -3,7 +3,7 @@ package query
 import (
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // The query that filters by an expression below an aggregate keeps the types

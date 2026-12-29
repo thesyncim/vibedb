@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	vdbdriver "github.com/thesyncim/vibedb/sql/driver"
 )
 

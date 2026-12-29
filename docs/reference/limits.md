@@ -432,6 +432,6 @@ limits.
 
 ## Source map
 
-- [vibedb.go](../../vibedb.go) · [query/](../../query/) · [sql/parser.go](../../sql/parser.go) · [pgwire/proto.go](../../pgwire/proto.go)
+- [vibedb.go](../../vibedb.go) · [query/](../../query/) · [vibedb-ext/sql/parser.go](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/parser.go) · [pgwire/proto.go](../../pgwire/proto.go)
 - [sql/driver/staged_commit.go](../../sql/driver/staged_commit.go) · `github.com/thesyncim/vibekit/nodemem` · [internal/raftstore/node_store.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go) · [cmd/vibedb-shard/rf3_resource_guard.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_resource_guard.go)
 - [gateway/profile.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/profile.go) · [shardservice/replicated_server.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_server.go) · [store/durable/store_file_options.go](../../store/durable/store_file_options.go) · [internal/raftstore/types.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/types.go)

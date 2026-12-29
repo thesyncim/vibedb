@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"regexp"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // LateralBindingValueError reports a captured value that the SQL literal

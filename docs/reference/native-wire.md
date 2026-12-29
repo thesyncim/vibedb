@@ -115,7 +115,7 @@ descriptor using Go's exported field names. Clients must retain at least
 | Field | Use |
 | --- | --- |
 | `ID` | Nonzero u32 scoped to this connection |
-| `Statement`, `Rows` | [Statement kind](../../sql/dml.go) and whether the statement returns rows |
+| `Statement`, `Rows` | [Statement kind](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/dml.go) and whether the statement returns rows |
 | `Params` | Ordered objects with `Kind`, `Type`, `Position`, `TypePosition`, and `TargetDefault` from the [driver](../../sql/driver/runtime.go) |
 | `Names`, `Schema` | Result column names and [OutputColumn](../../query/plan.go) objects |
 

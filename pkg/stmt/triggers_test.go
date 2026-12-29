@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 type traceTable struct{ name string }

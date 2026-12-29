@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // TestPrepareDMLRefusesPropertyGraphDDL pins the typed refusal for a caller

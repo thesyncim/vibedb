@@ -1,6 +1,6 @@
 package query
 
-import sqlast "github.com/thesyncim/vibedb/sql"
+import sqlast "github.com/thesyncim/vibedb-ext/sql"
 
 // statementCatalogCapabilities is cold prepared-plan metadata used by storage
 // adapters before execution. It is derived from the already-owned statement

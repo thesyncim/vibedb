@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	dml "github.com/thesyncim/vibedb/pkg/stmt"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )

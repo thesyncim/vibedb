@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestPGRolesAndAuthMembersEmbedded(t *testing.T) {

@@ -6,9 +6,9 @@ import (
 
 	"github.com/thesyncim/vibejson/x/byteview"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // memoryMergeWriter applies MERGE changes row by row to a staged copy of a

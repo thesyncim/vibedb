@@ -3,8 +3,8 @@ package driver
 import (
 	"context"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 // The integer-key column store is already in increasing key order. Feed

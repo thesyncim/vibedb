@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func (c *conn) Prepare(src string) (sqldriver.Stmt, error) {

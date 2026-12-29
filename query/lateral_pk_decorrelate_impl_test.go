@@ -4,7 +4,7 @@ import (
 	"math/bits"
 	"strconv"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // LateralPKTableInfo declares the primary-key and optional soft-delete metadata

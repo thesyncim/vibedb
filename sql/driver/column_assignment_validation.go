@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strconv"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // mutationTargetRelation returns the range name visible to conflict RHS paths

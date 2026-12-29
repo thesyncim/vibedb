@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb-ext/filterterm"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func (w *statementWindow) bind(owner *Statement, args []any) error {

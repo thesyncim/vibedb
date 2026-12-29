@@ -1210,8 +1210,8 @@ default file catalog; RF3 enforces separate
 
 | Area | Implementation |
 | --- | --- |
-| SQL lexing, parsing, and DML | [Lexer](../../sql/lexer.go), [parser](../../sql/parser.go), [writes](../../sql/parse_dml.go), [MERGE](../../sql/merge.go) |
-| DDL, sequences, roles, and property graphs | [DDL](../../sql/parse_ddl.go), [sequences](../../sql/parse_sequence.go), [roles](../../sql/parse_rbac.go), [property graphs](../../sql/property_graph.go) |
+| SQL lexing, parsing, and DML | [Lexer](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/lexer.go), [parser](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/parser.go), [writes](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/parse_dml.go), [MERGE](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/merge.go) |
+| DDL, sequences, roles, and property graphs | [DDL](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/parse_ddl.go), [sequences](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/parse_sequence.go), [roles](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/parse_rbac.go), [property graphs](https://github.com/thesyncim/vibedb-ext/blob/v0.8.1/sql/property_graph.go) |
 | Transactions, writes, and foreign keys | [Inserts](../../sql/driver/write_insert.go), [updates](../../sql/driver/write_update.go), [transactions](../../sql/driver/tx.go), [foreign keys](../../sql/driver/foreign_key.go) |
 | Partitions and columnar tables | [Partition metadata](../../sql/driver/partition.go), [partition DDL](../../sql/driver/partition_ddl.go), [pruning](../../sql/driver/partition_prune.go), [columnar layout](../../sql/driver/columnar.go) |
 | Materialized views, statistics, and roles | [Materialized views](../../sql/driver/matview.go), [statistics](../../sql/driver/analyze.go), [roles](../../sql/driver/rbac.go) |

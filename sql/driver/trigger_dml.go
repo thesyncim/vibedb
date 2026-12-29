@@ -5,9 +5,9 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	sqlstmt "github.com/thesyncim/vibedb/pkg/stmt"
 	"github.com/thesyncim/vibedb/query"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 // AFTER fires after publication to the transaction overlay. A single

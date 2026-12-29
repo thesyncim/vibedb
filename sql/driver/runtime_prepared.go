@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // Prepared owns one parsed AST and its reusable lowered statement.

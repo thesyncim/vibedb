@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func makeHyperChain(n int) *HyperGraph {

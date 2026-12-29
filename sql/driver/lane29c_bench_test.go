@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func buildMultiRowDocInsertSQL(baseID, rows int) string {

@@ -11,8 +11,8 @@ import (
 	"time"
 	"unsafe"
 
+	ast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
-	ast "github.com/thesyncim/vibedb/sql"
 )
 
 type benchFKEngine struct {

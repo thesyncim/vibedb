@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // mergeViews makes an expanded query read as if it had been written without

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // lateralGroupPlan is cold lowering state for correlated aggregate/group shapes.

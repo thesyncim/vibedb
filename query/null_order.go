@@ -1,6 +1,6 @@
 package query
 
-import sqlast "github.com/thesyncim/vibedb/sql"
+import sqlast "github.com/thesyncim/vibedb-ext/sql"
 
 // descending reports the order of values that are not NULL.
 func (d Direction) descending() bool { return d == Desc || d == DescNullsLast }

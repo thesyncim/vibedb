@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // TestSpillGroupTypedExtremes spills MIN(text) and MAX(interval) states,

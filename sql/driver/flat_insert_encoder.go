@@ -3,8 +3,8 @@ package driver
 import (
 	"errors"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // FlatInsertEncoder shares the local SQL runtime's canonical document encoder

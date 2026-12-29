@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 const extensionsSidecarFilename = "extensions.json"

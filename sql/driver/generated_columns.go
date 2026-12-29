@@ -12,8 +12,8 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	ext "github.com/thesyncim/vibedb-ext"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 

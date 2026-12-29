@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func scanPathComparisonIDs(t testing.TB, rows *stdsql.Rows, window bool) []string {

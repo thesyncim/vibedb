@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	vibesql "github.com/thesyncim/vibedb/sql"
+	vibesql "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestClusterIDGeneratorMonotonicUniqueAndClockRegressionSafe(t *testing.T) {

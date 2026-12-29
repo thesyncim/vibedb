@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"testing"
 
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func FuzzLateralMultiplyDecimal(f *testing.F) {

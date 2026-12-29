@@ -9,7 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func pathComparisonRows(t testing.TB, segment Source, source string) ([]string, error) {
