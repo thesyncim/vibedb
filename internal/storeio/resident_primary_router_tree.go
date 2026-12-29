@@ -200,49 +200,18 @@ func matchSearchPrefix(key, prefix []byte, count int) (int, bool) {
 	return 0, true
 }
 
-func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
-	count := len(n.children)
-	skip := len(n.searchPrefix)
-	if skip != 0 {
-		if idx, ok := matchSearchPrefix(key, n.searchPrefix, count); !ok {
-			return idx
-		}
+func (n *residentRouteNode) searchFenceAt(i int, isLeaf bool) []byte {
+	if isLeaf {
+		return n.leaves[i].fence
 	}
-	keys := n.searchKeys
-	children := n.children
-	if n.vli1.active != 0 {
-		if n.vli1.mode == vli1ModeASCIIDecimal {
-			tail := key[skip:]
-			if len(tail) == int(n.vli1.digitLen) {
-				if val, ok := parseASCIIDecimal(tail); ok {
-					idx, _ := vli1SearchFloor(keys, &n.vli1, val)
-					return idx
-				}
-			}
-			return binarySearchBranchBytes(children, key)
-		}
-		window := packed
-		if skip != 0 {
-			window = packLexicalWindow(key[skip:])
-		}
-		idx, tie := vli1SearchFloor(keys, &n.vli1, window)
-		if !tie {
-			return idx
-		}
-		for idx > 0 && keys[idx] == window && bytes.Compare(children[idx].first, key) > 0 {
-			idx--
-		}
-		return idx
-	}
-	window := packed
-	if skip != 0 {
-		window = packLexicalWindow(key[skip:])
-	}
+	return n.children[i].first
+}
+
+func (n *residentRouteNode) binarySearchFence(count int, key []byte, isLeaf bool) int {
 	lo, hi := 0, count
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
-		w := keys[m]
-		if w < window || w == window && bytes.Compare(children[m].first, key) <= 0 {
+		if bytes.Compare(n.searchFenceAt(m, isLeaf), key) <= 0 {
 			lo = m + 1
 		} else {
 			hi = m
@@ -251,34 +220,7 @@ func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 	return max(0, lo-1)
 }
 
-func binarySearchBranchBytes(children []residentRouteNode, key []byte) int {
-	lo, hi := 0, len(children)
-	for lo < hi {
-		m := int(uint(lo+hi) >> 1)
-		if bytes.Compare(children[m].first, key) <= 0 {
-			lo = m + 1
-		} else {
-			hi = m
-		}
-	}
-	return max(0, lo-1)
-}
-
-func binarySearchLeafBytes(leaves []residentRouteEntry, key []byte) int {
-	lo, hi := 0, len(leaves)
-	for lo < hi {
-		m := int(uint(lo+hi) >> 1)
-		if bytes.Compare(leaves[m].fence, key) <= 0 {
-			lo = m + 1
-		} else {
-			hi = m
-		}
-	}
-	return max(0, lo-1)
-}
-
-func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
-	count := len(n.leaves)
+func (n *residentRouteNode) searchFloor(key []byte, packed uint64, count int, isLeaf bool) int {
 	skip := len(n.searchPrefix)
 	if skip != 0 {
 		if idx, ok := matchSearchPrefix(key, n.searchPrefix, count); !ok {
@@ -286,13 +228,12 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 		}
 	}
 	keys := n.searchKeys
-	leaves := n.leaves
 	if n.vli1.active != 0 {
 		if n.vli1.mode == vli1ModeASCIIDecimal {
 			tail := key[skip:]
 			if len(tail) == int(n.vli1.digitLen) {
 				if val, ok := parseASCIIDecimal(tail); ok {
-					if n.vli1.maxErr == 0 && n.vli1.slope == 0 {
+					if isLeaf && n.vli1.maxErr == 0 && n.vli1.slope == 0 {
 						if val < n.vli1.base {
 							if n.vli1.start == 0 {
 								return 0
@@ -310,7 +251,7 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 					return idx
 				}
 			}
-			return binarySearchLeafBytes(leaves, key)
+			return n.binarySearchFence(count, key, isLeaf)
 		}
 		window := packed
 		if skip != 0 {
@@ -320,7 +261,7 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 		if !tie {
 			return idx
 		}
-		for idx > 0 && keys[idx] == window && bytes.Compare(leaves[idx].fence, key) > 0 {
+		for idx > 0 && keys[idx] == window && bytes.Compare(n.searchFenceAt(idx, isLeaf), key) > 0 {
 			idx--
 		}
 		return idx
@@ -333,13 +274,21 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
 		w := keys[m]
-		if w < window || w == window && bytes.Compare(leaves[m].fence, key) <= 0 {
+		if w < window || w == window && bytes.Compare(n.searchFenceAt(m, isLeaf), key) <= 0 {
 			lo = m + 1
 		} else {
 			hi = m
 		}
 	}
 	return max(0, lo-1)
+}
+
+func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
+	return n.searchFloor(key, packed, len(n.children), false)
+}
+
+func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
+	return n.searchFloor(key, packed, len(n.leaves), true)
 }
 
 func buildResidentRouteTree(entries []residentRouteEntry) *residentRouteNode {
@@ -659,6 +608,19 @@ func appendResidentTreeRange(nodes []residentRouteNode, root *residentRouteNode,
 	return nodes
 }
 
+func (r *ResidentPrimaryRouter) finishPersistent(
+	next *ResidentPrimaryRouter, root *residentRouteNode, buckets *residentBucketIndex, generation uint64,
+) *ResidentPrimaryRouter {
+	next.storeID, next.tree, next.buckets = r.storeID, root, buckets
+	if root != nil {
+		next.treeBytes = root.bytes
+	}
+	next.generation.Store(generation)
+	next.bounds = generation
+	next.refreshTreeFloor()
+	return next
+}
+
 func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []residentRouteEntry, generation uint64) *ResidentPrimaryRouter {
 	// A whole-tree replacement with one leaf has no surviving branches.
 	// Pack the immutable image together. The cell remains independent because
@@ -671,15 +633,9 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 			keys   [1]uint64
 		})
 		image.node.searchKeys = image.keys[:]
-		next := &image.router
-		next.storeID = r.storeID
-		next.buckets = image.index.init(repl[0].cell.mustBucket(), repl[0])
-		next.tree = image.node.initOwnedLeaf(image.index.one.entries[:])
-		next.treeBytes = next.tree.bytes
-		next.generation.Store(generation)
-		next.bounds = generation
-		next.refreshTreeFloor()
-		return next
+		buckets := image.index.init(repl[0].cell.mustBucket(), repl[0])
+		tree := image.node.initOwnedLeaf(image.index.one.entries[:])
+		return r.finishPersistent(&image.router, tree, buckets, generation)
 	}
 	old := make([]residentRouteEntry, remove)
 	for i := range old {
@@ -692,14 +648,7 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 	} else if buckets == nil {
 		buckets = r.buckets.replaceMany(old, repl)
 	}
-	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, buckets: buckets}
-	if root != nil {
-		next.treeBytes = root.bytes
-	}
-	next.generation.Store(generation)
-	next.bounds = generation
-	next.refreshTreeFloor()
-	return next
+	return r.finishPersistent(new(ResidentPrimaryRouter), root, buckets, generation)
 }
 
 func coalesceResidentNodes(nodes []residentRouteNode) []residentRouteNode {
@@ -796,15 +745,11 @@ func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRoute
 		next = new(ResidentPrimaryRouter)
 		root = r.tree.replaceRange(rank, 1, repl)
 	}
-	next.buckets = root.denseBuckets()
-	if next.buckets == nil {
-		next.buckets = r.buckets.replaceBucket(old.cell.mustBucket(), repl)
+	buckets := root.denseBuckets()
+	if buckets == nil {
+		buckets = r.buckets.replaceBucket(old.cell.mustBucket(), repl)
 	}
-	next.storeID, next.tree, next.treeBytes = r.storeID, root, root.bytes
-	next.generation.Store(generation)
-	next.bounds = generation
-	next.refreshTreeFloor()
-	return next
+	return r.finishPersistent(next, root, buckets, generation)
 }
 
 func (c *residentRouteCell) mustBucket() BucketID {

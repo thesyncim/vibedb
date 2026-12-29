@@ -153,40 +153,23 @@ func openGlobalTabletCatalogNodePayload(
 	header PageHeader, payload, image []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
 ) (GlobalTabletCatalogNodeView, error) {
 	var view GlobalTabletCatalogNodeView
-	if !bounds.valid() ||
-		!globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
+	if !bounds.valid() || !globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
 		len(payload) < GlobalTabletCatalogNodePayloadHeaderBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != globalTabletCatalogNodeVersion ||
-		payload[4] > byte(GlobalTabletCatalogRoot) ||
-		payload[6] > byte(GlobalTabletCatalogBranch) ||
 		!validPageKind(PageKind(payload[5])) ||
 		binary.LittleEndian.Uint16(payload[20:22]) != GlobalTabletCatalogHandleBytes ||
-		payload[7] != 0 ||
-		payload[24] != 0 && payload[24] != 1 &&
-			payload[24] != 2 && payload[24] != 4 ||
-		!allZero(payload[25:GlobalTabletCatalogNodePayloadHeaderBytes]) {
+		payload[7] != 0 || !allZero(payload[25:GlobalTabletCatalogNodePayloadHeaderBytes]) {
 		return view, globalTabletCatalogCorrupt("node header")
 	}
-	level := GlobalTabletCatalogNodeLevel(payload[4])
-	childLevel, childLevelOK := globalTabletCatalogChildLevel(
-		level, GlobalTabletCatalogNodeLevel(payload[6]),
-	)
+	level, childLevel, mapBytes, count, headBytes, layoutOK := parseCatalogNodeLayout(payload)
 	childKind := globalTabletCatalogChildKind(level)
 	pageID := binary.LittleEndian.Uint32(payload[8:12])
 	wantLogicalID, childLength, ok := globalTabletCatalogNodeIdentity(level, pageID)
-	count := int(binary.LittleEndian.Uint16(payload[22:24]))
-	headBytes := int(payload[24])
-	mapBytes := int(binary.LittleEndian.Uint32(payload[12:16]))
-	if !ok || !childLevelOK || header.Kind != PagePrimaryCatalog ||
+	if !ok || !layoutOK || header.Kind != PagePrimaryCatalog ||
 		level == GlobalTabletCatalogRoot && header.PageSize != GlobalTabletCatalogRootBytes && (header.PageSize != GlobalTabletCatalogSingleRootBytes || count != 1) ||
-		PageKind(payload[5]) != childKind ||
-		header.LogicalID != wantLogicalID || count == 0 ||
-		childLength != binary.LittleEndian.Uint32(payload[16:20]) ||
-		mapBytes < TabletAnchorMapHeaderSize+TabletAnchorMapTrailerSize ||
-		GlobalTabletCatalogNodePayloadHeaderBytes+mapBytes+
-			count*(GlobalTabletCatalogHandleBytes+headBytes) != len(payload) {
-		return GlobalTabletCatalogNodeView{},
-			globalTabletCatalogCorrupt("node identity or sections")
+		PageKind(payload[5]) != childKind || header.LogicalID != wantLogicalID ||
+		childLength != binary.LittleEndian.Uint32(payload[16:20]) {
+		return GlobalTabletCatalogNodeView{}, globalTabletCatalogCorrupt("node identity or sections")
 	}
 	floors, err := OpenTabletAnchorMap(
 		payload[GlobalTabletCatalogNodePayloadHeaderBytes : GlobalTabletCatalogNodePayloadHeaderBytes+mapBytes],
@@ -283,33 +266,34 @@ func AdmittedGlobalTabletCatalogNode(
 	)
 }
 
+func parseCatalogNodeLayout(payload []byte) (level, childLevel GlobalTabletCatalogNodeLevel, mapBytes, count, headBytes int, ok bool) {
+	if len(payload) < GlobalTabletCatalogNodePayloadHeaderBytes ||
+		payload[4] > byte(GlobalTabletCatalogRoot) || payload[6] > byte(GlobalTabletCatalogBranch) {
+		return 0, 0, 0, 0, 0, false
+	}
+	level = GlobalTabletCatalogNodeLevel(payload[4])
+	childLevel, ok = globalTabletCatalogChildLevel(level, GlobalTabletCatalogNodeLevel(payload[6]))
+	mapBytes = int(binary.LittleEndian.Uint32(payload[12:16]))
+	count = int(binary.LittleEndian.Uint16(payload[22:24]))
+	headBytes = int(payload[24])
+	ok = ok && count != 0 &&
+		(headBytes == 0 || headBytes == 1 || headBytes == 2 || headBytes == 4) &&
+		mapBytes >= TabletAnchorMapHeaderSize+TabletAnchorMapTrailerSize &&
+		GlobalTabletCatalogNodePayloadHeaderBytes+mapBytes+count*(GlobalTabletCatalogHandleBytes+headBytes) == len(payload)
+	return level, childLevel, mapBytes, count, headBytes, ok
+}
+
 // AdmittedCachedGlobalTabletCatalogNode reconstructs a read-only catalog node
 // view from an already-admitted PageLease's Header and Payload without
 // re-hashing the enclosing page CRC32C.
-func AdmittedCachedGlobalTabletCatalogNode(
-	header PageHeader, payload []byte, bounds GlobalTabletCatalogBounds,
-) (GlobalTabletCatalogNodeView, bool) {
-	if !bounds.valid() || header.StoreID != bounds.StoreID ||
-		header.Kind != PagePrimaryCatalog || header.Generation == 0 ||
-		header.Generation > bounds.SelectedRootGeneration ||
-		header.PayloadLength != uint32(len(payload)) ||
-		len(payload) < GlobalTabletCatalogNodePayloadHeaderBytes ||
-		payload[4] > byte(GlobalTabletCatalogRoot) ||
-		payload[6] > byte(GlobalTabletCatalogBranch) {
+func AdmittedCachedGlobalTabletCatalogNode(header PageHeader, payload []byte, bounds GlobalTabletCatalogBounds) (GlobalTabletCatalogNodeView, bool) {
+	if !bounds.valid() || header.StoreID != bounds.StoreID || header.Kind != PagePrimaryCatalog ||
+		!validTabletGeneration(header.Generation) || header.Generation > bounds.SelectedRootGeneration ||
+		header.PayloadLength != uint32(len(payload)) {
 		return GlobalTabletCatalogNodeView{}, false
 	}
-	level := GlobalTabletCatalogNodeLevel(payload[4])
-	childLevel, childLevelOK := globalTabletCatalogChildLevel(
-		level, GlobalTabletCatalogNodeLevel(payload[6]),
-	)
-	mapBytes := int(binary.LittleEndian.Uint32(payload[12:16]))
-	count := int(binary.LittleEndian.Uint16(payload[22:24]))
-	headBytes := int(payload[24])
-	if !childLevelOK || count == 0 ||
-		headBytes != 0 && headBytes != 1 && headBytes != 2 && headBytes != 4 ||
-		mapBytes < TabletAnchorMapHeaderSize+TabletAnchorMapTrailerSize ||
-		GlobalTabletCatalogNodePayloadHeaderBytes+mapBytes+
-			count*(GlobalTabletCatalogHandleBytes+headBytes) != len(payload) {
+	level, childLevel, mapBytes, count, headBytes, ok := parseCatalogNodeLayout(payload)
+	if !ok {
 		return GlobalTabletCatalogNodeView{}, false
 	}
 	return makeAdmittedCatalogNode(header, payload, nil, level, childLevel, mapBytes, count, headBytes, bounds), true
@@ -468,71 +452,75 @@ func (v *GlobalTabletCatalogNodeView) upperBound(key []byte) int {
 	return low - 1
 }
 
-func (v *GlobalTabletCatalogNodeView) Route(key []byte) GlobalTabletCatalogNodeRoute {
-	if v == nil || len(v.payload) == 0 {
-		return GlobalTabletCatalogNodeRoute{}
+func checkUniqueRewriteIDs(count int, idAt func(int) uint32, msg string) error {
+	for i := range count {
+		id := idAt(i)
+		for j := range i {
+			if idAt(j) == id {
+				return fmt.Errorf("%w: %s", ErrInvalidWrite, msg)
+			}
+		}
 	}
-	ordinal := v.upperBound(key)
-	bucket := v.floors.bucketAt(ordinal)
-	id, ok := globalTabletCatalogNodeID(v.level, v.childLevel, bucket)
-	ref, refOK := v.refAt(ordinal, id)
-	if !ok || !refOK {
-		return GlobalTabletCatalogNodeRoute{}
-	}
-	return GlobalTabletCatalogNodeRoute{ID: id, Ordinal: uint16(ordinal), Ref: ref}
+	return nil
 }
 
-// RouteAt returns one child in lexical floor order. It is the rooted-scan
-// counterpart of Route: a cursor records the selected ordinal, then reacquires
-// this immutable node to reconstruct successors without following physical
-// sibling references.
-func (v *GlobalTabletCatalogNodeView) RouteAt(
-	ordinal int,
-) (GlobalTabletCatalogNodeRoute, bool) {
-	if v == nil || ordinal < 0 || ordinal >= v.Count() {
-		return GlobalTabletCatalogNodeRoute{}, false
-	}
+func (v *GlobalTabletCatalogNodeView) routeAtOrdinal(ordinal int) (GlobalTabletCatalogNodeRoute, bool) {
 	bucket := v.floors.bucketAt(ordinal)
 	id, idOK := globalTabletCatalogNodeID(v.level, v.childLevel, bucket)
 	ref, refOK := v.refAt(ordinal, id)
 	if !idOK || !refOK {
 		return GlobalTabletCatalogNodeRoute{}, false
 	}
-	return GlobalTabletCatalogNodeRoute{
-		ID: id, Ordinal: uint16(ordinal), Ref: ref,
-	}, true
+	return GlobalTabletCatalogNodeRoute{ID: id, Ordinal: uint16(ordinal), Ref: ref}, true
 }
 
-func (v *GlobalTabletCatalogNodeView) LowerBound(
-	key []byte,
-) GlobalTabletCatalogNodeCursor {
+func (v *GlobalTabletCatalogNodeView) nodeHeader(
+	pageID uint32, logicalID, generation uint64, bounds GlobalTabletCatalogBounds,
+) GlobalTabletCatalogNodeHeader {
+	return GlobalTabletCatalogNodeHeader{
+		StoreID: v.bounds.StoreID, Generation: generation,
+		LogicalID: logicalID, PageID: pageID,
+		Level: v.level, RootChildLevel: v.childLevel,
+		Bounds: bounds, Kind: PagePrimaryCatalog,
+		ChildKind: v.childKind, ChildLength: v.childLength,
+	}
+}
+
+func (v *GlobalTabletCatalogNodeView) Route(key []byte) GlobalTabletCatalogNodeRoute {
+	if v == nil || len(v.payload) == 0 {
+		return GlobalTabletCatalogNodeRoute{}
+	}
+	route, _ := v.routeAtOrdinal(v.upperBound(key))
+	return route
+}
+
+// RouteAt returns one child in lexical floor order. It is the rooted-scan
+// counterpart of Route: a cursor records the selected ordinal, then reacquires
+// this immutable node to reconstruct successors without following physical
+// sibling references.
+func (v *GlobalTabletCatalogNodeView) RouteAt(ordinal int) (GlobalTabletCatalogNodeRoute, bool) {
+	if v == nil || ordinal < 0 || ordinal >= v.Count() {
+		return GlobalTabletCatalogNodeRoute{}, false
+	}
+	return v.routeAtOrdinal(ordinal)
+}
+
+func (v *GlobalTabletCatalogNodeView) LowerBound(key []byte) GlobalTabletCatalogNodeCursor {
 	if v == nil {
 		return GlobalTabletCatalogNodeCursor{}
 	}
-	return GlobalTabletCatalogNodeCursor{
-		node: v, cursor: v.floors.LowerBound(key),
-	}
+	return GlobalTabletCatalogNodeCursor{node: v, cursor: v.floors.LowerBound(key)}
 }
 
 func (c *GlobalTabletCatalogNodeCursor) Route() (GlobalTabletCatalogNodeRoute, bool) {
-	if c == nil {
+	if c == nil || c.node == nil {
 		return GlobalTabletCatalogNodeRoute{}, false
 	}
-	bucket, ok := c.cursor.Bucket()
-	ordinal, ordinalOK := c.cursor.Ordinal()
-	if c.node == nil {
+	ordinal, ok := c.cursor.Ordinal()
+	if !ok {
 		return GlobalTabletCatalogNodeRoute{}, false
 	}
-	id, idOK := globalTabletCatalogNodeID(
-		c.node.level, c.node.childLevel, bucket,
-	)
-	ref, refOK := c.node.refAt(ordinal, id)
-	if !ok || !ordinalOK || !idOK || !refOK {
-		return GlobalTabletCatalogNodeRoute{}, false
-	}
-	return GlobalTabletCatalogNodeRoute{
-		ID: id, Ordinal: uint16(ordinal), Ref: ref,
-	}, true
+	return c.node.routeAtOrdinal(ordinal)
 }
 
 func (c *GlobalTabletCatalogNodeCursor) Next() bool {
@@ -629,17 +617,7 @@ func (v *GlobalTabletCatalogNodeView) insertChild(
 	if err != nil {
 		return nil, err
 	}
-	return EncodeGlobalTabletCatalogNode(
-		dst,
-		GlobalTabletCatalogNodeHeader{
-			StoreID: v.bounds.StoreID, Generation: generation,
-			LogicalID: v.header.LogicalID, PageID: v.pageID,
-			Level: v.level, RootChildLevel: v.childLevel,
-			Bounds: bounds, Kind: PagePrimaryCatalog,
-			ChildKind: v.childKind, ChildLength: v.childLength,
-		},
-		entries,
-	)
+	return EncodeGlobalTabletCatalogNode(dst, v.nodeHeader(v.pageID, v.header.LogicalID, generation, bounds), entries)
 }
 
 func (v *GlobalTabletCatalogNodeView) entriesWithInsertedChild(
@@ -648,12 +626,8 @@ func (v *GlobalTabletCatalogNodeView) entriesWithInsertedChild(
 	ref PageRef,
 	rewrites []GlobalTabletCatalogNodeHandleRewrite,
 ) ([]GlobalTabletCatalogNodeEntry, error) {
-	for at := range rewrites {
-		for prior := 0; prior < at; prior++ {
-			if rewrites[prior].ID == rewrites[at].ID {
-				return nil, fmt.Errorf("%w: duplicate catalog insert rewrite", ErrInvalidWrite)
-			}
-		}
+	if err := checkUniqueRewriteIDs(len(rewrites), func(i int) uint32 { return rewrites[i].ID }, "duplicate catalog insert rewrite"); err != nil {
+		return nil, err
 	}
 	type floorSpan struct{ start, end int }
 	spans := make([]floorSpan, v.Count())
@@ -790,18 +764,10 @@ func (v *GlobalTabletCatalogNodeView) SplitInsertChildReplacing(
 	if err != nil || len(entries) < 2 {
 		return result, errors.Join(err, fmt.Errorf("%w: catalog split entries", ErrInvalidWrite))
 	}
-	header := func(pageID uint32, logicalID uint64) GlobalTabletCatalogNodeHeader {
-		return GlobalTabletCatalogNodeHeader{
-			StoreID: v.bounds.StoreID, Generation: generation,
-			LogicalID: logicalID, PageID: pageID,
-			Level: v.level, RootChildLevel: v.childLevel,
-			Bounds: bounds, Kind: PagePrimaryCatalog,
-			ChildKind: v.childKind, ChildLength: v.childLength,
-		}
-	}
 	left, right, promoted, err := encodeCatalogSplitHalves(
 		entries, make([]byte, len(v.image)), make([]byte, len(v.image)),
-		header(v.pageID, v.header.LogicalID), header(rightPageID, rightLogicalID),
+		v.nodeHeader(v.pageID, v.header.LogicalID, generation, bounds),
+		v.nodeHeader(rightPageID, rightLogicalID, generation, bounds),
 	)
 	if err != nil {
 		return result, err
@@ -938,42 +904,25 @@ func (v *GlobalTabletCatalogNodeView) rewriteHandles(
 	} else {
 		ordinals = make([]int, len(rewrites))
 	}
+	if err := checkUniqueRewriteIDs(len(rewrites), func(i int) uint32 { return rewrites[i].ID }, "duplicate catalog COW child"); err != nil {
+		return nil, err
+	}
 	count := v.Count()
 	for rank, rewrite := range rewrites {
-		for prior := range rank {
-			if rewrites[prior].ID == rewrite.ID {
-				return nil, fmt.Errorf(
-					"%w: duplicate catalog COW child",
-					ErrInvalidWrite,
-				)
-			}
-		}
-		wantChild, ok := globalTabletCatalogChildLogicalID(
-			v.level, v.childLevel, rewrite.ID,
-		)
-		if !ok || globalTabletCatalogValidatePackedRef(
-			rewrite.Ref, wantChild, v.childKind, v.childLength,
-			generation, bounds,
-		) != nil {
-			return nil, fmt.Errorf(
-				"%w: catalog COW child", ErrInvalidWrite,
-			)
+		wantChild, ok := globalTabletCatalogChildLogicalID(v.level, v.childLevel, rewrite.ID)
+		if !ok || globalTabletCatalogValidatePackedRef(rewrite.Ref, wantChild, v.childKind, v.childLength, generation, bounds) != nil {
+			return nil, fmt.Errorf("%w: catalog COW child", ErrInvalidWrite)
 		}
 		ordinal := -1
 		for at := range count {
-			candidate, valid := globalTabletCatalogNodeID(
-				v.level, v.childLevel, v.floors.bucketAt(at),
-			)
+			candidate, valid := globalTabletCatalogNodeID(v.level, v.childLevel, v.floors.bucketAt(at))
 			if valid && candidate == rewrite.ID {
 				ordinal = at
 				break
 			}
 		}
 		if ordinal < 0 {
-			return nil, fmt.Errorf(
-				"%w: catalog COW child not found",
-				ErrInvalidWrite,
-			)
+			return nil, fmt.Errorf("%w: catalog COW child not found", ErrInvalidWrite)
 		}
 		ordinals[rank] = ordinal
 	}

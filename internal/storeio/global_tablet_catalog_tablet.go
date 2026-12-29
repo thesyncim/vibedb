@@ -5,6 +5,27 @@ import (
 	"fmt"
 )
 
+func validateTabletRootBinding(
+	inner globalTabletCatalogSegmentedRootView, header PageHeader, locator PageRef, bounds GlobalTabletCatalogBounds,
+) bool {
+	logicalID, ok := GlobalTabletCatalogTabletRootLogicalID(inner.tabletID)
+	locatorLogical, locatorOK := GlobalTabletCatalogLocatorLogicalID(inner.tabletID)
+	return ok && locatorOK && inner.storeID == header.StoreID &&
+		header.LogicalID == logicalID && header.Generation == inner.generation &&
+		locator.Kind == PagePrimaryLocator &&
+		globalTabletCatalogValidateFullRef(locator, locatorLogical, locator.Kind, GlobalTabletCatalogLocatorBytes, header.Generation, bounds) == nil &&
+		globalTabletCatalogRootRefsWithinBounds(inner, bounds) == nil
+}
+
+func makeAdmittedTabletRootView(header PageHeader, payload, image []byte, bounds GlobalTabletCatalogBounds) GlobalTabletCatalogTabletRootView {
+	return GlobalTabletCatalogTabletRootView{
+		image: image, payload: payload, header: header,
+		inner:   admittedGlobalTabletCatalogSegmentedRootOnly(payload[GlobalTabletCatalogRootHeader:]),
+		locator: decodePageRef(payload[16 : 16+PageRefSize]),
+		bounds:  bounds,
+	}
+}
+
 // EncodeGlobalTabletCatalogTabletRoot wraps one validated segmented root.
 // The complete locator reference is encoded, checksum-bound, and recoverable.
 func EncodeGlobalTabletCatalogTabletRoot(
@@ -12,26 +33,15 @@ func EncodeGlobalTabletCatalogTabletRoot(
 	locator PageRef, segmentedRoot []byte,
 ) ([]byte, error) {
 	inner, err := globalTabletCatalogOpenSegmentedRootOnly(segmentedRoot)
-	logicalID, ok := GlobalTabletCatalogTabletRootLogicalID(inner.tabletID)
-	locatorLogical, locatorOK := GlobalTabletCatalogLocatorLogicalID(inner.tabletID)
-	payloadLength := GlobalTabletCatalogRootHeader + SegmentedTabletRouterRootBytes
-	if err != nil || !ok || !locatorOK ||
-		len(dst) < GlobalTabletCatalogTabletBytes ||
-		header.LogicalID != logicalID ||
+	const payloadLength = GlobalTabletCatalogRootHeader + SegmentedTabletRouterRootBytes
+	if err != nil || len(dst) < GlobalTabletCatalogTabletBytes ||
 		header.Kind != PageTabletRoute ||
-		header.Generation != inner.generation ||
 		header.PageSize != GlobalTabletCatalogTabletBytes ||
-		header.PayloadLength != uint32(payloadLength) ||
+		header.PayloadLength != payloadLength ||
 		header.StoreID != bounds.StoreID ||
-		inner.storeID != header.StoreID ||
 		header.Generation > bounds.SelectedRootGeneration ||
-		globalTabletCatalogValidateFullRef(
-			locator, locatorLogical, locator.Kind,
-			GlobalTabletCatalogLocatorBytes, header.Generation, bounds,
-		) != nil ||
-		locator.Kind != PagePrimaryLocator || !bounds.valid() ||
-		header.LogicalID >= bounds.NextLogicalID ||
-		globalTabletCatalogRootRefsWithinBounds(inner, bounds) != nil {
+		!bounds.valid() || header.LogicalID >= bounds.NextLogicalID ||
+		!validateTabletRootBinding(inner, header, locator, bounds) {
 		return nil, fmt.Errorf("%w: cacheable tablet-root identity", ErrInvalidWrite)
 	}
 	payload, err := InitPage(dst[:GlobalTabletCatalogTabletBytes], header)
@@ -49,9 +59,7 @@ func EncodeGlobalTabletCatalogTabletRoot(
 	return dst[:GlobalTabletCatalogTabletBytes], nil
 }
 
-func OpenGlobalTabletCatalogTabletRoot(
-	src []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
-) (GlobalTabletCatalogTabletRootView, error) {
+func OpenGlobalTabletCatalogTabletRoot(src []byte, expected PageRef, bounds GlobalTabletCatalogBounds) (GlobalTabletCatalogTabletRootView, error) {
 	header, payload, err := OpenPage(src)
 	if err != nil {
 		return GlobalTabletCatalogTabletRootView{}, globalTabletCatalogCorrupt("tablet root wrapper")
@@ -61,9 +69,7 @@ func OpenGlobalTabletCatalogTabletRoot(
 
 // ValidateGlobalTabletCatalogTabletRootLoaded validates an already CRC-verified
 // tablet-root payload during PageCache admission.
-func ValidateGlobalTabletCatalogTabletRootLoaded(
-	header PageHeader, payload []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
-) error {
+func ValidateGlobalTabletCatalogTabletRootLoaded(header PageHeader, payload []byte, expected PageRef, bounds GlobalTabletCatalogBounds) error {
 	if header.PayloadLength != uint32(len(payload)) {
 		return globalTabletCatalogCorrupt("tablet root wrapper")
 	}
@@ -74,69 +80,38 @@ func ValidateGlobalTabletCatalogTabletRootLoaded(
 func openGlobalTabletCatalogTabletRootPayload(
 	header PageHeader, payload, image []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
 ) (GlobalTabletCatalogTabletRootView, error) {
-	var view GlobalTabletCatalogTabletRootView
 	if !globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
 		header.Kind != PageTabletRoute ||
-		len(payload) != GlobalTabletCatalogRootHeader+
-			SegmentedTabletRouterRootBytes ||
+		len(payload) != GlobalTabletCatalogRootHeader+SegmentedTabletRouterRootBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != globalTabletCatalogRootVersion ||
 		binary.LittleEndian.Uint32(payload[8:12]) != SegmentedTabletRouterRootBytes ||
-		!allZero(payload[12:16]) ||
-		!pageRefReservedZero(payload[16:16+PageRefSize]) ||
+		!allZero(payload[12:16]) || !pageRefReservedZero(payload[16:16+PageRefSize]) ||
 		!allZero(payload[16+PageRefSize:GlobalTabletCatalogRootHeader]) {
-		return view, globalTabletCatalogCorrupt("tablet root wrapper")
+		return GlobalTabletCatalogTabletRootView{}, globalTabletCatalogCorrupt("tablet root wrapper")
 	}
-	inner, err := globalTabletCatalogOpenSegmentedRootOnly(
-		payload[GlobalTabletCatalogRootHeader:],
-	)
-	tabletID := binary.LittleEndian.Uint32(payload[4:8])
-	logicalID, ok := GlobalTabletCatalogTabletRootLogicalID(tabletID)
-	locatorLogical, locatorOK := GlobalTabletCatalogLocatorLogicalID(tabletID)
+	inner, err := globalTabletCatalogOpenSegmentedRootOnly(payload[GlobalTabletCatalogRootHeader:])
 	locator := decodePageRef(payload[16 : 16+PageRefSize])
-	if err != nil || tabletID != inner.tabletID || !ok || !locatorOK ||
-		inner.storeID != header.StoreID ||
-		header.LogicalID != logicalID || header.Generation != inner.generation ||
-		globalTabletCatalogValidateFullRef(
-			locator, locatorLogical, locator.Kind,
-			GlobalTabletCatalogLocatorBytes, header.Generation, bounds,
-		) != nil ||
-		locator.Kind != PagePrimaryLocator ||
-		globalTabletCatalogRootRefsWithinBounds(inner, bounds) != nil {
-		return GlobalTabletCatalogTabletRootView{},
-			globalTabletCatalogCorrupt("tablet root binding")
+	if err != nil || binary.LittleEndian.Uint32(payload[4:8]) != inner.tabletID ||
+		!validateTabletRootBinding(inner, header, locator, bounds) {
+		return GlobalTabletCatalogTabletRootView{}, globalTabletCatalogCorrupt("tablet root binding")
 	}
-	return GlobalTabletCatalogTabletRootView{
-		image: image, payload: payload, header: header,
-		inner: inner, locator: locator, bounds: bounds,
-	}, nil
+	return GlobalTabletCatalogTabletRootView{image: image, payload: payload, header: header, inner: inner, locator: locator, bounds: bounds}, nil
 }
 
 // AdmittedGlobalTabletCatalogTabletRoot reconstructs a cacheable tablet root
 // whose wrapper, segmented root, locator reference, and anchor references were
 // already fully validated by PageCache admission. Calling it on arbitrary
 // bytes is invalid.
-func AdmittedGlobalTabletCatalogTabletRoot(
-	src []byte, bounds GlobalTabletCatalogBounds,
-) GlobalTabletCatalogTabletRootView {
+func AdmittedGlobalTabletCatalogTabletRoot(src []byte, bounds GlobalTabletCatalogBounds) GlobalTabletCatalogTabletRootView {
 	header, _ := decodePageHeader(src)
 	payloadEnd := PageHeaderSize + int(header.PayloadLength)
-	payload := src[PageHeaderSize:payloadEnd:payloadEnd]
-	return GlobalTabletCatalogTabletRootView{
-		image: src[:header.PageSize], payload: payload, header: header,
-		inner: admittedGlobalTabletCatalogSegmentedRootOnly(
-			payload[GlobalTabletCatalogRootHeader:],
-		),
-		locator: decodePageRef(payload[16 : 16+PageRefSize]),
-		bounds:  bounds,
-	}
+	return makeAdmittedTabletRootView(header, src[PageHeaderSize:payloadEnd:payloadEnd], src[:header.PageSize], bounds)
 }
 
 // AdmittedCachedGlobalTabletCatalogTabletRoot reconstructs a read-only tablet
 // root view from an already-admitted PageLease's Header and Payload without
 // re-hashing the enclosing page CRC32C.
-func AdmittedCachedGlobalTabletCatalogTabletRoot(
-	header PageHeader, payload []byte, bounds GlobalTabletCatalogBounds,
-) (GlobalTabletCatalogTabletRootView, bool) {
+func AdmittedCachedGlobalTabletCatalogTabletRoot(header PageHeader, payload []byte, bounds GlobalTabletCatalogBounds) (GlobalTabletCatalogTabletRootView, bool) {
 	if !bounds.valid() || header.StoreID != bounds.StoreID ||
 		header.Kind != PageTabletRoute || header.Generation == 0 ||
 		header.Generation > bounds.SelectedRootGeneration ||
@@ -144,14 +119,7 @@ func AdmittedCachedGlobalTabletCatalogTabletRoot(
 		len(payload) != GlobalTabletCatalogRootHeader+SegmentedTabletRouterRootBytes {
 		return GlobalTabletCatalogTabletRootView{}, false
 	}
-	return GlobalTabletCatalogTabletRootView{
-		payload: payload, header: header,
-		inner: admittedGlobalTabletCatalogSegmentedRootOnly(
-			payload[GlobalTabletCatalogRootHeader:],
-		),
-		locator: decodePageRef(payload[16 : 16+PageRefSize]),
-		bounds:  bounds,
-	}, true
+	return makeAdmittedTabletRootView(header, payload, nil, bounds), true
 }
 
 func (v *GlobalTabletCatalogTabletRootView) LocatorRef() (PageRef, bool) {
@@ -290,15 +258,18 @@ func (a *GlobalTabletCatalogAnchorView) rankOfSlot(rowSlot uint8) int {
 	return -1
 }
 
-func (v *GlobalTabletCatalogTabletRootView) encodeAnchorRows(
-	dst []byte, generation uint64, pageID uint8, count int, rowAt func(int) catalogAnchorRow,
-) error {
-	header := SegmentedTabletRouterHeader{
+func (v *GlobalTabletCatalogTabletRootView) segmentedHeader(generation uint64) SegmentedTabletRouterHeader {
+	return SegmentedTabletRouterHeader{
 		StoreID: v.inner.storeID, TabletID: v.inner.tabletID, Generation: generation,
 		AnchorKind: v.inner.anchorKind, LeafKind: v.inner.leafKind,
 	}
+}
+
+func (v *GlobalTabletCatalogTabletRootView) encodeAnchorRows(
+	dst []byte, generation uint64, pageID uint8, count int, rowAt func(int) catalogAnchorRow,
+) error {
 	_, err := segmentedTabletRouterEncodeAnchor(
-		dst, header, pageID, count,
+		dst, v.segmentedHeader(generation), pageID, count,
 		func(rank int) segmentedTabletRouterFence { return rowAt(rank).fence },
 		func(rank int) (uint8, uint16, PageRef, BucketZone) {
 			row := rowAt(rank)
@@ -308,13 +279,30 @@ func (v *GlobalTabletCatalogTabletRootView) encodeAnchorRows(
 	return err
 }
 
-func copyCatalogLocator(dst, src []byte, generation uint64, live uint16) ([]byte, []byte) {
+func writeCatalogLocatorRows(
+	dst, src []byte, generation uint64, live uint16, clearLocal, count int,
+	entryAt func(int) (localID uint16, pageID uint8, slot uint8),
+) ([]byte, error) {
 	image := dst[:GlobalTabletCatalogLocatorBytes]
 	copy(image, src)
 	binary.LittleEndian.PutUint64(image[24:32], generation)
 	payload := image[PageHeaderSize:]
 	binary.LittleEndian.PutUint16(payload[8:10], live)
-	return image, payload[GlobalTabletCatalogLocatorHeader:]
+	packed := payload[GlobalTabletCatalogLocatorHeader:]
+	if clearLocal >= 0 {
+		globalTabletCatalogPut14(packed, uint16(clearLocal), 0)
+	}
+	for rank := range count {
+		localID, pageID, slot := entryAt(rank)
+		globalTabletCatalogPut14(
+			packed, localID,
+			uint16(GlobalTabletCatalogLocatorLive)<<12|uint16(pageID)<<8|uint16(slot),
+		)
+	}
+	if _, err := sealInitializedPage(image); err != nil {
+		return nil, err
+	}
+	return image, nil
 }
 
 func (v *GlobalTabletCatalogTabletRootView) rewriteCatalogRootHeader(
@@ -369,15 +357,17 @@ func (v *GlobalTabletCatalogTabletRootView) InsertSplitLeaf(
 ) (SegmentedTabletRouterLeafSplitResult, error) {
 	var result SegmentedTabletRouterLeafSplitResult
 	if !v.baseEditValid(locator, anchor, rootDst, locatorDst, leftDst, generation, route.PageID) ||
-		rightLocalID >= TabletLocalIdentityLocalCount ||
-		len(rightFence) == 0 || len(rightFence) > CommonPrimaryLeafMaxKeyBytes {
+		rightLocalID >= TabletLocalIdentityLocalCount {
 		return result, fmt.Errorf("%w: localized leaf split selection", ErrInvalidWrite)
 	}
-	currentRef, currentZone, ok := anchor.page.handleAt(route.RowSlot, route.Bucket)
+	sourceRank, currentZone, err := anchor.validateRouteRank(route, "localized leaf split identity")
+	if err != nil {
+		return result, err
+	}
 	tabletID, leftLocalID, bucketOK := SplitTabletLocalIdentityBucket(uint32(route.Bucket))
 	rightBucketU, rightBucketOK := MakeTabletLocalIdentityBucket(tabletID, uint32(rightLocalID))
 	_, _, rightState := locator.Resolve(rightLocalID)
-	if !ok || currentRef != route.Ref || !bucketOK || tabletID != v.inner.tabletID ||
+	if !bucketOK || tabletID != v.inner.tabletID ||
 		!rightBucketOK || rightLocalID == uint16(leftLocalID) ||
 		rightState != GlobalTabletCatalogLocatorEmpty ||
 		leftRef.Generation != generation || rightRef.Generation != generation ||
@@ -385,25 +375,15 @@ func (v *GlobalTabletCatalogTabletRootView) InsertSplitLeaf(
 		segmentedTabletRouterValidateLeafRef(rightRef, BucketID(rightBucketU), v.inner.leafKind, generation) != nil {
 		return result, fmt.Errorf("%w: localized leaf split identity", ErrInvalidWrite)
 	}
-	sourceRank := anchor.rankOfSlot(route.RowSlot)
-	if sourceRank < 0 {
-		return result, fmt.Errorf("%w: localized leaf split rank", ErrInvalidWrite)
-	}
-	leftFloor := anchor.page.fenceAt(sourceRank)
-	if segmentedTabletRouterCompareFences(leftFloor, segmentedTabletRouterFence{a: rightFence}) >= 0 ||
-		sourceRank+1 < int(anchor.page.count) &&
-			segmentedTabletRouterCompareFences(segmentedTabletRouterFence{a: rightFence}, anchor.page.fenceAt(sourceRank+1)) >= 0 {
-		return result, fmt.Errorf("%w: localized leaf split fence", ErrInvalidWrite)
+	if err := anchor.validateInsertFences(sourceRank, [][]byte{rightFence}, "localized leaf split fence"); err != nil {
+		return result, err
 	}
 	splitPlan, err := v.PlanLeafSplit(anchor, route, rightFence)
 	if err != nil {
 		return result, err
 	}
 	if splitPlan.RequiresTabletRebuild() {
-		return result, fmt.Errorf(
-			"%w: localized leaf split requires tablet rebuild",
-			ErrSegmentedTabletRouterNoSpace,
-		)
+		return result, fmt.Errorf("%w: localized leaf split requires tablet rebuild", ErrSegmentedTabletRouterNoSpace)
 	}
 
 	count := int(anchor.page.count) + 1
@@ -428,18 +408,19 @@ func (v *GlobalTabletCatalogTabletRootView) InsertSplitLeaf(
 	rightPageID := leftPageID
 	splitRank := int(splitPlan.splitRank)
 	if splitPlan.NeedsNewAnchor() {
-		if pageCount >= SegmentedTabletRouterMaxPages ||
-			len(rightDst) < SegmentedTabletRouterAnchorPageBytes {
+		if pageCount >= SegmentedTabletRouterMaxPages || len(rightDst) < SegmentedTabletRouterAnchorPageBytes {
 			return result, fmt.Errorf("%w: localized leaf split anchor capacity", ErrInvalidWrite)
 		}
 		rightPageID = pageCount
 		pageCount++
 	}
-	if leftAnchorRef.Generation != generation ||
-		segmentedTabletRouterValidateAnchorRefIdentity(leftAnchorRef, tabletID, generation, leftPageID) != nil ||
-		rightPageID != leftPageID && (rightAnchorRef.Generation != generation ||
-			segmentedTabletRouterValidateAnchorRefIdentity(rightAnchorRef, tabletID, generation, rightPageID) != nil) {
-		return result, fmt.Errorf("%w: localized leaf split anchor refs", ErrInvalidWrite)
+	if err := validateExactAnchorRef(leftAnchorRef, tabletID, generation, leftPageID, "localized leaf split anchor refs"); err != nil {
+		return result, err
+	}
+	if rightPageID != leftPageID {
+		if err := validateExactAnchorRef(rightAnchorRef, tabletID, generation, rightPageID, "localized leaf split anchor refs"); err != nil {
+			return result, err
+		}
 	}
 	if err := v.encodeAnchorRows(leftDst, generation, leftPageID, splitRank, rowAt); err != nil {
 		return result, err
@@ -452,19 +433,17 @@ func (v *GlobalTabletCatalogTabletRootView) InsertSplitLeaf(
 		}
 	}
 
-	locatorImage, packed := copyCatalogLocator(locatorDst, locator.image, generation, locator.live+1)
-	for rank := range count {
-		row := rowAt(rank)
-		pageID, slot := leftPageID, rank
-		if rightPageID != leftPageID && rank >= splitRank {
-			pageID, slot = rightPageID, rank-splitRank
-		}
-		globalTabletCatalogPut14(
-			packed, row.local,
-			uint16(GlobalTabletCatalogLocatorLive)<<12|uint16(pageID)<<8|uint16(slot),
-		)
-	}
-	if _, err := sealInitializedPage(locatorImage); err != nil {
+	locatorImage, err := writeCatalogLocatorRows(
+		locatorDst, locator.image, generation, locator.live+1, -1, count,
+		func(rank int) (uint16, uint8, uint8) {
+			pageID, slot := leftPageID, rank
+			if rightPageID != leftPageID && rank >= splitRank {
+				pageID, slot = rightPageID, rank-splitRank
+			}
+			return rowAt(rank).local, pageID, uint8(slot)
+		},
+	)
+	if err != nil {
 		return result, err
 	}
 
@@ -474,11 +453,7 @@ func (v *GlobalTabletCatalogTabletRootView) InsertSplitLeaf(
 	} else {
 		router := v.inner.segmentedView()
 		if err := router.encodeSplitRoot(
-			root, locatorImage,
-			SegmentedTabletRouterHeader{
-				StoreID: v.inner.storeID, TabletID: tabletID, Generation: generation,
-				AnchorKind: v.inner.anchorKind, LeafKind: v.inner.leafKind,
-			},
+			root, locatorImage, v.segmentedHeader(generation),
 			leftPageID, rightPageID, rowAt(splitRank).fence,
 			leftAnchorRef, rightAnchorRef,
 		); err != nil {
@@ -518,19 +493,20 @@ func (v *GlobalTabletCatalogTabletRootView) RemoveLeaf(
 		anchor.page.count <= 1 {
 		return result, fmt.Errorf("%w: localized leaf remove selection", ErrInvalidWrite)
 	}
-	currentRef, _, ok := anchor.page.handleAt(route.RowSlot, route.Bucket)
+	sourceRank, _, err := anchor.validateRouteRank(route, "localized leaf remove identity")
+	if err != nil {
+		return result, err
+	}
 	tabletID, localID, bucketOK := SplitTabletLocalIdentityBucket(uint32(route.Bucket))
 	pageID, rowSlot, state := locator.Resolve(uint16(localID))
-	if !ok || currentRef != route.Ref || !bucketOK || tabletID != v.inner.tabletID ||
+	if !bucketOK || tabletID != v.inner.tabletID ||
 		pageID != route.PageID || rowSlot != route.RowSlot ||
-		state != GlobalTabletCatalogLocatorLive ||
-		anchorRef.Generation != generation ||
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			anchorRef, tabletID, generation, route.PageID,
-		) != nil {
+		state != GlobalTabletCatalogLocatorLive {
 		return result, fmt.Errorf("%w: localized leaf remove identity", ErrInvalidWrite)
 	}
-	sourceRank := anchor.rankOfSlot(route.RowSlot)
+	if err := validateExactAnchorRef(anchorRef, tabletID, generation, route.PageID, "localized leaf remove identity"); err != nil {
+		return result, err
+	}
 	rootRank := -1
 	for rank := range int(v.inner.pageCount) {
 		if v.inner.rootRanks[rank] == route.PageID {
@@ -538,7 +514,7 @@ func (v *GlobalTabletCatalogTabletRootView) RemoveLeaf(
 			break
 		}
 	}
-	if sourceRank < 0 || rootRank < 0 {
+	if rootRank < 0 {
 		return result, fmt.Errorf("%w: localized leaf remove rank", ErrInvalidWrite)
 	}
 
@@ -557,66 +533,38 @@ func (v *GlobalTabletCatalogTabletRootView) RemoveLeaf(
 	if err := v.encodeAnchorRows(pageDst, generation, route.PageID, count, rowAt); err != nil {
 		return result, err
 	}
-
 	if locator.live == 0 {
 		return result, fmt.Errorf("%w: localized leaf remove locator", ErrInvalidWrite)
 	}
-	locatorImage, packed := copyCatalogLocator(locatorDst, locator.image, generation, locator.live-1)
-	globalTabletCatalogPut14(packed, uint16(localID), 0)
-	for rank := range count {
-		row := rowAt(rank)
-		globalTabletCatalogPut14(
-			packed, row.local,
-			uint16(GlobalTabletCatalogLocatorLive)<<12|
-				uint16(route.PageID)<<8|uint16(rank),
-		)
-	}
-	if _, err := sealInitializedPage(locatorImage); err != nil {
+	locatorImage, err := writeCatalogLocatorRows(
+		locatorDst, locator.image, generation, locator.live-1, int(localID), count,
+		func(rank int) (uint16, uint8, uint8) {
+			return rowAt(rank).local, route.PageID, uint8(rank)
+		},
+	)
+	if err != nil {
 		return result, err
 	}
 
 	root := rootDst[:SegmentedTabletRouterRootBytes]
-	clear(root)
-	copy(root[:segmentedTabletRouterRootHeaderBytes],
-		v.inner.root[:segmentedTabletRouterRootHeaderBytes])
-	binary.LittleEndian.PutUint64(root[24:32], generation)
-	binary.LittleEndian.PutUint32(root[36:40], PageChecksum(locatorImage))
-	for stableID := range uint8(SegmentedTabletRouterMaxPages) {
-		ref, refOK := v.inner.anchorRef(stableID)
-		if stableID == route.PageID {
-			ref, refOK = anchorRef, true
-		}
-		if !refOK {
-			continue
-		}
-		segmentedTabletRouterEncodeAnchorRef(
-			root[segmentedTabletRouterRootRefsAt+
-				int(stableID)*segmentedTabletRouterRootRefBytes:], ref,
-		)
+	if err := encodeSegmentedTabletRoot(
+		root, locatorImage, v.segmentedHeader(generation), int(v.inner.pageCount),
+		func(stableID uint8) (PageRef, bool) {
+			if stableID == route.PageID {
+				return anchorRef, true
+			}
+			return v.inner.anchorRef(stableID)
+		},
+		func(rank int) uint8 { return v.inner.rootRanks[rank] },
+		func(rank int) segmentedTabletRouterFence {
+			if rank == rootRank {
+				return rowAt(0).fence
+			}
+			return v.inner.rootFence(rank)
+		},
+	); err != nil {
+		return result, err
 	}
-	keyAt := 0
-	for rank := 0; rank < int(v.inner.pageCount); rank++ {
-		stableID := v.inner.rootRanks[rank]
-		root[segmentedTabletRouterRootRanksAt+rank] = stableID
-		binary.LittleEndian.PutUint16(
-			root[segmentedTabletRouterRootOffsetsAt+rank*2:], uint16(keyAt),
-		)
-		fence := v.inner.rootFence(rank)
-		if rank == rootRank {
-			fence = rowAt(0).fence
-		}
-		if keyAt+fence.length() > segmentedTabletRouterRootTrailerAt-
-			segmentedTabletRouterRootKeysAt {
-			return result, ErrSegmentedTabletRouterNoSpace
-		}
-		keyAt += fence.copyTo(root[segmentedTabletRouterRootKeysAt+keyAt:], 0)
-	}
-	binary.LittleEndian.PutUint16(
-		root[segmentedTabletRouterRootOffsetsAt+int(v.inner.pageCount)*2:],
-		uint16(keyAt),
-	)
-	binary.LittleEndian.PutUint16(root[32:34], uint16(keyAt))
-	segmentedTabletRouterSeal(root, segmentedTabletRouterRootTrailerAt)
 
 	return SegmentedTabletRouterLeafRemoveResult{
 		Root: root, Locator: locatorImage,
@@ -627,7 +575,3 @@ func (v *GlobalTabletCatalogTabletRootView) RemoveLeaf(
 			SegmentedTabletRouterAnchorPageBytes,
 	}, nil
 }
-
-// RewriteAnchorHandles writes one anchor after-image containing every listed
-// stable-row leaf replacement. All rewrites must select the supplied anchor;
-// the tablet root itself is rewritten separately by RewriteAnchorRefs.

@@ -345,12 +345,7 @@ type GlobalTabletCatalogBounds struct {
 }
 
 func GlobalTabletCatalogAnchorLogicalID(tabletID uint32, pageID uint8) (uint64, bool) {
-	if tabletID >= TabletLocalIdentityTabletCount ||
-		pageID >= SegmentedTabletRouterMaxPages {
-		return 0, false
-	}
-	return GlobalTabletCatalogAnchorLogicalIDBase +
-		uint64(tabletID)*SegmentedTabletRouterMaxPages + uint64(pageID), true
+	return SegmentedTabletRouterAnchorLogicalID(tabletID, pageID)
 }
 
 func GlobalTabletCatalogTabletRootLogicalID(tabletID uint32) (uint64, bool) {
@@ -558,43 +553,34 @@ func globalTabletCatalogChildLevel(
 func globalTabletCatalogNodeBucket(
 	level, childLevel GlobalTabletCatalogNodeLevel, id uint32,
 ) (BucketID, bool) {
-	switch level {
-	case GlobalTabletCatalogLeaf:
+	if level == GlobalTabletCatalogLeaf {
 		bucket, ok := MakeTabletLocalIdentityBucket(id, 0)
 		return BucketID(bucket), ok
-	case GlobalTabletCatalogBranch:
-		return BucketID(id), id < GlobalTabletCatalogMaxLeafPages
-	case GlobalTabletCatalogRoot:
-		if childLevel == GlobalTabletCatalogLeaf {
-			return BucketID(id), id < GlobalTabletCatalogMaxLeafPages
-		}
-		return BucketID(id), childLevel == GlobalTabletCatalogBranch &&
-			id < GlobalTabletCatalogMaxBranchPages
-	default:
-		return 0, false
 	}
+	if level == GlobalTabletCatalogBranch || level == GlobalTabletCatalogRoot && childLevel == GlobalTabletCatalogLeaf {
+		return BucketID(id), id < GlobalTabletCatalogMaxLeafPages
+	}
+	if level == GlobalTabletCatalogRoot && childLevel == GlobalTabletCatalogBranch {
+		return BucketID(id), id < GlobalTabletCatalogMaxBranchPages
+	}
+	return 0, false
 }
 
 func globalTabletCatalogNodeID(
 	level, childLevel GlobalTabletCatalogNodeLevel, bucket BucketID,
 ) (uint32, bool) {
-	switch level {
-	case GlobalTabletCatalogLeaf:
+	if level == GlobalTabletCatalogLeaf {
 		tabletID, localID, ok := SplitTabletLocalIdentityBucket(uint32(bucket))
 		return tabletID, ok && localID == 0
-	case GlobalTabletCatalogBranch:
-		id := uint32(bucket)
-		return id, id < GlobalTabletCatalogMaxLeafPages
-	case GlobalTabletCatalogRoot:
-		id := uint32(bucket)
-		if childLevel == GlobalTabletCatalogLeaf {
-			return id, id < GlobalTabletCatalogMaxLeafPages
-		}
-		return id, childLevel == GlobalTabletCatalogBranch &&
-			id < GlobalTabletCatalogMaxBranchPages
-	default:
-		return 0, false
 	}
+	id := uint32(bucket)
+	if level == GlobalTabletCatalogBranch || level == GlobalTabletCatalogRoot && childLevel == GlobalTabletCatalogLeaf {
+		return id, id < GlobalTabletCatalogMaxLeafPages
+	}
+	if level == GlobalTabletCatalogRoot && childLevel == GlobalTabletCatalogBranch {
+		return id, id < GlobalTabletCatalogMaxBranchPages
+	}
+	return 0, false
 }
 
 func globalTabletCatalogChildLogicalID(
@@ -618,34 +604,32 @@ func globalTabletCatalogChildLogicalID(
 	}
 }
 
+func globalTabletCatalogValidateRef(
+	ref PageRef, logicalID uint64, kind PageKind, length uint32,
+	selectingGeneration uint64, bounds GlobalTabletCatalogBounds, packed bool, label string,
+) error {
+	if ref.Offset == 0 || ref.Offset&4095 != 0 ||
+		packed && ref.Offset>>3 >= uint64(1)<<48 ||
+		ref.LogicalID != logicalID || !validTabletGeneration(ref.Generation) ||
+		ref.Generation > selectingGeneration || ref.Length != length ||
+		ref.Kind != kind || !bounds.contains(ref) {
+		return fmt.Errorf("%w: %s", ErrInvalidWrite, label)
+	}
+	return nil
+}
+
 func globalTabletCatalogValidatePackedRef(
 	ref PageRef, logicalID uint64, kind PageKind, length uint32,
 	selectingGeneration uint64, bounds GlobalTabletCatalogBounds,
 ) error {
-	if ref.Offset == 0 || ref.Offset&4095 != 0 ||
-		ref.Offset>>3 >= uint64(1)<<48 ||
-		ref.LogicalID != logicalID || ref.Generation == 0 ||
-		ref.Generation >= uint64(1)<<48 ||
-		ref.Generation > selectingGeneration || ref.Length != length ||
-		ref.Kind != kind ||
-		!bounds.contains(ref) {
-		return fmt.Errorf("%w: packed catalog reference", ErrInvalidWrite)
-	}
-	return nil
+	return globalTabletCatalogValidateRef(ref, logicalID, kind, length, selectingGeneration, bounds, true, "packed catalog reference")
 }
 
 func globalTabletCatalogValidateFullRef(
 	ref PageRef, logicalID uint64, kind PageKind, length int,
 	selectingGeneration uint64, bounds GlobalTabletCatalogBounds,
 ) error {
-	if ref.Offset == 0 || ref.Offset&4095 != 0 ||
-		ref.LogicalID != logicalID || ref.Generation == 0 ||
-		ref.Generation >= uint64(1)<<48 ||
-		ref.Generation > selectingGeneration ||
-		ref.Length != uint32(length) || ref.Kind != kind || !bounds.contains(ref) {
-		return fmt.Errorf("%w: full tablet reference", ErrInvalidWrite)
-	}
-	return nil
+	return globalTabletCatalogValidateRef(ref, logicalID, kind, uint32(length), selectingGeneration, bounds, false, "full tablet reference")
 }
 
 func globalTabletCatalogEncodePackedRef(dst []byte, ref PageRef) {
@@ -662,8 +646,7 @@ func globalTabletCatalogHeaderMatchesRef(
 
 func (b GlobalTabletCatalogBounds) valid() bool {
 	return b.StoreID != ([16]byte{}) &&
-		b.SelectedRootGeneration != 0 &&
-		b.SelectedRootGeneration < uint64(1)<<48 &&
+		validTabletGeneration(b.SelectedRootGeneration) &&
 		b.FileEnd >= CommonPrimaryLeafNarrowBytes &&
 		b.NextLogicalID >= GlobalTabletCatalogFirstDynamicLogicalID
 }

@@ -218,98 +218,76 @@ func (r *ResidentPrimaryRouter) walkTablet(
 	if err != nil {
 		return err
 	}
+	defer tabletLease.Release()
 	tablet := AdmittedGlobalTabletCatalogTabletRoot(tabletLease.Page(), bounds)
 	leafRank := 0
 	for anchorRank := 0; anchorRank < tablet.AnchorCount(); anchorRank++ {
 		anchorRoute, ok := tablet.AnchorAt(anchorRank)
 		if !ok {
-			tabletLease.Release()
-			return fmt.Errorf("%w: resident anchor route",
-				ErrGlobalTabletCatalogCorrupt)
+			return fmt.Errorf("%w: resident anchor route", ErrGlobalTabletCatalogCorrupt)
 		}
 		anchorLease, acquireErr := cache.Acquire(anchorRoute.Ref)
 		if acquireErr != nil {
-			tabletLease.Release()
 			return acquireErr
 		}
-		anchor := AdmittedGlobalTabletCatalogAnchor(
-			anchorLease.Page(), &tablet, anchorRoute.PageID,
-		)
-		for rank := 0; rank < anchor.Count(); rank++ {
-			route, routeOK := anchor.RouteAt(rank, 0)
-			fence, fenceOK := anchor.page.fenceAtChecked(rank)
-			if !routeOK || !fenceOK {
-				anchorLease.Release()
-				tabletLease.Release()
-				return fmt.Errorf("%w: resident anchor row",
-					ErrSegmentedTabletRouterCorrupt)
-			}
-			var fenceBytes uint64
-			if leafRank == 0 {
-				fenceBytes = uint64(len(tabletFloor))
-			} else {
-				var sizeOK bool
-				fenceBytes, sizeOK = checkedSizeAdd(
-					uint64(len(fence.a)),
-					uint64(len(fence.b)),
-					uint64(^uint32(0)),
-				)
-				if sizeOK {
-					fenceBytes, sizeOK = checkedSizeAdd(
-						fenceBytes,
-						uint64(len(fence.c)),
-						uint64(^uint32(0)),
-					)
-				}
-				if !sizeOK {
-					anchorLease.Release()
-					tabletLease.Release()
-					return fmt.Errorf("%w: resident fence arena",
-						ErrSegmentedTabletRouterCorrupt)
-				}
-			}
-			fenceLimit := uint64(^uint32(0))
-			if intLimit := uint64(maxIntValue); intLimit < fenceLimit {
-				fenceLimit = intLimit
-			}
-			if _, sizeOK := checkedSizeAdd(
-				uint64(len(r.fences)), fenceBytes, fenceLimit,
-			); !sizeOK {
-				anchorLease.Release()
-				tabletLease.Release()
-				return fmt.Errorf("%w: resident fence arena",
-					ErrSegmentedTabletRouterCorrupt)
-			}
-			start := len(r.fences)
-			if leafRank == 0 {
-				r.fences = append(r.fences, tabletFloor...)
-			} else {
-				r.fences = append(r.fences, fence.a...)
-				r.fences = append(r.fences, fence.b...)
-				r.fences = append(r.fences, fence.c...)
-			}
-			staged := len(r.rows) / residentPrimaryRouterWords
-			if staged != 0 &&
-				bytes.Compare(r.flatFence(staged-1), r.fences[start:]) >= 0 {
-				anchorLease.Release()
-				tabletLease.Release()
-				return fmt.Errorf("%w: resident fence order",
-					ErrSegmentedTabletRouterCorrupt)
-			}
-			r.rows = append(r.rows,
-				uint64(uint32(start))|uint64(uint32(len(r.fences)))<<32,
-				route.Ref.Offset,
-				route.Ref.Generation,
-				uint64(route.Ref.Length)|uint64(uint32(route.Bucket))<<32,
-			)
-			leafRank++
-		}
+		anchor := AdmittedGlobalTabletCatalogAnchor(anchorLease.Page(), &tablet, anchorRoute.PageID)
+		rowErr := r.appendTabletAnchorRows(&anchor, tabletFloor, &leafRank)
 		anchorLease.Release()
+		if rowErr != nil {
+			return rowErr
+		}
 	}
-	tabletLease.Release()
 	if leafRank == 0 {
-		return fmt.Errorf("%w: resident empty tablet",
-			ErrSegmentedTabletRouterCorrupt)
+		return fmt.Errorf("%w: resident empty tablet", ErrSegmentedTabletRouterCorrupt)
+	}
+	return nil
+}
+
+func (r *ResidentPrimaryRouter) appendTabletAnchorRows(
+	anchor *GlobalTabletCatalogAnchorView, tabletFloor []byte, leafRank *int,
+) error {
+	fenceLimit := min(uint64(^uint32(0)), uint64(maxIntValue))
+	for rank := 0; rank < anchor.Count(); rank++ {
+		route, routeOK := anchor.RouteAt(rank, 0)
+		fence, fenceOK := anchor.page.fenceAtChecked(rank)
+		if !routeOK || !fenceOK {
+			return fmt.Errorf("%w: resident anchor row", ErrSegmentedTabletRouterCorrupt)
+		}
+		var fenceBytes uint64
+		if *leafRank == 0 {
+			fenceBytes = uint64(len(tabletFloor))
+		} else {
+			var sizeOK bool
+			fenceBytes, sizeOK = checkedSizeAdd(uint64(len(fence.a)), uint64(len(fence.b)), uint64(^uint32(0)))
+			if sizeOK {
+				fenceBytes, sizeOK = checkedSizeAdd(fenceBytes, uint64(len(fence.c)), uint64(^uint32(0)))
+			}
+			if !sizeOK {
+				return fmt.Errorf("%w: resident fence arena", ErrSegmentedTabletRouterCorrupt)
+			}
+		}
+		if _, sizeOK := checkedSizeAdd(uint64(len(r.fences)), fenceBytes, fenceLimit); !sizeOK {
+			return fmt.Errorf("%w: resident fence arena", ErrSegmentedTabletRouterCorrupt)
+		}
+		start := len(r.fences)
+		if *leafRank == 0 {
+			r.fences = append(r.fences, tabletFloor...)
+		} else {
+			r.fences = append(r.fences, fence.a...)
+			r.fences = append(r.fences, fence.b...)
+			r.fences = append(r.fences, fence.c...)
+		}
+		staged := len(r.rows) / residentPrimaryRouterWords
+		if staged != 0 && bytes.Compare(r.flatFence(staged-1), r.fences[start:]) >= 0 {
+			return fmt.Errorf("%w: resident fence order", ErrSegmentedTabletRouterCorrupt)
+		}
+		r.rows = append(r.rows,
+			uint64(uint32(start))|uint64(uint32(len(r.fences)))<<32,
+			route.Ref.Offset,
+			route.Ref.Generation,
+			uint64(route.Ref.Length)|uint64(uint32(route.Bucket))<<32,
+		)
+		*leafRank++
 	}
 	return nil
 }

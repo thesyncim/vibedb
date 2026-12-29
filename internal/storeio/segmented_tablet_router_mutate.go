@@ -5,74 +5,60 @@ import (
 	"fmt"
 )
 
+func validateExactAnchorRef(ref PageRef, tabletID uint32, generation uint64, pageID uint8, msg string) error {
+	if ref.Generation != generation || segmentedTabletRouterValidateAnchorRefIdentity(ref, tabletID, generation, pageID) != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidWrite, msg)
+	}
+	return nil
+}
+
+func (v *SegmentedTabletRouterView) validCOWGeometry(rootDst, pageDst []byte, generation uint64, allowSameGen bool) bool {
+	genOK := generation > v.generation
+	if allowSameGen {
+		genOK = generation >= v.generation
+	}
+	return v != nil && len(rootDst) >= SegmentedTabletRouterRootBytes &&
+		len(pageDst) >= SegmentedTabletRouterAnchorPageBytes &&
+		genOK && generation < uint64(1)<<48
+}
+
 func (v *SegmentedTabletRouterView) RewriteHandle(
-	rootDst, pageDst []byte,
-	generation uint64,
-	bucket BucketID,
-	leafRef PageRef,
-	zone BucketZone,
-	anchorRef PageRef,
+	rootDst, pageDst []byte, generation uint64, bucket BucketID,
+	leafRef PageRef, zone BucketZone, anchorRef PageRef,
 ) (SegmentedTabletRouterCOWResult, error) {
-	var result SegmentedTabletRouterCOWResult
-	if v == nil || len(rootDst) < SegmentedTabletRouterRootBytes ||
-		len(pageDst) < SegmentedTabletRouterAnchorPageBytes ||
-		generation <= v.generation || generation >= uint64(1)<<48 {
-		return result, fmt.Errorf("%w: ordinary COW geometry", ErrInvalidWrite)
+	if !v.validCOWGeometry(rootDst, pageDst, generation, false) {
+		return SegmentedTabletRouterCOWResult{}, fmt.Errorf("%w: ordinary COW geometry", ErrInvalidWrite)
 	}
 	tabletID, localID, ok := SplitTabletLocalIdentityBucket(uint32(bucket))
 	if !ok || tabletID != v.tabletID {
-		return result, ErrSegmentedTabletRouterNotFound
+		return SegmentedTabletRouterCOWResult{}, ErrSegmentedTabletRouterNotFound
 	}
 	code := binary.LittleEndian.Uint16(v.locator[int(localID)*2:])
 	if code == segmentedTabletRouterEmpty {
-		return result, ErrSegmentedTabletRouterNotFound
+		return SegmentedTabletRouterCOWResult{}, ErrSegmentedTabletRouterNotFound
 	}
-	pageID, slot := uint8(code>>8), uint8(code)
-	return v.rewriteHandleAt(
-		rootDst, pageDst, generation, bucket, pageID, slot,
-		leafRef, zone, anchorRef, false,
-	)
+	return v.rewriteHandleAt(rootDst, pageDst, generation, bucket, uint8(code>>8), uint8(code), leafRef, zone, anchorRef, false)
 }
 
 func (v *SegmentedTabletRouterView) rewriteHandleAt(
-	rootDst, pageDst []byte,
-	generation uint64,
-	bucket BucketID,
-	pageID, slot uint8,
-	leafRef PageRef,
-	zone BucketZone,
-	anchorRef PageRef,
-	allowSameGeneration bool,
+	rootDst, pageDst []byte, generation uint64, bucket BucketID,
+	pageID, slot uint8, leafRef PageRef, zone BucketZone, anchorRef PageRef, allowSameGeneration bool,
 ) (SegmentedTabletRouterCOWResult, error) {
-	var result SegmentedTabletRouterCOWResult
-	genInvalid := generation <= v.generation
-	if allowSameGeneration {
-		genInvalid = generation < v.generation
-	}
-	if v == nil || len(rootDst) < SegmentedTabletRouterRootBytes ||
-		len(pageDst) < SegmentedTabletRouterAnchorPageBytes ||
-		genInvalid || generation >= uint64(1)<<48 {
-		return result, fmt.Errorf("%w: ordinary COW geometry", ErrInvalidWrite)
+	if !v.validCOWGeometry(rootDst, pageDst, generation, allowSameGeneration) {
+		return SegmentedTabletRouterCOWResult{}, fmt.Errorf("%w: ordinary COW geometry", ErrInvalidWrite)
 	}
 	tabletID, localID, ok := SplitTabletLocalIdentityBucket(uint32(bucket))
-	if !ok || tabletID != v.tabletID ||
-		pageID >= SegmentedTabletRouterMaxPages {
-		return result, ErrSegmentedTabletRouterNotFound
+	if !ok || tabletID != v.tabletID || pageID >= SegmentedTabletRouterMaxPages {
+		return SegmentedTabletRouterCOWResult{}, ErrSegmentedTabletRouterNotFound
 	}
 	page := &v.pages[pageID]
-	if len(page.image) == 0 ||
-		binary.LittleEndian.Uint16(page.localIDs[int(slot)*2:]) != localID ||
+	if len(page.image) == 0 || binary.LittleEndian.Uint16(page.localIDs[int(slot)*2:]) != localID ||
 		leafRef.Generation != generation ||
-		segmentedTabletRouterValidateLeafRef(
-			leafRef, bucket, v.leafKind, generation,
-		) != nil {
-		return result, fmt.Errorf("%w: ordinary COW leaf", ErrInvalidWrite)
+		segmentedTabletRouterValidateLeafRef(leafRef, bucket, v.leafKind, generation) != nil {
+		return SegmentedTabletRouterCOWResult{}, fmt.Errorf("%w: ordinary COW leaf", ErrInvalidWrite)
 	}
-	if anchorRef.Generation != generation ||
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			anchorRef, v.tabletID, generation, pageID,
-		) != nil {
-		return result, fmt.Errorf("%w: ordinary COW anchor ref", ErrInvalidWrite)
+	if err := validateExactAnchorRef(anchorRef, v.tabletID, generation, pageID, "ordinary COW anchor ref"); err != nil {
+		return SegmentedTabletRouterCOWResult{}, err
 	}
 	nextPage := pageDst[:SegmentedTabletRouterAnchorPageBytes]
 	copy(nextPage, page.image)
@@ -138,14 +124,11 @@ func (v *SegmentedTabletRouterView) SplitAnchorPage(
 		StoreID: v.storeID, TabletID: v.tabletID, Generation: generation,
 		AnchorKind: v.anchorKind, LeafKind: v.leafKind,
 	}
-	if leftRef.Generation != generation || rightRef.Generation != generation ||
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			leftRef, v.tabletID, generation, pageID,
-		) != nil ||
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			rightRef, v.tabletID, generation, newPageID,
-		) != nil {
-		return result, fmt.Errorf("%w: structural split refs", ErrInvalidWrite)
+	if err := validateExactAnchorRef(leftRef, v.tabletID, generation, pageID, "structural split refs"); err != nil {
+		return result, err
+	}
+	if err := validateExactAnchorRef(rightRef, v.tabletID, generation, newPageID, "structural split refs"); err != nil {
+		return result, err
 	}
 	left := leftDst[:SegmentedTabletRouterAnchorPageBytes]
 	right := rightDst[:SegmentedTabletRouterAnchorPageBytes]
@@ -185,9 +168,6 @@ func (v *SegmentedTabletRouterView) SplitAnchorPage(
 	}, nil
 }
 
-// SegmentedTabletRouterLeafLogicalID derives the collision-free durable
-// logical ID for one posting-stable 30-bit BucketID.
-
 func (v *SegmentedTabletRouterView) encodeSplitRoot(
 	dst, locator []byte,
 	header SegmentedTabletRouterHeader,
@@ -195,36 +175,8 @@ func (v *SegmentedTabletRouterView) encodeSplitRoot(
 	rightFloor segmentedTabletRouterFence,
 	leftRef, rightRef PageRef,
 ) error {
-	clear(dst[:SegmentedTabletRouterRootBytes])
-	root := dst[:SegmentedTabletRouterRootBytes]
-	copy(root[:segmentedTabletRouterRootHeaderBytes],
-		v.root[:segmentedTabletRouterRootHeaderBytes])
-	root[14] = v.pageCount + 1
-	binary.LittleEndian.PutUint64(root[24:32], header.Generation)
-	binary.LittleEndian.PutUint16(root[34:36], uint16(v.pageCount)+1)
-	binary.LittleEndian.PutUint32(root[36:40], PageChecksum(locator))
-	for stableID := range uint8(SegmentedTabletRouterMaxPages) {
-		if stableID == pageID {
-			segmentedTabletRouterEncodeAnchorRef(
-				root[segmentedTabletRouterRootRefsAt+
-					int(stableID)*segmentedTabletRouterRootRefBytes:],
-				leftRef,
-			)
-		} else if stableID == newPageID {
-			segmentedTabletRouterEncodeAnchorRef(
-				root[segmentedTabletRouterRootRefsAt+
-					int(stableID)*segmentedTabletRouterRootRefBytes:],
-				rightRef,
-			)
-		} else {
-			start := segmentedTabletRouterRootRefsAt +
-				int(stableID)*segmentedTabletRouterRootRefBytes
-			copy(root[start:start+segmentedTabletRouterRootRefBytes],
-				v.root[start:start+segmentedTabletRouterRootRefBytes])
-		}
-	}
 	insertRank := -1
-	for rank := 0; rank < int(v.pageCount); rank++ {
+	for rank := range int(v.pageCount) {
 		if v.rootRanks[rank] == pageID {
 			insertRank = rank + 1
 			break
@@ -233,50 +185,35 @@ func (v *SegmentedTabletRouterView) encodeSplitRoot(
 	if insertRank < 1 {
 		return fmt.Errorf("%w: split source rank", ErrInvalidWrite)
 	}
-	keyAt := 0
-	outRank := 0
-	for oldRank := 0; oldRank <= int(v.pageCount); oldRank++ {
-		if outRank == insertRank {
-			root[segmentedTabletRouterRootRanksAt+outRank] = newPageID
-			binary.LittleEndian.PutUint16(
-				root[segmentedTabletRouterRootOffsetsAt+outRank*2:],
-				uint16(keyAt),
-			)
-			if keyAt+rightFloor.length() >
-				segmentedTabletRouterRootTrailerAt-
-					segmentedTabletRouterRootKeysAt {
-				return ErrSegmentedTabletRouterNoSpace
+	return encodeSegmentedTabletRoot(
+		dst[:SegmentedTabletRouterRootBytes], locator, header, int(v.pageCount)+1,
+		func(stableID uint8) (PageRef, bool) {
+			switch stableID {
+			case pageID:
+				return leftRef, true
+			case newPageID:
+				return rightRef, true
+			default:
+				return v.anchorRef(stableID)
 			}
-			keyAt += rightFloor.copyTo(
-				root[segmentedTabletRouterRootKeysAt+keyAt:], 0,
-			)
-			outRank++
-		}
-		if oldRank == int(v.pageCount) {
-			break
-		}
-		root[segmentedTabletRouterRootRanksAt+outRank] =
-			v.rootRanks[oldRank]
-		binary.LittleEndian.PutUint16(
-			root[segmentedTabletRouterRootOffsetsAt+outRank*2:],
-			uint16(keyAt),
-		)
-		oldFence := v.rootFence(oldRank)
-		if keyAt+oldFence.length() >
-			segmentedTabletRouterRootTrailerAt-
-				segmentedTabletRouterRootKeysAt {
-			return ErrSegmentedTabletRouterNoSpace
-		}
-		keyAt += oldFence.copyTo(
-			root[segmentedTabletRouterRootKeysAt+keyAt:], 0,
-		)
-		outRank++
-	}
-	binary.LittleEndian.PutUint16(
-		root[segmentedTabletRouterRootOffsetsAt+outRank*2:],
-		uint16(keyAt),
+		},
+		func(rank int) uint8 {
+			if rank == insertRank {
+				return newPageID
+			}
+			if rank > insertRank {
+				rank--
+			}
+			return v.rootRanks[rank]
+		},
+		func(rank int) segmentedTabletRouterFence {
+			if rank == insertRank {
+				return rightFloor
+			}
+			if rank > insertRank {
+				rank--
+			}
+			return v.rootFence(rank)
+		},
 	)
-	binary.LittleEndian.PutUint16(root[32:34], uint16(keyAt))
-	segmentedTabletRouterSeal(root, segmentedTabletRouterRootTrailerAt)
-	return nil
 }

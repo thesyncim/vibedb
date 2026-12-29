@@ -158,48 +158,72 @@ func (v *GlobalTabletCatalogAnchorView) Count() int {
 // after route would exceed this anchor's encoded fence-byte capacity. It is
 // the anchor-local part of PlanLeafSplit; the complete public decision also
 // qualifies the prospective halves and tablet-root floor.
-func (v *GlobalTabletCatalogAnchorView) leafSplitNeedsNewAnchor(
-	route SegmentedTabletRouterRoute,
-	rightFence []byte,
-) (bool, error) {
-	if v == nil || len(v.page.image) == 0 ||
-		route.PageID != v.page.pageID ||
-		len(rightFence) == 0 || len(rightFence) > CommonPrimaryLeafMaxKeyBytes {
-		return false, fmt.Errorf(
-			"%w: localized leaf split geometry", ErrInvalidWrite,
-		)
+func (v *GlobalTabletCatalogTabletRootView) validateAnchorEditOwner(
+	anchor *GlobalTabletCatalogAnchorView, pageID uint8, errMsg string,
+) error {
+	if v == nil || anchor == nil || len(v.image) == 0 ||
+		anchor.tabletID != v.inner.tabletID || anchor.locator != v.locator ||
+		anchor.page.pageID != pageID {
+		return fmt.Errorf("%w: %s", ErrInvalidWrite, errMsg)
 	}
-	currentRef, _, ok := v.page.handleAt(route.RowSlot, route.Bucket)
-	if !ok || currentRef != route.Ref {
-		return false, fmt.Errorf(
-			"%w: localized leaf split route", ErrInvalidWrite,
-		)
+	anchorRef, ok := v.inner.anchorRef(pageID)
+	if !ok || anchorRef != anchor.ref {
+		return fmt.Errorf("%w: %s", ErrInvalidWrite, errMsg)
 	}
-	sourceRank := v.rankOfSlot(route.RowSlot)
-	if sourceRank < 0 {
-		return false, fmt.Errorf(
-			"%w: localized leaf split rank", ErrInvalidWrite,
-		)
-	}
-	leftFloor := v.page.fenceAt(sourceRank)
-	if segmentedTabletRouterCompareFences(
-		leftFloor, segmentedTabletRouterFence{a: rightFence},
-	) >= 0 || sourceRank+1 < int(v.page.count) &&
-		segmentedTabletRouterCompareFences(
-			segmentedTabletRouterFence{a: rightFence},
-			v.page.fenceAt(sourceRank+1),
-		) >= 0 {
-		return false, fmt.Errorf(
-			"%w: localized leaf split fence", ErrInvalidWrite,
-		)
-	}
+	return nil
+}
 
+func (a *GlobalTabletCatalogAnchorView) validateRouteRank(
+	route SegmentedTabletRouterRoute, errMsg string,
+) (int, BucketZone, error) {
+	currentRef, currentZone, ok := a.page.handleAt(route.RowSlot, route.Bucket)
+	if !ok || currentRef != route.Ref {
+		return -1, BucketZone{}, fmt.Errorf("%w: %s", ErrInvalidWrite, errMsg)
+	}
+	sourceRank := a.rankOfSlot(route.RowSlot)
+	if sourceRank < 0 {
+		return -1, BucketZone{}, fmt.Errorf("%w: %s", ErrInvalidWrite, errMsg)
+	}
+	return sourceRank, currentZone, nil
+}
+
+func (a *GlobalTabletCatalogAnchorView) validateInsertFences(
+	sourceRank int, fences [][]byte, errMsg string,
+) error {
+	previous := a.page.fenceAt(sourceRank)
+	for _, rightFence := range fences {
+		if len(rightFence) == 0 || len(rightFence) > CommonPrimaryLeafMaxKeyBytes ||
+			segmentedTabletRouterCompareFences(previous, segmentedTabletRouterFence{a: rightFence}) >= 0 {
+			return fmt.Errorf("%w: %s", ErrInvalidWrite, errMsg)
+		}
+		previous = segmentedTabletRouterFence{a: rightFence}
+	}
+	if sourceRank+1 < int(a.page.count) &&
+		segmentedTabletRouterCompareFences(previous, a.page.fenceAt(sourceRank+1)) >= 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidWrite, errMsg)
+	}
+	return nil
+}
+
+func (v *GlobalTabletCatalogAnchorView) leafSplitNeedsNewAnchor(
+	route SegmentedTabletRouterRoute, rightFence []byte,
+) (bool, error) {
+	if v == nil || len(v.page.image) == 0 || route.PageID != v.page.pageID {
+		return false, fmt.Errorf("%w: localized leaf split geometry", ErrInvalidWrite)
+	}
+	sourceRank, _, err := v.validateRouteRank(route, "localized leaf split route")
+	if err != nil {
+		return false, err
+	}
+	if err := v.validateInsertFences(sourceRank, [][]byte{rightFence}, "localized leaf split fence"); err != nil {
+		return false, err
+	}
 	count := int(v.page.count) + 1
 	if count > SegmentedTabletRouterRowsPerPage {
 		return true, nil
 	}
 	insertRank := sourceRank + 1
-	err := validateSegmentedTabletAnchorFenceGeometryAt(
+	err = validateSegmentedTabletAnchorFenceGeometryAt(
 		count,
 		func(rank int) segmentedTabletRouterFence {
 			if rank == insertRank {
@@ -322,69 +346,32 @@ func globalTabletCatalogRootRefsWithinBounds(
 	return nil
 }
 
-func globalTabletCatalogOpenSegmentedRootOnly(
-	root []byte,
-) (globalTabletCatalogSegmentedRootView, error) {
-	raw, err := parseSegmentedTabletRouterRootHeader(root)
-	if err != nil {
-		return globalTabletCatalogSegmentedRootView{},
-			globalTabletCatalogCorrupt("segmented root envelope")
-	}
-	view := globalTabletCatalogSegmentedRootView{
+func globalTabletCatalogSegmentedRootFromSegmented(
+	raw SegmentedTabletRouterView,
+) globalTabletCatalogSegmentedRootView {
+	return globalTabletCatalogSegmentedRootView{
 		root: raw.root, rootRefs: raw.rootRefs, rootRanks: raw.rootRanks,
 		rootOffsets: raw.rootOffsets, rootKeys: raw.rootKeys,
 		storeID: raw.storeID, tabletID: raw.tabletID, generation: raw.generation,
 		pageCount: raw.pageCount, anchorKind: raw.anchorKind, leafKind: raw.leafKind,
 	}
-	var seen uint16
-	var previous segmentedTabletRouterFence
-	for rank := range int(view.pageCount) {
-		pageID := view.rootRanks[rank]
-		if pageID >= SegmentedTabletRouterMaxPages ||
-			seen&(uint16(1)<<pageID) != 0 {
-			return globalTabletCatalogSegmentedRootView{},
-				globalTabletCatalogCorrupt("segmented root order")
-		}
-		seen |= uint16(1) << pageID
-		fence := view.rootFence(rank)
-		if rank == 0 && fence.length() != 0 ||
-			rank != 0 && segmentedTabletRouterCompareFences(previous, fence) >= 0 {
-			return globalTabletCatalogSegmentedRootView{},
-				globalTabletCatalogCorrupt("segmented root floors")
-		}
-		if _, ok := view.anchorRef(pageID); !ok {
-			return globalTabletCatalogSegmentedRootView{},
-				globalTabletCatalogCorrupt("segmented anchor reference")
-		}
-		previous = fence
+}
+
+func globalTabletCatalogOpenSegmentedRootOnly(root []byte) (globalTabletCatalogSegmentedRootView, error) {
+	raw, err := parseSegmentedTabletRouterRootHeader(root)
+	if err != nil {
+		return globalTabletCatalogSegmentedRootView{}, globalTabletCatalogCorrupt("segmented root envelope")
 	}
-	for pageID := range SegmentedTabletRouterMaxPages {
-		start := pageID * segmentedTabletRouterRootRefBytes
-		if seen&(uint16(1)<<pageID) == 0 &&
-			!allZero(view.rootRefs[start:start+segmentedTabletRouterRootRefBytes]) {
-			return globalTabletCatalogSegmentedRootView{},
-				globalTabletCatalogCorrupt("segmented unused reference")
-		}
+	if _, err := validateSegmentedTabletRootRanks(&raw, SegmentedTabletRouterMaxPages, globalTabletCatalogCorrupt); err != nil {
+		return globalTabletCatalogSegmentedRootView{}, err
 	}
-	return view, nil
+	return globalTabletCatalogSegmentedRootFromSegmented(raw), nil
 }
 
 func admittedGlobalTabletCatalogSegmentedRootOnly(
 	root []byte,
 ) globalTabletCatalogSegmentedRootView {
-	pageCount := int(root[14])
-	keyBytes := int(binary.LittleEndian.Uint16(root[32:34]))
-	return globalTabletCatalogSegmentedRootView{
-		root:        root,
-		rootRefs:    root[segmentedTabletRouterRootRefsAt:segmentedTabletRouterRootRanksAt],
-		rootRanks:   root[segmentedTabletRouterRootRanksAt:segmentedTabletRouterRootOffsetsAt],
-		rootOffsets: root[segmentedTabletRouterRootOffsetsAt:segmentedTabletRouterRootKeysAt],
-		rootKeys:    root[segmentedTabletRouterRootKeysAt : segmentedTabletRouterRootKeysAt+keyBytes],
-		storeID:     [16]byte(root[44:60]),
-		tabletID:    binary.LittleEndian.Uint32(root[20:24]),
-		generation:  binary.LittleEndian.Uint64(root[24:32]),
-		pageCount:   uint8(pageCount),
-		anchorKind:  PageKind(root[15]),
-		leafKind:    PageKind(root[16]),
-	}
+	return globalTabletCatalogSegmentedRootFromSegmented(
+		sliceSegmentedTabletRoot(root, int(root[14]), int(binary.LittleEndian.Uint16(root[32:34]))),
+	)
 }
