@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
 func buildTestVCC1Leaf(t testing.TB, n int, withExc, withNulls bool) (records []CommonPrimaryLeafRecord, view *CompactPrimaryStripeView) {
@@ -319,6 +321,27 @@ func BenchmarkVCC1LateMatGroupBy(b *testing.B) {
 		m, ok, err := view.ExecuteLateMatGroupBy(nil, key, specs, &gs)
 		if err != nil || !ok || m != 512 {
 			b.Fatalf("unexpected: m=%d ok=%v err=%v", m, ok, err)
+		}
+	}
+}
+
+func TestFromCPPointValueMapsAllKinds(t *testing.T) {
+	cases := []struct {
+		in   compactprimary.PointValue
+		want CompactPointKind
+	}{
+		{compactprimary.PointValue{Kind: compactprimary.PointNull, Raw: []byte("null")}, CompactPointNull},
+		{compactprimary.PointValue{Kind: compactprimary.PointBool, BoolVal: true, Raw: []byte("true")}, CompactPointBool},
+		{compactprimary.PointValue{Kind: compactprimary.PointInt64, IntVal: 42, Raw: []byte("42")}, CompactPointInt64},
+		{compactprimary.PointValue{Kind: compactprimary.PointString, Text: []byte("existing"), Raw: []byte(`"existing"`)}, CompactPointString},
+		{compactprimary.PointValue{Kind: compactprimary.PointRaw, Raw: []byte(`{"a":1}`)}, CompactPointRaw},
+		{compactprimary.PointValue{Kind: compactprimary.PointRaw + 1}, CompactPointMissing},
+	}
+	for _, tc := range cases {
+		got := fromCPPointValue(tc.in)
+		if got.Kind != tc.want || got.BoolVal != tc.in.BoolVal || got.IntVal != tc.in.IntVal ||
+			!bytes.Equal(got.Text, tc.in.Text) || !bytes.Equal(got.Raw, tc.in.Raw) {
+			t.Fatalf("fromCPPointValue(%+v) = %+v, want kind %v", tc.in, got, tc.want)
 		}
 	}
 }

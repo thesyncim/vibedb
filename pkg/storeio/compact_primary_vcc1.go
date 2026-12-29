@@ -34,13 +34,11 @@ func toCPRefs(oldRefs *[vccMaxRefHoles]compactStreamView) *[compactstream.VCCMax
 }
 
 func fromCPPointValue(pv compactprimary.PointValue) CompactPointValue {
-	return CompactPointValue{
-		Kind:    CompactPointKind(pv.Kind),
-		BoolVal: pv.BoolVal,
-		IntVal:  pv.IntVal,
-		Text:    pv.Text,
-		Raw:     pv.Raw,
+	kind := CompactPointMissing
+	if pv.Kind <= compactprimary.PointRaw {
+		kind = CompactPointKind(pv.Kind) + 1
 	}
+	return CompactPointValue{Kind: kind, BoolVal: pv.BoolVal, IntVal: pv.IntVal, Text: pv.Text, Raw: pv.Raw}
 }
 
 func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
