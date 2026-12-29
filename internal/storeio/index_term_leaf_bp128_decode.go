@@ -3,17 +3,12 @@ package storeio
 import (
 	"encoding/binary"
 	"math/bits"
+
+	"github.com/thesyncim/vibecodec/bp128"
 )
 
 func bp128UnpackDeltaChunk(deltaSrc []byte, dst []uint32, off, chunk int, tileBW uint8) {
-	if off == 0 {
-		dst[0] = 0
-		if chunk > 1 {
-			bp128UnpackSlice(deltaSrc, dst[1:chunk], 0, chunk-1, tileBW)
-		}
-		return
-	}
-	bp128UnpackSlice(deltaSrc, dst[:chunk], off-1, chunk, tileBW)
+	bp128.UnpackDeltaChunk(deltaSrc, dst, off, chunk, tileBW)
 }
 
 func (v IndexTermLeafView) admitBP128Block(position, end, count int) bool {

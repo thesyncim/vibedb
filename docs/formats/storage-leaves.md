@@ -212,9 +212,10 @@ and are validated zero. Spilling when full returns `ErrInlineFreeDeltaFull`.
   `page_checksum_simd_amd64.go` and `page_checksum_simd_arm64.go` fold using
   hardware carry-less multiply (`PMULL` on ARM64, PCLMUL on AMD64).
 - All other builds use `hash/crc32.Checksum` in `page_checksum_std.go`.
-- In-place page patching uses pure-Go `GF(2)` shift matrices (`crc32cShiftMat`,
-  4 KiB static table in `internal/storeio/crc32c_gf2_patch.go`) to update the
-  trailer CRC32C in O(1) without re-hashing unchanged bytes.
+- In-place page patching uses pure-Go `GF(2)` shift matrices via
+  [`vibecodec/crc32cpatch`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/crc32cpatch/crc32cpatch.go)
+  (wrapped in `internal/storeio/crc32c_gf2_patch.go`, 4 KiB static table) to
+  update the trailer CRC32C in O(1) without re-hashing unchanged bytes.
 
 ### Direct I/O and `PageCache`
 
@@ -794,7 +795,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
   [`batch.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` / `TVR1` fixed-schema storage:**
-  [`compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) (`VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
+  [`compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`),
   [`store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) (`TableVRS1Index`, `VRS1ColViewScratch`),
   [`vrs1_fixed_schema.go`](../../sql/driver/vrs1_fixed_schema.go) (`tryExecVRS1Query`).

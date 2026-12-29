@@ -35,9 +35,9 @@ func makeVRT1BridgeDataset(rows int) ([]VRT1ColumnInput, [][]byte) {
 	ts := make([]int64, rows)
 	uids := make([][16]byte, rows)
 	notes := make([][]byte, rows)
-	nullsScore := make([]byte, vrt1BitmapBytes(rows))
-	nullsNote := make([]byte, vrt1BitmapBytes(rows))
-	nullsID := make([]byte, vrt1BitmapBytes(rows))
+	nullsScore := make([]byte, packedBytes(rows, 1))
+	nullsNote := make([]byte, packedBytes(rows, 1))
+	nullsID := make([]byte, packedBytes(rows, 1))
 	type jsonRow struct {
 		ID     int64   `json:"id"`
 		Score  float64 `json:"score"`
@@ -313,7 +313,7 @@ func BenchmarkCompactVRT1VsJSON(b *testing.B) {
 		rows, vrsBytes, float64(vrsBytes)/rows, jsonTotal, float64(jsonTotal)/rows, float64(jsonTotal)/float64(vrsBytes))
 
 	ids := make([]int64, 0, rows)
-	nulls := make([]byte, 0, vrt1BitmapBytes(rows))
+	nulls := make([]byte, 0, packedBytes(rows, 1))
 	floats := make([]float64, 0, rows)
 	bools := make([]bool, 0, rows)
 	uuids := make([][16]byte, 0, rows)

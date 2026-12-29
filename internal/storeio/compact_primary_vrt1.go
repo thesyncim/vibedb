@@ -1,535 +1,64 @@
 package storeio
 
-import (
-	"bytes"
-	"encoding/binary"
-	"errors"
-	"fmt"
-	"hash/crc32"
-	"math"
-	"math/bits"
-	"slices"
-
-	"github.com/thesyncim/vibekit/crc32c"
-)
+import "github.com/thesyncim/vibecodec/vrs1"
 
 const (
-	vrt1StripeMagic       = "VRS1"
-	vrt1StripeVersion     = 1
-	vrt1StripeHeaderBytes = 12
-	vrt1StripeCRCBytes    = 4
-	vrt1TupleMagic        = "VRT1"
-	vrt1TupleVersion      = 1
-	vrt1TupleHeaderBytes  = 8
+	vrt1TupleMagic       = "VRT1"
+	vrt1TupleVersion     = 1
+	vrt1TupleHeaderBytes = 8
 
 	// MaxVRT1StripeColumns caps columns per VRS1 stripe.
-	MaxVRT1StripeColumns = 1024
+	MaxVRT1StripeColumns = vrs1.MaxStripeColumns
 	// MaxVRT1StripeRows caps rows per VRS1 stripe.
-	MaxVRT1StripeRows = 1 << 20
-	// maxVRT1DictEntries caps the inline low-cardinality text dictionary.
-	maxVRT1DictEntries = 256
+	MaxVRT1StripeRows = vrs1.MaxStripeRows
 )
 
 var (
-	vrt1StripeCRCTable = crc32c.Table
-
 	// ErrCompactVRT1Corrupt reports malformed, truncated, CRC-invalid, or non-canonical VRS1/VRT1 bytes.
-	ErrCompactVRT1Corrupt = errors.New("vibedb: corrupt VRS1 compact typed stripe")
+	ErrCompactVRT1Corrupt = vrs1.ErrCorrupt
 	// ErrCompactVRT1Schema reports an invalid or mismatched VRS1 schema.
-	ErrCompactVRT1Schema = errors.New("vibedb: invalid VRS1 typed stripe schema")
+	ErrCompactVRT1Schema = vrs1.ErrSchema
 	// ErrCompactVRT1Type reports a column type mismatch on encode or projection.
-	ErrCompactVRT1Type = errors.New("vibedb: VRS1 column type mismatch")
+	ErrCompactVRT1Type = vrs1.ErrType
 )
 
 // VRT1ColumnKind names a fixed-schema VRT1/VRS1 column type.
-type VRT1ColumnKind uint8
+type VRT1ColumnKind = vrs1.ColumnKind
 
 const (
-	VRT1ColInvalid VRT1ColumnKind = iota
-	VRT1ColInt64
-	VRT1ColFloat64
-	VRT1ColBool
-	VRT1ColText
-	VRT1ColTimestamp // int64 Unix nanoseconds
-	VRT1ColUUID      // 16 raw bytes
+	VRT1ColInvalid   = vrs1.ColInvalid
+	VRT1ColInt64     = vrs1.ColInt64
+	VRT1ColFloat64   = vrs1.ColFloat64
+	VRT1ColBool      = vrs1.ColBool
+	VRT1ColText      = vrs1.ColText
+	VRT1ColTimestamp = vrs1.ColTimestamp // int64 Unix nanoseconds
+	VRT1ColUUID      = vrs1.ColUUID      // 16 raw bytes
 )
 
 // VRT1ColumnSpec describes one column in a VRS1 schema.
-type VRT1ColumnSpec struct {
-	Name string
-	Kind VRT1ColumnKind
-}
-
-type vrt1ColLayout struct {
-	kind   VRT1ColumnKind
-	offset uint32
-	size   uint32
-}
+type VRT1ColumnSpec = vrs1.ColumnSpec
 
 // VRT1Schema is the immutable compiled schema shared by VRT1 tuples and VRS1 stripes.
-type VRT1Schema struct {
-	cols        []vrt1ColLayout
-	bitmapBytes int
-	fixedStart  int
-	fixedBytes  int
-	varCount    int
-	varOffStart int
-	varDataOff  int
-}
-
-func vrt1FixedWidth(kind VRT1ColumnKind) (uint32, bool) {
-	switch kind {
-	case VRT1ColInt64, VRT1ColFloat64, VRT1ColTimestamp:
-		return 8, true
-	case VRT1ColBool:
-		return 1, true
-	case VRT1ColUUID:
-		return 16, true
-	case VRT1ColText:
-		return 0, true
-	default:
-		return 0, false
-	}
-}
+type VRT1Schema = vrs1.Schema
 
 // CompileVRT1Schema compiles column layout metadata once per schema.
 func CompileVRT1Schema(specs []VRT1ColumnSpec) (*VRT1Schema, error) {
-	if len(specs) == 0 || len(specs) > MaxVRT1StripeColumns {
-		return nil, fmt.Errorf("%w: column count %d out of [1,%d]", ErrCompactVRT1Schema, len(specs), MaxVRT1StripeColumns)
-	}
-	cols := make([]vrt1ColLayout, len(specs))
-	var fixedBytes uint32
-	varCount := 0
-	for i, s := range specs {
-		w, ok := vrt1FixedWidth(s.Kind)
-		if !ok {
-			return nil, fmt.Errorf("%w: column %d invalid kind %d", ErrCompactVRT1Schema, i, s.Kind)
-		}
-		if s.Kind == VRT1ColText {
-			cols[i] = vrt1ColLayout{kind: s.Kind, offset: uint32(varCount)}
-			varCount++
-			continue
-		}
-		cols[i] = vrt1ColLayout{kind: s.Kind, offset: fixedBytes, size: w}
-		fixedBytes += w
-	}
-	bitmapBytes := (len(specs) + 7) / 8
-	fixedStart := vrt1TupleHeaderBytes + bitmapBytes
-	varOffStart := fixedStart + int(fixedBytes)
-	varDataOff := varOffStart + varCount*4
-	return &VRT1Schema{
-		cols:        cols,
-		bitmapBytes: bitmapBytes,
-		fixedStart:  fixedStart,
-		fixedBytes:  int(fixedBytes),
-		varCount:    varCount,
-		varOffStart: varOffStart,
-		varDataOff:  varDataOff,
-	}, nil
-}
-
-// ColumnCount returns the column count in s.
-func (s *VRT1Schema) ColumnCount() int {
-	if s == nil {
-		return 0
-	}
-	return len(s.cols)
-}
-
-// ColumnKind returns the kind of column col.
-func (s *VRT1Schema) ColumnKind(col int) (VRT1ColumnKind, error) {
-	if s == nil || col < 0 || col >= len(s.cols) {
-		return VRT1ColInvalid, ErrCompactVRT1Schema
-	}
-	return s.cols[col].kind, nil
+	return vrs1.CompileSchema(specs)
 }
 
 // VRT1ColumnCodec identifies the encoding selected for one VRS1 column block.
-type VRT1ColumnCodec uint8
-
-const (
-	vrt1CodecConst      VRT1ColumnCodec = 0
-	vrt1CodecFOR        VRT1ColumnCodec = 1
-	vrt1CodecDeltaFOR   VRT1ColumnCodec = 2
-	vrt1CodecBoolPack   VRT1ColumnCodec = 3
-	vrt1CodecUUIDRaw    VRT1ColumnCodec = 4
-	vrt1CodecALP        VRT1ColumnCodec = 5
-	vrt1CodecStructural VRT1ColumnCodec = 6
-	vrt1CodecTextDict   VRT1ColumnCodec = 7
-)
+type VRT1ColumnCodec = vrs1.ColumnCodec
 
 // VRT1ColumnInput supplies one column's dense typed slice plus optional NULL
 // bitmap ((rows+7)/8 bytes, bit i == 1 means row i is NULL).
-type VRT1ColumnInput struct {
-	Kind   VRT1ColumnKind
-	Nulls  []byte
-	Ints   []int64
-	Floats []float64
-	Bools  []bool
-	Texts  [][]byte
-	UUIDs  [][16]byte
-}
+type VRT1ColumnInput = vrs1.ColumnInput
 
 // VRT1StripeScratch owns reusable buffers so warm encode, decode, and column
 // projection perform zero heap allocations.
-type VRT1StripeScratch struct {
-	ints       []int64
-	floats     []float64
-	texts      [][]byte
-	packed     []byte
-	dictBuf    []byte
-	dictOffs   []uint32
-	dictEnds   []uint32
-	dictCodes  []byte
-	dictSlots  [512]uint16
-	altBuf     []byte
-	alp        ALPScratch
-	alpView    ALPView
-	structural StructuralScratch
-	structCol  StructuralColumn
-	colDir     []uint32
-}
-
-// ClearBorrowed drops borrowed views into index and input buffers while
-// keeping owned scratch slices for zero-allocation reuse.
-func (s *VRT1StripeScratch) ClearBorrowed() {
-	clear(s.texts[:cap(s.texts)])
-	s.texts = s.texts[:0]
-	s.alpView = ALPView{}
-	s.structCol = StructuralColumn{}
-	s.structural.fsst.inner.ClearBorrowed()
-	clear(s.structural.fsst.sample[:cap(s.structural.fsst.sample)])
-	s.structural.fsst.sample = s.structural.fsst.sample[:0]
-	s.structural.fsst.hintBody = nil
-}
-
-// RetainedBytes reports the approximate capacity held by owned scratch slices
-// so callers can enforce pool retention budgets.
-func (s *VRT1StripeScratch) RetainedBytes() int {
-	return 8*(cap(s.ints)+cap(s.floats)) +
-		24*cap(s.texts) +
-		cap(s.packed) + cap(s.dictBuf) + cap(s.dictCodes) + cap(s.altBuf) +
-		4*(cap(s.dictOffs)+cap(s.dictEnds)+cap(s.colDir)) +
-		s.alp.RetainedBytes() +
-		cap(s.structural.rawBuf) + cap(s.structural.candBuf) +
-		8*cap(s.structural.tsValues) +
-		cap(s.structural.uuidRaws) + cap(s.structural.uuidBits) + cap(s.structural.ipRaws) +
-		8*cap(s.structural.decodeEnds) +
-		s.structural.fsst.inner.RetainedBytes() +
-		24*cap(s.structural.fsst.sample) + cap(s.structural.fsst.compBuf) + 8*cap(s.structural.fsst.compLens) +
-		s.structural.alp.RetainedBytes()
-}
+type VRT1StripeScratch = vrs1.Scratch
 
 // CompactVRT1Stripe is a validated, zero-copy reader over a VRS1 stripe.
-type CompactVRT1Stripe struct {
-	src      []byte
-	schema   *VRT1Schema
-	rowCount int
-	dirOff   int
-}
-
-func vrt1EnsureSlice[T any](dst []T, n int) []T {
-	if cap(dst) < n {
-		return make([]T, n)
-	}
-	return dst[:n]
-}
-
-func vrt1BitmapBytes(rows int) int {
-	return packedBytes(rows, 1)
-}
-
-func vrt1UnusedBitmapBitsZero(bitmap []byte, rows int) bool {
-	if rem := rows & 7; rem != 0 && len(bitmap) > 0 {
-		return (bitmap[len(bitmap)-1] >> rem) == 0
-	}
-	return true
-}
-
-func vrt1GrowBytes(dst []byte, extra int) []byte {
-	need := len(dst) + extra
-	return slices.Grow(dst, extra)[:need]
-}
-
-// encodeVRT1IntColumn picks the smallest of {Const, FOR, DeltaFOR}.
-// When hasNulls is true, NULL positions are replaced with minVal/prev so they
-// never widen the bit-width; readers mask NULLs using the bitmap.
-func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, scratch *VRT1StripeScratch) []byte {
-	n := len(vals)
-	if n == 0 {
-		return append(dst, byte(vrt1CodecConst<<1))
-	}
-	firstSet := false
-	var minV, maxV int64
-	for i, v := range vals {
-		if hasNulls && (nulls[i>>3]&(1<<(uint(i)&7))) != 0 {
-			continue
-		}
-		if !firstSet {
-			minV, maxV = v, v
-			firstSet = true
-		} else {
-			if v < minV {
-				minV = v
-			}
-			if v > maxV {
-				maxV = v
-			}
-		}
-	}
-	flag := byte(0)
-	if hasNulls {
-		flag = 1
-	}
-	if !firstSet || minV == maxV {
-		dst = append(dst, flag|byte(vrt1CodecConst<<1))
-		if hasNulls {
-			dst = append(dst, nulls[:vrt1BitmapBytes(n)]...)
-		}
-		return binary.LittleEndian.AppendUint64(dst, uint64(minV))
-	}
-
-	forRange := uint64(maxV) - uint64(minV)
-	forWidth := uint8(bits.Len64(forRange))
-	forSize := 8 + 1 + packedBytes(n, int(forWidth))
-
-	// Measure first-order delta-FOR using unsigned wrap-around deltas.
-	var firstVal int64
-	firstNonNull := -1
-	var minD, maxD int64
-	prev := int64(0)
-	haveDelta := false
-	for i, v := range vals {
-		if hasNulls && (nulls[i>>3]&(1<<(uint(i)&7))) != 0 {
-			continue
-		}
-		if firstNonNull < 0 {
-			firstNonNull = i
-			firstVal = v
-			prev = v
-			continue
-		}
-		d := v - prev
-		prev = v
-		if !haveDelta {
-			minD, maxD = d, d
-			haveDelta = true
-		} else {
-			if d < minD {
-				minD = d
-			}
-			if d > maxD {
-				maxD = d
-			}
-		}
-	}
-	deltaCount := n - 1 - firstNonNull
-	deltaRange := uint64(maxD) - uint64(minD)
-	deltaWidth := uint8(bits.Len64(deltaRange))
-	deltaSize := 8 + 8 + 1 + packedBytes(deltaCount, int(deltaWidth))
-
-	// Choose strictly smallest encoding.
-	if haveDelta && deltaSize < forSize {
-		dst = append(dst, flag|byte(vrt1CodecDeltaFOR<<1))
-		if hasNulls {
-			dst = append(dst, nulls[:vrt1BitmapBytes(n)]...)
-		}
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(firstVal))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(minD))
-		dst = append(dst, deltaWidth)
-		if deltaWidth == 0 {
-			return dst
-		}
-		scratch.ints = vrt1EnsureSlice(scratch.ints, deltaCount)
-		prev = firstVal
-		out := 0
-		for i := firstNonNull + 1; i < n; i++ {
-			if hasNulls && (nulls[i>>3]&(1<<(uint(i)&7))) != 0 {
-				scratch.ints[out] = 0
-				out++
-				continue
-			}
-			d := vals[i] - prev
-			prev = vals[i]
-			scratch.ints[out] = int64(uint64(d) - uint64(minD))
-			out++
-		}
-		return vrt1PackInt64s(dst, scratch.ints[:out], deltaWidth)
-	}
-
-	dst = append(dst, flag|byte(vrt1CodecFOR<<1))
-	if hasNulls {
-		dst = append(dst, nulls[:vrt1BitmapBytes(n)]...)
-	}
-	dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
-	dst = append(dst, forWidth)
-	scratch.ints = vrt1EnsureSlice(scratch.ints, n)
-	for i, v := range vals {
-		if hasNulls && (nulls[i>>3]&(1<<(uint(i)&7))) != 0 {
-			scratch.ints[i] = 0
-			continue
-		}
-		scratch.ints[i] = int64(uint64(v) - uint64(minV))
-	}
-	return vrt1PackInt64s(dst, scratch.ints[:n], forWidth)
-}
-
-func vrt1PackInt64s(dst []byte, vals []int64, width uint8) []byte {
-	need := packedBytes(len(vals), int(width))
-	start := len(dst)
-	dst = vrt1GrowBytes(dst, need)
-	out := dst[start : start+need]
-	clear(out)
-	if width == 0 || len(vals) == 0 {
-		return dst
-	}
-	if width == 64 {
-		for i, v := range vals {
-			binary.LittleEndian.PutUint64(out[i*8:], uint64(v))
-		}
-		return dst
-	}
-	mask := (uint64(1) << width) - 1
-	var acc uint64
-	var accBits uint8
-	byteIdx := 0
-	for _, sv := range vals {
-		v := uint64(sv) & mask
-		acc |= v << accBits
-		tot := accBits + width
-		if tot >= 64 {
-			binary.LittleEndian.PutUint64(out[byteIdx:], acc)
-			byteIdx += 8
-			consumed := uint8(64) - accBits
-			acc = v >> consumed
-			accBits = width - consumed
-			continue
-		}
-		accBits = tot
-	}
-	for accBits > 0 {
-		out[byteIdx] = byte(acc)
-		acc >>= 8
-		byteIdx++
-		if accBits >= 8 {
-			accBits -= 8
-		} else {
-			accBits = 0
-		}
-	}
-	return dst
-}
-
-// tryEncodeVRT1TextDict attempts a <=256-entry inline dictionary.
-// Format: dictCount (uint16 LE) + ends[dictCount] (uint32 LE) + dictData + codes[n] (1 B/row).
-func tryEncodeVRT1TextDict(dst []byte, texts [][]byte, nulls []byte, hasNulls bool, scratch *VRT1StripeScratch) ([]byte, bool) {
-	n := len(texts)
-	if n < 8 {
-		return dst, false
-	}
-	clear(scratch.dictSlots[:])
-	scratch.dictBuf = scratch.dictBuf[:0]
-	scratch.dictOffs = scratch.dictOffs[:0]
-	scratch.dictEnds = scratch.dictEnds[:0]
-	scratch.dictCodes = vrt1EnsureSlice(scratch.dictCodes, n)
-	const slotMask = uint64(len(scratch.dictSlots) - 1)
-	maxDict := min(maxVRT1DictEntries, max(1, n/2))
-	for i, s := range texts {
-		if hasNulls && (nulls[i>>3]&(1<<(uint(i)&7))) != 0 {
-			scratch.dictCodes[i] = 0
-			continue
-		}
-		h := inplaceKeyHash(s) & slotMask
-		found := -1
-		for {
-			slot := scratch.dictSlots[h]
-			if slot == 0 {
-				break
-			}
-			idx := int(slot - 1)
-			if bytes.Equal(scratch.dictBuf[scratch.dictOffs[idx]:scratch.dictEnds[idx]], s) {
-				found = idx
-				break
-			}
-			h = (h + 1) & slotMask
-		}
-		if found < 0 {
-			if len(scratch.dictOffs) >= maxDict {
-				return dst, false
-			}
-			found = len(scratch.dictOffs)
-			off := uint32(len(scratch.dictBuf))
-			scratch.dictBuf = append(scratch.dictBuf, s...)
-			scratch.dictOffs = append(scratch.dictOffs, off)
-			scratch.dictEnds = append(scratch.dictEnds, uint32(len(scratch.dictBuf)))
-			scratch.dictSlots[h] = uint16(found + 1)
-		}
-		scratch.dictCodes[i] = byte(found)
-	}
-	if len(scratch.dictOffs) == 0 {
-		return dst, false
-	}
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(scratch.dictOffs)))
-	for _, end := range scratch.dictEnds {
-		dst = binary.LittleEndian.AppendUint32(dst, end)
-	}
-	dst = append(dst, scratch.dictBuf...)
-	dst = append(dst, scratch.dictCodes[:n]...)
-	return dst, true
-}
-
-func encodeVRT1TextColumn(dst []byte, texts [][]byte, nulls []byte, hasNulls bool, scratch *VRT1StripeScratch) []byte {
-	n := len(texts)
-	flag := byte(0)
-	if hasNulls {
-		flag = 1
-	}
-	// Replace NULL slots with empty slices for encoder hygiene without mutating caller slice.
-	encodeRows := texts
-	if hasNulls {
-		scratch.texts = vrt1EnsureSlice(scratch.texts, n)
-		for i, s := range texts {
-			if (nulls[i>>3] & (1 << (uint(i) & 7))) != 0 {
-				scratch.texts[i] = nil
-			} else {
-				scratch.texts[i] = s
-			}
-		}
-		encodeRows = scratch.texts[:n]
-	}
-
-	scratch.altBuf, _ = EncodeStructuralStringsInto(scratch.altBuf[:0], encodeRows, &scratch.structural)
-	scratch.packed = scratch.packed[:0]
-	var dictOK bool
-	scratch.packed, dictOK = tryEncodeVRT1TextDict(scratch.packed, encodeRows, nulls, hasNulls, scratch)
-	dictBytes := scratch.packed
-
-	if dictOK && len(dictBytes) < len(scratch.altBuf) {
-		dst = append(dst, flag|byte(vrt1CodecTextDict<<1))
-		if hasNulls {
-			dst = append(dst, nulls[:vrt1BitmapBytes(n)]...)
-		}
-		return append(dst, dictBytes...)
-	}
-	dst = append(dst, flag|byte(vrt1CodecStructural<<1))
-	if hasNulls {
-		dst = append(dst, nulls[:vrt1BitmapBytes(n)]...)
-	}
-	return append(dst, scratch.altBuf...)
-}
-
-func vrt1AnyNull(nulls []byte, rows int) bool {
-	if len(nulls) == 0 || rows == 0 {
-		return false
-	}
-	nb := vrt1BitmapBytes(rows)
-	for i := range nb {
-		if nulls[i] != 0 {
-			return true
-		}
-	}
-	return false
-}
+type CompactVRT1Stripe = vrs1.Stripe
 
 // EncodeCompactVRT1StripeInto encodes column vectors directly into a canonical,
 // CRC32C-verified VRS1 stripe with zero JSON formatting. Warm calls perform zero
@@ -541,174 +70,11 @@ func EncodeCompactVRT1StripeInto(
 	cols []VRT1ColumnInput,
 	scratch *VRT1StripeScratch,
 ) ([]byte, error) {
-	if schema == nil || len(cols) != len(schema.cols) {
-		return nil, ErrCompactVRT1Schema
-	}
-	if rows < 0 || rows > MaxVRT1StripeRows {
-		return nil, fmt.Errorf("%w: row count %d out of [0,%d]", ErrCompactVRT1Corrupt, rows, MaxVRT1StripeRows)
-	}
-	if scratch == nil {
-		scratch = &VRT1StripeScratch{}
-	}
-	freshDst := dst == nil
-	for i, c := range schema.cols {
-		in := cols[i]
-		if in.Kind != c.kind {
-			return nil, fmt.Errorf("%w: col %d got %d want %d", ErrCompactVRT1Type, i, in.Kind, c.kind)
-		}
-		if len(in.Nulls) != 0 {
-			nb := vrt1BitmapBytes(rows)
-			if len(in.Nulls) < nb {
-				return nil, fmt.Errorf("%w: col %d short NULL bitmap", ErrCompactVRT1Corrupt, i)
-			}
-			if !vrt1UnusedBitmapBitsZero(in.Nulls[:nb], rows) {
-				return nil, fmt.Errorf("%w: col %d non-zero unused NULL bitmap bits", ErrCompactVRT1Corrupt, i)
-			}
-		}
-		switch c.kind {
-		case VRT1ColInt64, VRT1ColTimestamp:
-			if len(in.Ints) != rows {
-				return nil, fmt.Errorf("%w: col %d int len %d != %d", ErrCompactVRT1Corrupt, i, len(in.Ints), rows)
-			}
-		case VRT1ColFloat64:
-			if len(in.Floats) != rows {
-				return nil, fmt.Errorf("%w: col %d float len %d != %d", ErrCompactVRT1Corrupt, i, len(in.Floats), rows)
-			}
-		case VRT1ColBool:
-			if len(in.Bools) != rows {
-				return nil, fmt.Errorf("%w: col %d bool len %d != %d", ErrCompactVRT1Corrupt, i, len(in.Bools), rows)
-			}
-		case VRT1ColText:
-			if len(in.Texts) != rows {
-				return nil, fmt.Errorf("%w: col %d text len %d != %d", ErrCompactVRT1Corrupt, i, len(in.Texts), rows)
-			}
-		case VRT1ColUUID:
-			if len(in.UUIDs) != rows {
-				return nil, fmt.Errorf("%w: col %d uuid len %d != %d", ErrCompactVRT1Corrupt, i, len(in.UUIDs), rows)
-			}
-		}
-	}
+	return vrs1.EncodeInto(dst, schema, rows, cols, scratch)
+}
 
-	dirLen := len(schema.cols) * 8
-	start := len(dst)
-	dst = vrt1GrowBytes(dst, vrt1StripeHeaderBytes+dirLen)
-	hdr := dst[start : start+vrt1StripeHeaderBytes]
-	hdr[0] = vrt1StripeMagic[0]
-	hdr[1] = vrt1StripeMagic[1]
-	hdr[2] = vrt1StripeMagic[2]
-	hdr[3] = vrt1StripeMagic[3]
-	hdr[4] = vrt1StripeVersion
-	hdr[5] = 0
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(schema.cols)))
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
-
-	dirNeed := len(schema.cols) * 2
-	scratch.colDir = vrt1EnsureSlice(scratch.colDir, dirNeed)
-
-	for i, c := range schema.cols {
-		in := cols[i]
-		hasNulls := vrt1AnyNull(in.Nulls, rows)
-		flag := byte(0)
-		if hasNulls {
-			flag = 1
-		}
-		blockStart := len(dst) - start
-		switch c.kind {
-		case VRT1ColInt64, VRT1ColTimestamp:
-			dst = encodeVRT1IntColumn(dst, in.Ints, in.Nulls, hasNulls, scratch)
-		case VRT1ColFloat64:
-			dst = append(dst, flag|byte(vrt1CodecALP<<1))
-			if hasNulls {
-				dst = append(dst, in.Nulls[:vrt1BitmapBytes(rows)]...)
-			}
-			floats := in.Floats
-			if hasNulls {
-				scratch.floats = vrt1EnsureSlice(scratch.floats, rows)
-				for r, v := range in.Floats {
-					if (in.Nulls[r>>3] & (1 << (uint(r) & 7))) != 0 {
-						scratch.floats[r] = 0
-					} else {
-						scratch.floats[r] = v
-					}
-				}
-				floats = scratch.floats[:rows]
-			}
-			dst, _ = EncodeALPFloat64Into(dst, floats, false, &scratch.alp)
-		case VRT1ColBool:
-			dst = append(dst, flag|byte(vrt1CodecBoolPack<<1))
-			if hasNulls {
-				dst = append(dst, in.Nulls[:vrt1BitmapBytes(rows)]...)
-			}
-			nb := vrt1BitmapBytes(rows)
-			off := len(dst)
-			dst = vrt1GrowBytes(dst, nb)
-			packed := dst[off : off+nb]
-			clear(packed)
-			for r, b := range in.Bools {
-				if b && !(hasNulls && (in.Nulls[r>>3]&(1<<(uint(r)&7))) != 0) {
-					packed[r>>3] |= 1 << (uint(r) & 7)
-				}
-			}
-		case VRT1ColUUID:
-			allSame := true
-			var first [16]byte
-			have := false
-			for r, u := range in.UUIDs {
-				if hasNulls && (in.Nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
-					continue
-				}
-				if !have {
-					first = u
-					have = true
-				} else if u != first {
-					allSame = false
-					break
-				}
-			}
-			if allSame {
-				dst = append(dst, flag|byte(vrt1CodecConst<<1))
-				if hasNulls {
-					dst = append(dst, in.Nulls[:vrt1BitmapBytes(rows)]...)
-				}
-				dst = append(dst, first[:]...)
-			} else {
-				dst = append(dst, flag|byte(vrt1CodecUUIDRaw<<1))
-				if hasNulls {
-					dst = append(dst, in.Nulls[:vrt1BitmapBytes(rows)]...)
-				}
-				off := len(dst)
-				dst = vrt1GrowBytes(dst, rows*16)
-				raw := dst[off : off+rows*16]
-				for r, u := range in.UUIDs {
-					if hasNulls && (in.Nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
-						clear(raw[r*16 : r*16+16])
-						continue
-					}
-					copy(raw[r*16:r*16+16], u[:])
-				}
-			}
-		case VRT1ColText:
-			dst = encodeVRT1TextColumn(dst, in.Texts, in.Nulls, hasNulls, scratch)
-		}
-		blockEnd := len(dst) - start
-		if uint64(blockEnd) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: stripe exceeds 4 GiB", ErrCompactVRT1Corrupt)
-		}
-		scratch.colDir[i*2] = uint32(blockStart)
-		scratch.colDir[i*2+1] = uint32(blockEnd - blockStart)
-	}
-
-	dirSlice := dst[start+vrt1StripeHeaderBytes : start+vrt1StripeHeaderBytes+dirLen]
-	for i := range schema.cols {
-		binary.LittleEndian.PutUint32(dirSlice[i*8:], scratch.colDir[i*2])
-		binary.LittleEndian.PutUint32(dirSlice[i*8+4:], scratch.colDir[i*2+1])
-	}
-	crc := crc32.Checksum(dst[start:], vrt1StripeCRCTable)
-	dst = binary.LittleEndian.AppendUint32(dst, crc)
-	if freshDst && cap(dst) > len(dst)+len(dst)/8 {
-		trimmed := make([]byte, len(dst))
-		copy(trimmed, dst)
-		return trimmed, nil
-	}
-	return dst, nil
+// OpenCompactVRT1Stripe validates the VRS1 header, CRC32C, schema match, and
+// contiguous column directory bounds with zero heap allocations.
+func OpenCompactVRT1Stripe(src []byte, schema *VRT1Schema) (CompactVRT1Stripe, error) {
+	return vrs1.Open(src, schema)
 }
