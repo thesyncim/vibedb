@@ -9,6 +9,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/spill"
 )
 
@@ -175,7 +176,7 @@ func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
 			f, ok := parseFastIntFloat64(v)
 			if !ok {
 				var perr error
-				f, perr = strconv.ParseFloat(string(v), 64)
+				f, perr = strconv.ParseFloat(byteview.String(v), 64)
 				if perr != nil && !errors.Is(perr, strconv.ErrRange) {
 					return 0, false, perr
 				}
@@ -207,35 +208,16 @@ func looksLikeFloatStart(b []byte) bool {
 		c == 'i' || c == 'I' || c == 'n' || c == 'N' || c == '_'
 }
 
-// parseFastIntFloat64 parses plain decimal integers up to 15 digits (exact in
-// IEEE-754 float64) without calling strconv.ParseFloat.
+// parseFastIntFloat64 parses plain decimal integers exact in IEEE-754 float64
+// without calling strconv.ParseFloat.
 func parseFastIntFloat64(b []byte) (float64, bool) {
-	if len(b) == 0 {
+	if len(b) == 0 || (b[0] == '-' && (len(b) == 1 || b[1] == '0')) {
 		return 0, false
 	}
-	neg := false
-	i := 0
-	if b[0] == '-' {
-		neg = true
-		i = 1
+	if iv, ok := int64Spelling(byteview.String(b)); ok && iv >= -(1<<53) && iv <= (1<<53) {
+		return float64(iv), true
 	}
-	digits := len(b) - i
-	if digits == 0 || digits > 15 {
-		return 0, false
-	}
-	var n uint64
-	for ; i < len(b); i++ {
-		d := b[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		n = n*10 + uint64(d)
-	}
-	f := float64(n)
-	if neg {
-		f = -f
-	}
-	return f, true
+	return 0, false
 }
 
 func appendHashNumber(dst []byte, f float64) []byte {

@@ -139,7 +139,7 @@ func evalFastLocalRawPreds(doc []byte, preds []inljFastLocalPred) (keep, needSlo
 			if !found {
 				return false, false
 			}
-			iv, iok := parseFastJSONInt64(rawVal)
+			iv, iok := int64Spelling(byteview.String(rawVal))
 			if !iok {
 				return false, true
 			}
@@ -199,28 +199,26 @@ func appendMaskProjectedJSON(
 		dst = append(dst, '"')
 		dst = append(dst, keys[ci]...)
 		dst = append(dst, '"', ':')
-		switch v.Kind {
-		case storeio.CompactPointNull:
-			dst = append(dst, "null"...)
-		case storeio.CompactPointBool:
-			if v.BoolVal {
-				dst = append(dst, "true"...)
-			} else {
-				dst = append(dst, "false"...)
-			}
-		case storeio.CompactPointInt64:
-			dst = strconv.AppendInt(dst, v.IntVal, 10)
-		case storeio.CompactPointString:
-			dst = append(dst, '"')
-			dst = append(dst, v.Text...)
-			dst = append(dst, '"')
-		case storeio.CompactPointRaw:
+		if v.Kind == storeio.CompactPointRaw {
 			dst = append(dst, v.Raw...)
-		default:
-			dst = append(dst, "null"...)
+			continue
 		}
+		dst = appendProjectedCompactScalar(dst, compactPointToProjectedKind(v.Kind), v.BoolVal, v.IntVal, v.Text)
 	}
 	return append(dst, '}')
+}
+
+func compactPointToProjectedKind(k storeio.CompactPointKind) ValueType {
+	switch k {
+	case storeio.CompactPointBool:
+		return TypeBool
+	case storeio.CompactPointInt64:
+		return TypeNumber
+	case storeio.CompactPointString:
+		return TypeString
+	default:
+		return TypeNull
+	}
 }
 
 // resolveJoinIndexSource returns the active IndexedJoinSource for this
@@ -242,6 +240,16 @@ func (j *statementRelationJoin) resolveJoinIndexSource(
 		return &st.snapAdapter
 	}
 	return nil
+}
+
+func (j *statementRelationJoin) recordStageStats(i int, charge int64, pairs, buildRows int, buildRight, hashed bool, algo string, probes uint64) {
+	j.activeBytes[i&1] = charge
+	j.lastPairs[i] = uint64(pairs)
+	j.lastHash[i] = hashed
+	j.lastBuildRows[i] = uint64(buildRows)
+	j.lastBuildRight[i] = buildRight
+	j.lastAlgorithm[i] = algo
+	j.lastProbes[i] = probes
 }
 
 // runWithINLJ executes the statementRelationJoin pipeline with lazy operand
@@ -306,13 +314,7 @@ func (j *statementRelationJoin) runWithINLJ(
 			return Source{}, err
 		}
 		if used {
-			j.activeBytes[0] = charge
-			j.lastPairs[0] = uint64(pairs)
-			j.lastHash[0] = false
-			j.lastBuildRows[0] = 0
-			j.lastBuildRight[0] = false
-			j.lastAlgorithm[0] = joinAlgoIndexNestedLoop
-			j.lastProbes[0] = probes
+			j.recordStageStats(0, charge, pairs, 0, false, false, joinAlgoIndexNestedLoop, probes)
 			left = &j.spools[0]
 			leftSlot = 0
 			startStage = 1
@@ -409,13 +411,7 @@ func (j *statementRelationJoin) runWithINLJ(
 			j.releaseExecution(frame)
 			return Source{}, err
 		}
-		j.activeBytes[target] = charge
-		j.lastPairs[i] = uint64(pairs)
-		j.lastHash[i] = hashed
-		j.lastBuildRows[i] = uint64(buildRows)
-		j.lastBuildRight[i] = buildRight
-		j.lastAlgorithm[i] = algo
-		j.lastProbes[i] = probes
+		j.recordStageStats(i, charge, pairs, buildRows, buildRight, hashed, algo, probes)
 
 		if leftSlot >= 0 && leftSlot != target && !j.keepPairs {
 			if err := j.spools[target].detachOwner(&j.spools[leftSlot], parent.Options.Cancel, frame, &j.activeBytes[target]); err != nil {
@@ -670,26 +666,25 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 	}
 
 	emitted := 0
+	fail := func(err error) error {
+		op.spool.reset()
+		frame.intermediate.release(charge)
+		return err
+	}
 	for i := 0; i < count; i++ {
 		if err := cancel.checkpoint(i); err != nil {
-			op.spool.reset()
-			frame.intermediate.release(charge)
-			return err
+			return fail(err)
 		}
 		doc := st.localProbe.Document(i)
 		keep, err := j.evalLocalDocPreds(stage0, doc, localExprs, fastPreds, allFast, args)
 		if err != nil {
-			op.spool.reset()
-			frame.intermediate.release(charge)
-			return err
+			return fail(err)
 		}
 		if !keep {
 			continue
 		}
 		if err := appendOperandSpoolDoc(op, doc, cancel, frame, &charge, rowCellBytes); err != nil {
-			op.spool.reset()
-			frame.intermediate.release(charge)
-			return err
+			return fail(err)
 		}
 		emitted++
 	}
@@ -1492,9 +1487,9 @@ func (j *statementRelationJoin) planFusedAB(
 	if !ok {
 		return nil, nil, nil, nil, nil, nil, nil, false
 	}
-	if !j.bindFusedIndexKey(matchB, aOpIdx, stage0,
+	if !j.bindFusedKeySpecs(plan.matchB, stage0, plan.aOpIdx, -1, false,
 		st.operandFilters[aOpIdx].eqs, st.operandFilters[bOpIdx].eqs,
-		args, &aProjKeys, fs.consts[:], fs.cTexts[:], &fs.nConst, &plan.bKeySpecs) {
+		args, &aProjKeys, nil, fs, &plan.bKeySpecs) {
 		return nil, nil, nil, nil, nil, nil, nil, false
 	}
 	findBKeySpec = func(key string) (inljLeftPKKeySpec, bool) {
@@ -1583,17 +1578,6 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	if !ok {
 		return Cursor{}, false, nil
 	}
-	for i := range tree.Columns {
-		col := &tree.Columns[i]
-		if col.Agg != sqlast.AggNone || col.Window != nil || col.Scalar != nil ||
-			col.Path == nil || col.Path.MergedUsing != 0 ||
-			len(col.Path.Segments) != 1 || col.Path.Segments[0].IsIndex {
-			return Cursor{}, false, nil
-		}
-		if col.Path.Source != plan.aOpIdx && col.Path.Source != plan.bOpIdx {
-			return Cursor{}, false, nil
-		}
-	}
 	outSpecs := fs.outSpecs[:0]
 	if cap(outSpecs) < len(tree.Columns) {
 		outSpecs = make([]inljLeftPKEmitSpec, len(tree.Columns))
@@ -1603,8 +1587,16 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	fs.outSpecs = outSpecs
 	for i := range tree.Columns {
 		col := &tree.Columns[i]
-		key := col.Path.Segments[0].Key
+		if col.Agg != sqlast.AggNone || col.Window != nil || col.Scalar != nil ||
+			col.Path == nil || col.Path.MergedUsing != 0 ||
+			len(col.Path.Segments) != 1 || col.Path.Segments[0].IsIndex {
+			return Cursor{}, false, nil
+		}
 		srcIdx := col.Path.Source
+		if srcIdx != plan.aOpIdx && srcIdx != plan.bOpIdx {
+			return Cursor{}, false, nil
+		}
+		key := col.Path.Segments[0].Key
 		if ci, okC := j.findFusedConstForEq(st.operandFilters[srcIdx].eqs, key, args, fs.consts[:], fs.cTexts[:], &fs.nConst); okC {
 			outSpecs[i] = inljLeftPKEmitSpec{kind: leftPKEmitConst, idx: ci}
 			continue
@@ -1860,7 +1852,8 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 			return Source{}, false, nil
 		}
 	}
-	if !j.bindFusedCKeys(plan, stage1, &aProjKeys, &bProjKeys, args, fs) {
+	if !j.bindFusedKeySpecs(plan.matchC, stage1, plan.aOpIdx, plan.bOpIdx, true,
+		st.operandFilters[plan.aOpIdx].eqs, nil, args, &aProjKeys, &bProjKeys, fs, &plan.cKeySpecs) {
 		return Source{}, false, nil
 	}
 	fs.cProjKeysBuf[0] = cColKey
@@ -1882,35 +1875,40 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	return j.execAndEmitFused3WayLeftPK(parent, fs, aProj, bBatch, cBatch, args, frame)
 }
 
-func (j *statementRelationJoin) bindFusedCKeys(
-	plan *inljFusedPKPlan,
-	stage1 *relationJoinStage,
-	aProjKeys, bProjKeys *[]string,
+func (j *statementRelationJoin) bindFusedKeySpecs(
+	match inljIndexMatch,
+	stage *relationJoinStage,
+	aOpIdx, bOpIdx int,
+	allowB bool,
+	aEqs, bEqs []inljLocalEq,
 	args []any,
+	aProjKeys, bProjKeys *[]string,
 	fs *inljFusedPKState,
+	dst *[store.MaxIndexColumns]inljLeftPKKeySpec,
 ) bool {
 	st := j.inlj
-	for c := range plan.matchC.arity {
-		src := plan.matchC.sources[c]
-		colName := plan.matchC.index.Columns[c]
+	plan := &fs.plan
+	for c := range match.arity {
+		src := match.sources[c]
+		colName := match.index.Columns[c]
 		if src.kind == inljKeyFromOperand {
 			ci, cok := j.addFusedConst(src.operand, args, fs.consts[:], fs.cTexts[:], &fs.nConst)
 			if !cok {
 				return false
 			}
-			plan.cKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: colName}
+			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: colName}
 			continue
 		}
-		jk := stage1.ref.On.Keys[src.joinIdx].Left
+		jk := stage.ref.On.Keys[src.joinIdx].Left
 		if jk == nil || len(jk.Segments) != 1 || jk.Segments[0].IsIndex {
 			return false
 		}
 		colKey := jk.Segments[0].Key
-		if jk.Source == plan.bOpIdx {
+		if allowB && jk.Source == bOpIdx {
 			remapped := false
 			for bk := range plan.matchB.arity {
 				if trimSlash(plan.bKeySpecs[bk].colKey) == colKey {
-					plan.cKeySpecs[c] = inljLeftPKKeySpec{kind: plan.bKeySpecs[bk].kind, idx: plan.bKeySpecs[bk].idx, colKey: colName}
+					dst[c] = inljLeftPKKeySpec{kind: plan.bKeySpecs[bk].kind, idx: plan.bKeySpecs[bk].idx, colKey: colName}
 					remapped = true
 					break
 				}
@@ -1918,21 +1916,32 @@ func (j *statementRelationJoin) bindFusedCKeys(
 			if remapped {
 				continue
 			}
-		} else if jk.Source != plan.aOpIdx {
+		} else if jk.Source != aOpIdx {
 			return false
 		}
-		if ci, okC := j.findFusedConstForEq(st.operandFilters[jk.Source].eqs, colKey, args, fs.consts[:], fs.cTexts[:], &fs.nConst); okC {
-			plan.cKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: colName}
-			continue
+		if allowB {
+			if ci, okC := j.findFusedConstForEq(st.operandFilters[jk.Source].eqs, colKey, args, fs.consts[:], fs.cTexts[:], &fs.nConst); okC {
+				dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: colName}
+				continue
+			}
+		} else {
+			if ci, okC := j.findFusedConstForEq(aEqs, colKey, args, fs.consts[:], fs.cTexts[:], &fs.nConst); okC {
+				dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: colName}
+				continue
+			}
+			if ci, okC := j.findFusedConstForEq(bEqs, trimSlash(colName), args, fs.consts[:], fs.cTexts[:], &fs.nConst); okC {
+				dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: colName}
+				continue
+			}
 		}
 		var col int
 		var ok bool
-		if jk.Source == plan.aOpIdx {
+		if jk.Source == aOpIdx {
 			*aProjKeys, col, ok = addUniqueKey(*aProjKeys, colKey)
-			plan.cKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: colName}
+			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: colName}
 		} else {
 			*bProjKeys, col, ok = addUniqueKey(*bProjKeys, colKey)
-			plan.cKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyFromB, idx: col, colKey: colName}
+			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyFromB, idx: col, colKey: colName}
 		}
 		if !ok {
 			return false
@@ -1952,7 +1961,7 @@ func (j *statementRelationJoin) compileLeftPKEmitSpecs(
 		return j.findFusedConstForEq(eqs, key, args, fs.consts[:], fs.cTexts[:], &fs.nConst)
 	}
 	for i, k := range plan.aOutKeys {
-		if idx := findKeyIndex(plan.aProjKeys, k); idx >= 0 {
+		if idx := slices.Index(plan.aProjKeys, k); idx >= 0 {
 			plan.aEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitA, idx: idx, name: k}
 		} else if ci, okC := findConst(st.operandFilters[plan.aOpIdx].eqs, k); okC {
 			plan.aEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitConst, idx: ci, name: k}
@@ -1961,7 +1970,7 @@ func (j *statementRelationJoin) compileLeftPKEmitSpecs(
 		}
 	}
 	for i, k := range plan.bOutKeys {
-		if idx := findKeyIndex(plan.bProjKeys, k); idx >= 0 {
+		if idx := slices.Index(plan.bProjKeys, k); idx >= 0 {
 			plan.bEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitB, idx: idx, name: k}
 		} else if spec, isKey := findBKeySpec(k); isKey {
 			plan.bEmit[i] = inljLeftPKEmitSpec{kind: emitKindForKeySource(spec.kind), idx: spec.idx, name: k}
@@ -2291,75 +2300,6 @@ func (j *statementRelationJoin) findFusedConstForEq(
 	return -1, false
 }
 
-func (j *statementRelationJoin) bindFusedIndexKey(
-	match inljIndexMatch,
-	aOpIdx int,
-	stage *relationJoinStage,
-	aEqs, bEqs []inljLocalEq,
-	args []any,
-	aProjKeys *[]string,
-	consts []JoinKeyValue,
-	cTexts [][64]byte,
-	nConst *int,
-	dst *[store.MaxIndexColumns]inljLeftPKKeySpec,
-) bool {
-	for c := range match.arity {
-		src := match.sources[c]
-		if src.kind == inljKeyFromOperand {
-			ci, cok := j.addFusedConst(src.operand, args, consts, cTexts, nConst)
-			if !cok {
-				return false
-			}
-			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: match.index.Columns[c]}
-			continue
-		}
-		jk := stage.ref.On.Keys[src.joinIdx].Left
-		if jk == nil || jk.Source != aOpIdx || len(jk.Segments) != 1 || jk.Segments[0].IsIndex {
-			return false
-		}
-		colKey := jk.Segments[0].Key
-		if ci, okC := j.findFusedConstForEq(aEqs, colKey, args, consts, cTexts, nConst); okC {
-			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: match.index.Columns[c]}
-			continue
-		}
-		if ci, okC := j.findFusedConstForEq(bEqs, trimSlash(match.index.Columns[c]), args, consts, cTexts, nConst); okC {
-			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: match.index.Columns[c]}
-			continue
-		}
-		var col int
-		var ok bool
-		*aProjKeys, col, ok = addUniqueKey(*aProjKeys, colKey)
-		if !ok {
-			return false
-		}
-		dst[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: match.index.Columns[c]}
-	}
-	return true
-}
-
-func (j *statementRelationJoin) bindFusedAKeys(
-	matchA inljIndexMatch,
-	args []any,
-	aKeys []JoinKeyValue,
-	aText [][64]byte,
-) (bool, error) {
-	for c := range matchA.arity {
-		val, known, vErr := j.joinOperand(matchA.sources[c].operand, args)
-		if vErr != nil {
-			return false, vErr
-		}
-		if !known || val.kind == kindNull {
-			return false, nil
-		}
-		val, ok := copyDecimalKeyText(val, &aText[c], false)
-		if !ok {
-			return false, nil
-		}
-		aKeys[c] = scalarToJoinKeyValue(val)
-	}
-	return true, nil
-}
-
 func fusedQueryLimit(owner *Statement, args []any, maxLimit int) (int, bool) {
 	tree := owner.tree
 	if tree.Set != nil || tree.Limit == nil || tree.Offset != nil ||
@@ -2410,24 +2350,38 @@ func addFastPredKeys(dst []string, preds []inljFastLocalPred) ([]string, bool) {
 	return dst, true
 }
 
-func findKeyIndex(list []string, key string) int {
-	for i, k := range list {
-		if k == key {
-			return i
-		}
-	}
-	return -1
-}
-
 func mapFastPredCols(preds []inljFastLocalPred, projKeys []string) bool {
 	for i := range preds {
-		col := findKeyIndex(projKeys, preds[i].key)
+		col := slices.Index(projKeys, preds[i].key)
 		if col < 0 {
 			return false
 		}
 		preds[i].colIdx = col
 	}
 	return true
+}
+
+func (j *statementRelationJoin) bindFusedAKeys(
+	matchA inljIndexMatch,
+	args []any,
+	aKeys []JoinKeyValue,
+	aText [][64]byte,
+) (bool, error) {
+	for c := range matchA.arity {
+		val, known, vErr := j.joinOperand(matchA.sources[c].operand, args)
+		if vErr != nil {
+			return false, vErr
+		}
+		if !known || val.kind == kindNull {
+			return false, nil
+		}
+		val, ok := copyDecimalKeyText(val, &aText[c], false)
+		if !ok {
+			return false, nil
+		}
+		aKeys[c] = scalarToJoinKeyValue(val)
+	}
+	return true, nil
 }
 
 func (j *statementRelationJoin) resolveFusedABProbers(
@@ -2460,28 +2414,43 @@ func (j *statementRelationJoin) resolveFusedABProbers(
 	return aProj, bBatch, matchA, matchB, true
 }
 
+func evalFastLocalScalar(fp inljFastLocalPred, kind ValueType, missing, bval bool, ival int64, text []byte) (keep, supported bool) {
+	switch fp.kind {
+	case inljFastLocalIsNull:
+		return missing || kind == TypeNull, true
+	case inljFastLocalEqInt:
+		return !missing && kind == TypeNumber && ival == fp.ival, true
+	case inljFastLocalEqStr:
+		return !missing && kind == TypeString && byteview.String(text) == fp.sval, true
+	case inljFastLocalEqBool:
+		return !missing && kind == TypeBool && bval == fp.bval, true
+	default:
+		return false, false
+	}
+}
+
 func evalFastLocalCompactPreds(sc *storeio.MaskProjectScratch, ri int, fast []inljFastLocalPred) (keep, supported bool) {
 	for _, fp := range fast {
 		v := sc.Col(fp.colIdx, ri)
-		switch fp.kind {
-		case inljFastLocalIsNull:
-			if v.Kind != storeio.CompactPointMissing && v.Kind != storeio.CompactPointNull {
-				return false, true
-			}
-		case inljFastLocalEqInt:
-			if v.Kind != storeio.CompactPointInt64 || v.IntVal != fp.ival {
-				return false, true
-			}
-		case inljFastLocalEqStr:
-			if v.Kind != storeio.CompactPointString || byteview.String(v.Text) != fp.sval {
-				return false, true
-			}
-		case inljFastLocalEqBool:
-			if v.Kind != storeio.CompactPointBool || v.BoolVal != fp.bval {
-				return false, true
-			}
+		var kind ValueType
+		missing := false
+		switch v.Kind {
+		case storeio.CompactPointMissing:
+			missing = true
+		case storeio.CompactPointNull:
+			kind = TypeNull
+		case storeio.CompactPointInt64:
+			kind = TypeNumber
+		case storeio.CompactPointString:
+			kind = TypeString
+		case storeio.CompactPointBool:
+			kind = TypeBool
 		default:
 			return false, false
+		}
+		keep, supported = evalFastLocalScalar(fp, kind, missing, v.BoolVal, v.IntVal, v.Text)
+		if !supported || !keep {
+			return false, supported
 		}
 	}
 	return true, true
@@ -2490,25 +2459,9 @@ func evalFastLocalCompactPreds(sc *storeio.MaskProjectScratch, ri int, fast []in
 func evalFusedFastLocalPreds(vals []JoinProjectedValue, fast []inljFastLocalPred) (keep, supported bool) {
 	for _, fp := range fast {
 		v := vals[fp.colIdx]
-		switch fp.kind {
-		case inljFastLocalIsNull:
-			if !v.Missing && v.Kind != TypeNull {
-				return false, true
-			}
-		case inljFastLocalEqInt:
-			if v.Missing || v.Kind != TypeNumber || v.Int64 != fp.ival {
-				return false, true
-			}
-		case inljFastLocalEqStr:
-			if v.Missing || v.Kind != TypeString || byteview.String(v.Text) != fp.sval {
-				return false, true
-			}
-		case inljFastLocalEqBool:
-			if v.Missing || v.Kind != TypeBool || v.Bool != fp.bval {
-				return false, true
-			}
-		default:
-			return false, false
+		keep, supported = evalFastLocalScalar(fp, v.Kind, v.Missing, v.Bool, v.Int64, v.Text)
+		if !supported || !keep {
+			return false, supported
 		}
 	}
 	return true, true

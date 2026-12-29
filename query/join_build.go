@@ -1,12 +1,14 @@
 package query
 
 import (
+	"encoding/binary"
 	"fmt"
 	"hash/maphash"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // The fan-out build side.
@@ -422,42 +424,7 @@ func hashExactJoinInt64(seed maphash.Seed, v int64) uint64 {
 // parseExactInt64JSON parses a validated plain JSON integer spelling (no '.',
 // 'e', or 'E') into an exact int64. Zero spellings ("0", "-0") normalize to 0.
 func parseExactInt64JSON(num []byte) (int64, bool) {
-	if len(num) == 0 {
-		return 0, false
-	}
-	neg := false
-	i := 0
-	if num[0] == '-' {
-		neg = true
-		i = 1
-		if i == len(num) {
-			return 0, false
-		}
-	}
-	if len(num)-i > 19 {
-		return 0, false
-	}
-	var mag uint64
-	for ; i < len(num); i++ {
-		c := num[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		mag = mag*10 + uint64(c-'0')
-	}
-	if mag == 0 {
-		return 0, true
-	}
-	if neg {
-		if mag > 1<<63 {
-			return 0, false
-		}
-		return int64(-mag), true
-	}
-	if mag > math.MaxInt64 {
-		return 0, false
-	}
-	return int64(mag), true
+	return int64Spelling(byteview.String(num))
 }
 
 // decimalToExactInt64 converts a canonical parsed decimal into its exact int64
@@ -574,13 +541,6 @@ func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
 
 func hashJoinUint(h *maphash.Hash, value uint64) {
 	var buf [8]byte
-	buf[0] = byte(value)
-	buf[1] = byte(value >> 8)
-	buf[2] = byte(value >> 16)
-	buf[3] = byte(value >> 24)
-	buf[4] = byte(value >> 32)
-	buf[5] = byte(value >> 40)
-	buf[6] = byte(value >> 48)
-	buf[7] = byte(value >> 56)
+	binary.LittleEndian.PutUint64(buf[:], value)
 	_, _ = h.Write(buf[:])
 }

@@ -24,30 +24,19 @@ func (j *statementRelationJoin) evalJoinExpr(
 			return triFalse, fmt.Errorf("query: ON constant must be boolean")
 		}
 		return boolTri(expr.Value.Bool), nil
-	case sqlast.ExprAnd:
-		out := triTrue
-		for _, kid := range expr.Kids {
-			value, err := j.evalJoinExpr(stage, kid, left, right, lrow, rrow, args)
-			if err != nil {
-				return triFalse, err
-			}
-			if value == triFalse {
-				return triFalse, nil
-			}
-			if value == triUnknown {
-				out = triUnknown
-			}
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		short := triFalse
+		if expr.Kind == sqlast.ExprOr {
+			short = triTrue
 		}
-		return out, nil
-	case sqlast.ExprOr:
-		out := triFalse
+		out := notTri(short)
 		for _, kid := range expr.Kids {
 			value, err := j.evalJoinExpr(stage, kid, left, right, lrow, rrow, args)
 			if err != nil {
 				return triFalse, err
 			}
-			if value == triTrue {
-				return triTrue, nil
+			if value == short {
+				return short, nil
 			}
 			if value == triUnknown {
 				out = triUnknown

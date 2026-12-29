@@ -320,15 +320,22 @@ func (h *hashJoin) next(d *PageDriver, src PageSource) (Cursor, bool, error) {
 	}
 }
 
+func (h *hashJoin) drainSide(d *PageDriver, src PageSource, side int) error {
+	for more := true; more; {
+		var err error
+		if more, err = h.read(d, src, side); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // begin reads the build side. It stays in memory, or both sides go to
 // partitions.
 func (h *hashJoin) begin(d *PageDriver, src PageSource) error {
 	h.resetArena()
-	for more := true; more; {
-		var err error
-		if more, err = h.read(d, src, h.build); err != nil {
-			return err
-		}
+	if err := h.drainSide(d, src, h.build); err != nil {
+		return err
 	}
 	if !h.routing {
 		if len(h.ends) == 0 && !h.preserves(1-h.build) {
@@ -340,11 +347,8 @@ func (h *hashJoin) begin(d *PageDriver, src PageSource) error {
 	if err := h.flush(); err != nil {
 		return err
 	}
-	for more := true; more; {
-		var err error
-		if more, err = h.read(d, src, 1-h.build); err != nil {
-			return err
-		}
+	if err := h.drainSide(d, src, 1-h.build); err != nil {
+		return err
 	}
 	if err := h.flush(); err != nil {
 		return err

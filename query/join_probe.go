@@ -452,6 +452,27 @@ func (b *joinBinding) sqlComparisonError(
 // rather than per probe, which is why a filter naming several paths is the
 // shape most worth revisiting if this ever becomes the bottleneck; the common
 // single-field filter pays exactly one scan either way.
+func (pr *joinProbe) fail(err error) bool {
+	if err != nil && pr.err == nil {
+		pr.err = err
+	}
+	return false
+}
+
+func (b *joinBinding) admitProbe(cell scalar, pr *joinProbe) bool {
+	if err := b.scan.cancel.err(); err != nil {
+		return pr.fail(err)
+	}
+	if cell.kind != kindString {
+		return false // table keys are strings; nothing else can name one
+	}
+	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
+		return false
+	}
+	pr.probes++
+	return true
+}
+
 func (b *joinBinding) evalProbeDoc(raw vibejson.RawValue, pr *joinProbe) bool {
 	if b.plan.where == nil {
 		return true
@@ -460,10 +481,7 @@ func (b *joinBinding) evalProbeDoc(raw vibejson.RawValue, pr *joinProbe) bool {
 	pr.inner.text = pr.inner.text[:0]
 	for i := range b.plan.valuePaths {
 		if err := b.scan.cancel.checkpoint(i); err != nil {
-			if pr.err == nil {
-				pr.err = err
-			}
-			return false
+			return pr.fail(err)
 		}
 		value, found, err := raw.PointerCompiled(b.plan.valuePaths[i].pointer)
 		if err != nil || !found {
@@ -475,25 +493,12 @@ func (b *joinBinding) evalProbeDoc(raw vibejson.RawValue, pr *joinProbe) bool {
 }
 
 func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
-	if err := b.scan.cancel.err(); err != nil {
-		if pr.err == nil {
-			pr.err = err
-		}
+	if !b.admitProbe(cell, pr) {
 		return false
 	}
-	if cell.kind != kindString {
-		return false // table keys are strings; nothing else can name one
-	}
-	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
-		return false
-	}
-	pr.probes++
 	raw, ok := b.snapshot.GetRaw(byteview.Bytes(cell.sval))
 	if err := b.scan.cancel.err(); err != nil {
-		if pr.err == nil {
-			pr.err = err
-		}
-		return false
+		return pr.fail(err)
 	}
 	if !ok {
 		return false

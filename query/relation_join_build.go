@@ -227,13 +227,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			j.buildI64 = resize(j.buildI64, buildRows)
 			allInt := true
 			bailAt := 0
-			var rootCol []spoolCell
-			var rootOwner *relationSpool
-			useRoot := buildPath.root && buildSpool != nil && buildPath.column >= 0 && buildPath.column < len(buildSpool.columns)
-			if useRoot {
-				rootCol = buildSpool.columns[buildPath.column].cells
-				rootOwner = buildSpool.colOwner(buildPath.column)
-			}
+			useRoot, rootCol, rootOwner := resolveSpoolRootCol(buildSpool, buildPath)
 			for row := 0; row < buildRows; row++ {
 				if cancel != nil {
 					if err := cancel.checkpoint(row); err != nil {
@@ -282,16 +276,8 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				groups := swissGroupCountForCapHint(buildRows)
 				slotCount := groups * swissGroupWidth
 				j.swissGroupMask = uint64(groups - 1)
-				if cap(j.swissCtrl) < slotCount {
-					j.swissCtrl = make([]byte, slotCount)
-				} else {
-					j.swissCtrl = j.swissCtrl[:slotCount]
-				}
-				if cap(j.swissSlots) < slotCount {
-					j.swissSlots = make([]int32, slotCount)
-				} else {
-					j.swissSlots = j.swissSlots[:slotCount]
-				}
+				j.swissCtrl = resize(j.swissCtrl, slotCount)
+				j.swissSlots = resize(j.swissSlots, slotCount)
 				fillRelationJoinSwissEmpty(j.swissCtrl)
 				for row := buildRows - 1; row >= 0; row-- {
 					if j.next[row] == relationJoinEmpty {
@@ -484,25 +470,36 @@ func validateComparisonKindPairs(
 	return nil
 }
 
+func (j *statementRelationJoin) validateStageComparisonAt(
+	stage *relationJoinStage,
+	comparison *relationJoinComparison,
+	left, right *relationSpool,
+	leftRow int,
+	skipSameNonContainer bool,
+	cancel *CancelFlag,
+) error {
+	leftKinds, leftCount, err := j.stagePathKinds(
+		stage, comparison.left, left, right, leftRow, cancel,
+	)
+	if err != nil {
+		return err
+	}
+	rightKinds, rightCount, err := j.stagePathKinds(
+		stage, comparison.right, left, right, leftRow, cancel,
+	)
+	if err != nil {
+		return err
+	}
+	return validateComparisonKindPairs(comparison.sem, comparison.pos, comparison.op, leftKinds, leftCount, rightKinds, rightCount, skipSameNonContainer)
+}
+
 func (j *statementRelationJoin) validateSingleStageComparison(
 	stage *relationJoinStage,
 	comparison *relationJoinComparison,
 	left, right *relationSpool,
 	cancel *CancelFlag,
 ) error {
-	leftKinds, leftCount, err := j.stagePathKinds(
-		stage, comparison.left, left, right, -1, cancel,
-	)
-	if err != nil {
-		return err
-	}
-	rightKinds, rightCount, err := j.stagePathKinds(
-		stage, comparison.right, left, right, -1, cancel,
-	)
-	if err != nil {
-		return err
-	}
-	return validateComparisonKindPairs(comparison.sem, comparison.pos, comparison.op, leftKinds, leftCount, rightKinds, rightCount, true)
+	return j.validateStageComparisonAt(stage, comparison, left, right, -1, true, cancel)
 }
 
 // validateLateralStageComparisonDomains is the APPLY counterpart of
@@ -529,25 +526,19 @@ func (j *statementRelationJoin) validateLateralStageComparisonDomains(
 			if lrow >= len(rights) {
 				return fmt.Errorf("query: LATERAL right relation is missing")
 			}
-			right := &rights[lrow]
-			leftKinds, leftCount, err := j.stagePathKinds(
-				stage, comparison.left, left, right, lrow, cancel,
-			)
-			if err != nil {
-				return err
-			}
-			rightKinds, rightCount, err := j.stagePathKinds(
-				stage, comparison.right, left, right, lrow, cancel,
-			)
-			if err != nil {
-				return err
-			}
-			if err := validateComparisonKindPairs(comparison.sem, comparison.pos, comparison.op, leftKinds, leftCount, rightKinds, rightCount, false); err != nil {
+			if err := j.validateStageComparisonAt(stage, comparison, left, &rights[lrow], lrow, false, cancel); err != nil {
 				return err
 			}
 		}
 	}
 	return cancel.err()
+}
+
+func resolveSpoolRootCol(spool *relationSpool, path relationJoinPath) (useRoot bool, col []spoolCell, owner *relationSpool) {
+	if path.root && spool != nil && path.column >= 0 && path.column < len(spool.columns) {
+		return true, spool.columns[path.column].cells, spool.colOwner(path.column)
+	}
+	return false, nil, nil
 }
 
 func (j *statementRelationJoin) stagePathKinds(
@@ -576,46 +567,33 @@ func (j *statementRelationJoin) stagePathKinds(
 	}
 	count := 0
 	var seenMask uint8
-	if prepared.root && prepared.column < len(spool.columns) {
-		col := spool.columns[prepared.column].cells
-		owner := spool.colOwner(prepared.column)
-		for row := lo; row < hi; row++ {
-			if err := cancel.checkpoint(row - lo); err != nil {
-				return kinds, count, err
-			}
-			c := col[row]
-			kind := c.kind()
-			if c.flags&spoolFlagExternal != 0 {
-				kind = owner.extScalars[c.rawOff].kind
-			}
-			if kind == kindNull {
-				continue
-			}
-			bit := uint8(1) << kind
-			if seenMask&bit == 0 {
-				seenMask |= bit
-				kinds[count] = kind
-				count++
-			}
-		}
-		return kinds, count, cancel.err()
-	}
+	useRoot, col, owner := resolveSpoolRootCol(spool, prepared)
 	for row := lo; row < hi; row++ {
 		if err := cancel.checkpoint(row - lo); err != nil {
 			return kinds, count, err
 		}
-		j.leftText = j.leftText[:0]
-		value, err := spool.joinPathScalar(row, prepared, &j.leftText)
-		if err != nil {
-			return kinds, count, err
+		var kind scalarKind
+		if useRoot {
+			c := col[row]
+			kind = c.kind()
+			if c.flags&spoolFlagExternal != 0 {
+				kind = owner.extScalars[c.rawOff].kind
+			}
+		} else {
+			j.leftText = j.leftText[:0]
+			value, err := spool.joinPathScalar(row, prepared, &j.leftText)
+			if err != nil {
+				return kinds, count, err
+			}
+			kind = value.kind
 		}
-		if value.kind == kindNull {
+		if kind == kindNull {
 			continue
 		}
-		bit := uint8(1) << value.kind
+		bit := uint8(1) << kind
 		if seenMask&bit == 0 {
 			seenMask |= bit
-			kinds[count] = value.kind
+			kinds[count] = kind
 			count++
 		}
 	}
@@ -629,36 +607,7 @@ func (j *statementRelationJoin) hashStageRow(
 	fromRight bool,
 	build bool,
 ) (uint64, bool, error) {
-	hash := relationJoinHashInit
-	known := true
-	for i := range stage.keys {
-		path := stage.keys[i].right
-		spool := right
-		if !fromRight {
-			path = stage.keys[i].left
-			spool = left
-		}
-		j.rightText = j.rightText[:0]
-		value, err := spool.joinPathScalar(row, path, &j.rightText)
-		if err != nil {
-			return 0, false, err
-		}
-		if value.kind == kindNull {
-			known = false
-			continue
-		}
-		if build {
-			j.keyKinds[i] |= uint8(1) << value.kind
-		} else if err := validateRelationJoinKeyDomains(
-			stage.keySemAt(i),
-			stage.keyPositions[i], stage.keyReversed[i],
-			j.keyKinds[i], value, fromRight,
-		); err != nil {
-			return 0, false, err
-		}
-		hash = mixRelationJoinHash(hash, hashSemanticValue(j.seed, stage.keySemAt(i), value), i)
-	}
-	return hash, known, nil
+	return j.hashStageRowInto(stage, left, right, row, fromRight, build, nil, &j.rightText)
 }
 
 func (stage *relationJoinStage) keySemAt(i int) semanticOrder {

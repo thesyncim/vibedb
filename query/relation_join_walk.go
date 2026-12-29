@@ -142,6 +142,13 @@ func (j *statementRelationJoin) walkStage(
 		}
 		return emit(lrow, rrow)
 	}
+	emitIfUnmatched := func(found bool, prow int) error {
+		if found || !emitUnmatched {
+			return nil
+		}
+		lrow, rrow := pairFor(prow, -1)
+		return emit(lrow, rrow)
+	}
 	if len(stage.keys) == 0 {
 		for prow := 0; prow < probeSpool.rows; prow++ {
 			if err := cancel.checkpoint(prow); err != nil {
@@ -153,11 +160,8 @@ func (j *statementRelationJoin) walkStage(
 					return pairs, err
 				}
 			}
-			if !found && emitUnmatched {
-				lrow, rrow := pairFor(prow, -1)
-				if err := emit(lrow, rrow); err != nil {
-					return pairs, err
-				}
+			if err := emitIfUnmatched(found, prow); err != nil {
+				return pairs, err
 			}
 		}
 	} else if j.buildIntOnly {
@@ -167,13 +171,7 @@ func (j *statementRelationJoin) walkStage(
 			probePath = stage.keys[0].right
 			textScratch = &j.rightText
 		}
-		var probeCol []spoolCell
-		var probeOwner *relationSpool
-		useRoot := probePath.root && probePath.column >= 0 && probePath.column < len(probeSpool.columns)
-		if useRoot {
-			probeCol = probeSpool.columns[probePath.column].cells
-			probeOwner = probeSpool.colOwner(probePath.column)
-		}
+		useRoot, probeCol, probeOwner := resolveSpoolRootCol(probeSpool, probePath)
 		nextChain := j.next
 		pb := j.pinnedBuild
 		for prow := 0; prow < probeSpool.rows; prow++ {
@@ -221,11 +219,8 @@ func (j *statementRelationJoin) walkStage(
 					}
 				}
 			}
-			if !found && emitUnmatched {
-				lrow, rrow := pairFor(prow, -1)
-				if err := emit(lrow, rrow); err != nil {
-					return pairs, err
-				}
+			if err := emitIfUnmatched(found, prow); err != nil {
+				return pairs, err
 			}
 		}
 	} else {
@@ -256,11 +251,8 @@ func (j *statementRelationJoin) walkStage(
 					}
 				}
 			}
-			if !found && emitUnmatched {
-				lrow, rrow := pairFor(prow, -1)
-				if err := emit(lrow, rrow); err != nil {
-					return pairs, err
-				}
+			if err := emitIfUnmatched(found, prow); err != nil {
+				return pairs, err
 			}
 		}
 	}

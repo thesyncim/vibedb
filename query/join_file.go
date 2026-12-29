@@ -363,20 +363,9 @@ func (j *planJoin) bindFile(
 	cancel *CancelFlag,
 	stats *ExecStats,
 ) error {
-	b.reset()
-	b.sem = j.sem
-	b.build.sem = j.sem
-	b.scan.cancel = cancel
-	if err := b.scan.cancel.err(); err != nil {
-		return err
-	}
 	inner, ok := catalog.Table(j.collection)
-	if !ok {
-		return fmt.Errorf(
-			"query: join: table %q is not in the database snapshot", j.collection)
-	}
-	if j.runtimeSQLJoinComparison() && j.innerPath == joinPrimaryKey {
-		b.sqlInnerKinds |= 1 << uint(kindString-1)
+	if err := j.beginBind(b, cancel, nil, ok); err != nil {
+		return err
 	}
 	if j.fanOut {
 		return fmt.Errorf(
@@ -769,19 +758,9 @@ func (j *planJoin) drainFile(
 		return false, err
 	}
 
-	stop := false
-	for at, row := range selected {
-		if err := scan.cancel.checkpoint(at); err != nil {
-			return false, err
-		}
-		var derr error
-		stop, derr = j.collectDrainRow(b, ctx, f.keys, row, limit, stoppable, workBudget)
-		if derr != nil {
-			return false, derr
-		}
-		if stop {
-			break
-		}
+	stop, derr := j.drainSelected(b, ctx, f.keys, selected, limit, stoppable, workBudget)
+	if derr != nil {
+		return false, derr
 	}
 	b.scanned += f.batchRows
 	f.resetBatch()
@@ -789,16 +768,10 @@ func (j *planJoin) drainFile(
 	// still be viewing it. appendString and appendValue have already copied
 	// everything kept into b's own storage, and the filter keeps hashes.
 	scan.text = scan.text[:0]
-
 	if stop {
 		return true, nil
 	}
-	if b.overflowed && !b.keepFiltering() {
-		b.filtering = false
-		b.bloom.disable()
-		return true, nil
-	}
-	return false, nil
+	return b.finishDrainBatch(), nil
 }
 
 // probeFile answers one outer row against a durable inner table: it copies
@@ -819,32 +792,16 @@ func (j *planJoin) drainFile(
 // whole execution if any is set. Rejecting the row in the meantime is safe
 // precisely because the result is thrown away.
 func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
-	if err := b.scan.cancel.err(); err != nil {
-		if pr.err == nil {
-			pr.err = err
-		}
+	if !b.admitProbe(cell, pr) {
 		return false
 	}
-	if cell.kind != kindString {
-		return false // table keys are strings; nothing else can name one
-	}
-	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
-		return false
-	}
-	pr.probes++
 	raw, ok, err := b.file.snapshot.AppendRaw(pr.raw[:0], byteview.Bytes(cell.sval))
 	pr.raw = raw
 	if err != nil {
-		if pr.err == nil {
-			pr.err = err
-		}
-		return false
+		return pr.fail(err)
 	}
 	if cancelErr := b.scan.cancel.err(); cancelErr != nil {
-		if pr.err == nil {
-			pr.err = cancelErr
-		}
-		return false
+		return pr.fail(cancelErr)
 	}
 	if !ok {
 		return false
@@ -857,10 +814,7 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 		dec, derr := durable.AppendVRT1AsCanonicalJSON(pr.raw[:vrtOff], vrtSchema, raw)
 		pr.raw = dec
 		if derr != nil {
-			if pr.err == nil {
-				pr.err = derr
-			}
-			return false
+			return pr.fail(derr)
 		}
 		raw = dec[vrtOff:]
 	}

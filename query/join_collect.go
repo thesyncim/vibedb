@@ -354,6 +354,41 @@ func joinBloomWorthwhile(candidates, outerRows, limit, ratio int) bool {
 	return high != 0 || uint64(candidates) <= low
 }
 
+func (j *planJoin) drainSelected(
+	b *joinBinding,
+	ctx *execCtx,
+	keys []string,
+	selected []int,
+	limit int,
+	stoppable bool,
+	workBudget *heapWorkBudget,
+) (bool, error) {
+	scan := &b.scan
+	for at, row := range selected {
+		if err := scan.cancel.checkpoint(at); err != nil {
+			return false, err
+		}
+		stop, err := j.collectDrainRow(b, ctx, keys, row, limit, stoppable, workBudget)
+		if stop || err != nil {
+			return stop, err
+		}
+	}
+	return false, nil
+}
+
+func (b *joinBinding) finishDrainBatch() bool {
+	if !b.overflowed || b.keepFiltering() {
+		return false
+	}
+	// The filter cannot repay the rest of the scan. Abandoning it is always
+	// sound — the probe behind it is what decides every row — so the only
+	// thing lost is the scan already spent, which is why this is checked
+	// after every batch rather than at the end.
+	b.filtering = false
+	b.bloom.disable()
+	return true
+}
+
 // drain filters one accumulated batch of inner rows and collects the join-key
 // value of each survivor, then empties the batch. It reports whether the
 // collected set passed limit, which only a join that can fall back to a lookup
@@ -374,14 +409,8 @@ func (j *planJoin) drain(
 	if err != nil {
 		return false, err
 	}
-	for at, row := range selected {
-		if err := scan.cancel.checkpoint(at); err != nil {
-			return false, err
-		}
-		stop, err := j.collectDrainRow(b, ctx, b.keys, row, limit, stoppable, workBudget)
-		if stop || err != nil {
-			return stop, err
-		}
+	if stop, err := j.drainSelected(b, ctx, b.keys, selected, limit, stoppable, workBudget); stop || err != nil {
+		return stop, err
 	}
 	b.scanned += len(b.rows)
 	b.rows = b.rows[:0]
@@ -390,16 +419,7 @@ func (j *planJoin) drain(
 	// copied everything kept into b's own storage, and the filter keeps hashes
 	// rather than bytes.
 	scan.text = scan.text[:0]
-	if b.overflowed && !b.keepFiltering() {
-		// The filter cannot repay the rest of the scan. Abandoning it is always
-		// sound — the probe behind it is what decides every row — so the only
-		// thing lost is the scan already spent, which is why this is checked
-		// after every batch rather than at the end.
-		b.filtering = false
-		b.bloom.disable()
-		return true, nil
-	}
-	return false, nil
+	return b.finishDrainBatch(), nil
 }
 
 // recordSQLInnerKinds derives the live build-side domains once binding is
