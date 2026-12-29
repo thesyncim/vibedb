@@ -8,6 +8,63 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+func (c *Table) stageMultiLeafLineageLocked(state *fileStoreState, splitKey []byte, buildErr error, generation uint64) (stagedPrimaryBatch, bool, error) {
+	if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
+		staged, err := c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
+		return staged, true, err
+	}
+	if buildErr == nil {
+		staged, err := c.stageMultiLeafLineageUpdateLocked(state, generation)
+		return staged, true, err
+	}
+	return stagedPrimaryBatch{}, false, nil
+}
+
+func (c *Table) absorbPendingOverlayModeLocked() {
+	if c.canAbsorbTouchedOverlayIntoBatchCOW() {
+		c.absorbOverlayOnCOW = true
+		c.absorbTouchedOnly = true
+	} else if c.canAbsorbAllOverlayIntoBatchCOW() {
+		c.absorbOverlayOnCOW = true
+	}
+}
+
+func (c *Table) handleTailPressureLocked() error {
+	if c.deviceSilentStructuralLane() {
+		return c.materializePrimaryParentsLocked(primaryMaterializationStructural)
+	}
+	c.primaryTailFallbackOnce = true
+	return ErrCheckpointGroupPressure
+}
+
+func (c *Table) tryStagePrimaryBatchOverlayPreludeLocked(batch *WriteBatch, conditional bool) (stagedPrimaryBatch, bool, error) {
+	if c.isColumnar() || c.primaryTailSplit != nil {
+		return stagedPrimaryBatch{}, false, nil
+	}
+	if conditional && c.checkpointGroup.Load() != nil {
+		if staged, handled, err := c.stagePrimaryBatchUnifiedOverlayLocked(batch); handled {
+			return staged, true, err
+		}
+		if staged, handled, err := c.stagePrimaryBatchConditionalOverlayLocked(batch); handled {
+			return staged, true, err
+		}
+		return stagedPrimaryBatch{}, false, nil
+	}
+	if !conditional {
+		if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
+			return staged, true, err
+		}
+		if retry, err := c.splitFullLeavesLocked(batch); err != nil {
+			return stagedPrimaryBatch{}, true, err
+		} else if retry {
+			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
+				return staged, true, err
+			}
+		}
+	}
+	return stagedPrimaryBatch{}, false, nil
+}
+
 func (c *Table) stagePrimaryBatchForJournalLocked(
 	batch *WriteBatch, conditional bool,
 ) (stagedPrimaryBatch, error) {
@@ -15,12 +72,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		return stagedPrimaryBatch{}, err
 	}
 	if c.primaryTailSplit != nil && !conditional && !c.canSplitIndexedOverlay() {
-		// A lineaged source has one representative physical parent and several
-		// current resident descendants. Ordinary writes cannot extend that
-		// conditional-only state, so fold it before entering the established lane.
-		if err := c.materializePrimaryParentsLocked(
-			primaryMaterializationBarrier,
-		); err != nil {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return stagedPrimaryBatch{}, err
 		}
 	}
@@ -28,30 +80,9 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	if suppressTailOnce {
 		c.primaryTailFallbackOnce = false
 	}
-	if !c.isColumnar() {
-		if c.primaryTailSplit == nil && conditional && c.checkpointGroup.Load() != nil {
-			if staged, handled, err := c.stagePrimaryBatchUnifiedOverlayLocked(batch); handled {
-				return staged, err
-			}
-			if staged, handled, err := c.stagePrimaryBatchConditionalOverlayLocked(batch); handled {
-				return staged, err
-			}
-		} else if c.primaryTailSplit == nil && !conditional {
-			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
-				return staged, err
-			}
-			if retry, err := c.splitFullLeavesLocked(batch); err != nil {
-				return stagedPrimaryBatch{}, err
-			} else if retry {
-				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
-					return staged, err
-				}
-			}
-		}
+	if staged, handled, err := c.tryStagePrimaryBatchOverlayPreludeLocked(batch, conditional); handled {
+		return staged, err
 	}
-	// A single indexed leaf can carry its pending rows into the upcoming
-	// structural commit. Give the physical planner the already synced
-	// generation without writing an intermediate checkpoint.
 	c.absorbOverlayOnCOW = false
 	c.absorbTouchedOnly = false
 	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
@@ -82,8 +113,6 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		} else {
 			reason := primaryMaterializationBarrier
 			if c.overlay().ramSplitActive.Load() {
-				// The RAM split lane declined this batch, so the window it
-				// had been extending is out of room.
 				reason = primaryMaterializationPressure
 			}
 			if err := c.materializePrimaryParentsLocked(reason); err != nil {
@@ -91,9 +120,6 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			}
 		}
 	}
-	// Each split strictly grows its tablet and each capacity checkpoint drains the
-	// pending set, so both make monotonic progress; the budget bounds a pathological
-	// placement loop the way primaryStructuralRetryLimit does for a single Put.
 	budget, ok := primaryBatchStageAttemptBudget(len(batch.entries))
 	if !ok {
 		return stagedPrimaryBatch{}, ErrBatchTooLarge
@@ -101,10 +127,6 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	var lastErr error
 	splitRelieved := false
 	for attempt := 0; attempt < budget; attempt++ {
-		// A topology or checkpoint retry starts from no staged frames and no
-		// retirements borrowed from the superseded state. The ordinary retry paths
-		// occur before admission, but unadmitting defensively here keeps a future
-		// retry insertion from turning stale staged pages into dirty-capacity leaks.
 		c.unadmitPrimaryBatchLeaves()
 		c.batchPrimaryOverflowVolatile = c.batchPrimaryOverflowVolatile[:0]
 		c.batchPrimaryOverflowDurable = c.batchPrimaryOverflowDurable[:0]
@@ -132,9 +154,6 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			c.primaryTailSplit == nil && len(c.primaryPendingParents) > 1 &&
 			c.canSplitIndexedOverlay() && !c.overlay().hasPending() &&
 			len(c.batchPrimaryLeaves) == 1 && len(c.batchPrimaryMutations) > 0 {
-			// Clear multi-parent leftovers from a prior physical split once so
-			// subsequent sequential waves re-enter the indexedTail append lane
-			// instead of ping-ponging through preparePrimaryBatchTopology.
 			if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 				return stagedPrimaryBatch{}, err
 			}
@@ -144,64 +163,41 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		if c.primaryTailSplit != nil && !tailCandidate && !indexedTail && !multiLeafTail {
-			if c.deviceSilentStructuralLane() {
-				if err := c.materializePrimaryParentsLocked(
-					primaryMaterializationStructural,
-				); err != nil {
-					return stagedPrimaryBatch{}, err
-				}
-				continue
+			if err := c.handleTailPressureLocked(); err != nil {
+				return stagedPrimaryBatch{}, err
 			}
-			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+			continue
 		}
-		// Validate the complete final image before leaf rendering or structural
-		// preparation. A conflicting insert routed to a highly compressed leaf
-		// must report the typed constraint error without first trying an
-		// unnecessary split. Certified sequential recovery already validated its
-		// whole original record, so its one-entry intermediate images are exempt.
 		if !c.uniqueReplayed() {
-			if err := c.validatePrimaryUniqueRecoveryBatch(
-				c.batchJournalEntries,
-			); err != nil {
+			if err := c.validatePrimaryUniqueRecoveryBatch(c.batchJournalEntries); err != nil {
 				return stagedPrimaryBatch{}, err
 			}
 		}
 		leafCount := len(c.batchPrimaryLeaves)
 		if leafCount == 0 {
-			// Every mutation resolved to a delete of an absent key: nothing changes,
-			// nothing is journaled, nothing is published.
 			return stagedPrimaryBatch{}, nil
 		}
 		if !c.reservePrimaryParents(leafCount) {
-			// More distinct leaves than one atomic generation can hold pending. This
-			// is the reservation ceiling; a batch that would exceed it is refused
-			// whole rather than split across generations.
 			return stagedPrimaryBatch{}, ErrBatchTooLarge
 		}
 		splitKey, generation, buildErr := c.buildPrimaryBatchLeaves(state)
 		if indexedTail && (errors.Is(buildErr, ErrPrimaryLeafSplitRequired) || buildErr == nil && c.primaryTailSplit != nil) {
 			staged, tailErr := c.stageIndexedTail(state, buildErr != nil)
-			if tailErr == errIndexedTailRetry && !suppressTailOnce && c.primaryTailSplit != nil &&
-				c.multiLeafLineageCandidate(state, conditional) {
-				if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
+			if tailErr == errIndexedTailRetry && !suppressTailOnce {
+				if c.primaryTailSplit != nil && c.multiLeafLineageCandidate(state, conditional) {
+					if lin, ok, err := c.stageMultiLeafLineageLocked(state, splitKey, buildErr, generation); ok {
+						return lin, err
+					}
+				}
+				if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) && c.canStartLineageFromSingleLeafSplit(state, conditional) {
 					return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
 				}
-				if buildErr == nil {
-					return c.stageMultiLeafLineageUpdateLocked(state, generation)
-				}
-			}
-			if tailErr == errIndexedTailRetry && !suppressTailOnce && errors.Is(buildErr, ErrPrimaryLeafSplitRequired) &&
-				c.canStartLineageFromSingleLeafSplit(state, conditional) {
-				return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
 			}
 			return staged, tailErr
 		}
 		if multiLeafTail {
-			if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
-				return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
-			}
-			if buildErr == nil {
-				return c.stageMultiLeafLineageUpdateLocked(state, generation)
+			if lin, ok, err := c.stageMultiLeafLineageLocked(state, splitKey, buildErr, generation); ok {
+				return lin, err
 			}
 		}
 		if !suppressTailOnce && errors.Is(buildErr, ErrPrimaryLeafSplitRequired) &&
@@ -210,113 +206,62 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		}
 		if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
 			lastErr = buildErr
-			wasAbsorb := c.absorbOverlayOnCOW
-			wasTouchedOnly := c.absorbTouchedOnly
-			c.absorbOverlayOnCOW = false
-			c.absorbTouchedOnly = false
-			if wasAbsorb && !wasTouchedOnly && c.overlay().hasPending() &&
-				c.overlay().bucketCount.Load() > 1 {
-				if err := c.materializePrimaryParentsLocked(
-					primaryMaterializationBarrier,
-				); err != nil {
+			wasAbsorb, wasTouchedOnly := c.absorbOverlayOnCOW, c.absorbTouchedOnly
+			c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
+			if wasAbsorb && !wasTouchedOnly && c.overlay().hasPending() && c.overlay().bucketCount.Load() > 1 {
+				if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 					return stagedPrimaryBatch{}, err
 				}
 				continue
 			}
 			if tailCandidate {
-				staged, tailErr := c.preparePrimaryTailBatchSplitLocked(
-					state, state.root.Generation+1,
-				)
+				staged, tailErr := c.preparePrimaryTailBatchSplitLocked(state, state.root.Generation+1)
 				if tailErr == nil {
 					return staged, nil
 				}
-				if errors.Is(tailErr, ErrCheckpointGroupPressure) &&
-					c.deviceSilentStructuralLane() {
-					// The deferred tail cannot extend (its anchor is full or a
-					// reservation refuses it). Fold it into real pages without a
-					// durable root and retry; with nothing left to fold, take the
-					// structural splitter, which is also device-silent here.
-					if c.primaryTailSplit != nil || len(c.primaryPendingParents) != 0 {
-						if err := c.materializePrimaryParentsLocked(
-							primaryMaterializationStructural,
-						); err != nil {
-							return stagedPrimaryBatch{}, err
-						}
-					} else {
-						suppressTailOnce = true
-					}
-					continue
-				}
 				if errors.Is(tailErr, ErrCheckpointGroupPressure) {
-					group := c.checkpointGroup.Load()
-					if c.primaryTailSplit == nil &&
-						len(c.primaryPendingParents) == 0 &&
-						group.foldedAtVisibleCut() {
-						// Every member in the group is already certified and folded
-						// at the visible cut, so a pressure checkpoint would be a
-						// no-op. Fall back directly to the structural splitter.
+					if c.deviceSilentStructuralLane() {
+						if c.primaryTailSplit != nil || len(c.primaryPendingParents) != 0 {
+							if err := c.materializePrimaryParentsLocked(primaryMaterializationStructural); err != nil {
+								return stagedPrimaryBatch{}, err
+							}
+						} else {
+							suppressTailOnce = true
+						}
+						continue
+					}
+					if group := c.checkpointGroup.Load(); c.primaryTailSplit == nil &&
+						len(c.primaryPendingParents) == 0 && group.foldedAtVisibleCut() {
 						suppressTailOnce = true
 						continue
 					}
-					// The owning group gets one pressure checkpoint, then retries via
-					// the established structural splitter once the prior lineage has
-					// also folded. This prevents repeating an impossible reservation.
 					c.primaryTailFallbackOnce = true
 				}
 				return stagedPrimaryBatch{}, tailErr
 			}
 			if group := c.checkpointGroup.Load(); group != nil && !c.deviceSilentStructuralLane() &&
 				group.visibleTxn.Load() > group.certTxn.Load() {
-				// The failed leaf build has not admitted frames or prepared a
-				// conditional record. Let the owning group certify (or, for
-				// WAL-backed groups, fold and publish checkpoint.roots for) the
-				// preceding visible cut before this table mutates its topology.
-				// Return the exact private sentinel so arbitrary structural or
-				// storage errors remain terminal and cannot be mistaken for this
-				// bounded retry.
 				return stagedPrimaryBatch{}, errCheckpointGroupCertificationRequired
 			}
-			if splitErr := c.preparePrimaryBatchTopology(
-				state, batch, splitKey,
-			); splitErr != nil {
-				// Admission keeps the buffered window's fold placeable, and the
-				// fold drains published cuts itself. A topology transaction that
-				// absorbs the overlay skips that fold, so published or buffered
-				// frames can still hold the zones it needs: checkpoint them once.
-				// A full manual committer can also refuse the structural
-				// reservation before it owns any pages. Drain the preceding
-				// cut through the same group fence. A joined abort failure
-				// must never become a retryable queue refusal.
+			if splitErr := c.preparePrimaryBatchTopology(state, batch, splitKey); splitErr != nil {
 				if (splitErr == storeio.ErrCheckpointRequired || errors.Is(splitErr, storeio.ErrPageCachePinned)) &&
 					!splitRelieved && c.primaryFoldReliefAvailableLocked() {
 					splitRelieved = true
-					// The checkpoint's own error (ErrCheckpointGroupPressure for a
-					// group member) is returned bare, as at the exact-index
-					// checkpoint below, so callers match it first.
-					if err := c.checkpointBufferedLocked(); err != nil {
+					if err := c.checkpointPrimaryBatchLocked(); err != nil {
 						return stagedPrimaryBatch{}, err
 					}
-					c.automaticCheckpoints.Add(1)
 					continue
 				}
 				return stagedPrimaryBatch{}, errors.Join(buildErr, splitErr)
 			}
-			// Re-plan directly into the new range. Starting it with a
-			// deferred parent would force a checkpoint at the next split.
 			if !conditional && c.canSplitIndexedOverlay() && !c.overlay().hasPending() {
-				c.absorbOverlayOnCOW = false
-				c.absorbTouchedOnly = false
+				c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
 				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 					return staged, err
 				}
 			}
 			if c.overlay().hasPending() {
-				if c.canAbsorbTouchedOverlayIntoBatchCOW() {
-					c.absorbOverlayOnCOW = true
-					c.absorbTouchedOnly = true
-				} else if c.canAbsorbAllOverlayIntoBatchCOW() {
-					c.absorbOverlayOnCOW = true
-				}
+				c.absorbPendingOverlayModeLocked()
 			}
 			continue
 		}
@@ -327,22 +272,15 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, nil
 		}
 		if tailCandidate && c.primaryTailSplit != nil {
-			staged, tailErr := c.preparePrimaryTailBatchUpdateLocked(
-				state, generation,
-			)
+			staged, tailErr := c.preparePrimaryTailBatchUpdateLocked(state, generation)
 			if tailErr == nil {
 				return staged, nil
 			}
-			if errors.Is(tailErr, ErrCheckpointGroupPressure) && c.deviceSilentStructuralLane() {
-				if err := c.materializePrimaryParentsLocked(
-					primaryMaterializationStructural,
-				); err != nil {
-					return stagedPrimaryBatch{}, err
+			if errors.Is(tailErr, ErrCheckpointGroupPressure) {
+				if err := c.handleTailPressureLocked(); err != nil {
+					return stagedPrimaryBatch{}, tailErr
 				}
 				continue
-			}
-			if errors.Is(tailErr, ErrCheckpointGroupPressure) {
-				c.primaryTailFallbackOnce = true
 			}
 			return stagedPrimaryBatch{}, tailErr
 		}
@@ -354,8 +292,6 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, err
 		}
 		if checkpointed {
-			// A checkpoint advanced FileEnd, NextLogicalID, and every resident route;
-			// discard this read-only plan and assign all overflow identities again.
 			continue
 		}
 		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
@@ -366,10 +302,9 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		preparedExact, err := c.preparePrimaryBatchExact(state, generation)
 		if errors.Is(err, errPrimaryBatchExactCheckpointRequired) {
 			c.unadmitPrimaryBatchLeaves()
-			if checkpointErr := c.checkpointBufferedLocked(); checkpointErr != nil {
+			if checkpointErr := c.checkpointPrimaryBatchLocked(); checkpointErr != nil {
 				return stagedPrimaryBatch{}, checkpointErr
 			}
-			c.automaticCheckpoints.Add(1)
 			lastErr = err
 			continue
 		}
@@ -383,10 +318,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, err
 		}
 		return stagedPrimaryBatch{
-			state:         state,
-			generation:    generation,
-			preparedExact: preparedExact,
-			live:          true,
+			state: state, generation: generation, preparedExact: preparedExact, live: true,
 		}, nil
 	}
 	if lastErr == nil {
@@ -488,14 +420,10 @@ func (c *Table) preparePrimaryBatchConditionalLocked(
 // live window already occupies the overlay) or build one fresh foreground
 // epoch from the final images of all touched buckets. Publication stays
 // atomic and no background or offline maintenance is required.
-func (c *Table) preparePrimaryBatchExactLeaves(
-	state *fileStoreState, generation uint64, freshMask uint64, allowCheckpointOnDiff bool,
-) (prepared primaryExactPrepared, pressure, stablePressure, checkpointDiff bool, err error) {
-	epoch := c.primaryEpoch
-	if epoch == nil {
-		return primaryExactPrepared{}, false, false, false, nil
-	}
-	prepared = primaryExactPrepared{
+func (c *Table) initPrimaryExactPrepared(
+	epoch *primaryExactEpoch, generation uint64,
+) primaryExactPrepared {
+	return primaryExactPrepared{
 		active:         true,
 		gen:            generation,
 		termLinks:      c.exactTermLinkScratch[:0],
@@ -503,11 +431,17 @@ func (c *Table) preparePrimaryBatchExactLeaves(
 		termRecordMark: epoch.termRecordN,
 		tileRecordMark: epoch.tileRecordN,
 	}
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           c.batchPrimaryFileEnd,
-		NextLogicalID:     c.batchPrimaryNextLogicalID,
-		AllocationQuantum: state.root.PageSize,
+}
+
+func (c *Table) preparePrimaryBatchExactLeaves(
+	state *fileStoreState, generation uint64, freshMask uint64, allowCheckpointOnDiff bool,
+) (prepared primaryExactPrepared, pressure, stablePressure, checkpointDiff bool, err error) {
+	epoch := c.primaryEpoch
+	if epoch == nil {
+		return primaryExactPrepared{}, false, false, false, nil
 	}
+	prepared = c.initPrimaryExactPrepared(epoch, generation)
+	bounds := c.primaryBatchLeafBounds(state)
 	for i := range c.batchPrimaryLeaves {
 		leaf := &c.batchPrimaryLeaves[i]
 		if leaf.skip {
@@ -553,7 +487,7 @@ func (c *Table) preparePrimaryBatchExactLeaves(
 			}
 			continue
 		}
-		image := c.batchPrimaryLeafArena[leaf.imageOffset : leaf.imageOffset+leaf.imageLength]
+		image := c.primaryBatchLeafImage(leaf)
 		var ok, checkpoint bool
 		if freshMask&(uint64(1)<<uint(i)) != 0 {
 			ok, checkpoint, err = c.preparePrimaryExactNewBucket(
@@ -603,11 +537,7 @@ func (c *Table) preparePrimaryBatchExact(
 	if stablePressure && (certifiedReplay || !c.primaryEpoch.overlayEmpty()) {
 		return primaryExactPrepared{}, errPrimaryBatchExactCheckpointRequired
 	}
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           c.batchPrimaryFileEnd,
-		NextLogicalID:     c.batchPrimaryNextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
+	bounds := c.primaryBatchLeafBounds(state)
 	c.primaryExactStructuralRebuilds.Add(1)
 	c.resetStructuralExactLocked()
 	defer c.resetStructuralExactLocked()
@@ -616,7 +546,7 @@ func (c *Table) preparePrimaryBatchExact(
 		if leaf.skip {
 			continue
 		}
-		image := c.batchPrimaryLeafArena[leaf.imageOffset : leaf.imageOffset+leaf.imageLength]
+		image := c.primaryBatchLeafImage(leaf)
 		if err := c.accumulateStructuralLeafLocked(
 			leaf.resident.Bucket, image, bounds,
 		); err != nil {
@@ -637,14 +567,7 @@ func (c *Table) preparePrimaryBatchExactOverlayDeltas(
 	if epoch == nil {
 		return primaryExactPrepared{}, false, nil
 	}
-	prepared := primaryExactPrepared{
-		active:         true,
-		gen:            generation,
-		termLinks:      c.exactTermLinkScratch[:0],
-		tileLinks:      c.exactTileLinkScratch[:0],
-		termRecordMark: epoch.termRecordN,
-		tileRecordMark: epoch.tileRecordN,
-	}
+	prepared := c.initPrimaryExactPrepared(epoch, generation)
 	for i := range c.batchPrimaryMutations {
 		mutation := &c.batchPrimaryMutations[i]
 		if mutation.remove && !mutation.found {

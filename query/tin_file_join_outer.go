@@ -96,22 +96,10 @@ func (p *plan) tryRunFileTinJoinedTopK(
 		}
 
 		if e.Result.RowCount >= need || exhausted || batchK >= maxProbe {
-			e.Result.tinScoresActive = true
-			e.Result.tinSkipOffset = 0
-			w.tinTopKPlan = p
-			stats.Workers = 1
-			stats.IndexBounded = true
-			stats.CandidateRows = totalScanned
-			stats.RowsScanned = totalScanned
-			stats.Batches = batches
-			e.Stats = stats
+			p.finishTinTopK(e, stats, totalScanned, batches)
 			return true, nil
 		}
-		nextK := batchK * 4
-		if nextK <= batchK || nextK > maxProbe {
-			nextK = maxProbe
-		}
-		batchK = nextK
+		batchK = nextTinTopKBatch(batchK, maxProbe)
 	}
 }
 

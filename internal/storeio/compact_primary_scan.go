@@ -1,9 +1,6 @@
 package storeio
 
-import (
-	"encoding/binary"
-	"strconv"
-)
+import "encoding/binary"
 
 const (
 	compactPrimaryScanShapes  = compactStreamRestart
@@ -597,32 +594,19 @@ func (d *CompactPrimaryScanDecoder) appendCachedArithmeticKey(dst []byte, value 
 	out := dst[:start+need]
 	pos := start
 	pos += scanBlitBytes(out[pos:], d.keyPrefix)
-	digits := pos
-	if d.keyPad && d.keyWidth == 8 && value < 100_000_000 {
-		scanWriteFixedUint8(out[pos:], uint32(value))
-		pos += 8
-	} else if value < 1_000_000 {
-		pos += scanWriteCanonicalUint6(out[pos:], uint64(value))
-	} else {
-		pos = len(strconv.AppendUint(out[:pos], uint64(value), 10))
-	}
-	if d.keyPad && d.keyWidth != 8 {
-		width := int(d.keyWidth)
-		n := pos - digits
-		if n > width {
-			return out[:start], false
-		}
-		if n < width {
-			gap := width - n
-			copy(out[digits+gap:pos+gap], out[digits:pos])
-			for at := digits; at < digits+gap; at++ {
-				out[at] = '0'
-			}
-			pos += gap
-		}
+	var ok bool
+	if pos, ok = scanAppendPaddedUint(out, pos, value, boolByte(d.keyPad), d.keyWidth); !ok {
+		return out[:start], false
 	}
 	pos += scanBlitBytes(out[pos:], d.keySuffix)
 	return out[:pos], true
+}
+
+func boolByte(b bool) uint8 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // skipValue advances sequential stream state for one row without rendering its

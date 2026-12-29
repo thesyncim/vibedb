@@ -9,7 +9,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibemem/memlife"
 )
@@ -96,12 +95,8 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 
 	// Copy PKs first and verify intra-batch / cross-batch ordering.
 	pkCB := &cols[s.emitted[s.pkHole].inputIdx]
-	if pkCB.NullCount > 0 {
-		for r := range rows {
-			if pkCB.IsNull(r) {
-				return fmt.Errorf("null value in column %q violates not-null constraint", s.emitted[s.pkHole].jsonKey)
-			}
-		}
+	if err := checkCopyColumnNotNull(pkCB, rows, s.emitted[s.pkHole].jsonKey, ""); err != nil {
+		return err
 	}
 	pkSlice := pkCB.Ints[:rows]
 	batchAsc := true
@@ -250,38 +245,12 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 					offs[r+1] = uint32(len(data))
 					continue
 				}
-				raw := cb.BytesAt(r)
-				if cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
-					var err error
-					if raw, err = cm.typed.cutText(raw); err != nil {
-						s.spareChunks = append(s.spareChunks, chunk)
-						rollback()
-						return err
-					}
-				}
-				if cm.typed.kind == typedNone || cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
-					data = appendJSONStringBytes(data, raw)
-				} else {
-					fastTS := false
-					if cm.typed.kind == typedTimestamp || cm.typed.kind == typedTimestampTZ {
-						if out, ok := appendFastCanonicalTimestamp27(s.valBuf[:0], raw, cm.typed.kind == typedTimestampTZ); ok {
-							s.valBuf = out
-							data = append(data, '"')
-							data = append(data, s.valBuf...)
-							data = append(data, '"')
-							fastTS = true
-						}
-					}
-					if !fastTS {
-						var err error
-						s.valBuf, err = appendCanonicalTypedText(s.valBuf[:0], &cm.typed, byteview.String(raw), s.now)
-						if err != nil {
-							s.spareChunks = append(s.spareChunks, chunk)
-							rollback()
-							return err
-						}
-						data = appendJSONStringBytes(data, s.valBuf)
-					}
+				var err error
+				data, s.valBuf, _, err = appendCopyBytesJSON(data, s.valBuf, cb.BytesAt(r), &cm.typed, s.now)
+				if err != nil {
+					s.spareChunks = append(s.spareChunks, chunk)
+					rollback()
+					return err
 				}
 				offs[r+1] = uint32(len(data))
 			}
@@ -836,15 +805,8 @@ func (state *txTable) materializeCopyBulkSlab() error {
 		state.copySorted = true
 		state.copyBulk = true
 	} else {
-		set := state.writes.spill
-		for r := range s.rows {
-			ks := byteview.String(keyArena[keyOffs[r]:keyOffs[r+1]])
-			doc := docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
-			if _, existed, err := set.put(ks, doc, false, false, rev); err != nil {
-				return err
-			} else if !existed {
-				state.writes.delta++
-			}
+		if err := state.stageCopySpill(keyArena, docArena, keyOffs, docOffs, s.rows, rev); err != nil {
+			return err
 		}
 		state.copySorted = false
 	}

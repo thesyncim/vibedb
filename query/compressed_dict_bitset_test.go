@@ -3,65 +3,10 @@ package query
 import (
 	"fmt"
 	"math"
-	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
-
-func TestCDEDictBitsetEdgeCases(t *testing.T) {
-	for _, card := range []int{8, 50, 64, 130} {
-		rows := 1024
-		raw := make([][]byte, rows)
-		vals := make([]int64, rows)
-		nulls := make([]uint8, rows)
-		for i := range rows {
-			if i%31 == 0 {
-				nulls[i] = 1
-				continue
-			}
-			id := (i * 13) % card
-			if id%4 == 0 {
-				raw[i] = []byte(fmt.Sprintf("svc-%03d-err-timeout", id))
-			} else {
-				raw[i] = []byte(fmt.Sprintf("svc-%03d-ok", id))
-			}
-			vals[i] = int64((i%200)-100) * 17
-		}
-		var dc CDEDictColumn
-		if err := dc.Encode(raw, nulls); err != nil {
-			t.Fatal(err)
-		}
-		var sc CDEDictFilterScratch
-		if err := dc.PrepareLike([]byte("%err-timeout"), &sc); err != nil {
-			t.Fatal(err)
-		}
-		var wantCnt uint64
-		var wantSum CDEInt128
-		var wantIdx []uint32
-		for i := range rows {
-			if nulls[i] != 0 {
-				continue
-			}
-			if cdeMatchLikeGeneric(raw[i], []byte("%err-timeout")) {
-				wantCnt++
-				wantSum = wantSum.AddInt64(vals[i])
-				wantIdx = append(wantIdx, uint32(i))
-			}
-		}
-		if got := dc.CountMatching(&sc); got != wantCnt {
-			t.Fatalf("card=%d count=%d want=%d", card, got, wantCnt)
-		}
-		gotSum, gotCnt, err := dc.SumMatchingI64(vals, &sc)
-		if err != nil || gotCnt != wantCnt || !gotSum.Equal(wantSum) {
-			t.Fatalf("card=%d sum=(%v,%d,%v) want=(%v,%d)", card, gotSum, gotCnt, err, wantSum, wantCnt)
-		}
-		dst := make([]uint32, 0, rows)
-		if gotIdx := dc.FilterRowIndicesInto(dst, &sc); !slices.Equal(gotIdx, wantIdx) {
-			t.Fatalf("card=%d indices mismatch: got=%d want=%d", card, len(gotIdx), len(wantIdx))
-		}
-	}
-}
 
 func TestEvalLocalColumnBlockDictFilterSumEdgeCases(t *testing.T) {
 	// Non-power-of-2 cardinality (50) exercises orCodes >= cardU exact fallback.
@@ -109,43 +54,5 @@ func TestEvalLocalColumnBlockDictFilterSumEdgeCases(t *testing.T) {
 	ovVB := storeio.ColumnBlock{Kind: storeio.ColumnBlockInts, Count: ovRows, Ints: ovVals}
 	if _, ok := EvalLocalColumnBlockDictFilterSum(&ovFB, ovRows, "svc-1", true, []*storeio.ColumnBlock{&ovVB}, sums[:]); ok {
 		t.Fatal("expected ok=false on adversarial mid-chunk overflow")
-	}
-}
-
-func TestCompiledFSSTLikeSymHasPatBytePartialOverlap(t *testing.T) {
-	rows := [][]byte{
-		[]byte("aaaxaaab"),
-		[]byte("aabaaab"),
-		[]byte("aaab"),
-		[]byte("zzzaaazzzab"),
-		[]byte("aaacccaaab"),
-		[]byte("ababaababab"),
-		[]byte("aaaaaaaaab"),
-	}
-	var col CDEFSSTColumn
-	if err := col.Encode(rows, nil); err != nil {
-		t.Fatal(err)
-	}
-	var sc CompressedLikeScratch
-	for _, pat := range []string{"%aaab%", "%abab%", "%zzzab%", "%aaac%", "%AAAAAB%"} {
-		for _, ins := range []bool{false, true} {
-			comp, err := col.CompileLike(pat, ins)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := comp.ScanIndicesInto(&col, nil, &sc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var want []uint32
-			for i, r := range rows {
-				if likeMatchBytes(pat, r, ins) {
-					want = append(want, uint32(i))
-				}
-			}
-			if !slices.Equal(got, want) {
-				t.Fatalf("pat=%q ins=%v got=%v want=%v", pat, ins, got, want)
-			}
-		}
 	}
 }

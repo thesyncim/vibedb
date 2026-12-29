@@ -2,6 +2,7 @@ package durable
 
 import (
 	"errors"
+	"math/rand/v2"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -208,9 +209,7 @@ type tinPinStripe struct {
 var _ [128]byte = [unsafe.Sizeof(tinPinStripe{})]byte{}
 
 func tinPinStripeHint() uint32 {
-	var marker byte
-	address := uintptr(unsafe.Pointer(&marker))
-	return uint32(((uint64(address)>>4)*0x9e3779b97f4a7c15)>>60) & tinPinStripeMask
+	return rand.Uint32() & tinPinStripeMask
 }
 
 // tinSnapshotPin is a snapshot's hold on the one build it exposes: the

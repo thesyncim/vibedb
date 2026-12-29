@@ -79,7 +79,7 @@ func TestVisitPrimaryLeafSelectedPostingRowsMatchesFilteredFullVisit(t *testing.
 				page, unifiedTestStoreID(), 0,
 			)
 			if !ok {
-				t.Fatal("AdmittedCommonPrimaryUnifiedLeaf")
+				t.Fatal("AdmittedCompactPrimaryStripe")
 			}
 			for slot := 0; slot < CommonPrimaryLeafWideSlots; slot++ {
 				if _, occupied := view.RankAtSlot(uint8(slot)); !occupied {

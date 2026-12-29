@@ -1,6 +1,10 @@
-package query
+package olapbench
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/query"
+)
 
 const (
 	// VecVMVectorLen is the L1d-resident register vector width (8 KiB per int64/float64 column).
@@ -82,7 +86,7 @@ type VecInstr struct {
 	Dst   uint8
 	SrcA  uint8
 	SrcB  uint8
-	Cmp   VecCmpOp
+	Cmp   query.VecCmpOp
 	Flags uint8
 	Aux   uint16
 	Imm   int64
@@ -430,43 +434,27 @@ func vecIsNull(nulls []uint64, absRow int) bool {
 	return nulls != nil && (nulls[absRow>>6]>>(uint(absRow)&63))&1 != 0
 }
 
-func vecCmpI64(op VecCmpOp, a, b int64) bool {
+func vecCmpOrdered[T int64 | float64](op query.VecCmpOp, a, b T) bool {
 	switch op {
-	case VecCmpEQ:
+	case query.VecCmpEQ:
 		return a == b
-	case VecCmpNE:
+	case query.VecCmpNE:
 		return a != b
-	case VecCmpLT:
+	case query.VecCmpLT:
 		return a < b
-	case VecCmpLE:
+	case query.VecCmpLE:
 		return a <= b
-	case VecCmpGT:
+	case query.VecCmpGT:
 		return a > b
-	case VecCmpGE:
+	case query.VecCmpGE:
 		return a >= b
 	default:
 		return false
 	}
 }
 
-func vecCmpF64(op VecCmpOp, a, b float64) bool {
-	switch op {
-	case VecCmpEQ:
-		return a == b
-	case VecCmpNE:
-		return a != b
-	case VecCmpLT:
-		return a < b
-	case VecCmpLE:
-		return a <= b
-	case VecCmpGT:
-		return a > b
-	case VecCmpGE:
-		return a >= b
-	default:
-		return false
-	}
-}
+func vecCmpI64(op query.VecCmpOp, a, b int64) bool   { return vecCmpOrdered(op, a, b) }
+func vecCmpF64(op query.VecCmpOp, a, b float64) bool { return vecCmpOrdered(op, a, b) }
 
 func vecBoolU64(b bool) uint64 {
 	if b {

@@ -58,6 +58,88 @@ func (c *Table) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) error 
 	return c.PutColumnarBatches(keys, single[:])
 }
 
+func (c *Table) forEachColumnarTabletChunkLocked(
+	sortedKeys [][]byte,
+	shouldHalve func(error) bool,
+	apply func(state *fileStoreState, path *filePrimaryMutationPath, idx, subEnd int) error,
+) error {
+	idx := 0
+	chunkLimit := len(sortedKeys)
+	for idx < len(sortedKeys) {
+		state := c.state.Load()
+		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+			return storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		router := c.primaryRouter.Load()
+		if router == nil {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		route, ok := router.Route(sortedKeys[idx])
+		if !ok {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		var path filePrimaryMutationPath
+		if err := c.acquirePrimaryRoutingPath(&path, state, sortedKeys[idx], route); err != nil {
+			return err
+		}
+		tabletID := path.tabletID()
+		endIdx := idx + 1
+		for endIdx < len(sortedKeys) {
+			r, rOK := router.Route(sortedKeys[endIdx])
+			if !rOK {
+				path.Release()
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			tid, _, okSplit := storeio.SplitTabletLocalIdentityBucket(uint32(r.Bucket))
+			if !okSplit || tid != tabletID {
+				break
+			}
+			endIdx++
+		}
+		subEnd := min(endIdx, idx+chunkLimit)
+		err := apply(state, &path, idx, subEnd)
+		if shouldHalve(err) {
+			path.Release()
+			if subEnd-idx > 1 {
+				chunkLimit = (subEnd - idx) / 2
+				continue
+			}
+			return err
+		}
+		if errors.Is(err, ErrPrimaryMacroSplitRequired) || errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
+			current, enumErr := c.enumeratePathTabletLeaves(&path)
+			if enumErr != nil {
+				path.Release()
+				return enumErr
+			}
+			if len(current) >= 2 {
+				splitErr := c.structuralSplitColumnarMacroTablet(state, &path, current)
+				path.Release()
+				if splitErr != nil {
+					return splitErr
+				}
+				continue
+			}
+			path.Release()
+			if subEnd-idx > 1 {
+				chunkLimit = (subEnd - idx) / 2
+				continue
+			}
+			return err
+		}
+		path.Release()
+		if err != nil {
+			return err
+		}
+		idx = subEnd
+		if chunkLimit < len(sortedKeys) {
+			chunkLimit = min(len(sortedKeys), max(chunkLimit*2, 1))
+		}
+	}
+	c.reclaimTrailingSpaceLocked()
+	return nil
+}
+
 // PutColumnarBatches upserts multiple typed column batches in bulk directly
 // into on-disk "VCSB" columnar primary leaves, packing multiple full 64 KiB
 // leaves per atomic COW structural transaction and avoiding rewrites of
@@ -137,104 +219,17 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 		return err
 	}
 
-	// Apply incoming keys grouped by tablet so multi-tablet tables work
-	// cleanly with one atomic structural transaction per affected tablet.
-	// When a tablet reaches its local-ID or anchor-page ceiling, automatically
-	// macro-split it into two balanced tablets and re-route remaining keys.
-	idx := 0
-	chunkLimit := len(sortedKeys)
-	for idx < len(sortedKeys) {
-		state := c.state.Load()
-		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-			return storeio.ErrGlobalTabletCatalogCorrupt
-		}
-		router := c.primaryRouter.Load()
-		if router == nil {
-			return storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		firstKey := sortedKeys[idx]
-		route, ok := router.Route(firstKey)
-		if !ok {
-			return storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		var path filePrimaryMutationPath
-		if err := c.acquirePrimaryRoutingPath(&path, state, firstKey, route); err != nil {
-			return err
-		}
-		tabletID := path.tabletID()
-
-		// Find how many consecutive sortedKeys belong to this tablet.
-		endIdx := idx + 1
-		for endIdx < len(sortedKeys) {
-			r, rOK := router.Route(sortedKeys[endIdx])
-			if !rOK {
-				path.Release()
-				return storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			tid, _, okSplit := storeio.SplitTabletLocalIdentityBucket(uint32(r.Bucket))
-			if !okSplit || tid != tabletID {
-				break
-			}
-			endIdx++
-		}
-		subEnd := min(endIdx, idx+chunkLimit)
-
-		err := c.putColumnarTabletLocked(
-			state, &path,
-			sortedKeys[idx:subEnd],
-			sortedOrder.from(idx),
-			&src,
-		)
-		// Each chunk is one structural transaction over an empty buffered
-		// window, so a chunk the cache cannot place (no zone left for its next
-		// extent) is relieved the same way as one over the page limit: a half
-		// chunk stages about half the extents.
-		if errors.Is(err, storeio.ErrTooManyPages) || errors.Is(err, errColumnarChunkTooLarge) ||
-			errors.Is(err, storeio.ErrPageCachePinned) {
-			path.Release()
-			if subEnd-idx > 1 {
-				chunkLimit = (subEnd - idx) / 2
-				continue
-			}
-			return err
-		}
-		if errors.Is(err, ErrPrimaryMacroSplitRequired) ||
-			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
-			current, enumErr := c.enumeratePathTabletLeaves(&path)
-			if enumErr != nil {
-				path.Release()
-				return enumErr
-			}
-			if len(current) >= 2 {
-				splitErr := c.structuralSplitColumnarMacroTablet(state, &path, current)
-				path.Release()
-				if splitErr != nil {
-					return splitErr
-				}
-				continue
-			}
-			path.Release()
-			// Tablet has only 1 leaf yet this chunk produced more leaves than
-			// fit in a single tablet; halve the chunk so the first half commits
-			// and populates >= 2 leaves that can then macro-split cleanly.
-			if subEnd-idx > 1 {
-				chunkLimit = (subEnd - idx) / 2
-				continue
-			}
-			return err
-		}
-		path.Release()
-		if err != nil {
-			return err
-		}
-		idx = subEnd
-		if chunkLimit < len(sortedKeys) {
-			chunkLimit = min(len(sortedKeys), max(chunkLimit*2, 1))
-		}
-	}
-
-	c.reclaimTrailingSpaceLocked()
-	return nil
+	// Apply incoming keys grouped by tablet so multi-tablet tables work cleanly.
+	return c.forEachColumnarTabletChunkLocked(
+		sortedKeys,
+		func(err error) bool {
+			return errors.Is(err, storeio.ErrTooManyPages) || errors.Is(err, errColumnarChunkTooLarge) ||
+				errors.Is(err, storeio.ErrPageCachePinned)
+		},
+		func(state *fileStoreState, path *filePrimaryMutationPath, idx, subEnd int) error {
+			return c.putColumnarTabletLocked(state, path, sortedKeys[idx:subEnd], sortedOrder.from(idx), &src)
+		},
+	)
 }
 
 // Sorted input maps directly into the caller's batches. Only unsorted

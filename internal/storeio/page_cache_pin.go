@@ -444,19 +444,7 @@ func (c *PageCache) rebuildTableLocked() {
 	for index := range c.table {
 		c.table[index].Store(cacheTableEmpty)
 	}
-	c.tombs = 0
-	c.tableLive = 0
-	for index := range c.frameHigh {
-		frame := c.residentFrame(index)
-		if frame == nil {
-			continue
-		}
-		state := frame.state.Load()
-		if state == pageCacheLoading || state == pageCacheReady {
-			c.insertTableSlotLocked(cacheKeyHash(frame.loadKey()), index)
-			c.tableLive++
-		}
-	}
+	c.repopulateTableLocked()
 }
 
 func cacheKeyHash(key pageCacheKey) uint64 {

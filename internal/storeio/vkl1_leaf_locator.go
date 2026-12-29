@@ -218,31 +218,31 @@ func (m *vkl1LeafModel) mapFrontKey(key []byte) (uint64, bool) {
 	return vkl1PackWindow(tail), true
 }
 
-func readFrontRestartKey(data []byte, block int) ([]byte, bool) {
+func readRestartUvarint(data []byte, block int) (val uint64, next int, ok bool) {
 	off := block * 4
 	if off+4 > len(data) {
-		return nil, false
+		return 0, 0, false
 	}
 	cursor := int(binary.LittleEndian.Uint32(data[off:]))
 	if cursor < 0 || cursor >= len(data) {
-		return nil, false
+		return 0, 0, false
 	}
-	var length int
 	if b := data[cursor]; b < 0x80 {
-		length = int(b)
-		cursor++
-	} else {
-		l, n, ok := readCompactUvarint(data[cursor:])
-		if !ok || l > uint64(len(data)-cursor-n) {
-			return nil, false
-		}
-		length = int(l)
-		cursor += n
+		return uint64(b), cursor + 1, true
 	}
-	if length > len(data)-cursor {
+	l, n, valid := readCompactUvarint(data[cursor:])
+	if !valid {
+		return 0, 0, false
+	}
+	return l, cursor + n, true
+}
+
+func readFrontRestartKey(data []byte, block int) ([]byte, bool) {
+	l, cursor, ok := readRestartUvarint(data, block)
+	if !ok || l > uint64(len(data)-cursor) {
 		return nil, false
 	}
-	return data[cursor : cursor+length], true
+	return data[cursor : cursor+int(l)], true
 }
 
 func compareFrontRestartKey(data []byte, block int, key []byte) (int, bool) {
@@ -394,31 +394,15 @@ func vkl1EncodeAlphabetPacked(data []byte, dataBits, bitPos, length, symWidth in
 }
 
 func vkl1ReadAlphaRestartMeta(data []byte, rows, block int) (base uint64, lengthWidth, lengthBytes, headerEnd, bitPos int, firstLen int, ok bool) {
-	off := block * 4
-	if off+4 > len(data) {
+	var next int
+	base, next, ok = readRestartUvarint(data, block)
+	if !ok || next >= len(data) {
 		return 0, 0, 0, 0, 0, 0, false
 	}
-	cursor := int(binary.LittleEndian.Uint32(data[off:]))
-	if cursor < 0 || cursor >= len(data) {
-		return 0, 0, 0, 0, 0, 0, false
-	}
-	var n int
-	if b := data[cursor]; b < 0x80 {
-		base = uint64(b)
-		n = 1
-	} else {
-		base, n, ok = readCompactUvarint(data[cursor:])
-		if !ok {
-			return 0, 0, 0, 0, 0, 0, false
-		}
-	}
-	if cursor+n >= len(data) {
-		return 0, 0, 0, 0, 0, 0, false
-	}
-	lengthWidth = int(data[cursor+n])
+	lengthWidth = int(data[next])
 	rowsInBlock := min(compactStreamRestart, rows-block*compactStreamRestart)
 	lengthBytes = (rowsInBlock*lengthWidth + 7) / 8
-	headerEnd = cursor + n + 1
+	headerEnd = next + 1
 	if lengthBytes > len(data)-headerEnd {
 		return 0, 0, 0, 0, 0, 0, false
 	}

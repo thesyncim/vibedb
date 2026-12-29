@@ -2,13 +2,16 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // CopyColumnKind identifies the physical slab layout for one bulk COPY column.
@@ -239,13 +242,9 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	}
 
 	// Sort columns strictly ascending by JSON key name for canonical JSON emission.
-	for i := 1; i < len(colMeta); i++ {
-		j := i
-		for j > 0 && colMeta[j-1].jsonKey > colMeta[j].jsonKey {
-			colMeta[j-1], colMeta[j] = colMeta[j], colMeta[j-1]
-			j--
-		}
-	}
+	slices.SortFunc(colMeta, func(a, b copyBulkColMeta) int {
+		return strings.Compare(a.jsonKey, b.jsonKey)
+	})
 	pkPos := -1
 	for i := range colMeta {
 		if colMeta[i].isPK {
@@ -436,4 +435,56 @@ func (t *tx) copyTableLocked(layout transactionTableLayout, withSnapshot bool) (
 	state.statementRevision = state.conflictRevision
 	t.tables.set(layout.name, state)
 	return state, nil
+}
+
+// checkCopyColumnNotNull validates that a non-nullable CopyColumnBatch has no
+// NULL bits set across [0, rows). Pass an empty tableName to omit the relation
+// suffix in the error message.
+func checkCopyColumnNotNull(cb *CopyColumnBatch, rows int, colName, tableName string) error {
+	if cb.NullCount == 0 {
+		return nil
+	}
+	for r := range rows {
+		if cb.IsNull(r) {
+			if tableName == "" {
+				return fmt.Errorf("null value in column %q violates not-null constraint", colName)
+			}
+			return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", colName, tableName)
+		}
+	}
+	return nil
+}
+
+func appendOrderedCopyPKNumber(dst, nb []byte, maxKeyBytes int) ([]byte, error) {
+	if sz, ok := orderedkey.NumberEncodedSize(nb); !ok || sz > maxKeyBytes {
+		return dst, durable.ErrKeyTooLarge
+	}
+	dst, _ = orderedkey.AppendNumber(dst, nb, orderedkey.Ascending)
+	return dst, nil
+}
+
+func appendOrderedCopyPKBytes(dst, raw []byte, maxKeyBytes int) ([]byte, error) {
+	if len(raw)+2 > maxKeyBytes {
+		return dst, durable.ErrKeyTooLarge
+	}
+	start := len(dst)
+	dst, _ = orderedkey.AppendString(dst, raw, orderedkey.Ascending)
+	if len(dst)-start > maxKeyBytes {
+		return dst, durable.ErrKeyTooLarge
+	}
+	return dst, nil
+}
+
+func (state *txTable) stageCopySpill(keyArena, docArena []byte, keyOffs, docOffs []uint32, rows int, rev uint64) error {
+	set := state.writes.spill
+	for r := range rows {
+		ks := byteview.String(keyArena[keyOffs[r]:keyOffs[r+1]])
+		doc := docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
+		if _, existed, err := set.put(ks, doc, false, false, rev); err != nil {
+			return err
+		} else if !existed {
+			state.writes.delta++
+		}
+	}
+	return nil
 }

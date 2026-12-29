@@ -567,21 +567,41 @@ func (ws *ingestWorkspace) headBefore(upper []byte) bool {
 	return ws.headOK && (upper == nil || bytes.Compare(ws.headKey, upper) < 0)
 }
 
+func (ws *ingestWorkspace) nextKey() []byte {
+	if ws.pendingSpans() != 0 {
+		s := ws.firstSpan()
+		return ws.arena[s.keyStart:s.keyEnd]
+	}
+	return ws.headKey
+}
+
+// acquireIngestTabletPath resolves first, acquires the routing path, and
+// enumerates its tablet leaves, leaving the path pinned on success.
+func (c *Table) acquireIngestTabletPath(
+	path *filePrimaryMutationPath, state *fileStoreState, first []byte,
+) ([]structuralLeaf, storeio.ResidentPrimaryRoute, error) {
+	route, err := c.currentPrimaryResidentRoute(state, first)
+	if err != nil {
+		return nil, storeio.ResidentPrimaryRoute{}, err
+	}
+	if err := c.acquirePrimaryRoutingPath(path, state, first, route); err != nil {
+		return nil, storeio.ResidentPrimaryRoute{}, err
+	}
+	current, err := c.enumeratePathTabletLeaves(path)
+	if err != nil {
+		path.Release()
+		return nil, storeio.ResidentPrimaryRoute{}, err
+	}
+	return current, route, nil
+}
+
 // acquireIngestPath leaves the path pinned on success. A retry resolves
 // the key again because the tablet layout may have changed.
 func (c *Table) acquireIngestPath(
 	ws *ingestWorkspace, path *filePrimaryMutationPath, state *fileStoreState, first []byte,
 ) ([]structuralLeaf, int, error) {
-	route, err := c.currentPrimaryResidentRoute(state, first)
+	current, route, err := c.acquireIngestTabletPath(path, state, first)
 	if err != nil {
-		return nil, 0, err
-	}
-	if err := c.acquirePrimaryRoutingPath(path, state, first, route); err != nil {
-		return nil, 0, err
-	}
-	current, err := c.enumeratePathTabletLeaves(path)
-	if err != nil {
-		path.Release()
 		return nil, 0, err
 	}
 	start := structuralIndexOfBucket(current, route.Bucket)
@@ -638,11 +658,7 @@ func (c *Table) ingestStep(ws *ingestWorkspace) error {
 	if state == nil {
 		return ErrClosed
 	}
-	first := ws.headKey
-	if ws.pendingSpans() != 0 {
-		s := ws.firstSpan()
-		first = ws.arena[s.keyStart:s.keyEnd]
-	}
+	first := ws.nextKey()
 	var path filePrimaryMutationPath
 	current, start, err := c.acquireIngestPath(ws, &path, state, first)
 	if err != nil {

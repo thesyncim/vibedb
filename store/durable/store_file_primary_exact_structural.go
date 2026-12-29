@@ -213,6 +213,21 @@ func (e *primaryExactEpoch) releaseStructural() {
 // not fit the current overlay window (no checkpoint can run mid-transaction).
 // Every record is absolute and non-rebased, so the resolved index is identical
 // to the rebuild output and the fold stays escalation-free.
+func (c *Table) structuralBucketContributionPair(
+	bucket storeio.BucketID,
+) (oldLive [4]uint64, oldByIndex []exactBucketIndexContribution, newLive [4]uint64, newByIndex []exactBucketIndexContribution, hasOld, hasNew bool) {
+	if old := c.structuralExactOld[bucket]; old != nil {
+		oldLive, oldByIndex, hasOld = old.live, old.byIndex, true
+	}
+	if fresh, ok := c.structuralExactReencoded[bucket]; ok {
+		hasNew = true
+		if fresh != nil {
+			newLive, newByIndex = fresh.live, fresh.byIndex
+		}
+	}
+	return
+}
+
 func (c *Table) prepareStructuralExactDirtyLocked(
 	generation uint64,
 ) (prepared primaryExactPrepared, ok bool, err error) {
@@ -230,22 +245,11 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 	slices.Sort(affected)
 	var cost exactDiffCost
 	for _, bucket := range affected {
-		var oldLive [4]uint64
-		var oldByIndex []exactBucketIndexContribution
-		if old := c.structuralExactOld[bucket]; old != nil {
-			oldLive, oldByIndex = old.live, old.byIndex
-		} else if _, reencoded := c.structuralExactReencoded[bucket]; reencoded {
-			// A re-encoded bucket without a captured old is a fresh tile
-			// set with no base state to retract: diff against empty.
-		} else {
+		oldLive, oldByIndex, newLive, newByIndex, hasOld, hasNew := c.structuralBucketContributionPair(bucket)
+		if !hasOld && !hasNew {
 			// A removed bucket without a captured old may still hold
 			// postings the diff cannot see: keep the full rebuild.
 			return primaryExactPrepared{}, false, nil
-		}
-		var newLive [4]uint64
-		var newByIndex []exactBucketIndexContribution
-		if new := c.structuralExactReencoded[bucket]; new != nil {
-			newLive, newByIndex = new.live, new.byIndex
 		}
 		cost.add(countExactContributionDiff(
 			oldLive, newLive, oldByIndex, newByIndex,
@@ -257,14 +261,7 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 	if cost == (exactDiffCost{}) && epoch.overlayEmpty() && c.state.Load().root.ExactIndexRoot != (storeio.PageRef{}) {
 		return primaryExactPrepared{}, true, nil
 	}
-	prepared = primaryExactPrepared{
-		active:         true,
-		gen:            generation,
-		termLinks:      c.exactTermLinkScratch[:0],
-		tileLinks:      c.exactTileLinkScratch[:0],
-		termRecordMark: epoch.termRecordN,
-		tileRecordMark: epoch.tileRecordN,
-	}
+	prepared = c.beginPrimaryExactPrepared(epoch, generation)
 	if !cost.fitsExactWindowRoom(epoch.windowRoom()) {
 		return primaryExactPrepared{}, false, nil
 	}
@@ -273,16 +270,7 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 		epoch = scratch
 	}
 	for _, bucket := range affected {
-		var oldLive [4]uint64
-		var oldByIndex []exactBucketIndexContribution
-		if old := c.structuralExactOld[bucket]; old != nil {
-			oldLive, oldByIndex = old.live, old.byIndex
-		}
-		var newLive [4]uint64
-		var newByIndex []exactBucketIndexContribution
-		if new := c.structuralExactReencoded[bucket]; new != nil {
-			newLive, newByIndex = new.live, new.byIndex
-		}
+		oldLive, oldByIndex, newLive, newByIndex, _, _ := c.structuralBucketContributionPair(bucket)
 		if !c.emitExactContributionDiff(
 			epoch, &prepared, oldLive, oldByIndex,
 			newLive, newByIndex, bucket, generation,
@@ -613,20 +601,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 			Catalog: catalogRef, LeafCount: uint32(len(staged)),
 		}
 	}
-	rootPage, err := sink.Allocate(storeio.PagePrimaryExactRoot, pageSize, 0)
-	if err != nil {
-		return storeio.PageRef{}, err
-	}
-	if _, err := storeio.EncodePrimaryExactRootPage(
-		rootPage.Bytes(), c.storeID, generation, rootPage.Ref().LogicalID,
-		rootEntries,
-	); err != nil {
-		return storeio.PageRef{}, err
-	}
-	if err := rootPage.Stage(); err != nil {
-		return storeio.PageRef{}, err
-	}
-	return rootPage.Ref(), nil
+	return stagePrimaryExactRootPage(sink, c.storeID, generation, pageSize, rootEntries)
 }
 
 // clonePrimaryExactResidentsForStaging makes a metadata-private copy of an

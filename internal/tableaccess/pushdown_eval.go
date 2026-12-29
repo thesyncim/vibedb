@@ -166,129 +166,57 @@ func matchIntOp(op Op, v, ival int64) bool {
 // canonical <=18-digit integers are parsed and compared in registers without
 // materializing a column buffer, and non-canonical cells fall back inline.
 func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
-	n := hi - lo
 	col := &p.columns[t.col]
 	colName := col.name
 	op := t.op
 	ival := t.ival
 	out := dst
-	if len(b.views) != 0 {
-		views := b.views
-		if sel == nil {
-			for r := 0; r < n; r++ {
-				doc := views[2*(lo+r)+1]
-				val, found, ok := topField(doc, colName)
-				if ok {
-					if !found {
-						continue
-					}
-					if v, fastOK := parseFastInt64(val); fastOK {
-						if matchIntOp(op, v, ival) {
-							out = append(out, uint16(r))
-						}
-						continue
-					}
-					if e.compare(t, vibejson.RawValue{Src: val}) {
-						out = append(out, uint16(r))
-					}
-					continue
-				}
-				raw, has, err := col.pointer.GetRaw(doc)
-				if err != nil {
-					return nil, fmt.Errorf("tableaccess: row %q: %w", views[2*(lo+r)], err)
-				}
-				if has && e.compare(t, raw) {
-					out = append(out, uint16(r))
-				}
-			}
-		} else {
-			for _, rs := range sel {
-				row := lo + int(rs)
-				doc := views[2*row+1]
-				val, found, ok := topField(doc, colName)
-				if ok {
-					if !found {
-						continue
-					}
-					if v, fastOK := parseFastInt64(val); fastOK {
-						if matchIntOp(op, v, ival) {
-							out = append(out, rs)
-						}
-						continue
-					}
-					if e.compare(t, vibejson.RawValue{Src: val}) {
-						out = append(out, rs)
-					}
-					continue
-				}
-				raw, has, err := col.pointer.GetRaw(doc)
-				if err != nil {
-					return nil, fmt.Errorf("tableaccess: row %q: %w", views[2*row], err)
-				}
-				if has && e.compare(t, raw) {
-					out = append(out, rs)
-				}
-			}
-		}
-		return out, nil
-	}
-	data := b.data
-	off := b.off
+	isViews := len(b.views) != 0
+	var count int
 	if sel == nil {
-		for r := 0; r < n; r++ {
-			row := lo + r
-			doc := data[off[3*row+1]:off[3*row+2]]
-			val, found, ok := topField(doc, colName)
-			if ok {
-				if !found {
-					continue
-				}
-				if v, fastOK := parseFastInt64(val); fastOK {
-					if matchIntOp(op, v, ival) {
-						out = append(out, uint16(r))
-					}
-					continue
-				}
-				if e.compare(t, vibejson.RawValue{Src: val}) {
-					out = append(out, uint16(r))
-				}
+		count = hi - lo
+	} else {
+		count = len(sel)
+	}
+	for idx := 0; idx < count; idx++ {
+		var rs uint16
+		if sel == nil {
+			rs = uint16(idx)
+		} else {
+			rs = sel[idx]
+		}
+		row := lo + int(rs)
+		var doc []byte
+		if isViews {
+			doc = b.views[2*row+1]
+		} else {
+			doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
+		}
+		val, found, ok := topField(doc, colName)
+		if ok {
+			if !found {
 				continue
 			}
-			raw, has, err := col.pointer.GetRaw(doc)
-			if err != nil {
-				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
-			}
-			if has && e.compare(t, raw) {
-				out = append(out, uint16(r))
-			}
-		}
-	} else {
-		for _, rs := range sel {
-			row := lo + int(rs)
-			doc := data[off[3*row+1]:off[3*row+2]]
-			val, found, ok := topField(doc, colName)
-			if ok {
-				if !found {
-					continue
-				}
-				if v, fastOK := parseFastInt64(val); fastOK {
-					if matchIntOp(op, v, ival) {
-						out = append(out, rs)
-					}
-					continue
-				}
-				if e.compare(t, vibejson.RawValue{Src: val}) {
+			if v, fastOK := parseFastInt64(val); fastOK {
+				if matchIntOp(op, v, ival) {
 					out = append(out, rs)
 				}
 				continue
 			}
-			raw, has, err := col.pointer.GetRaw(doc)
-			if err != nil {
-				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
-			}
-			if has && e.compare(t, raw) {
+			if e.compare(t, vibejson.RawValue{Src: val}) {
 				out = append(out, rs)
 			}
+			continue
+		}
+		raw, has, err := col.pointer.GetRaw(doc)
+		if err != nil {
+			if isViews {
+				return nil, fmt.Errorf("tableaccess: row %q: %w", b.views[2*row], err)
+			}
+			return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
+		}
+		if has && e.compare(t, raw) {
+			out = append(out, rs)
 		}
 	}
 	return out, nil

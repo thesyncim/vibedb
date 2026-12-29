@@ -620,28 +620,27 @@ func discoveryColumnsVisit(t *sqldriver.TableInfo, fn func(pos int, path string,
 }
 
 func discoveryColumnPosition(t *sqldriver.TableInfo, path string) int {
-	pos := 1
-	foundPK := false
-	for i := range t.Columns {
-		cp := t.Columns[i].Path
-		if cp == path {
-			return pos
+	found := 0
+	discoveryColumnsVisit(t, func(pos int, p string, _ bool, _ sqlast.JSONType) {
+		if found == 0 && p == path {
+			found = pos
 		}
-		if cp == t.PrimaryKey {
-			foundPK = true
-		}
-		pos++
-	}
-	if !foundPK && t.PrimaryKey != "" {
-		if path == t.PrimaryKey {
-			return pos
-		}
-		pos++
-	}
-	if path == "/$doc" {
-		return pos
-	}
-	return 0
+	})
+	return found
+}
+
+var discoveryInt8Cols = map[string]bool{
+	"id": true, "oid": true, "indexrelid": true, "schemaid": true,
+	"majoroid": true, "position": true, "column_position": true,
+	"col_idx": true, "type_mod": true, "column_options": true,
+	"startup_time": true, "current_txid": true,
+}
+
+var discoveryBoolCols = map[string]bool{
+	"usesuper": true, "mandatory": true, "in_key": true,
+	"allow_connections": true, "table_with_oids": true,
+	"column_is_inherited": true, "column_is_dropped": true,
+	"nulls_not_distinct": true, "no_inherit": true,
 }
 
 func (shape *discoveryShape) resultColumns() []column {
@@ -657,10 +656,10 @@ func (shape *discoveryShape) resultColumns() []column {
 	// this adapter has no PostgreSQL transaction IDs.
 	for i := range cols {
 		n := cols[i].name
-		if strings.HasSuffix(n, "_id") || strings.HasSuffix(n, "_number") || n == "id" || n == "oid" || n == "indexrelid" || n == "schemaid" || n == "majoroid" || n == "position" || n == "column_position" || n == "col_idx" || n == "type_mod" || n == "column_options" || n == "startup_time" || n == "current_txid" {
+		if discoveryInt8Cols[n] || strings.HasSuffix(n, "_id") || strings.HasSuffix(n, "_number") {
 			cols[i].typ = typeInt8
 		}
-		if strings.HasPrefix(n, "is_") || strings.HasPrefix(n, "can_") || n == "usesuper" || n == "mandatory" || n == "in_key" || n == "allow_connections" || n == "table_with_oids" || n == "column_is_inherited" || n == "column_is_dropped" || n == "nulls_not_distinct" || n == "no_inherit" {
+		if discoveryBoolCols[n] || strings.HasPrefix(n, "is_") || strings.HasPrefix(n, "can_") {
 			cols[i].typ = typeBool
 		}
 	}
@@ -749,108 +748,67 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 			rows.set(r, shape.slot(kv[i]), kv[i+1])
 		}
 	}
+	eachTable := func(fn func(r int, t *sqldriver.TableInfo, oidStr string)) {
+		rows.reserve(len(a.tables))
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if !f.includes(t.Name) {
+				continue
+			}
+			oid, _ := a.oidByName(t.Name)
+			r := newRow()
+			if r < 0 {
+				break
+			}
+			fn(r, t, strconv.FormatUint(uint64(oid), 10))
+			if !finishRow(r) {
+				break
+			}
+		}
+	}
+	emitRow := func(kv ...string) {
+		if r := newRow(); r >= 0 {
+			setAll(r, kv...)
+			finishRow(r)
+		}
+	}
 	ownerStr := a.user
 	dbStr := a.database
 
 	switch shape.Name {
 	case "GoLand search path":
-		if r := newRow(); r >= 0 {
-			setAll(r, "a", dbStr, "b", "{public}")
-			finishRow(r)
-		}
+		emitRow("a", dbStr, "b", "{public}")
 	case "ServerStartupTime":
-		if r := newRow(); r >= 0 {
-			set(r, "startup_time", strconv.FormatInt((s.server.started.UnixMilli()+500)/1000, 10))
-			finishRow(r)
-		}
+		emitRow("startup_time", strconv.FormatInt((s.server.started.UnixMilli()+500)/1000, 10))
 	case "IsSuperUser":
-		if r := newRow(); r >= 0 {
-			set(r, "usesuper", "f")
-			finishRow(r)
-		}
+		emitRow("usesuper", "f")
 	case "ListDatabases":
-		if r := newRow(); r >= 0 {
-			setAll(r, "id", "1", "name", dbStr, "is_template", "f", "allow_connections", "t", "owner", ownerStr)
-			finishRow(r)
-		}
+		emitRow("id", "1", "name", dbStr, "is_template", "f", "allow_connections", "t", "owner", ownerStr)
 	case "ListSchemas":
-		if r := newRow(); r >= 0 {
-			setAll(r, "id", "2200", "name", "public", "owner", ownerStr)
-			finishRow(r)
-		}
+		emitRow("id", "2200", "name", "public", "owner", ownerStr)
 	case "StateNumber", "CurrentXid":
-		if r := newRow(); r >= 0 {
-			finishRow(r)
-		}
+		emitRow()
 	case "RetrieveTimeZones":
-		if r := newRow(); r >= 0 {
-			setAll(r, "name", "UTC", "is_dst", "f")
-			finishRow(r)
-		}
+		emitRow("name", "UTC", "is_dst", "f")
 	case "RetrieveAccessMethods":
-		if r := newRow(); r >= 0 {
-			setAll(r, "access_method_id", "9000", "access_method_name", "exact", "access_method_type", "i")
-			finishRow(r)
-		}
+		emitRow("access_method_id", "9000", "access_method_name", "exact", "access_method_type", "i")
 	case "RetrieveExistentAccessMethods":
-		if r := newRow(); r >= 0 {
-			set(r, "oid", "9000")
-			finishRow(r)
-		}
+		emitRow("oid", "9000")
 	case "RetrieveExistentTables":
 		sOID := shape.slot("oid")
-		rows.reserve(len(a.tables))
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if !f.includes(t.Name) {
-				continue
-			}
-			oid, _ := a.oidByName(t.Name)
-			r := newRow()
-			if r < 0 {
-				break
-			}
-			rows.set(r, sOID, strconv.FormatUint(uint64(oid), 10))
-			if !finishRow(r) {
-				break
-			}
-		}
+		eachTable(func(r int, _ *sqldriver.TableInfo, oidStr string) {
+			rows.set(r, sOID, oidStr)
+		})
 	case "RetrieveTables":
-		rows.reserve(len(a.tables))
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if !f.includes(t.Name) {
-				continue
-			}
-			oid, _ := a.oidByName(t.Name)
-			r := newRow()
-			if r < 0 {
-				break
-			}
-			setAll(r, "table_kind", "r", "table_name", t.Name, "table_id", strconv.FormatUint(uint64(oid), 10),
+		eachTable(func(r int, t *sqldriver.TableInfo, oidStr string) {
+			setAll(r, "table_kind", "r", "table_name", t.Name, "table_id", oidStr,
 				"table_with_oids", "f", "tablespace_id", "0", "persistence", "p",
 				"is_partition", "f", "am_id", "0", "owner", ownerStr)
-			if !finishRow(r) {
-				break
-			}
-		}
+		})
 	case "L1_ListAllExistentObjects", "L1_ListAllMajorNames":
-		rows.reserve(len(a.tables))
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if !f.includes(t.Name) {
-				continue
-			}
-			oid, _ := a.oidByName(t.Name)
-			r := newRow()
-			if r < 0 {
-				break
-			}
-			setAll(r, "oid", strconv.FormatUint(uint64(oid), 10), "schemaid", "2200", "kind", "r", "name", t.Name)
-			if !finishRow(r) {
-				break
-			}
-		}
+		eachTable(func(r int, t *sqldriver.TableInfo, oidStr string) {
+			setAll(r, "oid", oidStr, "schemaid", "2200", "kind", "r", "name", t.Name)
+		})
 	case "RetrieveColumns", "L1_RetrieveColumnNames":
 		rows.reserve(discoveryColHint(a.tables, f))
 		for ti := range a.tables {

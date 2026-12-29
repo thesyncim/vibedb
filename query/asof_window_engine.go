@@ -42,17 +42,30 @@ func nextPow2Deque(need int) int {
 
 func (sc *ASOFWindowScratch) ensureDeques(need int) (minQ, maxQ []int32, mask uint32) {
 	sz := nextPow2Deque(need)
-	if cap(sc.minQ) < sz {
-		sc.minQ = make([]int32, sz)
-	} else {
-		sc.minQ = sc.minQ[:sz]
-	}
-	if cap(sc.maxQ) < sz {
-		sc.maxQ = make([]int32, sz)
-	} else {
-		sc.maxQ = sc.maxQ[:sz]
-	}
+	sc.minQ = ensureSliceLen(sc.minQ, sz)
+	sc.maxQ = ensureSliceLen(sc.maxQ, sz)
 	return sc.minQ, sc.maxQ, uint32(sz - 1)
+}
+
+func dequePush(q []int32, head, tail, mask uint32, vals []int64, idx int32, v int64, isMax bool) uint32 {
+	if isMax {
+		for head != tail && vals[q[(tail-1)&mask]] <= v {
+			tail--
+		}
+	} else {
+		for head != tail && vals[q[(tail-1)&mask]] >= v {
+			tail--
+		}
+	}
+	q[tail&mask] = idx
+	return tail + 1
+}
+
+func asofMatchOrUnmatched(idx int, dist uint64, hasTol bool, tolU uint64) int32 {
+	if !hasTol || dist <= tolU {
+		return int32(idx)
+	}
+	return -1
 }
 
 // ASOFJoinInto executes an O(N + M) two-pointer ASOF LEFT JOIN over inputs
@@ -78,11 +91,7 @@ func ASOFJoinInto(
 	if n == 0 {
 		return dst[:0]
 	}
-	if cap(dst) < n {
-		dst = make([]int32, n)
-	} else {
-		dst = dst[:n]
-	}
+	dst = ensureSliceLen(dst, n)
 	m := len(rightTS)
 	if m == 0 {
 		for i := range n {
@@ -147,12 +156,10 @@ func asofMatchPartition(
 				r++
 			}
 			if r >= rStart {
-				if !hasTol || uint64(lts)-uint64(rightTS[r]) <= tolU {
-					dst[i] = int32(r)
-					continue
-				}
+				dst[i] = asofMatchOrUnmatched(r, uint64(lts)-uint64(rightTS[r]), hasTol, tolU)
+			} else {
+				dst[i] = -1
 			}
-			dst[i] = -1
 		}
 
 	case ASOFForward:
@@ -163,12 +170,10 @@ func asofMatchPartition(
 				r++
 			}
 			if r < rEnd {
-				if !hasTol || uint64(rightTS[r])-uint64(lts) <= tolU {
-					dst[i] = int32(r)
-					continue
-				}
+				dst[i] = asofMatchOrUnmatched(r, uint64(rightTS[r])-uint64(lts), hasTol, tolU)
+			} else {
+				dst[i] = -1
 			}
-			dst[i] = -1
 		}
 
 	case ASOFNearest:
@@ -178,42 +183,15 @@ func asofMatchPartition(
 			for r < rEnd && rightTS[r] <= lts {
 				r++
 			}
-			hasBack := r > rStart
-			hasFwd := r < rEnd
+			hasBack, hasFwd := r > rStart, r < rEnd
 			if !hasBack && !hasFwd {
 				dst[i] = -1
 				continue
 			}
-			if hasBack && hasFwd {
-				dBack := uint64(lts) - uint64(rightTS[r-1])
-				dFwd := uint64(rightTS[r]) - uint64(lts)
-				if dBack <= dFwd {
-					if !hasTol || dBack <= tolU {
-						dst[i] = int32(r - 1)
-					} else {
-						dst[i] = -1
-					}
-				} else {
-					if !hasTol || dFwd <= tolU {
-						dst[i] = int32(r)
-					} else {
-						dst[i] = -1
-					}
-				}
-				continue
-			}
-			if hasBack {
-				if !hasTol || uint64(lts)-uint64(rightTS[r-1]) <= tolU {
-					dst[i] = int32(r - 1)
-				} else {
-					dst[i] = -1
-				}
-				continue
-			}
-			if !hasTol || uint64(rightTS[r])-uint64(lts) <= tolU {
-				dst[i] = int32(r)
+			if hasBack && (!hasFwd || uint64(lts)-uint64(rightTS[r-1]) <= uint64(rightTS[r])-uint64(lts)) {
+				dst[i] = asofMatchOrUnmatched(r-1, uint64(lts)-uint64(rightTS[r-1]), hasTol, tolU)
 			} else {
-				dst[i] = -1
+				dst[i] = asofMatchOrUnmatched(r, uint64(rightTS[r])-uint64(lts), hasTol, tolU)
 			}
 		}
 	}
@@ -245,18 +223,10 @@ func SlidingMinMaxInto(
 		return minDst, maxDst
 	}
 	if wantMin {
-		if cap(minDst) < n {
-			minDst = make([]int64, n)
-		} else {
-			minDst = minDst[:n]
-		}
+		minDst = ensureSliceLen(minDst, n)
 	}
 	if wantMax {
-		if cap(maxDst) < n {
-			maxDst = make([]int64, n)
-		} else {
-			maxDst = maxDst[:n]
-		}
+		maxDst = ensureSliceLen(maxDst, n)
 	}
 	if width == 1 {
 		if wantMin {
@@ -286,22 +256,14 @@ func SlidingMinMaxInto(
 			for minHead != minTail && minQ[minHead&mask] <= expire {
 				minHead++
 			}
-			for minHead != minTail && vals[minQ[(minTail-1)&mask]] >= v {
-				minTail--
-			}
-			minQ[minTail&mask] = int32(i)
-			minTail++
+			minTail = dequePush(minQ, minHead, minTail, mask, vals, int32(i), v, false)
 			minDst[i] = vals[minQ[minHead&mask]]
 		}
 		if wantMax {
 			for maxHead != maxTail && maxQ[maxHead&mask] <= expire {
 				maxHead++
 			}
-			for maxHead != maxTail && vals[maxQ[(maxTail-1)&mask]] <= v {
-				maxTail--
-			}
-			maxQ[maxTail&mask] = int32(i)
-			maxTail++
+			maxTail = dequePush(maxQ, maxHead, maxTail, mask, vals, int32(i), v, true)
 			maxDst[i] = vals[maxQ[maxHead&mask]]
 		}
 	}
@@ -337,11 +299,7 @@ func RangeWindowAggInto(
 	if following < 0 {
 		following = 0
 	}
-	if cap(dst) < n {
-		dst = make([]RangeWindowAggRow, n)
-	} else {
-		dst = dst[:n]
-	}
+	dst = ensureSliceLen(dst, n)
 	if sc == nil {
 		var local ASOFWindowScratch
 		sc = &local
@@ -377,16 +335,8 @@ func RangeWindowAggInto(
 				hv := vals[hi]
 				runSum += hv
 				runCnt++
-				for minHead != minTail && vals[minQ[(minTail-1)&mask]] >= hv {
-					minTail--
-				}
-				minQ[minTail&mask] = int32(hi)
-				minTail++
-				for maxHead != maxTail && vals[maxQ[(maxTail-1)&mask]] <= hv {
-					maxTail--
-				}
-				maxQ[maxTail&mask] = int32(hi)
-				maxTail++
+				minTail = dequePush(minQ, minHead, minTail, mask, vals, int32(hi), hv, false)
+				maxTail = dequePush(maxQ, maxHead, maxTail, mask, vals, int32(hi), hv, true)
 				hi++
 			}
 			// Shrink lower bound lo to drop rows strictly older than curTS - preceding.

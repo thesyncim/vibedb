@@ -1,9 +1,10 @@
-package query
+package olapbench
 
 import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
@@ -14,7 +15,7 @@ import (
 // Safe for concurrent read-only evaluation once constructed; zero background
 // goroutines, zero unsafe, and 0 B/op, 0 allocs/op warm.
 type OLAPJITEngine struct {
-	exec        *TieredExprExecutor
+	exec        *query.TieredExprExecutor
 	tpchQ1      *exprjit.Program
 	tpchQ1VP    *exprjit.VerifiedProgram
 	tpchQ6      *exprjit.Program
@@ -44,7 +45,7 @@ type inBitsetKey struct {
 // NewOLAPJITEngine constructs and registers the verified expression DAGs in a
 // bounded W^X code cache (default 4 MiB).
 func NewOLAPJITEngine() *OLAPJITEngine {
-	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
+	exec := query.NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
 
 	// TPCH-Q1 filter+sum: WHERE ship <= 19980902 (equiv 19980903 > ship), SUM(qty).
 	// Formulated with OpGt and <= 5 nodes to hit ARM64 NEON 2-wide SIMD directly.

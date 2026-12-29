@@ -156,6 +156,10 @@ func (c *Table) ingestLeaf(
 			return true, c.ingestCut(ws, true)
 		}
 	}
+	return c.finishIngestLeafRange(ws)
+}
+
+func (c *Table) finishIngestLeafRange(ws *ingestWorkspace) (bool, error) {
 	if n := ws.pendingSpans(); n > 0 && n <= ws.rows {
 		// The full merged leaf fits inside one target window: probe its exact
 		// row count first instead of bisecting from the previous leaf's hint.
@@ -187,12 +191,7 @@ func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, erro
 			return true, nil
 		}
 	}
-	if n := ws.pendingSpans(); n > 0 && n <= ws.rows {
-		// The full merged leaf fits inside one target window: probe its exact
-		// row count first instead of bisecting from the previous leaf's hint.
-		ws.hint = n
-	}
-	return false, c.ingestCut(ws, true)
+	return c.finishIngestLeafRange(ws)
 }
 
 // ingestAppendHead appends the head row to the window, staging its overflow
@@ -557,22 +556,10 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 		if state == nil {
 			return ErrClosed
 		}
-		first := ws.headKey
-		if ws.pendingSpans() != 0 {
-			s := ws.firstSpan()
-			first = ws.arena[s.keyStart:s.keyEnd]
-		}
-		route, err := c.currentPrimaryResidentRoute(state, first)
-		if err != nil {
-			return err
-		}
+		first := ws.nextKey()
 		var path filePrimaryMutationPath
-		if err := c.acquirePrimaryRoutingPath(&path, state, first, route); err != nil {
-			return err
-		}
-		current, err := c.enumeratePathTabletLeaves(&path)
+		current, _, err := c.acquireIngestTabletPath(&path, state, first)
 		if err != nil {
-			path.Release()
 			return err
 		}
 		if path.directLeaf {

@@ -88,22 +88,101 @@ func (v *BSIView) IsVerified() bool { return v != nil && v.verified }
 // Castagnoli CRC32C or re-scanning EF16 elements. Untrusted/external bytes MUST
 // always go through OpenVRP1Into.
 func openVRP1TrustedInto(src []byte, dst *RoaringView) error {
-	if dst == nil || len(src) < vrpHdrLen+vrpCRCLen {
+	if dst == nil {
 		return ErrVRP1Corrupt
 	}
-	payloadEnd := len(src) - vrpCRCLen
-	chunkCount := binary.LittleEndian.Uint32(src[8:12])
-	totalCard := binary.LittleEndian.Uint64(src[12:20])
-	dirBytes := int(chunkCount) * vrpDirLen
-	if payloadEnd-vrpHdrLen < dirBytes {
-		return ErrVRP1Corrupt
+	dir, payload, chunkCount, totalCard, err := parseVRP1Header(src)
+	if err != nil {
+		return err
 	}
 	dst.raw = src
-	dst.dir = src[vrpHdrLen : vrpHdrLen+dirBytes]
-	dst.payload = src[vrpHdrLen+dirBytes : payloadEnd]
+	dst.dir = dir
+	dst.payload = payload
 	dst.chunkCount = chunkCount
 	dst.totalCard = totalCard
 	return nil
+}
+
+func setTrustedVRP1(buf []byte, view *RoaringView, src []byte) ([]byte, error) {
+	buf = append(buf[:0], src...)
+	return buf, openVRP1TrustedInto(buf, view)
+}
+
+func growBM(bm [][8192]byte, ptrs [][]byte, n int) ([][8192]byte, [][]byte) {
+	if cap(bm) < n {
+		bm = make([][8192]byte, n)
+	}
+	if cap(ptrs) < n {
+		ptrs = make([][]byte, n)
+	}
+	return bm[:n], ptrs[:n]
+}
+
+func resolveSliceBMs(ptrs [][]byte, bm [][8192]byte, slices []RoaringView, key uint16, arrScratch *[]uint16) {
+	for b := range slices {
+		ptrs[b] = resolveChunkBM(&bm[b], &slices[b], key, arrScratch)
+	}
+}
+
+func loadRootChunkBM(rootBM, maskBM *[8192]byte, ebm *RoaringView, ci int, mask *RoaringView, arrScratch *[]uint16) (key uint16, root []byte, cnt int) {
+	key, eKind, eCard, eCount, eData := ebm.chunkMeta(ci)
+	if mask == nil {
+		return key, fillChunkBM(rootBM, eKind, eCard, eCount, eData, arrScratch), int(eCard)
+	}
+	mBM := resolveChunkBM(maskBM, mask, key, arrScratch)
+	if mBM == nil {
+		return key, nil, 0
+	}
+	eBM := fillChunkBM(rootBM, eKind, eCard, eCount, eData, arrScratch)
+	cnt = rpBitmapAndInto(rootBM[:], eBM, mBM)
+	if cnt == 0 {
+		return key, nil, 0
+	}
+	return key, rootBM[:], cnt
+}
+
+func loadMaskedChunkBM(dst, ebmBM, maskBM *[8192]byte, ebm *RoaringView, ci int, mask *RoaringView, arrScratch *[]uint16) (key uint16, cnt int) {
+	key, eKind, eCard, eCount, eData := ebm.chunkMeta(ci)
+	if mask == nil {
+		bm := fillChunkBM(ebmBM, eKind, eCard, eCount, eData, arrScratch)
+		copy(dst[:], bm)
+		return key, int(eCard)
+	}
+	mBM := resolveChunkBM(maskBM, mask, key, arrScratch)
+	if mBM == nil {
+		return key, 0
+	}
+	eBM := fillChunkBM(ebmBM, eKind, eCard, eCount, eData, arrScratch)
+	return key, rpBitmapAndInto(dst[:], eBM, mBM)
+}
+
+func appendMappedInKeys(dst []uint64, ids []int64, minBound, maxBound int64, dedup bool) []uint64 {
+	dst = dst[:0]
+	minU := uint64(minBound)
+	for i, val := range ids {
+		if dedup && i > 0 && val == ids[i-1] {
+			continue
+		}
+		if val < minBound || val > maxBound {
+			continue
+		}
+		dst = append(dst, uint64(val)-minU)
+	}
+	return dst
+}
+
+func splitKeysByBit(keys []uint64, b int) int {
+	bit := uint64(1) << uint(b)
+	lo, hi := 0, len(keys)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if keys[mid]&bit == 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // Rows returns the logical row count of the indexed column.
@@ -132,62 +211,49 @@ func (v *BSIView) Bytes() int { return len(v.raw) }
 
 // --- Multi-Way VRP1 Set Algebra ---
 
-// IntersectManyInto computes the intersection of all views smallest-first with
-// instant 0-cardinality early abort and ping-pong scratch (0 allocs warm).
-func IntersectManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, error) {
-	if len(views) == 0 {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+const (
+	vrpOpAnd = iota
+	vrpOpOr
+	vrpOpAndNot
+)
+
+func (sc *BSIScratch) applyVRP1Op(dst *[]byte, view *RoaringView, left, right *RoaringView, op int) (*RoaringView, error) {
+	var buf []byte
+	var err error
+	switch op {
+	case vrpOpAnd:
+		buf, err = AndInto((*dst)[:0], left, right, &sc.rp)
+	case vrpOpOr:
+		buf, err = OrInto((*dst)[:0], left, right, &sc.rp)
+	default:
+		buf, err = AndNotInto((*dst)[:0], left, right, &sc.rp)
 	}
-	if sc == nil {
-		sc = &BSIScratch{}
+	if err != nil {
+		return nil, err
 	}
-	order := sortedViewOrder(sc.order[:0], views)
-	sc.order = order
-	first := views[order[0]]
-	if first == nil || first.Count() == 0 {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+	*dst = buf
+	if err := openVRP1TrustedInto(buf, view); err != nil {
+		return nil, err
 	}
-	if len(views) == 1 {
-		return append(dst, first.Raw()...), nil
-	}
-	cur := first
-	useA := true
-	for _, idx := range order[1:] {
-		next := views[idx]
-		if next == nil || next.Count() == 0 {
-			return finalizeVRP1(dst, 0, 0, nil, nil), nil
-		}
-		var err error
-		if useA {
-			sc.ppA, err = AndInto(sc.ppA[:0], cur, next, &sc.rp)
-			if err != nil {
-				return dst, err
-			}
-			if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
-				return dst, err
-			}
-			cur = &sc.vA
-		} else {
-			sc.ppB, err = AndInto(sc.ppB[:0], cur, next, &sc.rp)
-			if err != nil {
-				return dst, err
-			}
-			if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
-				return dst, err
-			}
-			cur = &sc.vB
-		}
-		if cur.Count() == 0 {
-			return finalizeVRP1(dst, 0, 0, nil, nil), nil
-		}
-		useA = !useA
-	}
-	return append(dst, cur.Raw()...), nil
+	return view, nil
 }
 
-// UnionManyInto computes the union of all views smallest-first using ping-pong
-// scratch (0 allocs warm).
-func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, error) {
+func (sc *BSIScratch) pingPong(useA bool, left, right *RoaringView, op int) (*RoaringView, error) {
+	if useA {
+		return sc.applyVRP1Op(&sc.ppA, &sc.vA, left, right, op)
+	}
+	return sc.applyVRP1Op(&sc.ppB, &sc.vB, left, right, op)
+}
+
+func (sc *BSIScratch) splitLevelBit(cur *RoaringView, b int, slice *RoaringView, andOp bool) (*RoaringView, error) {
+	op := vrpOpAndNot
+	if andOp {
+		op = vrpOpAnd
+	}
+	return sc.applyVRP1Op(&sc.levelBuf[b], &sc.levelView[b], cur, slice, op)
+}
+
+func (sc *BSIScratch) foldManyInto(dst []byte, views []*RoaringView, op int) ([]byte, error) {
 	if len(views) == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
@@ -201,6 +267,9 @@ func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, er
 	for _, idx := range order {
 		next := views[idx]
 		if next == nil || next.Count() == 0 {
+			if op == vrpOpAnd {
+				return finalizeVRP1(dst, 0, 0, nil, nil), nil
+			}
 			continue
 		}
 		if cur == nil {
@@ -208,24 +277,11 @@ func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, er
 			continue
 		}
 		var err error
-		if useA {
-			sc.ppA, err = OrInto(sc.ppA[:0], cur, next, &sc.rp)
-			if err != nil {
-				return dst, err
-			}
-			if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
-				return dst, err
-			}
-			cur = &sc.vA
-		} else {
-			sc.ppB, err = OrInto(sc.ppB[:0], cur, next, &sc.rp)
-			if err != nil {
-				return dst, err
-			}
-			if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
-				return dst, err
-			}
-			cur = &sc.vB
+		if cur, err = sc.pingPong(useA, cur, next, op); err != nil {
+			return dst, err
+		}
+		if op == vrpOpAnd && cur.Count() == 0 {
+			return finalizeVRP1(dst, 0, 0, nil, nil), nil
 		}
 		useA = !useA
 	}
@@ -233,6 +289,18 @@ func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, er
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
 	return append(dst, cur.Raw()...), nil
+}
+
+// IntersectManyInto computes the intersection of all views smallest-first with
+// instant 0-cardinality early abort and ping-pong scratch (0 allocs warm).
+func IntersectManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, error) {
+	return sc.foldManyInto(dst, views, vrpOpAnd)
+}
+
+// UnionManyInto computes the union of all views smallest-first using ping-pong
+// scratch (0 allocs warm).
+func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, error) {
+	return sc.foldManyInto(dst, views, vrpOpOr)
 }
 
 func sortedViewOrder(dst []int, views []*RoaringView) []int {
@@ -412,29 +480,7 @@ func OpenBSIInto(src []byte, dst *BSIView) error {
 			return ErrBSI1Corrupt
 		}
 		if base+65535 >= uint64(rows) {
-			limit := uint64(rows) - base
-			var maxLow uint32
-			switch kind {
-			case RoaringArray:
-				maxLow = uint32(binary.LittleEndian.Uint16(data[(int(elemCount)-1)*2:]))
-			case RoaringRun:
-				j := (int(elemCount) - 1) * 4
-				maxLow = uint32(binary.LittleEndian.Uint16(data[j:])) + uint32(binary.LittleEndian.Uint16(data[j+2:]))
-			case RoaringBitmap:
-				for bi := vrpBmpBytes - 1; bi >= 0; bi-- {
-					if data[bi] != 0 {
-						maxLow = uint32(bi*8 + 7 - bits.LeadingZeros8(data[bi]))
-						break
-					}
-				}
-			case RoaringEliasFano:
-				var tmp [vrpMaxArr]uint16
-				vals := efDecodeInto(tmp[:0], data, int(card))
-				if len(vals) > 0 {
-					maxLow = uint32(vals[len(vals)-1])
-				}
-			}
-			if uint64(maxLow) >= limit {
+			if uint64(maxChunkLow(kind, card, elemCount, data)) >= uint64(rows)-base {
 				return ErrBSI1Corrupt
 			}
 		}
@@ -465,4 +511,27 @@ func OpenBSIInto(src []byte, dst *BSIView) error {
 	dst.minVal = minVal
 	dst.maxVal = maxVal
 	return nil
+}
+
+func maxChunkLow(kind RoaringKind, card uint32, elemCount uint16, data []byte) uint32 {
+	switch kind {
+	case RoaringArray:
+		return uint32(binary.LittleEndian.Uint16(data[(int(elemCount)-1)*2:]))
+	case RoaringRun:
+		j := (int(elemCount) - 1) * 4
+		return uint32(binary.LittleEndian.Uint16(data[j:])) + uint32(binary.LittleEndian.Uint16(data[j+2:]))
+	case RoaringBitmap:
+		for bi := vrpBmpBytes - 1; bi >= 0; bi-- {
+			if data[bi] != 0 {
+				return uint32(bi*8 + 7 - bits.LeadingZeros8(data[bi]))
+			}
+		}
+	case RoaringEliasFano:
+		var tmp [vrpMaxArr]uint16
+		vals := efDecodeInto(tmp[:0], data, int(card))
+		if len(vals) > 0 {
+			return uint32(vals[len(vals)-1])
+		}
+	}
+	return 0
 }

@@ -204,23 +204,7 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 		flags |= VSK1TTFlagHasFoldToASCII
 	}
 
-	hdr := dst[start : start+vsk1TTHdrLen]
-	hdr[0] = vsk1TTMagic0
-	hdr[1] = vsk1TTMagic1
-	hdr[2] = vsk1TTMagic2
-	hdr[3] = vsk1TTMagic3
-	hdr[4] = vsk1TTVersion
-	hdr[5] = flags
-	hdr[6] = 0
-	hdr[7] = 0
-	binary.LittleEndian.PutUint32(hdr[8:12], tokSegLen)
-	binary.LittleEndian.PutUint16(hdr[12:14], tokSegCount)
-	binary.LittleEndian.PutUint16(hdr[14:16], triSegCount)
-	binary.LittleEndian.PutUint32(hdr[16:20], tokSeed)
-	binary.LittleEndian.PutUint32(hdr[20:24], triSegLen)
-	binary.LittleEndian.PutUint32(hdr[24:28], triSeed)
-	sum := vsk1CRC32(hdr[:vsk1TTCRCOffset], dst[start+vsk1TTHdrLen:])
-	binary.LittleEndian.PutUint32(hdr[vsk1TTCRCOffset:vsk1TTHdrLen], sum)
+	finalizeVTT1Header(dst, start, flags, tokSegLen, tokSegCount, tokSeed, triSegLen, triSegCount, triSeed)
 	return dst, true, nil
 }
 

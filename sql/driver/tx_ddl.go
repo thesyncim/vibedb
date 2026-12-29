@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -276,6 +277,56 @@ func (ddl *txDDLState) setTableInfo(name string, info txShadowTableMeta) {
 	rec := ddl.tables.getOrAdd(name)
 	rec.flags |= ddlTableHasInfo
 	rec.info = info
+}
+
+func (ddl *txDDLState) markTableAltered(name string) {
+	info, hasInfo := ddl.tableInfo(name)
+	if !hasInfo {
+		info = txShadowTableMeta{originName: name}
+	}
+	info.altered = true
+	ddl.setTableInfo(name, info)
+}
+
+func (t *tx) dropShadowTableEntry(ddl *txDDLState, name string, cascade bool) {
+	origName := name
+	if info, ok := ddl.tableInfo(name); ok {
+		origName = info.originName
+	}
+	if origName != "" {
+		rec := ddl.tables.getOrAdd(origName)
+		rec.flags |= ddlTableDroppedOrig
+		if cascade {
+			rec.flags |= ddlTableDroppedCascade
+		}
+	}
+	if st := t.tables.get(name); st != nil {
+		if st.snapshot != nil {
+			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, st.snapshot)
+		}
+		t.tables.remove(name)
+	}
+	ddl.markTableDropped(name)
+}
+
+func (t *tx) validateTableDDLTargetLocked(tree *sqlast.Statement, name string, ifExists bool) (*table, bool, error) {
+	if _, isView := t.views.find(name); isView {
+		return nil, false, wrongViewTableTarget(tree, t.views)
+	}
+	if err := wrongPropertyGraphTableTarget(tree, t.effectivePropertyGraphsLocked()); err != nil {
+		return nil, false, err
+	}
+	tbl, ok := t.effectiveTableLocked(name)
+	if !ok {
+		if ifExists {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("%w: %q", ErrTableNotFound, name)
+	}
+	if tbl.meta.isMaterializedView() {
+		return nil, false, wrongMaterializedViewTableTarget(tree, t.effectiveTablesLocked())
+	}
+	return tbl, true, nil
 }
 
 func (ddl *txDDLState) markTableDropped(name string) {

@@ -363,6 +363,129 @@ func decodeGroupRowCode(grpStream *compactStreamView, kind uint8, row int, sc *L
 	}
 }
 
+func resolveGroupKeyDomain(grpStream *compactStreamView, leafRows, maxCard int, sc *LateMatScratch) (needLocal int, forBase, pFirst, pStep int64, ok bool) {
+	switch grpStream.kind {
+	case compactStreamDictionary:
+		if grpStream.dictCount <= 0 || grpStream.dictCount > maxCard {
+			return 0, 0, 0, 0, false
+		}
+		return grpStream.dictCount, 0, 0, 0, true
+	case compactStreamCrossFD:
+		if !sc.vccRefValid || grpStream.dictCount <= 0 || grpStream.dictCount > maxCard || len(grpStream.data) < vccCrossFDHdrBytes {
+			return 0, 0, 0, 0, false
+		}
+		return grpStream.dictCount, 0, 0, 0, true
+	case compactStreamFOR:
+		if grpStream.dictCount != 0 || len(grpStream.dictDir) != 0 || len(grpStream.dictData) != 0 ||
+			!grpStream.validIntegerFORData() || grpStream.width > 12 || (1<<grpStream.width) > maxCard {
+			return 0, 0, 0, 0, false
+		}
+		forBase = int64(binary.LittleEndian.Uint64(grpStream.data))
+		if grpStream.width > 0 {
+			maxDelta := (uint64(1) << grpStream.width) - 1
+			if forBase >= 0 && maxDelta > uint64(math.MaxInt64)-uint64(forBase) {
+				return 0, 0, 0, 0, false
+			}
+		}
+		return 1 << grpStream.width, forBase, 0, 0, true
+	case compactStreamPrefixInt:
+		f, s, pOK := grpStream.barePrefixIntegerArithmetic()
+		if !pOK || s < 0 || leafRows > maxCard {
+			return 0, 0, 0, 0, false
+		}
+		return leafRows, 0, f, s, true
+	default:
+		return 0, 0, 0, 0, false
+	}
+}
+
+func buildGroupJoinAllowedMask(
+	grpStream *compactStreamView,
+	kind uint8,
+	forBase, pFirst, pStep int64,
+	leafRows int,
+	filter *JoinKeyFilter,
+	allowed *[MaxLateMatGroupCardinality / 64]uint64,
+) (anyAllowed, ok bool) {
+	switch kind {
+	case compactStreamDictionary, compactStreamCrossFD:
+		for id := range grpStream.dictCount {
+			raw, dOK := grpStream.dictionaryEntry(id)
+			if !dOK {
+				return false, false
+			}
+			if bytes.Equal(raw, []byte("null")) {
+				continue
+			}
+			var keep bool
+			if iv, iOK := CanonicalIntValue(raw); iOK {
+				keep = filter.MayContainInt64(iv)
+			} else {
+				keep = filter.MayContainBytes(raw)
+			}
+			if keep {
+				allowed[id>>6] |= uint64(1) << (uint(id) & 63)
+				anyAllowed = true
+			}
+		}
+	case compactStreamFOR, compactStreamPrefixInt:
+		first, step, domain := forBase, int64(1), 1<<grpStream.width
+		if kind == compactStreamPrefixInt {
+			first, step, domain = pFirst, pStep, leafRows
+		}
+		if step == 0 || (domain > 1 && first >= 0 && int64(domain-1) <= (math.MaxInt64-first)/step) {
+			if !filter.MayOverlapInt64Range(first, first+int64(domain-1)*step) {
+				return false, true
+			}
+		}
+		for id := range domain {
+			if filter.MayContainInt64(first + int64(id)*step) {
+				allowed[id>>6] |= uint64(1) << (uint(id) & 63)
+				anyAllowed = true
+			}
+		}
+	}
+	return anyAllowed, true
+}
+
+func (gs *GroupByScratch) flushLocalGroups(
+	grpStream *compactStreamView,
+	kind uint8,
+	forBase, pFirst, pStep int64,
+	specs []LeafAggSpec,
+	maxCard int,
+) bool {
+	for i := range gs.activeCount {
+		code := gs.activeCodes[i]
+		sl := &gs.local[code]
+		switch kind {
+		case compactStreamDictionary, compactStreamCrossFD:
+			raw, ok := grpStream.dictionaryEntry(int(code))
+			if !ok {
+				return false
+			}
+			isNull := bytes.Equal(raw, []byte("null"))
+			var keyInt int64
+			var isInt bool
+			if !isNull {
+				keyInt, isInt = CanonicalIntValue(raw)
+			}
+			if !gs.mergeGroup(isNull, isInt, keyInt, raw, sl.matched, &sl.aggs, specs, maxCard) {
+				return false
+			}
+		case compactStreamFOR:
+			if !gs.mergeGroup(false, true, forBase+int64(code), nil, sl.matched, &sl.aggs, specs, maxCard) {
+				return false
+			}
+		case compactStreamPrefixInt:
+			if !gs.mergeGroup(false, true, pFirst+int64(code)*pStep, nil, sl.matched, &sl.aggs, specs, maxCard) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	query *LeafQuery,
 	group LeafGroupKey,
@@ -380,11 +503,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	if v.rows == 0 {
 		return 0, true, nil
 	}
-	if len(v.overflow) != 0 {
-		return 0, false, nil
-	}
-	// Currently specialized on single-shape standard leaves (zero JSON parse via hole cache).
-	if v.hasUnion || v.shapeCount != 1 {
+	if len(v.overflow) != 0 || v.hasUnion || v.shapeCount != 1 {
 		return 0, false, nil
 	}
 	maxCard := group.MaxCard
@@ -393,8 +512,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	}
 	var preds, orPreds []LeafPredicate
 	if query != nil {
-		preds = query.Preds
-		orPreds = query.OrPreds
+		preds, orPreds = query.Preds, query.OrPreds
 	}
 	if !v.templateMayMatch(preds, orPreds) {
 		sc.SkippedByTemplate = true
@@ -405,7 +523,6 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	if !ok {
 		return 0, false, nil
 	}
-	// Resolve the group key alongside the aggregate columns in one pass.
 	var extSpecs [MaxLateMatGroupAggs + 1]LeafAggSpec
 	copy(extSpecs[:len(specs)], specs)
 	extSpecs[len(specs)] = LeafAggSpec{Op: LeafAggCount, Key: group.Key}
@@ -418,9 +535,6 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 
 	grpHole := sc.tplAggHoles[len(specs)]
 	gs.aggCount = len(specs)
-
-	// A missing key and a constant each produce at most one group.
-	// Missing keys and literal null both form the SQL NULL group.
 	if grpHole < 0 {
 		var raw []byte
 		if grpHole == -2 {
@@ -452,51 +566,12 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	if !ok {
 		return 0, false, nil
 	}
-	// Bound the local array by the domain of the encoded group key.
 	kind := grpStream.kind
-	var needLocal int
-	var forBase int64
-	var pFirst, pStep int64
-	switch kind {
-	case compactStreamDictionary:
-		if grpStream.dictCount <= 0 || grpStream.dictCount > maxCard {
-			return 0, false, nil
-		}
-		needLocal = grpStream.dictCount
-	case compactStreamCrossFD:
-		if !sc.vccRefValid || grpStream.dictCount <= 0 || grpStream.dictCount > maxCard || len(grpStream.data) < vccCrossFDHdrBytes {
-			return 0, false, nil
-		}
-		needLocal = grpStream.dictCount
-	case compactStreamFOR:
-		if grpStream.dictCount != 0 || len(grpStream.dictDir) != 0 || len(grpStream.dictData) != 0 ||
-			!grpStream.validIntegerFORData() || grpStream.width > 12 {
-			return 0, false, nil
-		}
-		if (1 << grpStream.width) > maxCard {
-			return 0, false, nil
-		}
-		forBase = int64(binary.LittleEndian.Uint64(grpStream.data))
-		if grpStream.width > 0 {
-			maxDelta := (uint64(1) << grpStream.width) - 1
-			if forBase >= 0 && maxDelta > uint64(math.MaxInt64)-uint64(forBase) {
-				return 0, false, nil
-			}
-		}
-		needLocal = 1 << grpStream.width
-	case compactStreamPrefixInt:
-		f, s, pOK := grpStream.barePrefixIntegerArithmetic()
-		if !pOK || s < 0 || v.rows > maxCard {
-			return 0, false, nil
-		}
-		pFirst, pStep = f, s
-		needLocal = v.rows
-	default:
+	needLocal, forBase, pFirst, pStep, ok := resolveGroupKeyDomain(&grpStream, v.rows, maxCard, sc)
+	if !ok {
 		return 0, false, nil
 	}
 
-	// Push down JoinKeyFilter directly onto encoded group codes/domains before
-	// scanning rows or decoding any predicate/aggregate payload columns.
 	useJoinFilter := filter.Active()
 	var allowedCodes [MaxLateMatGroupCardinality / 64]uint64
 	if useJoinFilter {
@@ -504,45 +579,9 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 			sc.SkippedByTemplate = true
 			return 0, true, nil
 		}
-		anyAllowed := false
-		switch kind {
-		case compactStreamDictionary, compactStreamCrossFD:
-			for id := range grpStream.dictCount {
-				raw, dOK := grpStream.dictionaryEntry(id)
-				if !dOK {
-					return 0, false, nil
-				}
-				if bytes.Equal(raw, []byte("null")) {
-					continue
-				}
-				var keep bool
-				if iv, iOK := CanonicalIntValue(raw); iOK {
-					keep = filter.MayContainInt64(iv)
-				} else {
-					keep = filter.MayContainBytes(raw)
-				}
-				if keep {
-					allowedCodes[id>>6] |= uint64(1) << (uint(id) & 63)
-					anyAllowed = true
-				}
-			}
-		case compactStreamFOR, compactStreamPrefixInt:
-			first, step, domain := forBase, int64(1), 1<<grpStream.width
-			if kind == compactStreamPrefixInt {
-				first, step, domain = pFirst, pStep, v.rows
-			}
-			if step == 0 || (domain > 1 && first >= 0 && int64(domain-1) <= (math.MaxInt64-first)/step) {
-				if !filter.MayOverlapInt64Range(first, first+int64(domain-1)*step) {
-					sc.SkippedByTemplate = true
-					return 0, true, nil
-				}
-			}
-			for id := range domain {
-				if filter.MayContainInt64(first + int64(id)*step) {
-					allowedCodes[id>>6] |= uint64(1) << (uint(id) & 63)
-					anyAllowed = true
-				}
-			}
+		anyAllowed, jOK := buildGroupJoinAllowedMask(&grpStream, kind, forBase, pFirst, pStep, v.rows, filter, &allowedCodes)
+		if !jOK {
+			return 0, false, nil
 		}
 		if !anyAllowed {
 			sc.SkippedByTemplate = true
@@ -553,11 +592,9 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	if needLocal > len(gs.local) {
 		gs.growLocal(needLocal - 1)
 	}
-
 	gen := gs.nextLocalGen()
 	var aggOpened bool
 	var aggStreams [MaxLateMatGroupAggs]compactStreamView
-
 	selection := leafSelection{view: v, sc: sc, lazy: &entry}
 	for base := 0; base < v.rows; base += 256 {
 		chunkRows := min(256, v.rows-base)
@@ -568,10 +605,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 		if mask.isZero() {
 			continue
 		}
-
 		if useJoinFilter {
-			// Reject non-matching rows directly on encoded group codes before
-			// decoding any aggregate/payload columns.
 			aw := mask.activeWords()
 			for wi := range aw {
 				w := mask.words[wi]
@@ -594,12 +628,8 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 				continue
 			}
 		}
-
 		surv := mask.count()
 		matched += surv
-		fullChunk := surv == chunkRows
-
-		// All aggregate columns are needed once a row survives both filters.
 		if !aggOpened {
 			for a := range specs {
 				hole := sc.tplAggHoles[a]
@@ -614,9 +644,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 			}
 			aggOpened = true
 		}
-
-		// Reuse one array of group codes across all aggregate columns.
-		if fullChunk && kind != compactStreamPrefixInt {
+		if surv == chunkRows && kind != compactStreamPrefixInt {
 			var codes [256]uint32
 			if !gs.decodeFullGroupCodes(&grpStream, base, gen, codes[:chunkRows]) ||
 				!gs.aggregateGroupColumns(base, codes[:chunkRows], specs, &aggStreams) {
@@ -624,8 +652,6 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 			}
 			continue
 		}
-
-		// Process selected rows and PrefixInt keys individually.
 		aw := mask.activeWords()
 		for wi := range aw {
 			w := mask.words[wi]
@@ -662,36 +688,8 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 			}
 		}
 	}
-
-	// Decode each active group key once, when merging the leaf.
-	for i := range gs.activeCount {
-		code := gs.activeCodes[i]
-		sl := &gs.local[code]
-		switch kind {
-		case compactStreamDictionary, compactStreamCrossFD:
-			raw, ok := grpStream.dictionaryEntry(int(code))
-			if !ok {
-				return 0, false, nil
-			}
-			isNull := bytes.Equal(raw, []byte("null"))
-			var keyInt int64
-			var isInt bool
-			if !isNull {
-				keyInt, isInt = CanonicalIntValue(raw)
-			}
-			if !gs.mergeGroup(isNull, isInt, keyInt, raw, sl.matched, &sl.aggs, specs, maxCard) {
-				return 0, false, nil
-			}
-		case compactStreamFOR:
-			if !gs.mergeGroup(false, true, forBase+int64(code), nil, sl.matched, &sl.aggs, specs, maxCard) {
-				return 0, false, nil
-			}
-		case compactStreamPrefixInt:
-			val := pFirst + int64(code)*pStep
-			if !gs.mergeGroup(false, true, val, nil, sl.matched, &sl.aggs, specs, maxCard) {
-				return 0, false, nil
-			}
-		}
+	if !gs.flushLocalGroups(&grpStream, kind, forBase, pFirst, pStep, specs, maxCard) {
+		return 0, false, nil
 	}
 	return matched, true, nil
 }

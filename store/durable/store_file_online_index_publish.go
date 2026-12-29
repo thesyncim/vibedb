@@ -205,95 +205,59 @@ catalogChanges:
 			c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
 		}
 	}
-	if err := c.reserveFileRetirements(); err != nil {
-		return err
-	}
-	retirementReserved = true
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	retiring := !c.anyActiveReaders()
-	absorbedStart := len(c.retirementAbsorbed)
-	if retiring {
-		absorbed := c.retirementAbsorbed
-		var extracted []storeio.FreeExtent
-		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
-			c.retireRefScratch, c.retireScratch,
-			c.neverDurableRetirementOutput(),
-		)
-		c.retirementAbsorbed = absorbed[:len(extracted)]
-	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
-	}
+	retirementReserved, err = c.commitInlineRootLocked(tx, generation, nextState, nextInline, freeLog, func() {
+		if prepared != nil {
+			prepared.gen = generation
+			prepared.epoch.baseGen = generation
+		}
+		// Only catalog-dependent fields change. Assigning the whole normalized
+		// struct would needlessly race lock-free readers of frozen admission limits
+		// such as MaxDocumentBytes; those fields are intentionally untouched.
+		c.options.Options.Indexes = candidate.Options.Indexes
+		c.options.tinIndexes = candidate.tinIndexes
+		c.options.snapshotDefinitions = candidate.snapshotDefinitions
+		c.options.maxTransactionBytes = candidate.maxTransactionBytes
+		c.options.maxTransactionPhysicalBytes =
+			candidate.maxTransactionPhysicalBytes
+		c.options.singleDocumentTransactionPages =
+			candidate.singleDocumentTransactionPages
+		c.options.singleDocumentTransactionBytes =
+			candidate.singleDocumentTransactionBytes
+		c.options.pageCatalog = candidate.pageCatalog
+		c.options.indexes = candidate.indexes
+		c.options.indexNameIDs = candidate.indexNameIDs
+		c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
+		c.options.indexCatalogHash = candidate.indexCatalogHash
+		c.invalidateExactIndexPlanLocked()
+		if clearsEpoch {
+			// The last physical index is gone. A snapshot pinned below this
+			// generation still resolves through the old epoch until the reclaim
+			// floor passes it.
+			if old := c.primaryEpoch; old != nil {
+				c.primaryEpoch = nil
+				c.primaryEpochRetired = append(c.primaryEpochRetired,
+					retiredPrimaryExactEpoch{epoch: old, gen: generation})
+			}
+			c.primaryExactReady.Store(false)
+		}
+		if prepared != nil {
+			c.installPrimaryExactResidentLocked(*prepared)
+			c.primaryExactReady.Store(true)
+			// Ownership moved to the installed/retired epoch graph. Leaving nil is
+			// also how the caller distinguishes an early publication failure from a
+			// post-commit durability error.
+			prepared.epoch = nil
+		}
+	})
 	if err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed =
-			c.retirementAbsorbed[:absorbedStart]
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
 		return err
 	}
 	abort = false
-	if prepared != nil {
-		prepared.gen = generation
-		prepared.epoch.baseGen = generation
-	}
-	// Only catalog-dependent fields change. Assigning the whole normalized
-	// struct would needlessly race lock-free readers of frozen admission limits
-	// such as MaxDocumentBytes; those fields are intentionally untouched.
-	c.options.Options.Indexes = candidate.Options.Indexes
-	c.options.tinIndexes = candidate.tinIndexes
-	c.options.snapshotDefinitions = candidate.snapshotDefinitions
-	c.options.maxTransactionBytes = candidate.maxTransactionBytes
-	c.options.maxTransactionPhysicalBytes =
-		candidate.maxTransactionPhysicalBytes
-	c.options.singleDocumentTransactionPages =
-		candidate.singleDocumentTransactionPages
-	c.options.singleDocumentTransactionBytes =
-		candidate.singleDocumentTransactionBytes
-	c.options.pageCatalog = candidate.pageCatalog
-	c.options.indexes = candidate.indexes
-	c.options.indexNameIDs = candidate.indexNameIDs
-	c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
-	c.options.indexCatalogHash = candidate.indexCatalogHash
-	c.invalidateExactIndexPlanLocked()
-	if clearsEpoch {
-		// The last physical index is gone. A snapshot pinned below this
-		// generation still resolves through the old epoch until the reclaim
-		// floor passes it.
-		if old := c.primaryEpoch; old != nil {
-			c.primaryEpoch = nil
-			c.primaryEpochRetired = append(c.primaryEpochRetired,
-				retiredPrimaryExactEpoch{epoch: old, gen: generation})
-		}
-		c.primaryExactReady.Store(false)
-	}
-	if prepared != nil {
-		c.installPrimaryExactResidentLocked(*prepared)
-		c.primaryExactReady.Store(true)
-		// Ownership moved to the installed/retired epoch graph. Leaving nil is
-		// also how the caller distinguishes an early publication failure from a
-		// post-commit durability error.
-		prepared.epoch = nil
-	}
-	c.primaryRouter.Load().AdvanceGeneration(generation)
-	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
-	c.publishFileState(nextState)
 	// publishFileState installs the indexed physical root and resets any former
 	// packed suffix. The writers of the concurrent buffered lane do not maintain
 	// indexes, so close it before a post-commit Flush can report an error. A
 	// synchronous table keeps its cuts, and with them shared syncs.
 	c.packedLogicalCutDisabled.Store(!c.syncPointCuts)
-	if retiring {
-		c.cache.MarkUnreachable(c.retireRefScratch)
-		c.extractNeverDurableRetirements(absorbedStart)
-	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
 	if len(c.options.tinIndexes) != 0 && c.file != nil && c.file.Name() != "" {
 		c.tinMu.Lock()
 		needsPath := c.tinSidecarPath == ""
@@ -302,20 +266,7 @@ catalogChanges:
 			c.setTinSidecarPath(tinSidecarPath(c.file.Name()))
 		}
 	}
-
-	if owner.group != nil {
-		// A WAL-backed member's catalog publication is an ordinary
-		// device-silent generation: the next group checkpoint flushes it and
-		// names it in checkpoint.roots. Until then the retired extents stay
-		// fenced by effectiveRecoveryFloor, and a crash reopens the previous
-		// catalog, where the replicated DDL builds the index again.
-		c.primaryCheckpointBase = nextState
-		return nil
-	}
-	if c.deferredCanonicalLane() {
-		return c.flushPublishedPhysicalLocked()
-	}
-	return nil
+	return c.finishStructuralPublicationLocked(owner, nextState)
 }
 
 // stageOnlineExactRootLocked performs a persistent-root update: every existing

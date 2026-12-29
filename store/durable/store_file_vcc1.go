@@ -16,7 +16,6 @@ const (
 	tableVCCMagic3 = '1'
 	tableVCCVer    = 1
 	tableVCCHdrLen = 84
-	tableVCCCRCLen = 4
 )
 
 var (
@@ -325,50 +324,10 @@ func (s *Snapshot) readVCCStringCol(path string, maxCard int, sc *ColumnBlockScr
 			if !supported {
 				return nil
 			}
-			cb := &cols[0]
-			switch cb.Kind {
-			case storeio.ColumnBlockMissing:
-				for range rows {
-					record(nil, true)
-				}
-			case storeio.ColumnBlockDict:
-				vi := 0
-				for r := range rows {
-					if !supported {
-						return nil
-					}
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						record(nil, true)
-						continue
-					}
-					sv, ok, isNull := parseStrictJSONString(cb.Entries[cb.Codes[vi]])
-					vi++
-					if !ok {
-						supported = false
-						return nil
-					}
-					record(sv, isNull)
-				}
-			case storeio.ColumnBlockJSON:
-				vi := 0
-				for r := range rows {
-					if !supported {
-						return nil
-					}
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						record(nil, true)
-						continue
-					}
-					sp := cb.Spans[vi]
-					vi++
-					sv, ok, isNull := parseStrictJSONString(cb.Data[sp.Start:sp.End])
-					if !ok {
-						supported = false
-						return nil
-					}
-					record(sv, isNull)
-				}
-			default:
+			if !visitSidecarStringBlock(&cols[0], rows, func(sv []byte, isNull bool) bool {
+				record(sv, isNull)
+				return supported
+			}) {
 				supported = false
 			}
 			return nil

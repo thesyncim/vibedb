@@ -34,7 +34,35 @@ func (c *Committer) stopAccepting() {
 	}
 }
 
-func (c *Committer) run(file *os.File, open deviceOpener) {
+func compareWriteOffset(a, b Write) int {
+	switch {
+	case a.Offset < b.Offset:
+		return -1
+	case a.Offset > b.Offset:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (c *Committer) failInit(err error) {
+	c.setFailure(err)
+	c.notifyFailureDrained()
+	c.initResult = committerInit{err: err}
+	c.initDone.Done()
+	close(c.done)
+	c.broadcast()
+}
+
+func (c *Committer) failGroup(err error) {
+	c.setFailure(err)
+	for _, grouped := range c.groupScratch {
+		c.release(grouped)
+	}
+	c.drainFailed()
+}
+
+func (c *Committer) initWorker(file *os.File, open deviceOpener) (Device, func(), error) {
 	locked := false
 	var unlockThread func()
 	if c.pinCoreSet {
@@ -52,20 +80,14 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 		if locked {
 			unlockThread()
 		}
-		c.setFailure(err)
-		c.notifyFailureDrained()
-		c.initResult = committerInit{err: err}
-		c.initDone.Done()
-		close(c.done)
-		c.broadcast()
-		return
+		return nil, nil, err
 	}
 	if locked && !c.pinCoreSet && device.Backend() != BackendIOUring {
 		unlockThread()
 		locked = false
 	}
-	if locked {
-		defer unlockThread()
+	if !locked {
+		unlockThread = nil
 	}
 	c.device = device
 	c.backend = device.Backend()
@@ -74,13 +96,10 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 		buffer, bufferErr := device.Buffer(i)
 		if bufferErr != nil {
 			_ = device.Close()
-			c.setFailure(bufferErr)
-			c.notifyFailureDrained()
-			c.initResult = committerInit{err: bufferErr}
-			c.initDone.Done()
-			close(c.done)
-			c.broadcast()
-			return
+			if unlockThread != nil {
+				unlockThread()
+			}
+			return nil, nil, bufferErr
 		}
 		c.buffers[i] = buffer
 	}
@@ -88,13 +107,10 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 		wakeFD, ops, enabled, wakeErr := rd.enableWakePoll()
 		if wakeErr != nil {
 			_ = device.Close()
-			c.setFailure(wakeErr)
-			c.notifyFailureDrained()
-			c.initResult = committerInit{err: wakeErr}
-			c.initDone.Done()
-			close(c.done)
-			c.broadcast()
-			return
+			if unlockThread != nil {
+				unlockThread()
+			}
+			return nil, nil, wakeErr
 		}
 		if enabled {
 			c.wakeOps = ops
@@ -103,32 +119,216 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 		}
 		c.ringFD.Store(int64(rd.ring.FD()))
 	}
+	return device, unlockThread, nil
+}
+
+func (c *Committer) shutdownWorker(device Device) {
+	c.notifyFailureDrained()
+	c.broadcast()
+	// Keep the Device and its mmap'd staging buffers mapped until
+	// Committer.Close closes c.stop. On an asynchronous persistence
+	// failure, the producer may still hold an owned Batch whose slices
+	// alias device-owned staging memory; unmapping before Close would
+	// SIGSEGV the producer while it formats or aborts that Batch.
+	<-c.stop
+	c.wakeFDMu.Lock()
+	c.ringFD.Store(-1)
+	wakeFD := c.wakeFD.Swap(-1)
+	wakeOps := c.wakeOps
+	c.wakeRing = nil
+	c.wakeFDMu.Unlock()
+	if closeErr := device.Close(); closeErr != nil {
+		c.setFailure(closeErr)
+	}
+	if wakeFD >= 0 && wakeOps != nil {
+		wakeOps.closeWakeEventFD(int(wakeFD))
+	}
+	close(c.done)
+	c.broadcast()
+}
+
+func (c *Committer) selectCommitGroup(batch *Batch, checkpointTarget uint64) *Batch {
+	c.groupScratch = c.groupScratch[:1]
+	c.groupScratch[0] = batch
+	latest := batch
+	if c.options.ManualCheckpoint {
+		// Manual buffered publication coalesces older roots and superseded
+		// pages into the authorized checkpoint cut. Never split that cut
+		// across device commits: an intermediate batch's root buffer has
+		// already been returned to freeBuffers and its superseded pages
+		// have been dropped. Filter superseded descriptors inline and grow
+		// scratch if live pages in the cut exceed the initial buffer count.
+		c.commitScratch = c.commitScratch[:0]
+		for _, write := range batch.pages {
+			if write.pendingFlags&pendingWriteSuperseded == 0 {
+				c.commitScratch = append(c.commitScratch, write)
+			}
+		}
+		for {
+			// A producer may coalesce into an unauthorized batch under
+			// manualMu, so read the head's generation under it too.
+			c.manualMu.Lock()
+			next, exists := c.peekBatch()
+			stop := !exists || next.materialized || next.generation > checkpointTarget
+			c.manualMu.Unlock()
+			if stop {
+				break
+			}
+			next, _ = c.nextBatch(false)
+			c.groupScratch = append(c.groupScratch, next)
+			for _, write := range next.pages {
+				if write.pendingFlags&pendingWriteSuperseded == 0 {
+					c.commitScratch = append(c.commitScratch, write)
+				}
+			}
+			latest = next
+		}
+		return latest
+	}
+	// Select the complete group before sizing the scratch. The
+	// configured device limit is independent of its current capacity.
+	count := len(batch.pages)
+	for len(c.groupScratch) < c.options.GroupLimit {
+		next, exists := c.peekBatch()
+		if !exists || next.materialized || len(next.pages) > c.groupPageLimit-count {
+			break
+		}
+		next, _ = c.nextBatch(false)
+		c.groupScratch = append(c.groupScratch, next)
+		count += len(next.pages)
+		latest = next
+	}
+	c.resetCommitWrites(count)
+	for _, grouped := range c.groupScratch {
+		c.commitScratch = append(c.commitScratch, grouped.pages...)
+	}
+	return latest
+}
+
+// filterManualCommitWrites drops superseded or still-current pre-written
+// descriptors while preserving one barrier witness when every page was
+// pre-written so Device.Commit keeps its data durability barrier.
+func (c *Committer) filterManualCommitWrites() {
+	out := c.commitScratch[:0]
+	var barrierWitness Write
+	haveBarrierWitness := false
+	for _, write := range c.commitScratch {
+		if write.pendingFlags&pendingWriteSuperseded != 0 {
+			continue
+		}
+		if write.pendingFlags&pendingWritePrewritten != 0 &&
+			c.prewriteStillCurrent(write) {
+			if !haveBarrierWitness {
+				barrierWitness = write
+				haveBarrierWitness = true
+			}
+			continue
+		}
+		if write.pendingFlags&pendingWriteTailWitness != 0 {
+			c.tailWitnessWrites.Add(1)
+			c.tailWitnessBytes.Add(uint64(write.Length))
+		}
+		out = append(out, write)
+	}
+	if len(out) == 0 && haveBarrierWitness {
+		out = append(out, barrierWitness)
+	}
+	c.commitScratch = out
+}
+
+func (c *Committer) commitSelectedGroup(device Device, latest *Batch) bool {
+	if latest.root.pendingFlags&pendingWriteSuperseded != 0 {
+		c.failGroup(fmt.Errorf(
+			"%w: cannot publish superseded root generation %d",
+			ErrInvalidWrite, latest.generation,
+		))
+		return false
+	}
+	if c.options.ManualCheckpoint {
+		c.filterManualCommitWrites()
+	}
+	slices.SortFunc(c.commitScratch, compareWriteOffset)
+	// Always preserve the last durable superblock as the recovery fallback.
+	// Grouping may publish generation N+2 directly over durable N, so the
+	// generation-derived slot prepared by SetInlineSuperblock is not
+	// authoritative. Toggle only after Device.Commit completes both barriers.
+	rootSlot := c.nextRootSlot.Load()
+	if latest.rootGeneration != 0 {
+		layout, layoutErr := MutableStoreLayout(latest.root.Length)
+		if layoutErr != nil {
+			c.failGroup(layoutErr)
+			return false
+		}
+		latest.root.Offset = int64(layout.RootOffsets[rootSlot])
+	}
+	committedBytes := uint64(latest.root.Length)
+	for _, write := range c.commitScratch {
+		committedBytes += uint64(write.Length)
+	}
+	if err := c.bindDeviceFrameArena(device, c.commitScratch); err != nil {
+		c.failGroup(err)
+		return false
+	}
+	locked, lockErr := c.lockFrameWrites(c.commitScratch)
+	if lockErr != nil {
+		c.failGroup(lockErr)
+		return false
+	}
+	commitErr := device.Commit(c.commitScratch, latest.root)
+	c.unlockFrameWrites(c.commitScratch, locked)
+	if commitErr != nil {
+		c.failGroup(commitErr)
+		return false
+	}
+	if latest.rootGeneration != 0 {
+		c.slotFileEnd[rootSlot].Store(latest.rootFileEnd)
+		c.nextRootSlot.Store(rootSlot ^ 1)
+		fallback := c.durable.Load()
+		if fallback == 0 {
+			fallback = latest.generation
+		}
+		c.fallback.Store(fallback)
+	}
+	groupSize := uint32(len(c.groupScratch))
+	c.deviceBytes.Add(committedBytes)
+	c.deviceCommits.Add(1)
+	c.batchesDone.Add(uint64(groupSize))
+	for old := c.largestGroup.Load(); groupSize > old && !c.largestGroup.CompareAndSwap(old, groupSize); old = c.largestGroup.Load() {
+	}
+	c.durable.Store(latest.generation)
+	if callbacks := c.callbacks.Load(); callbacks != nil &&
+		callbacks.durable != nil {
+		callbacks.durable(latest.generation)
+	}
+	settledGeneration := latest.generation
+	for _, grouped := range c.groupScratch {
+		c.release(grouped)
+	}
+	if c.options.ManualCheckpoint {
+		c.prewritePulseDone.Store(false)
+	}
+	// A producer that has not recorded its state yet rechecks durable after
+	// Publish, while Wait remains behind the completed callback and staging
+	// recycle. Keeping these two generations separate closes both sides of
+	// the publication race and makes a successful checkpoint immediately
+	// reusable as bounded admission capacity.
+	c.settled.Store(settledGeneration)
+	c.broadcast()
+	return true
+}
+
+func (c *Committer) run(file *os.File, open deviceOpener) {
+	device, unlockThread, err := c.initWorker(file, open)
+	if err != nil {
+		c.failInit(err)
+		return
+	}
+	if unlockThread != nil {
+		defer unlockThread()
+	}
 	c.initResult = committerInit{}
 	c.initDone.Done()
-	defer func() {
-		c.notifyFailureDrained()
-		c.broadcast()
-		// Keep the Device and its mmap'd staging buffers mapped until
-		// Committer.Close closes c.stop. On an asynchronous persistence
-		// failure, the producer may still hold an owned Batch whose slices
-		// alias device-owned staging memory; unmapping before Close would
-		// SIGSEGV the producer while it formats or aborts that Batch.
-		<-c.stop
-		c.wakeFDMu.Lock()
-		c.ringFD.Store(-1)
-		wakeFD := c.wakeFD.Swap(-1)
-		wakeOps := c.wakeOps
-		c.wakeRing = nil
-		c.wakeFDMu.Unlock()
-		if closeErr := device.Close(); closeErr != nil {
-			c.setFailure(closeErr)
-		}
-		if wakeFD >= 0 && wakeOps != nil {
-			wakeOps.closeWakeEventFD(int(wakeFD))
-		}
-		close(c.done)
-		c.broadcast()
-	}()
+	defer c.shutdownWorker(device)
 
 	var coalesce *time.Timer
 	if c.options.CoalesceDelay != 0 {
@@ -157,14 +357,8 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 			}
 			continue
 		}
-		// The first publication has already returned to an asynchronous
-		// producer. A short bounded window lets nearby generations share both
-		// durability barriers; Close interrupts it and drains immediately.
-		//
-		// Waiting unconditionally is what made this window unusable for a lone
-		// synchronous writer, whose next Put cannot even begin until this commit
-		// is durable: the window could never find anything to group and instead
-		// added its full length to every acknowledged commit.
+		// Wait briefly only when another generation can realistically join the
+		// durability barriers; a lone synchronous writer would pay full delay.
 		if coalesce != nil && !c.closing.Load() && c.coalesceWorthwhile() {
 			coalesce.Reset(c.options.CoalesceDelay)
 			select {
@@ -173,201 +367,10 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 				coalesce.Stop()
 			}
 		}
-		c.groupScratch = c.groupScratch[:1]
-		c.groupScratch[0] = batch
-		latest := batch
-		if c.options.ManualCheckpoint {
-			// Manual buffered publication coalesces older roots and superseded
-			// pages into the authorized checkpoint cut. Never split that cut
-			// across device commits: an intermediate batch's root buffer has
-			// already been returned to freeBuffers and its superseded pages
-			// have been dropped. Filter superseded descriptors inline and grow
-			// scratch if live pages in the cut exceed the initial buffer count.
-			c.commitScratch = c.commitScratch[:0]
-			for _, write := range batch.pages {
-				if write.pendingFlags&pendingWriteSuperseded == 0 {
-					c.commitScratch = append(c.commitScratch, write)
-				}
-			}
-			for {
-				// A producer may coalesce into an unauthorized batch under
-				// manualMu, so read the head's generation under it too.
-				c.manualMu.Lock()
-				next, exists := c.peekBatch()
-				stop := !exists || next.materialized || next.generation > checkpointTarget
-				c.manualMu.Unlock()
-				if stop {
-					break
-				}
-				next, _ = c.nextBatch(false)
-				c.groupScratch = append(c.groupScratch, next)
-				for _, write := range next.pages {
-					if write.pendingFlags&pendingWriteSuperseded == 0 {
-						c.commitScratch = append(c.commitScratch, write)
-					}
-				}
-				latest = next
-			}
-		} else {
-			// Select the complete group before sizing the scratch. The
-			// configured device limit is independent of its current capacity.
-			count := len(batch.pages)
-			for len(c.groupScratch) < c.options.GroupLimit {
-				next, exists := c.peekBatch()
-				if !exists || next.materialized || len(next.pages) > c.groupPageLimit-count {
-					break
-				}
-				next, _ = c.nextBatch(false)
-				c.groupScratch = append(c.groupScratch, next)
-				count += len(next.pages)
-				latest = next
-			}
-			c.resetCommitWrites(count)
-			for _, grouped := range c.groupScratch {
-				c.commitScratch = append(c.commitScratch, grouped.pages...)
-			}
-		}
-		if latest.root.pendingFlags&pendingWriteSuperseded != 0 {
-			c.setFailure(fmt.Errorf(
-				"%w: cannot publish superseded root generation %d",
-				ErrInvalidWrite, latest.generation,
-			))
-			for _, grouped := range c.groupScratch {
-				c.release(grouped)
-			}
-			c.drainFailed()
+		latest := c.selectCommitGroup(batch, checkpointTarget)
+		if !c.commitSelectedGroup(device, latest) {
 			return
 		}
-		// Manual buffered publication may have released checkpoint ownership
-		// for exact frame writes a later accepted generation proved unreachable.
-		// Their descriptors remain in the generation batch for bounded queue
-		// accounting, but the recycled buffers may already hold unrelated
-		// bytes and must never reach Device.
-		if c.options.ManualCheckpoint {
-			out := c.commitScratch[:0]
-			var barrierWitness Write
-			haveBarrierWitness := false
-			for _, write := range c.commitScratch {
-				if write.pendingFlags&pendingWriteSuperseded != 0 {
-					continue
-				}
-				if write.pendingFlags&pendingWritePrewritten != 0 &&
-					c.prewriteStillCurrent(write) {
-					if !haveBarrierWitness {
-						barrierWitness = write
-						haveBarrierWitness = true
-					}
-					continue
-				}
-				if write.pendingFlags&pendingWriteTailWitness != 0 {
-					c.tailWitnessWrites.Add(1)
-					c.tailWitnessBytes.Add(uint64(write.Length))
-				}
-				out = append(out, write)
-			}
-			// Device.Commit's data barrier is conditional on at least one data
-			// descriptor. If every page was pre-written, rewrite one as a
-			// bounded barrier witness so those earlier writes are ordered and
-			// stable before the alternate root can publish them.
-			if len(out) == 0 && haveBarrierWitness {
-				out = append(out, barrierWitness)
-			}
-			c.commitScratch = out
-		}
-		slices.SortFunc(c.commitScratch, func(a, b Write) int {
-			if a.Offset < b.Offset {
-				return -1
-			}
-			if a.Offset > b.Offset {
-				return 1
-			}
-			return 0
-		})
-		// Always preserve the last durable superblock as the recovery fallback.
-		// Grouping may publish generation N+2 directly over durable N, so the
-		// The generation-derived slot prepared by SetInlineSuperblock is not
-		// authoritative.
-		// Toggle only after Device.Commit completes both durability barriers.
-		rootSlot := c.nextRootSlot.Load()
-		if latest.rootGeneration != 0 {
-			layout, layoutErr := MutableStoreLayout(latest.root.Length)
-			if layoutErr != nil {
-				c.setFailure(layoutErr)
-				for _, grouped := range c.groupScratch {
-					c.release(grouped)
-				}
-				c.drainFailed()
-				return
-			}
-			latest.root.Offset = int64(layout.RootOffsets[rootSlot])
-		}
-		committedBytes := uint64(latest.root.Length)
-		for _, write := range c.commitScratch {
-			committedBytes += uint64(write.Length)
-		}
-		if err := c.bindDeviceFrameArena(
-			device, c.commitScratch,
-		); err != nil {
-			c.setFailure(err)
-			for _, grouped := range c.groupScratch {
-				c.release(grouped)
-			}
-			c.drainFailed()
-			return
-		}
-		locked, lockErr := c.lockFrameWrites(c.commitScratch)
-		if lockErr != nil {
-			c.setFailure(lockErr)
-			for _, grouped := range c.groupScratch {
-				c.release(grouped)
-			}
-			c.drainFailed()
-			return
-		}
-		commitErr := device.Commit(c.commitScratch, latest.root)
-		c.unlockFrameWrites(c.commitScratch, locked)
-		if commitErr != nil {
-			c.setFailure(commitErr)
-			for _, grouped := range c.groupScratch {
-				c.release(grouped)
-			}
-			c.drainFailed()
-			return
-		}
-		if latest.rootGeneration != 0 {
-			c.slotFileEnd[rootSlot].Store(latest.rootFileEnd)
-			c.nextRootSlot.Store(rootSlot ^ 1)
-			fallback := c.durable.Load()
-			if fallback == 0 {
-				fallback = latest.generation
-			}
-			c.fallback.Store(fallback)
-		}
-		groupSize := uint32(len(c.groupScratch))
-		c.deviceBytes.Add(committedBytes)
-		c.deviceCommits.Add(1)
-		c.batchesDone.Add(uint64(groupSize))
-		for old := c.largestGroup.Load(); groupSize > old && !c.largestGroup.CompareAndSwap(old, groupSize); old = c.largestGroup.Load() {
-		}
-		c.durable.Store(latest.generation)
-		if callbacks := c.callbacks.Load(); callbacks != nil &&
-			callbacks.durable != nil {
-			callbacks.durable(latest.generation)
-		}
-		settledGeneration := latest.generation
-		for _, grouped := range c.groupScratch {
-			c.release(grouped)
-		}
-		if c.options.ManualCheckpoint {
-			c.prewritePulseDone.Store(false)
-		}
-		// A producer that has not recorded its state yet rechecks durable after
-		// Publish, while Wait remains behind the completed callback and staging
-		// recycle. Keeping these two generations separate closes both sides of
-		// the publication race and makes a successful checkpoint immediately
-		// reusable as bounded admission capacity.
-		c.settled.Store(settledGeneration)
-		c.broadcast()
 	}
 }
 
@@ -688,16 +691,7 @@ func (c *Committer) prewriteOldestSealed() (bool, error) {
 	if len(writes) == 0 {
 		return false, nil
 	}
-	slices.SortFunc(writes, func(a, b Write) int {
-		switch {
-		case a.Offset < b.Offset:
-			return -1
-		case a.Offset > b.Offset:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(writes, compareWriteOffset)
 	if err := c.bindDeviceFrameArena(c.device, writes); err != nil {
 		c.unlockFrameWrites(writes, len(writes))
 		c.prewriteDisabled.Store(true)

@@ -54,22 +54,22 @@ func (input *relationSpool) windowAggregateValue(
 		return scalar{}, true
 	}
 	vc := input.columns[function.column].cells[row]
+	owner := input.colOwner(function.column)
 	var value scalar
+	var vk scalarKind
 	if vc.flags&spoolFlagExternal != 0 {
-		value = input.colOwner(function.column).extScalars[vc.rawOff]
+		value = owner.extScalars[vc.rawOff]
+		vk = value.kind
 	} else {
-		vk := vc.kind()
-		if vk == kindNull ||
-			((function.kind == windowMin || function.kind == windowMax) && !function.order.accepts(vk)) ||
-			(function.kind != windowMin && function.kind != windowMax && function.kind != windowCount && vk != kindNumber) {
-			return scalar{}, false
-		}
-		return input.colOwner(function.column).scalarOf(vc), true
+		vk = vc.kind()
 	}
-	if value.kind == kindNull ||
-		((function.kind == windowMin || function.kind == windowMax) && !function.order.accepts(value.kind)) ||
-		(function.kind != windowMin && function.kind != windowMax && function.kind != windowCount && value.kind != kindNumber) {
+	if vk == kindNull ||
+		((function.kind == windowMin || function.kind == windowMax) && !function.order.accepts(vk)) ||
+		(function.kind != windowMin && function.kind != windowMax && function.kind != windowCount && vk != kindNumber) {
 		return scalar{}, false
+	}
+	if vc.flags&spoolFlagExternal == 0 {
+		return owner.scalarOf(vc), true
 	}
 	return value, true
 }
@@ -338,17 +338,6 @@ func (e *windowExecutor) walkSliding(
 	return cancel.err()
 }
 
-func (e *windowExecutor) walkDistinct(
-	input *relationSpool,
-	order []windowOrderKey,
-	function windowFunctionSpec,
-	outputColumn, partitionStart, partitionEnd int,
-	writer *windowOutputWriter,
-	cancel *CancelFlag,
-) error {
-	return e.walkSliding(input, order, function, outputColumn, partitionStart, partitionEnd, writer, true, cancel)
-}
-
 func (e *windowExecutor) walkCount(
 	input *relationSpool,
 	order []windowOrderKey,
@@ -415,17 +404,6 @@ func windowPrefixCount(counts []int, lo, hi int) int {
 		count -= counts[lo-1]
 	}
 	return count
-}
-
-func (e *windowExecutor) walkExact(
-	input *relationSpool,
-	order []windowOrderKey,
-	function windowFunctionSpec,
-	outputColumn, partitionStart, partitionEnd int,
-	writer *windowOutputWriter,
-	cancel *CancelFlag,
-) error {
-	return e.walkSliding(input, order, function, outputColumn, partitionStart, partitionEnd, writer, false, cancel)
 }
 
 func (e *windowExecutor) addWindowNumber(value scalar) error {
@@ -506,64 +484,28 @@ func (e *windowExecutor) windowExactCell(kind windowFunctionKind, float bool) (C
 	return cell, nil
 }
 
-func (e *windowExecutor) windowDecimalCell(value *decimalSum) (Cell, error) {
-	negative := value.sign() < 0
-	e.negative = e.negative[:0]
-	if value.big {
-		if value.digits+1 > cap(e.negative) {
-			return Cell{}, errWindowSize
-		}
-		e.negative = value.coeff.Append(e.negative, 10)
-		digits := e.negative
-		if len(e.negative) != 0 && e.negative[0] == '-' {
-			digits = e.negative[1:]
-		}
-		if !value.scale.IsInt64() {
-			need := saturatedBytes(
-				int64(len(digits)+boolInt(negative)+1),
-				int64(value.scale.BitLen()+2),
-			)
-			if need > int64(cap(e.numberOut)) {
-				return Cell{}, errWindowSize
-			}
-			e.numberOut = e.numberOut[:0]
-			if negative {
-				e.numberOut = append(e.numberOut, '-')
-			}
-			e.numberOut = append(e.numberOut, digits...)
-			e.numberOut = append(e.numberOut, 'e')
-			e.numberOut = value.scale.Append(e.numberOut, 10)
-			return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: e.numberOut}, nil
-		}
-		scale := value.scale.Int64()
-		for len(digits) > 1 && digits[len(digits)-1] == '0' {
-			if scale == math.MaxInt64 {
-				return Cell{}, errWindowSize
-			}
-			digits = digits[:len(digits)-1]
-			scale++
-		}
-		return e.formatWindowAverage(negative, digits, scale)
-	}
-	e.negative = strconv.AppendUint(e.negative, absInt64(value.smallCoeff), 10)
-	digits := e.negative
-	scale := value.smallScale
+func trimTrailingZeroDigits(digits []byte, scale int64) ([]byte, int64, bool) {
 	for len(digits) > 1 && digits[len(digits)-1] == '0' {
 		if scale == math.MaxInt64 {
-			return Cell{}, errWindowSize
+			return nil, 0, false
 		}
 		digits = digits[:len(digits)-1]
 		scale++
 	}
+	return digits, scale, true
+}
+
+func (e *windowExecutor) windowDecimalCell(value *decimalSum) (Cell, error) {
+	negative := value.sign() < 0
+	e.negative = strconv.AppendUint(e.negative[:0], absInt64(value.smallCoeff), 10)
+	digits, scale, ok := trimTrailingZeroDigits(e.negative, value.smallScale)
+	if !ok {
+		return Cell{}, errWindowSize
+	}
 	return e.formatWindowAverage(negative, digits, scale)
 }
 
-func (e *windowExecutor) divideWindowAverage(
-	negative bool,
-	numerator []byte,
-	denominator uint64,
-	baseScale int64,
-) (Cell, bool, error) {
+func (e *windowExecutor) divideWindowRatio(numerator []byte, denominator uint64) (Cell, bool, error) {
 	if denominator == 0 {
 		return Cell{}, false, errWindowSize
 	}
@@ -638,22 +580,16 @@ func (e *windowExecutor) divideWindowAverage(
 			}
 		}
 	}
-	scale, ok := checkedAddInt64(baseScale, weight)
+	scale, ok := checkedAddInt64(weight, -int64(len(digits)-1))
 	if !ok {
 		return Cell{}, false, nil
 	}
-	scale, ok = checkedAddInt64(scale, -int64(len(digits)-1))
-	if !ok {
+	var trimmedOK bool
+	digits, scale, trimmedOK = trimTrailingZeroDigits(digits, scale)
+	if !trimmedOK {
 		return Cell{}, false, nil
 	}
-	for len(digits) > 1 && digits[len(digits)-1] == '0' {
-		if scale == math.MaxInt64 {
-			return Cell{}, false, nil
-		}
-		digits = digits[:len(digits)-1]
-		scale++
-	}
-	cell, err := e.formatWindowAverage(negative, digits, scale)
+	cell, err := e.formatWindowAverage(false, digits, scale)
 	return cell, true, err
 }
 
@@ -680,50 +616,18 @@ func (e *windowExecutor) formatWindowAverage(
 	digits []byte,
 	scale int64,
 ) (Cell, error) {
-	sign := int64(0)
-	if negative {
-		sign = 1
-	}
-	width := saturatedBytes(sign, int64(len(digits)))
-	fixed := true
-	switch {
-	case scale >= 0:
-		width = saturatedBytes(width, scale)
-	case scale == math.MinInt64:
-		fixed = false
-	case scale > -int64(len(digits)):
-		width = saturatedBytes(width, 1)
-	default:
-		width = saturatedBytes(width, saturatedBytes(2, -scale-int64(len(digits))))
-	}
-	fixed = fixed && width <= maxFixedAggregateJSON
 	e.numberOut = e.numberOut[:0]
-	if fixed {
+	if width, fixed := fixedJSONWidth(len(digits), negative, scale); fixed {
 		if width > int64(cap(e.numberOut)) {
 			return Cell{}, errWindowSize
 		}
 		if negative {
 			e.numberOut = append(e.numberOut, '-')
 		}
-		switch {
-		case scale >= 0:
-			e.numberOut = append(e.numberOut, digits...)
-			for range scale {
-				e.numberOut = append(e.numberOut, '0')
-			}
-		case scale > -int64(len(digits)):
-			point := len(digits) + int(scale)
-			e.numberOut = append(e.numberOut, digits[:point]...)
-			e.numberOut = append(e.numberOut, '.')
-			e.numberOut = append(e.numberOut, digits[point:]...)
-		default:
-			e.numberOut = append(e.numberOut, '0', '.')
-			for range -scale - int64(len(digits)) {
-				e.numberOut = append(e.numberOut, '0')
-			}
-			e.numberOut = append(e.numberOut, digits...)
-		}
+		e.numberOut = append(e.numberOut, digits...)
+		e.numberOut = finishFixedJSON(e.numberOut, 0, scale)
 	} else {
+		sign := int64(boolInt(negative))
 		need := saturatedBytes(saturatedBytes(sign, int64(len(digits))), 32)
 		if need > int64(cap(e.numberOut)) {
 			return Cell{}, errWindowSize

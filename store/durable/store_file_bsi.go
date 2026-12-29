@@ -18,7 +18,6 @@ const (
 	tableBSIMagic3 = '1'
 	tableBSIVer    = 1
 	tableBSIHdrLen = 80
-	tableBSICRCLen = 4
 )
 
 var (
@@ -126,57 +125,55 @@ func (idx *TableBSIIndex) resolveCol(name string) (*storeio.BSIView, error) {
 	return nil, ErrTableBSINotFound
 }
 
-// BuildTableBSIIndex scans s once sequentially via VisitColumnBlocks and builds
-// FOR-shifted VRP1+EF16 BSI1 indexes for all integer/NULL columns in cols.
-// Non-integer, escaped, or mixed-type columns are cleanly marked unsupported so
-// callers never observe false results.
-func BuildTableBSIIndex(s *Snapshot, cols []string, scratch *ColumnBlockScratch) (*TableBSIIndex, error) {
+func buildTableSidecarIndex[C any](
+	s *Snapshot,
+	cols []string,
+	scratch *ColumnBlockScratch,
+	label string,
+	onBlock func(c int, cb *storeio.ColumnBlock, rows int) bool,
+	onRow func(c int, raw []byte, found bool) bool,
+	dropCol func(c int),
+	buildCol func(c int, name string) (C, error),
+) (SnapshotIdentity, uint64, []C, error) {
 	if s == nil || s.collection == nil || s.state == nil {
-		return nil, ErrClosed
+		return SnapshotIdentity{}, 0, nil, ErrClosed
 	}
 	if !s.HasDocumentLeaves() {
-		return nil, fmt.Errorf("vibedb: snapshot has no document leaves for BSI build")
+		return SnapshotIdentity{}, 0, nil, fmt.Errorf("vibedb: snapshot has no document leaves for %s build", label)
 	}
 	if scratch == nil {
 		scratch = &ColumnBlockScratch{}
 	}
 	filter, err := NewProjectionFilter(cols)
 	if err != nil {
-		return nil, err
+		return SnapshotIdentity{}, 0, nil, err
 	}
 	ptrs := make([]vibejson.CompiledPointer, len(cols))
 	for i, p := range cols {
 		cp, err := vibejson.CompilePointer(p)
 		if err != nil {
-			return nil, err
+			return SnapshotIdentity{}, 0, nil, err
 		}
 		ptrs[i] = cp
 	}
-
-	vals := make([][]int64, len(cols))
-	valid := make([][]bool, len(cols))
 	supported := make([]bool, len(cols))
 	for i := range cols {
 		supported[i] = true
 	}
+	drop := func(c int) {
+		supported[c] = false
+		dropCol(c)
+	}
 	var totalRows uint64
-
 	visitFn := func(rows int, columns []storeio.ColumnBlock) error {
 		totalRows += uint64(rows)
 		for c := range cols {
-			if !supported[c] {
-				continue
-			}
-			var ok bool
-			vals[c], valid[c], ok = appendSidecarIntBlock(vals[c], valid[c], &columns[c], rows)
-			if !ok {
-				supported[c] = false
-				vals[c], valid[c] = nil, nil
+			if supported[c] && !onBlock(c, &columns[c], rows) {
+				drop(c)
 			}
 		}
 		return nil
 	}
-
 	rowFn := func(raw []byte) error {
 		totalRows++
 		for c := range cols {
@@ -184,55 +181,85 @@ func BuildTableBSIIndex(s *Snapshot, cols []string, scratch *ColumnBlockScratch)
 				continue
 			}
 			v, found, err := ptrs[c].GetRaw(raw)
-			if err != nil {
-				supported[c] = false
-				vals[c], valid[c] = nil, nil
-				continue
+			if err != nil || !onRow(c, v.Bytes(), found) {
+				drop(c)
 			}
-			if !found {
-				vals[c] = append(vals[c], 0)
-				valid[c] = append(valid[c], false)
-				continue
-			}
-			iv, ok, isNull := parseStrictCanonicalInt64(v.Bytes())
-			if !ok {
-				supported[c] = false
-				vals[c], valid[c] = nil, nil
-				continue
-			}
-			vals[c] = append(vals[c], iv)
-			valid[c] = append(valid[c], !isNull)
 		}
 		return nil
 	}
-
 	if _, err := s.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, scratch, visitFn, rowFn); err != nil {
-		return nil, err
+		return SnapshotIdentity{}, 0, nil, err
 	}
-
-	var bsiSc storeio.BSIScratch
-	idx := &TableBSIIndex{
-		Identity: s.identity(),
-		RowCount: totalRows,
-		Cols:     make([]TableBSIColumn, len(cols)),
-	}
+	outCols := make([]C, len(cols))
 	for c, name := range cols {
-		col := &idx.Cols[c]
-		col.Name = name
 		if !supported[c] {
+			col, err := buildCol(-1, name)
+			if err != nil {
+				return SnapshotIdentity{}, 0, nil, err
+			}
+			outCols[c] = col
 			continue
 		}
-		raw, err := storeio.BuildBSIInto(nil, vals[c], valid[c], &bsiSc)
+		col, err := buildCol(c, name)
 		if err != nil {
-			return nil, err
+			return SnapshotIdentity{}, 0, nil, err
 		}
-		if err := storeio.OpenBSIInto(raw, &col.view); err != nil {
-			return nil, err
-		}
-		col.raw = raw
-		col.Supported = true
+		outCols[c] = col
 	}
-	return idx, nil
+	return s.identity(), totalRows, outCols, nil
+}
+
+// BuildTableBSIIndex scans s once sequentially via VisitColumnBlocks and builds
+// FOR-shifted VRP1+EF16 BSI1 indexes for all integer/NULL columns in cols.
+// Non-integer, escaped, or mixed-type columns are cleanly marked unsupported so
+// callers never observe false results.
+func BuildTableBSIIndex(s *Snapshot, cols []string, scratch *ColumnBlockScratch) (*TableBSIIndex, error) {
+	vals := make([][]int64, len(cols))
+	valid := make([][]bool, len(cols))
+	var bsiSc storeio.BSIScratch
+	id, totalRows, outCols, err := buildTableSidecarIndex(
+		s, cols, scratch, "BSI",
+		func(c int, cb *storeio.ColumnBlock, rows int) bool {
+			var ok bool
+			vals[c], valid[c], ok = appendSidecarIntBlock(vals[c], valid[c], cb, rows)
+			return ok
+		},
+		func(c int, raw []byte, found bool) bool {
+			if !found {
+				vals[c] = append(vals[c], 0)
+				valid[c] = append(valid[c], false)
+				return true
+			}
+			iv, ok, isNull := parseStrictCanonicalInt64(raw)
+			if !ok {
+				return false
+			}
+			vals[c] = append(vals[c], iv)
+			valid[c] = append(valid[c], !isNull)
+			return true
+		},
+		func(c int) { vals[c], valid[c] = nil, nil },
+		func(c int, name string) (TableBSIColumn, error) {
+			col := TableBSIColumn{Name: name}
+			if c < 0 {
+				return col, nil
+			}
+			raw, err := storeio.BuildBSIInto(nil, vals[c], valid[c], &bsiSc)
+			if err != nil {
+				return col, err
+			}
+			if err := storeio.OpenBSIInto(raw, &col.view); err != nil {
+				return col, err
+			}
+			col.raw = raw
+			col.Supported = true
+			return col, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &TableBSIIndex{Identity: id, RowCount: totalRows, Cols: outCols}, nil
 }
 
 var bsiNullLiteral = []byte("null")
@@ -453,6 +480,28 @@ func AppendTableBSIInto(dst []byte, idx *TableBSIIndex) []byte {
 	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
 }
 
+func decodeSidecarColumnEntries(src []byte, colCount, pos, end int, corrupt error, visit func(i int, name string, raw []byte, supported bool) error) error {
+	for i := range colCount {
+		name, nextPos, ok := decodeSidecarStr(src, pos, end)
+		if !ok || end-nextPos < 1 {
+			return corrupt
+		}
+		sup := src[nextPos]
+		raw, nextPos, ok := decodeSidecarBlob(src, nextPos+1, end)
+		if !ok || sup > 1 || (sup == 0 && len(raw) != 0) {
+			return corrupt
+		}
+		pos = nextPos
+		if err := visit(i, name, raw, sup == 1); err != nil {
+			return err
+		}
+	}
+	if pos != end {
+		return corrupt
+	}
+	return nil
+}
+
 // DecodeTableBSIInto strictly validates CRC32C, header, trailing bytes, and every
 // inner BSI1 column (fail-closed), populating dst with zero-copy raw views.
 func DecodeTableBSIInto(src []byte, dst *TableBSIIndex) error {
@@ -472,35 +521,23 @@ func DecodeTableBSIInto(src []byte, dst *TableBSIIndex) error {
 	} else {
 		dst.Cols = dst.Cols[:colCount]
 	}
-	for i := range colCount {
-		name, nextPos, ok := decodeSidecarStr(src, pos, payloadEnd)
-		if !ok || payloadEnd-nextPos < 1 {
-			return ErrTableBSICorrupt
-		}
-		sup := src[nextPos]
-		raw, nextPos, ok := decodeSidecarBlob(src, nextPos+1, payloadEnd)
-		if !ok || sup > 1 {
-			return ErrTableBSICorrupt
-		}
-		pos = nextPos
+	err = decodeSidecarColumnEntries(src, colCount, pos, payloadEnd, ErrTableBSICorrupt, func(i int, name string, raw []byte, supported bool) error {
 		c := &dst.Cols[i]
 		c.Name = name
-		if sup == 1 {
-			if err := storeio.OpenBSIInto(raw, &c.view); err != nil {
-				return ErrTableBSICorrupt
-			}
-			c.raw = raw
-			c.Supported = true
-		} else {
-			if len(raw) != 0 {
-				return ErrTableBSICorrupt
-			}
+		if !supported {
 			c.raw = nil
 			c.Supported = false
+			return nil
 		}
-	}
-	if pos != payloadEnd {
-		return ErrTableBSICorrupt
+		if err := storeio.OpenBSIInto(raw, &c.view); err != nil {
+			return ErrTableBSICorrupt
+		}
+		c.raw = raw
+		c.Supported = true
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	dst.Identity = id
 	dst.RowCount = rowCount

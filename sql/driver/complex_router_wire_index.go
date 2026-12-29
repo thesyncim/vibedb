@@ -143,6 +143,21 @@ func asComplexRawInt64(rv vibejson.RawValue) (int64, bool) {
 	return 0, false
 }
 
+func readComplexTSVField(c *vibejson.DecodeCursor, dst []byte) ([]byte, error) {
+	rv, err := c.Raw()
+	if err != nil {
+		return dst, err
+	}
+	if rv.Kind() != jsondoc.String {
+		return dst, nil
+	}
+	out, ok, _ := rv.AppendText(dst[:0])
+	if !ok {
+		return dst[:0], nil
+	}
+	return out, nil
+}
+
 func appendTSVSpans(tsv *pgfts.TSVector, raw []byte, arena []byte, spans []complexByteSpan) ([]byte, []complexByteSpan, uint32, uint32) {
 	if len(raw) == 0 {
 		return arena, spans, 0, 0
@@ -183,6 +198,14 @@ type complexParentRowDecoder struct {
 	hasComplexJS bool
 }
 
+func readComplexRawBytesField(c *vibejson.DecodeCursor, dst []byte) ([]byte, error) {
+	rv, err := c.Raw()
+	if err != nil {
+		return dst, err
+	}
+	return appendComplexRawBytes(dst, rv), nil
+}
+
 func (d *complexParentRowDecoder) reset() {
 	d.scope = ""
 	d.pkOff = 0
@@ -213,11 +236,10 @@ func (d *complexParentRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 			break
 		}
 		if k == p.scopeCol {
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.scopeBuf, rerr = readComplexRawBytesField(&c, d.scopeBuf); rerr != nil {
 				return c, rerr
 			}
-			d.scopeBuf = appendComplexRawBytes(d.scopeBuf, rv)
 			if s, found := d.scopeIntern.Get(d.scopeBuf); found {
 				d.scope = s
 			} else {
@@ -228,11 +250,10 @@ func (d *complexParentRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 			continue
 		}
 		if k == p.pkCol {
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.tmp, rerr = readComplexRawBytesField(&c, d.tmp); rerr != nil {
 				return c, rerr
 			}
-			d.tmp = appendComplexRawBytes(d.tmp, rv)
 			d.pkOff = uint32(len(d.pkArena))
 			d.pkLen = uint32(len(d.tmp))
 			d.pkArena = append(d.pkArena, d.tmp...)
@@ -287,16 +308,9 @@ func (d *complexParentRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 			continue
 		}
 		if p.parentTSVCol != "" && k == p.parentTSVCol {
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.tsvBuf, rerr = readComplexTSVField(&c, d.tsvBuf); rerr != nil {
 				return c, rerr
-			}
-			if rv.Kind() == jsondoc.String {
-				var okText bool
-				d.tsvBuf, okText, _ = rv.AppendText(d.tsvBuf[:0])
-				if !okText {
-					d.tsvBuf = d.tsvBuf[:0]
-				}
 			}
 			continue
 		}
@@ -358,16 +372,9 @@ func (d *complexAcctRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibe
 			}
 			d.acctKey, d.tmp = stringifyComplexRawValue(rv, d.tmp)
 		case p.acctTSVCol:
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.tsvBuf, rerr = readComplexTSVField(&c, d.tsvBuf); rerr != nil {
 				return c, rerr
-			}
-			if rv.Kind() == jsondoc.String {
-				var okText bool
-				d.tsvBuf, okText, _ = rv.AppendText(d.tsvBuf[:0])
-				if !okText {
-					d.tsvBuf = d.tsvBuf[:0]
-				}
 			}
 		default:
 			if err := c.Skip(); err != nil {
@@ -418,23 +425,20 @@ func (d *complexMemberRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 		}
 		switch k {
 		case p.scopeCol:
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.scopeBuf, rerr = readComplexRawBytesField(&c, d.scopeBuf); rerr != nil {
 				return c, rerr
 			}
-			d.scopeBuf = appendComplexRawBytes(d.scopeBuf, rv)
 		case p.pkCol:
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.pkBuf, rerr = readComplexRawBytesField(&c, d.pkBuf); rerr != nil {
 				return c, rerr
 			}
-			d.pkBuf = appendComplexRawBytes(d.pkBuf, rv)
 		case p.memberKeyCol:
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.memBuf, rerr = readComplexRawBytesField(&c, d.memBuf); rerr != nil {
 				return c, rerr
 			}
-			d.memBuf = appendComplexRawBytes(d.memBuf, rv)
 		default:
 			if err := c.Skip(); err != nil {
 				return c, err

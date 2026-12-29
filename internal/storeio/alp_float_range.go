@@ -242,16 +242,12 @@ func (v *ALPView) firstExc() (int, uint32) {
 	return 0, math.MaxUint32
 }
 
-func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, collect bool) ([]uint32, int, error) {
-	if v == nil || v.mode >= ALPModeDecimalRaw {
-		return dst[:0], 0, ErrALPWrongMode
-	}
-	if collect {
-		dst = dst[:0]
-	}
-	if v.rows == 0 || math.IsNaN(lo) || math.IsNaN(hi) || lo > hi || (lo == hi && (!loIncl || !hiIncl)) {
-		return dst, 0, nil
-	}
+func (v *ALPView) evalCompressedRange(
+	dst []uint32,
+	isDelta, all, collect, useSIMDCount bool,
+	qLo, qHi int64,
+	excMatches func(excAt int) bool,
+) ([]uint32, int) {
 	matched := 0
 	emit := func(r uint32) {
 		if collect {
@@ -260,61 +256,44 @@ func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, c
 			matched++
 		}
 	}
-	if v.mode == ALPModeFloat64Raw {
-		for i := range v.rows {
-			if alpInFloatRange(math.Float64frombits(binary.LittleEndian.Uint64(v.raw[i*8:])), lo, hi, loIncl, hiIncl) {
-				emit(uint32(i))
-			}
-		}
-		return dst, matched, nil
-	}
-	qLo, qHi, all, none := v.floatRangeIntBounds(lo, hi, loIncl, hiIncl)
-	if none {
-		for i := range v.excCount {
-			if alpInFloatRange(math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[i*8:])), lo, hi, loIncl, hiIncl) {
-				emit(v.excPosAt(i))
-			}
-		}
-		return dst, matched, nil
-	}
 	excAt, nextExc := v.firstExc()
-	excMatches := func() bool {
-		x := math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[excAt*8:]))
+	checkExc := func() bool {
+		hit := excMatches(excAt)
 		excAt, nextExc = v.nextExcAfter(excAt)
-		return alpInFloatRange(x, lo, hi, loIncl, hiIncl)
+		return hit
 	}
 	if all {
 		if !collect {
 			matched = v.rows - v.excCount
 			for i := range v.excCount {
-				if alpInFloatRange(math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[i*8:])), lo, hi, loIncl, hiIncl) {
+				if excMatches(i) {
 					matched++
 				}
 			}
-			return dst, matched, nil
+			return dst, matched
 		}
 		for r := range uint32(v.rows) {
 			if r == nextExc {
-				if excMatches() {
+				if checkExc() {
 					dst = append(dst, r)
 				}
 				continue
 			}
 			dst = append(dst, r)
 		}
-		return dst, matched, nil
+		return dst, matched
 	}
 	span := uint64(qHi) - uint64(qLo)
 	loU := uint64(qLo)
 	w := int(v.width)
 	var buf [256]int64
 	var hits [256]uint32
-	if v.mode == ALPModeFloat64FOR {
+	if !isDelta {
 		for start := 0; start < v.rows; start += len(buf) {
 			n := min(len(buf), v.rows-start)
 			at := (start / 8) * w
 			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+columnbatch.PackedByteLen(n, w)], v.base, w)
-			if nextExc >= uint32(start+n) {
+			if nextExc >= uint32(start+n) && (collect || useSIMDCount) {
 				if collect {
 					dst = alpFilterRangeInt64Into(dst, buf[:n], uint32(start), loU, span)
 				} else {
@@ -327,7 +306,7 @@ func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, c
 				row := uint32(start + i)
 				hit := uint64(buf[i])-loU <= span
 				if row == nextExc {
-					hit = excMatches()
+					hit = checkExc()
 				}
 				if hit {
 					if collect {
@@ -342,11 +321,11 @@ func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, c
 				dst = append(dst, hits[:h]...)
 			}
 		}
-		return dst, matched, nil
+		return dst, matched
 	}
 	val := v.base
 	if nextExc == 0 {
-		if excMatches() {
+		if checkExc() {
 			emit(0)
 		}
 	} else if uint64(val)-loU <= span {
@@ -362,7 +341,7 @@ func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, c
 			row := uint32(start + i + 1)
 			hit := uint64(val)-loU <= span
 			if row == nextExc {
-				hit = excMatches()
+				hit = checkExc()
 			}
 			if hit {
 				if collect {
@@ -377,7 +356,50 @@ func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, c
 			dst = append(dst, hits[:h]...)
 		}
 	}
-	return dst, matched, nil
+	return dst, matched
+}
+
+func (v *ALPView) scanFloatRange(dst []uint32, lo, hi float64, loIncl, hiIncl, collect bool) ([]uint32, int, error) {
+	if v == nil || v.mode >= ALPModeDecimalRaw {
+		return dst[:0], 0, ErrALPWrongMode
+	}
+	if collect {
+		dst = dst[:0]
+	}
+	if v.rows == 0 || math.IsNaN(lo) || math.IsNaN(hi) || lo > hi || (lo == hi && (!loIncl || !hiIncl)) {
+		return dst, 0, nil
+	}
+	matched := 0
+	if v.mode == ALPModeFloat64Raw {
+		for i := range v.rows {
+			if alpInFloatRange(math.Float64frombits(binary.LittleEndian.Uint64(v.raw[i*8:])), lo, hi, loIncl, hiIncl) {
+				if collect {
+					dst = append(dst, uint32(i))
+				} else {
+					matched++
+				}
+			}
+		}
+		return dst, matched, nil
+	}
+	qLo, qHi, all, none := v.floatRangeIntBounds(lo, hi, loIncl, hiIncl)
+	if none {
+		for i := range v.excCount {
+			if alpInFloatRange(math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[i*8:])), lo, hi, loIncl, hiIncl) {
+				if collect {
+					dst = append(dst, v.excPosAt(i))
+				} else {
+					matched++
+				}
+			}
+		}
+		return dst, matched, nil
+	}
+	out, n := v.evalCompressedRange(dst, v.mode == ALPModeFloat64Delta, all, collect, true, qLo, qHi, func(excAt int) bool {
+		x := math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[excAt*8:]))
+		return alpInFloatRange(x, lo, hi, loIncl, hiIncl)
+	})
+	return out, n, nil
 }
 
 // CountALPFloat64Range counts rows in [lo, hi] directly over compressed integer

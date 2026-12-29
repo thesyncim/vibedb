@@ -189,14 +189,14 @@ func (v *compactStreamView) projectionValueLen(row int) (length, peak int, ok bo
 		nDigits := canonicalIntRenderedLen(value)
 		return nDigits, nDigits, true
 	case compactStreamDelta:
-		value, ok := unifiedDeltaIntegerValue(*v, row)
+		value, ok := unifiedDeltaValue(*v, row, false)
 		if !ok {
 			return 0, 0, false
 		}
 		nDigits := canonicalIntRenderedLen(value)
 		return nDigits, nDigits, true
 	case compactStreamDeltaPack:
-		value, ok := unifiedPackedDeltaIntegerValue(*v, row)
+		value, ok := unifiedDeltaValue(*v, row, true)
 		if !ok {
 			return 0, 0, false
 		}

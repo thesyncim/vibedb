@@ -100,44 +100,37 @@ func newFileFreeScratch(
 	return block, scratch, nil
 }
 
+func appendTypedRegion[T any](layout *fileFreeScratchLayout, count int) (at, n uintptr, ok bool) {
+	var zero T
+	return layout.appendRegion(count, unsafe.Sizeof(zero), unsafe.Alignof(zero))
+}
+
 func planFileFreeScratch(
 	fencedCount, imageCount, rangesCount, orderCount int,
 ) (fileFreeScratchLayout, bool) {
 	var layout fileFreeScratchLayout
 	var ok bool
-	layout.fencedAt, layout.fencedCount, ok = layout.appendRegion(
-		fencedCount,
-		unsafe.Sizeof(storeio.FreeExtent{}),
-		unsafe.Alignof(storeio.FreeExtent{}),
-	)
-	if !ok {
+	if layout.fencedAt, layout.fencedCount, ok = appendTypedRegion[storeio.FreeExtent](&layout, fencedCount); !ok {
 		return fileFreeScratchLayout{}, false
 	}
-	layout.imageAt, layout.imageCount, ok = layout.appendRegion(
-		imageCount,
-		unsafe.Sizeof(storeio.FreeExtent{}),
-		unsafe.Alignof(storeio.FreeExtent{}),
-	)
-	if !ok {
+	if layout.imageAt, layout.imageCount, ok = appendTypedRegion[storeio.FreeExtent](&layout, imageCount); !ok {
 		return fileFreeScratchLayout{}, false
 	}
-	layout.rangesAt, layout.rangesCount, ok = layout.appendRegion(
-		rangesCount,
-		unsafe.Sizeof([2]int{}),
-		unsafe.Alignof([2]int{}),
-	)
-	if !ok {
+	if layout.rangesAt, layout.rangesCount, ok = appendTypedRegion[[2]int](&layout, rangesCount); !ok {
 		return fileFreeScratchLayout{}, false
 	}
-	layout.orderAt, layout.orderCount, ok = layout.appendRegion(
-		orderCount,
-		unsafe.Sizeof(freeFoldSlot{}),
-		unsafe.Alignof(freeFoldSlot{}),
-	)
-	if !ok {
+	if layout.orderAt, layout.orderCount, ok = appendTypedRegion[freeFoldSlot](&layout, orderCount); !ok {
 		return fileFreeScratchLayout{}, false
 	}
 	return layout, true
+}
+
+func freeScratchGrowthTarget(capacity, initial, current, needed int) int {
+	target := max(min(capacity, initial), current*2, needed)
+	if capacity > 0 && target > capacity && needed <= capacity {
+		return capacity
+	}
+	return target
 }
 
 func fileFreeScratchSlice[T any](bytes []byte, at, count uintptr) []T {
@@ -159,15 +152,9 @@ const (
 	fileFreeScratchInitialImage  = 4096
 )
 
-// ensureFreeScratchCapacityLocked lazily allocates (or grows) the off-heap
-// free-log planner block under c.writer before a fold, segment promotion, or
-// hole-punch sweep borrows it. Any superseded block is detached and closed
-// cleanly so Close and Stats accounting stay leak-free and exact.
 func (c *Table) ensureFreeScratchCapacityLocked(
 	minFenced, minImage int,
 ) error {
-	// Synthetic unit-test Tables without planned off-heap capacity manage
-	// their own heap slices directly.
 	if c.freeFencedCapacity == 0 && c.freeImageScratchCapacity == 0 {
 		return nil
 	}
@@ -176,24 +163,8 @@ func (c *Table) ensureFreeScratchCapacityLocked(
 		cap(c.freeImageScratch) >= minImage {
 		return nil
 	}
-	targetFenced := max(
-		min(c.freeFencedCapacity, fileFreeScratchInitialFenced),
-		cap(c.freeFenced)*2,
-		minFenced,
-	)
-	if c.freeFencedCapacity > 0 && targetFenced > c.freeFencedCapacity &&
-		minFenced <= c.freeFencedCapacity {
-		targetFenced = c.freeFencedCapacity
-	}
-	targetImage := max(
-		min(c.freeImageScratchCapacity, fileFreeScratchInitialImage),
-		cap(c.freeImageScratch)*2,
-		minImage,
-	)
-	if c.freeImageScratchCapacity > 0 && targetImage > c.freeImageScratchCapacity &&
-		minImage <= c.freeImageScratchCapacity {
-		targetImage = c.freeImageScratchCapacity
-	}
+	targetFenced := freeScratchGrowthTarget(c.freeFencedCapacity, fileFreeScratchInitialFenced, cap(c.freeFenced), minFenced)
+	targetImage := freeScratchGrowthTarget(c.freeImageScratchCapacity, fileFreeScratchInitialImage, cap(c.freeImageScratch), minImage)
 	block, scratch, err := newFileFreeScratch(
 		targetFenced, targetImage, c.freeFoldLimit, c.freeMaxSegments,
 	)

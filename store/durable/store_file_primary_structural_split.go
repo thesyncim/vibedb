@@ -2,7 +2,6 @@ package durable
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -45,29 +44,12 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 	} else if err := c.flushPendingForStructural(); err != nil {
 		return err
 	}
-	state := c.state.Load()
-	if state == nil {
-		return ErrClosed
-	}
-	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
-	if err != nil {
-		return err
-	}
 	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(
-		&path, state, keyBytes, route,
-	); err != nil {
+	state, route, current, sourceIndex, err := c.acquireStructuralTarget(keyBytes, &path, false)
+	if err != nil {
 		return err
 	}
 	defer path.Release()
-	current, err := c.enumeratePathTabletLeaves(&path)
-	if err != nil {
-		return err
-	}
-	sourceIndex := structuralIndexOfBucket(current, route.Bucket)
-	if sourceIndex < 0 {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
 	if _, ok := structuralFreeLocalID(current); !ok {
 		if c.isColumnar() {
 			return c.structuralSplitColumnarMacroTablet(state, &path, current)
@@ -90,32 +72,8 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 					return nil, nil, nil, decErr
 				}
 			} else {
-				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-					path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
-				)
-				if !ok {
-					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
-				}
-				if c.primaryExactActive() {
-					// The left half keeps the source bucket: capture its
-					// pre-split contribution so the commit diffs old against
-					// new. The right half is a fresh bucket.
-					if err := c.captureStructuralOldLocked(
-						route.Bucket, path.leafLease.Page(),
-						storeio.CommonPrimaryLeafBounds{
-							FileEnd:           tx.FileEnd(),
-							NextLogicalID:     tx.NextLogicalID(),
-							AllocationQuantum: uint32(c.options.PageSize),
-						},
-					); err != nil {
-						return nil, nil, nil, err
-					}
-					c.structuralExactOldReady = true
-				}
 				var renderErr error
-				rows, renderErr = stripe.RenderRecordsWithScratch(
-					c.primaryLeafMutationScratch,
-				)
+				rows, renderErr = c.renderStructuralCompactRows(tx, &path, route.Bucket)
 				if renderErr != nil {
 					return nil, nil, nil, renderErr
 				}
@@ -125,10 +83,7 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 					"%w: split needs at least two rows", storeio.ErrInvalidWrite,
 				)
 			}
-			parts := 2
-			for parts < len(rows) && c.splitLeafNeedsMoreParts(rows, parts) {
-				parts++
-			}
+			parts := c.structuralSplitParts(rows, 2)
 			if parts > 2 {
 				var idStack [16]uint16
 				extraLocalIDs, ok := appendStructuralFreeLocalIDs(idStack[:0], current, parts-1)
@@ -159,16 +114,7 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 				return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			rightBucket := storeio.BucketID(rightBucketU)
-			var fenceBuf [128]byte
-			var fenceScratch []byte
-			if len(rows[median].Key) <= len(fenceBuf) {
-				fenceScratch = fenceBuf[:len(rows[median].Key)]
-			} else {
-				fenceScratch = make([]byte, len(rows[median].Key))
-			}
-			rightFence, fenceErr := storeio.ShortestPrimaryFence(
-				fenceScratch, rows[median-1].Key, rows[median].Key,
-			)
+			rightFence, fenceErr := c.structuralFence(rows[median-1].Key, rows[median].Key)
 			if fenceErr != nil {
 				return nil, nil, nil, fenceErr
 			}
@@ -206,10 +152,7 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 				)
 				for at := range current {
 					if at != sourceIndex {
-						final = append(final, storeio.SegmentedTabletRouterLeaf{
-							LocalID: current[at].localID, Fence: current[at].fence,
-							Ref: current[at].ref, Zone: current[at].zone,
-						})
+						final = append(final, structuralRouterLeaf(current[at]))
 						continue
 					}
 					final = append(final,
@@ -236,8 +179,7 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 				}, nil
 		},
 	)
-	if errors.Is(commitErr, storeio.ErrSegmentedTabletRouterNoSpace) ||
-		(!path.directLeaf && len(current) >= 3 && errors.Is(commitErr, ErrPrimaryMacroSplitRequired)) {
+	if c.shouldSpillMacroSplit(&path, len(current), commitErr) {
 		// Exact whole-tablet packing can still exhaust all sixteen byte-packed
 		// anchors while LocalIDs remain, or a multi-way split can need more
 		// LocalIDs than remain in the tablet. Spill bounded trailing metadata
@@ -288,10 +230,7 @@ func (c *Table) structuralSplitPrimaryMacroTablet(
 				[]storeio.SegmentedTabletRouterLeaf, 0, moveAt,
 			)
 			for at := 0; at < moveAt; at++ {
-				left = append(left, storeio.SegmentedTabletRouterLeaf{
-					LocalID: current[at].localID, Fence: current[at].fence,
-					Ref: current[at].ref, Zone: current[at].zone,
-				})
+				left = append(left, structuralRouterLeaf(current[at]))
 			}
 			right := make(
 				[]storeio.SegmentedTabletRouterLeaf, 0, spillLeaves,
@@ -331,12 +270,7 @@ func (c *Table) structuralSplitPrimaryMacroTablet(
 					// capture its pre-move contribution for the retraction
 					// records before releasing the lease.
 					encodeErr = c.captureStructuralOldLocked(
-						source.bucket, lease.Page(),
-						storeio.CommonPrimaryLeafBounds{
-							FileEnd:           tx.FileEnd(),
-							NextLogicalID:     tx.NextLogicalID(),
-							AllocationQuantum: uint32(c.options.PageSize),
-						},
+						source.bucket, lease.Page(), c.structuralLeafBounds(tx),
 					)
 				}
 				lease.Release()

@@ -192,89 +192,19 @@ func (c *Table) DeleteColumnarKeys(keys [][]byte) (int, error) {
 	}
 
 	totalDeleted := 0
-	idx := 0
-	chunkLimit := len(sortedKeys)
-	for idx < len(sortedKeys) {
-		state := c.state.Load()
-		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-			return totalDeleted, storeio.ErrGlobalTabletCatalogCorrupt
-		}
-		router := c.primaryRouter.Load()
-		if router == nil {
-			return totalDeleted, storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		firstKey := sortedKeys[idx]
-		route, ok := router.Route(firstKey)
-		if !ok {
-			return totalDeleted, storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		var path filePrimaryMutationPath
-		if err := c.acquirePrimaryRoutingPath(&path, state, firstKey, route); err != nil {
-			return totalDeleted, err
-		}
-		tabletID := path.tabletID()
-
-		endIdx := idx + 1
-		for endIdx < len(sortedKeys) {
-			r, rOK := router.Route(sortedKeys[endIdx])
-			if !rOK {
-				path.Release()
-				return totalDeleted, storeio.ErrSegmentedTabletRouterCorrupt
+	err := c.forEachColumnarTabletChunkLocked(
+		sortedKeys,
+		func(err error) bool { return errors.Is(err, storeio.ErrTooManyPages) },
+		func(state *fileStoreState, path *filePrimaryMutationPath, idx, subEnd int) error {
+			deleted, err := c.deleteColumnarTabletLocked(state, path, sortedKeys[idx:subEnd])
+			if err != nil {
+				return err
 			}
-			tid, _, okSplit := storeio.SplitTabletLocalIdentityBucket(uint32(r.Bucket))
-			if !okSplit || tid != tabletID {
-				break
-			}
-			endIdx++
-		}
-		subEnd := min(endIdx, idx+chunkLimit)
-
-		deleted, err := c.deleteColumnarTabletLocked(state, &path, sortedKeys[idx:subEnd])
-		if errors.Is(err, storeio.ErrTooManyPages) {
-			path.Release()
-			if subEnd-idx > 1 {
-				chunkLimit = (subEnd - idx) / 2
-				continue
-			}
-			return totalDeleted, err
-		}
-		if errors.Is(err, ErrPrimaryMacroSplitRequired) ||
-			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
-			current, enumErr := c.enumeratePathTabletLeaves(&path)
-			if enumErr != nil {
-				path.Release()
-				return totalDeleted, enumErr
-			}
-			if len(current) >= 2 {
-				splitErr := c.structuralSplitColumnarMacroTablet(state, &path, current)
-				path.Release()
-				if splitErr != nil {
-					return totalDeleted, splitErr
-				}
-				continue
-			}
-			path.Release()
-			if subEnd-idx > 1 {
-				chunkLimit = (subEnd - idx) / 2
-				continue
-			}
-			return totalDeleted, err
-		}
-		path.Release()
-		if err != nil {
-			return totalDeleted, err
-		}
-		totalDeleted += deleted
-		idx = subEnd
-		if chunkLimit < len(sortedKeys) {
-			chunkLimit = min(len(sortedKeys), max(chunkLimit*2, 1))
-		}
-	}
-
-	if totalDeleted > 0 {
-		c.reclaimTrailingSpaceLocked()
-	}
-	return totalDeleted, nil
+			totalDeleted += deleted
+			return nil
+		},
+	)
+	return totalDeleted, err
 }
 
 func (c *Table) deleteColumnarTabletLocked(

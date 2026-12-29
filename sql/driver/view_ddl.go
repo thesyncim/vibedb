@@ -89,39 +89,18 @@ func (c *conn) prepareViewDDL(
 			return nil, err
 		}
 		catalogTables, catalogViews, effGraphs := c.effectiveCatalogLocked()
-		_, viewExists := catalogViews.find(tree.DropView.Name)
-		tbl, tableExists := catalogTables.find(tree.DropView.Name)
-		_, graphExists := effGraphs.find(tree.DropView.Name)
-		c.db.mu.RUnlock()
 		if tree.DropView.Materialized {
-			if graphExists {
-				return nil, wrongPropertyGraphObjectType("DROP MATERIALIZED VIEW", tree.DropView.Name, tree.DropView.Pos)
-			}
-			if viewExists {
-				return nil, wrongDropMaterializedViewObjectType(
-					tree.DropView.Name, tree.DropView.Pos, "view",
-				)
-			}
-			if tableExists && !tbl.meta.isMaterializedView() {
-				return nil, wrongDropMaterializedViewObjectType(
-					tree.DropView.Name, tree.DropView.Pos, "table",
-				)
-			}
-			if !tableExists && !tree.DropView.IfExists {
-				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, tree.DropView.Name)
+			_, _, err := checkDropMatViewTarget(tree.DropView, catalogTables, catalogViews, effGraphs.get(tree.DropView.Name) != nil, isTableMatView)
+			c.db.mu.RUnlock()
+			if err != nil {
+				return nil, err
 			}
 			return prepared, nil
 		}
-		if graphExists {
-			return nil, wrongDropViewPropertyGraphObjectType(tree.DropView.Name, tree.DropView.Pos)
-		}
-		if tableExists {
-			return nil, wrongDropViewObjectType(
-				tree.DropView.Name, tree.DropView.Pos, tbl,
-			)
-		}
-		if !viewExists && !tree.DropView.IfExists {
-			return nil, fmt.Errorf("%w: %q", ErrViewNotFound, tree.DropView.Name)
+		_, err := checkDropViewTarget(tree.DropView, catalogTables, catalogViews, effGraphs.get(tree.DropView.Name) != nil, identityTable)
+		c.db.mu.RUnlock()
+		if err != nil {
+			return nil, err
 		}
 	case sqlast.KindRefreshMaterializedView:
 		if tree.RefreshMaterializedView == nil {
@@ -132,21 +111,10 @@ func (c *conn) prepareViewDDL(
 			return nil, err
 		}
 		catalogTables, catalogViews, _ := c.effectiveCatalogLocked()
-		_, viewExists := catalogViews.find(tree.RefreshMaterializedView.Name)
-		tbl, tableExists := catalogTables.find(tree.RefreshMaterializedView.Name)
+		_, err := checkRefreshMatViewTarget(tree.RefreshMaterializedView, catalogTables, catalogViews, false, isTableMatView)
 		c.db.mu.RUnlock()
-		if viewExists {
-			return nil, wrongRefreshMaterializedViewObjectType(
-				tree.RefreshMaterializedView.Name, tree.RefreshMaterializedView.Pos, "view",
-			)
-		}
-		if !tableExists {
-			return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, tree.RefreshMaterializedView.Name)
-		}
-		if !tbl.meta.isMaterializedView() {
-			return nil, wrongRefreshMaterializedViewObjectType(
-				tree.RefreshMaterializedView.Name, tree.RefreshMaterializedView.Pos, "table",
-			)
+		if err != nil {
+			return nil, err
 		}
 	case sqlast.KindAnalyze:
 		if tree.AnalyzeStmt == nil {
@@ -164,20 +132,7 @@ func (c *conn) prepareViewDDL(
 				metaCopy = tbl.meta.clone()
 			}
 			c.db.mu.RUnlock()
-			if viewExists {
-				return nil, &wrongObjectTypeError{
-					operation: "ANALYZE",
-					name:      tree.AnalyzeStmt.Table,
-					actual:    "view",
-					expected:  "table",
-					hint:      "ordinary views have no physical storage to analyze",
-					pos:       tree.AnalyzeStmt.Pos,
-				}
-			}
-			if !tableExists {
-				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.AnalyzeStmt.Table)
-			}
-			if err := validateAnalyzeColumns(tree.AnalyzeStmt.Table, metaCopy, tree.AnalyzeStmt.Columns); err != nil {
+			if err := validateAnalyzeTarget(tree.AnalyzeStmt.Table, tree.AnalyzeStmt.Pos, tree.AnalyzeStmt.Columns, viewExists, metaCopy, tableExists, false); err != nil {
 				return nil, err
 			}
 		}
@@ -266,12 +221,8 @@ func (d *database) createViewLocked(
 		}
 	}
 	if !replacing {
-		if err := checkCatalogViewCount(d.catalog.Views.len() + 1); err != nil {
-			prefix := "CREATE VIEW"
-			if definition.OrReplace {
-				prefix = "CREATE OR REPLACE VIEW"
-			}
-			return nil, fmt.Errorf("vibedb: %s %q: %w", prefix, name, err)
+		if err := checkNewViewCount(definition.OrReplace, name, d.catalog.Views.len()+1); err != nil {
+			return nil, err
 		}
 	}
 	meta, err := buildViewMeta(
@@ -471,18 +422,10 @@ func (d *database) dropViewLocked(
 	if drop == nil {
 		return nil, fmt.Errorf("vibedb: missing DROP VIEW descriptor")
 	}
-	meta, exists := d.catalog.Views.find(drop.Name)
-	if !exists {
-		if _, isGraph := d.catalog.PropertyGraphs.find(drop.Name); isGraph {
-			return nil, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
-		}
-		if tbl, tableExists := d.tables.find(drop.Name); tableExists {
-			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
-		}
-		if drop.IfExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrViewNotFound, drop.Name)
+	meta := d.catalog.Views.get(drop.Name)
+	exists, err := checkDropViewTarget(drop, d.tables, d.catalog.Views, d.catalog.PropertyGraphs.get(drop.Name) != nil, identityTable)
+	if err != nil || !exists {
+		return result{}, err
 	}
 	if dependent := d.firstDependentViewLocked(drop.Name, true); dependent != "" {
 		return nil, fmt.Errorf(

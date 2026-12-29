@@ -30,6 +30,30 @@ type copyDirectEmitter struct {
 	lastDayBaseUs int64
 }
 
+func newCopyDirectEmitter(cols []copyExportCol, opts CopyExportOptions, sc *copyExportScratch, flushFrame func([]byte) error) copyDirectEmitter {
+	return copyDirectEmitter{
+		cols:       cols,
+		opts:       opts,
+		sc:         sc,
+		flushFrame: flushFrame,
+		frame:      sc.frame[:CopyExportFrameHeader],
+	}
+}
+
+func copyExportColSep(col, numCols int, delim byte) (bool, byte) {
+	if col == numCols-1 {
+		return true, '\n'
+	}
+	return false, delim
+}
+
+func (e *copyDirectEmitter) flushIfFull() error {
+	if len(e.frame) >= CopyExportFrameTarget+CopyExportFrameHeader {
+		return e.flush()
+	}
+	return nil
+}
+
 func (e *copyDirectEmitter) flush() error {
 	if len(e.frame) <= CopyExportFrameHeader {
 		return nil
@@ -89,18 +113,11 @@ func (e *copyDirectEmitter) emitLeaf(rows int, blocks []storeio.ColumnBlock) err
 		}
 		pd := &sc.preDict[c]
 		pd.reset()
-		sep := e.opts.Delim
-		isLast := c == numCols-1
-		if isLast {
-			sep = '\n'
-		}
+		isLast, sep := copyExportColSep(c, numCols, e.opts.Delim)
 		for _, entry := range blk.Entries {
-			var err error
-			pd.data, sc.tmp, sc.unescape, err = appendFormattedJSONField(pd.data, sc.tmp, sc.unescape, entry, e.cols[c].kind, e.opts, isLast, sep)
-			if err != nil {
+			if err := pd.appendEntry(sc, entry, e.cols[c].kind, e.opts, isLast, sep); err != nil {
 				return err
 			}
-			pd.offsets = append(pd.offsets, uint32(len(pd.data)))
 		}
 	}
 
@@ -127,12 +144,8 @@ func (e *copyDirectEmitter) emitLeaf(rows int, blocks []storeio.ColumnBlock) err
 		}
 		for c := range numCols {
 			blk := &blocks[c]
-			isLast := c == numCols-1
-			sep := e.opts.Delim
-			if isLast {
-				sep = '\n'
-			}
-			if blk.Kind == storeio.ColumnBlockMissing || (blk.Nulls != nil && (blk.Nulls[r>>6]&(uint64(1)<<(uint(r)&63))) != 0) {
+			isLast, sep := copyExportColSep(c, numCols, e.opts.Delim)
+			if blk.Kind == storeio.ColumnBlockMissing || (blk.Nulls != nil && isNullBit(blk.Nulls, r)) {
 				e.frame = appendCopyNull(e.frame, e.opts, isLast, sep)
 				continue
 			}
@@ -173,10 +186,8 @@ func (e *copyDirectEmitter) emitLeaf(rows int, blocks []storeio.ColumnBlock) err
 			}
 		}
 		e.rows++
-		if len(e.frame) >= CopyExportFrameTarget+CopyExportFrameHeader {
-			if err := e.flush(); err != nil {
-				return err
-			}
+		if err := e.flushIfFull(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -231,11 +242,7 @@ func (e *copyDirectEmitter) emitRawFallback(raw []byte) error {
 		e.frame = append(e.frame, fcBuf[:]...)
 	}
 	for c := range numCols {
-		isLast := c == numCols-1
-		sep := e.opts.Delim
-		if isLast {
-			sep = '\n'
-		}
+		isLast, sep := copyExportColSep(c, numCols, e.opts.Delim)
 		if sc.rawNull[c] {
 			e.frame = appendCopyNull(e.frame, e.opts, isLast, sep)
 			continue
@@ -246,10 +253,7 @@ func (e *copyDirectEmitter) emitRawFallback(raw []byte) error {
 		}
 	}
 	e.rows++
-	if len(e.frame) >= CopyExportFrameTarget+CopyExportFrameHeader {
-		return e.flush()
-	}
-	return nil
+	return e.flushIfFull()
 }
 
 func appendCopyNull(dst []byte, opts CopyExportOptions, isLast bool, sep byte) []byte {
@@ -335,16 +339,10 @@ func appendFormattedJSONField(
 		val = []byte{'f'}
 	case '"':
 		if len(raw) >= 2 && raw[len(raw)-1] == '"' {
-			inner := raw[1 : len(raw)-1]
-			if bytes.IndexByte(inner, '\\') < 0 {
-				val = inner
-			} else {
-				var ok bool
-				unescape, ok = unescapeJSONStringBytes(unescape[:0], raw)
-				if !ok {
-					return dst, tmp, unescape, errors.New("vibedb: invalid JSON string escape in COPY export")
-				}
-				val = unescape
+			var ok bool
+			val, unescape, ok = unwrapCopyJSONString(unescape, raw)
+			if !ok {
+				return dst, tmp, unescape, errors.New("vibedb: invalid JSON string escape in COPY export")
 			}
 			if kind == ceTimestamp || kind == ceTimestamptz {
 				if formatted, ok := appendPGTimestampText(tmp[:0], val, kind == ceTimestamptz); ok {
@@ -434,12 +432,8 @@ func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw 
 			f1, ok1 := parseASCII2Digits(val[22:24])
 			f2, ok2 := parseASCII2Digits(val[24:26])
 			if okH && okMi && okS && ok0 && ok1 && ok2 {
-				micro := int64(f0)*10000 + int64(f1)*100 + int64(f2)
-				us := dayBaseUs + (int64(h)*3600+int64(mi)*60+int64(se))*1_000_000 + micro
-				var b [12]byte
-				binary.BigEndian.PutUint32(b[0:4], 8)
-				binary.BigEndian.PutUint64(b[4:12], uint64(us))
-				return append(dst, b[:]...), tmp, unescape, nil
+				micro := f0*10000 + f1*100 + f2
+				return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, micro), tmp, unescape, nil
 			}
 		}
 	}
@@ -499,16 +493,10 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 	}
 	var val []byte
 	if raw[0] == '"' && len(raw) >= 2 && raw[len(raw)-1] == '"' {
-		inner := raw[1 : len(raw)-1]
-		if bytes.IndexByte(inner, '\\') < 0 {
-			val = inner
-		} else {
-			var ok bool
-			unescape, ok = unescapeJSONStringBytes(unescape[:0], raw)
-			if !ok {
-				return dst, tmp, unescape, errors.New("vibedb: invalid JSON string escape in binary COPY export")
-			}
-			val = unescape
+		var ok bool
+		val, unescape, ok = unwrapCopyJSONString(unescape, raw)
+		if !ok {
+			return dst, tmp, unescape, errors.New("vibedb: invalid JSON string escape in binary COPY export")
 		}
 	} else {
 		val = raw
@@ -574,12 +562,8 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 		se, _ := parseASCII2Digits(tmp[17:19])
 		micro := int(tmp[20]-'0')*100000 + int(tmp[21]-'0')*10000 + int(tmp[22]-'0')*1000 +
 			int(tmp[23]-'0')*100 + int(tmp[24]-'0')*10 + int(tmp[25]-'0')
-		sec := fastDaysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se)
-		us := (sec-copyExportPGEpochDays*86400)*1_000_000 + int64(micro)
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], uint64(us))
-		return append(dst, b[:]...), tmp, unescape, nil
+		dayBaseUs := (fastDaysFromCivil(y, m, d) - copyExportPGEpochDays) * 86400 * 1_000_000
+		return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, micro), tmp, unescape, nil
 	default:
 		var l [4]byte
 		binary.BigEndian.PutUint32(l[:], uint32(len(val)))
@@ -611,10 +595,27 @@ func appendPGTimestampText(dst, raw []byte, withTZ bool) ([]byte, bool) {
 	return dst, true
 }
 
+func appendBinaryTimestamp(dst []byte, dayBaseUs int64, h, mi, se, micro int) []byte {
+	us := dayBaseUs + (int64(h)*3600+int64(mi)*60+int64(se))*1_000_000 + int64(micro)
+	var b [12]byte
+	binary.BigEndian.PutUint32(b[0:4], 8)
+	binary.BigEndian.PutUint64(b[4:12], uint64(us))
+	return append(dst, b[:]...)
+}
+
 func unescapeJSONStringBytes(dst, raw []byte) ([]byte, bool) {
 	rv := vibejson.RawValue{Src: raw}
 	out, ok, err := rv.AppendText(dst)
 	return out, err == nil && ok
+}
+
+func unwrapCopyJSONString(unescape, raw []byte) (val, outUnescape []byte, ok bool) {
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return inner, unescape, true
+	}
+	out, ok := unescapeJSONStringBytes(unescape[:0], raw)
+	return out, out, ok
 }
 
 func parseCopyUUID(raw []byte, out *[16]byte) bool {

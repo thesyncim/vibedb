@@ -157,32 +157,30 @@ func (m *vli1Model) build(keys []uint64, start int) {
 		slope++
 	}
 	maxErr := 0
+	m.base = base
+	m.slope = slope
+	m.start = uint8(start)
 	for i := start; i < count; i++ {
 		k := keys[i]
 		if i > start && k < keys[i-1] {
 			// Unsorted guard: fail closed to binary search.
+			*m = vli1Model{}
 			return
 		}
-		p, _ := bits.Mul64(k-base, slope)
-		pred := count - 1
-		if p < uint64(count-start) {
-			pred = start + int(p)
-		}
+		pred := m.predictSlot(count, k)
 		d := i - pred
 		if d < 0 {
 			d = -d
 		}
 		if d > vli1MaxError {
+			*m = vli1Model{}
 			return
 		}
 		if d > maxErr {
 			maxErr = d
 		}
 	}
-	m.base = base
-	m.slope = slope
 	m.maxErr = uint8(maxErr)
-	m.start = uint8(start)
 	m.active = 1
 }
 
@@ -238,10 +236,7 @@ func (m *vli1Model) buildASCIIDecimal(searchKeys []uint64, count, first, skip in
 	return true
 }
 
-// bounds returns an inclusive [lo, hi] range guaranteed to contain the true
-// lexical floor index for window (with window >= m.base). Caller must handle
-// window < m.base separately.
-func (m *vli1Model) bounds(count int, window uint64) (lo, hi int) {
+func (m *vli1Model) predictSlot(count int, window uint64) int {
 	start := int(m.start)
 	var p uint64
 	if m.slope == 0 {
@@ -249,19 +244,20 @@ func (m *vli1Model) bounds(count int, window uint64) (lo, hi int) {
 	} else {
 		p, _ = bits.Mul64(window-m.base, m.slope)
 	}
-	pred := count - 1
 	if p < uint64(count-start) {
-		pred = start + int(p)
+		return start + int(p)
 	}
+	return count - 1
+}
+
+// bounds returns an inclusive [lo, hi] range guaranteed to contain the true
+// lexical floor index for window (with window >= m.base). Caller must handle
+// window < m.base separately.
+func (m *vli1Model) bounds(count int, window uint64) (lo, hi int) {
+	pred := m.predictSlot(count, window)
 	errB := int(m.maxErr)
-	lo = pred - errB - 1
-	if lo < 0 {
-		lo = 0
-	}
-	hi = pred + errB
-	if hi >= count {
-		hi = count - 1
-	}
+	lo = max(pred-errB-1, 0)
+	hi = min(pred+errB, count-1)
 	return lo, hi
 }
 
@@ -307,19 +303,9 @@ func vli1SearchFloor(keys []uint64, m *vli1Model, window uint64) (int, bool) {
 		} else if m.maxErr == 0 {
 			// Exact linear predictor fast path (sequential keys, timestamps,
 			// ASCII-decimal IDs): at most 3 key checks, zero loop.
-			start := int(m.start)
+			pred := m.predictSlot(count, window)
 			if m.slope == 0 {
-				d := window - m.base
-				if d >= uint64(count-start) {
-					return count - 1, keys[count-1] == window
-				}
-				idx := start + int(d)
-				return idx, keys[idx] == window
-			}
-			p, _ := bits.Mul64(window-m.base, m.slope)
-			pred := count - 1
-			if p < uint64(count-start) {
-				pred = start + int(p)
+				return pred, keys[pred] == window
 			}
 			if keys[pred] > window {
 				if pred > 0 && keys[pred-1] > window {

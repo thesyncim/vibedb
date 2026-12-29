@@ -131,18 +131,19 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	}
 
 	var count int64
-	if cmd.format == copyFormatBinary {
-		var fcBuf [2]byte
+	isBinary := cmd.format == copyFormatBinary
+	var fcBuf [2]byte
+	if isBinary {
 		binary.BigEndian.PutUint16(fcBuf[:], uint16(len(colNames)))
-		for rows.Next() {
-			if count&255 == 0 {
-				if s.w.err != nil {
-					return s.w.err
-				}
-				if s.takeCancel() {
-					return s.queryCanceledError()
-				}
+	}
+	delim := cmd.delimiter
+	for rows.Next() {
+		if count&255 == 0 {
+			if err := s.checkCopyExportWritable(); err != nil {
+				return err
 			}
+		}
+		if isBinary {
 			buf = append(buf, fcBuf[:]...)
 			for i := range colNames {
 				var encErr error
@@ -151,23 +152,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 					return encErr
 				}
 			}
-			count++
-			if fErr := flushIfFull(); fErr != nil {
-				return fErr
-			}
-		}
-		buf = appendCopyBinaryTrailer(buf)
-	} else {
-		delim := cmd.delimiter
-		for rows.Next() {
-			if count&255 == 0 {
-				if s.w.err != nil {
-					return s.w.err
-				}
-				if s.takeCancel() {
-					return s.queryCanceledError()
-				}
-			}
+		} else {
 			for i := range colNames {
 				if i > 0 {
 					buf = append(buf, delim)
@@ -179,11 +164,14 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 				}
 			}
 			buf = append(buf, '\n')
-			count++
-			if fErr := flushIfFull(); fErr != nil {
-				return fErr
-			}
 		}
+		count++
+		if fErr := flushIfFull(); fErr != nil {
+			return fErr
+		}
+	}
+	if isBinary {
+		buf = appendCopyBinaryTrailer(buf)
 	}
 	if err := rows.Close(); err != nil {
 		_ = s.takeCancel()

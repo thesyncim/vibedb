@@ -174,13 +174,9 @@ func prepareRecoveryDeltaBatch(
 	)
 }
 
-func prepareRecoveryBatchForKind(
-	recordKind uint16, sectorSize uint32, entries []RecoveryBatchEntry,
+func buildRecoveryBatchPlan(
+	recordKind uint16, sectorSize uint32, entryCount int, body uint64,
 ) (RecoveryBatchPlan, bool) {
-	body, ok := checkedRecoveryBatchEntriesAndBodyLen(recordKind, entries)
-	if !ok {
-		return RecoveryBatchPlan{}, false
-	}
 	padded, ok := checkedRecoveryBatchRecordPaddedSizeForBody(
 		sectorSize, body,
 	)
@@ -190,10 +186,20 @@ func prepareRecoveryBatchForKind(
 	return RecoveryBatchPlan{
 		recordKind: recordKind,
 		sectorSize: sectorSize,
-		entryCount: len(entries),
+		entryCount: entryCount,
 		bodyLen:    body,
 		padded:     padded,
 	}, true
+}
+
+func prepareRecoveryBatchForKind(
+	recordKind uint16, sectorSize uint32, entries []RecoveryBatchEntry,
+) (RecoveryBatchPlan, bool) {
+	body, ok := checkedRecoveryBatchEntriesAndBodyLen(recordKind, entries)
+	if !ok {
+		return RecoveryBatchPlan{}, false
+	}
+	return buildRecoveryBatchPlan(recordKind, sectorSize, len(entries), body)
 }
 
 func (p RecoveryBatchPlan) validFor(
@@ -262,15 +268,7 @@ func RecoveryBatchRecordPaddedSizeForPayload(
 	if !ok {
 		return maxIntValue
 	}
-	raw := uint64(
-		RecoveryJournalRecordPrefixSize +
-			RecoveryJournalRecordTrailerSize,
-	)
-	raw, ok = checkedSizeAdd(raw, body, uint64(maxIntValue))
-	if !ok {
-		return maxIntValue
-	}
-	padded, ok := checkedRecoveryPadRaw(sectorSize, raw)
+	padded, ok := checkedRecoveryBatchRecordPaddedSizeForBody(sectorSize, body)
 	if !ok {
 		return maxIntValue
 	}
@@ -341,17 +339,29 @@ func encodeRecoveryBatchRecordPrepared(
 	dst []byte, sectorSize uint32, rec RecoveryRecord,
 	plan RecoveryBatchPlan,
 ) (int, error) {
-	if rec.Sequence == 0 || rec.Generation == 0 {
-		return 0, fmt.Errorf("%w: zero sequence or generation", ErrInvalidWrite)
-	}
 	if rec.Kind != recoveryRecordKindBatch &&
-		rec.Kind != recoveryRecordKindDeltaBatch ||
-		!plan.validForKind(rec.Kind, sectorSize, len(rec.Entries)) {
+		rec.Kind != recoveryRecordKindDeltaBatch {
 		return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
 	}
 	if rec.Kind == recoveryRecordKindDeltaBatch &&
 		rec.Generation < uint64(len(rec.Entries)) {
 		return 0, fmt.Errorf("%w: delta batch generation range", ErrInvalidWrite)
+	}
+	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, false)
+}
+
+func encodeRecoveryBatchFrame(
+	dst []byte, sectorSize uint32, rec RecoveryRecord,
+	plan RecoveryBatchPlan, withConditional bool,
+) (int, error) {
+	if rec.Sequence == 0 || rec.Generation == 0 {
+		return 0, fmt.Errorf("%w: zero sequence or generation", ErrInvalidWrite)
+	}
+	if withConditional && !recoveryConditionalHeaderValid(rec.Conditional) {
+		return 0, fmt.Errorf("%w: conditional header", ErrInvalidWrite)
+	}
+	if !plan.validForKind(rec.Kind, sectorSize, len(rec.Entries)) {
+		return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
 	}
 	if len(dst) < plan.padded {
 		return 0, fmt.Errorf("%w: batch record buffer has %d bytes, need %d",
@@ -361,6 +371,14 @@ func encodeRecoveryBatchRecordPrepared(
 	writeRecoveryRecordPrefix(buf, rec.Kind, rec.Sequence, rec.Generation, uint32(len(rec.Entries)), uint32(plan.bodyLen))
 	cursor := uint64(RecoveryJournalRecordPrefixSize)
 	bodyEnd := cursor + plan.bodyLen
+	if withConditional {
+		headerEnd := cursor + RecoveryConditionalHeaderSize
+		if headerEnd > bodyEnd {
+			return 0, fmt.Errorf("%w: conditional batch plan", ErrInvalidWrite)
+		}
+		encodeRecoveryConditionalHeader(buf[cursor:headerEnd], rec.Conditional)
+		cursor = headerEnd
+	}
 	cursor, err := encodeRecoveryBatchEntries(buf, cursor, bodyEnd, rec.Kind, rec.Entries)
 	if err != nil {
 		return 0, err
@@ -384,16 +402,27 @@ func decodeRecoveryBatchRecord(
 			"unsupported batch record kind",
 		)
 	}
+	return decodeRecoveryBatchFrame(src, sectorSize, expectedSequence, recordKind, scratch, discard, false)
+}
+
+func decodeRecoveryBatchFrame(
+	src []byte, sectorSize uint32, expectedSequence uint64,
+	recordKind uint16, scratch []RecoveryBatchEntry, discard, withConditional bool,
+) (RecoveryRecord, int, error) {
+	label := "batch"
+	if withConditional {
+		label = "conditional batch"
+	}
 	sequence := binary.LittleEndian.Uint64(src[8:16])
 	generation := binary.LittleEndian.Uint64(src[16:24])
 	entryCount := binary.LittleEndian.Uint32(src[24:28])
 	bodyLen := binary.LittleEndian.Uint32(src[28:32])
 	if sequence != expectedSequence && sequence != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalTailError("batch sequence")
+		return RecoveryRecord{}, 0, recoveryJournalTailError(label + " sequence")
 	}
 	bodyEnd := uint64(RecoveryJournalRecordPrefixSize) + uint64(bodyLen)
 	if bodyEnd+RecoveryJournalRecordTrailerSize > uint64(len(src)) {
-		return RecoveryRecord{}, 0, recoveryJournalTailError("batch length overruns region")
+		return RecoveryRecord{}, 0, recoveryJournalTailError(label + " length overruns region")
 	}
 	checksum := PageChecksum(src[:bodyEnd])
 	stored := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
@@ -401,33 +430,50 @@ func decodeRecoveryBatchRecord(
 		binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) != ^checksum {
 		if recoveryStandaloneLayoutAuthenticated(src) {
 			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"batch kind authenticates standalone layout",
+				label + " kind authenticates standalone layout",
 			)
 		}
-		return RecoveryRecord{}, 0, recoveryJournalTailError("batch checksum")
+		return RecoveryRecord{}, 0, recoveryJournalTailError(label + " checksum")
 	}
 	if sequence == 0 || generation == 0 || entryCount == 0 ||
-		binary.LittleEndian.Uint16(src[6:8]) != 0 {
+		binary.LittleEndian.Uint16(src[6:8]) != 0 ||
+		(withConditional && uint64(bodyLen) < RecoveryConditionalHeaderSize) {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid batch framing",
+			"checksum-valid " + label + " framing",
 		)
+	}
+	var conditional RecoveryConditionalHeader
+	entryStart := uint64(RecoveryJournalRecordPrefixSize)
+	entriesBody := uint64(bodyLen)
+	if withConditional {
+		var ok bool
+		conditional, ok = decodeRecoveryConditionalHeader(
+			src[RecoveryJournalRecordPrefixSize : RecoveryJournalRecordPrefixSize+RecoveryConditionalHeaderSize],
+		)
+		if !ok {
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
+				"checksum-valid conditional header",
+			)
+		}
+		entryStart += RecoveryConditionalHeaderSize
+		entriesBody -= RecoveryConditionalHeaderSize
 	}
 	// Every entry has a fixed header and a non-empty key. Prove the peer-chosen
 	// count fits both the framed body and native slice capacity before make;
 	// otherwise a tiny checksummed body could request a multi-gigabyte arena.
 	if uint64(entryCount) >
-		uint64(bodyLen)/(RecoveryBatchEntryHeaderSize+1) ||
+		entriesBody/(RecoveryBatchEntryHeaderSize+1) ||
 		uint64(entryCount) > uint64(maxIntValue) {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid batch entry count overruns body",
+			"checksum-valid " + label + " entry count overruns body",
 		)
 	}
 	if !recoveryBatchEntryArenaFits(uint64(entryCount)) {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid batch entry arena overflows address space",
+			"checksum-valid " + label + " entry arena overflows address space",
 		)
 	}
-	entries, err := scanRecoveryEntries(src, RecoveryJournalRecordPrefixSize, bodyEnd, entryCount, recordKind, scratch, discard)
+	entries, err := scanRecoveryEntries(src, entryStart, bodyEnd, entryCount, recordKind, scratch, discard)
 	if err != nil {
 		return RecoveryRecord{}, 0, err
 	}
@@ -442,14 +488,15 @@ func decodeRecoveryBatchRecord(
 	)
 	if !ok {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid padded batch length",
+			"checksum-valid padded " + label + " length",
 		)
 	}
 	rec := RecoveryRecord{
-		Sequence:   sequence,
-		Generation: generation,
-		Kind:       recordKind,
-		Entries:    entries,
+		Sequence:    sequence,
+		Generation:  generation,
+		Kind:        recordKind,
+		Entries:     entries,
+		Conditional: conditional,
 	}
 	return rec, padded, nil
 }
@@ -791,20 +838,28 @@ func (rj *RecoveryJournal) PrepareDeltaBatch(
 	return plan, nil
 }
 
-// PreparedBatchFitsAllocated reports whether a prepared batch fits within the
-// journal's currently preallocated Capacity without requiring an adaptive
-// GrowCapacity header sync.
-func (rj *RecoveryJournal) PreparedBatchFitsAllocated(plan RecoveryBatchPlan) bool {
+func (rj *RecoveryJournal) preparedBatchEnd(plan RecoveryBatchPlan) (uint64, error) {
 	if rj.nextSequence == 0 {
-		return false
+		return 0, ErrRecoveryJournalFull
 	}
 	if !plan.validFor(rj.header.SectorSize, plan.entryCount) {
-		return false
+		return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
 	}
 	end, ok := checkedSizeAdd(
 		rj.cursor, uint64(plan.padded), ^uint64(0),
 	)
-	return ok && end <= min(rj.header.Capacity, RecoveryJournalMaxCapacityBytes)
+	if !ok {
+		return 0, ErrRecoveryJournalFull
+	}
+	return end, nil
+}
+
+// PreparedBatchFitsAllocated reports whether a prepared batch fits within the
+// journal's currently preallocated Capacity without requiring an adaptive
+// GrowCapacity header sync.
+func (rj *RecoveryJournal) PreparedBatchFitsAllocated(plan RecoveryBatchPlan) bool {
+	end, err := rj.preparedBatchEnd(plan)
+	return err == nil && end <= min(rj.header.Capacity, RecoveryJournalMaxCapacityBytes)
 }
 
 // EnsureAdaptiveCapacityForBatch pre-grows an AdaptiveCapacity journal to the
@@ -816,46 +871,18 @@ func (rj *RecoveryJournal) EnsureAdaptiveCapacityForBatch(
 	plan RecoveryBatchPlan,
 	powerSafe bool,
 ) error {
-	if rj.nextSequence == 0 {
-		return ErrRecoveryJournalFull
+	end, err := rj.preparedBatchEnd(plan)
+	if err != nil {
+		return err
 	}
-	if !plan.validFor(rj.header.SectorSize, plan.entryCount) {
-		return fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-	}
-	end, ok := checkedSizeAdd(
-		rj.cursor, uint64(plan.padded), ^uint64(0),
-	)
-	if !ok {
-		return ErrRecoveryJournalFull
-	}
-	if end <= rj.header.Capacity {
-		return nil
-	}
-	if !rj.header.AdaptiveCapacity || end > rj.header.MaxCapacity {
-		return ErrRecoveryJournalFull
-	}
-	target, ok := nextAdaptiveJournalCapacity(
-		rj.header.Capacity, end, rj.header.MaxCapacity, uint64(rj.header.SectorSize),
-	)
-	if !ok {
-		return ErrRecoveryJournalFull
-	}
-	return rj.GrowCapacity(target, powerSafe)
+	return rj.ensureAppendCapacityWith(end, powerSafe)
 }
 
 // PreparedBatchFits reports whether a prepared batch fits at the current
 // cursor. A plan minted for another journal geometry fails closed.
 func (rj *RecoveryJournal) PreparedBatchFits(plan RecoveryBatchPlan) bool {
-	if rj.nextSequence == 0 {
-		return false
-	}
-	if !plan.validFor(rj.header.SectorSize, plan.entryCount) {
-		return false
-	}
-	end, ok := checkedSizeAdd(
-		rj.cursor, uint64(plan.padded), ^uint64(0),
-	)
-	return ok && end <= rj.capacityLimit()
+	end, err := rj.preparedBatchEnd(plan)
+	return err == nil && end <= rj.capacityLimit()
 }
 
 // AppendBatch writes one batch record carrying entries at the cursor and
@@ -915,6 +942,17 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 	entries []RecoveryBatchEntry,
 	plan RecoveryBatchPlan,
 ) (uint64, error) {
+	return rj.appendPreparedBatchWith(recordKind, generation, RecoveryConditionalHeader{}, entries, plan, false)
+}
+
+func (rj *RecoveryJournal) appendPreparedBatchWith(
+	recordKind uint16,
+	generation uint64,
+	conditional RecoveryConditionalHeader,
+	entries []RecoveryBatchEntry,
+	plan RecoveryBatchPlan,
+	withConditional bool,
+) (uint64, error) {
 	if rj.nextSequence == 0 {
 		return 0, ErrRecoveryJournalFull
 	}
@@ -930,10 +968,11 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 		return 0, ErrRecoveryJournalFull
 	}
 	rec := RecoveryRecord{
-		Sequence:   rj.nextSequence,
-		Generation: generation,
-		Kind:       recordKind,
-		Entries:    entries,
+		Sequence:    rj.nextSequence,
+		Generation:  generation,
+		Kind:        recordKind,
+		Entries:     entries,
+		Conditional: conditional,
 	}
 	nextFamily, nextDeltaEnd, nextAtomicGeneration, nextAtomicKind, nextConditional, err :=
 		rj.validateAppendWindow(rec)
@@ -949,6 +988,9 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 	// cleanly to the uncompressed batch record with zero probing overhead.
 	offset := int64(recoveryJournalRegionStart) + int64(rj.cursor)
 	written, err := rj.writeEncoded(plan.padded, offset, func(dst []byte) (int, error) {
+		if withConditional {
+			return encodeRecoveryConditionalBatchRecordPrepared(dst, rj.header.SectorSize, rec, plan)
+		}
 		if wireKind, ok := vjwWireKindFor(recordKind); ok {
 			var compPadded int
 			var compressed bool

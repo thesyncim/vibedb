@@ -272,11 +272,7 @@ func (sc *XCR1Scratch) encodeBestInt64(ci, rows int, vals []int64, nulls []byte)
 
 	// 4. Dictionary + FD Quotient (categorical) when NDV <= xcrMaxDictCard.
 	if rows > 0 && sc.buildInt64Dict(ci, rows, vals, nulls) {
-		card := sc.colCards[ci]
-		sc.modalRawBuf = growBytes(sc.modalRawBuf[:0], int(card)*8)
-		for d := range int(card) {
-			binary.LittleEndian.PutUint64(sc.modalRawBuf[d*8:], uint64(sc.intVals[d]))
-		}
+		sc.modalRawBuf = putInt64sLE(sc.modalRawBuf, sc.intVals[:sc.colCards[ci]])
 		sc.tryDictionary(ci, rows, nulls, &bestMode, &bestParent)
 	}
 
@@ -538,10 +534,7 @@ func (sc *XCR1Scratch) tryBestFDIntResidual(ci, rows int, vals []int64, yNulls [
 		sc.trialBuf = rc
 
 		// Serialize modal int64s (raw vs VRA1).
-		sc.modalRawBuf = growBytes(sc.modalRawBuf[:0], int(cardX)*8)
-		for x := range int(cardX) {
-			binary.LittleEndian.PutUint64(sc.modalRawBuf[x*8:], uint64(sc.modalInts[x]))
-		}
+		sc.modalRawBuf = putInt64sLE(sc.modalRawBuf, sc.modalInts[:cardX])
 		modal, flag := sc.modalRawBuf, byte(0)
 		// trialBuf holds the residuals until both streams are appended.
 		if len(modal) > 32 {

@@ -66,7 +66,8 @@ func canonicalVirtualCatalogTable(name string) string {
 	if !hasPrefixFoldASCII(rest, "pg_") {
 		return ""
 	}
-	switch rest[3:] {
+	var fold foldBuffer
+	switch fold.lower(rest[3:]) {
 	case "namespace":
 		return "pg_namespace"
 	case "type":
@@ -106,49 +107,6 @@ func canonicalVirtualCatalogTable(name string) string {
 	case "extension":
 		return "pg_extension"
 	case "available_extensions":
-		return "pg_available_extensions"
-	}
-	tail := rest[3:]
-	switch {
-	case eqFoldASCII(tail, "namespace"):
-		return "pg_namespace"
-	case eqFoldASCII(tail, "type"):
-		return "pg_type"
-	case eqFoldASCII(tail, "class"):
-		return "pg_class"
-	case eqFoldASCII(tail, "attribute"):
-		return "pg_attribute"
-	case eqFoldASCII(tail, "index"):
-		return "pg_index"
-	case eqFoldASCII(tail, "constraint"):
-		return "pg_constraint"
-	case eqFoldASCII(tail, "attrdef"):
-		return "pg_attrdef"
-	case eqFoldASCII(tail, "sequences"):
-		return "pg_sequences"
-	case eqFoldASCII(tail, "matviews"):
-		return "pg_matviews"
-	case eqFoldASCII(tail, "tables"):
-		return "pg_tables"
-	case eqFoldASCII(tail, "views"):
-		return "pg_views"
-	case eqFoldASCII(tail, "indexes"):
-		return "pg_indexes"
-	case eqFoldASCII(tail, "roles"):
-		return "pg_roles"
-	case eqFoldASCII(tail, "auth_members"):
-		return "pg_auth_members"
-	case eqFoldASCII(tail, "description"):
-		return "pg_description"
-	case eqFoldASCII(tail, "am"):
-		return "pg_am"
-	case eqFoldASCII(tail, "enum"):
-		return "pg_enum"
-	case eqFoldASCII(tail, "database"):
-		return "pg_database"
-	case eqFoldASCII(tail, "extension"):
-		return "pg_extension"
-	case eqFoldASCII(tail, "available_extensions"):
 		return "pg_available_extensions"
 	default:
 		return ""
@@ -435,7 +393,6 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		if t == nil || t.meta == nil {
 			continue
 		}
-		tblOID := snap.oids.oidFor("rel:" + name)
 		pkPtrs := t.meta.primaryKeyPointers()
 		pkSet.Reset()
 		for _, p := range pkPtrs {
@@ -455,41 +412,15 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 				cols = appendPGCatalogSchemaField(cols, colByPtr, &seenPtr, f, pkSet.HasString(f.Path), f.Identity == "" && f.IdentitySequence != "", f.DefaultSQL)
 			}
 		}
-		// Ensure every primary key path appears even for schema-free tables.
-		cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, pkPtrs, true)
-		// Ensure every indexed path appears so pg_index.indkey resolves cleanly.
-		for _, idx := range t.meta.Indexes {
-			cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, idx.Paths, false)
-		}
-
 		var rowCount uint64
 		if t.meta.Stats != nil {
 			rowCount = t.meta.Stats.RowCount
 		}
-
-		var pkIdxOID int64
-		if !t.meta.isMaterializedView() && len(pkPtrs) > 0 {
-			pkIdxOID = snap.oids.oidFor("idx:" + name + ":" + name + "_pkey")
-		}
-		idxOIDs := make([]int64, len(t.meta.Indexes))
-		for i, idx := range t.meta.Indexes {
-			idxOIDs[i] = snap.oids.oidFor("idx:" + name + ":" + idx.Name)
-		}
-
-		snap.tables = append(snap.tables, pgCatalogTableSnap{
-			name:     name,
-			oid:      tblOID,
-			meta:     t.meta,
-			rowCount: rowCount,
-			cols:     cols,
-			colByPtr: colByPtr,
-			pkIdxOID: pkIdxOID,
-			idxOIDs:  idxOIDs,
-		})
+		snap.tables = append(snap.tables, buildPGCatalogTableSnap(
+			snap.oids, name, t.meta, rowCount, cols, colByPtr, &seenPtr, pkPtrs,
+		))
 	}
-	for i := range snap.tables {
-		snap.tableIdx.PutString(snap.tables[i].name, uint32(i))
-	}
+	snap.indexTables()
 
 	viewNames := make([]string, 0, d.catalog.Views.len())
 	for name := range d.catalog.Views.all {
@@ -561,6 +492,49 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	}
 
 	return snap
+}
+
+func (s *pgCatalogSnapshot) indexTables() {
+	for i := range s.tables {
+		s.tableIdx.PutString(s.tables[i].name, uint32(i))
+	}
+}
+
+func buildPGCatalogTableSnap(
+	oids *pgCatalogOIDAllocator,
+	name string,
+	meta *tableMeta,
+	rowCount uint64,
+	cols []pgCatalogColSnap,
+	colByPtr *bytemap.Table[int64],
+	seenPtr *bytemap.Set,
+	pkPtrs []string,
+) pgCatalogTableSnap {
+	tblOID := oids.oidFor("rel:" + name)
+	// Ensure every primary key path appears even for schema-free tables.
+	cols = appendPGCatalogJSONBCols(cols, colByPtr, seenPtr, pkPtrs, true)
+	// Ensure every indexed path appears so pg_index.indkey resolves cleanly.
+	for _, idx := range meta.Indexes {
+		cols = appendPGCatalogJSONBCols(cols, colByPtr, seenPtr, idx.Paths, false)
+	}
+	var pkIdxOID int64
+	if !meta.isMaterializedView() && len(pkPtrs) > 0 {
+		pkIdxOID = oids.oidFor("idx:" + name + ":" + name + "_pkey")
+	}
+	idxOIDs := make([]int64, len(meta.Indexes))
+	for i, idx := range meta.Indexes {
+		idxOIDs[i] = oids.oidFor("idx:" + name + ":" + idx.Name)
+	}
+	return pgCatalogTableSnap{
+		name:     name,
+		oid:      tblOID,
+		meta:     meta,
+		rowCount: rowCount,
+		cols:     cols,
+		colByPtr: colByPtr,
+		pkIdxOID: pkIdxOID,
+		idxOIDs:  idxOIDs,
+	}
 }
 
 func columnNameFromPointer(ptr string) string {

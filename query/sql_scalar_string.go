@@ -36,12 +36,7 @@ func runeCountFast(s string) int {
 	i := 0
 	for ; i+8 <= len(b); i += 8 {
 		if binary.LittleEndian.Uint64(b[i:])&swarHighBits != 0 {
-			for ; i < len(b); i++ {
-				if b[i] >= utf8.RuneSelf {
-					return i + utf8.RuneCountInString(s[i:])
-				}
-			}
-			return len(b)
+			break
 		}
 	}
 	for ; i < len(b); i++ {

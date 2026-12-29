@@ -293,6 +293,8 @@ func (p *Parser) parseInItemLoop(
 			*cmp = Expr{Kind: ExprCompare, Op: OpEq, Column: -1, Path: path, RightPath: item.Path, Value: Operand{Pos: operatorPos}, Pos: pos}
 		case !scalarOnly && item.Kind == ScalarLiteral:
 			*cmp = Expr{Kind: ExprCompare, Op: OpEq, Agg: agg, Column: -1, Path: path, Value: item.Value, Pos: pos}
+		case !scalarOnly && item.Kind == ScalarNull:
+			*cmp = Expr{Kind: ExprCompare, Op: OpEq, Agg: agg, Column: -1, Path: path, Value: Operand{Kind: OperandNull, Pos: item.Pos}, Pos: pos}
 		default:
 			if leftScalar == nil {
 				leftScalar = p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})

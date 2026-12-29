@@ -13,15 +13,20 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 	stage *relationJoinStage,
 	op *relationJoinOperand,
 	opIdx int,
-	left *relationSpool,
+	rightFlipped bool,
+	outer *relationSpool,
 	out *relationSpool,
 	args []any,
 	frame *statementFrame,
 ) (used bool, charge int64, pairs int, probes uint64, err error) {
-	if stage.ref.Join != sqlast.JoinInner && stage.ref.Join != sqlast.JoinLeft {
+	if rightFlipped {
+		if stage.ref.Join != sqlast.JoinRight {
+			return false, 0, 0, 0, nil
+		}
+	} else if stage.ref.Join != sqlast.JoinInner && stage.ref.Join != sqlast.JoinLeft {
 		return false, 0, 0, 0, nil
 	}
-	if len(stage.keys) == 0 {
+	if len(stage.keys) == 0 || outer == nil {
 		return false, 0, 0, 0, nil
 	}
 	prober, ok := idxSource.JoinProber(op.ref.Name)
@@ -35,19 +40,24 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 		return false, 0, 0, 0, nil
 	}
 
-	var innerEqs []inljLocalEq
-	if stage.ref.Join == sqlast.JoinInner && opIdx < len(st.operandFilters) && !st.operandFilters[opIdx].nullable {
-		innerEqs = st.operandFilters[opIdx].eqs
-	} else if stage.ref.Join == sqlast.JoinLeft && stageIdx < len(st.stagePlans) {
-		innerEqs = st.stagePlans[stageIdx].leftOnEqs
+	var match inljIndexMatch
+	var matched bool
+	if rightFlipped {
+		match, matched = stage.matchLeftIndex(st.indexesBuf)
+	} else {
+		var innerEqs []inljLocalEq
+		if stage.ref.Join == sqlast.JoinInner && opIdx < len(st.operandFilters) && !st.operandFilters[opIdx].nullable {
+			innerEqs = st.operandFilters[opIdx].eqs
+		} else if stage.ref.Join == sqlast.JoinLeft && stageIdx < len(st.stagePlans) {
+			innerEqs = st.stagePlans[stageIdx].leftOnEqs
+		}
+		match, matched = stage.matchJoinIndex(st.indexesBuf, innerEqs)
 	}
-
-	match, matched := stage.matchJoinIndex(st.indexesBuf, innerEqs)
 	if !matched {
 		return false, 0, 0, 0, nil
 	}
 
-	if stageIdx < len(st.stageFiltered) {
+	if !rightFlipped && stageIdx < len(st.stageFiltered) {
 		st.stageFiltered[stageIdx] = true
 	}
 	earlyStopLimit := j.stageEarlyStopLimit(owner, stageIdx, args)
@@ -55,20 +65,20 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 	if frame != nil {
 		interLimit = frame.intermediate.limit
 	}
-	if !shouldExecuteINLJ(left.rows, prober.RowCount(), prober.EstimatedBytes(), match, earlyStopLimit, interLimit) {
+	if !shouldExecuteINLJ(outer.rows, prober.RowCount(), prober.EstimatedBytes(), match, earlyStopLimit, interLimit) {
 		// When a projected sorted-leaf batch PK prober is active with narrow
 		// projection, PK probing beats scanning + hashing an equal-or-larger inner table.
 		allowBatchPK := false
-		if match.index.Primary && match.fullMatch && stageIdx < len(st.stagePlans) {
+		if !rightFlipped && match.index.Primary && match.fullMatch && stageIdx < len(st.stagePlans) {
 			pks := st.stagePlans[stageIdx].projKeys
-			if len(pks) > 0 && len(pks) <= 4 && uint64(left.rows) <= prober.RowCount() {
+			if len(pks) > 0 && len(pks) <= 4 && uint64(outer.rows) <= prober.RowCount() {
 				if _, ok := prober.(BatchJoinKeyProber); ok {
 					allowBatchPK = true
 				}
 			}
 		}
 		if !allowBatchPK {
-			if stageIdx < len(st.stageFiltered) {
+			if !rightFlipped && stageIdx < len(st.stageFiltered) {
 				st.stageFiltered[stageIdx] = false
 			}
 			return false, 0, 0, 0, nil
@@ -77,13 +87,13 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 
 	var extraWhere []*sqlast.Expr
 	var projKeys []string
-	if stageIdx < len(st.stagePlans) {
+	if !rightFlipped && stageIdx < len(st.stagePlans) {
 		extraWhere = st.stagePlans[stageIdx].extraWhere
 		projKeys = st.stagePlans[stageIdx].projKeys
 	}
 	charge, pairs, probes, err = j.runStageINLJ(
-		stage, op, prober, match, extraWhere, projKeys, earlyStopLimit,
-		left, out, parent.Options, args, frame,
+		stage, op, prober, match, rightFlipped, extraWhere, projKeys, earlyStopLimit,
+		outer, out, parent.Options, args, frame,
 	)
 	return true, charge, pairs, probes, err
 }
@@ -176,15 +186,196 @@ func (j *statementRelationJoin) allWhereConjunctsCovered(where *sqlast.Expr) boo
 	return true
 }
 
+func (j *statementRelationJoin) resolveStageConstKeys(match inljIndexMatch, args []any) (bool, error) {
+	st := j.inlj
+	for c := 0; c < match.arity; c++ {
+		if match.sources[c].kind != inljKeyFromOperand {
+			continue
+		}
+		val, known, err := j.joinOperand(match.sources[c].operand, args)
+		if err != nil {
+			return false, err
+		}
+		if !known || val.kind == kindNull {
+			return true, nil
+		}
+		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
+			if len(val.num) <= len(st.stageConstText[c]) {
+				n := copy(st.stageConstText[c][:], val.num)
+				val.num = st.stageConstText[c][:n]
+			} else {
+				cp := make([]byte, len(val.num))
+				copy(cp, val.num)
+				val.num = cp
+			}
+		}
+		st.stageConstKeys[c] = scalarToJoinKeyValue(val)
+	}
+	return false, nil
+}
+
+func (j *statementRelationJoin) stageMatchSkipsExactPKVerify(stage *relationJoinStage, prober JoinKeyProber, match inljIndexMatch) bool {
+	if !j.provenDomains || !match.index.Primary || !match.fullMatch {
+		return false
+	}
+	ep, ok := prober.(ExactPrimaryKeyProber)
+	if !ok || !ep.ExactPrimaryKeyMatch() {
+		return false
+	}
+	for k := range stage.keys {
+		if stage.keys[k].right.root {
+			return false
+		}
+		covered := false
+		for c := 0; c < match.arity; c++ {
+			if match.sources[c].kind == inljKeyFromJoin && match.sources[c].joinIdx == k {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func (j *statementRelationJoin) stageKeyBuf(n int) []scalar {
+	j.probeKeys = resize(j.probeKeys, n)
+	return j.probeKeys
+}
+
+func (j *statementRelationJoin) verifyStageDocKeys(stage *relationJoinStage, doc []byte, outerKeys []scalar, checkRight bool) (bool, error) {
+	for k := range stage.keys {
+		var (
+			rv   scalar
+			rErr error
+		)
+		if checkRight {
+			j.rightText = j.rightText[:0]
+			rv, rErr = extractPhysicalDocScalar(doc, stage.keys[k].right, &j.rightText)
+		} else {
+			j.leftText = j.leftText[:0]
+			rv, rErr = extractPhysicalDocScalar(doc, stage.keys[k].left, &j.leftText)
+		}
+		if rErr != nil {
+			return false, rErr
+		}
+		lVal, rVal := outerKeys[k], rv
+		if !checkRight {
+			lVal, rVal = rv, outerKeys[k]
+		}
+		eqOK, cmpErr := joinScalarsEqual(stage.keyPositions[k], stage.keyReversed[k], lVal, rVal)
+		if cmpErr != nil {
+			return false, cmpErr
+		}
+		if !eqOK {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (j *statementRelationJoin) verifyAndFilterStageDoc(
+	stage *relationJoinStage,
+	doc []byte,
+	outerKeys []scalar,
+	rightFlipped bool,
+	exactScalarKeys bool,
+	hasResidual bool,
+	extraWhere []*sqlast.Expr,
+	extraAlreadyChecked bool,
+	outer *relationSpool,
+	orow int,
+	args []any,
+) (bool, error) {
+	st := j.inlj
+	if !exactScalarKeys {
+		keysOK, err := j.verifyStageDocKeys(stage, doc, outerKeys, !rightFlipped)
+		if err != nil || !keysOK {
+			return false, err
+		}
+	}
+	needExtraEval := len(extraWhere) > 0 && !extraAlreadyChecked
+	if hasResidual || needExtraEval {
+		st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
+		st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(scalar{kind: kindContainer, raw: doc})
+	}
+	if hasResidual {
+		var tv tri
+		var rErr error
+		if rightFlipped {
+			tv, rErr = j.evalJoinExpr(stage, stage.ref.On.Expr, &st.rightScratch, outer, 0, orow, args)
+		} else {
+			tv, rErr = j.evalJoinExpr(stage, stage.ref.On.Expr, outer, &st.rightScratch, orow, 0, args)
+		}
+		if rErr != nil || tv != triTrue {
+			return false, rErr
+		}
+	}
+	if needExtraEval {
+		for _, we := range extraWhere {
+			tv, wErr := j.evalJoinExpr(stage, we, outer, &st.rightScratch, orow, 0, args)
+			if wErr != nil || tv != triTrue {
+				return false, wErr
+			}
+		}
+	}
+	return true, nil
+}
+
+func (j *statementRelationJoin) probeStageINLJ(
+	prober JoinKeyProber,
+	batchProber BatchJoinKeyProber,
+	match inljIndexMatch,
+	useProjBatch, exactScalarKeys, extraAllFast bool,
+	projKeys []string,
+	stageExtraFast []inljFastLocalPred,
+) (extraAlreadyChecked bool, err error) {
+	st := j.inlj
+	if !match.index.Primary {
+		return false, prober.ProbeIndexInto(match.index.Name, st.stageProbeKeys[:match.arity], &st.probe)
+	}
+	if useProjBatch && exactScalarKeys {
+		found, projected, pErr := batchProber.ProbePrimaryProjectedBatch(
+			st.stageProbeKeys[:match.arity], projKeys, st.projVals[:len(projKeys)],
+		)
+		if pErr != nil {
+			return false, pErr
+		}
+		if projected {
+			if found {
+				keep := true
+				if extraAllFast {
+					keep, _ = evalFusedFastLocalPreds(st.projVals[:len(projKeys)], stageExtraFast)
+					extraAlreadyChecked = true
+				}
+				if keep {
+					st.projDocBuf = appendProjectedJSON(st.projDocBuf[:0], projKeys, st.projVals[:len(projKeys)])
+					st.probe.AppendDocument(st.projDocBuf)
+				}
+			}
+			return extraAlreadyChecked, nil
+		}
+	}
+	if batchProber != nil {
+		_, err = batchProber.ProbePrimaryBatchInto(st.stageProbeKeys[:match.arity], &st.probe)
+		return false, err
+	}
+	_, err = prober.ProbePrimaryInto(st.stageProbeKeys[:match.arity], &st.probe)
+	return false, err
+}
+
 func (j *statementRelationJoin) runStageINLJ(
 	stage *relationJoinStage,
 	op *relationJoinOperand,
 	prober JoinKeyProber,
 	match inljIndexMatch,
+	rightFlipped bool,
 	extraWhere []*sqlast.Expr,
 	projKeys []string,
 	earlyStopLimit int,
-	left *relationSpool,
+	outer *relationSpool,
 	out *relationSpool,
 	options ExecOptions,
 	args []any,
@@ -199,226 +390,136 @@ func (j *statementRelationJoin) runStageINLJ(
 		return 0, 0, 0, err
 	}
 
-	// Prepare op.spool to own probed right-hand JSON documents for the lifetime
-	// of this statementRelationJoin execution (surviving j.spools[0/1] swaps!).
 	op.spool.reset()
 	op.active = 0
 	op.bound = nil
-
 	if err := out.beginGrow(0, stage.outputColumns); err != nil {
 		return 0, 0, 0, err
 	}
-	if left.rows == 0 || earlyStopLimit == 0 {
+	if outer.rows == 0 || earlyStopLimit == 0 {
 		out.rows = 0
 		out.plannedData = 0
 		return 0, 0, 0, nil
 	}
 
-	// Pre-resolve any constant/parameter columns in the matched index once into st!
 	st := j.inlj
-	constNull := false
-	for c := 0; c < match.arity; c++ {
-		if match.sources[c].kind != inljKeyFromOperand {
-			continue
+	if !rightFlipped {
+		constNull, cErr := j.resolveStageConstKeys(match, args)
+		if cErr != nil {
+			return 0, 0, 0, cErr
 		}
-		val, known, err := j.joinOperand(match.sources[c].operand, args)
-		if err != nil {
-			return 0, 0, 0, err
-		}
-		if !known || val.kind == kindNull {
-			constNull = true
-			break
-		}
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) <= len(st.stageConstText[c]) {
-				n := copy(st.stageConstText[c][:], val.num)
-				val.num = st.stageConstText[c][:n]
-			} else {
-				cp := make([]byte, len(val.num))
-				copy(cp, val.num)
-				val.num = cp
+		if constNull {
+			rowCellBytes := saturatedProduct(int64(stage.outputColumns), joinSpoolCellBytes)
+			hasUsing := len(stage.using) != 0
+			if err := st.rightScratch.beginGrow(1, 1); err != nil {
+				return 0, 0, 0, err
 			}
+			st.rightScratch.rows = 1
+			if stage.ref.Join == sqlast.JoinLeft {
+				for orow := 0; orow < outer.rows; orow++ {
+					if err := cancel.checkpoint(orow); err != nil {
+						out.reset()
+						frame.intermediate.release(charge)
+						return 0, 0, 0, err
+					}
+					nextPairs, emitErr := j.emitStageINLJPair(
+						stage, op, outer, out, orow, nil, false, rightFlipped, hasUsing,
+						pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
+					)
+					if emitErr != nil {
+						out.reset()
+						frame.intermediate.release(charge)
+						return 0, 0, 0, emitErr
+					}
+					pairs = nextPairs
+					if earlyStopLimit >= 0 && pairs >= earlyStopLimit {
+						break
+					}
+				}
+			}
+			out.rows = pairs
+			out.plannedData = out.dataLen
+			return charge, pairs, 0, nil
 		}
-		st.stageConstKeys[c] = scalarToJoinKeyValue(val)
 	}
 
 	rowCellBytes := saturatedProduct(int64(stage.outputColumns), joinSpoolCellBytes)
-	isLeft := stage.ref.Join == sqlast.JoinLeft
+	isOuter := rightFlipped || stage.ref.Join == sqlast.JoinLeft
 	hasResidual := stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual
 	hasUsing := len(stage.using) != 0
 
-	// Prepare reusable 1-row rightScratch spool for residual ON, extraWhere, USING.
 	if err := st.rightScratch.beginGrow(1, 1); err != nil {
 		return 0, 0, 0, err
 	}
 	st.rightScratch.rows = 1
 
-	// If a pushed-down constant predicate was NULL, no inner row can match!
-	if constNull {
-		if isLeft {
-			for lrow := 0; lrow < left.rows; lrow++ {
-				if err := cancel.checkpoint(lrow); err != nil {
-					out.reset()
-					frame.intermediate.release(charge)
-					return 0, 0, 0, err
-				}
-				nextPairs, emitErr := j.emitStageINLJPair(
-					stage, op, left, out, lrow, nil, false, hasUsing,
-					pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
-				)
-				if emitErr != nil {
-					out.reset()
-					frame.intermediate.release(charge)
-					return 0, 0, 0, emitErr
-				}
-				pairs = nextPairs
-				if earlyStopLimit >= 0 && pairs >= earlyStopLimit {
-					break
-				}
-			}
+	emitUnmatched := func(orow int) error {
+		nextPairs, emitErr := j.emitStageINLJPair(
+			stage, op, outer, out, orow, nil, false, rightFlipped, hasUsing,
+			pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
+		)
+		if emitErr != nil {
+			return emitErr
 		}
-		out.rows = pairs
-		out.plannedData = out.dataLen
-		return charge, pairs, 0, nil
+		pairs = nextPairs
+		return nil
+	}
+	fail := func(e error) (int64, int, uint64, error) {
+		out.reset()
+		frame.intermediate.release(charge)
+		return 0, 0, probes, e
 	}
 
-	var leftKeyStack [4]scalar
-	var leftKeys []scalar
-	if len(stage.keys) <= len(leftKeyStack) {
-		leftKeys = leftKeyStack[:len(stage.keys)]
-	} else {
-		j.probeKeys = resize(j.probeKeys, len(stage.keys))
-		leftKeys = j.probeKeys
-	}
+	outerKeys := j.stageKeyBuf(len(stage.keys))
 
-	skipExactPKVerify := false
-	if j.provenDomains && match.index.Primary && match.fullMatch {
-		if ep, ok := prober.(ExactPrimaryKeyProber); ok && ep.ExactPrimaryKeyMatch() {
-			allCovered := true
-			for k := range stage.keys {
-				if stage.keys[k].right.root {
-					allCovered = false
-					break
-				}
-				covered := false
-				for c := 0; c < match.arity; c++ {
-					if match.sources[c].kind == inljKeyFromJoin && match.sources[c].joinIdx == k {
-						covered = true
-						break
-					}
-				}
-				if !covered {
-					allCovered = false
-					break
-				}
-			}
-			skipExactPKVerify = allCovered
-		}
-	}
-
+	skipExactPKVerify := !rightFlipped && j.stageMatchSkipsExactPKVerify(stage, prober, match)
 	var batchProber BatchJoinKeyProber
-	if match.index.Primary && match.fullMatch {
+	if !rightFlipped && match.index.Primary && match.fullMatch {
 		if bp, ok := prober.(BatchJoinKeyProber); ok {
 			batchProber = bp
 			batchProber.BeginPrimaryBatch()
 			defer batchProber.EndPrimaryBatch()
 		}
 	}
-	useProjBatch := batchProber != nil && skipExactPKVerify && len(projKeys) > 0 && len(projKeys) <= MaxProjectedJoinFields
+	useProjBatch := !rightFlipped && batchProber != nil && skipExactPKVerify && len(projKeys) > 0 && len(projKeys) <= MaxProjectedJoinFields
 
-	// Stack-compile extraWhere predicates against projKeys so projected PK
-	// hits check filters directly on typed JoinProjectedValue scalars without
-	// calling evalJoinExpr or findFlatObjectKeyLastWins.
 	var stageExtraBuf [8]inljFastLocalPred
 	var stageExtraFast []inljFastLocalPred
-	extraAllFast := useProjBatch && len(extraWhere) > 0 && len(extraWhere) <= len(stageExtraBuf)
-	if extraAllFast {
-		stageExtraFast = stageExtraBuf[:len(extraWhere)]
-		for idx, expr := range extraWhere {
-			if expr == nil || expr.Negated || expr.Path == nil || expr.Path.MergedUsing != 0 ||
-				len(expr.Path.Segments) != 1 || expr.Path.Segments[0].IsIndex ||
-				expr.RightPath != nil || expr.Subquery != nil ||
-				expr.ScalarLeft != nil || expr.ScalarRight != nil || expr.Agg != sqlast.AggNone {
-				extraAllFast = false
-				break
-			}
-			key := expr.Path.Segments[0].Key
-			colIdx := -1
-			for ci, pk := range projKeys {
-				if pk == key {
-					colIdx = ci
-					break
-				}
-			}
-			if colIdx < 0 {
-				extraAllFast = false
-				break
-			}
-			switch {
-			case expr.Kind == sqlast.ExprIsNull:
-				stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalIsNull, colIdx: colIdx}
-			case expr.Kind == sqlast.ExprCompare && expr.Op == sqlast.OpEq:
-				val, known, vErr := j.joinOperand(expr.Value, args)
-				if vErr != nil || !known {
-					extraAllFast = false
-					break
-				}
-				switch {
-				case val.kind == kindNumber && val.isInt:
-					stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalEqInt, colIdx: colIdx, ival: val.ival}
-				case val.kind == kindString:
-					stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalEqStr, colIdx: colIdx, sval: val.sval}
-				case val.kind == kindBool:
-					stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalEqBool, colIdx: colIdx, bval: val.bval}
-				default:
-					extraAllFast = false
-				}
-			default:
-				extraAllFast = false
-			}
-			if !extraAllFast {
-				break
-			}
+	extraAllFast := false
+	if useProjBatch && len(extraWhere) > 0 {
+		if cnt, ok := j.compileFastLocalExprs(extraWhere, args, &stageExtraBuf); ok && mapFastPredCols(stageExtraBuf[:cnt], projKeys) {
+			stageExtraFast = stageExtraBuf[:cnt]
+			extraAllFast = true
 		}
 	}
 
-	for lrow := 0; lrow < left.rows; lrow++ {
+	for orow := 0; orow < outer.rows; orow++ {
 		if cancel != nil {
-			if err := cancel.checkpoint(lrow); err != nil {
-				out.reset()
-				frame.intermediate.release(charge)
-				return 0, 0, probes, err
+			if err := cancel.checkpoint(orow); err != nil {
+				return fail(err)
 			}
 		}
-
-		// Extract all join keys for this outer row into stack buffer (0 allocs!).
 		j.probeText = j.probeText[:0]
 		allKnown := true
 		for k := range stage.keys {
-			val, keyErr := left.joinPathScalar(lrow, stage.keys[k].left, &j.probeText)
-			if keyErr != nil {
-				out.reset()
-				frame.intermediate.release(charge)
-				return 0, 0, probes, keyErr
+			keyPath := stage.keys[k].left
+			if rightFlipped {
+				keyPath = stage.keys[k].right
 			}
-			leftKeys[k] = val
+			val, keyErr := outer.joinPathScalar(orow, keyPath, &j.probeText)
+			if keyErr != nil {
+				return fail(keyErr)
+			}
+			outerKeys[k] = val
 			if val.kind == kindNull {
 				allKnown = false
 			}
 		}
-
 		if !allKnown {
-			if isLeft {
-				nextPairs, emitErr := j.emitStageINLJPair(
-					stage, op, left, out, lrow, nil, false, hasUsing,
-					pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
-				)
-				if emitErr != nil {
-					out.reset()
-					frame.intermediate.release(charge)
-					return 0, 0, probes, emitErr
+			if isOuter {
+				if err := emitUnmatched(orow); err != nil {
+					return fail(err)
 				}
-				pairs = nextPairs
 				if earlyStopLimit >= 0 && pairs >= earlyStopLimit {
 					break
 				}
@@ -426,20 +527,17 @@ func (j *statementRelationJoin) runStageINLJ(
 			continue
 		}
 
-		// Build index probe key tuple into st.stageProbeKeys (0 allocs!).
 		probeable := true
 		exactScalarKeys := skipExactPKVerify
 		for c := 0; c < match.arity; c++ {
 			src := match.sources[c]
-			var kv JoinKeyValue
-			if src.kind == inljKeyFromJoin {
-				kv = scalarToJoinKeyValue(leftKeys[src.joinIdx])
+			kv := st.stageConstKeys[c]
+			if rightFlipped || src.kind == inljKeyFromJoin {
+				kv = scalarToJoinKeyValue(outerKeys[src.joinIdx])
 				if kv.Kind == TypeNull || kv.Kind == TypeJSON || kv.Kind == TypeAny {
 					probeable = false
 					break
 				}
-			} else {
-				kv = st.stageConstKeys[c]
 			}
 			if exactScalarKeys && kv.Kind != TypeBool && kv.Kind != TypeString && (kv.Kind != TypeNumber || !kv.IsInt) {
 				exactScalarKeys = false
@@ -448,148 +546,29 @@ func (j *statementRelationJoin) runStageINLJ(
 		}
 
 		matched := false
-		extraAlreadyChecked := false
 		if probeable {
 			st.probe.Reset()
 			probes++
-			if match.index.Primary {
-				if useProjBatch && exactScalarKeys {
-					found, projected, pErr := batchProber.ProbePrimaryProjectedBatch(
-						st.stageProbeKeys[:match.arity], projKeys, st.projVals[:len(projKeys)],
-					)
-					if pErr != nil {
-						err = pErr
-					} else if projected {
-						if found {
-							keep := true
-							if extraAllFast {
-								for _, fp := range stageExtraFast {
-									v := st.projVals[fp.colIdx]
-									switch fp.kind {
-									case inljFastLocalIsNull:
-										if !v.Missing && v.Kind != TypeNull {
-											keep = false
-										}
-									case inljFastLocalEqInt:
-										if v.Missing || v.Kind != TypeNumber || v.Int64 != fp.ival {
-											keep = false
-										}
-									case inljFastLocalEqStr:
-										if v.Missing || v.Kind != TypeString || string(v.Text) != fp.sval {
-											keep = false
-										}
-									case inljFastLocalEqBool:
-										if v.Missing || v.Kind != TypeBool || v.Bool != fp.bval {
-											keep = false
-										}
-									}
-									if !keep {
-										break
-									}
-								}
-								extraAlreadyChecked = true
-							}
-							if keep {
-								st.projDocBuf = appendProjectedJSON(st.projDocBuf[:0], projKeys, st.projVals[:len(projKeys)])
-								st.probe.AppendDocument(st.projDocBuf)
-							}
-						}
-					} else {
-						_, err = batchProber.ProbePrimaryBatchInto(st.stageProbeKeys[:match.arity], &st.probe)
-					}
-				} else if batchProber != nil {
-					_, err = batchProber.ProbePrimaryBatchInto(st.stageProbeKeys[:match.arity], &st.probe)
-				} else {
-					_, err = prober.ProbePrimaryInto(st.stageProbeKeys[:match.arity], &st.probe)
-				}
-			} else {
-				err = prober.ProbeIndexInto(match.index.Name, st.stageProbeKeys[:match.arity], &st.probe)
+			extraAlreadyChecked, pErr := j.probeStageINLJ(prober, batchProber, match, useProjBatch, exactScalarKeys, extraAllFast, projKeys, stageExtraFast)
+			if pErr != nil {
+				return fail(pErr)
 			}
-			if err != nil {
-				out.reset()
-				frame.intermediate.release(charge)
-				return 0, 0, probes, err
-			}
-
-			candCount := st.probe.Count()
-			for d := 0; d < candCount; d++ {
+			for d := 0; d < st.probe.Count(); d++ {
 				doc := st.probe.Document(d)
-
-				// Exact verification of ALL join keys (skipped only for proven-domain
-				// bijective exact ordered PK lookups on bool/string/int64 keys).
-				keysOK := true
-				if !exactScalarKeys {
-					for k := range stage.keys {
-						j.rightText = j.rightText[:0]
-						rv, rErr := extractPhysicalDocScalar(doc, stage.keys[k].right, &j.rightText)
-						if rErr != nil {
-							out.reset()
-							frame.intermediate.release(charge)
-							return 0, 0, probes, rErr
-						}
-						eqOK, cmpErr := joinScalarsEqual(
-							stage.keyPositions[k], stage.keyReversed[k],
-							leftKeys[k], rv,
-						)
-						if cmpErr != nil {
-							out.reset()
-							frame.intermediate.release(charge)
-							return 0, 0, probes, cmpErr
-						}
-						if !eqOK {
-							keysOK = false
-							break
-						}
-					}
+				keep, vErr := j.verifyAndFilterStageDoc(stage, doc, outerKeys, rightFlipped, exactScalarKeys, hasResidual, extraWhere, extraAlreadyChecked, outer, orow, args)
+				if vErr != nil {
+					return fail(vErr)
 				}
-				if !keysOK {
+				if !keep {
 					continue
 				}
-
-				needExtraEval := len(extraWhere) > 0 && !extraAlreadyChecked
-				if hasResidual || needExtraEval {
-					st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
-					st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(scalar{kind: kindContainer, raw: doc})
-				}
-				if hasResidual {
-					tv, rErr := j.evalJoinExpr(stage, stage.ref.On.Expr, left, &st.rightScratch, lrow, 0, args)
-					if rErr != nil {
-						out.reset()
-						frame.intermediate.release(charge)
-						return 0, 0, probes, rErr
-					}
-					if tv != triTrue {
-						continue
-					}
-				}
-				if needExtraEval {
-					whereOK := true
-					for _, we := range extraWhere {
-						tv, wErr := j.evalJoinExpr(stage, we, left, &st.rightScratch, lrow, 0, args)
-						if wErr != nil {
-							out.reset()
-							frame.intermediate.release(charge)
-							return 0, 0, probes, wErr
-						}
-						if tv != triTrue {
-							whereOK = false
-							break
-						}
-					}
-					if !whereOK {
-						continue
-					}
-				}
-
 				matched = true
 				nextPairs, emitErr := j.emitStageINLJPair(
-					stage, op, left, out, lrow, doc, true, hasUsing,
+					stage, op, outer, out, orow, doc, true, rightFlipped, hasUsing,
 					pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
 				)
 				if emitErr != nil {
-					out.reset()
-					frame.intermediate.release(charge)
-					return 0, 0, probes, emitErr
+					return fail(emitErr)
 				}
 				pairs = nextPairs
 				if earlyStopLimit >= 0 && pairs >= earlyStopLimit {
@@ -597,18 +576,10 @@ func (j *statementRelationJoin) runStageINLJ(
 				}
 			}
 		}
-
-		if !matched && isLeft {
-			nextPairs, emitErr := j.emitStageINLJPair(
-				stage, op, left, out, lrow, nil, false, hasUsing,
-				pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
-			)
-			if emitErr != nil {
-				out.reset()
-				frame.intermediate.release(charge)
-				return 0, 0, probes, emitErr
+		if !matched && isOuter {
+			if err := emitUnmatched(orow); err != nil {
+				return fail(err)
 			}
-			pairs = nextPairs
 		}
 		if earlyStopLimit >= 0 && pairs >= earlyStopLimit {
 			break
@@ -665,14 +636,33 @@ func (j *statementRelationJoin) emitINLJUsing(
 	return nil
 }
 
+func (j *statementRelationJoin) prepareINLJDocCell(
+	op *relationJoinOperand,
+	doc []byte,
+	hasDoc bool,
+	cancel *CancelFlag,
+	frame *statementFrame,
+	resource string,
+) (spoolCell, scalar, error) {
+	if !hasDoc {
+		return spoolNullBytesCell(), scalar{kind: kindNull, raw: nullBytes}, nil
+	}
+	slabID, off, owned, copyErr := op.spool.appendOwnedBytesGrowSpan(doc, cancel, frame, resource, &op.active)
+	if copyErr != nil {
+		return spoolCell{}, scalar{}, copyErr
+	}
+	return op.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned))), scalar{kind: kindContainer, raw: owned}, nil
+}
+
 func (j *statementRelationJoin) emitStageINLJPair(
 	stage *relationJoinStage,
 	op *relationJoinOperand,
-	left *relationSpool,
+	outer *relationSpool,
 	out *relationSpool,
-	lrow int,
-	rightDoc []byte,
-	hasRight bool,
+	orow int,
+	doc []byte,
+	hasDoc bool,
+	rightFlipped bool,
 	hasUsing bool,
 	pairs int,
 	pairLimit int64,
@@ -685,45 +675,119 @@ func (j *statementRelationJoin) emitStageINLJPair(
 	if pairErr != nil {
 		return pairs, pairErr
 	}
-	if err := frame.reserveSpoolBytes("index nested-loop join relation", charge, rowCellBytes); err != nil {
+	relRes, docRes, usingRes := "index nested-loop join relation", "index nested-loop join document", "index nested-loop join USING text"
+	if rightFlipped {
+		relRes, docRes, usingRes = "index nested-loop right join relation", "index nested-loop right join document", "index nested-loop right join USING text"
+	}
+	if err := frame.reserveSpoolBytes(relRes, charge, rowCellBytes); err != nil {
 		return pairs, err
 	}
-	var rightCell spoolCell
-	var rightScalar scalar
-	if hasRight {
-		slabID, off, owned, copyErr := op.spool.appendOwnedBytesGrowSpan(
-			rightDoc, cancel, frame, "index nested-loop join document", &op.active,
-		)
-		if copyErr != nil {
-			return pairs, copyErr
+	docCell, docScalar, err := j.prepareINLJDocCell(op, doc, hasDoc, cancel, frame, docRes)
+	if err != nil {
+		return pairs, err
+	}
+
+	if rightFlipped {
+		out.columns[0].owner = &op.spool
+		out.columns[0].cells = append(out.columns[0].cells, docCell)
+		for col := 0; col < len(outer.columns); col++ {
+			out.columns[stage.rightOffset+col].owner = outer.colOwner(col)
+			out.columns[stage.rightOffset+col].cells = append(out.columns[stage.rightOffset+col].cells, outer.columns[col].cells[orow])
 		}
-		rightCell = op.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned)))
-		rightScalar = scalar{kind: kindContainer, raw: owned}
-	} else {
-		rightCell = spoolNullBytesCell()
-		rightScalar = scalar{kind: kindNull, raw: nullBytes}
+		if hasUsing {
+			if err := j.emitINLJUsing(stage, op, &j.inlj.rightScratch, outer, out, 0, orow, hasDoc, docScalar, true, cancel, frame, usingRes); err != nil {
+				return pairs, err
+			}
+		}
+		return next, nil
 	}
 
 	if len(stage.leftOutOffsets) != 0 {
 		for col, dst := range stage.leftOutOffsets {
-			out.columns[dst].owner = left.colOwner(col)
-			out.columns[dst].cells = append(out.columns[dst].cells, left.columns[col].cells[lrow])
+			out.columns[dst].owner = outer.colOwner(col)
+			out.columns[dst].cells = append(out.columns[dst].cells, outer.columns[col].cells[orow])
 		}
 		dst := stage.rightOutOffsets[0]
 		out.columns[dst].owner = &op.spool
-		out.columns[dst].cells = append(out.columns[dst].cells, rightCell)
+		out.columns[dst].cells = append(out.columns[dst].cells, docCell)
 		return next, nil
 	}
 	for col := 0; col < stage.leftColumns; col++ {
-		out.columns[col].owner = left.colOwner(col)
-		out.columns[col].cells = append(out.columns[col].cells, left.columns[col].cells[lrow])
+		out.columns[col].owner = outer.colOwner(col)
+		out.columns[col].cells = append(out.columns[col].cells, outer.columns[col].cells[orow])
 	}
 	out.columns[stage.rightOffset].owner = &op.spool
-	out.columns[stage.rightOffset].cells = append(out.columns[stage.rightOffset].cells, rightCell)
+	out.columns[stage.rightOffset].cells = append(out.columns[stage.rightOffset].cells, docCell)
 	if hasUsing {
-		if err := j.emitINLJUsing(stage, op, left, &j.inlj.rightScratch, out, lrow, 0, hasRight, rightScalar, false, cancel, frame, "index nested-loop join USING text"); err != nil {
+		if err := j.emitINLJUsing(stage, op, outer, &j.inlj.rightScratch, out, orow, 0, hasDoc, docScalar, false, cancel, frame, usingRes); err != nil {
 			return pairs, err
 		}
 	}
 	return next, nil
+}
+
+func extractPhysicalDocScalar(
+	doc []byte,
+	path relationJoinPath,
+	text *[]byte,
+) (scalar, error) {
+	if len(doc) == 0 {
+		return scalar{kind: kindNull}, nil
+	}
+	if path.root {
+		return scalar{kind: kindContainer, raw: doc}, nil
+	}
+	resolved, ok, err := path.suffix.GetRawTrusted(doc)
+	if err != nil {
+		return scalar{}, err
+	}
+	if !ok {
+		return scalar{kind: kindNull}, nil
+	}
+	return classifyRawInto(resolved, text), nil
+}
+
+func joinScalarsEqual(
+	pos int,
+	reversed bool,
+	left, right scalar,
+) (bool, error) {
+	if left.kind == kindNull || right.kind == kindNull {
+		return false, nil
+	}
+	if left.kind == right.kind {
+		switch left.kind {
+		case kindNumber:
+			if left.isInt && right.isInt {
+				return left.ival == right.ival, nil
+			}
+		case kindString:
+			return left.sval == right.sval, nil
+		case kindBool:
+			return left.bval == right.bval, nil
+		}
+	}
+	if reversed {
+		left, right = right, left
+	}
+	tv, err := compareSQLPathScalars(pos, left, Eq, right)
+	if err != nil {
+		return false, err
+	}
+	return tv == triTrue, nil
+}
+
+func scalarToJoinKeyValue(s scalar) JoinKeyValue {
+	switch s.kind {
+	case kindBool:
+		return JoinKeyValue{Kind: TypeBool, Bool: s.bval, Raw: s.raw}
+	case kindNumber:
+		return JoinKeyValue{Kind: TypeNumber, IsInt: s.isInt, Int64: s.ival, Number: s.num, Raw: s.raw}
+	case kindString:
+		return JoinKeyValue{Kind: TypeString, String: s.sval, Raw: s.raw}
+	case kindContainer:
+		return JoinKeyValue{Kind: TypeJSON, Raw: s.raw}
+	default:
+		return JoinKeyValue{Kind: TypeNull}
+	}
 }

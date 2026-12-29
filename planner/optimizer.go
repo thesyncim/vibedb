@@ -911,10 +911,6 @@ func compareCost(a, b Cost, objective Objective) int {
 	)
 }
 
-func costStrictlyWorse(candidate, current Cost, objective Objective) bool {
-	return compareCost(candidate, current, objective) > 0
-}
-
 func betterPlan(candidate, current *Plan, objective Objective) bool {
 	if candidate == nil {
 		return false

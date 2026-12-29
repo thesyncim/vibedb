@@ -131,111 +131,12 @@ func (d *Decoder) InitFlatJSONPlan(col int, p *FlatJSONPlan) bool {
 	}
 	v.rewind()
 	*p = FlatJSONPlan{rows: n}
-	var pendingBuf [64]byte
-	pending := pendingBuf[:0]
-	var staticBytes int64
-	var maxVarBytes int64
-
-	emitStep := func(mode uint8, cv *View, maxVar int64) bool {
-		if len(pending) > 32 || p.nsteps >= len(p.steps) {
-			return false
-		}
-		st := &p.steps[p.nsteps]
-		st.mode = mode
-		st.fragLen = uint8(len(pending))
-		copy(st.frag[:], pending)
-		st.view = cv
-		st.prevEnd = 0
-		p.nsteps++
-		staticBytes += int64(len(pending))
-		pending = pending[:0]
-		maxVarBytes += maxVar
-		return true
-	}
-
-	var flatten func(jc *JSONColumn, depth int) bool
-	flatten = func(jc *JSONColumn, depth int) bool {
-		if depth >= maxShredDepth || jc.n != n || jc.text.n != 0 || len(jc.used) != 1 {
-			return false
-		}
-		for _, id := range jc.ids[:n] {
-			if id != 2 {
-				return false
-			}
-		}
-		s := &jc.shapes[jc.used[0]]
-		if len(s.keys) == 0 {
-			pending = append(pending, '{', '}')
-			return true
-		}
-		at := int32(0)
-		for i, end := range s.ends {
-			frag := s.frags[at:end]
-			at = end
-			cv := &jc.cols[s.cols[i]]
-			if cv.rows != n {
-				return false
-			}
-			pending = append(pending, frag...)
-			switch cv.render {
-			case renderJSON:
-				if !flatten(cv.json, depth+1) {
-					return false
-				}
-			case renderBool:
-				if !emitStep(renderBool, cv, 5) {
-					return false
-				}
-			case renderInt:
-				if !emitStep(renderInt, cv, 20) {
-					return false
-				}
-			case renderDecimal:
-				if !emitStep(renderDecimal, cv, 42) {
-					return false
-				}
-			case renderFixed:
-				if !emitStep(renderFixed, cv, int64(cv.strs.stride+1)) {
-					return false
-				}
-			case renderDict:
-				maxLen := int64(0)
-				prev := int64(0)
-				for _, e := range cv.strs.ends {
-					if l := e + 1 - prev; l > maxLen {
-						maxLen = l
-					}
-					prev = e
-				}
-				if !emitStep(renderDict, cv, maxLen) {
-					return false
-				}
-			case renderPlain:
-				maxLen := int64(0)
-				prev := int64(0)
-				for _, e := range cv.strs.ends {
-					if l := e + 1 - prev; l > maxLen {
-						maxLen = l
-					}
-					prev = e
-				}
-				if !emitStep(renderPlain, cv, maxLen) {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		pending = append(pending, '}')
-		return true
-	}
-
-	if !flatten(j, 0) || p.nsteps == 0 || len(pending) > 32 {
+	nsteps, tailLen, staticBytes, maxVarBytes, ok := compileFlatSteps(j, n, p.steps[:], &p.tail, true)
+	if !ok {
 		return false
 	}
-	p.tailLen = len(pending)
-	copy(p.tail[:], pending)
-	staticBytes += int64(p.tailLen)
+	p.nsteps = nsteps
+	p.tailLen = tailLen
 	total := staticBytes + maxVarBytes
 	if total < 0 || total > int64(maxInt-64) {
 		return false
@@ -253,54 +154,7 @@ func (p *FlatJSONPlan) AppendRow(dst []byte, i int) []byte {
 		dst = slices.Grow(dst, need)
 	}
 	base := len(dst)
-	buf := dst[base : base+need]
-	pos := 0
-	for k := range p.nsteps {
-		st := &p.steps[k]
-		*(*[32]byte)(buf[pos : pos+32]) = st.frag
-		pos += int(st.fragLen)
-		v := st.view
-		switch st.mode {
-		case renderBool:
-			if v.bools[i] != 0 {
-				*(*[4]byte)(buf[pos : pos+4]) = [4]byte{'t', 'r', 'u', 'e'}
-				pos += 4
-			} else {
-				*(*[5]byte)(buf[pos : pos+5]) = [5]byte{'f', 'a', 'l', 's', 'e'}
-				pos += 5
-			}
-		case renderInt:
-			pos += putInt(buf[pos:], v.ints[i])
-		case renderDecimal:
-			pos += putDecimal(buf[pos:], v.mantissas[i], int(v.scales[i]))
-		case renderFixed:
-			stride := v.strs.stride
-			s := i * stride
-			w := stride + 1
-			if w <= 32 && s+32 <= len(v.strs.data) {
-				*(*[32]byte)(buf[pos : pos+32]) = *(*[32]byte)(v.strs.data[s:])
-			} else if w <= 64 && s+64 <= len(v.strs.data) {
-				*(*[64]byte)(buf[pos : pos+64]) = *(*[64]byte)(v.strs.data[s:])
-			} else {
-				copy(buf[pos:], v.strs.data[s:s+w])
-			}
-			pos += w
-		case renderDict:
-			code := int(v.strs.codes[i])
-			s := 0
-			if code > 0 {
-				s = int(v.strs.ends[code-1])
-			}
-			e := int(v.strs.ends[code]) + 1
-			pos += copySrcFast(buf[pos:], v.strs.data, s, e)
-		case renderPlain:
-			e := int(v.strs.ends[i])
-			pos += copySrcFast(buf[pos:], v.strs.data, st.prevEnd, e+1)
-			st.prevEnd = e
-		}
-	}
-	*(*[32]byte)(buf[pos : pos+32]) = p.tail
-	pos += p.tailLen
+	pos := renderFlatRow(dst[base:base+need], p.steps[:p.nsteps], &p.tail, p.tailLen, i)
 	return dst[:base+pos]
 }
 
@@ -418,13 +272,7 @@ func (d *Decoder) InitMultiJSONPlan(col int, p *MultiJSONPlan) bool {
 			case renderFixed:
 				maxVar = int64(cv.strs.stride + 1)
 			case renderDict, renderPlain:
-				prev := int64(0)
-				for _, e := range cv.strs.ends {
-					if l := e + 1 - prev; l > maxVar {
-						maxVar = l
-					}
-					prev = e
-				}
+				maxVar = maxStringEndLen(cv.strs.ends)
 			default:
 				return false
 			}
@@ -480,47 +328,11 @@ func (p *MultiJSONPlan) AppendRow(dst []byte, i int) []byte {
 		ci := st.colIdx
 		idx := colPos[ci]
 		colPos[ci] = idx + 1
-		switch st.mode {
-		case renderBool:
-			if v.bools[idx] != 0 {
-				*(*[4]byte)(buf[pos : pos+4]) = [4]byte{'t', 'r', 'u', 'e'}
-				pos += 4
-			} else {
-				*(*[5]byte)(buf[pos : pos+5]) = [5]byte{'f', 'a', 'l', 's', 'e'}
-				pos += 5
-			}
-		case renderInt:
-			pos += putInt(buf[pos:], v.ints[idx])
-		case renderDecimal:
-			pos += putDecimal(buf[pos:], v.mantissas[idx], int(v.scales[idx]))
-		case renderFixed:
-			stride := v.strs.stride
-			s := idx * stride
-			w := stride + 1
-			if w <= 32 && s+32 <= len(v.strs.data) {
-				*(*[32]byte)(buf[pos : pos+32]) = *(*[32]byte)(v.strs.data[s:])
-			} else if w <= 64 && s+64 <= len(v.strs.data) {
-				*(*[64]byte)(buf[pos : pos+64]) = *(*[64]byte)(v.strs.data[s:])
-			} else {
-				copy(buf[pos:], v.strs.data[s:s+w])
-			}
-			pos += w
-		case renderDict:
-			code := int(v.strs.codes[idx])
-			s := 0
-			if code > 0 {
-				s = int(v.strs.ends[code-1])
-			}
-			e := int(v.strs.ends[code]) + 1
-			pos += copySrcFast(buf[pos:], v.strs.data, s, e)
-		case renderPlain:
-			s := 0
-			if idx > 0 {
-				s = int(v.strs.ends[idx-1])
-			}
-			e := int(v.strs.ends[idx]) + 1
-			pos += copySrcFast(buf[pos:], v.strs.data, s, e)
+		plainStart := 0
+		if st.mode == renderPlain && idx > 0 {
+			plainStart = int(v.strs.ends[idx-1])
 		}
+		pos += renderFlatValue(buf[pos:], st.mode, v, idx, plainStart)
 	}
 	*(*[32]byte)(buf[pos : pos+32]) = sp.tail
 	pos += sp.tailLen

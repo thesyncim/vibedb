@@ -94,7 +94,7 @@ func (c *Table) splitPrimaryLeafForKey(key []byte) (err error) {
 	return err
 }
 
-func (c *Table) splitPrimaryLeafForKeyOrderHeader(key []byte, orderHeader bool) (ordered bool, err error) {
+func (c *Table) runStructuralWriterOp(fn func() error) (err error) {
 	c.writer.Lock()
 	var generation uint64
 	defer func() {
@@ -114,32 +114,37 @@ func (c *Table) splitPrimaryLeafForKeyOrderHeader(key []byte, orderHeader bool) 
 		}
 	}()
 	if c.closed {
-		return false, ErrClosed
+		return ErrClosed
 	}
 	if failure := c.PersistenceError(); failure != nil {
-		return false, failure
+		return failure
 	}
 	state := c.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return false, ErrClosed
+		return ErrClosed
 	}
 	before := state.root.Generation
-	prevOrder := c.orderSplitHeader
-	if orderHeader {
-		c.orderSplitHeader = true
-	}
-	// key is borrowed for the call; structuralSplitPrimaryLeaf copies it where
-	// it persists, so pass it directly with no scratch round-trip.
-	splitErr := c.structuralSplitPrimaryLeaf(key)
-	c.orderSplitHeader = prevOrder
-	ordered = c.pendingSplitFence != 0
-	if splitErr != nil {
-		return ordered, splitErr
+	if err := fn(); err != nil {
+		return err
 	}
 	if after := c.state.Load(); after != nil && after.root.Generation > before {
 		generation = after.root.Generation
 	}
-	return ordered, nil
+	return nil
+}
+
+func (c *Table) splitPrimaryLeafForKeyOrderHeader(key []byte, orderHeader bool) (ordered bool, err error) {
+	err = c.runStructuralWriterOp(func() error {
+		prevOrder := c.orderSplitHeader
+		if orderHeader {
+			c.orderSplitHeader = true
+		}
+		splitErr := c.structuralSplitPrimaryLeaf(key)
+		c.orderSplitHeader = prevOrder
+		ordered = c.pendingSplitFence != 0
+		return splitErr
+	})
+	return ordered, err
 }
 
 // deletePrimaryWithEmptyReclaim is the primary Delete entry point. When the
@@ -186,43 +191,8 @@ func (c *Table) deletePrimaryWithEmptyReclaim(
 
 // removeEmptyPrimaryLeafForKey removes the leaf routed by key under the
 // single-writer lock, waiting for durability when synchronous.
-func (c *Table) removeEmptyPrimaryLeafForKey(key []byte) (err error) {
-	c.writer.Lock()
-	var generation uint64
-	defer func() {
-		// The journal-backed sync lane makes no chain-fence acknowledgement: a
-		// structural rewrite changes no logical key/value, so recovery
-		// reconstructs it by replaying the triggering Put/Delete through the
-		// ordinary mutation path. A synchronous store without an open journal
-		// still waits on the root fence.
-		wait := generation != 0 && c.chainFenceSync()
-		if wait {
-			c.durabilityWait.Add(1)
-		}
-		c.writer.Unlock()
-		if wait {
-			err = errors.Join(err, c.waitPublished(generation))
-			c.durabilityWait.Done()
-		}
-	}()
-	if c.closed {
-		return ErrClosed
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return failure
-	}
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return ErrClosed
-	}
-	before := state.root.Generation
-	// key is borrowed for the call; structuralRemoveEmptyPrimaryLeaf copies it
-	// where it persists, so pass it directly.
-	if err := c.structuralRemoveEmptyPrimaryLeaf(key); err != nil {
-		return err
-	}
-	if after := c.state.Load(); after != nil && after.root.Generation > before {
-		generation = after.root.Generation
-	}
-	return nil
+func (c *Table) removeEmptyPrimaryLeafForKey(key []byte) error {
+	return c.runStructuralWriterOp(func() error {
+		return c.structuralRemoveEmptyPrimaryLeaf(key)
+	})
 }

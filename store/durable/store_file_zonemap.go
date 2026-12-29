@@ -415,46 +415,31 @@ func (s *Snapshot) BuildLeafZoneIndex(
 				}
 			case storeio.ColumnBlockDict:
 				nEntries := len(b.Entries)
+				words := (nEntries + 63) >> 6
+				var seen []uint64
 				if nEntries <= 512 {
-					words := (nEntries + 63) >> 6
-					clear(seenDict[:words])
-					for _, code := range b.Codes[:b.Count] {
-						if code < 0 || int(code) >= nEntries {
-							st.markConservative()
-							break
-						}
-						w, bit := uint(code)>>6, uint64(1)<<(uint(code)&63)
-						if seenDict[w]&bit != 0 {
-							continue
-						}
-						seenDict[w] |= bit
-						st.addJSONScalar(b.Entries[code])
-						if st.conservative {
-							break
-						}
-					}
+					seen = seenDict[:words]
 				} else {
-					words := (nEntries + 63) >> 6
 					if cap(seenDictBig) < words {
 						seenDictBig = make([]uint64, words)
-					} else {
-						seenDictBig = seenDictBig[:words]
-						clear(seenDictBig)
 					}
-					for _, code := range b.Codes[:b.Count] {
-						if code < 0 || int(code) >= nEntries {
-							st.markConservative()
-							break
-						}
-						w, bit := uint(code)>>6, uint64(1)<<(uint(code)&63)
-						if seenDictBig[w]&bit != 0 {
-							continue
-						}
-						seenDictBig[w] |= bit
-						st.addJSONScalar(b.Entries[code])
-						if st.conservative {
-							break
-						}
+					seen = seenDictBig[:words]
+					seenDictBig = seen
+				}
+				clear(seen)
+				for _, code := range b.Codes[:b.Count] {
+					if code < 0 || int(code) >= nEntries {
+						st.markConservative()
+						break
+					}
+					w, bit := uint(code)>>6, uint64(1)<<(uint(code)&63)
+					if seen[w]&bit != 0 {
+						continue
+					}
+					seen[w] |= bit
+					st.addJSONScalar(b.Entries[code])
+					if st.conservative {
+						break
 					}
 				}
 			case storeio.ColumnBlockDigits:

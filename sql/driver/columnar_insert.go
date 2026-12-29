@@ -55,7 +55,6 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		}
 	}
 
-	// Map each physical column to its index in tree.Columns (-1 if omitted).
 	var physArr [32]int
 	var physToInsert []int
 	if len(t.columnarCols) <= len(physArr) {
@@ -63,45 +62,8 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	} else {
 		physToInsert = make([]int, len(t.columnarCols))
 	}
-	for i := range physToInsert {
-		physToInsert[i] = -1
-	}
-	pkPhysIdx := -1
-	pkName, okPK := columnarFieldName(t.meta.PrimaryKey)
-	if !okPK {
-		return nil, false, nil
-	}
-	for ic, colPath := range tree.Columns {
-		if colPath == nil || len(colPath.Segments) != 1 || colPath.Segments[0].IsIndex {
-			return nil, false, nil
-		}
-		name := colPath.Segments[0].Key
-		phys := -1
-		for pi, spec := range t.columnarCols {
-			if spec.Name == name {
-				phys = pi
-				break
-			}
-		}
-		if phys < 0 || physToInsert[phys] >= 0 {
-			return nil, false, nil
-		}
-		physToInsert[phys] = ic
-	}
-	for pi, spec := range t.columnarCols {
-		if spec.Name == pkName {
-			pkPhysIdx = pi
-		}
-		if physToInsert[pi] < 0 {
-			// Omitted column: must have no default and be nullable, and cannot be PK.
-			if fields[pi].DefaultSQL != "" || fields[pi].Required ||
-				(store.SchemaType(fields[pi].Types)&store.SchemaNull) == 0 ||
-				pi == pkPhysIdx {
-				return nil, false, nil
-			}
-		}
-	}
-	if pkPhysIdx < 0 || physToInsert[pkPhysIdx] < 0 {
+	pkPhysIdx, ok := mapColumnarInsertColumns(tree.Columns, t, fields, physToInsert)
+	if !ok {
 		return nil, false, nil
 	}
 
@@ -118,19 +80,14 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		}
 	}()
 
-	type keySpan struct{ start, end int }
-	var keySpansArr [64]keySpan
-	var keySpans []keySpan
+	var keySpansArr [64]columnarKeySpan
+	var keySpans []columnarKeySpan
 	if numRows <= len(keySpansArr) {
 		keySpans = keySpansArr[:numRows]
 	} else {
-		keySpans = make([]keySpan, numRows)
+		keySpans = make([]columnarKeySpan, numRows)
 	}
 	keyArena := make([]byte, 0, numRows*12)
-	strictlyAscending := true
-	var seen *bytemap.Set
-	var numBuf [64]byte
-	cancellable := contextCanCancel(ctx)
 	maxInsertBytes := limits.MaxBatchBytes
 	if columnarMaxInsertBytes > maxInsertBytes {
 		maxInsertBytes = columnarMaxInsertBytes
@@ -139,179 +96,12 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	for _, spec := range t.columnarCols {
 		baseRowOverhead += len(spec.Name) + 4
 	}
-	batchBytes := 0
-
-	var curBatch *columnbatch.Batch
-	for rowIdx := 0; rowIdx < numRows; rowIdx++ {
-		if cancellable && (rowIdx&1023) == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				return nil, true, err
-			}
-		}
-		row := &tree.Rows[rowIdx]
-		if len(row.Exprs) > 0 || len(row.Values) != len(tree.Columns) {
-			return nil, false, nil
-		}
-		if curBatch == nil || curBatch.Rows == columnbatch.MaxBatchRows {
-			curBatch = columnbatch.GetBatch()
-			curBatch.ResetSchema(t.columnarCols...)
-			batches = append(batches, curBatch)
-		}
-
-		var (
-			pkI64  int64
-			pkF64  float64
-			pkBool bool
-			pkStr  string
-		)
-		rowBytes := baseRowOverhead
-		for pi, spec := range t.columnarCols {
-			ic := physToInsert[pi]
-			if ic < 0 {
-				curBatch.Cols[pi].AppendNull()
-				continue
-			}
-			op := row.Values[ic]
-			if op.Kind == sqlast.OperandDefault {
-				return nil, false, nil
-			}
-			nullable := (store.SchemaType(fields[pi].Types)&store.SchemaNull) != 0 && pi != pkPhysIdx
-			isNull, iv, fv, bv, sv, ok := evalColumnarInsertOperand(op, args, spec.Type)
-			if !ok {
-				return nil, false, nil
-			}
-			if isNull {
-				if !nullable {
-					return nil, false, nil
-				}
-				curBatch.Cols[pi].AppendNull()
-				continue
-			}
-			switch spec.Type {
-			case columnbatch.TypeInt64:
-				curBatch.Cols[pi].AppendInt64(iv)
-				if pi == pkPhysIdx {
-					pkI64 = iv
-				}
-			case columnbatch.TypeFloat64:
-				curBatch.Cols[pi].AppendFloat64(fv)
-				if pi == pkPhysIdx {
-					pkF64 = fv
-				}
-			case columnbatch.TypeBool:
-				curBatch.Cols[pi].AppendBool(bv)
-				if pi == pkPhysIdx {
-					pkBool = bv
-				}
-			case columnbatch.TypeBytes:
-				if len(sv) > columnbatch.MaxCellLen {
-					return nil, true, fmt.Errorf(
-						"vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
-						spec.Name, len(sv), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge,
-					)
-				}
-				rowBytes += len(sv)
-				curBatch.Cols[pi].AppendBytes(byteview.Bytes(sv))
-				if pi == pkPhysIdx {
-					pkStr = sv
-				}
-			default:
-				return nil, false, nil
-			}
-		}
-		if limits.MaxDocumentBytes > 0 && rowBytes > limits.MaxDocumentBytes {
-			// Fall back to exact JSON sizing/validation so MaxDocumentBytes errors match.
-			return nil, false, nil
-		}
-		curBatch.Rows++
-
-		// Encode primary key into keyArena using orderedkey.
-		kStart := len(keyArena)
-		switch t.columnarCols[pkPhysIdx].Type {
-		case columnbatch.TypeInt64:
-			nb := strconv.AppendInt(numBuf[:0], pkI64, 10)
-			size, ok := orderedkey.NumberEncodedSize(nb)
-			if !ok {
-				return nil, false, nil
-			}
-			if size > limits.MaxKeyBytes {
-				return nil, true, durable.ErrKeyTooLarge
-			}
-			keyArena, _ = orderedkey.AppendNumber(keyArena, nb, orderedkey.Ascending)
-		case columnbatch.TypeFloat64:
-			nb := pginput.AppendFloat8(numBuf[:0], pkF64)
-			size, ok := orderedkey.NumberEncodedSize(nb)
-			if !ok {
-				return nil, false, nil
-			}
-			if size > limits.MaxKeyBytes {
-				return nil, true, durable.ErrKeyTooLarge
-			}
-			keyArena, _ = orderedkey.AppendNumber(keyArena, nb, orderedkey.Ascending)
-		case columnbatch.TypeBool:
-			if limits.MaxKeyBytes < 1 {
-				return nil, true, durable.ErrKeyTooLarge
-			}
-			keyArena, _ = orderedkey.AppendBool(keyArena, pkBool, orderedkey.Ascending)
-		case columnbatch.TypeBytes:
-			pkBytes := byteview.Bytes(pkStr)
-			if len(pkBytes)+2 > limits.MaxKeyBytes {
-				return nil, true, durable.ErrKeyTooLarge
-			}
-			keyArena, _ = orderedkey.AppendString(keyArena, pkBytes, orderedkey.Ascending)
-			if len(keyArena)-kStart > limits.MaxKeyBytes {
-				return nil, true, durable.ErrKeyTooLarge
-			}
-		default:
-			return nil, false, nil
-		}
-		kEnd := len(keyArena)
-		keyLen := kEnd - kStart
-		if keyLen > maxInsertBytes-batchBytes || rowBytes > maxInsertBytes-batchBytes-keyLen {
-			return nil, true, fmt.Errorf(
-				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
-				maxInsertBytes, durable.ErrBatchTooLarge,
-			)
-		}
-		batchBytes += keyLen + rowBytes
-		keySpans[rowIdx] = keySpan{start: kStart, end: kEnd}
-
-		// Intra-batch duplicate PK check: O(1) zero-alloc when sorted ascending.
-		if rowIdx > 0 {
-			curKey := keyArena[kStart:kEnd]
-			if strictlyAscending {
-				prevSpan := keySpans[rowIdx-1]
-				prevKey := keyArena[prevSpan.start:prevSpan.end]
-				cmp := bytes.Compare(prevKey, curKey)
-				if cmp == 0 {
-					return nil, true, fmt.Errorf(
-						"%w: %q appears twice in one VALUES batch",
-						ErrDuplicatePrimaryKey, string(curKey),
-					)
-				}
-				if cmp > 0 {
-					strictlyAscending = false
-					seen = bytemap.NewSet(numRows)
-					for prev := 0; prev < rowIdx; prev++ {
-						ps := keySpans[prev]
-						seen.Add(keyArena[ps.start:ps.end])
-					}
-					if !seen.Add(curKey) {
-						return nil, true, fmt.Errorf(
-							"%w: %q appears twice in one VALUES batch",
-							ErrDuplicatePrimaryKey, string(curKey),
-						)
-					}
-				}
-			} else {
-				if !seen.Add(curKey) {
-					return nil, true, fmt.Errorf(
-						"%w: %q appears twice in one VALUES batch",
-						ErrDuplicatePrimaryKey, string(curKey),
-					)
-				}
-			}
-		}
+	keyArena, batches, handled, err := buildColumnarInsertBatches(
+		ctx, tree, args, t, fields, physToInsert, pkPhysIdx,
+		limits, maxInsertBytes, baseRowOverhead, keyArena, keySpans, batches,
+	)
+	if err != nil || !handled {
+		return nil, handled, err
 	}
 
 	var keysArr [64][]byte
@@ -365,6 +155,243 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		return nil, true, err
 	}
 	return result{affected: int64(numRows)}, true, nil
+}
+
+type columnarKeySpan struct{ start, end int }
+
+func mapColumnarInsertColumns(
+	cols []*sqlast.PathExpr, t *table, fields []schemaFieldMeta, physToInsert []int,
+) (int, bool) {
+	for i := range physToInsert {
+		physToInsert[i] = -1
+	}
+	pkPhysIdx := -1
+	pkName, okPK := columnarFieldName(t.meta.PrimaryKey)
+	if !okPK {
+		return -1, false
+	}
+	for ic, colPath := range cols {
+		if colPath == nil || len(colPath.Segments) != 1 || colPath.Segments[0].IsIndex {
+			return -1, false
+		}
+		name := colPath.Segments[0].Key
+		phys := -1
+		for pi, spec := range t.columnarCols {
+			if spec.Name == name {
+				phys = pi
+				break
+			}
+		}
+		if phys < 0 || physToInsert[phys] >= 0 {
+			return -1, false
+		}
+		physToInsert[phys] = ic
+	}
+	for pi, spec := range t.columnarCols {
+		if spec.Name == pkName {
+			pkPhysIdx = pi
+		}
+		if physToInsert[pi] < 0 {
+			if fields[pi].DefaultSQL != "" || fields[pi].Required ||
+				(store.SchemaType(fields[pi].Types)&store.SchemaNull) == 0 ||
+				pi == pkPhysIdx {
+				return -1, false
+			}
+		}
+	}
+	if pkPhysIdx < 0 || physToInsert[pkPhysIdx] < 0 {
+		return -1, false
+	}
+	return pkPhysIdx, true
+}
+
+func appendBoundedOrderedNumber(keyArena, nb []byte, maxKeyBytes int) ([]byte, bool, error) {
+	size, ok := orderedkey.NumberEncodedSize(nb)
+	if !ok {
+		return keyArena, false, nil
+	}
+	if size > maxKeyBytes {
+		return keyArena, true, durable.ErrKeyTooLarge
+	}
+	keyArena, _ = orderedkey.AppendNumber(keyArena, nb, orderedkey.Ascending)
+	return keyArena, true, nil
+}
+
+func appendColumnarOrderedKey(
+	keyArena, numBuf []byte,
+	colType columnbatch.ColType,
+	pkI64 int64, pkF64 float64, pkBool bool, pkStr string,
+	maxKeyBytes int,
+) ([]byte, bool, error) {
+	kStart := len(keyArena)
+	switch colType {
+	case columnbatch.TypeInt64:
+		return appendBoundedOrderedNumber(keyArena, strconv.AppendInt(numBuf[:0], pkI64, 10), maxKeyBytes)
+	case columnbatch.TypeFloat64:
+		return appendBoundedOrderedNumber(keyArena, pginput.AppendFloat8(numBuf[:0], pkF64), maxKeyBytes)
+	case columnbatch.TypeBool:
+		if maxKeyBytes < 1 {
+			return keyArena, true, durable.ErrKeyTooLarge
+		}
+		keyArena, _ = orderedkey.AppendBool(keyArena, pkBool, orderedkey.Ascending)
+	case columnbatch.TypeBytes:
+		pkBytes := byteview.Bytes(pkStr)
+		if len(pkBytes)+2 > maxKeyBytes {
+			return keyArena, true, durable.ErrKeyTooLarge
+		}
+		keyArena, _ = orderedkey.AppendString(keyArena, pkBytes, orderedkey.Ascending)
+		if len(keyArena)-kStart > maxKeyBytes {
+			return keyArena, true, durable.ErrKeyTooLarge
+		}
+	default:
+		return keyArena, false, nil
+	}
+	return keyArena, true, nil
+}
+
+func buildColumnarInsertBatches(
+	ctx context.Context,
+	tree *sqlast.InsertStmt,
+	args []any,
+	t *table,
+	fields []schemaFieldMeta,
+	physToInsert []int,
+	pkPhysIdx int,
+	limits durable.Options,
+	maxInsertBytes, baseRowOverhead int,
+	keyArena []byte,
+	keySpans []columnarKeySpan,
+	batches []*columnbatch.Batch,
+) ([]byte, []*columnbatch.Batch, bool, error) {
+	numRows := len(tree.Rows)
+	strictlyAscending := true
+	var seen *bytemap.Set
+	var numBuf [64]byte
+	cancellable := contextCanCancel(ctx)
+	batchBytes := 0
+	var curBatch *columnbatch.Batch
+	for rowIdx := 0; rowIdx < numRows; rowIdx++ {
+		if cancellable && (rowIdx&1023) == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return keyArena, batches, true, err
+			}
+		}
+		row := &tree.Rows[rowIdx]
+		if len(row.Exprs) > 0 || len(row.Values) != len(tree.Columns) {
+			return keyArena, batches, false, nil
+		}
+		if curBatch == nil || curBatch.Rows == columnbatch.MaxBatchRows {
+			curBatch = columnbatch.GetBatch()
+			curBatch.ResetSchema(t.columnarCols...)
+			batches = append(batches, curBatch)
+		}
+		var (
+			pkI64  int64
+			pkF64  float64
+			pkBool bool
+			pkStr  string
+		)
+		rowBytes := baseRowOverhead
+		for pi, spec := range t.columnarCols {
+			ic := physToInsert[pi]
+			if ic < 0 {
+				curBatch.Cols[pi].AppendNull()
+				continue
+			}
+			op := row.Values[ic]
+			if op.Kind == sqlast.OperandDefault {
+				return keyArena, batches, false, nil
+			}
+			nullable := (store.SchemaType(fields[pi].Types)&store.SchemaNull) != 0 && pi != pkPhysIdx
+			isNull, iv, fv, bv, sv, ok := evalColumnarInsertOperand(op, args, spec.Type)
+			if !ok {
+				return keyArena, batches, false, nil
+			}
+			if isNull {
+				if !nullable {
+					return keyArena, batches, false, nil
+				}
+				curBatch.Cols[pi].AppendNull()
+				continue
+			}
+			switch spec.Type {
+			case columnbatch.TypeInt64:
+				curBatch.Cols[pi].AppendInt64(iv)
+				if pi == pkPhysIdx {
+					pkI64 = iv
+				}
+			case columnbatch.TypeFloat64:
+				curBatch.Cols[pi].AppendFloat64(fv)
+				if pi == pkPhysIdx {
+					pkF64 = fv
+				}
+			case columnbatch.TypeBool:
+				curBatch.Cols[pi].AppendBool(bv)
+				if pi == pkPhysIdx {
+					pkBool = bv
+				}
+			case columnbatch.TypeBytes:
+				if len(sv) > columnbatch.MaxCellLen {
+					return keyArena, batches, true, fmt.Errorf(
+						"vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+						spec.Name, len(sv), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge,
+					)
+				}
+				rowBytes += len(sv)
+				curBatch.Cols[pi].AppendBytes(byteview.Bytes(sv))
+				if pi == pkPhysIdx {
+					pkStr = sv
+				}
+			default:
+				return keyArena, batches, false, nil
+			}
+		}
+		if limits.MaxDocumentBytes > 0 && rowBytes > limits.MaxDocumentBytes {
+			return keyArena, batches, false, nil
+		}
+		curBatch.Rows++
+		kStart := len(keyArena)
+		var handled bool
+		var err error
+		keyArena, handled, err = appendColumnarOrderedKey(keyArena, numBuf[:], t.columnarCols[pkPhysIdx].Type, pkI64, pkF64, pkBool, pkStr, limits.MaxKeyBytes)
+		if err != nil || !handled {
+			return keyArena, batches, handled, err
+		}
+		kEnd := len(keyArena)
+		keyLen := kEnd - kStart
+		if keyLen > maxInsertBytes-batchBytes || rowBytes > maxInsertBytes-batchBytes-keyLen {
+			return keyArena, batches, true, fmt.Errorf(
+				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
+				maxInsertBytes, durable.ErrBatchTooLarge,
+			)
+		}
+		batchBytes += keyLen + rowBytes
+		keySpans[rowIdx] = columnarKeySpan{start: kStart, end: kEnd}
+		if rowIdx > 0 {
+			curKey := keyArena[kStart:kEnd]
+			if strictlyAscending {
+				prevSpan := keySpans[rowIdx-1]
+				cmp := bytes.Compare(keyArena[prevSpan.start:prevSpan.end], curKey)
+				if cmp == 0 {
+					return keyArena, batches, true, fmt.Errorf("%w: %q appears twice in one VALUES batch", ErrDuplicatePrimaryKey, string(curKey))
+				}
+				if cmp > 0 {
+					strictlyAscending = false
+					seen = bytemap.NewSet(numRows)
+					for prev := 0; prev < rowIdx; prev++ {
+						ps := keySpans[prev]
+						seen.Add(keyArena[ps.start:ps.end])
+					}
+					if !seen.Add(curKey) {
+						return keyArena, batches, true, fmt.Errorf("%w: %q appears twice in one VALUES batch", ErrDuplicatePrimaryKey, string(curKey))
+					}
+				}
+			} else if !seen.Add(curKey) {
+				return keyArena, batches, true, fmt.Errorf("%w: %q appears twice in one VALUES batch", ErrDuplicatePrimaryKey, string(curKey))
+			}
+		}
+	}
+	return keyArena, batches, true, nil
 }
 
 func evalColumnarInsertOperand(

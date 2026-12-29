@@ -19,36 +19,112 @@ import (
 // parts as the tablet admits and the remaining wide parts are partitioned
 // when the scan revisits them; a tablet with no room spills into a sibling
 // first, exactly like an ordinary split.
+func (c *Table) acquireStructuralTarget(
+	keyBytes []byte,
+	path *filePrimaryMutationPath,
+	flush bool,
+) (*fileStoreState, storeio.ResidentPrimaryRoute, []structuralLeaf, int, error) {
+	if flush {
+		if err := c.flushPendingForStructural(); err != nil {
+			return nil, storeio.ResidentPrimaryRoute{}, nil, -1, err
+		}
+	}
+	state := c.state.Load()
+	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return nil, storeio.ResidentPrimaryRoute{}, nil, -1, ErrClosed
+	}
+	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
+	if err != nil {
+		return nil, storeio.ResidentPrimaryRoute{}, nil, -1, err
+	}
+	if err := c.acquirePrimaryRoutingPath(path, state, keyBytes, route); err != nil {
+		return nil, storeio.ResidentPrimaryRoute{}, nil, -1, err
+	}
+	current, err := c.enumeratePathTabletLeaves(path)
+	if err != nil {
+		path.Release()
+		return nil, storeio.ResidentPrimaryRoute{}, nil, -1, err
+	}
+	sourceIndex := structuralIndexOfBucket(current, route.Bucket)
+	if sourceIndex < 0 {
+		path.Release()
+		return nil, storeio.ResidentPrimaryRoute{}, nil, -1, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	return state, route, current, sourceIndex, nil
+}
+
+func (c *Table) structuralLeafBounds(tx *storeio.WriteTransaction) storeio.CommonPrimaryLeafBounds {
+	return storeio.CommonPrimaryLeafBounds{
+		FileEnd:           tx.FileEnd(),
+		NextLogicalID:     tx.NextLogicalID(),
+		AllocationQuantum: uint32(c.options.PageSize),
+	}
+}
+
+func structuralRouterLeaf(leaf structuralLeaf) storeio.SegmentedTabletRouterLeaf {
+	return storeio.SegmentedTabletRouterLeaf{
+		LocalID: leaf.localID, Fence: leaf.fence, Ref: leaf.ref, Zone: leaf.zone,
+	}
+}
+
+func (c *Table) structuralFence(prev, next []byte) ([]byte, error) {
+	var fenceBuf [128]byte
+	scratch := fenceBuf[:0]
+	if len(next) <= len(fenceBuf) {
+		scratch = fenceBuf[:len(next)]
+	} else {
+		scratch = make([]byte, len(next))
+	}
+	return storeio.ShortestPrimaryFence(scratch, prev, next)
+}
+
+func (c *Table) structuralSplitParts(rows []storeio.CommonPrimaryLeafRecord, minParts int) int {
+	parts := minParts
+	for parts < len(rows) && c.splitLeafNeedsMoreParts(rows, parts) {
+		parts++
+	}
+	return parts
+}
+
+func (c *Table) shouldSpillMacroSplit(path *filePrimaryMutationPath, leafCount int, err error) bool {
+	return errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) ||
+		(!path.directLeaf && leafCount >= 3 && errors.Is(err, ErrPrimaryMacroSplitRequired))
+}
+
+func (c *Table) renderStructuralCompactRows(
+	tx *storeio.WriteTransaction,
+	path *filePrimaryMutationPath,
+	bucket storeio.BucketID,
+) ([]storeio.CommonPrimaryLeafRecord, error) {
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		path.leafLease.Header(), path.leafLease.Payload(), c.storeID, bucket,
+	)
+	if !ok {
+		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if c.primaryExactActive() {
+		// The first/left half keeps the source bucket: capture its pre-change
+		// contribution so the commit diffs old against new.
+		if err := c.captureStructuralOldLocked(
+			bucket, path.leafLease.Page(), c.structuralLeafBounds(tx),
+		); err != nil {
+			return nil, err
+		}
+		c.structuralExactOldReady = true
+	}
+	return stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
+}
+
 func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 	if c.isColumnar() {
 		return c.structuralSplitPrimaryLeaf(keyBytes)
 	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return err
-	}
-	state := c.state.Load()
-	if state == nil {
-		return ErrClosed
-	}
-	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
-	if err != nil {
-		return err
-	}
 	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(
-		&path, state, keyBytes, route,
-	); err != nil {
+	state, route, current, sourceIndex, err := c.acquireStructuralTarget(keyBytes, &path, true)
+	if err != nil {
 		return err
 	}
 	defer path.Release()
-	current, err := c.enumeratePathTabletLeaves(&path)
-	if err != nil {
-		return err
-	}
-	sourceIndex := structuralIndexOfBucket(current, route.Bucket)
-	if sourceIndex < 0 {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
 	if _, ok := structuralFreeLocalID(current); !ok {
 		return c.structuralSplitPrimaryMacroTablet(state, &path, current)
 	}
@@ -60,31 +136,7 @@ func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
 			*primaryLocalizedLeafSplit, error,
 		) {
-			stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-				path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
-			)
-			if !ok {
-				return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if c.primaryExactActive() {
-				// The first part keeps the source bucket: capture its
-				// pre-partition contribution so the commit diffs old against
-				// new. Every other part is a fresh bucket.
-				if err := c.captureStructuralOldLocked(
-					route.Bucket, path.leafLease.Page(),
-					storeio.CommonPrimaryLeafBounds{
-						FileEnd:           tx.FileEnd(),
-						NextLogicalID:     tx.NextLogicalID(),
-						AllocationQuantum: uint32(c.options.PageSize),
-					},
-				); err != nil {
-					return nil, nil, nil, err
-				}
-				c.structuralExactOldReady = true
-			}
-			rows, renderErr := stripe.RenderRecordsWithScratch(
-				c.primaryLeafMutationScratch,
-			)
+			rows, renderErr := c.renderStructuralCompactRows(tx, &path, route.Bucket)
 			if renderErr != nil {
 				return nil, nil, nil, renderErr
 			}
@@ -96,10 +148,7 @@ func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 			// Cut to three quarters of the geometry: a part at exactly 256
 			// rows would go wide (or split again) on its next insert.
 			const fill = storeio.CommonPrimaryLeafWideSlots * 3 / 4
-			parts := max(2, (len(rows)+fill-1)/fill)
-			for parts < len(rows) && c.splitLeafNeedsMoreParts(rows, parts) {
-				parts++
-			}
+			parts := c.structuralSplitParts(rows, max(2, (len(rows)+fill-1)/fill))
 			if ids, ok := structuralFreeLocalIDs(current, parts-1); ok {
 				return c.partitionReplacement(tx, generation, tabletID, route.Bucket, current,
 					sourceIndex, rows, parts, ids,
@@ -116,8 +165,7 @@ func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 			return nil, nil, nil, ErrPrimaryMacroSplitRequired
 		},
 	)
-	if errors.Is(commitErr, storeio.ErrSegmentedTabletRouterNoSpace) ||
-		(!path.directLeaf && len(current) >= 3 && errors.Is(commitErr, ErrPrimaryMacroSplitRequired)) {
+	if c.shouldSpillMacroSplit(&path, len(current), commitErr) {
 		return c.structuralSplitPrimaryMacroTablet(state, &path, current)
 	}
 	return commitErr
@@ -139,10 +187,7 @@ func (c *Table) partitionReplacement(
 	final := make([]storeio.SegmentedTabletRouterLeaf, 0, len(current)+parts-1)
 	for at := range current {
 		if at != sourceIndex {
-			final = append(final, storeio.SegmentedTabletRouterLeaf{
-				LocalID: current[at].localID, Fence: current[at].fence,
-				Ref: current[at].ref, Zone: current[at].zone,
-			})
+			final = append(final, structuralRouterLeaf(current[at]))
 			continue
 		}
 		for p := range parts {
@@ -163,9 +208,7 @@ func (c *Table) partitionReplacement(
 					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 				}
 				bucket = storeio.BucketID(bucketU)
-				fence, err := storeio.ShortestPrimaryFence(
-					make([]byte, len(rows[start].Key)), rows[start-1].Key, rows[start].Key,
-				)
+				fence, err := c.structuralFence(rows[start-1].Key, rows[start].Key)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -190,30 +233,12 @@ func (c *Table) partitionPrimaryTabletForIndex(keyBytes []byte) (handled bool, e
 	if c.isColumnar() || c.primaryExactActive() {
 		return false, nil
 	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return false, err
-	}
-	state := c.state.Load()
-	if state == nil {
-		return false, ErrClosed
-	}
-	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
-	if err != nil {
-		return false, err
-	}
 	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(&path, state, keyBytes, route); err != nil {
+	state, _, current, first, err := c.acquireStructuralTarget(keyBytes, &path, true)
+	if err != nil {
 		return false, err
 	}
 	defer path.Release()
-	current, err := c.enumeratePathTabletLeaves(&path)
-	if err != nil {
-		return false, err
-	}
-	first := structuralIndexOfBucket(current, route.Bucket)
-	if first < 0 {
-		return false, storeio.ErrSegmentedTabletRouterCorrupt
-	}
 
 	free := storeio.TabletLocalIdentityLocalCount - len(current)
 	cuts := make([]runCut, 0, partitionStripesAtOnce)
@@ -288,9 +313,7 @@ func (c *Table) partitionPrimaryTabletForIndex(keyBytes []byte) (handled bool, e
 		final := make([]storeio.SegmentedTabletRouterLeaf, 0, len(current)+parts)
 		retired := make([]storeio.PageRef, 0, len(cuts))
 		for at := range current {
-			leaf := storeio.SegmentedTabletRouterLeaf{
-				LocalID: current[at].localID, Fence: current[at].fence, Ref: current[at].ref, Zone: current[at].zone,
-			}
+			leaf := structuralRouterLeaf(current[at])
 			if len(retired) == len(sources) || sources[len(retired)] != at {
 				final = append(final, leaf)
 				continue

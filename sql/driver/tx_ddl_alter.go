@@ -4,17 +4,49 @@ import (
 	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
+
+type alterTableOp struct {
+	tx           *tx
+	ctx          context.Context
+	db           *database
+	def          query.AlterTableDefinition
+	alt          *sqlast.AlterTableStmt
+	state        *txTable
+	nextTable    *table
+	nextMeta     *tableMeta
+	rowRewrites  []stagedTxMutation
+	added        *addedColumn
+	run          *rewriteRun
+	fkDone       func()
+	dropOwnedCol string
+	renameColOld string
+	renameColNew string
+}
+
+func (op *alterTableOp) close() {
+	if op.run != nil {
+		op.run.close()
+	}
+	if op.fkDone != nil {
+		op.fkDone()
+	}
+}
+
+func (op *alterTableOp) otherTableMeta(other string) *tableMeta {
+	if ot, ok := op.tx.effectiveTableLocked(other); ok {
+		return ot.meta
+	}
+	return nil
+}
 
 func (t *tx) stageAlterTable(
 	ctx context.Context,
@@ -24,33 +56,15 @@ func (t *tx) stageAlterTable(
 	if err != nil {
 		return nil, err
 	}
-	alt := statement.Tree().AlterTable
-	d := t.conn.db
-	if err := lockContext(ctx, &d.mu); err != nil {
+	d, err := t.lockDBForWriteDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	d.drainPendingConflictsLocked()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
+	tbl, ok, err := t.validateTableDDLTargetLocked(statement.Tree(), definition.Table, definition.IfExists)
+	if err != nil || !ok {
+		return result{}, err
 	}
-	if _, isView := t.views.find(definition.Table); isView {
-		return nil, wrongViewTableTarget(statement.Tree(), t.views)
-	}
-	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
-		return nil, err
-	}
-	tbl, ok := t.effectiveTableLocked(definition.Table)
-	if !ok {
-		if definition.IfExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
-	}
-	if tbl.meta.isMaterializedView() {
-		return nil, wrongMaterializedViewTableTarget(statement.Tree(), t.effectiveTablesLocked())
-	}
-
 	if len(tbl.meta.Triggers) > 0 {
 		return nil, errTriggerDependency
 	}
@@ -64,541 +78,479 @@ func (t *tx) stageAlterTable(
 	}
 	t.recordBaseTableLocked(definition.Table)
 
-	cur := state.incarnation
-	nextTable := cur.cloneShadow()
-	nextMeta := nextTable.meta
-	nextSchema := nextTable.schema
-	var rowRewrites []stagedTxMutation
-	var added *addedColumn
-	var run *rewriteRun
-	var dropOwnedCol string
-	var renameColOld, renameColNew string
+	nextTable := state.incarnation.cloneShadow()
+	op := alterTableOp{
+		tx:        t,
+		ctx:       ctx,
+		db:        d,
+		def:       definition,
+		alt:       statement.Tree().AlterTable,
+		state:     state,
+		nextTable: nextTable,
+		nextMeta:  nextTable.meta,
+	}
+	defer op.close()
 
-	switch definition.Action {
+	apply, err := op.dispatch()
+	if err != nil || !apply {
+		return result{}, err
+	}
+	if err := op.finalize(); err != nil {
+		return nil, err
+	}
+	return result{}, nil
+}
+
+func (op *alterTableOp) dispatch() (bool, error) {
+	switch op.def.Action {
 	case sqlast.AlterAddColumn:
-		schema, noOp, err := nextMeta.compileAddedColumnSchema(definition.Field, definition.IfNotExists)
-		if err != nil || noOp {
-			return result{}, err
-		}
-		if alt.Column.HasGenerated {
-			if err := nextMeta.Schema.validateAddedGeneratedColumn(alt.Column); err != nil {
-				return nil, err
-			}
-		}
-		if added, err = newAddedColumn(&alt.Column, t.conn.exprEnv()); err != nil {
-			return nil, err
-		}
-		if added.ownsSequence() {
-			name := t.allocateShadowSequenceNameLocked(definition.Table, added.key, nil)
-			if err := added.newSequence(name, definition.Table); err != nil {
-				return nil, err
-			}
-		}
-		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
-		nextSchema = schema
-		nextTable.schema = schema
-		added.declare(nextMeta)
-		if err := added.prepare(nextMeta); err != nil {
-			return nil, err
-		}
-		var checkForeignKey func([]byte) error
-		if alt.Column.ForeignKey != nil {
-			fk, err := t.buildShadowForeignKeyMetaLocked(definition.Table, nextMeta, *alt.Column.ForeignKey, nextMeta.ForeignKeys)
-			if err != nil {
-				return nil, err
-			}
-			check, done, err := t.foreignKeyRowCheck(definition.Table, fk)
-			if err != nil {
-				return nil, err
-			}
-			defer done()
-			checkForeignKey = check
-			nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
-		}
-		// Every row is rewritten and checked before any is staged, so a row
-		// that fails leaves the transaction as it was.
-		run = &rewriteRun{catalog: d.path}
-		defer run.close()
-		if err := state.visitVisibleRows(func(key string, document []byte) error {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-			row, err := added.rewrite(document, nextSchema, state.limits.MaxDocumentBytes)
-			if err != nil {
-				return err
-			}
-			if checkForeignKey != nil {
-				if err := checkForeignKey(row); err != nil {
-					return err
-				}
-			}
-			if bytes.Equal(row, document) {
-				return nil
-			}
-			return run.add(key, row)
-		}); err != nil {
-			return nil, err
-		}
-
+		return op.addColumn()
 	case sqlast.AlterDropColumn:
-		if definition.Field.Path == nextMeta.PrimaryKey {
-			return nil, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, definition.Field.Path)
-		}
-		var depErr error
-		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
-			if otherTbl.meta == nil {
-				return true
-			}
-			for _, fk := range otherTbl.meta.ForeignKeys {
-				if fk.RefTable == definition.Table && slices.Contains(fk.RefColumns, definition.Field.Path) {
-					depErr = fmt.Errorf(
-						"%w: cannot drop column %q of table %q because foreign key constraint %q on table %q depends on it",
-						ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, fk.Name, otherName,
-					)
-					return false
-				}
-			}
-			return true
-		})
-		if depErr != nil {
-			return nil, depErr
-		}
-		if genCol := nextMeta.columnReferencedByGenerated(definition.Field.Path); genCol != "" {
-			return nil, fmt.Errorf(
-				"%w: cannot drop column %q of table %q because generated column %q depends on it",
-				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
-			)
-		}
-		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-			return append(fields[:idx], fields[idx+1:]...), nil
-		})
-		if err != nil || noOp {
-			return result{}, err
-		}
-		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
-		nextSchema = schema
-		nextTable.schema = schema
-		var ok bool
-		dropOwnedCol, ok = unescapeTopLevelPointerKey(definition.Field.Path)
-		if !ok {
-			return nil, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
-		}
-
+		return op.dropColumn()
 	case sqlast.AlterSetNotNull:
-		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-			fields[idx].Required = true
-			fields[idx].Types &^= store.SchemaNull
-			return fields, nil
-		})
-		if err != nil || noOp {
-			return result{}, err
-		}
-		var tape []vibejson.IndexEntry
-		if err := state.visitVisibleRows(func(_ string, doc []byte) error {
-			return validateDocument(schema, doc, state.limits.MaxDocumentBytes, &tape)
-		}); err != nil {
-			return nil, err
-		}
-		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
-		nextSchema = schema
-		nextTable.schema = schema
-
+		return op.setNotNull()
 	case sqlast.AlterDropNotNull:
-		if definition.Field.Path == nextMeta.PrimaryKey {
-			return nil, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
-		}
-		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-			fields[idx].Required = false
-			fields[idx].Types |= store.SchemaNull
-			return fields, nil
-		})
-		if err != nil || noOp {
-			return result{}, err
-		}
-		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
-		nextSchema = schema
-		nextTable.schema = schema
-
+		return op.dropNotNull()
 	case sqlast.AlterSetType:
-		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-			newTypes := definition.Field.Types
-			if !fields[idx].Required {
-				newTypes |= store.SchemaNull
-			}
-			fields[idx].Types = newTypes
-			return fields, nil
-		})
-		if err != nil || noOp {
-			return result{}, err
-		}
-		before := &tableMeta{Schema: nextMeta.Schema}
-		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
-		if alt != nil {
-			for i := range nextMeta.Schema.Fields {
-				if nextMeta.Schema.Fields[i].Path == definition.Field.Path {
-					nextMeta.Schema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
-					nextMeta.Schema.Fields[i].SQLType = alt.Column.SQLType
-					break
-				}
-			}
-		}
-		// A new typed input function (an integer width, a date/time type)
-		// assigns every visible row again, exactly as an INSERT would.
-		reassign := before.typedAssignmentChangesTo(nextMeta)
-		nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
-		var tape []vibejson.IndexEntry
-		if err := state.visitVisibleRows(func(key string, doc []byte) error {
-			if reassign {
-				assigned, err := applyGeneratedColumns(append([]byte(nil), doc...), nextMeta, state.limits.MaxDocumentBytes, false)
-				if err != nil {
-					return err
-				}
-				if !bytes.Equal(assigned, doc) {
-					rowRewrites = append(rowRewrites, stagedTxMutation{key: key, document: assigned})
-				}
-				doc = assigned
-			}
-			return validateDocument(schema, doc, state.limits.MaxDocumentBytes, &tape)
-		}); err != nil {
-			return nil, err
-		}
-		nextSchema = schema
-		nextTable.schema = schema
-
+		return op.setType()
 	case sqlast.AlterRenameColumn:
-		if definition.Field.Path == nextMeta.PrimaryKey {
-			return nil, fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", definition.Field.Path)
-		}
-		if genCol := nextMeta.columnReferencedByGenerated(definition.Field.Path); genCol != "" {
-			return nil, fmt.Errorf(
-				"%w: cannot rename column %q of table %q because generated column %q depends on it",
-				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
-			)
-		}
-		newPtr := string(appendUpdateColumnPointer(nil, definition.NewName))
-		var renamedMeta schemaFieldMeta
-		if nextMeta.Schema != nil {
-			for _, f := range nextMeta.Schema.Fields {
-				if f.Path == definition.Field.Path {
-					renamedMeta = f
-					break
-				}
-			}
-		}
-		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-			for i := range fields {
-				if fields[i].Path == newPtr {
-					return nil, fmt.Errorf("%w: %q", ErrColumnExists, newPtr)
-				}
-			}
-			fields[idx].Path = newPtr
-			return fields, nil
-		})
-		if err != nil || noOp {
-			return result{}, err
-		}
-		prevMeta := nextMeta.Schema
-		nextMeta.Schema = schemaMetaFrom(schema)
-		nextMeta.Schema.preserveFieldMetadata(prevMeta)
-		for i := range nextMeta.Schema.Fields {
-			if nextMeta.Schema.Fields[i].Path == newPtr {
-				nextMeta.Schema.Fields[i].DefaultSQL = renamedMeta.DefaultSQL
-				nextMeta.Schema.Fields[i].Identity = renamedMeta.Identity
-				nextMeta.Schema.Fields[i].IdentitySequence = renamedMeta.IdentitySequence
-				nextMeta.Schema.Fields[i].GeneratedExpr = renamedMeta.GeneratedExpr
-				nextMeta.Schema.Fields[i].ExactNumeric = renamedMeta.ExactNumeric
-				nextMeta.Schema.Fields[i].SQLType = renamedMeta.SQLType
-				break
-			}
-		}
-		nextSchema = schema
-		nextTable.schema = schema
-		var ok bool
-		renameColOld, ok = unescapeTopLevelPointerKey(definition.Field.Path)
-		if !ok {
-			return nil, fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
-		}
-		renameColNew = definition.NewName
-		for i := range nextMeta.Indexes {
-			for j, path := range nextMeta.Indexes[i].Paths {
-				if path == definition.Field.Path {
-					nextMeta.Indexes[i].Paths[j] = newPtr
-				}
-			}
-		}
-		for i := range nextMeta.ForeignKeys {
-			for j := range nextMeta.ForeignKeys[i].Columns {
-				if nextMeta.ForeignKeys[i].Columns[j] == definition.Field.Path {
-					nextMeta.ForeignKeys[i].Columns[j] = newPtr
-				}
-			}
-		}
-
+		return op.renameColumn()
 	case sqlast.AlterSetDefault, sqlast.AlterDropDefault:
-		if alt != nil && nextMeta.Schema != nil && alt.Column.Path != nil {
-			verb, val := "have a", alt.Column.DefaultSQL
-			if definition.Action == sqlast.AlterDropDefault {
-				verb, val = "drop a", ""
-			}
-			f, _, err := nextMeta.mutableDefaultField(alt, definition.Field.Path, verb)
-			if err == nil {
-				f.DefaultSQL = val
-				nextMeta.invalidateCompiledConstraints()
-			} else if !errors.Is(err, query.ErrUndefinedColumn) {
-				return nil, err
-			}
-		}
-
+		return op.setOrDropDefault()
 	case sqlast.AlterAddConstraint:
-		if alt != nil && (len(alt.PrimaryKey) > 0 || alt.Exclude != nil) {
-			return nil, sqlast.NewFeatureNotSupportedError("ALTER TABLE", 0, "adding a primary key or EXCLUDE constraint inside a transaction is not supported")
-		}
-		if alt != nil && len(alt.UniqueColumns) > 0 {
-			idx, err := uniqueConstraintIndex(definition.Table, alt.NewName, alt.UniqueColumns, nextMeta)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.cluster.validateUniqueIndexLocality(definition.Table, idx.Name, idx.Paths); err != nil {
-				return nil, err
-			}
-			if err := state.validateVisibleRowsUnique(idx); err != nil {
-				return nil, err
-			}
-			nextMeta.Indexes = append(nextMeta.Indexes, idx)
-		}
-		if alt != nil {
-			if alt.ForeignKey != nil {
-				fk, fkErr := t.buildShadowForeignKeyMetaLocked(definition.Table, nextMeta, *alt.ForeignKey, nextMeta.ForeignKeys)
-				if fkErr != nil {
-					return nil, fkErr
-				}
-				if err := t.validateVisibleRowsForForeignKeyLocked(ctx, definition.Table, state, fk); err != nil {
-					return nil, err
-				}
-				nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
-			} else if alt.Column.CheckSQL != "" {
-				nextMeta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
-				if err := nextMeta.validateRules(); err != nil {
-					return nil, err
-				}
-				if err := state.visitVisibleRows(func(_ string, doc []byte) error {
-					return nextMeta.validateCheckConstraints(doc, t.conn.sqlClock())
-				}); err != nil {
-					return nil, err
-				}
-			}
-		}
-
+		return op.addConstraint()
 	case sqlast.AlterDropConstraint:
-		if alt != nil {
-			cname := alt.NewName
-			found := false
-			for i := range nextMeta.ForeignKeys {
-				if nextMeta.ForeignKeys[i].Name == cname {
-					nextMeta.ForeignKeys = append(nextMeta.ForeignKeys[:i], nextMeta.ForeignKeys[i+1:]...)
-					found = true
-					break
-				}
-			}
-			if !found && nextMeta.dropCheckConstraint(cname) {
-				found = true
-			}
-			if !found {
-				if definition.IfExists || alt.IfExists {
-					return result{}, nil
-				}
-				return nil, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, definition.Table)
-			}
-		}
-
+		return op.dropConstraint()
 	case sqlast.AlterRenameConstraint:
-		if alt != nil {
-			oldName, newName := alt.OldName, alt.NewName
-			if nextMeta.hasConstraintName(newName) {
-				return nil, fmt.Errorf("%w: constraint %q for relation %q already exists", ErrConstraintExists, newName, definition.Table)
-			}
-			renamed := false
-			for i := range nextMeta.ForeignKeys {
-				if nextMeta.ForeignKeys[i].Name == oldName {
-					nextMeta.ForeignKeys[i].Name = newName
-					renamed = true
-					break
-				}
-			}
-			if !renamed && nextMeta.renameCheckConstraint(oldName, newName) {
-				renamed = true
-			}
-			if !renamed {
-				return nil, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, definition.Table)
-			}
-		}
-
+		return op.renameConstraint()
 	case sqlast.AlterRenameTable:
-		if _, exists := t.effectiveTableLocked(definition.NewName); exists {
-			return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
-		}
-		if _, exists := t.views.find(definition.NewName); exists {
-			return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
-		}
-		if _, exists := t.effectivePropertyGraphsLocked().find(definition.NewName); exists {
-			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
-		}
-		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, sqlast.AlterRenameTable, "", nextMeta, func(other string) *tableMeta {
-			if ot, ok := t.effectiveTableLocked(other); ok {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
-			return nil, err
-		}
-		ddl := t.ensureDDLState()
-		t.recordBaseTableLocked(definition.NewName)
-		info, hasInfo := ddl.tableInfo(definition.Table)
-		if !hasInfo {
-			info = txShadowTableMeta{originName: definition.Table}
-		}
-		info.altered = true
-		if info.renamedFrom == "" {
-			info.renamedFrom = definition.Table
-		}
-		ddl.markTableDropped(definition.Table)
-		ddl.unmarkTableDropped(definition.NewName)
-		ddl.setTableInfo(definition.NewName, info)
-
-		state.name = definition.NewName
-		t.tables.remove(definition.Table)
-		t.tables.set(definition.NewName, state)
-		// Update FK references in other shadow tables pointing to definition.Table.
-		if err := t.rewriteReferencingShadowFKsLocked(ctx, ddl, definition.Table, func(fks []foreignKeyMeta) []foreignKeyMeta {
-			for i := range fks {
-				if fks[i].RefTable == definition.Table {
-					fks[i].RefTable = definition.NewName
-				}
-			}
-			return fks
-		}); err != nil {
-			return nil, err
-		}
-		ddl.opCount++
-		return result{}, nil
-
+		return op.renameTable()
 	case sqlast.AlterOwnerTo:
-		if alt != nil {
-			if err := t.conn.checkOwnerChangeAllowed(alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
-				return nil, err
+		if op.alt != nil {
+			if err := op.tx.conn.checkOwnerChangeAllowed(op.alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
+				return false, err
 			}
 		}
-		return result{}, nil
-
+		return false, nil
 	default:
-		return nil, fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)
+		return false, fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", op.def.Action)
 	}
+}
 
-	if err := nextTable.initColumnarLayout(); err != nil {
-		return nil, err
+func (op *alterTableOp) addColumn() (bool, error) {
+	schema, noOp, err := op.nextMeta.compileAddedColumnSchema(op.def.Field, op.def.IfNotExists)
+	if err != nil || noOp {
+		return false, err
 	}
-	if err := durable.ValidateOptions(nextTable.durableOptions()); err != nil {
-		return nil, fmt.Errorf("vibedb: ALTER TABLE %q cannot be represented durably: %w", definition.Table, err)
+	if op.alt.Column.HasGenerated {
+		if err := op.nextMeta.Schema.validateAddedGeneratedColumn(op.alt.Column); err != nil {
+			return false, err
+		}
 	}
-	nextLimits, err := nextTable.mutationLimits()
+	added, err := newAddedColumn(&op.alt.Column, op.tx.conn.exprEnv())
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	nextLimits = nextTable.stagedTransactionLimits(nextLimits)
+	op.added = added
+	if added.ownsSequence() {
+		name := op.tx.allocateShadowSequenceNameLocked(op.def.Table, added.key, nil)
+		if err := added.newSequence(name, op.def.Table); err != nil {
+			return false, err
+		}
+	}
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.nextTable.schema = schema
+	added.declare(op.nextMeta)
+	if err := added.prepare(op.nextMeta); err != nil {
+		return false, err
+	}
+	var checkForeignKey func([]byte) error
+	if op.alt.Column.ForeignKey != nil {
+		fk, err := op.tx.buildShadowForeignKeyMetaLocked(op.def.Table, op.nextMeta, *op.alt.Column.ForeignKey, op.nextMeta.ForeignKeys)
+		if err != nil {
+			return false, err
+		}
+		check, done, err := op.tx.foreignKeyRowCheck(op.def.Table, fk)
+		if err != nil {
+			return false, err
+		}
+		op.fkDone = done
+		checkForeignKey = check
+		op.nextMeta.ForeignKeys = append(op.nextMeta.ForeignKeys, fk)
+	}
+	// Every row is rewritten and checked before any is staged, so a row
+	// that fails leaves the transaction as it was.
+	op.run = &rewriteRun{catalog: op.db.path}
+	if err := op.state.visitVisibleRows(func(key string, document []byte) error {
+		if err := contextCheckpoint(op.ctx); err != nil {
+			return err
+		}
+		row, err := added.rewrite(document, op.nextTable.schema, op.state.limits.MaxDocumentBytes)
+		if err != nil {
+			return err
+		}
+		if checkForeignKey != nil {
+			if err := checkForeignKey(row); err != nil {
+				return err
+			}
+		}
+		if bytes.Equal(row, document) {
+			return nil
+		}
+		return op.run.add(key, row)
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (op *alterTableOp) dropColumn() (bool, error) {
+	if op.def.Field.Path == op.nextMeta.PrimaryKey {
+		return false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, op.def.Field.Path)
+	}
+	var depErr error
+	op.tx.forEachReferencingFKLocked(op.def.Table, false, func(otherName string, fk foreignKeyMeta) bool {
+		if slices.Contains(fk.RefColumns, op.def.Field.Path) {
+			depErr = fmt.Errorf(
+				"%w: cannot drop column %q of table %q because foreign key constraint %q on table %q depends on it",
+				ErrDependentObjects, strings.TrimPrefix(op.def.Field.Path, "/"), op.def.Table, fk.Name, otherName,
+			)
+			return false
+		}
+		return true
+	})
+	if depErr != nil {
+		return false, depErr
+	}
+	if err := op.nextMeta.checkGeneratedColumnDependency(op.def.Table, op.def.Field.Path, "drop"); err != nil {
+		return false, err
+	}
+	schema, noOp, err := op.nextMeta.compileDropColumnSchema(op.def.Field.Path, op.def.IfExists)
+	if err != nil || noOp {
+		return false, err
+	}
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.nextTable.schema = schema
+	var ok bool
+	op.dropOwnedCol, ok = unescapeTopLevelPointerKey(op.def.Field.Path)
+	if !ok {
+		return false, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
+	}
+	return true, nil
+}
+
+func (op *alterTableOp) setNotNull() (bool, error) {
+	schema, noOp, err := op.nextMeta.compileSetNullabilitySchema(op.def.Field.Path, true)
+	if err != nil || noOp {
+		return false, err
+	}
+	var tape []vibejson.IndexEntry
+	if err := op.state.visitVisibleRows(func(_ string, doc []byte) error {
+		return validateDocument(schema, doc, op.state.limits.MaxDocumentBytes, &tape)
+	}); err != nil {
+		return false, err
+	}
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.nextTable.schema = schema
+	return true, nil
+}
+
+func (op *alterTableOp) dropNotNull() (bool, error) {
+	if op.def.Field.Path == op.nextMeta.PrimaryKey {
+		return false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, op.def.Field.Path)
+	}
+	schema, noOp, err := op.nextMeta.compileSetNullabilitySchema(op.def.Field.Path, false)
+	if err != nil || noOp {
+		return false, err
+	}
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.nextTable.schema = schema
+	return true, nil
+}
+
+func (op *alterTableOp) setType() (bool, error) {
+	schema, noOp, err := op.nextMeta.compileSetTypeSchema(op.def.Field.Path, op.def.Field.Types)
+	if err != nil || noOp {
+		return false, err
+	}
+	before := &tableMeta{Schema: op.nextMeta.Schema}
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	if op.alt != nil {
+		op.nextMeta.Schema.setColumnTypeMeta(op.def.Field.Path, op.alt.Column.ExactNumeric, op.alt.Column.SQLType)
+	}
+	// A new typed input function (an integer width, a date/time type)
+	// assigns every visible row again, exactly as an INSERT would.
+	reassign := before.typedAssignmentChangesTo(op.nextMeta)
+	op.nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
+	var tape []vibejson.IndexEntry
+	if err := op.state.visitVisibleRows(func(key string, doc []byte) error {
+		if reassign {
+			assigned, err := applyGeneratedColumns(append([]byte(nil), doc...), op.nextMeta, op.state.limits.MaxDocumentBytes, false)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(assigned, doc) {
+				op.rowRewrites = append(op.rowRewrites, stagedTxMutation{key: key, document: assigned})
+			}
+			doc = assigned
+		}
+		return validateDocument(schema, doc, op.state.limits.MaxDocumentBytes, &tape)
+	}); err != nil {
+		return false, err
+	}
+	op.nextTable.schema = schema
+	return true, nil
+}
+
+func (op *alterTableOp) renameColumn() (bool, error) {
+	if op.def.Field.Path == op.nextMeta.PrimaryKey {
+		return false, fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", op.def.Field.Path)
+	}
+	if err := op.nextMeta.checkGeneratedColumnDependency(op.def.Table, op.def.Field.Path, "rename"); err != nil {
+		return false, err
+	}
+	newPtr := string(appendUpdateColumnPointer(nil, op.def.NewName))
+	renamedMeta, _ := op.nextMeta.Schema.findField(op.def.Field.Path)
+	schema, noOp, err := op.nextMeta.compileRenameColumnSchema(op.def.Field.Path, newPtr)
+	if err != nil || noOp {
+		return false, err
+	}
+	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	op.nextMeta.Schema.copyColumnMetadata(newPtr, renamedMeta)
+	op.nextTable.schema = schema
+	var ok bool
+	op.renameColOld, ok = unescapeTopLevelPointerKey(op.def.Field.Path)
+	if !ok {
+		return false, fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
+	}
+	op.renameColNew = op.def.NewName
+	replaceIndexPaths(op.nextMeta.Indexes, op.def.Field.Path, newPtr)
+	replaceFKColumnPaths(op.nextMeta.ForeignKeys, op.def.Field.Path, newPtr)
+	return true, nil
+}
+
+func (op *alterTableOp) setOrDropDefault() (bool, error) {
+	if _, err := op.nextMeta.applyColumnDefaultChange(op.alt, op.def.Action, op.def.Field.Path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (op *alterTableOp) addConstraint() (bool, error) {
+	if op.alt == nil {
+		return true, nil
+	}
+	if len(op.alt.PrimaryKey) > 0 || op.alt.Exclude != nil {
+		return false, sqlast.NewFeatureNotSupportedError("ALTER TABLE", 0, "adding a primary key or EXCLUDE constraint inside a transaction is not supported")
+	}
+	if len(op.alt.UniqueColumns) > 0 {
+		idx, err := uniqueConstraintIndex(op.def.Table, op.alt.NewName, op.alt.UniqueColumns, op.nextMeta)
+		if err != nil {
+			return false, err
+		}
+		if err := op.db.cluster.validateUniqueIndexLocality(op.def.Table, idx.Name, idx.Paths); err != nil {
+			return false, err
+		}
+		if err := op.state.validateVisibleRowsUnique(idx); err != nil {
+			return false, err
+		}
+		op.nextMeta.Indexes = append(op.nextMeta.Indexes, idx)
+	}
+	if op.alt.ForeignKey != nil {
+		fk, fkErr := op.tx.buildShadowForeignKeyMetaLocked(op.def.Table, op.nextMeta, *op.alt.ForeignKey, op.nextMeta.ForeignKeys)
+		if fkErr != nil {
+			return false, fkErr
+		}
+		if err := op.tx.validateVisibleRowsForForeignKeyLocked(op.ctx, op.def.Table, op.state, fk); err != nil {
+			return false, err
+		}
+		op.nextMeta.ForeignKeys = append(op.nextMeta.ForeignKeys, fk)
+	} else if op.alt.Column.CheckSQL != "" {
+		op.nextMeta.addCheckConstraint(op.alt.NewName, op.alt.Column.CheckSQL)
+		if err := op.nextMeta.validateRules(); err != nil {
+			return false, err
+		}
+		if err := op.state.visitVisibleRows(func(_ string, doc []byte) error {
+			return op.nextMeta.validateCheckConstraints(doc, op.tx.conn.sqlClock())
+		}); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (op *alterTableOp) dropConstraint() (bool, error) {
+	if op.alt == nil {
+		return true, nil
+	}
+	if !op.nextMeta.dropForeignKeyOrCheck(op.alt.NewName) {
+		if op.def.IfExists || op.alt.IfExists {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, op.alt.NewName, op.def.Table)
+	}
+	return true, nil
+}
+
+func (op *alterTableOp) renameConstraint() (bool, error) {
+	if op.alt == nil {
+		return true, nil
+	}
+	oldName, newName := op.alt.OldName, op.alt.NewName
+	if op.nextMeta.hasConstraintName(newName) {
+		return false, fmt.Errorf("%w: constraint %q for relation %q already exists", ErrConstraintExists, newName, op.def.Table)
+	}
+	if _, _, ok := op.nextMeta.renameForeignKey(oldName, newName); !ok && !op.nextMeta.renameCheckConstraint(oldName, newName) {
+		return false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, op.def.Table)
+	}
+	return true, nil
+}
+
+func (op *alterTableOp) renameTable() (bool, error) {
+	if _, exists := op.tx.effectiveTableLocked(op.def.NewName); exists {
+		return false, fmt.Errorf("%w: %q", ErrTableExists, op.def.NewName)
+	}
+	if _, exists := op.tx.views.find(op.def.NewName); exists {
+		return false, fmt.Errorf("%w: %q", ErrTableExists, op.def.NewName)
+	}
+	if _, exists := op.tx.effectivePropertyGraphsLocked().find(op.def.NewName); exists {
+		return false, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, op.def.NewName)
+	}
+	if err := checkPropertyGraphsForTableAlter(op.tx.effectivePropertyGraphsLocked(), op.def.Table, sqlast.AlterRenameTable, "", op.nextMeta, op.otherTableMeta, true); err != nil {
+		return false, err
+	}
+	ddl := op.tx.ensureDDLState()
+	op.tx.recordBaseTableLocked(op.def.NewName)
+	info, hasInfo := ddl.tableInfo(op.def.Table)
+	if !hasInfo {
+		info = txShadowTableMeta{originName: op.def.Table}
+	}
+	info.altered = true
+	if info.renamedFrom == "" {
+		info.renamedFrom = op.def.Table
+	}
+	ddl.markTableDropped(op.def.Table)
+	ddl.unmarkTableDropped(op.def.NewName)
+	ddl.setTableInfo(op.def.NewName, info)
+
+	op.state.name = op.def.NewName
+	op.tx.tables.remove(op.def.Table)
+	op.tx.tables.set(op.def.NewName, op.state)
+	// Update FK references in other shadow tables pointing to op.def.Table.
+	if err := op.tx.rewriteReferencingShadowFKsLocked(op.ctx, ddl, op.def.Table, func(fks []foreignKeyMeta) []foreignKeyMeta {
+		for i := range fks {
+			if fks[i].RefTable == op.def.Table {
+				fks[i].RefTable = op.def.NewName
+			}
+		}
+		return fks
+	}); err != nil {
+		return false, err
+	}
+	ddl.opCount++
+	return false, nil
+}
+
+func (op *alterTableOp) finalize() error {
+	if err := op.nextTable.initColumnarLayout(); err != nil {
+		return err
+	}
+	if err := durable.ValidateOptions(op.nextTable.durableOptions()); err != nil {
+		return fmt.Errorf("vibedb: ALTER TABLE %q cannot be represented durably: %w", op.def.Table, err)
+	}
+	nextLimits, err := op.nextTable.mutationLimits()
+	if err != nil {
+		return err
+	}
+	nextLimits = op.nextTable.stagedTransactionLimits(nextLimits)
 
 	// Transform visible rows before publishing the replacement schema. Existing
 	// staged writes take precedence over the snapshot. No mutation becomes
 	// visible if a row, cancellation or the statement budget stops the scan.
-	if dropOwnedCol != "" || renameColOld != "" {
-		transform := schemaDDLTransform{dropKey: dropOwnedCol, renameOldKey: renameColOld, renameNewKey: renameColNew}
-		limit := t.conn.exec.Options.IntermediateBytes
-		if limit == 0 {
-			limit = query.DefaultIntermediateBytes
-		}
-		var used int64
-		var tape []vibejson.IndexEntry
-		if err := state.visitVisibleRows(func(key string, doc []byte) error {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-			updated, err := transform.copyDocument(doc, nextLimits.MaxDocumentBytes)
-			if err != nil {
-				return err
-			}
-			if bytes.Equal(doc, updated) {
-				return nil
-			}
-			if err := validateDocument(nextSchema, updated, nextLimits.MaxDocumentBytes, &tape); err != nil {
-				return err
-			}
-			used = insertSelectSaturatedAdd(used, insertSelectStagedRowBytes(updated, key, tape))
-			if limit >= 0 && used > limit {
-				return &query.IntermediateBudgetError{Resource: "ALTER TABLE row rewrites", Bytes: used, Limit: limit}
-			}
-			rowRewrites = append(rowRewrites, stagedTxMutation{key: key, document: updated})
-			return nil
-		}); err != nil {
-			return nil, err
+	if op.dropOwnedCol != "" || op.renameColOld != "" {
+		if err := op.rewriteDroppedOrRenamedRows(nextLimits.MaxDocumentBytes); err != nil {
+			return err
 		}
 	}
-	if err := t.resolveStagedMutationsContext(ctx, state, rowRewrites); err != nil {
-		return nil, err
+	if err := op.tx.resolveStagedMutationsContext(op.ctx, op.state, op.rowRewrites); err != nil {
+		return err
 	}
-	switch definition.Action {
+	switch op.def.Action {
 	case sqlast.AlterDropColumn, sqlast.AlterRenameColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
-		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, definition.Action, definition.Field.Path, nextMeta, func(other string) *tableMeta {
-			if ot, ok := t.effectiveTableLocked(other); ok {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
-			return nil, err
+		if err := checkPropertyGraphsForTableAlter(op.tx.effectivePropertyGraphsLocked(), op.def.Table, op.def.Action, op.def.Field.Path, op.nextMeta, op.otherTableMeta, true); err != nil {
+			return err
 		}
 	}
 
 	// Apply validated mutations into tx shadow state.
-	ddl := t.ensureDDLState()
-	state.incarnation = nextTable
-	state.schema = nextSchema
-	state.uniqueIndexes = cloneUniqueIndexMeta(nextMeta.Indexes)
-	state.limits = nextLimits
+	ddl := op.tx.ensureDDLState()
+	op.state.incarnation = op.nextTable
+	op.state.schema = op.nextTable.schema
+	op.state.uniqueIndexes = cloneUniqueIndexMeta(op.nextMeta.Indexes)
+	op.state.limits = nextLimits
 
-	if err := t.applyResolvedMutations(state, rowRewrites); err != nil {
-		return nil, err
+	if err := op.tx.applyResolvedMutations(op.state, op.rowRewrites); err != nil {
+		return err
 	}
-	if err := run.each(func(rows []stagedTxMutation) error {
+	if err := op.run.each(func(rows []stagedTxMutation) error {
 		// Only I/O can fail here, and it ends the transaction: the schema has
 		// already changed and some rows may be staged.
-		if err := t.resolveStagedMutationsContext(context.WithoutCancel(ctx), state, rows); err != nil {
+		if err := op.tx.resolveStagedMutationsContext(context.WithoutCancel(op.ctx), op.state, rows); err != nil {
 			return err
 		}
-		return t.applyResolvedMutations(state, rows)
+		return op.tx.applyResolvedMutations(op.state, rows)
 	}); err != nil {
-		t.stagingErr = err
-		return nil, err
+		op.tx.stagingErr = err
+		return err
 	}
-	if added != nil && added.sequence != nil {
-		t.putSequenceLocked(added.sequence)
+	if op.added != nil && op.added.sequence != nil {
+		op.tx.putSequenceLocked(op.added.sequence)
 	}
-	if dropOwnedCol != "" {
-		for _, seqName := range t.ownedSequencesLocked(definition.Table, dropOwnedCol) {
-			t.dropSequenceLocked(seqName)
+	if op.dropOwnedCol != "" {
+		for _, seqName := range op.tx.ownedSequencesLocked(op.def.Table, op.dropOwnedCol) {
+			op.tx.dropSequenceLocked(seqName)
 		}
 	}
-	if renameColOld != "" && renameColNew != "" {
-		for _, seqName := range t.ownedSequencesLocked(definition.Table, renameColOld) {
-			t.recordBaseSequenceLocked(seqName)
-			renamed := *t.sequenceLocked(seqName)
-			renamed.column = renameColNew
+	if op.renameColOld != "" && op.renameColNew != "" {
+		for _, seqName := range op.tx.ownedSequencesLocked(op.def.Table, op.renameColOld) {
+			op.tx.recordBaseSequenceLocked(seqName)
+			renamed := *op.tx.sequenceLocked(seqName)
+			renamed.column = op.renameColNew
 			ddl.seqs.getOrAdd(seqName).shadow = &renamed
 		}
 	}
-	info, hasInfo := ddl.tableInfo(definition.Table)
-	if !hasInfo {
-		info = txShadowTableMeta{originName: definition.Table}
-	}
-	info.altered = true
-	ddl.setTableInfo(definition.Table, info)
+	ddl.markTableAltered(op.def.Table)
 	ddl.opCount++
-	return result{}, nil
+	return nil
+}
+
+func (op *alterTableOp) rewriteDroppedOrRenamedRows(maxDocBytes int) error {
+	transform := schemaDDLTransform{dropKey: op.dropOwnedCol, renameOldKey: op.renameColOld, renameNewKey: op.renameColNew}
+	limit := op.tx.conn.exec.Options.IntermediateBytes
+	if limit == 0 {
+		limit = query.DefaultIntermediateBytes
+	}
+	var used int64
+	var tape []vibejson.IndexEntry
+	return op.state.visitVisibleRows(func(key string, doc []byte) error {
+		if err := contextCheckpoint(op.ctx); err != nil {
+			return err
+		}
+		updated, err := transform.copyDocument(doc, maxDocBytes)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(doc, updated) {
+			return nil
+		}
+		if err := validateDocument(op.nextTable.schema, updated, maxDocBytes, &tape); err != nil {
+			return err
+		}
+		used = insertSelectSaturatedAdd(used, insertSelectStagedRowBytes(updated, key, tape))
+		if limit >= 0 && used > limit {
+			return &query.IntermediateBudgetError{Resource: "ALTER TABLE row rewrites", Bytes: used, Limit: limit}
+		}
+		op.rowRewrites = append(op.rowRewrites, stagedTxMutation{key: key, document: updated})
+		return nil
+	})
 }

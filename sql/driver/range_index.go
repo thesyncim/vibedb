@@ -422,18 +422,10 @@ func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIn
 	if err != nil {
 		return nil, err
 	}
-	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
-	}
-	if t.meta.hasIndexName(ddl.indexName) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
+	if skip, err := c.db.checkNewSidecarIndexNameLocked(t, reg.hasIndexName(ddl.indexName), ddl); err != nil {
+		return nil, err
+	} else if skip {
+		return result{}, nil
 	}
 	meta := rangeIndexMeta{
 		Kind:        "gist",

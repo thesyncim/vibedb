@@ -546,3 +546,155 @@ func (col *VecFloat64Col) Sum(sel *VecSelection) (float64, int) {
 	}
 	return sum, cnt
 }
+
+// vecCompressOffsets8 maps every 8-bit mask to lane offsets (0..7) for
+// branchless selection compaction.
+var (
+	vecCompressOffsets8 [256][8]uint16
+	vecCompressCount8   [256]uint8
+)
+
+func init() {
+	for m := range 256 {
+		k := 0
+		for b := range 8 {
+			if m&(1<<uint(b)) != 0 {
+				vecCompressOffsets8[m][k] = uint16(b)
+				k++
+			}
+		}
+		vecCompressCount8[m] = uint8(k)
+	}
+}
+
+func vecIsNull(nulls []uint64, absRow int) bool {
+	return nulls != nil && (nulls[absRow>>6]>>(uint(absRow)&63))&1 != 0
+}
+
+func vecCmpOrdered[T int64 | float64](op VecCmpOp, a, b T) bool {
+	switch op {
+	case VecCmpEQ:
+		return a == b
+	case VecCmpNE:
+		return a != b
+	case VecCmpLT:
+		return a < b
+	case VecCmpLE:
+		return a <= b
+	case VecCmpGT:
+		return a > b
+	case VecCmpGE:
+		return a >= b
+	default:
+		return false
+	}
+}
+
+func vecCmpI64(op VecCmpOp, a, b int64) bool { return vecCmpOrdered(op, a, b) }
+
+func vecBoolU64(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func vecEmitMask8(out []uint16, k, i int, m uint64) int {
+	if m == 0 {
+		return k
+	}
+	off := &vecCompressOffsets8[m]
+	base := uint16(i)
+	cnt := int(vecCompressCount8[m])
+	for j := range cnt {
+		out[k+j] = base + off[j]
+	}
+	return k + cnt
+}
+
+func vecFilterCmpI64Sel(op VecCmpOp, col []int64, nulls []uint64, offset int, target int64, selIn, selOut []uint16) int {
+	n := len(col)
+	out := selOut[:cap(selOut)]
+	k := 0
+	if selIn != nil {
+		if nulls == nil {
+			for _, r := range selIn {
+				if vecCmpI64(op, col[r], target) {
+					out[k] = r
+					k++
+				}
+			}
+			return k
+		}
+		for _, r := range selIn {
+			if !vecIsNull(nulls, offset+int(r)) && vecCmpI64(op, col[r], target) {
+				out[k] = r
+				k++
+			}
+		}
+		return k
+	}
+	if nulls == nil {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			m := vecBoolU64(vecCmpI64(op, col[i], target)) | (vecBoolU64(vecCmpI64(op, col[i+1], target)) << 1) |
+				(vecBoolU64(vecCmpI64(op, col[i+2], target)) << 2) | (vecBoolU64(vecCmpI64(op, col[i+3], target)) << 3) |
+				(vecBoolU64(vecCmpI64(op, col[i+4], target)) << 4) | (vecBoolU64(vecCmpI64(op, col[i+5], target)) << 5) |
+				(vecBoolU64(vecCmpI64(op, col[i+6], target)) << 6) | (vecBoolU64(vecCmpI64(op, col[i+7], target)) << 7)
+			k = vecEmitMask8(out, k, i, m)
+		}
+		for ; i < n; i++ {
+			if vecCmpI64(op, col[i], target) {
+				out[k] = uint16(i)
+				k++
+			}
+		}
+		return k
+	}
+	for i := range n {
+		if !vecIsNull(nulls, offset+i) && vecCmpI64(op, col[i], target) {
+			out[k] = uint16(i)
+			k++
+		}
+	}
+	return k
+}
+
+func vecFilterDictEqU32Sel(col []uint32, nulls []uint64, offset int, target uint32, selIn, selOut []uint16) int {
+	n := len(col)
+	out := selOut[:cap(selOut)]
+	k := 0
+	if selIn != nil {
+		for _, r := range selIn {
+			if (nulls == nil || !vecIsNull(nulls, offset+int(r))) && col[r] == target {
+				out[k] = r
+				k++
+			}
+		}
+		return k
+	}
+	if nulls == nil {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			m := vecBoolU64(col[i] == target) | (vecBoolU64(col[i+1] == target) << 1) |
+				(vecBoolU64(col[i+2] == target) << 2) | (vecBoolU64(col[i+3] == target) << 3) |
+				(vecBoolU64(col[i+4] == target) << 4) | (vecBoolU64(col[i+5] == target) << 5) |
+				(vecBoolU64(col[i+6] == target) << 6) | (vecBoolU64(col[i+7] == target) << 7)
+			k = vecEmitMask8(out, k, i, m)
+		}
+		for ; i < n; i++ {
+			if col[i] == target {
+				out[k] = uint16(i)
+				k++
+			}
+		}
+		return k
+	}
+	for i := range n {
+		if !vecIsNull(nulls, offset+i) && col[i] == target {
+			out[k] = uint16(i)
+			k++
+		}
+	}
+	return k
+}

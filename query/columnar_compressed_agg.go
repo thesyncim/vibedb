@@ -2,7 +2,6 @@ package query
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -396,37 +395,11 @@ func (p *plan) runMultiColumnarTopN(
 	}
 
 	outRows := len(h.slots)
-	if cap(sc.groupOrder) < outRows {
-		sc.groupOrder = make([]int, outRows)
-	} else {
-		sc.groupOrder = sc.groupOrder[:outRows]
-	}
+	sc.groupOrder = resize(sc.groupOrder, outRows)
 	copy(sc.groupOrder, h.slots)
-	numOrder := h.numOrder
-	slices.SortFunc(sc.groupOrder, func(a, b int) int {
-		baseA := a * numOrder
-		baseB := b * numOrder
-		for i := 0; i < numOrder; i++ {
-			c := h.orderVals[baseA+i].compare(&h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i])
-			if c != 0 {
-				return c
-			}
-		}
-		return 0
-	})
-
-	r := &e.Result
-	if err := r.prepare(p, outRows); err != nil {
+	if _, err := p.emitColumnarTopNWinners(e, h, sc.groupOrder); err != nil {
 		return true, err
 	}
-	numProj := len(p.columns)
-	for rowOut := 0; rowOut < outRows; rowOut++ {
-		slot := sc.groupOrder[rowOut]
-		for ci := 0; ci < numProj; ci++ {
-			r.Columns[ci].Cells[rowOut] = h.projVals[slot*numProj+ci].cell(h.arena, r)
-		}
-	}
-	r.RowCount = outRows
 	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 	return true, nil
 }

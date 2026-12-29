@@ -11,6 +11,17 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+func validateWideBytesCell(specName string, raw []byte) error {
+	if len(raw) > columnbatch.MaxCellLen {
+		return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+			specName, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
+	}
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("vibedb: invalid UTF-8 in column %q", specName)
+	}
+	return nil
+}
+
 func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, cb *CopyColumnBatch, typ columnbatch.ColType, specName string, start, end int) error {
 	if cb == nil {
 		for r := start; r < end; r++ {
@@ -47,26 +58,16 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 			}
 		} else {
 			floats := cb.Floats
-			if !hasNulls {
-				for r := start; r < end; r++ {
-					f := floats[r]
-					if math.IsNaN(f) || math.IsInf(f, 0) {
-						return fmt.Errorf("vibedb: non-finite float in column %q", specName)
-					}
-					dstCol.AppendWideFloat64(f)
+			for r := start; r < end; r++ {
+				if hasNulls && cb.IsNull(r) {
+					dstCol.AppendWideNull()
+					continue
 				}
-			} else {
-				for r := start; r < end; r++ {
-					if cb.IsNull(r) {
-						dstCol.AppendWideNull()
-						continue
-					}
-					f := floats[r]
-					if math.IsNaN(f) || math.IsInf(f, 0) {
-						return fmt.Errorf("vibedb: non-finite float in column %q", specName)
-					}
-					dstCol.AppendWideFloat64(f)
+				f := floats[r]
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return fmt.Errorf("vibedb: non-finite float in column %q", specName)
 				}
+				dstCol.AppendWideFloat64(f)
 			}
 		}
 	case columnbatch.TypeBool:
@@ -85,36 +86,17 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 			}
 		}
 	case columnbatch.TypeBytes:
-		data := cb.Data
-		offs := cb.Offsets
-		if !hasNulls {
-			for r := start; r < end; r++ {
-				raw := data[offs[r]:offs[r+1]]
-				if len(raw) > columnbatch.MaxCellLen {
-					return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
-						specName, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
-				}
-				if !utf8.Valid(raw) {
-					return fmt.Errorf("vibedb: invalid UTF-8 in column %q", specName)
-				}
-				dstCol.AppendWideBytes(raw)
+		data, offs := cb.Data, cb.Offsets
+		for r := start; r < end; r++ {
+			if hasNulls && cb.IsNull(r) {
+				dstCol.AppendWideNull()
+				continue
 			}
-		} else {
-			for r := start; r < end; r++ {
-				if cb.IsNull(r) {
-					dstCol.AppendWideNull()
-					continue
-				}
-				raw := data[offs[r]:offs[r+1]]
-				if len(raw) > columnbatch.MaxCellLen {
-					return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
-						specName, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
-				}
-				if !utf8.Valid(raw) {
-					return fmt.Errorf("vibedb: invalid UTF-8 in column %q", specName)
-				}
-				dstCol.AppendWideBytes(raw)
+			raw := data[offs[r]:offs[r+1]]
+			if err := validateWideBytesCell(specName, raw); err != nil {
+				return err
 			}
+			dstCol.AppendWideBytes(raw)
 		}
 	}
 	return nil
@@ -183,13 +165,8 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 		if inIdx < 0 || w.nullable[pi] {
 			continue
 		}
-		cb := &cols[inIdx]
-		if cb.NullCount > 0 {
-			for r := 0; r < rows; r++ {
-				if cb.IsNull(r) {
-					return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", w.specs[pi].Name, w.parentName)
-				}
-			}
+		if err := checkCopyColumnNotNull(&cols[inIdx], rows, w.specs[pi].Name, w.parentName); err != nil {
+			return err
 		}
 	}
 
@@ -226,10 +203,11 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 			if same {
 				childName, _, found := w.pm.findForKey(k0, "", true)
 				if !found {
-					if err := w.db.ensureAutoPartitionChildrenLocked(w.ctx, w.parentName, w.parentTable, []int64{bStart}); err != nil {
+					var err error
+					childName, err = w.createAutoPartitionLocked(bStart)
+					if err != nil {
 						return err
 					}
-					childName = autoChildTableName(w.parentName, bStart)
 				}
 				pb, err := w.getOrCreateBufLocked(childName)
 				if err != nil {
@@ -265,10 +243,10 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 			if !ok {
 				return fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
 			}
-			if err := w.db.ensureAutoPartitionChildrenLocked(w.ctx, w.parentName, w.parentTable, []int64{bStart}); err != nil {
+			childName, err = w.createAutoPartitionLocked(bStart)
+			if err != nil {
 				return err
 			}
-			childName = autoChildTableName(w.parentName, bStart)
 		}
 		if r == 0 {
 			runStart = 0
@@ -294,27 +272,23 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 	return w.appendRunToPartitionLocked(pb, cols, runStart, rows)
 }
 
-func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitionBuf) error {
-	// Non-empty existing partitions (or tables needing legacy re-seal) use the
-	// synchronous path directly.
-	if pb.hadExisting || pb.needsSeal {
-		return w.flushPartitionLocked(pb, false)
-	}
+func (w *wideColumnarCopyWriter) ensurePartitionTableLocked(pb *widePartitionBuf) (*table, error) {
 	tbl := w.db.tables.get(pb.tableName)
 	if tbl == nil {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
 	}
 	if tbl.collection == nil {
 		if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
-			return err
+			return nil, err
 		}
 		tbl = w.db.tables.get(pb.tableName)
 		pb.table = tbl
 	}
-	// If there were already-flushed blocks on disk or cross-block duplicate
-	// checking is active, wait for prior async blocks for this partition and
-	// validate duplicates before dispatching the next block.
-	if pb.flushedToDisk {
+	return tbl, nil
+}
+
+func (w *wideColumnarCopyWriter) preflightWideDupLocked(tbl *table, pb *widePartitionBuf, waitDisk bool) error {
+	if tbl != nil && tbl.collection != nil && (pb.hadExisting || pb.flushedToDisk) && waitDisk {
 		if err := w.checkExistingPKDup(tbl, pb); err != nil {
 			return err
 		}
@@ -329,29 +303,29 @@ func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitio
 			}
 		}
 	}
+	return nil
+}
+
+func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitionBuf) error {
+	// Non-empty existing partitions (or tables needing legacy re-seal) use the
+	// synchronous path directly.
+	if pb.hadExisting || pb.needsSeal {
+		return w.flushPartitionLocked(pb, false)
+	}
+	tbl, err := w.ensurePartitionTableLocked(pb)
+	if err != nil {
+		return err
+	}
+	if err := w.preflightWideDupLocked(tbl, pb, pb.flushedToDisk); err != nil {
+		return err
+	}
 	// Drain any already-completed blocks to track pendingBytes accurately.
 	if err := w.drainPartitionReadyLocked(pb); err != nil {
 		return err
 	}
-	// Capture conflict keys in exact dispatch order before swapping pb's keyArena.
-	if !tbl.conflicts.recordWriteIfNoActive() {
-		pb.appendPendingConflictSpans()
-	}
-
-	// Swap populated WideBatch + keyArena into a pooled job and dispatch to the
-	// bounded worker pool so CSV parsing continues concurrently!
-	keepPrev := pb.strictlyAsc
-	var savedPrev []byte
-	if keepPrev {
-		savedPrev = append(savedPrev, pb.prevKey...)
-	}
-	job := w.borrowJob(pb)
-	pb.flushCount++
-	pb.resetBatch()
-	if keepPrev {
-		pb.prevKey = append(pb.prevKey[:0], savedPrev...)
-	}
-	if err := w.enqueuePrep(job); err != nil {
+	// Capture conflict keys in exact dispatch order before swapping pb's keyArena,
+	// then swap populated WideBatch + keyArena into a pooled job so CSV parsing continues concurrently.
+	if err := w.enqueuePartitionBatchLocked(tbl, pb, pb.strictlyAsc); err != nil {
 		return err
 	}
 
@@ -367,30 +341,38 @@ func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitio
 	return nil
 }
 
-func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionBuf) error {
-	if len(pb.pendingBlocks) == 0 {
-		return nil
+func (w *wideColumnarCopyWriter) createAutoPartitionLocked(bStart int64) (string, error) {
+	if err := w.db.ensureAutoPartitionChildrenLocked(w.ctx, w.parentName, w.parentTable, []int64{bStart}); err != nil {
+		return "", err
 	}
-	tbl := w.db.tables.get(pb.tableName)
-	if tbl == nil {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+	return autoChildTableName(w.parentName, bStart), nil
+}
+
+func (w *wideColumnarCopyWriter) enqueuePartitionBatchLocked(tbl *table, pb *widePartitionBuf, keepPrev bool) error {
+	if !tbl.conflicts.recordWriteIfNoActive() {
+		pb.appendPendingConflictSpans()
 	}
-	if tbl.collection == nil {
-		if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
-			return err
-		}
-		tbl = w.db.tables.get(pb.tableName)
-		pb.table = tbl
+	var savedPrev []byte
+	if keepPrev {
+		savedPrev = append(savedPrev, pb.prevKey...)
 	}
-	var err error
-	if pb.flushedToDisk {
-		err = tbl.collection.AppendColumnarWideBlocks(pb.pendingBlocks)
-	} else {
-		err = tbl.collection.PutColumnarWideBlocks(pb.pendingBlocks)
+	job := w.borrowJob(pb)
+	pb.flushCount++
+	pb.resetBatch()
+	if keepPrev {
+		pb.prevKey = append(pb.prevKey[:0], savedPrev...)
 	}
-	if err != nil {
-		return err
+	return w.enqueuePrep(job)
+}
+
+func putOrAppendWideBlocks(tbl *table, appendMode bool, blocks []durable.PreparedWideBlock) error {
+	if appendMode {
+		return tbl.collection.AppendColumnarWideBlocks(blocks)
 	}
+	return tbl.collection.PutColumnarWideBlocks(blocks)
+}
+
+func recordCommittedPartitionLocked(tbl *table, pb *widePartitionBuf) {
 	if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictSpans) > 0 {
 		tbl.conflicts.recordBinary(pb)
 	}
@@ -398,5 +380,19 @@ func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionB
 	pb.pendingBlocks = nil
 	pb.pendingBytes = 0
 	pb.flushedToDisk = true
+}
+
+func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionBuf) error {
+	if len(pb.pendingBlocks) == 0 {
+		return nil
+	}
+	tbl, err := w.ensurePartitionTableLocked(pb)
+	if err != nil {
+		return err
+	}
+	if err := putOrAppendWideBlocks(tbl, pb.flushedToDisk, pb.pendingBlocks); err != nil {
+		return err
+	}
+	recordCommittedPartitionLocked(tbl, pb)
 	return nil
 }

@@ -4,23 +4,18 @@ import (
 	"encoding/binary"
 )
 
-func OpenSegmentedTabletRouter(
-	root, locator, anchorPages []byte,
-) (SegmentedTabletRouterView, error) {
+func parseSegmentedTabletRouterRootHeader(root []byte) (SegmentedTabletRouterView, error) {
 	var view SegmentedTabletRouterView
 	if len(root) != SegmentedTabletRouterRootBytes ||
-		len(locator) != SegmentedTabletRouterLocatorBytes ||
 		string(root[:8]) != segmentedTabletRouterRootMagic ||
-		binary.LittleEndian.Uint32(root[8:12]) !=
-			segmentedTabletRouterVersion ||
-		binary.LittleEndian.Uint16(root[12:14]) !=
-			segmentedTabletRouterRootHeaderBytes ||
+		binary.LittleEndian.Uint32(root[8:12]) != segmentedTabletRouterVersion ||
+		binary.LittleEndian.Uint16(root[12:14]) != segmentedTabletRouterRootHeaderBytes ||
 		root[14] == 0 || root[14] > SegmentedTabletRouterMaxPages ||
 		PageKind(root[15]) != PagePrimaryAnchor ||
 		PageKind(root[16]) != PagePrimaryLeaf ||
-		!allZero(root[17:20]) ||
-		allZero(root[44:60]) ||
-		!allZero(root[60:segmentedTabletRouterRootHeaderBytes]) {
+		!allZero(root[17:20]) || allZero(root[44:60]) ||
+		!allZero(root[60:segmentedTabletRouterRootHeaderBytes]) ||
+		!segmentedTabletRouterChecksumOK(root, segmentedTabletRouterRootTrailerAt) {
 		return view, segmentedTabletRouterCorrupt("root header")
 	}
 	pageCount := int(root[14])
@@ -30,22 +25,13 @@ func OpenSegmentedTabletRouter(
 	if tabletID >= TabletLocalIdentityTabletCount || generation == 0 ||
 		generation >= uint64(1)<<48 ||
 		int(binary.LittleEndian.Uint16(root[34:36])) != pageCount ||
-		binary.LittleEndian.Uint32(root[36:40]) != PageChecksum(locator) ||
-		int(binary.LittleEndian.Uint32(root[40:44])) !=
-			SegmentedTabletRouterRootBytes ||
-		rootKeyBytes > segmentedTabletRouterRootTrailerAt-
-			segmentedTabletRouterRootKeysAt ||
-		len(anchorPages) != pageCount*SegmentedTabletRouterAnchorPageBytes ||
-		!segmentedTabletRouterChecksumOK(
-			root, segmentedTabletRouterRootTrailerAt,
-		) {
-		return view, segmentedTabletRouterCorrupt(
-			"root identity, binding, geometry, or checksum",
-		)
+		binary.LittleEndian.Uint32(root[40:44]) != SegmentedTabletRouterRootBytes ||
+		rootKeyBytes > segmentedTabletRouterRootTrailerAt-segmentedTabletRouterRootKeysAt {
+		return SegmentedTabletRouterView{},
+			segmentedTabletRouterCorrupt("root identity, geometry, or checksum")
 	}
 	view = SegmentedTabletRouterView{
 		root:        root,
-		locator:     locator,
 		rootRefs:    root[segmentedTabletRouterRootRefsAt:segmentedTabletRouterRootRanksAt],
 		rootRanks:   root[segmentedTabletRouterRootRanksAt:segmentedTabletRouterRootOffsetsAt],
 		rootOffsets: root[segmentedTabletRouterRootOffsetsAt:segmentedTabletRouterRootKeysAt],
@@ -57,10 +43,12 @@ func OpenSegmentedTabletRouter(
 		anchorKind:  PageKind(root[15]),
 		leafKind:    PageKind(root[16]),
 	}
-	if binary.LittleEndian.Uint16(view.rootOffsets[pageCount*2:]) !=
-		uint16(rootKeyBytes) {
+	if binary.LittleEndian.Uint16(view.rootOffsets[pageCount*2:]) != uint16(rootKeyBytes) ||
+		!allZero(root[segmentedTabletRouterRootRanksAt+pageCount:segmentedTabletRouterRootOffsetsAt]) ||
+		!allZero(root[segmentedTabletRouterRootOffsetsAt+(pageCount+1)*2:segmentedTabletRouterRootKeysAt]) ||
+		!allZero(root[segmentedTabletRouterRootKeysAt+rootKeyBytes:segmentedTabletRouterRootTrailerAt]) {
 		return SegmentedTabletRouterView{},
-			segmentedTabletRouterCorrupt("root terminal offset")
+			segmentedTabletRouterCorrupt("root non-canonical padding")
 	}
 	for rank := range pageCount {
 		start := int(binary.LittleEndian.Uint16(view.rootOffsets[rank*2:]))
@@ -70,16 +58,24 @@ func OpenSegmentedTabletRouter(
 				segmentedTabletRouterCorrupt("root fence offsets")
 		}
 	}
-	if !allZero(
-		root[segmentedTabletRouterRootRanksAt+pageCount:segmentedTabletRouterRootOffsetsAt],
-	) || !allZero(
-		root[segmentedTabletRouterRootOffsetsAt+(pageCount+1)*2:segmentedTabletRouterRootKeysAt],
-	) || !allZero(
-		root[segmentedTabletRouterRootKeysAt+rootKeyBytes:segmentedTabletRouterRootTrailerAt],
-	) {
-		return SegmentedTabletRouterView{},
-			segmentedTabletRouterCorrupt("root non-canonical padding")
+	return view, nil
+}
+
+func OpenSegmentedTabletRouter(
+	root, locator, anchorPages []byte,
+) (SegmentedTabletRouterView, error) {
+	view, err := parseSegmentedTabletRouterRootHeader(root)
+	if err != nil {
+		return SegmentedTabletRouterView{}, err
 	}
+	pageCount := int(view.pageCount)
+	if len(locator) != SegmentedTabletRouterLocatorBytes ||
+		binary.LittleEndian.Uint32(root[36:40]) != PageChecksum(locator) ||
+		len(anchorPages) != pageCount*SegmentedTabletRouterAnchorPageBytes {
+		return SegmentedTabletRouterView{},
+			segmentedTabletRouterCorrupt("root identity, binding, geometry, or checksum")
+	}
+	view.locator = locator
 	var seenPages uint16
 	for rank := range pageCount {
 		pageID := view.rootRanks[rank]

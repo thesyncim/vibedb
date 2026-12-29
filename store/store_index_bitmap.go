@@ -98,13 +98,10 @@ func (m storeIndexMasks) each(fn func(uint32, uint64) bool) {
 }
 
 func (m storeIndexMasks) eachAll(visit func(uint32, uint64)) {
-	if m.wide.root != nil {
-		m.wide.root.eachAll(m.wide.depth, 0, visit)
-		return
-	}
-	for i := 0; i < int(m.n); i++ {
-		visit(m.chunks[i], m.masks[i])
-	}
+	m.each(func(chunk uint32, mask uint64) bool {
+		visit(chunk, mask)
+		return true
+	})
 }
 
 // storeIndexMaskIterator is a reusable cursor over one immutable posting.
@@ -394,11 +391,6 @@ func (leaf *storeIndexMaskLeaf) set(id uint32, mask uint64) *storeIndexMaskLeaf 
 	return &out
 }
 
-func storeIndexMaskLeafBuild(entries []storeIndexChunkMask) *storeIndexMaskLeaf {
-	leaf, _ := (*storeIndexMaskLeaf)(nil).merge(entries)
-	return leaf
-}
-
 func storeIndexMaskBranchBuild(entries []storeIndexChunkMask, level uint8) *storeIndexMaskBranch {
 	node, _ := (*storeIndexMaskBranch)(nil).merge(level, entries)
 	return node
@@ -583,8 +575,8 @@ func (node *storeIndexMaskBranch) each(level uint8, prefix uint32, fn func(uint3
 	return true
 }
 
-func (node *storeIndexMaskBranch) eachAll(level uint8, prefix uint32, visit func(uint32, uint64)) {
-	node.each(level, prefix, func(chunk uint32, mask uint64) bool {
+func (v storeIndexMaskVector) eachAll(visit func(uint32, uint64)) {
+	v.each(func(chunk uint32, mask uint64) bool {
 		visit(chunk, mask)
 		return true
 	})

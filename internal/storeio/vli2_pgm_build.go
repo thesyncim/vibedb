@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"cmp"
 	"encoding/binary"
 	"hash/crc32"
 	"math"
@@ -46,20 +47,14 @@ func compareVLI2Slope(a, b vli2Slope) int {
 	}
 	lHi, lLo := bits.Mul64(aAbs, b.dx)
 	rHi, rLo := bits.Mul64(bAbs, a.dx)
-	var cmp int
-	if lHi < rHi {
-		cmp = -1
-	} else if lHi > rHi {
-		cmp = 1
-	} else if lLo < rLo {
-		cmp = -1
-	} else if lLo > rLo {
-		cmp = 1
+	c := cmp.Compare(lHi, rHi)
+	if c == 0 {
+		c = cmp.Compare(lLo, rLo)
 	}
 	if aNeg {
-		return -cmp
+		return -c
 	}
-	return cmp
+	return c
 }
 
 func vli2SubPoint(a, b vli2Point) vli2Slope {
@@ -291,6 +286,28 @@ func BuildVLI2Int64Into(dst []byte, keys []int64, epsilon uint32) ([]byte, VLI2V
 	return buildVLI2Into(dst, ordered, vli2KeyKindInt64, epsilon)
 }
 
+func writeVLI2Header(out []byte, keyKind, numLevels uint8, epsilon, totalSegs uint32, numKeys, minKey, maxKey uint64) {
+	copy(out[0:4], VLI2Magic)
+	out[4] = VLI2Version
+	out[5] = keyKind
+	out[6] = 0
+	out[7] = numLevels
+	binary.LittleEndian.PutUint32(out[8:12], epsilon)
+	binary.LittleEndian.PutUint32(out[12:16], totalSegs)
+	binary.LittleEndian.PutUint64(out[16:24], numKeys)
+	binary.LittleEndian.PutUint64(out[24:32], minKey)
+	binary.LittleEndian.PutUint64(out[32:40], maxKey)
+}
+
+func finalizeVLI2CRC(out []byte) {
+	crcAt := len(out) - vli2TrailerLen
+	binary.LittleEndian.PutUint32(out[crcAt:], crc32.Checksum(out[:crcAt], vli2CRCTable))
+}
+
+func vli2PredInEps(pred, target, eps int64) bool {
+	return pred >= target-eps && pred <= target+eps
+}
+
 func buildVLI2Into(dst []byte, keys []uint64, keyKind uint8, epsilon uint32) ([]byte, VLI2View, error) {
 	if epsilon == 0 {
 		epsilon = VLI2DefaultEpsilon
@@ -310,19 +327,9 @@ func buildVLI2Into(dst []byte, keys []uint64, keyKind uint8, epsilon uint32) ([]
 		start := len(dst)
 		dst = slices.Grow(dst, totalLen)[:start+totalLen]
 		out := dst[start : start+totalLen]
-		copy(out[0:4], VLI2Magic)
-		out[4] = VLI2Version
-		out[5] = keyKind
-		out[6] = 0
-		out[7] = 0
-		binary.LittleEndian.PutUint32(out[8:12], epsilon)
-		binary.LittleEndian.PutUint32(out[12:16], 0)
-		binary.LittleEndian.PutUint64(out[16:24], 0)
-		binary.LittleEndian.PutUint64(out[24:32], 0)
-		binary.LittleEndian.PutUint64(out[32:40], 0)
+		writeVLI2Header(out, keyKind, 0, epsilon, 0, 0, 0, 0)
 		binary.LittleEndian.PutUint32(out[40:44], 0)
-		crc := crc32.Checksum(out[:totalLen-vli2TrailerLen], vli2CRCTable)
-		binary.LittleEndian.PutUint32(out[totalLen-vli2TrailerLen:], crc)
+		finalizeVLI2CRC(out)
 		view, err := OpenVLI2View(out)
 		return dst, view, err
 	}
@@ -369,16 +376,7 @@ func buildVLI2Into(dst []byte, keys []uint64, keyKind uint8, epsilon uint32) ([]
 	start := len(dst)
 	dst = slices.Grow(dst, totalLen)[:start+totalLen]
 	out := dst[start : start+totalLen]
-	copy(out[0:4], VLI2Magic)
-	out[4] = VLI2Version
-	out[5] = keyKind
-	out[6] = 0
-	out[7] = uint8(numLevels)
-	binary.LittleEndian.PutUint32(out[8:12], epsilon)
-	binary.LittleEndian.PutUint32(out[12:16], uint32(totalSegs))
-	binary.LittleEndian.PutUint64(out[16:24], uint64(n))
-	binary.LittleEndian.PutUint64(out[24:32], keys[0])
-	binary.LittleEndian.PutUint64(out[32:40], keys[n-1])
+	writeVLI2Header(out, keyKind, uint8(numLevels), epsilon, uint32(totalSegs), uint64(n), keys[0], keys[n-1])
 
 	offPos := vli2HeaderLen
 	segIdx := uint32(0)
@@ -395,8 +393,7 @@ func buildVLI2Into(dst []byte, keys []uint64, keyKind uint8, epsilon uint32) ([]
 		}
 	}
 	binary.LittleEndian.PutUint32(out[offPos:offPos+4], segIdx)
-	crc := crc32.Checksum(out[:totalLen-vli2TrailerLen], vli2CRCTable)
-	binary.LittleEndian.PutUint32(out[totalLen-vli2TrailerLen:], crc)
+	finalizeVLI2CRC(out)
 
 	view, err := OpenVLI2View(out)
 	return dst, view, err
@@ -460,16 +457,9 @@ func buildVLI2Level0Verified(keys []uint64, epsilon uint32) []vli2Segment {
 		if segStart >= segEnd {
 			// Gap-jump segment covering absent keys in [seg.key, nextKey-1],
 			// whose true lower_bound is segStart.
-			gapOK := true
-			pLo := seg.predict(seg.key)
-			if pLo < int64(segStart)-eps || pLo > int64(segStart)+eps {
-				gapOK = false
-			}
+			gapOK := vli2PredInEps(seg.predict(seg.key), int64(segStart), eps)
 			if gapOK && hasNext && nextKey > seg.key+1 {
-				pHi := seg.predict(nextKey - 1)
-				if pHi < int64(segStart)-eps || pHi > int64(segStart)+eps {
-					gapOK = false
-				}
+				gapOK = vli2PredInEps(seg.predict(nextKey-1), int64(segStart), eps)
 			}
 			if gapOK {
 				verified = append(verified, seg)
@@ -492,8 +482,7 @@ func buildVLI2Level0Verified(keys []uint64, epsilon uint32) []vli2Segment {
 			for i < segEnd && keys[i] == k {
 				i++
 			}
-			pred := curSeg.predict(k)
-			if pred < int64(first)-eps || pred > int64(first)+eps {
+			if !vli2PredInEps(curSeg.predict(k), int64(first), eps) {
 				curOK = false
 				break
 			}
@@ -506,10 +495,8 @@ func buildVLI2Level0Verified(keys []uint64, epsilon uint32) []vli2Segment {
 					gapHi = nextKey - 1
 				}
 				if k+1 <= gapHi {
-					pJump := curSeg.predict(k + 1)
-					pEnd := curSeg.predict(gapHi)
-					if pJump < int64(i)-eps || pJump > int64(i)+eps ||
-						pEnd < int64(i)-eps || pEnd > int64(i)+eps {
+					if !vli2PredInEps(curSeg.predict(k+1), int64(i), eps) ||
+						!vli2PredInEps(curSeg.predict(gapHi), int64(i), eps) {
 						if i == segEnd && k+1 > seg.key {
 							needGapGuard = true
 							gapGuardKey = k + 1
@@ -527,10 +514,8 @@ func buildVLI2Level0Verified(keys []uint64, epsilon uint32) []vli2Segment {
 		if curOK && !needGapGuard && hasNext && segEnd < n {
 			lastKey := keys[segEnd-1]
 			if lastKey < math.MaxUint64 && lastKey+1 < nextKey {
-				pJump := curSeg.predict(lastKey + 1)
-				pEnd := curSeg.predict(nextKey - 1)
-				if pJump < int64(segEnd)-eps || pJump > int64(segEnd)+eps ||
-					pEnd < int64(segEnd)-eps || pEnd > int64(segEnd)+eps {
+				if !vli2PredInEps(curSeg.predict(lastKey+1), int64(segEnd), eps) ||
+					!vli2PredInEps(curSeg.predict(nextKey-1), int64(segEnd), eps) {
 					if lastKey+1 > seg.key {
 						needGapGuard = true
 						gapGuardKey = lastKey + 1
@@ -600,8 +585,7 @@ func verifyAndRepairUpperLevel(prev, cur []vli2Segment, maxKey uint64, epsilon u
 		}
 		ok := true
 		for i := pStart; i < pEnd; i++ {
-			pred := seg.predict(prev[i].key)
-			if pred < int64(i)-eps || pred > int64(i)+eps {
+			if !vli2PredInEps(seg.predict(prev[i].key), int64(i), eps) {
 				ok = false
 				break
 			}
@@ -618,16 +602,13 @@ func verifyAndRepairUpperLevel(prev, cur []vli2Segment, maxKey uint64, epsilon u
 			if hasNext {
 				domainHi = nextKey - 1
 			}
-			if domainHi > lastKey {
-				pHi := seg.predict(domainHi)
-				if pHi < int64(lastPos)-eps || pHi > int64(lastPos)+eps {
-					if lastKey < math.MaxUint64 && lastKey+1 <= domainHi && lastKey+1 > seg.key {
-						needGuard = true
-						guardKey = lastKey + 1
-						guardPos = int64(lastPos)
-					} else {
-						ok = false
-					}
+			if domainHi > lastKey && !vli2PredInEps(seg.predict(domainHi), int64(lastPos), eps) {
+				if lastKey < math.MaxUint64 && lastKey+1 <= domainHi && lastKey+1 > seg.key {
+					needGuard = true
+					guardKey = lastKey + 1
+					guardPos = int64(lastPos)
+				} else {
+					ok = false
 				}
 			}
 		}

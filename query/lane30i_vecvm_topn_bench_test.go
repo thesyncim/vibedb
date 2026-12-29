@@ -9,72 +9,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func TestLane30IVecVMFilterTopKDuplicatesAndMin(t *testing.T) {
-	const totalRows = 4096
-	const topK = 16
-	rng := rand.New(rand.NewPCG(30, 99))
-	fcol := make([]int64, totalRows)
-	vcol := make([]int64, totalRows)
-	for i := range totalRows {
-		fcol[i] = int64(rng.IntN(10))
-		// Heavy duplicates force frequent tie-breaking against cutVal.
-		vcol[i] = int64(rng.IntN(5))
-	}
-	in := &VecVMInput{I64: [][]int64{fcol, vcol}}
-	vm := NewVecVM()
-
-	for _, op := range []VecCmpOp{VecCmpGT, VecCmpGE, VecCmpLT, VecCmpLE, VecCmpEQ, VecCmpNE} {
-		for _, isMin := range []bool{false, true} {
-			var flags uint8 = VecFlagDirectCol
-			if isMin {
-				flags |= VecFlagTopKMin
-			}
-			prog := []VecInstr{
-				{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: op, Flags: flags, Aux: topK, Imm: 5},
-			}
-			vm.Reset()
-			if err := vm.Run(prog, in, totalRows); err != nil {
-				t.Fatalf("op=%d isMin=%v run err: %v", op, isMin, err)
-			}
-			got := vm.TopKResults(nil)
-
-			var want []VecTopKEntry
-			for i := range totalRows {
-				if vecCmpI64(op, fcol[i], 5) {
-					want = append(want, VecTopKEntry{Val: vcol[i], RowID: int64(i)})
-				}
-			}
-			slices.SortFunc(want, func(a, b VecTopKEntry) int {
-				if a.Val != b.Val {
-					if isMin {
-						if a.Val < b.Val {
-							return -1
-						}
-						return 1
-					}
-					if a.Val > b.Val {
-						return -1
-					}
-					return 1
-				}
-				if a.RowID < b.RowID {
-					return -1
-				}
-				if a.RowID > b.RowID {
-					return 1
-				}
-				return 0
-			})
-			if len(want) > topK {
-				want = want[:topK]
-			}
-			if !slices.Equal(got, want) {
-				t.Fatalf("op=%d isMin=%v mismatch: got %v want %v", op, isMin, got, want)
-			}
-		}
-	}
-}
-
 func TestLane30ITopNFuncParity(t *testing.T) {
 	rng := rand.New(rand.NewPCG(77, 88))
 	const n = 500
@@ -202,6 +136,8 @@ func BenchmarkLane30IGroupHash(b *testing.B) {
 		})
 	}
 }
+
+var vecBenchSink int64
 
 func BenchmarkLane30ITopNFunc(b *testing.B) {
 	rng := rand.New(rand.NewPCG(42, 42))

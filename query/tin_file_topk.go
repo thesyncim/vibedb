@@ -455,15 +455,7 @@ func (p *plan) runFileTinTopKResidual(
 		}
 
 		if e.Result.RowCount >= need || exhausted {
-			e.Result.tinScoresActive = true
-			e.Result.tinSkipOffset = 0
-			w.tinTopKPlan = p
-			stats.Workers = 1
-			stats.IndexBounded = true
-			stats.CandidateRows = totalScanned
-			stats.RowsScanned = totalScanned
-			stats.Batches = batches
-			e.Stats = stats
+			p.finishTinTopK(e, stats, totalScanned, batches)
 			return true, nil
 		}
 		if batchK >= maxProbe {
@@ -472,12 +464,28 @@ func (p *plan) runFileTinTopKResidual(
 			e.Result.abortResult()
 			return false, nil
 		}
-		nextK := batchK * 4
-		if nextK <= batchK || nextK > maxProbe {
-			nextK = maxProbe
-		}
-		batchK = nextK
+		batchK = nextTinTopKBatch(batchK, maxProbe)
 	}
+}
+
+func (p *plan) finishTinTopK(e *Exec, stats ExecStats, totalScanned, batches uint64) {
+	e.Result.tinScoresActive = true
+	e.Result.tinSkipOffset = 0
+	e.Workspace.tinTopKPlan = p
+	stats.Workers = 1
+	stats.IndexBounded = true
+	stats.CandidateRows = totalScanned
+	stats.RowsScanned = totalScanned
+	stats.Batches = batches
+	e.Stats = stats
+}
+
+func nextTinTopKBatch(batchK, maxProbe int) int {
+	nextK := batchK * 4
+	if nextK <= batchK || nextK > maxProbe {
+		return maxProbe
+	}
+	return nextK
 }
 
 func (t *fileTinScratch) bindWork(w *Workspace, cancel *CancelFlag) {

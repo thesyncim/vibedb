@@ -268,14 +268,7 @@ func parseASCIIInt64[S ~[]byte | ~string](s S) (int64, error) {
 }
 
 func parsePGNumericSpec[S ~[]byte | ~string](raw S) (pgNumericSpec[S], error) {
-	start, end := 0, len(raw)
-	for start < end && isPGWhitespace(raw[start]) {
-		start++
-	}
-	for end > start && isPGWhitespace(raw[end-1]) {
-		end--
-	}
-	s := raw[start:end]
+	s := trimASCII(raw)
 	if len(s) == 0 {
 		return pgNumericSpec[S]{}, strconv.ErrSyntax
 	}

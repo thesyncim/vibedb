@@ -267,29 +267,36 @@ func (s *scanner) parameterName() string {
 	return string(name)
 }
 
+// readDoubleQuoted reads a double-quoted identifier at s.pos with "" escaping.
+// It returns ok=false on cancellation or an unterminated quote.
+func (s *scanner) readDoubleQuoted() (string, bool) {
+	var stack [128]byte
+	out := stack[:0]
+	for i := s.pos + 1; i < len(s.src); i++ {
+		if s.canceledAt(i) {
+			return "", false
+		}
+		if s.src[i] != '"' {
+			out = append(out, s.src[i])
+			continue
+		}
+		if i+1 < len(s.src) && s.src[i+1] == '"' {
+			out = append(out, '"')
+			i++
+			continue
+		}
+		s.pos = i + 1
+		return string(out), true
+	}
+	return "", false
+}
+
 // parameterNamePart reads one identifier of a parameter name at the current
 // position: a bare word, or a double-quoted identifier with "" escaping.
 func (s *scanner) parameterNamePart() (string, bool) {
 	if s.pos < len(s.src) && s.src[s.pos] == '"' {
-		var stack [128]byte
-		out := stack[:0]
-		for i := s.pos + 1; i < len(s.src); i++ {
-			if s.canceledAt(i) {
-				return "", false
-			}
-			if s.src[i] != '"' {
-				out = append(out, s.src[i])
-				continue
-			}
-			if i+1 < len(s.src) && s.src[i+1] == '"' {
-				out = append(out, '"')
-				i++
-				continue
-			}
-			s.pos = i + 1
-			return string(out), len(out) > 0
-		}
-		return "", false
+		name, ok := s.readDoubleQuoted()
+		return name, ok && len(name) > 0
 	}
 	start := s.pos
 	for s.pos < len(s.src) && isWordByte(s.src[s.pos]) {

@@ -248,8 +248,7 @@ type relationJoinINLJState struct {
 	projDocBuf      []byte
 	maskScratch     storeio.MaskProjectScratch
 	maskRecv        inljMaskBatchState
-	leftPK          *inljFused3WayLeftPKState
-	inner2PK        *inljFused2WayInnerPKState
+	fusedPK         *inljFusedPKState
 }
 
 type inljFastLocalKind uint8

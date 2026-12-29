@@ -54,6 +54,21 @@ var ErrVSK1Corrupt = errors.New("storeio: corrupt VSK1 smart skip index")
 
 var vsk1CRCTable = crc32c.Table
 
+func vsk1CheckMagicHeader(src []byte, hdrLen int, m0, m1, m2, m3, ver byte) bool {
+	return len(src) >= hdrLen &&
+		src[0] == m0 && src[1] == m1 && src[2] == m2 && src[3] == m3 &&
+		src[4] == ver
+}
+
+func vsk1FillFuse8(fp []uint8, order []vsk1BuildEntry, segLen uint32, segCount uint16, seed uint32) {
+	clear(fp)
+	for i := len(order) - 1; i >= 0; i-- {
+		ent := order[i]
+		h0, h1, h2 := vsk1FuseSlots(ent.key, seed, segLen, segCount)
+		fp[ent.slot] = vsk1Fingerprint8(ent.key) ^ fp[h0] ^ fp[h1] ^ fp[h2]
+	}
+}
+
 func vsk1CRC32(hdrPrefix, payload []byte) uint32 {
 	c := crc32.Update(0, vsk1CRCTable, hdrPrefix)
 	return crc32.Update(c, vsk1CRCTable, payload)
@@ -219,12 +234,10 @@ func vsk1PeelBuildInto(hashes []uint64, segLen uint32, segCount uint16, seedBase
 				overflowed = true
 				break
 			}
-			t2count[h0]++
-			t2hash[h0] ^= kh
-			t2count[h1]++
-			t2hash[h1] ^= kh
-			t2count[h2]++
-			t2hash[h2] ^= kh
+			for _, h := range [3]uint32{h0, h1, h2} {
+				t2count[h]++
+				t2hash[h] ^= kh
+			}
 		}
 		if overflowed {
 			continue
@@ -244,20 +257,12 @@ func vsk1PeelBuildInto(hashes []uint64, segLen uint32, segCount uint16, seedBase
 			kh := t2hash[slot]
 			order = append(order, vsk1BuildEntry{key: kh, slot: slot})
 			h0, h1, h2 := vsk1FuseSlots(kh, seed, segLen, segCount)
-			t2count[h0]--
-			t2hash[h0] ^= kh
-			if t2count[h0] == 1 {
-				queue = append(queue, h0)
-			}
-			t2count[h1]--
-			t2hash[h1] ^= kh
-			if t2count[h1] == 1 {
-				queue = append(queue, h1)
-			}
-			t2count[h2]--
-			t2hash[h2] ^= kh
-			if t2count[h2] == 1 {
-				queue = append(queue, h2)
+			for _, h := range [3]uint32{h0, h1, h2} {
+				t2count[h]--
+				t2hash[h] ^= kh
+				if t2count[h] == 1 {
+					queue = append(queue, h)
+				}
 			}
 		}
 		if len(order) == n {
@@ -502,12 +507,7 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 				b.fp8 = make([]uint8, capacity)
 			}
 			fp := b.fp8[:capacity]
-			clear(fp)
-			for i := len(order) - 1; i >= 0; i-- {
-				ent := order[i]
-				h0, h1, h2 := vsk1FuseSlots(ent.key, seed, segLen, segCount)
-				fp[ent.slot] = vsk1Fingerprint8(ent.key) ^ fp[h0] ^ fp[h1] ^ fp[h2]
-			}
+			vsk1FillFuse8(fp, order, segLen, segCount, seed)
 			b.filters = append(b.filters, fp...)
 		} else {
 			desc.kind = VSK1FilterFuse16
@@ -630,9 +630,7 @@ type VSK1View struct {
 // and every descriptor's filter slice bounds and segment geometry) and returns
 // a zero-copy read view borrowing src with zero unsafe usage.
 func OpenVSK1ZeroCopy(src []byte) (*VSK1View, error) {
-	if len(src) < vsk1HdrLen ||
-		src[0] != vsk1Magic0 || src[1] != vsk1Magic1 || src[2] != vsk1Magic2 || src[3] != vsk1Magic3 ||
-		src[4] != vsk1Version {
+	if !vsk1CheckMagicHeader(src, vsk1HdrLen, vsk1Magic0, vsk1Magic1, vsk1Magic2, vsk1Magic3, vsk1Version) {
 		return nil, ErrVSK1Corrupt
 	}
 	numCols := int(src[5])
@@ -841,20 +839,23 @@ func (v *VSK1View) probeHash(off int, h uint64) bool {
 	}
 }
 
+func (v *VSK1View) colMinMax(off int) (minV, maxV int64, ok bool) {
+	if v.rawDescs[off+35]&VSK1ColAllNull != 0 {
+		return 0, 0, false
+	}
+	return int64(binary.LittleEndian.Uint64(v.rawDescs[off : off+8])),
+		int64(binary.LittleEndian.Uint64(v.rawDescs[off+8 : off+16])), true
+}
+
 // MayContainInt64 reports whether val may appear in (leaf, col).
 // Guaranteed zero false negatives. Zero allocations.
 func (v *VSK1View) MayContainInt64(leaf, col int, val int64) bool {
 	off := v.descOffset(leaf, col)
-	if v.rawDescs[off+35]&VSK1ColAllNull != 0 {
+	minV, maxV, ok := v.colMinMax(off)
+	if !ok || val < minV || val > maxV {
 		return false
 	}
-	minV := int64(binary.LittleEndian.Uint64(v.rawDescs[off : off+8]))
-	maxV := int64(binary.LittleEndian.Uint64(v.rawDescs[off+8 : off+16]))
-	if val < minV || val > maxV {
-		return false
-	}
-	kind := VSK1FilterKind(v.rawDescs[off+34])
-	if kind == VSK1FilterSingle {
+	if VSK1FilterKind(v.rawDescs[off+34]) == VSK1FilterSingle {
 		return true // already verified val == minV == maxV
 	}
 	return v.probeHash(off, vsk1HashInt64(val))
@@ -874,11 +875,10 @@ func (v *VSK1View) MayContainBytes(leaf, col int, key []byte) bool {
 // Guaranteed zero false negatives. Zero allocations.
 func (v *VSK1View) MayContainAnyInt64(leaf, col int, vals []int64) bool {
 	off := v.descOffset(leaf, col)
-	if v.rawDescs[off+35]&VSK1ColAllNull != 0 {
+	minV, maxV, ok := v.colMinMax(off)
+	if !ok {
 		return false
 	}
-	minV := int64(binary.LittleEndian.Uint64(v.rawDescs[off : off+8]))
-	maxV := int64(binary.LittleEndian.Uint64(v.rawDescs[off+8 : off+16]))
 	single := VSK1FilterKind(v.rawDescs[off+34]) == VSK1FilterSingle
 	for _, val := range vals {
 		if val < minV || val > maxV {
@@ -912,13 +912,13 @@ func (v *VSK1View) MayOverlapRangeInt64(leaf, col int, lo, hi int64) bool {
 	if lo > hi {
 		return false
 	}
-	off := v.descOffset(leaf, col)
-	if v.rawDescs[off+35]&VSK1ColAllNull != 0 {
-		return false
-	}
-	minV := int64(binary.LittleEndian.Uint64(v.rawDescs[off : off+8]))
-	maxV := int64(binary.LittleEndian.Uint64(v.rawDescs[off+8 : off+16]))
-	return hi >= minV && lo <= maxV
+	minV, maxV, ok := v.colMinMax(v.descOffset(leaf, col))
+	return ok && hi >= minV && lo <= maxV
+}
+
+func bboxAxisOverlaps(raw []byte, off int, lo, hi uint32) bool {
+	return hi >= binary.LittleEndian.Uint32(raw[off:off+4]) &&
+		lo <= binary.LittleEndian.Uint32(raw[off+4:off+8])
 }
 
 // MayOverlapBox2D reports whether the axis-aligned box [minX..maxX]x[minY..maxY]
@@ -928,14 +928,8 @@ func (v *VSK1View) MayOverlapBox2D(leaf int, minX, maxX, minY, maxY uint32) bool
 		return v.bboxDims < 2
 	}
 	off := leaf*v.bboxStride + 16
-	lxMin := binary.LittleEndian.Uint32(v.rawBBoxes[off : off+4])
-	lxMax := binary.LittleEndian.Uint32(v.rawBBoxes[off+4 : off+8])
-	if maxX < lxMin || minX > lxMax {
-		return false
-	}
-	lyMin := binary.LittleEndian.Uint32(v.rawBBoxes[off+8 : off+12])
-	lyMax := binary.LittleEndian.Uint32(v.rawBBoxes[off+12 : off+16])
-	return maxY >= lyMin && minY <= lyMax
+	return bboxAxisOverlaps(v.rawBBoxes, off, minX, maxX) &&
+		bboxAxisOverlaps(v.rawBBoxes, off+8, minY, maxY)
 }
 
 // MayOverlapBox3D reports whether the axis-aligned 3D box overlaps leaf's 3D
@@ -945,19 +939,9 @@ func (v *VSK1View) MayOverlapBox3D(leaf int, minX, maxX, minY, maxY, minZ, maxZ 
 		return v.bboxDims < 3
 	}
 	off := leaf*v.bboxStride + 16
-	lxMin := binary.LittleEndian.Uint32(v.rawBBoxes[off : off+4])
-	lxMax := binary.LittleEndian.Uint32(v.rawBBoxes[off+4 : off+8])
-	if maxX < lxMin || minX > lxMax {
-		return false
-	}
-	lyMin := binary.LittleEndian.Uint32(v.rawBBoxes[off+8 : off+12])
-	lyMax := binary.LittleEndian.Uint32(v.rawBBoxes[off+12 : off+16])
-	if maxY < lyMin || minY > lyMax {
-		return false
-	}
-	lzMin := binary.LittleEndian.Uint32(v.rawBBoxes[off+16 : off+20])
-	lzMax := binary.LittleEndian.Uint32(v.rawBBoxes[off+20 : off+24])
-	return maxZ >= lzMin && minZ <= lzMax
+	return bboxAxisOverlaps(v.rawBBoxes, off, minX, maxX) &&
+		bboxAxisOverlaps(v.rawBBoxes, off+8, minY, maxY) &&
+		bboxAxisOverlaps(v.rawBBoxes, off+16, minZ, maxZ)
 }
 
 // MayOverlapCurveRange reports whether the Hilbert/Morton curve interval

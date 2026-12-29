@@ -182,6 +182,33 @@ rebuild:
 	return page, len(page), newSlot, nil
 }
 
+func documentCountAfterMutation(current uint64, deleting, found bool) uint64 {
+	if deleting {
+		return current - 1
+	}
+	if !found {
+		return current + 1
+	}
+	return current
+}
+
+func (c *Table) primaryWriteTxOptions(
+	state *fileStoreState,
+	generation uint64,
+) storeio.WriteTransactionOptions {
+	return storeio.WriteTransactionOptions{
+		StoreID:          c.storeID,
+		Generation:       generation,
+		PageSize:         uint32(c.options.PageSize),
+		FileEnd:          state.fileEnd,
+		NextLogicalID:    state.root.NextLogicalID,
+		Reusable:         c.reusable,
+		ReuseJournal:     c.reuseJournal,
+		ReusableIndex:    &c.freeExtentIndex,
+		ReusablePromoter: c.reusableExtentPromoter(),
+	}
+}
+
 func (c *Table) primaryMutationBounds(
 	tx *storeio.WriteTransaction,
 ) storeio.GlobalTabletCatalogBounds {
@@ -374,6 +401,20 @@ func (c *Table) publishPrimaryMutationInline(
 	return tx.PublishInline(root, nextInline)
 }
 
+func (c *Table) publishPrimaryLeafStateLocked(
+	route storeio.ResidentPrimaryRoute,
+	nextLeaf storeio.PageRef,
+	nextState *fileStoreState,
+	preparedExact primaryExactPrepared,
+) {
+	c.primaryRouter.Load().UpdateLeaf(
+		route, nextLeaf, nextState.root.Generation,
+	)
+	c.installPrimaryExactResidentLocked(preparedExact)
+	c.pageValidator.update(nextState)
+	c.publishFileState(nextState)
+}
+
 func (c *Table) publishStagedPrimaryMutation(
 	tx *storeio.WriteTransaction,
 	nextState *fileStoreState,
@@ -392,12 +433,7 @@ func (c *Table) publishStagedPrimaryMutation(
 		c.commitFreeLog(freeLog)
 		c.inlineFree = nextInline
 		c.snapshotGate.Lock()
-		c.primaryRouter.Load().UpdateLeaf(
-			route, nextLeaf, nextState.root.Generation,
-		)
-		c.installPrimaryExactResidentLocked(preparedExact)
-		c.pageValidator.update(nextState)
-		c.publishFileState(nextState)
+		c.publishPrimaryLeafStateLocked(route, nextLeaf, nextState, preparedExact)
 		c.snapshotGate.Unlock()
 		return nil
 	}
@@ -410,12 +446,7 @@ func (c *Table) publishStagedPrimaryMutation(
 		c.snapshotGate.Unlock()
 		return err
 	}
-	c.primaryRouter.Load().UpdateLeaf(
-		route, nextLeaf, nextState.root.Generation,
-	)
-	c.installPrimaryExactResidentLocked(preparedExact)
-	c.pageValidator.update(nextState)
-	c.publishFileState(nextState)
+	c.publishPrimaryLeafStateLocked(route, nextLeaf, nextState, preparedExact)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.extractNeverDurableRetirements(absorbedStart)

@@ -159,12 +159,13 @@ func efValidate(c []byte, card int) bool {
 }
 
 func efContainsU16(data []byte, card int, x uint16) bool {
-	lowBits := data[0]
-	lowBytes := (card*int(lowBits) + 7) >> 3
-	lowData := data[vrpEFHdrLen : vrpEFHdrLen+lowBytes]
-	highData := data[vrpEFHdrLen+lowBytes:]
-	targetHi := int(uint32(x) >> lowBits)
-	targetLo := x & uint16((uint32(1)<<lowBits)-1)
+	lowData, highData, lowBitsU, loMask, ok := efSplitData(data, card)
+	if !ok {
+		return false
+	}
+	lowBits := uint8(lowBitsU)
+	targetHi := int(uint32(x) >> lowBitsU)
+	targetLo := x & uint16(loMask)
 
 	// Skip targetHi zero-bits in highData to locate bucket start.
 	bitPos := 0
@@ -222,21 +223,34 @@ func efContainsU16(data []byte, card int, x uint16) bool {
 	return false
 }
 
-func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
+func efSplitData(data []byte, card int) (lowData, highData []byte, lowBits uint, loMask uint64, ok bool) {
 	if card <= 0 || card > vrpMaxArr || len(data) < vrpEFHdrLen {
-		return dst[:0]
+		return nil, nil, 0, 0, false
 	}
-	lowBits := uint(data[0])
+	lowBits = uint(data[0])
 	if lowBits > 16 {
-		return dst[:0]
+		return nil, nil, 0, 0, false
 	}
 	lowBytes := (card*int(lowBits) + 7) >> 3
 	if vrpEFHdrLen+lowBytes > len(data) {
+		return nil, nil, 0, 0, false
+	}
+	return data[vrpEFHdrLen : vrpEFHdrLen+lowBytes], data[vrpEFHdrLen+lowBytes:], lowBits, uint64((uint32(1) << lowBits) - 1), true
+}
+
+func efReadLowFast(lowData []byte, lowLen int, bitOff, lowBits uint, loMask uint64, oneIdx int) uint32 {
+	pos := int(bitOff >> 3)
+	if pos+8 <= lowLen {
+		return uint32((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
+	}
+	return uint32(efUnpackLowAt(lowData, oneIdx, uint8(lowBits)))
+}
+
+func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
+	lowData, highData, lowBits, loMask, ok := efSplitData(data, card)
+	if !ok {
 		return dst[:0]
 	}
-	lowData := data[vrpEFHdrLen : vrpEFHdrLen+lowBytes]
-	highData := data[vrpEFHdrLen+lowBytes:]
-	loMask := uint64((uint32(1) << lowBits) - 1)
 	lowLen := len(lowData)
 	dst = dst[:card]
 	oneIdx := 0
@@ -256,13 +270,7 @@ func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
 			for w != 0 && oneIdx < card {
 				tz := bits.TrailingZeros64(w)
 				hi := uint16((base + tz - oneIdx) << lowBits)
-				pos := int(bitOff >> 3)
-				var lo uint16
-				if pos+8 <= lowLen {
-					lo = uint16((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
-				} else {
-					lo = efUnpackLowAt(lowData, oneIdx, uint8(lowBits))
-				}
+				lo := uint16(efReadLowFast(lowData, lowLen, bitOff, lowBits, loMask, oneIdx))
 				dst[oneIdx] = hi | lo
 				bitOff += lowBits
 				oneIdx++
@@ -276,12 +284,7 @@ func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
 			hi := uint16((bp - oneIdx) << lowBits)
 			var lo uint16
 			if lowBits > 0 {
-				pos := int(bitOff >> 3)
-				if pos+8 <= lowLen {
-					lo = uint16((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
-				} else {
-					lo = efUnpackLowAt(lowData, oneIdx, uint8(lowBits))
-				}
+				lo = uint16(efReadLowFast(lowData, lowLen, bitOff, lowBits, loMask, oneIdx))
 				bitOff += lowBits
 			}
 			dst[oneIdx] = hi | lo
@@ -296,20 +299,10 @@ func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
 // zero intermediate uint16 scratch round-trip).
 func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 	clear(dst[:])
-	if card <= 0 || card > vrpMaxArr || len(data) < vrpEFHdrLen {
+	lowData, highData, lowBits, loMask, ok := efSplitData(data, card)
+	if !ok {
 		return
 	}
-	lowBits := uint(data[0])
-	if lowBits > 16 {
-		return
-	}
-	lowBytes := (card*int(lowBits) + 7) >> 3
-	if vrpEFHdrLen+lowBytes > len(data) {
-		return
-	}
-	lowData := data[vrpEFHdrLen : vrpEFHdrLen+lowBytes]
-	highData := data[vrpEFHdrLen+lowBytes:]
-	loMask := uint64((uint32(1) << lowBits) - 1)
 	lowLen := len(lowData)
 	oneIdx := 0
 	bitOff := uint(0)
@@ -331,14 +324,7 @@ func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 			for w != 0 && oneIdx < card {
 				tz := bits.TrailingZeros64(w)
 				hi := uint32(base+tz-oneIdx) << lowBits
-				pos := int(bitOff >> 3)
-				var lo uint32
-				if pos+8 <= lowLen {
-					lo = uint32((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
-				} else {
-					lo = uint32(efUnpackLowAt(lowData, oneIdx, uint8(lowBits)))
-				}
-				val := hi | lo
+				val := hi | efReadLowFast(lowData, lowLen, bitOff, lowBits, loMask, oneIdx)
 				if val < 65536 {
 					dst[val>>3] |= 1 << (val & 7)
 				}
@@ -354,12 +340,7 @@ func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 			hi := uint32(bp-oneIdx) << lowBits
 			var lo uint32
 			if lowBits > 0 {
-				pos := int(bitOff >> 3)
-				if pos+8 <= lowLen {
-					lo = uint32((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
-				} else {
-					lo = uint32(efUnpackLowAt(lowData, oneIdx, uint8(lowBits)))
-				}
+				lo = efReadLowFast(lowData, lowLen, bitOff, lowBits, loMask, oneIdx)
 				bitOff += lowBits
 			}
 			val := hi | lo
@@ -404,44 +385,11 @@ func gallopU16Slice(data []uint16, pos, n int, target uint16) int {
 	return lo
 }
 
-func intersectU16SlicesCount(a, b []uint16) int {
+func intersectU16SlicesCore(dst, a, b []uint16, collect bool) ([]uint16, int) {
 	if len(a) > len(b) {
 		a, b = b, a
 	}
-	if len(a)*8 < len(b) {
-		cnt, pos := 0, 0
-		for _, va := range a {
-			pos = gallopU16Slice(b, pos, len(b), va)
-			if pos >= len(b) {
-				break
-			}
-			if b[pos] == va {
-				cnt++
-				pos++
-			}
-		}
-		return cnt
-	}
-	cnt, ia, ib := 0, 0, 0
-	for ia < len(a) && ib < len(b) {
-		va, vb := a[ia], b[ib]
-		if va == vb {
-			cnt++
-		}
-		if va <= vb {
-			ia++
-		}
-		if vb <= va {
-			ib++
-		}
-	}
-	return cnt
-}
-
-func intersectU16SlicesInto(dst, a, b []uint16) []uint16 {
-	if len(a) > len(b) {
-		a, b = b, a
-	}
+	cnt := 0
 	if len(a)*8 < len(b) {
 		pos := 0
 		for _, va := range a {
@@ -450,11 +398,14 @@ func intersectU16SlicesInto(dst, a, b []uint16) []uint16 {
 				break
 			}
 			if b[pos] == va {
-				dst = append(dst, va)
+				if collect {
+					dst = append(dst, va)
+				}
+				cnt++
 				pos++
 			}
 		}
-		return dst
+		return dst, cnt
 	}
 	ia, ib := 0, 0
 	for ia < len(a) && ib < len(b) {
@@ -464,12 +415,25 @@ func intersectU16SlicesInto(dst, a, b []uint16) []uint16 {
 		} else if vb < va {
 			ib++
 		} else {
-			dst = append(dst, va)
+			if collect {
+				dst = append(dst, va)
+			}
+			cnt++
 			ia++
 			ib++
 		}
 	}
-	return dst
+	return dst, cnt
+}
+
+func intersectU16SlicesCount(a, b []uint16) int {
+	_, cnt := intersectU16SlicesCore(nil, a, b, false)
+	return cnt
+}
+
+func intersectU16SlicesInto(dst, a, b []uint16) []uint16 {
+	out, _ := intersectU16SlicesCore(dst, a, b, true)
+	return out
 }
 
 func efToBytes(dst []byte, vals []uint16) []byte {

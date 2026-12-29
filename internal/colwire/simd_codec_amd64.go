@@ -83,36 +83,12 @@ func bitmapFilterIndicesAVX2(out []uint32, bm []uint64, n int) []uint32 {
 			continue
 		}
 		for k := range 4 {
-			w := bm[i+k]
-			if w == 0 {
-				continue
-			}
-			base := (i + k) << 6
-			if base+64 > n {
-				w &= (uint64(1) << uint(n-base)) - 1
-			}
-			for w != 0 {
-				tz := bits.TrailingZeros64(w)
-				out = append(out, uint32(base+tz))
-				w &= w - 1
-			}
+			out = appendBitmapWordBits(out, bm[i+k], (i+k)<<6, n)
 		}
 		i += 4
 	}
 	for wi := i; wi < words; wi++ {
-		w := bm[wi]
-		if w == 0 {
-			continue
-		}
-		base := wi << 6
-		if base+64 > n {
-			w &= (uint64(1) << uint(n-base)) - 1
-		}
-		for w != 0 {
-			tz := bits.TrailingZeros64(w)
-			out = append(out, uint32(base+tz))
-			w &= w - 1
-		}
+		out = appendBitmapWordBits(out, bm[wi], wi<<6, n)
 	}
 	archsimd.ClearAVXUpperBits()
 	return out

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/filterterm"
@@ -22,6 +23,22 @@ type directFileIndexStats struct {
 	postingPages int
 	chunks       int
 	bounded      bool
+}
+
+func (p *plan) finishSingleRowAggs(e *Exec) error {
+	if err := e.Result.prepare(p, 1); err != nil {
+		return err
+	}
+	return p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace)
+}
+
+func (p *plan) finishSingleRowCount(e *Exec, count int) error {
+	e.file.accs = resize(e.file.accs, len(p.columns))
+	resetAggs(e.file.accs)
+	for i := range e.file.accs {
+		e.file.accs[i].count = count
+	}
+	return p.finishSingleRowAggs(e)
 }
 
 // runDirectFileIndexedCount recognizes COUNT(*) over a predicate whose entire
@@ -88,15 +105,7 @@ func (p *plan) runDirectFileIndexedCount(
 	if rows > uint64(^uint(0)>>1) {
 		return makeStats(rows, chunks), true, store.ErrTooLarge
 	}
-	e.file.accs = resize(e.file.accs, len(p.columns))
-	resetAggs(e.file.accs)
-	for i := range e.file.accs {
-		e.file.accs[i].count = int(rows)
-	}
-	if err := e.Result.prepare(p, 1); err != nil {
-		return makeStats(rows, chunks), true, err
-	}
-	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+	if err := p.finishSingleRowCount(e, int(rows)); err != nil {
 		return makeStats(rows, chunks), true, err
 	}
 	return makeStats(rows, chunks), true, nil
@@ -124,15 +133,7 @@ func (p *plan) runDirectFileAggregate(
 	if snapshot.Len() > uint64(^uint(0)>>1) {
 		return 0, true, store.ErrTooLarge
 	}
-	e.file.accs = resize(e.file.accs, len(p.columns))
-	resetAggs(e.file.accs)
-	for resultColumn := range p.columns {
-		e.file.accs[resultColumn].count = int(snapshot.Len())
-	}
-	if err := e.Result.prepare(p, 1); err != nil {
-		return 0, true, err
-	}
-	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+	if err := p.finishSingleRowCount(e, int(snapshot.Len())); err != nil {
 		return 0, true, err
 	}
 	return 0, true, nil
@@ -180,6 +181,16 @@ func (p *plan) fillExtremaAccs(e *Exec, found bool, minVal, maxVal int64) error 
 	return nil
 }
 
+func (p *plan) checkDirectSnapshotBounds(snapshot *durable.Snapshot, e *Exec) (done bool, err error) {
+	if p.hasLimit && p.limit == 0 {
+		return true, e.Result.prepare(p, 0)
+	}
+	if snapshot.Len() > uint64(^uint(0)>>1) {
+		return true, store.ErrTooLarge
+	}
+	return false, nil
+}
+
 // tryRunFastColumnFilterPacked executes single-column COUNT(*) predicates
 // (eq, ordered int64, half-open int64 interval) and unfiltered int64 MIN/MAX
 // directly via tableaccess.PackedFilterReader without unpacking ColumnBlocks.
@@ -200,11 +211,8 @@ func (p *plan) tryRunFastColumnFilterPacked(
 		return stats, false, nil
 	}
 	if path, ok := p.scalarIntegerExtremaPath(); ok {
-		if p.hasLimit && p.limit == 0 {
-			return stats, true, e.Result.prepare(p, 0)
-		}
-		if snapshot.Len() > uint64(^uint(0)>>1) {
-			return stats, true, store.ErrTooLarge
+		if done, err := p.checkDirectSnapshotBounds(snapshot, e); done {
+			return stats, true, err
 		}
 		filter, err := e.file.tokenIntegerExtremaFilterFor(path.indexPath())
 		if err != nil {
@@ -228,10 +236,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 		if err := p.fillExtremaAccs(e, res.Found, res.Min, res.Max); err != nil {
 			return stats, true, err
 		}
-		if err := e.Result.prepare(p, 1); err != nil {
-			return stats, true, err
-		}
-		if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+		if err := p.finishSingleRowAggs(e); err != nil {
 			return stats, true, err
 		}
 		stats.Workers = 1
@@ -243,11 +248,8 @@ func (p *plan) tryRunFastColumnFilterPacked(
 		if storagePath == "" || storagePath == "/" {
 			return stats, false, nil
 		}
-		if p.hasLimit && p.limit == 0 {
-			return stats, true, e.Result.prepare(p, 0)
-		}
-		if snapshot.Len() > uint64(^uint(0)>>1) {
-			return stats, true, store.ErrTooLarge
+		if done, err := p.checkDirectSnapshotBounds(snapshot, e); done {
+			return stats, true, err
 		}
 		dr, pr := e.packedFilterReader(snapshot)
 		res, err := run(pr)
@@ -307,15 +309,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 }
 
 func (p *plan) finishPackedCount(e *Exec, stats ExecStats, res tableaccess.PackedFilterResult) (ExecStats, bool, error) {
-	e.file.accs = resize(e.file.accs, len(p.columns))
-	resetAggs(e.file.accs)
-	for i := range e.file.accs {
-		e.file.accs[i].count = res.Matched
-	}
-	if err := e.Result.prepare(p, 1); err != nil {
-		return stats, true, err
-	}
-	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+	if err := p.finishSingleRowCount(e, res.Matched); err != nil {
 		return stats, true, err
 	}
 	stats.Workers = 1
@@ -359,7 +353,7 @@ func (p *plan) fastColumnFilter(c *fileColumns) (fastColumnFilterPlan, bool) {
 			return fastColumnFilterPlan{}, false
 		}
 		target := path.indexPath()
-		col := slicesIndexString(c.paths, target)
+		col := slices.Index(c.paths, target)
 		if col < 0 {
 			return fastColumnFilterPlan{}, false
 		}
@@ -379,7 +373,7 @@ func (p *plan) fastColumnFilter(c *fileColumns) (fastColumnFilterPlan, bool) {
 		}, true
 	}
 	if path, lower, upper, upperUnbounded, ok := p.scalarCountIntegerIntervalPath(); ok {
-		col := slicesIndexString(c.paths, path.indexPath())
+		col := slices.Index(c.paths, path.indexPath())
 		if col < 0 {
 			return fastColumnFilterPlan{}, false
 		}
@@ -392,7 +386,7 @@ func (p *plan) fastColumnFilter(c *fileColumns) (fastColumnFilterPlan, bool) {
 		}, true
 	}
 	if path, lit, op, ok := p.scalarCountIntegerOrderPath(); ok {
-		col := slicesIndexString(c.paths, path.indexPath())
+		col := slices.Index(c.paths, path.indexPath())
 		if col < 0 {
 			return fastColumnFilterPlan{}, false
 		}
@@ -405,7 +399,7 @@ func (p *plan) fastColumnFilter(c *fileColumns) (fastColumnFilterPlan, bool) {
 	}
 	if path, lit, ok := p.scalarCountEqualityPath(); ok &&
 		(lit.kind == kindString || lit.kind == kindBool || lit.kind == kindNumber) {
-		col := slicesIndexString(c.paths, path.indexPath())
+		col := slices.Index(c.paths, path.indexPath())
 		if col < 0 {
 			return fastColumnFilterPlan{}, false
 		}
@@ -420,13 +414,8 @@ func (p *plan) fastColumnFilter(c *fileColumns) (fastColumnFilterPlan, bool) {
 	return fastColumnFilterPlan{}, false
 }
 
-func slicesIndexString(xs []string, want string) int {
-	for i, s := range xs {
-		if s == want {
-			return i
-		}
-	}
-	return -1
+func isUnescapedQuotedJSON(needle []byte) bool {
+	return len(needle) >= 2 && needle[0] == '"' && needle[len(needle)-1] == '"' && bytes.IndexByte(needle, '\\') < 0
 }
 
 // evalFastColumnEq counts matching rows directly from a ColumnBlock without
@@ -451,10 +440,8 @@ func evalFastColumnEq(b *storeio.ColumnBlock, lit scalar, needle []byte) (int64,
 		if len(entries) == 0 {
 			return 0, true
 		}
-		if lit.kind == kindString {
-			if len(needle) < 2 || needle[0] != '"' || needle[len(needle)-1] != '"' || bytes.IndexByte(needle, '\\') >= 0 {
-				return 0, false
-			}
+		if lit.kind == kindString && !isUnescapedQuotedJSON(needle) {
+			return 0, false
 		}
 		var mask uint64
 		var singleCode int64
@@ -511,7 +498,7 @@ func evalFastColumnEq(b *storeio.ColumnBlock, lit scalar, needle []byte) (int64,
 		if lit.kind != kindString {
 			return 0, true
 		}
-		if len(needle) < 2 || needle[0] != '"' || needle[len(needle)-1] != '"' || bytes.IndexByte(needle, '\\') >= 0 {
+		if !isUnescapedQuotedJSON(needle) {
 			return 0, false
 		}
 		wantLen := len(b.Prefix) + b.Width + len(b.Suffix)
@@ -575,60 +562,45 @@ func (f *fastColumnFilterState) consume(b *tableaccess.RowBatch) error {
 	}
 	fp := f.fp
 	block := &blocks[fp.col]
-	switch fp.kind {
-	case fastFilterEq:
+	if fp.kind == fastFilterEq {
 		cnt, ok := evalFastColumnEq(block, fp.lit, fp.needle)
 		if !ok {
 			f.declined = true
 			return tableaccess.ErrStop
 		}
 		f.matched += cnt
-	case fastFilterOrder:
-		if block.Count == 0 || block.Kind == storeio.ColumnBlockMissing {
-			break
-		}
+	} else if block.Count != 0 && block.Kind != storeio.ColumnBlockMissing {
 		if block.Kind != storeio.ColumnBlockInts {
 			f.declined = true
 			return tableaccess.ErrStop
 		}
-		f.matched += countInt64Order(block.Ints[:block.Count], fp.op, fp.lower)
-	case fastFilterInterval:
-		if block.Count == 0 || block.Kind == storeio.ColumnBlockMissing {
-			break
-		}
-		if block.Kind != storeio.ColumnBlockInts {
-			f.declined = true
-			return tableaccess.ErrStop
-		}
-		f.matched += countInt64Interval(block.Ints[:block.Count], fp.lower, fp.upper, fp.upperUnbounded)
-	case fastFilterExtrema:
-		if block.Count == 0 || block.Kind == storeio.ColumnBlockMissing {
-			break
-		}
-		if block.Kind != storeio.ColumnBlockInts {
-			f.declined = true
-			return tableaccess.ErrStop
-		}
-		vals := block.Ints[:block.Count]
-		for lo := 0; lo < len(vals); lo += columnbatch.MaxBatchRows {
-			hi := min(lo+columnbatch.MaxBatchRows, len(vals))
-			cb := columnbatch.Column{
-				Type: columnbatch.TypeInt64,
-				Rows: hi - lo,
-				I64:  vals[lo:hi],
-			}
-			bMin, bMax, bCnt := columnbatch.MinMaxInt64(&cb, nil)
-			if bCnt == 0 {
-				continue
-			}
-			if !f.found {
-				f.minVal, f.maxVal, f.found = bMin, bMax, true
-			} else {
-				if bMin < f.minVal {
-					f.minVal = bMin
+		switch fp.kind {
+		case fastFilterOrder:
+			f.matched += countInt64Order(block.Ints[:block.Count], fp.op, fp.lower)
+		case fastFilterInterval:
+			f.matched += countInt64Interval(block.Ints[:block.Count], fp.lower, fp.upper, fp.upperUnbounded)
+		case fastFilterExtrema:
+			vals := block.Ints[:block.Count]
+			for lo := 0; lo < len(vals); lo += columnbatch.MaxBatchRows {
+				hi := min(lo+columnbatch.MaxBatchRows, len(vals))
+				cb := columnbatch.Column{
+					Type: columnbatch.TypeInt64,
+					Rows: hi - lo,
+					I64:  vals[lo:hi],
 				}
-				if bMax > f.maxVal {
-					f.maxVal = bMax
+				bMin, bMax, bCnt := columnbatch.MinMaxInt64(&cb, nil)
+				if bCnt == 0 {
+					continue
+				}
+				if !f.found {
+					f.minVal, f.maxVal, f.found = bMin, bMax, true
+				} else {
+					if bMin < f.minVal {
+						f.minVal = bMin
+					}
+					if bMax > f.maxVal {
+						f.maxVal = bMax
+					}
 				}
 			}
 		}
@@ -677,18 +649,11 @@ func (p *plan) tryRunFastColumnFilter(
 		if err := p.fillExtremaAccs(e, f.found, f.minVal, f.maxVal); err != nil {
 			return Result{}, ExecStats{}, true, err
 		}
-		stats.CoveringColumns = 1
-	} else {
-		e.file.accs = resize(e.file.accs, len(p.columns))
-		resetAggs(e.file.accs)
-		for i := range e.file.accs {
-			e.file.accs[i].count = int(f.matched)
+		if err := p.finishSingleRowAggs(e); err != nil {
+			return Result{}, ExecStats{}, true, err
 		}
-	}
-	if err := e.Result.prepare(p, 1); err != nil {
-		return Result{}, ExecStats{}, true, err
-	}
-	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+		stats.CoveringColumns = 1
+	} else if err := p.finishSingleRowCount(e, int(f.matched)); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	stats.Workers = 1

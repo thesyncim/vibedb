@@ -23,6 +23,53 @@ func (d *database) dropTableLockedContext(
 	return d.dropTableLockedContextJob(ctx, statement, 0)
 }
 
+func (d *database) prepareDropTableRetireLocked(name string, t *table, kind string) (retire, detached bool, err error) {
+	retire = t.collection != nil || t.file != nil
+	if retire {
+		if err := d.checkRetirementCapacityLocked(1); err != nil {
+			return false, false, err
+		}
+	}
+	if t.collection != nil {
+		if d.txnLog == nil {
+			return false, false, errors.New("vibedb: database transaction log is not open")
+		}
+		if err := d.txnLog.DetachTable(t.collection); err != nil {
+			return false, false, fmt.Errorf(
+				"vibedb: detach dropped %s %q from transaction log: %w",
+				kind, name, err,
+			)
+		}
+		detached = true
+	}
+	return retire, detached, nil
+}
+
+func (d *database) appendRetiredTableLocked(name, storagePath string, t *table) {
+	d.retired = append(d.retired, retiredTable{
+		name: name, path: storagePath,
+		journal: durable.RecoveryJournalPath(storagePath),
+		file:    t.file, collection: t.collection,
+	})
+}
+
+func (d *database) rollbackDroppedTableRetireLocked(
+	name string, meta *tableMeta, t *table, retiredBefore int, previousPending, detached bool,
+) error {
+	d.catalog.Tables.set(name, meta)
+	d.tables.set(name, t)
+	d.retired = d.retired[:retiredBefore]
+	d.catalogWritePending = previousPending
+	if !detached {
+		return nil
+	}
+	adoptErr := d.txnLog.AdoptTable(t.collection)
+	if adoptErr != nil {
+		d.retainTxnReattachLocked(t.collection)
+	}
+	return adoptErr
+}
+
 func (d *database) dropTableLockedContextJob(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -99,24 +146,9 @@ func (d *database) dropTableLockedContextJob(
 			childNames = childNames[n:]
 		}
 	}
-	retire := t.collection != nil || t.file != nil
-	if retire {
-		if err := d.checkRetirementCapacityLocked(1); err != nil {
-			return nil, err
-		}
-	}
-	detached := false
-	if t.collection != nil {
-		if d.txnLog == nil {
-			return nil, errors.New("vibedb: database transaction log is not open")
-		}
-		if err := d.txnLog.DetachTable(t.collection); err != nil {
-			return nil, fmt.Errorf(
-				"vibedb: detach dropped table %q from transaction log: %w",
-				name, err,
-			)
-		}
-		detached = true
+	retire, detached, err := d.prepareDropTableRetireLocked(name, t, "table")
+	if err != nil {
+		return nil, err
 	}
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
@@ -170,11 +202,7 @@ func (d *database) dropTableLockedContextJob(
 	d.catalog.Tables.remove(name)
 	d.tables.remove(name)
 	if retire {
-		d.retired = append(d.retired, retiredTable{
-			name: name, path: storagePath,
-			journal: durable.RecoveryJournalPath(storagePath),
-			file:    t.file, collection: t.collection,
-		})
+		d.appendRetiredTableLocked(name, storagePath, t)
 	}
 	published, err := d.persistCatalogJobLocked(jobID)
 	if err != nil && !published {
@@ -196,18 +224,8 @@ func (d *database) dropTableLockedContextJob(
 		for _, sv := range rb.savedViews {
 			d.catalog.Views.set(sv.name, sv.val)
 		}
-		d.catalog.Tables.set(name, meta)
-		d.tables.set(name, t)
-		d.retired = d.retired[:retiredBefore]
-		d.catalogWritePending = previousPending
-		if detached {
-			adoptErr := d.txnLog.AdoptTable(t.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(t.collection)
-			}
-			err = errors.Join(err, adoptErr)
-		}
-		return nil, err
+		adoptErr := d.rollbackDroppedTableRetireLocked(name, meta, t, retiredBefore, previousPending, detached)
+		return nil, errors.Join(err, adoptErr)
 	}
 	if grantsChanged {
 		d.publishRBACSnapshotLocked()

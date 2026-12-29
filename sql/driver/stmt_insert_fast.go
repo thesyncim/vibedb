@@ -233,13 +233,25 @@ func parseSimpleToTSVectorGenExpr(expr string) (pgfts.Config, string, bool) {
 	return cfg, srcCol, true
 }
 
+func directPlanMatchesCols(p *simpleInsertDirectPlan, spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) bool {
+	if p.meta != meta || p.epoch != epoch || p.nCols != spec.nCols || p.table != spec.table {
+		return false
+	}
+	for c := range spec.nCols {
+		if p.cols[c] != spec.cols[c] {
+			return false
+		}
+	}
+	return true
+}
+
 func (sc *simpleInsertCache) matchDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) (*simpleInsertDirectPlan, bool) {
 	p := &sc.directPlan
-	if p.meta != meta || p.epoch != epoch || p.nCols != spec.nCols || p.table != spec.table {
+	if !directPlanMatchesCols(p, spec, meta, epoch) {
 		return nil, false
 	}
 	for c := range spec.nCols {
-		if p.cols[c] != spec.cols[c] || p.colKinds[c] != spec.values[c].kind {
+		if p.colKinds[c] != spec.values[c].kind {
 			return nil, false
 		}
 	}
@@ -470,6 +482,64 @@ func plainInsertText[T string | []byte](text T) bool {
 	return true
 }
 
+// encodeDirectInsertRow encodes a single row (VRT1 or JSON) into docBuf/keyBuf,
+// computes its optional generated TSVector into tsvDst/tsvBuf, validates
+// document/key bounds, and populates typedDst.
+func encodeDirectInsertRow(
+	docBuf, keyBuf, tsvBuf []byte,
+	t *table,
+	vrtSchema *durable.TypedTupleSchema,
+	spec *simpleInsertSpec,
+	plan *simpleInsertDirectPlan,
+	tsvDst *pgfts.TSVector,
+	primaryKey string,
+	limits durable.Options,
+	typedDst *[simpleInsertMaxCols]durable.ExactTypedColumn,
+) (doc, key, tsvOut []byte, nTyped int, handled bool, err error) {
+	if !plan.accepts(spec) {
+		return docBuf, keyBuf, tsvBuf, 0, false, nil
+	}
+	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
+		return docBuf, keyBuf, tsvBuf, 0, false, nil
+	}
+	var tsvFmt []byte
+	if plan.hasGen {
+		pgfts.ToTSVectorBytesInto(tsvDst, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
+		tsvBuf = pgfts.FormatTSVectorAppend(tsvBuf, tsvDst)
+		tsvFmt = tsvBuf
+		// Fall back cleanly if formatted tsvector ever needs JSON escaping.
+		if !plainInsertText(tsvFmt) {
+			return docBuf, keyBuf, tsvBuf, 0, false, nil
+		}
+	}
+	var isVRT bool
+	if vrtSchema != nil {
+		docOut, keyOut, encOK := encodeSimpleInsertVRT1(docBuf, keyBuf, vrtSchema, spec, plan, tsvFmt, primaryKey)
+		if encOK {
+			isVRT = true
+			docBuf = docOut
+			keyBuf = keyOut
+		}
+	}
+	if !isVRT {
+		docBuf = appendSimpleInsertJSONDoc(docBuf, spec, plan, tsvFmt)
+	}
+	if len(docBuf) > limits.MaxDocumentBytes {
+		return docBuf, keyBuf, tsvBuf, 0, true, durable.ErrDocumentTooLarge
+	}
+	if !isVRT {
+		keyOut, _, kerr := appendDocumentKey(keyBuf, docBuf, primaryKey, t.primary, limits.MaxKeyBytes)
+		if kerr != nil {
+			return docBuf, keyBuf, tsvBuf, 0, false, nil
+		}
+		keyBuf = keyOut
+	} else if len(keyBuf) > limits.MaxKeyBytes {
+		return docBuf, keyBuf, tsvBuf, 0, false, nil
+	}
+	nTyped = fillSimpleInsertTypedCols(typedDst, spec, plan, tsvFmt)
+	return docBuf, keyBuf, tsvBuf, nTyped, true, nil
+}
+
 // prepareSimpleInsertRow encodes a single-row literal INSERT (VRT1 or JSON),
 // computes its optional generated TSVector, validates document/key bounds, and
 // populates c.simpleInserts.typedCols.
@@ -478,55 +548,100 @@ func (c *conn) prepareSimpleInsertRow(
 	spec *simpleInsertSpec,
 	plan *simpleInsertDirectPlan,
 ) (doc, key []byte, tsv *pgfts.TSVector, nTyped int, handled bool, err error) {
-	if !plan.accepts(spec) {
-		return nil, nil, nil, 0, false, nil
-	}
-	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
-		return nil, nil, nil, 0, false, nil
-	}
-	var tsvFmt []byte
-	if plan.hasGen {
-		tsv = &c.simpleInserts.tsvScratch
-		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
-		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
-		c.simpleInserts.tsvFmtBuf = tsvFmt
-		// Fall back cleanly if formatted tsvector ever needs JSON escaping.
-		if !plainInsertText(tsvFmt) {
-			return nil, nil, nil, 0, false, nil
-		}
-	}
-	var isVRT bool
-	if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil {
-		var encOK bool
-		doc, key, encOK = encodeSimpleInsertVRT1(c.flatInsertBuf[:0], c.insertKeyRaw[:0], vrtSchema, spec, plan, tsvFmt, t.meta.PrimaryKey)
-		if encOK {
-			isVRT = true
-			c.flatInsertBuf = doc
-			c.insertKeyRaw = key
-		}
-	}
-	if !isVRT {
-		doc = appendSimpleInsertJSONDoc(c.flatInsertBuf[:0], spec, plan, tsvFmt)
-		c.flatInsertBuf = doc
-	}
 	limits, err := t.mutationLimits()
 	if err != nil {
 		return nil, nil, nil, 0, true, err
 	}
-	if len(doc) > limits.MaxDocumentBytes {
-		return nil, nil, nil, 0, true, durable.ErrDocumentTooLarge
+	if plan.hasGen {
+		tsv = &c.simpleInserts.tsvScratch
 	}
-	if !isVRT {
-		key, _, err = appendDocumentKey(c.insertKeyRaw[:0], doc, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, nil, nil, 0, false, nil
-		}
-		c.insertKeyRaw = key
-	} else if len(key) > limits.MaxKeyBytes {
-		return nil, nil, nil, 0, false, nil
+	doc, key, tsvFmt, nTyped, handled, err := encodeDirectInsertRow(
+		c.flatInsertBuf[:0], c.insertKeyRaw[:0], c.simpleInserts.tsvFmtBuf[:0],
+		t, t.collection.TypedTupleSchema(), spec, plan, tsv, t.meta.PrimaryKey, limits, &c.simpleInserts.typedCols,
+	)
+	c.flatInsertBuf = doc
+	c.insertKeyRaw = key
+	if plan.hasGen {
+		c.simpleInserts.tsvFmtBuf = tsvFmt
 	}
-	nTyped = fillSimpleInsertTypedCols(&c.simpleInserts.typedCols, spec, plan, tsvFmt)
+	if !handled || err != nil {
+		return nil, nil, nil, 0, handled, err
+	}
 	return doc, key, tsv, nTyped, true, nil
+}
+
+// execDirectInsertSingleRLock runs a single-row direct INSERT while holding
+// d.mu.RLock. It drops d.mu.RLock before returning whenever retry is false.
+func execDirectInsertSingleRLock(
+	d *database,
+	t *table,
+	tableName string,
+	epoch *catalogLayoutEpoch,
+	key, doc []byte,
+	typedCols []durable.ExactTypedColumn,
+	hasGen bool,
+	genColPath string,
+	tsv *pgfts.TSVector,
+) (retry bool, err error) {
+	if t.directCombiner.shouldQueue(t) {
+		req := directWriteReqPool.Get()
+		req.kind = directWriteInsert
+		req.tableName = tableName
+		req.epoch = epoch
+		req.key = key
+		req.doc = doc
+		req.typedCols = typedCols
+		req.hasGen = hasGen
+		req.genColPath = genColPath
+		if hasGen {
+			req.tsv = tsv
+		}
+		_, _, retry, derr := d.submitDirectWrite(t, req)
+		if retry {
+			return true, nil
+		}
+		if derr != nil {
+			return false, mapDurableUniqueConstraintError(derr)
+		}
+		return false, nil
+	}
+	// shouldQueue succeeded in t.claim.TryLock(); hold table directly.
+	col := t.collection
+	d.mu.list(col)
+	col.HoldAcks()
+	drainNow := false
+	found, err := col.LatestContainsKey(key)
+	if err == nil && found {
+		err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+	}
+	if err == nil {
+		before := col.LatestGeneration()
+		_, err = col.PutWithTypedColumns(key, doc, typedCols)
+		if collectionMutationPublished(col, before, err) {
+			if !t.conflicts.recordWriteNoActiveAtomic() {
+				drainNow = d.enqueuePendingConflict(t, key, nil, 0)
+			}
+			if hasGen {
+				d.pgftsOnPutNewTSVLocked(tableName, t, key, genColPath, tsv, doc)
+			} else {
+				d.pgftsOnPutNewTSVLocked(tableName, t, key, "", nil, doc)
+			}
+		}
+	}
+	ack := t.releaseTable()
+	d.mu.RUnlock()
+	if drainNow {
+		d.mu.Lock()
+		d.drainPendingConflictsLocked()
+		d.mu.Unlock()
+	}
+	if ackErr := ack.Wait(); err == nil {
+		err = ackErr
+	}
+	if err != nil {
+		return false, mapDurableUniqueConstraintError(err)
+	}
+	return false, nil
 }
 
 // tryExecSimpleInsertWithGenLocked executes a single-row literal INSERT on a
@@ -598,61 +713,15 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	if !encHandled {
 		return nil, false, false, nil
 	}
-	if t.directCombiner.shouldQueue(t) {
-		req := directWriteReqPool.Get()
-		req.kind = directWriteInsert
-		req.tableName = plan.table
-		req.epoch = epoch
-		req.key = key
-		req.doc = buf
-		req.typedCols = c.simpleInserts.typedCols[:nTyped]
-		req.hasGen = plan.hasGen
-		req.genColPath = plan.genColPath
-		req.tsv = tsv
-		_, _, retry, derr := d.submitDirectWrite(t, req)
-		if retry {
-			return nil, false, true, nil
-		}
-		if derr != nil {
-			return nil, true, false, mapDurableUniqueConstraintError(derr)
-		}
-		return affectedResult(1), true, false, nil
+	retry, derr := execDirectInsertSingleRLock(
+		d, t, plan.table, epoch, key, buf, c.simpleInserts.typedCols[:nTyped],
+		plan.hasGen, plan.genColPath, tsv,
+	)
+	if retry {
+		return nil, false, true, nil
 	}
-	// shouldQueue succeeded in t.claim.TryLock(); hold table directly.
-	d.mu.list(t.collection)
-	t.collection.HoldAcks()
-	col := t.collection
-	drainNow := false
-	found, err := col.LatestContainsKey(key)
-	if err == nil && found {
-		err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
-	}
-	if err == nil {
-		before := col.LatestGeneration()
-		_, err = col.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
-		if collectionMutationPublished(col, before, err) {
-			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = d.enqueuePendingConflict(t, key, nil, 0)
-			}
-			if plan.hasGen {
-				d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
-			} else {
-				d.pgftsOnPutNewTSVLocked(spec.table, t, key, "", nil, buf)
-			}
-		}
-	}
-	ack := t.releaseTable()
-	d.mu.RUnlock()
-	if drainNow {
-		d.mu.Lock()
-		d.drainPendingConflictsLocked()
-		d.mu.Unlock()
-	}
-	if ackErr := ack.Wait(); err == nil {
-		err = ackErr
-	}
-	if err != nil {
-		return nil, true, false, mapDurableUniqueConstraintError(err)
+	if derr != nil {
+		return nil, true, false, derr
 	}
 	return affectedResult(1), true, false, nil
 }

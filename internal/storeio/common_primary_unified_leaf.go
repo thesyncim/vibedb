@@ -45,12 +45,6 @@ import (
 // detected in the same walk and aliased), and
 // every render reproduces exactly those canonical bytes.
 const (
-	// CommonPrimaryLeafUnified is the class-5 unified canonical template-row
-	// leaf. Like classes 3/4 its payload is not the raw narrow/wide value heap,
-	// so CommonPrimaryLeafClass.slots() reports zero for it and readers must
-	// dispatch on the class byte; unlike classes 3/4 its posting-stable slot is
-	// the envelope's stable cuckoo hash slot (one-slot discipline).
-	CommonPrimaryLeafUnified CommonPrimaryLeafClass = 5
 	// CommonPrimaryLeafCompact is the production compact-stripe format. It
 	// replaces class 5 as the only durable primary-leaf grammar emitted by the
 	// current writer.
@@ -61,29 +55,15 @@ const (
 	// column projection pushdown.
 	CommonPrimaryLeafColumnar CommonPrimaryLeafClass = 7
 
-	// commonPrimaryUnifiedHeaderBytes frames the two unified sections. The
-	// counts are duplicated from the section directories so an open can bound
-	// every section arithmetic check before touching section bytes.
+	// commonPrimaryUnifiedHeaderBytes frames the unified sections used by the
+	// leaf-planning byte estimator.
 	commonPrimaryUnifiedHeaderBytes = 16
 
-	// Token tags. Dictionary ids and short-literal ranges are disjoint,
-	// following the document-group scheme, extended with the typed tags whose
-	// losslessness the design proves from the JSON grammar.
-	unifiedTokenDictLimit   = 128  // dict ids occupy tags 0x00..0x7F
-	unifiedTokenShortBase   = 0x80 // short literal lengths 1..120 → 0x80..0xF7
-	unifiedTokenShortMax    = 120
-	unifiedTokenLongLiteral = 0xF8 // uvarint length + spelling bytes
-	unifiedTokenTrue        = 0xF9 // regeneration is identity by grammar
-	unifiedTokenFalse       = 0xFA
-	unifiedTokenNull        = 0xFB
-	unifiedTokenInt         = 0xFC // canonical-integer admission, zigzag varint
-	// Tags 0xFD/0xFE are unassigned and fail closed; 0xFF is never a token tag
-	// because it is the row-level trivial escape, which keeps the row tag space
-	// unambiguous when a decoder resynchronizes at a row boundary.
-
-	// unifiedRowTrivial marks a row stored as its whole canonical spelling:
-	// the escape hatch inside the one grammar, not a class.
-	unifiedRowTrivial = 0xFF
+	// unifiedTokenDictLimit caps dictionary ids in the leaf-planning estimator.
+	unifiedTokenDictLimit = 128
+	// unifiedTokenShortMax bounds inline short literal lengths for scalar patch
+	// token-width classification.
+	unifiedTokenShortMax = 120
 
 	// unifiedMaxTemplates caps template ids at the values a row's leading byte
 	// can name without colliding with the trivial tag.
@@ -92,8 +72,7 @@ const (
 	// one-byte select checkpoints (commonPrimaryLeafLayoutFor keys the width on
 	// extent == 4 KiB) encode a bitmap position of (offset>>8) + boundaryIndex;
 	// at 4 KiB the offset contributes at most 15, so boundaries beyond 240 rows
-	// could overflow the byte and panic the checkpoint builder. The wide class
-	// never met this before because wide leaves were always ≥ 8 KiB.
+	// could overflow the byte and panic the checkpoint builder.
 	unifiedNarrowExtentMaxRows = 240
 )
 
@@ -393,6 +372,23 @@ func appendHoleSpans(dst []UnifiedTokenSpan, index vibejson.Index) []UnifiedToke
 	return dst
 }
 
+func canonicalIntRenderedLen(value int64) int {
+	sign := 0
+	var magnitude uint64
+	if value < 0 {
+		sign = 1
+		magnitude = uint64(-(value + 1)) + 1
+	} else {
+		magnitude = uint64(value)
+	}
+	digits := 1
+	for magnitude >= 10 {
+		magnitude /= 10
+		digits++
+	}
+	return sign + digits
+}
+
 // zigzagVarintLen is the encoded byte length of AppendZigzagVarint(v).
 func zigzagVarintLen(v int64) int {
 	u := uint64(v)<<1 ^ uint64(v>>63)
@@ -405,69 +401,51 @@ func zigzagVarintLen(v int64) int {
 }
 
 // unifiedTypedTokenCost is the token byte cost of one hole spelling without
-// dictionary participation: typed tags where identity is provable
-// from the grammar, a verbatim literal everywhere else.
+// dictionary participation.
 func unifiedTypedTokenCost(v []byte) int {
-	switch len(v) {
-	case 4:
-		if string(v) == "true" || string(v) == "null" {
-			return 1
-		}
-	case 5:
-		if string(v) == "false" {
-			return 1
-		}
-	}
-	if value, ok := CanonicalIntValue(v); ok {
-		return 1 + zigzagVarintLen(value)
-	}
-	if len(v) <= unifiedTokenShortMax {
-		return 1 + len(v)
-	}
-	return 1 + unifiedTokenUvarintLen(uint32(len(v))) + len(v)
+	cost, _ := unifiedScalarPatchValueClass(v)
+	return cost
 }
 
 // unifiedDictionaryEligible is the single policy gate shared by the full
-// planner and the checkpoint patch certificate. Canonical integers are already
-// represented by a typed zigzag varint, so dictionarying them buys marginal
-// bytes at the cost of making every integer replacement depend on a leaf-wide
-// frequency census. Keeping integers out of the dictionary makes an
-// equal-token-cost integer replacement locally plan-stable. The one-byte typed
-// spellings are excluded for the simpler reason that a dictionary reference
-// cannot improve on them.
+// planner and the checkpoint patch certificate. Canonical integers and the
+// one-byte typed spellings are excluded so width-changing integer updates
+// remain locally plan-stable and dictionary slots only hold compressible values.
 func unifiedDictionaryEligible(v []byte) bool {
-	if unifiedTypedTokenCost(v) == 1 {
-		return false
-	}
-	_, integer := CanonicalIntValue(v)
-	return !integer
+	_, scalar := unifiedScalarPatchValueClass(v)
+	return !scalar
 }
 
-// shapeEqual reports whether rows a and b share one skeleton: identical hole
-// counts and identical static bytes between (and around) the holes. This is
-// static template equality restated over the builder's span storage.
-func (b *UnifiedPrimaryLeafBuilder) shapeEqual(a, bi int) bool {
-	ra, rb := &b.rows[a], &b.rows[bi]
-	if ra.spanEnd-ra.spanStart != rb.spanEnd-rb.spanStart {
+// unifiedStaticSegmentsEqual reports whether a (with aSpans) has the same
+// static byte segments between/around its spans as b (with bSpans).
+func unifiedStaticSegmentsEqual(a []byte, aSpans []UnifiedTokenSpan, b []byte, bSpans []UnifiedTokenSpan) bool {
+	if len(aSpans) != len(bSpans) {
 		return false
 	}
-	ca, cb := b.canonicalOf(a), b.canonicalOf(bi)
-	sa := b.spans[ra.spanStart:ra.spanEnd]
-	sb := b.spans[rb.spanStart:rb.spanEnd]
 	pa, pb := uint32(0), uint32(0)
-	for i := 0; i <= len(sa); i++ {
-		ea, eb := uint32(len(ca)), uint32(len(cb))
-		if i < len(sa) {
-			ea, eb = sa[i].Start, sb[i].Start
+	for i := 0; i <= len(aSpans); i++ {
+		ea, eb := uint32(len(a)), uint32(len(b))
+		if i < len(aSpans) {
+			ea, eb = aSpans[i].Start, bSpans[i].Start
 		}
-		if !bytes.Equal(ca[pa:ea], cb[pb:eb]) {
+		if !bytes.Equal(a[pa:ea], b[pb:eb]) {
 			return false
 		}
-		if i < len(sa) {
-			pa, pb = sa[i].End, sb[i].End
+		if i < len(aSpans) {
+			pa, pb = aSpans[i].End, bSpans[i].End
 		}
 	}
 	return true
+}
+
+// shapeEqual reports whether rows a and b share one skeleton: identical hole
+// counts and identical static bytes between (and around) the holes.
+func (b *UnifiedPrimaryLeafBuilder) shapeEqual(a, bi int) bool {
+	ra, rb := &b.rows[a], &b.rows[bi]
+	return unifiedStaticSegmentsEqual(
+		b.canonicalOf(a), b.spans[ra.spanStart:ra.spanEnd],
+		b.canonicalOf(bi), b.spans[rb.spanStart:rb.spanEnd],
+	)
 }
 
 // extract canonicalizes every record of one window and derives its holes and
@@ -748,33 +726,52 @@ func (b *UnifiedPrimaryLeafBuilder) findShape(at int) int {
 	return -1
 }
 
+// unifiedTemplateView resolves one template entry: hole count, the cumulative
+// static-segment end table, and the static bytes.
+type unifiedTemplateView struct {
+	holes  int
+	ends   []byte
+	static []byte
+}
+
+func unifiedMatchesTemplate(
+	canonical []byte,
+	spans []UnifiedTokenSpan,
+	entry unifiedTemplateView,
+) bool {
+	if len(spans) != entry.holes {
+		return false
+	}
+	canonicalPrevious, staticPrevious := uint32(0), uint32(0)
+	for i := 0; i <= len(spans); i++ {
+		canonicalEnd := uint32(len(canonical))
+		if i < len(spans) {
+			canonicalEnd = spans[i].Start
+		}
+		staticEnd := binary.LittleEndian.Uint32(entry.ends[i*4:])
+		if !bytes.Equal(
+			canonical[canonicalPrevious:canonicalEnd],
+			entry.static[staticPrevious:staticEnd],
+		) {
+			return false
+		}
+		if i < len(spans) {
+			canonicalPrevious = spans[i].End
+		}
+		staticPrevious = staticEnd
+	}
+	return true
+}
+
 // rowMatchesTemplate reports whether row at has the static bytes of a stored
 // template.
 func (b *UnifiedPrimaryLeafBuilder) rowMatchesTemplate(at int, shape *unifiedPrimaryLeafShape) bool {
 	row := &b.rows[at]
-	spans := b.spans[row.spanStart:row.spanEnd]
-	if len(spans) != shape.holes {
-		return false
-	}
-	canonical := b.canonicalOf(at)
 	ends := shape.template[8:]
-	static := ends[(shape.holes+1)*4:]
-	textAt, staticAt := uint32(0), uint32(0)
-	for segment := 0; segment <= len(spans); segment++ {
-		textEnd := uint32(len(canonical))
-		if segment < len(spans) {
-			textEnd = spans[segment].Start
-		}
-		staticEnd := binary.LittleEndian.Uint32(ends[segment*4:])
-		if !bytes.Equal(canonical[textAt:textEnd], static[staticAt:staticEnd]) {
-			return false
-		}
-		staticAt = staticEnd
-		if segment < len(spans) {
-			textAt = spans[segment].End
-		}
-	}
-	return true
+	return unifiedMatchesTemplate(
+		b.canonicalOf(at), b.spans[row.spanStart:row.spanEnd],
+		unifiedTemplateView{holes: shape.holes, ends: ends, static: ends[(shape.holes+1)*4:]},
+	)
 }
 
 const (

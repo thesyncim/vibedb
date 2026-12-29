@@ -116,6 +116,24 @@ func validatePGDirectWireShape(colOIDs []int32, formats []int16) (anyFallible bo
 	return anyFallible, true
 }
 
+func appendPGDirectColAt(dst []byte, cb *vrs1ColBuf, row int, oid int32, fmtCode int16) ([]byte, bool) {
+	if cb == nil || cb.kind == durable.TypedColInvalid || cb.isNull(row) {
+		return pgv3enc.AppendNull(dst), true
+	}
+	switch cb.kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		return appendPGDirectInt64(dst, cb.ints[row], oid, fmtCode)
+	case durable.TypedColFloat64:
+		return appendPGDirectFloat64(dst, cb.floats[row], oid, fmtCode)
+	case durable.TypedColBool:
+		return appendPGDirectBool(dst, cb.bools[row], oid, fmtCode)
+	case durable.TypedColText:
+		return appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
+	default:
+		return pgv3enc.AppendNull(dst), true
+	}
+}
+
 func appendPGDirectTypedValue(
 	dst []byte, kind durable.TypedColumnKind, iVal int64, fVal float64, bVal bool, tVal []byte, oid int32, fmtCode int16,
 ) ([]byte, bool) {
@@ -681,29 +699,7 @@ func encodeVRS1RowsDirectPGv3(
 			} else if i < len(r.cols) {
 				cb = &r.cols[i]
 			}
-			if cb == nil {
-				dst = pgv3enc.AppendNull(dst)
-				continue
-			}
-			if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-				dst = pgv3enc.AppendNull(dst)
-				continue
-			}
-			var iVal int64
-			var fVal float64
-			var bVal bool
-			var tVal []byte
-			switch cb.kind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				iVal = cb.ints[row]
-			case durable.TypedColFloat64:
-				fVal = cb.floats[row]
-			case durable.TypedColBool:
-				bVal = cb.bools[row]
-			case durable.TypedColText:
-				tVal = cb.tSpans[row]
-			}
-			dst, ok = appendPGDirectTypedValue(dst, cb.kind, iVal, fVal, bVal, tVal, oid, fmtCode)
+			dst, ok = appendPGDirectColAt(dst, cb, row, oid, fmtCode)
 			if !ok {
 				if !flushedAny {
 					return dst[:baseLen], 0, false, nil

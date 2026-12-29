@@ -326,54 +326,9 @@ func (log *TxnLog) newCheckpointGroup(
 	var seedApplied uint64
 	var seedState, seedMember [sha256.Size]byte
 	if seed != nil {
-		seedApplied, seedState, seedMember, err = checkpointGroupSeedProfile(*seed)
+		seedApplied, seedState, seedMember, err = prepareCheckpointGroupSeed(*seed, ordered)
 		if err != nil {
 			return nil, err
-		}
-		var seedTable *Table
-		for _, member := range ordered {
-			if member.name == seed.Member && member.nameDigest == seedMember {
-				seedTable = member.collection
-			}
-		}
-		if seedTable == nil {
-			return nil, fmt.Errorf("%w: seed member is outside fixed membership", ErrCheckpointGroupOwned)
-		}
-		if len(seed.Images) != len(ordered)-1 && len(seed.Images) != len(ordered) {
-			return nil, fmt.Errorf("%w: imported image witness count", ErrCheckpointGroupSeedChanged)
-		}
-		for i, image := range seed.Images {
-			if image.Table == nil || image.Generation == 0 {
-				return nil, fmt.Errorf("%w: invalid imported image witness", ErrCheckpointGroupSeedChanged)
-			}
-			owned := false
-			for _, member := range ordered {
-				if member.collection == image.Table {
-					owned = true
-					break
-				}
-			}
-			if !owned {
-				return nil, fmt.Errorf("%w: imported image witness is outside fixed membership", ErrCheckpointGroupSeedChanged)
-			}
-			for prior := range i {
-				if seed.Images[prior].Table == image.Table {
-					return nil, fmt.Errorf("%w: duplicate imported image witness", ErrCheckpointGroupSeedChanged)
-				}
-			}
-		}
-		// Staging uses ordinary single-table journaled writes. Fold only a
-		// member that actually carries such a suffix before fixed-group
-		// activation; already-clean images incur no redundant Flush or scan.
-		for _, member := range ordered {
-			member.collection.writer.Lock()
-			pending := member.collection.journal == nil || member.collection.journal.Cursor() != 0
-			member.collection.writer.Unlock()
-			if pending {
-				if err := member.collection.Flush(); err != nil {
-					return nil, err
-				}
-			}
 		}
 	}
 	if checkpointGroupAfterInitialValidationHook != nil {
@@ -578,7 +533,7 @@ func (l *TxnLog) validateCheckpointGroupDirectoryMembership(
 	seen.Reserve(allowed.Len())
 	for _, entry := range entries {
 		name := entry.Name()
-		if allowed.HasString(name) {
+		if isAllowed := allowed.HasString(name); isAllowed || optional.HasString(name) {
 			info, infoErr := entry.Info()
 			if infoErr != nil {
 				return infoErr
@@ -586,16 +541,8 @@ func (l *TxnLog) validateCheckpointGroupDirectoryMembership(
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnTable, name)
 			}
-			seen.AddString(name)
-			continue
-		}
-		if optional.HasString(name) {
-			info, infoErr := entry.Info()
-			if infoErr != nil {
-				return infoErr
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnTable, name)
+			if isAllowed {
+				seen.AddString(name)
 			}
 			continue
 		}
@@ -634,6 +581,62 @@ func (l *TxnLog) validateCheckpointGroupDirectoryMembership(
 		return fmt.Errorf("%w: fixed checkpoint member entry is missing", ErrTxnTable)
 	}
 	return nil
+}
+
+func prepareCheckpointGroupSeed(
+	seed CheckpointGroupSeed,
+	ordered []checkpointGroupMember,
+) (uint64, [sha256.Size]byte, [sha256.Size]byte, error) {
+	seedApplied, seedState, seedMember, err := checkpointGroupSeedProfile(seed)
+	if err != nil {
+		return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, err
+	}
+	var seedTable *Table
+	for _, member := range ordered {
+		if member.name == seed.Member && member.nameDigest == seedMember {
+			seedTable = member.collection
+		}
+	}
+	if seedTable == nil {
+		return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, fmt.Errorf("%w: seed member is outside fixed membership", ErrCheckpointGroupOwned)
+	}
+	if len(seed.Images) != len(ordered)-1 && len(seed.Images) != len(ordered) {
+		return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, fmt.Errorf("%w: imported image witness count", ErrCheckpointGroupSeedChanged)
+	}
+	for i, image := range seed.Images {
+		if image.Table == nil || image.Generation == 0 {
+			return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, fmt.Errorf("%w: invalid imported image witness", ErrCheckpointGroupSeedChanged)
+		}
+		owned := false
+		for _, member := range ordered {
+			if member.collection == image.Table {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, fmt.Errorf("%w: imported image witness is outside fixed membership", ErrCheckpointGroupSeedChanged)
+		}
+		for prior := range i {
+			if seed.Images[prior].Table == image.Table {
+				return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, fmt.Errorf("%w: duplicate imported image witness", ErrCheckpointGroupSeedChanged)
+			}
+		}
+	}
+	// Staging uses ordinary single-table journaled writes. Fold only a
+	// member that actually carries such a suffix before fixed-group
+	// activation; already-clean images incur no redundant Flush or scan.
+	for _, member := range ordered {
+		member.collection.writer.Lock()
+		pending := member.collection.journal == nil || member.collection.journal.Cursor() != 0
+		member.collection.writer.Unlock()
+		if pending {
+			if err := member.collection.Flush(); err != nil {
+				return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, err
+			}
+		}
+	}
+	return seedApplied, seedState, seedMember, nil
 }
 
 // fenceCheckpointGroupActivationLocked is used only after the fixed

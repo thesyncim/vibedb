@@ -279,15 +279,8 @@ func (w *generationMigrationExactOrderedRunWriter) flush(last bool) error {
 		return err
 	}
 	ref := page.Ref()
-	if w.region.Pages == 0 {
-		w.region.First = ref
-	} else {
-		want := w.region.First
-		want.Offset += w.region.Pages * uint64(want.Length)
-		want.LogicalID += w.region.Pages
-		if ref != want {
-			return fmt.Errorf("%w: non-contiguous merge output", ErrInvalidWrite)
-		}
+	if err := w.region.appendContiguous(ref, "merge output"); err != nil {
+		return err
 	}
 	if _, err := EncodeGenerationMigrationExactRunPage(page.Bytes(), w.sink.StoreIdentity(), w.sink.BuildGeneration(), ref.LogicalID, w.runID, w.ordinal, last, w.records); err != nil {
 		return err
@@ -295,7 +288,6 @@ func (w *generationMigrationExactOrderedRunWriter) flush(last bool) error {
 	if err := page.Stage(); err != nil {
 		return err
 	}
-	w.region.Pages++
 	w.ordinal++
 	w.records = w.records[:0]
 	w.keyArena = w.keyArena[:0]

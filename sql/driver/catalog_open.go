@@ -110,155 +110,9 @@ func openDatabaseWithShardStorePolicy(
 		}
 	}
 	d.catalog.ensureObjectMaps()
-	var initializeIdentity *ShardStoreIdentity
-	switch shardPolicy.mode {
-	case shardStoreOpenGeneric:
-		if d.catalog.ShardStore != nil {
-			return nil, &ShardStoreError{
-				Op: "open generic catalog", Path: absolute,
-				Actual: *d.catalog.ShardStore,
-				Err:    ErrShardStoreIdentityMismatch,
-			}
-		}
-	case shardStoreOpenInitialize:
-		if shardPolicy.expectedIdentity != (ShardStoreIdentity{}) &&
-			(shardPolicy.expectedIdentity.Binding() != shardPolicy.expected ||
-				validateShardStoreIdentity(shardPolicy.expectedIdentity) != nil) {
-			return nil, ErrShardStoreIdentityMismatch
-		}
-		if d.catalog.ReplicatedShardStore != nil {
-			return nil, fmt.Errorf(
-				"vibedb: initialize local shard store %s: %w",
-				absolute, ErrDirectWriteFenced,
-			)
-		}
-		if d.catalog.ShardStore != nil &&
-			(d.catalog.ShardStore.Binding() != shardPolicy.expected ||
-				shardPolicy.expectedIdentity != (ShardStoreIdentity{}) &&
-					*d.catalog.ShardStore != shardPolicy.expectedIdentity) {
-			return nil, &ShardStoreError{
-				Op: "initialize", Path: absolute, Expected: shardPolicy.expected,
-				Actual: *d.catalog.ShardStore,
-				Err:    ErrShardStoreIdentityMismatch,
-			}
-		}
-		if d.catalog.ShardStore == nil {
-			if exists {
-				return nil, &ShardStoreError{
-					Op: "initialize existing unbound catalog", Path: absolute,
-					Expected: shardPolicy.expected,
-					Err:      ErrShardStoreIdentityMismatch,
-				}
-			}
-			if _, statErr := os.Lstat(d.dataDir); statErr == nil {
-				return nil, &ShardStoreError{
-					Op: "initialize existing unbound storage root", Path: absolute,
-					Expected: shardPolicy.expected,
-					Err:      ErrShardStoreIdentityMismatch,
-				}
-			} else if !os.IsNotExist(statErr) {
-				return nil, statErr
-			}
-			identity := shardPolicy.expectedIdentity
-			if identity == (ShardStoreIdentity{}) {
-				var identityErr error
-				identity, identityErr = randomShardStoreIdentity(shardPolicy.expected)
-				if identityErr != nil {
-					return nil, identityErr
-				}
-			}
-			initializeIdentity = &identity
-		}
-	case shardStoreOpenExisting:
-		if !exists || d.catalog.ShardStore == nil {
-			return nil, &ShardStoreError{
-				Op: "open", Path: absolute, Expected: shardPolicy.expected,
-				Err: ErrShardStoreUnbound,
-			}
-		}
-		if d.catalog.ReplicatedShardStore != nil {
-			return nil, fmt.Errorf(
-				"vibedb: open local shard store %s: %w",
-				absolute, ErrDirectWriteFenced,
-			)
-		}
-		if d.catalog.ShardStore.Binding() != shardPolicy.expected {
-			return nil, &ShardStoreError{
-				Op: "open", Path: absolute, Expected: shardPolicy.expected,
-				Actual: *d.catalog.ShardStore,
-				Err:    ErrShardStoreIdentityMismatch,
-			}
-		}
-	case shardStoreOpenReplicatedExisting:
-		if !exists || d.catalog.ReplicatedShardStore == nil {
-			return nil, fmt.Errorf(
-				"%w: %s", ErrReplicatedShardStoreUnbound, absolute,
-			)
-		}
-		if !d.catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) {
-			return nil, fmt.Errorf(
-				"%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute,
-			)
-		}
-		if d.catalog.ReplicatedApply != nil {
-			return nil, fmt.Errorf(
-				"%w: activated root requires exact replicated apply identity",
-				ErrReplicatedApplyMismatch,
-			)
-		}
-	case shardStoreOpenReplicatedSettlement:
-		if !exists || d.catalog.ReplicatedShardStore == nil {
-			return nil, fmt.Errorf(
-				"%w: %s", ErrReplicatedShardStoreUnbound, absolute,
-			)
-		}
-		actual := d.catalog.ReplicatedShardStore
-		if actual.Binding != shardPolicy.expectedReplicated.Binding ||
-			actual.LogID != shardPolicy.expectedReplicatedLogID ||
-			actual.UserTable != shardPolicy.expectedReplicatedUserTable ||
-			actual.Sidecars != shardPolicy.expectedReplicated.Sidecars {
-			return nil, fmt.Errorf(
-				"%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute,
-			)
-		}
-		if d.catalog.ReplicatedApply != nil {
-			return nil, fmt.Errorf(
-				"%w: activated root requires replicated apply settlement",
-				ErrReplicatedApplyMismatch,
-			)
-		}
-	case shardStoreOpenReplicatedApplyExisting, shardStoreOpenReplicatedSchemaTransition:
-		if !exists || d.catalog.ReplicatedShardStore == nil || d.catalog.ReplicatedApply == nil {
-			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
-		}
-		if !d.catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
-			!d.catalog.ReplicatedApply.identity().Equal(shardPolicy.expectedReplicatedApply) {
-			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
-		}
-	case shardStoreOpenReplicatedSnapshotTarget:
-		if !exists || d.catalog.ReplicatedShardStore == nil ||
-			!d.catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) {
-			return nil, ErrReplicatedShardStoreIdentityMismatch
-		}
-		retained := d.catalog.ReplicatedChildApply
-		if d.catalog.ReplicatedApply != nil {
-			retained = d.catalog.ReplicatedApply
-		}
-		if retained == nil || !retained.identity().Equal(shardPolicy.expectedReplicatedApply) {
-			return nil, ErrReplicatedApplyMismatch
-		}
-	case shardStoreOpenReplicatedApplySettlement, shardStoreOpenReplicatedChildStageResume:
-		if !exists || d.catalog.ReplicatedShardStore == nil || d.catalog.ReplicatedApply == nil {
-			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
-		}
-		if !d.catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
-			!d.catalog.ReplicatedApply.matchesOptions(*d.catalog.ReplicatedShardStore,
-				shardPolicy.expectedReplicatedOptions,
-			) {
-			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
-		}
-	default:
-		return nil, errors.New("vibedb: invalid shard store open policy")
+	initializeIdentity, err := verifyShardStoreOpenPolicy(absolute, d.dataDir, &d.catalog, exists, shardPolicy)
+	if err != nil {
+		return nil, err
 	}
 	if initializeIdentity != nil {
 		// The binding is the first durable record in a new shard root. Publish it
@@ -305,16 +159,188 @@ func openDatabaseWithShardStorePolicy(
 	}
 	var paths protectedStoragePaths
 	paths.reserve(d.catalog.Tables.len())
+	if err := d.loadCatalogTableMetasLocked(&paths); err != nil {
+		return nil, err
+	}
+	if err := d.registerReplicatedCatalogAliases(&paths); err != nil {
+		return nil, err
+	}
+	if err := d.finalizeOpenDatabaseLocked(shardPolicy, &paths); err != nil {
+		return nil, err
+	}
+	opened = true
+	return d, nil
+}
+
+func verifyShardStoreOpenPolicy(
+	absolute, dataDir string,
+	catalog *catalogFile,
+	exists bool,
+	shardPolicy shardStoreOpenPolicy,
+) (*ShardStoreIdentity, error) {
+	switch shardPolicy.mode {
+	case shardStoreOpenGeneric:
+		if catalog.ShardStore != nil {
+			return nil, &ShardStoreError{
+				Op: "open generic catalog", Path: absolute,
+				Actual: *catalog.ShardStore,
+				Err:    ErrShardStoreIdentityMismatch,
+			}
+		}
+	case shardStoreOpenInitialize:
+		if shardPolicy.expectedIdentity != (ShardStoreIdentity{}) &&
+			(shardPolicy.expectedIdentity.Binding() != shardPolicy.expected ||
+				validateShardStoreIdentity(shardPolicy.expectedIdentity) != nil) {
+			return nil, ErrShardStoreIdentityMismatch
+		}
+		if catalog.ReplicatedShardStore != nil {
+			return nil, fmt.Errorf(
+				"vibedb: initialize local shard store %s: %w",
+				absolute, ErrDirectWriteFenced,
+			)
+		}
+		if catalog.ShardStore != nil &&
+			(catalog.ShardStore.Binding() != shardPolicy.expected ||
+				shardPolicy.expectedIdentity != (ShardStoreIdentity{}) &&
+					*catalog.ShardStore != shardPolicy.expectedIdentity) {
+			return nil, &ShardStoreError{
+				Op: "initialize", Path: absolute, Expected: shardPolicy.expected,
+				Actual: *catalog.ShardStore,
+				Err:    ErrShardStoreIdentityMismatch,
+			}
+		}
+		if catalog.ShardStore == nil {
+			if exists {
+				return nil, &ShardStoreError{
+					Op: "initialize existing unbound catalog", Path: absolute,
+					Expected: shardPolicy.expected,
+					Err:      ErrShardStoreIdentityMismatch,
+				}
+			}
+			if _, statErr := os.Lstat(dataDir); statErr == nil {
+				return nil, &ShardStoreError{
+					Op: "initialize existing unbound storage root", Path: absolute,
+					Expected: shardPolicy.expected,
+					Err:      ErrShardStoreIdentityMismatch,
+				}
+			} else if !os.IsNotExist(statErr) {
+				return nil, statErr
+			}
+			identity := shardPolicy.expectedIdentity
+			if identity == (ShardStoreIdentity{}) {
+				var identityErr error
+				identity, identityErr = randomShardStoreIdentity(shardPolicy.expected)
+				if identityErr != nil {
+					return nil, identityErr
+				}
+			}
+			return &identity, nil
+		}
+	case shardStoreOpenExisting:
+		if !exists || catalog.ShardStore == nil {
+			return nil, &ShardStoreError{
+				Op: "open", Path: absolute, Expected: shardPolicy.expected,
+				Err: ErrShardStoreUnbound,
+			}
+		}
+		if catalog.ReplicatedShardStore != nil {
+			return nil, fmt.Errorf(
+				"vibedb: open local shard store %s: %w",
+				absolute, ErrDirectWriteFenced,
+			)
+		}
+		if catalog.ShardStore.Binding() != shardPolicy.expected {
+			return nil, &ShardStoreError{
+				Op: "open", Path: absolute, Expected: shardPolicy.expected,
+				Actual: *catalog.ShardStore,
+				Err:    ErrShardStoreIdentityMismatch,
+			}
+		}
+	case shardStoreOpenReplicatedExisting:
+		if !exists || catalog.ReplicatedShardStore == nil {
+			return nil, fmt.Errorf(
+				"%w: %s", ErrReplicatedShardStoreUnbound, absolute,
+			)
+		}
+		if !catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) {
+			return nil, fmt.Errorf(
+				"%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute,
+			)
+		}
+		if catalog.ReplicatedApply != nil {
+			return nil, fmt.Errorf(
+				"%w: activated root requires exact replicated apply identity",
+				ErrReplicatedApplyMismatch,
+			)
+		}
+	case shardStoreOpenReplicatedSettlement:
+		if !exists || catalog.ReplicatedShardStore == nil {
+			return nil, fmt.Errorf(
+				"%w: %s", ErrReplicatedShardStoreUnbound, absolute,
+			)
+		}
+		actual := catalog.ReplicatedShardStore
+		if actual.Binding != shardPolicy.expectedReplicated.Binding ||
+			actual.LogID != shardPolicy.expectedReplicatedLogID ||
+			actual.UserTable != shardPolicy.expectedReplicatedUserTable ||
+			actual.Sidecars != shardPolicy.expectedReplicated.Sidecars {
+			return nil, fmt.Errorf(
+				"%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute,
+			)
+		}
+		if catalog.ReplicatedApply != nil {
+			return nil, fmt.Errorf(
+				"%w: activated root requires replicated apply settlement",
+				ErrReplicatedApplyMismatch,
+			)
+		}
+	case shardStoreOpenReplicatedApplyExisting, shardStoreOpenReplicatedSchemaTransition:
+		if !exists || catalog.ReplicatedShardStore == nil || catalog.ReplicatedApply == nil {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
+		}
+		if !catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
+			!catalog.ReplicatedApply.identity().Equal(shardPolicy.expectedReplicatedApply) {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
+		}
+	case shardStoreOpenReplicatedSnapshotTarget:
+		if !exists || catalog.ReplicatedShardStore == nil ||
+			!catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) {
+			return nil, ErrReplicatedShardStoreIdentityMismatch
+		}
+		retained := catalog.ReplicatedChildApply
+		if catalog.ReplicatedApply != nil {
+			retained = catalog.ReplicatedApply
+		}
+		if retained == nil || !retained.identity().Equal(shardPolicy.expectedReplicatedApply) {
+			return nil, ErrReplicatedApplyMismatch
+		}
+	case shardStoreOpenReplicatedApplySettlement, shardStoreOpenReplicatedChildStageResume:
+		if !exists || catalog.ReplicatedShardStore == nil || catalog.ReplicatedApply == nil {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
+		}
+		if !catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
+			!catalog.ReplicatedApply.matchesOptions(*catalog.ReplicatedShardStore,
+				shardPolicy.expectedReplicatedOptions,
+			) {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
+		}
+	default:
+		return nil, errors.New("vibedb: invalid shard store open policy")
+	}
+	return nil, nil
+}
+
+func (d *database) loadCatalogTableMetasLocked(paths *protectedStoragePaths) error {
 	for name, meta := range d.catalog.Tables.all {
 		if nameErr := validateCatalogTableName(name); nameErr != nil {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: SQL catalog table name %q: %w", name, nameErr)
 		}
 		if meta == nil {
-			return nil, fmt.Errorf("vibedb: SQL catalog table %q has null metadata", name)
+			return fmt.Errorf("vibedb: SQL catalog table %q has null metadata", name)
 		}
 		if storageErr := validateStorageIdentity(meta.Storage); storageErr != nil {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: SQL catalog table %q storage identity: %w",
 				name, storageErr,
 			)
@@ -324,7 +350,7 @@ func openDatabaseWithShardStorePolicy(
 			if primaryErr == nil {
 				primaryErr = errors.New("the primary-key path is empty")
 			}
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: SQL catalog table %q primary key %q: %w",
 				name, meta.PrimaryKey, primaryErr)
 		}
@@ -334,18 +360,18 @@ func openDatabaseWithShardStorePolicy(
 			for i, pkPtr := range meta.PrimaryKeys {
 				cp, cpErr := vibejson.CompilePointer(pkPtr)
 				if cpErr != nil || len(cp.Tokens) == 0 {
-					return nil, fmt.Errorf("vibedb: SQL catalog table %q primary key %q: %v", name, pkPtr, cpErr)
+					return fmt.Errorf("vibedb: SQL catalog table %q primary key %q: %v", name, pkPtr, cpErr)
 				}
 				primaries[i] = cp
 			}
 		}
 		schema, schemaErr := meta.Schema.compile()
 		if schemaErr != nil {
-			return nil, fmt.Errorf("vibedb: SQL catalog table %q schema: %w", name, schemaErr)
+			return fmt.Errorf("vibedb: SQL catalog table %q schema: %w", name, schemaErr)
 		}
 		for _, pkPtr := range meta.primaryKeyPaths() {
 			if schemaErr := validatePrimarySchema(pkPtr, schema); schemaErr != nil {
-				return nil, fmt.Errorf(
+				return fmt.Errorf(
 					"vibedb: SQL catalog table %q primary key: %w",
 					name, schemaErr)
 			}
@@ -354,21 +380,21 @@ func openDatabaseWithShardStorePolicy(
 			if _, indexErr := store.CompileExactIndex(store.IndexDefinition{
 				Name: index.Name, Paths: index.Paths,
 			}); indexErr != nil {
-				return nil, fmt.Errorf("vibedb: SQL catalog table %q index %q: %w", name, index.Name, indexErr)
+				return fmt.Errorf("vibedb: SQL catalog table %q index %q: %w", name, index.Name, indexErr)
 			}
 		}
 		t := &table{meta: meta, schema: schema, primary: primary, primaries: primaries}
 		if colErr := t.initColumnarLayout(); colErr != nil {
-			return nil, fmt.Errorf("vibedb: SQL catalog table %q columnar layout: %w", name, colErr)
+			return fmt.Errorf("vibedb: SQL catalog table %q columnar layout: %w", name, colErr)
 		}
 		if optionsErr := durable.ValidateOptions(t.durableOptions()); optionsErr != nil {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: SQL catalog table %q durable definition: %w",
 				name, optionsErr)
 		}
 		dataPath := d.tablePathForMeta(meta)
 		if previous, duplicate := paths.get(dataPath); duplicate {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: SQL catalog tables %q and %q share storage identity %q",
 				previous, name, filepath.Base(dataPath),
 			)
@@ -376,6 +402,10 @@ func openDatabaseWithShardStorePolicy(
 		paths.set(dataPath, name)
 		d.tables.set(name, t)
 	}
+	return nil
+}
+
+func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths) error {
 	registerAlias := func(path, owner string) error {
 		if previous, duplicate := paths.get(path); duplicate {
 			return fmt.Errorf(
@@ -388,49 +418,56 @@ func openDatabaseWithShardStorePolicy(
 	}
 	if apply := d.catalog.ReplicatedApply; apply != nil {
 		if err := registerAlias(d.replicatedApplyPath(apply), "replicated apply"); err != nil {
-			return nil, err
+			return err
 		}
 		if err := registerAlias(d.replicatedCapturePath(apply), "replicated capture"); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if reserved := d.catalog.ReplicatedChildApply; reserved != nil {
 		if d.catalog.ReplicatedApply != nil {
-			return nil, ErrReplicatedApplyMismatch
+			return ErrReplicatedApplyMismatch
 		}
 		if err := reserved.validate(d.catalog.ReplicatedShardStore); err != nil {
-			return nil, err
+			return err
 		}
 		if err := registerAlias(d.replicatedApplyPath(reserved), "reserved replicated apply"); err != nil {
-			return nil, err
+			return err
 		}
 		if err := registerAlias(d.replicatedCapturePath(reserved), "reserved replicated capture"); err != nil {
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
+
+func (d *database) finalizeOpenDatabaseLocked(
+	shardPolicy shardStoreOpenPolicy,
+	paths *protectedStoragePaths,
+) error {
 	for name, meta := range d.catalog.Views.all {
 		if err := validateCatalogViewMeta(name, meta); err != nil {
-			return nil, err
+			return err
 		}
 		if _, exists := d.tables.find(name); exists {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: SQL catalog relation %q is both a table and a view",
 				name,
 			)
 		}
 	}
 	if err := d.validateViewCatalog(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := d.loadSequenceCatalog(); err != nil {
-		return nil, err
+		return err
 	}
 	d.publishSequencesLocked()
 	if err := d.validatePropertyGraphCatalog(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := d.loadRBACCatalogLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	// We already own the catalog. A crashed Linux io_uring process can
 	// leave table descriptors registered briefly after waitpid. Share one
@@ -444,26 +481,26 @@ func openDatabaseWithShardStorePolicy(
 		admission.WriterLockDeadline = time.Now().Add(time.Second)
 	}
 	if err := d.openCatalogTablesWithTransactionsLocked(admission); err != nil {
-		return nil, err
+		return err
 	}
 	if err := d.recoverStagedCommitLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := removeStaleTxSpills(d.path); err != nil {
-		return nil, fmt.Errorf("vibedb: remove stale transaction spill files: %w", err)
+		return fmt.Errorf("vibedb: remove stale transaction spill files: %w", err)
 	}
-	if err := addReplicatedSchemaStageProtection(d.dataDir, &paths); err != nil {
-		return nil, fmt.Errorf("vibedb: recover prepared schema target: %w", err)
+	if err := addReplicatedSchemaStageProtection(d.dataDir, paths); err != nil {
+		return fmt.Errorf("vibedb: recover prepared schema target: %w", err)
 	}
 	// Namespace cleanup follows complete transaction membership validation and
 	// recovery. Before that proof, a catalog-omitted path may still be an
 	// unretired decision participant and must not be deleted as an orphan.
-	if err := d.recoverOrphanedTableStorage(&paths); err != nil {
-		return nil, err
+	if err := d.recoverOrphanedTableStorage(paths); err != nil {
+		return err
 	}
 	if d.catalog.ReplicatedShardStore != nil {
 		if err := d.validateReplicatedCatalog(); err != nil {
-			return nil, fmt.Errorf("vibedb: open replicated SQL catalog: %w", err)
+			return fmt.Errorf("vibedb: open replicated SQL catalog: %w", err)
 		}
 		// Bind publishes the complete catalog identity before it mints the
 		// transaction marker. An exact settlement open is the only reopen path
@@ -478,37 +515,35 @@ func openDatabaseWithShardStorePolicy(
 			markerErr = d.txnLog.QualifyMinted()
 		}
 		if markerErr != nil {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: qualify replicated transaction marker: %w", markerErr,
 			)
 		}
 	}
 	if d.catalogWritePending {
 		if _, err := d.persistCatalogLocked(); err != nil {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"vibedb: persist recovered SQL table identity: %w", err,
 			)
 		}
 	}
 	if _, err := d.extensionManagerLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := d.wasmFuncRegistryLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := d.hnswRegistryLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := d.initSidecarRegistriesLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	// Publish the first immutable in-process layout only after catalog recovery,
 	// durable opens, and any index-mirror repair have all completed.
-
 	if err := d.jobs.Recover(context.Background()); err != nil {
-		return nil, fmt.Errorf("recover schema jobs: %w", err)
+		return fmt.Errorf("recover schema jobs: %w", err)
 	}
 	d.advanceLayoutEpochLocked()
-	opened = true
-	return d, nil
+	return nil
 }

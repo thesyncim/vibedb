@@ -635,6 +635,18 @@ func prepareSimpleMultiSeedsAndCheckDup(sc *simpleMultiInsertScratch, rowCount i
 	return true
 }
 
+func checkNoExistingKeys(col *durable.Table, keys [][]byte, foundBuf []bool) (bool, error) {
+	if err := col.LatestContainsKeys(keys, foundBuf); err != nil {
+		return false, err
+	}
+	for _, found := range foundBuf {
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // commitSimpleMultiInsert holds the exclusive database lock only for batched
 // existence check + single atomic durable PutBatch + bulk index update.
 func commitSimpleMultiInsert(ctx context.Context, d *database, sc *simpleMultiInsertScratch, tableName string, plan *simpleMultiInsertPlan, rowCount int) (sqldriver.Result, bool, error) {
@@ -658,13 +670,12 @@ func commitSimpleMultiInsert(ctx context.Context, d *database, sc *simpleMultiIn
 			return nil, true, mapDurableUniqueConstraintError(putErr)
 		}
 	} else {
-		if err := t.collection.LatestContainsKeys(sc.keyPtrs, sc.foundBuf); err != nil {
+		hasDup, err := checkNoExistingKeys(t.collection, sc.keyPtrs, sc.foundBuf)
+		if err != nil {
 			return nil, true, err
 		}
-		for r := range rowCount {
-			if sc.foundBuf[r] {
-				return nil, false, nil
-			}
+		if hasDup {
+			return nil, false, nil
 		}
 		before := t.collection.LatestGeneration()
 		putErr = putSeedsAtomic(t.collection, sc.seeds)

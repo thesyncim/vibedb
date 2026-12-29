@@ -135,7 +135,7 @@ for run in $(seq 1 9); do
       > "${run_directory}/${workload}.log" 2>&1
   done
 done
-go run ./bench/rf3chaos -output "${evidence}/rf3-chaos.tsv" -runs 9 -timeout 5m
+go -C bench run ./rf3chaos -output "${evidence}/rf3-chaos.tsv" -runs 9 -timeout 5m
 
 cd "${repo}/bench/competitive"
 go run ./cmd/publishcheck -evidence "${evidence}" -write-receipt

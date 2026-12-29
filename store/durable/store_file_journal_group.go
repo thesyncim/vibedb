@@ -173,6 +173,25 @@ func (g *journalCommitGroup) depositBump(bytes, mutations uint64) uint64 {
 	return t
 }
 
+func (g *journalCommitGroup) unlockAndCloseWaitersLocked() {
+	active, next := g.activeDone, g.nextDone
+	g.activeDone, g.nextDone = nil, nil
+	g.mu.Unlock()
+	if active != nil {
+		close(active)
+	}
+	if next != nil {
+		close(next)
+	}
+}
+
+func ensureDoneChan(slot *chan struct{}) chan struct{} {
+	if *slot == nil {
+		*slot = make(chan struct{})
+	}
+	return *slot
+}
+
 // recycleAdvance marks every record deposited so far durable, because a
 // checkpoint recycle folded them all into the durable root. It is called under
 // c.writer from recycleRecoveryJournalLocked, only after the journal actually
@@ -187,15 +206,7 @@ func (g *journalCommitGroup) recycleAdvance(c *Table) {
 		g.syncedBytes = g.depositedBytes
 		g.syncedMutations = g.depositedMutations
 	}
-	active, next := g.activeDone, g.nextDone
-	g.activeDone, g.nextDone = nil, nil
-	g.mu.Unlock()
-	if active != nil {
-		close(active)
-	}
-	if next != nil {
-		close(next)
-	}
+	g.unlockAndCloseWaitersLocked()
 }
 
 // fail records the shared fence's terminal fallback. It is called under
@@ -208,15 +219,7 @@ func (g *journalCommitGroup) fail(err error) {
 		g.failed = err
 		g.failedAtomic.Store(true)
 	}
-	active, next := g.activeDone, g.nextDone
-	g.activeDone, g.nextDone = nil, nil
-	g.mu.Unlock()
-	if active != nil {
-		close(active)
-	}
-	if next != nil {
-		close(next)
-	}
+	g.unlockAndCloseWaitersLocked()
 }
 
 // journalGroupAwait blocks until a journal sync (or a checkpoint recycle) has
@@ -252,11 +255,7 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			// covered. Do not let the fallback race ahead of that fence result.
 			if g.syncState == journalSyncLingering ||
 				(g.syncState == journalSyncInFlight && target <= g.syncingThrough) {
-				ch := g.activeDone
-				if ch == nil {
-					ch = make(chan struct{})
-					g.activeDone = ch
-				}
+				ch := ensureDoneChan(&g.activeDone)
 				g.mu.Unlock()
 				<-ch
 				if g.syncedAtomic.Load() >= target && !g.failedAtomic.Load() {
@@ -272,17 +271,9 @@ func (c *Table) journalGroupAwait(target uint64) error {
 		if g.syncState != journalSyncIdle {
 			var ch chan struct{}
 			if g.syncState == journalSyncLingering || target <= g.syncingThrough {
-				ch = g.activeDone
-				if ch == nil {
-					ch = make(chan struct{})
-					g.activeDone = ch
-				}
+				ch = ensureDoneChan(&g.activeDone)
 			} else {
-				ch = g.nextDone
-				if ch == nil {
-					ch = make(chan struct{})
-					g.nextDone = ch
-				}
+				ch = ensureDoneChan(&g.nextDone)
 			}
 			g.mu.Unlock()
 			<-ch
@@ -309,15 +300,7 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			if g.deposited <= g.synced || g.failed != nil {
 				g.syncState = journalSyncIdle
 				g.syncingThrough = 0
-				active, next := g.activeDone, g.nextDone
-				g.activeDone, g.nextDone = nil, nil
-				g.mu.Unlock()
-				if active != nil {
-					close(active)
-				}
-				if next != nil {
-					close(next)
-				}
+				g.unlockAndCloseWaitersLocked()
 				g.mu.Lock()
 				continue
 			}
@@ -353,15 +336,7 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			}
 			g.syncState = journalSyncIdle
 			g.syncingThrough = 0
-			active, next := g.activeDone, g.nextDone
-			g.activeDone, g.nextDone = nil, nil
-			g.mu.Unlock()
-			if active != nil {
-				close(active)
-			}
-			if next != nil {
-				close(next)
-			}
+			g.unlockAndCloseWaitersLocked()
 			// Loop under the mutex: a concurrent recycle may already have made
 			// target durable, in which case successful coverage correctly wins.
 			g.mu.Lock()
@@ -389,16 +364,8 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			g.syncedBytes = capturedBytes
 			g.syncedMutations = capturedMutations
 		}
-		active, next := g.activeDone, g.nextDone
-		g.activeDone, g.nextDone = nil, nil
 		done := g.synced >= target
-		g.mu.Unlock()
-		if active != nil {
-			close(active)
-		}
-		if next != nil {
-			close(next)
-		}
+		g.unlockAndCloseWaitersLocked()
 		if done {
 			return nil
 		}

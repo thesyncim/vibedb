@@ -281,16 +281,20 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 					i++
 				}
 
-			case lexSingleQuote:
-				if next := bytes.IndexByte(chunk[i:], '\''); next < 0 {
+			case lexSingleQuote, lexDoubleQuote:
+				q := byte('\'')
+				if mode == lexDoubleQuote {
+					q = '"'
+				}
+				if next := bytes.IndexByte(chunk[i:], q); next < 0 {
 					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
 					i = n
 					continue
 				} else {
 					s.stmtBuf = append(s.stmtBuf, chunk[i:i+next+1]...)
 					i += next + 1
-					if i < n && chunk[i] == '\'' {
-						s.stmtBuf = append(s.stmtBuf, '\'')
+					if i < n && chunk[i] == q {
+						s.stmtBuf = append(s.stmtBuf, q)
 						i++
 					} else {
 						mode = lexNormal
@@ -316,22 +320,6 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 						} else {
 							mode = lexNormal
 						}
-					}
-				}
-
-			case lexDoubleQuote:
-				if next := bytes.IndexByte(chunk[i:], '"'); next < 0 {
-					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
-					i = n
-					continue
-				} else {
-					s.stmtBuf = append(s.stmtBuf, chunk[i:i+next+1]...)
-					i += next + 1
-					if i < n && chunk[i] == '"' {
-						s.stmtBuf = append(s.stmtBuf, '"')
-						i++
-					} else {
-						mode = lexNormal
 					}
 				}
 

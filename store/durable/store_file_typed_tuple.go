@@ -306,41 +306,7 @@ func decodeRowTail(buf []byte, start int, schema *TypedTupleSchema) ([]byte, err
 }
 
 func appendJSONQuotedBytes(dst, s []byte) []byte {
-	dst = append(dst, '"')
-	start := 0
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b >= 0x20 && b != '"' && b != '\\' {
-			continue
-		}
-		if i > start {
-			dst = append(dst, s[start:i]...)
-		}
-		switch b {
-		case '"':
-			dst = append(dst, '\\', '"')
-		case '\\':
-			dst = append(dst, '\\', '\\')
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			const hexDigits = "0123456789abcdef"
-			dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f])
-		}
-		start = i + 1
-	}
-	if start < len(s) {
-		dst = append(dst, s[start:]...)
-	}
-	return append(dst, '"')
+	return appendColumnarJSONString(dst, s)
 }
 
 // TypedValue carries one column value for zero-JSON VRT1 encode/decode.

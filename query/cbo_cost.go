@@ -4,23 +4,24 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/planner"
 )
 
 // CBOPredOp identifies a single column predicate shape for selectivity costing.
-type CBOPredOp uint8
+type CBOPredOp = planner.CBOPredOp
 
 const (
-	CBOPredEq CBOPredOp = iota + 1
-	CBOPredNEq
-	CBOPredLT
-	CBOPredLE
-	CBOPredGT
-	CBOPredGE
-	CBOPredBetween
-	CBOPredIn
-	CBOPredLikePrefix
-	CBOPredIsNull
-	CBOPredIsNotNull
+	CBOPredEq         = planner.CBOPredEq
+	CBOPredNEq        = planner.CBOPredNEq
+	CBOPredLT         = planner.CBOPredLT
+	CBOPredLE         = planner.CBOPredLE
+	CBOPredGT         = planner.CBOPredGT
+	CBOPredGE         = planner.CBOPredGE
+	CBOPredBetween    = planner.CBOPredBetween
+	CBOPredIn         = planner.CBOPredIn
+	CBOPredLikePrefix = planner.CBOPredLikePrefix
+	CBOPredIsNull     = planner.CBOPredIsNull
+	CBOPredIsNotNull  = planner.CBOPredIsNotNull
 )
 
 // CBOPredicate is a pointer-free, stack-allocatable predicate descriptor used
@@ -39,61 +40,13 @@ type CBOPredicate struct {
 }
 
 // CBOCostParams holds normalized per-row / per-byte operator cost weights.
-type CBOCostParams struct {
-	PointLookupCost   float64
-	BSIBitSliceCost   float64
-	VBDDictCost       float64
-	VCC1FDCost        float64
-	LateMatDecodeCost float64
-	CWPTRowCost       float64
-	CSBARowCost       float64
-	RowScanCost       float64
-	RowDecodeByteCost float64
-	HashBuildRowCost  float64
-	HashProbeRowCost  float64
-	MergeSortRowCost  float64
-	NestedLoopPair    float64
-	NetworkByteCost   float64
-	ShuffleRowCost    float64
-}
+type CBOCostParams = planner.CBOCostParams
 
 // DefaultCBOCostParams returns baseline hardware-calibrated cost weights.
-func DefaultCBOCostParams() CBOCostParams {
-	return CBOCostParams{
-		PointLookupCost:   1.5,
-		BSIBitSliceCost:   0.08,
-		VBDDictCost:       0.10,
-		VCC1FDCost:        0.04,
-		LateMatDecodeCost: 0.60,
-		CWPTRowCost:       0.18,
-		CSBARowCost:       0.12,
-		RowScanCost:       1.00,
-		RowDecodeByteCost: 0.008,
-		HashBuildRowCost:  2.20,
-		HashProbeRowCost:  0.85,
-		MergeSortRowCost:  0.45,
-		NestedLoopPair:    0.15,
-		NetworkByteCost:   0.05,
-		ShuffleRowCost:    1.40,
-	}
-}
+func DefaultCBOCostParams() CBOCostParams { return planner.DefaultCBOCostParams() }
 
 // CBOStorageCaps describes the physical access structures available for a table.
-type CBOStorageCaps struct {
-	HasPKIndex   bool
-	HasExactPK   bool
-	HasBSI1      bool
-	HasVBD1      bool
-	HasVCC1FD    bool
-	HasCWPT      bool
-	HasCSBA      bool
-	RowBytes     uint32
-	ColBytes     uint32
-	ProjColCount uint16
-	HasLimit     bool
-	Limit        uint64
-	HasOrderBy   bool
-}
+type CBOStorageCaps = planner.CBOStorageCaps
 
 // CBOAccessChoice is the deterministic output of ChooseAccessPath.
 type CBOAccessChoice struct {
@@ -133,28 +86,7 @@ func CBOSelectivity(stats *storeio.VCS1StatsView, pred CBOPredicate) float64 {
 	return cboColumnSelectivity(&col, pred)
 }
 
-func cboDefaultSelectivity(op CBOPredOp) float64 {
-	switch op {
-	case CBOPredEq:
-		return 0.01
-	case CBOPredNEq:
-		return 0.99
-	case CBOPredLT, CBOPredLE, CBOPredGT, CBOPredGE:
-		return 0.30
-	case CBOPredBetween:
-		return 0.25
-	case CBOPredIn:
-		return 0.05
-	case CBOPredLikePrefix:
-		return 0.10
-	case CBOPredIsNull:
-		return 0.05
-	case CBOPredIsNotNull:
-		return 0.95
-	default:
-		return 0.25
-	}
-}
+func cboDefaultSelectivity(op CBOPredOp) float64 { return planner.CBODefaultSelectivity(op) }
 
 func cboColumnSelectivity(col *storeio.VCS1ColumnView, pred CBOPredicate) float64 {
 	pNull := col.NullFraction()
@@ -347,36 +279,19 @@ func CBOSelectivityANDWithFD(
 		remLen++
 	}
 
-	// Sort surviving uncorrelated selectivities ascending (stack insertion sort, 0 allocs)
-	// and apply exponential correlation damping starting at the 3rd term:
-	//   s0 * s1 * s2^(1/2) * s3^(1/4) * ...
-	// Preserves exact 2-predicate independence (s0*s1) while preventing
-	// 100x-1000x collapse on multi-predicate correlated conjunctions.
-	for i := 1; i < remLen; i++ {
-		v := rem[i]
-		j := i - 1
-		for j >= 0 && rem[j] > v {
-			rem[j+1] = rem[j]
-			j--
+	var tailBuf [16]float64
+	tailLen := 0
+	for i := maxInline; i < len(preds) && tailLen < len(tailBuf); i++ {
+		tailBuf[tailLen] = CBOSelectivity(stats, preds[i])
+		tailLen++
+	}
+	combined := planner.CBODampSelectivities(rem[:remLen], 1.0, tailBuf[:tailLen])
+	if len(preds) > maxInline+len(tailBuf) {
+		exp := math.Pow(0.5, float64(max(1, remLen-1)+tailLen))
+		for i := maxInline + len(tailBuf); i < len(preds); i++ {
+			combined *= math.Pow(CBOSelectivity(stats, preds[i]), exp)
+			exp *= 0.5
 		}
-		rem[j+1] = v
-	}
-	combined := 1.0
-	if remLen > 0 {
-		combined = rem[0]
-	}
-	if remLen > 1 {
-		combined *= rem[1]
-	}
-	exp := 0.5
-	for i := 2; i < remLen; i++ {
-		combined *= math.Pow(rem[i], exp)
-		exp *= 0.5
-	}
-	// Multiply any tail predicates beyond maxInline conservatively with damping.
-	for i := maxInline; i < len(preds); i++ {
-		combined *= math.Pow(CBOSelectivity(stats, preds[i]), exp)
-		exp *= 0.5
 	}
 	return clamp01(combined)
 }

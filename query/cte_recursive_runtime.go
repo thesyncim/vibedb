@@ -813,6 +813,38 @@ func (r *RecursiveCTERuntime) bindDelta(
 	return r.bindRecursiveView(delta.view, &r.delta, frame, cancel, "recursive CTE delta view")
 }
 
+func beginRecursiveSpool(
+	destination *relationSpool,
+	frame *statementFrame,
+	cancel *CancelFlag,
+	rows, columns int,
+	payload int64,
+	resource string,
+	checkCancel bool,
+) (int64, error) {
+	destination.reset()
+	charge := relationSpoolRetainedBytes(rows, columns, payload)
+	if charge == math.MaxInt64 {
+		return 0, ErrRecursiveSize
+	}
+	if err := frame.intermediate.reserve(resource, charge); err != nil {
+		return 0, err
+	}
+	if checkCancel {
+		if err := cancel.err(); err != nil {
+			destination.reset()
+			frame.intermediate.release(charge)
+			return 0, err
+		}
+	}
+	if err := destination.begin(rows, columns, payload); err != nil {
+		destination.reset()
+		frame.intermediate.release(charge)
+		return 0, err
+	}
+	return charge, nil
+}
+
 func (r *RecursiveCTERuntime) bindRecursiveView(
 	view recursiveView,
 	destination *relationSpool,
@@ -820,38 +852,27 @@ func (r *RecursiveCTERuntime) bindRecursiveView(
 	cancel *CancelFlag,
 	resource string,
 ) (charge int64, err error) {
-	destination.reset()
 	columns := view.columns()
-	charge = relationSpoolRetainedBytes(view.rows, columns, 0)
-	if charge == math.MaxInt64 {
-		return 0, ErrRecursiveSize
-	}
-	if err := frame.intermediate.reserve(resource, charge); err != nil {
-		return 0, err
-	}
-	reserved := charge
-	defer func() {
-		if err != nil {
-			destination.reset()
-			// A return such as "return 0, err" assigns the named charge result
-			// before deferred functions run. Keep the accepted reservation in a
-			// separate local so every partial publication releases it exactly.
-			frame.intermediate.release(reserved)
-			charge = 0
-		}
-	}()
-	if err = destination.begin(view.rows, columns, 0); err != nil {
+	charge, err = beginRecursiveSpool(destination, frame, cancel, view.rows, columns, 0, resource, false)
+	if err != nil {
 		return 0, err
 	}
 	for column := 0; column < columns; column++ {
 		for row := 0; row < view.rows; row++ {
 			if err = cancel.checkpoint(row); err != nil {
+				destination.reset()
+				frame.intermediate.release(charge)
 				return 0, err
 			}
 			destination.columns[column].cells[row] = destination.cellFromOwnedScalar(view.spool.scalar(view.start+row, column))
 		}
 	}
-	return charge, cancel.err()
+	if err = cancel.err(); err != nil {
+		destination.reset()
+		frame.intermediate.release(charge)
+		return 0, err
+	}
+	return charge, nil
 }
 
 func (r *RecursiveCTERuntime) publishSnapshot(

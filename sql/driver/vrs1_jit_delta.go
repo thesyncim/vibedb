@@ -265,37 +265,18 @@ func vrs1CompareTaggedOrder(
 	orderCol int,
 	desc, nullsFirst bool,
 ) int {
-	aNull := false
-	if a >= baseCount {
-		aNull = delta.IsNull(orderCol, a-baseCount)
-	} else {
-		aNull = len(orderCB.nulls) != 0 && (orderCB.nulls[a>>3]&(1<<(uint(a)&7))) != 0
-	}
-	bNull := false
-	if b >= baseCount {
-		bNull = delta.IsNull(orderCol, b-baseCount)
-	} else {
-		bNull = len(orderCB.nulls) != 0 && (orderCB.nulls[b>>3]&(1<<(uint(b)&7))) != 0
-	}
+	aNull := a >= baseCount && delta.IsNull(orderCol, a-baseCount) || a < baseCount && orderCB.isNull(a)
+	bNull := b >= baseCount && delta.IsNull(orderCol, b-baseCount) || b < baseCount && orderCB.isNull(b)
 	if aNull || bNull {
 		if aNull == bNull {
-			if a < b {
-				return -1
-			}
-			if a > b {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a, b)
 		}
-		if aNull == nullsFirst {
-			return -1
-		}
-		return 1
+		return cmpNulls(aNull, bNull, nullsFirst)
 	}
 	var c int
 	switch orderCB.kind {
 	case durable.TypedColInt64, durable.TypedColTimestamp:
-		var va, vb int64
+		va, vb := orderCB.ints[0], orderCB.ints[0]
 		if a >= baseCount {
 			va = delta.Ints[orderCol][a-baseCount]
 		} else {
@@ -306,11 +287,7 @@ func vrs1CompareTaggedOrder(
 		} else {
 			vb = orderCB.ints[b]
 		}
-		if va < vb {
-			c = -1
-		} else if va > vb {
-			c = 1
-		}
+		c = cmp.Compare(va, vb)
 	case durable.TypedColFloat64:
 		var va, vb float64
 		if a >= baseCount {
@@ -323,11 +300,7 @@ func vrs1CompareTaggedOrder(
 		} else {
 			vb = orderCB.floats[b]
 		}
-		if va < vb {
-			c = -1
-		} else if va > vb {
-			c = 1
-		}
+		c = cmp.Compare(va, vb)
 	case durable.TypedColBool:
 		var va, vb bool
 		if a >= baseCount {
@@ -340,13 +313,7 @@ func vrs1CompareTaggedOrder(
 		} else {
 			vb = orderCB.bools[b]
 		}
-		if va != vb {
-			if !va {
-				c = -1
-			} else {
-				c = 1
-			}
-		}
+		c = cmpBool(va, vb)
 	case durable.TypedColText:
 		var va, vb []byte
 		if a >= baseCount {
@@ -367,13 +334,7 @@ func vrs1CompareTaggedOrder(
 		}
 		return c
 	}
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
+	return cmp.Compare(a, b)
 }
 
 func (r *vrs1Rows) foldDeltaAggRows(
@@ -434,79 +395,20 @@ func (r *vrs1Rows) foldDeltaAggRows(
 			if delta.IsNull(ao.col, dr) {
 				continue
 			}
-			acc.count++
-			switch ao.agg {
-			case sqlast.AggCount:
-			case sqlast.AggSum, sqlast.AggAvg:
-				if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-					next, ok := vrs1SafeAddI64(acc.sumI64, delta.Ints[ao.col][dr])
-					if !ok {
-						return durable.ErrTableVRS1Schema
-					}
-					acc.sumI64 = next
-					acc.hasVal = true
-				} else {
-					acc.sumF64 += delta.Floats[ao.col][dr]
-					acc.hasVal = true
-				}
-			case sqlast.AggMin:
-				switch ao.colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					v := delta.Ints[ao.col][dr]
-					if !acc.hasVal || v < acc.minI64 {
-						acc.minI64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColFloat64:
-					v := delta.Floats[ao.col][dr]
-					if !acc.hasVal || v < acc.minF64 {
-						acc.minF64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColBool:
-					v := delta.Bools[ao.col][dr]
-					if !acc.hasVal || (!v && acc.minBol) {
-						acc.minBol = v
-						acc.hasVal = true
-					}
-				case durable.TypedColText:
-					raw := delta.Texts[ao.col][dr]
-					if !acc.hasVal || bytes.Compare(raw, r.groupTextArena[acc.minOff:acc.minOff+acc.minLen]) < 0 {
-						acc.minOff = uint32(len(r.groupTextArena))
-						acc.minLen = uint32(len(raw))
-						r.groupTextArena = append(r.groupTextArena, raw...)
-						acc.hasVal = true
-					}
-				}
-			case sqlast.AggMax:
-				switch ao.colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					v := delta.Ints[ao.col][dr]
-					if !acc.hasVal || v > acc.maxI64 {
-						acc.maxI64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColFloat64:
-					v := delta.Floats[ao.col][dr]
-					if !acc.hasVal || v > acc.maxF64 {
-						acc.maxF64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColBool:
-					v := delta.Bools[ao.col][dr]
-					if !acc.hasVal || (v && !acc.maxBol) {
-						acc.maxBol = v
-						acc.hasVal = true
-					}
-				case durable.TypedColText:
-					raw := delta.Texts[ao.col][dr]
-					if !acc.hasVal || bytes.Compare(raw, r.groupTextArena[acc.maxOff:acc.maxOff+acc.maxLen]) > 0 {
-						acc.maxOff = uint32(len(r.groupTextArena))
-						acc.maxLen = uint32(len(raw))
-						r.groupTextArena = append(r.groupTextArena, raw...)
-						acc.hasVal = true
-					}
-				}
+			var cb vrs1ColBuf
+			cb.kind = ao.colKind
+			switch ao.colKind {
+			case durable.TypedColInt64, durable.TypedColTimestamp:
+				cb.ints = delta.Ints[ao.col]
+			case durable.TypedColFloat64:
+				cb.floats = delta.Floats[ao.col]
+			case durable.TypedColBool:
+				cb.bools = delta.Bools[ao.col]
+			case durable.TypedColText:
+				cb.tSpans = delta.Texts[ao.col]
+			}
+			if !foldVRS1AggRow(acc, ao.agg, ao.colKind, &cb, dr, &r.groupTextArena) {
+				return durable.ErrTableVRS1Schema
 			}
 		}
 	}

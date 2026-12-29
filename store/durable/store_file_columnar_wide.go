@@ -270,6 +270,25 @@ func (c *Table) writeWideBatch(
 	return err
 }
 
+func (c *Table) prepareWideColumnarRewriteLocked() (*fileStoreState, error) {
+	if c.closed {
+		return nil, ErrClosed
+	}
+	if err := c.settleHeldLocked(); err != nil {
+		return nil, err
+	}
+	if c.awaitsParentsLocked() || c.overlay().hasPending() {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return nil, err
+		}
+	}
+	state := c.state.Load()
+	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return nil, nil
+	}
+	return state, nil
+}
+
 // SealWideColumnar synchronously coalesces all existing "VCSB" columnar leaves
 // into wide cold blocks (up to 65,536 rows each), optionally clustering rows
 // within each block by clusterByCols, building inline WSK1 min/max bounds and
@@ -286,20 +305,9 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return stats, ErrClosed
-	}
-	if err := c.settleHeldLocked(); err != nil {
+	state, err := c.prepareWideColumnarRewriteLocked()
+	if err != nil || state == nil {
 		return stats, err
-	}
-	if c.awaitsParentsLocked() || c.overlay().hasPending() {
-		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-			return stats, err
-		}
-	}
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return stats, nil
 	}
 	if len(c.options.ColumnarCols) == 0 {
 		return stats, ErrColumnarLeafMismatch
@@ -341,7 +349,7 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 
 	// Count input leaves and stream all existing rows (supports both legacy v1 and wide VCSB).
 	catBounds := c.primaryCatalogBounds(state)
-	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+	err = c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 		inputLeaves++
 		lease, err := c.cache.Acquire(route.Ref)
 		if err != nil {
@@ -408,20 +416,9 @@ func (c *Table) ExpireWideColumnarBefore(
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return stats, ErrClosed
-	}
-	if err := c.settleHeldLocked(); err != nil {
+	state, err := c.prepareWideColumnarRewriteLocked()
+	if err != nil || state == nil {
 		return stats, err
-	}
-	if c.awaitsParentsLocked() || c.overlay().hasPending() {
-		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-			return stats, err
-		}
-	}
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return stats, nil
 	}
 
 	type expireAction uint8
@@ -443,7 +440,7 @@ func (c *Table) ExpireWideColumnarBefore(
 	var preKeptBlocks int
 
 	// Classify leaves using inline metadata before starting a transaction.
-	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+	err = c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 		lease, err := c.cache.Acquire(route.Ref)
 		if err != nil {
 			return err

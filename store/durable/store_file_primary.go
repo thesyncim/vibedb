@@ -17,72 +17,54 @@ func (c *Table) resolvePrimaryGraph(
 	state *fileStoreState,
 	key []byte,
 ) ([]byte, bool, error) {
-	if c == nil || state == nil ||
-		state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return dst, false, nil
-	}
-	keyBytes := key
-	if len(keyBytes) == 0 ||
-		len(keyBytes) > storeio.CommonPrimaryLeafMaxKeyBytes {
-		return dst, false, nil
-	}
-	// The resident router is mutable table-local acceleration for the
-	// newest published generation. A snapshot whose rooted graph predates a
-	// handle rewrite must retain its old physical route, so it uses the rooted
-	// page-walk oracle instead. That substitution is sound here because every
-	// state a Snapshot pins was materialized under the writer first: its rooted
-	// graph carries every mutation its generation acknowledges.
-	// Load the router pointer once: a structural split or empty reclaim swaps the
-	// whole instance, so re-reading the field mid-read could observe two
-	// generations. One consistent instance plus the generation guard keeps a
-	// concurrent swap correct (a mismatch falls back to the rooted oracle).
-	router := c.primaryRouter.Load()
-	if router == nil ||
-		router.Generation() != state.root.Generation {
-		return c.resolvePrimaryGraphPageWalk(dst, state, key)
-	}
-	dst, found, superseded, err := c.resolvePrimaryGraphRouted(
-		dst, state, state.root.Generation, keyBytes, router, nil,
-	)
-	if superseded {
-		// The serialized writer advanced the router after the generation check
-		// but while this reader was selecting its handle. The snapshot's cut is
-		// materialized, so the rooted oracle serves it exactly.
-		return c.resolvePrimaryGraphPageWalk(dst, state, key)
-	}
-	return dst, found, err
+	return c.lookupPrimaryGraph(dst, state, key, true)
 }
 
 func (c *Table) containsPrimaryGraph(
 	state *fileStoreState,
 	key []byte,
 ) (bool, error) {
-	if c == nil || state == nil ||
-		state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return false, nil
-	}
-	if len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
-		return false, nil
-	}
-	router := c.primaryRouter.Load()
-	if router == nil || router.Generation() != state.root.Generation {
-		return c.containsPrimaryGraphPageWalk(state, key)
-	}
-	found, superseded, err := c.containsPrimaryGraphRouted(
-		state, state.root.Generation, key, router,
-	)
-	if superseded {
-		return c.containsPrimaryGraphPageWalk(state, key)
-	}
+	_, found, err := c.lookupPrimaryGraph(nil, state, key, false)
 	return found, err
 }
 
-// resolvePrimaryGraphRouted reads one key through a resident router whose
-// generation matched state's at entry. superseded=true reports that the router
-// advanced past the state before a leaf handle was selected, with nothing
-// resolved; the caller chooses the recovery — the rooted page walk for a
-// materialized snapshot cut, a retry against the newer publication for a live
-// read.
+func (c *Table) lookupPrimaryGraph(
+	dst []byte,
+	state *fileStoreState,
+	key []byte,
+	wantValue bool,
+) ([]byte, bool, error) {
+	if c == nil || state == nil ||
+		state.root.PrimaryRoot == (storeio.PageRef{}) ||
+		len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+		return dst, false, nil
+	}
+	router := c.primaryRouter.Load()
+	if router != nil && router.Generation() == state.root.Generation {
+		var (
+			found, superseded bool
+			err               error
+		)
+		if wantValue {
+			dst, found, superseded, err = c.resolvePrimaryGraphRouted(
+				dst, state, state.root.Generation, key, router, nil,
+			)
+		} else {
+			found, superseded, err = c.containsPrimaryGraphRouted(
+				state, state.root.Generation, key, router,
+			)
+		}
+		if !superseded {
+			return dst, found, err
+		}
+	}
+	if wantValue {
+		return c.resolvePrimaryGraphPageWalk(dst, state, key)
+	}
+	found, err := c.containsPrimaryGraphPageWalk(state, key)
+	return dst, found, err
+}
+
 func (c *Table) resolvePrimaryGraphRouted(
 	dst []byte,
 	state *fileStoreState,
@@ -90,6 +72,28 @@ func (c *Table) resolvePrimaryGraphRouted(
 	keyBytes []byte,
 	router *storeio.ResidentPrimaryRouter,
 	admission ReadAdmission,
+) ([]byte, bool, bool, error) {
+	return c.lookupPrimaryGraphRouted(dst, state, generation, keyBytes, router, admission, true)
+}
+
+func (c *Table) containsPrimaryGraphRouted(
+	state *fileStoreState,
+	generation uint64,
+	key []byte,
+	router *storeio.ResidentPrimaryRouter,
+) (bool, bool, error) {
+	_, found, superseded, err := c.lookupPrimaryGraphRouted(nil, state, generation, key, router, nil, false)
+	return found, superseded, err
+}
+
+func (c *Table) lookupPrimaryGraphRouted(
+	dst []byte,
+	state *fileStoreState,
+	generation uint64,
+	keyBytes []byte,
+	router *storeio.ResidentPrimaryRouter,
+	admission ReadAdmission,
+	wantValue bool,
 ) (out []byte, found bool, superseded bool, err error) {
 	route, ok := c.routePrimaryWithLCI(state.root.StoreID, router, generation, keyBytes)
 	if !ok {
@@ -98,14 +102,15 @@ func (c *Table) resolvePrimaryGraphRouted(
 			storeio.ErrSegmentedTabletRouterCorrupt,
 		)
 	}
-	// Close the race in which the serialized writer advances the router after
-	// the generation check but while this reader is selecting its handle.
 	if router.Generation() != generation || route.Ref.Generation > generation {
 		return dst, false, true, nil
 	}
 	if value, disposition, _ := c.overlayAt(state.root.Generation).lookup(
 		route.Bucket, route.Hash, keyBytes, generation,
 	); disposition == primaryUnifiedOverlayValue {
+		if !wantValue {
+			return dst, true, false, nil
+		}
 		if admission != nil && !admission.AdmitRead(len(value)) {
 			return dst, false, false, ErrReadNotAdmitted
 		}
@@ -117,57 +122,19 @@ func (c *Table) resolvePrimaryGraphRouted(
 	if err != nil {
 		return dst, false, false, err
 	}
-	dst, found, err = c.appendPrimaryLeafValue(
-		dst, &leafLease, state.root.StoreID, route.Bucket,
-		route.Hash, keyBytes,
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd:           state.fileEnd,
-			NextLogicalID:     state.root.NextLogicalID,
-			AllocationQuantum: state.root.PageSize,
-		},
-		admission,
-	)
-	leafLease.Release()
-	return dst, found, false, err
-}
-
-func (c *Table) containsPrimaryGraphRouted(
-	state *fileStoreState,
-	generation uint64,
-	key []byte,
-	router *storeio.ResidentPrimaryRouter,
-) (found bool, superseded bool, err error) {
-	route, ok := c.routePrimaryWithLCI(state.root.StoreID, router, generation, key)
-	if !ok {
-		return false, false, fmt.Errorf(
-			"%w: resident primary route",
-			storeio.ErrSegmentedTabletRouterCorrupt,
+	bounds := c.primaryLeafBounds(state)
+	if wantValue {
+		dst, found, err = c.appendPrimaryLeafValue(
+			dst, &leafLease, state.root.StoreID, route.Bucket,
+			route.Hash, keyBytes, bounds, admission,
+		)
+	} else {
+		found, err = primaryLeafContains(
+			&leafLease, state.root.StoreID, route.Bucket, route.Hash, keyBytes, bounds,
 		)
 	}
-	if router.Generation() != generation || route.Ref.Generation > generation {
-		return false, true, nil
-	}
-	if _, disposition, _ := c.overlayAt(state.root.Generation).lookup(
-		route.Bucket, route.Hash, key, generation,
-	); disposition == primaryUnifiedOverlayValue {
-		return true, false, nil
-	} else if disposition == primaryUnifiedOverlayDeleted {
-		return false, false, nil
-	}
-	leafLease, err := router.AcquireLeaf(c.cache, route)
-	if err != nil {
-		return false, false, err
-	}
-	found, err = primaryLeafContains(
-		&leafLease, state.root.StoreID, route.Bucket, route.Hash, key,
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd:           state.fileEnd,
-			NextLogicalID:     state.root.NextLogicalID,
-			AllocationQuantum: state.root.PageSize,
-		},
-	)
 	leafLease.Release()
-	return found, false, err
+	return dst, found, false, err
 }
 
 // resolvePrimaryGraphLive is the point-read resolver for the LIVE visible

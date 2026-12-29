@@ -234,16 +234,40 @@ func (p *driverDurableJoinProber) visitProjBatch(sc *storeio.MaskProjectScratch)
 	return p.curRecv.OnIndexProjectedBatch(sc)
 }
 
-func (p *driverDurableJoinProber) visitProjRaw(_, value []byte) error {
-	if p.snapshot != nil && durable.IsTypedTuple(value) {
-		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
+func (p *driverDurableJoinProber) maybeDecodeVRT1(snap *durable.Snapshot, value []byte) ([]byte, error) {
+	if snap != nil && durable.IsTypedTuple(value) {
+		if vrt := snap.TypedTupleSchema(); vrt != nil {
 			var err error
 			p.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, value)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			value = p.vrtBuf
+			return p.vrtBuf, nil
 		}
+	}
+	return value, nil
+}
+
+func (p *driverDurableJoinProber) encodePrimaryProbeKey(keys []query.JoinKeyValue) bool {
+	maxBytes := p.maxKeyBytes
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+	p.keyBuf = p.keyBuf[:0]
+	for i := range keys {
+		var ok bool
+		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *driverDurableJoinProber) visitProjRaw(_, value []byte) error {
+	value, err := p.maybeDecodeVRT1(p.snapshot, value)
+	if err != nil {
+		return err
 	}
 	return p.curRecv.OnIndexProjectedRaw(value)
 }
@@ -274,15 +298,9 @@ func (p *driverDurableJoinProber) release() {
 }
 
 func (p *driverDurableJoinProber) visitDoc(_, value []byte) error {
-	if p.snapshot != nil && durable.IsTypedTuple(value) {
-		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
-			var err error
-			p.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, value)
-			if err != nil {
-				return err
-			}
-			value = p.vrtBuf
-		}
+	value, err := p.maybeDecodeVRT1(p.snapshot, value)
+	if err != nil {
+		return err
 	}
 	p.curDst.AppendDocument(value)
 	return nil
@@ -295,15 +313,9 @@ func (p *driverDurableJoinProber) visitTxDoc(key, value []byte) error {
 	if !p.txState.Keep(key) {
 		return nil
 	}
-	if p.txState.snapshot != nil && durable.IsTypedTuple(value) {
-		if vrt := p.txState.snapshot.TypedTupleSchema(); vrt != nil {
-			var err error
-			p.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, value)
-			if err != nil {
-				return err
-			}
-			value = p.vrtBuf
-		}
+	value, err := p.maybeDecodeVRT1(p.txState.snapshot, value)
+	if err != nil {
+		return err
 	}
 	p.curDst.AppendDocument(value)
 	return nil
@@ -367,17 +379,8 @@ func (p *driverDurableJoinProber) ProbePrimaryBatchInto(
 	if !p.batchActive || p.txState != nil || p.columnar || p.primaryCount == 0 || len(keys) != int(p.primaryCount) {
 		return p.ProbePrimaryInto(keys, dst)
 	}
-	maxBytes := p.maxKeyBytes
-	if maxBytes <= 0 {
-		maxBytes = int(^uint(0) >> 1)
-	}
-	p.keyBuf = p.keyBuf[:0]
-	for i := range keys {
-		var ok bool
-		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
-		if !ok {
-			return false, nil
-		}
+	if !p.encodePrimaryProbeKey(keys) {
+		return false, nil
 	}
 	start := len(dst.Data)
 	data, found, err := p.batchSession.ProbeDocument(p.keyBuf, dst.Data)
@@ -400,17 +403,8 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 		len(projKeys) > query.MaxProjectedJoinFields || len(dst) < len(projKeys) {
 		return false, false, nil
 	}
-	maxBytes := p.maxKeyBytes
-	if maxBytes <= 0 {
-		maxBytes = int(^uint(0) >> 1)
-	}
-	p.keyBuf = p.keyBuf[:0]
-	for i := range keys {
-		var ok bool
-		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
-		if !ok {
-			return false, false, nil
-		}
+	if !p.encodePrimaryProbeKey(keys) {
+		return false, false, nil
 	}
 	n := len(projKeys)
 	if p.snapshot != nil {
@@ -613,17 +607,8 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 	if p.columnar || p.primaryCount == 0 || len(keys) != int(p.primaryCount) {
 		return false, nil
 	}
-	maxBytes := p.maxKeyBytes
-	if maxBytes <= 0 {
-		maxBytes = int(^uint(0) >> 1)
-	}
-	p.keyBuf = p.keyBuf[:0]
-	for i := range keys {
-		var ok bool
-		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
-		if !ok {
-			return false, nil
-		}
+	if !p.encodePrimaryProbeKey(keys) {
+		return false, nil
 	}
 	if p.txState != nil {
 		if !p.txState.Keep(p.keyBuf) {

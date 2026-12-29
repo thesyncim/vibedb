@@ -32,9 +32,9 @@ func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPo
 	return v.FindKey(key)
 }
 
-func readFrontBlockHead(data []byte, block int) (head []byte, cursor int, ok bool) {
+func readFrontBlockHeadChecked(data []byte, block, minCursor, maxLen int) (head []byte, cursor int, ok bool) {
 	cursor = int(binary.LittleEndian.Uint32(data[block*4:]))
-	if cursor < 0 || cursor >= len(data) {
+	if cursor < minCursor || cursor >= len(data) {
 		return nil, 0, false
 	}
 	var length int
@@ -49,10 +49,34 @@ func readFrontBlockHead(data []byte, block int) (head []byte, cursor int, ok boo
 		length = int(l)
 		cursor += n
 	}
-	if length > len(data)-cursor {
+	if (maxLen > 0 && length > maxLen) || length > len(data)-cursor {
 		return nil, 0, false
 	}
 	return data[cursor : cursor+length], cursor + length, true
+}
+
+func readFrontBlockHead(data []byte, block int) (head []byte, cursor int, ok bool) {
+	return readFrontBlockHeadChecked(data, block, 0, 0)
+}
+
+func seekFrontBlock(data []byte, loBlock, hiBlock, minCursor, maxLen int, key []byte) (outBlock int, exact bool, ok bool) {
+	for loBlock < hiBlock {
+		midBlock := int(uint(loBlock+hiBlock) >> 1)
+		head, _, ok := readFrontBlockHeadChecked(data, midBlock, minCursor, maxLen)
+		if !ok {
+			return 0, false, false
+		}
+		cmp := bytes.Compare(head, key)
+		if cmp == 0 {
+			return midBlock, true, true
+		}
+		if cmp < 0 {
+			loBlock = midBlock + 1
+		} else {
+			hiBlock = midBlock
+		}
+	}
+	return loBlock, false, true
 }
 
 // frontLowerBoundFast is a zero-allocation, inline-first lower bound search
@@ -83,21 +107,12 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 			}
 		}
 	}
-	for loBlock < hiBlock {
-		midBlock := int(uint(loBlock+hiBlock) >> 1)
-		head, _, ok := readFrontBlockHead(data, midBlock)
-		if !ok {
-			return -1, false
-		}
-		cmp := bytes.Compare(head, key)
-		if cmp == 0 {
-			return midBlock * compactStreamRestart, true
-		}
-		if cmp < 0 {
-			loBlock = midBlock + 1
-		} else {
-			hiBlock = midBlock
-		}
+	loBlock, exact, ok := seekFrontBlock(data, loBlock, hiBlock, 0, 0, key)
+	if !ok {
+		return -1, false
+	}
+	if exact {
+		return loBlock * compactStreamRestart, true
 	}
 	if loBlock == 0 {
 		return 0, false
@@ -491,6 +506,9 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		}
 	}
 	cmpAt := func(bitPos, candLen int) (int, bool) {
+		if candLen != targetLen && len(suffix) != 0 && suffix[0] > alphabet[0] {
+			return 0, false
+		}
 		if useWord && candLen == targetLen {
 			return cmpAlphabetWord(data, dataBits, bitPos, targetLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
 		}
@@ -597,6 +615,9 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 			lengthBit += lengthWidth
 		}
 	gotLen:
+		if r > 0 && l != targetLen && len(suffix) != 0 && suffix[0] > alphabet[0] {
+			return 0, false, false
+		}
 		if r > 0 && l == targetLen {
 			cmp, valid := cmpAt(bitPos, l)
 			if !valid {

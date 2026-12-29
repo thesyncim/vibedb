@@ -486,6 +486,19 @@ func validatePrimaryGraphRecords(
 	return nil
 }
 
+func primaryCatalogFanouts() (leafFanout, rootFanout int, err error) {
+	leafFanout = GlobalTabletCatalogWorstCaseFanout(
+		GlobalTabletCatalogNodeBytes, CommonPrimaryLeafMaxKeyBytes,
+	)
+	rootFanout = GlobalTabletCatalogWorstCaseFanout(
+		GlobalTabletCatalogRootBytes, CommonPrimaryLeafMaxKeyBytes,
+	)
+	if leafFanout == 0 || rootFanout == 0 {
+		return 0, 0, fmt.Errorf("%w: primary catalog geometry", ErrInvalidWrite)
+	}
+	return leafFanout, rootFanout, nil
+}
+
 func primaryGraphPageCountForLeaves(leafCount int) (int, error) {
 	if leafCount < 1 {
 		return 0, fmt.Errorf("%w: primary leaf count", ErrInvalidWrite)
@@ -497,14 +510,9 @@ func primaryGraphPageCountForLeaves(leafCount int) (int, error) {
 		TabletLocalIdentityLocalCount
 	anchorCount := (leafCount + SegmentedTabletRouterRowsPerPage - 1) /
 		SegmentedTabletRouterRowsPerPage
-	leafFanout := GlobalTabletCatalogWorstCaseFanout(
-		GlobalTabletCatalogNodeBytes, CommonPrimaryLeafMaxKeyBytes,
-	)
-	rootFanout := GlobalTabletCatalogWorstCaseFanout(
-		GlobalTabletCatalogRootBytes, CommonPrimaryLeafMaxKeyBytes,
-	)
-	if leafFanout == 0 || rootFanout == 0 {
-		return 0, fmt.Errorf("%w: primary catalog geometry", ErrInvalidWrite)
+	leafFanout, rootFanout, err := primaryCatalogFanouts()
+	if err != nil {
+		return 0, err
 	}
 	catalogLeaves := (tabletCount + leafFanout - 1) / leafFanout
 	catalogBranches := 0

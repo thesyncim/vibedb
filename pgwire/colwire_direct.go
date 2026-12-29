@@ -641,28 +641,19 @@ func appendDirectString(dst []byte, s *colwire.Strings, i int, op wireOp, end in
 		if !ok {
 			return dst, errDirectNeedFallback
 		}
-		if len(dst)+4+len(q) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, q), nil
+		return appendBoundedField(dst, q, end)
 	case opJSONBBinary:
 		q, ok := s.QuotedAt(i)
 		if !ok {
 			return dst, errDirectNeedFallback
 		}
-		if len(dst)+5+len(q) > end {
-			return dst, rowTooLarge()
-		}
-		return append(append(appendUint32(dst, uint32(1+len(q))), 1), q...), nil
+		return appendBoundedJSONBField(dst, q, end)
 	case opString:
 		raw := s.At(i)
 		if bytes.IndexByte(raw, '\\') >= 0 {
 			return dst, errDirectNeedFallback
 		}
-		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, raw), nil
+		return appendBoundedField(dst, raw, end)
 	default:
 		raw := s.At(i)
 		if bytes.IndexByte(raw, '\\') >= 0 {
@@ -799,29 +790,17 @@ func appendDirectRaw(dst, raw []byte, op wireOp, end int) ([]byte, error) {
 		if len(raw) == 0 {
 			return dst, cellTypeMismatch()
 		}
-		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, raw), nil
+		return appendBoundedField(dst, raw, end)
 	case opJSONBBinary:
 		if len(raw) == 0 {
 			return dst, cellTypeMismatch()
 		}
-		if len(dst)+5+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
+		return appendBoundedJSONBField(dst, raw, end)
 	case opNumeric:
 		if hasExponent(raw) {
 			return dst, errDirectNeedFallback
 		}
-		if len(raw) > 1 && raw[0] == '-' && raw[1] == '0' && isZero(raw) {
-			raw = raw[1:]
-		}
-		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, raw), nil
+		return appendBoundedField(dst, trimNegZero(raw), end)
 	case opFloat8, opFloat8Binary:
 		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
 			return dst, cellTypeMismatch()

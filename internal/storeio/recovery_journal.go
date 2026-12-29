@@ -335,18 +335,14 @@ func CreateRecoveryJournal(
 		if h.Capacity == 0 || h.Capacity > RecoveryJournalMaxCapacityBytes {
 			return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
 		}
-		if remainder := h.Capacity % sector; remainder != 0 {
+		if h.Capacity%sector != 0 {
 			if h.SealedCapacity {
 				return nil, fmt.Errorf(
 					"%w: sealed recovery journal capacity is not sector aligned",
 					ErrSealedCapacityMismatch,
 				)
 			}
-			rounded, ok := checkedSizeAdd(
-				h.Capacity,
-				sector-remainder,
-				RecoveryJournalMaxCapacityBytes,
-			)
+			rounded, ok := roundUpRecoveryCapacity(h.Capacity, sector)
 			if !ok {
 				return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
 			}

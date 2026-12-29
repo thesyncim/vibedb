@@ -1,92 +1,69 @@
 package query
 
-// sortRows orders e.order stably by plan.partition then plan.order.
-func (e *windowExecutor) sortRows(
-	input *relationSpool,
-	plan *windowPlan,
-	cancel *CancelFlag,
-) error {
+func (e *windowExecutor) initOrder(cancel *CancelFlag) error {
 	for row := range e.order {
 		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		e.order[row] = row
 	}
+	return nil
+}
+
+// initAndCheckOrdered populates e.order with the identity permutation and
+// reports whether the input is already sorted by (plan.partition, plan.order).
+func (e *windowExecutor) initAndCheckOrdered(
+	input *relationSpool,
+	plan *windowPlan,
+	cancel *CancelFlag,
+) (bool, error) {
+	if err := e.initOrder(cancel); err != nil {
+		return false, err
+	}
+	return e.isOrdered(input, plan, cancel)
+}
+
+func (e *windowExecutor) isOrdered(
+	input *relationSpool,
+	plan *windowPlan,
+	cancel *CancelFlag,
+) (bool, error) {
 	rows := len(e.order)
 	if rows < 2 || len(plan.partition) == 0 && len(plan.order) == 0 {
+		return true, cancel.err()
+	}
+	for row := 1; row < rows; row++ {
+		comparison, err := input.compareWindowRows(plan, row-1, row, cancel)
+		if err != nil {
+			return false, err
+		}
+		if comparison > 0 {
+			return false, nil
+		}
+	}
+	return true, cancel.err()
+}
+
+// sortRows orders e.order stably by plan.partition then plan.order.
+func (e *windowExecutor) sortRows(
+	input *relationSpool,
+	plan *windowPlan,
+	cancel *CancelFlag,
+) error {
+	if err := e.initOrder(cancel); err != nil {
+		return err
+	}
+	if len(e.order) < 2 || len(plan.partition) == 0 && len(plan.order) == 0 {
 		return cancel.err()
 	}
 	if handled, err := e.tryRadixSortRows(input, plan, cancel); handled || err != nil {
 		return err
 	}
-	// Ordered input (including a single peer group) already has the stable
-	// permutation. Stop at the first inversion so unordered input pays only
-	// for its initial ordered run before entering the merge sort.
-	ordered := true
-	for row := 1; row < rows; row++ {
-		comparison, err := input.compareWindowRows(plan, row-1, row, cancel)
-		if err != nil {
-			return err
-		}
-		if comparison > 0 {
-			ordered = false
-			break
-		}
+	ordered, err := e.isOrdered(input, plan, cancel)
+	if err != nil || ordered {
+		return err
 	}
-	if ordered {
-		return cancel.err()
-	}
-	src, dst := e.order, e.sortScratch
-	inOrder := true
-	for width := 1; width < rows; {
-		for left := 0; left < rows; {
-			middle := left + min(width, rows-left)
-			right := middle + min(width, rows-middle)
-			i, j := left, middle
-			for out := left; out < right; out++ {
-				if err := cancel.checkpoint(out); err != nil {
-					return err
-				}
-				takeLeft := j == right
-				if !takeLeft && i < middle {
-					comparison, err := input.compareWindowRows(
-						plan, src[i], src[j], cancel,
-					)
-					if err != nil {
-						return err
-					}
-					takeLeft = comparison <= 0
-				}
-				if takeLeft {
-					dst[out] = src[i]
-					i++
-				} else {
-					dst[out] = src[j]
-					j++
-				}
-			}
-			if right == rows {
-				break
-			}
-			left = right
-		}
-		src, dst = dst, src
-		inOrder = !inOrder
-		if width > rows/2 {
-			width = rows
-		} else {
-			width *= 2
-		}
-	}
-	if len(src) != 0 && !inOrder {
-		for row := range src {
-			if err := cancel.checkpoint(row); err != nil {
-				return err
-			}
-			e.order[row] = src[row]
-		}
-	}
-	return cancel.err()
+	return input.mergeSortWindowRange(plan, e.order, e.sortScratch, cancel)
 }
 
 func (input *relationSpool) compareWindowRows(
@@ -122,19 +99,25 @@ func (input *relationSpool) compareWindowRows(
 	return 0, cancel.err()
 }
 
+func compareWindowNulls(leftNull, rightNull bool, nulls windowNullOrder) (int, bool) {
+	if !leftNull && !rightNull {
+		return 0, false
+	}
+	if leftNull == rightNull {
+		return 0, true
+	}
+	if leftNull == (nulls == windowNullsFirst) {
+		return -1, true
+	}
+	return 1, true
+}
+
 func (owner *relationSpool) compareWindowOrderCells(left, right spoolCell, key windowOrderKey) int {
 	if (left.flags|right.flags)&spoolFlagExternal != 0 {
 		return compareWindowOrderValues(owner.scalarOf(left), owner.scalarOf(right), key)
 	}
-	lk, rk := left.kind(), right.kind()
-	if lk == kindNull || rk == kindNull {
-		if lk == rk {
-			return 0
-		}
-		if (lk == kindNull) == (key.nulls == windowNullsFirst) {
-			return -1
-		}
-		return 1
+	if cmp, done := compareWindowNulls(left.kind() == kindNull, right.kind() == kindNull, key.nulls); done {
+		return cmp
 	}
 	comparison := owner.compareCells(left, owner, right)
 	if key.descending {
@@ -144,15 +127,8 @@ func (owner *relationSpool) compareWindowOrderCells(left, right spoolCell, key w
 }
 
 func compareWindowOrderValues(left, right scalar, key windowOrderKey) int {
-	leftNull, rightNull := left.kind == kindNull, right.kind == kindNull
-	if leftNull || rightNull {
-		if leftNull == rightNull {
-			return 0
-		}
-		if leftNull == (key.nulls == windowNullsFirst) {
-			return -1
-		}
-		return 1
+	if cmp, done := compareWindowNulls(left.kind == kindNull, right.kind == kindNull, key.nulls); done {
+		return cmp
 	}
 	comparison := compareScalar(left, right)
 	if key.descending {

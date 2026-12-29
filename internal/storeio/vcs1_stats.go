@@ -574,15 +574,7 @@ func (v *VCS1StatsView) LookupCorr(colA, colB uint32) (VCS1CorrEntry, bool) {
 		} else if a > colA || b > colB {
 			hi = mid
 		} else {
-			entry := VCS1CorrEntry{
-				ColA:      a,
-				ColB:      b,
-				CorrMilli: int16(binary.LittleEndian.Uint16(c[8:10])),
-				FDABMilli: binary.LittleEndian.Uint16(c[10:12]),
-				FDBAMilli: binary.LittleEndian.Uint16(c[12:14]),
-				Flags:     binary.LittleEndian.Uint16(c[14:16]),
-				JointNDV:  binary.LittleEndian.Uint64(c[16:24]),
-			}
+			entry := decodeVCS1CorrEntry(c)
 			if swapped {
 				entry.ColA, entry.ColB = entry.ColB, entry.ColA
 				entry.FDABMilli, entry.FDBAMilli = entry.FDBAMilli, entry.FDABMilli
@@ -593,9 +585,7 @@ func (v *VCS1StatsView) LookupCorr(colA, colB uint32) (VCS1CorrEntry, bool) {
 	return VCS1CorrEntry{}, false
 }
 
-// CorrAt returns the i-th correlation entry (0 <= i < CorrCount).
-func (v *VCS1StatsView) CorrAt(i int) VCS1CorrEntry {
-	c := v.Raw[v.corrOff+i*vcs1CorrLen:]
+func decodeVCS1CorrEntry(c []byte) VCS1CorrEntry {
 	return VCS1CorrEntry{
 		ColA:      binary.LittleEndian.Uint32(c[0:4]),
 		ColB:      binary.LittleEndian.Uint32(c[4:8]),
@@ -605,6 +595,11 @@ func (v *VCS1StatsView) CorrAt(i int) VCS1CorrEntry {
 		Flags:     binary.LittleEndian.Uint16(c[14:16]),
 		JointNDV:  binary.LittleEndian.Uint64(c[16:24]),
 	}
+}
+
+// CorrAt returns the i-th correlation entry (0 <= i < CorrCount).
+func (v *VCS1StatsView) CorrAt(i int) VCS1CorrEntry {
+	return decodeVCS1CorrEntry(v.Raw[v.corrOff+i*vcs1CorrLen:])
 }
 
 // Bucket returns the i-th equi-depth histogram bucket.

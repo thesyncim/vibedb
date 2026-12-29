@@ -384,8 +384,8 @@ func DirSizeKB(dir string) (int64, error) {
 // (`go build ./...`) remain full-featured with WASM UDFs, ColBERT,
 // replication, and optional extensions enabled.
 func BuildVibeServerBinary(repoRoot, outPath string) error {
-	cmd := exec.Command("go", "build", "-tags", "nowasm,nocolbert,norepl,nograph,noext", "-o", outPath, "./bench/pgcompare/cmd/vibesrv")
-	cmd.Dir = repoRoot
+	cmd := exec.Command("go", "build", "-tags", "nowasm,nocolbert,norepl,nograph,noext", "-o", outPath, "./pgcompare/cmd/vibesrv")
+	cmd.Dir = filepath.Join(repoRoot, "bench")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

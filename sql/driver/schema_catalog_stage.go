@@ -149,24 +149,7 @@ func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTarget(
 	raw []byte,
 	requestDigest [sha256.Size]byte,
 ) (ReplicatedSchemaTargetProof, error) {
-	if a == nil || a.database == nil || requestDigest == ([32]byte{}) {
-		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
-	}
-	// A stage marker freezes a shadow against replay. Require that durable
-	// preparation before the preflight path may audit a retained shadow.
-	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || marker.authorization != requestDigest || marker.catalogDigest != sha256.Sum256(raw) {
-		return ReplicatedSchemaTargetProof{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	verified, err := a.PreflightReplicatedSchemaTarget(context.Background(), raw, marker.sourceApplied)
-	if err != nil {
-		return ReplicatedSchemaTargetProof{}, err
-	}
-	proof := verified.proof
-	if err := verified.Close(); err != nil {
-		return ReplicatedSchemaTargetProof{}, err
-	}
-	return a.recoverPreparedSchemaTargetProof(raw, requestDigest, proof)
+	return a.recoverReplicatedSchemaTarget(raw, requestDigest, true)
 }
 
 // RecoverCommittedReplicatedSchemaTarget re-audits the exact immutable target
@@ -175,6 +158,12 @@ func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTarget(
 // marker still supplies the original membership and source cut.
 func (a *ReplicatedApply) RecoverCommittedReplicatedSchemaTarget(
 	raw []byte, requestDigest [sha256.Size]byte,
+) (ReplicatedSchemaTargetProof, error) {
+	return a.recoverReplicatedSchemaTarget(raw, requestDigest, false)
+}
+
+func (a *ReplicatedApply) recoverReplicatedSchemaTarget(
+	raw []byte, requestDigest [sha256.Size]byte, requireUnchanged bool,
 ) (ReplicatedSchemaTargetProof, error) {
 	if a == nil || a.database == nil || requestDigest == ([32]byte{}) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
@@ -185,7 +174,7 @@ func (a *ReplicatedApply) RecoverCommittedReplicatedSchemaTarget(
 	if err != nil || !found || marker.authorization != requestDigest || marker.catalogDigest != sha256.Sum256(raw) {
 		return ReplicatedSchemaTargetProof{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	verified, err := a.preflightReplicatedSchemaTarget(context.Background(), raw, marker.sourceApplied, false)
+	verified, err := a.preflightReplicatedSchemaTarget(context.Background(), raw, marker.sourceApplied, requireUnchanged)
 	if err != nil {
 		return ReplicatedSchemaTargetProof{}, err
 	}

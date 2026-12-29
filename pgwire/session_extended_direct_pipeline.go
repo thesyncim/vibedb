@@ -462,14 +462,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 }
 
 func parseNumericPipelineKey(s string) directPipelineKey {
-	start, end := 0, len(s)
-	for start < end && isPGWhitespace(s[start]) {
-		start++
-	}
-	for end > start && isPGWhitespace(s[end-1]) {
-		end--
-	}
-	s = s[start:end]
+	s = trimASCII(s)
 	if len(s) == 0 {
 		return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
 	}

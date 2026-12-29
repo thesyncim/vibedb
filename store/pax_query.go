@@ -5,50 +5,54 @@ import (
 	"github.com/thesyncim/vibedb/internal/paxblock"
 )
 
+func (t *PAXTable) blockSet() paxBlockSet {
+	return paxBlockSet{sealed: t.sealed, sealedOffs: t.sealedOffs, hot: t.hot}
+}
+
 func (t *PAXTable) lookupPKLocked(pk int64, q *paxblock.QueryScratch) (uint32, bool, error) {
-	return lookupPKMulti(t.sealed, t.sealedOffs, t.hot, pk, q)
+	return t.blockSet().lookupPK(pk, q)
 }
 
 // Every scan shares the same block order. The hot block, if populated,
 // follows the sealed blocks at the final prefix sum in sealedOffs.
-func paxBlockCount(sealed []paxblock.Block, hot *paxblock.Block) int {
-	if hot != nil && hot.RowCount() > 0 {
-		return len(sealed) + 1
+func (bs paxBlockSet) count() int {
+	if bs.hot != nil && bs.hot.RowCount() > 0 {
+		return len(bs.sealed) + 1
 	}
-	return len(sealed)
+	return len(bs.sealed)
 }
 
-func paxBlockAt(sealed []paxblock.Block, hot *paxblock.Block, i int) *paxblock.Block {
-	if i == len(sealed) {
-		return hot
+func (bs paxBlockSet) at(i int) *paxblock.Block {
+	if i == len(bs.sealed) {
+		return bs.hot
 	}
-	return &sealed[i]
+	return &bs.sealed[i]
 }
 
-func lookupPKMulti(sealed []paxblock.Block, offs []int, hot *paxblock.Block, pk int64, q *paxblock.QueryScratch) (uint32, bool, error) {
-	for i := paxBlockCount(sealed, hot) - 1; i >= 0; i-- {
-		r, found, err := paxBlockAt(sealed, hot, i).LookupPK(pk, q)
+func (bs paxBlockSet) lookupPK(pk int64, q *paxblock.QueryScratch) (uint32, bool, error) {
+	for i := bs.count() - 1; i >= 0; i-- {
+		r, found, err := bs.at(i).LookupPK(pk, q)
 		if err != nil {
 			return 0, false, err
 		}
 		if found {
-			return uint32(offs[i] + r), true, nil
+			return uint32(bs.sealedOffs[i] + r), true, nil
 		}
 	}
 	return 0, false, nil
 }
 
-func scanRangeMulti(sealed []paxblock.Block, offs []int, hot *paxblock.Block, col int, lo, hi int64, dst []uint32, tmp []uint16, q *paxblock.QueryScratch) ([]uint32, []uint16, int, error) {
+func (bs paxBlockSet) scanRange(col int, lo, hi int64, dst []uint32, tmp []uint16, q *paxblock.QueryScratch) ([]uint32, []uint16, int, error) {
 	dst = dst[:0]
+	n := bs.count()
 	if lo > hi {
-		return dst, tmp, paxBlockCount(sealed, hot), nil
+		return dst, tmp, n, nil
 	}
 	skipped := 0
-	for i := range paxBlockCount(sealed, hot) {
-		blk := paxBlockAt(sealed, hot, i)
+	for i := range n {
 		var wasSkipped bool
 		var err error
-		tmp, wasSkipped, err = blk.ScanRange(col, lo, hi, tmp[:0], q)
+		tmp, wasSkipped, err = bs.at(i).ScanRange(col, lo, hi, tmp[:0], q)
 		if err != nil {
 			return dst, tmp, skipped, err
 		}
@@ -56,7 +60,7 @@ func scanRangeMulti(sealed []paxblock.Block, offs []int, hot *paxblock.Block, co
 			skipped++
 			continue
 		}
-		base := uint32(offs[i])
+		base := uint32(bs.sealedOffs[i])
 		for _, r := range tmp {
 			dst = append(dst, base+uint32(r))
 		}
@@ -64,12 +68,11 @@ func scanRangeMulti(sealed []paxblock.Block, offs []int, hot *paxblock.Block, co
 	return dst, tmp, skipped, nil
 }
 
-func sumColI64Multi(sealed []paxblock.Block, hot *paxblock.Block, col int, q *paxblock.QueryScratch) (int64, uint64, error) {
+func (bs paxBlockSet) sumColI64(col int, q *paxblock.QueryScratch) (int64, uint64, error) {
 	var totalSum int64
 	var totalCnt uint64
-	for i := range paxBlockCount(sealed, hot) {
-		blk := paxBlockAt(sealed, hot, i)
-		s, c, err := blk.SumColI64(col, q)
+	for i := range bs.count() {
+		s, c, err := bs.at(i).SumColI64(col, q)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -79,10 +82,10 @@ func sumColI64Multi(sealed []paxblock.Block, hot *paxblock.Block, col int, q *pa
 	return totalSum, totalCnt, nil
 }
 
-func countNonNullMulti(sealed []paxblock.Block, hot *paxblock.Block, col int, q *paxblock.QueryScratch) (uint64, error) {
+func (bs paxBlockSet) countNonNull(col int, q *paxblock.QueryScratch) (uint64, error) {
 	var total uint64
-	for i := range paxBlockCount(sealed, hot) {
-		blk := paxBlockAt(sealed, hot, i)
+	for i := range bs.count() {
+		blk := bs.at(i)
 		zm := blk.ZoneMap(col)
 		if zm.AllNull {
 			continue
@@ -144,7 +147,7 @@ func (t *PAXTable) LookupPK(pk int64, q *paxblock.QueryScratch) (uint32, bool, e
 // block-local scratch buffer for zero-alloc warm scans.
 func (t *PAXTable) ScanRange(col int, lo, hi int64, dst []uint32, tmp []uint16, q *paxblock.QueryScratch) ([]uint32, []uint16, int, error) {
 	t.mu.RLock()
-	dst, tmp, skipped, err := scanRangeMulti(t.sealed, t.sealedOffs, t.hot, col, lo, hi, dst, tmp, q)
+	dst, tmp, skipped, err := t.blockSet().scanRange(col, lo, hi, dst, tmp, q)
 	t.mu.RUnlock()
 	return dst, tmp, skipped, err
 }
@@ -153,7 +156,7 @@ func (t *PAXTable) ScanRange(col int, lo, hi int64, dst []uint32, tmp []uint16, 
 // sealed and hot blocks.
 func (t *PAXTable) SumColI64(col int, q *paxblock.QueryScratch) (int64, uint64, error) {
 	t.mu.RLock()
-	s, c, err := sumColI64Multi(t.sealed, t.hot, col, q)
+	s, c, err := t.blockSet().sumColI64(col, q)
 	t.mu.RUnlock()
 	return s, c, err
 }
@@ -165,7 +168,7 @@ func (t *PAXTable) CountNonNull(col int, q *paxblock.QueryScratch) (uint64, erro
 		return 0, paxblock.ErrOutOfRange
 	}
 	t.mu.RLock()
-	c, err := countNonNullMulti(t.sealed, t.hot, col, q)
+	c, err := t.blockSet().countNonNull(col, q)
 	t.mu.RUnlock()
 	return c, err
 }

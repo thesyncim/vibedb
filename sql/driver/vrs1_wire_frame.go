@@ -157,33 +157,43 @@ func (vc *stmtVRS1Cache) tryEnsureFactCache(idx *durable.TableVRS1Index) (bool, 
 	return vc.ensureFactCacheMode(idx, true)
 }
 
+func lookupVRS1WireFrameGlobalLocked(idx *durable.TableVRS1Index, projCols []int, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
+	for i := range vrs1WireFrameLen {
+		if e := vrs1WireFrameCache[i]; e.matches(idx, projCols, colOIDs, formats) {
+			return e
+		}
+	}
+	return nil
+}
+
+func (vc *stmtVRS1Cache) lookupWireFrameGlobal(idx *durable.TableVRS1Index, projCols []int, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
+	vrs1WireFrameMu.RLock()
+	e := lookupVRS1WireFrameGlobalLocked(idx, projCols, colOIDs, formats)
+	vrs1WireFrameMu.RUnlock()
+	if e != nil {
+		vc.wfOwner, vc.wfEntry = idx, e
+	}
+	return e
+}
+
+func unwrapWireFrame(e *vrs1WireFrameEntry) *vrs1WireFrameEntry {
+	if e == nil || e.failed {
+		return nil
+	}
+	return e
+}
+
 func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
 	plan := vc.plan
 	if idx == nil || idx.RowCount <= 0 || idx.RowCount > wireFrameMaxRows || len(colOIDs) == 0 || len(colOIDs) != len(plan.projCols) {
 		return nil
 	}
 	if vc.wfOwner == idx && vc.wfEntry.matches(idx, plan.projCols, colOIDs, formats) {
-		if vc.wfEntry.failed {
-			return nil
-		}
-		return vc.wfEntry
+		return unwrapWireFrame(vc.wfEntry)
 	}
-	// Check shared global cache so 16 connections share one read-only byte arena.
-	vrs1WireFrameMu.RLock()
-	for i := range vrs1WireFrameLen {
-		e := vrs1WireFrameCache[i]
-		if e.matches(idx, plan.projCols, colOIDs, formats) {
-			vrs1WireFrameMu.RUnlock()
-			vc.wfOwner = idx
-			vc.wfEntry = e
-			if e.failed {
-				return nil
-			}
-			return e
-		}
+	if e := vc.lookupWireFrameGlobal(idx, plan.projCols, colOIDs, formats); e != nil {
+		return unwrapWireFrame(e)
 	}
-	vrs1WireFrameMu.RUnlock()
-
 	// Singleflight non-blocking build: if another connection is already
 	// materializing a shared wire-frame entry, return nil immediately so this
 	// caller encodes directly from the cached VRS1 columns without piling up
@@ -192,39 +202,19 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 		return nil
 	}
 	defer vrs1WireFrameBuildMu.Unlock()
-	vrs1WireFrameMu.RLock()
-	for i := range vrs1WireFrameLen {
-		e := vrs1WireFrameCache[i]
-		if e.matches(idx, plan.projCols, colOIDs, formats) {
-			vrs1WireFrameMu.RUnlock()
-			vc.wfOwner = idx
-			vc.wfEntry = e
-			if e.failed {
-				return nil
-			}
-			return e
-		}
+	if e := vc.lookupWireFrameGlobal(idx, plan.projCols, colOIDs, formats); e != nil {
+		return unwrapWireFrame(e)
 	}
-	vrs1WireFrameMu.RUnlock()
 
 	built := buildVRS1WireFrameEntry(idx, vc.projCols, plan.projCols, plan.colKinds, colOIDs, formats)
 	if built == nil {
-		// Negative-cache deterministic build declines (e.g., >8 MiB arena or
-		// unencodable row value) so warm queries never retry and allocate.
 		built = newVRS1WireFrameFailed(idx, plan.projCols, colOIDs, formats)
 	}
 	vrs1WireFrameMu.Lock()
-	for i := range vrs1WireFrameLen {
-		e := vrs1WireFrameCache[i]
-		if e.matches(idx, plan.projCols, colOIDs, formats) {
-			vrs1WireFrameMu.Unlock()
-			vc.wfOwner = idx
-			vc.wfEntry = e
-			if e.failed {
-				return nil
-			}
-			return e
-		}
+	if e := lookupVRS1WireFrameGlobalLocked(idx, plan.projCols, colOIDs, formats); e != nil {
+		vrs1WireFrameMu.Unlock()
+		vc.wfOwner, vc.wfEntry = idx, e
+		return unwrapWireFrame(e)
 	}
 	if vrs1WireFrameLen >= wireFrameMaxEntries {
 		copy(vrs1WireFrameCache[:], vrs1WireFrameCache[1:])
@@ -234,12 +224,8 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 		vrs1WireFrameLen++
 	}
 	vrs1WireFrameMu.Unlock()
-	vc.wfOwner = idx
-	vc.wfEntry = built
-	if built.failed {
-		return nil
-	}
-	return built
+	vc.wfOwner, vc.wfEntry = idx, built
+	return unwrapWireFrame(built)
 }
 
 func buildVRS1WireFrameEntry(
@@ -270,25 +256,8 @@ func buildVRS1WireFrameEntry(
 		colBase := r * width
 		for i := range width {
 			colOffs[colBase+i] = uint32(len(frames) - rowStart)
-			cb := &cols[i]
-			if cb.kind == durable.TypedColInvalid || (len(cb.nulls) != 0 && (cb.nulls[r>>3]&(1<<(uint(r)&7))) != 0) {
-				frames = pgv3enc.AppendNull(frames)
-				continue
-			}
 			var ok bool
-			switch cb.kind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				frames, ok = appendPGDirectInt64(frames, cb.ints[r], colOIDs[i], resolvedFmts[i])
-			case durable.TypedColFloat64:
-				frames, ok = appendPGDirectFloat64(frames, cb.floats[r], colOIDs[i], resolvedFmts[i])
-			case durable.TypedColBool:
-				frames, ok = appendPGDirectBool(frames, cb.bools[r], colOIDs[i], resolvedFmts[i])
-			case durable.TypedColText:
-				frames, ok = appendPGDirectText(frames, cb.tSpans[r], colOIDs[i], resolvedFmts[i])
-			default:
-				frames = pgv3enc.AppendNull(frames)
-				ok = true
-			}
+			frames, ok = appendPGDirectColAt(frames, &cols[i], r, colOIDs[i], resolvedFmts[i])
 			if !ok {
 				return nil
 			}
@@ -337,31 +306,8 @@ func encodeVRS1CachedRowDirectPGv3(
 	width := len(colOIDs)
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
-		cb := &cols[i]
-		if cb.kind == durable.TypedColInvalid {
-			dst = pgv3enc.AppendNull(dst)
-			continue
-		}
-		if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-			dst = pgv3enc.AppendNull(dst)
-			continue
-		}
-		oid := colOIDs[i]
-		fmtCode := pgDirectFormatFor(formats, i)
 		var ok bool
-		switch cb.kind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			dst, ok = appendPGDirectInt64(dst, cb.ints[row], oid, fmtCode)
-		case durable.TypedColFloat64:
-			dst, ok = appendPGDirectFloat64(dst, cb.floats[row], oid, fmtCode)
-		case durable.TypedColBool:
-			dst, ok = appendPGDirectBool(dst, cb.bools[row], oid, fmtCode)
-		case durable.TypedColText:
-			dst, ok = appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
-		default:
-			dst = pgv3enc.AppendNull(dst)
-			ok = true
-		}
+		dst, ok = appendPGDirectColAt(dst, &cols[i], row, colOIDs[i], pgDirectFormatFor(formats, i))
 		if !ok {
 			return dst[:start], false
 		}

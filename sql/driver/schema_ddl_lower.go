@@ -215,9 +215,7 @@ func lowerAlterDropColumn(name string, meta *tableMeta, definition query.AlterTa
 			return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because a check constraint depends on it", ErrDependentObjects, dropCol, name)
 		}
 	}
-	schema, noOp, err := meta.compileMutatedColumnSchema(colPtr, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-		return append(fields[:idx], fields[idx+1:]...), nil
-	})
+	schema, noOp, err := meta.compileDropColumnSchema(colPtr, definition.IfExists)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
@@ -263,46 +261,17 @@ func lowerAlterRenameColumn(sqlText, name string, meta *tableMeta, alt *sqlast.A
 	oldCol := strings.TrimPrefix(colPtr, "/")
 	newCol := alt.NewName
 	newPtr := "/" + newCol
-	var renamedField schemaFieldMeta
-	if prevSchema != nil {
-		for _, f := range prevSchema.Fields {
-			if f.Path == colPtr {
-				renamedField = f
-				break
-			}
-		}
-	}
+	renamedField, _ := prevSchema.findField(colPtr)
 	if renamedField.GeneratedExpr != "" {
 		return transform, false, sqlast.NewFeatureNotSupportedError(sqlText, alt.Pos,
 			fmt.Sprintf("ALTER TABLE RENAME COLUMN on generated column %q is not supported on the cluster endpoint", oldCol))
 	}
-	schema, noOp, err := meta.compileMutatedColumnSchema(colPtr, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-		for i := range fields {
-			if fields[i].Path == newPtr {
-				return nil, fmt.Errorf("%w: %q", ErrColumnExists, newPtr)
-			}
-		}
-		fields[idx].Path = newPtr
-		return fields, nil
-	})
+	schema, noOp, err := meta.compileRenameColumnSchema(colPtr, newPtr)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	nextSchema := schemaMetaFrom(schema)
-	if prevSchema != nil && nextSchema != nil {
-		nextSchema.preserveFieldMetadata(prevSchema)
-		for i := range nextSchema.Fields {
-			if nextSchema.Fields[i].Path == newPtr {
-				nextSchema.Fields[i].DefaultSQL = renamedField.DefaultSQL
-				nextSchema.Fields[i].Identity = renamedField.Identity
-				nextSchema.Fields[i].IdentitySequence = renamedField.IdentitySequence
-				nextSchema.Fields[i].GeneratedExpr = renamedField.GeneratedExpr
-				nextSchema.Fields[i].ExactNumeric = renamedField.ExactNumeric
-				nextSchema.Fields[i].SQLType = renamedField.SQLType
-				break
-			}
-		}
-	}
+	nextSchema := prevSchema.prepareAltered(schema)
+	nextSchema.copyColumnMetadata(newPtr, renamedField)
 	meta.Schema = nextSchema
 	for i := range meta.Checks {
 		meta.Checks[i] = RewriteCheckColumnName(meta.Checks[i], oldCol, newCol)
@@ -315,18 +284,10 @@ func lowerAlterRenameColumn(sqlText, name string, meta *tableMeta, alt *sqlast.A
 
 func lowerAlterSetNotNull(meta *tableMeta, definition query.AlterTableDefinition) (transform schemaDDLTransform, noOp bool, err error) {
 	prevSchema := meta.Schema
-	if prevSchema != nil {
-		for _, f := range prevSchema.Fields {
-			if f.Path == definition.Field.Path && f.Required && store.SchemaType(f.Types)&store.SchemaNull == 0 {
-				return transform, true, nil
-			}
-		}
+	if f, ok := prevSchema.findField(definition.Field.Path); ok && f.Required && store.SchemaType(f.Types)&store.SchemaNull == 0 {
+		return transform, true, nil
 	}
-	schema, noOp, err := meta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-		fields[idx].Required = true
-		fields[idx].Types &^= store.SchemaNull
-		return fields, nil
-	})
+	schema, noOp, err := meta.compileSetNullabilitySchema(definition.Field.Path, true)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
@@ -339,18 +300,10 @@ func lowerAlterDropNotNull(meta *tableMeta, definition query.AlterTableDefinitio
 		return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
 	}
 	prevSchema := meta.Schema
-	if prevSchema != nil {
-		for _, f := range prevSchema.Fields {
-			if f.Path == definition.Field.Path && !f.Required && store.SchemaType(f.Types)&store.SchemaNull != 0 {
-				return transform, true, nil
-			}
-		}
+	if f, ok := prevSchema.findField(definition.Field.Path); ok && !f.Required && store.SchemaType(f.Types)&store.SchemaNull != 0 {
+		return transform, true, nil
 	}
-	schema, noOp, err := meta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-		fields[idx].Required = false
-		fields[idx].Types |= store.SchemaNull
-		return fields, nil
-	})
+	schema, noOp, err := meta.compileSetNullabilitySchema(definition.Field.Path, false)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
@@ -362,20 +315,10 @@ func lowerAlterSetType(sqlText, name string, meta *tableMeta, alt *sqlast.AlterT
 	prevSchema := meta.Schema
 	colPtr := definition.Field.Path
 	colName := strings.TrimPrefix(colPtr, "/")
-	if prevSchema == nil {
+	oldField, ok := prevSchema.findField(colPtr)
+	if !ok {
 		return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, colPtr)
 	}
-	oldIdx := -1
-	for i := range prevSchema.Fields {
-		if prevSchema.Fields[i].Path == colPtr {
-			oldIdx = i
-			break
-		}
-	}
-	if oldIdx < 0 {
-		return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, colPtr)
-	}
-	oldField := prevSchema.Fields[oldIdx]
 	oldSQLType := jsonTypeFromStore(store.SchemaType(oldField.Types))
 	newSQLType := alt.Column.Type
 	usingSQL := strings.TrimSpace(alt.UsingSQL)
@@ -389,8 +332,8 @@ func lowerAlterSetType(sqlText, name string, meta *tableMeta, alt *sqlast.AlterT
 		return transform, false, sqlast.NewFeatureNotSupportedError(sqlText, alt.Pos,
 			fmt.Sprintf("ALTER TABLE ALTER COLUMN TYPE on generated column %q is not supported on the cluster endpoint", colName))
 	}
-	if genCol := meta.columnReferencedByGenerated(colPtr); genCol != "" {
-		return transform, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because generated column %q depends on it", ErrDependentObjects, colName, name, genCol)
+	if err := meta.checkGeneratedColumnDependency(name, colPtr, "alter type of"); err != nil {
+		return transform, false, err
 	}
 	if (oldSQLType &^ sqlast.TypeNull) != (newSQLType &^ sqlast.TypeNull) {
 		for _, fk := range meta.ForeignKeys {
@@ -405,27 +348,12 @@ func lowerAlterSetType(sqlText, name string, meta *tableMeta, alt *sqlast.AlterT
 	if err := ValidateAlterTypeDefaultCompatibility(oldField.DefaultSQL, newSQLType); err != nil {
 		return transform, false, err
 	}
-	schema, noOp, err := meta.compileMutatedColumnSchema(colPtr, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
-		newTypes := definition.Field.Types
-		if !fields[idx].Required {
-			newTypes |= store.SchemaNull
-		}
-		fields[idx].Types = newTypes
-		return fields, nil
-	})
+	schema, noOp, err := meta.compileSetTypeSchema(colPtr, definition.Field.Types)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
 	nextSchema := prevSchema.prepareAltered(schema)
-	if nextSchema != nil {
-		for i := range nextSchema.Fields {
-			if nextSchema.Fields[i].Path == colPtr {
-				nextSchema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
-				nextSchema.Fields[i].SQLType = alt.Column.SQLType
-				break
-			}
-		}
-	}
+	nextSchema.setColumnTypeMeta(colPtr, alt.Column.ExactNumeric, alt.Column.SQLType)
 	meta.Schema = nextSchema
 	meta.invalidateCompiledConstraints()
 	if AlterTypeNeedsRowRewrite(oldSQLType, newSQLType, usingSQL) {
@@ -499,18 +427,7 @@ func lowerAlterDropConstraint(name string, meta *tableMeta, alt *sqlast.AlterTab
 		meta.invalidateCompiledConstraints()
 		return transform, false, nil
 	}
-	idx := -1
-	for i := range meta.ForeignKeys {
-		if meta.ForeignKeys[i].Name == cname {
-			idx = i
-			break
-		}
-	}
-	if idx >= 0 {
-		meta.ForeignKeys = append(meta.ForeignKeys[:idx], meta.ForeignKeys[idx+1:]...)
-		return transform, false, nil
-	}
-	if meta.dropCheckConstraint(cname) {
+	if meta.dropForeignKeyOrCheck(cname) {
 		return transform, false, nil
 	}
 	if definition.IfExists || alt.IfExists {

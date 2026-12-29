@@ -452,16 +452,63 @@ func (c *Table) stagePrimaryBatchConditionalLocked(
 // image (or into a later topology split) instead of barrier-folding first.
 // Overlay record or intern pressure folds the live window and retries so a
 // long indexed burst does not fall back to rewriting compact leaves.
+// batchAdmissionSlicesClean reports whether no prior mutation or batch still
+// owns uncommitted dirty frames or durable overflow retirements.
+func (c *Table) batchAdmissionSlicesClean() bool {
+	return len(c.primaryPendingOverflowRetire) == 0 &&
+		len(c.primaryMutationAdmitted) == 0 &&
+		len(c.batchPrimaryAdmitted) == 0
+}
+
+func (c *Table) canStagePrimaryBatchOverlay(batch *WriteBatch) bool {
+	return c != nil && batch != nil && len(batch.entries) != 0 &&
+		c.overlay() != nil && c.batchAdmissionSlicesClean()
+}
+
+func (c *Table) batchMutationsAllInline() bool {
+	for i := range c.batchPrimaryMutations {
+		m := &c.batchPrimaryMutations[i]
+		if !m.remove && !c.primaryOverflowValueIsInline(len(m.value)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Table) primaryBatchLeafImage(leaf *primaryBatchLeaf) []byte {
+	return c.batchPrimaryLeafArena[leaf.imageOffset : leaf.imageOffset+leaf.imageLength]
+}
+
+func (c *Table) primaryBatchLeafBounds(state *fileStoreState) storeio.CommonPrimaryLeafBounds {
+	return storeio.CommonPrimaryLeafBounds{
+		FileEnd:           c.batchPrimaryFileEnd,
+		NextLogicalID:     c.batchPrimaryNextLogicalID,
+		AllocationQuantum: state.root.PageSize,
+	}
+}
+
+func (c *Table) checkpointPrimaryBatchLocked() error {
+	if err := c.checkpointBufferedLocked(); err != nil {
+		return err
+	}
+	c.automaticCheckpoints.Add(1)
+	return nil
+}
+
+func (c *Table) checkpointBatchIfAllowedLocked(checkpointOnPressure bool) (bool, error) {
+	if !checkpointOnPressure {
+		return false, ErrCheckpointGroupPressure
+	}
+	if err := c.checkpointPrimaryBatchLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
-	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.overlay() == nil {
-		return stagedPrimaryBatch{}, false, nil
-	}
-	if len(c.primaryPendingOverflowRetire) != 0 ||
-		len(c.primaryMutationAdmitted) != 0 ||
-		len(c.batchPrimaryAdmitted) != 0 {
+	if !c.canStagePrimaryBatchOverlay(batch) {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	for attempt := 0; attempt < primaryOrdinaryOverlayPressureRetries; attempt++ {
@@ -506,13 +553,7 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 func (c *Table) stagePrimaryBatchConditionalOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
-	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.overlay() == nil {
-		return stagedPrimaryBatch{}, false, nil
-	}
-	if len(c.primaryPendingOverflowRetire) != 0 ||
-		len(c.primaryMutationAdmitted) != 0 ||
-		len(c.batchPrimaryAdmitted) != 0 {
+	if !c.canStagePrimaryBatchOverlay(batch) {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	staged, handled, _, err = c.tryStagePrimaryBatchOrdinaryOverlayLocked(batch, true)

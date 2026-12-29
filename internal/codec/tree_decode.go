@@ -7,28 +7,35 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// DecodeColumnInt64Into decodes an Int64 column into dst[:0], achieving
-// 0 B/op, 0 allocs/op warm when dst and sc are reused.
-func (f *TreeFrame) DecodeColumnInt64Into(dst []int64, colIdx int, sc *TreeDecodeScratch) ([]int64, error) {
-	if colIdx < 0 || colIdx >= len(f.cols) || f.cols[colIdx].kind != TreeInt64 {
-		return dst[:0], ErrTreeCorrupt
+func (f *TreeFrame) prepareScalarDecode(colIdx int, want TreeColKind, sc *TreeDecodeScratch) ([]byte, TreeStrategy, int, *TreeDecodeScratch, error) {
+	if colIdx < 0 || colIdx >= len(f.cols) || f.cols[colIdx].kind != want {
+		return nil, 0, 0, sc, ErrTreeCorrupt
 	}
 	if sc == nil {
 		sc = &TreeDecodeScratch{}
 	}
 	m := f.cols[colIdx]
-	pay := f.body[m.payloadOff : m.payloadOff+m.payloadLen]
-	n := int(f.rowCount)
+	return f.body[m.payloadOff : m.payloadOff+m.payloadLen], m.strategy, int(f.rowCount), sc, nil
+}
+
+// DecodeColumnInt64Into decodes an Int64 column into dst[:0], achieving
+// 0 B/op, 0 allocs/op warm when dst and sc are reused.
+func (f *TreeFrame) DecodeColumnInt64Into(dst []int64, colIdx int, sc *TreeDecodeScratch) ([]int64, error) {
+	pay, strategy, n, sc, err := f.prepareScalarDecode(colIdx, TreeInt64, sc)
+	if err != nil {
+		return dst[:0], err
+	}
+	m := f.cols[colIdx]
 	out := resizeScratch(dst, n)
-	if m.strategy == StratRaw || m.strategy == StratRANS {
-		raw, err := sc.decodeLE64(pay, m.strategy, n)
+	if strategy == StratRaw || strategy == StratRANS {
+		raw, err := sc.decodeLE64(pay, strategy, n)
 		if err != nil {
 			return out[:0], err
 		}
 		readInt64sLE(out, raw)
 		return out, nil
 	}
-	switch m.strategy {
+	switch strategy {
 	case StratFOR, StratFORRANS:
 		if err := sc.decodeFORInto(out, pay, n); err != nil {
 			return out[:0], err
@@ -216,25 +223,20 @@ func (sc *TreeDecodeScratch) decodeInt64DictRANSInto(out []int64, pay []byte, n 
 
 // DecodeColumnFloat64Into decodes a Float64 column bit-exact into dst[:0].
 func (f *TreeFrame) DecodeColumnFloat64Into(dst []float64, colIdx int, sc *TreeDecodeScratch) ([]float64, error) {
-	if colIdx < 0 || colIdx >= len(f.cols) || f.cols[colIdx].kind != TreeFloat64 {
-		return dst[:0], ErrTreeCorrupt
+	pay, strategy, n, sc, err := f.prepareScalarDecode(colIdx, TreeFloat64, sc)
+	if err != nil {
+		return dst[:0], err
 	}
-	if sc == nil {
-		sc = &TreeDecodeScratch{}
-	}
-	m := f.cols[colIdx]
-	pay := f.body[m.payloadOff : m.payloadOff+m.payloadLen]
-	n := int(f.rowCount)
 	out := resizeScratch(dst, n)
-	if m.strategy == StratRaw || m.strategy == StratRANS {
-		raw, err := sc.decodeLE64(pay, m.strategy, n)
+	if strategy == StratRaw || strategy == StratRANS {
+		raw, err := sc.decodeLE64(pay, strategy, n)
 		if err != nil {
 			return out[:0], err
 		}
 		readFloat64sLE(out, raw)
 		return out, nil
 	}
-	switch m.strategy {
+	switch strategy {
 	case StratDictRANS:
 		sc.p0Ints = resizeScratch(sc.p0Ints, n)
 		if err := sc.decodeInt64DictRANSInto(sc.p0Ints, pay, n); err != nil {

@@ -263,6 +263,23 @@ func finalizeVRP1(dst []byte, chunkCount uint32, totalCard uint64, dir, payload 
 	return binary.LittleEndian.AppendUint32(dst, crc)
 }
 
+func parseVRP1Header(src []byte) (dir, payload []byte, chunkCount uint32, totalCard uint64, err error) {
+	if len(src) < vrpHdrLen+vrpCRCLen {
+		return nil, nil, 0, 0, ErrVRP1Corrupt
+	}
+	payloadEnd := len(src) - vrpCRCLen
+	chunkCount = binary.LittleEndian.Uint32(src[8:12])
+	totalCard = binary.LittleEndian.Uint64(src[12:20])
+	if chunkCount > 65536 {
+		return nil, nil, 0, 0, ErrVRP1Corrupt
+	}
+	dirBytes := int(chunkCount) * vrpDirLen
+	if payloadEnd-vrpHdrLen < dirBytes {
+		return nil, nil, 0, 0, ErrVRP1Corrupt
+	}
+	return src[vrpHdrLen : vrpHdrLen+dirBytes], src[vrpHdrLen+dirBytes : payloadEnd], chunkCount, totalCard, nil
+}
+
 // OpenVRP1Into validates CRC32C, header, directory, and container invariants
 // strictly (fail-closed) and populates dst with zero heap allocations.
 func OpenVRP1Into(src []byte, dst *RoaringView) error {
@@ -278,17 +295,10 @@ func OpenVRP1Into(src []byte, dst *RoaringView) error {
 		src[4] != vrpVersion || src[5] != 0 || binary.LittleEndian.Uint16(src[6:8]) != 0 {
 		return ErrVRP1Corrupt
 	}
-	chunkCount := binary.LittleEndian.Uint32(src[8:12])
-	totalCard := binary.LittleEndian.Uint64(src[12:20])
-	if chunkCount > 65536 {
-		return ErrVRP1Corrupt
+	dir, payload, chunkCount, totalCard, err := parseVRP1Header(src)
+	if err != nil {
+		return err
 	}
-	dirBytes := int(chunkCount) * vrpDirLen
-	if payloadEnd-vrpHdrLen < dirBytes {
-		return ErrVRP1Corrupt
-	}
-	dir := src[vrpHdrLen : vrpHdrLen+dirBytes]
-	payload := src[vrpHdrLen+dirBytes : payloadEnd]
 	if uint64(len(payload)) > uint64(^uint32(0)) {
 		return ErrVRP1Corrupt
 	}
@@ -535,34 +545,36 @@ func rpBitmapAndCountScalar(a, b []byte) int {
 	return total
 }
 
-func rpBitmapAndIntoScalar(dst, a, b []byte) int {
+const (
+	rpScalarAnd = iota
+	rpScalarOr
+	rpScalarAndNot
+)
+
+func rpBitmapBinScalar(dst, a, b []byte, op int) int {
 	total := 0
 	for i := 0; i < vrpBmpBytes; i += 8 {
-		v := binary.LittleEndian.Uint64(a[i:]) & binary.LittleEndian.Uint64(b[i:])
+		va := binary.LittleEndian.Uint64(a[i:])
+		vb := binary.LittleEndian.Uint64(b[i:])
+		var v uint64
+		switch op {
+		case rpScalarAnd:
+			v = va & vb
+		case rpScalarOr:
+			v = va | vb
+		default:
+			v = va &^ vb
+		}
 		binary.LittleEndian.PutUint64(dst[i:], v)
 		total += bits.OnesCount64(v)
 	}
 	return total
 }
 
-func rpBitmapOrIntoScalar(dst, a, b []byte) int {
-	total := 0
-	for i := 0; i < vrpBmpBytes; i += 8 {
-		v := binary.LittleEndian.Uint64(a[i:]) | binary.LittleEndian.Uint64(b[i:])
-		binary.LittleEndian.PutUint64(dst[i:], v)
-		total += bits.OnesCount64(v)
-	}
-	return total
-}
-
+func rpBitmapAndIntoScalar(dst, a, b []byte) int { return rpBitmapBinScalar(dst, a, b, rpScalarAnd) }
+func rpBitmapOrIntoScalar(dst, a, b []byte) int  { return rpBitmapBinScalar(dst, a, b, rpScalarOr) }
 func rpBitmapAndNotIntoScalar(dst, a, b []byte) int {
-	total := 0
-	for i := 0; i < vrpBmpBytes; i += 8 {
-		v := binary.LittleEndian.Uint64(a[i:]) &^ binary.LittleEndian.Uint64(b[i:])
-		binary.LittleEndian.PutUint64(dst[i:], v)
-		total += bits.OnesCount64(v)
-	}
-	return total
+	return rpBitmapBinScalar(dst, a, b, rpScalarAndNot)
 }
 
 func rpBitmapAndAndNotIntoScalar(dstAnd, dstAndNot, a, b []byte) (int, int) {
@@ -622,7 +634,7 @@ func rpGallopU16(data []byte, pos, n int, target uint16) int {
 	return lo
 }
 
-func rpArrayAndCountScalar(a []byte, nA int, b []byte, nB int) int {
+func rpArrayAndBytesCore(dst []uint16, a []byte, nA int, b []byte, nB int, collect bool) ([]uint16, int) {
 	if nA > nB {
 		a, b = b, a
 		nA, nB = nB, nA
@@ -637,11 +649,14 @@ func rpArrayAndCountScalar(a []byte, nA int, b []byte, nB int) int {
 				break
 			}
 			if binary.LittleEndian.Uint16(b[pos*2:]) == va {
+				if collect {
+					dst = append(dst, va)
+				}
 				cnt++
 				pos++
 			}
 		}
-		return cnt
+		return dst, cnt
 	}
 	ia, ib := 0, 0
 	for ia < nA && ib < nB {
@@ -652,47 +667,23 @@ func rpArrayAndCountScalar(a []byte, nA int, b []byte, nB int) int {
 		} else if vb < va {
 			ib++
 		} else {
+			if collect {
+				dst = append(dst, va)
+			}
 			cnt++
 			ia++
 			ib++
 		}
 	}
+	return dst, cnt
+}
+
+func rpArrayAndCountScalar(a []byte, nA int, b []byte, nB int) int {
+	_, cnt := rpArrayAndBytesCore(nil, a, nA, b, nB, false)
 	return cnt
 }
 
 func rpArrayAndU16IntoScalar(dst []uint16, a []byte, nA int, b []byte, nB int) []uint16 {
-	if nA > nB {
-		a, b = b, a
-		nA, nB = nB, nA
-	}
-	if nA*8 < nB {
-		pos := 0
-		for i := range nA {
-			va := binary.LittleEndian.Uint16(a[i*2:])
-			pos = rpGallopU16(b, pos, nB, va)
-			if pos >= nB {
-				break
-			}
-			if binary.LittleEndian.Uint16(b[pos*2:]) == va {
-				dst = append(dst, va)
-				pos++
-			}
-		}
-		return dst
-	}
-	ia, ib := 0, 0
-	for ia < nA && ib < nB {
-		va := binary.LittleEndian.Uint16(a[ia*2:])
-		vb := binary.LittleEndian.Uint16(b[ib*2:])
-		if va < vb {
-			ia++
-		} else if vb < va {
-			ib++
-		} else {
-			dst = append(dst, va)
-			ia++
-			ib++
-		}
-	}
-	return dst
+	out, _ := rpArrayAndBytesCore(dst, a, nA, b, nB, true)
+	return out
 }

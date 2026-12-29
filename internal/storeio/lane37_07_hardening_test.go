@@ -111,26 +111,6 @@ func TestCommonPrimaryLeafWide4KiBNoPanic(t *testing.T) {
 	}
 }
 
-func TestAdmittedCommonPrimaryUnifiedLeafShortSlice(t *testing.T) {
-	var page [CommonPrimaryLeafNarrowBytes]byte
-	_, err := InitPage(page[:], PageHeader{
-		StoreID:       [16]byte{1},
-		Generation:    1,
-		LogicalID:     1,
-		PageSize:      CommonPrimaryLeafNarrowBytes,
-		PayloadLength: commonPrimaryLeafPayloadHeader,
-		Kind:          PagePrimaryLeaf,
-	})
-	if err != nil {
-		t.Fatalf("InitPage: %v", err)
-	}
-	page[PageHeaderSize+2] = byte(CommonPrimaryLeafUnified)
-	short := page[:PageHeaderSize+commonPrimaryLeafPayloadHeader]
-	if _, ok := AdmittedCommonPrimaryUnifiedLeaf(short, [16]byte{2}, 0, unifiedTestBounds()); ok {
-		t.Fatalf("expected false for slice shorter than PageSize")
-	}
-}
-
 func TestCompareNumberToIntTrailingExponentNoPanic(t *testing.T) {
 	for _, raw := range [][]byte{[]byte("1e"), []byte("1E"), []byte("-2.5e")} {
 		_ = compareNumberToInt(raw, 1)
@@ -338,14 +318,6 @@ func TestZoneMapIsNullNotNullMatchesRef(t *testing.T) {
 	if fmt.Sprint(gotNotNull) != fmt.Sprint(wantNotNull) {
 		t.Fatalf("NotNull mismatch: got %d want %d", len(gotNotNull), len(wantNotNull))
 	}
-}
-
-func FuzzOpenCommonPrimaryUnifiedLeaf(f *testing.F) {
-	f.Add([]byte{})
-	f.Add(make([]byte, CommonPrimaryLeafNarrowBytes))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _ = OpenCommonPrimaryUnifiedLeaf(data, [16]byte{1}, 0, PageRef{}, 1, unifiedTestBounds())
-	})
 }
 
 func FuzzOpenVRP1AndBSI(f *testing.F) {

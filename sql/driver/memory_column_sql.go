@@ -317,13 +317,6 @@ func (m *memoryRows) decodeInt64ColumnInto(col int, dst []int64) ([]int64, bool)
 	return m.columns.decodeInt64Into(col, m.first, m.count, dst)
 }
 
-func (m *memoryRows) decodeDictCodesU32Into(col int, dictDst [][]byte, codeDst []uint32) ([][]byte, []uint32, bool) {
-	if m == nil || m.columns == nil {
-		return dictDst, codeDst, false
-	}
-	return m.columns.decodeDictInto(col, m.count, dictDst, codeDst)
-}
-
 func (m *memoryRows) columnPoint(where *sqlast.Expr, args []any) (int, bool) {
 	if where == nil || where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq || where.Negated ||
 		where.Subquery != nil || where.RightPath != nil {

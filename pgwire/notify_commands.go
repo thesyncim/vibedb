@@ -322,33 +322,20 @@ func (s *scanner) parseChannelIdent() (string, error) {
 		return "", newError(sqlstateSyntaxError, "expected channel name")
 	}
 	if s.src[s.pos] == '"' {
-		var out strings.Builder
-		i := s.pos + 1
-		for i < len(s.src) {
-			if s.canceledAt(i) {
-				return "", s.cancelErr
-			}
-			if s.src[i] != '"' {
-				out.WriteByte(s.src[i])
-				i++
-				continue
-			}
-			if i+1 < len(s.src) && s.src[i+1] == '"' {
-				out.WriteByte('"')
-				i += 2
-				continue
-			}
-			s.pos = i + 1
-			name := out.String()
-			if name == "" {
-				return "", newError(sqlstateSyntaxError, "zero-length delimited identifier")
-			}
-			if strings.IndexByte(name, 0) >= 0 {
-				return "", newError(sqlstateInvalidParameterValue, "channel name must not contain NUL byte")
-			}
-			return name, nil
+		name, ok := s.readDoubleQuoted()
+		if s.cancelErr != nil {
+			return "", s.cancelErr
 		}
-		return "", newError(sqlstateSyntaxError, "unterminated quoted identifier")
+		if !ok {
+			return "", newError(sqlstateSyntaxError, "unterminated quoted identifier")
+		}
+		if name == "" {
+			return "", newError(sqlstateSyntaxError, "zero-length delimited identifier")
+		}
+		if strings.IndexByte(name, 0) >= 0 {
+			return "", newError(sqlstateInvalidParameterValue, "channel name must not contain NUL byte")
+		}
+		return name, nil
 	}
 	start := s.pos
 	first := s.src[s.pos]

@@ -1,7 +1,6 @@
 package query
 
 import (
-	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -9,9 +8,24 @@ import (
 	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
+func makeNullBitmap(n int, every int) []uint64 {
+	if every <= 0 {
+		return nil
+	}
+	bm := make([]uint64, (n+63)>>6)
+	for i := 0; i < n; i += every {
+		bm[i>>6] |= uint64(1) << uint(i&63)
+	}
+	return bm
+}
+
+func bitIsSet(bm []uint64, i int) bool {
+	return bm != nil && (bm[i>>6]>>(uint(i)&63))&1 != 0
+}
+
 func TestEddiesFilterParityAndReordering(t *testing.T) {
 	const morsels = 128
-	const totalRows = morsels * VecVMVectorLen
+	const totalRows = morsels * VecBatchSize
 	rng := rand.New(rand.NewPCG(31, 47))
 
 	colHash := make([]int64, totalRows)
@@ -27,30 +41,31 @@ func TestEddiesFilterParityAndReordering(t *testing.T) {
 	nullDict := makeNullBitmap(totalRows, 67)
 
 	// Deliberately bad static order:
-	//   pred 0: expensive HashMod, ~90% pass (mod 10 != 0 -> use mod 100 >= 0; wait mod 10 == 0 is 10% pass,
-	//           so use Rounds=16, mod=2 == 0 (~50% pass) vs cheap dict ~2% pass!)
+	//   pred 0: expensive HashMod, ~50% pass
+	//   pred 1: medium Range, ~50% pass
+	//   pred 2: cheap dict == 7, ~2% pass
 	preds := []EddiesPredicate{
-		{Kind: EddiesPredI64HashMod, ColIdx: 0, Rounds: 16, Imm: 2, Imm2: 0}, // pred 0: expensive ~50% pass
-		{Kind: EddiesPredI64Range, ColIdx: 1, Imm: 10, Imm2: 59},             // pred 1: medium ~50% pass
-		{Kind: EddiesPredDictEq, ColIdx: 0, Imm: 7},                          // pred 2: cheap ~2% pass
+		{Kind: EddiesPredI64HashMod, ColIdx: 0, Rounds: 16, Imm: 2, Imm2: 0},
+		{Kind: EddiesPredI64Range, ColIdx: 1, Imm: 10, Imm2: 59},
+		{Kind: EddiesPredDictEq, ColIdx: 0, Imm: 7},
 	}
 
 	ef := NewEddiesFilter(preds, EddiesReorderInterval)
-	out := make([]uint16, VecVMVectorLen)
+	out := make([]uint16, VecBatchSize)
 	var sub EddiesBatch
 	sub.I64 = make([][]int64, 2)
 	sub.U32 = make([][]uint32, 1)
 
 	for m := range morsels {
-		off := m * VecVMVectorLen
-		sub.I64[0] = colHash[off : off+VecVMVectorLen]
-		sub.I64[1] = colRange[off : off+VecVMVectorLen]
-		sub.U32[0] = colDict[off : off+VecVMVectorLen]
-		sub.Rows = VecVMVectorLen
+		off := m * VecBatchSize
+		sub.I64[0] = colHash[off : off+VecBatchSize]
+		sub.I64[1] = colRange[off : off+VecBatchSize]
+		sub.U32[0] = colDict[off : off+VecBatchSize]
+		sub.Rows = VecBatchSize
 		gotLen := ef.EvalMorsel(&sub, out)
 
 		var want []uint16
-		for i := range VecVMVectorLen {
+		for i := range VecBatchSize {
 			if eddiesHashWork(sub.I64[0][i], 16)%2 == 0 &&
 				sub.I64[1][i] >= 10 && sub.I64[1][i] <= 59 &&
 				sub.U32[0][i] == 7 {
@@ -105,7 +120,7 @@ func TestEddiesFilterParityAndReordering(t *testing.T) {
 }
 
 func TestEddiesFilterZeroAllocWarm(t *testing.T) {
-	const totalRows = 32 * VecVMVectorLen
+	const totalRows = 32 * VecBatchSize
 	col0 := make([]int64, totalRows)
 	col1 := make([]int64, totalRows)
 	colDict := make([]uint32, totalRows)
@@ -125,11 +140,11 @@ func TestEddiesFilterZeroAllocWarm(t *testing.T) {
 		U32:  [][]uint32{colDict},
 		Rows: totalRows,
 	}
-	out := make([]uint16, VecVMVectorLen)
+	out := make([]uint16, VecBatchSize)
 	sub := EddiesBatch{
-		I64:  [][]int64{col0[:VecVMVectorLen], col1[:VecVMVectorLen]},
-		U32:  [][]uint32{colDict[:VecVMVectorLen]},
-		Rows: VecVMVectorLen,
+		I64:  [][]int64{col0[:VecBatchSize], col1[:VecBatchSize]},
+		U32:  [][]uint32{colDict[:VecBatchSize]},
+		Rows: VecBatchSize,
 	}
 	// Warm up once.
 	ef.EvalAllMorsels(batch, nil)
@@ -148,156 +163,11 @@ func TestEddiesFilterZeroAllocWarm(t *testing.T) {
 	}
 }
 
-func TestAdaptiveGroupByDenseAndPromotionParity(t *testing.T) {
-	rng := rand.New(rand.NewPCG(5, 6))
-
-	// 1. Dense [0, 1024) stays direct.
-	g := NewAdaptiveInt64GroupBy(2048, true)
-	keys := make([]int64, 8192)
-	vals := make([]int64, 8192)
-	for i := range keys {
-		keys[i] = int64(rng.IntN(1024))
-		vals[i] = int64(rng.IntN(1000) - 500)
-	}
-	g.AddInt64Batch(keys, vals, nil)
-	if g.Mode() != AdaptiveGroupModeDirect || g.Promotions() != 0 {
-		t.Fatalf("dense [0,1024): mode=%d promotions=%d, want Direct/0", g.Mode(), g.Promotions())
-	}
-	assertGroupParity(t, g, keys, vals, nil, nil)
-
-	// 2. Offset dense [1_000_000, 1_001_500) anchored at 1_000_000 stays direct.
-	g.Reset()
-	for i := range keys {
-		keys[i] = 1_000_000 + int64(rng.IntN(1500))
-	}
-	keys[0] = 1_000_000
-	g.AddInt64Batch(keys, vals, nil)
-	if g.Mode() != AdaptiveGroupModeDirect || g.Promotions() != 0 {
-		t.Fatalf("offset dense: mode=%d promotions=%d, want Direct/0", g.Mode(), g.Promotions())
-	}
-	assertGroupParity(t, g, keys, vals, nil, nil)
-
-	// 3. Mid-query promotion (dense prefix + sparse/extreme keys including MinInt64/MaxInt64).
-	g.Reset()
-	mixKeys := make([]int64, 16384)
-	mixVals := make([]int64, 16384)
-	for i := range mixKeys {
-		if i < 4096 {
-			mixKeys[i] = int64(rng.IntN(500))
-		} else {
-			mixKeys[i] = int64(rng.IntN(100000) - 50000)
-		}
-		mixVals[i] = int64(rng.IntN(2000) - 1000)
-	}
-	mixKeys[9000] = math.MinInt64
-	mixKeys[9001] = math.MaxInt64
-	g.AddInt64Batch(mixKeys[:2048], mixVals[:2048], nil)
-	if g.Mode() != AdaptiveGroupModeDirect {
-		t.Fatalf("expected Direct before expansion, got %d", g.Mode())
-	}
-	g.AddInt64Batch(mixKeys[2048:], mixVals[2048:], nil)
-	if g.Mode() != AdaptiveGroupModeSwiss || g.Promotions() != 1 {
-		t.Fatalf("expected Swiss/1 after expansion, got mode=%d promotions=%d", g.Mode(), g.Promotions())
-	}
-	assertGroupParity(t, g, mixKeys, mixVals, nil, nil)
-
-	// 4. Nullable mid-batch promotion parity (with key nulls, val nulls, and sel vector).
-	g.Reset()
-	kn := makeNullBitmap(len(mixKeys), 17)
-	vn := makeNullBitmap(len(mixKeys), 23)
-	sel := make([]uint16, 0, 5000)
-	for i := 0; i < len(mixKeys); i += 3 {
-		sel = append(sel, uint16(i))
-	}
-	g.AddInt64BatchNullable(mixKeys, mixVals, kn, vn, sel)
-	if g.Mode() != AdaptiveGroupModeSwiss {
-		t.Fatalf("expected Swiss after nullable expansion, got %d", g.Mode())
-	}
-	assertGroupParity(t, g, mixKeys, mixVals, kn, vn, sel...)
-
-	// 5. Reset returns to Direct while preserving swiss slab for zero-alloc reuse.
-	g.Reset()
-	if g.Mode() != AdaptiveGroupModeDirect || g.Len() != 0 {
-		t.Fatalf("after Reset: mode=%d len=%d, want Direct/0", g.Mode(), g.Len())
-	}
-	g.AddInt64Batch(keys, vals, nil)
-	if g.Mode() != AdaptiveGroupModeDirect {
-		t.Fatalf("dense query after Reset should stay Direct, got %d", g.Mode())
-	}
-	assertGroupParity(t, g, keys, vals, nil, nil)
-}
-
-func assertGroupParity(t *testing.T, g *AdaptiveInt64GroupBy, keys, vals []int64, keyNulls, valNulls []uint64, sel ...uint16) {
-	t.Helper()
-	swissRef := NewSwissInt64Agg(1024, g.trackMM)
-	if len(sel) == 0 && keyNulls == nil && valNulls == nil {
-		swissRef.AddInt64Batch(keys, vals, nil)
-	} else {
-		var sel32 []uint32
-		if len(sel) > 0 {
-			sel32 = make([]uint32, len(sel))
-			for i, r := range sel {
-				sel32[i] = uint32(r)
-			}
-		}
-		swissRef.AddInt64BatchNullable(keys, vals, keyNulls, valNulls, sel32)
-	}
-	if g.Len() != swissRef.Len() {
-		t.Fatalf("Len mismatch: got %d, want %d", g.Len(), swissRef.Len())
-	}
-	swissRef.ForEachInt64(func(k int64, want SwissAgg) {
-		got, ok := g.LookupInt64(k)
-		if !ok || got != want {
-			t.Fatalf("key %d: got (%+v,%v), want (%+v,true)", k, got, ok, want)
-		}
-	})
-	wantNull, wantNullOK := swissRef.LookupNull()
-	gotNull, gotNullOK := g.LookupNull()
-	if gotNullOK != wantNullOK || gotNull != wantNull {
-		t.Fatalf("NULL group: got (%+v,%v), want (%+v,%v)", gotNull, gotNullOK, wantNull, wantNullOK)
-	}
-}
-
-func TestAdaptiveGroupByZeroAllocWarm(t *testing.T) {
-	const n = 8192
-	denseKeys := make([]int64, n)
-	sparseKeys := make([]int64, n)
-	vals := make([]int64, n)
-	for i := range n {
-		denseKeys[i] = int64(i % 1024)
-		sparseKeys[i] = int64((i * 97) % 16384)
-		vals[i] = int64(i)
-	}
-	g := NewAdaptiveInt64GroupBy(2048, false)
-	// Warm dense.
-	g.AddInt64Batch(denseKeys, vals, nil)
-	allocsDense := alloctest.PerRun(100, func() {
-		g.Reset()
-		g.AddInt64Batch(denseKeys, vals, nil)
-	})
-	if allocsDense != 0 {
-		t.Fatalf("dense allocated %.2f allocs/run, want 0.00", allocsDense)
-	}
-	// Warm promoted sparse (first run allocates Swiss slab once; subsequent runs must be 0 B/0).
-	g.Reset()
-	g.AddInt64Batch(sparseKeys, vals, nil)
-	if g.Mode() != AdaptiveGroupModeSwiss {
-		t.Fatalf("expected Swiss promotion for sparse keys")
-	}
-	allocsPromoted := alloctest.PerRun(100, func() {
-		g.Reset()
-		g.AddInt64Batch(sparseKeys, vals, nil)
-	})
-	if allocsPromoted != 0 {
-		t.Fatalf("promoted sparse allocated %.2f allocs/run, want 0.00", allocsPromoted)
-	}
-}
-
 var morselBenchSink uint64
 
 func BenchmarkEddiesPredicateReorder(b *testing.B) {
 	const morsels = 128
-	const totalRows = morsels * VecVMVectorLen // 131,072 rows
+	const totalRows = morsels * VecBatchSize // 131,072 rows
 	rng := rand.New(rand.NewPCG(101, 202))
 	colHash := make([]int64, totalRows)
 	colRange := make([]int64, totalRows)
@@ -338,64 +208,4 @@ func BenchmarkEddiesPredicateReorder(b *testing.B) {
 	runBench("StaticBadOrder", NewEddiesFilter(badPreds, 1<<30))
 	runBench("AdaptiveEddies16", NewEddiesFilter(badPreds, EddiesReorderInterval))
 	runBench("OracleOptimalOrder", NewEddiesFilter(optPreds, 1<<30))
-}
-
-func BenchmarkAdaptiveGroupBy(b *testing.B) {
-	const totalRows = 1 << 16 // 65,536 rows
-	rng := rand.New(rand.NewPCG(303, 404))
-	vals := make([]int64, totalRows)
-	dense256 := make([]int64, totalRows)
-	dense2048 := make([]int64, totalRows)
-	sparse64k := make([]int64, totalRows)
-	skewed := make([]int64, totalRows)
-	for i := range totalRows {
-		vals[i] = int64(rng.IntN(1000))
-		dense256[i] = int64(rng.IntN(256))
-		dense2048[i] = int64(rng.IntN(2048))
-		sparse64k[i] = int64(rng.IntN(65536))
-		if rng.IntN(10) < 9 {
-			skewed[i] = int64(rng.IntN(16)) // 90% hot keys
-		} else {
-			skewed[i] = int64(rng.IntN(100000)) // 10% sparse tail triggers promotion
-		}
-	}
-
-	for _, tc := range []struct {
-		name string
-		keys []int64
-	}{
-		{"dense256", dense256},
-		{"dense2048", dense2048},
-		{"sparse65536", sparse64k},
-		{"skewed100k", skewed},
-	} {
-		ag := NewAdaptiveInt64GroupBy(2048, false)
-		sw := NewSwissInt64Agg(2048, false)
-		// Pre-warm both so benchmarks measure steady-state execution.
-		ag.AddInt64Batch(tc.keys, vals, nil)
-		sw.AddInt64Batch(tc.keys, vals, nil)
-
-		b.Run(tc.name+"/Adaptive", func(b *testing.B) {
-			b.ResetTimer()
-			for range b.N {
-				ag.Reset()
-				ag.AddInt64Batch(tc.keys, vals, nil)
-				morselBenchSink = uint64(ag.Len())
-			}
-			el := b.Elapsed().Seconds()
-			b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
-			b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
-		})
-		b.Run(tc.name+"/SwissTable", func(b *testing.B) {
-			b.ResetTimer()
-			for range b.N {
-				sw.Reset()
-				sw.AddInt64Batch(tc.keys, vals, nil)
-				morselBenchSink = uint64(sw.Len())
-			}
-			el := b.Elapsed().Seconds()
-			b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
-			b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
-		})
-	}
 }

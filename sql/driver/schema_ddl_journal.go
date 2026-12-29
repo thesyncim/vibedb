@@ -29,13 +29,7 @@ var schemaDDLJournalDomain = []byte("vibedb/schema-ddl-build/1\x00")
 // their current applied index: that would certify stale target rows after a
 // concurrent source write. The caller serializes this read with build/prepare.
 func (a *ReplicatedApply) ReplicatedSchemaDDLSourceApplied(raw []byte) (uint64, bool, error) {
-	if a == nil || a.database == nil {
-		return 0, false, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	err := a.checkLocked()
-	directory := a.database.dataDir
-	a.database.mu.RUnlock()
+	directory, err := a.checkAndReadDataDir()
 	if err != nil {
 		return 0, false, err
 	}
@@ -86,16 +80,40 @@ type ReplicatedSchemaDDLBuildRecord struct {
 // current authenticated group state and supply the current relation manifest.
 // This is the recovery primitive for a target that outlives source-image
 // reclamation; it never grants prepare or serving authority.
-func (a *ReplicatedApply) ObserveRetainedReplicatedSchemaDDLBuild(
-	operation [32]byte,
-) (ReplicatedSchemaDDLBuildRecord, bool, error) {
-	if a == nil || a.database == nil || operation == ([32]byte{}) {
-		return ReplicatedSchemaDDLBuildRecord{}, false, ErrReplicatedApplyClosed
+func (a *ReplicatedApply) checkAndReadDataDir() (string, error) {
+	if a == nil || a.database == nil {
+		return "", ErrReplicatedApplyClosed
 	}
 	a.database.mu.RLock()
 	err := a.checkLocked()
 	directory := a.database.dataDir
 	a.database.mu.RUnlock()
+	return directory, err
+}
+
+func readReadySchemaDDLBuild(directory string, operation [32]byte) (schemaDDLBuildRecord, bool, error) {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return schemaDDLBuildRecord{}, false, err
+	}
+	defer root.Close()
+	record, found, err := readSchemaDDLBuildRecord(root)
+	if err != nil || !found || record.Operation != operation {
+		return schemaDDLBuildRecord{}, false, err
+	}
+	if !record.Ready || record.Target.NoOp {
+		return schemaDDLBuildRecord{}, false, ErrReplicatedSchemaDDLConflict
+	}
+	return record, true, nil
+}
+
+func (a *ReplicatedApply) ObserveRetainedReplicatedSchemaDDLBuild(
+	operation [32]byte,
+) (ReplicatedSchemaDDLBuildRecord, bool, error) {
+	if operation == ([32]byte{}) {
+		return ReplicatedSchemaDDLBuildRecord{}, false, ErrReplicatedApplyClosed
+	}
+	directory, err := a.checkAndReadDataDir()
 	if err != nil {
 		return ReplicatedSchemaDDLBuildRecord{}, false, err
 	}
@@ -118,18 +136,9 @@ func ObserveStoppedReplicatedSchemaDDLBuild(
 func observeRetainedSchemaDDLBuild(
 	directory string, operation [32]byte,
 ) (ReplicatedSchemaDDLBuildRecord, bool, error) {
-	var result ReplicatedSchemaDDLBuildRecord
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return result, false, err
-	}
-	defer root.Close()
-	record, found, err := readSchemaDDLBuildRecord(root)
-	if err != nil || !found || record.Operation != operation {
-		return result, false, err
-	}
-	if !record.Ready || record.Target.NoOp {
-		return result, false, ErrReplicatedSchemaDDLConflict
+	record, found, err := readReadySchemaDDLBuild(directory, operation)
+	if err != nil || !found {
+		return ReplicatedSchemaDDLBuildRecord{}, false, err
 	}
 	return ReplicatedSchemaDDLBuildRecord{
 		Operation: operation, SourceApplied: record.Applied,
@@ -158,17 +167,9 @@ func (a *ReplicatedApply) ObserveJournaledReplicatedSchemaDDLBuild(
 	if err != nil {
 		return result, false, err
 	}
-	root, err := os.OpenRoot(directory)
-	if err != nil {
+	record, found, err := readReadySchemaDDLBuild(directory, operation)
+	if err != nil || !found {
 		return result, false, err
-	}
-	defer root.Close()
-	record, found, err := readSchemaDDLBuildRecord(root)
-	if err != nil || !found || record.Operation != operation {
-		return result, false, err
-	}
-	if !record.Ready || record.Target.NoOp {
-		return result, false, ErrReplicatedSchemaDDLConflict
 	}
 	var candidates [][]byte
 	if origin, selected, readErr := readSchemaLineageFile(directory, replicatedSchemaOriginName, maxCatalogBytes); readErr != nil {

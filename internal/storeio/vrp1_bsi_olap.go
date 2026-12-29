@@ -50,24 +50,8 @@ func (v *BSIView) Kth(mask *RoaringView, k uint64, sc *BSIScratch) (val int64, o
 		if rem < zeros {
 			// k-th smallest has bit b == 0.
 			if withB > 0 {
-				if useA {
-					sc.ppA, err = AndNotInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vA
-				} else {
-					sc.ppB, err = AndNotInto(sc.ppB[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vB
+				if cur, err = sc.pingPong(useA, cur, &v.slices[b], vrpOpAndNot); err != nil {
+					return 0, false, err
 				}
 				useA = !useA
 			}
@@ -76,24 +60,8 @@ func (v *BSIView) Kth(mask *RoaringView, k uint64, sc *BSIScratch) (val int64, o
 			rem -= zeros
 			u |= uint64(1) << uint(b)
 			if zeros > 0 {
-				if useA {
-					sc.ppA, err = AndInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vA
-				} else {
-					sc.ppB, err = AndInto(sc.ppB[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vB
+				if cur, err = sc.pingPong(useA, cur, &v.slices[b], vrpOpAnd); err != nil {
+					return 0, false, err
 				}
 				useA = !useA
 			}
@@ -144,16 +112,7 @@ func (v *BSIView) InSortedInto(dst []byte, sortedValues []int64, mask *RoaringVi
 	if v == nil || v.ebm.Count() == 0 || len(sortedValues) == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
-	keys := sc.inKeys[:0]
-	for i, val := range sortedValues {
-		if i > 0 && val == sortedValues[i-1] {
-			continue
-		}
-		if val < v.minVal || val > v.maxVal {
-			continue
-		}
-		keys = append(keys, uint64(val)-uint64(v.minVal))
-	}
+	keys := appendMappedInKeys(sc.inKeys, sortedValues, v.minVal, v.maxVal, true)
 	sc.inKeys = keys
 	if len(keys) == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
@@ -176,8 +135,8 @@ func (v *BSIView) InSortedInto(dst []byte, sortedValues []int64, mask *RoaringVi
 			return nil
 		}
 		if acc == nil {
-			sc.inAccA = append(sc.inAccA[:0], leaf.Raw()...)
-			if err := openVRP1TrustedInto(sc.inAccA, &sc.vInAccA); err != nil {
+			var err error
+			if sc.inAccA, err = setTrustedVRP1(sc.inAccA, &sc.vInAccA, leaf.Raw()); err != nil {
 				return err
 			}
 			acc = &sc.vInAccA
@@ -186,23 +145,12 @@ func (v *BSIView) InSortedInto(dst []byte, sortedValues []int64, mask *RoaringVi
 		}
 		var err error
 		if useAccA {
-			sc.inAccA, err = OrInto(sc.inAccA[:0], acc, leaf, &sc.rp)
-			if err != nil {
-				return err
-			}
-			if err := openVRP1TrustedInto(sc.inAccA, &sc.vInAccA); err != nil {
-				return err
-			}
-			acc = &sc.vInAccA
+			acc, err = sc.applyVRP1Op(&sc.inAccA, &sc.vInAccA, acc, leaf, vrpOpOr)
 		} else {
-			sc.inAccB, err = OrInto(sc.inAccB[:0], acc, leaf, &sc.rp)
-			if err != nil {
-				return err
-			}
-			if err := openVRP1TrustedInto(sc.inAccB, &sc.vInAccB); err != nil {
-				return err
-			}
-			acc = &sc.vInAccB
+			acc, err = sc.applyVRP1Op(&sc.inAccB, &sc.vInAccB, acc, leaf, vrpOpOr)
+		}
+		if err != nil {
+			return err
 		}
 		useAccA = !useAccA
 		return nil
@@ -224,18 +172,7 @@ func (v *BSIView) inRecurse(keys []uint64, cur *RoaringView, b int, sc *BSIScrat
 	if b < 0 {
 		return addLeaf(cur)
 	}
-	bit := uint64(1) << uint(b)
-	// Binary search split between keys with bit b == 0 and bit b == 1.
-	lo, hi := 0, len(keys)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if keys[mid]&bit == 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	mid := lo
+	mid := splitKeysByBit(keys, b)
 
 	// Compute bit-b intersection count once when either branch needs it.
 	var withB uint64
@@ -243,43 +180,29 @@ func (v *BSIView) inRecurse(keys []uint64, cur *RoaringView, b int, sc *BSIScrat
 		withB = CountAnd(cur, &v.slices[b])
 	}
 	// Left branch: bit b == 0.
-	if mid > 0 {
-		if withB < cur.Count() {
-			next := cur
-			if withB > 0 {
-				var err error
-				sc.levelBuf[b], err = AndNotInto(sc.levelBuf[b][:0], cur, &v.slices[b], &sc.rp)
-				if err != nil {
-					return err
-				}
-				if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
-					return err
-				}
-				next = &sc.levelView[b]
-			}
-			if err := v.inRecurse(keys[:mid], next, b-1, sc, addLeaf); err != nil {
+	if mid > 0 && withB < cur.Count() {
+		next := cur
+		if withB > 0 {
+			var err error
+			if next, err = sc.splitLevelBit(cur, b, &v.slices[b], false); err != nil {
 				return err
 			}
 		}
+		if err := v.inRecurse(keys[:mid], next, b-1, sc, addLeaf); err != nil {
+			return err
+		}
 	}
 	// Right branch: bit b == 1.
-	if mid < len(keys) {
-		if withB > 0 {
-			next := cur
-			if withB < cur.Count() {
-				var err error
-				sc.levelBuf[b], err = AndInto(sc.levelBuf[b][:0], cur, &v.slices[b], &sc.rp)
-				if err != nil {
-					return err
-				}
-				if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
-					return err
-				}
-				next = &sc.levelView[b]
-			}
-			if err := v.inRecurse(keys[mid:], next, b-1, sc, addLeaf); err != nil {
+	if mid < len(keys) && withB > 0 {
+		next := cur
+		if withB < cur.Count() {
+			var err error
+			if next, err = sc.splitLevelBit(cur, b, &v.slices[b], true); err != nil {
 				return err
 			}
+		}
+		if err := v.inRecurse(keys[mid:], next, b-1, sc, addLeaf); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -305,15 +228,8 @@ func (v *BSIView) GroupByCountSum(
 	var err error
 	if mask == nil {
 		root = &v.ebm
-	} else {
-		sc.groupTmp, err = AndInto(sc.groupTmp[:0], &v.ebm, mask, &sc.rp)
-		if err != nil {
-			return err
-		}
-		if err := openVRP1TrustedInto(sc.groupTmp, &sc.groupV); err != nil {
-			return err
-		}
-		root = &sc.groupV
+	} else if root, err = sc.applyVRP1Op(&sc.groupTmp, &sc.groupV, &v.ebm, mask, vrpOpAnd); err != nil {
+		return err
 	}
 	if root.Count() == 0 {
 		return nil
@@ -364,14 +280,9 @@ func (v *BSIView) groupRecurse(
 		next := cur
 		if withB > 0 {
 			var err error
-			sc.levelBuf[b], err = AndNotInto(sc.levelBuf[b][:0], cur, &v.slices[b], &sc.rp)
-			if err != nil {
+			if next, err = sc.splitLevelBit(cur, b, &v.slices[b], false); err != nil {
 				return false, err
 			}
-			if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
-				return false, err
-			}
-			next = &sc.levelView[b]
 		}
 		cont, err := v.groupRecurse(next, prefix, b-1, agg, sc, emit)
 		if err != nil || !cont {
@@ -383,14 +294,9 @@ func (v *BSIView) groupRecurse(
 		next := cur
 		if withB < curCnt {
 			var err error
-			sc.levelBuf[b], err = AndInto(sc.levelBuf[b][:0], cur, &v.slices[b], &sc.rp)
-			if err != nil {
+			if next, err = sc.splitLevelBit(cur, b, &v.slices[b], true); err != nil {
 				return false, err
 			}
-			if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
-				return false, err
-			}
-			next = &sc.levelView[b]
 		}
 		cont, err := v.groupRecurse(next, prefix|(uint64(1)<<uint(b)), b-1, agg, sc, emit)
 		if err != nil || !cont {

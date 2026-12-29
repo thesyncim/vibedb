@@ -27,6 +27,42 @@ func (r GenerationMigrationExactRunRegion) RefAt(page uint64) (PageRef, bool) {
 	return ref, true
 }
 
+func (r *GenerationMigrationExactRunRegion) appendContiguous(ref PageRef, label string) error {
+	if r.Pages == 0 {
+		r.First = ref
+	} else {
+		want := r.First
+		if r.Pages > (^uint64(0)-want.Offset)/uint64(want.Length) ||
+			r.Pages > ^uint64(0)-want.LogicalID {
+			return fmt.Errorf("%w: %s overflow", ErrInvalidWrite, label)
+		}
+		want.Offset += r.Pages * uint64(want.Length)
+		want.LogicalID += r.Pages
+		if ref != want {
+			return fmt.Errorf("%w: non-contiguous %s", ErrInvalidWrite, label)
+		}
+	}
+	r.Pages++
+	return nil
+}
+
+func exactRunPageEnd(records []GenerationMigrationExactRunRecord, first, limit int) (int, error) {
+	payloadBytes := generationMigrationExactRunHeaderBytes
+	last := first
+	for last < len(records) {
+		next := generationMigrationExactRunRecordBytes + len(records[last].Key)
+		if payloadBytes+next > limit {
+			break
+		}
+		payloadBytes += next
+		last++
+	}
+	if last == first {
+		return 0, fmt.Errorf("%w: exact run page progress", ErrInvalidWrite)
+	}
+	return last, nil
+}
+
 // GenerationMigrationExactRunBuilder bounds the unsorted ingestion window by
 // both descriptors and canonical-key bytes. A full window is sorted and
 // coalesced into one same-file run before its memory is reused.
@@ -108,20 +144,12 @@ func (b *GenerationMigrationExactRunBuilder) flush() error {
 		out++
 	}
 	b.records = b.records[:out]
+	limit := int(b.pageBytes) - PageHeaderSize - PageTrailerSize
 	pages := uint64(0)
 	for first := 0; first < len(b.records); {
-		payloadBytes := generationMigrationExactRunHeaderBytes
-		last := first
-		for last < len(b.records) {
-			next := generationMigrationExactRunRecordBytes + len(b.records[last].Key)
-			if payloadBytes+next > int(b.pageBytes)-PageHeaderSize-PageTrailerSize {
-				break
-			}
-			payloadBytes += next
-			last++
-		}
-		if last == first {
-			return fmt.Errorf("%w: exact run page progress", ErrInvalidWrite)
+		last, err := exactRunPageEnd(b.records, first, limit)
+		if err != nil {
+			return err
 		}
 		pages++
 		first = last
@@ -133,18 +161,9 @@ func (b *GenerationMigrationExactRunBuilder) flush() error {
 	}
 	var emitted GenerationMigrationExactRunRegion
 	for first, ordinal := 0, uint32(0); first < len(b.records); ordinal++ {
-		payloadBytes := generationMigrationExactRunHeaderBytes
-		last := first
-		for last < len(b.records) {
-			next := generationMigrationExactRunRecordBytes + len(b.records[last].Key)
-			if payloadBytes+next > int(b.pageBytes)-PageHeaderSize-PageTrailerSize {
-				break
-			}
-			payloadBytes += next
-			last++
-		}
-		if last == first {
-			return fmt.Errorf("%w: exact run page progress", ErrInvalidWrite)
+		last, err := exactRunPageEnd(b.records, first, limit)
+		if err != nil {
+			return err
 		}
 		page, err := b.sink.AllocatePage(PageMigrationExactRun, b.pageBytes, 0)
 		if err != nil {
@@ -155,19 +174,8 @@ func (b *GenerationMigrationExactRunBuilder) flush() error {
 		if b.runSink != nil {
 			region = &emitted
 		}
-		if region.Pages == 0 {
-			region.First = ref
-		} else {
-			want := region.First
-			if region.Pages > (^uint64(0)-want.Offset)/uint64(want.Length) ||
-				region.Pages > ^uint64(0)-want.LogicalID {
-				return fmt.Errorf("%w: exact run region overflow", ErrInvalidWrite)
-			}
-			want.Offset += region.Pages * uint64(want.Length)
-			want.LogicalID += region.Pages
-			if ref != want {
-				return fmt.Errorf("%w: non-contiguous exact run", ErrInvalidWrite)
-			}
+		if err := region.appendContiguous(ref, "exact run"); err != nil {
+			return err
 		}
 		if _, err := EncodeGenerationMigrationExactRunPage(page.Bytes(), b.sink.StoreIdentity(), b.sink.BuildGeneration(), ref.LogicalID, b.nextRunID, ordinal, last == len(b.records), b.records[first:last]); err != nil {
 			return err
@@ -175,7 +183,6 @@ func (b *GenerationMigrationExactRunBuilder) flush() error {
 		if err := page.Stage(); err != nil {
 			return err
 		}
-		region.Pages++
 		first = last
 	}
 	if b.runSink != nil {

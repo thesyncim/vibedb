@@ -88,28 +88,3 @@ func TestUnifiedPathSpanOf(t *testing.T) {
 		t.Fatal("invalid pointer escape must be rejected")
 	}
 }
-
-// encodeUnifiedTestBench is encodeUnifiedTestLeaf for benchmarks.
-func encodeUnifiedTestBench(
-	b *testing.B, records []CommonPrimaryLeafRecord,
-) ([]byte, int) {
-	b.Helper()
-	storeID := unifiedTestStoreID()
-	builder := NewUnifiedPrimaryLeafBuilder()
-	count, extent, err := builder.planLeaf(storeID, records)
-	if err != nil {
-		b.Fatal(err)
-	}
-	dst := make([]byte, extent)
-	page, err := EncodeCommonPrimaryUnifiedLeaf(
-		dst,
-		CommonPrimaryLeafHeader{
-			StoreID: storeID, Generation: 1, Bucket: 0, PageSize: uint32(extent),
-		},
-		storeID, records[:count], unifiedTestBounds(), builder,
-	)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return page, count
-}

@@ -21,9 +21,7 @@ func (c *Table) rebuildPrimaryExactLocked() error {
 	fresh.recordLimit, fresh.baseGen = stale.recordLimit, state.root.Generation
 	collectors := make([]exactBulkTermCollector, len(stale.exact))
 	live := make([]primaryExactProbeTile, 0, 4*router.Len())
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID, AllocationQuantum: state.root.PageSize,
-	}
+	bounds := c.primaryLeafBounds(state)
 	work := new(structuralPostingScratch)
 	for rank := range router.Len() {
 		route, ok := router.RouteAtRank(rank)
@@ -91,14 +89,7 @@ func (c *Table) supersedeLazyExactLocked(stale, fresh *primaryExactEpoch) error 
 		fresh.inheritSuperseded(stale)
 		return nil
 	}
-	lease, err := c.cache.Acquire(stale.lazy.state.root.ExactIndexRoot)
-	if err != nil {
-		return err
-	}
-	root, err := storeio.OpenPrimaryExactRootPage(
-		lease.Page(), stale.lazy.state.root.ExactIndexRoot, stale.lazy.bounds,
-	)
-	lease.Release()
+	root, err := c.openPrimaryExactRoot(stale.lazy.state, stale.lazy.bounds)
 	if err != nil {
 		return err
 	}

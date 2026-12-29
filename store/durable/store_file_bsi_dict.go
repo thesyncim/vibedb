@@ -4,12 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
-	"unicode/utf16"
-	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -20,7 +16,6 @@ const (
 	tableDictBSIMagic3 = '1'
 	tableDictBSIVer    = 1
 	tableDictBSIHdrLen = 80
-	tableDictBSICRCLen = 4
 )
 
 var (
@@ -125,86 +120,71 @@ func parseStrictJSONString(raw []byte) (val []byte, ok, isNull bool) {
 	if !hasEscape {
 		return inner, true, false
 	}
-	out, ok := unescapeStrictJSONString(inner)
+	out, ok := storeio.UnescapeJSONStringInto(inner, make([]byte, 0, len(inner)), true)
 	if !ok {
 		return nil, false, false
 	}
 	return out, true, false
 }
 
-func parseHex4(b []byte) (rune, bool) {
-	if len(b) < 4 {
-		return 0, false
-	}
-	var v rune
-	for i := range 4 {
-		c := b[i]
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= rune(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= rune(c - 'a' + 10)
-		case c >= 'A' && c <= 'F':
-			v |= rune(c - 'A' + 10)
-		default:
-			return 0, false
+func visitSidecarStringBlock(cb *storeio.ColumnBlock, rows int, record func(val []byte, isNull bool) bool) bool {
+	switch cb.Kind {
+	case storeio.ColumnBlockMissing:
+		for range rows {
+			if !record(nil, true) {
+				return true
+			}
 		}
-	}
-	return v, true
-}
-
-func unescapeStrictJSONString(inner []byte) ([]byte, bool) {
-	out := make([]byte, 0, len(inner))
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c < 0x20 {
-			return nil, false
-		}
-		if c != '\\' {
-			out = append(out, c)
-			continue
-		}
-		i++
-		if i >= len(inner) {
-			return nil, false
-		}
-		switch inner[i] {
-		case '"', '\\', '/':
-			out = append(out, inner[i])
-		case 'b':
-			out = append(out, '\b')
-		case 'f':
-			out = append(out, '\f')
-		case 'n':
-			out = append(out, '\n')
-		case 'r':
-			out = append(out, '\r')
-		case 't':
-			out = append(out, '\t')
-		case 'u':
-			r1, ok := parseHex4(inner[i+1:])
+		return true
+	case storeio.ColumnBlockDict:
+		decoded := make([][]byte, len(cb.Entries))
+		isNullEntry := make([]bool, len(cb.Entries))
+		for ei, raw := range cb.Entries {
+			v, ok, isNull := parseStrictJSONString(raw)
 			if !ok {
-				return nil, false
+				return false
 			}
-			i += 4
-			if utf16.IsSurrogate(r1) {
-				if !utf16.IsSurrogate(r1) || r1 >= 0xdc00 || i+6 >= len(inner) || inner[i+1] != '\\' || inner[i+2] != 'u' {
-					return nil, false
-				}
-				r2, ok := parseHex4(inner[i+3:])
-				if !ok || r2 < 0xdc00 || r2 > 0xdfff {
-					return nil, false
-				}
-				i += 6
-				r1 = utf16.DecodeRune(r1, r2)
-			}
-			out = utf8.AppendRune(out, r1)
-		default:
-			return nil, false
+			decoded[ei] = v
+			isNullEntry[ei] = isNull
 		}
+		vi := 0
+		for r := range rows {
+			if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+				if !record(nil, true) {
+					return true
+				}
+				continue
+			}
+			code := cb.Codes[vi]
+			vi++
+			if !record(decoded[code], isNullEntry[code]) {
+				return true
+			}
+		}
+		return true
+	case storeio.ColumnBlockJSON:
+		vi := 0
+		for r := range rows {
+			if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+				if !record(nil, true) {
+					return true
+				}
+				continue
+			}
+			sp := cb.Spans[vi]
+			vi++
+			v, ok, isNull := parseStrictJSONString(cb.Data[sp.Start:sp.End])
+			if !ok {
+				return false
+			}
+			if !record(v, isNull) {
+				return true
+			}
+		}
+		return true
+	default:
+		return false
 	}
-	return out, true
 }
 
 // BuildTableDictBSI scans s once sequentially via VisitColumnBlocks and builds
@@ -212,212 +192,105 @@ func unescapeStrictJSONString(inner []byte) ([]byte, bool) {
 // Non-string, mixed-type, or high-cardinality (> maxCard) columns are cleanly
 // marked unsupported so callers never see false results or storage bloat.
 func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnBlockScratch) (*TableDictBSIIndex, error) {
-	if s == nil || s.collection == nil || s.state == nil {
-		return nil, ErrClosed
-	}
-	if !s.HasDocumentLeaves() {
-		return nil, fmt.Errorf("vibedb: snapshot has no document leaves for dict BSI build")
-	}
 	if maxCard <= 0 {
 		maxCard = storeio.DefaultDictBSIMaxCard
 	}
-	if scratch == nil {
-		scratch = &ColumnBlockScratch{}
-	}
-	filter, err := NewProjectionFilter(cols)
-	if err != nil {
-		return nil, err
-	}
-	ptrs := make([]vibejson.CompiledPointer, len(cols))
-	for i, p := range cols {
-		cp, err := vibejson.CompilePointer(p)
-		if err != nil {
-			return nil, err
-		}
-		ptrs[i] = cp
-	}
-
 	valIDs := make([][]uint32, len(cols))
 	valid := make([][]bool, len(cols))
-	supported := make([]bool, len(cols))
 	seen := make([]bytemap.Table[uint32], len(cols))
 	dict := make([]bytemap.OrderedSlab, len(cols))
+	alive := make([]bool, len(cols))
 	for i := range cols {
-		supported[i] = true
+		alive[i] = true
 	}
-	var totalRows uint64
 
 	dropCol := func(c int) {
-		supported[c] = false
+		alive[c] = false
 		valIDs[c], valid[c] = nil, nil
 		seen[c] = bytemap.Table[uint32]{}
 		dict[c] = bytemap.OrderedSlab{}
 	}
 
-	recordVal := func(c int, s []byte, isNull bool) {
+	recordVal := func(c int, val []byte, isNull bool) bool {
 		if isNull {
 			valIDs[c] = append(valIDs[c], 0)
 			valid[c] = append(valid[c], false)
-			return
+			return true
 		}
-		if id, ok := seen[c].Get(s); ok {
+		if id, ok := seen[c].Get(val); ok {
 			valIDs[c] = append(valIDs[c], id)
 			valid[c] = append(valid[c], true)
-			return
+			return true
 		}
 		if seen[c].Len() >= maxCard {
-			dropCol(c)
-			return
+			return false
 		}
 		id := uint32(dict[c].Len())
-		dict[c].Append(s)
-		seen[c].Put(s, id)
+		dict[c].Append(val)
+		seen[c].Put(val, id)
 		valIDs[c] = append(valIDs[c], id)
 		valid[c] = append(valid[c], true)
-	}
-
-	visitFn := func(rows int, columns []storeio.ColumnBlock) error {
-		totalRows += uint64(rows)
-		for c := range cols {
-			if !supported[c] {
-				continue
-			}
-			cb := &columns[c]
-			switch cb.Kind {
-			case storeio.ColumnBlockMissing:
-				for range rows {
-					recordVal(c, nil, true)
-				}
-			case storeio.ColumnBlockInts:
-				// Pure integer column is not a string dictionary column.
-				dropCol(c)
-			case storeio.ColumnBlockDict:
-				// Decode each dictionary entry once per block.
-				decoded := make([][]byte, len(cb.Entries))
-				isNullEntry := make([]bool, len(cb.Entries))
-				entryOK := true
-				for ei, raw := range cb.Entries {
-					v, ok, isNull := parseStrictJSONString(raw)
-					if !ok {
-						entryOK = false
-						break
-					}
-					decoded[ei] = v
-					isNullEntry[ei] = isNull
-				}
-				if !entryOK {
-					dropCol(c)
-					continue
-				}
-				vi := 0
-				for r := range rows {
-					if !supported[c] {
-						break
-					}
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						recordVal(c, nil, true)
-						continue
-					}
-					code := cb.Codes[vi]
-					vi++
-					recordVal(c, decoded[code], isNullEntry[code])
-				}
-			case storeio.ColumnBlockJSON:
-				vi := 0
-				for r := range rows {
-					if !supported[c] {
-						break
-					}
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						recordVal(c, nil, true)
-						continue
-					}
-					sp := cb.Spans[vi]
-					vi++
-					v, ok, isNull := parseStrictJSONString(cb.Data[sp.Start:sp.End])
-					if !ok {
-						dropCol(c)
-						break
-					}
-					recordVal(c, v, isNull)
-				}
-			default:
-				dropCol(c)
-			}
-		}
-		return nil
-	}
-
-	rowFn := func(doc []byte) error {
-		totalRows++
-		for c := range cols {
-			if !supported[c] {
-				continue
-			}
-			v, found, err := ptrs[c].GetRaw(doc)
-			if err != nil {
-				dropCol(c)
-				continue
-			}
-			if !found {
-				recordVal(c, nil, true)
-				continue
-			}
-			sv, ok, isNull := parseStrictJSONString(v.Bytes())
-			if !ok {
-				dropCol(c)
-				continue
-			}
-			recordVal(c, sv, isNull)
-		}
-		return nil
-	}
-
-	if _, err := s.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, scratch, visitFn, rowFn); err != nil {
-		return nil, err
+		return true
 	}
 
 	var dictSc storeio.DictBSIScratch
 	var colVals [][]byte
-	idx := &TableDictBSIIndex{
-		Identity: s.identity(),
-		RowCount: totalRows,
-		Cols:     make([]TableDictBSIColumn, len(cols)),
-	}
-	for c, name := range cols {
-		col := &idx.Cols[c]
-		col.Name = name
-		if !supported[c] {
-			continue
-		}
-		ids := valIDs[c]
-		vflags := valid[c]
-		if cap(colVals) < len(ids) {
-			colVals = make([][]byte, len(ids))
-		} else {
-			colVals = colVals[:len(ids)]
-		}
-		for i, id := range ids {
-			if vflags[i] {
-				colVals[i] = dict[c].Get(int(id))
-			} else {
-				colVals[i] = nil
+	id, totalRows, outCols, err := buildTableSidecarIndex(
+		s, cols, scratch, "dict BSI",
+		func(c int, cb *storeio.ColumnBlock, rows int) bool {
+			return visitSidecarStringBlock(cb, rows, func(v []byte, isNull bool) bool {
+				return recordVal(c, v, isNull)
+			})
+		},
+		func(c int, raw []byte, found bool) bool {
+			if !found {
+				return recordVal(c, nil, true)
 			}
-		}
-		raw, err := storeio.BuildDictBSIInto(nil, colVals, vflags, maxCard, &dictSc)
-		if errors.Is(err, storeio.ErrVBD1HighCard) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := storeio.OpenVBD1Into(raw, &col.view); err != nil {
-			return nil, err
-		}
-		col.raw = raw
-		col.Supported = true
+			sv, ok, isNull := parseStrictJSONString(raw)
+			if !ok {
+				return false
+			}
+			return recordVal(c, sv, isNull)
+		},
+		dropCol,
+		func(c int, name string) (TableDictBSIColumn, error) {
+			col := TableDictBSIColumn{Name: name}
+			if c < 0 || !alive[c] {
+				return col, nil
+			}
+			ids := valIDs[c]
+			vflags := valid[c]
+			if cap(colVals) < len(ids) {
+				colVals = make([][]byte, len(ids))
+			} else {
+				colVals = colVals[:len(ids)]
+			}
+			for i, did := range ids {
+				if vflags[i] {
+					colVals[i] = dict[c].Get(int(did))
+				} else {
+					colVals[i] = nil
+				}
+			}
+			raw, err := storeio.BuildDictBSIInto(nil, colVals, vflags, maxCard, &dictSc)
+			if errors.Is(err, storeio.ErrVBD1HighCard) {
+				return col, nil
+			}
+			if err != nil {
+				return col, err
+			}
+			if err := storeio.OpenVBD1Into(raw, &col.view); err != nil {
+				return col, err
+			}
+			col.raw = raw
+			col.Supported = true
+			return col, nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
-	return idx, nil
+	return &TableDictBSIIndex{Identity: id, RowCount: totalRows, Cols: outCols}, nil
 }
 
 // AppendTableDictBSIInto serializes idx as a self-describing, CRC32C-checked TDI1 block.
@@ -452,33 +325,21 @@ func DecodeTableDictBSIInto(raw []byte, dst *TableDictBSIIndex) error {
 		return err
 	}
 	cols := make([]TableDictBSIColumn, int(colCount16))
-	for i := range cols {
-		name, nextPos, ok := decodeSidecarStr(raw, pos, end)
-		if !ok || end-nextPos < 1 {
-			return ErrTableDictBSICorrupt
-		}
-		sup := raw[nextPos]
-		colRaw, nextPos, ok := decodeSidecarBlob(raw, nextPos+1, end)
-		if !ok || sup > 1 {
-			return ErrTableDictBSICorrupt
-		}
-		pos = nextPos
+	err = decodeSidecarColumnEntries(raw, len(cols), pos, end, ErrTableDictBSICorrupt, func(i int, name string, colRaw []byte, supported bool) error {
 		col := &cols[i]
 		col.Name = name
-		if sup == 0 {
-			if len(colRaw) != 0 {
-				return ErrTableDictBSICorrupt
-			}
-			continue
+		if !supported {
+			return nil
 		}
 		if err := storeio.OpenVBD1Into(colRaw, &col.view); err != nil || uint64(col.view.Rows()) != rowCount {
 			return ErrTableDictBSICorrupt
 		}
 		col.raw = colRaw
 		col.Supported = true
-	}
-	if pos != end {
-		return ErrTableDictBSICorrupt
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	dst.Identity = id
 	dst.RowCount = rowCount

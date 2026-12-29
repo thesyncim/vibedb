@@ -216,8 +216,8 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 			}
 			wantHi = position + 1
 		} else {
-			wantLo = resolveWindowStart(function.frame.start, position, rows)
-			wantHi = resolveWindowEnd(function.frame.end, position, rows)
+			wantLo = resolveWindowBoundIndex(function.frame.start, position, rows, false)
+			wantHi = resolveWindowBoundIndex(function.frame.end, position, rows, true)
 			if wantHi < wantLo {
 				wantHi = wantLo
 			}

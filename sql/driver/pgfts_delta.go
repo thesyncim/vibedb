@@ -151,26 +151,18 @@ func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key []byte, tsv *pgfts.TSVector, 
 }
 
 func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key []byte, colPath string, tsv *pgfts.TSVector, doc []byte) {
-	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
-		return
-	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		e.mu.Lock()
-		if e.canUseBP128DeltaLocked() {
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
 			if e.meta.ColumnPath == colPath && tsv != nil {
 				e.upsertDeltaTSVLocked(key, tsv, true)
 			} else {
 				e.upsertDeltaDocLocked(key, doc, true)
 			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		e.upsertDocLocked(key, doc)
-		e.mu.Unlock()
-	}
+		},
+		func(e *pgftsIndexEntry) {
+			e.upsertDocLocked(key, doc)
+		},
+	)
 }
 
 // pgftsOnPutNewTSVBatchLocked applies a wave of newly inserted rows to each

@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"slices"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -565,7 +566,7 @@ func (c *lateralClone) validateReferences() error {
 		}
 		binding := &c.spec.Bindings[reference.Binding]
 		if binding.Depth < 1 || binding.Source != reference.Path.Source ||
-			!lateralSegmentsEqual(binding.Segments, reference.Path.Segments) {
+			!slices.Equal(binding.Segments, reference.Path.Segments) {
 			return sqlast.NewFeatureNotSupportedError(
 				c.text, reference.Path.Pos,
 				"correlated LATERAL reference does not match its stable binding",
@@ -576,15 +577,7 @@ func (c *lateralClone) validateReferences() error {
 }
 
 func lateralSegmentsEqual(a, b []sqlast.Segment) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
 
 func (c *lateralClone) reference(path *sqlast.PathExpr) (int, int, bool) {
@@ -734,27 +727,31 @@ func (c *lateralClone) compileGate(expr *sqlast.Expr) (lateralGateExpr, error) {
 			"correlated LATERAL predicate subqueries need an inherited correlation frame",
 		)
 	}
+	var err error
 	if expr.Path != nil {
-		reference, binding, outer := c.reference(expr.Path)
-		if !outer {
-			return lateralGateExpr{}, sqlast.NewFeatureNotSupportedError(
-				c.text, expr.Path.Pos, "LATERAL outer gate contains a local path",
-			)
+		gate.left, err = c.bindGatePath(expr.Path)
+		if err != nil {
+			return lateralGateExpr{}, err
 		}
-		gate.left = binding
-		c.mark(reference, binding, false)
 	}
 	if expr.RightPath != nil {
-		reference, binding, outer := c.reference(expr.RightPath)
-		if !outer {
-			return lateralGateExpr{}, sqlast.NewFeatureNotSupportedError(
-				c.text, expr.RightPath.Pos, "LATERAL outer gate contains a local path",
-			)
+		gate.right, err = c.bindGatePath(expr.RightPath)
+		if err != nil {
+			return lateralGateExpr{}, err
 		}
-		gate.right = binding
-		c.mark(reference, binding, false)
 	}
 	return gate, nil
+}
+
+func (c *lateralClone) bindGatePath(path *sqlast.PathExpr) (int, error) {
+	reference, binding, outer := c.reference(path)
+	if !outer {
+		return -1, sqlast.NewFeatureNotSupportedError(
+			c.text, path.Pos, "LATERAL outer gate contains a local path",
+		)
+	}
+	c.mark(reference, binding, false)
+	return binding, nil
 }
 
 func (c *lateralClone) synthParamFor(reference, binding, pos int) sqlast.Operand {
@@ -888,49 +885,33 @@ func (c *lateralClone) cloneExpr(expr *sqlast.Expr) (*sqlast.Expr, error) {
 			"correlated LATERAL paths currently require one local-to-outer comparison in WHERE",
 		)
 	}
-	if rightOuter {
-		if expr.Path == nil {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				c.text, expr.RightPath.Pos, "correlated LATERAL comparison has no local operand",
-			)
-		}
-		clone.RightPath = nil
-		// RightPath is replaced by an execution slot, but Value.Pos still owns
-		// the authored operator offset (or the stored-view -1 sentinel).
-		clone.Value = sqlast.Operand{Pos: expr.Value.Pos}
-		c.mark(rightRef, rightBinding, false)
-		node := &clone
-		operatorPos := expr.Value.Pos
-		if operatorPos == 0 {
-			operatorPos = expr.Pos
-		}
-		c.correlation = append(c.correlation, statementCorrelationReference{
-			expr: node, slot: rightBinding,
-			comparison: boundPathComparison{
-				operatorPos: operatorPos, authoredOp: Op(expr.Op),
-			},
-		})
-		return node, nil
+	localPath, outerPath, outerRef, outerBinding, reversed := expr.Path, expr.RightPath, rightRef, rightBinding, false
+	if leftOuter {
+		localPath, outerPath, outerRef, outerBinding, reversed = expr.RightPath, expr.Path, leftRef, leftBinding, true
 	}
-	if expr.RightPath == nil {
+	if localPath == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(
-			c.text, expr.Path.Pos, "correlated LATERAL comparison has no local operand",
+			c.text, outerPath.Pos, "correlated LATERAL comparison has no local operand",
 		)
 	}
-	clone.Path = expr.RightPath
+	if reversed {
+		clone.Path = localPath
+		clone.Op = reverseSQLCmpOp(expr.Op)
+	}
 	clone.RightPath = nil
-	clone.Op = reverseSQLCmpOp(expr.Op)
+	// RightPath is replaced by an execution slot, but Value.Pos still owns
+	// the authored operator offset (or the stored-view -1 sentinel).
 	clone.Value = sqlast.Operand{Pos: expr.Value.Pos}
-	c.mark(leftRef, leftBinding, false)
+	c.mark(outerRef, outerBinding, false)
 	node := &clone
 	operatorPos := expr.Value.Pos
 	if operatorPos == 0 {
 		operatorPos = expr.Pos
 	}
 	c.correlation = append(c.correlation, statementCorrelationReference{
-		expr: node, slot: leftBinding,
+		expr: node, slot: outerBinding,
 		comparison: boundPathComparison{
-			operatorPos: operatorPos, authoredOp: Op(expr.Op), reversed: true,
+			operatorPos: operatorPos, authoredOp: Op(expr.Op), reversed: reversed,
 		},
 	})
 	return node, nil

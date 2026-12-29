@@ -165,6 +165,19 @@ func allocateForeignKeyName(tableName string, cols []string, existing []foreignK
 	}
 }
 
+func joinPathPointers(paths []*sqlast.PathExpr) string {
+	var b strings.Builder
+	for i, p := range paths {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if p != nil {
+			b.Write(p.AppendPointer(nil))
+		}
+	}
+	return b.String()
+}
+
 // collectCreateTableForeignKeys returns all declared table-level and inline
 // column REFERENCES foreign key definitions without duplicates.
 func collectCreateTableForeignKeys(ct *sqlast.CreateTableStmt) []sqlast.ForeignKeyDef {
@@ -181,28 +194,11 @@ func collectCreateTableForeignKeys(ct *sqlast.CreateTableStmt) []sqlast.ForeignK
 		onUpdate sqlast.ReferentialAction
 	}
 	sigOf := func(fk sqlast.ForeignKeyDef) fkSignature {
-		var cols, refCols strings.Builder
-		for i, p := range fk.Columns {
-			if i > 0 {
-				cols.WriteByte(',')
-			}
-			if p != nil {
-				cols.Write(p.AppendPointer(nil))
-			}
-		}
-		for i, p := range fk.RefColumns {
-			if i > 0 {
-				refCols.WriteByte(',')
-			}
-			if p != nil {
-				refCols.Write(p.AppendPointer(nil))
-			}
-		}
 		return fkSignature{
 			name:     fk.Name,
-			cols:     cols.String(),
+			cols:     joinPathPointers(fk.Columns),
 			refTable: fk.RefTable,
-			refCols:  refCols.String(),
+			refCols:  joinPathPointers(fk.RefColumns),
 			onDelete: fk.OnDelete,
 			onUpdate: fk.OnUpdate,
 		}
@@ -240,88 +236,90 @@ func collectCreateTableForeignKeys(ct *sqlast.CreateTableStmt) []sqlast.ForeignK
 	return out
 }
 
-// buildForeignKeyMetaLocked validates one parsed ForeignKeyDef against the
-// catalog (allowing self-referential FKs against childMeta) and returns the
-// durable foreignKeyMeta.
-func (d *database) buildForeignKeyMetaLocked(
+func resolveFKColumns(tableName string, meta *tableMeta, exprs []*sqlast.PathExpr, isRef, strict bool) ([]string, error) {
+	label, missing := "foreign key column", "column"
+	if isRef {
+		label, missing = "referenced column", "referenced column"
+	}
+	cols := make([]string, len(exprs))
+	var seen bytemap.Set
+	useSeen := strict && len(exprs) > 4
+	if useSeen {
+		seen.Reserve(len(exprs))
+	}
+	for i, p := range exprs {
+		if p == nil {
+			return nil, fmt.Errorf("%w: invalid %s", ErrInvalidForeignKey, label)
+		}
+		ptr := string(p.AppendPointer(nil))
+		if strict {
+			if useSeen {
+				if !seen.AddString(ptr) {
+					return nil, fmt.Errorf("%w: duplicate %s %q", ErrInvalidForeignKey, label, ptr)
+				}
+			} else {
+				for j := range i {
+					if cols[j] == ptr {
+						return nil, fmt.Errorf("%w: duplicate %s %q", ErrInvalidForeignKey, label, ptr)
+					}
+				}
+			}
+			if !meta.columnExists(ptr) {
+				return nil, fmt.Errorf("%w: %s %q of relation %q does not exist", query.ErrUndefinedColumn, missing, strings.TrimPrefix(ptr, "/"), tableName)
+			}
+		}
+		cols[i] = ptr
+	}
+	return cols, nil
+}
+
+// buildForeignKeyMeta validates one parsed ForeignKeyDef against the catalog
+// (allowing self-referential FKs against childMeta) and returns the durable
+// foreignKeyMeta. When strict is true, column existence, duplicate columns, and
+// duplicate constraint names are enforced.
+func buildForeignKeyMeta(
 	childTableName string,
 	childMeta *tableMeta,
 	def sqlast.ForeignKeyDef,
 	existing []foreignKeyMeta,
+	lookupParent func(string) (*tableMeta, bool),
+	strict bool,
 ) (foreignKeyMeta, error) {
 	if len(def.Columns) == 0 {
 		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key must specify at least one column", ErrInvalidForeignKey)
 	}
-	cols := make([]string, len(def.Columns))
-	var seenCols bytemap.Set
-	useSeenCols := len(def.Columns) > 4
-	if useSeenCols {
-		seenCols.Reserve(len(def.Columns))
+	if !strict && len(def.Columns) > store.MaxIndexColumns {
+		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key must reference between 1 and %d columns", ErrInvalidForeignKey, store.MaxIndexColumns)
 	}
-	for i, p := range def.Columns {
-		if p == nil {
-			return foreignKeyMeta{}, fmt.Errorf("%w: invalid foreign key column", ErrInvalidForeignKey)
-		}
-		ptr := string(p.AppendPointer(nil))
-		if useSeenCols {
-			if !seenCols.AddString(ptr) {
-				return foreignKeyMeta{}, fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
-			}
-		} else {
-			for j := range i {
-				if cols[j] == ptr {
-					return foreignKeyMeta{}, fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
-				}
-			}
-		}
-		if !childMeta.columnExists(ptr) {
-			return foreignKeyMeta{}, fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(ptr, "/"), childTableName)
-		}
-		cols[i] = ptr
+	cols, err := resolveFKColumns(childTableName, childMeta, def.Columns, false, strict)
+	if err != nil {
+		return foreignKeyMeta{}, err
 	}
 
 	var parentMeta *tableMeta
 	if def.RefTable == childTableName {
 		parentMeta = childMeta
 	} else {
-		parent, ok := d.tables.find(def.RefTable)
-		if !ok {
-			return foreignKeyMeta{}, fmt.Errorf("%w: %q", ErrTableNotFound, def.RefTable)
+		var ok bool
+		parentMeta, ok = lookupParent(def.RefTable)
+		if !ok || parentMeta == nil {
+			if strict {
+				return foreignKeyMeta{}, fmt.Errorf("%w: %q", ErrTableNotFound, def.RefTable)
+			}
+			return foreignKeyMeta{}, fmt.Errorf("%w: referenced table %q does not exist", ErrTableNotFound, def.RefTable)
 		}
-		parentMeta = parent.meta
 	}
 
 	var refCols []string
 	if len(def.RefColumns) == 0 {
 		refCols = append([]string(nil), parentMeta.primaryKeyPointers()...)
+	} else if !strict && len(def.RefColumns) != len(cols) {
+		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key column count (%d) does not match referenced columns (%d)", ErrInvalidForeignKey, len(cols), len(def.RefColumns))
 	} else {
-		refCols = make([]string, len(def.RefColumns))
-		var seenRef bytemap.Set
-		useSeenRef := len(def.RefColumns) > 4
-		if useSeenRef {
-			seenRef.Reserve(len(def.RefColumns))
-		}
-		for i, p := range def.RefColumns {
-			if p == nil {
-				return foreignKeyMeta{}, fmt.Errorf("%w: invalid referenced column", ErrInvalidForeignKey)
-			}
-			ptr := string(p.AppendPointer(nil))
-			if useSeenRef {
-				if !seenRef.AddString(ptr) {
-					return foreignKeyMeta{}, fmt.Errorf("%w: duplicate referenced column %q", ErrInvalidForeignKey, ptr)
-				}
-			} else {
-				for j := range i {
-					if refCols[j] == ptr {
-						return foreignKeyMeta{}, fmt.Errorf("%w: duplicate referenced column %q", ErrInvalidForeignKey, ptr)
-					}
-				}
-			}
-			if !parentMeta.columnExists(ptr) {
-				return foreignKeyMeta{}, fmt.Errorf("%w: referenced column %q of relation %q does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(ptr, "/"), def.RefTable)
-			}
-			refCols[i] = ptr
-		}
+		refCols, err = resolveFKColumns(def.RefTable, parentMeta, def.RefColumns, true, strict)
+	}
+	if err != nil {
+		return foreignKeyMeta{}, err
 	}
 
 	if len(cols) != len(refCols) {
@@ -338,13 +336,13 @@ func (d *database) buildForeignKeyMetaLocked(
 	}
 
 	name := def.Name
-	if name != "" {
+	if name != "" && strict {
 		for i := range existing {
 			if existing[i].Name == name {
 				return foreignKeyMeta{}, fmt.Errorf("%w: constraint %q for relation %q already exists", ErrConstraintExists, name, childTableName)
 			}
 		}
-	} else {
+	} else if name == "" {
 		name = allocateForeignKeyName(childTableName, cols, existing)
 	}
 
@@ -358,23 +356,41 @@ func (d *database) buildForeignKeyMetaLocked(
 	}, nil
 }
 
-func (d *database) buildForeignKeysMetaLocked(
+func buildForeignKeysMeta(
 	childTableName string,
 	childMeta *tableMeta,
 	defs []sqlast.ForeignKeyDef,
+	lookupParent func(string) (*tableMeta, bool),
+	strict bool,
 ) ([]foreignKeyMeta, error) {
 	if len(defs) == 0 {
 		return nil, nil
 	}
 	out := make([]foreignKeyMeta, 0, len(defs))
 	for _, def := range defs {
-		fk, err := d.buildForeignKeyMetaLocked(childTableName, childMeta, def, out)
+		fk, err := buildForeignKeyMeta(childTableName, childMeta, def, out, lookupParent, strict)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, fk)
 	}
 	return out, nil
+}
+
+func (d *database) parentTableMetaLocked(name string) (*tableMeta, bool) {
+	parent, ok := d.tables.find(name)
+	if !ok {
+		return nil, false
+	}
+	return parent.meta, true
+}
+
+func (d *database) buildForeignKeyMetaLocked(childTableName string, childMeta *tableMeta, def sqlast.ForeignKeyDef, existing []foreignKeyMeta) (foreignKeyMeta, error) {
+	return buildForeignKeyMeta(childTableName, childMeta, def, existing, d.parentTableMetaLocked, true)
+}
+
+func (d *database) buildForeignKeysMetaLocked(childTableName string, childMeta *tableMeta, defs []sqlast.ForeignKeyDef) ([]foreignKeyMeta, error) {
+	return buildForeignKeysMeta(childTableName, childMeta, defs, d.parentTableMetaLocked, true)
 }
 
 // firstReferencingForeignKeyLocked returns the first table and constraint name
@@ -478,6 +494,13 @@ func fkReferencingError(parentTable, constraintName, childTable string) error {
 	)
 }
 
+func (p *fkMutationPlan) referencingFKs(parentName string, inline []referencingFK) []referencingFK {
+	if p.tx != nil && p.tx.ddl != nil {
+		return p.tx.referencingShadowForeignKeysLocked(parentName)
+	}
+	return p.db.appendReferencingFKs(inline, parentName)
+}
+
 // propagateDelete enforces all incoming FKs referencing a deleted parent row.
 func (p *fkMutationPlan) propagateDelete(
 	ctx context.Context,
@@ -488,13 +511,8 @@ func (p *fkMutationPlan) propagateDelete(
 	if depth > maxFKCascadeDepth {
 		return fmt.Errorf("%w: foreign key cascade depth exceeded maximum (%d)", ErrForeignKeyViolation, maxFKCascadeDepth)
 	}
-	var refs []referencingFK
-	if p.tx != nil && p.tx.ddl != nil {
-		refs = p.tx.referencingShadowForeignKeysLocked(parentName)
-	} else {
-		var first [1]referencingFK
-		refs = p.db.appendReferencingFKs(first[:0], parentName)
-	}
+	var first [1]referencingFK
+	refs := p.referencingFKs(parentName, first[:0])
 	if len(refs) == 0 {
 		return nil
 	}
@@ -606,13 +624,8 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 	if depth > maxFKCascadeDepth {
 		return fmt.Errorf("%w: foreign key cascade depth exceeded maximum (%d)", ErrForeignKeyViolation, maxFKCascadeDepth)
 	}
-	var refs []referencingFK
-	if p.tx != nil && p.tx.ddl != nil {
-		refs = p.tx.referencingShadowForeignKeysLocked(parentName)
-	} else {
-		var first [1]referencingFK
-		refs = p.db.appendReferencingFKs(first[:0], parentName)
-	}
+	var first [1]referencingFK
+	refs := p.referencingFKs(parentName, first[:0])
 	if len(refs) == 0 {
 		return nil
 	}

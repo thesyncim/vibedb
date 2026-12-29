@@ -212,6 +212,19 @@ func (c *Table) deriveBucketExactContribution(
 	return c.derivePublishedContribution(leafPage, bucket, bounds, nil, nil)
 }
 
+func appendPrimaryExactRowTerm(
+	dst []byte,
+	components []storeio.IndexTermComponent,
+	exact *store.ExactIndex,
+	vrtSchema *TypedTupleSchema,
+	raw []byte,
+) ([]byte, bool, error) {
+	if vrtSchema != nil && IsTypedTuple(raw) {
+		return appendVRT1ExactTerm(dst, components, exact, vrtSchema, raw)
+	}
+	return appendPrimaryExactDocumentTerm(dst, components, exact, raw)
+}
+
 // rows, when supplied, includes published overlay changes at their original
 // posting slots. The sealed page alone would miss those postings.
 func (c *Table) derivePublishedContribution(
@@ -291,20 +304,9 @@ func (c *Table) derivePublishedContribution(
 			}
 		}
 		for indexID, exact := range indexes {
-			var (
-				key     []byte
-				present bool
-				termErr error
+			key, present, termErr := appendPrimaryExactRowTerm(
+				canonical[:0], components[:], exact, vrtSchema, raw,
 			)
-			if vrtSchema != nil && IsTypedTuple(raw) {
-				key, present, termErr = appendVRT1ExactTerm(
-					canonical[:0], components[:], exact, vrtSchema, raw,
-				)
-			} else {
-				key, present, termErr = appendPrimaryExactDocumentTerm(
-					canonical[:0], components[:], exact, raw,
-				)
-			}
 			if termErr != nil {
 				return termErr
 			}

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
-	"unsafe"
 )
 
 const (
@@ -244,18 +243,6 @@ type compactStripeHeaderCacheEntry struct {
 	stampIdxLen  uint32
 }
 
-func compactStripeSliceSpan(payload, sub []byte) (off, ln int, ok bool) {
-	if len(sub) == 0 {
-		return 0, 0, true
-	}
-	base := uintptr(unsafe.Pointer(&payload[0]))
-	ptr := uintptr(unsafe.Pointer(&sub[0]))
-	if ptr < base || ptr-base > uintptr(len(payload)) || len(sub) > len(payload)-int(ptr-base) {
-		return 0, 0, false
-	}
-	return int(ptr - base), len(sub), true
-}
-
 func (e *compactStripeHeaderCacheEntry) matches(
 	epoch uint64,
 	pageHeader PageHeader,
@@ -337,25 +324,39 @@ func (c *PageCache) buildCompactStripeHeaderCacheEntry(
 	if v.hasTableDict || len(payload) < compactPrimaryHeaderBytes {
 		return nil, false
 	}
-	slotOff, slotLen, ok1 := compactStripeSliceSpan(payload, v.slots)
-	ovOff, ovLen, ok2 := compactStripeSliceSpan(payload, v.overflow)
-	ovRefOff, ovRefLen, ok3 := compactStripeSliceSpan(payload, v.overflowRef)
-	scOff, scLen, ok4 := compactStripeSliceSpan(payload, v.shapeCodes)
-	rkOff, rkLen, ok5 := compactStripeSliceSpan(payload, v.rankTable)
-	smOff, smLen, ok6 := compactStripeSliceSpan(payload, v.summaryRaw)
-	kDirOff, kDirLen, ok7 := compactStripeSliceSpan(payload, v.key.dictDir)
-	kDictOff, kDictLen, ok8 := compactStripeSliceSpan(payload, v.key.dictData)
-	kDataOff, kDataLen, ok9 := compactStripeSliceSpan(payload, v.key.data)
-	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) {
+	// Compute exact offsets from the validated header layout (zero unsafe).
+	kOff := compactPrimaryHeaderBytes + 4*v.shapeCount
+	kDirOff := kOff + compactStreamHeader
+	kDirLen := len(v.key.dictDir)
+	kDictOff := kDirOff + kDirLen
+	kDictLen := len(v.key.dictData)
+	kDataOff := kDictOff + kDictLen
+	kDataLen := len(v.key.data)
+	slotOff := kOff + v.key.encoded
+	slotLen := len(v.slots)
+	ovOff := slotOff + slotLen
+	ovLen := len(v.overflow)
+	ovRefOff := ovOff + ovLen
+	ovRefLen := len(v.overflowRef)
+	scOff := ovRefOff + ovRefLen
+	scLen := len(v.shapeCodes)
+	rkOff := scOff + scLen
+	rkLen := len(v.rankTable)
+	smOff := v.shapeStart + len(v.shapeData)
+	smLen := len(v.summaryRaw)
+	if kDataOff+kDataLen != slotOff || rkOff+rkLen != v.shapeStart || smOff+smLen+v.stampBytes != len(payload) {
 		return nil, false
 	}
 	var wOff, wLen, lOff, lLen, iOff, iLen int
 	if v.stamped {
-		var okW, okL, okI bool
-		wOff, wLen, okW = compactStripeSliceSpan(payload, v.stamps.walls)
-		lOff, lLen, okL = compactStripeSliceSpan(payload, v.stamps.logicals)
-		iOff, iLen, okI = compactStripeSliceSpan(payload, v.stamps.indexes)
-		if !(okW && okL && okI) {
+		body := len(payload) - v.stampBytes + compactPrimaryStampHeader
+		if v.stamps.entries != 0 {
+			body += compactPrimaryStampCountBytes
+		}
+		wOff, wLen = body, len(v.stamps.walls)
+		lOff, lLen = wOff+wLen, len(v.stamps.logicals)
+		iOff, iLen = lOff+lLen, len(v.stamps.indexes)
+		if iOff+iLen != len(payload) {
 			return nil, false
 		}
 	}

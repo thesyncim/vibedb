@@ -45,15 +45,11 @@ func (t *tx) stageCreateIndex(
 	if err := validateIndexDefinition(definition); err != nil {
 		return nil, err
 	}
-	d := t.conn.db
-	if err := lockContext(ctx, &d.mu); err != nil {
+	d, err := t.lockDBForWriteDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	d.drainPendingConflictsLocked()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
 	if _, isView := t.views.find(definition.Table); isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
 	}
@@ -117,12 +113,7 @@ func (t *tx) stageCreateIndex(
 	state.incarnation = nextTable
 	state.uniqueIndexes = cloneUniqueIndexMeta(nextTable.meta.Indexes)
 	state.limits = nextLimits
-	info, hasInfo := ddl.tableInfo(definition.Table)
-	if !hasInfo {
-		info = txShadowTableMeta{originName: definition.Table}
-	}
-	info.altered = true
-	ddl.setTableInfo(definition.Table, info)
+	ddl.markTableAltered(definition.Table)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -185,15 +176,11 @@ func (t *tx) stageDropIndex(
 	statement *query.DMLStatement,
 ) (sqldriver.Result, error) {
 	drop := statement.Tree().DropIndex
-	d := t.conn.db
-	if err := lockContext(ctx, &d.mu); err != nil {
+	d, err := t.lockDBForWriteDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	d.drainPendingConflictsLocked()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
 	if drop.HasTable {
 		if _, isView := t.views.find(drop.Table); isView {
 			return nil, wrongViewTableTarget(statement.Tree(), t.views)
@@ -223,20 +210,13 @@ func (t *tx) stageDropIndex(
 		prospective := tbl.meta.clone()
 		prospective.Indexes = remaining
 		var depErr error
-		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
-			if otherTbl.meta == nil {
-				return true
-			}
-			for _, fk := range otherTbl.meta.ForeignKeys {
-				if fk.RefTable == tableName {
-					if _, _, _, stillBacked := prospective.matchUniqueBacking(fk.RefColumns); !stillBacked {
-						depErr = fmt.Errorf(
-							"%w: cannot drop index %q on table %q because foreign key constraint %q on table %q depends on it",
-							ErrDependentObjects, drop.Name, tableName, fk.Name, otherName,
-						)
-						return false
-					}
-				}
+		t.forEachReferencingFKLocked(tableName, false, func(otherName string, fk foreignKeyMeta) bool {
+			if _, _, _, stillBacked := prospective.matchUniqueBacking(fk.RefColumns); !stillBacked {
+				depErr = fmt.Errorf(
+					"%w: cannot drop index %q on table %q because foreign key constraint %q on table %q depends on it",
+					ErrDependentObjects, drop.Name, tableName, fk.Name, otherName,
+				)
+				return false
 			}
 			return true
 		})
@@ -279,12 +259,7 @@ func (t *tx) stageDropIndex(
 	state.incarnation = nextTable
 	state.uniqueIndexes = cloneUniqueIndexMeta(remaining)
 	state.limits = nextLimits
-	info, hasInfo := ddl.tableInfo(tableName)
-	if !hasInfo {
-		info = txShadowTableMeta{originName: tableName}
-	}
-	info.altered = true
-	ddl.setTableInfo(tableName, info)
+	ddl.markTableAltered(tableName)
 	ddl.opCount++
 	return result{}, nil
 }

@@ -330,26 +330,21 @@ func (w *wideColumnarCopyWriter) validateBatchKinds(cols []CopyColumnBatch) erro
 		if inIdx >= len(cols) {
 			return fmt.Errorf("vibedb: COPY batch missing column %q", w.specs[pi].Name)
 		}
-		cb := &cols[inIdx]
+		var want store.SchemaType
 		switch w.colTypes[pi] {
 		case columnbatch.TypeInt64:
-			if cb.Kind != CopyColumnInt64 {
-				return fmt.Errorf("vibedb: COPY column %q kind mismatch", w.specs[pi].Name)
-			}
+			want = store.SchemaInteger
 		case columnbatch.TypeFloat64:
-			if cb.Kind != CopyColumnFloat64 && cb.Kind != CopyColumnInt64 {
-				return fmt.Errorf("vibedb: COPY column %q kind mismatch", w.specs[pi].Name)
-			}
+			want = store.SchemaNumber
 		case columnbatch.TypeBool:
-			if cb.Kind != CopyColumnBool {
-				return fmt.Errorf("vibedb: COPY column %q kind mismatch", w.specs[pi].Name)
-			}
+			want = store.SchemaBool
 		case columnbatch.TypeBytes:
-			if cb.Kind != CopyColumnBytes {
-				return fmt.Errorf("vibedb: COPY column %q kind mismatch", w.specs[pi].Name)
-			}
+			want = store.SchemaString
 		default:
 			return fmt.Errorf("vibedb: unsupported columnar COPY column type for %q", w.specs[pi].Name)
+		}
+		if err := validateCopyColumnKind(w.specs[pi].Name, want, cols[inIdx].Kind); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -363,15 +358,10 @@ func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColum
 	kStart := len(pb.keyArena)
 	switch w.pkType {
 	case columnbatch.TypeInt64:
-		nb := strconv.AppendInt(w.numBuf[:0], cb.Ints[row], 10)
-		size, ok := orderedkey.NumberEncodedSize(nb)
-		if !ok {
-			return 0, 0, errors.New("vibedb: invalid integer primary key")
+		pb.keyArena, err = appendOrderedCopyPKNumber(pb.keyArena, strconv.AppendInt(w.numBuf[:0], cb.Ints[row], 10), w.limits.MaxKeyBytes)
+		if err != nil {
+			return 0, 0, err
 		}
-		if size > w.limits.MaxKeyBytes {
-			return 0, 0, durable.ErrKeyTooLarge
-		}
-		pb.keyArena, _ = orderedkey.AppendNumber(pb.keyArena, nb, orderedkey.Ascending)
 	case columnbatch.TypeFloat64:
 		var f float64
 		if cb.Kind == CopyColumnInt64 {
@@ -382,28 +372,19 @@ func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColum
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, 0, errors.New("vibedb: invalid float primary key")
 		}
-		nb := pginput.AppendFloat8(w.numBuf[:0], f)
-		size, ok := orderedkey.NumberEncodedSize(nb)
-		if !ok {
-			return 0, 0, errors.New("vibedb: invalid float primary key")
+		pb.keyArena, err = appendOrderedCopyPKNumber(pb.keyArena, pginput.AppendFloat8(w.numBuf[:0], f), w.limits.MaxKeyBytes)
+		if err != nil {
+			return 0, 0, err
 		}
-		if size > w.limits.MaxKeyBytes {
-			return 0, 0, durable.ErrKeyTooLarge
-		}
-		pb.keyArena, _ = orderedkey.AppendNumber(pb.keyArena, nb, orderedkey.Ascending)
 	case columnbatch.TypeBool:
 		if w.limits.MaxKeyBytes < 1 {
 			return 0, 0, durable.ErrKeyTooLarge
 		}
 		pb.keyArena, _ = orderedkey.AppendBool(pb.keyArena, cb.Bools[row], orderedkey.Ascending)
 	case columnbatch.TypeBytes:
-		raw := cb.BytesAt(row)
-		if len(raw)+2 > w.limits.MaxKeyBytes {
-			return 0, 0, durable.ErrKeyTooLarge
-		}
-		pb.keyArena, _ = orderedkey.AppendString(pb.keyArena, raw, orderedkey.Ascending)
-		if len(pb.keyArena)-kStart > w.limits.MaxKeyBytes {
-			return 0, 0, durable.ErrKeyTooLarge
+		pb.keyArena, err = appendOrderedCopyPKBytes(pb.keyArena, cb.BytesAt(row), w.limits.MaxKeyBytes)
+		if err != nil {
+			return 0, 0, err
 		}
 	default:
 		return 0, 0, errors.New("vibedb: unsupported primary key type")

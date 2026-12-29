@@ -176,6 +176,23 @@ func admitUpdateCaptureBytes(stagedBytes, keyLen, docLen, maxBatchBytes int, tab
 	return stagedBytes + keyLen + docLen, nil
 }
 
+func (s *stmt) validateAndRouteColumnUpdate(
+	t *table, assignments []sqlast.UpdateAssignment, args []any, validateExprBindings bool,
+) error {
+	if err := validateDeclaredColumnAssignments(s.mutation.Table(), t.meta, assignments); err != nil {
+		return err
+	}
+	if err := validateColumnAssignmentBindings(assignments, args); err != nil {
+		return err
+	}
+	if validateExprBindings {
+		if err := s.mutation.ValidateUpdateExpressionBindings(args); err != nil {
+			return err
+		}
+	}
+	return s.conn.routeDelete(s.mutation, args)
+}
+
 func (s *stmt) captureMutationInto(
 	ctx context.Context,
 	args []any,
@@ -201,15 +218,7 @@ func (s *stmt) captureMutationInto(
 	if s.mutation.Kind() == query.DMLUpdate {
 		assignments = s.mutation.Tree().Update.Assignments
 		if len(assignments) != 0 {
-			if err := validateDeclaredColumnAssignments(
-				s.mutation.Table(), t.meta, assignments,
-			); err != nil {
-				return err
-			}
-			if err := validateColumnAssignmentBindings(assignments, args); err != nil {
-				return err
-			}
-			if err := s.conn.routeDelete(s.mutation, args); err != nil {
+			if err := s.validateAndRouteColumnUpdate(t, assignments, args, false); err != nil {
 				return err
 			}
 		} else {
@@ -374,21 +383,10 @@ func (s *stmt) captureMutationImagesInto(
 	case query.DMLUpdate:
 		assignments = s.mutation.Tree().Update.Assignments
 		if len(assignments) != 0 {
-			if err := validateDeclaredColumnAssignments(
-				s.mutation.Table(), t.meta, assignments,
-			); err != nil {
-				return err
-			}
-			if err := validateColumnAssignmentBindings(assignments, args); err != nil {
-				return err
-			}
-			if err := s.mutation.ValidateUpdateExpressionBindings(args); err != nil {
-				return err
-			}
 			// A column UPDATE first proves that its predicate addresses one
 			// physical shard. Per-row postimages below then prove that no row
 			// moves out of that shard.
-			if err := s.conn.routeDelete(s.mutation, args); err != nil {
+			if err := s.validateAndRouteColumnUpdate(t, assignments, args, true); err != nil {
 				return err
 			}
 			if jf := s.mutation.JoinFilter(); jf != nil {

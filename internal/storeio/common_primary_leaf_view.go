@@ -56,12 +56,17 @@ func AdmittedCommonPrimaryLeaf(
 	}
 }
 
+func commonPrimaryLeafCheckpointValue(payload []byte, layout *commonPrimaryLeafLayout, checkpoint int) int {
+	at := layout.checkpointStart + checkpoint*layout.checkpointWidth
+	if layout.checkpointWidth == 2 {
+		return int(binary.LittleEndian.Uint16(payload[at:]))
+	}
+	return int(payload[at])
+}
+
 func (v *CommonPrimaryLeafView) validate(logicalID uint64) error {
 	boundaries := int(v.count) + 1
 	stashBitmapBits := v.class.stashSlots()
-	if v.class == CommonPrimaryLeafNarrow {
-		stashBitmapBits = 0
-	}
 	ones := 0
 	for index := 0; index < v.layout.highBytes; index++ {
 		ones += bits.OnesCount8(v.payload[v.layout.highStart+index])
@@ -85,18 +90,12 @@ func (v *CommonPrimaryLeafView) validate(logicalID uint64) error {
 		want, ok := commonPrimaryLeafSelectFromStart(
 			v.payload, &v.layout, index,
 		)
-		at := v.layout.checkpointStart +
-			(index/v.layout.checkpointStride)*v.layout.checkpointWidth
-		got := int(v.payload[at])
-		if v.layout.checkpointWidth == 2 {
-			got = int(binary.LittleEndian.Uint16(v.payload[at:]))
-		}
+		got := commonPrimaryLeafCheckpointValue(v.payload, &v.layout, index/v.layout.checkpointStride)
 		if !ok || got != want {
 			return fmt.Errorf("%w: checkpoint", ErrCommonPrimaryLeafCorrupt)
 		}
 	}
 	var seen [4]uint64
-	var wantFilter [commonPrimaryLeafNarrowFilter]byte
 	var wantWide [commonPrimaryLeafWideHash]byte
 	live, stash := 0, 0
 	for slot := range CommonPrimaryLeafNormalSlots {
@@ -125,9 +124,7 @@ func (v *CommonPrimaryLeafView) validate(logicalID uint64) error {
 			rank = int(rankCode)
 		}
 		if !isLive {
-			if rankCode != 0 ||
-				v.class == CommonPrimaryLeafNarrow &&
-					v.payload[v.layout.stashTagStart+index] != 0 {
+			if rankCode != 0 {
 				return fmt.Errorf("%w: empty stash", ErrCommonPrimaryLeafCorrupt)
 			}
 			continue
@@ -144,19 +141,12 @@ func (v *CommonPrimaryLeafView) validate(logicalID uint64) error {
 			return fmt.Errorf("%w: stash key", ErrCommonPrimaryLeafCorrupt)
 		}
 		hash := commonPrimaryLeafHash(v.seed, key)
-		if v.class == CommonPrimaryLeafNarrow {
-			if v.payload[v.layout.stashTagStart+index] != byte(hash>>56) {
-				return fmt.Errorf("%w: stash tag", ErrCommonPrimaryLeafCorrupt)
-			}
-			commonPrimaryLeafFilterAdd(wantFilter[:], hash)
-		} else {
-			home := int(hash>>32) & (commonPrimaryLeafWideHash - 1)
-			for probe := range commonPrimaryLeafWideHash {
-				at := (home + probe) & (commonPrimaryLeafWideHash - 1)
-				if wantWide[at] == 0 {
-					wantWide[at] = byte(index + 1)
-					break
-				}
+		home := int(hash>>32) & (commonPrimaryLeafWideHash - 1)
+		for probe := range commonPrimaryLeafWideHash {
+			at := (home + probe) & (commonPrimaryLeafWideHash - 1)
+			if wantWide[at] == 0 {
+				wantWide[at] = byte(index + 1)
+				break
 			}
 		}
 		stash++
@@ -164,13 +154,6 @@ func (v *CommonPrimaryLeafView) validate(logicalID uint64) error {
 	}
 	if live != int(v.count) || stash != int(v.stashCount) {
 		return fmt.Errorf("%w: live counts", ErrCommonPrimaryLeafCorrupt)
-	}
-	if v.class == CommonPrimaryLeafNarrow &&
-		!bytes.Equal(
-			wantFilter[:],
-			v.payload[v.layout.filterStart:v.layout.filterStart+v.layout.filterLen],
-		) {
-		return fmt.Errorf("%w: stash filter", ErrCommonPrimaryLeafCorrupt)
 	}
 	if v.class == CommonPrimaryLeafWide &&
 		!bytes.Equal(
@@ -271,11 +254,7 @@ func (v *CommonPrimaryLeafView) boundary(index int) (uint16, bool) {
 	}
 	checkpoint := index / v.layout.checkpointStride
 	baseIndex := checkpoint * v.layout.checkpointStride
-	at := v.layout.checkpointStart + checkpoint*v.layout.checkpointWidth
-	position := int(v.payload[at])
-	if v.layout.checkpointWidth == 2 {
-		position = int(binary.LittleEndian.Uint16(v.payload[at:]))
-	}
+	position := commonPrimaryLeafCheckpointValue(v.payload, &v.layout, checkpoint)
 	if position < 0 || position >= v.layout.highBytes*8 ||
 		v.payload[v.layout.highStart+position/8]&
 			(byte(1)<<uint(position&7)) == 0 {
@@ -509,42 +488,19 @@ func (v *CommonPrimaryLeafView) LookupRawHashed(
 			}
 		}
 	}
-	if v.class == CommonPrimaryLeafWide {
-		home := int(hash>>32) & (commonPrimaryLeafWideHash - 1)
-		for probe := range commonPrimaryLeafWideHash {
-			entry := v.payload[v.layout.stashHashStart+
-				(home+probe)&(commonPrimaryLeafWideHash-1)]
-			if entry == 0 {
-				break
-			}
-			stash := int(entry) - 1
-			rank := int(v.payload[v.layout.stashRankStart+stash])
-			if raw, overflow, ok := v.lookupRankRaw(rank, key); ok {
-				return uint8(CommonPrimaryLeafNormalSlots + stash),
-					raw, overflow, true
-			}
+	home := int(hash>>32) & (commonPrimaryLeafWideHash - 1)
+	for probe := range commonPrimaryLeafWideHash {
+		entry := v.payload[v.layout.stashHashStart+
+			(home+probe)&(commonPrimaryLeafWideHash-1)]
+		if entry == 0 {
+			break
 		}
-		return 0, nil, false, false
-	}
-	if v.stashCount == 0 ||
-		!commonPrimaryLeafFilterMayContain(
-			v.payload[v.layout.filterStart:v.layout.filterStart+v.layout.filterLen],
-			hash,
-		) {
-		return 0, nil, false, false
-	}
-	mask := v.stashMask()
-	tag := byte(hash >> 56)
-	for mask != 0 {
-		stash := bits.TrailingZeros64(mask)
-		if v.payload[v.layout.stashTagStart+stash] == tag {
-			rank := int(v.payload[v.layout.stashRankStart+stash]) - 1
-			if raw, overflow, ok := v.lookupRankRaw(rank, key); ok {
-				return uint8(CommonPrimaryLeafNormalSlots + stash),
-					raw, overflow, true
-			}
+		stash := int(entry) - 1
+		rank := int(v.payload[v.layout.stashRankStart+stash])
+		if raw, overflow, ok := v.lookupRankRaw(rank, key); ok {
+			return uint8(CommonPrimaryLeafNormalSlots + stash),
+				raw, overflow, true
 		}
-		mask &= mask - 1
 	}
 	return 0, nil, false, false
 }
@@ -573,15 +529,6 @@ func (v *CommonPrimaryLeafView) lookupRankRaw(
 }
 
 func (v *CommonPrimaryLeafView) stashMask() uint64 {
-	if v.class == CommonPrimaryLeafNarrow {
-		var mask uint64
-		for stash := 0; stash < v.class.stashSlots(); stash++ {
-			if v.payload[v.layout.stashRankStart+stash] != 0 {
-				mask |= uint64(1) << uint(stash)
-			}
-		}
-		return mask
-	}
 	if v.layout.stashBitmapLen == 4 {
 		return uint64(binary.LittleEndian.Uint32(
 			v.payload[v.layout.stashBitmap:],
@@ -601,13 +548,6 @@ func (v *CommonPrimaryLeafView) slotRank(slot uint8) (int, bool) {
 		return int(v.payload[v.layout.normalRankStart+int(slot)]), true
 	}
 	stash := int(slot) - CommonPrimaryLeafNormalSlots
-	if v.class == CommonPrimaryLeafNarrow {
-		rank := v.payload[v.layout.stashRankStart+stash]
-		if rank == 0 {
-			return 0, false
-		}
-		return int(rank) - 1, true
-	}
 	if v.payload[v.layout.stashBitmap+stash/8]&
 		(byte(1)<<uint(stash&7)) == 0 {
 		return 0, false
@@ -801,9 +741,6 @@ func (v *CommonPrimaryLeafView) rankSlots() (
 	for mask != 0 {
 		stash := bits.TrailingZeros64(mask)
 		rank := v.payload[v.layout.stashRankStart+stash]
-		if v.class == CommonPrimaryLeafNarrow {
-			rank--
-		}
 		bit := uint64(1) << uint(rank&63)
 		if int(rank) >= int(v.count) || seen[rank>>6]&bit != 0 {
 			return slots, false

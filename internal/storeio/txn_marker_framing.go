@@ -171,6 +171,24 @@ func validateTxnTableRefs(targets []TxnTableRef) error {
 	return nil
 }
 
+func writeTxnMarkerFrame(dst []byte, kind uint16, sequence uint64, padded int) []byte {
+	buf := dst[:padded]
+	binary.LittleEndian.PutUint32(buf[0:4], txnMarkerRecordMagic)
+	binary.LittleEndian.PutUint16(buf[4:6], kind)
+	buf[6], buf[7] = 0, 0
+	binary.LittleEndian.PutUint64(buf[8:16], sequence)
+	return buf
+}
+
+func sealTxnMarkerFrame(buf []byte, bodyEnd int) {
+	checksum := PageChecksum(buf[:bodyEnd])
+	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
+	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
+	if bodyEnd+8 < len(buf) {
+		clear(buf[bodyEnd+8:])
+	}
+}
+
 func encodeTxnDecisionRecord(
 	dst []byte, sequence, txnID uint64, targets []TxnTableRef) (int, error) {
 	if sequence == 0 || txnID == 0 {
@@ -189,11 +207,7 @@ func encodeTxnDecisionRecord(
 			ErrInvalidWrite, len(dst), padded,
 		)
 	}
-	buf := dst[:padded]
-	binary.LittleEndian.PutUint32(buf[0:4], txnMarkerRecordMagic)
-	binary.LittleEndian.PutUint16(buf[4:6], TxnMarkerRecordKindDecision)
-	buf[6], buf[7] = 0, 0
-	binary.LittleEndian.PutUint64(buf[8:16], sequence)
+	buf := writeTxnMarkerFrame(dst, TxnMarkerRecordKindDecision, sequence, padded)
 	binary.LittleEndian.PutUint64(buf[16:24], txnID)
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(targets)))
 	buf[28], buf[29], buf[30], buf[31] = 0, 0, 0, 0
@@ -206,12 +220,7 @@ func encodeTxnDecisionRecord(
 		)
 		cursor += TxnTableRefSize
 	}
-	checksum := PageChecksum(buf[:cursor])
-	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
-	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
-	if cursor+8 < len(buf) {
-		clear(buf[cursor+8:])
-	}
+	sealTxnMarkerFrame(buf, cursor)
 	return padded, nil
 }
 
@@ -234,22 +243,9 @@ func encodeTxnRetirementRecord(
 			ErrInvalidWrite, len(dst), padded,
 		)
 	}
-	buf := dst[:padded]
-	binary.LittleEndian.PutUint32(buf[0:4], txnMarkerRecordMagic)
-	binary.LittleEndian.PutUint16(buf[4:6], TxnMarkerRecordKindRetirement)
-	buf[6], buf[7] = 0, 0
-	binary.LittleEndian.PutUint64(buf[8:16], sequence)
+	buf := writeTxnMarkerFrame(dst, TxnMarkerRecordKindRetirement, sequence, padded)
 	copy(buf[16:32], storeID[:])
-	checksum := PageChecksum(buf[:TxnMarkerRecordPrefixSize])
-	binary.LittleEndian.PutUint32(
-		buf[TxnMarkerRecordPrefixSize:TxnMarkerRecordPrefixSize+4], checksum,
-	)
-	binary.LittleEndian.PutUint32(
-		buf[TxnMarkerRecordPrefixSize+4:TxnMarkerRecordPrefixSize+8], ^checksum,
-	)
-	if TxnMarkerRecordPrefixSize+8 < len(buf) {
-		clear(buf[TxnMarkerRecordPrefixSize+8:])
-	}
+	sealTxnMarkerFrame(buf, TxnMarkerRecordPrefixSize)
 	return padded, nil
 }
 

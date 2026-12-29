@@ -315,20 +315,7 @@ func applyRecursiveSQLUnknownOutput(
 }
 
 func recursiveSQLResultPosition(tree *sqlast.SelectStmt, column int) int {
-	if tree == nil || column < 0 || column >= len(tree.Columns) {
-		return 0
-	}
-	output := &tree.Columns[column]
-	if output.Scalar == nil {
-		return output.Pos
-	}
-	if output.Scalar.Kind == sqlast.ScalarCast && output.Scalar.TypedConstant {
-		return output.Scalar.TargetPos
-	}
-	if output.Scalar.Kind == sqlast.ScalarLiteral {
-		return output.Scalar.Value.Pos
-	}
-	return output.Scalar.Pos
+	return setSQLSelectOutputPosition(tree, column, false)
 }
 
 func positionedRecursiveSQLCloneError(
@@ -354,20 +341,7 @@ func (p *recursiveSQLPreparedDefinition) release() {
 	if p == nil || p.transferred {
 		return
 	}
-	anchor, recursive := p.anchor, p.recursive
-	anchorStmt, recursiveStmt := p.anchorStmt, p.recursiveStmt
-	if anchor != nil {
-		anchor.Release()
-	}
-	if recursive != nil && recursive != anchor {
-		recursive.Release()
-	}
-	if anchorStmt != nil {
-		anchorStmt.Release()
-	}
-	if recursiveStmt != nil && recursiveStmt != anchorStmt {
-		recursiveStmt.Release()
-	}
+	releaseRecursiveTermPair(p.anchor, p.recursive, p.anchorStmt, p.recursiveStmt)
 	*p = recursiveSQLPreparedDefinition{}
 }
 
@@ -855,8 +829,14 @@ func recursiveSQLPhysicalSource(
 	if tree == nil || depth > 2*1024 {
 		return sqlast.TableRef{}, false
 	}
+	var found sqlast.TableRef
+	var ok bool
 	if tree.Set != nil {
-		return recursiveSQLPhysicalSetSource(tree.Set.Root, self, depth+1)
+		walkSetSelects(tree.Set.Root, depth, func(sub *sqlast.SelectStmt, d int) bool {
+			found, ok = recursiveSQLPhysicalSource(sub, self, d)
+			return !ok
+		})
+		return found, ok
 	}
 	for i := range tree.From {
 		ref := &tree.From[i]
@@ -866,63 +846,26 @@ func recursiveSQLPhysicalSource(
 				return *ref, true
 			}
 		case sqlast.RelationDerived:
-			if physical, ok := recursiveSQLPhysicalSource(ref.Query, self, depth+1); ok {
+			if physical, hit := recursiveSQLPhysicalSource(ref.Query, self, depth+1); hit {
 				return physical, true
 			}
 		case sqlast.RelationCTE:
 			if ref.Query != self {
-				if physical, ok := recursiveSQLPhysicalSource(ref.Query, self, depth+1); ok {
+				if physical, hit := recursiveSQLPhysicalSource(ref.Query, self, depth+1); hit {
 					return physical, true
 				}
 			}
 		}
 	}
-	if physical, ok := recursiveSQLPhysicalExprSource(tree.Where, self, depth+1); ok {
-		return physical, true
+	if !walkExprSubqueries(tree.Where, depth, func(sub *sqlast.SelectStmt, d int) bool {
+		found, ok = recursiveSQLPhysicalSource(sub, self, d)
+		return !ok
+	}) {
+		return found, true
 	}
-	return recursiveSQLPhysicalExprSource(tree.Having, self, depth+1)
-}
-
-func recursiveSQLPhysicalSetSource(
-	expr *sqlast.SetExpr,
-	self *sqlast.SelectStmt,
-	depth int,
-) (sqlast.TableRef, bool) {
-	if expr == nil {
-		return sqlast.TableRef{}, false
-	}
-	switch expr.Kind {
-	case sqlast.SetSelectExpr:
-		return recursiveSQLPhysicalSource(expr.Select, self, depth+1)
-	case sqlast.SetBinaryExpr:
-		if physical, ok := recursiveSQLPhysicalSetSource(expr.Left, self, depth+1); ok {
-			return physical, true
-		}
-		return recursiveSQLPhysicalSetSource(expr.Right, self, depth+1)
-	case sqlast.SetGroupExpr:
-		return recursiveSQLPhysicalSetSource(expr.Child, self, depth+1)
-	default:
-		return sqlast.TableRef{}, false
-	}
-}
-
-func recursiveSQLPhysicalExprSource(
-	expr *sqlast.Expr,
-	self *sqlast.SelectStmt,
-	depth int,
-) (sqlast.TableRef, bool) {
-	if expr == nil {
-		return sqlast.TableRef{}, false
-	}
-	if expr.Subquery != nil {
-		if physical, ok := recursiveSQLPhysicalSource(expr.Subquery, self, depth+1); ok {
-			return physical, true
-		}
-	}
-	for _, child := range expr.Kids {
-		if physical, ok := recursiveSQLPhysicalExprSource(child, self, depth+1); ok {
-			return physical, true
-		}
-	}
-	return sqlast.TableRef{}, false
+	walkExprSubqueries(tree.Having, depth, func(sub *sqlast.SelectStmt, d int) bool {
+		found, ok = recursiveSQLPhysicalSource(sub, self, d)
+		return !ok
+	})
+	return found, ok
 }

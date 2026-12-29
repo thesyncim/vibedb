@@ -445,6 +445,47 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	if t.collection != nil {
 		return t, nil
 	}
+	return d.materializeTableWithSeedLocked(name, t, func(collection *durable.Table) error {
+		if !t.isColumnar() && !t.meta.isMaterializedView() && !t.meta.isUnpopulatedMatView() {
+			if s, ok := t.meta.compileSQLTypedTupleSchema(); ok {
+				collection.SetTypedTupleSchema(s)
+			}
+		}
+		switch {
+		case len(documents) == 0:
+			return nil
+		case t.isColumnar():
+			return t.putColumnarSeeds(collection, documents)
+		default:
+			return putSeedsAtomic(collection, documents)
+		}
+	})
+}
+
+// materializeColumnarBatchesLocked publishes a newly-materialized "VCSB"
+// columnar table seeded directly from typed column batches (zero JSON roundtrip).
+func (d *database) materializeColumnarBatchesLocked(
+	name string,
+	keys [][]byte,
+	batches []*columnbatch.Batch,
+) (*table, error) {
+	t := d.tables.get(name)
+	if t == nil || t.collection != nil || !t.isColumnar() {
+		return t, nil
+	}
+	return d.materializeTableWithSeedLocked(name, t, func(collection *durable.Table) error {
+		if len(keys) == 0 {
+			return nil
+		}
+		return collection.PutColumnarBatches(keys, batches)
+	})
+}
+
+func (d *database) materializeTableWithSeedLocked(
+	name string,
+	t *table,
+	seed func(*durable.Table) error,
+) (*table, error) {
 	// A candidate whose engine Close stops at a retryable lifecycle phase must
 	// remain owned by the database. Reserve its bounded cleanup slot before any
 	// engine resource is created, so no error path can strand a writer lock or
@@ -463,59 +504,9 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 		return nil, err
 	}
 	tmpPath := file.Name()
-	options := t.durableOptions()
-	collection, err := durable.Create(file, options)
+	collection, err := durable.Create(file, t.durableOptions())
 	if err == nil {
-		if !t.isColumnar() && !t.meta.isMaterializedView() && !t.meta.isUnpopulatedMatView() {
-			if s, ok := t.meta.compileSQLTypedTupleSchema(); ok {
-				collection.SetTypedTupleSchema(s)
-			}
-		}
-		switch {
-		case len(documents) == 0:
-		case t.isColumnar():
-			err = t.putColumnarSeeds(collection, documents)
-		default:
-			err = putSeedsAtomic(collection, documents)
-		}
-	}
-	if err != nil {
-		return nil, errors.Join(err, d.discardUnpublishedStorageLocked(
-			collection, file, tmpPath,
-		))
-	}
-	return d.publishMaterializedTableLocked(t, tmpPath, path, file, collection)
-}
-
-// materializeColumnarBatchesLocked publishes a newly-materialized "VCSB"
-// columnar table seeded directly from typed column batches (zero JSON roundtrip).
-func (d *database) materializeColumnarBatchesLocked(
-	name string,
-	keys [][]byte,
-	batches []*columnbatch.Batch,
-) (*table, error) {
-	t := d.tables.get(name)
-	if t == nil || t.collection != nil || !t.isColumnar() {
-		return t, nil
-	}
-	if err := d.checkRetirementCapacityLocked(1); err != nil {
-		return nil, err
-	}
-	if err := d.ensureDataDir(); err != nil {
-		return nil, err
-	}
-	path := d.tablePath(name)
-	file, err := createPublishableTableTemp(
-		d.dataDir, "."+filepath.Base(path)+".tmp-",
-	)
-	if err != nil {
-		return nil, err
-	}
-	tmpPath := file.Name()
-	options := t.durableOptions()
-	collection, err := durable.Create(file, options)
-	if err == nil && len(keys) > 0 {
-		err = collection.PutColumnarBatches(keys, batches)
+		err = seed(collection)
 	}
 	if err != nil {
 		return nil, errors.Join(err, d.discardUnpublishedStorageLocked(

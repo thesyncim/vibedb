@@ -302,7 +302,7 @@ func (s *Segment) buildDoc(src []byte, schema *Schema) (vibejson.Index, ShapeTap
 			}
 		}
 		n := len(index.Entries)
-		if n > 0 && unsafe.SliceData(index.Entries) != unsafe.SliceData(free) {
+		if n > 0 && (cap(free) == 0 || &index.Entries[0] != &free[:1][0]) {
 			return index, ShapeTapeRef{}, nil
 		}
 		index.Entries = index.Entries[:n:n]

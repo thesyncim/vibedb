@@ -149,7 +149,6 @@ func ImportPGWireConn(
 		return Stats{}, fmt.Errorf("%w over pgwire; use an embedded --db target", ErrContinueOnErrorUnsupported)
 	}
 	start := time.Now()
-	lastProgress := start
 
 	c := &pgWireConn{
 		r: bufio.NewReaderSize(rw, 64<<10),
@@ -177,25 +176,7 @@ func ImportPGWireConn(
 		stats.Duration = time.Since(start)
 	}()
 	copyFrameBuf := make([]byte, 0, 32<<10)
-
-	reportProgress := func(table string, force bool) {
-		if cfg.OnProgress == nil {
-			return
-		}
-		now := time.Now()
-		if !force && cfg.ProgressInterval > 0 && now.Sub(lastProgress) < cfg.ProgressInterval {
-			return
-		}
-		lastProgress = now
-		cfg.OnProgress(Progress{
-			Table:        table,
-			Statements:   stats.Statements,
-			CopyTables:   stats.CopyTables,
-			RowsImported: stats.RowsImported,
-			BytesRead:    sr.BytesRead(),
-			Elapsed:      now.Sub(start),
-		})
-	}
+	progress := progressReporter{cfg: cfg, sr: sr, stats: &stats, start: start, last: start}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -215,22 +196,18 @@ func ImportPGWireConn(
 			if _, err := c.simpleQuery(sqlText); err != nil {
 				// Skip only a statement rejected outside a transaction. An
 				// aborted transaction can otherwise turn COMMIT into ROLLBACK.
-				if cfg.SkipUnsupported && c.readyStatus == 'I' && isSkippableDumpError(sqlText, err) {
-					stats.SkippedStatements++
-					if cfg.OnSkipped != nil {
-						cfg.OnSkipped(sqlText, err)
-					}
+				if c.readyStatus == 'I' && maybeSkipUnsupported(cfg, &stats, sqlText, err) {
 					continue
 				}
 				return stats, fmt.Errorf("pgdump: pgwire statement #%d (%s): %w", stats.Statements+1, truncateSnippet(sqlText, 120), err)
 			}
 			stats.Statements++
-			reportProgress("", false)
+			progress.report("", false)
 
 		case ChunkCopy:
 			rows, err := c.streamCopyIn(ctx, sr, copyHdr.RawSQL, &copyFrameBuf, func(delta int64) {
 				stats.RowsImported += delta
-				reportProgress(copyHdr.Table, false)
+				progress.report(copyHdr.Table, false)
 			})
 			if err != nil {
 				return stats, fmt.Errorf("pgdump: pgwire COPY %s: %w", copyHdr.Table, err)
@@ -238,11 +215,11 @@ func ImportPGWireConn(
 			_ = rows
 			stats.CopyTables++
 			stats.Statements++
-			reportProgress(copyHdr.Table, false)
+			progress.report(copyHdr.Table, false)
 		}
 	}
 
-	reportProgress("", true)
+	progress.report("", true)
 	return stats, nil
 }
 

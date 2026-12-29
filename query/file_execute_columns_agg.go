@@ -195,6 +195,20 @@ func fastColumnSumMatches(op Op, v, target int64) bool {
 	}
 }
 
+func ensureFastSumAccs(part *filePartial, slot *fileSlot, n int) []aggAcc {
+	if part.accs != nil {
+		return part.accs
+	}
+	accs := resize(slot.accs, n)
+	resetAggs(accs)
+	return accs
+}
+
+func (p *plan) storeFastSumAccs(part *filePartial, slot *fileSlot, accs []aggAcc) {
+	slot.accs, part.accs = accs, accs
+	part.bytes = int64(len(accs)) * aggAccStructBytes
+}
+
 // tryReduceFastSum reduces a single-row COUNT(*)/SUM(int) batch directly from
 // ColumnBlockInts without spreading ints, boxing scalars, or building a
 // selection vector. It returns false (preserving prior part.accs) whenever any
@@ -235,17 +249,8 @@ func (p *plan) tryReduceFastSum(
 					I64:  vals[lo:hi],
 				}
 				chunkSum, chunkCount, overflow := columnbatch.SumInt64(&cb, nil)
-				if overflow {
-					rleRes := EvalLocalRLEAggFromInts(vals, nil)
-					if rleRes.Overflow {
-						return false, nil
-					}
-					colSum = rleRes.Sum
-					colCount = rleRes.Count
-					break
-				}
 				next := colSum + chunkSum
-				if ((colSum ^ next) & (chunkSum ^ next)) < 0 {
+				if overflow || ((colSum^next)&(chunkSum^next)) < 0 {
 					rleRes := EvalLocalRLEAggFromInts(vals, nil)
 					if rleRes.Overflow {
 						return false, nil
@@ -260,11 +265,7 @@ func (p *plan) tryReduceFastSum(
 			sums[i] = colSum
 			counts[i] = colCount
 		}
-		accs := part.accs
-		if accs == nil {
-			accs = resize(slot.accs, len(p.columns))
-			resetAggs(accs)
-		}
+		accs := ensureFastSumAccs(part, slot, len(p.columns))
 		for i, col := range p.columns {
 			switch col.agg {
 			case aggCount:
@@ -277,8 +278,7 @@ func (p *plan) tryReduceFastSum(
 				}
 			}
 		}
-		slot.accs, part.accs = accs, accs
-		part.bytes = int64(len(accs)) * aggAccStructBytes
+		p.storeFastSumAccs(part, slot, accs)
 		return true, nil
 	}
 
@@ -298,11 +298,7 @@ func (p *plan) tryReduceFastSum(
 			}
 		}
 	}
-	accs := part.accs
-	if accs == nil {
-		accs = resize(slot.accs, len(p.columns))
-		resetAggs(accs)
-	}
+	accs := ensureFastSumAccs(part, slot, len(p.columns))
 	fvals := fb.Ints[:rows]
 	target := fs.filterVal
 	op := fs.filterOp
@@ -356,8 +352,7 @@ func (p *plan) tryReduceFastSum(
 				}
 			}
 		}
-		slot.accs, part.accs = accs, accs
-		part.bytes = int64(len(accs)) * aggAccStructBytes
+		p.storeFastSumAccs(part, slot, accs)
 		return true, nil
 	}
 
@@ -398,11 +393,7 @@ func (p *plan) tryReduceDictFilterSum(
 	if !ok {
 		return false, nil
 	}
-	accs := part.accs
-	if accs == nil {
-		accs = resize(slot.accs, len(p.columns))
-		resetAggs(accs)
-	}
+	accs := ensureFastSumAccs(part, slot, len(p.columns))
 	for i, col := range p.columns {
 		switch col.agg {
 		case aggCount:
@@ -416,8 +407,7 @@ func (p *plan) tryReduceDictFilterSum(
 			}
 		}
 	}
-	slot.accs, part.accs = accs, accs
-	part.bytes = int64(len(accs)) * aggAccStructBytes
+	p.storeFastSumAccs(part, slot, accs)
 	return true, nil
 }
 
@@ -566,6 +556,14 @@ func (g *fastIntGroupTable) consumeHyper(keys, vals []int64) bool {
 	return true
 }
 
+func (g *fastIntGroupTable) recordBatch(n int) {
+	g.rows += uint64(n)
+	g.batches++
+	if n > g.peakRows {
+		g.peakRows = n
+	}
+}
+
 func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
 	blocks := b.Columns()
 	if blocks == nil {
@@ -581,7 +579,6 @@ func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
 		g.declined = true
 		return tableaccess.ErrStop
 	}
-	keys := kb.Ints[:n]
 	var vals []int64
 	if g.hasSum {
 		vb := &blocks[g.valCol]
@@ -591,20 +588,7 @@ func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
 		}
 		vals = vb.Ints[:n]
 	}
-
-	if g.hyperMode {
-		if !g.consumeHyper(keys, vals) {
-			g.declined = true
-			return tableaccess.ErrStop
-		}
-		g.rows += uint64(n)
-		g.batches++
-		if n > g.peakRows {
-			g.peakRows = n
-		}
-		return nil
-	}
-	return g.consumeKeysVals(keys, vals)
+	return g.consumeKeysVals(kb.Ints[:n], vals)
 }
 
 func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
@@ -617,11 +601,7 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 			g.declined = true
 			return tableaccess.ErrStop
 		}
-		g.rows += uint64(n)
-		g.batches++
-		if n > g.peakRows {
-			g.peakRows = n
-		}
+		g.recordBatch(n)
 		return nil
 	}
 
@@ -682,11 +662,7 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 		}
 	}
 	g.groups = groups
-	g.rows += uint64(n)
-	g.batches++
-	if n > g.peakRows {
-		g.peakRows = n
-	}
+	g.recordBatch(n)
 	return nil
 }
 

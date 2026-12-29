@@ -1,6 +1,9 @@
 package storeio
 
-import "unsafe"
+import (
+	"sync"
+	"unsafe"
+)
 
 // IntegerGroupShapeWorkspace is caller-owned per-shape scratch for one
 // compact grouped scan. Its fields intentionally remain private; the type is
@@ -152,6 +155,10 @@ func (v *CompactPrimaryStripeView) VisitResolvedIntegerGroupsBatch(
 	return v.visitResolvedIntegerGroups(groupResolver, sumResolver, shapeSeen, shapeWork, batch, nil, visitBatch)
 }
 
+var integerGroupKeyScratchPool = sync.Pool{
+	New: func() any { return new([1024]byte) },
+}
+
 func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 	groupResolver, sumResolver *UnifiedHoleResolver,
 	shapeSeen []int, shapeWork []IntegerGroupShapeWorkspace,
@@ -164,13 +171,10 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		len(shapeWork) < v.shapeCount {
 		return false, nil
 	}
-	// Admission precedes every ordinal read, so its temporary decoded keys
-	// can borrow the already charged integer arena. The memory contains no
-	// pointers, and the byte view stays within the supplied slice's bounds.
-	keySlots := min(len(shapeSeen), 1024/int(unsafe.Sizeof(int(0))))
-	keyScratch := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(shapeSeen))),
-		keySlots*int(unsafe.Sizeof(int(0))))
-	usedOrdinals := shapeSeen[:max(v.shapeCount, keySlots)]
+	keyScratchBuf := integerGroupKeyScratchPool.Get().(*[1024]byte)
+	defer integerGroupKeyScratchPool.Put(keyScratchBuf)
+	keyScratch := keyScratchBuf[:]
+	usedOrdinals := shapeSeen[:v.shapeCount]
 	defer func() {
 		if !supported {
 			clear(usedOrdinals)

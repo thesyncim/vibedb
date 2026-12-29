@@ -24,15 +24,7 @@ func (p *PathExpr) AppendSpec(dst []byte) []byte {
 		}
 		return dst
 	}
-	for i := range p.Segments {
-		dst = append(dst, '/')
-		if p.Segments[i].IsIndex {
-			dst = strconv.AppendInt(dst, int64(p.Segments[i].Index), 10)
-			continue
-		}
-		dst = appendPointerToken(dst, p.Segments[i].Key)
-	}
-	return dst
+	return p.AppendPointer(dst)
 }
 
 // Spec is AppendSpec into a fresh string, for diagnostics and tests. Lowering

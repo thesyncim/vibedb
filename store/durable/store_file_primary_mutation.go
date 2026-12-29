@@ -209,26 +209,7 @@ func (c *Table) acquirePrimaryPath(
 		if !admitMutation {
 			return nil
 		}
-		path.leaf, err = storeio.AdmittedPrimaryLeafForMutationWithScratch(
-			path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
-			storeio.CommonPrimaryLeafBounds{
-				FileEnd:           state.fileEnd,
-				NextLogicalID:     state.root.NextLogicalID,
-				AllocationQuantum: state.root.PageSize,
-			},
-			c.primaryLeafMutationScratch,
-		)
-		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-			if stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-				path.leafLease.Header(), path.leafLease.Payload(), c.storeID, path.leafRoute.Bucket,
-			); ok {
-				return fmt.Errorf(
-					"expand compact mutation bucket=%d rows=%d payload=%d: %w",
-					path.leafRoute.Bucket, stripe.Len(), stripe.EncodedPayloadBytes(), err,
-				)
-			}
-		}
-		return err
+		return c.admitPrimaryMutationLeaf(path, state)
 	}
 	bounds := storeio.GlobalTabletCatalogBounds{
 		StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
@@ -319,13 +300,17 @@ func (c *Table) acquirePrimaryPath(
 	if !admitMutation {
 		return nil
 	}
+	return c.admitPrimaryMutationLeaf(path, state)
+}
+
+func (c *Table) admitPrimaryMutationLeaf(
+	path *filePrimaryMutationPath,
+	state *fileStoreState,
+) error {
+	var err error
 	path.leaf, err = storeio.AdmittedPrimaryLeafForMutationWithScratch(
 		path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd:           state.fileEnd,
-			NextLogicalID:     state.root.NextLogicalID,
-			AllocationQuantum: state.root.PageSize,
-		},
+		c.primaryLeafBounds(state),
 		c.primaryLeafMutationScratch,
 	)
 	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
@@ -339,6 +324,13 @@ func (c *Table) acquirePrimaryPath(
 		}
 	}
 	return err
+}
+
+func (c *Table) primaryVolatileBaseOffset(state *fileStoreState) (uint64, error) {
+	if len(c.primaryPendingParents) != 0 {
+		return state.fileEnd, nil
+	}
+	return c.primaryVolatileReservationEnd(state.fileEnd)
 }
 
 func (c *Table) currentPrimaryResidentRoute(

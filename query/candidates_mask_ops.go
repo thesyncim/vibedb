@@ -79,24 +79,35 @@ func (p *compiledPredicate) bestRangeIndex(
 	return bestIdx, bestSpan, true
 }
 
-// singleColumnIndexPos finds the best ready exact index whose only column is
-// path, preferring unique indexes and breaking ties deterministically by index
-// name.
-func singleColumnIndexPos(path string, indexes []store.IndexInfo) (int, bool) {
+func bestExactIndexPos(path string, indexes []store.IndexInfo, compound bool) (int, bool) {
 	best := -1
 	for i := range indexes {
 		index := &indexes[i]
-		if index.Kind != store.IndexExact || index.State != store.IndexReady ||
-			index.ColumnCount != 1 || index.Columns[0] != path {
+		if index.Kind != store.IndexExact || index.State != store.IndexReady || index.Columns[0] != path {
+			continue
+		}
+		if compound {
+			if index.ColumnCount < 2 {
+				continue
+			}
+		} else if index.ColumnCount != 1 {
 			continue
 		}
 		if best < 0 ||
-			(index.Unique && !indexes[best].Unique) ||
-			(index.Unique == indexes[best].Unique && index.Name < indexes[best].Name) {
+			index.ColumnCount < indexes[best].ColumnCount ||
+			(index.ColumnCount == indexes[best].ColumnCount && index.Unique && !indexes[best].Unique) ||
+			(index.ColumnCount == indexes[best].ColumnCount && index.Unique == indexes[best].Unique && index.Name < indexes[best].Name) {
 			best = i
 		}
 	}
 	return best, best >= 0
+}
+
+// singleColumnIndexPos finds the best ready exact index whose only column is
+// path, preferring unique indexes and breaking ties deterministically by index
+// name.
+func singleColumnIndexPos(path string, indexes []store.IndexInfo) (int, bool) {
+	return bestExactIndexPos(path, indexes, false)
 }
 
 // singleColumnIndex finds the best ready exact index whose only column is path.
@@ -115,21 +126,7 @@ func singleColumnIndex(path string, indexes []store.IndexInfo) (store.IndexInfo,
 // (ColumnCount >= 2) whose leading column is path, preferring the narrowest
 // index (fewest suffix columns), then unique indexes, then index name.
 func leadingCompoundIndexPos(path string, indexes []store.IndexInfo) (int, bool) {
-	best := -1
-	for i := range indexes {
-		index := &indexes[i]
-		if index.Kind != store.IndexExact || index.State != store.IndexReady ||
-			index.ColumnCount < 2 || index.Columns[0] != path {
-			continue
-		}
-		if best < 0 ||
-			index.ColumnCount < indexes[best].ColumnCount ||
-			(index.ColumnCount == indexes[best].ColumnCount && index.Unique && !indexes[best].Unique) ||
-			(index.ColumnCount == indexes[best].ColumnCount && index.Unique == indexes[best].Unique && index.Name < indexes[best].Name) {
-			best = i
-		}
-	}
-	return best, best >= 0
+	return bestExactIndexPos(path, indexes, true)
 }
 
 func leadingCompoundIndex(path string, indexes []store.IndexInfo) (store.IndexInfo, bool) {

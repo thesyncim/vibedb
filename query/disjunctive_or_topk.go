@@ -12,111 +12,62 @@ import (
 	"github.com/thesyncim/vibetin/pgfts"
 )
 
-// DisjunctiveORTopKIndex evaluates cross-table disjunctive Top-K queries of the
-// form:
-//
-//	SELECT e.entity_id, GREATEST(e.last_event_at, e.created_at)
-//	FROM entities e
-//	WHERE e.tenant_id = $1
-//	  AND (
-//	      e.title_tsv @@ q
-//	      OR EXISTS (
-//	          SELECT 1
-//	          FROM memberships m
-//	          JOIN profiles p ON p.account_id = m.account_id
-//	          WHERE m.entity_id = e.entity_id AND p.name_tsv @@ q
-//	      )
-//	  )
-//	  AND <residuals>
-//	ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC
-//	LIMIT K OFFSET O
-//
-// Instead of walking entities in recency order and probing a correlated EXISTS
-// subquery for every row, each branch executes anchored on its own inverted
-// posting index (with exact and prefix binary-search range lookup), feeds a
-// shared bounded Top-(K+O) heap with O(1) epoch-stamped entity deduplication,
-// and dynamically prunes postings strictly worse than the K+O-th candidate.
-//
-// All sealed runtime tables are 100% pointer-free (noscan). Zero unsafe is used.
-// Warm calls reusing DisjunctiveScratch execute with 0 B/op, 0 allocs/op.
+// DisjunctiveORTopKIndex evaluates cross-table disjunctive Top-K queries using
+// inverted posting indexes sorted by entityRank with O(1) epoch deduplication.
 type DisjunctiveORTopKIndex struct {
-	cfg pgfts.Config
-
-	numEntities int
-	entityIDs   []uint32 // indexed by rank (0 = highest-ranked entity)
-	tenantIDs   []uint32 // indexed by rank
-	sortKeys    []int64  // indexed by rank: GREATEST(last_event_at, created_at)
-	sortValid   []uint64 // bitset indexed by rank: 1 when at least one timestamp is non-null
-	residuals   []uint64 // indexed by rank (optional; empty when all zero)
-
-	numProfiles int
-	// Minimum (newest) entityRank reachable from each profile (math.MaxUint32 if empty).
-	profileMinRank []uint32
-	// Reverse membership CSR: profileIdx -> entityRanks sorted strictly ascending (newest first).
+	cfg               pgfts.Config
+	numEntities       int
+	entityIDs         []uint32
+	tenantIDs         []uint32
+	sortKeys          []int64
+	sortValid         []uint64
+	residuals         []uint64
+	numProfiles       int
+	profileMinRank    []uint32
 	profileMemberOffs []uint32
 	profileMembers    []uint32
-
-	// Branch A: entities.title_tsv inverted index (postings store entityRank ascending).
-	titleIdx recencyTermIndex
-	// Branch B: profiles.name_tsv inverted index (postings store profileIdx sorted by
-	// profileMinRank ascending so scans break immediately once profileMinRank >= cutoff).
-	profileIdx recencyTermIndex
+	titleIdx          recencyTermIndex
+	profileIdx        recencyTermIndex
 }
 
-// DisjunctiveEntityInput describes one row of entities during index build.
 type DisjunctiveEntityInput struct {
-	EntityID       uint32
-	TenantID       uint32
-	LastEventAt    int64
-	LastEventValid bool
-	CreatedAt      int64
-	CreatedValid   bool
-	ResidualFlags  uint64
-	Title          string
+	EntityID, TenantID           uint32
+	LastEventAt, CreatedAt       int64
+	LastEventValid, CreatedValid bool
+	ResidualFlags                uint64
+	Title                        string
 }
 
-// DisjunctiveProfileInput describes one row of profiles during index build.
 type DisjunctiveProfileInput struct {
 	AccountID uint32
 	Name      string
 }
 
-// DisjunctiveMembershipInput links one profile account_id to one entity_id.
 type DisjunctiveMembershipInput struct {
-	EntityID  uint32
-	AccountID uint32
+	EntityID, AccountID uint32
 }
 
-// DisjunctiveTermMode selects boolean combination for multi-term queries.
 type DisjunctiveTermMode uint8
 
 const (
-	// DisjunctiveTermOR matches documents containing any query term.
 	DisjunctiveTermOR DisjunctiveTermMode = iota
-	// DisjunctiveTermAND matches documents containing all query terms within
-	// the same entity title (Branch A) or the same profile name (Branch B).
 	DisjunctiveTermAND
 )
 
-// DisjunctiveTerm represents one normalized lexeme or prefix predicate.
 type DisjunctiveTerm struct {
 	Bytes  []byte
 	Prefix bool
 }
 
-// DisjunctiveQuery specifies one bounded disjunctive Top-K lookup.
 type DisjunctiveQuery struct {
-	TenantID       uint32
-	RequiredFlags  uint64
-	ForbiddenFlags uint64
-	ResidualFn     func(entityID uint32) bool
-	Terms          []DisjunctiveTerm
-	Mode           DisjunctiveTermMode
-	Limit          int
-	Offset         int
+	TenantID                      uint32
+	RequiredFlags, ForbiddenFlags uint64
+	ResidualFn                    func(entityID uint32) bool
+	Terms                         []DisjunctiveTerm
+	Mode                          DisjunctiveTermMode
+	Limit, Offset                 int
 }
 
-// DisjunctiveResult is one ordered output row from DisjunctiveORTopKIndex.
 type DisjunctiveResult struct {
 	EntityID  uint32
 	SortKey   int64
@@ -124,81 +75,50 @@ type DisjunctiveResult struct {
 	Rank      uint32
 }
 
-// DisjunctiveStats records optional candidate-work counters when
-// DisjunctiveScratch.RecordStats is true.
 type DisjunctiveStats struct {
-	TitleTermsMatched   uint64
-	TitlePostingsSeen   uint64
-	ProfileTermsMatched uint64
-	ProfilesExpanded    uint64
-	MemberEdgesSeen     uint64
-	MemberPrunedEarly   uint64
-	DuplicatesSkipped   uint64
+	TitleTermsMatched, TitlePostingsSeen  uint64
+	ProfileTermsMatched, ProfilesExpanded uint64
+	MemberEdgesSeen, MemberPrunedEarly    uint64
+	DuplicatesSkipped                     uint64
 }
 
-// DisjunctiveScratch holds reusable caller-owned state so SearchTopKInto and
-// SearchTextTopKInto allocate 0 B/op, 0 allocs/op on warm calls.
+// DisjunctiveScratch holds reusable state for 0 B/op warm calls.
 type DisjunctiveScratch struct {
-	RecordStats bool
-	Stats       DisjunctiveStats
-
-	seenEpoch   EpochSeen
-	profileSeen EpochSeen
-
-	// Scratch for multi-term AND intersection (allocated only if needed).
-	andSeen      []uint32
-	andCount     []uint32
-	andEpoch     uint32
-	andStepStamp EpochSeen
-	andCands     []uint32
-
-	// Bounded max-heap of candidate entityRanks (root = worst rank in Top-M).
-	heap []uint32
-
-	// Prefix/multi-term k-way merge scratch.
-	ranges  []disjTermRange
-	cursors []disjPostCursor
-
-	// Tokenization scratch for SearchTextTopKInto.
-	tsv      pgfts.TSVector
-	tmpTerms []DisjunctiveTerm
-	termBuf  []byte
+	RecordStats            bool
+	Stats                  DisjunctiveStats
+	seenEpoch, profileSeen EpochSeen
+	andSeen, andCount      []uint32
+	andEpoch               uint32
+	andStepStamp           EpochSeen
+	andCands               []uint32
+	heap                   []uint32
+	ranges                 []disjTermRange
+	cursors                []disjPostCursor
+	tsv                    pgfts.TSVector
+	tmpTerms               []DisjunctiveTerm
+	termBuf                []byte
 }
 
-type disjTermRange struct {
-	lo int
-	hi int
-}
-
+type disjTermRange struct{ lo, hi int }
 type disjPostCursor struct {
-	pos int
-	end int
-	cur uint32
+	pos, end int
+	cur      uint32
 }
 
 // ErrDisjunctiveInvalidInput reports invalid build parameters.
 var ErrDisjunctiveInvalidInput = errors.New("query: invalid disjunctive OR Top-K build input")
 
-// DisjunctiveSortKey implements PostgreSQL GREATEST(last_event_at, created_at):
-// NULL inputs are ignored, and valid=false is returned only when both are NULL.
-func DisjunctiveSortKey(lastEventAt int64, lastEventValid bool, createdAt int64, createdValid bool) (key int64, valid bool) {
+func DisjunctiveSortKey(lastEventAt int64, lastEventValid bool, createdAt int64, createdValid bool) (int64, bool) {
 	return GreatestTS(lastEventAt, lastEventValid, createdAt, createdValid)
 }
 
-// DisjunctiveOutranks reports whether entity a strictly outranks entity b
-// under GREATEST(last_event_at, created_at) DESC NULLS LAST, entity_id ASC.
 func DisjunctiveOutranks(aKey int64, aValid bool, aID uint32, bKey int64, bValid bool, bID uint32) bool {
 	return DefaultRecencyOrder().Outranks(aKey, aValid, uint64(aID), bKey, bValid, uint64(bID))
 }
 
-// recencyTermIndex is a 100% pointer-free sorted term dictionary + flat posting
-// array. Posting slices are strictly ascending uint32 values (entityRank for
-// entities.title_tsv, profileIdx for profiles.name_tsv).
 type recencyTermIndex struct {
-	termOffs []uint32 // numTerms + 1
-	termData []byte   // concatenated lexically sorted terms
-	postOffs []uint32 // numTerms + 1
-	postings []uint32 // strictly ascending unique IDs per term
+	termOffs, postOffs, postings []uint32
+	termData                     []byte
 }
 
 func (idx *recencyTermIndex) numTerms() int {
@@ -207,23 +127,24 @@ func (idx *recencyTermIndex) numTerms() int {
 	}
 	return len(idx.termOffs) - 1
 }
-
 func (idx *recencyTermIndex) termBytes(ti int) []byte {
 	return idx.termData[idx.termOffs[ti]:idx.termOffs[ti+1]]
 }
-
 func (idx *recencyTermIndex) termPostings(ti int) []uint32 {
 	return idx.postings[idx.postOffs[ti]:idx.postOffs[ti+1]]
 }
-
-func (idx *recencyTermIndex) lookupRange(term []byte, prefix bool) (lo, hi int) {
+func (idx *recencyTermIndex) rangePostingCount(lo, hi int) int {
+	if lo >= hi {
+		return 0
+	}
+	return int(idx.postOffs[hi] - idx.postOffs[lo])
+}
+func (idx *recencyTermIndex) lookupRange(term []byte, prefix bool) (int, int) {
 	n := idx.numTerms()
 	if n == 0 || len(term) == 0 {
 		return 0, 0
 	}
-	lo = sort.Search(n, func(i int) bool {
-		return bytes.Compare(idx.termBytes(i), term) >= 0
-	})
+	lo := sort.Search(n, func(i int) bool { return bytes.Compare(idx.termBytes(i), term) >= 0 })
 	if lo >= n {
 		return 0, 0
 	}
@@ -233,281 +154,150 @@ func (idx *recencyTermIndex) lookupRange(term []byte, prefix bool) (lo, hi int) 
 		}
 		return 0, 0
 	}
-	hi = sort.Search(n-lo, func(j int) bool {
-		return !bytes.HasPrefix(idx.termBytes(lo+j), term)
-	}) + lo
-	return lo, hi
-}
-
-func (idx *recencyTermIndex) rangePostingCount(lo, hi int) int {
-	if lo >= hi {
-		return 0
-	}
-	return int(idx.postOffs[hi] - idx.postOffs[lo])
-}
-
-type recencyTermRef struct {
-	key []byte
-	id  uint32
+	return lo, sort.Search(n-lo, func(j int) bool { return !bytes.HasPrefix(idx.termBytes(lo+j), term) }) + lo
 }
 
 const (
 	recencyPostChunkShift = 11
 	recencyPostChunkSize  = 1 << recencyPostChunkShift
 	recencyPostChunkMask  = recencyPostChunkSize - 1
+	disjMaxKWayCursors    = 64
 )
 
-type recencyPostNode struct {
-	doc  uint32
-	prev uint32
+type recencyPostNode struct{ doc, prev uint32 }
+type recencyTermRef struct {
+	key []byte
+	id  uint32
 }
 
 type recencyTermDict struct {
-	ids      bytemap.Table[uint32]
-	heads    []uint32 // tail index + 1 into chunks (0 = empty)
-	counts   []uint32 // posting count per term
-	chunks   [][]recencyPostNode
-	chunkIdx int
-	slot     int
-	refs     []recencyTermRef
-	unsorted bool
+	ids            bytemap.Table[uint32]
+	heads, counts  []uint32
+	chunks         [][]recencyPostNode
+	chunkIdx, slot int
+	refs           []recencyTermRef
+	unsorted       bool
 }
 
 func (d *recencyTermDict) reset() {
 	d.ids.Reset()
-	d.heads = d.heads[:0]
-	d.counts = d.counts[:0]
-	d.chunkIdx = 0
-	d.slot = 0
-	d.refs = d.refs[:0]
-	d.unsorted = false
-}
-
-func (d *recencyTermDict) appendNode(docID, prev uint32) uint32 {
-	if d.chunkIdx >= len(d.chunks) {
-		d.chunks = append(d.chunks, make([]recencyPostNode, recencyPostChunkSize))
-	}
-	c := d.chunks[d.chunkIdx]
-	c[d.slot] = recencyPostNode{doc: docID, prev: prev}
-	id := uint32(d.chunkIdx<<recencyPostChunkShift+d.slot) + 1
-	d.slot++
-	if d.slot == recencyPostChunkSize {
-		d.slot = 0
-		d.chunkIdx++
-	}
-	return id
-}
-
-func (d *recencyTermDict) nodeAt(id uint32) recencyPostNode {
-	idx := id - 1
-	return d.chunks[idx>>recencyPostChunkShift][idx&recencyPostChunkMask]
+	d.heads, d.counts, d.refs = d.heads[:0], d.counts[:0], d.refs[:0]
+	d.chunkIdx, d.slot, d.unsorted = 0, 0, false
 }
 
 func (d *recencyTermDict) add(term []byte, docID uint32) {
 	id, inserted := d.ids.GetOrPut(term, uint32(len(d.heads)))
+	var head uint32
+	if !inserted {
+		head = d.heads[id]
+		if head != 0 {
+			prev := head - 1
+			last := d.chunks[prev>>recencyPostChunkShift][prev&recencyPostChunkMask].doc
+			if last == docID {
+				return
+			}
+			if docID < last {
+				d.unsorted = true
+			}
+		}
+	}
+	if d.chunkIdx >= len(d.chunks) {
+		d.chunks = append(d.chunks, make([]recencyPostNode, recencyPostChunkSize))
+	}
+	d.chunks[d.chunkIdx][d.slot] = recencyPostNode{doc: docID, prev: head}
+	nid := uint32(d.chunkIdx<<recencyPostChunkShift+d.slot) + 1
+	if d.slot++; d.slot == recencyPostChunkSize {
+		d.slot, d.chunkIdx = 0, d.chunkIdx+1
+	}
 	if inserted {
-		nid := d.appendNode(docID, 0)
-		d.heads = append(d.heads, nid)
-		d.counts = append(d.counts, 1)
-		return
+		d.heads, d.counts = append(d.heads, nid), append(d.counts, 1)
+	} else {
+		d.heads[id], d.counts[id] = nid, d.counts[id]+1
 	}
-	head := d.heads[id]
-	if head != 0 {
-		last := d.nodeAt(head).doc
-		if last == docID {
-			return
-		}
-		if docID < last {
-			d.unsorted = true
-		}
-	}
-	d.heads[id] = d.appendNode(docID, head)
-	d.counts[id]++
 }
 
-// buildIndex seals raw (term, docID) entries into a pointer-free
-// sorted dictionary with deduplicated postings per term. When rankOf is nil,
-// postings are sorted ascending by docID; when non-nil, postings are sorted
-// ascending by (rankOf[docID], docID) so scans can break at a rank cutoff.
-func (dict *recencyTermDict) buildIndex(rankOf []uint32) recencyTermIndex {
-	if dict == nil || dict.ids.Len() == 0 {
+func (d *recencyTermDict) indexText(cfg pgfts.Config, tsv *pgfts.TSVector, text string, docID uint32) {
+	if len(text) == 0 {
+		return
+	}
+	pgfts.ToTSVectorInto(tsv, cfg, text)
+	for i := range tsv.Entries {
+		ent := tsv.Entries[i]
+		d.add(tsv.Arena[ent.ArenaOff:ent.ArenaOff+ent.ArenaLen], docID)
+	}
+}
+
+func (d *recencyTermDict) buildIndex(rankOf []uint32) recencyTermIndex {
+	if d.ids.Len() == 0 {
 		return recencyTermIndex{}
 	}
-	if cap(dict.refs) < dict.ids.Len() {
-		dict.refs = make([]recencyTermRef, 0, dict.ids.Len())
+	if cap(d.refs) < d.ids.Len() {
+		d.refs = make([]recencyTermRef, 0, d.ids.Len())
 	}
-	refs := dict.refs[:0]
-	totalTermBytes := 0
-	totalPostings := 0
-	dict.ids.Iterate(func(key []byte, id uint32) bool {
-		cnt := int(dict.counts[id])
-		if cnt == 0 {
-			return true
+	refs, totalBytes, totalPosts := d.refs[:0], 0, 0
+	d.ids.Iterate(func(key []byte, id uint32) bool {
+		if cnt := int(d.counts[id]); cnt > 0 {
+			refs = append(refs, recencyTermRef{key: key, id: id})
+			totalBytes, totalPosts = totalBytes+len(key), totalPosts+cnt
 		}
-		refs = append(refs, recencyTermRef{key: key, id: id})
-		totalTermBytes += len(key)
-		totalPostings += cnt
 		return true
 	})
-	dict.refs = refs
+	d.refs = refs
 	if len(refs) == 0 {
 		return recencyTermIndex{}
 	}
-	slices.SortFunc(refs, func(a, b recencyTermRef) int {
-		return bytes.Compare(a.key, b.key)
-	})
-
-	termOffs := make([]uint32, len(refs)+1)
-	termData := make([]byte, 0, totalTermBytes)
-	postOffs := make([]uint32, len(refs)+1)
-	postings := make([]uint32, totalPostings)
+	slices.SortFunc(refs, func(a, b recencyTermRef) int { return bytes.Compare(a.key, b.key) })
+	termOffs, termData := make([]uint32, len(refs)+1), make([]byte, 0, totalBytes)
+	postOffs, postings := make([]uint32, len(refs)+1), make([]uint32, totalPosts)
 	writePos := 0
-
 	for i, ref := range refs {
-		termOffs[i] = uint32(len(termData))
+		termOffs[i], postOffs[i] = uint32(len(termData)), uint32(writePos)
 		termData = append(termData, ref.key...)
-		postOffs[i] = uint32(writePos)
-		cnt := int(dict.counts[ref.id])
-		start := writePos
-		end := start + cnt
-		head := dict.heads[ref.id]
+		start, end, head := writePos, writePos+int(d.counts[ref.id]), d.heads[ref.id]
 		for pos := end - 1; head != 0; pos-- {
-			node := dict.nodeAt(head)
-			postings[pos] = node.doc
-			head = node.prev
+			node := d.chunks[(head-1)>>recencyPostChunkShift][(head-1)&recencyPostChunkMask]
+			postings[pos], head = node.doc, node.prev
 		}
 		list := postings[start:end]
-		if dict.unsorted && len(list) > 1 {
+		if d.unsorted && len(list) > 1 {
 			slices.Sort(list)
 			u := 0
 			for j, id := range list {
 				if j == 0 || id != list[j-1] {
-					list[u] = id
-					u++
+					list[u], u = id, u+1
 				}
 			}
 			list = list[:u]
 		}
 		if rankOf != nil && len(list) > 1 {
 			slices.SortFunc(list, func(a, b uint32) int {
-				ra, rb := rankOf[a], rankOf[b]
-				if ra != rb {
-					return cmp.Compare(ra, rb)
+				if c := cmp.Compare(rankOf[a], rankOf[b]); c != 0 {
+					return c
 				}
 				return cmp.Compare(a, b)
 			})
 		}
 		writePos = start + len(list)
 	}
-	termOffs[len(refs)] = uint32(len(termData))
-	postOffs[len(refs)] = uint32(writePos)
-	return recencyTermIndex{
-		termOffs: termOffs,
-		termData: termData,
-		postOffs: postOffs,
-		postings: postings[:writePos],
-	}
+	termOffs[len(refs)], postOffs[len(refs)] = uint32(len(termData)), uint32(writePos)
+	return recencyTermIndex{termOffs: termOffs, termData: termData, postOffs: postOffs, postings: postings[:writePos]}
 }
 
-type disjU32Map struct {
-	keys    []uint32
-	vals    []uint32
-	hasZero bool
-	zeroVal uint32
-	mask    uint32
-}
-
-func newDisjU32Map(hint int) disjU32Map {
-	sz := 16
-	need := (hint*10)/7 + 1
-	for sz < need {
-		sz <<= 1
-	}
-	return disjU32Map{
-		keys: make([]uint32, sz),
-		vals: make([]uint32, sz),
-		mask: uint32(sz - 1),
-	}
-}
-
-func disjHashU32(k uint32) uint32 {
-	k ^= k >> 16
-	k *= 0x7feb352d
-	k ^= k >> 15
-	k *= 0x846ca68b
-	k ^= k >> 16
-	return k
-}
-
-func (m *disjU32Map) putUnique(k, v uint32) bool {
-	if k == 0 {
-		if m.hasZero {
-			return false
-		}
-		m.hasZero = true
-		m.zeroVal = v
-		return true
-	}
-	for pos := disjHashU32(k) & m.mask; ; pos = (pos + 1) & m.mask {
-		cur := m.keys[pos]
-		if cur == k {
-			return false
-		}
-		if cur == 0 {
-			m.keys[pos] = k
-			m.vals[pos] = v
-			return true
-		}
-	}
-}
-
-func (m *disjU32Map) get(k uint32) (uint32, bool) {
-	if k == 0 {
-		return m.zeroVal, m.hasZero
-	}
-	for pos := disjHashU32(k) & m.mask; ; pos = (pos + 1) & m.mask {
-		cur := m.keys[pos]
-		if cur == k {
-			return m.vals[pos], true
-		}
-		if cur == 0 {
-			return 0, false
-		}
-	}
-}
-
-// BuildDisjunctiveORTopKIndex constructs an immutable, pointer-free
-// DisjunctiveORTopKIndex over entities, profiles, and memberships using cfg for
-// PostgreSQL-compatible lexeme normalization (via internal/pgfts).
+// BuildDisjunctiveORTopKIndex constructs an immutable pointer-free index.
 func BuildDisjunctiveORTopKIndex(
-	cfg pgfts.Config,
-	entities []DisjunctiveEntityInput,
-	profiles []DisjunctiveProfileInput,
-	memberships []DisjunctiveMembershipInput,
+	cfg pgfts.Config, entities []DisjunctiveEntityInput,
+	profiles []DisjunctiveProfileInput, memberships []DisjunctiveMembershipInput,
 ) (*DisjunctiveORTopKIndex, error) {
-	nEnt := len(entities)
-	if uint64(nEnt) > math.MaxUint32 {
+	nEnt, nProf := len(entities), len(profiles)
+	if uint64(nEnt) > math.MaxUint32 || uint64(nProf) > math.MaxUint32 {
 		return nil, ErrDisjunctiveInvalidInput
 	}
-	nProf := len(profiles)
-	if uint64(nProf) > math.MaxUint32 {
-		return nil, ErrDisjunctiveInvalidInput
-	}
-
-	// Sort entity indices by shared total order so rank 0 is always newest.
-	order := make([]int, nEnt)
-	sortKeys := make([]int64, nEnt)
-	sortValid := make([]bool, nEnt)
+	order, sortKeys, sortValid := make([]int, nEnt), make([]int64, nEnt), make([]bool, nEnt)
 	hasResidual := false
 	for i := range nEnt {
 		order[i] = i
-		sortKeys[i], sortValid[i] = DisjunctiveSortKey(
-			entities[i].LastEventAt, entities[i].LastEventValid,
-			entities[i].CreatedAt, entities[i].CreatedValid,
-		)
-		if entities[i].ResidualFlags != 0 {
-			hasResidual = true
-		}
+		sortKeys[i], sortValid[i] = DisjunctiveSortKey(entities[i].LastEventAt, entities[i].LastEventValid, entities[i].CreatedAt, entities[i].CreatedValid)
+		hasResidual = hasResidual || entities[i].ResidualFlags != 0
 	}
 	slices.SortFunc(order, func(a, b int) int {
 		if DisjunctiveOutranks(sortKeys[a], sortValid[a], entities[a].EntityID, sortKeys[b], sortValid[b], entities[b].EntityID) {
@@ -518,146 +308,461 @@ func BuildDisjunctiveORTopKIndex(
 		}
 		return 0
 	})
-
-	entityIDs := make([]uint32, nEnt)
-	tenantIDs := make([]uint32, nEnt)
-	rankedKeys := make([]int64, nEnt)
+	entityIDs, tenantIDs, rankedKeys := make([]uint32, nEnt), make([]uint32, nEnt), make([]int64, nEnt)
 	rankedValid := make([]uint64, (nEnt+63)/64)
 	var residuals []uint64
 	if hasResidual {
 		residuals = make([]uint64, nEnt)
 	}
-	entityIDToRank := newDisjU32Map(nEnt)
+	entToRank := newTKU64Map(nEnt)
 	var termDict recencyTermDict
 	var tsv pgfts.TSVector
-
 	for rank, orig := range order {
 		e := entities[orig]
-		if !entityIDToRank.putUnique(e.EntityID, uint32(rank)) {
+		if !entToRank.put(uint64(e.EntityID), uint32(rank), true) {
 			return nil, ErrDisjunctiveInvalidInput
 		}
-		entityIDs[rank] = e.EntityID
-		tenantIDs[rank] = e.TenantID
-		rankedKeys[rank] = sortKeys[orig]
+		entityIDs[rank], tenantIDs[rank], rankedKeys[rank] = e.EntityID, e.TenantID, sortKeys[orig]
 		if sortValid[orig] {
-			rankedValid[rank>>6] |= 1 << (uint(rank) & 63)
+			SetBit(rankedValid, rank)
 		}
 		if hasResidual {
 			residuals[rank] = e.ResidualFlags
 		}
-		if len(e.Title) > 0 {
-			pgfts.ToTSVectorInto(&tsv, cfg, e.Title)
-			for i := range tsv.Entries {
-				ent := tsv.Entries[i]
-				term := tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen]
-				termDict.add(term, uint32(rank))
-			}
-		}
+		termDict.indexText(cfg, &tsv, e.Title, uint32(rank))
 	}
-	// Seal Branch A now and reuse termDict's hash table and posting chunks for Branch B.
 	titleIdx := termDict.buildIndex(nil)
 	termDict.reset()
 
-	accountToProf := newDisjU32Map(nProf)
+	acctToProf := newTKU64Map(nProf)
 	for pi, p := range profiles {
-		if !accountToProf.putUnique(p.AccountID, uint32(pi)) {
+		if !acctToProf.put(uint64(p.AccountID), uint32(pi), true) {
 			return nil, ErrDisjunctiveInvalidInput
 		}
-		if len(p.Name) > 0 {
-			pgfts.ToTSVectorInto(&tsv, cfg, p.Name)
-			for i := range tsv.Entries {
-				ent := tsv.Entries[i]
-				term := tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen]
-				termDict.add(term, uint32(pi))
-			}
-		}
+		termDict.indexText(cfg, &tsv, p.Name, uint32(pi))
 	}
-
-	// Build reverse membership CSR: profileIdx -> entityRanks sorted ascending (newest first).
 	counts := make([]uint32, nProf)
 	for _, m := range memberships {
-		pi, okP := accountToProf.get(m.AccountID)
-		_, okE := entityIDToRank.get(m.EntityID)
+		pi, okP := acctToProf.get(uint64(m.AccountID))
+		_, okE := entToRank.get(uint64(m.EntityID))
 		if okP && okE {
 			counts[pi]++
 		}
 	}
-	profileMemberOffs := make([]uint32, nProf+1)
-	var totalEdges uint32
+	offs := make([]uint32, nProf+1)
+	var total uint32
 	for pi := range nProf {
-		profileMemberOffs[pi] = totalEdges
-		totalEdges += counts[pi]
+		offs[pi], total = total, total+counts[pi]
 	}
-	profileMemberOffs[nProf] = totalEdges
-	profileMembers := make([]uint32, totalEdges)
-	writePos := counts
-	copy(writePos, profileMemberOffs[:nProf])
+	offs[nProf] = total
+	members := make([]uint32, total)
+	copy(counts, offs[:nProf])
 	for _, m := range memberships {
-		pi, okP := accountToProf.get(m.AccountID)
-		rank, okE := entityIDToRank.get(m.EntityID)
+		pi, okP := acctToProf.get(uint64(m.AccountID))
+		rank, okE := entToRank.get(uint64(m.EntityID))
 		if okP && okE {
-			pos := writePos[pi]
-			profileMembers[pos] = rank
-			writePos[pi] = pos + 1
+			members[counts[pi]] = rank
+			counts[pi]++
 		}
 	}
-	// Sort and deduplicate each profile's entity ranks ascending (newest first)
-	// in place, and record its minimum reachable entityRank for exact early exit.
+	minRank := make([]uint32, nProf)
 	writeCursor := 0
-	profileMinRank := make([]uint32, nProf)
 	for pi := range nProf {
-		oldStart := int(profileMemberOffs[pi])
-		oldEnd := int(profileMemberOffs[pi+1])
-		profileMemberOffs[pi] = uint32(writeCursor)
-		s := profileMembers[oldStart:oldEnd]
+		s := members[offs[pi]:offs[pi+1]]
+		offs[pi] = uint32(writeCursor)
 		if len(s) == 0 {
-			profileMinRank[pi] = math.MaxUint32
+			minRank[pi] = math.MaxUint32
 			continue
 		}
 		if len(s) > 1 {
 			slices.Sort(s)
 		}
-		prev := uint32(0)
 		for j, r := range s {
-			if j == 0 || r != prev {
-				profileMembers[writeCursor] = r
-				writeCursor++
-				prev = r
+			if j == 0 || r != s[j-1] {
+				members[writeCursor], writeCursor = r, writeCursor+1
 			}
 		}
-		profileMinRank[pi] = profileMembers[profileMemberOffs[pi]]
+		minRank[pi] = members[offs[pi]]
 	}
-	profileMemberOffs[nProf] = uint32(writeCursor)
-	profileMembers = profileMembers[:writeCursor]
-
+	offs[nProf] = uint32(writeCursor)
 	return &DisjunctiveORTopKIndex{
-		cfg:               cfg,
-		numEntities:       nEnt,
-		entityIDs:         entityIDs,
-		tenantIDs:         tenantIDs,
-		sortKeys:          rankedKeys,
-		sortValid:         rankedValid,
-		residuals:         residuals,
-		numProfiles:       nProf,
-		profileMinRank:    profileMinRank,
-		profileMemberOffs: profileMemberOffs,
-		profileMembers:    profileMembers,
-		titleIdx:          titleIdx,
-		profileIdx:        termDict.buildIndex(profileMinRank),
+		cfg: cfg, numEntities: nEnt, entityIDs: entityIDs, tenantIDs: tenantIDs,
+		sortKeys: rankedKeys, sortValid: rankedValid, residuals: residuals,
+		numProfiles: nProf, profileMinRank: minRank, profileMemberOffs: offs,
+		profileMembers: members[:writeCursor], titleIdx: titleIdx,
+		profileIdx: termDict.buildIndex(minRank),
 	}, nil
 }
 
-// Config returns the pgfts text search configuration used by this index.
-func (idx *DisjunctiveORTopKIndex) Config() pgfts.Config {
-	return idx.cfg
+func (idx *DisjunctiveORTopKIndex) Config() pgfts.Config { return idx.cfg }
+func (idx *DisjunctiveORTopKIndex) NumEntities() int     { return idx.numEntities }
+func (idx *DisjunctiveORTopKIndex) NumProfiles() int     { return idx.numProfiles }
+
+func (idx *DisjunctiveORTopKIndex) matchesEntityPreds(rank uint32, q DisjunctiveQuery) bool {
+	if idx.tenantIDs[rank] != q.TenantID {
+		return false
+	}
+	if q.RequiredFlags != 0 || q.ForbiddenFlags != 0 {
+		var flags uint64
+		if len(idx.residuals) > 0 {
+			flags = idx.residuals[rank]
+		}
+		if (flags&q.RequiredFlags) != q.RequiredFlags || (flags&q.ForbiddenFlags) != 0 {
+			return false
+		}
+	}
+	return q.ResidualFn == nil || q.ResidualFn(idx.entityIDs[rank])
 }
 
-// NumEntities returns the number of indexed entities.
-func (idx *DisjunctiveORTopKIndex) NumEntities() int {
-	return idx.numEntities
+func (sc *DisjunctiveScratch) tryAccept(idx *DisjunctiveORTopKIndex, rank uint32, maxK int, q DisjunctiveQuery, cutoff uint32) uint32 {
+	if rank >= cutoff {
+		return cutoff
+	}
+	if !sc.RecordStats {
+		if !idx.matchesEntityPreds(rank, q) || !sc.seenEpoch.Mark(rank) {
+			return cutoff
+		}
+		sc.heap, cutoff = TopKPushMaxUint32(sc.heap, maxK, rank)
+		return cutoff
+	}
+	if !sc.seenEpoch.Mark(rank) {
+		sc.Stats.DuplicatesSkipped++
+		return cutoff
+	}
+	if !idx.matchesEntityPreds(rank, q) {
+		return cutoff
+	}
+	sc.heap, cutoff = TopKPushMaxUint32(sc.heap, maxK, rank)
+	return cutoff
 }
 
-// NumProfiles returns the number of indexed profiles.
-func (idx *DisjunctiveORTopKIndex) NumProfiles() int {
-	return idx.numProfiles
+// SearchTextTopKInto tokenizes rawQuery with pgfts and runs SearchTopKInto.
+func (idx *DisjunctiveORTopKIndex) SearchTextTopKInto(
+	tenantID uint32, rawQuery string, mode DisjunctiveTermMode, prefixLast bool,
+	reqFlags, forbidFlags uint64, residualFn func(uint32) bool, limit, offset int,
+	dst []DisjunctiveResult, sc *DisjunctiveScratch,
+) []DisjunctiveResult {
+	if idx == nil || limit <= 0 || offset < 0 || idx.numEntities == 0 || len(rawQuery) == 0 {
+		return dst[:0]
+	}
+	if sc == nil {
+		var local DisjunctiveScratch
+		sc = &local
+	}
+	pgfts.ToTSVectorInto(&sc.tsv, idx.cfg, rawQuery)
+	if len(sc.tsv.Entries) == 0 {
+		return dst[:0]
+	}
+	sc.termBuf, sc.tmpTerms = sc.termBuf[:0], sc.tmpTerms[:0]
+	for _, ent := range sc.tsv.Entries {
+		sc.termBuf = append(sc.termBuf, sc.tsv.Arena[ent.ArenaOff:ent.ArenaOff+ent.ArenaLen]...)
+		sc.tmpTerms = append(sc.tmpTerms, DisjunctiveTerm{})
+	}
+	pos := 0
+	for i, ent := range sc.tsv.Entries {
+		ln := int(ent.ArenaLen)
+		sc.tmpTerms[i].Bytes = sc.termBuf[pos : pos+ln]
+		pos += ln
+	}
+	if prefixLast {
+		sc.tmpTerms[len(sc.tmpTerms)-1].Prefix = true
+	}
+	return idx.SearchTopKInto(DisjunctiveQuery{
+		TenantID: tenantID, RequiredFlags: reqFlags, ForbiddenFlags: forbidFlags,
+		ResidualFn: residualFn, Terms: sc.tmpTerms, Mode: mode, Limit: limit, Offset: offset,
+	}, dst, sc)
+}
+
+// SearchTopKInto executes the index-anchored per-branch disjunctive Top-K search.
+func (idx *DisjunctiveORTopKIndex) SearchTopKInto(q DisjunctiveQuery, dst []DisjunctiveResult, sc *DisjunctiveScratch) []DisjunctiveResult {
+	if idx == nil || q.Limit <= 0 || q.Offset < 0 || idx.numEntities == 0 || len(q.Terms) == 0 || q.Offset >= idx.numEntities {
+		return dst[:0]
+	}
+	maxK := q.Limit + q.Offset
+	if maxK <= 0 || maxK > idx.numEntities {
+		maxK = idx.numEntities
+	}
+	if sc == nil {
+		var local DisjunctiveScratch
+		sc = &local
+	}
+	sc.Stats = DisjunctiveStats{}
+	sc.seenEpoch.Reset(idx.numEntities)
+	sc.profileSeen.Reset(idx.numProfiles)
+	if cap(sc.heap) < maxK {
+		sc.heap = make([]uint32, 0, maxK)
+	}
+	sc.heap = sc.heap[:0]
+
+	cutoff := idx.runTitleBranch(q, maxK, math.MaxUint32, sc)
+	idx.runProfileBranch(q, maxK, cutoff, sc)
+	hits := sc.heap
+	if len(hits) <= q.Offset {
+		return dst[:0]
+	}
+	if len(hits) <= 16 {
+		for i := 1; i < len(hits); i++ {
+			v, j := hits[i], i-1
+			for ; j >= 0 && hits[j] > v; j-- {
+				hits[j+1] = hits[j]
+			}
+			hits[j+1] = v
+		}
+	} else {
+		slices.SortFunc(hits, cmp.Compare[uint32])
+	}
+	outLen := min(q.Offset+q.Limit, len(hits)) - q.Offset
+	if cap(dst) < outLen {
+		dst = make([]DisjunctiveResult, outLen)
+	} else {
+		dst = dst[:outLen]
+	}
+	for i := range outLen {
+		r := hits[q.Offset+i]
+		dst[i] = DisjunctiveResult{EntityID: idx.entityIDs[r], SortKey: idx.sortKeys[r], SortValid: tkBitIsSet(idx.sortValid, r), Rank: r}
+	}
+	return dst
+}
+
+func (idx *DisjunctiveORTopKIndex) resolveRanges(tidx *recencyTermIndex, terms []DisjunctiveTerm, sc *DisjunctiveScratch, isAND bool) ([]disjTermRange, int, bool) {
+	sc.ranges = sc.ranges[:0]
+	matched := 0
+	for _, t := range terms {
+		lo, hi := tidx.lookupRange(t.Bytes, t.Prefix)
+		if lo >= hi {
+			if isAND {
+				return sc.ranges[:0], 0, true
+			}
+			continue
+		}
+		sc.ranges = append(sc.ranges, disjTermRange{lo: lo, hi: hi})
+		matched += hi - lo
+	}
+	return sc.ranges, matched, len(sc.ranges) == 0
+}
+
+func (idx *DisjunctiveORTopKIndex) runTitleBranch(q DisjunctiveQuery, maxK int, cutoff uint32, sc *DisjunctiveScratch) uint32 {
+	if idx.titleIdx.numTerms() == 0 {
+		return cutoff
+	}
+	isAND := q.Mode == DisjunctiveTermAND && len(q.Terms) > 1
+	ranges, matched, impossible := idx.resolveRanges(&idx.titleIdx, q.Terms, sc, isAND)
+	if impossible {
+		return cutoff
+	}
+	if sc.RecordStats {
+		sc.Stats.TitleTermsMatched += uint64(matched)
+	}
+	if isAND {
+		var onPost func()
+		if sc.RecordStats {
+			onPost = func() { sc.Stats.TitlePostingsSeen++ }
+		}
+		idx.runRangeAND(&idx.titleIdx, ranges, idx.numEntities, sc, func(r uint32) bool { return r < cutoff }, onPost, func(r uint32) {
+			cutoff = sc.tryAccept(idx, r, maxK, q, cutoff)
+		})
+		return cutoff
+	}
+	if matched == 1 {
+		for _, r := range idx.titleIdx.termPostings(ranges[0].lo) {
+			if r >= cutoff {
+				break
+			}
+			if sc.RecordStats {
+				sc.Stats.TitlePostingsSeen++
+			}
+			cutoff = sc.tryAccept(idx, r, maxK, q, cutoff)
+		}
+		return cutoff
+	}
+	if matched <= disjMaxKWayCursors {
+		sc.cursors = sc.cursors[:0]
+		for _, rg := range ranges {
+			for ti := rg.lo; ti < rg.hi; ti++ {
+				if ps, pe := int(idx.titleIdx.postOffs[ti]), int(idx.titleIdx.postOffs[ti+1]); ps < pe {
+					sc.cursors = append(sc.cursors, disjPostCursor{pos: ps, end: pe, cur: idx.titleIdx.postings[ps]})
+				}
+			}
+		}
+		cursors := sc.cursors
+		sift := func(i int) {
+			for n := len(cursors); ; {
+				l := i*2 + 1
+				if l >= n {
+					return
+				}
+				sm := l
+				if r := l + 1; r < n && cursors[r].cur < cursors[l].cur {
+					sm = r
+				}
+				if cursors[i].cur <= cursors[sm].cur {
+					return
+				}
+				cursors[i], cursors[sm], i = cursors[sm], cursors[i], sm
+			}
+		}
+		for i := len(cursors)/2 - 1; i >= 0; i-- {
+			sift(i)
+		}
+		prev, hasPrev := uint32(0), false
+		for len(cursors) > 0 && cursors[0].cur < cutoff {
+			if minCur := cursors[0].cur; !hasPrev || minCur != prev {
+				if sc.RecordStats {
+					sc.Stats.TitlePostingsSeen++
+				}
+				cutoff, prev, hasPrev = sc.tryAccept(idx, minCur, maxK, q, cutoff), minCur, true
+			}
+			c := &cursors[0]
+			if c.pos++; c.pos < c.end {
+				c.cur = idx.titleIdx.postings[c.pos]
+			} else {
+				last := len(cursors) - 1
+				cursors[0], cursors = cursors[last], cursors[:last]
+			}
+			if len(cursors) > 0 {
+				sift(0)
+			}
+		}
+		sc.cursors = cursors
+		return cutoff
+	}
+	for _, rg := range ranges {
+		for ti := rg.lo; ti < rg.hi; ti++ {
+			for _, r := range idx.titleIdx.termPostings(ti) {
+				if r >= cutoff {
+					break
+				}
+				if sc.RecordStats {
+					sc.Stats.TitlePostingsSeen++
+				}
+				cutoff = sc.tryAccept(idx, r, maxK, q, cutoff)
+			}
+		}
+	}
+	return cutoff
+}
+
+func (idx *DisjunctiveORTopKIndex) runRangeAND(inv *recencyTermIndex, ranges []disjTermRange, universe int, sc *DisjunctiveScratch, canVisit func(uint32) bool, onPosting func(), onMatch func(uint32)) {
+	best, bestCnt := 0, inv.rangePostingCount(ranges[0].lo, ranges[0].hi)
+	for i := 1; i < len(ranges); i++ {
+		if c := inv.rangePostingCount(ranges[i].lo, ranges[i].hi); c < bestCnt {
+			best, bestCnt = i, c
+		}
+	}
+	if best != 0 {
+		ranges[0], ranges[best] = ranges[best], ranges[0]
+	}
+	if len(sc.andSeen) < universe {
+		sc.andSeen, sc.andCount, sc.andEpoch = make([]uint32, universe), make([]uint32, universe), 0
+	}
+	if sc.andEpoch++; sc.andEpoch == 0 {
+		clear(sc.andSeen[:universe])
+		clear(sc.andCount[:universe])
+		sc.andEpoch = 1
+	}
+	sc.andStepStamp.Reset(universe)
+	sc.andCands = sc.andCands[:0]
+	for ti := ranges[0].lo; ti < ranges[0].hi; ti++ {
+		for _, id := range inv.termPostings(ti) {
+			if !canVisit(id) {
+				break
+			}
+			if onPosting != nil {
+				onPosting()
+			}
+			if sc.andStepStamp.Mark(id) {
+				sc.andSeen[id], sc.andCount[id] = sc.andEpoch, 1
+				sc.andCands = append(sc.andCands, id)
+			}
+		}
+	}
+	if len(sc.andCands) == 0 {
+		return
+	}
+	want := uint32(len(ranges))
+	for i := 1; i < len(ranges); i++ {
+		sc.andStepStamp.Reset(universe)
+		need, found := uint32(i), 0
+		for ti := ranges[i].lo; ti < ranges[i].hi; ti++ {
+			for _, id := range inv.termPostings(ti) {
+				if !canVisit(id) {
+					break
+				}
+				if onPosting != nil {
+					onPosting()
+				}
+				if sc.andSeen[id] == sc.andEpoch && sc.andCount[id] == need && sc.andStepStamp.Mark(id) {
+					sc.andCount[id], found = need+1, found+1
+					if need+1 == want {
+						onMatch(id)
+					}
+				}
+			}
+		}
+		if found == 0 {
+			return
+		}
+	}
+}
+
+func (idx *DisjunctiveORTopKIndex) expandProfile(pi uint32, dedup bool, q DisjunctiveQuery, maxK int, cutoff uint32, sc *DisjunctiveScratch) uint32 {
+	if dedup && !sc.profileSeen.Mark(pi) {
+		return cutoff
+	}
+	if sc.RecordStats {
+		sc.Stats.ProfilesExpanded++
+	}
+	for _, r := range idx.profileMembers[idx.profileMemberOffs[pi]:idx.profileMemberOffs[pi+1]] {
+		if r >= cutoff {
+			if sc.RecordStats {
+				sc.Stats.MemberPrunedEarly++
+			}
+			break
+		}
+		if sc.RecordStats {
+			sc.Stats.MemberEdgesSeen++
+		}
+		cutoff = sc.tryAccept(idx, r, maxK, q, cutoff)
+	}
+	return cutoff
+}
+
+func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int, cutoff uint32, sc *DisjunctiveScratch) uint32 {
+	if idx.profileIdx.numTerms() == 0 || idx.numProfiles == 0 {
+		return cutoff
+	}
+	isAND := q.Mode == DisjunctiveTermAND && len(q.Terms) > 1
+	ranges, matched, impossible := idx.resolveRanges(&idx.profileIdx, q.Terms, sc, isAND)
+	if impossible {
+		return cutoff
+	}
+	if sc.RecordStats {
+		sc.Stats.ProfileTermsMatched += uint64(matched)
+	}
+	if !isAND {
+		if matched == 1 {
+			for _, pi := range idx.profileIdx.termPostings(ranges[0].lo) {
+				if idx.profileMinRank[pi] >= cutoff {
+					break
+				}
+				cutoff = idx.expandProfile(pi, false, q, maxK, cutoff, sc)
+			}
+			return cutoff
+		}
+		for _, rg := range ranges {
+			for ti := rg.lo; ti < rg.hi; ti++ {
+				for _, pi := range idx.profileIdx.termPostings(ti) {
+					if idx.profileMinRank[pi] >= cutoff {
+						break
+					}
+					cutoff = idx.expandProfile(pi, true, q, maxK, cutoff, sc)
+				}
+			}
+		}
+		return cutoff
+	}
+	idx.runRangeAND(&idx.profileIdx, ranges, idx.numProfiles, sc, func(pi uint32) bool { return idx.profileMinRank[pi] < cutoff }, nil, func(pi uint32) {
+		cutoff = idx.expandProfile(pi, true, q, maxK, cutoff, sc)
+	})
+	return cutoff
 }

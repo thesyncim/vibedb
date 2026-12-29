@@ -76,7 +76,6 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 	var pkSet bytemap.Set
 	var seenPtr bytemap.Set
 	for _, tbl := range sortedTables {
-		tblOID := snap.oids.oidFor("rel:" + tbl.Name)
 		meta := &tableMeta{
 			PrimaryKey:  tbl.PrimaryKey,
 			PrimaryKeys: slices.Clone(tbl.PrimaryKeys),
@@ -172,31 +171,11 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				colByPtr.PutString(ptr, attnum)
 			}
 		}
-		cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, pkPtrs, true)
-		for _, idx := range meta.Indexes {
-			cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, idx.Paths, false)
-		}
-		var pkIdxOID int64
-		if !meta.isMaterializedView() && len(pkPtrs) > 0 {
-			pkIdxOID = snap.oids.oidFor("idx:" + tbl.Name + ":" + tbl.Name + "_pkey")
-		}
-		idxOIDs := make([]int64, len(meta.Indexes))
-		for i, idx := range meta.Indexes {
-			idxOIDs[i] = snap.oids.oidFor("idx:" + tbl.Name + ":" + idx.Name)
-		}
-		snap.tables = append(snap.tables, pgCatalogTableSnap{
-			name:     tbl.Name,
-			oid:      tblOID,
-			meta:     meta,
-			cols:     cols,
-			colByPtr: colByPtr,
-			pkIdxOID: pkIdxOID,
-			idxOIDs:  idxOIDs,
-		})
+		snap.tables = append(snap.tables, buildPGCatalogTableSnap(
+			snap.oids, tbl.Name, meta, 0, cols, colByPtr, &seenPtr, pkPtrs,
+		))
 	}
-	for i := range snap.tables {
-		snap.tableIdx.PutString(snap.tables[i].name, uint32(i))
-	}
+	snap.indexTables()
 
 	sortedViews := slices.Clone(views)
 	slices.SortFunc(sortedViews, func(a, b ViewInfo) int { return strings.Compare(a.Name, b.Name) })

@@ -313,6 +313,87 @@ func vrs1SafeSubI64(a, b int64) (int64, bool) {
 	return a - b, true
 }
 
+func vrs1JITCompareOp(op sqlast.CmpOp, isFloat bool) (exprjit.Op, bool) {
+	if isFloat {
+		switch op {
+		case sqlast.OpEq:
+			return exprjit.OpF64Eq, true
+		case sqlast.OpNe:
+			return exprjit.OpF64Ne, true
+		case sqlast.OpLt:
+			return exprjit.OpF64Lt, true
+		case sqlast.OpLe:
+			return exprjit.OpF64Le, true
+		case sqlast.OpGt:
+			return exprjit.OpF64Gt, true
+		case sqlast.OpGe:
+			return exprjit.OpF64Ge, true
+		}
+		return 0, false
+	}
+	switch op {
+	case sqlast.OpEq:
+		return exprjit.OpEq, true
+	case sqlast.OpNe:
+		return exprjit.OpNe, true
+	case sqlast.OpLt:
+		return exprjit.OpLt, true
+	case sqlast.OpLe:
+		return exprjit.OpLe, true
+	case sqlast.OpGt:
+		return exprjit.OpGt, true
+	case sqlast.OpGe:
+		return exprjit.OpGe, true
+	}
+	return 0, false
+}
+
+func appendJITConst(nodes []exprjit.Node, isFloat bool, iVal int64, fVal float64) ([]exprjit.Node, int32) {
+	idx := int32(len(nodes))
+	if isFloat {
+		return append(nodes, exprjit.Node{Op: exprjit.OpF64Const, Imm: int64(math.Float64bits(fVal)), A: -1, B: -1, C: -1}), idx
+	}
+	return append(nodes, exprjit.Node{Op: exprjit.OpConstI64, Imm: iVal, A: -1, B: -1, C: -1}), idx
+}
+
+func bindVRS1JITFilterCols(
+	vc *stmtVRS1Cache,
+	idx *durable.TableVRS1Index,
+	preds []vrs1BoundPred,
+	colSlotMap *[exprjit.MaxCols]int,
+	slotCount, lo, hi int,
+	in *exprjit.EvalInput,
+) bool {
+	for i := range preds {
+		if preds[i].skip {
+			continue
+		}
+		var s uint8
+		for k := range slotCount {
+			if colSlotMap[k] == preds[i].col {
+				s = uint8(k)
+				break
+			}
+		}
+		cb, nw, _, err := vc.ensureCachedWorkCol(idx, preds[i].col, preds[i].kind)
+		if err != nil {
+			return false
+		}
+		if len(nw) != 0 {
+			if lo != 0 {
+				return false
+			}
+			in.ColNulls[s] = nw
+		}
+		if preds[i].kind == durable.TypedColFloat64 {
+			in.F64Cols[s] = cb.floats[lo:hi]
+		} else {
+			in.Cols[s] = cb.ints[lo:hi]
+		}
+	}
+	return true
+}
+
 // vrs1CompileFilterDAG compiles eligible int64/float64 WHERE predicates into
 // an exprjit SSA DAG using caller-owned node and column-slot buffers.
 // Returns filterNode=-1 when there are no active predicates.
@@ -351,98 +432,47 @@ func vrs1CompileFilterDAG(
 			return nil, -1, false
 		}
 		slot, sOK := addCol(bp.col)
-		if !sOK {
+		if !sOK || len(nodes)+6 > cap(nodes) {
 			return nil, -1, false
 		}
-		if len(nodes)+6 > cap(nodes) {
-			return nil, -1, false
-		}
-		var colRef int32
+		colOp := exprjit.OpColRef
 		if isFloat {
-			colRef = int32(len(nodes))
-			nodes = append(nodes, exprjit.Node{Op: exprjit.OpF64ColRef, Col: slot, A: -1, B: -1, C: -1})
-		} else {
-			colRef = int32(len(nodes))
-			nodes = append(nodes, exprjit.Node{Op: exprjit.OpColRef, Col: slot, A: -1, B: -1, C: -1})
+			colOp = exprjit.OpF64ColRef
 		}
+		colRef := int32(len(nodes))
+		nodes = append(nodes, exprjit.Node{Op: colOp, Col: slot, A: -1, B: -1, C: -1})
 		var pNode int32
 		switch bp.exprKind {
 		case sqlast.ExprIsNull:
-			var op exprjit.Op
+			op := exprjit.OpIsNull
 			if isFloat {
-				if bp.negated {
+				op = exprjit.OpF64IsNull
+			}
+			if bp.negated {
+				if isFloat {
 					op = exprjit.OpF64IsNotNull
 				} else {
-					op = exprjit.OpF64IsNull
-				}
-			} else {
-				if bp.negated {
 					op = exprjit.OpIsNotNull
-				} else {
-					op = exprjit.OpIsNull
 				}
 			}
 			pNode = int32(len(nodes))
 			nodes = append(nodes, exprjit.Node{Op: op, A: colRef, B: -1, C: -1})
 		case sqlast.ExprCompare:
-			var cNode int32
-			var op exprjit.Op
-			if isFloat {
-				cNode = int32(len(nodes))
-				nodes = append(nodes, exprjit.Node{Op: exprjit.OpF64Const, Imm: int64(math.Float64bits(bp.f1)), A: -1, B: -1, C: -1})
-				switch bp.op {
-				case sqlast.OpEq:
-					op = exprjit.OpF64Eq
-				case sqlast.OpNe:
-					op = exprjit.OpF64Ne
-				case sqlast.OpLt:
-					op = exprjit.OpF64Lt
-				case sqlast.OpLe:
-					op = exprjit.OpF64Le
-				case sqlast.OpGt:
-					op = exprjit.OpF64Gt
-				case sqlast.OpGe:
-					op = exprjit.OpF64Ge
-				default:
-					return nil, -1, false
-				}
-			} else {
-				cNode = int32(len(nodes))
-				nodes = append(nodes, exprjit.Node{Op: exprjit.OpConstI64, Imm: bp.i1, A: -1, B: -1, C: -1})
-				switch bp.op {
-				case sqlast.OpEq:
-					op = exprjit.OpEq
-				case sqlast.OpNe:
-					op = exprjit.OpNe
-				case sqlast.OpLt:
-					op = exprjit.OpLt
-				case sqlast.OpLe:
-					op = exprjit.OpLe
-				case sqlast.OpGt:
-					op = exprjit.OpGt
-				case sqlast.OpGe:
-					op = exprjit.OpGe
-				default:
-					return nil, -1, false
-				}
+			op, opOK := vrs1JITCompareOp(bp.op, isFloat)
+			if !opOK {
+				return nil, -1, false
 			}
+			var cNode int32
+			nodes, cNode = appendJITConst(nodes, isFloat, bp.i1, bp.f1)
 			pNode = int32(len(nodes))
 			nodes = append(nodes, exprjit.Node{Op: op, A: colRef, B: cNode, C: -1})
 		case sqlast.ExprBetween:
 			var loNode, hiNode int32
-			var op exprjit.Op
+			nodes, loNode = appendJITConst(nodes, isFloat, bp.i1, bp.f1)
+			nodes, hiNode = appendJITConst(nodes, isFloat, bp.i2, bp.f2)
+			op := exprjit.OpBetween
 			if isFloat {
-				loNode = int32(len(nodes))
-				nodes = append(nodes, exprjit.Node{Op: exprjit.OpF64Const, Imm: int64(math.Float64bits(bp.f1)), A: -1, B: -1, C: -1})
-				hiNode = int32(len(nodes))
-				nodes = append(nodes, exprjit.Node{Op: exprjit.OpF64Const, Imm: int64(math.Float64bits(bp.f2)), A: -1, B: -1, C: -1})
 				op = exprjit.OpF64Between
-			} else {
-				loNode = int32(len(nodes))
-				nodes = append(nodes, exprjit.Node{Op: exprjit.OpConstI64, Imm: bp.i1, A: -1, B: -1, C: -1})
-				hiNode = int32(len(nodes))
-				nodes = append(nodes, exprjit.Node{Op: exprjit.OpConstI64, Imm: bp.i2, A: -1, B: -1, C: -1})
-				op = exprjit.OpBetween
 			}
 			pNode = int32(len(nodes))
 			nodes = append(nodes, exprjit.Node{Op: op, A: colRef, B: loNode, C: hiNode})
@@ -518,32 +548,8 @@ func (r *vrs1Rows) tryExecVRS1FilterJIT(
 	var in exprjit.EvalInput
 	in.RowCount = hi - lo
 	in.RowBase = lo
-	for i := range preds {
-		if preds[i].skip {
-			continue
-		}
-		var s uint8
-		for k := range slotCount {
-			if colSlotMap[k] == preds[i].col {
-				s = uint8(k)
-				break
-			}
-		}
-		cb, nw, _, err := vc.ensureCachedWorkCol(idx, preds[i].col, preds[i].kind)
-		if err != nil {
-			return nil, false, nil
-		}
-		if len(nw) != 0 && lo != 0 {
-			return nil, false, nil
-		}
-		if preds[i].kind == durable.TypedColFloat64 {
-			in.F64Cols[s] = cb.floats[lo:hi]
-		} else {
-			in.Cols[s] = cb.ints[lo:hi]
-		}
-		if len(nw) != 0 {
-			in.ColNulls[s] = nw
-		}
+	if !bindVRS1JITFilterCols(vc, idx, preds, &colSlotMap, slotCount, lo, hi, &in) {
+		return nil, false, nil
 	}
 	prog := exprjit.Program{
 		Nodes:      nodes,

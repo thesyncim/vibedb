@@ -5,6 +5,7 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -13,8 +14,6 @@ import (
 const (
 	MaxCBODPRelations = 10
 	cboDPSubsets      = 1 << MaxCBODPRelations
-	freeJoinMaxVars   = 8
-	freeJoinMaxRels   = 8
 )
 
 // CBOMultiWayRelation describes one base relation entering multi-way join ordering.
@@ -188,53 +187,12 @@ func cboEdgeSelectivity(
 	return 0.10
 }
 
-// RecordJoinFeedback records observed join output cardinality for a DPsub
-// partition (mask = sub | comp) using the exact key lookup performed inside
-// optimizeJoinOrderDPSub.
-func (tbl *LEOFeedbackTable) RecordJoinFeedback(
-	mask, sub, comp uint16,
-	joinGraphKey, epoch uint64,
-	estimatedRows float64,
-	actualRows uint64,
-) bool {
-	if tbl == nil {
-		return false
-	}
-	return tbl.Record(MakeLEOKey(uint64(mask), uint64(sub), uint64(comp), joinGraphKey), epoch, estimatedRows, actualRows)
-}
-
-// cboApplySafeBound adjusts a naive join cardinality estimate using SafeBound
-// degree-sequence upper bounds when both sides carry stats. On skewed columns
-// (MaxDeg > 2x avg degree), it replaces naive independence underestimates with
-// the provable SafeBound upper bound; otherwise it caps estimates at bound.
 func cboApplySafeBound(outRows float64, lSB, rSB *SafeBoundColStats) float64 {
-	if lSB == nil || rSB == nil || lSB.L1 == 0 || rSB.L1 == 0 {
-		return outRows
-	}
-	bound := float64(EstimateBinaryJoinBound(*lSB, *rSB))
-	if bound < 1 {
-		bound = 1
-	}
-	if outRows > bound {
-		return bound
-	}
-	lAvg := float64(lSB.L1) / float64(max(lSB.NDV, 1))
-	rAvg := float64(rSB.L1) / float64(max(rSB.NDV, 1))
-	if float64(lSB.MaxDeg) > 2.0*lAvg || float64(rSB.MaxDeg) > 2.0*rAvg {
-		return bound
-	}
-	return outRows
+	return planner.CBOApplySafeBound(outRows, lSB, rSB)
 }
 
 func cboJoinMaskEpoch(epochs []uint64, mask uint16) uint64 {
-	var maxE uint64
-	for tmp := mask; tmp != 0; tmp &= tmp - 1 {
-		idx := bits.TrailingZeros16(tmp)
-		if idx < len(epochs) && epochs[idx] > maxE {
-			maxE = epochs[idx]
-		}
-	}
-	return maxE
+	return planner.CBOJoinMaskEpoch(epochs, mask)
 }
 
 // OptimizeJoinOrder computes a cost-optimal bushy PhysicalPlan DAG for multi-way
@@ -409,17 +367,19 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 					rRows := sc.rows[comp]
 					lW := sc.width[sub]
 					rW := sc.width[comp]
-					var outRows float64
+					outRows := lRows * rRows
 					if hasEdge {
+						applyEdge := func(ei int) {
+							if sc.edgeEqui[ei] {
+								hasEqui = true
+							}
+							crossSel *= sc.edgeSel[ei]
+						}
 						if allEdgesInMask {
 							for ce := crossEdges; ce != 0; ce &= ce - 1 {
-								ei := bits.TrailingZeros32(ce)
-								if sc.edgeEqui[ei] {
-									hasEqui = true
-								}
-								crossSel *= sc.edgeSel[ei]
+								applyEdge(bits.TrailingZeros32(ce))
 							}
-							outRows = lRows * rRows * crossSel
+							outRows *= crossSel
 							if hasSafeBound {
 								for ce := crossEdges; ce != 0; ce &= ce - 1 {
 									ei := bits.TrailingZeros32(ce)
@@ -431,13 +391,10 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 								lb := uint16(1) << uint(sc.edgeL[ei])
 								rb := uint16(1) << uint(sc.edgeR[ei])
 								if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
-									if sc.edgeEqui[ei] {
-										hasEqui = true
-									}
-									crossSel *= sc.edgeSel[ei]
+									applyEdge(ei)
 								}
 							}
-							outRows = lRows * rRows * crossSel
+							outRows *= crossSel
 							if hasSafeBound {
 								for ei := range eLen {
 									lb := uint16(1) << uint(sc.edgeL[ei])
@@ -448,8 +405,6 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 								}
 							}
 						}
-					} else {
-						outRows = lRows * rRows
 					}
 					if in.LEO != nil {
 						ep := cboJoinMaskEpoch(in.TableEpochs, mask)

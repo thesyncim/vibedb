@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"math/bits"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -160,6 +159,13 @@ func (c *CopyColumnSlab) BytesAt(row int) []byte {
 func (c *CopyColumnSlab) setNull(row int) {
 	c.Nulls[row>>6] |= uint64(1) << (uint(row) & 63)
 	c.NullCount++
+}
+
+func (c *CopyColumnSlab) setNullAt(row int) {
+	c.setNull(row)
+	if c.Kind == CopyStageBytes {
+		c.Offsets = append(c.Offsets, uint32(len(c.Data)))
+	}
 }
 
 func (c *CopyColumnSlab) reset(capRows int) {
@@ -413,6 +419,15 @@ func (s *CopyColumnarStage) prepareChunkBuf(chunk []byte) ([]byte, bool) {
 	return chunk, false
 }
 
+func (s *CopyColumnarStage) bytesArenaSafe(maxAdd uint64) bool {
+	for c := range s.slabs {
+		if s.slabs[c].Kind == CopyStageBytes && uint64(len(s.slabs[c].Data))+maxAdd > math.MaxUint32 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *CopyColumnarStage) compactPendingBuf(usingPending bool, chunk []byte, consumed int) {
 	compactPending(&s.pending, usingPending, chunk, consumed)
 }
@@ -483,13 +498,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 	var wordPos int
 	i := 0
 
-	arenaSafe := true
-	for c := range slabs {
-		if slabs[c].Kind == CopyStageBytes && uint64(len(slabs[c].Data))+uint64(n) > math.MaxUint32 {
-			arenaSafe = false
-			break
-		}
-	}
+	arenaSafe := s.bytesArenaSafe(uint64(n))
 
 	if s.opts.Header && !s.headerSkipped {
 		nl := swarFindTextNewline(buf[consumed:])
@@ -533,41 +542,10 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 
 		for {
 			var pos int
-			if wordMask != 0 {
-				off := bits.TrailingZeros64(wordMask) >> 3
-				wordMask &= wordMask - 1
-				pos = wordPos + off
-			} else {
-				found := false
-				for n-i >= 8 {
-					w := binary.LittleEndian.Uint64(buf[i : i+8])
-					xd := w ^ delimMask
-					xb := w ^ bsMask
-					xn := w ^ nlMask
-					m := ^((((xd&swarMask7F)+swarMask7F)|xd)&
-						(((xb&swarMask7F)+swarMask7F)|xb)&
-						(((xn&swarMask7F)+swarMask7F)|xn) | swarMask7F)
-					if m != 0 {
-						off := bits.TrailingZeros64(m) >> 3
-						wordPos = i
-						wordMask = m & (m - 1)
-						pos = i + off
-						i += 8
-						found = true
-						break
-					}
-					i += 8
-				}
-				if !found {
-					for i < n && buf[i] != delim && buf[i] != '\\' && buf[i] != '\n' {
-						i++
-					}
-					if i >= n {
-						break
-					}
-					pos = i
-					i++
-				}
+			var found bool
+			pos, i, wordPos, wordMask, found = swarNext3CarryFree(buf, i, wordPos, wordMask, delimMask, bsMask, nlMask)
+			if !found {
+				break
 			}
 
 			c := buf[pos]
@@ -621,10 +599,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 			if !hasBackslash {
 				slab := &slabs[colIdx]
 				if !nullIsDefault && len(raw) == len(nullStr) && byteview.String(raw) == nullStr {
-					slab.setNull(row)
-					if slab.Kind == CopyStageBytes {
-						slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-					}
+					slab.setNullAt(row)
 				} else if ek := s.storeUnescapedScalar(colIdx, row, raw, arenaSafe); ek != 0 {
 					s.pending = s.pending[:0]
 					return copyTextParseErr(ek, s.lineNum)

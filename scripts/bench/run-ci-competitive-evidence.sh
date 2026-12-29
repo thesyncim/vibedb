@@ -118,7 +118,7 @@ for run in 1 2 3; do
       "${scratch}/rf3-evidence.test" -test.count=1 -test.timeout=10m -test.run '^TestRF3EvidenceMatrix$'
   done
 done
-go run ./bench/rf3chaos -output "${evidence}/rf3-chaos.tsv" -runs 3 -timeout 3m
+go -C bench run ./rf3chaos -output "${evidence}/rf3-chaos.tsv" -runs 3 -timeout 3m
 
 "${scratch}/publishcheck" -qualification -evidence "${evidence}" -write-receipt
 sync "${evidence}/VALIDATED.tsv"

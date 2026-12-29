@@ -82,7 +82,7 @@ func TestCooperativeYieldCheck(t *testing.T) {
 
 func TestEddiesFilterCooperativeYield(t *testing.T) {
 	const morsels = 12
-	const totalRows = morsels * VecVMVectorLen
+	const totalRows = morsels * VecBatchSize
 	rng := rand.New(rand.NewPCG(19, 29))
 	col0 := make([]int64, totalRows)
 	col1 := make([]int64, totalRows)
@@ -136,14 +136,14 @@ func TestEddiesFilterCooperativeYield(t *testing.T) {
 	ef.SetYield(&y)
 	got := collect(ef, func(offset int) {
 		curOffset = offset
-		if offset == 2*VecVMVectorLen {
+		if offset == 2*VecBatchSize {
 			pending.Store(1)
 		}
 	})
 	if !slices.Equal(got, want) {
 		t.Fatalf("yield output mismatch: got %d rows, want %d rows", len(got), len(want))
 	}
-	if y.Count() != 1 || yieldOffset != 2*VecVMVectorLen {
+	if y.Count() != 1 || yieldOffset != 2*VecBatchSize {
 		t.Fatalf("expected single yield right after morsel 2, got count=%d yieldOffset=%d", y.Count(), yieldOffset)
 	}
 
@@ -166,7 +166,7 @@ func TestEddiesFilterCooperativeYield(t *testing.T) {
 
 	// Empty EvalMorsel must not yield.
 	empty := &EddiesBatch{Rows: 0}
-	out := make([]uint16, VecVMVectorLen)
+	out := make([]uint16, VecBatchSize)
 	if n := ef.EvalMorsel(empty, out); n != 0 {
 		t.Fatalf("empty EvalMorsel returned %d, want 0", n)
 	}
@@ -594,7 +594,7 @@ func BenchmarkCooperativeYieldIdle(b *testing.B) {
 
 func BenchmarkEddiesEvalAllMorselsWithNilYield(b *testing.B) {
 	const morsels = 128
-	const totalRows = morsels * VecVMVectorLen
+	const totalRows = morsels * VecBatchSize
 	rng := rand.New(rand.NewPCG(101, 202))
 	colHash := make([]int64, totalRows)
 	colRange := make([]int64, totalRows)

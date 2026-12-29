@@ -630,28 +630,11 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 			"DEALLOCATE requires a prepared statement name or ALL")
 	}
 	if s.src[s.pos] == '"' {
-		s.pos++
-		var stack [128]byte
-		buf := stack[:0]
-		closed := false
-		for s.pos < len(s.src) {
-			if s.canceledAt(s.pos) {
-				return "", false, s.cancelErr
-			}
-			c := s.src[s.pos]
-			s.pos++
-			if c == '"' {
-				if s.pos < len(s.src) && s.src[s.pos] == '"' {
-					buf = append(buf, '"')
-					s.pos++
-					continue
-				}
-				closed = true
-				break
-			}
-			buf = append(buf, c)
+		name, ok := s.readDoubleQuoted()
+		if s.cancelErr != nil {
+			return "", false, s.cancelErr
 		}
-		if !closed || len(buf) == 0 {
+		if !ok || len(name) == 0 {
 			return "", false, newError(sqlstateSyntaxError,
 				"malformed quoted statement name in DEALLOCATE")
 		}
@@ -659,7 +642,7 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 			return "", false, newError(sqlstateSyntaxError,
 				"DEALLOCATE has unexpected tokens after the statement name")
 		}
-		return string(buf), false, nil
+		return name, false, nil
 	}
 	tok := s.word()
 	if tok == "" || !s.atEnd() {

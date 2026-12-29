@@ -48,40 +48,26 @@ func (s *vccShapeScratch) reset() {
 	s.dictFlatUse = 0
 }
 
+func vccAllocFlat[T any](flat *[]T, use *int, n int) []T {
+	need := *use + n
+	if cap(*flat) < need {
+		*flat = make([]T, need)
+	} else {
+		*flat = (*flat)[:need]
+	}
+	out := (*flat)[*use:need]
+	*use = need
+	return out
+}
+
 func (s *vccShapeScratch) allocIntSlice(n int) []int64 {
-	need := s.intFlatUse + n
-	if cap(s.intFlat) < need {
-		s.intFlat = make([]int64, need)
-	} else {
-		s.intFlat = s.intFlat[:need]
-	}
-	out := s.intFlat[s.intFlatUse:need]
-	s.intFlatUse = need
-	return out
+	return vccAllocFlat(&s.intFlat, &s.intFlatUse, n)
 }
-
 func (s *vccShapeScratch) allocDateSlice(n int) []int64 {
-	need := s.dateFlatUse + n
-	if cap(s.dateFlat) < need {
-		s.dateFlat = make([]int64, need)
-	} else {
-		s.dateFlat = s.dateFlat[:need]
-	}
-	out := s.dateFlat[s.dateFlatUse:need]
-	s.dateFlatUse = need
-	return out
+	return vccAllocFlat(&s.dateFlat, &s.dateFlatUse, n)
 }
-
 func (s *vccShapeScratch) allocDictSlice(n int) []uint32 {
-	need := s.dictFlatUse + n
-	if cap(s.dictFlat) < need {
-		s.dictFlat = make([]uint32, need)
-	} else {
-		s.dictFlat = s.dictFlat[:need]
-	}
-	out := s.dictFlat[s.dictFlatUse:need]
-	s.dictFlatUse = need
-	return out
+	return vccAllocFlat(&s.dictFlat, &s.dictFlatUse, n)
 }
 
 // isVCCIntBaseKind reports stream kinds eligible as a base/target for cross-column int delta.

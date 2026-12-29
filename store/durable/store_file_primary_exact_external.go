@@ -123,17 +123,9 @@ func buildPrimaryExactIndexesFromMergedRun(
 	if err := finishIndex(); err != nil {
 		return storeio.PageRef{}, err
 	}
-	rootPage, err := sink.AllocatePage(storeio.PagePrimaryExactRoot, pageSize, 0)
-	if err != nil {
-		return storeio.PageRef{}, err
-	}
-	if _, err := storeio.EncodePrimaryExactRootPage(rootPage.Bytes(), sink.StoreIdentity(), sink.BuildGeneration(), rootPage.Ref().LogicalID, rootEntries); err != nil {
-		return storeio.PageRef{}, err
-	}
-	if err := rootPage.Stage(); err != nil {
-		return storeio.PageRef{}, err
-	}
-	return rootPage.Ref(), nil
+	return stagePrimaryExactRootPage(
+		sink, sink.StoreIdentity(), sink.BuildGeneration(), pageSize, rootEntries,
+	)
 }
 
 type primaryExactCatalogStream struct {
@@ -172,10 +164,7 @@ func (s *primaryExactCatalogStream) Add(ref storeio.PageRef, member uint16, firs
 	default:
 		return storeio.ErrInvalidWrite
 	}
-	prefix := firstKey
-	if len(prefix) > storeio.PrimaryExactCatalogPrefixBytes {
-		prefix = prefix[:storeio.PrimaryExactCatalogPrefixBytes]
-	}
+	prefix := primaryExactCatalogPrefix(firstKey)
 	entryBytes := storeio.PrimaryExactCatalogEntryBytes(len(prefix))
 	budget := int(s.maxPageSize) - storeio.PageHeaderSize - storeio.PageTrailerSize
 	if len(s.entries) != 0 && primaryExactCatalogHeaderReserve+s.entryBytes+entryBytes > budget {
@@ -188,15 +177,8 @@ func (s *primaryExactCatalogStream) Add(ref storeio.PageRef, member uint16, firs
 	}
 	at := len(s.prefixArena)
 	s.prefixArena = append(s.prefixArena, prefix...)
-	flags := uint8(0)
-	if piece {
-		flags |= storeio.PrimaryExactCatalogPiece
-	}
-	if runCut {
-		flags |= storeio.PrimaryExactCatalogRunCut
-	}
 	s.entries = append(s.entries, storeio.PrimaryExactCatalogEntry{
-		Leaf: ref, Member: member, FirstTile: firstTile, Flags: flags,
+		Leaf: ref, Member: member, FirstTile: firstTile, Flags: primaryExactCatalogFlags(piece, runCut),
 		Prefix: s.prefixArena[at:len(s.prefixArena):len(s.prefixArena)],
 	})
 	s.entryBytes += entryBytes
@@ -208,22 +190,21 @@ func (s *primaryExactCatalogStream) flushLeaf() error {
 	if len(s.entries) == 0 {
 		return nil
 	}
-	payloadBytes := primaryExactCatalogHeaderReserve + s.entryBytes
-	extent, ok := primaryExactExtent(payloadBytes+storeio.PageHeaderSize+storeio.PageTrailerSize, s.pageSize, s.maxPageSize)
-	if !ok || len(s.children) == cap(s.children) {
+	if len(s.children) == cap(s.children) {
 		return storeio.ErrPrimaryExactIndexCorrupt
 	}
-	page, err := s.sink.AllocatePage(storeio.PagePrimaryExactCatalog, extent, 0)
+	ref, err := stagePrimaryExactCatalogPage(
+		s.sink, s.pageSize, s.maxPageSize, primaryExactCatalogHeaderReserve+s.entryBytes,
+		func(dst []byte, logicalID uint64) ([]byte, error) {
+			return storeio.EncodePrimaryExactCatalogLeafPage(
+				dst, s.sink.StoreIdentity(), s.sink.BuildGeneration(), logicalID, s.entries,
+			)
+		},
+	)
 	if err != nil {
 		return err
 	}
-	if _, err := storeio.EncodePrimaryExactCatalogLeafPage(page.Bytes(), s.sink.StoreIdentity(), s.sink.BuildGeneration(), page.Ref().LogicalID, s.entries); err != nil {
-		return err
-	}
-	if err := page.Stage(); err != nil {
-		return err
-	}
-	s.children = append(s.children, page.Ref())
+	s.children = append(s.children, ref)
 	s.entries = s.entries[:0]
 	s.prefixArena = s.prefixArena[:0]
 	s.entryBytes = 0
@@ -241,20 +222,16 @@ func (s *primaryExactCatalogStream) Finish() (storeio.PageRef, uint32, error) {
 	if len(s.children) == 1 {
 		return s.children[0], s.leaves, nil
 	}
-	payloadBytes := primaryExactCatalogHeaderReserve + len(s.children)*storeio.PageRefSize
-	extent, ok := primaryExactExtent(payloadBytes+storeio.PageHeaderSize+storeio.PageTrailerSize, s.pageSize, s.maxPageSize)
-	if !ok {
-		return storeio.PageRef{}, 0, fmt.Errorf("%w: exact streamed catalog depth", storeio.ErrPrimaryExactIndexCorrupt)
-	}
-	page, err := s.sink.AllocatePage(storeio.PagePrimaryExactCatalog, extent, 0)
+	ref, err := stagePrimaryExactCatalogPage(
+		s.sink, s.pageSize, s.maxPageSize, primaryExactCatalogHeaderReserve+len(s.children)*storeio.PageRefSize,
+		func(dst []byte, logicalID uint64) ([]byte, error) {
+			return storeio.EncodePrimaryExactCatalogIndexPage(
+				dst, s.sink.StoreIdentity(), s.sink.BuildGeneration(), logicalID, s.children,
+			)
+		},
+	)
 	if err != nil {
-		return storeio.PageRef{}, 0, err
+		return storeio.PageRef{}, 0, fmt.Errorf("%w: exact streamed catalog depth", err)
 	}
-	if _, err := storeio.EncodePrimaryExactCatalogIndexPage(page.Bytes(), s.sink.StoreIdentity(), s.sink.BuildGeneration(), page.Ref().LogicalID, s.children); err != nil {
-		return storeio.PageRef{}, 0, err
-	}
-	if err := page.Stage(); err != nil {
-		return storeio.PageRef{}, 0, err
-	}
-	return page.Ref(), s.leaves, nil
+	return ref, s.leaves, nil
 }

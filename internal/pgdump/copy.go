@@ -47,6 +47,39 @@ func skipCopyBlock(sr *StreamReader) error {
 	}
 }
 
+func trimCopyArena(arena []byte) []byte {
+	if cap(arena) > maxRetainedLineBytes {
+		return make([]byte, 0, 64<<10)
+	}
+	return arena[:0]
+}
+
+func releaseCopyScratch(arenaPtr *[]byte, arena []byte, argsPtr *[]any, args []any) {
+	if cap(arena) <= maxRetainedLineBytes {
+		*arenaPtr = arena[:0]
+	} else {
+		*arenaPtr = nil
+	}
+	*argsPtr = args[:0]
+}
+
+func readAndDecodeCopyLine(sr *StreamReader, scratch *CopyRowScratch, numCols int, lineNum int64) (line []byte, done bool, err error) {
+	line, err = sr.ReadCopyLine()
+	if err != nil {
+		return nil, false, copyReadError(err)
+	}
+	if IsCopyTerminator(line) {
+		return nil, true, nil
+	}
+	if err := DecodeCopyRow(line, scratch); err != nil {
+		return nil, false, fmt.Errorf("line %d: %w", lineNum, err)
+	}
+	if len(scratch.Fields) != numCols {
+		return nil, false, fmt.Errorf("line %d: expected %d columns, got %d", lineNum, numCols, len(scratch.Fields))
+	}
+	return line, false, nil
+}
+
 func importCopyBlock(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -175,11 +208,7 @@ func importCopyBlock(
 		totalRows += flushed
 		batchRows = 0
 		staged = staged[:0]
-		if cap(arena) > maxRetainedLineBytes {
-			arena = make([]byte, 0, 64<<10)
-		} else {
-			arena = arena[:0]
-		}
+		arena = trimCopyArena(arena)
 		if onRows != nil {
 			onRows(flushed)
 		}
@@ -214,29 +243,18 @@ func importCopyBlock(
 
 	defer func() {
 		rollbackTx()
-		if cap(arena) <= maxRetainedLineBytes {
-			*arenaPtr = arena[:0]
-		} else {
-			*arenaPtr = nil
-		}
-		*argsPtr = args[:0]
+		releaseCopyScratch(arenaPtr, arena, argsPtr, args)
 	}()
 
 	for {
-		line, err := sr.ReadCopyLine()
+		line, done, err := readAndDecodeCopyLine(sr, scratch, numCols, lineNum+1)
 		if err != nil {
-			return committed, copyReadError(err)
+			return committed, err
 		}
-		if IsCopyTerminator(line) {
+		if done {
 			break
 		}
 		lineNum++
-		if err := DecodeCopyRow(line, scratch); err != nil {
-			return committed, fmt.Errorf("line %d: %w", lineNum, err)
-		}
-		if len(scratch.Fields) != numCols {
-			return committed, fmt.Errorf("line %d: expected %d columns, got %d", lineNum, numCols, len(scratch.Fields))
-		}
 
 		// If adding this row would push the active transaction over MaxBatchBytes,
 		// commit first so even multi-MB full_text rows never hit MaxBatchBytes.
@@ -314,12 +332,7 @@ func importCopyBlockDirect(
 		if oneStmt != nil {
 			_ = oneStmt.Close()
 		}
-		if cap(arena) <= maxRetainedLineBytes {
-			*arenaPtr = arena[:0]
-		} else {
-			*arenaPtr = nil
-		}
-		*argsPtr = args[:0]
+		releaseCopyScratch(arenaPtr, arena, argsPtr, args)
 	}()
 
 	flush := func() error {
@@ -363,11 +376,7 @@ func importCopyBlockDirect(
 		batchRows = 0
 		batchBytes = 0
 		staged = staged[:0]
-		if cap(arena) > maxRetainedLineBytes {
-			arena = make([]byte, 0, 64<<10)
-		} else {
-			arena = arena[:0]
-		}
+		arena = trimCopyArena(arena)
 		if onRows != nil {
 			onRows(flushed)
 		}
@@ -375,20 +384,14 @@ func importCopyBlockDirect(
 	}
 
 	for {
-		line, err := sr.ReadCopyLine()
+		line, done, err := readAndDecodeCopyLine(sr, scratch, numCols, lineNum+1)
 		if err != nil {
-			return totalRows, copyReadError(err)
+			return totalRows, err
 		}
-		if IsCopyTerminator(line) {
+		if done {
 			break
 		}
 		lineNum++
-		if err := DecodeCopyRow(line, scratch); err != nil {
-			return totalRows, fmt.Errorf("line %d: %w", lineNum, err)
-		}
-		if len(scratch.Fields) != numCols {
-			return totalRows, fmt.Errorf("line %d: expected %d columns, got %d", lineNum, numCols, len(scratch.Fields))
-		}
 
 		rowApproxBytes := len(line) + 64
 		if batchRows > 0 && batchBytes+rowApproxBytes > maxBatchBytes {

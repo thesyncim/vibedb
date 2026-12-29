@@ -189,19 +189,11 @@ func (s *catalogMetadataSnapshot) tableByName(name string) (catalogTableMeta, bo
 	if s == nil || len(s.tables) == 0 {
 		return catalogTableMeta{}, false
 	}
-	if s.tableIdx != nil {
-		idx, ok := s.tableIdx.GetString(name)
-		if !ok {
-			return catalogTableMeta{}, false
-		}
-		return s.tables[idx], true
+	idx, ok := findIndexed(s.tables, s.tableIdx, name, (*catalogTableMeta).name)
+	if !ok {
+		return catalogTableMeta{}, false
 	}
-	for i := range s.tables {
-		if s.tables[i].Name == name {
-			return s.tables[i], true
-		}
-	}
-	return catalogTableMeta{}, false
+	return s.tables[idx], true
 }
 
 // catalogMetadataRegistry tracks DDL metadata (sequences, constraints,
@@ -829,26 +821,25 @@ func catalogSequenceType(name string) string {
 	return asciiLowerIfUpper(name)
 }
 
-func catalogSequenceTypeBounds(dataType string) (int64, int64) {
+func catalogSequenceTypeInfo(dataType string) (minVal, maxVal int64, precision string) {
 	switch {
 	case eqFoldASCIIUpper(dataType, "SMALLINT"):
-		return math.MinInt16, math.MaxInt16
+		return math.MinInt16, math.MaxInt16, "16"
 	case eqFoldASCIIUpper(dataType, "INTEGER"):
-		return math.MinInt32, math.MaxInt32
+		return math.MinInt32, math.MaxInt32, "32"
 	default:
-		return math.MinInt64, math.MaxInt64
+		return math.MinInt64, math.MaxInt64, "64"
 	}
 }
 
+func catalogSequenceTypeBounds(dataType string) (int64, int64) {
+	lo, hi, _ := catalogSequenceTypeInfo(dataType)
+	return lo, hi
+}
+
 func catalogSequenceNumericPrecision(dataType string) string {
-	switch {
-	case eqFoldASCIIUpper(dataType, "SMALLINT"):
-		return "16"
-	case eqFoldASCIIUpper(dataType, "INTEGER"):
-		return "32"
-	default:
-		return "64"
-	}
+	_, _, p := catalogSequenceTypeInfo(dataType)
+	return p
 }
 
 func buildCatalogSequenceMeta(

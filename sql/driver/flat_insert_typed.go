@@ -389,43 +389,37 @@ func staticJSONMatchesSchema(raw []byte, types store.SchemaType) bool {
 	return false
 }
 
+func appendFlatNull(dst []byte, f *flatInsertField) ([]byte, bool) {
+	if f.hasSchema && f.schemaTypes&store.SchemaNull == 0 {
+		return dst, false
+	}
+	return append(dst, "null"...), true
+}
+
+func appendFlatBool(dst []byte, v bool, f *flatInsertField) ([]byte, bool) {
+	if f.hasSchema && f.schemaTypes&store.SchemaBool == 0 {
+		return dst, false
+	}
+	if v {
+		return append(dst, "true"...), true
+	}
+	return append(dst, "false"...), true
+}
+
 // appendFlatTypedValue validates op against f's typed integer width and schema
 // type and appends its canonical JSON spelling to dst. Any non-trivial case
 // returns ok=false so the caller takes the full EncodeInto + Prepare path.
 func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatInsertField) ([]byte, bool) {
 	switch op.Kind {
 	case sqlast.OperandNull:
-		if f.hasSchema && f.schemaTypes&store.SchemaNull == 0 {
-			return dst, false
-		}
-		return append(dst, "null"...), true
+		return appendFlatNull(dst, f)
 	case sqlast.OperandBool:
-		if f.hasSchema && f.schemaTypes&store.SchemaBool == 0 {
-			return dst, false
-		}
-		if op.Bool {
-			return append(dst, "true"...), true
-		}
-		return append(dst, "false"...), true
+		return appendFlatBool(dst, op.Bool, f)
 	case sqlast.OperandString:
-		if f.typedKind == typedTimestamp || f.typedKind == typedTimestampTZ {
-			if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
-				return dst, false
-			}
-			return appendFlatCanonicalTimestamp(dst, byteview.Bytes(op.Text), f.typedKind == typedTimestampTZ)
-		}
-		if op.Text == "null" || f.typedKind != typedNone || f.float || len(op.Text) > f.textLimit {
+		if op.Text == "null" && f.typedKind != typedTimestamp && f.typedKind != typedTimestampTZ {
 			return dst, false
 		}
-		if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
-			return dst, false
-		}
-		if !isCleanJSONString(op.Text) {
-			return dst, false
-		}
-		dst = append(dst, '"')
-		dst = append(dst, op.Text...)
-		return append(dst, '"'), true
+		return appendFlatString(dst, op.Text, f)
 	case sqlast.OperandNumber:
 		raw := byteview.Bytes(op.Text)
 		if f.typedKind == typedNumeric {
@@ -451,26 +445,14 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 		}
 		switch v := args[op.Ordinal].(type) {
 		case nil:
-			if f.hasSchema && f.schemaTypes&store.SchemaNull == 0 {
-				return dst, false
-			}
-			return append(dst, "null"...), true
+			return appendFlatNull(dst, f)
 		case bool:
-			if f.hasSchema && f.schemaTypes&store.SchemaBool == 0 {
-				return dst, false
-			}
-			if v {
-				return append(dst, "true"...), true
-			}
-			return append(dst, "false"...), true
+			return appendFlatBool(dst, v, f)
 		case *bool:
-			if v == nil || (f.hasSchema && f.schemaTypes&store.SchemaBool == 0) {
+			if v == nil {
 				return dst, false
 			}
-			if *v {
-				return append(dst, "true"...), true
-			}
-			return append(dst, "false"...), true
+			return appendFlatBool(dst, *v, f)
 		case int:
 			return appendFlatInt(dst, int64(v), f)
 		case int64:

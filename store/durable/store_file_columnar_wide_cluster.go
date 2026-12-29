@@ -138,6 +138,22 @@ func encodeBytesColRanks(col *columnbatch.Column, rows, maxCard int) ([]uint32, 
 	return rawIDs, nDistinct + 1, true
 }
 
+func reorderFixedSlice[T any](src []T, order []int, nulls []uint64, allNonNull bool) []T {
+	out := make([]T, len(order))
+	if allNonNull {
+		for i, srcRow := range order {
+			out[i] = src[srcRow]
+		}
+		return out
+	}
+	for i, srcRow := range order {
+		if (nulls[i>>6] & (uint64(1) << (uint(i) & 63))) == 0 {
+			out[i] = src[srcRow]
+		}
+	}
+	return out
+}
+
 func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 	rows := len(order)
 	nWords := columnbatch.NullWords(rows)
@@ -161,35 +177,9 @@ func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 
 	switch src.Type {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		out := make([]int64, rows)
-		s := src.I64
-		if allNonNull {
-			for i, srcRow := range order {
-				out[i] = s[srcRow]
-			}
-		} else {
-			for i, srcRow := range order {
-				if (dst.Nulls[i>>6] & (uint64(1) << (uint(i) & 63))) == 0 {
-					out[i] = s[srcRow]
-				}
-			}
-		}
-		dst.I64 = out
+		dst.I64 = reorderFixedSlice(src.I64, order, dst.Nulls, allNonNull)
 	case columnbatch.TypeFloat64:
-		out := make([]float64, rows)
-		s := src.F64
-		if allNonNull {
-			for i, srcRow := range order {
-				out[i] = s[srcRow]
-			}
-		} else {
-			for i, srcRow := range order {
-				if (dst.Nulls[i>>6] & (uint64(1) << (uint(i) & 63))) == 0 {
-					out[i] = s[srcRow]
-				}
-			}
-		}
-		dst.F64 = out
+		dst.F64 = reorderFixedSlice(src.F64, order, dst.Nulls, allNonNull)
 	case columnbatch.TypeBool:
 		out := make([]uint64, nWords)
 		for i, srcRow := range order {

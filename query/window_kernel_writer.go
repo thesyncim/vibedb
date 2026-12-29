@@ -84,6 +84,34 @@ func (w *windowOutputWriter) allocSpan(need int) (slabID, off uint32, dst []byte
 	return w.dst.allocGrowHintSpan(need, w.initialCap, w.remainingBudget())
 }
 
+// commitSpoolCell reserves payload space and writes a finalized payload cell
+// into w.dst at (column, row). Shared by serial writes and parallel commit.
+func (w *windowOutputWriter) commitSpoolCell(
+	column, row int,
+	kind scalarKind,
+	flags uint8,
+	ival int64,
+	rawSrc, extSrc []byte,
+) error {
+	if err := w.reservePayload(int64(len(rawSrc)) + int64(len(extSrc))); err != nil {
+		return err
+	}
+	s := w.dst
+	slabID, off, raw := w.allocSpan(len(rawSrc))
+	copy(raw, rawSrc)
+	sc := s.makeCell(kind, len(raw) != 0, slabID, off, uint32(len(raw)))
+	sc.flags |= flags
+	if len(extSrc) != 0 {
+		dSlab, dOff, decoded := w.allocSpan(len(extSrc))
+		copy(decoded, extSrc)
+		sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
+	} else {
+		sc.ival = ival
+	}
+	s.columns[column].cells[row] = sc
+	return nil
+}
+
 func (w *windowOutputWriter) writePayloadRaw(
 	column, row int,
 	kind scalarKind,
@@ -161,6 +189,9 @@ func (w *windowOutputWriter) writePayloadCell(
 	rawSrc, extSrc []byte,
 	cancelCopy bool,
 ) error {
+	if w.local == nil && !cancelCopy {
+		return w.commitSpoolCell(column, row, kind, flags, ival, rawSrc, extSrc)
+	}
 	return w.writePayloadRaw(column, row, kind, flags, ival, len(rawSrc), extSrc, func(raw []byte) error {
 		if cancelCopy {
 			return copyBytesCancelable(raw, rawSrc, w.cancel)

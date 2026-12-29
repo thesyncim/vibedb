@@ -582,6 +582,18 @@ func (e *primaryExactEpoch) recordAt(recIdx uint32, atGen uint64) *primaryExactT
 	return nil
 }
 
+// tileRecordAt returns the newest tile record of a chain that atGen sees.
+func (e *primaryExactEpoch) tileRecordAt(recIdx uint32, atGen uint64) *primaryExactTileRecord {
+	for recIdx != primaryExactNilIdx {
+		record := e.tileRecords.at(recIdx)
+		if record.gen <= atGen {
+			return record
+		}
+		recIdx = record.next
+	}
+	return nil
+}
+
 func (e *primaryExactEpoch) entryVisible(entry *primaryExactTermEntry, atGen uint64) bool {
 	for id := entry.newest.Load(); id != primaryExactNilIdx; {
 		posting := e.postings.at(id)

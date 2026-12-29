@@ -84,31 +84,22 @@ func (c *conn) rejectExistingSeedsForTable(
 	t *table,
 	seeds []seedDocument,
 ) error {
-	if !t.isColumnar() {
-		return c.rejectExistingSeeds(ctx, t.collection, seeds)
-	}
-	cancellable := ctx.Done() != nil
-	for _, seed := range seeds {
-		if cancellable {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-		}
-		found, err := hasColumnarKeyInTable(t.collection, byteview.Bytes(seed.key))
-		if err != nil {
-			return err
-		}
-		if found {
-			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, seed.key)
-		}
-	}
-	return nil
+	return c.rejectExistingSeedsMode(ctx, t.collection, seeds, t.isColumnar())
 }
 
 func (c *conn) rejectExistingSeeds(
 	ctx context.Context,
 	collection *durable.Table,
 	seeds []seedDocument,
+) error {
+	return c.rejectExistingSeedsMode(ctx, collection, seeds, false)
+}
+
+func (c *conn) rejectExistingSeedsMode(
+	ctx context.Context,
+	collection *durable.Table,
+	seeds []seedDocument,
+	columnar bool,
 ) error {
 	cancellable := ctx.Done() != nil
 	for _, seed := range seeds {
@@ -117,7 +108,13 @@ func (c *conn) rejectExistingSeeds(
 				return err
 			}
 		}
-		found, err := collection.LatestContainsKey(byteview.Bytes(seed.key))
+		var found bool
+		var err error
+		if columnar {
+			found, err = hasColumnarKeyInTable(collection, byteview.Bytes(seed.key))
+		} else {
+			found, err = collection.LatestContainsKey(byteview.Bytes(seed.key))
+		}
 		if err != nil {
 			return err
 		}
@@ -568,13 +565,7 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 			if tsvBufPtr != nil {
 				*tsvBufPtr = tsvBuf
 			}
-			if plainInsertText(tsvBuf) {
-				dst = append(dst, '"')
-				dst = append(dst, tsvBuf...)
-				dst = append(dst, '"')
-			} else {
-				dst = appendJSONString(dst, byteview.String(tsvBuf))
-			}
+			dst, _ = appendPlainOrEscapedJSONString(dst, tsvBuf, plainInsertText(tsvBuf))
 			continue
 		}
 		if exprMap[i] == -3 {

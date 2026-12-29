@@ -8,10 +8,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"os"
-	"path/filepath"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibekit/crc32c"
-	"github.com/thesyncim/vibekit/pageio"
 
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -295,35 +294,7 @@ func SaveBP128TableIndex(path string, t *BP128TableIndex) error {
 	if t == nil || t.index == nil {
 		return ErrBP128SidecarCorrupt
 	}
-	data := t.MarshalAppend(nil)
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".bp128-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := pageio.DataSync(tmp); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return storeio.WriteFileAtomic(path, ".bp128-*.tmp", t.MarshalAppend(nil))
 }
 
 // SearchBP128TopKInto runs exact boolean BM25 top-K scoring against t and

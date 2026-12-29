@@ -241,49 +241,38 @@ func errorTreeAcyclic(root error) bool {
 		err  error
 		exit bool
 	}
-	type stateEntry struct {
+	type errorStateEntry struct {
 		id errorHeader
 		st uint8
 	}
+	const hashInitCap = inlineCap * 4
 	var stackBuf [inlineCap]frame
 	stack := append(stackBuf[:0], frame{err: root})
 	// State 1 is on the active DFS path; state 2 is fully visited. Keeping the
 	// two states distinguishes a real cycle from a shared errors.Join subtree.
-	var inlineState [inlineCap]stateEntry
+	var inlineState [inlineCap]errorStateEntry
 	inlineN := 0
-	var state []stateEntry
+	var state []errorStateEntry
 	stateUsed := 0
-	hashErrID := func(id errorHeader) uint64 {
-		return pgMix64(uint64(id.typ) ^ pgMix64(uint64(id.data)))
-	}
-	insertSlot := func(table []stateEntry, id errorHeader, st uint8) bool {
+	probe := func(table []errorStateEntry, id errorHeader) int {
 		mask := len(table) - 1
-		idx := int(hashErrID(id)) & mask
-		for {
-			if table[idx].st == 0 {
-				table[idx] = stateEntry{id: id, st: st}
-				return true
-			}
-			if table[idx].id == id {
-				table[idx].st = st
-				return false
-			}
+		idx := int(pgMix64(uint64(id.typ)^pgMix64(uint64(id.data)))) & mask
+		for table[idx].st != 0 && table[idx].id != id {
 			idx = (idx + 1) & mask
 		}
+		return idx
+	}
+	putSlot := func(table []errorStateEntry, id errorHeader, st uint8) bool {
+		idx := probe(table, id)
+		isNew := table[idx].st == 0
+		table[idx] = errorStateEntry{id: id, st: st}
+		return isNew
 	}
 	getState := func(id errorHeader) uint8 {
 		if state != nil {
-			mask := len(state) - 1
-			idx := int(hashErrID(id)) & mask
-			for state[idx].st != 0 {
-				if state[idx].id == id {
-					return state[idx].st
-				}
-				idx = (idx + 1) & mask
-			}
-			return 0
+			return state[probe(state, id)].st
 		}
-		for i := 0; i < inlineN; i++ {
+		for i := range inlineN {
 			if inlineState[i].id == id {
 				return inlineState[i].st
 			}
@@ -291,39 +280,34 @@ func errorTreeAcyclic(root error) bool {
 		return 0
 	}
 	setState := func(id errorHeader, st uint8) {
-		if state != nil {
-			if (stateUsed+1)*4 >= len(state)*3 {
-				grown := make([]stateEntry, len(state)*2)
-				for i := range state {
-					if state[i].st != 0 {
-						insertSlot(grown, state[i].id, state[i].st)
-					}
+		if state == nil {
+			for i := range inlineN {
+				if inlineState[i].id == id {
+					inlineState[i].st = st
+					return
 				}
-				state = grown
 			}
-			if insertSlot(state, id, st) {
-				stateUsed++
-			}
-			return
-		}
-		for i := 0; i < inlineN; i++ {
-			if inlineState[i].id == id {
-				inlineState[i].st = st
+			if inlineN < inlineCap {
+				inlineState[inlineN] = errorStateEntry{id: id, st: st}
+				inlineN++
 				return
 			}
-		}
-		if inlineN < inlineCap {
-			inlineState[inlineN] = stateEntry{id: id, st: st}
-			inlineN++
-			return
-		}
-		state = make([]stateEntry, inlineCap*4)
-		for i := 0; i < inlineN; i++ {
-			if insertSlot(state, inlineState[i].id, inlineState[i].st) {
-				stateUsed++
+			state = make([]errorStateEntry, hashInitCap)
+			for i := range inlineN {
+				if putSlot(state, inlineState[i].id, inlineState[i].st) {
+					stateUsed++
+				}
 			}
+		} else if (stateUsed+1)*4 >= len(state)*3 {
+			grown := make([]errorStateEntry, len(state)*2)
+			for _, e := range state {
+				if e.st != 0 {
+					putSlot(grown, e.id, e.st)
+				}
+			}
+			state = grown
 		}
-		if insertSlot(state, id, st) {
+		if putSlot(state, id, st) {
 			stateUsed++
 		}
 	}

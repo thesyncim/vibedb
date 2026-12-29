@@ -179,6 +179,48 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnordered(
 // head and folded with its visible generation; a later fold may clear the live
 // bucket directory, but an active reader pin prevents recycling these records
 // and their arena while this captured chain is traversed.
+func validateOverlayChainRecord(
+	records []primaryUnifiedOverlayRecord,
+	arenaLen, used64 uint64,
+	count32, head, bucket32 uint32,
+	afterGeneration, generation uint64,
+	newerGeneration *uint64,
+) (index, next uint32, keyEnd uint64, stop, skip bool, err error) {
+	if head > uint32(len(records)) {
+		return 0, 0, 0, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	index = head - 1
+	record := &records[index]
+	if record.bucket != bucket32 || record.generation == 0 ||
+		*newerGeneration != 0 && record.generation > *newerGeneration {
+		return 0, 0, 0, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	*newerGeneration = record.generation
+	if record.generation <= afterGeneration {
+		return 0, 0, 0, true, false, nil
+	}
+	next = record.bucketPrevious
+	if next >= head && next != 0 {
+		return 0, 0, 0, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	keyEnd = uint64(record.keyOffset) + uint64(record.keyLen)
+	valueEnd := uint64(record.valueOff) + uint64(record.valueLen)
+	if record.keyLen == 0 || keyEnd > arenaLen ||
+		uint64(record.valueOff) != keyEnd || valueEnd > arenaLen ||
+		record.kind == primaryUnifiedOverlayPut && record.valueLen == 0 ||
+		record.kind == primaryUnifiedOverlayDelete && record.valueLen != 0 ||
+		record.kind != primaryUnifiedOverlayPut && record.kind != primaryUnifiedOverlayDelete {
+		return 0, 0, 0, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if record.generation > generation {
+		return index, next, keyEnd, false, true, nil
+	}
+	if index >= count32 || valueEnd > used64 {
+		return 0, 0, 0, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	return index, next, keyEnd, false, false, nil
+}
+
 func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 	dst *[storeio.CommonPrimaryLeafWideSlots]uint32,
 	bucket storeio.BucketID,
@@ -202,7 +244,6 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 	}
 	first := head
 	records := o.records
-	recordsLen := uint32(len(records))
 	arena := o.arena
 	arenaLen := uint64(len(arena))
 	bucket32 := uint32(bucket)
@@ -220,53 +261,21 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 	n := 0
 	newerGeneration := uint64(0)
 	for head != 0 {
-		// publish exposes the bucket head before count/used, while the owning
-		// table generation remains old. A snapshot can therefore encounter
-		// one completely initialized future record beyond those two watermarks.
-		// Validate it against immutable backing storage, but require the tighter
-		// published watermarks before accepting any record visible at generation.
-		if head > recordsLen {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
+		index, next, keyEnd, stop, skip, err := validateOverlayChainRecord(
+			records, arenaLen, used64, count32, head, bucket32,
+			afterGeneration, generation, &newerGeneration,
+		)
+		if err != nil {
+			return 0, err
 		}
-		index := head - 1
-		record := &records[index]
-		if record.bucket != bucket32 {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		// A checkpoint-group batch publishes several immutable records at one
-		// generation. Equal generations are valid while record indexes in the
-		// bucket chain must still decrease strictly.
-		if record.generation == 0 ||
-			newerGeneration != 0 && record.generation > newerGeneration {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		newerGeneration = record.generation
-		if record.generation <= afterGeneration {
+		if stop {
 			break
 		}
-		next := record.bucketPrevious
-		if next >= head && next != 0 {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
-		}
 		head = next
-		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
-		valueEnd := uint64(record.valueOff) + uint64(record.valueLen)
-		if record.keyLen == 0 || keyEnd > arenaLen ||
-			uint64(record.valueOff) != keyEnd ||
-			valueEnd > arenaLen ||
-			record.kind == primaryUnifiedOverlayPut &&
-				record.valueLen == 0 ||
-			record.kind == primaryUnifiedOverlayDelete && record.valueLen != 0 ||
-			record.kind != primaryUnifiedOverlayPut &&
-				record.kind != primaryUnifiedOverlayDelete {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if record.generation > generation {
+		if skip {
 			continue
 		}
-		if index >= count32 || valueEnd > used64 {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
-		}
+		record := &records[index]
 		slot := int(record.slot)
 		word := slot >> 6
 		bit := uint64(1) << uint(slot&63)
@@ -458,7 +467,6 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsMultiSlotFromHead(
 	afterGeneration, generation uint64,
 ) ([]uint32, error) {
 	records := o.records
-	recordsLen := uint32(len(records))
 	arena := o.arena
 	arenaLen := uint64(len(arena))
 	bucket32 := uint32(bucket)
@@ -478,45 +486,21 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsMultiSlotFromHead(
 	out := dst[:0]
 	newerGeneration := uint64(0)
 	for head != 0 {
-		if head > recordsLen {
-			return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
+		index, next, keyEnd, stop, skip, err := validateOverlayChainRecord(
+			records, arenaLen, used64, count32, head, bucket32,
+			afterGeneration, generation, &newerGeneration,
+		)
+		if err != nil {
+			return dst[:0], err
 		}
-		index := head - 1
-		record := &records[index]
-		if record.bucket != bucket32 {
-			return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if record.generation == 0 ||
-			newerGeneration != 0 && record.generation > newerGeneration {
-			return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		newerGeneration = record.generation
-		if record.generation <= afterGeneration {
+		if stop {
 			break
 		}
-		next := record.bucketPrevious
-		if next >= head && next != 0 {
-			return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
-		}
 		head = next
-		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
-		valueEnd := uint64(record.valueOff) + uint64(record.valueLen)
-		if record.keyLen == 0 || keyEnd > arenaLen ||
-			uint64(record.valueOff) != keyEnd ||
-			valueEnd > arenaLen ||
-			record.kind == primaryUnifiedOverlayPut &&
-				record.valueLen == 0 ||
-			record.kind == primaryUnifiedOverlayDelete && record.valueLen != 0 ||
-			record.kind != primaryUnifiedOverlayPut &&
-				record.kind != primaryUnifiedOverlayDelete {
-			return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if record.generation > generation {
+		if skip {
 			continue
 		}
-		if index >= count32 || valueEnd > used64 {
-			return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
-		}
+		record := &records[index]
 		if len(out)*2 >= len(scratch.slots) {
 			scratch.grow(out, records)
 		}

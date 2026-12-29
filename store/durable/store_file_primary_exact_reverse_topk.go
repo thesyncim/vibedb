@@ -352,63 +352,15 @@ func (q *orderedTopKScan) close() {
 }
 
 func (sc *OrderedTopKScratch) setRange(prefix []vibejson.Index, span store.IndexRange) bool {
-	prefixLen := len(prefix)
-	var ok bool
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
-	for i := range prefix {
-		comp, ok := primaryExactComponent(prefix[i].Root().Raw())
-		if !ok {
-			return false
-		}
-		components[i] = comp
+	lower, upper, ok := encodePrimaryExactPrefixRangeBounds(
+		prefix, span, sc.rangeLower, sc.rangeUpper, &components,
+	)
+	if !ok {
+		return false
 	}
-
-	var idxLower, idxUpper []byte
-	if span.HasLower {
-		comp, ok := primaryExactComponent(span.Lower.Root().Raw())
-		if !ok {
-			return false
-		}
-		components[prefixLen] = comp
-		if span.LowerInclusive {
-			idxLower, ok = storeio.AppendIndexTermPrefixLower(sc.rangeLower[:0], components[:prefixLen+1])
-		} else {
-			idxLower, ok = storeio.AppendIndexTermPrefixUpper(sc.rangeLower[:0], components[:prefixLen+1])
-		}
-		if !ok {
-			return false
-		}
-		sc.rangeLower = idxLower
-	} else {
-		idxLower, ok = storeio.AppendIndexTermPrefixLower(sc.rangeLower[:0], components[:prefixLen])
-		if !ok {
-			return false
-		}
-		sc.rangeLower = idxLower
-	}
-
-	if span.HasUpper {
-		comp, ok := primaryExactComponent(span.Upper.Root().Raw())
-		if !ok {
-			return false
-		}
-		components[prefixLen] = comp
-		if span.UpperInclusive {
-			idxUpper, ok = storeio.AppendIndexTermPrefixUpper(sc.rangeUpper[:0], components[:prefixLen+1])
-		} else {
-			idxUpper, ok = storeio.AppendIndexTermPrefixLower(sc.rangeUpper[:0], components[:prefixLen+1])
-		}
-		if !ok {
-			return false
-		}
-		sc.rangeUpper = idxUpper
-	} else {
-		idxUpper, ok = storeio.AppendIndexTermPrefixUpper(sc.rangeUpper[:0], components[:prefixLen])
-		if !ok {
-			return false
-		}
-		sc.rangeUpper = idxUpper
-	}
+	sc.rangeLower = lower
+	sc.rangeUpper = upper
 	return true
 }
 
@@ -483,12 +435,33 @@ func (q *orderedTopKScan) termPassesJoinFilter(key []byte, prefixEnd int) bool {
 	return true
 }
 
+func orderedKeyMatchesValidPrefix(key, validPrefix []byte, prefixLen int) bool {
+	return prefixLen > 0 && len(validPrefix) > 0 &&
+		len(key) > len(validPrefix)+1 &&
+		len(key) <= storeio.IndexTermMaxKeyBytes &&
+		key[len(key)-1] == 0 &&
+		bytes.HasPrefix(key, validPrefix)
+}
+
+func (q *orderedTopKScan) checkSuffixWithFallback(key, validPrefix []byte) bool {
+	ok, fallback := checkOrderedAscSuffix(
+		key[len(validPrefix):len(key)-1], q.prefixLen, q.orderCols,
+		&q.orderKinds, &q.orderKindsSet,
+	)
+	if fallback {
+		return checkOrderedTermKeyFallback(
+			key, q.prefixLen, q.arity(), &q.orderKinds, &q.orderKindsSet,
+		)
+	}
+	return ok
+}
+
 // checkRange validates descending order before emitting rows. Prefixes
 // shared by consecutive terms only need their suffix checked.
 func (q *orderedTopKScan) checkRange() bool {
 	sc := q.sc
 	resident := &q.snapshot.epoch.exact[q.indexID]
-	prefixLen, minArity, orderCols := q.prefixLen, q.arity(), q.orderCols
+	prefixLen, minArity := q.prefixLen, q.arity()
 	var validPrefixBuf [128]byte
 	var validPrefix []byte
 	uniform := true
@@ -500,17 +473,8 @@ func (q *orderedTopKScan) checkRange() bool {
 			if !next {
 				break
 			}
-			if prefixLen > 0 && len(validPrefix) > 0 &&
-				len(key) > len(validPrefix)+1 &&
-				len(key) <= storeio.IndexTermMaxKeyBytes &&
-				key[len(key)-1] == 0 &&
-				bytes.HasPrefix(key, validPrefix) {
-				ok, fallback := checkOrderedAscSuffix(key[len(validPrefix):len(key)-1], prefixLen, orderCols, &q.orderKinds, &q.orderKindsSet)
-				if fallback {
-					if !checkOrderedTermKeyFallback(key, prefixLen, minArity, &q.orderKinds, &q.orderKindsSet) {
-						return false
-					}
-				} else if !ok {
+			if orderedKeyMatchesValidPrefix(key, validPrefix, prefixLen) {
+				if !q.checkSuffixWithFallback(key, validPrefix) {
 					return false
 				}
 			} else {
@@ -585,7 +549,7 @@ func (q *orderedTopKScan) collect(at int) (bool, error) {
 	resident := &epoch.exact[indexID]
 	startLeaf, endLeaf := q.startLeaf, q.endLeaf
 	merged, useCovered, useJoinFilter := q.merged, q.useCovered, q.useJoinFilter
-	prefixLen, minArity, orderCols := q.prefixLen, q.arity(), q.orderCols
+	prefixLen, minArity := q.prefixLen, q.arity()
 	sc.termRefs = sc.termRefs[:0]
 	sc.lastKey = sc.lastKey[:0]
 	q.termSeqBase = q.termSeq
@@ -628,22 +592,11 @@ func (q *orderedTopKScan) collect(at int) (bool, error) {
 						}
 					}
 				}
-			} else if prefixLen > 0 && len(validPrefix) > 0 &&
-				len(key) > len(validPrefix)+1 &&
-				len(key) <= storeio.IndexTermMaxKeyBytes &&
-				key[len(key)-1] == 0 &&
-				bytes.HasPrefix(key, validPrefix) {
-				ok, fallback := checkOrderedAscSuffix(key[len(validPrefix):len(key)-1], prefixLen, orderCols, &q.orderKinds, &q.orderKindsSet)
-				if fallback {
-					if !checkOrderedTermKeyFallback(key, prefixLen, minArity, &q.orderKinds, &q.orderKindsSet) {
-						return false, nil
-					}
-					prefixEnd = len(validPrefix) - 1
-				} else if !ok {
+			} else if orderedKeyMatchesValidPrefix(key, validPrefix, prefixLen) {
+				if !q.checkSuffixWithFallback(key, validPrefix) {
 					return false, nil
-				} else {
-					prefixEnd = len(validPrefix) - 1
 				}
+				prefixEnd = len(validPrefix) - 1
 			} else {
 				var ok bool
 				ok, prefixEnd = checkOrderedTermKeyPrefix(key, prefixLen, minArity, &q.orderKinds, &q.orderKindsSet)

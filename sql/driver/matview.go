@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	dml "github.com/thesyncim/vibedb/internal/stmt"
@@ -18,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson"
 )
 
 const matViewPrimaryKey = "/__vibedb_mv_row"
@@ -283,23 +281,9 @@ func (c *conn) execCreateMaterializedView(
 		c.db.mu.RUnlock()
 		return nil, sqldriver.ErrBadConn
 	}
-	if t, exists := c.db.tables.find(name); exists {
+	if skip, err := checkCreateMatViewName(definition, c.db.tables, c.db.catalog.Views, c.db.catalog.PropertyGraphs, isTableMatView); err != nil || skip {
 		c.db.mu.RUnlock()
-		if t.meta.isMaterializedView() && definition.IfNotExists {
-			return result{}, nil
-		}
-		if !t.meta.isMaterializedView() {
-			return nil, fmt.Errorf("%w: relation %q is a table", ErrMaterializedViewExists, name)
-		}
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
-	}
-	if _, exists := c.db.catalog.Views.find(name); exists {
-		c.db.mu.RUnlock()
-		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
-	}
-	if _, exists := c.db.catalog.PropertyGraphs.find(name); exists {
-		c.db.mu.RUnlock()
-		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
+		return result{}, err
 	}
 	validated, err := buildViewMeta(
 		ctx, c.exec.Options.Cancel, name, definition.QuerySQL, definition.Columns,
@@ -310,18 +294,9 @@ func (c *conn) execCreateMaterializedView(
 		return nil, err
 	}
 
-	primary, err := vibejson.CompilePointer(matViewPrimaryKey)
+	meta, primary, err := newMaterializedViewMeta(definition, validated.Outputs)
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: compile materialized view key pointer: %w", err)
-	}
-	meta := &tableMeta{
-		PrimaryKey: matViewPrimaryKey,
-		MaterializedView: &materializedViewMeta{
-			Query:     strings.Clone(definition.QuerySQL),
-			Columns:   cloneStringSlice(definition.Columns),
-			Outputs:   cloneStringSlice(validated.Outputs),
-			Populated: !definition.WithNoData,
-		},
+		return nil, err
 	}
 	candidate := &table{meta: meta, primary: primary}
 	built, err := c.buildMaterializedView(ctx, candidate)
@@ -483,17 +458,7 @@ func (d *database) refreshTargetLocked(refresh *sqlast.RefreshMaterializedViewSt
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, viewExists := d.catalog.Views.find(refresh.Name); viewExists {
-		return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
-	}
-	t := d.tables.get(refresh.Name)
-	if t == nil {
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
-	}
-	if !t.meta.isMaterializedView() {
-		return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "table")
-	}
-	return t, nil
+	return checkRefreshMatViewTarget(refresh, d.tables, d.catalog.Views, false, isTableMatView)
 }
 
 func (d *database) replaceMaterializedViewLocked(ctx context.Context, name string, old *table, built *matViewStore) error {
@@ -523,18 +488,9 @@ func (d *database) dropMaterializedViewLocked(
 		return nil, fmt.Errorf("vibedb: missing DROP MATERIALIZED VIEW descriptor")
 	}
 	name := drop.Name
-	t, exists := d.tables.find(name)
-	if !exists {
-		if _, viewExists := d.catalog.Views.find(name); viewExists {
-			return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "view")
-		}
-		if drop.IfExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, name)
-	}
-	if !t.meta.isMaterializedView() {
-		return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "table")
+	t, exists, err := checkDropMatViewTarget(drop, d.tables, d.catalog.Views, false, isTableMatView)
+	if err != nil || !exists {
+		return result{}, err
 	}
 	if dependent := d.firstDependentViewLocked(name, false); dependent != "" {
 		return nil, fmt.Errorf(
@@ -545,24 +501,9 @@ func (d *database) dropMaterializedViewLocked(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	retire := t.collection != nil || t.file != nil
-	if retire {
-		if err := d.checkRetirementCapacityLocked(1); err != nil {
-			return nil, err
-		}
-	}
-	detached := false
-	if t.collection != nil {
-		if d.txnLog == nil {
-			return nil, errors.New("vibedb: database transaction log is not open")
-		}
-		if err := d.txnLog.DetachTable(t.collection); err != nil {
-			return nil, fmt.Errorf(
-				"vibedb: detach dropped materialized view %q from transaction log: %w",
-				name, err,
-			)
-		}
-		detached = true
+	retire, detached, err := d.prepareDropTableRetireLocked(name, t, "materialized view")
+	if err != nil {
+		return nil, err
 	}
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
@@ -573,28 +514,14 @@ func (d *database) dropMaterializedViewLocked(
 	d.catalog.Tables.remove(name)
 	d.tables.remove(name)
 	if retire {
-		d.retired = append(d.retired, retiredTable{
-			name: name, path: storagePath,
-			journal: durable.RecoveryJournalPath(storagePath),
-			file:    t.file, collection: t.collection,
-		})
+		d.appendRetiredTableLocked(name, storagePath, t)
 	}
 	published, persistErr := d.persistCatalogLocked()
 	if persistErr != nil && !published {
 		if grantsChanged {
 			d.catalog.Grants = savedGrants
 		}
-		d.catalog.Tables.set(name, meta)
-		d.tables.set(name, t)
-		d.retired = d.retired[:retiredBefore]
-		d.catalogWritePending = previousPending
-		var adoptErr error
-		if detached {
-			adoptErr = d.txnLog.AdoptTable(t.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(t.collection)
-			}
-		}
+		adoptErr := d.rollbackDroppedTableRetireLocked(name, meta, t, retiredBefore, previousPending, detached)
 		return nil, errors.Join(persistErr, adoptErr)
 	}
 	if grantsChanged {

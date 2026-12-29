@@ -3,9 +3,8 @@ package durable
 import (
 	"bytes"
 	"math/bits"
-	"unicode/utf16"
-	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -120,7 +119,7 @@ func (p *ExactIndexPlan) extractObject(raw []byte, pos int, nodeIdx int32, depth
 		childIdx := int32(-1)
 		if node.lenMask&exactTokLenBit(len(keyBytes)) != 0 {
 			if node.hashMask != 0 {
-				slot := exactHashBytes(keyBytes) & node.hashMask
+				slot := exactHash(keyBytes) & node.hashMask
 				for {
 					entry := p.edgeHash[node.hashOff+slot]
 					if entry == 0 {
@@ -223,146 +222,38 @@ func (p *ExactIndexPlan) ComputeChangedMask(oldSc, newSc *ExactExtractScratch) u
 // --- Zero-alloc pure-Go JSON scanning helpers (fail-closed) ---
 
 func skipJSONWS(raw []byte, pos int) int {
-	if pos < len(raw) && raw[pos] > ' ' {
-		return pos
-	}
-	for pos < len(raw) {
-		switch raw[pos] {
-		case ' ', '\t', '\r', '\n':
-			pos++
-		default:
-			return pos
-		}
-	}
-	return pos
+	return storeio.SkipJSONWS(raw, pos)
 }
 
 func readJSONKey(raw []byte, pos int, keyBuf *[]byte) ([]byte, int, error) {
-	if end, ok := scanPlainASCIIStringSWAR(raw, pos); ok {
+	if end, ok := storeio.ScanPlainASCIIString(raw, pos); ok {
 		return raw[pos+1 : end-1], end, nil
 	}
-	pos++ // skip opening '"'
-	start := pos
-	escaped := false
-	for pos < len(raw) {
-		c := raw[pos]
-		if c == '"' {
-			if !escaped {
-				return raw[start:pos], pos + 1, nil
-			}
-			out, err := unescapeJSONString(raw[start:pos], keyBuf)
-			return out, pos + 1, err
-		}
-		if c == '\\' {
-			escaped = true
-			pos += 2
-			continue
-		}
-		if c < 0x20 {
-			return nil, 0, ErrExactPlanMalformedJSON
-		}
-		pos++
+	end, hasEsc, ok := storeio.ScanJSONString(raw, pos, len(raw), true)
+	if !ok {
+		return nil, 0, ErrExactPlanMalformedJSON
 	}
-	return nil, 0, ErrExactPlanMalformedJSON
-}
-
-func unescapeJSONString(src []byte, dst *[]byte) ([]byte, error) {
-	out := (*dst)[:0]
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if c != '\\' {
-			if c < 0x20 {
-				return nil, ErrExactPlanMalformedJSON
-			}
-			out = append(out, c)
-			continue
-		}
-		i++
-		if i >= len(src) {
-			return nil, ErrExactPlanMalformedJSON
-		}
-		switch src[i] {
-		case '"', '\\', '/':
-			out = append(out, src[i])
-		case 'b':
-			out = append(out, '\b')
-		case 'f':
-			out = append(out, '\f')
-		case 'n':
-			out = append(out, '\n')
-		case 'r':
-			out = append(out, '\r')
-		case 't':
-			out = append(out, '\t')
-		case 'u':
-			if i+4 >= len(src) {
-				return nil, ErrExactPlanMalformedJSON
-			}
-			r1, ok := exactParseHex4(src[i+1 : i+5])
-			if !ok {
-				return nil, ErrExactPlanMalformedJSON
-			}
-			i += 4
-			if utf16.IsSurrogate(rune(r1)) {
-				if r1 >= 0xdc00 || i+6 >= len(src) || src[i+1] != '\\' || src[i+2] != 'u' {
-					return nil, ErrExactPlanMalformedJSON
-				}
-				r2, ok := exactParseHex4(src[i+3 : i+7])
-				if !ok || r2 < 0xdc00 || r2 > 0xdfff {
-					return nil, ErrExactPlanMalformedJSON
-				}
-				i += 6
-				out = utf8.AppendRune(out, utf16.DecodeRune(rune(r1), rune(r2)))
-			} else {
-				out = utf8.AppendRune(out, rune(r1))
-			}
-		default:
-			return nil, ErrExactPlanMalformedJSON
-		}
+	inner := raw[pos+1 : end-1]
+	if !hasEsc {
+		return inner, end, nil
 	}
-	*dst = out
-	return out, nil
-}
-
-func exactParseHex4(b []byte) (uint16, bool) {
-	var v uint16
-	for i := range 4 {
-		c := b[i]
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= uint16(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			v |= uint16(c-'A') + 10
-		default:
-			return 0, false
-		}
+	out, ok := storeio.UnescapeJSONStringInto(inner, (*keyBuf)[:0], true)
+	if !ok {
+		return nil, 0, ErrExactPlanMalformedJSON
 	}
-	return v, true
+	*keyBuf = out
+	return out, end, nil
 }
 
 func skipJSONString(raw []byte, pos int) (int, error) {
-	if end, ok := scanPlainASCIIStringSWAR(raw, pos); ok {
+	if end, ok := storeio.ScanPlainASCIIString(raw, pos); ok {
 		return end, nil
 	}
-	pos++ // skip opening '"'
-	for pos < len(raw) {
-		c := raw[pos]
-		if c == '"' {
-			return pos + 1, nil
-		}
-		if c == '\\' {
-			pos += 2
-			continue
-		}
-		if c < 0x20 {
-			return 0, ErrExactPlanMalformedJSON
-		}
-		pos++
+	end, _, ok := storeio.ScanJSONString(raw, pos, len(raw), true)
+	if !ok {
+		return 0, ErrExactPlanMalformedJSON
 	}
-	return 0, ErrExactPlanMalformedJSON
+	return end, nil
 }
 
 func skipJSONValue(raw []byte, pos, depth int) (int, error) {

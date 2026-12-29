@@ -535,24 +535,10 @@ func resolveChunkBM(dst *[8192]byte, rv *RoaringView, key uint16, arrScratch *[]
 
 func (sc *DictBSIScratch) ensureSliceBMs(bw int, isAgg bool) {
 	if isAgg {
-		if cap(sc.aggBM) < bw {
-			sc.aggBM = make([][8192]byte, bw)
-		}
-		sc.aggBM = sc.aggBM[:bw]
-		if cap(sc.aggPtrs) < bw {
-			sc.aggPtrs = make([][]byte, bw)
-		}
-		sc.aggPtrs = sc.aggPtrs[:bw]
+		sc.aggBM, sc.aggPtrs = growBM(sc.aggBM, sc.aggPtrs, bw)
 		return
 	}
-	if cap(sc.grpBM) < bw {
-		sc.grpBM = make([][8192]byte, bw)
-	}
-	sc.grpBM = sc.grpBM[:bw]
-	if cap(sc.grpPtrs) < bw {
-		sc.grpPtrs = make([][]byte, bw)
-	}
-	sc.grpPtrs = sc.grpPtrs[:bw]
+	sc.grpBM, sc.grpPtrs = growBM(sc.grpBM, sc.grpPtrs, bw)
 	if cap(sc.lvlBM) < bw {
 		sc.lvlBM = make([][8192]byte, bw)
 	}
@@ -565,16 +551,7 @@ func (sc *DictBSIScratch) ensureSliceBMs(bw int, isAgg bool) {
 
 func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringView, sc *DictBSIScratch) []byte {
 	bw := v.bsi.BitWidth()
-	minBound := v.bsi.MinBound()
-	maxBound := v.bsi.MaxBound()
-	minU := uint64(minBound)
-	keys := sc.inKeys[:0]
-	for _, id := range ids {
-		if id < minBound || id > maxBound {
-			continue
-		}
-		keys = append(keys, uint64(id)-minU)
-	}
+	keys := appendMappedInKeys(sc.inKeys, ids, v.bsi.MinBound(), v.bsi.MaxBound(), false)
 	sc.inKeys = keys
 	if len(keys) == 0 {
 		return finalizeVRP1(dst, 0, 0, nil, nil)
@@ -582,36 +559,16 @@ func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringVie
 
 	sc.ensureSliceBMs(bw, false)
 	rp := &sc.BSI.rp
-	rp.ensureBuilder()
-	rp.dirBuf = rp.dirBuf[:0]
-	rp.payloadBuf = rp.payloadBuf[:0]
+	rp.beginVRP1()
 	var chunks uint32
 	var total uint64
 
-	nChunks := v.bsi.ebm.Chunks()
-	for ci := range nChunks {
-		key, eKind, eCard, eCount, eData := v.bsi.ebm.chunkMeta(ci)
-		var root []byte
-		var rootCnt int
-		if mask != nil {
-			mBM := resolveChunkBM(&sc.maskBM, mask, key, &rp.arrBuf)
-			if mBM == nil {
-				continue
-			}
-			eBM := fillChunkBM(&sc.rootBM, eKind, eCard, eCount, eData, &rp.arrBuf)
-			rootCnt = rpBitmapAndInto(sc.rootBM[:], eBM, mBM)
-			if rootCnt == 0 {
-				continue
-			}
-			root = sc.rootBM[:]
-		} else {
-			root = fillChunkBM(&sc.rootBM, eKind, eCard, eCount, eData, &rp.arrBuf)
-			rootCnt = int(eCard)
+	for ci := range v.bsi.ebm.Chunks() {
+		key, root, rootCnt := loadRootChunkBM(&sc.rootBM, &sc.maskBM, &v.bsi.ebm, ci, mask, &rp.arrBuf)
+		if rootCnt == 0 {
+			continue
 		}
-
-		for b := range bw {
-			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.bsi.slices[b], key, &rp.arrBuf)
-		}
+		resolveSliceBMs(sc.grpPtrs, sc.grpBM, v.bsi.slices, key, &rp.arrBuf)
 		clear(sc.outBM[:])
 		hasAny := false
 		inChunkBMRecurse(keys, root, bw-1, sc.grpPtrs, sc.lvlBM, &sc.outBM, &hasAny)
@@ -638,17 +595,7 @@ func inChunkBMRecurse(keys []uint64, cur []byte, b int, slicePtrs [][]byte, lvlB
 		*hasAny = true
 		return
 	}
-	bit := uint64(1) << uint(b)
-	lo, hi := 0, len(keys)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if keys[mid]&bit == 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	mid := lo
+	mid := splitKeysByBit(keys, b)
 	sb := slicePtrs[b]
 	if sb == nil {
 		if mid > 0 {
@@ -688,42 +635,21 @@ func (v *DictBSIView) GroupByStringCountSum(
 	// splitting and aggregation with zero intermediate VRP1 framing, zero CRC32C,
 	// and zero repeated EF16 decoding.
 	if v.bsi.ebm.Chunks() == 1 && (mask == nil || mask.Chunks() <= 1) {
-		key, eKind, eCard, eCount, eData := v.bsi.ebm.chunkMeta(0)
-		var root []byte
-		var rootCnt int
-		if mask != nil {
-			mBM := resolveChunkBM(&sc.maskBM, mask, key, &sc.BSI.rp.arrBuf)
-			if mBM == nil {
-				return nil
-			}
-			eBM := fillChunkBM(&sc.rootBM, eKind, eCard, eCount, eData, &sc.BSI.rp.arrBuf)
-			rootCnt = rpBitmapAndInto(sc.rootBM[:], eBM, mBM)
-			if rootCnt == 0 {
-				return nil
-			}
-			root = sc.rootBM[:]
-		} else {
-			root = fillChunkBM(&sc.rootBM, eKind, eCard, eCount, eData, &sc.BSI.rp.arrBuf)
-			rootCnt = int(v.bsi.ebm.Count())
+		key, root, rootCnt := loadRootChunkBM(&sc.rootBM, &sc.maskBM, &v.bsi.ebm, 0, mask, &sc.BSI.rp.arrBuf)
+		if rootCnt == 0 {
+			return nil
 		}
-
 		bw := v.bsi.BitWidth()
 		sc.ensureSliceBMs(bw, false)
-		for b := range bw {
-			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.bsi.slices[b], key, &sc.BSI.rp.arrBuf)
-		}
+		resolveSliceBMs(sc.grpPtrs, sc.grpBM, v.bsi.slices, key, &sc.BSI.rp.arrBuf)
 		var aggEBM []byte
-		var aggBW int
 		var aggMin int64
 		if agg != nil && agg.ebm.Count() > 0 {
 			aggEBM = resolveChunkBM(&sc.aggEBMB, &agg.ebm, key, &sc.BSI.rp.arrBuf)
 			if aggEBM != nil {
-				aggBW = agg.BitWidth()
 				aggMin = agg.MinBound()
-				sc.ensureSliceBMs(aggBW, true)
-				for b := range aggBW {
-					sc.aggPtrs[b] = resolveChunkBM(&sc.aggBM[b], &agg.slices[b], key, &sc.BSI.rp.arrBuf)
-				}
+				sc.ensureSliceBMs(agg.BitWidth(), true)
+				resolveSliceBMs(sc.aggPtrs, sc.aggBM, agg.slices, key, &sc.BSI.rp.arrBuf)
 			}
 		}
 		minID := uint64(v.bsi.MinBound())

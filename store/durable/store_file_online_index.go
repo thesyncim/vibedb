@@ -134,14 +134,12 @@ func (c *Table) createIndexOwned(
 	if err := ctx.Err(); err != nil {
 		return store.IndexInfo{}, err
 	}
-	// Tin declarations take the declare-only path below: postings build
-	// lazily per generation on first query use, so publication only persists
-	// the declaration, after repartitioning wide stripes into the 256-slot
-	// geometry pruned masks address. Routing here (before the build slot)
-	// keeps the exact pipeline from ever compiling a tin definition as
-	// exact.
-	if definition.Kind == store.IndexTin {
-		return c.createTinIndexContext(ctx, owner, definition)
+	isTin := definition.Kind == store.IndexTin
+	if isTin {
+		// Fail fast on shape before claiming the build slot or touching arenas.
+		if _, err := store.CompileTinDefinition(definition); err != nil {
+			return store.IndexInfo{}, err
+		}
 	}
 	if !c.onlineIndexBuild.CompareAndSwap(false, true) {
 		return store.IndexInfo{}, ErrIndexBuildInProgress
@@ -160,13 +158,7 @@ func (c *Table) createIndexOwned(
 			ErrPrimaryCutoverUnsupported,
 		)
 	}
-	// An unindexed full compact stripe may keep its newest rows in the bounded
-	// overlay with temporary posting slots. Those slots are local to the
-	// overlay and may overlap every slot in the full physical stripe, so an
-	// online exact scan must first fold that suffix into a wide physical leaf.
-	// The repartitioner can then split the wide leaf into the exact index's
-	// 256-slot geometry before any bucket is captured.
-	if c.packedLogicalCutPending() || c.overlay().hasPending() {
+	if !isTin && (c.packedLogicalCutPending() || c.overlay().hasPending()) {
 		err := c.materializePrimaryOverlayPressureLocked()
 		if err != nil {
 			if err = owner.relieve(c, err); err == nil {
@@ -182,25 +174,35 @@ func (c *Table) createIndexOwned(
 		owner.unlock(c)
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
+	if isTin {
+		for _, existing := range c.options.tinIndexes {
+			if existing.Name == definition.Name {
+				owner.unlock(c)
+				return store.IndexInfo{}, store.ErrIndexExists
+			}
+		}
+		if err := c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner); err != nil {
+			owner.unlock(c)
+			return store.IndexInfo{}, err
+		}
+	}
 	candidateOptions := c.options.Options
-	// Re-normalization rebuilds the canonical catalog from Indexes alone,
-	// so declared tin definitions ride along here or the published catalog
-	// would silently drop them.
+	newDef := store.IndexDefinition{
+		Name: definition.Name, Paths: definition.Paths,
+		Unique: definition.Unique,
+	}
+	if isTin {
+		newDef.Kind = store.IndexTin
+		newDef.Unique = false
+	}
 	candidateOptions.Indexes = appendOnlineIndexOption(
-		c.options.Indexes, c.options.tinIndexes, store.IndexDefinition{
-			Name: definition.Name, Paths: definition.Paths,
-			Unique: definition.Unique,
-		},
+		c.options.Indexes, c.options.tinIndexes, newDef,
 	)
 	candidate, err := candidateOptions.normalized()
 	if err != nil {
 		owner.unlock(c)
 		return store.IndexInfo{}, err
 	}
-	// The committer and fixed free-space arenas were constructed with the
-	// original batch ceiling. Online publication and all currently supported
-	// indexed mutations fit below that ceiling; retaining it avoids pretending
-	// that immutable process resources grew with the catalog.
 	if candidate.singleDocumentTransactionPages > c.options.maxTransactionPages {
 		owner.unlock(c)
 		return store.IndexInfo{}, fmt.Errorf(
@@ -209,13 +211,22 @@ func (c *Table) createIndexOwned(
 		)
 	}
 	candidate.maxTransactionPages = c.options.maxTransactionPages
-	// Free-fold arenas are fixed, pointer-free process resources. A lower fold
-	// ceiling is always safe (it rebuilds fewer free-image pages per
-	// transaction). Indexed batches use the same arenas admitted at Create, so
-	// retain both ceilings rather than growing heap-backed scratch at cutover.
 	candidate.singleDocumentFreeFoldLimit =
 		c.options.singleDocumentFreeFoldLimit
 	candidate.freeFoldLimit = c.options.freeFoldLimit
+	if isTin {
+		owner.unlock(c)
+		if err := ctx.Err(); err != nil {
+			return store.IndexInfo{}, err
+		}
+		owner.lock(c)
+		err = owner.publish(c, candidate, nil, 0, nil, nil)
+		owner.unlock(c)
+		if err != nil {
+			return store.IndexInfo{}, err
+		}
+		return tinDeclaredIndexInfo(definition), nil
+	}
 	targetID, _ := lookupIndexNameID(candidate.indexNameIDs, definition.Name)
 	target := candidate.indexes[targetID]
 	oldTarget := exactIndexID(c.options.indexes, target)
@@ -243,6 +254,20 @@ func (c *Table) createIndexOwned(
 		return onlineIndexInfo(definition), nil
 	}
 
+	return c.buildAndPublishOnlineExactIndex(ctx, owner, definition, unique, candidate, targetID, target, oldTarget, routeCount)
+}
+
+func (c *Table) buildAndPublishOnlineExactIndex(
+	ctx context.Context,
+	owner indexDDLOwner,
+	definition store.IndexDefinition,
+	unique bool,
+	candidate normalizedFileStoreOptions,
+	targetID uint32,
+	target *store.ExactIndex,
+	oldTarget int,
+	routeCount int,
+) (store.IndexInfo, error) {
 	build := &onlineIndexBuild{
 		exact: target, unique: unique,
 		buckets: make(
@@ -252,7 +277,7 @@ func (c *Table) createIndexOwned(
 	// Leaves of a table without exact indexes may hold more rows than postings
 	// address. Split those first, so that the scan meets each leaf once.
 	owner.lock(c)
-	err = c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner)
+	err := c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner)
 	owner.unlock(c)
 	if err != nil {
 		return store.IndexInfo{}, err
@@ -409,117 +434,6 @@ func (c *Table) createIndexOwned(
 		}
 		return onlineIndexInfo(definition), nil
 	}
-}
-
-// createTinIndexContext declares a full-text index and atomically publishes
-// its catalog declaration. Postings build lazily per generation on first
-// query use (buildTinSnapshot scans the executing generation once), so
-// unlike the exact path there is no document scan, no repartition, and no
-// physical index: publication is always the alias-only lane. The build slot
-// still serializes concurrent DDL, and generation publication still fences
-// readers, so a concurrent query never observes a half-declared index.
-func (c *Table) createTinIndexContext(
-	ctx context.Context,
-	owner indexDDLOwner,
-	definition store.IndexDefinition,
-) (store.IndexInfo, error) {
-	if c == nil {
-		return store.IndexInfo{}, ErrClosed
-	}
-	if err := owner.admit(c); err != nil {
-		return store.IndexInfo{}, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return store.IndexInfo{}, err
-	}
-	// Fail fast on shape before claiming the build slot or touching arenas:
-	// exactly one path, no uniqueness, compilable pointer.
-	if _, err := store.CompileTinDefinition(definition); err != nil {
-		return store.IndexInfo{}, err
-	}
-	if !c.onlineIndexBuild.CompareAndSwap(false, true) {
-		return store.IndexInfo{}, ErrIndexBuildInProgress
-	}
-	defer c.onlineIndexBuild.Store(false)
-
-	owner.lock(c)
-	if c.closed {
-		owner.unlock(c)
-		return store.IndexInfo{}, ErrClosed
-	}
-	if c.options.OpaqueValues {
-		owner.unlock(c)
-		return store.IndexInfo{}, fmt.Errorf(
-			"%w: opaque values do not support JSON indexes",
-			ErrPrimaryCutoverUnsupported,
-		)
-	}
-	if _, exists := lookupIndexNameID(c.options.indexNameIDs, definition.Name); exists {
-		owner.unlock(c)
-		return store.IndexInfo{}, store.ErrIndexExists
-	}
-	for _, existing := range c.options.tinIndexes {
-		if existing.Name == definition.Name {
-			owner.unlock(c)
-			return store.IndexInfo{}, store.ErrIndexExists
-		}
-	}
-	// Tin masks address the same 256-slot leaf geometry exact postings do,
-	// so declaring tin repartitions scan-oriented stripes first, exactly
-	// like the exact online build below. Without it a tin-only table
-	// keeps arbitrarily wide leaves its probes could never address, and
-	// every query would decline to the full scan.
-	if err := c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner); err != nil {
-		owner.unlock(c)
-		return store.IndexInfo{}, err
-	}
-	// Re-normalization rebuilds the canonical catalog from Indexes alone,
-	// so the new declaration rides with the existing tin definitions; the
-	// normalizer splits the tin family back out and rejects any name the
-	// early checks above could not see.
-	candidateOptions := c.options.Options
-	candidateOptions.Indexes = appendOnlineIndexOption(
-		c.options.Indexes, c.options.tinIndexes, store.IndexDefinition{
-			Name: definition.Name, Paths: definition.Paths,
-			Kind: store.IndexTin,
-		},
-	)
-	candidate, err := candidateOptions.normalized()
-	if err != nil {
-		owner.unlock(c)
-		return store.IndexInfo{}, err
-	}
-	// The published catalog is one catalog-only transaction: it fits below
-	// the exact-build ceiling by construction, but the arena guards still
-	// apply — a table that cannot admit its own catalog cannot grow one.
-	if candidate.singleDocumentTransactionPages > c.options.maxTransactionPages {
-		owner.unlock(c)
-		return store.IndexInfo{}, fmt.Errorf(
-			"%w: existing transaction arena cannot admit this index",
-			ErrPrimaryCutoverUnsupported,
-		)
-	}
-	candidate.maxTransactionPages = c.options.maxTransactionPages
-	candidate.singleDocumentFreeFoldLimit =
-		c.options.singleDocumentFreeFoldLimit
-	candidate.freeFoldLimit = c.options.freeFoldLimit
-	owner.unlock(c)
-	if err := ctx.Err(); err != nil {
-		return store.IndexInfo{}, err
-	}
-	// Alias-only publication names no exact target: the exact set is
-	// unchanged, so there may be no exact index at all. Target zero is a
-	// placeholder the publication ignores on the alias lane.
-	owner.lock(c)
-	err = owner.publish(c, candidate, nil, 0, nil, nil)
-	owner.unlock(c)
-	if err != nil {
-		return store.IndexInfo{}, err
-	}
-	return tinDeclaredIndexInfo(definition), nil
 }
 
 // tinDeclaredIndexInfo reports a newly declared tin index in catalog form.

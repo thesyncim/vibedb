@@ -178,76 +178,37 @@ func countCompactPacked16ExtremaScalar(
 	return minimum, maximum, true, true
 }
 
-func countCompactPacked7ExtremaScalar(
-	data []byte, count int,
+func countCompactPackedGroupExtremaScalar(
+	data []byte, count, width, groupRows, groupBytes int, mask uint64,
 ) (minimum, maximum uint64, found, supported bool) {
 	if count <= 0 {
 		return 0, 0, false, true
 	}
 	row, cursor := 0, 0
-	minimum = 127
-	for ; row+8 <= count; row, cursor = row+8, cursor+7 {
-		packed := uint64(data[cursor]) |
-			uint64(data[cursor+1])<<8 |
-			uint64(data[cursor+2])<<16 |
-			uint64(data[cursor+3])<<24 |
-			uint64(data[cursor+4])<<32 |
-			uint64(data[cursor+5])<<40 |
-			uint64(data[cursor+6])<<48
-		for at := 0; at < 8; at++ {
-			value := packed >> uint(at*7) & 127
-			if value < minimum {
-				minimum = value
-			}
-			if value > maximum {
-				maximum = value
-			}
+	minimum = mask
+	for ; row+groupRows <= count; row, cursor = row+groupRows, cursor+groupBytes {
+		var packed uint64
+		for b := range groupBytes {
+			packed |= uint64(data[cursor+b]) << uint(b*8)
+		}
+		for at := range groupRows {
+			value := (packed >> uint(at*width)) & mask
+			minimum = min(minimum, value)
+			maximum = max(maximum, value)
 		}
 	}
 	for ; row < count; row++ {
-		value := compactReadBits(data, row*7, 7)
-		if value < minimum {
-			minimum = value
-		}
-		if value > maximum {
-			maximum = value
-		}
+		value := compactReadBits(data, row*width, width)
+		minimum = min(minimum, value)
+		maximum = max(maximum, value)
 	}
 	return minimum, maximum, true, true
 }
 
-func countCompactPacked10ExtremaScalar(
-	data []byte, count int,
-) (minimum, maximum uint64, found, supported bool) {
-	if count <= 0 {
-		return 0, 0, false, true
-	}
-	row, cursor := 0, 0
-	minimum = 1023
-	for ; row+4 <= count; row, cursor = row+4, cursor+5 {
-		packed := uint64(data[cursor]) |
-			uint64(data[cursor+1])<<8 |
-			uint64(data[cursor+2])<<16 |
-			uint64(data[cursor+3])<<24 |
-			uint64(data[cursor+4])<<32
-		for at := 0; at < 4; at++ {
-			value := packed >> uint(at*10) & 1023
-			if value < minimum {
-				minimum = value
-			}
-			if value > maximum {
-				maximum = value
-			}
-		}
-	}
-	for ; row < count; row++ {
-		value := compactReadBits(data, row*10, 10)
-		if value < minimum {
-			minimum = value
-		}
-		if value > maximum {
-			maximum = value
-		}
-	}
-	return minimum, maximum, true, true
+func countCompactPacked7ExtremaScalar(data []byte, count int) (uint64, uint64, bool, bool) {
+	return countCompactPackedGroupExtremaScalar(data, count, 7, 8, 7, 127)
+}
+
+func countCompactPacked10ExtremaScalar(data []byte, count int) (uint64, uint64, bool, bool) {
+	return countCompactPackedGroupExtremaScalar(data, count, 10, 4, 5, 1023)
 }

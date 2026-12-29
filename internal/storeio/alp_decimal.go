@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
-	"math/bits"
 	"strconv"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -152,8 +151,6 @@ func EncodeALPDecimalStringsInto(dst []byte, rows [][]byte, withCRC bool, scratc
 	}
 
 	bestMode := ALPModeDecimalRaw
-	bestLen := rawLen
-
 	if bestCount > 0 && bestCount*2 >= n {
 		enc := alpGrowI64(scratch.encoded, n)
 		scratch.encoded = enc
@@ -184,75 +181,15 @@ func EncodeALPDecimalStringsInto(dst []byte, rows [][]byte, withCRC bool, scratc
 			}
 		}
 		if hasValid {
-			for _, p := range scratch.excPos {
-				enc[p] = mn
-			}
-			pw := alpPosWidth(n)
-			excCount := len(scratch.excPos)
-			excTotal := excCount*(int(pw)+2) + len(scratch.excBytes)
-
-			// Candidate 1: FOR mantissas.
-			bwFOR := bits.Len64(uint64(mx) - uint64(mn))
-			if bwFOR < 64 {
-				packedLen := columnbatch.PackedByteLen(n, bwFOR)
-				candLen := 30 + packedLen + excTotal
-				if candLen < bestLen {
-					buf := alpGrowBytes(scratch.bestBuf, candLen)[:0]
-					buf = append(buf, bestScale, uint8(bwFOR))
-					buf = binary.LittleEndian.AppendUint32(buf, uint32(excCount))
-					buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
-					buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
-					buf = binary.LittleEndian.AppendUint64(buf, uint64(mx))
-					scratch.packed = alpGrowBytes(scratch.packed, packedLen)
-					buf = append(buf, columnbatch.PackFORInt64(scratch.packed[:0], enc, mn, bwFOR)...)
-					buf = appendALPDecimalExc(buf, scratch.excPos, scratch.excLens, scratch.excBytes, pw)
-					scratch.bestBuf = buf
-					bestMode = ALPModeDecimalFOR
-					bestLen = len(buf)
-				}
-			}
-
-			// Candidate 2: FOR-delta mantissas.
-			if n >= 2 {
-				deltas := alpGrowI64(scratch.deltas, n-1)
-				scratch.deltas = deltas
-				first := enc[0]
-				prev := first
-				var dmn, dmx int64
-				for i := 1; i < n; i++ {
-					d := enc[i] - prev
-					prev = enc[i]
-					deltas[i-1] = d
-					if i == 1 {
-						dmn, dmx = d, d
-					} else {
-						if d < dmn {
-							dmn = d
-						}
-						if d > dmx {
-							dmx = d
-						}
-					}
-				}
-				bwDelta := bits.Len64(uint64(dmx) - uint64(dmn))
-				if bwDelta < 64 {
-					packedLen := columnbatch.PackedByteLen(n-1, bwDelta)
-					candLen := 38 + packedLen + excTotal
-					if candLen < bestLen {
-						buf := alpGrowBytes(scratch.bestBuf, candLen)[:0]
-						buf = append(buf, bestScale, uint8(bwDelta))
-						buf = binary.LittleEndian.AppendUint32(buf, uint32(excCount))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(first))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(dmn))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(mn))
-						buf = binary.LittleEndian.AppendUint64(buf, uint64(mx))
-						scratch.packed = alpGrowBytes(scratch.packed, packedLen)
-						buf = append(buf, columnbatch.PackFORInt64(scratch.packed[:0], deltas, dmn, bwDelta)...)
-						buf = appendALPDecimalExc(buf, scratch.excPos, scratch.excLens, scratch.excBytes, pw)
-						scratch.bestBuf = buf
-						bestMode = ALPModeDecimalDelta
-					}
-				}
+			prefix := [1]byte{bestScale}
+			excTotal := len(scratch.excPos)*(int(alpPosWidth(n))+2) + len(scratch.excBytes)
+			switch alpEncodeCandidates(scratch, n, rawLen, mn, mx, prefix[:], excTotal, func(buf []byte, pw uint8) []byte {
+				return appendALPDecimalExc(buf, scratch.excPos, scratch.excLens, scratch.excBytes, pw)
+			}) {
+			case 1:
+				bestMode = ALPModeDecimalFOR
+			case 2:
+				bestMode = ALPModeDecimalDelta
 			}
 		}
 	}
@@ -356,21 +293,7 @@ func (v *ALPView) DecodeAllALPDecimalStringsInto(data []byte, spans []ColumnSpan
 		}
 		return data, spans, nil
 	}
-	if scratch == nil {
-		var local ALPScratch
-		scratch = &local
-	}
-	work := alpGrowI64(scratch.decWork, n)
-	scratch.decWork = work
-	if v.mode == ALPModeDecimalFOR {
-		columnbatch.UnpackFORInt64(work, v.packed, v.base, int(v.width))
-	} else {
-		work[0] = v.base
-		columnbatch.UnpackFORInt64(work[1:], v.packed, v.dBase, int(v.width))
-		for i := 1; i < n; i++ {
-			work[i] += work[i-1]
-		}
-	}
+	work := v.unpackInt64(v.mode == ALPModeDecimalDelta, scratch)
 	excAt := 0
 	excOff := 0
 	nextExc := uint32(math.MaxUint32)
@@ -400,103 +323,84 @@ func (v *ALPView) DecodeAllALPDecimalStringsInto(data []byte, spans []ColumnSpan
 // alignDecimalBound converts exact decimal bound d into an integer mantissa bound
 // at targetScale (returning ok=false when d falls outside [minV, maxV] or the
 // interval becomes empty).
-func alignDecimalBoundLo(d ALPDecimal, targetScale uint8, incl bool, minV, maxV int64) (int64, bool) {
+func alignDecimalBound(d ALPDecimal, targetScale uint8, incl, isLo bool, minV, maxV int64) (int64, bool) {
 	if d.Scale > alpMaxScale {
 		return 0, false
 	}
 	var m int64
 	if targetScale >= d.Scale {
-		diff := int(targetScale - d.Scale)
-		mult := alpIntPow10[diff]
-		// Overflow-safe check.
+		mult := alpIntPow10[int(targetScale-d.Scale)]
 		if d.Mant > 0 && d.Mant > math.MaxInt64/mult {
-			return 0, false
+			if isLo {
+				return 0, false
+			}
+			return maxV, true
 		}
 		if d.Mant < 0 && d.Mant < math.MinInt64/mult {
-			return minV, true
+			if isLo {
+				return minV, true
+			}
+			return 0, false
 		}
 		m = d.Mant * mult
 		if !incl {
-			if m == math.MaxInt64 {
-				return 0, false
-			}
-			m++
-		}
-	} else {
-		diff := int(d.Scale - targetScale)
-		div := alpIntPow10[diff]
-		q := d.Mant / div
-		r := d.Mant % div
-		if r > 0 {
-			m = q + 1
-		} else if r < 0 {
-			m = q
-		} else {
-			m = q
-			if !incl {
+			if isLo {
 				if m == math.MaxInt64 {
 					return 0, false
 				}
 				m++
-			}
-		}
-	}
-	if m > maxV {
-		return 0, false
-	}
-	if m < minV {
-		return minV, true
-	}
-	return m, true
-}
-
-func alignDecimalBoundHi(d ALPDecimal, targetScale uint8, incl bool, minV, maxV int64) (int64, bool) {
-	if d.Scale > alpMaxScale {
-		return 0, false
-	}
-	var m int64
-	if targetScale >= d.Scale {
-		diff := int(targetScale - d.Scale)
-		mult := alpIntPow10[diff]
-		if d.Mant > 0 && d.Mant > math.MaxInt64/mult {
-			return maxV, true
-		}
-		if d.Mant < 0 && d.Mant < math.MinInt64/mult {
-			return 0, false
-		}
-		m = d.Mant * mult
-		if !incl {
-			if m == math.MinInt64 {
-				return 0, false
-			}
-			m--
-		}
-	} else {
-		diff := int(d.Scale - targetScale)
-		div := alpIntPow10[diff]
-		q := d.Mant / div
-		r := d.Mant % div
-		if r < 0 {
-			m = q - 1
-		} else if r > 0 {
-			m = q
-		} else {
-			m = q
-			if !incl {
+			} else {
 				if m == math.MinInt64 {
 					return 0, false
 				}
 				m--
 			}
 		}
+	} else {
+		div := alpIntPow10[int(d.Scale-targetScale)]
+		q, r := d.Mant/div, d.Mant%div
+		switch {
+		case isLo && r > 0:
+			m = q + 1
+		case !isLo && r < 0:
+			m = q - 1
+		case r != 0:
+			m = q
+		default:
+			m = q
+			if !incl {
+				if isLo {
+					if m == math.MaxInt64 {
+						return 0, false
+					}
+					m++
+				} else {
+					if m == math.MinInt64 {
+						return 0, false
+					}
+					m--
+				}
+			}
+		}
+	}
+	if isLo {
+		if m > maxV {
+			return 0, false
+		}
+		return max(m, minV), true
 	}
 	if m < minV {
 		return 0, false
 	}
-	if m > maxV {
-		return maxV, true
-	}
-	return m, true
+	return min(m, maxV), true
+}
+
+func alignDecimalBoundLo(d ALPDecimal, targetScale uint8, incl bool, minV, maxV int64) (int64, bool) {
+	return alignDecimalBound(d, targetScale, incl, true, minV, maxV)
+}
+
+func alignDecimalBoundHi(d ALPDecimal, targetScale uint8, incl bool, minV, maxV int64) (int64, bool) {
+	return alignDecimalBound(d, targetScale, incl, false, minV, maxV)
 }
 
 func decimalSpellingInRange(raw []byte, lo, hi ALPDecimal, loIncl, hiIncl bool) bool {
@@ -608,109 +512,14 @@ func (v *ALPView) evalDecimalRange(dst []uint32, lo, hi ALPDecimal, loIncl, hiIn
 		}
 		return dst, matched, nil
 	}
-	excAt, nextExc := v.firstExc()
 	excOff := 0
-	nextExcDec := func() bool {
+	out, n := v.evalCompressedRange(dst, v.mode == ALPModeDecimalDelta, mLo == v.minVal && mHi == v.maxVal, collect, false, mLo, mHi, func(excAt int) bool {
 		l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
 		hit := decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl)
 		excOff += l
-		excAt, nextExc = v.nextExcAfter(excAt)
 		return hit
-	}
-	if mLo == v.minVal && mHi == v.maxVal {
-		if !collect && v.excCount == 0 {
-			return dst, v.rows, nil
-		}
-		if !collect {
-			matched = v.rows - v.excCount
-			for range v.excCount {
-				if nextExcDec() {
-					matched++
-				}
-			}
-			return dst, matched, nil
-		}
-		for r := range uint32(v.rows) {
-			if r == nextExc {
-				if nextExcDec() {
-					dst = append(dst, r)
-				}
-				continue
-			}
-			dst = append(dst, r)
-		}
-		return dst, 0, nil
-	}
-	span := uint64(mHi) - uint64(mLo)
-	loU := uint64(mLo)
-	w := int(v.width)
-	var buf [256]int64
-	var hits [256]uint32
-	if v.mode == ALPModeDecimalFOR {
-		for start := 0; start < v.rows; start += len(buf) {
-			n := min(len(buf), v.rows-start)
-			at := (start / 8) * w
-			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+columnbatch.PackedByteLen(n, w)], v.base, w)
-			if collect && nextExc >= uint32(start+n) {
-				dst = alpFilterRangeInt64Into(dst, buf[:n], uint32(start), loU, span)
-				continue
-			}
-			h := 0
-			for i := range n {
-				row := uint32(start + i)
-				hit := uint64(buf[i])-loU <= span
-				if row == nextExc {
-					hit = nextExcDec()
-				}
-				if hit {
-					if collect {
-						hits[h] = row
-						h++
-					} else {
-						matched++
-					}
-				}
-			}
-			if h > 0 {
-				dst = append(dst, hits[:h]...)
-			}
-		}
-		return dst, matched, nil
-	}
-	val := v.base
-	if nextExc == 0 {
-		if nextExcDec() {
-			record(0)
-		}
-	} else if uint64(val)-loU <= span {
-		record(0)
-	}
-	for start := 0; start < v.rows-1; start += len(buf) {
-		n := min(len(buf), v.rows-1-start)
-		at := (start / 8) * w
-		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+columnbatch.PackedByteLen(n, w)], v.dBase, w)
-		h := 0
-		for i := range n {
-			val += buf[i]
-			row := uint32(start + i + 1)
-			hit := uint64(val)-loU <= span
-			if row == nextExc {
-				hit = nextExcDec()
-			}
-			if hit {
-				if collect {
-					hits[h] = row
-					h++
-				} else {
-					matched++
-				}
-			}
-		}
-		if h > 0 {
-			dst = append(dst, hits[:h]...)
-		}
-	}
-	return dst, matched, nil
+	})
+	return out, n, nil
 }
 
 // FilterALPDecimalRangeInto appends ascending row indices whose exact decimal

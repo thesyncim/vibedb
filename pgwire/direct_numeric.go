@@ -164,9 +164,27 @@ func appendJSONBNumberField(dst, raw []byte) ([]byte, error) {
 	return dst, nil
 }
 
-func appendNumericTextField(dst, raw []byte) ([]byte, error) {
+func trimNegZero(raw []byte) []byte {
 	if len(raw) > 1 && raw[0] == '-' && raw[1] == '0' && isZero(raw) {
-		raw = raw[1:]
+		return raw[1:]
 	}
-	return appendJSONNumberField(dst, raw)
+	return raw
+}
+
+func appendBoundedField(dst, raw []byte, end int) ([]byte, error) {
+	if len(dst)+4+len(raw) > end {
+		return dst, rowTooLarge()
+	}
+	return appendField(dst, raw), nil
+}
+
+func appendBoundedJSONBField(dst, raw []byte, end int) ([]byte, error) {
+	if len(dst)+5+len(raw) > end {
+		return dst, rowTooLarge()
+	}
+	return append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
+}
+
+func appendNumericTextField(dst, raw []byte) ([]byte, error) {
+	return appendJSONNumberField(dst, trimNegZero(raw))
 }

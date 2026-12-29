@@ -222,17 +222,10 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	}
 	if len(rel.Filters) == 1 {
 		sel, contradictory := estimateSingleFilterSelectivity(rel, rel.Filters[0], base)
-		if contradictory || sel <= 0 {
+		if contradictory {
 			return 0
 		}
-		est := base * sel
-		if est < 1.0 {
-			est = 1.0
-		}
-		if est > base {
-			est = base
-		}
-		return est
+		return clampEstimatedRows(base, sel)
 	}
 
 	var stackGroups [8]relColFilterGroup

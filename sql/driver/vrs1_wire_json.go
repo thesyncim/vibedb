@@ -179,6 +179,75 @@ func parseExactInt64JSON(b []byte) (int64, bool) {
 	return int64(u), true
 }
 
+func (vc *stmtVRS1Cache) appendVRT1ColDirectPGv3(
+	dst []byte,
+	raw []byte,
+	ord int,
+	kind durable.TypedColumnKind,
+	oid int32,
+	fmtCode int16,
+) ([]byte, bool) {
+	switch kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		v, isNull, err := durable.ReadTypedInt64(vc.schema, raw, ord)
+		if err != nil {
+			return dst, false
+		}
+		if isNull {
+			return pgv3enc.AppendNull(dst), true
+		}
+		return appendPGDirectInt64(dst, v, oid, fmtCode)
+	case durable.TypedColFloat64:
+		v, isNull, err := durable.ReadTypedFloat64(vc.schema, raw, ord)
+		if err != nil {
+			return dst, false
+		}
+		if isNull {
+			return pgv3enc.AppendNull(dst), true
+		}
+		return appendPGDirectFloat64(dst, v, oid, fmtCode)
+	case durable.TypedColBool:
+		v, isNull, err := durable.ReadTypedBool(vc.schema, raw, ord)
+		if err != nil {
+			return dst, false
+		}
+		if isNull {
+			return pgv3enc.AppendNull(dst), true
+		}
+		return appendPGDirectBool(dst, v, oid, fmtCode)
+	case durable.TypedColText:
+		v, isNull, err := durable.ReadTypedText(vc.schema, raw, ord)
+		if err != nil {
+			return dst, false
+		}
+		if isNull {
+			return pgv3enc.AppendNull(dst), true
+		}
+		return appendPGDirectText(dst, v, oid, fmtCode)
+	case durable.TypedColUUID:
+		ub, isNull, err := durable.ReadTypedUUID(vc.schema, raw, ord)
+		if err != nil {
+			return dst, false
+		}
+		if isNull {
+			return pgv3enc.AppendNull(dst), true
+		}
+		var hexBuf [36]byte
+		hex.Encode(hexBuf[0:8], ub[0:4])
+		hexBuf[8] = '-'
+		hex.Encode(hexBuf[9:13], ub[4:6])
+		hexBuf[13] = '-'
+		hex.Encode(hexBuf[14:18], ub[6:8])
+		hexBuf[18] = '-'
+		hex.Encode(hexBuf[19:23], ub[8:10])
+		hexBuf[23] = '-'
+		hex.Encode(hexBuf[24:36], ub[10:16])
+		return appendPGDirectText(dst, hexBuf[:], oid, fmtCode)
+	default:
+		return dst, false
+	}
+}
+
 // encodeVRT1RowDirectPGv3 decodes projected columns directly from a canonical
 // VRT1 binary tuple into a PGv3 DataRow frame with zero JSON scanning.
 func (vc *stmtVRS1Cache) encodeVRT1RowDirectPGv3(
@@ -198,85 +267,13 @@ func (vc *stmtVRS1Cache) encodeVRT1RowDirectPGv3(
 	baseLen := len(dst)
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
-		ord := plan.projCols[i]
-		oid := colOIDs[i]
-		fmtCode := pgDirectFormatFor(formats, i)
-		var encOK bool
-		switch plan.colKinds[i] {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			iv, isNull, err := durable.ReadTypedInt64(vc.schema, raw, ord)
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			if isNull {
-				dst = pgv3enc.AppendNull(dst)
-				encOK = true
-			} else {
-				dst, encOK = appendPGDirectInt64(dst, iv, oid, fmtCode)
-			}
-		case durable.TypedColFloat64:
-			fv, isNull, err := durable.ReadTypedFloat64(vc.schema, raw, ord)
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			if isNull {
-				dst = pgv3enc.AppendNull(dst)
-				encOK = true
-			} else {
-				dst, encOK = appendPGDirectFloat64(dst, fv, oid, fmtCode)
-			}
-		case durable.TypedColBool:
-			bv, isNull, err := durable.ReadTypedBool(vc.schema, raw, ord)
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			if isNull {
-				dst = pgv3enc.AppendNull(dst)
-				encOK = true
-			} else {
-				dst, encOK = appendPGDirectBool(dst, bv, oid, fmtCode)
-			}
-		case durable.TypedColText:
-			tb, isNull, err := durable.ReadTypedText(vc.schema, raw, ord)
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			if isNull {
-				dst = pgv3enc.AppendNull(dst)
-				encOK = true
-			} else {
-				dst, encOK = appendPGDirectText(dst, tb, oid, fmtCode)
-			}
-		case durable.TypedColUUID:
-			ub, isNull, err := durable.ReadTypedUUID(vc.schema, raw, ord)
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			if isNull {
-				dst = pgv3enc.AppendNull(dst)
-				encOK = true
-			} else {
-				var hexBuf [36]byte
-				hex.Encode(hexBuf[0:8], ub[0:4])
-				hexBuf[8] = '-'
-				hex.Encode(hexBuf[9:13], ub[4:6])
-				hexBuf[13] = '-'
-				hex.Encode(hexBuf[14:18], ub[6:8])
-				hexBuf[18] = '-'
-				hex.Encode(hexBuf[19:23], ub[8:10])
-				hexBuf[23] = '-'
-				hex.Encode(hexBuf[24:36], ub[10:16])
-				dst, encOK = appendPGDirectText(dst, hexBuf[:], oid, fmtCode)
-			}
-		default:
-			return dst[:baseLen], 0, false, nil
-		}
-		if !encOK {
+		var ok bool
+		dst, ok = vc.appendVRT1ColDirectPGv3(dst, raw, plan.projCols[i], plan.colKinds[i], colOIDs[i], pgDirectFormatFor(formats, i))
+		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
 	}
-	rowLen := len(dst) - start - 1
-	if rowLen > pgDirectMaxDataRowBytes {
+	if len(dst)-start-1 > pgDirectMaxDataRowBytes {
 		return dst[:baseLen], 0, false, nil
 	}
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil

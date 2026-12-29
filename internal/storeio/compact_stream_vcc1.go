@@ -155,16 +155,7 @@ func (v compactStreamView) validateCrossFDSyntax() bool {
 	for i := range excCount {
 		off := i * stride
 		rowID := int(binary.LittleEndian.Uint16(excData[off:]))
-		if rowID <= prev || rowID >= v.count {
-			return false
-		}
-		var bID int
-		if mapWidth == 1 {
-			bID = int(excData[off+2])
-		} else {
-			bID = int(binary.LittleEndian.Uint16(excData[off+2:]))
-		}
-		if bID >= v.dictCount {
+		if rowID <= prev || rowID >= v.count || readCrossFDMapID(excData[off+2:], 0, mapWidth) >= v.dictCount {
 			return false
 		}
 		prev = rowID
@@ -251,19 +242,8 @@ func (v compactStreamView) decodeCrossDeltaAt(ordinal int, refVal int64) (val in
 	excCount := int(binary.LittleEndian.Uint32(v.data[12:]))
 	packedLen := vccCrossDeltaPackedBytes(v.count, bw)
 	if excCount != 0 {
-		exc := v.data[vccCrossDeltaHdrBytes+packedLen:]
-		lo, hi := 0, excCount
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			r := int(binary.LittleEndian.Uint16(exc[mid*vccCrossDeltaExcBytes:]))
-			if r < ordinal {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo < excCount && int(binary.LittleEndian.Uint16(exc[lo*vccCrossDeltaExcBytes:])) == ordinal {
-			ev := int64(binary.LittleEndian.Uint64(exc[lo*vccCrossDeltaExcBytes+2:]))
+		if off, hit := scanBinarySearchExc16(v.data[vccCrossDeltaHdrBytes+packedLen:], vccCrossDeltaExcBytes, excCount, ordinal); hit {
+			ev := int64(binary.LittleEndian.Uint64(v.data[vccCrossDeltaHdrBytes+packedLen+off+2:]))
 			if isDate && (ev < 0 || ev >= int64(compactDaysBeforeYear(10_000))) {
 				return 0, isDate, false
 			}
@@ -328,56 +308,10 @@ func vccAppendUint9to10(dst []byte, v uint64) []byte {
 }
 
 func vccCanonicalIntLen(v int64) int {
-	neg := 0
-	var u uint64
 	if v < 0 {
-		neg = 1
-		u = uint64(-v)
-	} else {
-		u = uint64(v)
+		return 1 + compactDecimalDigits(uint64(-v))
 	}
-	switch {
-	case u < 10:
-		return neg + 1
-	case u < 100:
-		return neg + 2
-	case u < 1_000:
-		return neg + 3
-	case u < 10_000:
-		return neg + 4
-	case u < 100_000:
-		return neg + 5
-	case u < 1_000_000:
-		return neg + 6
-	case u < 10_000_000:
-		return neg + 7
-	case u < 100_000_000:
-		return neg + 8
-	case u < 1_000_000_000:
-		return neg + 9
-	case u < 10_000_000_000:
-		return neg + 10
-	case u < 100_000_000_000:
-		return neg + 11
-	case u < 1_000_000_000_000:
-		return neg + 12
-	case u < 10_000_000_000_000:
-		return neg + 13
-	case u < 100_000_000_000_000:
-		return neg + 14
-	case u < 1_000_000_000_000_000:
-		return neg + 15
-	case u < 10_000_000_000_000_000:
-		return neg + 16
-	case u < 100_000_000_000_000_000:
-		return neg + 17
-	case u < 1_000_000_000_000_000_000:
-		return neg + 18
-	case u < 10_000_000_000_000_000_000:
-		return neg + 19
-	default:
-		return neg + 20
-	}
+	return compactDecimalDigits(uint64(v))
 }
 
 // decodeCrossDeltaBatchInto reconstructs all v.count values using NEON/AVX2
@@ -442,23 +376,8 @@ func (v compactStreamView) crossFDIDAt(ordinal int, refID uint32) (int, bool) {
 	stride := 2 + mapWidth
 	if excCount != 0 {
 		excData := v.data[vccCrossFDHdrBytes+mapLen:]
-		lo, hi := 0, excCount
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			r := int(binary.LittleEndian.Uint16(excData[mid*stride:]))
-			if r < ordinal {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo < excCount && int(binary.LittleEndian.Uint16(excData[lo*stride:])) == ordinal {
-			var bID int
-			if mapWidth == 1 {
-				bID = int(excData[lo*stride+2])
-			} else {
-				bID = int(binary.LittleEndian.Uint16(excData[lo*stride+2:]))
-			}
+		if off, hit := scanBinarySearchExc16(excData, stride, excCount, ordinal); hit {
+			bID := readCrossFDMapID(excData[off+2:], 0, mapWidth)
 			if bID >= v.dictCount {
 				return 0, false
 			}
@@ -468,13 +387,7 @@ func (v compactStreamView) crossFDIDAt(ordinal int, refID uint32) (int, bool) {
 	if int(refID) >= refDictCount {
 		return 0, false
 	}
-	mapData := v.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
-	var bID int
-	if mapWidth == 1 {
-		bID = int(mapData[refID])
-	} else {
-		bID = int(binary.LittleEndian.Uint16(mapData[int(refID)*2:]))
-	}
+	bID := readCrossFDMapID(v.data[vccCrossFDHdrBytes:vccCrossFDHdrBytes+mapLen], int(refID), mapWidth)
 	if bID >= v.dictCount {
 		return 0, false
 	}

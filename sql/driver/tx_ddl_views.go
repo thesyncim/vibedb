@@ -5,14 +5,12 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -63,14 +61,11 @@ func (t *tx) stageCreateView(
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
 	}
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.RUnlock()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
 	effTables := t.effectiveTablesLocked()
 	var oldMeta *viewMeta
 	replacing := false
@@ -94,12 +89,8 @@ func (t *tx) stageCreateView(
 		}
 	}
 	if !replacing {
-		if err := checkCatalogViewCount(t.views.len() + 1); err != nil {
-			prefix := "CREATE VIEW"
-			if definition.OrReplace {
-				prefix = "CREATE OR REPLACE VIEW"
-			}
-			return nil, fmt.Errorf("vibedb: %s %q: %w", prefix, name, err)
+		if err := checkNewViewCount(definition.OrReplace, name, t.views.len()+1); err != nil {
+			return nil, err
 		}
 	}
 	meta, err := buildViewMeta(ctx, t.conn.exec.Options.Cancel, name, definition.QuerySQL, definition.Columns, t.views, effTables, definition.QueryPos)
@@ -150,22 +141,13 @@ func (t *tx) stageDropView(
 	if drop == nil {
 		return nil, fmt.Errorf("vibedb: missing DROP VIEW descriptor")
 	}
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.RUnlock()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
-	if _, exists := t.views.find(drop.Name); !exists {
-		if tbl, tableExists := t.effectiveTableLocked(drop.Name); tableExists {
-			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
-		}
-		if drop.IfExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrViewNotFound, drop.Name)
+	if exists, err := checkDropViewTarget(drop, t.effectiveTablesLocked(), t.views, false, identityTable); err != nil || !exists {
+		return result{}, err
 	}
 	if dep := firstDependentView(t.views, drop.Name, true); dep != "" {
 		return nil, fmt.Errorf("%w: view %q is required by view %q; DROP dependent views first", ErrDependentObjects, drop.Name, dep)
@@ -190,32 +172,14 @@ func (t *tx) stageCreateMaterializedView(
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE MATERIALIZED VIEW: %w", err)
 	}
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if d.closed {
-		d.mu.RUnlock()
-		return nil, sqldriver.ErrBadConn
-	}
 	effTables := t.effectiveTablesLocked()
-	if tbl, exists := effTables.find(name); exists {
+	if skip, err := checkCreateMatViewName(definition, effTables, t.views, t.effectivePropertyGraphsLocked(), isTableMatView); err != nil || skip {
 		d.mu.RUnlock()
-		if tbl.meta.isMaterializedView() && definition.IfNotExists {
-			return result{}, nil
-		}
-		if !tbl.meta.isMaterializedView() {
-			return nil, fmt.Errorf("%w: relation %q is a table", ErrMaterializedViewExists, name)
-		}
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
-	}
-	if _, exists := t.views.find(name); exists {
-		d.mu.RUnlock()
-		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
-	}
-	if _, exists := t.effectivePropertyGraphsLocked().find(name); exists {
-		d.mu.RUnlock()
-		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
+		return result{}, err
 	}
 	if effTables.len()+1 > maxCatalogTables {
 		d.mu.RUnlock()
@@ -238,18 +202,9 @@ func (t *tx) stageCreateMaterializedView(
 		}
 	}
 
-	primary, err := vibejson.CompilePointer(matViewPrimaryKey)
+	meta, primary, err := newMaterializedViewMeta(definition, validated.Outputs)
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: compile materialized view key pointer: %w", err)
-	}
-	meta := &tableMeta{
-		PrimaryKey: matViewPrimaryKey,
-		MaterializedView: &materializedViewMeta{
-			Query:     strings.Clone(definition.QuerySQL),
-			Columns:   cloneStringSlice(definition.Columns),
-			Outputs:   cloneStringSlice(validated.Outputs),
-			Populated: !definition.WithNoData,
-		},
+		return nil, err
 	}
 	candidate := &table{meta: meta, primary: primary}
 	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
@@ -301,26 +256,14 @@ func (t *tx) stageDropMaterializedView(
 		return nil, fmt.Errorf("vibedb: missing DROP MATERIALIZED VIEW descriptor")
 	}
 	name := drop.Name
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.RUnlock()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
-	tbl, exists := t.effectiveTableLocked(name)
-	if !exists {
-		if _, viewExists := t.views.find(name); viewExists {
-			return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "view")
-		}
-		if drop.IfExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, name)
-	}
-	if !tbl.meta.isMaterializedView() {
-		return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "table")
+	_, exists, err := checkDropMatViewTarget(drop, t.effectiveTablesLocked(), t.views, false, isTableMatView)
+	if err != nil || !exists {
+		return result{}, err
 	}
 	if dep := firstDependentView(t.views, name, false); dep != "" {
 		return nil, fmt.Errorf("%w: materialized view %q is required by view %q; DROP dependent views first", ErrDependentObjects, name, dep)
@@ -331,20 +274,7 @@ func (t *tx) stageDropMaterializedView(
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(name)
 
-	origName := name
-	if info, ok := ddl.tableInfo(name); ok {
-		origName = info.originName
-	}
-	if origName != "" {
-		ddl.tables.getOrAdd(origName).flags |= ddlTableDroppedOrig
-	}
-	if st := t.tables.get(name); st != nil {
-		if st.snapshot != nil {
-			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, st.snapshot)
-		}
-		t.tables.remove(name)
-	}
-	ddl.markTableDropped(name)
+	t.dropShadowTableEntry(ddl, name, false)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -354,33 +284,20 @@ func (t *tx) stageRefreshMaterializedView(
 	refresh *sqlast.RefreshMaterializedViewStmt,
 ) (sqldriver.Result, error) {
 	name := refresh.Name
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if d.closed {
+	tbl, err := checkRefreshMatViewTarget(refresh, t.effectiveTablesLocked(), t.views, false, isTableMatView)
+	if err != nil {
 		d.mu.RUnlock()
-		return nil, sqldriver.ErrBadConn
-	}
-	if _, viewExists := t.views.find(name); viewExists {
-		d.mu.RUnlock()
-		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "view")
-	}
-	tbl, exists := t.effectiveTableLocked(name)
-	if !exists {
-		d.mu.RUnlock()
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, name)
-	}
-	if !tbl.meta.isMaterializedView() {
-		d.mu.RUnlock()
-		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "table")
+		return nil, err
 	}
 	mvQuery := tbl.meta.MaterializedView.Query
 	mvOutputs := cloneStringSlice(tbl.meta.MaterializedView.Outputs)
 	d.mu.RUnlock()
 
 	var docs []seedDocument
-	var err error
 	if !refresh.WithNoData {
 		docs, err = t.conn.collectMaterializedViewRows(ctx, mvQuery, mvOutputs)
 		if err != nil {
@@ -449,14 +366,11 @@ func (t *tx) execSequenceDDL(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	d, err := t.rlockDBForDDL(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer d.mu.RUnlock()
-	if d.closed {
-		return nil, sqldriver.ErrBadConn
-	}
 	graphs := t.effectivePropertyGraphsLocked()
 	names := sequenceNamespace{
 		sequence: t.effectiveSequenceExistsLocked,

@@ -8,13 +8,11 @@ import (
 	"hash/fnv"
 	"math"
 	"os"
-	"path/filepath"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibekit/crc32c"
-	"github.com/thesyncim/vibekit/pageio"
 )
 
 const (
@@ -413,35 +411,7 @@ func SaveTableVRS1File(path string, idx *TableVRS1Index) error {
 	if idx == nil {
 		return ErrTableVRS1Schema
 	}
-	wire := AppendTableVRS1Into(nil, idx)
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".vrs1-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(wire); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := pageio.DataSync(tmp); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return storeio.WriteFileAtomic(path, ".vrs1-*.tmp", AppendTableVRS1Into(nil, idx))
 }
 
 // LoadTableVRS1File reads and fail-closed validates a persisted TVR1 sidecar file.

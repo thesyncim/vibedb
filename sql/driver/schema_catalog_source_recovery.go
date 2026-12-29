@@ -34,11 +34,7 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 	if err != nil || !found || !bytes.Equal(command, transition.Bytes()) {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	raw, found, err := readCatalogFile(absolute)
-	if err != nil || !found {
-		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
+	raw, image, err := readValidatedSchemaCatalogImage(absolute)
 	if err != nil || image.SchemaGeneration != transition.From.SchemaGeneration ||
 		image.RelationManifestDigest != transition.FromManifest {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)

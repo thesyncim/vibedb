@@ -168,18 +168,25 @@ type Float64Aggregate struct {
 // seeds Min and Max from the value itself, so a zero Float64Aggregate is the
 // correct empty accumulator and needs no separate initialization.
 func (a *Float64Aggregate) Add(value float64) {
+	a.merge(Float64Aggregate{Count: 1, Sum: value, Min: value, Max: value})
+}
+
+func (a *Float64Aggregate) merge(part Float64Aggregate) {
+	if part.Count == 0 {
+		return
+	}
 	if a.Count == 0 {
-		a.Min, a.Max = value, value
+		a.Min, a.Max = part.Min, part.Max
 	} else {
-		if value < a.Min {
-			a.Min = value
+		if part.Min < a.Min {
+			a.Min = part.Min
 		}
-		if value > a.Max {
-			a.Max = value
+		if part.Max > a.Max {
+			a.Max = part.Max
 		}
 	}
-	a.Sum += value
-	a.Count++
+	a.Sum += part.Sum
+	a.Count += part.Count
 }
 
 // ReduceFieldFloat64 fuses top-level field routing, numeric conversion, and

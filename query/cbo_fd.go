@@ -1,17 +1,20 @@
 package query
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import (
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/planner"
+)
 
 const sotaMaxFDNodes = 64
 
 // FDCarryMode describes how an eliminated dependent GROUP BY column obtains its value.
-type FDCarryMode uint8
+type FDCarryMode = planner.FDCarryMode
 
 const (
-	FDCarryNone FDCarryMode = iota
-	FDCarryFirstValue
-	FDCarryVFD1Map
-	FDCarryFKLookup
+	FDCarryNone       = planner.FDCarryNone
+	FDCarryFirstValue = planner.FDCarryFirstValue
+	FDCarryVFD1Map    = planner.FDCarryVFD1Map
+	FDCarryFKLookup   = planner.FDCarryFKLookup
 )
 
 // FDEdge records a functional dependency DetColID -> DepColID within TableID.
@@ -28,15 +31,7 @@ type FDEdge struct {
 }
 
 // FKConstraint describes a foreign key Child.fk -> Parent.pk.
-type FKConstraint struct {
-	ChildTableID   uint32
-	ChildFKColID   uint32
-	ParentTableID  uint32
-	ParentPKColID  uint32
-	FKVerified     bool
-	ParentPKUnique bool
-	ChildFKNotNull bool
-}
+type FKConstraint = planner.FKConstraint
 
 // FDGraph stores verified functional dependencies and FK constraints for
 // algebraic query rewriting (GROUP BY reduction, VFD1 predicate pushdown, and
@@ -64,52 +59,6 @@ func (g *FDGraph) AddVFD1Edge(tableID, detColID, depColID uint32, vfd *storeio.F
 		VFD:      vfd,
 		DictA:    dictA,
 	})
-}
-
-// AddVCS1Edges imports VFD1-flagged exact FD entries from a verified VCS1 stats view.
-// verifiedExact must only be true when the caller has confirmed zero exceptions.
-func (g *FDGraph) AddVCS1Edges(tableID uint32, stats *storeio.VCS1StatsView, verifiedExact bool) {
-	if g == nil || stats == nil || !stats.Verified || stats.CorrCount == 0 {
-		return
-	}
-	for i := range stats.CorrCount {
-		ce := stats.CorrAt(i)
-		if ce.Flags&storeio.VCS1CorrFlagVFD1 == 0 {
-			continue
-		}
-		if ce.FDABMilli == 1000 {
-			g.Edges = append(g.Edges, FDEdge{
-				TableID:  tableID,
-				DetColID: ce.ColA,
-				DepColID: ce.ColB,
-				Exact:    verifiedExact,
-				NullSafe: verifiedExact,
-			})
-		}
-		if ce.FDBAMilli == 1000 {
-			g.Edges = append(g.Edges, FDEdge{
-				TableID:  tableID,
-				DetColID: ce.ColB,
-				DepColID: ce.ColA,
-				Exact:    verifiedExact,
-				NullSafe: verifiedExact,
-			})
-		}
-	}
-}
-
-// LookupVFDEdge returns the first VFD1-backed edge for (tableID, depColID).
-func (g *FDGraph) LookupVFDEdge(tableID, depColID uint32) (FDEdge, bool) {
-	if g == nil {
-		return FDEdge{}, false
-	}
-	for i := range g.Edges {
-		e := g.Edges[i]
-		if e.TableID == tableID && e.DepColID == depColID && e.VFD != nil {
-			return e, true
-		}
-	}
-	return FDEdge{}, false
 }
 
 // Determines reports whether detColID functionally determines depColID within
@@ -173,18 +122,10 @@ func (g *FDGraph) Determines(tableID, detColID, depColID uint32) (bool, int, FDC
 
 // DependentCarry records a column eliminated from GROUP BY because it is
 // functionally determined by a surviving determinant key.
-type DependentCarry struct {
-	ColID    uint32
-	DetColID uint32
-	Mode     FDCarryMode
-}
+type DependentCarry = planner.DependentCarry
 
 // GroupByRewriteResult holds the minimal GROUP BY keys and carried dependent columns.
-type GroupByRewriteResult struct {
-	Keys         []uint32
-	Dropped      []DependentCarry
-	ReducedCount int
-}
+type GroupByRewriteResult = planner.GroupByRewriteResult
 
 // RewriteGroupBy simplifies GROUP BY keys using verified exact, null-safe
 // functional dependencies (including transitive chains A -> B -> C).
@@ -278,13 +219,13 @@ func (g *FDGraph) RewriteGroupBy(tableID uint32, groupKeys []uint32, sc *SOTACBO
 }
 
 // FDPushStatus reports the outcome of pushing WHERE B = const onto A via VFD1.
-type FDPushStatus uint8
+type FDPushStatus = planner.FDPushStatus
 
 const (
-	FDPushNone FDPushStatus = iota
-	FDPushExact
-	FDPushEmpty
-	FDPushWithExceptions
+	FDPushNone           = planner.FDPushNone
+	FDPushExact          = planner.FDPushExact
+	FDPushEmpty          = planner.FDPushEmpty
+	FDPushWithExceptions = planner.FDPushWithExceptions
 )
 
 // FDPredPushResult captures a rewritten predicate on determinant A's dictionary
@@ -403,28 +344,18 @@ func PushEqPredicateViaVFD1(
 }
 
 // FKColumnRef identifies a projected or referenced column belonging to TableID.
-type FKColumnRef struct {
-	TableID uint32
-	ColID   uint32
-}
+type FKColumnRef = planner.FKColumnRef
 
 // JoinType identifies join null-preservation semantics for FK join elimination.
-type JoinType uint8
+type JoinType = planner.CBOJoinNullMode
 
 const (
-	JoinTypeInner JoinType = iota
-	JoinTypeLeft
+	JoinTypeInner = planner.CBOJoinTypeInner
+	JoinTypeLeft  = planner.CBOJoinTypeLeft
 )
 
 // EliminatedJoin records one redundant FK parent join removed from the plan.
-type EliminatedJoin struct {
-	ParentTableID     uint32
-	ChildTableID      uint32
-	ParentPKColID     uint32
-	ChildFKColID      uint32
-	InjectNotNull     bool
-	ProjectedRemapped int
-}
+type EliminatedJoin = planner.EliminatedJoin
 
 // JoinEliminationResult holds the compacted CBOJoinOrderInput and elimination log.
 type JoinEliminationResult struct {

@@ -108,6 +108,90 @@ func (c *Table) submitConcurrentPrimaryOverlayRequest(
 	return handled, publishErr
 }
 
+func (c *Table) resolveConcurrentBaseRow(
+	context *primaryConcurrentContext,
+	leaf storeio.CompactPrimaryStripeView,
+	route storeio.ResidentPrimaryRoute,
+	pendingInfo primaryUnifiedOverlayBucketInfo,
+	baseRank int,
+	baseSlot uint8,
+	largeUnindexed bool,
+	op string,
+) (baseValue []byte, stableSlot uint8, ok bool, err error) {
+	if !largeUnindexed &&
+		leaf.Len() == storeio.CommonPrimaryLeafWideSlots &&
+		pendingInfo.active &&
+		pendingInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
+		return nil, 0, false, errConcurrentPrimaryPressure
+	}
+	if _, overflow := leaf.OverflowRef(baseRank); overflow {
+		return nil, 0, false, nil
+	}
+	var decoded bool
+	context.value, decoded = leaf.AppendValue(context.value[:0], baseRank)
+	if !decoded {
+		if op == "" {
+			return nil, 0, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		return nil, 0, false, fmt.Errorf(
+			"%s bucket=%d rank=%d: %w",
+			op, route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
+		)
+	}
+	stableSlot = baseSlot
+	if largeUnindexed {
+		var slotOK bool
+		stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(route.Bucket, route.Hash)
+		if !slotOK {
+			return nil, 0, false, errConcurrentPrimaryPressure
+		}
+	}
+	return context.value, stableSlot, true, nil
+}
+
+func (c *Table) lockConcurrentLeafForMutation(
+	key []byte,
+	includeInsertFull bool,
+) (
+	route storeio.ResidentPrimaryRoute,
+	leafLease storeio.PageLease,
+	leaf storeio.CompactPrimaryStripeView,
+	baseRank int,
+	baseFound bool,
+	baseSlot uint8,
+	largeUnindexed bool,
+	ok bool,
+	err error,
+) {
+	route, leafLease, leaf, ok, err = c.acquireConcurrentCompactLeaf(key)
+	if !ok || err != nil {
+		return route, leafLease, leaf, 0, false, 0, false, ok, err
+	}
+	baseRank, baseFound = leaf.FindKey(key)
+	largeUnindexed = leaf.Len() > storeio.CommonPrimaryLeafWideSlots ||
+		(includeInsertFull && !baseFound && leaf.Len() == storeio.CommonPrimaryLeafWideSlots)
+	slotOK := largeUnindexed
+	if !largeUnindexed {
+		baseSlot, slotOK = leaf.PostingSlot(baseRank)
+	}
+	if baseFound && !slotOK {
+		leafLease.Release()
+		return route, storeio.PageLease{}, leaf, 0, false, 0, false, false, fmt.Errorf(
+			"concurrent posting slot bucket=%d rank=%d: %w",
+			route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
+		)
+	}
+	return route, leafLease, leaf, baseRank, baseFound, baseSlot, largeUnindexed, true, nil
+}
+
+func (c *Table) concurrentPrimaryFastPool() *primaryConcurrentContextPool {
+	if c.options.OpaqueValues || !c.packedLogicalCutEnabled() ||
+		c.onlineIndexBuild.Load() {
+		return nil
+	}
+	return c.primaryConcurrentContexts
+}
+
 // tryConcurrentPrimaryPut applies every Put whose fallible work is leaf-local:
 // an inline replacement, a resurrection, or an insert that can claim one free
 // stable envelope slot and still satisfy the leaf's exact trivial-content
@@ -117,11 +201,7 @@ func (c *Table) submitConcurrentPrimaryOverlayRequest(
 func (c *Table) tryConcurrentPrimaryPut(
 	key, src []byte,
 ) (handled, created bool, err error) {
-	if c.options.OpaqueValues || !c.packedLogicalCutEnabled() ||
-		c.onlineIndexBuild.Load() {
-		return false, false, nil
-	}
-	pool := c.primaryConcurrentContexts
+	pool := c.concurrentPrimaryFastPool()
 	if pool == nil {
 		return false, false, nil
 	}
@@ -188,23 +268,10 @@ func (c *Table) tryConcurrentPrimaryPut(
 	if len(key)+len(canonical) > c.overlay().capacityBytes() {
 		return false, false, nil
 	}
-	route, leafLease, leaf, leafOK, err := c.acquireConcurrentCompactLeaf(key)
+	route, leafLease, leaf, baseRank, baseFound, baseSlot, largeUnindexed, leafOK, err :=
+		c.lockConcurrentLeafForMutation(key, true)
 	if !leafOK || err != nil {
 		return false, false, err
-	}
-	baseRank, baseFound := leaf.FindKey(key)
-	largeUnindexed := leaf.Len() > storeio.CommonPrimaryLeafWideSlots ||
-		!baseFound && leaf.Len() == storeio.CommonPrimaryLeafWideSlots
-	baseSlot, slotOK := uint8(0), largeUnindexed
-	if !largeUnindexed {
-		baseSlot, slotOK = leaf.PostingSlot(baseRank)
-	}
-	if baseFound && !slotOK {
-		leafLease.Release()
-		return false, false, fmt.Errorf(
-			"concurrent put posting slot bucket=%d rank=%d: %w",
-			route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
-		)
 	}
 	stripe := c.lockConcurrentPrimaryStripe(route.Bucket)
 	defer stripe.mu.Unlock()
@@ -236,39 +303,18 @@ func (c *Table) tryConcurrentPrimaryPut(
 		stableSlot = overlaySlot
 	case primaryUnifiedOverlayMissing:
 		if baseFound {
-			if !largeUnindexed &&
-				leaf.Len() == storeio.CommonPrimaryLeafWideSlots &&
-				pendingInfo.active &&
-				pendingInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
+			var resolved bool
+			baseValue, stableSlot, resolved, err = c.resolveConcurrentBaseRow(
+				context, leaf, route, pendingInfo, baseRank, baseSlot, largeUnindexed, "concurrent put decode base",
+			)
+			if !resolved || err != nil {
 				leafLease.Release()
-				return false, false, errConcurrentPrimaryPressure
+				return false, false, err
 			}
-			if _, overflow := leaf.OverflowRef(baseRank); overflow {
-				leafLease.Release()
-				return false, false, nil
-			}
-			var decoded bool
-			context.value, decoded = leaf.AppendValue(context.value[:0], baseRank)
-			if !decoded {
-				leafLease.Release()
-				return false, false, fmt.Errorf(
-					"concurrent put decode base bucket=%d rank=%d: %w",
-					route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
-				)
-			}
-			oldLen = len(context.value)
-			baseValue = context.value
-			if largeUnindexed {
-				stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(
-					route.Bucket, route.Hash,
-				)
-				if !slotOK {
-					leafLease.Release()
-					return false, false, errConcurrentPrimaryPressure
-				}
-			}
+			oldLen = len(baseValue)
 			break
 		}
+		var slotOK bool
 		if largeUnindexed {
 			stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(
 				route.Bucket, route.Hash,
@@ -386,11 +432,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 func (c *Table) tryConcurrentPrimaryDelete(
 	key []byte,
 ) (handled, deleted bool, err error) {
-	if c.options.OpaqueValues || !c.packedLogicalCutEnabled() ||
-		c.onlineIndexBuild.Load() {
-		return false, false, nil
-	}
-	pool := c.primaryConcurrentContexts
+	pool := c.concurrentPrimaryFastPool()
 	if pool == nil {
 		return false, false, nil
 	}
@@ -419,19 +461,10 @@ func (c *Table) tryConcurrentPrimaryDelete(
 	if len(key) > c.overlay().capacityBytes() {
 		return false, false, nil
 	}
-	route, leafLease, leaf, leafOK, err := c.acquireConcurrentCompactLeaf(key)
+	route, leafLease, leaf, baseRank, baseFound, baseSlot, largeUnindexed, leafOK, err :=
+		c.lockConcurrentLeafForMutation(key, false)
 	if !leafOK || err != nil {
 		return false, false, err
-	}
-	largeUnindexed := leaf.Len() > storeio.CommonPrimaryLeafWideSlots
-	baseRank, baseFound := leaf.FindKey(key)
-	baseSlot, slotOK := uint8(0), largeUnindexed
-	if !largeUnindexed {
-		baseSlot, slotOK = leaf.PostingSlot(baseRank)
-	}
-	if baseFound && !slotOK {
-		leafLease.Release()
-		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	stripe := c.lockConcurrentPrimaryStripe(route.Bucket)
 	defer stripe.mu.Unlock()
@@ -459,33 +492,16 @@ func (c *Table) tryConcurrentPrimaryDelete(
 			leafLease.Release()
 			return true, false, nil
 		}
-		if !largeUnindexed &&
-			leaf.Len() == storeio.CommonPrimaryLeafWideSlots &&
-			pendingInfo.active &&
-			pendingInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
+		var baseValue []byte
+		var resolved bool
+		baseValue, stableSlot, resolved, err = c.resolveConcurrentBaseRow(
+			context, leaf, route, pendingInfo, baseRank, baseSlot, largeUnindexed, "",
+		)
+		if !resolved || err != nil {
 			leafLease.Release()
-			return false, false, errConcurrentPrimaryPressure
+			return false, false, err
 		}
-		if _, overflow := leaf.OverflowRef(baseRank); overflow {
-			leafLease.Release()
-			return false, false, nil
-		}
-		var decoded bool
-		context.value, decoded = leaf.AppendValue(context.value[:0], baseRank)
-		if !decoded {
-			leafLease.Release()
-			return false, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		oldLen = len(context.value)
-		if largeUnindexed {
-			stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(
-				route.Bucket, route.Hash,
-			)
-			if !slotOK {
-				leafLease.Release()
-				return false, false, errConcurrentPrimaryPressure
-			}
-		}
+		oldLen = len(baseValue)
 	default:
 		leafLease.Release()
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt

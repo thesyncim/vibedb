@@ -51,44 +51,21 @@ func (e *windowExecutor) tryRadixSortRows(
 		ordNullsF  bool
 	)
 
+	var err error
+	var ok bool
 	if hasPart {
-		if len(e.radixPartKeys) < rows || len(e.radixPartNull) < rows {
-			return false, nil
-		}
-		partKeys = e.radixPartKeys[:rows]
-		partNull = e.radixPartNull[:rows]
-		ok, hasN, orDiff, err := extractRadixColumnKeys(
-			input.columns[plan.partition[0]].cells, rows, false, partKeys, partNull, cancel,
-		)
-		if err != nil {
+		partKeys, partNull, partHasN, partOrDiff, ok, err = extractRadixKey(input, plan.partition[0], rows, false, e.radixPartKeys, e.radixPartNull, cancel)
+		if err != nil || !ok {
 			return false, err
 		}
-		if !ok {
-			return false, nil
-		}
-		partHasN = hasN
-		partOrDiff = orDiff
 	}
-
 	if hasOrd {
-		if len(e.radixOrdKeys) < rows || len(e.radixOrdNull) < rows {
-			return false, nil
-		}
 		key := plan.order[0]
 		ordNullsF = key.nulls == windowNullsFirst
-		ordKeys = e.radixOrdKeys[:rows]
-		ordNull = e.radixOrdNull[:rows]
-		ok, hasN, orDiff, err := extractRadixColumnKeys(
-			input.columns[key.column].cells, rows, key.descending, ordKeys, ordNull, cancel,
-		)
-		if err != nil {
+		ordKeys, ordNull, ordHasN, ordOrDiff, ok, err = extractRadixKey(input, key.column, rows, key.descending, e.radixOrdKeys, e.radixOrdNull, cancel)
+		if err != nil || !ok {
 			return false, err
 		}
-		if !ok {
-			return false, nil
-		}
-		ordHasN = hasN
-		ordOrDiff = orDiff
 	}
 
 	// Fast O(N) ordered check over extracted integer keys.
@@ -119,6 +96,22 @@ func (e *windowExecutor) tryRadixSortRows(
 		copy(e.order, src)
 	}
 	return true, cancel.err()
+}
+
+func extractRadixKey(
+	input *relationSpool,
+	col, rows int,
+	desc bool,
+	dstKeys []uint64,
+	dstNull []byte,
+	cancel *CancelFlag,
+) ([]uint64, []byte, bool, uint64, bool, error) {
+	if len(dstKeys) < rows || len(dstNull) < rows {
+		return nil, nil, false, 0, false, nil
+	}
+	k, n := dstKeys[:rows], dstNull[:rows]
+	ok, hasN, orDiff, err := extractRadixColumnKeys(input.columns[col].cells, rows, desc, k, n, cancel)
+	return k, n, hasN, orDiff, ok, err
 }
 
 func extractRadixColumnKeys(
@@ -334,6 +327,29 @@ func radixAlreadyOrdered(
 	return true
 }
 
+func scatterRadixPass(src, dst []int, keys []uint64, counts []int, shift uint, n int) bool {
+	total := 0
+	for b := range radix11Buckets {
+		c := counts[b]
+		if c == n {
+			return false
+		}
+		counts[b] = total
+		total += c
+	}
+	src = src[:n]
+	dst = dst[:n]
+	_ = counts[radix11Buckets-1]
+	for i := range n {
+		row := src[i]
+		d := (keys[row] >> shift) & radix11Mask
+		pos := counts[d]
+		counts[d] = pos + 1
+		dst[pos] = row
+	}
+	return true
+}
+
 func radixPassUint64(src, dst []int, inOrder bool, keys []uint64, orDiff uint64, histBuf []int) ([]int, []int, bool) {
 	if orDiff == 0 {
 		return src, dst, inOrder
@@ -400,41 +416,15 @@ func radixPassUint64(src, dst []int, inOrder bool, keys []uint64, orDiff uint64,
 		}
 		for idx := range numActive {
 			off := activePasses[idx] * radix11Buckets
-			counts := histBuf[off : off+radix11Buckets]
-			// Early-skip constant digit pass if a single bucket holds all rows.
-			total := 0
-			single := false
-			for b := range radix11Buckets {
-				c := counts[b]
-				if c == n {
-					single = true
-					break
-				}
-				counts[b] = total
-				total += c
+			if scatterRadixPass(src, dst, keys, histBuf[off:off+radix11Buckets], activeShifts[idx], n) {
+				src, dst = dst, src
+				inOrder = !inOrder
 			}
-			if single {
-				continue
-			}
-			shift := activeShifts[idx]
-			src = src[:n]
-			dst = dst[:n]
-			_ = counts[radix11Buckets-1]
-			for i := range n {
-				row := src[i]
-				d := (keys[row] >> shift) & radix11Mask
-				pos := counts[d]
-				counts[d] = pos + 1
-				dst[pos] = row
-			}
-			src, dst = dst, src
-			inOrder = !inOrder
 		}
 		return src, dst, inOrder
 	}
 
-	// Fallback when called without prepare (e.g. direct unit tests): use a single
-	// stack 11-bit histogram with constant-digit early skip.
+	// Fallback when called without prepare (e.g. direct unit tests).
 	var counts [radix11Buckets]int
 	for idx := range numActive {
 		shift := activeShifts[idx]
@@ -442,29 +432,10 @@ func radixPassUint64(src, dst []int, inOrder bool, keys []uint64, orDiff uint64,
 		for i := range n {
 			counts[(keys[i]>>shift)&radix11Mask]++
 		}
-		total := 0
-		single := false
-		for b := range radix11Buckets {
-			c := counts[b]
-			if c == n {
-				single = true
-				break
-			}
-			counts[b] = total
-			total += c
+		if scatterRadixPass(src, dst, keys, counts[:], shift, n) {
+			src, dst = dst, src
+			inOrder = !inOrder
 		}
-		if single {
-			continue
-		}
-		for i := range n {
-			row := src[i]
-			d := int((keys[row] >> shift) & radix11Mask)
-			pos := counts[d]
-			counts[d] = pos + 1
-			dst[pos] = row
-		}
-		src, dst = dst, src
-		inOrder = !inOrder
 	}
 	return src, dst, inOrder
 }

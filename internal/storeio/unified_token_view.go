@@ -170,27 +170,8 @@ func (r *UnifiedHoleResolver) buildIndex(src []byte) (vibejson.Index, error) {
 	}
 }
 
-// Resolve maps the resolver's path to a hole ordinal of one template: a value
-// >= 0 is the hole index, UnifiedHoleAbsent means no row of the template
-// carries the field, UnifiedHoleContainer means the path names structure that
-// spans holes (render-path rows). The resolution reconstructs the template's
-// skeleton with "null" in every hole — legal by construction, because every
-// scalar leaf of the canonical document is a hole — and walks its tape
-// in document order, so hole ordinals match the encoder's span order exactly.
-func (r *UnifiedHoleResolver) Resolve(v *CommonPrimaryUnifiedLeafView, templateID int) int {
-	entry, ok := v.templateEntry(templateID)
-	if !ok {
-		// Fail closed: an unresolvable template routes its rows to the render
-		// path, which performs its own structural validation.
-		return UnifiedHoleContainer
-	}
-	return r.resolveTemplate(entry.holes, entry.ends, entry.static)
-}
-
-// resolveCompactTemplate applies the same path-to-hole proof to a compact
-// stripe template. Both durable grammars use the identical static-segment
-// representation; keeping one resolver prevents path semantics from drifting
-// while the compact format replaces the row-token leaf.
+// resolveCompactTemplate applies the path-to-hole proof to a compact
+// stripe template.
 func (r *UnifiedHoleResolver) resolveCompactTemplate(entry compactPrimaryTemplateView) int {
 	return r.resolveTemplate(entry.holes, entry.ends, entry.static)
 }

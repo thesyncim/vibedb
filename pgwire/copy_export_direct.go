@@ -19,6 +19,16 @@ type BackendCopyDirectExporter interface {
 	) (rows int64, handled bool, err error)
 }
 
+func (s *session) checkCopyExportWritable() error {
+	if s.w.err != nil {
+		return s.w.err
+	}
+	if s.takeCancel() {
+		return s.queryCanceledError()
+	}
+	return nil
+}
+
 func (s *session) executeCopyToStdoutDirect(cmd *copyCommand) (bool, error) {
 	if cmd.query != "" || cmd.table == "" {
 		return false, nil
@@ -56,11 +66,8 @@ func (s *session) executeCopyToStdoutDirect(cmd *copyCommand) (bool, error) {
 		return s.w.flush()
 	}
 	flushFrame := func(frame []byte) error {
-		if s.w.err != nil {
-			return s.w.err
-		}
-		if s.takeCancel() {
-			return s.queryCanceledError()
+		if err := s.checkCopyExportWritable(); err != nil {
+			return err
 		}
 		frame[0] = msgCopyData
 		binary.BigEndian.PutUint32(frame[1:5], uint32(len(frame)-1))

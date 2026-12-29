@@ -419,9 +419,7 @@ func (c *Table) initLocked() (*State, error) {
 // snapshots that never see a partial edit, and deletes that leave no tombstone.
 // Loading a corpus through a loop of Put pays that factor on every row; use
 // [Builder], which does not rebuild at all.
-func (c *Table) publishChunkLocked(next *State, id uint32, old, chunk *Chunk, changed uint64) {
-	c.noteChunkPostingsLocked(id, old, chunk)
-	catalogChanged, secondaryChanged := c.noteIndexesForChunkLocked(id, old, chunk, changed)
+func (c *Table) storePublishedStateLocked(next *State, catalogChanged, secondaryChanged bool) {
 	if catalogChanged {
 		next.Indexes = c.indexInfosLocked()
 	}
@@ -429,6 +427,12 @@ func (c *Table) publishChunkLocked(next *State, id uint32, old, chunk *Chunk, ch
 		next.secondary = c.indexSnapshotsLocked()
 	}
 	c.state.Store(next)
+}
+
+func (c *Table) publishChunkLocked(next *State, id uint32, old, chunk *Chunk, changed uint64) {
+	c.noteChunkPostingsLocked(id, old, chunk)
+	catalogChanged, secondaryChanged := c.noteIndexesForChunkLocked(id, old, chunk, changed)
+	c.storePublishedStateLocked(next, catalogChanged, secondaryChanged)
 }
 
 func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
@@ -520,6 +524,13 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 	return true, nil
 }
 
+func chunkLimitMask(chunkDocuments int) uint64 {
+	if chunkDocuments < 64 {
+		return uint64(1)<<uint(chunkDocuments) - 1
+	}
+	return ^uint64(0)
+}
+
 func (c *Table) allocateSlotLocked(state *State) (uint32, int, *Chunk) {
 	if len(c.free.ids) == 0 {
 		return state.Chunks.Count, 0, nil
@@ -529,11 +540,7 @@ func (c *Table) allocateSlotLocked(state *State) (uint32, int, *Chunk) {
 	if chunk == nil {
 		return id, 0, nil
 	}
-	limitMask := ^uint64(0)
-	if state.StateOptions.ChunkDocuments < 64 {
-		limitMask = uint64(1)<<uint(state.StateOptions.ChunkDocuments) - 1
-	}
-	free := ^chunk.Live & limitMask
+	free := ^chunk.Live & chunkLimitMask(state.StateOptions.ChunkDocuments)
 	if free == 0 {
 		panic("vibedb: full table chunk in free set")
 	}

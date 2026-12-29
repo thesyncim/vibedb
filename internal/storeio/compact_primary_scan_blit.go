@@ -1,39 +1,9 @@
 package storeio
 
-import (
-	"encoding/binary"
-	"strconv"
-)
+import "encoding/binary"
 
 func scanBlitSmall(dst, src []byte) int {
-	n := len(src)
-	if n <= 16 {
-		if n >= 8 {
-			binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
-			binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
-			return n
-		}
-		if n >= 4 {
-			binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
-			binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
-			return n
-		}
-		if n >= 2 {
-			binary.LittleEndian.PutUint16(dst, binary.LittleEndian.Uint16(src))
-			binary.LittleEndian.PutUint16(dst[n-2:], binary.LittleEndian.Uint16(src[n-2:]))
-			return n
-		}
-		if n == 1 {
-			dst[0] = src[0]
-		}
-		return n
-	}
-	if n <= 32 {
-		*(*[16]byte)(dst) = *(*[16]byte)(src)
-		*(*[16]byte)(dst[n-16:]) = *(*[16]byte)(src[n-16:])
-		return n
-	}
-	return scanBlitLarge(dst, src)
+	return scanCopyFast(dst, src)
 }
 
 func scanBlitLarge(dst, src []byte) int {
@@ -76,52 +46,11 @@ func scanWriteFixedUint8(dst []byte, v uint32) {
 }
 
 func scanWriteCanonicalUint6(dst []byte, v uint64) int {
-	if v < 100 {
-		if v < 10 {
-			dst[0] = byte(v) + '0'
-			return 1
-		}
-		binary.LittleEndian.PutUint16(dst, canonicalDecimalPairU16[v])
-		return 2
-	}
-	if v < 10_000 {
-		q := v / 100
-		if v < 1_000 {
-			dst[0] = byte(q) + '0'
-			binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[v-q*100])
-			return 3
-		}
-		binary.LittleEndian.PutUint16(dst[0:], canonicalDecimalPairU16[q])
-		binary.LittleEndian.PutUint16(dst[2:], canonicalDecimalPairU16[v-q*100])
-		return 4
-	}
-	leading := v / 10_000
-	rest := v - leading*10_000
-	mid := rest / 100
-	if v < 100_000 {
-		dst[0] = byte(leading) + '0'
-		binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[mid])
-		binary.LittleEndian.PutUint16(dst[3:], canonicalDecimalPairU16[rest-mid*100])
-		return 5
-	}
-	binary.LittleEndian.PutUint16(dst[0:], canonicalDecimalPairU16[leading])
-	binary.LittleEndian.PutUint16(dst[2:], canonicalDecimalPairU16[mid])
-	binary.LittleEndian.PutUint16(dst[4:], canonicalDecimalPairU16[rest-mid*100])
-	return 6
+	return writeCanonicalUint6Fast(dst, v)
 }
 
 func scanWriteCanonicalInt(dst []byte, v int64) int {
-	if v >= 0 {
-		if v < 1_000_000 {
-			return scanWriteCanonicalUint6(dst, uint64(v))
-		}
-		return len(strconv.AppendUint(dst[:0], uint64(v), 10))
-	}
-	if v > -1_000_000 {
-		dst[0] = '-'
-		return 1 + scanWriteCanonicalUint6(dst[1:], uint64(-v))
-	}
-	return len(strconv.AppendInt(dst[:0], v, 10))
+	return writeCanonicalIntFast(dst, v)
 }
 
 func scanWriteCompactDate12(dst []byte, ordinal int32) {
@@ -263,29 +192,9 @@ func (d *CompactPrimaryScanDecoder) appendFastRow(
 				pos += scanCopyFast(out[pos:], op.data)
 			}
 			pos += scanCopyFast(out[pos:], op.prefix)
-			digits := pos
-			if op.pad != 0 && op.width == 8 && value < 100_000_000 {
-				scanWriteFixedUint8(out[pos:], uint32(value))
-				pos += 8
-			} else if value < 1_000_000 {
-				pos += scanWriteCanonicalUint6(out[pos:], uint64(value))
-			} else {
-				pos = len(strconv.AppendUint(out[:pos], uint64(value), 10))
-			}
-			if op.pad != 0 && op.width != 8 {
-				width := int(op.width)
-				n := pos - digits
-				if n > width {
-					return out[:start], false
-				}
-				if n < width {
-					gap := width - n
-					copy(out[digits+gap:pos+gap], out[digits:pos])
-					for at := digits; at < digits+gap; at++ {
-						out[at] = '0'
-					}
-					pos += gap
-				}
+			var ok bool
+			if pos, ok = scanAppendPaddedUint(out, pos, value, op.pad, op.width); !ok {
+				return out[:start], false
 			}
 			if len(op.suffix) == 1 {
 				out[pos] = op.suffix[0]

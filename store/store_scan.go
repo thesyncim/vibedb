@@ -89,21 +89,7 @@ func (s Snapshot) ReduceFieldFloat64(name string, cache *ShapeCache) Float64Aggr
 		cache = &local
 	}
 	s.state.Chunks.Each(func(_ uint32, chunk *Chunk) bool {
-		part := cache.ReduceFieldFloat64(&chunk.Docs, name)
-		if part.Count != 0 {
-			if total.Count == 0 {
-				total.Min, total.Max = part.Min, part.Max
-			} else {
-				if part.Min < total.Min {
-					total.Min = part.Min
-				}
-				if part.Max > total.Max {
-					total.Max = part.Max
-				}
-			}
-			total.Count += part.Count
-			total.Sum += part.Sum
-		}
+		total.merge(cache.ReduceFieldFloat64(&chunk.Docs, name))
 		return true
 	})
 	return total

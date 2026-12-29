@@ -24,9 +24,7 @@ func (c *Table) multiLeafLineageCandidate(
 		state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf ||
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
 		c.overlay() == nil || c.overlay().hasPending() ||
-		len(c.primaryPendingOverflowRetire) != 0 ||
-		len(c.primaryMutationAdmitted) != 0 ||
-		len(c.batchPrimaryAdmitted) != 0 ||
+		!c.batchAdmissionSlicesClean() ||
 		len(c.batchPrimaryLeaves) == 0 ||
 		len(c.batchPrimaryLeaves) > indexedTailLimit ||
 		len(c.batchPrimaryMutations) == 0 {
@@ -47,11 +45,8 @@ func (c *Table) multiLeafLineageCandidate(
 	if router == nil || router.Generation() != state.root.Generation {
 		return false
 	}
-	for i := range c.batchPrimaryMutations {
-		m := &c.batchPrimaryMutations[i]
-		if !m.remove && !c.primaryOverflowValueIsInline(len(m.value)) {
-			return false
-		}
+	if !c.batchMutationsAllInline() {
+		return false
 	}
 	for i := range c.batchPrimaryLeaves {
 		leaf := &c.batchPrimaryLeaves[i]
@@ -79,9 +74,7 @@ func (c *Table) canStartLineageFromSingleLeafSplit(
 		state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf ||
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
 		len(c.primaryPendingParents) != 0 ||
-		len(c.primaryPendingOverflowRetire) != 0 ||
-		len(c.primaryMutationAdmitted) != 0 ||
-		len(c.batchPrimaryAdmitted) != 0 ||
+		!c.batchAdmissionSlicesClean() ||
 		len(c.batchPrimaryLeaves) != 1 ||
 		len(c.batchPrimaryMutations) < 32 {
 		return false
@@ -96,11 +89,8 @@ func (c *Table) canStartLineageFromSingleLeafSplit(
 			return false
 		}
 	}
-	for i := range c.batchPrimaryMutations {
-		m := &c.batchPrimaryMutations[i]
-		if !m.remove && !c.primaryOverflowValueIsInline(len(m.value)) {
-			return false
-		}
+	if !c.batchMutationsAllInline() {
+		return false
 	}
 	router := c.primaryRouter.Load()
 	return router != nil && router.Generation() == state.root.Generation
@@ -209,22 +199,11 @@ func (c *Table) stageMultiLeafLineageUpdateLocked(
 	lineage.chargedBytes = metadata
 	lineage.peakChargedBytes = max(oldLineage.peakChargedBytes, metadata)
 
-	extra, extraOK := c.primaryTailSplitAdmissionCharge(lineage, 0)
-	if !extraOK {
-		return stagedPrimaryBatch{}, errIndexedTailRetry
-	}
-	stage.reservationBytes, extraOK = c.primaryTailBatchReservationBytes(extra)
-	if !extraOK {
-		return stagedPrimaryBatch{}, errIndexedTailRetry
-	}
-	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(false, extra, false); err != nil {
+	if _, err := c.chargeAndReserveTailStageLocked(lineage, stage, 0, 0, false); err != nil {
 		if errors.Is(err, ErrCheckpointGroupPressure) || errors.Is(err, storeio.ErrPageCachePinned) {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		return stagedPrimaryBatch{}, err
-	}
-	if !c.recordPrimaryTailAdmissionPeak(stage.reservationBytes) {
-		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
 	preparedExact, pressure, err := c.prepareLineageExactWithRAMFoldLocked(state, generation, 0)
 	if err != nil {
@@ -233,24 +212,7 @@ func (c *Table) stageMultiLeafLineageUpdateLocked(
 	if pressure {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
-	c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
-	if err := c.admitPrimaryBatchOverflow(); err != nil {
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		c.unadmitPrimaryBatchLeaves()
-		return stagedPrimaryBatch{}, err
-	}
-	if err := c.admitPrimaryBatchLeaves(); err != nil {
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		c.unadmitPrimaryBatchLeaves()
-		return stagedPrimaryBatch{}, err
-	}
-	return stagedPrimaryBatch{
-		state:         state,
-		generation:    generation,
-		preparedExact: preparedExact,
-		tailSplit:     stage,
-		live:          true,
-	}, nil
+	return c.admitAndFinishBatchLeaves(state, generation, preparedExact, stage)
 }
 
 // stageMultiLeafLineageSplitLocked splits one overflowing leaf inside the
@@ -304,6 +266,246 @@ func assignStableLineageSlots(baseRows, finalRows []storeio.CommonPrimaryLeafRec
 	}
 }
 
+func allocNextTabletLocal(allUsed *[storeio.TabletLocalIdentityLocalCount / 64]uint64) (uint16, bool) {
+	for w := range allUsed {
+		if inv := ^allUsed[w]; inv != 0 {
+			bit := bits.TrailingZeros64(inv)
+			allUsed[w] |= uint64(1) << uint(bit)
+			return uint16(w*64 + bit), true
+		}
+	}
+	return 0, false
+}
+
+func (c *Table) encodeBatchLeafIntoArena(
+	bucket storeio.BucketID,
+	generation uint64,
+	running *uint64,
+	rows []storeio.CommonPrimaryLeafRecord,
+	preserveSlots bool,
+) (ref storeio.PageRef, off, length int, err error) {
+	if !preserveSlots && len(rows) <= storeio.CommonPrimaryLeafWideSlots {
+		placeCompactSlots(rows)
+	}
+	img, err := storeio.EncodeBestCompactPrimaryStripe(
+		c.primaryLeafScratch,
+		storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: generation, Bucket: bucket},
+		c.storeID, rows, c.primaryUnifiedBuilder,
+	)
+	if err != nil {
+		return storeio.PageRef{}, 0, 0, err
+	}
+	off = len(c.batchPrimaryLeafArena)
+	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, img...)
+	length = len(c.batchPrimaryLeafArena) - off
+	logicalID, lOK := storeio.CommonPrimaryLeafLogicalID(bucket)
+	if !lOK || *running > math.MaxUint64-uint64(length) || uint64(length) > uint64(storeio.CommonPrimaryLeafMaxExtentBytes) {
+		return storeio.PageRef{}, 0, 0, errIndexedTailRetry
+	}
+	ref = storeio.PageRef{
+		Offset: *running, LogicalID: logicalID,
+		Generation: generation, Length: uint32(length), Kind: storeio.PagePrimaryLeaf,
+	}
+	*running += uint64(length)
+	return ref, off, length, nil
+}
+
+type pendingLineageRouterSplit struct {
+	oldBucket   storeio.BucketID
+	leftRef     storeio.PageRef
+	rightBucket storeio.BucketID
+	rightFloor  []byte
+	rightRef    storeio.PageRef
+}
+
+func spliceMultiSplitRouter(
+	router *storeio.ResidentPrimaryRouter,
+	tabletID uint32,
+	sourceBucket storeio.BucketID,
+	splits []pendingLineageRouterSplit,
+	generation uint64,
+) (*storeio.ResidentPrimaryRouter, error) {
+	if len(splits) == 1 {
+		sp := &splits[0]
+		sel, selOK := router.ResolveBucketID(sp.oldBucket)
+		if !selOK {
+			return nil, errIndexedTailRetry
+		}
+		return router.SplitLeaf(sel, sp.leftRef, sp.rightBucket, sp.rightFloor, sp.rightRef, generation)
+	}
+	srcRoute, srcOK := router.ResolveBucketID(sourceBucket)
+	if !srcOK {
+		return nil, errIndexedTailRetry
+	}
+	startRank := srcRoute.Rank()
+	for startRank > 0 {
+		prev, pOK := router.RouteAtRank(startRank - 1)
+		if !pOK {
+			break
+		}
+		tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(prev.Bucket))
+		if !tOK || tid != tabletID {
+			break
+		}
+		startRank--
+	}
+	endRank := srcRoute.Rank()
+	totalLen := router.Len()
+	for endRank+1 < totalLen {
+		nxt, nOK := router.RouteAtRank(endRank + 1)
+		if !nOK {
+			break
+		}
+		tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(nxt.Bucket))
+		if !tOK || tid != tabletID {
+			break
+		}
+		endRank++
+	}
+	var leafStack [indexedTailLimit + 16]storeio.SegmentedTabletRouterLeaf
+	allLeaves := leafStack[:0]
+	for r := startRank; r <= endRank; r++ {
+		rt, rOK := router.RouteAtRank(r)
+		if !rOK {
+			return nil, errIndexedTailRetry
+		}
+		_, curLocal, lOK := storeio.SplitTabletLocalIdentityBucket(uint32(rt.Bucket))
+		if !lOK {
+			return nil, errIndexedTailRetry
+		}
+		var fence []byte
+		if r > startRank {
+			_, f, fOK := router.ResolveBucketFloor(rt.Bucket)
+			if !fOK {
+				return nil, errIndexedTailRetry
+			}
+			fence = f
+		}
+		var matched *pendingLineageRouterSplit
+		for i := range splits {
+			if splits[i].oldBucket == rt.Bucket {
+				matched = &splits[i]
+				break
+			}
+		}
+		if matched != nil {
+			_, rightLocal, rlOK := storeio.SplitTabletLocalIdentityBucket(uint32(matched.rightBucket))
+			if !rlOK {
+				return nil, errIndexedTailRetry
+			}
+			allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
+				LocalID: uint16(curLocal), Fence: fence, Ref: matched.leftRef,
+			})
+			allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
+				LocalID: uint16(rightLocal), Fence: matched.rightFloor, Ref: matched.rightRef,
+			})
+		} else {
+			allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
+				LocalID: uint16(curLocal), Fence: fence, Ref: rt.Ref,
+			})
+		}
+	}
+	return router.ReplaceTablets(
+		tabletID,
+		[]storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: allLeaves}},
+		generation,
+	)
+}
+
+// chargeAndReserveTailStageLocked computes the combined admission charge for
+// a staged tail-lineage mutation or split, enforces dirty-cache and journal
+// capacity without checkpointing, and records the admission peak.
+func (c *Table) chargeAndReserveTailStageLocked(
+	lineage *primaryTailSplitLineage,
+	stage *primaryTailSplitStage,
+	routerWorstCase, planningCharge uint64,
+	conditional bool,
+) (uint64, error) {
+	extra, ok := c.primaryTailSplitAdmissionCharge(lineage, routerWorstCase)
+	if !ok {
+		return 0, ErrCheckpointGroupPressure
+	}
+	if planningCharge != 0 {
+		extra, ok = primaryTailAddCharge(extra, planningCharge)
+		if !ok {
+			return 0, ErrCheckpointGroupPressure
+		}
+	}
+	stage.reservationBytes, ok = c.primaryTailBatchReservationBytes(extra)
+	if !ok {
+		return 0, ErrCheckpointGroupPressure
+	}
+	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(conditional, extra, false); err != nil {
+		return 0, err
+	}
+	if stage.routerRetireBytes != 0 {
+		stage.routerRetiredNextBytes, ok = primaryTailAddCharge(
+			c.primaryTailRetiredRouterBytes.Load(), stage.routerRetireBytes,
+		)
+		if !ok {
+			return 0, ErrCheckpointGroupPressure
+		}
+	}
+	if !c.recordPrimaryTailAdmissionPeak(stage.reservationBytes) {
+		return 0, ErrCheckpointGroupPressure
+	}
+	return extra, nil
+}
+
+func (c *Table) admitAndFinishBatchLeaves(
+	state *fileStoreState,
+	generation uint64,
+	preparedExact primaryExactPrepared,
+	stage *primaryTailSplitStage,
+) (stagedPrimaryBatch, error) {
+	c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
+	if err := c.admitPrimaryBatchOverflow(); err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		c.unadmitPrimaryBatchLeaves()
+		return stagedPrimaryBatch{}, err
+	}
+	if err := c.admitPrimaryBatchLeaves(); err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		c.unadmitPrimaryBatchLeaves()
+		return stagedPrimaryBatch{}, err
+	}
+	return stagedPrimaryBatch{
+		state:         state,
+		generation:    generation,
+		preparedExact: preparedExact,
+		tailSplit:     stage,
+		live:          true,
+	}, nil
+}
+
+func (c *Table) resolveLineageSplitSource(
+	state *fileStoreState,
+	oldLineage *primaryTailSplitLineage,
+	splitLeaf *primaryBatchLeaf,
+	s *indexedTailScratch,
+) (source filePrimaryPendingParent, tabletID uint32, sourceLocal uint16, absorbOverlay bool, err error) {
+	if oldLineage != nil {
+		lineageIdx := splitLeaf.tailLineageIndex
+		if lineageIdx < 0 || lineageIdx >= len(oldLineage.leaves) {
+			return source, 0, 0, false, errIndexedTailRetry
+		}
+		return oldLineage.source, oldLineage.tabletID, oldLineage.leaves[lineageIdx].localID, false, nil
+	}
+	var tmpPath filePrimaryMutationPath
+	if err := c.acquirePrimaryRoutingPath(&tmpPath, state, splitLeaf.firstKey, splitLeaf.resident); err != nil {
+		return source, 0, 0, false, err
+	}
+	source = filePrimaryPendingParentFromPath(splitLeaf.resident, &tmpPath)
+	source.volatileRef = storeio.PageRef{}
+	tmpPath.Release()
+	tid, lid, ok := storeio.SplitTabletLocalIdentityBucket(uint32(splitLeaf.resident.Bucket))
+	if !ok {
+		return source, 0, 0, false, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	s.extraFenceUsed = 0
+	return source, tid, uint16(lid), c.absorbOverlayOnCOW && c.overlay().hasPending(), nil
+}
+
 func (c *Table) stageMultiLeafLineageSplitLocked(
 	state *fileStoreState, splitKey []byte, generation uint64,
 ) (stagedPrimaryBatch, error) {
@@ -329,57 +531,23 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	origCount := len(c.batchPrimaryLeaves)
 	copy(s.origLeaves[:origCount], c.batchPrimaryLeaves)
 	origLeaves := s.origLeaves[:origCount]
-
+	splitRoute, rok := router.Route(splitKey)
 	splitLeafPos := -1
-	for i := range origLeaves {
-		l := &origLeaves[i]
-		route, rok := router.Route(splitKey)
-		if rok && route.Bucket == l.resident.Bucket {
-			splitLeafPos = i
-			break
+	if rok {
+		for i := range origLeaves {
+			if splitRoute.Bucket == origLeaves[i].resident.Bucket {
+				splitLeafPos = i
+				break
+			}
 		}
 	}
 	if splitLeafPos < 0 {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
 	splitLeaf := &origLeaves[splitLeafPos]
-
-	// Determine the lineage source physical parent and anchor route.
-	var (
-		source        filePrimaryPendingParent
-		tabletID      uint32
-		sourceLocal   uint16
-		lineageIdx    int
-		prefixCount   int
-		absorbOverlay bool
-	)
-	if oldLineage != nil {
-		source = oldLineage.source
-		tabletID = oldLineage.tabletID
-		lineageIdx = splitLeaf.tailLineageIndex
-		if lineageIdx < 0 || lineageIdx >= len(oldLineage.leaves) {
-			return stagedPrimaryBatch{}, errIndexedTailRetry
-		}
-		sourceLocal = oldLineage.leaves[lineageIdx].localID
-		prefixCount = len(oldLineage.leaves)
-	} else {
-		var tmpPath filePrimaryMutationPath
-		if err := c.acquirePrimaryRoutingPath(&tmpPath, state, splitLeaf.firstKey, splitLeaf.resident); err != nil {
-			return stagedPrimaryBatch{}, err
-		}
-		source = filePrimaryPendingParentFromPath(splitLeaf.resident, &tmpPath)
-		source.volatileRef = storeio.PageRef{}
-		tmpPath.Release()
-		tid, lid, ok := storeio.SplitTabletLocalIdentityBucket(uint32(splitLeaf.resident.Bucket))
-		if !ok {
-			return stagedPrimaryBatch{}, storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		tabletID = tid
-		sourceLocal = uint16(lid)
-		lineageIdx = 0
-		prefixCount = 1
-		absorbOverlay = c.absorbOverlayOnCOW && c.overlay().hasPending()
-		s.extraFenceUsed = 0
+	source, tabletID, sourceLocal, absorbOverlay, err := c.resolveLineageSplitSource(state, oldLineage, splitLeaf, s)
+	if err != nil {
+		return stagedPrimaryBatch{}, err
 	}
 
 	var path filePrimaryMutationPath
@@ -407,20 +575,10 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	if usedCount >= storeio.TabletLocalIdentityLocalCount {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
-	// Stage every leaf touched in this batch, splitting any leaf (the primary
-	// offending leaf AND any sibling leaf in the same wave) that exceeds 256
-	// rows or fails single-leaf compact encoding into two balanced halves.
-	type pendingRouterSplit struct {
-		oldBucket   storeio.BucketID
-		leftRef     storeio.PageRef
-		rightBucket storeio.BucketID
-		rightFloor  []byte
-		rightRef    storeio.PageRef
-	}
-	var splits [indexedTailLimit]pendingRouterSplit
+
+	var splits [indexedTailLimit]pendingLineageRouterSplit
 	splitsN := 0
 	var addedFenceBytes uint64
-
 	nextExtraFenceUsed := s.extraFenceUsed
 	takeExtraFence := func(n int) []byte {
 		if nextExtraFenceUsed+n <= len(s.extraFences) {
@@ -430,26 +588,15 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		}
 		return make([]byte, n)
 	}
-	allocRightLocal := func() (uint16, bool) {
-		for local := 0; local < storeio.TabletLocalIdentityLocalCount; local++ {
-			if allUsed[local>>6]&(uint64(1)<<uint(local&63)) == 0 {
-				allUsed[local>>6] |= uint64(1) << uint(local&63)
-				usedCount++
-				return uint16(local), true
-			}
-		}
-		return 0, false
-	}
 
-	// Build a map from old lineage index -> position in origLeaves (-1 if untouched).
 	var touchedByOldIdx [indexedTailLimit]int
 	for i := range touchedByOldIdx {
 		touchedByOldIdx[i] = -1
 	}
 	for i := range origLeaves {
-		li := origLeaves[i].tailLineageIndex
-		if oldLineage == nil {
-			li = 0
+		li := 0
+		if oldLineage != nil {
+			li = origLeaves[i].tailLineageIndex
 		}
 		if li >= 0 && li < len(touchedByOldIdx) {
 			touchedByOldIdx[li] = i
@@ -461,44 +608,20 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	c.batchPrimaryLeafArena = c.batchPrimaryLeafArena[:0]
 	running := c.batchPrimaryOverflowFileEnd
 	c.batchPrimaryLeaves = c.batchPrimaryLeaves[:0]
-	retiredN := 0
-	updatedN := 0
-	totalDocDelta := 0
+	retiredN, updatedN, totalDocDelta := 0, 0, 0
 	var freshMask uint64
 	oldCount := 1
 	if oldLineage != nil {
 		oldCount = len(oldLineage.leaves)
 	}
-
-	encodeOne := func(bucketU uint32, rows []storeio.CommonPrimaryLeafRecord, tailIdx int, preserveSlots bool) (storeio.PageRef, error) {
+	appendLeaf := func(bucketU uint32, rows []storeio.CommonPrimaryLeafRecord, tailIdx int, preserveSlots bool) (storeio.PageRef, error) {
 		if len(rows) == 0 {
 			return storeio.PageRef{}, errIndexedTailRetry
 		}
-		if !preserveSlots && len(rows) <= storeio.CommonPrimaryLeafWideSlots {
-			placeCompactSlots(rows)
-		}
-		img, eErr := storeio.EncodeBestCompactPrimaryStripe(
-			c.primaryLeafScratch,
-			storeio.CommonPrimaryLeafHeader{
-				StoreID: c.storeID, Generation: generation, Bucket: storeio.BucketID(bucketU),
-			},
-			c.storeID, rows, c.primaryUnifiedBuilder,
-		)
+		ref, off, length, eErr := c.encodeBatchLeafIntoArena(storeio.BucketID(bucketU), generation, &running, rows, preserveSlots)
 		if eErr != nil {
 			return storeio.PageRef{}, eErr
 		}
-		off := len(c.batchPrimaryLeafArena)
-		c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, img...)
-		length := len(c.batchPrimaryLeafArena) - off
-		logicalID, lOK := storeio.CommonPrimaryLeafLogicalID(storeio.BucketID(bucketU))
-		if !lOK || running > math.MaxUint64-uint64(length) || uint64(length) > uint64(storeio.CommonPrimaryLeafMaxExtentBytes) {
-			return storeio.PageRef{}, errIndexedTailRetry
-		}
-		ref := storeio.PageRef{
-			Offset: running, LogicalID: logicalID,
-			Generation: generation, Length: uint32(length), Kind: storeio.PagePrimaryLeaf,
-		}
-		running += uint64(length)
 		c.batchPrimaryLeaves = append(c.batchPrimaryLeaves, primaryBatchLeaf{
 			resident:         storeio.ResidentPrimaryRoute{Ref: ref, Bucket: storeio.BucketID(bucketU)},
 			firstKey:         rows[0].Key,
@@ -513,8 +636,6 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		return ref, nil
 	}
 
-	// Render base+prospective rows for each touched leaf using a local scratch
-	// slice so multiple splits in the same wave never alias c.structuralRows.
 	for oldIdx := range oldCount {
 		var dl primaryTailSplitLeaf
 		if oldLineage != nil {
@@ -522,8 +643,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		} else {
 			sourceRank := -1
 			for r := range anchorCount {
-				rt, rOK := path.anchor.RouteAt(r, 0)
-				if rOK && rt.Bucket == source.leafRoute.Bucket {
+				if rt, rOK := path.anchor.RouteAt(r, 0); rOK && rt.Bucket == source.leafRoute.Bucket {
 					sourceRank = r
 					break
 				}
@@ -536,9 +656,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 			if !floorOK {
 				return stagedPrimaryBatch{}, errIndexedTailRetry
 			}
-			dl = primaryTailSplitLeaf{
-				localID: sourceLocal, localFloor: floor, zone: source.leafRoute.Zone,
-			}
+			dl = primaryTailSplitLeaf{localID: sourceLocal, localFloor: floor, zone: source.leafRoute.Zone}
 		}
 		pos := touchedByOldIdx[oldIdx]
 		if pos < 0 {
@@ -546,13 +664,11 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 			continue
 		}
 		tl := &origLeaves[pos]
-		var leafLease storeio.PageLease
-		var err error
+		acquireRef := tl.resident.Ref
 		if oldLineage != nil {
-			leafLease, err = c.cache.Acquire(dl.volatile)
-		} else {
-			leafLease, err = c.cache.Acquire(tl.resident.Ref)
+			acquireRef = dl.volatile
 		}
+		leafLease, err := c.cache.Acquire(acquireRef)
 		if err != nil {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
@@ -569,9 +685,6 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		}
 		var leftBasePage []byte
 		if !(absorbOverlay && oldLineage == nil) {
-			// Retain the leaf's pre-mutation page before releasing its lease
-			// so prepareLineageExactLocked diffs only changed rows instead of
-			// rebasing the whole bucket into the fixed-size exact overlay.
 			s.sibBase[oldIdx] = append(s.sibBase[oldIdx][:0], leafLease.Page()...)
 			leftBasePage = s.sibBase[oldIdx]
 		}
@@ -588,20 +701,13 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 			}
 		}
 		finalRows, _, mErr := c.mergePrimaryBatchLeafRows(bRows, tl, c.structuralRows[:0])
-		if mErr != nil {
+		if mErr != nil || len(finalRows) == 0 {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		c.structuralRows = finalRows
-		if len(finalRows) == 0 {
-			return stagedPrimaryBatch{}, errIndexedTailRetry
-		}
 		totalDocDelta += len(finalRows) - len(bRows)
-		oldRef := tl.resident.Ref
-		if oldLineage != nil {
-			oldRef = dl.volatile
-		}
-		if oldRef != (storeio.PageRef{}) {
-			s.retired[retiredN] = oldRef
+		if acquireRef != (storeio.PageRef{}) {
+			s.retired[retiredN] = acquireRef
 			retiredN++
 		}
 
@@ -615,7 +721,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 			if preserveSlots {
 				assignStableLineageSlots(bRows, finalRows)
 			}
-			ref, eErr := encodeOne(leftBucketU, finalRows, len(newLeaves), preserveSlots)
+			ref, eErr := appendLeaf(leftBucketU, finalRows, len(newLeaves), preserveSlots)
 			if eErr != nil {
 				if !errors.Is(eErr, storeio.ErrCommonPrimaryLeafFull) {
 					return stagedPrimaryBatch{}, errIndexedTailRetry
@@ -641,17 +747,16 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		if mid <= 0 || mid >= len(finalRows) || mid > storeio.CommonPrimaryLeafWideSlots {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
-		rightLocalID, idOK := allocRightLocal()
+		rightLocalID, idOK := allocNextTabletLocal(&allUsed)
 		if !idOK {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
-		rightFloorBuf := takeExtraFence(len(finalRows[mid].Key))
-		rightFloor, fErr := storeio.ShortestPrimaryFence(rightFloorBuf, finalRows[mid-1].Key, finalRows[mid].Key)
+		usedCount++
+		rightFloor, fErr := storeio.ShortestPrimaryFence(takeExtraFence(len(finalRows[mid].Key)), finalRows[mid-1].Key, finalRows[mid].Key)
 		if fErr != nil || bytes.Compare(dl.localFloor, rightFloor) >= 0 {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
-		if oldLineage != nil && oldIdx+1 < oldCount &&
-			bytes.Compare(rightFloor, oldLineage.leaves[oldIdx+1].localFloor) >= 0 {
+		if oldLineage != nil && oldIdx+1 < oldCount && bytes.Compare(rightFloor, oldLineage.leaves[oldIdx+1].localFloor) >= 0 {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		rightBucketU, rOK := storeio.MakeTabletLocalIdentityBucket(tabletID, uint32(rightLocalID))
@@ -663,24 +768,22 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		if preserveLeft {
 			assignStableLineageSlots(bRows, finalRows[:mid])
 		}
-		leftRef, lErr := encodeOne(leftBucketU, finalRows[:mid], len(newLeaves), preserveLeft)
+		leftRef, lErr := appendLeaf(leftBucketU, finalRows[:mid], len(newLeaves), preserveLeft)
 		if lErr != nil {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		rightLeafPos := len(c.batchPrimaryLeaves)
-		rightRef, rErr := encodeOne(rightBucketU, finalRows[mid:], len(newLeaves)+1, false)
+		rightRef, rErr := appendLeaf(rightBucketU, finalRows[mid:], len(newLeaves)+1, false)
 		if rErr != nil {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		c.batchPrimaryLeaves[leftLeafPos].basePage = leftBasePage
 		freshMask |= uint64(1) << uint(rightLeafPos)
-		newLeaves = append(newLeaves, primaryTailSplitLeaf{
-			localID: dl.localID, localFloor: dl.localFloor, zone: dl.zone, volatile: leftRef,
-		})
-		newLeaves = append(newLeaves, primaryTailSplitLeaf{
-			localID: rightLocalID, localFloor: rightFloor, volatile: rightRef,
-		})
-		splits[splitsN] = pendingRouterSplit{
+		newLeaves = append(newLeaves,
+			primaryTailSplitLeaf{localID: dl.localID, localFloor: dl.localFloor, zone: dl.zone, volatile: leftRef},
+			primaryTailSplitLeaf{localID: rightLocalID, localFloor: rightFloor, volatile: rightRef},
+		)
+		splits[splitsN] = pendingLineageRouterSplit{
 			oldBucket: storeio.BucketID(leftBucketU), leftRef: leftRef,
 			rightBucket: storeio.BucketID(rightBucketU), rightFloor: rightFloor, rightRef: rightRef,
 		}
@@ -692,6 +795,29 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	}
 	c.batchPrimaryFileEnd = running
 
+	return c.finishMultiLeafLineageSplitLocked(
+		state, router, &path, source, tabletID, lineage, newLeaves,
+		splits[:splitsN], addedFenceBytes, totalDocDelta,
+		s, retiredN, updatedN, nextExtraFenceUsed, freshMask, generation,
+	)
+}
+
+func (c *Table) finishMultiLeafLineageSplitLocked(
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	path *filePrimaryMutationPath,
+	source filePrimaryPendingParent,
+	tabletID uint32,
+	lineage *primaryTailSplitLineage,
+	newLeaves []primaryTailSplitLeaf,
+	splits []pendingLineageRouterSplit,
+	addedFenceBytes uint64,
+	totalDocDelta int,
+	s *indexedTailScratch,
+	retiredN, updatedN, nextExtraFenceUsed int,
+	freshMask uint64,
+	generation uint64,
+) (stagedPrimaryBatch, error) {
 	var rightFencesBuf [indexedTailLimit][]byte
 	rightFences := rightFencesBuf[:len(newLeaves)-1]
 	for i := 1; i < len(newLeaves); i++ {
@@ -704,7 +830,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	if _, ok := c.primaryTailFoldResourceCharge(len(newLeaves)); !ok {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
-	routerWorstCase, rwOK := router.SplitLeafPartitionAllocationUpperBound(1+splitsN, int(addedFenceBytes))
+	routerWorstCase, rwOK := router.SplitLeafPartitionAllocationUpperBound(1+len(splits), int(addedFenceBytes))
 	if !rwOK {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
@@ -719,141 +845,31 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	}
 	lineage.chargedBytes = metadata
 	lineage.peakChargedBytes = metadata
-
 	nextDocumentCount, docOK := fileLogicalDocumentCount(state.root.DocumentCount, totalDocDelta)
 	if !docOK {
 		return stagedPrimaryBatch{}, storeio.ErrInvalidWrite
 	}
-	extra, extraOK := c.primaryTailSplitAdmissionCharge(lineage, routerWorstCase)
-	if !extraOK {
-		return stagedPrimaryBatch{}, errIndexedTailRetry
-	}
 	stage := &s.stage
-	*stage = primaryTailSplitStage{}
-	stage.nextLineage = lineage
-	stage.nextFileEnd = c.batchPrimaryFileEnd
-	stage.nextLogicalID = c.batchPrimaryNextLogicalID
-	stage.nextDocumentCount = nextDocumentCount
-	stage.documentCountDelta = totalDocDelta
-	stage.routerWorstCaseBytes = routerWorstCase
-	stage.routerRetireBytes = uint64(router.ResidentBytes())
-	stage.retireAtPublish = s.retired[:retiredN]
-	stage.nextExtraFenceUsed = nextExtraFenceUsed
-	stage.reservationBytes, extraOK = c.primaryTailBatchReservationBytes(extra)
-	if !extraOK {
-		return stagedPrimaryBatch{}, errIndexedTailRetry
+	*stage = primaryTailSplitStage{
+		nextLineage:          lineage,
+		nextFileEnd:          c.batchPrimaryFileEnd,
+		nextLogicalID:        c.batchPrimaryNextLogicalID,
+		nextDocumentCount:    nextDocumentCount,
+		documentCountDelta:   totalDocDelta,
+		routerWorstCaseBytes: routerWorstCase,
+		routerRetireBytes:    uint64(router.ResidentBytes()),
+		retireAtPublish:      s.retired[:retiredN],
+		nextExtraFenceUsed:   nextExtraFenceUsed,
 	}
-	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(false, extra, false); err != nil {
+	if _, err := c.chargeAndReserveTailStageLocked(lineage, stage, routerWorstCase, 0, false); err != nil {
 		if errors.Is(err, ErrCheckpointGroupPressure) || errors.Is(err, storeio.ErrPageCachePinned) {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		return stagedPrimaryBatch{}, err
 	}
-	stage.routerRetiredNextBytes, extraOK = primaryTailAddCharge(
-		c.primaryTailRetiredRouterBytes.Load(), stage.routerRetireBytes,
-	)
-	if !extraOK || !c.recordPrimaryTailAdmissionPeak(stage.reservationBytes) {
+	nextRouter, sErr := spliceMultiSplitRouter(router, tabletID, source.leafRoute.Bucket, splits, generation)
+	if sErr != nil {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
-	}
-	var nextRouter *storeio.ResidentPrimaryRouter
-	if splitsN == 1 {
-		sp := &splits[0]
-		sel, selOK := router.ResolveBucketID(sp.oldBucket)
-		if !selOK {
-			return stagedPrimaryBatch{}, errIndexedTailRetry
-		}
-		var sErr error
-		nextRouter, sErr = router.SplitLeaf(
-			sel, sp.leftRef, sp.rightBucket, sp.rightFloor, sp.rightRef, generation,
-		)
-		if sErr != nil {
-			return stagedPrimaryBatch{}, errIndexedTailRetry
-		}
-	} else {
-		// SplitLeaf advances the returned router's generation to `generation`
-		// and rejects a second call at the same generation, so multi-split
-		// waves splice the whole tablet atomically via ReplaceTablets.
-		srcRoute, srcOK := router.ResolveBucketID(source.leafRoute.Bucket)
-		if !srcOK {
-			return stagedPrimaryBatch{}, errIndexedTailRetry
-		}
-		startRank := srcRoute.Rank()
-		for startRank > 0 {
-			prev, pOK := router.RouteAtRank(startRank - 1)
-			if !pOK {
-				break
-			}
-			tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(prev.Bucket))
-			if !tOK || tid != tabletID {
-				break
-			}
-			startRank--
-		}
-		endRank := srcRoute.Rank()
-		totalLen := router.Len()
-		for endRank+1 < totalLen {
-			nxt, nOK := router.RouteAtRank(endRank + 1)
-			if !nOK {
-				break
-			}
-			tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(nxt.Bucket))
-			if !tOK || tid != tabletID {
-				break
-			}
-			endRank++
-		}
-		var leafStack [indexedTailLimit + 16]storeio.SegmentedTabletRouterLeaf
-		allLeaves := leafStack[:0]
-		for r := startRank; r <= endRank; r++ {
-			rt, rOK := router.RouteAtRank(r)
-			if !rOK {
-				return stagedPrimaryBatch{}, errIndexedTailRetry
-			}
-			_, curLocal, lOK := storeio.SplitTabletLocalIdentityBucket(uint32(rt.Bucket))
-			if !lOK {
-				return stagedPrimaryBatch{}, errIndexedTailRetry
-			}
-			var fence []byte
-			if r > startRank {
-				_, f, fOK := router.ResolveBucketFloor(rt.Bucket)
-				if !fOK {
-					return stagedPrimaryBatch{}, errIndexedTailRetry
-				}
-				fence = f
-			}
-			var matched *pendingRouterSplit
-			for i := range splitsN {
-				if splits[i].oldBucket == rt.Bucket {
-					matched = &splits[i]
-					break
-				}
-			}
-			if matched != nil {
-				_, rightLocal, rlOK := storeio.SplitTabletLocalIdentityBucket(uint32(matched.rightBucket))
-				if !rlOK {
-					return stagedPrimaryBatch{}, errIndexedTailRetry
-				}
-				allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(curLocal), Fence: fence, Ref: matched.leftRef,
-				})
-				allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(rightLocal), Fence: matched.rightFloor, Ref: matched.rightRef,
-				})
-			} else {
-				allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(curLocal), Fence: fence, Ref: rt.Ref,
-				})
-			}
-		}
-		var sErr error
-		nextRouter, sErr = router.ReplaceTablets(
-			tabletID,
-			[]storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: allLeaves}},
-			generation,
-		)
-		if sErr != nil {
-			return stagedPrimaryBatch{}, errIndexedTailRetry
-		}
 	}
 	actualRouterBytes := uint64(nextRouter.ResidentBytes())
 	if actualRouterBytes > routerWorstCase {
@@ -878,23 +894,5 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	if pressure {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
-	c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
-	if err := c.admitPrimaryBatchOverflow(); err != nil {
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		c.unadmitPrimaryBatchLeaves()
-		return stagedPrimaryBatch{}, err
-	}
-	if err := c.admitPrimaryBatchLeaves(); err != nil {
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		c.unadmitPrimaryBatchLeaves()
-		return stagedPrimaryBatch{}, err
-	}
-	_ = prefixCount
-	return stagedPrimaryBatch{
-		state:         state,
-		generation:    generation,
-		preparedExact: preparedExact,
-		tailSplit:     stage,
-		live:          true,
-	}, nil
+	return c.admitAndFinishBatchLeaves(state, generation, preparedExact, stage)
 }

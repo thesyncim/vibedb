@@ -275,26 +275,44 @@ func (a *ReplicatedApply) ReplicatedSchemaCatalogCASDigest(
 // command only when its target catalog is the currently durable catalog. This
 // settles activation after a process crash without trusting retained CLI
 // identity files or controller memory.
+func openReplicatedSchemaActivation(
+	path string,
+) (absolute string, record replicatedSchemaActivation, transition replicatedstate.SchemaTransitionView, found bool, err error) {
+	absolute, err = canonicalCatalogPath(path)
+	if err != nil {
+		return "", record, transition, false, err
+	}
+	record, found, err = readReplicatedSchemaActivation(absolute + ".tables")
+	if err != nil || !found {
+		return absolute, record, transition, found, err
+	}
+	transition, err = replicatedstate.OpenSchemaTransition(record.command)
+	if err != nil {
+		return absolute, record, transition, false, err
+	}
+	return absolute, record, transition, true, nil
+}
+
+func readValidatedSchemaCatalogImage(path string) ([]byte, ReplicatedSchemaCatalogImage, error) {
+	raw, found, err := readCatalogFile(path)
+	if err != nil || !found {
+		return nil, ReplicatedSchemaCatalogImage{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+	}
+	image, err := ValidateReplicatedSchemaCatalogImage(raw)
+	if err != nil {
+		return nil, ReplicatedSchemaCatalogImage{}, err
+	}
+	return raw, image, nil
+}
+
 func ObservePublishedReplicatedSchemaTransition(
 	path string,
 ) (replicatedstate.SchemaTransitionView, bool, error) {
-	absolute, err := canonicalCatalogPath(path)
-	if err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
-	}
-	record, found, err := readReplicatedSchemaActivation(absolute + ".tables")
+	absolute, record, transition, found, err := openReplicatedSchemaActivation(path)
 	if err != nil || !found {
 		return replicatedstate.SchemaTransitionView{}, found, err
 	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
-	if err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
-	}
-	raw, found, err := readCatalogFile(absolute)
-	if err != nil || !found {
-		return replicatedstate.SchemaTransitionView{}, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
+	_, image, err := readValidatedSchemaCatalogImage(absolute)
 	if err != nil {
 		return replicatedstate.SchemaTransitionView{}, false, err
 	}
@@ -325,17 +343,9 @@ func ObservePublishedReplicatedSchemaTransition(
 func ObservePersistedReplicatedSchemaTransition(
 	path string,
 ) (replicatedstate.SchemaTransitionView, bool, error) {
-	absolute, err := canonicalCatalogPath(path)
-	if err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
-	}
-	record, found, err := readReplicatedSchemaActivation(absolute + ".tables")
+	absolute, record, transition, found, err := openReplicatedSchemaActivation(path)
 	if err != nil || !found {
 		return replicatedstate.SchemaTransitionView{}, found, err
-	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
-	if err != nil {
-		return replicatedstate.SchemaTransitionView{}, false, err
 	}
 	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
 	lineageSelected := false

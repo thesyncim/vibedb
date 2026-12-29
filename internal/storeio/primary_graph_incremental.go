@@ -200,128 +200,19 @@ func stagePrimaryTabletWindow(
 		return primaryCatalogChild{}, err
 	}
 	layout.fillOrderedLocators(locatorEntries)
-	pageCount := layout.PageCount()
-	if contiguous, ok := sink.(interface{ EnsureContiguousBuildBytes(uint64) error }); ok {
-		need := uint64(pageCount)*uint64(SegmentedTabletRouterAnchorPageBytes) +
-			uint64(GlobalTabletCatalogLocatorBytes) +
-			uint64(GlobalTabletCatalogTabletBytes)
-		if err := contiguous.EnsureContiguousBuildBytes(need); err != nil {
-			return primaryCatalogChild{}, err
-		}
-	}
-	anchorPages := make([]PrimaryGraphBuildPage, pageCount)
-	anchorRefs := make([]PageRef, pageCount)
-	for pageID := range pageCount {
-		logicalID, ok := GlobalTabletCatalogAnchorLogicalID(tabletID, uint8(pageID))
-		if !ok {
-			return primaryCatalogChild{}, fmt.Errorf(
-				"%w: incremental primary anchor ID", ErrInvalidWrite,
-			)
-		}
-		page, err := sink.AllocatePage(
-			PagePrimaryAnchor, SegmentedTabletRouterAnchorPageBytes, logicalID,
-		)
-		if err != nil {
-			return primaryCatalogChild{}, err
-		}
-		anchorPages[pageID], anchorRefs[pageID] = page, page.Ref()
-	}
-	locatorLogical, ok := GlobalTabletCatalogLocatorLogicalID(tabletID)
-	if !ok {
-		return primaryCatalogChild{}, fmt.Errorf(
-			"%w: incremental primary locator ID", ErrInvalidWrite,
-		)
-	}
-	locatorPage, err := sink.AllocatePage(
-		PagePrimaryLocator, GlobalTabletCatalogLocatorBytes, locatorLogical,
-	)
+	routeRef, err := layout.stagePrimaryTablet(sink, tabletID, locatorEntries)
 	if err != nil {
 		return primaryCatalogChild{}, err
 	}
-	routeLogical, ok := GlobalTabletCatalogTabletRootLogicalID(tabletID)
-	if !ok {
-		return primaryCatalogChild{}, fmt.Errorf(
-			"%w: incremental primary route ID", ErrInvalidWrite,
-		)
-	}
-	routePage, err := sink.AllocatePage(
-		PageTabletRoute, GlobalTabletCatalogTabletBytes, routeLogical,
-	)
-	if err != nil {
-		return primaryCatalogChild{}, err
-	}
-
-	rawRoot := make([]byte, SegmentedTabletRouterRootBytes)
-	rawLocator := make([]byte, SegmentedTabletRouterLocatorBytes)
-	rawAnchors := make([]byte, pageCount*SegmentedTabletRouterAnchorPageBytes)
-	header := SegmentedTabletRouterHeader{
-		StoreID: sink.StoreIdentity(), TabletID: tabletID,
-		Generation: sink.BuildGeneration(),
-		AnchorKind: PagePrimaryAnchor, LeafKind: PagePrimaryLeaf,
-	}
-	if _, _, _, _, err := layout.Encode(
-		rawRoot, rawLocator, rawAnchors, header, anchorRefs,
-	); err != nil {
-		return primaryCatalogChild{}, err
-	}
-	for pageID := range anchorPages {
-		start := pageID * SegmentedTabletRouterAnchorPageBytes
-		copy(
-			anchorPages[pageID].Bytes(),
-			rawAnchors[start:start+SegmentedTabletRouterAnchorPageBytes],
-		)
-		if err := anchorPages[pageID].Stage(); err != nil {
-			return primaryCatalogChild{}, err
-		}
-	}
-
-	bounds := primaryCatalogBounds(sink)
-	if _, err := EncodeGlobalTabletCatalogLocator(
-		locatorPage.Bytes(),
-		PageHeader{
-			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-			LogicalID: locatorLogical, PageSize: GlobalTabletCatalogLocatorBytes,
-			PayloadLength: GlobalTabletCatalogLocatorHeader +
-				globalTabletCatalogPackedBytes,
-			Kind: PagePrimaryLocator,
-		},
-		bounds, tabletID, sink.BuildGeneration(), locatorEntries,
-	); err != nil {
-		return primaryCatalogChild{}, err
-	}
-	if err := locatorPage.Stage(); err != nil {
-		return primaryCatalogChild{}, err
-	}
-	if _, err := EncodeGlobalTabletCatalogTabletRoot(
-		routePage.Bytes(),
-		PageHeader{
-			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-			LogicalID: routeLogical, PageSize: GlobalTabletCatalogTabletBytes,
-			PayloadLength: GlobalTabletCatalogRootHeader +
-				SegmentedTabletRouterRootBytes,
-			Kind: PageTabletRoute,
-		},
-		bounds, locatorPage.Ref(), rawRoot,
-	); err != nil {
-		return primaryCatalogChild{}, err
-	}
-	if err := routePage.Stage(); err != nil {
-		return primaryCatalogChild{}, err
-	}
-
 	var floor []byte
 	if tabletID != 0 {
 		floor = make([]byte, len(leaves[0].firstKey))
-		floor, err = ShortestPrimaryFence(
-			floor, previousTabletMax, leaves[0].firstKey,
-		)
+		floor, err = ShortestPrimaryFence(floor, previousTabletMax, leaves[0].firstKey)
 		if err != nil {
 			return primaryCatalogChild{}, err
 		}
 	}
-	return primaryCatalogChild{
-		floor: floor, id: tabletID, ref: routePage.Ref(),
-	}, nil
+	return primaryCatalogChild{floor: floor, id: tabletID, ref: routeRef}, nil
 }
 
 func stagePrimaryCatalogWindow(
@@ -549,13 +440,8 @@ func (b *PrimaryGraphStreamBuilder) StageWindow(
 func NewPrimaryGraphCatalogFolder(
 	sink PrimaryGraphBuildSink,
 ) (*PrimaryGraphCatalogFolder, error) {
-	leafFanout := GlobalTabletCatalogWorstCaseFanout(
-		GlobalTabletCatalogNodeBytes, CommonPrimaryLeafMaxKeyBytes,
-	)
-	rootFanout := GlobalTabletCatalogWorstCaseFanout(
-		GlobalTabletCatalogRootBytes, CommonPrimaryLeafMaxKeyBytes,
-	)
-	if sink == nil || leafFanout == 0 || rootFanout == 0 {
+	leafFanout, rootFanout, err := primaryCatalogFanouts()
+	if sink == nil || err != nil {
 		return nil, fmt.Errorf("%w: incremental primary catalog", ErrInvalidWrite)
 	}
 	return &PrimaryGraphCatalogFolder{
@@ -685,30 +571,5 @@ func (f *PrimaryGraphCatalogFolder) Finish() (PageRef, error) {
 			"%w: incremental primary root children", ErrInvalidWrite,
 		)
 	}
-	page, err := f.sink.AllocatePage(
-		PagePrimaryCatalog, primaryCatalogRootExtent(len(rootChildren)),
-		GlobalTabletCatalogRootLogicalID,
-	)
-	if err != nil {
-		return PageRef{}, err
-	}
-	var entriesStack [16]GlobalTabletCatalogNodeEntry
-	if _, err := EncodeGlobalTabletCatalogNode(
-		page.Bytes(),
-		GlobalTabletCatalogNodeHeader{
-			StoreID: f.sink.StoreIdentity(), Generation: f.sink.BuildGeneration(),
-			LogicalID: GlobalTabletCatalogRootLogicalID,
-			Level:     GlobalTabletCatalogRoot, RootChildLevel: rootChildLevel,
-			Kind: PagePrimaryCatalog, ChildKind: PagePrimaryCatalog,
-			ChildLength: GlobalTabletCatalogNodeBytes,
-			Bounds:      primaryCatalogBounds(f.sink),
-		},
-		primaryCatalogEntriesInto(entriesStack[:0], rootChildren),
-	); err != nil {
-		return PageRef{}, err
-	}
-	if err := page.Stage(); err != nil {
-		return PageRef{}, err
-	}
-	return page.Ref(), nil
+	return stagePrimaryCatalogRoot(f.sink, rootChildLevel, rootChildren)
 }

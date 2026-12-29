@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	slt "github.com/thesyncim/vibedb/internal/sqllogictest"
+	slt "github.com/thesyncim/vibedb/bench/competitive/sqlitecheck/sqllogictest"
 	"github.com/thesyncim/vibedb/sql/driver"
 	_ "modernc.org/sqlite"
 )

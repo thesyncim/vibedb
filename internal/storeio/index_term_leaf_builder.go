@@ -401,52 +401,48 @@ func (s *IndexTermLeafBuilder) resetUses(totalPostings int) {
 	s.uses = s.uses[:0]
 }
 
+func (s *IndexTermLeafBuilder) findUse(
+	terms []IndexTermLeafTerm, posting *indexTermLeafDerivedPosting,
+) (uint64, int32) {
+	mask := uint64(len(s.useTable) - 1)
+	for at := posting.payloadHash & mask; ; at = (at + 1) & mask {
+		index := s.useTable[at]
+		if index < 0 {
+			return at, -1
+		}
+		use := &s.uses[index]
+		if use.hash == posting.payloadHash &&
+			indexTermLeafPayloadIdentityEqual(terms, &s.postings[use.first], posting) {
+			return at, index
+		}
+	}
+}
+
 // countUse records one dictionary-eligible payload occurrence, resolving
 // hash collisions by full identity comparison against the representative
 // posting already in the slab.
 func (s *IndexTermLeafBuilder) countUse(
 	terms []IndexTermLeafTerm, posting *indexTermLeafDerivedPosting, slabIndex int32,
 ) {
-	mask := uint64(len(s.useTable) - 1)
-	for at := posting.payloadHash & mask; ; at = (at + 1) & mask {
-		index := s.useTable[at]
-		if index < 0 {
-			s.useTable[at] = int32(len(s.uses))
-			s.uses = append(s.uses, indexTermLeafPayloadUse{
-				hash: posting.payloadHash, first: slabIndex, uses: 1,
-			})
-			return
-		}
-		use := &s.uses[index]
-		if use.hash == posting.payloadHash &&
-			indexTermLeafPayloadIdentityEqual(
-				terms, &s.postings[use.first], posting,
-			) {
-			use.uses++
-			return
-		}
+	at, index := s.findUse(terms, posting)
+	if index < 0 {
+		s.useTable[at] = int32(len(s.uses))
+		s.uses = append(s.uses, indexTermLeafPayloadUse{
+			hash: posting.payloadHash, first: slabIndex, uses: 1,
+		})
+		return
 	}
+	s.uses[index].uses++
 }
 
 func (s *IndexTermLeafBuilder) lookupUse(
 	terms []IndexTermLeafTerm, posting *indexTermLeafDerivedPosting,
 ) *indexTermLeafPayloadUse {
-	mask := uint64(len(s.useTable) - 1)
-	for at := posting.payloadHash & mask; ; at = (at + 1) & mask {
-		index := s.useTable[at]
-		if index < 0 {
-			// Unreachable by construction: every eligible posting was
-			// counted in the first pass.
-			return &indexTermLeafPayloadUse{}
-		}
-		use := &s.uses[index]
-		if use.hash == posting.payloadHash &&
-			indexTermLeafPayloadIdentityEqual(
-				terms, &s.postings[use.first], posting,
-			) {
-			return use
-		}
+	_, index := s.findUse(terms, posting)
+	if index < 0 {
+		return &indexTermLeafPayloadUse{}
 	}
+	return &s.uses[index]
 }
 
 // reset clears borrowed keys, posting slices and dictionary payloads even

@@ -15,8 +15,8 @@ func naiveWindowExtreme(vals []int64, valid []bool, frame windowRowsFrame, isMax
 	out = make([]int64, n)
 	outOK = make([]bool, n)
 	for pos := range n {
-		lo := resolveWindowStart(frame.start, pos, n)
-		hi := resolveWindowEnd(frame.end, pos, n)
+		lo := resolveWindowBoundIndex(frame.start, pos, n, false)
+		hi := resolveWindowBoundIndex(frame.end, pos, n, true)
 		if hi < lo {
 			hi = lo
 		}

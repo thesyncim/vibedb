@@ -58,8 +58,7 @@ type leafSplit struct {
 func (c *Table) splitFullLeavesLocked(batch *WriteBatch) (retry bool, err error) {
 	if c == nil || batch == nil || !c.splitsLeavesInMemory() || c.cache == nil ||
 		!c.canFoldInPartsLocked() ||
-		len(c.primaryPendingParents) != 0 || len(c.primaryPendingOverflowRetire) != 0 ||
-		len(c.primaryMutationAdmitted) != 0 || len(c.batchPrimaryAdmitted) != 0 {
+		len(c.primaryPendingParents) != 0 || !c.batchAdmissionSlicesClean() {
 		return false, nil
 	}
 	overlay := c.overlay()

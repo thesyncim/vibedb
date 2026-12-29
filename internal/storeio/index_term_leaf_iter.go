@@ -5,6 +5,33 @@ import (
 	"math/bits"
 )
 
+func rowToPostingMask(row int) TermPostingMask {
+	return TermPostingMask{Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63)}
+}
+
+func decodeMaskRecord(b []byte) TermPostingMask {
+	return TermPostingMask{Chunk: b[0], Bits: binary.LittleEndian.Uint64(b[1:9])}
+}
+
+func decodeDirectBlockHeader(encoded []byte, pos, dictAt int) (kind byte, tile uint32, nextPos int, chunk uint8, row uint16, mask uint64) {
+	kind = encoded[pos]
+	base, n := trustedTermPostingUvarint(encoded[pos+1 : dictAt])
+	tile = uint32(base)
+	nextPos = pos + 1 + n
+	switch kind {
+	case indexTermLeafDirect1SameRow:
+		row = binary.LittleEndian.Uint16(encoded[nextPos : nextPos+2])
+	case indexTermLeafDirectN1SameChunk:
+		chunk = encoded[nextPos]
+		nextPos++
+		nextPos += indexTermLeafAlign8Padding(nextPos)
+	case indexTermLeafDirectN1SameMask:
+		chunk = encoded[nextPos]
+		mask = binary.LittleEndian.Uint64(encoded[nextPos+1 : nextPos+9])
+	}
+	return kind, tile, nextPos, chunk, row, mask
+}
+
 // Len returns how many terms are left.
 func (it *IndexTermLeafIterator) Len() int { return int(it.end - it.next) }
 
@@ -30,21 +57,7 @@ func (it *IndexTermLeafIterator) Next() (
 			it.denseRadix = it.leaf.encoded[22]
 			it.denseBitmap = it.leaf.encoded[23] != 0
 		} else {
-			if it.denseRadix == 0 {
-				copy(it.key[it.densePrefix:], it.leaf.denseMiddle(index))
-			} else {
-				start := indexTermLeafHeaderBytes + int(it.prevLen)
-				ordinal := uint32(index)
-				if it.denseBitmap {
-					ordinal = denseSelect(it.leaf.encoded[start+int(it.denseRadix):it.leaf.postingAt], index)
-				}
-				x := binary.LittleEndian.Uint32(it.leaf.encoded[24:]) + ordinal
-				radix := uint32(it.denseRadix)
-				for i := int(it.densePrefix) + int(it.denseMidLen) - 1; i >= int(it.densePrefix); i-- {
-					it.key[i] = it.leaf.encoded[start+int(x%radix)]
-					x /= radix
-				}
-			}
+			it.leaf.fillDenseMiddle(it.key[:it.prevLen], index, int(it.densePrefix), int(it.denseMidLen), it.denseRadix, it.denseBitmap)
 			key = it.key[:it.prevLen]
 		}
 		it.next++
@@ -186,17 +199,12 @@ func (it *IndexTermLeafDirectBlockIterator) Next() (
 		tile := it.tile
 		it.tile++
 		it.remaining--
-		return tile, TermPostingMask{
-			Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-		}, true
+		return tile, rowToPostingMask(row), true
 	case indexTermLeafDirect1SameRow:
-		row := int(it.row)
 		tile := it.tile
 		it.tile++
 		it.remaining--
-		return tile, TermPostingMask{
-			Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-		}, true
+		return tile, rowToPostingMask(int(it.row)), true
 	case indexTermLeafDirectN1Contiguous:
 		record := it.payload[:9]
 		it.payload = it.payload[9:]
@@ -363,22 +371,8 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 			return tile, mask, true
 		}
 		if isIndexTermLeafDirectBlock(kind) {
-			base, n := trustedTermPostingUvarint(
-				it.leaf.encoded[position+1 : int(it.leaf.dictionaryAt)],
-			)
-			it.sequenceKind = kind
-			it.sequenceTile = uint32(base)
-			it.position = position + 1 + n
-			if kind == indexTermLeafDirect1SameRow {
-				it.sequenceRow = binary.LittleEndian.Uint16(
-					it.leaf.encoded[it.position : it.position+2],
-				)
-			} else if kind == indexTermLeafDirectN1SameMask {
-				it.sequenceChunk = it.leaf.encoded[it.position]
-				it.sequenceMask = binary.LittleEndian.Uint64(
-					it.leaf.encoded[it.position+1 : it.position+9],
-				)
-			}
+			it.sequenceKind, it.sequenceTile, it.position, it.sequenceChunk, it.sequenceRow, it.sequenceMask =
+				decodeDirectBlockHeader(it.leaf.encoded, position, int(it.leaf.dictionaryAt))
 			continue
 		}
 		if kind == indexTermLeafDirect1 || kind == indexTermLeafDirectN {
@@ -478,22 +472,8 @@ func (it *IndexTermLeafPostingIterator) Next() (
 	}
 	if it.sequenceKind == 0 &&
 		isIndexTermLeafDirectBlock(it.leaf.encoded[it.position]) {
-		base, n := trustedTermPostingUvarint(
-			it.leaf.encoded[it.position+1 : int(it.leaf.dictionaryAt)],
-		)
-		it.sequenceKind = it.leaf.encoded[it.position]
-		it.sequenceTile = uint32(base)
-		it.position += 1 + n
-		if it.sequenceKind == indexTermLeafDirect1SameRow {
-			it.sequenceRow = binary.LittleEndian.Uint16(
-				it.leaf.encoded[it.position : it.position+2],
-			)
-		} else if it.sequenceKind == indexTermLeafDirectN1SameMask {
-			it.sequenceChunk = it.leaf.encoded[it.position]
-			it.sequenceMask = binary.LittleEndian.Uint64(
-				it.leaf.encoded[it.position+1 : it.position+9],
-			)
-		}
+		it.sequenceKind, it.sequenceTile, it.position, it.sequenceChunk, it.sequenceRow, it.sequenceMask =
+			decodeDirectBlockHeader(it.leaf.encoded, it.position, int(it.leaf.dictionaryAt))
 	}
 	if it.sequenceKind != 0 {
 		result := IndexTermLeafPostingView{

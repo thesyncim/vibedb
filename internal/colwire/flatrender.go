@@ -16,32 +16,36 @@ type flatStep struct {
 	prevEnd int
 }
 
-// flatRender renders a column of JSON objects that all share one shape
-// (including nested single-shape objects) into a single pre-sized buffer.
-// It returns false if the column has multiple shapes, arrays, nulls, mixed
-// kinds, or could exceed limit.
-func (d *Decoder) flatRender(j *JSONColumn, out []query.Cell, limit int) bool {
-	n := len(out)
-	if n == 0 || j.n != n || j.text.n != 0 || len(j.used) != 1 {
-		return false
+func maxStringEndLen(ends []int64) int64 {
+	maxLen := int64(0)
+	prev := int64(0)
+	for _, e := range ends {
+		if l := e + 1 - prev; l > maxLen {
+			maxLen = l
+		}
+		prev = e
 	}
-	var stepBuf [16]flatStep
-	steps := stepBuf[:0]
+	return maxLen
+}
+
+func compileFlatSteps(j *JSONColumn, n int, stepBuf []flatStep, tail *[32]byte, plainRowMax bool) (nsteps, tailLen int, staticBytes, varBytes int64, ok bool) {
+	if n == 0 || j.n != n || j.text.n != 0 || len(j.used) != 1 {
+		return 0, 0, 0, 0, false
+	}
 	var pendingBuf [64]byte
 	pending := pendingBuf[:0]
-	var staticBytes int64
-	var varBytes int64
 
 	emitStep := func(mode uint8, col *View, varAdd int64) bool {
-		if len(pending) > 32 || len(steps) >= len(stepBuf) {
+		if len(pending) > 32 || nsteps >= len(stepBuf) {
 			return false
 		}
-		var st flatStep
+		st := &stepBuf[nsteps]
 		st.mode = mode
 		st.fragLen = uint8(len(pending))
 		copy(st.frag[:], pending)
 		st.view = col
-		steps = append(steps, st)
+		st.prevEnd = 0
+		nsteps++
 		staticBytes += int64(len(pending))
 		pending = pending[:0]
 		varBytes += varAdd
@@ -78,35 +82,31 @@ func (d *Decoder) flatRender(j *JSONColumn, out []query.Cell, limit int) bool {
 					return false
 				}
 			case renderBool:
-				if !emitStep(renderBool, col, int64(n)*5) {
+				if !emitStep(renderBool, col, flatVarBytes(5, n, plainRowMax)) {
 					return false
 				}
 			case renderInt:
-				if !emitStep(renderInt, col, int64(n)*20) {
+				if !emitStep(renderInt, col, flatVarBytes(20, n, plainRowMax)) {
 					return false
 				}
 			case renderDecimal:
-				if !emitStep(renderDecimal, col, int64(n)*42) {
+				if !emitStep(renderDecimal, col, flatVarBytes(42, n, plainRowMax)) {
 					return false
 				}
 			case renderFixed:
-				if !emitStep(renderFixed, col, int64(n)*int64(col.strs.stride+1)) {
+				if !emitStep(renderFixed, col, flatVarBytes(int64(col.strs.stride+1), n, plainRowMax)) {
 					return false
 				}
 			case renderDict:
-				maxLen := int64(0)
-				prev := int64(0)
-				for _, e := range col.strs.ends {
-					if l := e + 1 - prev; l > maxLen {
-						maxLen = l
-					}
-					prev = e
-				}
-				if !emitStep(renderDict, col, int64(n)*maxLen) {
+				if !emitStep(renderDict, col, flatVarBytes(maxStringEndLen(col.strs.ends), n, plainRowMax)) {
 					return false
 				}
 			case renderPlain:
-				if !emitStep(renderPlain, col, int64(len(col.strs.data))+int64(n)) {
+				add := maxStringEndLen(col.strs.ends)
+				if !plainRowMax {
+					add = int64(len(col.strs.data)) + int64(n)
+				}
+				if !emitStep(renderPlain, col, add) {
 					return false
 				}
 			default:
@@ -117,13 +117,122 @@ func (d *Decoder) flatRender(j *JSONColumn, out []query.Cell, limit int) bool {
 		return true
 	}
 
-	if !flatten(j, 0) || len(steps) == 0 || len(pending) > 32 {
-		return false
+	if !flatten(j, 0) || nsteps == 0 || len(pending) > 32 {
+		return 0, 0, 0, 0, false
 	}
-	var tail [32]byte
-	tailLen := len(pending)
+	tailLen = len(pending)
 	copy(tail[:], pending)
 	staticBytes += int64(tailLen)
+	return nsteps, tailLen, staticBytes, varBytes, true
+}
+
+func flatVarBytes(perRow int64, n int, plainRowMax bool) int64 {
+	if plainRowMax {
+		return perRow
+	}
+	return int64(n) * perRow
+}
+
+func renderFlatValue(dst []byte, mode uint8, v *View, idx, plainStart int) int {
+	switch mode {
+	case renderBool:
+		if v.bools[idx] != 0 {
+			*(*[4]byte)(dst[:4]) = [4]byte{'t', 'r', 'u', 'e'}
+			return 4
+		}
+		*(*[5]byte)(dst[:5]) = [5]byte{'f', 'a', 'l', 's', 'e'}
+		return 5
+	case renderInt:
+		return putInt(dst, v.ints[idx])
+	case renderDecimal:
+		return putDecimal(dst, v.mantissas[idx], int(v.scales[idx]))
+	case renderFixed:
+		stride := v.strs.stride
+		s := idx * stride
+		w := stride + 1
+		if w <= 32 && s+32 <= len(v.strs.data) {
+			*(*[32]byte)(dst[:32]) = *(*[32]byte)(v.strs.data[s:])
+		} else if w <= 64 && s+64 <= len(v.strs.data) {
+			*(*[64]byte)(dst[:64]) = *(*[64]byte)(v.strs.data[s:])
+		} else {
+			copy(dst, v.strs.data[s:s+w])
+		}
+		return w
+	case renderDict:
+		code := int(v.strs.codes[idx])
+		s := 0
+		if code > 0 {
+			s = int(v.strs.ends[code-1])
+		}
+		return copySrcFast(dst, v.strs.data, s, int(v.strs.ends[code])+1)
+	case renderPlain:
+		return copySrcFast(dst, v.strs.data, plainStart, int(v.strs.ends[idx])+1)
+	}
+	return 0
+}
+
+func renderFlatRow(buf []byte, steps []flatStep, tail *[32]byte, tailLen, i int) int {
+	pos := 0
+	for k := range steps {
+		st := &steps[k]
+		*(*[32]byte)(buf[pos : pos+32]) = st.frag
+		pos += int(st.fragLen)
+		v := st.view
+		switch st.mode {
+		case renderBool:
+			if v.bools[i] != 0 {
+				*(*[4]byte)(buf[pos : pos+4]) = [4]byte{'t', 'r', 'u', 'e'}
+				pos += 4
+			} else {
+				*(*[5]byte)(buf[pos : pos+5]) = [5]byte{'f', 'a', 'l', 's', 'e'}
+				pos += 5
+			}
+		case renderInt:
+			pos += putInt(buf[pos:], v.ints[i])
+		case renderDecimal:
+			pos += putDecimal(buf[pos:], v.mantissas[i], int(v.scales[i]))
+		case renderFixed:
+			stride := v.strs.stride
+			s := i * stride
+			w := stride + 1
+			if w <= 32 && s+32 <= len(v.strs.data) {
+				*(*[32]byte)(buf[pos : pos+32]) = *(*[32]byte)(v.strs.data[s:])
+			} else if w <= 64 && s+64 <= len(v.strs.data) {
+				*(*[64]byte)(buf[pos : pos+64]) = *(*[64]byte)(v.strs.data[s:])
+			} else {
+				copy(buf[pos:], v.strs.data[s:s+w])
+			}
+			pos += w
+		case renderDict:
+			code := int(v.strs.codes[i])
+			s := 0
+			if code > 0 {
+				s = int(v.strs.ends[code-1])
+			}
+			pos += copySrcFast(buf[pos:], v.strs.data, s, int(v.strs.ends[code])+1)
+		case renderPlain:
+			e := int(v.strs.ends[i])
+			pos += copySrcFast(buf[pos:], v.strs.data, st.prevEnd, e+1)
+			st.prevEnd = e
+		}
+	}
+	*(*[32]byte)(buf[pos : pos+32]) = *tail
+	return pos + tailLen
+}
+
+// flatRender renders a column of JSON objects that all share one shape
+// (including nested single-shape objects) into a single pre-sized buffer.
+// It returns false if the column has multiple shapes, arrays, nulls, mixed
+// kinds, or could exceed limit.
+func (d *Decoder) flatRender(j *JSONColumn, out []query.Cell, limit int) bool {
+	n := len(out)
+	var stepBuf [16]flatStep
+	var tail [32]byte
+	nsteps, tailLen, staticBytes, varBytes, ok := compileFlatSteps(j, n, stepBuf[:], &tail, false)
+	if !ok {
+		return false
+	}
+	steps := stepBuf[:nsteps]
 	// Extra 64 bytes slack allows safe inline fixed-width word copies at buf end.
 	maxTotal := staticBytes*int64(n) + varBytes
 	if maxTotal < 0 || maxTotal > int64(limit-len(d.text)) || maxTotal > int64(maxInt-64) {
@@ -136,52 +245,7 @@ func (d *Decoder) flatRender(j *JSONColumn, out []query.Cell, limit int) bool {
 	pos := 0
 	for i := range n {
 		start := pos
-		for k := range steps {
-			st := &steps[k]
-			*(*[32]byte)(buf[pos : pos+32]) = st.frag
-			pos += int(st.fragLen)
-			v := st.view
-			switch st.mode {
-			case renderBool:
-				if v.bools[i] != 0 {
-					*(*[4]byte)(buf[pos : pos+4]) = [4]byte{'t', 'r', 'u', 'e'}
-					pos += 4
-				} else {
-					*(*[5]byte)(buf[pos : pos+5]) = [5]byte{'f', 'a', 'l', 's', 'e'}
-					pos += 5
-				}
-			case renderInt:
-				pos += putInt(buf[pos:], v.ints[i])
-			case renderDecimal:
-				pos += putDecimal(buf[pos:], v.mantissas[i], int(v.scales[i]))
-			case renderFixed:
-				stride := v.strs.stride
-				s := i * stride
-				w := stride + 1
-				if w <= 32 && s+32 <= len(v.strs.data) {
-					*(*[32]byte)(buf[pos : pos+32]) = *(*[32]byte)(v.strs.data[s:])
-				} else if w <= 64 && s+64 <= len(v.strs.data) {
-					*(*[64]byte)(buf[pos : pos+64]) = *(*[64]byte)(v.strs.data[s:])
-				} else {
-					copy(buf[pos:], v.strs.data[s:s+w])
-				}
-				pos += w
-			case renderDict:
-				code := int(v.strs.codes[i])
-				s := 0
-				if code > 0 {
-					s = int(v.strs.ends[code-1])
-				}
-				e := int(v.strs.ends[code]) + 1
-				pos += copySrcFast(buf[pos:], v.strs.data, s, e)
-			case renderPlain:
-				e := int(v.strs.ends[i])
-				pos += copySrcFast(buf[pos:], v.strs.data, st.prevEnd, e+1)
-				st.prevEnd = e
-			}
-		}
-		*(*[32]byte)(buf[pos : pos+32]) = tail
-		pos += tailLen
+		pos += renderFlatRow(buf[pos:], steps, &tail, tailLen, i)
 		out[i] = query.JSONValueCell(buf[start:pos:pos])
 	}
 	d.text = d.text[:base+pos]

@@ -132,27 +132,12 @@ func (v *ColumnarPrimaryLeafView) FindKey(key []byte) (int, bool) {
 	if numBlocks*4 > len(data) {
 		return 0, false
 	}
-	loBlock, hiBlock := 0, numBlocks
-	for loBlock < hiBlock {
-		midBlock := int(uint(loBlock+hiBlock) >> 1)
-		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
-		if cursor < numBlocks*4 || cursor >= len(data) {
-			return 0, false
-		}
-		klen, n := binary.Uvarint(data[cursor:])
-		if n <= 0 || uint64(len(data)-cursor-n) < klen {
-			return 0, false
-		}
-		anchor := data[cursor+n : cursor+n+int(klen)]
-		cmp := bytes.Compare(anchor, key)
-		if cmp == 0 {
-			return midBlock * columnarKeyRestartInterval, true
-		}
-		if cmp < 0 {
-			loBlock = midBlock + 1
-		} else {
-			hiBlock = midBlock
-		}
+	loBlock, exact, ok := seekFrontBlock(data, 0, numBlocks, numBlocks*4, 0, key)
+	if !ok {
+		return 0, false
+	}
+	if exact {
+		return loBlock * columnarKeyRestartInterval, true
 	}
 	if loBlock == 0 {
 		return 0, false
@@ -163,18 +148,12 @@ func (v *ColumnarPrimaryLeafView) FindKey(key []byte) (int, bool) {
 	if rowStart+1 >= rowEnd {
 		return 0, false
 	}
-	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
-	if cursor < numBlocks*4 || cursor >= len(data) {
+	head, cursor, ok := readFrontBlockHeadChecked(data, block, numBlocks*4, CommonPrimaryLeafMaxKeyBytes)
+	if !ok {
 		return 0, false
 	}
-	klen, n := binary.Uvarint(data[cursor:])
-	if n <= 0 || klen > CommonPrimaryLeafMaxKeyBytes || uint64(len(data)-cursor-n) < klen {
-		return 0, false
-	}
-	cursor += n
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
-	candidate := append(scratch[:0], data[cursor:cursor+int(klen)]...)
-	cursor += int(klen)
+	candidate := append(scratch[:0], head...)
 	for row := rowStart + 1; row < rowEnd; row++ {
 		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(candidate))
 		if !ok {
@@ -215,21 +194,15 @@ func (v *ColumnarPrimaryLeafView) AppendKey(dst []byte, row int) ([]byte, bool) 
 	if numBlocks*4 > len(data) {
 		return dst, false
 	}
-	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
-	if cursor < numBlocks*4 || cursor >= len(data) {
+	head, cursor, ok := readFrontBlockHeadChecked(data, block, numBlocks*4, CommonPrimaryLeafMaxKeyBytes)
+	if !ok {
 		return dst, false
 	}
-	klen, n := binary.Uvarint(data[cursor:])
-	if n <= 0 || klen > CommonPrimaryLeafMaxKeyBytes || uint64(len(data)-cursor-n) < klen {
-		return dst, false
-	}
-	cursor += n
 	if row%columnarKeyRestartInterval == 0 {
-		return append(dst, data[cursor:cursor+int(klen)]...), true
+		return append(dst, head...), true
 	}
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
-	candidate := append(scratch[:0], data[cursor:cursor+int(klen)]...)
-	cursor += int(klen)
+	candidate := append(scratch[:0], head...)
 	rowStart := block * columnarKeyRestartInterval
 	for r := rowStart + 1; r <= row; r++ {
 		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(candidate))

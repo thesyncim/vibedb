@@ -81,11 +81,27 @@ func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesCached(
 	}
 	shape := stripe.rowShape(rank)
 	ordinal := stripe.shapeOrdinal(rank, shape)
-	if shape < 0 || shape >= inplaceCacheMaxShapes {
-		out, ok, err := stripe.collectInplaceColumnWritesAt(rank, shape, ordinal, value, builder, writes, valueBuf)
-		return out, rank + 1, ok, err
+	if shape < 0 {
+		return writes, rank + 1, false, nil
 	}
-	sc := &cache[shape]
+	var sc *inplaceShapeCache
+	if shape < inplaceCacheMaxShapes {
+		sc = &cache[shape]
+	} else {
+		var localCache inplaceShapeCache
+		return stripe.collectInplaceColumnWritesWithCache(rank, shape, ordinal, value, builder, &localCache, writes, valueBuf)
+	}
+	return stripe.collectInplaceColumnWritesWithCache(rank, shape, ordinal, value, builder, sc, writes, valueBuf)
+}
+
+func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesWithCache(
+	rank, shape, ordinal int,
+	value []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	sc *inplaceShapeCache,
+	writes []inplaceColumnWrite,
+	valueBuf []byte,
+) ([]inplaceColumnWrite, int, bool, error) {
 	if !stripe.loadInplaceShapeCache(shape, sc) || ordinal < 0 || ordinal >= sc.rows {
 		return writes, rank + 1, false, nil
 	}
@@ -93,13 +109,10 @@ func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesCached(
 	if canonErr != nil {
 		return writes, rank + 1, false, canonErr
 	}
-	if !canonOK {
+	if !canonOK || len(canonical.spans) != sc.numHoles {
 		return writes, rank + 1, false, nil
 	}
 	spans := canonical.spans
-	if len(spans) != sc.numHoles {
-		return writes, rank + 1, false, nil
-	}
 	var refInt [vccMaxRefHoles]int64
 	var refDict [vccMaxRefHoles]uint32
 	var refIntMask, refDictMask uint16
@@ -112,10 +125,7 @@ func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesCached(
 		if staticEnd < previousStatic || span.Start < previousCanonical ||
 			span.End < span.Start || int(staticEnd) > len(tpl.static) ||
 			int(span.End) > len(canonical.canonical) ||
-			!bytes.Equal(
-				tpl.static[previousStatic:staticEnd],
-				canonical.canonical[previousCanonical:span.Start],
-			) {
+			!bytes.Equal(tpl.static[previousStatic:staticEnd], canonical.canonical[previousCanonical:span.Start]) {
 			return writes, rank + 1, false, nil
 		}
 		hm := &sc.holes[hole]
@@ -136,181 +146,23 @@ func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesCached(
 			if !hm.ok {
 				return writes, rank + 1, false, nil
 			}
-			w, needsWrite, canPatch = stream.computeInplaceColumnWrite(
-				hm.dataOff, coord, newValue, valueBuf[:0],
-			)
+			w, needsWrite, canPatch = stream.computeInplaceColumnWrite(hm.dataOff, coord, newValue, valueBuf[:0])
 		}
-		if !canPatch {
+		if !canPatch || (needsWrite && hm.isRef) {
 			return writes, rank + 1, false, nil
 		}
 		if needsWrite {
-			if hm.isRef {
-				return writes, rank + 1, false, nil
-			}
 			writes = append(writes, w)
 		}
-		previousCanonical = span.End
-		previousStatic = staticEnd
+		previousCanonical, previousStatic = span.End, staticEnd
 	}
 	lastStatic := binary.LittleEndian.Uint32(tpl.ends[sc.numHoles*4:])
 	if lastStatic < previousStatic || int(lastStatic) != len(tpl.static) ||
 		int(previousCanonical) > len(canonical.canonical) ||
-		!bytes.Equal(
-			tpl.static[previousStatic:lastStatic],
-			canonical.canonical[previousCanonical:],
-		) {
+		!bytes.Equal(tpl.static[previousStatic:lastStatic], canonical.canonical[previousCanonical:]) {
 		return writes, rank + 1, false, nil
 	}
 	return writes, rank + 1, true, nil
-}
-
-func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesAt(
-	rank, shape, ordinal int,
-	value []byte,
-	builder *UnifiedPrimaryLeafBuilder,
-	writes []inplaceColumnWrite,
-	valueBuf []byte,
-) ([]inplaceColumnWrite, bool, error) {
-	payloadLen := len(stripe.payload)
-	entry, entryOK := stripe.shapeEntry(shape)
-	if !entryOK || ordinal < 0 || ordinal >= entry.rows {
-		return writes, false, nil
-	}
-	canonical, canonOK, canonErr := builder.canonicalSpanIndex(value)
-	if canonErr != nil {
-		return writes, false, canonErr
-	}
-	if !canonOK {
-		return writes, false, nil
-	}
-	spans := canonical.spans
-	if len(spans) != entry.template.holes {
-		return writes, false, nil
-	}
-	shapeOff := 0
-	if shape != 0 {
-		shapeOff = int(binary.LittleEndian.Uint32(stripe.shapeDir[(shape-1)*4:]))
-	}
-	if shapeOff < 0 || shapeOff+compactPrimaryShapeHeader > len(stripe.shapeData) {
-		return writes, false, nil
-	}
-	templateBytes := int(binary.LittleEndian.Uint32(stripe.shapeData[shapeOff+8:]))
-	streamBaseOff := stripe.shapeStart + shapeOff + compactPrimaryShapeHeader + templateBytes
-
-	previousCanonical, previousStatic := uint32(0), uint32(0)
-	hasVCC1Flag := stripe.payload[11]&compactPrimaryHasVCC1 != 0
-	var refUsedMask uint16
-	if hasVCC1Flag {
-		scanRaw := entry.streamRaw
-		for h := 0; h < entry.template.holes; h++ {
-			st, adm := admittedCompactStreamWithDict(scanRaw, stripe.dict)
-			if !adm {
-				return writes, false, nil
-			}
-			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-				minHdr := vccCrossDeltaHdrBytes
-				if st.kind == compactStreamCrossFD {
-					minHdr = vccCrossFDHdrBytes
-				}
-				if len(st.data) < minHdr {
-					return writes, false, nil
-				}
-				refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-				if refHole >= h || refHole >= vccMaxRefHoles {
-					return writes, false, nil
-				}
-				refUsedMask |= 1 << uint(refHole)
-			}
-			scanRaw = scanRaw[st.encoded:]
-		}
-	}
-	var refInt [vccMaxRefHoles]int64
-	var refDict [vccMaxRefHoles]uint32
-	var refIntMask, refDictMask uint16
-
-	streamRaw := entry.streamRaw
-	holeStreamOff := 0
-	for hole := 0; hole < entry.template.holes; hole++ {
-		staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
-		span := spans[hole]
-		if staticEnd < previousStatic || span.Start < previousCanonical ||
-			span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
-			int(span.End) > len(canonical.canonical) ||
-			!bytes.Equal(
-				entry.template.static[previousStatic:staticEnd],
-				canonical.canonical[previousCanonical:span.Start],
-			) {
-			return writes, false, nil
-		}
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, stripe.dict)
-		if !admitted {
-			return writes, false, nil
-		}
-		if !stream.matchesShapeRows(entry.rows, stripe.rows) {
-			return writes, false, nil
-		}
-		coord := stream.shapeCoordinate(rank, ordinal)
-		newValue := canonical.canonical[span.Start:span.End]
-		isRefHole := hasVCC1Flag && hole < vccMaxRefHoles && refUsedMask&(1<<uint(hole)) != 0
-		if isRefHole && !stream.recordVCCRef(hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
-			return writes, false, nil
-		}
-		var w inplaceColumnWrite
-		var needsWrite, canPatch bool
-		switch stream.kind {
-		case compactStreamCrossDelta:
-			if !hasVCC1Flag || len(stream.data) < vccCrossDeltaHdrBytes {
-				return writes, false, nil
-			}
-			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-			if refHole >= hole || !stream.checkVCCDepUnchanged(refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
-				return writes, false, nil
-			}
-			canPatch = true
-		case compactStreamCrossFD:
-			if !hasVCC1Flag || len(stream.data) < vccCrossFDHdrBytes {
-				return writes, false, nil
-			}
-			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-			if refHole >= hole || !stream.checkVCCDepUnchanged(refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
-				return writes, false, nil
-			}
-			canPatch = true
-		default:
-			streamDataOff := streamBaseOff + holeStreamOff +
-				compactStreamHeader + 2*stream.dictCount + len(stream.dictData)
-			if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
-				return writes, false, nil
-			}
-			w, needsWrite, canPatch = stream.computeInplaceColumnWrite(
-				streamDataOff, coord, newValue, valueBuf[:0],
-			)
-		}
-		if !canPatch {
-			return writes, false, nil
-		}
-		if needsWrite {
-			if isRefHole {
-				// Never mutate a hole referenced by any CrossDelta/CrossFD hole in place.
-				return writes, false, nil
-			}
-			writes = append(writes, w)
-		}
-		holeStreamOff += stream.encoded
-		streamRaw = streamRaw[stream.encoded:]
-		previousCanonical = span.End
-		previousStatic = staticEnd
-	}
-	lastStatic := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
-	if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
-		int(previousCanonical) > len(canonical.canonical) ||
-		!bytes.Equal(
-			entry.template.static[previousStatic:lastStatic],
-			canonical.canonical[previousCanonical:],
-		) {
-		return writes, false, nil
-	}
-	return writes, true, nil
 }
 
 func applyInplaceColumnWrites(

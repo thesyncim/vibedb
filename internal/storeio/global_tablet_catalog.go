@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"unsafe"
 )
 
 // The global tablet catalog closes the two durable routing links:
@@ -710,14 +709,4 @@ func globalTabletCatalogGet14(src []byte, localID uint16) uint16 {
 
 func globalTabletCatalogCorrupt(detail string) error {
 	return fmt.Errorf("%w: %s", ErrGlobalTabletCatalogCorrupt, detail)
-}
-
-func globalTabletCatalogSlicesOverlap(left, right []byte) bool {
-	if len(left) == 0 || len(right) == 0 {
-		return false
-	}
-	leftStart := uintptr(unsafe.Pointer(unsafe.SliceData(left)))
-	rightStart := uintptr(unsafe.Pointer(unsafe.SliceData(right)))
-	return leftStart < rightStart+uintptr(len(right)) &&
-		rightStart < leftStart+uintptr(len(left))
 }

@@ -80,6 +80,143 @@ func (o *primaryUnifiedOverlay) batchBucketSlotFast(
 // publishBatch. This is intentionally a separate implementation from
 // prepare: repeatedly calling the single-record method would reread the same
 // unpublished count and arena cursor and overwrite the first record.
+func (o *primaryUnifiedOverlay) validateBatchMutations(
+	mutations []primaryUnifiedOverlayBatchMutation,
+	used uint32,
+) error {
+	var needed uint64
+	for index := range mutations {
+		mutation := &mutations[index]
+		if len(mutation.key) == 0 ||
+			len(mutation.key) > int(^uint16(0)) ||
+			uint64(len(mutation.value)) > uint64(^uint32(0)) ||
+			mutation.kind != primaryUnifiedOverlayPut &&
+				mutation.kind != primaryUnifiedOverlayDelete ||
+			mutation.kind == primaryUnifiedOverlayPut && len(mutation.value) == 0 ||
+			mutation.kind == primaryUnifiedOverlayDelete && len(mutation.value) != 0 ||
+			int64(int32(mutation.rawDelta)) != int64(mutation.rawDelta) ||
+			mutation.countDelta < -1 || mutation.countDelta > 1 ||
+			mutation.fixedLeafBytes == 0 && mutation.leafPayload == 0 ||
+			mutation.leafPayload < 0 ||
+			mutation.fixedLeafBytes > o.maxLeafBytes {
+			return fmt.Errorf(
+				"%w: unified row overlay batch mutation", storeio.ErrInvalidWrite,
+			)
+		}
+		if needed > ^uint64(0)-uint64(len(mutation.key))-
+			uint64(len(mutation.value)) {
+			return storeio.ErrInvalidWrite
+		}
+		needed += uint64(len(mutation.key)) + uint64(len(mutation.value))
+	}
+	if uint64(used)+needed > uint64(len(o.arena)) {
+		return fmt.Errorf(
+			"%w: unified row overlay arena pressure", storeio.ErrPageCachePinned,
+		)
+	}
+	return nil
+}
+
+func (o *primaryUnifiedOverlay) loadBatchBucket(
+	bucketID storeio.BucketID,
+	bucketSlot uint32,
+	slotEmpty bool,
+) (primaryUnifiedOverlayBatchBucket, error) {
+	bucket := primaryUnifiedOverlayBatchBucket{
+		bucket:    uint32(bucketID),
+		slot:      bucketSlot,
+		newBucket: slotEmpty,
+	}
+	if !slotEmpty {
+		entry := &o.buckets[bucketSlot]
+		bucket.head = entry.head.Load()
+		bucket.baseReserved = entry.reservedBytes.Load()
+		bucket.fixedBytes = entry.fixedBytes.Load()
+		bucket.wideKeys = entry.wideKeys.Load()
+		bucket.rawBytes = entry.rawBytes.Load()
+		bucket.rows = entry.rows.Load()
+		bucket.waitingBytes = entry.waitingBytes.Load()
+		for slot := range bucket.insertSlots {
+			bucket.insertSlots[slot] = entry.insertSlots[slot].Load()
+		}
+		bucket.scalarBase = entry.scalarBase
+		bucket.scalarShape = entry.scalarShape
+		bucket.scalarHole = entry.scalarHole
+		bucket.scalarFixedBytes = entry.scalarFixedBytes
+		bucket.scalarSet = entry.scalarSet
+		if bucket.head != 0 && int(bucket.head) > len(o.records) {
+			return primaryUnifiedOverlayBatchBucket{}, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+	}
+	return bucket, nil
+}
+
+func mergeBatchBucketScalar(
+	bucket *primaryUnifiedOverlayBatchBucket,
+	mutation *primaryUnifiedOverlayBatchMutation,
+) error {
+	if mutation.scalarPatch == (storeio.CommonPrimaryUnifiedScalarPatch{}) || mutation.scalarShape < 0 {
+		return nil
+	}
+	if mutation.scalarShape > int(^uint16(0)) ||
+		mutation.scalarHole < 0 ||
+		mutation.scalarHole > int(^uint16(0)) {
+		return storeio.ErrInvalidWrite
+	}
+	if bucket.scalarSet {
+		if bucket.scalarBase != mutation.scalarBase ||
+			bucket.scalarShape != uint16(mutation.scalarShape) ||
+			bucket.scalarHole != uint16(mutation.scalarHole) ||
+			bucket.scalarFixedBytes != mutation.fixedLeafBytes {
+			return storeio.ErrInvalidWrite
+		}
+		return nil
+	}
+	if mutation.fixedLeafBytes == 0 {
+		return storeio.ErrInvalidWrite
+	}
+	bucket.scalarBase = mutation.scalarBase
+	bucket.scalarShape = uint16(mutation.scalarShape)
+	bucket.scalarHole = uint16(mutation.scalarHole)
+	bucket.scalarFixedBytes = mutation.fixedLeafBytes
+	bucket.scalarSet = true
+	return nil
+}
+
+func (o *primaryUnifiedOverlay) finalizeBatchDirty(
+	buckets []primaryUnifiedOverlayBatchBucket,
+	currentDirty uint64,
+) (uint64, error) {
+	for index := range buckets {
+		bucket := &buckets[index]
+		if bucket.leafPayload != 0 {
+			bucket.fixedBytes = max(bucket.fixedBytes, o.parentBytes+o.foldedLeafBytes(
+				bucket.leafPayload, bucket.waitingBytes+bucket.waitingDelta,
+			))
+		}
+		if bucket.wideKeys != 0 {
+			bucket.reservedBytes = uint32(uint64(o.maxLeafBytes) + uint64(o.parentBytes))
+		} else {
+			bucket.reservedBytes = bucket.fixedBytes
+		}
+		if currentDirty < uint64(bucket.baseReserved) {
+			return 0, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		remaining := currentDirty - uint64(bucket.baseReserved)
+		if remaining > ^uint64(0)-uint64(bucket.reservedBytes) {
+			return 0, storeio.ErrInvalidWrite
+		}
+		currentDirty = remaining + uint64(bucket.reservedBytes)
+	}
+	if o.dirtyBytesExceed(currentDirty) {
+		return 0, fmt.Errorf(
+			"%w: unified row overlay dirty-byte pressure",
+			storeio.ErrPageCachePinned,
+		)
+	}
+	return currentDirty, nil
+}
+
 func (o *primaryUnifiedOverlay) prepareBatch(
 	generation uint64,
 	mutations []primaryUnifiedOverlayBatchMutation,
@@ -105,42 +242,13 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			"%w: unified row overlay record pressure", storeio.ErrPageCachePinned,
 		)
 	}
-	var needed uint64
-	for index := range mutations {
-		mutation := &mutations[index]
-		if len(mutation.key) == 0 ||
-			len(mutation.key) > int(^uint16(0)) ||
-			uint64(len(mutation.key)) > uint64(^uint32(0)) ||
-			uint64(len(mutation.value)) > uint64(^uint32(0)) ||
-			mutation.kind != primaryUnifiedOverlayPut &&
-				mutation.kind != primaryUnifiedOverlayDelete ||
-			mutation.kind == primaryUnifiedOverlayPut && len(mutation.value) == 0 ||
-			mutation.kind == primaryUnifiedOverlayDelete && len(mutation.value) != 0 ||
-			int64(int32(mutation.rawDelta)) != int64(mutation.rawDelta) ||
-			mutation.countDelta < -1 || mutation.countDelta > 1 ||
-			mutation.fixedLeafBytes == 0 && mutation.leafPayload == 0 ||
-			mutation.leafPayload < 0 ||
-			mutation.fixedLeafBytes > o.maxLeafBytes {
-			return primaryUnifiedOverlayBatchPrepared{}, fmt.Errorf(
-				"%w: unified row overlay batch mutation", storeio.ErrInvalidWrite,
-			)
-		}
-		if needed > ^uint64(0)-uint64(len(mutation.key))-
-			uint64(len(mutation.value)) {
-			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
-		}
-		needed += uint64(len(mutation.key)) + uint64(len(mutation.value))
-	}
-	if uint64(used)+needed > uint64(len(o.arena)) {
-		return primaryUnifiedOverlayBatchPrepared{}, fmt.Errorf(
-			"%w: unified row overlay arena pressure", storeio.ErrPageCachePinned,
-		)
+	if err := o.validateBatchMutations(mutations, used); err != nil {
+		return primaryUnifiedOverlayBatchPrepared{}, err
 	}
 	currentDirty := o.dirtyBytes.Load()
 	publishedBuckets := o.bucketCount.Load()
 
-	o.prepareBatchRecords = slices.Grow(o.prepareBatchRecords[:0], len(mutations))
-	o.prepareBatchRecords = o.prepareBatchRecords[:len(mutations)]
+	o.prepareBatchRecords = slices.Grow(o.prepareBatchRecords[:0], len(mutations))[:len(mutations)]
 	o.prepareBatchBuckets = slices.Grow(o.prepareBatchBuckets[:0], len(mutations))[:0]
 	o.prepareBatchHashes = slices.Grow(o.prepareBatchHashes[:0], len(mutations))[:0]
 	o.prepareBatchKeys = slices.Grow(o.prepareBatchKeys[:0], len(mutations))[:0]
@@ -183,32 +291,9 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 				}
 				newBucketCount++
 			}
-			bucket := primaryUnifiedOverlayBatchBucket{
-				bucket:    uint32(mutation.bucket),
-				slot:      bucketSlot,
-				newBucket: slotEmpty,
-			}
-			if !slotEmpty {
-				entry := &o.buckets[bucketSlot]
-				bucket.head = entry.head.Load()
-				bucket.baseReserved = entry.reservedBytes.Load()
-				bucket.fixedBytes = entry.fixedBytes.Load()
-				bucket.wideKeys = entry.wideKeys.Load()
-				bucket.rawBytes = entry.rawBytes.Load()
-				bucket.rows = entry.rows.Load()
-				bucket.waitingBytes = entry.waitingBytes.Load()
-				for slot := range bucket.insertSlots {
-					bucket.insertSlots[slot] = entry.insertSlots[slot].Load()
-				}
-				bucket.scalarBase = entry.scalarBase
-				bucket.scalarShape = entry.scalarShape
-				bucket.scalarHole = entry.scalarHole
-				bucket.scalarFixedBytes = entry.scalarFixedBytes
-				bucket.scalarSet = entry.scalarSet
-				if bucket.head != 0 && int(bucket.head) > len(o.records) {
-					return primaryUnifiedOverlayBatchPrepared{},
-						storeio.ErrCommonPrimaryLeafCorrupt
-				}
+			bucket, err := o.loadBatchBucket(mutation.bucket, bucketSlot, slotEmpty)
+			if err != nil {
+				return primaryUnifiedOverlayBatchPrepared{}, err
 			}
 			bucketIndex = len(prepared.buckets)
 			prepared.buckets = append(prepared.buckets, bucket)
@@ -220,40 +305,11 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		if fixedBytes64 > uint64(^uint32(0)) {
 			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
 		}
-		if uint32(fixedBytes64) > bucket.fixedBytes {
-			bucket.fixedBytes = uint32(fixedBytes64)
-		}
-		if mutation.scalarPatch !=
-			(storeio.CommonPrimaryUnifiedScalarPatch{}) &&
-			mutation.scalarShape >= 0 {
-			if mutation.scalarShape > int(^uint16(0)) ||
-				mutation.scalarHole < 0 ||
-				mutation.scalarHole > int(^uint16(0)) {
-				return primaryUnifiedOverlayBatchPrepared{},
-					storeio.ErrInvalidWrite
-			}
-			if bucket.scalarSet {
-				if bucket.scalarBase != mutation.scalarBase ||
-					bucket.scalarShape != uint16(mutation.scalarShape) ||
-					bucket.scalarHole != uint16(mutation.scalarHole) ||
-					bucket.scalarFixedBytes != mutation.fixedLeafBytes {
-					return primaryUnifiedOverlayBatchPrepared{},
-						storeio.ErrInvalidWrite
-				}
-			} else {
-				if mutation.fixedLeafBytes == 0 {
-					return primaryUnifiedOverlayBatchPrepared{},
-						storeio.ErrInvalidWrite
-				}
-				bucket.scalarBase = mutation.scalarBase
-				bucket.scalarShape = uint16(mutation.scalarShape)
-				bucket.scalarHole = uint16(mutation.scalarHole)
-				bucket.scalarFixedBytes = mutation.fixedLeafBytes
-				bucket.scalarSet = true
-			}
+		bucket.fixedBytes = max(bucket.fixedBytes, uint32(fixedBytes64))
+		if err := mergeBatchBucketScalar(bucket, mutation); err != nil {
+			return primaryUnifiedOverlayBatchPrepared{}, err
 		}
 
-		// O(1) duplicate-key detection via open-addressed hash table.
 		kSlot := mutation.hash & keyMask
 		for {
 			packed := keyMap[kSlot]
@@ -262,10 +318,6 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			}
 			candidate := &keys[int(uint32(packed))-1]
 			if candidate.hash == mutation.hash && bytes.Equal(candidate.key, mutation.key) {
-				// WriteBatch canonicalization removes duplicate final keys before
-				// staging. Rejecting a duplicate here keeps direct callers from
-				// creating ambiguous same-generation slot/aggregate deltas after
-				// private preparation has begun.
 				return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
 			}
 			kSlot = (kSlot + 1) & keyMask
@@ -282,19 +334,14 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			bucket.wideKeys--
 		}
 		if bucket.wideKeys < 0 {
-			return primaryUnifiedOverlayBatchPrepared{},
-				storeio.ErrCommonPrimaryLeafCorrupt
+			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		rawBytes, rawOK := addPrimaryUnifiedOverlayInt64(
-			bucket.rawBytes, mutation.rawDelta,
-		)
+		rawBytes, rawOK := addPrimaryUnifiedOverlayInt64(bucket.rawBytes, mutation.rawDelta)
 		if !rawOK {
 			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
 		}
 		bucket.rawBytes = rawBytes
-		rows, rowsOK := addPrimaryUnifiedOverlayInt32(
-			bucket.rows, mutation.countDelta,
-		)
+		rows, rowsOK := addPrimaryUnifiedOverlayInt32(bucket.rows, mutation.countDelta)
 		if !rowsOK {
 			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
 		}
@@ -302,11 +349,9 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		bucket.multiSlot = bucket.multiSlot || mutation.sharedSlot
 		bucket.usedSlots[mutation.stableSlot>>6] |= uint64(1) << uint(mutation.stableSlot&63)
 		if mutation.countDelta > 0 {
-			bucket.insertSlots[mutation.stableSlot>>6] |=
-				uint64(1) << uint(mutation.stableSlot&63)
+			bucket.insertSlots[mutation.stableSlot>>6] |= uint64(1) << uint(mutation.stableSlot&63)
 		}
 
-		// Single O(1) open-addressed lookup/update for prepared.hashes.
 		headSlot := uint32(mutation.hash & (primaryUnifiedOverlayTable - 1))
 		hSlot := uint64(headSlot) & hashMask
 		hashIndex := -1
@@ -322,11 +367,9 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			}
 			hSlot = (hSlot + 1) & hashMask
 		}
-		var previous uint32
+		previous := o.heads[headSlot].Load()
 		if hashIndex >= 0 {
 			previous = prepared.hashes[hashIndex].head
-		} else {
-			previous = o.heads[headSlot].Load()
 		}
 		keyOffset := prepared.usedAfter
 		valueOffset := keyOffset + uint32(len(mutation.key))
@@ -374,35 +417,11 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			key: mutation.key, wide: mutation.reservationWide,
 		})
 	}
-	for index := range prepared.buckets {
-		bucket := &prepared.buckets[index]
-		if bucket.leafPayload != 0 {
-			bucket.fixedBytes = max(bucket.fixedBytes, o.parentBytes+o.foldedLeafBytes(
-				bucket.leafPayload, bucket.waitingBytes+bucket.waitingDelta,
-			))
-		}
-		if bucket.wideKeys != 0 {
-			bucket.reservedBytes = uint32(uint64(o.maxLeafBytes) + uint64(o.parentBytes))
-		} else {
-			bucket.reservedBytes = bucket.fixedBytes
-		}
-		if currentDirty < uint64(bucket.baseReserved) {
-			return primaryUnifiedOverlayBatchPrepared{},
-				storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		remaining := currentDirty - uint64(bucket.baseReserved)
-		if remaining > ^uint64(0)-uint64(bucket.reservedBytes) {
-			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
-		}
-		currentDirty = remaining + uint64(bucket.reservedBytes)
+	dirtyAfter, err := o.finalizeBatchDirty(prepared.buckets, currentDirty)
+	if err != nil {
+		return primaryUnifiedOverlayBatchPrepared{}, err
 	}
-	if o.dirtyBytesExceed(currentDirty) {
-		return primaryUnifiedOverlayBatchPrepared{}, fmt.Errorf(
-			"%w: unified row overlay dirty-byte pressure",
-			storeio.ErrPageCachePinned,
-		)
-	}
-	prepared.dirtyAfter = currentDirty
+	prepared.dirtyAfter = dirtyAfter
 	prepared.live = true
 	return prepared, nil
 }

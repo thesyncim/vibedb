@@ -128,42 +128,92 @@ func (l *statementLateral) gatesPass(
 	return true, cancel.err()
 }
 
+func lateralTriInit(kind sqlast.ExprKind) (out, short tri) {
+	if kind == sqlast.ExprOr {
+		return triFalse, triTrue
+	}
+	return triTrue, triFalse
+}
+
+func (l *statementLateral) evalCompareLiteral(
+	join *statementRelationJoin,
+	cell scalar,
+	op sqlast.CmpOp,
+	operand sqlast.Operand,
+) (tri, error) {
+	literal, known, err := join.joinOperand(operand, l.args)
+	if err != nil {
+		return triFalse, err
+	}
+	return compareTri(cell, havingLit{value: literal, known: known}, Op(op)), nil
+}
+
+func (l *statementLateral) evalBetween(
+	join *statementRelationJoin,
+	cell scalar,
+	list []sqlast.Operand,
+	label string,
+) (tri, error) {
+	if len(list) != 2 {
+		return triFalse, fmt.Errorf("query: invalid %s BETWEEN", label)
+	}
+	lo, err := l.evalCompareLiteral(join, cell, sqlast.OpGe, list[0])
+	if err != nil {
+		return triFalse, err
+	}
+	hi, err := l.evalCompareLiteral(join, cell, sqlast.OpLe, list[1])
+	if err != nil {
+		return triFalse, err
+	}
+	return andTri(lo, hi), nil
+}
+
+func (l *statementLateral) evalIn(
+	join *statementRelationJoin,
+	cell scalar,
+	list []sqlast.Operand,
+	cancel *CancelFlag,
+) (tri, error) {
+	if cell.kind == kindNull {
+		return triUnknown, nil
+	}
+	value := triFalse
+	for i := range list {
+		if err := cancel.checkpoint(i); err != nil {
+			return triFalse, err
+		}
+		literal, known, err := join.joinOperand(list[i], l.args)
+		if err != nil {
+			return triFalse, err
+		}
+		if !known {
+			if value == triFalse {
+				value = triUnknown
+			}
+			continue
+		}
+		if compareScalar(cell, literal) == 0 {
+			return triTrue, nil
+		}
+	}
+	return value, nil
+}
+
 func (l *statementLateral) evalGate(
 	join *statementRelationJoin,
 	gate *lateralGateExpr,
 	cancel *CancelFlag,
 ) (tri, error) {
 	switch gate.kind {
-	case sqlast.ExprAnd:
-		out := triTrue
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		out, short := lateralTriInit(gate.kind)
 		for i := range gate.kids {
 			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := l.evalGate(join, &gate.kids[i], cancel)
-			if err != nil {
-				return triFalse, err
-			}
-			if value == triFalse {
-				return triFalse, nil
-			}
-			if value == triUnknown {
-				out = triUnknown
-			}
-		}
-		return out, nil
-	case sqlast.ExprOr:
-		out := triFalse
-		for i := range gate.kids {
-			if err := cancel.checkpoint(i); err != nil {
-				return triFalse, err
-			}
-			value, err := l.evalGate(join, &gate.kids[i], cancel)
-			if err != nil {
-				return triFalse, err
-			}
-			if value == triTrue {
-				return triTrue, nil
+			if err != nil || value == short {
+				return value, err
 			}
 			if value == triUnknown {
 				out = triUnknown
@@ -182,70 +232,35 @@ func (l *statementLateral) evalGate(
 	}
 	cell := l.slots[gate.left].value
 	var value tri
+	var err error
 	switch gate.kind {
 	case sqlast.ExprCompare:
 		if gate.right >= 0 {
 			if gate.right >= len(l.slots) {
 				return triFalse, fmt.Errorf("query: invalid prepared LATERAL right gate binding")
 			}
-			right := l.slots[gate.right].value
-			compared, compareErr := compareSQLPathScalars(
-				gate.value.Pos, cell, Op(gate.op), right,
+			value, err = compareSQLPathScalars(
+				gate.value.Pos, cell, Op(gate.op), l.slots[gate.right].value,
 			)
-			if compareErr != nil {
-				return triFalse, compareErr
-			}
-			value = compared
 		} else {
-			literal, known, err := join.joinOperand(gate.value, l.args)
-			if err != nil {
-				return triFalse, err
-			}
-			value = compareTri(cell, havingLit{value: literal, known: known}, Op(gate.op))
+			value, err = l.evalCompareLiteral(join, cell, gate.op, gate.value)
+		}
+		if err != nil {
+			return triFalse, err
 		}
 	case sqlast.ExprIsNull:
 		value = boolTri(cell.kind == kindNull)
 	case sqlast.ExprIsMissing:
 		value = boolTri(cell.kind == kindNull && len(cell.raw) == 0)
 	case sqlast.ExprBetween:
-		if len(gate.list) != 2 {
-			return triFalse, fmt.Errorf("query: invalid prepared LATERAL BETWEEN gate")
-		}
-		lower, known, err := join.joinOperand(gate.list[0], l.args)
+		value, err = l.evalBetween(join, cell, gate.list, "prepared LATERAL")
 		if err != nil {
 			return triFalse, err
 		}
-		lo := compareTri(cell, havingLit{value: lower, known: known}, Ge)
-		upper, known, err := join.joinOperand(gate.list[1], l.args)
-		if err != nil {
-			return triFalse, err
-		}
-		hi := compareTri(cell, havingLit{value: upper, known: known}, Le)
-		value = andTri(lo, hi)
 	case sqlast.ExprIn:
-		if cell.kind == kindNull {
-			value = triUnknown
-			break
-		}
-		value = triFalse
-		for i := range gate.list {
-			if err := cancel.checkpoint(i); err != nil {
-				return triFalse, err
-			}
-			literal, known, err := join.joinOperand(gate.list[i], l.args)
-			if err != nil {
-				return triFalse, err
-			}
-			if !known {
-				if value == triFalse {
-					value = triUnknown
-				}
-				continue
-			}
-			if compareScalar(cell, literal) == 0 {
-				value = triTrue
-				break
-			}
+		value, err = l.evalIn(join, cell, gate.list, cancel)
+		if err != nil {
+			return triFalse, err
 		}
 	case sqlast.ExprLike:
 		literal, known, err := join.joinOperand(gate.value, l.args)
@@ -268,35 +283,33 @@ func (l *statementLateral) evalGate(
 		value = boolTri(cell.kind == kindString &&
 			likeMatch(literal.sval, cell.sval, gate.insensitive))
 	case sqlast.ExprRegex:
-		if gate.re != nil {
-			if cell.kind == kindNull {
+		re := gate.re
+		if re == nil {
+			literal, known, err := join.joinOperand(gate.value, l.args)
+			if err != nil {
+				return triFalse, err
+			}
+			if !known || cell.kind == kindNull {
 				value = triUnknown
 				break
 			}
-			value = boolTri(cell.kind == kindString && gate.re.MatchString(cell.sval))
-			break
-		}
-		literal, known, err := join.joinOperand(gate.value, l.args)
-		if err != nil {
-			return triFalse, err
-		}
-		if !known || cell.kind == kindNull {
+			if literal.kind != kindString {
+				return triFalse, fmt.Errorf(
+					"%w: LATERAL gate regex pattern must be a string",
+					ErrParameterType,
+				)
+			}
+			flags := ""
+			if gate.insensitive {
+				flags = "i"
+			}
+			re, err = cachedPGRegexp(literal.sval, flags)
+			if err != nil {
+				return triFalse, fmt.Errorf("query: invalid LATERAL gate regex pattern: %w", err)
+			}
+		} else if cell.kind == kindNull {
 			value = triUnknown
 			break
-		}
-		if literal.kind != kindString {
-			return triFalse, fmt.Errorf(
-				"%w: LATERAL gate regex pattern must be a string",
-				ErrParameterType,
-			)
-		}
-		flags := ""
-		if gate.insensitive {
-			flags = "i"
-		}
-		re, err := cachedPGRegexp(literal.sval, flags)
-		if err != nil {
-			return triFalse, fmt.Errorf("query: invalid LATERAL gate regex pattern: %w", err)
 		}
 		value = boolTri(cell.kind == kindString && re.MatchString(cell.sval))
 	default:
@@ -379,26 +392,25 @@ func (l *statementLateral) materializeRights(
 			l.childEpoch = frame.epoch
 		}
 		l.evaluations++
-		if op.stmt.outputs != l.localOutputs {
+		cleanupChild := func() {
 			op.exec.clearBorrowedViews()
 			op.stmt.releaseRelations(frame)
 			l.releaseBinding(frame)
+		}
+		if op.stmt.outputs != l.localOutputs {
+			cleanupChild()
 			return &ApplyRightArityError{Columns: l.localOutputs, Got: op.stmt.outputs}
 		}
 		resultBytes := op.exec.Result.resultBytesUsed
 		if err := frame.intermediate.reserve("LATERAL child result", resultBytes); err != nil {
-			op.exec.clearBorrowedViews()
-			op.stmt.releaseRelations(frame)
-			l.releaseBinding(frame)
+			cleanupChild()
 			return err
 		}
 		charge, materializeErr := l.materializeRight(
 			join, cursor, &l.rights[row], frame, parent.Options.Cancel,
 		)
 		frame.intermediate.release(resultBytes)
-		op.exec.clearBorrowedViews()
-		op.stmt.releaseRelations(frame)
-		l.releaseBinding(frame)
+		cleanupChild()
 		if materializeErr != nil {
 			return materializeErr
 		}
@@ -445,25 +457,38 @@ func (l *statementLateral) materializeRight(
 	return charge, nil
 }
 
+func (l *statementLateral) nextKeptRightRow(
+	join *statementRelationJoin,
+	cursor *Cursor,
+	cancel *CancelFlag,
+) (bool, error) {
+	for {
+		next, err := cursor.NextWithCancel(cancel)
+		if err != nil || !next {
+			return false, err
+		}
+		keep, err := l.keepRightRow(join, cursor, cancel)
+		if err != nil {
+			return false, err
+		}
+		if keep {
+			return true, nil
+		}
+	}
+}
+
 func (l *statementLateral) measureRight(
 	join *statementRelationJoin,
 	cursor Cursor,
 	cancel *CancelFlag,
 ) (rows int, payload int64, err error) {
 	for {
-		next, nextErr := cursor.NextWithCancel(cancel)
+		ok, nextErr := l.nextKeptRightRow(join, &cursor, cancel)
 		if nextErr != nil {
 			return 0, 0, nextErr
 		}
-		if !next {
+		if !ok {
 			return rows, payload, nil
-		}
-		keep, keepErr := l.keepRightRow(join, &cursor, cancel)
-		if keepErr != nil {
-			return 0, 0, keepErr
-		}
-		if !keep {
-			continue
 		}
 		if rows == math.MaxInt {
 			return 0, 0, fmt.Errorf("query: LATERAL right row count overflows int")
@@ -495,22 +520,15 @@ func (l *statementLateral) fillRight(
 ) error {
 	row := 0
 	for {
-		next, err := cursor.NextWithCancel(cancel)
+		ok, err := l.nextKeptRightRow(join, &cursor, cancel)
 		if err != nil {
 			return err
 		}
-		if !next {
+		if !ok {
 			if row != rows || spool.dataBytes() != spool.plannedData {
 				return fmt.Errorf("query: LATERAL right relation changed during publication")
 			}
 			return nil
-		}
-		keep, keepErr := l.keepRightRow(join, &cursor, cancel)
-		if keepErr != nil {
-			return keepErr
-		}
-		if !keep {
-			continue
 		}
 		if row >= rows {
 			return fmt.Errorf("query: LATERAL right relation grew during publication")
@@ -632,30 +650,67 @@ func (l *statementLateral) walkStage(
 	pairLimit int64,
 	payload *int64,
 ) (int, error) {
+	return walkRelationJoinRows(
+		"LATERAL join", join, stage, left, out, args, cancel, pairLimit, payload,
+		func(lrow int) (*relationSpool, int, int) {
+			right := &l.rights[lrow]
+			return right, 0, right.rows
+		},
+		func(right *relationSpool, pairs, lrow, rrow int) error {
+			for column := 0; column < stage.leftColumns; column++ {
+				out.columns[column].owner = left.colOwner(column)
+				out.columns[column].cells[pairs] = left.columns[column].cells[lrow]
+			}
+			if rrow < 0 {
+				for column := stage.rightOffset; column < stage.outputColumns; column++ {
+					out.columns[column].cells[pairs] = spoolNullBytesCell()
+				}
+			} else {
+				for column := 0; column < len(right.columns); column++ {
+					owned, err := out.copySpoolCell(right, column, rrow, cancel)
+					if err != nil {
+						return err
+					}
+					out.columns[stage.rightOffset+column].cells[pairs] = owned
+				}
+			}
+			return join.writeUsing(stage, left, right, out, pairs, lrow, rrow)
+		},
+	)
+}
+
+func walkRelationJoinRows(
+	label string,
+	join *statementRelationJoin,
+	stage *relationJoinStage,
+	left, out *relationSpool,
+	args []any,
+	cancel *CancelFlag,
+	pairLimit int64,
+	payload *int64,
+	rightRange func(lrow int) (right *relationSpool, lo, hi int),
+	emit func(right *relationSpool, pairs, lrow, rrow int) error,
+) (int, error) {
 	pairs := 0
 	for lrow := 0; lrow < left.rows; lrow++ {
 		if err := cancel.checkpoint(lrow); err != nil {
 			return pairs, err
 		}
-		right := &l.rights[lrow]
+		right, lo, hi := rightRange(lrow)
 		found := false
-		for rrow := 0; rrow < right.rows; rrow++ {
-			matched := true
+		for rrow := lo; rrow < hi; rrow++ {
 			if stage.ref.Join != sqlast.JoinCross {
 				cond := stage.ref.On
 				if cond == nil || cond.Expr == nil {
-					return pairs, fmt.Errorf("query: LATERAL join has no ON expression")
+					return pairs, fmt.Errorf("query: %s has no ON expression", label)
 				}
-				value, err := join.evalJoinExpr(
-					stage, cond.Expr, left, right, lrow, rrow, args,
-				)
+				value, err := join.evalJoinExpr(stage, cond.Expr, left, right, lrow, rrow, args)
 				if err != nil {
 					return pairs, err
 				}
-				matched = value == triTrue
-			}
-			if !matched {
-				continue
+				if value != triTrue {
+					continue
+				}
 			}
 			found = true
 			next, err := relationJoinNextPair(0, pairs, pairLimit)
@@ -663,18 +718,7 @@ func (l *statementLateral) walkStage(
 				return pairs, err
 			}
 			if out != nil {
-				for column := 0; column < stage.leftColumns; column++ {
-					out.columns[column].owner = left.colOwner(column)
-					out.columns[column].cells[pairs] = left.columns[column].cells[lrow]
-				}
-				for column := 0; column < len(right.columns); column++ {
-					owned, err := out.copySpoolCell(right, column, rrow, cancel)
-					if err != nil {
-						return pairs, err
-					}
-					out.columns[stage.rightOffset+column].cells[pairs] = owned
-				}
-				if err := join.writeUsing(stage, left, right, out, pairs, lrow, rrow); err != nil {
+				if err := emit(right, pairs, lrow, rrow); err != nil {
 					return pairs, err
 				}
 			} else if payload != nil {
@@ -690,14 +734,7 @@ func (l *statementLateral) walkStage(
 				return pairs, err
 			}
 			if out != nil {
-				for column := 0; column < stage.leftColumns; column++ {
-					out.columns[column].owner = left.colOwner(column)
-					out.columns[column].cells[pairs] = left.columns[column].cells[lrow]
-				}
-				for column := stage.rightOffset; column < stage.outputColumns; column++ {
-					out.columns[column].cells[pairs] = spoolNullBytesCell()
-				}
-				if err := join.writeUsing(stage, left, right, out, pairs, lrow, -1); err != nil {
+				if err := emit(right, pairs, lrow, -1); err != nil {
 					return pairs, err
 				}
 			} else if payload != nil {

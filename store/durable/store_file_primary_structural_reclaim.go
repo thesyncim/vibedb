@@ -18,32 +18,12 @@ func (c *Table) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 	if !empty {
 		return nil
 	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return fmt.Errorf("flush before empty-leaf reclaim: %w", err)
-	}
-	state := c.state.Load()
-	if state == nil {
-		return ErrClosed
-	}
-	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
+	var path filePrimaryMutationPath
+	state, route, current, sourceIndex, err := c.acquireStructuralTarget(keyBytes, &path, true)
 	if err != nil {
 		return err
 	}
-	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(
-		&path, state, keyBytes, route,
-	); err != nil {
-		return fmt.Errorf("acquire empty-leaf path: %w", err)
-	}
 	defer path.Release()
-	current, err := c.enumeratePathTabletLeaves(&path)
-	if err != nil {
-		return fmt.Errorf("enumerate empty-leaf tablet: %w", err)
-	}
-	sourceIndex := structuralIndexOfBucket(current, route.Bucket)
-	if sourceIndex < 0 {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
 	)
@@ -223,31 +203,14 @@ func (c *Table) mergeUnderfilledPrimaryLeavesLocked() {
 func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 	keyBytes []byte,
 ) (bool, error) {
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return false, ErrClosed
-	}
-	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
-	if err != nil {
-		return false, err
-	}
 	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(
-		&path, state, keyBytes, route,
-	); err != nil {
+	state, _, current, sourceIndex, err := c.acquireStructuralTarget(keyBytes, &path, false)
+	if err != nil {
 		return false, err
 	}
 	defer path.Release()
-	current, err := c.enumeratePathTabletLeaves(&path)
-	if err != nil {
-		return false, err
-	}
 	if len(current) < 2 {
 		return false, nil
-	}
-	sourceIndex := structuralIndexOfBucket(current, route.Bucket)
-	if sourceIndex < 0 {
-		return false, storeio.ErrSegmentedTabletRouterCorrupt
 	}
 
 	// Pick the smaller adjacent sibling in the same tablet.
@@ -309,12 +272,7 @@ func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 		) {
 			if c.primaryExactActive() {
 				if err := c.captureStructuralOldLocked(
-					left.bucket, leftLease.Page(),
-					storeio.CommonPrimaryLeafBounds{
-						FileEnd:           tx.FileEnd(),
-						NextLogicalID:     tx.NextLogicalID(),
-						AllocationQuantum: uint32(c.options.PageSize),
-					},
+					left.bucket, leftLease.Page(), c.structuralLeafBounds(tx),
 				); err != nil {
 					return nil, nil, nil, err
 				}
@@ -393,14 +351,11 @@ func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 				if at == rightIdx {
 					continue
 				}
-				ref := current[at].ref
+				leaf := structuralRouterLeaf(current[at])
 				if at == leftIdx {
-					ref = mergedRef
+					leaf.Ref = mergedRef
 				}
-				final = append(final, storeio.SegmentedTabletRouterLeaf{
-					LocalID: current[at].localID, Fence: current[at].fence,
-					Ref: ref, Zone: current[at].zone,
-				})
+				final = append(final, leaf)
 			}
 			return final, []storeio.PageRef{left.ref, right.ref}, nil, nil
 		},

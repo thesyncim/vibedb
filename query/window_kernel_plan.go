@@ -37,15 +37,38 @@ func (input *relationSpool) measureWindowExecution(
 	plan *windowPlan,
 	cancel *CancelFlag,
 ) (windowExecutionShape, error) {
+	columns, err := input.validateWindowInputs(plan, cancel)
+	if err != nil {
+		return windowExecutionShape{}, err
+	}
+	shape := windowExecutionShape{rows: input.rows, functions: len(plan.functions)}
+	var maxNumberBytes int
+	var maxCompactWeight int64
+	var needsExact, needsNumberBuffers, sawNumber bool
+	for at, function := range plan.functions {
+		if err := input.measureWindowFunction(
+			plan, function, at, columns, &shape,
+			&maxNumberBytes, &maxCompactWeight, &needsExact, &needsNumberBuffers, &sawNumber, cancel,
+		); err != nil {
+			return windowExecutionShape{}, err
+		}
+	}
+	if err := shape.computeWorkCharge(input.dataBytes(), plan, needsExact, needsNumberBuffers, sawNumber, maxNumberBytes, maxCompactWeight); err != nil {
+		return windowExecutionShape{}, err
+	}
+	return shape, cancel.err()
+}
+
+func (input *relationSpool) validateWindowInputs(plan *windowPlan, cancel *CancelFlag) (int, error) {
 	if input == nil || plan == nil {
-		return windowExecutionShape{}, fmt.Errorf("%w: nil input or plan", errWindowInput)
+		return 0, fmt.Errorf("%w: nil input or plan", errWindowInput)
 	}
 	if input.rows < 0 || input.plannedData < 0 || input.dataBytes() != input.plannedData {
-		return windowExecutionShape{}, errWindowInput
+		return 0, errWindowInput
 	}
 	for column := range input.columns {
 		if len(input.columns[column].cells) != input.rows {
-			return windowExecutionShape{}, fmt.Errorf(
+			return 0, fmt.Errorf(
 				"%w: column %d has %d cells for %d rows",
 				errWindowInput, column, len(input.columns[column].cells), input.rows,
 			)
@@ -54,218 +77,173 @@ func (input *relationSpool) measureWindowExecution(
 	columns := len(input.columns)
 	for at, column := range plan.partition {
 		if err := cancel.checkpoint(at); err != nil {
-			return windowExecutionShape{}, err
+			return 0, err
 		}
 		if column < 0 || column >= columns {
-			return windowExecutionShape{}, fmt.Errorf(
-				"%w: PARTITION BY column %d", errWindowPlan, column,
-			)
+			return 0, fmt.Errorf("%w: PARTITION BY column %d", errWindowPlan, column)
 		}
 	}
 	for at, key := range plan.order {
 		if err := cancel.checkpoint(at); err != nil {
-			return windowExecutionShape{}, err
+			return 0, err
 		}
 		if key.column < 0 || key.column >= columns || key.nulls > windowNullsLast {
-			return windowExecutionShape{}, fmt.Errorf(
-				"%w: ORDER BY key %d", errWindowPlan, at,
-			)
+			return 0, fmt.Errorf("%w: ORDER BY key %d", errWindowPlan, at)
 		}
 	}
+	return columns, nil
+}
 
-	shape := windowExecutionShape{rows: input.rows, functions: len(plan.functions)}
-	maxNumberBytes := 0
-	maxCompactWeight := int64(0)
-	needsExact := false
-	needsNumberBuffers := false
-	sawNumber := false
-	for at, function := range plan.functions {
-		if err := cancel.checkpoint(at); err != nil {
-			return windowExecutionShape{}, err
+func (input *relationSpool) measureWindowFunction(
+	plan *windowPlan,
+	function windowFunctionSpec,
+	at, columns int,
+	shape *windowExecutionShape,
+	maxNumberBytes *int,
+	maxCompactWeight *int64,
+	needsExact, needsNumberBuffers, sawNumber *bool,
+	cancel *CancelFlag,
+) error {
+	if err := cancel.checkpoint(at); err != nil {
+		return err
+	}
+	if function.kind > windowNthValue || function.offset < 0 ||
+		function.buckets < 0 || function.nth < 0 ||
+		function.nullTreatment > windowIgnoreNulls {
+		return fmt.Errorf("%w: function %d", errWindowPlan, at)
+	}
+	aggregateFunction := windowFunctionIsAggregate(function.kind)
+	if !aggregateFunction &&
+		(function.hasFilter || function.filterColumn != 0 || function.distinct) {
+		return fmt.Errorf("%w: function %d has aggregate metadata", errWindowPlan, at)
+	}
+	if aggregateFunction {
+		if !function.hasFilter && function.filterColumn != 0 ||
+			function.hasFilter && (function.filterColumn < 0 || function.filterColumn >= columns) ||
+			function.distinct && function.kind == windowCount && function.column < 0 {
+			return fmt.Errorf("%w: aggregate function %d metadata", errWindowPlan, at)
 		}
-		if function.kind > windowNthValue || function.offset < 0 ||
-			function.buckets < 0 || function.nth < 0 ||
-			function.nullTreatment > windowIgnoreNulls {
-			return windowExecutionShape{}, fmt.Errorf(
-				"%w: function %d", errWindowPlan, at,
-			)
-		}
-		aggregateFunction := windowFunctionIsAggregate(function.kind)
-		if !aggregateFunction &&
-			(function.hasFilter || function.filterColumn != 0 || function.distinct) {
-			return windowExecutionShape{}, fmt.Errorf(
-				"%w: function %d has aggregate metadata", errWindowPlan, at,
-			)
-		}
-		if aggregateFunction {
-			if !function.hasFilter && function.filterColumn != 0 ||
-				function.hasFilter && (function.filterColumn < 0 || function.filterColumn >= columns) ||
-				function.distinct && function.kind == windowCount && function.column < 0 {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: aggregate function %d metadata", errWindowPlan, at,
-				)
-			}
-			if function.hasFilter {
-				for row := range input.columns[function.filterColumn].cells {
-					if err := cancel.checkpoint(row); err != nil {
-						return windowExecutionShape{}, err
-					}
-					kind := input.kindAt(function.filterColumn, row)
-					if kind != kindNull && kind != kindBool {
-						return windowExecutionShape{}, fmt.Errorf(
-							"%w: FILTER row %d is not boolean", errWindowPlan, row,
-						)
-					}
+		if function.hasFilter {
+			for row := range input.columns[function.filterColumn].cells {
+				if err := cancel.checkpoint(row); err != nil {
+					return err
+				}
+				if kind := input.kindAt(function.filterColumn, row); kind != kindNull && kind != kindBool {
+					return fmt.Errorf("%w: FILTER row %d is not boolean", errWindowPlan, row)
 				}
 			}
-			if function.distinct && function.kind != windowMin && function.kind != windowMax {
-				shape.distinctEntries = shape.rows
-			}
 		}
-		switch function.kind {
-		case windowRowNumber, windowRank, windowDenseRank,
-			windowPercentRank, windowCumeDist:
-			if function.column != -1 || function.offset != 0 || function.buckets != 0 ||
-				function.nth != 0 || function.hasDefault ||
-				function.nullTreatment != windowRespectNulls || function.fromLast {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: ranking function %d has input column", errWindowPlan, at,
-				)
-			}
-			if function.kind == windowPercentRank || function.kind == windowCumeDist {
-				needsNumberBuffers = true
-			}
-		case windowNTile:
-			if function.column != -1 || function.offset != 0 || function.buckets <= 0 ||
-				function.nth != 0 || function.hasDefault ||
-				function.nullTreatment != windowRespectNulls || function.fromLast {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: NTILE function %d metadata", errWindowPlan, at,
-				)
-			}
-		case windowLag, windowLead:
-			if function.column < 0 || function.column >= columns ||
-				function.buckets != 0 || function.nth != 0 || function.fromLast {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: offset function %d column", errWindowPlan, at,
-				)
-			}
-			shape.needsNonNull = shape.needsNonNull ||
-				function.nullTreatment == windowIgnoreNulls
-		case windowCount:
-			if function.column < -1 || function.column >= columns ||
-				function.offset != 0 || function.buckets != 0 || function.nth != 0 ||
-				function.hasDefault || function.nullTreatment != windowRespectNulls ||
-				function.fromLast {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: COUNT function %d column", errWindowPlan, at,
-				)
-			}
-		case windowSum, windowAvg, windowMin, windowMax:
-			if function.column < 0 || function.column >= columns ||
-				function.offset != 0 || function.buckets != 0 || function.nth != 0 ||
-				function.hasDefault || function.nullTreatment != windowRespectNulls ||
-				function.fromLast {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: aggregate function %d column", errWindowPlan, at,
-				)
-			}
-			if function.kind != windowMin && function.kind != windowMax {
-				needsExact = true
-				for row := range input.columns[function.column].cells {
-					if err := cancel.checkpoint(row); err != nil {
-						return windowExecutionShape{}, err
-					}
-					if input.kindAt(function.column, row) != kindNumber {
-						continue
-					}
-					num := input.rawAt(function.column, row)
-					sawNumber = true
-					maxNumberBytes = max(maxNumberBytes, len(num))
-					d := filterterm.ParseDecimal(num)
-					if !d.Zero && !d.Weight.Wide {
-						weight := d.Weight.Compact
-						if weight < 0 {
-							if weight == math.MinInt64 {
-								maxCompactWeight = math.MaxInt64
-							} else {
-								weight = -weight
-							}
-						}
-						maxCompactWeight = max(maxCompactWeight, weight)
-					}
-				}
-			}
-		case windowFirstValue, windowLastValue, windowNthValue:
-			if function.column < 0 || function.column >= columns ||
-				function.offset != 0 || function.buckets != 0 || function.hasDefault ||
-				(function.kind == windowNthValue) != (function.nth > 0) ||
-				(function.fromLast && function.kind != windowNthValue) {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: value function %d metadata", errWindowPlan, at,
-				)
-			}
-			shape.needsNonNull = shape.needsNonNull ||
-				function.nullTreatment == windowIgnoreNulls
-		}
-		if !windowFunctionUsesFrame(function.kind) {
-			continue
-		}
-		if err := validateWindowFramePlan(function.frame, len(plan.order)); err != nil {
-			return windowExecutionShape{}, err
-		}
-		if function.kind == windowMin || function.kind == windowMax {
-			if function.frame.exclusion == windowExcludeNoOthers {
-				shape.needsDeque = true
-				if function.frame.unit == windowFrameRows && !function.hasFilter && !function.distinct && function.order == ExtremeJSON {
-					shape.intDequeCap = max(shape.intDequeCap, windowRowsFrameDequeCap(function.frame, shape.rows))
-				}
-			} else {
-				entries, ok := windowExtremaEntries(shape.rows)
-				if !ok {
-					return windowExecutionShape{}, errWindowSize
-				}
-				shape.extremaEntries = max(shape.extremaEntries, entries)
-			}
-		}
-		shape.needsGroups = shape.needsGroups || windowFrameNeedsGroups(function.frame)
-		if function.frame.unit != windowFrameRange || !windowFrameHasOffset(function.frame) {
-			continue
-		}
-		needsExact = true
-		needsNumberBuffers = true
-		orderCol := plan.order[0].column
-		for row := range input.columns[orderCol].cells {
-			if err := cancel.checkpoint(row); err != nil {
-				return windowExecutionShape{}, err
-			}
-			kind := input.kindAt(orderCol, row)
-			if kind == kindNull {
-				continue
-			}
-			if kind != kindNumber {
-				return windowExecutionShape{}, fmt.Errorf(
-					"%w: RANGE ORDER BY row %d is not numeric", errWindowPlan, row,
-				)
-			}
-			measureWindowNumber(input.scalarAt(orderCol, row), &sawNumber, &maxNumberBytes, &maxCompactWeight)
-		}
-		if function.frame.start.kind == windowPreceding ||
-			function.frame.start.kind == windowFollowing {
-			measureWindowNumber(
-				function.frame.start.rangeOffset,
-				&sawNumber, &maxNumberBytes, &maxCompactWeight,
-			)
-		}
-		if function.frame.end.kind == windowPreceding ||
-			function.frame.end.kind == windowFollowing {
-			measureWindowNumber(
-				function.frame.end.rangeOffset,
-				&sawNumber, &maxNumberBytes, &maxCompactWeight,
-			)
+		if function.distinct && function.kind != windowMin && function.kind != windowMax {
+			shape.distinctEntries = shape.rows
 		}
 	}
+	hasNoNavOrDefault := function.offset == 0 && function.buckets == 0 && function.nth == 0 &&
+		!function.hasDefault && function.nullTreatment == windowRespectNulls && !function.fromLast
+	switch function.kind {
+	case windowRowNumber, windowRank, windowDenseRank, windowPercentRank, windowCumeDist:
+		if function.column != -1 || !hasNoNavOrDefault {
+			return fmt.Errorf("%w: ranking function %d has input column", errWindowPlan, at)
+		}
+		if function.kind == windowPercentRank || function.kind == windowCumeDist {
+			*needsNumberBuffers = true
+		}
+	case windowNTile:
+		if function.column != -1 || function.offset != 0 || function.buckets <= 0 ||
+			function.nth != 0 || function.hasDefault ||
+			function.nullTreatment != windowRespectNulls || function.fromLast {
+			return fmt.Errorf("%w: NTILE function %d metadata", errWindowPlan, at)
+		}
+	case windowLag, windowLead:
+		if function.column < 0 || function.column >= columns ||
+			function.buckets != 0 || function.nth != 0 || function.fromLast {
+			return fmt.Errorf("%w: offset function %d column", errWindowPlan, at)
+		}
+		shape.needsNonNull = shape.needsNonNull || function.nullTreatment == windowIgnoreNulls
+	case windowCount:
+		if function.column < -1 || function.column >= columns || !hasNoNavOrDefault {
+			return fmt.Errorf("%w: COUNT function %d column", errWindowPlan, at)
+		}
+	case windowSum, windowAvg, windowMin, windowMax:
+		if function.column < 0 || function.column >= columns || !hasNoNavOrDefault {
+			return fmt.Errorf("%w: aggregate function %d column", errWindowPlan, at)
+		}
+		if function.kind != windowMin && function.kind != windowMax {
+			*needsExact = true
+			for row := range input.columns[function.column].cells {
+				if err := cancel.checkpoint(row); err != nil {
+					return err
+				}
+				if input.kindAt(function.column, row) != kindNumber {
+					continue
+				}
+				measureWindowNumber(scalar{num: input.rawAt(function.column, row)}, sawNumber, maxNumberBytes, maxCompactWeight)
+			}
+		}
+	case windowFirstValue, windowLastValue, windowNthValue:
+		if function.column < 0 || function.column >= columns ||
+			function.offset != 0 || function.buckets != 0 || function.hasDefault ||
+			(function.kind == windowNthValue) != (function.nth > 0) ||
+			(function.fromLast && function.kind != windowNthValue) {
+			return fmt.Errorf("%w: value function %d metadata", errWindowPlan, at)
+		}
+		shape.needsNonNull = shape.needsNonNull || function.nullTreatment == windowIgnoreNulls
+	}
+	if !windowFunctionUsesFrame(function.kind) {
+		return nil
+	}
+	if err := validateWindowFramePlan(function.frame, len(plan.order)); err != nil {
+		return err
+	}
+	if function.kind == windowMin || function.kind == windowMax {
+		if function.frame.exclusion == windowExcludeNoOthers {
+			shape.needsDeque = true
+			if function.frame.unit == windowFrameRows && !function.hasFilter && !function.distinct && function.order == ExtremeJSON {
+				shape.intDequeCap = max(shape.intDequeCap, windowRowsFrameDequeCap(function.frame, shape.rows))
+			}
+		} else {
+			entries, ok := windowExtremaEntries(shape.rows)
+			if !ok {
+				return errWindowSize
+			}
+			shape.extremaEntries = max(shape.extremaEntries, entries)
+		}
+	}
+	shape.needsGroups = shape.needsGroups || windowFrameNeedsGroups(function.frame)
+	if function.frame.unit != windowFrameRange || !windowFrameHasOffset(function.frame) {
+		return nil
+	}
+	*needsExact = true
+	*needsNumberBuffers = true
+	orderCol := plan.order[0].column
+	for row := range input.columns[orderCol].cells {
+		if err := cancel.checkpoint(row); err != nil {
+			return err
+		}
+		kind := input.kindAt(orderCol, row)
+		if kind == kindNull {
+			continue
+		}
+		if kind != kindNumber {
+			return fmt.Errorf("%w: RANGE ORDER BY row %d is not numeric", errWindowPlan, row)
+		}
+		measureWindowNumber(input.scalarAt(orderCol, row), sawNumber, maxNumberBytes, maxCompactWeight)
+	}
+	if function.frame.start.kind == windowPreceding || function.frame.start.kind == windowFollowing {
+		measureWindowNumber(function.frame.start.rangeOffset, sawNumber, maxNumberBytes, maxCompactWeight)
+	}
+	if function.frame.end.kind == windowPreceding || function.frame.end.kind == windowFollowing {
+		measureWindowNumber(function.frame.end.rangeOffset, sawNumber, maxNumberBytes, maxCompactWeight)
+	}
+	return nil
+}
 
+func (shape *windowExecutionShape) computeWorkCharge(
+	dataBytes int,
+	plan *windowPlan,
+	needsExact, needsNumberBuffers, sawNumber bool,
+	maxNumberBytes int,
+	maxCompactWeight int64,
+) error {
 	if plan.eligibleForRadix() {
 		shape.needsRadixPart = len(plan.partition) == 1
 		shape.needsRadixOrd = len(plan.order) == 1
@@ -282,22 +260,16 @@ func (input *relationSpool) measureWindowExecution(
 		work = saturatedBytes(work, intBytes)
 	}
 	if shape.intDequeCap != 0 {
-		ringBytes := saturatedProduct(int64(shape.intDequeCap), int64(4+8))
-		work = saturatedBytes(work, ringBytes)
+		work = saturatedBytes(work, saturatedProduct(int64(shape.intDequeCap), int64(4+8)))
 	}
 	if shape.extremaEntries != 0 {
-		work = saturatedBytes(work, saturatedProduct(
-			int64(shape.extremaEntries), windowIntSize,
-		))
+		work = saturatedBytes(work, saturatedProduct(int64(shape.extremaEntries), windowIntSize))
 	}
 	if shape.needsGroups {
 		if shape.rows == math.MaxInt {
-			return windowExecutionShape{}, errWindowSize
+			return errWindowSize
 		}
-		groupBytes := saturatedProduct(
-			int64(shape.rows+1), windowIntSize,
-		)
-		work = saturatedBytes(work, groupBytes)
+		work = saturatedBytes(work, saturatedProduct(int64(shape.rows+1), windowIntSize))
 	}
 	if shape.needsNonNull {
 		work = saturatedBytes(work, intBytes)
@@ -306,49 +278,30 @@ func (input *relationSpool) measureWindowExecution(
 		var err error
 		shape.distinctSlots, err = windowDistinctCapacity(shape.distinctEntries)
 		if err != nil {
-			return windowExecutionShape{}, err
+			return err
 		}
-		ctrlBytes := saturatedBytes(int64(shape.distinctSlots), swissGroupWidth)
-		work = saturatedBytes(work, ctrlBytes)
-		work = saturatedBytes(work, saturatedProduct(
-			int64(shape.distinctSlots), windowU32Size,
-		))
-		work = saturatedBytes(work, saturatedProduct(
-			int64(shape.distinctEntries), windowDistinctEntrySize,
-		))
+		work = saturatedBytes(work, saturatedBytes(int64(shape.distinctSlots), swissGroupWidth))
+		work = saturatedBytes(work, saturatedProduct(int64(shape.distinctSlots), windowU32Size))
+		work = saturatedBytes(work, saturatedProduct(int64(shape.distinctEntries), windowDistinctEntrySize))
 	}
 	if needsNumberBuffers {
 		shape.numberOutputBytes = 512
 		shape.negativeBytes = averageDigits + 2
 	}
 	if needsExact && sawNumber {
-		base := saturatedBytes(
-			int64(input.dataBytes()),
-			saturatedBytes(int64(shape.rows), maxCompactWeight),
-		)
-		base = saturatedBytes(
-			base, saturatedBytes(int64(maxNumberBytes), averageDigits+256),
-		)
-		shape.aggregateBytes = saturatedBytes(
-			4*aggregateAccBaseBytes, saturatedProduct(base, 16),
-		)
-		shape.aggregateBytes = min(shape.aggregateBytes, defaultAggregateBytes)
-		// AVG prints up to numeric's maximum display scale of fraction
-		// digits beside the sum's own digits.
+		base := saturatedBytes(int64(dataBytes), saturatedBytes(int64(shape.rows), maxCompactWeight))
+		base = saturatedBytes(base, saturatedBytes(int64(maxNumberBytes), averageDigits+256))
+		shape.aggregateBytes = min(saturatedBytes(4*aggregateAccBaseBytes, saturatedProduct(base, 16)), defaultAggregateBytes)
+		// AVG prints up to numeric's maximum display scale of fraction digits beside the sum's own digits.
 		outputBound := saturatedBytes(
 			saturatedBytes(int64(maxNumberBytes), 256+numericMaxDisplayScale),
 			min(maxCompactWeight, maxFixedAggregateJSON),
 		)
-		if outputBound > int64(math.MaxInt) {
-			return windowExecutionShape{}, errWindowSize
+		if outputBound > int64(math.MaxInt) || maxNumberBytes >= math.MaxInt {
+			return errWindowSize
 		}
 		shape.numberOutputBytes = max(shape.numberOutputBytes, max(int(outputBound), 512))
-		if maxNumberBytes >= math.MaxInt {
-			return windowExecutionShape{}, errWindowSize
-		}
-		shape.negativeBytes = max(
-			maxNumberBytes+1, max(shape.numberOutputBytes+1, averageDigits+2),
-		)
+		shape.negativeBytes = max(maxNumberBytes+1, max(shape.numberOutputBytes+1, averageDigits+2))
 		work = saturatedBytes(work, shape.aggregateBytes)
 	}
 	if shape.numberOutputBytes != 0 {
@@ -356,10 +309,10 @@ func (input *relationSpool) measureWindowExecution(
 		work = saturatedBytes(work, int64(shape.negativeBytes))
 	}
 	if work == math.MaxInt64 || shape.aggregateBytes == math.MaxInt64 {
-		return windowExecutionShape{}, errWindowSize
+		return errWindowSize
 	}
 	shape.workCharge = work
-	return shape, cancel.err()
+	return nil
 }
 
 func validateWindowFrame(frame windowRowsFrame, orderKeyCount ...int) error {

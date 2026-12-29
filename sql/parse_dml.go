@@ -332,24 +332,13 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 func (p *Parser) parseSavepoint() error {
 	p.savepoint = SavepointStmt{}
 	p.advance() // SAVEPOINT
-	name, namePos, err := p.parseSavepointName()
-	if err != nil {
-		return err
-	}
-	p.savepoint.Name, p.savepoint.Pos = name, namePos
-	return p.expectEnd()
+	return p.finishSavepoint(&p.savepoint, false)
 }
 
 func (p *Parser) parseReleaseSavepoint() error {
 	p.releaseSavepoint = SavepointStmt{}
 	p.advance() // RELEASE
-	p.acceptKeyword(kwSavepoint)
-	name, pos, err := p.parseSavepointName()
-	if err != nil {
-		return err
-	}
-	p.releaseSavepoint.Name, p.releaseSavepoint.Pos = name, pos
-	return p.expectEnd()
+	return p.finishSavepoint(&p.releaseSavepoint, true)
 }
 
 func (p *Parser) parseRollbackToSavepoint() error {
@@ -358,80 +347,78 @@ func (p *Parser) parseRollbackToSavepoint() error {
 	if err := p.expectKeyword(kwTo, "TO after ROLLBACK"); err != nil {
 		return err
 	}
-	p.acceptKeyword(kwSavepoint)
-	name, pos, err := p.parseSavepointName()
-	if err != nil {
-		return err
-	}
-	p.rollbackTo.Name, p.rollbackTo.Pos = name, pos
-	return p.expectEnd()
+	return p.finishSavepoint(&p.rollbackTo, true)
 }
 
-func (p *Parser) parseSavepointName() (string, int, error) {
-	if err := p.checkNameable("a savepoint name"); err != nil {
-		return "", 0, err
+func (p *Parser) finishSavepoint(dst *SavepointStmt, optionalKeyword bool) error {
+	if optionalKeyword {
+		p.acceptKeyword(kwSavepoint)
 	}
-	pos := p.tok.pos
-	name := p.internToken(p.tok)
+	if err := p.checkNameable("a savepoint name"); err != nil {
+		return err
+	}
+	dst.Name, dst.Pos = p.internToken(p.tok), p.tok.pos
 	p.advance()
-	return name, pos, nil
+	return p.expectEnd()
 }
 
 // --- shared ------------------------------------------------------------------
 
-// parseTableName reads the table an INSERT, UPDATE, or DELETE names.
-func (p *Parser) parseTableName() (string, int, error) {
-	pos := p.tok.pos
+func (p *Parser) parseTableIdent(expectedErr string, allowSubquery bool) (token, string, error) {
 	switch p.tok.kind {
 	case tokIdent:
 		if err := p.checkNameable("a table name"); err != nil {
-			return "", pos, err
+			return token{}, "", err
 		}
 	case tokQuotedIdent:
 	case tokLParen:
-		return "", pos, p.errHere("subqueries are not supported: a statement writes to one declared table")
+		if allowSubquery {
+			return token{}, "", p.errHere("subqueries are not supported: a statement writes to one declared table")
+		}
+		return token{}, "", p.errHere(expectedErr)
 	default:
-		return "", pos, p.errHere("expected a table name")
+		return token{}, "", p.errHere(expectedErr)
 	}
 	if p.tok.text == "" {
-		return "", pos, p.errHere("a table name may not be empty")
+		return token{}, "", p.errHere("a table name may not be empty")
 	}
-	headTok := p.tok
-	name := p.internToken(p.tok)
+	tok := p.tok
+	name := p.internToken(tok)
 	p.advance()
-	if p.tok.kind == tokDot {
-		isTemp := equalFoldASCII(name, "pg_temp")
-		isPublic := isPublicSchemaToken(headTok)
-		if !isTemp && !isPublic {
-			return "", pos, p.errHere("qualified table names (schema.table) are not supported")
-		}
-		p.advance() // '.'
-		switch p.tok.kind {
-		case tokIdent:
-			if err := p.checkNameable("a table name"); err != nil {
-				return "", pos, err
-			}
-		case tokQuotedIdent:
-		default:
-			if isPublic {
-				return "", pos, p.errHere("expected a table name after public.")
-			}
-			return "", pos, p.errHere("expected a table name after pg_temp.")
-		}
-		if p.tok.text == "" {
-			return "", pos, p.errHere("a table name may not be empty")
-		}
-		tbl := p.internToken(p.tok)
-		p.advance()
-		if p.tok.kind == tokDot {
-			return "", pos, p.errHere("qualified table names (schema.table) are not supported")
-		}
-		if isPublic {
-			return tbl, pos, nil
-		}
-		return "pg_temp." + tbl, pos, nil
+	return tok, name, nil
+}
+
+// parseTableName reads the table an INSERT, UPDATE, or DELETE names.
+func (p *Parser) parseTableName() (string, int, error) {
+	pos := p.tok.pos
+	headTok, name, err := p.parseTableIdent("expected a table name", true)
+	if err != nil {
+		return "", pos, err
 	}
-	return name, pos, nil
+	if p.tok.kind != tokDot {
+		return name, pos, nil
+	}
+	isTemp := equalFoldASCII(name, "pg_temp")
+	isPublic := isPublicSchemaToken(headTok)
+	if !isTemp && !isPublic {
+		return "", pos, p.errHere("qualified table names (schema.table) are not supported")
+	}
+	p.advance() // '.'
+	expected := "expected a table name after pg_temp."
+	if isPublic {
+		expected = "expected a table name after public."
+	}
+	_, tbl, err := p.parseTableIdent(expected, false)
+	if err != nil {
+		return "", pos, err
+	}
+	if p.tok.kind == tokDot {
+		return "", pos, p.errHere("qualified table names (schema.table) are not supported")
+	}
+	if isPublic {
+		return tbl, pos, nil
+	}
+	return "pg_temp." + tbl, pos, nil
 }
 
 // parseMutationTargetAlias parses a target range name. PostgreSQL accepts the

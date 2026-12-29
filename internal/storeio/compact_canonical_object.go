@@ -5,19 +5,16 @@ import (
 	"unicode/utf8"
 )
 
-// unquoteUnionKey returns the unquoted UTF-8 bytes of a canonical JSON string.
-// For clean keys without backslashes it borrows quoted[1:len-1] directly.
-func unquoteUnionKey(quoted, dst []byte) ([]byte, bool) {
-	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' {
-		return nil, false
-	}
-	inner := quoted[1 : len(quoted)-1]
-	if bytes.IndexByte(inner, '\\') < 0 {
-		return inner, utf8.Valid(inner)
-	}
+// UnescapeJSONStringInto decodes the body of a JSON string (without surrounding
+// quotes) and appends the UTF-8 bytes onto dst. When rejectControl is true,
+// unescaped bytes < 0x20 are rejected. Lone UTF-16 surrogates are rejected.
+func UnescapeJSONStringInto(inner, dst []byte, rejectControl bool) ([]byte, bool) {
 	out := dst
 	for i := 0; i < len(inner); i++ {
 		c := inner[i]
+		if rejectControl && c < 0x20 {
+			return nil, false
+		}
 		if c != '\\' {
 			out = append(out, c)
 			continue
@@ -66,7 +63,21 @@ func unquoteUnionKey(quoted, dst []byte) ([]byte, bool) {
 			return nil, false
 		}
 	}
-	if !utf8.Valid(out[len(dst):]) {
+	return out, true
+}
+
+// unquoteUnionKey returns the unquoted UTF-8 bytes of a canonical JSON string.
+// For clean keys without backslashes it borrows quoted[1:len-1] directly.
+func unquoteUnionKey(quoted, dst []byte) ([]byte, bool) {
+	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' {
+		return nil, false
+	}
+	inner := quoted[1 : len(quoted)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return inner, utf8.Valid(inner)
+	}
+	out, ok := UnescapeJSONStringInto(inner, dst, false)
+	if !ok || !utf8.Valid(out[len(dst):]) {
 		return nil, false
 	}
 	return out, true
@@ -91,6 +102,107 @@ func parseHex4(b []byte) (rune, bool) {
 		}
 	}
 	return v, true
+}
+
+// SkipJSONWS advances pos past ASCII JSON whitespace bytes.
+func SkipJSONWS(src []byte, pos int) int {
+	if pos < len(src) && src[pos] > ' ' {
+		return pos
+	}
+	for pos < len(src) {
+		switch src[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// ScanJSONString scans a JSON string literal starting at src[pos] == '"' within
+// src[:end]. It returns the index immediately after the closing quote, whether
+// any backslash escape was encountered, and whether the string is well-formed.
+func ScanJSONString(src []byte, pos, end int, rejectControl bool) (next int, hasEsc, ok bool) {
+	if pos >= end || src[pos] != '"' {
+		return -1, false, false
+	}
+	pos++ // skip opening '"'
+	for pos < end {
+		c := src[pos]
+		if c == '"' {
+			return pos + 1, hasEsc, true
+		}
+		if c == '\\' {
+			hasEsc = true
+			pos += 2
+			if rejectControl && pos > end {
+				return -1, true, false
+			}
+			continue
+		}
+		if rejectControl && c < 0x20 {
+			return -1, hasEsc, false
+		}
+		pos++
+	}
+	return -1, hasEsc, false
+}
+
+// SkipJSONValue advances past one JSON value within src[:end]. When allowWS is
+// true, leading whitespace is skipped and raw control bytes inside strings are
+// rejected; otherwise canonical (whitespace-free) framing is assumed.
+func SkipJSONValue(src []byte, pos, end int, allowWS bool) int {
+	if allowWS {
+		pos = SkipJSONWS(src, pos)
+	}
+	if pos >= end {
+		return -1
+	}
+	switch src[pos] {
+	case '"':
+		next, _, ok := ScanJSONString(src, pos, end, allowWS)
+		if !ok {
+			return -1
+		}
+		return next
+	case '{', '[':
+		depth := 1
+		pos++
+		for pos < end {
+			switch src[pos] {
+			case '"':
+				next, _, ok := ScanJSONString(src, pos, end, allowWS)
+				if !ok {
+					return -1
+				}
+				pos = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return pos + 1
+				}
+			}
+			pos++
+		}
+		return -1
+	default:
+		start := pos
+		for pos < end {
+			c := src[pos]
+			if c == ',' || c == '}' || c == ']' || (allowWS && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+				break
+			}
+			pos++
+		}
+		if allowWS && pos == start {
+			return -1
+		}
+		return pos
+	}
 }
 
 // scanCanonicalObjectMembers parses top-level "key":value pairs of a canonical
@@ -137,59 +249,15 @@ func scanCanonicalObjectMembers(src []byte, out []unionMember) ([]unionMember, b
 }
 
 func skipJSONString(src []byte, pos, end int) int {
-	pos++ // skip opening '"'
-	for pos < end {
-		c := src[pos]
-		if c == '"' {
-			return pos + 1
-		}
-		if c == '\\' {
-			pos += 2
-			continue
-		}
-		pos++
+	next, _, ok := ScanJSONString(src, pos, end, false)
+	if !ok {
+		return -1
 	}
-	return -1
+	return next
 }
 
 func skipCanonicalJSONValue(src []byte, pos, end int) int {
-	if pos >= end {
-		return -1
-	}
-	switch src[pos] {
-	case '"':
-		return skipJSONString(src, pos, end)
-	case '{', '[':
-		depth := 1
-		pos++
-		for pos < end {
-			switch src[pos] {
-			case '"':
-				pos = skipJSONString(src, pos, end)
-				if pos < 0 {
-					return -1
-				}
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					return pos + 1
-				}
-			}
-			pos++
-		}
-		return -1
-	default:
-		for pos < end && src[pos] != ',' && src[pos] != '}' && src[pos] != ']' {
-			pos++
-		}
-		if pos > end {
-			return -1
-		}
-		return pos
-	}
+	return SkipJSONValue(src, pos, end, false)
 }
 
 func findCanonicalObjectMember(src, target []byte) (val []byte, found, valid bool) {

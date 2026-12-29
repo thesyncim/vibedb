@@ -545,31 +545,29 @@ func populatePGViews(col *store.Table, snap *pgCatalogSnapshot) error {
 func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
+	emit := func(tableName, indexName, prefix, method string, ptrs []string) error {
+		cols := make([]string, len(ptrs))
+		for k, ptr := range ptrs {
+			cols[k] = columnNameFromPointer(ptr)
+		}
+		indexDef := prefix + " " + indexName + " ON public." + tableName + method + " (" + strings.Join(cols, ", ") + ")"
+		seq++
+		w := newPGJSONBuilder(buf[:0]).
+			RawUnchecked(`{"schemaname":"public","tablename":`).String(tableName).
+			RawUnchecked(`,"indexname":`).String(indexName).
+			RawUnchecked(`,"tablespace":null,"indexdef":`).String(indexDef).
+			RawByteUnchecked('}')
+		buf = w.Bytes()
+		return putCatalogRow(col, seq, buf)
+	}
 	for i := range snap.tables {
 		t := &snap.tables[i]
 		if t.pkIdxOID != 0 {
-			pkPtrs := t.meta.primaryKeyPointers()
-			cols := make([]string, len(pkPtrs))
-			for k, ptr := range pkPtrs {
-				cols[k] = columnNameFromPointer(ptr)
-			}
-			indexDef := "CREATE UNIQUE INDEX " + t.name + "_pkey ON public." + t.name + " (" + strings.Join(cols, ", ") + ")"
-			seq++
-			w := newPGJSONBuilder(buf[:0])
-			w = w.RawUnchecked(`{"schemaname":"public","tablename":`).String(t.name).
-				RawUnchecked(`,"indexname":`).String(t.name + "_pkey").
-				RawUnchecked(`,"tablespace":null,"indexdef":`).String(indexDef).
-				RawByteUnchecked('}')
-			buf = w.Bytes()
-			if err := putCatalogRow(col, seq, buf); err != nil {
+			if err := emit(t.name, t.name+"_pkey", "CREATE UNIQUE INDEX", "", t.meta.primaryKeyPointers()); err != nil {
 				return err
 			}
 		}
 		for _, idx := range t.meta.Indexes {
-			cols := make([]string, len(idx.Paths))
-			for k, ptr := range idx.Paths {
-				cols[k] = columnNameFromPointer(ptr)
-			}
 			prefix := "CREATE INDEX"
 			if idx.Unique {
 				prefix = "CREATE UNIQUE INDEX"
@@ -578,15 +576,7 @@ func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 			if idx.Method != "" {
 				method = " USING " + idx.Method
 			}
-			indexDef := prefix + " " + idx.Name + " ON public." + t.name + method + " (" + strings.Join(cols, ", ") + ")"
-			seq++
-			w := newPGJSONBuilder(buf[:0])
-			w = w.RawUnchecked(`{"schemaname":"public","tablename":`).String(t.name).
-				RawUnchecked(`,"indexname":`).String(idx.Name).
-				RawUnchecked(`,"tablespace":null,"indexdef":`).String(indexDef).
-				RawByteUnchecked('}')
-			buf = w.Bytes()
-			if err := putCatalogRow(col, seq, buf); err != nil {
+			if err := emit(t.name, idx.Name, prefix, method, idx.Paths); err != nil {
 				return err
 			}
 		}

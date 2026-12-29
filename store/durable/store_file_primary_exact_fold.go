@@ -112,15 +112,10 @@ func (c *Table) foldLiveTable(
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
 		entry := epoch.tileEntries.at(entryIdx)
-		for recIdx := epoch.pendingTileHead(pending, entryIdx); recIdx != primaryExactNilIdx; {
-			record := epoch.tileRecords.at(recIdx)
-			recIdx = record.next
-			if record.gen <= atGen {
-				changed = append(changed, primaryExactProbeTile{
-					tileID: entry.tileID, bits: record.live,
-				})
-				break
-			}
+		if record := epoch.tileRecordAt(epoch.pendingTileHead(pending, entryIdx), atGen); record != nil {
+			changed = append(changed, primaryExactProbeTile{
+				tileID: entry.tileID, bits: record.live,
+			})
 		}
 	}
 	c.foldChangedTiles = changed

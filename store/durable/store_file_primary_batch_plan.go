@@ -124,13 +124,9 @@ func (c *Table) planPrimaryBatchOverflow(state *fileStoreState) error {
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return storeio.ErrGenerationOrder
 	}
-	running := state.fileEnd
-	if len(c.primaryPendingParents) == 0 {
-		var reserveErr error
-		running, reserveErr = c.primaryVolatileReservationEnd(running)
-		if reserveErr != nil {
-			return reserveErr
-		}
+	running, reserveErr := c.primaryVolatileBaseOffset(state)
+	if reserveErr != nil {
+		return reserveErr
 	}
 	nextLogicalID := state.root.NextLogicalID
 	c.batchPrimaryOverflowPages = 0
@@ -276,14 +272,7 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 	}
 	requiredDirty += historyCharge
 	if !c.reservePrimaryParents(len(c.primaryPendingParents) + newDistinct) {
-		if !checkpointOnPressure {
-			return false, ErrCheckpointGroupPressure
-		}
-		if err := c.checkpointBufferedLocked(); err != nil {
-			return false, err
-		}
-		c.automaticCheckpoints.Add(1)
-		return true, nil
+		return c.checkpointBatchIfAllowedLocked(checkpointOnPressure)
 	}
 	// A bypassed lane reserves no journal room below; this is its cadence.
 	if checkpointed, err := c.ensureBypassedFoldHeadroomLocked(
@@ -320,13 +309,9 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 		return true, nil
 	}
 	if c.cache.DirtyCapacityAvailable() < requiredDirty {
-		if !checkpointOnPressure {
-			return false, ErrCheckpointGroupPressure
-		}
-		if err := c.checkpointBufferedLocked(); err != nil {
+		if _, err := c.checkpointBatchIfAllowedLocked(checkpointOnPressure); err != nil {
 			return false, err
 		}
-		c.automaticCheckpoints.Add(1)
 		// The checkpoint may have retired the lineage router history and then
 		// swept it if no reader remained. Recompute that component before testing
 		// the post-checkpoint admission instead of retaining a stale reservation.
@@ -368,14 +353,7 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 	}
 	if len(c.primaryPendingOverflowRetire)+
 		len(c.batchPrimaryOverflowDurable) > c.options.MaxRetiredExtents {
-		if !checkpointOnPressure {
-			return false, ErrCheckpointGroupPressure
-		}
-		if err := c.checkpointBufferedLocked(); err != nil {
-			return false, err
-		}
-		c.automaticCheckpoints.Add(1)
-		return true, nil
+		return c.checkpointBatchIfAllowedLocked(checkpointOnPressure)
 	}
 	volatileNeeded := len(c.primaryVolatileRetired) + volatileRetirements
 	if volatileNeeded > c.options.MaxRetiredExtents {

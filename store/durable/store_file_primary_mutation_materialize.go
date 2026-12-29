@@ -365,16 +365,7 @@ func (cut *primaryCheckpointCut) begin() error {
 	}
 	tx, err := c.beginWriteTransaction(
 		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize:         uint32(c.options.PageSize),
-			FileEnd:          base.fileEnd,
-			NextLogicalID:    base.root.NextLogicalID,
-			Reusable:         c.reusable,
-			ReuseJournal:     c.reuseJournal,
-			ReusableIndex:    &c.freeExtentIndex,
-			ReusablePromoter: c.reusableExtentPromoter(),
-		},
+		c.primaryWriteTxOptions(base, generation),
 	)
 	if err != nil {
 		return err

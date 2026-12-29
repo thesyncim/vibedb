@@ -193,27 +193,31 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	return nil
 }
 
-func (l *TxnLog) verifyRootDirectoryLocked() error {
-	if l == nil || l.root == nil || l.rootInfo == nil {
-		return fmt.Errorf("vibedb: transaction log directory is not open")
-	}
+func (l *TxnLog) verifyRegisteredDirectoryLocked(match func(*Table) (bool, error)) error {
 	l.regMu.Lock()
 	defer l.regMu.Unlock()
 	for _, collection := range l.collections {
 		if collection == nil || collection.file == nil {
 			return fmt.Errorf("%w: nil registered table", ErrTxnTable)
 		}
-		matches, err := storeio.FileMatchesDirectory(l.rootInfo, collection.file)
+		matches, err := match(collection)
 		if err != nil {
-			return fmt.Errorf(
-				"vibedb: prove table transaction directory: %w", err,
-			)
+			return fmt.Errorf("vibedb: prove table transaction directory: %w", err)
 		}
 		if !matches {
 			return ErrTransactionLogDirectoryMismatch
 		}
 	}
 	return nil
+}
+
+func (l *TxnLog) verifyRootDirectoryLocked() error {
+	if l == nil || l.root == nil || l.rootInfo == nil {
+		return fmt.Errorf("vibedb: transaction log directory is not open")
+	}
+	return l.verifyRegisteredDirectoryLocked(func(collection *Table) (bool, error) {
+		return storeio.FileMatchesDirectory(l.rootInfo, collection.file)
+	})
 }
 
 func (l *TxnLog) verifyMarkerDirectoryLocked() error {
@@ -230,23 +234,9 @@ func (l *TxnLog) verifyMarkerDirectoryLocked() error {
 			storeio.ErrTxnMarkerCorrupt,
 		)
 	}
-	l.regMu.Lock()
-	defer l.regMu.Unlock()
-	for _, collection := range l.collections {
-		if collection == nil || collection.file == nil {
-			return fmt.Errorf("%w: nil registered table", ErrTxnTable)
-		}
-		matches, err := l.marker.MatchesFileDirectory(collection.file)
-		if err != nil {
-			return fmt.Errorf(
-				"vibedb: prove table transaction directory: %w", err,
-			)
-		}
-		if !matches {
-			return ErrTransactionLogDirectoryMismatch
-		}
-	}
-	return nil
+	return l.verifyRegisteredDirectoryLocked(func(collection *Table) (bool, error) {
+		return l.marker.MatchesFileDirectory(collection.file)
+	})
 }
 
 func (l *TxnLog) ensureMintedLocked() error {

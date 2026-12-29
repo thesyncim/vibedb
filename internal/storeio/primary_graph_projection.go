@@ -132,10 +132,115 @@ func (c *PrimaryGraphCursor) decodeProjectionFieldRange(f *UnifiedProjectionFilt
 	return valueScratch, true
 }
 
+func (c *PrimaryGraphCursor) fallbackProjectedRow(
+	row int,
+	ordinal uint64,
+	ref PageRef,
+	fallback func(row uint64, raw []byte, overflow PageRef) (bool, error),
+	reserveFallback func(required int) ([]byte, error),
+) (accepted, handled bool, err error) {
+	if fallback == nil {
+		return false, false, nil
+	}
+	if ref != (PageRef{}) {
+		accepted, err = fallback(ordinal, nil, ref)
+		if err == ErrUnifiedProjectionFallbackUnsupported {
+			return false, false, nil
+		}
+		return accepted, true, err
+	}
+	required, ok := c.leaf.valueLength(row)
+	if !ok {
+		return false, false, nil
+	}
+	if required > cap(c.spliceScratch) {
+		if reserveFallback == nil {
+			return false, false, nil
+		}
+		buffer, reserveErr := reserveFallback(required)
+		if reserveErr != nil {
+			return false, false, reserveErr
+		}
+		if cap(buffer) < required {
+			return false, false, ErrUnifiedProjectionFallbackUnsupported
+		}
+		c.spliceScratch = buffer[:0]
+	}
+	dst := c.spliceScratch[:0:cap(c.spliceScratch)]
+	dst, ok = c.leaf.AppendValue(dst, row)
+	if !ok || len(dst) != required || cap(dst) != cap(c.spliceScratch) {
+		return false, false, nil
+	}
+	c.spliceScratch = dst
+	accepted, err = fallback(ordinal, c.spliceScratch, PageRef{})
+	if err == ErrUnifiedProjectionFallbackUnsupported {
+		return false, false, nil
+	}
+	return accepted, true, err
+}
+
+func (c *PrimaryGraphCursor) evalProjectedRow(
+	f *UnifiedProjectionFilter,
+	row int,
+	ordinal uint64,
+	shapeCount, fieldCount, filterCount int,
+	shapeWork []UnifiedProjectionShapeWorkspace,
+	streamWork []UnifiedProjectionStreamWorkspace,
+	fields []UnifiedProjectionField,
+	vcc *compactProjectionVCCState,
+	valueScratch []byte,
+	match func(row uint64, fields []UnifiedProjectionField) (bool, error),
+	visit func(row uint64, fields []UnifiedProjectionField) error,
+) (shape int, accepted, native bool, scratch []byte, err error) {
+	shape = c.leaf.rowShape(row)
+	if shape < 0 || shape >= shapeCount {
+		return shape, false, false, valueScratch, nil
+	}
+	meta := &shapeWork[shape]
+	base := shape * fieldCount
+	if !meta.prepared {
+		meta.prepared = true
+		if !c.leaf.prepareProjectionShape(shape, f.resolvers, meta, streamWork[base:base+fieldCount], valueScratch) {
+			meta.unsupported = true
+		}
+	}
+	if meta.unsupported {
+		return shape, false, false, valueScratch, nil
+	}
+	rowOrdinal := c.leaf.shapeOrdinal(row, shape)
+	if rowOrdinal < 0 || rowOrdinal >= meta.rows {
+		return shape, false, false, valueScratch, nil
+	}
+	valueScratch = valueScratch[:0]
+	var fieldOK bool
+	valueScratch, fieldOK = c.decodeProjectionFieldRange(
+		f, meta, shape, row, rowOrdinal, base, 0, filterCount,
+		streamWork, fields, vcc, valueScratch,
+	)
+	if !fieldOK || len(fields) < filterCount {
+		return shape, false, false, valueScratch, nil
+	}
+	if match == nil {
+		accepted = true
+	} else {
+		accepted, err = match(ordinal, fields[:filterCount])
+	}
+	if err != nil || !accepted {
+		return shape, accepted, true, valueScratch, err
+	}
+	valueScratch, fieldOK = c.decodeProjectionFieldRange(
+		f, meta, shape, row, rowOrdinal, base, filterCount, fieldCount,
+		streamWork, fields, vcc, valueScratch,
+	)
+	if !fieldOK {
+		return shape, false, false, valueScratch, nil
+	}
+	err = visit(ordinal, fields[:fieldCount])
+	return shape, true, true, valueScratch, err
+}
+
 // VisitProjectedMatchWithReserve is VisitProjectedMatch with one optional
 // callback for lazily growing the caller-owned fallback reconstruction buffer.
-// The ordinary entry point remains a thin wrapper for storage callers that do
-// not need generic row reconstruction.
 func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 	f *UnifiedProjectionFilter,
 	progress *UnifiedProjectionProgress,
@@ -152,12 +257,9 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 	reserveFallback func(required int) ([]byte, error),
 	batch IntegerProjectionVisitor,
 ) (supported, stopped bool, scratch []byte, err error) {
-	clearViews := func() {
+	defer func() {
 		clear(streamWork)
 		clear(fields)
-	}
-	defer func() {
-		clearViews()
 		if progress != nil && (!supported || err != nil) {
 			*progress = UnifiedProjectionProgress{}
 		}
@@ -180,50 +282,6 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		return false, false, valueScratch, nil
 	}
 
-	// A fallback row is still one evaluated row. Keep the cursor's physical row
-	// ordinal moving before the callback so a callback that takes a slow overflow
-	// path cannot leave the cursor positioned on the same row.
-	fallbackRow := func(row int, ordinal uint64, ref PageRef) (bool, bool, error) {
-		if fallback == nil {
-			return false, false, nil
-		}
-		if ref != (PageRef{}) {
-			accepted, fallbackErr := fallback(ordinal, nil, ref)
-			if fallbackErr == ErrUnifiedProjectionFallbackUnsupported {
-				return false, false, nil
-			}
-			return accepted, true, fallbackErr
-		}
-		required, ok := c.leaf.valueLength(row)
-		if !ok {
-			return false, false, nil
-		}
-		if required > cap(c.spliceScratch) {
-			if reserveFallback == nil {
-				return false, false, nil
-			}
-			buffer, reserveErr := reserveFallback(required)
-			if reserveErr != nil {
-				return false, false, reserveErr
-			}
-			if cap(buffer) < required {
-				return false, false, ErrUnifiedProjectionFallbackUnsupported
-			}
-			c.spliceScratch = buffer[:0]
-		}
-		dst := c.spliceScratch[:0:cap(c.spliceScratch)]
-		dst, ok = c.leaf.AppendValue(dst, row)
-		if !ok || len(dst) != required || cap(dst) != cap(c.spliceScratch) {
-			return false, false, nil
-		}
-		c.spliceScratch = dst
-		accepted, fallbackErr := fallback(ordinal, c.spliceScratch, PageRef{})
-		if fallbackErr == ErrUnifiedProjectionFallbackUnsupported {
-			return false, false, nil
-		}
-		return accepted, true, fallbackErr
-	}
-
 	for {
 		leafLimit := c.leaf.Len()
 		if len(c.upper) != 0 {
@@ -238,74 +296,33 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 			return false, false, valueScratch, ErrCommonPrimaryLeafCorrupt
 		}
 		shapeCount := c.leaf.ShapeCount()
-		if shapeCount > len(shapeSeen) || shapeCount > len(shapeWork) ||
-			(shapeCount > 0 && fieldCount > len(streamWork)/shapeCount) {
-			// The caller deliberately admits only a bounded shape slab. Consume
-			// this leaf through the same cursor so rows already delivered from
-			// earlier leaves are not visited again by the generic retry.
-			for c.row < leafLimit {
-				row := c.row
-				ordinal := uint64(progress.Scanned)
-				ref, overflow := c.leaf.OverflowRef(row)
-				var accepted, handled bool
-				if overflow {
-					accepted, handled, err = fallbackRow(row, ordinal, ref)
-				} else {
-					accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-				}
-				if err != nil {
-					return false, false, valueScratch, err
-				}
-				if !handled {
-					c.Close()
-					return false, false, valueScratch, nil
-				}
-				c.row++
-				progress.Scanned++
-				if accepted {
-					progress.Matched++
-					if limit > 0 && progress.Matched >= limit {
+		boundedShapes := shapeCount <= len(shapeSeen) && shapeCount <= len(shapeWork) &&
+			(shapeCount == 0 || fieldCount <= len(streamWork)/shapeCount)
+		vcc := compactProjectionVCCState{shape: -1}
+		if boundedShapes {
+			clear(shapeSeen[:shapeCount])
+			clear(shapeWork[:shapeCount])
+			clear(streamWork[:shapeCount*fieldCount])
+			// In a uniform stripe physical rank equals stream ordinal. Resolve the
+			// projection once, then consume integer blocks without per-row shape lookups.
+			if shapeCount == 1 && len(c.leaf.overflow) == 0 && fieldCount == 1 && match == nil && c.row < leafLimit {
+				meta := &shapeWork[0]
+				meta.prepared = true
+				meta.unsupported = !c.leaf.prepareProjectionShape(0, f.resolvers, meta, streamWork[:1], valueScratch)
+				stream := &streamWork[0]
+				if !meta.unsupported && !meta.union && !meta.raw && stream.hole != UnifiedHoleAbsent &&
+					(stream.view.kind == compactStreamDeltaPack || batch != nil && stream.view.kind == compactStreamPrefixInt) &&
+					meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
+					valueScratch = valueScratch[:0]
+					start := c.row
+					stopped, err = c.visitIntegerProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit, batch)
+					shapeSeen[0] = c.row - start
+					if err != nil {
+						return false, false, valueScratch, err
+					}
+					if stopped {
 						return true, true, valueScratch, nil
 					}
-				}
-			}
-			if leafLimit < c.leaf.Len() {
-				c.Close()
-				return true, false, valueScratch, nil
-			}
-			clearViews()
-			if err := c.advanceLeaf(); err != nil {
-				c.Close()
-				return false, false, valueScratch, err
-			}
-			if c.done {
-				return true, false, valueScratch, nil
-			}
-			continue
-		}
-		clear(shapeSeen[:shapeCount])
-		clear(shapeWork[:shapeCount])
-		clear(streamWork[:shapeCount*fieldCount])
-		vcc := compactProjectionVCCState{shape: -1}
-
-		// In a uniform stripe physical rank equals stream ordinal. Resolve the
-		// projection once, then consume integer blocks without per-row shape lookups.
-		if shapeCount == 1 && len(c.leaf.overflow) == 0 && fieldCount == 1 && match == nil && c.row < leafLimit {
-			meta := &shapeWork[0]
-			meta.prepared = true
-			meta.unsupported = !c.leaf.prepareProjectionShape(0, f.resolvers, meta, streamWork[:1], valueScratch)
-			stream := &streamWork[0]
-			if !meta.unsupported && !meta.union && !meta.raw && stream.hole != UnifiedHoleAbsent && (stream.view.kind == compactStreamDeltaPack || batch != nil && stream.view.kind == compactStreamPrefixInt) &&
-				meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
-				valueScratch = valueScratch[:0]
-				start := c.row
-				stopped, err = c.visitIntegerProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit, batch)
-				shapeSeen[0] = c.row - start
-				if err != nil {
-					return false, false, valueScratch, err
-				}
-				if stopped {
-					return true, true, valueScratch, nil
 				}
 			}
 		}
@@ -313,97 +330,28 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		for c.row < leafLimit {
 			row := c.row
 			ordinal := uint64(progress.Scanned)
-			var accepted bool
-			var handled bool
+			var accepted, handled, native bool
 			shape := -1
-			if ref, overflow := c.leaf.OverflowRef(row); overflow {
-				accepted, handled, err = fallbackRow(row, ordinal, ref)
-				if !handled && err == nil {
-					c.Close()
-					return false, false, valueScratch, nil
+			ref, overflow := c.leaf.OverflowRef(row)
+			if boundedShapes && !overflow {
+				shape, accepted, native, valueScratch, err = c.evalProjectedRow(
+					f, row, ordinal, shapeCount, fieldCount, filterCount,
+					shapeWork, streamWork, fields, &vcc, valueScratch, match, visit,
+				)
+				if !native && err == nil {
+					accepted, handled, err = c.fallbackProjectedRow(row, ordinal, PageRef{}, fallback, reserveFallback)
 				}
 			} else {
-				shape = c.leaf.rowShape(row)
-				if shape < 0 || shape >= shapeCount {
-					// A malformed shape cannot be reconstructed as an inline row;
-					// let the complete caller-owned fallback decide the range.
-					accepted, handled, err = false, false, nil
-					if fallback != nil {
-						accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-					}
-					if !handled && err == nil {
-						c.Close()
-						return false, false, valueScratch, nil
-					}
-				} else {
-					meta := &shapeWork[shape]
-					base := shape * fieldCount
-					if !meta.prepared {
-						meta.prepared = true
-						if !c.leaf.prepareProjectionShape(
-							shape, f.resolvers, meta,
-							streamWork[base:base+fieldCount], valueScratch,
-						) {
-							meta.unsupported = true
-						}
-					}
-					if meta.unsupported {
-						accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-						if !handled && err == nil {
-							c.Close()
-							return false, false, valueScratch, nil
-						}
-					} else {
-						rowOrdinal := c.leaf.shapeOrdinal(row, shape)
-						if rowOrdinal < 0 || rowOrdinal >= meta.rows {
-							accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-							if !handled && err == nil {
-								c.Close()
-								return false, false, valueScratch, nil
-							}
-						} else {
-							valueScratch = valueScratch[:0]
-							var fieldOK bool
-							valueScratch, fieldOK = c.decodeProjectionFieldRange(
-								f, meta, shape, row, rowOrdinal, base, 0, filterCount,
-								streamWork, fields, &vcc, valueScratch,
-							)
-							if !fieldOK {
-								accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-								if !handled && err == nil {
-									c.Close()
-									return false, false, valueScratch, nil
-								}
-							} else if len(fields) >= filterCount {
-								if match == nil {
-									accepted = true
-								} else {
-									accepted, err = match(ordinal, fields[:filterCount])
-								}
-								if err == nil && accepted {
-									valueScratch, fieldOK = c.decodeProjectionFieldRange(
-										f, meta, shape, row, rowOrdinal, base, filterCount, fieldCount,
-										streamWork, fields, &vcc, valueScratch,
-									)
-									if !fieldOK {
-										accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
-										if !handled && err == nil {
-											c.Close()
-											return false, false, valueScratch, nil
-										}
-									} else {
-										err = visit(ordinal, fields[:fieldCount])
-									}
-								}
-							}
-						}
-					}
-				}
+				accepted, handled, err = c.fallbackProjectedRow(row, ordinal, ref, fallback, reserveFallback)
 			}
 			if err != nil {
 				return false, false, valueScratch, err
 			}
-			if shape >= 0 && shape < shapeCount {
+			if !native && !handled {
+				c.Close()
+				return false, false, valueScratch, nil
+			}
+			if boundedShapes && !overflow && shape >= 0 && shape < shapeCount {
 				shapeSeen[shape]++
 			}
 			c.row++
@@ -418,17 +366,20 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 				}
 			}
 		}
-		for shape := 0; shape < shapeCount; shape++ {
-			if shapeSeen[shape] > shapeWork[shape].rows {
-				c.Close()
-				return false, false, valueScratch, nil
+		if boundedShapes {
+			for shape := 0; shape < shapeCount; shape++ {
+				if shapeSeen[shape] > shapeWork[shape].rows {
+					c.Close()
+					return false, false, valueScratch, nil
+				}
 			}
 		}
 		if leafLimit < c.leaf.Len() {
 			c.Close()
 			return true, false, valueScratch, nil
 		}
-		clearViews()
+		clear(streamWork)
+		clear(fields)
 		if err := c.advanceLeaf(); err != nil {
 			c.Close()
 			return false, false, valueScratch, err

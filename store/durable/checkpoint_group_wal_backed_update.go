@@ -31,20 +31,15 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 	}
 
 	if g.txn-g.certTxn.Load() >= g.opts.CheckpointEvery {
-		before := g.physicalCheckpoints.Load()
-		if err := g.checkpointWALBackedLocked(); err != nil {
+		if _, err := g.checkpointCountingLocked(&g.periodicCheckpoints); err != nil {
 			return err
-		}
-		if g.physicalCheckpoints.Load() != before {
-			g.periodicCheckpoints.Add(1)
 		}
 	} else if trigger := g.walBackedBudgetExceededLocked(members); trigger != walBackedTriggerNone {
-		before := g.physicalCheckpoints.Load()
-		if err := g.checkpointWALBackedLocked(); err != nil {
+		ran, err := g.checkpointCountingLocked(&g.budgetCheckpoints)
+		if err != nil {
 			return err
 		}
-		if g.physicalCheckpoints.Load() != before {
-			g.budgetCheckpoints.Add(1)
+		if ran {
 			g.budgetTriggers[trigger].Add(1)
 		}
 	}
@@ -73,12 +68,8 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 			// WAL-backed groups have no per-member recovery journal to certify;
 			// fold all members and publish checkpoint.roots before retrying so
 			// table-local structural splits operate on a certified cut.
-			before := g.physicalCheckpoints.Load()
-			if err := g.checkpointWALBackedLocked(); err != nil {
+			if _, err := g.checkpointCountingLocked(&g.pressureCheckpoints); err != nil {
 				return err
-			}
-			if g.physicalCheckpoints.Load() != before {
-				g.pressureCheckpoints.Add(1)
 			}
 			continue
 		}
@@ -99,12 +90,8 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 			return err
 		}
 		pressureRetry = true
-		before := g.physicalCheckpoints.Load()
-		if err := g.checkpointWALBackedLocked(); err != nil {
+		if _, err := g.checkpointCountingLocked(&g.pressureCheckpoints); err != nil {
 			return err
-		}
-		if g.physicalCheckpoints.Load() != before {
-			g.pressureCheckpoints.Add(1)
 		}
 	}
 	return ErrCheckpointGroupPressure

@@ -73,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/rf3-soak-report"
-          go build -o "${RUNNER_TEMP}/rf3chaos" ./bench/rf3chaos
+          go -C bench build -o "${RUNNER_TEMP}/rf3chaos" ./rf3chaos
 
       - name: Run multi-range RF3 chaos & endurance soak
         shell: bash

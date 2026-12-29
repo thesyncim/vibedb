@@ -120,6 +120,9 @@ func (d *sqlScalarDecimal) binary(
 		return dst, 0, d.rangeError(pos, op.String(), math.MaxInt64, budget)
 	}
 
+	if (op == sqlScalarDivide || op == sqlScalarModulo || op == sqlScalarIntegerDivide) && d.b.Sign() == 0 {
+		return dst, 0, &ScalarDivisionByZeroError{Pos: pos}
+	}
 	var scale int64
 	switch op {
 	case sqlScalarAdd, sqlScalarSubtract:
@@ -127,19 +130,10 @@ func (d *sqlScalarDecimal) binary(
 	case sqlScalarMultiply:
 		scale, err = d.multiply(pos, budget)
 	case sqlScalarDivide:
-		if d.b.Sign() == 0 {
-			return dst, 0, &ScalarDivisionByZeroError{Pos: pos}
-		}
 		scale, err = d.divide(pos, budget)
 	case sqlScalarModulo:
-		if d.b.Sign() == 0 {
-			return dst, 0, &ScalarDivisionByZeroError{Pos: pos}
-		}
 		scale, err = d.modulo(pos, budget)
 	case sqlScalarIntegerDivide:
-		if d.b.Sign() == 0 {
-			return dst, 0, &ScalarDivisionByZeroError{Pos: pos}
-		}
 		scale, err = d.integerDivide(pos, budget)
 	default:
 		err = fmt.Errorf("query: invalid scalar arithmetic operation %d", op)

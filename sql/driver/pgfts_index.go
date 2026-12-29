@@ -528,18 +528,10 @@ func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexD
 	if err != nil {
 		return nil, err
 	}
-	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
-	}
-	if t.meta.hasIndexName(ddl.indexName) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
+	if skip, err := c.db.checkNewSidecarIndexNameLocked(t, reg.hasIndexName(ddl.indexName), ddl); err != nil {
+		return nil, err
+	} else if skip {
+		return result{}, nil
 	}
 	meta := pgftsIndexMeta{
 		Table:      ddl.tableName,
@@ -662,8 +654,10 @@ func pgftsAllColumnsUnchanged(entries sidecarEntrySlice[pgftsIndexEntry], oldDoc
 	return true
 }
 
-func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.pgftsIdx == nil || len(seeds) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
+func (d *database) forEachPGFTSEntryLocked(
+	tableName string, t *table, deltaFn, tinFn func(*pgftsIndexEntry),
+) {
+	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
 	entries := d.pgftsIdx.tableEntries(tableName)
@@ -671,44 +665,52 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 		e := entries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
-			for i := range seeds {
-				e.upsertDeltaDocLocked(byteview.Bytes(seeds[i].key), seeds[i].document, false)
-			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		for i := range seeds {
-			e.upsertDocLocked(byteview.Bytes(seeds[i].key), seeds[i].document)
-		}
-		if len(seeds) >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
-			e.idx.Seal()
+			deltaFn(e)
+		} else {
+			e.ensureTINLoadedLocked(t)
+			tinFn(e)
 		}
 		e.mu.Unlock()
 	}
 }
 
-func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.pgftsIdx == nil || len(keys) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
+func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
+	if len(seeds) == 0 {
 		return
 	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		e.mu.Lock()
-		if e.canUseBP128DeltaLocked() {
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
+			for i := range seeds {
+				e.upsertDeltaDocLocked(byteview.Bytes(seeds[i].key), seeds[i].document, false)
+			}
+		},
+		func(e *pgftsIndexEntry) {
+			for i := range seeds {
+				e.upsertDocLocked(byteview.Bytes(seeds[i].key), seeds[i].document)
+			}
+			if len(seeds) >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
+				e.idx.Seal()
+			}
+		},
+	)
+}
+
+func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
 			for _, k := range keys {
 				e.deleteDeltaKeyLocked(byteview.Bytes(k))
 			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		for _, k := range keys {
-			e.deleteKeyLocked(byteview.Bytes(k))
-		}
-		e.mu.Unlock()
-	}
+		},
+		func(e *pgftsIndexEntry) {
+			for _, k := range keys {
+				e.deleteKeyLocked(byteview.Bytes(k))
+			}
+		},
+	)
 }
 
 func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state *txTable) {

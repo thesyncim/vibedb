@@ -63,17 +63,9 @@ func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder
 	}
 	switch v.kind {
 	case compactStreamFOR:
-		if !v.validIntegerFORData() || v.width == 64 || v.dictCount != 0 ||
-			len(v.dictDir) != 0 || len(v.dictData) != 0 {
+		base, ok := v.validOrderedIntegerFOR()
+		if !ok {
 			return false
-		}
-		base := int64(binary.LittleEndian.Uint64(v.data))
-		if v.width > 0 {
-			maxDelta := (uint64(1) << v.width) - 1
-			const maxInt64Value = uint64(1<<63 - 1)
-			if base >= 0 && maxDelta > maxInt64Value-uint64(base) {
-				return false
-			}
 		}
 		dec.kind = intFastFOR
 		dec.width = v.width
@@ -81,53 +73,25 @@ func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder
 		dec.data = v.data[8:]
 		return true
 	case compactStreamDictionary:
-		if v.dictCount <= 0 || !compactPackedMaxBelow(v.data, v.count, int(v.width), v.dictCount) {
+		var dstDict *[256]int64
+		if v.dictCount <= len(dec.dict) {
+			dstDict = &dec.dict
+		}
+		valid, allExact := unifiedCompactIntegerStreamExactDict(v, dstDict)
+		if !valid {
 			return false
 		}
-		if v.dictCount <= len(dec.dict) {
-			allExact := true
-			for id := range v.dictCount {
-				raw, ok := v.dictionaryEntry(id)
-				if !ok {
-					return false
-				}
-				val, ok := unifiedCanonicalInt64Value(raw)
-				if !ok {
-					allExact = false
-					break
-				}
-				dec.dict[id] = val
-			}
-			if allExact {
-				dec.kind = intFastDict
-				dec.width = v.width
-				dec.data = v.data
-				dec.dictCount = v.dictCount
-				return true
-			}
-			if !unifiedCompactIntegerStreamExactSlow(v) {
-				return false
-			}
-			dec.kind = intFastGeneric
+		if dstDict != nil && allExact {
+			dec.kind = intFastDict
+			dec.width = v.width
+			dec.data = v.data
+			dec.dictCount = v.dictCount
 			return true
-		}
-		for id := range v.dictCount {
-			raw, ok := v.dictionaryEntry(id)
-			if !ok {
-				return false
-			}
-			if _, ok := unifiedCanonicalInt64Value(raw); !ok {
-				if !unifiedCompactIntegerStreamExactSlow(v) {
-					return false
-				}
-				dec.kind = intFastGeneric
-				return true
-			}
 		}
 		dec.kind = intFastGeneric
 		return true
 	case compactStreamDelta:
-		if !unifiedCompactIntegerStreamExactDelta(v) {
+		if !unifiedCompactIntegerStreamExactDeltaKind(v, false) {
 			return false
 		}
 		dec.kind = intFastDelta
@@ -135,7 +99,7 @@ func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder
 		dec.deltaRow = -1
 		return true
 	case compactStreamDeltaPack:
-		if !unifiedCompactIntegerStreamExactDeltaPack(v) {
+		if !unifiedCompactIntegerStreamExactDeltaKind(v, true) {
 			return false
 		}
 		dec.kind = intFastDeltaPack
@@ -334,7 +298,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 					return false
 				}
 				cursor += k
-				value += int64(u>>1) ^ -int64(u&1)
+				value += compactZigzagDecode(u)
 			}
 			dst[0] = value
 			i = 1
@@ -345,7 +309,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				return false
 			}
 			cursor += k
-			value += int64(u>>1) ^ -int64(u&1)
+			value += compactZigzagDecode(u)
 			dst[i] = value
 		}
 		d.deltaRow = row + n
@@ -362,8 +326,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			packed := d.data[cursor+9:]
 			start := block * compactStreamRestart
 			for at := start; at < row; at++ {
-				u := compactReadBits(packed, (at-start)*width, width)
-				value += int64(u>>1) ^ -int64(u&1)
+				value += compactZigzagDecode(compactReadBits(packed, (at-start)*width, width))
 			}
 			dst[0] = value
 			d.deltaValue = value
@@ -374,8 +337,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 		}
 		value, packed, width, start := d.deltaValue, d.deltaPacked, d.deltaWidth, d.deltaBlock
 		for ; i < n; i++ {
-			u := compactReadBits(packed, (row+i-start-1)*width, width)
-			value += int64(u>>1) ^ -int64(u&1)
+			value += compactZigzagDecode(compactReadBits(packed, (row+i-start-1)*width, width))
 			dst[i] = value
 		}
 		d.deltaRow = row + n
