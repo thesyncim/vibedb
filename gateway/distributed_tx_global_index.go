@@ -690,40 +690,7 @@ func (s *ReplicatedShardParticipantStore) readPointGlobalIndexFromShard(
 	groupID uint64,
 	key []byte,
 ) (ReplicatedPointResult, error) {
-	authCtx, err := s.withAuthority(ctx)
-	if err != nil {
-		return ReplicatedPointResult{}, err
-	}
-	snap := s.catalog.Current()
-	if snap == nil {
-		return ReplicatedPointResult{}, ErrNoCatalog
-	}
-	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-		route, routeErr := s.resolveRoute(snap, groupID)
-		if routeErr != nil {
-			return ReplicatedPointResult{}, routeErr
-		}
-		_, profile, _, entryKey, relErr := s.resolveGlobalIndexRelation(snap, key)
-		if relErr != nil {
-			return ReplicatedPointResult{}, relErr
-		}
-		res, readErr := s.executor.ReadPoint(authCtx, route, ReplicatedPointRead{
-			Relation:       profile.Relation,
-			Key:            entryKey,
-			MinimumApplied: 1,
-			MaxValueBytes:  profile.MaxDocumentBytes,
-			Linearizable:   true,
-		})
-		if readErr != nil {
-			if next, ok := s.maybeRefresh(authCtx, snap, readErr); ok {
-				snap = next
-				continue
-			}
-			return ReplicatedPointResult{}, readErr
-		}
-		return res, nil
-	}
-	return ReplicatedPointResult{}, ErrStaleGeneration
+	return s.readPointResolved(ctx, groupID, "", nil, key)
 }
 
 func (s *ReplicatedShardParticipantStore) buildGlobalIndexTargetMutation(

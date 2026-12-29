@@ -364,6 +364,27 @@ func observeDurableRequestRecipePart(
 	return writer.write(raw)
 }
 
+func durableRequestHeaderDigests(c *DurableRequestExecutionContract) ([14]*replication.Digest, [6]*replication.Digest, [8]*uint64) {
+	return [14]*replication.Digest{
+		&c.KeyDigest, &c.RequestDigest, &c.KernelSemanticsDigest,
+		&c.ApplyContractDigest, &c.TransactionManifestDigest,
+		&c.RetryHomeDerivationDigest, &c.ClockContractDigest,
+		&c.CoordinatorIdentityDigest, &c.SchemaManifestDigest,
+		&c.LineageForwardingDigest, &c.InitialStateDigest,
+		&c.CommitTerminalStateDigest, &c.AbortTerminalStateDigest,
+		&c.TerminalSummaryDigest,
+	}, [6]*replication.Digest{
+		&c.PinDigest, &c.RouteSchemaCertificateDigest,
+		&c.TerminalContractDigest, &c.ProtocolProgramDigest,
+		&c.ResultGrammarDigest, &c.RetirementWitnessDigest,
+	}, [8]*uint64{
+		&c.TargetCount, &c.CommitFinalWaveCount,
+		&c.AbortFinalWaveCount, &c.MaxPendingWaveBytes,
+		&c.MaxContinuationBytes, &c.MaxTerminalBytes,
+		&c.MaxActivePayloadBytes, &c.MaxActivePayloadChunks,
+	}
+}
+
 func appendDurableRequestLogicalHeader(raw []byte, recipeBytes uint64, program DurableRequestLogicalProgram) {
 	clear(raw)
 	copy(raw[:8], durableRequestLogicalRecipeMagic[:])
@@ -377,17 +398,10 @@ func appendDurableRequestLogicalHeader(raw []byte, recipeBytes uint64, program D
 	binary.LittleEndian.PutUint32(raw[72:76], program.Identity.CoordinatorOrdinal)
 	offset := 80
 	contract := program.Contract
+	d1, d2, vals := durableRequestHeaderDigests(&contract)
 	binary.LittleEndian.PutUint64(raw[offset:offset+8], contract.CatalogGeneration)
 	offset += 8
-	for _, digest := range [...]replication.Digest{
-		contract.KeyDigest, contract.RequestDigest, contract.KernelSemanticsDigest,
-		contract.ApplyContractDigest, contract.TransactionManifestDigest,
-		contract.RetryHomeDerivationDigest, contract.ClockContractDigest,
-		contract.CoordinatorIdentityDigest, contract.SchemaManifestDigest,
-		contract.LineageForwardingDigest, contract.InitialStateDigest,
-		contract.CommitTerminalStateDigest, contract.AbortTerminalStateDigest,
-		contract.TerminalSummaryDigest,
-	} {
+	for _, digest := range d1 {
 		copy(raw[offset:offset+32], digest[:])
 		offset += 32
 	}
@@ -395,11 +409,7 @@ func appendDurableRequestLogicalHeader(raw []byte, recipeBytes uint64, program D
 	offset += 16
 	binary.LittleEndian.PutUint64(raw[offset:offset+8], contract.PinEpoch)
 	offset += 8
-	for _, digest := range [...]replication.Digest{
-		contract.PinDigest, contract.RouteSchemaCertificateDigest,
-		contract.TerminalContractDigest, contract.ProtocolProgramDigest,
-		contract.ResultGrammarDigest, contract.RetirementWitnessDigest,
-	} {
+	for _, digest := range d2 {
 		copy(raw[offset:offset+32], digest[:])
 		offset += 32
 	}
@@ -407,13 +417,8 @@ func appendDurableRequestLogicalHeader(raw []byte, recipeBytes uint64, program D
 	offset += 4
 	binary.LittleEndian.PutUint32(raw[offset:offset+4], contract.AbortTransitionTag)
 	offset += 4
-	for _, value := range [...]uint64{
-		contract.TargetCount, contract.CommitFinalWaveCount,
-		contract.AbortFinalWaveCount, contract.MaxPendingWaveBytes,
-		contract.MaxContinuationBytes, contract.MaxTerminalBytes,
-		contract.MaxActivePayloadBytes, contract.MaxActivePayloadChunks,
-	} {
-		binary.LittleEndian.PutUint64(raw[offset:offset+8], value)
+	for _, value := range vals {
+		binary.LittleEndian.PutUint64(raw[offset:offset+8], *value)
 		offset += 8
 	}
 	copy(raw[offset:offset+32], contract.PlanBuildID[:])

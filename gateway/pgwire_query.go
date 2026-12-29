@@ -86,11 +86,8 @@ func (s *postgresSession) prepareStatement(
 	text string,
 	parameterTypes []driver.ParamType,
 ) (pgwire.BackendStatement, error) {
-	if s.state == driver.SessionClosed {
-		return nil, driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return nil, driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

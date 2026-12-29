@@ -214,8 +214,13 @@ func validReplicaReplacementReceipt(receipt replicaReplacementReceipt) bool {
 	return postEmpty || postComplete
 }
 
-func appendReplicatedMembershipGrantPage(dst []byte, pageIndex byte,
-	groups []raftmember.GroupKey) ([]byte, error) {
+func appendMembershipLifecyclePage(
+	dst []byte,
+	pageKind byte,
+	pageIndex byte,
+	groups []raftmember.GroupKey,
+	keysFn func(raftmember.GroupKey) (replicatedMembershipRecordKey, replicatedMembershipPageKey),
+) ([]byte, error) {
 	if pageIndex >= replicatedMembershipGrantPages ||
 		len(groups) > maxReplicatedMembershipGrantsPerPage {
 		return dst, ErrReplicatedCatalog
@@ -224,7 +229,7 @@ func appendReplicatedMembershipGrantPage(dst []byte, pageIndex byte,
 		Groups: make([]persistedMembershipGrantGroup, len(groups)),
 	}
 	for index := range groups {
-		_, pageKey := replicatedMembershipGrantKeys(groups[index])
+		_, pageKey := keysFn(groups[index])
 		if !validMembershipGrantGroup(groups[index]) || pageKey.bucket() != pageIndex || index != 0 &&
 			compareMembershipGrantGroup(groups[index-1], groups[index]) >= 0 {
 			return dst, ErrReplicatedCatalog
@@ -235,16 +240,21 @@ func appendReplicatedMembershipGrantPage(dst []byte, pageIndex byte,
 	if err != nil {
 		return dst, err
 	}
-	id := membershipLifecyclePageID(replicatedMembershipGrantPageKeyByte, pageIndex)
+	id := membershipLifecyclePageID(pageKind, pageIndex)
 	return appendControlPlaneDocument(dst, id[:], raw, maxReplicatedMembershipGrantPageBytes)
 }
 
-func openReplicatedMembershipGrantPage(pageIndex byte, raw []byte) ([]raftmember.GroupKey, error) {
+func openMembershipLifecyclePage(
+	pageKind byte,
+	pageIndex byte,
+	raw []byte,
+	keysFn func(raftmember.GroupKey) (replicatedMembershipRecordKey, replicatedMembershipPageKey),
+) ([]raftmember.GroupKey, error) {
 	if pageIndex >= replicatedMembershipGrantPages || len(raw) == 0 ||
 		len(raw) > maxReplicatedMembershipGrantPageBytes {
 		return nil, ErrReplicatedCatalog
 	}
-	id := membershipLifecyclePageID(replicatedMembershipGrantPageKeyByte, pageIndex)
+	id := membershipLifecyclePageID(pageKind, pageIndex)
 	payload, err := openTypedControlPlaneDocument(raw, id[:], maxReplicatedMembershipGrantPageBytes)
 	if err != nil {
 		return nil, err
@@ -257,73 +267,35 @@ func openReplicatedMembershipGrantPage(pageIndex byte, raw []byte) ([]raftmember
 	groups := make([]raftmember.GroupKey, len(page.Groups))
 	for index := range page.Groups {
 		groups[index] = openPersistedMembershipGrantGroup(page.Groups[index])
-		_, pageKey := replicatedMembershipGrantKeys(groups[index])
+		_, pageKey := keysFn(groups[index])
 		if !validMembershipGrantGroup(groups[index]) || pageKey.bucket() != pageIndex || index != 0 &&
 			compareMembershipGrantGroup(groups[index-1], groups[index]) >= 0 {
 			return nil, ErrReplicatedCatalog
 		}
 	}
-	canonical, err := appendReplicatedMembershipGrantPage(nil, pageIndex, groups)
+	canonical, err := appendMembershipLifecyclePage(nil, pageKind, pageIndex, groups, keysFn)
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return nil, errors.Join(err, ErrReplicatedCatalog)
 	}
 	return groups, nil
+}
+
+func appendReplicatedMembershipGrantPage(dst []byte, pageIndex byte,
+	groups []raftmember.GroupKey) ([]byte, error) {
+	return appendMembershipLifecyclePage(dst, replicatedMembershipGrantPageKeyByte, pageIndex, groups, replicatedMembershipGrantKeys)
+}
+
+func openReplicatedMembershipGrantPage(pageIndex byte, raw []byte) ([]raftmember.GroupKey, error) {
+	return openMembershipLifecyclePage(replicatedMembershipGrantPageKeyByte, pageIndex, raw, replicatedMembershipGrantKeys)
 }
 
 func appendReplicaReplacementReceiptPage(dst []byte, pageIndex byte,
 	groups []raftmember.GroupKey) ([]byte, error) {
-	if pageIndex >= replicatedMembershipGrantPages ||
-		len(groups) > maxReplicatedMembershipGrantsPerPage {
-		return dst, ErrReplicatedCatalog
-	}
-	page := persistedMembershipGrantPage{
-		Groups: make([]persistedMembershipGrantGroup, len(groups)),
-	}
-	for index := range groups {
-		_, pageKey := replicatedReplicaReplacementReceiptKeys(groups[index])
-		if !validMembershipGrantGroup(groups[index]) || pageKey.bucket() != pageIndex || index != 0 &&
-			compareMembershipGrantGroup(groups[index-1], groups[index]) >= 0 {
-			return dst, ErrReplicatedCatalog
-		}
-		page.Groups[index] = persistMembershipGrantGroup(groups[index])
-	}
-	raw, err := vibejson.Marshal(&page)
-	if err != nil {
-		return dst, err
-	}
-	id := membershipLifecyclePageID(replicatedReplicaReplacementReceiptPageKeyByte, pageIndex)
-	return appendControlPlaneDocument(dst, id[:], raw, maxReplicatedMembershipGrantPageBytes)
+	return appendMembershipLifecyclePage(dst, replicatedReplicaReplacementReceiptPageKeyByte, pageIndex, groups, replicatedReplicaReplacementReceiptKeys)
 }
 
 func openReplicaReplacementReceiptPage(pageIndex byte, raw []byte) ([]raftmember.GroupKey, error) {
-	if pageIndex >= replicatedMembershipGrantPages || len(raw) == 0 ||
-		len(raw) > maxReplicatedMembershipGrantPageBytes {
-		return nil, ErrReplicatedCatalog
-	}
-	id := membershipLifecyclePageID(replicatedReplicaReplacementReceiptPageKeyByte, pageIndex)
-	payload, err := openTypedControlPlaneDocument(raw, id[:], maxReplicatedMembershipGrantPageBytes)
-	if err != nil {
-		return nil, err
-	}
-	var page persistedMembershipGrantPage
-	if err := vibejson.Unmarshal(payload, &page); err != nil ||
-		len(page.Groups) > maxReplicatedMembershipGrantsPerPage {
-		return nil, errors.Join(err, ErrReplicatedCatalog)
-	}
-	groups := make([]raftmember.GroupKey, len(page.Groups))
-	for index := range page.Groups {
-		groups[index] = openPersistedMembershipGrantGroup(page.Groups[index])
-		_, pageKey := replicatedReplicaReplacementReceiptKeys(groups[index])
-		if !validMembershipGrantGroup(groups[index]) || pageKey.bucket() != pageIndex || index != 0 &&
-			compareMembershipGrantGroup(groups[index-1], groups[index]) >= 0 {
-			return nil, ErrReplicatedCatalog
-		}
-	}
-	canonical, err := appendReplicaReplacementReceiptPage(nil, pageIndex, groups)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return nil, errors.Join(err, ErrReplicatedCatalog)
-	}
-	return groups, nil
+	return openMembershipLifecyclePage(replicatedReplicaReplacementReceiptPageKeyByte, pageIndex, raw, replicatedReplicaReplacementReceiptKeys)
 }
 
 func findReplicatedMembershipGrantGroup(groups []raftmember.GroupKey,

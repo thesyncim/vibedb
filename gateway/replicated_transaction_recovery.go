@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -109,14 +108,9 @@ func (executor *ReplicatedExecutor) ReadTransactionRecovery(
 				Records: value.Records, State: response.State, Retries: attempt,
 			}, nil
 		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if !validReplicatedNonterminalResponse(response) {
-				joined = errors.Join(joined, ErrReplicatedRoute)
-				preferred = 0
-				continue
-			}
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
+			var nlErr error
+			preferred, nlErr = executor.handleNotLeaderRead(route, endpoint, state, response)
+			joined = errors.Join(joined, nlErr)
 		case shardservice.ReplicatedRefusal:
 			if !validReplicatedTransactionReadRefusal(response, response.Refusal) {
 				joined = errors.Join(joined, ErrReplicatedRoute)

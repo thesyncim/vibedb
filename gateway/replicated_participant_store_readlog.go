@@ -178,6 +178,34 @@ func (l *txnReadLog) lookup(key []byte) (observedKeySnapshot, bool) {
 	return observedKeySnapshot{}, false
 }
 
+func (l *txnReadLog) appendEntry(key []byte, h uint64, snap observedKeySnapshot) {
+	if len(l.index) != 0 && h == 0 {
+		h = txnReadHash(key)
+	}
+	off := uint32(len(l.keyBuf))
+	l.keyBuf = append(l.keyBuf, key...)
+	idx := uint32(len(l.entries))
+	l.entries = append(l.entries, txnReadEntry{
+		keyOff:  off,
+		keyLen:  uint32(len(key)),
+		keyHash: h,
+		obs:     snap,
+	})
+	if len(l.index) != 0 {
+		if len(l.entries)*2 > len(l.index) {
+			l.indexRebuild()
+		} else {
+			l.indexInsert(idx, h)
+		}
+	} else if len(l.entries) > txnReadLogLinearThreshold {
+		for i := range l.entries {
+			e := &l.entries[i]
+			e.keyHash = txnReadHash(l.keyBuf[e.keyOff : e.keyOff+e.keyLen])
+		}
+		l.indexRebuild()
+	}
+}
+
 func (l *txnReadLog) record(key []byte, found bool, val []byte, nowNano int64) {
 	l.lastAccess = nowNano
 	if l.spill != nil {
@@ -195,31 +223,7 @@ func (l *txnReadLog) record(key []byte, found bool, val []byte, nowNano int64) {
 	if exists {
 		return
 	}
-	if len(l.index) != 0 && h == 0 {
-		h = txnReadHash(key)
-	}
-	off := uint32(len(l.keyBuf))
-	l.keyBuf = append(l.keyBuf, key...)
-	idx := uint32(len(l.entries))
-	l.entries = append(l.entries, txnReadEntry{
-		keyOff:  off,
-		keyLen:  uint32(len(key)),
-		keyHash: h,
-		obs:     makeObservedKeySnapshot(found, val),
-	})
-	if len(l.index) != 0 {
-		if len(l.entries)*2 > len(l.index) {
-			l.indexRebuild()
-		} else {
-			l.indexInsert(idx, h)
-		}
-	} else if len(l.entries) > txnReadLogLinearThreshold {
-		for i := range l.entries {
-			e := &l.entries[i]
-			e.keyHash = txnReadHash(l.keyBuf[e.keyOff : e.keyOff+e.keyLen])
-		}
-		l.indexRebuild()
-	}
+	l.appendEntry(key, h, makeObservedKeySnapshot(found, val))
 }
 
 func (l *txnReadLog) clonePooled() *txnReadLog {

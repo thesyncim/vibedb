@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -221,83 +222,90 @@ func validateReplicatedAlterTypeData(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var pageResp *shardservice.ShardResponse
-			var nextCursor []shardservice.Param
-			scanned := false
-			for attempt := 0; attempt < maxOnlineBackfillPageRetries; attempt++ {
-				req := &shardservice.ShardRequest{
-					Distribution:         route.Distribution,
-					Shard:                route.Shard,
-					AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
-					RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
-					OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
-					ExecutionMode:        shardservice.ExecutionReadOnly,
-					ReadPolicy:           shardservice.ReadStrong,
-					Deadline:             profile.PerShardDeadline,
-					MaxRows:              pageRows,
-					MaxResultBytes:       pageBytes,
-					SQL:                  firstPageSQL,
-				}
-				if len(afterParams) > 0 {
-					req.SQL = nextPageSQL
-					req.Params = expandKeysetCursorParams(afterParams)
-				}
-				resp, queryErr := replicatedExec.QuerySQL(ctx, route, req)
-				if queryErr != nil {
-					if isRetryableBackfillError(queryErr) {
-						if err := sleepBackfillRetry(ctx, attempt); err != nil {
-							return err
-						}
-						continue
-					}
-					return queryErr
-				}
-				if resp == nil {
+			req := replicatedReadRouteRequest(route, profile.PerShardDeadline, pageRows, pageBytes, firstPageSQL)
+			if len(afterParams) > 0 {
+				req.SQL = nextPageSQL
+				req.Params = expandKeysetCursorParams(afterParams)
+			}
+			pageResp, queryErr := querySQLWithBackfillRetry(ctx, replicatedExec, route, req, ErrSchemaRollout)
+			if queryErr != nil {
+				return queryErr
+			}
+			docIdx := len(pkCols)
+			for row := range pageResp.Rows.Len() {
+				doc, ok := documentAt(&pageResp.Rows, row, docIdx)
+				if !ok {
 					return ErrSchemaRollout
 				}
-				if resp.Kind == shardservice.ResponseError {
-					return shardError(resp)
+				converted, convErr := conv.ConvertDocument(doc, int(baseProfile.MaxDocumentBytes))
+				if convErr != nil {
+					return convErr
 				}
-				pageResp = resp
-				docIdx := len(pkCols)
-				for row := range resp.Rows.Len() {
-					doc, ok := documentAt(&resp.Rows, row, docIdx)
-					if !ok {
-						return ErrSchemaRollout
-					}
-					converted, convErr := conv.ConvertDocument(doc, int(baseProfile.MaxDocumentBytes))
-					if convErr != nil {
-						return convErr
-					}
-					if targetConstraints != nil {
-						if chkErr := targetConstraints.ValidateCheck(converted, sqlClockFrom(ctx)); chkErr != nil {
-							return chkErr
-						}
+				if targetConstraints != nil {
+					if chkErr := targetConstraints.ValidateCheck(converted, sqlClockFrom(ctx)); chkErr != nil {
+						return chkErr
 					}
 				}
-				if resp.Rows.Len() > 0 {
-					key, ok, keyErr := lastRowKey(&resp.Rows, len(pkCols))
-					if keyErr != nil {
-						return keyErr
-					}
-					if !ok {
-						return ErrSchemaRollout
-					}
-					nextCursor = key
-				}
-				scanned = true
+			}
+			if uint64(pageResp.Rows.Len()) < pageRows {
 				break
 			}
-			if !scanned {
-				return ErrReplicatedTransactionConflict
+			key, ok, keyErr := lastRowKey(&pageResp.Rows, len(pkCols))
+			if keyErr != nil {
+				return keyErr
 			}
-			if pageResp == nil || uint64(pageResp.Rows.Len()) < pageRows {
-				break
+			if !ok {
+				return ErrSchemaRollout
 			}
-			afterParams = nextCursor
+			afterParams = key
 		}
 	}
 	return nil
+}
+
+func replicatedReadRouteRequest(route ReplicatedRoute, deadline time.Duration, maxRows, maxBytes uint64, sql string) *shardservice.ShardRequest {
+	return &shardservice.ShardRequest{
+		Distribution:         route.Distribution,
+		Shard:                route.Shard,
+		AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
+		RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
+		OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
+		ExecutionMode:        shardservice.ExecutionReadOnly,
+		ReadPolicy:           shardservice.ReadStrong,
+		Deadline:             deadline,
+		MaxRows:              maxRows,
+		MaxResultBytes:       maxBytes,
+		SQL:                  sql,
+	}
+}
+
+func querySQLWithBackfillRetry(
+	ctx context.Context,
+	replicatedExec *ReplicatedExecutor,
+	route ReplicatedRoute,
+	req *shardservice.ShardRequest,
+	emptyErr error,
+) (*shardservice.ShardResponse, error) {
+	for attempt := 0; attempt < maxOnlineBackfillPageRetries; attempt++ {
+		resp, queryErr := replicatedExec.QuerySQL(ctx, route, req)
+		if queryErr != nil {
+			if isRetryableBackfillError(queryErr) {
+				if err := sleepBackfillRetry(ctx, attempt); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, queryErr
+		}
+		if resp == nil {
+			return nil, emptyErr
+		}
+		if resp.Kind == shardservice.ResponseError {
+			return nil, shardError(resp)
+		}
+		return resp, nil
+	}
+	return nil, ErrReplicatedTransactionConflict
 }
 
 func replicatedTableAnyShardHasRow(
@@ -321,45 +329,13 @@ func replicatedTableAnyShardHasRow(
 		if !ok {
 			return false, ErrReplicatedRoute
 		}
-		checked := false
-		for attempt := 0; attempt < maxOnlineBackfillPageRetries; attempt++ {
-			req := &shardservice.ShardRequest{
-				Distribution:         route.Distribution,
-				Shard:                route.Shard,
-				AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
-				RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
-				OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
-				ExecutionMode:        shardservice.ExecutionReadOnly,
-				ReadPolicy:           shardservice.ReadStrong,
-				Deadline:             profile.PerShardDeadline,
-				MaxRows:              1,
-				MaxResultBytes:       profile.PerShardBytes,
-				SQL:                  querySQL,
-			}
-			resp, queryErr := replicatedExec.QuerySQL(ctx, route, req)
-			if queryErr != nil {
-				if isRetryableBackfillError(queryErr) {
-					if err := sleepBackfillRetry(ctx, attempt); err != nil {
-						return false, err
-					}
-					continue
-				}
-				return false, queryErr
-			}
-			if resp == nil {
-				return false, ErrSchemaRollout
-			}
-			if resp.Kind == shardservice.ResponseError {
-				return false, shardError(resp)
-			}
-			if resp.Rows.Len() > 0 {
-				return true, nil
-			}
-			checked = true
-			break
+		req := replicatedReadRouteRequest(route, profile.PerShardDeadline, 1, profile.PerShardBytes, querySQL)
+		resp, queryErr := querySQLWithBackfillRetry(ctx, replicatedExec, route, req, ErrSchemaRollout)
+		if queryErr != nil {
+			return false, queryErr
 		}
-		if !checked {
-			return false, ErrReplicatedTransactionConflict
+		if resp.Rows.Len() > 0 {
+			return true, nil
 		}
 	}
 	return false, nil

@@ -233,32 +233,30 @@ func appendReplicatedOperationDirectory(dst []byte, ids [][32]byte) ([]byte, err
 }
 
 func openReplicatedOperationDirectory(raw []byte) ([][32]byte, error) {
-	if len(raw) == 0 || len(raw) > maxReplicatedOperationDirectoryBytes {
-		return nil, ErrReplicatedCatalog
-	}
-	payload, err := openTypedControlPlaneDocument(
-		raw, replicatedOperationDirectoryDocumentID[:], maxReplicatedOperationDirectoryBytes,
-	)
+	var ids [][32]byte
+	_, err := openCanonicalControlDoc(raw, replicatedOperationDirectoryDocumentID[:], maxReplicatedOperationDirectoryBytes,
+		func(directory replicatedOperationDirectory) bool {
+			if len(directory.IDs) > maxReplicatedOperations {
+				return false
+			}
+			ids = make([][32]byte, len(directory.IDs))
+			for index := range directory.IDs {
+				if len(directory.IDs[index]) != len(ids[index]) {
+					return false
+				}
+				copy(ids[index][:], directory.IDs[index])
+				if ids[index] == ([32]byte{}) || index != 0 && bytes.Compare(ids[index-1][:], ids[index][:]) >= 0 {
+					return false
+				}
+			}
+			return true
+		},
+		func(dst []byte, _ replicatedOperationDirectory) ([]byte, error) {
+			return appendReplicatedOperationDirectory(dst, ids)
+		},
+		ErrReplicatedCatalog)
 	if err != nil {
 		return nil, err
-	}
-	var directory replicatedOperationDirectory
-	if err = vibejson.Unmarshal(payload, &directory); err != nil || len(directory.IDs) > maxReplicatedOperations {
-		return nil, errors.Join(err, ErrReplicatedCatalog)
-	}
-	ids := make([][32]byte, len(directory.IDs))
-	for index := range directory.IDs {
-		if len(directory.IDs[index]) != len(ids[index]) {
-			return nil, ErrReplicatedCatalog
-		}
-		copy(ids[index][:], directory.IDs[index])
-		if ids[index] == ([32]byte{}) || index != 0 && bytes.Compare(ids[index-1][:], ids[index][:]) >= 0 {
-			return nil, ErrReplicatedCatalog
-		}
-	}
-	canonical, err := appendReplicatedOperationDirectory(nil, ids)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return nil, errors.Join(err, ErrReplicatedCatalog)
 	}
 	return ids, nil
 }

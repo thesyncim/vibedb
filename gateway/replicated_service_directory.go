@@ -90,20 +90,18 @@ func appendReplicatedServiceDirectory(
 }
 
 func openReplicatedServiceDirectory(raw []byte) (replicatedServiceDirectory, error) {
-	var directory replicatedServiceDirectory
-	payload, err := openTypedControlPlaneDocument(raw, replicatedServiceDirectoryDocumentID[:],
-		maxReplicatedServiceDirectoryBytes)
-	if err != nil {
-		return directory, err
+	return openCanonicalControlDoc(raw, replicatedServiceDirectoryDocumentID[:],
+		maxReplicatedServiceDirectoryBytes,
+		func(replicatedServiceDirectory) bool { return true },
+		appendReplicatedServiceDirectory, ErrReplicatedCatalog)
+}
+
+func appendFrontendDrainDocumentID(dst []byte, drainID [32]byte) []byte {
+	dst = append(dst, replicatedFrontendDrainDocumentPrefix[:]...)
+	for _, value := range drainID {
+		dst = append(dst, lowerHex[value>>4], lowerHex[value&0x0f])
 	}
-	if err = vibejson.Unmarshal(payload, &directory); err != nil {
-		return replicatedServiceDirectory{}, errors.Join(err, ErrReplicatedCatalog)
-	}
-	canonical, err := appendReplicatedServiceDirectory(nil, directory)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return replicatedServiceDirectory{}, errors.Join(err, ErrReplicatedCatalog)
-	}
-	return directory, nil
+	return dst
 }
 
 func appendReplicatedFrontendDrainDocument(
@@ -117,12 +115,8 @@ func appendReplicatedFrontendDrainDocument(
 	if err != nil {
 		return dst, errors.Join(err, ErrReplicatedCatalog)
 	}
-	identifier := make([]byte, 0, frontendDrainDocumentIDBytes)
-	identifier = append(identifier, replicatedFrontendDrainDocumentPrefix[:]...)
-	for _, value := range record.DrainID {
-		identifier = append(identifier, lowerHex[value>>4], lowerHex[value&0x0f])
-	}
-	return appendControlPlaneDocument(dst, identifier, payload, maxReplicatedServiceDirectoryBytes)
+	var idBuf [frontendDrainDocumentIDBytes]byte
+	return appendControlPlaneDocument(dst, appendFrontendDrainDocumentID(idBuf[:0], record.DrainID), payload, maxReplicatedServiceDirectoryBytes)
 }
 
 func openReplicatedFrontendDrainDocument(raw []byte) (FrontendDrainRecord, error) {
@@ -159,12 +153,8 @@ func openReplicatedFrontendDrainDocument(raw []byte) (FrontendDrainRecord, error
 }
 
 func frontendDrainDocumentKey(drainID [32]byte) []byte {
-	identifier := make([]byte, 0, frontendDrainDocumentIDBytes)
-	identifier = append(identifier, replicatedFrontendDrainDocumentPrefix[:]...)
-	for _, value := range drainID {
-		identifier = append(identifier, lowerHex[value>>4], lowerHex[value&0x0f])
-	}
-	return fixedControlPlaneKey(identifier)
+	var idBuf [frontendDrainDocumentIDBytes]byte
+	return fixedControlPlaneKey(appendFrontendDrainDocumentID(idBuf[:0], drainID))
 }
 
 func frontendDrainEntry(record FrontendDrainRecord, raw []byte) replicatedFrontendDrainEntry {

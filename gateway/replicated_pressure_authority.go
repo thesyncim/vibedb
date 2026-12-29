@@ -71,29 +71,26 @@ func appendReplicatedPressureRecord(dst []byte, record ReplicatedPressureRecord)
 }
 
 func openReplicatedPressureRecord(raw []byte) (ReplicatedPressureRecord, error) {
-	if len(raw) == 0 || len(raw) > MaxReplicatedPressureRecordBytes {
-		return ReplicatedPressureRecord{}, ErrReplicatedCatalog
-	}
-	payload, err := openTypedControlPlaneDocument(
-		raw, replicatedPressureDocumentID[:], MaxReplicatedPressureRecordBytes,
-	)
+	var record ReplicatedPressureRecord
+	_, err := openCanonicalControlDoc(raw, replicatedPressureDocumentID[:], MaxReplicatedPressureRecordBytes,
+		func(decoded replicatedPressurePayload) bool {
+			if len(decoded.PayloadDigest) != sha256.Size {
+				return false
+			}
+			record = ReplicatedPressureRecord{
+				CatalogGeneration: decoded.CatalogGeneration,
+				AuthorityRevision: decoded.AuthorityRevision,
+				Payload:           decoded.Payload,
+			}
+			copy(record.PayloadDigest[:], decoded.PayloadDigest)
+			return validReplicatedPressureRecord(record)
+		},
+		func(dst []byte, _ replicatedPressurePayload) ([]byte, error) {
+			return appendReplicatedPressureRecord(dst, record)
+		},
+		ErrReplicatedCatalog)
 	if err != nil {
 		return ReplicatedPressureRecord{}, err
-	}
-	var decoded replicatedPressurePayload
-	if err = vibejson.Unmarshal(payload, &decoded); err != nil ||
-		len(decoded.PayloadDigest) != sha256.Size {
-		return ReplicatedPressureRecord{}, errors.Join(err, ErrReplicatedCatalog)
-	}
-	record := ReplicatedPressureRecord{CatalogGeneration: decoded.CatalogGeneration,
-		AuthorityRevision: decoded.AuthorityRevision, Payload: decoded.Payload}
-	copy(record.PayloadDigest[:], decoded.PayloadDigest)
-	if !validReplicatedPressureRecord(record) {
-		return ReplicatedPressureRecord{}, ErrReplicatedCatalog
-	}
-	canonical, err := appendReplicatedPressureRecord(nil, record)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return ReplicatedPressureRecord{}, errors.Join(err, ErrReplicatedCatalog)
 	}
 	return record, nil
 }

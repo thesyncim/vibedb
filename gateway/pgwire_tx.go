@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -66,6 +65,13 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	return nil
 }
 
+func (s *postgresSession) resetTxState() {
+	s.txReadOnly = false
+	s.txWrites = nil
+	s.savepoints = resetSavepointStack(s.savepoints)
+	s.state = driver.SessionIdle
+}
+
 func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	s.portals.Reset()
 	if s.state == driver.SessionClosed {
@@ -74,14 +80,11 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	txDDL := s.txDDL
 	s.txDDL = nil
 	s.ddlSavepoints = resetSavepointStack(s.ddlSavepoints)
+	failed := s.state == driver.SessionFailedTransaction
 	if s.distTx != nil {
 		dtx := s.distTx
 		s.distTx = nil
-		failed := s.state == driver.SessionFailedTransaction
-		s.txReadOnly = false
-		s.txWrites = nil
-		s.savepoints = resetSavepointStack(s.savepoints)
-		s.state = driver.SessionIdle
+		s.resetTxState()
 		if failed {
 			if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
 				ctx = authCtx
@@ -102,31 +105,24 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 		}()
 		if txDDL != nil {
 			err = s.ddl(txDDL).commit(stmtCtx, dtx, nil)
+		} else {
+			_, err = dtx.Commit(stmtCtx)
 			if err != nil {
-				s.rollbackTempTx(ctx)
-			} else {
-				s.commitTempTx(ctx)
+				// Ensure an early ctx.Err() return from Commit cannot strand an
+				// active transaction in InteractiveCoordinator.activeTxns.
+				_ = dtx.Rollback(context.WithoutCancel(stmtCtx))
+				err = transactionCommitFailure(err)
 			}
-			return err
 		}
-		_, err = dtx.Commit(stmtCtx)
 		if err != nil {
-			// Ensure an early ctx.Err() return from Commit cannot strand an
-			// active transaction in InteractiveCoordinator.activeTxns.
-			_ = dtx.Rollback(context.WithoutCancel(stmtCtx))
 			s.rollbackTempTx(ctx)
-			err = transactionCommitFailure(err)
 		} else {
 			s.commitTempTx(ctx)
 		}
 		return err
 	}
-	failed := s.state == driver.SessionFailedTransaction
 	pending := s.txWrites
-	s.txReadOnly = false
-	s.txWrites = nil
-	s.savepoints = resetSavepointStack(s.savepoints)
-	s.state = driver.SessionIdle
+	s.resetTxState()
 	if failed {
 		s.rollbackTempTx(ctx)
 		return driver.ErrTransactionFailed
@@ -157,15 +153,11 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	// block, so no failure proves the block applied nothing: an unavailable
 	// group here is an unknown outcome.
 	if s.backend != nil && s.backend.WriteBatch != nil {
-		_, err = s.backend.WriteBatch(stmtCtx, s.authority, pending)
-		if err != nil {
+		if _, err = s.backend.WriteBatch(stmtCtx, s.authority, pending); err != nil {
 			s.rollbackTempTx(ctx)
 			return commitWriteFailure(stmtCtx, err)
 		}
-		s.commitTempTx(ctx)
-		return nil
-	}
-	if s.backend != nil && s.backend.Write != nil {
+	} else if s.backend != nil && s.backend.Write != nil {
 		for _, q := range pending {
 			if _, err = s.backend.Write(stmtCtx, s.authority, q); err != nil {
 				s.rollbackTempTx(ctx)
@@ -191,13 +183,10 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 	}
 	s.txDDL = nil
 	s.ddlSavepoints = resetSavepointStack(s.ddlSavepoints)
-	if s.distTx != nil {
-		dtx := s.distTx
-		s.distTx = nil
-		s.txReadOnly = false
-		s.txWrites = nil
-		s.savepoints = resetSavepointStack(s.savepoints)
-		s.state = driver.SessionIdle
+	dtx := s.distTx
+	s.distTx = nil
+	s.resetTxState()
+	if dtx != nil {
 		// Rollback is local unless the transaction must release remote row
 		// locks. The session owns this transaction until rollback completes.
 		if dtx.txn.HasRowLocks() {
@@ -208,10 +197,6 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 		s.rollbackTempTx(ctx)
 		return dtx.Rollback(ctx)
 	}
-	s.txReadOnly = false
-	s.txWrites = nil
-	s.savepoints = resetSavepointStack(s.savepoints)
-	s.state = driver.SessionIdle
 	s.rollbackTempTx(ctx)
 	return nil
 }
@@ -242,14 +227,8 @@ func (s *postgresSession) SetTransactionReadOnly(readOnly bool) error {
 }
 
 func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
-	if s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return err
 	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
@@ -288,14 +267,8 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 }
 
 func (s *postgresSession) ReleaseSavepoint(ctx context.Context, name string) error {
-	if s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return err
 	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction

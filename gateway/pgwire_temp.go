@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -446,14 +445,8 @@ func (p *gatewayTempDirectStatement) ReusableForParse() bool { return false }
 
 func (p *gatewayTempDirectStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
 	s := p.session
-	if s.state == driver.SessionClosed {
-		return driver.Result{}, driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return driver.Result{}, distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return driver.Result{}, err
 	}
 	before := s.tempCatalogEpoch()
 	res, err := p.prepared.Exec(ctx, args)
@@ -465,14 +458,8 @@ func (p *gatewayTempDirectStatement) Exec(ctx context.Context, args []any) (driv
 
 func (p *gatewayTempDirectStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
 	s := p.session
-	if s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return err
 	}
 	before := s.tempCatalogEpoch()
 	cur, err := p.prepared.Query(ctx, args)

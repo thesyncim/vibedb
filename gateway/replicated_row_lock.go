@@ -84,7 +84,7 @@ func (executor *ReplicatedExecutor) RowLock(
 			} else if callTimeout < 35*time.Second {
 				callTimeout = 35 * time.Second
 			}
-			response, callErr = executor.doReplicatedWithTimeout(ctx, endpoint, req, callTimeout)
+			response, callErr = executor.doReplicatedCore(ctx, endpoint, req, callTimeout, nil, nil, nil)
 		} else {
 			callCtx, watch := executor.watchLeaderCall(ctx, route, state, capability, leaderCallRead)
 			response, callErr = executor.doReplicated(callCtx, endpoint, req)
@@ -172,43 +172,4 @@ func (executor *ReplicatedExecutor) RowLock(
 		return shardservice.ReplicatedRowLockResultValue{}, shardservice.ReplicatedMemberState{}, joined
 	}
 	return shardservice.ReplicatedRowLockResultValue{}, shardservice.ReplicatedMemberState{}, ErrReplicatedLeader
-}
-
-func (executor *ReplicatedExecutor) doReplicatedWithTimeout(
-	ctx context.Context,
-	endpoint ReplicatedEndpoint,
-	request *shardservice.ReplicatedRequest,
-	timeout time.Duration,
-) (*shardservice.ReplicatedResponse, error) {
-	attemptCtx := ctx
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		attemptCtx, cancel = tightenTimeout(ctx, timeout)
-		defer cancel()
-	}
-	forwarded := request
-	var pooledCopy *shardservice.ReplicatedRequest
-	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
-		pooledCopy = replicatedRequestPool.Get()
-		*pooledCopy = *request
-		pooledCopy.Authority = authority
-		forwarded = pooledCopy
-	}
-	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
-		if pooledCopy != nil {
-			replicatedRequestPool.Put(pooledCopy)
-		}
-		return nil, err
-	}
-	response, err := executor.client.DoReplicated(attemptCtx, endpoint, forwarded)
-	if pooledCopy != nil {
-		replicatedRequestPool.Put(pooledCopy)
-	}
-	if err == nil && response != nil && response.HasState &&
-		(response.State.Fence.MemberID != endpoint.Member ||
-			response.State.Fence.StoreID != endpoint.StoreID ||
-			response.State.Fence.NodeIncarnation != endpoint.NodeIncarnation) {
-		return nil, ErrReplicatedRoute
-	}
-	return response, err
 }

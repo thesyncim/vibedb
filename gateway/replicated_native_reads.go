@@ -630,14 +630,9 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			return ReplicatedBatchPointResult{Applied: response.ReadApplied,
 				Packed: response.Value, State: response.State, Retries: attempt, view: view}, nil
 		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if !validReplicatedNonterminalResponse(response) {
-				joined = errors.Join(joined, ErrReplicatedRoute)
-				preferred = 0
-				continue
-			}
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
+			var nlErr error
+			preferred, nlErr = executor.handleNotLeaderRead(route, endpoint, state, response)
+			joined = errors.Join(joined, nlErr)
 		case shardservice.ReplicatedRefusal:
 			if !validReplicatedReadRefusal(response, response.Refusal) {
 				joined = errors.Join(joined, ErrReplicatedRoute)
@@ -793,14 +788,9 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 				Found: response.Kind == shardservice.ReplicatedReadFound,
 				Value: response.Value, State: response.State, Retries: attempt}, nil
 		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if !validReplicatedNonterminalResponse(response) {
-				joined = errors.Join(joined, ErrReplicatedRoute)
-				preferred = 0
-				continue
-			}
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
+			var nlErr error
+			preferred, nlErr = executor.handleNotLeaderRead(route, endpoint, state, response)
+			joined = errors.Join(joined, nlErr)
 		case shardservice.ReplicatedRefusal:
 			if !validReplicatedReadRefusal(response, response.Refusal) {
 				joined = errors.Join(joined, ErrReplicatedRoute)
@@ -825,6 +815,19 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 		return ReplicatedPointResult{}, newReplicatedReadOverloadError()
 	}
 	return ReplicatedPointResult{}, errors.Join(ErrReplicatedLeader, joined)
+}
+
+func (executor *ReplicatedExecutor) handleNotLeaderRead(
+	route ReplicatedRoute,
+	endpoint ReplicatedEndpoint,
+	state shardservice.ReplicatedMemberState,
+	response *shardservice.ReplicatedResponse,
+) (uint64, error) {
+	executor.leaderHints.invalidate(route, endpoint, state)
+	if !validReplicatedNonterminalResponse(response) {
+		return 0, ErrReplicatedRoute
+	}
+	return response.State.LeaderID, raftmodel.ErrNotLeader
 }
 
 func (executor *ReplicatedExecutor) readEndpoint(

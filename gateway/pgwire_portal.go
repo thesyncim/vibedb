@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -51,15 +50,8 @@ func (p *postgresPortal) AppendSchema(dst []query.OutputColumn) []query.OutputCo
 }
 func (p *postgresPortal) Close() error { p.session = nil; return nil }
 func (p *postgresPortal) check(ctx context.Context, args []any) error {
-	s := p.session
-	if s == nil || s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return distributedtxn.ErrTransactionExpired
+	if err := p.session.checkReady(ctx); err != nil {
+		return err
 	}
 	if len(args) != 0 {
 		return errors.New("gateway: cursor commands take no parameters")

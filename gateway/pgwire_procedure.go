@@ -64,11 +64,8 @@ func (s *postgresSession) readCallDefinition(ctx context.Context, call *sqlast.C
 
 func (p *postgresCall) refresh(ctx context.Context) error {
 	s := p.host.postgresSession
-	if s == nil || s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return err
 	}
 	if err := s.requireCapability(serviceauthz.CapabilityDataWrite); err != nil {
 		return err

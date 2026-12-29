@@ -602,31 +602,30 @@ func openOptionalReplicatedFailurePage(index byte, result ReplicatedPointResult)
 }
 
 func openReplicatedFailurePage(index byte, raw []byte) ([]persistedFailureIdentity, error) {
-	if index >= replicatedFailurePageCount || len(raw) == 0 || len(raw) > maxReplicatedFailurePageBytes {
+	if index >= replicatedFailurePageCount {
 		return nil, ErrReplicatedFailureAuthority
 	}
 	id := replicatedFailurePageID(index)
-	payload, err := openTypedControlPlaneDocument(raw, id[:], maxReplicatedFailurePageBytes)
-	if err != nil {
-		return nil, err
-	}
-	var page replicatedFailurePage
-	if err = vibejson.Unmarshal(payload, &page); err != nil || len(page.Identities) > maxReplicatedFailureGroupsPerPage {
-		return nil, ErrReplicatedFailureAuthority
-	}
-	for ordinal, identity := range page.Identities {
-		group := openPersistedMembershipGrantGroup(identity.Group)
-		_, pageKey := replicatedFailureKeys(group, identity.Suspect)
-		if !validMembershipGrantGroup(group) || identity.Suspect == 0 || pageKey.bucket() != index ||
-			ordinal > 0 && compareReplicatedFailureIdentity(page.Identities[ordinal-1], identity) >= 0 {
-			return nil, ErrReplicatedFailureAuthority
-		}
-	}
-	canonical, err := appendReplicatedFailurePage(nil, index, page.Identities)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return nil, ErrReplicatedFailureAuthority
-	}
-	return page.Identities, nil
+	page, err := openCanonicalControlDoc(raw, id[:], maxReplicatedFailurePageBytes,
+		func(p replicatedFailurePage) bool {
+			if len(p.Identities) > maxReplicatedFailureGroupsPerPage {
+				return false
+			}
+			for ordinal, identity := range p.Identities {
+				group := openPersistedMembershipGrantGroup(identity.Group)
+				_, pageKey := replicatedFailureKeys(group, identity.Suspect)
+				if !validMembershipGrantGroup(group) || identity.Suspect == 0 || pageKey.bucket() != index ||
+					ordinal > 0 && compareReplicatedFailureIdentity(p.Identities[ordinal-1], identity) >= 0 {
+					return false
+				}
+			}
+			return true
+		},
+		func(dst []byte, p replicatedFailurePage) ([]byte, error) {
+			return appendReplicatedFailurePage(dst, index, p.Identities)
+		},
+		ErrReplicatedFailureAuthority)
+	return page.Identities, err
 }
 
 func compareReplicatedFailureIdentity(left, right persistedFailureIdentity) int {

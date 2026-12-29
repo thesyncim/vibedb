@@ -85,246 +85,240 @@ func (authority *ReplicatedCatalogAuthority) PutScalingIntent(ctx context.Contex
 			return err
 		}
 	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	key := scalingIntentKey(intent.ID)
-	current, err := authority.readRaw(ctx, key, maxScalingIntentRecordBytes)
-	if err != nil {
-		return err
-	}
-	var prior ScalingIntent
-	if current.Found {
-		prior, err = openScalingIntentRecord(current.Value, intent.ID)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		key := scalingIntentKey(intent.ID)
+		current, err := authority.readRaw(ctx, key, maxScalingIntentRecordBytes)
 		if err != nil {
 			return err
 		}
-		if revisionRetryMatches(expectedRevision, intent.Revision) && bytes.Equal(current.Value, mustAppendScalingIntent(intent)) {
-			return nil
-		}
-		if expectedRevision != prior.Revision || intent.Revision != prior.Revision+1 ||
-			intent.CatalogGeneration != prior.CatalogGeneration || intent.Request.ID() != prior.Request.ID() ||
-			intent.Request.Kind != prior.Request.Kind {
+		var prior ScalingIntent
+		if current.Found {
+			prior, err = openScalingIntentRecord(current.Value, intent.ID)
+			if err != nil {
+				return err
+			}
+			if revisionRetryMatches(expectedRevision, intent.Revision) && bytes.Equal(current.Value, mustAppendScalingIntent(intent)) {
+				return nil
+			}
+			if expectedRevision != prior.Revision || intent.Revision != prior.Revision+1 ||
+				intent.CatalogGeneration != prior.CatalogGeneration || intent.Request.ID() != prior.Request.ID() ||
+				intent.Request.Kind != prior.Request.Kind {
+				return ErrScalingRevision
+			}
+			if prior.State >= ScalingComplete {
+				return ErrScalingState
+			}
+			if intent.State != prior.State && !prior.State.Allows(intent.State) {
+				return ErrScalingState
+			}
+			if !sameScalingIntentImmutable(prior, intent) {
+				return ErrScalingIdentity
+			}
+			if len(intent.OutstandingMoves) != 0 && intent.State == ScalingCancelled {
+				return ErrScalingState
+			}
+			if intent.State == ScalingCancelled && len(prior.OutstandingMoves) != 0 {
+				return ErrScalingState
+			}
+		} else if expectedRevision != 0 || intent.Revision != 1 || intent.State != ScalingReserved {
 			return ErrScalingRevision
 		}
-		if prior.State >= ScalingComplete {
-			return ErrScalingState
+		var terminalEnrollmentFence []NativeMutation
+		if intent.State >= ScalingComplete {
+			// Parent status is only a projection of child work. Even before a
+			// move operation is journaled, a Reserved/Prepared child can own a
+			// physical side effect. Fence the full active directory so child
+			// admission and cancellation cannot both commit from the same cut.
+			enrollmentResult, readErr := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
+			if readErr != nil {
+				return readErr
+			}
+			if enrollmentResult.Found {
+				entries, openErr := openScalingIDDirectory(enrollmentResult.Value, enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents)
+				if openErr != nil {
+					return openErr
+				}
+				for _, entry := range entries {
+					var id [32]byte
+					copy(id[:], entry.ID)
+					child, readErr := authority.readEnrollmentDirectoryEntry(ctx, id, entry)
+					if readErr != nil {
+						return readErr
+					}
+					if child.ParentScalingIntentID == intent.ID && child.State < EnrollmentComplete {
+						return ErrScalingState
+					}
+				}
+			}
+			empty, appendErr := appendScalingIDDirectory(nil, enrollmentDirectoryDocumentID[:], nil, maxEnrollmentDirectoryBytes)
+			if appendErr != nil {
+				return appendErr
+			}
+			terminalEnrollmentFence = append(terminalEnrollmentFence, scalingPresenceFenceMutation(enrollmentResult, enrollmentDirectoryKey, empty))
 		}
-		if intent.State != prior.State && !prior.State.Allows(intent.State) {
-			return ErrScalingState
-		}
-		if !sameScalingIntentImmutable(prior, intent) {
-			return ErrScalingIdentity
-		}
-		if len(intent.OutstandingMoves) != 0 && intent.State == ScalingCancelled {
-			return ErrScalingState
-		}
-		if intent.State == ScalingCancelled && len(prior.OutstandingMoves) != 0 {
-			return ErrScalingState
-		}
-	} else if expectedRevision != 0 || intent.Revision != 1 || intent.State != ScalingReserved {
-		return ErrScalingRevision
-	}
-	var terminalEnrollmentFence []NativeMutation
-	if intent.State >= ScalingComplete {
-		// Parent status is only a projection of child work. Even before a
-		// move operation is journaled, a Reserved/Prepared child can own a
-		// physical side effect. Fence the full active directory so child
-		// admission and cancellation cannot both commit from the same cut.
-		enrollmentResult, readErr := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
-		if readErr != nil {
-			return readErr
-		}
-		if enrollmentResult.Found {
-			entries, openErr := openScalingIDDirectory(enrollmentResult.Value, enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents)
+		var drainNodeResult ReplicatedPointResult
+		var drainNodeKey []byte
+		var gatewayDrainAdmission bool
+		if intent.Request.Kind == ScalingScaleIn || intent.Request.Kind == ScalingDecommission {
+			if !intent.Request.Drain.Valid() {
+				return ErrScalingIdentity
+			}
+			drainNodeKey = scalingNodeKey(intent.Request.Drain.NodeID, intent.Request.Drain.Incarnation)
+			drainNodeResult, err = authority.readRaw(ctx, drainNodeKey, maxScalingNodeRecordBytes)
+			if err != nil || !drainNodeResult.Found {
+				return errors.Join(err, ErrScalingIdentity)
+			}
+			drainNode, openErr := openScalingNodeRecord(drainNodeResult.Value, intent.Request.Drain.NodeID, intent.Request.Drain.Incarnation)
 			if openErr != nil {
 				return openErr
 			}
-			for _, entry := range entries {
-				var id [32]byte
-				copy(id[:], entry.ID)
-				child, readErr := authority.readEnrollmentDirectoryEntry(ctx, id, entry)
-				if readErr != nil {
-					return readErr
-				}
-				if child.ParentScalingIntentID == intent.ID && child.State < EnrollmentComplete {
-					return ErrScalingState
-				}
+			if !current.Found && drainNode.Lifecycle != NodeActive {
+				return ErrScalingState
 			}
-		}
-		empty, appendErr := appendScalingIDDirectory(nil, enrollmentDirectoryDocumentID[:], nil, maxEnrollmentDirectoryBytes)
-		if appendErr != nil {
-			return appendErr
-		}
-		terminalEnrollmentFence = append(terminalEnrollmentFence, scalingPresenceFenceMutation(enrollmentResult, enrollmentDirectoryKey, empty))
-	}
-	var drainNodeResult ReplicatedPointResult
-	var drainNodeKey []byte
-	var gatewayDrainAdmission bool
-	if intent.Request.Kind == ScalingScaleIn || intent.Request.Kind == ScalingDecommission {
-		if !intent.Request.Drain.Valid() {
-			return ErrScalingIdentity
-		}
-		drainNodeKey = scalingNodeKey(intent.Request.Drain.NodeID, intent.Request.Drain.Incarnation)
-		drainNodeResult, err = authority.readRaw(ctx, drainNodeKey, maxScalingNodeRecordBytes)
-		if err != nil || !drainNodeResult.Found {
-			return errors.Join(err, ErrScalingIdentity)
-		}
-		drainNode, openErr := openScalingNodeRecord(drainNodeResult.Value, intent.Request.Drain.NodeID, intent.Request.Drain.Incarnation)
-		if openErr != nil {
-			return openErr
-		}
-		if !current.Found && drainNode.Lifecycle != NodeActive {
-			return ErrScalingState
-		}
-		if current.Found && drainNode.Lifecycle != NodeActive && drainNode.Lifecycle != NodeDraining && drainNode.Lifecycle != NodeDecommissioned {
-			return ErrScalingState
-		}
-		gatewayDrainAdmission = !current.Found && intent.Request.Kind == ScalingDecommission &&
-			drainNode.Roles&NodeRoleGateway != 0
-	}
-	directoryResult, err := authority.readRaw(ctx, scalingIntentDirectoryKey, maxScalingIntentDirectoryBytes)
-	if err != nil {
-		return err
-	}
-	// A gateway frontend has one irreversible admission fence.  Refuse a
-	// second distinct decommission while the first gateway intent is still
-	// live, before this intent can be published and before its frontend can
-	// reserve a drain slot or close admission.  The guard is evaluated against
-	// exactly the directory bytes the digest CAS below expects, so two
-	// authorities racing from one cut cannot both pass it: a guard read at an
-	// earlier cut than the CAS would admit both.
-	if gatewayDrainAdmission {
-		activeGatewayDrains, readErr := authority.activeGatewayFrontendDrainIDsAt(ctx, directoryResult)
-		if readErr != nil {
-			return readErr
-		}
-		if activeGatewayDrains != nil && activeGatewayDrains.Len() > 0 {
-			var conflict bool
-			activeGatewayDrains.Iterate(func(key []byte) bool {
-				if len(key) != 32 || [32]byte(key) != intent.ID {
-					conflict = true
-					return false
-				}
-				return true
-			})
-			if conflict {
-				return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
+			if current.Found && drainNode.Lifecycle != NodeActive && drainNode.Lifecycle != NodeDraining && drainNode.Lifecycle != NodeDecommissioned {
+				return ErrScalingState
 			}
+			gatewayDrainAdmission = !current.Found && intent.Request.Kind == ScalingDecommission &&
+				drainNode.Roles&NodeRoleGateway != 0
 		}
-	}
-	var completionFences []NativeMutation
-	if intent.State == ScalingComplete &&
-		(intent.Request.Kind == ScalingScaleIn || intent.Request.Kind == ScalingDecommission) {
-		if (!directoryResult.Found && intent.Evidence.ScalingDirectoryDigest != (replication.Digest{})) ||
-			(directoryResult.Found && scalingDigest(directoryResult.Value) != intent.Evidence.ScalingDirectoryDigest) {
-			return ErrScalingRevision
-		}
-		completionFences, err = authority.scalingCompletionFenceMutations(ctx, intent.Evidence)
+		directoryResult, err := authority.readRaw(ctx, scalingIntentDirectoryKey, maxScalingIntentDirectoryBytes)
 		if err != nil {
 			return err
 		}
-	}
-	var entries []scalingIDDirectoryEntry
-	if directoryResult.Found {
-		entries, err = openScalingIDDirectory(directoryResult.Value, scalingIntentDirectoryDocumentID[:], maxScalingIntentDirectoryBytes, MaxScalingIntents)
-		if err != nil {
-			return err
-		}
-	}
-	recordBytes, err := appendScalingIntentRecord(nil, intent)
-	if err != nil {
-		return err
-	}
-	recordDigest := scalingDigest(recordBytes)
-	var historyResult ReplicatedPointResult
-	var historyEntries []scalingIDDirectoryEntry
-	var historyBytes []byte
-	var evictedHistory scalingIDDirectoryEntry
-	var evictedHistoryFound bool
-	if intent.State >= ScalingComplete {
-		removeScalingDirectoryEntry(&entries, intent.ID)
-		historyEntries, historyResult, err = authority.readTerminalHistory(ctx, scalingHistoryKey, scalingHistoryDocumentID[:], maxScalingTerminalHistoryBytes, maxScalingTerminalHistory)
-		if err != nil {
-			return err
-		}
-		// A completed decommission intent remains the terminal node's durable
-		// SafeToStop proof. Do not evict such a history row while its
-		// Decommissioned node record still exists; otherwise a later nodes read
-		// would regress from a committed terminal ACK to an unexplained
-		// tombstone. Replacement removes the old node row atomically, after
-		// which its history entry becomes evictable again.
-		if _, alreadyRetained := findScalingDirectoryEntry(historyEntries, intent.ID); !alreadyRetained &&
-			len(historyEntries) >= maxScalingTerminalHistory {
-			evictable, found, findErr := authority.findEvictableScalingTerminalHistory(ctx, historyEntries)
-			if findErr != nil {
-				return findErr
+		// A gateway frontend has one irreversible admission fence.  Refuse a
+		// second distinct decommission while the first gateway intent is still
+		// live, before this intent can be published and before its frontend can
+		// reserve a drain slot or close admission.  The guard is evaluated against
+		// exactly the directory bytes the digest CAS below expects, so two
+		// authorities racing from one cut cannot both pass it: a guard read at an
+		// earlier cut than the CAS would admit both.
+		if gatewayDrainAdmission {
+			activeGatewayDrains, readErr := authority.activeGatewayFrontendDrainIDsAt(ctx, directoryResult)
+			if readErr != nil {
+				return readErr
 			}
-			if !found {
-				return ErrScalingMetadataBound
-			}
-			for index, entry := range historyEntries {
-				if bytes.Equal(entry.ID, evictable.ID) {
-					historyEntries = append(historyEntries[:index], historyEntries[index+1:]...)
-					break
+			if activeGatewayDrains != nil && activeGatewayDrains.Len() > 0 {
+				var conflict bool
+				activeGatewayDrains.Iterate(func(key []byte) bool {
+					if len(key) != 32 || [32]byte(key) != intent.ID {
+						conflict = true
+						return false
+					}
+					return true
+				})
+				if conflict {
+					return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
 				}
 			}
-			evictedHistory, evictedHistoryFound = evictable, true
 		}
-		if !evictedHistoryFound {
-			evictedHistory, evictedHistoryFound = terminalHistoryEntry(&historyEntries, intent.ID, intent.Revision, recordDigest, maxScalingTerminalHistory)
+		var completionFences []NativeMutation
+		if intent.State == ScalingComplete &&
+			(intent.Request.Kind == ScalingScaleIn || intent.Request.Kind == ScalingDecommission) {
+			if (!directoryResult.Found && intent.Evidence.ScalingDirectoryDigest != (replication.Digest{})) ||
+				(directoryResult.Found && scalingDigest(directoryResult.Value) != intent.Evidence.ScalingDirectoryDigest) {
+				return ErrScalingRevision
+			}
+			completionFences, err = authority.scalingCompletionFenceMutations(ctx, intent.Evidence)
+			if err != nil {
+				return err
+			}
+		}
+		var entries []scalingIDDirectoryEntry
+		if directoryResult.Found {
+			entries, err = openScalingIDDirectory(directoryResult.Value, scalingIntentDirectoryDocumentID[:], maxScalingIntentDirectoryBytes, MaxScalingIntents)
+			if err != nil {
+				return err
+			}
+		}
+		recordBytes, err := appendScalingIntentRecord(nil, intent)
+		if err != nil {
+			return err
+		}
+		recordDigest := scalingDigest(recordBytes)
+		var historyResult ReplicatedPointResult
+		var historyEntries []scalingIDDirectoryEntry
+		var historyBytes []byte
+		var evictedHistory scalingIDDirectoryEntry
+		var evictedHistoryFound bool
+		if intent.State >= ScalingComplete {
+			removeScalingDirectoryEntry(&entries, intent.ID)
+			historyEntries, historyResult, err = authority.readTerminalHistory(ctx, scalingHistoryKey, scalingHistoryDocumentID[:], maxScalingTerminalHistoryBytes, maxScalingTerminalHistory)
+			if err != nil {
+				return err
+			}
+			// A completed decommission intent remains the terminal node's durable
+			// SafeToStop proof. Do not evict such a history row while its
+			// Decommissioned node record still exists; otherwise a later nodes read
+			// would regress from a committed terminal ACK to an unexplained
+			// tombstone. Replacement removes the old node row atomically, after
+			// which its history entry becomes evictable again.
+			if _, alreadyRetained := findScalingDirectoryEntry(historyEntries, intent.ID); !alreadyRetained &&
+				len(historyEntries) >= maxScalingTerminalHistory {
+				evictable, found, findErr := authority.findEvictableScalingTerminalHistory(ctx, historyEntries)
+				if findErr != nil {
+					return findErr
+				}
+				if !found {
+					return ErrScalingMetadataBound
+				}
+				for index, entry := range historyEntries {
+					if bytes.Equal(entry.ID, evictable.ID) {
+						historyEntries = append(historyEntries[:index], historyEntries[index+1:]...)
+						break
+					}
+				}
+				evictedHistory, evictedHistoryFound = evictable, true
+			}
+			if !evictedHistoryFound {
+				evictedHistory, evictedHistoryFound = terminalHistoryEntry(&historyEntries, intent.ID, intent.Revision, recordDigest, maxScalingTerminalHistory)
+			} else {
+				// The selected evictable entry was removed above, so this insertion
+				// cannot evict a protected terminal row a second time.
+				_, _ = terminalHistoryEntry(&historyEntries, intent.ID, intent.Revision, recordDigest, maxScalingTerminalHistory)
+			}
+			historyBytes, err = appendScalingIDDirectory(nil, scalingHistoryDocumentID[:], historyEntries, maxScalingTerminalHistoryBytes)
+			if err != nil {
+				return err
+			}
 		} else {
-			// The selected evictable entry was removed above, so this insertion
-			// cannot evict a protected terminal row a second time.
-			_, _ = terminalHistoryEntry(&historyEntries, intent.ID, intent.Revision, recordDigest, maxScalingTerminalHistory)
+			insertScalingDirectoryEntry(&entries, intent.ID, intent.Revision, recordDigest)
 		}
-		historyBytes, err = appendScalingIDDirectory(nil, scalingHistoryDocumentID[:], historyEntries, maxScalingTerminalHistoryBytes)
+		directoryBytes, err := appendScalingIDDirectory(nil, scalingIntentDirectoryDocumentID[:], entries, maxScalingIntentDirectoryBytes)
 		if err != nil {
 			return err
 		}
-	} else {
-		insertScalingDirectoryEntry(&entries, intent.ID, intent.Revision, recordDigest)
-	}
-	directoryBytes, err := appendScalingIDDirectory(nil, scalingIntentDirectoryDocumentID[:], entries, maxScalingIntentDirectoryBytes)
-	if err != nil {
-		return err
-	}
-	mutations := make([]NativeMutation, 0, 5)
-	if drainNodeResult.Found {
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual, Key: drainNodeKey,
-			Value: drainNodeResult.Value, ExpectedValueLength: uint64(len(drainNodeResult.Value)),
-			ExpectedValueDigest: scalingDigest(drainNodeResult.Value)})
-	}
-	mutations = append(mutations,
-		scalingRecordMutation(current, key, recordBytes),
-		scalingDirectoryMutation(directoryResult, scalingIntentDirectoryKey, directoryBytes))
-	if intent.State >= ScalingComplete {
-		mutations = append(mutations, scalingDirectoryMutation(historyResult, scalingHistoryKey, historyBytes))
-		if evictedHistoryFound {
-			var evictedID [32]byte
-			copy(evictedID[:], evictedHistory.ID)
-			evictedRaw, readErr := authority.readRaw(ctx, scalingIntentKey(evictedID), maxScalingIntentRecordBytes)
-			if readErr != nil || !evictedRaw.Found || scalingDigest(evictedRaw.Value) != replication.Digest(evictedHistory.Digest) {
-				return errors.Join(readErr, ErrReplicatedCatalogConflict)
-			}
-			mutations = append(mutations, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
-				Key: scalingIntentKey(evictedID), ExpectedValueLength: uint64(len(evictedRaw.Value)),
-				ExpectedValueDigest: scalingDigest(evictedRaw.Value)})
+		mutations := make([]NativeMutation, 0, 5)
+		if drainNodeResult.Found {
+			mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual, Key: drainNodeKey,
+				Value: drainNodeResult.Value, ExpectedValueLength: uint64(len(drainNodeResult.Value)),
+				ExpectedValueDigest: scalingDigest(drainNodeResult.Value)})
 		}
-	}
-	mutations = append(mutations, completionFences...)
-	// Scale-in/decommission completion already fences the enrollment directory
-	// as part of its reference evidence. Avoid duplicate mutations for that key.
-	if len(completionFences) == 0 {
-		mutations = append(mutations, terminalEnrollmentFence...)
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	return scalingMutationError(result, err, authority.session)
+		mutations = append(mutations,
+			scalingRecordMutation(current, key, recordBytes),
+			scalingDirectoryMutation(directoryResult, scalingIntentDirectoryKey, directoryBytes))
+		if intent.State >= ScalingComplete {
+			mutations = append(mutations, scalingDirectoryMutation(historyResult, scalingHistoryKey, historyBytes))
+			if evictedHistoryFound {
+				var evictedID [32]byte
+				copy(evictedID[:], evictedHistory.ID)
+				evictedRaw, readErr := authority.readRaw(ctx, scalingIntentKey(evictedID), maxScalingIntentRecordBytes)
+				if readErr != nil || !evictedRaw.Found || scalingDigest(evictedRaw.Value) != replication.Digest(evictedHistory.Digest) {
+					return errors.Join(readErr, ErrReplicatedCatalogConflict)
+				}
+				mutations = append(mutations, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
+					Key: scalingIntentKey(evictedID), ExpectedValueLength: uint64(len(evictedRaw.Value)),
+					ExpectedValueDigest: scalingDigest(evictedRaw.Value)})
+			}
+		}
+		mutations = append(mutations, completionFences...)
+		// Scale-in/decommission completion already fences the enrollment directory
+		// as part of its reference evidence. Avoid duplicate mutations for that key.
+		if len(completionFences) == 0 {
+			mutations = append(mutations, terminalEnrollmentFence...)
+		}
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(result, err, authority.session)
+	})
 }
 
 // activeGatewayFrontendDrainIDs returns the exact durable identities that

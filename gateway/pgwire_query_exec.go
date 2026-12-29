@@ -3,10 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
@@ -18,16 +16,40 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
-	s := p.session
-	if s.state == driver.SessionClosed {
+func (s *postgresSession) checkReady(ctx context.Context) error {
+	if s == nil || s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
+	if ctx != nil && s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
+	}
+	return nil
+}
+
+func (s *postgresSession) checkOpen() error {
+	if s == nil || s.state == driver.SessionClosed {
+		return driver.ErrSessionClosed
+	}
+	return nil
+}
+
+func (s *postgresSession) checkNotFailed() error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if s.state == driver.SessionFailedTransaction {
+		return driver.ErrTransactionFailed
+	}
+	return nil
+}
+
+func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
+	s := p.session
+	if err := s.checkReady(ctx); err != nil {
+		return err
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
@@ -121,11 +143,7 @@ func (s *postgresSession) queryVirtualCatalogInto(ctx context.Context, p *postgr
 		driving = p.virtualCatalogDeps[0]
 	}
 	if p.explain && !p.analyze {
-		plan, planErr := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
-		if planErr != nil {
-			return planErr
-		}
-		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+		return s.explainBoundPlan(p.compiled, args, rows)
 	}
 	started := time.Now()
 	opts := s.execOptions(true, s.graphBinding(ctx))
@@ -136,29 +154,7 @@ func (s *postgresSession) queryVirtualCatalogInto(ctx context.Context, p *postgr
 		exec.Release()
 		return runErr
 	}
-	if p.explain && p.analyze {
-		returned := 0
-		for cursor.Next() {
-			returned++
-		}
-		stats := exec.Stats
-		exec.Release()
-		plan, planErr := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
-			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
-			Rows:               returned,
-			ActualAccessPath:   "virtual-catalog",
-			Stats:              stats,
-		})
-		if planErr != nil {
-			return planErr
-		}
-		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
-	}
-	if setErr := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); setErr != nil {
-		exec.Release()
-		return setErr
-	}
-	return nil
+	return s.runExplainOrMaterialize(p.compiled, args, p.explain, p.analyze, "virtual-catalog", started, exec, cursor, func() error { exec.Release(); return nil }, rows)
 }
 
 func (s *postgresSession) queryLocalInto(ctx context.Context, p *postgresStatement, args []any, rows *pgwire.BackendRows) error {
@@ -166,11 +162,7 @@ func (s *postgresSession) queryLocalInto(ctx context.Context, p *postgresStateme
 		s.ensureLiveGraphs()
 	}
 	if p.explain && !p.analyze {
-		plan, err := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
-		if err != nil {
-			return err
-		}
-		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+		return s.explainBoundPlan(p.compiled, args, rows)
 	}
 	if s.exclusive && !p.explain {
 		if s.scalarExec == nil {
@@ -204,29 +196,7 @@ func (s *postgresSession) queryLocalInto(ctx context.Context, p *postgresStateme
 		exec.Release()
 		return err
 	}
-	if p.explain && p.analyze {
-		returned := 0
-		for cursor.Next() {
-			returned++
-		}
-		stats := exec.Stats
-		exec.Release()
-		plan, err := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
-			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
-			Rows:               returned,
-			ActualAccessPath:   "local-scalar",
-			Stats:              stats,
-		})
-		if err != nil {
-			return err
-		}
-		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
-	}
-	if err := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); err != nil {
-		exec.Release()
-		return err
-	}
-	return nil
+	return s.runExplainOrMaterialize(p.compiled, args, p.explain, p.analyze, "local-scalar", started, exec, cursor, func() error { exec.Release(); return nil }, rows)
 }
 
 func (s *postgresSession) queryDistributedTxInto(ctx context.Context, p *postgresStatement, args []any, rows *pgwire.BackendRows, isLocking bool) (bool, error) {
@@ -586,72 +556,61 @@ func (s *postgresSession) encodeQueryParams(args []any) ([]shardservice.Param, e
 	s.params = params
 	s.paramTextBuf = s.paramTextBuf[:0]
 	for i, value := range args {
-		switch v := value.(type) {
-		case *string:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *[]byte:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *int64:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *float64:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *bool:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *query.Number:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
+		param, err := postgresWriteParamInto(value, false, &s.paramTextBuf)
+		if err != nil {
+			return nil, err
 		}
-		switch v := value.(type) {
-		case nil:
-			params[i] = shardservice.NullParam()
-		case bool:
-			params[i] = shardservice.BoolParam(v)
-		case string:
-			params[i] = shardservice.StringParam(v)
-		case []byte:
-			params[i] = shardservice.StringBytesParam(v)
-		case int:
-			start := len(s.paramTextBuf)
-			s.paramTextBuf = strconv.AppendInt(s.paramTextBuf, int64(v), 10)
-			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
-		case int64:
-			start := len(s.paramTextBuf)
-			s.paramTextBuf = strconv.AppendInt(s.paramTextBuf, v, 10)
-			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
-		case float64:
-			start := len(s.paramTextBuf)
-			s.paramTextBuf = strconv.AppendFloat(s.paramTextBuf, v, 'g', -1, 64)
-			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
-		case query.Number:
-			params[i] = shardservice.NumberParam(string(v))
-		default:
-			return nil, fmt.Errorf("gateway: unsupported PostgreSQL parameter %T", v)
-		}
+		params[i] = param
 	}
 	return params, nil
+}
+
+func (s *postgresSession) runExplainOrMaterialize(
+	compiled *query.Statement,
+	args []any,
+	explain, analyze bool,
+	accessPath string,
+	started time.Time,
+	exec *query.Exec,
+	cursor query.Cursor,
+	release func() error,
+	rows *pgwire.BackendRows,
+) error {
+	if explain && analyze {
+		returned := 0
+		for cursor.Next() {
+			returned++
+		}
+		stats := exec.Stats
+		if release != nil {
+			_ = release()
+		}
+		plan, planErr := compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
+			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
+			Rows:               returned,
+			ActualAccessPath:   accessPath,
+			Stats:              stats,
+		})
+		if planErr != nil {
+			return planErr
+		}
+		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+	}
+	if setErr := rows.SetMaterialized(cursor, release); setErr != nil {
+		if release != nil {
+			_ = release()
+		}
+		return setErr
+	}
+	return nil
+}
+
+func (s *postgresSession) explainBoundPlan(compiled *query.Statement, args []any, rows *pgwire.BackendRows) error {
+	plan, planErr := compiled.ExplainBoundWith(args, query.ExplainOptions{})
+	if planErr != nil {
+		return planErr
+	}
+	return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 }
 
 func (s *postgresSession) materializeGatewayResult(result *Result, rows *pgwire.BackendRows) error {

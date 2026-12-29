@@ -381,14 +381,7 @@ func (h *CatalogHolder) PublishAfter(expectedGeneration uint64, s *Snapshot) err
 	return nil
 }
 
-func (h *CatalogHolder) publishReplicaReplacementAfter(
-	expectedGeneration uint64,
-	s *Snapshot,
-	grant membershipgrant.Grant,
-) error {
-	if s == nil || !grant.Valid() {
-		return &CatalogError{Reason: "invalid certified replica replacement"}
-	}
+func (h *CatalogHolder) publishAtExpected(expectedGeneration uint64, build func(current *Snapshot) (*Snapshot, error)) error {
 	h.leaseMu.Lock()
 	defer h.leaseMu.Unlock()
 	h.initLeaseTrackerLocked()
@@ -398,18 +391,28 @@ func (h *CatalogHolder) publishReplicaReplacementAfter(
 		currentGeneration = current.generation
 	}
 	if currentGeneration != expectedGeneration {
-		return fmt.Errorf(
-			"%w: expected=%d current=%d",
-			ErrCatalogGenerationMismatch, expectedGeneration, currentGeneration,
-		)
+		return fmt.Errorf("%w: expected=%d current=%d", ErrCatalogGenerationMismatch, expectedGeneration, currentGeneration)
 	}
-	next, err := current.advanceCatalogStateReplicaReplacement(s, grant)
+	next, err := build(current)
 	if err != nil {
 		return err
 	}
 	h.installSnapshotLocked(next)
 	h.signalLeaseChangeLocked()
 	return nil
+}
+
+func (h *CatalogHolder) publishReplicaReplacementAfter(
+	expectedGeneration uint64,
+	s *Snapshot,
+	grant membershipgrant.Grant,
+) error {
+	if s == nil || !grant.Valid() {
+		return &CatalogError{Reason: "invalid certified replica replacement"}
+	}
+	return h.publishAtExpected(expectedGeneration, func(current *Snapshot) (*Snapshot, error) {
+		return current.advanceCatalogStateReplicaReplacement(s, grant)
+	})
 }
 
 func (h *CatalogHolder) publishReplicaReplacementPostRemoveAfter(
@@ -421,26 +424,12 @@ func (h *CatalogHolder) publishReplicaReplacementPostRemoveAfter(
 	if s == nil || !grant.Valid() || observedReplicaSetVersion == 0 {
 		return &CatalogError{Reason: "invalid certified post-remove fence"}
 	}
-	h.leaseMu.Lock()
-	defer h.leaseMu.Unlock()
-	h.initLeaseTrackerLocked()
-	current := h.ptr.Load()
-	currentGeneration := uint64(0)
-	if current != nil {
-		currentGeneration = current.generation
-	}
-	if currentGeneration != expectedGeneration {
-		return fmt.Errorf(
-			"%w: expected=%d current=%d",
-			ErrCatalogGenerationMismatch, expectedGeneration, currentGeneration,
-		)
-	}
-	if err := current.validateReplicaReplacementPostRemoveTransition(s, grant, observedReplicaSetVersion); err != nil {
-		return err
-	}
-	h.installSnapshotLocked(s)
-	h.signalLeaseChangeLocked()
-	return nil
+	return h.publishAtExpected(expectedGeneration, func(current *Snapshot) (*Snapshot, error) {
+		if err := current.validateReplicaReplacementPostRemoveTransition(s, grant, observedReplicaSetVersion); err != nil {
+			return nil, err
+		}
+		return s, nil
+	})
 }
 
 // publishNewerChecked is the diagnostic publication path used by catalog

@@ -182,6 +182,59 @@ func (keys *createTableKeys) validateSelfReference(arity int, table string, pare
 		sqldriver.ErrInvalidForeignKey, table)
 }
 
+func (keys *createTableKeys) validateAll(
+	create *sqlast.CreateTableStmt,
+	checkNil bool,
+	checkBareRefs bool,
+	fold func(a, b string) bool,
+	validateParent func(childPtrs []string, refTable string, refPtrs []string) error,
+) error {
+	validateOne := func(childPtrs []string, refTable string, refPtrs []string) error {
+		if err := keys.validateColumns(childPtrs, refPtrs); err != nil {
+			return err
+		}
+		if fold(refTable, create.Table) {
+			return keys.validateSelfReference(len(childPtrs), refTable, refPtrs)
+		}
+		return validateParent(childPtrs, refTable, refPtrs)
+	}
+	for i := range create.ForeignKeys {
+		fk := &create.ForeignKeys[i]
+		childPtrs := foreignKeyPointers(fk.Columns)
+		if checkNil && len(childPtrs) != len(fk.Columns) {
+			return fmt.Errorf("%w: invalid foreign key column", sqldriver.ErrInvalidForeignKey)
+		}
+		refPtrs := foreignKeyPointers(fk.RefColumns)
+		if checkNil && len(refPtrs) != len(fk.RefColumns) {
+			return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
+		}
+		if err := validateOne(childPtrs, fk.RefTable, refPtrs); err != nil {
+			return err
+		}
+	}
+	for i := range create.Columns {
+		col := &create.Columns[i]
+		if col.Path == nil || (col.ForeignKey == nil && (!checkBareRefs || col.References == "")) {
+			continue
+		}
+		colPtr := string(col.Path.AppendPointer(nil))
+		if col.ForeignKey != nil {
+			refPtrs := foreignKeyPointers(col.ForeignKey.RefColumns)
+			if checkNil && len(refPtrs) != len(col.ForeignKey.RefColumns) {
+				return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
+			}
+			if err := validateOne([]string{colPtr}, col.ForeignKey.RefTable, refPtrs); err != nil {
+				return err
+			}
+		} else {
+			if err := validateOne([]string{colPtr}, col.References, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateClusterCreateTableForeignKeys verifies that every FOREIGN KEY on a
 // cluster CREATE TABLE references declared child columns, has matching column
 // arity (1..4), and—when the referenced parent table is self or already exists
@@ -193,13 +246,7 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 	}
 	var keys createTableKeys
 	keys.collect(create)
-	validateOne := func(childPtrs []string, refTable string, refPtrs []string) error {
-		if err := keys.validateColumns(childPtrs, refPtrs); err != nil {
-			return err
-		}
-		if eqFoldASCII(refTable, create.Table) {
-			return keys.validateSelfReference(len(childPtrs), refTable, refPtrs)
-		}
+	return keys.validateAll(create, true, true, eqFoldASCII, func(childPtrs []string, refTable string, refPtrs []string) error {
 		if snap == nil {
 			return nil
 		}
@@ -223,43 +270,7 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 				sqldriver.ErrInvalidForeignKey, refTable)
 		}
 		return nil
-	}
-
-	for i := range create.ForeignKeys {
-		fk := &create.ForeignKeys[i]
-		childPtrs := foreignKeyPointers(fk.Columns)
-		if len(childPtrs) != len(fk.Columns) {
-			return fmt.Errorf("%w: invalid foreign key column", sqldriver.ErrInvalidForeignKey)
-		}
-		refPtrs := foreignKeyPointers(fk.RefColumns)
-		if len(refPtrs) != len(fk.RefColumns) {
-			return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
-		}
-		if err := validateOne(childPtrs, fk.RefTable, refPtrs); err != nil {
-			return err
-		}
-	}
-	for i := range create.Columns {
-		col := &create.Columns[i]
-		if col.Path == nil || (col.ForeignKey == nil && col.References == "") {
-			continue
-		}
-		colPtr := string(col.Path.AppendPointer(nil))
-		if col.ForeignKey != nil {
-			refPtrs := foreignKeyPointers(col.ForeignKey.RefColumns)
-			if len(refPtrs) != len(col.ForeignKey.RefColumns) {
-				return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
-			}
-			if err := validateOne([]string{colPtr}, col.ForeignKey.RefTable, refPtrs); err != nil {
-				return err
-			}
-		} else {
-			if err := validateOne([]string{colPtr}, col.References, nil); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	})
 }
 
 func (snap *Snapshot) tableHasUniqueBacking(table string, targetPtrs []string) bool {

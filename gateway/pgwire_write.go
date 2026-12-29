@@ -392,6 +392,11 @@ func postgresWriteParamInto(value any, document bool, textBuf *[]byte) (shardser
 		} else {
 			param = shardservice.StringBytesParam(*v)
 		}
+	case uint:
+		start := len(*textBuf)
+		*textBuf = strconv.AppendUint(*textBuf, uint64(v), 10)
+		end := len(*textBuf)
+		param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
 	case int:
 		start := len(*textBuf)
 		*textBuf = strconv.AppendInt(*textBuf, int64(v), 10)

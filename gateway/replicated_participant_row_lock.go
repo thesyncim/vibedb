@@ -63,31 +63,7 @@ func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, no
 		l.entries[idx].obs = snap
 		return
 	} else {
-		if len(l.index) != 0 && h == 0 {
-			h = txnReadHash(key)
-		}
-		off := uint32(len(l.keyBuf))
-		l.keyBuf = append(l.keyBuf, key...)
-		newIdx := uint32(len(l.entries))
-		l.entries = append(l.entries, txnReadEntry{
-			keyOff:  off,
-			keyLen:  uint32(len(key)),
-			keyHash: h,
-			obs:     snap,
-		})
-		if len(l.index) != 0 {
-			if len(l.entries)*2 > len(l.index) {
-				l.indexRebuild()
-			} else {
-				l.indexInsert(newIdx, h)
-			}
-		} else if len(l.entries) > txnReadLogLinearThreshold {
-			for i := range l.entries {
-				e := &l.entries[i]
-				e.keyHash = txnReadHash(l.keyBuf[e.keyOff : e.keyOff+e.keyLen])
-			}
-			l.indexRebuild()
-		}
+		l.appendEntry(key, h, snap)
 	}
 }
 

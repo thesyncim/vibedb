@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/memlife"
@@ -24,6 +23,16 @@ func (s *ReplicatedShardParticipantStore) readPointFromShard(
 	table string,
 	orderedKey []byte,
 ) (ReplicatedPointResult, error) {
+	return s.readPointResolved(ctx, groupID, table, orderedKey, nil)
+}
+
+func (s *ReplicatedShardParticipantStore) readPointResolved(
+	ctx context.Context,
+	groupID uint64,
+	table string,
+	orderedKey []byte,
+	gidxKey []byte,
+) (ReplicatedPointResult, error) {
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {
 		return ReplicatedPointResult{}, err
@@ -37,13 +46,22 @@ func (s *ReplicatedShardParticipantStore) readPointFromShard(
 		if routeErr != nil {
 			return ReplicatedPointResult{}, routeErr
 		}
-		profile, _, _, profErr := s.resolveTableProfile(snap, table)
+		var (
+			profile ReplicatedTableProfile
+			key     = orderedKey
+			profErr error
+		)
+		if gidxKey != nil {
+			_, profile, _, key, profErr = s.resolveGlobalIndexRelation(snap, gidxKey)
+		} else {
+			profile, _, _, profErr = s.resolveTableProfile(snap, table)
+		}
 		if profErr != nil {
 			return ReplicatedPointResult{}, profErr
 		}
 		res, readErr := s.executor.ReadPoint(authCtx, route, ReplicatedPointRead{
 			Relation:       profile.Relation,
-			Key:            orderedKey,
+			Key:            key,
 			MinimumApplied: 1,
 			MaxValueBytes:  profile.MaxDocumentBytes,
 			Linearizable:   true,
@@ -132,26 +150,40 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		s.maybeAmortizedGCLocked(g)
 		g.mu.Unlock()
 	}()
+	return evalMVCCReadLocked(g, key, pt, cut, readerTxnID, nowNano, nil), nil
+}
+
+func evalMVCCReadLocked(
+	g *replicatedParticipantGroup,
+	key []byte,
+	pt ReplicatedPointResult,
+	cut hlc.ReadCut,
+	readerTxnID uint64,
+	nowNano int64,
+	scratch *distributedtxn.ScanScratch,
+) distributedtxn.ParticipantReadResult {
 	ks := g.readKeyStateLocked(key, cut.ReadTS)
 	if restart, ok := g.floorRestartLocked(cut); ok {
-		return restart, nil
+		return restart
 	}
-	if ks != nil && ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID {
-		if cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
-			return distributedtxn.ParticipantReadResult{
-				IntentConflict: true,
-				ConflictTxnID:  ks.activeIntentTxn,
-				VersionTS:      ks.activeIntentTS,
-			}, nil
+	if ks != nil && ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID &&
+		cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
+		return distributedtxn.ParticipantReadResult{
+			IntentConflict: true,
+			ConflictTxnID:  ks.activeIntentTxn,
+			VersionTS:      ks.activeIntentTS,
 		}
 	}
+	var rawVal []byte
+	var versionTS hlc.Timestamp
+	var found bool
 	if ks != nil && !ks.latestCommitted.IsEmpty() {
 		decision := cut.Classify(ks.latestCommitted)
 		if decision == hlc.ReadUncertainRestart {
 			return distributedtxn.ParticipantReadResult{
 				Decision:  hlc.ReadUncertainRestart,
 				VersionTS: ks.latestCommitted,
-			}, nil
+			}
 		}
 		if decision == hlc.ReadInvisible {
 			// A newer transaction committed after cut.ReadTS; serve the historical
@@ -161,38 +193,40 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 				return distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadUncertainRestart,
 					VersionTS: res.Entry.TS,
-				}, nil
+				}
 			}
-			if !res.Found {
-				g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
-				return distributedtxn.ParticipantReadResult{
-					Decision:  hlc.ReadVisible,
-					Found:     false,
-					VersionTS: res.Entry.TS,
-				}, nil
-			}
-			g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, nowNano)
-			return distributedtxn.ParticipantReadResult{
-				Decision:  hlc.ReadVisible,
-				Found:     true,
-				Value:     bytes.Clone(res.Entry.Value),
-				VersionTS: res.Entry.TS,
-			}, nil
+			versionTS = res.Entry.TS
+			found = res.Found
+			rawVal = res.Entry.Value
+		} else {
+			found = pt.Found
+			rawVal = pt.Value
 		}
+	} else {
+		found = pt.Found
+		rawVal = pt.Value
 	}
-	if !pt.Found {
+	if !found {
 		g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
 		return distributedtxn.ParticipantReadResult{
-			Decision: hlc.ReadVisible,
-			Found:    false,
-		}, nil
+			Decision:  hlc.ReadVisible,
+			Found:     false,
+			VersionTS: versionTS,
+		}
 	}
-	g.recordTxnReadLocked(readerTxnID, key, true, pt.Value, nowNano)
+	g.recordTxnReadLocked(readerTxnID, key, true, rawVal, nowNano)
+	var val []byte
+	if scratch != nil {
+		val = scratch.AppendValue(rawVal)
+	} else {
+		val = bytes.Clone(rawVal)
+	}
 	return distributedtxn.ParticipantReadResult{
-		Decision: hlc.ReadVisible,
-		Found:    true,
-		Value:    bytes.Clone(pt.Value),
-	}, nil
+		Decision:  hlc.ReadVisible,
+		Found:     true,
+		Value:     val,
+		VersionTS: versionTS,
+	}
 }
 
 const replicatedPointReadMaxBatch = 64
@@ -321,72 +355,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatchInto(
 	}()
 	for j, ans := range answers {
 		idx := queryIdx[j]
-		key := keys[idx]
-		ks := g.readKeyStateLocked(key, cut.ReadTS)
-		if restart, ok := g.floorRestartLocked(cut); ok {
-			results[idx] = restart
-			continue
-		}
-		if ks != nil && ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID &&
-			cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
-			results[idx] = distributedtxn.ParticipantReadResult{
-				IntentConflict: true,
-				ConflictTxnID:  ks.activeIntentTxn,
-				VersionTS:      ks.activeIntentTS,
-			}
-			continue
-		}
-		if ks != nil && !ks.latestCommitted.IsEmpty() {
-			decision := cut.Classify(ks.latestCommitted)
-			if decision == hlc.ReadUncertainRestart {
-				results[idx] = distributedtxn.ParticipantReadResult{
-					Decision:  hlc.ReadUncertainRestart,
-					VersionTS: ks.latestCommitted,
-				}
-				continue
-			}
-			if decision == hlc.ReadInvisible {
-				res := ks.chain.Read(cut, readerTxnID)
-				if res.Decision == hlc.ReadUncertainRestart {
-					results[idx] = distributedtxn.ParticipantReadResult{
-						Decision:  hlc.ReadUncertainRestart,
-						VersionTS: res.Entry.TS,
-					}
-					continue
-				}
-				if !res.Found {
-					g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
-					results[idx] = distributedtxn.ParticipantReadResult{
-						Decision:  hlc.ReadVisible,
-						Found:     false,
-						VersionTS: res.Entry.TS,
-					}
-					continue
-				}
-				g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, nowNano)
-				results[idx] = distributedtxn.ParticipantReadResult{
-					Decision:  hlc.ReadVisible,
-					Found:     true,
-					Value:     scratch.AppendValue(res.Entry.Value),
-					VersionTS: res.Entry.TS,
-				}
-				continue
-			}
-		}
-		if !ans.Found {
-			g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
-			results[idx] = distributedtxn.ParticipantReadResult{
-				Decision: hlc.ReadVisible,
-				Found:    false,
-			}
-			continue
-		}
-		g.recordTxnReadLocked(readerTxnID, key, true, ans.Value, nowNano)
-		results[idx] = distributedtxn.ParticipantReadResult{
-			Decision: hlc.ReadVisible,
-			Found:    true,
-			Value:    scratch.AppendValue(ans.Value),
-		}
+		results[idx] = evalMVCCReadLocked(g, keys[idx], ans, cut, readerTxnID, nowNano, scratch)
 	}
 	return results, nil
 }
@@ -431,18 +400,7 @@ func (s *ReplicatedShardParticipantStore) scanParticipant(ctx context.Context, g
 		if len(pkCols) == 0 {
 			pkCols = []string{"id"}
 		}
-		req := &shardservice.ShardRequest{
-			Distribution:         route.Distribution,
-			Shard:                route.Shard,
-			AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
-			RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
-			OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
-			ExecutionMode:        shardservice.ExecutionReadOnly,
-			ReadPolicy:           shardservice.ReadStrong,
-			SQL:                  s.cachedScanSQL(table, pkCols),
-			MaxRows:              uint64(s.maxScanRows),
-			MaxResultBytes:       uint64(s.maxScanBytes),
-		}
+		req := replicatedReadRouteRequest(route, 0, uint64(s.maxScanRows), uint64(s.maxScanBytes), s.cachedScanSQL(table, pkCols))
 		// A page runs against the statement's deadline (statement_timeout),
 		// or none, like a routed read: the shard bounds its execution, and
 		// the attempt timeout bounds only transport and admission around

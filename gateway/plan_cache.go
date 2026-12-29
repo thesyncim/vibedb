@@ -78,56 +78,64 @@ func (e executorPlanEntry) matchesPublished(generation, statsEpoch uint64, cache
 		slices.Equal(e.targets, cache.targets)
 }
 
-func planCacheHashString(s string) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := 0; i < len(s); i++ {
-		h ^= uint64(s[i])
-		h *= prime64
+const (
+	fnv1aOffset64 uint64 = 14695981039346656037
+	fnv1aPrime64  uint64 = 1099511628211
+)
+
+func fnv1aMix(h, v uint64) uint64 { return (h ^ v) * fnv1aPrime64 }
+
+func fnv1aAppendString(h uint64, s string) uint64 {
+	for i := range len(s) {
+		h = (h ^ uint64(s[i])) * fnv1aPrime64
 	}
+	return h
+}
+
+func fnv1aAppendBytes(h uint64, b []byte) uint64 {
+	for _, c := range b {
+		h = (h ^ uint64(c)) * fnv1aPrime64
+	}
+	return h
+}
+
+func avalanche64(h uint64) uint64 {
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
 	return h
 }
 
+func planCacheHashString(s string) uint64 {
+	return avalanche64(fnv1aAppendString(fnv1aOffset64, s))
+}
+
 func (bound *BoundPlan) statDigest() uint64 {
 	if bound == nil {
 		return 0
 	}
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	mix := func(h, v uint64) uint64 {
-		return (h ^ v) * prime64
-	}
-	h := uint64(offset64)
-	h = mix(h, uint64(len(bound.aggregates)))
+	h := fnv1aMix(fnv1aOffset64, uint64(len(bound.aggregates)))
 	for _, a := range bound.aggregates {
-		h = mix(h, uint64(a))
+		h = fnv1aMix(h, uint64(a))
 	}
-	h = mix(h, uint64(len(bound.groupKeys)))
+	h = fnv1aMix(h, uint64(len(bound.groupKeys)))
 	for _, k := range bound.groupKeys {
-		h = mix(h, uint64(k))
+		h = fnv1aMix(h, uint64(k))
 	}
 	if bound.groupLocal {
-		h = mix(h, 1)
+		h = fnv1aMix(h, 1)
 	}
 	if bound.hasLimit {
-		h = mix(h, 2)
-		h = mix(h, uint64(bound.limit))
-		h = mix(h, uint64(bound.offset))
+		h = fnv1aMix(h, 2)
+		h = fnv1aMix(h, uint64(bound.limit))
+		h = fnv1aMix(h, uint64(bound.offset))
 	}
 	for _, ord := range bound.order {
-		h = mix(h, uint64(ord.Column))
+		h = fnv1aMix(h, uint64(ord.Column))
 		if ord.Desc {
-			h = mix(h, 1)
+			h = fnv1aMix(h, 1)
 		}
-		h = mix(h, uint64(ord.Nulls))
+		h = fnv1aMix(h, uint64(ord.Nulls))
 	}
 	// Incorporate stat constraint domains so aggregate/group memory admission
 	// never conflates selective vs unconstrained predicate bindings.
@@ -135,16 +143,16 @@ func (bound *BoundPlan) statDigest() uint64 {
 	if len(domains) == 0 {
 		domains = bound.constraints
 	}
-	h = mix(h, uint64(len(domains)))
+	h = fnv1aMix(h, uint64(len(domains)))
 	for _, d := range domains {
-		h = mix(h, uint64(d.Kind))
-		h = mix(h, uint64(len(d.Values)))
+		h = fnv1aMix(h, uint64(d.Kind))
+		h = fnv1aMix(h, uint64(len(d.Values)))
 		for _, v := range d.Values {
-			h = mix(h, uint64(v.Kind()))
+			h = fnv1aMix(h, uint64(v.Kind()))
 			if s, ok := v.StringValue(); ok {
-				h = mix(h, planCacheHashString(s))
+				h = fnv1aMix(h, planCacheHashString(s))
 			} else if n, ok := v.NumberSpelling(); ok {
-				h = mix(h, planCacheHashString(n))
+				h = fnv1aMix(h, planCacheHashString(n))
 			}
 		}
 	}
@@ -413,71 +421,57 @@ type distributedPlanCache struct {
 var sharedAggregatePlanCache distributedPlanCache
 
 func (k distributedPlanCacheKey) hash() uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	mix := func(h, v uint64) uint64 { return (h ^ v) * prime64 }
-	h := uint64(offset64)
-	h = mix(h, k.catalogDigest)
-	h = mix(h, k.generation)
-	h = mix(h, planCacheHashString(k.table))
-	h = mix(h, k.tablesDigest)
-	h = mix(h, uint64(k.routeKind))
-	h = mix(h, k.targetsDigest)
-	h = mix(h, uint64(k.targetCount))
-	h = mix(h, k.maxAggregateRows)
-	h = mix(h, k.maxAggregateBytes)
-	h = mix(h, k.maxWorkerAggregateBytes)
-	h = mix(h, k.statDigest)
-	h = mix(h, uint64(k.logicalAccess))
-	h = mix(h, uint64(k.physicalAccess))
+	h := fnv1aOffset64
+	h = fnv1aMix(h, k.catalogDigest)
+	h = fnv1aMix(h, k.generation)
+	h = fnv1aMix(h, planCacheHashString(k.table))
+	h = fnv1aMix(h, k.tablesDigest)
+	h = fnv1aMix(h, uint64(k.routeKind))
+	h = fnv1aMix(h, k.targetsDigest)
+	h = fnv1aMix(h, uint64(k.targetCount))
+	h = fnv1aMix(h, k.maxAggregateRows)
+	h = fnv1aMix(h, k.maxAggregateBytes)
+	h = fnv1aMix(h, k.maxWorkerAggregateBytes)
+	h = fnv1aMix(h, k.statDigest)
+	h = fnv1aMix(h, uint64(k.logicalAccess))
+	h = fnv1aMix(h, uint64(k.physicalAccess))
 	if k.indexLookup {
-		h = mix(h, 1)
+		h = fnv1aMix(h, 1)
 	}
-	h = mix(h, uint64(k.candidateRows))
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	return h
+	return avalanche64(fnv1aMix(h, uint64(k.candidateRows)))
 }
 
 // catalogDigest derives an immutable, allocation-free cluster and
 // distribution identity digest without retaining *Snapshot pointers in the
 // process-global aggregate plan cache.
 func (snap *Snapshot) catalogDigest(route distribution.Route) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	mix := func(v uint64) { h = (h ^ v) * prime64 }
+	h := fnv1aOffset64
 	if snap != nil {
-		mix(snap.StatsEpoch())
+		h = fnv1aMix(h, snap.StatsEpoch())
 		var zeroSeed maphash.Seed
 		if snap.planSeed != zeroSeed {
-			mix(maphash.String(snap.planSeed, string(route.Distribution)))
-			mix(maphash.String(snap.planSeed, "catalog"))
+			h = fnv1aMix(h, maphash.String(snap.planSeed, string(route.Distribution)))
+			h = fnv1aMix(h, maphash.String(snap.planSeed, "catalog"))
 		}
-		mix(uint64(len(snap.config.Distributions)))
-		mix(uint64(len(snap.replicatedShards)))
+		h = fnv1aMix(h, uint64(len(snap.config.Distributions)))
+		h = fnv1aMix(h, uint64(len(snap.replicatedShards)))
 		for i := range route.Targets {
 			if rs, ok := snap.replicatedShardAt(route.Distribution, route.Targets[i].Shard); ok {
-				mix(1)
+				h = fnv1aMix(h, 1)
 				for _, b := range rs.group.GroupID {
-					mix(uint64(b))
+					h = fnv1aMix(h, uint64(b))
 				}
 				for _, b := range rs.group.ShardIncarnation {
-					mix(uint64(b))
+					h = fnv1aMix(h, uint64(b))
 				}
-				mix(uint64(rs.allocation))
+				h = fnv1aMix(h, uint64(rs.allocation))
 			} else {
-				mix(0)
+				h = fnv1aMix(h, 0)
 			}
 		}
 	}
-	mix(planCacheHashString(string(route.Distribution)))
-	mix(uint64(route.RoutingVersion))
+	h = fnv1aMix(h, planCacheHashString(string(route.Distribution)))
+	h = fnv1aMix(h, uint64(route.RoutingVersion))
 	return h
 }
 
@@ -543,27 +537,19 @@ func (c *distributedPlanCache) put(key distributedPlanCacheKey, physical *queryp
 }
 
 func targetsDigest(targets []distribution.Target) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
+	h := fnv1aOffset64
 	for i := range targets {
-		h = (h ^ planCacheHashString(string(targets[i].Shard))) * prime64
-		h = (h ^ uint64(targets[i].AllocationGeneration)) * prime64
-		h = (h ^ uint64(targets[i].OwnershipEpoch)) * prime64
+		h = fnv1aMix(h, planCacheHashString(string(targets[i].Shard)))
+		h = fnv1aMix(h, uint64(targets[i].AllocationGeneration))
+		h = fnv1aMix(h, uint64(targets[i].OwnershipEpoch))
 	}
 	return h
 }
 
 func tablesDigest(tables []string) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
+	h := fnv1aOffset64
 	for _, t := range tables {
-		h = (h ^ planCacheHashString(t)) * prime64
+		h = fnv1aMix(h, planCacheHashString(t))
 	}
 	return h
 }

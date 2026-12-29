@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -38,14 +37,11 @@ func (result *Result) writeCompletion(err error) (driver.Result, [][]byte, error
 
 func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, image *returningImage) (driver.Result, [][]byte, error) {
 	s := p.session
-	if p.closed || s.state == driver.SessionClosed {
+	if p.closed {
 		return driver.Result{}, nil, driver.ErrSessionClosed
 	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, nil, driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return driver.Result{}, nil, distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return driver.Result{}, nil, err
 	}
 	// Writes targeting a table created, altered, truncated, or dropped inside
 	// the current DDL transaction execute against the session's shadow state.

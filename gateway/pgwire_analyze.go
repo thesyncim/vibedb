@@ -134,11 +134,11 @@ func (p *postgresAnalyzeStatement) Close() error {
 
 func (p *postgresAnalyzeStatement) Exec(ctx context.Context, args []any) (result driver.Result, resultErr error) {
 	s := p.session
-	if p.closed || s == nil || s.state == driver.SessionClosed {
+	if p.closed {
 		return driver.Result{}, driver.ErrSessionClosed
 	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return driver.Result{}, err
 	}
 	if s.txReadOnly || (s.distTx != nil && s.distTx.ReadOnly()) {
 		return driver.Result{}, fmt.Errorf("%w: cannot execute ANALYZE in a read-only transaction", driver.ErrReadOnlyTransaction)

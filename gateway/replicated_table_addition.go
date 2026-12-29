@@ -384,6 +384,57 @@ func appendProvisioningReadinessProbeKey(arity int) ([]byte, bool) {
 	return key, true
 }
 
+func (authority *ReplicatedCatalogAuthority) probeProvisionedAddition(
+	authorized context.Context,
+	addition *Snapshot,
+	liveCheck *Snapshot,
+) error {
+	var replicas [ServingReplicaCount]ReplicatedEndpoint
+	route, ok := addition.ReplicatedRouteAt(0, replicas[:0])
+	if !ok {
+		return ErrReplicatedRoute
+	}
+	base, _, err := addition.replicatedProvisionBase(addition.replicatedTableProfiles())
+	if err != nil {
+		return err
+	}
+	if liveCheck != nil {
+		if _, live := liveCheck.Placement(base.Table); !live {
+			return ErrReplicatedCatalogConflict
+		}
+	}
+	key, ok := appendProvisioningReadinessProbeKey(len(base.PrimaryKeys))
+	if !ok {
+		return ErrReplicatedRoute
+	}
+	_, err = authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
+		Relation: base.Relation, Key: key, MinimumApplied: 1,
+		MaxValueBytes: base.MaxDocumentBytes, Linearizable: true,
+	})
+	return err
+}
+
+func (authority *ReplicatedCatalogAuthority) publishWithPendingRetry(
+	ctx context.Context,
+	expectedGen uint64,
+	next *Snapshot,
+) (*Snapshot, bool, error) {
+	err := authority.Publish(ctx, expectedGen, next)
+	retried := false
+	for retry := 0; retry < 3 && errors.Is(err, ErrReplicatedCatalogPending); retry++ {
+		retried = true
+		err = authority.RetryPending(ctx)
+	}
+	if err != nil || !retried {
+		return nil, retried, err
+	}
+	current, readErr := authority.Read(ctx)
+	if readErr != nil {
+		return nil, true, errors.Join(ErrReplicatedCatalogPending, readErr)
+	}
+	return current, true, nil
+}
+
 // RegisterProvisionedTable publishes only after a linearizable native read
 // proves the prepared group's serving fence. Publish uses the normal RF3
 // compare-and-swap and retains unknown commands for exact retry. Settling a
@@ -413,44 +464,16 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	if err != nil {
 		return err
 	}
-	var replicas [ServingReplicaCount]ReplicatedEndpoint
-	route, ok := addition.ReplicatedRouteAt(0, replicas[:0])
-	if !ok {
-		return ErrReplicatedRoute
-	}
-	base, _, err := addition.replicatedProvisionBase(addition.replicatedTableProfiles())
-	if err != nil {
+	if err := authority.probeProvisionedAddition(authorized, addition, nil); err != nil {
 		return err
 	}
-	key, ok := appendProvisioningReadinessProbeKey(len(base.PrimaryKeys))
-	if !ok {
-		return ErrReplicatedRoute
-	}
-	_, err = authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
-		Relation: base.Relation, Key: key, MinimumApplied: 1,
-		MaxValueBytes: base.MaxDocumentBytes, Linearizable: true,
-	})
-	if err != nil {
-		return err
-	}
-	err = authority.Publish(ctx, current.generation, next)
-	retried := false
-	for retry := 0; retry < 3 && errors.Is(err, ErrReplicatedCatalogPending); retry++ {
-		retried = true
-		err = authority.RetryPending(ctx)
-	}
+	current, retried, err := authority.publishWithPendingRetry(ctx, current.generation, next)
 	if err != nil || !retried {
 		return err
 	}
 	// RetryPending settles only the session-owned bytes. They may belong to
 	// an unrelated operation that prevented Publish from proposing this table.
 	// Verify the requested effect without submitting a fresh command.
-	current, err = authority.Read(ctx)
-	if err != nil {
-		// The requested publication is still unverified. Keep outer read-only
-		// retry loops from treating this probe failure as permission to write.
-		return errors.Join(ErrReplicatedCatalogPending, err)
-	}
 	next, err = BuildReplicatedTableAddition(current, addition)
 	if err != nil {
 		return errors.Join(ErrReplicatedCatalogConflict, err)
@@ -527,47 +550,21 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 	if err != nil {
 		return err
 	}
+	var liveCheck *Snapshot
+	if next == current {
+		liveCheck = current
+	}
 	for _, addition := range additions {
-		var replicas [ServingReplicaCount]ReplicatedEndpoint
-		route, ok := addition.ReplicatedRouteAt(0, replicas[:0])
-		if !ok {
-			return ErrReplicatedRoute
-		}
-		base, _, err := addition.replicatedProvisionBase(addition.replicatedTableProfiles())
-		if err != nil {
-			return err
-		}
-		if next == current {
-			if _, live := current.Placement(base.Table); !live {
-				return ErrReplicatedCatalogConflict
-			}
-		}
-		key, ok := appendProvisioningReadinessProbeKey(len(base.PrimaryKeys))
-		if !ok {
-			return ErrReplicatedRoute
-		}
-		if _, err := authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
-			Relation: base.Relation, Key: key, MinimumApplied: 1,
-			MaxValueBytes: base.MaxDocumentBytes, Linearizable: true,
-		}); err != nil {
+		if err := authority.probeProvisionedAddition(authorized, addition, liveCheck); err != nil {
 			return err
 		}
 	}
 	if next == current {
 		return nil
 	}
-	err = authority.Publish(ctx, current.generation, next)
-	retried := false
-	for retry := 0; retry < 3 && errors.Is(err, ErrReplicatedCatalogPending); retry++ {
-		retried = true
-		err = authority.RetryPending(ctx)
-	}
+	current, retried, err := authority.publishWithPendingRetry(ctx, current.generation, next)
 	if err != nil || !retried {
 		return err
-	}
-	current, err = authority.Read(ctx)
-	if err != nil {
-		return errors.Join(ErrReplicatedCatalogPending, err)
 	}
 	for _, addition := range additions {
 		base, _, bErr := addition.replicatedProvisionBase(addition.replicatedTableProfiles())

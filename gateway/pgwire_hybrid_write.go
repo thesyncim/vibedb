@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -184,14 +183,8 @@ func (p *gatewayHybridInsertStatement) QueryInto(ctx context.Context, args []any
 
 func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retRows *pgwire.BackendRows) (driver.Result, error) {
 	s := p.session
-	if s.state == driver.SessionClosed {
-		return driver.Result{}, driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return driver.Result{}, distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return driver.Result{}, err
 	}
 
 	var srcRows pgwire.BackendRows
@@ -324,11 +317,8 @@ func (p *gatewayHybridTempCTASStatement) Close() error {
 
 func (p *gatewayHybridTempCTASStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
 	s := p.session
-	if s.state == driver.SessionClosed {
-		return driver.Result{}, driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return driver.Result{}, err
 	}
 	if s.txReadOnly && s.state == driver.SessionInTransaction {
 		return driver.Result{}, driver.ErrReadOnlyTransaction

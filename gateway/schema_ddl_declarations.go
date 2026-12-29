@@ -629,153 +629,141 @@ func alterDDLDeclarationDropDefault(alt *sqlast.AlterTableStmt, ct *sqlast.Creat
 	return nil
 }
 
-func alterDDLDeclarationDropConstraint(table string, alt *sqlast.AlterTableStmt, ct *sqlast.CreateTableStmt) (bool, error) {
-	cname := alt.NewName
-	removed := false
-	if len(ct.ForeignKeys) > 0 {
-		kept := ct.ForeignKeys[:0]
-		usedNames := make([]string, 0, len(ct.ForeignKeys))
-		for _, fk := range ct.ForeignKeys {
-			fkName := effectiveDDLForeignKeyName(table, &fk, usedNames)
-			usedNames = append(usedNames, fkName)
-			if !removed && fkName == cname {
-				removed = true
-				continue
-			}
-			kept = append(kept, fk)
+func alterCheckConstraint(ct *sqlast.CreateTableStmt, targetName, newName string, drop bool) bool {
+	for j := range ct.CheckNames {
+		if (drop && j >= len(ct.CheckSQLs)) || ct.CheckNames[j] != targetName {
+			continue
 		}
-		ct.ForeignKeys = kept
+		if drop {
+			ct.CheckSQLs = slices.Delete(ct.CheckSQLs, j, j+1)
+			ct.CheckNames = slices.Delete(ct.CheckNames, j, j+1)
+			if j < len(ct.CheckConstraints) {
+				ct.CheckConstraints = slices.Delete(ct.CheckConstraints, j, j+1)
+			}
+		} else {
+			ct.CheckNames[j] = newName
+		}
+		return true
 	}
 	for j := range ct.Columns {
 		col := &ct.Columns[j]
-		if col.ForeignKey != nil {
-			fkCopy := *col.ForeignKey
-			if len(fkCopy.Columns) == 0 && col.Path != nil {
-				fkCopy.Columns = []*sqlast.PathExpr{col.Path}
-			}
-			if effectiveDDLForeignKeyName(table, &fkCopy, nil) == cname {
-				col.ForeignKey = nil
-				col.References = ""
-				removed = true
-			}
-		} else if col.References != "" && col.Path != nil {
-			colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
-			if table+"_"+colName+"_fkey" == cname {
-				col.References = ""
-				removed = true
-			}
+		if col.CheckSQL == "" || col.CheckName != targetName {
+			continue
 		}
-	}
-	if !removed {
-		for j := range ct.CheckSQLs {
-			if j < len(ct.CheckNames) && ct.CheckNames[j] == cname {
-				ct.CheckSQLs = append(ct.CheckSQLs[:j], ct.CheckSQLs[j+1:]...)
-				ct.CheckNames = append(ct.CheckNames[:j], ct.CheckNames[j+1:]...)
-				if j < len(ct.CheckConstraints) {
-					ct.CheckConstraints = append(ct.CheckConstraints[:j], ct.CheckConstraints[j+1:]...)
-				}
-				removed = true
-				break
-			}
+		if drop {
+			col.CheckName = ""
+			col.CheckSQL = ""
+			col.CheckExpr = nil
+		} else {
+			col.CheckName = newName
 		}
+		return true
 	}
-	if !removed {
-		for j := range ct.Columns {
-			if ct.Columns[j].CheckSQL != "" && ct.Columns[j].CheckName == cname {
-				ct.Columns[j].CheckName = ""
-				ct.Columns[j].CheckSQL = ""
-				ct.Columns[j].CheckExpr = nil
-				removed = true
-				break
-			}
-		}
-	}
-	if !removed {
-		if alt.IfExists {
-			return true, nil
-		}
-		return false, fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, cname, table)
-	}
-	return false, nil
+	return false
 }
 
-func alterDDLDeclarationRenameConstraint(table string, alt *sqlast.AlterTableStmt, ct *sqlast.CreateTableStmt) error {
-	oldName, newName := alt.OldName, alt.NewName
-	existing := collectDDLConstraintNames(table, ct)
-	if slices.Contains(existing, newName) {
-		return fmt.Errorf("%w: constraint %q for relation %q already exists", sqldriver.ErrConstraintExists, newName, table)
+func alterDDLDeclarationConstraint(table string, alt *sqlast.AlterTableStmt, ct *sqlast.CreateTableStmt, drop bool) (bool, error) {
+	targetName := alt.NewName
+	if !drop {
+		targetName = alt.OldName
+		if slices.Contains(collectDDLConstraintNames(table, ct), alt.NewName) {
+			return false, fmt.Errorf("%w: constraint %q for relation %q already exists", sqldriver.ErrConstraintExists, alt.NewName, table)
+		}
 	}
-	renamed := false
+	matched := false
 	if len(ct.ForeignKeys) > 0 {
 		usedNames := make([]string, 0, len(ct.ForeignKeys))
+		kept := ct.ForeignKeys
+		if drop {
+			kept = ct.ForeignKeys[:0]
+		}
 		for j := range ct.ForeignKeys {
 			fkName := effectiveDDLForeignKeyName(table, &ct.ForeignKeys[j], usedNames)
 			usedNames = append(usedNames, fkName)
-			if !renamed && fkName == oldName {
+			if !matched && fkName == targetName {
+				matched = true
+				if drop {
+					continue
+				}
 				beforeFK := ct.ForeignKeys[j]
-				ct.ForeignKeys[j].Name = newName
+				ct.ForeignKeys[j].Name = alt.NewName
 				for k := range ct.Columns {
 					col := &ct.Columns[k]
 					if col.ForeignKey != nil && tableHasMatchingForeignKey([]sqlast.ForeignKeyDef{beforeFK}, col.Path, col.ForeignKey) {
-						col.ForeignKey.Name = newName
+						col.ForeignKey.Name = alt.NewName
 					}
 				}
-				renamed = true
+			}
+			if drop {
+				kept = append(kept, ct.ForeignKeys[j])
 			}
 		}
+		if drop {
+			ct.ForeignKeys = kept
+		}
 	}
-	if !renamed {
+	if drop || !matched {
 		for j := range ct.Columns {
 			col := &ct.Columns[j]
 			if col.ForeignKey != nil {
-				if tableHasMatchingForeignKey(ct.ForeignKeys, col.Path, col.ForeignKey) {
+				if !drop && tableHasMatchingForeignKey(ct.ForeignKeys, col.Path, col.ForeignKey) {
 					continue
 				}
 				fkCopy := *col.ForeignKey
 				if len(fkCopy.Columns) == 0 && col.Path != nil {
 					fkCopy.Columns = []*sqlast.PathExpr{col.Path}
 				}
-				if effectiveDDLForeignKeyName(table, &fkCopy, nil) == oldName {
-					col.ForeignKey.Name = newName
-					renamed = true
-					break
+				if effectiveDDLForeignKeyName(table, &fkCopy, nil) == targetName {
+					if drop {
+						col.ForeignKey = nil
+						col.References = ""
+					} else {
+						col.ForeignKey.Name = alt.NewName
+					}
+					matched = true
+					if !drop {
+						break
+					}
 				}
 			} else if col.References != "" && col.Path != nil {
 				colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
-				if table+"_"+colName+"_fkey" == oldName {
-					col.ForeignKey = &sqlast.ForeignKeyDef{
-						Name:     newName,
-						Columns:  []*sqlast.PathExpr{col.Path},
-						RefTable: col.References,
+				if table+"_"+colName+"_fkey" == targetName {
+					if drop {
+						col.References = ""
+					} else {
+						col.ForeignKey = &sqlast.ForeignKeyDef{
+							Name:     alt.NewName,
+							Columns:  []*sqlast.PathExpr{col.Path},
+							RefTable: col.References,
+						}
 					}
-					renamed = true
-					break
+					matched = true
+					if !drop {
+						break
+					}
 				}
 			}
 		}
 	}
-	if !renamed {
-		for j := range ct.CheckSQLs {
-			if j < len(ct.CheckNames) && ct.CheckNames[j] == oldName {
-				ct.CheckNames[j] = newName
-				renamed = true
-				break
-			}
+	if !matched {
+		matched = alterCheckConstraint(ct, targetName, alt.NewName, drop)
+	}
+	if !matched {
+		if drop && alt.IfExists {
+			return true, nil
 		}
+		return false, fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, targetName, table)
 	}
-	if !renamed {
-		for j := range ct.Columns {
-			if ct.Columns[j].CheckSQL != "" && ct.Columns[j].CheckName == oldName {
-				ct.Columns[j].CheckName = newName
-				renamed = true
-				break
-			}
-		}
-	}
-	if !renamed {
-		return fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, oldName, table)
-	}
-	return nil
+	return false, nil
+}
+
+func alterDDLDeclarationDropConstraint(table string, alt *sqlast.AlterTableStmt, ct *sqlast.CreateTableStmt) (bool, error) {
+	return alterDDLDeclarationConstraint(table, alt, ct, true)
+}
+
+func alterDDLDeclarationRenameConstraint(table string, alt *sqlast.AlterTableStmt, ct *sqlast.CreateTableStmt) error {
+	_, err := alterDDLDeclarationConstraint(table, alt, ct, false)
+	return err
 }
 
 func collectDDLConstraintNames(table string, ct *sqlast.CreateTableStmt) []string {
