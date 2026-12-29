@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/rangeidx"
+	"github.com/thesyncim/vibedb-corpus/rangeidx"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"

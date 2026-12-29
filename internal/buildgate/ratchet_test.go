@@ -20,8 +20,8 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down after Stage 4A-1 (dead idxutil + test-only pkgs).
-	maxProdLibLOC = 1_329_646
+	// files. Ratcheted down after Stage 4A-2 (vibedb-corpus/rangeidx v0.2.0).
+	maxProdLibLOC = 1_323_722
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
