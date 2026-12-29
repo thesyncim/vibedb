@@ -511,32 +511,11 @@ func validateColumnarKeyBlock(data []byte, rows int) error {
 			prev = append(prevBuf[:0], cur...)
 			continue
 		}
-		if cursor >= len(data) {
-			return fmt.Errorf("key entry truncated")
-		}
-		tag := data[cursor]
-		cursor++
-		var shared, suffixLen int
-		if tag != 0xff {
-			shared = int(tag >> 4)
-			suffixLen = int(tag & 0x0f)
-		} else {
-			s, sn := binary.Uvarint(data[cursor:])
-			if sn <= 0 || s > CommonPrimaryLeafMaxKeyBytes {
-				return fmt.Errorf("key shared varint")
-			}
-			cursor += sn
-			l, ln := binary.Uvarint(data[cursor:])
-			if ln <= 0 || l > CommonPrimaryLeafMaxKeyBytes {
-				return fmt.Errorf("key suffix varint")
-			}
-			cursor += ln
-			shared = int(s)
-			suffixLen = int(l)
-		}
-		if shared > len(prev) || suffixLen > len(data)-cursor || shared+suffixLen == 0 || shared+suffixLen > CommonPrimaryLeafMaxKeyBytes {
+		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(prev))
+		if !ok || shared+suffixLen == 0 {
 			return fmt.Errorf("key prefix/suffix bounds")
 		}
+		cursor = next
 		cur := append(curBuf[:0], prev[:shared]...)
 		cur = append(cur, data[cursor:cursor+suffixLen]...)
 		cursor += suffixLen

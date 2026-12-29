@@ -3,6 +3,7 @@ package durable
 import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ColumnarRawScanScratch owns reusable buffers for zero-alloc-warm scanning
@@ -186,33 +187,12 @@ func (c *Table) visitColumnarRawLease(
 	lease *storeio.PageLease, bucket storeio.BucketID,
 	blockView *ColumnarRawBlockView, fn func(*ColumnarRawBlockView) error,
 ) error {
-	payload := lease.Payload()
-	cls := storeio.PrimaryLeafClassPayload(payload)
-	if cls == storeio.CommonPrimaryLeafCompact {
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), payload, c.storeID, bucket,
-		)
+	wv, empty, err := admitColumnarWideLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+	if err != nil {
 		lease.Release()
-		if !ok {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if stripe.Len() == 0 {
-			return nil
-		}
-		return ErrColumnarLeafMismatch
+		return err
 	}
-	if cls != storeio.CommonPrimaryLeafColumnar {
-		lease.Release()
-		return storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	wv, ok := storeio.AdmittedCachedColumnarWideLeaf(
-		lease.Header(), payload, c.storeID, bucket,
-	)
-	if !ok {
-		lease.Release()
-		return storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	if wv.Rows() == 0 {
+	if empty {
 		lease.Release()
 		return nil
 	}
@@ -220,6 +200,46 @@ func (c *Table) visitColumnarRawLease(
 	callErr := fn(blockView)
 	lease.Release()
 	return callErr
+}
+
+type columnarOverflowBuf struct {
+	data    []byte
+	slab    memlife.SlabLease
+	poolBuf *[]byte
+}
+
+func (b *columnarOverflowBuf) release() {
+	if b.poolBuf != nil {
+		*b.poolBuf = b.data
+		columnarOverflowPool.Put(b.poolBuf)
+		b.poolBuf = nil
+	}
+	b.slab.Release()
+	b.data = nil
+}
+
+func (c *Table) readColumnarOverflowBuf(
+	head storeio.PageRef,
+	expectTotal uint32,
+	state *fileStoreState,
+) (columnarOverflowBuf, error) {
+	if int(expectTotal) >= columnarSlabMinBytes {
+		sl := acquireColumnarSlab(int(expectTotal))
+		buf, err := c.readColumnarOverflowChainInto(sl.Bytes()[:0], head, expectTotal, state)
+		if err != nil {
+			sl.Release()
+			return columnarOverflowBuf{}, err
+		}
+		return columnarOverflowBuf{data: buf, slab: sl}, nil
+	}
+	bp := columnarOverflowPool.Get(0)
+	buf, err := c.readColumnarOverflowChainInto((*bp)[:0], head, expectTotal, state)
+	*bp = buf
+	if err != nil {
+		columnarOverflowPool.Put(bp)
+		return columnarOverflowBuf{}, err
+	}
+	return columnarOverflowBuf{data: buf, poolBuf: bp}, nil
 }
 
 func (c *Table) readColumnarOverflowChainInto(
@@ -316,41 +336,21 @@ func (c *Table) streamWideColumnarLeafChunks(
 
 	stripe := inlineStripeCopy
 	if hasStripeOv {
-		var err error
-		if int(sTotal) >= columnarSlabMinBytes {
-			stripeLease := acquireColumnarSlab(int(sTotal))
-			defer stripeLease.Release()
-			stripe, err = c.readColumnarOverflowChainInto(stripeLease.Bytes()[:0], sHead, sTotal, state)
-		} else {
-			stripeBufPtr := columnarOverflowPool.Get(0)
-			defer columnarOverflowPool.Put(stripeBufPtr)
-			stripe, err = c.readColumnarOverflowChainInto((*stripeBufPtr)[:0], sHead, sTotal, state)
-			*stripeBufPtr = stripe
-		}
+		ov, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
 		if err != nil {
 			return err
 		}
+		defer ov.release()
+		stripe = ov.data
 	}
 	if keys != nil && hasKeysOv {
-		var (
-			keyBuf []byte
-			err    error
-		)
-		if int(kTotal) >= columnarSlabMinBytes {
-			keyLease := acquireColumnarSlab(int(kTotal))
-			defer keyLease.Release()
-			keyBuf, err = c.readColumnarOverflowChainInto(keyLease.Bytes()[:0], kHead, kTotal, state)
-		} else {
-			keyBufPtr := columnarOverflowPool.Get(0)
-			defer columnarOverflowPool.Put(keyBufPtr)
-			keyBuf, err = c.readColumnarOverflowChainInto((*keyBufPtr)[:0], kHead, kTotal, state)
-			*keyBufPtr = keyBuf
-		}
+		ov, err := c.readColumnarOverflowBuf(kHead, kTotal, state)
 		if err != nil {
 			return err
 		}
+		defer ov.release()
 		var ok bool
-		fullKeys, keys.arena, ok = storeio.DecodeKeyBlockInto(keyBuf, total, keys.Keys, keys.arena)
+		fullKeys, keys.arena, ok = storeio.DecodeKeyBlockInto(ov.data, total, keys.Keys, keys.arena)
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}

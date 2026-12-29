@@ -339,57 +339,35 @@ func (c *Table) decodeColumnarLeafRecords(
 	lease *storeio.PageLease,
 	bucket storeio.BucketID,
 ) ([]storeio.CommonPrimaryLeafRecord, error) {
-	cls := storeio.PrimaryLeafClassPayload(lease.Payload())
-	switch cls {
-	case storeio.CommonPrimaryLeafCompact:
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, bucket,
-		)
-		if !ok {
-			return nil, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if stripe.Len() != 0 {
-			return nil, ErrColumnarLeafMismatch
-		}
-		return nil, nil
-	case storeio.CommonPrimaryLeafColumnar:
-		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			lease.Header(), lease.Payload(), c.storeID, bucket,
-		)
-		if !ok {
-			return nil, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if view.Len() == 0 {
-			return nil, nil
-		}
-		keys, _, kOK := view.DecodeKeysInto(nil, nil)
-		if !kOK {
-			return nil, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		batch := columnbatch.GetBatch()
-		defer columnbatch.PutBatch(batch)
-		if err := view.DecodeInto(batch); err != nil {
-			return nil, err
-		}
-		records := make([]storeio.CommonPrimaryLeafRecord, len(keys))
-		var valArena []byte
-		starts := make([]int, len(keys))
-		ends := make([]int, len(keys))
-		for i := range keys {
-			starts[i] = len(valArena)
-			valArena = appendColumnarBatchRowJSON(valArena, batch, i)
-			ends[i] = len(valArena)
-		}
-		for i := range keys {
-			records[i] = storeio.CommonPrimaryLeafRecord{
-				Key:   keys[i],
-				Value: storeio.CommonPrimaryLeafValue{Inline: valArena[starts[i]:ends[i]:ends[i]]},
-			}
-		}
-		return records, nil
-	default:
+	view, empty, err := admitColumnarPrimaryLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+	if err != nil || empty {
+		return nil, err
+	}
+	keys, _, kOK := view.DecodeKeysInto(nil, nil)
+	if !kOK {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	if err := view.DecodeInto(batch); err != nil {
+		return nil, err
+	}
+	records := make([]storeio.CommonPrimaryLeafRecord, len(keys))
+	var valArena []byte
+	starts := make([]int, len(keys))
+	ends := make([]int, len(keys))
+	for i := range keys {
+		starts[i] = len(valArena)
+		valArena = appendColumnarBatchRowJSON(valArena, batch, i)
+		ends[i] = len(valArena)
+	}
+	for i := range keys {
+		records[i] = storeio.CommonPrimaryLeafRecord{
+			Key:   keys[i],
+			Value: storeio.CommonPrimaryLeafValue{Inline: valArena[starts[i]:ends[i]:ends[i]]},
+		}
+	}
+	return records, nil
 }
 
 // A leaf merge owns all key views until the image or split key is copied.
@@ -411,40 +389,16 @@ func (s *columnarMergeScratch) reset() bool {
 }
 
 func (c *Table) decodeColumnarBatchSource(leafLease *storeio.PageLease, bucket storeio.BucketID, scratch *columnarMergeScratch, existingBatch *columnbatch.Batch) error {
-	cls := storeio.PrimaryLeafClassPayload(leafLease.Payload())
-	switch cls {
-	case storeio.CommonPrimaryLeafCompact:
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			leafLease.Header(), leafLease.Payload(), c.storeID, bucket,
-		)
-		if !ok {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if stripe.Len() != 0 {
-			return ErrColumnarLeafMismatch
-		}
-	case storeio.CommonPrimaryLeafColumnar:
-		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			leafLease.Header(), leafLease.Payload(), c.storeID, bucket,
-		)
-		if !ok {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if view.Len() > 0 {
-			var kOK bool
-			scratch.existing, scratch.arena, kOK = view.DecodeKeysInto(scratch.existing, scratch.arena)
-			if !kOK {
-				return storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if err := view.DecodeInto(existingBatch); err != nil {
-				return err
-			}
-		}
-	default:
+	view, empty, err := admitColumnarPrimaryLeaf(leafLease.Header(), leafLease.Payload(), c.storeID, bucket)
+	if err != nil || empty {
+		return err
+	}
+	var kOK bool
+	scratch.existing, scratch.arena, kOK = view.DecodeKeysInto(scratch.existing, scratch.arena)
+	if !kOK {
 		return storeio.ErrCommonPrimaryLeafCorrupt
 	}
-
-	return nil
+	return view.DecodeInto(existingBatch)
 }
 
 // A structural split redistributes the published rows before retrying the

@@ -383,57 +383,29 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	stopErr := errors.New("columnar range stop")
 
 	visitLeafLease := func(lease *storeio.PageLease, bucket storeio.BucketID) error {
-		payload := lease.Payload()
-		cls := storeio.PrimaryLeafClassPayload(payload)
-		if cls == storeio.CommonPrimaryLeafCompact {
-			stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-				lease.Header(), payload, c.storeID, bucket,
-			)
-			if !ok {
-				return storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if stripe.Len() == 0 {
-				return nil
-			}
-			return ErrColumnarLeafMismatch
-		}
-		if cls != storeio.CommonPrimaryLeafColumnar {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			lease.Header(), payload, c.storeID, bucket,
-		)
-		if !ok {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if view.Len() == 0 {
-			return nil
+		view, empty, err := admitColumnarPrimaryLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+		if err != nil || empty {
+			return err
 		}
 		if view.IsWide() {
 			totalRows := view.Len()
-			hasStripeOv := view.HasStripeOverflow()
-			hasKeysOv := view.HasKeysOverflow()
-			var stripe []byte
-			if hasStripeOv {
-				stripeLease := acquireColumnarSlab(int(view.StripeTotalBytes()))
-				defer stripeLease.Release()
-				var sErr error
-				stripe, sErr = c.readColumnarOverflowChainInto(stripeLease.Bytes()[:0], view.StripeOverflowHead(), view.StripeTotalBytes(), state)
+			stripe := view.InlineStripe()
+			if view.HasStripeOverflow() {
+				stripeOv, sErr := c.readColumnarOverflowBuf(view.StripeOverflowHead(), view.StripeTotalBytes(), state)
 				if sErr != nil {
 					return sErr
 				}
-			} else {
-				stripe = view.InlineStripe()
+				defer stripeOv.release()
+				stripe = stripeOv.data
 			}
-			if hasKeysOv {
-				keyLease := acquireColumnarSlab(int(view.KeyBlockTotalBytes()))
-				defer keyLease.Release()
-				keyBuf, kErr := c.readColumnarOverflowChainInto(keyLease.Bytes()[:0], view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
+			if view.HasKeysOverflow() {
+				keyOv, kErr := c.readColumnarOverflowBuf(view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
 				if kErr != nil {
 					return kErr
 				}
+				defer keyOv.release()
 				var kOK bool
-				keys, keyArena, kOK = storeio.DecodeKeyBlockInto(keyBuf, totalRows, keys[:0], keyArena[:0])
+				keys, keyArena, kOK = storeio.DecodeKeyBlockInto(keyOv.data, totalRows, keys[:0], keyArena[:0])
 				if !kOK {
 					return storeio.ErrCommonPrimaryLeafCorrupt
 				}

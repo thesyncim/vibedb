@@ -67,6 +67,33 @@ func admitColumnarPrimaryLeaf(
 	}
 }
 
+func admitColumnarWideLeaf(
+	header storeio.PageHeader,
+	payload []byte,
+	storeID [16]byte,
+	bucket storeio.BucketID,
+) (view storeio.ColumnarWideLeafView, empty bool, err error) {
+	cls := storeio.PrimaryLeafClassPayload(payload)
+	if cls == storeio.CommonPrimaryLeafCompact {
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
+		if !ok {
+			return storeio.ColumnarWideLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if stripe.Len() == 0 {
+			return storeio.ColumnarWideLeafView{}, true, nil
+		}
+		return storeio.ColumnarWideLeafView{}, false, ErrColumnarLeafMismatch
+	}
+	if cls != storeio.CommonPrimaryLeafColumnar {
+		return storeio.ColumnarWideLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	wv, ok := storeio.AdmittedCachedColumnarWideLeaf(header, payload, storeID, bucket)
+	if !ok {
+		return storeio.ColumnarWideLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	return wv, wv.Rows() == 0, nil
+}
+
 // ScanColumnarInto streams every non-empty "VCSB" columnar primary leaf in
 // sorted primary-key order, decoding ONLY the requested column indices
 // (cols == nil for all columns; non-nil empty []int{} for row-count-only)
@@ -596,14 +623,12 @@ func (c *Table) getColumnarAtState(
 			lease.Release()
 		}
 		if hasKeysOv {
-			keyBufPtr := columnarOverflowPool.Get(0)
-			defer columnarOverflowPool.Put(keyBufPtr)
-			keyBuf, err := c.readColumnarOverflowChainInto((*keyBufPtr)[:0], kHead, kTotal, state)
-			*keyBufPtr = keyBuf
+			keyOv, err := c.readColumnarOverflowBuf(kHead, kTotal, state)
 			if err != nil {
 				return false, err
 			}
-			keys, _, ok := storeio.DecodeKeyBlockInto(keyBuf, rows, nil, nil)
+			defer keyOv.release()
+			keys, _, ok := storeio.DecodeKeyBlockInto(keyOv.data, rows, nil, nil)
 			if !ok {
 				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
@@ -614,14 +639,12 @@ func (c *Table) getColumnarAtState(
 		}
 		stripe := inlineStripe
 		if hasStripeOv {
-			stripeBufPtr := columnarOverflowPool.Get(0)
-			defer columnarOverflowPool.Put(stripeBufPtr)
-			var err error
-			stripe, err = c.readColumnarOverflowChainInto((*stripeBufPtr)[:0], sHead, sTotal, state)
-			*stripeBufPtr = stripe
+			stripeOv, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
 			if err != nil {
 				return false, err
 			}
+			defer stripeOv.release()
+			stripe = stripeOv.data
 		}
 		if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, rowIdx, 1, cols); err != nil {
 			return false, err

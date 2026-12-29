@@ -99,6 +99,37 @@ func EncodeColumnarKeyBlockInto(dst []byte, keys [][]byte) ([]byte, error) {
 	return encodeColumnarKeyBlock(dst, keys), nil
 }
 
+func initColumnarWidePayload(
+	builder *ColumnarWideLeafBuilder,
+	flags uint8,
+	colCount, rowCount int,
+	keySecLen, stripeSecLen, skipLen int,
+) ([]byte, bool) {
+	totalPayload := uint64(columnarPrimaryHeaderBytes) + uint64(keySecLen) + uint64(stripeSecLen) + uint64(skipLen)
+	if totalPayload > uint64(CommonPrimaryLeafMaxExtentBytes-PageHeaderSize-PageTrailerSize) {
+		return nil, false
+	}
+	n := int(totalPayload)
+	var p []byte
+	if builder != nil {
+		if cap(builder.payload) < n {
+			builder.payload = make([]byte, n)
+		}
+		p = builder.payload[:n]
+	} else {
+		p = make([]byte, n)
+	}
+	copy(p[0:4], columnarPrimaryMagic)
+	p[4] = ColumnarPrimaryLeafVersion
+	p[5] = flags
+	binary.LittleEndian.PutUint16(p[6:8], uint16(colCount))
+	binary.LittleEndian.PutUint32(p[8:12], uint32(rowCount))
+	binary.LittleEndian.PutUint32(p[12:16], uint32(keySecLen))
+	binary.LittleEndian.PutUint32(p[16:20], uint32(stripeSecLen))
+	binary.LittleEndian.PutUint32(p[20:24], uint32(skipLen))
+	return p, true
+}
+
 // BuildColumnarWideLeafInline seals a wide "VCSB" leaf 100% inline (zero
 // overflow pages) if header + keyBlock + stripeData + skipMeta fits in
 // CommonPrimaryLeafMaxExtentBytes (64 KiB). Returns (nil, false, nil) if it
@@ -118,28 +149,10 @@ func BuildColumnarWideLeafInline(
 	if len(stripeData) > ColumnarWideMaxStripeBytes {
 		return nil, false, fmt.Errorf("%w: wide stripe exceeds 4 MiB", ErrInvalidWrite)
 	}
-	totalPayload := uint64(columnarPrimaryHeaderBytes) + uint64(len(keyBlock)) + uint64(len(stripeData)) + uint64(len(skipMeta))
-	if totalPayload > uint64(CommonPrimaryLeafMaxExtentBytes-PageHeaderSize-PageTrailerSize) {
+	p, ok := initColumnarWidePayload(builder, columnarFlagWideSkip, colCount, rowCount, len(keyBlock), len(stripeData), len(skipMeta))
+	if !ok {
 		return nil, false, nil
 	}
-	n := int(totalPayload)
-	var p []byte
-	if builder != nil {
-		if cap(builder.payload) < n {
-			builder.payload = make([]byte, n)
-		}
-		p = builder.payload[:n]
-	} else {
-		p = make([]byte, n)
-	}
-	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = columnarFlagWideSkip
-	binary.LittleEndian.PutUint16(p[6:8], uint16(colCount))
-	binary.LittleEndian.PutUint32(p[8:12], uint32(rowCount))
-	binary.LittleEndian.PutUint32(p[12:16], uint32(len(keyBlock)))
-	binary.LittleEndian.PutUint32(p[16:20], uint32(len(stripeData)))
-	binary.LittleEndian.PutUint32(p[20:24], uint32(len(skipMeta)))
 	off := columnarPrimaryHeaderBytes
 	copy(p[off:], keyBlock)
 	off += len(keyBlock)
@@ -204,28 +217,10 @@ func BuildColumnarWideLeafExternal(
 		stripeSectionLen = len(inlineStripe)
 	}
 
-	totalPayload := uint64(columnarPrimaryHeaderBytes) + uint64(keySectionLen) + uint64(stripeSectionLen) + uint64(len(skipMeta))
-	if totalPayload > uint64(CommonPrimaryLeafMaxExtentBytes-PageHeaderSize-PageTrailerSize) {
+	p, ok := initColumnarWidePayload(builder, flags, colCount, rowCount, keySectionLen, stripeSectionLen, len(skipMeta))
+	if !ok {
 		return nil, ErrCommonPrimaryLeafFull
 	}
-	n := int(totalPayload)
-	var p []byte
-	if builder != nil {
-		if cap(builder.payload) < n {
-			builder.payload = make([]byte, n)
-		}
-		p = builder.payload[:n]
-	} else {
-		p = make([]byte, n)
-	}
-	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = flags
-	binary.LittleEndian.PutUint16(p[6:8], uint16(colCount))
-	binary.LittleEndian.PutUint32(p[8:12], uint32(rowCount))
-	binary.LittleEndian.PutUint32(p[12:16], uint32(keySectionLen))
-	binary.LittleEndian.PutUint32(p[16:20], uint32(stripeSectionLen))
-	binary.LittleEndian.PutUint32(p[20:24], uint32(len(skipMeta)))
 	off := columnarPrimaryHeaderBytes
 	if keysOverflow {
 		encodePageRef(p[off:off+PageRefSize], keyOverflowHead)
