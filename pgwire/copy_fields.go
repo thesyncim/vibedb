@@ -100,11 +100,7 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 	nullStr := cmd.nullStr
 	if n == 0 {
 		// An empty CSV line represents a single empty unquoted field (e.g. NULL in a 1-column table).
-		isNull := len(nullStr) == 0
-		if forceNotNull != nil && len(forceNotNull) > 0 && forceNotNull[0] {
-			isNull = false
-		}
-		p.fields = append(p.fields, copyField{isNull: isNull})
+		p.fields = append(p.fields, copyField{isNull: csvFieldIsNull(nil, false, 0, nullStr, forceNull, forceNotNull)})
 		return nil
 	}
 	i := 0
@@ -115,64 +111,11 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 
 		if i < n && line[i] == quote {
 			quoted = true
-			i++ // skip opening quote
-			start := i
-			sStart := len(p.scratch)
-			needScratch := false
-			closed := false
 			sameEsc := escape == quote
-			quoteMask := uint64(quote) * swarMask01
-			escMask := uint64(escape) * swarMask01
-			for i < n {
-				chunkStart := i
-				i = swarNextQuoteOrEscape(line, i, sameEsc, quoteMask, escMask)
-				if needScratch && i > chunkStart {
-					p.scratch = append(p.scratch, line[chunkStart:i]...)
-				}
-				if i >= n {
-					break
-				}
-				c := line[i]
-				if c == escape {
-					if sameEsc {
-						if i+1 < n && line[i+1] == quote {
-							if !needScratch {
-								p.scratch = append(p.scratch, line[start:i]...)
-								needScratch = true
-							}
-							p.scratch = append(p.scratch, quote)
-							i += 2
-							continue
-						}
-						i++
-						closed = true
-						break
-					}
-					if i+1 >= n {
-						return newError(sqlstateCopyDataException, "invalid CSV line: unterminated escape sequence")
-					}
-					if !needScratch {
-						p.scratch = append(p.scratch, line[start:i]...)
-						needScratch = true
-					}
-					p.scratch = append(p.scratch, line[i+1])
-					i += 2
-					continue
-				}
-				if c == quote {
-					i++
-					closed = true
-					break
-				}
-				if needScratch {
-					p.scratch = append(p.scratch, c)
-				}
-				i++
-			}
-			if needScratch {
-				data = p.scratch[sStart:len(p.scratch):len(p.scratch)]
-			} else if closed {
-				data = line[start : i-1]
+			var closed, unterminatedEsc bool
+			data, i, closed, unterminatedEsc = scanCSVQuotedField(line, i+1, quote, escape, sameEsc, false, uint64(quote)*swarMask01, uint64(escape)*swarMask01, &p.scratch)
+			if unterminatedEsc {
+				return newError(sqlstateCopyDataException, "invalid CSV line: unterminated escape sequence")
 			}
 			if !closed {
 				return newError(sqlstateCopyDataException, "invalid CSV line: unterminated quoted field")
@@ -193,14 +136,7 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			data = line[start:i]
 		}
 
-		var isNull bool
-		if forceNotNull != nil && colIdx < len(forceNotNull) && forceNotNull[colIdx] {
-			isNull = false
-		} else if forceNull != nil && colIdx < len(forceNull) && forceNull[colIdx] {
-			isNull = len(data) == len(nullStr) && string(data) == nullStr
-		} else {
-			isNull = !quoted && len(data) == len(nullStr) && string(data) == nullStr
-		}
+		isNull := csvFieldIsNull(data, quoted, colIdx, nullStr, forceNull, forceNotNull)
 		p.fields = append(p.fields, copyField{data: data, isNull: isNull})
 
 		if i >= n {
@@ -210,17 +146,20 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 		i++
 		if i == n {
 			// Trailing delimiter produces one final empty unquoted field.
-			colIdx = len(p.fields)
-			var tailNull bool
-			if forceNotNull != nil && colIdx < len(forceNotNull) && forceNotNull[colIdx] {
-				tailNull = false
-			} else {
-				tailNull = len(nullStr) == 0
-			}
-			p.fields = append(p.fields, copyField{isNull: tailNull})
+			p.fields = append(p.fields, copyField{isNull: csvFieldIsNull(nil, false, len(p.fields), nullStr, forceNull, forceNotNull)})
 			return nil
 		}
 	}
+}
+
+func csvFieldIsNull(data []byte, quoted bool, colIdx int, nullStr string, forceNull, forceNotNull []bool) bool {
+	if colIdx < len(forceNotNull) && forceNotNull[colIdx] {
+		return false
+	}
+	if colIdx < len(forceNull) && forceNull[colIdx] {
+		return len(data) == len(nullStr) && string(data) == nullStr
+	}
+	return !quoted && len(data) == len(nullStr) && string(data) == nullStr
 }
 
 func (p *copyLineParser) unescapeText(b []byte) []byte {
@@ -235,10 +174,7 @@ func parseCopyBool(raw []byte) (bool, bool) {
 		return false, false
 	}
 	for i, b := range raw {
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		buf[i] = b
+		buf[i] = textscan.Lower(b)
 	}
 	switch string(buf[:len(raw)]) {
 	case "t", "y", "1", "on", "yes", "true":
@@ -296,12 +232,8 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		}
 		slot.boolean = b
 		return &slot.boolean, nil
-	case sqlast.TypeObject:
-		trimmed := (vibejson.RawValue{Src: raw}).TrimSpace()
-		if len(trimmed.Src) == 0 || trimmed.Src[0] != '{' || vibejson.Validate(trimmed.Src) != nil {
-			return nil, fmt.Errorf("invalid input syntax for type json object")
-		}
-		return trimmed, nil
+	case sqlast.TypeObject, sqlast.TypeObject | sqlast.TypeArray:
+		return validateCopyJSONField(raw, true, t&sqlast.TypeArray != 0)
 	case sqlast.TypeArray:
 		trimmed := (vibejson.RawValue{Src: raw}).TrimSpace()
 		if len(trimmed.Src) >= 2 && trimmed.Src[0] == '{' && trimmed.Src[len(trimmed.Src)-1] == '}' {
@@ -312,16 +244,7 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 			slot.buf = converted
 			return vibejson.RawValue{Src: slot.buf}, nil
 		}
-		if len(trimmed.Src) == 0 || trimmed.Src[0] != '[' || vibejson.Validate(trimmed.Src) != nil {
-			return nil, fmt.Errorf("invalid input syntax for type json array")
-		}
-		return trimmed, nil
-	case sqlast.TypeObject | sqlast.TypeArray:
-		trimmed := (vibejson.RawValue{Src: raw}).TrimSpace()
-		if len(trimmed.Src) == 0 || (trimmed.Src[0] != '{' && trimmed.Src[0] != '[') || vibejson.Validate(trimmed.Src) != nil {
-			return nil, fmt.Errorf("invalid input syntax for type json")
-		}
-		return trimmed, nil
+		return validateCopyJSONField(trimmed.Src, false, true)
 	case sqlast.TypeAny &^ sqlast.TypeNull:
 		trimmed := (vibejson.RawValue{Src: raw}).TrimSpace()
 		if len(trimmed.Src) > 0 && (trimmed.Src[0] == '{' || trimmed.Src[0] == '[') && vibejson.Valid(trimmed.Src) {
@@ -333,6 +256,21 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		slot.str = byteview.String(raw)
 		return &slot.str, nil
 	}
+}
+
+func validateCopyJSONField(raw []byte, allowObj, allowArr bool) (vibejson.RawValue, error) {
+	trimmed := (vibejson.RawValue{Src: raw}).TrimSpace()
+	validHead := len(trimmed.Src) > 0 && ((allowObj && trimmed.Src[0] == '{') || (allowArr && trimmed.Src[0] == '['))
+	if !validHead || vibejson.Validate(trimmed.Src) != nil {
+		label := "json"
+		if allowObj && !allowArr {
+			label = "json object"
+		} else if !allowObj && allowArr {
+			label = "json array"
+		}
+		return vibejson.RawValue{}, fmt.Errorf("invalid input syntax for type %s", label)
+	}
+	return trimmed, nil
 }
 
 // appendCopyPGArrayToJSON converts a PostgreSQL text array literal (`{}`,
@@ -363,7 +301,7 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 	inner := src[1 : len(src)-1]
 	allSpace := true
 	for _, b := range inner {
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+		if !isSQLSpace(b) {
 			allSpace = false
 			break
 		}
@@ -377,7 +315,7 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 			dst = append(dst, ',')
 		}
 		first = false
-		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
+		for i < len(inner) && isSQLSpace(inner[i]) {
 			i++
 		}
 		if i >= len(inner) {

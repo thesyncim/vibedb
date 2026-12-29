@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -24,61 +23,30 @@ const (
 	microsPerSecond int64 = 1_000_000
 )
 
-// swarMatchByte returns 0x80 in every byte lane of w equal to b and 0x00 in
-// all other lanes. The expression is carry-free, so a match in byte i never
-// produces a false positive in byte i+1.
-func swarMatchByte(w uint64, b byte) uint64 {
-	return fastconv.SWARMatchByte(w, b)
-}
-
-// swarHasZeroByte returns a non-zero mask whose lowest set 0x80 bit identifies
-// the first zero byte in x using 3 ALU ops: (x - mask01) &^ x & mask80.
-// NOTE: When retaining multiple hits inside one word (wordMask), callers must
-// either use carry-free swarMatchByte or validate bytes after the first hit,
-// because a 0x00 lane borrows into an immediately following 0x01 lane.
-func swarHasZeroByte(x uint64) uint64 {
-	return textscan.HasByteMask(x, 0)
-}
-
-// swarFindTextNewline returns the index of the first '\n' in buf, or -1 if none.
-func swarFindTextNewline(buf []byte) int {
-	return bytes.IndexByte(buf, '\n')
-}
-
 // swarFindAny2 returns the index of the first byte equal to a or b, or -1.
-func swarFindAny2(src []byte, a, b byte) int {
-	return textscan.FindEither(src, a, b)
-}
+func swarFindAny2(src []byte, a, b byte) int { return textscan.FindEither(src, a, b) }
 
 // swarFindAny4 returns the index of the first byte matching a, b, c, or d, or -1.
 func swarFindAny4(src []byte, a, b, c, d byte) int {
-	ma, mb, mc, md := uint64(a)*swarMask01, uint64(b)*swarMask01, uint64(c)*swarMask01, uint64(d)*swarMask01
+	return swarFindAny5(src, a, b, c, d, a)
+}
+
+func swarFindAny5(src []byte, a, b, c, d, e byte) int {
+	ma, mb, mc, md, me := uint64(a)*swarMask01, uint64(b)*swarMask01, uint64(c)*swarMask01, uint64(d)*swarMask01, uint64(e)*swarMask01
 	i := 0
 	for len(src)-i >= 8 {
 		w := binary.LittleEndian.Uint64(src[i : i+8])
-		if m := swarHasZeroByte(w^ma) | swarHasZeroByte(w^mb) | swarHasZeroByte(w^mc) | swarHasZeroByte(w^md); m != 0 {
+		if m := textscan.HasByteMask(w^ma, 0) | textscan.HasByteMask(w^mb, 0) | textscan.HasByteMask(w^mc, 0) | textscan.HasByteMask(w^md, 0) | textscan.HasByteMask(w^me, 0); m != 0 {
 			return i + bits.TrailingZeros64(m)>>3
 		}
 		i += 8
 	}
 	for ; i < len(src); i++ {
-		if x := src[i]; x == a || x == b || x == c || x == d {
+		if x := src[i]; x == a || x == b || x == c || x == d || x == e {
 			return i
 		}
 	}
 	return -1
-}
-
-// swarFindTextDelimOrEscape returns the index of the first delim or '\\' byte
-// in src, or -1 if none.
-func swarFindTextDelimOrEscape(src []byte, delim byte) int {
-	return swarFindAny2(src, delim, '\\')
-}
-
-// swarFindTextSpecial returns the index of the first byte in src matching
-// delim, '\\', '\n', or '\r', or -1 if src contains none of them.
-func swarFindTextSpecial(src []byte, delim byte) int {
-	return swarFindAny4(src, delim, '\\', '\n', '\r')
 }
 
 // swarFindTextEscape returns the index of the first byte in src requiring
@@ -92,9 +60,9 @@ func swarFindTextEscape(src []byte, delimiter byte) int {
 	i := 0
 	for len(src)-i >= 8 {
 		w := binary.LittleEndian.Uint64(src[i : i+8])
-		m := ((w - lt0E) &^ w) | swarHasZeroByte(w^bsMask)
+		m := ((w - lt0E) &^ w) | textscan.HasByteMask(w^bsMask, 0)
 		if checkDelim {
-			m |= swarHasZeroByte(w ^ delimMask)
+			m |= textscan.HasByteMask(w^delimMask, 0)
 		}
 		if m&swarMask80 != 0 {
 			for j := i; j < i+8; j++ {
@@ -116,26 +84,7 @@ func swarFindTextEscape(src []byte, delimiter byte) int {
 // swarFindCSVSpecial returns the index of the first byte in src matching
 // delim, quote, escape, '\n', or '\r', or -1 if src contains none of them.
 func swarFindCSVSpecial(src []byte, delim, quote, escape byte) int {
-	if escape == quote {
-		return swarFindAny4(src, delim, quote, '\n', '\r')
-	}
-	md, mq, me := uint64(delim)*swarMask01, uint64(quote)*swarMask01, uint64(escape)*swarMask01
-	const mn, mr = uint64('\n') * swarMask01, uint64('\r') * swarMask01
-	i := 0
-	for len(src)-i >= 8 {
-		w := binary.LittleEndian.Uint64(src[i : i+8])
-		m := swarHasZeroByte(w^md) | swarHasZeroByte(w^mq) | swarHasZeroByte(w^me) | swarHasZeroByte(w^mn) | swarHasZeroByte(w^mr)
-		if m != 0 {
-			return i + bits.TrailingZeros64(m)>>3
-		}
-		i += 8
-	}
-	for ; i < len(src); i++ {
-		if c := src[i]; c == delim || c == quote || c == escape || c == '\n' || c == '\r' {
-			return i
-		}
-	}
-	return -1
+	return swarFindAny5(src, delim, quote, escape, '\n', '\r')
 }
 
 // swarNextQuoteOrEscape advances pos to the next byte matching quote (or
@@ -264,32 +213,6 @@ func swarFindCSVRecord(buf []byte, delim, quote, escape byte) int {
 	return -1
 }
 
-// isEightDigits returns true iff all 8 little-endian bytes of val are ASCII
-// decimal digits '0'..'9' (exact for all 2^64 inputs, zero false positives).
-func isEightDigits(val uint64) bool {
-	return fastconv.SWARIs8Digits(val)
-}
-
-// parseEightDigits converts 8 verified ASCII digits loaded as little-endian
-// uint64 into their base-10 value in [0, 99999999] with zero branches.
-func parseEightDigits(val uint64) uint64 {
-	v, _ := fastconv.SWARParse8DigitsLE(val)
-	return v
-}
-
-// isFourDigits returns true iff all 4 little-endian bytes of val are ASCII
-// decimal digits '0'..'9' (exact for all 2^32 inputs).
-func isFourDigits(val uint32) bool {
-	return fastconv.SWARIs4Digits(val)
-}
-
-// parseFourDigits converts 4 verified ASCII digits loaded as little-endian
-// uint32 into their base-10 value in [0, 9999] with zero branches.
-func parseFourDigits(val uint32) uint64 {
-	v, _ := fastconv.SWARParse4DigitsLE(val)
-	return uint64(v)
-}
-
 // parseInt64SWAR parses signed base-10 ASCII integers using vibekit/fastconv
 // SWAR 8-digit and 4-digit chunk conversion (zero unsafe, zero allocations).
 // Handles all 19-digit int64 boundaries (MinInt64/MaxInt64) exactly and
@@ -350,16 +273,6 @@ func parseInt64SWAR(raw []byte) (int64, bool) {
 		return 0, false
 	}
 	return int64(u), true
-}
-
-func parseInt64Fast(raw []byte) (int64, bool) {
-	return parseInt64SWAR(raw)
-}
-
-// appendInt64Fast appends signed base-10 ASCII representation of v to dst
-// via fastconv.AppendInt64 (zero allocations, handles math.MinInt64 exactly).
-func appendInt64Fast(dst []byte, v int64) []byte {
-	return fastconv.AppendInt64(dst, v)
 }
 
 // parseFloat64Fast parses float64 via fastconv.ParseFloat64Fast with a

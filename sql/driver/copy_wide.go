@@ -392,6 +392,16 @@ func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColum
 	return uint32(kStart), uint32(len(pb.keyArena)), nil
 }
 
+func (pb *widePartitionBuf) addSeenKey(curKey []byte) error {
+	if pb.seenKeys == nil {
+		pb.seenKeys = bytemap.NewSet(max(pb.wb.Rows*2, 1024))
+	}
+	if !pb.seenKeys.Add(curKey) {
+		return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
+	}
+	return nil
+}
+
 func (pb *widePartitionBuf) checkAndRecordKey(kStart, kEnd uint32) error {
 	curKey := pb.keyArena[kStart:kEnd]
 	if pb.strictlyAsc && len(pb.prevKey) > 0 {
@@ -410,16 +420,13 @@ func (pb *widePartitionBuf) checkAndRecordKey(kStart, kEnd uint32) error {
 			if pb.flushCount > 0 {
 				pb.wideNeedDupChk = true
 			}
-			if !pb.seenKeys.Add(curKey) {
-				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
+			if err := pb.addSeenKey(curKey); err != nil {
+				return err
 			}
 		}
 	} else if !pb.strictlyAsc {
-		if pb.seenKeys == nil {
-			pb.seenKeys = bytemap.NewSet(max(pb.wb.Rows*2, 1024))
-		}
-		if !pb.seenKeys.Add(curKey) {
-			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
+		if err := pb.addSeenKey(curKey); err != nil {
+			return err
 		}
 	}
 	pb.prevKey = append(pb.prevKey[:0], curKey...)

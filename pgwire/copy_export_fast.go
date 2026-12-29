@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -78,7 +79,7 @@ func appendCopyCellExportFast(
 	case query.TypeNumber:
 		if safe.intSafe {
 			if iv, ok := cell.Int64(); ok {
-				return appendInt64Fast(dst, iv), cellScratch
+				return fastconv.AppendInt64(dst, iv), cellScratch
 			}
 		}
 	case query.TypeBool:

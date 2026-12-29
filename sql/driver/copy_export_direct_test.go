@@ -10,16 +10,17 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 func TestAppendInt64FastParity(t *testing.T) {
 	vals := []int64{0, 1, -1, 9, -9, 10, -10, 99, -99, 100, -100, 12345, -67890, 999999, math.MaxInt64, math.MinInt64}
 	var dst [32]byte
 	for _, v := range vals {
-		got := string(appendInt64Fast(dst[:0], v))
+		got := string(fastconv.AppendInt64(dst[:0], v))
 		want := strconv.FormatInt(v, 10)
 		if got != want {
-			t.Fatalf("appendInt64Fast(%d) = %q, want %q", v, got, want)
+			t.Fatalf("AppendInt64(%d) = %q, want %q", v, got, want)
 		}
 	}
 }

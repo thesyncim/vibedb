@@ -160,7 +160,7 @@ func (e *copyDirectEmitter) emitLeaf(rows int, blocks []storeio.ColumnBlock) err
 				if isBinary {
 					e.frame = appendBinaryInt(e.frame, blk.Ints[vi], e.cols[c].kind)
 				} else {
-					e.frame = appendInt64Fast(e.frame, blk.Ints[vi])
+					e.frame = fastconv.AppendInt64(e.frame, blk.Ints[vi])
 					e.frame = append(e.frame, sep)
 				}
 			case storeio.ColumnBlockDigits:
@@ -265,23 +265,15 @@ func appendCopyNull(dst []byte, opts CopyExportOptions, isLast bool, sep byte) [
 }
 
 func appendBinaryU32(dst []byte, v uint32) []byte {
-	var b [8]byte
-	binary.BigEndian.PutUint32(b[0:4], 4)
-	binary.BigEndian.PutUint32(b[4:8], v)
-	return append(dst, b[:]...)
+	return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(dst, 4), v)
 }
 
 func appendBinaryU64(dst []byte, v uint64) []byte {
-	var b [12]byte
-	binary.BigEndian.PutUint32(b[0:4], 8)
-	binary.BigEndian.PutUint64(b[4:12], v)
-	return append(dst, b[:]...)
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, 8), v)
 }
 
 func appendBinaryLenPrefix(dst []byte, n int) []byte {
-	var l [4]byte
-	binary.BigEndian.PutUint32(l[:], uint32(n))
-	return append(dst, l[:]...)
+	return binary.BigEndian.AppendUint32(dst, uint32(n))
 }
 
 func appendBinaryInt(dst []byte, v int64, kind copyExportColKind) []byte {
@@ -420,6 +412,19 @@ func parseCopyCivilDays(val []byte) (int64, bool) {
 	return fastDaysFromCivil(y, m, d) - copyExportPGEpochDays, true
 }
 
+func appendBinaryTimestampFromCanonical(dst []byte, dayBaseUs int64, ts []byte) ([]byte, bool) {
+	h, okH := parseASCII2Digits(ts[11:13])
+	mi, okMi := parseASCII2Digits(ts[14:16])
+	se, okS := parseASCII2Digits(ts[17:19])
+	f0, ok0 := parseASCII2Digits(ts[20:22])
+	f1, ok1 := parseASCII2Digits(ts[22:24])
+	f2, ok2 := parseASCII2Digits(ts[24:26])
+	if !okH || !okMi || !okS || !ok0 || !ok1 || !ok2 {
+		return dst, false
+	}
+	return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, f0*10000+f1*100+f2), true
+}
+
 func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw []byte, kind copyExportColKind) ([]byte, []byte, []byte, error) {
 	if len(raw) == 0 || bytes.Equal(raw, jsonNullBytes) {
 		return append(dst, 0xff, 0xff, 0xff, 0xff), tmp, unescape, nil
@@ -444,14 +449,8 @@ func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw 
 				e.lastDayBaseUs = dayBaseUs
 				e.hasLastDate = true
 			}
-			h, okH := parseASCII2Digits(val[11:13])
-			mi, okMi := parseASCII2Digits(val[14:16])
-			se, okS := parseASCII2Digits(val[17:19])
-			f0, ok0 := parseASCII2Digits(val[20:22])
-			f1, ok1 := parseASCII2Digits(val[22:24])
-			f2, ok2 := parseASCII2Digits(val[24:26])
-			if okH && okMi && okS && ok0 && ok1 && ok2 {
-				return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, f0*10000+f1*100+f2), tmp, unescape, nil
+			if out, ok := appendBinaryTimestampFromCanonical(dst, dayBaseUs, val); ok {
+				return out, tmp, unescape, nil
 			}
 		}
 	}
@@ -538,12 +537,8 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 			tmp = append(tmp[:0], s...)
 		}
 		days, _ := parseCopyCivilDays(tmp)
-		h, _ := parseASCII2Digits(tmp[11:13])
-		mi, _ := parseASCII2Digits(tmp[14:16])
-		se, _ := parseASCII2Digits(tmp[17:19])
-		micro := int(tmp[20]-'0')*100000 + int(tmp[21]-'0')*10000 + int(tmp[22]-'0')*1000 +
-			int(tmp[23]-'0')*100 + int(tmp[24]-'0')*10 + int(tmp[25]-'0')
-		return appendBinaryTimestamp(dst, days*86400*1_000_000, h, mi, se, micro), tmp, unescape, nil
+		out, _ := appendBinaryTimestampFromCanonical(dst, days*86400*1_000_000, tmp)
+		return out, tmp, unescape, nil
 	default:
 		return append(appendBinaryLenPrefix(dst, len(val)), val...), tmp, unescape, nil
 	}

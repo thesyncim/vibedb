@@ -65,10 +65,7 @@ func (pb *widePartitionBuf) buildKeys() [][]byte {
 }
 
 func (pb *widePartitionBuf) resetBatch() {
-	pb.wb.Reset()
-	pb.keySpans = pb.keySpans[:0]
-	pb.keys = pb.keys[:0]
-	pb.keyArena = pb.keyArena[:0]
+	pb.resetBatchKeepPrev()
 	pb.prevKey = pb.prevKey[:0]
 }
 

@@ -502,9 +502,9 @@ func TestCopyBinaryCodecParityFailClosedAndZeroAllocs(t *testing.T) {
 		{"12a", 0, false},
 	}
 	for _, tc := range intCases {
-		got, ok := parseCopyInt64Fast([]byte(tc.in))
+		got, ok := parseInt64SWAR([]byte(tc.in))
 		if ok != tc.ok || (ok && got != tc.want) {
-			t.Fatalf("parseCopyInt64Fast(%q) = (%d,%v), want (%d,%v)", tc.in, got, ok, tc.want, tc.ok)
+			t.Fatalf("parseInt64SWAR(%q) = (%d,%v), want (%d,%v)", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 
@@ -574,7 +574,7 @@ func TestCopyBinaryCodecParityFailClosedAndZeroAllocs(t *testing.T) {
 	}
 	intBytes := []byte("9876543210123")
 	if allocs := testing.AllocsPerRun(200, func() {
-		if v, ok := parseCopyInt64Fast(intBytes); !ok || v != 9876543210123 {
+		if v, ok := parseInt64SWAR(intBytes); !ok || v != 9876543210123 {
 			t.Fatal("bad fast int")
 		}
 	}); allocs != 0 {
