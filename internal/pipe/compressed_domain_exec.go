@@ -3,7 +3,7 @@ package pipe
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // RLEGroupRun describes one run-length encoded (groupCode, value) tuple spanning

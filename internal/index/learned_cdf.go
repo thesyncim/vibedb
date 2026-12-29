@@ -9,7 +9,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 const (

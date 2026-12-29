@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 type registrySnap struct {

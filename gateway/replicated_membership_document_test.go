@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
 

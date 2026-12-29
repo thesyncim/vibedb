@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"

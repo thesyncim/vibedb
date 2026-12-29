@@ -5,7 +5,7 @@ import (
 	"errors"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // BP128Index is a 100% pointer-free (noscan), immutable inverted full-text

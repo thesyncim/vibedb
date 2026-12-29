@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/rangeidx"
 )

@@ -1,6 +1,6 @@
 package sparsevec
 
-import "github.com/thesyncim/vibedb/internal/filterset"
+import "github.com/thesyncim/vibekit/filterset"
 
 type listCursor struct {
 	pl             *postingList

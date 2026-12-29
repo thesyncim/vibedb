@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // BackupPublishOptions configures content-addressed chunk deduplication,

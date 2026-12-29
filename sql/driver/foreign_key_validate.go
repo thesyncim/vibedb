@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"

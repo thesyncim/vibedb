@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // DeltaOptions configures CompactDeltas.

@@ -3,7 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"slices"
 
 	"github.com/pierrec/lz4/v4"

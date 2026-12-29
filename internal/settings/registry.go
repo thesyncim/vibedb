@@ -37,7 +37,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Kind is the type of a setting's value.

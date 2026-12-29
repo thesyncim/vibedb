@@ -3,7 +3,7 @@ package pginput
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // LSN validates a PostgreSQL WAL location. Each half must have one to

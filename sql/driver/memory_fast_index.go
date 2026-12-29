@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibedb/internal/delta"
+	"github.com/thesyncim/vibekit/delta"
 	"github.com/thesyncim/vibedb/internal/index"
 )
 

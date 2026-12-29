@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 func TestALPFrameChecksumsAndDeclaredLength(t *testing.T) {

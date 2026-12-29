@@ -828,7 +828,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`store_file_bsi.go`](../../store/durable/store_file_bsi.go),
   [`store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go),
   [`store_file_vcc1.go`](../../store/durable/store_file_vcc1.go),
-  [`codec.go`](../../internal/bitmap/codec.go).
+  [`codec.go`](https://github.com/thesyncim/vibekit/blob/main/bitmap/codec.go).
 - **In-memory engines:**
   [`store.go`](../../store/store.go),
   [`inmem_columnar.go`](../../store/inmem_columnar.go) (`InMemStripeSize`, `inMemSwissIndex`),

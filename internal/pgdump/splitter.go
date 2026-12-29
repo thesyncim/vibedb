@@ -8,7 +8,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // ChunkKind classifies each top-level directive emitted by StreamReader.

@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // DistributionSpec is the immutable identity of a logical keyspace: its name,

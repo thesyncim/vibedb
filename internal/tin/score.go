@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 // Score appends BM25-scored hits for q, descending by score (ties by DocID),

@@ -3,7 +3,7 @@ package colwire
 import (
 	"bytes"
 	"encoding/binary"
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 	"math/bits"
 	"slices"
 

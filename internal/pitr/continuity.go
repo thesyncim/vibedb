@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ErrArchiveGap is returned when an export or recovery target lies after a

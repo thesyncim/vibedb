@@ -5,7 +5,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/idxutil"
 	"github.com/thesyncim/vibedb/internal/pgfts"

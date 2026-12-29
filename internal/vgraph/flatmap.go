@@ -1,6 +1,6 @@
 package vgraph
 
-import "github.com/thesyncim/vibedb/internal/flatmap"
+import "github.com/thesyncim/vibekit/flatmap"
 
 // u32U64Map is a pointer-free open-addressing uint32 -> uint64 table backed by flatmap.Table.
 type u32U64Map struct {

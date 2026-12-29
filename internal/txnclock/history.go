@@ -1,7 +1,7 @@
 package txnclock
 
 import (
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

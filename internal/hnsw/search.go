@@ -3,7 +3,7 @@ package hnsw
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 // acquireScratch retrieves a reusable SearchScratch via a 1-slot lock-free

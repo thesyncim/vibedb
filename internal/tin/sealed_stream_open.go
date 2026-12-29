@@ -6,7 +6,7 @@ import (
 	"io"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 func verifyStreamFileCRC(r io.ReaderAt, size int64, buf []byte) error {

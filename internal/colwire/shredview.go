@@ -2,7 +2,7 @@ package colwire
 
 import (
 	"bytes"
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 	"math/bits"
 	"slices"
 	"strconv"

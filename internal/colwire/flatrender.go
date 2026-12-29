@@ -1,7 +1,7 @@
 package colwire
 
 import (
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 	"slices"
 
 	"github.com/thesyncim/vibedb/query"

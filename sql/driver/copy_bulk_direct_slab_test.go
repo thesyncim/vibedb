@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func execBulkSQL(t *testing.T, ctx context.Context, sess *Session, q string) {

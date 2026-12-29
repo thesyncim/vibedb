@@ -3,8 +3,8 @@ package pginput
 import (
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 const swarHighs uint64 = 0x8080808080808080

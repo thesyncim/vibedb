@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // Snapshot wire format for persisting a complete tin.Index across process

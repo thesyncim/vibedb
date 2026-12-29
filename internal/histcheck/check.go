@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Check names a property. Every violation carries exactly one.

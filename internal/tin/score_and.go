@@ -1,6 +1,6 @@
 package tin
 
-import "github.com/thesyncim/vibedb/internal/filterset"
+import "github.com/thesyncim/vibekit/filterset"
 
 // Selective-AND top-K scoring.
 //

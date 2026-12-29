@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 func (sr *SealedReader) readBlockHeadersScratch(entry streamTermEntry, sc *SealedReadScratch) ([]streamBlockHeader, int64, error) {

@@ -1,6 +1,6 @@
 package pginput
 
-import "github.com/thesyncim/vibedb/internal/textscan"
+import "github.com/thesyncim/vibekit/textscan"
 
 // MAC checks PostgreSQL macaddr and macaddr8 input. macaddr8 also accepts
 // six bytes, expanding them to an EUI-64 when stored.

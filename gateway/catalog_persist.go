@@ -13,7 +13,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	vibejson "github.com/thesyncim/vibejson"

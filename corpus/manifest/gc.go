@@ -6,7 +6,7 @@ import (
 	"os"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // GCReport summarizes the generations and artifacts removed or retained by a

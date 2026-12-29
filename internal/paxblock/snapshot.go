@@ -5,7 +5,7 @@ import (
 	"io"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // WriteRawSealedBlock copies the sealed immutable PAX1 byte image verbatim into

@@ -3,7 +3,7 @@ package driver
 import (
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/flatmap"
+	"github.com/thesyncim/vibekit/flatmap"
 )
 
 func driverMix64(x uint64) uint64 {

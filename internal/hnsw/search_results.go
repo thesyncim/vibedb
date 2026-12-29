@@ -1,6 +1,6 @@
 package hnsw
 
-import "github.com/thesyncim/vibedb/internal/filterset"
+import "github.com/thesyncim/vibekit/filterset"
 
 // searchDocs resolves external IDs while the graph owner holds a read lock or
 // a mapping pin. A narrow filter can skip the graph and its visited bitmap.

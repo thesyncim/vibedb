@@ -18,7 +18,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // BlockStart and BlockEnd delimit the machine-generated file list in UNSAFE.md.

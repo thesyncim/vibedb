@@ -1,6 +1,6 @@
 package tin
 
-import "github.com/thesyncim/vibedb/internal/flatmap"
+import "github.com/thesyncim/vibekit/flatmap"
 
 // u64Map is a pointer-free (when V is pointer-free) open-addressed table
 // mapping uint64 keys to V values backed by flatmap.Table.

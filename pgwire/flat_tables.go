@@ -3,7 +3,7 @@ package pgwire
 import (
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/flatmap"
+	"github.com/thesyncim/vibekit/flatmap"
 )
 
 func pgMix64(x uint64) uint64 {

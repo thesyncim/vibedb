@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // Bytea accepts either hex pairs or the legacy format with doubled

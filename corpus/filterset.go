@@ -3,7 +3,7 @@ package corpus
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 const invalidSpaceToken uint64 = math.MaxUint64

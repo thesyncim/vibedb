@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // TupleVersion identifies the current tuple codec. Column order, spelling,

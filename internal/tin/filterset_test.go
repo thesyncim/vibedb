@@ -7,7 +7,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 func buildFilterTestCorpus(t *testing.T, nDocs int) (*Index, *SealedReader, *Layered, *Index) {

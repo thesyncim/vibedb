@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 )
 

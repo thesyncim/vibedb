@@ -3,7 +3,7 @@ package tin
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 // BlockMax WAND top-K for all-term ORs.

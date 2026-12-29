@@ -11,7 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	vibejson "github.com/thesyncim/vibejson"
 )
 

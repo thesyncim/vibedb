@@ -8,7 +8,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // chunkedArtifactReader streams a chunked artifact with bounded O(chunkSize)

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func manifestsLogicallyEqual(a, b *BaseBackupManifest) bool {

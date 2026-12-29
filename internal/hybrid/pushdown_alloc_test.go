@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colbert"
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 func assertHybridZeroAllocsExact(t *testing.T, name string, runs int, fn func()) {

@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"

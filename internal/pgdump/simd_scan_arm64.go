@@ -5,7 +5,7 @@ package pgdump
 import (
 	"simd/archsimd"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 func findSQLNormalSpecial(b []byte) int {

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 // HyperExec implements an L1/L2-resident, radix-partitioned, morsel-parallel

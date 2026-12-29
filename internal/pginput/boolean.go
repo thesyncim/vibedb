@@ -3,7 +3,7 @@
 // executor.
 package pginput
 
-import "github.com/thesyncim/vibedb/internal/textscan"
+import "github.com/thesyncim/vibekit/textscan"
 
 // Boolean mirrors PostgreSQL boolin/bool.c: after trimming SQL whitespace it
 // accepts 1, 0, or a non-empty case-insensitive unique prefix of true/false,

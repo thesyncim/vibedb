@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 

@@ -1,6 +1,6 @@
 package corpusio
 
-import "github.com/thesyncim/vibedb/internal/flatmap"
+import "github.com/thesyncim/vibekit/flatmap"
 
 // U32Set is a zero-pointer open-addressed set of uint32 keys backed by flatmap.Set.
 type U32Set = flatmap.Set[uint32]

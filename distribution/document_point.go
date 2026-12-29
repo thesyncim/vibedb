@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // ErrDocumentPoint reports a document that cannot produce the complete,

@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibejson/x/byteview"

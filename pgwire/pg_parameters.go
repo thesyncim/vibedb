@@ -5,7 +5,7 @@ package pgwire
 import (
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // pgParameterContextTable lists every run-time parameter PostgreSQL defines,

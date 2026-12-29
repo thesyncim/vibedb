@@ -1,7 +1,7 @@
 package storeio
 
 import (
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"math/bits"
 )
 

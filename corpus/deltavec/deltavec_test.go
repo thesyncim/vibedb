@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 )
 

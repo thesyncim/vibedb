@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibekit/bufpoison"
 )
 
 type testPooledBuf struct {

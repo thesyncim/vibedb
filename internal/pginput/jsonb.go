@@ -3,7 +3,7 @@ package pginput
 import (
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // JSONBScalars checks the additional restrictions imposed by PostgreSQL

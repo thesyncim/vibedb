@@ -3,7 +3,7 @@ package pginput
 import (
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // Network checks PostgreSQL inet and cidr input. Short addresses are

@@ -8,7 +8,7 @@ import (
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // groupChunkResult captures one group's deduplicated chunk recipe and savings.

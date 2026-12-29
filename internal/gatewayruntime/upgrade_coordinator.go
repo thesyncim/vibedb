@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 )
 

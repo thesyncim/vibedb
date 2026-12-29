@@ -7,7 +7,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // MaterializeIndex reconstructs a full sealed in-memory *Index (including

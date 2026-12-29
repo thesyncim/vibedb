@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/colview"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )

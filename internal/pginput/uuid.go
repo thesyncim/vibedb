@@ -3,7 +3,7 @@ package pginput
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // UUID accepts PostgreSQL's 32 hex digits, optional surrounding braces and
