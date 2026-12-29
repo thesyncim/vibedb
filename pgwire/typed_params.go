@@ -293,6 +293,12 @@ func storeDecodedText(slot *boundValueSlot, decodeStore *[]byte, decoded []byte,
 // bindBinaryDate decodes PostgreSQL's 4-byte big-endian int32 days since
 // 2000-01-01 into canonical ISO "YYYY-MM-DD".
 func bindBinaryDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
+	if len(raw) < 4 {
+		return nil, newError(sqlstateProtocolViolation, "a binary date parameter is truncated")
+	}
+	if len(raw) > 4 {
+		return nil, newError(sqlstateInvalidBinaryRepresentation, "a binary date parameter has invalid length")
+	}
 	start := len(*decodeStore)
 	decoded, err := appendPGDateDaysDirect(*decodeStore, raw)
 	if err != nil {
@@ -370,6 +376,12 @@ func storeCanonicalTime(us int64, slot *boundValueSlot, decodeStore *[]byte) any
 // ("YYYY-MM-DD HH:MM:SS[.ffffff]") or TIMESTAMPTZ
 // ("YYYY-MM-DDTHH:MM:SS[.ffffff]Z").
 func bindBinaryTimestamp(raw []byte, withTZ bool, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
+	if len(raw) < 8 {
+		return nil, newError(sqlstateProtocolViolation, "a binary timestamp parameter is truncated")
+	}
+	if len(raw) > 8 {
+		return nil, newError(sqlstateInvalidBinaryRepresentation, "a binary timestamp parameter has invalid length")
+	}
 	start := len(*decodeStore)
 	decoded, err := appendPGTimestampMicrosDirect(*decodeStore, raw, withTZ)
 	if err != nil {

@@ -419,6 +419,8 @@ func (s *session) reuseUnnamedParse(old *prepared, m *frontendMessage) bool {
 	old.bindBytes = 0
 	old.statTable = nil
 	old.statEntry = nil
+	old.statDB = ""
+	old.statUser = ""
 	if s.portalBytes != prevPortalBytes {
 		_ = s.syncConnMem()
 	}

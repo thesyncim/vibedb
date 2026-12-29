@@ -65,8 +65,7 @@ func acquireCopyColumnarStage(specs []CopyStageColumnSpec, opts CopyStageOptions
 	var pooled *pooledCopyColumnar
 	if opts.BatchRows <= CopyStageBatchRows {
 		pooled = copyColumnarPool.Get()
-		if st := pooled.stage; st != nil && st.batchRows == opts.BatchRows && slices.Equal(st.specs, specs) && !(opts.Format == CopyStageBinary && opts.Header) {
-			st.opts = opts
+		if st := pooled.stage; st != nil && st.batchRows == opts.BatchRows && st.opts == opts && slices.Equal(st.specs, specs) && !(opts.Format == CopyStageBinary && opts.Header) {
 			return pooled, nil
 		}
 	} else {
@@ -86,21 +85,7 @@ func (pooled *pooledCopyColumnar) resetForPool() bool {
 	if st == nil || st.batchRows > CopyStageBatchRows || cap(pooled.bulkCols) > 256 {
 		return false
 	}
-	// Row counts bound the fixed-width slabs. Bound variable-width data both
-	// per column and across the batch so wide COPY statements cannot pin it.
-	budget := 8 << 20
-	for i := range st.slabs {
-		slab := &st.slabs[i]
-		if cap(slab.Data) > 1<<20 || cap(slab.Data) > budget {
-			return false
-		}
-		budget -= cap(slab.Data)
-		slab.Data = memlife.ReuseBytes(slab.Data, 1<<20)
-	}
 	clear(pooled.bulkCols)
-	st.opts = CopyStageOptions{}
-	st.pending = memlife.ReuseBytes(st.pending, 256<<10)
-	st.fieldScratch = memlife.ReuseBytes(st.fieldScratch, 64<<10)
 	st.Reset()
 	return true
 }
@@ -173,13 +158,14 @@ func (s *session) executeCopyFromStdinColumnar(
 			lastJobReport = time.Now()
 		}
 		if consumerWriter != nil {
-			firstLine := stage.lineNum - int64(rows) + 1
+			lineNum := stage.RowsDecoded() + int64(rows)
+			firstLine := lineNum - int64(rows) + 1
 			if firstLine < 1 {
 				firstLine = 1
 			}
 			if err := consumerWriter.WriteBatch(ctx, cols, rows, firstLine); err != nil {
 				markFailedIfNeeded()
-				return copyLineError(err, cmd.table, stage.lineNum)
+				return copyLineError(err, cmd.table, lineNum)
 			}
 			tx.rows += int64(rows)
 			tx.chunkRows += rows
@@ -202,7 +188,7 @@ func (s *session) executeCopyFromStdinColumnar(
 			}
 		}
 		if err := bulkWriter.WriteBatch(bulkCols, rows); err != nil {
-			return copyLineError(err, cmd.table, stage.lineNum)
+			return copyLineError(err, cmd.table, stage.RowsDecoded()+int64(rows))
 		}
 		tx.rows += int64(rows)
 		return nil
@@ -218,16 +204,16 @@ func (s *session) executeCopyFromStdinColumnar(
 		if done {
 			break
 		}
-		if copyErr != nil || stage.eofSeen {
+		if copyErr != nil {
 			continue
 		}
 		if feedErr := stage.Feed(body, onBatch); feedErr != nil {
-			copyErr = copyLineError(feedErr, cmd.table, stage.lineNum)
+			copyErr = copyLineError(feedErr, cmd.table, stage.RowsDecoded()+1)
 		}
 	}
 	if copyErr == nil {
 		if finErr := stage.Finish(onBatch); finErr != nil {
-			copyErr = copyLineError(finErr, cmd.table, stage.lineNum)
+			copyErr = copyLineError(finErr, cmd.table, stage.RowsDecoded()+1)
 		}
 	}
 	if copyErr == nil && tx.job != nil && !tx.sealed {

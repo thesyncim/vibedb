@@ -115,11 +115,12 @@ func (s *session) peekFusedTail() ([]byte, bool) {
 	if s.r == nil || s.r.br == nil || s.r.buffered() < fusedExecuteSyncLen {
 		return nil, false
 	}
+	pending := s.r.pendingBytes()
 	peek, err := s.r.br.Peek(s.r.br.Buffered())
-	if err != nil || len(peek) < s.r.pending {
+	if err != nil || len(peek) < pending {
 		return nil, false
 	}
-	return peek[s.r.pending:], true
+	return peek[pending:], true
 }
 
 func (s *session) stmtStatsStart() (*stmtStatsRegistry, time.Time) {
@@ -349,7 +350,7 @@ func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int
 		return false
 	}
 	sp := view.params[i]
-	if sp.isNull {
+	if sp.IsNull {
 		return false
 	}
 	fmtCode := view.paramFormat(body, i)
@@ -365,7 +366,7 @@ func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int
 	}
 	if declaredOID == oidText || declaredOID == oidVarchar || declaredOID == 0 {
 		out.IntVal = 0
-		out.TextVal = body[sp.off : sp.off+sp.len]
+		out.TextVal = body[sp.Off : sp.Off+sp.Len]
 		out.IsText = true
 		return true
 	}
@@ -531,8 +532,7 @@ func (s *session) execFusedReadBurst(
 
 	// Replace any lingering unnamed portal cleanly, matching PostgreSQL Bind.
 	s.replaceUnnamedPortal()
-	s.r.pending += consumed
-	s.r.received += int64(consumed)
+	s.r.advancePending(consumed)
 	_ = s.takeCancel()
 
 	if stats != nil {

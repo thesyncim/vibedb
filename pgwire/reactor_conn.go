@@ -234,7 +234,7 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 	} else {
 		sql = string(body[:end])
 	}
-	sess.r.received += int64(len(data))
+	sess.r.addReceived(int64(len(data)))
 	sess.endImplicitTransaction()
 	sess.stampMessage()
 	sess.recordActivityQuery(sql)

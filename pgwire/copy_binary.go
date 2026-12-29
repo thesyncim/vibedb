@@ -12,41 +12,34 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pgcopy"
 )
 
 // PostgreSQL COPY FORMAT BINARY framing constants.
-// Layout:
-//
-//	11-byte signature: "PGCOPY\n\377\r\n\000"
-//	uint32 flags:      0 (no OIDs; any non-zero bit rejected fail-closed)
-//	uint32 extLen:     0 (non-zero extension area rejected fail-closed)
-//	repeated tuples:   int16 fieldCount, then fieldCount * (int32 len, [len]byte)
-//	                   with len == -1 encoding NULL
-//	trailer:           int16 -1
 const (
-	copyBinarySignature = "PGCOPY\n\xff\r\n\x00"
-	copyBinaryHeaderLen = 11 + 4 + 4
+	copyBinarySignature = pgcopy.BinarySignature
+	copyBinaryHeaderLen = pgcopy.BinaryHeaderLen
 	copyBinaryJSONBVer  = 1
 )
 
-type copyBinaryKind uint8
+type copyBinaryKind = pgcopy.BinaryKind
 
 const (
-	copyBinText copyBinaryKind = iota
-	copyBinInt2
-	copyBinInt4
-	copyBinInt8
-	copyBinFloat4
-	copyBinFloat8
-	copyBinFloatAny // SQLType omitted in table metadata: accept 4B float32 or 8B float64 on import
-	copyBinBool
-	copyBinBytea
-	copyBinUUID
-	copyBinDate
-	copyBinTimestamp
-	copyBinTimestamptz
-	copyBinJSON
-	copyBinJSONB
+	copyBinText        = pgcopy.BinText
+	copyBinInt2        = pgcopy.BinInt2
+	copyBinInt4        = pgcopy.BinInt4
+	copyBinInt8        = pgcopy.BinInt8
+	copyBinFloat4      = pgcopy.BinFloat4
+	copyBinFloat8      = pgcopy.BinFloat8
+	copyBinFloatAny    = pgcopy.BinFloatAny
+	copyBinBool        = pgcopy.BinBool
+	copyBinBytea       = pgcopy.BinBytea
+	copyBinUUID        = pgcopy.BinUUID
+	copyBinDate        = pgcopy.BinDate
+	copyBinTimestamp   = pgcopy.BinTimestamp
+	copyBinTimestamptz = pgcopy.BinTimestamptz
+	copyBinJSON        = pgcopy.BinJSON
+	copyBinJSONB       = pgcopy.BinJSONB
 )
 
 func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
@@ -98,13 +91,11 @@ func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
 }
 
 func appendCopyBinaryHeader(dst []byte) []byte {
-	dst = append(dst, copyBinarySignature...)
-	dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0) // flags=0, extLen=0
-	return dst
+	return pgcopy.AppendBinaryHeader(dst)
 }
 
 func appendCopyBinaryTrailer(dst []byte) []byte {
-	return append(dst, 0xff, 0xff) // int16(-1)
+	return pgcopy.AppendBinaryTrailer(dst)
 }
 
 type copyBinaryDecoder struct {
@@ -130,39 +121,19 @@ func (d *copyBinaryDecoder) reset(numCols int) {
 // tuple spans CopyData frames). Validates header, flags, extension length,
 // column count, field lengths, and trailing bytes fail-closed.
 func validateCopyBinaryHeader(buf []byte) (ready bool, err error) {
-	if len(buf) < copyBinaryHeaderLen {
-		return false, nil
+	ready, err = pgcopy.ValidateBinaryHeader(buf)
+	if err != nil {
+		return false, mapPGProtoError(err)
 	}
-	if string(buf[:11]) != copyBinarySignature {
-		return false, newError(sqlstateCopyDataException, "COPY file signature not recognized")
-	}
-	if flags := binary.BigEndian.Uint32(buf[11:15]); flags != 0 {
-		return false, newError(sqlstateFeatureNotSupported,
-			fmt.Sprintf("unsupported COPY binary flags 0x%x", flags))
-	}
-	if extLen := binary.BigEndian.Uint32(buf[15:19]); extLen != 0 {
-		return false, newError(sqlstateFeatureNotSupported,
-			fmt.Sprintf("unsupported COPY binary header extension length %d", extLen))
-	}
-	return true, nil
+	return ready, nil
 }
 
 func consumeCopyBinaryHeader(buf []byte, usingPending bool, pending *[]byte, headerDone *bool) (off int, ready bool, err error) {
-	if *headerDone {
-		return 0, true, nil
-	}
-	ready, err = validateCopyBinaryHeader(buf)
+	off, ready, err = pgcopy.ConsumeBinaryHeader(buf, usingPending, pending, headerDone)
 	if err != nil {
-		return 0, false, err
+		return 0, false, mapPGProtoError(err)
 	}
-	if !ready {
-		if !usingPending {
-			*pending = append((*pending)[:0], buf...)
-		}
-		return 0, false, nil
-	}
-	*headerDone = true
-	return copyBinaryHeaderLen, true, nil
+	return off, ready, nil
 }
 
 func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []copyField) error) error {
@@ -243,14 +214,8 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 }
 
 func parseCopyBinaryTrailer(buf []byte, headerDone, eofTrailer bool) error {
-	if !headerDone {
-		return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary header")
-	}
-	if !eofTrailer {
-		return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary data (missing end-of-data trailer)")
-	}
-	if len(buf) != 0 {
-		return newError(sqlstateCopyDataException, "truncated tuple in COPY binary data")
+	if err := pgcopy.ParseBinaryTrailer(buf, headerDone, eofTrailer); err != nil {
+		return mapPGProtoError(err)
 	}
 	return nil
 }
@@ -259,106 +224,38 @@ func (d *copyBinaryDecoder) finish() error {
 	return parseCopyBinaryTrailer(d.pending, d.headerDone, d.eofTrailer)
 }
 
-func badCopyBinaryLen(name string, got, want int) error {
-	return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for %s: got %d bytes, want %d", name, got, want))
-}
-
 func decodeCopyBinaryInt(raw []byte, kind copyBinaryKind) (int64, error) {
-	switch kind {
-	case copyBinInt2:
-		if len(raw) != 2 {
-			return 0, badCopyBinaryLen("smallint", len(raw), 2)
-		}
-		return int64(int16(binary.BigEndian.Uint16(raw))), nil
-	case copyBinInt4:
-		if len(raw) != 4 {
-			return 0, badCopyBinaryLen("integer", len(raw), 4)
-		}
-		return int64(int32(binary.BigEndian.Uint32(raw))), nil
-	default:
-		if len(raw) != 8 {
-			return 0, badCopyBinaryLen("bigint", len(raw), 8)
-		}
-		return int64(binary.BigEndian.Uint64(raw)), nil
+	v, err := pgcopy.DecodeBinaryInt(raw, kind)
+	if err != nil {
+		return 0, mapPGProtoError(err)
 	}
+	return v, nil
 }
 
 func decodeCopyBinaryFloat(raw []byte, kind copyBinaryKind) (float64, error) {
-	var v float64
-	name := "float"
-	switch kind {
-	case copyBinFloat4:
-		if len(raw) != 4 {
-			return 0, badCopyBinaryLen("real", len(raw), 4)
-		}
-		v, name = float64(math.Float32frombits(binary.BigEndian.Uint32(raw))), "real"
-	case copyBinFloat8:
-		if len(raw) != 8 {
-			return 0, badCopyBinaryLen("double precision", len(raw), 8)
-		}
-		v, name = math.Float64frombits(binary.BigEndian.Uint64(raw)), "double precision"
-	default:
-		switch len(raw) {
-		case 4:
-			v = float64(math.Float32frombits(binary.BigEndian.Uint32(raw)))
-		case 8:
-			v = math.Float64frombits(binary.BigEndian.Uint64(raw))
-		default:
-			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for float: got %d bytes, want 4 or 8", len(raw)))
-		}
-	}
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, newError(sqlstateNumericValueOutOfRange, "non-finite "+name+" value is not supported")
+	v, err := pgcopy.DecodeBinaryFloat(raw, kind)
+	if err != nil {
+		return 0, mapPGProtoError(err)
 	}
 	return v, nil
 }
 
 func decodeCopyBinaryBool(raw []byte) (bool, error) {
-	if len(raw) != 1 || raw[0] > 1 {
-		return false, newError(sqlstateCopyDataException, "incorrect binary data format for boolean")
+	b, err := pgcopy.DecodeBinaryBool(raw)
+	if err != nil {
+		return false, mapPGProtoError(err)
 	}
-	return raw[0] != 0, nil
+	return b, nil
 }
 
 // appendCopyBinaryBytes decodes one non-null byte/text-represented binary COPY
 // field into dst, returning the appended slice and whether the payload is JSON.
 func appendCopyBinaryBytes(dst, raw []byte, kind copyBinaryKind, tsCache *pgTimestampCache) ([]byte, bool, error) {
-	switch kind {
-	case copyBinBytea:
-		var bs boundValueSlot
-		if _, err := bindBinaryBytea(raw, &bs, &dst); err != nil {
-			return dst, false, err
-		}
-		return dst, false, nil
-	case copyBinUUID:
-		var bs boundValueSlot
-		if _, err := bindBinaryUUID(raw, &bs, &dst); err != nil {
-			return dst, false, err
-		}
-		return dst, false, nil
-	case copyBinDate:
-		decoded, err := appendPGDateDaysDirect(dst, raw)
-		return decoded, false, err
-	case copyBinTimestamp, copyBinTimestamptz:
-		decoded, err := appendPGTimestampMicrosCached(dst, raw, kind == copyBinTimestamptz, tsCache)
-		return decoded, false, err
-	case copyBinJSON:
-		if vibejson.Validate(raw) != nil {
-			return dst, false, newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type json")
-		}
-		return append(dst, raw...), true, nil
-	case copyBinJSONB:
-		if len(raw) < 1 || raw[0] != copyBinaryJSONBVer {
-			return dst, false, newError(sqlstateCopyDataException, "unsupported jsonb version number in COPY binary data")
-		}
-		payload := raw[1:]
-		if vibejson.Validate(payload) != nil {
-			return dst, false, newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type jsonb")
-		}
-		return append(dst, payload...), true, nil
-	default:
-		return append(dst, raw...), false, nil
+	out, isJSON, err := pgcopy.AppendBinaryBytes(dst, raw, kind, tsCache, vibejson.Valid)
+	if err != nil {
+		return out, false, mapPGProtoError(err)
 	}
+	return out, isJSON, nil
 }
 
 // convertCopyBinaryFieldSlot decodes one non-null PG binary COPY field into

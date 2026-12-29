@@ -54,7 +54,7 @@ func (s *session) bindRate() {
 	}
 	if s.rate == nil && s.server != nil {
 		s.rate = s.server.acquireRate(s.user)
-		s.rateMark = s.w.sent + s.r.received
+		s.rateMark = s.w.sent + s.r.received()
 	}
 }
 
@@ -73,7 +73,7 @@ func (s *session) unbindRate() {
 func (s *session) admitStatement() *pgError {
 	now := ratelimit.Now()
 	if s.byteRate > 0 {
-		total := s.w.sent + s.r.received
+		total := s.w.sent + s.r.received()
 		s.rate.bytes.Charge(now, total-s.rateMark, s.byteRate)
 		s.rateMark = total
 		if !s.rate.bytes.Ready(now) {

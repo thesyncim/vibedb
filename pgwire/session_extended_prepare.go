@@ -133,6 +133,8 @@ type prepared struct {
 	// eviction, or insertion), on reuseUnnamedParse, or on release.
 	statTable *stmtStatsTable
 	statEntry *stmtStatsEntry
+	statDB    string
+	statUser  string
 }
 
 func (p *prepared) release() {
@@ -161,6 +163,8 @@ func (p *prepared) release() {
 	p.directSeqParamCount = 0
 	p.statTable = nil
 	p.statEntry = nil
+	p.statDB = ""
+	p.statUser = ""
 	p.sqlPrepare = nil
 	p.sqlExecute = nil
 	p.prepareSQL = ""

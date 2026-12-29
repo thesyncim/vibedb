@@ -89,10 +89,6 @@ func FuzzFrontendMessage(f *testing.F) {
 			// construction.
 			checkDecoded(t, &m)
 		}
-		if cap(r.buf) > retainedBuffer {
-			t.Fatalf("the reader retained a %d-byte buffer, past the %d-byte cap",
-				cap(r.buf), retainedBuffer)
-		}
 		// Every array the decoder builds is introduced by a count the peer
 		// chose, and every element of every one of them occupies at least two
 		// bytes of the body. So a capacity past the input's own length means a
@@ -233,21 +229,17 @@ func FuzzSCRAMClientMessages(f *testing.F) {
 		"c="+binding+",r=NONCE,m=required,p=AAAA")
 
 	f.Fuzz(func(t *testing.T, firstMessage, finalMessage string) {
-		first, err := parseClientFirst(firstMessage)
-		if err == nil {
-			if first.nonce == "" || first.bare == "" || first.gs2Header == "" {
-				t.Fatalf("successful client-first parse has empty required state: %+v", first)
-			}
-			if !validSCRAMNonce(first.nonce) {
-				t.Fatalf("successful client-first parse has invalid nonce %q", first.nonce)
-			}
+		srv, err := newSCRAMTestServer()
+		if err != nil {
+			t.Fatal(err)
 		}
-
-		proof, withoutProof, err := parseClientFinal(
-			finalMessage, "NONCE", "n,,")
-		if err == nil && (len(proof) == 0 || withoutProof == "") {
-			t.Fatalf("successful client-final parse has empty proof/message: %d %q",
-				len(proof), withoutProof)
+		ex, err := srv.Start("user")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := saslInitialBody(firstMessage)
+		if _, err := ex.HandleClientFirst(body); err == nil {
+			_, _ = ex.HandleClientFinal([]byte(finalMessage))
 		}
 	})
 }

@@ -27,14 +27,14 @@ func TestReaderResetClearsPendingFrame(t *testing.T) {
 	if err != nil || tag != msgCopyDone {
 		t.Fatalf("iter1 CopyDone: tag=%q err=%v", tag, err)
 	}
-	if r.pending == 0 {
+	if r.pendingBytes() == 0 {
 		t.Fatal("expected non-zero pending after zero-copy CopyDone read")
 	}
 
 	br.Reset(wire)
 	r.reset(&br)
-	if r.pending != 0 {
-		t.Fatalf("expected pending=0 after reset, got %d", r.pending)
+	if r.pendingBytes() != 0 {
+		t.Fatalf("expected pending=0 after reset, got %d", r.pendingBytes())
 	}
 	tag, body, err = r.next(maxMessageBody)
 	if err != nil || tag != msgCopyData || !bytes.Equal(body, payload) {

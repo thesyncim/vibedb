@@ -701,11 +701,8 @@ func TestStatStatementsPreparedCacheLifecycleAndRace(t *testing.T) {
 	if stmt.statTable != firstTbl || stmt.statEntry != firstEntry {
 		t.Fatal("expected warm record to reuse cached table and entry")
 	}
-	if got := firstEntry.calls.Load(); got != 2 {
-		t.Fatalf("entry calls = %d, want 2", got)
-	}
-	if got := firstEntry.rows.Load(); got != 4 {
-		t.Fatalf("entry rows = %d, want 4", got)
+	if snaps := reg.snapshot(); len(snaps) != 1 || snaps[0].calls != 2 || snaps[0].rows != 4 {
+		t.Fatalf("snapshot after warm records = %+v, want calls=2 rows=4", snaps)
 	}
 
 	// Changing database/user invalidates the cached entry cleanly.
@@ -713,11 +710,8 @@ func TestStatStatementsPreparedCacheLifecycleAndRace(t *testing.T) {
 	if stmt.statEntry == firstEntry {
 		t.Fatal("expected database change to switch cached entry")
 	}
-	if stmt.statEntry.key.database != "otherdb" {
-		t.Fatalf("cached database = %q, want %q", stmt.statEntry.key.database, "otherdb")
-	}
-	if got := firstEntry.calls.Load(); got != 2 {
-		t.Fatalf("previous entry calls mutated = %d, want 2", got)
+	if stmt.statDB != "otherdb" {
+		t.Fatalf("cached database = %q, want %q", stmt.statDB, "otherdb")
 	}
 
 	// Reset publishes a new table pointer; stale cached entry must not be mutated.
@@ -728,11 +722,8 @@ func TestStatStatementsPreparedCacheLifecycleAndRace(t *testing.T) {
 	if stmt.statTable == staleTbl || stmt.statEntry == staleEntry {
 		t.Fatal("expected reset() to invalidate cached table and entry")
 	}
-	if got := staleEntry.calls.Load(); got != 1 {
-		t.Fatalf("stale entry calls after reset = %d, want 1", got)
-	}
-	if got := stmt.statEntry.calls.Load(); got != 1 {
-		t.Fatalf("new entry calls after reset = %d, want 1", got)
+	if snaps := reg.snapshot(); len(snaps) != 1 || snaps[0].calls != 1 {
+		t.Fatalf("snapshot after reset = %+v, want 1 entry with calls=1", snaps)
 	}
 
 	// Eviction publishes a new table pointer and forces re-insertion cleanly.

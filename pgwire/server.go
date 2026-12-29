@@ -1044,20 +1044,14 @@ func (s *Server) MetricsSnapshot() MetricsSnapshot {
 		}
 	}
 	if s.stmtStats != nil {
-		if tbl := s.stmtStats.table.Load(); tbl != nil {
-			out.StatementsTracked = uint64(tbl.count)
-			for i := range tbl.slots {
-				e := tbl.slots[i].entry
-				if e == nil {
-					continue
-				}
-				calls, totalNanos, _, _, rows := e.totals()
-				out.StatementCallsTotal += calls
-				if rows > 0 {
-					out.StatementRowsTotal += uint64(rows)
-				}
-				out.StatementExecNanosTotal += totalNanos
+		snaps := s.stmtStats.snapshot()
+		out.StatementsTracked = uint64(len(snaps))
+		for i := range snaps {
+			out.StatementCallsTotal += snaps[i].calls
+			if snaps[i].rows > 0 {
+				out.StatementRowsTotal += uint64(snaps[i].rows)
 			}
+			out.StatementExecNanosTotal += snaps[i].totalNanos
 		}
 	}
 	return out

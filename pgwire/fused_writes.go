@@ -405,8 +405,7 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	s.r.pending += run.used
-	s.r.received += int64(run.used)
+	s.r.advancePending(run.used)
 	return true, s.replyWrites(&run, s.r.hasBufferedSyncOrFlush() && s.w.available() >= 256)
 }
 
