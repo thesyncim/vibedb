@@ -246,13 +246,13 @@ func (c *dbConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	if c.closed || c.db == nil {
 		return nil, sqldriver.ErrBadConn
 	}
-	if c.exclusive || c.db.replicatedSeedPending {
+	if c.isExclusive() || c.db.isReplicatedSeedPending() {
 		return nil, ErrReplicatedChildStageBusy
 	}
 	c.refs++
 	cn := &conn{
 		db: c.db, owner: c,
-		directWritesFenced: c.db.catalog.ReplicatedShardStore != nil,
+		directWritesFenced: c.db.catalog.getReplicatedShardStore() != nil,
 		exec: query.Exec{Options: query.ExecOptions{
 			Workers: driverQueryWorkers,
 		}},
@@ -846,7 +846,7 @@ func (c *conn) usable(ctx context.Context) error {
 }
 
 func (c *conn) requireDirectWriteAllowed() error {
-	if c != nil && c.directWritesFenced {
+	if c != nil && c.isDirectWritesFenced() {
 		return ErrDirectWriteFenced
 	}
 	return nil

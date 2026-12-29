@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -85,6 +86,15 @@ type catalogFile struct {
 	ReplicatedApply      *replicatedApplyMeta           `json:"replicated_apply,omitempty"`
 	// Settings holds ALTER SYSTEM and ALTER ROLE ... SET defaults.
 	Settings settings.Catalog `json:"settings,omitzero"`
+
+	// Opaque cluster extension slots carried verbatim by standalone catalog
+	// load/save so cluster codecs can evolve behind ClusterCodec / CatalogHost
+	// without exposing concrete replication types on catalogFile.
+	shardStoreRaw           json.RawMessage `json:"-"`
+	shardStoreFenceRaw      json.RawMessage `json:"-"`
+	replicatedShardStoreRaw json.RawMessage `json:"-"`
+	replicatedApplyRaw      json.RawMessage `json:"-"`
+	replicatedChildApplyRaw json.RawMessage `json:"-"`
 }
 
 // ensureObjectMaps initializes the writable relation catalogs. Read and
@@ -621,6 +631,9 @@ type database struct {
 	// txnLimits is the driver's normalized cross-table commit bound, matching
 	// durable's package defaults. UpdateTables is fail-closed at zero.
 	txnLimits durable.TxnLimits
+	// clusterState is the single opaque slot owned by the ClusterSeam
+	// implementation (nil for standalone and norepl builds).
+	clusterState any
 	// cluster is the optional local-cluster routing state attached by the
 	// OpenCluster facade. It is nil for the default single-store driver, whose
 	// write path is unchanged.

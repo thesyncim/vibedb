@@ -242,7 +242,7 @@ func (a *ReplicatedApply) CreateRelation(
 	applied uint64, relation replicatedstate.ManifestRelation,
 ) (replicatedstate.TableTarget, error) {
 	d := a.database
-	meta := d.catalog.ReplicatedApply
+	meta := d.catalog.getReplicatedApply()
 	if meta == nil || d.checkpointGroup == nil {
 		return replicatedstate.TableTarget{}, ErrReplicatedApplyMismatch
 	}
@@ -260,30 +260,32 @@ func (a *ReplicatedApply) CreateRelation(
 	if err != nil {
 		return replicatedstate.TableTarget{}, err
 	}
-	if at := slices.IndexFunc(d.replicatedRelations, func(r replicatedOpenRelation) bool {
+	relations := d.getReplicatedRelations()
+	if at := slices.IndexFunc(relations, func(r replicatedOpenRelation) bool {
 		return r.entry.Name == relation.Name
 	}); at >= 0 {
 		// The machine retries a step only on replay; the opened storage is the
 		// one the step created.
-		if d.replicatedRelations[at].entry != entry {
+		if relations[at].entry != entry {
 			return replicatedstate.TableTarget{}, fmt.Errorf(
 				"%w: added relation %q descriptor", ErrReplicatedApplyMismatch, relation.Name)
 		}
-		return d.replicatedRelations[at].target(a.identity.Placement.Range), nil
+		return relations[at].target(a.identity.Placement.Range), nil
 	}
-	if at := slices.IndexFunc(d.replicatedRelationDirectory, func(e replicatedAddedRelation) bool {
+	dir := d.getReplicatedRelationDirectory()
+	if at := slices.IndexFunc(dir, func(e replicatedAddedRelation) bool {
 		return e.Name == relation.Name
 	}); at >= 0 {
-		if d.replicatedRelationDirectory[at] != entry {
+		if dir[at] != entry {
 			return replicatedstate.TableTarget{}, fmt.Errorf(
 				"%w: added relation %q descriptor", ErrReplicatedApplyMismatch, relation.Name)
 		}
 	} else {
-		next := append(slices.Clone(d.replicatedRelationDirectory), entry)
+		next := append(slices.Clone(dir), entry)
 		if err := d.writeReplicatedRelationDirectoryLocked(next); err != nil {
 			return replicatedstate.TableTarget{}, err
 		}
-		d.replicatedRelationDirectory = next
+		d.setReplicatedRelationDirectory(next)
 	}
 	file, table, err := d.checkpointGroup.AddMemberAt(
 		applied, relation.Name, d.replicatedRelationPath(entry.Storage), entry.durableOptions(),
@@ -291,20 +293,22 @@ func (a *ReplicatedApply) CreateRelation(
 	if err != nil {
 		return replicatedstate.TableTarget{}, fmt.Errorf("vibedb: create added relation %q: %w", relation.Name, err)
 	}
-	d.replicatedRelations = append(d.replicatedRelations, replicatedOpenRelation{entry: entry, file: file, table: table})
-	return d.replicatedRelations[len(d.replicatedRelations)-1].target(a.identity.Placement.Range), nil
+	openRel := replicatedOpenRelation{entry: entry, file: file, table: table}
+	d.appendReplicatedRelation(openRel)
+	return openRel.target(a.identity.Placement.Range), nil
 }
 
 // replicatedBundleIdentityLocked is base with the opened added relations in
 // their bundle slots, so a split recipe must route every relation the bundle
 // holds, not only the ones the SQL catalog declares.
 func (d *database) replicatedBundleIdentityLocked(base ReplicatedShardStoreIdentity) ReplicatedShardStoreIdentity {
-	if len(d.replicatedRelations) == 0 {
+	relations := d.getReplicatedRelations()
+	if len(relations) == 0 {
 		return base
 	}
 	base = base.Clone()
-	for i := range d.replicatedRelations {
-		relation := d.replicatedRelations[i].entry.identity()
+	for i := range relations {
+		relation := relations[i].entry.identity()
 		relation.Relation = uint16(len(base.Relations) + 1)
 		base.Relations = append(base.Relations, relation)
 	}
@@ -313,7 +317,7 @@ func (d *database) replicatedBundleIdentityLocked(base ReplicatedShardStoreIdent
 }
 
 func (a *ReplicatedApply) baseRelations() []ReplicatedShardRelationIdentity {
-	if store := a.database.catalog.ReplicatedShardStore; store != nil {
+	if store := a.database.catalog.getReplicatedShardStore(); store != nil {
 		return store.Relations
 	}
 	return nil

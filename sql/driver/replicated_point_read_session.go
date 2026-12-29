@@ -94,7 +94,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	if options.Workers == 0 {
 		options.Workers = driverQueryWorkers
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	state, err := newTransactionTableState(base.UserTable, layout, false)
 	if err != nil {
 		return nil, err
@@ -123,7 +123,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	// Reuse readers have already passed resetForReadReuse. Bind the fresh
 	// identity/options in place so the large, scrubbed Exec need not be copied.
 	reader.conn.db = a.database
-	reader.conn.directWritesFenced = true
+	reader.conn.setDirectWritesFenced(true)
 	reader.conn.exec.Options = options
 	reader.conn.adoptClock(options.Clock)
 	transaction := &tx{
@@ -165,7 +165,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	proof *replicatedPointSessionProof,
 	trustedPoint bool,
 ) (transactionTableLayout, *table, ReplicatedShardRelationIdentity, error) {
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			ErrReplicatedApplyMismatch

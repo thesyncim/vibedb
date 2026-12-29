@@ -49,7 +49,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	baseCut := cut.BaseDataCut()
 	if base == nil || baseCut == nil || !a.machine.OwnsAsOfReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
@@ -138,7 +138,7 @@ func (db *database) finishReplicatedReadSession(
 	prepared []*Prepared,
 ) *ReplicatedReadSession {
 	reader.conn.db = db
-	reader.conn.directWritesFenced = true
+	reader.conn.setDirectWritesFenced(true)
 	reader.conn.exec.Options = options
 	reader.conn.adoptClock(options.Clock)
 	transaction.conn = &reader.conn
@@ -166,7 +166,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil || !a.machine.OwnsDataReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return nil, ErrReplicatedApplyMismatch

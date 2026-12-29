@@ -60,14 +60,14 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	connector := d.connector
 	connector.mu.Lock()
 	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil || connector.refs != 0 || connector.exclusive {
+	if connector.closed || connector.db == nil || connector.refs != 0 || connector.isExclusive() {
 		return activation, false, ErrReplicatedSnapshotStageBusy
 	}
 	core := connector.db
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	if core.closed || core.replicatedApplyClaim != nil || core.replicatedChildStageClaim != nil ||
-		core.replicatedSnapshotStageClaim != nil {
+	if core.closed || core.getReplicatedApplyClaim() != nil || core.getReplicatedChildStageClaim() != nil ||
+		core.getReplicatedSnapshotStageClaim() != nil {
 		return activation, false, ErrReplicatedSnapshotStageBusy
 	}
 	if core.checkpointGroup == nil {
@@ -83,9 +83,9 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if core.checkpointGroup.SeedActivationPending() {
 		return activation, false, nil
 	}
-	if core.catalog.ReplicatedShardStore == nil ||
-		!core.catalog.ReplicatedShardStore.Equal(expected) ||
-		core.catalog.ReplicatedApply == nil ||
+	if core.catalog.getReplicatedShardStore() == nil ||
+		!core.catalog.getReplicatedShardStore().Equal(expected) ||
+		core.catalog.getReplicatedApply() == nil ||
 		manifest.State.Binding != replicatedStateBindingAt(expected, applyOptions.Placement.Range) ||
 		!equalWALBaseManifestShape(manifest, expected) {
 		return activation, false, fmt.Errorf("%w: durable activation identity", ErrReplicatedSnapshotStageProof)
@@ -94,7 +94,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 		return activation, false, err
 	}
 	table := core.tables.get(expected.UserTable)
-	if table == nil || table.collection == nil || core.replicatedApplyTable == nil {
+	if table == nil || table.collection == nil || core.getReplicatedApplyTable() == nil {
 		return activation, false, fmt.Errorf("%w: durable activation tables", ErrReplicatedSnapshotStageProof)
 	}
 	members, err := replicatedApplyCheckpointMembers(expected, core)
@@ -121,7 +121,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	}
 	machine, err := replicatedstate.OpenBundle(
 		replicatedStateBindingAt(expected, applyOptions.Placement.Range), staticBootstrap,
-		replicatedstate.TableTarget{Table: core.replicatedApplyTable,
+		replicatedstate.TableTarget{Table: core.getReplicatedApplyTable(),
 			Validation: replicatedstate.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits)},
 		relations, core.txnLog, claim.servingMachineOptions(expected),
@@ -148,7 +148,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	expectedEnvelope, expectedErr := replicatedstate.AppendState(nil, manifest.State)
 	if writeErr != nil || closeErr != nil || currentErr != nil || expectedErr != nil ||
 		!bytes.Equal(currentEnvelope, expectedEnvelope) ||
-		!equalReplicatedActivatedSnapshotImage(current, manifest, core.replicatedCaptureTable != nil) {
+		!equalReplicatedActivatedSnapshotImage(current, manifest, core.getReplicatedCaptureTable() != nil) {
 		return activation, false, errors.Join(
 			fmt.Errorf("%w: durable activation image", ErrReplicatedSnapshotStageProof),
 			writeErr, closeErr, currentErr, expectedErr,
@@ -156,9 +156,9 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	}
 	claim.machine = machine
 	claim.activationBasePending = certificate.Digest
-	core.replicatedApplyClaim = claim
-	core.replicatedSeedPending = true
-	connector.exclusive = true
+	core.setReplicatedApplyClaim(claim)
+	core.setReplicatedSeedPending(true)
+	connector.setExclusive(true)
 	connector.refs++
 	return ReplicatedChildActivation{Apply: claim, ApplyIdentity: identity,
 		SnapshotBase: snapshotBase, ArtifactManifest: ownedReplicatedSnapshotManifest(manifest)}, true, nil
@@ -229,18 +229,18 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if connector.closed || connector.db == nil {
 		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
 	}
-	if connector.refs != 0 || connector.exclusive {
+	if connector.refs != 0 || connector.isExclusive() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageBusy
 	}
 	core := connector.db
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	if core.closed || core.replicatedApplyClaim != nil ||
-		core.replicatedChildStageClaim != nil || core.replicatedSnapshotStageClaim != nil {
+	if core.closed || core.getReplicatedApplyClaim() != nil ||
+		core.getReplicatedChildStageClaim() != nil || core.getReplicatedSnapshotStageClaim() != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageBusy
 	}
-	if core.catalog.ReplicatedShardStore == nil ||
-		!core.catalog.ReplicatedShardStore.Equal(expected) {
+	if core.catalog.getReplicatedShardStore() == nil ||
+		!core.catalog.getReplicatedShardStore().Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if err := core.settleCatalogLocked(); err != nil {
@@ -253,7 +253,7 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if t == nil || t.collection == nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	if core.catalog.ReplicatedApply == nil {
+	if core.catalog.getReplicatedApply() == nil {
 		for ordinal := range expected.Relations {
 			table := core.tables.get(expected.Relations[ordinal].Table)
 			if table == nil || table.collection == nil || table.collection.Len() != 0 {
@@ -285,10 +285,10 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyTable == nil {
+	if core.getReplicatedApplyTable() == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
 	}
-	if manifest.CaptureRows > 0 && core.replicatedCaptureTable == nil {
+	if manifest.CaptureRows > 0 && core.getReplicatedCaptureTable() == nil {
 		if _, err := core.ensureReplicatedCaptureStorageLocked(); err != nil {
 			return nil, identity, err
 		}
@@ -298,20 +298,20 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	if core.replicatedCaptureTable != nil {
+	if capture := core.getReplicatedCaptureTable(); capture != nil {
 		stageOptions.Capture = replicatedstate.TableTarget{
-			Table:      core.replicatedCaptureTable,
+			Table:      capture,
 			Validation: replicatedstate.ValidationOpaqueBinary,
 			Limits: replicatedstate.TableLimits{
-				MaxKeyBytes:          core.replicatedCaptureTable.MaxKeyBytes(),
-				MaxDocumentBytes:     core.replicatedCaptureTable.MaxDocumentBytes(),
-				MaxDistinctMutations: core.replicatedCaptureTable.MaxBatchDocuments(),
-				MaxBatchBytes:        core.replicatedCaptureTable.MaxBatchBytes(),
+				MaxKeyBytes:          capture.MaxKeyBytes(),
+				MaxDocumentBytes:     capture.MaxDocumentBytes(),
+				MaxDistinctMutations: capture.MaxBatchDocuments(),
+				MaxBatchBytes:        capture.MaxBatchBytes(),
 			},
 		}
 	}
 	systemTarget := replicatedstate.TableTarget{
-		Table:      core.replicatedApplyTable,
+		Table:      core.getReplicatedApplyTable(),
 		Validation: replicatedstate.ValidationOpaqueBinary,
 		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
@@ -333,9 +333,9 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	claim := &ReplicatedSnapshotStage{owner: connector, database: core, table: t,
 		base: expected, identity: identity,
 		expected: manifest, stage: stage}
-	core.replicatedSnapshotStageClaim = claim
-	core.replicatedSeedPending = true
-	connector.exclusive = true
+	core.setReplicatedSnapshotStageClaim(claim)
+	core.setReplicatedSeedPending(true)
+	connector.setExclusive(true)
 	connector.refs++
 	return claim, identity, nil
 }
@@ -457,8 +457,8 @@ func (s *ReplicatedSnapshotStage) Activate(
 	defer connector.mu.Unlock()
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	if connector.closed || connector.db != core || !connector.exclusive || connector.refs != 1 ||
-		core.closed || core.replicatedSnapshotStageClaim != s || core.replicatedApplyClaim != nil {
+	if connector.closed || connector.db != core || !connector.isExclusive() || connector.refs != 1 ||
+		core.closed || core.getReplicatedSnapshotStageClaim() != s || core.getReplicatedApplyClaim() != nil {
 		return ReplicatedChildActivation{}, ErrReplicatedSnapshotStageClosed
 	}
 	members, err := replicatedApplyCheckpointMembers(s.base, core)
@@ -478,10 +478,10 @@ func (s *ReplicatedSnapshotStage) Activate(
 	}
 	if s.state < snapshotStageCandidateProved && core.checkpointGroup == nil {
 		var captureTarget replicatedstate.TransitionCaptureTarget
-		if core.replicatedCaptureTable != nil {
+		if capture := core.getReplicatedCaptureTable(); capture != nil {
 			captureTarget = replicatedstate.TransitionCaptureTarget{
 				Name:  replicatedstate.TransitionCaptureTableName,
-				Table: core.replicatedCaptureTable,
+				Table: capture,
 			}
 		}
 		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
@@ -554,7 +554,7 @@ func (s *ReplicatedSnapshotStage) Activate(
 		s.machine, err = replicatedstate.OpenBundle(
 			replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
 			replicatedstate.TableTarget{
-				Table:      core.replicatedApplyTable,
+				Table:      core.getReplicatedApplyTable(),
 				Validation: replicatedstate.ValidationOpaqueBinary,
 				Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
 			},
@@ -583,9 +583,9 @@ func (s *ReplicatedSnapshotStage) Activate(
 	}
 	s.claim.machine = s.machine
 	s.claim.activationBasePending = certificate.Digest
-	core.replicatedSnapshotStageClaim = nil
-	core.replicatedApplyClaim = s.claim
-	core.replicatedSeedPending = true
+	core.setReplicatedSnapshotStageClaim(nil)
+	core.setReplicatedApplyClaim(s.claim)
+	core.setReplicatedSeedPending(true)
 	result := ReplicatedChildActivation{Apply: s.claim, ApplyIdentity: s.identity,
 		SnapshotBase: s.snapshotBase, ArtifactManifest: s.expected}
 	s.activation = ownedReplicatedSnapshotActivation(result)
@@ -619,13 +619,13 @@ func (s *ReplicatedSnapshotStage) Close() error {
 	}
 	connector.mu.Lock()
 	core.mu.Lock()
-	if core.replicatedSnapshotStageClaim != s || !connector.exclusive {
+	if core.getReplicatedSnapshotStageClaim() != s || !connector.isExclusive() {
 		core.mu.Unlock()
 		connector.mu.Unlock()
 		return ErrReplicatedSnapshotStageClosed
 	}
-	core.replicatedSnapshotStageClaim = nil
-	connector.exclusive = false
+	core.setReplicatedSnapshotStageClaim(nil)
+	connector.setExclusive(false)
 	s.state, s.stage = snapshotStageClosed, nil
 	core.mu.Unlock()
 	connector.mu.Unlock()

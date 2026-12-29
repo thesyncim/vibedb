@@ -299,7 +299,7 @@ func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replic
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return "", nil, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil || uint16(id) > base.RelationCount || cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return "", nil, ErrReplicatedApplyMismatch
 	}

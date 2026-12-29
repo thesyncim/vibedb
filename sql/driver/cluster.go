@@ -153,7 +153,7 @@ func OpenClusterConnector(dsn string, cfg distribution.ClusterConfig) (sqldriver
 	if err != nil {
 		return nil, err
 	}
-	connector.db.cluster = routing
+	connector.db.setClusterRoutingState(routing)
 	if err := routing.validateOpenedSchema(connector.db); err != nil {
 		_ = connector.Close()
 		return nil, err
@@ -182,7 +182,7 @@ func (c *conn) clusterBinding(table string) *placementBinding {
 	if c.db == nil {
 		return nil
 	}
-	return c.db.cluster.binding(table)
+	return c.db.clusterRoutingState().binding(table)
 }
 
 // clusterRouter returns this connection's Router, creating it on first use. One

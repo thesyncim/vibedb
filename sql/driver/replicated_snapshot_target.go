@@ -46,8 +46,8 @@ func OpenReplicatedSnapshotTarget(
 	}
 	d := &Database{connector: &dbConnector{db: core}}
 	valid := true
-	if core.catalog.ReplicatedChildApply != nil {
-		valid = core.checkpointGroup == nil && core.catalog.ReplicatedApply == nil
+	if core.catalog.getReplicatedChildApply() != nil {
+		valid = core.checkpointGroup == nil && core.catalog.getReplicatedApply() == nil
 		for ordinal := 0; valid && ordinal < int(expected.RelationCount); ordinal++ {
 			table := core.tables.get(expected.Relations[ordinal].Table)
 			valid = table != nil && table.collection != nil && table.collection.Len() == 0
@@ -60,6 +60,6 @@ func OpenReplicatedSnapshotTarget(
 	}
 	// A missing group may have caused normal table recovery to clear its
 	// pending flag. Snapshot-only opens never authorize ordinary SQL/apply.
-	core.replicatedSeedPending = true
+	core.setReplicatedSeedPending(true)
 	return d, nil
 }

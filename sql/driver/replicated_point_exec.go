@@ -78,7 +78,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	p.pathCount = uint8(len(reader.pointProof.base.UserPrimaryKeys))
 	copy(p.paths[:], reader.pointProof.base.UserPrimaryKeys)
 	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, a.database.layoutEpoch.Load().identityToken()
-	reader.conn.pointRead = p
+	reader.conn.setPointExecution(p)
 	reader.conn.exec.Options = options
 	reader.conn.adoptClock(options.Clock)
 	reader.session.state = SessionIdle
@@ -86,7 +86,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 }
 
 func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]byte, keys [][]byte) (*rows, error) {
-	p := s.conn.pointRead
+	p := s.pointExecution()
 	if !s.replicatedReadReuseEligible() || s.query.Table() != p.table {
 		return nil, ErrReplicatedReadReuseUnsupported
 	}

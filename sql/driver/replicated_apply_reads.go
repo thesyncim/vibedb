@@ -24,12 +24,12 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 	}
 	a.database.mu.Lock()
 	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil ||
-		a.database.catalog.ReplicatedShardStore == nil {
+	base := a.database.catalog.getReplicatedShardStore()
+	if err := a.checkLocked(); err != nil || base == nil {
 		return nil, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
 	if err := validateReplicatedSplitRelations(
-		a.database.replicatedBundleIdentityLocked(*a.database.catalog.ReplicatedShardStore),
+		a.database.replicatedBundleIdentityLocked(*base),
 		partitioner, ErrReplicatedApplyMismatch,
 	); err != nil {
 		return nil, err
@@ -81,7 +81,7 @@ func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *rangesplit.SourceCapture
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return nil, 0, err
 	}
-	if base := a.database.catalog.ReplicatedShardStore; base == nil || base.RelationCount == 0 {
+	if base := a.database.catalog.getReplicatedShardStore(); base == nil || base.RelationCount == 0 {
 		return nil, 0, ErrReplicatedApplyMismatch
 	}
 	cut, err := a.machine.Snapshot()
@@ -278,7 +278,7 @@ func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, 
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil || base.RelationCount == 0 {
 		return nil, ErrReplicatedApplyMismatch
 	}
@@ -357,10 +357,10 @@ func (a *ReplicatedApply) RangeSplitCaptureCount() (uint64, error) {
 	if err := a.checkLocked(); err != nil {
 		return 0, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
-	if a.database.replicatedCaptureTable == nil {
+	if a.database.getReplicatedCaptureTable() == nil {
 		return 0, nil
 	}
-	return a.database.replicatedCaptureTable.Len(), nil
+	return a.database.getReplicatedCaptureTable().Len(), nil
 }
 
 // ActiveRangeSplitCapture returns the currently attached split capture when it
@@ -427,11 +427,12 @@ func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(
 	if err := a.checkLocked(); err != nil {
 		return [32]byte{}, false, err
 	}
-	if a.database.replicatedCaptureTable == nil {
+	capture := a.database.getReplicatedCaptureTable()
+	if capture == nil {
 		return [32]byte{}, false, nil
 	}
 	var zero [8]byte
-	raw, found, err := a.database.replicatedCaptureTable.AppendRaw(nil, zero[:])
+	raw, found, err := capture.AppendRaw(nil, zero[:])
 	if err != nil || !found {
 		return [32]byte{}, false, err
 	}
@@ -462,7 +463,7 @@ func (a *ReplicatedApply) BuildBundleSnapshotBase() (
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return nil, replicatedstate.SnapshotArtifactManifest{}, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil || base.RelationCount == 0 {
 		return nil, replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedApplyMismatch
 	}

@@ -82,7 +82,7 @@ func (d *Database) OpenReplicatedChildStage(
 	if connector.closed || connector.db == nil {
 		return nil, ErrDatabaseClosed
 	}
-	if connector.refs != 0 || connector.exclusive {
+	if connector.refs != 0 || connector.isExclusive() {
 		return nil, fmt.Errorf(
 			"%w: %d live SQL/apply owner(s)", ErrReplicatedChildStageBusy, connector.refs,
 		)
@@ -93,11 +93,11 @@ func (d *Database) OpenReplicatedChildStage(
 	if core.closed {
 		return nil, ErrDatabaseClosed
 	}
-	if core.replicatedChildStageClaim != nil || core.replicatedApplyClaim != nil {
+	if core.getReplicatedChildStageClaim() != nil || core.getReplicatedApplyClaim() != nil {
 		return nil, ErrReplicatedChildStageBusy
 	}
-	if core.catalog.ReplicatedShardStore == nil ||
-		!core.catalog.ReplicatedShardStore.Equal(expected) {
+	if core.catalog.getReplicatedShardStore() == nil ||
+		!core.catalog.getReplicatedShardStore().Equal(expected) {
 		return nil, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if err := core.settleCatalogLocked(); err != nil {
@@ -112,8 +112,8 @@ func (d *Database) OpenReplicatedChildStage(
 		)
 	}
 	var markerErr error
-	if core.checkpointGroup != nil || core.replicatedSeedPending ||
-		core.catalog.ReplicatedApply != nil {
+	if core.checkpointGroup != nil || core.isReplicatedSeedPending() ||
+		core.catalog.getReplicatedApply() != nil {
 		markerErr = core.txnLog.QualifyMinted()
 	} else {
 		markerErr = core.txnLog.EnsureMinted()
@@ -154,10 +154,10 @@ func (d *Database) OpenReplicatedChildStage(
 	if err != nil {
 		return nil, errors.Join(ErrReplicatedChildStageProof, err)
 	}
-	if core.catalog.ReplicatedApply != nil {
+	if apply := core.catalog.getReplicatedApply(); apply != nil {
 		cursor, ok := stage.Cursor()
 		if !ok || cursor.Phase() != rangesplit.ChildStageSealed ||
-			!core.catalog.ReplicatedApply.matchesOptions(expected, applyOptions) || core.replicatedApplyTable == nil {
+			!apply.matchesOptions(expected, applyOptions) || core.getReplicatedApplyTable() == nil {
 			return nil, ErrReplicatedChildStageProof
 		}
 	}
@@ -165,8 +165,8 @@ func (d *Database) OpenReplicatedChildStage(
 		owner: connector, database: core, table: t, base: expected,
 		options: applyOptions, stage: stage, owned: artifact.Descriptor.Range,
 	}
-	core.replicatedChildStageClaim = claim
-	connector.exclusive = true
+	core.setReplicatedChildStageClaim(claim)
+	connector.setExclusive(true)
 	connector.refs++
 	return claim, nil
 }
@@ -308,10 +308,10 @@ func (s *ReplicatedChildStage) activate(
 	core := s.database
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	if connector.closed || connector.db != core || !connector.exclusive ||
-		connector.refs != 1 || core.closed || core.replicatedChildStageClaim != s ||
-		core.replicatedApplyClaim != nil || core.catalog.ReplicatedShardStore == nil ||
-		!core.catalog.ReplicatedShardStore.Equal(s.base) ||
+	if connector.closed || connector.db != core || !connector.isExclusive() ||
+		connector.refs != 1 || core.closed || core.getReplicatedChildStageClaim() != s ||
+		core.getReplicatedApplyClaim() != nil || core.catalog.getReplicatedShardStore() == nil ||
+		!core.catalog.getReplicatedShardStore().Equal(s.base) ||
 		core.tables.get(s.base.UserTable) != s.table {
 		return ReplicatedChildActivation{}, ErrReplicatedChildStageClosed
 	}
@@ -324,8 +324,8 @@ func (s *ReplicatedChildStage) activate(
 		return ReplicatedChildActivation{}, ErrReplicatedApplyMismatch
 	}
 	var markerErr error
-	if core.checkpointGroup != nil || core.replicatedSeedPending ||
-		core.catalog.ReplicatedApply != nil {
+	if core.checkpointGroup != nil || core.isReplicatedSeedPending() ||
+		core.catalog.getReplicatedApply() != nil {
 		markerErr = core.txnLog.QualifyMinted()
 	} else {
 		markerErr = core.txnLog.EnsureMinted()
@@ -346,7 +346,7 @@ func (s *ReplicatedChildStage) activate(
 	// unpublished participant was discharged, so that case remains resumable as
 	// an ordinary pre-activation stage.
 	if !identity.IsZero() {
-		core.replicatedSeedPending = true
+		core.setReplicatedSeedPending(true)
 	}
 	if err != nil {
 		return result, err
@@ -356,7 +356,7 @@ func (s *ReplicatedChildStage) activate(
 		exclusiveConnector: true,
 	}
 	system := replicatedstate.TableTarget{
-		Table:      core.replicatedApplyTable,
+		Table:      core.getReplicatedApplyTable(),
 		Validation: replicatedstate.ValidationOpaqueBinary,
 		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
@@ -398,9 +398,9 @@ func (s *ReplicatedChildStage) activate(
 		seedImages = []durable.CheckpointGroupSeedImage{{
 			Table: s.table.collection, Generation: prepared.UserGeneration(),
 		}}
-		if core.replicatedCaptureTable != nil {
+		if capture := core.getReplicatedCaptureTable(); capture != nil {
 			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-				Table:      core.replicatedCaptureTable,
+				Table:      capture,
 				Generation: prepared.CaptureGeneration(),
 			})
 		}
@@ -437,9 +437,9 @@ func (s *ReplicatedChildStage) activate(
 				Table: relations[ordinal].Target.Table, Generation: generation,
 			})
 		}
-		if core.replicatedCaptureTable != nil {
+		if capture := core.getReplicatedCaptureTable(); capture != nil {
 			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-				Table:      core.replicatedCaptureTable,
+				Table:      capture,
 				Generation: prepared.CaptureGeneration(),
 			})
 		}
@@ -481,8 +481,8 @@ func (s *ReplicatedChildStage) activate(
 	}
 	claim.machine = machine
 	claim.activationBasePending = baseCertificate.Digest
-	core.replicatedChildStageClaim = nil
-	core.replicatedApplyClaim = claim
+	core.setReplicatedChildStageClaim(nil)
+	core.setReplicatedApplyClaim(claim)
 	s.closed = true
 	s.stage = nil
 	result.Apply = claim
@@ -510,13 +510,13 @@ func (s *ReplicatedChildStage) Close() error {
 	}
 	connector.mu.Lock()
 	core.mu.Lock()
-	if core.replicatedChildStageClaim != s || !connector.exclusive {
+	if core.getReplicatedChildStageClaim() != s || !connector.isExclusive() {
 		core.mu.Unlock()
 		connector.mu.Unlock()
 		return ErrReplicatedChildStageClosed
 	}
-	core.replicatedChildStageClaim = nil
-	connector.exclusive = false
+	core.setReplicatedChildStageClaim(nil)
+	connector.setExclusive(false)
 	s.closed = true
 	s.stage = nil
 	core.mu.Unlock()

@@ -791,3 +791,14 @@ func (t *tx) releaseSnapshots() {
 	}
 	t.refreshStaged.reset()
 }
+
+func (st *txTable) hasActiveReadCut() bool {
+	return st != nil && st.readCut != nil
+}
+
+func (t *tx) driverHost() DriverHost {
+	if t == nil || t.conn == nil {
+		return nil
+	}
+	return t.conn.db.driverHost()
+}

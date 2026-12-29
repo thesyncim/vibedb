@@ -248,13 +248,13 @@ func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (
 func validateShardStoreIdentity(ShardStoreIdentity) error { return errNoReplBuild }
 func validateShardStoreFence(ShardStoreFence) error       { return errNoReplBuild }
 func validateReplicatedCatalog(c catalogFile) error {
-	if c.ReplicatedShardStore != nil || c.ReplicatedApply != nil || c.ReplicatedChildApply != nil || c.ShardStore != nil || c.ShardStoreFence != nil {
+	if c.hasAnyClusterMetadata() {
 		return errNoReplBuild
 	}
 	return nil
 }
 func (d *database) validateReplicatedCatalog() error {
-	if d != nil && (d.catalog.ReplicatedShardStore != nil || d.catalog.ReplicatedApply != nil || d.catalog.ReplicatedChildApply != nil) {
+	if d != nil && (d.catalog.getReplicatedShardStore() != nil || d.catalog.getReplicatedApply() != nil || d.catalog.getReplicatedChildApply() != nil) {
 		return errNoReplBuild
 	}
 	return nil

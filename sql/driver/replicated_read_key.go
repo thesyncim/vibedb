@@ -30,7 +30,7 @@ func (a *ReplicatedApply) readReuseKey(
 	if err := a.checkLocked(); err != nil {
 		return replicatedReadReuseKey{}, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil {
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
@@ -82,7 +82,7 @@ func (a *ReplicatedApply) readReuseDataKey(
 	if err := a.checkLocked(); err != nil {
 		return replicatedReadReuseKey{}, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil || a.database.layoutEpoch.Load().identityToken() == nil {
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
@@ -135,8 +135,8 @@ func (a *ReplicatedApply) validateReadReuseKey(
 	if connection.db != a.database || key.layoutToken == nil {
 		return ErrReplicatedReadReuseUnsupported
 	}
-	if connection.pointRead != nil {
-		if connection.pointRead.layout != key.layoutToken {
+	if connection.pointExecution() != nil {
+		if connection.pointExecution().layout != key.layoutToken {
 			return ErrReplicatedReadReuseUnsupported
 		}
 	} else if connection.tx == nil || connection.tx.layoutEpoch.identityToken() != key.layoutToken {
@@ -147,7 +147,7 @@ func (a *ReplicatedApply) validateReadReuseKey(
 	if err := a.checkLocked(); err != nil {
 		return err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil || a.database.layoutEpoch.Load().identityToken() != key.layoutToken ||
 		uint64(base.Binding.Authority.SchemaGeneration) != key.schemaGeneration ||
 		uint64(base.Binding.AllocationGeneration) != key.allocationGen ||

@@ -41,19 +41,19 @@ func (d *Database) reserveReplicatedChildApply(
 	connector := d.connector
 	connector.mu.Lock()
 	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil || connector.refs != 0 || connector.exclusive {
+	if connector.closed || connector.db == nil || connector.refs != 0 || connector.isExclusive() {
 		return ErrReplicatedChildStageBusy
 	}
 	core := connector.db
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	if core.closed || core.replicatedChildStageClaim != nil || core.replicatedApplyClaim != nil ||
-		core.catalog.ReplicatedShardStore == nil || !core.catalog.ReplicatedShardStore.Equal(expected) {
+	if core.closed || core.getReplicatedChildStageClaim() != nil || core.getReplicatedApplyClaim() != nil ||
+		core.catalog.getReplicatedShardStore() == nil || !core.catalog.getReplicatedShardStore().Equal(expected) {
 		return ErrReplicatedShardStoreIdentityMismatch
 	}
 	if coldSnapshot {
-		if core.checkpointGroup != nil || core.catalog.ReplicatedApply != nil ||
-			core.replicatedSnapshotStageClaim != nil {
+		if core.checkpointGroup != nil || core.catalog.getReplicatedApply() != nil ||
+			core.getReplicatedSnapshotStageClaim() != nil {
 			return ErrReplicatedSnapshotStageProof
 		}
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
@@ -63,15 +63,15 @@ func (d *Database) reserveReplicatedChildApply(
 			}
 		}
 		// Fence this handle even if publication needs an exact retry.
-		core.replicatedSeedPending = true
+		core.setReplicatedSeedPending(true)
 	}
-	if core.catalog.ReplicatedApply != nil {
-		if core.catalog.ReplicatedApply.identity().Equal(reserved) {
+	if apply := core.catalog.getReplicatedApply(); apply != nil {
+		if apply.identity().Equal(reserved) {
 			return core.settleCatalogLocked()
 		}
 		return ErrReplicatedApplyMismatch
 	}
-	if current := core.catalog.ReplicatedChildApply; current != nil {
+	if current := core.catalog.getReplicatedChildApply(); current != nil {
 		if current.identity().Equal(reserved) {
 			return core.settleCatalogLocked()
 		}
@@ -86,7 +86,7 @@ func (d *Database) reserveReplicatedChildApply(
 		}
 	}
 	owned := meta
-	core.catalog.ReplicatedChildApply = &owned
+	core.catalog.setReplicatedChildApply(&owned)
 	core.catalogWritePending = true
 	published, err := core.persistCatalogLocked()
 	if err != nil || !published {
@@ -111,14 +111,14 @@ func (d *Database) ReplicatedChildApplyReservation(
 	core := connector.db
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	if core.catalog.ReplicatedShardStore == nil || !core.catalog.ReplicatedShardStore.Equal(expected) {
+	if core.catalog.getReplicatedShardStore() == nil || !core.catalog.getReplicatedShardStore().Equal(expected) {
 		return ReplicatedApplyIdentity{}, false, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if core.catalogWritePending || core.catalogFencePending {
 		return ReplicatedApplyIdentity{}, false, durable.ErrCommitOutcomeUnknown
 	}
-	if core.catalog.ReplicatedChildApply == nil {
+	if core.catalog.getReplicatedChildApply() == nil {
 		return ReplicatedApplyIdentity{}, false, nil
 	}
-	return core.catalog.ReplicatedChildApply.identity(), true, nil
+	return core.catalog.getReplicatedChildApply().identity(), true, nil
 }

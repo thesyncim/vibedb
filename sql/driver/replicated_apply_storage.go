@@ -230,12 +230,12 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	options ReplicatedApplyOptions,
 	persist func(*database) (bool, error),
 ) (ReplicatedApplyIdentity, error) {
-	if d.catalog.ReplicatedApply != nil {
-		if !d.catalog.ReplicatedApply.matchesOptions(expected, options) {
+	if apply := d.catalog.getReplicatedApply(); apply != nil {
+		if !apply.matchesOptions(expected, options) {
 			return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 		}
-		identity := d.catalog.ReplicatedApply.identity()
-		if d.replicatedApplyTable == nil {
+		identity := apply.identity()
+		if d.getReplicatedApplyTable() == nil {
 			return identity, fmt.Errorf(
 				"%w: hidden table is not open", ErrReplicatedApplyMismatch,
 			)
@@ -247,37 +247,39 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	// candidate because detaching it from the transaction log could not yet
 	// complete. Retry ownership discharge and cleanup before allocating a new
 	// identity; never overwrite the only pointers to a still-registered store.
-	if d.replicatedApplyTable != nil || d.replicatedApplyFile != nil ||
-		d.replicatedCaptureTable != nil || d.replicatedCaptureFile != nil {
-		if d.replicatedApplyTable == nil || d.replicatedApplyFile == nil ||
-			(d.replicatedCaptureTable != nil) != (d.replicatedCaptureFile != nil) {
+	if d.getReplicatedApplyTable() != nil || d.getReplicatedApplyFile() != nil ||
+		d.getReplicatedCaptureTable() != nil || d.getReplicatedCaptureFile() != nil {
+		applyTable, applyFile := d.getReplicatedApplyTable(), d.getReplicatedApplyFile()
+		captureTable, captureFile := d.getReplicatedCaptureTable(), d.getReplicatedCaptureFile()
+		if applyTable == nil || applyFile == nil ||
+			(captureTable != nil) != (captureFile != nil) {
 			return ReplicatedApplyIdentity{}, errors.New(
 				"vibedb: incomplete unpublished replicated apply ownership",
 			)
 		}
-		detachErr := d.detachReplicatedApplyTable(d.replicatedApplyTable)
-		if d.replicatedCaptureTable != nil {
-			detachErr = errors.Join(detachErr, d.detachReplicatedApplyTable(d.replicatedCaptureTable))
+		detachErr := d.detachReplicatedApplyTable(applyTable)
+		if captureTable != nil {
+			detachErr = errors.Join(detachErr, d.detachReplicatedApplyTable(captureTable))
 		}
 		if detachErr != nil {
 			return ReplicatedApplyIdentity{}, fmt.Errorf(
 				"vibedb: retry unpublished replicated apply detach: %w", detachErr,
 			)
 		}
-		path := d.replicatedApplyFile.Name()
+		path := applyFile.Name()
 		cleanupErr := d.discardUnpublishedStorageLocked(
-			d.replicatedApplyTable, d.replicatedApplyFile, path,
+			applyTable, applyFile, path,
 		)
-		if d.replicatedCaptureTable != nil {
-			capturePath := d.replicatedCaptureFile.Name()
+		if captureTable != nil {
+			capturePath := captureFile.Name()
 			cleanupErr = errors.Join(cleanupErr, d.discardUnpublishedStorageLocked(
-				d.replicatedCaptureTable, d.replicatedCaptureFile, capturePath,
+				captureTable, captureFile, capturePath,
 			))
 		}
-		d.replicatedApplyTable = nil
-		d.replicatedApplyFile = nil
-		d.replicatedCaptureTable = nil
-		d.replicatedCaptureFile = nil
+		d.setReplicatedApplyTable(nil)
+		d.setReplicatedApplyFile(nil)
+		d.setReplicatedCaptureTable(nil)
+		d.setReplicatedCaptureFile(nil)
 		if cleanupErr != nil {
 			return ReplicatedApplyIdentity{}, fmt.Errorf(
 				"vibedb: retry unpublished replicated apply cleanup: %w", cleanupErr,
@@ -295,7 +297,7 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 		)
 	}
 
-	reserved := d.catalog.ReplicatedChildApply
+	reserved := d.catalog.getReplicatedChildApply()
 	if reserved != nil && !reserved.matchesOptions(expected, options) {
 		return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
@@ -308,8 +310,8 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	}
 	previousPending := d.catalogWritePending
 	stored := replicatedApplyMetaFromIdentity(identity)
-	d.catalog.ReplicatedApply = &stored
-	d.catalog.ReplicatedChildApply = nil
+	d.catalog.setReplicatedApply(&stored)
+	d.catalog.setReplicatedChildApply(nil)
 	d.catalogWritePending = true
 	var published bool
 	if persist != nil {
@@ -328,16 +330,18 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 		d.catalogWritePending = !published
 		return identity, publicationErr
 	}
-	d.catalog.ReplicatedApply = nil
+	d.catalog.setReplicatedApply(nil)
 	if reserved != nil {
 		owned := *reserved
-		d.catalog.ReplicatedChildApply = &owned
+		d.catalog.setReplicatedChildApply(&owned)
 	}
 	d.catalogWritePending = previousPending
 	path := d.replicatedApplyPath(&stored)
-	detachErr := d.detachReplicatedApplyTable(d.replicatedApplyTable)
-	if d.replicatedCaptureTable != nil {
-		detachErr = errors.Join(detachErr, d.detachReplicatedApplyTable(d.replicatedCaptureTable))
+	applyTable, applyFile := d.getReplicatedApplyTable(), d.getReplicatedApplyFile()
+	captureTable, captureFile := d.getReplicatedCaptureTable(), d.getReplicatedCaptureFile()
+	detachErr := d.detachReplicatedApplyTable(applyTable)
+	if captureTable != nil {
+		detachErr = errors.Join(detachErr, d.detachReplicatedApplyTable(captureTable))
 	}
 	if detachErr != nil {
 		// Keep the unpublished candidate owned by the database. Closing or
@@ -351,18 +355,18 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 		)
 	}
 	cleanupErr := d.discardUnpublishedStorageLocked(
-		d.replicatedApplyTable, d.replicatedApplyFile, path,
+		applyTable, applyFile, path,
 	)
-	if d.replicatedCaptureTable != nil {
+	if captureTable != nil {
 		capturePath := d.replicatedCapturePath(&stored)
 		cleanupErr = errors.Join(cleanupErr, d.discardUnpublishedStorageLocked(
-			d.replicatedCaptureTable, d.replicatedCaptureFile, capturePath,
+			captureTable, captureFile, capturePath,
 		))
 	}
-	d.replicatedApplyTable = nil
-	d.replicatedApplyFile = nil
-	d.replicatedCaptureTable = nil
-	d.replicatedCaptureFile = nil
+	d.setReplicatedApplyTable(nil)
+	d.setReplicatedApplyFile(nil)
+	d.setReplicatedCaptureTable(nil)
+	d.setReplicatedCaptureFile(nil)
 	return ReplicatedApplyIdentity{}, errors.Join(publicationErr, cleanupErr)
 }
 
@@ -427,8 +431,8 @@ func (d *database) createReplicatedApplyStorageLocked(
 		return ReplicatedApplyIdentity{}, errors.Join(err,
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
-	d.replicatedApplyFile = file
-	d.replicatedApplyTable = collection
+	d.setReplicatedApplyFile(file)
+	d.setReplicatedApplyTable(collection)
 	return meta.identity(), nil
 }
 
@@ -441,10 +445,10 @@ func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Table, error
 	if d == nil || d.closed {
 		return nil, ErrDatabaseClosed
 	}
-	if d.replicatedCaptureTable != nil {
-		return d.replicatedCaptureTable, nil
+	if capture := d.getReplicatedCaptureTable(); capture != nil {
+		return capture, nil
 	}
-	meta := d.catalog.ReplicatedApply
+	meta := d.catalog.getReplicatedApply()
 	if meta == nil || d.txnLog == nil {
 		return nil, ErrReplicatedApplyMismatch
 	}
@@ -469,8 +473,8 @@ func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Table, error
 		if err != nil {
 			return nil, fmt.Errorf("vibedb: create replicated capture storage: %w", err)
 		}
-		d.replicatedCaptureFile = captureFile
-		d.replicatedCaptureTable = capture
+		d.setReplicatedCaptureFile(captureFile)
+		d.setReplicatedCaptureTable(capture)
 		return capture, nil
 	}
 	captureFile, err := createPublishableTableTemp(
@@ -495,8 +499,8 @@ func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Table, error
 		return nil, errors.Join(err,
 			d.discardUnpublishedStorageLocked(capture, captureFile, capturePath))
 	}
-	d.replicatedCaptureFile = captureFile
-	d.replicatedCaptureTable = capture
+	d.setReplicatedCaptureFile(captureFile)
+	d.setReplicatedCaptureTable(capture)
 	return capture, nil
 }
 

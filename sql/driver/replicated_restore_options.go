@@ -31,10 +31,10 @@ func replicatedSnapshotLedgerOptions(identity ReplicatedApplyIdentity, options r
 func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) replicatedstate.Options {
 	core, identity := a.database, a.identity
 	var captureTarget replicatedstate.TransitionCaptureTarget
-	if core.replicatedCaptureTable != nil {
+	if capture := core.getReplicatedCaptureTable(); capture != nil {
 		captureTarget = replicatedstate.TransitionCaptureTarget{
 			Name:  replicatedstate.TransitionCaptureTableName,
-			Table: core.replicatedCaptureTable,
+			Table: capture,
 		}
 	}
 	return replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{

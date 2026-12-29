@@ -17,9 +17,9 @@ import (
 )
 
 func validateReplicatedCatalog(catalog catalogFile) error {
-	r := catalog.ReplicatedShardStore
+	r := catalog.getReplicatedShardStore()
 	if r == nil {
-		if catalog.ReplicatedApply != nil || catalog.ReplicatedChildApply != nil {
+		if catalog.getReplicatedApply() != nil || catalog.getReplicatedChildApply() != nil {
 			return fmt.Errorf("%w: replicated apply requires a replicated shard binding", ErrReplicatedApplyMismatch)
 		}
 		return nil
@@ -27,19 +27,19 @@ func validateReplicatedCatalog(catalog catalogFile) error {
 	if err := validateReplicatedShardStoreIdentity(*r); err != nil {
 		return err
 	}
-	if catalog.ReplicatedApply != nil && catalog.ReplicatedChildApply != nil {
+	if catalog.getReplicatedApply() != nil && catalog.getReplicatedChildApply() != nil {
 		return ErrReplicatedApplyMismatch
 	}
-	if err := catalog.ReplicatedChildApply.validate(r); err != nil {
+	if err := catalog.getReplicatedChildApply().validate(r); err != nil {
 		return err
 	}
-	if catalog.ShardStore == nil {
+	local := catalog.getShardStore()
+	if local == nil {
 		return fmt.Errorf("%w: local shard identity is missing", ErrReplicatedShardStoreProfile)
 	}
-	if catalog.ShardStoreFence != nil {
+	if catalog.getShardStoreFence() != nil {
 		return fmt.Errorf("%w: local serving fence is present", ErrReplicatedShardStoreProfile)
 	}
-	local := catalog.ShardStore
 	if r.LogID != local.LogID || r.Binding.Distribution != string(local.Distribution) ||
 		r.Binding.Shard != string(local.Shard) ||
 		r.Binding.AllocationGeneration != uint64(local.AllocationGeneration) {
@@ -90,17 +90,17 @@ func validateReplicatedCatalog(catalog catalogFile) error {
 			return err
 		}
 	}
-	if err := catalog.ReplicatedApply.validate(r); err != nil {
+	if err := catalog.getReplicatedApply().validate(r); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (d *database) validateReplicatedCatalog() error {
-	if d == nil || d.catalog.ReplicatedShardStore == nil {
+	if d == nil || d.catalog.getReplicatedShardStore() == nil {
 		return ErrReplicatedShardStoreUnbound
 	}
-	r := *d.catalog.ReplicatedShardStore
+	r := *d.catalog.getReplicatedShardStore()
 	t := d.tables.get(r.UserTable)
 	actual, err := replicatedIdentityForTable(
 		r.Binding, r.LogID, r.UserTable, t, r.Sidecars, false,
@@ -132,19 +132,20 @@ func (d *database) validateReplicatedCatalog() error {
 			Name: relation.Table, Table: table.collection,
 		})
 	}
-	if d.catalog.ReplicatedApply != nil {
+	if apply := d.catalog.getReplicatedApply(); apply != nil {
+		applyTable := d.getReplicatedApplyTable()
 		if err := validateReplicatedApplyTable(
-			d.replicatedApplyTable, d.catalog.ReplicatedApply.SystemLimits,
-			d.catalog.ReplicatedApply.Sidecars,
+			applyTable, apply.SystemLimits,
+			apply.Sidecars,
 		); err != nil {
 			return err
 		}
 		members = append(members, durable.NamedTable{
 			Name:  replicatedstate.SystemTableName,
-			Table: d.replicatedApplyTable,
+			Table: applyTable,
 		})
-		if capture := d.replicatedCaptureTable; capture != nil {
-			limits := d.catalog.ReplicatedApply.CaptureLimits
+		if capture := d.getReplicatedCaptureTable(); capture != nil {
+			limits := apply.CaptureLimits
 			if !capture.HasOpaqueValues() || !capture.HasSynchronousDurability() ||
 				capture.MaxKeyBytes() != limits.MaxKeyBytes ||
 				capture.MaxDocumentBytes() != limits.MaxDocumentBytes ||
