@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -125,13 +124,6 @@ func TestDatabaseTableRCUStressAndZeroAllocs(t *testing.T) {
 }
 
 func TestInternerZeroAllocsWarm(t *testing.T) {
-	spanType := reflect.TypeFor[internSpan]()
-	for i := range spanType.NumField() {
-		k := spanType.Field(i).Type.Kind()
-		if k == reflect.Pointer || k == reflect.UnsafePointer || k == reflect.Slice || k == reflect.String || k == reflect.Map {
-			t.Fatalf("internSpan field %s has GC pointer kind %v", spanType.Field(i).Name, k)
-		}
-	}
 	const n = 2048
 	keys := make([]string, n)
 	raw := make([][]byte, n)

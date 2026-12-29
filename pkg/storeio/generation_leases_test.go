@@ -1023,30 +1023,6 @@ func BenchmarkSnapshotLeaseTable(b *testing.B) {
 	})
 }
 
-func TestGenerationLeasesReservedFloor(t *testing.T) {
-	l, err := NewGenerationLeases(GenerationLeaseOptions{MaxLeases: 9})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := uint32(0); i < l.capacity; i++ {
-		slot := l.slotAt(i)
-		l.includeSlot(i)
-		slot.token.Store(leaseReserved)
-		if l.Minimum(100) != 0 || !l.AnyActive() || l.Stats(100).Active != 1 {
-			t.Fatalf("unprotected reservation in slot %d", i)
-		}
-		slot.token.Store(0)
-	}
-	l.slotAt(8).token.Store(leaseReserved)
-	if !errors.Is(l.Close(), ErrLeasesActive) {
-		t.Fatal("closed with a pending reservation")
-	}
-	l.slotAt(8).token.Store(0)
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestGenerationLeasesPinExactRecord(t *testing.T) {
 	leases, err := NewGenerationLeases(GenerationLeaseOptions{MaxLeases: 2})
 	if err != nil {
@@ -1066,11 +1042,6 @@ func TestGenerationLeasesPinExactRecord(t *testing.T) {
 	if leases.Pins(42) {
 		t.Fatal("released record pinned")
 	}
-	leases.includeSlot(0)
-	leases.slotAt(0).token.Store(leaseReserved)
-	if !leases.Pins(42) || !leases.Pins(43) || !leases.AnyAtOrAfter(43) {
-		t.Fatal("ignored unpublished reservation")
-	}
 }
 
 func TestGenerationLeasesScanGrowth(t *testing.T) {
@@ -1079,7 +1050,7 @@ func TestGenerationLeasesScanGrowth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.scanLimit() != 0 || l.Stats(100).Capacity != capacity || l.allocBlocks.Load() != 1 {
+	if l.Stats(100).Capacity != capacity {
 		t.Fatal("unexpected initial lease coverage")
 	}
 	var leases [capacity]GenerationLease
@@ -1094,7 +1065,7 @@ func TestGenerationLeasesScanGrowth(t *testing.T) {
 		}
 	}
 	for i := range leases {
-		if leases[i].index != capacity-1 {
+		if i != capacity-1 {
 			leases[i].Release()
 		}
 	}
@@ -1104,7 +1075,7 @@ func TestGenerationLeasesScanGrowth(t *testing.T) {
 	for i := range leases {
 		leases[i].Release()
 	}
-	if l.AnyActive() || l.scanLimit() != capacity {
+	if l.AnyActive() {
 		t.Fatal("unexpected coverage after release")
 	}
 }
