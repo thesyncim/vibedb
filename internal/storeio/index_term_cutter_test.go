@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibetin/termleaf"
 )
 
 func TestCutIndexTermLeavesRejectsUnsplitableKey(t *testing.T) {
@@ -18,7 +20,7 @@ func TestCutIndexTermLeavesRejectsUnsplitableKey(t *testing.T) {
 	term := IndexTermLeafTerm{
 		Key: record,
 		Postings: []IndexTermLeafPosting{{
-			Posting:    TermPosting{TileID: 1, Rows: 1},
+			Posting:    IndexTermPosting{TileID: 1, Rows: 1},
 			Live:       liveTile,
 			Chunk0Bits: 1, Chunk0Only: true,
 		}},
@@ -63,7 +65,7 @@ func cutterTestTerm(
 	}
 	for i, tileID := range sorted {
 		postings[i] = IndexTermLeafPosting{
-			Posting:    TermPosting{TileID: tileID, Rows: rowsPerTile},
+			Posting:    IndexTermPosting{TileID: tileID, Rows: rowsPerTile},
 			Live:       live,
 			Chunk0Bits: bits, Chunk0Only: true,
 		}
@@ -173,7 +175,7 @@ func TestCutIndexTermLeavesComposition(t *testing.T) {
 			flush(i)
 		}
 		if IndexTermLeafGiant(
-			terms[i].EstimateBytes(), budget,
+			termleaf.EstimateTermBytes(&terms[i]), budget,
 		) {
 			flush(i)
 			flush(i + 1)

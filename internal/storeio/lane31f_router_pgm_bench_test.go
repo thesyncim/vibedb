@@ -6,6 +6,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibecodec/bp128"
 )
 
 var (
@@ -95,7 +97,7 @@ func BenchmarkLane31FBP128Unpack(b *testing.B) {
 			b.ReportAllocs()
 			var sum uint32
 			for b.Loop() {
-				bp128UnpackSlice(src[:], dst[:tc.n], tc.start, tc.n, tc.bw)
+				bp128.UnpackSlice(src[:], dst[:tc.n], tc.start, tc.n, tc.bw)
 				sum += dst[0] + dst[tc.n-1]
 			}
 			lane31fBP128Sink = sum

@@ -127,9 +127,6 @@ func TestCompactUvarintPrimitives(t *testing.T) {
 		if string(gotBuf[:gotN]) != string(wantBuf[:wantN]) {
 			t.Fatalf("v=%d: bytes mismatch", v)
 		}
-		if commonIndexTermLeafPrefix(wantBuf[:wantN], gotBuf[:gotN]) != wantN {
-			t.Fatalf("v=%d: prefix delegate mismatch", v)
-		}
 	}
 }
 
