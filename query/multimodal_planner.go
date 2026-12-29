@@ -6,8 +6,8 @@ import (
 	"errors"
 	"math"
 
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // MultiModalStrategy identifies the physical execution operator selected by the
@@ -160,8 +160,8 @@ type MultiModalPlanChoice struct {
 }
 
 // MeasureRoaringSelectivity returns the exact matching document count and
-// selectivity fraction in [0, 1] directly from RoaringView metadata (O(1), 0 B/0).
-func MeasureRoaringSelectivity(mask *storeio.RoaringView, corpusRows uint64) (uint64, float64) {
+// selectivity fraction in [0, 1] directly from Roaring bitmap metadata (O(1), 0 B/0).
+func MeasureRoaringSelectivity(mask interface{ Count() uint64 }, corpusRows uint64) (uint64, float64) {
 	if corpusRows == 0 {
 		return 0, 0
 	}

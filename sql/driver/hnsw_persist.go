@@ -14,7 +14,7 @@ import (
 
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/crc32c"
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibejson"
 )
 

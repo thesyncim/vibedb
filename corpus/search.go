@@ -5,11 +5,11 @@ import (
 	"github.com/thesyncim/vibedb/internal/memlife"
 
 	"github.com/thesyncim/vibegraph/graph"
-	"github.com/thesyncim/vibedb/internal/colbert"
-	"github.com/thesyncim/vibedb/internal/hnsw"
-	"github.com/thesyncim/vibedb/internal/hybrid"
+	"github.com/thesyncim/vibevec/colbert"
+	"github.com/thesyncim/vibevec/hnsw"
+	"github.com/thesyncim/vibevec/hybrid"
 	"github.com/thesyncim/vibedb/internal/rangeidx"
-	"github.com/thesyncim/vibedb/internal/sparsevec"
+	"github.com/thesyncim/vibevec/sparsevec"
 	"github.com/thesyncim/vibetin/tin"
 )
 

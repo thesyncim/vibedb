@@ -7,8 +7,8 @@ import (
 	"math/bits"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
-	"github.com/thesyncim/vibedb/internal/hybrid"
+	"github.com/thesyncim/vibevec/hnsw"
+	"github.com/thesyncim/vibevec/hybrid"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibetin/pgfts"
 	vgraph "github.com/thesyncim/vibegraph"

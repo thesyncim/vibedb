@@ -11,7 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibekit/filterset"
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 func allMetrics() []Metric {

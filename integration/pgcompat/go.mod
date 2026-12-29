@@ -16,6 +16,7 @@ require (
 	github.com/thesyncim/vibekit v0.2.0 // indirect
 	github.com/thesyncim/vibemem v0.1.2 // indirect
 	github.com/thesyncim/vibetin v0.1.0 // indirect
+	github.com/thesyncim/vibevec v0.2.0 // indirect
 	go.etcd.io/raft/v3 v3.7.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect

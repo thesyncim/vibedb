@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 89 non-test Go files that import `unsafe`:
+The root module contains 85 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -56,15 +56,12 @@ gateway/live_graph_lanes.go
 gateway/pgwire_write.go
 gateway/replicated_request_ledger_stream_reader.go
 gateway/replicated_table.go
-internal/colbert/sealed_v2.go
 internal/colwire/decode.go
 internal/distributedtxn/replicated_codec.go
 internal/exchange/registry.go
 internal/exprjit/exec_unix.go
 internal/exprjit/exec_windows.go
 internal/gatewayruntime/serve_request_wire.go
-internal/hnsw/rabitq_simd_amd64.go
-internal/hnsw/sealed_v2.go
 internal/raftservice/owner.go
 internal/raftstore/namespace_proof_darwin.go
 internal/raftstore/namespace_proof_linux.go
@@ -75,7 +72,6 @@ internal/replicatedstate/apply_batch.go
 internal/replicatedstate/codec_overlap.go
 internal/replicatedstate/mutation_canonical.go
 internal/replication/types.go
-internal/sparsevec/sealed_v2.go
 internal/spill/mmap_unix.go
 internal/spill/trim_darwin.go
 internal/storeio/arena_mmap.go

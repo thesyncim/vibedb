@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 func makeClusteredUnitVectors(n, dim, clusters int, seed int64) [][]float32 {

@@ -210,5 +210,5 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
 | Text retrieval | [ASCII folding](https://github.com/thesyncim/vibetin/blob/main/tin/fold_wide.go), [batch scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25_wide.go) and [scalar scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) |
 | Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](../internal/graphwalk/packed.go) |
-| Vectors | [HNSW distances](../internal/hnsw/distance_arm64.go), [MaxSim](../internal/colbert/maxsim_arm64.go), and [bitmaps](https://github.com/thesyncim/vibekit/blob/main/bitmap/dense_arm64.go) |
+| Vectors | [HNSW distances](https://github.com/thesyncim/vibevec/blob/main/hnsw/distance_arm64.go), [MaxSim](https://github.com/thesyncim/vibevec/blob/main/colbert/maxsim_arm64.go), and [bitmaps](https://github.com/thesyncim/vibekit/blob/main/bitmap/dense_arm64.go) |
 | Native performance checks | [AVX2 extrema script](../scripts/bench/run-packed-extrema-avx2.sh) |

@@ -6,7 +6,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
