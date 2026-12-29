@@ -319,7 +319,7 @@ func (s *Segment) compactBuilderShapes() {
 	if allCompact {
 		s.entryChunk = nil
 		if s.pools != nil {
-			s.pools.entry.drop()
+			s.pools.entry.Drop()
 		}
 		s.scratch = nil
 	}
