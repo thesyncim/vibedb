@@ -8,7 +8,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // randomIngestLeafIndex tracks the routed leaf of every reference key so a

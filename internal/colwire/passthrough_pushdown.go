@@ -6,7 +6,7 @@ import (
 	"math/bits"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Additional CWPT v1 flags for union-shape (masked) and multi-shape leaves.

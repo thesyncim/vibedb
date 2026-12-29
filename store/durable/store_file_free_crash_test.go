@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Fault injection for the durable free set.

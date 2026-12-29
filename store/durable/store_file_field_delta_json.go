@@ -5,7 +5,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func fieldNameFromKeyToken(fieldKey []byte) []byte {

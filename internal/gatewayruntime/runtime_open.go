@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"

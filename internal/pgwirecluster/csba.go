@@ -6,7 +6,7 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // CSBA wraps a standard CSB2 frame with column types and optional per-column

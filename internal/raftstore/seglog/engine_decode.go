@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
+	"github.com/thesyncim/vibedb/pkg/storeio/zerospan"
 	"hash/crc32"
 	"io"
 

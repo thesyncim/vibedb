@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func TestInteractiveTxnSingleShard1PCAllocs(t *testing.T) {

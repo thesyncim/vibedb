@@ -7,7 +7,7 @@ import (
 
 	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	queryengine "github.com/thesyncim/vibedb/query"
 	bootstrap "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"

@@ -741,34 +741,34 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 ## 1.12 Source Map
 
 - **Page envelope, checksums, direct I/O, cache:**
-  [`page.go`](../../internal/storeio/page.go) (`InitPage`, `SealPage`, `OpenPage`, `PageKind`),
-  [`superblock.go`](../../internal/storeio/superblock.go) (`physicalPageQuantum`, `MaxPhysicalPageSize`),
-  [`inline_superblock.go`](../../internal/storeio/inline_superblock.go) (`InlineFreeDelta`),
-  [`page_file.go`](../../internal/storeio/page_file.go) (`OpenPageCacheFile`, `OpenPageCommitFile`),
-  [`page_file_linux.go`](../../internal/storeio/page_file_linux.go),
-  [`page_file_other.go`](../../internal/storeio/page_file_other.go),
+  [`page.go`](../../pkg/storeio/page.go) (`InitPage`, `SealPage`, `OpenPage`, `PageKind`),
+  [`superblock.go`](../../pkg/storeio/superblock.go) (`physicalPageQuantum`, `MaxPhysicalPageSize`),
+  [`inline_superblock.go`](../../pkg/storeio/inline_superblock.go) (`InlineFreeDelta`),
+  [`page_file.go`](../../pkg/storeio/page_file.go) (`OpenPageCacheFile`, `OpenPageCommitFile`),
+  [`page_file_linux.go`](../../pkg/storeio/page_file_linux.go),
+  [`page_file_other.go`](../../pkg/storeio/page_file_other.go),
   [`vibekit/pagechecksum`](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum.go),
-  [`crc32c_gf2_patch_impl_test.go`](../../internal/storeio/crc32c_gf2_patch_impl_test.go),
-  [`page_cache.go`](../../internal/storeio/page_cache.go) (`PageCache`, `PageCacheOptions`),
+  [`crc32c_gf2_patch_impl_test.go`](../../pkg/storeio/crc32c_gf2_patch_impl_test.go),
+  [`page_cache.go`](../../pkg/storeio/page_cache.go) (`PageCache`, `PageCacheOptions`),
   [`OWNERSHIP.md`](../../store/durable/OWNERSHIP.md).
 - **`VCS1` compact document leaves & `VTD1`:**
-  [`compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go) (`CompactPrimaryStripeView`, `OpenCompactPrimaryStripeWithDict`),
-  [`compact_primary_stripe_encode.go`](../../internal/storeio/compact_primary_stripe_encode.go),
-  [`compact_stream_alias.go`](../../internal/storeio/compact_stream_alias.go),
-  [`unified_canonical_form.go`](../../internal/storeio/unified_canonical_form.go) (`AppendCanonicalIndexed`, `CanonicalSpanIndex`),
-  [`table_dict.go`](../../internal/storeio/table_dict.go) (`TableDict`).
+  [`compact_primary_stripe.go`](../../pkg/storeio/compact_primary_stripe.go) (`CompactPrimaryStripeView`, `OpenCompactPrimaryStripeWithDict`),
+  [`compact_primary_stripe_encode.go`](../../pkg/storeio/compact_primary_stripe_encode.go),
+  [`compact_stream_alias.go`](../../pkg/storeio/compact_stream_alias.go),
+  [`unified_canonical_form.go`](../../pkg/storeio/unified_canonical_form.go) (`AppendCanonicalIndexed`, `CanonicalSpanIndex`),
+  [`table_dict.go`](../../pkg/storeio/table_dict.go) (`TableDict`).
 - **`VCSB` typed columnar leaves & `columnbatch`:**
-  [`columnar_primary_leaf.go`](../../internal/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
+  [`columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
   [`store_file_columnar.go`](../../store/durable/store_file_columnar.go) (`ScanColumnarInto`, `ScanColumnarParallel`),
   [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
   [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
   [`batch.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` fixed-schema storage:**
-  [`compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
+  [`compact_primary_vrt1.go`](../../pkg/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`).
 - **Column compression codecs (`internal/storeio/`):**
   [`alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) (`ALPView`, `ALPMode`),
-  [`structural_column.go`](../../internal/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
+  [`structural_column.go`](../../pkg/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
   [`structural_fsst.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go),
   [`bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
   [`rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
@@ -783,16 +783,16 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`cond_mdl.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond_mdl.go) (`OpenCondModel`),
   [`cond.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond.go) (`OpenCondColumn`).
 - **Sidecars, correlation, bitmaps, skip indexes:**
-  [`vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
+  [`vsb1_sidecar_bundle.go`](../../pkg/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
   [`zonemap_table.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/zonemap/zonemap_table.go),
   [`vcd1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vcd1/vcd1.go),
   [`vdf1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vdf1/vdf1.go),
-  [`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go),
-  [`vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go),
+  [`vcc1_correlation.go`](../../pkg/storeio/vcc1_correlation.go),
+  [`vcc1_funcdep.go`](../../pkg/storeio/vcc1_funcdep.go),
   [`roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go),
   [`vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go),
   [`vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go),
-  [`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
+  [`vcs1_stats.go`](../../pkg/storeio/vcs1_stats.go),
   [`vibecodec/vcs1/vcs1_stats_builder.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go),
   [`vsk1_smart_skip_index.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/smartskip/vsk1_smart_skip_index.go),
   [`store_file_bsi.go`](../../store/durable/store_file_bsi.go),

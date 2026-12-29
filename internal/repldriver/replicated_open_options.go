@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // ReplicatedOpenOptions is runtime-only startup policy, never part of a SQL,

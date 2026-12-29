@@ -119,8 +119,8 @@ row, the first to commit wins and the other fails with SQLSTATE `40001`.
 Retry the failed transaction from its first statement.
 
 The matrix does not cover crash recovery. Separate
-[recovery journal](../internal/storeio/recovery_journal_test.go) and
-[checkpoint ordering](../internal/storeio/device_test.go) tests inject
+[recovery journal](../pkg/storeio/recovery_journal_test.go) and
+[checkpoint ordering](../pkg/storeio/device_test.go) tests inject
 sync failures and torn records. They do not
 qualify a particular disk: check power-loss behavior on the hardware and
 filesystem you plan to use.

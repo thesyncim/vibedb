@@ -8,7 +8,7 @@ import (
 	"github.com/pierrec/lz4/v4"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // csb2HexValLUT maps ASCII hex bytes to nibble values (0..15) with flag bits:

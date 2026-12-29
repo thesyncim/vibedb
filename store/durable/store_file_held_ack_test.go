@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func readAll(t testing.TB, scan func(func(key, value []byte) error) error) map[string]string {

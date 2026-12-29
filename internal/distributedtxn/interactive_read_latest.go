@@ -5,7 +5,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func (t *InteractiveTxn) resolveReadConflict(ctx context.Context, groupID uint64, key []byte, res ParticipantReadResult, intentRetries int, bumpConflictTS bool) (bool, error) {

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func (cut *primaryCheckpointCut) stageLeaves(pair []primaryTailSplitFoldLeaf) ([]primaryTailSplitFoldLeaf, error) {

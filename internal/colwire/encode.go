@@ -63,7 +63,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
 

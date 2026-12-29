@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func makeCompactOLTPMutations(n int) []Mutation {

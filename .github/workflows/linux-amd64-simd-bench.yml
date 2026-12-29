@@ -64,7 +64,7 @@ jobs:
             ./internal/hnsw
             ./internal/sparsevec
             ./internal/pgfts
-            ./internal/storeio
+            ./pkg/storeio
             ./internal/colwire
           )
           for pkg in "${pkgs[@]}"; do

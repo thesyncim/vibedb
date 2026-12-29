@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 )
 
 // Only the first pull asks for a bundle. Once staging has begun an

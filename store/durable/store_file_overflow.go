@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Overflow-on-Put stores a document value that exceeds the inline leaf budget

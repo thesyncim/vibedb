@@ -4,8 +4,8 @@ import (
 	"github.com/thesyncim/vibekit/crc32c"
 	"hash/crc32"
 
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibemem/spill"
 )
 

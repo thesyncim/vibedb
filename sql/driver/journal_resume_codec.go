@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // A checkpoint uses the durable header codecs, including their validation

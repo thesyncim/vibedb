@@ -3,7 +3,7 @@ package durable
 import (
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func publicReaderLeaseError(err error) error {

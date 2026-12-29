@@ -177,7 +177,7 @@ without reading index pages or allocating.
 
 ### 3.2.2 `VJTL` Exact-Term Index Leaf
 
-Authoritative sources: [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go),
+Authoritative sources: [`internal/storeio/index_term_leaf.go`](../../pkg/storeio/index_term_leaf.go),
 [`vibetin/termleaf/leaf.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go).
 
 `VJTL` encodes sorted canonical scalar tuples and their live-slot tile
@@ -260,7 +260,7 @@ page/pack integrity envelope (e.g., `SJPAGE00` or `VXP1`).
 
 ### 3.2.4 `VXP1` Primary Exact Leaf Pack
 
-Authoritative source: [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go).
+Authoritative source: [`internal/storeio/primary_exact_pack.go`](../../pkg/storeio/primary_exact_pack.go).
 
 `VXP1` bundles multiple `VJTL`/`VJDS` leaves into a single page-enveloped
 record capped at `PrimaryExactPackMaxDecodedBytes = 64 KiB` (including
@@ -349,7 +349,7 @@ slices, achieving zero warm allocations with `ExactPostingScratch`.
 
 ### 3.3.1 `VLI2` Multi-Level PGM Learned Index
 
-Authoritative source: [`internal/storeio/vli2_pgm_index_impl_test.go`](../../internal/storeio/vli2_pgm_index_impl_test.go).
+Authoritative source: [`internal/storeio/vli2_pgm_index_impl_test.go`](../../pkg/storeio/vli2_pgm_index_impl_test.go).
 
 `VLI2` encodes a multi-level Piecewise Geometric Model (PGM) index over sorted
 non-decreasing `uint64` or signed `int64` keys (bijectively mapped via
@@ -956,11 +956,11 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | Exact index extraction plan | [`store/durable/exact_index_trie.go`](../../store/durable/exact_index_trie.go) | `ExactIndexPlan`, `ExactTypedColumn`, `MaxExactTrieCols`, `MaxExactTrieDepth` |
 | Exact index epoch residency | [`store/durable/store_file_primary_exact.go`](../../store/durable/store_file_primary_exact.go), [`store/durable/store_file_index_bound.go`](../../store/durable/store_file_index_bound.go) | `primaryExactLeaf`, `primaryExactResident`, `primaryExactLeafAt`, `IndexProbeMemoryBound` |
 | Adaptive in-RAM postings | `store/durable/exact_posting_hybrid.go` (removed) | `ExactPostingSet`, `ExactPostingScratch`, `postingKindArray`, `postingKindRun`, `postingKindBitset` |
-| `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go), [`vibetin/termleaf/leaf.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `termleaf.OpenWithCodec` |
+| `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../pkg/storeio/index_term_leaf.go), [`vibetin/termleaf/leaf.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `termleaf.OpenWithCodec` |
 | `VJDS` dense term leaf | [`vibetin/termleaf/dense.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
-| `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
+| `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../pkg/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
 | `VRP1` roaring postings | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
-| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index_impl_test.go`](../../internal/storeio/vli2_pgm_index_impl_test.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
+| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index_impl_test.go`](../../pkg/storeio/vli2_pgm_index_impl_test.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
 | `LCI1` learned-CDF dir | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go), [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) | `LearnedCDF`, `BuildLearnedCDF`, `OpenLCI1`, `leafDirLCI`, `lciMinLeaves` |
 | `BFF1` Binary Fuse filter | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) | `BinaryFuse8`, `BinaryFuse16`, `BuildBinaryFuse8`, `OpenBinaryFuse8`, `OpenBinaryFuse16` |
 | `EF01` Elias-Fano sequence | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |
@@ -978,6 +978,6 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
 | `VGRAPH01` property graph | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go), [`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go), [`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
 | `BFS1` graph traversal stream | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
-| `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`vibecodec/vcs1/vcs1_stats_builder.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
+| `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../pkg/storeio/vcs1_stats.go), [`vibecodec/vcs1/vcs1_stats_builder.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
 | `BSI1` bit-sliced index | [`postings/vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go) | `BSIView`, `BSIScratch`, `ErrBSI1Corrupt`, `openVRP1TrustedInto` |
 | `VBD1` string dict BSI | [`postings/vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go) | `DictBSIView`, `DictBSIScratch`, `DefaultDictBSIMaxCard`, `ErrVBD1Corrupt` |

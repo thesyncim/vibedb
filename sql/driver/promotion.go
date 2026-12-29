@@ -6,7 +6,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	pb "go.etcd.io/raft/v3/raftpb"
 )

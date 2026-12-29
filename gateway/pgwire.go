@@ -10,7 +10,7 @@ import (
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/pgwirecluster"
 	"github.com/thesyncim/vibedb/internal/raftservice"

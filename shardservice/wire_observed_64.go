@@ -2,7 +2,7 @@
 
 package shardservice
 
-import "github.com/thesyncim/vibedb/internal/hlc"
+import "github.com/thesyncim/vibedb/pkg/hlc"
 
 // On 64-bit targets, 8-byte alignment leaves 7B after Kind, 4B after RowBatch,
 // and 7B after ErrorKind, so the 12-byte HLC timestamp packs inline with zero

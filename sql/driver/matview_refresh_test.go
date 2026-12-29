@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	dml "github.com/thesyncim/vibedb/internal/stmt"
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	dml "github.com/thesyncim/vibedb/pkg/stmt"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 )
 
 type refreshBatches struct {

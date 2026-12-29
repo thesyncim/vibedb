@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // installExactRootRecoveryFloor installs the floor retained by the complete
 // exact-root bank set. A zero floor is never accepted: treating it as an

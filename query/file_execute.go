@@ -8,7 +8,7 @@ import (
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb-ext/planner"
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"

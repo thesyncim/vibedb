@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func streamPair(t testing.TB, s vibedb.DB) (*Cursor, *Cursor, Source) {

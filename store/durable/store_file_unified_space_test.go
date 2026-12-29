@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/benchcorpus"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // unifiedCompetitiveCorpus adapts the single shared deterministic corpus to

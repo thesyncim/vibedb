@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func openWidePointProjectTable(tb testing.TB, name string, n int) (*Table, [][]byte) {

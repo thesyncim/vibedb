@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 )
 
 func activationPair(t testing.TB) ([2]*remoteVoter, dbimage.Job) {

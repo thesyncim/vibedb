@@ -3,7 +3,7 @@ package durable
 import (
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Checkpoint-fold placement admission.

@@ -10,7 +10,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 )
 
 // openAccess opens a file transaction over table t with rows a and b and

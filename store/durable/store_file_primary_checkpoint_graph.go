@@ -1,7 +1,7 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // stageGraph works up from leaf references. A level can only use the

@@ -52,7 +52,7 @@ var rf3AndStorageFeatures = []Feature{
 	{
 		Name: "Bounded online storage compaction",
 		Primitive: stage(StatusYes, "The durable engine migrates one immutable generation through authenticated adaptive staging extents, rebuilds exact indexes, and conditionally swaps the serving root without a separate destination table file. Before the swap it writes a durable retirement list naming every extent the swap makes free (source graph with overflow chains, source exact index, replaced catalog, sort runs, padding, chain links); retirement reads only that list, in batches the pending retired-extent table can take, and frees the list and manifest in the root that clears the manifest locator.",
-			ref("store/durable/store_file_online_compact.go", "CompactOnline"), ref("internal/storeio/generation_migration_manifest.go", "GenerationMigrationManifest"),
+			ref("store/durable/store_file_online_compact.go", "CompactOnline"), ref("pkg/storeio/generation_migration_manifest.go", "GenerationMigrationManifest"),
 		),
 		Integrated: stage(StatusYes, "Table lifecycle owns explicit crash resume, exact-root reopen, and source retirement. Each retirement batch records an intent in the manifest before its root; open resolves it against the selected root and its free set before journal replay, and a failure to record, publish, or adopt a batch leaves a sticky failure until that reopen. Compaction is single-flight and rejects checkpoint-group ownership. Checkpoint-group seeding cannot attach during an active compaction, and reservation, growth, and retirement recheck ownership.",
 			ref("store/durable/store_file_online_compact.go", "CompactOnline"),

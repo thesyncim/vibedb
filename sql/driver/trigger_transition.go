@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 
-	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
+	sqlstmt "github.com/thesyncim/vibedb/pkg/stmt"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 

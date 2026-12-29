@@ -9,8 +9,8 @@ import (
 	"os"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 const walBlockSize = 64 << 10

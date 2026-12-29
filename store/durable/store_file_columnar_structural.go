@@ -5,7 +5,7 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // structuralTxExceedsBudget reports whether staging stagedLeaves new leaves and

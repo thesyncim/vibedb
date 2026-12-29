@@ -74,10 +74,10 @@ run_bench() {
 }
 
 echo "=== Go Vet (GOEXPERIMENT=simd) ===" | tee -a "$SUMMARY"
-go vet ./internal/storeio/... ./store/durable/... ./query/... ./pgwire/...
+go vet ./pkg/storeio/... ./store/durable/... ./query/... ./pgwire/...
 
-run_bench "storeio_vcc" "./internal/storeio" "^BenchmarkVCC1$"
-run_bench "storeio_lazy_delete" "./internal/storeio" "^BenchmarkLazyDelete1M6Indexes$"
+run_bench "storeio_vcc" "./pkg/storeio" "^BenchmarkVCC1$"
+run_bench "storeio_lazy_delete" "./pkg/storeio" "^BenchmarkLazyDelete1M6Indexes$"
 run_bench "durable_delta_wal" "./store/durable" "^BenchmarkDeltaWAL"
 run_bench "durable_group_commit" "./store/durable" "^BenchmarkGroupCommit"
 run_bench "query_bsi_vcc1" "./query" "^BenchmarkFileBSI"

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // BootstrapTail owns a never-served member under the promotion supervisor's

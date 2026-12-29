@@ -8,7 +8,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func oltp8Spec() []StreamColSpec {

@@ -7,7 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
+	"github.com/thesyncim/vibedb/pkg/storeio/zerospan"
 	"github.com/thesyncim/vibekit/crc32c"
 	"hash/crc32"
 	"slices"

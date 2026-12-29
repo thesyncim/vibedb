@@ -1,7 +1,7 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // TopK executes zero-decode ORDER BY col ASC/DESC [NULLS FIRST|LAST] LIMIT k

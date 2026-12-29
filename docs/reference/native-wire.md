@@ -96,7 +96,7 @@ bytes after the mandatory session-state byte in a response.
 | 10 | RollbackTo | Raw name | Empty |
 | 11 | ReleaseSavepoint | Raw name | Empty |
 | 12 | Tables | Empty | Raw JSON array of [TableInfo](../../sql/driver/introspect.go) |
-| 13 | Jobs | Empty | Raw JSON array of [Info](../../internal/dbjob/jobs.go) |
+| 13 | Jobs | Empty | Raw JSON array of [Info](../../pkg/dbjob/jobs.go) |
 | 14 | CancelJob | **Big-endian** u64 job ID | Flag indicating acceptance |
 
 Isolation codes are `0` (default), `1` (Read Committed), `2` (Repeatable

@@ -1,6 +1,6 @@
 package executionpin
 
-import "github.com/thesyncim/vibedb/internal/hlc"
+import "github.com/thesyncim/vibedb/pkg/hlc"
 
 // MaxLeaseTermNanos bounds how far past the applying entry's replicated
 // commit clock a command may set a lease expiry. It is a protocol constant,

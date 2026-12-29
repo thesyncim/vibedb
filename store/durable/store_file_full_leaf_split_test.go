@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Small writes to a leaf of the largest extent split it once and then wait in

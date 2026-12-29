@@ -3,7 +3,7 @@ package durable
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // IntegerGroupFilter is reusable state for one strict compact integer GROUP

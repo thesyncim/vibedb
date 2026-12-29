@@ -124,7 +124,7 @@ jobs:
             local package_name="$2"
             local package_path
             case "${package_name}" in
-              storeio) package_path=./internal/storeio ;;
+              storeio) package_path=./pkg/storeio ;;
               durable) package_path=./store/durable ;;
               query) package_path=./query ;;
               *) echo "unsupported benchmark package: ${package_name}" >&2; exit 2 ;;
@@ -137,8 +137,8 @@ jobs:
           done
           git worktree add --detach "${RUNNER_TEMP}/primary-format-base" "${base}"
           if [[ "${suite}" == primary || "${suite}" == all ]]; then
-            cp internal/storeio/compact_rank_format_bench_test.go \
-              "${RUNNER_TEMP}/primary-format-base/internal/storeio/"
+            cp pkg/storeio/compact_rank_format_bench_test.go \
+              "${RUNNER_TEMP}/primary-format-base/pkg/storeio/"
           fi
           if [[ "${suite}" == query || "${suite}" == all ]]; then
             test -f query/rank_affine_format_bench_test.go
@@ -308,7 +308,7 @@ jobs:
           profiles="${diagnostics}/profiles"
           repo="${GITHUB_WORKSPACE}"
           mkdir -p "${profiles}"
-          storeio_bench_source="${repo}/internal/storeio/compact_rank_format_bench_test.go"
+          storeio_bench_source="${repo}/pkg/storeio/compact_rank_format_bench_test.go"
           query_bench_source="${repo}/query/rank_affine_format_bench_test.go"
           test -f "${storeio_bench_source}"
           test -f "${query_bench_source}"
