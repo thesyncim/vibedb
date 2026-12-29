@@ -622,6 +622,16 @@ func (r *statementSetSQL) copySetSQLGroupParams(
 	return nil
 }
 
+func validateUnknownStringBooleanCast(expr *sqlast.ScalarExpr, target OutputRepresentation) error {
+	if target != OutputSQLBool {
+		return nil
+	}
+	_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{
+		value: scalar{kind: kindString, sval: expr.Value.Text},
+	})
+	return err
+}
+
 func (r *statementSetSQL) applySetSQLSelectTarget(
 	source, column int,
 	target OutputRepresentation,
@@ -645,13 +655,8 @@ func (r *statementSetSQL) applySetSQLSelectTarget(
 		switch expr.Value.Kind {
 		case sqlast.OperandString:
 			coerce = true
-			if target == OutputSQLBool {
-				_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{
-					value: scalar{kind: kindString, sval: expr.Value.Text},
-				})
-				if err != nil {
-					return err
-				}
+			if err := validateUnknownStringBooleanCast(expr, target); err != nil {
+				return err
 			}
 		case sqlast.OperandParam:
 			coerce = true

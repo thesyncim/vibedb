@@ -100,34 +100,46 @@ type RecursiveCTEDelta struct {
 
 func (d RecursiveCTEDelta) Valid() bool { return d.relation != nil }
 
-func (d RecursiveCTEDelta) Rows() int {
-	if d.relation == nil {
+func (s *relationSpool) rowCount() int {
+	if s == nil {
 		return 0
 	}
-	return d.relation.rows
+	return s.rows
 }
 
-func (d RecursiveCTEDelta) Columns() int {
-	if d.relation == nil {
+func (s *relationSpool) columnCount() int {
+	if s == nil {
 		return 0
 	}
-	return len(d.relation.columns)
+	return len(s.columns)
 }
+
+func (s *relationSpool) cellAtOrNull(row, column int) Cell {
+	if s == nil || row < 0 || row >= s.rows ||
+		column < 0 || column >= len(s.columns) {
+		return nullCell()
+	}
+	return cellFromScalar(s.scalarAt(column, row))
+}
+
+func (s *relationSpool) missingAtOrFalse(row, column int) bool {
+	return s != nil && row >= 0 && row < s.rows &&
+		column >= 0 && column < len(s.columns) &&
+		s.isMissingAt(column, row)
+}
+
+func (d RecursiveCTEDelta) Rows() int { return d.relation.rowCount() }
+
+func (d RecursiveCTEDelta) Columns() int { return d.relation.columnCount() }
 
 func (d RecursiveCTEDelta) Iteration() int { return d.iteration }
 
 func (d RecursiveCTEDelta) Cell(row, column int) Cell {
-	if d.relation == nil || row < 0 || row >= d.relation.rows ||
-		column < 0 || column >= len(d.relation.columns) {
-		return nullCell()
-	}
-	return cellFromScalar(d.relation.scalarAt(column, row))
+	return d.relation.cellAtOrNull(row, column)
 }
 
 func (d RecursiveCTEDelta) Missing(row, column int) bool {
-	return d.relation != nil && row >= 0 && row < d.relation.rows &&
-		column >= 0 && column < len(d.relation.columns) &&
-		d.relation.isMissingAt(column, row)
+	return d.relation.missingAtOrFalse(row, column)
 }
 
 func (d RecursiveCTEDelta) Source() Source {
@@ -465,29 +477,18 @@ type RecursiveCTEResult struct {
 	evaluation uint64
 }
 
-func (r RecursiveCTEResult) Rows() int {
-	if r.relation == nil {
-		return 0
-	}
-	return r.relation.rows
-}
+func (r RecursiveCTEResult) Rows() int { return r.relation.rowCount() }
 
 func (r RecursiveCTEResult) Columns() []string {
 	return r.names[:len(r.names):len(r.names)]
 }
 
 func (r RecursiveCTEResult) Cell(row, column int) Cell {
-	if r.relation == nil || row < 0 || row >= r.relation.rows ||
-		column < 0 || column >= len(r.relation.columns) {
-		return nullCell()
-	}
-	return cellFromScalar(r.relation.scalarAt(column, row))
+	return r.relation.cellAtOrNull(row, column)
 }
 
 func (r RecursiveCTEResult) Missing(row, column int) bool {
-	return r.relation != nil && row >= 0 && row < r.relation.rows &&
-		column >= 0 && column < len(r.relation.columns) &&
-		r.relation.isMissingAt(column, row)
+	return r.relation.missingAtOrFalse(row, column)
 }
 
 func (r RecursiveCTEResult) Iterations() int    { return r.iterations }
@@ -813,7 +814,30 @@ func (r *RecursiveCTERuntime) bindDelta(
 	return r.bindRecursiveView(delta.view, &r.delta, frame, cancel, "recursive CTE delta view")
 }
 
-func beginRecursiveSpool(
+func addSpoolCellPayload(
+	payload *int64,
+	cell Cell,
+	cancel *CancelFlag,
+	overflowErr error,
+) error {
+	bytes, err := relationCellOwnedBytesCancelable(cell, cancel)
+	if err != nil {
+		return err
+	}
+	next := saturatedBytes(*payload, int64(bytes))
+	if next == math.MaxInt64 {
+		return overflowErr
+	}
+	*payload = next
+	return nil
+}
+
+func abortSpoolReservation(dst *relationSpool, frame *statementFrame, charge int64) {
+	dst.reset()
+	frame.intermediate.release(charge)
+}
+
+func beginBudgetedSpool(
 	destination *relationSpool,
 	frame *statementFrame,
 	cancel *CancelFlag,
@@ -821,25 +845,24 @@ func beginRecursiveSpool(
 	payload int64,
 	resource string,
 	checkCancel bool,
+	overflowErr error,
 ) (int64, error) {
 	destination.reset()
 	charge := relationSpoolRetainedBytes(rows, columns, payload)
 	if charge == math.MaxInt64 {
-		return 0, ErrRecursiveSize
+		return 0, overflowErr
 	}
 	if err := frame.intermediate.reserve(resource, charge); err != nil {
 		return 0, err
 	}
 	if checkCancel {
 		if err := cancel.err(); err != nil {
-			destination.reset()
-			frame.intermediate.release(charge)
+			abortSpoolReservation(destination, frame, charge)
 			return 0, err
 		}
 	}
 	if err := destination.begin(rows, columns, payload); err != nil {
-		destination.reset()
-		frame.intermediate.release(charge)
+		abortSpoolReservation(destination, frame, charge)
 		return 0, err
 	}
 	return charge, nil
@@ -853,23 +876,21 @@ func (r *RecursiveCTERuntime) bindRecursiveView(
 	resource string,
 ) (charge int64, err error) {
 	columns := view.columns()
-	charge, err = beginRecursiveSpool(destination, frame, cancel, view.rows, columns, 0, resource, false)
+	charge, err = beginBudgetedSpool(destination, frame, cancel, view.rows, columns, 0, resource, false, ErrRecursiveSize)
 	if err != nil {
 		return 0, err
 	}
 	for column := 0; column < columns; column++ {
 		for row := 0; row < view.rows; row++ {
 			if err = cancel.checkpoint(row); err != nil {
-				destination.reset()
-				frame.intermediate.release(charge)
+				abortSpoolReservation(destination, frame, charge)
 				return 0, err
 			}
 			destination.columns[column].cells[row] = destination.cellFromOwnedScalar(view.spool.scalar(view.start+row, column))
 		}
 	}
 	if err = cancel.err(); err != nil {
-		destination.reset()
-		frame.intermediate.release(charge)
+		abortSpoolReservation(destination, frame, charge)
 		return 0, err
 	}
 	return charge, nil
@@ -888,8 +909,7 @@ func (r *RecursiveCTERuntime) publishSnapshot(
 		return err
 	}
 	if len(names) != result.Columns() {
-		r.snapshot.reset()
-		frame.intermediate.release(charge)
+		abortSpoolReservation(&r.snapshot, frame, charge)
 		return &RecursiveCTEArityError{
 			Name: r.descriptor.name, Term: "result", Expected: len(names), Actual: result.Columns(),
 		}
