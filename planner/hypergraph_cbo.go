@@ -40,20 +40,19 @@ const (
 	HyperStrategyWCOJ
 )
 
+var hyperStrategyNames = [...]string{
+	HyperStrategyScan:           "scan",
+	HyperStrategyBinaryHashJoin: "binary_hash_join",
+	HyperStrategyYannakakis:     "yannakakis_semijoin",
+	HyperStrategyWCOJ:           "wcoj_leapfrog",
+}
+
 // String returns a concise human-readable strategy name.
 func (s HyperStrategy) String() string {
-	switch s {
-	case HyperStrategyScan:
-		return "scan"
-	case HyperStrategyBinaryHashJoin:
-		return "binary_hash_join"
-	case HyperStrategyYannakakis:
-		return "yannakakis_semijoin"
-	case HyperStrategyWCOJ:
-		return "wcoj_leapfrog"
-	default:
-		return "unknown"
+	if int(s) < len(hyperStrategyNames) {
+		return hyperStrategyNames[s]
 	}
+	return "unknown"
 }
 
 // HyperTopology classifies the structure of a connected join graph component.
@@ -71,30 +70,24 @@ const (
 	HyperTopoGeneral
 )
 
+var hyperTopologyNames = [...]string{
+	HyperTopoSingle:    "single",
+	HyperTopoChain:     "chain",
+	HyperTopoStar:      "star",
+	HyperTopoSnowflake: "snowflake",
+	HyperTopoCycle:     "cycle",
+	HyperTopoTriangle:  "triangle",
+	HyperTopoClique:    "clique",
+	HyperTopoBowtie:    "bowtie",
+	HyperTopoGeneral:   "general",
+}
+
 // String returns a concise human-readable topology name.
 func (t HyperTopology) String() string {
-	switch t {
-	case HyperTopoSingle:
-		return "single"
-	case HyperTopoChain:
-		return "chain"
-	case HyperTopoStar:
-		return "star"
-	case HyperTopoSnowflake:
-		return "snowflake"
-	case HyperTopoCycle:
-		return "cycle"
-	case HyperTopoTriangle:
-		return "triangle"
-	case HyperTopoClique:
-		return "clique"
-	case HyperTopoBowtie:
-		return "bowtie"
-	case HyperTopoGeneral:
-		return "general"
-	default:
-		return "unknown"
+	if int(t) < len(hyperTopologyNames) {
+		return hyperTopologyNames[t]
 	}
+	return "unknown"
 }
 
 // HyperRelation describes one base relation entering DPhyp optimization.
@@ -516,24 +509,22 @@ func (sc *HyperDPhypScratch) loadEdges(g *HyperGraph) error {
 			}
 		} else {
 			sc.complexEdges = append(sc.complexEdges, int32(len(sc.edges)))
-			for lmRem := lm; lmRem != 0; lmRem &= lmRem - 1 {
-				u := bits.TrailingZeros64(lmRem)
-				sc.graphAdj[u] |= rm
-				if sc.useEdgeMasks {
-					sc.edgeMaskByRel[u] |= eb
-				}
-			}
-			for rmRem := rm; rmRem != 0; rmRem &= rmRem - 1 {
-				u := bits.TrailingZeros64(rmRem)
-				sc.graphAdj[u] |= lm
-				if sc.useEdgeMasks {
-					sc.edgeMaskByRel[u] |= eb
-				}
-			}
+			sc.addComplexSide(lm, rm, eb)
+			sc.addComplexSide(rm, lm, eb)
 		}
 		sc.edges = append(sc.edges, ne)
 	}
 	return nil
+}
+
+func (sc *HyperDPhypScratch) addComplexSide(side, other, edgeBit uint64) {
+	for rem := side; rem != 0; rem &= rem - 1 {
+		u := bits.TrailingZeros64(rem)
+		sc.graphAdj[u] |= other
+		if sc.useEdgeMasks {
+			sc.edgeMaskByRel[u] |= edgeBit
+		}
+	}
 }
 
 func (sc *HyperDPhypScratch) seedRelations() {
@@ -569,24 +560,33 @@ func (sc *HyperDPhypScratch) neighborhood(s, x uint64) uint64 {
 }
 
 func (sc *HyperDPhypScratch) enumerateCsgRec(s1, x uint64) {
+	sc.enumerateSubRec(0, hyperDPBucket{}, s1, x, true)
+}
+
+func (sc *HyperDPhypScratch) enumerateSubRec(s1 uint64, b1 hyperDPBucket, cur, x uint64, isCsg bool) {
 	if sc.truncated {
 		return
 	}
-	n := sc.neighborhood(s1, x)
+	n := sc.neighborhood(cur, x)
 	if n == 0 {
 		return
 	}
 	for sub := (0 - n) & n; sub != 0; sub = (sub - n) & n {
-		if b, ok := sc.lookupBucket(s1 | sub); ok {
-			sc.emitCsgWithBucket(s1|sub, *b)
-			if sc.truncated {
-				return
+		next := cur | sub
+		if isCsg {
+			if b, ok := sc.lookupBucket(next); ok {
+				sc.emitCsgWithBucket(next, *b)
 			}
+		} else {
+			sc.tryEmitCmp(s1, b1, next)
+		}
+		if sc.truncated {
+			return
 		}
 	}
 	nextX := x | n
 	for sub := (0 - n) & n; sub != 0; sub = (sub - n) & n {
-		sc.enumerateCsgRec(s1|sub, nextX)
+		sc.enumerateSubRec(s1, b1, cur|sub, nextX, isCsg)
 		if sc.truncated {
 			return
 		}
@@ -617,30 +617,7 @@ func (sc *HyperDPhypScratch) emitCsgWithBucket(s1 uint64, b1 hyperDPBucket) {
 			return
 		}
 		sc.tryEmitCmp(s1, b1, s2)
-		sc.enumerateCmpRecWithBucket(s1, b1, s2, x|(n&((s2<<1)-1)))
-	}
-}
-
-func (sc *HyperDPhypScratch) enumerateCmpRecWithBucket(s1 uint64, b1 hyperDPBucket, s2, x uint64) {
-	if sc.truncated {
-		return
-	}
-	n := sc.neighborhood(s2, x)
-	if n == 0 {
-		return
-	}
-	for sub := (0 - n) & n; sub != 0; sub = (sub - n) & n {
-		sc.tryEmitCmp(s1, b1, s2|sub)
-		if sc.truncated {
-			return
-		}
-	}
-	nextX := x | n
-	for sub := (0 - n) & n; sub != 0; sub = (sub - n) & n {
-		sc.enumerateCmpRecWithBucket(s1, b1, s2|sub, nextX)
-		if sc.truncated {
-			return
-		}
+		sc.enumerateSubRec(s1, b1, s2, x|(n&((s2<<1)-1)), false)
 	}
 }
 

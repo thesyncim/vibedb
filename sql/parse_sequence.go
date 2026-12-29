@@ -69,10 +69,11 @@ func (p *Parser) parseDropSequence() error {
 		return err
 	}
 	p.dropSeq.IfExists, p.dropSeq.Name, p.dropSeq.Pos = exists, name, pos
-	multiple, behavior, err := p.consumeExtraDropTables()
+	multiple, err := p.consumeExtraCommaNames(true)
 	if err != nil {
 		return err
 	}
+	behavior := p.acceptDropBehavior()
 	p.dropSeq.Restrict = behavior == dropRestrict
 	if multiple || behavior == dropCascade {
 		if err := p.expectEnd(); err != nil {

@@ -255,79 +255,51 @@ func (p *Parser) resolveDeferredSelectSubqueries() error {
 // remain a FeatureNotSupportedError so protocol adapters can still map it to
 // SQLSTATE 0A000 without matching prose.
 func (p *Parser) rebaseSubqueryError(err error, start int) error {
-	var invalidTable *InvalidTableReferenceError
-	if errors.As(err, &invalidTable) {
-		return newInvalidTableReferenceError(
-			p.lx.src, start+invalidTable.Pos,
-			invalidTable.Table, invalidTable.Alias,
-		)
+	src := p.lx.src
+	if rebased, ok := rebaseSubqueryErrorDirect(src, start, err); ok {
+		return rebased
 	}
-	// A child binder returns these unwrapped; a type switch keeps the
-	// rejection path free of the allocations errors.As targets would cost.
-	switch bound := err.(type) {
-	case *UndefinedColumnError:
-		rebased := *bound
-		rebased.ParseError = parseErrorAt(p.lx.src, start+bound.Pos, bound.Msg)
-		return &rebased
-	case *MissingFromEntryError:
-		return newMissingFromEntryError(p.lx.src, start+bound.Pos, bound.Table)
-	case *AmbiguousColumnError:
-		rebased := *bound
-		rebased.ParseError = parseErrorAt(p.lx.src, start+bound.Pos, bound.Msg)
-		return &rebased
-	}
-	var qualifiedTarget *QualifiedAssignmentTargetError
-	if errors.As(err, &qualifiedTarget) {
-		return newQualifiedAssignmentTargetError(
-			p.lx.src, start+qualifiedTarget.Pos,
-			qualifiedTarget.Table, qualifiedTarget.Qualifier,
-		)
-	}
-	var duplicate *DuplicateCTEError
-	if errors.As(err, &duplicate) {
-		return newDuplicateCTEError(
-			p.lx.src, start+duplicate.Pos, duplicate.Name,
-			start+duplicate.FirstPos,
-		)
-	}
-	var arity *CTEColumnAliasArityError
-	if errors.As(err, &arity) {
-		return newCTEColumnAliasArityError(
-			p.lx.src, start+arity.Pos, arity.Name,
-			arity.Aliases, arity.Outputs,
-		)
-	}
-	var invalidText *InvalidTextRepresentationError
-	if errors.As(err, &invalidText) {
-		return newInvalidTextRepresentationError(
-			p.lx.src, start+invalidText.Pos, invalidText.Target, invalidText.Msg,
-		)
-	}
-	var cannotCoerce *CannotCoerceError
-	if errors.As(err, &cannotCoerce) {
-		return newCannotCoerceError(
-			p.lx.src, start+cannotCoerce.Pos,
-			cannotCoerce.Source, cannotCoerce.Target,
-		)
-	}
-	var undefinedOperator *UndefinedOperatorError
-	if errors.As(err, &undefinedOperator) {
-		return newUndefinedOperatorError(
-			p.lx.src, start+undefinedOperator.Pos,
-			undefinedOperator.Left, undefinedOperator.Right,
-		)
-	}
-	var unsupported *FeatureNotSupportedError
-	if errors.As(err, &unsupported) {
-		return newFeatureNotSupportedError(
-			p.lx.src, start+unsupported.Pos, unsupported.Msg,
-		)
-	}
-	var parse *ParseError
-	if errors.As(err, &parse) {
-		return newParseError(p.lx.src, start+parse.Pos, parse.Msg)
+	for unwrapped := errors.Unwrap(err); unwrapped != nil; unwrapped = errors.Unwrap(unwrapped) {
+		if rebased, ok := rebaseSubqueryErrorDirect(src, start, unwrapped); ok {
+			return rebased
+		}
 	}
 	return err
+}
+
+func rebaseSubqueryErrorDirect(src string, start int, err error) (error, bool) {
+	switch e := err.(type) {
+	case *InvalidTableReferenceError:
+		return newInvalidTableReferenceError(src, start+e.Pos, e.Table, e.Alias), true
+	case *UndefinedColumnError:
+		rebased := *e
+		rebased.ParseError = parseErrorAt(src, start+e.Pos, e.Msg)
+		return &rebased, true
+	case *MissingFromEntryError:
+		return newMissingFromEntryError(src, start+e.Pos, e.Table), true
+	case *AmbiguousColumnError:
+		rebased := *e
+		rebased.ParseError = parseErrorAt(src, start+e.Pos, e.Msg)
+		return &rebased, true
+	case *QualifiedAssignmentTargetError:
+		return newQualifiedAssignmentTargetError(src, start+e.Pos, e.Table, e.Qualifier), true
+	case *DuplicateCTEError:
+		return newDuplicateCTEError(src, start+e.Pos, e.Name, start+e.FirstPos), true
+	case *CTEColumnAliasArityError:
+		return newCTEColumnAliasArityError(src, start+e.Pos, e.Name, e.Aliases, e.Outputs), true
+	case *InvalidTextRepresentationError:
+		return newInvalidTextRepresentationError(src, start+e.Pos, e.Target, e.Msg), true
+	case *CannotCoerceError:
+		return newCannotCoerceError(src, start+e.Pos, e.Source, e.Target), true
+	case *UndefinedOperatorError:
+		return newUndefinedOperatorError(src, start+e.Pos, e.Left, e.Right), true
+	case *FeatureNotSupportedError:
+		return newFeatureNotSupportedError(src, start+e.Pos, e.Msg), true
+	case *ParseError:
+		return newParseError(src, start+e.Pos, e.Msg), true
+	default:
+		return nil, false
+	}
 }
 
 func (c *CorrelationSpec) shiftPositions(delta int) {

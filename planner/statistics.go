@@ -672,20 +672,37 @@ func (s ColumnStatistic) EqualitySelectivity(canonicalScalar string) float64 {
 	return s.EqualitySelectivityEstimate(canonicalScalar).Value
 }
 
-func (s ColumnStatistic) findCommon(entry compactColumnStatistic, cmp func(string) int) uint32 {
+func (s ColumnStatistic) findCommon(entry compactColumnStatistic, targetStr string, targetBytes []byte, isBytes bool) uint32 {
 	if entry.commonCount <= 8 {
 		for i := uint32(0); i < entry.commonCount; i++ {
-			if cmp(s.catalog.string(s.catalog.common[entry.commonBase+i].value)) == 0 {
+			v := s.catalog.string(s.catalog.common[entry.commonBase+i].value)
+			if (!isBytes && v == targetStr) || (isBytes && bytes.Equal([]byte(v), targetBytes)) {
 				return i
 			}
 		}
 		return entry.commonCount
 	}
-	lo := sort.Search(int(entry.commonCount), func(i int) bool {
-		return cmp(s.catalog.string(s.catalog.common[entry.commonBase+uint32(i)].value)) >= 0
-	})
-	if lo < int(entry.commonCount) && cmp(s.catalog.string(s.catalog.common[entry.commonBase+uint32(lo)].value)) == 0 {
-		return uint32(lo)
+	lo, hi := uint32(0), entry.commonCount
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		v := s.catalog.string(s.catalog.common[entry.commonBase+mid].value)
+		var cmp int
+		if isBytes {
+			cmp = bytes.Compare([]byte(v), targetBytes)
+		} else {
+			cmp = strings.Compare(v, targetStr)
+		}
+		if cmp < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < entry.commonCount {
+		v := s.catalog.string(s.catalog.common[entry.commonBase+lo].value)
+		if (!isBytes && v == targetStr) || (isBytes && bytes.Equal([]byte(v), targetBytes)) {
+			return lo
+		}
 	}
 	return entry.commonCount
 }
@@ -700,8 +717,7 @@ func (s ColumnStatistic) EqualitySelectivityEstimate(canonicalScalar string) Est
 	if !ok {
 		return unknownEstimate(0.1)
 	}
-	idx := s.findCommon(entry, func(v string) int { return strings.Compare(v, canonicalScalar) })
-	return s.equalitySelectivityAt(entry, idx)
+	return s.equalitySelectivityAt(entry, s.findCommon(entry, canonicalScalar, nil, false))
 }
 
 // EqualitySelectivityEstimateBytes is the scratch-buffer form of
@@ -712,8 +728,7 @@ func (s ColumnStatistic) EqualitySelectivityEstimateBytes(canonicalScalar []byte
 	if !ok {
 		return unknownEstimate(0.1)
 	}
-	idx := s.findCommon(entry, func(v string) int { return bytes.Compare([]byte(v), canonicalScalar) })
-	return s.equalitySelectivityAt(entry, idx)
+	return s.equalitySelectivityAt(entry, s.findCommon(entry, "", canonicalScalar, true))
 }
 
 func unknownEstimate(v float64) Estimate {
@@ -764,21 +779,29 @@ func (s ColumnStatistic) histSearch(entry compactColumnStatistic, canonicalVal s
 	return lo, true
 }
 
+func (s ColumnStatistic) histBracket(canonicalVal string) (entry compactColumnStatistic, lo uint32, prevFreq, nonNull float64, ok bool) {
+	entry, ok = s.colEntry()
+	if !ok || entry.histCount == 0 {
+		return entry, 0, 0, 0, false
+	}
+	lo, ok = s.histSearch(entry, canonicalVal)
+	if !ok {
+		return entry, 0, 0, 0, false
+	}
+	if lo != 0 {
+		prevFreq = s.catalog.histogram[entry.histBase+lo-1].frequency
+	}
+	nonNull = max(prevFreq, 1-float64(entry.nullFraction))
+	return entry, lo, prevFreq, nonNull, true
+}
+
 // LessThanSelectivityEstimate estimates path < upper (or <= upper when
 // inclusive) from cumulative equi-depth buckets. The returned interval spans
 // the containing bucket because no within-bucket distribution is invented.
 func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, inclusive bool) Estimate {
-	entry, ok := s.colEntry()
-	if !ok || entry.histCount == 0 {
-		return unknownEstimate(1.0 / 3)
-	}
-	lo, ok := s.histSearch(entry, canonicalUpper)
+	entry, lo, previous, nonNull, ok := s.histBracket(canonicalUpper)
 	if !ok {
 		return unknownEstimate(1.0 / 3)
-	}
-	previous := 0.0
-	if lo != 0 {
-		previous = s.catalog.histogram[entry.histBase+lo-1].frequency
 	}
 	if lo < entry.histCount {
 		bucket := s.catalog.histogram[entry.histBase+lo]
@@ -795,7 +818,6 @@ func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, incl
 			Confidence: float64(entry.distinct.confidence),
 		}.Normalize(value)
 	}
-	nonNull := max(previous, 1-float64(entry.nullFraction))
 	return Estimate{
 		Value: (previous + nonNull) / 2, Lower: previous, Upper: nonNull,
 		Confidence: float64(entry.distinct.confidence),

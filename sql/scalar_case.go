@@ -182,35 +182,39 @@ func (p *Parser) coerceTypedCaseUnknownResults(
 // result belongs to one SQL domain and at least one result is a typed BOOL or
 // TEXT constant (possibly followed by explicit casts). Unknown strings, NULL,
 // parameters, and schemaless paths are neutral, just as they are during
+func commonCaseDomain(arms []ScalarWhen, fallback *ScalarExpr) (ScalarCastTarget, bool, bool) {
+	var candidate ScalarCastTarget
+	haveCandidate, haveTyped := false, false
+	if fallback != nil {
+		domain, known, typed := fallback.caseResolution()
+		haveTyped = haveTyped || typed
+		if known {
+			candidate, haveCandidate = domain, true
+		}
+	}
+	for i := range arms {
+		domain, known, typed := arms[i].Result.caseResolution()
+		haveTyped = haveTyped || typed
+		if !known {
+			continue
+		}
+		if !haveCandidate {
+			candidate, haveCandidate = domain, true
+		} else if candidate != domain {
+			return 0, false, haveTyped
+		}
+	}
+	return candidate, haveCandidate, haveTyped
+}
+
 // PostgreSQL common-type selection.
 func typedCaseCommonTarget(
 	arms []ScalarWhen,
 	fallback *ScalarExpr,
 ) (ScalarCastTarget, bool) {
-	var candidate ScalarCastTarget
-	haveCandidate, haveTyped := false, false
-	visit := func(expr *ScalarExpr) bool {
-		domain, known, typed := expr.caseResolution()
-		haveTyped = haveTyped || typed
-		if !known {
-			return true
-		}
-		if !haveCandidate {
-			candidate, haveCandidate = domain, true
-			return true
-		}
-		return candidate == domain
-	}
 	// PostgreSQL considers ELSE first for CASE, but only category agreement is
 	// relevant in this closed BOOL/TEXT coercion seam.
-	if fallback != nil && !visit(fallback) {
-		return 0, false
-	}
-	for i := range arms {
-		if !visit(arms[i].Result) {
-			return 0, false
-		}
-	}
+	candidate, haveCandidate, haveTyped := commonCaseDomain(arms, fallback)
 	if !haveCandidate || !haveTyped ||
 		(candidate != ScalarCastBoolean && candidate != ScalarCastText) {
 		return 0, false
@@ -277,29 +281,7 @@ func (e *ScalarExpr) caseResolution() (target ScalarCastTarget, known, typed boo
 		_, _, childTyped := e.Left.caseResolution()
 		return e.Cast, true, e.TypedConstant || childTyped
 	case ScalarCase:
-		var candidate ScalarCastTarget
-		haveCandidate, haveTyped := false, false
-		visit := func(result *ScalarExpr) bool {
-			domain, concrete, resultTyped := result.caseResolution()
-			haveTyped = haveTyped || resultTyped
-			if !concrete {
-				return true
-			}
-			if !haveCandidate {
-				candidate, haveCandidate = domain, true
-				return true
-			}
-			return candidate == domain
-		}
-		if e.Else != nil && !visit(e.Else) {
-			return 0, false, haveTyped
-		}
-		for i := range e.Whens {
-			if !visit(e.Whens[i].Result) {
-				return 0, false, haveTyped
-			}
-		}
-		return candidate, haveCandidate, haveTyped
+		return commonCaseDomain(e.Whens, e.Else)
 	default:
 		return 0, false, false
 	}

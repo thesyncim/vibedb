@@ -296,67 +296,41 @@ func (p *Parser) defaultDocumentAlias(path *PathExpr) string {
 }
 
 func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, error) {
-	target, supported, _ := scalarTypedStringHead(p.tok)
-	head := p.tok
-	p.advance()
-	if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, scalarSelect); matched {
-		if err != nil {
-			return col, err
-		}
-		expr, err := p.continueScalarExpression(fnNode, scalarSelect)
+	_, sc, path, isFunc, isCast, err := p.parseTypedHead(scalarSelect, true, false)
+	if err != nil {
+		return col, err
+	}
+	if isFunc || isCast {
+		expr, err := p.continueScalarExpression(sc, scalarSelect)
 		if err != nil {
 			return col, err
 		}
 		return p.finishScalarResultColumn(col, expr, false)
 	}
-	p.consumeTypedHeadTimestampQualifier(&head)
-	if p.tok.kind != tokString {
-		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
-			return col, err
-		}
-		path, err := p.continuePath(head, true)
+	col.Path = path
+	if scalarContinues(p.tok) {
+		expr, err := p.continueScalarExpression(p.scalarFromColumn(col), scalarSelect)
 		if err != nil {
 			return col, err
 		}
-		if err := p.rejectQualifiedTypedStringPath(head, path); err != nil {
-			return col, err
-		}
-		col.Path = path
-		if scalarContinues(p.tok) {
-			expr, err := p.continueScalarExpression(p.scalarFromColumn(col), scalarSelect)
-			if err != nil {
-				return col, err
-			}
-			col.Path, col.Scalar = nil, expr
-		}
-		if p.booleanContinues() {
-			expr, err := p.continueSelectPredicate(col, col.Scalar)
-			if err != nil {
-				return col, err
-			}
-			col.Path, col.Scalar = nil, expr
-		}
-		alias, err := p.parseColumnAlias(true)
+		col.Path, col.Scalar = nil, expr
+	}
+	if p.booleanContinues() {
+		expr, err := p.continueSelectPredicate(col, col.Scalar)
 		if err != nil {
 			return col, err
 		}
-		col.Alias = alias
-		if alias == "" {
-			col.Alias = p.defaultDocumentAlias(col.Path)
-		}
-		return col, nil
+		col.Path, col.Scalar = nil, expr
 	}
-
-	value, err := p.parseTypedStringAfterHead(head, target, supported)
+	alias, err := p.parseColumnAlias(true)
 	if err != nil {
 		return col, err
 	}
-	cast := p.newTypedStringCast(head, target, value)
-	expr, err := p.continueScalarExpression(cast, scalarSelect)
-	if err != nil {
-		return col, err
+	col.Alias = alias
+	if alias == "" {
+		col.Alias = p.defaultDocumentAlias(col.Path)
 	}
-	return p.finishScalarResultColumn(col, expr, false)
+	return col, nil
 }
 
 func (p *Parser) finishScalarResultColumn(col ResultColumn, expr *ScalarExpr, restorePath bool) (ResultColumn, error) {

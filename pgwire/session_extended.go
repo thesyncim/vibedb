@@ -648,9 +648,28 @@ func (s *session) invalidateRuntimePortals(current *portal) {
 	}
 }
 
-func (s *session) dropPortals(match func(*portal) bool) bool {
+type portalDropMode uint8
+
+const (
+	dropPortalsRuntime portalDropMode = iota
+	dropPortalsOfStmt
+	dropPortalsExceptStmt
+)
+
+func matchDropPortal(p *portal, mode portalDropMode, target *prepared) bool {
+	switch mode {
+	case dropPortalsRuntime:
+		return p.stmt != nil && p.stmt.runtime != nil
+	case dropPortalsOfStmt:
+		return p.stmt == target
+	default:
+		return p.stmt != target
+	}
+}
+
+func (s *session) dropPortals(mode portalDropMode, target *prepared) bool {
 	changed := false
-	if p := s.portals.unnamed; p != nil && match(p) {
+	if p := s.portals.unnamed; p != nil && matchDropPortal(p, mode, target) {
 		s.portals.unnamed = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
@@ -658,7 +677,7 @@ func (s *session) dropPortals(match func(*portal) bool) bool {
 	}
 	if s.portals.namedLen() != 0 {
 		for name, candidate := range s.portals.eachNamed {
-			if !match(candidate) {
+			if !matchDropPortal(candidate, mode, target) {
 				continue
 			}
 			s.portals.deleteNamed(name)
@@ -674,7 +693,7 @@ func (s *session) dropPortals(match func(*portal) bool) bool {
 // transaction boundary. Prepared statements survive; every bound runtime
 // portal and its copied arguments, result formats, snapshot, and cursor do not.
 func (s *session) closeRuntimePortals() {
-	if s.dropPortals(func(p *portal) bool { return p.stmt != nil && p.stmt.runtime != nil }) {
+	if s.dropPortals(dropPortalsRuntime, nil) {
 		_ = s.syncConnMem()
 	}
 }
@@ -700,7 +719,7 @@ func (s *session) releaseStatements() {
 }
 
 func (s *session) deallocateAllStatements(running *prepared) {
-	s.dropPortals(func(p *portal) bool { return p.stmt != running })
+	s.dropPortals(dropPortalsExceptStmt, running)
 	s.releaseStatements()
 	s.dropParked()
 	s.statementBytes = 0

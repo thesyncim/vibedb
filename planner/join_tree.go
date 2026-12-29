@@ -260,12 +260,11 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 	var inSelsBuf [4]float64
 	inSels := inSelsBuf[:0]
 	for _, f := range filters {
+		col, hasCol := lookupTableStatCol(stat, f.Column)
 		path := f.Column
 		if path != "" && path[0] != '/' {
-			if _, ok := stat.Column(path); !ok {
-				if _, okSlash := stat.Column("/" + path); okSlash {
-					path = "/" + path
-				}
+			if _, ok := stat.Column(path); !ok && hasCol {
+				path = "/" + path
 			}
 		}
 		if f.Op == JoinFilterIn {
@@ -279,7 +278,7 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 					return 0
 				}
 			}
-			if col, ok := stat.Column(path); ok {
+			if hasCol {
 				nonNull := max(0.0, 1.0-col.NullFraction())
 				ndv := max(1.0, col.Distinct().Value)
 				inSels = append(inSels, clampSelectivity(k*nonNull/ndv, 1.0/max(base, 1.0), nonNull))

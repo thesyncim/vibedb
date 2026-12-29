@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -389,8 +388,8 @@ func parseSettingSelectMode(
 			return nil, 0, false, nil
 		}
 		for {
-			arg, dollar, q, ok := s.parseSettingArg(&nextPositional)
-			if !ok {
+			arg, dollar, q, err := s.parseScalarCallArg(&nextPositional, true)
+			if err != nil {
 				if allowFallback {
 					return nil, 0, false, nil
 				}
@@ -433,50 +432,6 @@ func parseSettingSelectMode(
 		return nil, 0, true, errMixedPlaceholders
 	}
 	return calls, wireParams, true, nil
-}
-
-// parseSettingArg reads one argument: a string literal, NULL, TRUE, FALSE,
-// $n or ?, with an optional string cast.
-func (s *scanner) parseSettingArg(nextPositional *int) (arg pgNotifyArg, dollar, q, ok bool) {
-	s.skip()
-	if s.cancelErr != nil || s.pos >= len(s.src) {
-		return pgNotifyArg{}, false, false, false
-	}
-	switch c := s.src[s.pos]; {
-	case c == '\'':
-		lit, ok := s.quoted()
-		if !ok {
-			return pgNotifyArg{}, false, false, false
-		}
-		arg = pgNotifyArg{literal: lit}
-	case c == '$':
-		s.pos++
-		num, ok := s.number()
-		idx, err := strconv.Atoi(num)
-		if !ok || err != nil || idx <= 0 || idx > maxParameters {
-			return pgNotifyArg{}, false, false, false
-		}
-		arg, dollar = pgNotifyArg{isParam: true, param: idx}, true
-	case c == '?':
-		s.pos++
-		*nextPositional++
-		arg, q = pgNotifyArg{isParam: true, param: *nextPositional}, true
-	default:
-		switch w := s.word(); {
-		case eqFoldASCIIUpper(w, "NULL"):
-			arg = pgNotifyArg{isNull: true}
-		case eqFoldASCIIUpper(w, "TRUE"):
-			arg = pgNotifyArg{literal: "true"}
-		case eqFoldASCIIUpper(w, "FALSE"):
-			arg = pgNotifyArg{literal: "false"}
-		default:
-			return pgNotifyArg{}, false, false, false
-		}
-	}
-	if err := s.skipOptionalPGNotifyCast(); err != nil {
-		return pgNotifyArg{}, false, false, false
-	}
-	return arg, dollar, q, true
 }
 
 // executeSettingSelect evaluates a set_config / current_setting list left to

@@ -696,7 +696,7 @@ func (sink *sqlNormSink) scan(raw string) {
 		}
 
 		// Identifier or keyword character
-		if isIdentChar(c) {
+		if shapeWordByte(c) {
 			flushSpace()
 			sink.writeByte(c)
 			i++
@@ -712,10 +712,6 @@ func (sink *sqlNormSink) scan(raw string) {
 	}
 }
 
-func isIdentChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
-}
-
 func matchDollarQuoteTag(s string, pos int) (int, bool) {
 	n := len(s)
 	if pos >= n || s[pos] != '$' {
@@ -729,7 +725,7 @@ func matchDollarQuoteTag(s string, pos int) (int, bool) {
 		return 0, false
 	}
 	j++
-	for j < n && isIdentChar(s[j]) {
+	for j < n && shapeWordByte(s[j]) {
 		j++
 	}
 	if j < n && s[j] == '$' {

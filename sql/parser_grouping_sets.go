@@ -693,60 +693,13 @@ func (p *Parser) validateGroupingFuncs(union []groupingKey) error {
 }
 
 func (p *Parser) validateGroupingInExpr(e *Expr, union []groupingKey) error {
-	if e == nil {
-		return nil
-	}
-	if err := p.validateGroupingInScalar(e.ScalarLeft, union); err != nil {
-		return err
-	}
-	if err := p.validateGroupingInScalar(e.ScalarRight, union); err != nil {
-		return err
-	}
-	for _, kid := range e.Kids {
-		if err := p.validateGroupingInExpr(kid, union); err != nil {
-			return err
-		}
-	}
-	return nil
+	c := exprChecker{p: p, mode: exprWalkGrouping, union: union}
+	return c.expr(e)
 }
 
 func (p *Parser) validateGroupingInScalar(e *ScalarExpr, union []groupingKey) error {
-	if e == nil {
-		return nil
-	}
-	if isGroupingFunc(e) {
-		for i := range e.Whens {
-			arg := e.Whens[i].Result
-			if !p.isGroupingArgValid(arg, union) {
-				return p.errAt(e.Whens[i].Pos, "arguments to GROUPING must be grouping expressions of the associated query level")
-			}
-		}
-		return nil
-	}
-	if e.Kind == ScalarAggregate {
-		return nil
-	}
-	if err := p.validateGroupingInScalar(e.Left, union); err != nil {
-		return err
-	}
-	if err := p.validateGroupingInScalar(e.Right, union); err != nil {
-		return err
-	}
-	if err := p.validateGroupingInScalar(e.Else, union); err != nil {
-		return err
-	}
-	for i := range e.Whens {
-		if err := p.validateGroupingInScalar(e.Whens[i].Match, union); err != nil {
-			return err
-		}
-		if err := p.validateGroupingInScalar(e.Whens[i].Result, union); err != nil {
-			return err
-		}
-		if err := p.validateGroupingInExpr(e.Whens[i].Predicate, union); err != nil {
-			return err
-		}
-	}
-	return nil
+	c := exprChecker{p: p, mode: exprWalkGrouping, union: union}
+	return c.scalar(e)
 }
 
 func (p *Parser) isGroupingArgValid(arg *ScalarExpr, union []groupingKey) bool {

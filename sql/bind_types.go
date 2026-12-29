@@ -421,6 +421,16 @@ func (b *typeBinder) pathType(owner *SelectStmt, source int, segments []Segment,
 // declared SQL array column (e.g. tags[1], matrix[1][2]) into ScalarSubscript
 // nodes so evaluation uses 1-based indexing and returns NULL out of bounds.
 // Untyped JSON paths and json/jsonb columns stay untouched (0-based).
+func (b *typeBinder) rootPathType(owner *SelectStmt, p *PathExpr, end int) SQLType {
+	if owner == nil {
+		if b.fallbackTable == "" {
+			return SQLTypeUnknown
+		}
+		return b.columnType(b.fallbackTable, p.Segments[:end])
+	}
+	return b.relationPath(owner, p.Source, p.Segments[:end])
+}
+
 func (b *typeBinder) arraySubscriptScalar(owner *SelectStmt, p *PathExpr) *ScalarExpr {
 	if p == nil || !p.JSONStep || len(p.Segments) < 2 || p.Segments[0].IsIndex {
 		return nil
@@ -440,16 +450,7 @@ func (b *typeBinder) arraySubscriptScalar(owner *SelectStmt, p *PathExpr) *Scala
 			return nil
 		}
 	}
-	var rootType SQLType
-	if owner == nil {
-		if b.fallbackTable == "" {
-			return nil
-		}
-		rootType = b.columnType(b.fallbackTable, p.Segments[:firstIdx])
-	} else {
-		rootType = b.relationPath(owner, p.Source, p.Segments[:firstIdx])
-	}
-	if rootType != SQLTypeArray {
+	if b.rootPathType(owner, p, firstIdx) != SQLTypeArray {
 		return nil
 	}
 	root := &PathExpr{
@@ -496,15 +497,7 @@ func (b *typeBinder) jsonExtractScalar(owner *SelectStmt, p *PathExpr, asText bo
 	if p == nil || len(p.Segments) < 2 || p.Segments[0].IsIndex {
 		return nil
 	}
-	var rootType SQLType
-	if owner == nil {
-		if b.fallbackTable == "" {
-			return nil
-		}
-		rootType = b.columnType(b.fallbackTable, p.Segments[:1])
-	} else {
-		rootType = b.relationPath(owner, p.Source, p.Segments[:1])
-	}
+	rootType := b.rootPathType(owner, p, 1)
 	if rootType != SQLTypeJSON && rootType != SQLTypeJSONB {
 		return nil
 	}

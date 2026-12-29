@@ -1,7 +1,6 @@
 package planner
 
 import (
-	"context"
 	"encoding/binary"
 	"fmt"
 	"github.com/thesyncim/vibekit/crc32c"
@@ -232,8 +231,7 @@ func UnmarshalPartitionAnalysis(data []byte) (*PartitionAnalysis, error) {
 	if d.bad {
 		return invalid()
 	}
-	a, err := AnalyzePartition(context.Background(), generation, table, partition, paths, groups,
-		func(func(StatisticsRow, error) bool) {}, opts)
+	a, err := newPartitionAnalysis(generation, table, partition, paths, groups, opts, true)
 	if err != nil {
 		return invalid()
 	}
@@ -305,7 +303,6 @@ func (a *PartitionAnalysis) MatchesDefinition(generation uint64, table, partitio
 	if a == nil {
 		return false
 	}
-	want, err := AnalyzePartition(context.Background(), generation, table, partition, paths, groups,
-		func(func(StatisticsRow, error) bool) {}, opts)
+	want, err := newPartitionAnalysis(generation, table, partition, paths, groups, opts, false)
 	return err == nil && a.generation == want.generation && a.table == want.table && a.partition == want.partition && a.options == want.options && slices.Equal(a.paths, want.paths) && slices.EqualFunc(a.groups, want.groups, slices.Equal[[]string])
 }

@@ -207,21 +207,7 @@ func (p *Parser) skipFunctionSignatureParens() error {
 					p.advance()
 				}
 			}
-			// Optional parameter name before type (e.g. `input_text text` or `raw_kind public.citext`).
-			firstTok := p.tok
-			peek := p.lx
-			nextTok := peek.next()
-			isNamed := (firstTok.kind == tokIdent || firstTok.kind == tokQuotedIdent) &&
-				nextTok.kind == tokIdent &&
-				!tokenTextEqual(nextTok, "PRECISION") &&
-				!tokenTextEqual(nextTok, "VARYING") &&
-				!tokenTextEqual(nextTok, "WITH") &&
-				!tokenTextEqual(nextTok, "WITHOUT") &&
-				!tokenTextEqual(firstTok, "DOUBLE") &&
-				!tokenTextEqual(firstTok, "CHARACTER")
-			if isNamed {
-				p.advance()
-			}
+			p.skipOptionalParamName(false)
 			if _, err := p.parseFunctionTypeName(); err != nil {
 				return err
 			}

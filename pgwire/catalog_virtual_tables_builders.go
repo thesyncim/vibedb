@@ -247,30 +247,17 @@ func sameColumnSet(a, b []string) bool {
 }
 
 func buildTableNameIndex(tables []sqldriver.TableInfo) *bytemap.Table[uint32] {
-	if len(tables) <= catalogMetaIndexThreshold {
-		return nil
-	}
-	idx := bytemap.NewTable[uint32](len(tables))
-	for i := range tables {
-		idx.PutString(tables[i].Name, uint32(i))
-	}
+	var idx *bytemap.Table[uint32]
+	ensureSliceIdx(tables, &idx, tableInfoName)
 	return idx
 }
 
 func lookupTableInfoByName(tables []sqldriver.TableInfo, idx *bytemap.Table[uint32], name string) (sqldriver.TableInfo, bool) {
-	if idx != nil {
-		i, ok := idx.GetString(name)
-		if !ok {
-			return sqldriver.TableInfo{}, false
-		}
-		return tables[i], true
+	i, ok := findIndexed(tables, idx, name, tableInfoName)
+	if !ok {
+		return sqldriver.TableInfo{}, false
 	}
-	for i := range tables {
-		if tables[i].Name == name {
-			return tables[i], true
-		}
-	}
-	return sqldriver.TableInfo{}, false
+	return tables[i], true
 }
 
 func resolveReferencedUniqueConstraint(

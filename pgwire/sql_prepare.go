@@ -89,30 +89,17 @@ func parseSQLStatementName(s *scanner, cmd string) (string, error) {
 	}
 	var name string
 	if s.src[s.pos] == '"' {
-		s.pos++
-		var stack [128]byte
-		buf, closed := stack[:0], false
-		for s.pos < len(s.src) {
-			if s.canceledAt(s.pos) {
+		var ok bool
+		name, ok = s.readDoubleQuoted()
+		if !ok {
+			if s.cancelErr != nil {
 				return "", s.cancelErr
 			}
-			c := s.src[s.pos]
-			s.pos++
-			if c == '"' {
-				if s.pos < len(s.src) && s.src[s.pos] == '"' {
-					buf = append(buf, '"')
-					s.pos++
-					continue
-				}
-				closed = true
-				break
-			}
-			buf = append(buf, c)
-		}
-		if !closed || len(buf) == 0 {
 			return "", newError(sqlstateSyntaxError, "malformed quoted statement name in "+cmd)
 		}
-		name = string(buf)
+		if len(name) == 0 {
+			return "", newError(sqlstateSyntaxError, "malformed quoted statement name in "+cmd)
+		}
 	} else {
 		tok := s.word()
 		if tok == "" {
@@ -760,48 +747,11 @@ func (s *session) executeSQLPrepare(cmd *sqlPrepareCommand) error {
 	if s.statements.namedLen() >= maxStatements {
 		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf("this connection already holds %d prepared statements", maxStatements))
 	}
-	charge := preparedChargeAdd(preparedInputCharge(cmd.name, cmd.query, len(cmd.paramOIDs)), len(cmd.fullSQL))
-	if s.statementBytes+charge > maxPreparedInputBytes {
-		s.dropParked()
-	}
-	retained := s.statementBytes + charge
-	if charge > maxPreparedInputBytes || retained > maxPreparedInputBytes {
-		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
-			"prepared statements on one connection may retain at most %d bytes", maxPreparedInputBytes))
-	}
-	ownedName, ownedQuery, err := ownPreparedTextCancelable(cmd.name, cmd.query, s.cancelCheck)
-	if err != nil {
-		return asPGErrorIn(err, cmd.query)
-	}
-	stmt, err := s.prepare(ownedName, ownedQuery, cmd.paramOIDs)
+	stmt, retained, err := s.admitPreparedStatement(cmd.name, cmd.query, cmd.paramOIDs, len(cmd.fullSQL), 0, sqlstateSyntaxError, false)
 	if err != nil {
 		return err
 	}
-	if len(cmd.paramOIDs) > stmt.wireParams {
-		stmt.release()
-		return newError(sqlstateSyntaxError, fmt.Sprintf(
-			"PREPARE declares %d parameter types, but the statement has %d parameters",
-			len(cmd.paramOIDs), stmt.wireParams))
-	}
-	derivedCharge := stmt.derivedCharge()
-	if parked := s.statementBytes; retained > maxPreparedInputBytes-derivedCharge && s.dropParked() {
-		retained -= parked - s.statementBytes
-	}
-	if derivedCharge > maxPreparedInputBytes-charge || retained > maxPreparedInputBytes-derivedCharge {
-		stmt.release()
-		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
-			"prepared statements on one connection may retain at most %d bytes", maxPreparedInputBytes))
-	}
-	charge += derivedCharge
-	retained += derivedCharge
-	stmt.retainedBytes = charge
-	if len(cmd.paramOIDs) != 0 {
-		stmt.paramOIDs = append([]int32(nil), cmd.paramOIDs...)
-	}
-	if err := stmt.validateDeclaredParamOIDs(); err != nil {
-		stmt.release()
-		return err
-	}
+	ownedName := stmt.name
 	stmt.fromSQL, stmt.prepareSQL, stmt.prepareTime = true, strings.Clone(cmd.fullSQL), time.Now().UTC()
 	added := retained - s.statementBytes
 	s.statementBytes = retained

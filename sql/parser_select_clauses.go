@@ -363,25 +363,36 @@ func (p *Parser) parseOrderTerm(
 			term.Scalar = expression
 		}
 	}
-	switch {
-	case p.acceptKeyword(kwAsc):
-	case p.acceptKeyword(kwDesc):
-		term.Desc = true
+	desc, nulls, err := p.parseOrderDirection(&p.tok, p.advance)
+	if err != nil {
+		return term, err
 	}
-	switch {
-	case p.acceptKeyword(kwNulls):
-		switch {
-		case p.acceptKeyword(kwFirst):
-			term.Nulls = WindowNullsFirst
-		case p.acceptKeyword(kwLast):
-			term.Nulls = WindowNullsLast
-		default:
-			return term, p.errHere("expected FIRST or LAST after NULLS")
-		}
-	case p.atKeyword(kwCollate):
-		return term, p.errHere("COLLATE is not supported: strings compare by decoded content")
-	}
+	term.Desc, term.Nulls = desc, nulls
 	return term, nil
+}
+
+func (p *Parser) parseOrderDirection(tok *token, advance func()) (desc bool, nulls WindowNullOrder, err error) {
+	if tok.kind == tokIdent && tok.kw == kwAsc {
+		advance()
+	} else if tok.kind == tokIdent && tok.kw == kwDesc {
+		desc = true
+		advance()
+	}
+	if tok.kind == tokIdent && tok.kw == kwNulls {
+		advance()
+		if tok.kind == tokIdent && tok.kw == kwFirst {
+			nulls = WindowNullsFirst
+		} else if tok.kind == tokIdent && tok.kw == kwLast {
+			nulls = WindowNullsLast
+		} else {
+			return false, 0, p.errfAt(tok.pos, "expected FIRST or LAST after NULLS")
+		}
+		advance()
+	}
+	if tok.kind == tokIdent && tok.kw == kwCollate {
+		return false, 0, p.errfAt(tok.pos, "COLLATE is not supported: strings compare by decoded content")
+	}
+	return desc, nulls, nil
 }
 
 func (p *Parser) selectOutputArityDeferred() (bool, error) {
@@ -511,61 +522,80 @@ func (p *Parser) parseLockingClause() error {
 }
 
 func (p *Parser) parseLimitOffset() error {
-	seenLimit := p.out.Limit != nil
-	for i := 0; i < 2; i++ {
-		switch {
-		case p.atKeyword(kwLimit):
-			if seenLimit {
-				return p.errHere("LIMIT is given twice")
-			}
-			seenLimit = true
-			p.advance()
-			if p.acceptKeyword(kwAll) {
-				// PostgreSQL LIMIT ALL means unbounded.
-				continue
-			}
-			op, err := p.parseRowCount("LIMIT")
-			if err != nil {
-				return err
-			}
-			p.out.Limit = op
-		case p.atKeyword(kwOffset):
-			if p.out.Offset != nil {
-				return p.errHere("OFFSET is given twice")
-			}
-			p.advance()
-			op, err := p.parseRowCount("OFFSET")
-			if err != nil {
-				return err
-			}
-			p.out.Offset = op
-			if tokenTextEqual(p.tok, "ROW") || tokenTextEqual(p.tok, "ROWS") {
-				p.advance()
-			}
-		case p.atKeyword(kwFetch):
-			if seenLimit {
-				return p.errHere("LIMIT/FETCH is given twice")
-			}
-			seenLimit = true
-			op, withTies, err := p.parseFetch(&p.tok, p.advance, p.parseRowCount)
-			if err != nil {
-				return err
-			}
-			if withTies {
-				if len(p.out.OrderBy) == 0 {
-					return p.errAt(op.Pos, "FETCH ... WITH TIES requires an ORDER BY clause")
-				}
-				if p.out.Extensions == nil {
-					p.out.Extensions = &SelectExtensions{}
-				}
-				p.out.Extensions.FetchWithTies = true
-			}
-			p.out.Limit = op
-		default:
-			return nil
+	limit, offset, withTies, err := p.parseLimitOffsetTail(&p.tok, p.advance, p.parseRowCount, p.out.Limit, p.out.Offset, len(p.out.OrderBy) > 0, 2)
+	if err != nil {
+		return err
+	}
+	p.out.Limit, p.out.Offset = limit, offset
+	if withTies {
+		if p.out.Extensions == nil {
+			p.out.Extensions = &SelectExtensions{}
 		}
+		p.out.Extensions.FetchWithTies = true
 	}
 	return nil
+}
+
+func (p *Parser) parseLimitOffsetTail(
+	tok *token, advance func(), count func(string) (*Operand, error),
+	limit, offset *Operand, hasOrderBy bool, maxIter int,
+) (*Operand, *Operand, bool, error) {
+	seenLimit := limit != nil
+	withTies := false
+	for i := 0; maxIter <= 0 || i < maxIter; i++ {
+		if tok.kind != tokIdent {
+			break
+		}
+		switch tok.kw {
+		case kwLimit:
+			if seenLimit {
+				return nil, nil, false, p.errfAt(tok.pos, "LIMIT is given twice")
+			}
+			seenLimit = true
+			advance()
+			if tok.kind == tokIdent && tok.kw == kwAll {
+				advance()
+				continue
+			}
+			op, err := count("LIMIT")
+			if err != nil {
+				return nil, nil, false, err
+			}
+			limit = op
+		case kwOffset:
+			if offset != nil {
+				return nil, nil, false, p.errfAt(tok.pos, "OFFSET is given twice")
+			}
+			advance()
+			op, err := count("OFFSET")
+			if err != nil {
+				return nil, nil, false, err
+			}
+			offset = op
+			if tokenTextEqual(*tok, "ROW") || tokenTextEqual(*tok, "ROWS") {
+				advance()
+			}
+		case kwFetch:
+			if seenLimit {
+				return nil, nil, false, p.errfAt(tok.pos, "LIMIT/FETCH is given twice")
+			}
+			seenLimit = true
+			op, ties, err := p.parseFetch(tok, advance, count)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if ties {
+				if !hasOrderBy {
+					return nil, nil, false, p.errAt(op.Pos, "FETCH ... WITH TIES requires an ORDER BY clause")
+				}
+				withTies = true
+			}
+			limit = op
+		default:
+			return limit, offset, withTies, nil
+		}
+	}
+	return limit, offset, withTies, nil
 }
 
 // parseFetch shares the FETCH grammar between ordinary SELECT and set
@@ -611,22 +641,37 @@ func (p *Parser) parseFetch(tok *token, advance func(), count func(string) (*Ope
 // parseRowCount parses a LIMIT or OFFSET count: a non-negative integer literal
 // or a placeholder.
 func (p *Parser) parseRowCount(clause string) (*Operand, error) {
-	if p.tok.kind == tokParam {
-		return p.parseOperandInto()
+	return p.parseRowCountAt(&p.tok, p.advance, nil, clause)
+}
+
+func (p *Parser) parseRowCountAt(tok *token, advance func(), params *int, clause string) (*Operand, error) {
+	pos := tok.pos
+	if tok.kind == tokParam {
+		if params == nil {
+			return p.parseOperandInto()
+		}
+		if *params >= maxParams {
+			return nil, p.errfAt(pos, "a statement may hold at most %d placeholders", maxParams)
+		}
+		op := p.ops.one()
+		*op = Operand{Kind: OperandParam, Ordinal: *params, Pos: pos}
+		*params++
+		advance()
+		return op, nil
 	}
-	if p.tok.kind != tokNumber {
-		return nil, p.errfHere("expected a non-negative integer or '?' after %s", clause)
+	if tok.kind != tokNumber {
+		return nil, p.errfAt(pos, "expected a non-negative integer or '?' after %s", clause)
 	}
-	text := p.tok.text
+	text := tok.text
 	if _, err := strconv.ParseInt(text, 10, 64); err != nil {
-		return nil, p.errfHere("%s must be a non-negative whole number that fits in 64 bits", clause)
+		return nil, p.errfAt(pos, "%s must be a non-negative whole number that fits in 64 bits", clause)
 	}
 	if text[0] == '-' {
-		return nil, p.errfHere("%s must not be negative", clause)
+		return nil, p.errfAt(pos, "%s must not be negative", clause)
 	}
 	op := p.ops.one()
-	*op = Operand{Kind: OperandNumber, Text: p.internString(text), Pos: p.tok.pos}
-	p.advance()
+	*op = Operand{Kind: OperandNumber, Text: p.internString(text), Pos: pos}
+	advance()
 	return op, nil
 }
 

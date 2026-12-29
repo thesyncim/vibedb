@@ -612,7 +612,7 @@ func bindTextByteaHex(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (an
 		case b >= 'A' && b <= 'F':
 			canonical = false
 			hexCount++
-		case isPGWhitespace(b):
+		case isSQLSpace(b):
 			canonical = false
 		default:
 			return nil, newError(sqlstateInvalidTextRepresentation,
@@ -631,7 +631,7 @@ func bindTextByteaHex(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (an
 	decoded := append(*decodeStore, '\\', 'x')
 	for i := 2; i < len(raw); i++ {
 		b := raw[i]
-		if isPGWhitespace(b) {
+		if isSQLSpace(b) {
 			continue
 		}
 		if b >= 'A' && b <= 'F' {
@@ -851,17 +851,13 @@ func isCanonicalLowerUUID(raw []byte) bool {
 	return true
 }
 
-func isPGWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
-}
-
 func trimASCII[S ~[]byte | ~string](raw S) S {
 	start := 0
-	for start < len(raw) && isPGWhitespace(raw[start]) {
+	for start < len(raw) && isSQLSpace(raw[start]) {
 		start++
 	}
 	end := len(raw)
-	for end > start && isPGWhitespace(raw[end-1]) {
+	for end > start && isSQLSpace(raw[end-1]) {
 		end--
 	}
 	return raw[start:end]

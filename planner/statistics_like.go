@@ -55,16 +55,7 @@ func (s ColumnStatistic) LikeSelectivityEstimate(pattern string) Estimate {
 	mcvSum = min(nonNull, mcvSum)
 
 	if kind == likePatternPrefix && entry.histCount > 0 {
-		if canonLo, err := CanonicalStatisticString(literal); err == nil {
-			nextPref, hasHi := nextLexicographicPrefix(literal)
-			canonHi := ""
-			if hasHi {
-				if ch, errHi := CanonicalStatisticString(nextPref); errHi == nil {
-					canonHi = ch
-				} else {
-					hasHi = false
-				}
-			}
+		if canonLo, hasHi, canonHi, ok := likePrefixRange(literal); ok {
 			bounds := scalarRange{hasLo: true, loVal: canonLo, loInc: true, hasHi: hasHi, hiVal: canonHi}
 			histEst := bounds.estimate(s, true)
 			// Never underestimate below exact matching MCV mass.

@@ -231,16 +231,7 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 		}
 	}
 
-	if usingPending {
-		if off == len(d.pending) {
-			d.pending = d.pending[:0]
-		} else if off > 0 {
-			rem := copy(d.pending, d.pending[off:])
-			d.pending = d.pending[:rem]
-		}
-	} else if off < len(chunk) {
-		d.pending = append(d.pending[:0], chunk[off:]...)
-	}
+	compactPending(&d.pending, usingPending, chunk, off)
 	return nil
 }
 
@@ -314,6 +305,47 @@ func decodeCopyBinaryBool(raw []byte) (bool, error) {
 	return raw[0] != 0, nil
 }
 
+// appendCopyBinaryBytes decodes one non-null byte/text-represented binary COPY
+// field into dst, returning the appended slice and whether the payload is JSON.
+func appendCopyBinaryBytes(dst, raw []byte, kind copyBinaryKind, tsCache *pgTimestampCache) ([]byte, bool, error) {
+	switch kind {
+	case copyBinBytea:
+		var bs boundValueSlot
+		if _, err := bindBinaryBytea(raw, &bs, &dst); err != nil {
+			return dst, false, err
+		}
+		return dst, false, nil
+	case copyBinUUID:
+		var bs boundValueSlot
+		if _, err := bindBinaryUUID(raw, &bs, &dst); err != nil {
+			return dst, false, err
+		}
+		return dst, false, nil
+	case copyBinDate:
+		decoded, err := appendPGDateDaysDirect(dst, raw)
+		return decoded, false, err
+	case copyBinTimestamp, copyBinTimestamptz:
+		decoded, err := appendPGTimestampMicrosCached(dst, raw, kind == copyBinTimestamptz, tsCache)
+		return decoded, false, err
+	case copyBinJSON:
+		if vibejson.Validate(raw) != nil {
+			return dst, false, newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type json")
+		}
+		return append(dst, raw...), true, nil
+	case copyBinJSONB:
+		if len(raw) < 1 || raw[0] != copyBinaryJSONBVer {
+			return dst, false, newError(sqlstateCopyDataException, "unsupported jsonb version number in COPY binary data")
+		}
+		payload := raw[1:]
+		if vibejson.Validate(payload) != nil {
+			return dst, false, newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type jsonb")
+		}
+		return append(dst, payload...), true, nil
+	default:
+		return append(dst, raw...), false, nil
+	}
+}
+
 // convertCopyBinaryFieldSlot decodes one non-null PG binary COPY field into
 // slot (appending any retained decoded text bytes into arena).
 func convertCopyBinaryFieldSlot(raw []byte, kind copyBinaryKind, slot *copyValueSlot, arena *[]byte) (any, error) {
@@ -339,75 +371,23 @@ func convertCopyBinaryFieldSlot(raw []byte, kind copyBinaryKind, slot *copyValue
 		}
 		slot.boolean = b
 		return &slot.boolean, nil
-	case copyBinBytea:
-		var bs boundValueSlot
-		if _, err := bindBinaryBytea(raw, &bs, arena); err != nil {
-			return nil, err
-		}
-		slot.str = bs.text
-		return &slot.str, nil
-	case copyBinUUID:
-		var bs boundValueSlot
-		if _, err := bindBinaryUUID(raw, &bs, arena); err != nil {
-			return nil, err
-		}
-		slot.str = bs.text
-		return &slot.str, nil
-	case copyBinDate:
-		start := len(*arena)
-		decoded, err := appendPGDateDaysDirect(*arena, raw)
-		if err != nil {
-			return nil, err
-		}
-		*arena = decoded
-		slot.str = byteview.String(decoded[start:len(decoded):len(decoded)])
-		return &slot.str, nil
-	case copyBinTimestamp:
-		start := len(*arena)
-		decoded, err := appendPGTimestampMicrosDirect(*arena, raw, false)
-		if err != nil {
-			return nil, err
-		}
-		*arena = decoded
-		slot.str = byteview.String(decoded[start:len(decoded):len(decoded)])
-		return &slot.str, nil
-	case copyBinTimestamptz:
-		start := len(*arena)
-		decoded, err := appendPGTimestampMicrosDirect(*arena, raw, true)
-		if err != nil {
-			return nil, err
-		}
-		*arena = decoded
-		slot.str = byteview.String(decoded[start:len(decoded):len(decoded)])
-		return &slot.str, nil
-	case copyBinJSON:
-		if vibejson.Validate(raw) != nil {
-			return nil, newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type json")
-		}
-		start := len(*arena)
-		*arena = append(*arena, raw...)
-		return vibejson.RawValue{Src: (*arena)[start:len(*arena):len(*arena)]}, nil
-	case copyBinJSONB:
-		if len(raw) < 1 || raw[0] != copyBinaryJSONBVer {
-			return nil, newError(sqlstateCopyDataException, "unsupported jsonb version number in COPY binary data")
-		}
-		payload := raw[1:]
-		if vibejson.Validate(payload) != nil {
-			return nil, newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type jsonb")
-		}
-		start := len(*arena)
-		*arena = append(*arena, payload...)
-		return vibejson.RawValue{Src: (*arena)[start:len(*arena):len(*arena)]}, nil
-	default:
-		if len(raw) == 0 {
-			slot.str = ""
-			return &slot.str, nil
-		}
-		start := len(*arena)
-		*arena = append(*arena, raw...)
-		slot.str = byteview.String((*arena)[start:len(*arena):len(*arena)])
-		return &slot.str, nil
 	}
+	start := len(*arena)
+	decoded, isJSON, err := appendCopyBinaryBytes(*arena, raw, kind, nil)
+	if err != nil {
+		return nil, err
+	}
+	*arena = decoded
+	slice := decoded[start:len(decoded):len(decoded)]
+	if isJSON {
+		return vibejson.RawValue{Src: slice}, nil
+	}
+	if len(slice) == 0 {
+		slot.str = ""
+	} else {
+		slot.str = byteview.String(slice)
+	}
+	return &slot.str, nil
 }
 
 func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryKind) ([]byte, []byte, error) {

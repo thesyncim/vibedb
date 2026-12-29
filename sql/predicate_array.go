@@ -22,23 +22,7 @@ func (p *Parser) consumeArrayCastType() (typeName string, castPos int, err error
 	typeName = p.tok.text
 	castPos = p.tok.pos
 	p.advance()
-	// Consume optional multi-word SQL type tails (e.g. double precision,
-	// character varying, timestamp with/without time zone).
-	if equalFoldASCII(typeName, "double") && p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "precision") {
-		p.advance()
-	} else if equalFoldASCII(typeName, "character") && p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "varying") {
-		typeName = "varchar"
-		p.advance()
-	} else if (equalFoldASCII(typeName, "timestamp") || equalFoldASCII(typeName, "time")) &&
-		p.tok.kind == tokIdent && (equalFoldASCII(p.tok.text, "with") || equalFoldASCII(p.tok.text, "without")) {
-		p.advance()
-		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "time") {
-			p.advance()
-		}
-		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "zone") {
-			p.advance()
-		}
-	}
+	typeName = p.consumeRoutineTypeTail(typeName, false)
 	// Optional type length/precision modifier: varchar(64), numeric(10,2).
 	if p.tok.kind == tokLParen {
 		p.advance()

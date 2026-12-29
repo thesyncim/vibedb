@@ -197,35 +197,59 @@ func (s *session) prepare(
 		return nil, s.backendError(err, text)
 	}
 	p := &prepared{name: name, sql: text, kind: kind}
+	if done, err := s.prepareProtocolCommand(p, kind, reason, text, declaredOIDs); err != nil {
+		return nil, err
+	} else if done {
+		return p, nil
+	}
+	// A SELECT tries pg_notify() and the compatibility shim before the stored-row front end.
+	if kind == kindSelect {
+		if done, err := s.prepareSelectShim(p, text); err != nil {
+			return nil, err
+		} else if done {
+			return p, nil
+		}
+	}
+	return s.prepareRuntimeStmt(p, text, declaredOIDs)
+}
+
+func (s *session) prepareProtocolCommand(
+	p *prepared,
+	kind statementKind,
+	reason string,
+	text string,
+	declaredOIDs []int32,
+) (bool, error) {
 	switch kind {
 	case kindEmpty:
-		return p, nil
+		return true, nil
 
 	case kindCatalogSQL:
+		return false, nil
 
 	case kindBegin, kindCommit, kindRollback:
 		mode, err := parseTransactionCommandCancelable(text, kind, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.txMode = mode
 		p.tag = statementCommandTag[kind]
-		return p, nil
+		return true, nil
 
 	case kindSavepoint, kindReleaseSavepoint, kindRollbackToSavepoint:
 		name, err := parseSavepointCommandCancelable(text, kind, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.savepointName = name
 		p.tag = statementCommandTag[kind]
-		return p, nil
+		return true, nil
 
 	case kindUnknown:
 		if reason != "" {
-			return nil, newError(sqlstateSyntaxError, reason)
+			return false, newError(sqlstateSyntaxError, reason)
 		}
-		return nil, newError(sqlstateSyntaxError,
+		return false, newError(sqlstateSyntaxError,
 			"this statement does not begin with a keyword this server recognizes").
 			withHint("the SQL surface is SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, " +
 				"CREATE INDEX, transactions, savepoints, SET, RESET, SHOW, and DISCARD")
@@ -239,28 +263,28 @@ func (s *session) prepare(
 			cmd, err = parseResetCancelable(text, s.cancelCheck)
 		}
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		if converted, ok, err := transactionParameterSet(cmd); err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		} else if ok {
 			cmd = converted
 		}
 		if !cmd.all && cmd.transaction == nil {
 			if _, err := resolveSettable(cmd.name); err != nil {
-				return nil, err
+				return false, err
 			}
 		}
 		p.set, p.tag = cmd, "SET"
 		if kind == kindReset {
 			p.tag = "RESET"
 		}
-		return p, nil
+		return true, nil
 
 	case kindShow:
 		name, err := parseShowCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		if setting, err := resolveSetting(name); err == nil && setting.class == settingCustom {
 			// A placeholder's value, and whether it exists at all, is read
@@ -269,46 +293,46 @@ func (s *session) prepare(
 			p.showTransaction = setting.name
 			p.fixed = &fixedResult{cols: textCols(setting.name), tag: "SHOW"}
 			p.cols, p.tag = p.fixed.cols, p.fixed.tag
-			return p, nil
+			return true, nil
 		}
 		fixed, err := s.showResult(name)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
 		if isTransactionShowParameter(name) {
 			p.showTransaction = asciiLowerIfUpper(name)
 		}
-		return p, nil
+		return true, nil
 
 	case kindDiscard:
 		if err := parseDiscardCancelable(text, s.cancelCheck); err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.tag = "DISCARD"
-		return p, nil
+		return true, nil
 
 	case kindPrepare:
 		cmd, err := parseSQLPrepareCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.sqlPrepare = cmd
 		p.tag = "PREPARE"
-		return p, nil
+		return true, nil
 
 	case kindExecute:
 		cmd, err := parseSQLExecuteCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.sqlExecute = cmd
-		return p, nil
+		return true, nil
 
 	case kindDeallocate:
 		name, all, err := parseDeallocateCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.deallocateName = name
 		p.deallocateAll = all
@@ -317,20 +341,20 @@ func (s *session) prepare(
 		} else {
 			p.tag = "DEALLOCATE"
 		}
-		return p, nil
+		return true, nil
 
 	case kindDeclare:
 		cmd, err := parseDeclareCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		inner, err := s.prepare("", cmd.query, declaredOIDs)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		if inner.fixed == nil && (inner.runtime == nil || !inner.runtime.ReturnsRows()) {
 			inner.release()
-			return nil, newError(sqlstateSyntaxError, "DECLARE CURSOR query must return rows")
+			return false, newError(sqlstateSyntaxError, "DECLARE CURSOR query must return rows")
 		}
 		cmd.inner = inner
 		p.cursor = cmd
@@ -343,18 +367,18 @@ func (s *session) prepare(
 		p.paramPositions = inner.paramPositions
 		p.colParamOIDs = inner.colParamOIDs
 		p.dmlValueParams = inner.dmlValueParams
-		return p, nil
+		return true, nil
 
 	case kindFetch:
 		cmd, err := parseFetchOrMoveCancelable(text, false, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		if cur := s.getHoldCursor(cmd.name); cur != nil {
 			cmd.binary = cur.binary
 			p.cursor = cmd
 			p.cols = cur.cols
-			return p, nil
+			return true, nil
 		}
 		if s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction {
 			if rt, rtErr := s.sql.Prepare(s.operationContext(), text); rtErr == nil {
@@ -362,42 +386,42 @@ func (s *session) prepare(
 				if rt.ReturnsRows() {
 					p.cols = columnsFor(nil, rt.Columns(), rt.AppendSchema(nil))
 				}
-				return p, nil
+				return true, nil
 			} else if pg := s.backendError(rtErr, text); pg != nil {
 				if pg.code == sqlstateInvalidCursorName {
-					return nil, newError(sqlstateInvalidCursorName,
+					return false, newError(sqlstateInvalidCursorName,
 						fmt.Sprintf("cursor %q does not exist", cmd.name))
 				}
-				return nil, pg
+				return false, pg
 			}
 		}
 		p.cursor = cmd
-		return p, nil
+		return true, nil
 
 	case kindMove:
 		cmd, err := parseFetchOrMoveCancelable(text, true, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.cursor = cmd
-		return p, nil
+		return true, nil
 
 	case kindClose:
 		cmd, err := parseCloseCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.cursor = cmd
 		p.tag = "CLOSE CURSOR"
-		return p, nil
+		return true, nil
 
 	case kindCopy:
 		cmd, err := parseCopyCommand(text)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		p.copy = cmd
-		return p, nil
+		return true, nil
 
 	case kindListen, kindUnlisten, kindNotify:
 		var (
@@ -416,73 +440,75 @@ func (s *session) prepare(
 			p.tag = "NOTIFY"
 		}
 		if err != nil {
-			return nil, s.backendError(err, text)
+			return false, s.backendError(err, text)
 		}
 		p.notify = cmd
-		return p, nil
+		return true, nil
 	}
+	return false, nil
+}
 
-	// A SELECT tries pg_notify() and the compatibility shim before the stored-row front end.
-	if kind == kindSelect {
-		setTextParams := func(n int) {
-			p.wireParams = n
-			if n > 0 {
-				p.paramTypes = make([]sqldriver.ParamType, n)
-				for i := range p.paramTypes {
-					p.paramTypes[i] = sqldriver.ParamTypeText
-				}
+func (s *session) prepareSelectShim(p *prepared, text string) (bool, error) {
+	setTextParams := func(n int) {
+		p.wireParams = n
+		if n > 0 {
+			p.paramTypes = make([]sqldriver.ParamType, n)
+			for i := range p.paramTypes {
+				p.paramTypes[i] = sqldriver.ParamTypeText
 			}
-		}
-		if pgCmd, wireParams, ok, err := parsePGNotifySelectCancelable(text, s.cancelCheck); err != nil {
-			return nil, s.backendError(err, text)
-		} else if ok {
-			p.kind, p.pgNotify, p.tag = kindPGNotify, pgCmd, "SELECT 1"
-			setTextParams(wireParams)
-			p.cols = []column{{name: pgCmd.alias, typ: typeVoid}}
-			return p, nil
-		}
-		if calls, wireParams, ok, err := parseSettingSelectMode(text, s.cancelCheck, s.hasSettingHook()); err != nil {
-			return nil, s.backendError(err, text)
-		} else if ok {
-			p.kind, p.settingCalls, p.tag = kindSettingSelect, calls, "SELECT 1"
-			setTextParams(wireParams)
-			p.cols = make([]column, len(calls))
-			for i, call := range calls {
-				p.cols[i] = column{name: call.alias, typ: typeText}
-			}
-			return p, nil
-		}
-		if fixed, ok, err := parsePGInputErrorInfoCancelable(text, s.cancelCheck); err != nil {
-			return nil, s.backendError(err, text)
-		} else if ok {
-			p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
-			return p, nil
-		}
-		if fixed, ok, err := s.preparedStatementsInTxShim(text, s.cancelCheck); err != nil {
-			return nil, asPGErrorIn(err, text)
-		} else if ok {
-			p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
-			return p, nil
-		}
-		shim := shimFunctions{
-			session:     s,
-			database:    s.database,
-			user:        s.user,
-			currentUser: s.currentUser,
-			pid:         s.pid,
-			server:      s.server,
-		}
-		fixed, ok, err := shim.parseFixedSelectCancelable(
-			text, s.cancelCheck,
-		)
-		if err != nil {
-			return nil, s.backendError(err, text)
-		}
-		if ok {
-			p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
-			return p, nil
 		}
 	}
+	if pgCmd, wireParams, ok, err := parsePGNotifySelectCancelable(text, s.cancelCheck); err != nil {
+		return false, s.backendError(err, text)
+	} else if ok {
+		p.kind, p.pgNotify, p.tag = kindPGNotify, pgCmd, "SELECT 1"
+		setTextParams(wireParams)
+		p.cols = []column{{name: pgCmd.alias, typ: typeVoid}}
+		return true, nil
+	}
+	if calls, wireParams, ok, err := parseSettingSelectMode(text, s.cancelCheck, s.hasSettingHook()); err != nil {
+		return false, s.backendError(err, text)
+	} else if ok {
+		p.kind, p.settingCalls, p.tag = kindSettingSelect, calls, "SELECT 1"
+		setTextParams(wireParams)
+		p.cols = make([]column, len(calls))
+		for i, call := range calls {
+			p.cols[i] = column{name: call.alias, typ: typeText}
+		}
+		return true, nil
+	}
+	if fixed, ok, err := parsePGInputErrorInfoCancelable(text, s.cancelCheck); err != nil {
+		return false, s.backendError(err, text)
+	} else if ok {
+		p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
+		return true, nil
+	}
+	if fixed, ok, err := s.preparedStatementsInTxShim(text, s.cancelCheck); err != nil {
+		return false, asPGErrorIn(err, text)
+	} else if ok {
+		p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
+		return true, nil
+	}
+	shim := shimFunctions{
+		session:     s,
+		database:    s.database,
+		user:        s.user,
+		currentUser: s.currentUser,
+		pid:         s.pid,
+		server:      s.server,
+	}
+	fixed, ok, err := shim.parseFixedSelectCancelable(text, s.cancelCheck)
+	if err != nil {
+		return false, s.backendError(err, text)
+	}
+	if ok {
+		p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []int32) (*prepared, error) {
 	// Numbered parameters are rewritten to this dialect's '?' before the parser
 	// ever sees them; see command_scanner.go for why that happens here rather
 	// than in the parser. The rewrite preserves byte offsets, so the error

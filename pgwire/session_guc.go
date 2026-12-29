@@ -16,23 +16,12 @@ import (
 	"github.com/thesyncim/vibekit/pageio"
 )
 
-func isASCIISpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r'
-}
-
 func trimSpaceExact(s string) string {
-	start := 0
-	for start < len(s) && isASCIISpace(s[start]) {
-		start++
+	t := trimASCII(s)
+	if len(t) > 0 && (t[0] >= 0x80 || t[len(t)-1] >= 0x80) {
+		return strings.TrimSpace(t)
 	}
-	end := len(s)
-	for end > start && isASCIISpace(s[end-1]) {
-		end--
-	}
-	if start < end && (s[start] >= 0x80 || s[end-1] >= 0x80) {
-		return strings.TrimSpace(s[start:end])
-	}
-	return s[start:end]
+	return t
 }
 
 // trimGUCQuoted matches strings.TrimSpace(strings.Trim(raw, "'\"")) without

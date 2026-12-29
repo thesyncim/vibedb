@@ -4,6 +4,16 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+var (
+	jdbcAllTableCols  = [...]int{1, 2, 3, 5, 6, 7, 8, 9}
+	jdbcDocCols       = [...]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14}
+	jdbcPKCols        = [...]int{1, 2, 3, 4, 5}
+	jdbcIdxCols       = [...]int{1, 2, 3, 5, 6, 7, 8}
+	jdbcBestRowIDCols = [...]int{0, 1, 2}
+	jdbcTypeInfoCols  = [...]int{0, 1}
+	jdbcTypeCacheCols = [...]int{0, 1, 2, 3}
+)
+
 // JDBC sometimes processes these raw rows into its own DatabaseMetaData
 // result. In particular getColumns expects pg_attribute fields, not the final
 // JDBC COLUMN_NAME/DATA_TYPE layout. Keep the captured wire contract exact.
@@ -13,8 +23,8 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 	rows := &rb.rows
 	newRow := rb.newRow
 	finishRow := rb.finishRow
-	setCols := func(r int, cols []int, vals ...string) {
-		for i, c := range cols {
+	setCols := func(r int, colIdxs []int, vals ...string) {
+		for i, c := range colIdxs {
 			rows.set(r, c, vals[i])
 		}
 	}
@@ -42,7 +52,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			if r < 0 {
 				break
 			}
-			setCols(r, []int{1, 2, 3, 5, 6, 7, 8, 9}, "public", t.Name, "TABLE", "", "", "", "", "")
+			setCols(r, jdbcAllTableCols[:], "public", t.Name, "TABLE", "", "", "", "", "")
 			if !finishRow(r) {
 				break
 			}
@@ -66,7 +76,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if r < 0 {
 					return
 				}
-				setCols(r, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14},
+				setCols(r, jdbcDocCols[:],
 					"public", t.Name, name, "114", dBoolVal(required && types&sqlast.TypeNull == 0),
 					"-1", "-1", "-1", dSmallIntVal(pos), "0", "b")
 				finishRow(r)
@@ -84,7 +94,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if r < 0 {
 					break
 				}
-				setCols(r, []int{1, 2, 3, 4, 5}, "public", t.Name, pointerDisplayName(t.PrimaryKey), "1", t.Name+"_pkey")
+				setCols(r, jdbcPKCols[:], "public", t.Name, pointerDisplayName(t.PrimaryKey), "1", t.Name+"_pkey")
 				if !finishRow(r) {
 					break
 				}
@@ -106,7 +116,6 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			}
 		}
 		rows.reserve(idxHint)
-		idxCols := []int{1, 2, 3, 5, 6, 7, 8}
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
@@ -116,7 +125,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			if r < 0 {
 				break
 			}
-			setCols(r, idxCols, "public", t.Name, "f", t.Name+"_pkey", "3", "1", pointerDisplayName(t.PrimaryKey))
+			setCols(r, jdbcIdxCols[:], "public", t.Name, "f", t.Name+"_pkey", "3", "1", pointerDisplayName(t.PrimaryKey))
 			if !finishRow(r) {
 				break
 			}
@@ -131,7 +140,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 					if ir < 0 {
 						break
 					}
-					setCols(ir, idxCols, "public", t.Name, nonUnique, index.Name, "3", dSmallIntVal(k+1), pointerDisplayName(path))
+					setCols(ir, jdbcIdxCols[:], "public", t.Name, nonUnique, index.Name, "3", dSmallIntVal(k+1), pointerDisplayName(path))
 					if !finishRow(ir) {
 						break
 					}
@@ -153,7 +162,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if r < 0 {
 					break
 				}
-				setCols(r, []int{0, 1, 2}, pointerDisplayName(t.PrimaryKey), "114", "-1")
+				setCols(r, jdbcBestRowIDCols[:], pointerDisplayName(t.PrimaryKey), "114", "-1")
 				if !finishRow(r) {
 					break
 				}
@@ -173,7 +182,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 		rows.reserve(len(jdbcBuiltinTypes))
 		for _, t := range jdbcBuiltinTypes {
 			if r := newRow(); r >= 0 {
-				setCols(r, []int{0, 1}, t.name, t.oid)
+				setCols(r, jdbcTypeInfoCols[:], t.name, t.oid)
 				finishRow(r)
 			}
 		}
@@ -181,7 +190,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 		rows.reserve(len(jdbcBuiltinTypes))
 		for _, t := range jdbcBuiltinTypes {
 			if r := newRow(); r >= 0 {
-				setCols(r, []int{0, 1, 2, 3}, "f", "b", t.name, t.oid)
+				setCols(r, jdbcTypeCacheCols[:], "f", "b", t.name, t.oid)
 				finishRow(r)
 			}
 		}

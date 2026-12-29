@@ -262,18 +262,7 @@ afterTarget:
 }
 
 func (s *scanner) skipCopyQuoted(quote byte) {
-	s.pos++
-	for s.pos < len(s.src) {
-		if s.src[s.pos] == quote {
-			if s.pos+1 < len(s.src) && s.src[s.pos+1] == quote {
-				s.pos += 2
-				continue
-			}
-			s.pos++
-			return
-		}
-		s.pos++
-	}
+	s.pos, _ = skipQuotedCancelable(s.src, s.pos, quote, nil)
 }
 
 // copyQueryHasSelectInto reports whether a COPY (SELECT ...) query contains a
@@ -488,19 +477,11 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 			s.pos++
 			*dst = append(*dst, "*")
 		} else {
-			for {
-				col, err := s.parseCopyIdent()
-				if err != nil {
-					return err
-				}
-				*dst = append(*dst, col)
-				s.skip()
-				if s.pos < len(s.src) && s.src[s.pos] == ',' {
-					s.pos++
-					continue
-				}
-				break
+			cols, err := s.parseCopyIdentList("", false)
+			if err != nil {
+				return err
 			}
+			*dst = append(*dst, cols...)
 		}
 	case "HEADER":
 		switch matchLower(s.peekWord(), "true", "on", "1", "false", "off", "0") {
@@ -526,6 +507,10 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 
 func (s *scanner) parseCopyParenIdents(what string) ([]string, error) {
 	s.pos++
+	return s.parseCopyIdentList(what, true)
+}
+
+func (s *scanner) parseCopyIdentList(what string, expectRParen bool) ([]string, error) {
 	var cols []string
 	for {
 		col, err := s.parseCopyIdent()
@@ -537,6 +522,9 @@ func (s *scanner) parseCopyParenIdents(what string) ([]string, error) {
 		if s.pos < len(s.src) && s.src[s.pos] == ',' {
 			s.pos++
 			continue
+		}
+		if !expectRParen {
+			return cols, nil
 		}
 		if s.pos < len(s.src) && s.src[s.pos] == ')' {
 			s.pos++

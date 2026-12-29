@@ -562,23 +562,11 @@ func (p *Parser) parseWindowOrderTerm() (WindowOrderTerm, error) {
 		return term, err
 	}
 	term.Path, term.Scalar = path, sc
-	if p.acceptKeyword(kwAsc) {
-	} else if p.acceptKeyword(kwDesc) {
-		term.Desc = true
+	desc, nulls, err := p.parseOrderDirection(&p.tok, p.advance)
+	if err != nil {
+		return term, err
 	}
-	if p.acceptKeyword(kwNulls) {
-		switch {
-		case p.acceptKeyword(kwFirst):
-			term.Nulls = WindowNullsFirst
-		case p.acceptKeyword(kwLast):
-			term.Nulls = WindowNullsLast
-		default:
-			return term, p.errHere("expected FIRST or LAST after NULLS")
-		}
-	}
-	if p.atKeyword(kwCollate) {
-		return term, p.errHere("COLLATE is not supported: strings compare by decoded content")
-	}
+	term.Desc, term.Nulls = desc, nulls
 	return term, nil
 }
 

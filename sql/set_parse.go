@@ -1,7 +1,5 @@
 package sql
 
-import "strconv"
-
 func (s *setExpressionParser) parseTableLeaf(scope *cteScope) (*SetExpr, error) {
 	start, base := s.tok.pos, s.params
 	s.advance() // TABLE
@@ -249,58 +247,11 @@ func (s *setExpressionParser) parseTail(first *SelectStmt) (*SetTail, error) {
 			return nil, err
 		}
 	}
-	seenLimit := false
-	for s.tok.kind == tokIdent {
-		switch s.tok.kw {
-		case kwLimit:
-			if seenLimit {
-				return nil, s.errHere("LIMIT is given twice")
-			}
-			seenLimit = true
-			s.advance()
-			if s.tok.kind == tokIdent && s.tok.kw == kwAll {
-				s.advance()
-				continue
-			}
-			operand, err := s.parseRowCount("LIMIT")
-			if err != nil {
-				return nil, err
-			}
-			tail.Limit = operand
-		case kwOffset:
-			if tail.Offset != nil {
-				return nil, s.errHere("OFFSET is given twice")
-			}
-			s.advance()
-			operand, err := s.parseRowCount("OFFSET")
-			if err != nil {
-				return nil, err
-			}
-			tail.Offset = operand
-			if tokenTextEqual(s.tok, "ROW") || tokenTextEqual(s.tok, "ROWS") {
-				s.advance()
-			}
-		case kwFetch:
-			if seenLimit {
-				return nil, s.errHere("LIMIT/FETCH is given twice")
-			}
-			seenLimit = true
-			operand, withTies, err := s.owner.parseFetch(&s.tok, s.advance, s.parseRowCount)
-			if err != nil {
-				return nil, err
-			}
-			if withTies {
-				if len(tail.OrderBy) == 0 {
-					return nil, s.owner.errAt(operand.Pos, "FETCH ... WITH TIES requires an ORDER BY clause")
-				}
-				tail.FetchWithTies = true
-			}
-			tail.Limit = operand
-		default:
-			tail.Params = s.params - tail.ParamBase
-			return tail, nil
-		}
+	limit, offset, withTies, err := s.owner.parseLimitOffsetTail(&s.tok, s.advance, s.parseRowCount, nil, nil, len(tail.OrderBy) > 0, 0)
+	if err != nil {
+		return nil, err
 	}
+	tail.Limit, tail.Offset, tail.FetchWithTies = limit, offset, withTies
 	tail.Params = s.params - tail.ParamBase
 	return tail, nil
 }
@@ -351,26 +302,11 @@ func (s *setExpressionParser) parseOrderTerm(
 	if err := s.parseOrderKey(first, &term); err != nil {
 		return term, err
 	}
-	if s.tok.kind == tokIdent && s.tok.kw == kwAsc {
-		s.advance()
-	} else if s.tok.kind == tokIdent && s.tok.kw == kwDesc {
-		term.Desc = true
-		s.advance()
+	desc, nulls, err := s.owner.parseOrderDirection(&s.tok, s.advance)
+	if err != nil {
+		return term, err
 	}
-	if s.tok.kind == tokIdent && s.tok.kw == kwNulls {
-		s.advance()
-		if s.tok.kind == tokIdent && s.tok.kw == kwFirst {
-			term.Nulls = WindowNullsFirst
-		} else if s.tok.kind == tokIdent && s.tok.kw == kwLast {
-			term.Nulls = WindowNullsLast
-		} else {
-			return term, s.errHere("expected FIRST or LAST after NULLS")
-		}
-		s.advance()
-	}
-	if s.tok.kind == tokIdent && s.tok.kw == kwCollate {
-		return term, s.errHere("COLLATE is not supported: strings compare by decoded content")
-	}
+	term.Desc, term.Nulls = desc, nulls
 	return term, nil
 }
 
@@ -483,36 +419,7 @@ func (s *setExpressionParser) orderKeyContinues() bool {
 }
 
 func (s *setExpressionParser) parseRowCount(clause string) (*Operand, error) {
-	pos := s.tok.pos
-	if s.tok.kind == tokParam {
-		if s.params >= maxParams {
-			return nil, s.owner.errfAt(pos,
-				"a statement may hold at most %d placeholders", maxParams)
-		}
-		operand := s.owner.ops.one()
-		*operand = Operand{Kind: OperandParam, Ordinal: s.params, Pos: pos}
-		s.params++
-		s.advance()
-		return operand, nil
-	}
-	if s.tok.kind != tokNumber {
-		return nil, s.owner.errfAt(pos,
-			"expected a non-negative integer or '?' after %s", clause)
-	}
-	text := s.tok.text
-	if _, err := strconv.ParseInt(text, 10, 64); err != nil {
-		return nil, s.owner.errfAt(pos,
-			"%s must be a non-negative whole number that fits in 64 bits", clause)
-	}
-	if text[0] == '-' {
-		return nil, s.owner.errfAt(pos, "%s must not be negative", clause)
-	}
-	operand := s.owner.ops.one()
-	*operand = Operand{
-		Kind: OperandNumber, Text: s.owner.internString(text), Pos: pos,
-	}
-	s.advance()
-	return operand, nil
+	return s.owner.parseRowCountAt(&s.tok, s.advance, &s.params, clause)
 }
 
 func (s *setExpressionParser) buildOutputs(

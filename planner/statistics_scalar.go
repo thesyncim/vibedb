@@ -170,43 +170,78 @@ func CanonicalStatisticNumber(value string) (string, error) {
 }
 
 // AppendCanonicalStatisticNumber validates one unpadded JSON number and
-// appends its normalized scientific spelling. It scans borrowed bytes and uses
-// math/big only for the unbounded decimal exponent; no intermediate strings or
-// mantissa buffers are constructed.
+// appends its normalized scientific spelling. It scans borrowed bytes in one
+// pass and uses math/big only for the unbounded decimal exponent; no
+// intermediate strings or mantissa buffers are constructed.
 func AppendCanonicalStatisticNumber(dst, value []byte) ([]byte, error) {
-	if err := validateJSONNumberBytes(value); err != nil {
-		return dst, err
+	if len(value) == 0 {
+		return dst, errors.New("number is empty")
 	}
+	index := 0
 	negative := value[0] == '-'
-	mantissaStart := 0
 	if negative {
-		mantissaStart = 1
-	}
-	exponentAt := len(value)
-	pointAt := -1
-	for index := mantissaStart; index < len(value); index++ {
-		switch value[index] {
-		case '.':
-			pointAt = index
-		case 'e', 'E':
-			exponentAt = index
-			index = len(value)
+		index++
+		if index == len(value) {
+			return dst, errors.New("number has no integer digits")
 		}
+	}
+	mantissaStart := index
+	if value[index] == '0' {
+		index++
+		if index < len(value) && value[index] >= '0' && value[index] <= '9' {
+			return dst, errors.New("number has a leading zero")
+		}
+	} else {
+		if value[index] < '1' || value[index] > '9' {
+			return dst, errors.New("number has an invalid integer part")
+		}
+		for index < len(value) && value[index] >= '0' && value[index] <= '9' {
+			index++
+		}
+	}
+	pointAt := -1
+	if index < len(value) && value[index] == '.' {
+		pointAt = index
+		index++
+		start := index
+		for index < len(value) && value[index] >= '0' && value[index] <= '9' {
+			index++
+		}
+		if index == start {
+			return dst, errors.New("number has no fractional digits")
+		}
+	}
+	exponentAt := index
+	if index < len(value) && (value[index] == 'e' || value[index] == 'E') {
+		index++
+		if index < len(value) && (value[index] == '+' || value[index] == '-') {
+			index++
+		}
+		start := index
+		for index < len(value) && value[index] >= '0' && value[index] <= '9' {
+			index++
+		}
+		if index == start {
+			return dst, errors.New("number has no exponent digits")
+		}
+	}
+	if index != len(value) {
+		return dst, errors.New("number has trailing syntax")
 	}
 
 	first, last := -1, -1
-	for index := mantissaStart; index < exponentAt; index++ {
-		if value[index] != '.' && value[index] != '0' {
-			first = index
+	for i := mantissaStart; i < exponentAt; i++ {
+		if value[i] != '.' && value[i] != '0' {
+			first = i
 			break
 		}
 	}
 	if first < 0 {
 		return append(dst, '0'), nil
 	}
-	for index := exponentAt - 1; index >= first; index-- {
-		if value[index] != '.' && value[index] != '0' {
-			last = index
+	for i := exponentAt - 1; i >= first; i-- {
+		if value[i] != '.' && value[i] != '0' {
+			last = i
 			break
 		}
 	}
@@ -216,14 +251,14 @@ func AppendCanonicalStatisticNumber(dst, value []byte) ([]byte, error) {
 		fractionDigits = int64(exponentAt - pointAt - 1)
 	}
 	trailingZeros := int64(0)
-	for index := last + 1; index < exponentAt; index++ {
-		if value[index] == '0' {
+	for i := last + 1; i < exponentAt; i++ {
+		if value[i] == '0' {
 			trailingZeros++
 		}
 	}
 	significantDigits := int64(0)
-	for index := first; index <= last; index++ {
-		if value[index] != '.' {
+	for i := first; i <= last; i++ {
+		if value[i] != '.' {
 			significantDigits++
 		}
 	}
@@ -306,59 +341,6 @@ func trimJSONSpaceBytes(value []byte) []byte {
 
 func isJSONSpace(value byte) bool {
 	return value == ' ' || value == '\t' || value == '\r' || value == '\n'
-}
-
-func validateJSONNumberBytes(value []byte) error {
-	if len(value) == 0 {
-		return errors.New("number is empty")
-	}
-	index := 0
-	if value[index] == '-' {
-		index++
-		if index == len(value) {
-			return errors.New("number has no integer digits")
-		}
-	}
-	if value[index] == '0' {
-		index++
-		if index < len(value) && value[index] >= '0' && value[index] <= '9' {
-			return errors.New("number has a leading zero")
-		}
-	} else {
-		if value[index] < '1' || value[index] > '9' {
-			return errors.New("number has an invalid integer part")
-		}
-		for index < len(value) && value[index] >= '0' && value[index] <= '9' {
-			index++
-		}
-	}
-	if index < len(value) && value[index] == '.' {
-		index++
-		start := index
-		for index < len(value) && value[index] >= '0' && value[index] <= '9' {
-			index++
-		}
-		if index == start {
-			return errors.New("number has no fractional digits")
-		}
-	}
-	if index < len(value) && (value[index] == 'e' || value[index] == 'E') {
-		index++
-		if index < len(value) && (value[index] == '+' || value[index] == '-') {
-			index++
-		}
-		start := index
-		for index < len(value) && value[index] >= '0' && value[index] <= '9' {
-			index++
-		}
-		if index == start {
-			return errors.New("number has no exponent digits")
-		}
-	}
-	if index != len(value) {
-		return errors.New("number has trailing syntax")
-	}
-	return nil
 }
 
 type canonicalStatisticNumber struct {

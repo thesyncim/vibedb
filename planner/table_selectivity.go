@@ -230,37 +230,11 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			if !st.addEqValues(f.Values) {
 				return ExactEstimate(0)
 			}
-		case JoinFilterLt, JoinFilterLte:
+		case JoinFilterLt, JoinFilterLte, JoinFilterGt, JoinFilterGte, JoinFilterBetween:
 			st.hasStrict = true
-			if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
-				if c == "null" {
-					return ExactEstimate(0)
-				}
-				st.tightenUpper(c, f.Op == JoinFilterLte)
-			} else {
-				st.rangeOther++
-			}
-		case JoinFilterGt, JoinFilterGte:
-			st.hasStrict = true
-			if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
-				if c == "null" {
-					return ExactEstimate(0)
-				}
-				st.tightenLower(c, f.Op == JoinFilterGte)
-			} else {
-				st.rangeOther++
-			}
-		case JoinFilterBetween:
-			st.hasStrict = true
-			cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
-			cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
-			if errLo == nil && errHi == nil {
-				if cLo == "null" || cHi == "null" {
-					return ExactEstimate(0)
-				}
-				st.tightenLower(cLo, true)
-				st.tightenUpper(cHi, true)
-			} else {
+			if isNull, ok := tightenFilterRange(&st.scalarRange, f.Op, f.LowerJSON, f.UpperJSON); isNull {
+				return ExactEstimate(0)
+			} else if !ok {
 				st.rangeOther++
 			}
 		case JoinFilterIsNull:
@@ -378,17 +352,9 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			factors = append(factors, unknownEstimate(0.33))
 		}
 		if st.hasLikeSingle {
-			evalLike := func(pat string) {
-				if hasCol {
-					factors = append(factors, col.LikeSelectivityEstimate(pat))
-				} else {
-					kind, _, litRunes := classifyLikePattern(rawLikePattern(pat))
-					factors = append(factors, unknownLikeSelectivity(kind, litRunes))
-				}
-			}
-			evalLike(st.likeSingle)
+			factors = append(factors, evalLikeSelectivity(col, hasCol, st.likeSingle))
 			for _, pat := range st.likePats {
-				evalLike(pat)
+				factors = append(factors, evalLikeSelectivity(col, hasCol, pat))
 			}
 		}
 		for range st.unboundLike {
@@ -402,15 +368,12 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		if st.hasNeqSingle {
 			if hasCol {
 				nonNull := max(0, 1-col.NullFraction())
-				exclVal, exclLo, exclHi, conf := 0.0, 0.0, 0.0, col.Distinct().Confidence
-				addExcl := func(v string) {
-					eq := col.EqualitySelectivityEstimate(v)
+				eq := col.EqualitySelectivityEstimate(st.neqSingle)
+				exclVal, exclLo, exclHi, conf := eq.Value, eq.Lower, eq.Upper, min(col.Distinct().Confidence, eq.Confidence)
+				for _, v := range st.neqVals {
+					eq = col.EqualitySelectivityEstimate(v)
 					exclVal, exclLo, exclHi = exclVal+eq.Value, exclLo+eq.Lower, exclHi+eq.Upper
 					conf = min(conf, eq.Confidence)
-				}
-				addExcl(st.neqSingle)
-				for _, v := range st.neqVals {
-					addExcl(v)
 				}
 				factors = append(factors, Estimate{
 					Value: max(0, nonNull-exclVal), Lower: max(0, nonNull-exclHi),
@@ -451,25 +414,16 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		return factors[0].Normalize(factors[0].Value)
 	}
 	// Exponential backoff: sort most selective first, apply s1 * s2^(1/2) * s3^(1/4)...
-	slices.SortFunc(factors, func(a, b Estimate) int {
-		if a.Value < b.Value {
-			return -1
-		}
-		if a.Value > b.Value {
-			return 1
-		}
-		return 0
-	})
-	result := ExactEstimate(1)
-	exp := 1.0
-	for _, e := range factors {
-		result.Value *= powApprox(max(0, e.Value), exp)
-		result.Lower *= powApprox(max(0, e.Lower), exp)
-		result.Upper *= powApprox(max(0, e.Upper), exp)
-		result.Confidence = min(result.Confidence, e.Confidence)
-		exp *= 0.5
-	}
+	result := combineEstimatesBackoff(factors, false)
 	return result.Normalize(result.Value)
+}
+
+func evalLikeSelectivity(col ColumnStatistic, hasCol bool, pat string) Estimate {
+	if hasCol {
+		return col.LikeSelectivityEstimate(pat)
+	}
+	kind, _, litRunes := classifyLikePattern(rawLikePattern(pat))
+	return unknownLikeSelectivity(kind, litRunes)
 }
 
 func (r *scalarRange) contains(val string) bool {
@@ -545,20 +499,15 @@ type histBucketInfo struct {
 }
 
 func findHistogramBucket(s ColumnStatistic, canonicalVal string) (histBucketInfo, bool) {
-	entry, ok := s.colEntry()
-	if !ok || entry.histCount == 0 {
-		return histBucketInfo{}, false
-	}
-	lo, ok := s.histSearch(entry, canonicalVal)
+	entry, lo, prevFreq, nonNull, ok := s.histBracket(canonicalVal)
 	if !ok {
 		return histBucketInfo{}, false
 	}
 	var info histBucketInfo
 	info.index = lo
-	prevFreq, prevDist := 0.0, 0.0
+	prevDist := 0.0
 	if lo != 0 {
 		prev := s.catalog.histogram[entry.histBase+lo-1]
-		prevFreq = prev.frequency
 		prevDist = prev.distinct
 		info.hasPrevUpper = true
 		info.prevUpper = s.catalog.string(prev.upper)
@@ -570,7 +519,6 @@ func findHistogramBucket(s ColumnStatistic, canonicalVal string) (histBucketInfo
 		info.bucketMass = max(0, cur.frequency-prevFreq)
 		info.bucketDistinct = cur.distinct - prevDist
 	} else {
-		nonNull := max(prevFreq, 1-float64(entry.nullFraction))
 		info.bucketMass = max(0, nonNull-prevFreq)
 		info.bucketDistinct = entry.distinct.value - prevDist
 	}
