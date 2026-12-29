@@ -274,35 +274,62 @@ func segmentedTabletRouterFencePrefix(
 	return limit
 }
 
-func segmentedTabletRouterCompareFenceSuffixKey(
-	restartPrefix, suffix, key []byte,
-) int {
+func validTabletGeneration(gen uint64) bool {
+	return gen != 0 && gen < uint64(1)<<48
+}
+
+func claimLocalID(used *[TabletLocalIdentityLocalCount / 64]uint64, localID uint16) bool {
+	word, bit := localID>>6, uint64(1)<<(localID&63)
+	if used[word]&bit != 0 {
+		return false
+	}
+	used[word] |= bit
+	return true
+}
+
+func segmentedTabletAnchorCommonPrefix(count int, fenceAt func(int) segmentedTabletRouterFence) int {
+	first := fenceAt(0)
+	common := first.length()
+	for rank := 1; rank < count; rank++ {
+		common = min(common, segmentedTabletRouterFencePrefix(first, fenceAt(rank)))
+	}
+	return min(common, 255)
+}
+
+func segmentedTabletAnchorFenceStep(
+	rank int, fence, restart segmentedTabletRouterFence, common int,
+) (shared, suffix int, nextRestart segmentedTabletRouterFence) {
+	if rank%segmentedTabletRouterRestart == 0 {
+		nextRestart = fence
+	} else {
+		nextRestart = restart
+		shared = max(0, segmentedTabletRouterFencePrefix(restart, fence)-common)
+	}
+	return shared, fence.length() - common - shared, nextRestart
+}
+
+func segmentedTabletRouterChooseHeadBytes(dataBytes, count int) int {
+	const validBytes = SegmentedTabletRouterRowsPerPage / 8
+	for _, candidate := range [...]int{4, 2, 1} {
+		if dataBytes+count*candidate+validBytes <= segmentedTabletRouterAnchorKeyCapacity {
+			return candidate
+		}
+	}
+	return 0
+}
+
+func segmentedTabletRouterCompareFenceSuffixKey(restartPrefix, suffix, key []byte) int {
 	if len(restartPrefix) != 0 {
 		if len(key) == 0 {
 			return 1
 		}
-		if restartPrefix[0] != key[0] {
-			if restartPrefix[0] < key[0] {
-				return -1
-			}
+		if order := bytes.Compare(restartPrefix[:min(len(restartPrefix), len(key))], key[:min(len(restartPrefix), len(key))]); order != 0 {
+			return order
+		}
+		if len(restartPrefix) > len(key) {
 			return 1
 		}
-		compared := min(len(restartPrefix), len(key))
-		if compared > 1 {
-			if order := bytes.Compare(restartPrefix[1:compared], key[1:compared]); order != 0 {
-				return order
-			}
-		}
-		if compared != len(restartPrefix) {
-			return 1
-		}
-		key = key[compared:]
-	}
-	if len(suffix) != 0 && len(key) != 0 && suffix[0] != key[0] {
-		if suffix[0] < key[0] {
-			return -1
-		}
-		return 1
+		key = key[len(restartPrefix):]
 	}
 	return bytes.Compare(suffix, key)
 }
@@ -365,13 +392,7 @@ func fillEmptyTabletIDs(dst []byte) {
 	}
 }
 
-// EncodeSegmentedTabletRouter builds the complete initial tablet. pageDst
-// must contain one 8 KiB slice per required page, contiguously. anchorRefs are
-// in lexical page order and become stable page IDs 0..pageCount-1.
-
-func SegmentedTabletRouterLeafLogicalID(
-	bucket BucketID,
-) (uint64, bool) {
+func SegmentedTabletRouterLeafLogicalID(bucket BucketID) (uint64, bool) {
 	if uint32(bucket) >= PrimaryBucketIDLimit {
 		return 0, false
 	}

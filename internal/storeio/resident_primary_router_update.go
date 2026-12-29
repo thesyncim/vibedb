@@ -127,6 +127,15 @@ func (route ResidentPrimaryRoute) installLeaf(next PageRef) {
 	route.cell.hint.packed.Store(0)
 }
 
+func (r *ResidentPrimaryRouter) validNextGeneration(generation uint64) bool {
+	return r != nil && generation > r.Generation() && generation < uint64(1)<<48
+}
+
+func (r *ResidentPrimaryRouter) matchesRoute(route ResidentPrimaryRoute) bool {
+	current, ok := r.RouteAtRank(int(route.rank))
+	return ok && current.Ref == route.Ref && current.Bucket == route.Bucket
+}
+
 // SplitLeaf path-copies the affected routing block and its ancestors. It does
 // no page-cache acquisition or graph walk, and the old image remains valid.
 func (r *ResidentPrimaryRouter) SplitLeaf(
@@ -138,7 +147,7 @@ func (r *ResidentPrimaryRouter) SplitLeaf(
 	generation uint64,
 ) (*ResidentPrimaryRouter, error) {
 	started := time.Now()
-	if r == nil || generation <= r.Generation() || generation >= uint64(1)<<48 {
+	if !r.validNextGeneration(generation) {
 		return nil, fmt.Errorf("%w: resident split identity", ErrInvalidWrite)
 	}
 	next, err := r.splitLeaf(route, leftRef, rightBucket, rightFence, rightRef, generation)
@@ -202,8 +211,7 @@ func (r *ResidentPrimaryRouter) splitLeaf(
 		segmentedTabletRouterValidateLeafRef(rightRef, rightBucket, PagePrimaryLeaf, generation) != nil {
 		return nil, fmt.Errorf("%w: resident split identity", ErrInvalidWrite)
 	}
-	current, ok := r.RouteAtRank(int(route.rank))
-	if !ok || current.Ref != route.Ref || current.Bucket != route.Bucket ||
+	if !r.matchesRoute(route) ||
 		bytes.Compare(r.fence(int(route.rank)), rightFence) >= 0 ||
 		int(route.rank)+1 < r.Len() && bytes.Compare(rightFence, r.fence(int(route.rank)+1)) >= 0 {
 		return nil, fmt.Errorf("%w: resident split route", ErrInvalidWrite)
@@ -233,13 +241,11 @@ func (r *ResidentPrimaryRouter) SplitLeafPartition(
 	generation uint64,
 ) (*ResidentPrimaryRouter, error) {
 	started := time.Now()
-	if r == nil || int(route.rank) >= r.Len() || len(replacements) < 2 ||
-		generation <= r.Generation() || generation >= uint64(1)<<48 {
+	if !r.validNextGeneration(generation) || int(route.rank) >= r.Len() || len(replacements) < 2 {
 		return nil, fmt.Errorf("%w: resident partition identity", ErrInvalidWrite)
 	}
 	sourceRank := int(route.rank)
-	current, ok := r.RouteAtRank(sourceRank)
-	if !ok || current.Ref != route.Ref || current.Bucket != route.Bucket {
+	if !r.matchesRoute(route) {
 		return nil, fmt.Errorf("%w: resident partition route", ErrInvalidWrite)
 	}
 	tabletID, sourceLocalID, ok := SplitTabletLocalIdentityBucket(
@@ -305,11 +311,9 @@ func (r *ResidentPrimaryRouter) SplitLeafPartition(
 		if rank == 0 && replacement.LocalID != uint16(sourceLocalID) {
 			return nil, fmt.Errorf("%w: resident partition source", ErrInvalidWrite)
 		}
-		word, bit := replacement.LocalID>>6, uint64(1)<<(replacement.LocalID&63)
-		if used[word]&bit != 0 {
+		if !claimLocalID(&used, replacement.LocalID) {
 			return nil, fmt.Errorf("%w: resident partition LocalID", ErrInvalidWrite)
 		}
-		used[word] |= bit
 		previous = globalFence
 	}
 	if sourceRank+1 < r.Len() &&
@@ -344,12 +348,10 @@ func (r *ResidentPrimaryRouter) RemoveLeaf(
 	generation uint64,
 ) (*ResidentPrimaryRouter, error) {
 	started := time.Now()
-	if r == nil || r.Len() <= 1 || int(route.rank) >= r.Len() ||
-		generation <= r.Generation() || generation >= uint64(1)<<48 {
+	if !r.validNextGeneration(generation) || r.Len() <= 1 || int(route.rank) >= r.Len() {
 		return nil, fmt.Errorf("%w: resident remove identity", ErrInvalidWrite)
 	}
-	current, ok := r.RouteAtRank(int(route.rank))
-	if !ok || current.Ref != route.Ref || current.Bucket != route.Bucket {
+	if !r.matchesRoute(route) {
 		return nil, fmt.Errorf("%w: resident remove route", ErrInvalidWrite)
 	}
 	if route.rank == 0 {
@@ -370,7 +372,7 @@ func (r *ResidentPrimaryRouter) RemoveLeaf(
 // routes outside that lexical range are structurally shared.
 func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []ResidentPrimaryTabletReplacement, generation uint64) (*ResidentPrimaryRouter, error) {
 	started := time.Now()
-	if r == nil || r.tree == nil || len(tablets) == 0 || generation <= r.Generation() || generation >= uint64(1)<<48 {
+	if !r.validNextGeneration(generation) || r.tree == nil || len(tablets) == 0 {
 		return nil, fmt.Errorf("%w: resident tablet replacement", ErrInvalidWrite)
 	}
 	locals, ok := r.buckets.tabletLocals(oldTabletID)
@@ -431,11 +433,9 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 			if !made || segmentedTabletRouterValidateLeafRef(leaf.Ref, BucketID(bucket), PagePrimaryLeaf, generation) != nil {
 				return nil, fmt.Errorf("%w: resident replacement leaf", ErrInvalidWrite)
 			}
-			word, bit := leaf.LocalID>>6, uint64(1)<<(leaf.LocalID&63)
-			if used[word]&bit != 0 {
+			if !claimLocalID(&used, leaf.LocalID) {
 				return nil, fmt.Errorf("%w: resident replacement bucket", ErrInvalidWrite)
 			}
-			used[word] |= bit
 			bucketID := BucketID(bucket)
 			if _, exists := r.buckets.lookup(bucketID); exists && tablet.TabletID != oldTabletID {
 				return nil, fmt.Errorf("%w: resident replacement bucket", ErrInvalidWrite)
@@ -464,6 +464,3 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 	next.buildNS = time.Since(started).Nanoseconds()
 	return next, nil
 }
-
-// TabletPrivateSince is writer-only. It returns the generation that detached all routing
-// cells of this tablet from older trees. Zero means no such proof.

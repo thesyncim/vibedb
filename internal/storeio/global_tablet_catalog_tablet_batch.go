@@ -26,58 +26,31 @@ func (v *GlobalTabletCatalogTabletRootView) RewriteAnchorHandles(
 		)
 	}
 	pageID := anchor.page.pageID
-	if anchorRef.Generation != generation ||
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			anchorRef, v.inner.tabletID, generation, pageID,
-		) != nil {
-		return nil, fmt.Errorf(
-			"%w: global tablet batched anchor ref",
-			ErrInvalidWrite,
-		)
+	if err := validateExactAnchorRef(anchorRef, v.inner.tabletID, generation, pageID, "global tablet batched anchor ref"); err != nil {
+		return nil, err
 	}
 	nextPage := pageDst[:SegmentedTabletRouterAnchorPageBytes]
 	copy(nextPage, anchor.page.image)
 	binary.LittleEndian.PutUint64(nextPage[24:32], generation)
-	for rank, rewrite := range rewrites {
+	if err := checkUniqueRewriteIDs(len(rewrites), func(i int) uint32 { return uint32(rewrites[i].Route.RowSlot) }, "duplicate global tablet anchor row"); err != nil {
+		return nil, err
+	}
+	for _, rewrite := range rewrites {
 		route := rewrite.Route
 		if route.PageID != pageID {
-			return nil, fmt.Errorf(
-				"%w: global tablet batched anchor page",
-				ErrInvalidWrite,
-			)
+			return nil, fmt.Errorf("%w: global tablet batched anchor page", ErrInvalidWrite)
 		}
-		for prior := range rank {
-			if rewrites[prior].Route.RowSlot == route.RowSlot {
-				return nil, fmt.Errorf(
-					"%w: duplicate global tablet anchor row",
-					ErrInvalidWrite,
-				)
-			}
-		}
-		tabletID, localID, ok := SplitTabletLocalIdentityBucket(
-			uint32(route.Bucket),
-		)
-		current, _, currentOK := anchor.page.handleAt(
-			route.RowSlot, route.Bucket,
-		)
+		tabletID, localID, ok := SplitTabletLocalIdentityBucket(uint32(route.Bucket))
+		current, _, currentOK := anchor.page.handleAt(route.RowSlot, route.Bucket)
 		if !ok || tabletID != v.inner.tabletID ||
-			binary.LittleEndian.Uint16(
-				anchor.page.localIDs[int(route.RowSlot)*2:],
-			) != localID ||
+			binary.LittleEndian.Uint16(anchor.page.localIDs[int(route.RowSlot)*2:]) != localID ||
 			!currentOK || current != route.Ref ||
 			rewrite.Ref.Generation != generation ||
-			segmentedTabletRouterValidateLeafRef(
-				rewrite.Ref, route.Bucket, v.inner.leafKind,
-				generation,
-			) != nil {
-			return nil, fmt.Errorf(
-				"%w: global tablet batched anchor leaf",
-				ErrInvalidWrite,
-			)
+			segmentedTabletRouterValidateLeafRef(rewrite.Ref, route.Bucket, v.inner.leafKind, generation) != nil {
+			return nil, fmt.Errorf("%w: global tablet batched anchor leaf", ErrInvalidWrite)
 		}
 		segmentedTabletRouterEncodeLeafHandle(
-			nextPage[segmentedTabletRouterAnchorHandlesAt+
-				int(route.RowSlot)*SegmentedTabletRouterHandleBytes:],
+			nextPage[segmentedTabletRouterAnchorHandlesAt+int(route.RowSlot)*SegmentedTabletRouterHandleBytes:],
 			rewrite.Ref, route.Zone,
 		)
 	}
@@ -106,35 +79,19 @@ func (v *GlobalTabletCatalogTabletRootView) RewriteAnchorRefs(
 	nextRoot := rootDst[:SegmentedTabletRouterRootBytes]
 	copy(nextRoot, v.inner.root)
 	binary.LittleEndian.PutUint64(nextRoot[24:32], generation)
-	for rank, rewrite := range rewrites {
+	if err := checkUniqueRewriteIDs(len(rewrites), func(i int) uint32 { return uint32(rewrites[i].PageID) }, "duplicate global tablet root page"); err != nil {
+		return nil, err
+	}
+	for _, rewrite := range rewrites {
 		if rewrite.PageID >= SegmentedTabletRouterMaxPages ||
-			rewrite.Ref.Generation != generation ||
-			segmentedTabletRouterValidateAnchorRefIdentity(
-				rewrite.Ref, v.inner.tabletID, generation,
-				rewrite.PageID,
-			) != nil {
-			return nil, fmt.Errorf(
-				"%w: global tablet batched root anchor",
-				ErrInvalidWrite,
-			)
+			validateExactAnchorRef(rewrite.Ref, v.inner.tabletID, generation, rewrite.PageID, "global tablet batched root anchor") != nil {
+			return nil, fmt.Errorf("%w: global tablet batched root anchor", ErrInvalidWrite)
 		}
 		if _, ok := v.inner.anchorRef(rewrite.PageID); !ok {
-			return nil, fmt.Errorf(
-				"%w: global tablet batched root page",
-				ErrInvalidWrite,
-			)
-		}
-		for prior := range rank {
-			if rewrites[prior].PageID == rewrite.PageID {
-				return nil, fmt.Errorf(
-					"%w: duplicate global tablet root page",
-					ErrInvalidWrite,
-				)
-			}
+			return nil, fmt.Errorf("%w: global tablet batched root page", ErrInvalidWrite)
 		}
 		segmentedTabletRouterEncodeAnchorRef(
-			nextRoot[segmentedTabletRouterRootRefsAt+
-				int(rewrite.PageID)*segmentedTabletRouterRootRefBytes:],
+			nextRoot[segmentedTabletRouterRootRefsAt+int(rewrite.PageID)*segmentedTabletRouterRootRefBytes:],
 			rewrite.Ref,
 		)
 	}
@@ -154,17 +111,8 @@ func (v *GlobalTabletCatalogTabletRootView) PlanLeafSplit(
 	rightFence []byte,
 ) (GlobalTabletCatalogLeafSplitPlan, error) {
 	var plan GlobalTabletCatalogLeafSplitPlan
-	if v == nil || anchor == nil || len(v.image) == 0 ||
-		anchor.tabletID != v.inner.tabletID || anchor.locator != v.locator {
-		return plan, fmt.Errorf(
-			"%w: localized leaf split owner", ErrInvalidWrite,
-		)
-	}
-	anchorRef, ok := v.inner.anchorRef(anchor.page.pageID)
-	if !ok || anchorRef != anchor.ref {
-		return plan, fmt.Errorf(
-			"%w: localized leaf split anchor", ErrInvalidWrite,
-		)
+	if err := v.validateAnchorEditOwner(anchor, route.PageID, "localized leaf split anchor"); err != nil {
+		return plan, err
 	}
 	needsNewAnchor, err := anchor.leafSplitNeedsNewAnchor(route, rightFence)
 	if err != nil {
@@ -249,63 +197,29 @@ func (v *GlobalTabletCatalogTabletRootView) PlanLeafPartition(
 	rightFences [][]byte,
 ) (GlobalTabletCatalogLeafPartitionPlan, error) {
 	var plan GlobalTabletCatalogLeafPartitionPlan
-	if v == nil || anchor == nil || len(v.image) == 0 ||
-		anchor.tabletID != v.inner.tabletID || anchor.locator != v.locator ||
-		anchor.page.pageID != route.PageID || len(rightFences) == 0 {
-		return plan, fmt.Errorf(
-			"%w: localized leaf partition selection", ErrInvalidWrite,
-		)
+	if len(rightFences) == 0 {
+		return plan, fmt.Errorf("%w: localized leaf partition selection", ErrInvalidWrite)
 	}
-	anchorRef, ok := v.inner.anchorRef(route.PageID)
-	if !ok || anchorRef != anchor.ref {
-		return plan, fmt.Errorf(
-			"%w: localized leaf partition anchor", ErrInvalidWrite,
-		)
+	if err := v.validateAnchorEditOwner(anchor, route.PageID, "localized leaf partition anchor"); err != nil {
+		return plan, err
 	}
-	currentRef, _, ok := anchor.page.handleAt(route.RowSlot, route.Bucket)
-	if !ok || currentRef != route.Ref {
-		return plan, fmt.Errorf(
-			"%w: localized leaf partition route", ErrInvalidWrite,
-		)
+	sourceRank, _, err := anchor.validateRouteRank(route, "localized leaf partition route")
+	if err != nil {
+		return plan, err
 	}
 	tabletID, _, bucketOK := SplitTabletLocalIdentityBucket(uint32(route.Bucket))
 	if !bucketOK || tabletID != v.inner.tabletID {
-		return plan, fmt.Errorf(
-			"%w: localized leaf partition tablet", ErrInvalidWrite,
-		)
+		return plan, fmt.Errorf("%w: localized leaf partition tablet", ErrInvalidWrite)
 	}
-	sourceRank := anchor.rankOfSlot(route.RowSlot)
-	if sourceRank < 0 {
-		return plan, fmt.Errorf(
-			"%w: localized leaf partition rank", ErrInvalidWrite,
-		)
-	}
-	previous := anchor.page.fenceAt(sourceRank)
-	for _, rightFence := range rightFences {
-		if len(rightFence) == 0 || len(rightFence) > CommonPrimaryLeafMaxKeyBytes ||
-			segmentedTabletRouterCompareFences(
-				previous, segmentedTabletRouterFence{a: rightFence},
-			) >= 0 {
-			return plan, fmt.Errorf(
-				"%w: localized leaf partition fence", ErrInvalidWrite,
-			)
-		}
-		previous = segmentedTabletRouterFence{a: rightFence}
-	}
-	if sourceRank+1 < int(anchor.page.count) &&
-		segmentedTabletRouterCompareFences(
-			previous, anchor.page.fenceAt(sourceRank+1),
-		) >= 0 {
-		return plan, fmt.Errorf(
-			"%w: localized leaf partition fence", ErrInvalidWrite,
-		)
+	if err := anchor.validateInsertFences(sourceRank, rightFences, "localized leaf partition fence"); err != nil {
+		return plan, err
 	}
 	count := int(anchor.page.count) + len(rightFences)
 	if count > SegmentedTabletRouterRowsPerPage {
 		plan.tabletRebuild = true
 		return plan, nil
 	}
-	err := validateSegmentedTabletAnchorFenceGeometryAt(
+	err = validateSegmentedTabletAnchorFenceGeometryAt(
 		count,
 		func(rank int) segmentedTabletRouterFence {
 			if rank <= sourceRank {
@@ -350,16 +264,11 @@ func (v *GlobalTabletCatalogTabletRootView) InsertLeafPartition(
 			"%w: localized leaf partition selection", ErrInvalidWrite,
 		)
 	}
-	currentRef, _, ok := anchor.page.handleAt(route.RowSlot, route.Bucket)
-	sourceRank := anchor.rankOfSlot(route.RowSlot)
-	if !ok || currentRef != route.Ref || sourceRank < 0 {
-		return result, fmt.Errorf(
-			"%w: localized leaf partition route", ErrInvalidWrite,
-		)
+	sourceRank, _, err := anchor.validateRouteRank(route, "localized leaf partition route")
+	if err != nil {
+		return result, err
 	}
-	tabletID, sourceLocalID, ok := SplitTabletLocalIdentityBucket(
-		uint32(route.Bucket),
-	)
+	tabletID, sourceLocalID, ok := SplitTabletLocalIdentityBucket(uint32(route.Bucket))
 	if ok {
 		slot := anchor.page.ranks[sourceRank]
 		storedLocalID := binary.LittleEndian.Uint16(
@@ -395,13 +304,8 @@ func (v *GlobalTabletCatalogTabletRootView) InsertLeafPartition(
 			ErrSegmentedTabletRouterNoSpace,
 		)
 	}
-	if anchorRef.Generation != generation ||
-		segmentedTabletRouterValidateAnchorRefIdentity(
-			anchorRef, tabletID, generation, route.PageID,
-		) != nil {
-		return result, fmt.Errorf(
-			"%w: localized leaf partition anchor ref", ErrInvalidWrite,
-		)
+	if err := validateExactAnchorRef(anchorRef, tabletID, generation, route.PageID, "localized leaf partition anchor ref"); err != nil {
+		return result, err
 	}
 	var used [TabletLocalIdentityLocalCount / 64]uint64
 	for rank := 0; rank < int(anchor.page.count); rank++ {
@@ -412,48 +316,29 @@ func (v *GlobalTabletCatalogTabletRootView) InsertLeafPartition(
 		localID := binary.LittleEndian.Uint16(
 			anchor.page.localIDs[int(slot)*2:],
 		)
-		word, bit := localID>>6, uint64(1)<<(localID&63)
-		if used[word]&bit != 0 {
-			return result, fmt.Errorf(
-				"%w: localized leaf partition LocalID", ErrInvalidWrite,
-			)
+		if !claimLocalID(&used, localID) {
+			return result, fmt.Errorf("%w: localized leaf partition LocalID", ErrInvalidWrite)
 		}
-		used[word] |= bit
 	}
 	for rank, replacement := range replacements {
 		if replacement.LocalID >= TabletLocalIdentityLocalCount ||
 			rank > 0 && len(replacement.Fence) == 0 {
-			return result, fmt.Errorf(
-				"%w: localized leaf partition identity", ErrInvalidWrite,
-			)
+			return result, fmt.Errorf("%w: localized leaf partition identity", ErrInvalidWrite)
 		}
-		bucket, bucketOK := MakeTabletLocalIdentityBucket(
-			tabletID, uint32(replacement.LocalID),
-		)
+		bucket, bucketOK := MakeTabletLocalIdentityBucket(tabletID, uint32(replacement.LocalID))
 		if !bucketOK || replacement.Ref.Generation != generation ||
-			segmentedTabletRouterValidateLeafRef(
-				replacement.Ref, BucketID(bucket), v.inner.leafKind, generation,
-			) != nil {
-			return result, fmt.Errorf(
-				"%w: localized leaf partition leaf", ErrInvalidWrite,
-			)
+			segmentedTabletRouterValidateLeafRef(replacement.Ref, BucketID(bucket), v.inner.leafKind, generation) != nil {
+			return result, fmt.Errorf("%w: localized leaf partition leaf", ErrInvalidWrite)
 		}
-		word, bit := replacement.LocalID>>6,
-			uint64(1)<<(replacement.LocalID&63)
-		if used[word]&bit != 0 {
-			return result, fmt.Errorf(
-				"%w: localized leaf partition LocalID", ErrInvalidWrite,
-			)
+		if !claimLocalID(&used, replacement.LocalID) {
+			return result, fmt.Errorf("%w: localized leaf partition LocalID", ErrInvalidWrite)
 		}
 		if rank > 0 {
 			_, _, state := locator.Resolve(replacement.LocalID)
 			if state != GlobalTabletCatalogLocatorEmpty {
-				return result, fmt.Errorf(
-					"%w: localized leaf partition LocalID in use", ErrInvalidWrite,
-				)
+				return result, fmt.Errorf("%w: localized leaf partition LocalID in use", ErrInvalidWrite)
 			}
 		}
-		used[word] |= bit
 	}
 	count := int(anchor.page.count) + len(rightFences)
 	if uint64(locator.live)+uint64(len(replacements)-1) > uint64(^uint16(0)) {
@@ -479,19 +364,14 @@ func (v *GlobalTabletCatalogTabletRootView) InsertLeafPartition(
 		return result, err
 	}
 
-	locatorImage, packed := copyCatalogLocator(
+	locatorImage, err := writeCatalogLocatorRows(
 		locatorDst, locator.image, generation,
-		locator.live+uint16(len(replacements)-1),
+		locator.live+uint16(len(replacements)-1), -1, count,
+		func(rank int) (uint16, uint8, uint8) {
+			return rowAt(rank).local, route.PageID, uint8(rank)
+		},
 	)
-	for rank := range count {
-		row := rowAt(rank)
-		globalTabletCatalogPut14(
-			packed, row.local,
-			uint16(GlobalTabletCatalogLocatorLive)<<12|
-				uint16(route.PageID)<<8|uint16(rank),
-		)
-	}
-	if _, err := sealInitializedPage(locatorImage); err != nil {
+	if err != nil {
 		return result, err
 	}
 

@@ -37,11 +37,9 @@ func validateSegmentedTabletRouterLeafIdentities(leaves []SegmentedTabletRouterL
 				"%w: non-canonical leaf at rank %d", ErrInvalidWrite, rank,
 			)
 		}
-		word, bit := leaf.LocalID>>6, uint64(1)<<(leaf.LocalID&63)
-		if used[word]&bit != 0 {
+		if !claimLocalID(&used, leaf.LocalID) {
 			return fmt.Errorf("%w: duplicate LocalID", ErrInvalidWrite)
 		}
-		used[word] |= bit
 	}
 
 	return nil
@@ -252,27 +250,12 @@ func validateSegmentedTabletAnchorFenceGeometryAt(
 	if count == 0 || count > SegmentedTabletRouterRowsPerPage || fenceAt == nil {
 		return fmt.Errorf("%w: anchor leaf count", ErrInvalidWrite)
 	}
-	first := fenceAt(0)
-	common := first.length()
-	for rank := 1; rank < count; rank++ {
-		common = min(
-			common,
-			segmentedTabletRouterFencePrefix(first, fenceAt(rank)),
-		)
-	}
-	common = min(common, 255)
+	common := segmentedTabletAnchorCommonPrefix(count, fenceAt)
 	keyAt := common
 	var restart segmentedTabletRouterFence
 	for rank := range count {
-		fence := fenceAt(rank)
-		shared := 0
-		if rank%segmentedTabletRouterRestart == 0 {
-			restart = fence
-		} else {
-			shared = segmentedTabletRouterFencePrefix(restart, fence) - common
-			shared = max(0, shared)
-		}
-		suffix := fence.length() - common - shared
+		var shared, suffix int
+		shared, suffix, restart = segmentedTabletAnchorFenceStep(rank, fenceAt(rank), restart, common)
 		if shared > 255 || suffix < 0 || suffix > 255 ||
 			keyAt+1+suffix > segmentedTabletRouterAnchorKeyCapacity {
 			return fmt.Errorf(

@@ -11,25 +11,30 @@ func (v *SegmentedTabletRouterView) Route(
 	return v.RouteHashed(KeyHashBytes(seed, key), key)
 }
 
+func (v *SegmentedTabletRouterView) locateKey(key []byte) (pageRank, pageID uint8, rowRank int) {
+	pageRank = uint8(v.rootUpperBound(key) - 1)
+	pageID = v.rootRanks[pageRank]
+	return pageRank, pageID, v.pages[pageID].upperBound(key) - 1
+}
+
+func (v *SegmentedTabletRouterView) anchorSlotMatches(pageID, slot uint8, localID uint16) bool {
+	return pageID < SegmentedTabletRouterMaxPages &&
+		len(v.pages[pageID].image) != 0 &&
+		binary.LittleEndian.Uint16(v.pages[pageID].localIDs[int(slot)*2:]) == localID
+}
+
 // RouteHashed reuses a caller-owned hash. The route is allocation-free.
-func (v *SegmentedTabletRouterView) RouteHashed(
-	hash uint64, key []byte,
-) SegmentedTabletRouterRoute {
+func (v *SegmentedTabletRouterView) RouteHashed(hash uint64, key []byte) SegmentedTabletRouterRoute {
 	if v == nil || len(v.root) == 0 {
 		return SegmentedTabletRouterRoute{Hash: hash}
 	}
-	pageRank := v.rootUpperBound(key) - 1
-	pageID := v.rootRanks[pageRank]
-	page := &v.pages[pageID]
-	rowRank := page.upperBound(key) - 1
-	return page.routeAt(rowRank, hash)
+	_, pageID, rowRank := v.locateKey(key)
+	return v.pages[pageID].routeAt(rowRank, hash)
 }
 
 // ResolveBucketID is the posting-driven route through the exact 8 KiB dense
 // locator. It performs no lexical comparisons.
-func (v *SegmentedTabletRouterView) ResolveBucketID(
-	bucket BucketID,
-) (PageRef, BucketZone, bool) {
+func (v *SegmentedTabletRouterView) ResolveBucketID(bucket BucketID) (PageRef, BucketZone, bool) {
 	if v == nil || uint32(bucket) >= PrimaryBucketIDLimit ||
 		uint32(bucket)>>TabletLocalIdentityLocalBits != v.tabletID {
 		return PageRef{}, BucketZone{}, false
@@ -40,11 +45,7 @@ func (v *SegmentedTabletRouterView) ResolveBucketID(
 		return PageRef{}, BucketZone{}, false
 	}
 	pageID, slot := uint8(code>>8), uint8(code)
-	if pageID >= SegmentedTabletRouterMaxPages ||
-		len(v.pages[pageID].image) == 0 ||
-		binary.LittleEndian.Uint16(
-			v.pages[pageID].localIDs[int(slot)*2:],
-		) != localID {
+	if !v.anchorSlotMatches(pageID, slot, localID) {
 		return PageRef{}, BucketZone{}, false
 	}
 	return v.pages[pageID].handleAt(slot, bucket)
@@ -52,17 +53,13 @@ func (v *SegmentedTabletRouterView) ResolveBucketID(
 
 // LowerBound returns the leaf interval that can contain target. Next walks
 // anchor lexical ranks and then the root's page-rank permutation.
-func (v *SegmentedTabletRouterView) LowerBound(
-	target []byte,
-) SegmentedTabletRouterCursor {
+func (v *SegmentedTabletRouterView) LowerBound(target []byte) SegmentedTabletRouterCursor {
 	if v == nil || len(v.root) == 0 {
 		return SegmentedTabletRouterCursor{}
 	}
-	pageRank := v.rootUpperBound(target) - 1
-	pageID := v.rootRanks[pageRank]
-	rowRank := v.pages[pageID].upperBound(target) - 1
+	pageRank, _, rowRank := v.locateKey(target)
 	return SegmentedTabletRouterCursor{
-		view: v, pageRank: uint8(pageRank), rowRank: uint16(rowRank), valid: true,
+		view: v, pageRank: pageRank, rowRank: uint16(rowRank), valid: true,
 	}
 }
 
@@ -319,15 +316,9 @@ func segmentedTabletRouterDecodeAnchorRef(
 	) == nil
 }
 
-func (v *SegmentedTabletRouterView) anchorRef(
-	pageID uint8,
-) (PageRef, bool) {
+func (v *SegmentedTabletRouterView) anchorRef(pageID uint8) (PageRef, bool) {
 	return segmentedTabletRouterDecodeAnchorRef(
 		v.rootRefs, v.storeID, v.tabletID, v.generation,
 		v.anchorKind, v.leafKind, pageID,
 	)
 }
-
-// RewriteHandle performs the ordinary COW path. It reads the locator to find
-// the stable anchor row but never rewrites it. Exactly one 8 KiB anchor page
-// and the 4 KiB root are produced.

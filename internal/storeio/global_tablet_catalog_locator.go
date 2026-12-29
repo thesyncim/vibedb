@@ -36,13 +36,11 @@ func BuildGlobalTabletCatalogLocatorEntriesInto(dst []GlobalTabletCatalogLocator
 				"%w: segmented global locator LocalID", ErrInvalidWrite,
 			)
 		}
-		word, bit := leaf.LocalID>>6, uint64(1)<<(leaf.LocalID&63)
-		if used[word]&bit != 0 {
+		if !claimLocalID(&used, leaf.LocalID) {
 			return nil, fmt.Errorf(
 				"%w: duplicate segmented global locator LocalID", ErrInvalidWrite,
 			)
 		}
-		used[word] |= bit
 	}
 	rank := 0
 	for w, mask := range used {
@@ -83,7 +81,7 @@ func EncodeGlobalTabletCatalogLocator(
 		header.Kind != PagePrimaryLocator ||
 		header.PageSize != GlobalTabletCatalogLocatorBytes ||
 		header.PayloadLength != uint32(payloadLength) ||
-		header.Generation == 0 || header.Generation >= uint64(1)<<48 ||
+		!validTabletGeneration(header.Generation) ||
 		header.StoreID != bounds.StoreID ||
 		header.Generation > bounds.SelectedRootGeneration ||
 		reuseFloor > header.Generation || !bounds.valid() ||

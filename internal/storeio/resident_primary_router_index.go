@@ -134,6 +134,16 @@ func (s *residentTabletLocalSet) contains(localID uint32) bool {
 		s.words[localID>>6]&(uint64(1)<<(localID&63)) != 0
 }
 
+func (s *residentTabletLocalSet) setBucket(bucket BucketID) {
+	_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
+	s.words[localID>>6] |= uint64(1) << (localID & 63)
+}
+
+func (s *residentTabletLocalSet) clearBucket(bucket BucketID) {
+	_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
+	s.words[localID>>6] &^= uint64(1) << (localID & 63)
+}
+
 func residentBucketEntryID(entry residentRouteEntry) (BucketID, bool) {
 	if entry.cell == nil {
 		return 0, false
@@ -179,8 +189,7 @@ func residentBucketBuild(entries []residentRouteEntry) (*residentBucketIndex, er
 				if node.locals == nil {
 					node.locals = &residentTabletLocalSet{}
 				}
-				_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
-				node.locals.words[localID>>6] |= uint64(1) << (localID & 63)
+				node.locals.setBucket(bucket)
 			}
 		}
 		if node.leaf == nil {
@@ -428,8 +437,7 @@ func (next *residentBucketBranch) fill(node *residentBucketBranch, bucket Bucket
 		if next.locals != nil {
 			*set = *next.locals
 		}
-		_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
-		set.words[localID>>6] |= uint64(1) << (localID & 63)
+		set.setBucket(bucket)
 		next.locals = set
 	}
 	nibble := residentBucketNibble(bucket, depth)
@@ -476,8 +484,7 @@ func (node *residentBucketBranch) delete(bucket BucketID, depth uint8) *resident
 	next := *node
 	if depth == 5 && next.locals != nil {
 		set := *next.locals
-		_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
-		set.words[localID>>6] &^= uint64(1) << (localID & 63)
+		set.clearBucket(bucket)
 		if set.empty() {
 			next.locals = nil
 		} else {
@@ -648,14 +655,13 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 			node.child[nibble] = child
 			node = child
 			if depth == 4 {
-				_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
 				if insert {
 					if node.locals == nil {
 						node.locals = &residentTabletLocalSet{}
 					}
-					node.locals.words[localID>>6] |= uint64(1) << (localID & 63)
+					node.locals.setBucket(bucket)
 				} else if node.locals != nil {
-					node.locals.words[localID>>6] &^= uint64(1) << (localID & 63)
+					node.locals.clearBucket(bucket)
 				}
 			}
 		}
