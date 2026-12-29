@@ -263,6 +263,11 @@ func evalSingleCompressedPred(
 		// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
 		keepResidual = p.StrictLo || p.StrictHi
 	case PredBytesEq:
+		if hasVerified && sc.verified.ColEncoding(p.Col) == columnbatch.EncFSST {
+			if fsstMatched, fsstOK := tryFilterStripeFSSTZeroDecomp(stripe, rows, p.Col, p.BytesVal, false, sc.predSel); fsstOK {
+				return fsstMatched, true, false, nil
+			}
+		}
 		if hasVerified {
 			matched, handled, err = sc.verified.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 			if err == nil && !handled {
@@ -282,6 +287,13 @@ func evalSingleCompressedPred(
 		}
 		keepResidual = p.StrictLo || p.StrictHi
 	case PredBytesLike:
+		if hasVerified && sc.verified.ColEncoding(p.Col) == columnbatch.EncFSST {
+			if prefix, pok := extractLiteralLikePrefix(p.Pattern, p.CaseInsensitive); pok {
+				if fsstMatched, fsstOK := tryFilterStripeFSSTZeroDecomp(stripe, rows, p.Col, prefix, true, sc.predSel); fsstOK {
+					return fsstMatched, true, false, nil
+				}
+			}
+		}
 		rowLo, rowHi := 0, rows
 		if hasSel && len(sel) > 0 {
 			rowLo, rowHi = int(sel[0]), int(sel[len(sel)-1])+1

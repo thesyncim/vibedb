@@ -174,6 +174,12 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				ww.batches++
 				return nil
 			}
+			// Zero-decompression O(runs) RLE aggregate fast path (vibeexpr v0.5.0).
+			if p.where == nil && !hasSel && !hasUnhandled && len(residual) == 0 &&
+				tryAccumulateStripeRLEAggs(p, projCols, sc.valToBatch, sc.numToBatch, stripe, blockRows, ww.aggs) {
+				ww.batches++
+				return nil
+			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
 			var err error
@@ -213,6 +219,9 @@ func (p *plan) runMultiColumnarGroupedAgg(
 ) (bool, error) {
 	if len(snaps) == 1 {
 		if handled, err := p.tryRunFileColumnarDenseInt64Group(e, snaps[0], projCols, sc, stats); handled || err != nil {
+			return handled, err
+		}
+		if handled, err := p.tryRunFileColumnarRadixGroupJIT(e, snaps[0], projCols, sc, stats); handled || err != nil {
 			return handled, err
 		}
 	}

@@ -843,6 +843,65 @@ func runVCSBAdaptiveGroupedAgg(
 	return out, ae.Stats(), nil
 }
 
+func runVCSBRadixGroupedAgg(
+	gCol, vCol *vcsbEntryCol,
+	hasVal bool,
+	fn func(exprjit.RadixGroupAggResult) error,
+) error {
+	gVals := gCol.offHeap.slice.Data()
+	vVals := gVals
+	var vNulls []uint64
+	if hasVal {
+		vVals = vCol.offHeap.slice.Data()
+		if vCol.hasNulls {
+			vNulls = vCol.nulls
+		}
+	}
+	var gNulls []uint64
+	if gCol.hasNulls {
+		gNulls = gCol.nulls
+	}
+	return WithRadixGroupAgg(gVals, vVals, gNulls, vNulls, fn)
+}
+
+func (p *plan) tryRunFileColumnarRLEAggFast(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	projCols []int,
+	sc *fileColumnarScratch,
+	stats ExecStats,
+) (bool, error) {
+	if p.where != nil || len(projCols) == 0 || snapshot.Len() == 0 {
+		return false, nil
+	}
+	sc.aggs = p.resetColumnarAggs(sc.aggs)
+	var batches uint64
+	var rowsScanned uint64
+	err := snapshot.ScanColumnarRawStripesInto(&sc.cSc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		stripe, merr := v.MaterializeStripeInto(sc.cSc.stripeBuf)
+		if merr != nil {
+			return merr
+		}
+		if v.HasStripeOverflow() {
+			sc.cSc.stripeBuf = stripe
+		}
+		if !tryAccumulateStripeRLEAggs(p, projCols, sc.valToBatch, sc.numToBatch, stripe, v.Rows(), sc.aggs) {
+			return errColumnarNeedFallback
+		}
+		batches++
+		rowsScanned += uint64(v.Rows())
+		return nil
+	})
+	if err != nil {
+		return false, nil
+	}
+	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
+		return true, err
+	}
+	e.finishFileColumnarStats(stats, 1, len(projCols), rowsScanned, batches, 0)
+	return true, nil
+}
+
 func (p *plan) tryRunFileColumnarFilterAggJIT(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -1250,6 +1309,10 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		}
 		e.finishFileColumnarStats(stats, 1, usedCols, 0, 0, 0)
 		return true, nil
+	}
+
+	if handled, err := p.tryRunFileColumnarRLEAggFast(e, snapshot, projCols, sc, stats); handled || err != nil {
+		return handled, err
 	}
 
 	if handled, err := p.tryRunFileColumnarFilterAggJIT(e, snapshot, projCols, sc, stats); handled || err != nil {
