@@ -375,40 +375,38 @@ func (s *session) acquireDirectSession() (*directPooledSession, error) {
 	return &directPooledSession{sess: sess}, nil
 }
 
+func extractPipelineOperand(op sqlast.Operand) (directPipelineKeySource, int, directPipelineKey) {
+	switch op.Kind {
+	case sqlast.OperandParam:
+		return directPipelineKeyParam, op.Ordinal, directPipelineKey{}
+	case sqlast.OperandString:
+		return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindString, str: op.Text}
+	case sqlast.OperandNumber:
+		return directPipelineKeyLiteral, 0, parseNumericPipelineKey(op.Text)
+	case sqlast.OperandBool:
+		return directPipelineKeyLiteral, 0, boolPipelineKey(op.Bool)
+	case sqlast.OperandNull:
+		return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindNull}
+	default:
+		return directPipelineKeyUnknown, 0, directPipelineKey{}
+	}
+}
+
+func extractPipelineWhereEq(sel *sqlast.SelectStmt) (string, directPipelineKeySource, int, directPipelineKey) {
+	if sel == nil || sel.Where == nil || len(sel.From) != 1 || sel.Where.Kind != sqlast.ExprCompare || sel.Where.Op != sqlast.OpEq || sel.Where.RightPath != nil || sel.Where.Subquery != nil || sel.Where.Path == nil || len(sel.Where.Path.Segments) != 1 || sel.Where.Path.Segments[0].IsIndex {
+		return "", directPipelineKeyUnknown, 0, directPipelineKey{}
+	}
+	src, param, lit := extractPipelineOperand(sel.Where.Value)
+	if src == directPipelineKeyUnknown {
+		return "", directPipelineKeyUnknown, 0, directPipelineKey{}
+	}
+	return asciiLowerIfUpper(sel.Where.Path.Segments[0].Key), src, param, lit
+}
+
 func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 	parsed, err := sqlast.ParseStatement(lowered)
 	if err != nil || parsed == nil {
 		return directPipelineSpec{}
-	}
-	extractOperand := func(op sqlast.Operand) (directPipelineKeySource, int, directPipelineKey) {
-		switch op.Kind {
-		case sqlast.OperandParam:
-			return directPipelineKeyParam, op.Ordinal, directPipelineKey{}
-		case sqlast.OperandString:
-			return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindString, str: op.Text}
-		case sqlast.OperandNumber:
-			return directPipelineKeyLiteral, 0, parseNumericPipelineKey(op.Text)
-		case sqlast.OperandBool:
-			var b uint64
-			if op.Bool {
-				b = 1
-			}
-			return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindBool, u64: b}
-		case sqlast.OperandNull:
-			return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindNull}
-		default:
-			return directPipelineKeyUnknown, 0, directPipelineKey{}
-		}
-	}
-	extractWhereEq := func(sel *sqlast.SelectStmt) (string, directPipelineKeySource, int, directPipelineKey) {
-		if sel == nil || sel.Where == nil || len(sel.From) != 1 || sel.Where.Kind != sqlast.ExprCompare || sel.Where.Op != sqlast.OpEq || sel.Where.RightPath != nil || sel.Where.Subquery != nil || sel.Where.Path == nil || len(sel.Where.Path.Segments) != 1 || sel.Where.Path.Segments[0].IsIndex {
-			return "", directPipelineKeyUnknown, 0, directPipelineKey{}
-		}
-		src, param, lit := extractOperand(sel.Where.Value)
-		if src == directPipelineKeyUnknown {
-			return "", directPipelineKeyUnknown, 0, directPipelineKey{}
-		}
-		return asciiLowerIfUpper(sel.Where.Path.Segments[0].Key), src, param, lit
 	}
 	switch parsed.Kind {
 	case sqlast.KindInsert:
@@ -419,7 +417,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		if ins.Columns[0] == nil || len(ins.Columns[0].Segments) != 1 || ins.Columns[0].Segments[0].IsIndex {
 			return directPipelineSpec{table: asciiLowerIfUpper(ins.Table), kind: parsed.Kind}
 		}
-		src, param, lit := extractOperand(ins.Rows[0].Values[0])
+		src, param, lit := extractPipelineOperand(ins.Rows[0].Values[0])
 		return directPipelineSpec{
 			table:      asciiLowerIfUpper(ins.Table),
 			kind:       sqlast.KindInsert,
@@ -428,29 +426,24 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 			keyParam:   param,
 			keyLiteral: lit,
 		}
-	case sqlast.KindUpdate:
-		upd := parsed.Update
-		if upd == nil {
-			return directPipelineSpec{}
+	case sqlast.KindUpdate, sqlast.KindDelete:
+		var table string
+		var filter *sqlast.SelectStmt
+		if parsed.Kind == sqlast.KindUpdate {
+			if parsed.Update == nil {
+				return directPipelineSpec{}
+			}
+			table, filter = parsed.Update.Table, parsed.Update.Filter
+		} else {
+			if parsed.Delete == nil {
+				return directPipelineSpec{}
+			}
+			table, filter = parsed.Delete.Table, parsed.Delete.Filter
 		}
-		col, src, param, lit := extractWhereEq(upd.Filter)
+		col, src, param, lit := extractPipelineWhereEq(filter)
 		return directPipelineSpec{
-			table:      asciiLowerIfUpper(upd.Table),
-			kind:       sqlast.KindUpdate,
-			keyCol:     col,
-			keySource:  src,
-			keyParam:   param,
-			keyLiteral: lit,
-		}
-	case sqlast.KindDelete:
-		del := parsed.Delete
-		if del == nil {
-			return directPipelineSpec{}
-		}
-		col, src, param, lit := extractWhereEq(del.Filter)
-		return directPipelineSpec{
-			table:      asciiLowerIfUpper(del.Table),
-			kind:       sqlast.KindDelete,
+			table:      asciiLowerIfUpper(table),
+			kind:       parsed.Kind,
 			keyCol:     col,
 			keySource:  src,
 			keyParam:   param,
@@ -573,6 +566,13 @@ func float64PipelineKey(v float64) directPipelineKey {
 	return directPipelineKey{kind: directPipelineKeyKindFloat64, u64: math.Float64bits(v)}
 }
 
+func ptrPipelineKey[T any](p *T, fn func(T) directPipelineKey) (directPipelineKey, bool) {
+	if p == nil {
+		return directPipelineKey{kind: directPipelineKeyKindNull}, true
+	}
+	return fn(*p), true
+}
+
 func resolveDirectPipelineKey(spec directPipelineSpec, args []any) (directPipelineKey, bool) {
 	if spec.table == "" || spec.keyCol == "" {
 		return directPipelineKey{}, false
@@ -588,70 +588,34 @@ func resolveDirectPipelineKey(spec directPipelineSpec, args []any) (directPipeli
 	case nil:
 		return nullKey, true
 	case *int64:
-		if v == nil {
-			return nullKey, true
-		}
-		return int64PipelineKey(*v), true
-	case *query.Number:
-		if v == nil {
-			return nullKey, true
-		}
-		return parseNumericPipelineKey(string(*v)), true
-	case *string:
-		if v == nil {
-			return nullKey, true
-		}
-		return directPipelineKey{kind: directPipelineKeyKindString, str: *v}, true
+		return ptrPipelineKey(v, int64PipelineKey)
+	case *int32:
+		return ptrPipelineKey(v, func(x int32) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *int16:
+		return ptrPipelineKey(v, func(x int16) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *int8:
+		return ptrPipelineKey(v, func(x int8) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *int:
+		return ptrPipelineKey(v, func(x int) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *uint64:
+		return ptrPipelineKey(v, uint64PipelineKey)
+	case *uint32:
+		return ptrPipelineKey(v, func(x uint32) directPipelineKey { return int64PipelineKey(int64(x)) })
 	case *float64:
-		if v == nil {
-			return nullKey, true
-		}
-		return float64PipelineKey(*v), true
+		return ptrPipelineKey(v, float64PipelineKey)
+	case *float32:
+		return ptrPipelineKey(v, func(x float32) directPipelineKey { return float64PipelineKey(float64(x)) })
 	case *bool:
-		if v == nil {
-			return nullKey, true
-		}
-		return boolPipelineKey(*v), true
+		return ptrPipelineKey(v, boolPipelineKey)
+	case *query.Number:
+		return ptrPipelineKey(v, func(x query.Number) directPipelineKey { return parseNumericPipelineKey(string(x)) })
+	case *string:
+		return ptrPipelineKey(v, func(x string) directPipelineKey { return directPipelineKey{kind: directPipelineKeyKindString, str: x} })
 	case *[]byte:
 		if v == nil || *v == nil {
 			return nullKey, true
 		}
 		return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(*v)}, true
-	case *int32:
-		if v == nil {
-			return nullKey, true
-		}
-		return int64PipelineKey(int64(*v)), true
-	case *int16:
-		if v == nil {
-			return nullKey, true
-		}
-		return int64PipelineKey(int64(*v)), true
-	case *int8:
-		if v == nil {
-			return nullKey, true
-		}
-		return int64PipelineKey(int64(*v)), true
-	case *int:
-		if v == nil {
-			return nullKey, true
-		}
-		return int64PipelineKey(int64(*v)), true
-	case *uint64:
-		if v == nil {
-			return nullKey, true
-		}
-		return uint64PipelineKey(*v), true
-	case *uint32:
-		if v == nil {
-			return nullKey, true
-		}
-		return int64PipelineKey(int64(*v)), true
-	case *float32:
-		if v == nil {
-			return nullKey, true
-		}
-		return float64PipelineKey(float64(*v)), true
 	case int64:
 		return int64PipelineKey(v), true
 	case int32:
@@ -869,6 +833,59 @@ func detachBoundArgs(args []any) []any {
 	return detachBoundArgsInto(args, &out, &slots, &buf)
 }
 
+func copyArgString(buf *[]byte, s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	start := len(*buf)
+	*buf = append(*buf, s...)
+	return byteview.String((*buf)[start:len(*buf):len(*buf)])
+}
+
+func copyArgBytes(buf *[]byte, b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	if len(b) == 0 {
+		return []byte{}
+	}
+	start := len(*buf)
+	*buf = append(*buf, b...)
+	return (*buf)[start:len(*buf):len(*buf)]
+}
+
+func measureBoundArg(a any) (n int, needsSlot bool) {
+	switch v := a.(type) {
+	case *string:
+		if v != nil {
+			return len(*v), true
+		}
+	case *query.Number:
+		if v != nil {
+			return len(*v), true
+		}
+	case *int64:
+		return 0, v != nil
+	case *float64:
+		return 0, v != nil
+	case *bool:
+		return 0, v != nil
+	case *[]byte:
+		if v != nil {
+			return len(*v), false
+		}
+	case string:
+		return len(v), true
+	case query.Number:
+		return len(v), true
+	case []byte:
+		return len(v), false
+	case vibejson.RawValue:
+		return len(v.Src), false
+	}
+	return 0, false
+}
+
 func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, bufPtr *[]byte) []any {
 	if len(args) == 0 {
 		return nil
@@ -876,44 +893,9 @@ func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, 
 	var totalBytes int
 	var needSlots bool
 	for _, a := range args {
-		switch v := a.(type) {
-		case *string:
-			if v != nil {
-				needSlots = true
-				totalBytes += len(*v)
-			}
-		case *query.Number:
-			if v != nil {
-				needSlots = true
-				totalBytes += len(*v)
-			}
-		case *int64:
-			if v != nil {
-				needSlots = true
-			}
-		case *float64:
-			if v != nil {
-				needSlots = true
-			}
-		case *bool:
-			if v != nil {
-				needSlots = true
-			}
-		case *[]byte:
-			if v != nil {
-				totalBytes += len(*v)
-			}
-		case string:
-			needSlots = true
-			totalBytes += len(v)
-		case query.Number:
-			needSlots = true
-			totalBytes += len(v)
-		case []byte:
-			totalBytes += len(v)
-		case vibejson.RawValue:
-			totalBytes += len(v.Src)
-		}
+		n, ns := measureBoundArg(a)
+		totalBytes += n
+		needSlots = needSlots || ns
 	}
 	out := *outPtr
 	if cap(out) < len(args) {
@@ -943,37 +925,18 @@ func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, 
 			buf = buf[:0]
 		}
 	}
-	copyString := func(s string) string {
-		if len(s) == 0 {
-			return ""
-		}
-		start := len(buf)
-		buf = append(buf, s...)
-		return byteview.String(buf[start:len(buf):len(buf)])
-	}
-	copyBytes := func(b []byte) []byte {
-		if b == nil {
-			return nil
-		}
-		if len(b) == 0 {
-			return []byte{}
-		}
-		start := len(buf)
-		buf = append(buf, b...)
-		return buf[start:len(buf):len(buf)]
-	}
 	for i, a := range args {
 		switch v := a.(type) {
 		case nil:
 			out[i] = nil
 		case *string:
 			if v != nil {
-				slots[i].text = copyString(*v)
+				slots[i].text = copyArgString(&buf, *v)
 				out[i] = &slots[i].text
 			}
 		case *query.Number:
 			if v != nil {
-				slots[i].number = query.Number(copyString(string(*v)))
+				slots[i].number = query.Number(copyArgString(&buf, string(*v)))
 				out[i] = &slots[i].number
 			}
 		case *int64:
@@ -993,19 +956,19 @@ func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, 
 			}
 		case *[]byte:
 			if v != nil {
-				b := copyBytes(*v)
+				b := copyArgBytes(&buf, *v)
 				out[i] = &b
 			}
 		case string:
-			slots[i].text = copyString(v)
+			slots[i].text = copyArgString(&buf, v)
 			out[i] = &slots[i].text
 		case query.Number:
-			slots[i].number = query.Number(copyString(string(v)))
+			slots[i].number = query.Number(copyArgString(&buf, string(v)))
 			out[i] = &slots[i].number
 		case []byte:
-			out[i] = copyBytes(v)
+			out[i] = copyArgBytes(&buf, v)
 		case vibejson.RawValue:
-			out[i] = vibejson.RawValue{Src: copyBytes(v.Src)}
+			out[i] = vibejson.RawValue{Src: copyArgBytes(&buf, v.Src)}
 		default:
 			out[i] = a
 		}

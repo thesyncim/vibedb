@@ -224,41 +224,42 @@ afterTarget:
 	}
 	if cmd.format == copyFormatCSV {
 		if cmd.quote == '\n' || cmd.quote == '\r' || cmd.escape == '\n' || cmd.escape == '\r' {
-			which := "quote"
-			if cmd.quote != '\n' && cmd.quote != '\r' {
-				which = "escape"
+			which := "escape"
+			if cmd.quote == '\n' || cmd.quote == '\r' {
+				which = "quote"
 			}
 			return nil, newError(sqlstateInvalidParameterValue,
 				"COPY "+which+" cannot be newline or carriage return")
 		}
 		if cmd.delimiter == cmd.quote || cmd.delimiter == cmd.escape {
-			which := "quote"
-			if cmd.delimiter != cmd.quote {
-				which = "escape"
+			which := "escape"
+			if cmd.delimiter == cmd.quote {
+				which = "quote"
 			}
 			return nil, newError(sqlstateInvalidParameterValue,
 				"COPY delimiter and "+which+" must be different")
 		}
 	}
-	if len(cmd.forceNull) > 0 || len(cmd.forceNotNull) > 0 {
-		if cmd.format != copyFormatCSV || cmd.dir != copyFromStdin {
-			msg := "COPY FORCE_NULL/FORCE_NOT_NULL is only supported in CSV mode"
-			if cmd.format == copyFormatCSV {
-				msg = "COPY FORCE_NULL/FORCE_NOT_NULL is only supported in COPY FROM"
-			}
-			return nil, newError(sqlstateFeatureNotSupported, msg)
-		}
+	if err := checkCopyForceOption(cmd, len(cmd.forceNull) > 0 || len(cmd.forceNotNull) > 0, "FORCE_NULL/FORCE_NOT_NULL", copyFromStdin, "FROM"); err != nil {
+		return nil, err
 	}
-	if len(cmd.forceQuote) > 0 {
-		if cmd.format != copyFormatCSV || cmd.dir != copyToStdout {
-			msg := "COPY FORCE_QUOTE is only supported in CSV mode"
-			if cmd.format == copyFormatCSV {
-				msg = "COPY FORCE_QUOTE is only supported in COPY TO"
-			}
-			return nil, newError(sqlstateFeatureNotSupported, msg)
-		}
+	if err := checkCopyForceOption(cmd, len(cmd.forceQuote) > 0, "FORCE_QUOTE", copyToStdout, "TO"); err != nil {
+		return nil, err
 	}
 	return cmd, nil
+}
+
+func checkCopyForceOption(cmd *copyCommand, present bool, name string, wantDir copyDirection, dirLabel string) error {
+	if !present {
+		return nil
+	}
+	if cmd.format != copyFormatCSV {
+		return newError(sqlstateFeatureNotSupported, "COPY "+name+" is only supported in CSV mode")
+	}
+	if cmd.dir != wantDir {
+		return newError(sqlstateFeatureNotSupported, "COPY "+name+" is only supported in COPY "+dirLabel)
+	}
+	return nil
 }
 
 func (s *scanner) skipCopyQuoted(quote byte) {

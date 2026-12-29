@@ -428,14 +428,14 @@ func (sh *reactorShard) run() {
 	}
 }
 
+func (sh *reactorShard) detachAndFinalize(rc *reactorConn) {
+	sh.detachConn(rc)
+	go rc.finalize()
+}
+
 func (sh *reactorShard) handleWrite(rc *reactorConn) {
 	if rc.txRing == nil || rc.txRing.IsEmpty() {
-		if rc.rxRing != nil && !rc.rxRing.IsEmpty() {
-			sh.detachConn(rc)
-			go sh.runWorker(rc, nil, false)
-			return
-		}
-		sh.setConnRead(rc)
+		sh.finishWrite(rc)
 		return
 	}
 	for !rc.txRing.IsEmpty() {
@@ -468,10 +468,13 @@ func (sh *reactorShard) handleWrite(rc *reactorConn) {
 			// Already persistently armed for write.
 			return
 		}
-		sh.detachConn(rc)
-		go rc.finalize()
+		sh.detachAndFinalize(rc)
 		return
 	}
+	sh.finishWrite(rc)
+}
+
+func (sh *reactorShard) finishWrite(rc *reactorConn) {
 	if rc.rxRing != nil && !rc.rxRing.IsEmpty() {
 		sh.detachConn(rc)
 		go sh.runWorker(rc, nil, false)
@@ -501,8 +504,7 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 					sh.rxBuf = sh.rxSlab[:next]
 				}
 			} else if rn == 0 || (rerr != nil && rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
-				sh.detachConn(rc)
-				go rc.finalize()
+				sh.detachAndFinalize(rc)
 				return false
 			} else {
 				rc.rxRing.resetEmpty()
@@ -514,8 +516,7 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 				rc.rxRing.Write(rxBuf[:rn])
 				sh.growRxBufIfFull(rn)
 			} else if rn == 0 || (rerr != nil && rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
-				sh.detachConn(rc)
-				go rc.finalize()
+				sh.detachAndFinalize(rc)
 				return false
 			}
 			if sh.rxSlab != nil {
@@ -530,8 +531,7 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 	} else {
 		rn, rerr := unix.Read(rc.fd, rxBuf)
 		if rn == 0 {
-			sh.detachConn(rc)
-			go rc.finalize()
+			sh.detachAndFinalize(rc)
 			return false
 		}
 		if rn < 0 {
@@ -539,8 +539,7 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 				// Already persistently armed for read.
 				return false
 			}
-			sh.detachConn(rc)
-			go rc.finalize()
+			sh.detachAndFinalize(rc)
 			return false
 		}
 		data = rxBuf[:rn]

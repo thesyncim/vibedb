@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"math/bits"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -181,35 +180,20 @@ func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, null
 		i = first
 	}
 	start := 0
-	if n-i >= 8 {
-		quoteMask := uint64(quote) * swarMask01
-		escMask := uint64(escape) * swarMask01
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(src[i : i+8])
-			xq := w ^ quoteMask
-			m := (xq - swarMask01) &^ xq
-			if !sameEsc {
-				xe := w ^ escMask
-				m |= (xe - swarMask01) &^ xe
-			}
-			if m &= swarMask80; m != 0 {
-				i += bits.TrailingZeros64(m) >> 3
-				dst = append(dst, src[start:i]...)
-				dst = append(dst, escape, src[i])
-				start = i + 1
-				i++
-				continue
-			}
-			i += 8
+	quoteMask := uint64(quote) * swarMask01
+	escMask := uint64(escape) * swarMask01
+	for i < n {
+		i = swarNextQuoteOrEscape(src, i, sameEsc, quoteMask, escMask)
+		if i >= n {
+			break
 		}
-	}
-	for ; i < n; i++ {
 		c := src[i]
 		if c == quote || (!sameEsc && c == escape) {
 			dst = append(dst, src[start:i]...)
 			dst = append(dst, escape, c)
 			start = i + 1
 		}
+		i++
 	}
 	dst = append(dst, src[start:]...)
 	return append(dst, quote)

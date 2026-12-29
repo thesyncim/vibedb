@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 const (
@@ -20,26 +22,7 @@ const (
 	pgEpochUnixDays int64 = 10957
 	microsPerDay    int64 = 86_400_000_000
 	microsPerSecond int64 = 1_000_000
-
-	// SWAR ASCII digit detection and multiplication constants (zero unsafe).
-	swarDigitAdd uint64 = 0x4646464646464646 // 0x7f - '9'
-	swarDigitSub uint64 = 0x3030303030303030 // '0'
-	swar8DigMask uint64 = 0x000000ff000000ff
-	swar8DigMul1 uint64 = 0x000f424000000064 // 100 + (1000000 << 32)
-	swar8DigMul2 uint64 = 0x0000271000000001 // 1 + (10000 << 32)
-
-	swar4DigAdd uint32 = 0x46464646
-	swar4DigSub uint32 = 0x30303030
 )
-
-// float64Pow10 holds exact IEEE-754 float64 powers of ten for 10^0..10^22.
-// Because 5^22 < 2^53, every entry is represented with zero rounding error,
-// guaranteeing single-rounding Clinger exactness for mantissas < 2^53.
-var float64Pow10 = [23]float64{
-	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-	1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-}
 
 // swarMatchByte returns 0x80 in every byte lane of w equal to b and 0x00 in
 // all other lanes. The expression is carry-free, so a match in byte i never
@@ -54,45 +37,17 @@ func swarMatchByte(w uint64, b byte) uint64 {
 // either use carry-free swarMatchByte or validate bytes after the first hit,
 // because a 0x00 lane borrows into an immediately following 0x01 lane.
 func swarHasZeroByte(x uint64) uint64 {
-	return (x - swarMask01) &^ x & swarMask80
+	return textscan.HasByteMask(x, 0)
 }
 
 // swarFindTextNewline returns the index of the first '\n' in buf, or -1 if none.
 func swarFindTextNewline(buf []byte) int {
-	const nlMask = uint64('\n') * swarMask01
-	i := 0
-	for len(buf)-i >= 8 {
-		w := binary.LittleEndian.Uint64(buf[i : i+8])
-		if m := swarHasZeroByte(w ^ nlMask); m != 0 {
-			return i + bits.TrailingZeros64(m)>>3
-		}
-		i += 8
-	}
-	for ; i < len(buf); i++ {
-		if buf[i] == '\n' {
-			return i
-		}
-	}
-	return -1
+	return bytes.IndexByte(buf, '\n')
 }
 
 // swarFindAny2 returns the index of the first byte equal to a or b, or -1.
 func swarFindAny2(src []byte, a, b byte) int {
-	ma, mb := uint64(a)*swarMask01, uint64(b)*swarMask01
-	i := 0
-	for len(src)-i >= 8 {
-		w := binary.LittleEndian.Uint64(src[i : i+8])
-		if m := swarHasZeroByte(w^ma) | swarHasZeroByte(w^mb); m != 0 {
-			return i + bits.TrailingZeros64(m)>>3
-		}
-		i += 8
-	}
-	for ; i < len(src); i++ {
-		if src[i] == a || src[i] == b {
-			return i
-		}
-	}
-	return -1
+	return textscan.FindEither(src, a, b)
 }
 
 // swarFindAny4 returns the index of the first byte matching a, b, c, or d, or -1.
@@ -312,125 +267,89 @@ func swarFindCSVRecord(buf []byte, delim, quote, escape byte) int {
 // isEightDigits returns true iff all 8 little-endian bytes of val are ASCII
 // decimal digits '0'..'9' (exact for all 2^64 inputs, zero false positives).
 func isEightDigits(val uint64) bool {
-	return (((val + swarDigitAdd) | (val - swarDigitSub)) & swarMask80) == 0
+	return fastconv.SWARIs8Digits(val)
 }
 
 // parseEightDigits converts 8 verified ASCII digits loaded as little-endian
 // uint64 into their base-10 value in [0, 99999999] with zero branches.
 func parseEightDigits(val uint64) uint64 {
-	val -= swarDigitSub
-	val = (val * 10) + (val >> 8)
-	return (((val & swar8DigMask) * swar8DigMul1) + (((val >> 16) & swar8DigMask) * swar8DigMul2)) >> 32
+	v, _ := fastconv.SWARParse8DigitsLE(val)
+	return v
 }
 
 // isFourDigits returns true iff all 4 little-endian bytes of val are ASCII
 // decimal digits '0'..'9' (exact for all 2^32 inputs).
 func isFourDigits(val uint32) bool {
-	return (((val + swar4DigAdd) | (val - swar4DigSub)) & 0x80808080) == 0
+	return fastconv.SWARIs4Digits(val)
 }
 
 // parseFourDigits converts 4 verified ASCII digits loaded as little-endian
 // uint32 into their base-10 value in [0, 9999] with zero branches.
 func parseFourDigits(val uint32) uint64 {
-	val -= swar4DigSub
-	val = (val * 10) + (val >> 8)
-	return uint64(((val & 0x00ff) * 100) + ((val >> 16) & 0x00ff))
+	v, _ := fastconv.SWARParse4DigitsLE(val)
+	return uint64(v)
 }
 
-// parseInt64SWAR parses signed base-10 ASCII integers using SWAR 8-digit and
-// 4-digit chunk conversion (zero unsafe, zero allocations). Handles all 19-digit
-// int64 boundaries (MinInt64/MaxInt64) exactly and delegates longer inputs
-// (such as leading-zero padded integers) to strconv.ParseInt.
+// parseInt64SWAR parses signed base-10 ASCII integers using vibekit/fastconv
+// SWAR 8-digit and 4-digit chunk conversion (zero unsafe, zero allocations).
+// Handles all 19-digit int64 boundaries (MinInt64/MaxInt64) exactly and
+// delegates longer inputs (such as leading-zero padded integers) to strconv.ParseInt.
 func parseInt64SWAR(raw []byte) (int64, bool) {
 	n := len(raw)
 	if n == 0 {
 		return 0, false
 	}
-	neg := false
+	neg := raw[0] == '-'
 	i := 0
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-	} else if raw[0] == '+' {
+	if neg || raw[0] == '+' {
 		i = 1
 	}
 	digits := n - i
 	if digits <= 0 {
 		return 0, false
 	}
-	if digits <= 18 {
-		var u uint64
-		if digits >= 8 {
-			w := binary.LittleEndian.Uint64(raw[i : i+8])
-			if !isEightDigits(w) {
-				return 0, false
-			}
-			u = parseEightDigits(w)
-			i += 8
-			digits -= 8
-			if digits >= 8 {
-				w2 := binary.LittleEndian.Uint64(raw[i : i+8])
-				if !isEightDigits(w2) {
-					return 0, false
-				}
-				u = u*100_000_000 + parseEightDigits(w2)
-				i += 8
-				digits -= 8
-			}
-		}
-		if digits >= 4 {
-			w4 := binary.LittleEndian.Uint32(raw[i : i+4])
-			if !isFourDigits(w4) {
-				return 0, false
-			}
-			u = u*10_000 + parseFourDigits(w4)
-			i += 4
-		}
-		for ; i < n; i++ {
-			d := raw[i] - '0'
-			if d > 9 {
-				return 0, false
-			}
-			u = u*10 + uint64(d)
-		}
-		if neg {
-			return -int64(u), true
-		}
-		return int64(u), true
+	if digits > 19 {
+		v, err := strconv.ParseInt(byteview.String(raw), 10, 64)
+		return v, err == nil
 	}
-	if digits == 19 {
-		w1 := binary.LittleEndian.Uint64(raw[i : i+8])
-		w2 := binary.LittleEndian.Uint64(raw[i+8 : i+16])
-		if !isEightDigits(w1) || !isEightDigits(w2) {
+	var u uint64
+	for digits >= 8 {
+		v, ok := fastconv.SWARParse8DigitsLE(binary.LittleEndian.Uint64(raw[i : i+8]))
+		if !ok {
 			return 0, false
 		}
-		u := parseEightDigits(w1)*100_000_000 + parseEightDigits(w2)
-		d16 := raw[i+16] - '0'
-		d17 := raw[i+17] - '0'
-		d18 := raw[i+18] - '0'
-		if d16 > 9 || d17 > 9 || d18 > 9 {
-			return 0, false
-		}
-		u = u*1000 + uint64(d16)*100 + uint64(d17)*10 + uint64(d18)
-		if neg {
-			if u > uint64(math.MaxInt64)+1 {
-				return 0, false
-			}
-			if u == uint64(math.MaxInt64)+1 {
-				return math.MinInt64, true
-			}
-			return -int64(u), true
-		}
-		if u > math.MaxInt64 {
-			return 0, false
-		}
-		return int64(u), true
+		u = u*100_000_000 + v
+		i += 8
+		digits -= 8
 	}
-	v, err := strconv.ParseInt(byteview.String(raw), 10, 64)
-	if err != nil {
+	if digits >= 4 {
+		v, ok := fastconv.SWARParse4DigitsLE(binary.LittleEndian.Uint32(raw[i : i+4]))
+		if !ok {
+			return 0, false
+		}
+		u = u*10_000 + uint64(v)
+		i += 4
+	}
+	for ; i < n; i++ {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		u = u*10 + uint64(d)
+	}
+	if neg {
+		if u > uint64(math.MaxInt64)+1 {
+			return 0, false
+		}
+		if u == uint64(math.MaxInt64)+1 {
+			return math.MinInt64, true
+		}
+		return -int64(u), true
+	}
+	if u > math.MaxInt64 {
 		return 0, false
 	}
-	return v, true
+	return int64(u), true
 }
 
 func parseInt64Fast(raw []byte) (int64, bool) {
@@ -438,138 +357,16 @@ func parseInt64Fast(raw []byte) (int64, bool) {
 }
 
 // appendInt64Fast appends signed base-10 ASCII representation of v to dst
-// using the 200-byte fastconv.DigitPairs lookup table and 4-digit division
-// chunking (zero allocations, handles math.MinInt64 exactly).
+// via fastconv.AppendInt64 (zero allocations, handles math.MinInt64 exactly).
 func appendInt64Fast(dst []byte, v int64) []byte {
-	var u uint64
-	if v < 0 {
-		dst = append(dst, '-')
-		u = uint64(-v)
-	} else {
-		u = uint64(v)
-	}
-	if u < 10 {
-		return append(dst, byte('0'+u))
-	}
-	if u < 100 {
-		p := u * 2
-		return append(dst, fastconv.DigitPairs[p], fastconv.DigitPairs[p+1])
-	}
-	if u < 10000 {
-		q := u / 100
-		r := (u - q*100) * 2
-		if q < 10 {
-			return append(dst, byte('0'+q), fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
-		}
-		p := q * 2
-		return append(dst, fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
-	}
-	var buf [20]byte
-	i := 20
-	for u >= 10000 {
-		q := u / 10000
-		rem := u - q*10000
-		hi := rem / 100
-		lo := rem - hi*100
-		hi2 := hi * 2
-		lo2 := lo * 2
-		i -= 4
-		buf[i] = fastconv.DigitPairs[hi2]
-		buf[i+1] = fastconv.DigitPairs[hi2+1]
-		buf[i+2] = fastconv.DigitPairs[lo2]
-		buf[i+3] = fastconv.DigitPairs[lo2+1]
-		u = q
-	}
-	if u >= 100 {
-		q := u / 100
-		r := (u - q*100) * 2
-		i -= 2
-		buf[i] = fastconv.DigitPairs[r]
-		buf[i+1] = fastconv.DigitPairs[r+1]
-		u = q
-	}
-	if u >= 10 {
-		p := u * 2
-		i -= 2
-		buf[i] = fastconv.DigitPairs[p]
-		buf[i+1] = fastconv.DigitPairs[p+1]
-	} else {
-		i--
-		buf[i] = byte('0' + u)
-	}
-	return append(dst, buf[i:]...)
+	return fastconv.AppendInt64(dst, v)
 }
 
-// parseFloat64Fast uses a streamlined branch-minimal Clinger exact IEEE-754
-// fast path for decimal numbers without exponents (<=15 significant digits,
-// <=22 fractional digits), delegating scientific notation and edge cases to
-// fastconv.ParseFloat64Fast and strconv.ParseFloat with zero allocations.
+// parseFloat64Fast parses float64 via fastconv.ParseFloat64Fast with a
+// strconv.ParseFloat fallback for edge cases and extended exponents.
 func parseFloat64Fast(raw []byte) (float64, bool) {
-	n := len(raw)
-	if n == 0 {
+	if len(raw) == 0 {
 		return 0, false
-	}
-	i := 0
-	neg := false
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-	} else if raw[0] == '+' {
-		i = 1
-	}
-	if i >= n {
-		return 0, false
-	}
-	// Fast path: non-zero leading digit or single '0' followed by '.'.
-	if n-i <= 16 && (raw[i] != '0' || (i+1 < n && raw[i+1] == '.')) {
-		var mant uint64
-		// Parse integer part.
-		intStart := i
-		for i < n {
-			d := raw[i] - '0'
-			if d > 9 {
-				break
-			}
-			mant = mant*10 + uint64(d)
-			i++
-		}
-		intDigits := i - intStart
-		if i == n && intDigits > 0 && intDigits <= 15 {
-			v := float64(mant)
-			if neg {
-				v = -v
-			}
-			return v, true
-		}
-		if i < n && raw[i] == '.' {
-			i++
-			fracStart := i
-			for i < n {
-				d := raw[i] - '0'
-				if d > 9 {
-					break
-				}
-				mant = mant*10 + uint64(d)
-				i++
-			}
-			fracDigits := i - fracStart
-			if i == n && (intDigits+fracDigits) > 0 && (intDigits+fracDigits) <= 15 {
-				if mant == 0 {
-					if neg {
-						return math.Copysign(0, -1), true
-					}
-					return 0, true
-				}
-				v := float64(mant)
-				if fracDigits > 0 {
-					v /= float64Pow10[fracDigits]
-				}
-				if neg {
-					v = -v
-				}
-				return v, true
-			}
-		}
 	}
 	if v, ok := fastconv.ParseFloat64Fast(raw); ok {
 		return v, true
@@ -581,19 +378,19 @@ func parseFloat64Fast(raw []byte) (float64, bool) {
 	return v, true
 }
 
+func putDigitPair(out []byte, val int) {
+	p := val * 2
+	out[0], out[1] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1]
+}
+
 func writeDateYYYYMMDD(out []byte, y, m, d int) {
 	yh := y / 100
-	yl := y - yh*100
-	out[0] = fastconv.DigitPairs[yh*2]
-	out[1] = fastconv.DigitPairs[yh*2+1]
-	out[2] = fastconv.DigitPairs[yl*2]
-	out[3] = fastconv.DigitPairs[yl*2+1]
+	putDigitPair(out[0:2], yh)
+	putDigitPair(out[2:4], y-yh*100)
 	out[4] = '-'
-	out[5] = fastconv.DigitPairs[m*2]
-	out[6] = fastconv.DigitPairs[m*2+1]
+	putDigitPair(out[5:7], m)
 	out[7] = '-'
-	out[8] = fastconv.DigitPairs[d*2]
-	out[9] = fastconv.DigitPairs[d*2+1]
+	putDigitPair(out[8:10], d)
 }
 
 // appendPGDateDaysDirect decodes PostgreSQL's 4-byte big-endian int32 days
@@ -708,15 +505,11 @@ func appendPGTimestampMicrosCached(dst, raw []byte, withTZ bool, cache *pgTimest
 		h := daySec / 3600
 		remSec := daySec - h*3600
 		mi := remSec / 60
-		se := remSec - mi*60
-		out[11] = fastconv.DigitPairs[h*2]
-		out[12] = fastconv.DigitPairs[h*2+1]
+		putDigitPair(out[11:13], h)
 		out[13] = ':'
-		out[14] = fastconv.DigitPairs[mi*2]
-		out[15] = fastconv.DigitPairs[mi*2+1]
+		putDigitPair(out[14:16], mi)
 		out[16] = ':'
-		out[17] = fastconv.DigitPairs[se*2]
-		out[18] = fastconv.DigitPairs[se*2+1]
+		putDigitPair(out[17:19], remSec-mi*60)
 		if cache != nil {
 			copy(cache.prefixBuf[10:19], out[10:19])
 			cache.secStartUS = dayStartUS + int64(daySec)*microsPerSecond
@@ -729,14 +522,10 @@ func appendPGTimestampMicrosCached(dst, raw []byte, withTZ bool, cache *pgTimest
 		fHi := micros / 10000
 		fRem := micros - fHi*10000
 		fMid := fRem / 100
-		fLo := fRem - fMid*100
 		out[19] = '.'
-		out[20] = fastconv.DigitPairs[fHi*2]
-		out[21] = fastconv.DigitPairs[fHi*2+1]
-		out[22] = fastconv.DigitPairs[fMid*2]
-		out[23] = fastconv.DigitPairs[fMid*2+1]
-		out[24] = fastconv.DigitPairs[fLo*2]
-		out[25] = fastconv.DigitPairs[fLo*2+1]
+		putDigitPair(out[20:22], fHi)
+		putDigitPair(out[22:24], fMid)
+		putDigitPair(out[24:26], fRem-fMid*100)
 		n = 26
 		for n > 20 && out[n-1] == '0' {
 			n--

@@ -6,6 +6,8 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/fastconv"
 )
 
@@ -280,40 +282,11 @@ func (e *rowEncoder) appendBlitBatch(dst []byte, cols []BlitColumn, nRows int) (
 	return BlitBinaryDataRowsInto(dst, cols, nRows)
 }
 
-var uuidHexLUT = func() (lut [256]byte) {
-	for i := range lut {
-		lut[i] = 0xff
-	}
-	for c := byte('0'); c <= '9'; c++ {
-		lut[c] = c - '0'
-	}
-	for c := byte('a'); c <= 'f'; c++ {
-		lut[c] = c - 'a' + 10
-	}
-	for c := byte('A'); c <= 'F'; c++ {
-		lut[c] = c - 'A' + 10
-	}
-	return lut
-}()
-
-var uuidCanonOffsets = [16]uint8{0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34}
-
-// parseCanonicalUUIDBytes decodes a standard 36-byte hyphenated RFC 4122 UUID
-// directly into dst (16 bytes) using uuidHexLUT without intermediate copying or
-// hex.Decode overhead. Falls back to parseUUIDBytes for non-canonical spellings.
+// parseCanonicalUUIDBytes decodes an RFC 4122 UUID directly into dst (16 bytes)
+// using pginput.UUID's unrolled branchless decoder.
 func parseCanonicalUUIDBytes(text []byte, dst []byte) bool {
-	if len(text) == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' && text[23] == '-' {
-		_ = dst[15]
-		var invalid byte
-		for i, off := range uuidCanonOffsets {
-			hi, lo := uuidHexLUT[text[off]], uuidHexLUT[text[off+1]]
-			dst[i] = (hi << 4) | lo
-			invalid |= hi | lo
-		}
-		return invalid < 16
-	}
 	var value [16]byte
-	if !parseUUIDBytes(text, &value) {
+	if !pginput.UUID(byteview.String(text), &value) {
 		return false
 	}
 	copy(dst, value[:])
