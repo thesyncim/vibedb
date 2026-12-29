@@ -687,7 +687,7 @@ func (c *Committer) wakeWorker() {
 		}
 	}
 	if wakeFD := c.wakeFD.Load(); wakeFD >= 0 && c.wakeOps != nil {
-		c.wakeOps.signalWakeEventFD(int(wakeFD))
+		c.wakeOps.SignalWakeEventFD(int(wakeFD))
 		c.wakeFDMu.RUnlock()
 		return
 	}
@@ -701,7 +701,7 @@ func (c *Committer) wakeWorker() {
 func (c *Committer) signalWakeEventFD() {
 	c.wakeFDMu.RLock()
 	if wakeFD := c.wakeFD.Load(); wakeFD >= 0 && c.wakeOps != nil {
-		c.wakeOps.signalWakeEventFD(int(wakeFD))
+		c.wakeOps.SignalWakeEventFD(int(wakeFD))
 	}
 	c.wakeFDMu.RUnlock()
 }

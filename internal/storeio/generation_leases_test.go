@@ -291,8 +291,8 @@ func TestExtentReclaimerAppendPunchableAfterIsMonotoneAndNonCircular(
 	if !slices.Equal(got, want) {
 		t.Fatalf("monotone traversal = %+v, want %+v", got, want)
 	}
-	if cursor.after != want[len(want)-1] {
-		t.Fatalf("final cursor = %+v, want %+v", cursor.after, want[len(want)-1])
+	if cursor.After != want[len(want)-1] {
+		t.Fatalf("final cursor = %+v, want %+v", cursor.After, want[len(want)-1])
 	}
 	window, next, done := reclaimer.AppendPunchableAfter(
 		window[:0], 6, 6, cursor, cap(window),
@@ -418,8 +418,8 @@ func TestExtentReclaimerAppendPunchableAfterFindsFloorGrowthAndReretirement(
 		window[:0], 8, 8, cursor, cap(window),
 	)
 	if len(window) != 1 || window[0] != rereturned || !done ||
-		next.after != rereturned {
-		t.Fatalf("re-retired window = %+v cursor=%+v done=%t", window, next.after, done)
+		next.After != rereturned {
+		t.Fatalf("re-retired window = %+v cursor=%+v done=%t", window, next.After, done)
 	}
 }
 
@@ -446,7 +446,7 @@ func TestExtentReclaimerAppendPunchableAfterAllocatesZero(t *testing.T) {
 		dst, cursor, done = reclaimer.AppendPunchableAfter(
 			dst[:0], 3, 3, cursor, 1,
 		)
-		if len(dst) != 1 || !done || cursor.after.RetiredGeneration != 2 {
+		if len(dst) != 1 || !done || cursor.After.RetiredGeneration != 2 {
 			panic("unexpected punchable traversal")
 		}
 	}); allocs != 0 {

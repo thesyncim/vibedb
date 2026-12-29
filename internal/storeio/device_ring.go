@@ -8,6 +8,8 @@ import (
 	"os"
 	"sync/atomic"
 	"syscall"
+
+	"github.com/thesyncim/vibekit/iouring"
 )
 
 const (
@@ -18,30 +20,25 @@ const (
 )
 
 const (
-	// MsgRingWakeUserData is the dedicated sentinel CQE UserData accepted as
-	// an unsolicited IORING_OP_MSG_RING wakeup on any Ring without tripping
-	// ErrOverflow. Callers waking Committer.RingFD() must pass this value as
-	// the msg argument to PrepareMsgRing.
-	MsgRingWakeUserData = ^uint64(0) - 16
-	ringWakePollTag     = ^uint64(0) - 17
+	ringWakePollTag = ^uint64(0) - 17
 )
 
 type ringWakeOps interface {
-	openWakeEventFD() (int, error)
-	signalWakeEventFD(fd int)
-	drainWakeEventFD(fd int)
-	closeWakeEventFD(fd int)
-	closeFDForIdleMultishot() error
+	OpenWakeEventFD() (int, error)
+	SignalWakeEventFD(fd int)
+	DrainWakeEventFD(fd int)
+	CloseWakeEventFD(fd int)
+	CloseFDForIdleMultishot() error
 }
 
 type ringQueue interface {
-	submissionCapacity() int
-	vectorWriteCapacity() int
+	SubmissionCapacity() int
+	VectorWriteCapacity() int
 	Buffer(index int) ([]byte, error)
 	PrepareWriteFixed(file, buffer, length int, offset int64, userData uint64, linked bool) error
-	prepareWriteFixedDataSync(file, buffer, length int, offset int64, userData uint64, linked bool, powerSafe bool) error
-	prepareWriteVectorDataSync(file int, writes []Write, bufferSize int, frameArena []byte, frameSize int, userData uint64, linked bool, powerSafe bool) (uint32, error)
-	prepareWriteBytes(file int, data []byte, offset int64, userData uint64, linked bool) error
+	PrepareWriteFixedDataSync(file, buffer, length int, offset int64, userData uint64, linked bool, powerSafe bool) error
+	PrepareWriteVectorDataSync(file int, writes []iouring.Write, bufferSize int, frameArena []byte, frameSize int, userData uint64, linked bool, powerSafe bool) (uint32, error)
+	PrepareWriteBytes(file int, data []byte, offset int64, userData uint64, linked bool) error
 	PrepareSync(file int, userData uint64, linked bool) error
 	PrepareDataSync(file int, userData uint64, linked bool) error
 	SubmitAndWait(min uint32) error
@@ -50,22 +47,23 @@ type ringQueue interface {
 }
 
 type ringDevice struct {
-	ring              *Ring
-	queue             ringQueue
-	bufferSize        int
-	buffers           int
-	seen              []uint64
-	frameArena        []byte
-	frameSize         int
-	powerSafe         bool
-	dsyncOff          bool
-	closed            bool
-	syncs             *SyncCounters
-	deferral          *SyncDeferral
-	wakeOps           ringWakeOps
-	wakeEventFD       int
-	wakePollArmed     bool
-	completionScratch []Completion
+	ring               *Ring
+	queue              ringQueue
+	bufferSize         int
+	buffers            int
+	seen               []uint64
+	frameArena         []byte
+	frameSize          int
+	powerSafe          bool
+	dsyncOff           bool
+	closed             bool
+	syncs              *SyncCounters
+	deferral           *SyncDeferral
+	wakeOps            ringWakeOps
+	wakeEventFD        int
+	wakePollArmed      bool
+	completionScratch  []Completion
+	writeVectorScratch []iouring.Write
 }
 
 func (d *ringDevice) ioRing() ringQueue {
@@ -76,7 +74,7 @@ func (d *ringDevice) ioRing() ringQueue {
 }
 
 func (d *ringDevice) submissionCapacity() int {
-	capacity := d.ioRing().submissionCapacity()
+	capacity := d.ioRing().SubmissionCapacity()
 	if d.wakePollArmed && capacity > 1 {
 		return capacity - 1
 	}
@@ -93,7 +91,7 @@ func (d *ringDevice) observeWakeCompletion(c Completion) bool {
 	}
 	if c.UserData == ringWakePollTag {
 		if d.wakeOps != nil && d.wakeEventFD >= 0 {
-			d.wakeOps.drainWakeEventFD(d.wakeEventFD)
+			d.wakeOps.DrainWakeEventFD(d.wakeEventFD)
 		}
 		if c.Flags&CQEFlagMore == 0 {
 			d.wakePollArmed = false
@@ -153,43 +151,43 @@ func (d *ringDevice) waitCompletions(want uint32) ([]Completion, error) {
 }
 
 func (d *ringDevice) enableWakePoll() (int, ringWakeOps, bool, error) {
-	if d == nil || d.closed || d.ring == nil || d.ring.submissionCapacity() < 4 {
+	if d == nil || d.closed || d.ring == nil || d.ring.SubmissionCapacity() < 4 {
 		return -1, nil, false, nil
 	}
 	ops, ok := any(d.ring).(ringWakeOps)
 	if !ok {
 		return -1, nil, false, nil
 	}
-	fd, err := ops.openWakeEventFD()
+	fd, err := ops.OpenWakeEventFD()
 	if err != nil {
 		return -1, nil, false, nil
 	}
 	if err := d.ring.PreparePollAdd(fd, PollIn, true, ringWakePollTag); err != nil {
-		ops.closeWakeEventFD(fd)
+		ops.CloseWakeEventFD(fd)
 		return -1, nil, false, nil
 	}
 	if err := d.ring.SubmitAndWait(0); err != nil {
-		ops.closeWakeEventFD(fd)
+		ops.CloseWakeEventFD(fd)
 		return -1, nil, false, err
 	}
 	// Verify the kernel accepted IORING_POLL_ADD_MULTI rather than completing
 	// immediately with -EINVAL (pre-5.13 kernels).
 	if avail := d.ring.Available(); avail > 0 {
-		maxPop := min(avail, uint32(d.ring.submissionCapacity()))
+		maxPop := min(avail, uint32(d.ring.SubmissionCapacity()))
 		comps, popErr := d.ring.PopBatch(maxPop)
 		if popErr != nil {
-			ops.closeWakeEventFD(fd)
+			ops.CloseWakeEventFD(fd)
 			return -1, nil, false, popErr
 		}
 		for _, c := range comps {
 			if c.UserData == ringWakePollTag {
 				if c.Result < 0 {
-					ops.closeWakeEventFD(fd)
+					ops.CloseWakeEventFD(fd)
 					return -1, nil, false, nil
 				}
-				ops.drainWakeEventFD(fd)
+				ops.DrainWakeEventFD(fd)
 				if c.Flags&CQEFlagMore == 0 {
-					ops.closeWakeEventFD(fd)
+					ops.CloseWakeEventFD(fd)
 					return -1, nil, false, nil
 				}
 			}
@@ -225,7 +223,7 @@ func (d *ringDevice) waitForWake() error {
 	if avail == 0 {
 		return nil
 	}
-	maxPop := min(avail, uint32(d.ring.submissionCapacity()))
+	maxPop := min(avail, uint32(d.ring.SubmissionCapacity()))
 	comps, err := d.ring.PopBatch(maxPop)
 	if err != nil {
 		return err
@@ -358,7 +356,7 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 		if err := d.submitSync(ringDataSyncTag, d.syncs.dataBarriers()); err != nil {
 			return err
 		}
-		if err := ring.prepareWriteFixedDataSync(
+		if err := ring.PrepareWriteFixedDataSync(
 			0, int(root.Buffer), int(root.Length), root.Offset, ringRootTag, false, d.powerSafe,
 		); err != nil {
 			return err
@@ -379,7 +377,7 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 			return err
 		}
 	}
-	if err := ring.prepareWriteFixedDataSync(
+	if err := ring.PrepareWriteFixedDataSync(
 		0, int(root.Buffer), int(root.Length), root.Offset, ringRootTag, false, d.powerSafe,
 	); err != nil {
 		return err
@@ -506,7 +504,7 @@ func (d *ringDevice) vectorCommitEligible(pages []Write, root Write) bool {
 	ring := d.ioRing()
 	if d.dsyncOff || len(pages) == 0 ||
 		d.submissionCapacity() < 2 ||
-		len(pages) > ring.vectorWriteCapacity() {
+		len(pages) > ring.VectorWriteCapacity() {
 		return false
 	}
 	nextOffset := pages[0].Offset
@@ -536,13 +534,27 @@ func (d *ringDevice) commitVector(pages []Write, root Write) error {
 	var err error
 	if len(pages) == 1 && !pages[0].frameNative() {
 		dataLength = pages[0].Length
-		err = ring.prepareWriteFixedDataSync(
+		err = ring.PrepareWriteFixedDataSync(
 			0, int(pages[0].Buffer), int(pages[0].Length),
 			pages[0].Offset, ringDataVectorTag, true, d.powerSafe,
 		)
 	} else {
-		dataLength, err = ring.prepareWriteVectorDataSync(
-			0, pages, d.bufferSize, d.frameArena, d.frameSize,
+		if cap(d.writeVectorScratch) < len(pages) {
+			d.writeVectorScratch = make([]iouring.Write, len(pages))
+		} else {
+			d.writeVectorScratch = d.writeVectorScratch[:len(pages)]
+		}
+		for i, w := range pages {
+			d.writeVectorScratch[i] = iouring.Write{
+				Offset:      w.Offset,
+				Length:      w.Length,
+				Buffer:      w.Buffer,
+				FrameIndex:  w.frameIndex,
+				FrameNative: w.frameNative(),
+			}
+		}
+		dataLength, err = ring.PrepareWriteVectorDataSync(
+			0, d.writeVectorScratch, d.bufferSize, d.frameArena, d.frameSize,
 			ringDataVectorTag, true, d.powerSafe,
 		)
 	}
@@ -550,7 +562,7 @@ func (d *ringDevice) commitVector(pages []Write, root Write) error {
 		return err
 	}
 	countSync(d.syncs.dataBarriers())
-	if err := ring.prepareWriteFixedDataSync(
+	if err := ring.PrepareWriteFixedDataSync(
 		0, int(root.Buffer), int(root.Length), root.Offset, ringRootTag, false, d.powerSafe,
 	); err != nil {
 		return err
@@ -700,7 +712,7 @@ func (d *ringDevice) prepareWrite(
 		if err != nil {
 			return err
 		}
-		return ring.prepareWriteBytes(
+		return ring.PrepareWriteBytes(
 			0, data, write.Offset, userData, linked,
 		)
 	}
@@ -711,7 +723,7 @@ func (d *ringDevice) prepareWrite(
 }
 
 func completionResult(completion Completion, expected uint32) error {
-	if err := completion.Err(); err != nil {
+	if err := completionErr(completion); err != nil {
 		return err
 	}
 	if completion.Result < 0 || uint64(completion.Result) != uint64(expected) {
@@ -728,9 +740,10 @@ func (d *ringDevice) Close() error {
 	d.seen = nil
 	d.frameArena = nil
 	d.completionScratch = nil
+	d.writeVectorScratch = nil
 	var wakeErr error
 	if d.wakeOps != nil && d.wakePollArmed && d.ring != nil {
-		wakeErr = d.wakeOps.closeFDForIdleMultishot()
+		wakeErr = d.wakeOps.CloseFDForIdleMultishot()
 		d.wakePollArmed = false
 	}
 	var err error

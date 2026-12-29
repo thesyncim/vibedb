@@ -4,8 +4,8 @@ package storeio
 
 import "syscall"
 
-// Err converts a negative completion result to syscall.Errno.
-func (c Completion) Err() error {
+// completionErr converts a negative completion result to syscall.Errno.
+func completionErr(c Completion) error {
 	if c.Result >= 0 {
 		return nil
 	}

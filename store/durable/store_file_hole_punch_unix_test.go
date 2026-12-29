@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibekit/holepunch"
 	"golang.org/x/sys/unix"
 )
 
@@ -38,7 +39,7 @@ func TestFileStorePlatformHolePunchReducesAllocatedBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	supported, err := punchFileStoreHole(file, offset, length)
+	supported, err := holepunch.PunchHole(file, offset, length)
 	if err != nil {
 		t.Fatal(err)
 	}

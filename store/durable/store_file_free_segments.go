@@ -381,7 +381,8 @@ func (c *Table) releaseNonResidentHolders() {
 		return inside || at != 0 && extent.Offset < ranges[at-1][1]
 	})
 	if len(absorbed) != len(c.retirementAbsorbed) {
-		c.retirementAbsorbed, c.holePunchAbsorbedCursor = absorbed, 0
+		c.retirementAbsorbed = absorbed
+		c.holePunchScheduler.ResetAbsorbedCursor()
 	}
 }
 

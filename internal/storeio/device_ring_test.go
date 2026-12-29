@@ -7,6 +7,8 @@ import (
 	"math"
 	"syscall"
 	"testing"
+
+	"github.com/thesyncim/vibekit/iouring"
 )
 
 type fakeRingOpKind uint8
@@ -73,14 +75,14 @@ func newFakeRingQueue(sqEntries, bufferCount, bufferSize, vectorCap int) *fakeRi
 	}
 }
 
-func (f *fakeRingQueue) submissionCapacity() int {
+func (f *fakeRingQueue) SubmissionCapacity() int {
 	if f.closed {
 		return 0
 	}
 	return f.sqEntries
 }
 
-func (f *fakeRingQueue) vectorWriteCapacity() int {
+func (f *fakeRingQueue) VectorWriteCapacity() int {
 	if f.closed {
 		return 0
 	}
@@ -138,7 +140,7 @@ func (f *fakeRingQueue) PrepareWriteFixed(
 	return nil
 }
 
-func (f *fakeRingQueue) prepareWriteFixedDataSync(
+func (f *fakeRingQueue) PrepareWriteFixedDataSync(
 	file, buffer, length int, offset int64, userData uint64, linked bool, powerSafe bool,
 ) error {
 	if file != 0 || buffer < 0 || buffer >= len(f.buffers) || length < 0 || length > f.bufferSize || offset < 0 {
@@ -164,8 +166,8 @@ func (f *fakeRingQueue) prepareWriteFixedDataSync(
 	return nil
 }
 
-func (f *fakeRingQueue) prepareWriteVectorDataSync(
-	file int, writes []Write, bufferSize int, frameArena []byte, frameSize int,
+func (f *fakeRingQueue) PrepareWriteVectorDataSync(
+	file int, writes []iouring.Write, bufferSize int, frameArena []byte, frameSize int,
 	userData uint64, linked bool, powerSafe bool,
 ) (uint32, error) {
 	if f.closed {
@@ -188,9 +190,9 @@ func (f *fakeRingQueue) prepareWriteVectorDataSync(
 			return 0, syscall.EINVAL
 		}
 		var data []byte
-		if write.frameNative() {
+		if write.FrameNative {
 			var err error
-			data, err = writeBytes(nil, bufferSize, frameArena, frameSize, write)
+			data, err = iouring.WriteBytes(nil, bufferSize, frameArena, frameSize, write)
 			if err != nil {
 				return 0, err
 			}
@@ -231,7 +233,7 @@ func (f *fakeRingQueue) prepareWriteVectorDataSync(
 	return uint32(total), nil
 }
 
-func (f *fakeRingQueue) prepareWriteBytes(
+func (f *fakeRingQueue) PrepareWriteBytes(
 	file int, data []byte, offset int64, userData uint64, linked bool,
 ) error {
 	if file != 0 || len(data) == 0 || len(data) > math.MaxInt32 || offset < 0 {
@@ -496,7 +498,7 @@ func TestRingDeviceCommitDataChunkFailureStopsBeforeRoot(t *testing.T) {
 	copy(rootBuf, bytes.Repeat([]byte{0xaa}, pageSize))
 	root := Write{Offset: 0, Length: pageSize, Buffer: 0}
 
-	wantErr := Completion{Result: -int32(syscall.EIO)}.Err()
+	wantErr := completionErr(Completion{Result: -int32(syscall.EIO)})
 	err = dev.Commit(pages, root)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("Commit error = %v, want %v", err, wantErr)

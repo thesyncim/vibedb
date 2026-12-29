@@ -3,6 +3,8 @@ package storeio
 import (
 	"encoding/binary"
 	"fmt"
+
+	"github.com/thesyncim/vibekit/holepunch"
 )
 
 // FreeExtent is one page-aligned physical range retired by a copy-on-write
@@ -14,11 +16,7 @@ import (
 // the lesser: the merged range is reachable from every generation either input
 // was reachable from, so taking the minimum would advertise the older half for
 // reuse while a recovery root could still dereference the newer one.
-type FreeExtent struct {
-	Offset            uint64
-	Length            uint64
-	RetiredGeneration uint64
-}
+type FreeExtent = holepunch.Extent
 
 func decodeFreeExtent(src []byte) FreeExtent {
 	return FreeExtent{
