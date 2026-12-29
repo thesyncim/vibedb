@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/bits"
+
+	"github.com/thesyncim/vibecodec/vkl1"
 )
 
 // FindKeyPoint looks up key in the compact stripe, using zero-closure fast
@@ -91,14 +93,14 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 	}
 	keyLen := len(key)
 	loBlock, hiBlock := 0, numBlocks
-	if sc != nil && numBlocks >= vkl1MinBlocks {
+	if sc != nil && numBlocks >= vkl1.MinBlocks {
 		firstOff := binary.LittleEndian.Uint32(data[0:])
 		lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
-		if !sc.vkl1.matches(len(data), rows, firstOff, lastOff, uint8(compactStreamFront)) {
-			sc.vkl1.fitFront(data, rows, numBlocks, firstOff, lastOff)
+		if !sc.vkl1.Matches(len(data), rows, firstOff, lastOff, uint8(compactStreamFront)) {
+			sc.vkl1.FitFront(data, rows, numBlocks, firstOff, lastOff)
 		}
-		if sc.vkl1.state == vkl1StateActive {
-			if pos, exact, ok := vkl1LocateFrontBlock(data, numBlocks, key, &sc.vkl1); ok {
+		if sc.vkl1.State == vkl1.StateActive {
+			if pos, exact, ok := vkl1.LocateFrontBlock(data, numBlocks, key, &sc.vkl1); ok {
 				if exact {
 					return pos, true
 				}
@@ -487,15 +489,15 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 
 	// Locate restart block using VKL1 when warm & linear, else binary search.
 	loBlock, hiBlock := 0, numBlocks
-	if sc != nil && numBlocks >= vkl1MinBlocks && useWord {
+	if sc != nil && numBlocks >= vkl1.MinBlocks && useWord {
 		firstOff := binary.LittleEndian.Uint32(data[0:])
 		lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
-		if !sc.vkl1.matches(len(data), v.rows, firstOff, lastOff, uint8(compactStreamAlphabet)) {
-			sc.vkl1.fitAlpha(data, dataBits, v.rows, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
+		if !sc.vkl1.Matches(len(data), v.rows, firstOff, lastOff, uint8(compactStreamAlphabet)) {
+			sc.vkl1.FitAlpha(data, dataBits, v.rows, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
 		}
-		if sc.vkl1.state == vkl1StateActive && targetLen == int(sc.vkl1.digitLen) && alphaLen == sc.vkl1.alphaN {
-			if targetVal, ok := vkl1EncodeAlphabetKey(codes, alphaLen); ok {
-				if pos, exact, ok := vkl1LocateAlphaBlock(data, dataBits, v.rows, numBlocks, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes, targetVal, &sc.vkl1); ok {
+		if sc.vkl1.State == vkl1.StateActive && targetLen == int(sc.vkl1.DigitLen) && alphaLen == sc.vkl1.AlphaN {
+			if targetVal, ok := vkl1.EncodeAlphabetKey(codes, alphaLen); ok {
+				if pos, exact, ok := vkl1.LocateAlphaBlock(data, dataBits, v.rows, numBlocks, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes, targetVal, &sc.vkl1); ok {
 					if exact {
 						return pos, true, true
 					}

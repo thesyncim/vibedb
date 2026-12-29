@@ -7,11 +7,13 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+
+	"github.com/thesyncim/vibecodec/vkl1"
 )
 
 func TestVKL1LeafModelPointerFree(t *testing.T) {
-	if vli1TypeHasPointer(reflect.TypeOf(vkl1LeafModel{})) {
-		t.Fatal("vkl1LeafModel contains a Go pointer")
+	if vli1TypeHasPointer(reflect.TypeOf(vkl1.LeafModel{})) {
+		t.Fatal("vkl1.LeafModel contains a Go pointer")
 	}
 }
 
@@ -100,7 +102,7 @@ func TestVKL1ParityAcrossDistributionsAndSizes(t *testing.T) {
 					wantR, wantOK := view.FindKey(probe)
 					gotR, gotOK := view.FindKeyPointScratch(probe, &sc)
 					if gotR != wantR || gotOK != wantOK {
-						t.Fatalf("kind=%d width=%d dictCount=%d dictDir=%x dictData=%q probe=%q got=(%d,%v) want=(%d,%v) state=%d mode=%d", view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, probe, gotR, gotOK, wantR, wantOK, sc.vkl1.state, sc.vkl1.mode)
+						t.Fatalf("kind=%d width=%d dictCount=%d dictDir=%x dictData=%q probe=%q got=(%d,%v) want=(%d,%v) state=%d mode=%d", view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, probe, gotR, gotOK, wantR, wantOK, sc.vkl1.State, sc.vkl1.Mode)
 					}
 				}
 				check(nil)
@@ -132,8 +134,8 @@ func TestVKL1ParityAcrossDistributionsAndSizes(t *testing.T) {
 				}
 				check(recs[n-1].Key)
 
-				if n >= vkl1MinBlocks*compactStreamRestart && (view.key.kind == compactStreamAlphabet || view.key.kind == compactStreamFront) && (dist == "ascii_decimal_jitter" || dist == "uuid_prefix" || dist == "front_mixed" || dist == "seq_u64") {
-					if sc.vkl1.state != vkl1StateActive {
+				if n >= vkl1.MinBlocks*compactStreamRestart && (view.key.kind == compactStreamAlphabet || view.key.kind == compactStreamFront) && (dist == "ascii_decimal_jitter" || dist == "uuid_prefix" || dist == "front_mixed" || dist == "seq_u64") {
+					if sc.vkl1.State != vkl1.StateActive {
 						t.Fatalf("expected VKL1 active for %s n=%d (kind=%d width=%d dictCount=%d dictDir=%x dictData=%q), got %+v", dist, n, view.key.kind, view.key.width, view.key.dictCount, view.key.dictDir, view.key.dictData, sc.vkl1)
 					}
 				}
@@ -244,7 +246,7 @@ func BenchmarkVKL1LeafLocator(b *testing.B) {
 				// Warm binary-only scratch (vkl1 disabled) vs warm VKL1 scratch.
 				var scBin, scVKL CompactPointScratch
 				view.FindKeyPointScratch(probes[0], &scBin)
-				scBin.vkl1.state = vkl1StateDisabled
+				scBin.vkl1.State = vkl1.StateDisabled
 				view.FindKeyPointScratch(probes[0], &scVKL)
 
 				b.Run("bsearch", func(b *testing.B) {

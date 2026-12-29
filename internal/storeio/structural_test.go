@@ -374,6 +374,15 @@ func TestStructuralSIMDMatchesScalar(t *testing.T) {
 	}
 }
 
+func fsstNextEscapeScalar(src []byte) int {
+	for i, b := range src {
+		if b == fsstEscapeCode {
+			return i
+		}
+	}
+	return len(src)
+}
+
 func FuzzStructuralStrings(f *testing.F) {
 	f.Add([]byte("2026-12-22T12:00:00Z"), []byte("2026-12-22T12:00:01Z"))
 	f.Add([]byte("550e8400-e29b-41d4-a716-446655440000"), []byte("550e8400-e29b-41d4-a716-446655440001"))

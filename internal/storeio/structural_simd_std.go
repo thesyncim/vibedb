@@ -1,17 +1,11 @@
-//go:build !go1.27 || go1.28 || !goexperiment.simd || (!arm64 && !amd64)
-
 package storeio
 
-var (
-	countStructuralRangeU32Impl = countStructuralRangeU32Scalar
-	fsstNextEscapeImpl          = fsstNextEscapeScalar
+import (
+	"github.com/thesyncim/vibecodec/structural"
+	"github.com/thesyncim/vibecodec/structuralfsst"
 )
 
-func fsstNextEscapeScalar(src []byte) int {
-	for i, b := range src {
-		if b == fsstEscapeCode {
-			return i
-		}
-	}
-	return len(src)
-}
+var (
+	countStructuralRangeU32Impl = structural.CountRangeU32
+	fsstNextEscapeImpl          = structuralfsst.NextEscape
+)
