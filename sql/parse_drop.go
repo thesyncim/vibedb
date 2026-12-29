@@ -125,15 +125,10 @@ func (p *Parser) parseDropIndex() error {
 	if err != nil {
 		return err
 	}
-	behavior := p.acceptDropBehavior()
-	if multiple || behavior == dropCascade {
-		if err := p.expectEnd(); err != nil {
-			return err
-		}
-		if multiple {
-			return p.featureNotSupportedHere("DROP INDEX of multiple indexes is not supported")
-		}
-		return p.featureNotSupportedHere("DROP INDEX CASCADE is not supported")
+	if err := p.rejectUnsupportedDrop(multiple, p.acceptDropBehavior(),
+		"DROP INDEX of multiple indexes is not supported",
+		"DROP INDEX CASCADE is not supported"); err != nil {
+		return err
 	}
 	if p.acceptKeyword(kwOn) {
 		table, pos, err := p.parseTableName()
@@ -221,6 +216,19 @@ func (p *Parser) acceptDropBehavior() dropBehavior {
 		return dropRestrict
 	}
 	return dropBehaviorNone
+}
+
+func (p *Parser) rejectUnsupportedDrop(multiple bool, behavior dropBehavior, multiMsg, cascadeMsg string) error {
+	if !multiple && behavior != dropCascade {
+		return nil
+	}
+	if err := p.expectEnd(); err != nil {
+		return err
+	}
+	if multiple {
+		return p.featureNotSupportedHere(multiMsg)
+	}
+	return p.featureNotSupportedHere(cascadeMsg)
 }
 
 // parseUnsupportedDrop validates the complete structural grammar before

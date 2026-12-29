@@ -367,23 +367,27 @@ func (e *ScalarExpr) typedConstantCastType() (ScalarCastTarget, bool) {
 	return target, known && typed
 }
 
+var scalarCastTypeNames = [...]string{
+	ScalarCastText:    "text",
+	ScalarCastBoolean: "boolean",
+	ScalarCastNumeric: "numeric",
+	ScalarCastJSON:    "json",
+	ScalarCastArray:   "array",
+	ScalarCastVector:  "vector",
+}
+
 func scalarCastTypeName(target ScalarCastTarget) string {
-	switch target {
-	case ScalarCastText:
-		return "text"
-	case ScalarCastBoolean:
-		return "boolean"
-	case ScalarCastNumeric:
-		return "numeric"
-	case ScalarCastJSON:
-		return "json"
-	case ScalarCastArray:
-		return "array"
-	case ScalarCastVector:
-		return "vector"
-	default:
-		return "unknown"
+	if int(target) < len(scalarCastTypeNames) && scalarCastTypeNames[target] != "" {
+		return scalarCastTypeNames[target]
 	}
+	return "unknown"
+}
+
+func castLabel(postfix bool) string {
+	if postfix {
+		return "cast"
+	}
+	return "CAST"
 }
 
 func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
@@ -463,10 +467,7 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 	if target == ScalarCastVector && p.tok.kind == tokLParen {
 		p.advance()
 		if p.tok.kind != tokNumber {
-			if postfix {
-				return nil, p.errHere("expected positive integer vector dimension in cast")
-			}
-			return nil, p.errHere("expected positive integer vector dimension in CAST")
+			return nil, p.errHere("expected positive integer vector dimension in " + castLabel(postfix))
 		}
 		if _, ok := parsePositiveSparseOrVectorDim(p.tok.text); !ok {
 			return nil, p.errHere("VECTOR/SPARSEVEC dimension must be a positive integer between 1 and 1000000")
@@ -494,11 +495,8 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 		bracketPos := p.tok.pos
 		p.advance()
 		if p.tok.kind != tokRBracket {
-			msg := "CAST array bounds and modifiers are not supported; use [] for array casts"
-			if postfix {
-				msg = "cast array bounds and modifiers are not supported; use [] for array casts"
-			}
-			return nil, newFeatureNotSupportedError(p.lx.src, bracketPos, msg)
+			return nil, newFeatureNotSupportedError(p.lx.src, bracketPos,
+				castLabel(postfix)+" array bounds and modifiers are not supported; use [] for array casts")
 		}
 		p.advance()
 		target = ScalarCastArray

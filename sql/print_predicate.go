@@ -40,9 +40,7 @@ func (p *printer) expr(e *Expr) {
 			p.subquery(e.Subquery)
 			return
 		}
-		p.word("(")
-		p.operands(e.List)
-		p.raw(")")
+		p.paren(func() { p.operands(e.List) })
 	case ExprBetween:
 		if len(e.List) != 2 {
 			p.fail("a BETWEEN condition without two bounds")
@@ -229,18 +227,7 @@ func (p *printer) truth(e *Expr) {
 		return
 	}
 	if value.Kind == ScalarBinary {
-		operator := ""
-		switch value.Op {
-		case ScalarDistinct:
-			operator = "IS DISTINCT FROM"
-		case ScalarNotDistinct:
-			operator = "IS NOT DISTINCT FROM"
-		case ScalarOverlaps:
-			operator = "&&"
-		case ScalarTSMatch:
-			operator = "@@"
-		}
-		if operator != "" {
+		if operator := binaryTruthOperator(value.Op); operator != "" {
 			p.left(value.Left)
 			p.word(operator)
 			p.scalar(value.Right, 1)
@@ -248,6 +235,25 @@ func (p *printer) truth(e *Expr) {
 		}
 	}
 	p.group(value)
+}
+
+var binaryTruthOps = [...]struct {
+	op   ScalarOp
+	text string
+}{
+	{ScalarDistinct, "IS DISTINCT FROM"},
+	{ScalarNotDistinct, "IS NOT DISTINCT FROM"},
+	{ScalarOverlaps, "&&"},
+	{ScalarTSMatch, "@@"},
+}
+
+func binaryTruthOperator(op ScalarOp) string {
+	for _, entry := range binaryTruthOps {
+		if entry.op == op {
+			return entry.text
+		}
+	}
+	return ""
 }
 
 // booleanTest recognises the CASE that scalarBooleanTest builds for IS TRUE and
@@ -448,11 +454,7 @@ func rowColumn(branches []*Expr, i int) *Expr {
 }
 
 func (p *printer) rowComparison(branches []*Expr) {
-	p.word("(")
-	p.list(len(branches), func(i int) { p.path(rowColumn(branches, i).Path) })
-	p.raw(")")
+	p.paren(func() { p.list(len(branches), func(i int) { p.path(rowColumn(branches, i).Path) }) })
 	p.comparison(rowColumn(branches, len(branches)-1).Op)
-	p.word("(")
-	p.list(len(branches), func(i int) { p.operand(rowColumn(branches, i).Value) })
-	p.raw(")")
+	p.paren(func() { p.list(len(branches), func(i int) { p.operand(rowColumn(branches, i).Value) }) })
 }

@@ -137,10 +137,14 @@ func (p *printer) list(n int, item func(i int)) {
 	}
 }
 
-func (p *printer) names(names []string) {
+func (p *printer) paren(fn func()) {
 	p.word("(")
-	p.list(len(names), func(i int) { p.ident(names[i]) })
+	fn()
 	p.raw(")")
+}
+
+func (p *printer) names(names []string) {
+	p.paren(func() { p.list(len(names), func(i int) { p.ident(names[i]) }) })
 }
 
 // --- queries --------------------------------------------------------------
@@ -769,9 +773,9 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 			return
 		}
 		p.list(len(rows), func(i int) {
-			p.word("(")
-			p.list(len(rows[i].Values), func(j int) { p.setValue(&rows[i].Values[j]) })
-			p.raw(")")
+			p.paren(func() {
+				p.list(len(rows[i].Values), func(j int) { p.setValue(&rows[i].Values[j]) })
+			})
 		})
 	case SetTableExpr:
 		if s := e.Select; s.From[0].Kind == RelationDerived || s.Where != nil || len(s.Columns) != 1 || len(s.Columns[0].Path.Segments) != 0 {
@@ -844,25 +848,21 @@ func (p *printer) setValue(v *SetValue) {
 	}
 }
 
+var sqlTypeCastSpellings = [...]string{
+	SQLTypeInt2:    "int2",
+	SQLTypeInt4:    "int4",
+	SQLTypeInt8:    "int8",
+	SQLTypeFloat4:  "float4",
+	SQLTypeFloat8:  "float8",
+	SQLTypeNumeric: "numeric",
+	SQLTypeBool:    "bool",
+}
+
 func sqlTypeCastSpelling(t SQLType) string {
-	switch t {
-	case SQLTypeInt2:
-		return "int2"
-	case SQLTypeInt4:
-		return "int4"
-	case SQLTypeInt8:
-		return "int8"
-	case SQLTypeFloat4:
-		return "float4"
-	case SQLTypeFloat8:
-		return "float8"
-	case SQLTypeNumeric:
-		return "numeric"
-	case SQLTypeBool:
-		return "bool"
-	default:
-		return "text"
+	if int(t) < len(sqlTypeCastSpellings) && sqlTypeCastSpellings[t] != "" {
+		return sqlTypeCastSpellings[t]
 	}
+	return "text"
 }
 
 // --- names and operands ---------------------------------------------------

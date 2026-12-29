@@ -106,10 +106,8 @@ const (
 // String returns the canonical SQL spelling of an ON COMMIT action.
 func (a TempTableOnCommit) String() string {
 	switch a {
-	case OnCommitDeleteRows:
-		return "DELETE ROWS"
-	case OnCommitDrop:
-		return "DROP"
+	case OnCommitDeleteRows, OnCommitDrop:
+		return [...]string{"", "DELETE ROWS", "DROP"}[a]
 	default:
 		return "PRESERVE ROWS"
 	}
@@ -295,18 +293,10 @@ const (
 
 // String returns the canonical SQL spelling of a referential action.
 func (a ReferentialAction) String() string {
-	switch a {
-	case ReferentialRestrict:
-		return "RESTRICT"
-	case ReferentialCascade:
-		return "CASCADE"
-	case ReferentialSetNull:
-		return "SET NULL"
-	case ReferentialSetDefault:
-		return "SET DEFAULT"
-	default:
-		return "NO ACTION"
+	if a >= ReferentialRestrict && a <= ReferentialSetDefault {
+		return [...]string{"", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"}[a]
 	}
+	return "NO ACTION"
 }
 
 // ForeignKeyDef represents a column-level or table-level FOREIGN KEY constraint.
@@ -385,26 +375,14 @@ type AlterTableOp struct {
 }
 
 // An AlterTableStmt alters an existing table's schema or metadata.
+// The embedded AlterTableOp mirrors Actions[0] for single-action callers;
+// Pos holds the target table name's byte offset and shadows AlterTableOp.Pos.
 type AlterTableStmt struct {
-	Action         AlterTableAction
-	Table          string
-	Only           bool
-	Column         ColumnDef
-	ForeignKey     *ForeignKeyDef
-	Exclude        *ExcludeConstraintDef
-	PrimaryKey     []*PathExpr
-	UniqueColumns  []*PathExpr
-	OldName        string
-	NewName        string
-	UsingExpr      *ScalarExpr
-	UsingSQL       string
-	PartitionChild string
-	PartitionBound *PartitionOfSpec
-	ExpireBefore   *Operand
-	IfNotExists    bool
-	IfExists       bool
-	TableIfExists  bool
-	Pos            int
+	AlterTableOp
+	Table         string
+	Only          bool
+	TableIfExists bool
+	Pos           int
 	// Actions holds all sub-actions in source order (len >= 1 for a parsed ALTER TABLE).
 	Actions []AlterTableOp
 	// inlineAction avoids heap allocation for the common single-action case.
