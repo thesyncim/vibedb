@@ -101,12 +101,7 @@ func ApplyCreateRole(cur RBACCatalogSnapshot, s *sqlast.CreateRoleStmt) (RBACCat
 		MemberOf:     inRoles,
 		ValidUntil:   validUntil,
 	})
-	next.Generation = cur.Generation + 1
-	next.Normalize()
-	if err := next.Validate(); err != nil {
-		return cur, false, err
-	}
-	return next, true, nil
+	return finalizeRBACMutation(cur, next, true)
 }
 
 // ApplyAlterRole applies ALTER ROLE / ALTER USER to a copy of cur.
@@ -115,13 +110,7 @@ func ApplyAlterRole(cur RBACCatalogSnapshot, s *sqlast.AlterRoleStmt) (RBACCatal
 		return cur, false, errors.New("vibedb: internal ALTER ROLE statement is nil")
 	}
 	next := cur.Clone()
-	idx := -1
-	for i := range next.Roles {
-		if next.Roles[i].Name == s.Name {
-			idx = i
-			break
-		}
-	}
+	idx := findRBACRoleIndex(next.Roles, s.Name)
 	if idx < 0 {
 		return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, s.Name)
 	}
@@ -172,12 +161,7 @@ func ApplyAlterRole(cur RBACCatalogSnapshot, s *sqlast.AlterRoleStmt) (RBACCatal
 			r.ValidUntil = ts
 		}
 	}
-	next.Generation = cur.Generation + 1
-	next.Normalize()
-	if err := next.Validate(); err != nil {
-		return cur, false, err
-	}
-	return next, true, nil
+	return finalizeRBACMutation(cur, next, true)
 }
 
 // ApplyDropRole applies DROP ROLE / DROP USER to a copy of cur.
@@ -191,13 +175,7 @@ func ApplyDropRole(cur RBACCatalogSnapshot, s *sqlast.DropRoleStmt, activeRole s
 		}
 	}
 	next := cur.Clone()
-	idx := -1
-	for i := range next.Roles {
-		if next.Roles[i].Name == s.Name {
-			idx = i
-			break
-		}
-	}
+	idx := findRBACRoleIndex(next.Roles, s.Name)
 	if idx < 0 {
 		if s.IfExists {
 			return cur, false, nil
@@ -227,12 +205,26 @@ func ApplyDropRole(cur RBACCatalogSnapshot, s *sqlast.DropRoleStmt, activeRole s
 			next.Roles[i].MemberOf = slices.Delete(next.Roles[i].MemberOf, mi, mi+1)
 		}
 	}
-	next.Generation = cur.Generation + 1
-	next.Normalize()
-	if err := next.Validate(); err != nil {
-		return cur, false, err
+	return finalizeRBACMutation(cur, next, true)
+}
+
+func findRBACRoleIndex(roles []RBACRole, name string) int {
+	for i := range roles {
+		if roles[i].Name == name {
+			return i
+		}
 	}
-	return next, true, nil
+	return -1
+}
+
+func findRBACGrantIndex(grants []RBACGrant, grantee string, kind RBACObjectKind, obj string) int {
+	for i := range grants {
+		g := &grants[i]
+		if g.Grantee == grantee && g.ObjectKind == kind && g.ObjectName == obj {
+			return i
+		}
+	}
+	return -1
 }
 
 func rbacRoleMap(roles []RBACRole) *bytemap.Table[*RBACRole] {
@@ -337,19 +329,13 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 	changed := false
 	for _, grantee := range s.Grantees {
 		for _, obj := range s.Objects {
-			found := false
-			for i := range next.Grants {
-				g := &next.Grants[i]
-				if g.Grantee == grantee && g.ObjectKind == objKind && g.ObjectName == obj {
-					found = true
-					if updated := g.Privileges | addMask; updated != g.Privileges {
-						g.Privileges = updated
-						changed = true
-					}
-					break
+			if idx := findRBACGrantIndex(next.Grants, grantee, objKind, obj); idx >= 0 {
+				g := &next.Grants[idx]
+				if updated := g.Privileges | addMask; updated != g.Privileges {
+					g.Privileges = updated
+					changed = true
 				}
-			}
-			if !found && addMask != 0 {
+			} else if addMask != 0 {
 				next.Grants = append(next.Grants, RBACGrant{
 					Grantee:    strings.Clone(grantee),
 					ObjectKind: objKind,
@@ -396,28 +382,16 @@ func ApplyRevoke(cur RBACCatalogSnapshot, s *sqlast.RevokeStmt, v RBACObjectVali
 	changed := false
 	for _, grantee := range s.Grantees {
 		for _, obj := range s.Objects {
-			for i := range next.Grants {
-				g := &next.Grants[i]
-				if g.Grantee == grantee && g.ObjectKind == objKind && g.ObjectName == obj {
-					updated := g.Privileges &^ clearMask
-					if updated != g.Privileges {
-						g.Privileges = updated
-						changed = true
-					}
-					break
+			if idx := findRBACGrantIndex(next.Grants, grantee, objKind, obj); idx >= 0 {
+				g := &next.Grants[idx]
+				if updated := g.Privileges &^ clearMask; updated != g.Privileges {
+					g.Privileges = updated
+					changed = true
 				}
 			}
 		}
 	}
-	if !changed {
-		return cur, false, nil
-	}
-	next.Generation = cur.Generation + 1
-	next.Normalize()
-	if err := next.Validate(); err != nil {
-		return cur, false, err
-	}
-	return next, true, nil
+	return finalizeRBACMutation(cur, next, changed)
 }
 
 // ApplyRemoveObjectGrants strips all grants referencing (kind, name) after a

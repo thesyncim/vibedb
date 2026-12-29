@@ -185,6 +185,23 @@ func (c *fkSnapshotCache) close() {
 	}
 }
 
+func appendFKIndexMasks(
+	snap *durable.Snapshot,
+	workspace *durable.IndexWorkspace,
+	masks []store.Mask,
+	indexName string,
+	rawVals [][]byte,
+	perm []int,
+) ([]store.Mask, error) {
+	var values [store.MaxIndexColumns]vibejson.Index
+	var entries [store.MaxIndexColumns]vibejson.IndexEntry
+	probes, err := buildIndexProbesFromRaw(rawVals, perm, &values, &entries)
+	if err != nil {
+		return masks, err
+	}
+	return snap.AppendIndexMasksInto(masks[:0], workspace, indexName, probes...)
+}
+
 func probeUniqueIndexExists(
 	parentSnap *durable.Snapshot,
 	workspace *durable.IndexWorkspace,
@@ -193,13 +210,8 @@ func probeUniqueIndexExists(
 	rawVals [][]byte,
 	perm []int,
 ) (bool, []store.Mask, error) {
-	var values [store.MaxIndexColumns]vibejson.Index
-	var entries [store.MaxIndexColumns]vibejson.IndexEntry
-	probes, err := buildIndexProbesFromRaw(rawVals, perm, &values, &entries)
-	if err != nil {
-		return false, masks, err
-	}
-	masks, err = parentSnap.AppendIndexMasksInto(masks[:0], workspace, indexName, probes...)
+	var err error
+	masks, err = appendFKIndexMasks(parentSnap, workspace, masks, indexName, rawVals, perm)
 	if err != nil {
 		return false, masks, fmt.Errorf("vibedb: probe parent unique index %q: %w", indexName, err)
 	}

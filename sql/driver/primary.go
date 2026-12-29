@@ -52,20 +52,22 @@ func isPrimaryPredicate(where *sqlast.Expr, primaryKey string) bool {
 	return isPrimaryPredicateMatch(where, primaryKey)
 }
 
-func isPrimaryPredicateMatch(where *sqlast.Expr, primaryKey string) bool {
-	if primaryKey == "" || where == nil || where.Path == nil || where.RightPath != nil {
+func isPrimaryPredicateShape(where *sqlast.Expr) bool {
+	if where == nil || where.Path == nil || where.RightPath != nil {
 		return false
 	}
 	switch where.Kind {
 	case sqlast.ExprCompare:
-		if where.Op != sqlast.OpEq || where.Subquery != nil {
-			return false
-		}
+		return where.Op == sqlast.OpEq && where.Subquery == nil
 	case sqlast.ExprIn:
-		if where.Negated || where.Subquery != nil {
-			return false
-		}
+		return !where.Negated && where.Subquery == nil
 	default:
+		return false
+	}
+}
+
+func isPrimaryPredicateMatch(where *sqlast.Expr, primaryKey string) bool {
+	if primaryKey == "" || !isPrimaryPredicateShape(where) {
 		return false
 	}
 	var scratch [128]byte
@@ -77,18 +79,7 @@ func isPrimaryPredicateMatch(where *sqlast.Expr, primaryKey string) bool {
 // it against the current table incarnation with a string comparison and no
 // allocation.
 func primaryPredicateIdentity(where *sqlast.Expr) (path string, candidate bool) {
-	if where == nil || where.Path == nil || where.RightPath != nil {
-		return "", false
-	}
-	switch where.Kind {
-	case sqlast.ExprCompare:
-		candidate = where.Op == sqlast.OpEq && where.Subquery == nil
-	case sqlast.ExprIn:
-		candidate = !where.Negated && where.Subquery == nil
-	default:
-		return "", false
-	}
-	if !candidate {
+	if !isPrimaryPredicateShape(where) {
 		return "", false
 	}
 	var scratch [128]byte

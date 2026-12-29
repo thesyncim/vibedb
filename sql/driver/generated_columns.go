@@ -392,13 +392,9 @@ func markGeneratedSlots(root vibejson.Node, slots []genColSlot, reject bool) (bo
 		if !hasNext {
 			return true, nil
 		}
-		keyBytes, clean := key.StringBytes()
-		if !clean {
-			var err error
-			if keyText, _, err = key.AppendText(keyText[:0]); err != nil {
-				return true, err
-			}
-			keyBytes = keyText
+		keyBytes, err := decodeObjectKeyBytes(key, &keyText)
+		if err != nil {
+			return true, err
 		}
 		for j := range slots {
 			if string(keyBytes) == slots[j].key {

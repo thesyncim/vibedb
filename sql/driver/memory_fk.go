@@ -170,6 +170,26 @@ func (tc *tempCatalog) fkSchema() *database {
 	return d
 }
 
+func (tc *tempCatalog) initMemoryFK(name string, selfMeta *tableMeta, selfTable *tempTable, fk foreignKeyMeta) (memoryFK, *tempTable, error) {
+	parentMeta := selfMeta
+	parent := selfTable
+	if fk.RefTable != name {
+		parent = tc.tables.get(fk.RefTable)
+		if parent.materialization != nil || parent.onCommit == sqlast.OnCommitDrop || parent.onCommit == sqlast.OnCommitDeleteRows {
+			return memoryFK{}, nil, fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
+		}
+		parentMeta = parent.meta
+	}
+	var f memoryFK
+	f.primary = slices.Equal(fk.RefColumns, parentMeta.primaryKeyPointers())
+	var err error
+	if f.paths, err = compileFKPointers(fk.Columns); err != nil {
+		return memoryFK{}, nil, err
+	}
+	f.reset()
+	return f, parent, nil
+}
+
 func (tc *tempCatalog) prepareFKs(name string, meta *tableMeta, ct *sqlast.CreateTableStmt) ([]memoryFK, error) {
 	defs := collectCreateTableForeignKeys(ct)
 	if len(defs) == 0 {
@@ -181,21 +201,10 @@ func (tc *tempCatalog) prepareFKs(name string, meta *tableMeta, ct *sqlast.Creat
 	}
 	indexes := make([]memoryFK, len(fks))
 	for i, fk := range fks {
-		parent := meta
-		if fk.RefTable != name {
-			t := tc.tables.get(fk.RefTable)
-			if t.materialization != nil || t.onCommit == sqlast.OnCommitDrop || t.onCommit == sqlast.OnCommitDeleteRows {
-				return nil, fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
-			}
-			parent = t.meta
-		}
-		f := &indexes[i]
-		f.primary = slices.Equal(fk.RefColumns, parent.primaryKeyPointers())
-		f.paths, err = compileFKPointers(fk.Columns)
+		indexes[i], _, err = tc.initMemoryFK(name, meta, nil, fk)
 		if err != nil {
 			return nil, err
 		}
-		f.reset()
 	}
 	meta.ForeignKeys = fks
 	return indexes, nil
@@ -360,19 +369,10 @@ func (c *conn) addMemoryForeignKey(ctx context.Context, next *tempTable, bare st
 	if err != nil {
 		return err
 	}
-	parent := next
-	if fk.RefTable != bare {
-		parent = tc.tables.get(fk.RefTable)
-		if parent.materialization != nil || parent.onCommit == sqlast.OnCommitDrop || parent.onCommit == sqlast.OnCommitDeleteRows {
-			return fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
-		}
-	}
-	var f memoryFK
-	f.primary = slices.Equal(fk.RefColumns, parent.meta.primaryKeyPointers())
-	if f.paths, err = compileFKPointers(fk.Columns); err != nil {
+	f, parent, err := tc.initMemoryFK(bare, next.meta, next, fk)
+	if err != nil {
 		return err
 	}
-	f.reset()
 	// Parent lookups read the live tables. A self reference sees the same
 	// rows: an added column cannot be the referenced unique key.
 	plan := c.memoryFKPlan()

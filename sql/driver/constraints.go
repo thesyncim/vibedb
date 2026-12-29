@@ -327,6 +327,25 @@ func parseStaticDefaultLiteralJSON(defaultSQL string) ([]byte, bool) {
 	return nil, false
 }
 
+func appendQueryCellJSON(dst []byte, cur query.Cursor, maxDocumentBytes int) ([]byte, []byte) {
+	if !cur.Next() {
+		return dst, jsonNullBytes
+	}
+	cell := cur.Cell(0)
+	if cell.IsNull() {
+		return dst, jsonNullBytes
+	}
+	raw := cell.JSON()
+	if cell.Kind() == query.TypeNumber {
+		if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
+			raw = integer
+		}
+	}
+	start := len(dst)
+	dst = append(dst, raw...)
+	return dst, dst[start:]
+}
+
 func (df *compiledDefaultField) evalInto(
 	dst []byte,
 	maxDocumentBytes int,
@@ -363,24 +382,8 @@ func (df *compiledDefaultField) evalInto(
 		df.runner.release(r)
 		return dst, nil, runErr
 	}
-	if !cur.Next() {
-		df.runner.release(r)
-		return dst, jsonNullBytes, nil
-	}
-	cell := cur.Cell(0)
-	if cell.IsNull() {
-		df.runner.release(r)
-		return dst, jsonNullBytes, nil
-	}
-	raw := cell.JSON()
-	if cell.Kind() == query.TypeNumber {
-		if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
-			raw = integer
-		}
-	}
-	start := len(dst)
-	dst = append(dst, raw...)
-	val := dst[start:]
+	var val []byte
+	dst, val = appendQueryCellJSON(dst, cur, maxDocumentBytes)
 	df.runner.release(r)
 	return dst, val, nil
 }
@@ -478,16 +481,9 @@ func applyColumnDefaultsAndIdentityOnly(
 				break
 			}
 			existingMembers++
-			var keyBytes []byte
-			if raw, clean := key.StringBytes(); clean {
-				keyBytes = raw
-			} else {
-				var textErr error
-				keyText, _, textErr = key.AppendText(keyText[:0])
-				if textErr != nil {
-					return document, nil
-				}
-				keyBytes = keyText
+			keyBytes, textErr := decodeObjectKeyBytes(key, &keyText)
+			if textErr != nil {
+				return document, nil
 			}
 			for j := range slots {
 				if !slots[j].present && byteview.String(keyBytes) == slots[j].key {
@@ -547,24 +543,18 @@ func applyColumnDefaultsAndIdentityOnly(
 			continue
 		}
 		df := &defs[i]
-		if df.identity != "" && df.identitySeq != "" {
+		isIdentitySeq := df.identity != "" && df.identitySeq != ""
+		if isIdentitySeq || (df.isIdentitySeqDefault && env.Sequences != nil) {
+			label := "DEFAULT"
+			if isIdentitySeq {
+				label = "IDENTITY"
+			}
 			if env.Sequences == nil {
-				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", df.key)
+				return nil, fmt.Errorf("vibedb: evaluate %s for %q: sequence provider unavailable", label, df.key)
 			}
 			v, seqErr := env.Sequences.NextVal(df.identitySeq)
 			if seqErr != nil {
-				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", df.key, seqErr)
-			}
-			ensureValScratch()
-			start := len(valScratch)
-			valScratch = strconv.AppendInt(valScratch, v, 10)
-			slots[i].value = valScratch[start:]
-			continue
-		}
-		if df.isIdentitySeqDefault && env.Sequences != nil {
-			v, seqErr := env.Sequences.NextVal(df.identitySeq)
-			if seqErr != nil {
-				return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", df.key, seqErr)
+				return nil, fmt.Errorf("vibedb: evaluate %s for %q: %w", label, df.key, seqErr)
 			}
 			ensureValScratch()
 			start := len(valScratch)
@@ -725,22 +715,8 @@ func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, env Expr
 	if err != nil {
 		return nil, err
 	}
-	if !cur.Next() {
-		return jsonNullBytes, nil
-	}
-	cell := cur.Cell(0)
-	if cell.IsNull() {
-		return jsonNullBytes, nil
-	}
-	raw := cell.JSON()
-	if cell.Kind() == query.TypeNumber {
-		if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
-			raw = integer
-		}
-	}
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
-	return cp, nil
+	_, val := appendQueryCellJSON(nil, cur, maxDocumentBytes)
+	return val, nil
 }
 
 func (meta *tableMeta) evalDefaultExpressionJSON(key, defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {

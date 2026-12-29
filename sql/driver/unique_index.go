@@ -66,6 +66,21 @@ func (c *cachedUniqueIndex) matches(meta *indexMeta) bool {
 	return true
 }
 
+func compileUniquePaths(indexName string, paths []string) ([]vibejson.CompiledPointer, error) {
+	compiledPaths := make([]vibejson.CompiledPointer, len(paths))
+	for column := range paths {
+		pointer, err := vibejson.CompilePointer(paths[column])
+		if err != nil {
+			return nil, fmt.Errorf(
+				"vibedb: compile unique index %q path %q: %w",
+				indexName, paths[column], err,
+			)
+		}
+		compiledPaths[column] = pointer
+	}
+	return compiledPaths, nil
+}
+
 func (meta *indexMeta) compileUniqueIndex() (compiledUniqueIndex, error) {
 	cacheable := len(meta.Name) <= 128 && len(meta.Paths) <= store.MaxIndexColumns
 	if cacheable {
@@ -81,18 +96,13 @@ func (meta *indexMeta) compileUniqueIndex() (compiledUniqueIndex, error) {
 		if cached := slot.Load(); cached.matches(meta) {
 			return cached.compiled, nil
 		}
+		compiledPaths, err := compileUniquePaths(meta.Name, meta.Paths)
+		if err != nil {
+			return compiledUniqueIndex{}, err
+		}
 		pathsCopy := make([]string, len(meta.Paths))
-		compiledPaths := make([]vibejson.CompiledPointer, len(meta.Paths))
 		for column := range meta.Paths {
-			pointer, err := vibejson.CompilePointer(meta.Paths[column])
-			if err != nil {
-				return compiledUniqueIndex{}, fmt.Errorf(
-					"vibedb: compile unique index %q path %q: %w",
-					meta.Name, meta.Paths[column], err,
-				)
-			}
 			pathsCopy[column] = strings.Clone(meta.Paths[column])
-			compiledPaths[column] = pointer
 		}
 		nameCopy := strings.Clone(meta.Name)
 		entry := &cachedUniqueIndex{
@@ -103,16 +113,9 @@ func (meta *indexMeta) compileUniqueIndex() (compiledUniqueIndex, error) {
 		slot.Store(entry)
 		return entry.compiled, nil
 	}
-	paths := make([]vibejson.CompiledPointer, len(meta.Paths))
-	for column := range meta.Paths {
-		pointer, err := vibejson.CompilePointer(meta.Paths[column])
-		if err != nil {
-			return compiledUniqueIndex{}, fmt.Errorf(
-				"vibedb: compile unique index %q path %q: %w",
-				meta.Name, meta.Paths[column], err,
-			)
-		}
-		paths[column] = pointer
+	paths, err := compileUniquePaths(meta.Name, meta.Paths)
+	if err != nil {
+		return compiledUniqueIndex{}, err
 	}
 	return compiledUniqueIndex{name: meta.Name, paths: paths}, nil
 }
@@ -489,6 +492,15 @@ func validateTransactionUniqueStatement(
 	)
 }
 
+func snapHasIndex(snapInfos []store.IndexInfo, name string) bool {
+	for _, info := range snapInfos {
+		if info.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func validateUniqueIndexesWithSnapshot(
 	ctx context.Context,
 	tbl *table,
@@ -507,17 +519,7 @@ func validateUniqueIndexesWithSnapshot(
 	snapInfos := snap.AppendIndexes(infoBuf[:0])
 	hasUnbacked := false
 	for _, idx := range indexes {
-		if !idx.Unique {
-			continue
-		}
-		found := false
-		for _, info := range snapInfos {
-			if info.Name == idx.Name {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if idx.Unique && !snapHasIndex(snapInfos, idx.Name) {
 			hasUnbacked = true
 			break
 		}
@@ -535,14 +537,7 @@ func validateUniqueIndexesWithSnapshot(
 		if !idx.Unique {
 			continue
 		}
-		found := false
-		for _, info := range snapInfos {
-			if info.Name == idx.Name {
-				found = true
-				break
-			}
-		}
-		if found {
+		if snapHasIndex(snapInfos, idx.Name) {
 			backed = append(backed, idx)
 		} else {
 			unbacked = append(unbacked, idx)

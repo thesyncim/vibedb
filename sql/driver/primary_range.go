@@ -39,6 +39,37 @@ type primaryRangeBinding struct {
 	lowerExclusive bool
 }
 
+func appendPrimaryRangeTerms(dst []primaryRangeTerm, expr *sqlast.Expr) ([]primaryRangeTerm, bool) {
+	switch expr.Kind {
+	case sqlast.ExprCompare:
+		if expr.Subquery != nil || expr.RightPath != nil {
+			return dst, false
+		}
+		term := primaryRangeTerm{operand: expr.Value}
+		switch expr.Op {
+		case sqlast.OpGt:
+			term.lower = true
+		case sqlast.OpGe:
+			term.lower, term.inclusive = true, true
+		case sqlast.OpLt:
+		case sqlast.OpLe:
+			term.inclusive = true
+		default:
+			return dst, false
+		}
+		return append(dst, term), true
+	case sqlast.ExprBetween:
+		if expr.Negated || len(expr.List) != 2 {
+			return dst, false
+		}
+		return append(dst,
+			primaryRangeTerm{operand: expr.List[0], lower: true, inclusive: true},
+			primaryRangeTerm{operand: expr.List[1], inclusive: true},
+		), true
+	}
+	return dst, false
+}
+
 // compilePrimaryRangeProgram recognizes range leaves only at the root or under
 // top-level AND. A range below OR/NOT cannot safely prune the whole predicate.
 // Multiple lower and upper terms are retained so bind can select their exact
@@ -68,36 +99,9 @@ func compilePrimaryRangeProgram(
 			string(expr.Path.AppendPointer(scratch[:0])) != primaryPath {
 			return false
 		}
-		switch expr.Kind {
-		case sqlast.ExprCompare:
-			if expr.Subquery != nil || expr.RightPath != nil {
-				return false
-			}
-			term := primaryRangeTerm{operand: expr.Value}
-			switch expr.Op {
-			case sqlast.OpGt:
-				term.lower = true
-			case sqlast.OpGe:
-				term.lower, term.inclusive = true, true
-			case sqlast.OpLt:
-			case sqlast.OpLe:
-				term.inclusive = true
-			default:
-				return false
-			}
-			terms = append(terms, term)
-			return true
-		case sqlast.ExprBetween:
-			if expr.Negated || len(expr.List) != 2 {
-				return false
-			}
-			terms = append(terms,
-				primaryRangeTerm{operand: expr.List[0], lower: true, inclusive: true},
-				primaryRangeTerm{operand: expr.List[1], inclusive: true},
-			)
-			return true
-		}
-		return false
+		var ok bool
+		terms, ok = appendPrimaryRangeTerms(terms, expr)
+		return ok
 	}
 	covered := collect(where)
 	if len(terms) == 0 {
@@ -146,35 +150,14 @@ func compileCompositePrimaryRangeProgram(
 		if colIdx < 0 {
 			return
 		}
-		switch expr.Kind {
-		case sqlast.ExprCompare:
-			if expr.Subquery != nil || expr.RightPath != nil {
-				return
+		if expr.Kind == sqlast.ExprCompare && expr.Op == sqlast.OpEq {
+			if expr.Subquery == nil && expr.RightPath == nil && !hasEq[colIdx] {
+				hasEq[colIdx] = true
+				eqOps[colIdx] = expr.Value
 			}
-			switch expr.Op {
-			case sqlast.OpEq:
-				if !hasEq[colIdx] {
-					hasEq[colIdx] = true
-					eqOps[colIdx] = expr.Value
-				}
-			case sqlast.OpGt:
-				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value, lower: true})
-			case sqlast.OpGe:
-				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value, lower: true, inclusive: true})
-			case sqlast.OpLt:
-				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value})
-			case sqlast.OpLe:
-				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value, inclusive: true})
-			}
-		case sqlast.ExprBetween:
-			if expr.Negated || len(expr.List) != 2 {
-				return
-			}
-			colTerms[colIdx] = append(colTerms[colIdx],
-				primaryRangeTerm{operand: expr.List[0], lower: true, inclusive: true},
-				primaryRangeTerm{operand: expr.List[1], inclusive: true},
-			)
-		case sqlast.ExprIn:
+			return
+		}
+		if expr.Kind == sqlast.ExprIn {
 			if expr.Negated || expr.Subquery != nil || len(expr.List) == 0 {
 				return
 			}
@@ -182,7 +165,9 @@ func compileCompositePrimaryRangeProgram(
 				primaryRangeTerm{list: expr.List, lower: true, inclusive: true},
 				primaryRangeTerm{list: expr.List, inclusive: true},
 			)
+			return
 		}
+		colTerms[colIdx], _ = appendPrimaryRangeTerms(colTerms[colIdx], expr)
 	}
 	collect(where)
 	prefixLen := 0

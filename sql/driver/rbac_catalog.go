@@ -251,7 +251,7 @@ func validateRBACCatalog(roles *nameTable[*roleMeta], grants *nameTable[*nameTab
 		return err
 	}
 	for name, meta := range roles.all {
-		if name == "" || strings.EqualFold(name, sqlast.PublicRole) {
+		if name == "" || eqFoldASCII(name, sqlast.PublicRole) {
 			return fmt.Errorf("vibedb: invalid SQL role name %q", name)
 		}
 		if meta == nil {
@@ -347,6 +347,35 @@ func mergeRBACPrivs(dst *bytemap.Table[uint8], src *nameTable[uint8]) {
 	}
 }
 
+func collectCatalogRoleClosure(dst *bytemap.Set, names, stack *[]string, roles *nameTable[*roleMeta], parents []string, requireInherit bool) {
+	s := (*stack)[:0]
+	for _, p := range parents {
+		if dst.AddString(p) {
+			if names != nil {
+				*names = append(*names, p)
+			}
+			s = append(s, p)
+		}
+	}
+	for len(s) > 0 {
+		cur := s[len(s)-1]
+		s = s[:len(s)-1]
+		pMeta := roles.get(cur)
+		if pMeta == nil || (requireInherit && pMeta.NoInherit) {
+			continue
+		}
+		for _, gp := range pMeta.InRoles {
+			if dst.AddString(gp) {
+				if names != nil {
+					*names = append(*names, gp)
+				}
+				s = append(s, gp)
+			}
+		}
+	}
+	*stack = s
+}
+
 // buildRBACSnapshot constructs an immutable, pre-flattened rbacSnapshot from
 // the current catalog roles and grants. Every role's privs map contains the
 // bitwise OR of its direct grants, all transitively inherited parent role
@@ -379,23 +408,7 @@ func buildRBACSnapshot(roles *nameTable[*roleMeta], grants *nameTable[*nameTable
 		// Compute transitive parent closure (DFS) for SET ROLE authorization.
 		if len(meta.InRoles) != 0 {
 			entry.memberOf.Reserve(len(meta.InRoles))
-			stack = stack[:0]
-			for _, p := range meta.InRoles {
-				if entry.memberOf.AddString(p) {
-					stack = append(stack, p)
-				}
-			}
-			for len(stack) > 0 {
-				cur := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if pMeta := roles.get(cur); pMeta != nil {
-					for _, gp := range pMeta.InRoles {
-						if entry.memberOf.AddString(gp) {
-							stack = append(stack, gp)
-						}
-					}
-				}
-			}
+			collectCatalogRoleClosure(&entry.memberOf, nil, &stack, roles, meta.InRoles, false)
 		}
 
 		// Pre-flatten all effective table privileges for this role:
@@ -404,25 +417,7 @@ func buildRBACSnapshot(roles *nameTable[*roleMeta], grants *nameTable[*nameTable
 			inherited.Reset()
 			inheritedNames = inheritedNames[:0]
 			if !meta.NoInherit && len(meta.InRoles) != 0 {
-				stack = stack[:0]
-				for _, p := range meta.InRoles {
-					if inherited.AddString(p) {
-						inheritedNames = append(inheritedNames, p)
-						stack = append(stack, p)
-					}
-				}
-				for len(stack) > 0 {
-					cur := stack[len(stack)-1]
-					stack = stack[:len(stack)-1]
-					if pMeta := roles.get(cur); pMeta != nil && !pMeta.NoInherit {
-						for _, gp := range pMeta.InRoles {
-							if inherited.AddString(gp) {
-								inheritedNames = append(inheritedNames, gp)
-								stack = append(stack, gp)
-							}
-						}
-					}
-				}
+				collectCatalogRoleClosure(&inherited, &inheritedNames, &stack, roles, meta.InRoles, true)
 			}
 			own := grants.get(name)
 			privCap := pub.len() + own.len()

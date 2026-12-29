@@ -54,6 +54,85 @@ type CompiledRBAC struct {
 	publicObj   bytemap.Table[uint8]
 }
 
+func addDirectGrant(dst *bytemap.Table[*bytemap.Table[uint8]], grantee, obj []byte, priv uint8) {
+	m, _ := dst.Get(grantee)
+	if m == nil {
+		m = &bytemap.Table[uint8]{}
+		dst.Put(grantee, m)
+	}
+	if ptr, ok := m.GetPtr(obj); ok {
+		*ptr |= priv
+	} else {
+		m.Put(obj, priv)
+	}
+}
+
+func mergeGrantTable(dst, src *bytemap.Table[uint8]) {
+	if src == nil || src.Len() == 0 {
+		return
+	}
+	src.Iterate(func(k []byte, v uint8) bool {
+		if ptr, ok := dst.GetPtr(k); ok {
+			*ptr |= v
+		} else {
+			dst.Put(k, v)
+		}
+		return true
+	})
+}
+
+func collectCompiledRoleClosure(dst *bytemap.Set, stack *[]string, roleByName *bytemap.Table[*RBACRole], parents []string, requireInherit bool) {
+	s := (*stack)[:0]
+	for _, p := range parents {
+		if dst.Add(byteview.Bytes(p)) {
+			s = append(s, p)
+		}
+	}
+	for len(s) > 0 {
+		cur := s[len(s)-1]
+		s = s[:len(s)-1]
+		pm, _ := roleByName.Get(byteview.Bytes(cur))
+		if pm == nil || (requireInherit && !pm.Inherit) {
+			continue
+		}
+		for _, gp := range pm.MemberOf {
+			if dst.Add(byteview.Bytes(gp)) {
+				s = append(s, gp)
+			}
+		}
+	}
+	*stack = s
+}
+
+func mergeCompiledRoleGrants(dst *bytemap.Table[uint8], direct *bytemap.Table[*bytemap.Table[uint8]], pub *bytemap.Table[uint8], roleBytes []byte, inherited *bytemap.Set) {
+	total := 0
+	if pub != nil {
+		total += pub.Len()
+	}
+	self, _ := direct.Get(roleBytes)
+	if self != nil {
+		total += self.Len()
+	}
+	inherited.Iterate(func(parent []byte) bool {
+		if m, _ := direct.Get(parent); m != nil {
+			total += m.Len()
+		}
+		return true
+	})
+	if total == 0 {
+		return
+	}
+	dst.Reserve(total)
+	mergeGrantTable(dst, pub)
+	mergeGrantTable(dst, self)
+	inherited.Iterate(func(parent []byte) bool {
+		if m, _ := direct.Get(parent); m != nil {
+			mergeGrantTable(dst, m)
+		}
+		return true
+	})
+}
+
 // CompileRBAC compiles snap into an immutable CompiledRBAC index.
 func CompileRBAC(snap RBACCatalogSnapshot) *CompiledRBAC {
 	cp := snap.Clone()
@@ -74,29 +153,9 @@ func CompileRBAC(snap RBACCatalogSnapshot) *CompiledRBAC {
 		}
 		granteeBytes := byteview.Bytes(g.Grantee)
 		if g.ObjectKind == RBACObjectTable {
-			m, _ := directTable.Get(granteeBytes)
-			if m == nil {
-				m = &bytemap.Table[uint8]{}
-				directTable.Put(granteeBytes, m)
-			}
-			objNameBytes := byteview.Bytes(g.ObjectName)
-			if ptr, ok := m.GetPtr(objNameBytes); ok {
-				*ptr |= g.Privileges
-			} else {
-				m.Put(objNameBytes, g.Privileges)
-			}
+			addDirectGrant(&directTable, granteeBytes, byteview.Bytes(g.ObjectName), g.Privileges)
 		}
-		om, _ := directObj.Get(granteeBytes)
-		if om == nil {
-			om = &bytemap.Table[uint8]{}
-			directObj.Put(granteeBytes, om)
-		}
-		okBytes := encodeRBACObjKey(objKeyBuf[:], g.ObjectKind, g.ObjectName)
-		if ptr, ok := om.GetPtr(okBytes); ok {
-			*ptr |= g.Privileges
-		} else {
-			om.Put(okBytes, g.Privileges)
-		}
+		addDirectGrant(&directObj, granteeBytes, encodeRBACObjKey(objKeyBuf[:], g.ObjectKind, g.ObjectName), g.Privileges)
 	}
 	pubTblPtr, _ := directTable.Get(byteview.Bytes(sqlast.PublicRole))
 	if pubTblPtr != nil {
@@ -121,120 +180,17 @@ func CompileRBAC(snap RBACCatalogSnapshot) *CompiledRBAC {
 		// Full transitive membership closure for SET ROLE authorization.
 		if len(r.MemberOf) != 0 {
 			entry.memberOf.Reserve(len(r.MemberOf))
-			stack = stack[:0]
-			for _, p := range r.MemberOf {
-				if entry.memberOf.Add(byteview.Bytes(p)) {
-					stack = append(stack, p)
-				}
-			}
-			for len(stack) > 0 {
-				cur := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if pm, _ := roleByName.Get(byteview.Bytes(cur)); pm != nil {
-					for _, gp := range pm.MemberOf {
-						if entry.memberOf.Add(byteview.Bytes(gp)) {
-							stack = append(stack, gp)
-						}
-					}
-				}
-			}
+			collectCompiledRoleClosure(&entry.memberOf, &stack, &roleByName, r.MemberOf, false)
 		}
-
 		// Inheritable ancestor closure (follows edges only through roles with Inherit == true).
 		inheritedFrom.Reset()
 		if r.Inherit && len(r.MemberOf) != 0 {
-			stack = stack[:0]
-			for _, p := range r.MemberOf {
-				if inheritedFrom.Add(byteview.Bytes(p)) {
-					stack = append(stack, p)
-				}
-			}
-			for len(stack) > 0 {
-				cur := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if pm, _ := roleByName.Get(byteview.Bytes(cur)); pm != nil && pm.Inherit {
-					for _, gp := range pm.MemberOf {
-						if inheritedFrom.Add(byteview.Bytes(gp)) {
-							stack = append(stack, gp)
-						}
-					}
-				}
-			}
+			collectCompiledRoleClosure(&inheritedFrom, &stack, &roleByName, r.MemberOf, true)
 		}
-
 		if !r.Superuser {
 			roleBytes := byteview.Bytes(r.Name)
-			tblTotal := c.publicTable.Len()
-			dtSelf, _ := directTable.Get(roleBytes)
-			if dtSelf != nil {
-				tblTotal += dtSelf.Len()
-			}
-			inheritedFrom.Iterate(func(parent []byte) bool {
-				if dt, _ := directTable.Get(parent); dt != nil {
-					tblTotal += dt.Len()
-				}
-				return true
-			})
-			if tblTotal > 0 {
-				entry.tablePrivs.Reserve(tblTotal)
-				mergeByteTbl := func(src *bytemap.Table[uint8]) {
-					if src == nil || src.Len() == 0 {
-						return
-					}
-					src.Iterate(func(k []byte, v uint8) bool {
-						if ptr, ok := entry.tablePrivs.GetPtr(k); ok {
-							*ptr |= v
-						} else {
-							entry.tablePrivs.Put(k, v)
-						}
-						return true
-					})
-				}
-				mergeByteTbl(pubTblPtr)
-				mergeByteTbl(dtSelf)
-				inheritedFrom.Iterate(func(parent []byte) bool {
-					if dt, _ := directTable.Get(parent); dt != nil {
-						mergeByteTbl(dt)
-					}
-					return true
-				})
-			}
-
-			objTotal := c.publicObj.Len()
-			dobSelf, _ := directObj.Get(roleBytes)
-			if dobSelf != nil {
-				objTotal += dobSelf.Len()
-			}
-			inheritedFrom.Iterate(func(parent []byte) bool {
-				if dob, _ := directObj.Get(parent); dob != nil {
-					objTotal += dob.Len()
-				}
-				return true
-			})
-			if objTotal > 0 {
-				entry.objectPrivs.Reserve(objTotal)
-				mergeObjTbl := func(src *bytemap.Table[uint8]) {
-					if src == nil || src.Len() == 0 {
-						return
-					}
-					src.Iterate(func(k []byte, v uint8) bool {
-						if ptr, ok := entry.objectPrivs.GetPtr(k); ok {
-							*ptr |= v
-						} else {
-							entry.objectPrivs.Put(k, v)
-						}
-						return true
-					})
-				}
-				mergeObjTbl(pubObjPtr)
-				mergeObjTbl(dobSelf)
-				inheritedFrom.Iterate(func(parent []byte) bool {
-					if dob, _ := directObj.Get(parent); dob != nil {
-						mergeObjTbl(dob)
-					}
-					return true
-				})
-			}
+			mergeCompiledRoleGrants(&entry.tablePrivs, &directTable, pubTblPtr, roleBytes, &inheritedFrom)
+			mergeCompiledRoleGrants(&entry.objectPrivs, &directObj, pubObjPtr, roleBytes, &inheritedFrom)
 		}
 		c.roles.Put(byteview.Bytes(r.Name), entry)
 	}
