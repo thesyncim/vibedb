@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -605,5 +606,424 @@ func TestPGExtensionCatalogAndLiveExtSQL(t *testing.T) {
 	}
 	if installedCount != 4 {
 		t.Fatalf("pg_extension count after drop = %d, want 4", installedCount)
+	}
+}
+
+type mockWASMExtRuntime struct {
+	compiles atomic.Int64
+	closes   atomic.Int64
+	ops      map[string]mockWASMExtOp
+}
+
+type mockWASMExtOp struct {
+	spec WASMOpSpec
+	call func(ctx context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error)
+}
+
+func (r *mockWASMExtRuntime) Compile(_ context.Context, wasmBytes []byte, _ WASMRuntimeConfig) (WASMModule, error) {
+	if len(wasmBytes) < 8 || string(wasmBytes[:4]) != "\x00asm" {
+		return nil, errors.New("invalid wasm header")
+	}
+	r.compiles.Add(1)
+	return &mockWASMExtModule{rt: r}, nil
+}
+
+type mockWASMExtModule struct {
+	rt     *mockWASMExtRuntime
+	closed atomic.Bool
+}
+
+var _ WASMExtensionModule = (*mockWASMExtModule)(nil)
+
+func (m *mockWASMExtModule) ResolveFunc(string) (int, int, bool) { return 0, 0, false }
+func (m *mockWASMExtModule) HasBatchExport(string) bool          { return false }
+func (m *mockWASMExtModule) NewBatchRunner(context.Context, WASMRuntimeConfig) (WASMBatchRunner, error) {
+	return nil, errors.New("not a classic batch module")
+}
+func (m *mockWASMExtModule) NewScalarRunner(context.Context, string, WASMRuntimeConfig) (WASMScalarRunner, error) {
+	return nil, errors.New("not a classic scalar module")
+}
+func (m *mockWASMExtModule) Close(context.Context) error {
+	if m.closed.CompareAndSwap(false, true) {
+		m.rt.closes.Add(1)
+	}
+	return nil
+}
+
+func (m *mockWASMExtModule) HasExtensionOp(symbol string) bool {
+	_, ok := m.rt.ops[symbol]
+	return ok
+}
+
+func (m *mockWASMExtModule) ExtensionOp(symbol string) (WASMOpSpec, bool) {
+	op, ok := m.rt.ops[symbol]
+	if !ok {
+		return WASMOpSpec{}, false
+	}
+	return op.spec, true
+}
+
+func (m *mockWASMExtModule) NewOpRunner(_ context.Context, symbol string, _ WASMRuntimeConfig) (WASMOpRunner, error) {
+	op, ok := m.rt.ops[symbol]
+	if !ok {
+		return nil, fmt.Errorf("op %q not found", symbol)
+	}
+	return &mockWASMExtOpRunner{spec: op.spec, call: op.call}, nil
+}
+
+type mockWASMExtOpRunner struct {
+	spec   WASMOpSpec
+	call   func(ctx context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error)
+	closed atomic.Bool
+}
+
+var _ WASMOpBatchRunner = (*mockWASMExtOpRunner)(nil)
+
+func (r *mockWASMExtOpRunner) Call(ctx context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+	return r.call(ctx, args, dst)
+}
+
+func (r *mockWASMExtOpRunner) EvalI64(_ context.Context, in, dst []int64) error {
+	for i, v := range in {
+		dst[i] = v*10 + 3
+	}
+	return nil
+}
+
+func (r *mockWASMExtOpRunner) EvalF64(_ context.Context, in, dst []float64) error {
+	for i, v := range in {
+		dst[i] = v + 1.5
+	}
+	return nil
+}
+
+func (r *mockWASMExtOpRunner) EvalF32(_ context.Context, in, dst []float32) error {
+	for i, v := range in {
+		dst[i] = v + 0.5
+	}
+	return nil
+}
+
+func (r *mockWASMExtOpRunner) EvalI64Binary(_ context.Context, a, b, dst []int64) error {
+	for i := range a {
+		dst[i] = a[i] + b[i]
+	}
+	return nil
+}
+
+func (r *mockWASMExtOpRunner) EvalBytes(_ context.Context, inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
+	count := len(inOffsets) - 1
+	out := dstData[:0]
+	dstOffsets[0] = 0
+	for i := range count {
+		s := inData[inOffsets[i]:inOffsets[i+1]]
+		if bytes.Contains(s, []byte("ERR:")) {
+			return nil, nil, errors.New("wasmext: redact_pii: invalid UTF-8 input — 🚫")
+		}
+		if bytes.Contains(s, []byte("@")) {
+			out = append(out, "[REDACTED]"...)
+		} else {
+			out = append(out, s...)
+		}
+		dstOffsets[i+1] = uint32(len(out))
+	}
+	return out, dstOffsets[:count+1], nil
+}
+
+func (r *mockWASMExtOpRunner) EvalBytesToBool(_ context.Context, inData []byte, inOffsets []uint32, dst []bool) error {
+	for i := range len(inOffsets) - 1 {
+		dst[i] = bytes.HasPrefix(inData[inOffsets[i]:inOffsets[i+1]], []byte("4"))
+	}
+	return nil
+}
+
+func (r *mockWASMExtOpRunner) Close() { r.closed.Store(true) }
+
+func newTestMockWASMExtRuntime() *mockWASMExtRuntime {
+	return &mockWASMExtRuntime{
+		ops: map[string]mockWASMExtOp{
+			"redact_pii": {
+				spec: WASMOpSpec{
+					Name:       "redact_pii",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"TEXT"},
+					ResultType: "TEXT",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					if bytes.Contains(args[0].Bytes, []byte("ERR:")) {
+						return dst, ext.KindNull, false, errors.New("wasmext: redact_pii: invalid UTF-8 input — 🚫")
+					}
+					if bytes.Contains(args[0].Bytes, []byte("@")) {
+						return append(dst, "[REDACTED]"...), ext.KindText, false, nil
+					}
+					return append(dst, args[0].Bytes...), ext.KindText, false, nil
+				},
+			},
+			"luhn_valid": {
+				spec: WASMOpSpec{
+					Name:       "luhn_valid",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"TEXT"},
+					ResultType: "BOOLEAN",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					s := args[0].Bytes
+					sum := 0
+					alt := false
+					for i := len(s) - 1; i >= 0; i-- {
+						c := s[i]
+						if c < '0' || c > '9' {
+							return ext.AppendBool(dst, false), ext.KindBool, false, nil
+						}
+						d := int(c - '0')
+						if alt {
+							d *= 2
+							if d > 9 {
+								d -= 9
+							}
+						}
+						sum += d
+						alt = !alt
+					}
+					return ext.AppendBool(dst, len(s) > 0 && sum%10 == 0), ext.KindBool, false, nil
+				},
+			},
+			"tag_join": {
+				spec: WASMOpSpec{
+					Name:       "tag_join",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"TEXT", "TEXT"},
+					ResultType: "TEXT",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					dst = append(dst, args[0].Bytes...)
+					dst = append(dst, ':')
+					dst = append(dst, args[1].Bytes...)
+					return dst, ext.KindText, false, nil
+				},
+			},
+			"bytea_tag": {
+				spec: WASMOpSpec{
+					Name:       "bytea_tag",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"BYTEA"},
+					ResultType: "BYTEA",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					return append(dst, 0xca, 0xfe), ext.KindBytes, false, nil
+				},
+			},
+			"json_wrap": {
+				spec: WASMOpSpec{
+					Name:       "json_wrap",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"JSONB"},
+					ResultType: "JSONB",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					dst = append(dst, `{"v":`...)
+					dst = append(dst, args[0].Bytes...)
+					dst = append(dst, '}')
+					return dst, ext.KindText, false, nil
+				},
+			},
+			"vec_len": {
+				spec: WASMOpSpec{
+					Name:       "vec_len",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"VECTOR"},
+					ResultType: "REAL",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					v, err := ext.ParseVectorTextF32(nil, args[0].Bytes)
+					if err != nil {
+						return dst, ext.KindNull, false, err
+					}
+					var sum float64
+					for _, x := range v {
+						sum += float64(x) * float64(x)
+					}
+					return ext.AppendFloat64(dst, math.Sqrt(sum)), ext.KindFloat64, false, nil
+				},
+			},
+			"scale_ext": {
+				spec: WASMOpSpec{
+					Name:       "scale_ext",
+					Kind:       "scalar",
+					Strict:     true,
+					ParamTypes: []string{"BIGINT"},
+					ResultType: "BIGINT",
+				},
+				call: func(_ context.Context, args []ext.Arg, dst []byte) ([]byte, ext.Kind, bool, error) {
+					return ext.AppendInt64(dst, args[0].Int64*10+3), ext.KindInt64, false, nil
+				},
+			},
+			"sum_agg": {
+				spec: WASMOpSpec{
+					Name:       "sum_agg",
+					Kind:       "aggregate",
+					ParamTypes: []string{"BIGINT"},
+					ResultType: "BIGINT",
+				},
+			},
+		},
+	}
+}
+
+func TestWASMExtensionABIv1MultiOp(t *testing.T) {
+	mock := newTestMockWASMExtRuntime()
+	installTestWASMRuntime(t, mock)
+
+	dir := t.TempDir()
+	dsn := filepath.Join(dir, "vdbx.db")
+	wasmB64 := base64.StdEncoding.EncodeToString(buildMinimalScalarWASM())
+
+	db, err := stdsql.Open("vibedb", dsn)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	// Register multiple ops from ONE VDBX module payload (omitting STRICT to verify manifest Strict: true is honored).
+	ddls := []string{
+		fmt.Sprintf(`CREATE FUNCTION redact_pii(s TEXT) RETURNS TEXT LANGUAGE wasm AS '%s'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION check_card(s TEXT) RETURNS BOOLEAN LANGUAGE wasm AS '%s' SYMBOL 'luhn_valid'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION join_tags(a TEXT, b TEXT) RETURNS TEXT LANGUAGE wasm AS '%s' SYMBOL 'tag_join'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION tag_bin(b BYTEA) RETURNS BYTEA LANGUAGE wasm AS '%s' SYMBOL 'bytea_tag'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION wrap_json(j JSONB) RETURNS JSONB LANGUAGE wasm AS '%s' SYMBOL 'json_wrap'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION vec_norm(v VECTOR) RETURNS DOUBLE LANGUAGE wasm AS '%s' SYMBOL 'vec_len'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION scale_ext(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'scale_ext'`, wasmB64),
+	}
+	for _, ddl := range ddls {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("Exec(%s): %v", ddl[:min(len(ddl), 80)], err)
+		}
+	}
+
+	// Reject non-scalar op kinds and signature mismatches cleanly.
+	for _, bad := range []string{
+		fmt.Sprintf(`CREATE FUNCTION bad_agg(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'sum_agg'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION bad_arity(a TEXT) RETURNS TEXT LANGUAGE wasm AS '%s' SYMBOL 'tag_join'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION bad_param(x BIGINT) RETURNS TEXT LANGUAGE wasm AS '%s' SYMBOL 'redact_pii'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION bad_ret(s TEXT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'luhn_valid'`, wasmB64),
+	} {
+		if _, err := db.Exec(bad); err == nil {
+			t.Fatalf("expected error for %s", bad[:min(len(bad), 70)])
+		}
+	}
+
+	// Scalar calls across TEXT, BOOLEAN, multi-arg TEXT, BYTEA, JSONB, VECTOR, BIGINT.
+	var redacted, joined, binHex, wrapped string
+	var validCard, invalidCard bool
+	var vnorm float64
+	var scaled int64
+	if err := db.QueryRow(`SELECT redact_pii('alice@example.com'), check_card('79927398713'), check_card('79927398710'), join_tags('env', 'prod'), tag_bin('hi'), wrap_json('42'), vec_norm('[3,4]'), scale_ext(7)`).
+		Scan(&redacted, &validCard, &invalidCard, &joined, &binHex, &wrapped, &vnorm, &scaled); err != nil {
+		t.Fatalf("multi-op scalar SELECT: %v", err)
+	}
+	if redacted != "[REDACTED]" || !validCard || invalidCard || joined != "env:prod" || binHex != `\xcafe` || wrapped != `{"v":42}` || math.Abs(vnorm-5.0) > 1e-6 || scaled != 73 {
+		t.Fatalf("unexpected results: redacted=%q valid=%v invalid=%v joined=%q bin=%q json=%q norm=%v scaled=%d",
+			redacted, validCard, invalidCard, joined, binHex, wrapped, vnorm, scaled)
+	}
+
+	// STRICT NULL propagation from manifest Strict: true (even without SQL STRICT clause).
+	if _, err := db.Exec(`CREATE TABLE ext_rows (id INTEGER PRIMARY KEY, email TEXT, card TEXT, grp TEXT, n BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ext_rows VALUES (1, 'bob@x.io', '79927398713', 'alpha', 5), (2, NULL, NULL, NULL, NULL), (3, 'plain', '79927398710', 'beta', 9)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	rows, err := db.Query(`SELECT id, redact_pii(email), check_card(card), join_tags(email, grp), scale_ext(n) FROM ext_rows ORDER BY id`)
+	if err != nil {
+		t.Fatalf("table SELECT: %v", err)
+	}
+	seen := 0
+	for rows.Next() {
+		var id int64
+		var em, jt stdsql.NullString
+		var okCard stdsql.NullBool
+		var sc stdsql.NullInt64
+		if err := rows.Scan(&id, &em, &okCard, &jt, &sc); err != nil {
+			rows.Close()
+			t.Fatalf("Scan: %v", err)
+		}
+		seen++
+		switch id {
+		case 1:
+			if !em.Valid || em.String != "[REDACTED]" || !okCard.Valid || !okCard.Bool || !jt.Valid || jt.String != "bob@x.io:alpha" || !sc.Valid || sc.Int64 != 53 {
+				rows.Close()
+				t.Fatalf("row 1 mismatch: em=%+v card=%+v jt=%+v sc=%+v", em, okCard, jt, sc)
+			}
+		case 2:
+			if em.Valid || okCard.Valid || jt.Valid || sc.Valid {
+				rows.Close()
+				t.Fatalf("row 2 NULL not propagated: em=%+v card=%+v jt=%+v sc=%+v", em, okCard, jt, sc)
+			}
+		case 3:
+			if !em.Valid || em.String != "plain" || !okCard.Valid || okCard.Bool || !jt.Valid || jt.String != "plain:beta" || !sc.Valid || sc.Int64 != 93 {
+				rows.Close()
+				t.Fatalf("row 3 mismatch: em=%+v card=%+v jt=%+v sc=%+v", em, okCard, jt, sc)
+			}
+		}
+	}
+	rows.Close()
+	if seen != 3 {
+		t.Fatalf("seen = %d, want 3", seen)
+	}
+
+	// Structured UTF-8 guest error surfaced cleanly through SQL (both scalar and table scan fallback).
+	var errOut string
+	if err := db.QueryRow(`SELECT redact_pii('ERR:bad')`).Scan(&errOut); err == nil {
+		t.Fatal("expected guest error for redact_pii('ERR:bad')")
+	} else if !strings.Contains(err.Error(), "invalid UTF-8 input — 🚫") {
+		t.Fatalf("guest error %q missing UTF-8 message", err.Error())
+	}
+	if _, err := db.Exec(`INSERT INTO ext_rows VALUES (4, 'ERR:row', '79927398713', 'g', 1)`); err != nil {
+		t.Fatalf("INSERT err row: %v", err)
+	}
+	if rows, err := db.Query(`SELECT redact_pii(email) FROM ext_rows ORDER BY id`); err == nil {
+		var scanErr error
+		for rows.Next() {
+			var s stdsql.NullString
+			if scanErr = rows.Scan(&s); scanErr != nil {
+				break
+			}
+		}
+		if scanErr == nil {
+			scanErr = rows.Err()
+		}
+		rows.Close()
+		if scanErr == nil || !strings.Contains(scanErr.Error(), "invalid UTF-8 input — 🚫") {
+			t.Fatalf("table scan guest error = %v, want UTF-8 message", scanErr)
+		}
+	} else if !strings.Contains(err.Error(), "invalid UTF-8 input — 🚫") {
+		t.Fatalf("table query guest error = %v, want UTF-8 message", err)
+	}
+
+	// Persist and reopen, ensuring VDBX ops survive restart and close cleanly.
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db2, err := stdsql.Open("vibedb", dsn)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	var afterReopen string
+	if err := db2.QueryRow(`SELECT redact_pii('x@y.z')`).Scan(&afterReopen); err != nil {
+		t.Fatalf("post-reopen redact_pii: %v", err)
+	}
+	if afterReopen != "[REDACTED]" {
+		t.Fatalf("post-reopen redact_pii = %q, want [REDACTED]", afterReopen)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("Close db2: %v", err)
+	}
+	if got, want := mock.closes.Load(), mock.compiles.Load(); got != want {
+		t.Fatalf("mock closes = %d, compiles = %d (want equal)", got, want)
 	}
 }

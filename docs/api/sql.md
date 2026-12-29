@@ -195,7 +195,7 @@ Call `db.Tables(ctx)` to list tables, and use [jobs](jobs.md) to monitor progres
 
 ## Extending SQL
 
-Consult the [extension registry](../../ext/registry.go) before invoking `CREATE EXTENSION`. For stored functions, see the [SQL reference](../reference/sql.md) and the [TinyGo WebAssembly SDK](../../sdk/wasmext/README.md). For full-text ranking, see [full-text search](search.md).
+Consult the [extension registry](../../ext/registry.go) before invoking `CREATE EXTENSION`. For stored functions, see the [SQL reference](../reference/sql.md) and the [TinyGo WebAssembly guest SDK](https://github.com/thesyncim/vibedb-wasm/tree/main/guest). For full-text ranking, see [full-text search](search.md).
 
 ## Distributed RF3 differences
 

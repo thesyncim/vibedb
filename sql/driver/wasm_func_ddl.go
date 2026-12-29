@@ -159,6 +159,72 @@ func inferBatchSymbol(params []sqlast.FunctionParam, retType string, hasExport f
 	return ""
 }
 
+func canonicalWASMOpSQLType(t string) string {
+	var fold foldBuffer
+	switch fold.upper(strings.TrimSpace(t)) {
+	case "BIGINT", "INT8", "INTEGER", "INT", "INT4", "SMALLINT", "INT2":
+		return "BIGINT"
+	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8":
+		return "DOUBLE"
+	case "REAL", "FLOAT4", "FLOAT":
+		return "REAL"
+	case "BOOLEAN", "BOOL":
+		return "BOOLEAN"
+	case "BYTEA":
+		return "BYTEA"
+	case "JSON", "JSONB":
+		return "JSONB"
+	case "VECTOR":
+		return "VECTOR"
+	case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+		return "TEXT"
+	default:
+		return fold.upper(strings.TrimSpace(t))
+	}
+}
+
+func wasmOpParamCompatible(sqlType, opType string) bool {
+	return canonicalWASMOpSQLType(sqlType) == canonicalWASMOpSQLType(opType)
+}
+
+func wasmOpResultCompatible(sqlType, opType string) bool {
+	st := canonicalWASMOpSQLType(sqlType)
+	ot := canonicalWASMOpSQLType(opType)
+	if st == ot {
+		return true
+	}
+	// Allow SQL DOUBLE to receive float32 REAL results (widening without loss).
+	return st == "DOUBLE" && ot == "REAL"
+}
+
+func inferWASMOpBatchKind(spec WASMOpSpec) string {
+	if !spec.Strict || spec.Kind != "scalar" {
+		return ""
+	}
+	rt := canonicalWASMOpSQLType(spec.ResultType)
+	switch len(spec.ParamTypes) {
+	case 1:
+		pt := canonicalWASMOpSQLType(spec.ParamTypes[0])
+		switch {
+		case pt == "BIGINT" && rt == "BIGINT":
+			return "i64"
+		case pt == "DOUBLE" && rt == "DOUBLE":
+			return "f64"
+		case pt == "REAL" && (rt == "REAL" || rt == "DOUBLE"):
+			return "f32"
+		case (pt == "TEXT" || pt == "BYTEA" || pt == "JSONB") && (rt == "TEXT" || rt == "JSONB"):
+			return "bytes"
+		}
+	case 2:
+		if canonicalWASMOpSQLType(spec.ParamTypes[0]) == "BIGINT" &&
+			canonicalWASMOpSQLType(spec.ParamTypes[1]) == "BIGINT" &&
+			rt == "BIGINT" {
+			return "i64_binary"
+		}
+	}
+	return ""
+}
+
 func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []byte) (*compiledWASMFunc, error) {
 	rt := RegisteredWASMRuntime()
 	if rt == nil {
@@ -177,16 +243,17 @@ func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []by
 		}
 	}()
 
+	extMod, isExtMod := mod.(WASMExtensionModule)
 	symbol := strings.TrimSpace(meta.Symbol)
-	batchKind := classifyBatchSymbol(symbol)
 
 	// Auto-detect export when SYMBOL was omitted.
 	if symbol == "" {
-		if _, _, found := mod.ResolveFunc(meta.Name); found {
+		if isExtMod && extMod.HasExtensionOp(meta.Name) {
+			symbol = meta.Name
+		} else if _, _, found := mod.ResolveFunc(meta.Name); found {
 			symbol = meta.Name
 		} else if inferred := inferBatchSymbol(meta.Params, meta.ReturnType, mod.HasBatchExport); inferred != "" {
 			symbol = inferred
-			batchKind = classifyBatchSymbol(symbol)
 		}
 		if symbol == "" {
 			symbol = meta.Name
@@ -197,11 +264,65 @@ func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []by
 	fn := &compiledWASMFunc{
 		meta:       meta,
 		mod:        mod,
-		batchKind:  batchKind,
 		retExtKind: retExt,
 		strict:     meta.Strict,
 	}
 	fn.meta.Symbol = symbol
+
+	// Self-describing VDBX Extension ABI v1 op path.
+	if isExtMod && extMod.HasExtensionOp(symbol) {
+		spec, found := extMod.ExtensionOp(symbol)
+		if !found {
+			return nil, fmt.Errorf("vibedb: WASM extension op %q not found for function %q", symbol, meta.Name)
+		}
+		if spec.Kind != "" && spec.Kind != "scalar" {
+			return nil, fmt.Errorf("vibedb: WASM extension op %q has kind %q (only scalar ops are supported by CREATE FUNCTION)", symbol, spec.Kind)
+		}
+		if spec.ResultType == "" {
+			return nil, fmt.Errorf("vibedb: WASM extension op %q declares no result type for function %q", symbol, meta.Name)
+		}
+		if len(spec.ParamTypes) != len(meta.Params) {
+			return nil, fmt.Errorf("vibedb: WASM extension op %q expects %d parameters, SQL declaration has %d for %q",
+				symbol, len(spec.ParamTypes), len(meta.Params), meta.Name)
+		}
+		for i, p := range meta.Params {
+			if !wasmOpParamCompatible(p.Type, spec.ParamTypes[i]) {
+				return nil, fmt.Errorf("vibedb: WASM extension op %q parameter %d has type %s, SQL declaration has %s for %q",
+					symbol, i, spec.ParamTypes[i], p.Type, meta.Name)
+			}
+		}
+		if !wasmOpResultCompatible(meta.ReturnType, spec.ResultType) {
+			return nil, fmt.Errorf("vibedb: WASM extension op %q returns %s, SQL declaration returns %s for %q",
+				symbol, spec.ResultType, meta.ReturnType, meta.Name)
+		}
+		opRunner, err := extMod.NewOpRunner(ctx, symbol, WASMRuntimeConfig{
+			MaxMemoryPages: DefaultWASMMaxMemoryPages,
+			MaxInstances:   DefaultWASMMaxInstances,
+			Prewarm:        2,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("vibedb: initialize WASM extension op runner for %q (%s): %w", meta.Name, symbol, err)
+		}
+		fn.op = opRunner
+		fn.strict = meta.Strict || spec.Strict
+		if opBatch, hasBatch := opRunner.(WASMOpBatchRunner); hasBatch {
+			effSpec := spec
+			effSpec.Strict = fn.strict
+			effSpec.ResultType = meta.ReturnType
+			if bk := inferWASMOpBatchKind(effSpec); bk != "" {
+				// Avoid query/ext_eval_batch.go formatting BYTEA as raw string instead of \x<hex>.
+				if bk != "bytes" || retExt == ext.KindText {
+					fn.opBatch = opBatch
+					fn.batchKind = bk
+				}
+			}
+		}
+		ok = true
+		return fn, nil
+	}
+
+	batchKind := classifyBatchSymbol(symbol)
+	fn.batchKind = batchKind
 
 	if batchKind != "" {
 		runner, err := mod.NewBatchRunner(ctx, WASMRuntimeConfig{
