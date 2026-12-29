@@ -323,33 +323,7 @@ func cdeSumPackedU64(src []byte, n int, bw uint8) (hi, lo uint64) {
 	var c uint64
 	srcLen := len(src)
 	for range n {
-		byteIdx := int(bitPos >> 3)
-		shift := uint(bitPos & 7)
-		var v uint64
-		if byteIdx+9 <= srcLen {
-			w := binary.LittleEndian.Uint64(src[byteIdx : byteIdx+8])
-			v = (w >> shift) & mask
-			if uint(bw)+shift > 64 {
-				v |= (uint64(src[byteIdx+8]) << (64 - shift)) & mask
-			}
-		} else {
-			var rem = bw
-			var outShift uint
-			bi := byteIdx
-			sh := shift
-			for rem > 0 && bi < srcLen {
-				take := uint8(8 - sh)
-				if take > rem {
-					take = rem
-				}
-				chunk := uint64((src[bi] >> sh) & ((1 << take) - 1))
-				v |= chunk << outShift
-				outShift += uint(take)
-				rem -= take
-				bi++
-				sh = 0
-			}
-		}
+		v := cdeReadPackedBits(src, srcLen, bitPos, bw, mask)
 		var carry uint64
 		s, carry = bits.Add64(s, v, 0)
 		c += carry

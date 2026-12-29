@@ -423,6 +423,52 @@ func (t *statementTableFunction) discard() {
 	t.active = 0
 }
 
+func beginTwoPassJoinStage(
+	label string,
+	stage *relationJoinStage,
+	out *relationSpool,
+	parent *Exec,
+	frame *statementFrame,
+	pairs int,
+	payload int64,
+) (int64, error) {
+	charge := relationSpoolRetainedBytes(pairs, stage.outputColumns, payload)
+	if charge == math.MaxInt64 {
+		return 0, &IntermediateBudgetError{Resource: label, Bytes: math.MaxInt64, Limit: frame.intermediate.limit}
+	}
+	if err := frame.intermediate.reserve(label, charge); err != nil {
+		return 0, err
+	}
+	if err := parent.Options.Cancel.err(); err != nil {
+		frame.intermediate.release(charge)
+		return 0, err
+	}
+	if err := out.begin(pairs, stage.outputColumns, payload); err != nil {
+		frame.intermediate.release(charge)
+		return 0, err
+	}
+	return charge, nil
+}
+
+func finishTwoPassJoinStage(
+	label string,
+	out *relationSpool,
+	frame *statementFrame,
+	charge int64,
+	pairs, filled int,
+	err error,
+) (int64, int, error) {
+	if err != nil || filled != pairs {
+		out.reset()
+		frame.intermediate.release(charge)
+		if err != nil {
+			return 0, 0, err
+		}
+		return 0, 0, fmt.Errorf("query: %s changed during publication", label)
+	}
+	return charge, pairs, nil
+}
+
 // runStage joins left with the function's per-row output (CROSS, INNER ON,
 // or LEFT ON, which keeps a left row whose call produced no matching row).
 func (t *statementTableFunction) runStage(
@@ -446,30 +492,12 @@ func (t *statementTableFunction) runStage(
 	if err != nil {
 		return 0, 0, err
 	}
-	charge = relationSpoolRetainedBytes(pairs, stage.outputColumns, payload)
-	if charge == math.MaxInt64 {
-		return 0, 0, &IntermediateBudgetError{
-			Resource: "FROM function join relation", Bytes: math.MaxInt64,
-			Limit: frame.intermediate.limit,
-		}
-	}
-	if err := frame.intermediate.reserve("FROM function join relation", charge); err != nil {
-		return 0, 0, err
-	}
-	if err := out.begin(pairs, stage.outputColumns, payload); err != nil {
-		frame.intermediate.release(charge)
+	charge, err = beginTwoPassJoinStage("FROM function join relation", stage, out, parent, frame, pairs, payload)
+	if err != nil {
 		return 0, 0, err
 	}
 	filled, err := t.walkStage(join, stage, left, out, args, parent.Options.Cancel, pairLimit, nil)
-	if err != nil || filled != pairs {
-		out.reset()
-		frame.intermediate.release(charge)
-		if err != nil {
-			return 0, 0, err
-		}
-		return 0, 0, fmt.Errorf("query: FROM function join changed during publication")
-	}
-	return charge, pairs, nil
+	return finishTwoPassJoinStage("FROM function join relation", out, frame, charge, pairs, filled, err)
 }
 
 func (t *statementTableFunction) walkStage(

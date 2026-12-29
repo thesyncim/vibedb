@@ -203,14 +203,12 @@ func (sc *AntiJoinScratch) ensureNonEmptyTid(need int) uint64 {
 	return sc.nonEmptyTidCap
 }
 
-func (sc *AntiJoinScratch) insertNonEmptyTid(epoch uint32, tid int64) {
-	mask := sc.nonEmptyTidCap
+func insertEpochKey(slots []antiJoinTenantSlot, mask uint64, epoch uint32, tid int64) {
 	idx := antiJoinHash64(uint64(tid)) & mask
 	for {
-		s := &sc.nonEmptyTid[idx]
+		s := &slots[idx]
 		if s.epoch != epoch {
-			s.epoch = epoch
-			s.tid = tid
+			s.epoch, s.tid = epoch, tid
 			return
 		}
 		if s.tid == tid {
@@ -220,11 +218,10 @@ func (sc *AntiJoinScratch) insertNonEmptyTid(epoch uint32, tid int64) {
 	}
 }
 
-func (sc *AntiJoinScratch) hasNonEmptyTid(epoch uint32, tid int64) bool {
-	mask := sc.nonEmptyTidCap
+func hasEpochKey(slots []antiJoinTenantSlot, mask uint64, epoch uint32, tid int64) bool {
 	idx := antiJoinHash64(uint64(tid)) & mask
 	for {
-		s := &sc.nonEmptyTid[idx]
+		s := &slots[idx]
 		if s.epoch != epoch {
 			return false
 		}
@@ -233,6 +230,14 @@ func (sc *AntiJoinScratch) hasNonEmptyTid(epoch uint32, tid int64) bool {
 		}
 		idx = (idx + 1) & mask
 	}
+}
+
+func (sc *AntiJoinScratch) insertNonEmptyTid(epoch uint32, tid int64) {
+	insertEpochKey(sc.nonEmptyTid, sc.nonEmptyTidCap, epoch, tid)
+}
+
+func (sc *AntiJoinScratch) hasNonEmptyTid(epoch uint32, tid int64) bool {
+	return hasEpochKey(sc.nonEmptyTid, sc.nonEmptyTidCap, epoch, tid)
 }
 
 func (sc *AntiJoinScratch) ensureBits(words int) []uint64 {
@@ -249,9 +254,7 @@ func (sc *AntiJoinScratch) insertKey(mask uint64, epoch uint32, tid, key int64) 
 	for {
 		s := &sc.slots[idx]
 		if s.epoch != epoch {
-			s.epoch = epoch
-			s.tid = tid
-			s.key = key
+			s.epoch, s.tid, s.key = epoch, tid, key
 			return
 		}
 		if s.tid == tid && s.key == key {
@@ -276,35 +279,11 @@ func (sc *AntiJoinScratch) containsKey(mask uint64, epoch uint32, tid, key int64
 }
 
 func (sc *AntiJoinScratch) insertNullTid(epoch uint32, tid int64) {
-	mask := sc.nullTidCap
-	idx := antiJoinHash64(uint64(tid)) & mask
-	for {
-		s := &sc.nullTid[idx]
-		if s.epoch != epoch {
-			s.epoch = epoch
-			s.tid = tid
-			return
-		}
-		if s.tid == tid {
-			return
-		}
-		idx = (idx + 1) & mask
-	}
+	insertEpochKey(sc.nullTid, sc.nullTidCap, epoch, tid)
 }
 
 func (sc *AntiJoinScratch) hasNullTid(epoch uint32, tid int64) bool {
-	mask := sc.nullTidCap
-	idx := antiJoinHash64(uint64(tid)) & mask
-	for {
-		s := &sc.nullTid[idx]
-		if s.epoch != epoch {
-			return false
-		}
-		if s.tid == tid {
-			return true
-		}
-		idx = (idx + 1) & mask
-	}
+	return hasEpochKey(sc.nullTid, sc.nullTidCap, epoch, tid)
 }
 
 // EvalAntiJoinInto evaluates NOT EXISTS, strict SQL 3VL NOT IN, or
@@ -380,23 +359,18 @@ func EvalAntiJoinInto(
 			}
 			k := rhs.Keys[i]
 			if !hasAny {
-				minK, maxK = k, k
-				hasAny = true
-			} else if k < minK {
+				minK, maxK, hasAny = k, k, true
+				continue
+			}
+			if k < minK {
 				minK = k
-				if uint64(maxK)-uint64(minK) >= antiJoinDenseSpanMax {
-					checkDense = false
-					if !needNullScan {
-						break
-					}
-				}
 			} else if k > maxK {
 				maxK = k
-				if uint64(maxK)-uint64(minK) >= antiJoinDenseSpanMax {
-					checkDense = false
-					if !needNullScan {
-						break
-					}
+			}
+			if uint64(maxK)-uint64(minK) >= antiJoinDenseSpanMax {
+				checkDense = false
+				if !needNullScan {
+					break
 				}
 			}
 		}

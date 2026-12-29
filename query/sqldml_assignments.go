@@ -36,6 +36,30 @@ func countComputedAssignments(clause string, assignments []sqlast.UpdateAssignme
 // writers have already selected and locked the exact old document supplied to
 // EvaluateUpdateExpressions. Keeping all expression columns in one Statement
 // is the structural guarantee that no assignment can observe an earlier one.
+func (d *DMLStatement) finishAssignmentProjection(
+	src string,
+	parameterTypes []ParameterType,
+	projection *assignmentProjection,
+	from []sqlast.TableRef,
+	where *sqlast.Expr,
+) error {
+	projection.tree = sqlast.SelectStmt{
+		Where:   where,
+		Columns: projection.columns,
+		From:    from,
+		Params:  d.params,
+	}
+	prepared, err := prepareTreeWithParameterTypes(
+		src, &projection.tree, parameterTypes,
+	)
+	if err != nil {
+		return err
+	}
+	projection.statement = prepared
+	d.assignmentExpressions = projection
+	return nil
+}
+
 func (d *DMLStatement) prepareUpdateExpressions(
 	src string,
 	parameterTypes []ParameterType,
@@ -46,11 +70,8 @@ func (d *DMLStatement) prepareUpdateExpressions(
 	}
 	assignments := d.tree.Update.Assignments
 	count, err := countComputedAssignments("UPDATE", assignments)
-	if err != nil {
+	if err != nil || count == 0 {
 		return err
-	}
-	if count == 0 {
-		return nil
 	}
 	if d.tree.Update.Filter == nil || len(d.tree.Update.Filter.From) != 1 {
 		return fmt.Errorf(
@@ -68,29 +89,13 @@ func (d *DMLStatement) prepareUpdateExpressions(
 		if projection.firstPos < 0 {
 			projection.firstPos = assignments[i].Expr.Pos
 		}
-		projection.columns = append(
-			projection.columns,
-			sqlast.ResultColumn{
-				Scalar: assignments[i].Expr,
-				Alias:  assignments[i].Column,
-				Pos:    assignments[i].Expr.Pos,
-			},
-		)
+		projection.columns = append(projection.columns, sqlast.ResultColumn{
+			Scalar: assignments[i].Expr,
+			Alias:  assignments[i].Column,
+			Pos:    assignments[i].Expr.Pos,
+		})
 	}
-	projection.tree = sqlast.SelectStmt{
-		Columns: projection.columns,
-		From:    d.tree.Update.Filter.From,
-		Params:  d.params,
-	}
-	prepared, err := prepareTreeWithParameterTypes(
-		src, &projection.tree, parameterTypes,
-	)
-	if err != nil {
-		return err
-	}
-	projection.statement = prepared
-	d.assignmentExpressions = projection
-	return nil
+	return d.finishAssignmentProjection(src, parameterTypes, projection, d.tree.Update.Filter.From, nil)
 }
 
 // prepareConflictUpdateExpressions compiles every computed ON CONFLICT SET
@@ -109,11 +114,8 @@ func (d *DMLStatement) prepareConflictUpdateExpressions(
 	action := d.tree.Insert.OnConflictUpdate
 	assignments := action.Assignments
 	count, err := countComputedAssignments("ON CONFLICT", assignments)
-	if err != nil {
+	if err != nil || (count == 0 && action.Where == nil) {
 		return err
-	}
-	if count == 0 && action.Where == nil {
-		return nil
 	}
 
 	projection := &assignmentProjection{
@@ -137,14 +139,11 @@ func (d *DMLStatement) prepareConflictUpdateExpressions(
 		if err != nil {
 			return err
 		}
-		projection.columns = append(
-			projection.columns,
-			sqlast.ResultColumn{
-				Scalar: expression,
-				Alias:  assignments[i].Column,
-				Pos:    assignments[i].Expr.Pos,
-			},
-		)
+		projection.columns = append(projection.columns, sqlast.ResultColumn{
+			Scalar: expression,
+			Alias:  assignments[i].Column,
+			Pos:    assignments[i].Expr.Pos,
+		})
 	}
 	if count == 0 {
 		// A guard-only action still needs a one-row selector. This private unit
@@ -158,26 +157,12 @@ func (d *DMLStatement) prepareConflictUpdateExpressions(
 	if err != nil {
 		return err
 	}
-	projection.tree = sqlast.SelectStmt{
-		Where:   guard,
-		Columns: projection.columns,
-		From: []sqlast.TableRef{{
-			Name:     d.tree.Insert.Table,
-			Alias:    "__vibedb_conflict_input",
-			HasAlias: true,
-			Pos:      d.tree.Insert.Pos,
-		}},
-		Params: d.params,
-	}
-	prepared, err := prepareTreeWithParameterTypes(
-		src, &projection.tree, parameterTypes,
-	)
-	if err != nil {
-		return err
-	}
-	projection.statement = prepared
-	d.assignmentExpressions = projection
-	return nil
+	return d.finishAssignmentProjection(src, parameterTypes, projection, []sqlast.TableRef{{
+		Name:     d.tree.Insert.Table,
+		Alias:    "__vibedb_conflict_input",
+		HasAlias: true,
+		Pos:      d.tree.Insert.Pos,
+	}}, guard)
 }
 
 // cloneConflictScalarExpression owns the complete executable tree because the

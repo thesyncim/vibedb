@@ -205,18 +205,22 @@ func (pool *scanPool) split(rows, workers int) []scanWorker {
 	return scan
 }
 
-// start runs the workers, taking the first share on the calling goroutine —
-// which has nothing to do but wait for it, so one fewer hand-off is one fewer
-// scheduling latency on the critical path — and collects their selections in
-// range order, which is scan order.
-func (p *plan) start(w *Workspace, pool *scanPool, scan []scanWorker) ([]int, error) {
+func (p *plan) runPool(pool *scanPool, scan []scanWorker) error {
 	pool.done.Add(len(scan) - 1)
 	for i := 1; i < len(scan); i++ {
 		pool.wake[i] <- struct{}{}
 	}
 	scan[0].filter()
 	pool.done.Wait()
+	return nil
+}
 
+// start runs the workers, taking the first share on the calling goroutine —
+// which has nothing to do but wait for it, so one fewer hand-off is one fewer
+// scheduling latency on the critical path — and collects their selections in
+// range order, which is scan order.
+func (p *plan) start(w *Workspace, pool *scanPool, scan []scanWorker) ([]int, error) {
+	_ = p.runPool(pool, scan)
 	selected := w.selected[:0]
 	var err error
 	for i := range scan {
@@ -224,10 +228,6 @@ func (p *plan) start(w *Workspace, pool *scanPool, scan []scanWorker) ([]int, er
 			err = scan[i].err
 		}
 		selected = append(selected, scan[i].selected...)
-		// The job references a whole table and a whole plan. Dropping them
-		// here keeps a Workspace from pinning the Segment or Snapshot of an
-		// execution that finished long ago, the same discipline runGroupedInto
-		// applies to the scalars it retains.
 		scan[i].release()
 	}
 	w.selected = selected
@@ -302,9 +302,7 @@ func (ctx *execCtx) sizeFilterColumns(p *plan, w *Workspace, useDenseFilter bool
 	}
 }
 
-// selectSegmentParallel runs the filter phase over a Segment across workers and
-// returns the merged selection.
-func (p *plan) selectSegmentParallel(ctx *execCtx, w *Workspace, rows []int, workers int) ([]int, error) {
+func (p *plan) setupSegmentPool(ctx *execCtx, w *Workspace, rows []int, workers int, countOnly bool) (*scanPool, []scanWorker) {
 	useDense := p.canParallelColumnBatchFilter()
 	ctx.sizeFilterColumns(p, w, useDense)
 	pool := w.scanPoolFor(workers)
@@ -312,35 +310,27 @@ func (p *plan) selectSegmentParallel(ctx *execCtx, w *Workspace, rows []int, wor
 	for i := range scan {
 		scan[i].plan, scan[i].ctx, scan[i].rows = p, ctx, rows
 		scan[i].useDenseFilter = useDense
-		scan[i].countOnly = false
+		scan[i].countOnly = countOnly
+		scan[i].matchCount = 0
 	}
 	w.bindScanWorkers(scan)
+	return pool, scan
+}
+
+// selectSegmentParallel runs the filter phase over a Segment across workers and
+// returns the merged selection.
+func (p *plan) selectSegmentParallel(ctx *execCtx, w *Workspace, rows []int, workers int) ([]int, error) {
+	pool, scan := p.setupSegmentPool(ctx, w, rows, workers, false)
 	return p.start(w, pool, scan)
 }
 
 func (p *plan) countSegmentParallel(ctx *execCtx, w *Workspace, rows []int, workers int) (int, error) {
-	useDense := p.canParallelColumnBatchFilter()
-	ctx.sizeFilterColumns(p, w, useDense)
-	pool := w.scanPoolFor(workers)
-	scan := pool.split(ctx.rows, workers)
-	for i := range scan {
-		scan[i].plan, scan[i].ctx, scan[i].rows = p, ctx, rows
-		scan[i].useDenseFilter = useDense
-		scan[i].countOnly = true
-		scan[i].matchCount = 0
-	}
-	w.bindScanWorkers(scan)
+	pool, scan := p.setupSegmentPool(ctx, w, rows, workers, true)
 	return p.startCount(pool, scan)
 }
 
 func (p *plan) startCount(pool *scanPool, scan []scanWorker) (int, error) {
-	pool.done.Add(len(scan) - 1)
-	for i := 1; i < len(scan); i++ {
-		pool.wake[i] <- struct{}{}
-	}
-	scan[0].filter()
-	pool.done.Wait()
-
+	_ = p.runPool(pool, scan)
 	total := 0
 	var err error
 	for i := range scan {
@@ -390,31 +380,16 @@ func (w *Workspace) eachScanWorker(fn func(*scanWorker)) {
 	}
 }
 
-func (sw *scanWorker) filterSegment() {
-	p, ctx, rows := sw.plan, sw.ctx, sw.rows
-	sw.err = nil
-	sw.selected = sw.selected[:0]
-	sw.matchCount = 0
-	if err := sw.cancel.err(); err != nil {
-		sw.err = err
-		return
-	}
+func (sw *scanWorker) runFilter(fetch func(c int, dst []vibejson.RawValue) ([]vibejson.RawValue, error)) {
+	p, ctx := sw.plan, sw.ctx
 	sw.raws = resize(sw.raws, len(p.valuePaths))
-	span := rows[sw.lo:sw.hi]
 	textNeed := 0
 	for at, c := range p.filterCols {
 		if err := sw.cancel.checkpoint(at); err != nil {
 			sw.err = err
 			return
 		}
-		cp := p.valuePaths[c]
-		var raws []vibejson.RawValue
-		var err error
-		if cp.single {
-			raws = sw.cache.AppendFieldRows(sw.raws[c][:0], ctx.s, span, cp.name)
-		} else {
-			raws, err = ctx.s.AppendPointerRows(sw.raws[c][:0], span, cp.pointer)
-		}
+		raws, err := fetch(c, sw.raws[c][:0])
 		if err != nil {
 			sw.err = err
 			return
@@ -430,23 +405,31 @@ func (sw *scanWorker) filterSegment() {
 		}
 	}
 	if sw.useDenseFilter {
-		if err := sw.classifyAndSelectDense(p); err != nil {
-			sw.err = err
-		}
+		sw.err = sw.classifyAndSelectDense(p)
 		return
 	}
-	if err := sw.classifyAndSelect(p, ctx, textNeed); err != nil {
-		sw.err = err
-	}
+	sw.err = sw.classifyAndSelect(p, ctx, textNeed)
 }
 
-// selectSnapshotParallel is selectSegmentParallel over a heap snapshot. The
-// split is by chunk rather than by row when the scan is not already compacted,
-// because a snapshot row is addressed by chunk and stable slot: partitioning
-// the live masks gives every worker a self-contained address range to expand,
-// so building the addresses is parallel too rather than a serial pass over the
-// whole table performed only to enable one.
-func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int) ([]int, bool, error) {
+func (sw *scanWorker) filterSegment() {
+	p, ctx, rows := sw.plan, sw.ctx, sw.rows
+	sw.err = nil
+	sw.selected = sw.selected[:0]
+	sw.matchCount = 0
+	if err := sw.cancel.err(); err != nil {
+		sw.err = err
+		return
+	}
+	span := rows[sw.lo:sw.hi]
+	sw.runFilter(func(c int, dst []vibejson.RawValue) ([]vibejson.RawValue, error) {
+		if cp := p.valuePaths[c]; cp.single {
+			return sw.cache.AppendFieldRows(dst, ctx.s, span, cp.name), nil
+		}
+		return ctx.s.AppendPointerRows(dst, span, p.valuePaths[c].pointer)
+	})
+}
+
+func (p *plan) setupSnapshotPool(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int, countOnly bool) (*scanPool, []scanWorker, bool, error) {
 	useDense := p.canParallelColumnBatchFilter()
 	ctx.sizeFilterColumns(p, w, useDense)
 	pool := w.scanPoolFor(workers)
@@ -454,55 +437,43 @@ func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store
 	var masks []store.Mask
 	if !compact {
 		if err := w.cancel.err(); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
 		if err := w.cancel.err(); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		masks = w.liveMasks
 		if !assignMaskSpans(scan, masks) {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 	}
 	for i := range scan {
 		scan[i].plan, scan[i].ctx = p, ctx
 		scan[i].snapshot, scan[i].addresses, scan[i].masks = snapshot, w.storeRows, masks
 		scan[i].useDenseFilter = useDense
-		scan[i].countOnly = false
+		scan[i].countOnly = countOnly
+		scan[i].matchCount = 0
 	}
 	w.bindScanWorkers(scan)
+	return pool, scan, true, nil
+}
+
+// selectSnapshotParallel is selectSegmentParallel over a heap snapshot.
+func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int) ([]int, bool, error) {
+	pool, scan, ok, err := p.setupSnapshotPool(ctx, w, snapshot, compact, workers, false)
+	if !ok || err != nil {
+		return nil, false, err
+	}
 	selected, err := p.start(w, pool, scan)
 	return selected, err == nil, err
 }
 
 func (p *plan) countSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int) (int, bool, error) {
-	useDense := p.canParallelColumnBatchFilter()
-	ctx.sizeFilterColumns(p, w, useDense)
-	pool := w.scanPoolFor(workers)
-	scan := pool.split(ctx.rows, workers)
-	var masks []store.Mask
-	if !compact {
-		if err := w.cancel.err(); err != nil {
-			return 0, false, err
-		}
-		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
-		if err := w.cancel.err(); err != nil {
-			return 0, false, err
-		}
-		masks = w.liveMasks
-		if !assignMaskSpans(scan, masks) {
-			return 0, false, nil
-		}
+	pool, scan, ok, err := p.setupSnapshotPool(ctx, w, snapshot, compact, workers, true)
+	if !ok || err != nil {
+		return 0, false, err
 	}
-	for i := range scan {
-		scan[i].plan, scan[i].ctx = p, ctx
-		scan[i].snapshot, scan[i].addresses, scan[i].masks = snapshot, w.storeRows, masks
-		scan[i].useDenseFilter = useDense
-		scan[i].countOnly = true
-		scan[i].matchCount = 0
-	}
-	w.bindScanWorkers(scan)
 	total, err := p.startCount(pool, scan)
 	return total, err == nil, err
 }
@@ -527,7 +498,7 @@ func assignMaskSpans(scan []scanWorker, masks []store.Mask) bool {
 }
 
 func (sw *scanWorker) filterSnapshot() {
-	p, ctx, snapshot, masks := sw.plan, sw.ctx, sw.snapshot, sw.masks
+	p, snapshot, masks := sw.plan, sw.snapshot, sw.masks
 	sw.err = nil
 	sw.selected = sw.selected[:0]
 	sw.matchCount = 0
@@ -552,36 +523,9 @@ func (sw *scanWorker) filterSnapshot() {
 	} else {
 		span = sw.addresses[sw.lo:sw.hi]
 	}
-	textNeed := 0
-	for at, c := range p.filterCols {
-		if err := sw.cancel.checkpoint(at); err != nil {
-			sw.err = err
-			return
-		}
-		raws, err := snapshot.AppendPointerRows(sw.raws[c][:0], span, p.valuePaths[c].pointerForStore())
-		if err != nil {
-			sw.err = err
-			return
-		}
-		sw.raws[c] = raws
-		if !sw.useDenseFilter {
-			escaped, err := escapedTextBytesCancelable(raws, sw.cancel)
-			if err != nil {
-				sw.err = err
-				return
-			}
-			textNeed += escaped
-		}
-	}
-	if sw.useDenseFilter {
-		if err := sw.classifyAndSelectDense(p); err != nil {
-			sw.err = err
-		}
-		return
-	}
-	if err := sw.classifyAndSelect(p, ctx, textNeed); err != nil {
-		sw.err = err
-	}
+	sw.runFilter(func(c int, dst []vibejson.RawValue) ([]vibejson.RawValue, error) {
+		return snapshot.AppendPointerRows(dst, span, p.valuePaths[c].pointerForStore())
+	})
 }
 
 // expandMasks writes one address per live slot, in the stable chunk/slot order
@@ -628,20 +572,7 @@ func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 		if cap(sw.cbSel) < columnbatch.MaxBatchRows {
 			sw.cbSel = make([]uint16, 0, columnbatch.MaxBatchRows)
 		}
-		if sw.countOnly {
-			total := 0
-			for chunkLo := 0; chunkLo < spanLen; chunkLo += columnbatch.MaxBatchRows {
-				if err := sw.cancel.err(); err != nil {
-					return err
-				}
-				chunkHi := min(chunkLo+columnbatch.MaxBatchRows, spanLen)
-				sel := p.where.evalColumnBatchChunk(sw.denseCols, chunkLo, chunkHi, nil, sw.cbSel[:0])
-				sw.cbSel = sel
-				total += len(sel)
-			}
-			sw.matchCount = total
-			return sw.cancel.err()
-		}
+		total := 0
 		base := sw.lo
 		for chunkLo := 0; chunkLo < spanLen; chunkLo += columnbatch.MaxBatchRows {
 			if err := sw.cancel.err(); err != nil {
@@ -650,10 +581,17 @@ func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 			chunkHi := min(chunkLo+columnbatch.MaxBatchRows, spanLen)
 			sel := p.where.evalColumnBatchChunk(sw.denseCols, chunkLo, chunkHi, nil, sw.cbSel[:0])
 			sw.cbSel = sel
+			if sw.countOnly {
+				total += len(sel)
+				continue
+			}
 			off := base + chunkLo
 			for _, r := range sel {
 				sw.selected = append(sw.selected, off+int(r))
 			}
+		}
+		if sw.countOnly {
+			sw.matchCount = total
 		}
 		return sw.cancel.err()
 	}
@@ -692,21 +630,7 @@ func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error
 		}
 		sw.fallbackCols[c] = col
 	}
-	if sw.countOnly {
-		total := 0
-		for row := 0; row < spanLen; row++ {
-			if sw.cancel != nil {
-				if err := sw.cancel.checkpoint(row); err != nil {
-					return err
-				}
-			}
-			if p.where.eval(sw.fallbackCols, row, &sw.eval) {
-				total++
-			}
-		}
-		sw.matchCount = total
-		return sw.eval.firstError()
-	}
+	total := 0
 	base := sw.lo
 	for row := 0; row < spanLen; row++ {
 		if sw.cancel != nil {
@@ -715,8 +639,15 @@ func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error
 			}
 		}
 		if p.where.eval(sw.fallbackCols, row, &sw.eval) {
-			sw.selected = append(sw.selected, base+row)
+			if sw.countOnly {
+				total++
+			} else {
+				sw.selected = append(sw.selected, base+row)
+			}
 		}
+	}
+	if sw.countOnly {
+		sw.matchCount = total
 	}
 	return sw.eval.firstError()
 }
@@ -735,33 +666,39 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 	if cap(sw.text) < textNeed {
 		sw.text = make([]byte, 0, growCap(cap(sw.text), textNeed))
 	}
-	if sw.cancel == nil {
-		for _, c := range p.filterCols {
-			col := ctx.values[c]
-			for j, r := range sw.raws[c] {
-				col[sw.lo+j] = classifyRawInto(r, &sw.text)
-			}
-		}
-		if err := p.validateSQLJoinOuterDomains(
-			ctx.values, sw.eval.binds, sw.lo, sw.hi, nil,
-		); err != nil {
-			return err
-		}
-		if err := p.validateSQLPathDomains(
-			ctx.values, sw.eval.correlations, sw.lo, sw.hi, nil,
-		); err != nil {
-			return err
-		}
-		if sw.countOnly {
-			total := 0
-			for row := sw.lo; row < sw.hi; row++ {
-				if p.where.eval(ctx.values, row, &sw.eval) {
-					total++
+	for _, c := range p.filterCols {
+		col := ctx.values[c]
+		for j, r := range sw.raws[c] {
+			if sw.cancel != nil {
+				if err := sw.cancel.checkpoint(j); err != nil {
+					return err
 				}
 			}
-			sw.matchCount = total
-			return sw.eval.firstError()
+			col[sw.lo+j] = classifyRawInto(r, &sw.text)
 		}
+	}
+	if err := p.validateSQLJoinOuterDomains(ctx.values, sw.eval.binds, sw.lo, sw.hi, sw.cancel); err != nil {
+		return err
+	}
+	if err := p.validateSQLPathDomains(ctx.values, sw.eval.correlations, sw.lo, sw.hi, sw.cancel); err != nil {
+		return err
+	}
+	if sw.countOnly {
+		total := 0
+		for row := sw.lo; row < sw.hi; row++ {
+			if sw.cancel != nil {
+				if err := sw.cancel.checkpoint(row); err != nil {
+					return err
+				}
+			}
+			if p.where.eval(ctx.values, row, &sw.eval) {
+				total++
+			}
+		}
+		sw.matchCount = total
+		return sw.eval.firstError()
+	}
+	if sw.cancel == nil {
 		if out, ok := p.where.selectSpan(sw.selected, ctx.values, sw.lo, sw.hi); ok {
 			sw.selected = out
 			return nil
@@ -771,38 +708,6 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 				sw.selected = append(sw.selected, row)
 			}
 		}
-		return sw.eval.firstError()
-	}
-	for _, c := range p.filterCols {
-		col := ctx.values[c]
-		for j, r := range sw.raws[c] {
-			if err := sw.cancel.checkpoint(j); err != nil {
-				return err
-			}
-			col[sw.lo+j] = classifyRawInto(r, &sw.text)
-		}
-	}
-	if err := p.validateSQLJoinOuterDomains(
-		ctx.values, sw.eval.binds, sw.lo, sw.hi, sw.cancel,
-	); err != nil {
-		return err
-	}
-	if err := p.validateSQLPathDomains(
-		ctx.values, sw.eval.correlations, sw.lo, sw.hi, sw.cancel,
-	); err != nil {
-		return err
-	}
-	if sw.countOnly {
-		total := 0
-		for row := sw.lo; row < sw.hi; row++ {
-			if err := sw.cancel.checkpoint(row); err != nil {
-				return err
-			}
-			if p.where.eval(ctx.values, row, &sw.eval) {
-				total++
-			}
-		}
-		sw.matchCount = total
 		return sw.eval.firstError()
 	}
 	var err error

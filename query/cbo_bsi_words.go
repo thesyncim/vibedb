@@ -28,8 +28,8 @@ func (tbl *BSITableIndex) allLiveBSIWords(preds []CBOPredicate, colCount int, co
 	return true
 }
 
-func bsiChunkFilterWordsGE(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView, key uint16, loU uint64, bw int, ef *[4096]uint16) bool {
-	if loU == 0 {
+func bsiChunkFilterWordsBound(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView, key uint16, bound uint64, bw int, ef *[4096]uint16, isGE bool) bool {
+	if isGE && bound == 0 {
 		return true
 	}
 	wCount := len(cur)
@@ -39,54 +39,34 @@ func bsiChunkFilterWordsGE(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView,
 	for b := bw - 1; b >= 0 && curAlive; b-- {
 		sd, sp, scs := vrp1Parts(bsi.Slice(b))
 		sk, sCard, sN, sData, ok := vrp1FindChunk(sd, sp, scs, key)
-		if (loU>>uint(b))&1 != 0 {
-			if !ok {
-				curAlive = false
-				break
+		bitSet := (bound>>uint(b))&1 != 0
+		if isGE {
+			if bitSet {
+				if !ok {
+					curAlive = false
+					break
+				}
+				curAlive = applyChunkAnd(cur, sk, sCard, sN, sData, sWords, ef, wCount)
+			} else if ok {
+				vrp1ScatterIntoWords(sWords, sk, sCard, sN, sData, ef, wCount)
+				if andWordsInto(tmp, cur, sWords) {
+					orWordsInto(out, out, tmp)
+					hasOut = true
+				}
+				curAlive = andNotWordsInto(cur, cur, sWords)
 			}
-			curAlive = applyChunkAnd(cur, sk, sCard, sN, sData, sWords, ef, wCount)
-		} else if ok {
-			vrp1ScatterIntoWords(sWords, sk, sCard, sN, sData, ef, wCount)
-			if andWordsInto(tmp, cur, sWords) {
-				orWordsInto(out, out, tmp)
-				hasOut = true
-			}
-			curAlive = andNotWordsInto(cur, cur, sWords)
+			continue
 		}
-	}
-	if curAlive {
-		if hasOut {
-			orWordsInto(cur, cur, out)
-		}
-		return true
-	}
-	if hasOut {
-		copy(cur, out)
-		return true
-	}
-	return false
-}
-
-func bsiChunkFilterWordsLE(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView, key uint16, hiU uint64, bw int, ef *[4096]uint16) bool {
-	wCount := len(cur)
-	clear(out)
-	hasOut := false
-	curAlive := true
-	for b := bw - 1; b >= 0 && curAlive; b-- {
-		sd, sp, scs := vrp1Parts(bsi.Slice(b))
-		sk, sCard, sN, sData, ok := vrp1FindChunk(sd, sp, scs, key)
-		if (hiU>>uint(b))&1 == 0 {
-			if !ok {
-				continue
+		if !bitSet {
+			if ok {
+				curAlive = applyChunkAndNot(cur, sk, sCard, sN, sData, sWords, ef, wCount)
 			}
-			curAlive = applyChunkAndNot(cur, sk, sCard, sN, sData, sWords, ef, wCount)
+		} else if !ok {
+			orWordsInto(out, out, cur)
+			hasOut = true
+			curAlive = false
+			break
 		} else {
-			if !ok {
-				orWordsInto(out, out, cur)
-				hasOut = true
-				curAlive = false
-				break
-			}
 			vrp1ScatterIntoWords(sWords, sk, sCard, sN, sData, ef, wCount)
 			if andNotWordsInto(tmp, cur, sWords) {
 				orWordsInto(out, out, tmp)
@@ -106,6 +86,14 @@ func bsiChunkFilterWordsLE(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView,
 		return true
 	}
 	return false
+}
+
+func bsiChunkFilterWordsGE(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView, key uint16, loU uint64, bw int, ef *[4096]uint16) bool {
+	return bsiChunkFilterWordsBound(cur, sWords, out, tmp, bsi, key, loU, bw, ef, true)
+}
+
+func bsiChunkFilterWordsLE(cur, sWords, out, tmp []uint64, bsi *storeio.BSIView, key uint16, hiU uint64, bw int, ef *[4096]uint16) bool {
+	return bsiChunkFilterWordsBound(cur, sWords, out, tmp, bsi, key, hiU, bw, ef, false)
 }
 
 func clearWordRange(words []uint64, s, e int) {

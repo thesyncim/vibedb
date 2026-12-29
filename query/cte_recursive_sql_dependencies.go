@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -423,28 +422,8 @@ func (owner *Statement) installFullFrameRecursiveSQLDefinition(
 			errStatementRecursiveDefinition,
 		)
 	}
-	catalog := owner.cteCatalog()
-	if catalog == nil || catalog.find(definition.tree) != definition ||
-		descriptor.name != definition.definition.Name {
-		return fmt.Errorf(
-			"query: recursive SQL definition %q is not owned by its Statement: %w",
-			descriptor.name, errStatementRecursiveDefinition,
-		)
-	}
-	if len(descriptor.columns) != len(definition.names) {
-		return &RecursiveCTEArityError{
-			Name: descriptor.name, Term: "owning definition",
-			Expected: len(definition.names), Actual: len(descriptor.columns),
-		}
-	}
-	for ordinal := range descriptor.columns {
-		if descriptor.columns[ordinal] != definition.names[ordinal] {
-			return fmt.Errorf(
-				"query: recursive SQL definition %q column %d is %q, descriptor has %q: %w",
-				descriptor.name, ordinal, definition.names[ordinal],
-				descriptor.columns[ordinal], errStatementRecursiveDefinition,
-			)
-		}
+	if err := owner.validateRecursiveDefinitionColumns(definition, descriptor); err != nil {
+		return err
 	}
 	params := owner.NumParams()
 	if anchor.paramBase != 0 || recursive.paramBase != 0 ||
@@ -457,31 +436,8 @@ func (owner *Statement) installFullFrameRecursiveSQLDefinition(
 	if baseTable == "" {
 		baseTable = anchorStmt.Table()
 	}
-	prepared := &statementRecursiveDefinition{
-		definition: definition, descriptor: descriptor,
-		anchor: anchor, recursive: recursive,
-		anchorStmt: anchorStmt, recursiveStmt: recursiveStmt,
-		baseTable: strings.Clone(baseTable),
-		params:    params, references: definition.references,
-		arguments: make([]any, params),
-	}
-	var fusionStatement *Statement
-	if definition.firstReference != nil {
-		fusionStatement = definition.firstReference.owner
-	}
-	needsRelower := fusionStatement != nil && fusionStatement.canFuseCTE()
-	definition.recursiveDefinition = prepared
-	if needsRelower {
-		previousPrepareMode := fusionStatement.prepareMode
-		fusionStatement.prepareMode = true
-		err := fusionStatement.lower(fusionStatement.args)
-		fusionStatement.prepareMode = previousPrepareMode
-		if err != nil {
-			definition.recursiveDefinition = nil
-			return err
-		}
-	}
-	return nil
+	_, err := publishRecursiveDefinition(definition, descriptor, anchor, recursive, anchorStmt, recursiveStmt, baseTable, params)
+	return err
 }
 
 func cloneRecursiveSQLFullFrameTree(

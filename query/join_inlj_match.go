@@ -373,10 +373,10 @@ func appendSourceEqualities(dst []inljLocalEq, expr *sqlast.Expr, source int) []
 	return out
 }
 
-func matchSingleKeyIndex(
+func matchBestIndex(
 	indexes []JoinIndexInfo,
-	keyPtr string,
-	localEqs []inljLocalEq,
+	requireJoinKey bool,
+	bind func(colPtr string) (inljKeySource, bool),
 ) (inljIndexMatch, bool) {
 	var best inljIndexMatch
 	bestRank := 999
@@ -389,28 +389,17 @@ func matchSingleKeyIndex(
 		cand.index = *idx
 		bound := 0
 		for col := 0; col < int(idx.ColumnCount); col++ {
-			colPtr := idx.Columns[col]
-			if colPtr == keyPtr {
-				cand.sources[col] = inljKeySource{kind: inljKeyFromJoin, joinIdx: 0}
+			src, ok := bind(idx.Columns[col])
+			if !ok {
+				break
+			}
+			cand.sources[col] = src
+			if src.kind == inljKeyFromJoin {
 				cand.joinKeyCount++
-				bound++
-				continue
 			}
-			foundLocal := false
-			for _, eq := range localEqs {
-				if eq.path == colPtr {
-					cand.sources[col] = inljKeySource{kind: inljKeyFromOperand, operand: eq.operand}
-					foundLocal = true
-					break
-				}
-			}
-			if foundLocal {
-				bound++
-				continue
-			}
-			break
+			bound++
 		}
-		if bound == 0 || cand.joinKeyCount == 0 {
+		if bound == 0 || (requireJoinKey && cand.joinKeyCount == 0) {
 			continue
 		}
 		full := bound == int(idx.ColumnCount)
@@ -419,13 +408,34 @@ func matchSingleKeyIndex(
 		}
 		cand.arity = bound
 		cand.fullMatch = full
-		rank := scoreIndexMatch(cand)
-		if rank < bestRank {
+		if rank := scoreIndexMatch(cand); rank < bestRank {
 			best = cand
 			bestRank = rank
 		}
 	}
 	return best, bestRank < 999
+}
+
+func bindLocalEq(colPtr string, localEqs []inljLocalEq) (inljKeySource, bool) {
+	for _, eq := range localEqs {
+		if eq.path == colPtr {
+			return inljKeySource{kind: inljKeyFromOperand, operand: eq.operand}, true
+		}
+	}
+	return inljKeySource{}, false
+}
+
+func matchSingleKeyIndex(
+	indexes []JoinIndexInfo,
+	keyPtr string,
+	localEqs []inljLocalEq,
+) (inljIndexMatch, bool) {
+	return matchBestIndex(indexes, true, func(colPtr string) (inljKeySource, bool) {
+		if colPtr == keyPtr {
+			return inljKeySource{kind: inljKeyFromJoin, joinIdx: 0}, true
+		}
+		return bindLocalEq(colPtr, localEqs)
+	})
 }
 
 func (stage *relationJoinStage) matchJoinIndex(
@@ -435,61 +445,14 @@ func (stage *relationJoinStage) matchJoinIndex(
 	if stage == nil || len(stage.keys) == 0 || len(indexes) == 0 {
 		return inljIndexMatch{}, false
 	}
-	var best inljIndexMatch
-	bestRank := 999
-	for i := range indexes {
-		idx := &indexes[i]
-		if idx.ColumnCount == 0 {
-			continue
-		}
-		var cand inljIndexMatch
-		cand.index = *idx
-		bound := 0
-		for col := 0; col < int(idx.ColumnCount); col++ {
-			colPtr := idx.Columns[col]
-			matchedJoin := -1
-			for k := range stage.keys {
-				if !stage.keys[k].right.root && stage.keys[k].right.spec == colPtr {
-					matchedJoin = k
-					break
-				}
+	return matchBestIndex(indexes, true, func(colPtr string) (inljKeySource, bool) {
+		for k := range stage.keys {
+			if !stage.keys[k].right.root && stage.keys[k].right.spec == colPtr {
+				return inljKeySource{kind: inljKeyFromJoin, joinIdx: k}, true
 			}
-			if matchedJoin >= 0 {
-				cand.sources[col] = inljKeySource{kind: inljKeyFromJoin, joinIdx: matchedJoin}
-				cand.joinKeyCount++
-				bound++
-				continue
-			}
-			foundLocal := false
-			for _, eq := range localEqs {
-				if eq.path == colPtr {
-					cand.sources[col] = inljKeySource{kind: inljKeyFromOperand, operand: eq.operand}
-					foundLocal = true
-					break
-				}
-			}
-			if foundLocal {
-				bound++
-				continue
-			}
-			break
 		}
-		if bound == 0 || cand.joinKeyCount == 0 {
-			continue
-		}
-		full := bound == int(idx.ColumnCount)
-		if !full && (idx.Primary || !idx.Prefixable) {
-			continue
-		}
-		cand.arity = bound
-		cand.fullMatch = full
-		rank := scoreIndexMatch(cand)
-		if rank < bestRank {
-			best = cand
-			bestRank = rank
-		}
-	}
-	return best, bestRank < 999
+		return bindLocalEq(colPtr, localEqs)
+	})
 }
 
 func (stage *relationJoinStage) matchLeftIndex(
@@ -498,49 +461,14 @@ func (stage *relationJoinStage) matchLeftIndex(
 	if stage == nil || len(stage.keys) == 0 || len(indexes) == 0 {
 		return inljIndexMatch{}, false
 	}
-	var best inljIndexMatch
-	bestRank := 999
-	for i := range indexes {
-		idx := &indexes[i]
-		if idx.ColumnCount == 0 {
-			continue
-		}
-		var cand inljIndexMatch
-		cand.index = *idx
-		bound := 0
-		for col := 0; col < int(idx.ColumnCount); col++ {
-			colPtr := idx.Columns[col]
-			matchedJoin := -1
-			for k := range stage.keys {
-				if !stage.keys[k].left.root && stage.keys[k].left.spec == colPtr {
-					matchedJoin = k
-					break
-				}
+	return matchBestIndex(indexes, true, func(colPtr string) (inljKeySource, bool) {
+		for k := range stage.keys {
+			if !stage.keys[k].left.root && stage.keys[k].left.spec == colPtr {
+				return inljKeySource{kind: inljKeyFromJoin, joinIdx: k}, true
 			}
-			if matchedJoin >= 0 {
-				cand.sources[col] = inljKeySource{kind: inljKeyFromJoin, joinIdx: matchedJoin}
-				cand.joinKeyCount++
-				bound++
-				continue
-			}
-			break
 		}
-		if bound == 0 || cand.joinKeyCount == 0 {
-			continue
-		}
-		full := bound == int(idx.ColumnCount)
-		if !full && (idx.Primary || !idx.Prefixable) {
-			continue
-		}
-		cand.arity = bound
-		cand.fullMatch = full
-		rank := scoreIndexMatch(cand)
-		if rank < bestRank {
-			best = cand
-			bestRank = rank
-		}
-	}
-	return best, bestRank < 999
+		return inljKeySource{}, false
+	})
 }
 
 func matchLocalFilterIndex(
@@ -550,47 +478,9 @@ func matchLocalFilterIndex(
 	if len(indexes) == 0 || len(localEqs) == 0 {
 		return inljIndexMatch{}, false
 	}
-	var best inljIndexMatch
-	bestRank := 999
-	for i := range indexes {
-		idx := &indexes[i]
-		if idx.ColumnCount == 0 {
-			continue
-		}
-		var cand inljIndexMatch
-		cand.index = *idx
-		bound := 0
-		for col := 0; col < int(idx.ColumnCount); col++ {
-			colPtr := idx.Columns[col]
-			found := false
-			for _, eq := range localEqs {
-				if eq.path == colPtr {
-					cand.sources[col] = inljKeySource{kind: inljKeyFromOperand, operand: eq.operand}
-					found = true
-					break
-				}
-			}
-			if !found {
-				break
-			}
-			bound++
-		}
-		if bound == 0 {
-			continue
-		}
-		full := bound == int(idx.ColumnCount)
-		if !full && (idx.Primary || !idx.Prefixable) {
-			continue
-		}
-		cand.arity = bound
-		cand.fullMatch = full
-		rank := scoreIndexMatch(cand)
-		if rank < bestRank {
-			best = cand
-			bestRank = rank
-		}
-	}
-	return best, bestRank < 999
+	return matchBestIndex(indexes, false, func(colPtr string) (inljKeySource, bool) {
+		return bindLocalEq(colPtr, localEqs)
+	})
 }
 
 func scoreIndexMatch(m inljIndexMatch) int {

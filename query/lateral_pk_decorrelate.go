@@ -555,21 +555,36 @@ func (table *LateralPKTable) ExecuteInner(
 	scores := table.scores
 	mask := table.groupMask
 
-	lookup := func(id int64) (uint32, bool) {
-		h := lateralPKHash(tenantID, id)
-		tag := uint8((h >> 32) & 0x7f)
+	emit := func(outerIdx int, orow LateralPKOuterRow, idx uint32, ok bool) {
+		if !ok {
+			sc.Misses++
+			return
+		}
+		if filterSoftDelete && hasDelete[idx] != 0 {
+			sc.DeletedSkipped++
+			return
+		}
+		sc.Hits++
+		out = append(out, LateralPKOutputRow{
+			OuterIdx:  uint32(outerIdx),
+			EntityIdx: idx,
+			OuterTag:  orow.OuterTag,
+			EntityID:  orow.EntityID,
+			Score:     scores[idx],
+		})
+	}
+	probeFrom := func(id int64, g, cw uint64) (uint32, bool) {
+		tag := uint8((lateralPKHash(tenantID, id) >> 32) & 0x7f)
 		rep := lateralPKOnes * uint64(tag)
-		g := h & mask
 		for {
-			cw := ctrls[g]
 			x := cw ^ rep
 			match := ^(((x & lateralPKLows) + lateralPKLows) | x) & lateralPKCtrlEmpty
 			base := g * 8
 			for match != 0 {
 				lane := bits.TrailingZeros64(match) >> 3
-				idx := slots[base+uint64(lane)] - 1
-				if tenants[idx] == tenantID && ids[idx] == id {
-					return idx, true
+				cand := slots[base+uint64(lane)] - 1
+				if tenants[cand] == tenantID && ids[cand] == id {
+					return cand, true
 				}
 				match &= match - 1
 			}
@@ -577,7 +592,17 @@ func (table *LateralPKTable) ExecuteInner(
 				return 0, false
 			}
 			g = (g + 1) & mask
+			cw = ctrls[g]
 		}
+	}
+	probeOne := func(outerIdx int, orow LateralPKOuterRow) {
+		if orow.IsNull {
+			sc.NullSkipped++
+			return
+		}
+		g := lateralPKHash(tenantID, orow.EntityID) & mask
+		idx, ok := probeFrom(orow.EntityID, g, ctrls[g])
+		emit(outerIdx, orow, idx, ok)
 	}
 
 	i := 0
@@ -586,114 +611,26 @@ func (table *LateralPKTable) ExecuteInner(
 	for ; i+4 <= n; i += 4 {
 		o0, o1, o2, o3 := outer[i], outer[i+1], outer[i+2], outer[i+3]
 		if !o0.IsNull && !o1.IsNull && !o2.IsNull && !o3.IsNull {
-			h0 := lateralPKHash(tenantID, o0.EntityID)
-			h1 := lateralPKHash(tenantID, o1.EntityID)
-			h2 := lateralPKHash(tenantID, o2.EntityID)
-			h3 := lateralPKHash(tenantID, o3.EntityID)
-			cw0 := ctrls[h0&mask]
-			cw1 := ctrls[h1&mask]
-			cw2 := ctrls[h2&mask]
-			cw3 := ctrls[h3&mask]
-
-			hs := [4]uint64{h0, h1, h2, h3}
+			g0 := lateralPKHash(tenantID, o0.EntityID) & mask
+			g1 := lateralPKHash(tenantID, o1.EntityID) & mask
+			g2 := lateralPKHash(tenantID, o2.EntityID) & mask
+			g3 := lateralPKHash(tenantID, o3.EntityID) & mask
+			cw0, cw1, cw2, cw3 := ctrls[g0], ctrls[g1], ctrls[g2], ctrls[g3]
+			gs := [4]uint64{g0, g1, g2, g3}
 			cws := [4]uint64{cw0, cw1, cw2, cw3}
 			os := [4]LateralPKOuterRow{o0, o1, o2, o3}
 			for j := range 4 {
-				h := hs[j]
-				orow := os[j]
-				tag := uint8((h >> 32) & 0x7f)
-				rep := lateralPKOnes * uint64(tag)
-				g := h & mask
-				cw := cws[j]
-				var idx uint32
-				var ok bool
-				for {
-					x := cw ^ rep
-					match := ^(((x & lateralPKLows) + lateralPKLows) | x) & lateralPKCtrlEmpty
-					base := g * 8
-					for match != 0 {
-						lane := bits.TrailingZeros64(match) >> 3
-						cand := slots[base+uint64(lane)] - 1
-						if tenants[cand] == tenantID && ids[cand] == orow.EntityID {
-							idx = cand
-							ok = true
-							break
-						}
-						match &= match - 1
-					}
-					if ok || cw&lateralPKCtrlEmpty != 0 {
-						break
-					}
-					g = (g + 1) & mask
-					cw = ctrls[g]
-				}
-				if !ok {
-					sc.Misses++
-					continue
-				}
-				if filterSoftDelete && hasDelete[idx] != 0 {
-					sc.DeletedSkipped++
-					continue
-				}
-				sc.Hits++
-				out = append(out, LateralPKOutputRow{
-					OuterIdx:  uint32(i + j),
-					EntityIdx: idx,
-					OuterTag:  orow.OuterTag,
-					EntityID:  orow.EntityID,
-					Score:     scores[idx],
-				})
+				idx, ok := probeFrom(os[j].EntityID, gs[j], cws[j])
+				emit(i+j, os[j], idx, ok)
 			}
 			continue
 		}
 		for j := range 4 {
-			orow := outer[i+j]
-			if orow.IsNull {
-				sc.NullSkipped++
-				continue
-			}
-			idx, ok := lookup(orow.EntityID)
-			if !ok {
-				sc.Misses++
-				continue
-			}
-			if filterSoftDelete && hasDelete[idx] != 0 {
-				sc.DeletedSkipped++
-				continue
-			}
-			sc.Hits++
-			out = append(out, LateralPKOutputRow{
-				OuterIdx:  uint32(i + j),
-				EntityIdx: idx,
-				OuterTag:  orow.OuterTag,
-				EntityID:  orow.EntityID,
-				Score:     scores[idx],
-			})
+			probeOne(i+j, outer[i+j])
 		}
 	}
 	for ; i < n; i++ {
-		orow := outer[i]
-		if orow.IsNull {
-			sc.NullSkipped++
-			continue
-		}
-		idx, ok := lookup(orow.EntityID)
-		if !ok {
-			sc.Misses++
-			continue
-		}
-		if filterSoftDelete && hasDelete[idx] != 0 {
-			sc.DeletedSkipped++
-			continue
-		}
-		sc.Hits++
-		out = append(out, LateralPKOutputRow{
-			OuterIdx:  uint32(i),
-			EntityIdx: idx,
-			OuterTag:  orow.OuterTag,
-			EntityID:  orow.EntityID,
-			Score:     scores[idx],
-		})
+		probeOne(i, outer[i])
 	}
 	sc.Out = out
 	return out

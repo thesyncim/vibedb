@@ -582,6 +582,23 @@ func (t *LEOFeedbackTable) recordInternal(
 	return false
 }
 
+func (t *LEOFeedbackTable) publishSlotStats(
+	slot *leoSlot,
+	prevSeq, epoch uint64,
+	obs uint32,
+	flags uint64,
+	ratio, corr, estimatedRows float64,
+	actualRows uint64,
+) {
+	slot.ratioBits.Store(math.Float64bits(ratio))
+	slot.corrBits.Store(math.Float64bits(corr))
+	slot.meta.Store(packLEOMeta(epoch, obs, flags))
+	slot.lastActual.Store(actualRows)
+	slot.lastEstBits.Store(math.Float64bits(estimatedRows))
+	slot.seq.Store(prevSeq + 2)
+	t.records.Add(1)
+}
+
 func (t *LEOFeedbackTable) writeNewSlot(
 	slot *leoSlot,
 	prevSeq uint64,
@@ -611,14 +628,8 @@ func (t *LEOFeedbackTable) writeNewSlot(
 	slot.colMask.Store(k.ColMask)
 	slot.predShape.Store(k.PredShape)
 	slot.joinGraphHash.Store(k.JoinGraphHash)
-	slot.ratioBits.Store(math.Float64bits(obsRatio))
-	slot.corrBits.Store(math.Float64bits(corr))
-	slot.meta.Store(packLEOMeta(epoch, 1, flags))
-	slot.lastActual.Store(actualRows)
-	slot.lastEstBits.Store(math.Float64bits(estimatedRows))
 	slot.keyHash.Store(h)
-	slot.seq.Store(prevSeq + 2)
-	t.records.Add(1)
+	t.publishSlotStats(slot, prevSeq, epoch, 1, flags, obsRatio, corr, estimatedRows, actualRows)
 }
 
 func (t *LEOFeedbackTable) updateExistingSlot(
@@ -707,13 +718,7 @@ func (t *LEOFeedbackTable) updateExistingSlot(
 		newEpoch = oldEpoch
 	}
 
-	slot.ratioBits.Store(math.Float64bits(newRatio))
-	slot.corrBits.Store(math.Float64bits(newCorr))
-	slot.meta.Store(packLEOMeta(newEpoch, newObs, flags))
-	slot.lastActual.Store(actualRows)
-	slot.lastEstBits.Store(math.Float64bits(estimatedRows))
-	slot.seq.Store(prevSeq + 2)
-	t.records.Add(1)
+	t.publishSlotStats(slot, prevSeq, newEpoch, newObs, flags, newRatio, newCorr, estimatedRows, actualRows)
 }
 
 func clampLEOFactor(v, minF, maxF float64) float64 {

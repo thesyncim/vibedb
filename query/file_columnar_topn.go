@@ -149,21 +149,17 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 
 // --- Columnar Ordered Comparison & Bounded Top-N Heap ---
 
-func (a *columnarGroupKeyVal) compare(b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
-	if a.isNull || b.isNull {
-		return compareOrderedNulls(a.isNull, b.isNull, dir)
-	}
+func compareColumnarTyped(typ columnbatch.ColType, ai64, bi64 int64, af, bf float64, ab, bb bool, as, bs []byte, dir Direction) int {
 	var cmp int
-	switch a.typ {
+	switch typ {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 		switch {
-		case a.i64 < b.i64:
+		case ai64 < bi64:
 			cmp = -1
-		case a.i64 > b.i64:
+		case ai64 > bi64:
 			cmp = 1
 		}
 	case columnbatch.TypeFloat64:
-		af, bf := a.f64, b.f64
 		switch {
 		case af < bf:
 			cmp = -1
@@ -175,20 +171,31 @@ func (a *columnarGroupKeyVal) compare(b *columnarGroupKeyVal, arenaA, arenaB []b
 			cmp = -1
 		}
 	case columnbatch.TypeBool:
-		if a.bval != b.bval {
-			if !a.bval {
+		if ab != bb {
+			if !ab {
 				cmp = -1
 			} else {
 				cmp = 1
 			}
 		}
 	case columnbatch.TypeBytes:
-		cmp = bytes.Compare(arenaA[a.strOff:a.strOff+a.strLen], arenaB[b.strOff:b.strOff+b.strLen])
+		cmp = bytes.Compare(as, bs)
 	}
 	if dir.descending() {
 		return -cmp
 	}
 	return cmp
+}
+
+func (a *columnarGroupKeyVal) compare(b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
+	if a.isNull || b.isNull {
+		return compareOrderedNulls(a.isNull, b.isNull, dir)
+	}
+	var as, bs []byte
+	if a.typ == columnbatch.TypeBytes {
+		as, bs = arenaA[a.strOff:a.strOff+a.strLen], arenaB[b.strOff:b.strOff+b.strLen]
+	}
+	return compareColumnarTyped(a.typ, a.i64, b.i64, a.f64, b.f64, a.bval, b.bval, as, bs, dir)
 }
 
 func compareBatchCellToKeyVal(
@@ -202,43 +209,21 @@ func compareBatchCellToKeyVal(
 	if aNull || kv.isNull {
 		return compareOrderedNulls(aNull, kv.isNull, dir)
 	}
-	var cmp int
+	var ai64 int64
+	var af float64
+	var ab bool
+	var as, bs []byte
 	switch col.Type {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		av, bv := col.I64[row], kv.i64
-		if av < bv {
-			cmp = -1
-		} else if av > bv {
-			cmp = 1
-		}
+		ai64 = col.I64[row]
 	case columnbatch.TypeFloat64:
-		af, bf := col.F64[row], kv.f64
-		switch {
-		case af < bf:
-			cmp = -1
-		case af > bf:
-			cmp = 1
-		case math.IsNaN(af) && !math.IsNaN(bf):
-			cmp = 1
-		case !math.IsNaN(af) && math.IsNaN(bf):
-			cmp = -1
-		}
+		af = col.F64[row]
 	case columnbatch.TypeBool:
-		av, bv := col.Bool(row), kv.bval
-		if av != bv {
-			if !av {
-				cmp = -1
-			} else {
-				cmp = 1
-			}
-		}
+		ab = col.Bool(row)
 	case columnbatch.TypeBytes:
-		cmp = bytes.Compare(col.Bytes(row), arena[kv.strOff:kv.strOff+kv.strLen])
+		as, bs = col.Bytes(row), arena[kv.strOff:kv.strOff+kv.strLen]
 	}
-	if dir.descending() {
-		return -cmp
-	}
-	return cmp
+	return compareColumnarTyped(col.Type, ai64, kv.i64, af, kv.f64, ab, kv.bval, as, bs, dir)
 }
 
 func extractBatchKeyVal(col *columnbatch.Column, row int, arena *[]byte) columnarGroupKeyVal {
@@ -445,6 +430,16 @@ func (h *columnarTopNHeap) pushFromBatch(
 	h.compactArenaIfNeeded()
 }
 
+func (h *columnarTopNHeap) cloneKeyVal(kv columnarGroupKeyVal, srcArena []byte) columnarGroupKeyVal {
+	if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+		raw := srcArena[kv.strOff : kv.strOff+kv.strLen]
+		kv.strOff = len(h.arena)
+		h.arena = append(h.arena, raw...)
+		h.liveBytes += len(raw)
+	}
+	return kv
+}
+
 func (h *columnarTopNHeap) mergeFrom(src *columnarTopNHeap) {
 	for _, srcSlot := range src.slots {
 		oSrc := srcSlot * src.numOrder
@@ -453,30 +448,15 @@ func (h *columnarTopNHeap) mergeFrom(src *columnarTopNHeap) {
 			slot := h.count
 			h.count++
 			for i := 0; i < h.numOrder; i++ {
-				kv := src.orderVals[oSrc+i]
-				if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-					raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-					kv.strOff = len(h.arena)
-					h.arena = append(h.arena, raw...)
-					h.liveBytes += len(raw)
-				}
-				h.orderVals = append(h.orderVals, kv)
+				h.orderVals = append(h.orderVals, h.cloneKeyVal(src.orderVals[oSrc+i], src.arena))
 			}
 			for i := 0; i < h.numProj; i++ {
-				kv := src.projVals[pSrc+i]
-				if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-					raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-					kv.strOff = len(h.arena)
-					h.arena = append(h.arena, raw...)
-					h.liveBytes += len(raw)
-				}
-				h.projVals = append(h.projVals, kv)
+				h.projVals = append(h.projVals, h.cloneKeyVal(src.projVals[pSrc+i], src.arena))
 			}
 			h.slots = append(h.slots, slot)
 			h.siftUp(len(h.slots) - 1)
 			continue
 		}
-		// Compare srcSlot against h's worst element at h.slots[0].
 		worstSlot := h.slots[0]
 		wBase := worstSlot * h.numOrder
 		better := false
@@ -492,26 +472,12 @@ func (h *columnarTopNHeap) mergeFrom(src *columnarTopNHeap) {
 		}
 		for i := 0; i < h.numOrder; i++ {
 			h.liveBytes -= h.orderVals[wBase+i].strLen
-			kv := src.orderVals[oSrc+i]
-			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-				kv.strOff = len(h.arena)
-				h.arena = append(h.arena, raw...)
-				h.liveBytes += len(raw)
-			}
-			h.orderVals[wBase+i] = kv
+			h.orderVals[wBase+i] = h.cloneKeyVal(src.orderVals[oSrc+i], src.arena)
 		}
 		pBase := worstSlot * h.numProj
 		for i := 0; i < h.numProj; i++ {
 			h.liveBytes -= h.projVals[pBase+i].strLen
-			kv := src.projVals[pSrc+i]
-			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-				kv.strOff = len(h.arena)
-				h.arena = append(h.arena, raw...)
-				h.liveBytes += len(raw)
-			}
-			h.projVals[pBase+i] = kv
+			h.projVals[pBase+i] = h.cloneKeyVal(src.projVals[pSrc+i], src.arena)
 		}
 		h.siftDown(0)
 		h.compactArenaIfNeeded()
@@ -533,10 +499,7 @@ func (p *plan) runFileColumnarTopN(
 		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
-		stats.Workers = 1
-		stats.ColumnarScan = true
-		stats.ColumnarProjectedCols = len(projCols)
-		e.Stats = stats
+		e.finishFileColumnarStats(stats, 1, len(projCols), 0, 0, 0)
 		return true, nil
 	}
 	for _, pc := range p.columns {
@@ -546,41 +509,16 @@ func (p *plan) runFileColumnarTopN(
 	}
 
 	var orderSlotsBuf [16]int
-	var orderSlots []int
-	if len(p.order) <= len(orderSlotsBuf) {
-		orderSlots = orderSlotsBuf[:len(p.order)]
-	} else {
-		orderSlots = make([]int, len(p.order))
-	}
-	for i, o := range p.order {
-		orderSlots[i] = sc.valToBatch[o.value]
-	}
-
 	var projSlotsBuf [32]int
-	var projSlots []int
-	if len(p.columns) <= len(projSlotsBuf) {
-		projSlots = projSlotsBuf[:len(p.columns)]
-	} else {
-		projSlots = make([]int, len(p.columns))
-	}
-	for i, pc := range p.columns {
-		projSlots[i] = sc.valToBatch[pc.value]
-	}
+	orderSlots, projSlots := p.fillTopNSlots(sc, orderSlotsBuf[:], projSlotsBuf[:])
 
 	dir0 := p.order[0].dir
 	os0 := orderSlots[0]
 	numOrder := len(p.order)
 
 	processBatch := func(b *columnbatch.Batch, h *columnarTopNHeap, pred *columnarPredScratch) error {
-		for _, os := range orderSlots {
-			if os >= 0 && b.Cols[os].Type == columnbatch.TypeDynamic {
-				return errColumnarNeedFallback
-			}
-		}
-		for _, ps := range projSlots {
-			if ps >= 0 && b.Cols[ps].Type == columnbatch.TypeDynamic {
-				return errColumnarNeedFallback
-			}
+		if hasDynamicTopNCol(b, orderSlots, projSlots) {
+			return errColumnarNeedFallback
 		}
 
 		sel, active, err := p.where.filterColumnar(b, sc.valToBatch, nil, pred)

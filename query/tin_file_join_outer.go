@@ -95,20 +95,7 @@ func (p *plan) tryRunFileTinJoinedTopK(
 			evaluated = len(hits)
 		}
 
-		if e.Result.RowCount >= need || exhausted {
-			e.Result.tinScoresActive = true
-			e.Result.tinSkipOffset = 0
-			w.tinTopKPlan = p
-			stats.Workers = 1
-			stats.IndexBounded = true
-			stats.CandidateRows = totalScanned
-			stats.RowsScanned = totalScanned
-			stats.Batches = batches
-			e.Stats = stats
-			return true, nil
-		}
-		if batchK >= maxProbe {
-			// Scored every indexed document without hitting need: we're done.
+		if e.Result.RowCount >= need || exhausted || batchK >= maxProbe {
 			e.Result.tinScoresActive = true
 			e.Result.tinSkipOffset = 0
 			w.tinTopKPlan = p
@@ -456,19 +443,9 @@ func (p *plan) emitOneJoinedPair(
 		rowPayload += add
 		rowCells[col] = cell
 	}
-	nextPayload := saturatedBytes(*payload, rowPayload)
-	required, err := result.checkResultBudget(len(p.columns), result.RowCount+1, nextPayload)
-	if err != nil {
+	if err := appendTinResultRow(result, p, rowCells, skipCol, rowPayload, score, payload); err != nil {
 		clear(rowCells)
 		return err
-	}
-	result.resultBytesUsed = required
-	for col, cell := range rowCells {
-		if col == skipCol {
-			result.Columns[col].Cells = append(result.Columns[col].Cells, Cell{})
-		} else {
-			result.Columns[col].Cells = append(result.Columns[col].Cells, result.ownFileCell(cell))
-		}
 	}
 	clear(rowCells)
 	if len(p.order) > 0 {
@@ -487,9 +464,6 @@ func (p *plan) emitOneJoinedPair(
 			in.orderKeys = append(in.orderKeys, ownScalar(v, &in.orderArena))
 		}
 	}
-	*payload = nextPayload
-	result.RowCount++
-	result.tinScores = append(result.tinScores, score)
 	return nil
 }
 

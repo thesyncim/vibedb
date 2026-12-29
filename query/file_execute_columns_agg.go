@@ -630,72 +630,44 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 	groups := g.groups
 	gen := g.gen
 	base := g.rows
-	if vals == nil {
-		for i, key := range keys {
-			at := int(integerGroupHash(key) & mask)
-			for {
-				s := &slots[at]
-				if s.gen != gen {
-					if len(groups)*10+10 > len(slots)*7 {
-						g.groups = groups
-						if !g.grow() {
-							g.declined = true
-							return tableaccess.ErrStop
-						}
-						slots = g.slots
-						mask = uint64(len(slots) - 1)
-						groups = g.groups
-						gen = g.gen
-						at = int(integerGroupHash(key) & mask)
-						for slots[at].gen == gen {
-							at = (at + 1) & int(mask)
-						}
-						s = &slots[at]
-					}
-					id := int32(len(groups))
-					groups = append(groups, fastIntGroupEntry{key: key, count: 1, first: base + uint64(i)})
-					s.key, s.group, s.gen = key, id, gen
-					break
-				}
-				if s.key == key {
-					groups[s.group].count++
-					break
-				}
-				at = (at + 1) & int(mask)
-			}
-		}
-	} else {
+	hasVals := vals != nil
+	if hasVals {
 		_ = vals[n-1]
-		for i, key := range keys {
-			v := vals[i]
-			at := int(integerGroupHash(key) & mask)
-			for {
-				s := &slots[at]
-				if s.gen != gen {
-					if len(groups)*10+10 > len(slots)*7 {
-						g.groups = groups
-						if !g.grow() {
-							g.declined = true
-							return tableaccess.ErrStop
-						}
-						slots = g.slots
-						mask = uint64(len(slots) - 1)
-						groups = g.groups
-						gen = g.gen
-						at = int(integerGroupHash(key) & mask)
-						for slots[at].gen == gen {
-							at = (at + 1) & int(mask)
-						}
-						s = &slots[at]
+	}
+	for i, key := range keys {
+		var v int64
+		if hasVals {
+			v = vals[i]
+		}
+		at := int(integerGroupHash(key) & mask)
+		for {
+			s := &slots[at]
+			if s.gen != gen {
+				if len(groups)*10+10 > len(slots)*7 {
+					g.groups = groups
+					if !g.grow() {
+						g.declined = true
+						return tableaccess.ErrStop
 					}
-					id := int32(len(groups))
-					groups = append(groups, fastIntGroupEntry{key: key, count: 1, sum: v, first: base + uint64(i)})
-					s.key, s.group, s.gen = key, id, gen
-					break
+					slots = g.slots
+					mask = uint64(len(slots) - 1)
+					groups = g.groups
+					gen = g.gen
+					at = int(integerGroupHash(key) & mask)
+					for slots[at].gen == gen {
+						at = (at + 1) & int(mask)
+					}
+					s = &slots[at]
 				}
-				if s.key == key {
-					entry := &groups[s.group]
-					entry.count++
+				id := int32(len(groups))
+				groups = append(groups, fastIntGroupEntry{key: key, count: 1, sum: v, first: base + uint64(i)})
+				s.key, s.group, s.gen = key, id, gen
+				break
+			}
+			if s.key == key {
+				entry := &groups[s.group]
+				entry.count++
+				if hasVals {
 					sum := entry.sum + v
 					if ((entry.sum ^ sum) & (v ^ sum)) < 0 {
 						g.groups = groups
@@ -703,10 +675,10 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 						return tableaccess.ErrStop
 					}
 					entry.sum = sum
-					break
 				}
-				at = (at + 1) & int(mask)
+				break
 			}
+			at = (at + 1) & int(mask)
 		}
 	}
 	g.groups = groups
@@ -786,23 +758,7 @@ func (p *plan) tryRunFastIntGroups(
 		}
 	}
 
-	if len(e.file.spans) < 1 {
-		e.file.spans = resize(e.file.spans, 1)
-	}
-	r := e.file.spans[0]
-	if r == nil {
-		r = &fileSpanReader{reader: tableaccess.NewDurableReader(nil), resume: make(chan bool, 1)}
-		r.sink = r.reduce
-		e.file.spans[0] = r
-	}
-	r.cancel.flag = e.Options.Cancel
-	r.reader.Reset(snapshot)
-	r.reader.Narrow.Skip = skipFilter
-	r.reader.MaxBytes = int(n.batchBytes)
-	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, g.sink)
-	r.reader.Reset(nil)
-	r.reader.Narrow.Skip = nil
-	r.cancel.flag = nil
+	err := p.scanFileVecSpan(e, snapshot, columns, skipFilter, n, g.sink)
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}

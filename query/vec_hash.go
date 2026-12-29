@@ -114,12 +114,7 @@ func (p *VecHashProbe) Build(keyCol *VecInt64Col) bool {
 	n := keyCol.Len
 	words := (n + 63) >> 6
 	for w := 0; w < words; w++ {
-		m := keyCol.Valid[w]
-		if w == words-1 {
-			if rem := uint(n & 63); rem > 0 {
-				m &= (uint64(1) << rem) - 1
-			}
-		}
+		m := vecMaskWord(&keyCol.Valid, nil, w, words, n)
 		base := w << 6
 		for m != 0 {
 			tz := bits.TrailingZeros64(m)
@@ -157,12 +152,7 @@ func (p *VecHashProbe) Probe(probeKeys *VecInt64Col, out *VecSelection, matchRow
 	hits := 0
 	words := (n + 63) >> 6
 	for w := 0; w < words; w++ {
-		m := probeKeys.Valid[w]
-		if w == words-1 {
-			if rem := uint(n & 63); rem > 0 {
-				m &= (uint64(1) << rem) - 1
-			}
-		}
+		m := vecMaskWord(&probeKeys.Valid, nil, w, words, n)
 		base := w << 6
 		for m != 0 {
 			tz := bits.TrailingZeros64(m)

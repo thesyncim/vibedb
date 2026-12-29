@@ -415,55 +415,36 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 		*text = make([]byte, 0, growCap(cap(*text), textNeed))
 	}
 	skippedAny := false
-	if w.cancel == nil {
-		for _, c := range cols {
-			raws := w.raws[c]
-			if populateDense, _ := p.columnBatchValueColMode(c); populateDense {
-				if skip, _ := ctx.classifyDenseCol(p, c, raws, denseReady, nil); skip {
-					skippedAny = true
-					continue
-				}
-			} else {
-				ctx.invalidateDenseCol(c)
+	cancel := w.cancel
+	for _, c := range cols {
+		raws := w.raws[c]
+		if populateDense, _ := p.columnBatchValueColMode(c); populateDense {
+			skip, err := ctx.classifyDenseCol(p, c, raws, denseReady, cancel)
+			if err != nil {
+				return err
 			}
-			col := resize(ctx.values[c], len(raws))
-			for j, r := range raws {
-				col[j] = classifyRawInto(r, text)
+			if skip {
+				skippedAny = true
+				continue
 			}
-			ctx.values[c] = col
+		} else {
+			ctx.invalidateDenseCol(c)
 		}
-	} else {
-		for _, c := range cols {
-			raws := w.raws[c]
-			if populateDense, _ := p.columnBatchValueColMode(c); populateDense {
-				skip, err := ctx.classifyDenseCol(p, c, raws, denseReady, w.cancel)
-				if err != nil {
+		col := resize(ctx.values[c], len(raws))
+		for j, r := range raws {
+			if cancel != nil {
+				if err := cancel.checkpoint(j); err != nil {
 					return err
 				}
-				if skip {
-					skippedAny = true
-					continue
-				}
-			} else {
-				ctx.invalidateDenseCol(c)
 			}
-			col := resize(ctx.values[c], len(raws))
-			for j, r := range raws {
-				if err := w.cancel.checkpoint(j); err != nil {
-					return err
-				}
-				col[j] = classifyRawInto(r, text)
-			}
-			ctx.values[c] = col
+			col[j] = classifyRawInto(r, text)
 		}
-		if err := w.cancel.err(); err != nil {
-			return err
-		}
+		ctx.values[c] = col
 	}
 	if skippedAny {
 		ctx.restoreFilterScalars(p.where, cols)
 	}
-	return nil
+	return cancel.err()
 }
 
 func (ctx *execCtx) extractNums(p *plan, rows []int, gather bool, w *Workspace) error {

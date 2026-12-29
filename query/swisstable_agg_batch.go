@@ -172,6 +172,27 @@ func (t *SwissInt64Agg) AddInt64Batch(keys, vals []int64, sel []uint32) {
 	t.len = tLen
 }
 
+func swissRowIsNull(bits []uint64, row int) bool {
+	return bits != nil && (bits[row>>6]>>(uint(row)&63))&1 != 0
+}
+
+func swissAddNullAgg(hasNull *bool, agg *SwissAgg, vals []int64, row int, valNull bool) {
+	*hasNull = true
+	agg.Count++
+	if valNull {
+		return
+	}
+	v := vals[row]
+	if agg.ValCount == 0 {
+		agg.Sum, agg.Min, agg.Max = v, v, v
+	} else {
+		agg.Sum += v
+		agg.Min = min(agg.Min, v)
+		agg.Max = max(agg.Max, v)
+	}
+	agg.ValCount++
+}
+
 // AddInt64BatchNullable aggregates a batch with optional key/value NULL bitmaps
 // (bit i set means row i is NULL). NULL keys group together in a single NULL
 // group; NULL values increment Count without affecting ValCount/Sum/Min/Max.
@@ -183,79 +204,16 @@ func (t *SwissInt64Agg) AddInt64BatchNullable(keys, vals []int64, keyNulls, valN
 		t.ensureValCounts()
 	}
 	apply := func(row int) {
-		keyNull := keyNulls != nil && (keyNulls[row>>6]>>(uint(row)&63))&1 != 0
-		valNull := vals == nil || (valNulls != nil && (valNulls[row>>6]>>(uint(row)&63))&1 != 0)
-		if keyNull {
-			t.hasNull = true
-			t.nullAgg.Count++
-			if !valNull {
-				v := vals[row]
-				if t.nullAgg.ValCount == 0 {
-					t.nullAgg.Sum = v
-					t.nullAgg.Min = v
-					t.nullAgg.Max = v
-				} else {
-					t.nullAgg.Sum += v
-					if v < t.nullAgg.Min {
-						t.nullAgg.Min = v
-					}
-					if v > t.nullAgg.Max {
-						t.nullAgg.Max = v
-					}
-				}
-				t.nullAgg.ValCount++
-			}
+		valNull := vals == nil || swissRowIsNull(valNulls, row)
+		if swissRowIsNull(keyNulls, row) {
+			swissAddNullAgg(&t.hasNull, &t.nullAgg, vals, row, valNull)
 			return
 		}
 		if valNull {
 			t.AddInt64Key(keys[row])
 			return
 		}
-		v := vals[row]
-		idx, inserted := t.findOrInsertSlot(keys[row])
-		if inserted {
-			t.counts[idx] = 1
-			t.sums[idx] = v
-			if t.trackMM {
-				t.mins[idx] = v
-				t.maxs[idx] = v
-			}
-			if len(t.valCounts) == t.cap {
-				t.valCounts[idx] = 1
-			}
-			return
-		}
-		t.counts[idx]++
-		if len(t.valCounts) == t.cap {
-			if t.valCounts[idx] == 0 {
-				t.sums[idx] = v
-				if t.trackMM {
-					t.mins[idx] = v
-					t.maxs[idx] = v
-				}
-			} else {
-				t.sums[idx] += v
-				if t.trackMM {
-					if v < t.mins[idx] {
-						t.mins[idx] = v
-					}
-					if v > t.maxs[idx] {
-						t.maxs[idx] = v
-					}
-				}
-			}
-			t.valCounts[idx]++
-			return
-		}
-		t.sums[idx] += v
-		if t.trackMM {
-			if v < t.mins[idx] {
-				t.mins[idx] = v
-			}
-			if v > t.maxs[idx] {
-				t.maxs[idx] = v
-			}
-		}
+		t.AddInt64(keys[row], vals[row])
 	}
 	if sel != nil {
 		for _, row := range sel {

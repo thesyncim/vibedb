@@ -245,12 +245,7 @@ func (ef *EddiesFilter) EvalMorsel(batch *EddiesBatch, outSel []uint16) int {
 		}
 
 		t0 := time.Now()
-		var nextLen int
-		if curSel == nil {
-			nextLen = evalEddiesPredDense(p, batch, n, dst)
-		} else {
-			nextLen = evalEddiesPredSel(p, batch, curSel[:curLen], dst)
-		}
+		nextLen := evalEddiesPred(p, batch, n, curSel, curLen, dst)
 		dt := time.Since(t0).Nanoseconds()
 		if dt < 1 {
 			dt = 1
@@ -395,103 +390,24 @@ func eddiesHashWork(v int64, rounds uint16) uint64 {
 	return x
 }
 
-func evalEddiesPredDense(p EddiesPredicate, b *EddiesBatch, n int, dst []uint16) int {
+func evalEddiesPred(p EddiesPredicate, b *EddiesBatch, n int, sel []uint16, curLen int, dst []uint16) int {
 	ci := int(p.ColIdx)
 	off0 := b.RowOffset
-	switch p.Kind {
-	case EddiesPredI64Cmp:
-		var nulls []uint64
-		if ci < len(b.I64Nulls) {
-			nulls = b.I64Nulls[ci]
-		}
-		return vecFilterCmpI64Sel(p.Cmp, b.I64[ci][:n], nulls, off0, p.Imm, nil, dst[:0])
-	case EddiesPredI64Range:
-		col := b.I64[ci][:n]
-		var nulls []uint64
-		if ci < len(b.I64Nulls) {
-			nulls = b.I64Nulls[ci]
-		}
-		lo, hi := p.Imm, p.Imm2
-		k := 0
-		if nulls == nil {
-			i := 0
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] >= lo && col[i] <= hi) |
-					(vecBoolU64(col[i+1] >= lo && col[i+1] <= hi) << 1) |
-					(vecBoolU64(col[i+2] >= lo && col[i+2] <= hi) << 2) |
-					(vecBoolU64(col[i+3] >= lo && col[i+3] <= hi) << 3) |
-					(vecBoolU64(col[i+4] >= lo && col[i+4] <= hi) << 4) |
-					(vecBoolU64(col[i+5] >= lo && col[i+5] <= hi) << 5) |
-					(vecBoolU64(col[i+6] >= lo && col[i+6] <= hi) << 6) |
-					(vecBoolU64(col[i+7] >= lo && col[i+7] <= hi) << 7)
-				if m == 0 {
-					continue
-				}
-				off := &vecCompressOffsets8[m]
-				base := uint16(i)
-				cnt := int(vecCompressCount8[m])
-				for j := 0; j < cnt; j++ {
-					dst[k+j] = base + off[j]
-				}
-				k += cnt
-			}
-			for ; i < n; i++ {
-				v := col[i]
-				if v >= lo && v <= hi {
-					dst[k] = uint16(i)
-					k++
-				}
-			}
-			return k
-		}
-		for i := 0; i < n; i++ {
-			if !vecIsNull(nulls, off0+i) && col[i] >= lo && col[i] <= hi {
-				dst[k] = uint16(i)
-				k++
-			}
-		}
-		return k
-	case EddiesPredDictEq:
-		var nulls []uint64
-		if ci < len(b.U32Nulls) {
-			nulls = b.U32Nulls[ci]
-		}
-		return vecFilterDictEqU32Sel(b.U32[ci][:n], nulls, off0, uint32(p.Imm), nil, dst[:0])
-	case EddiesPredI64HashMod:
-		col := b.I64[ci][:n]
-		var nulls []uint64
-		if ci < len(b.I64Nulls) {
-			nulls = b.I64Nulls[ci]
-		}
-		mod := uint64(p.Imm)
-		want := uint64(p.Imm2)
-		rounds := p.Rounds
-		k := 0
-		for i := 0; i < n; i++ {
-			if nulls != nil && vecIsNull(nulls, off0+i) {
-				continue
-			}
-			if eddiesHashWork(col[i], rounds)%mod == want {
-				dst[k] = uint16(i)
-				k++
-			}
-		}
-		return k
-	default:
-		return 0
+	var active []uint16
+	if sel != nil {
+		active = sel[:curLen]
 	}
-}
-
-func evalEddiesPredSel(p EddiesPredicate, b *EddiesBatch, sel, dst []uint16) int {
-	ci := int(p.ColIdx)
-	off0 := b.RowOffset
 	switch p.Kind {
 	case EddiesPredI64Cmp:
 		var nulls []uint64
 		if ci < len(b.I64Nulls) {
 			nulls = b.I64Nulls[ci]
 		}
-		return vecFilterCmpI64Sel(p.Cmp, b.I64[ci], nulls, off0, p.Imm, sel, dst[:0])
+		col := b.I64[ci]
+		if active == nil {
+			col = col[:n]
+		}
+		return vecFilterCmpI64Sel(p.Cmp, col, nulls, off0, p.Imm, active, dst[:0])
 	case EddiesPredI64Range:
 		col := b.I64[ci]
 		var nulls []uint64
@@ -500,18 +416,48 @@ func evalEddiesPredSel(p EddiesPredicate, b *EddiesBatch, sel, dst []uint16) int
 		}
 		lo, hi := p.Imm, p.Imm2
 		k := 0
-		if nulls == nil {
-			for _, r := range sel {
-				v := col[r]
-				if v >= lo && v <= hi {
-					dst[k] = r
+		if active == nil {
+			col = col[:n]
+			if nulls == nil {
+				i := 0
+				for ; i+8 <= n; i += 8 {
+					m := vecBoolU64(col[i] >= lo && col[i] <= hi) |
+						(vecBoolU64(col[i+1] >= lo && col[i+1] <= hi) << 1) |
+						(vecBoolU64(col[i+2] >= lo && col[i+2] <= hi) << 2) |
+						(vecBoolU64(col[i+3] >= lo && col[i+3] <= hi) << 3) |
+						(vecBoolU64(col[i+4] >= lo && col[i+4] <= hi) << 4) |
+						(vecBoolU64(col[i+5] >= lo && col[i+5] <= hi) << 5) |
+						(vecBoolU64(col[i+6] >= lo && col[i+6] <= hi) << 6) |
+						(vecBoolU64(col[i+7] >= lo && col[i+7] <= hi) << 7)
+					if m == 0 {
+						continue
+					}
+					off := &vecCompressOffsets8[m]
+					base := uint16(i)
+					cnt := int(vecCompressCount8[m])
+					for j := 0; j < cnt; j++ {
+						dst[k+j] = base + off[j]
+					}
+					k += cnt
+				}
+				for ; i < n; i++ {
+					if col[i] >= lo && col[i] <= hi {
+						dst[k] = uint16(i)
+						k++
+					}
+				}
+				return k
+			}
+			for i := 0; i < n; i++ {
+				if !vecIsNull(nulls, off0+i) && col[i] >= lo && col[i] <= hi {
+					dst[k] = uint16(i)
 					k++
 				}
 			}
 			return k
 		}
-		for _, r := range sel {
-			if !vecIsNull(nulls, off0+int(r)) && col[r] >= lo && col[r] <= hi {
+		for _, r := range active {
+			if (nulls == nil || !vecIsNull(nulls, off0+int(r))) && col[r] >= lo && col[r] <= hi {
 				dst[k] = r
 				k++
 			}
@@ -522,22 +468,30 @@ func evalEddiesPredSel(p EddiesPredicate, b *EddiesBatch, sel, dst []uint16) int
 		if ci < len(b.U32Nulls) {
 			nulls = b.U32Nulls[ci]
 		}
-		return vecFilterDictEqU32Sel(b.U32[ci], nulls, off0, uint32(p.Imm), sel, dst[:0])
+		col := b.U32[ci]
+		if active == nil {
+			col = col[:n]
+		}
+		return vecFilterDictEqU32Sel(col, nulls, off0, uint32(p.Imm), active, dst[:0])
 	case EddiesPredI64HashMod:
 		col := b.I64[ci]
 		var nulls []uint64
 		if ci < len(b.I64Nulls) {
 			nulls = b.I64Nulls[ci]
 		}
-		mod := uint64(p.Imm)
-		want := uint64(p.Imm2)
-		rounds := p.Rounds
+		mod, want, rounds := uint64(p.Imm), uint64(p.Imm2), p.Rounds
 		k := 0
-		for _, r := range sel {
-			if nulls != nil && vecIsNull(nulls, off0+int(r)) {
-				continue
+		if active == nil {
+			for i := 0; i < n; i++ {
+				if (nulls == nil || !vecIsNull(nulls, off0+i)) && eddiesHashWork(col[i], rounds)%mod == want {
+					dst[k] = uint16(i)
+					k++
+				}
 			}
-			if eddiesHashWork(col[r], rounds)%mod == want {
+			return k
+		}
+		for _, r := range active {
+			if (nulls == nil || !vecIsNull(nulls, off0+int(r))) && eddiesHashWork(col[r], rounds)%mod == want {
 				dst[k] = r
 				k++
 			}

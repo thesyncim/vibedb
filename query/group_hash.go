@@ -291,6 +291,38 @@ func (p *plan) seedInternerFromGroups(
 	return nil
 }
 
+func (gs *groupedScratch) allocGroup(groupCount, scalarStride, accStride int) int {
+	nextCount := groupCount + 1
+	gs.scalars = resize(gs.scalars, nextCount*scalarStride)
+	gs.accs = resize(gs.accs, nextCount*accStride)
+	resetAggs(gs.accs[groupCount*accStride : nextCount*accStride])
+	return nextCount
+}
+
+func (gs *groupedScratch) ensureNullGroup(val scalar, groupCount, accStride int, nullGID *int32) (int, int) {
+	if *nullGID >= 0 {
+		return int(*nullGID), groupCount
+	}
+	gid := groupCount
+	*nullGID = int32(gid)
+	nextCount := gs.allocGroup(groupCount, 1, accStride)
+	gs.scalars[gid] = val
+	return gid, nextCount
+}
+
+func (gs *groupedScratch) insertHashSlot(h uint64, gid int) ([]heapHashGroupSlot, uint64, uint32, int) {
+	gs.growHashTable()
+	slots := gs.hashSlots
+	mask := uint64(len(slots) - 1)
+	gen := gs.hashGen
+	pos := h & mask
+	for slots[pos].gen == gen {
+		pos = (pos + 1) & mask
+	}
+	slots[pos] = heapHashGroupSlot{hash: h, gid: int32(gid), gen: gen}
+	return slots, mask, gen, len(slots) * 7 / 10
+}
+
 func (p *plan) groupSingleColumn(
 	ctx *execCtx,
 	selected []int,
@@ -320,17 +352,9 @@ func (p *plan) groupSingleColumn(
 		if val.kind != kindNull {
 			break
 		}
-		if nullGID < 0 {
-			nullGID = int32(groupCount)
-			nextCount := groupCount + 1
-			gs.scalars = resize(gs.scalars, nextCount)
-			gs.accs = resize(gs.accs, nextCount*accStride)
-			gs.scalars[nullGID] = *val
-			resetAggs(gs.accs[int(nullGID)*accStride : (int(nullGID)+1)*accStride])
-			groupCount = nextCount
-		}
-		accs := gs.accs[int(nullGID)*accStride : (int(nullGID)+1)*accStride]
-		if err := p.accumulate(accs, ctx, row, budget); err != nil {
+		var gid int
+		gid, groupCount = gs.ensureNullGroup(*val, groupCount, accStride, &nullGID)
+		if err := p.accumulate(gs.accs[gid*accStride:(gid+1)*accStride], ctx, row, budget); err != nil {
 			return groupCount, err
 		}
 		start++
@@ -391,18 +415,7 @@ func (p *plan) groupSingleInt64(
 		val := &col[row]
 		var gid int
 		if val.kind == kindNull {
-			if nullGID < 0 {
-				gid = groupCount
-				nullGID = int32(gid)
-				nextCount := groupCount + 1
-				gs.scalars = resize(gs.scalars, nextCount)
-				gs.accs = resize(gs.accs, nextCount*accStride)
-				gs.scalars[gid] = *val
-				resetAggs(gs.accs[gid*accStride : (gid+1)*accStride])
-				groupCount = nextCount
-			} else {
-				gid = int(nullGID)
-			}
+			gid, groupCount = gs.ensureNullGroup(*val, groupCount, accStride, &nullGID)
 		} else if val.kind == kindNumber && val.isInt {
 			key := val.ival
 			pos := mixGroupInt64(seed, key) & mask
@@ -422,15 +435,9 @@ func (p *plan) groupSingleInt64(
 						s = &slots[pos]
 					}
 					gid = groupCount
-					s.key = key
-					s.gid = int32(gid)
-					s.gen = gen
-					nextCount := groupCount + 1
-					gs.scalars = resize(gs.scalars, nextCount)
-					gs.accs = resize(gs.accs, nextCount*accStride)
+					*s = heapIntGroupSlot{key: key, gid: int32(gid), gen: gen}
+					groupCount = gs.allocGroup(groupCount, 1, accStride)
 					gs.scalars[gid] = *val
-					resetAggs(gs.accs[gid*accStride : (gid+1)*accStride])
-					groupCount = nextCount
 					break
 				}
 				if s.key == key {
@@ -487,18 +494,7 @@ func (p *plan) groupSingleString(
 		val := &col[row]
 		var gid int
 		if val.kind == kindNull {
-			if nullGID < 0 {
-				gid = groupCount
-				nullGID = int32(gid)
-				nextCount := groupCount + 1
-				gs.scalars = resize(gs.scalars, nextCount)
-				gs.accs = resize(gs.accs, nextCount*accStride)
-				gs.scalars[gid] = *val
-				resetAggs(gs.accs[gid*accStride : (gid+1)*accStride])
-				groupCount = nextCount
-			} else {
-				gid = int(nullGID)
-			}
+			gid, groupCount = gs.ensureNullGroup(*val, groupCount, accStride, &nullGID)
 		} else if val.kind == kindString {
 			sval := val.sval
 			h := maphash.String(seed, sval)
@@ -509,28 +505,14 @@ func (p *plan) groupSingleString(
 					if err := workBudget.admitGroupKey(len(sval)); err != nil {
 						return groupCount, err
 					}
-					if groupCount >= limit {
-						gs.growHashTable()
-						slots = gs.hashSlots
-						mask = uint64(len(slots) - 1)
-						gen = gs.hashGen
-						limit = len(slots) * 7 / 10
-						pos = h & mask
-						for slots[pos].gen == gen {
-							pos = (pos + 1) & mask
-						}
-						s = &slots[pos]
-					}
 					gid = groupCount
-					s.hash = h
-					s.gid = int32(gid)
-					s.gen = gen
-					nextCount := groupCount + 1
-					gs.scalars = resize(gs.scalars, nextCount)
-					gs.accs = resize(gs.accs, nextCount*accStride)
+					if groupCount >= limit {
+						slots, mask, gen, limit = gs.insertHashSlot(h, gid)
+					} else {
+						*s = heapHashGroupSlot{hash: h, gid: int32(gid), gen: gen}
+					}
+					groupCount = gs.allocGroup(groupCount, 1, accStride)
 					gs.scalars[gid] = *val
-					resetAggs(gs.accs[gid*accStride : (gid+1)*accStride])
-					groupCount = nextCount
 					break
 				}
 				if s.hash == h && gs.scalars[s.gid].sval == sval {
@@ -625,31 +607,17 @@ func (p *plan) groupMultiInt64OrGeneral(
 		for {
 			s := &slots[pos]
 			if s.gen != gen {
-				if groupCount >= limit {
-					gs.growHashTable()
-					slots = gs.hashSlots
-					mask = uint64(len(slots) - 1)
-					gen = gs.hashGen
-					limit = len(slots) * 7 / 10
-					pos = h & mask
-					for slots[pos].gen == gen {
-						pos = (pos + 1) & mask
-					}
-					s = &slots[pos]
-				}
 				gid = groupCount
-				s.hash = h
-				s.gid = int32(gid)
-				s.gen = gen
-				nextCount := groupCount + 1
-				gs.scalars = resize(gs.scalars, nextCount*scalarStride)
-				gs.accs = resize(gs.accs, nextCount*accStride)
+				if groupCount >= limit {
+					slots, mask, gen, limit = gs.insertHashSlot(h, gid)
+				} else {
+					*s = heapHashGroupSlot{hash: h, gid: int32(gid), gen: gen}
+				}
+				groupCount = gs.allocGroup(groupCount, scalarStride, accStride)
 				dstScalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
 				for j := 0; j < scalarStride; j++ {
 					dstScalars[j] = cols[j][row]
 				}
-				resetAggs(gs.accs[gid*accStride : (gid+1)*accStride])
-				groupCount = nextCount
 				break
 			}
 			if s.hash == h {

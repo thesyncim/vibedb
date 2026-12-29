@@ -382,17 +382,7 @@ func (p *plan) tryRunFileFTSBP128(
 	}
 
 	if spec.limit == 0 {
-		if err := e.Result.prepare(p, 0); err != nil {
-			return true, err
-		}
-		e.Result.tinScores = e.Result.tinScores[:0]
-		e.Result.tinScoresActive = true
-		e.Result.tinSkipOffset = 0
-		w.tinTopKPlan = p
-		stats.Workers = 1
-		stats.IndexBounded = true
-		e.Stats = stats
-		return true, nil
+		return e.tinFileScratch().finishEmptyTopK(e, p, stats)
 	}
 	need := spec.offset + spec.limit
 	if need < spec.offset {
@@ -412,21 +402,15 @@ func (p *plan) tryRunFileFTSBP128(
 	if searchErr != nil || !ok {
 		return false, nil
 	}
+	if len(hits) == 0 || (spec.offset > 0 && len(hits) <= spec.offset) {
+		return e.tinFileScratch().finishEmptyTopK(e, p, stats)
+	}
 	if err := e.Result.prepare(p, 0); err != nil {
 		return true, err
 	}
 	e.Result.tinScores = e.Result.tinScores[:0]
 	e.Result.tinScoresActive = false
 	e.Result.tinSkipOffset = 0
-
-	if len(hits) == 0 || (spec.offset > 0 && len(hits) <= spec.offset) {
-		e.Result.tinScoresActive = true
-		w.tinTopKPlan = p
-		stats.Workers = 1
-		stats.IndexBounded = true
-		e.Stats = stats
-		return true, nil
-	}
 
 	start := 0
 	if spec.offset > 0 {
@@ -439,30 +423,14 @@ func (p *plan) tryRunFileFTSBP128(
 	window := hits[start:]
 
 	t := e.tinFileScratch()
-	t.work.heapWorkParent = &w.heapWorkBudget
-	t.work.heapWorkTextReserved = 0
-	t.work.cancel = e.Options.Cancel
-	t.work.eval.setWork(&w.heapWorkBudget)
-	t.work.eval.bindTo(nil)
-	t.work.eval.bindMarks(nil)
-	t.work.eval.bindMatches(w.matchQueries)
-	t.work.eval.bindCorrelations(w.correlations)
-	defer func() {
-		t.work.heapWorkParent = nil
-		t.work.eval.setWork(nil)
-		t.work.eval.bindCorrelations(nil)
-		t.work.cancel = nil
-	}()
+	t.bindWork(w, e.Options.Cancel)
+	defer t.unbindWork()
 
 	maxBatchBytes := max(n.batchBytes, n.memoryBytes/2)
 	if maxBatchBytes <= 0 {
 		maxBatchBytes = 16 << 20
 	}
-	t.data = t.data[:0]
-	t.ends = t.ends[:0]
-	t.fetched = t.fetched[:0]
-	t.batchBytes = 0
-	t.maxBytes = maxBatchBytes
+	t.beginBatch(maxBatchBytes)
 
 	for idx, hit := range window {
 		if err := w.cancel.err(); err != nil {

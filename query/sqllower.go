@@ -495,6 +495,19 @@ func (s *Statement) buildJoins(args []any) error {
 // buildGeneralizedWhere evaluates WHERE against the completed flattened join
 // relation. ON residuals and outer-row extension have already happened, which
 // is the ordering SQL requires and permits predicates spanning any source.
+func (s *Statement) finishOuterWhere(base int) {
+	outer := s.stack[base:]
+	switch len(outer) {
+	case 0:
+	case 1:
+		s.q.where, s.q.hasWhere = outer[0], true
+	default:
+		kids := s.c.operands(len(outer))
+		kids = append(kids, outer...)
+		s.q.where, s.q.hasWhere = Predicate{kind: predAnd, kids: kids}, true
+	}
+}
+
 func (s *Statement) buildGeneralizedWhere(args []any) error {
 	if s.tree.Where == nil {
 		return nil
@@ -517,16 +530,7 @@ func (s *Statement) buildGeneralizedWhere(args []any) error {
 		}
 		s.stack = append(s.stack, pred)
 	}
-	outer := s.stack[base:]
-	switch len(outer) {
-	case 0:
-	case 1:
-		s.q.where, s.q.hasWhere = outer[0], true
-	default:
-		kids := s.c.operands(len(outer))
-		kids = append(kids, outer...)
-		s.q.where, s.q.hasWhere = Predicate{kind: predAnd, kids: kids}, true
-	}
+	s.finishOuterWhere(base)
 	return nil
 }
 
@@ -739,16 +743,7 @@ func (s *Statement) buildWhere(args []any) error {
 			return err
 		}
 	}
-	outer := s.stack[base:]
-	switch len(outer) {
-	case 0:
-	case 1:
-		s.q.where, s.q.hasWhere = outer[0], true
-	default:
-		kids := s.c.operands(len(outer))
-		kids = append(kids, outer...)
-		s.q.where, s.q.hasWhere = Predicate{kind: predAnd, kids: kids}, true
-	}
+	s.finishOuterWhere(base)
 	return nil
 }
 

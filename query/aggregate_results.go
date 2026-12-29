@@ -147,20 +147,8 @@ func stageAggregateResults(
 			out.Path = stagePath(expr.Path)
 		}
 		out.RightPath = stagePath(expr.RightPath)
-		var err error
-		if out.ScalarLeft, err = scalar(expr.ScalarLeft); err != nil {
+		if err := rewritePredicateChildren(&out, expr, scalar, predicate); err != nil {
 			return nil, err
-		}
-		if out.ScalarRight, err = scalar(expr.ScalarRight); err != nil {
-			return nil, err
-		}
-		if len(expr.Kids) != 0 {
-			out.Kids = make([]*sqlast.Expr, len(expr.Kids))
-			for i, kid := range expr.Kids {
-				if out.Kids[i], err = predicate(kid); err != nil {
-					return nil, err
-				}
-			}
 		}
 		return &out, nil
 	}
@@ -188,26 +176,8 @@ func stageAggregateResults(
 		if out.Left, err = scalar(expr.Left); err != nil {
 			return nil, err
 		}
-		if out.Right, err = scalar(expr.Right); err != nil {
+		if err := rewriteScalarTail(&out, expr, scalar, predicate); err != nil {
 			return nil, err
-		}
-		if out.Else, err = scalar(expr.Else); err != nil {
-			return nil, err
-		}
-		if len(expr.Whens) != 0 {
-			out.Whens = append([]sqlast.ScalarWhen(nil), expr.Whens...)
-			for i := range out.Whens {
-				arm := &out.Whens[i]
-				if arm.Predicate, err = predicate(arm.Predicate); err != nil {
-					return nil, err
-				}
-				if arm.Match, err = scalar(arm.Match); err != nil {
-					return nil, err
-				}
-				if arm.Result, err = scalar(arm.Result); err != nil {
-					return nil, err
-				}
-			}
 		}
 		return &out, nil
 	}

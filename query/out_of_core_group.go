@@ -185,153 +185,36 @@ func (store *OOCSpillStore) GroupBy(
 		st.ActiveFiles = store.Stats().ActiveFiles
 	}()
 
-	// Reserve up to 75% of budget for the initial hash table (leaves room for spill buffers).
-	maxSlots := int((budget.Limit() * 3 / 4) / oocAggSlotBytes)
-	sz := 64
-	for sz*2 <= maxSlots {
-		sz <<= 1
-	}
-	if sz > maxSlots {
-		sz = 64
-	}
-	htBytes := int64(sz) * oocAggSlotBytes
-	if !budget.Reserve(htBytes) {
-		return st, ErrOOCBudgetExceeded
-	}
-	var gsc oocGroupByScratch
-	ht := oocAggHT{
-		slots: gsc.takeSlots(sz),
-		mask:  uint64(sz - 1),
-	}
-	htHeld := true
-	releaseHT := func() {
-		if htHeld {
-			budget.Release(htBytes)
-			ht.slots = nil
-			htHeld = false
-		}
-	}
-	defer releaseHT()
-
-	spilled := false
 	fanout := 32
 	if budget.Limit() < 2<<20 {
 		fanout = 16
 	}
-	partLimit := max(32, int((budget.Limit()/2)/int64(fanout)/40))
-	var parts []oocAggPartBuf
-	cleanupParts := func() {
-		for i := range parts {
-			if parts[i].file != nil {
-				_ = parts[i].file.Remove()
-			}
-		}
-	}
-	defer cleanupParts()
-
-	mask := uint64(fanout - 1)
-	var partReserve int64
-	flushHTToSpill := func() error {
-		budget.RecordSpill()
-		if !spilled {
-			spilled = true
-			st.Spilled = true
-			// Release HT reservation first so spill buffers stay strictly under cap.
-			partReserve = int64(fanout) * int64(partLimit) * 40
-			if partReserve > budget.Limit()/2 {
-				partReserve = budget.Limit() / 2
-			}
-			parts = make([]oocAggPartBuf, fanout)
-			rowSlab := make([]OOCAggRow, fanout*partLimit)
-			for i := range fanout {
-				off := i * partLimit
-				parts[i].rows = rowSlab[off : off : off+partLimit]
-			}
-		}
-		for i := range ht.slots {
-			s := &ht.slots[i]
-			if !s.used {
-				continue
-			}
-			p := oocRadixHash(s.key, 0) & mask
-			if err := parts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit, &gsc.raw, &gsc.ws); err != nil {
-				return err
-			}
-			*s = oocAggSlot{}
-		}
-		ht.count = 0
-		return nil
-	}
-
-	var spErr error
-	err = stream(func(row OOCRowKV) bool {
-		st.RowsIn++
-		if !ht.merge(row.Key, 1, row.Val, row.Val, row.Val, 0) {
-			if e := flushHTToSpill(); e != nil {
+	var gsc oocGroupByScratch
+	err = store.groupByLevel(0, fanout, func(add func(OOCAggRow) error) error {
+		var spErr error
+		serr := stream(func(row OOCRowKV) bool {
+			st.RowsIn++
+			if e := add(OOCAggRow{Key: row.Key, Count: 1, Sum: row.Val, Min: row.Val, Max: row.Val}); e != nil {
 				spErr = e
 				return false
 			}
-			// Retry into freshly emptied combining table.
-			_ = ht.merge(row.Key, 1, row.Val, row.Val, row.Val, 0)
+			return true
+		})
+		if serr != nil {
+			return serr
 		}
-		return true
-	})
-	if err != nil {
-		return st, err
-	}
-	if spErr != nil {
-		return st, spErr
-	}
-
-	// Zero-spill fast path!
-	if !spilled {
-		for i := range ht.slots {
-			s := &ht.slots[i]
-			if s.used {
-				emit(OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max})
-				st.RowsOut++
-			}
-		}
-		return st, nil
-	}
-
-	// Flush final combining HT entries into radix partitions, then release HT.
-	if err := flushHTToSpill(); err != nil {
-		return st, err
-	}
-	releaseHT()
-	for i := range fanout {
-		if err := parts[i].flush(store, &gsc.raw, &gsc.ws); err != nil {
-			return st, err
-		}
-		parts[i].rows = nil
-	}
-
-	for i := range fanout {
-		f := parts[i].file
-		parts[i].file = nil
-		if f == nil {
-			continue
-		}
-		if err := store.groupByPartition(f, 1, emit, &st, &gsc); err != nil {
-			return st, err
-		}
-	}
-	return st, nil
+		return spErr
+	}, emit, &st, &gsc)
+	return st, err
 }
 
-func (store *OOCSpillStore) groupByPartition(
-	f *OOCSpillFile,
-	level int,
+func (store *OOCSpillStore) groupByLevel(
+	level, fanout int,
+	feed func(add func(OOCAggRow) error) error,
 	emit func(OOCAggRow),
 	st *OOCExecStats,
 	gsc *oocGroupByScratch,
 ) error {
-	defer func() {
-		if f != nil {
-			_ = f.Remove()
-		}
-	}()
 	if level > st.MaxDepth {
 		st.MaxDepth = level
 	}
@@ -348,10 +231,7 @@ func (store *OOCSpillStore) groupByPartition(
 	if !budget.Reserve(htBytes) {
 		return ErrOOCBudgetExceeded
 	}
-	ht := oocAggHT{
-		slots: gsc.takeSlots(sz),
-		mask:  uint64(sz - 1),
-	}
+	ht := oocAggHT{slots: gsc.takeSlots(sz), mask: uint64(sz - 1)}
 	htHeld := true
 	releaseHT := func() {
 		if htHeld {
@@ -362,28 +242,28 @@ func (store *OOCSpillStore) groupByPartition(
 	}
 	defer releaseHT()
 
-	var subParts []oocAggPartBuf
+	var parts []oocAggPartBuf
 	spilled := false
-	fanout := 16
 	mask := uint64(fanout - 1)
 	partLimit := max(32, int((budget.Limit()/2)/int64(fanout)/40))
 	defer func() {
-		for i := range subParts {
-			if subParts[i].file != nil {
-				_ = subParts[i].file.Remove()
+		for i := range parts {
+			if parts[i].file != nil {
+				_ = parts[i].file.Remove()
 			}
 		}
 	}()
 
-	flushSub := func() error {
+	flushHT := func() error {
 		budget.RecordSpill()
 		if !spilled {
 			spilled = true
-			subParts = make([]oocAggPartBuf, fanout)
+			st.Spilled = true
+			parts = make([]oocAggPartBuf, fanout)
 			rowSlab := make([]OOCAggRow, fanout*partLimit)
 			for i := range fanout {
 				off := i * partLimit
-				subParts[i].rows = rowSlab[off : off : off+partLimit]
+				parts[i].rows = rowSlab[off : off : off+partLimit]
 			}
 		}
 		for i := range ht.slots {
@@ -392,7 +272,7 @@ func (store *OOCSpillStore) groupByPartition(
 				continue
 			}
 			p := oocRadixHash(s.key, level) & mask
-			if err := subParts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit, &gsc.raw, &gsc.ws); err != nil {
+			if err := parts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit, &gsc.raw, &gsc.ws); err != nil {
 				return err
 			}
 			*s = oocAggSlot{}
@@ -401,61 +281,85 @@ func (store *OOCSpillStore) groupByPartition(
 		return nil
 	}
 
-	if err := f.resetReader(&gsc.rd); err != nil {
+	if err := feed(func(ar OOCAggRow) error {
+		if !ht.merge(ar.Key, ar.Count, ar.Sum, ar.Min, ar.Max, level) {
+			if err := flushHT(); err != nil {
+				return err
+			}
+			_ = ht.merge(ar.Key, ar.Count, ar.Sum, ar.Min, ar.Max, level)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	for {
-		cnt, data, rerr := gsc.rd.ReadNext(vqs1KindAgg64)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return rerr
-		}
-		if err := oocDecodeAggColumnar(data, cnt, &gsc.batch); err != nil {
-			return err
-		}
-		for _, ar := range gsc.batch {
-			if !ht.merge(ar.Key, ar.Count, ar.Sum, ar.Min, ar.Max, level) {
-				if err := flushSub(); err != nil {
-					return err
-				}
-				_ = ht.merge(ar.Key, ar.Count, ar.Sum, ar.Min, ar.Max, level)
-			}
-		}
-	}
-	_ = f.Remove()
-	f = nil
 
 	if !spilled {
 		for i := range ht.slots {
-			s := &ht.slots[i]
-			if s.used {
+			if s := &ht.slots[i]; s.used {
 				emit(OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max})
 				st.RowsOut++
 			}
 		}
 		return nil
 	}
-	if err := flushSub(); err != nil {
+	if err := flushHT(); err != nil {
 		return err
 	}
 	releaseHT()
 	for i := range fanout {
-		if err := subParts[i].flush(store, &gsc.raw, &gsc.ws); err != nil {
+		if err := parts[i].flush(store, &gsc.raw, &gsc.ws); err != nil {
 			return err
 		}
-		subParts[i].rows = nil
+		parts[i].rows = nil
 	}
 	for i := range fanout {
-		sf := subParts[i].file
-		subParts[i].file = nil
-		if sf == nil {
+		f := parts[i].file
+		parts[i].file = nil
+		if f == nil {
 			continue
 		}
-		if err := store.groupByPartition(sf, level+1, emit, st, gsc); err != nil {
+		if err := store.groupByPartition(f, level+1, emit, st, gsc); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (store *OOCSpillStore) groupByPartition(
+	f *OOCSpillFile,
+	level int,
+	emit func(OOCAggRow),
+	st *OOCExecStats,
+	gsc *oocGroupByScratch,
+) error {
+	defer func() {
+		if f != nil {
+			_ = f.Remove()
+		}
+	}()
+	return store.groupByLevel(level, 16, func(add func(OOCAggRow) error) error {
+		if err := f.resetReader(&gsc.rd); err != nil {
+			return err
+		}
+		for {
+			cnt, data, rerr := gsc.rd.ReadNext(vqs1KindAgg64)
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				return rerr
+			}
+			if err := oocDecodeAggColumnar(data, cnt, &gsc.batch); err != nil {
+				return err
+			}
+			for _, ar := range gsc.batch {
+				if err := add(ar); err != nil {
+					return err
+				}
+			}
+		}
+		_ = f.Remove()
+		f = nil
+		return nil
+	}, emit, st, gsc)
 }

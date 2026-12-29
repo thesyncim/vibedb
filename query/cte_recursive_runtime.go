@@ -902,30 +902,7 @@ func (r *RecursiveCTERuntime) resetExecution(frame *statementFrame) {
 	r.frame = nil
 }
 
-func (r *RecursiveCTERuntime) abortExecution(frame *statementFrame) {
-	if r == nil {
-		return
-	}
-	r.anchorExec.clearBorrowedViews()
-	r.recursiveExec.clearBorrowedViews()
-	r.delta.reset()
-	r.snapshot.reset()
-	frame.intermediate.release(r.snapshotBytes)
-	frame.intermediate.release(r.fixpointBytes)
-	r.snapshotBytes = 0
-	r.fixpointBytes = 0
-	r.fixpoint.result.reset()
-	r.fixpoint.working.reset()
-	r.fixpoint.identity.reset()
-	r.fixpoint.options = recursiveFixpointOptions{}
-	clear(r.row)
-	r.anchorExec.Options = ExecOptions{}
-	r.recursiveExec.Options = ExecOptions{}
-	r.program = recursiveCTEProgram{}
-	r.state = recursiveCTEIdle
-	r.descriptor = nil
-	r.frame = nil
-}
+func (r *RecursiveCTERuntime) abortExecution(frame *statementFrame) { r.resetExecution(frame) }
 
 // releaseExecution ends one statement execution while retaining warmed
 // storage. It is idempotent for the matching frame.

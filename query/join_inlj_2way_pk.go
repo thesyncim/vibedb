@@ -429,34 +429,8 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	fs.nConst = 0
 	fs.cancel = e.Options.Cancel
 
-	addConst := func(op sqlast.Operand) (int, bool) {
-		val, known, vErr := j.joinOperand(op, args)
-		if vErr != nil || !known || val.kind == kindNull || fs.nConst >= len(fs.consts) {
-			return -1, false
-		}
-		idx := fs.nConst
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) > len(fs.cTexts[idx]) {
-				return -1, false
-			}
-			n := copy(fs.cTexts[idx][:], val.num)
-			val.num = fs.cTexts[idx][:n]
-		}
-		kv := scalarToJoinKeyValue(val)
-		if kv.Kind != TypeBool && kv.Kind != TypeString && (kv.Kind != TypeNumber || !kv.IsInt) {
-			return -1, false
-		}
-		fs.consts[idx] = kv
-		fs.nConst++
-		return idx, true
-	}
 	findConstForEq := func(eqs []inljLocalEq, key string) (int, bool) {
-		for _, eq := range eqs {
-			if trimSlash(eq.path) == key {
-				return addConst(eq.operand)
-			}
-		}
-		return -1, false
+		return j.findFusedConstForEq(eqs, key, args, fs.consts[:], fs.cTexts[:], &fs.nConst)
 	}
 
 	var plan inner2PKPlan
@@ -487,35 +461,10 @@ func (s *Statement) tryRunFused2WayInnerPK(
 		}
 		plan.aFastPreds[i].colIdx = col
 	}
-	for c := range matchB.arity {
-		src := matchB.sources[c]
-		if src.kind == inljKeyFromOperand {
-			ci, cok := addConst(src.operand)
-			if !cok {
-				return Cursor{}, false, nil
-			}
-			plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: matchB.index.Columns[c]}
-			continue
-		}
-		jk := stage0.ref.On.Keys[src.joinIdx].Left
-		if jk == nil || jk.Source != aOpIdx || len(jk.Segments) != 1 || jk.Segments[0].IsIndex {
-			return Cursor{}, false, nil
-		}
-		colKey := jk.Segments[0].Key
-		if ci, okC := findConstForEq(st.operandFilters[aOpIdx].eqs, colKey); okC {
-			plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: matchB.index.Columns[c]}
-			continue
-		}
-		if ci, okC := findConstForEq(st.operandFilters[bOpIdx].eqs, trimSlash(matchB.index.Columns[c])); okC {
-			plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: matchB.index.Columns[c]}
-			continue
-		}
-		var col int
-		aProjKeys, col, ok = addUniqueKey(aProjKeys, colKey)
-		if !ok {
-			return Cursor{}, false, nil
-		}
-		plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: matchB.index.Columns[c]}
+	if !j.bindFusedIndexKey(matchB, aOpIdx, bOpIdx, stage0,
+		st.operandFilters[aOpIdx].eqs, st.operandFilters[bOpIdx].eqs,
+		args, &aProjKeys, fs.consts[:], fs.cTexts[:], &fs.nConst, &plan.bKeySpecs) {
+		return Cursor{}, false, nil
 	}
 	for i := range plan.bFastPredCount {
 		var col int
@@ -577,22 +526,10 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	fs.aProjKeysBuf = aProjKeys
 	fs.bProjKeysBuf = bProjKeys
 
-	for c := range matchA.arity {
-		val, known, vErr := j.joinOperand(matchA.sources[c].operand, args)
-		if vErr != nil {
-			return Cursor{}, false, vErr
-		}
-		if !known || val.kind == kindNull {
-			return Cursor{}, false, nil
-		}
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) > len(fs.aKText[c]) {
-				return Cursor{}, false, nil
-			}
-			n := copy(fs.aKText[c][:], val.num)
-			val.num = fs.aKText[c][:n]
-		}
-		fs.aKeys[c] = scalarToJoinKeyValue(val)
+	if okA, errA := j.bindFusedAKeys(matchA, args, fs.aKeys[:], fs.aKText[:]); errA != nil {
+		return Cursor{}, false, errA
+	} else if !okA {
+		return Cursor{}, false, nil
 	}
 
 	fs.plan = plan
@@ -692,33 +629,10 @@ func (s *Statement) tryRunFused2WayInnerPK(
 				continue
 			}
 			bBase := bi * bCols
-			keepB := true
-			for _, fp := range bFast {
-				v := fs.bVals[bBase+fp.colIdx]
-				switch fp.kind {
-				case inljFastLocalIsNull:
-					if !v.Missing && v.Kind != TypeNull {
-						keepB = false
-					}
-				case inljFastLocalEqInt:
-					if v.Missing || v.Kind != TypeNumber || v.Int64 != fp.ival {
-						keepB = false
-					}
-				case inljFastLocalEqStr:
-					if v.Missing || v.Kind != TypeString || byteview.String(v.Text) != fp.sval {
-						keepB = false
-					}
-				case inljFastLocalEqBool:
-					if v.Missing || v.Kind != TypeBool || v.Bool != fp.bval {
-						keepB = false
-					}
-				default:
-					e.clearBorrowedViews()
-					return Cursor{}, false, nil
-				}
-				if !keepB {
-					break
-				}
+			keepB, ok := evalFusedFastLocalPreds(fs.bVals[bBase:bBase+bCols], bFast)
+			if !ok {
+				e.clearBorrowedViews()
+				return Cursor{}, false, nil
 			}
 			if !keepB {
 				continue

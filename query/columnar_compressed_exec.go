@@ -326,6 +326,100 @@ func ScanCompressedFiltered(
 	return stats, err
 }
 
+func recordAndMaterializeBlock(
+	st *CompressedExecStats,
+	sc *CompressedExecScratch,
+	v *durable.ColumnarRawBlockView,
+	preds []CompressedPredicate,
+) (stripe []byte, skip bool, err error) {
+	st.BlocksTotal++
+	rows := uint64(v.Rows())
+	st.RowsTotal += rows
+	if canSkip, viaVTT1 := canSkipBlock(v.SkipMeta(), preds); canSkip {
+		if viaVTT1 {
+			st.BlocksSkippedVTT1++
+		} else {
+			st.BlocksSkippedMinMax++
+		}
+		st.RowsSkipped += rows
+		return nil, true, nil
+	}
+	st.BlocksScanned++
+	st.RowsScanned += rows
+	if v.HasStripeOverflow() {
+		st.OverflowBlocksRead++
+	} else {
+		st.InlineBlocksRead++
+	}
+	stripe, err = v.MaterializeStripeInto(sc.stripeBuf)
+	if err != nil {
+		return nil, false, err
+	}
+	if v.HasStripeOverflow() {
+		sc.stripeBuf = stripe
+	}
+	return stripe, false, nil
+}
+
+func evalStripePreds(
+	stripe []byte,
+	rows int,
+	preds []CompressedPredicate,
+	sc *CompressedExecScratch,
+) (sel []uint32, hasSel bool, residual []CompressedPredicate, matched uint64, err error) {
+	if len(preds) > 0 {
+		sel, hasSel, residual, err = evalCompressedPreds(stripe, rows, preds, sc)
+		if err != nil {
+			return nil, false, nil, 0, err
+		}
+		if hasSel && len(sel) == 0 {
+			return sel, true, residual, 0, nil
+		}
+	}
+	if hasSel {
+		return sel, true, residual, uint64(len(sel)), nil
+	}
+	return nil, false, residual, uint64(rows), nil
+}
+
+func runWideWorkers(workers, total int, work func(wIdx, i int) error) error {
+	if workers <= 1 {
+		for i := 0; i < total; i++ {
+			if err := work(0, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var errBuf [64]error
+	var perWorkerErr []error
+	if workers <= len(errBuf) {
+		perWorkerErr = errBuf[:workers]
+	} else {
+		perWorkerErr = make([]error, workers)
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerIdx int) {
+			defer wg.Done()
+			for i := workerIdx; i < total; i += workers {
+				if err := work(workerIdx, i); err != nil {
+					perWorkerErr[workerIdx] = err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	for w := 0; w < workers; w++ {
+		if perWorkerErr[w] != nil {
+			return perWorkerErr[w]
+		}
+	}
+	return nil
+}
+
 // scanWideSnapshotsParallel executes fn over every non-skipped block across snaps
 // using a bounded per-query worker pool (zero background goroutines).
 // Skip metadata (WSK1 min/max + VTT1 Binary-Fuse3) is checked BEFORE any
@@ -341,114 +435,41 @@ func scanWideSnapshotsParallel(
 	if len(snaps) == 0 {
 		return totalStats, nil
 	}
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(snaps) {
-		workers = len(snaps)
-	}
+	workers = max(1, min(workers, len(snaps)))
 	runOne := func(workerIdx int, sc *CompressedExecScratch, snap *durable.Snapshot) (CompressedExecStats, error) {
 		var st CompressedExecStats
 		if snap == nil || snap.Len() == 0 {
 			return st, nil
 		}
 		err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-			st.BlocksTotal++
-			rows := uint64(v.Rows())
-			st.RowsTotal += rows
-			if skip, viaVTT1 := canSkipBlock(v.SkipMeta(), preds); skip {
-				if viaVTT1 {
-					st.BlocksSkippedVTT1++
-				} else {
-					st.BlocksSkippedMinMax++
-				}
-				st.RowsSkipped += rows
-				return nil
-			}
-			st.BlocksScanned++
-			st.RowsScanned += rows
-			if v.HasStripeOverflow() {
-				st.OverflowBlocksRead++
-			} else {
-				st.InlineBlocksRead++
-			}
-			stripe, merr := v.MaterializeStripeInto(sc.stripeBuf)
-			if merr != nil {
+			stripe, skip, merr := recordAndMaterializeBlock(&st, sc, v, preds)
+			if merr != nil || skip {
 				return merr
 			}
-			if v.HasStripeOverflow() {
-				sc.stripeBuf = stripe
+			sel, hasSel, residual, matched, merr := evalStripePreds(stripe, v.Rows(), preds, sc)
+			if merr != nil || (hasSel && len(sel) == 0) {
+				return merr
 			}
-			var (
-				sel      []uint32
-				hasSel   bool
-				residual []CompressedPredicate
-			)
-			if len(preds) > 0 {
-				sel, hasSel, residual, merr = evalCompressedPreds(stripe, v.Rows(), preds, sc)
-				if merr != nil {
-					return merr
-				}
-				if hasSel && len(sel) == 0 {
-					return nil
-				}
-			}
-			if hasSel {
-				st.RowsMatched += uint64(len(sel))
-			} else {
-				st.RowsMatched += rows
-			}
+			st.RowsMatched += matched
 			return fn(workerIdx, v, stripe, sel, hasSel, residual)
 		})
 		return st, err
 	}
 
-	if workers == 1 {
-		sc := workerScratches[0]
-		for _, snap := range snaps {
-			st, err := runOne(0, sc, snap)
-			totalStats.add(st)
-			if err != nil {
-				return totalStats, err
-			}
-		}
-		return totalStats, nil
-	}
-
 	var statsBuf [64]CompressedExecStats
-	var errBuf [64]error
 	var perWorkerStats []CompressedExecStats
-	var perWorkerErr []error
 	if workers <= len(statsBuf) {
 		perWorkerStats = statsBuf[:workers]
-		perWorkerErr = errBuf[:workers]
 	} else {
 		perWorkerStats = make([]CompressedExecStats, workers)
-		perWorkerErr = make([]error, workers)
 	}
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(workerIdx int) {
-			defer wg.Done()
-			sc := workerScratches[workerIdx]
-			for i := workerIdx; i < len(snaps); i += workers {
-				st, err := runOne(workerIdx, sc, snaps[i])
-				perWorkerStats[workerIdx].add(st)
-				if err != nil {
-					perWorkerErr[workerIdx] = err
-					return
-				}
-			}
-		}(w)
-	}
-	wg.Wait()
-	var firstErr error
+	firstErr := runWideWorkers(workers, len(snaps), func(wIdx, i int) error {
+		st, err := runOne(wIdx, workerScratches[wIdx], snaps[i])
+		perWorkerStats[wIdx].add(st)
+		return err
+	})
 	for w := 0; w < workers; w++ {
 		totalStats.add(perWorkerStats[w])
-		if firstErr == nil && perWorkerErr[w] != nil {
-			firstErr = perWorkerErr[w]
-		}
 	}
 	return totalStats, firstErr
 }
@@ -479,119 +500,40 @@ func scanWideBlocksParallel(
 	parOffs := append(coord.parOffs[:0], 0)
 	bRows := coord.parRows[:0]
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		totalStats.BlocksTotal++
-		rows := uint64(v.Rows())
-		totalStats.RowsTotal += rows
-		if skip, viaVTT1 := canSkipBlock(v.SkipMeta(), preds); skip {
-			if viaVTT1 {
-				totalStats.BlocksSkippedVTT1++
-			} else {
-				totalStats.BlocksSkippedMinMax++
-			}
-			totalStats.RowsSkipped += rows
-			return nil
-		}
-		totalStats.BlocksScanned++
-		totalStats.RowsScanned += rows
-		if v.HasStripeOverflow() {
-			totalStats.OverflowBlocksRead++
-		} else {
-			totalStats.InlineBlocksRead++
-		}
-		stripe, merr := v.MaterializeStripeInto(coord.stripeBuf)
-		if merr != nil {
+		stripe, skip, merr := recordAndMaterializeBlock(&totalStats, coord, v, preds)
+		if merr != nil || skip {
 			return merr
-		}
-		if v.HasStripeOverflow() {
-			coord.stripeBuf = stripe
 		}
 		parArena = append(parArena, stripe...)
 		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil
 	})
-	coord.parArena = parArena
-	coord.parOffs = parOffs
-	coord.parRows = bRows
-	if err != nil {
+	coord.parArena, coord.parOffs, coord.parRows = parArena, parOffs, bRows
+	if err != nil || len(bRows) == 0 {
 		return totalStats, err
 	}
 	nBlocks := len(bRows)
-	if nBlocks == 0 {
-		return totalStats, nil
-	}
-	processBlock := func(wIdx int, sc *CompressedExecScratch, bi int) (uint64, error) {
-		stripe := parArena[parOffs[bi]:parOffs[bi+1]]
-		rows := bRows[bi]
-		var (
-			sel      []uint32
-			hasSel   bool
-			residual []CompressedPredicate
-			merr     error
-		)
-		if len(preds) > 0 {
-			sel, hasSel, residual, merr = evalCompressedPreds(stripe, rows, preds, sc)
-			if merr != nil {
-				return 0, merr
-			}
-			if hasSel && len(sel) == 0 {
-				return 0, nil
-			}
-		}
-		var matched uint64
-		if hasSel {
-			matched = uint64(len(sel))
-		} else {
-			matched = uint64(rows)
-		}
-		return matched, fn(wIdx, rows, stripe, sel, hasSel, residual)
-	}
-	if nBlocks == 1 {
-		matched, perr := processBlock(0, coord, 0)
-		totalStats.RowsMatched += matched
-		return totalStats, perr
-	}
-	effWorkers := workers
-	if effWorkers > nBlocks {
-		effWorkers = nBlocks
-	}
-	if effWorkers > len(workerScratches) {
-		effWorkers = len(workerScratches)
-	}
+	effWorkers := min(workers, nBlocks, len(workerScratches))
 	var matchedBuf [64]uint64
-	var errBuf [64]error
 	var perWorkerMatched []uint64
-	var perWorkerErr []error
 	if effWorkers <= len(matchedBuf) {
 		perWorkerMatched = matchedBuf[:effWorkers]
-		perWorkerErr = errBuf[:effWorkers]
 	} else {
 		perWorkerMatched = make([]uint64, effWorkers)
-		perWorkerErr = make([]error, effWorkers)
 	}
-	var wg sync.WaitGroup
-	for w := 0; w < effWorkers; w++ {
-		wg.Add(1)
-		go func(workerIdx int) {
-			defer wg.Done()
-			sc := workerScratches[workerIdx]
-			for bi := workerIdx; bi < nBlocks; bi += effWorkers {
-				m, perr := processBlock(workerIdx, sc, bi)
-				perWorkerMatched[workerIdx] += m
-				if perr != nil {
-					perWorkerErr[workerIdx] = perr
-					return
-				}
-			}
-		}(w)
-	}
-	wg.Wait()
-	var firstErr error
+	firstErr := runWideWorkers(effWorkers, nBlocks, func(wIdx, bi int) error {
+		stripe := parArena[parOffs[bi]:parOffs[bi+1]]
+		rows := bRows[bi]
+		sel, hasSel, residual, matched, merr := evalStripePreds(stripe, rows, preds, workerScratches[wIdx])
+		if merr != nil || (hasSel && len(sel) == 0) {
+			return merr
+		}
+		perWorkerMatched[wIdx] += matched
+		return fn(wIdx, rows, stripe, sel, hasSel, residual)
+	})
 	for w := 0; w < effWorkers; w++ {
 		totalStats.RowsMatched += perWorkerMatched[w]
-		if firstErr == nil && perWorkerErr[w] != nil {
-			firstErr = perWorkerErr[w]
-		}
 	}
 	return totalStats, firstErr
 }

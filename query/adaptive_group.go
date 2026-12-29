@@ -186,30 +186,41 @@ func (g *AdaptiveInt64GroupBy) promoteToSwiss(hasValNulls bool) {
 	g.promotions++
 }
 
-// AddInt64Key inserts key if absent (for COUNT(*) / DISTINCT) and increments count.
-func (g *AdaptiveInt64GroupBy) AddInt64Key(key int64) bool {
-	if g.mode == AdaptiveGroupModeSwiss {
-		return g.swiss.AddInt64Key(key)
+func (g *AdaptiveInt64GroupBy) touchDirect(i int) {
+	if i < g.minTouched {
+		g.minTouched = i
 	}
+	if i > g.maxTouched {
+		g.maxTouched = i
+	}
+	g.directLen++
+}
+
+func (g *AdaptiveInt64GroupBy) directSlot(key int64) (int, bool) {
 	if !g.anchored {
 		g.anchor(key)
 	}
 	idx := uint64(key) - uint64(g.baseKey)
 	if idx >= uint64(g.directCap) {
 		g.promoteToSwiss(false)
+		return 0, false
+	}
+	return int(idx), true
+}
+
+// AddInt64Key inserts key if absent (for COUNT(*) / DISTINCT) and increments count.
+func (g *AdaptiveInt64GroupBy) AddInt64Key(key int64) bool {
+	if g.mode == AdaptiveGroupModeSwiss {
 		return g.swiss.AddInt64Key(key)
 	}
-	i := int(idx)
+	i, ok := g.directSlot(key)
+	if !ok {
+		return g.swiss.AddInt64Key(key)
+	}
 	if g.counts[i] == 0 {
 		g.counts[i] = 1
 		g.sums[i] = 0
-		if i < g.minTouched {
-			g.minTouched = i
-		}
-		if i > g.maxTouched {
-			g.maxTouched = i
-		}
-		g.directLen++
+		g.touchDirect(i)
 		return true
 	}
 	g.counts[i]++
@@ -222,34 +233,22 @@ func (g *AdaptiveInt64GroupBy) AddInt64(key, val int64) {
 		g.swiss.AddInt64(key, val)
 		return
 	}
-	if !g.anchored {
-		g.anchor(key)
-	}
-	idx := uint64(key) - uint64(g.baseKey)
-	if idx >= uint64(g.directCap) {
-		g.promoteToSwiss(false)
+	i, ok := g.directSlot(key)
+	if !ok {
 		g.swiss.AddInt64(key, val)
 		return
 	}
-	i := int(idx)
 	c := g.counts[i]
 	if c == 0 {
 		g.counts[i] = 1
 		g.sums[i] = val
 		if g.trackMM {
-			g.mins[i] = val
-			g.maxs[i] = val
+			g.mins[i], g.maxs[i] = val, val
 		}
 		if len(g.valCounts) == g.directCap {
 			g.valCounts[i] = 1
 		}
-		if i < g.minTouched {
-			g.minTouched = i
-		}
-		if i > g.maxTouched {
-			g.maxTouched = i
-		}
-		g.directLen++
+		g.touchDirect(i)
 		return
 	}
 	g.counts[i] = c + 1
@@ -383,6 +382,43 @@ func (g *AdaptiveInt64GroupBy) addBatchSwiss(keys, vals []int64, sel []uint16) {
 	s.AddInt64Batch(keys, vals, nil)
 }
 
+func updateNullAgg(hasNull *bool, agg *SwissAgg, vals []int64, row int, valNull bool) {
+	*hasNull = true
+	agg.Count++
+	if valNull {
+		return
+	}
+	v := vals[row]
+	if agg.ValCount == 0 {
+		agg.Sum, agg.Min, agg.Max = v, v, v
+	} else {
+		agg.Sum += v
+		agg.Min = min(agg.Min, v)
+		agg.Max = max(agg.Max, v)
+	}
+	agg.ValCount++
+}
+
+func updateSlotVal(counts, valCounts []uint64, sums, mins, maxs []int64, idx int, v int64, trackMM, hasVC bool) {
+	counts[idx]++
+	if hasVC && valCounts[idx] == 0 {
+		sums[idx] = v
+		if trackMM {
+			mins[idx], maxs[idx] = v, v
+		}
+		valCounts[idx] = 1
+		return
+	}
+	if hasVC {
+		valCounts[idx]++
+	}
+	sums[idx] += v
+	if trackMM {
+		mins[idx] = min(mins[idx], v)
+		maxs[idx] = max(maxs[idx], v)
+	}
+}
+
 // AddInt64BatchNullable aggregates a batch with optional key/value NULL bitmaps
 // (bit i == 1 means row i is NULL).
 func (g *AdaptiveInt64GroupBy) AddInt64BatchNullable(keys, vals []int64, keyNulls, valNulls []uint64, sel []uint16) {
@@ -391,7 +427,6 @@ func (g *AdaptiveInt64GroupBy) AddInt64BatchNullable(keys, vals []int64, keyNull
 			g.swiss.AddInt64BatchNullable(keys, vals, keyNulls, valNulls, nil)
 			return
 		}
-		// Apply selected rows directly without allocating a []uint32 copy.
 		if valNulls != nil {
 			g.swiss.ensureValCounts()
 		}
@@ -404,32 +439,14 @@ func (g *AdaptiveInt64GroupBy) AddInt64BatchNullable(keys, vals []int64, keyNull
 		g.ensureDirectValCounts()
 	}
 	apply := func(row int) {
-		keyNull := keyNulls != nil && (keyNulls[row>>6]>>(uint(row)&63))&1 != 0
-		valNull := vals == nil || (valNulls != nil && (valNulls[row>>6]>>(uint(row)&63))&1 != 0)
 		if g.mode == AdaptiveGroupModeSwiss {
 			g.addRowNullableSwiss(row, keys, vals, keyNulls, valNulls)
 			return
 		}
+		keyNull := keyNulls != nil && (keyNulls[row>>6]>>(uint(row)&63))&1 != 0
+		valNull := vals == nil || (valNulls != nil && (valNulls[row>>6]>>(uint(row)&63))&1 != 0)
 		if keyNull {
-			g.hasNull = true
-			g.nullAgg.Count++
-			if !valNull {
-				v := vals[row]
-				if g.nullAgg.ValCount == 0 {
-					g.nullAgg.Sum = v
-					g.nullAgg.Min = v
-					g.nullAgg.Max = v
-				} else {
-					g.nullAgg.Sum += v
-					if v < g.nullAgg.Min {
-						g.nullAgg.Min = v
-					}
-					if v > g.nullAgg.Max {
-						g.nullAgg.Max = v
-					}
-				}
-				g.nullAgg.ValCount++
-			}
+			updateNullAgg(&g.hasNull, &g.nullAgg, vals, row, valNull)
 			return
 		}
 		k := keys[row]
@@ -443,16 +460,11 @@ func (g *AdaptiveInt64GroupBy) AddInt64BatchNullable(keys, vals []int64, keyNull
 			return
 		}
 		i := int(idx)
+		hasVC := len(g.valCounts) == g.directCap
 		if valNull {
 			if g.counts[i] == 0 {
-				g.counts[i] = 1
-				g.sums[i] = 0
-				if i < g.minTouched {
-					g.minTouched = i
-				}
-				if i > g.maxTouched {
-					g.maxTouched = i
-				}
+				g.counts[i], g.sums[i] = 1, 0
+				g.minTouched, g.maxTouched = min(g.minTouched, i), max(g.maxTouched, i)
 				g.directLen++
 			} else {
 				g.counts[i]++
@@ -461,55 +473,18 @@ func (g *AdaptiveInt64GroupBy) AddInt64BatchNullable(keys, vals []int64, keyNull
 		}
 		v := vals[row]
 		if g.counts[i] == 0 {
-			g.counts[i] = 1
-			g.sums[i] = v
+			g.counts[i], g.sums[i] = 1, v
 			if g.trackMM {
-				g.mins[i] = v
-				g.maxs[i] = v
+				g.mins[i], g.maxs[i] = v, v
 			}
-			if len(g.valCounts) == g.directCap {
+			if hasVC {
 				g.valCounts[i] = 1
 			}
-			if i < g.minTouched {
-				g.minTouched = i
-			}
-			if i > g.maxTouched {
-				g.maxTouched = i
-			}
+			g.minTouched, g.maxTouched = min(g.minTouched, i), max(g.maxTouched, i)
 			g.directLen++
 			return
 		}
-		g.counts[i]++
-		if len(g.valCounts) == g.directCap {
-			if g.valCounts[i] == 0 {
-				g.sums[i] = v
-				if g.trackMM {
-					g.mins[i] = v
-					g.maxs[i] = v
-				}
-			} else {
-				g.sums[i] += v
-				if g.trackMM {
-					if v < g.mins[i] {
-						g.mins[i] = v
-					}
-					if v > g.maxs[i] {
-						g.maxs[i] = v
-					}
-				}
-			}
-			g.valCounts[i]++
-			return
-		}
-		g.sums[i] += v
-		if g.trackMM {
-			if v < g.mins[i] {
-				g.mins[i] = v
-			}
-			if v > g.maxs[i] {
-				g.maxs[i] = v
-			}
-		}
+		updateSlotVal(g.counts, g.valCounts, g.sums, g.mins, g.maxs, i, v, g.trackMM, hasVC)
 	}
 	if sel != nil {
 		for _, r := range sel {
@@ -527,25 +502,7 @@ func (g *AdaptiveInt64GroupBy) addRowNullableSwiss(row int, keys, vals []int64, 
 	keyNull := keyNulls != nil && (keyNulls[row>>6]>>(uint(row)&63))&1 != 0
 	valNull := vals == nil || (valNulls != nil && (valNulls[row>>6]>>(uint(row)&63))&1 != 0)
 	if keyNull {
-		s.hasNull = true
-		s.nullAgg.Count++
-		if !valNull {
-			v := vals[row]
-			if s.nullAgg.ValCount == 0 {
-				s.nullAgg.Sum = v
-				s.nullAgg.Min = v
-				s.nullAgg.Max = v
-			} else {
-				s.nullAgg.Sum += v
-				if v < s.nullAgg.Min {
-					s.nullAgg.Min = v
-				}
-				if v > s.nullAgg.Max {
-					s.nullAgg.Max = v
-				}
-			}
-			s.nullAgg.ValCount++
-		}
+		updateNullAgg(&s.hasNull, &s.nullAgg, vals, row, valNull)
 		return
 	}
 	if valNull {
@@ -554,49 +511,18 @@ func (g *AdaptiveInt64GroupBy) addRowNullableSwiss(row int, keys, vals []int64, 
 	}
 	v := vals[row]
 	idx, inserted := s.findOrInsertSlot(keys[row])
+	hasVC := len(s.valCounts) == s.cap
 	if inserted {
-		s.counts[idx] = 1
-		s.sums[idx] = v
+		s.counts[idx], s.sums[idx] = 1, v
 		if s.trackMM {
-			s.mins[idx] = v
-			s.maxs[idx] = v
+			s.mins[idx], s.maxs[idx] = v, v
 		}
-		if len(s.valCounts) == s.cap {
+		if hasVC {
 			s.valCounts[idx] = 1
 		}
 		return
 	}
-	s.counts[idx]++
-	if len(s.valCounts) == s.cap {
-		if s.valCounts[idx] == 0 {
-			s.sums[idx] = v
-			if s.trackMM {
-				s.mins[idx] = v
-				s.maxs[idx] = v
-			}
-		} else {
-			s.sums[idx] += v
-			if s.trackMM {
-				if v < s.mins[idx] {
-					s.mins[idx] = v
-				}
-				if v > s.maxs[idx] {
-					s.maxs[idx] = v
-				}
-			}
-		}
-		s.valCounts[idx]++
-		return
-	}
-	s.sums[idx] += v
-	if s.trackMM {
-		if v < s.mins[idx] {
-			s.mins[idx] = v
-		}
-		if v > s.maxs[idx] {
-			s.maxs[idx] = v
-		}
-	}
+	updateSlotVal(s.counts, s.valCounts, s.sums, s.mins, s.maxs, idx, v, s.trackMM, hasVC)
 }
 
 func (g *AdaptiveInt64GroupBy) directAggAt(i int) SwissAgg {

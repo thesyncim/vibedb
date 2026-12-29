@@ -223,40 +223,21 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 			}
 		}
 
-		if isMax {
-			for hi < wantHi {
-				if err := cancel.checkpoint(hi); err != nil {
-					return true, err
-				}
-				vc := cells[orderSlice[partitionStart+hi]]
-				if vc.flags&spoolFlagIsInt != 0 {
-					v := vc.ival
-					for head != tail && qVals[(tail-1)&mask] <= v {
-						tail--
-					}
-					qPos[tail&mask] = int32(hi)
-					qVals[tail&mask] = v
-					tail++
-				}
-				hi++
+		for hi < wantHi {
+			if err := cancel.checkpoint(hi); err != nil {
+				return true, err
 			}
-		} else {
-			for hi < wantHi {
-				if err := cancel.checkpoint(hi); err != nil {
-					return true, err
+			vc := cells[orderSlice[partitionStart+hi]]
+			if vc.flags&spoolFlagIsInt != 0 {
+				v := vc.ival
+				for head != tail && ((isMax && qVals[(tail-1)&mask] <= v) || (!isMax && qVals[(tail-1)&mask] >= v)) {
+					tail--
 				}
-				vc := cells[orderSlice[partitionStart+hi]]
-				if vc.flags&spoolFlagIsInt != 0 {
-					v := vc.ival
-					for head != tail && qVals[(tail-1)&mask] >= v {
-						tail--
-					}
-					qPos[tail&mask] = int32(hi)
-					qVals[tail&mask] = v
-					tail++
-				}
-				hi++
+				qPos[tail&mask] = int32(hi)
+				qVals[tail&mask] = v
+				tail++
 			}
+			hi++
 		}
 		for head != tail && int(qPos[head&mask]) < wantLo {
 			head++
@@ -271,27 +252,18 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 		}
 		bestRow := orderSlice[partitionStart+int(qPos[head&mask])]
 		src := cells[bestRow]
+		var payload []byte
 		if src.hasRaw() && src.rawLen != 0 {
-			need := int(src.rawLen)
-			if err := writer.reservePayload(int64(need)); err != nil {
-				return true, err
-			}
-			slabID, off, raw := writer.allocSpan(need)
-			copy(raw, owner.sliceAt(src.slabID, src.rawOff, src.rawLen))
-			sc := writer.dst.makeCell(kindNumber, true, slabID, off, src.rawLen)
-			sc.flags |= spoolFlagIsInt
-			sc.ival = src.ival
-			dstCol[outRow] = sc
-			continue
+			payload = owner.sliceAt(src.slabID, src.rawOff, src.rawLen)
+		} else {
+			payload = strconv.AppendInt(stackBuf[:0], src.ival, 10)
 		}
-		formatted := strconv.AppendInt(stackBuf[:0], src.ival, 10)
-		need := len(formatted)
-		if err := writer.reservePayload(int64(need)); err != nil {
+		if err := writer.reservePayload(int64(len(payload))); err != nil {
 			return true, err
 		}
-		slabID, off, raw := writer.allocSpan(need)
-		copy(raw, formatted)
-		sc := writer.dst.makeCell(kindNumber, true, slabID, off, uint32(need))
+		slabID, off, raw := writer.allocSpan(len(payload))
+		copy(raw, payload)
+		sc := writer.dst.makeCell(kindNumber, true, slabID, off, uint32(len(payload)))
 		sc.flags |= spoolFlagIsInt
 		sc.ival = src.ival
 		dstCol[outRow] = sc

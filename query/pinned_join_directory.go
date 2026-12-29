@@ -246,17 +246,14 @@ func (c *PinnedDimJoinCache) GetOrBuildScalars(
 	return t, false, nil
 }
 
-// InvalidateTable atomically removes every cached entry belonging to tableID.
-// Clears hot before swapping dir so once InvalidateTable returns no subsequent
-// Lookup can observe any stale generation for tableID.
-func (c *PinnedDimJoinCache) InvalidateTable(tableID uint64) int {
+func (c *PinnedDimJoinCache) invalidateMatching(match func(PinnedDimCacheKey) bool) int {
 	if c == nil {
 		return 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if h := c.hot.Load(); h != nil && h.key.TableID == tableID {
+	if h := c.hot.Load(); h != nil && match(h.key) {
 		c.hot.Store(nil)
 	}
 	cur := c.dir.Load()
@@ -265,7 +262,7 @@ func (c *PinnedDimJoinCache) InvalidateTable(tableID uint64) int {
 	}
 	keep := 0
 	for i := range cur.slots {
-		if cur.slots[i].table != nil && cur.slots[i].key.TableID != tableID {
+		if cur.slots[i].table != nil && !match(cur.slots[i].key) {
 			keep++
 		}
 	}
@@ -279,7 +276,7 @@ func (c *PinnedDimJoinCache) InvalidateTable(tableID uint64) int {
 		next := newPinnedDimDir(keep)
 		for i := range cur.slots {
 			s := cur.slots[i]
-			if s.table != nil && s.key.TableID != tableID {
+			if s.table != nil && !match(s.key) {
 				next.put(s)
 			}
 		}
@@ -287,80 +284,26 @@ func (c *PinnedDimJoinCache) InvalidateTable(tableID uint64) int {
 	}
 	c.invals.Add(uint64(removed))
 	return removed
+}
+
+// InvalidateTable atomically removes every cached entry belonging to tableID.
+// Clears hot before swapping dir so once InvalidateTable returns no subsequent
+// Lookup can observe any stale generation for tableID.
+func (c *PinnedDimJoinCache) InvalidateTable(tableID uint64) int {
+	return c.invalidateMatching(func(k PinnedDimCacheKey) bool { return k.TableID == tableID })
 }
 
 // InvalidateTableBefore atomically removes cached entries for tableID with
 // VisibleGen strictly less than minValidGen, preserving newer pinned snapshots.
 func (c *PinnedDimJoinCache) InvalidateTableBefore(tableID, minValidGen uint64) int {
-	if c == nil {
-		return 0
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if h := c.hot.Load(); h != nil && h.key.TableID == tableID && h.key.VisibleGen < minValidGen {
-		c.hot.Store(nil)
-	}
-	cur := c.dir.Load()
-	if cur == nil || cur.count == 0 {
-		return 0
-	}
-	keep := 0
-	for i := range cur.slots {
-		s := cur.slots[i]
-		if s.table != nil && !(s.key.TableID == tableID && s.key.VisibleGen < minValidGen) {
-			keep++
-		}
-	}
-	removed := cur.count - keep
-	if removed == 0 {
-		return 0
-	}
-	if keep == 0 {
-		c.dir.Store(nil)
-	} else {
-		next := newPinnedDimDir(keep)
-		for i := range cur.slots {
-			s := cur.slots[i]
-			if s.table != nil && !(s.key.TableID == tableID && s.key.VisibleGen < minValidGen) {
-				next.put(s)
-			}
-		}
-		c.dir.Store(next)
-	}
-	c.invals.Add(uint64(removed))
-	return removed
+	return c.invalidateMatching(func(k PinnedDimCacheKey) bool {
+		return k.TableID == tableID && k.VisibleGen < minValidGen
+	})
 }
 
 // InvalidateKey atomically removes a single (tableID, visibleGen, keyColMask) entry.
 func (c *PinnedDimJoinCache) InvalidateKey(key PinnedDimCacheKey) bool {
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if h := c.hot.Load(); h != nil && h.key == key {
-		c.hot.Store(nil)
-	}
-	cur := c.dir.Load()
-	if cur == nil || cur.get(key) == nil {
-		return false
-	}
-	if cur.count == 1 {
-		c.dir.Store(nil)
-	} else {
-		next := newPinnedDimDir(cur.count - 1)
-		for i := range cur.slots {
-			s := cur.slots[i]
-			if s.table != nil && s.key != key {
-				next.put(s)
-			}
-		}
-		c.dir.Store(next)
-	}
-	c.invals.Add(1)
-	return true
+	return c.invalidateMatching(func(k PinnedDimCacheKey) bool { return k == key }) > 0
 }
 
 // InvalidateAll atomically drops every cached dimension table.

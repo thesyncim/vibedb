@@ -253,17 +253,7 @@ func (p *plan) tryRunFileTinTopK(
 
 	// LIMIT 0 needs zero disk reads and zero scoring.
 	if spec.limit == 0 {
-		if err := e.Result.prepare(p, 0); err != nil {
-			return true, err
-		}
-		e.Result.tinScores = e.Result.tinScores[:0]
-		e.Result.tinScoresActive = true
-		e.Result.tinSkipOffset = 0
-		w.tinTopKPlan = p
-		stats.Workers = 1
-		stats.IndexBounded = true
-		e.Stats = stats
-		return true, nil
+		return e.tinFileScratch().finishEmptyTopK(e, p, stats)
 	}
 
 	need := spec.offset + spec.limit
@@ -277,20 +267,8 @@ func (p *plan) tryRunFileTinTopK(
 
 	q := w.matchQueries[spec.slot]
 	t := e.tinFileScratch()
-	t.work.heapWorkParent = &w.heapWorkBudget
-	t.work.heapWorkTextReserved = 0
-	t.work.cancel = e.Options.Cancel
-	t.work.eval.setWork(&w.heapWorkBudget)
-	t.work.eval.bindTo(nil)
-	t.work.eval.bindMarks(nil)
-	t.work.eval.bindMatches(w.matchQueries)
-	t.work.eval.bindCorrelations(w.correlations)
-	defer func() {
-		t.work.heapWorkParent = nil
-		t.work.eval.setWork(nil)
-		t.work.eval.bindCorrelations(nil)
-		t.work.cancel = nil
-	}()
+	t.bindWork(w, e.Options.Cancel)
+	defer t.unbindWork()
 
 	maxBatchBytes := max(n.batchBytes, n.memoryBytes/2)
 	if maxBatchBytes <= 0 {
@@ -349,14 +327,7 @@ func (p *plan) runFileTinTopKPure(
 	}
 
 	if len(hits) == 0 || (spec.offset > 0 && len(hits) <= spec.offset) {
-		e.Result.tinScores = e.Result.tinScores[:0]
-		e.Result.tinScoresActive = true
-		e.Result.tinSkipOffset = 0
-		w.tinTopKPlan = p
-		stats.Workers = 1
-		stats.IndexBounded = true
-		e.Stats = stats
-		return true, nil
+		return t.finishEmptyTopK(e, p, stats)
 	}
 
 	// When OFFSET > 0, skip hydrating rows strictly ahead of the offset tie
@@ -509,6 +480,135 @@ func (p *plan) runFileTinTopKResidual(
 	}
 }
 
+func (t *fileTinScratch) bindWork(w *Workspace, cancel *CancelFlag) {
+	t.work.heapWorkParent = &w.heapWorkBudget
+	t.work.heapWorkTextReserved = 0
+	t.work.cancel = cancel
+	t.work.eval.setWork(&w.heapWorkBudget)
+	t.work.eval.bindTo(nil)
+	t.work.eval.bindMarks(nil)
+	t.work.eval.bindMatches(w.matchQueries)
+	t.work.eval.bindCorrelations(w.correlations)
+}
+
+func (t *fileTinScratch) unbindWork() {
+	t.work.heapWorkParent = nil
+	t.work.eval.setWork(nil)
+	t.work.eval.bindCorrelations(nil)
+	t.work.cancel = nil
+}
+
+func (t *fileTinScratch) beginBatch(maxBytes int64) {
+	t.data = t.data[:0]
+	t.ends = t.ends[:0]
+	t.fetched = t.fetched[:0]
+	t.batchBytes = 0
+	t.maxBytes = maxBytes
+}
+
+func (t *fileTinScratch) finishEmptyTopK(e *Exec, p *plan, stats ExecStats) (bool, error) {
+	if err := e.Result.prepare(p, 0); err != nil {
+		return true, err
+	}
+	e.Result.tinScores = e.Result.tinScores[:0]
+	e.Result.tinScoresActive = true
+	e.Result.tinSkipOffset = 0
+	e.Workspace.tinTopKPlan = p
+	stats.Workers = 1
+	stats.IndexBounded = true
+	e.Stats = stats
+	return true, nil
+}
+
+func appendTinResultRow(
+	result *Result,
+	p *plan,
+	rowCells []Cell,
+	skipCol int,
+	rowPayload int64,
+	score float64,
+	payload *int64,
+) error {
+	nextPayload := saturatedBytes(*payload, rowPayload)
+	required, err := result.checkResultBudget(len(p.columns), result.RowCount+1, nextPayload)
+	if err != nil {
+		return err
+	}
+	result.resultBytesUsed = required
+	for col, cell := range rowCells {
+		if col == skipCol {
+			result.Columns[col].Cells = append(result.Columns[col].Cells, Cell{})
+		} else {
+			result.Columns[col].Cells = append(result.Columns[col].Cells, result.ownFileCell(cell))
+		}
+	}
+	*payload = nextPayload
+	result.RowCount++
+	result.tinScores = append(result.tinScores, score)
+	return nil
+}
+
+func (p *plan) emitFileTinRows(
+	result *Result,
+	t *fileTinScratch,
+	skipCol, matchSlot int,
+	evalResidual bool,
+	maxRows int,
+	payload *int64,
+	valueAt func(col, row int) scalar,
+	ctxValues [][]scalar,
+	rowIndex func(fr fileTinRow) int,
+) error {
+	w := &t.work
+	rowCells := resize(t.cells[:0], len(p.columns))
+	t.cells = rowCells
+	defer clear(rowCells)
+	emitted := 0
+	for at, fr := range t.fetched {
+		if emitted >= maxRows {
+			break
+		}
+		if err := w.cancel.checkpoint(at); err != nil {
+			return err
+		}
+		row := rowIndex(fr)
+		if evalResidual {
+			if !w.eval.evalResidualPred(p.where, matchSlot, -1, ctxValues, row) {
+				if err := w.eval.firstError(); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := w.eval.firstError(); err != nil {
+				return err
+			}
+		}
+		var rowPayload int64
+		for col, column := range p.columns {
+			if col == skipCol {
+				rowCells[col] = Cell{}
+				continue
+			}
+			val := scalar{kind: kindNull}
+			if column.value >= 0 {
+				val = valueAt(column.value, row)
+			}
+			cell := cellFromScalar(val)
+			add := resultCellPayloadBytes(cell)
+			if add < 0 || rowPayload > math.MaxInt64-add {
+				return result.resultByteBudgetError(result.RowCount+1, math.MaxInt64)
+			}
+			rowPayload += add
+			rowCells[col] = cell
+		}
+		if err := appendTinResultRow(result, p, rowCells, skipCol, rowPayload, fr.score, payload); err != nil {
+			return err
+		}
+		emitted++
+	}
+	return nil
+}
+
 // emitFileTinTopKBatch extracts columns for t.fetched (ordered by BM25 score),
 // evaluates any residual plan predicates (skipping the already-proven ==>
 // match slot), and appends up to maxRows surviving rows into result and
@@ -622,70 +722,17 @@ func (p *plan) emitFileTinRawBatch(
 		w.lateText = make([]byte, 0, growCap(cap(w.lateText), outNeed))
 	}
 
-	rowCells := resize(t.cells[:0], len(p.columns))
-	t.cells = rowCells
-	defer clear(rowCells)
-
-	emitted := 0
-	for at, fr := range t.fetched {
-		if emitted >= maxRows {
-			break
-		}
-		if err := w.cancel.checkpoint(at); err != nil {
-			return true, err
-		}
-		if evalResidual {
-			if !w.eval.evalResidualPred(p.where, matchSlot, -1, ctx.values, fr.idx) {
-				if err := w.eval.firstError(); err != nil {
-					return true, err
-				}
-				continue
+	if err := p.emitFileTinRows(result, t, skipCol, matchSlot, evalResidual, maxRows, payload,
+		func(valCol, row int) scalar {
+			if evalResidual && containsInt(p.filterCols, valCol) {
+				return ctx.values[valCol][row]
 			}
-			if err := w.eval.firstError(); err != nil {
-				return true, err
-			}
-		}
-		rowPayload := int64(0)
-		for col, column := range p.columns {
-			if col == skipCol {
-				rowCells[col] = Cell{}
-				continue
-			}
-			var value scalar
-			if column.value >= 0 {
-				if evalResidual && containsInt(p.filterCols, column.value) {
-					value = ctx.values[column.value][fr.idx]
-				} else {
-					value = classifyRawInto(w.raws[column.value][fr.idx], &w.lateText)
-				}
-			} else {
-				value = scalar{kind: kindNull}
-			}
-			cell := cellFromScalar(value)
-			add := resultCellPayloadBytes(cell)
-			if add < 0 || rowPayload > math.MaxInt64-add {
-				return true, result.resultByteBudgetError(result.RowCount+1, math.MaxInt64)
-			}
-			rowPayload += add
-			rowCells[col] = cell
-		}
-		nextPayload := saturatedBytes(*payload, rowPayload)
-		required, err := result.checkResultBudget(len(p.columns), result.RowCount+1, nextPayload)
-		if err != nil {
-			return true, err
-		}
-		result.resultBytesUsed = required
-		for col, cell := range rowCells {
-			if col == skipCol {
-				result.Columns[col].Cells = append(result.Columns[col].Cells, Cell{})
-			} else {
-				result.Columns[col].Cells = append(result.Columns[col].Cells, result.ownFileCell(cell))
-			}
-		}
-		*payload = nextPayload
-		result.RowCount++
-		result.tinScores = append(result.tinScores, fr.score)
-		emitted++
+			return classifyRawInto(w.raws[valCol][row], &w.lateText)
+		},
+		ctx.values,
+		func(fr fileTinRow) int { return fr.idx },
+	); err != nil {
+		return true, err
 	}
 	return true, nil
 }
@@ -719,66 +766,11 @@ func (p *plan) emitFileTinSegmentBatch(
 	if err := ctx.extract(p, nil, w); err != nil {
 		return err
 	}
-	rowCells := resize(t.cells[:0], len(p.columns))
-	t.cells = rowCells
-	defer clear(rowCells)
-
-	emitted := 0
-	for row, fr := range t.fetched {
-		if emitted >= maxRows {
-			break
-		}
-		if err := w.cancel.checkpoint(row); err != nil {
-			return err
-		}
-		if evalResidual {
-			if !w.eval.evalResidualPred(p.where, matchSlot, -1, ctx.values, row) {
-				if err := w.eval.firstError(); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := w.eval.firstError(); err != nil {
-				return err
-			}
-		}
-		rowPayload := int64(0)
-		for col, column := range p.columns {
-			if col == skipCol {
-				rowCells[col] = Cell{}
-				continue
-			}
-			value := scalar{kind: kindNull}
-			if column.value >= 0 {
-				value = ctx.values[column.value][row]
-			}
-			cell := cellFromScalar(value)
-			add := resultCellPayloadBytes(cell)
-			if add < 0 || rowPayload > math.MaxInt64-add {
-				return result.resultByteBudgetError(result.RowCount+1, math.MaxInt64)
-			}
-			rowPayload += add
-			rowCells[col] = cell
-		}
-		nextPayload := saturatedBytes(*payload, rowPayload)
-		required, err := result.checkResultBudget(len(p.columns), result.RowCount+1, nextPayload)
-		if err != nil {
-			return err
-		}
-		result.resultBytesUsed = required
-		for col, cell := range rowCells {
-			if col == skipCol {
-				result.Columns[col].Cells = append(result.Columns[col].Cells, Cell{})
-			} else {
-				result.Columns[col].Cells = append(result.Columns[col].Cells, result.ownFileCell(cell))
-			}
-		}
-		*payload = nextPayload
-		result.RowCount++
-		result.tinScores = append(result.tinScores, fr.score)
-		emitted++
-	}
-	return nil
+	return p.emitFileTinRows(result, t, skipCol, matchSlot, evalResidual, maxRows, payload,
+		func(valCol, row int) scalar { return ctx.values[valCol][row] },
+		ctx.values,
+		func(fr fileTinRow) int { return fr.arrival },
+	)
 }
 
 // evalResidualPred evaluates pd on row while treating any top-level predMatch

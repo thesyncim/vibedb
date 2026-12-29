@@ -416,32 +416,8 @@ func evalArrayQuantTri(root vibejson.Node, left scalar, op Op, isAll bool) tri {
 		if left.kind == kindNull {
 			return triUnknown
 		}
-		var right scalar
-		switch el.Kind() {
-		case document.Null:
-			sawUnknown = true
-			continue
-		case document.Bool:
-			bv, _ := el.Bool()
-			right = scalar{kind: kindBool, bval: bv}
-		case document.String:
-			if raw, clean := el.StringBytes(); clean {
-				right = scalar{kind: kindString, sval: byteview.String(raw)}
-			} else {
-				if scratch == nil {
-					scratch = make([]byte, 0, 64)
-				}
-				scratch, _ = el.AppendText(scratch[:0])
-				right = scalar{kind: kindString, sval: byteview.String(scratch)}
-			}
-		case document.Number:
-			raw := el.Raw().Bytes()
-			right = scalar{kind: kindNumber, num: raw}
-			if iv, err := strconv.ParseInt(byteview.String(raw), 10, 64); err == nil {
-				right.isInt = true
-				right.ival = iv
-			}
-		default:
+		right, ok := decodeArrayElemScalar(el, &scratch)
+		if !ok {
 			sawUnknown = true
 			continue
 		}
@@ -544,46 +520,15 @@ func appendGoValueJSON(dst []byte, v any) ([]byte, error) {
 		}
 		return append(dst, string(*x)...), nil
 	case string:
-		return appendQueryJSONQuoted(dst, x), nil
+		return appendJSONString(dst, x), nil
 	case *string:
 		if x == nil {
 			return append(dst, "null"...), nil
 		}
-		return appendQueryJSONQuoted(dst, *x), nil
+		return appendJSONString(dst, *x), nil
 	case []byte:
-		return appendQueryJSONQuoted(dst, byteview.String(x)), nil
+		return appendJSONString(dst, byteview.String(x)), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported ARRAY[...] element type %T", ErrParameterType, v)
 	}
-}
-
-func appendQueryJSONQuoted(dst []byte, s string) []byte {
-	const hexDigits = "0123456789abcdef"
-	dst = append(dst, '"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case '"':
-			dst = append(dst, '\\', '"')
-		case '\\':
-			dst = append(dst, '\\', '\\')
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			if c < 0x20 {
-				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
-			} else {
-				dst = append(dst, c)
-			}
-		}
-	}
-	return append(dst, '"')
 }

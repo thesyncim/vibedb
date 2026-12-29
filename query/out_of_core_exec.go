@@ -273,40 +273,10 @@ type oocSpillWriteScratch struct {
 // WriteBlock encodes raw as a VQS1 block (LZ4 if smaller, else raw) protected
 // by header and body Castagnoli CRC32C checksums, and appends it to f.
 func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
-	if uint64(len(raw)) > oocMaxSpillBlockBytes {
-		return ErrOOCSpillCorrupt
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.removed || f.file == nil {
-		return ErrOOCClosed
-	}
-
-	codec := vqs1CodecRaw
-	payload := raw
-	if len(raw) >= 64 {
-		bound := lz4.CompressBlockBound(len(raw))
-		if cap(f.compBuf) < bound {
-			f.compBuf = make([]byte, bound)
-		} else {
-			f.compBuf = f.compBuf[:bound]
-		}
-		if f.comp == nil {
-			f.comp = new(lz4.Compressor)
-		}
-		n, err := f.comp.CompressBlock(raw, f.compBuf)
-		if err == nil && n > 0 && n < len(raw) {
-			codec = vqs1CodecLZ4
-			payload = f.compBuf[:n]
-		}
-	}
-	return f.writeBlockPayloadLocked(kind, codec, rows, uint32(len(raw)), payload)
+	return f.writeBlockScratch(kind, rows, raw, nil)
 }
 
 func (f *OOCSpillFile) writeBlockScratch(kind uint8, rows uint32, raw []byte, ws *oocSpillWriteScratch) error {
-	if ws == nil {
-		return f.WriteBlock(kind, rows, raw)
-	}
 	if uint64(len(raw)) > oocMaxSpillBlockBytes {
 		return ErrOOCSpillCorrupt
 	}
@@ -319,16 +289,27 @@ func (f *OOCSpillFile) writeBlockScratch(kind uint8, rows uint32, raw []byte, ws
 	codec := vqs1CodecRaw
 	payload := raw
 	if len(raw) >= 64 {
-		bound := lz4.CompressBlockBound(len(raw))
-		if cap(ws.compBuf) < bound {
-			ws.compBuf = make([]byte, bound)
+		var comp *lz4.Compressor
+		buf := &f.compBuf
+		if ws != nil {
+			comp = &ws.comp
+			buf = &ws.compBuf
 		} else {
-			ws.compBuf = ws.compBuf[:bound]
+			if f.comp == nil {
+				f.comp = new(lz4.Compressor)
+			}
+			comp = f.comp
 		}
-		n, err := ws.comp.CompressBlock(raw, ws.compBuf)
+		bound := lz4.CompressBlockBound(len(raw))
+		if cap(*buf) < bound {
+			*buf = make([]byte, bound)
+		} else {
+			*buf = (*buf)[:bound]
+		}
+		n, err := comp.CompressBlock(raw, *buf)
 		if err == nil && n > 0 && n < len(raw) {
 			codec = vqs1CodecLZ4
-			payload = ws.compBuf[:n]
+			payload = (*buf)[:n]
 		}
 	}
 	return f.writeBlockPayloadLocked(kind, codec, rows, uint32(len(raw)), payload)

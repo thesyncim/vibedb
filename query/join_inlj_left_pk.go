@@ -2,7 +2,6 @@ package query
 
 import (
 	"errors"
-	"slices"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -185,6 +184,114 @@ func trimSlash(s string) string {
 		return s[1:]
 	}
 	return s
+}
+
+func (j *statementRelationJoin) addFusedConst(
+	op sqlast.Operand, args []any, consts []JoinKeyValue, cTexts [][64]byte, nConst *int,
+) (int, bool) {
+	val, known, vErr := j.joinOperand(op, args)
+	if vErr != nil || !known || val.kind == kindNull || *nConst >= len(consts) {
+		return -1, false
+	}
+	idx := *nConst
+	if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
+		if len(val.num) > len(cTexts[idx]) {
+			return -1, false
+		}
+		n := copy(cTexts[idx][:], val.num)
+		val.num = cTexts[idx][:n]
+	}
+	kv := scalarToJoinKeyValue(val)
+	if kv.Kind != TypeBool && kv.Kind != TypeString && (kv.Kind != TypeNumber || !kv.IsInt) {
+		return -1, false
+	}
+	consts[idx] = kv
+	*nConst++
+	return idx, true
+}
+
+func (j *statementRelationJoin) findFusedConstForEq(
+	eqs []inljLocalEq, key string, args []any, consts []JoinKeyValue, cTexts [][64]byte, nConst *int,
+) (int, bool) {
+	for _, eq := range eqs {
+		if trimSlash(eq.path) == key {
+			return j.addFusedConst(eq.operand, args, consts, cTexts, nConst)
+		}
+	}
+	return -1, false
+}
+
+func (j *statementRelationJoin) bindFusedIndexKey(
+	match inljIndexMatch,
+	aOpIdx, bOpIdx int,
+	stage *relationJoinStage,
+	aEqs, bEqs []inljLocalEq,
+	args []any,
+	aProjKeys *[]string,
+	consts []JoinKeyValue,
+	cTexts [][64]byte,
+	nConst *int,
+	dst *[store.MaxIndexColumns]inljLeftPKKeySpec,
+) bool {
+	for c := range match.arity {
+		src := match.sources[c]
+		if src.kind == inljKeyFromOperand {
+			ci, cok := j.addFusedConst(src.operand, args, consts, cTexts, nConst)
+			if !cok {
+				return false
+			}
+			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: match.index.Columns[c]}
+			continue
+		}
+		jk := stage.ref.On.Keys[src.joinIdx].Left
+		if jk == nil || jk.Source != aOpIdx || len(jk.Segments) != 1 || jk.Segments[0].IsIndex {
+			return false
+		}
+		colKey := jk.Segments[0].Key
+		if ci, okC := j.findFusedConstForEq(aEqs, colKey, args, consts, cTexts, nConst); okC {
+			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: match.index.Columns[c]}
+			continue
+		}
+		if ci, okC := j.findFusedConstForEq(bEqs, trimSlash(match.index.Columns[c]), args, consts, cTexts, nConst); okC {
+			dst[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: match.index.Columns[c]}
+			continue
+		}
+		var col int
+		var ok bool
+		*aProjKeys, col, ok = addUniqueKey(*aProjKeys, colKey)
+		if !ok {
+			return false
+		}
+		dst[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: match.index.Columns[c]}
+	}
+	_ = bOpIdx
+	return true
+}
+
+func (j *statementRelationJoin) bindFusedAKeys(
+	matchA inljIndexMatch,
+	args []any,
+	aKeys []JoinKeyValue,
+	aText [][64]byte,
+) (bool, error) {
+	for c := range matchA.arity {
+		val, known, vErr := j.joinOperand(matchA.sources[c].operand, args)
+		if vErr != nil {
+			return false, vErr
+		}
+		if !known || val.kind == kindNull {
+			return false, nil
+		}
+		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
+			if len(val.num) > len(aText[c]) {
+				return false, nil
+			}
+			n := copy(aText[c][:], val.num)
+			val.num = aText[c][:n]
+		}
+		aKeys[c] = scalarToJoinKeyValue(val)
+	}
+	return true, nil
 }
 
 func (j *statementRelationJoin) tryRunFused3WayLeftPK(
@@ -379,37 +486,10 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	fs.cancel = parent.Options.Cancel
 
 	addConst := func(op sqlast.Operand) (int, bool) {
-		val, known, vErr := j.joinOperand(op, args)
-		if vErr != nil || !known || val.kind == kindNull {
-			return -1, false
-		}
-		if fs.nConst >= len(fs.consts) {
-			return -1, false
-		}
-		idx := fs.nConst
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) > len(fs.cTexts[idx]) {
-				return -1, false
-			}
-			n := copy(fs.cTexts[idx][:], val.num)
-			val.num = fs.cTexts[idx][:n]
-		}
-		kv := scalarToJoinKeyValue(val)
-		if kv.Kind != TypeBool && kv.Kind != TypeString && (kv.Kind != TypeNumber || !kv.IsInt) {
-			return -1, false
-		}
-		fs.consts[idx] = kv
-		fs.nConst++
-		return idx, true
+		return j.addFusedConst(op, args, fs.consts[:], fs.cTexts[:], &fs.nConst)
 	}
-
 	findConstForEq := func(eqs []inljLocalEq, key string) (int, bool) {
-		for _, eq := range eqs {
-			if trimSlash(eq.path) == key {
-				return addConst(eq.operand)
-			}
-		}
-		return -1, false
+		return j.findFusedConstForEq(eqs, key, args, fs.consts[:], fs.cTexts[:], &fs.nConst)
 	}
 
 	var plan inljLeftPKPlan
@@ -444,35 +524,10 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		}
 		plan.aFastPreds[i].colIdx = col
 	}
-	for c := range matchB.arity {
-		src := matchB.sources[c]
-		if src.kind == inljKeyFromOperand {
-			ci, cok := addConst(src.operand)
-			if !cok {
-				return Source{}, false, nil
-			}
-			plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: matchB.index.Columns[c]}
-			continue
-		}
-		jk := stage0.ref.On.Keys[src.joinIdx].Left
-		if jk == nil || jk.Source != aOpIdx || len(jk.Segments) != 1 || jk.Segments[0].IsIndex {
-			return Source{}, false, nil
-		}
-		colKey := jk.Segments[0].Key
-		if ci, okC := findConstForEq(st.operandFilters[aOpIdx].eqs, colKey); okC {
-			plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: matchB.index.Columns[c]}
-			continue
-		}
-		if ci, okC := findConstForEq(st.operandFilters[bOpIdx].eqs, trimSlash(matchB.index.Columns[c])); okC {
-			plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyConst, idx: ci, colKey: matchB.index.Columns[c]}
-			continue
-		}
-		var col int
-		aProjKeys, col, ok = addUniqueKey(aProjKeys, colKey)
-		if !ok {
-			return Source{}, false, nil
-		}
-		plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: matchB.index.Columns[c]}
+	if !j.bindFusedIndexKey(matchB, aOpIdx, bOpIdx, stage0,
+		st.operandFilters[aOpIdx].eqs, st.operandFilters[bOpIdx].eqs,
+		args, &aProjKeys, fs.consts[:], fs.cTexts[:], &fs.nConst, &plan.bKeySpecs) {
+		return Source{}, false, nil
 	}
 
 	// A row of B has the key it was found by, so its key columns are not read.
@@ -583,9 +638,9 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	fs.aProjKeysBuf = aProjKeys
 	fs.bProjKeysBuf = bProjKeys
 
-	aOut, okAO := owner.collectLeftPKOperandKeys(j, aOpIdx, fs.aOutKeysBuf[:0])
-	bOut, okBO := owner.collectLeftPKOperandKeys(j, bOpIdx, fs.bOutKeysBuf[:0])
-	cOut, okCO := owner.collectLeftPKOperandKeys(j, cOpIdx, fs.cOutKeysBuf[:0])
+	aOut, okAO := appendOperandProjectedKeys(fs.aOutKeysBuf[:0], owner, j, -1, aOpIdx)
+	bOut, okBO := appendOperandProjectedKeys(fs.bOutKeysBuf[:0], owner, j, -1, bOpIdx)
+	cOut, okCO := appendOperandProjectedKeys(fs.cOutKeysBuf[:0], owner, j, -1, cOpIdx)
 	fs.aOutKeysBuf = aOut
 	fs.bOutKeysBuf = bOut
 	fs.cOutKeysBuf = cOut
@@ -655,22 +710,10 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		}
 	}
 
-	for c := range matchA.arity {
-		val, known, vErr := j.joinOperand(matchA.sources[c].operand, args)
-		if vErr != nil {
-			return Source{}, false, vErr
-		}
-		if !known || val.kind == kindNull {
-			return Source{}, false, nil
-		}
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) > len(fs.aText[c]) {
-				return Source{}, false, nil
-			}
-			n := copy(fs.aText[c][:], val.num)
-			val.num = fs.aText[c][:n]
-		}
-		fs.aKeys[c] = scalarToJoinKeyValue(val)
+	if okA, errA := j.bindFusedAKeys(matchA, args, fs.aKeys[:], fs.aText[:]); errA != nil {
+		return Source{}, false, errA
+	} else if !okA {
+		return Source{}, false, nil
 	}
 
 	fs.plan = plan
@@ -701,21 +744,13 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	if err := out.beginGrow(0, len(j.operands)); err != nil {
 		return Source{}, false, err
 	}
-	opA := &j.operands[aOpIdx]
-	opB := &j.operands[bOpIdx]
-	opC := &j.operands[cOpIdx]
-	opA.spool.reset()
-	opB.spool.reset()
-	opC.spool.reset()
-	opA.active, opB.active, opC.active = 0, 0, 0
-	if err := opA.spool.beginGrow(0, 1); err != nil {
-		return Source{}, false, err
-	}
-	if err := opB.spool.beginGrow(0, 1); err != nil {
-		return Source{}, false, err
-	}
-	if err := opC.spool.beginGrow(0, 1); err != nil {
-		return Source{}, false, err
+	opA, opB, opC := &j.operands[aOpIdx], &j.operands[bOpIdx], &j.operands[cOpIdx]
+	for _, op := range []*relationJoinOperand{opA, opB, opC} {
+		op.spool.reset()
+		op.active = 0
+		if err := op.spool.beginGrow(0, 1); err != nil {
+			return Source{}, false, err
+		}
 	}
 
 	colA := j.sources[aOpIdx].offset
@@ -806,129 +841,4 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	j.final = out
 	j.publishStats(out)
 	return out.source(), true, nil
-}
-
-type leftPKKeyCollector struct {
-	opIdx int
-	keys  []string
-}
-
-func (c *leftPKKeyCollector) addKey(p *sqlast.PathExpr) bool {
-	if p == nil {
-		return true
-	}
-	if p.MergedUsing != 0 {
-		return false
-	}
-	if p.Source != c.opIdx {
-		return true
-	}
-	if len(p.Segments) != 1 || p.Segments[0].IsIndex || p.Segments[0].Key == "" {
-		return false
-	}
-	name := p.Segments[0].Key
-	for _, k := range c.keys {
-		if k == name {
-			return true
-		}
-	}
-	c.keys = append(c.keys, name)
-	return len(c.keys) <= MaxProjectedJoinFields
-}
-
-func (c *leftPKKeyCollector) walkScalar(sc *sqlast.ScalarExpr) bool {
-	if sc == nil {
-		return true
-	}
-	if sc.Subquery() != nil {
-		return false
-	}
-	if !c.addKey(sc.Path) || !c.walkScalar(sc.Left) || !c.walkScalar(sc.Right) || !c.walkScalar(sc.Else) {
-		return false
-	}
-	for i := range sc.Whens {
-		if !c.walkScalar(sc.Whens[i].Match) || !c.walkScalar(sc.Whens[i].Result) || !c.walkExpr(sc.Whens[i].Predicate) {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *leftPKKeyCollector) walkExpr(e *sqlast.Expr) bool {
-	if e == nil {
-		return true
-	}
-	if e.Subquery != nil {
-		return false
-	}
-	if !c.addKey(e.Path) || !c.addKey(e.RightPath) || !c.walkScalar(e.ScalarLeft) || !c.walkScalar(e.ScalarRight) {
-		return false
-	}
-	for _, k := range e.Kids {
-		if !c.walkExpr(k) {
-			return false
-		}
-	}
-	return true
-}
-
-// collectLeftPKOperandKeys mirrors collectOperandProjectedKeys(..., stageIdx=-1)
-// while reusing dst to avoid per-execution slice allocations.
-func (owner *Statement) collectLeftPKOperandKeys(
-	j *statementRelationJoin,
-	opIdx int,
-	dst []string,
-) ([]string, bool) {
-	if owner == nil || owner.tree == nil || j == nil {
-		return dst, false
-	}
-	tree := owner.tree
-	if tree.Set != nil || owner.window() != nil || owner.distinctOn != nil || owner.extAgg != nil {
-		return dst, false
-	}
-	c := leftPKKeyCollector{opIdx: opIdx, keys: dst[:0]}
-	for i := range tree.Columns {
-		col := &tree.Columns[i]
-		if col.Window != nil || col.AggFilter != nil || len(col.AggOrder) > 0 {
-			return c.keys, false
-		}
-		if !c.addKey(col.Path) || !c.walkScalar(col.Scalar) {
-			return c.keys, false
-		}
-	}
-	if !c.walkExpr(tree.Where) || !c.walkExpr(tree.Having) {
-		return c.keys, false
-	}
-	for _, g := range tree.GroupBy {
-		if !c.addKey(g) {
-			return c.keys, false
-		}
-	}
-	for i := range tree.OrderBy {
-		if !c.addKey(tree.OrderBy[i].Path) || !c.walkScalar(tree.OrderBy[i].Scalar) {
-			return c.keys, false
-		}
-	}
-	reordered := j.execPlan != nil && len(j.execPlan.stages) > 0
-	for s := range j.stages {
-		st := &j.stages[s]
-		if reordered && s < len(j.execPlan.stages) {
-			st = &j.execPlan.stages[s]
-		}
-		if len(st.using) > 0 {
-			return c.keys, false
-		}
-		if st.ref.On != nil {
-			for k := range st.ref.On.Keys {
-				if !c.addKey(st.ref.On.Keys[k].Left) || !c.addKey(st.ref.On.Keys[k].Right) {
-					return c.keys, false
-				}
-			}
-			if !c.walkExpr(st.ref.On.Expr) {
-				return c.keys, false
-			}
-		}
-	}
-	slices.Sort(c.keys)
-	return c.keys, true
 }

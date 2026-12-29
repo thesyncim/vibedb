@@ -286,6 +286,33 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 	return s.joinBatch()
 }
 
+func evalFusedFastLocalPreds(vals []JoinProjectedValue, fast []inljFastLocalPred) (keep, supported bool) {
+	for _, fp := range fast {
+		v := vals[fp.colIdx]
+		switch fp.kind {
+		case inljFastLocalIsNull:
+			if !v.Missing && v.Kind != TypeNull {
+				return false, true
+			}
+		case inljFastLocalEqInt:
+			if v.Missing || v.Kind != TypeNumber || v.Int64 != fp.ival {
+				return false, true
+			}
+		case inljFastLocalEqStr:
+			if v.Missing || v.Kind != TypeString || byteview.String(v.Text) != fp.sval {
+				return false, true
+			}
+		case inljFastLocalEqBool:
+			if v.Missing || v.Kind != TypeBool || v.Bool != fp.bval {
+				return false, true
+			}
+		default:
+			return false, false
+		}
+	}
+	return true, true
+}
+
 // joinBatch joins the gathered rows of A with B and C, and offers the results
 // to the heap.
 func (s *inljFused3WayLeftPKState) joinBatch() error {
@@ -321,33 +348,10 @@ func (s *inljFused3WayLeftPKState) joinBatch() error {
 		bVals := s.bVals[i*len(bProj) : (i+1)*len(bProj)]
 
 		// 4. Check B fast local predicates.
-		keepB := true
-		for _, fp := range bFast {
-			v := bVals[fp.colIdx]
-			switch fp.kind {
-			case inljFastLocalIsNull:
-				if !v.Missing && v.Kind != TypeNull {
-					keepB = false
-				}
-			case inljFastLocalEqInt:
-				if v.Missing || v.Kind != TypeNumber || v.Int64 != fp.ival {
-					keepB = false
-				}
-			case inljFastLocalEqStr:
-				if v.Missing || v.Kind != TypeString || byteview.String(v.Text) != fp.sval {
-					keepB = false
-				}
-			case inljFastLocalEqBool:
-				if v.Missing || v.Kind != TypeBool || v.Bool != fp.bval {
-					keepB = false
-				}
-			default:
-				s.declined = true
-				return errFusedLeftPKDeclined
-			}
-			if !keepB {
-				break
-			}
+		keepB, ok := evalFusedFastLocalPreds(bVals, bFast)
+		if !ok {
+			s.declined = true
+			return errFusedLeftPKDeclined
 		}
 		if !keepB {
 			continue

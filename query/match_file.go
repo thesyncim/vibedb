@@ -32,6 +32,36 @@ import (
 // nodes are never touched, so a nil inner snapshot (a cataloged table
 // with no backing file) only errors when its plan actually declares full
 // text.
+func resolveTinBuild(path string, resolve func(string) (*durable.TinBuild, error)) (*durable.TinBuild, error) {
+	build, err := resolve(path)
+	if err != nil {
+		if errors.Is(err, store.ErrIndexNotFound) {
+			return nil, fmt.Errorf(
+				"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
+				path,
+			)
+		}
+		return nil, err
+	}
+	if !build.Ready() {
+		return nil, fmt.Errorf(
+			"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
+			path,
+		)
+	}
+	return build, nil
+}
+
+func (w *Workspace) resetFileMatchBindings() {
+	w.matchQueries = w.matchQueries[:0]
+	w.matchTinBuilds = w.matchTinBuilds[:0]
+	w.matchTinRouter = nil
+	w.matchIndexes = w.matchIndexes[:0]
+	w.matchShards = w.matchShards[:0]
+	w.matchPatterns = w.matchPatterns[:0]
+	w.eval.bindMatches(nil)
+}
+
 func (pd *compiledPredicate) bindFileMatches(
 	owner *plan,
 	snapshot *durable.Snapshot,
@@ -54,21 +84,9 @@ func (pd *compiledPredicate) bindFileMatches(
 				path,
 			)
 		}
-		build, err := snapshot.TinBuildForPath(path)
+		build, err := resolveTinBuild(path, snapshot.TinBuildForPath)
 		if err != nil {
-			if errors.Is(err, store.ErrIndexNotFound) {
-				return fmt.Errorf(
-					"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
-					path,
-				)
-			}
 			return err
-		}
-		if !build.Ready() {
-			return fmt.Errorf(
-				"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
-				path,
-			)
 		}
 		router := snapshot.PrimaryRouter()
 		gen := snapshot.Generation()
@@ -120,31 +138,13 @@ func (p *plan) bindFileMatchTree(
 	if err := p.where.bindFileMatches(p, snapshot, queries, builds, cache); err != nil {
 		return err
 	}
-	for i := range p.joins {
-		inner, ok := catalog.Table(p.joins[i].collection)
+	return p.bindMatchSubplans(func(collection string, inner *plan) error {
+		snap, ok := catalog.Table(collection)
 		if !ok {
-			return fmt.Errorf(
-				"query: join: table %q is not in the database snapshot",
-				p.joins[i].collection,
-			)
+			return fmt.Errorf("query: table %q is not in the database snapshot", collection)
 		}
-		if err := p.joins[i].inner.bindFileMatchTree(inner, catalog, queries, builds, cache); err != nil {
-			return err
-		}
-	}
-	for i := range p.marks {
-		inner, ok := catalog.Table(p.marks[i].collection)
-		if !ok {
-			return fmt.Errorf(
-				"query: correlated subquery: table %q is not in the database snapshot",
-				p.marks[i].collection,
-			)
-		}
-		if err := p.marks[i].inner.bindFileMatchTree(inner, catalog, queries, builds, cache); err != nil {
-			return err
-		}
-	}
-	return nil
+		return inner.bindFileMatchTree(snap, catalog, queries, builds, cache)
+	})
 }
 
 // fileTinResolver resolves the generation-pinned tin build for one durable
@@ -185,13 +185,7 @@ func (p *plan) bindFileMatchesCached(
 	catalog durable.DatabaseSnapshot,
 ) error {
 	if p.matchCount == 0 {
-		w.matchQueries = w.matchQueries[:0]
-		w.matchTinBuilds = w.matchTinBuilds[:0]
-		w.matchTinRouter = nil
-		w.matchIndexes = w.matchIndexes[:0]
-		w.matchShards = w.matchShards[:0]
-		w.matchPatterns = w.matchPatterns[:0]
-		w.eval.bindMatches(nil)
+		w.resetFileMatchBindings()
 		return nil
 	}
 	if snapshot == nil {
@@ -244,13 +238,7 @@ func (p *plan) bindFileOverlayMatches(
 	overlay FileOverlay,
 ) error {
 	if p.matchCount == 0 {
-		w.matchQueries = w.matchQueries[:0]
-		w.matchTinBuilds = w.matchTinBuilds[:0]
-		w.matchTinRouter = nil
-		w.matchIndexes = w.matchIndexes[:0]
-		w.matchShards = w.matchShards[:0]
-		w.matchPatterns = w.matchPatterns[:0]
-		w.eval.bindMatches(nil)
+		w.resetFileMatchBindings()
 		return nil
 	}
 	if snapshot == nil {
@@ -320,21 +308,9 @@ func (pd *compiledPredicate) bindFileMatchesWithOverlay(
 			return fmt.Errorf("query: ==> node names an uncompiled path or slot")
 		}
 		path := owner.valuePaths[pd.col].indexPath()
-		build, err := resolve(path)
+		build, err := resolveTinBuild(path, resolve)
 		if err != nil {
-			if errors.Is(err, store.ErrIndexNotFound) {
-				return fmt.Errorf(
-					"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
-					path,
-				)
-			}
 			return err
-		}
-		if !build.Ready() {
-			return fmt.Errorf(
-				"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
-				path,
-			)
 		}
 		var extra *tin.Index
 		if stagedByPath != nil {

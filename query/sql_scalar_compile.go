@@ -182,7 +182,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			}
 			argNodes[i] = compiledArg
 		}
-		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
+		compiledRegex := r.precompileRegexFunc(expr.Value.Text, argNodes, false)
 		switch expr.Value.Text {
 		case "graph_edges", "graph_path", "graph_cost", "graph_distance", "graph_reachable", "graph_node_count":
 			want := 2
@@ -273,50 +273,42 @@ func regexFuncArgPositions(funcName string, argc int) (patIdx, flagsIdx int, ok 
 	return -1, -1, false
 }
 
-func (r *statementScalar) precompileLiteralRegexFunc(funcName string, argNodes []int32) *compiledPGRegexp {
-	patPos, flagsPos, ok := regexFuncArgPositions(funcName, len(argNodes))
-	if !ok {
-		return nil
+func (r *statementScalar) regexArgString(idx int32, bound bool) (string, bool) {
+	n := &r.nodes[idx]
+	if n.kind != statementScalarLiteral {
+		return "", false
 	}
-	patNode := &r.nodes[argNodes[patPos]]
-	if patNode.kind != statementScalarLiteral || patNode.operand.Kind != sqlast.OperandString {
-		return nil
-	}
-	flags := ""
-	if flagsPos >= 0 {
-		flagsNode := &r.nodes[argNodes[flagsPos]]
-		if flagsNode.kind != statementScalarLiteral || flagsNode.operand.Kind != sqlast.OperandString {
-			return nil
+	if bound {
+		if !n.known || n.bound.kind != kindString {
+			return "", false
 		}
-		flags = flagsNode.operand.Text
+		return n.bound.sval, true
 	}
-	cr, err := cachedCompiledPGRegexp(patNode.operand.Text, flags)
-	if err != nil {
-		// Defer invalid-pattern errors until runtime so dead CASE arms,
-		// filtered rows, and strict NULL propagation retain exact SQL semantics.
-		return nil
+	if n.operand.Kind != sqlast.OperandString {
+		return "", false
 	}
-	return cr
+	return n.operand.Text, true
 }
 
-func (r *statementScalar) precompileBoundRegexFunc(funcName string, argNodes []int32) *compiledPGRegexp {
+func (r *statementScalar) precompileRegexFunc(funcName string, argNodes []int32, bound bool) *compiledPGRegexp {
 	patPos, flagsPos, ok := regexFuncArgPositions(funcName, len(argNodes))
 	if !ok {
 		return nil
 	}
-	patNode := &r.nodes[argNodes[patPos]]
-	if patNode.kind != statementScalarLiteral || !patNode.known || patNode.bound.kind != kindString {
+	pat, ok := r.regexArgString(argNodes[patPos], bound)
+	if !ok {
 		return nil
 	}
 	flags := ""
 	if flagsPos >= 0 {
-		flagsNode := &r.nodes[argNodes[flagsPos]]
-		if flagsNode.kind != statementScalarLiteral || !flagsNode.known || flagsNode.bound.kind != kindString {
+		flags, ok = r.regexArgString(argNodes[flagsPos], bound)
+		if !ok {
 			return nil
 		}
-		flags = flagsNode.bound.sval
 	}
-	cr, err := cachedCompiledPGRegexp(patNode.bound.sval, flags)
+	// Defer invalid-pattern errors until runtime so dead CASE arms,
+	// filtered rows, and strict NULL propagation retain exact SQL semantics.
+	cr, err := cachedCompiledPGRegexp(pat, flags)
 	if err != nil {
 		return nil
 	}
@@ -522,12 +514,42 @@ func (r *statementScalar) ownsWhere(expr *sqlast.Expr) bool {
 	return exprHasScalar(expr)
 }
 
+func (node *statementScalarNode) bindArrayParam(comp *compiler, args []any, checkRange bool) error {
+	var rawArg any
+	switch node.operand.Kind {
+	case sqlast.OperandParam:
+		if checkRange && (node.operand.Ordinal < 0 || node.operand.Ordinal >= len(args)) {
+			return fmt.Errorf("query: ON placeholder ordinal is out of range")
+		}
+		rawArg = args[node.operand.Ordinal]
+	case sqlast.OperandString:
+		rawArg = node.operand.Text
+	case sqlast.OperandNull:
+		node.boundArray = node.boundArray[:0]
+		node.boundArrayHasNull = false
+		node.boundArrayIsNull = true
+		node.known = false
+		return nil
+	default:
+		return fmt.Errorf("%w: ANY/ALL array operand must be an array parameter or literal", ErrParameterType)
+	}
+	parsed, hasNull, isNull, err := parseArrayParamScalars(node.boundArray, comp, rawArg)
+	if err != nil {
+		return err
+	}
+	node.boundArray = parsed
+	node.boundArrayHasNull = hasNull
+	node.boundArrayIsNull = isNull
+	node.known = !isNull
+	return nil
+}
+
 func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 	for i := range r.nodes {
 		node := &r.nodes[i]
 		if node.kind == statementScalarFunc {
 			if node.compiledRegex == nil {
-				node.boundRegex = r.precompileBoundRegexFunc(node.funcName, node.funcArgs)
+				node.boundRegex = r.precompileRegexFunc(node.funcName, node.funcArgs, true)
 			}
 			continue
 		}
@@ -542,29 +564,9 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 				node.known = true
 				continue
 			}
-			var rawArg any
-			switch node.operand.Kind {
-			case sqlast.OperandParam:
-				rawArg = args[node.operand.Ordinal]
-			case sqlast.OperandString:
-				rawArg = node.operand.Text
-			case sqlast.OperandNull:
-				node.boundArray = node.boundArray[:0]
-				node.boundArrayHasNull = false
-				node.boundArrayIsNull = true
-				node.known = false
-				continue
-			default:
-				return fmt.Errorf("%w: ANY/ALL array operand must be an array parameter or literal", ErrParameterType)
-			}
-			parsed, hasNull, isNull, err := parseArrayParamScalars(node.boundArray, &s.c, rawArg)
-			if err != nil {
+			if err := node.bindArrayParam(&s.c, args, false); err != nil {
 				return err
 			}
-			node.boundArray = parsed
-			node.boundArrayHasNull = hasNull
-			node.boundArrayIsNull = isNull
-			node.known = !isNull
 			continue
 		}
 		value, known, err := s.operand(node.operand, args)
@@ -647,6 +649,66 @@ func (r *statementScalar) hasLiveDependency(candidate *statementScalarDependency
 	return false
 }
 
+func (r *statementScalar) binaryCaseDomain(root int32, node *statementScalarNode, checkModuloSQLType bool) scalarCaseDomain {
+	switch node.op {
+	case sqlast.ScalarConcat:
+		if r.nodeDomain(root) == caseDomainText {
+			return caseDomainText
+		}
+		return caseDomainDynamic
+	case sqlast.ScalarSubscript:
+		return caseDomainDynamic
+	case sqlast.ScalarTSMatch, sqlast.ScalarOverlaps:
+		return caseDomainBoolean
+	case sqlast.ScalarModulo:
+		if checkModuloSQLType && node.sqlType.IsNumeric() {
+			return caseDomainNumeric
+		}
+		ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+		if ld == caseDomainText || rd == caseDomainText {
+			return caseDomainBoolean
+		}
+		if ld == caseDomainNumeric || rd == caseDomainNumeric {
+			return caseDomainNumeric
+		}
+		return caseDomainDynamic
+	case sqlast.ScalarSubtract:
+		switch r.nodeDomain(root) {
+		case caseDomainNumeric:
+			return caseDomainNumeric
+		case caseDomainText:
+			return caseDomainText
+		default:
+			return caseDomainDynamic
+		}
+	case sqlast.ScalarAdd:
+		if r.nodeDomain(root) == caseDomainText {
+			return caseDomainText
+		}
+		return caseDomainNumeric
+	case sqlast.ScalarMultiply, sqlast.ScalarDivide:
+		if node.isInterval {
+			return caseDomainText
+		}
+		return caseDomainNumeric
+	default:
+		return caseDomainNumeric
+	}
+}
+
+func castCaseDomain(node *statementScalarNode) scalarCaseDomain {
+	switch node.cast {
+	case sqlast.ScalarCastText, sqlast.ScalarCastVector:
+		return caseDomainText
+	case sqlast.ScalarCastBoolean:
+		return caseDomainBoolean
+	case sqlast.ScalarCastNumeric:
+		return caseDomainNumeric
+	default:
+		return caseDomainDynamic
+	}
+}
+
 func (r *statementScalar) nodeType(root int32) ValueType {
 	if root < 0 || int(root) >= len(r.nodes) {
 		return TypeAny
@@ -674,69 +736,14 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 		}
 	case statementScalarNull:
 		return TypeNull
-	case statementScalarBooleanNode:
+	case statementScalarBooleanNode, statementScalarPredicateNode:
 		return TypeBool
-	case statementScalarUnary:
+	case statementScalarUnary, statementScalarScore:
 		return TypeNumber
 	case statementScalarBinary:
-		if node.op == sqlast.ScalarConcat {
-			switch r.nodeDomain(root) {
-			case caseDomainText:
-				return TypeString
-			default:
-				return TypeAny
-			}
-		}
-		if node.op == sqlast.ScalarSubscript {
-			return TypeAny
-		}
-		if node.op == sqlast.ScalarTSMatch || node.op == sqlast.ScalarOverlaps {
-			return TypeBool
-		}
-		if node.op == sqlast.ScalarModulo {
-			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
-			if ld == caseDomainText || rd == caseDomainText {
-				return TypeBool
-			}
-			if ld == caseDomainNumeric || rd == caseDomainNumeric {
-				return TypeNumber
-			}
-			return TypeAny
-		}
-		if node.op == sqlast.ScalarSubtract {
-			switch r.nodeDomain(root) {
-			case caseDomainNumeric:
-				return TypeNumber
-			case caseDomainText:
-				return TypeString
-			default:
-				return TypeAny
-			}
-		}
-		if node.op == sqlast.ScalarAdd {
-			if r.nodeDomain(root) == caseDomainText {
-				return TypeString
-			}
-			return TypeNumber
-		}
-		if node.op == sqlast.ScalarMultiply || node.op == sqlast.ScalarDivide {
-			if node.isInterval {
-				return TypeString
-			}
-			return TypeNumber
-		}
-		return TypeNumber
+		return r.binaryCaseDomain(root, node, false).schemaType()
 	case statementScalarCast:
-		switch node.cast {
-		case sqlast.ScalarCastText, sqlast.ScalarCastVector:
-			return TypeString
-		case sqlast.ScalarCastBoolean:
-			return TypeBool
-		case sqlast.ScalarCastNumeric:
-			return TypeNumber
-		default:
-			return TypeAny
-		}
+		return castCaseDomain(node).schemaType()
 	case statementScalarCaseNode:
 		return r.cases[node.caseIndex].domain.schemaType()
 	case statementScalarConditionalNode:
@@ -744,12 +751,8 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 			return TypeBool
 		}
 		return r.conditionals[node.conditionalIndex].domain.schemaType()
-	case statementScalarScore:
-		return TypeNumber
 	case statementScalarFunc:
 		return builtinScalarFuncValueType(node.funcName)
-	case statementScalarPredicateNode:
-		return TypeBool
 	case statementScalarSubqueryNode:
 		return r.subqueries.entries[node.subqueryIndex].outType
 	default:
@@ -803,70 +806,12 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 			return OutputJSON
 		}
 		return extremeRepresentation(node.sqlType)
-	case statementScalarUnary:
+	case statementScalarUnary, statementScalarScore:
 		return OutputSQLNumber
 	case statementScalarBinary:
-		if node.op == sqlast.ScalarConcat {
-			switch r.nodeDomain(root) {
-			case caseDomainText:
-				return OutputSQLText
-			default:
-				return OutputJSON
-			}
-		}
-		if node.op == sqlast.ScalarSubscript {
-			return OutputJSON
-		}
-		if node.op == sqlast.ScalarTSMatch || node.op == sqlast.ScalarOverlaps {
-			return OutputSQLBool
-		}
-		if node.op == sqlast.ScalarModulo {
-			if node.sqlType.IsNumeric() {
-				return OutputSQLNumber
-			}
-			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
-			if ld == caseDomainText || rd == caseDomainText {
-				return OutputSQLBool
-			}
-			if ld == caseDomainNumeric || rd == caseDomainNumeric {
-				return OutputSQLNumber
-			}
-			return OutputJSON
-		}
-		if node.op == sqlast.ScalarSubtract {
-			switch r.nodeDomain(root) {
-			case caseDomainNumeric:
-				return OutputSQLNumber
-			case caseDomainText:
-				return OutputSQLText
-			default:
-				return OutputJSON
-			}
-		}
-		if node.op == sqlast.ScalarAdd {
-			if r.nodeDomain(root) == caseDomainText {
-				return OutputSQLText
-			}
-			return OutputSQLNumber
-		}
-		if node.op == sqlast.ScalarMultiply || node.op == sqlast.ScalarDivide {
-			if node.isInterval {
-				return OutputSQLText
-			}
-			return OutputSQLNumber
-		}
-		return OutputSQLNumber
+		return r.binaryCaseDomain(root, node, true).representation()
 	case statementScalarCast:
-		switch node.cast {
-		case sqlast.ScalarCastText, sqlast.ScalarCastVector:
-			return OutputSQLText
-		case sqlast.ScalarCastBoolean:
-			return OutputSQLBool
-		case sqlast.ScalarCastNumeric:
-			return OutputSQLNumber
-		default:
-			return OutputJSON
-		}
+		return castCaseDomain(node).representation()
 	case statementScalarCaseNode:
 		return typedRepresentation(r.cases[node.caseIndex].domain.representation(), node.sqlType)
 	case statementScalarConditionalNode:
@@ -874,8 +819,6 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 			return OutputSQLBool
 		}
 		return typedRepresentation(r.conditionals[node.conditionalIndex].domain.representation(), node.sqlType)
-	case statementScalarScore:
-		return OutputSQLNumber
 	case statementScalarFunc:
 		return builtinScalarFuncRepresentation(node.funcName)
 	case statementScalarPredicateNode:

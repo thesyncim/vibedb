@@ -388,21 +388,10 @@ func (p *plan) tryRunFileMasksProjected(
 	if !snapshot.HasDocuments() {
 		return false, nil
 	}
-	for _, path := range p.valuePaths {
-		if _, ok := rawTopLevelPathName(path); !ok {
-			return false, nil
-		}
+	if !validateSmallRawPaths(p) {
+		return false, nil
 	}
-	for _, path := range p.numPaths {
-		if _, ok := rawTopLevelPathName(path); !ok {
-			return false, nil
-		}
-	}
-	if e.file.small == nil {
-		e.file.small = &fileSmallScan{}
-		e.file.small.row = e.file.small.appendRow
-	}
-	s := e.file.small
+	s := e.ensureSmallScan()
 	if s.maskBatchFn == nil {
 		s.maskBatchFn = s.onMaskProjectedBatch
 		s.maskAggBatchFn = s.onMaskProjectedAggBatch
@@ -485,14 +474,7 @@ func (p *plan) tryRunFileMasksProjected(
 	s.maskNumSpans = s.maskNumSpans[:0]
 	s.maskRows = 0
 	s.maskFellBack = false
-	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
-	s.work.heapWorkTextReserved = 0
-	s.work.cancel = e.Options.Cancel
-	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
-	s.work.eval.bindTo(nil)
-	s.work.eval.bindMarks(nil)
-	s.work.eval.bindMatches(e.Workspace.matchQueries)
-	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	s.bindWork(e)
 	w := &s.work
 	ctx := &w.ctx
 	ctx.s = nil
@@ -536,11 +518,7 @@ func (p *plan) tryRunFileMasksProjected(
 			ctx.nums[i].vals = ctx.nums[i].vals[:0]
 		}
 		*stats = s.stats
-		s.p, s.e = nil, nil
-		s.work.heapWorkParent = nil
-		s.work.eval.setWork(nil)
-		s.work.eval.bindCorrelations(nil)
-		s.work.cancel = nil
+		s.unbindWork()
 	}()
 
 	var lower, upper []byte
@@ -586,7 +564,7 @@ func (p *plan) tryRunFileMasksProjected(
 			)
 		}
 		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
-			s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+			s.clearStats()
 			return false, nil
 		}
 		if err != nil {
@@ -629,7 +607,7 @@ func (p *plan) tryRunFileMasksProjected(
 			s.maskProject(), e.file.overflow[:0], s.maskGroupBatchFn, s.maskRawFn,
 		)
 		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
-			s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+			s.clearStats()
 			return false, nil
 		}
 		if err != nil {

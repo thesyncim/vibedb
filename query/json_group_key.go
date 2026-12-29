@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/filterterm"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -39,7 +38,7 @@ func (e *JSONGroupKeyEncoder) Append(dst, value []byte) ([]byte, bool) {
 	// through to the general vibejson validator and classifier.
 	switch value[0] {
 	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-':
-		if out, ok := appendFastPlainIntegerGroupKey(dst, value); ok {
+		if out, ok := appendPlainIntegerNumberKey(dst, value); ok {
 			return out, true
 		}
 	case '"':
@@ -76,59 +75,10 @@ func (e *JSONGroupKeyEncoder) AppendCell(dst []byte, cell *Cell) ([]byte, bool) 
 	}
 	if v, ok := cell.Int64(); ok {
 		var digits [20]byte
-		return appendFastPlainIntegerGroupKey(dst, strconv.AppendInt(digits[:0], v, 10))
+		return appendPlainIntegerNumberKey(dst, strconv.AppendInt(digits[:0], v, 10))
 	}
 	e.spelling = cell.AppendJSON(e.spelling[:0])
 	return e.Append(dst, e.spelling)
-}
-
-func appendFastPlainIntegerGroupKey(dst, value []byte) ([]byte, bool) {
-	neg := byte(0)
-	digits := value
-	if digits[0] == '-' {
-		neg = 1
-		digits = digits[1:]
-		if len(digits) == 0 {
-			return dst, false
-		}
-	}
-	if digits[0] == '0' {
-		if len(digits) == 1 {
-			return append(dst, gkNumber, 0x00), true
-		}
-		return dst, false
-	}
-	if digits[0] < '1' || digits[0] > '9' {
-		return dst, false
-	}
-	for i := 1; i < len(digits); i++ {
-		if digits[i] < '0' || digits[i] > '9' {
-			return dst, false
-		}
-	}
-	weight := len(digits) - 1
-	sigEnd := len(digits)
-	for sigEnd > 1 && digits[sigEnd-1] == '0' {
-		sigEnd--
-	}
-	sig := digits[:sigEnd]
-	dst = append(dst, gkNumber, 0x01, neg)
-	switch {
-	case weight == 0:
-		dst = append(dst, 0x00)
-	case weight < 10:
-		dst = append(dst, 0x01, 0x00, 0x01, byte('0'+weight))
-	case weight < 100:
-		dst = append(dst, 0x01, 0x00, 0x02, byte('0'+weight/10), byte('0'+weight%10))
-	default:
-		dst = appendWeightKey(dst, filterterm.DecimalWeight{Compact: int64(weight)})
-	}
-	if len(sig) < 0x80 {
-		dst = append(dst, byte(len(sig)))
-	} else {
-		dst = binary.AppendUvarint(dst, uint64(len(sig)))
-	}
-	return append(dst, sig...), true
 }
 
 func appendFastPlainASCIIStringGroupKey(dst, value []byte) ([]byte, bool) {

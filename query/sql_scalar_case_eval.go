@@ -293,7 +293,7 @@ func (r *statementScalar) evalCasePredicate(
 				case kindNumber:
 					*arena = append(*arena, kv.num...)
 				case kindString:
-					*arena = appendQueryJSONQuoted(*arena, kv.sval)
+					*arena = appendJSONString(*arena, kv.sval)
 				default:
 					*arena = append(*arena, kv.raw...)
 				}

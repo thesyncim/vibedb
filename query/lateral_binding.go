@@ -130,112 +130,89 @@ func (l *statementLateral) bindingScalar(
 	}, nil
 }
 
-func lateralDecodedJSONStringBytes(raw []byte, cancel *CancelFlag) (int, error) {
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return 0, fmt.Errorf("query: invalid captured JSON string")
+func lateralDecodeJSONString(dst, raw []byte, emit bool, cancel *CancelFlag) ([]byte, int, error) {
+	if !emit && (len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"') {
+		return dst, 0, fmt.Errorf("query: invalid captured JSON string")
 	}
-	bytes := 0
+	n := 0
 	for i := 1; i < len(raw)-1; {
 		if err := cancel.checkpoint(i); err != nil {
-			return 0, err
+			return dst, n, err
 		}
 		if raw[i] != '\\' {
-			bytes++
+			if emit {
+				dst = append(dst, raw[i])
+			} else {
+				n++
+			}
 			i++
 			continue
 		}
-		if i+1 >= len(raw)-1 {
-			return 0, fmt.Errorf("query: truncated captured JSON string escape")
+		if !emit && i+1 >= len(raw)-1 {
+			return dst, n, fmt.Errorf("query: truncated captured JSON string escape")
 		}
-		switch raw[i+1] {
-		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			bytes++
-			i += 2
-		case 'u':
-			first, ok := lateralHexRune(raw, i+2)
-			if !ok {
-				return 0, fmt.Errorf("query: invalid captured JSON unicode escape")
-			}
-			r := rune(first)
-			i += 6
-			if utf16.IsSurrogate(r) {
-				if r < 0xD800 || r > 0xDBFF || i+6 > len(raw)-1 ||
-					raw[i] != '\\' || raw[i+1] != 'u' {
-					return 0, fmt.Errorf("query: invalid captured JSON surrogate pair")
-				}
-				second, ok := lateralHexRune(raw, i+2)
-				if !ok || second < 0xDC00 || second > 0xDFFF {
-					return 0, fmt.Errorf("query: invalid captured JSON surrogate pair")
-				}
-				r = utf16.DecodeRune(r, rune(second))
-				i += 6
-			}
-			width := utf8.RuneLen(r)
-			if width < 0 || bytes > math.MaxInt-width {
-				return 0, fmt.Errorf("query: captured JSON string size overflows int")
-			}
-			bytes += width
-		default:
-			return 0, fmt.Errorf("query: invalid captured JSON string escape")
-		}
-	}
-	return bytes, cancel.err()
-}
-
-func lateralAppendDecodedJSONString(
-	dst []byte,
-	raw []byte,
-	cancel *CancelFlag,
-) ([]byte, error) {
-	for i := 1; i < len(raw)-1; {
-		if err := cancel.checkpoint(i); err != nil {
-			return nil, err
-		}
-		if raw[i] != '\\' {
-			dst = append(dst, raw[i])
-			i++
-			continue
-		}
+		var b byte
 		switch raw[i+1] {
 		case '"', '\\', '/':
-			dst = append(dst, raw[i+1])
-			i += 2
+			b, i = raw[i+1], i+2
 		case 'b':
-			dst = append(dst, '\b')
-			i += 2
+			b, i = '\b', i+2
 		case 'f':
-			dst = append(dst, '\f')
-			i += 2
+			b, i = '\f', i+2
 		case 'n':
-			dst = append(dst, '\n')
-			i += 2
+			b, i = '\n', i+2
 		case 'r':
-			dst = append(dst, '\r')
-			i += 2
+			b, i = '\r', i+2
 		case 't':
-			dst = append(dst, '\t')
-			i += 2
+			b, i = '\t', i+2
 		case 'u':
 			first, ok := lateralHexRune(raw, i+2)
 			if !ok {
-				return nil, fmt.Errorf("query: invalid captured JSON unicode escape")
+				return dst, n, fmt.Errorf("query: invalid captured JSON unicode escape")
 			}
 			r := rune(first)
 			i += 6
 			if utf16.IsSurrogate(r) {
+				if !emit && (r < 0xD800 || r > 0xDBFF || i+6 > len(raw)-1 || raw[i] != '\\' || raw[i+1] != 'u') {
+					return dst, n, fmt.Errorf("query: invalid captured JSON surrogate pair")
+				}
 				second, ok := lateralHexRune(raw, i+2)
-				if !ok {
-					return nil, fmt.Errorf("query: invalid captured JSON surrogate pair")
+				if !ok || (!emit && (second < 0xDC00 || second > 0xDFFF)) {
+					return dst, n, fmt.Errorf("query: invalid captured JSON surrogate pair")
 				}
 				r = utf16.DecodeRune(r, rune(second))
 				i += 6
 			}
-			dst = utf8.AppendRune(dst, r)
+			if emit {
+				dst = utf8.AppendRune(dst, r)
+			} else {
+				width := utf8.RuneLen(r)
+				if width < 0 || n > math.MaxInt-width {
+					return dst, n, fmt.Errorf("query: captured JSON string size overflows int")
+				}
+				n += width
+			}
+			continue
 		default:
-			return nil, fmt.Errorf("query: invalid captured JSON string escape")
+			return dst, n, fmt.Errorf("query: invalid captured JSON string escape")
+		}
+		if emit {
+			dst = append(dst, b)
+		} else {
+			n++
 		}
 	}
-	return dst, cancel.err()
+	return dst, n, cancel.err()
+}
+
+func lateralDecodedJSONStringBytes(raw []byte, cancel *CancelFlag) (int, error) {
+	_, n, err := lateralDecodeJSONString(nil, raw, false, cancel)
+	return n, err
+}
+
+func lateralAppendDecodedJSONString(dst, raw []byte, cancel *CancelFlag) ([]byte, error) {
+	out, _, err := lateralDecodeJSONString(dst, raw, true, cancel)
+	return out, err
 }
 
 func lateralHexRune(raw []byte, start int) (uint16, bool) {

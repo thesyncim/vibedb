@@ -41,6 +41,72 @@ type statementRecursiveDefinition struct {
 	runtime   RecursiveCTERuntime
 }
 
+func (owner *Statement) validateRecursiveDefinitionColumns(
+	definition *statementCTE,
+	descriptor *RecursiveCTEDescriptor,
+) error {
+	catalog := owner.cteCatalog()
+	if catalog == nil || catalog.find(definition.tree) != definition ||
+		descriptor.name != definition.definition.Name {
+		return fmt.Errorf(
+			"query: recursive definition %q is not owned by the supplied Statement: %w",
+			descriptor.name, errStatementRecursiveDefinition,
+		)
+	}
+	if len(descriptor.columns) != len(definition.names) {
+		return &RecursiveCTEArityError{
+			Name: descriptor.name, Term: "owning definition",
+			Expected: len(definition.names), Actual: len(descriptor.columns),
+		}
+	}
+	for ordinal := range descriptor.columns {
+		if descriptor.columns[ordinal] != definition.names[ordinal] {
+			return fmt.Errorf(
+				"query: recursive definition %q column %d is %q, descriptor has %q: %w",
+				descriptor.name, ordinal, definition.names[ordinal],
+				descriptor.columns[ordinal], errStatementRecursiveDefinition,
+			)
+		}
+	}
+	return nil
+}
+
+func publishRecursiveDefinition(
+	definition *statementCTE,
+	descriptor *RecursiveCTEDescriptor,
+	anchor, recursive *RecursiveCTEStatementTerm,
+	anchorStmt, recursiveStmt *Statement,
+	baseTable string,
+	params int,
+) (*statementRecursiveDefinition, error) {
+	prepared := &statementRecursiveDefinition{
+		definition: definition,
+		descriptor: descriptor,
+		anchor:     anchor, recursive: recursive,
+		anchorStmt: anchorStmt, recursiveStmt: recursiveStmt,
+		baseTable: strings.Clone(baseTable),
+		params:    params, references: definition.references,
+		arguments: make([]any, params),
+	}
+	var fusionStatement *Statement
+	if definition.firstReference != nil {
+		fusionStatement = definition.firstReference.owner
+	}
+	needsRelower := fusionStatement != nil && fusionStatement.canFuseCTE()
+	definition.recursiveDefinition = prepared
+	if needsRelower {
+		previousPrepareMode := fusionStatement.prepareMode
+		fusionStatement.prepareMode = true
+		err := fusionStatement.lower(fusionStatement.args)
+		fusionStatement.prepareMode = previousPrepareMode
+		if err != nil {
+			definition.recursiveDefinition = nil
+			return nil, err
+		}
+	}
+	return prepared, nil
+}
+
 // installRecursiveDefinition is the hook a future WITH RECURSIVE
 // lowerer calls after it has prepared the owning Statement and separately
 // prepared both physical terms. It does not parse or mutate SQL AST metadata.
@@ -56,34 +122,8 @@ func (owner *Statement) installRecursiveDefinition(
 			errStatementRecursiveDefinition,
 		)
 	}
-	catalog := owner.cteCatalog()
-	if catalog == nil || catalog.find(definition.tree) != definition {
-		return nil, fmt.Errorf(
-			"query: recursive definition %q is not owned by the supplied Statement: %w",
-			descriptor.name, errStatementRecursiveDefinition,
-		)
-	}
-	if descriptor.name != definition.definition.Name {
-		return nil, fmt.Errorf(
-			"query: recursive descriptor %q cannot publish definition %q: %w",
-			descriptor.name, definition.definition.Name,
-			errStatementRecursiveDefinition,
-		)
-	}
-	if len(descriptor.columns) != len(definition.names) {
-		return nil, &RecursiveCTEArityError{
-			Name: descriptor.name, Term: "owning definition",
-			Expected: len(definition.names), Actual: len(descriptor.columns),
-		}
-	}
-	for ordinal := range descriptor.columns {
-		if descriptor.columns[ordinal] != definition.names[ordinal] {
-			return nil, fmt.Errorf(
-				"query: recursive definition %q column %d is %q, descriptor has %q: %w",
-				descriptor.name, ordinal, definition.names[ordinal],
-				descriptor.columns[ordinal], errStatementRecursiveDefinition,
-			)
-		}
+	if err := owner.validateRecursiveDefinitionColumns(definition, descriptor); err != nil {
+		return nil, err
 	}
 	anchor, anchorOK := descriptor.anchor.(*RecursiveCTEStatementTerm)
 	recursive, recursiveOK := descriptor.recursive.(*RecursiveCTEStatementTerm)
@@ -114,29 +154,7 @@ func (owner *Statement) installRecursiveDefinition(
 			descriptor.name, errStatementRecursiveDefinition,
 		)
 	}
-	prepared := &statementRecursiveDefinition{
-		definition: definition,
-		descriptor: descriptor,
-		anchor:     anchor, recursive: recursive,
-		anchorStmt: anchor.statement, recursiveStmt: recursive.statement,
-		baseTable: strings.Clone(baseTable),
-		params:    params, references: definition.references,
-		arguments: make([]any, params),
-	}
-	fusionStatement := definition.firstReference.owner
-	needsRelower := fusionStatement != nil && fusionStatement.canFuseCTE()
-	definition.recursiveDefinition = prepared
-	if needsRelower {
-		previousPrepareMode := fusionStatement.prepareMode
-		fusionStatement.prepareMode = true
-		if err := fusionStatement.lower(fusionStatement.args); err != nil {
-			fusionStatement.prepareMode = previousPrepareMode
-			definition.recursiveDefinition = nil
-			return nil, err
-		}
-		fusionStatement.prepareMode = previousPrepareMode
-	}
-	return prepared, nil
+	return publishRecursiveDefinition(definition, descriptor, anchor, recursive, anchor.statement, recursive.statement, baseTable, params)
 }
 
 func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {

@@ -1,8 +1,6 @@
 package query
 
 import (
-	"fmt"
-
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -106,7 +104,7 @@ func (p *joinOnScalarProgram) bind(owner *Statement, args []any) error {
 		node := &r.nodes[i]
 		if node.kind == statementScalarFunc {
 			if node.compiledRegex == nil {
-				node.boundRegex = r.precompileBoundRegexFunc(node.funcName, node.funcArgs)
+				node.boundRegex = r.precompileRegexFunc(node.funcName, node.funcArgs, true)
 			}
 			continue
 		}
@@ -114,36 +112,13 @@ func (p *joinOnScalarProgram) bind(owner *Statement, args []any) error {
 			continue
 		}
 		if node.arrayParam {
-			var rawArg any
-			switch node.operand.Kind {
-			case sqlast.OperandParam:
-				if node.operand.Ordinal < 0 || node.operand.Ordinal >= len(args) {
-					return fmt.Errorf("query: ON placeholder ordinal is out of range")
-				}
-				rawArg = args[node.operand.Ordinal]
-			case sqlast.OperandString:
-				rawArg = node.operand.Text
-			case sqlast.OperandNull:
-				node.boundArray = node.boundArray[:0]
-				node.boundArrayHasNull = false
-				node.boundArrayIsNull = true
-				node.known = false
-				continue
-			default:
-				return fmt.Errorf("%w: ANY/ALL array operand must be an array parameter or literal", ErrParameterType)
-			}
 			var comp *compiler
 			if owner != nil {
 				comp = &owner.c
 			}
-			parsed, hasNull, isNull, err := parseArrayParamScalars(node.boundArray, comp, rawArg)
-			if err != nil {
+			if err := node.bindArrayParam(comp, args, true); err != nil {
 				return err
 			}
-			node.boundArray = parsed
-			node.boundArrayHasNull = hasNull
-			node.boundArrayIsNull = isNull
-			node.known = !isNull
 			continue
 		}
 		var (

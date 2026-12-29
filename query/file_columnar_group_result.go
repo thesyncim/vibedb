@@ -12,6 +12,22 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+func (p *plan) emitColumnarGroupRow(e *Exec, r *Result, pt *columnarGroupTable, ei, rowOut int) error {
+	entry := &pt.entries[ei]
+	for ci, pc := range p.columns {
+		if pc.agg == aggNone && pc.slot >= 0 {
+			r.Columns[ci].Cells[rowOut] = pt.keyCell(entry.keyStart+pc.slot, r)
+			continue
+		}
+		cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
+		if err != nil {
+			return err
+		}
+		r.Columns[ci].Cells[rowOut] = cell
+	}
+	return nil
+}
+
 func (p *plan) materializeGroupParts(
 	e *Exec,
 	sc *fileColumnarScratch,
@@ -49,17 +65,8 @@ func (p *plan) materializeGroupParts(
 				if rowOut >= outRows {
 					break
 				}
-				entry := &pt.entries[ei]
-				for ci, pc := range p.columns {
-					if pc.agg == aggNone && pc.slot >= 0 {
-						r.Columns[ci].Cells[rowOut] = pt.keyCell(entry.keyStart+pc.slot, r)
-					} else {
-						cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
-						if err != nil {
-							return err
-						}
-						r.Columns[ci].Cells[rowOut] = cell
-					}
+				if err := p.emitColumnarGroupRow(e, r, pt, ei, rowOut); err != nil {
+					return err
 				}
 				rowOut++
 			}
@@ -81,7 +88,7 @@ func (p *plan) materializeGroupParts(
 	sc.partOrder = order
 
 	if len(order) > 1 {
-		slices.SortFunc(order, func(a, b uint64) int {
+		cmpGroup := func(a, b uint64) int {
 			pa, eaIdx := &parts[int(a>>32)], int(uint32(a))
 			pb, ebIdx := &parts[int(b>>32)], int(uint32(b))
 			ea := &pa.entries[eaIdx]
@@ -93,7 +100,11 @@ func (p *plan) materializeGroupParts(
 				kb := &pb.keys[idxB]
 				var c int
 				if !ka.isNull && !kb.isNull && ka.typ == columnbatch.TypeBytes {
-					c = applyOrderDir(pa.keyStrs[idxA].Compare(pb.keyStrs[idxB], pa.arena, pb.arena), o.dir)
+					if pa == pb {
+						c = applyOrderDir(pa.keyStrs[idxA].CompareSameArena(pa.keyStrs[idxB], pa.arena), o.dir)
+					} else {
+						c = applyOrderDir(pa.keyStrs[idxA].Compare(pb.keyStrs[idxB], pa.arena, pb.arena), o.dir)
+					}
 				} else {
 					c = ka.compare(kb, pa.arena, pb.arena, o.dir)
 				}
@@ -101,24 +112,20 @@ func (p *plan) materializeGroupParts(
 					return c
 				}
 			}
-			return 0
-		})
+			return cmp.Compare(a, b)
+		}
+		if p.hasLimit && p.limit < len(order) {
+			sc.partOrder = topNFunc(order, p.limit, cmpGroup)
+			order = sc.partOrder
+		} else {
+			slices.SortFunc(order, cmpGroup)
+		}
 	}
 
 	for rowOut := 0; rowOut < outRows; rowOut++ {
 		ref := order[rowOut]
-		pt := &parts[int(ref>>32)]
-		entry := &pt.entries[int(uint32(ref))]
-		for ci, pc := range p.columns {
-			if pc.agg == aggNone && pc.slot >= 0 {
-				r.Columns[ci].Cells[rowOut] = pt.keyCell(entry.keyStart+pc.slot, r)
-			} else {
-				cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
-				if err != nil {
-					return err
-				}
-				r.Columns[ci].Cells[rowOut] = cell
-			}
+		if err := p.emitColumnarGroupRow(e, r, &parts[int(ref>>32)], int(uint32(ref)), rowOut); err != nil {
+			return err
 		}
 	}
 	r.RowCount = outRows
@@ -199,75 +206,10 @@ func (p *plan) processColumnarGroupBatch(
 }
 
 func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool, error) {
-	if len(p.groupPostOrder) > 0 {
-		singlePart := [1]columnarGroupTable{sc.groups}
-		if handled, err := p.materializeGroupPartsPostOrder(e, sc, singlePart[:]); err != nil {
-			return true, err
-		} else if handled {
-			return true, nil
-		}
-	}
-
-	numGroups := len(sc.groups.entries)
-	if cap(sc.groupOrder) < numGroups {
-		sc.groupOrder = make([]int, numGroups)
-	} else {
-		sc.groupOrder = sc.groupOrder[:numGroups]
-	}
-	for i := 0; i < numGroups; i++ {
-		sc.groupOrder[i] = i
-	}
-	if len(p.order) > 0 && numGroups > 1 {
-		cmpGroup := func(a, b int) int {
-			ea := &sc.groups.entries[a]
-			eb := &sc.groups.entries[b]
-			for _, o := range p.order {
-				idxA := ea.keyStart + o.slot
-				idxB := eb.keyStart + o.slot
-				ka := &sc.groups.keys[idxA]
-				kb := &sc.groups.keys[idxB]
-				var c int
-				if !ka.isNull && !kb.isNull && ka.typ == columnbatch.TypeBytes {
-					c = applyOrderDir(sc.groups.keyStrs[idxA].CompareSameArena(sc.groups.keyStrs[idxB], sc.groups.arena), o.dir)
-				} else {
-					c = ka.compare(kb, sc.groups.arena, sc.groups.arena, o.dir)
-				}
-				if c != 0 {
-					return c
-				}
-			}
-			return cmp.Compare(a, b)
-		}
-		if p.hasLimit && p.limit < numGroups {
-			sc.groupOrder = topNFunc(sc.groupOrder, p.limit, cmpGroup)
-		} else {
-			slices.SortFunc(sc.groupOrder, cmpGroup)
-		}
-	}
-
-	outRows := numGroups
-	if p.hasLimit && p.limit < outRows {
-		outRows = p.limit
-	}
-	r := &e.Result
-	if err := r.prepare(p, outRows); err != nil {
+	singlePart := [1]columnarGroupTable{sc.groups}
+	if err := p.materializeGroupParts(e, sc, singlePart[:]); err != nil {
 		return true, err
 	}
-	for rowOut := 0; rowOut < outRows; rowOut++ {
-		entry := &sc.groups.entries[sc.groupOrder[rowOut]]
-		for ci, pc := range p.columns {
-			if pc.agg == aggNone && pc.slot >= 0 {
-				r.Columns[ci].Cells[rowOut] = sc.groups.keyCell(entry.keyStart+pc.slot, r)
-			} else {
-				cell, err := sc.groups.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
-				if err != nil {
-					return true, err
-				}
-				r.Columns[ci].Cells[rowOut] = cell
-			}
-		}
-	}
-	r.RowCount = outRows
 	return true, nil
 }
 
@@ -338,6 +280,16 @@ func (p *plan) mergeAndMaterializeColumnarGroups(
 	return p.materializeColumnarGroups(e, sc)
 }
 
+func (e *Exec) finishFileColumnarStats(stats ExecStats, workers, projCols int, rowsScanned, batches uint64, peakRows int) {
+	stats.Workers = workers
+	stats.RowsScanned = rowsScanned
+	stats.Batches = batches
+	stats.PeakBatchRows = peakRows
+	stats.ColumnarScan = true
+	stats.ColumnarProjectedCols = projCols
+	e.Stats = stats
+}
+
 func (p *plan) runFileColumnarGroupedAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -355,16 +307,6 @@ func (p *plan) runFileColumnarGroupedAgg(
 		workers = 1
 	}
 
-	finishStats := func() {
-		stats.Workers = workers
-		stats.RowsScanned = rowsScanned
-		stats.Batches = batches
-		stats.PeakBatchRows = peakRows
-		stats.ColumnarScan = true
-		stats.ColumnarProjectedCols = len(projCols)
-		e.Stats = stats
-	}
-
 	var scanErr error
 	var ws []fileColumnarWorker
 	if workers == 1 {
@@ -379,6 +321,10 @@ func (p *plan) runFileColumnarGroupedAgg(
 		}
 		if scanErr != nil {
 			return true, scanErr
+		}
+		handled, err := p.materializeColumnarGroups(e, sc)
+		if !handled || err != nil {
+			return handled, err
 		}
 	} else {
 		ws = sc.ensureWorkers(workers)
@@ -413,14 +359,8 @@ func (p *plan) runFileColumnarGroupedAgg(
 		if !handled || err != nil {
 			return handled, err
 		}
-		finishStats()
-		return true, nil
 	}
-	handled, err := p.materializeColumnarGroups(e, sc)
-	if !handled || err != nil {
-		return handled, err
-	}
-	finishStats()
+	e.finishFileColumnarStats(stats, workers, len(projCols), rowsScanned, batches, peakRows)
 	return true, nil
 }
 

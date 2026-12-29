@@ -54,29 +54,21 @@ func (input *relationSpool) windowAggregateValue(
 		return scalar{}, true
 	}
 	vc := input.columns[function.column].cells[row]
-	if vc.flags&spoolFlagExternal == 0 {
+	var value scalar
+	if vc.flags&spoolFlagExternal != 0 {
+		value = input.colOwner(function.column).extScalars[vc.rawOff]
+	} else {
 		vk := vc.kind()
-		if vk == kindNull {
-			return scalar{}, false
-		}
-		if function.kind == windowMin || function.kind == windowMax {
-			if !function.order.accepts(vk) {
-				return scalar{}, false
-			}
-		} else if function.kind != windowCount && vk != kindNumber {
+		if vk == kindNull ||
+			((function.kind == windowMin || function.kind == windowMax) && !function.order.accepts(vk)) ||
+			(function.kind != windowMin && function.kind != windowMax && function.kind != windowCount && vk != kindNumber) {
 			return scalar{}, false
 		}
 		return input.colOwner(function.column).scalarOf(vc), true
 	}
-	value := input.colOwner(function.column).extScalars[vc.rawOff]
-	if value.kind == kindNull {
-		return scalar{}, false
-	}
-	if function.kind == windowMin || function.kind == windowMax {
-		if !function.order.accepts(value.kind) {
-			return scalar{}, false
-		}
-	} else if function.kind != windowCount && value.kind != kindNumber {
+	if value.kind == kindNull ||
+		((function.kind == windowMin || function.kind == windowMax) && !function.order.accepts(value.kind)) ||
+		(function.kind != windowMin && function.kind != windowMax && function.kind != windowCount && value.kind != kindNumber) {
 		return scalar{}, false
 	}
 	return value, true
@@ -227,18 +219,44 @@ func (e *windowExecutor) removeWindowDistinct(
 	return nil
 }
 
-func (e *windowExecutor) walkDistinct(
+func (e *windowExecutor) walkSliding(
 	input *relationSpool,
 	order []windowOrderKey,
 	function windowFunctionSpec,
 	outputColumn, partitionStart, partitionEnd int,
 	writer *windowOutputWriter,
+	distinct bool,
 	cancel *CancelFlag,
 ) error {
 	e.aggregate.reset()
 	e.scales.reset()
-	if err := e.resetWindowDistinct(cancel); err != nil {
-		return err
+	if distinct {
+		if err := e.resetWindowDistinct(cancel); err != nil {
+			return err
+		}
+	}
+	addRow := func(row int, value scalar) error {
+		if distinct {
+			return e.addWindowDistinct(input, function.column, row, value, function.kind, cancel)
+		}
+		if err := e.addWindowNumber(value); err != nil {
+			return err
+		}
+		e.aggregate.n++
+		return nil
+	}
+	removeRow := func(value scalar) error {
+		if distinct {
+			return e.removeWindowDistinct(input, function.column, value, function.kind, cancel)
+		}
+		if err := e.subtractWindowNumber(value); err != nil {
+			return err
+		}
+		e.aggregate.n--
+		if e.aggregate.n == 0 {
+			e.aggregate.sum.reset()
+		}
+		return nil
 	}
 	rows := partitionEnd - partitionStart
 	lo, hi, group := 0, 0, 0
@@ -258,7 +276,7 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+hi]
 			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.addWindowDistinct(input, function.column, row, value, function.kind, cancel); err != nil {
+				if err := addRow(row, value); err != nil {
 					return err
 				}
 			}
@@ -270,7 +288,7 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+lo]
 			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.removeWindowDistinct(input, function.column, value, function.kind, cancel); err != nil {
+				if err := removeRow(value); err != nil {
 					return err
 				}
 			}
@@ -285,13 +303,15 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+at]
 			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.removeWindowDistinct(input, function.column, value, function.kind, cancel); err != nil {
+				if err := removeRow(value); err != nil {
 					return err
 				}
 			}
 		}
-		cell := windowIntegerCell(e.aggregate.n)
-		if function.kind != windowCount {
+		var cell Cell
+		if distinct && function.kind == windowCount {
+			cell = windowIntegerCell(e.aggregate.n)
+		} else {
 			cell, err = e.windowExactCell(function.kind, function.float)
 			if err != nil {
 				return err
@@ -309,13 +329,24 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+at]
 			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.addWindowDistinct(input, function.column, row, value, function.kind, cancel); err != nil {
+				if err := addRow(row, value); err != nil {
 					return err
 				}
 			}
 		}
 	}
 	return cancel.err()
+}
+
+func (e *windowExecutor) walkDistinct(
+	input *relationSpool,
+	order []windowOrderKey,
+	function windowFunctionSpec,
+	outputColumn, partitionStart, partitionEnd int,
+	writer *windowOutputWriter,
+	cancel *CancelFlag,
+) error {
+	return e.walkSliding(input, order, function, outputColumn, partitionStart, partitionEnd, writer, true, cancel)
 }
 
 func (e *windowExecutor) walkCount(
@@ -394,93 +425,7 @@ func (e *windowExecutor) walkExact(
 	writer *windowOutputWriter,
 	cancel *CancelFlag,
 ) error {
-	e.aggregate.reset()
-	e.scales.reset()
-	rows := partitionEnd - partitionStart
-	lo, hi := 0, 0
-	group := 0
-	for position := 0; position < rows; position++ {
-		if err := cancel.checkpoint(position); err != nil {
-			return err
-		}
-		selection, err := e.resolveWindowFrameSelection(
-			input, order, function.frame, partitionStart, position, rows, &group, cancel,
-		)
-		if err != nil {
-			return err
-		}
-		wantLo, wantHi := selection.lo, selection.hi
-		for hi < wantHi {
-			if err := cancel.checkpoint(hi); err != nil {
-				return err
-			}
-			row := e.order[partitionStart+hi]
-			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.addWindowNumber(value); err != nil {
-					return err
-				}
-				e.aggregate.n++
-			}
-			hi++
-		}
-		for lo < wantLo {
-			if err := cancel.checkpoint(lo); err != nil {
-				return err
-			}
-			row := e.order[partitionStart+lo]
-			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.subtractWindowNumber(value); err != nil {
-					return err
-				}
-				e.aggregate.n--
-				if e.aggregate.n == 0 {
-					e.aggregate.sum.reset()
-				}
-			}
-			lo++
-		}
-		for at := selection.skipLo; at < selection.skipHi; at++ {
-			if err := cancel.checkpoint(at); err != nil {
-				return err
-			}
-			if !selection.excluded(at) {
-				continue
-			}
-			row := e.order[partitionStart+at]
-			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.subtractWindowNumber(value); err != nil {
-					return err
-				}
-				e.aggregate.n--
-				if e.aggregate.n == 0 {
-					e.aggregate.sum.reset()
-				}
-			}
-		}
-		cell, err := e.windowExactCell(function.kind, function.float)
-		if err != nil {
-			return err
-		}
-		if err := writer.put(outputColumn, e.order[partitionStart+position], cell); err != nil {
-			return err
-		}
-		for at := selection.skipLo; at < selection.skipHi; at++ {
-			if err := cancel.checkpoint(at); err != nil {
-				return err
-			}
-			if !selection.excluded(at) {
-				continue
-			}
-			row := e.order[partitionStart+at]
-			if value, include := input.windowAggregateValue(function, row); include {
-				if err := e.addWindowNumber(value); err != nil {
-					return err
-				}
-				e.aggregate.n++
-			}
-		}
-	}
-	return cancel.err()
+	return e.walkSliding(input, order, function, outputColumn, partitionStart, partitionEnd, writer, false, cancel)
 }
 
 func (e *windowExecutor) addWindowNumber(value scalar) error {

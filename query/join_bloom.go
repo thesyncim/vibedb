@@ -246,52 +246,46 @@ func (block *joinBloomBlock) testTail(low uint32) bool {
 	return true
 }
 
+func joinBloomTest4(blocks []joinBloomBlock, mask uint32, h0, h1, h2, h3 uint64) (ok0, ok1, ok2, ok3 bool) {
+	s0 := joinBloomSalt[0]
+	p0 := &blocks[uint32(h0>>32)&mask]
+	p1 := &blocks[uint32(h1>>32)&mask]
+	p2 := &blocks[uint32(h2>>32)&mask]
+	p3 := &blocks[uint32(h3>>32)&mask]
+	l0, l1, l2, l3 := uint32(h0), uint32(h1), uint32(h2), uint32(h3)
+	// Issue all four word-0 loads independently before branching so the
+	// out-of-order core overlaps random cache misses while preserving the
+	// word-0 early exit on selective joins.
+	ok0 = p0[0]&(uint32(1)<<((l0*s0)>>27)) != 0
+	ok1 = p1[0]&(uint32(1)<<((l1*s0)>>27)) != 0
+	ok2 = p2[0]&(uint32(1)<<((l2*s0)>>27)) != 0
+	ok3 = p3[0]&(uint32(1)<<((l3*s0)>>27)) != 0
+	if ok0 {
+		ok0 = p0.testTail(l0)
+	}
+	if ok1 {
+		ok1 = p1.testTail(l1)
+	}
+	if ok2 {
+		ok2 = p2.testTail(l2)
+	}
+	if ok3 {
+		ok3 = p3.testTail(l3)
+	}
+	return ok0, ok1, ok2, ok3
+}
+
 func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64, admitted []bool) int {
 	hits := 0
 	n := len(hashes)
-	s0 := joinBloomSalt[0]
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		h0, h1, h2, h3 := hashes[i], hashes[i+1], hashes[i+2], hashes[i+3]
-		p0 := &blocks[uint32(h0>>32)&mask]
-		p1 := &blocks[uint32(h1>>32)&mask]
-		p2 := &blocks[uint32(h2>>32)&mask]
-		p3 := &blocks[uint32(h3>>32)&mask]
-		l0, l1, l2, l3 := uint32(h0), uint32(h1), uint32(h2), uint32(h3)
-		// Issue all four word-0 loads independently before branching so the
-		// out-of-order core overlaps random cache misses while preserving the
-		// word-0 early exit on selective joins.
-		ok0 := p0[0]&(uint32(1)<<((l0*s0)>>27)) != 0
-		ok1 := p1[0]&(uint32(1)<<((l1*s0)>>27)) != 0
-		ok2 := p2[0]&(uint32(1)<<((l2*s0)>>27)) != 0
-		ok3 := p3[0]&(uint32(1)<<((l3*s0)>>27)) != 0
-		if ok0 {
-			ok0 = p0.testTail(l0)
-		}
-		if ok1 {
-			ok1 = p1.testTail(l1)
-		}
-		if ok2 {
-			ok2 = p2.testTail(l2)
-		}
-		if ok3 {
-			ok3 = p3.testTail(l3)
-		}
-		admitted[i] = ok0
-		admitted[i+1] = ok1
-		admitted[i+2] = ok2
-		admitted[i+3] = ok3
-		if ok0 {
-			hits++
-		}
-		if ok1 {
-			hits++
-		}
-		if ok2 {
-			hits++
-		}
-		if ok3 {
-			hits++
+		ok0, ok1, ok2, ok3 := joinBloomTest4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3])
+		admitted[i], admitted[i+1], admitted[i+2], admitted[i+3] = ok0, ok1, ok2, ok3
+		for _, ok := range [4]bool{ok0, ok1, ok2, ok3} {
+			if ok {
+				hits++
+			}
 		}
 	}
 	for ; i < n; i++ {
@@ -308,34 +302,14 @@ func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uin
 func joinBloomTestSelectBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64, dst []uint32) int {
 	hits := 0
 	n := len(hashes)
-	s0 := joinBloomSalt[0]
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		h0, h1, h2, h3 := hashes[i], hashes[i+1], hashes[i+2], hashes[i+3]
-		p0 := &blocks[uint32(h0>>32)&mask]
-		p1 := &blocks[uint32(h1>>32)&mask]
-		p2 := &blocks[uint32(h2>>32)&mask]
-		p3 := &blocks[uint32(h3>>32)&mask]
-		l0, l1, l2, l3 := uint32(h0), uint32(h1), uint32(h2), uint32(h3)
-		ok0 := p0[0]&(uint32(1)<<((l0*s0)>>27)) != 0
-		ok1 := p1[0]&(uint32(1)<<((l1*s0)>>27)) != 0
-		ok2 := p2[0]&(uint32(1)<<((l2*s0)>>27)) != 0
-		ok3 := p3[0]&(uint32(1)<<((l3*s0)>>27)) != 0
-		if ok0 && p0.testTail(l0) {
-			dst[hits] = uint32(i)
-			hits++
-		}
-		if ok1 && p1.testTail(l1) {
-			dst[hits] = uint32(i + 1)
-			hits++
-		}
-		if ok2 && p2.testTail(l2) {
-			dst[hits] = uint32(i + 2)
-			hits++
-		}
-		if ok3 && p3.testTail(l3) {
-			dst[hits] = uint32(i + 3)
-			hits++
+		ok0, ok1, ok2, ok3 := joinBloomTest4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3])
+		for j, ok := range [4]bool{ok0, ok1, ok2, ok3} {
+			if ok {
+				dst[hits] = uint32(i + j)
+				hits++
+			}
 		}
 	}
 	for ; i < n; i++ {

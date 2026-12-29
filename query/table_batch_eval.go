@@ -110,6 +110,24 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 	return p.emit(dst, ctx, selected, w)
 }
 
+func ensureTextNeedCap(text *[]byte, textNeed int) {
+	if textNeed > 0 && cap(*text)-len(*text) < textNeed {
+		*text = make([]byte, len(*text), growCap(cap(*text), len(*text)+textNeed))
+	}
+}
+
+func tableBatchColTextNeed(batches []TableBatch, table string, bp *tableBatchPath, rawsDst *[]vibejson.RawValue, rows int, sel []int, rawFlag bool, cancel *CancelFlag) (int, error) {
+	if len(bp.suffix.Tokens) != 0 {
+		raws := resize(*rawsDst, rows)
+		if err := fillTableBatchNestedRaws(raws, batches, table, bp.col, bp.suffix, sel, cancel); err != nil {
+			return 0, err
+		}
+		*rawsDst = raws
+		return tableBatchEscapedBytes(raws, sel, cancel)
+	}
+	return tableBatchTextNeed(batches, table, bp.col, rawFlag, cancel)
+}
+
 func (ctx *execCtx) fillTableBatchValueCols(
 	w *Workspace, batches []TableBatch, table string,
 	cols []int, valuePaths []tableBatchPath, rows int,
@@ -126,36 +144,20 @@ func (ctx *execCtx) fillTableBatchValueCols(
 		if bp.col < 0 {
 			continue
 		}
-		if len(bp.suffix.Tokens) != 0 {
-			raws := resize(w.raws[c], rows)
-			if err := fillTableBatchNestedRaws(raws, batches, table, bp.col, bp.suffix, sel, w.cancel); err != nil {
-				return err
-			}
-			w.raws[c] = raws
-			escaped, err := tableBatchEscapedBytes(raws, sel, w.cancel)
-			if err != nil {
-				return err
-			}
-			textNeed += escaped
-			continue
-		}
-		need, err := tableBatchTextNeed(batches, table, bp.col, bp.raw, w.cancel)
+		need, err := tableBatchColTextNeed(batches, table, bp, &w.raws[c], rows, sel, bp.raw, w.cancel)
 		if err != nil {
 			return err
 		}
 		textNeed += need
 	}
-	if textNeed > 0 && cap(*text)-len(*text) < textNeed {
-		*text = make([]byte, len(*text), growCap(cap(*text), len(*text)+textNeed))
-	}
+	ensureTextNeedCap(text, textNeed)
 	for _, c := range cols {
 		dst := resize(ctx.values[c], rows)
 		bp := &valuePaths[c]
 		if bp.col < 0 {
 			clear(dst)
 		} else if len(bp.suffix.Tokens) != 0 {
-			raws := w.raws[c]
-			if err := classifyTableBatchRaws(dst, raws, sel, text, w.cancel); err != nil {
+			if err := classifyTableBatchRaws(dst, w.raws[c], sel, text, w.cancel); err != nil {
 				return err
 			}
 		} else {
@@ -199,28 +201,13 @@ func (ctx *execCtx) fillTableBatchNumCols(
 		if reuse[i] >= 0 {
 			continue
 		}
-		if len(bp.suffix.Tokens) != 0 {
-			raws := resize(w.numRaws, rows)
-			if err := fillTableBatchNestedRaws(raws, batches, table, bp.col, bp.suffix, sel, w.cancel); err != nil {
-				return err
-			}
-			w.numRaws = raws
-			escaped, err := tableBatchEscapedBytes(raws, sel, w.cancel)
-			if err != nil {
-				return err
-			}
-			textNeed += escaped
-			continue
-		}
-		need, err := tableBatchTextNeed(batches, table, bp.col, false, w.cancel)
+		need, err := tableBatchColTextNeed(batches, table, bp, &w.numRaws, rows, sel, false, w.cancel)
 		if err != nil {
 			return err
 		}
 		textNeed += need
 	}
-	if textNeed > 0 && cap(*text)-len(*text) < textNeed {
-		*text = make([]byte, len(*text), growCap(cap(*text), len(*text)+textNeed))
-	}
+	ensureTextNeedCap(text, textNeed)
 	for i := range numPaths {
 		ctx.nums[i].denseInt = false
 		if vc := reuse[i]; vc >= 0 {

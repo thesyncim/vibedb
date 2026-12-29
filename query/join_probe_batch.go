@@ -1,12 +1,88 @@
 package query
 
+func (b *joinBuild) runProbeBatchPairs(
+	dst []joinProbePair,
+	n int,
+	kind joinProbeKind,
+	opts joinProbeOptions,
+	arena *joinProbeArena,
+	morselFn func([]joinProbePair, int, int, bool, *joinProbeScratch) []joinProbePair,
+) ([]joinProbePair, joinProbeStats) {
+	return runProbeBatchCommon(dst, n, opts, arena,
+		func(d []joinProbePair) []joinProbePair {
+			if kind != joinProbeLeft {
+				return d
+			}
+			d = resizeJoinProbePairs(d, n)
+			for i := range n {
+				d[i] = makeJoinProbeUnmatched(uint32(i))
+			}
+			return d
+		},
+		func(w *joinProbeWorker) *[]joinProbePair { return &w.pairs },
+		morselFn,
+		b.active,
+	)
+}
+
+func (b *joinBuild) runProbeBatchRows(
+	dst []uint32,
+	n int,
+	kind joinProbeKind,
+	opts joinProbeOptions,
+	arena *joinProbeArena,
+	morselFn func([]uint32, int, int, bool, *joinProbeScratch) []uint32,
+) ([]uint32, joinProbeStats) {
+	return runProbeBatchCommon(dst, n, opts, arena,
+		func(d []uint32) []uint32 {
+			if kind != joinProbeAnti {
+				return d
+			}
+			d = ensureSliceCap(d, n)
+			for i := range n {
+				d = append(d, uint32(i))
+			}
+			return d
+		},
+		func(w *joinProbeWorker) *[]uint32 { return &w.rows },
+		morselFn,
+		b.active,
+	)
+}
+
+func runProbeBatchCommon[Out any](
+	dst []Out,
+	n int,
+	opts joinProbeOptions,
+	arena *joinProbeArena,
+	inactiveFill func([]Out) []Out,
+	workerOut func(*joinProbeWorker) *[]Out,
+	morselFn func([]Out, int, int, bool, *joinProbeScratch) []Out,
+	active bool,
+) ([]Out, joinProbeStats) {
+	dst = dst[:0]
+	if n == 0 {
+		return dst, joinProbeStats{}
+	}
+	if !active {
+		return inactiveFill(dst), joinProbeStats{}
+	}
+	workers, morselSize := opts.normalize(n)
+	useBloom := !opts.DisableBloom
+	if workers == 1 {
+		local, pooledScratch := arena.acquireScratch()
+		dst = morselFn(dst, 0, n, useBloom, local)
+		stats := local.stats
+		if pooledScratch {
+			joinProbeScratchPool.Put(local)
+		}
+		return dst, stats
+	}
+	return runJoinProbeParallel(dst, n, useBloom, workers, morselSize, arena, workerOut, morselFn)
+}
+
 // probePairsBatch probes keys against the immutable joinBuild b for INNER or
 // LEFT join, appending deterministic results into dst[:0].
-//
-// When workers <= 1 or len(keys) < ParallelMin, the call executes inline using
-// arena (or a pooled scratch) with 0 heap allocations once warm.
-// When parallelized, morsels are stolen lock-free via atomic.Uint64 into flat
-// pointer-free per-worker slabs and merged in ascending morsel order.
 func (b *joinBuild) probePairsBatch(
 	dst []joinProbePair,
 	keys []scalar,
@@ -14,38 +90,10 @@ func (b *joinBuild) probePairsBatch(
 	opts joinProbeOptions,
 	arena *joinProbeArena,
 ) ([]joinProbePair, joinProbeStats) {
-	dst = dst[:0]
-	n := len(keys)
-	if n == 0 {
-		return dst, joinProbeStats{}
-	}
-	if !b.active {
-		if kind == joinProbeLeft {
-			dst = resizeJoinProbePairs(dst, n)
-			for i := range n {
-				dst[i] = makeJoinProbeUnmatched(uint32(i))
-			}
-		}
-		return dst, joinProbeStats{}
-	}
-	workers, morselSize := opts.normalize(n)
-	useBloom := !opts.DisableBloom
-	if workers == 1 {
-		local, pooledScratch := arena.acquireScratch()
-		dst = b.probePairsMorsel(dst, keys, 0, n, kind, useBloom, local)
-		stats := local.stats
-		if pooledScratch {
-			joinProbeScratchPool.Put(local)
-		}
-		return dst, stats
-	}
-	return runJoinProbeParallel(
-		dst, n, useBloom, workers, morselSize, arena,
-		func(w *joinProbeWorker) *[]joinProbePair { return &w.pairs },
+	return b.runProbeBatchPairs(dst, len(keys), kind, opts, arena,
 		func(out []joinProbePair, s, e int, ub bool, sc *joinProbeScratch) []joinProbePair {
 			return b.probePairsMorsel(out, keys, s, e, kind, ub, sc)
-		},
-	)
+		})
 }
 
 // probeRowsBatch probes keys against the immutable joinBuild b for SEMI or ANTI
@@ -57,44 +105,15 @@ func (b *joinBuild) probeRowsBatch(
 	opts joinProbeOptions,
 	arena *joinProbeArena,
 ) ([]uint32, joinProbeStats) {
-	dst = dst[:0]
-	n := len(keys)
-	if n == 0 {
-		return dst, joinProbeStats{}
-	}
-	if !b.active {
-		if kind == joinProbeAnti {
-			dst = ensureSliceCap(dst, n)
-			for i := range n {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, joinProbeStats{}
-	}
-	workers, morselSize := opts.normalize(n)
-	useBloom := !opts.DisableBloom
-	if workers == 1 {
-		local, pooledScratch := arena.acquireScratch()
-		dst = b.probeRowsMorsel(dst, keys, 0, n, kind, useBloom, local)
-		stats := local.stats
-		if pooledScratch {
-			joinProbeScratchPool.Put(local)
-		}
-		return dst, stats
-	}
-	return runJoinProbeParallel(
-		dst, n, useBloom, workers, morselSize, arena,
-		func(w *joinProbeWorker) *[]uint32 { return &w.rows },
+	return b.runProbeBatchRows(dst, len(keys), kind, opts, arena,
 		func(out []uint32, s, e int, ub bool, sc *joinProbeScratch) []uint32 {
 			return b.probeRowsMorsel(out, keys, s, e, kind, ub, sc)
-		},
-	)
+		})
 }
 
 // probeInt64PairsBatch probes typed int64 keys against the immutable joinBuild b
 // for INNER or LEFT join using SIMD Bloom pushdown, flat pointer-free int64
 // entries, 4-way batched bucket lookup, and morsel parallelism.
-// Warm single-worker calls with a reusable arena allocate 0 B/op, 0 allocs/op.
 func (b *joinBuild) probeInt64PairsBatch(
 	dst []joinProbePair,
 	keys []int64,
@@ -102,38 +121,10 @@ func (b *joinBuild) probeInt64PairsBatch(
 	opts joinProbeOptions,
 	arena *joinProbeArena,
 ) ([]joinProbePair, joinProbeStats) {
-	dst = dst[:0]
-	n := len(keys)
-	if n == 0 {
-		return dst, joinProbeStats{}
-	}
-	if !b.active {
-		if kind == joinProbeLeft {
-			dst = resizeJoinProbePairs(dst, n)
-			for i := range n {
-				dst[i] = makeJoinProbeUnmatched(uint32(i))
-			}
-		}
-		return dst, joinProbeStats{}
-	}
-	workers, morselSize := opts.normalize(n)
-	useBloom := !opts.DisableBloom
-	if workers == 1 {
-		local, pooledScratch := arena.acquireScratch()
-		dst = b.probeInt64PairsMorsel(dst, keys, 0, n, kind, useBloom, local)
-		stats := local.stats
-		if pooledScratch {
-			joinProbeScratchPool.Put(local)
-		}
-		return dst, stats
-	}
-	return runJoinProbeParallel(
-		dst, n, useBloom, workers, morselSize, arena,
-		func(w *joinProbeWorker) *[]joinProbePair { return &w.pairs },
+	return b.runProbeBatchPairs(dst, len(keys), kind, opts, arena,
 		func(out []joinProbePair, s, e int, ub bool, sc *joinProbeScratch) []joinProbePair {
 			return b.probeInt64PairsMorsel(out, keys, s, e, kind, ub, sc)
-		},
-	)
+		})
 }
 
 // probeInt64RowsBatch probes typed int64 keys against the immutable joinBuild b
@@ -145,38 +136,10 @@ func (b *joinBuild) probeInt64RowsBatch(
 	opts joinProbeOptions,
 	arena *joinProbeArena,
 ) ([]uint32, joinProbeStats) {
-	dst = dst[:0]
-	n := len(keys)
-	if n == 0 {
-		return dst, joinProbeStats{}
-	}
-	if !b.active {
-		if kind == joinProbeAnti {
-			dst = ensureSliceCap(dst, n)
-			for i := range n {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, joinProbeStats{}
-	}
-	workers, morselSize := opts.normalize(n)
-	useBloom := !opts.DisableBloom
-	if workers == 1 {
-		local, pooledScratch := arena.acquireScratch()
-		dst = b.probeInt64RowsMorsel(dst, keys, 0, n, kind, useBloom, local)
-		stats := local.stats
-		if pooledScratch {
-			joinProbeScratchPool.Put(local)
-		}
-		return dst, stats
-	}
-	return runJoinProbeParallel(
-		dst, n, useBloom, workers, morselSize, arena,
-		func(w *joinProbeWorker) *[]uint32 { return &w.rows },
+	return b.runProbeBatchRows(dst, len(keys), kind, opts, arena,
 		func(out []uint32, s, e int, ub bool, sc *joinProbeScratch) []uint32 {
 			return b.probeInt64RowsMorsel(out, keys, s, e, kind, ub, sc)
-		},
-	)
+		})
 }
 
 func runJoinProbeParallel[Out any](

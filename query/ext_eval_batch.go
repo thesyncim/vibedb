@@ -145,25 +145,53 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 		}
 		strict := p.fn.Strict()
 
+		rowOf := func(i int) int {
+			if hasPredicate {
+				return sel[i]
+			}
+			return startRow + i
+		}
+		emitFloat := func(f float64, i int) (bool, error) {
+			if strict && st.nulls[i] {
+				dstCells[i] = nullCell()
+				return true, nil
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				dstCells[i] = nullCell()
+				return true, nil
+			}
+			if f == 0 {
+				f = 0
+			}
+			cell := Cell{kind: TypeNumber, word: math.Float64bits(f)}
+			if err := result.admitResultCell(cell); err != nil {
+				return true, err
+			}
+			dstCells[i] = cell
+			return true, nil
+		}
+		emitInt := func(v int64, i int) (bool, error) {
+			if strict && st.nulls[i] {
+				dstCells[i] = nullCell()
+				return true, nil
+			}
+			cell := Cell{kind: TypeNumber, flag: cellInteger, word: uint64(v)}
+			if err := result.admitResultCell(cell); err != nil {
+				return true, err
+			}
+			dstCells[i] = cell
+			return true, nil
+		}
+
 		switch p.batchKind {
 		case "i64":
-			if cap(st.inI64) < rows {
-				st.inI64 = make([]int64, rows)
-				st.outI64 = make([]int64, rows)
-			} else {
-				st.inI64 = st.inI64[:rows]
-				st.outI64 = st.outI64[:rows]
-			}
+			st.inI64 = resize(st.inI64, rows)
+			st.outI64 = resize(st.outI64, rows)
 			srcCells := result.Columns[p.depCol].Cells
-			for i := 0; i < rows; i++ {
-				srcRow := startRow + i
-				if hasPredicate {
-					srcRow = sel[i]
-				}
-				c := srcCells[srcRow]
+			for i := range rows {
+				c := srcCells[rowOf(i)]
 				if c.IsNull() {
-					st.nulls[i] = true
-					st.inI64[i] = 0
+					st.nulls[i], st.inI64[i] = true, 0
 					continue
 				}
 				v, ok := cellExtractInt64(c)
@@ -175,36 +203,20 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 			if err := p.fn.EvalI64Batch(st.inI64, st.outI64); err != nil {
 				return true, err
 			}
-			for i := 0; i < rows; i++ {
-				if strict && st.nulls[i] {
-					dstCells[i] = nullCell()
-					continue
-				}
-				cell := Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.outI64[i])}
-				if err := result.admitResultCell(cell); err != nil {
+			for i := range rows {
+				if _, err := emitInt(st.outI64[i], i); err != nil {
 					return true, err
 				}
-				dstCells[i] = cell
 			}
 
 		case "f64":
-			if cap(st.inF64) < rows {
-				st.inF64 = make([]float64, rows)
-				st.outF64 = make([]float64, rows)
-			} else {
-				st.inF64 = st.inF64[:rows]
-				st.outF64 = st.outF64[:rows]
-			}
+			st.inF64 = resize(st.inF64, rows)
+			st.outF64 = resize(st.outF64, rows)
 			srcCells := result.Columns[p.depCol].Cells
-			for i := 0; i < rows; i++ {
-				srcRow := startRow + i
-				if hasPredicate {
-					srcRow = sel[i]
-				}
-				c := srcCells[srcRow]
+			for i := range rows {
+				c := srcCells[rowOf(i)]
 				if c.IsNull() {
-					st.nulls[i] = true
-					st.inF64[i] = 0
+					st.nulls[i], st.inF64[i] = true, 0
 					continue
 				}
 				v, ok := cellExtractFloat64(c)
@@ -216,44 +228,20 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 			if err := p.fn.EvalF64Batch(st.inF64, st.outF64); err != nil {
 				return true, err
 			}
-			for i := 0; i < rows; i++ {
-				if strict && st.nulls[i] {
-					dstCells[i] = nullCell()
-					continue
-				}
-				f := st.outF64[i]
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					dstCells[i] = nullCell()
-					continue
-				}
-				if f == 0 {
-					f = 0
-				}
-				cell := Cell{kind: TypeNumber, word: math.Float64bits(f)}
-				if err := result.admitResultCell(cell); err != nil {
+			for i := range rows {
+				if _, err := emitFloat(st.outF64[i], i); err != nil {
 					return true, err
 				}
-				dstCells[i] = cell
 			}
 
 		case "f32":
-			if cap(st.inF32) < rows {
-				st.inF32 = make([]float32, rows)
-				st.outF32 = make([]float32, rows)
-			} else {
-				st.inF32 = st.inF32[:rows]
-				st.outF32 = st.outF32[:rows]
-			}
+			st.inF32 = resize(st.inF32, rows)
+			st.outF32 = resize(st.outF32, rows)
 			srcCells := result.Columns[p.depCol].Cells
-			for i := 0; i < rows; i++ {
-				srcRow := startRow + i
-				if hasPredicate {
-					srcRow = sel[i]
-				}
-				c := srcCells[srcRow]
+			for i := range rows {
+				c := srcCells[rowOf(i)]
 				if c.IsNull() {
-					st.nulls[i] = true
-					st.inF32[i] = 0
+					st.nulls[i], st.inF32[i] = true, 0
 					continue
 				}
 				v, ok := cellExtractFloat64(c)
@@ -265,48 +253,23 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 			if err := p.fn.EvalF32Batch(st.inF32, st.outF32); err != nil {
 				return true, err
 			}
-			for i := 0; i < rows; i++ {
-				if strict && st.nulls[i] {
-					dstCells[i] = nullCell()
-					continue
-				}
-				f := float64(st.outF32[i])
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					dstCells[i] = nullCell()
-					continue
-				}
-				if f == 0 {
-					f = 0
-				}
-				cell := Cell{kind: TypeNumber, word: math.Float64bits(f)}
-				if err := result.admitResultCell(cell); err != nil {
+			for i := range rows {
+				if _, err := emitFloat(float64(st.outF32[i]), i); err != nil {
 					return true, err
 				}
-				dstCells[i] = cell
 			}
 
 		case "i64_binary":
-			if cap(st.inI64) < rows {
-				st.inI64 = make([]int64, rows)
-				st.inI64B = make([]int64, rows)
-				st.outI64 = make([]int64, rows)
-			} else {
-				st.inI64 = st.inI64[:rows]
-				st.inI64B = st.inI64B[:rows]
-				st.outI64 = st.outI64[:rows]
-			}
+			st.inI64 = resize(st.inI64, rows)
+			st.inI64B = resize(st.inI64B, rows)
+			st.outI64 = resize(st.outI64, rows)
 			srcA := result.Columns[p.depCol].Cells
 			srcB := result.Columns[p.depColB].Cells
-			for i := 0; i < rows; i++ {
-				srcRow := startRow + i
-				if hasPredicate {
-					srcRow = sel[i]
-				}
-				ca, cb := srcA[srcRow], srcB[srcRow]
+			for i := range rows {
+				sr := rowOf(i)
+				ca, cb := srcA[sr], srcB[sr]
 				if ca.IsNull() || cb.IsNull() {
-					st.nulls[i] = true
-					st.inI64[i] = 0
-					st.inI64B[i] = 0
+					st.nulls[i], st.inI64[i], st.inI64B[i] = true, 0, 0
 					continue
 				}
 				va, okA := cellExtractInt64(ca)
@@ -314,22 +277,15 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 				if !okA || !okB {
 					return false, nil
 				}
-				st.inI64[i] = va
-				st.inI64B[i] = vb
+				st.inI64[i], st.inI64B[i] = va, vb
 			}
 			if err := p.fn.EvalI64BinaryBatch(st.inI64, st.inI64B, st.outI64); err != nil {
 				return true, err
 			}
-			for i := 0; i < rows; i++ {
-				if strict && st.nulls[i] {
-					dstCells[i] = nullCell()
-					continue
-				}
-				cell := Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.outI64[i])}
-				if err := result.admitResultCell(cell); err != nil {
+			for i := range rows {
+				if _, err := emitInt(st.outI64[i], i); err != nil {
 					return true, err
 				}
-				dstCells[i] = cell
 			}
 
 		case "bytes":

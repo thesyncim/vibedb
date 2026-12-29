@@ -166,21 +166,45 @@ func (c *VecInt64Col) IsValid(i int) bool {
 	return i >= 0 && i < c.Len && (c.Valid[i>>6]&(uint64(1)<<uint(i&63))) != 0
 }
 
-func (c *VecInt64Col) allValid() bool {
-	full := c.Len >> 6
+func vecValidAll(valid *[VecMaskWords]uint64, n int) bool {
+	full := n >> 6
 	for w := 0; w < full; w++ {
-		if c.Valid[w] != ^uint64(0) {
+		if valid[w] != ^uint64(0) {
 			return false
 		}
 	}
-	if rem := uint(c.Len & 63); rem > 0 {
+	if rem := uint(n & 63); rem > 0 {
 		need := (uint64(1) << rem) - 1
-		if c.Valid[full]&need != need {
+		if valid[full]&need != need {
 			return false
 		}
 	}
 	return true
 }
+
+func vecApplyValidMask(out *VecSelection, valid *[VecMaskWords]uint64, n int) {
+	full := n >> 6
+	for w := 0; w < full; w++ {
+		out.Mask[w] &= valid[w]
+	}
+	if rem := uint(n & 63); rem > 0 {
+		out.Mask[full] &= valid[full] & ((uint64(1) << rem) - 1)
+		full++
+	}
+	for w := full; w < VecMaskWords; w++ {
+		out.Mask[w] = 0
+	}
+	out.HasIdx = false
+	out.Count = -1
+}
+
+func vecAndValid(dst, a, b *[VecMaskWords]uint64) {
+	for w := 0; w < VecMaskWords; w++ {
+		dst[w] = a[w] & b[w]
+	}
+}
+
+func (c *VecInt64Col) allValid() bool { return vecValidAll(&c.Valid, c.Len) }
 
 // VecFloat64Col is a strictly pointer-free 1,024-row float64 column vector.
 type VecFloat64Col struct {
@@ -224,21 +248,7 @@ func (c *VecFloat64Col) IsValid(i int) bool {
 	return i >= 0 && i < c.Len && (c.Valid[i>>6]&(uint64(1)<<uint(i&63))) != 0
 }
 
-func (c *VecFloat64Col) allValid() bool {
-	full := c.Len >> 6
-	for w := 0; w < full; w++ {
-		if c.Valid[w] != ^uint64(0) {
-			return false
-		}
-	}
-	if rem := uint(c.Len & 63); rem > 0 {
-		need := (uint64(1) << rem) - 1
-		if c.Valid[full]&need != need {
-			return false
-		}
-	}
-	return true
-}
+func (c *VecFloat64Col) allValid() bool { return vecValidAll(&c.Valid, c.Len) }
 
 // VecStringCol is a strictly pointer-free 1,024-row flat byte-arena string column.
 type VecStringCol struct {
@@ -298,9 +308,7 @@ func (dst *VecInt64Col) Add(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecAddInt64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Sub computes dst = a - b with NULL propagation.
@@ -308,9 +316,7 @@ func (dst *VecInt64Col) Sub(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecSubInt64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Mul computes dst = a * b with NULL propagation.
@@ -318,9 +324,7 @@ func (dst *VecInt64Col) Mul(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecMulInt64Scalar(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Div computes dst = a / b with NULL propagation and div-by-zero /
@@ -328,9 +332,7 @@ func (dst *VecInt64Col) Mul(a, b *VecInt64Col) {
 func (dst *VecInt64Col) Div(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 	for i := 0; i < n; i++ {
 		d := b.Vals[i]
 		if d == 0 || (a.Vals[i] == math.MinInt64 && d == -1) {
@@ -347,9 +349,7 @@ func (dst *VecFloat64Col) Add(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecAddFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Sub computes dst = a - b with NULL propagation.
@@ -357,9 +357,7 @@ func (dst *VecFloat64Col) Sub(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecSubFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Mul computes dst = a * b with NULL propagation.
@@ -367,9 +365,7 @@ func (dst *VecFloat64Col) Mul(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecMulFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Div computes dst = a / b with NULL propagation.
@@ -377,9 +373,7 @@ func (dst *VecFloat64Col) Div(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecDivFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
-	for w := 0; w < VecMaskWords; w++ {
-		dst.Valid[w] = a.Valid[w] & b.Valid[w]
-	}
+	vecAndValid(&dst.Valid, &a.Valid, &b.Valid)
 }
 
 // Filter writes a validity-masked selection bitmask for col <op> thresh.
@@ -409,19 +403,7 @@ func (col *VecInt64Col) Filter(op VecCmpOp, thresh int64, out *VecSelection) {
 		vecFilterInt64EQImpl(col.Vals[:n], thresh, &out.Mask)
 		out.Not(n)
 	}
-	full := n >> 6
-	for w := 0; w < full; w++ {
-		out.Mask[w] &= col.Valid[w]
-	}
-	if rem := uint(n & 63); rem > 0 {
-		out.Mask[full] &= col.Valid[full] & ((uint64(1) << rem) - 1)
-		full++
-	}
-	for w := full; w < VecMaskWords; w++ {
-		out.Mask[w] = 0
-	}
-	out.HasIdx = false
-	out.Count = -1
+	vecApplyValidMask(out, &col.Valid, n)
 }
 
 // Filter writes a validity-masked selection bitmask for col <op> thresh.
@@ -458,19 +440,7 @@ func (col *VecFloat64Col) Filter(op VecCmpOp, thresh float64, out *VecSelection)
 			}
 		}
 	}
-	full := n >> 6
-	for w := 0; w < full; w++ {
-		out.Mask[w] &= col.Valid[w]
-	}
-	if rem := uint(n & 63); rem > 0 {
-		out.Mask[full] &= col.Valid[full] & ((uint64(1) << rem) - 1)
-		full++
-	}
-	for w := full; w < VecMaskWords; w++ {
-		out.Mask[w] = 0
-	}
-	out.HasIdx = false
-	out.Count = -1
+	vecApplyValidMask(out, &col.Valid, n)
 }
 
 // FilterEq writes a validity-masked selection bitmask where col[i] == target.
@@ -486,6 +456,19 @@ func (col *VecStringCol) FilterEq(target []byte, out *VecSelection) {
 	out.Count = -1
 }
 
+func vecMaskWord(valid *[16]uint64, sel *VecSelection, w, words, n int) uint64 {
+	m := valid[w]
+	if sel != nil {
+		m &= sel.Mask[w]
+	}
+	if w == words-1 {
+		if rem := uint(n & 63); rem > 0 {
+			m &= (uint64(1) << rem) - 1
+		}
+	}
+	return m
+}
+
 // Sum sums non-null selected rows (or all non-null rows when sel == nil).
 func (col *VecInt64Col) Sum(sel *VecSelection) (int64, int) {
 	n := col.Len
@@ -499,15 +482,7 @@ func (col *VecInt64Col) Sum(sel *VecSelection) (int64, int) {
 	cnt := 0
 	words := (n + 63) >> 6
 	for w := 0; w < words; w++ {
-		m := col.Valid[w]
-		if sel != nil {
-			m &= sel.Mask[w]
-		}
-		if w == words-1 {
-			if rem := uint(n & 63); rem > 0 {
-				m &= (uint64(1) << rem) - 1
-			}
-		}
+		m := vecMaskWord(&col.Valid, sel, w, words, n)
 		if m == 0 {
 			continue
 		}
@@ -521,13 +496,11 @@ func (col *VecInt64Col) Sum(sel *VecSelection) (int64, int) {
 		cnt += pc
 		if pc <= 8 {
 			for m != 0 {
-				tz := bits.TrailingZeros64(m)
-				sum += col.Vals[base+tz]
+				sum += col.Vals[base+bits.TrailingZeros64(m)]
 				m &= m - 1
 			}
 			continue
 		}
-		// Branchless 4-way masked accumulation for dense/medium bitmasks.
 		vals := col.Vals[base : base+64]
 		var s0, s1, s2, s3 int64
 		for i := 0; i < 64; i += 4 {
@@ -555,15 +528,7 @@ func (col *VecFloat64Col) Sum(sel *VecSelection) (float64, int) {
 	cnt := 0
 	words := (n + 63) >> 6
 	for w := 0; w < words; w++ {
-		m := col.Valid[w]
-		if sel != nil {
-			m &= sel.Mask[w]
-		}
-		if w == words-1 {
-			if rem := uint(n & 63); rem > 0 {
-				m &= (uint64(1) << rem) - 1
-			}
-		}
+		m := vecMaskWord(&col.Valid, sel, w, words, n)
 		if m == 0 {
 			continue
 		}
@@ -574,8 +539,7 @@ func (col *VecFloat64Col) Sum(sel *VecSelection) (float64, int) {
 			continue
 		}
 		for m != 0 {
-			tz := bits.TrailingZeros64(m)
-			sum += col.Vals[base+tz]
+			sum += col.Vals[base+bits.TrailingZeros64(m)]
 			cnt++
 			m &= m - 1
 		}
