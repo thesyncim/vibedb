@@ -1,14 +1,10 @@
 package storeio
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 )
 
-// BenchmarkTxnMarkerEntryCurrent compares the live cached-identity check with
-// the prior descriptor-Stat implementation. Marker creation and all
-// filesystem setup remain outside the timed loops.
+// BenchmarkTxnMarkerEntryCurrent measures the live cached-identity check.
 func BenchmarkTxnMarkerEntryCurrent(b *testing.B) {
 	marker, _ := createTestTxnMarker(b, 8*TxnMarkerMinSectorSize)
 	defer marker.Close()
@@ -25,29 +21,4 @@ func BenchmarkTxnMarkerEntryCurrent(b *testing.B) {
 			}
 		}
 	})
-	b.Run("descriptor-stat-control", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			current, err := marker.entryCurrentWithDescriptorStat()
-			if err != nil || !current {
-				b.Fatalf("descriptor-stat control = %t, %v", current, err)
-			}
-		}
-	})
-}
-
-func (marker *TxnMarker) entryCurrentWithDescriptorStat() (bool, error) {
-	if marker == nil || marker.file == nil || marker.root == nil {
-		return false, ErrInvalidWrite
-	}
-	fileInfo, err := marker.file.Stat()
-	if err != nil {
-		return false, err
-	}
-	entryInfo, err := marker.root.Lstat(filepath.Base(marker.path))
-	if err != nil {
-		return false, err
-	}
-	return entryInfo.Mode().IsRegular() && os.SameFile(fileInfo, entryInfo), nil
 }

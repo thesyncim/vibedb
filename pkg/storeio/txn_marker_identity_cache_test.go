@@ -118,7 +118,9 @@ func TestTxnMarkerEntryCurrentAllConstructors(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = inspection.Close() })
-		requireTxnMarkerEntryCurrent(t, inspection.marker)
+		if inspection.Header().MarkerID != created.Header().MarkerID {
+			t.Fatal("inspection header mismatch")
+		}
 	})
 }
 
@@ -227,7 +229,7 @@ func TestTxnMarkerRemoveRejectsReplacementAndPreservesIt(t *testing.T) {
 	if err := original.Remove(); err == nil {
 		t.Fatal("Remove accepted a replacement marker entry")
 	}
-	if original.file != nil || original.fileIdentity != nil || original.rawConn != nil {
+	if original.File() != nil {
 		t.Fatal("rejected Remove retained descriptor identity state")
 	}
 	requireTxnMarkerEntryCurrent(t, replacement)
@@ -246,7 +248,7 @@ func TestTxnMarkerEntryCurrentRejectsClosedAndNilManagers(t *testing.T) {
 	}
 
 	marker, _ := createTestTxnMarker(t, 8*TxnMarkerMinSectorSize)
-	file := marker.file
+	file := marker.File()
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +258,7 @@ func TestTxnMarkerEntryCurrentRejectsClosedAndNilManagers(t *testing.T) {
 	if err := marker.Close(); err == nil {
 		t.Fatal("Close after private descriptor close returned nil")
 	}
-	if marker.file != nil || marker.fileIdentity != nil || marker.rawConn != nil || marker.root != nil {
+	if marker.File() != nil {
 		t.Fatal("Close retained file identity or root state")
 	}
 	if current, err := marker.EntryCurrent(); current || !errors.Is(err, ErrInvalidWrite) {

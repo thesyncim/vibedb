@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/thesyncim/vibekit/txnmarker"
 )
 
 func TestPortableSealedHeadersRequireExplicitMode(t *testing.T) {
@@ -165,12 +167,12 @@ func TestPortableSealedTxnMarkerReopenAndFailures(t *testing.T) {
 	if err := marker.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	write := marker.writeAt
-	marker.writeAt = func([]byte, int64) (int, error) { return 0, syscall.ENOSPC }
+	fm := NewFaultTxnMarker(marker)
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultENOSPCAppend})
 	if seq, err := marker.AppendDecision(2, testTxnTableRefs(1)); seq != 0 || !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("disk-full decision = %d, %v", seq, err)
 	}
-	marker.writeAt = write
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultNone})
 	if err := marker.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -220,10 +222,13 @@ func TestPortableReopenNeedsNoAllocationSyncButWritesStillSync(t *testing.T) {
 	}
 	productionSync := strictAllocationDataSync
 	t.Cleanup(func() { strictAllocationDataSync = productionSync })
-	strictAllocationDataSync = func(*os.File) error {
+	syncHook := func(*os.File) error {
 		t.Error("read-only portable reopen performed allocation sync")
 		return syscall.EIO
 	}
+	strictAllocationDataSync = syncHook
+	restoreTxnSync := txnmarker.SetStrictAllocationDataSync(syncHook)
+	t.Cleanup(restoreTxnSync)
 	file, err = os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -240,7 +245,8 @@ func TestPortableReopenNeedsNoAllocationSyncButWritesStillSync(t *testing.T) {
 	}
 	defer marker.Close()
 	journal.journalDataSync = func(*os.File) error { return syscall.EIO }
-	marker.markerSync = func(*os.File) error { return syscall.EIO }
+	fm := NewFaultTxnMarker(marker)
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultSyncError})
 	if err := journal.Sync(true); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("portable journal swallowed failed write fence: %v", err)
 	}

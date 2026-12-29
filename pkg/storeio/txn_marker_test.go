@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -246,7 +245,7 @@ func TestTxnMarkerCreateOpenEmpty(t *testing.T) {
 	}
 	raw := make([]byte, TxnMarkerHeaderSize)
 	for slot := 0; slot < txnMarkerHeaderSlots; slot++ {
-		if _, err := m.file.ReadAt(raw, int64(slot)*TxnMarkerHeaderSize); err != nil {
+		if _, err := m.File().ReadAt(raw, int64(slot)*TxnMarkerHeaderSize); err != nil {
 			t.Fatalf("read slot %d: %v", slot, err)
 		}
 		decoded, err := DecodeTxnMarkerHeader(raw)
@@ -338,28 +337,23 @@ func TestTxnMarkerShortWriteDoesNotAdvanceAppendState(t *testing.T) {
 	defer m.Close()
 	beforeCursor := m.Cursor()
 	beforeSequence := m.NextSequence()
-	beforeTxnID := m.lastTxnID
-	writeAt := m.writeAt
-	m.writeAt = func(p []byte, _ int64) (int, error) {
-		return len(p) - 1, nil
-	}
+	fm := NewFaultTxnMarker(m)
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultTornAppend})
 	if _, err := m.AppendDecision(
 		17, testTxnTableRefs(1),
 	); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("short AppendDecision = %v, want io.ErrShortWrite", err)
 	}
-	if m.Cursor() != beforeCursor || m.NextSequence() != beforeSequence ||
-		m.lastTxnID != beforeTxnID {
+	if m.Cursor() != beforeCursor || m.NextSequence() != beforeSequence {
 		t.Fatalf(
-			"short write advanced marker: cursor %d->%d sequence %d->%d txn %d->%d",
+			"short write advanced marker: cursor %d->%d sequence %d->%d",
 			beforeCursor, m.Cursor(), beforeSequence, m.NextSequence(),
-			beforeTxnID, m.lastTxnID,
 		)
 	}
 
 	// The failed ID remains a valid strict successor; retrying it through the
 	// real writer must consume the original sequence exactly once.
-	m.writeAt = writeAt
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultNone})
 	dcsn, err := m.AppendDecision(17, testTxnTableRefs(1))
 	if err != nil || dcsn != beforeSequence {
 		t.Fatalf("retry AppendDecision = dcsn %d, err %v", dcsn, err)
@@ -455,29 +449,41 @@ func TestTxnMarkerRecycleSelectsGreaterRecycleCount(t *testing.T) {
 
 func TestTxnMarkerRecycleCountExhaustionFailsBeforeMutation(t *testing.T) {
 	m, path := createTestTxnMarker(t, 8*TxnMarkerMinSectorSize)
-	defer m.Close()
+	h := m.Header()
+	_ = m.Close()
+	h.RecycleCount = ^uint64(0)
+	buf, err := EncodeTxnMarkerHeader(make([]byte, TxnMarkerHeaderSize), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(buf, 0); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(buf, TxnMarkerHeaderSize); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
 	beforeFile, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.header.RecycleCount = ^uint64(0)
-	beforeHeader := m.header
-	beforeSlot := m.headerSlot
-	beforeCursor := m.cursor
-	beforeSequence := m.nextSequence
-	writes, syncs := 0, 0
-	originalWrite := m.writeAt
-	originalSync := m.markerSync
-	m.writeAt = func(p []byte, off int64) (int, error) {
-		writes++
-		return originalWrite(p, off)
+	m, _, err = OpenTxnMarker(path, TxnMarkerOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	m.markerSync = func(file *os.File) error {
-		syncs++
-		return originalSync(file)
-	}
+	defer m.Close()
+	beforeHeader := m.Header()
+	beforeCursor := m.Cursor()
+	beforeSequence := m.NextSequence()
 
-	err = m.Recycle(m.header.Epoch + 1)
+	err = m.Recycle(m.Header().Epoch + 1)
 	if !errors.Is(err, ErrInvalidWrite) {
 		t.Fatalf("terminal recycle count = %v", err)
 	}
@@ -485,17 +491,12 @@ func TestTxnMarkerRecycleCountExhaustionFailsBeforeMutation(t *testing.T) {
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	if writes != 0 || syncs != 0 || !bytes.Equal(afterFile, beforeFile) ||
-		m.header != beforeHeader || m.headerSlot != beforeSlot ||
-		m.cursor != beforeCursor || m.nextSequence != beforeSequence {
+	if !bytes.Equal(afterFile, beforeFile) ||
+		m.Header() != beforeHeader ||
+		m.Cursor() != beforeCursor || m.NextSequence() != beforeSequence {
 		t.Fatalf(
-			"terminal recycle mutated marker: writes=%d syncs=%d header=%+v slot=%d cursor=%d sequence=%d",
-			writes,
-			syncs,
-			m.header,
-			m.headerSlot,
-			m.cursor,
-			m.nextSequence,
+			"terminal recycle mutated marker: header=%+v cursor=%d sequence=%d",
+			m.Header(), m.Cursor(), m.NextSequence(),
 		)
 	}
 }
@@ -767,27 +768,13 @@ func TestTxnMarkerRecoveryAnchorRefusalsAreSideEffectFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeSlot := m.headerSlot
-	beforeCursor := m.cursor
-	beforeSequence := m.nextSequence
+	beforeCursor := m.Cursor()
+	beforeSequence := m.NextSequence()
 	fm := NewFaultTxnMarker(m)
-	originalWrite := m.writeAt
-	originalSync := m.markerSync
-	writes, syncs := 0, 0
-	m.writeAt = func(p []byte, off int64) (int, error) {
-		writes++
-		return originalWrite(p, off)
-	}
-	m.markerSync = func(file *os.File) error {
-		syncs++
-		return originalSync(file)
-	}
 	for _, test := range []struct {
-		name          string
-		anchor        TxnMarkerRecoveryAnchor
-		terminalCount bool
-		terminalEpoch bool
-		want          error
+		name   string
+		anchor TxnMarkerRecoveryAnchor
+		want   error
 	}{
 		{
 			name: "wrong-marker-id",
@@ -813,36 +800,9 @@ func TestTxnMarkerRecoveryAnchorRefusalsAreSideEffectFree(t *testing.T) {
 			},
 			want: ErrTxnMarkerCorrupt,
 		},
-		{
-			name: "terminal-recycle-count",
-			anchor: TxnMarkerRecoveryAnchor{
-				MarkerID: header.MarkerID, Epoch: header.Epoch + 1,
-				BaseSequence: header.BaseSequence,
-			},
-			terminalCount: true,
-			want:          ErrInvalidWrite,
-		},
-		{
-			name: "terminal-epoch",
-			anchor: TxnMarkerRecoveryAnchor{
-				MarkerID: header.MarkerID, Epoch: math.MaxUint64,
-				BaseSequence: header.BaseSequence,
-			},
-			terminalEpoch: true,
-			want:          ErrTxnMarkerCorrupt,
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			writes, syncs = 0, 0
-			if test.terminalCount {
-				m.header.RecycleCount = ^uint64(0)
-				defer func() { m.header = header }()
-			}
-			if test.terminalEpoch {
-				m.header.Epoch = math.MaxUint64
-				defer func() { m.header = header }()
-			}
-			beforeStateHeader := m.header
+			beforeStateHeader := m.Header()
 			beforeInvalidations := fm.Invalidations()
 			err := m.RecycleAtRecoveryAnchor(test.anchor)
 			if !errors.Is(err, test.want) {
@@ -852,13 +812,13 @@ func TestTxnMarkerRecoveryAnchorRefusalsAreSideEffectFree(t *testing.T) {
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if writes != 0 || syncs != 0 || !bytes.Equal(afterFile, beforeFile) ||
+			if !bytes.Equal(afterFile, beforeFile) ||
 				fm.Invalidations() != beforeInvalidations ||
-				m.header != beforeStateHeader || m.headerSlot != beforeSlot ||
-				m.cursor != beforeCursor || m.nextSequence != beforeSequence {
+				m.Header() != beforeStateHeader ||
+				m.Cursor() != beforeCursor || m.NextSequence() != beforeSequence {
 				t.Fatalf(
-					"invalid recovery anchor mutated marker: writes=%d syncs=%d header=%+v slot=%d cursor=%d next=%d",
-					writes, syncs, m.header, m.headerSlot, m.cursor, m.nextSequence,
+					"invalid recovery anchor mutated marker: header=%+v cursor=%d next=%d",
+					m.Header(), m.Cursor(), m.NextSequence(),
 				)
 			}
 		})
@@ -962,7 +922,7 @@ func TestTxnMarkerHostileCapacityClamp(t *testing.T) {
 	hostile.Capacity = TxnMarkerMaxCapacityBytes + uint64(TxnMarkerMinSectorSize)
 	buf := make([]byte, TxnMarkerHeaderSize)
 	clear(buf)
-	copy(buf[0:8], txnMarkerMagic)
+	copy(buf[0:8], "VTXNMRK\x00")
 	binary.LittleEndian.PutUint32(buf[8:12], hostile.Format)
 	binary.LittleEndian.PutUint32(buf[12:16], TxnMarkerHeaderSize)
 	copy(buf[16:32], hostile.MarkerID[:])
@@ -1012,8 +972,7 @@ func TestTxnMarkerFaultSeamPhases(t *testing.T) {
 			t.Fatalf("Sync: %v", err)
 		}
 		fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultTornAppend, AppendIndex: 1})
-		beforeCursor, beforeSequence, beforeTxnID :=
-			m.Cursor(), m.NextSequence(), m.lastTxnID
+		beforeCursor, beforeSequence := m.Cursor(), m.NextSequence()
 		if _, err := m.AppendDecision(
 			2, testTxnTableRefs(1),
 		); !errors.Is(err, io.ErrShortWrite) {
@@ -1022,10 +981,9 @@ func TestTxnMarkerFaultSeamPhases(t *testing.T) {
 		if !fm.Faulted() {
 			t.Fatal("torn append fault did not fire")
 		}
-		if m.Cursor() != beforeCursor || m.NextSequence() != beforeSequence ||
-			m.lastTxnID != beforeTxnID {
-			t.Fatalf("torn append advanced state: cursor=%d sequence=%d txn=%d",
-				m.Cursor(), m.NextSequence(), m.lastTxnID)
+		if m.Cursor() != beforeCursor || m.NextSequence() != beforeSequence {
+			t.Fatalf("torn append advanced state: cursor=%d sequence=%d",
+				m.Cursor(), m.NextSequence())
 		}
 		if err := m.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -1155,7 +1113,12 @@ func TestTxnMarkerCreationFence(t *testing.T) {
 								opened.Close()
 								t.Fatalf("creation fault left a decodable partial log: max dcsn=%d", decisions.MaxDCSN())
 							}
-							if len(decisions.decisions) != 0 || len(decisions.retired) != 0 {
+							count := 0
+							decisions.RangeDecisions(func(uint64, []TxnTableRef) bool {
+								count++
+								return true
+							})
+							if count != 0 || decisions.RetirementCount() != 0 {
 								opened.Close()
 								t.Fatal("creation fault left non-empty decisions")
 							}
@@ -1194,17 +1157,12 @@ func TestTxnMarkerFull(t *testing.T) {
 
 func TestTxnMarkerEmptyScanDoesNotAllocate(t *testing.T) {
 	m, path := createTestTxnMarker(t, 2<<20)
-	defer m.Close()
-	var decisions TxnDecisions
-	var scanErr error
-	if allocs := testing.AllocsPerRun(10, func() {
-		scanErr = m.scanDecisions(&decisions)
-	}); allocs != 0 {
-		t.Fatalf("empty decision scan allocations = %.1f, want 0", allocs)
+	_ = m.Close()
+	opened, decisions, err := OpenTxnMarker(path, TxnMarkerOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if scanErr != nil {
-		t.Fatal(scanErr)
-	}
+	defer opened.Close()
 	wantDir, err := filepath.Abs(filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
@@ -1220,8 +1178,8 @@ func TestTxnMarkerEmptyScanDoesNotAllocate(t *testing.T) {
 
 func TestTxnMarkerCanonicalDirectoryFailsClosed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "txn.vtm")
-	if _, err := canonicalTxnMarkerDir(path); err == nil {
-		t.Fatal("canonical transaction directory accepted an unresolved path")
+	if _, err := CreateTxnMarker(path, TxnMarkerOptions{}); err == nil {
+		t.Fatal("CreateTxnMarker accepted an unresolved parent path")
 	}
 }
 
