@@ -59,56 +59,48 @@ func EvalLocalRLEAggFromInts(vals []int64, sc *LocalCompressedScratch) pipe.RLEA
 	}
 	if sc == nil {
 		var stackRuns [64]pipe.RLEValRun
-		if n, ok := packIntRunsInto(vals, stackRuns[:]); ok {
-			return pipe.EvalRLEAgg(stackRuns[:n])
+		if runs, ok := packIntRuns(vals, stackRuns[:0], len(stackRuns)); ok {
+			return pipe.EvalRLEAgg(runs)
 		}
 		pooled := localRLEScratchPool.Get()
 		res := EvalLocalRLEAggFromInts(vals, pooled)
 		localRLEScratchPool.Put(pooled)
 		return res
 	}
-	runs := sc.Runs[:0]
-	cur := vals[0]
-	var runLen uint32 = 1
-	for _, v := range vals[1:] {
-		if v == cur && runLen != ^uint32(0) {
-			runLen++
-			continue
-		}
-		runs = append(runs, pipe.RLEValRun{Val: cur, RunLen: runLen})
-		cur = v
-		runLen = 1
-	}
-	runs = append(runs, pipe.RLEValRun{Val: cur, RunLen: runLen})
-	sc.Runs = runs
-	return pipe.EvalRLEAgg(runs)
+	sc.Runs, _ = packIntRuns(vals, sc.Runs[:0], 0)
+	return pipe.EvalRLEAgg(sc.Runs)
 }
 
-func packIntRunsInto(vals []int64, dst []pipe.RLEValRun) (int, bool) {
+// packIntRuns coalesces consecutive equal values into dst. If maxLen > 0 and
+// more runs are needed, it returns (nil, false).
+func packIntRuns(vals []int64, dst []pipe.RLEValRun, maxLen int) ([]pipe.RLEValRun, bool) {
 	if len(vals) == 0 {
-		return 0, true
+		return dst, true
 	}
 	cur := vals[0]
 	var runLen uint32 = 1
-	n := 0
+	flush := func() bool {
+		if maxLen > 0 && len(dst) >= maxLen {
+			return false
+		}
+		dst = append(dst, pipe.RLEValRun{Val: cur, RunLen: runLen})
+		return true
+	}
 	for _, v := range vals[1:] {
 		if v == cur && runLen != ^uint32(0) {
 			runLen++
 			continue
 		}
-		if n >= len(dst) {
-			return 0, false
+		if !flush() {
+			return nil, false
 		}
-		dst[n] = pipe.RLEValRun{Val: cur, RunLen: runLen}
-		n++
 		cur = v
 		runLen = 1
 	}
-	if n >= len(dst) {
-		return 0, false
+	if !flush() {
+		return nil, false
 	}
-	dst[n] = pipe.RLEValRun{Val: cur, RunLen: runLen}
-	return n + 1, true
+	return dst, true
 }
 
 // EvalLocalFORDeltaRangeSumInto evaluates lo <= val <= hi directly over
@@ -351,90 +343,43 @@ func evalLocalDictFilterSumSingle(
 	vb *storeio.ColumnBlock,
 	outSum *int64,
 ) (count int64, ok bool) {
+	if hits != card && hits != 1 && len(mask) == 1 {
+		return evalLocalDictSingleMask64(codes, uint64(card), mask[0], vb, outSum)
+	}
 	rows := len(codes)
 	cardU := uint64(card)
-	if hits == card {
-		for _, c := range codes {
-			if uint64(c) >= cardU {
-				return 0, false
-			}
-		}
-		if vb == nil {
-			return int64(rows), true
-		}
-		var s int64
-		for _, v := range vb.Ints[:rows] {
-			var addOK bool
-			s, addOK = checkedAddInt64(s, v)
-			if !addOK {
-				return 0, false
-			}
-		}
-		*outSum = s
-		return int64(rows), true
+	var s int64
+	var vals []int64
+	if vb != nil {
+		vals = vb.Ints[:rows]
 	}
-	if hits == 1 {
-		if vb == nil {
-			for _, c := range codes {
-				if uint64(c) >= cardU {
-					return 0, false
-				}
-				if c == firstCode {
-					count++
-				}
-			}
-			return count, true
+	for r, c := range codes {
+		if uint64(c) >= cardU {
+			return 0, false
 		}
-		var s int64
-		vals := vb.Ints[:rows]
-		for r, c := range codes {
-			if uint64(c) >= cardU {
-				return 0, false
-			}
+		switch {
+		case hits == card:
+		case hits == 1:
 			if c != firstCode {
 				continue
 			}
+		default:
+			if (mask[c>>6] & (uint64(1) << uint(c&63))) == 0 {
+				continue
+			}
+		}
+		if vb != nil {
 			var addOK bool
 			s, addOK = checkedAddInt64(s, vals[r])
 			if !addOK {
 				return 0, false
 			}
-			count++
-		}
-		*outSum = s
-		return count, true
-	}
-	if len(mask) == 1 {
-		return evalLocalDictSingleMask64(codes, cardU, mask[0], vb, outSum)
-	}
-	if vb == nil {
-		for _, c := range codes {
-			if uint64(c) >= cardU {
-				return 0, false
-			}
-			if (mask[c>>6] & (uint64(1) << uint(c&63))) != 0 {
-				count++
-			}
-		}
-		return count, true
-	}
-	var s int64
-	vals := vb.Ints[:rows]
-	for r, c := range codes {
-		if uint64(c) >= cardU {
-			return 0, false
-		}
-		if (mask[c>>6] & (uint64(1) << uint(c&63))) == 0 {
-			continue
-		}
-		var addOK bool
-		s, addOK = checkedAddInt64(s, vals[r])
-		if !addOK {
-			return 0, false
 		}
 		count++
 	}
-	*outSum = s
+	if vb != nil {
+		*outSum = s
+	}
 	return count, true
 }
 

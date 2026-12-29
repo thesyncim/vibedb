@@ -243,6 +243,14 @@ func allRowsSel(rows int, selIn, dst []uint16) []uint16 {
 	return dst
 }
 
+func appendSetBitsU16(out []uint16, word uint64, base uint16) []uint16 {
+	for word != 0 {
+		out = append(out, base+uint16(bits.TrailingZeros64(word)))
+		word &= word - 1
+	}
+	return out
+}
+
 func filterBoolCol(col *columnbatch.Column, want bool, selIn, selOut []uint16) []uint16 {
 	out := selOut[:0]
 	if col == nil || col.Rows == 0 {
@@ -282,24 +290,14 @@ func filterBoolCol(col *columnbatch.Column, want bool, selIn, selOut []uint16) [
 				}
 				continue
 			}
-			for word != 0 {
-				tz := uint16(bits.TrailingZeros64(word))
-				out = append(out, base+tz)
-				word &= word - 1
-			}
+			out = appendSetBitsU16(out, word, base)
 		}
 		if rem := col.Rows & 63; rem != 0 {
-			mask := (uint64(1) << uint(rem)) - 1
-			word := (bools[fullWords] ^ invert) & mask
+			word := (bools[fullWords] ^ invert) & ((uint64(1) << uint(rem)) - 1)
 			if hasNulls {
 				word &^= nulls[fullWords]
 			}
-			base := uint16(fullWords << 6)
-			for word != 0 {
-				tz := uint16(bits.TrailingZeros64(word))
-				out = append(out, base+tz)
-				word &= word - 1
-			}
+			out = appendSetBitsU16(out, word, uint16(fullWords<<6))
 		}
 		return out
 	}

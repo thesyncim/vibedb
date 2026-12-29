@@ -33,15 +33,12 @@ func (j *compressedJoin) merge(e *Exec) error {
 func (j *compressedJoin) mergeProjection(result *Result) {
 	spec := j.spec
 	n := len(spec.Outputs)
+	totalRows := 0
+	for _, worker := range j.workers {
+		totalRows += len(worker.join.projVals) / n
+	}
 	if len(spec.Order) == 0 {
-		totalRows := 0
-		for _, worker := range j.workers {
-			totalRows += len(worker.join.projVals) / n
-		}
-		startRow := max(spec.Offset, 0)
-		if startRow > totalRows {
-			startRow = totalRows
-		}
+		startRow := min(max(spec.Offset, 0), totalRows)
 		endRow := totalRows
 		if spec.HasLimit && spec.Limit >= 0 && startRow+spec.Limit < endRow {
 			endRow = startRow + spec.Limit
@@ -53,8 +50,7 @@ func (j *compressedJoin) mergeProjection(result *Result) {
 			col.Header = spec.Outputs[ci].Header
 			col.Cells = resizeFileProjection(col.Cells, outRows)
 		}
-		rowIdx := 0
-		outIdx := 0
+		rowIdx, outIdx := 0, 0
 		for _, worker := range j.workers {
 			if outIdx >= outRows {
 				break
@@ -65,10 +61,7 @@ func (j *compressedJoin) mergeProjection(result *Result) {
 				rowIdx += wRows
 				continue
 			}
-			localStart := 0
-			if rowIdx < startRow {
-				localStart = startRow - rowIdx
-			}
+			localStart := max(startRow-rowIdx, 0)
 			take := min(wRows-localStart, outRows-outIdx)
 			for k := 0; k < take; k++ {
 				base := (localStart + k) * n
@@ -83,11 +76,7 @@ func (j *compressedJoin) mergeProjection(result *Result) {
 		j.directPublished = true
 		return
 	}
-	rows := 0
-	for _, worker := range j.workers {
-		rows += len(worker.join.projVals) / n
-	}
-	j.coord.prepareRows(rows, n)
+	j.coord.prepareRows(totalRows, n)
 	cells := j.coord.rowCells
 	for _, worker := range j.workers {
 		w := &worker.join

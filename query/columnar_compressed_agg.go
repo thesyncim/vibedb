@@ -109,6 +109,17 @@ func decodeWideOrSparse(
 		})
 }
 
+func (p *plan) mergeColumnarWorkerAggs(sc *fileColumnarScratch, ws []fileColumnarWorker, workers int) bool {
+	for w := 0; w < workers; w++ {
+		for ci := range p.columns {
+			if !sc.aggs[ci].merge(&ws[w].aggs[ci]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (p *plan) runMultiColumnarSingleRowAgg(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -175,12 +186,8 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	}
 
 	_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
-	for w := 0; w < workers; w++ {
-		for ci := range p.columns {
-			if !sc.aggs[ci].merge(&ws[w].aggs[ci]) {
-				return false, nil
-			}
-		}
+	if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
+		return false, nil
 	}
 
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
@@ -245,37 +252,28 @@ func (p *plan) runMultiColumnarGroupedAgg(
 }
 
 func (p *plan) fillTopNSlots(sc *fileColumnarScratch, orderBuf, projBuf []int) (orderSlots, projSlots []int) {
-	if len(p.order) <= len(orderBuf) {
-		orderSlots = orderBuf[:len(p.order)]
-	} else {
-		orderSlots = make([]int, len(p.order))
-	}
+	orderSlots = stackOrAlloc(orderBuf, len(p.order))
 	for i, o := range p.order {
 		orderSlots[i] = sc.valToBatch[o.value]
 	}
-	if len(p.columns) <= len(projBuf) {
-		projSlots = projBuf[:len(p.columns)]
-	} else {
-		projSlots = make([]int, len(p.columns))
-	}
+	projSlots = stackOrAlloc(projBuf, len(p.columns))
 	for i, pc := range p.columns {
 		projSlots[i] = sc.valToBatch[pc.value]
 	}
 	return orderSlots, projSlots
 }
 
-func hasDynamicTopNCol(b *columnbatch.Batch, orderSlots, projSlots []int) bool {
-	for _, s := range orderSlots {
-		if s >= 0 && b.Cols[s].Type == columnbatch.TypeDynamic {
-			return true
-		}
-	}
-	for _, s := range projSlots {
+func hasDynamicCol(b *columnbatch.Batch, slots []int) bool {
+	for _, s := range slots {
 		if s >= 0 && b.Cols[s].Type == columnbatch.TypeDynamic {
 			return true
 		}
 	}
 	return false
+}
+
+func hasDynamicTopNCol(b *columnbatch.Batch, orderSlots, projSlots []int) bool {
+	return hasDynamicCol(b, orderSlots) || hasDynamicCol(b, projSlots)
 }
 
 func (p *plan) runMultiColumnarTopN(
@@ -505,12 +503,7 @@ func (p *plan) runMultiColumnarFallback(
 	_ = hasUnhandled
 	sc.fallbackSeg.Reset()
 	var allColsBuf [64]int
-	var allCols []int
-	if len(colNames) <= len(allColsBuf) {
-		allCols = allColsBuf[:len(colNames)]
-	} else {
-		allCols = make([]int, len(colNames))
-	}
+	allCols := stackOrAlloc(allColsBuf[:], len(colNames))
 	for i := range allCols {
 		allCols[i] = i
 	}

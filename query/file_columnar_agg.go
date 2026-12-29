@@ -54,20 +54,27 @@ func (e *vcsbSnapCacheEntry) findCol(physCol int) (vcsbCachedCol, bool, bool) {
 	return vcsbCachedCol{}, false, false
 }
 
+func findVCSBCacheEntryLocked(router *storeio.ResidentPrimaryRouter, gen, rows uint64) int {
+	for i, e := range vcsbColCache.entries {
+		if e != nil && e.router == router && e.gen == gen && e.rows == rows {
+			return i
+		}
+	}
+	return -1
+}
+
 func markVCSBBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, badCol int) {
 	if badCol < 0 || badCol >= 64 {
 		return
 	}
 	mask := uint64(1) << uint(badCol)
 	vcsbColCache.mu.Lock()
-	for i, e := range vcsbColCache.entries {
-		if e != nil && e.router == router && e.gen == gen && e.rows == rows {
-			next := *e
-			next.badCols |= mask
-			vcsbColCache.entries[i] = &next
-			vcsbColCache.mu.Unlock()
-			return
-		}
+	if i := findVCSBCacheEntryLocked(router, gen, rows); i >= 0 {
+		next := *vcsbColCache.entries[i]
+		next.badCols |= mask
+		vcsbColCache.entries[i] = &next
+		vcsbColCache.mu.Unlock()
+		return
 	}
 	vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{
 		router:  router,
@@ -137,11 +144,8 @@ func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b vcsbCach
 	}
 	vcsbColCache.mu.RLock()
 	var ent *vcsbSnapCacheEntry
-	for _, e := range vcsbColCache.entries {
-		if e != nil && e.router == router && e.gen == gen && e.rows == rows {
-			ent = e
-			break
-		}
+	if i := findVCSBCacheEntryLocked(router, gen, rows); i >= 0 {
+		ent = vcsbColCache.entries[i]
 	}
 	if ent != nil {
 		var hitA, badA, hitB, badB bool
@@ -243,13 +247,7 @@ func buildVCSBCachedCols(
 
 	// Publish immutable entry (copy-on-write slice, deduplicated by physCol).
 	vcsbColCache.mu.Lock()
-	targetIdx := -1
-	for i, e := range vcsbColCache.entries {
-		if e != nil && e.router == router && e.gen == gen && e.rows == rows {
-			targetIdx = i
-			break
-		}
-	}
+	targetIdx := findVCSBCacheEntryLocked(router, gen, rows)
 	if targetIdx < 0 {
 		cols := make([]vcsbCachedCol, 0, 2)
 		cols = append(cols, a)
@@ -531,27 +529,11 @@ func tryAccumulateColumnarFilterAggI64(
 	target := spec.lit
 	op := spec.op
 
-	var count int64
-	var sum int64
+	var count, sum int64
 	if !spec.hasVal {
-		switch op {
-		case Eq:
-			for _, fv := range fvals {
-				if fv == target {
-					count++
-				}
-			}
-		case Ne:
-			for _, fv := range fvals {
-				if fv != target {
-					count++
-				}
-			}
-		default:
-			for _, fv := range fvals {
-				if fastColumnSumMatches(op, fv, target) {
-					count++
-				}
+		for _, fv := range fvals {
+			if fastColumnSumMatches(op, fv, target) {
+				count++
 			}
 		}
 		for ci, pc := range p.columns {
@@ -572,43 +554,17 @@ func tryAccumulateColumnarFilterAggI64(
 	}
 	vvals := vCol.I64[:b.Rows]
 	_ = vvals[b.Rows-1]
-	switch op {
-	case Eq:
-		for r, fv := range fvals {
-			if fv == target {
-				v := vvals[r]
-				s := sum + v
-				if ((sum ^ s) & (v ^ s)) < 0 {
-					return false
-				}
-				sum = s
-				count++
-			}
+	for r, fv := range fvals {
+		if !fastColumnSumMatches(op, fv, target) {
+			continue
 		}
-	case Ne:
-		for r, fv := range fvals {
-			if fv != target {
-				v := vvals[r]
-				s := sum + v
-				if ((sum ^ s) & (v ^ s)) < 0 {
-					return false
-				}
-				sum = s
-				count++
-			}
+		v := vvals[r]
+		s := sum + v
+		if ((sum ^ s) & (v ^ s)) < 0 {
+			return false
 		}
-	default:
-		for r, fv := range fvals {
-			if fastColumnSumMatches(op, fv, target) {
-				v := vvals[r]
-				s := sum + v
-				if ((sum ^ s) & (v ^ s)) < 0 {
-					return false
-				}
-				sum = s
-				count++
-			}
-		}
+		sum = s
+		count++
 	}
 	if count > 0 {
 		// Verify accumulated totals won't overflow existing agg state before mutating.
@@ -880,16 +836,8 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		})
 		if scanErr == nil {
 			rowsScanned, batches, peakRows = sumColumnarWorkerStats(ws)
-			for w := 0; w < workers; w++ {
-				for ci := range p.columns {
-					if !sc.aggs[ci].merge(&ws[w].aggs[ci]) {
-						scanErr = errColumnarNeedFallback
-						break
-					}
-				}
-				if scanErr != nil {
-					break
-				}
+			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
+				scanErr = errColumnarNeedFallback
 			}
 		}
 	}
