@@ -13,9 +13,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // Use a strict, parameterized keyset seek. OFFSET could skip unvisited rows

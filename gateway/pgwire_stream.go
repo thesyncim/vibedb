@@ -5,12 +5,12 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // A page boundary must preserve every operator's state. Unsupported plans

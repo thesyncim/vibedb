@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // The listener, its configuration, and the registry a cancel request looks a

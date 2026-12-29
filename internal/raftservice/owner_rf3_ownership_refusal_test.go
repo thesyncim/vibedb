@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // An ownership transition (a split seal or a replica-move step) admitted while

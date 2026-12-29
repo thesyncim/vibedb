@@ -10,14 +10,14 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // ============================================================================

@@ -15,9 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibetin/pgfts"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -25,6 +22,9 @@ import (
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 const sidecarFlushDirtyThreshold = 256

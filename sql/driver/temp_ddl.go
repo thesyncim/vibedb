@@ -9,10 +9,10 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // --- Temp DDL ----------------------------------------------------------------

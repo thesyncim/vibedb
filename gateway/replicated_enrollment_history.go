@@ -9,9 +9,9 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // The directory's encoded native value bounds its input even after a catalog

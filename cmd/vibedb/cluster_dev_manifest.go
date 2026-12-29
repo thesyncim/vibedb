@@ -3,9 +3,9 @@ package main
 import (
 	"encoding/json"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // devManifestFieldMap stores manifest JSON object fields in a lazy

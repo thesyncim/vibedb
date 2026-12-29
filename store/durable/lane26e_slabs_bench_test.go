@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func BenchmarkBuildTableDictBSI(b *testing.B) {

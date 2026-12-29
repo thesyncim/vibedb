@@ -5,11 +5,11 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // compileSQLTypedTupleSchema derives a VRT1 TypedTupleSchema for an eligible

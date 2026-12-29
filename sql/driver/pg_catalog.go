@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

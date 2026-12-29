@@ -7,11 +7,11 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
+	vgraph "github.com/thesyncim/vibegraph"
+	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibevec/hybrid"
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibetin/pgfts"
-	vgraph "github.com/thesyncim/vibegraph"
 )
 
 // MultiModalQuery configures one unified 4-modality execution request.

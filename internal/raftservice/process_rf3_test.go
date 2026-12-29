@@ -37,7 +37,6 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/multiraft"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -51,6 +50,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

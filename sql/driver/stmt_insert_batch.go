@@ -7,11 +7,11 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibetin/pgfts"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // DirectInsertMaxParams bounds the inline parameter count supported by

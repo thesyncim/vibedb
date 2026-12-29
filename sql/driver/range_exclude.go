@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/rangeidx"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // sentinelEqualityRange is stored in PartitionedRangeIndex for pure-equality

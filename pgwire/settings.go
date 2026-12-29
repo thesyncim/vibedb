@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/textscan"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // The run-time parameter registry has three kinds of name, resolved by

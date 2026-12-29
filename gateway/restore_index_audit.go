@@ -11,12 +11,12 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ErrRestoreGlobalIndex reports a restore whose certified artifacts carry a

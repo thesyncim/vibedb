@@ -5,7 +5,6 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -14,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 var updateRowKey = []byte("row")

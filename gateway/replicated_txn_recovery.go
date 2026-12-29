@@ -8,10 +8,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // DefaultInteractiveRecoveryInterval is the least time between two

@@ -1,9 +1,9 @@
 package shardservice
 
 import (
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibetin/tin"
-	"github.com/thesyncim/vibedb/query"
 )
 
 type ftsBP128TermInfo struct {

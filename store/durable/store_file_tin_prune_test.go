@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // TestTinBuildMasksRoundTrip proves the whole probe against a live router:

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const maxRowLockReadCommittedRetries = 64

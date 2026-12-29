@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"errors"
 
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 // runCut is a leaf with a run and the leaves that its rows turn into, encoded

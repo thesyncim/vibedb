@@ -5,12 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // MergeSource turns a MERGE into row changes, for the shared statement loop.

@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // BuildManifestTransition constructs an unpublished catalog generation by

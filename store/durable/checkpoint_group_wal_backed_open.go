@@ -11,8 +11,8 @@ import (
 	"runtime"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func (log *TxnLog) newWALBackedCheckpointGroup(

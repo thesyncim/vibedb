@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -19,6 +18,7 @@ import (
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/scanner"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func (c *conn) insertLocked(

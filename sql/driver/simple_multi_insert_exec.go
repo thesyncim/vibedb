@@ -8,12 +8,12 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibekit/orderedkey"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 type simpleMultiInsertPlan struct {

@@ -5,9 +5,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // RoleInfo describes one SQL role exposed through pg_catalog.pg_roles,

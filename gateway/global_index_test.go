@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/shardservice"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func globalIndexCatalog(t testing.TB) (distribution.ClusterConfig, map[distribution.EndpointID]string) {

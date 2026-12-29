@@ -11,9 +11,9 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // countingParticipants counts participant round trips: one per point read,

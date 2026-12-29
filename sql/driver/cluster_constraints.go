@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ClusterForeignKey describes a 1-to-4-column FOREIGN KEY declared on a

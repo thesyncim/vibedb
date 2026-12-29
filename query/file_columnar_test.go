@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 )

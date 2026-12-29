@@ -11,11 +11,11 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const devPhysicalMaxGroups = 64

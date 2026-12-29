@@ -11,8 +11,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type indexedFile struct {

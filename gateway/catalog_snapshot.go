@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	queryplanner "github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // NewSnapshot validates config and endpoints and returns an immutable snapshot

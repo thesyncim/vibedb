@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // flushPartitionLocked writes pb's accumulated WideBatch to pb.table.

@@ -12,10 +12,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibevec/hnsw"
-	"github.com/thesyncim/vibejson"
 )
 
 var vvr1MapMagic = [8]byte{'V', 'V', 'R', 'M', 'A', 'P', '0', '1'}

@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func doctorOutcome(check, target string, crits, warns []string, critSum, critRem, warnSum, warnRem, okSum, okDetail string) DoctorFinding {

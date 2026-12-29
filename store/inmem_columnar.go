@@ -7,9 +7,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // InMemStripeSize is the L1-resident row count per columnar micro-stripe.

@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func buildFileBP128TestTable(t testing.TB, rows int) (tablePath string, tbl *durable.Table, snap *durable.Snapshot) {

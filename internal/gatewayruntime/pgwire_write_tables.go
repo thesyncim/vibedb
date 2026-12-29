@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Independent tables must not share an outcome-unknown coordinated outbox.

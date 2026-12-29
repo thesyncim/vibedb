@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func makeBenchKeys(n int) [][]byte {

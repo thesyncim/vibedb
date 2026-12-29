@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 func openTinDatabase(t *testing.T) (*Database, *Table) {

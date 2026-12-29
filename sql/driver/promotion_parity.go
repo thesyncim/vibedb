@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	vibesql "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // VerifyDeclaration refuses a cluster declaration whose row rules differ

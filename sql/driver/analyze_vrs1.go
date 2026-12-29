@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // computeTableStatsFromVRS1 computes full TableStats and a CRC32C-verified VCS1

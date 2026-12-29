@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // connSequences finds the sequences a connection sees: its temporary ones,

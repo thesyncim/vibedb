@@ -9,13 +9,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibekit/fastconv"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // directRead answers a SELECT of columns by the integer primary key of a row

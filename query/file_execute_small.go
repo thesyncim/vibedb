@@ -466,28 +466,45 @@ func (p *plan) appendFileRawOrderedResult(
 	if err != nil {
 		return 0, true, false, err
 	}
-	rowCells := resize((*cells)[:0], len(p.columns))
-	*cells = rowCells
-	defer clear(rowCells)
 	for at, row := range selected {
 		if err := w.cancel.checkpoint(at); err != nil {
 			return retained, true, false, err
 		}
+		rowPayload := int64(0)
 		rowRetained := int64(fileRowStructBytes)
 		for col := range p.columns {
 			value := scalar{}
 			if p.columns[col].value >= 0 {
 				value = ctx.values[p.columns[col].value][row]
 			}
-			rowCells[col] = cellFromScalar(value)
+			add := resultCellPayloadBytes(cellFromScalar(value))
+			if add < 0 || rowPayload > int64(^uint64(0)>>1)-add {
+				return retained, true, false,
+					result.resultByteBudgetError(result.RowCount+1, int64(^uint64(0)>>1))
+			}
+			rowPayload += add
 			rowRetained = saturatedBytes(rowRetained, scalarBytes(value))
 		}
-		stopped, err = p.appendFileRawBudgetedRow(result, rowCells, payload)
+		nextPayload := saturatedBytes(*payload, rowPayload)
+		required, err := result.checkResultBudget(
+			len(p.columns), result.RowCount+1, nextPayload,
+		)
 		if err != nil {
 			return retained, true, false, err
 		}
+		result.resultBytesUsed = required
+		for col := range p.columns {
+			value := scalar{}
+			if p.columns[col].value >= 0 {
+				value = ctx.values[p.columns[col].value][row]
+			}
+			cell := result.ownFileCell(cellFromScalar(value))
+			result.Columns[col].Cells = append(result.Columns[col].Cells, cell)
+		}
+		*payload = nextPayload
 		retained = saturatedBytes(retained, rowRetained)
-		if stopped {
+		result.RowCount++
+		if result.RowCount == p.limit {
 			return retained, true, true, nil
 		}
 	}

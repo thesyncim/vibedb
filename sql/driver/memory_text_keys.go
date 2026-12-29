@@ -5,8 +5,8 @@ import (
 	"hash/maphash"
 	"slices"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // Each page owns a full first key. Later keys store a byte count shared

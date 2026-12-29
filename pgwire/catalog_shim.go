@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // The catalog shim: psql's introspection meta-commands answered without a

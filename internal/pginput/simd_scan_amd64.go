@@ -4,8 +4,8 @@ package pginput
 
 import (
 	"encoding/binary"
-	"github.com/thesyncim/vibekit/textscan"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/textscan"
 	"math/bits"
 	"simd/archsimd"
 )

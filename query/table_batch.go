@@ -5,9 +5,9 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // TableBatch is some rows of one table by column. Every column holds one cell

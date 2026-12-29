@@ -3,10 +3,10 @@ package driver
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func (e *pgftsIndexEntry) canUseBP128DeltaLocked() bool {

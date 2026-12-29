@@ -10,8 +10,8 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // VZT1 ("Vibe Zero-Transcode v1") is a zero-copy, zero-unsafe, CRC32C-protected

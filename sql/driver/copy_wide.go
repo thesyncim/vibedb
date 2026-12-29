@@ -11,14 +11,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibekit/cores"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // widePendingFlushBytes caps buffered pre-encoded wide blocks per partition

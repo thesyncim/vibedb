@@ -1,12 +1,12 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // valuesInsert turns the VALUES rows of one INSERT into documents, and a file

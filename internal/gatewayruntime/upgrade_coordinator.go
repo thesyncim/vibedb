@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const defaultUpgradeProbeTimeout = 5 * time.Second

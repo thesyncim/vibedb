@@ -3,8 +3,8 @@ package replicatedstate
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // planRequestLedgerFused applies a fused lifecycle command as the exact

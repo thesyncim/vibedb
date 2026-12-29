@@ -6,10 +6,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Full-text (tin) indexes on in-memory tables.

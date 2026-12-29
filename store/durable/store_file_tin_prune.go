@@ -4,10 +4,10 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // errTinSlotSkew fails the key join closed: a visited key the build never

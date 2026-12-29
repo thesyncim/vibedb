@@ -9,8 +9,8 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 func makeShardedColumns(numShards, rowsPerShard int) ([]ShardColumnView, ShardColumnView) {

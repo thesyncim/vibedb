@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"

@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/textscan"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (

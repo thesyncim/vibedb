@@ -9,8 +9,8 @@ import (
 
 	"golang.org/x/sys/cpu"
 
-	"github.com/thesyncim/vibekit/flatmap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/flatmap"
 )
 
 const (

@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func queryAllSessionRows(t *testing.T, ctx context.Context, p *Prepared, args ...any) []string {

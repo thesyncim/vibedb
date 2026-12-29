@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/graph/sqlgraph"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 func chain(t testing.TB, path string, n int) *driver.Session {

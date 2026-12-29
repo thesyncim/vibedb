@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -16,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // clusterForeignKeys enforces the foreign keys of one statement of a

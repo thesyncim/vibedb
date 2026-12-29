@@ -13,8 +13,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 var (

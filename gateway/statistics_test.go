@@ -8,10 +8,10 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func gatewayTestStatistics() []TableStatistics {

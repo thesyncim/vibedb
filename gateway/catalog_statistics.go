@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	queryplanner "github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // UpdateTableStatistics merges updated TableStatistics entries into the

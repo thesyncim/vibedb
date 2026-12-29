@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func TestGoLandDiscoveryCapturedQueries(t *testing.T) {

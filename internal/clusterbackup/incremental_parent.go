@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // parentContext caches immutable parent metadata for an incremental backup run.

@@ -7,12 +7,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pageio"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 const (

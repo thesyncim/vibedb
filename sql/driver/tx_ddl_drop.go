@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func (t *tx) firstReferencingShadowFK(name string, excludeSelf bool) (string, string) {

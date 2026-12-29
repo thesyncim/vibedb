@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // appendScaledIntNumericBinary encodes mant * 10^(-scale) directly into

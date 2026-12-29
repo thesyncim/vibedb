@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func cancelOnCheck(n int) (func() error, *int) {

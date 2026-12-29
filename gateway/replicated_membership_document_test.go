@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func TestMembershipLifecycleKeyConstructionIsBoundedAndStable(t *testing.T) {

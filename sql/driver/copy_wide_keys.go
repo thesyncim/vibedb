@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func (pb *widePartitionBuf) Len() int { return len(pb.pendingConflictSpans) }

@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 const (

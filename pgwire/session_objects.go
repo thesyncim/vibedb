@@ -1,8 +1,8 @@
 package pgwire
 
 import (
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // protocolObjects holds the single replaceable unnamed object and the named

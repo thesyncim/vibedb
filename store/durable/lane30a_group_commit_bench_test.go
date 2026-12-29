@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func setLane30AFsync(tb testing.TB) {

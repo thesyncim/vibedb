@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // The offline exact-index cross-check proves that, at the selected root, every

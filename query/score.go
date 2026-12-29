@@ -5,9 +5,9 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibetin/tin"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // evalScore evaluates one SCORE() node: the BM25 relevance of the row's

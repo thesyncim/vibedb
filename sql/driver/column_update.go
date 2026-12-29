@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -16,6 +15,7 @@ import (
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ApplyColumnAssignments materializes a declared-column UPDATE over one

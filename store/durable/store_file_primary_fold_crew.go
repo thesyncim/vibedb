@@ -7,9 +7,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 // primaryFoldLeavesPerWorker is how many leaves a crew encodes per worker

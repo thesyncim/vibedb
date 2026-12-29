@@ -3,9 +3,9 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // memoryAccess is a memory table to a statement. Rows change in place, and an

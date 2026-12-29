@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -13,10 +13,10 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibetin/tin"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Durable streaming sidecar persistence for Tin full-text builds ("vdbT").

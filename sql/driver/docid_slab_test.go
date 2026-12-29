@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/rangeidx"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibetin/pgfts"
-	"github.com/thesyncim/vibedb/internal/rangeidx"
 )
 
 func TestDocIDSlabAliasingAndOutOfOrderReload(t *testing.T) {

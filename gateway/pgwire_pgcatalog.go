@@ -3,9 +3,9 @@ package gateway
 import (
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // virtualPGCatalogDeps collects every non-CTE table referenced by tree

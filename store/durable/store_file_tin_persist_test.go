@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.T) {

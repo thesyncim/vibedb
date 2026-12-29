@@ -6,11 +6,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/textscan"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 type copyValKind uint8

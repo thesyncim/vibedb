@@ -2,11 +2,11 @@ package query
 
 import (
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Workspace owns all transient query execution storage. It reaches execution

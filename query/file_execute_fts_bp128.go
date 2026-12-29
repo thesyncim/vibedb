@@ -2,9 +2,9 @@ package query
 
 import (
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // FileBP128Bundle binds a generation-pinned durable.BP128TableIndex to a table

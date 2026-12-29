@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 func graphFixture(t testing.TB, remote bool) *graph.DistanceReader {

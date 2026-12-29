@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // CopyColumnKind identifies the physical slab layout for one bulk COPY column.

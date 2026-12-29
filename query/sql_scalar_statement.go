@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/thesyncim/vibetin/tin"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 var (

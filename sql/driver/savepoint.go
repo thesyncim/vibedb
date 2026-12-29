@@ -3,8 +3,8 @@ package driver
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // maxSavepointFrames bounds nested SAVEPOINT marks in one transaction. The

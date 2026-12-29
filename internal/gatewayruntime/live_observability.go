@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/statstatements"
 	"github.com/thesyncim/vibedb/internal/telemetry"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

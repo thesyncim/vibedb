@@ -1,9 +1,9 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // checkOrderedTermKey validates that key has at least minArity components, no

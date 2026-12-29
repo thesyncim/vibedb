@@ -4,8 +4,8 @@ import (
 	"runtime"
 	"sort"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // tinSegPool is the process-wide worker set for segmented tin search:

@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // One sequential scrub owns these buffers for the entire repository walk.

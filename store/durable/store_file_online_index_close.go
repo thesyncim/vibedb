@@ -5,9 +5,9 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func sortedRouterBuckets(router *storeio.ResidentPrimaryRouter) ([]storeio.BucketID, bool) {

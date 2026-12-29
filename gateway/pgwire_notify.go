@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

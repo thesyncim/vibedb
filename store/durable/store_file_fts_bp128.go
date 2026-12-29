@@ -10,12 +10,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/crc32c"
 
-	"github.com/thesyncim/vibetin/pgfts"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 const (

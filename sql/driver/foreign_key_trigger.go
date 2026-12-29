@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Trace potential cascading writes at catalog publication. Only schemas

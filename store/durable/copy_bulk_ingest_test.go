@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func TestCopyBulkIngestTypedAcrossGenerations(t *testing.T) {

@@ -10,8 +10,8 @@ import (
 	"math"
 	"sort"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Kind is the client-visible operation class.

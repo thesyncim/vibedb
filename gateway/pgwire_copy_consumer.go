@@ -6,11 +6,11 @@ import (
 	"math"
 	"strings"
 
-	"github.com/thesyncim/vibekit/textscan"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 const clusterCopyBatchSavepoint = "__vibedb_copy_batch"

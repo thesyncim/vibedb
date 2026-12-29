@@ -3,10 +3,10 @@ package query
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibekit/cores"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // tinSegmentGateDocs is the snapshot size at which the heap ==> path fans

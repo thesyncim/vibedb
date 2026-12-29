@@ -13,14 +13,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibevec/sparsevec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibevec/sparsevec"
 )
 
 const sparseCatalogSidecarFilename = "sparsevec_indexes.json"

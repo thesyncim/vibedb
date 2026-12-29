@@ -7,12 +7,12 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibetin/pgfts"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // TestByteSliceNoAliasingPGFTS verifies that mutating caller-owned key and doc

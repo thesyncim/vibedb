@@ -4,8 +4,8 @@ package sqlgraph
 import (
 	"context"
 
-	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 // NewFileShard streams both directions of the owned range to a temporary

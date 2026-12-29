@@ -7,10 +7,10 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // WriteBatch encodes one column-major batch directly into canonical JSON rows
