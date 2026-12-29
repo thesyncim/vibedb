@@ -124,8 +124,10 @@ func TestCompactLeafFilterSIMDShortDataNoPanic(t *testing.T) {
 	_, _, _ = sumMinMaxPacked16Scalar(buf, 100)
 	_, _, _ = sumMinMaxPacked32Scalar(buf, 100)
 	_ = popcountBytesMasked(buf, 10000)
-	if got := splitBlockBloom64Count(math.MaxInt, 4096); got != 4096/64 {
-		t.Fatalf("splitBlockBloom64Count(MaxInt, 4096) = %d, want %d", got, 4096/64)
+	var bf SplitBlockBloom64
+	bf.ResetWithMaxBytes(math.MaxInt, 4096)
+	if got := bf.LenBlocks(); got != 4096/64 {
+		t.Fatalf("ResetWithMaxBytes(MaxInt, 4096) blocks = %d, want %d", got, 4096/64)
 	}
 }
 

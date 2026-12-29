@@ -632,11 +632,11 @@ Durable section wrappers in `store/durable/`:
 - **`VZM1`** (`zonemap_table.go`): `16` B header (`"VZM1"`, `ver=1`, `0`,
   `cols: u16`, `leaves: u32`, `namesLen: u32`) + column-major kinds/names/bounds
   + `4` B CRC32C.
-- **`VCD1`** (`vcc1_correlation.go`): `32` B header (`"VCD1"`, `ver=1`,
+- **`VCD1`** ([`vibecodec/vcd1`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vcd1/vcd1.go), `vcc1_correlation.go`): `32` B header (`"VCD1"`, `ver=1`,
   `bitWidth`, `flags` bit0=`HasNullB`, `0`, `rows`, `minDelta: i64`,
   `excCount`, `nullVRPLen`, `packedLen`) + packed deltas + exceptions + optional
   `VRP1` + `4` B CRC32C.
-- **`VDF1` (correlation)** (`vcc1_correlation.go`, `vcc1_funcdep.go`): `28` B
+- **`VDF1` (correlation)** ([`vibecodec/vdf1`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vdf1/vdf1.go), `vcc1_funcdep.go`): `28` B
   header (`"VDF1"`, `0x31464456` LE, `ver=1`, `0[3]`, `rows`, `cardA`, `cardB`,
   `excCount`, `dataBLen`) + `fdMap[cardA]` (`VFDNullCode = 0xFFFFFFFF`) +
   `offsetsB[cardB+1]` + `dataB` + exceptions + `4` B CRC32C. Default exception
@@ -817,6 +817,8 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 - **Sidecars, correlation, bitmaps, skip indexes:**
   [`vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
   [`zonemap_table.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/zonemap/zonemap_table.go),
+  [`vcd1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vcd1/vcd1.go),
+  [`vdf1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vdf1/vdf1.go),
   [`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go),
   [`vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go),
   [`roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go),

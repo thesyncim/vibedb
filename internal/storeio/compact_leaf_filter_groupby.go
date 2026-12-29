@@ -548,7 +548,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 	useJoinFilter := filter.Active()
 	var allowedCodes [MaxLateMatGroupCardinality / 64]uint64
 	if useJoinFilter {
-		if filter.empty {
+		if !filter.Dense.Active() && !filter.IntBloom.Active() && !filter.ByteBloom.Active() {
 			sc.SkippedByTemplate = true
 			return 0, true, nil
 		}

@@ -89,14 +89,18 @@ func TestVCC1CrossDeltaParityAndSIMD(t *testing.T) {
 		if len(tc.colA) >= 8 {
 			dstConstS := make([]int64, len(tc.colA))
 			dstConstV := make([]int64, len(tc.colA))
-			vccAddConstScalar(dstConstS, tc.colA, 42)
+			for i, a := range tc.colA {
+				dstConstS[i] = a + 42
+			}
 			vccAddConstImpl(dstConstV, tc.colA, 42)
 			if !slices.Equal(dstConstS, dstConstV) {
 				t.Fatalf("%s vccAddConst mismatch", tc.name)
 			}
 			dstDeltaS := make([]int64, len(tc.colA))
 			dstDeltaV := make([]int64, len(tc.colA))
-			vccAddDeltaScalar(dstDeltaS, tc.colA, got, -19)
+			for i, a := range tc.colA {
+				dstDeltaS[i] = a + got[i] - 19
+			}
 			vccAddDeltaImpl(dstDeltaV, tc.colA, got, -19)
 			if !slices.Equal(dstDeltaS, dstDeltaV) {
 				t.Fatalf("%s vccAddDelta mismatch", tc.name)
@@ -488,15 +492,13 @@ func BenchmarkVCC1(b *testing.B) {
 	})
 	b.Run("VCD1_VAdd_Only_32k", func(b *testing.B) {
 		tmp := make([]int64, rows)
-		if bw := dv.BitWidth(); bw > 0 {
-			mask := (uint64(1) << uint(bw)) - 1
-			for i := range rows {
-				tmp[i] = int64(vccReadTailBits(dv.packed, uint64(i)*uint64(bw), uint8(bw), mask))
-			}
+		minD := dv.MinDelta()
+		for i := range rows {
+			tmp[i] = dstI[i] - created[i] - minD
 		}
 		b.ReportAllocs()
 		for b.Loop() {
-			vccAddDeltaImpl(dstI, created, tmp, dv.MinDelta())
+			vccAddDeltaImpl(dstI, created, tmp, minD)
 		}
 	})
 }
