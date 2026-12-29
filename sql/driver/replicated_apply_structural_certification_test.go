@@ -27,8 +27,8 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	database, claim, identity, group := newReplicatedApplyBatch64Fixture(t)
 	core := database.connector.db
 	core.mu.RLock()
-	system := core.replicatedApplyTable
-	capture := core.replicatedCaptureTable
+	system := core.getReplicatedApplyTable()
+	capture := core.getReplicatedCaptureTable()
 	userTable := core.tables.get(identity.UserTable)
 	if userTable == nil {
 		core.mu.RUnlock()

@@ -288,7 +288,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 		}
 		unsupported := errors.Is(bound.err, storeio.ErrStrictAllocationUnsupported)
 		if bound.err == nil {
-			if !connected.session.conn.directWritesFenced {
+			if !connected.session.conn.isDirectWritesFenced() {
 				t.Fatal("bind-first connection did not inherit direct-write fence")
 			}
 			if err := testRuntimeExec(connected.session, `INSERT INTO docs VALUES (?)`, []any{[]byte(`{"id":"race"}`)}); !errors.Is(err, ErrDirectWriteFenced) {
@@ -298,7 +298,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 			if !errors.Is(bound.err, ErrReplicatedShardStoreBusy) {
 				t.Fatalf("session-first bind = %v, want Busy", bound.err)
 			}
-			if connected.session.conn.directWritesFenced {
+			if connected.session.conn.isDirectWritesFenced() {
 				t.Fatal("session-first connection unexpectedly fenced before bind")
 			}
 		}
@@ -687,7 +687,7 @@ func TestBindReplicatedShardStoreBundleRejectsOverlongRelationBeforeMutation(t *
 	}
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	if core.catalog.ReplicatedShardStore != nil ||
+	if core.catalog.hasReplicatedShardStore() ||
 		core.tables.get("docs").collection != baseBefore ||
 		core.tables.get(name).collection != globalBefore ||
 		core.txnLog.Options() != beforeOptions {
@@ -798,11 +798,11 @@ func TestReplicatedDirtyCommitDefense(t *testing.T) {
 	if err := testRuntimeExec(session, `INSERT INTO docs VALUES (?)`, []any{[]byte(`{"id":"staged"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	session.conn.directWritesFenced = true
+	session.conn.setDirectWritesFenced(true)
 	if err := session.Commit(context.Background()); !errors.Is(err, ErrDirectWriteFenced) {
 		t.Fatalf("dirty Commit = %v, want direct fence", err)
 	}
-	session.conn.directWritesFenced = false
+	session.conn.setDirectWritesFenced(false)
 	if got := database.connector.db.tables.get("docs").collection.Len(); got != 0 {
 		t.Fatalf("dirty fenced Commit published %d rows", got)
 	}

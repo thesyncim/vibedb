@@ -193,7 +193,7 @@ func TestReplicatedApplyNormalBatchClearsWitnessesOnEveryWrapperEarlyReturn(t *t
 
 	core := &database{}
 	claim := &ReplicatedApply{database: core, machine: new(replicatedstate.Machine)}
-	core.replicatedApplyClaim = claim
+	core.setReplicatedApplyClaim(claim)
 	t.Run("locked-check", func(t *testing.T) {
 		claim.closed = true
 		defer func() { claim.closed = false }()
@@ -201,12 +201,12 @@ func TestReplicatedApplyNormalBatchClearsWitnessesOnEveryWrapperEarlyReturn(t *t
 	})
 	t.Run("claim-mismatch", func(t *testing.T) {
 		core.mu.Lock()
-		owner := core.replicatedApplyClaim
-		core.replicatedApplyClaim = nil
+		owner := core.getReplicatedApplyClaim()
+		core.setReplicatedApplyClaim(nil)
 		core.mu.Unlock()
 		defer func() {
 			core.mu.Lock()
-			core.replicatedApplyClaim = owner
+			core.setReplicatedApplyClaim(owner)
 			core.mu.Unlock()
 		}()
 		assertCleared(t, claim)
@@ -242,8 +242,8 @@ func TestReplicatedApplyRetainsHiddenIncompleteClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	core := database.connector.db
-	hidden := core.replicatedApplyTable
-	hiddenFile := core.replicatedApplyFile
+	hidden := core.getReplicatedApplyTable()
+	hiddenFile := core.getReplicatedApplyFile()
 	injected := errors.New("injected retryable hidden close")
 	failed := false
 	core.closeTable = func(collection *durable.Table) error {
@@ -256,8 +256,8 @@ func TestReplicatedApplyRetainsHiddenIncompleteClose(t *testing.T) {
 	if err := core.close(); !errors.Is(err, injected) {
 		t.Fatalf("first close = %v, want injected retryable error", err)
 	}
-	if core.closeCompleted() || core.replicatedApplyTable != hidden ||
-		core.replicatedApplyFile != hiddenFile {
+	if core.closeCompleted() || core.getReplicatedApplyTable() != hidden ||
+		core.getReplicatedApplyFile() != hiddenFile {
 		t.Fatal("retryable hidden close dropped ownership")
 	}
 	if _, err := hiddenFile.Stat(); err != nil {
@@ -267,8 +267,8 @@ func TestReplicatedApplyRetainsHiddenIncompleteClose(t *testing.T) {
 	if err := core.close(); err != nil {
 		t.Fatalf("retry hidden close: %v", err)
 	}
-	if !core.closeCompleted() || core.replicatedApplyTable != nil ||
-		core.replicatedApplyFile != nil {
+	if !core.closeCompleted() || core.getReplicatedApplyTable() != nil ||
+		core.getReplicatedApplyFile() != nil {
 		t.Fatal("successful hidden close retained ownership")
 	}
 	if err := database.Close(); err != nil {

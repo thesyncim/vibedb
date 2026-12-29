@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package main
 
 import (
@@ -223,15 +225,6 @@ func writeVerifyReportJSON[T any](report *T, ok bool) int {
 	if ok {
 		return 0
 	}
-	return 1
-}
-
-func printVerifyResult(ok bool, findings int) int {
-	if ok {
-		fmt.Println("result ok")
-		return 0
-	}
-	fmt.Printf("result fail findings=%d\n", findings)
 	return 1
 }
 

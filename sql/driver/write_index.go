@@ -91,7 +91,7 @@ func (d *database) createIndexContextJob(
 		d.mu.Unlock()
 		return nil, sqldriver.ErrBadConn
 	}
-	if d.catalog.ReplicatedShardStore != nil {
+	if d.catalog.hasReplicatedShardStore() {
 		d.mu.Unlock()
 		return nil, ErrDirectWriteFenced
 	}
@@ -118,7 +118,7 @@ func (d *database) createIndexContextJob(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
 	if definition.Unique {
-		if err := d.cluster.validateUniqueIndexLocality(
+		if err := d.clusterRoutingState().validateUniqueIndexLocality(
 			definition.Table, definition.Definition.Name,
 			definition.Definition.Paths,
 		); err != nil {
@@ -348,7 +348,7 @@ func (d *database) createIndexLockedContext(
 	statement *query.DMLStatement,
 	jobID uint64,
 ) (sqldriver.Result, error) {
-	if d.catalog.ReplicatedShardStore != nil {
+	if d.catalog.hasReplicatedShardStore() {
 		return nil, ErrDirectWriteFenced
 	}
 	if err := d.validateViewTableTargetLocked(statement.Tree()); err != nil {
@@ -366,7 +366,7 @@ func (d *database) createIndexLockedContext(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
 	if definition.Unique {
-		if err := d.cluster.validateUniqueIndexLocality(
+		if err := d.clusterRoutingState().validateUniqueIndexLocality(
 			definition.Table, definition.Definition.Name,
 			definition.Definition.Paths,
 		); err != nil {

@@ -36,9 +36,9 @@ func TestReplicatedSnapshotStageInstallsExactBaseAndRetriesActivation(t *testing
 	core := target.connector.db
 	core.mu.RLock()
 	members := []durable.NamedTable{
-		{Name: replicatedstate.SystemTableName, Table: core.replicatedApplyTable},
+		{Name: replicatedstate.SystemTableName, Table: core.getReplicatedApplyTable()},
 		{Name: "docs", Table: core.tables.get("docs").collection},
-		{Name: replicatedstate.TransitionCaptureTableName, Table: core.replicatedCaptureTable},
+		{Name: replicatedstate.TransitionCaptureTableName, Table: core.getReplicatedCaptureTable()},
 	}
 	group := core.checkpointGroup
 	core.mu.RUnlock()

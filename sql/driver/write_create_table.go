@@ -290,7 +290,7 @@ func (d *database) createTableLockedContextJob(
 	if err != nil {
 		return nil, err
 	}
-	if err := d.cluster.validatePlacementLocality(definition.Name, pointers); err != nil {
+	if err := d.clusterRoutingState().validatePlacementLocality(definition.Name, pointers); err != nil {
 		return nil, err
 	}
 	storage, err := d.newStorageIdentityLocked()
@@ -404,7 +404,7 @@ func (d *database) createTableLockedContextJob(
 	if ct := statement.Tree().CreateTable; ct != nil {
 		fkDefs := collectCreateTableForeignKeys(ct)
 		if len(fkDefs) > 0 {
-			if d.catalog.ShardStore != nil || d.catalog.ReplicatedShardStore != nil {
+			if d.catalog.hasShardStore() || d.catalog.hasReplicatedShardStore() {
 				fks := make([]foreignKeyMeta, 0, len(fkDefs))
 				for _, fk := range fkDefs {
 					cols := make([]string, 0, len(fk.Columns))

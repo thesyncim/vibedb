@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -153,7 +155,7 @@ func OpenClusterConnector(dsn string, cfg distribution.ClusterConfig) (sqldriver
 	if err != nil {
 		return nil, err
 	}
-	connector.db.cluster = routing
+	connector.db.setClusterRoutingState(routing)
 	if err := routing.validateOpenedSchema(connector.db); err != nil {
 		_ = connector.Close()
 		return nil, err
@@ -182,17 +184,19 @@ func (c *conn) clusterBinding(table string) *placementBinding {
 	if c.db == nil {
 		return nil
 	}
-	return c.db.cluster.binding(table)
+	return c.db.clusterRoutingState().binding(table)
 }
 
 // clusterRouter returns this connection's Router, creating it on first use. One
 // Router per connection is safe because database/sql never uses a connection
 // concurrently, and the Router reuses scratch buffers across calls.
 func (c *conn) clusterRouter() *distribution.Router {
-	if c.routing == nil {
-		c.routing = distribution.NewRouter()
+	if r, ok := c.clusterRouterRaw().(*distribution.Router); ok && r != nil {
+		return r
 	}
-	return c.routing
+	r := distribution.NewRouter()
+	c.setClusterRouter(r)
+	return r
 }
 
 // routeInsertDocuments routes every post-coercion document of a placed insert to

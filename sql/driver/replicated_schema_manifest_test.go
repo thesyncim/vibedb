@@ -153,7 +153,7 @@ func TestReplicatedSchemaManifestRejectsMalformedAndOversizedIndexes(t *testing.
 func TestReplicatedSchemaManifestPointValidationGuards(t *testing.T) {
 	fixture := newReplicatedPointSessionFixture(t, `{"id":"a","value":10}`)
 	claim, core := fixture.claim, fixture.claim.database
-	base := core.catalog.ReplicatedShardStore
+	base := core.catalog.getReplicatedShardStore()
 	for _, test := range []struct {
 		name       string
 		mutate     func()
@@ -171,11 +171,13 @@ func TestReplicatedSchemaManifestPointValidationGuards(t *testing.T) {
 			core.mu.Lock()
 			oldBase, oldApply := base.Clone(), claim.identity
 			test.mutate()
+			core.catalog.setReplicatedShardStore(base)
 			validationErr := validateReplicatedApplyIdentity(claim.identity, *base)
 			core.mu.Unlock()
 			defer func() {
 				core.mu.Lock()
 				*base, claim.identity = oldBase, oldApply
+				core.catalog.setReplicatedShardStore(&oldBase)
 				core.mu.Unlock()
 			}()
 			if test.validApply && validationErr != nil {

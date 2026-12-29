@@ -42,7 +42,7 @@ func (a *ReplicatedApply) graphAdjacency(cut *replicatedstate.DataReadCut, id re
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return adjacencyLayout{}, false, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.cachedReplicatedShardStore()
 	if base == nil || uint16(id) > base.RelationCount || cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return adjacencyLayout{}, false, ErrReplicatedApplyMismatch
 	}

@@ -318,7 +318,7 @@ func (m replicatedApplyMeta) equal(other replicatedApplyMeta) bool {
 
 func (a *ReplicatedApply) checkLocked() error {
 	if a == nil || a.database == nil || a.machine == nil || a.closed ||
-		a.database.closed || a.database.replicatedApplyClaim != a {
+		a.database.closed || a.database.getReplicatedApplyClaim() != a {
 		return ErrReplicatedApplyClosed
 	}
 	return nil
@@ -373,7 +373,7 @@ func (a *ReplicatedApply) CapacityQualificationProfile() (
 	if err := a.checkLocked(); err != nil {
 		return ReplicatedApplyCapacityProfile{}, err
 	}
-	base := a.database.catalog.ReplicatedShardStore
+	base := a.database.catalog.getReplicatedShardStore()
 	if base == nil {
 		return ReplicatedApplyCapacityProfile{}, ErrReplicatedApplyMismatch
 	}
@@ -414,7 +414,7 @@ func (a *ReplicatedApply) ClaimRuntimeOwnership(database *Database) error {
 		return ErrDatabaseClosed
 	}
 	if a.owner != connector || a.database != connector.db || connector.refs != 1 ||
-		(connector.exclusive && !a.exclusiveConnector) {
+		(connector.isExclusive() && !a.exclusiveConnector) {
 		return fmt.Errorf(
 			"%w: runtime ownership requires the apply claim as the sole live reference",
 			ErrReplicatedApplyBusy,
@@ -426,14 +426,14 @@ func (a *ReplicatedApply) ClaimRuntimeOwnership(database *Database) error {
 	if err := a.checkLocked(); err != nil {
 		return err
 	}
-	if core.replicatedApplyClaim != a {
+	if core.getReplicatedApplyClaim() != a {
 		return ErrReplicatedApplyClosed
 	}
 	if a.walBaseState != walBaseIdle {
 		return ErrReplicatedApplyBusy
 	}
 	connector.closed = true
-	connector.exclusive = false
+	connector.setExclusive(false)
 	return nil
 }
 
@@ -459,7 +459,7 @@ func (a *ReplicatedApply) Close() error {
 		core.mu.Unlock()
 		return nil
 	}
-	if core.replicatedApplyClaim != a {
+	if core.getReplicatedApplyClaim() != a {
 		core.mu.Unlock()
 		return ErrReplicatedApplyClosed
 	}
@@ -480,7 +480,7 @@ func (a *ReplicatedApply) Close() error {
 	}
 	a.closed = true
 	a.wakeWALBaseWaitersLocked()
-	core.replicatedApplyClaim = nil
+	core.setReplicatedApplyClaim(nil)
 	core.mu.Unlock()
 	a.readReuseMu.Lock()
 	readReuse := a.readReuse
@@ -489,7 +489,7 @@ func (a *ReplicatedApply) Close() error {
 		readReuse.shutdown()
 	}
 	if a.exclusiveConnector {
-		connector.exclusive = false
+		connector.setExclusive(false)
 	}
 	return connector.releaseLocked()
 }
@@ -617,19 +617,20 @@ func (a *ReplicatedApply) ResourceStats() (ReplicatedApplyResourceStats, error) 
 	if err := a.checkLocked(); err != nil {
 		return ReplicatedApplyResourceStats{}, err
 	}
-	identity := a.database.catalog.ReplicatedShardStore
+	identity := a.database.catalog.getReplicatedShardStore()
+	applyTable := a.database.getReplicatedApplyTable()
 	if identity == nil || identity.RelationCount == 0 ||
 		identity.RelationCount > uint16(len((ReplicatedApplyResourceStats{}).Relations)) ||
-		a.database.replicatedApplyTable == nil {
+		applyTable == nil {
 		return ReplicatedApplyResourceStats{}, ErrReplicatedApplyMismatch
 	}
 	var captureStats durable.Stats
-	if a.database.replicatedCaptureTable != nil {
-		captureStats = a.database.replicatedCaptureTable.Stats()
+	if capture := a.database.getReplicatedCaptureTable(); capture != nil {
+		captureStats = capture.Stats()
 	}
 	result := ReplicatedApplyResourceStats{
 		Publication:   a.machine.Published(),
-		System:        a.database.replicatedApplyTable.Stats(),
+		System:        applyTable.Stats(),
 		Capture:       captureStats,
 		RelationCount: identity.RelationCount,
 	}

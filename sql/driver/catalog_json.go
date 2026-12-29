@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -14,8 +13,6 @@ import (
 // duplicate (including escape-equivalent), missing, oversized, and trailing
 // input fail closed.
 type catalogFileVibe catalogFile
-type shardStoreIdentityVibe ShardStoreIdentity
-type shardStoreFenceVibe ShardStoreFence
 
 const (
 	maxCanonicalJSONStringExpansion = 6
@@ -78,136 +75,7 @@ var (
 	schemaMetaFields           = vibejson.MakeFieldSet("root", "fields")
 	schemaFieldFields          = vibejson.MakeFieldSet("path", "types", "required", "default_sql", "identity", "identity_sequence", "generated_expr", "exact_numeric", "sql_type")
 	indexMetaFields            = vibejson.MakeFieldSet("name", "paths", "unique", "method")
-	shardStoreIdentityFields   = vibejson.MakeFieldSet("distribution", "shard", "allocation_generation", "log_id")
-	shardStoreFenceFields      = vibejson.MakeFieldSet("ownership_epoch", "routing_version")
 )
-
-func (i *shardStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	return appendShardStoreIdentity(w, ShardStoreIdentity(*i))
-}
-
-func appendShardStoreIdentity(w vibejson.TrustedAppender, i ShardStoreIdentity) vibejson.TrustedAppender {
-	w = w.RawUnchecked(`{"distribution":`).String(string(i.Distribution)).RawUnchecked(`,"shard":`).String(string(i.Shard)).RawUnchecked(`,"allocation_generation":`).Uint(uint64(i.AllocationGeneration)).RawUnchecked(`,"log_id":`)
-	w = appendReplicatedHexString(w, i.LogID[:])
-	return w.RawByteUnchecked('}')
-}
-
-func (i *shardStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
-	var decoded ShardStoreIdentity
-	if err := decodeShardStoreIdentityVibe(&c, &decoded); err != nil {
-		return c, err
-	}
-	*i = shardStoreIdentityVibe(decoded)
-	return c, nil
-}
-
-func decodeShardStoreIdentityVibe(c *vibejson.DecodeCursor, dst *ShardStoreIdentity) error {
-	if err := c.BeginObject("shard store identity"); err != nil {
-		return errors.New("vibedb: SQL catalog shard store identity must be a JSON object")
-	}
-	var decoded ShardStoreIdentity
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := shardStoreIdentityFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("shard store identity", name)
-		}
-		if err := markCatalogField(&seen, index, "shard store identity", name); err != nil {
-			return err
-		}
-		switch index {
-		case 0:
-			var value string
-			err = c.String(&value)
-			decoded.Distribution = distribution.DistributionName(strings.Clone(value))
-		case 1:
-			var value string
-			err = c.String(&value)
-			decoded.Shard = distribution.ShardID(strings.Clone(value))
-		case 2:
-			err = c.Uint(&decoded.AllocationGeneration)
-		case 3:
-			err = decodeReplicatedLowerHex(c, decoded.LogID[:], "vibedb: shard store log id must contain exactly 128 bits of lowercase hexadecimal", "vibedb: shard store log id")
-		}
-		if err != nil {
-			return err
-		}
-	}
-	names := [...]string{"distribution", "shard", "allocation_generation", "log_id"}
-	if err := requireReplicatedFields(seen, names[:], "shard store identity"); err != nil {
-		return err
-	}
-	if err := validateShardStoreIdentity(decoded); err != nil {
-		return err
-	}
-	*dst = decoded
-	return nil
-}
-
-func appendShardStoreFence(w vibejson.TrustedAppender, f ShardStoreFence) vibejson.TrustedAppender {
-	return w.RawUnchecked(`{"ownership_epoch":`).Uint(uint64(f.OwnershipEpoch)).RawUnchecked(`,"routing_version":`).Uint(uint64(f.RoutingVersion)).RawByteUnchecked('}')
-}
-
-func (f *shardStoreFenceVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	return appendShardStoreFence(w, ShardStoreFence(*f))
-}
-
-func (f *shardStoreFenceVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
-	var decoded ShardStoreFence
-	if err := decodeShardStoreFenceVibe(&c, &decoded); err != nil {
-		return c, err
-	}
-	*f = shardStoreFenceVibe(decoded)
-	return c, nil
-}
-
-func decodeShardStoreFenceVibe(c *vibejson.DecodeCursor, dst *ShardStoreFence) error {
-	if err := c.BeginObject("shard store fence"); err != nil {
-		return errors.New("vibedb: SQL catalog shard store fence must be a JSON object")
-	}
-	var decoded ShardStoreFence
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := shardStoreFenceFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("shard store fence", name)
-		}
-		if err := markCatalogField(&seen, index, "shard store fence", name); err != nil {
-			return err
-		}
-		if index == 0 {
-			err = c.Uint(&decoded.OwnershipEpoch)
-		} else {
-			err = c.Uint(&decoded.RoutingVersion)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	names := [...]string{"ownership_epoch", "routing_version"}
-	if err := requireReplicatedFields(seen, names[:], "shard store fence"); err != nil {
-		return err
-	}
-	if err := validateShardStoreFence(decoded); err != nil {
-		return err
-	}
-	*dst = decoded
-	return nil
-}
 
 func (c catalogFile) MarshalJSON() ([]byte, error) {
 	bound, err := catalogSizeUpperBound(c)
@@ -323,28 +191,12 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 		w = w.RawUnchecked(`,"grants":`)
 		w = appendCatalogGrants(w, catalog.Grants)
 	}
-	if catalog.ShardStore != nil {
-		w = w.RawUnchecked(`,"shard_store":`)
-		w = appendShardStoreIdentity(w, *catalog.ShardStore)
-	}
-	if catalog.ShardStoreFence != nil {
-		w = w.RawUnchecked(`,"shard_store_fence":`)
-		w = appendShardStoreFence(w, *catalog.ShardStoreFence)
-	}
-	if catalog.ReplicatedShardStore != nil {
-		w = w.RawUnchecked(`,"replicated_shard_store":`)
-		encoded := replicatedStoreIdentityVibe{identity: *catalog.ReplicatedShardStore}
-		w = encoded.MarshalVibeJSON(w)
-	}
-	if catalog.ReplicatedApply != nil {
-		w = w.RawUnchecked(`,"replicated_apply":`)
-		encoded := replicatedApplyMetaVibe{meta: *catalog.ReplicatedApply}
-		w = encoded.MarshalVibeJSON(w)
-	}
-	if catalog.ReplicatedChildApply != nil {
-		w = w.RawUnchecked(`,"replicated_child_apply":`)
-		encoded := replicatedApplyMetaVibe{meta: *catalog.ReplicatedChildApply}
-		w = encoded.MarshalVibeJSON(w)
+	if cat := (*catalogFile)(c); cat.hasAnyClusterMetadata() {
+		if codec := currentClusterCodec(); codec != nil {
+			w = codec.AppendCatalogExtensions(w, catalogHost{c: cat})
+		} else {
+			w = appendCatalogClusterMetadata(w, cat)
+		}
 	}
 	if !catalog.Settings.Empty() {
 		w = w.RawUnchecked(`,"settings":`).RawBytesUnchecked(encodeSettingsCatalog(catalog.Settings))
@@ -426,29 +278,69 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 		case 2:
 			err = decodeCatalogMap(c, &decoded.Views, "views", "view", checkCatalogViewCount)
 		case 3:
-			decoded.ShardStore = new(ShardStoreIdentity)
-			err = checkReplicatedValueByteBound(c, maxShardStoreIdentityJSONBytes, "vibedb: shard store identity exceeds its byte bound")
-			if err == nil {
-				err = decodeShardStoreIdentityVibe(c, decoded.ShardStore)
+			if codec := currentClusterCodec(); codec != nil {
+				err = codec.DecodeCatalogExtension(c, clusterExtShardStore, catalogHost{c: &decoded})
+			} else {
+				var identity ShardStoreIdentity
+				err = checkReplicatedValueByteBound(c, maxShardStoreIdentityJSONBytes, "vibedb: shard store identity exceeds its byte bound")
+				if err == nil {
+					err = decodeShardStoreIdentityVibe(c, &identity)
+				}
+				if err == nil {
+					encoded := shardStoreIdentityVibe(identity)
+					decoded.shardStoreRaw, err = vibejson.Marshal(&encoded)
+				}
 			}
 		case 4:
-			decoded.ShardStoreFence = new(ShardStoreFence)
-			err = checkReplicatedValueByteBound(c, maxShardStoreFenceJSONBytes, "vibedb: shard store fence exceeds its byte bound")
-			if err == nil {
-				err = decodeShardStoreFenceVibe(c, decoded.ShardStoreFence)
+			if codec := currentClusterCodec(); codec != nil {
+				err = codec.DecodeCatalogExtension(c, clusterExtShardStoreFence, catalogHost{c: &decoded})
+			} else {
+				var fence ShardStoreFence
+				err = checkReplicatedValueByteBound(c, maxShardStoreFenceJSONBytes, "vibedb: shard store fence exceeds its byte bound")
+				if err == nil {
+					err = decodeShardStoreFenceVibe(c, &fence)
+				}
+				if err == nil {
+					encoded := shardStoreFenceVibe(fence)
+					decoded.shardStoreFenceRaw, err = vibejson.Marshal(&encoded)
+				}
 			}
 		case 5:
-			decoded.ReplicatedShardStore = new(ReplicatedShardStoreIdentity)
-			err = checkReplicatedValueByteBound(c, maxReplicatedStoreJSONBytes, "vibedb: replicated shard store identity exceeds its byte bound")
-			if err == nil {
-				err = decodeReplicatedStoreIdentityVibe(c, decoded.ReplicatedShardStore)
+			if codec := currentClusterCodec(); codec != nil {
+				err = codec.DecodeCatalogExtension(c, clusterExtReplicatedShardStore, catalogHost{c: &decoded})
+			} else {
+				var identity ReplicatedShardStoreIdentity
+				err = checkReplicatedValueByteBound(c, maxReplicatedStoreJSONBytes, "vibedb: replicated shard store identity exceeds its byte bound")
+				if err == nil {
+					err = decodeReplicatedStoreIdentityVibe(c, &identity)
+				}
+				if err == nil {
+					encoded := replicatedStoreIdentityVibe{identity: identity}
+					decoded.replicatedShardStoreRaw, err = vibejson.Marshal(&encoded)
+				}
 			}
 		case 6:
-			decoded.ReplicatedApply = new(replicatedApplyMeta)
-			err = decodeReplicatedApplyMetaVibe(c, decoded.ReplicatedApply)
+			if codec := currentClusterCodec(); codec != nil {
+				err = codec.DecodeCatalogExtension(c, clusterExtReplicatedApply, catalogHost{c: &decoded})
+			} else {
+				var meta replicatedApplyMeta
+				err = decodeReplicatedApplyMetaVibe(c, &meta)
+				if err == nil {
+					encoded := replicatedApplyMetaVibe{meta: meta}
+					decoded.replicatedApplyRaw, err = vibejson.Marshal(&encoded)
+				}
+			}
 		case 7:
-			decoded.ReplicatedChildApply = new(replicatedApplyMeta)
-			err = decodeReplicatedApplyMetaVibe(c, decoded.ReplicatedChildApply)
+			if codec := currentClusterCodec(); codec != nil {
+				err = codec.DecodeCatalogExtension(c, clusterExtReplicatedChildApply, catalogHost{c: &decoded})
+			} else {
+				var meta replicatedApplyMeta
+				err = decodeReplicatedApplyMetaVibe(c, &meta)
+				if err == nil {
+					encoded := replicatedApplyMetaVibe{meta: meta}
+					decoded.replicatedChildApplyRaw, err = vibejson.Marshal(&encoded)
+				}
+			}
 		case 8:
 			err = decodeCatalogMap(c, &decoded.Sequences, "sequences", "sequence", checkCatalogSequenceCount)
 		case 9:
@@ -480,14 +372,37 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 	if seen&2 == 0 {
 		return fmt.Errorf("vibedb: SQL catalog root is missing member %q", "tables")
 	}
-	if decoded.ShardStoreFence != nil && decoded.ShardStore == nil {
+	if decoded.hasShardStoreFence() && !decoded.hasShardStore() {
 		return errors.New("vibedb: SQL catalog shard store fence requires a shard store identity")
 	}
-	if err := validateReplicatedCatalog(decoded); err != nil {
+	if codec := currentClusterCodec(); codec != nil {
+		if err := codec.ValidateCatalogExtensions(catalogHost{c: &decoded}); err != nil {
+			return fmt.Errorf("vibedb: SQL catalog replicated shard store: %w", err)
+		}
+	} else if err := validateReplicatedCatalog(decoded); err != nil {
 		return fmt.Errorf("vibedb: SQL catalog replicated shard store: %w", err)
 	}
 	*dst = decoded
 	return nil
+}
+
+func appendCatalogClusterMetadata(w vibejson.TrustedAppender, catalog *catalogFile) vibejson.TrustedAppender {
+	if len(catalog.shardStoreRaw) != 0 {
+		w = w.RawUnchecked(`,"shard_store":`).RawBytesUnchecked(catalog.shardStoreRaw)
+	}
+	if len(catalog.shardStoreFenceRaw) != 0 {
+		w = w.RawUnchecked(`,"shard_store_fence":`).RawBytesUnchecked(catalog.shardStoreFenceRaw)
+	}
+	if len(catalog.replicatedShardStoreRaw) != 0 {
+		w = w.RawUnchecked(`,"replicated_shard_store":`).RawBytesUnchecked(catalog.replicatedShardStoreRaw)
+	}
+	if len(catalog.replicatedApplyRaw) != 0 {
+		w = w.RawUnchecked(`,"replicated_apply":`).RawBytesUnchecked(catalog.replicatedApplyRaw)
+	}
+	if len(catalog.replicatedChildApplyRaw) != 0 {
+		w = w.RawUnchecked(`,"replicated_child_apply":`).RawBytesUnchecked(catalog.replicatedChildApplyRaw)
+	}
+	return w
 }
 
 type catalogMapValue interface {

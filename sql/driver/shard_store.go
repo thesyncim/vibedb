@@ -195,8 +195,8 @@ func (c *ShardStoreServingClaim) Close() error {
 			return
 		}
 		core.mu.Lock()
-		if core.servingClaim == c {
-			core.servingClaim = nil
+		if core.getServingClaim() == c {
+			core.setServingClaim(nil)
 		}
 		core.mu.Unlock()
 		c.database = nil
@@ -336,18 +336,19 @@ func (d *Database) ShardStoreIdentity() (ShardStoreIdentity, error) {
 	if core.closed {
 		return ShardStoreIdentity{}, ErrDatabaseClosed
 	}
-	if core.catalog.ReplicatedShardStore != nil {
+	if core.catalog.hasReplicatedShardStore() {
 		return ShardStoreIdentity{}, fmt.Errorf(
 			"vibedb: inspect local shard identity for replicated root %s: %w",
 			core.path, ErrDirectWriteFenced,
 		)
 	}
-	if core.catalog.ShardStore == nil {
+	shardStore := core.catalog.getShardStore()
+	if shardStore == nil {
 		return ShardStoreIdentity{}, &ShardStoreError{
 			Op: "inspect", Path: core.path, Err: ErrShardStoreUnbound,
 		}
 	}
-	return *core.catalog.ShardStore, nil
+	return *shardStore, nil
 }
 
 // RequireShardStore verifies that d is bound to expected and returns the full
@@ -419,19 +420,20 @@ func (d *Database) claimShardStoreServing(
 	if core.closed {
 		return nil, ErrDatabaseClosed
 	}
-	if core.catalog.ReplicatedShardStore != nil {
+	if core.catalog.hasReplicatedShardStore() {
 		return nil, fmt.Errorf(
 			"vibedb: claim local shard serving for replicated root %s: %w",
 			core.path, ErrDirectWriteFenced,
 		)
 	}
-	if core.catalog.ShardStore == nil {
+	shardStore := core.catalog.getShardStore()
+	if shardStore == nil {
 		return nil, &ShardStoreError{
 			Op: "claim serving", Path: core.path, Expected: expected,
 			Err: ErrShardStoreUnbound,
 		}
 	}
-	identity := *core.catalog.ShardStore
+	identity := *shardStore
 	if identity.Binding() != expected {
 		return nil, &ShardStoreError{
 			Op: "claim serving", Path: core.path, Expected: expected,
@@ -439,8 +441,8 @@ func (d *Database) claimShardStoreServing(
 		}
 	}
 	durableFence := ShardStoreFence{}
-	if core.catalog.ShardStoreFence != nil {
-		durableFence = *core.catalog.ShardStoreFence
+	if currentFence := core.catalog.getShardStoreFence(); currentFence != nil {
+		durableFence = *currentFence
 	}
 	if fence.OwnershipEpoch < durableFence.OwnershipEpoch {
 		return nil, &ShardStoreFenceError{
@@ -454,7 +456,7 @@ func (d *Database) claimShardStoreServing(
 			Err: distribution.ErrRoutingVersion,
 		}
 	}
-	if core.servingClaim != nil {
+	if core.getServingClaim() != nil {
 		return nil, fmt.Errorf(
 			"vibedb: claim shard store serving for %s: %w",
 			core.path, ErrShardStoreServingClaimed,
@@ -468,10 +470,10 @@ func (d *Database) claimShardStoreServing(
 		return nil, fmt.Errorf("vibedb: settle shard store serving fence: %w", err)
 	}
 	if fence != durableFence {
-		previousFence := core.catalog.ShardStoreFence
+		previousFence := core.catalog.getShardStoreFence()
 		previousPending := core.catalogWritePending
 		claimedFence := fence
-		core.catalog.ShardStoreFence = &claimedFence
+		core.catalog.setShardStoreFence(&claimedFence)
 		core.catalogWritePending = true
 
 		var published bool
@@ -489,7 +491,7 @@ func (d *Database) claimShardStoreServing(
 				// Nothing became externally visible, so restore the exact prior
 				// catalog state. This also prevents terminal cleanup from silently
 				// publishing a fence after Claim returned a definite failure.
-				core.catalog.ShardStoreFence = previousFence
+				core.catalog.setShardStoreFence(previousFence)
 				core.catalogWritePending = previousPending
 			} else if !published {
 				// The hook could not prove whether publication happened. Keep the
@@ -506,7 +508,7 @@ func (d *Database) claimShardStoreServing(
 		identity: identity,
 		fence:    fence,
 	}
-	core.servingClaim = claim
+	core.setServingClaim(claim)
 	return claim, nil
 }
 

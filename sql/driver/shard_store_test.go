@@ -32,7 +32,7 @@ func TestShardStoreMaximumEscapedIdentityInitializeReopenAndRoundTrip(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := *database.connector.db.catalog.ShardStore
+	identity := *database.connector.db.catalog.getShardStore()
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -199,11 +199,12 @@ func TestShardStoreInitializationPublishesBindingBeforeStorageRecovery(t *testin
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	if catalog.ShardStore == nil || catalog.ShardStore.Binding() != binding ||
-		catalog.ShardStore.LogID == ([16]byte{}) {
-		t.Fatalf("published identity = %+v, want binding %+v and nonzero LogID", catalog.ShardStore, binding)
+	shardStore := catalog.getShardStore()
+	if shardStore == nil || shardStore.Binding() != binding ||
+		shardStore.LogID == ([16]byte{}) {
+		t.Fatalf("published identity = %+v, want binding %+v and nonzero LogID", shardStore, binding)
 	}
-	published := *catalog.ShardStore
+	published := *shardStore
 
 	// Retrying the exact initialization finishes recovery without minting a new
 	// log identity. This is the only idempotent already-bound initialization.
@@ -389,11 +390,13 @@ func TestShardStoreIdentitySurvivesDDLPublication(t *testing.T) {
 		if err := json.Unmarshal(raw, &catalog); err != nil {
 			t.Fatalf("decode catalog after %q: %v", statement, err)
 		}
-		if catalog.ShardStore == nil || *catalog.ShardStore != identity {
-			t.Fatalf("identity after %q = %+v, want %+v", statement, catalog.ShardStore, identity)
+		shardStore := catalog.getShardStore()
+		if shardStore == nil || *shardStore != identity {
+			t.Fatalf("identity after %q = %+v, want %+v", statement, shardStore, identity)
 		}
-		if catalog.ShardStoreFence == nil || *catalog.ShardStoreFence != fence {
-			t.Fatalf("serving fence after %q = %+v, want %+v", statement, catalog.ShardStoreFence, fence)
+		shardFence := catalog.getShardStoreFence()
+		if shardFence == nil || *shardFence != fence {
+			t.Fatalf("serving fence after %q = %+v, want %+v", statement, shardFence, fence)
 		}
 	}
 	if err := database.Close(); err != nil {
@@ -584,7 +587,7 @@ func TestShardStoreServingClaimDefiniteFailureRollsBack(t *testing.T) {
 	}
 	core := storeDB.connector.db
 	core.mu.RLock()
-	gotFence := *core.catalog.ShardStoreFence
+	gotFence := *core.catalog.getShardStoreFence()
 	pending := core.catalogWritePending
 	core.mu.RUnlock()
 	if gotFence != baseline || pending {
@@ -606,7 +609,7 @@ func TestShardStoreServingClaimDefiniteFailureRollsBack(t *testing.T) {
 	defer reopened.Close()
 	core = reopened.connector.db
 	core.mu.RLock()
-	gotFence = *core.catalog.ShardStoreFence
+	gotFence = *core.catalog.getShardStoreFence()
 	core.mu.RUnlock()
 	if gotFence != baseline {
 		t.Fatalf("failed-close cleanup published tentative fence %+v, want %+v", gotFence, baseline)
@@ -639,7 +642,7 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 		t.Fatalf("ambiguous claim = (%v, %v), want nil ErrCommitOutcomeUnknown", claim, err)
 	}
 	core.mu.RLock()
-	gotFence := *core.catalog.ShardStoreFence
+	gotFence := *core.catalog.getShardStoreFence()
 	pendingFence := core.catalogFencePending
 	core.mu.RUnlock()
 	if gotFence != advanced || !pendingFence {
@@ -668,7 +671,7 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 		t.Fatalf("unresolved claim = (%v, %v), want nil ErrCommitOutcomeUnknown", claim, err)
 	}
 	core.mu.RLock()
-	gotFence = *core.catalog.ShardStoreFence
+	gotFence = *core.catalog.getShardStoreFence()
 	pendingWrite := core.catalogWritePending
 	core.mu.RUnlock()
 	if gotFence != uncertain || !pendingWrite {
@@ -686,10 +689,13 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 
 func TestShardStoreFenceStrictCatalogDecodeAndBounds(t *testing.T) {
 	standaloneFence := ShardStoreFence{OwnershipEpoch: 1, RoutingVersion: 1}
-	if err := checkCatalogSize(catalogFile{
-		Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{}),
-		ShardStoreFence: &standaloneFence,
-	}); err == nil {
+	if err := checkCatalogSize(func() catalogFile {
+		c := catalogFile{
+			Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{}),
+		}
+		c.setShardStoreFence(&standaloneFence)
+		return c
+	}()); err == nil {
 		t.Fatal("catalog encoder accepted a shard store fence without identity")
 	}
 	identity := `"shard_store":{"distribution":"tenant_data","shard":"-80",` +
@@ -721,10 +727,11 @@ func TestShardStoreFenceStrictCatalogDecodeAndBounds(t *testing.T) {
 	if err := json.Unmarshal([]byte(max), &catalog); err != nil {
 		t.Fatalf("maximum uint64 fence rejected: %v", err)
 	}
-	if catalog.ShardStoreFence == nil ||
-		catalog.ShardStoreFence.OwnershipEpoch != distribution.OwnershipEpoch(^uint64(0)) ||
-		catalog.ShardStoreFence.RoutingVersion != distribution.RoutingVersion(^uint64(0)) {
-		t.Fatalf("maximum fence decoded as %+v", catalog.ShardStoreFence)
+	shardFence := catalog.getShardStoreFence()
+	if shardFence == nil ||
+		shardFence.OwnershipEpoch != distribution.OwnershipEpoch(^uint64(0)) ||
+		shardFence.RoutingVersion != distribution.RoutingVersion(^uint64(0)) {
+		t.Fatalf("maximum fence decoded as %+v", shardFence)
 	}
 }
 

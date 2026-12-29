@@ -188,7 +188,7 @@ func TestReplicatedSchemaDDLJournalRecoversReservedImages(t *testing.T) {
 				t.Fatal(err)
 			}
 			if partial {
-				name := filepath.Join(replicatedSchemaTargetsDirectory, catalog.ReplicatedShardStore.UserStorage+".vjc")
+				name := filepath.Join(replicatedSchemaTargetsDirectory, catalog.getReplicatedShardStore().UserStorage+".vjc")
 				file, err := root.OpenFile(name, os.O_WRONLY|os.O_TRUNC, 0600)
 				if err != nil {
 					t.Fatal(err)
@@ -218,7 +218,7 @@ func TestReplicatedSchemaDDLJournalRecoversReservedImages(t *testing.T) {
 				t.Fatalf("recovered images are not valid: %v", err)
 			}
 			entries, err := fs.ReadDir(root.FS(), replicatedSchemaTargetsDirectory)
-			if err != nil || len(entries) != 2*len(catalog.ReplicatedShardStore.Relations) {
+			if err != nil || len(entries) != 2*len(catalog.getReplicatedShardStore().Relations) {
 				t.Fatalf("orphaned target images: %d err=%v", len(entries), err)
 			}
 		})

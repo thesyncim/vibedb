@@ -81,7 +81,7 @@ func (d *database) beginBulkLoadLocked() error {
 	if d.bulkLoad {
 		return fmt.Errorf("%w: bulk load already active", ErrBulkLoadState)
 	}
-	if d.catalog.ReplicatedShardStore != nil || d.catalog.ShardStore != nil {
+	if d.catalog.hasReplicatedShardStore() || d.catalog.hasShardStore() {
 		return fmt.Errorf("%w: bulk load requires a standalone database", ErrBulkLoadState)
 	}
 	if err := d.settleCatalogLocked(); err != nil {

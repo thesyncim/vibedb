@@ -83,8 +83,8 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransition(
 	if err := a.checkLocked(); err != nil || !a.machine.ContentUnchangedSince(proof.SourceApplied) {
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	base := a.database.catalog.ReplicatedShardStore
-	apply := a.database.catalog.ReplicatedApply
+	base := a.database.catalog.getReplicatedShardStore()
+	apply := a.database.catalog.getReplicatedApply()
 	if base == nil || apply == nil ||
 		proof.Catalog.SchemaGeneration != base.RelationSchemaGeneration+1 {
 		return dst, ErrReplicatedSchemaCatalogImage
@@ -218,8 +218,10 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 	// does the final locked live-machine proof immediately before returning.
 	d := a.database
 	d.mu.RLock()
+	dRS := d.catalog.getReplicatedShardStore()
+	dApply := d.catalog.getReplicatedApply()
 	if err := a.checkLocked(); err != nil || a.machine.Applied() != expectedApplied ||
-		d.catalog.ReplicatedShardStore == nil || d.catalog.ReplicatedApply == nil {
+		dRS == nil || dApply == nil {
 		d.mu.RUnlock()
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
@@ -234,8 +236,8 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	dataDir, path := d.dataDir, d.path
-	base := *d.catalog.ReplicatedShardStore
-	applyProfile := *d.catalog.ReplicatedApply
+	base := *dRS
+	applyProfile := *dApply
 	from := replicatedStateBindingAt(base, applyProfile.Placement.Range)
 	d.mu.RUnlock()
 
@@ -244,11 +246,13 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	sourceCatalog, sourceImage, err := openReplicatedSchemaCatalogImage(sourceRaw)
+	sourceRS := sourceCatalog.getReplicatedShardStore()
+	sourceApply := sourceCatalog.getReplicatedApply()
 	if err != nil || sourceImage.SchemaGeneration != transition.From.SchemaGeneration ||
 		sourceImage.RelationManifestDigest != transition.FromManifest || transition.From != from ||
-		!sourceCatalog.ReplicatedShardStore.Equal(base) ||
-		sourceCatalog.ReplicatedApply == nil || !sourceCatalog.ReplicatedApply.equal(applyProfile) ||
-		(sourceCatalog.ReplicatedApply.Placement.ShardKeys == nil) != (applyProfile.Placement.ShardKeys == nil) {
+		!sourceRS.Equal(base) ||
+		sourceApply == nil || !sourceApply.equal(applyProfile) ||
+		(sourceApply.Placement.ShardKeys == nil) != (applyProfile.Placement.ShardKeys == nil) {
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	targetRaw, err := readReplicatedSchemaTargetCatalog(dataDir, proof.Catalog)

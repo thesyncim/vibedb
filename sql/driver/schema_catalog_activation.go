@@ -100,16 +100,18 @@ func PublishedReplicatedSchemaActivationIdentity(
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
 	transition, err := replicatedstate.OpenSchemaTransition(record.command)
+	rs := catalog.getReplicatedShardStore()
+	applyMeta := catalog.getReplicatedApply()
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
 		transition.ToManifest != image.RelationManifestDigest ||
-		catalog.ReplicatedShardStore == nil || catalog.ReplicatedApply == nil {
+		rs == nil || applyMeta == nil {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false,
 			errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	if err := fencePublishedReplicatedSchemaCatalog(absolute); err != nil {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
-	return catalog.ReplicatedShardStore.Clone(), catalog.ReplicatedApply.identity(), true, nil
+	return rs.Clone(), applyMeta.identity(), true, nil
 }
 
 func encodeReplicatedSchemaActivation(record replicatedSchemaActivation) ([]byte, error) {
@@ -727,8 +729,10 @@ func verifyReplicatedSchemaCatalogIdentity(
 	expectedApply ReplicatedApplyIdentity,
 ) error {
 	selected, _, err := openReplicatedSchemaCatalogImage(raw)
-	if err != nil || selected.ReplicatedShardStore == nil || selected.ReplicatedApply == nil ||
-		!selected.ReplicatedShardStore.Equal(expected) || !selected.ReplicatedApply.identity().Equal(expectedApply) {
+	selectedRS := selected.getReplicatedShardStore()
+	selectedApply := selected.getReplicatedApply()
+	if err != nil || selectedRS == nil || selectedApply == nil ||
+		!selectedRS.Equal(expected) || !selectedApply.identity().Equal(expectedApply) {
 		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	return nil

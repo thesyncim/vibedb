@@ -98,8 +98,8 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 	if err := ensureReplicatedSchemaOrigin(a.database.path); err != nil {
 		return err
 	}
-	staged.replicatedApplyTable = a.database.replicatedApplyTable
-	staged.replicatedCaptureTable = a.database.replicatedCaptureTable
+	staged.setReplicatedApplyTable(a.database.getReplicatedApplyTable())
+	staged.setReplicatedCaptureTable(a.database.getReplicatedCaptureTable())
 	members, err := replicatedApplyCheckpointMembers(target, staged)
 	if err != nil {
 		return err
@@ -122,10 +122,11 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 	if err != nil {
 		return err
 	}
-	if a.database.catalog.ReplicatedShardStore == nil {
+	currentRS := a.database.catalog.getReplicatedShardStore()
+	if currentRS == nil {
 		return ErrReplicatedSchemaCatalogImage
 	}
-	sourceStorages, err := schemaStageStorageIDs(*a.database.catalog.ReplicatedShardStore)
+	sourceStorages, err := schemaStageStorageIDs(*currentRS)
 	if err != nil {
 		return err
 	}
@@ -285,25 +286,30 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		a.database.mu.RUnlock()
 		return proof, err
 	}
-	current := a.database.catalog.ReplicatedShardStore
-	if current == nil || targetCatalog.ReplicatedShardStore == nil ||
-		targetCatalog.ReplicatedApply == nil || a.database.catalog.ShardStore == nil {
+	current := a.database.catalog.getReplicatedShardStore()
+	targetRS := targetCatalog.getReplicatedShardStore()
+	targetApply := targetCatalog.getReplicatedApply()
+	currentSS := a.database.catalog.getShardStore()
+	currentApply := a.database.catalog.getReplicatedApply()
+	targetSS := targetCatalog.getShardStore()
+	if current == nil || targetRS == nil ||
+		targetApply == nil || currentSS == nil || currentApply == nil {
 		a.database.mu.RUnlock()
 		return proof, ErrReplicatedSchemaCatalogImage
 	}
 	wantBinding := current.Binding
 	wantBinding.Authority.SchemaGeneration++
-	targetIdentity := targetCatalog.ReplicatedShardStore.Clone()
-	wantApply := *a.database.catalog.ReplicatedApply
-	wantApply.ValidationDigest = targetCatalog.ReplicatedApply.ValidationDigest
+	targetIdentity := targetRS.Clone()
+	wantApply := *currentApply
+	wantApply.ValidationDigest = targetApply.ValidationDigest
 	if targetIdentity.Binding != wantBinding ||
 		targetIdentity.RelationSchemaGeneration != wantBinding.Authority.SchemaGeneration ||
 		targetIdentity.LogID != current.LogID ||
 		ValidateReplicatedUserTableName(targetIdentity.UserTable) != nil ||
 		!slices.Equal(targetIdentity.UserPrimaryKeys, current.UserPrimaryKeys) ||
-		targetCatalog.ShardStore == nil ||
-		*targetCatalog.ShardStore != *a.database.catalog.ShardStore ||
-		!targetCatalog.ReplicatedApply.equal(wantApply) {
+		targetSS == nil ||
+		*targetSS != *currentSS ||
+		!targetApply.equal(wantApply) {
 		a.database.mu.RUnlock()
 		return proof, ErrReplicatedSchemaCatalogImage
 	}
@@ -312,8 +318,8 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	for ordinal := range current.Relations {
 		currentStorages.AddString(current.Relations[ordinal].Storage)
 	}
-	currentStorages.AddString(a.database.catalog.ReplicatedApply.Storage)
-	currentStorages.AddString(a.database.catalog.ReplicatedApply.CaptureStorage)
+	currentStorages.AddString(currentApply.Storage)
+	currentStorages.AddString(currentApply.CaptureStorage)
 	dataDir := filepath.Join(a.database.dataDir, replicatedSchemaTargetsDirectory)
 	a.database.mu.RUnlock()
 	directory, err := os.Lstat(dataDir)
@@ -373,7 +379,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		staged.tables.set(relation.Table, candidate)
 		opened = append(opened, candidate)
 	}
-	applyIdentity := targetCatalog.ReplicatedApply.identity()
+	applyIdentity := targetApply.identity()
 	relations, err := replicatedApplyRelations(targetIdentity, applyIdentity, staged, a)
 	if err != nil {
 		return proof, err

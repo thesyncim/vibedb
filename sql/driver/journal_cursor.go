@@ -329,7 +329,7 @@ func (c *JournalCursor) seal(ctx context.Context, s *Session, ticket string, per
 			_ = s.Close()
 		}
 	}()
-	if owner.db != c.db || owner.exclusive {
+	if owner.db != c.db || owner.isExclusive() {
 		return errors.New("source owner unavailable")
 	}
 	d := c.db

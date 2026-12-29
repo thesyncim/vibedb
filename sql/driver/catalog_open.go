@@ -59,17 +59,28 @@ func openDatabaseWithShardStorePolicy(
 		path: absolute, dataDir: absolute + ".tables", lockFile: lockFile,
 		catalog: catalogFile{Version: catalogVersion},
 		tables:  newNameTable[*table](0), syncDir: syncDir,
-		txnLimits:                  defaultDriverTxnLimits(),
-		replicatedSeedRecovery:     shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
-		replicatedSeedPending:      shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
-		replicatedSnapshotRecovery: shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
-		schemaTransition:           bytes.Clone(shardPolicy.schemaTransition),
-		schemaMembershipSelected:   shardPolicy.schemaMembershipSelected,
-		schemaMembership:           shardPolicy.schemaMembership,
-		schemaCheckpointAuthority:  shardPolicy.schemaCheckpointAuthority,
-		schemaAuthorization:        shardPolicy.schemaAuthorization,
-		schemaCatalogCAS:           shardPolicy.schemaCatalogCAS,
-		schemaSourceRecovery:       shardPolicy.schemaSourceRecovery,
+		txnLimits: defaultDriverTxnLimits(),
+	}
+	seedRecovery := shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget
+	if seedRecovery ||
+		shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget ||
+		len(shardPolicy.schemaTransition) != 0 ||
+		shardPolicy.schemaMembershipSelected ||
+		shardPolicy.schemaMembership != (durable.CheckpointMembershipWitness{}) ||
+		shardPolicy.schemaCheckpointAuthority != ([32]byte{}) ||
+		shardPolicy.schemaAuthorization != ([32]byte{}) ||
+		shardPolicy.schemaCatalogCAS != ([32]byte{}) ||
+		shardPolicy.schemaSourceRecovery != nil {
+		d.setReplicatedSeedRecovery(seedRecovery)
+		d.setReplicatedSeedPending(seedRecovery)
+		d.setReplicatedSnapshotRecovery(shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget)
+		d.setSchemaTransition(bytes.Clone(shardPolicy.schemaTransition))
+		d.setSchemaMembershipSelected(shardPolicy.schemaMembershipSelected)
+		d.setSchemaMembership(shardPolicy.schemaMembership)
+		d.setSchemaCheckpointAuthority(shardPolicy.schemaCheckpointAuthority)
+		d.setSchemaAuthorization(shardPolicy.schemaAuthorization)
+		d.setSchemaCatalogCAS(shardPolicy.schemaCatalogCAS)
+		d.setSchemaSourceRecovery(shardPolicy.schemaSourceRecovery)
 	}
 	d.layoutEpoch.Store(newCatalogLayoutEpoch(nil, nil))
 	d.propertyGraphs = newNameTable[*propertyGraph](0)
@@ -120,7 +131,7 @@ func openDatabaseWithShardStorePolicy(
 		// transaction recovery, and before any durable table can be opened or
 		// repaired. A published-but-unfenced error is intentionally retryable only
 		// through an exact-coordinate InitializeShardStore call.
-		d.catalog.ShardStore = initializeIdentity
+		d.catalog.setShardStore(initializeIdentity)
 		d.catalogWritePending = true
 		var published bool
 		if shardPolicy.persistIdentity != nil {
@@ -134,7 +145,7 @@ func openDatabaseWithShardStorePolicy(
 				// settles committed catalog mirrors; do not let that generic path
 				// retry a definitely unpublished initialization after its caller
 				// has already received an ordinary failure.
-				d.catalog.ShardStore = nil
+				d.catalog.setShardStore(nil)
 				d.catalogWritePending = false
 			}
 			return nil, fmt.Errorf("vibedb: initialize shard store identity: %w", err)
@@ -178,12 +189,16 @@ func verifyShardStoreOpenPolicy(
 	exists bool,
 	shardPolicy shardStoreOpenPolicy,
 ) (*ShardStoreIdentity, error) {
+	shardStore := catalog.getShardStore()
+	replicatedShardStore := catalog.getReplicatedShardStore()
+	replicatedApply := catalog.getReplicatedApply()
+	replicatedChildApply := catalog.getReplicatedChildApply()
 	switch shardPolicy.mode {
 	case shardStoreOpenGeneric:
-		if catalog.ShardStore != nil {
+		if shardStore != nil {
 			return nil, &ShardStoreError{
 				Op: "open generic catalog", Path: absolute,
-				Actual: *catalog.ShardStore,
+				Actual: *shardStore,
 				Err:    ErrShardStoreIdentityMismatch,
 			}
 		}
@@ -193,23 +208,23 @@ func verifyShardStoreOpenPolicy(
 				validateShardStoreIdentity(shardPolicy.expectedIdentity) != nil) {
 			return nil, ErrShardStoreIdentityMismatch
 		}
-		if catalog.ReplicatedShardStore != nil {
+		if replicatedShardStore != nil {
 			return nil, fmt.Errorf(
 				"vibedb: initialize local shard store %s: %w",
 				absolute, ErrDirectWriteFenced,
 			)
 		}
-		if catalog.ShardStore != nil &&
-			(catalog.ShardStore.Binding() != shardPolicy.expected ||
+		if shardStore != nil &&
+			(shardStore.Binding() != shardPolicy.expected ||
 				shardPolicy.expectedIdentity != (ShardStoreIdentity{}) &&
-					*catalog.ShardStore != shardPolicy.expectedIdentity) {
+					*shardStore != shardPolicy.expectedIdentity) {
 			return nil, &ShardStoreError{
 				Op: "initialize", Path: absolute, Expected: shardPolicy.expected,
-				Actual: *catalog.ShardStore,
+				Actual: *shardStore,
 				Err:    ErrShardStoreIdentityMismatch,
 			}
 		}
-		if catalog.ShardStore == nil {
+		if shardStore == nil {
 			if exists {
 				return nil, &ShardStoreError{
 					Op: "initialize existing unbound catalog", Path: absolute,
@@ -237,49 +252,49 @@ func verifyShardStoreOpenPolicy(
 			return &identity, nil
 		}
 	case shardStoreOpenExisting:
-		if !exists || catalog.ShardStore == nil {
+		if !exists || shardStore == nil {
 			return nil, &ShardStoreError{
 				Op: "open", Path: absolute, Expected: shardPolicy.expected,
 				Err: ErrShardStoreUnbound,
 			}
 		}
-		if catalog.ReplicatedShardStore != nil {
+		if replicatedShardStore != nil {
 			return nil, fmt.Errorf(
 				"vibedb: open local shard store %s: %w",
 				absolute, ErrDirectWriteFenced,
 			)
 		}
-		if catalog.ShardStore.Binding() != shardPolicy.expected {
+		if shardStore.Binding() != shardPolicy.expected {
 			return nil, &ShardStoreError{
 				Op: "open", Path: absolute, Expected: shardPolicy.expected,
-				Actual: *catalog.ShardStore,
+				Actual: *shardStore,
 				Err:    ErrShardStoreIdentityMismatch,
 			}
 		}
 	case shardStoreOpenReplicatedExisting:
-		if !exists || catalog.ReplicatedShardStore == nil {
+		if !exists || replicatedShardStore == nil {
 			return nil, fmt.Errorf(
 				"%w: %s", ErrReplicatedShardStoreUnbound, absolute,
 			)
 		}
-		if !catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) {
+		if !replicatedShardStore.Equal(shardPolicy.expectedReplicated) {
 			return nil, fmt.Errorf(
 				"%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute,
 			)
 		}
-		if catalog.ReplicatedApply != nil {
+		if replicatedApply != nil {
 			return nil, fmt.Errorf(
 				"%w: activated root requires exact replicated apply identity",
 				ErrReplicatedApplyMismatch,
 			)
 		}
 	case shardStoreOpenReplicatedSettlement:
-		if !exists || catalog.ReplicatedShardStore == nil {
+		if !exists || replicatedShardStore == nil {
 			return nil, fmt.Errorf(
 				"%w: %s", ErrReplicatedShardStoreUnbound, absolute,
 			)
 		}
-		actual := catalog.ReplicatedShardStore
+		actual := replicatedShardStore
 		if actual.Binding != shardPolicy.expectedReplicated.Binding ||
 			actual.LogID != shardPolicy.expectedReplicatedLogID ||
 			actual.UserTable != shardPolicy.expectedReplicatedUserTable ||
@@ -288,38 +303,38 @@ func verifyShardStoreOpenPolicy(
 				"%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute,
 			)
 		}
-		if catalog.ReplicatedApply != nil {
+		if replicatedApply != nil {
 			return nil, fmt.Errorf(
 				"%w: activated root requires replicated apply settlement",
 				ErrReplicatedApplyMismatch,
 			)
 		}
 	case shardStoreOpenReplicatedApplyExisting, shardStoreOpenReplicatedSchemaTransition:
-		if !exists || catalog.ReplicatedShardStore == nil || catalog.ReplicatedApply == nil {
+		if !exists || replicatedShardStore == nil || replicatedApply == nil {
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
 		}
-		if !catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
-			!catalog.ReplicatedApply.identity().Equal(shardPolicy.expectedReplicatedApply) {
+		if !replicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
+			!replicatedApply.identity().Equal(shardPolicy.expectedReplicatedApply) {
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
 		}
 	case shardStoreOpenReplicatedSnapshotTarget:
-		if !exists || catalog.ReplicatedShardStore == nil ||
-			!catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) {
+		if !exists || replicatedShardStore == nil ||
+			!replicatedShardStore.Equal(shardPolicy.expectedReplicated) {
 			return nil, ErrReplicatedShardStoreIdentityMismatch
 		}
-		retained := catalog.ReplicatedChildApply
-		if catalog.ReplicatedApply != nil {
-			retained = catalog.ReplicatedApply
+		retained := replicatedChildApply
+		if replicatedApply != nil {
+			retained = replicatedApply
 		}
 		if retained == nil || !retained.identity().Equal(shardPolicy.expectedReplicatedApply) {
 			return nil, ErrReplicatedApplyMismatch
 		}
 	case shardStoreOpenReplicatedApplySettlement, shardStoreOpenReplicatedChildStageResume:
-		if !exists || catalog.ReplicatedShardStore == nil || catalog.ReplicatedApply == nil {
+		if !exists || replicatedShardStore == nil || replicatedApply == nil {
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
 		}
-		if !catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
-			!catalog.ReplicatedApply.matchesOptions(*catalog.ReplicatedShardStore,
+		if !replicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
+			!replicatedApply.matchesOptions(*replicatedShardStore,
 				shardPolicy.expectedReplicatedOptions,
 			) {
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
@@ -406,6 +421,9 @@ func (d *database) loadCatalogTableMetasLocked(paths *protectedStoragePaths) err
 }
 
 func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths) error {
+	replicatedApply := d.catalog.getReplicatedApply()
+	replicatedChildApply := d.catalog.getReplicatedChildApply()
+	replicatedShardStore := d.catalog.getReplicatedShardStore()
 	registerAlias := func(path, owner string) error {
 		if previous, duplicate := paths.get(path); duplicate {
 			return fmt.Errorf(
@@ -416,7 +434,7 @@ func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths
 		paths.set(path, owner)
 		return nil
 	}
-	if apply := d.catalog.ReplicatedApply; apply != nil {
+	if apply := replicatedApply; apply != nil {
 		if err := registerAlias(d.replicatedApplyPath(apply), "replicated apply"); err != nil {
 			return err
 		}
@@ -424,11 +442,11 @@ func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths
 			return err
 		}
 	}
-	if reserved := d.catalog.ReplicatedChildApply; reserved != nil {
-		if d.catalog.ReplicatedApply != nil {
+	if reserved := replicatedChildApply; reserved != nil {
+		if replicatedApply != nil {
 			return ErrReplicatedApplyMismatch
 		}
-		if err := reserved.validate(d.catalog.ReplicatedShardStore); err != nil {
+		if err := reserved.validate(replicatedShardStore); err != nil {
 			return err
 		}
 		if err := registerAlias(d.replicatedApplyPath(reserved), "reserved replicated apply"); err != nil {
@@ -498,7 +516,7 @@ func (d *database) finalizeOpenDatabaseLocked(
 	if err := d.recoverOrphanedTableStorage(paths); err != nil {
 		return err
 	}
-	if d.catalog.ReplicatedShardStore != nil {
+	if replicatedShardStore := d.catalog.getReplicatedShardStore(); replicatedShardStore != nil {
 		if err := d.validateReplicatedCatalog(); err != nil {
 			return fmt.Errorf("vibedb: open replicated SQL catalog: %w", err)
 		}

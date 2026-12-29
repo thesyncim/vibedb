@@ -102,8 +102,8 @@ func TestReplicatedApplyLazyCaptureZeroFilesBeforeSplit(t *testing.T) {
 			captureJournalPath := durable.RecoveryJournalPath(capturePath)
 
 			core.mu.RLock()
-			capCol := core.replicatedCaptureTable
-			capFile := core.replicatedCaptureFile
+			capCol := core.getReplicatedCaptureTable()
+			capFile := core.getReplicatedCaptureFile()
 			isWALBacked := core.checkpointGroup != nil && core.checkpointGroup.IsWALBacked()
 			core.mu.RUnlock()
 			if capCol != nil || capFile != nil {

@@ -317,7 +317,7 @@ func (d *database) persistCatalogJobLocked(id uint64) (published bool, err error
 		return false, err
 	}
 	var frame []byte
-	if f, ok := d.jobs.Store.(*dbjob.FileStore); ok && d.catalog.ShardStore == nil && d.catalog.ReplicatedShardStore == nil {
+	if f, ok := d.jobs.Store.(*dbjob.FileStore); ok && !d.catalog.hasShardStore() && !d.catalog.hasReplicatedShardStore() {
 		frame, err = f.PrepareCatalog(id)
 		if err != nil {
 			return false, err
@@ -435,7 +435,7 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	if err := d.settleCatalogLocked(); err != nil {
 		return nil, err
 	}
-	if d.catalog.ReplicatedShardStore != nil {
+	if d.catalog.hasReplicatedShardStore() {
 		return nil, ErrDirectWriteFenced
 	}
 	t, ok := d.tables.find(name)
@@ -637,40 +637,41 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	d.closeWASMFuncsLocked()
 	retryable := false
-	if d.replicatedApplyTable != nil {
-		closeErr, completed := d.collectionCloseState(d.replicatedApplyTable)
+	if applyTable := d.getReplicatedApplyTable(); applyTable != nil {
+		closeErr, completed := d.collectionCloseState(applyTable)
 		result = errors.Join(result, closeErr)
 		if completed {
-			d.replicatedApplyTable = nil
+			d.setReplicatedApplyTable(nil)
 		} else {
 			retryable = true
 		}
 	}
-	if d.replicatedCaptureTable != nil {
-		closeErr, completed := d.collectionCloseState(d.replicatedCaptureTable)
+	if captureTable := d.getReplicatedCaptureTable(); captureTable != nil {
+		closeErr, completed := d.collectionCloseState(captureTable)
 		result = errors.Join(result, closeErr)
 		if completed {
-			d.replicatedCaptureTable = nil
+			d.setReplicatedCaptureTable(nil)
 		} else {
 			retryable = true
 		}
 	}
-	for i := range d.replicatedRelations {
-		if d.replicatedRelations[i].table != nil {
-			closeErr, completed := d.collectionCloseState(d.replicatedRelations[i].table)
+	replicatedRelations := d.getReplicatedRelations()
+	for i := range replicatedRelations {
+		if replicatedRelations[i].table != nil {
+			closeErr, completed := d.collectionCloseState(replicatedRelations[i].table)
 			result = errors.Join(result, closeErr)
 			if completed {
-				d.replicatedRelations[i].table = nil
+				replicatedRelations[i].table = nil
 			} else {
 				retryable = true
 			}
 		}
 	}
-	if d.distributedTxnTable != nil {
-		closeErr, completed := d.collectionCloseState(d.distributedTxnTable)
+	if distTable := d.getDistributedTxnTable(); distTable != nil {
+		closeErr, completed := d.collectionCloseState(distTable)
 		result = errors.Join(result, closeErr)
 		if completed {
-			d.distributedTxnTable = nil
+			d.setDistributedTxnTable(nil)
 		} else {
 			retryable = true
 		}
@@ -704,23 +705,23 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		// engine teardown is incomplete would violate the table lifecycle.
 		return result
 	}
-	if d.replicatedApplyFile != nil {
-		result = errors.Join(result, d.replicatedApplyFile.Close())
-		d.replicatedApplyFile = nil
+	if applyFile := d.getReplicatedApplyFile(); applyFile != nil {
+		result = errors.Join(result, applyFile.Close())
+		d.setReplicatedApplyFile(nil)
 	}
-	if d.replicatedCaptureFile != nil {
-		result = errors.Join(result, d.replicatedCaptureFile.Close())
-		d.replicatedCaptureFile = nil
+	if captureFile := d.getReplicatedCaptureFile(); captureFile != nil {
+		result = errors.Join(result, captureFile.Close())
+		d.setReplicatedCaptureFile(nil)
 	}
-	for i := range d.replicatedRelations {
-		if d.replicatedRelations[i].file != nil {
-			result = errors.Join(result, d.replicatedRelations[i].file.Close())
+	for i := range replicatedRelations {
+		if replicatedRelations[i].file != nil {
+			result = errors.Join(result, replicatedRelations[i].file.Close())
 		}
 	}
-	d.replicatedRelations = nil
-	if d.distributedTxnFile != nil {
-		result = errors.Join(result, d.distributedTxnFile.Close())
-		d.distributedTxnFile = nil
+	d.setReplicatedRelations(nil)
+	if distFile := d.getDistributedTxnFile(); distFile != nil {
+		result = errors.Join(result, distFile.Close())
+		d.setDistributedTxnFile(nil)
 	}
 	for _, t := range d.tables.all {
 		if t.file != nil {

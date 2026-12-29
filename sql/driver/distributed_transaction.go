@@ -51,7 +51,7 @@ func (t *tx) checkDistributedTargetLocked() error {
 	if commit == nil {
 		return nil
 	}
-	collection := t.conn.db.distributedTxnTable
+	collection := t.conn.db.getDistributedTxnTable()
 	if collection == nil {
 		return errors.New("vibedb: distributed transaction state table is not open")
 	}
@@ -97,15 +97,15 @@ func validateDistributedTransactionStateTable(collection *durable.Table) error {
 }
 
 func (d *database) distributedTransactionStatePath() string {
-	if d == nil || d.catalog.ShardStore == nil {
+	if d == nil || !d.catalog.hasShardStore() {
 		return ""
 	}
 	return filepath.Join(d.dataDir, distributedTransactionStateFile)
 }
 
 func (d *database) ensureDistributedTransactionStateLocked() error {
-	if d.distributedTxnTable != nil {
-		return validateDistributedTransactionStateTable(d.distributedTxnTable)
+	if table := d.getDistributedTxnTable(); table != nil {
+		return validateDistributedTransactionStateTable(table)
 	}
 	path := d.distributedTransactionStatePath()
 	if path == "" {
@@ -139,8 +139,8 @@ func (d *database) ensureDistributedTransactionStateLocked() error {
 	if err := d.txnLog.AdoptTable(collection); err != nil {
 		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, path))
 	}
-	d.distributedTxnFile = file
-	d.distributedTxnTable = collection
+	d.setDistributedTxnFile(file)
+	d.setDistributedTxnTable(collection)
 	return nil
 }
 
@@ -236,11 +236,12 @@ func (d *Database) DistributedTargetStatus(id distributedtxn.ID) (revision uint6
 	d.connector.mu.Unlock()
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	if core.closed || core.distributedTxnTable == nil {
+	distTable := core.getDistributedTxnTable()
+	if core.closed || distTable == nil {
 		return 0, 0, false, ErrDatabaseClosed
 	}
 	var rawBuf [distributedTargetStateMaxBytes]byte
-	raw, found, err := core.distributedTxnTable.AppendRaw(rawBuf[:0], id[:])
+	raw, found, err := distTable.AppendRaw(rawBuf[:0], id[:])
 	if err != nil || !found {
 		return 0, 0, found, err
 	}

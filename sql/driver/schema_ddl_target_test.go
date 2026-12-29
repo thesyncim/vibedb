@@ -89,11 +89,12 @@ func TestReplicatedSchemaDDLTargetBuildsIndexedAndTruncatedImages(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			identity := catalog.ReplicatedShardStore
+			identity := catalog.getReplicatedShardStore()
+			applyMeta := catalog.getReplicatedApply()
 			if identity.LogID != base.LogID || identity.Binding.StoreID != base.Binding.StoreID ||
 				identity.Binding.GroupID != base.Binding.GroupID || identity.UserStorage == base.UserStorage ||
 				identity.RelationSchemaGeneration != base.RelationSchemaGeneration+1 ||
-				catalog.ReplicatedApply.Storage != beforeApply.Storage || catalog.ReplicatedApply.CaptureStorage != beforeApply.CaptureStorage {
+				applyMeta.Storage != beforeApply.Storage || applyMeta.CaptureStorage != beforeApply.CaptureStorage {
 				t.Fatal("DDL changed durable request or logical shard identity")
 			}
 			if test.name == "alter-add-column" {
@@ -199,7 +200,7 @@ func TestReplicatedSchemaDDLTargetBuildsIndexedAndTruncatedImages(t *testing.T) 
 			if err = errors.Join(claim.Close(), db.Close()); err != nil {
 				t.Fatal(err)
 			}
-			applyID := catalog.ReplicatedApply.identity()
+			applyID := catalog.getReplicatedApply().identity()
 			testSchemaTargetSelectionFence(t, path, base, *identity, applyID)
 			activated, err := OpenReplicatedShardStoreWithApply(path, *identity, applyID)
 			if err != nil {

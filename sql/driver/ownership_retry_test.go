@@ -116,8 +116,8 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 		func(current *database) (bool, error) {
 			user := current.tables.get(base.UserTable)
 			hidden := &table{
-				file:       current.replicatedApplyFile,
-				collection: current.replicatedApplyTable,
+				file:       current.getReplicatedApplyFile(),
+				collection: current.getReplicatedApplyTable(),
 			}
 			image := ownershipRetryConditionalImage(
 				t, current, base.UserTable, user, "hidden", hidden,
@@ -128,7 +128,7 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 			if err := os.WriteFile(orphan, image, 0o600); err != nil {
 				t.Fatalf("write detach blocker: %v", err)
 			}
-			retainedPath = current.replicatedApplyFile.Name()
+			retainedPath = current.getReplicatedApplyFile().Name()
 			return false, injected
 		},
 	)
@@ -137,9 +137,9 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 		t.Fatalf("blocked activation = %p,%+v,%v", claim, identity, err)
 	}
 	core.mu.RLock()
-	retainedTable := core.replicatedApplyTable
-	retainedFile := core.replicatedApplyFile
-	if core.catalog.ReplicatedApply != nil || retainedTable == nil || retainedFile == nil {
+	retainedTable := core.getReplicatedApplyTable()
+	retainedFile := core.getReplicatedApplyFile()
+	if core.catalog.hasReplicatedApply() || retainedTable == nil || retainedFile == nil {
 		core.mu.RUnlock()
 		t.Fatal("detach failure did not retain unpublished apply ownership")
 	}
@@ -154,8 +154,8 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 		t.Fatalf("blocked cleanup retry = %p,%v", retry, retryErr)
 	}
 	core.mu.RLock()
-	if core.replicatedApplyTable != retainedTable ||
-		core.replicatedApplyFile != retainedFile {
+	if core.getReplicatedApplyTable() != retainedTable ||
+		core.getReplicatedApplyFile() != retainedFile {
 		core.mu.RUnlock()
 		t.Fatal("blocked cleanup retry replaced retained ownership")
 	}

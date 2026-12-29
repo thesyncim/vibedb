@@ -239,7 +239,7 @@ func (a *ReplicatedApply) InstallSnapshot(
 			return publication, err
 		}
 		a.activationBasePending = [sha256.Size]byte{}
-		a.database.replicatedSeedPending = false
+		a.database.setReplicatedSeedPending(false)
 	}
 	return publication, err
 }

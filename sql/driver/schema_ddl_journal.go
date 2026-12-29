@@ -234,7 +234,7 @@ func (a *ReplicatedApply) BuildJournaledReplicatedSchemaDDLTarget(
 	var unchanged bool
 	if err == nil {
 		source, err = appendCatalogJSON(nil, core.catalog)
-		generation = core.catalog.ReplicatedShardStore.RelationSchemaGeneration
+		generation = core.catalog.getReplicatedShardStore().RelationSchemaGeneration
 		unchanged = a.machine.ContentUnchangedSince(expectedApplied)
 	}
 	directory := core.dataDir
@@ -334,7 +334,7 @@ func removeReservedSchemaDDLImages(directory string, catalog catalogFile) error 
 		return err
 	}
 	defer root.Close()
-	for _, relation := range catalog.ReplicatedShardStore.Relations {
+	for _, relation := range catalog.getReplicatedShardStore().Relations {
 		if validateStorageIdentity(relation.Storage) != nil {
 			return ErrReplicatedSchemaDDLConflict
 		}
@@ -392,18 +392,20 @@ func validateSchemaDDLBuildRecord(record schemaDDLBuildRecord) error {
 
 func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previousCatalog []byte) error {
 	retained, image, err := openReplicatedSchemaCatalogImage(previousCatalog)
-	if err != nil || len(retained.ReplicatedShardStore.Relations) != len(target.ReplicatedShardStore.Relations) {
+	retainedRS := retained.getReplicatedShardStore()
+	targetRS := target.getReplicatedShardStore()
+	if err != nil || len(retainedRS.Relations) != len(targetRS.Relations) {
 		return fmt.Errorf("%w: retained target shape differs: %v", ErrReplicatedSchemaDDLConflict, err)
 	}
-	for i := range target.ReplicatedShardStore.Relations {
-		relation := &target.ReplicatedShardStore.Relations[i]
-		old := retained.ReplicatedShardStore.Relations[i]
+	for i := range targetRS.Relations {
+		relation := &targetRS.Relations[i]
+		old := retainedRS.Relations[i]
 		if old.Table != relation.Table || validateStorageIdentity(old.Storage) != nil {
 			return fmt.Errorf("%w: retained relation %d identity differs", ErrReplicatedSchemaDDLConflict, i)
 		}
 		relation.Storage, target.Tables.get(relation.Table).Storage = old.Storage, old.Storage
 	}
-	target.refreshSchemaDDLTargetIdentity()
+	target.refreshSchemaDDLTargetIdentity(targetRS)
 	raw, err := appendCatalogJSON(nil, *target)
 	if err != nil || !bytes.Equal(raw, previousCatalog) {
 		return fmt.Errorf("%w: rebuilt target catalog identity differs: %v", ErrReplicatedSchemaDDLConflict, err)

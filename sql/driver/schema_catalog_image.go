@@ -74,12 +74,12 @@ func DescribeReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogDe
 	if err != nil {
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
-	identity := catalog.ReplicatedShardStore.Clone()
+	identity := catalog.getReplicatedShardStore().Clone()
 	logical, err := ReplicatedRelationManifestDigest(identity)
 	if err != nil {
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
-	return ReplicatedSchemaCatalogDescription{Store: identity, Placement: catalog.ReplicatedApply.Placement,
+	return ReplicatedSchemaCatalogDescription{Store: identity, Placement: catalog.getReplicatedApply().Placement,
 		LogicalSchemaDigest: logical, Table: tableInfoFromMeta(identity.UserTable, catalog.Tables.get(identity.UserTable))}, nil
 }
 
@@ -119,8 +119,10 @@ func openReplicatedSchemaCatalogImage(
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
 	catalog := catalogFile(decoded)
+	catalogRS := catalog.getReplicatedShardStore()
+	catalogApply := catalog.getReplicatedApply()
 	if catalog.Version != catalogVersion || catalog.Tables == nil ||
-		catalog.ReplicatedShardStore == nil || catalog.ReplicatedApply == nil {
+		catalogRS == nil || catalogApply == nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
 	bound, err := catalogSizeUpperBound(catalog)
@@ -136,8 +138,8 @@ func openReplicatedSchemaCatalogImage(
 			"%w: catalog bytes are not canonical", ErrReplicatedSchemaCatalogImage,
 		)
 	}
-	identity := *catalog.ReplicatedShardStore
-	manifest, err := ReplicatedSchemaManifest(identity, catalog.ReplicatedApply.Placement,
+	identity := *catalogRS
+	manifest, err := ReplicatedSchemaManifest(identity, catalogApply.Placement,
 		(&table{meta: catalog.Tables.get(identity.UserTable)}).replicatedApplyLocalIndexes())
 	if err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
@@ -147,7 +149,7 @@ func openReplicatedSchemaCatalogImage(
 		SchemaGeneration:            identity.RelationSchemaGeneration,
 		RelationManifestDigest:      manifest,
 		LocalRelationManifestDigest: identity.RelationManifestDigest,
-		ApplyProfileDigest:          catalog.ReplicatedApply.ValidationDigest,
+		ApplyProfileDigest:          catalogApply.ValidationDigest,
 	}, nil
 }
 
@@ -177,20 +179,22 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	if core.closed {
 		return ReplicatedSchemaCatalogImage{}, ErrDatabaseClosed
 	}
-	current := core.catalog.ReplicatedShardStore
-	if current == nil || core.catalog.ReplicatedApply == nil ||
+	current := core.catalog.getReplicatedShardStore()
+	if current == nil || !core.catalog.hasReplicatedApply() ||
 		current.RelationSchemaGeneration == ^uint64(0) {
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
 	wantBinding := current.Binding
 	wantBinding.Authority.SchemaGeneration++
-	next := target.ReplicatedShardStore
+	next := target.getReplicatedShardStore()
+	targetSS := target.getShardStore()
+	coreSS := core.catalog.getShardStore()
 	if next.Binding != wantBinding || next.LogID != current.LogID ||
 		next.RelationSchemaGeneration != current.RelationSchemaGeneration+1 ||
 		ValidateReplicatedUserTableName(next.UserTable) != nil ||
 		!slices.Equal(next.UserPrimaryKeys, current.UserPrimaryKeys) ||
-		target.ShardStore == nil || core.catalog.ShardStore == nil ||
-		*target.ShardStore != *core.catalog.ShardStore {
+		targetSS == nil || coreSS == nil ||
+		*targetSS != *coreSS {
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
 	return image, nil

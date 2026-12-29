@@ -116,7 +116,9 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			return abortFiles(err)
 		}
 	}
-	if meta := d.catalog.ReplicatedApply; meta != nil {
+	replicatedApply := d.catalog.getReplicatedApply()
+	replicatedShardStore := d.catalog.getReplicatedShardStore()
+	if meta := replicatedApply; meta != nil {
 		if err := d.appendReplicatedApplyOpensLocked(meta, &opened, &requests); err != nil {
 			return abortFiles(err)
 		}
@@ -155,7 +157,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		requests[i].Options.OpenWriterLockDeadline = openOptions.WriterLockDeadline
 	}
 	txnOptions := durable.TxnLogOptions{}
-	if replicated := d.catalog.ReplicatedShardStore; replicated != nil {
+	if replicated := replicatedShardStore; replicated != nil {
 		txnOptions = durable.TxnLogOptions{
 			Capacity:       replicated.Sidecars.TransactionMarkerBytes,
 			SealedCapacity: true, PortableCapacity: true,
@@ -163,7 +165,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 	}
 	var retention startupRetention
 	defer retention.release()
-	if d.catalog.ReplicatedApply == nil && d.catalog.ReplicatedShardStore == nil && len(requests) > 0 {
+	if replicatedApply == nil && replicatedShardStore == nil && len(requests) > 0 {
 		retention.dir = d.dataDir
 		match := retention.matches
 		for i := range requests {
@@ -247,7 +249,7 @@ func (d *database) appendReplicatedApplyOpensLocked(
 	if err != nil {
 		return err
 	}
-	d.replicatedRelationDirectory = directory
+	d.setReplicatedRelationDirectory(directory)
 	names := make([]string, len(directory))
 	for i := range directory {
 		names[i] = directory[i].Name
@@ -281,12 +283,13 @@ func (d *database) openCatalogTableBatchLocked(
 	requests []durable.TransactionTableOpen,
 	opened []catalogTableOpen,
 ) ([]*durable.Table, *durable.TxnLog, *durable.CheckpointGroup, error) {
-	if d.catalog.ReplicatedApply == nil {
+	if d.catalog.getReplicatedApply() == nil {
 		collections, txnLog, err := durable.OpenTablesWithTransactions(
 			d.dataDir, txnOptions, requests,
 		)
 		return collections, txnLog, nil, err
 	}
+	relationDir := d.getReplicatedRelationDirectory()
 	groupNames := make([]string, len(opened))
 	for i, entry := range opened {
 		switch {
@@ -295,7 +298,7 @@ func (d *database) openCatalogTableBatchLocked(
 		case entry.capture:
 			groupNames[i] = driverTransitionCaptureTableName
 		case entry.relation != 0:
-			groupNames[i] = d.replicatedRelationDirectory[entry.relation-1].Name
+			groupNames[i] = relationDir[entry.relation-1].Name
 		case entry.name != "":
 			groupNames[i] = entry.name
 		default:
@@ -317,14 +320,14 @@ func (d *database) openCatalogTableBatchLocked(
 		err             error
 	)
 	switch {
-	case len(d.schemaTransition) != 0 && !d.schemaMembershipSelected:
+	case len(d.getSchemaTransition()) != 0 && !d.isSchemaMembershipSelected():
 		collections, txnLog, checkpointGroup, err =
 			durable.OpenTablesWithCheckpointMembershipTransition(
 				d.dataDir, txnOptions, requests, groupNames,
-				d.schemaMembership, d.schemaCheckpointAuthority,
+				d.getSchemaMembership(), d.getSchemaCheckpointAuthority(),
 				durable.CheckpointGroupOptions{},
 			)
-	case d.replicatedSnapshotRecovery:
+	case d.isReplicatedSnapshotRecovery():
 		collections, txnLog, checkpointGroup, err =
 			durable.OpenTablesWithSnapshotCheckpointGroup(
 				d.dataDir, txnOptions, requests, groupNames,
@@ -334,7 +337,7 @@ func (d *database) openCatalogTableBatchLocked(
 		if errors.Is(err, durable.ErrCheckpointGroupSeedChanged) {
 			err = errors.Join(ErrReplicatedSnapshotStageProof, err)
 		}
-	case d.replicatedSeedRecovery:
+	case d.isReplicatedSeedRecovery():
 		collections, txnLog, checkpointGroup, err =
 			durable.OpenTablesWithSeededCheckpointGroup(
 				d.dataDir, txnOptions, requests, groupNames,
@@ -349,7 +352,7 @@ func (d *database) openCatalogTableBatchLocked(
 			)
 	}
 	if errors.Is(err, durable.ErrCheckpointGroupMissing) {
-		d.replicatedSeedPending = d.replicatedSeedRecovery
+		d.setReplicatedSeedPending(d.isReplicatedSeedRecovery())
 		collections, txnLog, err = durable.OpenTablesWithTransactions(
 			d.dataDir, txnOptions, requests,
 		)
@@ -368,34 +371,39 @@ func (d *database) attachAndValidateOpenedTablesLocked(
 	// profile or catalog-mirror validation. Failed-open teardown then owns the
 	// complete set and cannot leak a later table or the transaction log.
 	var recoveredImage bool
+	replicatedApply := d.catalog.getReplicatedApply()
+	replicatedShardStore := d.catalog.getReplicatedShardStore()
+	relationDir := d.getReplicatedRelationDirectory()
 	for i := range opened {
 		entry := opened[i]
 		collection := collections[i]
 		if entry.distributed {
-			d.distributedTxnFile = entry.file
-			d.distributedTxnTable = collection
+			d.setDistributedTxnFile(entry.file)
+			d.setDistributedTxnTable(collection)
 			continue
 		}
 		if entry.apply {
-			d.replicatedApplyFile = entry.file
-			d.replicatedApplyTable = collection
+			d.setReplicatedApplyFile(entry.file)
+			d.setReplicatedApplyTable(collection)
 			continue
 		}
 		if entry.capture {
-			d.replicatedCaptureFile = entry.file
-			d.replicatedCaptureTable = collection
+			d.setReplicatedCaptureFile(entry.file)
+			d.setReplicatedCaptureTable(collection)
 			continue
 		}
 		if entry.relation != 0 {
-			d.replicatedRelations = append(d.replicatedRelations, replicatedOpenRelation{
-				entry: d.replicatedRelationDirectory[entry.relation-1], file: entry.file, table: collection,
+			d.appendReplicatedRelation(replicatedOpenRelation{
+				entry: relationDir[entry.relation-1], file: entry.file, table: collection,
 			})
 			continue
 		}
 		entry.table.file = entry.file
 		entry.table.collection = collection
 		entry.table.attachSQLTypedTupleSchema()
-		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil {
+		// After a crash the publisher may reconnect after ordinary SQL
+		// writers. Preserve the journal path for recovered columnar redo.
+		if checkpointGroup == nil && replicatedShardStore == nil {
 			recoveredImage = recoveredImage || collection.CanRecoverFold()
 			if entry.table.isColumnar() && (collection.HasRecoveredImage() || collection.LiveReplayWindow()) {
 				entry.table.columnarCursors.Or(keepColumnarRedo)
@@ -408,7 +416,7 @@ func (d *database) attachAndValidateOpenedTablesLocked(
 	d.txnLog = txnLog
 	d.checkpointGroup = checkpointGroup
 	if checkpointGroup != nil && checkpointGroup.SeedActivationPending() {
-		d.replicatedSeedPending = true
+		d.setReplicatedSeedPending(true)
 	}
 	for i := range opened {
 		entry := opened[i]
@@ -421,15 +429,15 @@ func (d *database) attachAndValidateOpenedTablesLocked(
 		}
 		if entry.apply {
 			if err := validateReplicatedApplyTable(
-				collection, d.catalog.ReplicatedApply.SystemLimits,
-				d.catalog.ReplicatedApply.Sidecars,
+				collection, replicatedApply.SystemLimits,
+				replicatedApply.Sidecars,
 			); err != nil {
 				return err
 			}
 			continue
 		}
 		if entry.capture {
-			options := replicatedCaptureDurableOptions(d.catalog.ReplicatedApply.CaptureLimits)
+			options := replicatedCaptureDurableOptions(replicatedApply.CaptureLimits)
 			if collection == nil || !collection.HasOpaqueValues() ||
 				!collection.HasSynchronousDurability() || !collection.SupportsUpdate() ||
 				collection.MaxKeyBytes() != options.MaxKeyBytes ||
@@ -440,7 +448,7 @@ func (d *database) attachAndValidateOpenedTablesLocked(
 			}
 			continue
 		}
-		if d.catalog.ReplicatedShardStore != nil {
+		if replicatedShardStore != nil {
 			continue
 		}
 		if !entry.table.meta.Materialized {

@@ -61,7 +61,7 @@ func (t *tx) stageCreateIndex(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
 	if definition.Unique {
-		if err := d.cluster.validateUniqueIndexLocality(
+		if err := d.clusterRoutingState().validateUniqueIndexLocality(
 			definition.Table, definition.Definition.Name, definition.Definition.Paths,
 		); err != nil {
 			return nil, err

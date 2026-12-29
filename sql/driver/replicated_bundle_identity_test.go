@@ -347,7 +347,7 @@ func assertReservedBundleUnchanged(t *testing.T, db *Database, path string, befo
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("catalog changed: %v", err)
 	}
-	if core.catalog.ReplicatedShardStore != nil || core.catalogWritePending || core.txnLog.Options() != (durable.TxnLogOptions{}) {
+	if core.catalog.hasReplicatedShardStore() || core.catalogWritePending || core.txnLog.Options() != (durable.TxnLogOptions{}) {
 		t.Fatal("rejected identity changed publication/transaction state")
 	}
 	for name, table := range core.tables.all {

@@ -73,11 +73,13 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		t.Fatal(err)
 	}
 	target := catalogFile(decoded)
-	target.ReplicatedShardStore.Binding.Authority.SchemaGeneration++
-	target.ReplicatedShardStore.RelationSchemaGeneration++
-	candidates := make([]*table, len(target.ReplicatedShardStore.Relations))
-	for i := range target.ReplicatedShardStore.Relations {
-		relation := &target.ReplicatedShardStore.Relations[i]
+	rs := target.getReplicatedShardStore()
+	apply := target.getReplicatedApply()
+	rs.Binding.Authority.SchemaGeneration++
+	rs.RelationSchemaGeneration++
+	candidates := make([]*table, len(rs.Relations))
+	for i := range rs.Relations {
+		relation := &rs.Relations[i]
 		storage, err := core.newStorageIdentityLocked()
 		if err != nil {
 			core.mu.Unlock()
@@ -87,13 +89,15 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		target.Tables.get(relation.Table).Storage = storage
 		candidates[i] = &table{meta: target.Tables.get(relation.Table)}
 	}
-	storage := target.ReplicatedShardStore.Relations[0].Storage
-	target.ReplicatedShardStore.UserStorage = storage
-	target.ReplicatedShardStore.RelationManifestDigest =
-		replicatedRelationManifestDigest(*target.ReplicatedShardStore)
-	target.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(
-		*target.ReplicatedShardStore, target.ReplicatedApply.Placement,
+	storage := rs.Relations[0].Storage
+	rs.UserStorage = storage
+	rs.RelationManifestDigest =
+		replicatedRelationManifestDigest(*rs)
+	apply.ValidationDigest = replicatedApplyProfileDigest(
+		*rs, apply.Placement,
 	)
+	target.setReplicatedShardStore(rs)
+	target.setReplicatedApply(apply)
 	core.mu.Unlock()
 	// Build exact replacement images in the non-serving target namespace.
 	for ordinal, candidate := range candidates {
@@ -194,8 +198,8 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 	if err = claim.PersistReplicatedSchemaTransition(command); err != nil {
 		t.Fatal(err)
 	}
-	targetIdentity := target.ReplicatedShardStore.Clone()
-	targetApplyIdentity := target.ReplicatedApply.identity()
+	targetIdentity := target.getReplicatedShardStore().Clone()
+	targetApplyIdentity := target.getReplicatedApply().identity()
 	assertUnselected := func() {
 		t.Helper()
 		opened, err := OpenReplicatedShardStoreWithSchemaTransition(path, targetIdentity, targetApplyIdentity)

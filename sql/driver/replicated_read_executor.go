@@ -9,14 +9,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // The reuse lane is intentionally small and private to one apply claim. It is
@@ -24,25 +20,12 @@ import (
 // prepared-statement cache. A request that cannot acquire a slot continues on
 // the ordinary constructor/prepare path.
 const (
-	replicatedReadReuseSlotCount   = 16
-	replicatedReadReuseMaxBytes    = 4 << 20
-	replicatedReadReuseMaxSQL      = 64 << 10
-	replicatedReadReuseMaxParams   = 32
-	replicatedReadReuseMaxPath     = 256
-	replicatedReadReuseMaxLimit    = 256
-	replicatedReadReuseResultBytes = 128 << 10
+	replicatedReadReuseSlotCount = 16
+	replicatedReadReuseMaxBytes  = 4 << 20
 )
 
-var (
-	// ErrReplicatedReadReuseUnsupported asks a caller to use the existing
-	// replicated SQL path. It is not a SQL error and must never escape as an RF3
-	// refusal on its own.
-	ErrReplicatedReadReuseUnsupported = errors.New(
-		"vibedb: replicated read reuse does not support this request",
-	)
-	ErrReplicatedReadLeaseClosed = errors.New(
-		"vibedb: replicated read lease is closed",
-	)
+var ErrReplicatedReadLeaseClosed = errors.New(
+	"vibedb: replicated read lease is closed",
 )
 
 // ReplicatedReadLease owns one exclusive execution slot. Query methods are
@@ -543,26 +526,16 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 	// grows. 1 KiB conservatively covers its header and single runtime group.
 	// Charge the entire fixed cache per slot too, so even one parked slot
 	// includes its control storage. Only scrubbed result arrays survive Exec detachment and are charged below.
-	const fixed = int64(unsafe.Sizeof(ReplicatedReadSession{})) +
-		int64(unsafe.Sizeof(Prepared{})) + int64(unsafe.Sizeof(replicatedReadReuseCache{})) +
-		int64(unsafe.Sizeof(catalogLayoutIdentity{})) + 1024
+	const fixed = replicatedReadReuseFixedBytes
 	if retained > math.MaxInt64-fixed {
 		return 0, false
 	}
 	retained += fixed
-	if !addRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) {
-		return 0, false
-	}
-	if !addRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) {
-		return 0, false
-	}
-	if !addRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.key))+int64(cap(slot.reader.pointExecution.raw))) {
-		return 0, false
-	}
-	if !addRetainedBytes(&retained, int64(cap(slot.reader.conn.args))*int64(unsafe.Sizeof(any(nil)))) {
-		return 0, false
-	}
-	if !addRetainedBytes(&retained, int64(len(slot.key.sql))) {
+	if !addRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) ||
+		!addRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) ||
+		!addRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.key))+int64(cap(slot.reader.pointExecution.raw))) ||
+		!addRetainedBytes(&retained, slot.reader.conn.readReuseArgsBytes()) ||
+		!addRetainedBytes(&retained, int64(len(slot.key.sql))) {
 		return 0, false
 	}
 	for i := uint8(0); i < slot.key.primaryPathCount; i++ {
@@ -570,23 +543,7 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 			return 0, false
 		}
 	}
-	if !addRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), unsafe.Sizeof(ParamType(0))) {
-		return 0, false
-	}
-	return retained, true
-}
-
-func addRetainedBytes(total *int64, value int64) bool {
-	if value < 0 || *total > math.MaxInt64-value {
-		return false
-	}
-	*total += value
-	return true
-}
-
-func addRetainedCapacityBytes(total *int64, count int, element uintptr) bool {
-	bytes, overflow := boundedCapacityBytes(count, element)
-	return !overflow && addRetainedBytes(total, bytes)
+	return retained, addRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), readReuseParamTypeSize)
 }
 
 func (c *replicatedReadReuseCache) detachSlotLocked(
@@ -670,90 +627,6 @@ func (c *replicatedReadReuseCache) shutdown() {
 	}
 }
 
-func (s *stmt) resetReadForReuse() error {
-	if !s.replicatedReadReuseEligible() {
-		return ErrReplicatedReadReuseUnsupported
-	}
-	if s.query == nil {
-		return ErrReplicatedReadReuseUnsupported
-	}
-	if s.parser != nil {
-		// The parser's cancellation hook belongs to the request context. A
-		// parked preparation cannot retain it or the context graph it closes
-		// over. The parser helper validates that the lexer hook is gone too.
-		s.parser.SetCancellationCheck(nil)
-	}
-	queryBytes, ok := s.query.ResetReadBindingsForReuse()
-	if !ok {
-		return ErrReplicatedReadReuseUnsupported
-	}
-	if s.primaryRange != nil && !s.primaryRangePathOwned {
-		// The program originally borrows a catalog primary-path string. Its
-		// idle copy must own only these bytes, not a larger catalog source.
-		s.primaryRange.path = strings.Clone(s.primaryRange.path)
-		if len(s.primaryRange.paths) != 0 {
-			s.primaryRange.paths = cloneStringSlice(s.primaryRange.paths)
-		}
-		s.primaryRangePathOwned = true
-	}
-	s.reuseRetainedBytes = queryBytes
-	s.closed = false
-	return nil
-}
-
-func (s *stmt) readReuseRetainedBytes() (int64, bool) {
-	if s == nil || s.parser == nil || s.tree == nil || s.query == nil {
-		return 0, false
-	}
-	parserBytes, ok := s.parser.ReadPreparationRetainedBytes()
-	if !ok || parserBytes < 0 {
-		return 0, false
-	}
-	queryBytes := s.reuseRetainedBytes
-	if queryBytes < 0 {
-		return 0, false
-	}
-	if parserBytes > math.MaxInt64-queryBytes {
-		return 0, false
-	}
-	total := parserBytes + queryBytes
-	if !addRetainedBytes(&total, int64(unsafe.Sizeof(*s))) || !addRetainedBytes(&total, int64(unsafe.Sizeof(*s.tree))) ||
-		!addRetainedBytes(&total, int64(len(s.text))) || !addRetainedBytes(&total, int64(len(s.origText))) || !addRetainedBytes(&total, int64(len(s.pointPath))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramOrder), unsafe.Sizeof(int(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramKinds), unsafe.Sizeof(ParamKind(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.inputParamKinds), unsafe.Sizeof(ParamKind(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramTypes), unsafe.Sizeof(ParamType(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.inputParamTypes), unsafe.Sizeof(ParamType(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramPositions), unsafe.Sizeof(int(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.inputParamPositions), unsafe.Sizeof(int(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramTypePositions), unsafe.Sizeof(int(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.inputParamTypePositions), unsafe.Sizeof(int(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramTypeTargetDefaults), unsafe.Sizeof(bool(false))) ||
-		!addRetainedCapacityBytes(&total, cap(s.inputParamTypeTargetDefaults), unsafe.Sizeof(bool(false))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramColumnTypes), unsafe.Sizeof(sqlast.SQLType(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.timestampCols), unsafe.Sizeof(sqlast.TimestampTypeKind(0))) {
-		return 0, false
-	}
-	if s.primaryRange != nil {
-		if !addRetainedBytes(&total, int64(unsafe.Sizeof(*s.primaryRange))) ||
-			!addRetainedCapacityBytes(&total, cap(s.primaryRange.terms), unsafe.Sizeof(primaryRangeTerm{})) ||
-			!addRetainedBytes(&total, int64(len(s.primaryRange.path))) {
-			return 0, false
-		}
-	}
-	return total, true
-}
-
-func boundedCapacityBytes(count int, element uintptr) (int64, bool) {
-	if count < 0 || element == 0 {
-		return 0, count < 0
-	}
-	if uint64(count) > uint64(math.MaxInt64)/uint64(element) {
-		return 0, true
-	}
-	return int64(uint64(count) * uint64(element)), false
-}
-
 // resetForReadReuse drops request and execution storage while retaining the
 // database handle and the address used by a prepared statement.
 func (reader *ReplicatedReadSession) resetForReadReuse() error {
@@ -772,51 +645,4 @@ func (reader *ReplicatedReadSession) resetForReadReuse() error {
 	reader.session.state = SessionIdle
 	reader.pointExecution.reset()
 	return reader.conn.resetForReadReuse()
-}
-
-func (c *conn) resetForReadReuse() error {
-	if c == nil {
-		return nil
-	}
-	if c.open {
-		return ErrCursorOpen
-	}
-	var err error
-	// Preserve bounded, scrubbed result/scalar arrays. Snapshots, plans and
-	// cancellation pointers are released by the executor reset.
-	c.exec.ResetReadForReuse(replicatedReadReuseResultBytes)
-	err = errors.Join(err, c.joinSnapshot.Close(), c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
-	clear(c.args[:cap(c.args)])
-	if cap(c.args) > replicatedReadReuseMaxParams {
-		c.args = nil
-	} else {
-		c.args = c.args[:0]
-	}
-	c.pointDocs = store.Segment{}
-	c.pointSource = query.ValidatedRawSource{}
-	c.pointRead = nil
-	c.pointRaw = nil
-	c.pointKeyRaw = nil
-	c.pointKeyEnds = nil
-	c.pointKeys = nil
-	c.fileRange = query.FileRangeSource{}
-	c.matchKeys = nil
-	c.insertSeeds = nil
-	c.insertKeyRaw = nil
-	c.insertSeen = nil
-	c.insertTape = nil
-	c.joinCatalog = nil
-	c.joinSnapshot = durable.DatabaseSnapshot{}
-	c.insertSnapshot = durable.Snapshot{}
-	c.querySnap = durable.Snapshot{}
-	c.querySnapInUse = false
-	c.columnarSnap = durable.Snapshot{}
-	c.colKeys = nil
-	c.colDocs = nil
-	c.rowset = rows{closed: true}
-	c.tx = nil
-	c.routing = nil
-	c.open = false
-	c.closed = false
-	return err
 }

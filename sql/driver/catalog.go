@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -70,21 +71,25 @@ const maxClusterPrimaryKeyColumns = 4
 const maxCatalogBytes = 16 << 20
 
 type catalogFile struct {
-	Version              int                            `json:"version"`
-	FormatVersion        string                         `json:"format_version,omitempty"`
-	Tables               *nameTable[*tableMeta]         `json:"tables"`
-	Views                *nameTable[*viewMeta]          `json:"views,omitempty"`
-	PropertyGraphs       *nameTable[*propertyGraphMeta] `json:"property_graphs,omitempty"`
-	Sequences            *nameTable[*sequenceMeta]      `json:"sequences,omitempty"`
-	Roles                *nameTable[*roleMeta]          `json:"roles,omitempty"`
-	Grants               *nameTable[*nameTable[uint8]]  `json:"grants,omitempty"`
-	ShardStore           *ShardStoreIdentity            `json:"shard_store,omitempty"`
-	ShardStoreFence      *ShardStoreFence               `json:"shard_store_fence,omitempty"`
-	ReplicatedShardStore *ReplicatedShardStoreIdentity  `json:"replicated_shard_store,omitempty"`
-	ReplicatedChildApply *replicatedApplyMeta           `json:"replicated_child_apply,omitempty"`
-	ReplicatedApply      *replicatedApplyMeta           `json:"replicated_apply,omitempty"`
+	Version        int                            `json:"version"`
+	FormatVersion  string                         `json:"format_version,omitempty"`
+	Tables         *nameTable[*tableMeta]         `json:"tables"`
+	Views          *nameTable[*viewMeta]          `json:"views,omitempty"`
+	PropertyGraphs *nameTable[*propertyGraphMeta] `json:"property_graphs,omitempty"`
+	Sequences      *nameTable[*sequenceMeta]      `json:"sequences,omitempty"`
+	Roles          *nameTable[*roleMeta]          `json:"roles,omitempty"`
+	Grants         *nameTable[*nameTable[uint8]]  `json:"grants,omitempty"`
 	// Settings holds ALTER SYSTEM and ALTER ROLE ... SET defaults.
 	Settings settings.Catalog `json:"settings,omitzero"`
+
+	// Opaque cluster extension slots carried verbatim by standalone catalog
+	// load/save so cluster codecs can evolve behind ClusterCodec / CatalogHost
+	// without exposing concrete replication types on catalogFile.
+	shardStoreRaw           json.RawMessage `json:"-"`
+	shardStoreFenceRaw      json.RawMessage `json:"-"`
+	replicatedShardStoreRaw json.RawMessage `json:"-"`
+	replicatedApplyRaw      json.RawMessage `json:"-"`
+	replicatedChildApplyRaw json.RawMessage `json:"-"`
 }
 
 // ensureObjectMaps initializes the writable relation catalogs. Read and
@@ -621,10 +626,9 @@ type database struct {
 	// txnLimits is the driver's normalized cross-table commit bound, matching
 	// durable's package defaults. UpdateTables is fail-closed at zero.
 	txnLimits durable.TxnLimits
-	// cluster is the optional local-cluster routing state attached by the
-	// OpenCluster facade. It is nil for the default single-store driver, whose
-	// write path is unchanged.
-	cluster *clusterRouting
+	// clusterState is the single opaque slot owned by the ClusterSeam
+	// implementation (nil for standalone and norepl builds).
+	clusterState any
 	// layoutEpoch changes whenever a retained table, view, or index layout
 	// publication can affect prepared dependency identity. Published atomically
 	// under mu via copy-on-publish so lock-free readers (LayoutCurrent,
@@ -635,58 +639,15 @@ type database struct {
 	rbac atomic.Pointer[rbacSnapshot]
 	// rowLocks coordinates explicit SELECT ... FOR UPDATE / FOR SHARE row locks
 	// across concurrent transactions with clean release on COMMIT/ROLLBACK.
-	rowLocks rowLockTable
-	// servingClaim is an in-process exclusion guard for one shard service over
-	// this writer-owning catalog. Its coordinates are also checked against the
-	// durable ShardStoreFence before the pointer is installed.
-	servingClaim *ShardStoreServingClaim
-	// replicatedApplyTable is the catalog-owned, non-SQL-visible system
-	// target paired atomically with the sole replicated user table. It is
-	// opened through txnDecisions and closed before txnLog, exactly like catalog
-	// tables, but never enters the SQL namespace or layout epoch.
-	replicatedApplyFile    *os.File
-	replicatedApplyTable   *durable.Table
-	replicatedCaptureFile  *os.File
-	replicatedCaptureTable *durable.Table
-	// replicatedRelationDirectory lists the relations metadata-only manifest
-	// steps added (durable, replica-local); replicatedRelations are the ones
-	// whose storage is open, in the order the steps added them.
-	replicatedRelationDirectory []replicatedAddedRelation
-	replicatedRelations         []replicatedOpenRelation
-	replicatedApplyClaim        *ReplicatedApply
-	// replicatedChildStageClaim exclusively owns the sole user table
-	// while a certified split child is received and converted in place into
-	// replicated apply. It is never a SQL or serving capability.
-	replicatedChildStageClaim *ReplicatedChildStage
-	// replicatedSnapshotStageClaim exclusively owns the hidden target and
-	// sole user relation while a certified RF learner snapshot is materialized.
-	// It grants neither SQL sessions nor serving authority.
-	replicatedSnapshotStageClaim *ReplicatedSnapshotStage
-	// replicatedRestoreStageClaim exclusively owns fresh relation files while
-	// an authenticated source artifact is imported without source authority.
-	replicatedRestoreStageClaim *ReplicatedRestoreStage
-	// schemaTransition is populated only by the explicit post-Raft catalog-CAS
-	// recovery opener. It authorizes target checkpoint membership selection and
-	// exact target-machine replay before any serving claim can be minted.
-	schemaTransition          []byte
-	schemaMembership          durable.CheckpointMembershipWitness
-	schemaCheckpointAuthority [32]byte
-	schemaAuthorization       [32]byte
-	schemaCatalogCAS          [32]byte
-	schemaSourceRecovery      *driverSourceRecovery
-	// distributedTxnTable is the raw-ID keyed, SQL-invisible target
-	// state joined atomically with user-table publication. The larger staged
-	// mutation remains in the append-only transaction journal.
-	distributedTxnFile  *os.File
-	distributedTxnTable *durable.Table
-	extensions          *ext.Manager
-	wasmFuncs           *wasmFuncRegistry
-	hnsw                *hnswRegistry
-	rangeIdx            *rangeRegistry
-	trgmIdx             *trgmRegistry
-	sparseIdx           *sparseRegistry
-	pgftsIdx            *pgftsRegistry
-	tableSchemaRevSeq   uint64
+	rowLocks          rowLockTable
+	extensions        *ext.Manager
+	wasmFuncs         *wasmFuncRegistry
+	hnsw              *hnswRegistry
+	rangeIdx          *rangeRegistry
+	trgmIdx           *trgmRegistry
+	sparseIdx         *sparseRegistry
+	pgftsIdx          *pgftsRegistry
+	tableSchemaRevSeq uint64
 
 	catalogWritePending  bool
 	catalogFencePending  bool
@@ -695,17 +656,6 @@ type database struct {
 	closed               bool
 	closedAtomic         atomic.Bool
 	closeDone            bool
-	// replicatedSeedRecovery authorizes only the exact child-stage reopen path
-	// to inspect a missing certificate beside a clean staged user image.
-	// replicatedSeedPending keeps that image non-serving until a sealed stage
-	// proves the seed and installs its exact immutable snapshot base through the
-	// group-owned same-index transition.
-	replicatedSeedRecovery bool
-	replicatedSeedPending  bool
-	// Snapshot recovery can include imported hidden rows before certification,
-	// but must reject ordinary initialized checkpoints before replay begins.
-	replicatedSnapshotRecovery bool
-	schemaMembershipSelected   bool
 }
 
 func (d *database) nextTableSchemaRevLocked() uint64 {

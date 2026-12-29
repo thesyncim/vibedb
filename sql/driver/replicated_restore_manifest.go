@@ -23,7 +23,7 @@ func (d *Database) ReplicatedRelationManifestForBinding(identity ReplicatedShard
 	core := connector.db
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	if core.closed || core.catalog.ReplicatedShardStore == nil || !core.catalog.ReplicatedShardStore.Equal(identity) {
+	if core.closed || core.catalog.getReplicatedShardStore() == nil || !core.catalog.getReplicatedShardStore().Equal(identity) {
 		return [32]byte{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	return core.replicatedRestoreManifestAt(identity, placement, binding)

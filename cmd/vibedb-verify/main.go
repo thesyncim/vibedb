@@ -93,6 +93,15 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb-verify pitr    [--json] [--max-hlc-gap <duration>] [--monotonic-timestamps] [--fail-on-orphans] [--rate-limit-bytes <n>] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style] <pitr-archive-dir|uri>")
 }
 
+func printVerifyResult(ok bool, findings int) int {
+	if ok {
+		fmt.Println("result ok")
+		return 0
+	}
+	fmt.Printf("result fail findings=%d\n", findings)
+	return 1
+}
+
 func runVerify(path string) int {
 	info, err := os.Stat(path)
 	if err != nil {

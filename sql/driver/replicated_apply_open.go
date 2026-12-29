@@ -108,7 +108,7 @@ func openReplicatedShardStoreWithApplyMode(
 	if err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	identity := core.catalog.ReplicatedApply.identity()
+	identity := core.catalog.getReplicatedApply().identity()
 	return &Database{connector: &dbConnector{db: core}}, identity, nil
 }
 
@@ -223,14 +223,14 @@ func (d *Database) openReplicatedApplyMachine(
 	if core.closed {
 		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
 	}
-	if core.replicatedSeedPending {
+	if core.isReplicatedSeedPending() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedChildStageBusy
 	}
-	if core.replicatedApplyClaim != nil {
+	if core.getReplicatedApplyClaim() != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyBusy
 	}
-	if core.catalog.ReplicatedShardStore == nil ||
-		!core.catalog.ReplicatedShardStore.Equal(expected) {
+	if core.catalog.getReplicatedShardStore() == nil ||
+		!core.catalog.getReplicatedShardStore().Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if err := core.settleCatalogLocked(); err != nil {
@@ -261,10 +261,10 @@ func (d *Database) openReplicatedApplyMachine(
 			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
 		)
 	}
-	if bootstrapRows != 0 && (core.catalog.ReplicatedApply != nil || expected.RelationCount != 1) {
+	if bootstrapRows != 0 && (core.catalog.getReplicatedApply() != nil || expected.RelationCount != 1) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	if core.catalog.ReplicatedApply == nil {
+	if core.catalog.getReplicatedApply() == nil {
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
 			relation := expected.Relations[ordinal]
 			table := core.tables.get(relation.Table)
@@ -280,7 +280,7 @@ func (d *Database) openReplicatedApplyMachine(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyTable == nil {
+	if core.getReplicatedApplyTable() == nil {
 		return nil, identity, fmt.Errorf(
 			"%w: hidden table is not open", ErrReplicatedApplyMismatch,
 		)
@@ -327,18 +327,18 @@ func (d *Database) openReplicatedApplyMachine(
 	}
 	initialBinding := replicatedStateBindingAt(expected, options.Placement.Range)
 	machineOptions := claim.servingMachineOptions(expected)
-	machineOptions.SchemaTransition = core.schemaTransition
-	machineOptions.SchemaMembershipWitness = core.schemaMembership
-	machineOptions.SchemaAuthorizationDigest = core.schemaAuthorization
-	machineOptions.SchemaCatalogCASDigest = core.schemaCatalogCAS
-	machineOptions.SchemaSourceRecovery = core.schemaSourceRecovery
+	machineOptions.SchemaTransition = core.getSchemaTransition()
+	machineOptions.SchemaMembershipWitness = core.getSchemaMembership()
+	machineOptions.SchemaAuthorizationDigest = core.getSchemaAuthorization()
+	machineOptions.SchemaCatalogCASDigest = core.getSchemaCatalogCAS()
+	machineOptions.SchemaSourceRecovery = core.getSchemaSourceRecovery()
 	machineOptions.SchemaImageAudit = audit
 	machineOptions.BootstrapRows = bootstrapRows
 	machineOptions.ResumeLedgerBootstrap = resumeLedger
 	machine, err := replicatedstate.OpenBundle(
 		initialBinding, bootstrap,
 		replicatedstate.TableTarget{
-			Table:      core.replicatedApplyTable,
+			Table:      core.getReplicatedApplyTable(),
 			Validation: replicatedstate.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits),
 		},
@@ -356,7 +356,7 @@ func (d *Database) openReplicatedApplyMachine(
 	if err := claim.restoreSchemaCaptureLocked(); err != nil {
 		return nil, identity, fmt.Errorf("vibedb: recover schema capture: %w", err)
 	}
-	core.replicatedApplyClaim = claim
+	core.setReplicatedApplyClaim(claim)
 	d.connector.refs++
 	return claim, identity, nil
 }
@@ -424,12 +424,13 @@ func replicatedApplyRelations(
 	}
 	// Added relations follow the base relations in the order their steps
 	// added them, which is the overlay's slot order.
-	for i := range database.replicatedRelations {
+	relations := database.getReplicatedRelations()
+	for i := range relations {
 		slot := len(base.Relations) + i + 1
 		if slot > replication.MaxRelationsPerBundle {
 			return nil, ErrReplicatedApplyMismatch
 		}
-		result = append(result, database.replicatedRelations[i].relationTable(uint16(slot), apply.Placement.Range))
+		result = append(result, relations[i].relationTable(uint16(slot), apply.Placement.Range))
 	}
 	return result, nil
 }
@@ -442,18 +443,21 @@ func replicatedApplyCheckpointMembers(
 	base ReplicatedShardStoreIdentity,
 	database *database,
 ) ([]durable.NamedTable, error) {
-	if database == nil || database.replicatedApplyTable == nil ||
+	applyTable := database.getReplicatedApplyTable()
+	if database == nil || applyTable == nil ||
 		base.RelationCount == 0 ||
 		len(base.Relations) != int(base.RelationCount) {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	capacity := int(base.RelationCount) + 1 + len(database.replicatedRelations)
-	if database.replicatedCaptureTable != nil {
+	relations := database.getReplicatedRelations()
+	captureTable := database.getReplicatedCaptureTable()
+	capacity := int(base.RelationCount) + 1 + len(relations)
+	if captureTable != nil {
 		capacity++
 	}
 	members := make([]durable.NamedTable, 0, capacity)
 	members = append(members, durable.NamedTable{
-		Name: replicatedstate.SystemTableName, Table: database.replicatedApplyTable,
+		Name: replicatedstate.SystemTableName, Table: applyTable,
 	})
 	for ordinal := range base.Relations {
 		relation := base.Relations[ordinal]
@@ -467,15 +471,15 @@ func replicatedApplyCheckpointMembers(
 			Name: relation.Table, Table: table.collection,
 		})
 	}
-	for i := range database.replicatedRelations {
+	for i := range relations {
 		members = append(members, durable.NamedTable{
-			Name: database.replicatedRelations[i].entry.Name, Table: database.replicatedRelations[i].table,
+			Name: relations[i].entry.Name, Table: relations[i].table,
 		})
 	}
-	if database.replicatedCaptureTable != nil {
+	if captureTable != nil {
 		members = append(members, durable.NamedTable{
 			Name:  replicatedstate.TransitionCaptureTableName,
-			Table: database.replicatedCaptureTable,
+			Table: captureTable,
 		})
 	}
 	return members, nil

@@ -54,14 +54,16 @@ func TestReplicatedTriggerLifecycle(t *testing.T) {
 	m := &tableMeta{Schema: schemaMetaFrom(v.schema)}
 	v.meta = m
 	initial := m.replicatedDigest()
-	target := catalogFile{Tables: testNameTable(map[string]*tableMeta{"employees": m}), ReplicatedShardStore: &ReplicatedShardStoreIdentity{UserTable: "employees"}, ReplicatedApply: &replicatedApplyMeta{}}
+	target := catalogFile{Tables: testNameTable(map[string]*tableMeta{"employees": m})}
+	rs := &ReplicatedShardStoreIdentity{UserTable: "employees"}
+	target.setReplicatedApply(&replicatedApplyMeta{})
 	apply := func(sql string) error {
 		q, err := query.PrepareDML(sql)
 		if err != nil {
 			return err
 		}
 		defer q.Release()
-		_, _, err = target.lowerReplicatedSchemaDDL(q)
+		_, _, err = target.lowerReplicatedSchemaDDLForIdentity(q, rs)
 		return err
 	}
 	if err := apply(`ALTER TABLE employees ADD CONSTRAINT "` + name + `" CHECK (` + chk + ")"); err != nil {

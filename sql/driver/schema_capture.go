@@ -25,10 +25,11 @@ func (a *ReplicatedApply) restoreSchemaCaptureLocked() error {
 	} else if pending {
 		return a.finishDiscardLocked(root, d)
 	}
-	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureTable == nil || a.database.replicatedCaptureTable.Len() == 0 {
+	captureTable := a.database.getReplicatedCaptureTable()
+	if a.machine.ActiveTransitionCapture() != nil || captureTable == nil || captureTable.Len() == 0 {
 		return nil
 	}
-	target := replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureTableName, Table: a.database.replicatedCaptureTable}
+	target := replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureTableName, Table: captureTable}
 	var key [8]byte
 	raw, found, err := target.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
@@ -43,7 +44,7 @@ func (a *ReplicatedApply) restoreSchemaCaptureLocked() error {
 	if err != nil || !found {
 		return errors.Join(err, schemachange.ErrCapture)
 	}
-	if recovery := a.database.schemaSourceRecovery; recovery != nil {
+	if recovery := a.database.getSchemaSourceRecovery(); recovery != nil {
 		// OpenBundle has authenticated the committed schema entry and keeps
 		// this source handle permanently fenced from serving. Its only job is
 		// to finish catalog publication; attaching a capture would incorrectly

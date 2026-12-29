@@ -66,7 +66,7 @@ func schemaCaptureReclaimFixture(t *testing.T) (string, *Database, *ReplicatedAp
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, applyID := *catalog.ReplicatedShardStore, catalog.ReplicatedApply.identity()
+	target, applyID := *catalog.getReplicatedShardStore(), catalog.getReplicatedApply().identity()
 	if err := errors.Join(claim.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func schemaCaptureReclaimFixture(t *testing.T) (string, *Database, *ReplicatedAp
 
 func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 	path, db, claim, command := schemaCaptureReclaimFixture(t)
-	collection := claim.database.replicatedCaptureTable
+	collection := claim.database.getReplicatedCaptureTable()
 	initial := collection.Len()
 	if initial < 3 {
 		t.Fatalf("missing retained stream: %d rows", initial)
@@ -158,7 +158,7 @@ func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 		if err != nil || found != (remaining > 1) || found && !bytes.Equal(got, header) {
 			t.Fatalf("header removed before prefix: remaining=%d found=%v err=%v", remaining, found, err)
 		}
-		base := claim.database.catalog.ReplicatedShardStore.Clone()
+		base := claim.database.catalog.getReplicatedShardStore().Clone()
 		if err := errors.Join(claim.Close(), db.Close()); err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +172,7 @@ func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 			t.Fatalf("partial cleanup restart: %v", err)
 		}
 		t.Cleanup(func() { _ = claim.Close() })
-		collection = claim.database.replicatedCaptureTable
+		collection = claim.database.getReplicatedCaptureTable()
 		if got, err := claim.Identity(); err != nil || !got.Equal(identity) {
 			t.Fatalf("identity changed: %v", err)
 		}
@@ -245,10 +245,10 @@ func TestReplicatedSchemaCaptureReclaimJournalInterruption(t *testing.T) {
 				}
 			}
 			schemaDDLShadowFaultHook = nil
-			if claim.database.replicatedCaptureTable.Len() != 0 {
+			if claim.database.getReplicatedCaptureTable().Len() != 0 {
 				t.Fatal("header not deleted before journal interruption")
 			}
-			base := claim.database.catalog.ReplicatedShardStore.Clone()
+			base := claim.database.catalog.getReplicatedShardStore().Clone()
 			identity, err := claim.Identity()
 			if err != nil {
 				t.Fatal(err)

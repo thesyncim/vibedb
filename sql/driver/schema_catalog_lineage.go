@@ -289,7 +289,7 @@ func RetainedReplicatedSchemaLineageIdentity(path string, retained ReplicatedSha
 		return retained, retainedApply, false, err
 	}
 	first, _, err := openReplicatedSchemaCatalogImage(origin)
-	if err != nil || !first.ReplicatedShardStore.Equal(retained) || !first.ReplicatedApply.identity().Equal(retainedApply) {
+	if err != nil || !first.getReplicatedShardStore().Equal(retained) || !first.getReplicatedApply().identity().Equal(retainedApply) {
 		return retained, retainedApply, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	selected, _, err := openReplicatedSchemaCatalogImage(lineage.catalog)
@@ -299,7 +299,7 @@ func RetainedReplicatedSchemaLineageIdentity(path string, retained ReplicatedSha
 	if err := fenceReplicatedSchemaFiles(directory, replicatedSchemaOriginName, replicatedSchemaLineageName); err != nil {
 		return retained, retainedApply, false, err
 	}
-	return selected.ReplicatedShardStore.Clone(), selected.ReplicatedApply.identity(), true, nil
+	return selected.getReplicatedShardStore().Clone(), selected.getReplicatedApply().identity(), true, nil
 }
 
 func selectedSchemaLineage(path string) (replicatedSchemaLineage, bool, error) {

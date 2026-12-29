@@ -320,16 +320,24 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 }
 
 func validateCatalogSizePreconditions(catalog catalogFile) error {
-	if catalog.ShardStore != nil {
-		if err := validateShardStoreIdentity(*catalog.ShardStore); err != nil {
+	shardStore, err := catalog.getShardStoreErr()
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
+	}
+	if shardStore != nil {
+		if err := validateShardStoreIdentity(*shardStore); err != nil {
 			return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
 		}
 	}
-	if catalog.ShardStoreFence != nil {
-		if catalog.ShardStore == nil {
+	shardStoreFence, err := catalog.getShardStoreFenceErr()
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
+	}
+	if shardStoreFence != nil {
+		if shardStore == nil {
 			return errors.New("vibedb: shard store fence requires a shard store identity")
 		}
-		if err := validateShardStoreFence(*catalog.ShardStoreFence); err != nil {
+		if err := validateShardStoreFence(*shardStoreFence); err != nil {
 			return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
 		}
 	}
@@ -352,17 +360,22 @@ func validateCatalogSizePreconditions(catalog catalogFile) error {
 }
 
 func addCatalogIdentitySize(catalog catalogFile, add func(int) bool) error {
-	if catalog.ShardStore != nil {
-		if !add(encodedJSONStringBytes(string(catalog.ShardStore.Distribution)) +
-			encodedJSONStringBytes(string(catalog.ShardStore.Shard)) + 512) {
+	shardStore := catalog.getShardStore()
+	shardStoreFence := catalog.getShardStoreFence()
+	replicatedShardStore := catalog.getReplicatedShardStore()
+	replicatedApply := catalog.getReplicatedApply()
+	replicatedChildApply := catalog.getReplicatedChildApply()
+	if shardStore != nil {
+		if !add(encodedJSONStringBytes(string(shardStore.Distribution)) +
+			encodedJSONStringBytes(string(shardStore.Shard)) + 512) {
 			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
-	if catalog.ShardStoreFence != nil && !add(256) {
+	if shardStoreFence != nil && !add(256) {
 		return catalogSizeError(maxCatalogBytes + 1)
 	}
-	if catalog.ReplicatedShardStore != nil {
-		r := catalog.ReplicatedShardStore
+	if replicatedShardStore != nil {
+		r := replicatedShardStore
 		relationBytes := 0
 		for ordinal := 0; ordinal < int(r.RelationCount); ordinal++ {
 			relation := r.Relations[ordinal]
@@ -386,10 +399,10 @@ func addCatalogIdentitySize(catalog catalogFile, add func(int) bool) error {
 			return catalogSizeError(maxCatalogBytes + 1)
 		}
 	}
-	if catalog.ReplicatedApply != nil && !add(catalog.ReplicatedApply.sizeBound()) {
+	if replicatedApply != nil && !add(replicatedApply.sizeBound()) {
 		return catalogSizeError(maxCatalogBytes + 1)
 	}
-	if catalog.ReplicatedChildApply != nil && !add(catalog.ReplicatedChildApply.sizeBound()) {
+	if replicatedChildApply != nil && !add(replicatedChildApply.sizeBound()) {
 		return catalogSizeError(maxCatalogBytes + 1)
 	}
 	return nil

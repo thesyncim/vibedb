@@ -306,7 +306,7 @@ func (p *JournalResume) withSource(ctx context.Context, s *Session, visit func(*
 	}
 	defer d.mu.Unlock()
 	jobs, ok := d.jobs.Store.(*dbjob.FileStore)
-	if !ok || d.closed || d.bulkLoad || d.catalogWritePending || d.cluster != nil || len(p.Tables) != d.tables.len() {
+	if !ok || d.closed || d.bulkLoad || d.catalogWritePending || d.clusterRoutingState() != nil || len(p.Tables) != d.tables.len() {
 		return storeio.ErrJournalGap
 	}
 	if err := d.stagedFailureError(); err != nil {

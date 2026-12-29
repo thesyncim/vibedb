@@ -314,7 +314,7 @@ func OpenReplicatedShardStoreForSettlement(
 	if err != nil {
 		return nil, ReplicatedShardStoreIdentity{}, err
 	}
-	identity := ownedReplicatedShardStoreIdentity(*core.catalog.ReplicatedShardStore)
+	identity := ownedReplicatedShardStoreIdentity(*core.catalog.getReplicatedShardStore())
 	return &Database{connector: &dbConnector{db: core}}, identity, nil
 }
 
@@ -336,12 +336,12 @@ func (d *Database) ReplicatedShardStoreIdentity() (ReplicatedShardStoreIdentity,
 	if core.closed {
 		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
 	}
-	if core.catalog.ReplicatedShardStore == nil {
+	if core.catalog.getReplicatedShardStore() == nil {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
 			"%w: %s", ErrReplicatedShardStoreUnbound, core.path,
 		)
 	}
-	return ownedReplicatedShardStoreIdentity(*core.catalog.ReplicatedShardStore), nil
+	return ownedReplicatedShardStoreIdentity(*core.catalog.getReplicatedShardStore()), nil
 }
 
 // RequireReplicatedShardStore compares the entire retained identity, including

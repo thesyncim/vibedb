@@ -18,7 +18,7 @@ func TestReplicatedPointBatchReadUsesCoherentCutAndActivationFences(t *testing.T
 	fixture := newReplicatedChildSourceFixture(t)
 	core := &database{}
 	apply := &ReplicatedApply{database: core, machine: fixture.machine}
-	core.replicatedApplyClaim = apply
+	core.setReplicatedApplyClaim(apply)
 	missing, ok := orderedkey.AppendString(nil, []byte("batch-missing"), orderedkey.Ascending)
 	if !ok {
 		t.Fatal("encode missing typed key")
@@ -67,7 +67,7 @@ func TestReplicatedPointBatchReadUsesCoherentCutAndActivationFences(t *testing.T
 		want  error
 	}{
 		{"closed", func() { apply.closed = true }, func() { apply.closed = false }, ErrReplicatedApplyClosed},
-		{"foreign-claim", func() { core.replicatedApplyClaim = nil }, func() { core.replicatedApplyClaim = apply }, ErrReplicatedApplyClosed},
+		{"foreign-claim", func() { core.setReplicatedApplyClaim(nil) }, func() { core.setReplicatedApplyClaim(apply) }, ErrReplicatedApplyClosed},
 		{"closed-database", func() { core.closed = true }, func() { core.closed = false }, ErrReplicatedApplyClosed},
 		{"activation", func() { apply.activationBasePending[0] = 1 }, func() { apply.activationBasePending = [32]byte{} }, ErrReplicatedApplyBasePending},
 		{"wal-active", func() { apply.walBaseState = walBaseSelectActive }, func() { apply.walBaseState = walBaseIdle }, ErrReplicatedApplyBusy},

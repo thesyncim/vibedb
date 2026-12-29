@@ -25,8 +25,8 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 	for _, kind := range []string{"empty", "dirty", "initialized"} {
 		t.Run(kind, func(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
-			base := *catalog.ReplicatedShardStore
-			catalog.ReplicatedChildApply = nil
+			base := *catalog.getReplicatedShardStore()
+			catalog.setReplicatedChildApply(nil)
 			root := t.TempDir()
 			file, err := os.OpenFile(filepath.Join(root, "portable-user.vdb"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 			if err != nil {
@@ -54,7 +54,7 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			}
 			if kind == "initialized" {
 				meta := replicatedApplyMetaFromIdentity(reserved)
-				core.catalog.ReplicatedApply = &meta
+				core.catalog.setReplicatedApply(&meta)
 			}
 			err = database.PrepareReplicatedSnapshotTarget(base, reserved)
 			if kind != "empty" {
@@ -80,7 +80,9 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
 			var decoded catalogFileVibe
-			if err = decodeCatalogJSON(raw, &decoded); err != nil || decoded.ReplicatedApply != nil || decoded.ReplicatedChildApply == nil || !decoded.ReplicatedChildApply.identity().Equal(reserved) {
+			err = decodeCatalogJSON(raw, &decoded)
+			decodedCat := catalogFile(decoded)
+			if err != nil || decodedCat.hasReplicatedApply() || decodedCat.getReplicatedChildApply() == nil || !decodedCat.getReplicatedChildApply().identity().Equal(reserved) {
 				t.Fatalf("exact empty reservation not durable: %v", err)
 			}
 			wrong := reserved
@@ -88,7 +90,7 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			if err = database.PrepareReplicatedSnapshotTarget(base, wrong); !errors.Is(err, ErrReplicatedApplyMismatch) {
 				t.Fatalf("mismatched retry: %v", err)
 			}
-			if core.checkpointGroup != nil || core.replicatedApplyTable != nil {
+			if core.checkpointGroup != nil || core.getReplicatedApplyTable() != nil {
 				t.Fatal("reservation initialized apply")
 			}
 		})
@@ -98,9 +100,10 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 func TestReplicatedSnapshotTargetHostIdentityBeforeRecovery(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		catalog, reserved := childReservationCatalogFixture(t)
-		base := *catalog.ReplicatedShardStore
+		base := *catalog.getReplicatedShardStore()
 		if active {
-			catalog.ReplicatedApply, catalog.ReplicatedChildApply = catalog.ReplicatedChildApply, nil
+			catalog.setReplicatedApply(catalog.getReplicatedChildApply())
+			catalog.setReplicatedChildApply(nil)
 		}
 		root := t.TempDir()
 		path := filepath.Join(root, "catalog.vdb")
@@ -154,7 +157,7 @@ func TestReplicatedSnapshotTargetPrepareColdOpenInstallReopen(t *testing.T) {
 		}
 	}
 	core := target.connector.db
-	if core.checkpointGroup != nil || core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil {
+	if core.checkpointGroup != nil || core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil {
 		t.Fatal("cold preparation initialized a replicated state machine")
 	}
 	if _, err = target.NewSession(context.Background()); !errors.Is(err, ErrReplicatedChildStageBusy) {

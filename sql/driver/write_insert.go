@@ -38,7 +38,7 @@ func (c *conn) insertLocked(
 	maxInsertRows := limits.MaxBatchDocuments
 	maxInsertBytes := limits.MaxBatchBytes
 	if t.isColumnar() && source == nil &&
-		c.db.replicatedApplyTable == nil && c.db.replicatedChildStageClaim == nil {
+		c.db.getReplicatedApplyTable() == nil && c.db.getReplicatedChildStageClaim() == nil {
 		if columnarMaxInsertRows > maxInsertRows {
 			maxInsertRows = columnarMaxInsertRows
 		}

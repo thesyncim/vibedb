@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 
@@ -68,13 +67,9 @@ func selectDependence(sqlText string, want exprDependence) (all exprDependence, 
 	return all, name, err
 }
 
-// replayEnv is the environment in which a replica evaluates a row's rules.
-func replayEnv(times *hlc.StatementTimes) ExprEnv {
-	env := ExprEnv{Replay: true}
-	if times != nil {
-		env.Clock = query.Clock{Transaction: times.Transaction(), Statement: times.Statement(), Submitted: times.Submitted()}
-	}
-	return env
+// replayClockEnv is the environment in which a replica evaluates a row's rules.
+func replayClockEnv(clock query.Clock) ExprEnv {
+	return ExprEnv{Replay: true, Clock: clock}
 }
 
 // ReadsClock reports whether a CHECK or predicate trigger of the table reads

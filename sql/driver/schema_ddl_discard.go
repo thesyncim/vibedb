@@ -83,10 +83,10 @@ func (a *ReplicatedApply) DiscardReplicatedSchemaDDLShadow(ctx context.Context, 
 	}
 	if a.schemaCapture == nil {
 		if found {
-			if a.database.replicatedCaptureTable != nil && a.database.replicatedCaptureTable.Len() != 0 {
+			if capture := a.database.getReplicatedCaptureTable(); capture != nil && capture.Len() != 0 {
 				return ErrReplicatedSchemaDDLConflict
 			}
-			if a.database.catalog.ReplicatedShardStore == nil || a.database.catalog.ReplicatedShardStore.RelationSchemaGeneration != shadow.SourceGeneration {
+			if rs := a.database.catalog.getReplicatedShardStore(); rs == nil || rs.RelationSchemaGeneration != shadow.SourceGeneration {
 				return ErrReplicatedSchemaDDLConflict
 			}
 			if lineage, selected, err := selectedSchemaLineage(a.database.path); err != nil || selected && schemaShadowMatchesRetiredLineage(shadow, lineage) {
@@ -110,7 +110,7 @@ func (a *ReplicatedApply) DiscardReplicatedSchemaDDLShadow(ctx context.Context, 
 		return ErrReplicatedSchemaDDLConflict
 	}
 	var key [8]byte
-	header, ok, err := a.database.replicatedCaptureTable.AppendRaw(nil, key[:])
+	header, ok, err := a.database.getReplicatedCaptureTable().AppendRaw(nil, key[:])
 	if err != nil || !ok {
 		return errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
@@ -128,7 +128,7 @@ func (a *ReplicatedApply) DiscardReplicatedSchemaDDLShadow(ctx context.Context, 
 }
 
 func (a *ReplicatedApply) finishDiscardLocked(root *os.Root, d discardRecord) error {
-	if d.Generation == 0 || a.database.catalog.ReplicatedShardStore == nil || a.database.catalog.ReplicatedShardStore.RelationSchemaGeneration != d.Generation {
+	if rs := a.database.catalog.getReplicatedShardStore(); d.Generation == 0 || rs == nil || rs.RelationSchemaGeneration != d.Generation {
 		return ErrReplicatedSchemaDDLConflict
 	}
 	record, found, err := readSchemaDDLShadowRecord(root)
@@ -147,7 +147,7 @@ func (a *ReplicatedApply) finishDiscardLocked(root *os.Root, d discardRecord) er
 			return err
 		}
 	}
-	if table := a.database.replicatedCaptureTable; table != nil && table.Len() != 0 {
+	if table := a.database.getReplicatedCaptureTable(); table != nil && table.Len() != 0 {
 		if err := a.machine.AttachTransitionCaptureTarget(replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureTableName, Table: table}); err != nil {
 			return err
 		}

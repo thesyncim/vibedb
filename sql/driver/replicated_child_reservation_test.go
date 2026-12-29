@@ -43,16 +43,17 @@ func childReservationCatalogFixture(t testing.TB) (catalogFile, ReplicatedApplyI
 		t.Fatal(err)
 	}
 	reservedMeta := replicatedApplyMetaFromIdentity(reserved)
-	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{"docs": meta}),
-		ShardStore: &ShardStoreIdentity{Distribution: distribution.DistributionName(binding.Distribution),
-			Shard: distribution.ShardID(binding.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration), LogID: base.LogID},
-		ReplicatedShardStore: &base, ReplicatedChildApply: &reservedMeta}
+	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{"docs": meta})}
+	catalog.setShardStore(&ShardStoreIdentity{Distribution: distribution.DistributionName(binding.Distribution),
+		Shard: distribution.ShardID(binding.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration), LogID: base.LogID})
+	catalog.setReplicatedShardStore(&base)
+	catalog.setReplicatedChildApply(&reservedMeta)
 	return catalog, reserved
 }
 
 func TestReplicatedChildReservationCatalogCodec(t *testing.T) {
 	catalog, reserved := childReservationCatalogFixture(t)
-	reservedMeta := *catalog.ReplicatedChildApply
+	reservedMeta := *catalog.getReplicatedChildApply()
 	raw, err := appendCatalogJSON(nil, catalog)
 	if err != nil || !bytes.Contains(raw, []byte(`"replicated_child_apply":`)) {
 		t.Fatalf("reservation omitted from catalog: %s, %v", raw, err)
@@ -61,14 +62,16 @@ func TestReplicatedChildReservationCatalogCodec(t *testing.T) {
 	if err := decodeCatalogJSON(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.ReplicatedChildApply == nil || !decoded.ReplicatedChildApply.identity().Equal(reserved) || decoded.ReplicatedApply != nil {
-		t.Fatalf("reservation changed on roundtrip: %+v", decoded.ReplicatedChildApply)
+	decodedCat := catalogFile(decoded)
+	if childApply := decodedCat.getReplicatedChildApply(); childApply == nil || !childApply.identity().Equal(reserved) || decodedCat.hasReplicatedApply() {
+		t.Fatalf("reservation changed on roundtrip: %+v", decodedCat.getReplicatedChildApply())
 	}
 	again, err := appendCatalogJSON(nil, catalogFile(decoded))
 	if err != nil || !bytes.Equal(again, raw) {
 		t.Fatalf("noncanonical reservation roundtrip: %v", err)
 	}
-	retained := decoded.ReplicatedChildApply
+	decodedCat = catalogFile(decoded)
+	retained := decodedCat.getReplicatedChildApply()
 	encodedMeta, err := vibejson.Marshal(&reservedMeta)
 	if err != nil {
 		t.Fatal(err)

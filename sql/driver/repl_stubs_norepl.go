@@ -12,7 +12,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -88,15 +87,15 @@ type shardStoreOpenPolicy struct {
 }
 
 type ShardStoreBinding struct {
-	Distribution         distribution.DistributionName
-	Shard                distribution.ShardID
-	AllocationGeneration distribution.ShardAllocationGeneration
+	Distribution         string
+	Shard                string
+	AllocationGeneration uint64
 }
 
 type ShardStoreIdentity struct {
-	Distribution         distribution.DistributionName
-	Shard                distribution.ShardID
-	AllocationGeneration distribution.ShardAllocationGeneration
+	Distribution         string
+	Shard                string
+	AllocationGeneration uint64
 	LogID                [16]byte
 }
 
@@ -109,8 +108,8 @@ func (i ShardStoreIdentity) Binding() ShardStoreBinding {
 }
 
 type ShardStoreFence struct {
-	OwnershipEpoch distribution.OwnershipEpoch `json:"ownership_epoch"`
-	RoutingVersion distribution.RoutingVersion `json:"routing_version"`
+	OwnershipEpoch uint64 `json:"ownership_epoch"`
+	RoutingVersion uint64 `json:"routing_version"`
 }
 
 type ShardStoreError struct {
@@ -220,20 +219,56 @@ type distributedTargetCommit struct {
 	document []byte
 }
 
+type shardStoreIdentityVibe ShardStoreIdentity
+
+func (*shardStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+	return w.RawUnchecked(`{}`)
+}
+
+func (*shardStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
+}
+
+type shardStoreFenceVibe ShardStoreFence
+
+func (*shardStoreFenceVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+	return w.RawUnchecked(`{}`)
+}
+
+func (*shardStoreFenceVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
+}
+
+func decodeShardStoreIdentityVibe(*vibejson.DecodeCursor, *ShardStoreIdentity) error {
+	return errNoReplBuild
+}
+
+func decodeShardStoreFenceVibe(*vibejson.DecodeCursor, *ShardStoreFence) error {
+	return errNoReplBuild
+}
+
 type replicatedStoreIdentityVibe struct {
 	identity ReplicatedShardStoreIdentity
 }
 
-func (v replicatedStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+func (v *replicatedStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
+}
+
+func (v *replicatedStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
 }
 
 type replicatedApplyMetaVibe struct {
 	meta replicatedApplyMeta
 }
 
-func (v replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+func (v *replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
+}
+
+func (v *replicatedApplyMetaVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
 }
 
 func (d *database) replicatedApplyPath(*replicatedApplyMeta) string   { return "" }
@@ -248,13 +283,13 @@ func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (
 func validateShardStoreIdentity(ShardStoreIdentity) error { return errNoReplBuild }
 func validateShardStoreFence(ShardStoreFence) error       { return errNoReplBuild }
 func validateReplicatedCatalog(c catalogFile) error {
-	if c.ReplicatedShardStore != nil || c.ReplicatedApply != nil || c.ReplicatedChildApply != nil || c.ShardStore != nil || c.ShardStoreFence != nil {
+	if c.hasAnyClusterMetadata() {
 		return errNoReplBuild
 	}
 	return nil
 }
 func (d *database) validateReplicatedCatalog() error {
-	if d != nil && (d.catalog.ReplicatedShardStore != nil || d.catalog.ReplicatedApply != nil || d.catalog.ReplicatedChildApply != nil) {
+	if d != nil && (d.catalog.hasReplicatedShardStore() || d.catalog.hasReplicatedApply() || d.catalog.hasReplicatedChildApply()) {
 		return errNoReplBuild
 	}
 	return nil

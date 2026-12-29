@@ -41,10 +41,22 @@ func (meta *tableMeta) checkColumnNotReferenced(tableName, colPtr, verb string) 
 }
 
 func (target *catalogFile) lowerReplicatedSchemaDDLWithTransform(statement *query.DMLStatement) (transform schemaDDLTransform, noOp bool, err error) {
-	if target.ReplicatedShardStore == nil || target.ReplicatedApply == nil {
+	rs := target.getReplicatedShardStore()
+	if rs == nil || !target.hasReplicatedApply() {
 		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
-	name := target.ReplicatedShardStore.UserTable
+	transform, noOp, err = target.lowerReplicatedSchemaDDLForIdentity(statement, rs)
+	if err == nil && !noOp {
+		target.setReplicatedShardStore(rs)
+	}
+	return transform, noOp, err
+}
+
+func (target *catalogFile) lowerReplicatedSchemaDDLForIdentity(statement *query.DMLStatement, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+	if rs == nil || !target.hasReplicatedApply() {
+		return transform, false, ErrReplicatedSchemaCatalogImage
+	}
+	name := rs.UserTable
 	meta := target.Tables.get(name)
 	if meta == nil {
 		return transform, false, ErrReplicatedSchemaCatalogImage
@@ -52,11 +64,11 @@ func (target *catalogFile) lowerReplicatedSchemaDDLWithTransform(statement *quer
 	tree := statement.Tree()
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
-		return target.lowerReplicatedAlterTable(statement, tree, name, meta)
+		return target.lowerReplicatedAlterTable(statement, tree, name, meta, rs)
 	case sqlast.KindCreateIndex:
-		return target.lowerReplicatedCreateIndex(statement, tree, name, meta)
+		return target.lowerReplicatedCreateIndex(statement, tree, name, meta, rs)
 	case sqlast.KindDropIndex:
-		return target.lowerReplicatedDropIndex(statement, tree, name, meta)
+		return target.lowerReplicatedDropIndex(statement, tree, name, meta, rs)
 	case sqlast.KindTruncate:
 		if tree.Truncate.Table != name {
 			return transform, false, ErrTableNotFound
@@ -68,7 +80,7 @@ func (target *catalogFile) lowerReplicatedSchemaDDLWithTransform(statement *quer
 	}
 }
 
-func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta) (transform schemaDDLTransform, noOp bool, err error) {
+func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	definition, err := statement.LowerAlterTable()
 	if err != nil {
 		return transform, false, err
@@ -88,9 +100,9 @@ func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStateme
 	}
 	switch alt.Action {
 	case sqlast.AlterAddColumn:
-		return target.lowerAlterAddColumn(name, meta, alt, definition)
+		return target.lowerAlterAddColumn(name, meta, alt, definition, rs)
 	case sqlast.AlterRenameTable:
-		return target.lowerAlterRenameTable(name, meta, alt)
+		return target.lowerAlterRenameTable(name, meta, alt, rs)
 	case sqlast.AlterDropColumn:
 		return lowerAlterDropColumn(name, meta, definition)
 	case sqlast.AlterRenameColumn:
@@ -127,7 +139,7 @@ func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStateme
 	}
 }
 
-func (target *catalogFile) lowerAlterAddColumn(name string, meta *tableMeta, alt *sqlast.AlterTableStmt, definition query.AlterTableDefinition) (transform schemaDDLTransform, noOp bool, err error) {
+func (target *catalogFile) lowerAlterAddColumn(name string, meta *tableMeta, alt *sqlast.AlterTableStmt, definition query.AlterTableDefinition, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	schema, noOp, err := meta.compileAddedColumnSchema(definition.Field, definition.IfNotExists)
 	if err != nil || noOp {
 		return transform, noOp, err
@@ -140,7 +152,7 @@ func (target *catalogFile) lowerAlterAddColumn(name string, meta *tableMeta, alt
 		if alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
 			defaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
 			var evalErr error
-			defaultVal, evalErr = evalClusterAddedColumnDefault(&alt.Column, target.ReplicatedShardStore.UserLimits.MaxDocumentBytes)
+			defaultVal, evalErr = evalClusterAddedColumnDefault(&alt.Column, rs.UserLimits.MaxDocumentBytes)
 			if evalErr != nil {
 				return transform, false, evalErr
 			}
@@ -171,7 +183,7 @@ func (target *catalogFile) lowerAlterAddColumn(name string, meta *tableMeta, alt
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerAlterRenameTable(name string, meta *tableMeta, alt *sqlast.AlterTableStmt) (transform schemaDDLTransform, noOp bool, err error) {
+func (target *catalogFile) lowerAlterRenameTable(name string, meta *tableMeta, alt *sqlast.AlterTableStmt, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	newName := alt.NewName
 	if err := ValidateReplicatedUserTableName(newName); err != nil {
 		return transform, false, err
@@ -181,9 +193,9 @@ func (target *catalogFile) lowerAlterRenameTable(name string, meta *tableMeta, a
 	}
 	target.Tables.set(newName, meta)
 	target.Tables.remove(name)
-	target.ReplicatedShardStore.UserTable = newName
-	if len(target.ReplicatedShardStore.Relations) > 0 {
-		target.ReplicatedShardStore.Relations[0].Table = newName
+	rs.UserTable = newName
+	if len(rs.Relations) > 0 {
+		rs.Relations[0].Table = newName
 	}
 	for i := range meta.ForeignKeys {
 		if meta.ForeignKeys[i].RefTable == name {
@@ -458,7 +470,7 @@ func lowerAlterRenameConstraint(name string, meta *tableMeta, alt *sqlast.AlterT
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta) (transform schemaDDLTransform, noOp bool, err error) {
+func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if err := ValidateClusterSchemaStatement(statement.SQL(), tree, ClusterSchemaOnline); err != nil {
 		return transform, false, err
 	}
@@ -470,7 +482,7 @@ func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatem
 		return transform, false, ErrTableNotFound
 	}
 	if definition.Unique || len(definition.Include) != 0 {
-		return target.lowerReplicatedCreateGlobalIndex(statement.SQL(), name, meta, definition)
+		return target.lowerReplicatedCreateGlobalIndex(statement.SQL(), name, meta, definition, rs)
 	}
 	index, err := compileReplicatedLocalIndex(definition.Definition)
 	if err != nil {
@@ -488,7 +500,7 @@ func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatem
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string, meta *tableMeta, definition query.IndexDefinition) (transform schemaDDLTransform, noOp bool, err error) {
+func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string, meta *tableMeta, definition query.IndexDefinition, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if len(definition.Definition.Paths) < 1 || len(definition.Definition.Paths) > 4 {
 		return transform, false, sqlast.NewFeatureNotSupportedError(
 			sqlText, 0,
@@ -499,7 +511,7 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 	// entry carries the primary key and the INCLUDE columns.
 	locators := 1
 	if !definition.Unique {
-		locator, ok := CoveringIndexLocator(target.ReplicatedShardStore.UserPrimaryKeys, definition.Include)
+		locator, ok := CoveringIndexLocator(rs.UserPrimaryKeys, definition.Include)
 		if !ok {
 			return transform, false, sqlast.NewFeatureNotSupportedError(sqlText, 0,
 				"CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
@@ -530,7 +542,7 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		bucketBits = dir.BucketBits
 	} else {
 		var maxID uint64
-		for _, rel := range target.ReplicatedShardStore.Relations[1:] {
+		for _, rel := range rs.Relations[1:] {
 			if rel.IndexID > maxID {
 				maxID = rel.IndexID
 			}
@@ -540,7 +552,7 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 	if err := validateReplicatedBundleRelationName(relName); err != nil {
 		return transform, false, err
 	}
-	for _, rel := range target.ReplicatedShardStore.Relations {
+	for _, rel := range rs.Relations {
 		if rel.Table == relName || (hasDir && rel.Kind == ReplicatedShardRelationGlobalIndex && rel.IndexID == indexID) {
 			if definition.IfNotExists {
 				return transform, true, nil
@@ -548,13 +560,13 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 			return transform, false, ErrIndexExists
 		}
 	}
-	if len(target.ReplicatedShardStore.Relations) >= replication.MaxRelationsPerBundle {
+	if len(rs.Relations) >= replication.MaxRelationsPerBundle {
 		return transform, false, fmt.Errorf("%w: relation bundle limit (%d) reached", ErrReplicatedShardStoreProfile, replication.MaxRelationsPerBundle)
 	}
 	relMeta := &tableMeta{
 		PrimaryKey:                 "/key",
 		Materialized:               true,
-		SealedRecoveryJournalBytes: target.ReplicatedShardStore.Sidecars.UserRecoveryJournalBytes,
+		SealedRecoveryJournalBytes: rs.Sidecars.UserRecoveryJournalBytes,
 	}
 	normalized, normErr := durable.NormalizeOptions((&table{meta: relMeta}).durableOptions())
 	if normErr != nil {
@@ -566,8 +578,8 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		MaxBatchDocuments: normalized.MaxBatchDocuments,
 		MaxBatchBytes:     normalized.MaxBatchBytes,
 	}
-	target.ReplicatedShardStore.Relations = append(target.ReplicatedShardStore.Relations, ReplicatedShardRelationIdentity{
-		Relation:      uint16(len(target.ReplicatedShardStore.Relations) + 1),
+	rs.Relations = append(rs.Relations, ReplicatedShardRelationIdentity{
+		Relation:      uint16(len(rs.Relations) + 1),
 		Kind:          ReplicatedShardRelationGlobalIndex,
 		Table:         relName,
 		Limits:        limits,
@@ -581,12 +593,12 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		MapperVersion: distribution.NativeMapperVersion,
 		BucketBits:    bucketBits,
 	})
-	target.ReplicatedShardStore.RelationCount = uint16(len(target.ReplicatedShardStore.Relations))
+	rs.RelationCount = uint16(len(rs.Relations))
 	target.Tables.set(relName, relMeta)
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerReplicatedDropIndex(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta) (transform schemaDDLTransform, noOp bool, err error) {
+func (target *catalogFile) lowerReplicatedDropIndex(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if tree.DropIndex.HasTable && tree.DropIndex.Table != name {
 		return transform, false, ErrTableNotFound
 	}
@@ -601,8 +613,8 @@ func (target *catalogFile) lowerReplicatedDropIndex(statement *query.DMLStatemen
 		return transform, false, dirErr
 	}
 	defaultRel := UniqueGlobalIndexRelationName(name, tree.DropIndex.Name)
-	for i := 1; i < len(target.ReplicatedShardStore.Relations); i++ {
-		rel := target.ReplicatedShardStore.Relations[i]
+	for i := 1; i < len(rs.Relations); i++ {
+		rel := rs.Relations[i]
 		if rel.Kind != ReplicatedShardRelationGlobalIndex {
 			continue
 		}
@@ -611,14 +623,14 @@ func (target *catalogFile) lowerReplicatedDropIndex(statement *query.DMLStatemen
 			continue
 		}
 		target.Tables.remove(rel.Table)
-		target.ReplicatedShardStore.Relations = append(
-			target.ReplicatedShardStore.Relations[:i],
-			target.ReplicatedShardStore.Relations[i+1:]...,
+		rs.Relations = append(
+			rs.Relations[:i],
+			rs.Relations[i+1:]...,
 		)
-		for j := range target.ReplicatedShardStore.Relations {
-			target.ReplicatedShardStore.Relations[j].Relation = uint16(j + 1)
+		for j := range rs.Relations {
+			rs.Relations[j].Relation = uint16(j + 1)
 		}
-		target.ReplicatedShardStore.RelationCount = uint16(len(target.ReplicatedShardStore.Relations))
+		rs.RelationCount = uint16(len(rs.Relations))
 		return transform, false, nil
 	}
 	if tree.DropIndex.IfExists {

@@ -66,7 +66,8 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		return result, err
 	}
 	defer targetRoot.Close()
-	collections := newUint64Map[*durable.Table](len(catalog.ReplicatedShardStore.Relations))
+	catalogRS := catalog.getReplicatedShardStore()
+	collections := newUint64Map[*durable.Table](len(catalogRS.Relations))
 	var files []*os.File
 	defer func() {
 		collections.forEach(func(_ uint64, tbl *durable.Table) bool {
@@ -81,10 +82,10 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		if c, ok := collections.get(uint64(id)); ok && c != nil {
 			return c, nil
 		}
-		if id == 0 || int(id) > len(catalog.ReplicatedShardStore.Relations) {
+		if id == 0 || int(id) > len(catalogRS.Relations) {
 			return nil, ErrReplicatedSchemaDDLConflict
 		}
-		relation := catalog.ReplicatedShardStore.Relations[id-1]
+		relation := catalogRS.Relations[id-1]
 		meta := catalog.Tables.get(relation.Table)
 		candidate := &table{meta: meta}
 		candidate.schema, err = meta.Schema.compile()
@@ -111,16 +112,17 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		return result, errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
 	sourceCatalog := catalogFile(sourceDecoded)
-	sourceToTarget := newUint64Map[replication.RelationID](len(sourceCatalog.ReplicatedShardStore.Relations))
+	sourceRS := sourceCatalog.getReplicatedShardStore()
+	sourceToTarget := newUint64Map[replication.RelationID](len(sourceRS.Relations))
 	var targetByTable bytemap.Table[replication.RelationID]
-	targetByTable.Reserve(len(catalog.ReplicatedShardStore.Relations))
-	for _, rel := range catalog.ReplicatedShardStore.Relations {
+	targetByTable.Reserve(len(catalogRS.Relations))
+	for _, rel := range catalogRS.Relations {
 		targetByTable.PutString(rel.Table, replication.RelationID(rel.Relation))
 	}
-	for ordinal, rel := range sourceCatalog.ReplicatedShardStore.Relations {
-		if ordinal == 0 && len(catalog.ReplicatedShardStore.Relations) > 0 {
+	for ordinal, rel := range sourceRS.Relations {
+		if ordinal == 0 && len(catalogRS.Relations) > 0 {
 			// Ordinal 0 is always the base user table, even across ALTER TABLE RENAME TO.
-			sourceToTarget.set(uint64(rel.Relation), replication.RelationID(catalog.ReplicatedShardStore.Relations[0].Relation))
+			sourceToTarget.set(uint64(rel.Relation), replication.RelationID(catalogRS.Relations[0].Relation))
 			continue
 		}
 		if targetID, ok := targetByTable.GetString(rel.Table); ok {
@@ -129,7 +131,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	}
 	var rowTransform schemaDDLTransform
 	defer rowTransform.close()
-	if err := prepareShadowReplayTransform(record.SQL, sourceCatalog, catalog, &rowTransform); err != nil {
+	if err := prepareShadowReplayTransform(record.SQL, sourceCatalog, catalog, sourceRS, catalogRS, &rowTransform); err != nil {
 		return result, err
 	}
 	var workspace schemachange.CaptureWorkspace
@@ -155,7 +157,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 					var relTransform *schemaDDLTransform
 					maxDocBytes := 0
 					if targetRelID == 1 {
-						relation := catalog.ReplicatedShardStore.Relations[0]
+						relation := catalogRS.Relations[0]
 						maxDocBytes = relation.Limits.MaxDocumentBytes
 						if m := catalog.Tables.get(relation.Table); m != nil && len(m.Checks) != 0 {
 							checkMeta = m
@@ -188,7 +190,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	return record.Shadow, nil
 }
 
-func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalogFile, rowTransform *schemaDDLTransform) error {
+func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalogFile, sourceRS, catalogRS *ReplicatedShardStoreIdentity, rowTransform *schemaDDLTransform) error {
 	parsed, pErr := sqlast.ParseStatement(sqlText)
 	if pErr != nil || parsed.Kind != sqlast.KindAlterTable || parsed.AlterTable == nil {
 		return nil
@@ -199,7 +201,7 @@ func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalog
 		if alt.Column.Path != nil && alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
 			addCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
 			if !strings.Contains(addCol, "/") {
-				defaultVal, evalErr := evalClusterAddedColumnDefault(&alt.Column, catalog.ReplicatedShardStore.UserLimits.MaxDocumentBytes)
+				defaultVal, evalErr := evalClusterAddedColumnDefault(&alt.Column, catalogRS.UserLimits.MaxDocumentBytes)
 				if evalErr != nil {
 					return evalErr
 				}
@@ -223,8 +225,8 @@ func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalog
 		if alt.Column.Path != nil {
 			colPtr := string(alt.Column.Path.AppendPointer(nil))
 			colName := strings.TrimPrefix(colPtr, "/")
-			srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
-			dstMeta := catalog.Tables.get(catalog.ReplicatedShardStore.UserTable)
+			srcMeta := sourceCatalog.Tables.get(sourceRS.UserTable)
+			dstMeta := catalog.Tables.get(catalogRS.UserTable)
 			if srcMeta != nil && dstMeta != nil && dstMeta.Schema != nil {
 				if f, foundOld := srcMeta.Schema.findField(colPtr); foundOld {
 					oldSQLType := jsonTypeFromStore(store.SchemaType(f.Types))
@@ -239,7 +241,7 @@ func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalog
 			}
 		}
 	case sqlast.AlterExpirePartitions:
-		srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
+		srcMeta := sourceCatalog.Tables.get(sourceRS.UserTable)
 		if srcMeta == nil || srcMeta.Partitioning == nil || !srcMeta.Partitioning.isParent() {
 			return ErrReplicatedSchemaDDLConflict
 		}

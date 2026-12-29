@@ -19,7 +19,8 @@ import (
 func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaStageMarker, replicatedSchemaActivation) {
 	t.Helper()
 	catalog, _ := childReservationCatalogFixture(t)
-	catalog.ReplicatedApply, catalog.ReplicatedChildApply = catalog.ReplicatedChildApply, nil
+	catalog.setReplicatedApply(catalog.getReplicatedChildApply())
+	catalog.setReplicatedChildApply(nil)
 	source, err := appendCatalogJSON(nil, catalog)
 	if err != nil {
 		t.Fatal(err)
@@ -28,11 +29,15 @@ func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaS
 	if err != nil {
 		t.Fatal(err)
 	}
-	from := replicatedStateBindingAt(*catalog.ReplicatedShardStore, catalog.ReplicatedApply.Placement.Range)
-	catalog.ReplicatedShardStore.Binding.Authority.SchemaGeneration++
-	catalog.ReplicatedShardStore.RelationSchemaGeneration++
-	catalog.ReplicatedShardStore.RelationManifestDigest = replicatedRelationManifestDigest(*catalog.ReplicatedShardStore)
-	catalog.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(*catalog.ReplicatedShardStore, catalog.ReplicatedApply.Placement)
+	rs := catalog.getReplicatedShardStore()
+	apply := catalog.getReplicatedApply()
+	from := replicatedStateBindingAt(*rs, apply.Placement.Range)
+	rs.Binding.Authority.SchemaGeneration++
+	rs.RelationSchemaGeneration++
+	rs.RelationManifestDigest = replicatedRelationManifestDigest(*rs)
+	apply.ValidationDigest = replicatedApplyProfileDigest(*rs, apply.Placement)
+	catalog.setReplicatedShardStore(rs)
+	catalog.setReplicatedApply(apply)
 	target, err := appendCatalogJSON(nil, catalog)
 	if err != nil {
 		t.Fatal(err)

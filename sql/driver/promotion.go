@@ -163,7 +163,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 // operation (promotion or snapshot) in refusals.
 func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 	c := &d.catalog
-	if c.Tables.len() == 0 || c.Views.len()+c.Sequences.len()+c.Roles.len()+c.Grants.len() != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
+	if c.Tables.len() == 0 || c.Views.len()+c.Sequences.len()+c.Roles.len()+c.Grants.len() != 0 || c.hasShardStore() || c.hasShardStoreFence() || c.hasReplicatedShardStore() {
 		return nil, fmt.Errorf("%s requires a standalone tables-only catalog", op)
 	}
 	jobs, ok := d.jobs.Store.(*dbjob.FileStore)
@@ -242,8 +242,9 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	if err = validateReplicatedCatalog(c); err != nil {
 		return image, store, apply, err
 	}
-	store = *c.ReplicatedShardStore
-	apply = c.ReplicatedApply.identity()
+	store = *c.getReplicatedShardStore()
+	applyMeta := c.getReplicatedApply()
+	apply = applyMeta.identity()
 	if err = validateReplicatedApplyIdentity(apply, store); err != nil {
 		return image, store, apply, err
 	}
@@ -275,7 +276,7 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 		}
 		return ErrReplicatedApplyMismatch
 	}
-	if err = check(replicatedstate.SystemTableName, c.ReplicatedApply.Storage); err == nil {
+	if err = check(replicatedstate.SystemTableName, applyMeta.Storage); err == nil {
 		for _, r := range store.Relations {
 			if err = check(r.Table, r.Storage); err != nil {
 				break
@@ -285,7 +286,7 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	count := 1 + len(store.Relations)
 	if err == nil && len(vector.Members) > count {
 		count++
-		err = check(replicatedstate.TransitionCaptureTableName, c.ReplicatedApply.CaptureStorage)
+		err = check(replicatedstate.TransitionCaptureTableName, applyMeta.CaptureStorage)
 	}
 	if count != len(vector.Members) {
 		err = ErrReplicatedApplyMismatch

@@ -47,7 +47,7 @@ func schemaShadowTable(t *testing.T, claim *ReplicatedApply, shadow ReplicatedSc
 	if err != nil {
 		t.Fatal(err)
 	}
-	relation := catalog.ReplicatedShardStore.Relations[0]
+	relation := catalog.getReplicatedShardStore().Relations[0]
 	file, err := os.OpenFile(filepath.Join(claim.database.dataDir, replicatedSchemaTargetsDirectory, relation.Storage+".vjc"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -521,7 +521,7 @@ func TestReplicatedSchemaDDLShadowBundleRestartBetweenRelationCommits(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	relation := catalog.ReplicatedShardStore.Relations[1]
+	relation := catalog.getReplicatedShardStore().Relations[1]
 	file, err := os.OpenFile(filepath.Join(active.database.dataDir, replicatedSchemaTargetsDirectory, relation.Storage+".vjc"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -557,8 +557,11 @@ func TestSchemaJobDiscardShadow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if claim.Applied() != 4 || !reflect.DeepEqual(identity, claim.identity) || claim.schemaCapture != nil || claim.database.replicatedCaptureTable.Len() != 0 {
+	if claim.Applied() != 4 || !identity.Equal(claim.identity) || claim.schemaCapture != nil {
 		t.Fatal("source changed or capture retained")
+	}
+	if claim.database.getReplicatedCaptureTable().Len() != 0 {
+		t.Fatal("capture retained")
 	}
 	schemaShadowApply(t, claim, db, base, 5, `{"id":"two","city":"Porto"}`)
 	next, err := claim.BuildReplicatedSchemaDDLShadow(ctx, [32]byte{93}, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)
@@ -602,7 +605,7 @@ func TestSchemaJobRecoverInterruptedDiscard(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer claim.Close()
-	if claim.Applied() != 4 || claim.schemaCapture != nil || claim.database.replicatedCaptureTable.Len() != 0 {
+	if claim.Applied() != 4 || claim.schemaCapture != nil || claim.database.getReplicatedCaptureTable().Len() != 0 {
 		t.Fatal("capture survived restart")
 	}
 	next, err := claim.BuildReplicatedSchemaDDLShadow(ctx, [32]byte{112}, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)

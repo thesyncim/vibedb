@@ -193,7 +193,7 @@ func eligibleForDirectInsertBatch(p *Prepared, ctx context.Context, k, paramCoun
 	c := p.session.conn
 	if p.session.state != SessionIdle || p.session.current != nil ||
 		c.activeRole != "" || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
+		c.pointExecution() != nil || s.mutationCTE || s.mutation == nil ||
 		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
 		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
 		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||

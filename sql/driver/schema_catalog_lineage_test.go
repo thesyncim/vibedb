@@ -223,7 +223,7 @@ func TestReplicatedSchemaLineageRepeatedDDLAndRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			previous := base
-			base, applyID = catalog.ReplicatedShardStore.Clone(), catalog.ReplicatedApply.identity()
+			base, applyID = catalog.getReplicatedShardStore().Clone(), catalog.getReplicatedApply().identity()
 			if err := errors.Join(claim.Close(), db.Close()); err != nil {
 				t.Fatal(err)
 			}

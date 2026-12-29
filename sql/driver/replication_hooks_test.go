@@ -37,8 +37,8 @@ func TestReplicationHooksDefault(t *testing.T) {
 	if h.HasReplicatedApply(d) || h.HasChildStageClaim(d) {
 		t.Fatal("empty database should report false")
 	}
-	d.replicatedApplyTable = new(durable.Table)
-	d.replicatedChildStageClaim = new(ReplicatedChildStage)
+	d.setReplicatedApplyTable(new(durable.Table))
+	d.setReplicatedChildStageClaim(new(ReplicatedChildStage))
 	if !h.HasReplicatedApply(d) || !h.HasChildStageClaim(d) {
 		t.Fatal("populated database should report true")
 	}

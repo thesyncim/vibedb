@@ -34,7 +34,7 @@ func (s *stmt) queryRowsCandidates(
 		return nil, errors.New("vibedb: statement is closed")
 	}
 	if !candidateRead && s.query != nil && s.query.IsDirectPoint() &&
-		s.conn.pointRead == nil && s.conn.tx == nil && !s.conn.inExplicitTransaction() &&
+		s.conn.pointExecution() == nil && s.conn.tx == nil && !s.conn.inExplicitTransaction() &&
 		s.conn.clock.depth == 0 && !s.mutationCTE && s.mutation == nil && !s.explain &&
 		!s.referencesGraph && !s.tempOp && !s.hasTempDep && s.portal == nil &&
 		s.outputProcedure() == nil && s.views == nil && s.conn.exec.Options.Graph == nil &&
@@ -121,12 +121,12 @@ func (s *stmt) dispatchQuery(ctx context.Context, args []any, primaryPaths, cand
 		return s.conn.resetRows(s, cur, nil), nil
 	}
 	if s.outputProcedure() != nil {
-		if candidateRead || s.conn.pointRead != nil {
+		if candidateRead || s.conn.pointExecution() != nil {
 			return nil, errors.New("CALL does not accept candidate reads")
 		}
 		return s.queryProcedureRows(ctx, args)
 	}
-	if s.conn.pointRead != nil {
+	if s.conn.pointExecution() != nil {
 		return s.queryPointExecution(ctx, args, primaryPaths, candidateKeys)
 	}
 	if s.tempOp || s.hasTempDep {

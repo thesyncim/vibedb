@@ -1,5 +1,3 @@
-//go:build !norepl
-
 package pgwire
 
 import (
@@ -9,21 +7,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-type frontendContextTestProvider struct {
-	credential serviceauthz.FrontendContinuationCredential
-}
-
-func (provider frontendContextTestProvider) FrontendContinuationCredential(
-	token serviceauthz.FrontendConnToken, scope serviceauthz.FrontendContinuationScope,
-) (serviceauthz.FrontendContinuationCredential, bool) {
-	credential := provider.credential
-	return credential, credential.ConnToken == token && credential.Protocol == scope && credential.Valid()
-}
+type frontendContextTestKey struct{}
 
 type frontendContextTestConn struct {
 	net.Conn
@@ -105,19 +93,9 @@ func TestExecutionBackendReceivesAuthenticatedIdentityAndCloses(t *testing.T) {
 	}
 }
 
-func TestExecutionBackendRetainsFrontendContinuationCredential(t *testing.T) {
-	var token serviceauthz.FrontendConnToken
-	token[0] = 3
-	var digest [32]byte
-	digest[0] = 4
-	provider := frontendContextTestProvider{credential: serviceauthz.FrontendContinuationCredential{
-		GrantDigest: digest, ConnToken: token, Protocol: serviceauthz.FrontendScopePostgreSQL,
-	}}
-	base, err := serviceauthz.WithFrontendConnection(context.Background(), token,
-		serviceauthz.FrontendScopePostgreSQL, provider)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestExecutionBackendRetainsFrontendConnectionContext(t *testing.T) {
+	const want = "frontend-context-witness"
+	base := context.WithValue(context.Background(), frontendContextTestKey{}, want)
 	backend := &frontendContextRecordingBackend{embeddedBackend: embeddedBackend{database: testDatabase(t, "users", corpus)}}
 	server, err := NewServerWithBackend(backend, Options{Auth: Trust(), Database: "app"})
 	if err != nil {
@@ -133,10 +111,10 @@ func TestExecutionBackendRetainsFrontendContinuationCredential(t *testing.T) {
 		backend.mu.Unlock()
 		t.Fatalf("backend contexts = %d, want one", len(backend.contexts))
 	}
-	credential, ok := serviceauthz.FrontendContinuationFromContext(backend.contexts[0])
+	got, ok := backend.contexts[0].Value(frontendContextTestKey{}).(string)
 	backend.mu.Unlock()
-	if !ok || credential != provider.credential {
-		t.Fatalf("backend credential = %+v, ok=%v; want %+v", credential, ok, provider.credential)
+	if !ok || got != want {
+		t.Fatalf("backend context value = %q, ok=%v; want %q", got, ok, want)
 	}
 	client.terminate()
 	client.drainWrites()

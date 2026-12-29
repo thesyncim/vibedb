@@ -185,7 +185,7 @@ func (d *Database) bindReplicatedShardStoreCore(
 	if isBundle {
 		bindLabel = "replicated bundle"
 	}
-	if current := core.catalog.ReplicatedShardStore; current != nil {
+	if current := core.catalog.getReplicatedShardStore(); current != nil {
 		mismatch := current.Binding != binding || current.UserTable != userTable || current.Sidecars != sidecars
 		if isBundle {
 			mismatch = mismatch || (expected != nil && !current.Equal(*expected)) || !replicatedBundleProvisioningMatches(*current, ownedGlobals)
@@ -214,18 +214,18 @@ func (d *Database) bindReplicatedShardStoreCore(
 			"vibedb: settle SQL catalog before %s bind: %w", bindLabel, err,
 		)
 	}
-	if core.servingClaim != nil || core.catalog.ShardStoreFence != nil || len(core.retired) != 0 {
+	if core.getServingClaim() != nil || core.catalog.getShardStoreFence() != nil || len(core.retired) != 0 {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
 			"%w: local serving, a durable serving fence, or table retirement is present",
 			ErrReplicatedShardStoreBusy,
 		)
 	}
-	if core.catalog.ShardStore == nil {
+	if core.catalog.getShardStore() == nil {
 		return ReplicatedShardStoreIdentity{}, &ShardStoreError{
 			Op: "bind " + bindLabel, Path: core.path, Err: ErrShardStoreUnbound,
 		}
 	}
-	local := *core.catalog.ShardStore
+	local := *core.catalog.getShardStore()
 	if string(local.Distribution) != binding.Distribution ||
 		string(local.Shard) != binding.Shard ||
 		uint64(local.AllocationGeneration) != binding.AllocationGeneration {
@@ -473,7 +473,7 @@ func (d *Database) bindReplicatedShardStoreCore(
 		core.tables.set(pending[i].name, pending[i].candidate)
 	}
 	stored := ownedReplicatedShardStoreIdentity(identity)
-	core.catalog.ReplicatedShardStore = &stored
+	core.catalog.setReplicatedShardStore(&stored)
 	core.catalogWritePending = true
 	core.advanceLayoutEpochLocked()
 	var published bool
@@ -495,7 +495,7 @@ func (d *Database) bindReplicatedShardStoreCore(
 				core.catalog.Tables.set(pending[i].name, pending[i].original.meta)
 				core.tables.set(pending[i].name, pending[i].original)
 			}
-			core.catalog.ReplicatedShardStore = nil
+			core.catalog.setReplicatedShardStore(nil)
 			core.catalogWritePending = previousPending
 			core.advanceLayoutEpochLocked()
 			return ReplicatedShardStoreIdentity{}, rollback(pubErr)
