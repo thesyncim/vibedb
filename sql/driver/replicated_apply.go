@@ -10,12 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/raftmodel"
-	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -120,10 +116,10 @@ const (
 type ReplicatedApply struct {
 	owner                   *dbConnector
 	database                *database
-	machine                 *replicatedstate.Machine
+	machine                 *replapply.Machine
 	table                   *table
 	identity                ReplicatedApplyIdentity
-	schemaCapture           *schemachange.SourceCapture
+	schemaCapture           *replapply.SchemaSourceCapture
 	closed                  bool
 	attemptState            replicatedApplyAttemptState
 	walBaseState            replicatedWALBaseState
@@ -132,7 +128,7 @@ type ReplicatedApply struct {
 	batchCompletionBatches  uint64
 	batchCompletionEntries  uint64
 	batchCompletionComplete uint64
-	walBasePending          raftstore.GenerationActivationIdentity
+	walBasePending          replapply.GenerationActivationIdentity
 	walBaseSettled          chan struct{}
 	readReuseMu             sync.Mutex
 	readReuse               *replicatedReadReuseCache
@@ -144,20 +140,20 @@ type ReplicatedApply struct {
 // CompletionLookupWorkspace owns one reusable exact completion snapshot for a
 // serialized ReplicatedApply batch.
 type CompletionLookupWorkspace struct {
-	machine replicatedstate.CompletionLookupWorkspace
+	machine replapply.CompletionLookupWorkspace
 	owner   *ReplicatedApply
 }
 
 type replicatedAttemptBinaryKeys struct {
-	keys replicatedstate.AttemptedMutationKeys
+	keys replapply.AttemptedMutationKeys
 }
 
 func (keys *replicatedAttemptBinaryKeys) Len() int             { return keys.keys.Len() }
 func (keys *replicatedAttemptBinaryKeys) Key(index int) []byte { return keys.keys.Key(index) }
 
-var _ raftmodel.StateMachine = (*ReplicatedApply)(nil)
-var _ raftmodel.NormalBatchStateMachine = (*ReplicatedApply)(nil)
-var _ raftmodel.NormalCompletionBatchStateMachine = (*ReplicatedApply)(nil)
+var _ replapply.StateMachine = (*ReplicatedApply)(nil)
+var _ replapply.NormalBatchStateMachine = (*ReplicatedApply)(nil)
+var _ replapply.NormalCompletionBatchStateMachine = (*ReplicatedApply)(nil)
 
 type replicatedApplyMeta struct {
 	Format                           uint16
@@ -333,7 +329,7 @@ func (a *ReplicatedApply) Close() error {
 	return connector.releaseLocked()
 }
 
-// Applied implements raftmodel.StateMachine.
+// Applied implements replapply.StateMachine.
 func (a *ReplicatedApply) Applied() uint64 {
 	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (uint64, error) {
 		return a.machine.Applied(), nil
@@ -359,14 +355,14 @@ func (a *ReplicatedApply) ContentApplied() uint64 {
 }
 
 // SessionCapacityState returns the replicated session counters of the published state.
-func (a *ReplicatedApply) SessionCapacityState() (replicatedstate.SessionCapacityState, error) {
+func (a *ReplicatedApply) SessionCapacityState() (replapply.SessionCapacityState, error) {
 	if a == nil || a.database == nil {
-		return replicatedstate.SessionCapacityState{}, replicatedstate.ErrApplyPoisoned
+		return replapply.SessionCapacityState{}, replapply.ErrApplyPoisoned
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
 	if err := a.checkLocked(); err != nil {
-		return replicatedstate.SessionCapacityState{}, err
+		return replapply.SessionCapacityState{}, err
 	}
 	return a.machine.SessionCapacityState()
 }
@@ -379,9 +375,9 @@ func (a *ReplicatedApply) CheckpointAppliedIndex() uint64 {
 	return v
 }
 
-// Published implements raftmodel.StateMachine.
-func (a *ReplicatedApply) Published() raftmodel.Publication {
-	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (raftmodel.Publication, error) {
+// Published implements replapply.StateMachine.
+func (a *ReplicatedApply) Published() replapply.Publication {
+	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (replapply.Publication, error) {
 		return a.machine.Published(), nil
 	})
 	return v

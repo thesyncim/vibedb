@@ -9,10 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -32,7 +30,7 @@ func replicatedGlobalIndexValidationDigest(
 
 type replicatedGlobalIndexMutationValidator struct {
 	relation  ReplicatedShardRelationIdentity
-	placement distribution.KeyRange
+	placement replapply.KeyRange
 }
 
 func (v replicatedGlobalIndexMutationValidator) inner() replapply.GlobalIndexMutationValidator {
@@ -42,31 +40,31 @@ func (v replicatedGlobalIndexMutationValidator) inner() replapply.GlobalIndexMut
 	}
 }
 
-func (v replicatedGlobalIndexMutationValidator) ValidatePut(key, value []byte) replicatedstate.MutationValidation {
+func (v replicatedGlobalIndexMutationValidator) ValidatePut(key, value []byte) replapply.MutationValidation {
 	return v.inner().ValidatePut(key, value)
 }
 
-func (v replicatedGlobalIndexMutationValidator) ValidateDelete(key, current []byte, found bool) replicatedstate.MutationValidation {
+func (v replicatedGlobalIndexMutationValidator) ValidateDelete(key, current []byte, found bool) replapply.MutationValidation {
 	return v.inner().ValidateDelete(key, current, found)
 }
 
-func (v replicatedGlobalIndexMutationValidator) ValidatePutOwnership(key, value []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v replicatedGlobalIndexMutationValidator) ValidatePutOwnership(key, value []byte, owned replapply.KeyRange) replapply.MutationValidation {
 	return v.inner().ValidatePutOwnership(key, value, owned)
 }
 
-func (v replicatedGlobalIndexMutationValidator) ValidateDeleteOwnership(key, current []byte, found bool, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v replicatedGlobalIndexMutationValidator) ValidateDeleteOwnership(key, current []byte, found bool, owned replapply.KeyRange) replapply.MutationValidation {
 	return v.inner().ValidateDeleteOwnership(key, current, found, owned)
 }
 
-func (v replicatedGlobalIndexMutationValidator) ValidatePointOwnership(key []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v replicatedGlobalIndexMutationValidator) ValidatePointOwnership(key []byte, owned replapply.KeyRange) replapply.MutationValidation {
 	return v.inner().ValidatePointOwnership(key, owned)
 }
 
-func (v replicatedGlobalIndexMutationValidator) GlobalIndexPlacementPoint(key []byte) (distribution.KeyspacePoint, bool) {
+func (v replicatedGlobalIndexMutationValidator) GlobalIndexPlacementPoint(key []byte) (replapply.KeyspacePoint, bool) {
 	return v.inner().GlobalIndexPlacementPoint(key)
 }
 
-func (v replicatedGlobalIndexMutationValidator) GlobalIndexPlacementRange() distribution.KeyRange {
+func (v replicatedGlobalIndexMutationValidator) GlobalIndexPlacementRange() replapply.KeyRange {
 	return v.inner().GlobalIndexPlacementRange()
 }
 
@@ -87,8 +85,8 @@ type replicatedSQLMutationValidator struct {
 }
 
 type replicatedSQLPlacementValidator struct {
-	mapper *distribution.NativeMapper
-	target distribution.KeyRange
+	mapper *replapply.NativeMapper
+	target replapply.KeyRange
 }
 
 func (v *replicatedSQLMutationValidator) ValidateTableSchema(schema *store.Schema) bool {
@@ -119,7 +117,7 @@ func newReplicatedSQLMutationValidator(
 		primaries:   primaries,
 		maxKeyBytes: identity.UserLimits.MaxKeyBytes,
 		placement: replicatedSQLPlacementValidator{
-			mapper: distribution.NewNativeMapper(arity),
+			mapper: replapply.NewNativeMapper(arity),
 			target: profile.Range,
 		},
 		schema:           table.schema,
@@ -149,30 +147,30 @@ func (v *replicatedSQLMutationValidator) appendEncodedKeyLocked(value []byte) ([
 	return buf, nil
 }
 
-func (v *replicatedSQLMutationValidator) ValidatePut(key, value []byte) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidatePut(key, value []byte) replapply.MutationValidation {
 	return v.ValidatePutDetailed(key, value, nil, nil)
 }
 
-func (v *replicatedSQLMutationValidator) ValidatePutAt(key, value []byte, times *hlc.StatementTimes) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidatePutAt(key, value []byte, times *hlc.StatementTimes) replapply.MutationValidation {
 	return v.ValidatePutDetailed(key, value, times, nil)
 }
 
-func (v *replicatedSQLMutationValidator) ValidatePutDetailed(key, value []byte, times *hlc.StatementTimes, refusal *replicatedstate.MutationRefusal) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidatePutDetailed(key, value []byte, times *hlc.StatementTimes, refusal *replapply.MutationRefusal) replapply.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if validation := v.validateRowDetailedLocked(key, value, v.placement.target, refusal); validation != replicatedstate.MutationValidationAccept {
+	if validation := v.validateRowDetailedLocked(key, value, v.placement.target, refusal); validation != replapply.MutationValidationAccept {
 		return validation
 	}
 	if v.meta == nil || len(v.meta.Checks)+len(v.meta.Triggers) == 0 {
-		return replicatedstate.MutationValidationAccept
+		return replapply.MutationValidationAccept
 	}
 	return v.validateRowChecksDetailedLocked(value, times, refusal)
 }
 
-func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value []byte, times *hlc.StatementTimes, refusal *replicatedstate.MutationRefusal) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value []byte, times *hlc.StatementTimes, refusal *replapply.MutationRefusal) replapply.MutationValidation {
 	cc := v.meta.compiledConstraintsFor()
 	if cc == nil || len(cc.checks) == 0 {
-		return replicatedstate.MutationValidationAccept
+		return replapply.MutationValidationAccept
 	}
 	first := 0
 	if v.meta.hasTriggerActions() {
@@ -186,16 +184,16 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 		check := &cc.checks[i]
 		if check.runner.compileErr != nil {
 			if refusal != nil {
-				refusal.SQLState = replicatedstate.SQLStateInternalError
+				refusal.SQLState = replapply.SQLStateInternalError()
 			}
-			return replicatedstate.MutationValidationInvalid
+			return replapply.MutationValidationInvalid
 		}
 		r, err := check.runner.acquire()
 		if err != nil {
 			if refusal != nil {
-				refusal.SQLState = replicatedstate.SQLStateInternalError
+				refusal.SQLState = replapply.SQLStateInternalError()
 			}
-			return replicatedstate.MutationValidationInvalid
+			return replapply.MutationValidationInvalid
 		}
 		r.rawSrc.Bind(value)
 		env.bind(&r.exec.Options)
@@ -203,9 +201,9 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 		check.runner.release(r)
 		if runErr != nil {
 			if refusal != nil {
-				refusal.SQLState = replicatedstate.SQLStateDataException
+				refusal.SQLState = replapply.SQLStateDataException()
 			}
-			return replicatedstate.MutationValidationInvalid
+			return replapply.MutationValidationInvalid
 		}
 		if violated {
 			if i < len(v.meta.Triggers) {
@@ -213,10 +211,10 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 					refusal.SQLState = [5]byte{'P', '0', '0', '0', '1'}
 					refusal.SetDetailString(v.meta.Triggers[i].Message)
 				}
-				return replicatedstate.MutationValidationInvalid
+				return replapply.MutationValidationInvalid
 			}
 			if refusal != nil {
-				refusal.SQLState = replicatedstate.SQLStateCheckViolation
+				refusal.SQLState = replapply.SQLStateCheckViolation()
 				ci := i - len(v.meta.Triggers)
 				if ci >= 0 && ci < len(v.meta.CheckNames) && v.meta.CheckNames[ci] != "" {
 					refusal.SetDetailString(v.meta.CheckNames[ci])
@@ -224,13 +222,13 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 					refusal.SetDetailString(check.sql)
 				}
 			}
-			return replicatedstate.MutationValidationType
+			return replapply.MutationValidationType
 		}
 	}
-	return replicatedstate.MutationValidationAccept
+	return replapply.MutationValidationAccept
 }
 
-func (v *replicatedSQLMutationValidator) validateRowDetailedLocked(key, value []byte, owned distribution.KeyRange, refusal *replicatedstate.MutationRefusal) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) validateRowDetailedLocked(key, value []byte, owned replapply.KeyRange, refusal *replapply.MutationRefusal) replapply.MutationValidation {
 	if v.schema != nil {
 		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
 			validation := replapply.ClassifySchemaValidation(err)
@@ -238,15 +236,15 @@ func (v *replicatedSQLMutationValidator) validateRowDetailedLocked(key, value []
 				var violation *store.SchemaViolationError
 				if errors.As(err, &violation) && violation != nil {
 					if violation.NotNull() {
-						refusal.SQLState = replicatedstate.SQLStateNotNullViolation
+						refusal.SQLState = replapply.SQLStateNotNullViolation()
 					} else {
-						refusal.SQLState = replicatedstate.SQLStateInvalidTextRep
+						refusal.SQLState = replapply.SQLStateInvalidTextRep()
 					}
 					if violation.Path != "" {
 						refusal.SetDetailString(strings.TrimPrefix(violation.Path, "/"))
 					}
 				} else {
-					refusal.SQLState = replicatedstate.SQLStateInvalidTextRep
+					refusal.SQLState = replapply.SQLStateInvalidTextRep()
 				}
 			}
 			return validation
@@ -255,38 +253,38 @@ func (v *replicatedSQLMutationValidator) validateRowDetailedLocked(key, value []
 	encoded, err := v.appendEncodedKeyLocked(value)
 	if errors.Is(err, durable.ErrKeyTooLarge) {
 		if refusal != nil {
-			refusal.SQLState = replicatedstate.SQLStateProgramLimit
+			refusal.SQLState = replapply.SQLStateProgramLimit()
 		}
-		return replicatedstate.MutationValidationTargetBound
+		return replapply.MutationValidationTargetBound
 	}
 	if err != nil || !bytes.Equal(encoded, key) {
 		if refusal != nil {
-			refusal.SQLState = replicatedstate.SQLStateInvalidTextRep
+			refusal.SQLState = replapply.SQLStateInvalidTextRep()
 		}
-		return replicatedstate.MutationValidationInvalid
+		return replapply.MutationValidationInvalid
 	}
 	return v.validateOwnedKeyLocked(key, owned)
 }
 
-func (v *replicatedSQLMutationValidator) ValidateImageRow(key, value []byte) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidateImageRow(key, value []byte) replapply.MutationValidation {
 	return v.validateRow(key, value, v.placement.target)
 }
 
-func (v *replicatedSQLMutationValidator) validateRow(key, value []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) validateRow(key, value []byte, owned replapply.KeyRange) replapply.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.validateRowDetailedLocked(key, value, owned, nil)
 }
 
-func (v *replicatedSQLMutationValidator) ValidateDelete(key, current []byte, found bool) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidateDelete(key, current []byte, found bool) replapply.MutationValidation {
 	return v.ValidateDeleteOwnership(key, current, found, v.placement.target)
 }
 
-func (v *replicatedSQLMutationValidator) ValidatePutOwnership(key, value []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidatePutOwnership(key, value []byte, owned replapply.KeyRange) replapply.MutationValidation {
 	return v.validateRow(key, value, owned)
 }
 
-func (v *replicatedSQLMutationValidator) ValidateDeleteOwnership(key, current []byte, found bool, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidateDeleteOwnership(key, current []byte, found bool, owned replapply.KeyRange) replapply.MutationValidation {
 	if found {
 		return v.validateRow(key, current, owned)
 	}
@@ -295,13 +293,13 @@ func (v *replicatedSQLMutationValidator) ValidateDeleteOwnership(key, current []
 	return v.validateOwnedKeyLocked(key, owned)
 }
 
-func (v *replicatedSQLMutationValidator) ValidatePointOwnership(key []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) ValidatePointOwnership(key []byte, owned replapply.KeyRange) replapply.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.validateOwnedKeyLocked(key, owned)
 }
 
-func (v *replicatedSQLMutationValidator) validateOwnedKeyLocked(key []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+func (v *replicatedSQLMutationValidator) validateOwnedKeyLocked(key []byte, owned replapply.KeyRange) replapply.MutationValidation {
 	validation, decoded := replapply.ValidateOwnedKey(v.placement.mapper, len(v.primaryKeys), key, owned, v.decodeScratch)
 	v.decodeScratch = decoded
 	return validation

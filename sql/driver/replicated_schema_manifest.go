@@ -5,9 +5,7 @@ package driver
 import (
 	"crypto/sha256"
 
-	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -27,7 +25,7 @@ func ReplicatedSchemaManifest(identity ReplicatedShardStoreIdentity, placement R
 		return [32]byte{}, err
 	}
 	apply := ReplicatedApplyIdentity{
-		ValidationProfile: uint8(replicatedstate.ValidationDeterministicMutation),
+		ValidationProfile: uint8(replapply.ValidationDeterministicMutation),
 		ValidationDigest:  replicatedApplyProfileDigest(identity, placement),
 		Placement:         placement,
 	}
@@ -58,11 +56,11 @@ func replicatedSchemaManifestValidated(identity ReplicatedShardStoreIdentity,
 
 func replicatedRelationSchemas(base ReplicatedShardStoreIdentity, apply ReplicatedApplyIdentity,
 	indexes []store.IndexDefinition,
-) ([]replicatedstate.RelationTable, error) {
+) ([]replapply.RelationTable, error) {
 	return replapply.RelationSchemas(toReplStoreIdentity(base), toReplApplyIdentity(apply), indexes, ErrReplicatedApplyMismatch)
 }
 
-func (r ReplicatedShardRelationIdentity) globalIndexProfile() replicatedstate.GlobalIndexProfile {
+func (r ReplicatedShardRelationIdentity) globalIndexProfile() replapply.GlobalIndexProfile {
 	return toReplRelation(r).GlobalIndexProfile()
 }
 
@@ -70,7 +68,7 @@ func (r ReplicatedShardRelationIdentity) globalIndexProfile() replicatedstate.Gl
 // recipe binds for a multi-relation shard store, in relation order.
 func ReplicatedSplitRelationProfiles(
 	identity ReplicatedShardStoreIdentity,
-) ([]rangesplit.RelationProfile, error) {
+) ([]replapply.RelationProfile, error) {
 	if err := validateReplicatedShardStoreIdentity(identity); err != nil {
 		return nil, err
 	}
@@ -79,7 +77,7 @@ func ReplicatedSplitRelationProfiles(
 
 func validateReplicatedSplitRelations(
 	identity ReplicatedShardStoreIdentity,
-	partitioner *rangesplit.Partitioner,
+	partitioner *replapply.Partitioner,
 	class error,
 ) error {
 	return replapply.ValidateSplitRelations(toReplStoreIdentity(identity), partitioner, class)

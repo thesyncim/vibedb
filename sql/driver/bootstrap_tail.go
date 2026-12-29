@@ -7,14 +7,13 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // BootstrapTail owns a never-served member under the promotion supervisor's
 // exclusive lock. Close every handle before changing the job to active.
 type BootstrapTail struct {
-	scratch replicatedstate.BootstrapScratch
+	scratch replapply.BootstrapScratch
 	db      *Database
 	apply   *ReplicatedApply
 }

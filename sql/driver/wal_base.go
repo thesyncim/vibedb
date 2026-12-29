@@ -8,10 +8,7 @@ import (
 	"errors"
 	"os"
 
-	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -40,7 +37,7 @@ type WALBasePreparation struct {
 	scanPasses         uint8
 }
 
-var _ raftstore.GenerationActivationSettler = (*ReplicatedApply)(nil)
+var _ replapply.GenerationActivationSettler = (*ReplicatedApply)(nil)
 
 func (p *WALBasePreparation) data() *replapply.WALBasePreparationData {
 	if p == nil {
@@ -63,7 +60,7 @@ func (p *WALBasePreparation) SnapshotBase() (*pb.Snapshot, error) {
 	return p.data().SnapshotBaseClone(ErrWALBasePreparation)
 }
 
-func (p *WALBasePreparation) GenerationInput() (raftstore.GenerationInput, error) {
+func (p *WALBasePreparation) GenerationInput() (replapply.GenerationInput, error) {
 	return p.data().GenerationInput(ErrWALBasePreparation)
 }
 
@@ -118,8 +115,8 @@ func (d *database) captureGenerationLocked() uint64 {
 
 func (a *ReplicatedApply) PublishWALGenerationSelection(
 	preparation *WALBasePreparation,
-	wal *raftstore.Store,
-	builder *raftstore.GenerationBuilder,
+	wal *replapply.RaftStore,
+	builder *replapply.GenerationBuilder,
 ) error {
 	if preparation == nil || preparation.owner != a {
 		return ErrWALBasePreparation
@@ -127,15 +124,15 @@ func (a *ReplicatedApply) PublishWALGenerationSelection(
 	return replapply.PublishWALGenerationSelection(a.replApplyHost(), preparation.data(), wal, builder)
 }
 
-func (a *ReplicatedApply) SettleGenerationActivation(activation raftstore.GenerationActivation) error {
+func (a *ReplicatedApply) SettleGenerationActivation(activation replapply.GenerationActivation) error {
 	return replapply.SettleGenerationActivation(a.replApplyHost(), activation)
 }
 
-func (a *ReplicatedApply) LatchGenerationActivation(activation raftstore.GenerationActivation) error {
+func (a *ReplicatedApply) LatchGenerationActivation(activation replapply.GenerationActivation) error {
 	return replapply.LatchGenerationActivation(a.replApplyHost(), activation)
 }
 
-func (a *ReplicatedApply) CompleteGenerationActivation(completion raftstore.GenerationActivationCompletion) {
+func (a *ReplicatedApply) CompleteGenerationActivation(completion replapply.GenerationActivationCompletion) {
 	replapply.CompleteGenerationActivation(a.replApplyHost(), completion)
 }
 
@@ -168,12 +165,12 @@ func (a *ReplicatedApply) awaitWALBaseSettledLocked(ctx context.Context) error {
 	return a.checkActivationBaseLocked()
 }
 
-func equalWALBaseManifestShape(manifest replicatedstate.SnapshotArtifactManifest, base ReplicatedShardStoreIdentity) bool {
+func equalWALBaseManifestShape(manifest replapply.SnapshotArtifactManifest, base ReplicatedShardStoreIdentity) bool {
 	return replapply.EqualWALBaseManifestShape(manifest, toReplStoreIdentity(base))
 }
 
 func equalWALBaseManifest(
-	manifest replicatedstate.SnapshotArtifactManifest,
+	manifest replapply.SnapshotArtifactManifest,
 	base ReplicatedShardStoreIdentity,
 	machineDigest [sha256.Size]byte,
 ) bool {
@@ -181,7 +178,7 @@ func equalWALBaseManifest(
 }
 
 func walBaseBindingMatches(
-	certified replicatedstate.Binding, base ReplicatedShardStoreIdentity, owned distribution.KeyRange,
+	certified replapply.Binding, base ReplicatedShardStoreIdentity, owned replapply.KeyRange,
 ) bool {
 	return replapply.WALBaseBindingMatches(certified, toReplStoreIdentity(base), owned)
 }

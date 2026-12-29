@@ -6,16 +6,13 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 func (a *ReplicatedApply) observeMutationAttempt(
-	keys replicatedstate.AttemptedMutationKeys,
+	keys replapply.AttemptedMutationKeys,
 	updateErr error,
 ) {
 	if a == nil || a.table == nil || keys.Len() == 0 {
@@ -33,34 +30,34 @@ func (a *ReplicatedApply) observeMutationAttempt(
 	}
 	a.attemptKeys.keys = keys
 	a.table.conflicts.recordBinary(&a.attemptKeys)
-	a.attemptKeys.keys = replicatedstate.AttemptedMutationKeys{}
+	a.attemptKeys.keys = replapply.AttemptedMutationKeys{}
 }
 
-// ApplyNormal implements raftmodel.StateMachine under the SQL publication lock.
-func (a *ReplicatedApply) ApplyNormal(meta raftmodel.ApplyMeta, data []byte) (raftmodel.Publication, error) {
+// ApplyNormal implements replapply.StateMachine under the SQL publication lock.
+func (a *ReplicatedApply) ApplyNormal(meta replapply.RaftApplyMeta, data []byte) (replapply.Publication, error) {
 	publication, _, err := replapply.ApplyNormal(a.replApplyHost(), meta, data, false)
 	return publication, err
 }
 
 // ApplyNormalWithCompletion carries the original durable result to the Raft settlement lane.
-func (a *ReplicatedApply) ApplyNormalWithCompletion(meta raftmodel.ApplyMeta, data []byte) (raftmodel.Publication, []byte, error) {
+func (a *ReplicatedApply) ApplyNormalWithCompletion(meta replapply.RaftApplyMeta, data []byte) (replapply.Publication, []byte, error) {
 	return replapply.ApplyNormal(a.replApplyHost(), meta, data, true)
 }
 
-// ApplyNormalBatch implements raftmodel.NormalBatchStateMachine under one SQL publication lock.
+// ApplyNormalBatch implements replapply.NormalBatchStateMachine under one SQL publication lock.
 func (a *ReplicatedApply) ApplyNormalBatch(
-	entries []raftmodel.NormalApply,
+	entries []replapply.NormalApply,
 	dataChainWitnesses [][32]byte,
-) (int, raftmodel.Publication, error) {
+) (int, replapply.Publication, error) {
 	return replapply.ApplyNormalBatch(a.replApplyHost(), entries, dataChainWitnesses, nil)
 }
 
 // ApplyNormalBatchWithCompletions is ApplyNormalBatch with bounded original result capture.
 func (a *ReplicatedApply) ApplyNormalBatchWithCompletions(
-	entries []raftmodel.NormalApply,
+	entries []replapply.NormalApply,
 	dataChainWitnesses [][32]byte,
-	completions *raftmodel.NormalApplyBatchCompletions,
-) (int, raftmodel.Publication, error) {
+	completions *replapply.NormalApplyBatchCompletions,
+) (int, replapply.Publication, error) {
 	if completions != nil {
 		completions.Reset()
 	}
@@ -78,13 +75,13 @@ func (a *ReplicatedApply) BatchCompletionStats() ReplicatedApplyBatchCompletionS
 	return v
 }
 
-// ApplyConfiguration implements raftmodel.StateMachine under the SQL publication lock.
-func (a *ReplicatedApply) ApplyConfiguration(meta raftmodel.ApplyMeta, conf *pb.ConfState) (raftmodel.Publication, error) {
+// ApplyConfiguration implements replapply.StateMachine under the SQL publication lock.
+func (a *ReplicatedApply) ApplyConfiguration(meta replapply.RaftApplyMeta, conf *pb.ConfState) (replapply.Publication, error) {
 	return replapply.ApplyConfiguration(a.replApplyHost(), meta, conf)
 }
 
-// InstallSnapshot implements raftmodel.StateMachine.
-func (a *ReplicatedApply) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication, error) {
+// InstallSnapshot implements replapply.StateMachine.
+func (a *ReplicatedApply) InstallSnapshot(snapshot *pb.Snapshot) (replapply.Publication, error) {
 	return replapply.InstallSnapshot(a.replApplyHost(), snapshot)
 }
 
@@ -99,15 +96,15 @@ func (a *ReplicatedApply) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp)
 }
 
 // LookupCompletion returns an owned exact completion envelope.
-func (a *ReplicatedApply) LookupCompletion(data []byte) (replicatedstate.CompletionLookup, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.CompletionLookup, error) {
+func (a *ReplicatedApply) LookupCompletion(data []byte) (replapply.CompletionLookup, error) {
+	return replicatedApplyRead(a, false, func() (replapply.CompletionLookup, error) {
 		return a.machine.LookupCompletion(data)
 	})
 }
 
 // LookupCompletionInto returns an exact completion in caller-owned storage.
-func (a *ReplicatedApply) LookupCompletionInto(data []byte, dst []byte) (replicatedstate.CompletionLookup, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.CompletionLookup, error) {
+func (a *ReplicatedApply) LookupCompletionInto(data []byte, dst []byte) (replapply.CompletionLookup, error) {
+	return replicatedApplyRead(a, false, func() (replapply.CompletionLookup, error) {
 		return a.machine.LookupCompletionInto(data, dst)
 	})
 }
@@ -115,13 +112,13 @@ func (a *ReplicatedApply) LookupCompletionInto(data []byte, dst []byte) (replica
 // BeginCompletionLookupBatch captures one exact completion snapshot under the SQL read fence.
 func (a *ReplicatedApply) BeginCompletionLookupBatch(
 	workspace *CompletionLookupWorkspace,
-	expected raftmodel.Publication,
+	expected replapply.Publication,
 ) error {
 	if a == nil || a.database == nil {
 		return ErrReplicatedApplyClosed
 	}
 	if workspace == nil || workspace.owner != nil {
-		return replicatedstate.ErrCompletionWorkspaceBusy
+		return replapply.ErrCompletionWorkspaceBusy
 	}
 	a.database.mu.RLock()
 	if err := a.checkLocked(); err != nil {
@@ -145,9 +142,9 @@ func (a *ReplicatedApply) LookupCompletionIntoWorkspace(
 	workspace *CompletionLookupWorkspace,
 	data []byte,
 	dst []byte,
-) (replicatedstate.CompletionLookup, error) {
+) (replapply.CompletionLookup, error) {
 	if workspace == nil || workspace.owner != a {
-		return replicatedstate.CompletionLookup{}, replicatedstate.ErrCompletionWorkspaceBusy
+		return replapply.CompletionLookup{}, replapply.ErrCompletionWorkspaceBusy
 	}
 	return a.machine.LookupCompletionIntoWorkspace(&workspace.machine, data, dst)
 }
@@ -155,7 +152,7 @@ func (a *ReplicatedApply) LookupCompletionIntoWorkspace(
 // EndCompletionLookupBatch releases the exact completion snapshot and SQL read fence.
 func (a *ReplicatedApply) EndCompletionLookupBatch(workspace *CompletionLookupWorkspace) error {
 	if a == nil || a.database == nil || workspace == nil || workspace.owner != a {
-		return replicatedstate.ErrCompletionWorkspaceBusy
+		return replapply.ErrCompletionWorkspaceBusy
 	}
 	workspace.owner = nil
 	err := a.machine.EndCompletionLookupBatch(&workspace.machine)
@@ -169,12 +166,12 @@ func (workspace *CompletionLookupWorkspace) Release() error {
 		return nil
 	}
 	if workspace.owner != nil {
-		return replicatedstate.ErrCompletionWorkspaceBusy
+		return replapply.ErrCompletionWorkspaceBusy
 	}
 	return workspace.machine.Release()
 }
 
 // DirectCommitReceipt only exposes a positive, exact applied witness while live.
-func (a *ReplicatedApply) DirectCommitReceipt(command replication.CommandView, manifest [32]byte) (int64, bool) {
+func (a *ReplicatedApply) DirectCommitReceipt(command replapply.CommandView, manifest [32]byte) (int64, bool) {
 	return replapply.DirectCommitReceipt(a.replApplyHost(), command, manifest)
 }

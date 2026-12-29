@@ -6,61 +6,58 @@ import (
 	"crypto/sha256"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // BeginRangeSplitCapture installs or recovers the exact source transition log.
-func (a *ReplicatedApply) BeginRangeSplitCapture(partitioner *rangesplit.Partitioner) (*rangesplit.SourceCapture, error) {
+func (a *ReplicatedApply) BeginRangeSplitCapture(partitioner *replapply.Partitioner) (*replapply.SourceCapture, error) {
 	return replapply.BeginRangeSplitCapture(a.replApplyHost(), partitioner)
 }
 
 // RangeSplitSourceCut returns one coherent apply cut and optional capture head.
-func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *rangesplit.SourceCaptureDescriptor) (*replicatedstate.ReadSnapshot, uint64, error) {
+func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *replapply.SourceCaptureDescriptor) (*replapply.ReadSnapshot, uint64, error) {
 	return replapply.RangeSplitSourceCut(a.replApplyHost(), ancestor)
 }
 
 func rangeSplitCaptureHeadAtLocked(
-	capture *rangesplit.SourceCapture, state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor,
+	capture *replapply.SourceCapture, state replapply.State, ancestor replapply.SourceCaptureDescriptor,
 ) (uint64, error) {
 	return replapply.RangeSplitCaptureHeadAt(capture, state, ancestor)
 }
 
 // PointReadInto serves one dense relation from an exact replicated publication cut.
 func (a *ReplicatedApply) PointReadInto(
-	relation replication.RelationID,
+	relation replapply.RelationID,
 	key []byte,
 	minimumApplied uint64,
 	maxValueBytes int,
 	dst []byte,
-) (replicatedstate.PointReadResult, error) {
+) (replapply.PointReadResult, error) {
 	return a.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, nil)
 }
 
 // PointReadAdmittedInto is PointReadInto with the machine's exact response admission.
 func (a *ReplicatedApply) PointReadAdmittedInto(
-	relation replication.RelationID,
+	relation replapply.RelationID,
 	key []byte,
 	minimumApplied uint64,
 	maxValueBytes int,
 	dst []byte,
-	admission replicatedstate.PointReadAdmission,
-) (replicatedstate.PointReadResult, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.PointReadResult, error) {
+	admission replapply.PointReadAdmission,
+) (replapply.PointReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replapply.PointReadResult, error) {
 		return a.machine.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, admission)
 	})
 }
 
 // TransactionRecoveryReadInto forwards the closed hidden-state recovery read.
 func (a *ReplicatedApply) TransactionRecoveryReadInto(
-	request replicatedstate.TransactionRecoveryReadRequest,
-	records []replicatedstate.TransactionRecoveryRecord,
+	request replapply.TransactionRecoveryReadRequest,
+	records []replapply.TransactionRecoveryRecord,
 	payload []byte,
-) (replicatedstate.TransactionRecoveryReadResult, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.TransactionRecoveryReadResult, error) {
+) (replapply.TransactionRecoveryReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replapply.TransactionRecoveryReadResult, error) {
 		return a.machine.TransactionRecoveryReadInto(request, records, payload)
 	})
 }
@@ -71,17 +68,17 @@ func replicatedApplyRead[R any](a *ReplicatedApply, activeOnly bool, fn func() (
 
 // RequestLedgerReadInto forwards one full-key hidden request-ledger read.
 func (a *ReplicatedApply) RequestLedgerReadInto(
-	request replicatedstate.RequestLedgerReadRequest,
+	request replapply.RequestLedgerReadRequest,
 	dst []byte,
-) (replicatedstate.RequestLedgerReadResult, error) {
-	return replicatedApplyRead(a, false, func() (replicatedstate.RequestLedgerReadResult, error) {
+) (replapply.RequestLedgerReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replapply.RequestLedgerReadResult, error) {
 		return a.machine.RequestLedgerReadInto(request, dst)
 	})
 }
 
 // DataReadCutInto captures a data-only cut under the live apply and activation fences.
 func (a *ReplicatedApply) DataReadCutInto(
-	relations []replication.RelationID, minimumApplied uint64, dst *replicatedstate.DataReadCut,
+	relations []replapply.RelationID, minimumApplied uint64, dst *replapply.DataReadCut,
 ) error {
 	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
 		return struct{}{}, a.machine.DataReadCutInto(relations, minimumApplied, dst)
@@ -91,7 +88,7 @@ func (a *ReplicatedApply) DataReadCutInto(
 
 // CommittedReadCutInto is DataReadCutInto of every relation under read's intent rule.
 func (a *ReplicatedApply) CommittedReadCutInto(
-	read replicatedstate.CommittedRead, minimumApplied uint64, dst *replicatedstate.DataReadCut,
+	read replapply.CommittedRead, minimumApplied uint64, dst *replapply.DataReadCut,
 ) error {
 	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
 		return struct{}{}, a.machine.CommittedReadCutInto(read, minimumApplied, dst)
@@ -124,7 +121,7 @@ func (a *ReplicatedApply) AsOfFloor() (hlc.Timestamp, bool) {
 
 // DataReadCutAsOfInto captures a timestamped historical cut at at.
 func (a *ReplicatedApply) DataReadCutAsOfInto(
-	relations []replication.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *replicatedstate.AsOfReadCut,
+	relations []replapply.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *replapply.AsOfReadCut,
 ) error {
 	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
 		return struct{}{}, a.machine.DataReadCutAsOfInto(relations, at, minimumApplied, dst)
@@ -133,17 +130,17 @@ func (a *ReplicatedApply) DataReadCutAsOfInto(
 }
 
 // SnapshotArtifactCut captures one coherent, read-only cut for streaming snapshot export.
-func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, error) {
+func (a *ReplicatedApply) SnapshotArtifactCut() (*replapply.ReadSnapshot, error) {
 	return replapply.SnapshotArtifactCut(a.replApplyHost())
 }
 
 // SnapshotArtifactCutAt is the live-backup source boundary requiring minimumApplied.
-func (a *ReplicatedApply) SnapshotArtifactCutAt(minimumApplied uint64) (*replicatedstate.ReadSnapshot, error) {
+func (a *ReplicatedApply) SnapshotArtifactCutAt(minimumApplied uint64) (*replapply.ReadSnapshot, error) {
 	return replapply.SnapshotArtifactCutAt(a.replApplyHost(), minimumApplied)
 }
 
 // RangeSplitSnapshot returns the same coherent full apply cut for range splits.
-func (a *ReplicatedApply) RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error) {
+func (a *ReplicatedApply) RangeSplitSnapshot() (*replapply.ReadSnapshot, error) {
 	return replapply.SnapshotArtifactCut(a.replApplyHost())
 }
 
@@ -167,7 +164,7 @@ func (a *ReplicatedApply) RangeSplitCaptureCount() (uint64, error) {
 }
 
 // ActiveRangeSplitCapture returns the currently attached split capture when matching partitioner.
-func (a *ReplicatedApply) ActiveRangeSplitCapture(partitioner *rangesplit.Partitioner) (*rangesplit.SourceCapture, error) {
+func (a *ReplicatedApply) ActiveRangeSplitCapture(partitioner *replapply.Partitioner) (*replapply.SourceCapture, error) {
 	return replapply.ActiveRangeSplitCapture(a.replApplyHost(), partitioner)
 }
 
@@ -177,11 +174,11 @@ func (a *ReplicatedApply) ReclaimRetiredSplitCapture(header [32]byte, sourceOwne
 }
 
 // RangeSplitCaptureHeaderDigest verifies the persisted split capture header against partitioner.
-func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(partitioner *rangesplit.Partitioner) ([32]byte, bool, error) {
+func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(partitioner *replapply.Partitioner) ([32]byte, bool, error) {
 	return replapply.RangeSplitCaptureHeaderDigest(a.replApplyHost(), partitioner)
 }
 
 // BuildBundleSnapshotBase captures and certifies the bundle snapshot base.
-func (a *ReplicatedApply) BuildBundleSnapshotBase() (*pb.Snapshot, replicatedstate.SnapshotArtifactManifest, error) {
+func (a *ReplicatedApply) BuildBundleSnapshotBase() (*pb.Snapshot, replapply.SnapshotArtifactManifest, error) {
 	return replapply.BuildBundleSnapshotBase(a.replApplyHost())
 }

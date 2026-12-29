@@ -7,10 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -48,7 +45,7 @@ func OpenReplicatedShardStoreWithApply(
 	if lineage, selected, err := selectedSchemaLineage(absolute); err != nil {
 		return nil, err
 	} else if selected {
-		transition, err := replicatedstate.OpenSchemaTransition(lineage.activation.command)
+		transition, err := replapply.OpenSchemaTransition(lineage.activation.command)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +142,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 	persist func(*database) (bool, error),
-	audit *replicatedstate.SchemaImageAudit, bootstrapRows uint64,
+	audit *replapply.SchemaImageAudit, bootstrapRows uint64,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
 	return d.openReplicatedApplyMachine(expected, bootstrap, options, persist, audit, bootstrapRows, false)
 }
@@ -153,8 +150,8 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 // OpenPrivateLedgerSplitApply opens an exclusively owned, non-serving voter.
 func (d *Database) OpenPrivateLedgerSplitApply(
 	expected ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot,
-	options ReplicatedApplyOptions, child replicatedstate.RequestLedgerRange,
-) (*ReplicatedApply, ReplicatedApplyIdentity, *replicatedstate.Machine, error) {
+	options ReplicatedApplyOptions, child replapply.RequestLedgerRange,
+) (*ReplicatedApply, ReplicatedApplyIdentity, *replapply.Machine, error) {
 	if !options.WALBacked || child.Identity == ([32]byte{}) || expected.UserTable != "request_ledger" ||
 		options.RequestLedgerRangeIdentity != child.Identity || options.RequestLedgerRangeStart != child.Start ||
 		options.RequestLedgerRangeEnd != child.End {
@@ -172,7 +169,7 @@ func (d *Database) openReplicatedApplyMachine(
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 	persist func(*database) (bool, error),
-	audit *replicatedstate.SchemaImageAudit, bootstrapRows uint64, resumeLedger bool,
+	audit *replapply.SchemaImageAudit, bootstrapRows uint64, resumeLedger bool,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
@@ -284,11 +281,11 @@ func (d *Database) openReplicatedApplyMachine(
 	machineOptions.SchemaImageAudit = audit
 	machineOptions.BootstrapRows = bootstrapRows
 	machineOptions.ResumeLedgerBootstrap = resumeLedger
-	machine, err := replicatedstate.OpenBundle(
+	machine, err := replapply.OpenBundle(
 		initialBinding, bootstrap,
-		replicatedstate.TableTarget{
+		replapply.TableTarget{
 			Table:      core.getReplicatedApplyTable(),
-			Validation: replicatedstate.ValidationOpaqueBinary,
+			Validation: replapply.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits),
 		},
 		relations, core.txnLog, machineOptions,
@@ -328,7 +325,7 @@ func replicatedApplyRelations(
 	apply ReplicatedApplyIdentity,
 	database *database,
 	claim *ReplicatedApply,
-) ([]replicatedstate.RelationTable, error) {
+) ([]replapply.RelationTable, error) {
 	baseTable := database.tables.get(base.UserTable)
 	if baseTable == nil || baseTable.collection == nil {
 		return nil, ErrReplicatedApplyMismatch
@@ -360,7 +357,7 @@ func replicatedApplyRelations(
 	relations := database.getReplicatedRelations()
 	for i := range relations {
 		slot := len(base.Relations) + i + 1
-		if slot > replication.MaxRelationsPerBundle {
+		if slot > replapply.MaxRelationsPerBundle {
 			return nil, ErrReplicatedApplyMismatch
 		}
 		result = append(result, relations[i].relationTable(uint16(slot), apply.Placement.Range))
@@ -393,11 +390,11 @@ func replicatedApplyCheckpointMembers(
 
 func replicatedStateBindingAt(
 	identity ReplicatedShardStoreIdentity,
-	owned distribution.KeyRange,
-) replicatedstate.Binding {
+	owned replapply.KeyRange,
+) replapply.Binding {
 	return replapply.StateBindingAt(toReplStoreIdentity(identity), owned)
 }
 
-func replicatedStateTableLimits(limits ReplicatedShardStoreLimits) replicatedstate.TableLimits {
+func replicatedStateTableLimits(limits ReplicatedShardStoreLimits) replapply.TableLimits {
 	return replapply.StateTableLimits(toReplLimits(limits))
 }

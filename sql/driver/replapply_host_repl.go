@@ -6,10 +6,7 @@ import (
 	"crypto/sha256"
 	"os"
 
-	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -328,7 +325,7 @@ func (h replApplyHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()
 }
 func (h replApplyHost) CheckActiveLocked() error { return h.a.checkActiveLocked() }
-func (h replApplyHost) Machine() *replicatedstate.Machine {
+func (h replApplyHost) Machine() *replapply.Machine {
 	return h.a.machine
 }
 func (h replApplyHost) CheckpointGroup() *durable.CheckpointGroup {
@@ -369,10 +366,10 @@ func (h replApplyHost) WALBaseState() replapply.WALBaseState {
 func (h replApplyHost) SetWALBaseState(state replapply.WALBaseState) {
 	h.a.walBaseState = replicatedWALBaseState(state)
 }
-func (h replApplyHost) WALBasePending() raftstore.GenerationActivationIdentity {
+func (h replApplyHost) WALBasePending() replapply.GenerationActivationIdentity {
 	return h.a.walBasePending
 }
-func (h replApplyHost) SetWALBasePending(id raftstore.GenerationActivationIdentity) {
+func (h replApplyHost) SetWALBasePending(id replapply.GenerationActivationIdentity) {
 	h.a.walBasePending = id
 }
 func (h replApplyHost) WakeWALBaseWaitersLocked() {
@@ -404,7 +401,7 @@ func (h replApplyHost) RecordBatchCompletionStats(captured uint64, complete bool
 func (h replApplyHost) ApplyIdentity() replapply.ApplyIdentity {
 	return toReplApplyIdentity(h.a.identity)
 }
-func (h replApplyHost) PlacementRange() distribution.KeyRange {
+func (h replApplyHost) PlacementRange() replapply.KeyRange {
 	return h.a.identity.Placement.Range
 }
 func (h replApplyHost) CaptureGenerationLocked() uint64 {
@@ -558,7 +555,7 @@ func (h replRelationDirHost) SetRelationDirectory(entries []replapply.AddedRelat
 func (h replRelationDirHost) DirectorySync(dir string) error {
 	return h.a.database.directorySync(dir)
 }
-func (h replRelationDirHost) PlacementRange() distribution.KeyRange {
+func (h replRelationDirHost) PlacementRange() replapply.KeyRange {
 	return h.a.identity.Placement.Range
 }
 func (h replRelationDirHost) ValidateBundleRelationName(name string) error {

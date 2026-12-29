@@ -10,9 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -114,7 +112,7 @@ type shardStoreOpenPolicy struct {
 	schemaCheckpointAuthority   [32]byte
 	schemaAuthorization         [32]byte
 	schemaCatalogCAS            [32]byte
-	schemaSourceRecovery        *replicatedstate.SchemaSourceRecoveryProof
+	schemaSourceRecovery        *replapply.SchemaSourceRecoveryProof
 }
 
 func InitializeShardStore(path string, binding ShardStoreBinding) (*Database, error) {
@@ -135,8 +133,8 @@ func InitializeShardStoreIdentity(path string, identity ShardStoreIdentity) (*Da
 	if err := validateShardStoreIdentity(identity); err != nil {
 		return nil, err
 	}
-	identity.Distribution = distribution.DistributionName(strings.Clone(string(identity.Distribution)))
-	identity.Shard = distribution.ShardID(strings.Clone(string(identity.Shard)))
+	identity.Distribution = replapply.DistributionName(strings.Clone(string(identity.Distribution)))
+	identity.Shard = replapply.ShardID(strings.Clone(string(identity.Shard)))
 	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode: shardStoreOpenInitialize, expected: identity.Binding(), expectedIdentity: identity,
 	})

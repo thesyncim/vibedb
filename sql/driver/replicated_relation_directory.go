@@ -7,9 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -27,8 +25,8 @@ type replicatedAddedRelation struct {
 	Unique           bool                       `json:"unique,omitempty"`
 	KeyEncoding      uint8                      `json:"key_encoding"`
 	KeyArity         uint8                      `json:"key_arity"`
-	TupleVersion     distribution.TupleVersion  `json:"tuple_version"`
-	MapperVersion    distribution.MapperVersion `json:"mapper_version"`
+	TupleVersion     replapply.TupleVersion     `json:"tuple_version"`
+	MapperVersion    replapply.MapperVersion    `json:"mapper_version"`
 	BucketBits       uint8                      `json:"bucket_bits"`
 	ValidationDigest [sha256.Size]byte          `json:"validation_digest"`
 	Limits           ReplicatedShardStoreLimits `json:"limits"`
@@ -54,7 +52,7 @@ func (e replicatedAddedRelation) durableOptions() durable.Options {
 	return toReplAddedRelation(e).DurableOptions()
 }
 
-func (r *replicatedOpenRelation) relationTable(slot uint16, placement distribution.KeyRange) replicatedstate.RelationTable {
+func (r *replicatedOpenRelation) relationTable(slot uint16, placement replapply.KeyRange) replapply.RelationTable {
 	return toReplOpenRelation(*r).RelationTable(slot, placement)
 }
 
@@ -70,10 +68,10 @@ func readReplicatedRelationDirectory(dataDir string) ([]replicatedAddedRelation,
 	return fromReplAddedRelations(entries), nil
 }
 
-// CreateRelation implements replicatedstate.RelationStorage.
+// CreateRelation implements replapply.RelationStorage.
 func (a *ReplicatedApply) CreateRelation(
-	applied uint64, relation replicatedstate.ManifestRelation,
-) (replicatedstate.TableTarget, error) {
+	applied uint64, relation replapply.ManifestRelation,
+) (replapply.TableTarget, error) {
 	return replapply.CreateRelation(a.replRelationDirHost(), applied, relation)
 }
 
@@ -99,4 +97,4 @@ func (a *ReplicatedApply) baseRelations() []ReplicatedShardRelationIdentity {
 	return nil
 }
 
-var _ replicatedstate.RelationStorage = (*ReplicatedApply)(nil)
+var _ replapply.RelationStorage = (*ReplicatedApply)(nil)
