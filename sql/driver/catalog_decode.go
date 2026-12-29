@@ -224,9 +224,29 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 	if err != nil {
 		return err
 	}
-	*dst = decoded
-	dst.invalidateCompiledConstraints()
+	assignTableMeta(dst, &decoded)
 	return nil
+}
+
+// assignTableMeta copies every persisted field of tableMeta without copying
+// its embedded atomic cache fields, then invalidates the destination caches.
+func assignTableMeta(dst, src *tableMeta) {
+	dst.PrimaryKey = src.PrimaryKey
+	dst.PrimaryKeys = src.PrimaryKeys
+	dst.Schema = src.Schema
+	dst.Indexes = src.Indexes
+	dst.Triggers = src.Triggers
+	dst.Checks = src.Checks
+	dst.CheckNames = src.CheckNames
+	dst.ForeignKeys = src.ForeignKeys
+	dst.Storage = src.Storage
+	dst.Materialized = src.Materialized
+	dst.Columnar = src.Columnar
+	dst.SealedRecoveryJournalBytes = src.SealedRecoveryJournalBytes
+	dst.MaterializedView = src.MaterializedView
+	dst.Stats = src.Stats
+	dst.Partitioning = src.Partitioning
+	dst.invalidateCompiledConstraints()
 }
 
 func decodePartitioningMetaVibe(c *vibejson.DecodeCursor, dst *tablePartitionMeta) error {
