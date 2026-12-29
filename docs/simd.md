@@ -85,8 +85,8 @@ filter, and integer sum kernels, which accept more widths. Exact decimal
 | Term leaves and postings (`internal/storeio`, `internal/pgfts`, `internal/tin`) | 128-value bit-packed block decoding, roaring set operations | One full block |
 | Column batches (`internal/columnbatch`, `internal/colwire`) | Unpacking, filters, reductions, null bitmaps, JSON escape search | Per kernel |
 | Replicated batches (`internal/replication`) | Byte-packed `int64`, `float64`, and `float32` columns | One vector |
-| PostgreSQL input and output (`pgwire`, `internal/pginput`, `internal/pgdump`) | Big-endian integer fields, bytea hexadecimal, bit strings, escape scanning | One vector |
-| SQL and JSON scanning (`sql`, `internal/jsonb`, `internal/textscan`) | Whitespace, identifiers, digits, string ends, escapes | 16 bytes |
+| PostgreSQL input and output (`pgwire`, `vibeexpr/pginput`, `internal/pgdump`) | Big-endian integer fields, bytea hexadecimal, bit strings, escape scanning | One vector |
+| SQL and JSON scanning (`sql`, `vibeexpr/jsonb`, `internal/textscan`) | Whitespace, identifiers, digits, string ends, escapes | 16 bytes |
 
 `zerospan` replaces the per-package padding loops in the storage and
 log decoders. [`All`](../internal/storeio/zerospan/span.go) accepts an
@@ -190,7 +190,7 @@ lengths, offsets, and boundary values:
 | Zero padding | `TestPaddingParity` in [zerospan](../internal/storeio/zerospan/span_test.go) |
 | Column batches | `TestSIMDVsScalarParity` in [columnbatch](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/simd_codec_test.go) |
 | Bitmaps and visible sums | `TestDenseParity` in `internal/bitmap`, `TestVisibleSumParity` in `internal/delta` |
-| PostgreSQL input | `TestPGInputSIMDScanMatchesNaive` and `TestByteaVectorParity` in `internal/pginput` |
+| PostgreSQL input | `TestPGInputSIMDScanMatchesNaive` and `TestByteaVectorParity` in `vibeexpr/pginput` |
 | Text folding and BM25 | `TestFoldASCIIWideParityAndZeroAllocs`, `TestBM25WideMatchesScalar` in `internal/tin` |
 | Token codes | `TestTokenEncodingScalarParity` in `internal/colbert` |
 | Graph targets and membership | `TestExpansionTails` in `graph`, `TestPacked` in `vibegraph/graphwalk` |

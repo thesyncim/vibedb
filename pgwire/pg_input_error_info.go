@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 // parsePGInputErrorInfoCancelable recognizes:
@@ -15,7 +15,7 @@ import (
 //	SELECT * FROM [pg_catalog.]pg_input_error_info('<value>', '<type>')
 //
 // and answers with PostgreSQL 18.6's 4-column diagnostic record using
-// internal/pginput validation.
+// vibeexpr/pginput validation.
 func parsePGInputErrorInfoCancelable(src string, check func() error) (fixedResult, bool, error) {
 	s := newScanner(src, check)
 	if !eqUpperASCII(s.word(), "SELECT") {

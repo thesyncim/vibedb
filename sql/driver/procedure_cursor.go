@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 // ProcedureCursors owns the portals in a single CALL. OPEN drains and

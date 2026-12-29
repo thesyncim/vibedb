@@ -8,9 +8,9 @@ import (
 	"github.com/thesyncim/vibedb/query"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 const triggerGuardDDL = `CREATE TRIGGER qty_guard BEFORE INSERT OR UPDATE ON items FOR EACH ROW EXECUTE FUNCTION check_qty()`

@@ -10,10 +10,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/orderedkey"

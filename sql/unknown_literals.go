@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 // InputError is a quoted literal or untyped parameter that is not valid input

@@ -1,6 +1,6 @@
 package sql
 
-import "github.com/thesyncim/vibedb/internal/pginput"
+import "github.com/thesyncim/vibeexpr/pginput"
 
 // parseScalarCase retains CASE as ordered control flow. In particular, it does
 // not normalize searched CASE to arithmetic or eager boolean expressions:

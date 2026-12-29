@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -168,7 +168,7 @@ func sqlFuncReturnExtKind(retType string) ext.Kind {
 	}
 }
 
-// makeSQLFuncExtLookup bridges internal/sqlfunc external function invocations
+// makeSQLFuncExtLookup bridges vibeexpr/sqlfunc external function invocations
 // (such as public.unaccent('public.unaccent', input_text)) to VibeDB's live
 // ext.Manager with 0 B/op, 0 allocs/op on warm calls.
 func makeSQLFuncExtLookup(extMgr *ext.Manager) sqlfunc.ExtLookupFunc {

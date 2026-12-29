@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 type cwFixture struct {

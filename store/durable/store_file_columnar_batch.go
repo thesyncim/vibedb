@@ -8,8 +8,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibemem/memlife"

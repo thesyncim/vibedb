@@ -5,8 +5,8 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
-	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibeexpr/sqldecimal"
 )
 

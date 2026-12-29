@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 const (

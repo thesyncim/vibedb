@@ -1,8 +1,8 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 func validStatementProgram(fn *sqlfunc.Trigger) bool {

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 // ReplicatedTriggerPrefix reserves the physical constraint namespace used

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 type spillSource struct {

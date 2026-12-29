@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 func TestIntervalArithUnit(t *testing.T) {

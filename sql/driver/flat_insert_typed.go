@@ -4,9 +4,9 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibeexpr/pginput"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/scanner"

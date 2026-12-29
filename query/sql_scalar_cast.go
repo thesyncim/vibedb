@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibeexpr/sqldecimal"
 	"github.com/thesyncim/vibeexpr/sqljson"
 	"github.com/thesyncim/vibejson"

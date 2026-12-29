@@ -3,8 +3,8 @@ package driver
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 func imageBinding(t testing.TB, body string, after bool, events ast.TriggerEvent) TriggerInfo {

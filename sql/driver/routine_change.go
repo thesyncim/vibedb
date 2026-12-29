@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 // ChangeTriggerFunction decides one CREATE or DROP of a trigger function whose

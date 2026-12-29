@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 // ProcedureHost runs the statements of a CALL as its invoker, on the engine

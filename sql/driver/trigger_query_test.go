@@ -5,9 +5,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 func prepareQueryTrigger(t testing.TB) *compiledCheckConstraint {

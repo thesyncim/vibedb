@@ -69,7 +69,7 @@ implementation:
 
 | Area | Packages |
 | --- | --- |
-| Encoding keys, names, and batches | `storekey`, `orderedkey`, `tablename`, `columnbatch`, `pginput` |
+| Encoding keys, names, and batches | `storekey`, `orderedkey`, `tablename`, `columnbatch` |
 | Storage and transaction time | `storemem`, `storeio`, `txnclock`, `hlc` |
 | Search expression parsing and fixtures | `tin`, `benchcorpus` |
 | Text, vector, and range indexing | `tin`, `pgfts`, `trgm`, `hnsw`, `sparsevec`, `colbert`, `hybrid`, `rangeidx` |
