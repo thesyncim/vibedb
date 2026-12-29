@@ -408,11 +408,10 @@ func TestCheckpointGroupWALBackedUnsupportedOpsAndOpenValidation(t *testing.T) {
 	}
 
 	// Unsupported legacy / certificate operations must return typed errors, never panic.
+	// Membership transition methods are now enabled for native WAL-backed groups,
+	// so bogus witnesses still fail with ErrCheckpointMembershipTransition.
 	auth := [32]byte{9}
 	witness := CheckpointMembershipWitness{Sequence: 1, Source: [32]byte{1}, Target: [32]byte{2}}
-	if _, err := group.PrepareMembershipTransition(members, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
-		t.Fatalf("PrepareMembershipTransition = %v, want ErrCheckpointMembershipTransition", err)
-	}
 	if err := group.ObserveMembershipTransition(witness, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
 		t.Fatalf("ObserveMembershipTransition = %v, want ErrCheckpointMembershipTransition", err)
 	}

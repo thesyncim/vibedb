@@ -197,25 +197,27 @@ func (g *CheckpointGroup) Seed(
 				readErr,
 			)
 		}
+		if g.walBacked {
+			return g.checkpointWALBackedLocked()
+		}
 		return g.checkpointLocked()
 	}
 	if g.applied != 0 || g.txn != 0 || g.foldedTxn.Load() != 0 ||
 		g.certApplied.Load() != 0 || g.certTxn.Load() != 0 {
 		return fmt.Errorf("%w: seed requires cut zero", ErrCheckpointGroupSequence)
 	}
-	// The seed member needs a one-entry DCSN/generation budget before building or
-	// staging its row. Clean undeclared journals remain exact no-ops during the
-	// mandatory final all-member checkpoint.
-	if err := owned.checkCheckpointMutation(1); err != nil {
-		return err
-	}
-	// Seed publishes and certifies one mutation before returning. Keep that final
-	// certificate generation available before building or appending the seed.
-	if err := g.requireCertificateSequenceBudgetLocked(1); err != nil {
-		return err
-	}
-	if _, _, _, _, err := g.markerAdmissionSnapshotLocked(1, false); err != nil {
-		return err
+	if !g.walBacked {
+		if err := owned.checkCheckpointMutation(1); err != nil {
+			return err
+		}
+		if err := g.requireCertificateSequenceBudgetLocked(1); err != nil {
+			return err
+		}
+		if _, _, _, _, err := g.markerAdmissionSnapshotLocked(1, false); err != nil {
+			return err
+		}
+	} else if g.rootVectorSequence > math.MaxUint64-2 {
+		return ErrCheckpointGroupSequence
 	}
 
 	wb := owned.newOwnedWriteBatch(1)
@@ -234,6 +236,15 @@ func (g *CheckpointGroup) Seed(
 	dirty := []NamedTable{{Name: member.Name, Table: owned}}
 	dirtyBatches := []*WriteBatch{wb}
 	batchIdx := writeBatchIndex{members: dirty, batches: dirtyBatches}
+	if g.walBacked {
+		if err := g.commitTransitionWALBackedLocked(1, applied, dirty, batchIdx, limits); err != nil {
+			return err
+		}
+		g.txn = 1
+		g.applied = applied
+		g.updates.Add(1)
+		return g.checkpointWALBackedLocked()
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		room, roomErr := g.markerRoomLocked(1)
 		if roomErr != nil {
@@ -348,6 +359,20 @@ type checkpointGroupUpdate struct {
 	consecutive  bool
 }
 
+func (g *CheckpointGroup) checkSeededUpdateLocked(update checkpointGroupUpdate) error {
+	if g.seedApplied <= 1 {
+		return nil
+	}
+	switch {
+	case g.txn == 0:
+		return fmt.Errorf("%w: seeded cut zero requires Seed", ErrCheckpointGroupSequence)
+	case g.txn == 1 && g.applied == g.seedApplied &&
+		(update.consecutive || update.lastApplied != g.seedApplied):
+		return fmt.Errorf("%w: seeded snapshot-base binding must remain at applied %d", ErrCheckpointGroupSequence, g.seedApplied)
+	}
+	return nil
+}
+
 func (g *CheckpointGroup) updateLocked(
 	update checkpointGroupUpdate,
 	members []NamedTable,
@@ -360,25 +385,8 @@ func (g *CheckpointGroup) updateLocked(
 	if g.walBacked {
 		return g.updateWALBackedLocked(update, members, limits, fn)
 	}
-	if g.seedApplied > 1 {
-		switch {
-		case g.txn == 0:
-			// The cut-zero certificate grants exactly one mutation authority:
-			// Seed must publish the committed state envelope. Letting an
-			// ordinary update consume txn 1 would strand or replace that proof.
-			return fmt.Errorf(
-				"%w: seeded cut zero requires Seed", ErrCheckpointGroupSequence,
-			)
-		case g.txn == 1 && g.applied == g.seedApplied &&
-			(update.consecutive || update.lastApplied != g.seedApplied):
-			// The first transition after Seed binds the immutable snapshot
-			// base at the imported cut. It cannot advance apply and thereby
-			// make an unbound child appear activation-complete.
-			return fmt.Errorf(
-				"%w: seeded snapshot-base binding must remain at applied %d",
-				ErrCheckpointGroupSequence, g.seedApplied,
-			)
-		}
+	if err := g.checkSeededUpdateLocked(update); err != nil {
+		return err
 	}
 	if err := g.validateCheckpointGroupUpdateSequence(update); err != nil {
 		return err

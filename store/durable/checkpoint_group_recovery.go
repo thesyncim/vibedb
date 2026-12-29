@@ -121,14 +121,8 @@ func openTablesWithCheckpointGroup(
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
 ) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	if options.WALBacked {
-		if seedPendingMember != "" || snapshotTarget || membershipAuthority != nil {
-			return nil, nil, nil, fmt.Errorf(
-				"%w: seeded or membership-transition recovery is not supported for WAL-backed checkpoint groups",
-				ErrCheckpointGroupSequence,
-			)
-		}
-		return OpenTablesWithWALBackedCheckpointGroup(
-			dir, txnOptions, requests, names, options,
+		return openTablesWithWALBackedCheckpointGroupWithMembership(
+			dir, txnOptions, requests, names, seedPendingMember, snapshotTarget, options, membershipAuthority,
 		)
 	}
 	if len(requests) != len(names) || len(requests) == 0 ||
@@ -173,7 +167,7 @@ func openTablesWithCheckpointGroup(
 				walOpts.WALBacked = true
 				walOpts.WALBackedAdoptExisting = true
 				return openTablesWithWALBackedCheckpointGroupWithMembership(
-					dir, txnOptions, requests, names, walOpts, membershipAuthority,
+					dir, txnOptions, requests, names, "", false, walOpts, membershipAuthority,
 				)
 			}
 		}

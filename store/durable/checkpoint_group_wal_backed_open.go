@@ -20,16 +20,18 @@ func (log *TxnLog) newWALBackedCheckpointGroup(
 	options CheckpointGroupOptions,
 	seed *CheckpointGroupSeed,
 ) (*CheckpointGroup, error) {
-	if seed != nil {
-		return nil, fmt.Errorf(
-			"%w: seeded activation is not supported for WAL-backed checkpoint groups",
-			ErrCheckpointGroupSequence,
-		)
-	}
 	adoptExisting := options.WALBackedAdoptExisting
 	ordered, err := options.orderedMembers(members)
 	if err != nil {
 		return nil, err
+	}
+	var seedApplied uint64
+	var seedState, seedMember [sha256.Size]byte
+	if seed != nil {
+		seedApplied, seedState, seedMember, err = prepareCheckpointGroupSeed(*seed, ordered)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if log == nil {
 		return nil, fmt.Errorf("%w: nil transaction log", ErrCheckpointGroupOwned)
@@ -76,12 +78,23 @@ func (log *TxnLog) newWALBackedCheckpointGroup(
 		log.fenceCheckpointGroupActivationLocked(order, err)
 		return nil, err
 	}
+	var witnessed map[*Table]struct{}
+	if seed != nil {
+		witnessed = make(map[*Table]struct{}, len(seed.Images))
+		for _, image := range seed.Images {
+			if image.Table.Generation() != image.Generation {
+				return nil, ErrCheckpointGroupSeedChanged
+			}
+			witnessed[image.Table] = struct{}{}
+		}
+	}
 	for i := range ordered {
 		member := &ordered[i]
 		if err := options.checkMemberLane(member.name, member.collection); err != nil {
 			return nil, err
 		}
-		if member.collection.Len() != 0 && (!adoptExisting || member.collection != options.BootstrapTable) {
+		_, imported := witnessed[member.collection]
+		if member.collection.Len() != 0 && !imported && (!adoptExisting || member.collection != options.BootstrapTable) {
 			return nil, fmt.Errorf(
 				"%w: missing root vector beside non-empty member %q",
 				ErrCheckpointGroupCorrupt, member.name,
@@ -156,6 +169,9 @@ func (log *TxnLog) newWALBackedCheckpointGroup(
 		walGroupID:           groupID,
 		walLineage:           lineage,
 		rootVectorSequence:   selected.Sequence,
+		seedApplied:          seedApplied,
+		seedState:            seedState,
+		seedMember:           seedMember,
 	}
 	group.rebuildNameIndex()
 	group.publishOwnershipLocked(order)
@@ -175,7 +191,7 @@ func OpenTablesWithWALBackedCheckpointGroup(
 	options CheckpointGroupOptions,
 ) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	return openTablesWithWALBackedCheckpointGroupWithMembership(
-		dir, txnOptions, requests, names, options, nil,
+		dir, txnOptions, requests, names, "", false, options, nil,
 	)
 }
 
@@ -209,6 +225,8 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 	txnOptions TxnLogOptions,
 	requests []TransactionTableOpen,
 	names []string,
+	seedPendingMember string,
+	snapshotTarget bool,
 	options CheckpointGroupOptions,
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
 ) ([]*Table, *TxnLog, *CheckpointGroup, error) {
@@ -217,6 +235,9 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		return nil, nil, nil, fmt.Errorf(
 			"%w: checkpoint request/name membership", ErrTxnTable,
 		)
+	}
+	if seedPendingMember != "" && !slices.Contains(names, seedPendingMember) {
+		return nil, nil, nil, fmt.Errorf("%w: seed member %q is outside fixed membership", ErrTxnTable, seedPendingMember)
 	}
 	options.WALBacked = true
 	options, err := options.normalized()
@@ -241,7 +262,7 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
 	rvPath := filepath.Join(log.dir, ExactRootVectorFilename)
-	state, err := openWALBackedRootVectorState(log, rvPath, requests, names, options, membershipAuthority)
+	state, err := openWALBackedRootVectorState(log, rvPath, requests, names, snapshotTarget, options, membershipAuthority)
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
@@ -336,6 +357,7 @@ func openWALBackedRootVectorState(
 	rvPath string,
 	requests []TransactionTableOpen,
 	names []string,
+	snapshotTarget bool,
 	options CheckpointGroupOptions,
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
 ) (walBackedOpenState, error) {
@@ -356,6 +378,9 @@ func openWALBackedRootVectorState(
 	if err != nil {
 		return fail(err)
 	}
+	if snapshotTarget && vector.Cut.Applied <= 1 {
+		return fail(ErrCheckpointGroupSeedChanged)
+	}
 	if options.WALBackedGroupID != ([sha256.Size]byte{}) && options.WALBackedGroupID != vector.Cut.GroupID {
 		return fail(fmt.Errorf("%w: WAL-backed group ID mismatch", storeio.ErrRootVectorIdentity))
 	}
@@ -363,9 +388,6 @@ func openWALBackedRootVectorState(
 		return fail(fmt.Errorf("%w: WAL-backed lineage mismatch", storeio.ErrRootVectorIdentity))
 	}
 	if !options.WALBackedAdoptExisting {
-		if membershipAuthority != nil {
-			return fail(ErrCheckpointMembershipTransition)
-		}
 		for i := range requests {
 			if requests[i].Options.Durability != DurabilityBufferedVisible ||
 				requests[i].Options.RecoveryJournal ||

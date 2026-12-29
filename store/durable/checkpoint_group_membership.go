@@ -124,9 +124,6 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked && !g.opts.WALBackedAdoptExisting {
-		return ErrCheckpointMembershipTransition
-	}
 	sourceCert := g.certificateLocked()
 	if g.walBacked {
 		sourceCert = g.walBackedCertificateLocked()
@@ -155,9 +152,6 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	authorization [sha256.Size]byte,
 ) (CheckpointMembershipWitness, error) {
 	if g == nil || authorization == ([sha256.Size]byte{}) {
-		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
-	}
-	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
 	ordered, err := g.opts.orderedMembers(target)
@@ -261,7 +255,7 @@ func (owner *CheckpointGroup) buildMembershipCertificate(
 	}
 	for i, member := range target {
 		journalInvalid := member.collection == nil ||
-			(member.collection.journal == nil && !(owner != nil && owner.walBacked && owner.opts.WALBackedAdoptExisting)) ||
+			(member.collection.journal == nil && !(owner != nil && owner.walBacked)) ||
 			(member.collection.journal != nil && member.collection.journal.Cursor() != 0)
 		if member.collection == nil || member.collection.file == nil ||
 			member.collection.closed || member.collection.Generation() == 0 ||
