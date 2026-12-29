@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
+	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -172,6 +173,7 @@ type recursiveSQLDefinitionPlan struct {
 	relativeAnchorBase int
 	absoluteAnchorBase int
 	absoluteTermBase   int
+	stopAfterRows      int
 }
 
 func planRecursiveSQLDefinitions(
@@ -247,9 +249,65 @@ func planRecursiveSQLDefinitions(
 			relativeAnchorBase: recursive.Anchor.ParamBase,
 			absoluteAnchorBase: anchorBase,
 			absoluteTermBase:   termBase,
+			stopAfterRows:      -1,
 		})
 	}
+	if stopAfter := recursiveSQLOuterStopAfterRows(tree, plans); stopAfter >= 0 {
+		plans[0].stopAfterRows = stopAfter
+	}
 	return plans, nil
+}
+
+// recursiveSQLOuterStopAfterRows returns the exact number of rows needed from a
+// sole top-level recursive CTE when an outer LIMIT (plus optional OFFSET) can
+// stop the breadth-first fixpoint without changing output rows or order.
+func recursiveSQLOuterStopAfterRows(
+	tree *sqlast.SelectStmt,
+	plans []recursiveSQLDefinitionPlan,
+) int {
+	if tree == nil || tree.Set != nil || tree.With == nil ||
+		len(tree.With.CTEs) != 1 || len(plans) != 1 {
+		return -1
+	}
+	if len(tree.From) != 1 ||
+		tree.From[0].Kind != sqlast.RelationCTE ||
+		tree.From[0].Query != plans[0].authored {
+		return -1
+	}
+	if tree.Where != nil || len(tree.GroupBy) != 0 || tree.Having != nil ||
+		tree.Distinct || len(tree.Windows) != 0 || len(tree.OrderBy) != 0 ||
+		len(tree.DistinctOnExprs()) != 0 {
+		return -1
+	}
+	for i := range tree.Columns {
+		col := &tree.Columns[i]
+		if col.Agg != sqlast.AggNone || col.Window != nil || col.Scalar != nil {
+			return -1
+		}
+	}
+	limit, ok := parseNonNegativeLiteralInt(tree.Limit)
+	if !ok {
+		return -1
+	}
+	if tree.Offset == nil {
+		return limit
+	}
+	offset, ok := parseNonNegativeLiteralInt(tree.Offset)
+	if !ok || offset > math.MaxInt-limit {
+		return -1
+	}
+	return offset + limit
+}
+
+func parseNonNegativeLiteralInt(op *sqlast.Operand) (int, bool) {
+	if op == nil || op.Kind != sqlast.OperandNumber {
+		return 0, false
+	}
+	n, err := strconv.Atoi(op.Text)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // Pos returns the first stable source position available for a SELECT. Keeping

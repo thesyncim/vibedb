@@ -304,9 +304,10 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		return ref, p.errHere("a table name may not be empty")
 	}
 	headTok := p.tok
-	ref.Name = p.internToken(p.tok)
+	rawName := p.internToken(headTok)
+	ref.Name = rawName
 	p.advance()
-	defaultAlias := ref.Name
+	defaultAlias := rawName
 	qualified := p.tok.kind == tokDot
 	if qualified {
 		var schemaPrefix string
@@ -339,14 +340,17 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		if p.tok.text == "" {
 			return ref, p.errHere("a catalog table name may not be empty")
 		}
-		tableName := p.internToken(p.tok)
+		tableTok := p.tok
+		tableName := p.internToken(tableTok)
 		p.advance()
 		if isPublic {
-			ref.Name = tableName
+			ref.Name = p.internTableToken(tableTok)
 		} else {
-			ref.Name = p.qualifiedName(schemaPrefix, tableName, schemaPrefix != "pg_temp")
+			ref.Name = p.qualifiedName(schemaPrefix, tableName, tableTok.kind == tokIdent)
 		}
 		defaultAlias = tableName
+	} else if headTok.kind == tokIdent && p.activeCTEs.lookup(rawName) == nil {
+		ref.Name = p.internTableToken(headTok)
 	}
 	alias, err := p.parseTableAlias()
 	if err != nil {
@@ -368,12 +372,13 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 }
 
 func (p *Parser) finishPlainTableName(ref TableRef, head token) (TableRef, error) {
-	ref.Name = p.internToken(head)
+	defaultAlias := p.internToken(head)
+	ref.Name = p.internTableToken(head)
 	alias, err := p.parseTableAlias()
 	if err != nil {
 		return ref, err
 	}
-	ref.Alias, ref.HasAlias = ref.Name, alias != ""
+	ref.Alias, ref.HasAlias = defaultAlias, alias != ""
 	if alias != "" {
 		ref.Alias = alias
 	}

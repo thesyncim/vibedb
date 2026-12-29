@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // The catalog writer lease protects the file. Alternate page-aligned slots
@@ -50,6 +52,12 @@ func (f *FileStore) LoadJobs(ctx context.Context) ([]byte, error) {
 	// Inspectors can retain strings beyond the next two commits.
 	return bytes.Clone(f.current), nil
 }
+
+// fileDataSync honors pageio.EffectiveWALSyncMethod (fsync on Darwin by
+// default instead of os.File.Sync's unconditional F_FULLFSYNC) and matches
+// catalog_persist.go, catalog_fs_unix.go, and internal/storeio.
+var fileDataSync = pageio.DataSync
+
 func (f *FileStore) open(ctx context.Context, create bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -76,7 +84,7 @@ func (f *FileStore) open(ctx context.Context, create bool) error {
 		// Persist the directory entry once, before acknowledging any commits.
 		parent, err := os.Open(filepath.Dir(f.Path))
 		if err == nil {
-			err = errors.Join(parent.Sync(), parent.Close())
+			err = errors.Join(fileDataSync(parent), parent.Close())
 		}
 		f.fault = err
 		return err
@@ -262,7 +270,7 @@ func (f *FileStore) write(buf []byte) error {
 	}
 	_, err := f.file.WriteAt(buf, int64(target*slotSize))
 	if err == nil {
-		err = f.file.Sync()
+		err = fileDataSync(f.file)
 	}
 	if err != nil {
 		f.fault = err

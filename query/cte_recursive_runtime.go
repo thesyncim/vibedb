@@ -257,6 +257,7 @@ type RecursiveCTEDescriptor struct {
 	materialize   RecursiveCTEMaterialization
 	limits        recursiveFixpointOptions
 	configuredMax int64
+	stopAfterRows int
 }
 
 // PrepareRecursiveCTEDescriptor validates stable arity and snapshots output
@@ -326,6 +327,7 @@ func prepareRecursiveCTEDescriptor(
 		name: strings.Clone(name), anchor: anchor, recursive: recursive,
 		union: union, materialize: materialization, limits: options,
 		configuredMax: options.maxBytes,
+		stopAfterRows: -1,
 		columns:       make([]string, len(anchorColumns)),
 	}
 	for ordinal := range descriptor.columns {
@@ -546,7 +548,7 @@ func (r *RecursiveCTERuntime) execute(
 		MaxBytes:      descriptor.limits.maxBytes,
 		Cancel:        options.Cancel,
 	}
-	fixpoint, runErr := r.fixpoint.Run(&r.program, fixpointOptions)
+	fixpoint, runErr := r.fixpoint.run(&r.program, fixpointOptions, descriptor.stopAfterRows)
 	if runErr != nil {
 		frameLimited := r.program.frameLimited
 		frameBaseBytes := r.program.frameBaseBytes

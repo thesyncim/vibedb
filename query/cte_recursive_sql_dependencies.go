@@ -135,6 +135,7 @@ func prepareRecursiveSQLDefinition(
 	if err != nil {
 		return prepared, err
 	}
+	prepared.descriptor.stopAfterRows = plan.stopAfterRows
 	prepared.base = prepared.anchorStmt.Table()
 	if prepared.base == "" {
 		if source, ok := recursiveSQLPhysicalSource(plan.anchor, plan.anchor, 0); ok {

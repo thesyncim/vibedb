@@ -216,26 +216,31 @@ func (s *session) finishExtendedBatch() error {
 	// this Sync's answer wait only when there is something to overlap it
 	// with, so the fallback for the single-connection case stays exactly the
 	// immediate answer it always was.
+	// Only defer flushing this Sync's ReadyForQuery when another complete
+	// Sync, Flush, or Terminate frame is already buffered in s.r. Deferring
+	// merely because *any* message (such as a follow-up Parse/Bind/Execute
+	// sent before \getresults) is buffered deadlocks clients that block
+	// waiting for ReadyForQuery of the earlier \syncpipeline before sending
+	// the next Sync.
 	if len(s.directPending) == 0 {
 		s.writeReadyForQuery()
-		// Coalesce pipelined Sync responses into one write syscall when another
-		// complete frontend message is already sitting unread in the read buffer.
-		if s.r.hasCompleteMessage() && s.w.available() >= 256 && !s.failed {
+		if s.r.hasBufferedSyncOrFlush() && s.w.available() >= 256 && !s.failed {
 			return nil
 		}
 		return s.flush()
 	}
-	if s.r.buffered() == 0 {
+	if !s.r.hasBufferedSyncOrFlush() {
 		if err := s.drainDirectPending(); err != nil {
 			return err
 		}
 		s.writeReadyForQuery()
 		return s.flush()
 	}
-	// More is already buffered: let the read loop reach it instead of
-	// draining now, and queue this Sync's own ReadyForQuery in the same
-	// submission-ordered queue as everything already pending, so it still
-	// answers in the right place once something does drain.
+	// Another Sync/Flush/Terminate is already buffered: let the read loop
+	// reach it instead of draining now, and queue this Sync's own
+	// ReadyForQuery in the same submission-ordered queue as everything
+	// already pending, so it still answers in the right place once something
+	// does drain.
 	s.directPending = append(s.directPending, pendingDirectExec{kind: pendingDirectReadyForQuery, txStatus: s.transactionStatus()})
 	return nil
 }

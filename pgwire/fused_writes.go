@@ -461,7 +461,7 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 	}
 	s.r.pending += run.used
 	s.r.received += int64(run.used)
-	return true, s.replyWrites(&run, s.r.hasCompleteMessage() && s.w.available() >= 256)
+	return true, s.replyWrites(&run, s.r.hasBufferedSyncOrFlush() && s.w.available() >= 256)
 }
 
 // tryShapedWrite answers the simple Query text if a plan of its shape writes
