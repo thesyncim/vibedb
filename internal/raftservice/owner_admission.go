@@ -194,6 +194,34 @@ func (owner *Owner) takeReply(slot *ownerReplySlot, pooled bool) (ownerReply, er
 	return reply, reply.err
 }
 
+func (owner *Owner) awaitProposalDelivery(
+	ctx context.Context,
+	slot *ownerReplySlot,
+	delivery *proposalDelivery,
+	pooled bool,
+) (ownerReply, error) {
+	select {
+	case <-slot.done:
+		return owner.takeReply(slot, pooled)
+	default:
+	}
+	select {
+	case <-slot.done:
+		return owner.takeReply(slot, pooled)
+	case <-ctx.Done():
+		if delivery.state.CompareAndSwap(proposalDeliveryPending, proposalDeliveryAbandoned) {
+			return ownerReply{}, errors.Join(ErrOutcomeUnknown, context.Cause(ctx))
+		}
+		// Owner won the handoff CAS and publishes to the buffered channel
+		// immediately afterward. This receive cannot wait on Raft or storage.
+		reply := slot.recv()
+		if pooled {
+			owner.releaseReplySlot(slot)
+		}
+		return reply, reply.err
+	}
+}
+
 // enqueueProposal borrows one pooled ownerReplySlot along with its embedded
 // proposalDelivery so steady-state writes avoid a separate heap allocation.
 // The slot is returned on every exit path except when cancellation wins the
@@ -214,26 +242,7 @@ func (owner *Owner) enqueueProposal(ctx context.Context, request ownerRequest) (
 		owner.releaseReplySlot(slot)
 		return ownerReply{}, err
 	}
-	select {
-	case <-slot.done:
-		return owner.takeReply(slot, true)
-	default:
-	}
-	select {
-	case <-slot.done:
-		return owner.takeReply(slot, true)
-	case <-ctx.Done():
-		if slot.delivery.state.CompareAndSwap(
-			proposalDeliveryPending, proposalDeliveryAbandoned,
-		) {
-			return ownerReply{}, errors.Join(ErrOutcomeUnknown, context.Cause(ctx))
-		}
-		// Owner won the handoff CAS and publishes to the buffered channel
-		// immediately afterward. This receive cannot wait on Raft or storage.
-		reply := slot.recv()
-		owner.releaseReplySlot(slot)
-		return reply, reply.err
-	}
+	return owner.awaitProposalDelivery(ctx, slot, &slot.delivery, true)
 }
 
 func (owner *Owner) enqueue(ctx context.Context, request ownerRequest) (ownerReply, error) {
@@ -276,6 +285,9 @@ func (owner *Owner) enqueue(ctx context.Context, request ownerRequest) (ownerRep
 			}
 			return reply, reply.err
 		}
+	}
+	if request.delivery != nil {
+		return owner.awaitProposalDelivery(ctx, request.reply, request.delivery, pooled)
 	}
 	select {
 	case <-request.reply.done:

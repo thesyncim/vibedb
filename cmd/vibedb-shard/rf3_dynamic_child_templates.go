@@ -182,7 +182,7 @@ func (catalog *rf3DynamicChildTemplateCatalog) Publish(preparation splitcontroll
 	}
 	defer operationRoot.Close()
 	base := "child-" + strconv.Itoa(int(preparation.Child()))
-	if err = writeRF3RootAtomic(operationRoot, base+".tmp", base+".template", raw); err != nil {
+	if err = writeRF3RootAtomicWithSync(operationRoot, base+".tmp", base+".template", raw, catalog.syncDirectory); err != nil {
 		return rf3SplitChildResources{}, err
 	}
 	catalog.failed = false

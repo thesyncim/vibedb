@@ -532,7 +532,8 @@ func (owner *Owner) enqueueSchemaCommand(
 		(fence == (ServingFence{}) && group == (raftmember.GroupKey{})) {
 		return ownerReply{}, ErrInvalidOwner
 	}
-	owned := append([]byte(nil), command...)
+	owned := make([]byte, len(command))
+	copy(owned, command)
 	req := ownerRequest{
 		kind: kind, group: group, fence: fence,
 		data: owned, bytes: int64(len(owned)),

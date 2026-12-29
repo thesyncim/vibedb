@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibetin/pgfts"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 type ftsTestDoc struct {
@@ -545,7 +545,7 @@ func TestGatewayDistributedFTSEdgeCases(t *testing.T) {
 		{
 			name:     "SelectStarWithScoreOnly",
 			sql:      `SELECT *, SCORE() FROM docs WHERE body ==> 'quantum' ORDER BY SCORE() DESC LIMIT 5`,
-			scoreCol: 1,
+			scoreCol: 3,
 		},
 		{
 			name:     "FetchFirstWithOrderBy",

@@ -7,13 +7,13 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibetin/pgfts"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 const ftsNoDocID = tin.DocID(math.MaxUint64)
@@ -216,14 +216,23 @@ func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 //
 // On warm reads, pure-term queries execute Block-Max WAND directly against the
 // shard's cached sealed tin.Index without rebuilding an index over resp.Rows.
+func resolveFTSCol(col int32, numCols int) (int, bool) {
+	idx := int(col)
+	if idx < 0 {
+		idx += numCols
+	}
+	return idx, idx >= 0 && idx < numCols
+}
+
 func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) *ShardResponse {
 	cfg := &req.FTSGlobalScore
 	numCols := len(resp.Columns)
-	if int(cfg.TextCol) >= numCols {
+	textCol, ok := resolveFTSCol(cfg.TextCol, numCols)
+	if !ok {
 		return NewErrorResponse(ErrorMalformedRequest, "shardservice: FTS text column out of range")
 	}
 	for _, sc := range cfg.ScoreCols {
-		if int(sc) >= numCols {
+		if _, ok := resolveFTSCol(sc, numCols); !ok {
 			return NewErrorResponse(ErrorMalformedRequest, "shardservice: FTS score column out of range")
 		}
 	}
@@ -233,7 +242,6 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 	}
 
 	n := resp.Rows.Len()
-	textCol := int(cfg.TextCol)
 	if n == 0 {
 		if cfg.StripTextCol {
 			c.fts.colsBuf = removeColumnAtInto(c.fts.colsBuf, resp.Columns, textCol)
@@ -306,8 +314,9 @@ func (c *shardConn) scoreFTSRows(req *ShardRequest, resp *ShardResponse, scores 
 	if cfg.OrderByScore && !cfg.ScoreAsc && cfg.TopK > 0 && uint64(len(scores)) > uint64(cfg.TopK) {
 		wantK = int(cfg.TopK)
 	}
-	cells := resp.Rows.Column(int(cfg.TextCol))
-	entry := c.server.ftsCache.matchSQL(req.SQL, resp.Columns[cfg.TextCol].Name)
+	textCol, _ := resolveFTSCol(cfg.TextCol, len(resp.Columns))
+	cells := resp.Rows.Column(textCol)
+	entry := c.server.ftsCache.matchSQL(req.SQL, resp.Columns[textCol].Name)
 	if entry != nil && entry.textToDoc != nil {
 		q, err := entry.ix.ParseTINQL(cfg.Query)
 		if err != nil {
@@ -479,11 +488,13 @@ func (c *shardConn) finishFTSRows(resp *ShardResponse, cfg *FTSGlobalScoreReques
 		}
 		c.fts.spelledBuf = spelled
 		for _, col := range cfg.ScoreCols {
-			resp.Rows.SetColumn(int(col), cells)
+			if idx, ok := resolveFTSCol(col, len(resp.Columns)); ok {
+				resp.Rows.SetColumn(idx, cells)
+			}
 		}
 	}
 	if cfg.StripTextCol {
-		textCol := int(cfg.TextCol)
+		textCol, _ := resolveFTSCol(cfg.TextCol, len(resp.Columns))
 		c.fts.colsBuf = removeColumnAtInto(c.fts.colsBuf, resp.Columns, textCol)
 		resp.Columns = c.fts.colsBuf
 		resp.Rows = resp.Rows.DropColumn(textCol)

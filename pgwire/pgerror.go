@@ -721,7 +721,7 @@ func asPGErrorIn(err error, src string) *pgError {
 		}
 	}
 	e := asPGErrorAcyclic(err)
-	if errors.Is(err, query.ErrScalarDivisionByZero) {
+	if e.code == sqlstateDivisionByZero {
 		return e
 	}
 	var diagnosticPosition interface{ SQLPosition() (int, bool) }

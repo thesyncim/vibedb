@@ -215,11 +215,11 @@ func (r FTSGlobalScoreRequest) canonical() bool {
 	if len(r.GlobalStats) > maxFrameBody || len(r.Query) > maxFrameBody || !utf8.ValidString(r.Query) {
 		return false
 	}
-	if r.TextCol < 0 || len(r.ScoreCols) > maxColumns {
+	if r.TextCol < -maxColumns || len(r.ScoreCols) > maxColumns {
 		return false
 	}
 	for _, c := range r.ScoreCols {
-		if c < 0 {
+		if c < -maxColumns {
 			return false
 		}
 	}

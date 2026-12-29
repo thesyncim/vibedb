@@ -444,17 +444,11 @@ func stampFrameLen(frame []byte, tag byte, totalLen int) {
 }
 
 func writeFullChecked(w io.Writer, p []byte) error {
-	for len(p) > 0 {
-		n, err := w.Write(p)
-		if err != nil {
-			return err
-		}
-		if n <= 0 || n > len(p) {
-			return io.ErrShortWrite
-		}
-		p = p[n:]
+	n, err := w.Write(p)
+	if err == nil && n != len(p) {
+		return io.ErrShortWrite
 	}
-	return nil
+	return err
 }
 
 func writeBuffersChecked(w io.Writer, buffers net.Buffers, totalLen int) error {
