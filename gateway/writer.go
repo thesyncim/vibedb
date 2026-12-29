@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibemem/memlife"
@@ -219,7 +219,7 @@ func (p *PreparedPlan) BindWrite(args []any) (*BoundWritePlan, error) {
 func (p *PreparedPlan) bindWriteIntoWithScratch(
 	args []any,
 	bound *BoundWritePlan,
-	scratch *sqldriver.ConstraintBindScratch,
+	scratch *clusterdriver.ConstraintBindScratch,
 ) error {
 	return p.bindWriteIntoWithScratchMode(args, bound, scratch, false)
 }
@@ -227,7 +227,7 @@ func (p *PreparedPlan) bindWriteIntoWithScratch(
 func (p *PreparedPlan) bindWriteAppendWithScratch(
 	args []any,
 	bound *BoundWritePlan,
-	scratch *sqldriver.ConstraintBindScratch,
+	scratch *clusterdriver.ConstraintBindScratch,
 ) error {
 	return p.bindWriteIntoWithScratchMode(args, bound, scratch, true)
 }
@@ -235,7 +235,7 @@ func (p *PreparedPlan) bindWriteAppendWithScratch(
 func (p *PreparedPlan) bindWriteIntoWithScratchMode(
 	args []any,
 	bound *BoundWritePlan,
-	scratch *sqldriver.ConstraintBindScratch,
+	scratch *clusterdriver.ConstraintBindScratch,
 	appendScratch bool,
 ) error {
 	if p == nil || p.manifest == nil || bound == nil {

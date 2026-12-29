@@ -2,13 +2,39 @@ package driver
 
 import (
 	"bytes"
+	sqldriver "database/sql/driver"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+)
+
+// Sentinel errors returned by optional cluster write routing. Kept untagged in
+// sql/driver so standalone and norepl builds share identical sentinel values
+// without importing clusterdriver or internal/repldriver.
+var (
+	ErrCrossShardWrite   = errors.New("vibedb: cross-shard write unsupported")
+	ErrShardKeyImmutable = errors.New("vibedb: shard key is immutable")
+	ErrScatterWrite      = errors.New("vibedb: write does not resolve to a single shard")
+	ErrShardKeyNotLocal  = errors.New("vibedb: unique or primary key does not contain every shard-key column")
+)
+
+type driverReadCut interface {
+	FullOwnership() bool
+	OwnsKey(relation uint16, key []byte) bool
+}
+
+type driverRelationID = uint16
+
+const (
+	driverSystemTableName            = clusterSystemTableName
+	driverTransitionCaptureTableName = clusterTransitionCaptureTableName
 )
 
 // Cluster extension keys stored as opaque json.RawMessage slots on catalogFile.
@@ -74,7 +100,85 @@ type CatalogHost interface {
 	TableCount() int
 	ViewCount() int
 	TableMeta(name string) (*tableMeta, bool)
+	LookupTableMeta(name string) (TableMetaHost, bool)
 	EnsureObjectMaps()
+}
+
+// ClusterRouting abstracts compiled table placement routing behind the
+// ClusterSeam boundary without exposing internal/repldriver types to sql/driver.
+type ClusterRouting interface {
+	Binding(table string) *PlacementBinding
+	ValidatePlacementLocality(table string, primaryKeys []string) error
+	ValidateUniqueIndexLocality(table, index string, paths []string) error
+	ValidateOpenedSchema(host DriverHost) error
+}
+
+// PlacementBinding wraps an opaque compiled table placement binding owned by
+// the registered ClusterSeam implementation.
+type PlacementBinding struct {
+	raw any
+}
+
+// NewPlacementBinding wraps a seam-owned placement binding handle.
+func NewPlacementBinding(raw any) *PlacementBinding {
+	if raw == nil {
+		return nil
+	}
+	return &PlacementBinding{raw: raw}
+}
+
+// Raw returns the underlying seam-owned placement binding handle.
+func (b *PlacementBinding) Raw() any {
+	if b == nil {
+		return nil
+	}
+	return b.raw
+}
+
+// InsertPreflight carries reusable scratch state for single-shard INSERT
+// preflight routing without per-row allocations.
+type InsertPreflight struct {
+	Text  []byte
+	State any
+}
+
+// Add checks that document routes to the same shard as prior rows in s.
+func (s *InsertPreflight) Add(binding *PlacementBinding, document []byte, row int) error {
+	if binding == nil || binding.raw == nil {
+		return nil
+	}
+	rs := currentRoutingSeam()
+	if rs == nil {
+		return nil
+	}
+	return rs.AddPreflight(binding.raw, s, document, row)
+}
+
+// RoutingSeam implements optional single-shard write routing and locality
+// checks for a registered ClusterSeam.
+type RoutingSeam interface {
+	AddPreflight(binding any, state *InsertPreflight, document []byte, row int) error
+	CheckUpsertShardKeyImmutable(host ConnHost, binding any, current, replacement []byte) error
+	RouteUpdateInto(host ConnHost, binding any, statement *query.DMLStatement, args []any, document, text []byte) ([]byte, error)
+	RouteDelete(host ConnHost, binding any, statement *query.DMLStatement, args []any) error
+}
+
+// ConnHost exposes the narrow per-connection state needed by cluster routing,
+// point execution, and read reuse hooks without leaking *conn.
+type ConnHost interface {
+	ClusterRouterRaw() any
+	SetClusterRouter(router any)
+	PointRaw() []byte
+	SetPointRaw(buf []byte)
+	SetDirectWritesFenced(fenced bool)
+	ResetForReadReuse() error
+}
+
+// TxHost exposes the narrow transaction boundary needed by replicated apply
+// and distributed transaction hooks without leaking *tx.
+type TxHost interface {
+	RefusesWrites() bool
+	Finish()
 }
 
 // DriverHost exposes the narrow standalone database lifecycle, locking, and
@@ -86,6 +190,8 @@ type DriverHost interface {
 	RUnlock()
 	ClusterState() any
 	SetClusterState(state any)
+	ClusterRouting() ClusterRouting
+	SetClusterRouting(routing ClusterRouting)
 	Catalog() CatalogHost
 	Path() string
 	DataDir() string
@@ -96,9 +202,15 @@ type DriverHost interface {
 	TableCount() int
 	TableDurable(name string) *durable.Table
 	ValidateReplicatedCatalog() error
+	EnsureDataDir() error
+	DirectorySync(path string) error
 	PersistCatalogLocked() (bool, error)
+	SettleCatalogLocked() error
+	StoragePathInUseLocked(path string) bool
+	TablePathForMeta(meta *tableMeta) string
 	NextTableSchemaRevLocked() uint64
 	AdvanceLayoutEpochLocked()
+	Close() error
 }
 
 // ConnectorHost exposes the narrow dbConnector ownership and exclusivity
@@ -116,11 +228,15 @@ type ConnectorHost interface {
 }
 
 // ClusterSeam connects standalone sql/driver to an optional cluster and
-// replication implementation (repldriver in PR 3). It contains zero mutable
+// replication implementation (clusterdriver). It contains zero mutable
 // exported fields.
 type ClusterSeam interface {
 	Enabled() bool
 	Codec() ClusterCodec
+	Routing() RoutingSeam
+	MigrateCatalogFormat(catalog CatalogHost) (int, error)
+	SystemTableName() string
+	TransitionCaptureTableName() string
 	ValidateDatabase(host DriverHost) error
 	HasReplicatedBinding(catalog CatalogHost) bool
 	HasActiveApply(host DriverHost) bool
@@ -130,6 +246,12 @@ type ClusterSeam interface {
 // activeClusterSeam is intentionally unexported so the package exposes zero
 // mutable exported fields or variables.
 var activeClusterSeam atomic.Pointer[ClusterSeam]
+
+// RegisterClusterSeam installs the optional cluster and replication seam
+// implementation. Passing nil restores standalone no-op behavior.
+func RegisterClusterSeam(seam ClusterSeam) {
+	registerClusterSeam(seam)
+}
 
 func registerClusterSeam(seam ClusterSeam) {
 	if seam == nil {
@@ -153,6 +275,31 @@ func currentClusterCodec() ClusterCodec {
 		return nil
 	}
 	return seam.Codec()
+}
+
+func currentRoutingSeam() RoutingSeam {
+	seam := currentClusterSeam()
+	if seam == nil {
+		return nil
+	}
+	return seam.Routing()
+}
+
+// OpenConnectorWithSetup opens a standalone database connector at dsn and runs
+// setup against its DriverHost before returning the connector. On setup error,
+// the connector is closed before returning.
+func OpenConnectorWithSetup(dsn string, setup func(DriverHost) error) (sqldriver.Connector, error) {
+	connector, err := openConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if setup != nil {
+		if err := setup(connector.db.driverHost()); err != nil {
+			_ = connector.Close()
+			return nil, err
+		}
+	}
+	return connector, nil
 }
 
 // catalogHost adapts *catalogFile to CatalogHost.
@@ -238,6 +385,75 @@ func (h catalogHost) TableMeta(name string) (*tableMeta, bool) {
 		return nil, false
 	}
 	return h.c.Tables.find(name)
+}
+
+func (h catalogHost) LookupTableMeta(name string) (TableMetaHost, bool) {
+	if h.c == nil {
+		return nil, false
+	}
+	meta, ok := h.c.Tables.find(name)
+	if !ok {
+		return nil, false
+	}
+	return tableMetaHost{m: meta}, true
+}
+
+type tableMetaHost struct {
+	m *tableMeta
+}
+
+func (h tableMetaHost) PrimaryKeyPaths() []string {
+	if h.m == nil {
+		return nil
+	}
+	return h.m.primaryKeyPaths()
+}
+
+func (h tableMetaHost) Indexes() []IndexMetaView {
+	if h.m == nil || len(h.m.Indexes) == 0 {
+		return nil
+	}
+	out := make([]IndexMetaView, len(h.m.Indexes))
+	for i, idx := range h.m.Indexes {
+		out[i] = IndexMetaView{Name: idx.Name, Paths: idx.Paths, Unique: idx.Unique}
+	}
+	return out
+}
+
+func (h tableMetaHost) HasChecks() bool   { return h.m != nil && len(h.m.Checks) != 0 }
+func (h tableMetaHost) HasTriggers() bool { return h.m != nil && len(h.m.Triggers) != 0 }
+func (h tableMetaHost) IsColumnar() bool  { return h.m != nil && h.m.Columnar }
+func (h tableMetaHost) ReplicatedDigest() [32]byte {
+	if h.m == nil {
+		return [32]byte{}
+	}
+	return h.m.replicatedDigest()
+}
+
+// migrateFormatOnOpen delegates to the registered ClusterSeam, falling back
+// to standalone v1.0 -> v1.1 validation when no seam is registered.
+func (c *catalogFile) migrateFormatOnOpen() (int, error) {
+	if seam := currentClusterSeam(); seam != nil {
+		return seam.MigrateCatalogFormat(c.catalogHost())
+	}
+	if c == nil {
+		return 0, fmt.Errorf("vibedb: nil catalog")
+	}
+	steps := 0
+	switch c.FormatVersion {
+	case "", "1.0":
+		steps = 1
+	case "1.1":
+	default:
+		return 0, fmt.Errorf("invalid catalog format_version %q", c.FormatVersion)
+	}
+	if steps > 0 {
+		c.ensureObjectMaps()
+		if !c.hasReplicatedShardStore() && !c.hasShardStore() {
+			c.FormatVersion = "1.1"
+		}
+	}
+	return steps, nil
 }
 
 func (h catalogHost) EnsureObjectMaps() {
@@ -479,11 +695,36 @@ func (h databaseHost) TableDurable(name string) *durable.Table {
 	}
 	return t.collection
 }
+func (h databaseHost) ClusterRouting() ClusterRouting {
+	return h.d.clusterRoutingState().inner
+}
+func (h databaseHost) SetClusterRouting(routing ClusterRouting) {
+	if routing == nil {
+		h.d.setClusterRoutingState(nil)
+		return
+	}
+	h.d.setClusterRoutingState(&clusterRouting{inner: routing})
+}
 func (h databaseHost) ValidateReplicatedCatalog() error {
 	return h.d.validateReplicatedCatalog()
 }
+func (h databaseHost) EnsureDataDir() error {
+	return h.d.ensureDataDir()
+}
+func (h databaseHost) DirectorySync(path string) error {
+	return h.d.directorySync(path)
+}
 func (h databaseHost) PersistCatalogLocked() (bool, error) {
 	return h.d.persistCatalogLocked()
+}
+func (h databaseHost) SettleCatalogLocked() error {
+	return h.d.settleCatalogLocked()
+}
+func (h databaseHost) StoragePathInUseLocked(path string) bool {
+	return h.d.storagePathInUseLocked(path)
+}
+func (h databaseHost) TablePathForMeta(meta *tableMeta) string {
+	return h.d.tablePathForMeta(meta)
 }
 func (h databaseHost) NextTableSchemaRevLocked() uint64 {
 	return h.d.nextTableSchemaRevLocked()
@@ -491,6 +732,31 @@ func (h databaseHost) NextTableSchemaRevLocked() uint64 {
 func (h databaseHost) AdvanceLayoutEpochLocked() {
 	h.d.advanceLayoutEpochLocked()
 }
+func (h databaseHost) Close() error {
+	return h.d.close()
+}
+
+type connHost struct {
+	c *conn
+}
+
+func (c *conn) connHost() ConnHost { return connHost{c: c} }
+
+func (h connHost) ClusterRouterRaw() any        { return h.c.clusterRouterRaw() }
+func (h connHost) SetClusterRouter(router any)  { h.c.setClusterRouter(router) }
+func (h connHost) PointRaw() []byte             { return h.c.pointRaw }
+func (h connHost) SetPointRaw(buf []byte)       { h.c.pointRaw = buf }
+func (h connHost) SetDirectWritesFenced(v bool) { h.c.setDirectWritesFenced(v) }
+func (h connHost) ResetForReadReuse() error     { return h.c.resetForReadReuse() }
+
+type txHost struct {
+	t *tx
+}
+
+func (t *tx) txHost() TxHost { return txHost{t: t} }
+
+func (h txHost) RefusesWrites() bool { return h.t.refusesWrites() }
+func (h txHost) Finish()             { h.t.finish() }
 
 // connectorHost adapts *dbConnector to ConnectorHost.
 type connectorHost struct {
@@ -960,9 +1226,131 @@ func (c *conn) releaseClusterState() {
 	cs.connMu.Unlock()
 }
 
+type (
+	placementBinding     = PlacementBinding
+	insertPreflightState = InsertPreflight
+)
+
+type clusterRouting struct {
+	inner ClusterRouting
+}
+
+func (r *clusterRouting) Binding(table string) *placementBinding {
+	if r == nil || r.inner == nil {
+		return nil
+	}
+	return r.inner.Binding(table)
+}
+
+func (r *clusterRouting) ValidatePlacementLocality(table string, primaryKeys []string) error {
+	if r == nil || r.inner == nil {
+		return nil
+	}
+	return r.inner.ValidatePlacementLocality(table, primaryKeys)
+}
+
+func (r *clusterRouting) ValidateUniqueIndexLocality(table, index string, paths []string) error {
+	if r == nil || r.inner == nil {
+		return nil
+	}
+	return r.inner.ValidateUniqueIndexLocality(table, index, paths)
+}
+
+func (c *conn) clusterBinding(table string) *placementBinding {
+	if c == nil || c.db == nil {
+		return nil
+	}
+	return c.db.clusterRoutingState().Binding(table)
+}
+
+func (c *conn) routeInsertSeedsWithBinding(binding *placementBinding, seeds []seedDocument) error {
+	if binding == nil || binding.raw == nil {
+		return nil
+	}
+	rs := currentRoutingSeam()
+	if rs == nil {
+		return nil
+	}
+	s := &c.routePreflight
+	s.Text = c.pointRaw[:0]
+	var err error
+	for i := range seeds {
+		if err = rs.AddPreflight(binding.raw, s, seeds[i].document, i); err != nil {
+			break
+		}
+	}
+	c.pointRaw = s.Text[:0]
+	return err
+}
+
+func (c *conn) routeInsertStagedWithBinding(binding *placementBinding, staged []stagedTxMutation) error {
+	if binding == nil || binding.raw == nil {
+		return nil
+	}
+	rs := currentRoutingSeam()
+	if rs == nil {
+		return nil
+	}
+	s := &c.routePreflight
+	s.Text = c.pointRaw[:0]
+	var err error
+	for i := range staged {
+		if err = rs.AddPreflight(binding.raw, s, staged[i].document, i); err != nil {
+			break
+		}
+	}
+	c.pointRaw = s.Text[:0]
+	return err
+}
+
+func (c *conn) checkUpsertShardKeyImmutable(table string, current, replacement []byte) error {
+	binding := c.clusterBinding(table)
+	if binding == nil || binding.raw == nil {
+		return nil
+	}
+	rs := currentRoutingSeam()
+	if rs == nil {
+		return nil
+	}
+	return rs.CheckUpsertShardKeyImmutable(c.connHost(), binding.raw, current, replacement)
+}
+
+func (c *conn) routeUpdate(statement *query.DMLStatement, args []any, document []byte) error {
+	text, err := c.routeUpdateInto(statement, args, document, c.pointRaw[:0])
+	c.pointRaw = text[:0]
+	return err
+}
+
+func (c *conn) routeUpdateInto(statement *query.DMLStatement, args []any, document, text []byte) ([]byte, error) {
+	binding := c.clusterBinding(statement.Table())
+	if binding == nil || binding.raw == nil {
+		return text, nil
+	}
+	rs := currentRoutingSeam()
+	if rs == nil {
+		return text, nil
+	}
+	return rs.RouteUpdateInto(c.connHost(), binding.raw, statement, args, document, text)
+}
+
+func (c *conn) routeDelete(statement *query.DMLStatement, args []any) error {
+	binding := c.clusterBinding(statement.Table())
+	if binding == nil || binding.raw == nil {
+		return nil
+	}
+	rs := currentRoutingSeam()
+	if rs == nil {
+		return nil
+	}
+	return rs.RouteDelete(c.connHost(), binding.raw, statement, args)
+}
+
 // Compile-time interface assertions.
 var (
 	_ CatalogHost   = catalogHost{}
+	_ TableMetaHost = tableMetaHost{}
 	_ DriverHost    = databaseHost{}
 	_ ConnectorHost = connectorHost{}
+	_ ConnHost      = connHost{}
+	_ TxHost        = txHost{}
 )

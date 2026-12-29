@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -181,7 +182,7 @@ type replicatedSQLPlanWorkspace struct {
 	strArgsBuf        []string
 	boundWrites       []BoundWritePlan
 	statements        []replicatedSQLBoundStatement
-	bindScratch       sqldriver.ConstraintBindScratch
+	bindScratch       clusterdriver.ConstraintBindScratch
 	insertLayout      query.InsertFlatLayout
 	insertPlan        sqldriver.FlatInsertPlan
 	insertTape        []vibejson.IndexEntry

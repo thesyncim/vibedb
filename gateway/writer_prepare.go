@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -242,7 +243,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 	plan.manifest = manifest
 	plan.params = stmt.Params()
 	if hasWhere {
-		plan.constraints = sqldriver.CompileConstraintProgram(placement.Columns, where)
+		plan.constraints = clusterdriver.CompileConstraintProgram(placement.Columns, where)
 	}
 
 	// Compile the shard-key pointers once per plan: whole-document inserts and

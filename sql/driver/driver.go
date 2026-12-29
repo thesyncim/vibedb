@@ -333,6 +333,7 @@ type conn struct {
 	pointDocs             store.Segment
 	pointSource           query.ValidatedRawSource
 	pointRaw              []byte
+	routePreflight        InsertPreflight
 	pointKeyRaw           []byte
 	pointKeyEnds          []int
 	pointKeys             []string

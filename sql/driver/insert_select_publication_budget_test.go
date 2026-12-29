@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
@@ -334,9 +335,10 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 
 func TestPlacedInsertStreamingRoutingIsAtomicAndZeroAllocation(t *testing.T) {
 	binding, router, same, diff := twoShardFixture(t)
-	native := distribution.NewNativeMapperWithBucketBits(binding.Spec.Arity, binding.Spec.EffectiveBucketBits())
-	binding.Mapper = native
-	binding.Native = native
+	rb := binding.Raw().(*repldriver.PlacementBinding)
+	native := distribution.NewNativeMapperWithBucketBits(rb.Spec.Arity, rb.Spec.EffectiveBucketBits())
+	rb.Mapper = native
+	rb.Native = native
 	sameDocs := [][]byte{doc(t, same[0]), doc(t, same[1])}
 	seeds := []seedDocument{
 		{key: "a", document: sameDocs[0]},
@@ -434,18 +436,19 @@ func TestPlacedInsertStreamingRoutingIsAtomicAndZeroAllocation(t *testing.T) {
 
 func TestDocumentShardKeyCompositeEscapesKeepStableScratchAliases(t *testing.T) {
 	binding := publicationRoutingBinding(t)
-	binding.Placement.Columns = []string{"/first", "/second"}
-	binding.Spec.Arity = 2
-	binding.Pointers = make([]vibejson.CompiledPointer, 2)
-	for i, pointer := range binding.Placement.Columns {
+	rb := binding.Raw().(*repldriver.PlacementBinding)
+	rb.Placement.Columns = []string{"/first", "/second"}
+	rb.Spec.Arity = 2
+	rb.Pointers = make([]vibejson.CompiledPointer, 2)
+	for i, pointer := range rb.Placement.Columns {
 		compiled, err := vibejson.CompilePointer(pointer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		binding.Pointers[i] = compiled
+		rb.Pointers[i] = compiled
 	}
-	binding.Native = distribution.NewNativeMapper(2)
-	binding.Mapper = binding.Native
+	rb.Native = distribution.NewNativeMapper(2)
+	rb.Mapper = rb.Native
 	document := []byte(`{"first":"alpha\u002dbeta","second":"gamma\u002ddelta"}`)
 	var scalarScratch [distribution.KeyspaceWidth]distribution.Scalar
 	key, text, err := documentShardKey(
@@ -454,11 +457,11 @@ func TestDocumentShardKeyCompositeEscapesKeepStableScratchAliases(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := binding.Native.PointFor(key)
+	got, err := rb.Native.PointFor(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := binding.Native.PointFor([]distribution.Scalar{
+	want, err := rb.Native.PointFor([]distribution.Scalar{
 		distribution.NewString("alpha-beta"),
 		distribution.NewString("gamma-delta"),
 	})
@@ -777,7 +780,7 @@ func publicationRoutingBinding(tb testing.TB) *placementBinding {
 		tb.Fatal(err)
 	}
 	native := distribution.NewNativeMapper(1)
-	return &placementBinding{
+	return NewPlacementBinding(&repldriver.PlacementBinding{
 		Placement: distribution.TablePlacement{
 			Table: "t", Distribution: "publication", Columns: []string{"/tenant_id"},
 		},
@@ -789,5 +792,5 @@ func publicationRoutingBinding(tb testing.TB) *placementBinding {
 		Native:   native,
 		Manifest: manifest,
 		Pointers: []vibejson.CompiledPointer{pointer},
-	}
+	})
 }

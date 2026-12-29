@@ -1,17 +1,16 @@
-//go:build !norepl
-
-package driver
+package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-// Type aliases and thin forwarders backed by internal/repldriver.
+// Type aliases and forwarders backed by internal/repldriver.
 type (
-	clusterRouting        = repldriver.ClusterRouting
-	placementBinding      = repldriver.PlacementBinding
-	insertPreflightState  = repldriver.InsertPreflightState
+	ClusterConfig         = repldriver.ClusterConfig
+	ClusterRouting        = repldriver.ClusterRouting
+	PlacementBinding      = repldriver.PlacementBinding
+	InsertPreflightState  = repldriver.InsertPreflightState
 	ConstraintProgram     = repldriver.ConstraintProgram
 	ConstraintBindScratch = repldriver.ConstraintBindScratch
 )
@@ -21,13 +20,15 @@ func CompileConstraintProgram(placementColumns []string, where *sqlast.Expr) *Co
 	return repldriver.CompileConstraintProgram(placementColumns, where)
 }
 
-func newClusterRouting(cfg repldriver.ClusterConfig) (*clusterRouting, error) {
+// NewClusterRouting validates and compiles cfg into a ClusterRouting table map.
+func NewClusterRouting(cfg ClusterConfig) (*ClusterRouting, error) {
 	return repldriver.NewClusterRouting(cfg)
 }
 
-func documentShardKey(
+// DocumentShardKey extracts the shard key scalars for binding from document.
+func DocumentShardKey(
 	document []byte,
-	binding *placementBinding,
+	binding *PlacementBinding,
 	dst []repldriver.Scalar,
 	textScratch []byte,
 ) ([]repldriver.Scalar, []byte, error) {
