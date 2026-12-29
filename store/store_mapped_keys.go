@@ -335,6 +335,13 @@ const (
 
 func storeMappedKeyFingerprint(hash uint64) byte { return byte(hash>>57) + 1 }
 
+// matchSWAR8 marks candidate lanes with the high bit of each byte. A
+// borrow can also mark the lane after a match. The first match is exact.
+func matchSWAR8(w uint64, tag byte) uint64 {
+	v := w ^ (storeMappedKeyLo * uint64(tag))
+	return (v - storeMappedKeyLo) &^ v & storeMappedKeyHi
+}
+
 func storeMappedKeyHasEmpty(word uint64) bool {
 	return (word-storeMappedKeyLo)&^word&storeMappedKeyHi != 0
 }

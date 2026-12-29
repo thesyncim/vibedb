@@ -77,6 +77,14 @@ func storeDocumentTemplateEligible(index vibejson.Index) bool {
 
 // storeDocumentTemplateHash is only a routing fingerprint. Admission always
 // calls storeDocumentTemplateEqual, including exact key spelling comparison.
+func storeMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
 func storeDocumentTemplateHash(index vibejson.Index) uint64 {
 	h := uint64(0x9e3779b97f4a7c15) ^ uint64(len(index.Entries))*0xbf58476d1ce4e5b9
 	for i := range index.Entries {
