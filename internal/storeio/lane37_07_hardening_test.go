@@ -53,7 +53,7 @@ func TestBWV1BetweenAcrossElidedPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenBWV1View: %v", err)
 	}
-	if col.firstDiff == 0 {
+	if col.FirstDiffBank() == 0 {
 		t.Fatalf("expected elided prefix (firstDiff > 0)")
 	}
 	cases := []struct {

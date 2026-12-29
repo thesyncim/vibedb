@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/backupimage"
+	"github.com/thesyncim/vibecodec/backupimage"
 )
 
 func TestExportPublishedArtifactBKI1AndZeroAllocs(t *testing.T) {

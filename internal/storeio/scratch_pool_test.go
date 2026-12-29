@@ -52,18 +52,6 @@ func TestStoreScratchRetention(t *testing.T) {
 			t.Fatal("unexpected BP128 scratch retention")
 		}
 	})
-	t.Run("rANS", func(t *testing.T) {
-		sc := RANSScratch{
-			revStream: make([]uint16, ransPoolMaxScratch+1),
-			work:      make([]byte, 128),
-			trial:     make([]byte, ransPoolMaxScratch+1),
-			cand:      make([]byte, ransPoolMaxScratch+1),
-		}
-		sc.resetForPool()
-		if sc.revStream != nil || sc.cand != nil || sc.trial != nil || len(sc.work) != 0 || cap(sc.work) != 128 {
-			t.Fatal("unexpected rANS scratch retention")
-		}
-	})
 }
 
 func TestRawStreamViewReleasesStructuralTail(t *testing.T) {

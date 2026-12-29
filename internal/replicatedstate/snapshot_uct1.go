@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibecodec/codec"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

@@ -703,7 +703,7 @@ deterministically across independent `Host` instances.
   - Stream discriminators: `"VBSREQ\x00\x00"` (request) and `"VBSRES\x00\x00"`
     (72-byte response header; status `1` Chunk, `2` Complete, `3` Busy,
     `4` Refused).
-  - **`BKI1`** ([`internal/backupimage/stream.go`](../../internal/backupimage/stream.go)):
+  - **`BKI1`** ([`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go)):
     24-byte LE stream header (`"BKI1"`, `ver=1`, chunk shift `12..22`,
     default `64 KiB`), 12-byte chunk headers (`chunkFlagLZ4 = 0x01`) + 4-byte
     CRC32C, and 36-byte EOF trailer (`chunkCount(u64) | totalRawBytes(u64) | totalRawCRC(u32) | trailerCRC(u32)`).
@@ -782,6 +782,6 @@ validated against `replicatedFrameByteBudget` before allocation;
 | `VDRF` Raft transport, TLS & enrollment | [`internal/rafttransport/frame.go`](../../internal/rafttransport/frame.go), [`stream.go`](../../internal/rafttransport/stream.go), [`identity.go`](../../internal/rafttransport/identity.go), [`enrollment_control.go`](../../internal/rafttransport/enrollment_control.go) |
 | `VDBGATE` internal build preface | [`internal/buildgate/preface.go`](../../internal/buildgate/preface.go) (`AppendPreface`, `OpenPreface`) |
 | Multi-Raft scheduler | [`internal/multiraft/host.go`](../../internal/multiraft/host.go) (`Host`, `ExecutionLanes`) |
-| `VBSNAP`, `VBSREQ`, `BKI1` snapshot transfer | [`internal/snapshottransfer/descriptor.go`](../../internal/snapshottransfer/descriptor.go), [`service.go`](../../internal/snapshottransfer/service.go), [`bki1_wire.go`](../../internal/snapshottransfer/bki1_wire.go), [`internal/backupimage/stream.go`](../../internal/backupimage/stream.go) |
+| `VBSNAP`, `VBSREQ`, `BKI1` snapshot transfer | [`internal/snapshottransfer/descriptor.go`](../../internal/snapshottransfer/descriptor.go), [`service.go`](../../internal/snapshottransfer/service.go), [`bki1_wire.go`](../../internal/snapshottransfer/bki1_wire.go), [`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go) |
 | `VBSPREQ` / `VBSPRES` split artifact stream | [`internal/splitartifact/protocol.go`](../../internal/splitartifact/protocol.go) |
 | Shared shard RPC framing & lanes | [`shardservice/wire_frame_shared.go`](../../shardservice/wire_frame_shared.go), [`shardservice/codec_lanes.go`](../../shardservice/codec_lanes.go) |

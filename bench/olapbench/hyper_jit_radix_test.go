@@ -5,8 +5,8 @@ import (
 	"runtime/debug"
 	"testing"
 
+	"github.com/thesyncim/vibecodec/pipe"
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/pipe"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
