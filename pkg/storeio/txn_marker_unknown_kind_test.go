@@ -7,6 +7,12 @@ import (
 	"testing"
 )
 
+const txnMarkerRecordMagic = uint32(0x524d5456)
+
+func checkedTxnRetirementPaddedSize() (int, bool) {
+	return checkedRecoveryPadRaw(TxnMarkerMinSectorSize, TxnMarkerRecordPrefixSize+TxnMarkerRecordTrailerSize)
+}
+
 func TestOpenTxnMarkerRejectsAuthenticatedUnknownKinds(t *testing.T) {
 	targets := testTxnTableRefs(2)
 	decision := wireEdgeTxnDecisionWithSequence(t, 1, 1, targets)

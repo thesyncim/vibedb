@@ -78,7 +78,7 @@ func (m *TxnMarker) ImagePosition() MarkerPosition {
 	if m == nil {
 		return MarkerPosition{}
 	}
-	return MarkerPosition{m.header, txnMarkerRegionStart + m.cursor, m.nextSequence}
+	return MarkerPosition{m.Header(), m.RegionOffset(), m.NextSequence()}
 }
 
 func (m *TxnMarker) AppendImage(d *ImageDelta, base MarkerPosition) error {
@@ -86,22 +86,22 @@ func (m *TxnMarker) AppendImage(d *ImageDelta, base MarkerPosition) error {
 	if base == end {
 		return nil
 	}
-	if m == nil || len(m.writeBuf) != 0 || base.Offset >= end.Offset {
+	if m == nil || m.HasBufferedWrites() || base.Offset >= end.Offset {
 		return ErrJournalGap
 	}
 	var size uint64
 	if base.Offset == 0 {
-		size = txnMarkerRegionStart + m.header.Capacity
+		size = txnMarkerRegionStart + m.Header().Capacity
 	} else if base.Header != end.Header {
 		return ErrJournalGap
 	}
 	start := len(*d) + 21 + len("txn.vtm")
-	if err := d.add(m.file, "txn.vtm", base.Offset, size, end.Offset-base.Offset); err != nil {
+	if err := d.add(m.File(), "txn.vtm", base.Offset, size, end.Offset-base.Offset); err != nil {
 		return err
 	}
 	if base.Offset == 0 {
 		start += txnMarkerRegionStart
-		base.Sequence = m.header.BaseSequence + 1
+		base.Sequence = m.Header().BaseSequence + 1
 	}
 	var refs [TxnMarkerMaxTables]TxnTableRef
 	for b := (*d)[start:]; len(b) > 0; {

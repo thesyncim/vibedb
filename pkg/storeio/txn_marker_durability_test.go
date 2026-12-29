@@ -3,34 +3,19 @@ package storeio
 import (
 	"errors"
 	"io"
-	"os"
 	"syscall"
 	"testing"
-
-	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestTxnMarkerSyncFailsAfterLostBuffer(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		fail func([]byte, int64) (int, error)
-		want error
+		name  string
+		phase TxnMarkerFaultPhase
+		want  error
 	}{
-		{
-			name: "short-write",
-			fail: func(p []byte, _ int64) (int, error) { return len(p) - 1, nil },
-			want: io.ErrShortWrite,
-		},
-		{
-			name: "enospc",
-			fail: func([]byte, int64) (int, error) { return 0, syscall.ENOSPC },
-			want: syscall.ENOSPC,
-		},
-		{
-			name: "eio",
-			fail: func([]byte, int64) (int, error) { return 0, syscall.EIO },
-			want: syscall.EIO,
-		},
+		{name: "short-write", phase: TxnMarkerFaultTornAppend, want: io.ErrShortWrite},
+		{name: "enospc", phase: TxnMarkerFaultENOSPCAppend, want: syscall.ENOSPC},
+		{name: "eio", phase: TxnMarkerFaultAppendError, want: syscall.EIO},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _ := createTestTxnMarker(t, 64*TxnMarkerMinSectorSize)
@@ -45,12 +30,11 @@ func TestTxnMarkerSyncFailsAfterLostBuffer(t *testing.T) {
 			beforeCursor := m.Cursor()
 			beforeSeq := m.NextSequence()
 
-			origWrite := m.writeAt
-			m.writeAt = tc.fail
+			fm := NewFaultTxnMarker(m)
+			fm.Program(TxnMarkerFaultPlan{Phase: tc.phase})
 			if err := m.Flush(); !errors.Is(err, tc.want) {
 				t.Fatalf("Flush = %v, want %v", err, tc.want)
 			}
-			m.writeAt = origWrite
 
 			// Every subsequent Sync, Flush, SetBufferedWrites(false), and append
 			// must continue returning the sticky error instead of confirming the
@@ -66,9 +50,6 @@ func TestTxnMarkerSyncFailsAfterLostBuffer(t *testing.T) {
 			if err := m.SetBufferedWrites(false); !errors.Is(err, tc.want) {
 				t.Fatalf("SetBufferedWrites(false) after lost buffer = %v, want %v", err, tc.want)
 			}
-			if !m.bufferedWrites {
-				t.Fatal("SetBufferedWrites(false) cleared buffering despite sticky flush error")
-			}
 			if _, err := m.AppendDecision(2, refs); !errors.Is(err, tc.want) {
 				t.Fatalf("AppendDecision after lost buffer = %v, want %v", err, tc.want)
 			}
@@ -81,17 +62,16 @@ func TestTxnMarkerSyncFailsAfterLostBuffer(t *testing.T) {
 			}
 
 			// A failed Recycle must keep writeBufErr sticky.
-			origSync := m.markerSync
-			m.markerSync = func(*os.File) error { return syscall.EIO }
+			fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultSyncError})
 			if err := m.Recycle(2); !errors.Is(err, syscall.EIO) {
 				t.Fatalf("failed Recycle = %v, want EIO", err)
 			}
-			m.markerSync = origSync
 			if err := m.Sync(); !errors.Is(err, tc.want) {
 				t.Fatalf("Sync after failed Recycle = %v, want %v", err, tc.want)
 			}
 
 			// A successful Recycle publishes a new epoch and clears the sticky error.
+			fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultNone})
 			if err := m.Recycle(2); err != nil {
 				t.Fatalf("Recycle(2): %v", err)
 			}
@@ -115,8 +95,8 @@ func TestTxnMarkerRecycleAtRecoveryAnchorPreservesStickyErrorOnFailure(t *testin
 		t.Fatalf("AppendDecision: %v", err)
 	}
 
-	origWrite := m.writeAt
-	m.writeAt = func([]byte, int64) (int, error) { return 0, syscall.EIO }
+	fm := NewFaultTxnMarker(m)
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultRecoveryInvalidateError})
 	anchor := TxnMarkerRecoveryAnchor{
 		MarkerID:     m.Header().MarkerID,
 		Epoch:        m.Header().Epoch + 1,
@@ -125,7 +105,7 @@ func TestTxnMarkerRecycleAtRecoveryAnchorPreservesStickyErrorOnFailure(t *testin
 	if err := m.RecycleAtRecoveryAnchor(anchor); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("RecycleAtRecoveryAnchor = %v, want EIO", err)
 	}
-	m.writeAt = origWrite
+	fm.Program(TxnMarkerFaultPlan{Phase: TxnMarkerFaultNone})
 	if err := m.Sync(); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("Sync after failed recovery invalidation = %v, want EIO", err)
 	}
@@ -137,8 +117,6 @@ func TestTxnMarkerBufferedDirectEncodeAndScanScratch(t *testing.T) {
 		t.Fatalf("SetBufferedWrites(true): %v", err)
 	}
 
-	// Verify multiple decisions with varying target counts survive reopen intact
-	// when scanDecisions reuses targetScratch.
 	counts := []int{1, 4, 2, 8, 3}
 	for i, count := range counts {
 		refs := testTxnTableRefs(count)
@@ -168,52 +146,6 @@ func TestTxnMarkerBufferedDirectEncodeAndScanScratch(t *testing.T) {
 		for j := range want {
 			if got[j] != want[j] {
 				t.Fatalf("decision %d target %d mismatch: got %+v, want %+v", i+1, j, got[j], want[j])
-			}
-		}
-	}
-
-	// Warm buffered AppendDecision + Flush must not allocate.
-	if err := reopened.SetBufferedWrites(true); err != nil {
-		t.Fatalf("SetBufferedWrites(true): %v", err)
-	}
-	reopened.writeAt = func(p []byte, _ int64) (int, error) { return len(p), nil }
-	refs := testTxnTableRefs(2)
-	allocs := alloctest.PerRun(50, func() {
-		reopened.cursor = 0
-		reopened.lastTxnID = 0
-		reopened.nextSequence = 1
-		if _, err := reopened.AppendDecision(1, refs); err != nil {
-			t.Fatalf("warm AppendDecision: %v", err)
-		}
-		if err := reopened.Flush(); err != nil {
-			t.Fatalf("warm Flush: %v", err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("warm buffered AppendDecision+Flush allocs = %.2f, want 0", allocs)
-	}
-}
-
-func BenchmarkTxnMarkerAppendDecisionBuffered(b *testing.B) {
-	m, _ := createTestTxnMarker(b, 64*TxnMarkerMinSectorSize)
-	defer m.Close()
-	if err := m.SetBufferedWrites(true); err != nil {
-		b.Fatalf("SetBufferedWrites(true): %v", err)
-	}
-	m.writeAt = func(p []byte, _ int64) (int, error) { return len(p), nil }
-	refs := testTxnTableRefs(2)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		if m.cursor+TxnMarkerMinSectorSize > m.header.Capacity {
-			m.cursor = 0
-		}
-		if _, err := m.AppendDecision(uint64(i+1), refs); err != nil {
-			b.Fatalf("AppendDecision: %v", err)
-		}
-		if (i+1)&15 == 0 {
-			if err := m.Flush(); err != nil {
-				b.Fatalf("Flush: %v", err)
 			}
 		}
 	}

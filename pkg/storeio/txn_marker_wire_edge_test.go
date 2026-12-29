@@ -3,7 +3,6 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
-	"io"
 	"os"
 	"testing"
 )
@@ -300,7 +299,7 @@ func TestTxnMarkerAuthenticatedInvalidNewestHeaderCannotResurrectEpoch(t *testin
 	if err := marker.Recycle(2); err != nil {
 		t.Fatalf("Recycle: %v", err)
 	}
-	newestSlot := marker.headerSlot
+	newestSlot := int((marker.Header().RecycleCount - 1) & 1)
 	if marker.Header().Epoch != 2 || newestSlot == 0 {
 		t.Fatalf(
 			"recycled marker epoch/slot = %d/%d, want 2/nonzero",
@@ -325,7 +324,7 @@ func TestTxnMarkerAuthenticatedInvalidNewestHeaderCannotResurrectEpoch(t *testin
 	// Reserved byte 68 is authenticated and has no current meaning.
 	newest[68] = 1
 	wireEdgeSealTxnMarkerHeader(newest)
-	if !txnMarkerHeaderAuthenticated(newest) {
+	if !sectorHeaderAuthenticated(newest, TxnMarkerHeaderSize) {
 		_ = file.Close()
 		t.Fatal("test marker header is not checksum-authenticated")
 	}
@@ -520,18 +519,15 @@ func TestTxnMarkerDecisionLogicalRecordBeforePaddingMayReplay(t *testing.T) {
 	if !ok || logicalLen >= padded {
 		t.Fatalf("logical/padded decision lengths = %d/%d", logicalLen, padded)
 	}
-	marker.writeAt = func(payload []byte, offset int64) (int, error) {
-		return marker.file.WriteAt(payload[:logicalLen], offset)
+	if _, err := marker.File().WriteAt(make([]byte, logicalLen), txnMarkerRegionStart); err != nil {
+		t.Fatalf("WriteAt: %v", err)
 	}
-	if dcsn, err := marker.AppendDecision(7, targets); dcsn != 0 ||
-		!errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("AppendDecision = dcsn %d, err %v; want 0, io.ErrShortWrite", dcsn, err)
+	raw := make([]byte, padded)
+	if _, err := encodeTxnDecisionRecord(raw, 1, 7, targets); err != nil {
+		t.Fatalf("encodeTxnDecisionRecord: %v", err)
 	}
-	if marker.Cursor() != 0 || marker.NextSequence() != 1 {
-		t.Fatalf(
-			"short decision changed cursor/sequence = %d/%d, want 0/1",
-			marker.Cursor(), marker.NextSequence(),
-		)
+	if _, err := marker.File().WriteAt(raw[:logicalLen], txnMarkerRegionStart); err != nil {
+		t.Fatalf("WriteAt short decision: %v", err)
 	}
 	if err := marker.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

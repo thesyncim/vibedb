@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibekit/txnmarker"
 	"golang.org/x/sys/unix"
 )
 
@@ -326,16 +327,17 @@ func TestSealedSidecarsRejectPostSyncEOFChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		total := int64(txnMarkerRegionStart + capacity)
-		strictAllocationDataSync = func(file *os.File) error {
+		restoreTxnSync := txnmarker.SetStrictAllocationDataSync(func(file *os.File) error {
 			if err := productionSync(file); err != nil {
 				return err
 			}
 			return file.Truncate(total + 1)
-		}
+		})
+		defer restoreTxnSync()
 		if _, _, err := OpenTxnMarker(path, TxnMarkerOptions{Capacity: capacity, SealedCapacity: true}); !errors.Is(err, ErrSealedCapacityMismatch) {
 			t.Fatalf("post-sync marker EOF change = %v, want mismatch", err)
 		}
-		strictAllocationDataSync = productionSync
+		restoreTxnSync()
 	})
 }
 
