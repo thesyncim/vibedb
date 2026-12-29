@@ -11,8 +11,6 @@ import (
 	"encoding/binary"
 
 	"github.com/cespare/xxhash/v2"
-
-	"github.com/thesyncim/vibedb/distribution"
 )
 
 // validateVindexScalar enforces the closed placement scalar rules matching
@@ -25,17 +23,17 @@ import (
 //     value. Fractional and out-of-range numbers are rejected.
 //
 // Provenance: ALGO-VITESS-XXHASH-001.
-func validateVindexScalar(v distribution.Scalar) error {
+func validateVindexScalar(v Scalar) error {
 	switch v.Kind() {
-	case distribution.KindString:
+	case KindString:
 		return nil
-	case distribution.KindNumber:
+	case KindNumber:
 		spelling, _ := v.NumberSpelling()
 		var scratch [maxDecimalASCIIBytes]byte
 		_, err := integerDecimalASCIIInto(scratch[:0], spelling)
 		return err
 	default:
-		return &distribution.ShardValueError{Reason: "value is not a supported placement scalar"}
+		return &ShardValueError{Reason: "value is not a supported placement scalar"}
 	}
 }
 
@@ -43,31 +41,31 @@ func validateVindexScalar(v distribution.Scalar) error {
 // little-endian 8-byte encoding of xxhash Sum64 over the value's upstream input
 // serialization, seed 0. It is byte-for-byte identical to Vitess's vXXHash over
 // sqltypes.Value.ToBytes().
-func xxhashPoint(v distribution.Scalar) (distribution.KeyspacePoint, error) {
+func xxhashPoint(v Scalar) (KeyspacePoint, error) {
 	switch v.Kind() {
-	case distribution.KindString:
+	case KindString:
 		s, _ := v.StringValue()
-		var p distribution.KeyspacePoint
+		var p KeyspacePoint
 		binary.LittleEndian.PutUint64(p[:], xxhash.Sum64String(s))
 		return p, nil
-	case distribution.KindNumber:
+	case KindNumber:
 		spelling, _ := v.NumberSpelling()
 		var scratch [maxDecimalASCIIBytes]byte
 		dec, err := integerDecimalASCIIInto(scratch[:0], spelling)
 		if err != nil {
-			return distribution.KeyspacePoint{}, err
+			return KeyspacePoint{}, err
 		}
 		return xxhashPointFromBytes(dec), nil
 	default:
-		return distribution.KeyspacePoint{}, &distribution.ShardValueError{Reason: "value is not a supported placement scalar"}
+		return KeyspacePoint{}, &ShardValueError{Reason: "value is not a supported placement scalar"}
 	}
 }
 
 // xxhashPointFromBytes frames the raw hash of already-serialized input bytes.
 //
 // Provenance: ALGO-VITESS-XXHASH-001.
-func xxhashPointFromBytes(b []byte) distribution.KeyspacePoint {
-	var p distribution.KeyspacePoint
+func xxhashPointFromBytes(b []byte) KeyspacePoint {
+	var p KeyspacePoint
 	binary.LittleEndian.PutUint64(p[:], xxhash.Sum64(b))
 	return p
 }
@@ -90,8 +88,8 @@ const expCap = 1 << 30
 // the admitted domain [-2^63, 2^64-1] and appends its minimal decimal ASCII
 // form into dst[:0]: no sign for zero (negative zero included), no leading zero,
 // no leading plus. Fractional and out-of-range numbers are rejected with a typed
-// *distribution.ShardValueError. spelling is a JSON number literal already
-// validated by distribution.NewNumber, but this function re-parses defensively
+// *ShardValueError. spelling is a JSON number literal already
+// validated by NewNumber, but this function re-parses defensively
 // and trusts no external invariant.
 func integerDecimalASCIIInto(dst []byte, spelling string) ([]byte, error) {
 	s := spelling
@@ -266,5 +264,5 @@ func compareMagnitudeBytes(a []byte, b string) int {
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 func rejectNumber(reason string) error {
-	return &distribution.ShardValueError{Reason: reason}
+	return &ShardValueError{Reason: reason}
 }

@@ -10,8 +10,6 @@ package vitessroute
 import (
 	"strconv"
 	"strings"
-
-	"github.com/thesyncim/vibedb/distribution"
 )
 
 // resolveColumnBytes reproduces Vitess getColumnBytes and then narrows the
@@ -25,7 +23,7 @@ import (
 // Provenance: ALGO-VITESS-MULTICOL-001.
 func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]int, error) {
 	widths := make([]int, columnCount)
-	var defined [distribution.KeyspaceWidth]bool
+	var defined [KeyspaceWidth]bool
 	bytesUsed := 0
 	definedCount := 0
 	if present {
@@ -58,7 +56,7 @@ func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]in
 	}
 
 	pendingCol := columnCount - definedCount
-	remainingBytes := distribution.KeyspaceWidth - bytesUsed
+	remainingBytes := KeyspaceWidth - bytesUsed
 	if pendingCol > remainingBytes {
 		return nil, &ConfigError{Reason: "column_bytes total exceeds the 8-byte keyspace width"}
 	}
@@ -77,12 +75,12 @@ func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]in
 		if w < 1 {
 			return nil, &ConfigError{Reason: "every multicol column must map to at least one byte"}
 		}
-		if w > distribution.KeyspaceWidth {
+		if w > KeyspaceWidth {
 			return nil, &ConfigError{Reason: "a multicol column cannot exceed the 8-byte keyspace width"}
 		}
 		total += w
 	}
-	if total != distribution.KeyspaceWidth {
+	if total != KeyspaceWidth {
 		return nil, &ConfigError{Reason: "multicol column_bytes must total exactly 8 bytes"}
 	}
 	return widths, nil
@@ -96,13 +94,13 @@ func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]in
 // range Vitess NewKeyRangeFromPrefix derives from the partial keyspace id.
 //
 // Provenance: ALGO-VITESS-MULTICOL-001.
-func mapMultiCol(columnBytes []uint8, values []distribution.Scalar) (distribution.DestinationSet, error) {
-	var ksid [distribution.KeyspaceWidth]byte
+func mapMultiCol(columnBytes []uint8, values []Scalar) (DestinationSet, error) {
+	var ksid [KeyspaceWidth]byte
 	ksidLen := 0
 	for idx := range values {
 		h, err := xxhashPoint(values[idx])
 		if err != nil {
-			return distribution.DestinationSet{}, err
+			return DestinationSet{}, err
 		}
 		w := int(columnBytes[idx])
 		copy(ksid[ksidLen:ksidLen+w], h[:w])
@@ -110,9 +108,9 @@ func mapMultiCol(columnBytes []uint8, values []distribution.Scalar) (distributio
 	}
 
 	if len(values) == len(columnBytes) {
-		return distribution.DestinationSet{Points: []distribution.KeyspacePoint{ksid}}, nil
+		return DestinationSet{Points: []KeyspacePoint{ksid}}, nil
 	}
-	return distribution.DestinationSet{Ranges: []distribution.KeyRange{prefixRange(ksid[:ksidLen])}}, nil
+	return DestinationSet{Ranges: []KeyRange{prefixRange(ksid[:ksidLen])}}, nil
 }
 
 // prefixRange reproduces Vitess NewKeyRangeFromPrefix/addOne for a partial
@@ -120,14 +118,14 @@ func mapMultiCol(columnBytes []uint8, values []distribution.Scalar) (distributio
 // bytes (the least id sharing that prefix); the exclusive end is addOne(prefix)
 // zero-padded, where addOne increments the last non-0xff byte and zeroes the
 // trailing 0xff run. An all-0xff prefix overflows to the open maximum end,
-// distribution.KeyspaceEnd.Max (exactly 2^64).
+// KeyspaceEnd.Max (exactly 2^64).
 //
 // Provenance: ALGO-VITESS-MULTICOL-001.
-func prefixRange(prefix []byte) distribution.KeyRange {
-	var start distribution.KeyspacePoint
+func prefixRange(prefix []byte) KeyRange {
+	var start KeyspacePoint
 	copy(start[:], prefix)
 
-	var end [distribution.KeyspaceWidth]byte
+	var end [KeyspaceWidth]byte
 	copy(end[:len(prefix)], prefix)
 	overflow := true
 	for i := len(prefix) - 1; i >= 0; i-- {
@@ -139,8 +137,8 @@ func prefixRange(prefix []byte) distribution.KeyRange {
 		end[i] = 0
 	}
 	if overflow {
-		return distribution.KeyRange{Start: start, End: distribution.KeyspaceEnd{Max: true}}
+		return KeyRange{Start: start, End: KeyspaceEnd{Max: true}}
 	}
 
-	return distribution.KeyRange{Start: start, End: distribution.KeyspaceEnd{Point: end}}
+	return KeyRange{Start: start, End: KeyspaceEnd{Point: end}}
 }

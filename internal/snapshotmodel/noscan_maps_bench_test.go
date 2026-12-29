@@ -3,8 +3,6 @@ package snapshotmodel
 import (
 	"fmt"
 	"testing"
-
-	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
 func TestStrTableLifecycleAndClone(t *testing.T) {
@@ -43,7 +41,7 @@ func TestStrTableLifecycleAndClone(t *testing.T) {
 func TestReadAtIntoReusesCallerBuffer(t *testing.T) {
 	s := &sim{cfg: DefaultConfig(1)}
 	r := &replica{}
-	ts := hlc.Timestamp{WallTime: 100}
+	ts := hlcTimestamp{WallTime: 100}
 	s.version(r, mutation{key: "a", value: "1"}, ts)
 	s.version(r, mutation{key: "b", value: "2"}, ts)
 	r.commitClock = ts

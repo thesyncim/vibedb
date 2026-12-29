@@ -4,7 +4,6 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibekit/histcheck"
 )
 
@@ -18,7 +17,7 @@ const (
 
 type session struct {
 	name  string
-	floor hlc.Timestamp // highest own commit ts and read T
+	floor hlcTimestamp // highest own commit ts and read T
 	final bool
 }
 
@@ -28,7 +27,7 @@ type session struct {
 type gateway struct {
 	*clockNode
 	name     string
-	observed hlc.Timestamp
+	observed hlcTimestamp
 }
 
 // op tracks one client operation until it completes exactly once.
@@ -40,7 +39,7 @@ type op struct {
 	done bool
 	// carried is the causal timestamp the request carries: the gateway's
 	// observed maximum and the session floor.
-	carried hlc.Timestamp
+	carried hlcTimestamp
 }
 
 func (s *sim) begin(sess *session, kind histcheck.Kind) *op {
@@ -79,18 +78,18 @@ func (o *op) finish(outcome histcheck.Outcome) {
 		s.latencies = append(s.latencies, s.now-o.rec.Invoke)
 	}
 	if outcome == histcheck.OK && o.rec.HasTS {
-		if o.sess.floor.Less(hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}) {
-			o.sess.floor = hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}
+		if o.sess.floor.Less(hlcTimestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}) {
+			o.sess.floor = hlcTimestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}
 		}
-		if o.gw.observed.Less(hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}) {
-			o.gw.observed = hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}
+		if o.gw.observed.Less(hlcTimestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}) {
+			o.gw.observed = hlcTimestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}
 		}
 	}
 	s.record(o.rec)
 	s.after(1+s.rng.Int63n(20*ms), func() { s.nextOp(o.sess) })
 }
 
-func (o *op) ackWrite(ts hlc.Timestamp) {
+func (o *op) ackWrite(ts hlcTimestamp) {
 	o.rec.TS, o.rec.HasTS = histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}, true
 	o.finish(histcheck.OK)
 }
@@ -132,7 +131,7 @@ func (s *sim) pickGroups(n int) []int {
 // toLeader delivers fn to the node leading g when the message was sent.
 // fn learns whether that node still leads g on arrival. The request's
 // causal timestamp is absorbed into the receiving leader's HLC first.
-func (s *sim) toLeader(g *group, carried hlc.Timestamp, fn func(leads bool)) {
+func (s *sim) toLeader(g *group, carried hlcTimestamp, fn func(leads bool)) {
 	target := g.leader
 	s.send(func() {
 		if target < 0 || !s.nodes[target].up {
@@ -162,7 +161,7 @@ func (s *sim) singleWrite(sess *session) {
 		}
 	})
 	s.toLeader(g, o.carried, func(leads bool) {
-		reply := func(ok bool, ts hlc.Timestamp) {
+		reply := func(ok bool, ts hlcTimestamp) {
 			s.send(func() {
 				if o.done {
 					return
@@ -175,18 +174,18 @@ func (s *sim) singleWrite(sess *session) {
 			})
 		}
 		if !leads {
-			reply(false, hlc.Timestamp{})
+			reply(false, hlcTimestamp{})
 			return
 		}
 		if g.leaderReplica().hasIntent(m.key) {
-			reply(false, hlc.Timestamp{})
+			reply(false, hlcTimestamp{})
 			return
 		}
 		// In StrictOrder mode the confirmation round starts at the stamp and
 		// overlaps replication; the write is acknowledged when both are done.
 		leaderNode, applied, confirmed, failed := g.leader, false, !s.cfg.StrictOrder, false
-		var ts hlc.Timestamp
-		s.proposeStamped(g, entry{kind: entryPut, muts: []mutation{m}}, func(stamp hlc.Timestamp) {
+		var ts hlcTimestamp
+		s.proposeStamped(g, entry{kind: entryPut, muts: []mutation{m}}, func(stamp hlcTimestamp) {
 			if s.cfg.StrictOrder {
 				s.strictConfirm(leaderNode, stamp, func() {
 					confirmed = true
@@ -200,7 +199,7 @@ func (s *sim) singleWrite(sess *session) {
 			applied, ts = true, res.ts
 			if !res.ok {
 				failed = true
-				reply(false, hlc.Timestamp{})
+				reply(false, hlcTimestamp{})
 				return
 			}
 			if confirmed {
@@ -218,7 +217,7 @@ type txn struct {
 	o             *op
 	groups        []int
 	muts          [][]mutation
-	prepareTS     []hlc.Timestamp
+	prepareTS     []hlcTimestamp
 	hasPrepare    []bool
 	prepareCount  int
 	deciding      bool
@@ -228,7 +227,7 @@ type txn struct {
 	resolvedCount int
 	// StrictOrder: the confirmation round for s started, and finished.
 	confirming, confirmed bool
-	commitTS              hlc.Timestamp
+	commitTS              hlcTimestamp
 }
 
 func (t *txn) groupSlot(g int) int {
@@ -273,7 +272,7 @@ func (s *sim) txnWrite(sess *session) {
 		o:          o,
 		groups:     groups,
 		muts:       make([][]mutation, len(groups)),
-		prepareTS:  make([]hlc.Timestamp, len(groups)),
+		prepareTS:  make([]hlcTimestamp, len(groups)),
 		hasPrepare: make([]bool, len(groups)),
 		resolved:   make([]bool, len(groups)),
 		dieAfter:   -1,
@@ -317,7 +316,7 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 		return
 	}
 	if s.now > deadline {
-		s.decide(t, false, hlc.Timestamp{})
+		s.decide(t, false, hlcTimestamp{})
 		return
 	}
 	grp := &s.groups[g]
@@ -334,7 +333,7 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 				}
 				answered = true
 				if !res.ok {
-					s.decide(t, false, hlc.Timestamp{})
+					s.decide(t, false, hlcTimestamp{})
 					return
 				}
 				if !t.hasPrepare[slot] {
@@ -356,8 +355,8 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 }
 
 // commitTS is the maximum of the participants' prepare timestamps.
-func (s *sim) commitTS(prepares []hlc.Timestamp, present []bool) hlc.Timestamp {
-	var out hlc.Timestamp
+func (s *sim) commitTS(prepares []hlcTimestamp, present []bool) hlcTimestamp {
+	var out hlcTimestamp
 	first := true
 	for i, p := range prepares {
 		if !present[i] {
@@ -375,7 +374,7 @@ func (s *sim) commitTS(prepares []hlc.Timestamp, present []bool) hlc.Timestamp {
 // participant). The first decision recorded for a transaction wins; the
 // coordinator then follows the winner. An abort fails the client at once;
 // a commit is acknowledged once every participant applied it.
-func (s *sim) decide(t *txn, commit bool, ts hlc.Timestamp) {
+func (s *sim) decide(t *txn, commit bool, ts hlcTimestamp) {
 	if t.dead {
 		return
 	}
@@ -401,14 +400,14 @@ func (s *sim) decide(t *txn, commit bool, ts hlc.Timestamp) {
 	})
 }
 
-func (s *sim) proposeDecision(t *txn, commit bool, ts hlc.Timestamp, done func(decision)) {
+func (s *sim) proposeDecision(t *txn, commit bool, ts hlcTimestamp, done func(decision)) {
 	cg := &s.groups[t.groups[0]]
 	answered := false
 	s.toLeader(cg, ts, func(leads bool) {
 		if !leads {
 			return
 		}
-		onStamp := func(hlc.Timestamp) {
+		onStamp := func(hlcTimestamp) {
 			if !s.cfg.StrictOrder || !commit || t.confirming || t.o.done {
 				return
 			}
@@ -447,7 +446,7 @@ func (s *sim) resolveOne(t *txn, g int, d decision) {
 		return
 	}
 	grp := &s.groups[g]
-	carried := hlc.Timestamp{}
+	carried := hlcTimestamp{}
 	if d.commit {
 		carried = d.s
 	}
@@ -488,7 +487,7 @@ func (s *sim) recover(t *txn) {
 		id:         t.id,
 		groups:     t.groups,
 		muts:       t.muts,
-		prepareTS:  make([]hlc.Timestamp, len(t.groups)),
+		prepareTS:  make([]hlcTimestamp, len(t.groups)),
 		hasPrepare: make([]bool, len(t.groups)),
 		resolved:   make([]bool, len(t.groups)),
 		dieAfter:   -1,
@@ -497,14 +496,14 @@ func (s *sim) recover(t *txn) {
 	var query func()
 	query = func() {
 		replies := 0
-		prepared := make([]hlc.Timestamp, len(t.groups))
+		prepared := make([]hlcTimestamp, len(t.groups))
 		hasPrepared := make([]bool, len(t.groups))
 		missing := false
 		finished := false
 		for slot, g := range t.groups {
 			slot := slot
 			grp := &s.groups[g]
-			s.toLeader(grp, hlc.Timestamp{}, func(leads bool) {
+			s.toLeader(grp, hlcTimestamp{}, func(leads bool) {
 				if !leads {
 					return
 				}
@@ -527,7 +526,7 @@ func (s *sim) recover(t *txn) {
 					}
 					finished = true
 					if missing {
-						s.proposeDecision(rec, false, hlc.Timestamp{}, func(d decision) { s.resolve(rec, d) })
+						s.proposeDecision(rec, false, hlcTimestamp{}, func(d decision) { s.resolve(rec, d) })
 						return
 					}
 					// Every participant is prepared or already committed; a
@@ -602,7 +601,7 @@ func (s *sim) strongRead(sess *session, groups []int) {
 		s.readAsOf(o, groups, T)
 		return
 	}
-	clocks := make([]hlc.Timestamp, len(groups))
+	clocks := make([]hlcTimestamp, len(groups))
 	hasClock := make([]bool, len(groups))
 	clockCount := 0
 	var barrier func(slot, g int)
@@ -634,7 +633,7 @@ func (s *sim) strongRead(sess *session, groups []int) {
 				if clockCount < len(groups) {
 					return
 				}
-				T, first := hlc.Timestamp{}, true
+				T, first := hlcTimestamp{}, true
 				for i, c := range clocks {
 					if !hasClock[i] {
 						continue
@@ -667,7 +666,7 @@ func (s *sim) staleRead(sess *session, groups []int) {
 	o := s.begin(sess, histcheck.KindStaleRead)
 	s.stats.StaleReads++
 	o.rec.Staleness = s.cfg.StaleBound
-	T := hlc.Timestamp{WallTime: o.gw.phys(s) - s.cfg.StaleBound}
+	T := hlcTimestamp{WallTime: o.gw.phys(s) - s.cfg.StaleBound}
 	if s.has(MutStaleReadAtClosed) {
 		g := &s.groups[groups[0]]
 		T = s.closed(&g.replicas[s.rng.Intn(len(g.replicas))])
@@ -682,13 +681,13 @@ func (s *sim) staleRead(sess *session, groups []int) {
 // floor refuses (history-unavailable); one that has not closed T makes the
 // gateway ask the leader for a tick carrying T and retry. A read that
 // cannot close within StallBound is a closure stall.
-func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
+func (s *sim) readAsOf(o *op, groups []int, T hlcTimestamp) {
 	o.rec.TS, o.rec.HasTS = histcheck.Timestamp{WallTime: T.WallTime, Logical: T.Logical}, true
 	keys := make([]string, len(groups))
 	results := make([]kvReadResult, len(groups))
 	pending := make([]bool, len(groups))
 	pendingCount := len(groups)
-	notClosed := make([]hlc.Timestamp, len(groups))
+	notClosed := make([]hlcTimestamp, len(groups))
 	hasNotClosed := make([]bool, len(groups))
 	for i, g := range groups {
 		k := s.key(g, s.rng.Intn(s.cfg.Keys))
@@ -752,7 +751,7 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 					s.stats.NotClosedRetries++
 					notClosed[slot] = closed
 					hasNotClosed[slot] = true
-					s.toLeader(grp, hlc.Timestamp{}, func(leads bool) {
+					s.toLeader(grp, hlcTimestamp{}, func(leads bool) {
 						if leads {
 							s.tick(grp, T)
 						}
