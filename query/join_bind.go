@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // --- execution-time binding -------------------------------------------------
@@ -273,7 +273,9 @@ func (j *planJoin) finishBindCollect(
 		if !stoppable || !errors.Is(err, ErrWorkBudget) {
 			return err
 		}
+		heapSnap, fileSnap := b.snapshot, b.file.snapshot
 		b.discardJoinAttempt()
+		b.snapshot, b.file.snapshot = heapSnap, fileSnap
 		workBudget.rollback(workMark)
 		overflowed = true
 		b.filtering = false

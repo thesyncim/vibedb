@@ -25,7 +25,7 @@ func TestSetStatement386RejectsMaxRowMalformedRunnerBeforeIndexing(t *testing.T)
 	exec.Result.Columns = []ResultColumn{{}}
 	exec.Result.RowCount = math.MaxInt
 	statement := Statement{outputs: 1}
-	err := validateSetStatementLeafResult(0, 1, &exec, statement.cursor(&exec.Result))
+	err := validateSetStatementLeafResult(0, 1, &exec.Result, statement.cursor(&exec.Result))
 	if !errors.Is(err, ErrSetTreeSource) {
 		t.Fatalf("MaxInt malformed row count error = %T %v", err, err)
 	}

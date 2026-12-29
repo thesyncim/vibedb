@@ -53,7 +53,7 @@ var routingAndObservabilityFeatures = []Feature{
 			ref("internal/replicatedstate/as_of_read.go", "DataReadCutAsOfInto"),
 		),
 		Integrated: stage(StatusYes, "The gateway resolves AS OF SYSTEM TIME once per query. Supported read-only SQL requests use that timestamp across groups. Ordinary read_batch still takes independent cuts.",
-			ref("gateway/as_of.go", "applyAsOfSystemTime"), ref("shardservice/replicated_query_as_of.go", "executeFencedSQLBudgetAsOf"),
+			ref("gateway/as_of.go", "applyAsOfSystemTime"), ref("shardservice/replicated_query_execute.go", "executeFencedSQLBudgetAsOf"),
 		),
 		Shipped: stage(StatusPartial, "The replicated gateway uses the SQL executor. Availability depends on each replica retaining enough history. The model's StrictOrder mode remains a simulation.",
 			ref("internal/gatewayruntime/serve.go", "newReplicatedCatalogGateway"), ref("gateway/executor.go", "Executor"),

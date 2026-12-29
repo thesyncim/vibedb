@@ -122,6 +122,16 @@ func (v *CompactPrimaryStripeView) decodeProjectionField(
 	return stream.view.projectionFieldAt(coord, valueScratch, out, &stream.state)
 }
 
+func (c *PrimaryGraphCursor) decodeProjectionFieldRange(f *UnifiedProjectionFilter, meta *UnifiedProjectionShapeWorkspace, shape, row, rowOrdinal, base, from, to int, streamWork []UnifiedProjectionStreamWorkspace, fields []UnifiedProjectionField, vcc *compactProjectionVCCState, valueScratch []byte) ([]byte, bool) {
+	for field := from; field < to; field++ {
+		var ok bool
+		if valueScratch, ok = c.leaf.decodeProjectionField(meta, shape, row, rowOrdinal, &f.resolvers[field], &streamWork[base+field], vcc, valueScratch, &fields[field]); !ok {
+			return valueScratch, false
+		}
+	}
+	return valueScratch, true
+}
+
 // VisitProjectedMatchWithReserve is VisitProjectedMatch with one optional
 // callback for lazily growing the caller-owned fallback reconstruction buffer.
 // The ordinary entry point remains a thin wrapper for storage callers that do
@@ -353,38 +363,38 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 							}
 						} else {
 							valueScratch = valueScratch[:0]
-							decodeFields := func(from, to int) error {
-								for field := from; field < to; field++ {
-									var fieldOK bool
-									valueScratch, fieldOK = c.leaf.decodeProjectionField(
-										meta, shape, row, rowOrdinal, &f.resolvers[field],
-										&streamWork[base+field], &vcc, valueScratch, &fields[field],
-									)
-									if !fieldOK {
-										var fbErr error
-										accepted, handled, fbErr = fallbackRow(row, ordinal, PageRef{})
-										return fbErr
-									}
+							var fieldOK bool
+							valueScratch, fieldOK = c.decodeProjectionFieldRange(
+								f, meta, shape, row, rowOrdinal, base, 0, filterCount,
+								streamWork, fields, &vcc, valueScratch,
+							)
+							if !fieldOK {
+								accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
+								if !handled && err == nil {
+									c.Close()
+									return false, false, valueScratch, nil
 								}
-								return nil
-							}
-							if err = decodeFields(0, filterCount); err == nil && !handled &&
-								len(fields) >= filterCount {
+							} else if len(fields) >= filterCount {
 								if match == nil {
 									accepted = true
 								} else {
 									accepted, err = match(ordinal, fields[:filterCount])
 								}
 								if err == nil && accepted {
-									err = decodeFields(filterCount, fieldCount)
+									valueScratch, fieldOK = c.decodeProjectionFieldRange(
+										f, meta, shape, row, rowOrdinal, base, filterCount, fieldCount,
+										streamWork, fields, &vcc, valueScratch,
+									)
+									if !fieldOK {
+										accepted, handled, err = fallbackRow(row, ordinal, PageRef{})
+										if !handled && err == nil {
+											c.Close()
+											return false, false, valueScratch, nil
+										}
+									} else {
+										err = visit(ordinal, fields[:fieldCount])
+									}
 								}
-								if err == nil && !handled && accepted {
-									err = visit(ordinal, fields[:fieldCount])
-								}
-							}
-							if !handled && err == nil && !accepted && match == nil {
-								c.Close()
-								return false, false, valueScratch, nil
 							}
 						}
 					}

@@ -238,8 +238,7 @@ func (s *Snapshot) FilterEqCount(f *EqFilter) (FilterEqResult, error) {
 }
 
 func (s *Snapshot) runUnifiedIntegerCount(
-	path string,
-	run func(*storeio.PrimaryGraphCursor, *storeio.UnifiedFilterProgress, bool) (bool, error),
+	path string, order *IntegerOrderFilter, interval *IntegerIntervalFilter,
 ) (matched, scanned int, supported bool, err error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return 0, 0, false, ErrClosed
@@ -253,7 +252,12 @@ func (s *Snapshot) runUnifiedIntegerCount(
 	}
 	defer cursor.Close()
 	var progress storeio.UnifiedFilterProgress
-	supported, err = run(&cursor, &progress, !s.hasDataSkippingPath(path))
+	allow := !s.hasDataSkippingPath(path)
+	if order != nil {
+		supported, err = cursor.FilterCountIntegerOrdered(order.inner, &progress, allow)
+	} else {
+		supported, err = cursor.FilterCountIntegerInterval(interval.inner, &progress, allow)
+	}
 	if err != nil || !supported {
 		return 0, 0, false, err
 	}
@@ -272,9 +276,7 @@ func (s *Snapshot) FilterIntegerOrderCount(f *IntegerOrderFilter) (FilterInteger
 		}
 		return FilterIntegerOrderResult{}, fmt.Errorf("vibedb: nil unified integer filter")
 	}
-	m, sc, ok, err := s.runUnifiedIntegerCount(f.path, func(c *storeio.PrimaryGraphCursor, p *storeio.UnifiedFilterProgress, allow bool) (bool, error) {
-		return c.FilterCountIntegerOrdered(f.inner, p, allow)
-	})
+	m, sc, ok, err := s.runUnifiedIntegerCount(f.path, f, nil)
 	return FilterIntegerOrderResult{Matched: m, Scanned: sc, Supported: ok}, err
 }
 
@@ -290,9 +292,7 @@ func (s *Snapshot) FilterIntegerIntervalCount(f *IntegerIntervalFilter) (FilterI
 		}
 		return FilterIntegerIntervalResult{}, fmt.Errorf("vibedb: nil unified integer interval filter")
 	}
-	m, sc, ok, err := s.runUnifiedIntegerCount(f.path, func(c *storeio.PrimaryGraphCursor, p *storeio.UnifiedFilterProgress, allow bool) (bool, error) {
-		return c.FilterCountIntegerInterval(f.inner, p, allow)
-	})
+	m, sc, ok, err := s.runUnifiedIntegerCount(f.path, nil, f)
 	return FilterIntegerIntervalResult{Matched: m, Scanned: sc, Supported: ok}, err
 }
 
