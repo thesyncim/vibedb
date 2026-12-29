@@ -6,7 +6,6 @@ import (
 	"math/rand"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibekit/histcheck"
 )
 
@@ -193,8 +192,8 @@ func DefaultConfig(seed int64) Config {
 type Stall struct {
 	Op     uint64
 	Group  int
-	T      hlc.Timestamp
-	Closed hlc.Timestamp
+	T      hlcTimestamp
+	Closed hlcTimestamp
 }
 
 func (s Stall) String() string {
@@ -318,7 +317,7 @@ func (q *queue) Pop() any {
 // node or a gateway.
 type clockNode struct {
 	skew  int64
-	clock *hlc.Clock
+	clock *hlcClock
 }
 
 type sim struct {
@@ -374,12 +373,12 @@ func (s *sim) newClockNode() *clockNode {
 
 // reset gives the node a fresh HLC, as after a process restart.
 func (c *clockNode) reset(s *sim) {
-	c.clock = hlc.NewClock(func() int64 { return s.now + c.skew }, 0)
+	c.clock = newHLCClock(func() int64 { return s.now + c.skew })
 }
 
 func (c *clockNode) phys(s *sim) int64 { return s.now + c.skew }
 
-func (s *sim) update(c *clockNode, t hlc.Timestamp) {
+func (s *sim) update(c *clockNode, t hlcTimestamp) {
 	if _, err := c.clock.Update(t); err != nil {
 		s.invariant("hlc update: %v", err)
 	}

@@ -3,7 +3,6 @@ package snapshotmodel
 import (
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -35,11 +34,11 @@ type mutation struct {
 // leader assigned: max(leader HLC now, CommitClock.Next()).
 type entry struct {
 	kind   entryKind
-	stamp  hlc.Timestamp
+	stamp  hlcTimestamp
 	muts   []mutation
 	txn    uint64
-	commit bool          // entryDecide: commit or abort
-	s      hlc.Timestamp // entryDecide/entryCommit: the commit timestamp
+	commit bool         // entryDecide: commit or abort
+	s      hlcTimestamp // entryDecide/entryCommit: the commit timestamp
 	// coordinatorGroup is the group whose participant versions at s even
 	// under MutParticipantVisibleEarly.
 	coordinatorGroup int
@@ -47,19 +46,19 @@ type entry struct {
 
 type undoRecord struct {
 	key     string
-	ts      hlc.Timestamp
+	ts      hlcTimestamp
 	prev    string
 	present bool
 }
 
 type prepared struct {
-	ts   hlc.Timestamp
+	ts   hlcTimestamp
 	muts []mutation
 }
 
 type decision struct {
 	commit bool
-	s      hlc.Timestamp
+	s      hlcTimestamp
 }
 
 const slotEntryAlive uint8 = 1 << 0
@@ -283,7 +282,7 @@ type replica struct {
 	cut         bool
 
 	values      strTable[string]
-	commitClock hlc.Timestamp
+	commitClock hlcTimestamp
 	prepared    preparedList
 	intents     strTable[uint64]
 	aborted     u64Set
@@ -291,7 +290,7 @@ type replica struct {
 	decisions   decisionList
 
 	undo  []undoRecord
-	floor hlc.Timestamp
+	floor hlcTimestamp
 }
 
 func (r *replica) getValue(key string) (string, bool) {
@@ -309,13 +308,13 @@ type group struct {
 	log       []entry
 	commitAt  int64
 	replicas  []replica
-	tickFloor hlc.Timestamp // highest T a pending tick was proposed for
-	tickTerm  int           // the term of that tick; a later term drops it
+	tickFloor hlcTimestamp // highest T a pending tick was proposed for
+	tickTerm  int          // the term of that tick; a later term drops it
 }
 
 type applyResult struct {
 	ok bool
-	ts hlc.Timestamp
+	ts hlcTimestamp
 	// decision is the winning decision of an entryDecide.
 	decision decision
 }
@@ -335,7 +334,7 @@ func (g *group) leaderReplica() *replica { return &g.replicas[g.leader] }
 func (s *sim) leaderUp(g *group) bool { return g.leader >= 0 && s.nodes[g.leader].up }
 
 // closed is min(CommitClock, MinPreparedTS.Prev()).
-func (s *sim) closed(r *replica) hlc.Timestamp {
+func (s *sim) closed(r *replica) hlcTimestamp {
 	c := r.commitClock
 	if s.has(MutClosureIgnoresPrepared) {
 		return c
@@ -364,14 +363,14 @@ func (s *sim) propose(g *group, e entry, done func(applyResult)) {
 // proposeStamped is propose with a callback that learns the stamp as soon
 // as it is assigned, before replication. In StrictOrder mode a leader that
 // may not stamp holds the proposal until it may, or until it loses the term.
-func (s *sim) proposeStamped(g *group, e entry, onStamp func(hlc.Timestamp), done func(applyResult)) {
+func (s *sim) proposeStamped(g *group, e entry, onStamp func(hlcTimestamp), done func(applyResult)) {
 	s.proposeHeld(g, e, onStamp, done, s.now)
 }
 
 // proposeHeld holds a StrictOrder proposal while its leader may not stamp,
 // for at most StallBound; the proposal is then dropped, as on a leader
 // change, and counted.
-func (s *sim) proposeHeld(g *group, e entry, onStamp func(hlc.Timestamp), done func(applyResult), since int64) {
+func (s *sim) proposeHeld(g *group, e entry, onStamp func(hlcTimestamp), done func(applyResult), since int64) {
 	if !s.leaderUp(g) {
 		return
 	}
@@ -461,7 +460,7 @@ func (s *sim) applyThrough(g *group, r *replica, target int) applyResult {
 	return res
 }
 
-func (s *sim) version(r *replica, m mutation, ts hlc.Timestamp) {
+func (s *sim) version(r *replica, m mutation, ts hlcTimestamp) {
 	prev, present := r.values.get(m.key)
 	r.undo = append(r.undo, undoRecord{key: m.key, ts: ts, prev: prev, present: present})
 	if m.delete {
@@ -585,7 +584,7 @@ type kvReadResult struct {
 
 // readAtKey answers a single key as of T from the replica's current state and
 // its before-images, or refuses, without allocating.
-func (s *sim) readAtKey(r *replica, T hlc.Timestamp, key string, ignoreClosure bool) (readStatus, string, bool) {
+func (s *sim) readAtKey(r *replica, T hlcTimestamp, key string, ignoreClosure bool) (readStatus, string, bool) {
 	if T.Less(r.floor) && !s.has(MutReadFresherBelowFloor) {
 		return readHistoryUnavailable, "", false
 	}
@@ -603,7 +602,7 @@ func (s *sim) readAtKey(r *replica, T hlc.Timestamp, key string, ignoreClosure b
 
 // readAtInto answers keys as of T from the replica's current state and its
 // before-images, appending present values into dst, or refuses.
-func (s *sim) readAtInto(r *replica, T hlc.Timestamp, keys []string, ignoreClosure bool, dst []kvReadResult) (readStatus, []kvReadResult) {
+func (s *sim) readAtInto(r *replica, T hlcTimestamp, keys []string, ignoreClosure bool, dst []kvReadResult) (readStatus, []kvReadResult) {
 	if T.Less(r.floor) && !s.has(MutReadFresherBelowFloor) {
 		return readHistoryUnavailable, dst
 	}
@@ -627,7 +626,7 @@ func (s *sim) readAtInto(r *replica, T hlc.Timestamp, keys []string, ignoreClosu
 // tick asks the leader to close T: the request carries T, the leader's HLC
 // absorbs it, and an empty entry stamped above T is proposed unless the
 // leader already closed T or has a tick for it in flight.
-func (s *sim) tick(g *group, T hlc.Timestamp) {
+func (s *sim) tick(g *group, T hlcTimestamp) {
 	if !s.leaderUp(g) {
 		return
 	}
@@ -638,7 +637,7 @@ func (s *sim) tick(g *group, T hlc.Timestamp) {
 	}
 	g.tickFloor, g.tickTerm = T, g.term
 	s.stats.Ticks++
-	s.propose(g, entry{kind: entryTick}, func(applyResult) { g.tickFloor = hlc.Timestamp{} })
+	s.propose(g, entry{kind: entryTick}, func(applyResult) { g.tickFloor = hlcTimestamp{} })
 }
 
 func (s *sim) changeLeader(g *group, to int) {
@@ -647,7 +646,7 @@ func (s *sim) changeLeader(g *group, to int) {
 	}
 	g.term++
 	g.leader = to
-	g.tickFloor = hlc.Timestamp{}
+	g.tickFloor = hlcTimestamp{}
 	s.stats.LeaderChanges++
 	r := g.leaderReplica()
 	r.cut = false

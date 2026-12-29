@@ -30,8 +30,6 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
-
-	"github.com/thesyncim/vibedb/distribution"
 )
 
 // ----------------------------------------------------------------------------
@@ -59,14 +57,14 @@ func uintIn(spell string, u uint64) scalarInput {
 	return scalarInput{spell: spell, useU: true, u: u}
 }
 
-func (in scalarInput) adapterScalar(t *testing.T) distribution.Scalar {
+func (in scalarInput) adapterScalar(t *testing.T) Scalar {
 	t.Helper()
 	if in.isStr {
-		return distribution.NewString(in.s)
+		return NewString(in.s)
 	}
-	s, err := distribution.NewNumber(in.spell)
+	s, err := NewNumber(in.spell)
 	if err != nil {
-		t.Fatalf("distribution.NewNumber(%q): %v", in.spell, err)
+		t.Fatalf("NewNumber(%q): %v", in.spell, err)
 	}
 	return s
 }
@@ -171,7 +169,7 @@ func newUpstreamXXHash(t *testing.T) vindexes.SingleColumn {
 	return sc
 }
 
-func upstreamXXHash(t *testing.T, sc vindexes.SingleColumn, val sqltypes.Value) distribution.DestinationSet {
+func upstreamXXHash(t *testing.T, sc vindexes.SingleColumn, val sqltypes.Value) DestinationSet {
 	t.Helper()
 	dests, err := sc.Map(context.Background(), nil, []sqltypes.Value{val})
 	if err != nil {
@@ -203,7 +201,7 @@ func newUpstreamMultiCol(t *testing.T, count int, columnBytes string) vindexes.M
 	return mc
 }
 
-func upstreamMultiCol(t *testing.T, mc vindexes.MultiColumn, row []sqltypes.Value) distribution.DestinationSet {
+func upstreamMultiCol(t *testing.T, mc vindexes.MultiColumn, row []sqltypes.Value) DestinationSet {
 	t.Helper()
 	dests, err := mc.Map(context.Background(), nil, [][]sqltypes.Value{row})
 	if err != nil {
@@ -216,39 +214,39 @@ func upstreamMultiCol(t *testing.T, mc vindexes.MultiColumn, row []sqltypes.Valu
 }
 
 // convertDest normalizes an upstream key.ShardDestination into the adapter's
-// distribution.DestinationSet vocabulary. A DestinationKeyspaceID is a point (it
+// DestinationSet vocabulary. A DestinationKeyspaceID is a point (it
 // must be exactly 8 bytes in this fixed-width profile); a DestinationKeyRange is
 // a half-open range whose variable-length prefix bytes are right-zero-padded to
 // 8 bytes and whose empty End means the open maximum (KeyspaceEnd.Max).
-func convertDest(t *testing.T, d key.ShardDestination) distribution.DestinationSet {
+func convertDest(t *testing.T, d key.ShardDestination) DestinationSet {
 	t.Helper()
 	switch v := d.(type) {
 	case key.DestinationKeyspaceID:
-		if len(v) != distribution.KeyspaceWidth {
-			t.Fatalf("upstream keyspace id width = %d bytes (%x), want %d", len(v), []byte(v), distribution.KeyspaceWidth)
+		if len(v) != KeyspaceWidth {
+			t.Fatalf("upstream keyspace id width = %d bytes (%x), want %d", len(v), []byte(v), KeyspaceWidth)
 		}
-		var p distribution.KeyspacePoint
+		var p KeyspacePoint
 		copy(p[:], v)
-		return distribution.DestinationSet{Points: []distribution.KeyspacePoint{p}}
+		return DestinationSet{Points: []KeyspacePoint{p}}
 	case key.DestinationKeyRange:
 		kr := v.KeyRange
-		if len(kr.Start) == 0 || len(kr.Start) >= distribution.KeyspaceWidth {
-			t.Fatalf("upstream range start width = %d bytes, want 1..%d", len(kr.Start), distribution.KeyspaceWidth-1)
+		if len(kr.Start) == 0 || len(kr.Start) >= KeyspaceWidth {
+			t.Fatalf("upstream range start width = %d bytes, want 1..%d", len(kr.Start), KeyspaceWidth-1)
 		}
-		var start distribution.KeyspacePoint
+		var start KeyspacePoint
 		copy(start[:], kr.Start)
-		end := distribution.KeyspaceEnd{}
+		end := KeyspaceEnd{}
 		if len(kr.End) == 0 {
 			end.Max = true
 		} else {
-			var ep distribution.KeyspacePoint
+			var ep KeyspacePoint
 			copy(ep[:], kr.End)
 			end.Point = ep
 		}
-		return distribution.DestinationSet{Ranges: []distribution.KeyRange{{Start: start, End: end}}}
+		return DestinationSet{Ranges: []KeyRange{{Start: start, End: end}}}
 	default:
 		t.Fatalf("unexpected upstream destination type %T (%v)", d, d)
-		return distribution.DestinationSet{}
+		return DestinationSet{}
 	}
 }
 
@@ -259,7 +257,7 @@ func convertDest(t *testing.T, d key.ShardDestination) distribution.DestinationS
 // adapterMultiColMapper builds the adapter's multicol mapper through the strict
 // VSchema loader using the same params fed to upstream, so the differential also
 // proves the config loader's column-byte distribution matches getColumnBytes.
-func adapterMultiColMapper(t *testing.T, count int, columnBytes string) distribution.Mapper {
+func adapterMultiColMapper(t *testing.T, count int, columnBytes string) Mapper {
 	t.Helper()
 	cols := make([]string, count)
 	for i := range cols {
@@ -297,9 +295,9 @@ func adapterMultiColMapper(t *testing.T, count int, columnBytes string) distribu
 	return m
 }
 
-func adapterScalars(t *testing.T, ins []scalarInput) []distribution.Scalar {
+func adapterScalars(t *testing.T, ins []scalarInput) []Scalar {
 	t.Helper()
-	out := make([]distribution.Scalar, len(ins))
+	out := make([]Scalar, len(ins))
 	for i, in := range ins {
 		out[i] = in.adapterScalar(t)
 	}
@@ -322,7 +320,7 @@ func TestDifferentialXXHashStrings(t *testing.T) {
 	up := newUpstreamXXHash(t)
 	m := NewXXHashMapper()
 	for _, s := range stringCorpus() {
-		got, err := m.MapPrefix([]distribution.Scalar{distribution.NewString(s)})
+		got, err := m.MapPrefix([]Scalar{NewString(s)})
 		if err != nil {
 			t.Fatalf("adapter MapPrefix(string %q): %v", s, err)
 		}
@@ -337,7 +335,7 @@ func TestDifferentialXXHashNumbers(t *testing.T) {
 	up := newUpstreamXXHash(t)
 	m := NewXXHashMapper()
 	for _, in := range numberCorpus() {
-		got, err := m.MapPrefix([]distribution.Scalar{in.adapterScalar(t)})
+		got, err := m.MapPrefix([]Scalar{in.adapterScalar(t)})
 		if err != nil {
 			t.Fatalf("adapter MapPrefix(number %q): %v", in.spell, err)
 		}
@@ -445,7 +443,7 @@ func TestDifferentialMultiCol(t *testing.T) {
 func TestDifferentialPrefixRange(t *testing.T) {
 	var prefixes [][]byte
 	// Crafted edge prefixes of every length 1..7.
-	for n := 1; n <= distribution.KeyspaceWidth-1; n++ {
+	for n := 1; n <= KeyspaceWidth-1; n++ {
 		allFF := make([]byte, n)
 		for i := range allFF {
 			allFF[i] = 0xff
@@ -476,7 +474,7 @@ func TestDifferentialPrefixRange(t *testing.T) {
 	)
 
 	for _, prefix := range prefixes {
-		got := distribution.DestinationSet{Ranges: []distribution.KeyRange{prefixRange(clone(prefix))}}
+		got := DestinationSet{Ranges: []KeyRange{prefixRange(clone(prefix))}}
 		want := convertDest(t, vindexes.NewKeyRangeFromPrefix(clone(prefix)))
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("prefixRange(%x) mismatch:\n adapter=%s\nupstream=%s", prefix, showDest(got), showDest(want))
@@ -497,7 +495,7 @@ const (
 func TestXXHashAnchors(t *testing.T) {
 	m := NewXXHashMapper()
 
-	dsStr, err := m.MapPrefix([]distribution.Scalar{distribution.NewString("tenant-42")})
+	dsStr, err := m.MapPrefix([]Scalar{NewString("tenant-42")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,11 +503,11 @@ func TestXXHashAnchors(t *testing.T) {
 		t.Fatalf(`xxhash("tenant-42") keyspace id = %s, want %s`, got, anchorTenant42)
 	}
 
-	n, err := distribution.NewNumber("12345")
+	n, err := NewNumber("12345")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dsInt, err := m.MapPrefix([]distribution.Scalar{n})
+	dsInt, err := m.MapPrefix([]Scalar{n})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +516,7 @@ func TestXXHashAnchors(t *testing.T) {
 	}
 
 	// The integer 12345 and the string "12345" must hash identically (same bytes).
-	dsStr12345, err := m.MapPrefix([]distribution.Scalar{distribution.NewString("12345")})
+	dsStr12345, err := m.MapPrefix([]Scalar{NewString("12345")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +568,7 @@ func FuzzXXHashString(f *testing.F) {
 	}
 	m := NewXXHashMapper()
 	f.Fuzz(func(t *testing.T, s string) {
-		got, err := m.MapPrefix([]distribution.Scalar{distribution.NewString(s)})
+		got, err := m.MapPrefix([]Scalar{NewString(s)})
 		if err != nil {
 			t.Fatalf("adapter rejected string %q: %v", s, err)
 		}
@@ -591,11 +589,11 @@ func FuzzXXHashInt64(f *testing.F) {
 	}
 	m := NewXXHashMapper()
 	f.Fuzz(func(t *testing.T, v int64) {
-		n, err := distribution.NewNumber(strconv.FormatInt(v, 10))
+		n, err := NewNumber(strconv.FormatInt(v, 10))
 		if err != nil {
 			t.Fatalf("NewNumber(%d): %v", v, err)
 		}
-		got, err := m.MapPrefix([]distribution.Scalar{n})
+		got, err := m.MapPrefix([]Scalar{n})
 		if err != nil {
 			t.Fatalf("adapter rejected int %d: %v", v, err)
 		}
@@ -614,11 +612,11 @@ func FuzzXXHashUint64(f *testing.F) {
 	}
 	m := NewXXHashMapper()
 	f.Fuzz(func(t *testing.T, v uint64) {
-		n, err := distribution.NewNumber(strconv.FormatUint(v, 10))
+		n, err := NewNumber(strconv.FormatUint(v, 10))
 		if err != nil {
 			t.Fatalf("NewNumber(%d): %v", v, err)
 		}
-		got, err := m.MapPrefix([]distribution.Scalar{n})
+		got, err := m.MapPrefix([]Scalar{n})
 		if err != nil {
 			t.Fatalf("adapter rejected uint %d: %v", v, err)
 		}
@@ -646,13 +644,13 @@ func FuzzNumericAdmission(f *testing.F) {
 	}
 	m := NewXXHashMapper()
 	f.Fuzz(func(t *testing.T, spelling string) {
-		num, err := distribution.NewNumber(spelling)
+		num, err := NewNumber(spelling)
 		if err != nil {
 			return // not a well-formed number scalar at all
 		}
-		ds, err := m.MapPrefix([]distribution.Scalar{num})
+		ds, err := m.MapPrefix([]Scalar{num})
 		if err != nil {
-			if !errors.Is(err, distribution.ErrInvalidShardValue) {
+			if !errors.Is(err, ErrInvalidShardValue) {
 				t.Fatalf("MapPrefix(%q) error = %v, want ErrInvalidShardValue", spelling, err)
 			}
 			return
@@ -660,7 +658,7 @@ func FuzzNumericAdmission(f *testing.F) {
 		if len(ds.Points) != 1 || len(ds.Ranges) != 0 {
 			t.Fatalf("admitted number %q produced %d points / %d ranges, want 1 point", spelling, len(ds.Points), len(ds.Ranges))
 		}
-		ds2, err2 := m.MapPrefix([]distribution.Scalar{num})
+		ds2, err2 := m.MapPrefix([]Scalar{num})
 		if err2 != nil || !reflect.DeepEqual(ds, ds2) {
 			t.Fatalf("non-deterministic mapping for %q", spelling)
 		}
@@ -679,10 +677,10 @@ func FuzzMultiColPrefixRange(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, prefix []byte) {
-		if len(prefix) < 1 || len(prefix) > distribution.KeyspaceWidth-1 {
+		if len(prefix) < 1 || len(prefix) > KeyspaceWidth-1 {
 			return // adapter prefixRange domain is a partial multicol key: 1..7 bytes
 		}
-		got := distribution.DestinationSet{Ranges: []distribution.KeyRange{prefixRange(clone(prefix))}}
+		got := DestinationSet{Ranges: []KeyRange{prefixRange(clone(prefix))}}
 		want := convertDest(t, vindexes.NewKeyRangeFromPrefix(clone(prefix)))
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("prefixRange(%x) mismatch:\n adapter=%s\nupstream=%s", prefix, showDest(got), showDest(want))
@@ -715,7 +713,7 @@ func describeRow(ins []scalarInput) []string {
 	return out
 }
 
-func showDest(d distribution.DestinationSet) string {
+func showDest(d DestinationSet) string {
 	var b strings.Builder
 	for _, p := range d.Points {
 		fmt.Fprintf(&b, "point(%x) ", p[:])

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
@@ -43,13 +42,13 @@ const (
 )
 
 // Keyspace is a strictly validated subset of a Vitess VSchema for one sharded
-// keyspace. It resolves each supported vindex to a distribution.Mapper and each
+// keyspace. It resolves each supported vindex to a Mapper and each
 // table to its single primary vindex. No upstream Vitess type is part of its
 // API.
 type Keyspace struct {
 	vindexIdx bytemap.Table[uint32]
 	tableIdx  bytemap.Table[uint32] // table name -> index into mappers
-	mappers   []distribution.Mapper
+	mappers   []Mapper
 }
 
 // LoadKeyspace parses and strictly validates a single sharded-keyspace VSchema.
@@ -166,7 +165,7 @@ func parseKeyspaceNode(root vibejson.Node) (*Keyspace, error) {
 		vCount, _ := vindexesNode.ObjectLen()
 		if vCount > 0 {
 			ks.vindexIdx.Reserve(vCount)
-			ks.mappers = make([]distribution.Mapper, 0, vCount)
+			ks.mappers = make([]Mapper, 0, vCount)
 			vIter, _ := vindexesNode.ObjectIter()
 			for nameNode, vNode, ok := vIter.Next(); ok; nameNode, vNode, ok = vIter.Next() {
 				scratch, ok = decodeJSONTextInto(scratch[:0], nameNode)
@@ -229,7 +228,7 @@ func decodeJSONTextInto(dst []byte, node vibejson.Node) ([]byte, bool) {
 	return node.AppendText(dst)
 }
 
-func parseVindexNode(node vibejson.Node, buf []byte) (distribution.Mapper, error) {
+func parseVindexNode(node vibejson.Node, buf []byte) (Mapper, error) {
 	if node.Kind() == document.Null {
 		return nil, &ConfigError{Reason: `vindex is missing a "type"`}
 	}
@@ -290,7 +289,7 @@ func parseVindexNode(node vibejson.Node, buf []byte) (distribution.Mapper, error
 	}
 }
 
-func parseMultiColNode(paramsNode vibejson.Node) (distribution.Mapper, error) {
+func parseMultiColNode(paramsNode vibejson.Node) (Mapper, error) {
 	var (
 		hasCount  bool
 		hasBytes  bool
@@ -339,7 +338,7 @@ func parseMultiColNode(paramsNode vibejson.Node) (distribution.Mapper, error) {
 	if err != nil {
 		return nil, &ConfigError{Reason: "column_count is not an integer"}
 	}
-	if count < 1 || count > distribution.KeyspaceWidth {
+	if count < 1 || count > KeyspaceWidth {
 		return nil, &ConfigError{Reason: "column_count must be between 1 and 8"}
 	}
 	if !hasVindex {
@@ -650,9 +649,9 @@ func jsonStringContainsNUL(node vibejson.Node) bool {
 	return false
 }
 
-// Mapper returns the distribution.Mapper bound to table, or a typed *ConfigError
+// Mapper returns the Mapper bound to table, or a typed *ConfigError
 // if the table is not defined in the keyspace.
-func (k *Keyspace) Mapper(table string) (distribution.Mapper, error) {
+func (k *Keyspace) Mapper(table string) (Mapper, error) {
 	idx, ok := k.tableIdx.GetString(table)
 	if !ok {
 		return nil, &ConfigError{Reason: fmt.Sprintf("table %q is not defined in the keyspace", table)}
@@ -660,9 +659,9 @@ func (k *Keyspace) Mapper(table string) (distribution.Mapper, error) {
 	return k.mappers[idx], nil
 }
 
-// Vindex returns the distribution.Mapper for a named vindex, or a typed
+// Vindex returns the Mapper for a named vindex, or a typed
 // *ConfigError if it is not defined in the keyspace.
-func (k *Keyspace) Vindex(name string) (distribution.Mapper, error) {
+func (k *Keyspace) Vindex(name string) (Mapper, error) {
 	idx, ok := k.vindexIdx.GetString(name)
 	if !ok {
 		return nil, &ConfigError{Reason: fmt.Sprintf("vindex %q is not defined in the keyspace", name)}

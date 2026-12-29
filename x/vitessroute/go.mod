@@ -4,7 +4,6 @@ go 1.27
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibejson v0.11.1
 	github.com/thesyncim/vibekit v0.5.0
 	vitess.io/vitess v0.24.2
@@ -23,5 +22,3 @@ require (
 	google.golang.org/grpc v1.80.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
-
-replace github.com/thesyncim/vibedb => ../..

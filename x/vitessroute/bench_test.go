@@ -3,14 +3,12 @@ package vitessroute
 import (
 	"reflect"
 	"testing"
-
-	"github.com/thesyncim/vibedb/distribution"
 )
 
 var (
-	benchPointSink distribution.KeyspacePoint
-	benchRangeSink distribution.KeyRange
-	benchDestSink  distribution.DestinationSet
+	benchPointSink KeyspacePoint
+	benchRangeSink KeyRange
+	benchDestSink  DestinationSet
 )
 
 func typeHasPointers(t reflect.Type) bool {
@@ -39,25 +37,25 @@ func TestVitessRouteZeroAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	intVal, err := distribution.NewNumber("18446744073709551615")
+	intVal, err := NewNumber("18446744073709551615")
 	if err != nil {
 		t.Fatal(err)
 	}
-	negVal, err := distribution.NewNumber("-9223372036854775808")
+	negVal, err := NewNumber("-9223372036854775808")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sciVal, err := distribution.NewNumber("1.2300e+5")
+	sciVal, err := NewNumber("1.2300e+5")
 	if err != nil {
 		t.Fatal(err)
 	}
-	strVal := distribution.NewString("tenant-alpha-42")
+	strVal := NewString("tenant-alpha-42")
 	prefix := []byte{0x12, 0xff, 0xff, 0xff}
 	overflowPrefix := []byte{0xff, 0xff, 0xff, 0xff}
 
-	singleInt := []distribution.Scalar{intVal}
-	singleStr := []distribution.Scalar{strVal}
-	pair := []distribution.Scalar{strVal, negVal}
+	singleInt := []Scalar{intVal}
+	singleStr := []Scalar{strVal}
+	pair := []Scalar{strVal, negVal}
 
 	tests := []struct {
 		name string
@@ -129,18 +127,18 @@ func BenchmarkVitessRoute(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	intVal, err := distribution.NewNumber("9223372036854775807")
+	intVal, err := NewNumber("9223372036854775807")
 	if err != nil {
 		b.Fatal(err)
 	}
-	negVal, err := distribution.NewNumber("-420012345")
+	negVal, err := NewNumber("-420012345")
 	if err != nil {
 		b.Fatal(err)
 	}
-	strVal := distribution.NewString("tenant-alpha-42")
-	singleInt := []distribution.Scalar{intVal}
-	singleStr := []distribution.Scalar{strVal}
-	pair := []distribution.Scalar{strVal, negVal}
+	strVal := NewString("tenant-alpha-42")
+	singleInt := []Scalar{intVal}
+	singleStr := []Scalar{strVal}
+	pair := []Scalar{strVal, negVal}
 	prefix := []byte{0x12, 0xff, 0xff, 0xff}
 
 	b.Run("xxhash_point_int", func(b *testing.B) {

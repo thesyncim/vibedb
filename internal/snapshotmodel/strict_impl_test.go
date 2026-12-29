@@ -1,9 +1,5 @@
 package snapshotmodel
 
-import (
-	"github.com/thesyncim/vibedb/internal/hlc"
-)
-
 // StrictOrder mode: clock rounds instead of commit wait.
 //
 // Every write acknowledged before another is invoked gets the smaller
@@ -51,7 +47,7 @@ import (
 // already >= ts(A). Either way X's HLC >= ts(A) before X stamps B.
 
 type strictWaiter struct {
-	c     hlc.Timestamp
+	c     hlcTimestamp
 	done  func()
 	since int64
 }
@@ -65,14 +61,14 @@ type strictNode struct {
 	added       []bool  // observer: peer is in this node's must-ack set
 	seenInc     []int   // observer: last incarnation heard from each peer
 	notAdded    []bool  // MutJoinerNotAdded: a rejoined peer never enters M
-	confirmedTo []hlc.Timestamp
-	pushedTo    []hlc.Timestamp
+	confirmedTo []hlcTimestamp
+	pushedTo    []hlcTimestamp
 	pushedAt    []int64
 	waiters     []strictWaiter
 	armed       bool
 	skipLeases  bool // MutSkipHandshake after a restart
 	// ceiling is the persisted HLC ceiling: durable, it survives restarts.
-	ceiling hlc.Timestamp
+	ceiling hlcTimestamp
 	// quarantineUntil is the local elapsed time before which this node,
 	// just restarted, confirms nothing: until then a lease it granted
 	// before the restart may still be valid, and its must-ack set is gone.
@@ -101,8 +97,8 @@ func (s *sim) strictReset(i int) {
 	st.added = make([]bool, n)
 	st.seenInc = make([]int, n)
 	st.notAdded = make([]bool, n)
-	st.confirmedTo = make([]hlc.Timestamp, n)
-	st.pushedTo = make([]hlc.Timestamp, n)
+	st.confirmedTo = make([]hlcTimestamp, n)
+	st.pushedTo = make([]hlcTimestamp, n)
 	st.pushedAt = make([]int64, n)
 	st.waiters = nil
 }
@@ -183,7 +179,7 @@ func (s *sim) heartbeat(i int) {
 				if q.seenInc[i] != 0 && s.has(MutJoinerNotAdded) {
 					q.notAdded[i] = true
 				}
-				q.confirmedTo[i], q.pushedTo[i] = hlc.Timestamp{}, hlc.Timestamp{}
+				q.confirmedTo[i], q.pushedTo[i] = hlcTimestamp{}, hlcTimestamp{}
 				q.added[i] = false
 				q.seenInc[i] = inc
 			}
@@ -261,7 +257,7 @@ func (s *sim) members(q int) []int {
 
 // awaitForward has q absorb c and calls done once every member of M(q)
 // absorbed it.
-func (s *sim) awaitForward(q int, c hlc.Timestamp, done func()) {
+func (s *sim) awaitForward(q int, c hlcTimestamp, done func()) {
 	if !s.nodes[q].up {
 		return
 	}
@@ -295,7 +291,7 @@ func (s *sim) forwardRound(q int) {
 		return
 	}
 	members := s.members(q)
-	var cmax hlc.Timestamp
+	var cmax hlcTimestamp
 	kept := st.waiters[:0]
 	var ready []func()
 	for _, w := range st.waiters {
@@ -362,7 +358,7 @@ func (s *sim) forwardRound(q int) {
 // strictConfirm starts a confirmation round for c from node from: every
 // node absorbs c and forwards it to its must-ack set; done runs once a
 // majority confirmed.
-func (s *sim) strictConfirm(from int, c hlc.Timestamp, done func()) {
+func (s *sim) strictConfirm(from int, c hlcTimestamp, done func()) {
 	if s.has(MutStamperSetOnly) {
 		start := s.now
 		s.awaitForward(from, c, func() {

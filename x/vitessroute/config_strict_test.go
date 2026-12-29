@@ -6,8 +6,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/thesyncim/vibedb/distribution"
 )
 
 func TestLoadKeyspaceStrictJSONEnvelope(t *testing.T) {
@@ -99,7 +97,7 @@ func BenchmarkLoadKeyspaceStrictJSON(b *testing.B) {
 			}
 			ks := &Keyspace{}
 			ks.vindexIdx.Reserve(len(raw.Vindexes))
-			ks.mappers = make([]distribution.Mapper, 0, len(raw.Vindexes))
+			ks.mappers = make([]Mapper, 0, len(raw.Vindexes))
 			for name := range raw.Vindexes {
 				ks.vindexIdx.PutString(name, uint32(len(ks.mappers)))
 				ks.mappers = append(ks.mappers, NewXXHashMapper())

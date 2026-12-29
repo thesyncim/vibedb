@@ -1,4 +1,4 @@
-package durable_test
+package replicatedstate_test
 
 import (
 	"errors"

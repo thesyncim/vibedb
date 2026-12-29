@@ -22,8 +22,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/thesyncim/vibedb/distribution"
 )
 
 const (
@@ -95,7 +93,7 @@ func goldenCorpus() []goldenCase {
 		mc(2, "4,4", strIn("")),
 		mc(2, "4,4", strIn(""), intIn("0", 0)),
 	)
-	// count=2 default (4,4) to pin the defaulted distribution.
+	// count=2 default (4,4) to pin the defaulted
 	cases = append(cases,
 		mc(2, "", strIn("日本語")),
 		mc(2, "", strIn("日本語"), uintIn("18446744073709551615", 1<<64-1)),
@@ -111,7 +109,7 @@ func goldenCorpus() []goldenCase {
 	return cases
 }
 
-func (gc goldenCase) computeUpstream(t *testing.T) distribution.DestinationSet {
+func (gc goldenCase) computeUpstream(t *testing.T) DestinationSet {
 	t.Helper()
 	if gc.vindex == "xxhash" {
 		return upstreamXXHash(t, newUpstreamXXHash(t), gc.inputs[0].upstreamValue())
@@ -120,14 +118,14 @@ func (gc goldenCase) computeUpstream(t *testing.T) distribution.DestinationSet {
 	return upstreamMultiCol(t, mc, upstreamRow(gc.inputs))
 }
 
-func (gc goldenCase) computeAdapter(t *testing.T) distribution.DestinationSet {
+func (gc goldenCase) computeAdapter(t *testing.T) DestinationSet {
 	t.Helper()
 	var (
-		ds  distribution.DestinationSet
+		ds  DestinationSet
 		err error
 	)
 	if gc.vindex == "xxhash" {
-		ds, err = NewXXHashMapper().MapPrefix([]distribution.Scalar{gc.inputs[0].adapterScalar(t)})
+		ds, err = NewXXHashMapper().MapPrefix([]Scalar{gc.inputs[0].adapterScalar(t)})
 	} else {
 		ds, err = adapterMultiColMapper(t, gc.count, gc.bytes).MapPrefix(adapterScalars(t, gc.inputs))
 	}
@@ -179,7 +177,7 @@ func (gc goldenCase) inputRecords() []gInput {
 	return out
 }
 
-func (gc goldenCase) record(dest distribution.DestinationSet) gRecord {
+func (gc goldenCase) record(dest DestinationSet) gRecord {
 	r := gRecord{Vindex: gc.vindex, Inputs: gc.inputRecords(), Dest: encodeDest(dest)}
 	if gc.vindex == "multicol" {
 		r.ColumnCount = gc.count
@@ -188,7 +186,7 @@ func (gc goldenCase) record(dest distribution.DestinationSet) gRecord {
 	return r
 }
 
-func encodeDest(d distribution.DestinationSet) gDest {
+func encodeDest(d DestinationSet) gDest {
 	switch {
 	case len(d.Points) == 1 && len(d.Ranges) == 0:
 		return gDest{Kind: "point", Ksid: hex.EncodeToString(d.Points[0][:])}
