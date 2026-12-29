@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // RBACObjectKind identifies the object namespace for an RBACGrant or default

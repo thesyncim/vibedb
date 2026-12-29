@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func uniqueIndexMetadataTable() sqldriver.TableInfo {

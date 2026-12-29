@@ -12,9 +12,9 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ErrGeneratedColumnWrite reports an attempt to explicitly insert or update a

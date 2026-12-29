@@ -5,8 +5,8 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // tryAppendAllInt8Rows emits a contiguous run of all-opInt8 or all-opInt8Binary

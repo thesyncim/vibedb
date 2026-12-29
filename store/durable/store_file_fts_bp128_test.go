@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibetin/pgfts"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func buildTestBP128Table(t testing.TB, count int) (*Table, string, []string, []string) {

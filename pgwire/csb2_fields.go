@@ -5,8 +5,8 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 const csb2HexLower = "000102030405060708090a0b0c0d0e0f" +

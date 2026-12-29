@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -18,6 +17,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

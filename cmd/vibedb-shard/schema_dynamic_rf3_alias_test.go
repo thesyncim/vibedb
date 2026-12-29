@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -20,6 +19,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	driverquery "github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

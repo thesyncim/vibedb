@@ -8,8 +8,8 @@ import (
 	"os"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type intSet []int

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {

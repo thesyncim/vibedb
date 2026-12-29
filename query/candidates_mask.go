@@ -1,11 +1,11 @@
 package query
 
 import (
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Declared index binding is deliberately late. A Query is immutable and may

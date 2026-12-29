@@ -4,12 +4,12 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type coordinatorPredicate struct {

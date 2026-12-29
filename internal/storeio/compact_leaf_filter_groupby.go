@@ -6,8 +6,8 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

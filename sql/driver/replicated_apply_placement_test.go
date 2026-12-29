@@ -15,12 +15,12 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

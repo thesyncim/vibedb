@@ -6,8 +6,8 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/index"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 const (

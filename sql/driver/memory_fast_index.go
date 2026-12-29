@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibekit/delta"
 	"github.com/thesyncim/vibedb/internal/index"
+	"github.com/thesyncim/vibekit/delta"
 )
 
 func encodeOrderPreservingI64(dst *[8]byte, v int64) []byte {

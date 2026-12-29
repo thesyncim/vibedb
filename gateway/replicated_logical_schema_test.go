@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func TestReplicatedLogicalSchemaReadsAcrossDistinctShardMachines(t *testing.T) {

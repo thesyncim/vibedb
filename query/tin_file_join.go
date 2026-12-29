@@ -3,11 +3,11 @@ package query
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibetin/tin"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // shouldSwapLegacyTinJoin reports whether a 2-table physical INNER JOIN has

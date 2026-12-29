@@ -9,10 +9,10 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibekit/orderedkey"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // A provisioning fragment is deliberately not a complete serving catalog: it

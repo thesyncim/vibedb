@@ -3,8 +3,8 @@ package gateway
 import (
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // An intrusive AVL directory over intents and committed versions. The key

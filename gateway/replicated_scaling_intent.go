@@ -6,8 +6,8 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func (authority *ReplicatedCatalogAuthority) validateScalingCompletion(ctx context.Context, intent ScalingIntent) error {

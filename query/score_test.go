@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // scoreBodies is the string body per tinMatchDocs key. d004's body is a

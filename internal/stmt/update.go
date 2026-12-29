@@ -5,8 +5,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 // RowUpdater computes the rows an UPDATE stores, with every per-row rule of

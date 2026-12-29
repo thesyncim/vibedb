@@ -14,8 +14,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 const (

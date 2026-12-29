@@ -3,9 +3,9 @@ package durable
 import (
 	"slices"
 
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 // ingestAheadMaxBytes bounds the rows read ahead for one round of leaves.

@@ -6,9 +6,9 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/cores"
 )
 
 // Parallel filter phase for the in-memory backends.

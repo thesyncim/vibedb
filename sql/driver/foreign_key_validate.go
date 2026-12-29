@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"math/bits"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // appendOrderedScalarFromRaw appends the canonical orderedkey representation of

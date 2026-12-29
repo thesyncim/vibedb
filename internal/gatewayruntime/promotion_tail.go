@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -22,6 +21,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/snapshot"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // runPrivateTail runs before opening any public listener. Only the supervisor

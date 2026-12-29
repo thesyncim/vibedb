@@ -5,8 +5,8 @@ package driver
 import (
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // Warm memoryAccess Holders, Tuples, and Touched allocate nothing.

@@ -10,9 +10,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 type colwireDirectMode uint8

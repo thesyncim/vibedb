@@ -5,11 +5,11 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 func (p *plan) tryRunFileTinJoinedTopK(

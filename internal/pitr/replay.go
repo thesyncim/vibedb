@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibekit/bytemap"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

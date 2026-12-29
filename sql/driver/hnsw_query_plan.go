@@ -9,12 +9,12 @@ import (
 	"strings"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 type hnswQueryPlan struct {

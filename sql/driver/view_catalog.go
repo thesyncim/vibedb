@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type viewCatalogResolver struct {

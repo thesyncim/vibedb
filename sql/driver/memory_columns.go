@@ -7,10 +7,10 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // Dense integer keys are implicit. Each non-key column stores only its

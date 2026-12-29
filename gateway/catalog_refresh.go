@@ -7,10 +7,10 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // catalogRefreshCoordinator serializes one authenticated catalog refresh per

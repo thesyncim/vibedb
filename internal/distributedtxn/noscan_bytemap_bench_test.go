@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func TestNoscanMVCCKeysScanArenaAndGCCompaction(t *testing.T) {

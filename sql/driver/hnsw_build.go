@@ -13,10 +13,10 @@ import (
 	"sync/atomic"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibekit/cores"
-	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 func hnswRBQLists(n int) int {

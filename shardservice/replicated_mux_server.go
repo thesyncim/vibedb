@@ -12,10 +12,10 @@ import (
 
 	"golang.org/x/sys/cpu"
 
-	"github.com/thesyncim/vibekit/bufpoison"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibekit/bufpoison"
 )
 
 const (

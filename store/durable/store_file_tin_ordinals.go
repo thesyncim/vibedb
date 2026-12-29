@@ -1,8 +1,8 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // tinKeySlab stores an ordered sequence of keys in a flat byte arena with a

@@ -5,9 +5,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func (k RBACObjectKind) byteTag() byte {

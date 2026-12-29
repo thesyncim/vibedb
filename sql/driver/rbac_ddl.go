@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func (c *conn) execRBACStatement(ctx context.Context, tree *sqlast.Statement) (sqldriver.Result, error) {

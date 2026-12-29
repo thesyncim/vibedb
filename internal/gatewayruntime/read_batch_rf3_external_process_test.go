@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 const readBatchRF3ExternalEnvironment = "VIBEDB_READ_BATCH_RF3_PROCESS_E2E"

@@ -9,9 +9,9 @@ import (
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // primaryExactStagedLeaf is one leaf staged durable by the bulk build or a

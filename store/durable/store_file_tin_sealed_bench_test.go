@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // BenchmarkTinSearchSealedVsHeap compares the sealed generation build

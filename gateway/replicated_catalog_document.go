@@ -5,8 +5,8 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/orderedkey"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 const (

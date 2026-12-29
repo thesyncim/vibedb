@@ -7,13 +7,13 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/graph/sqlgraph"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 var _ vibedb.DB = (*SQLSession)(nil)

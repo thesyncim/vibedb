@@ -5,11 +5,11 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // TinHit is one ranked full-text hit: the document key and its BM25 score.

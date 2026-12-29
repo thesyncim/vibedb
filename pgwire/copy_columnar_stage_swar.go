@@ -6,8 +6,8 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 const (

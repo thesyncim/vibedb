@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func textSession(t testing.TB) *Session {

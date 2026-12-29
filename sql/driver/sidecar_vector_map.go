@@ -7,8 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func resetSidecarKeyMap(keys *bytemap.Table[uint64], hint int) *bytemap.Table[uint64] {

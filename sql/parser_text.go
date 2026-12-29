@@ -4,8 +4,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibekit/textscan"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // matchASCII returns a canonical spelling from a list of ASCII literals.

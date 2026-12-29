@@ -11,10 +11,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ErrUnsupportedVSchema is the sentinel every strict-subset rejection matches

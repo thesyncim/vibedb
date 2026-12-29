@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // captureInsertConflictImagesLocked evaluates an INSERT ... ON CONFLICT and

@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rowlock"
+	"github.com/thesyncim/vibekit/bytemap"
 	"golang.org/x/sys/cpu"
 )
 

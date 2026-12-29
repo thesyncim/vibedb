@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // txKeySpan locates one key's bytes inside txWriteSet.keyArena.

@@ -9,9 +9,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ResetDischargedForCheckpointGroupActivation replaces a fully discharged

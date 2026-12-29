@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // CreateTable creates and catalogs an empty table named name, backed

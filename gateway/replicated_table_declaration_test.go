@@ -4,8 +4,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func TestReplicatedTableDeclarationsColdPersistenceAndHotResolution(t *testing.T) {

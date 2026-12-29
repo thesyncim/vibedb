@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // referencingRowsPage is the number of referencing rows read at once.

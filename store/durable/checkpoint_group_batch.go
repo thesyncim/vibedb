@@ -6,8 +6,8 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // checkpointGroupBatchWorkspace is protected by CheckpointGroup.mu. Fixed

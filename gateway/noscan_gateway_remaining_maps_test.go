@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func TestCatalogLoadedObjectsPutDeleteAndIndex(t *testing.T) {

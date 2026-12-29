@@ -11,8 +11,8 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibekit/bytemap"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // IndexFlags describe the physical and access-path properties certified by an

@@ -1,8 +1,8 @@
 package txnclock
 
 import (
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ExternalHistory is bounded first-committer-wins history whose revisions are

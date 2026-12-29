@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type rf3ServeNodeRuntimeOps struct {

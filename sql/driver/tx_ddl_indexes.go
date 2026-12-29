@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // validateVisibleRowsUnique checks that no two visible rows share a non-null tuple of idx.

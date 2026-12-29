@@ -3,8 +3,8 @@ package pgwire
 import (
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // simpleCacheMaxEntries bounds the simple-query preparation cache. Entries

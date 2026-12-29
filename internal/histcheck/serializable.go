@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // NonSerializable: the committed read-write transactions have a cycle in

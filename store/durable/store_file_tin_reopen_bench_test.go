@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 type benchCountingReaderAt struct {

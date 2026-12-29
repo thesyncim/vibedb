@@ -13,8 +13,8 @@ import (
 	"strings"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibekit/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func sqlTypeToExtKind(t string) ext.Kind {

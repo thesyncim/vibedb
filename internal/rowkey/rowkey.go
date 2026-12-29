@@ -13,11 +13,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // ErrKeyTooLarge reports a key longer than the caller's bound. It is the

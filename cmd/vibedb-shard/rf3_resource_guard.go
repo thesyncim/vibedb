@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // This uses real durable rows and the replicated machine on every host. Only

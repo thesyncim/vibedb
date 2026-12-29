@@ -7,9 +7,9 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // graphAdjacency is a ready, non-unique global index on the edge source.

@@ -9,11 +9,11 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Use one read-only transaction for the entire logical export. A backend

@@ -15,8 +15,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	_ "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 const (

@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibekit/bufpoison"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibekit/bufpoison"
 )
 
 func (server *ReplicatedServer) ServeLoopbackDevelopment(

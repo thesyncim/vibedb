@@ -6,12 +6,12 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 type rbqEntryScratch struct {

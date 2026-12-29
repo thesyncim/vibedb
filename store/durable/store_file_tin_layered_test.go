@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Layered durable builds: a sidecar base minus tombstones plus an in-memory

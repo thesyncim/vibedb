@@ -5,8 +5,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func TestResultRowBudgetRejectsBeforeMaterialization(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func TestVRT1SQLCutoverPureStorageAndParity(t *testing.T) {

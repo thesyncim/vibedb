@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func openDeltaTestTable(t *testing.T, baseRows int) (*Table, *TypedTupleSchema, *TableVRS1Index) {

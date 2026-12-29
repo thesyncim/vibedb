@@ -3,8 +3,8 @@ package pgwire
 import (
 	"testing"
 
-	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 func TestWireGraphIdentity(t *testing.T) {

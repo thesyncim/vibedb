@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func seedMultiRowExec(t testing.TB, c *conn, q string) {

@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 type vrs1BaseKeyKind uint8

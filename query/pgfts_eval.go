@@ -7,10 +7,10 @@ import (
 	"strconv"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibetin/pgfts"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // pgftsEvalScratch owns reusable pgfts TSVector and TSQuery scratch buffers

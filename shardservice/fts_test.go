@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibetin/tin"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 func ftsStatsReq(table, path, query string, shardID uint32) *ShardRequest {

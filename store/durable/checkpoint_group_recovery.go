@@ -6,8 +6,8 @@ import (
 	"math"
 	"os"
 
-	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // checkpointGroupBeforeMemberReplayHook is a deterministic package-test seam
