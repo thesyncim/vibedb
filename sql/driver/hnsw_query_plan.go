@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	ext "github.com/thesyncim/vibedb-ext"
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -510,32 +511,5 @@ func bindHNSWIntOperand(constVal, ordinal int, args []any) (int, bool) {
 }
 
 func parseHNSWQueryVectorParam(dst []float32, arg any) ([]float32, bool) {
-	switch v := arg.(type) {
-	case string:
-		vec, err := ext.ParseVectorTextF32(dst[:0], byteview.Bytes(v))
-		if err != nil || len(vec) == 0 {
-			return dst[:0], false
-		}
-		return vec, true
-	case []byte:
-		vec, err := ext.ParseVectorTextF32(dst[:0], v)
-		if err != nil || len(vec) == 0 {
-			return dst[:0], false
-		}
-		return vec, true
-	case vibejson.RawValue:
-		vec, err := ext.ParseVectorTextF32(dst[:0], v.Bytes())
-		if err != nil || len(vec) == 0 {
-			return dst[:0], false
-		}
-		return vec, true
-	case []float32:
-		if len(v) == 0 {
-			return dst[:0], false
-		}
-		dst = append(dst[:0], v...)
-		return dst, true
-	default:
-		return dst[:0], false
-	}
+	return indexcodec.ParseHNSWQueryVectorParam(dst, arg)
 }

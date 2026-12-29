@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	ext "github.com/thesyncim/vibedb-ext"
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -24,36 +25,19 @@ import (
 )
 
 const (
-	hnswCatalogSidecarFilename = "hnsw_indexes.json"
+	hnswCatalogSidecarFilename = indexcodec.HNSWCatalogSidecarFilename
 
 	hnswFlushDirtyThreshold = 256
-	hnswMaxEfSearch         = 65536
+	hnswMaxEfSearch         = indexcodec.HNSWMaxEfSearch
 )
 
-var hnswMapMagic = [8]byte{'V', 'H', 'M', 'A', 'P', '0', '0', '1'}
+var hnswMapMagic = indexcodec.HNSWMapMagic
 
 type hnswSearchResults = []hnsw.SearchResult
 
-type hnswIndexMeta struct {
-	Table          string `json:"table"`
-	Name           string `json:"name"`
-	ColumnPath     string `json:"column_path"`
-	Dim            int    `json:"dim"`
-	Metric         string `json:"metric"`
-	Quantization   string `json:"quantization"`
-	KeepFloat32    bool   `json:"keep_float32"`
-	M              int    `json:"m"`
-	EfConstruction int    `json:"ef_construction"`
-	EfSearch       int    `json:"ef_search"`
-	RaBitQBits     int    `json:"rabitq_bits,omitempty"`
-	UseVVR1        bool   `json:"use_vvr1,omitempty"`
-	FileBase       string `json:"file_base"`
-}
+type hnswIndexMeta = indexcodec.HNSWIndexMeta
 
-type hnswCatalogFile struct {
-	Version int             `json:"version"`
-	Indexes []hnswIndexMeta `json:"indexes,omitempty"`
-}
+type hnswCatalogFile = indexcodec.HNSWCatalogFile
 
 type hnswIndexEntry struct {
 	mu             sync.RWMutex
@@ -176,62 +160,23 @@ func (r *hnswRegistry) removeEntryLocked(name string) *hnswIndexEntry {
 }
 
 func (e *hnswIndexEntry) hnswConfig(dim, initialCap int) hnsw.Config {
-	return hnsw.Config{
-		Dim:             dim,
-		Metric:          e.metric,
-		Quantization:    e.quant,
-		KeepFloat32:     e.meta.KeepFloat32,
-		M:               e.meta.M,
-		EfConstruction:  e.meta.EfConstruction,
-		EfSearch:        e.meta.EfSearch,
-		InitialCapacity: initialCap,
-	}
+	return indexcodec.HNSWConfig(e.meta, e.metric, e.quant, dim, initialCap)
 }
 
 func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
-	trimmed := strings.TrimSpace(s)
-	switch {
-	case trimmed == "" || eqFoldASCII(trimmed, "cosine") || eqFoldASCII(trimmed, "cos") || eqFoldASCII(trimmed, "vector_cosine_ops"):
-		return hnsw.MetricCosine, "cosine", nil
-	case eqFoldASCII(trimmed, "l2") || eqFoldASCII(trimmed, "euclidean") || eqFoldASCII(trimmed, "vector_l2_ops"):
-		return hnsw.MetricL2, "l2", nil
-	case eqFoldASCII(trimmed, "ip") || eqFoldASCII(trimmed, "inner_product") || eqFoldASCII(trimmed, "dot") || eqFoldASCII(trimmed, "vector_ip_ops"):
-		return hnsw.MetricInnerProduct, "ip", nil
-	default:
-		return 0, "", fmt.Errorf("vibedb: unsupported HNSW metric %q (expected 'cosine', 'l2', or 'ip')", s)
-	}
+	return indexcodec.ParseHNSWMetricName(s)
 }
 
 func parseHNSWQuantName(s string) (hnsw.Quantization, string, error) {
-	q, _, norm, err := parseHNSWQuantAndRBQ(s)
-	return q, norm, err
+	return indexcodec.ParseHNSWQuantName(s)
 }
 
 func parseHNSWQuantAndRBQ(s string) (hnsw.Quantization, int, string, error) {
-	q, rbqBits, _, norm, err := parseHNSWQuantOptions(s)
-	return q, rbqBits, norm, err
+	return indexcodec.ParseHNSWQuantAndRBQ(s)
 }
 
 func parseHNSWQuantOptions(s string) (hnsw.Quantization, int, bool, string, error) {
-	trimmed := strings.TrimSpace(s)
-	switch {
-	case trimmed == "" || eqFoldASCII(trimmed, "sq8"):
-		return hnsw.QuantSQ8, 0, false, "sq8", nil
-	case eqFoldASCII(trimmed, "sq4"):
-		return hnsw.QuantSQ4, 0, false, "sq4", nil
-	case eqFoldASCII(trimmed, "f32") || eqFoldASCII(trimmed, "float32") || eqFoldASCII(trimmed, "none"):
-		return hnsw.QuantNone, 0, false, "f32", nil
-	case eqFoldASCII(trimmed, "rabitq2") || eqFoldASCII(trimmed, "rbq2"):
-		return hnsw.QuantSQ4, 2, false, "rabitq2", nil
-	case eqFoldASCII(trimmed, "rabitq4") || eqFoldASCII(trimmed, "rbq4") || eqFoldASCII(trimmed, "rabitq"):
-		return hnsw.QuantSQ4, 4, false, "rabitq4", nil
-	case eqFoldASCII(trimmed, "vamana2") || eqFoldASCII(trimmed, "vvr2"):
-		return hnsw.QuantSQ4, 2, true, "vamana2", nil
-	case eqFoldASCII(trimmed, "vamana") || eqFoldASCII(trimmed, "vamana4") || eqFoldASCII(trimmed, "vvr1") || eqFoldASCII(trimmed, "vvr4"):
-		return hnsw.QuantSQ4, 4, true, "vamana4", nil
-	default:
-		return 0, 0, false, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', 'f32', 'rabitq2', 'rabitq4', 'vamana2', or 'vamana4')", s)
-	}
+	return indexcodec.ParseHNSWQuantOptions(s)
 }
 
 type preparedHNSWIndexDDL struct {

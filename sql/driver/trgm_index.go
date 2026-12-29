@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -23,9 +24,9 @@ import (
 	"github.com/thesyncim/vibetin/trgm"
 )
 
-const trgmCatalogSidecarFilename = "trgm_indexes.json"
+const trgmCatalogSidecarFilename = indexcodec.TrgmCatalogSidecarFilename
 
-var trgmMapMagic = [8]byte{'V', 'T', 'M', 'A', 'P', '0', '0', '1'}
+var trgmMapMagic = indexcodec.TrgmMapMagic
 
 type trgmSearchScratchPtr = *trgm.SearchScratch
 
