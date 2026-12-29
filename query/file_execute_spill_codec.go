@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/filespill"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -34,14 +35,9 @@ const (
 	spillNumFlagSumIsBig      byte = 1 << 1
 )
 
-func appendSpillBytes(dst, b []byte) []byte {
-	dst = binary.AppendUvarint(dst, uint64(len(b)))
-	return append(dst, b...)
-}
-
+func appendSpillBytes(dst, b []byte) []byte { return filespill.AppendBytes(dst, b) }
 func appendSpillString(dst []byte, s string) []byte {
-	dst = binary.AppendUvarint(dst, uint64(len(s)))
-	return append(dst, s...)
+	return filespill.AppendString(dst, s)
 }
 
 func appendSpillScalar(dst []byte, s scalar) []byte {
@@ -175,13 +171,7 @@ func appendSpillGroup(dst []byte, g fileGroup, numScratch *[]byte) []byte {
 }
 
 func writeSpillFrame(w *bufio.Writer, buf []byte) error {
-	payloadLen := len(buf) - 4
-	if uint64(payloadLen) > uint64(^uint32(0)) {
-		return fmt.Errorf("query: spill record exceeds 4GiB frame limit")
-	}
-	binary.LittleEndian.PutUint32(buf[:4], uint32(payloadLen))
-	_, err := w.Write(buf)
-	return err
+	return mapFilespillErr(filespill.WriteFrame(w, buf))
 }
 
 type spillFrameReader struct {
@@ -405,10 +395,7 @@ func (d *spillDecoder) readNonNegInt(label string) (int, error) {
 }
 
 func (d *spillDecoder) expectCount(got, want uint64, label string) error {
-	if got != want {
-		return fmt.Errorf("%w: %s has %d entries, want %d", ErrSpillCorrupt, label, got, want)
-	}
-	return nil
+	return mapFilespillErr(filespill.ExpectCount(got, want, label))
 }
 
 func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, error) {

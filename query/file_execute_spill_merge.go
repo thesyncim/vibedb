@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/thesyncim/vibedb-ext/filespill"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -449,32 +450,16 @@ func (s *spillManager) reduceGroupRuns(runs []spillRun) ([]spillRun, error) {
 // reduceRuns consumes runs. Each output replaces an already consumed input
 // so later batches remain intact. A singleton needs no rewrite or extra quota.
 func (s *spillManager) reduceRuns(runs []spillRun, merge func([]spillRun) (spillRun, error)) ([]spillRun, error) {
-	for len(runs) > maxSpillFanIn {
-		next := runs[:0]
-		for start := 0; start < len(runs); start += maxSpillFanIn {
-			if err := s.cancel.err(); err != nil {
-				return nil, err
-			}
-			batch := runs[start:min(start+maxSpillFanIn, len(runs))]
-			if len(batch) == 1 {
-				next = append(next, batch[0])
-				break
-			}
-			merged, err := merge(batch)
-			if err != nil {
-				return nil, err
-			}
-			for _, run := range batch {
-				if err := s.remove(run); err != nil {
-					return nil, err
-				}
-			}
-			next = append(next, merged)
-		}
-		clear(runs[len(next):])
-		runs = next
+	if err := s.cancel.err(); err != nil {
+		return nil, err
 	}
-	return runs, nil
+	out, err := filespill.ReduceRuns(runs, maxSpillFanIn, nil, s.remove, func(batch []spillRun) (spillRun, error) {
+		if err := s.cancel.err(); err != nil {
+			return spillRun{}, err
+		}
+		return merge(batch)
+	})
+	return out, mapFilespillErr(err)
 }
 
 type resultGroupHeap struct {
