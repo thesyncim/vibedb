@@ -19,7 +19,7 @@ expansion tests and benchmarks in both modes from the repository root:
 
 ```sh
 for mode in nosimd simd; do
-  GOEXPERIMENT=$mode go test ./graph ./internal/graphwalk \
+  GOEXPERIMENT=$mode go test ./graph github.com/thesyncim/vibegraph/graphwalk \
     -run 'TestExpansionTails|TestPacked' -bench '^Benchmark(ShardExpand|GraphPacked)$' \
     -benchmem -count=3
 done
@@ -107,7 +107,7 @@ headers, and segment records use them to reject nonzero reserved bytes.
 | Range indexes (`internal/rangeidx`) | Point, overlap, containment, and adjacency tests over a block of bounds |
 | Dense bitmaps (`internal/bitmap`) | Word-wise `AND`, `ANDNOT`, and `OR` |
 | Transaction visibility (`internal/delta`) | Sum of visible `int64` values, 8 rows per iteration |
-| Graph traversal (`graph`, `internal/graphwalk`) | [Target extraction, membership, and weight pruning](#graph-adjacency) |
+| Graph traversal (`graph`, `vibegraph/graphwalk`) | [Target extraction, membership, and weight pruning](#graph-adjacency) |
 | WebAssembly host calls (`internal/wasmext`) | Vector distance over guest memory |
 
 ## Tails and alignment
@@ -141,11 +141,11 @@ scalar `ScoreSingle`.
 ## Graph adjacency
 
 Two distinct kernels operate during traversal.
-[Membership](../internal/graphwalk/packed.go) tests whether a packed
+[Membership](https://github.com/thesyncim/vibegraph/blob/v0.3.0/graphwalk/packed.go) tests whether a packed
 batch already contains the target vertex before enqueuing that layer.
 Batches of at least 16 bytes (four IDs) use vectors:
-[AVX2](../internal/graphwalk/packed_amd64.go) compares two vectors of
-eight IDs, while [NEON](../internal/graphwalk/packed_arm64.go) compares
+[AVX2](https://github.com/thesyncim/vibegraph/blob/v0.3.0/graphwalk/packed_amd64.go) compares two vectors of
+eight IDs, while [NEON](https://github.com/thesyncim/vibegraph/blob/v0.3.0/graphwalk/packed_arm64.go) compares
 four vectors of four IDs, and both finish with narrower vectors and
 then single IDs.
 
@@ -154,7 +154,7 @@ weights together so NEON or AVX2 can prune an entire group whose
 cheapest leg exceeds the remaining budget once the gateway holds a
 candidate path. Equal-cost ties, invalid signed weights, partial
 groups, and candidate edges still go through scalar checks; use
-`BenchmarkWeightPruning` in `./internal/graphwalk` to compare against
+`BenchmarkWeightPruning` in `github.com/thesyncim/vibegraph/graphwalk` to compare against
 the scalar baseline.
 
 Sealed graph extraction reads directed edges stored as four 32-bit
@@ -193,7 +193,7 @@ lengths, offsets, and boundary values:
 | PostgreSQL input | `TestPGInputSIMDScanMatchesNaive` and `TestByteaVectorParity` in `internal/pginput` |
 | Text folding and BM25 | `TestFoldASCIIWideParityAndZeroAllocs`, `TestBM25WideMatchesScalar` in `internal/tin` |
 | Token codes | `TestTokenEncodingScalarParity` in `internal/colbert` |
-| Graph targets and membership | `TestExpansionTails` in `graph`, `TestPacked` in `internal/graphwalk` |
+| Graph targets and membership | `TestExpansionTails` in `graph`, `TestPacked` in `vibegraph/graphwalk` |
 
 `ci.yml` verifies SIMD and scalar parity on amd64 and arm64, and the
 [packed-simd workflow](../.github/workflows/packed-simd.yml) runs native
@@ -209,6 +209,6 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 | Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
 | Text retrieval | [ASCII folding](https://github.com/thesyncim/vibetin/blob/main/tin/fold_wide.go), [batch scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25_wide.go) and [scalar scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) |
-| Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](../internal/graphwalk/packed.go) |
+| Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](https://github.com/thesyncim/vibegraph/blob/v0.3.0/graphwalk/packed.go) |
 | Vectors | [HNSW distances](https://github.com/thesyncim/vibevec/blob/main/hnsw/distance_arm64.go), [MaxSim](https://github.com/thesyncim/vibevec/blob/main/colbert/maxsim_arm64.go), and [bitmaps](https://github.com/thesyncim/vibekit/blob/main/bitmap/dense_arm64.go) |
 | Native performance checks | [AVX2 extrema script](../scripts/bench/run-packed-extrema-avx2.sh) |

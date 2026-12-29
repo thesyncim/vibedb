@@ -7,9 +7,9 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/graphprobe"
-	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibegraph/graphwalk"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 

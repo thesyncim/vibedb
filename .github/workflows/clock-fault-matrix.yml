@@ -10,7 +10,6 @@ on:
       - 'scripts/ci/graph-vm.sh'
       - 'scripts/ci/rf3-vm.sh'
       - 'graph/**'
-      - 'internal/graphwalk/**'
       - 'gateway/live_graph*.go'
       - 'go.mod'
       - 'go.sum'

@@ -73,7 +73,7 @@ implementation:
 | Storage and transaction time | `storemem`, `storeio`, `txnclock`, `hlc` |
 | Search expression parsing and fixtures | `tin`, `benchcorpus` |
 | Text, vector, and range indexing | `tin`, `pgfts`, `trgm`, `hnsw`, `sparsevec`, `colbert`, `hybrid`, `rangeidx` |
-| Graph traversal and sealing | `graphwalk`, `vgraph` |
+| Graph traversal and sealing | `graphprobe`, `vgraph` |
 | Consensus and log simulation | `raftcore`, `raftmodel`, `raftsim`, `raftstore`, `raftstore/seglog` |
 | Voting member hosting | `raftmember`, `multiraft`, `raftservice`, `raftserve`, `raftauthority`, `rafttransport` |
 | Command application and result recovery | `replication`, `replicatedstate`, `requestledger`, `resultformat`, `systemkey`, `snapshottransfer` |
