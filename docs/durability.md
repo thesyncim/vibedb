@@ -164,7 +164,7 @@ committed stage before serving requests.
 RF3 configurations with fixed-capacity journals and decision logs use
 portable allocation on macOS and Linux, validating the reservation on
 reopen without rewriting it; Linux also supports
-[strict private allocation](../internal/storeio/strict_allocation_linux.go).
+[strict private allocation](../pkg/storeio/strict_allocation_linux.go).
 A WAL-backed group can recover directly from the replicated log.
 
 ## Low-level `store/durable` modes
@@ -269,7 +269,7 @@ reading the files.
 
 Each durable table permits 1,024 concurrent snapshot leases across all
 generations by default. The
-[lease table](../internal/storeio/generation_leases.go) starts with
+[lease table](../pkg/storeio/generation_leases.go) starts with
 one 4 KiB block of 32 slots and allocates additional blocks on demand;
 new snapshots fail once all slots are occupied, so close snapshots
 promptly to free slots and allow page reclamation.
@@ -352,7 +352,7 @@ concurrent callers borrow reclaimable storage.
 
 The resident budget covers page data; frame records, dirty tracking,
 lookups, and the
-[free-space directory](../internal/storeio/page_cache_blocks.go)
+[free-space directory](../pkg/storeio/page_cache_blocks.go)
 require additional memory (one run-length byte and two links per slot,
 costing 5 bytes per slot through 65,535 slots and 9 bytes per slot for
 larger caches).
@@ -412,5 +412,5 @@ can hide occasional allocations; prefer `bytes/batch` and
 | --- | --- | --- |
 | Write barriers | [Options](../store/durable/store_file_options.go) and [durability](../store/durable/store_file_durability.go) | [Journal crash tests](../store/durable/store_file_journal_crash_test.go) |
 | Cross-table decisions | [Decision log](../store/durable/store_database_txn.go) | [Cross-table crash tests](../store/durable/store_database_txn_crash_test.go) |
-| Page placement | [Dirty zones](../internal/storeio/page_cache_dirty_zones.go) and [fold placement](../store/durable/store_file_fold_placement.go) | [Placement tests](../store/durable/store_file_fold_placement_test.go) |
+| Page placement | [Dirty zones](../pkg/storeio/page_cache_dirty_zones.go) and [fold placement](../store/durable/store_file_fold_placement.go) | [Placement tests](../store/durable/store_file_fold_placement_test.go) |
 | Replicated read visibility | [Checkpoint groups](../store/durable/checkpoint_group.go) | [Crash tests](../store/durable/checkpoint_group_read_fence_crash_test.go) and [uncertified reads](../store/durable/checkpoint_group_uncertified_read_test.go) |

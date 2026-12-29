@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	vgraph "github.com/thesyncim/vibegraph"
 	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibevec/hnsw"

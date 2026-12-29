@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibetin/tin"

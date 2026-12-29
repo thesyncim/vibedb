@@ -9,7 +9,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 

@@ -13,7 +13,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 )
 

@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func newRowLockTestCoordinator(t *testing.T, idleTimeout time.Duration) (*InteractiveCoordinator, *MemoryParticipantStore, *time.Time) {

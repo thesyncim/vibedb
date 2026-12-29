@@ -12,7 +12,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"golang.org/x/sys/unix"
 )

@@ -5,7 +5,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"

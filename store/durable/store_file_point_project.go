@@ -10,7 +10,7 @@ import (
 	"sync"
 	"weak"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // PointFieldKind identifies a scalar value decoded directly from a compact

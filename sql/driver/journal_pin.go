@@ -3,8 +3,8 @@ package driver
 import (
 	"crypto/sha256"
 
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Skip speculative frame construction when ordinary appends alone

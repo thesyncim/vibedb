@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func TestDropTableRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {

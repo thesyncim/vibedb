@@ -5,7 +5,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {

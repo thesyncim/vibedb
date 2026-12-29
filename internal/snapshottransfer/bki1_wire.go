@@ -5,7 +5,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibecodec/backupimage"
-	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 )
 
 // ExportPublishedArtifactBKI1 streams a published snapshot artifact from r into

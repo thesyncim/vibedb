@@ -3,7 +3,7 @@ package gateway
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/stmt"
+	"github.com/thesyncim/vibedb/pkg/stmt"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibemem/memlife"

@@ -1,7 +1,7 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Held acknowledgements let a caller that already serializes its writers, such

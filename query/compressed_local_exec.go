@@ -4,7 +4,7 @@ import (
 	"bytes"
 
 	"github.com/thesyncim/vibecodec/pipe"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

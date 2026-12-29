@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 )
 
 // The source only needs the snapshot identity and offset bounds. Keep paths,

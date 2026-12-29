@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // TestCheckpointGroupReadersDuringMemberDeviceCommit pins down what a reader

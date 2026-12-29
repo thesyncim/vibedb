@@ -1,6 +1,6 @@
 package main
 
-import "github.com/thesyncim/vibedb/internal/hlc"
+import "github.com/thesyncim/vibedb/pkg/hlc"
 
 // newRF3EntryClock returns the clock that stamps every Raft entry a leader on
 // this process appends. It is deliberately not the process HLC that admits

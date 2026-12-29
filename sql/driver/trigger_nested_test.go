@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
+	sqlstmt "github.com/thesyncim/vibedb/pkg/stmt"
 )
 
 var nestedHistory = []string{

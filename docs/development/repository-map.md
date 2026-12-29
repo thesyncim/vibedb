@@ -10,7 +10,7 @@ where the observed result first diverges:
 | --- | --- |
 | Local and remote Go callers disagree | [Session API](../../vibedb.go), [client](../../remote.go), [server](../../remote_server.go), and [frame codec](../../remote_wire.go) |
 | SQL is accepted but the client receives the wrong type | [SQL driver](../../sql/driver/) and [PostgreSQL wire server](../../pgwire/) |
-| A crash changes the rows returned | [Durable tables](../../store/durable/) and [storage I/O](../../internal/storeio/) |
+| A crash changes the rows returned | [Durable tables](../../store/durable/) and [storage I/O](../../pkg/storeio/) |
 | A routed request behaves differently on another node | [Gateway](../../gateway/), [placement](../../distribution/), and [Raft service](../../internal/raftservice/) |
 | A search result and graph disagree about a generation | [Corpus snapshot publication](https://github.com/thesyncim/vibedb-corpus/blob/main/snapshot.go) |
 

@@ -11,7 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/stmt"
+	"github.com/thesyncim/vibedb/pkg/stmt"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibemem/memlife"

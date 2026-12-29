@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	dml "github.com/thesyncim/vibedb/internal/stmt"
+	dml "github.com/thesyncim/vibedb/pkg/stmt"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"

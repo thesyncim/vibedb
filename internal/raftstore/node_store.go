@@ -17,7 +17,7 @@ import (
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

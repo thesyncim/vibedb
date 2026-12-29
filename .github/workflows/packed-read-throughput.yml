@@ -2,8 +2,8 @@ name: packed read throughput
 on:
   pull_request:
     paths:
-      - 'internal/storeio/compact_primary_scan*.go'
-      - 'internal/storeio/compact_stream_codec.go'
+      - 'pkg/storeio/compact_primary_scan*.go'
+      - 'pkg/storeio/compact_stream_codec.go'
       - 'store/durable/store_file_parallel_scan_bench_test.go'
       - 'store/durable/store_file_high_cardinality_point_bench_test.go'
       - '.github/workflows/packed-read-throughput.yml'

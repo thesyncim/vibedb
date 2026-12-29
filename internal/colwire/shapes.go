@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Stored leaves keep documents of one shape as a text all of them share and a

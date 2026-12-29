@@ -8,7 +8,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func buildPassthroughTestLeaf(t testing.TB, n int) ([]byte, storeio.CompactPrimaryStripeView, []storeio.CommonPrimaryLeafRecord) {

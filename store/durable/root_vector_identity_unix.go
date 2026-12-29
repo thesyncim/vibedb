@@ -7,7 +7,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Keep the same three-way identity check as os.SameFile without constructing

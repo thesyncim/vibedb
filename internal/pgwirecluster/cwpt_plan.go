@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // cwptEmitOp resolves (RawStreamKind, StructuralKind, pgwire.WireOp) once per column

@@ -13,7 +13,7 @@ case "$lane" in
     # filters concurrently. The storeio package is independent and can build
     # while the durable binary compiles.
     go test -race -timeout=25m -skip 'Qualification' -run "$selected" \
-      ./internal/storeio/ >"$work/storeio.log" 2>&1 &
+      ./pkg/storeio/ >"$work/storeio.log" 2>&1 &
     storeio_pid=$!
     go test -race -c -o "$work/durable.test" ./store/durable/
     "$work/durable.test" -test.timeout=25m -test.run="$heavy" \
@@ -39,7 +39,7 @@ case "$lane" in
     ;;
   storeio)
     exec go test -race -timeout=25m -skip 'Qualification' -run "$selected" \
-      ./internal/storeio/
+      ./pkg/storeio/
     ;;
   durable-heavy)
     exec go test -race -timeout=25m -run "$heavy" ./store/durable/

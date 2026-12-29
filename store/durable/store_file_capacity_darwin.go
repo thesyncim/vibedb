@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func strictlyAllocateFile(file *os.File, current, target int64) error {

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // canMergePrimaryBatchColumns reports whether a leaf's changes can be merged

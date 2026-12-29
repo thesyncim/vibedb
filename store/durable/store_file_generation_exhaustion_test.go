@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func TestPrimaryMutationGenerationExhaustionIsSideEffectFree(t *testing.T) {

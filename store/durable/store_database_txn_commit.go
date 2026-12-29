@@ -8,7 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedTable, limits TxnLimits) (err error) {

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func verifyRootVectorEntry(file *os.File, path string, opened os.FileInfo) (int64, error) {

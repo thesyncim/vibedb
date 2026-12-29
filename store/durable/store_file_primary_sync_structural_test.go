@@ -9,7 +9,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // primaryStructuralSplitValue is deliberately stream-incompressible enough to

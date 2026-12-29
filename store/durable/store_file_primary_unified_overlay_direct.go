@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // stampDirectSlotWriter publishes an already-initialized record index into the

@@ -5,7 +5,7 @@ package driver
 import (
 	"crypto/sha256"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	pb "go.etcd.io/raft/v3/raftpb"
 )

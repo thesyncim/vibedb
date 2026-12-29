@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // A checkpoint in several parts leaves the exact indexes to its last commit, so
 // a crash between two parts leaves a file whose leaves are newer than its

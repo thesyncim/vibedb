@@ -8,7 +8,7 @@ import (
 	"math/bits"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

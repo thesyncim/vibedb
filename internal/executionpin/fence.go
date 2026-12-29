@@ -1,6 +1,6 @@
 package executionpin
 
-import "github.com/thesyncim/vibedb/internal/hlc"
+import "github.com/thesyncim/vibedb/pkg/hlc"
 
 // ValidateSideEffectFence proves that expected is still the exact active
 // controller certificate at a linearizable ledger-home read position, and

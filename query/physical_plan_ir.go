@@ -5,7 +5,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // MaxPhysicalPlanNodes bounds the flat, pointer-free PhysicalPlan arena.

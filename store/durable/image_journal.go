@@ -4,8 +4,8 @@ import (
 	"errors"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // InstallImage copies a closed checkpoint and creates its fresh journal in

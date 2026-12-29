@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	dml "github.com/thesyncim/vibedb/internal/stmt"
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	dml "github.com/thesyncim/vibedb/pkg/stmt"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"

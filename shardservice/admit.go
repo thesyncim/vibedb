@@ -6,7 +6,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // ErrUnsupportedReadPolicy reports a consistency policy the shard cannot honor

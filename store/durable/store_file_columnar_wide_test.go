@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func openTestFile(t *testing.T, path string) *os.File {

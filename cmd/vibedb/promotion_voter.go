@@ -23,8 +23,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 	"github.com/thesyncim/vibedb/snapshot"
 )
 
