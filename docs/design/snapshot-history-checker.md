@@ -14,7 +14,7 @@ deliberate protocol faults to verify that each anomaly remains detectable.
 | Component | Role |
 | --- | --- |
 | [History checker](../../internal/histcheck/doc.go) | Tests whether a recorded history satisfies each consistency property; its only shared implementation type is `hlc.Timestamp`. |
-| [Simulator](../../internal/snapshotmodel/doc.go) | Identifies which protocol rules prevent anomalies under controlled failure schedules. |
+| [Simulator](../../internal/snapshotmodel/doc_impl_test.go) | Identifies which protocol rules prevent anomalies under controlled failure schedules. |
 | [RF3 test](../../internal/raftservice/snapshot_history_rf3_test.go) | Confirms that an untimestamped `read_batch` can fracture a durable write across two groups when one leg is delayed, whereas a read [at one timestamp](as-of-reads.md) does not. |
 | [Commit timestamp test](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` checks that two real RF3 groups commit a shared transaction at one timestamp and verifies the resulting history. |
 | [As-of history tests](../../internal/replicatedstate/closed_timestamp_history_test.go) | `TestAsOfReadsPassTheHistoryChecker` and `TestClosedTimestampReadsPassTheHistoryChecker` must pass against the real before-image window, and `TestAsOfMutationsAreCaught` must trigger `snapshot-inconsistent`. |
@@ -158,7 +158,7 @@ floor to the commit clock.
 
 ## StrictOrder mode: clock rounds
 
-In [StrictOrder](../../internal/snapshotmodel/strict.go), disconnected groups
+In [StrictOrder](../../internal/snapshotmodel/strict_impl_test.go), disconnected groups
 order writes despite clock skew by forcing writers to propagate timestamps
 before acknowledging success. Nodes may issue timestamps only while holding
 enough valid grants under an assumed bound `ρ` on elapsed-clock rate drift.
@@ -299,5 +299,5 @@ true time and drags every group forward:
 ## Source map
 
 - Checker: [internal/histcheck/doc.go](../../internal/histcheck/doc.go), [check.go](../../internal/histcheck/check.go), [consistency.go](../../internal/histcheck/consistency.go), [linearize.go](../../internal/histcheck/linearize.go)
-- Model: [internal/snapshotmodel/doc.go](../../internal/snapshotmodel/doc.go), [group.go](../../internal/snapshotmodel/group.go), [client.go](../../internal/snapshotmodel/client.go), [strict.go](../../internal/snapshotmodel/strict.go)
+- Model: [internal/snapshotmodel/doc_impl_test.go](../../internal/snapshotmodel/doc_impl_test.go), [group.go](../../internal/snapshotmodel/group_impl_test.go), [client.go](../../internal/snapshotmodel/client_impl_test.go), [strict.go](../../internal/snapshotmodel/strict_impl_test.go)
 - Tests: [model_test.go](../../internal/snapshotmodel/model_test.go), [strict_test.go](../../internal/snapshotmodel/strict_test.go), [snapshot_history_rf3_test.go](../../internal/raftservice/snapshot_history_rf3_test.go)
