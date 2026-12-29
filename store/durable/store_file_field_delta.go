@@ -98,9 +98,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		op.Handled = false
 		op.Updated = false
 		op.Err = nil
-		if len(op.Key) == 0 || len(op.FieldKey) < 3 ||
-			op.FieldKey[0] != '"' || op.FieldKey[len(op.FieldKey)-1] != ':' ||
-			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+		if !c.validFieldDeltaOp(op.Key, op.FieldKey) {
 			continue
 		}
 		if len(op.Key) > fieldDeltaInlineKeyCap || len(op.FieldKey) > fieldDeltaInlineFieldKeyCap {
@@ -160,12 +158,8 @@ func (c *Table) UpdateJSONIntFieldDirect(
 	op FieldDeltaOp,
 	operand int64,
 ) (handled bool, updated bool, err error) {
-	if c == nil || len(key) == 0 || len(fieldKey) < 3 ||
-		fieldKey[0] != '"' || fieldKey[len(fieldKey)-1] != ':' ||
+	if c == nil || !c.validFieldDeltaOp(key, fieldKey) ||
 		c.options.OpaqueValues || c.isColumnar() || c.onlineIndexBuild.Load() {
-		return false, false, nil
-	}
-	if len(key) > c.options.MaxKeyBytes || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return false, false, nil
 	}
 	if !c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass {
@@ -225,114 +219,22 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 		state.root.Generation >= fileLogicalCutGenerationMask {
 		return false, false, nil
 	}
-	route, routeErr := c.currentPrimaryResidentRoute(state, key)
-	if routeErr != nil {
-		return false, false, nil
-	}
-	if route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes {
-		return false, false, nil
-	}
 	overlay := c.overlay()
 	vrtSchema := c.TypedTupleSchema()
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 
-	var (
-		oldRaw         []byte
-		stableSlot     uint8
-		previousWide   bool
-		encodedBase    int
-		overlayFastHit bool
+	route, oldRaw, stableSlot, previousWide, encodedBase, overlayFastHit, deletedOrMissing, ok, resolveErr := c.resolveFieldDeltaTarget(
+		state, router, overlay, vrtSchema, key, true,
 	)
-	if vrtSchema != nil {
-		current, disposition, overlaySlot, prevWide := overlay.lookupPending(
-			route.Bucket, route.Hash, key,
-		)
-		switch disposition {
-		case primaryUnifiedOverlayDeleted:
-			return true, false, nil
-		case primaryUnifiedOverlayValue:
-			if IsTypedTuple(current) {
-				oldRaw = current
-				stableSlot = overlaySlot
-				previousWide = prevWide
-				overlayFastHit = true
-			}
-		}
+	if resolveErr != nil {
+		return false, false, resolveErr
 	}
-	if !overlayFastHit {
-		lease, acquireErr := router.AcquireLeaf(c.cache, route)
-		if acquireErr != nil {
-			return false, false, acquireErr
-		}
-		if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
-			lease.Release()
-			return false, false, nil
-		}
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-		)
-		if !ok {
-			lease.Release()
-			return false, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		largeUnindexed := stripe.Len() > storeio.CommonPrimaryLeafWideSlots
-		if largeUnindexed && primarySlotGeometryMaintained(state.root) {
-			lease.Release()
-			return false, false, nil
-		}
-		baseRank, baseFound := stripe.FindKey(key)
-		baseSlot, slotOK := uint8(0), largeUnindexed
-		if !largeUnindexed && baseFound {
-			baseSlot, slotOK = stripe.PostingSlot(baseRank)
-			if !slotOK {
-				lease.Release()
-				return false, false, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-		}
-		current, disposition, overlaySlot, prevWide := overlay.lookupPending(
-			route.Bucket, route.Hash, key,
-		)
-		previousWide = prevWide
-		stableSlot = baseSlot
-		switch disposition {
-		case primaryUnifiedOverlayValue:
-			oldRaw = current
-			stableSlot = overlaySlot
-		case primaryUnifiedOverlayDeleted:
-			lease.Release()
-			return true, false, nil
-		case primaryUnifiedOverlayMissing:
-			if !baseFound {
-				lease.Release()
-				return true, false, nil
-			}
-			if largeUnindexed {
-				stableSlot, slotOK = overlay.chooseLargeUnindexedSlot(route.Bucket, route.Hash)
-				if !slotOK {
-					lease.Release()
-					return false, false, nil
-				}
-			}
-			if _, overflow := stripe.OverflowRef(baseRank); overflow {
-				lease.Release()
-				return false, false, nil
-			}
-			var decoded bool
-			c.overflowValueScratch, decoded = stripe.AppendValue(
-				c.overflowValueScratch[:0], baseRank,
-			)
-			if !decoded {
-				lease.Release()
-				return false, false, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			oldRaw = c.overflowValueScratch
-		default:
-			lease.Release()
-			return false, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		encodedBase = stripe.EncodedPayloadBytes()
-		lease.Release()
+	if !ok {
+		return false, false, nil
+	}
+	if deletedOrMissing {
+		return true, false, nil
 	}
 
 	newDoc, newVal, unchanged, spliced := c.mutateIntFieldRow(
@@ -418,73 +320,81 @@ func (c *Table) resolveFieldDeltaTarget(
 	overlay *primaryUnifiedOverlay,
 	vrtSchema *TypedTupleSchema,
 	reqKey []byte,
-) (route storeio.ResidentPrimaryRoute, oldRaw []byte, stableSlot uint8, encodedBase int, overlayFastHit, deletedOrMissing, ok bool, err error) {
+	allowLargeUnindexed bool,
+) (route storeio.ResidentPrimaryRoute, oldRaw []byte, stableSlot uint8, previousWide bool, encodedBase int, overlayFastHit, deletedOrMissing, ok bool, err error) {
 	route, routeErr := c.currentPrimaryResidentRoute(state, reqKey)
 	if routeErr != nil || route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes {
-		return route, nil, 0, 0, false, false, false, nil
+		return route, nil, 0, false, 0, false, false, false, nil
 	}
 	if vrtSchema != nil {
-		current, disposition, overlaySlot, _ := overlay.lookupPending(route.Bucket, route.Hash, reqKey)
+		current, disposition, overlaySlot, prevWide := overlay.lookupPending(route.Bucket, route.Hash, reqKey)
 		switch disposition {
 		case primaryUnifiedOverlayDeleted:
-			return route, nil, 0, 0, false, true, true, nil
+			return route, nil, 0, false, 0, false, true, true, nil
 		case primaryUnifiedOverlayValue:
 			if IsTypedTuple(current) {
-				return route, current, overlaySlot, 0, true, false, true, nil
+				return route, current, overlaySlot, prevWide, 0, true, false, true, nil
 			}
 		}
 	}
 	lease, acquireErr := router.AcquireLeaf(c.cache, route)
 	if acquireErr != nil {
-		return route, nil, 0, 0, false, false, false, acquireErr
+		return route, nil, 0, false, 0, false, false, false, acquireErr
 	}
 	defer lease.Release()
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
-		return route, nil, 0, 0, false, false, false, nil
+		return route, nil, 0, false, 0, false, false, false, nil
 	}
 	stripe, sok := storeio.AdmittedCachedCompactPrimaryStripe(
 		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 	)
 	if !sok {
-		return route, nil, 0, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+		return route, nil, 0, false, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	if stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
-		return route, nil, 0, 0, false, false, false, nil
+	largeUnindexed := stripe.Len() > storeio.CommonPrimaryLeafWideSlots
+	if largeUnindexed && (!allowLargeUnindexed || primarySlotGeometryMaintained(state.root)) {
+		return route, nil, 0, false, 0, false, false, false, nil
 	}
 	baseRank, baseFound := stripe.FindKey(reqKey)
-	baseSlot := uint8(0)
-	if baseFound {
-		var slotOK bool
+	baseSlot, slotOK := uint8(0), largeUnindexed
+	if !largeUnindexed && baseFound {
 		baseSlot, slotOK = stripe.PostingSlot(baseRank)
 		if !slotOK {
-			return route, nil, 0, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+			return route, nil, 0, false, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 	}
-	current, disposition, overlaySlot, _ := overlay.lookupPending(route.Bucket, route.Hash, reqKey)
+	current, disposition, overlaySlot, prevWide := overlay.lookupPending(route.Bucket, route.Hash, reqKey)
+	previousWide = prevWide
 	stableSlot = baseSlot
 	switch disposition {
 	case primaryUnifiedOverlayValue:
 		oldRaw = current
 		stableSlot = overlaySlot
 	case primaryUnifiedOverlayDeleted:
-		return route, nil, 0, 0, false, true, true, nil
+		return route, nil, 0, false, 0, false, true, true, nil
 	case primaryUnifiedOverlayMissing:
 		if !baseFound {
-			return route, nil, 0, 0, false, true, true, nil
+			return route, nil, 0, false, 0, false, true, true, nil
+		}
+		if largeUnindexed {
+			stableSlot, slotOK = overlay.chooseLargeUnindexedSlot(route.Bucket, route.Hash)
+			if !slotOK {
+				return route, nil, 0, false, 0, false, false, false, nil
+			}
 		}
 		if _, overflow := stripe.OverflowRef(baseRank); overflow {
-			return route, nil, 0, 0, false, false, false, nil
+			return route, nil, 0, false, 0, false, false, false, nil
 		}
 		var decoded bool
 		c.overflowValueScratch, decoded = stripe.AppendValue(c.overflowValueScratch[:0], baseRank)
 		if !decoded {
-			return route, nil, 0, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+			return route, nil, 0, false, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		oldRaw = c.overflowValueScratch
 	default:
-		return route, nil, 0, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+		return route, nil, 0, false, 0, false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	return route, oldRaw, stableSlot, stripe.EncodedPayloadBytes(), false, false, true, nil
+	return route, oldRaw, stableSlot, previousWide, stripe.EncodedPayloadBytes(), false, false, true, nil
 }
 
 func failStagedFieldDeltas(
@@ -558,9 +468,7 @@ func (c *Table) stageFieldDeltaRequests(
 			op := &ops[ri]
 			op.Handled, op.Updated, op.Err = false, false, nil
 			reqKey, reqFieldKey, reqOp, reqOperand = op.Key, op.FieldKey, op.Op, op.Operand
-			if len(reqKey) == 0 || len(reqFieldKey) < 3 ||
-				reqFieldKey[0] != '"' || reqFieldKey[len(reqFieldKey)-1] != ':' ||
-				len(reqKey) > c.options.MaxKeyBytes || len(reqKey) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			if !c.validFieldDeltaOp(reqKey, reqFieldKey) {
 				continue
 			}
 		} else {
@@ -640,8 +548,8 @@ func (c *Table) stageFieldDeltaRequests(
 			mark(ri, true, true, nil)
 			continue
 		} else {
-			route, oldRaw, stableSlot, encodedBase, overlayFastHit, deletedOrMissing, ok, err := c.resolveFieldDeltaTarget(
-				state, router, overlay, vrtSchema, reqKey,
+			route, oldRaw, stableSlot, _, encodedBase, overlayFastHit, deletedOrMissing, ok, err := c.resolveFieldDeltaTarget(
+				state, router, overlay, vrtSchema, reqKey, false,
 			)
 			if err != nil {
 				mark(ri, false, false, err)
@@ -765,20 +673,18 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 
 	maxPayload := storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize
-	fc.initScratch()
-	defer func() {
+	clearBatch := func() {
 		fc.resetScratch()
 		c.batchOverlayMutations = c.batchOverlayMutations[:0]
 		c.batchJournalEntries = c.batchJournalEntries[:0]
 		c.batchJournalPlan = storeio.RecoveryBatchPlan{}
-	}()
+	}
+	fc.initScratch()
+	defer clearBatch()
 
 	for attempt := range 2 {
 		if attempt > 0 {
-			fc.resetScratch()
-			c.batchOverlayMutations = c.batchOverlayMutations[:0]
-			c.batchJournalEntries = c.batchJournalEntries[:0]
-			c.batchJournalPlan = storeio.RecoveryBatchPlan{}
+			clearBatch()
 		}
 		if len(c.primaryPendingParents) != 0 {
 			if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil || len(c.primaryPendingParents) != 0 {

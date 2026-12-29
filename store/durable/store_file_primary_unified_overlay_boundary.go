@@ -90,6 +90,13 @@ func searchFoldBoundarySlice(ov []uint64, n int, generation uint64) uint64 {
 	return searchFoldBoundary(n, generation, func(i int) uint64 { return ov[i] }, ov)
 }
 
+func (b *primaryUnifiedOverlayBucket) resetUsedSlots(epoch uint64) {
+	for i := range b.usedSlots {
+		b.usedSlots[i].Store(0)
+	}
+	b.usedSlotsEpoch.Store(epoch)
+}
+
 func (b *primaryUnifiedOverlayBucket) resetPending() {
 	b.head.Store(0)
 	b.reservedBytes.Store(0)
@@ -101,10 +108,7 @@ func (b *primaryUnifiedOverlayBucket) resetPending() {
 	for i := range b.insertSlots {
 		b.insertSlots[i].Store(0)
 	}
-	for i := range b.usedSlots {
-		b.usedSlots[i].Store(0)
-	}
-	b.usedSlotsEpoch.Store(0)
+	b.resetUsedSlots(0)
 	b.scalarBase = storeio.PageRef{}
 	b.scalarShape = 0
 	b.scalarHole = 0
@@ -160,6 +164,19 @@ func appendFoldBoundary(
 	count.Store(uint32(n + 1))
 }
 
+func lastFoldBoundary(inline []atomic.Uint64, n int, ovPtr *[]uint64) uint64 {
+	if n == 0 {
+		return 0
+	}
+	if n <= len(inline) {
+		return inline[n-1].Load()
+	}
+	if ovPtr != nil && len(*ovPtr) >= n {
+		return (*ovPtr)[n-1]
+	}
+	return 0
+}
+
 func (o *primaryUnifiedOverlay) recordFoldBoundary(generation uint64) {
 	count := o.count.Load()
 	if count == 0 {
@@ -167,14 +184,7 @@ func (o *primaryUnifiedOverlay) recordFoldBoundary(generation uint64) {
 	}
 	lastRecordGen := o.records[count-1].generation
 	n := int(o.foldCount.Load())
-	var lastBoundary uint64
-	if n > 0 {
-		if n <= len(o.foldInline) {
-			lastBoundary = o.foldInline[n-1].Load()
-		} else if ov := o.foldOverflow.Load(); ov != nil && len(*ov) >= n {
-			lastBoundary = (*ov)[n-1]
-		}
-	}
+	lastBoundary := lastFoldBoundary(o.foldInline[:], n, o.foldOverflow.Load())
 	if lastRecordGen <= lastBoundary || generation <= lastBoundary {
 		return
 	}
@@ -219,15 +229,11 @@ func (o *primaryUnifiedOverlay) recordBucketFoldBoundary(slot uint32, generation
 	b := &o.buckets[slot]
 	n := int(b.foldCount.Load())
 	spill := o.bucketFoldOverflow.Load()
-	var last uint64
-	if n > 0 {
-		if n <= len(b.foldInline) {
-			last = b.foldInline[n-1].Load()
-		} else if ov := spill[slot].Load(); ov != nil && len(*ov) >= n {
-			last = (*ov)[n-1]
-		}
+	var ov *[]uint64
+	if spill != nil {
+		ov = spill[slot].Load()
 	}
-	if generation <= last {
+	if generation <= lastFoldBoundary(b.foldInline[:], n, ov) {
 		return
 	}
 	var overflow *atomic.Pointer[[]uint64]

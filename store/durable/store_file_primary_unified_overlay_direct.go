@@ -162,6 +162,63 @@ func decodePackedScalarVal(kind PointFieldKind, flags uint8, bit uint, raw uint6
 	}
 }
 
+func decodePackedScalarSlot(
+	arena []byte, buf []byte, bufOff *int,
+	k PointFieldKind, flags uint8, bit uint, raw uint64,
+) PointFieldValue {
+	if k != PointFieldString && k != PointFieldRaw {
+		return decodePackedScalarVal(k, flags, bit, raw)
+	}
+	s, e := uint32(raw), uint32(raw>>32)
+	n := int(e - s)
+	copied := buf[*bufOff : *bufOff+n]
+	copy(copied, arena[s:e])
+	*bufOff += n
+	val := PointFieldValue{Kind: k, Raw: copied}
+	if k == PointFieldString {
+		val.Text = copied[1 : n-1]
+	}
+	return val
+}
+
+func packPackedScalarSlot(
+	slot int, k PointFieldKind, v PointFieldValue,
+	rawSpan uint64, kindsLens *uint64, intVals *[4]uint64, flags *uint8,
+) {
+	*kindsLens |= uint64(k) << uint(slot*8)
+	switch k {
+	case PointFieldString, PointFieldRaw:
+		intVals[slot] = rawSpan
+		if k == PointFieldRaw {
+			*flags |= overlayScalarFlagHasRaw
+		}
+	case PointFieldBool:
+		if v.BoolVal {
+			*flags |= 1 << (overlayScalarFlagBoolShift + uint(slot))
+		}
+	default:
+		intVals[slot] = uint64(v.IntVal)
+	}
+}
+
+func packScalarName(nw *[5]uint64, pos *int, name string) {
+	for j := 0; j < len(name); j++ {
+		nw[*pos>>3] |= uint64(name[j]) << uint((*pos&7)*8)
+		*pos++
+	}
+}
+
+func scalarSpanBytes(k PointFieldKind, raw uint64, arenaLen uint64) (int, bool) {
+	if k != PointFieldString && k != PointFieldRaw {
+		return 0, true
+	}
+	s, e := uint32(raw), uint32(raw>>32)
+	if e < s || uint64(e) > arenaLen || (k == PointFieldString && e-s < 2) {
+		return 0, false
+	}
+	return int(e - s), true
+}
+
 func (o *primaryUnifiedOverlay) lookupScalarDeltaFastWithHead(
 	head uint32,
 	bucket storeio.BucketID,
@@ -256,24 +313,20 @@ func (o *primaryUnifiedOverlay) lookupScalarDeltaFastWithHead(
 	totalCopy := 0
 	if wherePresent {
 		kinds[0] = PointFieldKind(uint8(kindsLens))
-		if kinds[0] == PointFieldString || kinds[0] == PointFieldRaw {
-			s, e := uint32(rawVals[0]), uint32(rawVals[0]>>32)
-			if e < s || uint64(e) > arenaLen || (kinds[0] == PointFieldString && e-s < 2) {
-				return PointFieldValue{}, false, false
-			}
-			totalCopy += int(e - s)
+		nb, ok := scalarSpanBytes(kinds[0], rawVals[0], arenaLen)
+		if !ok {
+			return PointFieldValue{}, false, false
 		}
+		totalCopy += nb
 	}
 	for i := 0; i < projCount; i++ {
 		k := PointFieldKind(uint8(kindsLens >> uint((i+1)*8)))
 		kinds[i+1] = k
-		if k == PointFieldString || k == PointFieldRaw {
-			s, e := uint32(rawVals[i+1]), uint32(rawVals[i+1]>>32)
-			if e < s || uint64(e) > arenaLen || (k == PointFieldString && e-s < 2) {
-				return PointFieldValue{}, false, false
-			}
-			totalCopy += int(e - s)
+		nb, ok := scalarSpanBytes(k, rawVals[i+1], arenaLen)
+		if !ok {
+			return PointFieldValue{}, false, false
 		}
+		totalCopy += nb
 	}
 	var buf []byte
 	bufOff := 0
@@ -290,37 +343,10 @@ func (o *primaryUnifiedOverlay) lookupScalarDeltaFastWithHead(
 		buf = sb.buf
 	}
 	if wherePresent {
-		k := kinds[0]
-		if k == PointFieldString || k == PointFieldRaw {
-			s, e := uint32(rawVals[0]), uint32(rawVals[0]>>32)
-			n := int(e - s)
-			copied := buf[bufOff : bufOff+n]
-			copy(copied, arena[s:e])
-			bufOff += n
-			whereVal = PointFieldValue{Kind: k, Raw: copied}
-			if k == PointFieldString {
-				whereVal.Text = copied[1 : n-1]
-			}
-		} else {
-			whereVal = decodePackedScalarVal(k, flags, overlayScalarFlagBoolShift, rawVals[0])
-		}
+		whereVal = decodePackedScalarSlot(arena, buf, &bufOff, kinds[0], flags, overlayScalarFlagBoolShift, rawVals[0])
 	}
 	for i := 0; i < projCount; i++ {
-		k := kinds[i+1]
-		if k == PointFieldString || k == PointFieldRaw {
-			s, e := uint32(rawVals[i+1]), uint32(rawVals[i+1]>>32)
-			n := int(e - s)
-			copied := buf[bufOff : bufOff+n]
-			copy(copied, arena[s:e])
-			bufOff += n
-			val := PointFieldValue{Kind: k, Raw: copied}
-			if k == PointFieldString {
-				val.Text = copied[1 : n-1]
-			}
-			dst[i] = val
-		} else {
-			dst[i] = decodePackedScalarVal(k, flags, overlayScalarFlagBoolShift+uint(i+1), rawVals[i+1])
-		}
+		dst[i] = decodePackedScalarSlot(arena, buf, &bufOff, kinds[i+1], flags, overlayScalarFlagBoolShift+uint(i+1), rawVals[i+1])
 	}
 	return whereVal, true, true
 }
@@ -365,51 +391,18 @@ func (o *primaryUnifiedOverlay) tryStampScalarDelta(
 	var kindsLens uint64
 	var intVals [4]uint64
 	if whereFound && whereKey != "" {
-		kindsLens |= uint64(whereVal.Kind)
-		switch whereVal.Kind {
-		case PointFieldString, PointFieldRaw:
-			intVals[0] = rawSpans[0]
-			if whereVal.Kind == PointFieldRaw {
-				flags |= overlayScalarFlagHasRaw
-			}
-		case PointFieldBool:
-			if whereVal.BoolVal {
-				flags |= 1 << overlayScalarFlagBoolShift
-			}
-		default:
-			intVals[0] = uint64(whereVal.IntVal)
-		}
+		packPackedScalarSlot(0, whereVal.Kind, whereVal, rawSpans[0], &kindsLens, &intVals, &flags)
 	}
 	kindsLens |= uint64(len(whereKey)) << 32
 	var nw [5]uint64
 	pos := 0
-	for j := 0; j < len(whereKey); j++ {
-		nw[pos>>3] |= uint64(whereKey[j]) << uint((pos&7)*8)
-		pos++
-	}
+	packScalarName(&nw, &pos, whereKey)
 	for i := range projKeys {
 		if whereFound {
-			kindsLens |= uint64(vals[i].Kind) << uint((i+1)*8)
-			switch vals[i].Kind {
-			case PointFieldString, PointFieldRaw:
-				intVals[i+1] = rawSpans[i+1]
-				if vals[i].Kind == PointFieldRaw {
-					flags |= overlayScalarFlagHasRaw
-				}
-			case PointFieldBool:
-				if vals[i].BoolVal {
-					flags |= 1 << (overlayScalarFlagBoolShift + uint(i+1))
-				}
-			default:
-				intVals[i+1] = uint64(vals[i].IntVal)
-			}
+			packPackedScalarSlot(i+1, vals[i].Kind, vals[i], rawSpans[i+1], &kindsLens, &intVals, &flags)
 		}
 		kindsLens |= uint64(len(projKeys[i])) << uint(32+(i+1)*8)
-		pk := projKeys[i]
-		for j := 0; j < len(pk); j++ {
-			nw[pos>>3] |= uint64(pk[j]) << uint((pos&7)*8)
-			pos++
-		}
+		packScalarName(&nw, &pos, projKeys[i])
 	}
 	ss := &o.scalarSlots[hash&primaryUnifiedOverlayScalarMask]
 	seq := ss.seq.Load()
