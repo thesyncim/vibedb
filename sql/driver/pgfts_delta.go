@@ -168,14 +168,8 @@ func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key []byte
 // pgftsOnPutNewTSVBatchLocked applies a wave of newly inserted rows to each
 // pgfts index on tableName under a single e.mu acquisition per index.
 func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs []*directWriteReq, pub []bool) {
-	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
-		return
-	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		e.mu.Lock()
-		if e.canUseBP128DeltaLocked() {
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
 			colPath := e.meta.ColumnPath
 			for i, r := range reqs {
 				if !pub[i] {
@@ -187,23 +181,17 @@ func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs 
 					e.upsertDeltaDocLocked(r.key, r.doc, true)
 				}
 			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		for i, r := range reqs {
-			if !pub[i] {
-				continue
+		},
+		func(e *pgftsIndexEntry) {
+			for i, r := range reqs {
+				if pub[i] {
+					e.upsertDocLocked(r.key, r.doc)
+				}
 			}
-			e.upsertDocLocked(r.key, r.doc)
-		}
-		e.mu.Unlock()
-	}
+		},
+	)
 }
 
-// pgftsOnPutNewTSVEntriesBatchLocked applies a batch of newly inserted
-// entries to each pgfts index on tableName under a single e.mu acquisition
-// per index.
 func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
 	tableName string,
 	t *table,
@@ -214,14 +202,8 @@ func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
 	genColPath string,
 	tsvs []pgfts.TSVector,
 ) {
-	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
-		return
-	}
-	pgftsEntries := d.pgftsIdx.tableEntries(tableName)
-	for i := range pgftsEntries.len() {
-		e := pgftsEntries.at(i)
-		e.mu.Lock()
-		if e.canUseBP128DeltaLocked() {
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
 			colPath := e.meta.ColumnPath
 			for i := range entries {
 				if !pub[i] {
@@ -233,18 +215,15 @@ func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
 					e.upsertDeltaDocLocked(entries[i].Key, entries[i].Doc, true)
 				}
 			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		for i := range entries {
-			if !pub[i] {
-				continue
+		},
+		func(e *pgftsIndexEntry) {
+			for i := range entries {
+				if pub[i] {
+					e.upsertDocLocked(entries[i].Key, entries[i].Doc)
+				}
 			}
-			e.upsertDocLocked(entries[i].Key, entries[i].Doc)
-		}
-		e.mu.Unlock()
-	}
+		},
+	)
 }
 
 func (e *pgftsIndexEntry) upsertDeltaDocLocked(key []byte, doc []byte, knownNew bool) {

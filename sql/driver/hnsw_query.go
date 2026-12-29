@@ -60,6 +60,49 @@ func (e *hnswIndexEntry) releaseVVR1Scratch(s *vvr1EntryScratch) {
 	}
 }
 
+func hnswRerankK(searchK, bits, total int) int {
+	rerankK := max(searchK*4, 64)
+	if bits == 2 {
+		rerankK = max(searchK*8, 96)
+	}
+	return min(rerankK, total)
+}
+
+func (e *hnswIndexEntry) rerankExactInto(
+	query []float32,
+	searchK int,
+	candIDs []uint64,
+	candDists *[]float32,
+	candFound *[]bool,
+	scratch *hnsw.SearchScratch,
+	dst []hnsw.SearchResult,
+) ([]hnsw.SearchResult, error) {
+	nc := len(candIDs)
+	if nc == 0 {
+		return dst[:0], nil
+	}
+	*candDists = slices.Grow((*candDists)[:0], nc)[:nc]
+	*candFound = slices.Grow((*candFound)[:0], nc)[:nc]
+	if err := e.idx.ScoreExactBatchWithScratch(query, candIDs, scratch, *candDists, *candFound); err != nil {
+		return dst[:0], err
+	}
+	dst = slices.Grow(dst[:0], nc)[:nc]
+	out := 0
+	for i := range nc {
+		if !(*candFound)[i] {
+			continue
+		}
+		dst[out] = hnsw.SearchResult{ID: candIDs[i], Distance: (*candDists)[i]}
+		out++
+	}
+	dst = dst[:out]
+	slices.SortFunc(dst, cmpHNSWSearchResult)
+	if len(dst) > searchK {
+		dst = dst[:searchK]
+	}
+	return dst, nil
+}
+
 func (e *hnswIndexEntry) searchVVR1Into(query []float32, searchK, ef int, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
 	s := e.vvr1Pool.Get()
 	defer e.releaseVVR1Scratch(s)
@@ -85,27 +128,16 @@ func (e *hnswIndexEntry) searchVVR1WithScratch(query []float32, searchK, ef int,
 			return dst[:0], err
 		}
 		n := len(s.vvrIDs)
-		if cap(dst) < n {
-			dst = make([]hnsw.SearchResult, n)
-		} else {
-			dst = dst[:n]
-		}
+		dst = slices.Grow(dst[:0], n)[:n]
 		for i := range n {
 			dst[i] = hnsw.SearchResult{ID: docIDs[s.vvrIDs[i]], Distance: s.vvrDists[i]}
 		}
 		return dst, nil
 	}
 
-	rerankK := max(searchK*4, 64)
-	if vvr.Bits() == 2 {
-		rerankK = max(searchK*8, 96)
-	}
-	if rerankK > vvr.Len() {
-		rerankK = vvr.Len()
-	}
-	searchEf := max(ef, rerankK)
+	rerankK := hnswRerankK(searchK, vvr.Bits(), vvr.Len())
 	var err error
-	s.vvrIDs, s.vvrDists, err = vvr.SearchInto(query, rerankK, searchEf, &s.vvr, s.vvrIDs[:0], s.vvrDists[:0])
+	s.vvrIDs, s.vvrDists, err = vvr.SearchInto(query, rerankK, max(ef, rerankK), &s.vvr, s.vvrIDs[:0], s.vvrDists[:0])
 	if err != nil {
 		return dst[:0], err
 	}
@@ -113,46 +145,11 @@ func (e *hnswIndexEntry) searchVVR1WithScratch(query []float32, searchK, ef int,
 	if nc == 0 {
 		return dst[:0], nil
 	}
-	if cap(s.candIDs) < nc {
-		s.candIDs = make([]uint64, nc)
-	} else {
-		s.candIDs = s.candIDs[:nc]
-	}
-	if cap(s.candDists) < nc {
-		s.candDists = make([]float32, nc)
-	} else {
-		s.candDists = s.candDists[:nc]
-	}
-	if cap(s.candFound) < nc {
-		s.candFound = make([]bool, nc)
-	} else {
-		s.candFound = s.candFound[:nc]
-	}
+	s.candIDs = slices.Grow(s.candIDs[:0], nc)[:nc]
 	for i := range nc {
 		s.candIDs[i] = docIDs[s.vvrIDs[i]]
 	}
-	if err := e.idx.ScoreExactBatchWithScratch(query, s.candIDs, &s.hnsw, s.candDists, s.candFound); err != nil {
-		return dst[:0], err
-	}
-	if cap(dst) < nc {
-		dst = make([]hnsw.SearchResult, nc)
-	} else {
-		dst = dst[:nc]
-	}
-	out := 0
-	for i := range nc {
-		if !s.candFound[i] {
-			continue
-		}
-		dst[out] = hnsw.SearchResult{ID: s.candIDs[i], Distance: s.candDists[i]}
-		out++
-	}
-	dst = dst[:out]
-	slices.SortFunc(dst, cmpHNSWSearchResult)
-	if len(dst) > searchK {
-		dst = dst[:searchK]
-	}
-	return dst, nil
+	return e.rerankExactInto(query, searchK, s.candIDs, &s.candDists, &s.candFound, &s.hnsw, dst)
 }
 
 func (e *hnswIndexEntry) searchRBQExInto(query []float32, searchK, ef int, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
@@ -172,13 +169,7 @@ func (e *hnswIndexEntry) searchRBQExWithScratch(query []float32, searchK, ef int
 		return rbq.SearchInto(query, nprobe, searchK, nil, &s.ivf, dst)
 	}
 
-	rerankK := max(searchK*4, 64)
-	if rbq.Bits() == 2 {
-		rerankK = max(searchK*8, 96)
-	}
-	if rerankK > rbq.Len() {
-		rerankK = rbq.Len()
-	}
+	rerankK := hnswRerankK(searchK, rbq.Bits(), rbq.Len())
 	cands, err := rbq.SearchInto(query, nprobe, rerankK, nil, &s.ivf, dst)
 	if err != nil {
 		return cands[:0], err
@@ -187,41 +178,11 @@ func (e *hnswIndexEntry) searchRBQExWithScratch(query []float32, searchK, ef int
 	if nc == 0 {
 		return cands, nil
 	}
-	if cap(s.candIDs) < nc {
-		s.candIDs = make([]uint64, nc)
-	} else {
-		s.candIDs = s.candIDs[:nc]
-	}
-	if cap(s.candDists) < nc {
-		s.candDists = make([]float32, nc)
-	} else {
-		s.candDists = s.candDists[:nc]
-	}
-	if cap(s.candFound) < nc {
-		s.candFound = make([]bool, nc)
-	} else {
-		s.candFound = s.candFound[:nc]
-	}
+	s.candIDs = slices.Grow(s.candIDs[:0], nc)[:nc]
 	for i := range nc {
 		s.candIDs[i] = cands[i].ID
 	}
-	if err := e.idx.ScoreExactBatchWithScratch(query, s.candIDs, &s.hnsw, s.candDists, s.candFound); err != nil {
-		return cands[:0], err
-	}
-	out := 0
-	for i := range nc {
-		if !s.candFound[i] {
-			continue
-		}
-		cands[out] = hnsw.SearchResult{ID: s.candIDs[i], Distance: s.candDists[i]}
-		out++
-	}
-	cands = cands[:out]
-	slices.SortFunc(cands, cmpHNSWSearchResult)
-	if len(cands) > searchK {
-		cands = cands[:searchK]
-	}
-	return cands, nil
+	return e.rerankExactInto(query, searchK, s.candIDs, &s.candDists, &s.candFound, &s.hnsw, cands)
 }
 
 // hnswFilterEval holds reusable per-connection state for zero-closure-alloc
@@ -426,47 +387,18 @@ func (c *conn) hnswQuerySource(
 		return query.Source{}, false, false, nil
 	}
 
-	c.pointDocs.Reset()
-	document := c.pointRaw[:0]
+	sc := c.ensureSidecars()
+	docIDs := sc.docIDs[:0]
 	for i := range results {
-		if i&31 == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				c.pointRaw = document
-				c.pointDocs.Reset()
-				entry.mu.RUnlock()
-				return query.Source{}, false, false, err
-			}
-		}
-		docID := results[i].ID
-		if docID == 0 || docID >= uint64(len(entry.docIDToKey)) {
-			continue
-		}
-		key := entry.docIDToKey[docID]
-		if key == "" {
-			continue
-		}
-		var found bool
-		var err error
-		document, found, err = t.snapshotAppendRaw(snap, document[:0], byteview.Bytes(key))
-		if err != nil {
-			c.pointRaw = document
-			c.pointDocs.Reset()
-			entry.mu.RUnlock()
-			return query.Source{}, false, false, err
-		}
-		if !found {
-			continue
-		}
-		if _, err := c.pointDocs.Append(document); err != nil {
-			c.pointRaw = document
-			c.pointDocs.Reset()
-			entry.mu.RUnlock()
-			return query.Source{}, false, false, err
-		}
+		docIDs = append(docIDs, results[i].ID)
 	}
-	c.pointRaw = document
+	sc.docIDs = docIDs
+	src, err := c.materializeDocIDsToSegment(ctx, t, snap, entry.docIDToKey, docIDs)
 	entry.mu.RUnlock()
+	if err != nil {
+		return query.Source{}, false, false, err
+	}
 
 	needVectorExt := c.db.extensions == nil || !c.db.extensions.IsEnabled("vector")
-	return query.FromSegment(&c.pointDocs), true, needVectorExt, nil
+	return src, true, needVectorExt, nil
 }

@@ -148,42 +148,20 @@ func compilePGFTSQueryPlan(sel *sqlast.SelectStmt) *pgftsQueryPlan {
 	}
 	tableName := sel.From[0].Name
 	var found *pgftsQueryPlan
-	var walk func(e *sqlast.Expr)
-	walk = func(e *sqlast.Expr) {
-		if e == nil || found != nil {
-			return
-		}
-		if e.Kind == sqlast.ExprAnd {
-			for _, kid := range e.Kids {
-				walk(kid)
-			}
-			return
-		}
+	sidecarWalkAndExprs(sel.Where, func(e *sqlast.Expr) bool {
 		if e.Kind != sqlast.ExprScalarTruth {
-			return
+			return false
 		}
-		sc := unwrapScalarCast(e.ScalarLeft)
-		if sc == nil || sc.Kind != sqlast.ScalarBinary || sc.Op != sqlast.ScalarTSMatch {
-			return
-		}
-		l, r := unwrapScalarCast(sc.Left), unwrapScalarCast(sc.Right)
-		if l == nil || r == nil {
-			return
-		}
-		var colPath string
-		var qExpr *sqlast.ScalarExpr
-		if l.Kind == sqlast.ScalarPath && l.Path != nil && l.Path.Source == 0 && len(l.Path.Segments) > 0 {
-			colPath, qExpr = string(l.Path.AppendPointer(nil)), r
-		} else if r.Kind == sqlast.ScalarPath && r.Path != nil && r.Path.Source == 0 && len(r.Path.Segments) > 0 {
-			colPath, qExpr = string(r.Path.AppendPointer(nil)), l
-		} else {
-			return
+		colPath, qExpr, ok := matchSidecarBinaryPathOperand(unwrapScalarCast(e.ScalarLeft), sqlast.ScalarTSMatch)
+		if !ok {
+			return false
 		}
 		if p := parseTSQueryExprPlan(tableName, colPath, qExpr); p != nil {
 			found = p
+			return true
 		}
-	}
-	walk(sel.Where)
+		return false
+	})
 	if found != nil {
 		found.countOnly = isSimpleCountStarSelect(sel)
 		if found.paramOrdinal < 0 {
@@ -496,6 +474,16 @@ func (e *pgftsIndexEntry) countBP128Exact(t *table, q *pgfts.TSQuery) (int64, bo
 	return count, true
 }
 
+func (e *pgftsIndexEntry) bp128DocIDLocked(bpID uint32) (uint64, bool) {
+	if len(e.bp128DocIDs) == 0 {
+		return uint64(bpID) + 1, true
+	}
+	if int(bpID) < len(e.bp128DocIDs) {
+		return uint64(e.bp128DocIDs[bpID]), true
+	}
+	return 0, false
+}
+
 // collectBP128MatchKeys appends the primary keys of all live documents matching
 // q from BP128Index and any active BP128DeltaOverlay without reviving tin.Index.
 // Caller must hold db.mu.RLock() so keys remain consistent with table snapshots.
@@ -530,19 +518,13 @@ func (e *pgftsIndexEntry) collectBP128MatchKeys(t *table, q *pgfts.TSQuery, dst 
 		if bpID < baseDocs && e.bp128IsDeadLocked(bpID) {
 			continue
 		}
-		var docID uint64
-		if len(e.bp128DocIDs) == 0 {
-			docID = uint64(bpID) + 1
-		} else if int(bpID) < len(e.bp128DocIDs) {
-			docID = uint64(e.bp128DocIDs[bpID])
-		} else {
+		docID, ok := e.bp128DocIDLocked(bpID)
+		if !ok {
 			continue
 		}
-		k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID)
-		if len(k) == 0 {
-			continue
+		if k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID); len(k) > 0 {
+			out = append(out, string(k))
 		}
-		out = append(out, string(k))
 	}
 	pgftsBP128Pool.Put(w)
 	e.mu.RUnlock()
@@ -653,15 +635,9 @@ func (c *conn) pgftsQuerySource(
 				if !hasDelta && entry.bp128IsDeadLocked(bpID) {
 					continue
 				}
-				var docID uint64
-				if len(entry.bp128DocIDs) == 0 {
-					docID = uint64(bpID) + 1
-				} else if int(bpID) < len(entry.bp128DocIDs) {
-					docID = uint64(entry.bp128DocIDs[bpID])
-				} else {
-					continue
+				if docID, ok := entry.bp128DocIDLocked(bpID); ok {
+					docIDs = append(docIDs, docID)
 				}
-				docIDs = append(docIDs, docID)
 			}
 		}
 		pgftsBP128Pool.Put(w)

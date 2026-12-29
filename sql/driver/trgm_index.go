@@ -5,11 +5,9 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -37,11 +35,6 @@ type trgmIndexMeta struct {
 	CaseSensitive bool   `json:"case_sensitive,omitempty"`
 	Unaccent      bool   `json:"unaccent,omitempty"`
 	FileBase      string `json:"file_base"`
-}
-
-type trgmCatalogFile struct {
-	Version int             `json:"version"`
-	Indexes []trgmIndexMeta `json:"indexes,omitempty"`
 }
 
 type trgmIndexEntry struct {
@@ -154,57 +147,41 @@ func (d *database) trgmRegistryLocked() (*trgmRegistry, error) {
 	}
 	reg := newTrgmRegistry()
 	d.trgmIdx = reg
-
-	raw, err := os.ReadFile(d.trgmCatalogPath())
-	if os.IsNotExist(err) {
-		return reg, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: read trgm index catalog: %w", err)
-	}
-	var cat trgmCatalogFile
-	if err := json.Unmarshal(raw, &cat); err != nil {
-		return nil, fmt.Errorf("vibedb: decode trgm index catalog: %w", err)
-	}
-	pruned := false
-	for _, meta := range cat.Indexes {
-		t, exists := d.tables.find(meta.Table)
-		if !exists {
-			pruned = true
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vtrgm"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vtmap"))
-			continue
-		}
-		entry, err := newTrgmIndexEntry(d.dataDir, meta)
-		if err != nil {
-			return nil, err
-		}
-		var tableGen uint64
-		if t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
-		loaded := false
-		mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, trgmMapMagic)
-		if mErr == nil && mapGen == tableGen {
-			if idx, oErr := trgm.Open(entry.vtrgmPath); oErr == nil {
-				entry.idx = idx
-				entry.nextDocID = nextID
-				entry.docIDToKey = idToKey
-				entry.docIDDead = idDead
-				entry.keyToDocID, _ = buildSidecarKeyToDocID(idToKey, idDead)
-				loaded = true
+	if err := sidecarLoadCatalog(d, d.trgmCatalogPath(), "trgm index catalog",
+		func(m trgmIndexMeta) string { return m.Table },
+		func(m trgmIndexMeta) {
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vtrgm"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vtmap"))
+		},
+		func(meta trgmIndexMeta, t *table, tableGen uint64) error {
+			entry, err := newTrgmIndexEntry(d.dataDir, meta)
+			if err != nil {
+				return err
 			}
-		}
-		if !loaded {
-			if err := d.rebuildTrgmEntryLocked(entry, t); err != nil {
-				return nil, err
+			loaded := false
+			mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, trgmMapMagic)
+			if mErr == nil && mapGen == tableGen {
+				if idx, oErr := trgm.Open(entry.vtrgmPath); oErr == nil {
+					entry.idx = idx
+					entry.nextDocID = nextID
+					entry.docIDToKey = idToKey
+					entry.docIDDead = idDead
+					entry.keyToDocID, _ = buildSidecarKeyToDocID(idToKey, idDead)
+					loaded = true
+				}
 			}
-			_ = entry.persistLocked(tableGen, d.directorySync)
-		}
-		reg.addEntry(entry)
-	}
-	if pruned {
-		_ = d.persistTrgmCatalogLocked()
+			if !loaded {
+				if err := d.rebuildTrgmEntryLocked(entry, t); err != nil {
+					return err
+				}
+				_ = entry.persistLocked(tableGen, d.directorySync)
+			}
+			reg.addEntry(entry)
+			return nil
+		},
+		d.persistTrgmCatalogLocked,
+	); err != nil {
+		return nil, err
 	}
 	return reg, nil
 }
@@ -250,32 +227,7 @@ func (d *database) rebuildTrgmEntryLocked(e *trgmIndexEntry, t *table) error {
 }
 
 func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDDL) (sqldriver.Result, error) {
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	defer c.db.mu.Unlock()
-
-	t, ok := c.db.tables.find(ddl.tableName)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
-	}
-	reg, err := c.db.trgmRegistryLocked()
-	if err != nil {
-		return nil, err
-	}
-	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
-	}
-	if t.meta.hasIndexName(ddl.indexName) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
-	}
+	var reg *trgmRegistry
 	meta := trgmIndexMeta{
 		Table:      ddl.tableName,
 		Name:       ddl.indexName,
@@ -290,29 +242,32 @@ func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDD
 			meta.CaseSensitive = eqFoldASCII(p.Value, "true") || eqFoldASCII(p.Value, "on") || p.Value == "1"
 		}
 	}
-	entry, err := newTrgmIndexEntry(c.db.dataDir, meta)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.db.rebuildTrgmEntryLocked(entry, t); err != nil {
-		return nil, err
-	}
-	var tableGen uint64
-	if t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
-		return nil, err
-	}
-	reg.addEntry(entry)
-	if err := c.db.persistTrgmCatalogLocked(); err != nil {
-		reg.removeEntry(meta.Name)
-		_ = os.Remove(entry.vtrgmPath)
-		_ = os.Remove(entry.mapPath)
-		return nil, err
-	}
-	c.db.advanceLayoutEpochLocked()
-	return result{}, nil
+	return sidecarCreateIndex(ctx, c, ddl,
+		func() (bool, error) {
+			var err error
+			reg, err = c.db.trgmRegistryLocked()
+			if err != nil {
+				return false, err
+			}
+			return reg.hasIndexName(ddl.indexName), nil
+		},
+		func(t *table, tableGen uint64) (*trgmIndexEntry, []string, error) {
+			entry, err := newTrgmIndexEntry(c.db.dataDir, meta)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := c.db.rebuildTrgmEntryLocked(entry, t); err != nil {
+				return nil, nil, err
+			}
+			if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
+				return nil, nil, err
+			}
+			return entry, []string{entry.vtrgmPath, entry.mapPath}, nil
+		},
+		func(entry *trgmIndexEntry) { reg.addEntry(entry) },
+		func() { reg.removeEntry(meta.Name) },
+		c.db.persistTrgmCatalogLocked,
+	)
 }
 
 func (d *database) tryDropTrgmIndexLocked(drop *sqlast.DropIndexStmt) (bool, error) {
@@ -364,79 +319,50 @@ func (e *trgmIndexEntry) deleteKeyLocked(key string) {
 }
 
 func (d *database) maybeFlushTrgmEntryLocked(e *trgmIndexEntry, t *table) {
-	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
-		return
+	sidecarMaybeFlush(d, &e.dirty, &e.dirtyOps, t, func(g uint64) error { return e.persistLocked(g, d.directorySync) })
+}
+
+func (d *database) trgmOps() sidecarOps[trgmIndexEntry] {
+	return sidecarOps[trgmIndexEntry]{
+		lock:          func(e *trgmIndexEntry) { e.mu.Lock() },
+		unlock:        func(e *trgmIndexEntry) { e.mu.Unlock() },
+		del:           (*trgmIndexEntry).deleteKeyLocked,
+		upsert:        (*trgmIndexEntry).upsertDocLocked,
+		rebuild:       d.rebuildTrgmEntryLocked,
+		markTruncated: func(e *trgmIndexEntry) { e.dirty = true; e.dirtyOps = sidecarFlushDirtyThreshold },
+		after:         d.maybeFlushTrgmEntryLocked,
 	}
-	_ = e.persistLocked(sidecarTableGen(t), d.directorySync)
 }
 
 func (d *database) trgmOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.trgmIdx == nil || len(seeds) == 0 {
-		return
+	if d.trgmIdx != nil {
+		d.trgmOps().onPutSeeds(&d.trgmIdx.sidecarRegistry, tableName, t, seeds)
 	}
-	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
-		e.mu.Lock()
-		for i := range seeds {
-			e.upsertDocLocked(seeds[i].key, seeds[i].document)
-		}
-		d.maybeFlushTrgmEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) trgmOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.trgmIdx == nil || len(keys) == 0 {
-		return
+	if d.trgmIdx != nil {
+		d.trgmOps().onDeleteKeys(&d.trgmIdx.sidecarRegistry, tableName, t, keys)
 	}
-	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.deleteKeyLocked(k)
-		}
-		d.maybeFlushTrgmEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) trgmOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.trgmIdx == nil || state == nil {
-		return
+	if d.trgmIdx != nil {
+		d.trgmOps().onTxTableCommit(&d.trgmIdx.sidecarRegistry, tableName, t, state)
 	}
-	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
-		if state.truncated {
-			_ = d.rebuildTrgmEntryLocked(e, t)
-			e.mu.Lock()
-			e.dirty = true
-			e.dirtyOps = sidecarFlushDirtyThreshold
-			d.maybeFlushTrgmEntryLocked(e, t)
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Lock()
-		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertDocLocked)
-		d.maybeFlushTrgmEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) trgmOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.trgmIdx == nil || tp == nil || len(tp.edits) == 0 {
-		return
+	if d.trgmIdx != nil {
+		d.trgmOps().onFKEdits(&d.trgmIdx.sidecarRegistry, tableName, t, tp)
 	}
-	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
-		e.mu.Lock()
-		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertDocLocked)
-		d.maybeFlushTrgmEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) trgmOnTruncateTableLocked(tableName string, t *table) {
 	if d.trgmIdx == nil {
 		return
 	}
-	tableGen := sidecarTableGen(t)
-	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
+	sidecarOnTruncateTable(&d.trgmIdx.sidecarRegistry, tableName, t, func(e *trgmIndexEntry, tableGen uint64) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
@@ -506,65 +432,27 @@ func compileTrgmQueryPlan(_ string, sel *sqlast.SelectStmt) *trgmQueryPlan {
 	// 1. Check ORDER BY col <-> $query [ASC] LIMIT K (only when no WHERE, or let WHERE be checked via similarity/substring).
 	if sel.Where == nil && sel.Limit != nil && len(sel.OrderBy) > 0 && !sel.OrderBy[0].Desc &&
 		sel.OrderBy[0].Nulls != sqlast.WindowNullsFirst {
-		if expr := unwrapScalarCast(sel.OrderBy[0].Scalar); expr != nil &&
-			expr.Kind == sqlast.ScalarBinary && expr.Op == sqlast.ScalarVecL2Dist {
-			l, r := unwrapScalarCast(expr.Left), unwrapScalarCast(expr.Right)
-			var colPath string
-			var qOp sqlast.Operand
-			matched := false
-			if l != nil && r != nil {
-				if l.Kind == sqlast.ScalarPath && l.Path != nil && l.Path.Source == 0 && r.Kind == sqlast.ScalarLiteral {
-					colPath, qOp, matched = string(l.Path.AppendPointer(nil)), r.Value, true
-				} else if r.Kind == sqlast.ScalarPath && r.Path != nil && r.Path.Source == 0 && l.Kind == sqlast.ScalarLiteral {
-					colPath, qOp, matched = string(r.Path.AppendPointer(nil)), l.Value, true
-				}
-			}
-			if matched && (qOp.Kind == sqlast.OperandString || qOp.Kind == sqlast.OperandParam) {
-				// Avoid matching dense vector `[...]` or sparsevec `{...}` literals.
-				if qOp.Kind != sqlast.OperandString || (len(qOp.Text) > 0 && qOp.Text[0] != '[' && qOp.Text[0] != '{') {
+		if colPath, qExpr, ok := matchSidecarBinaryPathOperand(unwrapScalarCast(sel.OrderBy[0].Scalar), sqlast.ScalarVecL2Dist); ok && qExpr.Kind == sqlast.ScalarLiteral {
+			qOp := qExpr.Value
+			if (qOp.Kind == sqlast.OperandString || qOp.Kind == sqlast.OperandParam) &&
+				(qOp.Kind != sqlast.OperandString || (len(qOp.Text) > 0 && qOp.Text[0] != '[' && qOp.Text[0] != '{')) {
+				if constLim, limOrd, constOff, offOrd, limOK := parseSidecarLimitOffset(sel); limOK {
 					p := &trgmQueryPlan{
 						tableName:     tableName,
 						colPath:       colPath,
 						kind:          trgmQueryTopK,
 						paramOrdinal:  -1,
-						limitOrdinal:  -1,
-						offsetOrdinal: -1,
+						constLimit:    constLim,
+						limitOrdinal:  limOrd,
+						constOffset:   constOff,
+						offsetOrdinal: offOrd,
 					}
 					if qOp.Kind == sqlast.OperandString {
 						p.constText = qOp.Text
 					} else {
 						p.paramOrdinal = qOp.Ordinal
 					}
-					ok := true
-					switch sel.Limit.Kind {
-					case sqlast.OperandNumber:
-						n, err := strconv.Atoi(sel.Limit.Text)
-						if err != nil || n < 0 {
-							ok = false
-						}
-						p.constLimit = n
-					case sqlast.OperandParam:
-						p.limitOrdinal = sel.Limit.Ordinal
-					default:
-						ok = false
-					}
-					if ok && sel.Offset != nil {
-						switch sel.Offset.Kind {
-						case sqlast.OperandNumber:
-							n, err := strconv.Atoi(sel.Offset.Text)
-							if err != nil || n < 0 {
-								ok = false
-							}
-							p.constOffset = n
-						case sqlast.OperandParam:
-							p.offsetOrdinal = sel.Offset.Ordinal
-						default:
-							ok = false
-						}
-					}
-					if ok {
-						return p
-					}
+					return p
 				}
 			}
 		}
@@ -575,17 +463,7 @@ func compileTrgmQueryPlan(_ string, sel *sqlast.SelectStmt) *trgmQueryPlan {
 		return nil
 	}
 	var found *trgmQueryPlan
-	var walk func(e *sqlast.Expr)
-	walk = func(e *sqlast.Expr) {
-		if e == nil || found != nil {
-			return
-		}
-		if e.Kind == sqlast.ExprAnd {
-			for _, kid := range e.Kids {
-				walk(kid)
-			}
-			return
-		}
+	sidecarWalkAndExprs(sel.Where, func(e *sqlast.Expr) bool {
 		switch e.Kind {
 		case sqlast.ExprLike:
 			if !e.Negated && e.Path != nil && e.Path.Source == 0 && len(e.Path.Segments) > 0 {
@@ -603,39 +481,31 @@ func compileTrgmQueryPlan(_ string, sel *sqlast.SelectStmt) *trgmQueryPlan {
 						p.paramOrdinal = e.Value.Ordinal
 					}
 					found = p
+					return true
 				}
 			}
 		case sqlast.ExprScalarTruth:
-			sc := unwrapScalarCast(e.ScalarLeft)
-			if sc != nil && sc.Kind == sqlast.ScalarBinary && sc.Op == sqlast.ScalarModulo {
-				l, r := unwrapScalarCast(sc.Left), unwrapScalarCast(sc.Right)
-				if l != nil && r != nil {
-					var path *sqlast.PathExpr
-					var q sqlast.Operand
-					if l.Kind == sqlast.ScalarPath && l.Path != nil && l.Path.Source == 0 && r.Kind == sqlast.ScalarLiteral {
-						path, q = l.Path, r.Value
-					} else if r.Kind == sqlast.ScalarPath && r.Path != nil && r.Path.Source == 0 && l.Kind == sqlast.ScalarLiteral {
-						path, q = r.Path, l.Value
+			if colPath, qExpr, ok := matchSidecarBinaryPathOperand(unwrapScalarCast(e.ScalarLeft), sqlast.ScalarModulo); ok && qExpr.Kind == sqlast.ScalarLiteral {
+				q := qExpr.Value
+				if q.Kind == sqlast.OperandString || q.Kind == sqlast.OperandParam {
+					p := &trgmQueryPlan{
+						tableName:    tableName,
+						colPath:      colPath,
+						kind:         trgmQuerySimilar,
+						paramOrdinal: -1,
 					}
-					if path != nil && (q.Kind == sqlast.OperandString || q.Kind == sqlast.OperandParam) {
-						p := &trgmQueryPlan{
-							tableName:    tableName,
-							colPath:      string(path.AppendPointer(nil)),
-							kind:         trgmQuerySimilar,
-							paramOrdinal: -1,
-						}
-						if q.Kind == sqlast.OperandString {
-							p.constText = q.Text
-						} else {
-							p.paramOrdinal = q.Ordinal
-						}
-						found = p
+					if q.Kind == sqlast.OperandString {
+						p.constText = q.Text
+					} else {
+						p.paramOrdinal = q.Ordinal
 					}
+					found = p
+					return true
 				}
 			}
 		}
-	}
-	walk(sel.Where)
+		return false
+	})
 	return found
 }
 

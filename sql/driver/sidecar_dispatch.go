@@ -891,6 +891,229 @@ func sidecarFindByColumn[E any](r *sidecarRegistry[E], tableName string, match f
 	return nil
 }
 
+// sidecarMaybeFlush persists an entry when dirtyOps crosses the flush threshold.
+func sidecarMaybeFlush(d *database, dirty *bool, dirtyOps *int, t *table, persist func(uint64) error) {
+	if !*dirty || *dirtyOps < sidecarFlushDirtyThreshold {
+		return
+	}
+	_ = persist(sidecarTableGen(t))
+}
+
+type sidecarOps[E any] struct {
+	lock          func(*E)
+	unlock        func(*E)
+	del           func(*E, string)
+	upsert        func(*E, string, []byte)
+	rebuild       func(*E, *table) error
+	markTruncated func(*E)
+	after         func(*E, *table)
+}
+
+func (o sidecarOps[E]) onPutSeeds(r *sidecarRegistry[E], tableName string, t *table, seeds []seedDocument) {
+	if r == nil || len(seeds) == 0 {
+		return
+	}
+	sidecarVisitTableEntries(r, tableName, func(e *E) {
+		o.lock(e)
+		for i := range seeds {
+			o.upsert(e, seeds[i].key, seeds[i].document)
+		}
+		if o.after != nil {
+			o.after(e, t)
+		}
+		o.unlock(e)
+	})
+}
+
+func (o sidecarOps[E]) onDeleteKeys(r *sidecarRegistry[E], tableName string, t *table, keys []string) {
+	if r == nil || len(keys) == 0 {
+		return
+	}
+	sidecarVisitTableEntries(r, tableName, func(e *E) {
+		o.lock(e)
+		for _, k := range keys {
+			o.del(e, k)
+		}
+		if o.after != nil {
+			o.after(e, t)
+		}
+		o.unlock(e)
+	})
+}
+
+func (o sidecarOps[E]) onTxTableCommit(r *sidecarRegistry[E], tableName string, t *table, state *txTable) {
+	if r == nil || state == nil {
+		return
+	}
+	sidecarVisitTableEntries(r, tableName, func(e *E) {
+		if state.truncated && o.rebuild != nil {
+			_ = o.rebuild(e, t)
+			o.lock(e)
+			if o.markTruncated != nil {
+				o.markTruncated(e)
+			}
+			if o.after != nil {
+				o.after(e, t)
+			}
+			o.unlock(e)
+			return
+		}
+		o.lock(e)
+		sidecarApplyTxWrites(state, func(k string) { o.del(e, k) }, func(k string, doc []byte) { o.upsert(e, k, doc) })
+		if o.after != nil {
+			o.after(e, t)
+		}
+		o.unlock(e)
+	})
+}
+
+func (o sidecarOps[E]) onFKEdits(r *sidecarRegistry[E], tableName string, t *table, tp *fkTablePlan) {
+	if r == nil || tp == nil || len(tp.edits) == 0 {
+		return
+	}
+	sidecarVisitTableEntries(r, tableName, func(e *E) {
+		o.lock(e)
+		sidecarApplyFKEdits(tp, func(k string) { o.del(e, k) }, func(k string, doc []byte) { o.upsert(e, k, doc) })
+		if o.after != nil {
+			o.after(e, t)
+		}
+		o.unlock(e)
+	})
+}
+
+func sidecarOnTruncateTable[E any](
+	r *sidecarRegistry[E],
+	tableName string,
+	t *table,
+	reset func(*E, uint64),
+) {
+	if r == nil {
+		return
+	}
+	tableGen := sidecarTableGen(t)
+	sidecarVisitTableEntries(r, tableName, func(e *E) {
+		reset(e, tableGen)
+	})
+}
+
+// sidecarLoadCatalog loads a JSON sidecar catalog, prunes orphaned entries,
+// invokes load on each live entry, and re-persists the catalog if pruned.
+func sidecarLoadCatalog[M any](
+	d *database,
+	path, label string,
+	tableOf func(M) string,
+	removeOrphans func(M),
+	load func(M, *table, uint64) error,
+	persistCat func() error,
+) error {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("vibedb: read %s: %w", label, err)
+	}
+	var cat sidecarCatalogFile[M]
+	if err := json.Unmarshal(raw, &cat); err != nil {
+		return fmt.Errorf("vibedb: decode %s: %w", label, err)
+	}
+	pruned := false
+	for _, meta := range cat.Indexes {
+		t, exists := d.tables.find(tableOf(meta))
+		if !exists {
+			pruned = true
+			removeOrphans(meta)
+			continue
+		}
+		if err := load(meta, t, sidecarTableGen(t)); err != nil {
+			return err
+		}
+	}
+	if pruned {
+		_ = persistCat()
+	}
+	return nil
+}
+
+// sidecarCreateIndex executes the shared CREATE INDEX lock, name-collision
+// check, build/persist, registry insert, catalog persistence with rollback,
+// and layout-epoch bump flow.
+func sidecarCreateIndex[E any](
+	ctx context.Context,
+	c *conn,
+	ddl *preparedSidecarIndexDDL,
+	regHas func() (bool, error),
+	build func(t *table, tableGen uint64) (*E, []string, error),
+	add func(*E),
+	remove func(),
+	persistCat func() error,
+) (sqldriver.Result, error) {
+	if err := lockContext(ctx, &c.db.mu); err != nil {
+		return nil, err
+	}
+	defer c.db.mu.Unlock()
+
+	t, ok := c.db.tables.find(ddl.tableName)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
+	}
+	has, err := regHas()
+	if err != nil {
+		return nil, err
+	}
+	if skip, err := c.db.checkNewSidecarIndexNameLocked(t, has, ddl); err != nil {
+		return nil, err
+	} else if skip {
+		return result{}, nil
+	}
+	entry, files, err := build(t, sidecarTableGen(t))
+	if err != nil {
+		return nil, err
+	}
+	add(entry)
+	if err := persistCat(); err != nil {
+		remove()
+		for _, p := range files {
+			_ = os.Remove(p)
+		}
+		return nil, err
+	}
+	c.db.advanceLayoutEpochLocked()
+	return result{}, nil
+}
+
+func sidecarWalkAndExprs(e *sqlast.Expr, visit func(*sqlast.Expr) bool) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == sqlast.ExprAnd {
+		for _, kid := range e.Kids {
+			if sidecarWalkAndExprs(kid, visit) {
+				return true
+			}
+		}
+		return false
+	}
+	return visit(e)
+}
+
+func matchSidecarBinaryPathOperand(sc *sqlast.ScalarExpr, op sqlast.ScalarOp) (colPath string, q *sqlast.ScalarExpr, ok bool) {
+	if sc == nil || sc.Kind != sqlast.ScalarBinary || sc.Op != op {
+		return "", nil, false
+	}
+	l, r := unwrapScalarCast(sc.Left), unwrapScalarCast(sc.Right)
+	if l == nil || r == nil {
+		return "", nil, false
+	}
+	if l.Kind == sqlast.ScalarPath && l.Path != nil && l.Path.Source == 0 && len(l.Path.Segments) > 0 {
+		return string(l.Path.AppendPointer(nil)), r, true
+	}
+	if r.Kind == sqlast.ScalarPath && r.Path != nil && r.Path.Source == 0 && len(r.Path.Segments) > 0 {
+		return string(r.Path.AppendPointer(nil)), l, true
+	}
+	return "", nil, false
+}
+
 func (d *database) sidecarsOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
 	d.rangeOnFKEditsLocked(tableName, t, tp)
 	d.trgmOnFKEditsLocked(tableName, t, tp)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,11 +32,6 @@ type pgftsIndexMeta struct {
 	Name       string `json:"name"`
 	ColumnPath string `json:"column_path"`
 	FileBase   string `json:"file_base"`
-}
-
-type pgftsCatalogFile struct {
-	Version int              `json:"version"`
-	Indexes []pgftsIndexMeta `json:"indexes,omitempty"`
 }
 
 type pgftsIndexEntry struct {
@@ -355,84 +349,66 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 	}
 	reg := newPGFTSRegistry()
 	d.pgftsIdx = reg
-
-	raw, err := os.ReadFile(d.pgftsCatalogPath())
-	if os.IsNotExist(err) {
-		return reg, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: read pgfts catalog: %w", err)
-	}
-	var cat pgftsCatalogFile
-	if err := json.Unmarshal(raw, &cat); err != nil {
-		return nil, fmt.Errorf("vibedb: decode pgfts catalog: %w", err)
-	}
-	pruned := false
-	for _, meta := range cat.Indexes {
-		t, exists := d.tables.find(meta.Table)
-		if !exists {
-			pruned = true
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vfts"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vbp1"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vfmap"))
-			continue
-		}
-		entry, err := newPGFTSIndexEntry(d.dataDir, meta)
-		if err != nil {
-			return nil, err
-		}
-		var tableGen uint64
-		if t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
-		loaded := false
-		mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, pgftsMapMagic)
-		if mErr == nil && mapGen == tableGen {
-			if isDenseDocIDSlab(idToKey, idDead, nextID) {
-				if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
-					if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil && bp.NumDocs() == int(nextID) {
-						// BP128 serves all exact queries without loading the duplicate tin.Index
-						// or keyToDocID map; mutations and non-BP128 fallbacks reload lazily.
-						entry.setBP128Locked(bp)
-						entry.nextDocID = nextID
-						entry.docIDToKey = idToKey
-						entry.docIDDead = idDead
-						entry.docIDBaseSorted = sortedDocIDKeyPrefix(idToKey, idDead)
-						entry.releaseRedundantTINLocked()
-						loaded = true
+	if err := sidecarLoadCatalog(d, d.pgftsCatalogPath(), "pgfts catalog",
+		func(m pgftsIndexMeta) string { return m.Table },
+		func(m pgftsIndexMeta) {
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vfts"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vbp1"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vfmap"))
+		},
+		func(meta pgftsIndexMeta, t *table, tableGen uint64) error {
+			entry, err := newPGFTSIndexEntry(d.dataDir, meta)
+			if err != nil {
+				return err
+			}
+			loaded := false
+			mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, pgftsMapMagic)
+			if mErr == nil && mapGen == tableGen {
+				if isDenseDocIDSlab(idToKey, idDead, nextID) {
+					if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
+						if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil && bp.NumDocs() == int(nextID) {
+							entry.setBP128Locked(bp)
+							entry.nextDocID = nextID
+							entry.docIDToKey = idToKey
+							entry.docIDDead = idDead
+							entry.docIDBaseSorted = sortedDocIDKeyPrefix(idToKey, idDead)
+							entry.releaseRedundantTINLocked()
+							loaded = true
+						}
 					}
 				}
-			}
-			if !loaded {
-				if rawSnap, rErr := os.ReadFile(entry.vftsPath); rErr == nil {
-					if idx, uErr := tin.UnmarshalSnapshot(rawSnap); uErr == nil {
-						entry.idx = idx
-						entry.nextDocID = nextID
-						entry.docIDToKey = idToKey
-						entry.docIDDead = idDead
-						entry.keyToDocID, entry.deadDocs = buildSidecarKeyToDocID(idToKey, idDead)
-						loaded = true
-						if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
-							if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
-								bp.NumDocs() == int(nextID) && isDenseDocIDSlab(idToKey, idDead, nextID) {
-								entry.setBP128Locked(bp)
-								entry.releaseRedundantTINLocked()
+				if !loaded {
+					if rawSnap, rErr := os.ReadFile(entry.vftsPath); rErr == nil {
+						if idx, uErr := tin.UnmarshalSnapshot(rawSnap); uErr == nil {
+							entry.idx = idx
+							entry.nextDocID = nextID
+							entry.docIDToKey = idToKey
+							entry.docIDDead = idDead
+							entry.keyToDocID, entry.deadDocs = buildSidecarKeyToDocID(idToKey, idDead)
+							loaded = true
+							if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
+								if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
+									bp.NumDocs() == int(nextID) && isDenseDocIDSlab(idToKey, idDead, nextID) {
+									entry.setBP128Locked(bp)
+									entry.releaseRedundantTINLocked()
+								}
 							}
 						}
 					}
 				}
 			}
-		}
-		if !loaded {
-			if err := d.rebuildPGFTSEntryLocked(entry, t); err != nil {
-				return nil, err
+			if !loaded {
+				if err := d.rebuildPGFTSEntryLocked(entry, t); err != nil {
+					return err
+				}
+				_ = entry.persistLocked(tableGen, d.directorySync)
 			}
-			_ = entry.persistLocked(tableGen, d.directorySync)
-		}
-		reg.addEntry(entry)
-	}
-	if pruned {
-		_ = d.persistPGFTSCatalogLocked()
+			reg.addEntry(entry)
+			return nil
+		},
+		d.persistPGFTSCatalogLocked,
+	); err != nil {
+		return nil, err
 	}
 	return reg, nil
 }
@@ -450,13 +426,7 @@ func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
 	return d.rebuildPGFTSEntryHoldLock(e, t)
 }
 
-func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error {
-	e.nextDocID = 0
-	e.deadDocs = 0
-	e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
-	e.docIDDead = e.docIDDead[:0]
-	e.keyToDocID = nil
-	e.idx = nil
+func (e *pgftsIndexEntry) resetBP128OverlayLocked() {
 	e.bp128DocIDs = nil
 	clear(e.bp128Dead)
 	e.bp128Dead = e.bp128Dead[:0]
@@ -466,6 +436,16 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	e.bp128Delta = nil
 	e.bp128DeltaKeys = nil
 	e.docIDBaseSorted = 0
+}
+
+func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error {
+	e.nextDocID = 0
+	e.deadDocs = 0
+	e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+	e.docIDDead = e.docIDDead[:0]
+	e.keyToDocID = nil
+	e.idx = nil
+	e.resetBP128OverlayLocked()
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	if t == nil || t.collection == nil {
 		e.setBP128Locked(builder.Build())
@@ -515,55 +495,40 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 }
 
 func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDDL) (sqldriver.Result, error) {
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	defer c.db.mu.Unlock()
-
-	t, ok := c.db.tables.find(ddl.tableName)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
-	}
-	reg, err := c.db.pgftsRegistryLocked()
-	if err != nil {
-		return nil, err
-	}
-	if skip, err := c.db.checkNewSidecarIndexNameLocked(t, reg.hasIndexName(ddl.indexName), ddl); err != nil {
-		return nil, err
-	} else if skip {
-		return result{}, nil
-	}
+	var reg *pgftsRegistry
 	meta := pgftsIndexMeta{
 		Table:      ddl.tableName,
 		Name:       ddl.indexName,
 		ColumnPath: ddl.colPath,
 		FileBase:   sidecarFileBase("pgfts", ddl.tableName, ddl.indexName),
 	}
-	entry, err := newPGFTSIndexEntry(c.db.dataDir, meta)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.db.rebuildPGFTSEntryLocked(entry, t); err != nil {
-		return nil, err
-	}
-	var tableGen uint64
-	if t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
-		return nil, err
-	}
-	entry.releaseRedundantTINLocked()
-	reg.addEntry(entry)
-	if err := c.db.persistPGFTSCatalogLocked(); err != nil {
-		reg.removeEntry(meta.Name)
-		_ = os.Remove(entry.vftsPath)
-		_ = os.Remove(entry.vbp1Path)
-		_ = os.Remove(entry.mapPath)
-		return nil, err
-	}
-	c.db.advanceLayoutEpochLocked()
-	return result{}, nil
+	return sidecarCreateIndex(ctx, c, ddl,
+		func() (bool, error) {
+			var err error
+			reg, err = c.db.pgftsRegistryLocked()
+			if err != nil {
+				return false, err
+			}
+			return reg.hasIndexName(ddl.indexName), nil
+		},
+		func(t *table, tableGen uint64) (*pgftsIndexEntry, []string, error) {
+			entry, err := newPGFTSIndexEntry(c.db.dataDir, meta)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := c.db.rebuildPGFTSEntryLocked(entry, t); err != nil {
+				return nil, nil, err
+			}
+			if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
+				return nil, nil, err
+			}
+			entry.releaseRedundantTINLocked()
+			return entry, []string{entry.vftsPath, entry.vbp1Path, entry.mapPath}, nil
+		},
+		func(entry *pgftsIndexEntry) { reg.addEntry(entry) },
+		func() { reg.removeEntry(meta.Name) },
+		c.db.persistPGFTSCatalogLocked,
+	)
 }
 
 func (d *database) tryDropPGFTSIndexLocked(drop *sqlast.DropIndexStmt) (bool, error) {
@@ -717,19 +682,18 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 	if d.pgftsIdx == nil || state == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		if state.truncated {
+	if state.truncated {
+		sidecarVisitTableEntries(&d.pgftsIdx.sidecarRegistry, tableName, func(e *pgftsIndexEntry) {
 			_ = d.rebuildPGFTSEntryLocked(e, t)
 			e.mu.Lock()
 			e.dirty = true
 			e.dirtyOps = sidecarFlushDirtyThreshold
 			e.mu.Unlock()
-			continue
-		}
-		e.mu.Lock()
-		if e.canUseBP128DeltaLocked() {
+		})
+		return
+	}
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
 			for wi := range state.writes.count() {
 				k, mut := state.writes.at(wi)
 				if !mut.existed && mut.remove {
@@ -741,34 +705,22 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 					e.upsertDeltaDocLocked(byteview.Bytes(k), mut.document(), !mut.existed)
 				}
 			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		for wi := range state.writes.count() {
-			k, mut := state.writes.at(wi)
-			if !mut.existed && mut.remove {
-				continue
-			}
-			if mut.remove || len(mut.document()) == 0 {
-				e.deleteKeyLocked(byteview.Bytes(k))
-			} else {
-				e.upsertDocLocked(byteview.Bytes(k), mut.document())
-			}
-		}
-		e.mu.Unlock()
-	}
+		},
+		func(e *pgftsIndexEntry) {
+			sidecarApplyTxWrites(state,
+				func(k string) { e.deleteKeyLocked(byteview.Bytes(k)) },
+				func(k string, doc []byte) { e.upsertDocLocked(byteview.Bytes(k), doc) },
+			)
+		},
+	)
 }
 
 func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.pgftsIdx == nil || tp == nil || len(tp.edits) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
+	if d.pgftsIdx == nil || tp == nil || len(tp.edits) == 0 {
 		return
 	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		e.mu.Lock()
-		if e.canUseBP128DeltaLocked() {
+	d.forEachPGFTSEntryLocked(tableName, t,
+		func(e *pgftsIndexEntry) {
 			for i := range tp.edits {
 				ed := &tp.edits[i]
 				if !ed.existed && ed.remove {
@@ -781,37 +733,21 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, tp *fkTableP
 					e.upsertDeltaDocLocked(k, ed.newDoc, !ed.existed)
 				}
 			}
-			e.mu.Unlock()
-			continue
-		}
-		e.ensureTINLoadedLocked(t)
-		for i := range tp.edits {
-			ed := &tp.edits[i]
-			if !ed.existed && ed.remove {
-				continue
-			}
-			k := tp.Key(i)
-			if ed.remove || len(ed.newDoc) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, ed.newDoc)
-			}
-		}
-		e.mu.Unlock()
-	}
+		},
+		func(e *pgftsIndexEntry) {
+			sidecarApplyFKEdits(tp,
+				func(k string) { e.deleteKeyLocked(byteview.Bytes(k)) },
+				func(k string, doc []byte) { e.upsertDocLocked(byteview.Bytes(k), doc) },
+			)
+		},
+	)
 }
 
 func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
-	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
+	if d.pgftsIdx == nil {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarOnTruncateTable(&d.pgftsIdx.sidecarRegistry, tableName, t, func(e *pgftsIndexEntry, tableGen uint64) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.deadDocs = 0
@@ -820,18 +756,10 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.keyToDocID = bytemap.NewTable[uint64](0)
 		e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
 		e.setBP128Locked(pgfts.NewBP128Builder(pgfts.ConfigSimple).Build())
-		e.bp128DocIDs = nil
-		clear(e.bp128Dead)
-		e.bp128Dead = e.bp128Dead[:0]
-		e.bp128HasDead = false
-		e.bp128Stale = false
-		e.bp128DirtyOps = 0
-		e.bp128Delta = nil
-		e.bp128DeltaKeys = nil
-		e.docIDBaseSorted = 0
+		e.resetBP128OverlayLocked()
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) pgftsOnDropTableLocked(tableName string) {
