@@ -15,23 +15,19 @@ const (
 
 // vrs1WireFrameEntry stores pre-encoded PGv3 DataRow bytes for every row of an
 // immutable TableVRS1Index projection so clean PointPK reads become a single
-// append/copy (~5 ns/row, 0 allocs) and live-patched int64 reads only re-encode
-// the patched field(s) between immutable pre-encoded column spans.
+// append/copy (~5 ns/row, 0 allocs).
 type vrs1WireFrameEntry struct {
 	owner     *durable.TableVRS1Index
-	width     int
 	projCols  []int
-	colKinds  []durable.TypedColumnKind
 	colOIDs   []int32
 	formats   []int16
 	frameOffs []uint32 // len = rowCount + 1
-	colOffs   []uint32 // len = rowCount * width; byte offset from row start to col payload length prefix
 	frames    []byte
 	failed    bool
 }
 
 func (e *vrs1WireFrameEntry) matches(idx *durable.TableVRS1Index, projCols []int, colOIDs []int32, formats []int16) bool {
-	if e == nil || e.owner != idx || e.width != len(colOIDs) || len(e.projCols) != len(projCols) {
+	if e == nil || e.owner != idx || len(e.colOIDs) != len(colOIDs) || len(e.projCols) != len(projCols) {
 		return false
 	}
 	for i := range projCols {
@@ -73,19 +69,7 @@ func (e *vrs1WireFrameEntry) encodeRange(
 			avail = pgDirectFlushAt
 		}
 		rowLen := int(e.frameOffs[cur+1]) - curStart
-		if len(dst) > 0 && rowLen > avail {
-			if ferr := flush(dst); ferr != nil {
-				if !flushedAny {
-					return dst[:baseLen], 0, false, ferr
-				}
-				return dst[:0], emitted, true, ferr
-			}
-			dst = dst[:0]
-			flushedAny = true
-			avail = pgDirectFlushAt
-		}
-		if cap(dst) >= pgDirectFlushAt && len(dst)+rowLen > cap(dst) {
-			// Cannot fit even one row inside fixed-cap inline buffer without growing.
+		if (len(dst) > 0 && rowLen > avail) || (cap(dst) >= pgDirectFlushAt && len(dst)+rowLen > cap(dst)) {
 			if ferr := flush(dst); ferr != nil {
 				if !flushedAny {
 					return dst[:baseLen], 0, false, ferr
@@ -143,7 +127,6 @@ func newVRS1WireFrameFailed(
 	copy(oidCopy, colOIDs)
 	return &vrs1WireFrameEntry{
 		owner:    idx,
-		width:    width,
 		projCols: projCopy,
 		colOIDs:  oidCopy,
 		formats:  resolvedFmts,
@@ -206,7 +189,7 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 		return unwrapWireFrame(e)
 	}
 
-	built := buildVRS1WireFrameEntry(idx, vc.projCols, plan.projCols, plan.colKinds, colOIDs, formats)
+	built := buildVRS1WireFrameEntry(idx, vc.projCols, plan.projCols, colOIDs, formats)
 	if built == nil {
 		built = newVRS1WireFrameFailed(idx, plan.projCols, colOIDs, formats)
 	}
@@ -232,13 +215,12 @@ func buildVRS1WireFrameEntry(
 	idx *durable.TableVRS1Index,
 	cols []vrs1ColBuf,
 	projCols []int,
-	colKinds []durable.TypedColumnKind,
 	colOIDs []int32,
 	formats []int16,
 ) *vrs1WireFrameEntry {
 	width := len(colOIDs)
 	nRows := idx.RowCount
-	if len(cols) != width || len(projCols) != width || len(colKinds) != width {
+	if len(cols) != width || len(projCols) != width {
 		return nil
 	}
 	resolvedFmts := make([]int16, width)
@@ -246,16 +228,12 @@ func buildVRS1WireFrameEntry(
 		resolvedFmts[i] = pgDirectFormatFor(formats, i)
 	}
 	frameOffs := make([]uint32, nRows+1)
-	colOffs := make([]uint32, nRows*width)
 	frames := make([]byte, 0, min(nRows*64, wireFrameMaxArenaBytes))
 	for r := range nRows {
-		rowStart := len(frames)
-		frameOffs[r] = uint32(rowStart)
+		frameOffs[r] = uint32(len(frames))
 		var start int
 		frames, start = pgv3enc.BeginDataRow(frames, uint16(width))
-		colBase := r * width
 		for i := range width {
-			colOffs[colBase+i] = uint32(len(frames) - rowStart)
 			var ok bool
 			frames, ok = appendPGDirectColAt(frames, &cols[i], r, colOIDs[i], resolvedFmts[i])
 			if !ok {
@@ -279,19 +257,14 @@ func buildVRS1WireFrameEntry(
 	}
 	projCopy := make([]int, width)
 	copy(projCopy, projCols)
-	kindCopy := make([]durable.TypedColumnKind, width)
-	copy(kindCopy, colKinds)
 	oidCopy := make([]int32, width)
 	copy(oidCopy, colOIDs)
 	return &vrs1WireFrameEntry{
 		owner:     idx,
-		width:     width,
 		projCols:  projCopy,
-		colKinds:  kindCopy,
 		colOIDs:   oidCopy,
 		formats:   resolvedFmts,
 		frameOffs: frameOffs,
-		colOffs:   colOffs,
 		frames:    frames,
 	}
 }

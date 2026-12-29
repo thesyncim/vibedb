@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -321,6 +322,60 @@ func (vc *stmtVRS1Cache) lookupDensePKRange(loPK, hiPK int64) (int, int) {
 	return lo, hi
 }
 
+func (vc *stmtVRS1Cache) lookupPK(idx *durable.TableVRS1Index, pkVal int64, allowDense bool) (int, bool, error) {
+	if allowDense && vc.ensureDensePK(idx) {
+		row, found := vc.lookupDensePK(pkVal)
+		return row, found, nil
+	}
+	return idx.LookupInt64Key(pkVal)
+}
+
+func (vc *stmtVRS1Cache) lookupPKRange(idx *durable.TableVRS1Index, loVal, hiVal int64, allowDense bool) (int, int, error) {
+	if allowDense && vc.ensureDensePK(idx) {
+		lo, hi := vc.lookupDensePKRange(loVal, hiVal)
+		return lo, hi, nil
+	}
+	return idx.LookupInt64Range(loVal, hiVal)
+}
+
+func projectVRS1ColInto(cb *vrs1ColBuf, idx *durable.TableVRS1Index, col int, kind durable.TypedColumnKind, scratch *storeio.VRT1StripeScratch, reset bool) error {
+	cb.kind = kind
+	var (
+		ints   []int64
+		floats []float64
+		bools  []bool
+		tBytes []byte
+		tSpans [][]byte
+		nulls  []byte
+		err    error
+	)
+	if reset {
+		ints, floats, bools, tBytes, tSpans, nulls = cb.ints[:0], cb.floats[:0], cb.bools[:0], cb.tBytes[:0], cb.tSpans[:0], cb.nulls[:0]
+	}
+	switch kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		cb.ints, cb.nulls, err = idx.ProjectInt64ColumnInto(ints, nulls, col)
+	case durable.TypedColFloat64:
+		cb.floats, cb.nulls, err = idx.ProjectFloat64ColumnInto(floats, nulls, col, scratch)
+	case durable.TypedColBool:
+		cb.bools, cb.nulls, err = idx.ProjectBoolColumnInto(bools, nulls, col)
+	case durable.TypedColText:
+		cb.tBytes, cb.tSpans, cb.nulls, err = idx.ProjectTextColumnInto(tBytes, tSpans, nulls, col, scratch)
+	default:
+		return durable.ErrTableVRS1Schema
+	}
+	return err
+}
+
+func vrs1IsSimpleASCIIJSON(s []byte) bool {
+	for _, b := range s {
+		if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
 func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query.Cell, error) {
 	if idx.RowCount > vrs1CellCacheMaxRows || len(vc.projCols) == 0 {
 		return nil, nil
@@ -340,14 +395,7 @@ func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query
 		case durable.TypedColText:
 			for r := 0; r < nRows; r++ {
 				s := cb.tSpans[r]
-				simple := true
-				for _, b := range s {
-					if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
-						simple = false
-						break
-					}
-				}
-				if simple {
+				if vrs1IsSimpleASCIIJSON(s) {
 					rawNeed += len(s) + 2
 				} else {
 					rawNeed += len(s)*6 + 2
@@ -422,14 +470,7 @@ func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query
 					continue
 				}
 				raw := spans[r]
-				simple := true
-				for _, b := range raw {
-					if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
-						simple = false
-						break
-					}
-				}
-				if simple {
+				if vrs1IsSimpleASCIIJSON(raw) {
 					start := len(vc.cellRawArena)
 					vc.cellRawArena = append(vc.cellRawArena, '"')
 					vc.cellRawArena = append(vc.cellRawArena, raw...)

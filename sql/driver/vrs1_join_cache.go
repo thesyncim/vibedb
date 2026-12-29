@@ -181,22 +181,8 @@ func (fc *vrs1FactColCache) decodeAndStoreCol(col int, kind durable.TypedColumnK
 		return cb, nil
 	}
 	var buf vrs1ColBuf
-	buf.kind = kind
 	var sc storeio.VRT1StripeScratch
-	var err error
-	switch kind {
-	case durable.TypedColInt64, durable.TypedColTimestamp:
-		buf.ints, buf.nulls, err = fc.owner.ProjectInt64ColumnInto(nil, nil, col)
-	case durable.TypedColFloat64:
-		buf.floats, buf.nulls, err = fc.owner.ProjectFloat64ColumnInto(nil, nil, col, &sc)
-	case durable.TypedColBool:
-		buf.bools, buf.nulls, err = fc.owner.ProjectBoolColumnInto(nil, nil, col)
-	case durable.TypedColText:
-		buf.tBytes, buf.tSpans, buf.nulls, err = fc.owner.ProjectTextColumnInto(nil, nil, nil, col, &sc)
-	default:
-		return nil, durable.ErrTableVRS1Schema
-	}
-	if err != nil {
+	if err := projectVRS1ColInto(&buf, fc.owner, col, kind, &sc, false); err != nil {
 		return nil, err
 	}
 	fc.colMu.Lock()
@@ -441,12 +427,7 @@ func buildVRS1DimTable(idx *durable.TableVRS1Index, keyCol int) (*vrs1DimTable, 
 		if nonNull == 0 {
 			minK, maxK = k, k
 		} else {
-			if k < minK {
-				minK = k
-			}
-			if k > maxK {
-				maxK = k
-			}
+			minK, maxK = min(minK, k), max(maxK, k)
 		}
 		nonNull++
 	}

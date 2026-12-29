@@ -256,16 +256,9 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		if !ok1 || idx.PKCol < 0 {
 			return dst, 0, false, nil
 		}
-		var row int
-		var found bool
-		if vc.ensureDensePK(idx) {
-			row, found = vc.lookupDensePK(pkVal)
-		} else {
-			var lerr error
-			row, found, lerr = idx.LookupInt64Key(pkVal)
-			if lerr != nil {
-				return dst, 0, false, nil
-			}
+		row, found, lerr := vc.lookupPK(idx, pkVal, true)
+		if lerr != nil {
+			return dst, 0, false, nil
 		}
 		if !found {
 			return dst, 0, true, nil
@@ -290,15 +283,9 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		if !ok1 || !ok2 || idx.PKCol < 0 {
 			return dst, 0, false, nil
 		}
-		var lo, hi int
-		if vc.ensureDensePK(idx) {
-			lo, hi = vc.lookupDensePKRange(loVal, hiVal)
-		} else {
-			var lerr error
-			lo, hi, lerr = idx.LookupInt64Range(loVal, hiVal)
-			if lerr != nil {
-				return dst, 0, false, nil
-			}
+		lo, hi, lerr := vc.lookupPKRange(idx, loVal, hiVal, true)
+		if lerr != nil {
+			return dst, 0, false, nil
 		}
 		if lo >= hi {
 			return dst, 0, true, nil
@@ -481,6 +468,48 @@ func pgDirectFormatFor(formats []int16, i int) int16 {
 	return formats[i]
 }
 
+func appendPGDirectAggOutput(dst []byte, ao vrs1AggOutput, acc *vrs1AggAcc, arena []byte, oid int32, fmtCode int16) ([]byte, bool) {
+	if ao.agg == sqlast.AggCount {
+		return appendPGDirectInt64(dst, acc.count, oid, fmtCode)
+	}
+	if !acc.hasVal {
+		return pgv3enc.AppendNull(dst), true
+	}
+	switch ao.agg {
+	case sqlast.AggSum:
+		if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
+			return appendPGDirectInt64(dst, acc.sumI64, oid, fmtCode)
+		}
+		return appendPGDirectFloat64(dst, acc.sumF64, oid, fmtCode)
+	case sqlast.AggAvg:
+		if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
+			return appendPGDirectFloat64(dst, float64(acc.sumI64)/float64(acc.count), oid, fmtCode)
+		}
+		return appendPGDirectFloat64(dst, acc.sumF64/float64(acc.count), oid, fmtCode)
+	case sqlast.AggMin:
+		var tVal []byte
+		if ao.colKind == durable.TypedColText {
+			tVal = arena[acc.minOff : acc.minOff+acc.minLen]
+		}
+		return appendPGDirectTypedValue(dst, ao.colKind, acc.minI64, acc.minF64, acc.minBol, tVal, oid, fmtCode)
+	case sqlast.AggMax:
+		var tVal []byte
+		if ao.colKind == durable.TypedColText {
+			tVal = arena[acc.maxOff : acc.maxOff+acc.maxLen]
+		}
+		return appendPGDirectTypedValue(dst, ao.colKind, acc.maxI64, acc.maxF64, acc.maxBol, tVal, oid, fmtCode)
+	default:
+		return dst, false
+	}
+}
+
+func pgDirectRollback(dst []byte, flushedAny bool, baseLen, start int, outRow int) ([]byte, int64, bool, error) {
+	if !flushedAny {
+		return dst[:baseLen], 0, false, nil
+	}
+	return dst[:start], int64(outRow), false, nil
+}
+
 func encodeVRS1RowsDirectPGv3(
 	dst []byte,
 	r *vrs1Rows,
@@ -554,62 +583,11 @@ func encodeVRS1RowsDirectPGv3(
 						tVal = r.groupTextArena[k.tOff : k.tOff+k.tLen]
 					}
 					dst, ok = appendPGDirectTypedValue(dst, r.plan.groupKind, k.i64, k.f64, k.bol, tVal, oid, fmtCode)
-					if !ok {
-						if !flushedAny {
-							return dst[:baseLen], 0, false, nil
-						}
-						return dst[:start], int64(outRow), false, nil
-					}
-					continue
-				}
-				acc := &r.groupAggs[base+i]
-				if ao.agg == sqlast.AggCount {
-					dst, ok = appendPGDirectInt64(dst, acc.count, oid, fmtCode)
-					if !ok {
-						if !flushedAny {
-							return dst[:baseLen], 0, false, nil
-						}
-						return dst[:start], int64(outRow), false, nil
-					}
-					continue
-				}
-				if !acc.hasVal {
-					dst = pgv3enc.AppendNull(dst)
-					continue
-				}
-				switch ao.agg {
-				case sqlast.AggSum:
-					if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-						dst, ok = appendPGDirectInt64(dst, acc.sumI64, oid, fmtCode)
-					} else {
-						dst, ok = appendPGDirectFloat64(dst, acc.sumF64, oid, fmtCode)
-					}
-				case sqlast.AggAvg:
-					if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-						dst, ok = appendPGDirectFloat64(dst, float64(acc.sumI64)/float64(acc.count), oid, fmtCode)
-					} else {
-						dst, ok = appendPGDirectFloat64(dst, acc.sumF64/float64(acc.count), oid, fmtCode)
-					}
-				case sqlast.AggMin:
-					var tVal []byte
-					if ao.colKind == durable.TypedColText {
-						tVal = r.groupTextArena[acc.minOff : acc.minOff+acc.minLen]
-					}
-					dst, ok = appendPGDirectTypedValue(dst, ao.colKind, acc.minI64, acc.minF64, acc.minBol, tVal, oid, fmtCode)
-				case sqlast.AggMax:
-					var tVal []byte
-					if ao.colKind == durable.TypedColText {
-						tVal = r.groupTextArena[acc.maxOff : acc.maxOff+acc.maxLen]
-					}
-					dst, ok = appendPGDirectTypedValue(dst, ao.colKind, acc.maxI64, acc.maxF64, acc.maxBol, tVal, oid, fmtCode)
-				default:
-					return dst[:baseLen], 0, false, nil
+				} else {
+					dst, ok = appendPGDirectAggOutput(dst, ao, &r.groupAggs[base+i], r.groupTextArena, oid, fmtCode)
 				}
 				if !ok {
-					if !flushedAny {
-						return dst[:baseLen], 0, false, nil
-					}
-					return dst[:start], int64(outRow), false, nil
+					return pgDirectRollback(dst, flushedAny, baseLen, start, outRow)
 				}
 			}
 			rowLen := len(dst) - start - 1
@@ -686,10 +664,7 @@ func encodeVRS1RowsDirectPGv3(
 					ok = true
 				}
 				if !ok {
-					if !flushedAny {
-						return dst[:baseLen], 0, false, nil
-					}
-					return dst[:start], int64(outRow), false, nil
+					return pgDirectRollback(dst, flushedAny, baseLen, start, outRow)
 				}
 				continue
 			}
@@ -701,10 +676,7 @@ func encodeVRS1RowsDirectPGv3(
 			}
 			dst, ok = appendPGDirectColAt(dst, cb, row, oid, fmtCode)
 			if !ok {
-				if !flushedAny {
-					return dst[:baseLen], 0, false, nil
-				}
-				return dst[:start], int64(outRow), false, nil
+				return pgDirectRollback(dst, flushedAny, baseLen, start, outRow)
 			}
 		}
 		rowLen := len(dst) - start - 1
@@ -789,10 +761,8 @@ func appendPGDirectText(dst, text []byte, oid int32, _ int16) ([]byte, bool) {
 	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
 		return pgv3enc.AppendBytes(dst, text), true
 	case pgDirectOIDJSON:
-		for _, b := range text {
-			if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
-				return dst, false
-			}
+		if !vrs1IsSimpleASCIIJSON(text) {
+			return dst, false
 		}
 		n := uint32(len(text) + 2)
 		dst = append(dst, byte(n>>24), byte(n>>16), byte(n>>8), byte(n), '"')

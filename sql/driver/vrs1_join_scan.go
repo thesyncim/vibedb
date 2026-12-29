@@ -486,64 +486,25 @@ func (st *vrs1GeneralJoinState) matchTailDims(r *vrs1JoinRows, plan *vrs1JoinPla
 	return true
 }
 
+func probeSemiDim1(d1 *vrs1DimTable, fk int64, semiBits []uint64, semiMask uint64) int {
+	h := uint64(fk) * vrs1JoinHashMul
+	pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
+	if d1.delta == nil && semiBits[(h>>32)&semiMask]&pat != pat {
+		return -1
+	}
+	return d1.probe(fk)
+}
+
 func (st *vrs1GeneralJoinState) runRange(r *vrs1JoinRows, plan *vrs1JoinPlan, dimTables [vrs1JoinMaxTables]*vrs1DimTable, start, end int, useSemiFilter, countPilot bool) (probes, hits uint64, ok bool) {
 	var rows [vrs1JoinMaxTables]int
 	dead := r.factDead
 	d1 := dimTables[1]
 	var semiBits []uint64
-	var semiMask, d1Mask uint64
-	var d1Slots []vrs1DimHashSlot
+	var semiMask uint64
 	if useSemiFilter && d1 != nil {
 		semiBits, semiMask = d1.semiBits, d1.semiMask
-		d1Slots, d1Mask = d1.hashSlots, d1.hashMask
 	}
 	hasSemi := len(semiBits) != 0
-	if hasSemi && !countPilot && st.predsLen[0] == 0 && plan.tables[1].joinLeft == 0 {
-		fkBuf := &r.factCols[st.factFKSlots[1]]
-		fkInts, fkNulls := fkBuf.ints, fkBuf.nulls
-		hasFKNulls := len(fkNulls) != 0
-		for frow := start; frow < end; frow++ {
-			if dead != nil && dead[frow>>6]&(1<<(uint(frow)&63)) != 0 {
-				continue
-			}
-			if hasFKNulls && (fkNulls[frow>>3]&(1<<(uint(frow)&7))) != 0 {
-				continue
-			}
-			fk := fkInts[frow]
-			h := uint64(fk) * vrs1JoinHashMul
-			pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
-			if d1.delta == nil && semiBits[(h>>32)&semiMask]&pat != pat {
-				continue
-			}
-			idx := h & d1Mask
-			dr := -1
-			for {
-				s := d1Slots[idx]
-				if s.row < 0 {
-					break
-				}
-				if s.key == fk {
-					dr = int(s.row)
-					break
-				}
-				idx = (idx + 1) & d1Mask
-			}
-			if d1.delta != nil {
-				dr = d1.current(fk, dr)
-			}
-			if dr < 0 || !st.dimPredsMatch(1, dr) {
-				continue
-			}
-			rows[0], rows[1] = frow, dr
-			if !st.matchTailDims(r, plan, dimTables, &rows) {
-				continue
-			}
-			if !st.accumulateRow(r, plan, frow, &rows) {
-				return probes, hits, false
-			}
-		}
-		return 0, 0, true
-	}
 	factPredN := st.predsLen[0]
 	for frow := start; frow < end; frow++ {
 		if dead != nil && dead[frow>>6]&(1<<(uint(frow)&63)) != 0 {
@@ -576,14 +537,7 @@ func (st *vrs1GeneralJoinState) runRange(r *vrs1JoinRows, plan *vrs1JoinPlan, di
 			}
 			var dr int
 			if t == 1 && hasSemi {
-				fk := fkBuf.ints[pr]
-				h := uint64(fk) * vrs1JoinHashMul
-				pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
-				if d1.delta == nil && semiBits[(h>>32)&semiMask]&pat != pat {
-					rowOK = false
-					break
-				}
-				dr = d1.probe(fk)
+				dr = probeSemiDim1(d1, fkBuf.ints[pr], semiBits, semiMask)
 			} else {
 				if countPilot && t == 1 {
 					probes++

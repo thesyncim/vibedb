@@ -6,6 +6,52 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+func (r *vrs1Rows) finishRowListOutput(idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, plan vrs1QueryPlan, rows []int) error {
+	r.rowList = rows
+	r.useRowList = true
+	r.cur, r.end = 0, len(rows)
+	if len(rows) == 0 {
+		return nil
+	}
+	if delta != nil {
+		return r.prepareTaggedRowOutput(idx, delta, plan, rows)
+	}
+	return r.prepareSelectedOutput(idx, plan, rows)
+}
+
+func (r *vrs1Rows) collectRows(idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, preds []vrs1BoundPred, activePreds, lo, hi int, hasLimit bool, limit int64) []int {
+	rows := r.rowList[:0]
+	for row := lo; row < hi; row++ {
+		if delta.BaseDead(row) {
+			continue
+		}
+		if activePreds == 0 || r.rowMatches(preds, row) {
+			rows = append(rows, row)
+			if hasLimit && int64(len(rows)) >= limit {
+				return rows
+			}
+		}
+	}
+	if delta != nil {
+		for dr := range delta.RowCount {
+			if delta.RowDead(dr) {
+				continue
+			}
+			if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
+				continue
+			}
+			if activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
+				continue
+			}
+			rows = append(rows, idx.RowCount+dr)
+			if hasLimit && int64(len(rows)) >= limit {
+				return rows
+			}
+		}
+	}
+	return rows
+}
+
 func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, plan vrs1QueryPlan, preds []vrs1BoundPred, alwaysNone bool, limit int64) error {
 	r.workMap = r.workMap[:0]
 	r.workCols = r.workCols[:0]
@@ -52,19 +98,14 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 			} else {
 				rows = rows[:k]
 			}
-			if plan.orderDesc {
-				for i := range k {
+			for i := range k {
+				if plan.orderDesc {
 					rows[i] = hi - 1 - i
-				}
-			} else {
-				for i := range k {
+				} else {
 					rows[i] = lo + i
 				}
 			}
-			r.rowList = rows
-			r.useRowList = true
-			r.cur, r.end = 0, k
-			return r.prepareSelectedOutput(idx, plan, rows)
+			return r.finishRowListOutput(idx, nil, plan, rows)
 		}
 		if plan.orderDesc {
 			start := lo
@@ -96,56 +137,17 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		}
 		if delta == nil && !plan.hasLimit && activePreds > 0 {
 			if jRows, handled, jErr := r.tryExecVRS1FilterJIT(vc, idx, delta, preds, lo, hi); jErr == nil && handled {
-				r.rowList = jRows
-				r.useRowList = true
-				r.cur, r.end = 0, len(jRows)
-				if len(jRows) == 0 {
-					return nil
-				}
-				return r.prepareSelectedOutput(idx, plan, jRows)
+				return r.finishRowListOutput(idx, nil, plan, jRows)
 			}
 		}
-		rows := r.rowList[:0]
-		for row := lo; row < hi; row++ {
-			if delta.BaseDead(row) {
-				continue
-			}
-			if activePreds == 0 || r.rowMatches(preds, row) {
-				rows = append(rows, row)
-				if plan.hasLimit && int64(len(rows)) >= limit {
-					break
-				}
-			}
-		}
-		if delta != nil && (!plan.hasLimit || int64(len(rows)) < limit) {
-			for dr := range delta.RowCount {
-				if delta.RowDead(dr) {
-					continue
-				}
-				if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
-					continue
-				}
-				if activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
-					continue
-				}
-				rows = append(rows, idx.RowCount+dr)
-				if plan.hasLimit && int64(len(rows)) >= limit {
-					break
-				}
-			}
-		}
-		r.rowList = rows
-		r.useRowList = true
-		r.cur, r.end = 0, len(rows)
-		if len(rows) == 0 {
-			return nil
-		}
-		if delta != nil {
-			return r.prepareTaggedRowOutput(idx, delta, plan, rows)
-		}
-		return r.prepareSelectedOutput(idx, plan, rows)
+		rows := r.collectRows(idx, delta, preds, activePreds, lo, hi, plan.hasLimit, limit)
+		return r.finishRowListOutput(idx, delta, plan, rows)
 	}
 
+	return r.execOrderBy(vc, idx, delta, plan, preds, activePreds, lo, hi, limit)
+}
+
+func (r *vrs1Rows) execOrderBy(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, plan vrs1QueryPlan, preds []vrs1BoundPred, activePreds, lo, hi int, limit int64) error {
 	// ORDER BY <col> [ASC|DESC] [NULLS FIRST|LAST] [LIMIT K].
 	orderSlot, err := r.loadCachedOrWorkCol(vc, idx, plan.orderCol, plan.orderKind)
 	if err != nil {
@@ -154,9 +156,7 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 	orderCB := &r.workCols[orderSlot]
 	hasNulls := len(orderCB.nulls) != 0
 
-	// Live DynamicTopKScanner over cached block zone maps (int64, timestamp,
-	// float64 with PG NaN ordering, and dict-encoded text; nullable or not),
-	// late-materializing payload columns strictly for the K winners.
+	// Live DynamicTopKScanner over cached block zone maps.
 	if delta == nil && activePreds == 0 && lo == 0 && hi == idx.RowCount && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
 		if handled, tkErr := r.tryExecVRS1DynamicTopK(vc, idx, plan, lo, hi, int(limit)); tkErr != nil {
 			return tkErr
@@ -169,55 +169,18 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 	if delta == nil && activePreds == 0 && !hasNulls && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
 		k := int(limit)
 		if plan.orderKind == durable.TypedColInt64 || plan.orderKind == durable.TypedColTimestamp {
-			rows := r.topKInt64NoNull(orderCB.ints, lo, hi, k, plan.orderDesc)
-			r.rowList = rows
-			r.useRowList = true
-			r.cur, r.end = 0, len(rows)
-			return r.prepareSelectedOutput(idx, plan, rows)
+			return r.finishRowListOutput(idx, nil, plan, r.topKInt64NoNull(orderCB.ints, lo, hi, k, plan.orderDesc))
 		}
 		if plan.orderKind == durable.TypedColFloat64 {
-			rows := r.topKFloat64NoNull(orderCB.floats, lo, hi, k, plan.orderDesc)
-			r.rowList = rows
-			r.useRowList = true
-			r.cur, r.end = 0, len(rows)
-			return r.prepareSelectedOutput(idx, plan, rows)
+			return r.finishRowListOutput(idx, nil, plan, r.topKFloat64NoNull(orderCB.floats, lo, hi, k, plan.orderDesc))
 		}
 	}
 
-	if delta != nil && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
-		rows := r.topKWithDelta(idx, delta, plan, preds, activePreds, orderCB, lo, hi, int(limit))
-		r.rowList = rows
-		r.useRowList = true
-		r.cur, r.end = 0, len(rows)
-		if len(rows) == 0 {
-			return nil
-		}
-		return r.prepareTaggedRowOutput(idx, delta, plan, rows)
-	}
-
-	// Delta-aware ORDER BY path: collect live tagged rows, sort, limit, materialize.
 	if delta != nil {
-		rows := r.rowList[:0]
-		for row := lo; row < hi; row++ {
-			if delta.BaseDead(row) {
-				continue
-			}
-			if activePreds == 0 || r.rowMatches(preds, row) {
-				rows = append(rows, row)
-			}
+		if plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
+			return r.finishRowListOutput(idx, delta, plan, r.topKWithDelta(idx, delta, plan, preds, activePreds, orderCB, lo, hi, int(limit)))
 		}
-		for dr := range delta.RowCount {
-			if delta.RowDead(dr) {
-				continue
-			}
-			if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
-				continue
-			}
-			if activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
-				continue
-			}
-			rows = append(rows, idx.RowCount+dr)
-		}
+		rows := r.collectRows(idx, delta, preds, activePreds, lo, hi, false, -1)
 		baseCount := idx.RowCount
 		orderColIdx := plan.orderCol
 		slices.SortFunc(rows, func(a, b int) int {
@@ -226,13 +189,7 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		if plan.hasLimit && limit >= 0 && int64(len(rows)) > limit {
 			rows = rows[:int(limit)]
 		}
-		r.rowList = rows
-		r.useRowList = true
-		r.cur, r.end = 0, len(rows)
-		if len(rows) == 0 {
-			return nil
-		}
-		return r.prepareTaggedRowOutput(idx, delta, plan, rows)
+		return r.finishRowListOutput(idx, delta, plan, rows)
 	}
 
 	// General Top-K heap when LIMIT K is smaller than range, else full sort.
@@ -246,7 +203,7 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 			if activePreds > 0 && !r.rowMatches(preds, row) {
 				continue
 			}
-			isNull := hasNulls && (orderCB.nulls[row>>3]&(1<<(uint(row)&7))) != 0
+			isNull := hasNulls && orderCB.isNull(row)
 			cand := vrs1OrderEntry{row: row, isNull: isNull}
 			if len(h) < k {
 				h = append(h, cand)
@@ -276,37 +233,20 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		for i := range h {
 			rows[i] = h[i].row
 		}
-		r.rowList = rows
-		r.useRowList = true
-		r.cur, r.end = 0, len(rows)
-		if len(rows) == 0 {
-			return nil
-		}
-		return r.prepareSelectedOutput(idx, plan, rows)
+		return r.finishRowListOutput(idx, nil, plan, rows)
 	}
 
 	// Full sort (no LIMIT or LIMIT >= range).
-	rows := r.rowList[:0]
-	for row := lo; row < hi; row++ {
-		if activePreds == 0 || r.rowMatches(preds, row) {
-			rows = append(rows, row)
-		}
-	}
+	rows := r.collectRows(idx, nil, preds, activePreds, lo, hi, false, -1)
 	slices.SortFunc(rows, func(a, b int) int {
-		aNull := hasNulls && (orderCB.nulls[a>>3]&(1<<(uint(a)&7))) != 0
-		bNull := hasNulls && (orderCB.nulls[b>>3]&(1<<(uint(b)&7))) != 0
+		aNull := hasNulls && orderCB.isNull(a)
+		bNull := hasNulls && orderCB.isNull(b)
 		return vrs1CompareOrderEntry(vrs1OrderEntry{row: a, isNull: aNull}, vrs1OrderEntry{row: b, isNull: bNull}, orderCB, plan.orderDesc, plan.orderNullsFirst)
 	})
 	if plan.hasLimit && int64(len(rows)) > limit {
 		rows = rows[:int(limit)]
 	}
-	r.rowList = rows
-	r.useRowList = true
-	r.cur, r.end = 0, len(rows)
-	if len(rows) == 0 {
-		return nil
-	}
-	return r.prepareSelectedOutput(idx, plan, rows)
+	return r.finishRowListOutput(idx, nil, plan, rows)
 }
 
 func (r *vrs1Rows) preparePoint(idx *durable.TableVRS1Index) error {
@@ -408,23 +348,7 @@ func (r *vrs1Rows) prepareColumns(idx *durable.TableVRS1Index) error {
 		r.cols = r.cols[:n]
 	}
 	for i, col := range r.plan.projCols {
-		kind := r.plan.colKinds[i]
-		cb := &r.cols[i]
-		cb.kind = kind
-		var err error
-		switch kind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			cb.ints, cb.nulls, err = idx.ProjectInt64ColumnInto(cb.ints[:0], cb.nulls[:0], col)
-		case durable.TypedColFloat64:
-			cb.floats, cb.nulls, err = idx.ProjectFloat64ColumnInto(cb.floats[:0], cb.nulls[:0], col, &r.scratch)
-		case durable.TypedColBool:
-			cb.bools, cb.nulls, err = idx.ProjectBoolColumnInto(cb.bools[:0], cb.nulls[:0], col)
-		case durable.TypedColText:
-			cb.tBytes, cb.tSpans, cb.nulls, err = idx.ProjectTextColumnInto(cb.tBytes[:0], cb.tSpans[:0], cb.nulls[:0], col, &r.scratch)
-		default:
-			return durable.ErrTableVRS1Schema
-		}
-		if err != nil {
+		if err := projectVRS1ColInto(&r.cols[i], idx, col, r.plan.colKinds[i], &r.scratch, true); err != nil {
 			return err
 		}
 	}

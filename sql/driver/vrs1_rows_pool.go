@@ -13,7 +13,6 @@ const (
 func (r *vrs1Rows) resetForPool() bool {
 	r.conn, r.stmt, r.idx = nil, nil, nil
 	r.plan = vrs1QueryPlan{}
-	r.aggErr = nil
 	r.clearBorrowed()
 	// Clear borrowed ALP, structural, and input views while retaining owned decoder scratch.
 	r.scratch.ClearBorrowed()

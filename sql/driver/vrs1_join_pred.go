@@ -18,7 +18,7 @@ func matchColPreds(preds []vrs1BoundPred, cols []vrs1ColBuf, row int) bool {
 	return true
 }
 
-func (bp *vrs1BoundPred) evalColPred(cb *vrs1ColBuf, row int) bool {
+func (bp *vrs1BoundPred) evalColPredWithNaN(cb *vrs1ColBuf, row int, guardNaN bool) bool {
 	isNull := cb.isNull(row)
 	if bp.exprKind == sqlast.ExprIsNull {
 		if bp.negated {
@@ -29,7 +29,11 @@ func (bp *vrs1BoundPred) evalColPred(cb *vrs1ColBuf, row int) bool {
 	if isNull {
 		return false
 	}
-	return bp.evalColValue(cb, row, false)
+	return bp.evalColValue(cb, row, guardNaN)
+}
+
+func (bp *vrs1BoundPred) evalColPred(cb *vrs1ColBuf, row int) bool {
+	return bp.evalColPredWithNaN(cb, row, false)
 }
 
 func bindStaticVRS1Pred(p vrs1Pred) (vrs1BoundPred, bool, bool) {
@@ -66,6 +70,21 @@ func bindVRS1InList[T any](
 }
 
 func bindVRS1JoinPred(p vrs1Pred, args []any, scratch *vrs1JoinRows) (vrs1BoundPred, bool, bool) {
+	if scratch == nil {
+		return bindVRS1Pred(p, args, nil, nil, nil, nil, true)
+	}
+	return bindVRS1Pred(p, args, &scratch.inI64, &scratch.inF64, &scratch.inBol, &scratch.inStr, true)
+}
+
+func bindVRS1Pred(
+	p vrs1Pred,
+	args []any,
+	inI64 *[]int64,
+	inF64 *[]float64,
+	inBol *[]bool,
+	inStr *[]string,
+	allowIn bool,
+) (vrs1BoundPred, bool, bool) {
 	bp := vrs1BoundPred{
 		col: p.col, kind: p.kind, exprKind: p.exprKind, op: p.op, negated: p.negated,
 	}
@@ -108,41 +127,24 @@ func bindVRS1JoinPred(p vrs1Pred, args []any, scratch *vrs1JoinRows) (vrs1BoundP
 		}
 		return bp, ok1 && ok2, false
 	case sqlast.ExprIn:
+		if !allowIn {
+			return bp, false, false
+		}
 		var hasNull, ok bool
 		switch p.kind {
 		case durable.TypedColInt64, durable.TypedColTimestamp:
-			var dst *[]int64
-			if scratch != nil {
-				dst = &scratch.inI64
-			}
-			bp.iList, hasNull, ok = bindVRS1InList(p.list, args, dst, extractVRS1Int64Operand)
+			bp.iList, hasNull, ok = bindVRS1InList(p.list, args, inI64, extractVRS1Int64Operand)
 		case durable.TypedColFloat64:
-			var dst *[]float64
-			if scratch != nil {
-				dst = &scratch.inF64
-			}
-			bp.fList, hasNull, ok = bindVRS1InList(p.list, args, dst, extractVRS1Float64Operand)
+			bp.fList, hasNull, ok = bindVRS1InList(p.list, args, inF64, extractVRS1Float64Operand)
 		case durable.TypedColBool:
-			var dst *[]bool
-			if scratch != nil {
-				dst = &scratch.inBol
-			}
-			bp.bList, hasNull, ok = bindVRS1InList(p.list, args, dst, extractVRS1BoolOperand)
+			bp.bList, hasNull, ok = bindVRS1InList(p.list, args, inBol, extractVRS1BoolOperand)
 		case durable.TypedColText:
-			var dst *[]string
-			if scratch != nil {
-				dst = &scratch.inStr
-			}
-			bp.sList, hasNull, ok = bindVRS1InList(p.list, args, dst, extractVRS1TextOperand)
+			bp.sList, hasNull, ok = bindVRS1InList(p.list, args, inStr, extractVRS1TextOperand)
 		}
 		if !ok {
 			return bp, false, false
 		}
-		if p.negated && hasNull {
-			bp.alwaysNone = true
-			return bp, true, true
-		}
-		if !p.negated && len(bp.iList)+len(bp.fList)+len(bp.bList)+len(bp.sList) == 0 {
+		if (p.negated && hasNull) || (!p.negated && len(bp.iList)+len(bp.fList)+len(bp.bList)+len(bp.sList) == 0) {
 			bp.alwaysNone = true
 			return bp, true, true
 		}

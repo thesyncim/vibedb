@@ -430,29 +430,6 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 
 	// Apply exact O(D) delta compensation directly on the pooled hash table.
 	if delta != nil {
-		mask := uint64(hashCap - 1)
-		addEntry := func(key, val int64) bool {
-			slot := exprjit.HashMix64(uint64(key)) & mask
-			for range hashCap {
-				if hashCounts[slot] == 0 {
-					hashKeys[slot] = key
-					hashSums[slot] = val
-					hashCounts[slot] = 1
-					return true
-				}
-				if hashKeys[slot] == key {
-					next, ok := vrs1SafeAddI64(hashSums[slot], val)
-					if !ok {
-						return false
-					}
-					hashSums[slot] = next
-					hashCounts[slot]++
-					return true
-				}
-				slot = (slot + 1) & mask
-			}
-			return false
-		}
 		// Add before taking away, so that no group empties while keys that
 		// probed past it are still being looked up.
 		for dr := range delta.RowCount {
@@ -463,31 +440,15 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 				// NULL group or NULL value in delta: fall back to general Go path.
 				return false, nil
 			}
-			if !addEntry(delta.Ints[plan.groupCol][dr], delta.Ints[valCol][dr]) {
+			if !vrs1DeltaHashAdd(hashKeys, hashSums, hashCounts, delta.Ints[plan.groupCol][dr], delta.Ints[valCol][dr]) {
 				return false, nil
 			}
 		}
 		// Every row taken away is in the table, so its group is too. A group
 		// that reaches zero rows on the way still has others behind it.
-		subEntry := func(key, val int64) bool {
-			slot := exprjit.HashMix64(uint64(key)) & mask
-			for range hashCap {
-				if hashCounts[slot] != 0 && hashKeys[slot] == key {
-					next, ok := vrs1SafeSubI64(hashSums[slot], val)
-					if !ok {
-						return false
-					}
-					hashSums[slot] = next
-					hashCounts[slot]--
-					return true
-				}
-				slot = (slot + 1) & mask
-			}
-			return false
-		}
 		for _, br := range delta.DeadBase {
 			i := int(br)
-			if i >= lo && i < hi && !subEntry(gCB.ints[i], vCB.ints[i]) {
+			if i >= lo && i < hi && !vrs1DeltaHashSub(hashKeys, hashSums, hashCounts, gCB.ints[i], vCB.ints[i]) {
 				return false, nil
 			}
 		}
@@ -519,4 +480,44 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 	}
 	r.finishAggOrder(plan, limit)
 	return true, nil
+}
+
+func vrs1DeltaHashAdd(hashKeys, hashSums []int64, hashCounts []uint64, key, val int64) bool {
+	mask := uint64(len(hashKeys) - 1)
+	slot := exprjit.HashMix64(uint64(key)) & mask
+	for range len(hashKeys) {
+		if hashCounts[slot] == 0 {
+			hashKeys[slot], hashSums[slot], hashCounts[slot] = key, val, 1
+			return true
+		}
+		if hashKeys[slot] == key {
+			next, ok := vrs1SafeAddI64(hashSums[slot], val)
+			if !ok {
+				return false
+			}
+			hashSums[slot] = next
+			hashCounts[slot]++
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+	return false
+}
+
+func vrs1DeltaHashSub(hashKeys, hashSums []int64, hashCounts []uint64, key, val int64) bool {
+	mask := uint64(len(hashKeys) - 1)
+	slot := exprjit.HashMix64(uint64(key)) & mask
+	for range len(hashKeys) {
+		if hashCounts[slot] != 0 && hashKeys[slot] == key {
+			next, ok := vrs1SafeSubI64(hashSums[slot], val)
+			if !ok {
+				return false
+			}
+			hashSums[slot] = next
+			hashCounts[slot]--
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+	return false
 }

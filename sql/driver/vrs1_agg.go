@@ -81,6 +81,71 @@ func vrs1HashBytes(b []byte) uint64 {
 
 const vrs1DirectGroupCap = 1024
 
+func vrs1GroupHash(key vrs1GroupKey, keyKind durable.TypedColumnKind, rawText []byte) uint64 {
+	switch keyKind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		return vrs1HashInt64(key.i64)
+	case durable.TypedColFloat64:
+		return vrs1HashInt64(int64(math.Float64bits(key.f64)))
+	case durable.TypedColText:
+		return vrs1HashBytes(rawText)
+	default:
+		return 1
+	}
+}
+
+func vrs1GroupKeyEqual(existing *vrs1GroupKey, key vrs1GroupKey, keyKind durable.TypedColumnKind, arena, rawText []byte) bool {
+	switch keyKind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		return existing.i64 == key.i64
+	case durable.TypedColFloat64:
+		return existing.f64 == key.f64
+	case durable.TypedColText:
+		return int(existing.tLen) == len(rawText) && bytes.Equal(arena[existing.tOff:existing.tOff+existing.tLen], rawText)
+	default:
+		return false
+	}
+}
+
+func vrs1ResetGroupSlots(slots []vrs1GroupSlot) uint64 {
+	for i := range slots {
+		slots[i].hash = 0
+		slots[i].groupIdx = -1
+	}
+	return uint64(len(slots) - 1)
+}
+
+func vrs1RehashGroupSlots(slots []vrs1GroupSlot, keys []vrs1GroupKey, arena []byte, keyKind durable.TypedColumnKind) uint64 {
+	mask := vrs1ResetGroupSlots(slots)
+	for gi := range keys {
+		k := &keys[gi]
+		if k.isNull {
+			continue
+		}
+		var raw []byte
+		if keyKind == durable.TypedColText {
+			raw = arena[k.tOff : k.tOff+k.tLen]
+		}
+		h := vrs1GroupHash(*k, keyKind, raw)
+		pos := h & mask
+		for slots[pos].hash != 0 {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = vrs1GroupSlot{hash: h, groupIdx: int32(gi)}
+	}
+	return mask
+}
+
+func vrs1CanonicalFloat64(v float64) (float64, bool) {
+	if math.IsNaN(v) {
+		return 0, false
+	}
+	if v == 0 {
+		return 0, true // canonicalize -0.0 -> +0.0
+	}
+	return v, true
+}
+
 func (r *vrs1Rows) resetGroupTable(needHash bool) {
 	r.numGroups = 0
 	r.hasNullGroup = false
@@ -96,11 +161,7 @@ func (r *vrs1Rows) resetGroupTable(needHash bool) {
 	if len(r.groupSlots) == 0 {
 		r.groupSlots = make([]vrs1GroupSlot, vrs1MaxGroupInitSlots)
 	}
-	for i := range r.groupSlots {
-		r.groupSlots[i].hash = 0
-		r.groupSlots[i].groupIdx = -1
-	}
-	r.groupMask = uint64(len(r.groupSlots) - 1)
+	r.groupMask = vrs1ResetGroupSlots(r.groupSlots)
 }
 
 func (r *vrs1Rows) prepareDirectGroupTable() ([]int32, []uint32, []int64, []int64, uint32) {
@@ -130,28 +191,7 @@ func (r *vrs1Rows) backfillGroupSlots(keyKind durable.TypedColumnKind) {
 	if len(r.groupSlots) < need {
 		r.groupSlots = make([]vrs1GroupSlot, need)
 	}
-	for i := range r.groupSlots {
-		r.groupSlots[i].hash = 0
-		r.groupSlots[i].groupIdx = -1
-	}
-	mask := uint64(len(r.groupSlots) - 1)
-	r.groupMask = mask
-	for gi := range r.groupKeys {
-		k := &r.groupKeys[gi]
-		if k.isNull {
-			continue
-		}
-		var h uint64
-		switch keyKind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			h = vrs1HashInt64(k.i64)
-		}
-		pos := h & mask
-		for r.groupSlots[pos].hash != 0 {
-			pos = (pos + 1) & mask
-		}
-		r.groupSlots[pos] = vrs1GroupSlot{hash: h, groupIdx: int32(gi)}
-	}
+	r.groupMask = vrs1RehashGroupSlots(r.groupSlots, r.groupKeys, r.groupTextArena, keyKind)
 }
 
 // execAggInt64GroupFast evaluates unfiltered non-null int64/timestamp GROUP BY
@@ -200,33 +240,13 @@ func (r *vrs1Rows) execAggInt64GroupFast(plan vrs1QueryPlan, lo, hi int) (int, b
 	// flushing into r.groupAggs once per distinct group at loop exit (or backfill).
 	if sameValCol && singleValSlot >= 0 {
 		vInts := r.workCols[singleValSlot].ints
-		flushDirect := func() {
-			for gi := range r.numGroups {
-				k := r.groupKeys[gi].i64
-				s := directSum[k]
-				c := directCnt[k]
-				base := gi * nAgg
-				for ai := range nAgg {
-					agg := plan.aggOutputs[ai].agg
-					if agg == sqlast.AggNone {
-						continue
-					}
-					acc := &r.groupAggs[base+ai]
-					acc.count = c
-					if agg == sqlast.AggSum || agg == sqlast.AggAvg {
-						acc.sumI64 = s
-						acc.hasVal = true
-					}
-				}
-			}
-		}
 		if len(gInts) < hi || len(vInts) < hi {
 			return lo, false, nil
 		}
 		for row := lo; row < hi; row++ {
 			k := gInts[row]
 			if uint64(k) >= vrs1DirectGroupCap {
-				flushDirect()
+				r.flushDirectGroups(plan.aggOutputs, nAgg, directSum, directCnt)
 				r.backfillGroupSlots(plan.groupKind)
 				return row, false, nil
 			}
@@ -237,15 +257,14 @@ func (r *vrs1Rows) execAggInt64GroupFast(plan vrs1QueryPlan, lo, hi int) (int, b
 				directSum[k] = 0
 				directCnt[k] = 0
 			}
-			v := vInts[row]
-			s := directSum[k]
-			if (s > 0 && v > math.MaxInt64-s) || (s < 0 && v < math.MinInt64-s) {
+			next, ok := vrs1SafeAddI64(directSum[k], vInts[row])
+			if !ok {
 				return row, true, durable.ErrTableVRS1Schema
 			}
-			directSum[k] = s + v
+			directSum[k] = next
 			directCnt[k]++
 		}
-		flushDirect()
+		r.flushDirectGroups(plan.aggOutputs, nAgg, directSum, directCnt)
 		return hi, true, nil
 	}
 
@@ -275,50 +294,41 @@ func (r *vrs1Rows) execAggInt64GroupFast(plan vrs1QueryPlan, lo, hi int) (int, b
 			if ao.agg == sqlast.AggCount {
 				continue
 			}
-			v := r.workCols[r.aggWorkIdx[ai]].ints[row]
-			if (acc.sumI64 > 0 && v > math.MaxInt64-acc.sumI64) || (acc.sumI64 < 0 && v < math.MinInt64-acc.sumI64) {
+			next, ok := vrs1SafeAddI64(acc.sumI64, r.workCols[r.aggWorkIdx[ai]].ints[row])
+			if !ok {
 				return row, true, durable.ErrTableVRS1Schema
 			}
-			acc.sumI64 += v
+			acc.sumI64 = next
 			acc.hasVal = true
 		}
 	}
 	return hi, true, nil
 }
 
+func (r *vrs1Rows) flushDirectGroups(outputs []vrs1AggOutput, nAgg int, directSum, directCnt []int64) {
+	for gi := range r.numGroups {
+		k := r.groupKeys[gi].i64
+		s, c := directSum[k], directCnt[k]
+		base := gi * nAgg
+		for ai := range nAgg {
+			agg := outputs[ai].agg
+			if agg == sqlast.AggNone {
+				continue
+			}
+			acc := &r.groupAggs[base+ai]
+			acc.count = c
+			if agg == sqlast.AggSum || agg == sqlast.AggAvg {
+				acc.sumI64 = s
+				acc.hasVal = true
+			}
+		}
+	}
+}
+
 func (r *vrs1Rows) growGroupTable(keyKind durable.TypedColumnKind) {
-	newCap := len(r.groupSlots) * 2
-	if newCap < vrs1MaxGroupInitSlots {
-		newCap = vrs1MaxGroupInitSlots
-	}
-	slots := make([]vrs1GroupSlot, newCap)
-	for i := range slots {
-		slots[i].groupIdx = -1
-	}
-	mask := uint64(newCap - 1)
-	textBytes := r.groupTextArena
-	for gi := range r.groupKeys {
-		k := &r.groupKeys[gi]
-		if k.isNull {
-			continue
-		}
-		var h uint64
-		switch keyKind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			h = vrs1HashInt64(k.i64)
-		case durable.TypedColFloat64:
-			h = vrs1HashInt64(int64(math.Float64bits(k.f64)))
-		case durable.TypedColText:
-			h = vrs1HashBytes(textBytes[k.tOff : k.tOff+k.tLen])
-		}
-		pos := h & mask
-		for slots[pos].hash != 0 {
-			pos = (pos + 1) & mask
-		}
-		slots[pos] = vrs1GroupSlot{hash: h, groupIdx: int32(gi)}
-	}
-	r.groupSlots = slots
-	r.groupMask = mask
+	newCap := max(len(r.groupSlots)*2, vrs1MaxGroupInitSlots)
+	r.groupSlots = make([]vrs1GroupSlot, newCap)
+	r.groupMask = vrs1RehashGroupSlots(r.groupSlots, r.groupKeys, r.groupTextArena, keyKind)
 }
 
 func (r *vrs1Rows) ensureGroup(key vrs1GroupKey, keyKind durable.TypedColumnKind, rawText []byte) int {
@@ -327,8 +337,7 @@ func (r *vrs1Rows) ensureGroup(key vrs1GroupKey, keyKind durable.TypedColumnKind
 			return r.nullGroupIdx
 		}
 		gi := r.allocGroup(key)
-		r.hasNullGroup = true
-		r.nullGroupIdx = gi
+		r.hasNullGroup, r.nullGroupIdx = true, gi
 		return gi
 	}
 	if keyKind == durable.TypedColBool {
@@ -346,15 +355,7 @@ func (r *vrs1Rows) ensureGroup(key vrs1GroupKey, keyKind durable.TypedColumnKind
 	if (r.numGroups+1)*2 > len(r.groupSlots) {
 		r.growGroupTable(keyKind)
 	}
-	var h uint64
-	switch keyKind {
-	case durable.TypedColInt64, durable.TypedColTimestamp:
-		h = vrs1HashInt64(key.i64)
-	case durable.TypedColFloat64:
-		h = vrs1HashInt64(int64(math.Float64bits(key.f64)))
-	case durable.TypedColText:
-		h = vrs1HashBytes(rawText)
-	}
+	h := vrs1GroupHash(key, keyKind, rawText)
 	pos := h & r.groupMask
 	for {
 		slot := r.groupSlots[pos]
@@ -368,20 +369,8 @@ func (r *vrs1Rows) ensureGroup(key vrs1GroupKey, keyKind durable.TypedColumnKind
 			r.groupSlots[pos] = vrs1GroupSlot{hash: h, groupIdx: int32(gi)}
 			return gi
 		}
-		if slot.hash == h {
-			k := &r.groupKeys[slot.groupIdx]
-			match := false
-			switch keyKind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				match = k.i64 == key.i64
-			case durable.TypedColFloat64:
-				match = k.f64 == key.f64
-			case durable.TypedColText:
-				match = int(k.tLen) == len(rawText) && bytes.Equal(r.groupTextArena[k.tOff:k.tOff+k.tLen], rawText)
-			}
-			if match {
-				return int(slot.groupIdx)
-			}
+		if slot.hash == h && vrs1GroupKeyEqual(&r.groupKeys[slot.groupIdx], key, keyKind, r.groupTextArena, rawText) {
+			return int(slot.groupIdx)
 		}
 		pos = (pos + 1) & r.groupMask
 	}
@@ -515,12 +504,9 @@ func (r *vrs1Rows) execAgg(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta
 				case durable.TypedColInt64, durable.TypedColTimestamp:
 					key.i64 = cb.ints[row]
 				case durable.TypedColFloat64:
-					v := cb.floats[row]
-					if math.IsNaN(v) {
+					v, ok := vrs1CanonicalFloat64(cb.floats[row])
+					if !ok {
 						return durable.ErrTableVRS1Schema
-					}
-					if v == 0 {
-						v = 0 // canonicalize -0.0 -> +0.0
 					}
 					key.f64 = v
 				case durable.TypedColBool:
@@ -585,115 +571,9 @@ func (r *vrs1Rows) finishAggOrder(plan vrs1QueryPlan, limit int64) {
 }
 
 func (r *vrs1Rows) compareGroupOutput(ga, gb, outOrd int, ao vrs1AggOutput, groupKind durable.TypedColumnKind) int {
-	desc := r.plan.orderDesc
-	nullsFirst := r.plan.orderNullsFirst
-	if ao.agg == sqlast.AggNone {
-		ka, kb := &r.groupKeys[ga], &r.groupKeys[gb]
-		if ka.isNull || kb.isNull {
-			if ka.isNull == kb.isNull {
-				return 0
-			}
-			if ka.isNull == nullsFirst {
-				return -1
-			}
-			return 1
-		}
-		var c int
-		switch groupKind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			c = cmp.Compare(ka.i64, kb.i64)
-		case durable.TypedColFloat64:
-			c = cmp.Compare(ka.f64, kb.f64)
-		case durable.TypedColBool:
-			if ka.bol != kb.bol {
-				if !ka.bol {
-					c = -1
-				} else {
-					c = 1
-				}
-			}
-		case durable.TypedColText:
-			tb := r.groupTextArena
-			c = bytes.Compare(tb[ka.tOff:ka.tOff+ka.tLen], tb[kb.tOff:kb.tOff+kb.tLen])
-		}
-		if desc {
-			return -c
-		}
-		return c
-	}
-
-	aa := &r.groupAggs[ga*r.numAggOutputs+outOrd]
-	ab := &r.groupAggs[gb*r.numAggOutputs+outOrd]
-	aNull := ao.agg != sqlast.AggCount && !aa.hasVal
-	bNull := ao.agg != sqlast.AggCount && !ab.hasVal
-	if aNull || bNull {
-		if aNull == bNull {
-			return 0
-		}
-		if aNull == nullsFirst {
-			return -1
-		}
-		return 1
-	}
-	var c int
-	switch ao.agg {
-	case sqlast.AggCount:
-		c = cmp.Compare(aa.count, ab.count)
-	case sqlast.AggSum:
-		if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-			c = cmp.Compare(aa.sumI64, ab.sumI64)
-		} else {
-			c = cmp.Compare(aa.sumF64, ab.sumF64)
-		}
-	case sqlast.AggAvg:
-		var va, vb float64
-		if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-			va = float64(aa.sumI64) / float64(aa.count)
-			vb = float64(ab.sumI64) / float64(ab.count)
-		} else {
-			va = aa.sumF64 / float64(aa.count)
-			vb = ab.sumF64 / float64(ab.count)
-		}
-		c = cmp.Compare(va, vb)
-	case sqlast.AggMin:
-		switch ao.colKind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			c = cmp.Compare(aa.minI64, ab.minI64)
-		case durable.TypedColFloat64:
-			c = cmp.Compare(aa.minF64, ab.minF64)
-		case durable.TypedColBool:
-			if aa.minBol != ab.minBol {
-				if !aa.minBol {
-					c = -1
-				} else {
-					c = 1
-				}
-			}
-		case durable.TypedColText:
-			tb := r.groupTextArena
-			c = bytes.Compare(tb[aa.minOff:aa.minOff+aa.minLen], tb[ab.minOff:ab.minOff+ab.minLen])
-		}
-	case sqlast.AggMax:
-		switch ao.colKind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			c = cmp.Compare(aa.maxI64, ab.maxI64)
-		case durable.TypedColFloat64:
-			c = cmp.Compare(aa.maxF64, ab.maxF64)
-		case durable.TypedColBool:
-			if aa.maxBol != ab.maxBol {
-				if !aa.maxBol {
-					c = -1
-				} else {
-					c = 1
-				}
-			}
-		case durable.TypedColText:
-			tb := r.groupTextArena
-			c = bytes.Compare(tb[aa.maxOff:aa.maxOff+aa.maxLen], tb[ab.maxOff:ab.maxOff+ab.maxLen])
-		}
-	}
-	if desc {
-		return -c
-	}
-	return c
+	return compareVRS1AggEntry(
+		ga, gb, outOrd, ao.agg, ao.colKind, groupKind,
+		r.groupKeys, r.groupTextArena, r.groupAggs, r.groupTextArena,
+		r.numAggOutputs, r.plan.orderDesc, r.plan.orderNullsFirst,
+	)
 }
