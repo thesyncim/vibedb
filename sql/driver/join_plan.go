@@ -297,42 +297,7 @@ func (c *conn) optimizePreparedJoins(
 		if t == nil {
 			t = c.db.tables.get(tableName)
 		}
-		if t == nil {
-			return planner.JoinTableStats{}, false
-		}
-		if t.meta != nil && t.meta.Stats != nil {
-			st := t.meta.Stats
-			rows := st.RowCount
-			if rows == 0 && t.collection != nil {
-				rows = t.collection.Len()
-			}
-			out := planner.JoinTableStats{
-				RowCount: rows,
-				Analyzed: true,
-			}
-			if len(st.Columns) != 0 {
-				out.Columns = make([]planner.JoinColumnStats, len(st.Columns))
-				for i := range st.Columns {
-					cs := st.Columns[i]
-					out.Columns[i] = planner.JoinColumnStats{
-						Name:             cs.Name,
-						NullCount:        cs.NullCount,
-						NonNullCount:     cs.NonNullCount,
-						DistinctEstimate: cs.DistinctEstimate,
-						MinJSON:          cs.MinJSON,
-						MaxJSON:          cs.MaxJSON,
-					}
-				}
-			}
-			return out, true
-		}
-		if t.collection != nil {
-			return planner.JoinTableStats{
-				RowCount: t.collection.Len(),
-				Analyzed: false,
-			}, true
-		}
-		return planner.JoinTableStats{}, false
+		return t.joinTableStats()
 	}); err != nil {
 		return err
 	}
@@ -382,12 +347,47 @@ func (c *conn) optimizePreparedJoins(
 			}
 			indexes = append(indexes, info)
 		}
+		stats, _ := t.joinTableStats()
 		return query.JoinTableIndexMeta{
 			Indexes:        indexes,
 			RowCount:       rows,
 			EstimatedBytes: t.estimateMaterializedBytes(rows),
+			Stats:          stats,
 		}, true
 	})
+}
+
+func (t *table) joinTableStats() (planner.JoinTableStats, bool) {
+	if t == nil {
+		return planner.JoinTableStats{}, false
+	}
+	if t.meta != nil && t.meta.Stats != nil {
+		st := t.meta.Stats
+		rows := st.RowCount
+		if rows == 0 && t.collection != nil {
+			rows = t.collection.Len()
+		}
+		out := planner.JoinTableStats{RowCount: rows, Analyzed: true}
+		if len(st.Columns) != 0 {
+			out.Columns = make([]planner.JoinColumnStats, len(st.Columns))
+			for i := range st.Columns {
+				cs := st.Columns[i]
+				out.Columns[i] = planner.JoinColumnStats{
+					Name:             cs.Name,
+					NullCount:        cs.NullCount,
+					NonNullCount:     cs.NonNullCount,
+					DistinctEstimate: cs.DistinctEstimate,
+					MinJSON:          cs.MinJSON,
+					MaxJSON:          cs.MaxJSON,
+				}
+			}
+		}
+		return out, true
+	}
+	if t.collection != nil {
+		return planner.JoinTableStats{RowCount: t.collection.Len()}, true
+	}
+	return planner.JoinTableStats{}, false
 }
 
 func (t *table) estimateMaterializedBytes(rows uint64) int64 {

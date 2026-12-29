@@ -450,49 +450,6 @@ func (idx rawOffsetIndex) validate(dataLen int) error {
 	return nil
 }
 
-func tryEncodeTimestamps(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
-	if len(rows) == 0 {
-		return nil, false
-	}
-	if _, _, _, _, ok := parseTimestampStrict(rows[0]); !ok {
-		return nil, false
-	}
-	enc, kind := EncodeStructuralStringsInto(dst, rows, scratch)
-	if kind != StructuralTimestamp {
-		return nil, false
-	}
-	return enc, true
-}
-
-func tryEncodeUUIDs(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
-	if len(rows) == 0 {
-		return nil, false
-	}
-	var tmp [16]byte
-	if _, ok := parseUUIDStrict(tmp[:], rows[0]); !ok {
-		return nil, false
-	}
-	enc, kind := EncodeStructuralStringsInto(dst, rows, scratch)
-	if kind != StructuralUUID {
-		return nil, false
-	}
-	return enc, true
-}
-
-func tryEncodeIPs(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
-	if len(rows) == 0 {
-		return nil, false
-	}
-	if _, ok := parseIPStrict(rows[0]); !ok {
-		return nil, false
-	}
-	enc, kind := EncodeStructuralStringsInto(dst, rows, scratch)
-	if kind != StructuralIP {
-		return nil, false
-	}
-	return enc, true
-}
-
 const (
 	hexLower = "0123456789abcdef"
 	hexUpper = "0123456789ABCDEF"

@@ -499,7 +499,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	// CALL delegates changes to its steps. DELETE captures the base only
 	// after finding a match, or before running any trigger.
 	if s.conn.memory != nil && s.conn.temps.inTx && s.tree != nil &&
-		s.tree.Kind != sqlast.KindCall && s.tree.Kind != sqlast.KindDelete && !isSavepointKind(s.tree.Kind) {
+		s.tree.Kind != sqlast.KindCall && s.tree.Kind != sqlast.KindDelete && s.tree.Kind != sqlast.KindInsert && !isSavepointKind(s.tree.Kind) {
 		s.conn.temps.beforeWrite()
 	}
 	var catalogJobID uint64

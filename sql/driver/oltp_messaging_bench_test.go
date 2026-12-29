@@ -289,6 +289,50 @@ func seedOLTPVibeDB(tb testing.TB, sc oltpScale, indexed bool) *stdsql.DB {
 	return db
 }
 
+func seedOLTPVibeDBDurable(tb testing.TB, sc oltpScale, indexed bool) *stdsql.DB {
+	tb.Helper()
+	dbPath := filepath.Join(tb.TempDir(), "oltp_vibedb")
+	db, err := stdsql.Open("vibedb", dbPath)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, ddl := range oltpSchemaDDL {
+		if _, err := db.Exec(ddl); err != nil {
+			_ = db.Close()
+			tb.Fatalf("vibedb durable ddl %q: %v", ddl, err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	for _, stmt := range buildOLTPSeedSQL(sc) {
+		if _, err := tx.Exec(stmt); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			tb.Fatalf("vibedb durable seed %q: %v", stmt, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	if indexed {
+		for _, idx := range oltpIndexDDL {
+			if _, err := db.Exec(idx); err != nil {
+				_ = db.Close()
+				tb.Fatalf("vibedb durable index %q: %v", idx, err)
+			}
+		}
+		if _, err := db.Exec("ANALYZE"); err != nil {
+			_ = db.Close()
+			tb.Fatalf("vibedb durable ANALYZE: %v", err)
+		}
+	}
+	return db
+}
+
 func seedOLTPSQLite3(tb testing.TB, sc oltpScale, indexed bool) string {
 	tb.Helper()
 	if _, err := os.Stat(oltpSQLite3Bin); err != nil {
@@ -430,6 +474,8 @@ func TestOLTPMessagingParityWithSQLite3(t *testing.T) {
 	defer func() { _ = dbUnidx.Close() }()
 	dbIdx := seedOLTPVibeDB(t, sc, true)
 	defer func() { _ = dbIdx.Close() }()
+	dbDur := seedOLTPVibeDBDurable(t, sc, true)
+	defer func() { _ = dbDur.Close() }()
 	sqPath := seedOLTPSQLite3(t, sc, true)
 	sq := openOLTPSQLiteSession(t, sqPath)
 	defer sq.close()
@@ -442,6 +488,7 @@ func TestOLTPMessagingParityWithSQLite3(t *testing.T) {
 			}
 			gotUnidx := queryVibeDBStrings(t, dbUnidx, q.sql)
 			gotIdx := queryVibeDBStrings(t, dbIdx, q.sql)
+			gotDur := queryVibeDBStrings(t, dbDur, q.sql)
 			if !slices.Equal(gotUnidx, want) {
 				t.Fatalf("%s unindexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
 					q.name, len(gotUnidx), gotUnidx[:min(3, len(gotUnidx))], len(want), want[:min(3, len(want))])
@@ -450,7 +497,28 @@ func TestOLTPMessagingParityWithSQLite3(t *testing.T) {
 				t.Fatalf("%s indexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
 					q.name, len(gotIdx), gotIdx[:min(3, len(gotIdx))], len(want), want[:min(3, len(want))])
 			}
+			if !slices.Equal(gotDur, want) {
+				t.Fatalf("%s durable indexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
+					q.name, len(gotDur), gotDur[:min(3, len(gotDur))], len(want), want[:min(3, len(want))])
+			}
 		})
+	}
+}
+
+func TestOLTPMessagingExplain(t *testing.T) {
+	sc := oltpScaleSmall
+	dbMem := seedOLTPVibeDB(t, sc, true)
+	defer func() { _ = dbMem.Close() }()
+	dbDur := seedOLTPVibeDBDurable(t, sc, true)
+	defer func() { _ = dbDur.Close() }()
+	for _, q := range oltpQueries(sc) {
+		memPlan := strings.Join(queryVibeDBStrings(t, dbMem, "EXPLAIN "+q.sql), "\n")
+		durPlan := strings.Join(queryVibeDBStrings(t, dbDur, "EXPLAIN "+q.sql), "\n")
+		t.Logf("=== EXPLAIN %s (mem indexed) ===\n%s", q.name, memPlan)
+		t.Logf("=== EXPLAIN %s (durable indexed) ===\n%s", q.name, durPlan)
+		if (q.name == "QueryRooms" || q.name == "QueryRoomsOR") && !strings.Contains(durPlan, `"left":"m.tenant_id","right":"r.tenant_id"`) {
+			t.Fatalf("%s durable indexed expected join driven from room_members (m) into rooms (r), got: %s", q.name, durPlan)
+		}
 	}
 }
 
@@ -458,16 +526,17 @@ func TestOLTPMessagingZeroLeaks(t *testing.T) {
 	runtime.GC()
 	before := runtime.NumGoroutine()
 	sc := oltpScaleSmall
-	db := seedOLTPVibeDB(t, sc, true)
-	for _, q := range oltpQueries(sc) {
-		_ = queryVibeDBStrings(t, db, q.sql)
-	}
-	if _, err := db.Exec(`INSERT INTO messages (tenant_id, room_id, message_id, user_id, body, created_at, deleted_at, parent_id, payload) VALUES (1, 1, 999999, 1, 'leak check', 999999, 0, 0, '{"k":1}')`); err != nil {
-		_ = db.Close()
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+	for _, db := range []*stdsql.DB{seedOLTPVibeDB(t, sc, true), seedOLTPVibeDBDurable(t, sc, true)} {
+		for _, q := range oltpQueries(sc) {
+			_ = queryVibeDBStrings(t, db, q.sql)
+		}
+		if _, err := db.Exec(`INSERT INTO messages (tenant_id, room_id, message_id, user_id, body, created_at, deleted_at, parent_id, payload) VALUES (1, 1, 999999, 1, 'leak check', 999999, 0, 0, '{"k":1}')`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for range 20 {
 		runtime.GC()
@@ -508,16 +577,21 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 			defer func() { _ = dbUnidx.Close() }()
 			dbIdx := seedOLTPVibeDB(b, sc, true)
 			defer func() { _ = dbIdx.Close() }()
+			dbDur := seedOLTPVibeDBDurable(b, sc, true)
+			defer func() { _ = dbDur.Close() }()
 			sqPath := seedOLTPSQLite3(b, sc, true)
 			sq := openOLTPSQLiteSession(b, sqPath)
 			defer sq.close()
 
 			for _, q := range oltpQueries(sc) {
-				b.Run(q.name+"/VibeDB_Unindexed", func(b *testing.B) {
+				b.Run(q.name+"/VibeDB_Mem_Unindexed", func(b *testing.B) {
 					benchVibeDBQuery(b, dbUnidx, q.sql)
 				})
-				b.Run(q.name+"/VibeDB_Indexed", func(b *testing.B) {
+				b.Run(q.name+"/VibeDB_Mem_Indexed", func(b *testing.B) {
 					benchVibeDBQuery(b, dbIdx, q.sql)
+				})
+				b.Run(q.name+"/VibeDB_Durable_Indexed", func(b *testing.B) {
+					benchVibeDBQuery(b, dbDur, q.sql)
 				})
 				b.Run(q.name+"/SQLite3_Indexed", func(b *testing.B) {
 					samples := make([]time.Duration, 0, b.N)
@@ -538,10 +612,11 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 			}
 
 			// Single-row OLTP write: SendMessage (prepared statement for fair comparison)
-			vibeSeq := sc.msgs + 10000
+			vibeMemSeq := sc.msgs + 10000
+			vibeDurSeq := sc.msgs + 10000
 			sqSeq := sc.msgs + 10000
-			b.Run("SendMessage/VibeDB_Indexed", func(b *testing.B) {
-				stmt, err := dbIdx.Prepare(`INSERT INTO messages (tenant_id, room_id, message_id, user_id, body, created_at, deleted_at, parent_id, payload) VALUES (1, 1, $1, 1, 'bench msg', $2, 0, 0, '{"k":1}')`)
+			benchSingleInsert := func(b *testing.B, db *stdsql.DB, seq *int) {
+				stmt, err := db.Prepare(`INSERT INTO messages (tenant_id, room_id, message_id, user_id, body, created_at, deleted_at, parent_id, payload) VALUES (1, 1, $1, 1, 'bench msg', $2, 0, 0, '{"k":1}')`)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -549,8 +624,8 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 				samples := make([]time.Duration, 0, b.N)
 				b.ResetTimer()
 				for range b.N {
-					vibeSeq++
-					id := vibeSeq
+					*seq++
+					id := *seq
 					start := time.Now()
 					if _, err := stmt.Exec(id, 200000+id); err != nil {
 						b.Fatal(err)
@@ -559,7 +634,9 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 				}
 				b.StopTimer()
 				reportPercentiles(b, samples, int64(b.N))
-			})
+			}
+			b.Run("SendMessage/VibeDB_Mem_Indexed", func(b *testing.B) { benchSingleInsert(b, dbIdx, &vibeMemSeq) })
+			b.Run("SendMessage/VibeDB_Durable_Indexed", func(b *testing.B) { benchSingleInsert(b, dbDur, &vibeDurSeq) })
 			b.Run("SendMessage/SQLite3_Indexed", func(b *testing.B) {
 				samples := make([]time.Duration, 0, b.N)
 				b.ResetTimer()
@@ -578,8 +655,8 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 			})
 
 			// Batched OLTP write: SendMessageBatch (20 rows per tx, prepared statement)
-			b.Run("SendMessageBatch20/VibeDB_Indexed", func(b *testing.B) {
-				stmt, err := dbIdx.Prepare(`INSERT INTO messages (tenant_id, room_id, message_id, user_id, body, created_at, deleted_at, parent_id, payload) VALUES (1, 1, $1, 1, 'batch msg', $2, 0, 0, '{"k":1}')`)
+			benchBatchInsert := func(b *testing.B, db *stdsql.DB, seq *int) {
+				stmt, err := db.Prepare(`INSERT INTO messages (tenant_id, room_id, message_id, user_id, body, created_at, deleted_at, parent_id, payload) VALUES (1, 1, $1, 1, 'batch msg', $2, 0, 0, '{"k":1}')`)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -588,14 +665,14 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 				b.ResetTimer()
 				for range b.N {
 					start := time.Now()
-					tx, err := dbIdx.Begin()
+					tx, err := db.Begin()
 					if err != nil {
 						b.Fatal(err)
 					}
 					txStmt := tx.Stmt(stmt)
 					for range 20 {
-						vibeSeq++
-						id := vibeSeq
+						*seq++
+						id := *seq
 						if _, err := txStmt.Exec(id, 300000+id); err != nil {
 							_ = txStmt.Close()
 							_ = tx.Rollback()
@@ -610,7 +687,9 @@ func BenchmarkOLTPMessaging(b *testing.B) {
 				}
 				b.StopTimer()
 				reportPercentiles(b, samples, int64(b.N*20))
-			})
+			}
+			b.Run("SendMessageBatch20/VibeDB_Mem_Indexed", func(b *testing.B) { benchBatchInsert(b, dbIdx, &vibeMemSeq) })
+			b.Run("SendMessageBatch20/VibeDB_Durable_Indexed", func(b *testing.B) { benchBatchInsert(b, dbDur, &vibeDurSeq) })
 			b.Run("SendMessageBatch20/SQLite3_Indexed", func(b *testing.B) {
 				samples := make([]time.Duration, 0, b.N)
 				b.ResetTimer()

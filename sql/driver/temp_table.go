@@ -156,6 +156,12 @@ type tempSavepointFrame struct {
 	snap       tempCatalogSnapshot
 }
 
+type tempTxUndo struct {
+	tbl *tempTable
+	key string
+	old []byte
+}
+
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
@@ -174,6 +180,7 @@ type tempCatalog struct {
 	txReadOnly      bool
 	local           localSettings
 	txBase          tempCatalogSnapshot
+	txUndo          []tempTxUndo
 	savepoints      []tempSavepointFrame
 	// The ordinary CALL opens one mark. Nesting grows the slice as usual.
 	firstMark [1]tempSavepointFrame
@@ -240,9 +247,59 @@ func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
 	tc.savepoints = tc.savepoints[:0]
 }
 
+func (tc *tempCatalog) canUseRowUndo(tbl *tempTable) bool {
+	return tc != nil && tc.inTx && !tc.txBase.valid && len(tc.savepoints) == 0 &&
+		tbl != nil && tbl.rows.count > 0 && tbl.rows.columns == nil &&
+		len(tbl.fks) == 0 && tbl.incoming == 0 && !hasUniqueIndex(tbl.meta.Indexes) && !tbl.syntheticPK
+}
+
+func (tc *tempCatalog) clearTxUndo() {
+	if cap(tc.txUndo) > 256 {
+		tc.txUndo = nil
+		return
+	}
+	clear(tc.txUndo)
+	tc.txUndo = tc.txUndo[:0]
+}
+
+func applyTxUndoRow(u tempTxUndo) {
+	if u.old == nil {
+		u.tbl.rows.remove(u.key)
+	} else {
+		u.tbl.rows.put(u.key, u.old)
+	}
+	u.tbl.rows.heap = nil
+}
+
+func (tc *tempCatalog) replayTxUndo() {
+	for i := len(tc.txUndo) - 1; i >= 0; i-- {
+		applyTxUndoRow(tc.txUndo[i])
+	}
+	tc.readSet = nil
+	tc.clearTxUndo()
+}
+
+func (tc *tempCatalog) materializeTxBase() {
+	saved := make([]tempTxUndo, len(tc.txUndo))
+	for i := len(tc.txUndo) - 1; i >= 0; i-- {
+		u := tc.txUndo[i]
+		saved[i] = tempTxUndo{tbl: u.tbl, key: u.key, old: u.tbl.rows.get(u.key)}
+		applyTxUndoRow(u)
+	}
+	tc.txBase = tc.snapshot()
+	for _, s := range saved {
+		applyTxUndoRow(s)
+	}
+	tc.clearTxUndo()
+}
+
 func (tc *tempCatalog) beforeWrite() {
 	if tc.inTx && !tc.txBase.valid {
-		tc.txBase = tc.snapshot()
+		if len(tc.txUndo) > 0 {
+			tc.materializeTxBase()
+		} else {
+			tc.txBase = tc.snapshot()
+		}
 		// Marks taken before the first write share the immutable base.
 		// restore clones it, so rollback to one mark preserves all others.
 		for i := range tc.savepoints {
@@ -262,6 +319,9 @@ func (tc *tempCatalog) savepoint(name string) error {
 		return fmt.Errorf("%w: at most %d SAVEPOINT marks per transaction", ErrTooManySavepoints, maxSavepointFrames)
 	}
 	var snap tempCatalogSnapshot
+	if !tc.txBase.valid && len(tc.txUndo) > 0 {
+		tc.materializeTxBase()
+	}
 	if tc.txBase.valid {
 		snap = tc.snapshot()
 	}
@@ -329,7 +389,7 @@ func (tc *tempCatalog) commitTx() {
 	// A memory transaction without a rollback image performed
 	// no writes. Its bounded read cache remains valid unless an ON
 	// COMMIT action changes a table below.
-	if tc.txBase.valid {
+	if tc.txBase.valid || len(tc.txUndo) > 0 {
 		tc.readSet = nil
 	}
 	if tc.portals != nil {
@@ -346,8 +406,12 @@ func (tc *tempCatalog) rollbackTx() {
 	if tc.portals != nil {
 		tc.portals.RollbackTo(0)
 	}
-	if tc.inTx && tc.txBase.valid {
-		tc.restore(tc.txBase)
+	if tc.inTx {
+		if tc.txBase.valid {
+			tc.restore(tc.txBase)
+		} else if len(tc.txUndo) > 0 {
+			tc.replayTxUndo()
+		}
 	}
 	tc.endTx()
 }
@@ -357,6 +421,7 @@ func (tc *tempCatalog) endTx() {
 	tc.inTx = false
 	tc.txReadOnly = false
 	tc.txBase = tempCatalogSnapshot{}
+	tc.clearTxUndo()
 	clear(tc.savepoints)
 	if cap(tc.savepoints) > 4 {
 		tc.savepoints = nil
@@ -466,6 +531,7 @@ func (tc *tempCatalog) discardAll() {
 	tc.propertyGraphs.reset()
 	tc.sequences.reset()
 	tc.txBase = tempCatalogSnapshot{}
+	tc.txUndo = nil
 	tc.savepoints = nil
 	if tc.portals != nil {
 		tc.portals.Reset()
