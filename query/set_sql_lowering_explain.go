@@ -155,22 +155,10 @@ func (r *statementSetSQL) explainExpr(
 }
 
 func explainSetSQLOperation(operation sqlast.SetOperation) (string, error) {
-	switch operation {
-	case sqlast.SetUnionAll:
-		return "union all", nil
-	case sqlast.SetUnionDistinct:
-		return "union distinct", nil
-	case sqlast.SetIntersectAll:
-		return "intersect all", nil
-	case sqlast.SetIntersectDistinct:
-		return "intersect distinct", nil
-	case sqlast.SetExceptAll:
-		return "except all", nil
-	case sqlast.SetExceptDistinct:
-		return "except distinct", nil
-	default:
-		return "", fmt.Errorf("query: cannot explain set operation %d: %w", operation, ErrSetTreePlan)
+	if meta, ok := lookupSetSQLOp(operation); ok {
+		return meta.explain, nil
 	}
+	return "", fmt.Errorf("query: cannot explain set operation %d: %w", operation, ErrSetTreePlan)
 }
 
 func (r *statementSetSQL) explainTail() *explainSQLSetTail {

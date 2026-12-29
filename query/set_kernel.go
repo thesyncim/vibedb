@@ -39,35 +39,27 @@ type setArityError struct {
 }
 
 func (e *setArityError) Error() string {
-	return fmt.Sprintf(
-		"query: set-operation inputs have %d and %d columns: %v",
-		e.Left, e.Right, errSetArity,
-	)
+	return fmt.Sprintf("query: set-operation inputs have %d and %d columns: %v", e.Left, e.Right, errSetArity)
 }
 
 func (e *setArityError) Unwrap() error { return errSetArity }
 
-func (op setOperation) valid() bool {
-	return op <= setExceptDistinct
+func (op setOperation) valid() bool { return op <= setExceptDistinct }
+
+var setOperationResources = [...]string{
+	setUnionAll:          "UNION ALL result",
+	setUnionDistinct:     "UNION result",
+	setIntersectAll:      "INTERSECT ALL result",
+	setIntersectDistinct: "INTERSECT result",
+	setExceptAll:         "EXCEPT ALL result",
+	setExceptDistinct:    "EXCEPT result",
 }
 
 func (op setOperation) resource() string {
-	switch op {
-	case setUnionAll:
-		return "UNION ALL result"
-	case setUnionDistinct:
-		return "UNION result"
-	case setIntersectAll:
-		return "INTERSECT ALL result"
-	case setIntersectDistinct:
-		return "INTERSECT result"
-	case setExceptAll:
-		return "EXCEPT ALL result"
-	case setExceptDistinct:
-		return "EXCEPT result"
-	default:
-		return "set-operation result"
+	if op.valid() {
+		return setOperationResources[op]
 	}
+	return "set-operation result"
 }
 
 type setRowSide uint8
@@ -82,6 +74,13 @@ const (
 type setRowRef struct {
 	row  int
 	side setRowSide
+}
+
+func (r setRowRef) relation(left, right *relationSpool) *relationSpool {
+	if r.side == setRowRight {
+		return right
+	}
+	return left
 }
 
 // setHashEntry is one exact row-equivalence class. count is the right-side
@@ -164,12 +163,7 @@ func (e *setExecutor) release() {
 // admission leaves result logically empty and releases the complete
 // reservation. errSetAlias is rejected before admission and preserves result
 // because the result is itself the aliased input.
-func (e *setExecutor) execute(
-	op setOperation,
-	left, right *relationSpool,
-	frame *statementFrame,
-	cancel *CancelFlag,
-) (charge int64, err error) {
+func (e *setExecutor) execute(op setOperation, left, right *relationSpool, frame *statementFrame, cancel *CancelFlag) (charge int64, err error) {
 	if e == nil {
 		return 0, fmt.Errorf("%w: nil executor or statement frame", errSetInput)
 	}
@@ -192,7 +186,6 @@ func (e *setExecutor) execute(
 	if err := cancel.err(); err != nil {
 		return 0, err
 	}
-
 	shape, err := measureSetExecution(op, left, right, columns)
 	if err != nil {
 		return 0, err
@@ -210,31 +203,21 @@ func (e *setExecutor) execute(
 			frame.intermediate.release(shape.totalCharge)
 		}
 	}()
-
 	if err = e.workspace.prepare(shape); err != nil {
 		return 0, err
 	}
 	if err = e.workspace.plan(op, left, right, columns, cancel); err != nil {
 		return 0, err
 	}
-	payload, payloadErr := measureSetOutputPayload(
-		e.workspace.selected, left, right, columns, cancel,
-	)
+	payload, payloadErr := measureSetOutputPayload(e.workspace.selected, left, right, columns, cancel)
 	if payloadErr != nil {
 		return 0, payloadErr
 	}
-	charge = relationSpoolRetainedBytes(
-		len(e.workspace.selected), columns, payload,
-	)
+	charge = relationSpoolRetainedBytes(len(e.workspace.selected), columns, payload)
 	if charge == math.MaxInt64 || charge > shape.outputCharge {
-		return 0, fmt.Errorf(
-			"%w: measured output charge %d exceeds admitted %d",
-			errSetSize, charge, shape.outputCharge,
-		)
+		return 0, fmt.Errorf("%w: measured output charge %d exceeds admitted %d", errSetSize, charge, shape.outputCharge)
 	}
-	if err = e.result.begin(
-		len(e.workspace.selected), columns, payload,
-	); err != nil {
+	if err = e.result.begin(len(e.workspace.selected), columns, payload); err != nil {
 		return 0, err
 	}
 	if err = e.result.publishSetOutput(e.workspace.selected, left, right, columns, cancel); err != nil {
@@ -246,7 +229,6 @@ func (e *setExecutor) execute(
 	if err = cancel.err(); err != nil {
 		return 0, err
 	}
-
 	// Workspace and unused worst-case output allowance cease to be logically
 	// live after publication. Their capacities remain warmed in the executor.
 	frame.intermediate.release(shape.totalCharge - charge)
@@ -260,25 +242,17 @@ func (left *relationSpool) validateSetInputs(right *relationSpool) (int, error) 
 	if left == nil || right == nil {
 		return 0, fmt.Errorf("%w: nil input", errSetInput)
 	}
-	if left.rows < 0 || right.rows < 0 || left.plannedData < 0 ||
-		right.plannedData < 0 || left.dataBytes() != left.plannedData ||
-		right.dataBytes() != right.plannedData {
+	if left.rows < 0 || right.rows < 0 || left.plannedData < 0 || right.plannedData < 0 ||
+		left.dataBytes() != left.plannedData || right.dataBytes() != right.plannedData {
 		return 0, errSetInput
 	}
 	if len(left.columns) != len(right.columns) {
-		return 0, &setArityError{
-			Left: len(left.columns), Right: len(right.columns),
-		}
+		return 0, &setArityError{Left: len(left.columns), Right: len(right.columns)}
 	}
 	for column := range left.columns {
-		if len(left.columns[column].cells) != left.rows ||
-			len(right.columns[column].cells) != right.rows {
-			return 0, fmt.Errorf(
-				"%w: column %d has lengths %d/%d for row counts %d/%d",
-				errSetInput, column,
-				len(left.columns[column].cells), len(right.columns[column].cells),
-				left.rows, right.rows,
-			)
+		if len(left.columns[column].cells) != left.rows || len(right.columns[column].cells) != right.rows {
+			return 0, fmt.Errorf("%w: column %d has lengths %d/%d for row counts %d/%d",
+				errSetInput, column, len(left.columns[column].cells), len(right.columns[column].cells), left.rows, right.rows)
 		}
 	}
 	return len(left.columns), nil
@@ -293,32 +267,26 @@ type setExecutionShape struct {
 	totalCharge  int64
 }
 
-func measureSetExecution(
-	op setOperation,
-	left, right *relationSpool,
-	columns int,
-) (setExecutionShape, error) {
-	leftRows, rightRows := left.rows, right.rows
-	rowsSum, ok := checkedSizeAdd(leftRows, rightRows)
+func measureSetExecution(op setOperation, left, right *relationSpool, columns int) (setExecutionShape, error) {
+	rowsSum, ok := checkedSizeAdd(left.rows, right.rows)
 	if !ok {
 		return setExecutionShape{}, errSetSize
 	}
-	shape := setExecutionShape{}
+	var shape setExecutionShape
 	switch op {
 	case setUnionAll:
 		shape.maxOutput = rowsSum
 	case setUnionDistinct:
 		shape.maxOutput, shape.maxEntries = rowsSum, rowsSum
 	case setIntersectAll, setIntersectDistinct, setExceptAll:
-		shape.maxOutput, shape.maxEntries = leftRows, rightRows
+		shape.maxOutput, shape.maxEntries = left.rows, right.rows
 	case setExceptDistinct:
-		shape.maxOutput, shape.maxEntries = leftRows, rowsSum
+		shape.maxOutput, shape.maxEntries = left.rows, rowsSum
 	default:
 		return setExecutionShape{}, errSetMode
 	}
 	var err error
-	shape.slotCapacity, err = setTableCapacity(shape.maxEntries)
-	if err != nil {
+	if shape.slotCapacity, err = setTableCapacity(shape.maxEntries); err != nil {
 		return setExecutionShape{}, err
 	}
 	payload := int64(left.dataBytes())
@@ -328,15 +296,10 @@ func measureSetExecution(
 	if payload > int64(math.MaxInt) {
 		return setExecutionShape{}, errSetSize
 	}
-	shape.outputCharge = relationSpoolRetainedBytes(
-		shape.maxOutput, columns, payload,
-	)
-	shape.workCharge = setWorkspaceRetainedBytes(
-		shape.slotCapacity, shape.maxEntries, shape.maxOutput,
-	)
+	shape.outputCharge = relationSpoolRetainedBytes(shape.maxOutput, columns, payload)
+	shape.workCharge = setWorkspaceRetainedBytes(shape.slotCapacity, shape.maxEntries, shape.maxOutput)
 	shape.totalCharge = saturatedBytes(shape.outputCharge, shape.workCharge)
-	if payload == math.MaxInt64 || shape.outputCharge == math.MaxInt64 ||
-		shape.workCharge == math.MaxInt64 || shape.totalCharge == math.MaxInt64 {
+	if payload == math.MaxInt64 || shape.outputCharge == math.MaxInt64 || shape.workCharge == math.MaxInt64 || shape.totalCharge == math.MaxInt64 {
 		return setExecutionShape{}, errSetSize
 	}
 	return shape, nil
@@ -373,20 +336,11 @@ func setWorkspaceRetainedBytes(slots, entries, selected int) int64 {
 	if slots > 0 {
 		ctrlBytes = saturatedBytes(int64(slots), swissGroupWidth)
 	}
-	return saturatedBytes(
-		ctrlBytes,
+	return saturatedBytes(ctrlBytes, saturatedBytes(saturatedProduct(int64(slots), 4),
 		saturatedBytes(
-			saturatedProduct(int64(slots), 4),
-			saturatedBytes(
-				saturatedProduct(
-					int64(entries), int64(reflect.TypeFor[setHashEntry]().Size()),
-				),
-				saturatedProduct(
-					int64(selected), int64(reflect.TypeFor[setRowRef]().Size()),
-				),
-			),
-		),
-	)
+			saturatedProduct(int64(entries), int64(reflect.TypeFor[setHashEntry]().Size())),
+			saturatedProduct(int64(selected), int64(reflect.TypeFor[setRowRef]().Size())),
+		)))
 }
 
 func (w *setWorkspace) prepare(shape setExecutionShape) error {
@@ -428,24 +382,23 @@ func (w *setWorkspace) prepare(shape setExecutionShape) error {
 	return nil
 }
 
-func (w *setWorkspace) plan(
-	op setOperation,
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) error {
-	if op == setUnionAll {
-		for row := 0; row < left.rows; row++ {
-			if err := cancel.checkpoint(row); err != nil {
-				return err
-			}
-			w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
+func (w *setWorkspace) appendAllRows(side setRowSide, rows int, cancel *CancelFlag) error {
+	for row := 0; row < rows; row++ {
+		if err := cancel.checkpoint(row); err != nil {
+			return err
 		}
-		for row := 0; row < right.rows; row++ {
-			if err := cancel.checkpoint(row); err != nil {
-				return err
-			}
-			w.selected = append(w.selected, setRowRef{row: row, side: setRowRight})
+		w.selected = append(w.selected, setRowRef{row: row, side: side})
+	}
+	return nil
+}
+
+func (w *setWorkspace) plan(op setOperation, left, right *relationSpool, columns int, cancel *CancelFlag) error {
+	if op == setUnionAll {
+		if err := w.appendAllRows(setRowLeft, left.rows, cancel); err != nil {
+			return err
+		}
+		if err := w.appendAllRows(setRowRight, right.rows, cancel); err != nil {
+			return err
 		}
 		return cancel.err()
 	}
@@ -457,18 +410,12 @@ func (w *setWorkspace) plan(
 	}
 	if len(w.slots) == 0 {
 		if op == setExceptAll {
-			for row := 0; row < left.rows; row++ {
-				if err := cancel.checkpoint(row); err != nil {
-					return err
-				}
-				w.selected = append(
-					w.selected, setRowRef{row: row, side: setRowLeft},
-				)
+			if err := w.appendAllRows(setRowLeft, left.rows, cancel); err != nil {
+				return err
 			}
 		}
 		return cancel.err()
 	}
-
 	if err := w.countRightRows(left, right, columns, cancel); err != nil {
 		return err
 	}
@@ -476,16 +423,14 @@ func (w *setWorkspace) plan(
 		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
-		hash, hashErr := hashSetRow(w.seed, left, row, columns, cancel)
-		if hashErr != nil {
-			return hashErr
+		hash, err := hashSetRow(w.seed, left, row, columns, cancel)
+		if err != nil {
+			return err
 		}
 		if op == setExceptDistinct {
-			entry, found, findErr := w.findOrInsert(
-				hash, setRowLeft, left, row, left, right, columns, cancel,
-			)
-			if findErr != nil {
-				return findErr
+			entry, found, err := w.findOrInsert(hash, setRowLeft, left, row, left, right, columns, cancel)
+			if err != nil {
+				return err
 			}
 			if found && (entry.count != 0 || entry.used != 0) {
 				continue
@@ -494,11 +439,9 @@ func (w *setWorkspace) plan(
 			w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
 			continue
 		}
-		entry, found, findErr := w.find(
-			hash, left, row, left, right, columns, cancel,
-		)
-		if findErr != nil {
-			return findErr
+		entry, found, err := w.find(hash, left, row, left, right, columns, cancel)
+		if err != nil {
+			return err
 		}
 		switch op {
 		case setIntersectAll:
@@ -524,16 +467,7 @@ func (w *setWorkspace) plan(
 	return cancel.err()
 }
 
-func (w *setWorkspace) probeEntry(
-	hash uint64,
-	source setRowSide,
-	relation *relationSpool,
-	row int,
-	left, right *relationSpool,
-	columns int,
-	insert bool,
-	cancel *CancelFlag,
-) (*setHashEntry, bool, error) {
+func (w *setWorkspace) probeEntry(hash uint64, source setRowSide, relation *relationSpool, row int, left, right *relationSpool, columns int, insert bool, cancel *CancelFlag) (*setHashEntry, bool, error) {
 	if len(w.slots) == 0 {
 		if insert {
 			return nil, false, errSetSize
@@ -590,28 +524,13 @@ func (w *setWorkspace) probeEntry(
 	return nil, false, errSetSize
 }
 
-func (w *setWorkspace) findOrInsert(
-	hash uint64,
-	source setRowSide,
-	relation *relationSpool,
-	row int,
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) (*setHashEntry, bool, error) {
+func (w *setWorkspace) findOrInsert(hash uint64, source setRowSide, relation *relationSpool, row int, left, right *relationSpool, columns int, cancel *CancelFlag) (*setHashEntry, bool, error) {
 	return w.probeEntry(hash, source, relation, row, left, right, columns, true, cancel)
 }
 
-func (w *setWorkspace) appendUnionDistinct(
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) error {
+func (w *setWorkspace) appendUnionDistinct(left, right *relationSpool, columns int, cancel *CancelFlag) error {
 	for _, source := range [...]setRowSide{setRowLeft, setRowRight} {
-		relation := left
-		if source == setRowRight {
-			relation = right
-		}
+		relation := (setRowRef{side: source}).relation(left, right)
 		for row := 0; row < relation.rows; row++ {
 			if err := cancel.checkpoint(row); err != nil {
 				return err
@@ -620,9 +539,7 @@ func (w *setWorkspace) appendUnionDistinct(
 			if err != nil {
 				return err
 			}
-			if _, found, err := w.findOrInsert(
-				hash, source, relation, row, left, right, columns, cancel,
-			); err != nil {
+			if _, found, err := w.findOrInsert(hash, source, relation, row, left, right, columns, cancel); err != nil {
 				return err
 			} else if found {
 				continue
@@ -633,11 +550,7 @@ func (w *setWorkspace) appendUnionDistinct(
 	return nil
 }
 
-func (w *setWorkspace) countRightRows(
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) error {
+func (w *setWorkspace) countRightRows(left, right *relationSpool, columns int, cancel *CancelFlag) error {
 	for row := 0; row < right.rows; row++ {
 		if err := cancel.checkpoint(row); err != nil {
 			return err
@@ -646,9 +559,7 @@ func (w *setWorkspace) countRightRows(
 		if err != nil {
 			return err
 		}
-		entry, _, err := w.findOrInsert(
-			hash, setRowRight, right, row, left, right, columns, cancel,
-		)
+		entry, _, err := w.findOrInsert(hash, setRowRight, right, row, left, right, columns, cancel)
 		if err != nil {
 			return err
 		}
@@ -660,14 +571,7 @@ func (w *setWorkspace) countRightRows(
 	return cancel.err()
 }
 
-func (w *setWorkspace) find(
-	hash uint64,
-	relation *relationSpool,
-	row int,
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) (*setHashEntry, bool, error) {
+func (w *setWorkspace) find(hash uint64, relation *relationSpool, row int, left, right *relationSpool, columns int, cancel *CancelFlag) (*setHashEntry, bool, error) {
 	return w.probeEntry(hash, setRowLeft, relation, row, left, right, columns, false, cancel)
 }
 
@@ -678,42 +582,28 @@ var swissEmptyCtrlGroup = [swissGroupWidth]byte{
 	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
 }
 
-func (left *relationSpool) setRowsEqual(
-	leftRow int,
-
-	right *relationSpool,
-	rightRow int,
-	columns int,
-	cancel *CancelFlag,
-) (bool, error) {
+func (left *relationSpool) setRowsEqual(leftRow int, right *relationSpool, rightRow, columns int, cancel *CancelFlag) (bool, error) {
 	for column := 0; column < columns; column++ {
 		if err := cancel.checkpoint(column); err != nil {
 			return false, err
 		}
 		// compareCells' NULL equality is SQL IS NOT DISTINCT FROM semantics:
 		// explicit null and the engine's missing marker share one duplicate class.
-		if left.colOwner(column).compareCells(
-			left.columns[column].cells[leftRow],
-			right.colOwner(column), right.columns[column].cells[rightRow],
-		) != 0 {
+		if left.colOwner(column).compareCells(left.columns[column].cells[leftRow], right.colOwner(column), right.columns[column].cells[rightRow]) != 0 {
 			return false, nil
 		}
 	}
 	return true, cancel.err()
 }
 
-func hashSetRow(
-	seed maphash.Seed,
-	relation *relationSpool,
-	row, columns int,
-	cancel *CancelFlag,
-) (uint64, error) {
+func hashSetRow(seed maphash.Seed, relation *relationSpool, row, columns int, cancel *CancelFlag) (uint64, error) {
 	hash := initRowHash(columns)
 	for column := 0; column < columns; column++ {
 		if err := cancel.checkpoint(column); err != nil {
 			return 0, err
 		}
 		c := relation.columns[column].cells[row]
+		owner := relation.colOwner(column)
 		var kind scalarKind
 		var valueHash uint64
 		if c.flags&spoolFlagExternal == 0 {
@@ -722,35 +612,25 @@ func hashSetRow(
 			case kindNull:
 				valueHash = 0x9e3779b97f4a7c15
 			case kindBool:
+				valueHash = 0xbf58476d1ce4e5b9
 				if c.bval() {
 					valueHash = 0x9e3779b97f4a7c15
-				} else {
-					valueHash = 0xbf58476d1ce4e5b9
 				}
 			case kindNumber:
 				if c.isInt() {
 					valueHash = hashExactJoinInt64(seed, c.ival)
 				} else {
-					valueHash = hashExactJoinNumber(seed, relation.colOwner(column).sliceAt(c.slabID, c.rawOff, c.rawLen))
+					valueHash = hashExactJoinNumber(seed, owner.sliceAt(c.slabID, c.rawOff, c.rawLen))
 				}
 			case kindString:
-				owner := relation.colOwner(column)
-				if c.flags&spoolFlagSameSval != 0 && c.rawLen >= 2 {
-					raw := owner.sliceAt(c.slabID, c.rawOff, c.rawLen)
-					valueHash = maphash.Bytes(seed, raw[1:len(raw)-1])
-				} else if c.ival >= 0 {
-					sp := owner.extStrings[c.ival]
-					valueHash = maphash.Bytes(seed, owner.sliceAt(sp.slabID, sp.off, sp.length))
-				} else {
-					valueHash = maphash.Bytes(seed, nil)
-				}
+				valueHash = maphash.Bytes(seed, owner.stringBytesOf(c))
 			default:
-				valueHash = maphash.Bytes(seed, relation.colOwner(column).sliceAt(c.slabID, c.rawOff, c.rawLen))
+				valueHash = maphash.Bytes(seed, owner.sliceAt(c.slabID, c.rawOff, c.rawLen))
 			}
 		} else {
-			value := relation.colOwner(column).extScalars[c.rawOff]
+			value := owner.extScalars[c.rawOff]
 			kind = value.kind
-			valueHash = uint64(0x9e3779b97f4a7c15)
+			valueHash = 0x9e3779b97f4a7c15
 			if kind != kindNull {
 				valueHash = hashJoinValue(seed, value)
 			}
@@ -760,28 +640,19 @@ func hashSetRow(
 	return finishRowHash(hash), cancel.err()
 }
 
-func measureSetOutputPayload(
-	selected []setRowRef,
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) (int64, error) {
+func measureSetOutputPayload(selected []setRowRef, left, right *relationSpool, columns int, cancel *CancelFlag) (int64, error) {
 	payload := int64(0)
 	for at, ref := range selected {
 		if err := cancel.checkpoint(at); err != nil {
 			return 0, err
 		}
-		relation := left
-		if ref.side == setRowRight {
-			relation = right
-		}
+		relation := ref.relation(left, right)
 		for column := 0; column < columns; column++ {
-			bytes, err := relation.colOwner(column).ownedBytesOf(relation.columns[column].cells[ref.row], cancel)
+			n, err := relation.colOwner(column).ownedBytesOf(relation.columns[column].cells[ref.row], cancel)
 			if err != nil {
 				return 0, err
 			}
-			payload = saturatedBytes(payload, int64(bytes))
-			if payload == math.MaxInt64 {
+			if payload = saturatedBytes(payload, int64(n)); payload == math.MaxInt64 {
 				return 0, errSetSize
 			}
 		}
@@ -789,20 +660,12 @@ func measureSetOutputPayload(
 	return payload, cancel.err()
 }
 
-func (dst *relationSpool) publishSetOutput(
-	selected []setRowRef,
-	left, right *relationSpool,
-	columns int,
-	cancel *CancelFlag,
-) error {
+func (dst *relationSpool) publishSetOutput(selected []setRowRef, left, right *relationSpool, columns int, cancel *CancelFlag) error {
 	for outputRow, ref := range selected {
 		if err := cancel.checkpoint(outputRow); err != nil {
 			return err
 		}
-		relation := left
-		if ref.side == setRowRight {
-			relation = right
-		}
+		relation := ref.relation(left, right)
 		for column := 0; column < columns; column++ {
 			if err := cancel.checkpoint(column); err != nil {
 				return err

@@ -72,12 +72,7 @@ func setSQLValuesConflictPosition(
 	return expr.Pos
 }
 
-func resolveSetSQLSelect(
-	tree *sqlast.SelectStmt,
-	schema []OutputColumn,
-	parameterTypes []ParameterType,
-	rootArgBase int,
-) []setSQLResolvedColumn {
+func resolveSetSQLSelect(tree *sqlast.SelectStmt, schema []OutputColumn, parameterTypes []ParameterType, rootArgBase int) []setSQLResolvedColumn {
 	resolved := resolveSetSQLConcreteSchema(schema)
 	if tree == nil || len(tree.Columns) != len(resolved) {
 		return resolved
@@ -89,20 +84,13 @@ func resolveSetSQLSelect(
 		}
 		switch expr.Kind {
 		case sqlast.ScalarNull:
-			resolved[column] = setSQLResolvedColumn{
-				kind: setSQLUnknownType, unknown: setSQLUnknownNull,
-			}
+			resolved[column] = setSQLResolvedColumn{kind: setSQLUnknownType, unknown: setSQLUnknownNull}
 		case sqlast.ScalarLiteral:
 			switch expr.Value.Kind {
 			case sqlast.OperandString:
-				resolved[column] = setSQLResolvedColumn{
-					kind: setSQLUnknownType, unknown: setSQLUnknownText,
-				}
+				resolved[column] = setSQLResolvedColumn{kind: setSQLUnknownType, unknown: setSQLUnknownText}
 			case sqlast.OperandParam:
-				absolute := rootArgBase + tree.ParamBase + expr.Value.Ordinal
-				resolved[column] = resolveSetSQLParameter(
-					parameterTypeAt(parameterTypes, absolute),
-				)
+				resolved[column] = resolveSetSQLParameter(parameterTypeAt(parameterTypes, rootArgBase+tree.ParamBase+expr.Value.Ordinal))
 			}
 		}
 	}
@@ -123,38 +111,23 @@ func resolveSetSQLConcreteColumn(column OutputColumn) setSQLResolvedColumn {
 		if !ok {
 			return setSQLResolvedColumn{kind: setSQLDynamicType, active: true}
 		}
-		return setSQLResolvedColumn{
-			kind: kind, representation: column.Representation, active: true,
-		}
+		return setSQLResolvedColumn{kind: kind, representation: column.Representation, active: true}
 	}
 	switch column.Type {
 	case TypeNull:
-		return setSQLResolvedColumn{
-			kind: setSQLUnknownType, unknown: setSQLUnknownNull,
-		}
+		return setSQLResolvedColumn{kind: setSQLUnknownType, unknown: setSQLUnknownNull}
 	case TypeBool:
-		return setSQLResolvedColumn{
-			kind: setSQLBoolType, representation: OutputSQLBool,
-		}
+		return setSQLResolvedColumn{kind: setSQLBoolType, representation: OutputSQLBool}
 	case TypeString:
-		return setSQLResolvedColumn{
-			kind: setSQLTextType, representation: OutputSQLText,
-		}
+		return setSQLResolvedColumn{kind: setSQLTextType, representation: OutputSQLText}
 	case TypeNumber:
-		return setSQLResolvedColumn{
-			kind: setSQLNumberType, representation: OutputSQLNumber,
-		}
+		return setSQLResolvedColumn{kind: setSQLNumberType, representation: OutputSQLNumber}
 	default:
 		return setSQLResolvedColumn{kind: setSQLDynamicType}
 	}
 }
 
-func resolveSetSQLValues(
-	expr *sqlast.SetExpr,
-	parameterTypes []ParameterType,
-	rootArgBase int,
-	preserveDocumentUnknown bool,
-) []setSQLResolvedColumn {
+func resolveSetSQLValues(expr *sqlast.SetExpr, parameterTypes []ParameterType, rootArgBase int, preserveDocumentUnknown bool) []setSQLResolvedColumn {
 	if expr == nil || expr.Values == nil || expr.Columns <= 0 {
 		return nil
 	}
@@ -163,12 +136,8 @@ func resolveSetSQLValues(
 		state := setSQLResolvedColumn{kind: setSQLUnknownType}
 		numeric := true
 		for row := range expr.Values.Rows {
-			value := expr.Values.Rows[row].Values[column]
-			candidate := resolveSetSQLValue(
-				value, parameterTypes, rootArgBase,
-			)
-			numeric = numeric && (candidate.kind == setSQLDynamicType || candidate.kind == setSQLNumberType ||
-				candidate.unknown == setSQLUnknownNull)
+			candidate := resolveSetSQLValue(expr.Values.Rows[row].Values[column], parameterTypes, rootArgBase)
+			numeric = numeric && (candidate.kind == setSQLDynamicType || candidate.kind == setSQLNumberType || candidate.unknown == setSQLUnknownNull)
 			state = mergeSetSQLColumns(state, candidate)
 		}
 		// A parameter of another declared type, such as int4, has a value of
@@ -179,24 +148,16 @@ func resolveSetSQLValues(
 		// VALUES resolves its own column before it becomes a set operand. Even a
 		// single all-unknown row therefore has type text at the outer UNION.
 		if state.kind == setSQLUnknownType && !preserveDocumentUnknown {
-			state.kind = setSQLTextType
-			state.representation = OutputSQLText
-			state.active = true
+			state.kind, state.representation, state.active = setSQLTextType, OutputSQLText, true
 		}
 		resolved[column] = state
 	}
 	return resolved
 }
 
-func resolveSetSQLValue(
-	value sqlast.SetValue,
-	parameterTypes []ParameterType,
-	rootArgBase int,
-) setSQLResolvedColumn {
+func resolveSetSQLValue(value sqlast.SetValue, parameterTypes []ParameterType, rootArgBase int) setSQLResolvedColumn {
 	if value.Null {
-		return setSQLResolvedColumn{
-			kind: setSQLUnknownType, unknown: setSQLUnknownNull,
-		}
+		return setSQLResolvedColumn{kind: setSQLUnknownType, unknown: setSQLUnknownNull}
 	}
 	if value.TypedConstant {
 		kind := setSQLConflictingType
@@ -207,27 +168,17 @@ func resolveSetSQLValue(
 			kind = setSQLBoolType
 		}
 		representation, _ := setSQLRepresentationForKind(kind)
-		return setSQLResolvedColumn{
-			kind: kind, representation: representation, active: true,
-		}
+		return setSQLResolvedColumn{kind: kind, representation: representation, active: true}
 	}
 	switch value.Operand.Kind {
 	case sqlast.OperandString:
-		return setSQLResolvedColumn{
-			kind: setSQLUnknownType, unknown: setSQLUnknownText,
-		}
+		return setSQLResolvedColumn{kind: setSQLUnknownType, unknown: setSQLUnknownText}
 	case sqlast.OperandParam:
-		return resolveSetSQLParameter(parameterTypeAt(
-			parameterTypes, rootArgBase+value.Operand.Ordinal,
-		))
+		return resolveSetSQLParameter(parameterTypeAt(parameterTypes, rootArgBase+value.Operand.Ordinal))
 	case sqlast.OperandBool:
-		return setSQLResolvedColumn{
-			kind: setSQLBoolType, representation: OutputSQLBool,
-		}
+		return setSQLResolvedColumn{kind: setSQLBoolType, representation: OutputSQLBool}
 	case sqlast.OperandNumber:
-		return setSQLResolvedColumn{
-			kind: setSQLNumberType, representation: OutputSQLNumber,
-		}
+		return setSQLResolvedColumn{kind: setSQLNumberType, representation: OutputSQLNumber}
 	default:
 		return setSQLResolvedColumn{kind: setSQLDynamicType}
 	}
@@ -345,85 +296,54 @@ func canWidenDynamicSetSQL(left, right setSQLResolvedColumn) bool {
 	return true
 }
 
-func (r *statementSetSQL) resolveSetSQLBinary(
-	left, right setSQLLowered,
-	operation sqlast.SetOperation,
-	position int,
-) ([]setSQLResolvedColumn, error) {
+func (r *statementSetSQL) resolveSetSQLBinary(left, right setSQLLowered, operation sqlast.SetOperation, position int) ([]setSQLResolvedColumn, error) {
 	if len(left.resolved) != len(right.resolved) {
-		return nil, &SetSQLArityError{
-			Left: len(left.resolved), Right: len(right.resolved), Pos: position,
-		}
+		return nil, &SetSQLArityError{Left: len(left.resolved), Right: len(right.resolved), Pos: position}
 	}
 	resolved := make([]setSQLResolvedColumn, len(left.resolved))
 	for column := range resolved {
 		leftColumn, rightColumn := left.resolved[column], right.resolved[column]
 		result := mergeSetSQLColumns(leftColumn, rightColumn)
 		// A binary node whose direct inputs are both unknown finalizes to text.
-		if leftColumn.kind == setSQLUnknownType && rightColumn.kind == setSQLUnknownType &&
-			!r.preserveDocumentUnknown {
-			result.kind = setSQLTextType
-			result.representation = OutputSQLText
-			result.active = true
+		if leftColumn.kind == setSQLUnknownType && rightColumn.kind == setSQLUnknownType && !r.preserveDocumentUnknown {
+			result.kind, result.representation, result.active = setSQLTextType, OutputSQLText, true
 		}
 		if !result.active {
 			resolved[column] = result
 			continue
 		}
 		if result.kind == setSQLDynamicType && canWidenDynamicSetSQL(leftColumn, rightColumn) {
-			result.representation = OutputJSON
-			result.active = false
-			left.schema[column].Type = TypeAny
-			left.schema[column].Representation = OutputJSON
+			result.representation, result.active = OutputJSON, false
+			left.schema[column].Type, left.schema[column].Representation = TypeAny, OutputJSON
 			resolved[column] = result
 			continue
 		}
 		if result.kind == setSQLConflictingType || result.kind == setSQLDynamicType {
 			position = r.setSQLSourceColumnPosition(right, column, position)
-			return nil, setSQLCommonTypeError(
-				operation, position,
-				setSQLValueTypeForKind(leftColumn.kind),
-				setSQLValueTypeForKind(rightColumn.kind),
-			)
+			return nil, setSQLCommonTypeError(operation, position, setSQLValueTypeForKind(leftColumn.kind), setSQLValueTypeForKind(rightColumn.kind))
 		}
 		target, ok := setSQLRepresentationForColumn(result)
 		if !ok {
-			return nil, setSQLCommonTypeError(
-				operation, position,
-				setSQLValueTypeForKind(leftColumn.kind),
-				setSQLValueTypeForKind(rightColumn.kind),
-			)
+			return nil, setSQLCommonTypeError(operation, position, setSQLValueTypeForKind(leftColumn.kind), setSQLValueTypeForKind(rightColumn.kind))
 		}
-		if result.kind == setSQLDatetimeType &&
-			result.unknown&(setSQLUnknownText|setSQLUnknownParameter) != 0 {
+		if result.kind == setSQLDatetimeType && result.unknown&(setSQLUnknownText|setSQLUnknownParameter) != 0 {
 			// Date/time typinput of an untyped branch is outside this
 			// common-type slice; refuse rather than mislabel the cells.
-			return nil, setSQLCommonTypeError(
-				operation, position, TypeString, TypeAny,
-			)
+			return nil, setSQLCommonTypeError(operation, position, TypeString, TypeAny)
 		}
-		if target == OutputSQLNumber &&
-			result.unknown&(setSQLUnknownText|setSQLUnknownParameter) != 0 {
+		if target == OutputSQLNumber && result.unknown&(setSQLUnknownText|setSQLUnknownParameter) != 0 {
 			// Numeric typinput is outside this bounded BOOL/TEXT common-type
 			// slice. Preserve the previous explicit mismatch instead of silently
 			// publishing SQL-number metadata over unconverted cells.
-			return nil, setSQLCommonTypeError(
-				operation, position, TypeNumber, TypeString,
-			)
+			return nil, setSQLCommonTypeError(operation, position, TypeNumber, TypeString)
 		}
-		if err := r.applySetSQLTarget(
-			left.sourceStart, left.sourceEnd, column, target, position,
-		); err != nil {
+		if err := r.applySetSQLTarget(left.sourceStart, left.sourceEnd, column, target, position); err != nil {
 			return nil, err
 		}
-		if err := r.applySetSQLTarget(
-			right.sourceStart, right.sourceEnd, column, target, position,
-		); err != nil {
+		if err := r.applySetSQLTarget(right.sourceStart, right.sourceEnd, column, target, position); err != nil {
 			return nil, err
 		}
-		valueType := setSQLValueTypeForKind(result.kind)
-		left.schema[column].Type = valueType
-		left.schema[column].Representation = target
+		left.schema[column].Type, left.schema[column].Representation = setSQLValueTypeForKind(result.kind), target
 		resolved[column] = result
 	}
 	return resolved, nil
@@ -547,23 +467,16 @@ func setSQLValueTypeForKind(kind setSQLResolvedKind) ValueType {
 	}
 }
 
-func (r *statementSetSQL) applySetSQLTarget(
-	start, end, column int,
-	target OutputRepresentation,
-	position int,
-) error {
+func (r *statementSetSQL) applySetSQLTarget(start, end, column int, target OutputRepresentation, position int) error {
 	if start < 0 || end < start || end > len(r.sourceOrder) {
-		return fmt.Errorf("query: invalid set common-type source range [%d,%d): %w",
-			start, end, ErrSetTreePlan)
+		return fmt.Errorf("query: invalid set common-type source range [%d,%d): %w", start, end, ErrSetTreePlan)
 	}
 	for source := start; source < end; source++ {
 		entry := &r.sourceOrder[source]
 		if column < 0 || column >= len(entry.resolved) {
-			return fmt.Errorf("query: set common-type column %d is outside source %d: %w",
-				column, source, ErrSetTreePlan)
+			return fmt.Errorf("query: set common-type column %d is outside source %d: %w", column, source, ErrSetTreePlan)
 		}
-		unknown := entry.resolved[column].unknown
-		if unknown == 0 || unknown == setSQLUnknownNull {
+		if unknown := entry.resolved[column].unknown; unknown == 0 || unknown == setSQLUnknownNull {
 			continue
 		}
 		switch entry.kind {
@@ -580,8 +493,7 @@ func (r *statementSetSQL) applySetSQLTarget(
 				return err
 			}
 		case setSQLGroupSource:
-			group := r.groups[entry.index].runner
-			if err := group.applySetOutputTarget(column, target, position); err != nil {
+			if err := r.groups[entry.index].runner.applySetOutputTarget(column, target, position); err != nil {
 				return err
 			}
 			if err := r.copySetSQLGroupParams(entry.index, position); err != nil {
@@ -594,14 +506,9 @@ func (r *statementSetSQL) applySetSQLTarget(
 	return nil
 }
 
-func (r *statementSetSQL) copySetSQLGroupParams(
-	groupIndex int,
-	position int,
-) error {
-	if groupIndex < 0 || groupIndex >= len(r.groups) ||
-		r.groups[groupIndex].runner == nil {
-		return fmt.Errorf("query: invalid grouped set parameter source %d: %w",
-			groupIndex, ErrSetTreePlan)
+func (r *statementSetSQL) copySetSQLGroupParams(groupIndex, position int) error {
+	if groupIndex < 0 || groupIndex >= len(r.groups) || r.groups[groupIndex].runner == nil {
+		return fmt.Errorf("query: invalid grouped set parameter source %d: %w", groupIndex, ErrSetTreePlan)
 	}
 	group := r.groups[groupIndex].runner
 	base := r.groups[groupIndex].expr.ParamBase - r.rangeBase
@@ -613,9 +520,7 @@ func (r *statementSetSQL) copySetSQLGroupParams(
 		if parameterPosition < 0 {
 			parameterPosition = position
 		}
-		if err := r.markSetSQLParam(
-			base+parameter, group.paramTypes[parameter], parameterPosition,
-		); err != nil {
+		if err := r.markSetSQLParam(base+parameter, group.paramTypes[parameter], parameterPosition); err != nil {
 			return err
 		}
 	}
@@ -626,17 +531,11 @@ func validateUnknownStringBooleanCast(expr *sqlast.ScalarExpr, target OutputRepr
 	if target != OutputSQLBool {
 		return nil
 	}
-	_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{
-		value: scalar{kind: kindString, sval: expr.Value.Text},
-	})
+	_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{value: scalar{kind: kindString, sval: expr.Value.Text}})
 	return err
 }
 
-func (r *statementSetSQL) applySetSQLSelectTarget(
-	source, column int,
-	target OutputRepresentation,
-	position int,
-) error {
+func (r *statementSetSQL) applySetSQLSelectTarget(source, column int, target OutputRepresentation, position int) error {
 	entry := &r.sourceOrder[source]
 	leaf := &r.leaves[entry.index]
 	if leaf.tree == nil || column >= len(leaf.tree.Columns) {
@@ -646,92 +545,62 @@ func (r *statementSetSQL) applySetSQLSelectTarget(
 	if expr == nil {
 		return fmt.Errorf("query: dynamic SELECT output cannot acquire a set common type: %w", ErrSetTreePlan)
 	}
-	coerce := false
-	coercionPos := expr.Pos
-	switch expr.Kind {
-	case sqlast.ScalarNull:
-		return nil
-	case sqlast.ScalarLiteral:
-		switch expr.Value.Kind {
-		case sqlast.OperandString:
-			coerce = true
-			if err := validateUnknownStringBooleanCast(expr, target); err != nil {
-				return err
-			}
-		case sqlast.OperandParam:
-			coerce = true
-			parameter := leaf.tree.ParamBase - r.rangeBase + expr.Value.Ordinal
-			if err := r.markSetSQLParam(parameter, target, expr.Value.Pos); err != nil {
-				return err
-			}
-		default:
-			return nil
-		}
-	default:
+	if expr.Kind != sqlast.ScalarLiteral {
 		return nil
 	}
-	if !coerce {
+	switch expr.Value.Kind {
+	case sqlast.OperandString:
+		if err := validateUnknownStringBooleanCast(expr, target); err != nil {
+			return err
+		}
+	case sqlast.OperandParam:
+		parameter := leaf.tree.ParamBase - r.rangeBase + expr.Value.Ordinal
+		if err := r.markSetSQLParam(parameter, target, expr.Value.Pos); err != nil {
+			return err
+		}
+	default:
 		return nil
 	}
 	if len(entry.coercions) == 0 {
 		entry.coercions = make([]setStatementColumnCoercion, len(entry.resolved))
 	}
 	coercion := &entry.coercions[column]
-	if coercion.target != OutputJSON && coercion.target != target &&
-		!(setSQLRepresentationIsString(coercion.target) &&
-			setSQLRepresentationIsString(target)) {
-		return setSQLCommonTypeError(
-			sqlast.SetUnionDistinct, position,
-			setSQLValueTypeForRepresentation(coercion.target),
-			setSQLValueTypeForRepresentation(target),
-		)
+	if coercion.target != OutputJSON && coercion.target != target && !(setSQLRepresentationIsString(coercion.target) && setSQLRepresentationIsString(target)) {
+		return setSQLCommonTypeError(sqlast.SetUnionDistinct, position, setSQLValueTypeForRepresentation(coercion.target), setSQLValueTypeForRepresentation(target))
 	}
-	*coercion = setStatementColumnCoercion{target: target, pos: coercionPos}
+	*coercion = setStatementColumnCoercion{target: target, pos: expr.Pos}
 	if r.descriptor != nil && source < len(r.descriptor.leaves) {
 		r.descriptor.leaves[source].coercions = entry.coercions
 	}
 	return nil
 }
 
-func (r *statementSetSQL) markSetSQLValuesParams(
-	expr *sqlast.SetExpr,
-	column int,
-	target OutputRepresentation,
-) error {
+func (r *statementSetSQL) markSetSQLValuesParams(expr *sqlast.SetExpr, column int, target OutputRepresentation) error {
 	for row := range expr.Values.Rows {
 		value := expr.Values.Rows[row].Values[column]
 		if value.Null || value.TypedConstant || value.Operand.Kind != sqlast.OperandParam {
 			continue
 		}
-		if err := r.markSetSQLParam(
-			value.Operand.Ordinal-r.rangeBase, target, value.Pos,
-		); err != nil {
+		if err := r.markSetSQLParam(value.Operand.Ordinal-r.rangeBase, target, value.Pos); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *statementSetSQL) markSetSQLParam(
-	parameter int,
-	target OutputRepresentation,
-	position int,
-) error {
+func (r *statementSetSQL) markSetSQLParam(parameter int, target OutputRepresentation, position int) error {
 	if parameter < 0 || parameter >= r.params {
-		return fmt.Errorf("query: inferred set parameter %d is outside %d parameters: %w",
-			parameter, r.params, ErrSetTreePlan)
+		return fmt.Errorf("query: inferred set parameter %d is outside %d parameters: %w", parameter, r.params, ErrSetTreePlan)
 	}
 	if r.paramTypes == nil {
 		r.paramTypes = make([]OutputRepresentation, r.params)
 	}
 	previous := r.paramTypes[parameter]
-	compatibleStrings := setSQLRepresentationIsString(previous) &&
-		setSQLRepresentationIsString(target)
+	compatibleStrings := setSQLRepresentationIsString(previous) && setSQLRepresentationIsString(target)
 	if previous != OutputJSON && previous != target && !compatibleStrings {
 		return &ScalarTypeError{
 			Pos: position, Operation: "parameter common type",
-			Left:  setSQLValueTypeForRepresentation(previous),
-			Right: setSQLValueTypeForRepresentation(target),
+			Left: setSQLValueTypeForRepresentation(previous), Right: setSQLValueTypeForRepresentation(target),
 		}
 	}
 	if previous == OutputJSON || compatibleStrings {
@@ -741,9 +610,7 @@ func (r *statementSetSQL) markSetSQLParam(
 		if len(r.paramTypePositions) == 0 {
 			r.paramTypePositions = make([]int, r.params)
 		}
-		encoded := position + 1
-		if r.paramTypePositions[parameter] == 0 ||
-			encoded < r.paramTypePositions[parameter] {
+		if encoded := position + 1; r.paramTypePositions[parameter] == 0 || encoded < r.paramTypePositions[parameter] {
 			r.paramTypePositions[parameter] = encoded
 		}
 	}
@@ -839,14 +706,8 @@ func setSQLCommonTypeError(
 }
 
 func setSQLCommonTypeOperation(operation sqlast.SetOperation) string {
-	switch operation {
-	case sqlast.SetUnionAll, sqlast.SetUnionDistinct:
-		return "UNION common type"
-	case sqlast.SetIntersectAll, sqlast.SetIntersectDistinct:
-		return "INTERSECT common type"
-	case sqlast.SetExceptAll, sqlast.SetExceptDistinct:
-		return "EXCEPT common type"
-	default:
-		return "set-operation common type"
+	if meta, ok := lookupSetSQLOp(operation); ok {
+		return meta.commonType
 	}
+	return "set-operation common type"
 }

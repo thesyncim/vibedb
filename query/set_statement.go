@@ -71,53 +71,31 @@ type setStatementDescriptor struct {
 	driving string
 }
 
-func prepareSetStatementDescriptor(
-	plan SetTreePlan,
-	leaves []setStatementLeaf,
-	firstOperand, params int,
-) (*setStatementDescriptor, error) {
+func prepareSetStatementDescriptor(plan SetTreePlan, leaves []setStatementLeaf, firstOperand, params int) (*setStatementDescriptor, error) {
 	if len(leaves) == 0 || firstOperand < 0 || firstOperand >= len(leaves) || params < 0 {
-		return nil, fmt.Errorf(
-			"query: set statement has %d leaves, first operand %d, and %d parameters: %w",
-			len(leaves), firstOperand, params, errSetStatementConfig,
-		)
+		return nil, fmt.Errorf("query: set statement has %d leaves, first operand %d, and %d parameters: %w", len(leaves), firstOperand, params, errSetStatementConfig)
 	}
-
 	d := &setStatementDescriptor{
-		plan: SetTreePlan{
-			Nodes: append([]SetTreeNode(nil), plan.Nodes...),
-			Root:  plan.Root,
-		},
+		plan:   SetTreePlan{Nodes: append([]SetTreeNode(nil), plan.Nodes...), Root: plan.Root},
 		leaves: append([]setStatementLeaf(nil), leaves...),
 		params: params,
 	}
 	for leaf := range d.leaves {
 		runner := d.leaves[leaf].runner
 		if runner == nil {
-			return nil, fmt.Errorf(
-				"query: set statement leaf %d has no prepared runner: %w",
-				leaf, errSetStatementConfig,
-			)
+			return nil, fmt.Errorf("query: set statement leaf %d has no prepared runner: %w", leaf, errSetStatementConfig)
 		}
-		count := runner.NumParams()
-		base := d.leaves[leaf].paramBase
+		count, base := runner.NumParams(), d.leaves[leaf].paramBase
 		if count < 0 || base < 0 || base > params || count > params-base {
-			return nil, fmt.Errorf(
-				"query: set statement leaf %d parameter range [%d,%d) exceeds %d: %w",
-				leaf, base, saturatedSetStatementParamEnd(base, count), params,
-				errSetStatementConfig,
-			)
+			return nil, fmt.Errorf("query: set statement leaf %d parameter range [%d,%d) exceeds %d: %w",
+				leaf, base, saturatedSetStatementParamEnd(base, count), params, errSetStatementConfig)
 		}
 	}
-
 	first := d.leaves[firstOperand].runner
 	d.names = append(d.names, first.Columns()...)
 	d.schema = first.AppendSchema(d.schema[:0])
 	if len(d.schema) != len(d.names) {
-		return nil, fmt.Errorf(
-			"query: first set operand has %d names and %d schema columns: %w",
-			len(d.names), len(d.schema), errSetStatementConfig,
-		)
+		return nil, fmt.Errorf("query: first set operand has %d names and %d schema columns: %w", len(d.names), len(d.schema), errSetStatementConfig)
 	}
 	for column := range d.schema {
 		d.schema[column].Header = d.names[column]
@@ -125,10 +103,7 @@ func prepareSetStatementDescriptor(
 	}
 	d.driving = first.Table()
 
-	var validator SetTreeExecutor
-	validator.options = setTreeOptions{
-		maxRows: -1, maxBytes: -1, maxDepth: -1, maxNodes: -1,
-	}
+	validator := SetTreeExecutor{options: setTreeOptions{maxRows: -1, maxBytes: -1, maxDepth: -1, maxNodes: -1}}
 	maxSlots, err := validator.preflightPlan(d.plan)
 	if err == nil {
 		err = validator.preparePlanStorage(len(d.plan.Nodes), maxSlots)
@@ -147,32 +122,20 @@ func prepareSetStatementDescriptor(
 			continue
 		}
 		if node.Source < 0 || node.Source >= len(d.leaves) {
-			return nil, fmt.Errorf(
-				"query: set-expression node %d names leaf %d outside %d runners: %w",
-				nodeIndex, node.Source, len(d.leaves), ErrSetTreePlan,
-			)
+			return nil, fmt.Errorf("query: set-expression node %d names leaf %d outside %d runners: %w", nodeIndex, node.Source, len(d.leaves), ErrSetTreePlan)
 		}
-		width := len(d.leaves[node.Source].runner.Columns())
-		if node.Columns != width {
-			return nil, &SetTreeArityError{
-				Node: nodeIndex, Left: node.Columns, Right: width,
-			}
+		if width := len(d.leaves[node.Source].runner.Columns()); node.Columns != width {
+			return nil, &SetTreeArityError{Node: nodeIndex, Left: node.Columns, Right: width}
 		}
 		used[node.Source] = true
 	}
 	for leaf := range used {
 		if !used[leaf] {
-			return nil, fmt.Errorf(
-				"query: prepared set leaf %d is disconnected: %w",
-				leaf, ErrSetTreePlan,
-			)
+			return nil, fmt.Errorf("query: prepared set leaf %d is disconnected: %w", leaf, ErrSetTreePlan)
 		}
 	}
 	if !used[firstOperand] {
-		return nil, fmt.Errorf(
-			"query: first set operand %d is not in the plan: %w",
-			firstOperand, ErrSetTreePlan,
-		)
+		return nil, fmt.Errorf("query: first set operand %d is not in the plan: %w", firstOperand, ErrSetTreePlan)
 	}
 	return d, nil
 }
@@ -444,57 +407,35 @@ func setSQLParameterInput(arg any) (kind scalarKind, text string, known bool, er
 	}
 }
 
-func (r *setStatementRuntime) materializeSetTreeLeaf(
-	source, columns int,
-	dst *relationSpool,
-	frame *statementFrame,
-	cancel *CancelFlag,
-) (rows int, charge int64, err error) {
+func (r *setStatementRuntime) materializeSetTreeLeaf(source, columns int, dst *relationSpool, frame *statementFrame, cancel *CancelFlag) (rows int, charge int64, err error) {
 	if source < 0 || source >= len(r.desc.leaves) {
-		return 0, 0, fmt.Errorf(
-			"query: set-expression leaf %d has no prepared runner: %w",
-			source, ErrSetTreeSource,
-		)
+		return 0, 0, fmt.Errorf("query: set-expression leaf %d has no prepared runner: %w", source, ErrSetTreeSource)
 	}
 	leaf := &r.desc.leaves[source]
 	if width := len(leaf.runner.Columns()); width != columns {
-		return 0, 0, &SetTreeArityError{
-			Node: source, Left: columns, Right: width,
-		}
+		return 0, 0, &SetTreeArityError{Node: source, Left: columns, Right: width}
 	}
-	count := leaf.runner.NumParams()
-	base := leaf.paramBase
+	count, base := leaf.runner.NumParams(), leaf.paramBase
 	if count < 0 || base < 0 || base > len(r.args) || count > len(r.args)-base {
-		return 0, 0, fmt.Errorf(
-			"query: invalid prepared set leaf %d placeholder range: %w",
-			source, errSetStatementConfig,
-		)
+		return 0, 0, fmt.Errorf("query: invalid prepared set leaf %d placeholder range: %w", source, errSetStatementConfig)
 	}
 	leafSource := r.source
 	if _, independent := leaf.runner.(setStatementSourceIndependent); !independent {
-		var err error
-		leafSource, err = setStatementLeafSource(
-			r.source, r.desc.driving, leaf.runner.Table(),
-		)
-		if err != nil {
+		if leafSource, err = setStatementLeafSource(r.source, r.desc.driving, leaf.runner.Table()); err != nil {
 			return 0, 0, err
 		}
 	}
 	exec := &r.execs[source]
 	exec.Options = r.parent.Options
 	resultBytes := int64(0)
-	reserved := false
 	defer func() {
 		exec.clearBorrowedViews()
 		leaf.runner.releaseRelations(frame)
-		if reserved {
+		if resultBytes != 0 {
 			frame.intermediate.release(resultBytes)
 		}
 	}()
-	cursor, err := leaf.runner.runIntoFrame(
-		exec, leafSource, r.args[base:base+count], frame,
-		"set-expression leaf result",
-	)
+	cursor, err := leaf.runner.runIntoFrame(exec, leafSource, r.args[base:base+count], frame, "set-expression leaf result")
 	if err != nil {
 		return 0, 0, err
 	}
@@ -505,22 +446,16 @@ func (r *setStatementRuntime) materializeSetTreeLeaf(
 	if err = validateSetStatementLeafResult(source, columns, result, cursor); err != nil {
 		return 0, 0, err
 	}
-	if err = r.coerceSetStatementLeafResult(
-		result, leaf.coercions, cancel,
-	); err != nil {
+	if err = r.coerceSetStatementLeafResult(result, leaf.coercions, cancel); err != nil {
 		return 0, 0, err
 	}
 	r.parent.Stats.mergeSetStatement(exec.Stats)
-	resultBytes = result.resultBytesUsed
-	if err = frame.intermediate.reserve("set-expression leaf result", resultBytes); err != nil {
+	if err = frame.intermediate.reserve("set-expression leaf result", result.resultBytesUsed); err != nil {
 		return 0, 0, err
 	}
-	reserved = true
+	resultBytes = result.resultBytesUsed
 	r.observeIntermediate(frame.intermediate.used)
-	charge, err = dst.materialize(
-		cursor, columns, frame, cancel, "set-expression leaf spool",
-	)
-	if err != nil {
+	if charge, err = dst.materialize(cursor, columns, frame, cancel, "set-expression leaf spool"); err != nil {
 		return 0, 0, err
 	}
 	r.observeIntermediate(frame.intermediate.used)
@@ -846,26 +781,20 @@ func (dst *ExecStats) mergeSetStatement(src ExecStats) {
 	dst.IndexBounded = dst.IndexBounded || src.IndexBounded
 	dst.IndexLookups = saturatedIntAdd(dst.IndexLookups, src.IndexLookups)
 	dst.IndexPostingPages = saturatedIntAdd(dst.IndexPostingPages, src.IndexPostingPages)
-	dst.IndexCertificateRows = saturatedSetStatementUint64(
-		dst.IndexCertificateRows, src.IndexCertificateRows,
-	)
+	dst.IndexCertificateRows = saturatedSetStatementUint64(dst.IndexCertificateRows, src.IndexCertificateRows)
 	dst.IndexRecheckRows = saturatedSetStatementUint64(dst.IndexRecheckRows, src.IndexRecheckRows)
 	dst.CandidateRows = saturatedSetStatementUint64(dst.CandidateRows, src.CandidateRows)
 	dst.CandidateChunks = saturatedIntAdd(dst.CandidateChunks, src.CandidateChunks)
 	dst.CoveringColumns = saturatedIntAdd(dst.CoveringColumns, src.CoveringColumns)
 	dst.TokenFilterRows = saturatedSetStatementUint64(dst.TokenFilterRows, src.TokenFilterRows)
-	dst.TokenFilterFallbackRows = saturatedSetStatementUint64(
-		dst.TokenFilterFallbackRows, src.TokenFilterFallbackRows,
-	)
+	dst.TokenFilterFallbackRows = saturatedSetStatementUint64(dst.TokenFilterFallbackRows, src.TokenFilterFallbackRows)
 	dst.JoinMemberships = saturatedIntAdd(dst.JoinMemberships, src.JoinMemberships)
 	dst.JoinLookups = saturatedIntAdd(dst.JoinLookups, src.JoinLookups)
 	dst.JoinKeys = saturatedSetStatementUint64(dst.JoinKeys, src.JoinKeys)
 	dst.JoinProbes = saturatedSetStatementUint64(dst.JoinProbes, src.JoinProbes)
 	dst.JoinFilters = saturatedIntAdd(dst.JoinFilters, src.JoinFilters)
 	dst.JoinFilterKeys = saturatedSetStatementUint64(dst.JoinFilterKeys, src.JoinFilterKeys)
-	dst.JoinFilterRejected = saturatedSetStatementUint64(
-		dst.JoinFilterRejected, src.JoinFilterRejected,
-	)
+	dst.JoinFilterRejected = saturatedSetStatementUint64(dst.JoinFilterRejected, src.JoinFilterRejected)
 	dst.JoinBuilds = saturatedIntAdd(dst.JoinBuilds, src.JoinBuilds)
 	dst.JoinBuildRows = saturatedSetStatementUint64(dst.JoinBuildRows, src.JoinBuildRows)
 	dst.JoinPairs = saturatedSetStatementUint64(dst.JoinPairs, src.JoinPairs)

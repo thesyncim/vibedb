@@ -55,42 +55,31 @@ func PrepareRecursiveSQLStatement(
 // the owning recursive-definition publication bridge. It mutates no caller AST
 // state after return, including on failure. The tree and its Parser storage must
 // obey the same lifetime contract as PrepareParsedStatement.
-func PrepareParsedRecursiveSQLStatement(
-	src string,
-	tree *sqlast.SelectStmt,
-	options RecursiveSQLStatementOptions,
-) (_ *Statement, err error) {
+func PrepareParsedRecursiveSQLStatement(src string, tree *sqlast.SelectStmt, options RecursiveSQLStatementOptions) (_ *Statement, err error) {
 	if tree == nil {
 		return nil, fmt.Errorf("query: recursive SQL prepare received a nil SELECT")
 	}
 	if tree.Set != nil {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			src, tree.Set.Pos,
-			"a top-level compound query containing WITH RECURSIVE awaits the general set-statement lowerer",
-		)
+		return nil, sqlast.NewFeatureNotSupportedError(src, tree.Set.Pos,
+			"a top-level compound query containing WITH RECURSIVE awaits the general set-statement lowerer")
 	}
 	plans, err := planRecursiveSQLDefinitions(src, tree)
 	if err != nil {
 		return nil, err
 	}
 	if len(plans) == 0 {
-		return prepareTreeInContext(
-			src, tree, 0, nil, 0, options.parameterTypes,
-			unknownOutputPrepareMode{preserveDocument: options.preserveDocumentUnknown},
-		)
+		return prepareTreeInContext(src, tree, 0, nil, 0, options.parameterTypes,
+			unknownOutputPrepareMode{preserveDocument: options.preserveDocumentUnknown})
 	}
 	// The ordinary owner prepare below temporarily substitutes recursive bodies
 	// with their anchors. Capture the complete authored reachability first so a
 	// physical relation used only by a recursive term is not lost from the
 	// source contract.
 	requiresCatalog := selectRequiresCatalog(tree)
-
 	var references []recursiveSQLReferenceRewrite
 	for i := range plans {
 		plan := &plans[i]
-		rewriteRecursiveSQLReferences(
-			tree, plan.authored, plan.anchor, &references,
-		)
+		rewriteRecursiveSQLReferences(tree, plan.authored, plan.anchor, &references)
 		plan.definition.Query = plan.anchor
 		plan.anchor.ParamBase = plan.absoluteAnchorBase
 	}
@@ -103,11 +92,8 @@ func PrepareParsedRecursiveSQLStatement(
 			plans[i].anchor.ParamBase = plans[i].relativeAnchorBase
 		}
 	}()
-
-	owner, err := prepareTreeInContext(
-		src, tree, 0, nil, 0, options.parameterTypes,
-		unknownOutputPrepareMode{preserveDocument: options.preserveDocumentUnknown},
-	)
+	owner, err := prepareTreeInContext(src, tree, 0, nil, 0, options.parameterTypes,
+		unknownOutputPrepareMode{preserveDocument: options.preserveDocumentUnknown})
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +103,6 @@ func PrepareParsedRecursiveSQLStatement(
 			owner.Release()
 		}
 	}()
-
 	catalog := owner.cteCatalog()
 	prepared := make([]recursiveSQLPreparedDefinition, 0, len(plans))
 	defer func() {
@@ -128,9 +113,7 @@ func PrepareParsedRecursiveSQLStatement(
 		}
 	}()
 	for i := range plans {
-		definition, prepareErr := prepareRecursiveSQLDefinition(
-			src, owner, catalog, &plans[i], options,
-		)
+		definition, prepareErr := prepareRecursiveSQLDefinition(src, owner, catalog, &plans[i], options)
 		if prepareErr != nil {
 			return nil, prepareErr
 		}
@@ -176,15 +159,10 @@ type recursiveSQLDefinitionPlan struct {
 	stopAfterRows      int
 }
 
-func planRecursiveSQLDefinitions(
-	src string,
-	tree *sqlast.SelectStmt,
-) ([]recursiveSQLDefinitionPlan, error) {
+func planRecursiveSQLDefinitions(src string, tree *sqlast.SelectStmt) ([]recursiveSQLDefinitionPlan, error) {
 	if nested := findNestedRecursiveSQLDefinition(tree, tree.With); nested != nil {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			src, nested.Pos,
-			"nested WITH RECURSIVE preparation is not connected to the isolated owning-Statement hook yet",
-		)
+		return nil, sqlast.NewFeatureNotSupportedError(src, nested.Pos,
+			"nested WITH RECURSIVE preparation is not connected to the isolated owning-Statement hook yet")
 	}
 	if tree.With == nil {
 		return nil, nil
@@ -196,60 +174,33 @@ func planRecursiveSQLDefinitions(
 		if recursive.Anchor == nil {
 			continue
 		}
-		if recursive.Term == nil || definition.Query == nil ||
-			(recursive.Operation != sqlast.SetUnionAll &&
-				recursive.Operation != sqlast.SetUnionDistinct) {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				src, definition.Pos,
-				"recursive CTE metadata is incomplete or was not produced by the SQL parser",
-			)
+		if recursive.Term == nil || definition.Query == nil || (recursive.Operation != sqlast.SetUnionAll && recursive.Operation != sqlast.SetUnionDistinct) {
+			return nil, sqlast.NewFeatureNotSupportedError(src, definition.Pos,
+				"recursive CTE metadata is incomplete or was not produced by the SQL parser")
 		}
-		if ref := unsupportedRecursiveSQLTermReference(
-			recursive.Anchor, definition.Name, recursive.Anchor,
-			tree.With.CTEs, i,
-		); ref != nil {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				src, ref.Pos,
-				"a recursive anchor may read only preceding definitions from its lexical WITH scope",
-			)
+		if ref := unsupportedRecursiveSQLTermReference(recursive.Anchor, definition.Name, recursive.Anchor, tree.With.CTEs, i); ref != nil {
+			return nil, sqlast.NewFeatureNotSupportedError(src, ref.Pos,
+				"a recursive anchor may read only preceding definitions from its lexical WITH scope")
 		}
-		if ref := unsupportedRecursiveSQLTermReference(
-			recursive.Term, definition.Name, recursive.Anchor,
-			tree.With.CTEs, i,
-		); ref != nil {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				src, ref.Pos,
-				"a recursive term may read only its direct delta and preceding definitions from its lexical WITH scope",
-			)
+		if ref := unsupportedRecursiveSQLTermReference(recursive.Term, definition.Name, recursive.Anchor, tree.With.CTEs, i); ref != nil {
+			return nil, sqlast.NewFeatureNotSupportedError(src, ref.Pos,
+				"a recursive term may read only its direct delta and preceding definitions from its lexical WITH scope")
 		}
-		anchorBase, err := recursiveSQLParamBase(
-			definition.Query.ParamBase, recursive.Anchor.ParamBase,
-			recursive.Anchor.Params, tree.Params,
-		)
+		anchorBase, err := recursiveSQLParamBase(definition.Query.ParamBase, recursive.Anchor.ParamBase, recursive.Anchor.Params, tree.Params)
 		if err != nil {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				src, recursiveSQLSelectPos(recursive.Anchor),
-				"recursive anchor placeholder range overflows its owning statement",
-			)
+			return nil, sqlast.NewFeatureNotSupportedError(src, recursiveSQLSelectPos(recursive.Anchor),
+				"recursive anchor placeholder range overflows its owning statement")
 		}
-		termBase, err := recursiveSQLParamBase(
-			definition.Query.ParamBase, recursive.Term.ParamBase,
-			recursive.Term.Params, tree.Params,
-		)
+		termBase, err := recursiveSQLParamBase(definition.Query.ParamBase, recursive.Term.ParamBase, recursive.Term.Params, tree.Params)
 		if err != nil {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				src, recursiveSQLSelectPos(recursive.Term),
-				"recursive term placeholder range overflows its owning statement",
-			)
+			return nil, sqlast.NewFeatureNotSupportedError(src, recursiveSQLSelectPos(recursive.Term),
+				"recursive term placeholder range overflows its owning statement")
 		}
 		plans = append(plans, recursiveSQLDefinitionPlan{
 			definition: definition, index: i, authored: definition.Query,
-			anchor: recursive.Anchor, term: recursive.Term,
-			operation:          recursive.Operation,
-			relativeAnchorBase: recursive.Anchor.ParamBase,
-			absoluteAnchorBase: anchorBase,
-			absoluteTermBase:   termBase,
-			stopAfterRows:      -1,
+			anchor: recursive.Anchor, term: recursive.Term, operation: recursive.Operation,
+			relativeAnchorBase: recursive.Anchor.ParamBase, absoluteAnchorBase: anchorBase,
+			absoluteTermBase: termBase, stopAfterRows: -1,
 		})
 	}
 	if stopAfter := recursiveSQLOuterStopAfterRows(tree, plans); stopAfter >= 0 {
@@ -261,22 +212,15 @@ func planRecursiveSQLDefinitions(
 // recursiveSQLOuterStopAfterRows returns the exact number of rows needed from a
 // sole top-level recursive CTE when an outer LIMIT (plus optional OFFSET) can
 // stop the breadth-first fixpoint without changing output rows or order.
-func recursiveSQLOuterStopAfterRows(
-	tree *sqlast.SelectStmt,
-	plans []recursiveSQLDefinitionPlan,
-) int {
-	if tree == nil || tree.Set != nil || tree.With == nil ||
-		len(tree.With.CTEs) != 1 || len(plans) != 1 {
+func recursiveSQLOuterStopAfterRows(tree *sqlast.SelectStmt, plans []recursiveSQLDefinitionPlan) int {
+	if tree == nil || tree.Set != nil || tree.With == nil || len(tree.With.CTEs) != 1 || len(plans) != 1 {
 		return -1
 	}
-	if len(tree.From) != 1 ||
-		tree.From[0].Kind != sqlast.RelationCTE ||
-		tree.From[0].Query != plans[0].authored {
+	if len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationCTE || tree.From[0].Query != plans[0].authored {
 		return -1
 	}
 	if tree.Where != nil || len(tree.GroupBy) != 0 || tree.Having != nil ||
-		tree.Distinct || len(tree.Windows) != 0 || len(tree.OrderBy) != 0 ||
-		len(tree.DistinctOnExprs()) != 0 {
+		tree.Distinct || len(tree.Windows) != 0 || len(tree.OrderBy) != 0 || len(tree.DistinctOnExprs()) != 0 {
 		return -1
 	}
 	for i := range tree.Columns {
@@ -331,14 +275,8 @@ func recursiveSQLSelectPos(tree *sqlast.SelectStmt) int {
 	return 0
 }
 
-func recursiveSQLParamBase(
-	bodyBase int,
-	leafBase int,
-	leafParams int,
-	ownerParams int,
-) (int, error) {
-	if bodyBase < 0 || leafBase < 0 || leafParams < 0 || ownerParams < 0 ||
-		bodyBase > math.MaxInt-leafBase {
+func recursiveSQLParamBase(bodyBase, leafBase, leafParams, ownerParams int) (int, error) {
+	if bodyBase < 0 || leafBase < 0 || leafParams < 0 || ownerParams < 0 || bodyBase > math.MaxInt-leafBase {
 		return 0, errStatementRecursiveDefinition
 	}
 	base := bodyBase + leafBase
@@ -348,39 +286,29 @@ func recursiveSQLParamBase(
 	return base, nil
 }
 
-func unsupportedRecursiveSQLTermReference(
-	tree *sqlast.SelectStmt,
-	selfName string,
-	selfQuery *sqlast.SelectStmt,
-	definitions []sqlast.CommonTableExpr,
-	definitionIndex int,
-) *sqlast.TableRef {
+func unsupportedRecursiveSQLTermReference(tree *sqlast.SelectStmt, selfName string, selfQuery *sqlast.SelectStmt, definitions []sqlast.CommonTableExpr, definitionIndex int) *sqlast.TableRef {
 	if tree == nil {
 		return nil
 	}
 	if tree.With != nil {
 		return &sqlast.TableRef{Pos: tree.With.Pos}
 	}
-	var bad *sqlast.TableRef
 	for i := range tree.From {
 		ref := &tree.From[i]
 		if ref.Kind == sqlast.RelationCTE {
 			if ref.Name == selfName && ref.Query == selfQuery {
 				continue
 			}
-			dependency := recursiveSQLDefinitionIndex(definitions, ref.Query)
-			if dependency < 0 || dependency >= definitionIndex {
+			if dep := recursiveSQLDefinitionIndex(definitions, ref.Query); dep < 0 || dep >= definitionIndex {
 				return ref
 			}
-		}
-		if ref.Kind == sqlast.RelationDerived {
-			if nested := unsupportedRecursiveSQLTermReference(
-				ref.Query, selfName, selfQuery, definitions, definitionIndex,
-			); nested != nil {
+		} else if ref.Kind == sqlast.RelationDerived {
+			if nested := unsupportedRecursiveSQLTermReference(ref.Query, selfName, selfQuery, definitions, definitionIndex); nested != nil {
 				return nested
 			}
 		}
 	}
+	var bad *sqlast.TableRef
 	walkSelectPredicateSubqueries(tree, 0, func(sub *sqlast.SelectStmt, _ int) bool {
 		bad = unsupportedRecursiveSQLTermReference(sub, selfName, selfQuery, definitions, definitionIndex)
 		return bad == nil
@@ -388,13 +316,9 @@ func unsupportedRecursiveSQLTermReference(
 	return bad
 }
 
-func recursiveSQLDefinitionIndex(
-	definitions []sqlast.CommonTableExpr,
-	query *sqlast.SelectStmt,
-) int {
+func recursiveSQLDefinitionIndex(definitions []sqlast.CommonTableExpr, query *sqlast.SelectStmt) int {
 	for i := range definitions {
-		definition := &definitions[i]
-		if definition.Query == query || definition.Recursive.Anchor == query {
+		if definitions[i].Query == query || definitions[i].Recursive.Anchor == query {
 			return i
 		}
 	}
@@ -406,12 +330,7 @@ type recursiveSQLReferenceRewrite struct {
 	query *sqlast.SelectStmt
 }
 
-func rewriteRecursiveSQLReferences(
-	tree *sqlast.SelectStmt,
-	from *sqlast.SelectStmt,
-	to *sqlast.SelectStmt,
-	journal *[]recursiveSQLReferenceRewrite,
-) {
+func rewriteRecursiveSQLReferences(tree, from, to *sqlast.SelectStmt, journal *[]recursiveSQLReferenceRewrite) {
 	if tree == nil {
 		return
 	}
@@ -424,17 +343,13 @@ func rewriteRecursiveSQLReferences(
 	}
 	if tree.With != nil {
 		for i := range tree.With.CTEs {
-			rewriteRecursiveSQLReferences(
-				tree.With.CTEs[i].Query, from, to, journal,
-			)
+			rewriteRecursiveSQLReferences(tree.With.CTEs[i].Query, from, to, journal)
 		}
 	}
 	for i := range tree.From {
 		ref := &tree.From[i]
 		if ref.Kind == sqlast.RelationCTE && ref.Query == from {
-			*journal = append(*journal, recursiveSQLReferenceRewrite{
-				ref: ref, query: from,
-			})
+			*journal = append(*journal, recursiveSQLReferenceRewrite{ref: ref, query: from})
 			ref.Query = to
 		}
 		if ref.Kind == sqlast.RelationDerived {
@@ -447,10 +362,7 @@ func rewriteRecursiveSQLReferences(
 	})
 }
 
-func findNestedRecursiveSQLDefinition(
-	tree *sqlast.SelectStmt,
-	top *sqlast.WithClause,
-) *sqlast.CommonTableExpr {
+func findNestedRecursiveSQLDefinition(tree *sqlast.SelectStmt, top *sqlast.WithClause) *sqlast.CommonTableExpr {
 	if tree == nil {
 		return nil
 	}
@@ -468,18 +380,14 @@ func findNestedRecursiveSQLDefinition(
 			if definition.Recursive.Anchor != nil && tree.With != top {
 				return definition
 			}
-			if nested := findNestedRecursiveSQLDefinition(
-				definition.Query, top,
-			); nested != nil {
+			if nested := findNestedRecursiveSQLDefinition(definition.Query, top); nested != nil {
 				return nested
 			}
 		}
 	}
 	for i := range tree.From {
 		if tree.From[i].Kind == sqlast.RelationDerived {
-			if nested := findNestedRecursiveSQLDefinition(
-				tree.From[i].Query, top,
-			); nested != nil {
+			if nested := findNestedRecursiveSQLDefinition(tree.From[i].Query, top); nested != nil {
 				return nested
 			}
 		}

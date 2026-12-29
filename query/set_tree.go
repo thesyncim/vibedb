@@ -59,26 +59,20 @@ const (
 
 func (op SetTreeOperation) valid() bool { return op <= SetTreeExceptDistinct }
 
+var setTreeBinaryOps = [...]setOperation{
+	SetTreeUnionAll:          setUnionAll,
+	SetTreeUnionDistinct:     setUnionDistinct,
+	SetTreeIntersectAll:      setIntersectAll,
+	SetTreeIntersectDistinct: setIntersectDistinct,
+	SetTreeExceptAll:         setExceptAll,
+	SetTreeExceptDistinct:    setExceptDistinct,
+}
+
 func (op SetTreeOperation) binary() (setOperation, error) {
-	switch op {
-	case SetTreeUnionAll:
-		return setUnionAll, nil
-	case SetTreeUnionDistinct:
-		return setUnionDistinct, nil
-	case SetTreeIntersectAll:
-		return setIntersectAll, nil
-	case SetTreeIntersectDistinct:
-		return setIntersectDistinct, nil
-	case SetTreeExceptAll:
-		return setExceptAll, nil
-	case SetTreeExceptDistinct:
-		return setExceptDistinct, nil
-	default:
-		return 0, fmt.Errorf(
-			"query: set-expression operation %d cannot be lowered: %w",
-			op, ErrSetTreePlan,
-		)
+	if !op.valid() {
+		return 0, fmt.Errorf("query: set-expression operation %d cannot be lowered: %w", op, ErrSetTreePlan)
 	}
+	return setTreeBinaryOps[op], nil
 }
 
 func (op SetTreeOperation) precedence() uint8 {
@@ -181,40 +175,26 @@ type setTreeOptions struct {
 }
 
 func normalizeSetTreeOptions(options SetTreeOptions) (setTreeOptions, error) {
-	rows, err := normalizeBudgetLimit(
-		"set-expression", "MaxRows", options.MaxRows, DefaultSetTreeRows, ErrSetTreeConfig,
-	)
+	rows, err := normalizeBudgetLimit("set-expression", "MaxRows", options.MaxRows, DefaultSetTreeRows, ErrSetTreeConfig)
 	if err != nil {
 		return setTreeOptions{}, err
 	}
-	bytes, err := normalizeBudgetLimit(
-		"set-expression", "MaxBytes", options.MaxBytes, DefaultSetTreeBytes, ErrSetTreeConfig,
-	)
+	bytes, err := normalizeBudgetLimit("set-expression", "MaxBytes", options.MaxBytes, DefaultSetTreeBytes, ErrSetTreeConfig)
 	if err != nil {
 		return setTreeOptions{}, err
 	}
-	depth, err := normalizeBudgetLimit(
-		"set-expression", "MaxDepth", options.MaxDepth, DefaultSetTreeDepth, ErrSetTreeConfig,
-	)
+	depth, err := normalizeBudgetLimit("set-expression", "MaxDepth", options.MaxDepth, DefaultSetTreeDepth, ErrSetTreeConfig)
 	if err != nil {
 		return setTreeOptions{}, err
 	}
-	nodes, err := normalizeBudgetLimit(
-		"set-expression", "MaxNodes", options.MaxNodes, DefaultSetTreeNodes, ErrSetTreeConfig,
-	)
+	nodes, err := normalizeBudgetLimit("set-expression", "MaxNodes", options.MaxNodes, DefaultSetTreeNodes, ErrSetTreeConfig)
 	if err != nil {
 		return setTreeOptions{}, err
 	}
 	if rows < 0 && bytes < 0 && depth < 0 && nodes < 0 {
-		return setTreeOptions{}, fmt.Errorf(
-			"query: set-expression execution must retain a finite limit: %w",
-			ErrSetTreeConfig,
-		)
+		return setTreeOptions{}, fmt.Errorf("query: set-expression execution must retain a finite limit: %w", ErrSetTreeConfig)
 	}
-	return setTreeOptions{
-		maxRows: rows, maxBytes: bytes, maxDepth: depth, maxNodes: nodes,
-		cancel: options.Cancel,
-	}, nil
+	return setTreeOptions{maxRows: rows, maxBytes: bytes, maxDepth: depth, maxNodes: nodes, cancel: options.Cancel}, nil
 }
 
 // SetTreeArityError identifies the node whose positional widths disagree.
@@ -225,10 +205,7 @@ type SetTreeArityError struct {
 }
 
 func (e *SetTreeArityError) Error() string {
-	return fmt.Sprintf(
-		"query: set-expression node %d has ordinal widths %d and %d: %v",
-		e.Node, e.Left, e.Right, ErrSetTreeArity,
-	)
+	return fmt.Sprintf("query: set-expression node %d has ordinal widths %d and %d: %v", e.Node, e.Left, e.Right, ErrSetTreeArity)
 }
 
 func (e *SetTreeArityError) Unwrap() error { return ErrSetTreeArity }
@@ -241,10 +218,7 @@ type SetTreeRowBudgetError struct {
 }
 
 func (e *SetTreeRowBudgetError) Error() string {
-	return fmt.Sprintf(
-		"query: set-expression needs %d total rows through node %d, exceeding %d: %v",
-		e.Rows, e.Node, e.Limit, ErrSetTreeRows,
-	)
+	return fmt.Sprintf("query: set-expression needs %d total rows through node %d, exceeding %d: %v", e.Rows, e.Node, e.Limit, ErrSetTreeRows)
 }
 
 func (e *SetTreeRowBudgetError) Unwrap() error { return ErrSetTreeRows }
@@ -258,15 +232,10 @@ type SetTreeByteBudgetError struct {
 }
 
 func (e *SetTreeByteBudgetError) Error() string {
-	return fmt.Sprintf(
-		"query: set-expression %s needs %d bytes, exceeding %d: %v",
-		e.Resource, e.Bytes, e.Limit, ErrSetTreeBytes,
-	)
+	return fmt.Sprintf("query: set-expression %s needs %d bytes, exceeding %d: %v", e.Resource, e.Bytes, e.Limit, ErrSetTreeBytes)
 }
 
-func (e *SetTreeByteBudgetError) Unwrap() []error {
-	return []error{ErrSetTreeBytes, e.cause}
-}
+func (e *SetTreeByteBudgetError) Unwrap() []error { return []error{ErrSetTreeBytes, e.cause} }
 
 // SetTreeDepthError reports the first node exceeding the configured depth.
 type SetTreeDepthError struct {
@@ -276,10 +245,7 @@ type SetTreeDepthError struct {
 }
 
 func (e *SetTreeDepthError) Error() string {
-	return fmt.Sprintf(
-		"query: set-expression node %d reaches depth %d, exceeding %d: %v",
-		e.Node, e.Depth, e.Limit, ErrSetTreeDepth,
-	)
+	return fmt.Sprintf("query: set-expression node %d reaches depth %d, exceeding %d: %v", e.Node, e.Depth, e.Limit, ErrSetTreeDepth)
 }
 
 func (e *SetTreeDepthError) Unwrap() error { return ErrSetTreeDepth }
@@ -291,10 +257,7 @@ type SetTreeNodeBudgetError struct {
 }
 
 func (e *SetTreeNodeBudgetError) Error() string {
-	return fmt.Sprintf(
-		"query: set-expression has %d nodes, exceeding %d: %v",
-		e.Nodes, e.Limit, ErrSetTreeNodes,
-	)
+	return fmt.Sprintf("query: set-expression has %d nodes, exceeding %d: %v", e.Nodes, e.Limit, ErrSetTreeNodes)
 }
 
 func (e *SetTreeNodeBudgetError) Unwrap() error { return ErrSetTreeNodes }

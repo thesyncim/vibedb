@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
@@ -207,13 +208,7 @@ func (s *relationSpool) detachOwner(old *relationSpool, cancel *CancelFlag, fram
 			if c.flags&spoolFlagExternal == 0 && (c.slabID == spoolSlabNone || c.slabID == spoolSlabNullBytes || c.rawLen == 0) && !(c.kind() == kindString && c.ival >= 0) {
 				continue
 			}
-			var sc scalar
-			if c.flags&spoolFlagExternal != 0 {
-				sc = old.extScalars[c.rawOff]
-			} else {
-				sc = old.scalarOf(c)
-			}
-			owned, err := s.ownCellGrow(cellFromScalar(sc), cancel, frame, "relation spool detach", charge)
+			owned, err := s.ownCellGrow(cellFromScalar(old.scalarOf(c)), cancel, frame, "relation spool detach", charge)
 			if err != nil {
 				return err
 			}
@@ -303,13 +298,7 @@ func packCompactDecimal(raw []byte) (int64, bool) {
 
 func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
 	if ls == rs {
-		if lm < rm {
-			return -1, true
-		}
-		if lm > rm {
-			return 1, true
-		}
-		return 0, true
+		return cmp.Compare(lm, rm), true
 	}
 	if ls < rs {
 		p := compactDecPow10[rs-ls]
@@ -317,28 +306,26 @@ func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
 		if lm > limit || lm < -limit {
 			return 0, false
 		}
-		scaled := lm * p
-		if scaled < rm {
-			return -1, true
-		}
-		if scaled > rm {
-			return 1, true
-		}
-		return 0, true
+		return cmp.Compare(lm*p, rm), true
 	}
 	p := compactDecPow10[ls-rs]
 	limit := math.MaxInt64 / p
 	if rm > limit || rm < -limit {
 		return 0, false
 	}
-	scaled := rm * p
-	if lm < scaled {
-		return -1, true
+	return cmp.Compare(lm, rm*p), true
+}
+
+func (s *relationSpool) stringBytesOf(c spoolCell) []byte {
+	if c.flags&spoolFlagSameSval != 0 && c.rawLen >= 2 {
+		raw := s.sliceAt(c.slabID, c.rawOff, c.rawLen)
+		return raw[1 : len(raw)-1]
 	}
-	if lm > scaled {
-		return 1, true
+	if c.ival >= 0 {
+		sp := s.extStrings[c.ival]
+		return s.sliceAt(sp.slabID, sp.off, sp.length)
 	}
-	return 0, true
+	return nil
 }
 
 func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolCell) int {
@@ -347,10 +334,7 @@ func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolC
 	}
 	lk, rk := lc.kind(), rc.kind()
 	if lk != rk {
-		if lk < rk {
-			return -1
-		}
-		return 1
+		return cmp.Compare(lk, rk)
 	}
 	switch lk {
 	case kindNull:
@@ -369,13 +353,7 @@ func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolC
 		lf, rf := lc.flags&numFast, rc.flags&numFast
 		if lf != 0 && rf != 0 {
 			if lf == rf && (lf == spoolFlagIsInt || (lc.ival&0x0f) == (rc.ival&0x0f)) {
-				if lc.ival < rc.ival {
-					return -1
-				}
-				if lc.ival > rc.ival {
-					return 1
-				}
-				return 0
+				return cmp.Compare(lc.ival, rc.ival)
 			}
 			var lm, rm int64
 			var ls, rs int
@@ -389,8 +367,8 @@ func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolC
 			} else {
 				rm, rs = rc.ival>>4, int(rc.ival&0x0f)
 			}
-			if cmp, ok := compareScaledInt64(lm, ls, rm, rs); ok {
-				return cmp
+			if c, ok := compareScaledInt64(lm, ls, rm, rs); ok {
+				return c
 			}
 		}
 		ls := lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen)
@@ -400,27 +378,9 @@ func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolC
 		}
 		return filterterm.CompareValidatedJSONNumbers(ls, rs)
 	case kindString:
-		var ls, rs []byte
-		if lc.flags&spoolFlagSameSval != 0 && lc.rawLen >= 2 {
-			raw := lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen)
-			ls = raw[1 : len(raw)-1]
-		} else if lc.ival >= 0 {
-			sp := lo.extStrings[lc.ival]
-			ls = lo.sliceAt(sp.slabID, sp.off, sp.length)
-		}
-		if rc.flags&spoolFlagSameSval != 0 && rc.rawLen >= 2 {
-			raw := ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen)
-			rs = raw[1 : len(raw)-1]
-		} else if rc.ival >= 0 {
-			sp := ro.extStrings[rc.ival]
-			rs = ro.sliceAt(sp.slabID, sp.off, sp.length)
-		}
-		return bytes.Compare(ls, rs)
+		return bytes.Compare(lo.stringBytesOf(lc), ro.stringBytesOf(rc))
 	default:
-		return bytes.Compare(
-			lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen),
-			ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen),
-		)
+		return bytes.Compare(lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen), ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen))
 	}
 }
 
@@ -476,18 +436,8 @@ func (s *relationSpool) copySpoolCell(src *relationSpool, srcCol, srcRow int, ca
 		if c.isInt() || c.flags&spoolFlagCompactDec != 0 {
 			out.ival = c.ival
 		}
-	case kindString:
-		if c.flags&spoolFlagSameSval == 0 && c.ival >= 0 {
-			sp := owner.extStrings[c.ival]
-			dec := owner.sliceAt(sp.slabID, sp.off, sp.length)
-			dSlab, dOff, _, err := s.appendOwnedBytesSpan(dec, cancel)
-			if err != nil {
-				return spoolCell{}, err
-			}
-			out.ival = s.addExtString(dSlab, dOff, sp.length)
-		}
-	case kindContainer:
-		if c.ival >= 0 {
+	case kindString, kindContainer:
+		if (c.kind() == kindContainer || c.flags&spoolFlagSameSval == 0) && c.ival >= 0 {
 			sp := owner.extStrings[c.ival]
 			dec := owner.sliceAt(sp.slabID, sp.off, sp.length)
 			dSlab, dOff, _, err := s.appendOwnedBytesSpan(dec, cancel)

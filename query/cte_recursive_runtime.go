@@ -69,12 +69,17 @@ type RecursiveCTETermInput struct {
 // Table resolves name from the same coherent database snapshot as Base.
 // It never takes a new snapshot. A non-database Base cannot resolve a sibling
 // table and returns the same diagnostic ordinary joins use.
+func cloneStrings(src []string) []string {
+	out := make([]string, len(src))
+	for i := range src {
+		out[i] = strings.Clone(src[i])
+	}
+	return out
+}
+
 func (i RecursiveCTETermInput) Table(name string) (Source, error) {
 	if name == "" {
-		return Source{}, fmt.Errorf(
-			"query: recursive CTE term requested an empty base table: %w",
-			ErrRecursiveCTEConfig,
-		)
+		return Source{}, fmt.Errorf("query: recursive CTE term requested an empty base table: %w", ErrRecursiveCTEConfig)
 	}
 	switch i.Base.kind {
 	case sourceDatabase, sourceFileDatabase:
@@ -83,10 +88,7 @@ func (i RecursiveCTETermInput) Table(name string) (Source, error) {
 		if name == i.Base.name && i.Base.kind != sourceInvalid {
 			return i.Base, nil
 		}
-		return Source{}, fmt.Errorf(
-			"query: recursive CTE term cannot resolve base table %q without a coherent database Source: %w",
-			name, ErrRecursiveCTEConfig,
-		)
+		return Source{}, fmt.Errorf("query: recursive CTE term cannot resolve base table %q without a coherent database Source: %w", name, ErrRecursiveCTEConfig)
 	}
 }
 
@@ -115,17 +117,14 @@ func (s *relationSpool) columnCount() int {
 }
 
 func (s *relationSpool) cellAtOrNull(row, column int) Cell {
-	if s == nil || row < 0 || row >= s.rows ||
-		column < 0 || column >= len(s.columns) {
+	if s == nil || row < 0 || row >= s.rows || column < 0 || column >= len(s.columns) {
 		return nullCell()
 	}
 	return cellFromScalar(s.scalarAt(column, row))
 }
 
 func (s *relationSpool) missingAtOrFalse(row, column int) bool {
-	return s != nil && row >= 0 && row < s.rows &&
-		column >= 0 && column < len(s.columns) &&
-		s.isMissingAt(column, row)
+	return s != nil && row >= 0 && row < s.rows && column >= 0 && column < len(s.columns) && s.isMissingAt(column, row)
 }
 
 func (d RecursiveCTEDelta) Rows() int { return d.relation.rowCount() }
@@ -220,23 +219,11 @@ type RecursiveCTECallbackTerm struct {
 	run   RecursiveCTETermFunc
 }
 
-func PrepareRecursiveCTECallbackTerm(
-	columns []string,
-	run RecursiveCTETermFunc,
-) (*RecursiveCTECallbackTerm, error) {
+func PrepareRecursiveCTECallbackTerm(columns []string, run RecursiveCTETermFunc) (*RecursiveCTECallbackTerm, error) {
 	if len(columns) == 0 || run == nil {
-		return nil, fmt.Errorf(
-			"query: recursive CTE callback needs columns and an implementation: %w",
-			ErrRecursiveCTEConfig,
-		)
+		return nil, fmt.Errorf("query: recursive CTE callback needs columns and an implementation: %w", ErrRecursiveCTEConfig)
 	}
-	term := &RecursiveCTECallbackTerm{
-		names: make([]string, len(columns)), run: run,
-	}
-	for ordinal := range columns {
-		term.names[ordinal] = strings.Clone(columns[ordinal])
-	}
-	return term, nil
+	return &RecursiveCTECallbackTerm{names: cloneStrings(columns), run: run}, nil
 }
 
 func (t *RecursiveCTECallbackTerm) RecursiveCTEColumns() []string {
@@ -246,10 +233,7 @@ func (t *RecursiveCTECallbackTerm) RecursiveCTEColumns() []string {
 	return t.names[:len(t.names):len(t.names)]
 }
 
-func (t *RecursiveCTECallbackTerm) RunRecursiveCTETerm(
-	exec *Exec,
-	input RecursiveCTETermInput,
-) error {
+func (t *RecursiveCTECallbackTerm) RunRecursiveCTETerm(exec *Exec, input RecursiveCTETermInput) error {
 	if t == nil || t.run == nil {
 		return fmt.Errorf("query: recursive CTE callback is nil: %w", ErrRecursiveCTEConfig)
 	}
@@ -276,66 +260,41 @@ type RecursiveCTEDescriptor struct {
 // names. aliases may be empty, in which case anchor headers become the CTE
 // headers; otherwise its width must exactly match both terms.
 func PrepareRecursiveCTEDescriptor(
-	name string,
-	aliases []string,
-	anchor, recursive RecursiveCTETerm,
-	union RecursiveUnionMode,
-	materialization RecursiveCTEMaterialization,
-	limits RecursiveCTELimits,
+	name string, aliases []string, anchor, recursive RecursiveCTETerm,
+	union RecursiveUnionMode, materialization RecursiveCTEMaterialization, limits RecursiveCTELimits,
 ) (*RecursiveCTEDescriptor, error) {
 	if recursiveCTETermNil(anchor) || recursiveCTETermNil(recursive) {
-		return nil, fmt.Errorf(
-			"query: recursive CTE %q has a nil prepared term: %w",
-			name, ErrRecursiveCTEConfig,
-		)
+		return nil, fmt.Errorf("query: recursive CTE %q has a nil prepared term: %w", name, ErrRecursiveCTEConfig)
 	}
 	if name == "" || !union.valid() || !materialization.valid() {
 		return nil, fmt.Errorf("query: malformed recursive CTE descriptor: %w", ErrRecursiveCTEConfig)
 	}
 	anchorColumns, recursiveColumns := anchor.RecursiveCTEColumns(), recursive.RecursiveCTEColumns()
 	if len(anchorColumns) == 0 {
-		return nil, fmt.Errorf(
-			"query: recursive CTE %q anchor has no outputs: %w",
-			name, ErrRecursiveCTEConfig,
-		)
+		return nil, fmt.Errorf("query: recursive CTE %q anchor has no outputs: %w", name, ErrRecursiveCTEConfig)
 	}
 	if len(anchorColumns) != len(recursiveColumns) {
-		return nil, &RecursiveCTEArityError{
-			Name: name, Term: "recursive", Expected: len(anchorColumns),
-			Actual: len(recursiveColumns),
-		}
+		return nil, &RecursiveCTEArityError{Name: name, Term: "recursive", Expected: len(anchorColumns), Actual: len(recursiveColumns)}
 	}
 	if len(aliases) != 0 && len(aliases) != len(anchorColumns) {
-		return nil, &RecursiveCTEArityError{
-			Name: name, Term: "aliases", Expected: len(anchorColumns), Actual: len(aliases),
-		}
+		return nil, &RecursiveCTEArityError{Name: name, Term: "aliases", Expected: len(anchorColumns), Actual: len(aliases)}
 	}
 	options, err := normalizeRecursiveFixpointOptions(RecursiveFixpointOptions{
 		Columns: len(anchorColumns), Union: union,
-		MaxIterations: limits.MaxIterations,
-		MaxRows:       limits.MaxRows, MaxBytes: limits.MaxBytes,
+		MaxIterations: limits.MaxIterations, MaxRows: limits.MaxRows, MaxBytes: limits.MaxBytes,
 	})
 	if err != nil {
-		return nil, fmt.Errorf(
-			"query: recursive CTE %q limits are invalid: %w: %w",
-			name, ErrRecursiveCTEConfig, err,
-		)
+		return nil, fmt.Errorf("query: recursive CTE %q limits are invalid: %w: %w", name, ErrRecursiveCTEConfig, err)
 	}
-	descriptor := &RecursiveCTEDescriptor{
+	headers := anchorColumns
+	if len(aliases) != 0 {
+		headers = aliases
+	}
+	return &RecursiveCTEDescriptor{
 		name: strings.Clone(name), anchor: anchor, recursive: recursive,
 		union: union, materialize: materialization, limits: options,
-		configuredMax: options.maxBytes,
-		stopAfterRows: -1,
-		columns:       make([]string, len(anchorColumns)),
-	}
-	for ordinal := range descriptor.columns {
-		header := anchorColumns[ordinal]
-		if len(aliases) != 0 {
-			header = aliases[ordinal]
-		}
-		descriptor.columns[ordinal] = strings.Clone(header)
-	}
-	return descriptor, nil
+		configuredMax: options.maxBytes, stopAfterRows: -1, columns: cloneStrings(headers),
+	}, nil
 }
 
 func recursiveCTETermNil(term RecursiveCTETerm) bool {
@@ -379,10 +338,7 @@ type RecursiveCTEArityError struct {
 }
 
 func (e *RecursiveCTEArityError) Error() string {
-	return fmt.Sprintf(
-		"query: recursive CTE %q %s has %d columns, want %d: %v",
-		e.Name, e.Term, e.Actual, e.Expected, ErrRecursiveCTEArity,
-	)
+	return fmt.Sprintf("query: recursive CTE %q %s has %d columns, want %d: %v", e.Name, e.Term, e.Actual, e.Expected, ErrRecursiveCTEArity)
 }
 
 func (e *RecursiveCTEArityError) Unwrap() error { return ErrRecursiveCTEArity }
@@ -393,10 +349,7 @@ func (e *RecursiveCTEArityError) Unwrap() error { return ErrRecursiveCTEArity }
 type RecursiveCTEReentryError struct{ Name string }
 
 func (e *RecursiveCTEReentryError) Error() string {
-	return fmt.Sprintf(
-		"query: recursive CTE %q is already evaluating (dependency cycle, re-entry, or concurrent use): %v",
-		e.Name, ErrRecursiveCTEReentry,
-	)
+	return fmt.Sprintf("query: recursive CTE %q is already evaluating (dependency cycle, re-entry, or concurrent use): %v", e.Name, ErrRecursiveCTEReentry)
 }
 
 func (e *RecursiveCTEReentryError) Unwrap() []error {
@@ -413,10 +366,7 @@ type RecursiveCTEIntermediateError struct {
 }
 
 func (e *RecursiveCTEIntermediateError) Error() string {
-	return fmt.Sprintf(
-		"query: recursive CTE %q needs %d bytes inside statement intermediate limit %d: %v",
-		e.Name, e.Bytes, e.Limit, ErrIntermediateBudget,
-	)
+	return fmt.Sprintf("query: recursive CTE %q needs %d bytes inside statement intermediate limit %d: %v", e.Name, e.Bytes, e.Limit, ErrIntermediateBudget)
 }
 
 func (e *RecursiveCTEIntermediateError) Unwrap() []error {
@@ -487,12 +437,7 @@ func (r RecursiveCTEResult) Evaluation() uint64 { return r.evaluation }
 // execute evaluates one descriptor inside an existing statement frame. The
 // caller consumes reference-local results before the next execute and calls
 // releaseExecution when the owning statement execution ends.
-func (r *RecursiveCTERuntime) execute(
-	descriptor *RecursiveCTEDescriptor,
-	anchorSource Source,
-	frame *statementFrame,
-	options ExecOptions,
-) (result RecursiveCTEResult, err error) {
+func (r *RecursiveCTERuntime) execute(descriptor *RecursiveCTEDescriptor, anchorSource Source, frame *statementFrame, options ExecOptions) (result RecursiveCTEResult, err error) {
 	if r == nil || descriptor == nil || frame == nil {
 		return RecursiveCTEResult{}, fmt.Errorf("query: nil recursive CTE runtime input: %w", ErrRecursiveCTEConfig)
 	}
@@ -502,16 +447,10 @@ func (r *RecursiveCTERuntime) execute(
 	defer r.running.Store(false)
 
 	if r.frame != nil && r.frame != frame {
-		return RecursiveCTEResult{}, fmt.Errorf(
-			"query: recursive CTE runtime still belongs to another execution frame: %w",
-			ErrRecursiveCTEConfig,
-		)
+		return RecursiveCTEResult{}, fmt.Errorf("query: recursive CTE runtime still belongs to another execution frame: %w", ErrRecursiveCTEConfig)
 	}
 	if r.state == recursiveCTEReady && r.descriptor != descriptor {
-		return RecursiveCTEResult{}, fmt.Errorf(
-			"query: recursive CTE runtime is bound to %q, not %q: %w",
-			r.descriptor.name, descriptor.name, ErrRecursiveCTEConfig,
-		)
+		return RecursiveCTEResult{}, fmt.Errorf("query: recursive CTE runtime is bound to %q, not %q: %w", r.descriptor.name, descriptor.name, ErrRecursiveCTEConfig)
 	}
 	if r.state == recursiveCTEReady && descriptor.materialize == RecursiveCTEShared {
 		if err := options.Cancel.err(); err != nil {
@@ -520,34 +459,24 @@ func (r *RecursiveCTERuntime) execute(
 		return r.currentResult(), nil
 	}
 	r.resetExecution(frame)
-	r.descriptor = descriptor
-	r.frame = frame
+	r.descriptor, r.frame = descriptor, frame
 	r.evaluations++
-
 	r.program = recursiveCTEProgram{
 		runtime: r, descriptor: descriptor, anchorSource: anchorSource,
 		frame: frame, options: options, configuredMax: descriptor.configuredMax,
 	}
 	fixpointOptions := RecursiveFixpointOptions{
 		Columns: descriptor.limits.columns, Union: descriptor.union,
-		MaxIterations: descriptor.limits.maxIterations,
-		MaxRows:       descriptor.limits.maxRows,
-		MaxBytes:      descriptor.limits.maxBytes,
-		Cancel:        options.Cancel,
+		MaxIterations: descriptor.limits.maxIterations, MaxRows: descriptor.limits.maxRows,
+		MaxBytes: descriptor.limits.maxBytes, Cancel: options.Cancel,
 	}
 	fixpoint, runErr := r.fixpoint.run(&r.program, fixpointOptions, descriptor.stopAfterRows)
 	if runErr != nil {
-		frameLimited := r.program.frameLimited
-		frameBaseBytes := r.program.frameBaseBytes
+		frameLimited, frameBaseBytes := r.program.frameLimited, r.program.frameBaseBytes
 		r.abortExecution(frame)
-		if byteErr := new(RecursiveByteBudgetError); errors.As(runErr, &byteErr) &&
-			frameLimited {
+		if byteErr := new(RecursiveByteBudgetError); errors.As(runErr, &byteErr) && frameLimited {
 			return RecursiveCTEResult{}, &RecursiveCTEIntermediateError{
-				Name: descriptor.name,
-				Bytes: saturatedBytes(
-					frameBaseBytes, byteErr.Bytes,
-				),
-				Limit: frame.intermediate.limit,
+				Name: descriptor.name, Bytes: saturatedBytes(frameBaseBytes, byteErr.Bytes), Limit: frame.intermediate.limit,
 			}
 		}
 		return RecursiveCTEResult{}, runErr
@@ -622,12 +551,7 @@ func (p *recursiveCTEProgram) Step(delta RecursiveDelta, out *RecursiveAppender)
 	)
 }
 
-func (p *recursiveCTEProgram) runTerm(
-	term RecursiveCTETerm,
-	exec *Exec,
-	input RecursiveCTETermInput,
-	out *RecursiveAppender,
-) (err error) {
+func (p *recursiveCTEProgram) runTerm(term RecursiveCTETerm, exec *Exec, input RecursiveCTETermInput, out *RecursiveAppender) (err error) {
 	if err := p.options.Cancel.err(); err != nil {
 		return err
 	}
@@ -636,23 +560,11 @@ func (p *recursiveCTEProgram) runTerm(
 	exec.Options.ResultRows = -1
 	remaining := p.frame.intermediate.remaining()
 	if remaining == 0 {
-		return &IntermediateBudgetError{
-			Resource: "recursive CTE term result",
-			Bytes:    saturatedBytes(p.frame.intermediate.used, 1),
-			Limit:    p.frame.intermediate.limit,
-		}
+		return &IntermediateBudgetError{Resource: "recursive CTE term result", Bytes: saturatedBytes(p.frame.intermediate.used, 1), Limit: p.frame.intermediate.limit}
 	}
 	exec.Options.ResultBytes = remaining
 	if err := term.RunRecursiveCTETerm(exec, input); err != nil {
-		var resultErr *ResultBudgetError
-		if remaining >= 0 && errors.As(err, &resultErr) && resultErr.ByteLimit == remaining {
-			return &IntermediateBudgetError{
-				Resource: "recursive CTE term result",
-				Bytes:    saturatedBytes(p.frame.intermediate.used, resultErr.Bytes),
-				Limit:    p.frame.intermediate.limit,
-			}
-		}
-		return err
+		return translateSetIntermediateError(err, p.frame, remaining, "recursive CTE term result")
 	}
 	resultBytes, validateErr := exec.validateRecursiveCTETermResult(len(p.descriptor.columns), p.descriptor.name, p.options.Cancel)
 	if validateErr != nil {
@@ -667,7 +579,6 @@ func (p *recursiveCTEProgram) runTerm(
 		p.frame.intermediate.release(resultBytes)
 		exec.clearBorrowedViews()
 	}()
-
 	columns := len(p.descriptor.columns)
 	if cap(p.runtime.row) < columns {
 		p.runtime.row = make([]Cell, columns)
@@ -681,10 +592,7 @@ func (p *recursiveCTEProgram) runTerm(
 		}
 		for column := 0; column < columns; column++ {
 			if row >= len(exec.Result.Columns[column].Cells) {
-				return &RecursiveCTEArityError{
-					Name: p.descriptor.name, Term: "execution column", Expected: exec.Result.RowCount,
-					Actual: len(exec.Result.Columns[column].Cells),
-				}
+				return &RecursiveCTEArityError{Name: p.descriptor.name, Term: "execution column", Expected: exec.Result.RowCount, Actual: len(exec.Result.Columns[column].Cells)}
 			}
 			p.runtime.row[column] = exec.Result.Columns[column].Cells[row]
 		}
@@ -695,41 +603,25 @@ func (p *recursiveCTEProgram) runTerm(
 	return p.runtime.syncFixpointCharge(p.frame)
 }
 
-func (exec *Exec) validateRecursiveCTETermResult(
-	columns int,
-	name string,
-	cancel *CancelFlag,
-) (int64, error) {
+func (exec *Exec) validateRecursiveCTETermResult(columns int, name string, cancel *CancelFlag) (int64, error) {
 	if exec == nil || exec.Result.RowCount < 0 {
-		return 0, fmt.Errorf(
-			"query: recursive CTE %q returned a negative row count: %w",
-			name, ErrRecursiveCTEConfig,
-		)
+		return 0, fmt.Errorf("query: recursive CTE %q returned a negative row count: %w", name, ErrRecursiveCTEConfig)
 	}
 	if len(exec.Result.Columns) != columns {
-		return 0, &RecursiveCTEArityError{
-			Name: name, Term: "execution", Expected: columns,
-			Actual: len(exec.Result.Columns),
-		}
+		return 0, &RecursiveCTEArityError{Name: name, Term: "execution", Expected: columns, Actual: len(exec.Result.Columns)}
 	}
 	payload := int64(0)
 	for column := 0; column < columns; column++ {
 		cells := exec.Result.Columns[column].Cells
 		if len(cells) != exec.Result.RowCount {
-			return 0, &RecursiveCTEArityError{
-				Name: name, Term: "execution column", Expected: exec.Result.RowCount,
-				Actual: len(cells),
-			}
+			return 0, &RecursiveCTEArityError{Name: name, Term: "execution column", Expected: exec.Result.RowCount, Actual: len(cells)}
 		}
 		for row := range cells {
 			if err := cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
 			if cells[row].kind < TypeNull || cells[row].kind > TypeJSON {
-				return 0, fmt.Errorf(
-					"query: recursive CTE %q returned invalid cell type %d: %w",
-					name, cells[row].kind, ErrRecursiveCTEConfig,
-				)
+				return 0, fmt.Errorf("query: recursive CTE %q returned invalid cell type %d: %w", name, cells[row].kind, ErrRecursiveCTEConfig)
 			}
 			payload = saturatedBytes(payload, resultCellPayloadBytes(cells[row]))
 			if payload == math.MaxInt64 {
@@ -737,17 +629,12 @@ func (exec *Exec) validateRecursiveCTETermResult(
 			}
 		}
 	}
-	required, err := exec.Result.checkResultBudget(
-		columns, exec.Result.RowCount, payload,
-	)
+	required, err := exec.Result.checkResultBudget(columns, exec.Result.RowCount, payload)
 	if err != nil {
 		return 0, err
 	}
 	if required != exec.Result.resultBytesUsed {
-		return 0, fmt.Errorf(
-			"query: recursive CTE %q term reported %d result bytes, measured %d: %w",
-			name, exec.Result.resultBytesUsed, required, ErrRecursiveCTEConfig,
-		)
+		return 0, fmt.Errorf("query: recursive CTE %q term reported %d result bytes, measured %d: %w", name, exec.Result.resultBytesUsed, required, ErrRecursiveCTEConfig)
 	}
 	return required, cancel.err()
 }
@@ -794,20 +681,11 @@ func (r *RecursiveCTERuntime) syncFixpointCharge(frame *statementFrame) error {
 	return nil
 }
 
-func (r *RecursiveCTERuntime) bindDelta(
-	delta RecursiveDelta,
-	frame *statementFrame,
-	cancel *CancelFlag,
-) (int64, error) {
+func (r *RecursiveCTERuntime) bindDelta(delta RecursiveDelta, frame *statementFrame, cancel *CancelFlag) (int64, error) {
 	return r.bindRecursiveView(delta.view, &r.delta, frame, cancel, "recursive CTE delta view")
 }
 
-func addSpoolCellPayload(
-	payload *int64,
-	cell Cell,
-	cancel *CancelFlag,
-	overflowErr error,
-) error {
+func addSpoolCellPayload(payload *int64, cell Cell, cancel *CancelFlag, overflowErr error) error {
 	bytes, err := relationCellOwnedBytesCancelable(cell, cancel)
 	if err != nil {
 		return err
@@ -825,16 +703,7 @@ func abortSpoolReservation(dst *relationSpool, frame *statementFrame, charge int
 	frame.intermediate.release(charge)
 }
 
-func beginBudgetedSpool(
-	destination *relationSpool,
-	frame *statementFrame,
-	cancel *CancelFlag,
-	rows, columns int,
-	payload int64,
-	resource string,
-	checkCancel bool,
-	overflowErr error,
-) (int64, error) {
+func beginBudgetedSpool(destination *relationSpool, frame *statementFrame, cancel *CancelFlag, rows, columns int, payload int64, resource string, checkCancel bool, overflowErr error) (int64, error) {
 	destination.reset()
 	charge := relationSpoolRetainedBytes(rows, columns, payload)
 	if charge == math.MaxInt64 {
@@ -856,13 +725,7 @@ func beginBudgetedSpool(
 	return charge, nil
 }
 
-func (r *RecursiveCTERuntime) bindRecursiveView(
-	view recursiveView,
-	destination *relationSpool,
-	frame *statementFrame,
-	cancel *CancelFlag,
-	resource string,
-) (charge int64, err error) {
+func (r *RecursiveCTERuntime) bindRecursiveView(view recursiveView, destination *relationSpool, frame *statementFrame, cancel *CancelFlag, resource string) (charge int64, err error) {
 	columns := view.columns()
 	charge, err = beginBudgetedSpool(destination, frame, cancel, view.rows, columns, 0, resource, false, ErrRecursiveSize)
 	if err != nil {

@@ -32,11 +32,8 @@ type RecursiveCTEStatementParameterError struct {
 }
 
 func (e *RecursiveCTEStatementParameterError) Error() string {
-	return fmt.Sprintf(
-		"query: recursive statement term placeholder range [%d,%d) is outside %d bound values: %v",
-		e.ParamBase, saturatedIntAdd(e.ParamBase, e.Params), e.Bound,
-		ErrRecursiveCTEStatement,
-	)
+	return fmt.Sprintf("query: recursive statement term placeholder range [%d,%d) is outside %d bound values: %v",
+		e.ParamBase, saturatedIntAdd(e.ParamBase, e.Params), e.Bound, ErrRecursiveCTEStatement)
 }
 
 func (e *RecursiveCTEStatementParameterError) Unwrap() []error {
@@ -77,59 +74,37 @@ type RecursiveCTEStatementTerm struct {
 
 // PrepareRecursiveCTETerm validates and snapshots one Statement term.
 // It does not parse SQL and does not imply WITH RECURSIVE grammar support.
-func (statement *Statement) PrepareRecursiveCTETerm(
-	options RecursiveCTEStatementTermOptions,
-) (*RecursiveCTEStatementTerm, error) {
+func (statement *Statement) PrepareRecursiveCTETerm(options RecursiveCTEStatementTermOptions) (*RecursiveCTEStatementTerm, error) {
 	if statement == nil || len(statement.Columns()) == 0 || options.ParamBase < 0 {
-		return nil, fmt.Errorf(
-			"query: recursive statement term has an invalid statement or ParamBase: %w",
-			ErrRecursiveCTEStatement,
-		)
+		return nil, fmt.Errorf("query: recursive statement term has an invalid statement or ParamBase: %w", ErrRecursiveCTEStatement)
 	}
 	params := statement.NumParams()
 	if options.ParamBase > math.MaxInt-params {
-		return nil, &RecursiveCTEStatementParameterError{
-			ParamBase: options.ParamBase, Params: params, Bound: -1,
-		}
+		return nil, &RecursiveCTEStatementParameterError{ParamBase: options.ParamBase, Params: params, Bound: -1}
 	}
 	term := &RecursiveCTEStatementTerm{
-		statement: statement,
-		relation:  strings.Clone(options.RecursiveRelation),
-		paramBase: options.ParamBase,
-		current:   -1,
-		names:     make([]string, len(statement.Columns())),
-	}
-	for ordinal, name := range statement.Columns() {
-		term.names[ordinal] = strings.Clone(name)
+		statement: statement, relation: strings.Clone(options.RecursiveRelation),
+		paramBase: options.ParamBase, current: -1, names: cloneStrings(statement.Columns()),
 	}
 	if term.relation == "" {
 		return term, nil
 	}
-	catalog := statement.cteCatalog()
 	matches := 0
-	if catalog != nil {
+	if catalog := statement.cteCatalog(); catalog != nil {
 		for _, definition := range catalog.defs {
-			if definition == nil || definition.definition == nil ||
-				definition.definition.Name != term.relation {
-				continue
+			if definition != nil && definition.definition != nil && definition.definition.Name == term.relation {
+				term.target = definition
+				matches++
 			}
-			term.target = definition
-			matches++
 		}
 	}
 	if matches != 1 || term.target == nil || term.target.references == 0 {
 		term.Release()
-		return nil, fmt.Errorf(
-			"query: recursive relation %q resolves to %d referenced prepared CTE definitions: %w",
-			options.RecursiveRelation, matches, ErrRecursiveCTEStatement,
-		)
+		return nil, fmt.Errorf("query: recursive relation %q resolves to %d referenced prepared CTE definitions: %w", options.RecursiveRelation, matches, ErrRecursiveCTEStatement)
 	}
 	if term.target.recursiveOwner != nil {
 		term.Release()
-		return nil, fmt.Errorf(
-			"query: recursive relation %q already has a prepared adapter: %w",
-			options.RecursiveRelation, ErrRecursiveCTEStatement,
-		)
+		return nil, fmt.Errorf("query: recursive relation %q already has a prepared adapter: %w", options.RecursiveRelation, ErrRecursiveCTEStatement)
 	}
 	// A target with exactly one direct passthrough reference may already have
 	// compiled that reference away. Mark ownership first, then rebuild the
@@ -155,10 +130,7 @@ func (t *RecursiveCTEStatementTerm) RecursiveCTEColumns() []string {
 	return t.names[:len(t.names):len(t.names)]
 }
 
-func (t *RecursiveCTEStatementTerm) begin(
-	frame *statementFrame,
-	recursiveColumns []string,
-) error {
+func (t *RecursiveCTEStatementTerm) begin(frame *statementFrame, recursiveColumns []string) error {
 	if t == nil || t.statement == nil || frame == nil {
 		return fmt.Errorf("query: nil recursive statement term execution: %w", ErrRecursiveCTEStatement)
 	}
@@ -172,26 +144,16 @@ func (t *RecursiveCTEStatementTerm) begin(
 		}
 	}()
 	params := t.statement.NumParams()
-	if t.paramBase < 0 || t.paramBase > len(frame.args) ||
-		params > len(frame.args)-t.paramBase {
-		return &RecursiveCTEStatementParameterError{
-			ParamBase: t.paramBase, Params: params, Bound: len(frame.args),
-		}
+	if t.paramBase < 0 || t.paramBase > len(frame.args) || params > len(frame.args)-t.paramBase {
+		return &RecursiveCTEStatementParameterError{ParamBase: t.paramBase, Params: params, Bound: len(frame.args)}
 	}
 	if t.target != nil {
 		if len(t.target.names) != len(recursiveColumns) {
-			return &RecursiveCTEArityError{
-				Name: t.relation, Term: "recursive relation",
-				Expected: len(recursiveColumns), Actual: len(t.target.names),
-			}
+			return &RecursiveCTEArityError{Name: t.relation, Term: "recursive relation", Expected: len(recursiveColumns), Actual: len(t.target.names)}
 		}
 		for ordinal := range recursiveColumns {
 			if t.target.names[ordinal] != recursiveColumns[ordinal] {
-				return fmt.Errorf(
-					"query: recursive relation %q column %d is %q, want %q: %w",
-					t.relation, ordinal, t.target.names[ordinal],
-					recursiveColumns[ordinal], ErrRecursiveCTEStatement,
-				)
+				return fmt.Errorf("query: recursive relation %q column %d is %q, want %q: %w", t.relation, ordinal, t.target.names[ordinal], recursiveColumns[ordinal], ErrRecursiveCTEStatement)
 			}
 		}
 	}
@@ -212,17 +174,9 @@ func (t *RecursiveCTEStatementTerm) end() {
 // lowering calls. It installs the one existing statement frame on each adapter
 // for exactly the synchronous fixpoint execution, then delegates every
 // publication and materialization policy to RecursiveCTERuntime.execute.
-func (r *RecursiveCTERuntime) executeStatementTerms(
-	descriptor *RecursiveCTEDescriptor,
-	base Source,
-	frame *statementFrame,
-	options ExecOptions,
-) (RecursiveCTEResult, error) {
+func (r *RecursiveCTERuntime) executeStatementTerms(descriptor *RecursiveCTEDescriptor, base Source, frame *statementFrame, options ExecOptions) (RecursiveCTEResult, error) {
 	if descriptor == nil {
-		return RecursiveCTEResult{}, fmt.Errorf(
-			"query: nil recursive Statement descriptor: %w",
-			ErrRecursiveCTEStatement,
-		)
+		return RecursiveCTEResult{}, fmt.Errorf("query: nil recursive Statement descriptor: %w", ErrRecursiveCTEStatement)
 	}
 	anchor, _ := descriptor.anchor.(*RecursiveCTEStatementTerm)
 	recursive, _ := descriptor.recursive.(*RecursiveCTEStatementTerm)
@@ -241,35 +195,21 @@ func (r *RecursiveCTERuntime) executeStatementTerms(
 	return r.execute(descriptor, base, frame, options)
 }
 
-func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(
-	exec *Exec,
-	input RecursiveCTETermInput,
-) (err error) {
-	if t == nil || t.statement == nil || exec == nil ||
-		!t.active.Load() || t.frame == nil {
-		return fmt.Errorf(
-			"query: recursive Statement term ran outside its statement frame: %w",
-			ErrRecursiveCTEStatement,
-		)
+func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(exec *Exec, input RecursiveCTETermInput) (err error) {
+	if t == nil || t.statement == nil || exec == nil || !t.active.Load() || t.frame == nil {
+		return fmt.Errorf("query: recursive Statement term ran outside its statement frame: %w", ErrRecursiveCTEStatement)
 	}
 	if err := exec.Options.Cancel.err(); err != nil {
 		return err
 	}
 	if t.target == nil && input.Delta.Valid() {
-		return fmt.Errorf(
-			"query: anchor Statement term received a recursive delta: %w",
-			ErrRecursiveCTEStatement,
-		)
+		return fmt.Errorf("query: anchor Statement term received a recursive delta: %w", ErrRecursiveCTEStatement)
 	}
 	if t.target != nil && !input.Delta.Valid() {
-		return fmt.Errorf(
-			"query: recursive Statement term %q has no delta: %w",
-			t.relation, ErrRecursiveCTEStatement,
-		)
+		return fmt.Errorf("query: recursive Statement term %q has no delta: %w", t.relation, ErrRecursiveCTEStatement)
 	}
 	frame := t.frame
-	params := t.statement.NumParams()
-	args := frame.args[t.paramBase : t.paramBase+params]
+	args := frame.args[t.paramBase : t.paramBase+t.statement.NumParams()]
 	// Separately prepared terms number nested CTE and subquery placeholders
 	// from zero. Rebase only the borrowed argument view for this synchronous
 	// invocation; the budget account and frame identity remain the owner's one
@@ -281,11 +221,7 @@ func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(
 		if t.target.recursiveBinding != nil {
 			return &RecursiveCTEReentryError{Name: t.relation}
 		}
-		t.binding = statementRecursiveBinding{
-			relation: input.Delta.relation,
-			frame:    frame,
-			name:     t.relation,
-		}
+		t.binding = statementRecursiveBinding{relation: input.Delta.relation, frame: frame, name: t.relation}
 		t.target.recursiveBinding = &t.binding
 	}
 	defer func() {
@@ -301,9 +237,7 @@ func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(
 			exec.clearBorrowedViews()
 		}
 	}()
-	cursor, err := t.statement.runIntoFrame(
-		exec, input.Base, args, frame, "recursive CTE Statement term result",
-	)
+	cursor, err := t.statement.runIntoFrame(exec, input.Base, args, frame, "recursive CTE Statement term result")
 	if err != nil {
 		return err
 	}
@@ -313,35 +247,20 @@ func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(
 	return t.ownResult(exec, cursor, exec.Options.Cancel)
 }
 
-func (t *RecursiveCTEStatementTerm) coerceResult(
-	result *Result,
-	cancel *CancelFlag,
-) error {
+func (t *RecursiveCTEStatementTerm) coerceResult(result *Result, cancel *CancelFlag) error {
 	if t == nil {
 		return nil
 	}
-	return coerceUnionResultColumns(
-		result, t.coercions, &t.coerceArena, cancel,
-		"recursive UNION boolean coercion", "recursive UNION text coercion",
-		ErrRecursiveCTEStatement, false,
-	)
+	return coerceUnionResultColumns(result, t.coercions, &t.coerceArena, cancel,
+		"recursive UNION boolean coercion", "recursive UNION text coercion", ErrRecursiveCTEStatement, false)
 }
 
-func (t *RecursiveCTEStatementTerm) ownResult(
-	exec *Exec,
-	cursor Cursor,
-	cancel *CancelFlag,
-) (err error) {
+func (t *RecursiveCTEStatementTerm) ownResult(exec *Exec, cursor Cursor, cancel *CancelFlag) (err error) {
 	columns := len(t.names)
 	if len(exec.Result.Columns) != columns {
-		return &RecursiveCTEArityError{
-			Name: t.relation, Term: "Statement result",
-			Expected: columns, Actual: len(exec.Result.Columns),
-		}
+		return &RecursiveCTEArityError{Name: t.relation, Term: "Statement result", Expected: columns, Actual: len(exec.Result.Columns)}
 	}
-	rows := 0
-	payload := int64(0)
-	copyBytes := int64(0)
+	rows, payload, copyBytes := 0, int64(0), int64(0)
 	for {
 		next, nextErr := cursor.NextWithCancel(cancel)
 		if nextErr != nil {
@@ -402,10 +321,7 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 		write++
 	}
 	if write != rows || data.len() != need {
-		return fmt.Errorf(
-			"query: recursive Statement result changed during publication: %w",
-			ErrRecursiveCTEStatement,
-		)
+		return fmt.Errorf("query: recursive Statement result changed during publication: %w", ErrRecursiveCTEStatement)
 	}
 	for column := range exec.Result.Columns {
 		cells := exec.Result.Columns[column].Cells
@@ -466,18 +382,9 @@ type statementRecursiveBinding struct {
 	name     string
 }
 
-func (b *statementRecursiveBinding) materializeInto(
-	destination *relationSpool,
-	frame *statementFrame,
-	cancel *CancelFlag,
-	resource string,
-) (charge int64, err error) {
-	if b == nil || b.relation == nil || destination == nil || frame == nil ||
-		b.frame != frame {
-		return 0, fmt.Errorf(
-			"query: recursive relation %q is outside its statement frame: %w",
-			b.name, ErrRecursiveCTEStatement,
-		)
+func (b *statementRecursiveBinding) materializeInto(destination *relationSpool, frame *statementFrame, cancel *CancelFlag, resource string) (charge int64, err error) {
+	if b == nil || b.relation == nil || destination == nil || frame == nil || b.frame != frame {
+		return 0, fmt.Errorf("query: recursive relation %q is outside its statement frame: %w", b.name, ErrRecursiveCTEStatement)
 	}
 	source := b.relation
 	rows, columns := source.rows, len(source.columns)
