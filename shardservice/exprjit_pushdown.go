@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibecodec/codec"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
@@ -21,7 +22,11 @@ const (
 	pjaCRCLen    = 4
 
 	pjaFlagUCT1 uint8 = 1 << 0
+
+	defaultPushdownHashCap = 4096
 )
+
+var defaultPushdownHTPool = exprjit.NewOffHeapHashTablePool(nil, defaultPushdownHashCap, 0)
 
 var (
 	// ErrPartialAggCorrupt reports a magic, version, flag, CRC32C, or bounds error.
@@ -84,25 +89,28 @@ type MergedPartialAgg struct {
 
 // ShardExprJITExecutor executes verified portable EJI1 IR frames directly over
 // shard columnar views using a bounded exprjit.CodeCache (native ARM64/AMD64
-// JIT with portable fallback). Zero background goroutines, zero unsafe, zero
-// heap allocations on warm ExecuteIRInto calls.
+// JIT with portable fallback). Grouped hash tables live off-heap via
+// exprjit.OffHeapHashTable (backed by vibemem + memlife.Pool). Zero background
+// goroutines, zero unsafe, zero heap allocations on warm ExecuteIRInto calls.
 //
 // Not safe for concurrent use without external synchronization.
 type ShardExprJITExecutor struct {
-	cache  *exprjit.CodeCache
-	lastFP uint64
-	lastCP *exprjit.CompiledProgram
-	hasCP  bool
+	cache     *exprjit.CodeCache
+	lastFP    uint64
+	lastCP    *exprjit.CompiledProgram
+	hasCP     bool
+	lastProg  exprjit.Program
+	lastNodes [exprjit.MaxOps]exprjit.Node
+	lastAggs  [exprjit.MaxAggs]exprjit.AggSpec
 
 	irNodes [exprjit.MaxOps]exprjit.Node
+	irAggs  [exprjit.MaxAggs]exprjit.AggSpec
 	in      exprjit.EvalInput
 
-	hashKeys   []int64
-	hashSums   []int64
-	hashCounts []uint64
+	htPool     *memlife.Pool[exprjit.OffHeapHashTable]
+	hashTable  *exprjit.OffHeapHashTable
 	gKeys      []int64
 	gSums      []int64
-	gCountsU64 []uint64
 	gCountsI64 []int64
 	bitmaskBuf []uint64
 
@@ -111,40 +119,133 @@ type ShardExprJITExecutor struct {
 	uctScratch codec.UnifiedTableScratch
 }
 
-// NewShardExprJITExecutor constructs an executor with a bounded code cache and
-// preallocated scratch slices (default hash table capacity 4,096 slots).
+// NewShardExprJITExecutor constructs an executor with a bounded code cache,
+// a memlife.Pool-backed off-heap hash table (capacity 4,096 slots), and
+// preallocated encoding scratch slices.
 func NewShardExprJITExecutor(codeCacheBytes int) *ShardExprJITExecutor {
 	if codeCacheBytes <= 0 {
 		codeCacheBytes = exprjit.DefaultCodeCacheBytes
 	}
-	const initHashCap = 4096
 	return &ShardExprJITExecutor{
 		cache:      exprjit.NewCodeCache(codeCacheBytes),
-		hashKeys:   make([]int64, initHashCap),
-		hashSums:   make([]int64, initHashCap),
-		hashCounts: make([]uint64, initHashCap),
-		gKeys:      make([]int64, 0, initHashCap),
-		gSums:      make([]int64, 0, initHashCap),
-		gCountsU64: make([]uint64, 0, initHashCap),
-		gCountsI64: make([]int64, 0, initHashCap),
+		htPool:     defaultPushdownHTPool,
+		gKeys:      make([]int64, 0, defaultPushdownHashCap),
+		gSums:      make([]int64, 0, defaultPushdownHashCap),
+		gCountsI64: make([]int64, 0, defaultPushdownHashCap),
 	}
 }
 
-// Close releases cached native code handles and closes the CodeCache.
+// Close releases cached native code handles, returns or releases any off-heap
+// hash table, and closes the CodeCache.
 func (e *ShardExprJITExecutor) Close() error {
 	if e == nil {
 		return nil
+	}
+	e.clearHashBindings()
+	if e.hashTable != nil {
+		if e.htPool != nil {
+			e.htPool.Put(e.hashTable)
+		} else {
+			e.hashTable.Release()
+		}
+		e.hashTable = nil
 	}
 	if e.lastCP != nil {
 		e.lastCP.Release()
 		e.lastCP = nil
 		e.hasCP = false
 		e.lastFP = 0
+		e.lastProg = exprjit.Program{}
 	}
 	if e.cache != nil {
 		return e.cache.Close()
 	}
 	return nil
+}
+
+func (e *ShardExprJITExecutor) acquireHashTable() *exprjit.OffHeapHashTable {
+	if e.hashTable != nil && e.hashTable.Cap() > 0 {
+		return e.hashTable
+	}
+	if e.htPool == nil {
+		e.htPool = defaultPushdownHTPool
+	}
+	ht := e.htPool.Get()
+	if ht == nil || ht.Cap() == 0 {
+		return nil
+	}
+	e.hashTable = ht
+	return ht
+}
+
+func (e *ShardExprJITExecutor) clearHashBindings() {
+	e.in.HashKeys = nil
+	e.in.HashSums = nil
+	e.in.HashCounts = nil
+	e.in.HashTouched = nil
+}
+
+func (e *ShardExprJITExecutor) releaseHashScratch(ht *exprjit.OffHeapHashTable, res *exprjit.EvalResult, clearAll bool) {
+	if ht != nil {
+		if !clearAll && res.HashTouchedLen > 0 && res.HashTouchedLen <= uint64(len(ht.Touched)) && res.HashTouchedLen >= res.HashGroups {
+			ht.ClearTouched(res.HashTouchedLen)
+		} else {
+			ht.ClearAll()
+		}
+	}
+	e.clearHashBindings()
+}
+
+func (e *ShardExprJITExecutor) encodeHashGroupBody(dst []byte, ht *exprjit.OffHeapHashTable, res *exprjit.EvalResult) ([]byte, int, bool) {
+	e.gKeys = e.gKeys[:0]
+	e.gSums = e.gSums[:0]
+	e.gCountsI64 = e.gCountsI64[:0]
+	if res.HashTouchedLen > 0 && res.HashTouchedLen <= uint64(len(ht.Touched)) && res.HashTouchedLen >= res.HashGroups {
+		for _, slot := range ht.Touched[:res.HashTouchedLen] {
+			if uint64(slot) >= uint64(len(ht.Counts)) {
+				continue
+			}
+			cnt := ht.Counts[slot]
+			if cnt == 0 {
+				continue
+			}
+			e.gKeys = append(e.gKeys, ht.Keys[slot])
+			e.gSums = append(e.gSums, ht.Sums[slot])
+			e.gCountsI64 = append(e.gCountsI64, int64(cnt))
+		}
+	} else {
+		for i, cnt := range ht.Counts {
+			if cnt == 0 {
+				continue
+			}
+			e.gKeys = append(e.gKeys, ht.Keys[i])
+			e.gSums = append(e.gSums, ht.Sums[i])
+			e.gCountsI64 = append(e.gCountsI64, int64(cnt))
+		}
+	}
+	gc := len(e.gKeys)
+	rawLen := 4 + gc*24
+	usedUCT1 := false
+	if gc >= 16 {
+		e.uctCols[0] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gKeys}
+		e.uctCols[1] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gSums}
+		e.uctCols[2] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gCountsI64}
+		var uErr error
+		e.uctBuf, _, uErr = codec.EncodeUnifiedTableInto(e.uctBuf[:0], e.uctCols[:], &e.uctScratch)
+		if uErr == nil && len(e.uctBuf) < rawLen {
+			usedUCT1 = true
+			dst = append(dst, e.uctBuf...)
+		}
+	}
+	if !usedUCT1 {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(gc))
+		for i := range gc {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(e.gKeys[i]))
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(e.gSums[i]))
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(e.gCountsI64[i]))
+		}
+	}
+	return dst, gc, usedUCT1
 }
 
 func growPJA(dst []byte, need int) []byte {
@@ -164,7 +265,7 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	if e == nil || view == nil || view.RowCount < 0 {
 		return dst[:0], PartialAggStats{}, ErrPartialAggCorrupt
 	}
-	vp, err := exprjit.DecodeIRFrameInto(irFrame, e.irNodes[:])
+	vp, err := exprjit.DecodeIRFrameAllInto(irFrame, e.irNodes[:], e.irAggs[:])
 	if err != nil {
 		return dst[:0], PartialAggStats{}, err
 	}
@@ -176,7 +277,7 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 		return dst[:0], PartialAggStats{}, ErrPartialAggUnsupported
 	}
 
-	if !e.hasCP || e.lastFP != vp.FP {
+	if !e.hasCP || e.lastFP != vp.FP || !e.lastProg.Equal(&vp.Program) {
 		cp, err := e.cache.Compile(&vp.Program)
 		if err != nil {
 			return dst[:0], PartialAggStats{}, err
@@ -186,6 +287,11 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 		}
 		e.lastCP = cp
 		e.lastFP = vp.FP
+		e.lastProg = vp.Program
+		n := copy(e.lastNodes[:], vp.Program.Nodes)
+		e.lastProg.Nodes = e.lastNodes[:n]
+		a := copy(e.lastAggs[:], vp.Program.Aggs)
+		e.lastProg.Aggs = e.lastAggs[:a]
 		e.hasCP = true
 	}
 
@@ -197,11 +303,16 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	e.in.Bitset = view.Bitset
 	e.in.BitsetBits = uint64(len(view.Bitset)) * 64
 
+	var ht *exprjit.OffHeapHashTable
 	if sink == exprjit.SinkHashGroupSum {
-		clear(e.hashCounts)
-		e.in.HashKeys = e.hashKeys
-		e.in.HashSums = e.hashSums
-		e.in.HashCounts = e.hashCounts
+		ht = e.acquireHashTable()
+		if ht == nil {
+			return dst[:0], PartialAggStats{}, ErrPartialAggHashOverflow
+		}
+		e.in.HashKeys = ht.Keys
+		e.in.HashSums = ht.Sums
+		e.in.HashCounts = ht.Counts
+		e.in.HashTouched = ht.Touched
 	} else if sink == exprjit.SinkFilterBitmask {
 		words := (view.RowCount + 63) >> 6
 		e.bitmaskBuf = slices.Grow(e.bitmaskBuf[:0], words)[:words]
@@ -211,9 +322,15 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 
 	var res exprjit.EvalResult
 	if err := e.lastCP.Eval(&e.in, &res); err != nil {
+		if ht != nil {
+			e.releaseHashScratch(ht, &res, true)
+		}
 		return dst[:0], PartialAggStats{}, err
 	}
 	if res.HashOverflow {
+		if ht != nil {
+			e.releaseHashScratch(ht, &res, true)
+		}
 		return dst[:0], PartialAggStats{}, ErrPartialAggHashOverflow
 	}
 
@@ -242,42 +359,14 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(res.Min))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(res.Max))
 	case exprjit.SinkHashGroupSum:
-		e.gKeys = e.gKeys[:0]
-		e.gSums = e.gSums[:0]
-		e.gCountsI64 = e.gCountsI64[:0]
-		for i, cnt := range e.hashCounts {
-			if cnt == 0 {
-				continue
-			}
-			e.gKeys = append(e.gKeys, e.hashKeys[i])
-			e.gSums = append(e.gSums, e.hashSums[i])
-			e.gCountsI64 = append(e.gCountsI64, int64(cnt))
-		}
-		gc := len(e.gKeys)
+		var gc int
+		var usedUCT1 bool
+		dst, gc, usedUCT1 = e.encodeHashGroupBody(dst, ht, &res)
+		e.releaseHashScratch(ht, &res, false)
 		stats.GroupCount = gc
-		rawLen := 4 + gc*24
-		// Attempt UCT1 compression when non-trivial group count is present.
-		usedUCT1 := false
-		if gc >= 16 {
-			e.uctCols[0] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gKeys}
-			e.uctCols[1] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gSums}
-			e.uctCols[2] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gCountsI64}
-			var uErr error
-			e.uctBuf, _, uErr = codec.EncodeUnifiedTableInto(e.uctBuf[:0], e.uctCols[:], &e.uctScratch)
-			if uErr == nil && len(e.uctBuf) < rawLen {
-				flags |= pjaFlagUCT1
-				usedUCT1 = true
-				dst = append(dst, e.uctBuf...)
-			}
-		}
 		stats.UsedUCT1 = usedUCT1
-		if !usedUCT1 {
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(gc))
-			for i := range gc {
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(e.gKeys[i]))
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(e.gSums[i]))
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(e.gCountsI64[i]))
-			}
+		if usedUCT1 {
+			flags |= pjaFlagUCT1
 		}
 	case exprjit.SinkFilterBitmask:
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(view.RowCount))

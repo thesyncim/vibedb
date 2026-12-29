@@ -3,14 +3,18 @@ package shardservice
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibecodec/codec"
 	"github.com/thesyncim/vibedb-ext/alloctest"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibemem"
 )
 
 func makeShardedColumns(numShards, rowsPerShard int) ([]ShardColumnView, ShardColumnView) {
@@ -237,6 +241,208 @@ func TestMergePartialAggsRejectsNegativeUCT1Count(t *testing.T) {
 	binary.LittleEndian.PutUint32(frame[len(frame)-pjaCRCLen:], crc32c.Checksum(frame[:len(frame)-pjaCRCLen]))
 	if _, err := MergePartialAggs([][]byte{frame}); err != ErrPartialAggCorrupt {
 		t.Fatalf("got err=%v, want ErrPartialAggCorrupt", err)
+	}
+}
+
+func TestShardExprJITPushdownDecodeAllIntoEqualAndOffHeap(t *testing.T) {
+	shards, _ := makeShardedColumns(2, 512)
+	alloc := vibemem.New()
+	defer func() {
+		if err := alloc.Close(); err != nil {
+			t.Fatalf("vibemem Close: %v", err)
+		}
+	}()
+	pool := exprjit.NewOffHeapHashTablePool(alloc, defaultPushdownHashCap, 0)
+	exec := NewShardExprJITExecutor(exprjit.DefaultCodeCacheBytes)
+	exec.htPool = pool
+	defer func() { _ = exec.Close() }()
+
+	// 1) Multi-agg EJI1 IR decodes via DecodeIRFrameAllInto with zero allocs.
+	multiAggProg := exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.ColRef(1),
+		},
+		FilterNode: -1,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkMultiAgg,
+		Aggs: []exprjit.AggSpec{
+			{Op: exprjit.AggCount, ValueNode: -1},
+			{Op: exprjit.AggSumI64, ValueNode: 1},
+		},
+	}
+	multiIR, err := exprjit.EncodeIRFrame(nil, &multiAggProg)
+	if err != nil {
+		t.Fatalf("EncodeIRFrame(multiAgg): %v", err)
+	}
+	outBuf := make([]byte, 0, 4096)
+	if _, _, err := exec.ExecuteIRInto(outBuf[:0], multiIR, &shards[0]); !errors.Is(err, ErrPartialAggUnsupported) {
+		t.Fatalf("multiAgg err = %v, want ErrPartialAggUnsupported", err)
+	}
+	if a := alloctest.PerRun(100, func() {
+		var e error
+		outBuf, _, e = exec.ExecuteIRInto(outBuf[:0], multiIR, &shards[0])
+		if !errors.Is(e, ErrPartialAggUnsupported) {
+			panic(e)
+		}
+	}); a != 0 {
+		t.Fatalf("ExecuteIRInto(multiAgg decode) warm allocs: got %.2f, want 0", a)
+	}
+
+	// 2) Structural Program.Equal safety: even when lastFP matches, a different
+	// program must NOT hit the stale compiled handle.
+	progA := exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.ConstI64(5000),
+			exprjit.Binary(exprjit.OpLt, 0, 1),
+		},
+		FilterNode: 2,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkCount,
+	}
+	progB := exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.ConstI64(1000),
+			exprjit.Binary(exprjit.OpLt, 0, 1),
+		},
+		FilterNode: 2,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkCount,
+	}
+	irA, err := exprjit.EncodeIRFrame(nil, &progA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	irB, err := exprjit.EncodeIRFrame(nil, &progB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outBuf, _, err = exec.ExecuteIRInto(outBuf[:0], irA, &shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force a simulated fingerprint collision.
+	exec.lastFP = progB.Fingerprint()
+	outBuf, _, err = exec.ExecuteIRInto(outBuf[:0], irB, &shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedB, err := MergePartialAggs([][]byte{outBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantB uint64
+	for _, v := range shards[0].Cols[0] {
+		if v < 1000 {
+			wantB++
+		}
+	}
+	if mergedB.Count != wantB {
+		t.Fatalf("Program.Equal collision check got count=%d, want %d", mergedB.Count, wantB)
+	}
+
+	// 3) Off-heap HashGroupSum table allocation, zero-alloc warm execution,
+	// and binding cleanup.
+	grpProg := exprjit.Program{
+		NumCols: 3,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.ConstI64(2500),
+			exprjit.Binary(exprjit.OpLt, 0, 1),
+			exprjit.ColRef(1),
+		},
+		FilterNode: 2,
+		ValueNode:  3,
+		GroupCol:   2,
+		Sink:       exprjit.SinkHashGroupSum,
+	}
+	grpIR, err := exprjit.EncodeIRFrame(nil, &grpProg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outBuf, _, err = exec.ExecuteIRInto(outBuf[:0], grpIR, &shards[0])
+	if err != nil {
+		t.Fatalf("ExecuteIRInto(group): %v", err)
+	}
+	if exec.hashTable == nil {
+		t.Fatal("expected lazily acquired off-heap hash table")
+	}
+	if exec.hashTable.IsOffHeap() && alloc.Stats().LiveObjects != 1 {
+		t.Fatalf("expected 1 live vibemem object, got %+v", alloc.Stats())
+	}
+	if exec.in.HashKeys != nil || exec.in.HashSums != nil || exec.in.HashCounts != nil || exec.in.HashTouched != nil {
+		t.Fatal("expected hash slice bindings cleared after ExecuteIRInto")
+	}
+	// Warm group execute must stay zero-alloc.
+	if a := alloctest.PerRun(50, func() {
+		var e error
+		outBuf, _, e = exec.ExecuteIRInto(outBuf[:0], grpIR, &shards[0])
+		if e != nil {
+			panic(e)
+		}
+	}); a != 0 {
+		t.Fatalf("ExecuteIRInto(group) warm allocs: got %.2f, want 0", a)
+	}
+	// Repeated execution across different shards must not retain stale group sums.
+	pf0, _, err := exec.ExecuteIRInto(nil, grpIR, &shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf1, _, err := exec.ExecuteIRInto(nil, grpIR, &shards[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := MergePartialAggs([][]byte{pf1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want1 := make(map[int64]GroupAgg, 128)
+	for i := range shards[1].RowCount {
+		if shards[1].Cols[0][i] < 2500 {
+			g := shards[1].Cols[2][i]
+			p := want1[g]
+			p.Sum += shards[1].Cols[1][i]
+			p.Count++
+			want1[g] = p
+		}
+	}
+	if len(m1.Groups) != len(want1) {
+		t.Fatalf("shard1 group count=%d, want %d (shard0 frame len=%d)", len(m1.Groups), len(want1), len(pf0))
+	}
+	for k, w := range want1 {
+		if g := m1.Groups[k]; g != w {
+			t.Fatalf("shard1 group[%d]=%+v, want %+v", k, g, w)
+		}
+	}
+
+	// 4) Close returns table to pool; direct release / GC drains vibemem cleanly.
+	if err := exec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if exec.hashTable != nil {
+		t.Fatal("expected hashTable cleared after Close")
+	}
+	if err := exec.Close(); err != nil {
+		t.Fatalf("idempotent Close: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runtime.GC()
+		if st := alloc.Stats(); st.LiveObjects == 0 && st.LiveBytes == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("vibemem pool did not drain after GC: %+v", alloc.Stats())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
