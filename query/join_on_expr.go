@@ -99,58 +99,8 @@ func (p *joinOnScalarProgram) bind(owner *Statement, args []any) error {
 	if p == nil || p.bound {
 		return nil
 	}
-	r := &p.scalar
-	for i := range r.nodes {
-		node := &r.nodes[i]
-		if node.kind == statementScalarFunc {
-			if node.compiledRegex == nil {
-				node.boundRegex = r.precompileRegexFunc(node.funcName, node.funcArgs, true)
-			}
-			continue
-		}
-		if node.kind != statementScalarLiteral {
-			continue
-		}
-		if node.arrayParam {
-			var comp *compiler
-			if owner != nil {
-				comp = &owner.c
-			}
-			if err := node.bindArrayParam(comp, args, true); err != nil {
-				return err
-			}
-			continue
-		}
-		var (
-			val   any
-			known bool
-			err   error
-		)
-		if owner != nil {
-			val, known, err = owner.operand(node.operand, args)
-		} else {
-			var tmp Statement
-			val, known, err = tmp.operand(node.operand, args)
-		}
-		if err != nil {
-			return err
-		}
-		node.known = known
-		if !known {
-			node.bound = scalar{kind: kindNull}
-			continue
-		}
-		var lit literal
-		if owner != nil {
-			lit, err = owner.c.makeLiteral(val)
-		} else {
-			var tmp compiler
-			lit, err = tmp.makeLiteral(val)
-		}
-		if err != nil {
-			return err
-		}
-		node.bound = classifyLiteral(lit)
+	if err := p.scalar.bindNodes(owner, args, true); err != nil {
+		return err
 	}
 	p.bound = true
 	return nil
@@ -223,10 +173,8 @@ func (j *statementRelationJoin) evalJoinOnScalarExpr(
 		}
 		prog.rowResult.Columns[i].Cells[0] = scalarToJoinOnCell(val)
 	}
-	val, err := prog.scalar.evalCasePredicate(
-		&prog.rowResult, 0, predIdx, &prog.evalArena,
-		&prog.aggBudget, nil, nil, nil,
-	)
+	ctx := scalarEvalCtx{result: &prog.rowResult, arena: &prog.evalArena, budget: &prog.aggBudget}
+	val, err := prog.scalar.evalCasePredicate(&ctx, predIdx)
 	return true, val, err
 }
 

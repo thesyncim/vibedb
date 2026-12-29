@@ -167,10 +167,13 @@ func (t *statementTableFunction) evalRow(
 	var charge int64
 	defer func() { intermediate.release(charge) }()
 	rows := 0
+	ctx := scalarEvalCtx{
+		result: &p.rowResult, arena: &p.evalArena, budget: &p.aggBudget,
+		intermediate: intermediate, charge: &charge, cancel: cancel,
+	}
 	for k, rng := range t.args {
 		t.raws[k] = t.raws[k][:0]
-		if err := p.scalar.evalCaseRange(&p.rowResult, 0, rng, &p.evalArena,
-			&p.aggBudget, intermediate, &charge, cancel); err != nil {
+		if err := p.scalar.evalCaseRange(&ctx, rng); err != nil {
 			return 0, err
 		}
 		value := p.scalar.values[rng.root]

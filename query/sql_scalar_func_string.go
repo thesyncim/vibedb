@@ -228,51 +228,42 @@ func (r *statementScalar) evalStringFunc(
 			return statementScalarValue{value: arenaIntScalar(arena, 0)}, nil
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, int64(runeCountFast(s[:idx])+1))}, nil
-	case "reverse":
+	case "reverse", "initcap", "md5", "ascii":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		out, err := appendReverse(arena, s, intermediate, intermediateCharge)
-		if err != nil {
-			return statementScalarValue{}, err
+		switch name {
+		case "reverse":
+			out, err := appendReverse(arena, s, intermediate, intermediateCharge)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			return scalarStrVal(out), nil
+		case "initcap":
+			out, err := appendInitcap(arena, s, intermediate, intermediateCharge)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			return scalarStrVal(out), nil
+		case "md5":
+			sum := md5.Sum(byteview.Bytes(s))
+			var hexBuf [32]byte
+			hex.Encode(hexBuf[:], sum[:])
+			start := len(*arena)
+			*arena = append(*arena, hexBuf[:]...)
+			return arenaStringValue(arena, start), nil
+		default:
+			if s == "" {
+				return statementScalarValue{value: arenaIntScalar(arena, 0)}, nil
+			}
+			ch, _ := utf8.DecodeRuneInString(s)
+			return statementScalarValue{value: arenaIntScalar(arena, int64(ch))}, nil
 		}
-		return scalarStrVal(out), nil
 	case "repeat":
 		return r.evalRepeatStringFunc(name, argIdx, arena, intermediate, intermediateCharge)
 	case "lpad", "rpad":
 		return r.evalPadStringFunc(name, argIdx, argc, arena, intermediate, intermediateCharge)
-	case "initcap":
-		s, err := r.requireOneString(name, argIdx)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		out, err := appendInitcap(arena, s, intermediate, intermediateCharge)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		return scalarStrVal(out), nil
-	case "md5":
-		s, err := r.requireOneString(name, argIdx)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		sum := md5.Sum(byteview.Bytes(s))
-		var hexBuf [32]byte
-		hex.Encode(hexBuf[:], sum[:])
-		start := len(*arena)
-		*arena = append(*arena, hexBuf[:]...)
-		return arenaStringValue(arena, start), nil
-	case "ascii":
-		s, err := r.requireOneString(name, argIdx)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if s == "" {
-			return statementScalarValue{value: arenaIntScalar(arena, 0)}, nil
-		}
-		ch, _ := utf8.DecodeRuneInString(s)
-		return statementScalarValue{value: arenaIntScalar(arena, int64(ch))}, nil
 	case "chr":
 		nF, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
@@ -317,27 +308,25 @@ func (r *statementScalar) evalTrimStringFunc(name string, argIdx []int32, argc i
 		return statementScalarValue{}, err
 	}
 	if argc == 1 {
-		switch name {
-		case "ltrim":
+		if name == "ltrim" {
 			return scalarStrVal(trimLeftSpaceFast(s)), nil
-		case "rtrim":
-			return scalarStrVal(trimRightSpaceFast(s)), nil
-		default:
-			return scalarStrVal(trimRightSpaceFast(trimLeftSpaceFast(s))), nil
 		}
+		if name == "rtrim" {
+			return scalarStrVal(trimRightSpaceFast(s)), nil
+		}
+		return scalarStrVal(trimRightSpaceFast(trimLeftSpaceFast(s))), nil
 	}
 	cut, err := requireStringArg(name, r.values[argIdx[1]])
 	if err != nil {
 		return statementScalarValue{}, err
 	}
-	switch name {
-	case "ltrim":
+	if name == "ltrim" {
 		return scalarStrVal(strings.TrimLeft(s, cut)), nil
-	case "rtrim":
-		return scalarStrVal(strings.TrimRight(s, cut)), nil
-	default:
-		return scalarStrVal(strings.Trim(s, cut)), nil
 	}
+	if name == "rtrim" {
+		return scalarStrVal(strings.TrimRight(s, cut)), nil
+	}
+	return scalarStrVal(strings.Trim(s, cut)), nil
 }
 
 func (r *statementScalar) evalRepeatStringFunc(

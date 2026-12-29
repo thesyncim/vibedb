@@ -10,21 +10,21 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-func (r *statementScalar) evalCase(
-	result *Result,
-	row int,
-	node *statementScalarNode,
-	arena *[]byte,
-	budget *aggregateBudget,
-	intermediate *intermediateBudget,
-	intermediateCharge *int64,
-	cancel *CancelFlag,
-) (statementScalarValue, error) {
+type scalarEvalCtx struct {
+	result       *Result
+	row          int
+	arena        *[]byte
+	budget       *aggregateBudget
+	intermediate *intermediateBudget
+	charge       *int64
+	cancel       *CancelFlag
+}
+
+func (r *statementScalar) evalCase(ctx *scalarEvalCtx, node *statementScalarNode) (statementScalarValue, error) {
 	program := &r.cases[node.caseIndex]
 	var selector statementScalarValue
 	if program.simple {
-		if err := r.evalCaseRange(result, row, program.selector, arena, budget,
-			intermediate, intermediateCharge, cancel); err != nil {
+		if err := r.evalCaseRange(ctx, program.selector); err != nil {
 			return statementScalarValue{}, err
 		}
 		selector = r.values[program.selector.root]
@@ -39,14 +39,13 @@ func (r *statementScalar) evalCase(
 	}
 	arms := r.caseArms[program.armStart : program.armStart+program.armCount]
 	for i := range arms {
-		if err := cancel.checkpoint(i); err != nil {
+		if err := ctx.cancel.checkpoint(i); err != nil {
 			return statementScalarValue{}, err
 		}
 		arm := &arms[i]
 		matched := false
 		if program.simple {
-			if err := r.evalCaseRange(result, row, arm.match, arena, budget,
-				intermediate, intermediateCharge, cancel); err != nil {
+			if err := r.evalCaseRange(ctx, arm.match); err != nil {
 				return statementScalarValue{}, err
 			}
 			var err error
@@ -59,10 +58,7 @@ func (r *statementScalar) evalCase(
 				return statementScalarValue{}, err
 			}
 		} else {
-			truth, err := r.evalCasePredicate(
-				result, row, arm.condition, arena, budget,
-				intermediate, intermediateCharge, cancel,
-			)
+			truth, err := r.evalCasePredicate(ctx, arm.condition)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
@@ -71,8 +67,7 @@ func (r *statementScalar) evalCase(
 		if !matched {
 			continue
 		}
-		if err := r.evalCaseRange(result, row, arm.result, arena, budget,
-			intermediate, intermediateCharge, cancel); err != nil {
+		if err := r.evalCaseRange(ctx, arm.result); err != nil {
 			return statementScalarValue{}, err
 		}
 		return validateScalarCaseResult(
@@ -82,8 +77,7 @@ func (r *statementScalar) evalCase(
 	if program.fallback.root < 0 {
 		return statementScalarValue{value: scalar{kind: kindNull}}, nil
 	}
-	if err := r.evalCaseRange(result, row, program.fallback, arena, budget,
-		intermediate, intermediateCharge, cancel); err != nil {
+	if err := r.evalCaseRange(ctx, program.fallback); err != nil {
 		return statementScalarValue{}, err
 	}
 	return validateScalarCaseResult(
@@ -91,68 +85,33 @@ func (r *statementScalar) evalCase(
 	)
 }
 
-func (r *statementScalar) evalCaseRange(
-	result *Result,
-	row int,
-	program statementScalarRange,
-	arena *[]byte,
-	budget *aggregateBudget,
-	intermediate *intermediateBudget,
-	intermediateCharge *int64,
-	cancel *CancelFlag,
-) error {
+func (r *statementScalar) evalCaseRange(ctx *scalarEvalCtx, program statementScalarRange) error {
 	if program.start < 0 || program.end < program.start ||
 		program.root < program.start || program.root >= program.end {
 		return fmt.Errorf("query: malformed scalar CASE branch range")
 	}
-	return r.evalNodes(result, row, int(program.start), int(program.end), arena,
-		budget, intermediate, intermediateCharge, cancel)
+	return r.evalNodes(ctx.result, ctx.row, int(program.start), int(program.end), ctx.arena,
+		ctx.budget, ctx.intermediate, ctx.charge, ctx.cancel)
 }
 
-func (r *statementScalar) evalCasePredicate(
-	result *Result,
-	row int,
-	index int32,
-	arena *[]byte,
-	budget *aggregateBudget,
-	intermediate *intermediateBudget,
-	intermediateCharge *int64,
-	cancel *CancelFlag,
-) (tri, error) {
+func (r *statementScalar) evalCasePredicate(ctx *scalarEvalCtx, index int32) (tri, error) {
 	node := &r.predicates[index]
 	switch node.kind {
-	case sqlast.ExprAnd:
-		out := triTrue
-		for i, kid := range node.kids {
-			if err := cancel.checkpoint(i); err != nil {
-				return triFalse, err
-			}
-			value, err := r.evalCasePredicate(result, row, kid, arena, budget,
-				intermediate, intermediateCharge, cancel)
-			if err != nil {
-				return triFalse, err
-			}
-			if value == triFalse {
-				return triFalse, nil
-			}
-			if value == triUnknown {
-				out = triUnknown
-			}
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		shortCircuit, out := triFalse, triTrue
+		if node.kind == sqlast.ExprOr {
+			shortCircuit, out = triTrue, triFalse
 		}
-		return out, nil
-	case sqlast.ExprOr:
-		out := triFalse
 		for i, kid := range node.kids {
-			if err := cancel.checkpoint(i); err != nil {
+			if err := ctx.cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
-			value, err := r.evalCasePredicate(result, row, kid, arena, budget,
-				intermediate, intermediateCharge, cancel)
+			value, err := r.evalCasePredicate(ctx, kid)
 			if err != nil {
 				return triFalse, err
 			}
-			if value == triTrue {
-				return triTrue, nil
+			if value == shortCircuit {
+				return shortCircuit, nil
 			}
 			if value == triUnknown {
 				out = triUnknown
@@ -160,18 +119,17 @@ func (r *statementScalar) evalCasePredicate(
 		}
 		return out, nil
 	case sqlast.ExprNot:
-		value, err := r.evalCasePredicate(result, row, node.kids[0], arena, budget,
-			intermediate, intermediateCharge, cancel)
+		value, err := r.evalCasePredicate(ctx, node.kids[0])
 		return notTri(value), err
 	case sqlast.ExprConstant:
 		return boolTri(node.left != 0), nil
 	}
 
 	program := statementScalarRange{start: node.start, end: node.end, root: node.left}
-	if err := r.evalCaseRange(result, row, program, arena, budget,
-		intermediate, intermediateCharge, cancel); err != nil {
+	if err := r.evalCaseRange(ctx, program); err != nil {
 		return triFalse, err
 	}
+	arena := ctx.arena
 	left := r.values[node.left]
 	var value tri
 	switch node.kind {
@@ -187,22 +145,18 @@ func (r *statementScalar) evalCasePredicate(
 				value = triUnknown
 			}
 		} else {
-			hasNull := false
-			matched := false
+			hasNull, matched := false, false
 			for _, kid := range node.kids {
 				right := r.values[kid]
 				if right.value.kind == kindNull {
 					hasNull = true
 					continue
 				}
-				if node.sem != semanticJSONB {
-					if err := scalarCaseComparable(
-						left, node.leftDom, right, r.nodeDomain(kid), node.pos,
-					); err != nil {
-						return triFalse, err
-					}
+				cmp, err := r.compareCaseOperand(node, left, right, kid)
+				if err != nil {
+					return triFalse, err
 				}
-				if compareSemantic(node.sem, left.value, right.value) == 0 {
+				if cmp == 0 {
 					matched = true
 					break
 				}
@@ -217,29 +171,13 @@ func (r *statementScalar) evalCasePredicate(
 			}
 		}
 	case sqlast.ExprBetween:
-		low := r.values[node.kids[0]]
-		high := r.values[node.kids[1]]
-		ge := triUnknown
-		if left.value.kind != kindNull && low.value.kind != kindNull {
-			if node.sem != semanticJSONB {
-				if err := scalarCaseComparable(
-					left, node.leftDom, low, r.nodeDomain(node.kids[0]), node.pos,
-				); err != nil {
-					return triFalse, err
-				}
-			}
-			ge = boolTri(compareSemantic(node.sem, left.value, low.value) >= 0)
+		ge, err := r.evalCaseBound(node, left, node.kids[0], false)
+		if err != nil {
+			return triFalse, err
 		}
-		le := triUnknown
-		if left.value.kind != kindNull && high.value.kind != kindNull {
-			if node.sem != semanticJSONB {
-				if err := scalarCaseComparable(
-					left, node.leftDom, high, r.nodeDomain(node.kids[1]), node.pos,
-				); err != nil {
-					return triFalse, err
-				}
-			}
-			le = boolTri(compareSemantic(node.sem, left.value, high.value) <= 0)
+		le, err := r.evalCaseBound(node, left, node.kids[1], true)
+		if err != nil {
+			return triFalse, err
 		}
 		switch {
 		case ge == triFalse || le == triFalse:
@@ -249,29 +187,24 @@ func (r *statementScalar) evalCasePredicate(
 		default:
 			value = triUnknown
 		}
-	case sqlast.ExprLike:
+	case sqlast.ExprLike, sqlast.ExprRegex:
 		right := r.values[node.right]
 		if left.value.kind == kindNull || right.value.kind == kindNull {
 			value = triUnknown
-		} else if right.value.kind != kindString {
-			return triFalse, &ScalarTypeError{
-				Pos: node.pos, Operation: "LIKE pattern",
-				Left: valueTypeOfScalar(right.value), Right: TypeString,
-			}
-		} else if err := validateLikePattern(right.value.sval); err != nil {
-			return triFalse, fmt.Errorf("query: invalid LIKE pattern: %w", err)
-		} else {
-			value = boolTri(left.value.kind == kindString && likeMatch(right.value.sval, left.value.sval, node.insensitive))
+			break
 		}
-	case sqlast.ExprRegex:
-		right := r.values[node.right]
-		if left.value.kind == kindNull || right.value.kind == kindNull {
-			value = triUnknown
-		} else if right.value.kind != kindString {
-			return triFalse, &ScalarTypeError{
-				Pos: node.pos, Operation: "regular-expression pattern",
-				Left: valueTypeOfScalar(right.value), Right: TypeString,
+		opName := "LIKE pattern"
+		if node.kind == sqlast.ExprRegex {
+			opName = "regular-expression pattern"
+		}
+		if right.value.kind != kindString {
+			return triFalse, &ScalarTypeError{Pos: node.pos, Operation: opName, Left: valueTypeOfScalar(right.value), Right: TypeString}
+		}
+		if node.kind == sqlast.ExprLike {
+			if err := validateLikePattern(right.value.sval); err != nil {
+				return triFalse, fmt.Errorf("query: invalid LIKE pattern: %w", err)
 			}
+			value = boolTri(left.value.kind == kindString && likeMatch(right.value.sval, left.value.sval, node.insensitive))
 		} else {
 			re, err := cachedPGRegexp(right.value.sval, regexFlags(node.insensitive))
 			if err != nil {
@@ -363,37 +296,9 @@ func (r *statementScalar) evalCasePredicate(
 				raw = byteview.Bytes(left.value.sval)
 			}
 			var keysBuf [4]scalar
-			var keys []scalar
-			unknown := false
-			if len(node.kids) > 0 {
-				keys = keysBuf[:0]
-				for _, kid := range node.kids {
-					kv := r.values[kid].value
-					if kv.kind == kindNull {
-						unknown = true
-						break
-					}
-					if kv.kind != kindString {
-						return triFalse, &ScalarTypeError{
-							Pos: node.pos, Operation: "JSONB key existence",
-							Left: valueTypeOfScalar(kv), Right: TypeString,
-						}
-					}
-					keys = append(keys, kv)
-				}
-			} else {
-				kv := r.values[node.right].value
-				if kv.kind == kindNull {
-					unknown = true
-				} else if kv.kind != kindString {
-					return triFalse, &ScalarTypeError{
-						Pos: node.pos, Operation: "JSONB key existence",
-						Left: valueTypeOfScalar(kv), Right: TypeString,
-					}
-				} else {
-					keysBuf[0] = kv
-					keys = keysBuf[:1]
-				}
+			keys, unknown, err := r.evalCaseJSONKeys(node, keysBuf[:0])
+			if err != nil {
+				return triFalse, err
 			}
 			if unknown {
 				value = triUnknown
@@ -449,15 +354,52 @@ func (r *statementScalar) evalCasePredicate(
 	return value, nil
 }
 
-func scalarCaseEqual(
-	left statementScalarValue,
-	leftDomain scalarCaseDomain,
-	right statementScalarValue,
-	rightDomain scalarCaseDomain,
-	expected scalarCaseDomain,
-	pos int,
-) (bool, error) {
-	return scalarCaseEqualSemantic(semanticDefault, left, leftDomain, right, rightDomain, expected, pos)
+func (r *statementScalar) evalCaseJSONKeys(node *statementScalarPredicate, dst []scalar) ([]scalar, bool, error) {
+	if len(node.kids) == 0 {
+		kv := r.values[node.right].value
+		if kv.kind == kindNull {
+			return nil, true, nil
+		}
+		if kv.kind != kindString {
+			return nil, false, &ScalarTypeError{Pos: node.pos, Operation: "JSONB key existence", Left: valueTypeOfScalar(kv), Right: TypeString}
+		}
+		return append(dst, kv), false, nil
+	}
+	for _, kid := range node.kids {
+		kv := r.values[kid].value
+		if kv.kind == kindNull {
+			return nil, true, nil
+		}
+		if kv.kind != kindString {
+			return nil, false, &ScalarTypeError{Pos: node.pos, Operation: "JSONB key existence", Left: valueTypeOfScalar(kv), Right: TypeString}
+		}
+		dst = append(dst, kv)
+	}
+	return dst, false, nil
+}
+
+func (r *statementScalar) compareCaseOperand(node *statementScalarPredicate, left, right statementScalarValue, rightIdx int32) (int, error) {
+	if node.sem != semanticJSONB {
+		if err := scalarCaseComparable(left, node.leftDom, right, r.nodeDomain(rightIdx), node.pos); err != nil {
+			return 0, err
+		}
+	}
+	return compareSemantic(node.sem, left.value, right.value), nil
+}
+
+func (r *statementScalar) evalCaseBound(node *statementScalarPredicate, left statementScalarValue, boundIdx int32, upper bool) (tri, error) {
+	bound := r.values[boundIdx]
+	if left.value.kind == kindNull || bound.value.kind == kindNull {
+		return triUnknown, nil
+	}
+	cmp, err := r.compareCaseOperand(node, left, bound, boundIdx)
+	if err != nil {
+		return triFalse, err
+	}
+	if upper {
+		return boolTri(cmp <= 0), nil
+	}
+	return boolTri(cmp >= 0), nil
 }
 
 func scalarCaseEqualSemantic(

@@ -27,6 +27,13 @@ func (r *statementScalar) settingsProvider() SessionSettingProvider {
 	return r.extState.settings
 }
 
+func (r *statementScalar) requireSeqCatalog(name string) error {
+	if r.sequences == nil {
+		return fmt.Errorf("%w: %s requires an active database sequence catalog", ErrScalarType, name)
+	}
+	return nil
+}
+
 func (r *statementScalar) evalMiscNonStrictFunc(
 	name string,
 	argIdx []int32,
@@ -60,8 +67,8 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		if r.sequences == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: %s requires an active database sequence catalog", ErrScalarType, name)
+		if err := r.requireSeqCatalog(name); err != nil {
+			return statementScalarValue{}, err
 		}
 		var v int64
 		if name == "nextval" {
@@ -77,8 +84,8 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		if argc != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: lastval takes no arguments", ErrScalarType)
 		}
-		if r.sequences == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: lastval requires an active database sequence catalog", ErrScalarType)
+		if err := r.requireSeqCatalog(name); err != nil {
+			return statementScalarValue{}, err
 		}
 		v, err := r.sequences.LastVal()
 		if err != nil {
@@ -108,8 +115,8 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 			}
 			isCalled = b
 		}
-		if r.sequences == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: setval requires an active database sequence catalog", ErrScalarType)
+		if err := r.requireSeqCatalog(name); err != nil {
+			return statementScalarValue{}, err
 		}
 		v, err := r.sequences.SetVal(seqName, val, isCalled)
 		if err != nil {
@@ -121,50 +128,36 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: set_config requires 3 arguments", ErrScalarType)
 		}
 		settings := r.settingsProvider()
-		if settings == nil {
-			if r.values[argIdx[0]].isNull() {
-				return nullScalarValue(), nil
-			}
-			if _, err := requireStringArg(name, r.values[argIdx[0]]); err != nil {
-				return statementScalarValue{}, err
-			}
-			if !r.values[argIdx[2]].isNull() {
-				if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
-					return statementScalarValue{}, err
-				}
-			}
-			if r.values[argIdx[1]].isNull() {
-				return nullScalarValue(), nil
-			}
-			valStr, err := requireStringArg(name, r.values[argIdx[1]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			start := len(*arena)
-			*arena = append(*arena, valStr...)
-			return arenaStringValue(arena, start), nil
-		}
+		var paramName, valStr string
+		var err error
 		if r.values[argIdx[0]].isNull() {
+			if settings == nil {
+				return nullScalarValue(), nil
+			}
 			return statementScalarValue{}, &settingSQLStateError{code: "22004", msg: "SET requires parameter name"}
 		}
-		paramName, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
+		if paramName, err = requireStringArg(name, r.values[argIdx[0]]); err != nil {
 			return statementScalarValue{}, err
 		}
-		var valStr string
 		valValid := !r.values[argIdx[1]].isNull()
 		if valValid {
-			valStr, err = requireStringArg(name, r.values[argIdx[1]])
-			if err != nil {
+			if valStr, err = requireStringArg(name, r.values[argIdx[1]]); err != nil {
 				return statementScalarValue{}, err
 			}
 		}
 		isLocal := false
 		if !r.values[argIdx[2]].isNull() {
-			isLocal, err = requireBoolArg(name, r.values[argIdx[2]])
-			if err != nil {
+			if isLocal, err = requireBoolArg(name, r.values[argIdx[2]]); err != nil {
 				return statementScalarValue{}, err
 			}
+		}
+		if settings == nil {
+			if !valValid {
+				return nullScalarValue(), nil
+			}
+			start := len(*arena)
+			*arena = append(*arena, valStr...)
+			return arenaStringValue(arena, start), nil
 		}
 		outVal, outValid, err := settings.SetConfig(paramName, valStr, valValid, isLocal)
 		if err != nil {
@@ -214,44 +207,37 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		start := len(*arena)
 		*arena = append(*arena, outVal...)
 		return arenaStringValue(arena, start), nil
-	case "current_schema":
-		if argc != 0 {
-			return statementScalarValue{}, fmt.Errorf("%w: current_schema takes no arguments", ErrScalarType)
-		}
-		schema := "public"
-		if r.catalogFuncs != nil {
-			if s := r.catalogFuncs.CurrentSchema(); s != "" {
-				schema = s
-			}
-		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: schema}}, nil
-	case "current_database", "current_catalog":
-		if argc != 0 {
-			return statementScalarValue{}, fmt.Errorf("%w: current_database takes no arguments", ErrScalarType)
-		}
-		dbName := "vibedb"
-		if r.catalogFuncs != nil {
-			if d := r.catalogFuncs.CurrentDatabase(); d != "" {
-				dbName = d
-			}
-		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: dbName}}, nil
-	case "current_user", "session_user", "current_role":
+	case "current_schema", "current_database", "current_catalog", "current_user", "session_user", "current_role", "version":
 		if argc != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes no arguments", ErrScalarType, name)
 		}
-		userName := "postgres"
-		if r.catalogFuncs != nil {
-			if u := r.catalogFuncs.CurrentUser(); u != "" {
-				userName = u
+		var out string
+		switch name {
+		case "current_schema":
+			out = "public"
+			if r.catalogFuncs != nil {
+				if s := r.catalogFuncs.CurrentSchema(); s != "" {
+					out = s
+				}
+			}
+		case "current_database", "current_catalog":
+			out = "vibedb"
+			if r.catalogFuncs != nil {
+				if d := r.catalogFuncs.CurrentDatabase(); d != "" {
+					out = d
+				}
+			}
+		case "version":
+			out = "PostgreSQL 16.0 (vibedb)"
+		default:
+			out = "postgres"
+			if r.catalogFuncs != nil {
+				if u := r.catalogFuncs.CurrentUser(); u != "" {
+					out = u
+				}
 			}
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: userName}}, nil
-	case "version":
-		if argc != 0 {
-			return statementScalarValue{}, fmt.Errorf("%w: version takes no arguments", ErrScalarType)
-		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: "PostgreSQL 16.0 (vibedb)"}}, nil
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "format_type":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: format_type requires 2 arguments", ErrScalarType)
@@ -276,14 +262,13 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		start := len(*arena)
 		*arena = appendFormatPGType(*arena, typeOID, typmod)
 		return arenaStringValue(arena, start), nil
-	case "obj_description":
-		if argc != 1 && argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: obj_description requires 1 or 2 arguments", ErrScalarType)
+	case "obj_description", "col_description":
+		minArgs := 2
+		if name == "obj_description" {
+			minArgs = 1
 		}
-		return nullScalarValue(), nil
-	case "col_description":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: col_description requires 2 arguments", ErrScalarType)
+		if argc < minArgs || argc > 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires %d to 2 arguments", ErrScalarType, name, minArgs)
 		}
 		return nullScalarValue(), nil
 	default:
@@ -378,50 +363,40 @@ func (r *statementScalar) evalMiscFunc(
 		*arena = append(*arena, colNorm...)
 		*arena = append(*arena, "_seq"...)
 		return arenaStringValue(arena, start), nil
-	case "pg_get_indexdef":
-		if argc < 1 || argc > 3 {
-			return statementScalarValue{}, fmt.Errorf("%w: pg_get_indexdef requires 1 to 3 arguments", ErrScalarType)
+	case "pg_get_indexdef", "pg_get_constraintdef":
+		maxArgs := 2
+		if name == "pg_get_indexdef" {
+			maxArgs = 3
+		}
+		if argc < 1 || argc > maxArgs {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 to %d arguments", ErrScalarType, name, maxArgs)
 		}
 		oid, err := requireOIDOrInt64Arg(name, r.values[argIdx[0]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
 		colNo := 0
-		if argc >= 2 {
+		if name == "pg_get_indexdef" && argc >= 2 {
 			n, err := requireOIDOrInt64Arg(name, r.values[argIdx[1]])
 			if err != nil {
 				return statementScalarValue{}, err
 			}
 			colNo = int(n)
 		}
-		if argc == 3 {
-			if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
+		if argc == maxArgs {
+			if _, err := requireBoolArg(name, r.values[argIdx[maxArgs-1]]); err != nil {
 				return statementScalarValue{}, err
 			}
 		}
 		if r.catalogFuncs != nil {
-			if def, ok := r.catalogFuncs.IndexDef(oid, colNo); ok {
-				start := len(*arena)
-				*arena = append(*arena, def...)
-				return arenaStringValue(arena, start), nil
+			var def string
+			var ok bool
+			if name == "pg_get_indexdef" {
+				def, ok = r.catalogFuncs.IndexDef(oid, colNo)
+			} else {
+				def, ok = r.catalogFuncs.ConstraintDef(oid)
 			}
-		}
-		return nullScalarValue(), nil
-	case "pg_get_constraintdef":
-		if argc != 1 && argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: pg_get_constraintdef requires 1 or 2 arguments", ErrScalarType)
-		}
-		oid, err := requireOIDOrInt64Arg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if argc == 2 {
-			if _, err := requireBoolArg(name, r.values[argIdx[1]]); err != nil {
-				return statementScalarValue{}, err
-			}
-		}
-		if r.catalogFuncs != nil {
-			if def, ok := r.catalogFuncs.ConstraintDef(oid); ok {
+			if ok {
 				start := len(*arena)
 				*arena = append(*arena, def...)
 				return arenaStringValue(arena, start), nil
@@ -707,49 +682,36 @@ var pgStaticTypeNames = map[int64]string{
 	3802: "jsonb", 3807: "jsonb[]",
 }
 
+type pgParamTypeFmt struct {
+	base    string
+	prefix  string
+	suffix  string
+	minMod  int64
+	modBias int64
+}
+
+var pgParamTypeFmts = map[int64]pgParamTypeFmt{
+	1042: {base: "character", prefix: "character(", suffix: ")", minMod: 5, modBias: 4},
+	1043: {base: "character varying", prefix: "character varying(", suffix: ")", minMod: 5, modBias: 4},
+	1083: {base: "time without time zone", prefix: "time(", suffix: ") without time zone", minMod: 0},
+	1114: {base: "timestamp without time zone", prefix: "timestamp(", suffix: ") without time zone", minMod: 0},
+	1184: {base: "timestamp with time zone", prefix: "timestamp(", suffix: ") with time zone", minMod: 0},
+	1266: {base: "time with time zone", prefix: "time(", suffix: ") with time zone", minMod: 0},
+	1560: {base: "bit", prefix: "bit(", suffix: ")", minMod: 1},
+	1562: {base: "bit varying", prefix: "bit varying(", suffix: ")", minMod: 1},
+}
+
 // formatPGTypeStatic returns the canonical PostgreSQL SQL type name when the
 // result is a fixed string literal that requires no formatting.
 func formatPGTypeStatic(oid, typmod int64) (string, bool) {
 	if s, ok := pgStaticTypeNames[oid]; ok {
 		return s, true
 	}
-	switch oid {
-	case 1042:
-		if typmod <= 4 {
-			return "character", true
-		}
-	case 1043:
-		if typmod <= 4 {
-			return "character varying", true
-		}
-	case 1083:
-		if typmod < 0 {
-			return "time without time zone", true
-		}
-	case 1114:
-		if typmod < 0 {
-			return "timestamp without time zone", true
-		}
-	case 1184:
-		if typmod < 0 {
-			return "timestamp with time zone", true
-		}
-	case 1266:
-		if typmod < 0 {
-			return "time with time zone", true
-		}
-	case 1560:
-		if typmod <= 0 {
-			return "bit", true
-		}
-	case 1562:
-		if typmod <= 0 {
-			return "bit varying", true
-		}
-	case 1700:
-		if typmod <= 4 {
-			return "numeric", true
-		}
+	if oid == 1700 && typmod <= 4 {
+		return "numeric", true
+	}
+	if f, ok := pgParamTypeFmts[oid]; ok && typmod < f.minMod {
+		return f.base, true
 	}
 	return "", false
 }
@@ -760,26 +722,12 @@ func appendFormatPGType(dst []byte, oid, typmod int64) []byte {
 	if s, ok := formatPGTypeStatic(oid, typmod); ok {
 		return append(dst, s...)
 	}
-	var prefix, suffix string
-	val := typmod
-	switch oid {
-	case 1042:
-		prefix, suffix, val = "character(", ")", typmod-4
-	case 1043:
-		prefix, suffix, val = "character varying(", ")", typmod-4
-	case 1083:
-		prefix, suffix = "time(", ") without time zone"
-	case 1114:
-		prefix, suffix = "timestamp(", ") without time zone"
-	case 1184:
-		prefix, suffix = "timestamp(", ") with time zone"
-	case 1266:
-		prefix, suffix = "time(", ") with time zone"
-	case 1560:
-		prefix, suffix = "bit(", ")"
-	case 1562:
-		prefix, suffix = "bit varying(", ")"
-	case 1700:
+	if f, ok := pgParamTypeFmts[oid]; ok {
+		dst = append(dst, f.prefix...)
+		dst = strconv.AppendInt(dst, typmod-f.modBias, 10)
+		return append(dst, f.suffix...)
+	}
+	if oid == 1700 {
 		precision := ((typmod - 4) >> 16) & 0xffff
 		scale := ((typmod-4)&0x7ff ^ 1024) - 1024 // an 11-bit signed field
 		dst = append(dst, "numeric("...)
@@ -787,12 +735,8 @@ func appendFormatPGType(dst []byte, oid, typmod int64) []byte {
 		dst = append(dst, ',')
 		dst = strconv.AppendInt(dst, scale, 10)
 		return append(dst, ')')
-	default:
-		return strconv.AppendInt(dst, oid, 10)
 	}
-	dst = append(dst, prefix...)
-	dst = strconv.AppendInt(dst, val, 10)
-	return append(dst, suffix...)
+	return strconv.AppendInt(dst, oid, 10)
 }
 
 // formatPGType maps a PostgreSQL type OID and optional typmod onto its canonical

@@ -353,6 +353,20 @@ func (e *colExpr) lists(f func(slot int)) {
 
 var colPercentSep = [1]byte{'%'}
 
+func nextColLikePart(parts [][]byte, i int, p []byte, sep bool) (int, []byte, bool) {
+	for len(p) == 0 {
+		if sep {
+			sep, p = false, parts[i]
+			continue
+		}
+		if i++; i >= len(parts) {
+			return i, nil, false
+		}
+		sep, p = true, colPercentSep[:]
+	}
+	return i, p, sep
+}
+
 func colLikePartsEqual(a, b [][]byte) bool {
 	if len(a) == len(b) {
 		same := true
@@ -376,32 +390,8 @@ func colLikePartsEqual(a, b [][]byte) bool {
 		pb = b[0]
 	}
 	for {
-		for len(pa) == 0 {
-			if aSep {
-				aSep = false
-				pa = a[ai]
-				continue
-			}
-			ai++
-			if ai >= len(a) {
-				break
-			}
-			aSep = true
-			pa = colPercentSep[:]
-		}
-		for len(pb) == 0 {
-			if bSep {
-				bSep = false
-				pb = b[bi]
-				continue
-			}
-			bi++
-			if bi >= len(b) {
-				break
-			}
-			bSep = true
-			pb = colPercentSep[:]
-		}
+		ai, pa, aSep = nextColLikePart(a, ai, pa, aSep)
+		bi, pb, bSep = nextColLikePart(b, bi, pb, bSep)
 		if len(pa) == 0 || len(pb) == 0 {
 			return len(pa) == len(pb)
 		}
@@ -409,8 +399,7 @@ func colLikePartsEqual(a, b [][]byte) bool {
 		if !bytes.Equal(pa[:n], pb[:n]) {
 			return false
 		}
-		pa = pa[n:]
-		pb = pb[n:]
+		pa, pb = pa[n:], pb[n:]
 	}
 }
 

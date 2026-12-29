@@ -19,35 +19,16 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 			return errTableBatch
 		}
 	}
-	need := 0
-	for i := range valuePaths {
-		if valuePaths[i].col >= need {
-			need = valuePaths[i].col + 1
-		}
-	}
-	for i := range numPaths {
-		if numPaths[i].col >= need {
-			need = numPaths[i].col + 1
-		}
-	}
+	need := max(maxBatchPathCol(valuePaths), maxBatchPathCol(numPaths))
 	rows := 0
 	for i := range batches {
 		b := &batches[i]
 		if b.Table != tb.table {
 			continue
 		}
-		if b.Rows < 0 || len(b.Columns) < need {
+		if b.Rows < 0 || len(b.Columns) < need ||
+			!batchPathLensMatch(b, valuePaths) || !batchPathLensMatch(b, numPaths) {
 			return errTableBatch
-		}
-		for j := range valuePaths {
-			if valuePaths[j].col >= 0 && len(b.Columns[valuePaths[j].col]) != b.Rows {
-				return errTableBatch
-			}
-		}
-		for j := range numPaths {
-			if numPaths[j].col >= 0 && len(b.Columns[numPaths[j].col]) != b.Rows {
-				return errTableBatch
-			}
 		}
 		rows += b.Rows
 	}
@@ -108,6 +89,25 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 		}
 	}
 	return p.emit(dst, ctx, selected, w)
+}
+
+func maxBatchPathCol(paths []tableBatchPath) int {
+	need := 0
+	for i := range paths {
+		if paths[i].col >= need {
+			need = paths[i].col + 1
+		}
+	}
+	return need
+}
+
+func batchPathLensMatch(b *TableBatch, paths []tableBatchPath) bool {
+	for i := range paths {
+		if col := paths[i].col; col >= 0 && len(b.Columns[col]) != b.Rows {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureTextNeedCap(text *[]byte, textNeed int) {

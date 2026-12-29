@@ -14,6 +14,55 @@ var errJSONStop = errors.New("json stop")
 
 var jsonNullLiteral = []byte("null")
 
+func (r *statementScalar) scalarJSONBuildArray(
+	argIdx []int32, arena *[]byte, intermediate *intermediateBudget, charge *int64,
+) (statementScalarValue, error) {
+	var need int64 = 2
+	for i, idx := range argIdx {
+		if i > 0 {
+			need = saturatedBytes(need, 1)
+		}
+		need = saturatedBytes(need, scalarJSONEncodedLen(r.values[idx]))
+	}
+	if err := intermediate.reserveScalarArena(charge, arena, need, "scalar json_build_array workspace"); err != nil {
+		return statementScalarValue{}, err
+	}
+	growScalarArena(arena, int(need))
+	start := len(*arena)
+	*arena = append(*arena, '[')
+	for i, idx := range argIdx {
+		if i > 0 {
+			*arena = append(*arena, ',')
+		}
+		*arena = appendScalarJSON(*arena, r.values[idx])
+	}
+	*arena = append(*arena, ']')
+	return arenaJSONValue(arena, start), nil
+}
+
+func (r *statementScalar) scalarJSONObjectKey(
+	name string, v statementScalarValue, dedup bool,
+	arena *[]byte, intermediate *intermediateBudget, charge *int64,
+) (string, error) {
+	if v.isNull() {
+		return "", fmt.Errorf("%w: %s key must not be null", ErrScalarType, name)
+	}
+	if v.value.kind == kindString {
+		return v.value.sval, nil
+	}
+	if !dedup && (v.direct || v.exact) && len(v.cell.raw) != 0 {
+		return byteview.String(v.cell.raw), nil
+	}
+	kLen := scalarDisplayLen(v)
+	if err := intermediate.reserveScalarArena(charge, arena, kLen, "scalar json_build_object workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, int(kLen))
+	ks := len(*arena)
+	*arena = appendScalarDisplay(*arena, v)
+	return byteview.String((*arena)[ks:len(*arena):len(*arena)]), nil
+}
+
 func (r *statementScalar) evalJSONNonStrictFunc(
 	name string,
 	argIdx []int32,
@@ -24,27 +73,7 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 ) (statementScalarValue, error) {
 	switch name {
 	case "json_build_array", "jsonb_build_array":
-		var need int64 = 2
-		for i, idx := range argIdx {
-			if i > 0 {
-				need = saturatedBytes(need, 1)
-			}
-			need = saturatedBytes(need, scalarJSONEncodedLen(r.values[idx]))
-		}
-		if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar json_build_array workspace"); err != nil {
-			return statementScalarValue{}, err
-		}
-		growScalarArena(arena, int(need))
-		start := len(*arena)
-		*arena = append(*arena, '[')
-		for i, idx := range argIdx {
-			if i > 0 {
-				*arena = append(*arena, ',')
-			}
-			*arena = appendScalarJSON(*arena, r.values[idx])
-		}
-		*arena = append(*arena, ']')
-		return arenaJSONValue(arena, start), nil
+		return r.scalarJSONBuildArray(argIdx, arena, intermediate, intermediateCharge)
 	case "json_build_object", "jsonb_build_object":
 		if argc%2 != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires an even number of arguments", ErrScalarType, name)
@@ -59,41 +88,17 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 			keys = make([]string, nPairs)
 		}
 		for i := range nPairs {
-			k := r.values[argIdx[i*2]]
-			if k.isNull() {
-				return statementScalarValue{}, fmt.Errorf("%w: %s key must not be null", ErrScalarType, name)
+			k, err := r.scalarJSONObjectKey(name, r.values[argIdx[i*2]], dedup, arena, intermediate, intermediateCharge)
+			if err != nil {
+				return statementScalarValue{}, err
 			}
-			if k.value.kind == kindString {
-				keys[i] = k.value.sval
-			} else if !dedup && (k.direct || k.exact) && len(k.cell.raw) != 0 {
-				keys[i] = byteview.String(k.cell.raw)
-			} else {
-				kLen := scalarDisplayLen(k)
-				if err := intermediate.reserveScalarArena(intermediateCharge, arena, kLen, "scalar json_build_object workspace"); err != nil {
-					return statementScalarValue{}, err
-				}
-				growScalarArena(arena, int(kLen))
-				ks := len(*arena)
-				*arena = appendScalarDisplay(*arena, k)
-				keys[i] = byteview.String((*arena)[ks:len(*arena):len(*arena)])
-			}
+			keys[i] = k
 		}
 		var dupMask uint64
-		isDup := func(i int) bool {
-			if !dedup {
-				return false
-			}
-			for j := i + 1; j < nPairs; j++ {
-				if keys[j] == keys[i] {
-					return true
-				}
-			}
-			return false
-		}
 		var need int64 = 2
 		wroteCount := false
 		for i := range nPairs {
-			if isDup(i) {
+			if dedup && jsonObjectKeyDup(keys, i) {
 				if i < 64 {
 					dupMask |= uint64(1) << uint(i)
 				}
@@ -114,7 +119,7 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 		*arena = append(*arena, '{')
 		wrote := false
 		for i := range nPairs {
-			if dedup && ((i < 64 && dupMask&(uint64(1)<<uint(i)) != 0) || (i >= 64 && isDup(i))) {
+			if dedup && ((i < 64 && dupMask&(uint64(1)<<uint(i)) != 0) || (i >= 64 && jsonObjectKeyDup(keys, i))) {
 				continue
 			}
 			if wrote {
@@ -339,6 +344,15 @@ func (r *statementScalar) evalJSONFunc(
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
+}
+
+func jsonObjectKeyDup(keys []string, i int) bool {
+	for j := i + 1; j < len(keys); j++ {
+		if keys[j] == keys[i] {
+			return true
+		}
+	}
+	return false
 }
 
 func jsonPrettyUpperBound(raw []byte) int64 {
@@ -580,6 +594,23 @@ func appendJSONObjectKeyPrefix(arena *[]byte, k string, first *bool, intermediat
 	return nil
 }
 
+func writeJSONSetTarget(
+	arena *[]byte,
+	v vibejson.RawValue,
+	path []string,
+	newVal []byte,
+	createMissing bool,
+	intermediate *intermediateBudget,
+	charge *int64,
+	cancel *CancelFlag,
+	resource string,
+) error {
+	if len(path) == 1 {
+		return appendArenaRaw(arena, newVal, intermediate, charge, resource)
+	}
+	return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
+}
+
 func appendJSONSetPath(
 	arena *[]byte,
 	target vibejson.RawValue,
@@ -595,12 +626,6 @@ func appendJSONSetPath(
 		return appendArenaRaw(arena, newVal, intermediate, charge, resource)
 	}
 	key := path[0]
-	writeTarget := func(v vibejson.RawValue) error {
-		if len(path) == 1 {
-			return appendArenaRaw(arena, newVal, intermediate, charge, resource)
-		}
-		return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
-	}
 	switch target.Kind() {
 	case document.Object:
 		if err := intermediate.reserveScalarArena(charge, arena, 2, resource); err != nil {
@@ -618,7 +643,7 @@ func appendJSONSetPath(
 			}
 			if k == key {
 				found = true
-				return writeTarget(v)
+				return writeJSONSetTarget(arena, v, path, newVal, createMissing, intermediate, charge, cancel, resource)
 			}
 			return appendArenaRaw(arena, v.Bytes(), intermediate, charge, resource)
 		})
@@ -673,7 +698,7 @@ func appendJSONSetPath(
 				return err
 			}
 			if !outOfBounds && i == idx {
-				return writeTarget(v)
+				return writeJSONSetTarget(arena, v, path, newVal, createMissing, intermediate, charge, cancel, resource)
 			}
 			return appendArenaRaw(arena, v.Bytes(), intermediate, charge, resource)
 		}); err != nil {

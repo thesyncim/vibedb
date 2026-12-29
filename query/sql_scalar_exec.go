@@ -226,34 +226,13 @@ func (r *statementScalar) execute(
 			result.abortResult()
 			return Cursor{}, err
 		}
-		// Every output expression owns a postorder node interval compiled after
-		// predicateNodes. Resetting the arena before output evaluation drops
-		// previous-row temporaries without invalidating any output dependency,
-		// and guarantees filtered/skipped rows never evaluate projection errors.
-		r.resetEvalArena()
-		outputCharge := int64(0)
-		if err := r.evalNodes(
-			result, row, r.predicateNodes, len(r.nodes), &r.evalArena,
-			&exec.Workspace.aggregateBudget, &frame.intermediate, &outputCharge,
-			options.Cancel,
-		); err != nil {
-			frame.intermediate.release(outputCharge)
+		if err := r.evalOutputRow(result, row, len(r.nodes), &exec.Workspace.aggregateBudget, &frame.intermediate, options.Cancel); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
-		r.outputValues = resize(r.outputValues, len(r.outputs))
-		for i, root := range r.outputs {
-			r.outputValues[i] = r.values[root]
-		}
 		for column := range r.outputs {
-			cell := r.resultCell(r.outputValues[column], &r.resultArena)
-			if err := result.admitResultCell(cell); err != nil {
-				frame.intermediate.release(outputCharge)
-				return Cursor{}, err
-			}
-			result.Columns[column].Cells[outRow] = cell
+			result.Columns[column].Cells[outRow] = r.outputValues[column].cell
 		}
-		frame.intermediate.release(outputCharge)
 	}
 	for column := range r.outputs {
 		cells := result.Columns[column].Cells
@@ -276,6 +255,30 @@ func (r *statementScalar) execute(
 	result.Columns = result.Columns[:len(r.outputs)]
 	result.RowCount = rows
 	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+}
+
+func (r *statementScalar) evalOutputRow(
+	result *Result, row, endNode int, budget *aggregateBudget,
+	intermediate *intermediateBudget, cancel *CancelFlag,
+) error {
+	r.resetEvalArena()
+	outputCharge := int64(0)
+	if err := r.evalNodes(result, row, r.predicateNodes, endNode, &r.evalArena,
+		budget, intermediate, &outputCharge, cancel); err != nil {
+		intermediate.release(outputCharge)
+		return err
+	}
+	r.outputValues = resize(r.outputValues, len(r.outputs))
+	for i, root := range r.outputs {
+		cell := r.resultCell(r.values[root], &r.resultArena)
+		if err := result.admitResultCell(cell); err != nil {
+			intermediate.release(outputCharge)
+			return err
+		}
+		r.outputValues[i].cell = cell
+	}
+	intermediate.release(outputCharge)
+	return nil
 }
 
 func (r *statementScalar) executeOrdered(
@@ -475,30 +478,13 @@ func (r *statementScalar) executeOrdered(
 		if err := options.Cancel.checkpoint(outRow); err != nil {
 			return Cursor{}, err
 		}
-		r.resetEvalArena()
-		outputCharge := int64(0)
-		if err := r.evalNodes(
-			result, selected[outRow].input, r.predicateNodes, ordered.projectionEnd,
-			&r.evalArena, &exec.Workspace.aggregateBudget, &frame.intermediate,
-			&outputCharge, options.Cancel,
-		); err != nil {
-			frame.intermediate.release(outputCharge)
+		if err := r.evalOutputRow(result, selected[outRow].input, ordered.projectionEnd, &exec.Workspace.aggregateBudget, &frame.intermediate, options.Cancel); err != nil {
 			return Cursor{}, err
-		}
-		r.outputValues = resize(r.outputValues, len(r.outputs))
-		for output, root := range r.outputs {
-			r.outputValues[output] = r.values[root]
 		}
 		base := outRow * len(r.outputs)
 		for column := range r.outputs {
-			cell := r.resultCell(r.outputValues[column], &r.resultArena)
-			if err := result.admitResultCell(cell); err != nil {
-				frame.intermediate.release(outputCharge)
-				return Cursor{}, err
-			}
-			ordered.cells[base+column] = cell
+			ordered.cells[base+column] = r.outputValues[column].cell
 		}
-		frame.intermediate.release(outputCharge)
 	}
 
 	columns := max(len(r.outputs), len(result.Columns))
@@ -637,6 +623,17 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 	o.scratch = resize(o.scratch, rows)
 	source, target := o.rows, o.scratch
 	operations := 0
+	copyRange := func(dst, src []statementScalarOrderRow, from, to, write int) error {
+		for from < to {
+			if err := cancel.checkpoint(operations); err != nil {
+				return err
+			}
+			operations++
+			dst[write] = src[from]
+			from, write = from+1, write+1
+		}
+		return nil
+	}
 	for width := 1; width < rows; {
 		for low := 0; low < rows; low += 2 * width {
 			middle := min(low+width, rows)
@@ -656,21 +653,11 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 				}
 				write++
 			}
-			for left < middle {
-				if err := cancel.checkpoint(operations); err != nil {
-					return err
-				}
-				operations++
-				target[write] = source[left]
-				left, write = left+1, write+1
+			if err := copyRange(target, source, left, middle, write); err != nil {
+				return err
 			}
-			for right < high {
-				if err := cancel.checkpoint(operations); err != nil {
-					return err
-				}
-				operations++
-				target[write] = source[right]
-				right, write = right+1, write+1
+			if err := copyRange(target, source, right, high, write+(middle-left)); err != nil {
+				return err
 			}
 		}
 		source, target = target, source
