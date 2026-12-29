@@ -78,7 +78,7 @@ not exist on `fbc9715d1`. Current live ownership is:
 | [`internal/snapshottransfer`](../../internal/snapshottransfer) | `VBSNAP`, `VBSREQ`/`VBSRES`, `BKI1` transfer wrapper |
 | [`internal/splitartifact`](../../internal/splitartifact) | `VBSPREQ`/`VBSPRES` range-split streaming |
 | [`internal/paxblock`](../../internal/paxblock) | `PAX1` sealed columnar block |
-| [`internal/exprjit`](../../internal/exprjit) | `EJI1` portable verified IR wire frame |
+| [`internal/exprjit`](https://github.com/thesyncim/vibeexpr) | `EJI1` portable verified IR wire frame |
 | [`internal/backupimage`](../../internal/backupimage) | `BKI1` chunked LZ4+CRC32C stream |
 | [`vibekit/crc32c`](https://github.com/thesyncim/vibekit/tree/main/crc32c) | Shared Castagnoli CRC32C table and helpers |
 

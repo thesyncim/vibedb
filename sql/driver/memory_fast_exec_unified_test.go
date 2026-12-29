@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/query"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func TestMemoryFastExecUnifiedEnginesParityAndZeroAllocs(t *testing.T) {

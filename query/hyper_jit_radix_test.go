@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func jitRadixRaceEnabled() bool {

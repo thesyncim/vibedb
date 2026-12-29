@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/exprjit"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {

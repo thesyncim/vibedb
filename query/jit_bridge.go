@@ -4,7 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/exprjit"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 const (

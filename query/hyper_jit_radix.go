@@ -3,8 +3,8 @@ package query
 import (
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 // OLAPJITEngine bundles verified TieredExprExecutor programs for pure

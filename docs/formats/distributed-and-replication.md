@@ -309,7 +309,7 @@ headers inside `VZT1` share the single 5-byte magic `"DBLM1"`
 ### `EJI1` and `PJA1`: expression JIT pushdown and partial aggregates
 
 Implemented in
-[`internal/exprjit/ir_wire.go`](../../internal/exprjit/ir_wire.go) and
+[`internal/exprjit/ir_wire.go`](https://github.com/thesyncim/vibeexpr/blob/main/ir_wire.go) and
 [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go).
 
 - **`EJI1` (`0x45 0x4a 0x49 0x31`, LE u32 `0x31494a45`):** 20-byte header
@@ -771,7 +771,7 @@ validated against `replicatedFrameByteBudget` before allocation;
 | `XCB2` exchange block & mailbox | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go), [`internal/exchange/block.go`](../../internal/exchange/block.go), [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
 | `VZT1` zero-transcode tunnel | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go), [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/distributed_agg_vzt1.go`](../../gateway/distributed_agg_vzt1.go) |
 | `DBLM1` predicate-transfer Bloom filter | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) (`DistBloomFilter`, `DecodeDistBloomInto`, `distBloomFrame`) |
-| `EJI1` IR & `PJA1` partial agg pushdown | [`internal/exprjit/ir_wire.go`](../../internal/exprjit/ir_wire.go) (`IRWireMagic`), [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) (`ShardExprJITExecutor`) |
+| `EJI1` IR & `PJA1` partial agg pushdown | [`internal/exprjit/ir_wire.go`](https://github.com/thesyncim/vibeexpr/blob/main/ir_wire.go) (`IRWireMagic`), [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) (`ShardExprJITExecutor`) |
 | `VDBCMD` & `VDBCMP` envelopes | [`internal/replication/command.go`](../../internal/replication/command.go), [`command_encode.go`](../../internal/replication/command_encode.go), [`completion.go`](../../internal/replication/completion.go), [`types.go`](../../internal/replication/types.go) |
 | `RMB1` & `VCR1` mutation batch codecs | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go), [`vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
 | `JID1` / `JCP1` JSON patch descriptors | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go) |

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/exprjit"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func seedVRS1JITDB(t testing.TB, dir string, rows int) (*Database, *sql.DB) {
