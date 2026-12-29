@@ -99,10 +99,7 @@ func (s *recoveryRecordStream) countImageEntries(base int64, dst *RecoveryPositi
 
 func (a *packedAppend) startEntry(off uint64) {
 	a.buf = a.buf[:21+len(a.name)]
-	a.buf[0] = byte(len(a.name))
-	binary.LittleEndian.PutUint64(a.buf[1:], off)
-	binary.LittleEndian.PutUint64(a.buf[9:], 0)
-	copy(a.buf[21:], a.name)
+	encodeImageEntryHeader(a.buf, a.name, off, 0, 0)
 }
 
 func (a *packedAppend) streamGrowth(output *SplitOutput, dst *RecoveryPosition, n uint64) error {

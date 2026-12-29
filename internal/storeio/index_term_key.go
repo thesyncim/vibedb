@@ -144,6 +144,20 @@ func appendIndexTermPrefixBody(dst []byte, components []IndexTermComponent) ([]b
 	return dst, true
 }
 
+func appendIndexTermTerminated(dst []byte, components []IndexTermComponent, terminator byte) ([]byte, bool) {
+	original := dst
+	start := len(dst)
+	dst, ok := appendIndexTermPrefixBody(dst, components)
+	if !ok {
+		return original, false
+	}
+	dst = append(dst, terminator)
+	if len(dst)-start > IndexTermMaxKeyBytes {
+		return original, false
+	}
+	return dst, true
+}
+
 // AppendIndexTermKey appends one versioned, prefix-free canonical scalar tuple.
 // Components use orderedkey's type order (null, false, true, number, string)
 // and are concatenated in declared tuple order. The trailing byte makes a
@@ -153,17 +167,7 @@ func appendIndexTermPrefixBody(dst []byte, components []IndexTermComponent) ([]b
 // malformed or mismatched JSON, a container, or an oversized canonical key.
 // On failure the returned slice is exactly dst; no partial append is exposed.
 func AppendIndexTermKey(dst []byte, components []IndexTermComponent) ([]byte, bool) {
-	original := dst
-	start := len(dst)
-	dst, ok := appendIndexTermPrefixBody(dst, components)
-	if !ok {
-		return original, false
-	}
-	dst = append(dst, indexTermKeyTerminator)
-	if len(dst)-start > IndexTermMaxKeyBytes {
-		return original, false
-	}
-	return dst, true
+	return appendIndexTermTerminated(dst, components, indexTermKeyTerminator)
 }
 
 // AppendIndexTermPrefixLower appends the inclusive lower bound for every
@@ -184,17 +188,7 @@ func AppendIndexTermPrefixLower(dst []byte, components []IndexTermComponent) ([]
 // on the final component.
 // On failure the returned slice is exactly dst; no partial append is exposed.
 func AppendIndexTermPrefixUpper(dst []byte, components []IndexTermComponent) ([]byte, bool) {
-	original := dst
-	start := len(dst)
-	dst, ok := appendIndexTermPrefixBody(dst, components)
-	if !ok {
-		return original, false
-	}
-	dst = append(dst, indexTermKeyPrefixUpperTerminator)
-	if len(dst)-start > IndexTermMaxKeyBytes {
-		return original, false
-	}
-	return dst, true
+	return appendIndexTermTerminated(dst, components, indexTermKeyPrefixUpperTerminator)
 }
 
 // IndexTermKeyContainsNull reports whether a complete canonical ascending

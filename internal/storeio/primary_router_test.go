@@ -24,28 +24,6 @@ func TestPackLexicalWindowMatchesReference(t *testing.T) {
 	}
 }
 
-func TestSeenPageRefSetResizeAndDedup(t *testing.T) {
-	var set seenPageRefSet
-	for i := uint64(1); i <= 100; i++ {
-		ref := PageRef{Offset: i * 4096, LogicalID: i + 10, Generation: i%7 + 1, Length: 4096, Kind: PagePrimaryExactPack}
-		if !set.add(ref) {
-			t.Fatalf("expected first add of %d to return true", i)
-		}
-		if set.add(ref) {
-			t.Fatalf("expected duplicate add of %d to return false", i)
-		}
-	}
-	if set.used != 100 {
-		t.Fatalf("used=%d want=100", set.used)
-	}
-	for i := uint64(1); i <= 100; i++ {
-		ref := PageRef{Offset: i * 4096, LogicalID: i + 10, Generation: i%7 + 1, Length: 4096, Kind: PagePrimaryExactPack}
-		if set.add(ref) {
-			t.Fatalf("expected re-add of %d after resize to return false", i)
-		}
-	}
-}
-
 func TestSegmentedTabletRouterCopyToAndCompareSuffix(t *testing.T) {
 	f := segmentedTabletRouterFence{a: []byte("abc"), b: []byte("defg"), c: []byte("hi")}
 	full := []byte("abcdefghi")

@@ -728,7 +728,7 @@ func (c *PrimaryGraphCursor) VisitInlineDecoded(
 		return nil, PageRef{}, nil
 	}
 	if len(c.upper) == 0 && len(c.prefix) == 0 {
-		return c.visitAllInline(decoder, fn)
+		return c.visitAllInlineFast(decoder, nil, fn)
 	}
 	// Prefix scans are the half-open range [prefix, successor(prefix)).
 	// Derive the upper fence once per drain; an all-0xff prefix has no upper
@@ -871,13 +871,6 @@ func (c *PrimaryGraphCursor) visitAllInlineFast(
 			return nil, PageRef{}, nil
 		}
 	}
-}
-
-func (c *PrimaryGraphCursor) visitAllInline(
-	decoder *CompactPrimaryScanDecoder,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	return c.visitAllInlineFast(decoder, nil, fn)
 }
 
 // DrainedRows is the number of rows in the leaves an unbounded

@@ -94,10 +94,6 @@ func (e *PrimaryExactPackEncoder) Append(indexID uint32, leaf []byte) error {
 	return nil
 }
 
-func (e *PrimaryExactPackEncoder) AppendMember(m PrimaryExactPackMember) error {
-	return e.Append(m.IndexID, m.Leaf)
-}
-
 // Encode appends a complete payload. Admission uses the configured physical
 // quantum and common page envelope, and preserves raw when extents tie. A
 // durable caller with a configured maximum below 64 KiB must impose that lower
@@ -253,28 +249,15 @@ func (d *PrimaryExactPackDecoder) Open(src []byte) error {
 	}
 	d.Reset()
 	bad := func() error { return ErrPrimaryExactPackCorrupt }
-	if len(src) < PrimaryExactPackHeaderBytes || string(src[:4]) != primaryExactPackMagic || src[5] != primaryExactPackVersion || src[4] > primaryExactPackLZ4 {
+	if !validPrimaryExactPackFraming(src) {
 		return bad()
-	}
-	for _, v := range src[28:32] {
-		if v != 0 {
-			return bad()
-		}
 	}
 	count := int(binary.LittleEndian.Uint16(src[6:]))
 	decoded := int(binary.LittleEndian.Uint32(src[8:]))
 	stored := int(binary.LittleEndian.Uint32(src[12:]))
 	dirBytes := int(binary.LittleEndian.Uint32(src[16:]))
-	total := int(binary.LittleEndian.Uint32(src[20:]))
-	if count < 1 || count > PrimaryExactPackMaxMembers || dirBytes != count*PrimaryExactPackMemberBytes || dirBytes >= decoded || decoded > PrimaryExactPackMaxPayloadBytes-PrimaryExactPackHeaderBytes || stored < 1 || total != len(src) || uint64(PrimaryExactPackHeaderBytes)+uint64(stored) != uint64(total) {
-		return bad()
-	}
 	body, frame := src[PrimaryExactPackHeaderBytes:], src[PrimaryExactPackHeaderBytes:]
-	if src[4] == primaryExactPackRaw {
-		if stored != decoded {
-			return bad()
-		}
-	} else {
+	if src[4] != primaryExactPackRaw {
 		if stored >= decoded || cap(d.workspace) < decoded {
 			return bad()
 		}

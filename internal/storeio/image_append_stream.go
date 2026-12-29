@@ -45,12 +45,7 @@ func (r *RecoveryJournal) FreezeAppend(name string, p RecoveryPosition, write fu
 			return err
 		}
 	}
-	entry := block[len(header):]
-	entry[0] = byte(len(name))
-	binary.LittleEndian.PutUint64(entry[1:], p.FileOffset())
-	binary.LittleEndian.PutUint64(entry[9:], 0)
-	binary.LittleEndian.PutUint32(entry[17:], uint32(length))
-	copy(entry[21:], name)
+	encodeImageEntryHeader(block[len(header):], name, p.FileOffset(), 0, uint32(length))
 	if err := write(block[:len(header)+21+len(name)]); err != nil {
 		return err
 	}

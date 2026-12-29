@@ -24,8 +24,6 @@ type PrimaryGraphBuildSink interface {
 	MaxBuildPageBytes() int
 }
 
-type transactionPrimaryGraphSink struct{ tx *WriteTransaction }
-
 type txBuildPage struct {
 	page TransactionPage
 	slot int8
@@ -77,23 +75,6 @@ func (t *WriteTransaction) MaxBuildPageBytes() int {
 	}
 	return t.committer.bufferSize
 }
-
-// NewTransactionPrimaryGraphSink exposes the same allocation sink used by the
-// primary builder to sibling schema/index/overflow builders. The adapter owns
-// nothing and remains valid only while tx is active.
-
-func (s transactionPrimaryGraphSink) AllocatePage(kind PageKind, length uint32, logicalID uint64) (PrimaryGraphBuildPage, error) {
-	p, err := s.tx.Allocate(kind, length, logicalID)
-	if err != nil {
-		return nil, err
-	}
-	return s.tx.wrapBuildPage(p), nil
-}
-func (s transactionPrimaryGraphSink) StoreIdentity() [16]byte    { return s.tx.options.StoreID }
-func (s transactionPrimaryGraphSink) BuildGeneration() uint64    { return s.tx.options.Generation }
-func (s transactionPrimaryGraphSink) BuildFileEnd() uint64       { return s.tx.fileEnd }
-func (s transactionPrimaryGraphSink) BuildNextLogicalID() uint64 { return s.tx.nextID }
-func (s transactionPrimaryGraphSink) MaxBuildPageBytes() int     { return s.tx.committer.bufferSize }
 
 type UnrootedPrimaryGraphSink struct {
 	writer                                  *UnrootedGenerationWriter

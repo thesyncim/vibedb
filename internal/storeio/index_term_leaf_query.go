@@ -83,10 +83,7 @@ func (v *IndexTermLeafView) LookupGlobalMask(
 	position := int(v.globalPayloadAt) + index*int(v.globalStride)
 	tileID = v.globalBase + uint32(index)
 	if v.flags == indexTermLeafFlagGlobalSameRow {
-		row := int(v.globalRow)
-		return tileID, TermPostingMask{
-			Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-		}, true
+		return tileID, rowToPostingMask(int(v.globalRow)), true
 	}
 	if v.flags == indexTermLeafFlagGlobalSameMask {
 		return tileID, TermPostingMask{
@@ -94,12 +91,7 @@ func (v *IndexTermLeafView) LookupGlobalMask(
 		}, true
 	}
 	if v.flags == indexTermLeafFlagGlobalDirect1 {
-		row := int(binary.LittleEndian.Uint16(
-			v.encoded[position : position+2],
-		))
-		return tileID, TermPostingMask{
-			Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-		}, true
+		return tileID, rowToPostingMask(int(binary.LittleEndian.Uint16(v.encoded[position : position+2]))), true
 	}
 	if v.flags == indexTermLeafFlagGlobalSameN1 {
 		return tileID, TermPostingMask{
@@ -223,9 +215,9 @@ func visitDirectBlockMasks(
 		}
 	case indexTermLeafDirect1Contiguous:
 		for range count {
-			r := int(binary.LittleEndian.Uint16(encoded[p : p+2]))
+			m := rowToPostingMask(int(binary.LittleEndian.Uint16(encoded[p : p+2])))
 			p += 2
-			if !fn(tile, uint8(r>>6), uint64(1)<<uint(r&63)) {
+			if !fn(tile, m.Chunk, m.Bits) {
 				return true
 			}
 			tile++

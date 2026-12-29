@@ -147,6 +147,24 @@ func AdmittedPrimaryLeafForMutationStamped(
 	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, stamps)
 }
 
+func admittedCompactStripePage(page []byte, storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, error) {
+	header, headerOK := decodePageHeader(page)
+	if !headerOK || int(header.PageSize) != len(page) ||
+		PageHeaderSize+int(header.PayloadLength)+PageTrailerSize > len(page) {
+		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt)
+	}
+	payloadEnd := PageHeaderSize + int(header.PayloadLength)
+	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
+	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
+		return CompactPrimaryStripeView{}, fmt.Errorf("%w: non-compact primary leaf", ErrCommonPrimaryLeafCorrupt)
+	}
+	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
+	if !ok {
+		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt)
+	}
+	return stripe, nil
+}
+
 func admittedPrimaryLeafForMutation(
 	page []byte,
 	seed [16]byte,
@@ -155,29 +173,9 @@ func admittedPrimaryLeafForMutation(
 	scratch *PrimaryLeafMutationScratch,
 	stamps *PrimaryLeafSlotStamps,
 ) (CommonPrimaryLeafView, error) {
-	header, headerOK := decodePageHeader(page)
-	if !headerOK {
-		return CommonPrimaryLeafView{}, fmt.Errorf(
-			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
-		)
-	}
-	payloadEnd := PageHeaderSize + int(header.PayloadLength)
-	if int(header.PageSize) != len(page) || payloadEnd+PageTrailerSize > len(page) {
-		return CommonPrimaryLeafView{}, fmt.Errorf(
-			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
-		)
-	}
-	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
-	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
-		return CommonPrimaryLeafView{}, fmt.Errorf(
-			"%w: non-compact primary leaf", ErrCommonPrimaryLeafCorrupt,
-		)
-	}
-	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, seed, bucket)
-	if !ok {
-		return CommonPrimaryLeafView{}, fmt.Errorf(
-			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
-		)
+	stripe, err := admittedCompactStripePage(page, seed, bucket)
+	if err != nil {
+		return CommonPrimaryLeafView{}, err
 	}
 	if stamps != nil {
 		*stamps = PrimaryLeafSlotStamps{Stamped: stripe.HasStamps()}

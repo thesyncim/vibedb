@@ -40,6 +40,27 @@ func (v IndexTermLeafView) admitDictionaries() error {
 	return nil
 }
 
+func validLiveRow(live *[TermPostingTileChunks]uint64, row int) bool {
+	return live != nil && row < TermPostingTileRows &&
+		live[row>>6]&(uint64(1)<<uint(row&63)) != 0
+}
+
+func validLiveMultiMask(live *[TermPostingTileChunks]uint64, chunk int, mask uint64) bool {
+	return live != nil && chunk < TermPostingTileChunks &&
+		bits.OnesCount64(mask) > 1 && mask&^live[chunk] == 0
+}
+
+func (v IndexTermLeafView) termPostingRange(i int) (position, end, count int) {
+	record := v.descriptor(i)
+	position = int(v.postingAt) + int(binary.LittleEndian.Uint16(record[2:4]))
+	count = int(binary.LittleEndian.Uint16(record[10:12]))
+	end = int(v.dictionaryAt)
+	if i+1 < int(v.termCount) {
+		end = int(v.postingAt) + int(binary.LittleEndian.Uint16(v.descriptor(i + 1)[2:4]))
+	}
+	return position, end, count
+}
+
 func (v IndexTermLeafView) admitTermsAndPostings() error {
 	expectedSuffix := 0
 	expectedPosting := 0
@@ -90,12 +111,7 @@ func (v IndexTermLeafView) admitTermsAndPostings() error {
 			seenPostings++
 			continue
 		}
-		position := int(v.postingAt) + firstPosting
-		end := int(v.dictionaryAt)
-		if i+1 < int(v.termCount) {
-			end = int(v.postingAt) +
-				int(binary.LittleEndian.Uint16(v.descriptor(i + 1)[2:4]))
-		}
+		position, end, _ := v.termPostingRange(i)
 		if position < end && isIndexTermLeafDirectBlock(v.encoded[position]) {
 			if isIndexTermLeafBP128Block(v.encoded[position]) {
 				if !v.admitBP128Block(position, end, count) {
@@ -277,13 +293,8 @@ func (v IndexTermLeafView) admitDirectBlock(
 			return false
 		}
 		for i := range count {
-			tileID := uint32(base) + uint32(i)
-			live := v.live(tileID)
-			mask := binary.LittleEndian.Uint64(
-				v.encoded[position+i*8 : position+i*8+8],
-			)
-			if live == nil || bits.OnesCount64(mask) <= 1 ||
-				mask&^live[chunk] != 0 {
+			mask := binary.LittleEndian.Uint64(v.encoded[position+i*8 : position+i*8+8])
+			if !validLiveMultiMask(v.live(uint32(base)+uint32(i)), chunk, mask) {
 				return false
 			}
 		}
@@ -292,16 +303,12 @@ func (v IndexTermLeafView) admitDirectBlock(
 		if position+2 != end {
 			return false
 		}
-		row := int(binary.LittleEndian.Uint16(
-			v.encoded[position : position+2],
-		))
+		row := int(binary.LittleEndian.Uint16(v.encoded[position : position+2]))
 		if row >= TermPostingTileRows {
 			return false
 		}
 		for i := range count {
-			live := v.live(uint32(base) + uint32(i))
-			if live == nil ||
-				live[row>>6]&(uint64(1)<<uint(row&63)) == 0 {
+			if !validLiveRow(v.live(uint32(base)+uint32(i)), row) {
 				return false
 			}
 		}
@@ -311,15 +318,12 @@ func (v IndexTermLeafView) admitDirectBlock(
 			return false
 		}
 		chunk := int(v.encoded[position])
-		mask := binary.LittleEndian.Uint64(
-			v.encoded[position+1 : position+9],
-		)
+		mask := binary.LittleEndian.Uint64(v.encoded[position+1 : position+9])
 		if chunk >= TermPostingTileChunks || bits.OnesCount64(mask) <= 1 {
 			return false
 		}
 		for i := range count {
-			live := v.live(uint32(base) + uint32(i))
-			if live == nil || mask&^live[chunk] != 0 {
+			if !validLiveMultiMask(v.live(uint32(base)+uint32(i)), chunk, mask) {
 				return false
 			}
 		}
@@ -331,28 +335,21 @@ func (v IndexTermLeafView) admitDirectBlock(
 		return false
 	}
 	for i := range count {
-		tileID := uint32(base) + uint32(i)
-		live := v.live(tileID)
+		live := v.live(uint32(base) + uint32(i))
 		if live == nil {
 			return false
 		}
 		switch kind {
 		case indexTermLeafDirect1Contiguous:
-			row := int(binary.LittleEndian.Uint16(
-				v.encoded[position : position+2],
-			))
-			if row >= TermPostingTileRows ||
-				live[row>>6]&(uint64(1)<<uint(row&63)) == 0 {
+			row := int(binary.LittleEndian.Uint16(v.encoded[position : position+2]))
+			if !validLiveRow(live, row) {
 				return false
 			}
 			position += 2
 		case indexTermLeafDirectN1Contiguous:
 			chunk := int(v.encoded[position])
-			mask := binary.LittleEndian.Uint64(
-				v.encoded[position+1 : position+9],
-			)
-			if chunk >= TermPostingTileChunks || bits.OnesCount64(mask) <= 1 ||
-				mask&^live[chunk] != 0 {
+			mask := binary.LittleEndian.Uint64(v.encoded[position+1 : position+9])
+			if !validLiveMultiMask(live, chunk, mask) {
 				return false
 			}
 			position += 9
@@ -423,9 +420,7 @@ func (v IndexTermLeafView) admitPosting(posting indexTermLeafDecodedPosting) boo
 	}
 	switch posting.kind {
 	case indexTermLeafDirect1:
-		row := int(binary.LittleEndian.Uint16(posting.direct))
-		return row < TermPostingTileRows &&
-			live[row>>6]&(uint64(1)<<uint(row&63)) != 0
+		return validLiveRow(live, int(binary.LittleEndian.Uint16(posting.direct)))
 	case indexTermLeafDirectN:
 		count := int(posting.direct[0])
 		rows := 0
@@ -519,15 +514,7 @@ func (v IndexTermLeafView) walkPostings(
 		return nil
 	}
 	for i := 0; i < int(v.termCount); i++ {
-		record := v.descriptor(i)
-		position := int(v.postingAt) +
-			int(binary.LittleEndian.Uint16(record[2:4]))
-		count := int(binary.LittleEndian.Uint16(record[10:12]))
-		end := int(v.dictionaryAt)
-		if i+1 < int(v.termCount) {
-			end = int(v.postingAt) +
-				int(binary.LittleEndian.Uint16(v.descriptor(i + 1)[2:4]))
-		}
+		position, end, count := v.termPostingRange(i)
 		if position < end && isIndexTermLeafDirectBlock(v.encoded[position]) {
 			continue
 		}

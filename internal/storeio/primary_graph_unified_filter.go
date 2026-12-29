@@ -206,7 +206,6 @@ func (f *UnifiedEqFilter) equalLiteral(value []byte) bool {
 	return jsoncmp.NumberEqual(value, f.needle)
 }
 
-// prepareLeaf derives the per-leaf token-lane state: one hole resolution per
 // UnifiedFilterProgress accumulates one filtered scan's counters: rows
 // matched, rows that took the render-then-filter path (the reported fallback
 // lane), and rows scanned in total.
@@ -247,7 +246,7 @@ func (c *PrimaryGraphCursor) FilterCountEq(
 					&f.resolver, f.needle, f.needleIntValue, f.needleValueInt,
 					f.scanScratch, f.numberIDs,
 				)
-			} else if !f.numbersByValue {
+			} else {
 				matched, f.scanScratch, ok = c.leaf.CountResolvedSpellingEqual(
 					&f.resolver, f.needle, f.scanScratch,
 				)

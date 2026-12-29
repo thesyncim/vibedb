@@ -9,10 +9,6 @@ func rowToPostingMask(row int) TermPostingMask {
 	return TermPostingMask{Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63)}
 }
 
-func decodeMaskRecord(b []byte) TermPostingMask {
-	return TermPostingMask{Chunk: b[0], Bits: binary.LittleEndian.Uint64(b[1:9])}
-}
-
 func decodeDirectBlockHeader(encoded []byte, pos, dictAt int) (kind byte, tile uint32, nextPos int, chunk uint8, row uint16, mask uint64) {
 	kind = encoded[pos]
 	base, n := trustedTermPostingUvarint(encoded[pos+1 : dictAt])
@@ -75,29 +71,16 @@ func (it *IndexTermLeafIterator) Next() (
 		keys := it.leaf.encoded[int(it.leaf.keyAt):]
 		copy(it.key[shared:keyLength], keys[suffixAt:suffixAt+suffixLength])
 		key = it.key[:keyLength]
-		it.prevLen = uint16(keyLength)
-		match = IndexTermLeafMatch{
-			leaf:  it.leaf,
-			first: binary.LittleEndian.Uint16(record[2:4]),
-			count: binary.LittleEndian.Uint16(record[10:12]),
+	} else {
+		key, ok = it.leaf.reconstructKey(index, it.key[:0])
+		if !ok {
+			return nil, IndexTermLeafMatch{}, false
 		}
-		it.next++
-		return key, match, true
+		it.haveKey = true
 	}
-	key, ok = it.leaf.reconstructKey(index, it.key[:0])
-	if !ok {
-		return nil, IndexTermLeafMatch{}, false
-	}
-	it.haveKey = true
 	it.prevLen = uint16(len(key))
-	record := it.leaf.descriptor(index)
-	match = IndexTermLeafMatch{
-		leaf:  it.leaf,
-		first: binary.LittleEndian.Uint16(record[2:4]),
-		count: binary.LittleEndian.Uint16(record[10:12]),
-	}
 	it.next++
-	return key, match, true
+	return key, it.leaf.matchAt(index), true
 }
 
 func (m IndexTermLeafMatch) Len() int { return int(m.count) }
@@ -278,10 +261,7 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 		tile := it.sequenceTile
 		it.sequenceTile++
 		it.remaining--
-		row := int(it.sequenceRow)
-		return tile, TermPostingMask{
-			Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-		}, true
+		return tile, rowToPostingMask(int(it.sequenceRow)), true
 	}
 	if it.pendingAt < len(it.pending) {
 		record := it.pending[it.pendingAt:]
@@ -315,14 +295,9 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 					it.leaf.encoded[it.position : it.position+2],
 				))
 				it.position += 2
-				return tile, TermPostingMask{
-					Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-				}, true
+				return tile, rowToPostingMask(row), true
 			case indexTermLeafDirect1SameRow:
-				row := int(it.sequenceRow)
-				return tile, TermPostingMask{
-					Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-				}, true
+				return tile, rowToPostingMask(int(it.sequenceRow)), true
 			case indexTermLeafDirectN1Contiguous:
 				record := it.leaf.encoded[it.position : it.position+9]
 				it.position += 9
@@ -392,9 +367,7 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 					it.leaf.encoded[payloadAt : payloadAt+2],
 				))
 				it.position = payloadAt + 2
-				return tile, TermPostingMask{
-					Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-				}, true
+				return tile, rowToPostingMask(row), true
 			}
 			count := int(it.leaf.encoded[payloadAt])
 			it.position = payloadAt + 1 + count*9
@@ -551,9 +524,7 @@ func (p IndexTermLeafPostingView) Iterator() IndexTermLeafMaskIterator {
 		}
 		return IndexTermLeafMaskIterator{
 			kind: p.kind, haveOne: true,
-			one: TermPostingMask{
-				Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
-			},
+			one: rowToPostingMask(row),
 		}
 	case indexTermLeafDirectN:
 		return IndexTermLeafMaskIterator{kind: p.kind, direct: p.direct[1:]}
