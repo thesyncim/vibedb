@@ -88,7 +88,7 @@ func (s *session) updateCachedParam(name, value string) {
 		return
 	}
 	if name == typedResultsParameter {
-		next := parseBoolGUC(value)
+		next, _ := parseBoolSetting(trimGUCQuoted(value))
 		if next != s.typedResults {
 			s.typedResults = next
 			s.clearSimpleCache()
@@ -398,7 +398,7 @@ func (s *session) applySet(cmd setCommand) error {
 		}
 		for _, e := range parameters {
 			name, p := e.canonical, e.p
-			if name == readPolicyParameter || name == readStalenessParameter || p.fixed {
+			if name == readPolicyParameter || name == readStalenessParameter || p.fixed || s.settingPrivilege(p) != nil {
 				continue
 			}
 			s.saveTxParam(name, inTx, cmd.local)

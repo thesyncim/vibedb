@@ -48,11 +48,11 @@ var initialParameters = []paramIndexEntry{
 	{canonical: "application_name", p: &parameter{report: true, initial: "", why: "a label carried for the client's own logs; nothing here reads it"}},
 	{canonical: "client_encoding", p: &parameter{report: true, initial: "UTF8", check: requireEncoding, why: "this server emits UTF-8 and only UTF-8, so the only accepted value is the one already in effect"}},
 	{canonical: "DateStyle", p: &parameter{report: true, initial: "ISO, MDY", why: "no column this server produces is a date or a timestamp, so output formatting cannot be affected"}},
-	{canonical: "IntervalStyle", p: &parameter{report: true, initial: "postgres", why: "no column this server produces is an interval"}},
+	{canonical: "IntervalStyle", p: &parameter{report: true, initial: "postgres", check: requireEnumGUC("IntervalStyle", "postgres", "postgres_verbose", "sql_standard", "iso_8601"), why: "no column this server produces is an interval"}},
 	{canonical: "TimeZone", p: &parameter{report: true, initial: "UTC", why: "no column this server produces carries a time zone"}},
-	{canonical: "extra_float_digits", p: &parameter{initial: "1", why: "this server formats no floats: a projected number is sent as the document's own decimal digits and an aggregate as the engine's own rendering"}},
+	{canonical: "extra_float_digits", p: &parameter{initial: "1", check: requirePositiveRangeGUC("extra_float_digits", -15, 3), why: "this server formats no floats: a projected number is sent as the document's own decimal digits and an aggregate as the engine's own rendering"}},
 	{canonical: "standard_conforming_strings", p: &parameter{report: true, initial: "on", check: requireOn, why: "this dialect's lexer treats a backslash in a string literal as an ordinary byte, which is what 'on' means; 'off' would change how the client escapes what it sends"}},
-	{canonical: "bytea_output", p: &parameter{initial: "hex", why: "no column this server produces is a bytea"}},
+	{canonical: "bytea_output", p: &parameter{initial: "hex", check: requireEnumGUC("bytea_output", "hex", "escape"), why: "no column this server produces is a bytea"}},
 	{canonical: "statement_timeout", p: &parameter{initial: "0", check: requireDurationGUC, why: "enforced per statement via session context timeout when > 0; a session starts at the server's StatementTimeout"}},
 	{canonical: "lock_timeout", p: &parameter{initial: "0", check: requireDurationGUC, why: "enforced on pessimistic row-lock waits (SELECT ... FOR UPDATE/SHARE) returning SQLSTATE 55P03 when > 0"}},
 	{canonical: "idle_in_transaction_session_timeout", p: &parameter{initial: "0", check: requireDurationGUC, why: "enforced on idle open transactions via socket read deadline and FATAL 25P03 termination when > 0; a session starts at the server's IdleInTransactionSessionTimeout"}},
@@ -60,15 +60,15 @@ var initialParameters = []paramIndexEntry{
 	{canonical: "default_transaction_isolation", p: &parameter{initial: "read committed", check: requireIsolationGUC, why: "applied to BEGIN statements that do not specify an explicit isolation level"}},
 	{canonical: "default_transaction_read_only", p: &parameter{initial: "off", check: requireBoolGUC, why: "applied to BEGIN statements that do not specify READ ONLY or READ WRITE"}},
 	{canonical: "default_transaction_deferrable", p: &parameter{initial: "off", check: requireBoolGUC, why: "applied to BEGIN statements that do not specify DEFERRABLE or NOT DEFERRABLE"}},
-	{canonical: "client_min_messages", p: &parameter{initial: "notice", why: "advisory client message severity threshold"}},
+	{canonical: "client_min_messages", p: &parameter{initial: "notice", check: requireEnumGUC("client_min_messages", "debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error"), why: "advisory client message severity threshold"}},
 	{canonical: "check_function_bodies", p: &parameter{initial: "on", check: requireBoolGUC, why: "accepted for pg_dump compatibility; function body validation runs at CREATE FUNCTION time"}},
-	{canonical: "xmloption", p: &parameter{initial: "content", why: "accepted for pg_dump preamble compatibility"}},
+	{canonical: "xmloption", p: &parameter{initial: "content", check: requireEnumGUC("xmloption", "content", "document"), why: "accepted for pg_dump preamble compatibility"}},
 	{canonical: "row_security", p: &parameter{initial: "on", check: requireBoolGUC, why: "accepted for pg_dump preamble compatibility"}},
 	{canonical: "default_tablespace", p: &parameter{initial: "", why: "accepted for pg_dump preamble compatibility; VibeDB stores all tables in the single database directory"}},
 	{canonical: "default_table_access_method", p: &parameter{initial: "heap", why: "accepted for pg_dump preamble compatibility"}},
 	{canonical: "transaction_timeout", p: &parameter{initial: "0", check: requireDurationGUC, why: "enforced on every transaction, explicit or implicit, with FATAL 25P04 termination when > 0"}},
-	{canonical: "synchronous_commit", p: &parameter{initial: "on", why: "durable sync-journal commit profile is active"}},
-	{canonical: "work_mem", p: &parameter{initial: "64MB", why: "advisory workspace memory setting"}},
+	{canonical: "synchronous_commit", p: &parameter{initial: "on", check: requireSynchronousCommit, why: "durable sync-journal commit profile is active"}},
+	{canonical: "work_mem", p: &parameter{initial: "64MB", check: requireWorkMem, why: "advisory workspace memory setting"}},
 	{canonical: "server_encoding", p: &parameter{initial: "UTF8", fixed: true, why: "this server always uses UTF-8 encoding"}},
 	{canonical: "server_version", p: &parameter{initial: serverVersion, fixed: true, why: "the version version() and the startup ParameterStatus report"}},
 	{canonical: "server_version_num", p: &parameter{initial: serverVersionNum, fixed: true, why: "server_version as an integer"}},
@@ -119,6 +119,30 @@ func requireUnitFloatGUC(name string) func(string) error {
 }
 
 var requireCopyChunkRows = requirePositiveRangeGUC("vibedb.copy_chunk_rows", 0, 100000)
+
+func requireEnumGUC(name string, allowed ...string) func(string) error {
+	return func(v string) error {
+		if matchLower(trimGUCQuoted(v), allowed...) != "" {
+			return nil
+		}
+		return fmt.Errorf("invalid value for parameter %q: %q", name, v)
+	}
+}
+
+func requireSynchronousCommit(v string) error {
+	s := trimGUCQuoted(v)
+	if _, ok := parseBoolSetting(s); ok || matchLower(s, "local", "remote_write", "remote_apply") != "" {
+		return nil
+	}
+	return fmt.Errorf("invalid value for parameter \"synchronous_commit\": %q", v)
+}
+
+func requireWorkMem(v string) error {
+	if _, ok := parsePGMemoryBytes(v); !ok {
+		return fmt.Errorf("invalid value for parameter \"work_mem\": %q", v)
+	}
+	return nil
+}
 
 // parseReadPolicy decodes a vibedb.read_policy value case-insensitively.
 func parseReadPolicy(v string) (ReadPolicy, bool) {
@@ -194,29 +218,34 @@ func parsePGDurationMillis(v string) (int64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("invalid duration value %q", v)
 	}
-	mult := int64(1)
+	mult, micros := int64(1), false
 	switch {
+	case strings.HasSuffix(s, "us"):
+		micros, s = true, strings.TrimSpace(s[:len(s)-2])
 	case strings.HasSuffix(s, "ms"):
 		s = strings.TrimSpace(s[:len(s)-2])
 	case strings.HasSuffix(s, "min"):
-		mult = 60 * 1000
-		s = strings.TrimSpace(s[:len(s)-3])
+		mult, s = 60*1000, strings.TrimSpace(s[:len(s)-3])
 	case strings.HasSuffix(s, "s"):
-		mult = 1000
-		s = strings.TrimSpace(s[:len(s)-1])
+		mult, s = 1000, strings.TrimSpace(s[:len(s)-1])
 	case strings.HasSuffix(s, "h"):
-		mult = 3600 * 1000
-		s = strings.TrimSpace(s[:len(s)-1])
+		mult, s = 3600*1000, strings.TrimSpace(s[:len(s)-1])
 	case strings.HasSuffix(s, "d"):
-		mult = 86400 * 1000
-		s = strings.TrimSpace(s[:len(s)-1])
+		mult, s = 86400*1000, strings.TrimSpace(s[:len(s)-1])
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
+	limit := maxReadStalenessMillis / mult
+	if micros {
+		limit = maxReadStalenessMillis * 1000
+	}
 	// A product past maxReadStalenessMillis (MaxInt64/Millisecond) would wrap
 	// time.Duration(ms)*time.Millisecond into an arbitrary, possibly small,
 	// duration.
-	if err != nil || n < 0 || n > maxReadStalenessMillis/mult {
+	if err != nil || n < 0 || n > limit {
 		return 0, fmt.Errorf("invalid duration value %q", v)
+	}
+	if micros {
+		return (n + 999) / 1000, nil
 	}
 	return n * mult, nil
 }
@@ -229,7 +258,7 @@ func requireIsolationGUC(v string) error {
 }
 
 func requireBoolGUC(v string) error {
-	if matchLower(trimGUCQuoted(v), "on", "off", "true", "false", "1", "0", "yes", "no") != "" {
+	if _, ok := parseBoolSetting(trimGUCQuoted(v)); ok {
 		return nil
 	}
 	return fmt.Errorf("invalid boolean parameter value %q", v)
@@ -449,7 +478,7 @@ func parseSetCancelable(
 		if !ok || value == "" {
 			return setCommand{}, newError(sqlstateSyntaxError, errMsg)
 		}
-		if allowDefault && eqUpperASCII(value, "DEFAULT") {
+		if allowDefault && (eqUpperASCII(value, "DEFAULT") || param == "TimeZone" && eqUpperASCII(value, "LOCAL")) {
 			return setCommand{name: param, local: local, reset: true}, nil
 		}
 		args, err := countSetArgs(value, check)

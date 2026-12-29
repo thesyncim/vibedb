@@ -394,6 +394,30 @@ func (c *rowDescCatalog) buildSourcesWithCTEs(
 	return sources, any
 }
 
+func stmtReturning(stmt *sqlast.Statement) (*sqlast.SelectStmt, string, *sqlast.MergeStmt) {
+	switch stmt.Kind {
+	case sqlast.KindSelect:
+		return stmt.Select, "", nil
+	case sqlast.KindInsert:
+		if stmt.Insert != nil {
+			return stmt.Insert.Returning, stmt.Insert.Table, nil
+		}
+	case sqlast.KindUpdate:
+		if stmt.Update != nil {
+			return stmt.Update.Returning, stmt.Update.Table, nil
+		}
+	case sqlast.KindDelete:
+		if stmt.Delete != nil {
+			return stmt.Delete.Returning, stmt.Delete.Table, nil
+		}
+	case sqlast.KindMerge:
+		if stmt.Merge != nil {
+			return stmt.Merge.Returning, stmt.Merge.TargetTable, stmt.Merge
+		}
+	}
+	return nil, "", nil
+}
+
 func (c *rowDescCatalog) resolveCTEOutputs(
 	q *sqlast.SelectStmt,
 	cteDefs *selectMemo[*sqlast.CommonTableExpr],
@@ -419,22 +443,7 @@ func (c *rowDescCatalog) resolveCTEOutputs(
 		if err := p.ParseStatement(&sub, def.MutationSQL); err != nil {
 			return nil, false
 		}
-		var retSel *sqlast.SelectStmt
-		var tbl string
-		switch sub.Kind {
-		case sqlast.KindInsert:
-			if sub.Insert != nil {
-				retSel, tbl = sub.Insert.Returning, sub.Insert.Table
-			}
-		case sqlast.KindUpdate:
-			if sub.Update != nil {
-				retSel, tbl = sub.Update.Returning, sub.Update.Table
-			}
-		case sqlast.KindDelete:
-			if sub.Delete != nil {
-				retSel, tbl = sub.Delete.Returning, sub.Delete.Table
-			}
-		}
+		retSel, tbl, _ := stmtReturning(&sub)
 		if retSel == nil {
 			return nil, false
 		}
@@ -500,7 +509,7 @@ func (c *rowDescCatalog) resolveDerivedOutputsWithCTEs(
 		path, ok := directFieldPath(field)
 		if !ok {
 			origin := c.arrayAggOrigin(single, sources, field)
-			origin.name = derivedFieldName(field, nil)
+			origin.name = outputName(field)
 			out = append(out, origin)
 			continue
 		}
@@ -529,23 +538,10 @@ func (c *rowDescCatalog) resolveDerivedOutputsWithCTEs(
 			continue
 		}
 		origin := c.resolvePathOrigin(single, sources, path)
-		origin.name = derivedFieldName(field, path)
+		origin.name = outputName(field)
 		out = append(out, origin)
 	}
 	return out, true
-}
-
-func derivedFieldName(field *sqlast.ResultColumn, path *sqlast.PathExpr) string {
-	if field.Alias != "" {
-		return field.Alias
-	}
-	if path != nil && len(path.Segments) > 0 {
-		last := path.Segments[len(path.Segments)-1]
-		if !last.IsIndex {
-			return last.Key
-		}
-	}
-	return ""
 }
 
 func sourceForPath(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqlast.PathExpr) *sourceRelation {
@@ -586,12 +582,7 @@ func (c *rowDescCatalog) resolvePathOrigin(sel *sqlast.SelectStmt, sources []sou
 		var ptrBuf [128]byte
 		ptr := p.AppendPointer(ptrBuf[:0])
 		if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
-			return colOrigin{
-				tableOID:   src.oid,
-				attrNum:    entry.attrNum,
-				colInfo:    entry.colInfo,
-				hasColInfo: entry.hasColInfo,
-			}
+			return entry.origin(src.oid)
 		}
 		if len(p.Segments) == 1 && !p.Segments[0].IsIndex && p.Segments[0].Key == sqlast.DocumentColumn {
 			return colOrigin{tableOID: src.oid, attrNum: 0}
