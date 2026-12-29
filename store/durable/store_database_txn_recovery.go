@@ -327,6 +327,11 @@ func (recovery *databaseTxnRecovery) preflightAndReplay(
 		return nil
 	}
 	if recovery.decisions != nil {
+		if err := validateTxnDecisionWatermarks(
+			recovery.decisions, collections,
+		); err != nil {
+			return err
+		}
 		if _, err := validateTxnDecisionTables(
 			recovery.decisions, collections,
 		); err != nil {
@@ -585,6 +590,69 @@ func (recovery *databaseTxnRecovery) reconcileAfterOpens(collections []*Table) e
 		recovery.log.commitMu.Lock()
 		recovery.log.undischarged = 0
 		recovery.log.commitMu.Unlock()
+	}
+	return nil
+}
+
+func advanceTxnWatermark(prev, next storeio.TxnWatermark) storeio.TxnWatermark {
+	if next == (storeio.TxnWatermark{}) {
+		return prev
+	}
+	if prev == (storeio.TxnWatermark{}) || next.MarkerID != prev.MarkerID {
+		return next
+	}
+	if next.Epoch > prev.Epoch || (next.Epoch == prev.Epoch && next.TxnID > prev.TxnID) {
+		return next
+	}
+	return prev
+}
+
+func (c *Table) effectiveTxnWatermark(explicit storeio.TxnWatermark) storeio.TxnWatermark {
+	wm := c.txnWatermark
+	if c != nil && c.journalReplaying {
+		wm = advanceTxnWatermark(wm, c.replayTxnWatermark)
+	}
+	return advanceTxnWatermark(wm, explicit)
+}
+
+// validateTxnDecisionWatermarks fails closed whenever txn.vtm is rolled back,
+// truncated, or corrupted behind any participant table's durable watermark.
+// A different MarkerID is permitted here because L4 removes a fully discharged
+// marker before a later transaction mints a new identity; any live conditional
+// prepare from the old marker is still fenced by targetBindingResolver.
+// A strictly newer epoch is permitted because recycle advances Epoch only after
+// every conditional record in the prior epoch has been folded past.
+func validateTxnDecisionWatermarks(
+	decisions *storeio.TxnDecisions, collections []*Table,
+) error {
+	if decisions == nil {
+		return nil
+	}
+	markerID, epoch, maxTxnID := decisions.MarkerID(), decisions.Epoch(), decisions.MaxTxnID()
+	for _, c := range collections {
+		if c == nil {
+			continue
+		}
+		st := c.state.Load()
+		if st == nil {
+			continue
+		}
+		wm := st.root.TxnWatermark
+		if wm == (storeio.TxnWatermark{}) || wm.MarkerID != markerID {
+			continue
+		}
+		if wm.Epoch > epoch {
+			return fmt.Errorf(
+				"%w: transaction decision log epoch %d is behind table store %x watermark epoch %d (marker %x)",
+				storeio.ErrTxnMarkerCorrupt, epoch, c.storeID, wm.Epoch, wm.MarkerID,
+			)
+		}
+		if wm.Epoch == epoch && wm.TxnID > maxTxnID {
+			return fmt.Errorf(
+				"%w: transaction decision log max txn %d is behind table store %x watermark txn %d (marker %x epoch %d)",
+				storeio.ErrTxnMarkerCorrupt, maxTxnID, c.storeID, wm.TxnID, wm.MarkerID, wm.Epoch,
+			)
+		}
 	}
 	return nil
 }

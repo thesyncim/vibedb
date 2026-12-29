@@ -456,3 +456,38 @@ func TestStateRootRejectsResealedSemanticCorruption(t *testing.T) {
 		t.Fatalf("semantic corruption = %v, want %v", err, ErrStateRootCorrupt)
 	}
 }
+
+func TestStateRootTxnWatermarkRoundTripAndValidation(t *testing.T) {
+	root, fileEnd := testStateRoot(3)
+	wm := TxnWatermark{
+		MarkerID: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		Epoch:    2,
+		TxnID:    42,
+	}
+	root.TxnWatermark = wm
+	page := make([]byte, testSuperblockPageSize)
+	if _, err := encodeTestStateRootPayload(page, root, fileEnd); err != nil {
+		t.Fatalf("encode with watermark: %v", err)
+	}
+	decoded, err := decodeTestStateRootPayload(page, root, fileEnd)
+	if err != nil {
+		t.Fatalf("decode with watermark: %v", err)
+	}
+	if decoded.TxnWatermark != wm {
+		t.Fatalf("TxnWatermark = %+v, want %+v", decoded.TxnWatermark, wm)
+	}
+	for name, bad := range map[string]TxnWatermark{
+		"zero-marker": {Epoch: 1, TxnID: 1},
+		"zero-epoch":  {MarkerID: wm.MarkerID, TxnID: 1},
+		"zero-txn":    {MarkerID: wm.MarkerID, Epoch: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := root
+			invalid.TxnWatermark = bad
+			buf := make([]byte, testSuperblockPageSize)
+			if _, err := encodeTestStateRootPayload(buf, invalid, fileEnd); !errors.Is(err, ErrInvalidWrite) {
+				t.Fatalf("encode %s = %v, want %v", name, err, ErrInvalidWrite)
+			}
+		})
+	}
+}

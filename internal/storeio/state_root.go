@@ -58,9 +58,16 @@ const (
 	// reserved inside FileEnd for pages it writes without the writer.
 	stateRootStagingOffset = stateRootMigrationInstalledEnd
 	stateRootStagingEnd    = stateRootStagingOffset + 16
+	// stateRootTxnWatermarkOffset records the highest multi-table transaction
+	// decision reflected by this root as (MarkerID, Epoch, TxnID). Once a
+	// participant checkpoints past a committed decision and recycles its
+	// journal, catalog recovery compares this watermark against txn.vtm to fail
+	// closed if the decision log was truncated, corrupted, or rolled back.
+	stateRootTxnWatermarkOffset = stateRootStagingEnd
+	stateRootTxnWatermarkEnd    = stateRootTxnWatermarkOffset + 32
 	// stateRootReservedOffset begins the zero-filled suffix described on
 	// StateRootPayloadSize.
-	stateRootReservedOffset = stateRootStagingEnd
+	stateRootReservedOffset = stateRootTxnWatermarkEnd
 )
 
 // State-root option bits are durable equivalents of Store construction
@@ -139,6 +146,16 @@ func (ref PageRef) fitsIn(fileEnd uint64) bool {
 	return length <= fileEnd && ref.Offset <= fileEnd-length
 }
 
+// TxnWatermark is the durable proof in a participant StateRoot that the root
+// reflects a committed multi-table transaction decision identified by
+// (MarkerID, Epoch, TxnID). All fields are either zero (no multi-table commit
+// recorded) or non-zero.
+type TxnWatermark struct {
+	MarkerID [16]byte
+	Epoch    uint64
+	TxnID    uint64
+}
+
 // StateRoot is the compact, pointer-free graph root embedded in an InlineSuperblock.
 // PrimaryRoot selects the ordered document graph, ExactIndexRoot selects its
 // secondary indexes, and free-page state is carried by the inline root.
@@ -214,6 +231,10 @@ type StateRoot struct {
 	// with it set releases the whole region, since nothing durable can
 	// reference it. Zero length means no reservation.
 	StagingRegion FreeExtent
+	// TxnWatermark records the highest committed multi-table transaction
+	// reflected by this root so catalog recovery fails closed if txn.vtm is
+	// truncated, corrupted, or rolled back behind a flushed participant.
+	TxnWatermark TxnWatermark
 }
 
 // encodeStateRootPayload writes the identity-free StateRoot body shared by the
@@ -289,6 +310,18 @@ func encodeStateRootPayload(payload []byte, root StateRoot) {
 		payload[stateRootStagingOffset+8:stateRootStagingEnd],
 		root.StagingRegion.Length,
 	)
+	copy(
+		payload[stateRootTxnWatermarkOffset:stateRootTxnWatermarkOffset+16],
+		root.TxnWatermark.MarkerID[:],
+	)
+	binary.LittleEndian.PutUint64(
+		payload[stateRootTxnWatermarkOffset+16:stateRootTxnWatermarkOffset+24],
+		root.TxnWatermark.Epoch,
+	)
+	binary.LittleEndian.PutUint64(
+		payload[stateRootTxnWatermarkOffset+24:stateRootTxnWatermarkEnd],
+		root.TxnWatermark.TxnID,
+	)
 }
 
 // decodeStateRootPayload decodes the identity-free StateRoot body shared by
@@ -359,8 +392,20 @@ func decodeStateRootPayload(
 				payload[stateRootStagingOffset+8 : stateRootStagingEnd],
 			),
 		},
+		TxnWatermark: TxnWatermark{
+			Epoch: binary.LittleEndian.Uint64(
+				payload[stateRootTxnWatermarkOffset+16 : stateRootTxnWatermarkOffset+24],
+			),
+			TxnID: binary.LittleEndian.Uint64(
+				payload[stateRootTxnWatermarkOffset+24 : stateRootTxnWatermarkEnd],
+			),
+		},
 	}
 	copy(root.JournalID[:], payload[stateRootJournalIDOffset:stateRootJournalIDEnd])
+	copy(
+		root.TxnWatermark.MarkerID[:],
+		payload[stateRootTxnWatermarkOffset:stateRootTxnWatermarkOffset+16],
+	)
 	copy(
 		root.PageCatalogDigest[:],
 		payload[stateRootPageCatalogEnd:stateRootPageCatalogDigestEnd],
@@ -448,6 +493,11 @@ func validateStateRoot(root StateRoot, fileEnd uint64) error {
 			"%w: sealed physical capacity requires a rooted copy-on-write state",
 			ErrInvalidWrite,
 		)
+	}
+	if wm := root.TxnWatermark; wm != (TxnWatermark{}) &&
+		(wm.MarkerID == ([16]byte{}) || wm.Epoch == 0 || wm.TxnID == 0 ||
+			root.PhysicalCapacityBytes != 0) {
+		return fmt.Errorf("%w: transaction watermark", ErrInvalidWrite)
 	}
 	hasCatalog := root.IndexCount != 0 ||
 		root.Options&(StateOptionSchema|StateOptionSkipIndexes|StateOptionTinIndexes) != 0

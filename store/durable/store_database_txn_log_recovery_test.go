@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -660,4 +661,158 @@ func TestPublisherCheckpointedPrepare(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTxnMarkerWatermarkFailClosedAndInFlightTail(t *testing.T) {
+	opts := txnTestOptions()
+	dir := t.TempDir()
+	db, err := OpenDatabase(dir, DatabaseOptions{Options: opts})
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	a, err := db.CreateTable("a", opts)
+	if err != nil {
+		t.Fatalf("CreateTable(a): %v", err)
+	}
+	b, err := db.CreateTable("b", opts)
+	if err != nil {
+		t.Fatalf("CreateTable(b): %v", err)
+	}
+	log, err := db.ensureTxnLog()
+	if err != nil {
+		t.Fatalf("ensureTxnLog: %v", err)
+	}
+
+	// Commit tx1 and checkpoint only table a.
+	mustTxnUpdate2(t, db, "k1", `{"tx":1}`, "k1", `{"tx":1}`)
+	if err := a.Flush(); err != nil {
+		t.Fatalf("Flush(a) tx1: %v", err)
+	}
+	snapTx1 := captureDirSnapshot(t, "tx1", dir)
+	markerTx1 := mustReadTxnMarkerBytes(t, dir)
+
+	// In-flight / torn tx2 strictly ahead of a's flushed watermark (tx1) must
+	// continue to recover cleanly to tx1.
+	t.Run("inflight-torn-tail-recovers", func(t *testing.T) {
+		inflightDir := materializeSnapshot(t, snapTx1)
+		markerPath := filepath.Join(inflightDir, txnMarkerFilename)
+		raw := append([]byte(nil), markerTx1...)
+		// Simulate a torn record write at offset 1536 (past tx1 at 1024..1535).
+		copy(raw[1536:1540], []byte("VTMR"))
+		raw[1540] = 1
+		raw[1550] = 0x5A
+		if err := os.WriteFile(markerPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rdb, err := OpenDatabase(inflightDir, DatabaseOptions{Options: opts})
+		if err != nil {
+			t.Fatalf("OpenDatabase with torn in-flight tail: %v", err)
+		}
+		defer func() { _ = rdb.Close() }()
+		for _, name := range []string{"a", "b"} {
+			tbl, ok := rdb.Table(name)
+			if !ok {
+				t.Fatalf("missing table %s", name)
+			}
+			v, found := collectionDoc(t, tbl, "k1")
+			if !found || v != `{"tx":1}` {
+				t.Fatalf("table %s k1 = (%q, %v), want tx1", name, v, found)
+			}
+		}
+	})
+
+	// Commit tx2 and checkpoint only table a so a's root holds watermark tx2.
+	mustTxnUpdate2(t, db, "k2", `{"tx":2}`, "k2", `{"tx":2}`)
+	if err := a.Flush(); err != nil {
+		t.Fatalf("Flush(a) tx2: %v", err)
+	}
+	header := log.marker.Header()
+	snapTx2 := captureDirSnapshot(t, "tx2", dir)
+	markerTx2 := mustReadTxnMarkerBytes(t, dir)
+
+	// Any corruption, truncation, or rollback behind a's watermark must fail
+	// closed without rewriting txn.vtm.
+	for name, tc := range map[string]struct {
+		data []byte
+		want error
+	}{
+		"flip-tx2":      {data: flipByte(markerTx2, 1578, 0x04), want: storeio.ErrTxnMarkerCorrupt},
+		"flip-tx1":      {data: flipByte(markerTx2, 1050, 0x01), want: storeio.ErrTxnMarkerCorrupt},
+		"zero-tx2":      {data: zeroSector(markerTx2, 1536), want: storeio.ErrTxnMarkerCorrupt},
+		"zero-region":   {data: zeroSector(markerTx2, 1024), want: storeio.ErrTxnMarkerCorrupt},
+		"trunc-at-tx2":  {data: append([]byte(nil), markerTx2[:1536]...), want: nil},
+		"trunc-header":  {data: append([]byte(nil), markerTx2[:1024]...), want: nil},
+		"rollback-to-1": {data: append([]byte(nil), markerTx1...), want: storeio.ErrTxnMarkerCorrupt},
+	} {
+		t.Run("fail-closed/"+name, func(t *testing.T) {
+			files := cloneFiles(snapTx2.files)
+			files[txnMarkerFilename] = tc.data
+			faultDir := materializeSnapshot(t, dirSnapshot{name: name, files: files})
+			rdb, err := OpenDatabase(faultDir, DatabaseOptions{Options: opts})
+			if rdb != nil {
+				_ = rdb.Close()
+			}
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("%s: OpenDatabase err = %v, want %v", name, err, tc.want)
+				}
+			} else if err == nil {
+				t.Fatalf("%s: OpenDatabase unexpectedly succeeded on truncated txn.vtm", name)
+			}
+			after := mustReadTxnMarkerBytes(t, faultDir)
+			if !bytes.Equal(after, tc.data) {
+				t.Fatalf("%s: failed open mutated txn.vtm", name)
+			}
+		})
+	}
+
+	// Full checkpoint + legitimate Recycle to epoch+1 must succeed.
+	if err := b.Flush(); err != nil {
+		t.Fatalf("Flush(b) tx2: %v", err)
+	}
+	if err := log.marker.Recycle(header.Epoch + 1); err != nil {
+		t.Fatalf("Recycle: %v", err)
+	}
+	snapEpoch2 := captureDirSnapshot(t, "epoch2", dir)
+	t.Run("recycled-epoch-succeeds", func(t *testing.T) {
+		okDir := materializeSnapshot(t, snapEpoch2)
+		rdb, err := OpenDatabase(okDir, DatabaseOptions{Options: opts})
+		if err != nil {
+			t.Fatalf("OpenDatabase after recycle: %v", err)
+		}
+		defer func() { _ = rdb.Close() }()
+		for _, name := range []string{"a", "b"} {
+			tbl, ok := rdb.Table(name)
+			if !ok {
+				t.Fatalf("missing table %s", name)
+			}
+			if v, found := collectionDoc(t, tbl, "k2"); !found || v != `{"tx":2}` {
+				t.Fatalf("table %s k2 = (%q, %v), want tx2", name, v, found)
+			}
+		}
+	})
+
+	// Commit + flush in epoch 2 on the same MarkerID (without triggering L4
+	// removal via reopen), then revert txn.vtm back to epoch 1: must fail
+	// closed because participant watermark epoch (2) > marker epoch (1).
+	mustTxnUpdate2(t, db, "k3", `{"tx":3}`, "k3", `{"tx":3}`)
+	if err := a.Flush(); err != nil {
+		t.Fatalf("Flush(a) tx3: %v", err)
+	}
+	snapEpoch2Flushed := captureDirSnapshot(t, "epoch2-flushed", dir)
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	t.Run("epoch-rollback-fails-closed", func(t *testing.T) {
+		files := cloneFiles(snapEpoch2Flushed.files)
+		files[txnMarkerFilename] = append([]byte(nil), markerTx2...)
+		faultDir := materializeSnapshot(t, dirSnapshot{name: "epoch-rollback", files: files})
+		opened, err := OpenDatabase(faultDir, DatabaseOptions{Options: opts})
+		if opened != nil {
+			_ = opened.Close()
+		}
+		if !errors.Is(err, storeio.ErrTxnMarkerCorrupt) {
+			t.Fatalf("epoch rollback OpenDatabase err = %v, want ErrTxnMarkerCorrupt", err)
+		}
+	})
 }

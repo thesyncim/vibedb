@@ -561,6 +561,10 @@ func (cut *primaryCheckpointCut) prepareRoot(nextState *fileStoreState, storedRo
 		storedRoot.Options |= storeio.StateOptionPartialFold
 	}
 	nextState.root.Options = storedRoot.Options
+	if wm := c.effectiveTxnWatermark(cut.visible.root.TxnWatermark); wm != (storeio.TxnWatermark{}) {
+		nextState.root.TxnWatermark = advanceTxnWatermark(nextState.root.TxnWatermark, wm)
+		storedRoot.TxnWatermark = nextState.root.TxnWatermark
+	}
 	// Volatile primary frames begin at this exact persisted-address boundary.
 	// Keep the normalization proof executable: if a future page kind or fold
 	// geometry can append more than the byte-exact transaction budget, refuse
