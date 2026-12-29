@@ -47,7 +47,12 @@ func openDatabaseWithShardStorePolicy(
 	if err != nil {
 		return nil, err
 	}
-	if err := lockReplicatedWriter(shardPolicy.openOptions, lockFile); err != nil {
+	if openSeam := currentClusterOpenSeam(); openSeam != nil && shardPolicy.rawPolicy != nil {
+		if err := openSeam.LockWriter(shardPolicy.rawPolicy.OpenOptions, lockFile); err != nil {
+			_ = lockFile.Close()
+			return nil, fmt.Errorf("vibedb: lock SQL catalog %s: %w", absolute, err)
+		}
+	} else if err := lockReplicatedWriter(shardPolicy.openOptions, lockFile); err != nil {
 		_ = lockFile.Close()
 		return nil, fmt.Errorf("vibedb: lock SQL catalog %s: %w", absolute, err)
 	}
@@ -123,17 +128,31 @@ func openDatabaseWithShardStorePolicy(
 		}
 	}
 	d.catalog.ensureObjectMaps()
-	initializeIdentity, err := verifyShardStoreOpenPolicy(absolute, d.dataDir, &d.catalog, exists, shardPolicy)
-	if err != nil {
-		return nil, err
+	var (
+		initializeIdentity *ShardStoreIdentity
+		initializeRaw      []byte
+	)
+	if openSeam := currentClusterOpenSeam(); openSeam != nil {
+		policy := OpenPolicy{Mode: shardPolicy.mode}
+		if shardPolicy.rawPolicy != nil {
+			policy = *shardPolicy.rawPolicy
+		}
+		initializeRaw, err = openSeam.VerifyOpenPolicy(absolute, d.dataDir, d.catalog.catalogHost(), exists, policy)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		initializeIdentity, err = verifyShardStoreOpenPolicy(absolute, d.dataDir, &d.catalog, exists, shardPolicy)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if initializeIdentity != nil {
-		// The binding is the first durable record in a new shard root. Publish it
-		// before namespace fencing creates the private table directory, before
-		// transaction recovery, and before any durable table can be opened or
-		// repaired. A published-but-unfenced error is intentionally retryable only
-		// through an exact-coordinate InitializeShardStore call.
-		d.catalog.setShardStore(initializeIdentity)
+	if len(initializeRaw) != 0 || initializeIdentity != nil {
+		if len(initializeRaw) != 0 {
+			d.catalog.setClusterExtensionRaw(clusterExtShardStore, initializeRaw)
+		} else {
+			d.catalog.setShardStore(initializeIdentity)
+		}
 		d.catalogWritePending = true
 		var published bool
 		if shardPolicy.persistIdentity != nil {
@@ -143,11 +162,7 @@ func openDatabaseWithShardStorePolicy(
 		}
 		if err != nil {
 			if !published {
-				// The binding is still tentative. Failed-open teardown normally
-				// settles committed catalog mirrors; do not let that generic path
-				// retry a definitely unpublished initialization after its caller
-				// has already received an ordinary failure.
-				d.catalog.setShardStore(nil)
+				d.catalog.setClusterExtensionRaw(clusterExtShardStore, nil)
 				d.catalogWritePending = false
 			}
 			return nil, fmt.Errorf("vibedb: initialize shard store identity: %w", err)

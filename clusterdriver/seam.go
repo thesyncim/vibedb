@@ -2,6 +2,9 @@ package clusterdriver
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
@@ -9,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
 
 func init() {
@@ -18,7 +22,7 @@ func init() {
 type clusterSeam struct{}
 
 func (clusterSeam) Enabled() bool                      { return true }
-func (clusterSeam) Codec() sqldriver.ClusterCodec      { return nil }
+func (clusterSeam) Codec() sqldriver.ClusterCodec      { return clusterCodec{} }
 func (clusterSeam) Routing() sqldriver.RoutingSeam     { return routingSeam{} }
 func (clusterSeam) SystemTableName() string            { return SystemTableName }
 func (clusterSeam) TransitionCaptureTableName() string { return TransitionCaptureTableName }
@@ -33,6 +37,294 @@ func (clusterSeam) HasActiveApply(sqldriver.DriverHost) bool      { return false
 func (clusterSeam) HasActiveChildStage(sqldriver.DriverHost) bool { return false }
 func (clusterSeam) SchemaDigest(m *sqldriver.SchemaMeta) [32]byte {
 	return replstore.SchemaDigest(toRSSchemaView(m))
+}
+
+func (clusterSeam) LockWriter(openOptions any, lockFile *os.File) error {
+	var opts ReplicatedOpenOptions
+	if v, ok := openOptions.(ReplicatedOpenOptions); ok {
+		opts = v
+	}
+	return lockReplicatedWriter(opts, lockFile)
+}
+
+func (clusterSeam) VerifyOpenPolicy(
+	absolute, dataDir string,
+	catalog sqldriver.CatalogHost,
+	exists bool,
+	policy sqldriver.OpenPolicy,
+) (json.RawMessage, error) {
+	shardStore, err := catalogGetShardStoreErr(catalog)
+	if err != nil {
+		return nil, err
+	}
+	replicatedShardStore, err := catalogGetReplicatedShardStoreErr(catalog)
+	if err != nil {
+		return nil, err
+	}
+	replicatedApply, err := catalogGetReplicatedApplyErr(catalog)
+	if err != nil {
+		return nil, err
+	}
+	replicatedChildApply, err := catalogGetReplicatedChildApplyErr(catalog)
+	if err != nil {
+		return nil, err
+	}
+	expectedBinding, _ := policy.Expected.(ShardStoreBinding)
+	expectedIdentity, _ := policy.ExpectedIdentity.(ShardStoreIdentity)
+	expectedReplicated, _ := policy.ExpectedReplicated.(ReplicatedShardStoreIdentity)
+	expectedApply, _ := policy.ExpectedReplicatedApply.(ReplicatedApplyIdentity)
+	expectedOpts, _ := policy.ExpectedReplicatedOptions.(ReplicatedApplyOptions)
+	ssErr := func(op string, expected ShardStoreBinding, actual ShardStoreIdentity, cause error) error {
+		return &ShardStoreError{Op: op, Path: absolute, Expected: expected, Actual: actual, Err: cause}
+	}
+	switch policy.Mode {
+	case sqldriver.ShardStoreOpenGeneric:
+		if shardStore != nil {
+			return nil, ssErr("open generic catalog", ShardStoreBinding{}, *shardStore, ErrShardStoreIdentityMismatch)
+		}
+	case sqldriver.ShardStoreOpenInitialize:
+		if expectedIdentity != (ShardStoreIdentity{}) &&
+			(expectedIdentity.Binding() != expectedBinding ||
+				validateShardStoreIdentity(expectedIdentity) != nil) {
+			return nil, ErrShardStoreIdentityMismatch
+		}
+		if replicatedShardStore != nil {
+			return nil, fmt.Errorf("vibedb: initialize local shard store %s: %w", absolute, ErrDirectWriteFenced)
+		}
+		if shardStore != nil &&
+			(shardStore.Binding() != expectedBinding ||
+				expectedIdentity != (ShardStoreIdentity{}) && *shardStore != expectedIdentity) {
+			return nil, ssErr("initialize", expectedBinding, *shardStore, ErrShardStoreIdentityMismatch)
+		}
+		if shardStore == nil {
+			if exists {
+				return nil, ssErr("initialize existing unbound catalog", expectedBinding, ShardStoreIdentity{}, ErrShardStoreIdentityMismatch)
+			}
+			if _, statErr := os.Lstat(dataDir); statErr == nil {
+				return nil, ssErr("initialize existing unbound storage root", expectedBinding, ShardStoreIdentity{}, ErrShardStoreIdentityMismatch)
+			} else if !os.IsNotExist(statErr) {
+				return nil, statErr
+			}
+			identity := expectedIdentity
+			if identity == (ShardStoreIdentity{}) {
+				if identity, err = randomShardStoreIdentity(expectedBinding); err != nil {
+					return nil, err
+				}
+			}
+			enc := shardStoreIdentityVibe(identity)
+			return vibejson.Marshal(&enc)
+		}
+	case sqldriver.ShardStoreOpenExisting:
+		if !exists || shardStore == nil {
+			return nil, ssErr("open", expectedBinding, ShardStoreIdentity{}, ErrShardStoreUnbound)
+		}
+		if replicatedShardStore != nil {
+			return nil, fmt.Errorf("vibedb: open local shard store %s: %w", absolute, ErrDirectWriteFenced)
+		}
+		if shardStore.Binding() != expectedBinding {
+			return nil, ssErr("open", expectedBinding, *shardStore, ErrShardStoreIdentityMismatch)
+		}
+	case sqldriver.ShardStoreOpenReplicatedExisting:
+		if !exists || replicatedShardStore == nil {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedShardStoreUnbound, absolute)
+		}
+		if !replicatedShardStore.Equal(expectedReplicated) {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute)
+		}
+		if replicatedApply != nil {
+			return nil, fmt.Errorf("%w: activated root requires exact replicated apply identity", ErrReplicatedApplyMismatch)
+		}
+	case sqldriver.ShardStoreOpenReplicatedSettlement:
+		if !exists || replicatedShardStore == nil {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedShardStoreUnbound, absolute)
+		}
+		if replicatedShardStore.Binding != expectedReplicated.Binding ||
+			replicatedShardStore.LogID != policy.ExpectedReplicatedLogID ||
+			replicatedShardStore.UserTable != policy.ExpectedReplicatedUserTable ||
+			replicatedShardStore.Sidecars != expectedReplicated.Sidecars {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedShardStoreIdentityMismatch, absolute)
+		}
+		if replicatedApply != nil {
+			return nil, fmt.Errorf("%w: activated root requires replicated apply settlement", ErrReplicatedApplyMismatch)
+		}
+	case sqldriver.ShardStoreOpenReplicatedApplyExisting, sqldriver.ShardStoreOpenReplicatedSchemaTransition:
+		if !exists || replicatedShardStore == nil || replicatedApply == nil {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
+		}
+		if !replicatedShardStore.Equal(expectedReplicated) ||
+			!replicatedApply.identity().Equal(expectedApply) {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
+		}
+	case sqldriver.ShardStoreOpenReplicatedSnapshotTarget:
+		if !exists || replicatedShardStore == nil || !replicatedShardStore.Equal(expectedReplicated) {
+			return nil, ErrReplicatedShardStoreIdentityMismatch
+		}
+		retained := replicatedChildApply
+		if replicatedApply != nil {
+			retained = replicatedApply
+		}
+		if retained == nil || !retained.identity().Equal(expectedApply) {
+			return nil, ErrReplicatedApplyMismatch
+		}
+	case sqldriver.ShardStoreOpenReplicatedApplySettlement, sqldriver.ShardStoreOpenReplicatedChildStageResume:
+		if !exists || replicatedShardStore == nil || replicatedApply == nil {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
+		}
+		if !replicatedShardStore.Equal(expectedReplicated) ||
+			!replicatedApply.matchesOptions(*replicatedShardStore, expectedOpts) {
+			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
+		}
+	default:
+		return nil, errors.New("vibedb: invalid shard store open policy")
+	}
+	return nil, nil
+}
+
+const (
+	maxShardStoreIdentityJSONBytes = 2*(6*(1<<16-1)+2) + 256
+	maxShardStoreFenceJSONBytes    = 256
+)
+
+type clusterCodec struct{}
+
+func (clusterCodec) AppendCatalogExtensions(w vibejson.TrustedAppender, catalog sqldriver.CatalogHost) vibejson.TrustedAppender {
+	for _, key := range []string{
+		replCatalogKeyShardStore,
+		replCatalogKeyShardStoreFence,
+		replCatalogKeyReplicatedShardStore,
+		replCatalogKeyReplicatedApply,
+		replCatalogKeyReplicatedChildApply,
+	} {
+		if raw := catalog.ExtensionRaw(key); len(raw) != 0 {
+			w = w.RawUnchecked(`,"` + key + `":`).RawBytesUnchecked(raw)
+		}
+	}
+	return w
+}
+
+func (clusterCodec) DecodeCatalogExtension(c *vibejson.DecodeCursor, key string, catalog sqldriver.CatalogHost) error {
+	var (
+		raw []byte
+		err error
+	)
+	switch key {
+	case replCatalogKeyShardStore:
+		if err = sqldriver.CheckReplicatedValueByteBound(c, maxShardStoreIdentityJSONBytes, "vibedb: shard store identity exceeds its byte bound"); err != nil {
+			return err
+		}
+		var v ShardStoreIdentity
+		if err = decodeShardStoreIdentityVibe(c, &v); err != nil {
+			return err
+		}
+		enc := shardStoreIdentityVibe(v)
+		raw, err = vibejson.Marshal(&enc)
+	case replCatalogKeyShardStoreFence:
+		if err = sqldriver.CheckReplicatedValueByteBound(c, maxShardStoreFenceJSONBytes, "vibedb: shard store fence exceeds its byte bound"); err != nil {
+			return err
+		}
+		var v ShardStoreFence
+		if err = decodeShardStoreFenceVibe(c, &v); err != nil {
+			return err
+		}
+		enc := shardStoreFenceVibe(v)
+		raw, err = vibejson.Marshal(&enc)
+	case replCatalogKeyReplicatedShardStore:
+		if err = sqldriver.CheckReplicatedValueByteBound(c, maxReplicatedStoreJSONBytes, "vibedb: replicated shard store identity exceeds its byte bound"); err != nil {
+			return err
+		}
+		var v ReplicatedShardStoreIdentity
+		if err = decodeReplicatedStoreIdentityVibe(c, &v); err != nil {
+			return err
+		}
+		enc := replicatedStoreIdentityVibe{identity: v}
+		raw, err = vibejson.Marshal(&enc)
+	case replCatalogKeyReplicatedApply, replCatalogKeyReplicatedChildApply:
+		var v replicatedApplyMeta
+		if err = decodeReplicatedApplyMetaVibe(c, &v); err != nil {
+			return err
+		}
+		enc := replicatedApplyMetaVibe{meta: v}
+		raw, err = vibejson.Marshal(&enc)
+	}
+	if err != nil {
+		return err
+	}
+	catalog.SetExtensionRaw(key, raw)
+	return nil
+}
+
+func (clusterCodec) ValidateCatalogExtensions(catalog sqldriver.CatalogHost) error {
+	ss, err := catalogGetShardStoreErr(catalog)
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
+	}
+	if ss != nil {
+		if err := validateShardStoreIdentity(*ss); err != nil {
+			return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
+		}
+	}
+	fence, err := catalogGetShardStoreFenceErr(catalog)
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
+	}
+	if fence != nil {
+		if ss == nil {
+			return errors.New("vibedb: shard store fence requires a shard store identity")
+		}
+		if err := validateShardStoreFence(*fence); err != nil {
+			return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
+		}
+	}
+	rs, err := catalogGetReplicatedShardStoreErr(catalog)
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid replicated shard store identity: %w", err)
+	}
+	apply, err := catalogGetReplicatedApplyErr(catalog)
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid replicated apply metadata: %w", err)
+	}
+	childApply, err := catalogGetReplicatedChildApplyErr(catalog)
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid replicated child apply metadata: %w", err)
+	}
+	if rs != nil {
+		if err := validateReplicatedShardStoreIdentity(*rs); err != nil {
+			return fmt.Errorf("vibedb: invalid replicated shard store identity: %w", err)
+		}
+		if apply != nil {
+			if err := apply.validate(rs); err != nil {
+				return fmt.Errorf("vibedb: invalid replicated apply metadata: %w", err)
+			}
+		}
+		if childApply != nil {
+			if err := childApply.validate(rs); err != nil {
+				return fmt.Errorf("vibedb: invalid replicated child apply metadata: %w", err)
+			}
+		}
+	} else if apply != nil || childApply != nil {
+		return errors.New("vibedb: replicated apply metadata requires a replicated shard store identity")
+	}
+	return nil
+}
+
+func (clusterCodec) ExtensionsSizeUpperBound(catalog sqldriver.CatalogHost) (int, error) {
+	total := 0
+	for _, key := range []string{
+		replCatalogKeyShardStore,
+		replCatalogKeyShardStoreFence,
+		replCatalogKeyReplicatedShardStore,
+		replCatalogKeyReplicatedApply,
+		replCatalogKeyReplicatedChildApply,
+	} {
+		if raw := catalog.ExtensionRaw(key); len(raw) != 0 {
+			total += len(key) + 4 + len(raw)
+		}
+	}
+	if total == 0 {
+		return 0, nil
+	}
+	// Reserve generous headroom for indented encoding and metadata fields.
+	return total*2 + 1024, nil
 }
 
 type routingAdapter struct {

@@ -63,6 +63,7 @@ const (
 )
 
 type shardStoreOpenPolicy struct {
+	rawPolicy                   *OpenPolicy
 	mode                        shardStoreOpenMode
 	expected                    ShardStoreBinding
 	expectedIdentity            ShardStoreIdentity

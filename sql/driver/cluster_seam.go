@@ -301,6 +301,23 @@ func currentClusterSeam() ClusterSeam {
 	return *p
 }
 
+// ClusterOpenPolicySeam is an optional interface implemented by ClusterSeam
+// providers to verify shard-store and replicated open policies and writer locks
+// without leaking cluster types into sql/driver.
+type ClusterOpenPolicySeam interface {
+	VerifyOpenPolicy(absolute, dataDir string, catalog CatalogHost, exists bool, policy OpenPolicy) (newShardStoreRaw json.RawMessage, err error)
+	LockWriter(openOptions any, lockFile *os.File) error
+}
+
+func currentClusterOpenSeam() ClusterOpenPolicySeam {
+	seam := currentClusterSeam()
+	if seam == nil {
+		return nil
+	}
+	ops, _ := seam.(ClusterOpenPolicySeam)
+	return ops
+}
+
 func currentClusterCodec() ClusterCodec {
 	seam := currentClusterSeam()
 	if seam == nil {

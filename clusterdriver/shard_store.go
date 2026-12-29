@@ -241,15 +241,13 @@ func (d *Database) claimShardStoreServing(
 	var custom func() (bool, error)
 	if persist != nil {
 		custom = func() (bool, error) {
-			ops, _ := sqldriver.AsDriverStoreOps(host.core)
-			return persist(ops.Core())
+			return persist(host.core.Core())
 		}
 	}
 	if err := replapply.ClaimShardStoreServing(host, expected, fence, custom); err != nil {
 		return nil, err
 	}
-	ops, _ := sqldriver.AsDriverStoreOps(host.core)
-	claim, _ := ops.GetClusterSlot(sqldriver.ClusterSlotServingClaim).(*ShardStoreServingClaim)
+	claim, _ := host.core.GetClusterSlot(sqldriver.ClusterSlotServingClaim).(*ShardStoreServingClaim)
 	return claim, nil
 }
 

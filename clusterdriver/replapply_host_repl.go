@@ -199,19 +199,24 @@ func catalogGetShardStoreErr(c sqldriver.CatalogHost) (*ShardStoreIdentity, erro
 }
 
 func catalogGetShardStoreFence(c sqldriver.CatalogHost) *ShardStoreFence {
+	v, _ := catalogGetShardStoreFenceErr(c)
+	return v
+}
+
+func catalogGetShardStoreFenceErr(c sqldriver.CatalogHost) (*ShardStoreFence, error) {
 	if c == nil {
-		return nil
+		return nil, nil
 	}
 	raw := c.ExtensionRaw(replCatalogKeyShardStoreFence)
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 	var decoded shardStoreFenceVibe
 	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
-		return nil
+		return nil, err
 	}
 	v := ShardStoreFence(decoded)
-	return &v
+	return &v, nil
 }
 
 func catalogSetShardStoreFence(c sqldriver.CatalogHost, f *ShardStoreFence) {

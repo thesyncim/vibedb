@@ -1,7 +1,6 @@
 package clusterdriver
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -62,14 +61,11 @@ func TestCatalogFormatVersionForwardMigrationAndFailClosedFuture(t *testing.T) {
 	var decoded struct {
 		FormatVersion string `json:"format_version"`
 	}
-	if len(raw) <= 8+sha256.Size {
-		t.Fatalf("persisted catalog too short: %d", len(raw))
+	payload, err := sqldriver.UnwrapCatalogEnvelope(raw)
+	if err != nil {
+		t.Fatalf("UnwrapCatalogEnvelope: %v", err)
 	}
-	payloadStart := bytes.IndexByte(raw[8+sha256.Size:], '{')
-	if payloadStart < 0 {
-		t.Fatalf("persisted catalog missing JSON payload")
-	}
-	if err := json.Unmarshal(raw[8+sha256.Size+payloadStart:], &decoded); err != nil {
+	if err := json.Unmarshal(payload, &decoded); err != nil {
 		t.Fatalf("decode persisted catalog: %v", err)
 	}
 	if decoded.FormatVersion != clusterversion.CurrentFormatVersion.String() {

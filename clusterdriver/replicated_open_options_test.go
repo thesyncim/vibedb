@@ -148,16 +148,21 @@ func TestReplicatedOpeningPolicyReachesSQLTableWithoutReplayRetry(t *testing.T) 
 		}
 		t.Fatalf("default SQL open must remain immediate: %v", err)
 	}
-	_, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	policy := sqldriver.ShardStoreOpenPolicy{}
-	// TODO(test-seam): export ShardStoreOpenPolicy.openOptions from sql/driver.
+	deadline := time.Now().Add(time.Second)
+	policy := sqldriver.OpenPolicy{
+		OpenOptions:        ReplicatedOpenOptions{WriterLockContext: ctx, WriterLockDeadline: deadline},
+		WriterLockContext:  ctx,
+		WriterLockDeadline: deadline,
+		Mode:               sqldriver.ShardStoreOpenGeneric,
+	}
 	type result struct {
 		core sqldriver.DriverStoreOps
 		err  error
 	}
 	done := make(chan result, 1)
-	go func() { core, err := sqldriver.OpenWithPolicy(path, nil, policy); done <- result{core, err} }()
+	go func() { core, err := sqldriver.OpenWithPolicySpec(path, nil, policy); done <- result{core, err} }()
 	select {
 	case got := <-done:
 		if got.core != nil {
@@ -180,7 +185,11 @@ func TestReplicatedOpeningPolicyReachesSQLTableWithoutReplayRetry(t *testing.T) 
 		t.Fatal(err)
 	}
 	// Expired contention budget must not become a two-second recovery deadline.
-	core, err := sqldriver.OpenWithPolicy(path, nil, policy)
+	expired := time.Now().Add(-time.Second)
+	policy.OpenOptions = ReplicatedOpenOptions{WriterLockContext: context.Background(), WriterLockDeadline: expired}
+	policy.WriterLockContext = context.Background()
+	policy.WriterLockDeadline = expired
+	core, err := sqldriver.OpenWithPolicySpec(path, nil, policy)
 	if err != nil {
 		t.Fatalf("uncontended recovery after wait budget: %v", err)
 	}

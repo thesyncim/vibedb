@@ -4,6 +4,7 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"os"
+	"time"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -278,6 +279,8 @@ func (h driverStoreOps) SetReplicatedSnapshotRecovery(v bool) {
 // unexported sql/driver fields.
 type OpenPolicy struct {
 	LocalOpenContext            context.Context
+	WriterLockContext           context.Context
+	WriterLockDeadline          time.Time
 	OpenOptions                 any
 	Mode                        ShardStoreOpenMode
 	Expected                    any
@@ -312,6 +315,7 @@ func CloneTableForReplacement(orig *table, meta *tableMeta) *table {
 // OpenWithPolicySpec converts policy to shardStoreOpenPolicy and opens the database.
 func OpenWithPolicySpec(path string, syncDir func(string) error, policy OpenPolicy) (DriverStoreOps, error) {
 	p := shardStoreOpenPolicy{
+		rawPolicy:                   &policy,
 		localOpenContext:            policy.LocalOpenContext,
 		mode:                        policy.Mode,
 		expectedReplicatedLogID:     policy.ExpectedReplicatedLogID,
@@ -325,6 +329,11 @@ func OpenWithPolicySpec(path string, syncDir func(string) error, policy OpenPoli
 	}
 	if v, ok := policy.OpenOptions.(ReplicatedOpenOptions); ok {
 		p.openOptions = v
+	} else {
+		p.openOptions = ReplicatedOpenOptions{
+			WriterLockContext:  policy.WriterLockContext,
+			WriterLockDeadline: policy.WriterLockDeadline,
+		}
 	}
 	if v, ok := policy.Expected.(ShardStoreBinding); ok {
 		p.expected = v
@@ -424,12 +433,12 @@ func DatabaseFromConnector(c sqldriver.Connector) *Database {
 	return &Database{connector: dc}
 }
 
-func (r RetiredTable) Name() string              { return r.name }
-func (r RetiredTable) Path() string              { return r.path }
-func (r RetiredTable) Journal() string           { return r.journal }
-func (r RetiredTable) File() *os.File            { return r.file }
+func (r RetiredTable) Name() string               { return r.name }
+func (r RetiredTable) Path() string               { return r.path }
+func (r RetiredTable) Journal() string            { return r.journal }
+func (r RetiredTable) File() *os.File             { return r.file }
 func (r RetiredTable) Collection() *durable.Table { return r.collection }
-func (r RetiredTable) Removed() bool             { return r.removed }
+func (r RetiredTable) Removed() bool              { return r.removed }
 
 const MaxCatalogJSONDepth = maxCatalogJSONDepth
 
