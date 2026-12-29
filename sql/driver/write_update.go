@@ -196,17 +196,7 @@ func (c *conn) matchingKeysLocked(
 		maxBytes:     limits.MaxBatchBytes,
 		valueBytes:   valueBytes,
 	}
-	var where *sqlast.Expr
-	switch statement.Tree().Kind {
-	case sqlast.KindUpdate:
-		if statement.Tree().Update.Filter != nil {
-			where = statement.Tree().Update.Filter.Where
-		}
-	case sqlast.KindDelete:
-		if statement.Tree().Delete.Filter != nil {
-			where = statement.Tree().Delete.Filter.Where
-		}
-	}
+	where := mutationWhereExpr(statement.Tree())
 	keys, point, err := primaryPredicateKeys(
 		where, t.rowKeyPath(), args, c.pointKeys,
 		limits.MaxKeyBytes)

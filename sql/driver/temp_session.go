@@ -460,15 +460,7 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 }
 
 func skipJSONWS(b []byte, i int) int {
-	for i < len(b) {
-		switch b[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
+	return skipWS(b, i)
 }
 
 func skipTrustedJSONVal(b []byte, i int) (int, bool) {

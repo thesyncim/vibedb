@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // ErrGeneratedColumnWrite reports an attempt to explicitly insert or update a
@@ -640,68 +639,13 @@ func rewriteJSONObjectWithGeneratedSlots(
 	slots []genColSlot,
 	maxDocumentBytes int,
 ) ([]byte, error) {
-	iter, isObj := root.ObjectIter()
-	if !isObj && root.Kind() != jsondoc.Null {
+	if _, isObj := root.ObjectIter(); !isObj && root.Kind() != jsondoc.Null {
 		return nil, errors.New("vibedb: generated column target is not a JSON object")
 	}
-	out := make([]byte, 0, 128)
-	out = append(out, '{')
-	wrote := 0
-	var keyScratch [64]byte
-	keyText := keyScratch[:0]
-	if isObj {
-		for {
-			key, val, hasNext := iter.NextRaw()
-			if !hasNext {
-				break
-			}
-			var keyBytes []byte
-			if raw, clean := key.StringBytes(); clean {
-				keyBytes = raw
-			} else {
-				var textErr error
-				keyText, _, textErr = key.AppendText(keyText[:0])
-				if textErr != nil {
-					return nil, textErr
-				}
-				keyBytes = keyText
-			}
-			if wrote > 0 {
-				out = append(out, ',')
-			}
-			out = appendJSONStringBytes(out, keyBytes)
-			out = append(out, ':')
-			replaced := false
-			for i := range slots {
-				if slots[i].key == string(keyBytes) {
-					out = append(out, slots[i].value...)
-					replaced = true
-					break
-				}
-			}
-			if !replaced {
-				out = append(out, val.Bytes()...)
-			}
-			wrote++
-		}
-	}
-	for i := range slots {
-		if slots[i].present {
-			continue
-		}
-		if wrote > 0 {
-			out = append(out, ',')
-		}
-		out = appendJSONString(out, slots[i].key)
-		out = append(out, ':')
-		out = append(out, slots[i].value...)
-		wrote++
-	}
-	out = append(out, '}')
-	if maxDocumentBytes > 0 && len(out) > maxDocumentBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
+	return rewriteJSONObjectPatchingSlots(root, len(slots), maxDocumentBytes,
+		func(i int) (string, []byte, bool, bool) {
+			return slots[i].key, slots[i].value, true, slots[i].present
+		})
 }
 
 // applyUpdateAssignmentDefaults evaluates declared DEFAULT expressions (or

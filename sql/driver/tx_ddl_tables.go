@@ -5,11 +5,8 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
 
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -89,71 +86,15 @@ func (t *tx) stageCreateTable(
 	if len(definition.PrimaryKey) > maxPrimaryKeyColumns {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 	}
-	var pointers []string
-	var primaries []vibejson.CompiledPointer
-	var pointer string
-	var primary vibejson.CompiledPointer
-	if len(definition.PrimaryKey) == 0 {
-		pointer = syntheticRowIDPath
-		compiled, cpErr := vibejson.CompilePointer(pointer)
-		if cpErr != nil {
-			return nil, fmt.Errorf("vibedb: compile synthetic primary-key path %q: %w", pointer, cpErr)
-		}
-		primary = compiled
-		pointers = []string{pointer}
-		primaries = []vibejson.CompiledPointer{primary}
-	} else {
-		pkPaths := statement.Tree().CreateTable.PrimaryKey
-		pointers = make([]string, len(pkPaths))
-		primaries = make([]vibejson.CompiledPointer, len(pkPaths))
-		for i, path := range pkPaths {
-			ptr := string(path.AppendPointer(nil))
-			pointers[i] = ptr
-			compiled, cpErr := vibejson.CompilePointer(ptr)
-			if cpErr != nil {
-				return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
-			}
-			primaries[i] = compiled
-			if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
-				return nil, fmt.Errorf("vibedb: CREATE TABLE %q primary key: %w", definition.Name, err)
-			}
-		}
-		pointer = pointers[0]
-		primary = primaries[0]
+	pointers, primaries, pointer, primary, err := resolveCreateTablePrimaryKeys(definition, statement.Tree().CreateTable)
+	if err != nil {
+		return nil, err
 	}
 	if err := d.cluster.validatePlacementLocality(definition.Name, pointers); err != nil {
 		return nil, err
 	}
 
-	var uniqueIndexes []indexMeta
-	if ct := statement.Tree().CreateTable; ct != nil {
-		idxOrdinal := 0
-		addUnique := func(paths []string) {
-			if len(paths) == 0 || slices.Equal(paths, pointers) {
-				return
-			}
-			idxOrdinal++
-			uniqueIndexes = append(uniqueIndexes, indexMeta{
-				Name:   fmt.Sprintf("%s_uq_%d", definition.Name, idxOrdinal),
-				Paths:  paths,
-				Unique: true,
-			})
-		}
-		for _, col := range ct.Columns {
-			if col.Unique && col.Path != nil {
-				addUnique([]string{string(col.Path.AppendPointer(nil))})
-			}
-		}
-		for _, uq := range ct.UniqueConstraints {
-			paths := make([]string, 0, len(uq))
-			for _, p := range uq {
-				if p != nil {
-					paths = append(paths, string(p.AppendPointer(nil)))
-				}
-			}
-			addUnique(paths)
-		}
-	}
+	uniqueIndexes := buildCreateTableUniqueIndexes(definition.Name, statement.Tree().CreateTable, pointers, false)
 
 	var primaryKeysMeta []string
 	var tablePrimaries []vibejson.CompiledPointer
@@ -164,13 +105,6 @@ func (t *tx) stageCreateTable(
 	schemaMetaVal := schemaMetaForCreate(definition.Schema, statement.Tree().CreateTable)
 	var checkSQLs []string
 	var checkNames []string
-	addCheck := func(name, sqlText string) {
-		if sqlText == "" {
-			return
-		}
-		checkSQLs = append(checkSQLs, sqlText)
-		checkNames = append(checkNames, name)
-	}
 	var createdSeqs []shadowPendingSeq
 	if ct := statement.Tree().CreateTable; ct != nil {
 		var funcResolver func(string) bool
@@ -180,92 +114,13 @@ func (t *tx) stageCreateTable(
 		if err := validateGeneratedColumnDefsWithResolver(ct.Columns, funcResolver); err != nil {
 			return nil, err
 		}
-		if schemaMetaVal != nil {
-			var colAttrs ddlRecordMap[createTableColAttr]
-			for _, col := range ct.Columns {
-				if col.Path != nil {
-					colPath := string(col.Path.AppendPointer(nil))
-					colName := strings.TrimPrefix(colPath, "/")
-					var attr *createTableColAttr
-					ensureAttr := func() *createTableColAttr {
-						if attr == nil {
-							attr = colAttrs.getOrAdd(colPath)
-						}
-						return attr
-					}
-					if col.HasDefault && col.DefaultSQL != "" {
-						ensureAttr().defaultSQL = col.DefaultSQL
-					}
-					if col.HasGenerated && col.GeneratedSQL != "" {
-						ensureAttr().generatedSQL = col.GeneratedSQL
-					}
-					if col.ExactNumeric {
-						ensureAttr().exactNumeric = true
-					}
-					if col.SQLType != "" {
-						ensureAttr().sqlType = col.SQLType
-					}
-					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-						seqName := t.allocateShadowSequenceNameLocked(definition.Name, colName, createdSeqs)
-						state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
-						if seqErr != nil {
-							return nil, seqErr
-						}
-						createdSeqs = append(createdSeqs, shadowPendingSeq{name: seqName, state: state})
-						a := ensureAttr()
-						a.identitySeq = seqName
-						if col.Serial != sqlast.SerialNone {
-							a.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-						} else if col.Identity == sqlast.IdentityAlways {
-							a.identity = "always"
-						} else if col.Identity == sqlast.IdentityByDefault {
-							a.identity = "by_default"
-						}
-					}
-				}
-				if col.CheckSQL != "" {
-					addCheck(col.CheckName, col.CheckSQL)
-				}
-			}
-			for i := range schemaMetaVal.Fields {
-				a, ok := colAttrs.get(schemaMetaVal.Fields[i].Path)
-				if !ok {
-					continue
-				}
-				if a.defaultSQL != "" {
-					schemaMetaVal.Fields[i].DefaultSQL = a.defaultSQL
-				}
-				if a.identity != "" {
-					schemaMetaVal.Fields[i].Identity = a.identity
-				}
-				if a.identitySeq != "" {
-					schemaMetaVal.Fields[i].IdentitySequence = a.identitySeq
-				}
-				if a.generatedSQL != "" {
-					schemaMetaVal.Fields[i].GeneratedExpr = a.generatedSQL
-				}
-				if a.exactNumeric {
-					schemaMetaVal.Fields[i].ExactNumeric = true
-				}
-				if a.sqlType != "" {
-					schemaMetaVal.Fields[i].SQLType = a.sqlType
-				}
-			}
-		} else {
-			for _, col := range ct.Columns {
-				if col.CheckSQL != "" {
-					addCheck(col.CheckName, col.CheckSQL)
-				}
-			}
-		}
-		for i, chkSQL := range ct.CheckSQLs {
-			if chkSQL != "" {
-				chkName := ""
-				if i < len(ct.CheckNames) {
-					chkName = ct.CheckNames[i]
-				}
-				addCheck(chkName, chkSQL)
-			}
+		checkSQLs, checkNames, err = collectCreateTableColumnMeta(definition.Name, ct, schemaMetaVal, false, func(colName string, state sequenceMeta) (string, error) {
+			seqName := t.allocateShadowSequenceNameLocked(definition.Name, colName, createdSeqs)
+			createdSeqs = append(createdSeqs, shadowPendingSeq{name: seqName, state: state})
+			return seqName, nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	if !hasNonEmptyString(checkNames) {
@@ -351,15 +206,6 @@ func (t *tx) stageCreateTable(
 type shadowPendingSeq struct {
 	name  string
 	state sequenceMeta
-}
-
-type createTableColAttr struct {
-	defaultSQL   string
-	identity     string
-	identitySeq  string
-	generatedSQL string
-	sqlType      string
-	exactNumeric bool
 }
 
 func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending []shadowPendingSeq) string {

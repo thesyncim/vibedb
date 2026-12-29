@@ -46,30 +46,9 @@ func (p *Prepared) WriteMemoryDirectPGv3(
 	if !isMemoryDirectEligibleSelect(sel) {
 		return dst, 0, false, nil
 	}
-	width := len(colOIDs)
-	if width == 0 || width > 1664 || width != len(sel.Columns) {
+	anyFallible, ok := validatePGDirectWireShape(colOIDs, formats)
+	if !ok || len(colOIDs) != len(sel.Columns) {
 		return dst, 0, false, nil
-	}
-	if len(formats) != 0 && len(formats) != 1 && len(formats) != width {
-		return dst, 0, false, nil
-	}
-	if 2+4*width > pgDirectMaxDataRowBytes {
-		return dst, 0, false, nil
-	}
-	var anyFallible bool
-	for i := range width {
-		switch colOIDs[i] {
-		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
-		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
-			anyFallible = true
-		default:
-			return dst, 0, false, nil
-		}
-		f := pgDirectFormatFor(formats, i)
-		if f != 0 && f != 1 {
-			return dst, 0, false, nil
-		}
 	}
 
 	tbl, _, _ := c.temps.lookup(sel.From[0].Name)
@@ -218,6 +197,17 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 		if ex == nil || ex.Subquery != nil || ex.RightPath != nil {
 			return -1, false
 		}
+		maybeNegate := func(idx int32, negated bool) (int32, bool) {
+			if !negated {
+				return idx, true
+			}
+			if len(nodes)+1 > exprjit.MaxOps {
+				return -1, false
+			}
+			nIdx := int32(len(nodes))
+			nodes = append(nodes, exprjit.Unary(exprjit.OpNot, idx))
+			return nIdx, true
+		}
 		switch ex.Kind {
 		case sqlast.ExprCompare:
 			slot := d.colSlot(ex.Path)
@@ -250,15 +240,7 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 			}
 			idx := int32(len(nodes))
 			nodes = append(nodes, exprjit.Binary(op, lhs, rhs))
-			if ex.Negated {
-				if len(nodes)+1 > exprjit.MaxOps {
-					return -1, false
-				}
-				nIdx := int32(len(nodes))
-				nodes = append(nodes, exprjit.Unary(exprjit.OpNot, idx))
-				return nIdx, true
-			}
-			return idx, true
+			return maybeNegate(idx, ex.Negated)
 		case sqlast.ExprBetween:
 			if len(ex.List) != 2 {
 				return -1, false
@@ -279,15 +261,7 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 			nodes = append(nodes, exprjit.ConstI64(hiVal))
 			idx := int32(len(nodes))
 			nodes = append(nodes, exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
-			if ex.Negated {
-				if len(nodes)+1 > exprjit.MaxOps {
-					return -1, false
-				}
-				nIdx := int32(len(nodes))
-				nodes = append(nodes, exprjit.Unary(exprjit.OpNot, idx))
-				return nIdx, true
-			}
-			return idx, true
+			return maybeNegate(idx, ex.Negated)
 		case sqlast.ExprAnd, sqlast.ExprOr:
 			if len(ex.Kids) == 0 {
 				return -1, false
@@ -338,6 +312,51 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 	return int(root), numCols, true
 }
 
+func (d *memoryColumns) resolveDirectColSlots(cols []sqlast.ResultColumn, buf []int) ([]int, bool) {
+	slots := buf[:0]
+	if len(cols) > len(buf) {
+		slots = make([]int, 0, len(cols))
+	}
+	for i := range cols {
+		s := d.colSlot(cols[i].Path)
+		if s < 0 {
+			return nil, false
+		}
+		slots = append(slots, s)
+	}
+	return slots, true
+}
+
+func (d *memoryColumns) singleIntAggSlot(cols []sqlast.ResultColumn, keySlot int) (int, bool) {
+	valSlot := -1
+	for i := range cols {
+		col := &cols[i]
+		switch col.Agg {
+		case sqlast.AggNone:
+			if keySlot < 0 || d.colSlot(col.Path) != keySlot {
+				return -1, false
+			}
+		case sqlast.AggCount:
+			if col.Path != nil && !d.isIntCol(d.colSlot(col.Path)) {
+				return -1, false
+			}
+		case sqlast.AggSum, sqlast.AggMin, sqlast.AggMax, sqlast.AggAvg:
+			s := d.colSlot(col.Path)
+			if !d.isIntCol(s) {
+				return -1, false
+			}
+			if valSlot < 0 {
+				valSlot = s
+			} else if valSlot != s {
+				return -1, false
+			}
+		default:
+			return -1, false
+		}
+	}
+	return valSlot, true
+}
+
 func (p *Prepared) writeMemoryDirectAgg(
 	ctx context.Context,
 	dst []byte,
@@ -370,27 +389,9 @@ func (p *Prepared) writeMemoryDirectAgg(
 		return dst[:baseLen], 0, false, nil
 	}
 	// Support single integer aggregate column (plus any number of COUNT(*)/COUNT(intCol)).
-	valSlot := -1
-	for i := range width {
-		col := &sel.Columns[i]
-		switch col.Agg {
-		case sqlast.AggCount:
-			if col.Path != nil && !d.isIntCol(d.colSlot(col.Path)) {
-				return dst[:baseLen], 0, false, nil
-			}
-		case sqlast.AggSum, sqlast.AggMin, sqlast.AggMax, sqlast.AggAvg:
-			s := d.colSlot(col.Path)
-			if !d.isIntCol(s) {
-				return dst[:baseLen], 0, false, nil
-			}
-			if valSlot < 0 {
-				valSlot = s
-			} else if valSlot != s {
-				return dst[:baseLen], 0, false, nil
-			}
-		default:
-			return dst[:baseLen], 0, false, nil
-		}
+	valSlot, ok := d.singleIntAggSlot(sel.Columns, -1)
+	if !ok {
+		return dst[:baseLen], 0, false, nil
 	}
 
 	filtNode, numCols, ok := d.compileFilterExpr(sel.Where, args, exec)
@@ -511,31 +512,9 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 	if keySlot < 0 || (keySlot == d.primary && d.keys != nil) {
 		return dst[:baseLen], 0, false, nil
 	}
-	valSlot := -1
-	for i := range sel.Columns {
-		col := &sel.Columns[i]
-		switch col.Agg {
-		case sqlast.AggNone:
-			if d.colSlot(col.Path) != keySlot {
-				return dst[:baseLen], 0, false, nil
-			}
-		case sqlast.AggCount:
-			if col.Path != nil && !d.isIntCol(d.colSlot(col.Path)) {
-				return dst[:baseLen], 0, false, nil
-			}
-		case sqlast.AggSum, sqlast.AggMin, sqlast.AggMax, sqlast.AggAvg:
-			s := d.colSlot(col.Path)
-			if !d.isIntCol(s) {
-				return dst[:baseLen], 0, false, nil
-			}
-			if valSlot < 0 {
-				valSlot = s
-			} else if valSlot != s {
-				return dst[:baseLen], 0, false, nil
-			}
-		default:
-			return dst[:baseLen], 0, false, nil
-		}
+	valSlot, ok := d.singleIntAggSlot(sel.Columns, keySlot)
+	if !ok {
+		return dst[:baseLen], 0, false, nil
 	}
 	if valSlot < 0 {
 		valSlot = keySlot
@@ -628,16 +607,9 @@ func (p *Prepared) writeMemoryDirectPoint(
 	}
 	width := len(sel.Columns)
 	var slotsBuf [16]int
-	slots := slotsBuf[:0]
-	if width > len(slotsBuf) {
-		slots = make([]int, 0, width)
-	}
-	for i := range width {
-		s := d.colSlot(sel.Columns[i].Path)
-		if s < 0 {
-			return dst[:baseLen], 0, false, nil
-		}
-		slots = append(slots, s)
+	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
+	if !ok {
+		return dst[:baseLen], 0, false, nil
 	}
 	var keyBuf [maxPageKeyBytes]byte
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
@@ -675,16 +647,9 @@ func (p *Prepared) writeMemoryDirectScan(
 	}
 	width := len(sel.Columns)
 	var slotsBuf [16]int
-	slots := slotsBuf[:0]
-	if width > len(slotsBuf) {
-		slots = make([]int, 0, width)
-	}
-	for i := range width {
-		s := d.colSlot(sel.Columns[i].Path)
-		if s < 0 {
-			return dst[:baseLen], 0, false, nil
-		}
-		slots = append(slots, s)
+	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
+	if !ok {
+		return dst[:baseLen], 0, false, nil
 	}
 
 	var matched []uint32

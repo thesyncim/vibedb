@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangeidx"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -77,33 +75,12 @@ func newRangeRegistry() *rangeRegistry {
 	return &rangeRegistry{}
 }
 
-func (r *rangeRegistry) hasIndexName(name string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findName(name) != nil
-}
-
-func (r *rangeRegistry) hasTableEntries(tableName string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findTable(tableName) != nil
-}
-
 func (r *rangeRegistry) hasExcludes(tableName string) bool {
 	if r == nil {
 		return false
 	}
 	sp := r.snap.Load().findTable(tableName)
 	return sp != nil && sp.flags&rangeEntryExclude != 0
-}
-
-func (r *rangeRegistry) tableEntries(tableName string) sidecarEntrySlice[rangeIndexEntry] {
-	if r == nil {
-		return sidecarEntrySlice[rangeIndexEntry]{}
-	}
-	return r.snap.Load().tableEntries(tableName)
 }
 
 func (r *rangeRegistry) tableExcludes(tableName string) sidecarEntrySlice[rangeIndexEntry] {
@@ -132,9 +109,7 @@ func (r *rangeRegistry) addEntry(e *rangeIndexEntry) {
 	if e.meta.Kind == "exclude" {
 		flags = rangeEntryExclude
 	}
-	r.mu.Lock()
-	r.addLocked(rangeRegistryKey(e.meta), e.meta.Table, flags, e)
-	r.mu.Unlock()
+	r.sidecarRegistry.addEntry(rangeRegistryKey(e.meta), e.meta.Table, flags, e)
 }
 
 func rangeRegistryKey(m rangeIndexMeta) string {
@@ -145,37 +120,28 @@ func rangeRegistryKey(m rangeIndexMeta) string {
 }
 
 func (r *rangeRegistry) removeByKey(key string) *rangeIndexEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.removeLocked(key)
+	return r.removeEntry(key)
+}
+
+func readRangeIndexMeta(e *rangeIndexEntry) rangeIndexMeta {
+	e.mu.RLock()
+	m := e.meta
+	e.mu.RUnlock()
+	return m
+}
+
+func cmpRangeIndexMeta(a, b rangeIndexMeta) int {
+	if c := strings.Compare(a.Table, b.Table); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 func (r *rangeRegistry) snapshotMetas() []rangeIndexMeta {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.entries) == 0 {
-		return nil
-	}
-	out := make([]rangeIndexMeta, 0, len(r.entries))
-	for i := range r.entries {
-		e := r.entries[i].entry
-		e.mu.RLock()
-		out = append(out, e.meta)
-		e.mu.RUnlock()
-	}
-	slices.SortFunc(out, func(a, b rangeIndexMeta) int {
-		if c := strings.Compare(a.Table, b.Table); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
+	return snapshotSidecarMetas(&r.sidecarRegistry, readRangeIndexMeta, cmpRangeIndexMeta)
 }
 
 func (d *database) rangeCatalogPath() string {
@@ -186,17 +152,7 @@ func (d *database) persistRangeCatalogLocked() error {
 	if d.rangeIdx == nil {
 		return nil
 	}
-	if err := os.MkdirAll(d.dataDir, 0o700); err != nil {
-		return fmt.Errorf("vibedb: create directory for range index catalog: %w", err)
-	}
-	payload, err := json.Marshal(rangeCatalogFile{
-		Version: 1,
-		Indexes: d.rangeIdx.snapshotMetas(),
-	})
-	if err != nil {
-		return fmt.Errorf("vibedb: encode range index catalog: %w", err)
-	}
-	return atomicWriteFile(d.rangeCatalogPath(), payload, d.directorySync)
+	return persistSidecarCatalog(d, &d.rangeIdx.sidecarRegistry, d.rangeCatalogPath(), "range index catalog", readRangeIndexMeta, cmpRangeIndexMeta)
 }
 
 func newRangeIndexEntry(dataDir string, meta rangeIndexMeta, table *tableMeta) (*rangeIndexEntry, error) {
@@ -323,14 +279,7 @@ func (d *database) rangeRegistryLocked() (*rangeRegistry, error) {
 					entry.nextDocID = nextID
 					entry.docIDToKey = idToKey
 					entry.docIDDead = idDead
-					n := idToKey.Len()
-					km := bytemap.NewTable[uint64](n)
-					for i := 1; i < n; i++ {
-						if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) > 0 {
-							km.Put(k, uint64(i))
-						}
-					}
-					entry.keyMap = km
+					entry.keyMap, _ = buildSidecarKeyToDocID(idToKey, idDead)
 					loaded = true
 				}
 			}
@@ -522,18 +471,9 @@ func (d *database) tryDropRangeIndexLocked(drop *sqlast.DropIndexStmt) (bool, er
 	if drop == nil || d.rangeIdx == nil {
 		return false, nil
 	}
-	removed := d.rangeIdx.removeByKey(drop.Name)
-	if removed == nil {
-		return false, nil
-	}
-	if err := d.persistRangeCatalogLocked(); err != nil {
-		d.rangeIdx.addEntry(removed)
-		return true, err
-	}
-	_ = os.Remove(removed.vrngPath)
-	_ = os.Remove(removed.mapPath)
-	d.advanceLayoutEpochLocked()
-	return true, nil
+	return tryDropSidecarIndex(d, &d.rangeIdx.sidecarRegistry, drop.Name, d.persistRangeCatalogLocked, d.rangeIdx.addEntry, func(e *rangeIndexEntry) []string {
+		return []string{e.vrngPath, e.mapPath}
+	})
 }
 
 // --- Live Mutation Maintenance -----------------------------------------------
@@ -599,27 +539,21 @@ func (d *database) maybeFlushRangeEntryLocked(e *rangeIndexEntry, t *table) {
 	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	_ = e.persistLocked(tableGen, d.directorySync)
+	_ = e.persistLocked(sidecarTableGen(t), d.directorySync)
 }
 
 func (d *database) rangeOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.rangeIdx == nil || len(seeds) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
+	if d.rangeIdx == nil || len(seeds) == 0 {
 		return
 	}
-	entries := d.rangeIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
 		}
 		d.maybeFlushRangeEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (r *rangeRegistry) tableHasDirtyColumn(tableName, colName string) bool {
@@ -645,28 +579,24 @@ func (r *rangeRegistry) tableHasDirtyColumn(tableName, colName string) bool {
 }
 
 func (d *database) rangeOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.rangeIdx == nil || len(keys) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
+	if d.rangeIdx == nil || len(keys) == 0 {
 		return
 	}
-	entries := d.rangeIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
 		}
 		d.maybeFlushRangeEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.rangeIdx == nil || state == nil || !d.rangeIdx.hasTableEntries(tableName) {
+	if d.rangeIdx == nil || state == nil {
 		return
 	}
-	entries := d.rangeIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
 		if state.truncated {
 			_ = d.rebuildRangeEntryLocked(e, t)
 			e.mu.Lock()
@@ -674,61 +604,33 @@ func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state 
 			e.dirtyOps = sidecarFlushDirtyThreshold
 			d.maybeFlushRangeEntryLocked(e, t)
 			e.mu.Unlock()
-			continue
+			return
 		}
 		e.mu.Lock()
-		for wi := range state.writes.count() {
-			k, mut := state.writes.at(wi)
-			if !mut.existed && mut.remove {
-				continue
-			}
-			if mut.remove || len(mut.document()) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, mut.document())
-			}
-		}
+		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertDocLocked)
 		d.maybeFlushRangeEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) rangeOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.rangeIdx == nil || tp == nil || len(tp.edits) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
+	if d.rangeIdx == nil || tp == nil || len(tp.edits) == 0 {
 		return
 	}
-	entries := d.rangeIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
 		e.mu.Lock()
-		for i := range tp.edits {
-			ed := &tp.edits[i]
-			if !ed.existed && ed.remove {
-				continue
-			}
-			k := tp.KeyString(i)
-			if ed.remove || len(ed.newDoc) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, ed.newDoc)
-			}
-		}
+		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertDocLocked)
 		d.maybeFlushRangeEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) rangeOnTruncateTableLocked(tableName string, t *table) {
-	if d.rangeIdx == nil || !d.rangeIdx.hasTableEntries(tableName) {
+	if d.rangeIdx == nil {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	entries := d.rangeIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	tableGen := sidecarTableGen(t)
+	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
@@ -742,44 +644,32 @@ func (d *database) rangeOnTruncateTableLocked(tableName string, t *table) {
 		}
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) rangeOnDropTableLocked(tableName string) {
-	if d.rangeIdx == nil || !d.rangeIdx.hasTableEntries(tableName) {
+	if d.rangeIdx == nil {
 		return
 	}
-	entries := d.rangeIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		d.rangeIdx.removeByKey(rangeRegistryKey(e.meta))
-		_ = os.Remove(e.vrngPath)
-		_ = os.Remove(e.mapPath)
-	}
-	_ = d.persistRangeCatalogLocked()
+	sidecarDropTableEntries(&d.rangeIdx.sidecarRegistry, tableName,
+		func(e *rangeIndexEntry) string { return rangeRegistryKey(e.meta) },
+		func(e *rangeIndexEntry) { _ = os.Remove(e.vrngPath); _ = os.Remove(e.mapPath) },
+		d.persistRangeCatalogLocked,
+	)
 }
 
 func (d *database) flushRangeIndexesLocked() error {
 	if d.rangeIdx == nil {
 		return nil
 	}
-	entries := d.rangeIdx.snapshotEntries()
-	var firstErr error
-	for _, e := range entries {
-		t := d.tables.get(e.meta.Table)
-		var tableGen uint64
-		if t != nil && t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
+	return flushSidecarIndexes(d, &d.rangeIdx.sidecarRegistry, func(e *rangeIndexEntry) string { return e.meta.Table }, func(e *rangeIndexEntry, tableGen uint64) error {
 		e.mu.Lock()
-		if e.dirty {
-			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		defer e.mu.Unlock()
+		if !e.dirty {
+			return nil
 		}
-		e.mu.Unlock()
-	}
-	return firstErr
+		return e.persistLocked(tableGen, d.directorySync)
+	})
 }
 
 // --- GiST Range Query Pushdown (@>, &&, <@) ----------------------------------
@@ -947,31 +837,5 @@ func (c *conn) rangeQuerySource(
 		return query.Source{}, false, nil
 	}
 	sc.docIDs = docIDs
-
-	if len(docIDs) == 0 {
-		entry.mu.RUnlock()
-		return query.FromSnapshot(store.Snapshot{}), true, nil
-	}
-	if t.collection == nil && snap == nil {
-		entry.mu.RUnlock()
-		return query.FromSnapshot(store.Snapshot{}), true, nil
-	}
-	var ownSnap bool
-	if snap == nil {
-		if err := t.collection.SnapshotInto(&sc.snap); err != nil {
-			entry.mu.RUnlock()
-			return query.Source{}, false, err
-		}
-		snap = &sc.snap
-		ownSnap = true
-	}
-	if ownSnap {
-		defer sc.snap.Close()
-	}
-	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, entry.docIDToKey, entry.docIDDead, docIDs)
-	entry.mu.RUnlock()
-	if err != nil {
-		return query.Source{}, false, err
-	}
-	return src, true, nil
+	return c.materializeSidecarDocIDsSource(ctx, t, snap, &sc.snap, &entry.mu, entry.docIDToKey, entry.docIDDead, docIDs)
 }

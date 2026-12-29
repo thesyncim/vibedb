@@ -299,13 +299,7 @@ func (s *stmt) queryCatalogRowsLocked(ctx context.Context, args []any) (*rows, e
 	return s.runQuerySource(ctx, args, source)
 }
 
-func (s *stmt) runDurableCatalog(ctx context.Context, args []any, catalog *durable.DatabaseSnapshot) (*rows, error) {
-	// Generalized SQL joins materialize their physical, derived, and CTE
-	// operands inside the query runtime. Give that runtime the coherent
-	// durable catalog directly so every physical operand can retain its
-	// durable scan/index path. The catalog is needed only until RunInto
-	// returns: durable cells are copied into result- or relation-owned
-	// storage before then.
+func (s *stmt) runDurableCatalogCursor(args []any, catalog *durable.DatabaseSnapshot) (query.Cursor, error) {
 	joinIdxSrc := s.conn.bindDurableJoinIndexSource(catalog)
 	catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
 	prevWorkers := s.conn.exec.Options.Workers
@@ -324,12 +318,26 @@ func (s *stmt) runDurableCatalog(ctx context.Context, args []any, catalog *durab
 	closeErr := catalog.Close()
 	if runErr != nil {
 		if closeErr != nil {
-			return nil, errors.Join(runErr, closeErr)
+			return query.Cursor{}, errors.Join(runErr, closeErr)
 		}
-		return nil, runErr
+		return query.Cursor{}, runErr
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return query.Cursor{}, closeErr
+	}
+	return cursor, nil
+}
+
+func (s *stmt) runDurableCatalog(ctx context.Context, args []any, catalog *durable.DatabaseSnapshot) (*rows, error) {
+	// Generalized SQL joins materialize their physical, derived, and CTE
+	// operands inside the query runtime. Give that runtime the coherent
+	// durable catalog directly so every physical operand can retain its
+	// durable scan/index path. The catalog is needed only until RunInto
+	// returns: durable cells are copied into result- or relation-owned
+	// storage before then.
+	cursor, err := s.runDurableCatalogCursor(args, catalog)
+	if err != nil {
+		return nil, err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err

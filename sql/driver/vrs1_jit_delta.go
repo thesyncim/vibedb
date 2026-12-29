@@ -86,140 +86,17 @@ func vrs1DeltaRowInPKRange(delta *durable.VRS1DeltaOverlay, dr int, idx *durable
 func (bp *vrs1BoundPred) evalDeltaValue(delta *durable.VRS1DeltaOverlay, dr int) bool {
 	switch bp.kind {
 	case durable.TypedColInt64, durable.TypedColTimestamp:
-		v := delta.Ints[bp.col][dr]
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			switch bp.op {
-			case sqlast.OpEq:
-				return v == bp.i1
-			case sqlast.OpNe:
-				return v != bp.i1
-			case sqlast.OpLt:
-				return v < bp.i1
-			case sqlast.OpLe:
-				return v <= bp.i1
-			case sqlast.OpGt:
-				return v > bp.i1
-			case sqlast.OpGe:
-				return v >= bp.i1
-			}
-		case sqlast.ExprBetween:
-			in := v >= bp.i1 && v <= bp.i2
-			if bp.negated {
-				return !in
-			}
-			return in
-		case sqlast.ExprIn:
-			found := false
-			for _, x := range bp.iList {
-				if v == x {
-					found = true
-					break
-				}
-			}
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
+		return evalVRS1OrderedPred(bp, delta.Ints[bp.col][dr], bp.i1, bp.i2, bp.iList)
 	case durable.TypedColFloat64:
 		v := delta.Floats[bp.col][dr]
 		if math.IsNaN(v) {
 			return false
 		}
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			switch bp.op {
-			case sqlast.OpEq:
-				return v == bp.f1
-			case sqlast.OpNe:
-				return v != bp.f1
-			case sqlast.OpLt:
-				return v < bp.f1
-			case sqlast.OpLe:
-				return v <= bp.f1
-			case sqlast.OpGt:
-				return v > bp.f1
-			case sqlast.OpGe:
-				return v >= bp.f1
-			}
-		case sqlast.ExprBetween:
-			in := v >= bp.f1 && v <= bp.f2
-			if bp.negated {
-				return !in
-			}
-			return in
-		case sqlast.ExprIn:
-			found := false
-			for _, x := range bp.fList {
-				if v == x {
-					found = true
-					break
-				}
-			}
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
+		return evalVRS1OrderedPred(bp, v, bp.f1, bp.f2, bp.fList)
 	case durable.TypedColBool:
-		v := delta.Bools[bp.col][dr]
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			if bp.op == sqlast.OpEq {
-				return v == bp.b1
-			}
-			return v != bp.b1
-		case sqlast.ExprIn:
-			found := false
-			for _, x := range bp.bList {
-				if v == x {
-					found = true
-					break
-				}
-			}
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
+		return evalVRS1BoolPred(bp, delta.Bools[bp.col][dr])
 	case durable.TypedColText:
-		raw := byteview.String(delta.Texts[bp.col][dr])
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			switch bp.op {
-			case sqlast.OpEq:
-				return raw == bp.s1
-			case sqlast.OpNe:
-				return raw != bp.s1
-			case sqlast.OpLt:
-				return raw < bp.s1
-			case sqlast.OpLe:
-				return raw <= bp.s1
-			case sqlast.OpGt:
-				return raw > bp.s1
-			case sqlast.OpGe:
-				return raw >= bp.s1
-			}
-		case sqlast.ExprBetween:
-			in := raw >= bp.s1 && raw <= bp.s2
-			if bp.negated {
-				return !in
-			}
-			return in
-		case sqlast.ExprIn:
-			found := false
-			for _, x := range bp.sList {
-				if raw == x {
-					found = true
-					break
-				}
-			}
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
+		return evalVRS1OrderedPred(bp, byteview.String(delta.Texts[bp.col][dr]), bp.s1, bp.s2, bp.sList)
 	}
 	return false
 }

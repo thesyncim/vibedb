@@ -9,27 +9,89 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMeta) error {
-	if err := c.BeginObject("SQL catalog property graph metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog property graph metadata must be a JSON object")
+// decodeVibeObject parses a strict JSON object whose fields are known in
+// fields, rejecting duplicates and unknown keys and returning the seen bitmask.
+func decodeVibeObject(
+	c *vibejson.DecodeCursor,
+	objectLabel string,
+	errLabel string,
+	fieldLabel string,
+	fields vibejson.FieldSet,
+	mark func(seen *uint64, index int, label string, name string) error,
+	assign func(index int) error,
+) (uint64, error) {
+	if err := c.BeginObject(objectLabel); err != nil {
+		return 0, errors.New("vibedb: " + errLabel + " must be a JSON object")
 	}
-	var decoded propertyGraphMeta
 	var seen uint64
 	for first := true; ; first = false {
 		name, ok, err := c.NextField(first)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if !ok {
 			break
 		}
-		index, known := propertyGraphMetaFields.Lookup(name, true)
+		index, known := fields.Lookup(name, true)
 		if !known {
-			return unknownCatalogMember("property_graph", name)
+			return 0, unknownCatalogMember(fieldLabel, name)
 		}
-		if err := markCatalogField(&seen, index, "property_graph", name); err != nil {
+		if err := mark(&seen, index, fieldLabel, name); err != nil {
+			return 0, err
+		}
+		if err := assign(index); err != nil {
+			return 0, err
+		}
+	}
+	return seen, nil
+}
+
+func decodeCatalogObject(
+	c *vibejson.DecodeCursor,
+	objectLabel string,
+	errLabel string,
+	fieldLabel string,
+	fields vibejson.FieldSet,
+	assign func(index int) error,
+) (uint64, error) {
+	return decodeVibeObject(c, objectLabel, errLabel, fieldLabel, fields, markCatalogField, assign)
+}
+
+func decodeBoundedCatalogArray[T any](
+	c *vibejson.DecodeCursor,
+	label string,
+	maxLen int,
+	dst *[]T,
+	elem func(*vibejson.DecodeCursor, *T) error,
+) error {
+	if err := c.BeginArray(label); err != nil {
+		return errors.New("vibedb: " + label + " must be a JSON array")
+	}
+	decoded := make([]T, 0)
+	for first := true; ; first = false {
+		more, err := c.NextElement(first)
+		if err != nil {
 			return err
 		}
+		if !more {
+			break
+		}
+		if len(decoded) >= maxLen {
+			return fmt.Errorf("vibedb: %s exceeds the format limit of %d", label, maxLen)
+		}
+		var item T
+		if err := elem(c, &item); err != nil {
+			return err
+		}
+		decoded = append(decoded, item)
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMeta) error {
+	var decoded propertyGraphMeta
+	seen, err := decodeCatalogObject(c, "SQL catalog property graph metadata", "SQL catalog property graph metadata", "property_graph", propertyGraphMetaFields, func(index int) error {
 		var value string
 		if err := c.String(&value); err != nil {
 			return err
@@ -52,6 +114,10 @@ func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMet
 		case 7:
 			decoded.EdgeWhere = strings.Clone(value)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if seen&(1<<0) == 0 || decoded.Vertices == "" {
 		return errors.New("vibedb: property graph metadata is missing vertices")
@@ -76,233 +142,151 @@ func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMet
 }
 
 func decodeSequenceMetaVibe(c *vibejson.DecodeCursor, dst *sequenceMeta) error {
-	if err := c.BeginObject("SQL catalog sequence metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog sequence metadata must be a JSON object")
-	}
 	var decoded sequenceMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := sequenceMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("sequence", name)
-		}
-		if err := markCatalogField(&seen, index, "sequence", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "SQL catalog sequence metadata", "SQL catalog sequence metadata", "sequence", sequenceMetaFields, func(index int) error {
 		switch index {
 		case 0:
-			err = c.Int(&decoded.Increment)
+			return c.Int(&decoded.Increment)
 		case 1:
-			err = c.Int(&decoded.MinValue)
+			return c.Int(&decoded.MinValue)
 		case 2:
-			err = c.Int(&decoded.MaxValue)
+			return c.Int(&decoded.MaxValue)
 		case 3:
-			err = c.Int(&decoded.Start)
+			return c.Int(&decoded.Start)
 		case 4:
-			err = c.Int(&decoded.Cache)
+			return c.Int(&decoded.Cache)
 		case 5:
-			err = c.Bool(&decoded.Cycle)
+			return c.Bool(&decoded.Cycle)
 		case 6:
-			err = c.Bool(&decoded.Called)
+			return c.Bool(&decoded.Called)
 		case 7:
-			err = c.Int(&decoded.Last)
+			return c.Int(&decoded.Last)
 		case 8:
-			err = c.Uint(&decoded.Version)
+			return c.Uint(&decoded.Version)
 		case 9:
-			err = decodeBoundedCatalogString(c, &decoded.OwnerTable, maxCatalogTableNameBytes, "sequence owner_table")
+			return decodeBoundedCatalogString(c, &decoded.OwnerTable, maxCatalogTableNameBytes, "sequence owner_table")
 		case 10:
-			err = decodeBoundedCatalogString(c, &decoded.OwnerColumn, maxCatalogTableNameBytes, "sequence owner_column")
+			return decodeBoundedCatalogString(c, &decoded.OwnerColumn, maxCatalogTableNameBytes, "sequence owner_column")
 		case 11:
-			err = decodeBoundedCatalogString(c, &decoded.DataType, 32, "sequence data_type")
+			return decodeBoundedCatalogString(c, &decoded.DataType, 32, "sequence data_type")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
-	if err := c.BeginObject("SQL catalog table metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog table metadata must be a JSON object")
-	}
 	var decoded tableMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := tableMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("table metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "table metadata", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "SQL catalog table metadata", "SQL catalog table metadata", "table metadata", tableMetaFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.PrimaryKey, maxCatalogBytes, "primary key")
+			return decodeBoundedCatalogString(c, &decoded.PrimaryKey, maxCatalogBytes, "primary key")
 		case 1:
 			decoded.Schema = new(schemaMeta)
-			err = decodeSchemaMetaVibe(c, decoded.Schema)
+			return decodeSchemaMetaVibe(c, decoded.Schema)
 		case 2:
-			err = decodeIndexListVibe(c, &decoded.Indexes)
+			return decodeIndexListVibe(c, &decoded.Indexes)
 		case 3:
-			err = decodeBoundedCatalogString(c, &decoded.Storage, maxCatalogBytes, "storage identity")
+			return decodeBoundedCatalogString(c, &decoded.Storage, maxCatalogBytes, "storage identity")
 		case 4:
-			err = c.Bool(&decoded.Materialized)
+			return c.Bool(&decoded.Materialized)
 		case 5:
-			err = c.Uint(&decoded.SealedRecoveryJournalBytes)
+			return c.Uint(&decoded.SealedRecoveryJournalBytes)
 		case 6:
-			err = decodeStringListVibe(c, &decoded.PrimaryKeys, maxPrimaryKeyColumns, "primary keys")
+			return decodeStringListVibe(c, &decoded.PrimaryKeys, maxPrimaryKeyColumns, "primary keys")
 		case 7:
-			err = decodeStringListVibe(c, &decoded.Checks, 64, "check constraints")
+			return decodeStringListVibe(c, &decoded.Checks, 64, "check constraints")
 		case 8:
-			err = decodeOptionalCatalogList(c, &decoded.ForeignKeys, "foreign_keys", 128,
+			return decodeOptionalCatalogList(c, &decoded.ForeignKeys, "foreign_keys", 128,
 				"foreign key count exceeds bound")
 		case 9:
 			decoded.MaterializedView = new(materializedViewMeta)
-			err = decodeMaterializedViewMetaVibe(c, decoded.MaterializedView)
+			return decodeMaterializedViewMetaVibe(c, decoded.MaterializedView)
 		case 10:
 			decoded.Stats = new(TableStats)
-			err = decodeTableStatsVibe(c, decoded.Stats)
+			return decodeTableStatsVibe(c, decoded.Stats)
 		case 11:
-			err = c.Bool(&decoded.Columnar)
+			return c.Bool(&decoded.Columnar)
 		case 12:
-			err = decodeStringListVibe(c, &decoded.CheckNames, 64, "check constraint names")
+			return decodeStringListVibe(c, &decoded.CheckNames, 64, "check constraint names")
 		case 13:
-			err = decodeTriggers(c, &decoded.Triggers)
+			return decodeTriggers(c, &decoded.Triggers)
 		case 14:
 			decoded.Partitioning = new(tablePartitionMeta)
-			err = decodePartitioningMetaVibe(c, decoded.Partitioning)
+			return decodePartitioningMetaVibe(c, decoded.Partitioning)
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	dst.PrimaryKey = decoded.PrimaryKey
-	dst.PrimaryKeys = decoded.PrimaryKeys
-	dst.Schema = decoded.Schema
-	dst.Indexes = decoded.Indexes
-	dst.Triggers = decoded.Triggers
-	dst.Checks = decoded.Checks
-	dst.CheckNames = decoded.CheckNames
-	dst.ForeignKeys = decoded.ForeignKeys
-	dst.Storage = decoded.Storage
-	dst.Materialized = decoded.Materialized
-	dst.Columnar = decoded.Columnar
-	dst.SealedRecoveryJournalBytes = decoded.SealedRecoveryJournalBytes
-	dst.MaterializedView = decoded.MaterializedView
-	dst.Stats = decoded.Stats
-	dst.Partitioning = decoded.Partitioning
+	*dst = decoded
 	dst.invalidateCompiledConstraints()
 	return nil
 }
 
 func decodePartitioningMetaVibe(c *vibejson.DecodeCursor, dst *tablePartitionMeta) error {
-	if err := c.BeginObject("table partitioning metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog partitioning must be a JSON object")
-	}
 	var decoded tablePartitionMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := partitioningFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("partitioning metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "partitioning metadata", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "table partitioning metadata", "SQL catalog partitioning", "partitioning metadata", partitioningFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.KeyColumn, maxCatalogTableNameBytes, "partition key_column")
+			return decodeBoundedCatalogString(c, &decoded.KeyColumn, maxCatalogTableNameBytes, "partition key_column")
 		case 1:
-			err = decodeBoundedCatalogString(c, &decoded.KeyType, 64, "partition key_type")
+			return decodeBoundedCatalogString(c, &decoded.KeyType, 64, "partition key_type")
 		case 2:
-			err = c.Int(&decoded.RetentionNS)
+			return c.Int(&decoded.RetentionNS)
 		case 3:
-			err = c.Int(&decoded.IntervalNS)
+			return c.Int(&decoded.IntervalNS)
 		case 4:
-			err = decodeStringListVibe(c, &decoded.ClusterBy, 64, "partition cluster_by")
+			return decodeStringListVibe(c, &decoded.ClusterBy, 64, "partition cluster_by")
 		case 5:
-			err = decodeStringListVibe(c, &decoded.SkipColumns, 128, "partition skip_columns")
+			return decodeStringListVibe(c, &decoded.SkipColumns, 128, "partition skip_columns")
 		case 6:
-			err = decodeBoundedCatalogString(c, &decoded.DefaultChild, maxCatalogTableNameBytes, "partition default_child")
+			return decodeBoundedCatalogString(c, &decoded.DefaultChild, maxCatalogTableNameBytes, "partition default_child")
 		case 7:
-			err = decodeOptionalCatalogList(c, &decoded.Children, "partitioning children", maxCatalogTables,
+			return decodeOptionalCatalogList(c, &decoded.Children, "partitioning children", maxCatalogTables,
 				"child partition count exceeds table budget")
 		case 8:
-			err = decodeBoundedCatalogString(c, &decoded.Parent, maxCatalogTableNameBytes, "partition parent")
+			return decodeBoundedCatalogString(c, &decoded.Parent, maxCatalogTableNameBytes, "partition parent")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeChildPartitionMetaVibe(c *vibejson.DecodeCursor, dst *childPartitionMeta) error {
-	if err := c.BeginObject("child partition metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog child partition entry must be a JSON object")
-	}
 	var decoded childPartitionMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := childPartitionFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("child partition metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "child partition metadata", name); err != nil {
-			return err
-		}
+	seen, err := decodeCatalogObject(c, "child partition metadata", "SQL catalog child partition entry", "child partition metadata", childPartitionFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "child partition name")
+			return decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "child partition name")
 		case 1:
-			err = decodeBoundedCatalogString(c, &decoded.Lower, maxCatalogTableNameBytes, "child partition lower")
+			return decodeBoundedCatalogString(c, &decoded.Lower, maxCatalogTableNameBytes, "child partition lower")
 		case 2:
-			err = decodeBoundedCatalogString(c, &decoded.Upper, maxCatalogTableNameBytes, "child partition upper")
+			return decodeBoundedCatalogString(c, &decoded.Upper, maxCatalogTableNameBytes, "child partition upper")
 		case 3:
-			err = c.Bool(&decoded.HasLower)
+			return c.Bool(&decoded.HasLower)
 		case 4:
-			err = c.Bool(&decoded.HasUpper)
+			return c.Bool(&decoded.HasUpper)
 		case 5:
-			err = c.Int(&decoded.LowerNum)
+			return c.Int(&decoded.LowerNum)
 		case 6:
-			err = c.Int(&decoded.UpperNum)
+			return c.Int(&decoded.UpperNum)
 		case 7:
-			err = c.Bool(&decoded.IsNumeric)
+			return c.Bool(&decoded.IsNumeric)
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if seen&1 == 0 || decoded.Name == "" {
 		return errors.New("vibedb: SQL catalog child partition entry is missing name")
@@ -312,204 +296,119 @@ func decodeChildPartitionMetaVibe(c *vibejson.DecodeCursor, dst *childPartitionM
 }
 
 func decodeMaterializedViewMetaVibe(c *vibejson.DecodeCursor, dst *materializedViewMeta) error {
-	if err := c.BeginObject("materialized view metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog materialized_view must be a JSON object")
-	}
 	var decoded materializedViewMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := materializedViewMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("materialized view metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "materialized view metadata", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "materialized view metadata", "SQL catalog materialized_view", "materialized view metadata", materializedViewMetaFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Query, maxCatalogViewQueryBytes, "materialized view query")
+			return decodeBoundedCatalogString(c, &decoded.Query, maxCatalogViewQueryBytes, "materialized view query")
 		case 1:
-			err = decodeStringListVibe(c, &decoded.Columns, maxCatalogViewColumns, "materialized view columns")
+			return decodeStringListVibe(c, &decoded.Columns, maxCatalogViewColumns, "materialized view columns")
 		case 2:
-			err = decodeStringListVibe(c, &decoded.Outputs, maxCatalogViewColumns, "materialized view outputs")
+			return decodeStringListVibe(c, &decoded.Outputs, maxCatalogViewColumns, "materialized view outputs")
 		case 3:
-			err = c.Bool(&decoded.Populated)
+			return c.Bool(&decoded.Populated)
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeTableStatsVibe(c *vibejson.DecodeCursor, dst *TableStats) error {
-	if err := c.BeginObject("table stats"); err != nil {
-		return errors.New("vibedb: SQL catalog stats must be a JSON object")
-	}
 	var decoded TableStats
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := tableStatsFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("table stats", name)
-		}
-		if err := markCatalogField(&seen, index, "table stats", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "table stats", "SQL catalog stats", "table stats", tableStatsFields, func(index int) error {
 		switch index {
 		case 0:
-			err = c.Uint(&decoded.RowCount)
+			return c.Uint(&decoded.RowCount)
 		case 1:
-			err = c.Int(&decoded.UpdatedUnixNano)
+			return c.Int(&decoded.UpdatedUnixNano)
 		case 2:
-			err = decodeOptionalCatalogList(c, &decoded.Columns, "stats columns", 1024,
+			return decodeOptionalCatalogList(c, &decoded.Columns, "stats columns", 1024,
 				"column stats count exceeds bound")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeColumnStatsVibe(c *vibejson.DecodeCursor, dst *ColumnStats) error {
-	if err := c.BeginObject("column stats entry"); err != nil {
-		return errors.New("vibedb: SQL catalog column stats entry must be a JSON object")
-	}
 	var decoded ColumnStats
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := columnStatsFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("column stats entry", name)
-		}
-		if err := markCatalogField(&seen, index, "column stats entry", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "column stats entry", "SQL catalog column stats entry", "column stats entry", columnStatsFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "column stats name")
+			return decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "column stats name")
 		case 1:
-			err = c.Uint(&decoded.NullCount)
+			return c.Uint(&decoded.NullCount)
 		case 2:
-			err = c.Uint(&decoded.NonNullCount)
+			return c.Uint(&decoded.NonNullCount)
 		case 3:
-			err = c.Uint(&decoded.DistinctEstimate)
+			return c.Uint(&decoded.DistinctEstimate)
 		case 4:
-			err = decodeBoundedCatalogString(c, &decoded.MinJSON, maxCatalogBytes, "column stats min")
+			return decodeBoundedCatalogString(c, &decoded.MinJSON, maxCatalogBytes, "column stats min")
 		case 5:
-			err = decodeBoundedCatalogString(c, &decoded.MaxJSON, maxCatalogBytes, "column stats max")
+			return decodeBoundedCatalogString(c, &decoded.MaxJSON, maxCatalogBytes, "column stats max")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeForeignKeyMetaVibe(c *vibejson.DecodeCursor, dst *foreignKeyMeta) error {
-	if err := c.BeginObject("foreign key metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog foreign key metadata must be a JSON object")
-	}
 	var decoded foreignKeyMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := foreignKeyMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("foreign key metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "foreign key metadata", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "foreign key metadata", "SQL catalog foreign key metadata", "foreign key metadata", foreignKeyMetaFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "foreign key name")
+			return decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "foreign key name")
 		case 1:
-			err = decodeStringListVibe(c, &decoded.Columns, 16, "foreign key columns")
+			return decodeStringListVibe(c, &decoded.Columns, 16, "foreign key columns")
 		case 2:
-			err = decodeBoundedCatalogString(c, &decoded.RefTable, maxCatalogTableNameBytes, "foreign key ref_table")
+			return decodeBoundedCatalogString(c, &decoded.RefTable, maxCatalogTableNameBytes, "foreign key ref_table")
 		case 3:
-			err = decodeStringListVibe(c, &decoded.RefColumns, 16, "foreign key ref_columns")
+			return decodeStringListVibe(c, &decoded.RefColumns, 16, "foreign key ref_columns")
 		case 4:
-			err = decodeBoundedCatalogString(c, &decoded.OnDelete, 32, "foreign key on_delete")
+			return decodeBoundedCatalogString(c, &decoded.OnDelete, 32, "foreign key on_delete")
 		case 5:
-			err = decodeBoundedCatalogString(c, &decoded.OnUpdate, 32, "foreign key on_update")
+			return decodeBoundedCatalogString(c, &decoded.OnUpdate, 32, "foreign key on_update")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeViewMetaVibe(c *vibejson.DecodeCursor, dst *viewMeta) error {
-	if err := c.BeginObject("SQL catalog view metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog view metadata must be a JSON object")
-	}
 	var decoded viewMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := viewMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("view metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "view metadata", name); err != nil {
-			return err
-		}
+	seen, err := decodeCatalogObject(c, "SQL catalog view metadata", "SQL catalog view metadata", "view metadata", viewMetaFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Query, maxCatalogViewQueryBytes, "view query")
+			return decodeBoundedCatalogString(c, &decoded.Query, maxCatalogViewQueryBytes, "view query")
 		case 1:
-			err = decodeStringListVibe(c, &decoded.Columns, maxCatalogViewColumns, "view columns")
+			return decodeStringListVibe(c, &decoded.Columns, maxCatalogViewColumns, "view columns")
 		case 2:
-			err = decodeStringListVibe(c, &decoded.Outputs, maxCatalogViewColumns, "view outputs")
+			return decodeStringListVibe(c, &decoded.Outputs, maxCatalogViewColumns, "view outputs")
 		case 3:
-			err = decodeStringListVibe(c, &decoded.ViewDependencies, maxCatalogViewDependencies, "view dependencies")
+			return decodeStringListVibe(c, &decoded.ViewDependencies, maxCatalogViewDependencies, "view dependencies")
 		case 4:
-			err = decodeStringListVibe(c, &decoded.TableDependencies, maxCatalogViewDependencies, "table dependencies")
+			return decodeStringListVibe(c, &decoded.TableDependencies, maxCatalogViewDependencies, "table dependencies")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if seen&1 == 0 {
 		return fmt.Errorf("vibedb: SQL catalog view metadata is missing member %q", "query")
@@ -522,177 +421,82 @@ func decodeViewMetaVibe(c *vibejson.DecodeCursor, dst *viewMeta) error {
 }
 
 func decodeSchemaMetaVibe(c *vibejson.DecodeCursor, dst *schemaMeta) error {
-	if err := c.BeginObject("SQL catalog schema"); err != nil {
-		return errors.New("vibedb: SQL catalog schema must be a JSON object")
-	}
 	var decoded schemaMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := schemaMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("schema", name)
-		}
-		if err := markCatalogField(&seen, index, "schema", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "SQL catalog schema", "SQL catalog schema", "schema", schemaMetaFields, func(index int) error {
 		if index == 0 {
-			err = c.Uint(&decoded.Root)
-		} else {
-			err = decodeSchemaFieldsVibe(c, &decoded.Fields)
+			return c.Uint(&decoded.Root)
 		}
-		if err != nil {
-			return err
-		}
+		return decodeSchemaFieldsVibe(c, &decoded.Fields)
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeSchemaFieldsVibe(c *vibejson.DecodeCursor, dst *[]schemaFieldMeta) error {
-	if err := c.BeginArray("SQL catalog schema fields"); err != nil {
-		return errors.New("vibedb: SQL catalog schema fields must be a JSON array")
-	}
-	decoded := make([]schemaFieldMeta, 0)
-	for first := true; ; first = false {
-		more, err := c.NextElement(first)
-		if err != nil {
-			return err
-		}
-		if !more {
-			break
-		}
-		if len(decoded) >= storeio.PageCatalogMaxSchemaFields {
-			return fmt.Errorf("vibedb: SQL catalog schema fields exceeds the format limit of %d", storeio.PageCatalogMaxSchemaFields)
-		}
-		var field schemaFieldMeta
-		if err := decodeSchemaFieldVibe(c, &field); err != nil {
-			return err
-		}
-		decoded = append(decoded, field)
-	}
-	*dst = decoded
-	return nil
+	return decodeBoundedCatalogArray(c, "SQL catalog schema fields", storeio.PageCatalogMaxSchemaFields, dst, decodeSchemaFieldVibe)
 }
 
 func decodeSchemaFieldVibe(c *vibejson.DecodeCursor, dst *schemaFieldMeta) error {
-	if err := c.BeginObject("SQL catalog schema field"); err != nil {
-		return errors.New("vibedb: SQL catalog schema field must be a JSON object")
-	}
 	var decoded schemaFieldMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := schemaFieldFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("schema field", name)
-		}
-		if err := markCatalogField(&seen, index, "schema field", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "SQL catalog schema field", "SQL catalog schema field", "schema field", schemaFieldFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Path, maxCatalogBytes, "schema field path")
+			return decodeBoundedCatalogString(c, &decoded.Path, maxCatalogBytes, "schema field path")
 		case 1:
-			err = c.Uint(&decoded.Types)
+			return c.Uint(&decoded.Types)
 		case 2:
-			err = c.Bool(&decoded.Required)
+			return c.Bool(&decoded.Required)
 		case 3:
-			err = decodeBoundedCatalogString(c, &decoded.DefaultSQL, maxCatalogBytes, "schema field default")
+			return decodeBoundedCatalogString(c, &decoded.DefaultSQL, maxCatalogBytes, "schema field default")
 		case 4:
-			err = decodeBoundedCatalogString(c, &decoded.Identity, maxCatalogBytes, "schema field identity")
+			return decodeBoundedCatalogString(c, &decoded.Identity, maxCatalogBytes, "schema field identity")
 		case 5:
-			err = decodeBoundedCatalogString(c, &decoded.IdentitySequence, maxCatalogBytes, "schema field identity sequence")
+			return decodeBoundedCatalogString(c, &decoded.IdentitySequence, maxCatalogBytes, "schema field identity sequence")
 		case 6:
-			err = decodeBoundedCatalogString(c, &decoded.GeneratedExpr, maxCatalogBytes, "schema field generated expression")
+			return decodeBoundedCatalogString(c, &decoded.GeneratedExpr, maxCatalogBytes, "schema field generated expression")
 		case 7:
-			err = c.Bool(&decoded.ExactNumeric)
+			return c.Bool(&decoded.ExactNumeric)
 		case 8:
-			err = decodeBoundedCatalogString(c, &decoded.SQLType, maxCatalogBytes, "schema field SQL type")
+			return decodeBoundedCatalogString(c, &decoded.SQLType, maxCatalogBytes, "schema field SQL type")
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil
 }
 
 func decodeIndexListVibe(c *vibejson.DecodeCursor, dst *[]indexMeta) error {
-	if err := c.BeginArray("SQL catalog indexes"); err != nil {
-		return errors.New("vibedb: SQL catalog indexes must be a JSON array")
-	}
-	decoded := make([]indexMeta, 0)
-	for first := true; ; first = false {
-		more, err := c.NextElement(first)
-		if err != nil {
-			return err
-		}
-		if !more {
-			break
-		}
-		if len(decoded) >= storeio.PageCatalogMaxLogicalIndexes {
-			return fmt.Errorf("vibedb: SQL catalog indexes exceeds the format limit of %d", storeio.PageCatalogMaxLogicalIndexes)
-		}
-		var index indexMeta
-		if err := decodeIndexMetaVibe(c, &index); err != nil {
-			return err
-		}
-		decoded = append(decoded, index)
-	}
-	*dst = decoded
-	return nil
+	return decodeBoundedCatalogArray(c, "SQL catalog indexes", storeio.PageCatalogMaxLogicalIndexes, dst, decodeIndexMetaVibe)
 }
 
 func decodeIndexMetaVibe(c *vibejson.DecodeCursor, dst *indexMeta) error {
-	if err := c.BeginObject("SQL catalog index"); err != nil {
-		return errors.New("vibedb: SQL catalog index must be a JSON object")
-	}
 	var decoded indexMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := indexMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("index", name)
-		}
-		if err := markCatalogField(&seen, index, "index", name); err != nil {
-			return err
-		}
+	_, err := decodeCatalogObject(c, "SQL catalog index", "SQL catalog index", "index", indexMetaFields, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogBytes, "index name")
+			return decodeBoundedCatalogString(c, &decoded.Name, maxCatalogBytes, "index name")
 		case 1:
-			err = decodeStringListVibe(c, &decoded.Paths, storeio.PageCatalogMaxIndexColumns, "index paths")
+			return decodeStringListVibe(c, &decoded.Paths, storeio.PageCatalogMaxIndexColumns, "index paths")
 		case 2:
-			err = c.Bool(&decoded.Unique)
+			return c.Bool(&decoded.Unique)
 		case 3:
-			err = decodeBoundedCatalogString(c, &decoded.Method, maxCatalogBytes, "index method")
-			if err == nil && decoded.Method != indexMethodTin {
-				err = fmt.Errorf("vibedb: SQL catalog index method %q is not supported", decoded.Method)
+			if err := decodeBoundedCatalogString(c, &decoded.Method, maxCatalogBytes, "index method"); err != nil {
+				return err
+			}
+			if decoded.Method != indexMethodTin {
+				return fmt.Errorf("vibedb: SQL catalog index method %q is not supported", decoded.Method)
 			}
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	*dst = decoded
 	return nil

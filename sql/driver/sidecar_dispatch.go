@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -154,12 +156,12 @@ func extractJSONStringBytes(colPtr vibejson.CompiledPointer, doc []byte, dst []b
 // materializeDocIDsToSegment resolves a slice of sidecar docIDs against snap
 // into c.pointDocs (reusing c.pointRaw) at 0 allocs/op warm, returning a
 // query.Source ready for s.query.RunInto.
-func (c *conn) materializeDocIDsToSegment(
+func (c *conn) materializeSidecarKeysToSegment(
 	ctx context.Context,
 	t *table,
 	snap *durable.Snapshot,
-	docIDToKey []string,
 	docIDs []uint64,
+	keyAt func(uint64) []byte,
 ) (query.Source, error) {
 	if len(docIDs) == 0 {
 		return query.FromSnapshot(store.Snapshot{}), nil
@@ -174,56 +176,7 @@ func (c *conn) materializeDocIDsToSegment(
 				return query.Source{}, err
 			}
 		}
-		if docID == 0 || docID >= uint64(len(docIDToKey)) {
-			continue
-		}
-		key := docIDToKey[docID]
-		if key == "" {
-			continue
-		}
-		var found bool
-		var err error
-		document, found, err = t.snapshotAppendRaw(snap, document[:0], byteview.Bytes(key))
-		if err != nil {
-			c.pointRaw = document
-			c.pointDocs.Reset()
-			return query.Source{}, err
-		}
-		if !found {
-			continue
-		}
-		if _, err := c.pointDocs.Append(document); err != nil {
-			c.pointRaw = document
-			c.pointDocs.Reset()
-			return query.Source{}, err
-		}
-	}
-	c.pointRaw = document
-	return query.FromSegment(&c.pointDocs), nil
-}
-
-func (c *conn) materializeDocIDSlabToSegment(
-	ctx context.Context,
-	t *table,
-	snap *durable.Snapshot,
-	docIDToKey *bytemap.OrderedSlab,
-	docIDDead []uint64,
-	docIDs []uint64,
-) (query.Source, error) {
-	if len(docIDs) == 0 {
-		return query.FromSnapshot(store.Snapshot{}), nil
-	}
-	c.pointDocs.Reset()
-	document := c.pointRaw[:0]
-	for i, docID := range docIDs {
-		if i&31 == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				c.pointRaw = document
-				c.pointDocs.Reset()
-				return query.Source{}, err
-			}
-		}
-		key := docIDSlabKey(docIDToKey, docIDDead, docID)
+		key := keyAt(docID)
 		if len(key) == 0 {
 			continue
 		}
@@ -246,6 +199,34 @@ func (c *conn) materializeDocIDSlabToSegment(
 	}
 	c.pointRaw = document
 	return query.FromSegment(&c.pointDocs), nil
+}
+
+func (c *conn) materializeDocIDsToSegment(
+	ctx context.Context,
+	t *table,
+	snap *durable.Snapshot,
+	docIDToKey []string,
+	docIDs []uint64,
+) (query.Source, error) {
+	return c.materializeSidecarKeysToSegment(ctx, t, snap, docIDs, func(docID uint64) []byte {
+		if docID == 0 || docID >= uint64(len(docIDToKey)) {
+			return nil
+		}
+		return byteview.Bytes(docIDToKey[docID])
+	})
+}
+
+func (c *conn) materializeDocIDSlabToSegment(
+	ctx context.Context,
+	t *table,
+	snap *durable.Snapshot,
+	docIDToKey *bytemap.OrderedSlab,
+	docIDDead []uint64,
+	docIDs []uint64,
+) (query.Source, error) {
+	return c.materializeSidecarKeysToSegment(ctx, t, snap, docIDs, func(docID uint64) []byte {
+		return docIDSlabKey(docIDToKey, docIDDead, docID)
+	})
 }
 
 // --- Unified Lifecycle Dispatchers -------------------------------------------
@@ -620,6 +601,33 @@ func (r *sidecarRegistry[E]) removeLocked(key string) *E {
 	return nil
 }
 
+func (r *sidecarRegistry[E]) hasIndexName(name string) bool {
+	return r != nil && r.snap.Load().findName(name) != nil
+}
+
+func (r *sidecarRegistry[E]) hasTableEntries(tableName string) bool {
+	return r != nil && r.snap.Load().findTable(tableName) != nil
+}
+
+func (r *sidecarRegistry[E]) tableEntries(tableName string) sidecarEntrySlice[E] {
+	if r == nil {
+		return sidecarEntrySlice[E]{}
+	}
+	return r.snap.Load().tableEntries(tableName)
+}
+
+func (r *sidecarRegistry[E]) addEntry(key, table string, flags uint8, e *E) {
+	r.mu.Lock()
+	r.addLocked(key, table, flags, e)
+	r.mu.Unlock()
+}
+
+func (r *sidecarRegistry[E]) removeEntry(key string) *E {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.removeLocked(key)
+}
+
 func (r *sidecarRegistry[E]) snapshotEntries() []*E {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -631,6 +639,169 @@ func (r *sidecarRegistry[E]) snapshotEntries() []*E {
 		out[i] = r.entries[i].entry
 	}
 	return out
+}
+
+func snapshotSidecarMetas[E, M any](r *sidecarRegistry[E], read func(*E) M, cmp func(M, M) int) []M {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.entries) == 0 {
+		return nil
+	}
+	out := make([]M, len(r.entries))
+	for i := range r.entries {
+		out[i] = read(r.entries[i].entry)
+	}
+	slices.SortFunc(out, cmp)
+	return out
+}
+
+type sidecarCatalogFile[M any] struct {
+	Version int `json:"version"`
+	Indexes []M `json:"indexes"`
+}
+
+func (d *database) persistSidecarCatalogLocked(path, label string, marshal func() ([]byte, error)) error {
+	if err := os.MkdirAll(d.dataDir, 0o700); err != nil {
+		return fmt.Errorf("vibedb: create directory for %s: %w", label, err)
+	}
+	payload, err := marshal()
+	if err != nil {
+		return fmt.Errorf("vibedb: encode %s: %w", label, err)
+	}
+	return atomicWriteFile(path, payload, d.directorySync)
+}
+
+func persistSidecarCatalog[E, M any](d *database, r *sidecarRegistry[E], path, label string, read func(*E) M, cmp func(M, M) int) error {
+	if r == nil {
+		return nil
+	}
+	return d.persistSidecarCatalogLocked(path, label, func() ([]byte, error) {
+		return json.Marshal(sidecarCatalogFile[M]{
+			Version: 1,
+			Indexes: snapshotSidecarMetas(r, read, cmp),
+		})
+	})
+}
+
+func sidecarTableGen(t *table) uint64 {
+	if t != nil && t.collection != nil {
+		return t.collection.Generation()
+	}
+	return 0
+}
+
+func sidecarVisitTableEntries[E any](r *sidecarRegistry[E], tableName string, fn func(*E)) {
+	if r == nil || !r.hasTableEntries(tableName) {
+		return
+	}
+	entries := r.tableEntries(tableName)
+	for i := range entries.len() {
+		fn(entries.at(i))
+	}
+}
+
+func tryDropSidecarIndex[E any](
+	d *database,
+	r *sidecarRegistry[E],
+	name string,
+	persist func() error,
+	readd func(*E),
+	paths func(*E) []string,
+) (bool, error) {
+	if r == nil {
+		return false, nil
+	}
+	removed := r.removeEntry(name)
+	if removed == nil {
+		return false, nil
+	}
+	if err := persist(); err != nil {
+		readd(removed)
+		return true, err
+	}
+	for _, p := range paths(removed) {
+		_ = os.Remove(p)
+	}
+	d.advanceLayoutEpochLocked()
+	return true, nil
+}
+
+func flushSidecarIndexes[E any](d *database, r *sidecarRegistry[E], tableOf func(*E) string, flush func(*E, uint64) error) error {
+	if r == nil {
+		return nil
+	}
+	var firstErr error
+	for _, e := range r.snapshotEntries() {
+		if err := flush(e, sidecarTableGen(d.tables.get(tableOf(e)))); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func sidecarApplyTxWrites(state *txTable, del func(string), upsert func(string, []byte)) {
+	for wi := range state.writes.count() {
+		k, mut := state.writes.at(wi)
+		if !mut.existed && mut.remove {
+			continue
+		}
+		if mut.remove || len(mut.document()) == 0 {
+			del(k)
+		} else {
+			upsert(k, mut.document())
+		}
+	}
+}
+
+func sidecarApplyFKEdits(tp *fkTablePlan, del func(string), upsert func(string, []byte)) {
+	for i := range tp.edits {
+		ed := &tp.edits[i]
+		if !ed.existed && ed.remove {
+			continue
+		}
+		k := tp.KeyString(i)
+		if ed.remove || len(ed.newDoc) == 0 {
+			del(k)
+		} else {
+			upsert(k, ed.newDoc)
+		}
+	}
+}
+
+func sidecarDropTableEntries[E any](
+	r *sidecarRegistry[E],
+	tableName string,
+	keyOf func(*E) string,
+	removeFiles func(*E),
+	persist func() error,
+) {
+	if r == nil || !r.hasTableEntries(tableName) {
+		return
+	}
+	entries := r.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
+		r.removeEntry(keyOf(e))
+		removeFiles(e)
+	}
+	_ = persist()
+}
+
+func sidecarFindByColumn[E any](r *sidecarRegistry[E], tableName string, match func(*E) bool) *E {
+	if r == nil {
+		return nil
+	}
+	entries := r.snap.Load().tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
+		if match(e) {
+			return e
+		}
+	}
+	return nil
 }
 
 func (d *database) sidecarsOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
@@ -866,6 +1037,49 @@ type localSettings struct {
 	hasHNSWEfSearch     bool
 	trgmSimThreshold    float32
 	hasTrgmSimThreshold bool
+}
+
+func buildSidecarKeyToDocID(idToKey *bytemap.OrderedSlab, idDead []uint64) (*bytemap.Table[uint64], uint64) {
+	n := idToKey.Len()
+	km := bytemap.NewTable[uint64](n)
+	var deadDocs uint64
+	for i := 1; i < n; i++ {
+		if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) == 0 {
+			deadDocs++
+		} else {
+			km.Put(k, uint64(i))
+		}
+	}
+	return km, deadDocs
+}
+
+func (c *conn) materializeSidecarDocIDsSource(
+	ctx context.Context,
+	t *table,
+	snap, ownSnapBuf *durable.Snapshot,
+	mu *sync.RWMutex,
+	idToKey *bytemap.OrderedSlab,
+	idDead []uint64,
+	docIDs []uint64,
+) (query.Source, bool, error) {
+	if len(docIDs) == 0 || (t.collection == nil && snap == nil) {
+		mu.RUnlock()
+		return query.FromSnapshot(store.Snapshot{}), true, nil
+	}
+	if snap == nil {
+		if err := t.collection.SnapshotInto(ownSnapBuf); err != nil {
+			mu.RUnlock()
+			return query.Source{}, false, err
+		}
+		snap = ownSnapBuf
+		defer ownSnapBuf.Close()
+	}
+	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, idToKey, idDead, docIDs)
+	mu.RUnlock()
+	if err != nil {
+		return query.Source{}, false, err
+	}
+	return src, true, nil
 }
 
 // txLocalSettings returns the open transaction's SET LOCAL values, or nil

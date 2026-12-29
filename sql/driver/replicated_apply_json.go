@@ -149,7 +149,7 @@ func appendReplicatedPlacement(
 ) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"format":`).Uint(uint64(profile.Format))
 	w = w.RawUnchecked(`,"shard_keys":`)
-	w = appendReplicatedStringArray(w, profile.ShardKeys)
+	w = appendStringArray(w, profile.ShardKeys)
 	w = w.RawUnchecked(`,"tuple_version":`).Uint(uint64(profile.TupleVersion))
 	w = w.RawUnchecked(`,"mapper_version":`).Uint(uint64(profile.MapperVersion))
 	w = w.RawUnchecked(`,"range_start":`)
@@ -235,122 +235,68 @@ func decodeReplicatedApplyMetaVibe(
 	c *vibejson.DecodeCursor,
 	dst *replicatedApplyMeta,
 ) error {
-	if err := c.BeginObject("replicated apply"); err != nil {
-		return fmt.Errorf("vibedb: SQL catalog replicated apply must be a JSON object")
-	}
 	var decoded replicatedApplyMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedApplyMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated apply", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated apply", name); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated apply", "SQL catalog replicated apply", "replicated apply", replicatedApplyMetaFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			if err := decodeRequiredReplicatedUint16(
-				c, "replicated apply format", &decoded.Format,
-			); err != nil {
-				return err
-			}
+			return decodeRequiredReplicatedUint16(c, "replicated apply format", &decoded.Format)
 		case 1:
-			if err := c.String(&decoded.Storage); err != nil {
-				return err
-			}
+			return c.String(&decoded.Storage)
 		case 2:
-			if err := c.String(&decoded.CaptureStorage); err != nil {
-				return err
-			}
+			return c.String(&decoded.CaptureStorage)
 		case 3:
-			if err := c.Uint(&decoded.ValidationProfile); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.ValidationProfile)
 		case 4:
-			if err := decodeReplicatedLowerHex(
+			return decodeReplicatedLowerHex(
 				c, decoded.ValidationDigest[:],
 				"vibedb: replicated apply validation digest must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated apply validation digest",
-			); err != nil {
-				return err
-			}
+			)
 		case 5:
-			if err := decodeReplicatedSystemLimitsVibe(c, &decoded.SystemLimits); err != nil {
-				return err
-			}
+			return decodeReplicatedSystemLimitsVibe(c, &decoded.SystemLimits)
 		case 6:
-			if err := decodeReplicatedSystemLimitsVibe(c, &decoded.CaptureLimits); err != nil {
-				return err
-			}
+			return decodeReplicatedSystemLimitsVibe(c, &decoded.CaptureLimits)
 		case 7:
-			if err := c.Uint(&decoded.MaxSessions); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.MaxSessions)
 		case 8:
-			if err := c.Uint(&decoded.RetryWindow); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.RetryWindow)
 		case 9:
-			if err := c.Int(&decoded.TxnMaxTables); err != nil {
-				return err
-			}
+			return c.Int(&decoded.TxnMaxTables)
 		case 10:
-			if err := c.Int(&decoded.TxnMaxDocuments); err != nil {
-				return err
-			}
+			return c.Int(&decoded.TxnMaxDocuments)
 		case 11:
-			if err := c.Int(&decoded.TxnMaxBytes); err != nil {
-				return err
-			}
+			return c.Int(&decoded.TxnMaxBytes)
 		case 12:
-			if err := c.Uint(&decoded.RequestLedgerCapacityBytes); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.RequestLedgerCapacityBytes)
 		case 13:
-			if err := c.Uint(&decoded.RequestLedgerCleanupReserveBytes); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.RequestLedgerCleanupReserveBytes)
 		case 14:
-			if err := decodeReplicatedLowerHex(
+			return decodeReplicatedLowerHex(
 				c, decoded.RequestLedgerRangeStart[:],
 				"vibedb: replicated apply request-ledger range start must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated apply request-ledger range start",
-			); err != nil {
-				return err
-			}
+			)
 		case 15:
-			if err := decodeReplicatedLowerHex(
+			return decodeReplicatedLowerHex(
 				c, decoded.RequestLedgerRangeEnd[:],
 				"vibedb: replicated apply request-ledger range end must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated apply request-ledger range end",
-			); err != nil {
-				return err
-			}
+			)
 		case 16:
-			if err := decodeReplicatedLowerHex(
+			return decodeReplicatedLowerHex(
 				c, decoded.RequestLedgerRangeIdentity[:],
 				"vibedb: replicated apply request-ledger range identity must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated apply request-ledger range identity",
-			); err != nil {
-				return err
-			}
+			)
 		case 17:
-			if err := decodeReplicatedPlacementVibe(c, &decoded.Placement); err != nil {
-				return err
-			}
+			return decodeReplicatedPlacementVibe(c, &decoded.Placement)
 		case 18:
-			if err := decodeReplicatedApplySidecarsVibe(c, &decoded.Sidecars); err != nil {
-				return err
-			}
+			return decodeReplicatedApplySidecarsVibe(c, &decoded.Sidecars)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	for index, name := range replicatedApplyMetaFieldNames {
 		if seen&(uint64(1)<<index) == 0 {
@@ -388,69 +334,39 @@ func decodeReplicatedPlacementVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedPlacementProfile,
 ) error {
-	if err := c.BeginObject("replicated placement"); err != nil {
-		return fmt.Errorf("vibedb: SQL catalog replicated placement must be a JSON object")
-	}
 	var decoded ReplicatedPlacementProfile
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedPlacementFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated placement", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated placement", name); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated placement", "SQL catalog replicated placement", "replicated placement", replicatedPlacementFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			if err := decodeRequiredReplicatedUint16(
-				c, "replicated placement format", &decoded.Format,
-			); err != nil {
-				return err
-			}
+			return decodeRequiredReplicatedUint16(c, "replicated placement format", &decoded.Format)
 		case 1:
-			if err := decodeReplicatedPointerArray(
+			return decodeReplicatedPointerArray(
 				c, "replicated placement shard_keys", distribution.KeyspaceWidth,
 				&decoded.ShardKeys,
-			); err != nil {
-				return err
-			}
+			)
 		case 2:
-			if err := c.Uint(&decoded.TupleVersion); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.TupleVersion)
 		case 3:
-			if err := c.Uint(&decoded.MapperVersion); err != nil {
-				return err
-			}
+			return c.Uint(&decoded.MapperVersion)
 		case 4:
-			if err := decodeReplicatedLowerHex(
+			return decodeReplicatedLowerHex(
 				c, decoded.Range.Start[:],
 				"vibedb: replicated placement range start must be lowercase 8-byte hexadecimal",
 				"vibedb: replicated placement range start",
-			); err != nil {
-				return err
-			}
+			)
 		case 5:
-			if err := decodeReplicatedLowerHex(
+			return decodeReplicatedLowerHex(
 				c, decoded.Range.End.Point[:],
 				"vibedb: replicated placement range end must be lowercase 8-byte hexadecimal",
 				"vibedb: replicated placement range end",
-			); err != nil {
-				return err
-			}
+			)
 		case 6:
-			if err := c.Bool(&decoded.Range.End.Max); err != nil {
-				return err
-			}
+			return c.Bool(&decoded.Range.End.Max)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	for index, name := range replicatedPlacementFieldNames {
 		if seen&(uint64(1)<<index) == 0 {
@@ -471,44 +387,22 @@ func decodeReplicatedSystemLimitsVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedShardStoreLimits,
 ) error {
-	if err := c.BeginObject("replicated shard store limits"); err != nil {
-		return fmt.Errorf("vibedb: SQL catalog replicated shard store limits must be a JSON object")
-	}
 	var decoded ReplicatedShardStoreLimits
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedLimitsFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated shard store limits", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated shard store limits", name); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated shard store limits", "SQL catalog replicated shard store limits", "replicated shard store limits", replicatedLimitsFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			if err := c.Int(&decoded.MaxKeyBytes); err != nil {
-				return err
-			}
+			return c.Int(&decoded.MaxKeyBytes)
 		case 1:
-			if err := c.Int(&decoded.MaxDocumentBytes); err != nil {
-				return err
-			}
+			return c.Int(&decoded.MaxDocumentBytes)
 		case 2:
-			if err := c.Int(&decoded.MaxBatchDocuments); err != nil {
-				return err
-			}
+			return c.Int(&decoded.MaxBatchDocuments)
 		case 3:
-			if err := c.Int(&decoded.MaxBatchBytes); err != nil {
-				return err
-			}
+			return c.Int(&decoded.MaxBatchBytes)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	for index, name := range replicatedLimitsFieldNames {
 		if seen&(uint64(1)<<index) == 0 {
@@ -523,29 +417,12 @@ func decodeReplicatedApplySidecarsVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedApplySidecarProfile,
 ) error {
-	if err := c.BeginObject("replicated apply sidecars"); err != nil {
-		return fmt.Errorf("vibedb: SQL catalog replicated apply sidecars must be a JSON object")
-	}
 	var decoded ReplicatedApplySidecarProfile
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedApplySidecarFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated apply sidecars", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated apply sidecars", name); err != nil {
-			return err
-		}
-		if err := c.Uint(&decoded.SystemRecoveryJournalBytes); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated apply sidecars", "SQL catalog replicated apply sidecars", "replicated apply sidecars", replicatedApplySidecarFields, markReplicatedCatalogField, func(int) error {
+		return c.Uint(&decoded.SystemRecoveryJournalBytes)
+	})
+	if err != nil {
+		return err
 	}
 	if seen == 0 {
 		return fmt.Errorf(
@@ -560,21 +437,8 @@ func decodeReplicatedApplySidecarsVibe(
 	return nil
 }
 
-func markReplicatedCatalogField(
-	seen *uint64,
-	index int,
-	kind string,
-	name string,
-) error {
-	mask := uint64(1) << index
-	if *seen&mask != 0 {
-		return fmt.Errorf(
-			"vibedb: SQL catalog %s has duplicate member %q",
-			kind, name,
-		)
-	}
-	*seen |= mask
-	return nil
+func markReplicatedCatalogField(seen *uint64, index int, kind, name string) error {
+	return markCatalogField(seen, index, kind, name)
 }
 
 func decodeRequiredReplicatedUint16(
@@ -637,17 +501,6 @@ func containsUpperASCII(value []byte) bool {
 		}
 	}
 	return false
-}
-
-func appendReplicatedStringArray(w vibejson.TrustedAppender, values []string) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('[')
-	for i, v := range values {
-		if i != 0 {
-			w = w.RawByteUnchecked(',')
-		}
-		w = w.String(v)
-	}
-	return w.RawByteUnchecked(']')
 }
 
 func decodeReplicatedPointerArray(

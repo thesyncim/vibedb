@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,76 +70,43 @@ func newSparseRegistry() *sparseRegistry {
 	return &sparseRegistry{}
 }
 
-func (r *sparseRegistry) hasIndexName(name string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findName(name) != nil
-}
-
 func (r *sparseRegistry) hasTableIndexes(tableName string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findTable(tableName) != nil
-}
-
-func (r *sparseRegistry) tableEntries(tableName string) sidecarEntrySlice[sparseIndexEntry] {
-	if r == nil {
-		return sidecarEntrySlice[sparseIndexEntry]{}
-	}
-	return r.snap.Load().tableEntries(tableName)
+	return r != nil && r.hasTableEntries(tableName)
 }
 
 func (r *sparseRegistry) lookup(tableName, colPath string) *sparseIndexEntry {
 	if r == nil {
 		return nil
 	}
-	entries := r.snap.Load().tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		if e.meta.ColumnPath == colPath {
-			return e
-		}
-	}
-	return nil
+	return sidecarFindByColumn(&r.sidecarRegistry, tableName, func(e *sparseIndexEntry) bool {
+		return e.meta.ColumnPath == colPath
+	})
 }
 
 func (r *sparseRegistry) addEntry(e *sparseIndexEntry) {
-	r.mu.Lock()
-	r.addLocked(e.meta.Name, e.meta.Table, 0, e)
-	r.mu.Unlock()
+	r.sidecarRegistry.addEntry(e.meta.Name, e.meta.Table, 0, e)
 }
 
 func (r *sparseRegistry) removeEntry(name string) *sparseIndexEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.removeLocked(name)
+	return r.sidecarRegistry.removeEntry(name)
+}
+
+func readSparseIndexMeta(e *sparseIndexEntry) sparseIndexMeta {
+	e.mu.RLock()
+	m := e.meta
+	e.mu.RUnlock()
+	return m
+}
+
+func cmpSparseIndexMeta(a, b sparseIndexMeta) int {
+	if c := strings.Compare(a.Table, b.Table); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 func (r *sparseRegistry) snapshotMetas() []sparseIndexMeta {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.entries) == 0 {
-		return nil
-	}
-	out := make([]sparseIndexMeta, 0, len(r.entries))
-	for i := range r.entries {
-		e := r.entries[i].entry
-		e.mu.RLock()
-		out = append(out, e.meta)
-		e.mu.RUnlock()
-	}
-	slices.SortFunc(out, func(a, b sparseIndexMeta) int {
-		if c := strings.Compare(a.Table, b.Table); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
+	return snapshotSidecarMetas(&r.sidecarRegistry, readSparseIndexMeta, cmpSparseIndexMeta)
 }
 
 func (d *database) sparseCatalogPath() string {
@@ -151,17 +117,7 @@ func (d *database) persistSparseCatalogLocked() error {
 	if d.sparseIdx == nil {
 		return nil
 	}
-	if err := os.MkdirAll(d.dataDir, 0o700); err != nil {
-		return fmt.Errorf("vibedb: create directory for sparsevec catalog: %w", err)
-	}
-	payload, err := json.Marshal(sparseCatalogFile{
-		Version: 1,
-		Indexes: d.sparseIdx.snapshotMetas(),
-	})
-	if err != nil {
-		return fmt.Errorf("vibedb: encode sparsevec catalog: %w", err)
-	}
-	return atomicWriteFile(d.sparseCatalogPath(), payload, d.directorySync)
+	return persistSidecarCatalog(d, &d.sparseIdx.sidecarRegistry, d.sparseCatalogPath(), "sparsevec catalog", readSparseIndexMeta, cmpSparseIndexMeta)
 }
 
 func parseSparseQuant(s string) sparsevec.Quantization {
@@ -430,18 +386,9 @@ func (d *database) tryDropSparseIndexLocked(drop *sqlast.DropIndexStmt) (bool, e
 	if drop == nil || d.sparseIdx == nil {
 		return false, nil
 	}
-	removed := d.sparseIdx.removeEntry(drop.Name)
-	if removed == nil {
-		return false, nil
-	}
-	if err := d.persistSparseCatalogLocked(); err != nil {
-		d.sparseIdx.addEntry(removed)
-		return true, err
-	}
-	_ = os.Remove(removed.vspvPath)
-	_ = os.Remove(removed.mapPath)
-	d.advanceLayoutEpochLocked()
-	return true, nil
+	return tryDropSidecarIndex(d, &d.sparseIdx.sidecarRegistry, drop.Name, d.persistSparseCatalogLocked, d.sparseIdx.addEntry, func(e *sparseIndexEntry) []string {
+		return []string{e.vspvPath, e.mapPath}
+	})
 }
 
 // --- Live Mutation Maintenance -----------------------------------------------
@@ -509,52 +456,42 @@ func (d *database) maybeFlushSparseEntryLocked(e *sparseIndexEntry, t *table) {
 	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	_ = e.persistLocked(tableGen, d.directorySync)
+	_ = e.persistLocked(sidecarTableGen(t), d.directorySync)
 }
 
 func (d *database) sparseOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.sparseIdx == nil || len(seeds) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
+	if d.sparseIdx == nil || len(seeds) == 0 {
 		return
 	}
-	entries := d.sparseIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
 		}
 		d.maybeFlushSparseEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) sparseOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.sparseIdx == nil || len(keys) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
+	if d.sparseIdx == nil || len(keys) == 0 {
 		return
 	}
-	entries := d.sparseIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
 		}
 		d.maybeFlushSparseEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) sparseOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.sparseIdx == nil || state == nil || !d.sparseIdx.hasTableIndexes(tableName) {
+	if d.sparseIdx == nil || state == nil {
 		return
 	}
-	entries := d.sparseIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
 		if state.truncated {
 			_ = d.rebuildSparseEntryLocked(e, t)
 			e.mu.Lock()
@@ -562,61 +499,33 @@ func (d *database) sparseOnTxTableCommitLocked(tableName string, t *table, state
 			e.dirtyOps = sidecarFlushDirtyThreshold
 			d.maybeFlushSparseEntryLocked(e, t)
 			e.mu.Unlock()
-			continue
+			return
 		}
 		e.mu.Lock()
-		for wi := range state.writes.count() {
-			k, mut := state.writes.at(wi)
-			if !mut.existed && mut.remove {
-				continue
-			}
-			if mut.remove || len(mut.document()) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, mut.document())
-			}
-		}
+		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertDocLocked)
 		d.maybeFlushSparseEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) sparseOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.sparseIdx == nil || tp == nil || len(tp.edits) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
+	if d.sparseIdx == nil || tp == nil || len(tp.edits) == 0 {
 		return
 	}
-	entries := d.sparseIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
 		e.mu.Lock()
-		for i := range tp.edits {
-			ed := &tp.edits[i]
-			if !ed.existed && ed.remove {
-				continue
-			}
-			k := tp.KeyString(i)
-			if ed.remove || len(ed.newDoc) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, ed.newDoc)
-			}
-		}
+		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertDocLocked)
 		d.maybeFlushSparseEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) sparseOnTruncateTableLocked(tableName string, t *table) {
-	if d.sparseIdx == nil || !d.sparseIdx.hasTableIndexes(tableName) {
+	if d.sparseIdx == nil {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	entries := d.sparseIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	tableGen := sidecarTableGen(t)
+	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
@@ -633,44 +542,32 @@ func (d *database) sparseOnTruncateTableLocked(tableName string, t *table) {
 		}
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) sparseOnDropTableLocked(tableName string) {
-	if d.sparseIdx == nil || !d.sparseIdx.hasTableIndexes(tableName) {
+	if d.sparseIdx == nil {
 		return
 	}
-	entries := d.sparseIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		d.sparseIdx.removeEntry(e.meta.Name)
-		_ = os.Remove(e.vspvPath)
-		_ = os.Remove(e.mapPath)
-	}
-	_ = d.persistSparseCatalogLocked()
+	sidecarDropTableEntries(&d.sparseIdx.sidecarRegistry, tableName,
+		func(e *sparseIndexEntry) string { return e.meta.Name },
+		func(e *sparseIndexEntry) { _ = os.Remove(e.vspvPath); _ = os.Remove(e.mapPath) },
+		d.persistSparseCatalogLocked,
+	)
 }
 
 func (d *database) flushSparseIndexesLocked() error {
 	if d.sparseIdx == nil {
 		return nil
 	}
-	entries := d.sparseIdx.snapshotEntries()
-	var firstErr error
-	for _, e := range entries {
-		t := d.tables.get(e.meta.Table)
-		var tableGen uint64
-		if t != nil && t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
+	return flushSidecarIndexes(d, &d.sparseIdx.sidecarRegistry, func(e *sparseIndexEntry) string { return e.meta.Table }, func(e *sparseIndexEntry, tableGen uint64) error {
 		e.mu.Lock()
-		if e.dirty {
-			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		defer e.mu.Unlock()
+		if !e.dirty {
+			return nil
 		}
-		e.mu.Unlock()
-	}
-	return firstErr
+		return e.persistLocked(tableGen, d.directorySync)
+	})
 }
 
 // --- SparseVec Query Pushdown (ORDER BY col <#> ? LIMIT K) -------------------
@@ -741,104 +638,29 @@ func compileSparseQueryPlan(src string, sel *sqlast.SelectStmt) *sparseQueryPlan
 	default:
 		return nil
 	}
-	switch sel.Limit.Kind {
-	case sqlast.OperandNumber:
-		n, err := strconv.Atoi(sel.Limit.Text)
-		if err != nil || n < 0 {
-			return nil
-		}
-		plan.constLimit = n
-	case sqlast.OperandParam:
-		plan.limitOrdinal = sel.Limit.Ordinal
-	default:
+	var limOK bool
+	plan.constLimit, plan.limitOrdinal, plan.constOffset, plan.offsetOrdinal, limOK = parseSidecarLimitOffset(sel)
+	if !limOK {
 		return nil
 	}
-	if sel.Offset != nil {
-		switch sel.Offset.Kind {
-		case sqlast.OperandNumber:
-			n, err := strconv.Atoi(sel.Offset.Text)
-			if err != nil || n < 0 {
-				return nil
-			}
-			plan.constOffset = n
-		case sqlast.OperandParam:
-			plan.offsetOrdinal = sel.Offset.Ordinal
-		default:
-			return nil
-		}
-	}
-	if sel.Where != nil {
-		if fastPred, ok := compileHNSWFastPred(sel.Where); ok {
-			plan.fastPred = fastPred
-		}
-		filterSel := &sqlast.SelectStmt{
-			Columns: []sqlast.ResultColumn{{
-				Path: &sqlast.PathExpr{
-					Source:   0,
-					Segments: []sqlast.Segment{{Key: "__spv_f"}},
-				},
-			}},
-			From:   sel.From,
-			Where:  sel.Where,
-			Params: sel.Params,
-		}
-		filterStmt, err := query.PrepareParsedStatement(src, filterSel)
-		if err != nil || filterStmt.RequiresCatalog() {
-			if filterStmt != nil {
-				filterStmt.Release()
-			}
-			return nil
-		}
-		plan.filterStmt = filterStmt
+	var filtOK bool
+	plan.fastPred, plan.filterStmt, filtOK = compileSidecarFilter(src, sel, "__spv_f")
+	if !filtOK {
+		return nil
 	}
 	return plan
 }
 
 type sparseFilterEval struct {
-	entry      *sparseIndexEntry
-	table      *table
-	snap       *durable.Snapshot
-	fastPred   []hnswFastPredTerm
-	filterStmt *query.Statement
-	exec       query.Exec
-	args       []any
-	rawBuf     []byte
-	rawSrc     query.ValidatedRawSource
-	err        error
+	entry *sparseIndexEntry
+	eval  hnswFilterEval
 }
 
 func (f *sparseFilterEval) match(docID uint64) bool {
-	if f.err != nil {
+	if f.eval.err != nil || docID == 0 || docID >= uint64(len(f.entry.docIDToKey)) {
 		return false
 	}
-	if docID == 0 || docID >= uint64(len(f.entry.docIDToKey)) {
-		return false
-	}
-	key := f.entry.docIDToKey[docID]
-	if key == "" {
-		return false
-	}
-	raw, found, err := f.table.snapshotAppendRaw(f.snap, f.rawBuf[:0], byteview.Bytes(key))
-	f.rawBuf = raw
-	if err != nil {
-		f.err = err
-		return false
-	}
-	if !found {
-		return false
-	}
-	if len(f.fastPred) > 0 {
-		if matched, ok := evalHNSWFastPred(f.fastPred, raw, f.args); ok {
-			return matched
-		}
-	}
-	f.rawSrc.Bind(raw)
-	cursor, err := f.filterStmt.RunInto(&f.exec, query.FromValidatedRaw(&f.rawSrc), f.args)
-	if err != nil {
-		f.err = err
-		return false
-	}
-	return cursor.Next()
+	return f.eval.matchKey(f.entry.docIDToKey[docID])
 }
 
 func (c *conn) sparseQuerySource(
@@ -915,14 +737,14 @@ func (c *conn) sparseQuerySource(
 	var filterFn func(uint64) bool
 	if plan.filterStmt != nil {
 		sc.sparseFilter.entry = entry
-		sc.sparseFilter.table = t
-		sc.sparseFilter.snap = snap
-		sc.sparseFilter.fastPred = plan.fastPred
-		sc.sparseFilter.filterStmt = plan.filterStmt
-		sc.sparseFilter.exec.Options = c.exec.Options
-		sc.sparseFilter.exec.Options.Workers = 1
-		sc.sparseFilter.args = args
-		sc.sparseFilter.err = nil
+		sc.sparseFilter.eval.table = t
+		sc.sparseFilter.eval.snap = snap
+		sc.sparseFilter.eval.fastPred = plan.fastPred
+		sc.sparseFilter.eval.filterStmt = plan.filterStmt
+		sc.sparseFilter.eval.exec.Options = c.exec.Options
+		sc.sparseFilter.eval.exec.Options.Workers = 1
+		sc.sparseFilter.eval.args = args
+		sc.sparseFilter.eval.err = nil
 		if sc.sparseFilterFn == nil {
 			sc.sparseFilterFn = sc.sparseFilter.match
 		}
@@ -931,14 +753,14 @@ func (c *conn) sparseQuerySource(
 	hits, sErr := idx.SearchInto(qvec, searchK, filterFn, sc.sparseScratch)
 	var filterErr error
 	if plan.filterStmt != nil {
-		filterErr = sc.sparseFilter.err
+		filterErr = sc.sparseFilter.eval.err
 		sc.sparseFilter.entry = nil
-		sc.sparseFilter.table = nil
-		sc.sparseFilter.snap = nil
-		sc.sparseFilter.fastPred = nil
-		sc.sparseFilter.filterStmt = nil
-		sc.sparseFilter.args = nil
-		sc.sparseFilter.rawSrc.Bind(nil)
+		sc.sparseFilter.eval.table = nil
+		sc.sparseFilter.eval.snap = nil
+		sc.sparseFilter.eval.fastPred = nil
+		sc.sparseFilter.eval.filterStmt = nil
+		sc.sparseFilter.eval.args = nil
+		sc.sparseFilter.eval.rawSrc.Bind(nil)
 	}
 	if filterErr != nil {
 		entry.mu.RUnlock()

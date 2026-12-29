@@ -366,6 +366,20 @@ func (s *stmt) buildInputParamMetadata() error {
 	return nil
 }
 
+func validateOrderedNamedArgs(args []sqldriver.NamedValue) error {
+	for i, arg := range args {
+		if arg.Name != "" {
+			return errors.New("vibedb: named parameters are not supported; use '?' or '$n'")
+		}
+		if arg.Ordinal != i+1 {
+			return errors.New(
+				"vibedb: argument ordinals must be contiguous and ordered from one",
+			)
+		}
+	}
+	return nil
+}
+
 func (c *conn) bindNamedValues(args []sqldriver.NamedValue, order []int, expectedInputs int) ([]any, error) {
 	if len(args) != expectedInputs {
 		return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedInputs, len(args))
@@ -373,15 +387,8 @@ func (c *conn) bindNamedValues(args []sqldriver.NamedValue, order []int, expecte
 	if len(order) == 0 {
 		return c.values(args)
 	}
-	for i, arg := range args {
-		if arg.Name != "" {
-			return nil, errors.New("vibedb: named parameters are not supported; use '?' or '$n'")
-		}
-		if arg.Ordinal != i+1 {
-			return nil, errors.New(
-				"vibedb: argument ordinals must be contiguous and ordered from one",
-			)
-		}
+	if err := validateOrderedNamedArgs(args); err != nil {
+		return nil, err
 	}
 	if cap(c.args) < len(order) {
 		c.args = make([]any, len(order))
@@ -429,15 +436,8 @@ func expandNamedValuesForOrder(args []sqldriver.NamedValue, order []int, expecte
 	if len(order) == 0 {
 		return args, nil
 	}
-	for i, arg := range args {
-		if arg.Name != "" {
-			return nil, errors.New("vibedb: named parameters are not supported; use '?' or '$n'")
-		}
-		if arg.Ordinal != i+1 {
-			return nil, errors.New(
-				"vibedb: argument ordinals must be contiguous and ordered from one",
-			)
-		}
+	if err := validateOrderedNamedArgs(args); err != nil {
+		return nil, err
 	}
 	expanded := make([]sqldriver.NamedValue, len(order))
 	for i, paramNum := range order {

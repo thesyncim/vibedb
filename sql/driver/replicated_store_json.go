@@ -246,7 +246,7 @@ func (i *replicatedStoreIdentityVibe) MarshalVibeJSON(
 	w = w.RawUnchecked(`,"user_table":`).String(identity.UserTable)
 	w = w.RawUnchecked(`,"user_storage":`).String(identity.UserStorage)
 	w = w.RawUnchecked(`,"user_primary_keys":`)
-	w = appendReplicatedStringArray(w, identity.UserPrimaryKeys)
+	w = appendStringArray(w, identity.UserPrimaryKeys)
 	w = w.RawUnchecked(`,"user_limits":`)
 	w = appendReplicatedLimits(w, identity.UserLimits)
 	w = w.RawUnchecked(`,"sidecars":`)
@@ -404,44 +404,26 @@ func decodeReplicatedAuthorityVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedAuthorityProfile,
 ) error {
-	if err := c.BeginObject("replicated authority profile"); err != nil {
-		return errors.New("vibedb: replicated authority profile must be a JSON object")
-	}
 	var decoded ReplicatedAuthorityProfile
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedAuthorityFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated authority profile", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated authority profile", name); err != nil {
-			return err
-		}
-		var decodeErr error
+	seen, err := decodeVibeObject(c, "replicated authority profile", "replicated authority profile", "replicated authority profile", replicatedAuthorityFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			decodeErr = c.Uint(&decoded.ActivePolicyGeneration)
+			return c.Uint(&decoded.ActivePolicyGeneration)
 		case 1:
-			decodeErr = c.Uint(&decoded.ProtectionEpoch)
+			return c.Uint(&decoded.ProtectionEpoch)
 		case 2:
-			decodeErr = c.Uint(&decoded.OwnershipEpoch)
+			return c.Uint(&decoded.OwnershipEpoch)
 		case 3:
-			decodeErr = c.Uint(&decoded.SchemaGeneration)
+			return c.Uint(&decoded.SchemaGeneration)
 		case 4:
-			decodeErr = c.Uint(&decoded.RoutingVersion)
+			return c.Uint(&decoded.RoutingVersion)
 		case 5:
-			decodeErr = c.Uint(&decoded.RouteGeneration)
+			return c.Uint(&decoded.RouteGeneration)
 		}
-		if decodeErr != nil {
-			return decodeErr
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if err := requireReplicatedFields(seen, replicatedAuthorityFieldNames[:], "replicated authority profile"); err != nil {
 		return err
@@ -457,69 +439,52 @@ func decodeReplicatedBindingVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedShardStoreBinding,
 ) error {
-	if err := c.BeginObject("replicated shard store binding"); err != nil {
-		return errors.New("vibedb: replicated shard store binding must be a JSON object")
-	}
 	var decoded ReplicatedShardStoreBinding
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedBindingFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated shard store binding", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated shard store binding", name); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated shard store binding", "replicated shard store binding", "replicated shard store binding", replicatedBindingFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeReplicatedLowerHex(c, decoded.ClusterID[:],
+			return decodeReplicatedLowerHex(c, decoded.ClusterID[:],
 				"vibedb: replicated cluster_id must be 128-bit lowercase hexadecimal",
 				"vibedb: replicated cluster_id")
 		case 1:
-			err = decodeReplicatedLowerHex(c, decoded.ClusterIncarnation[:],
+			return decodeReplicatedLowerHex(c, decoded.ClusterIncarnation[:],
 				"vibedb: replicated cluster_incarnation must be 128-bit lowercase hexadecimal",
 				"vibedb: replicated cluster_incarnation")
 		case 2:
-			err = c.Uint(&decoded.TopologyRecoveryEpoch)
+			return c.Uint(&decoded.TopologyRecoveryEpoch)
 		case 3:
-			err = c.String(&decoded.Distribution)
+			return c.String(&decoded.Distribution)
 		case 4:
-			err = c.String(&decoded.Shard)
+			return c.String(&decoded.Shard)
 		case 5:
-			err = c.Uint(&decoded.AllocationGeneration)
+			return c.Uint(&decoded.AllocationGeneration)
 		case 6:
-			err = decodeReplicatedLowerHex(c, decoded.ShardIncarnation[:],
+			return decodeReplicatedLowerHex(c, decoded.ShardIncarnation[:],
 				"vibedb: replicated shard_incarnation must be 128-bit lowercase hexadecimal",
 				"vibedb: replicated shard_incarnation")
 		case 7:
-			err = decodeReplicatedLowerHex(c, decoded.GroupID[:],
+			return decodeReplicatedLowerHex(c, decoded.GroupID[:],
 				"vibedb: replicated group_id must be 128-bit lowercase hexadecimal",
 				"vibedb: replicated group_id")
 		case 8:
-			err = c.Uint(&decoded.MemberID)
+			return c.Uint(&decoded.MemberID)
 		case 9:
-			err = decodeReplicatedLowerHex(c, decoded.StoreID[:],
+			return decodeReplicatedLowerHex(c, decoded.StoreID[:],
 				"vibedb: replicated store_id must be 128-bit lowercase hexadecimal",
 				"vibedb: replicated store_id")
 		case 10:
-			err = checkReplicatedValueByteBound(
+			if err := checkReplicatedValueByteBound(
 				c, maxReplicatedAuthorityJSONBytes,
 				"vibedb: replicated authority profile exceeds its byte bound",
-			)
-			if err == nil {
-				err = decodeReplicatedAuthorityVibe(c, &decoded.Authority)
+			); err != nil {
+				return err
 			}
+			return decodeReplicatedAuthorityVibe(c, &decoded.Authority)
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if err := requireReplicatedFields(seen, replicatedBindingFieldNames[:], "replicated shard store binding"); err != nil {
 		return err
@@ -550,83 +515,70 @@ func decodeReplicatedRelationVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedShardRelationIdentity,
 ) error {
-	if err := c.BeginObject("replicated shard relation"); err != nil {
-		return errors.New("vibedb: replicated shard relation must be a JSON object")
-	}
 	var decoded ReplicatedShardRelationIdentity
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedRelationFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated shard relation", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated shard relation", name); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated shard relation", "replicated shard relation", "replicated shard relation", replicatedRelationFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			err = c.Uint(&decoded.Relation)
+			return c.Uint(&decoded.Relation)
 		case 1:
 			var kind uint8
-			err = c.Uint(&kind)
+			err := c.Uint(&kind)
 			decoded.Kind = ReplicatedShardRelationKind(kind)
+			return err
 		case 2:
-			err = c.String(&decoded.Table)
+			return c.String(&decoded.Table)
 		case 3:
-			err = c.String(&decoded.Storage)
+			return c.String(&decoded.Storage)
 		case 4:
-			err = checkReplicatedValueByteBound(
+			if err := checkReplicatedValueByteBound(
 				c, maxReplicatedLimitsJSONBytes,
 				"vibedb: replicated shard store limits exceed their byte bound",
-			)
-			if err == nil {
-				err = decodeReplicatedLimitsVibe(c, &decoded.Limits)
+			); err != nil {
+				return err
 			}
+			return decodeReplicatedLimitsVibe(c, &decoded.Limits)
 		case 5:
-			err = decodeReplicatedLowerHex(c, decoded.LocalIndexDigest[:],
+			return decodeReplicatedLowerHex(c, decoded.LocalIndexDigest[:],
 				"vibedb: replicated local_index_digest must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated local_index_digest")
 		case 6:
-			err = c.Uint(&decoded.IndexID)
+			return c.Uint(&decoded.IndexID)
 		case 7:
-			err = c.Uint(&decoded.Incarnation)
+			return c.Uint(&decoded.Incarnation)
 		case 8:
-			err = c.Uint(&decoded.LocatorCount)
+			return c.Uint(&decoded.LocatorCount)
 		case 9:
-			err = c.Bool(&decoded.Unique)
+			return c.Bool(&decoded.Unique)
 		case 10:
 			var encoding uint8
-			err = c.Uint(&encoding)
+			err := c.Uint(&encoding)
 			decoded.KeyEncoding = ReplicatedRelationKeyEncoding(encoding)
+			return err
 		case 11:
-			err = c.Uint(&decoded.KeyArity)
+			return c.Uint(&decoded.KeyArity)
 		case 12:
 			var version uint32
-			err = c.Uint(&version)
+			err := c.Uint(&version)
 			decoded.TupleVersion = distribution.TupleVersion(version)
+			return err
 		case 13:
 			var version uint32
-			err = c.Uint(&version)
+			err := c.Uint(&version)
 			decoded.MapperVersion = distribution.MapperVersion(version)
+			return err
 		case 14:
-			err = c.Uint(&decoded.BucketBits)
+			return c.Uint(&decoded.BucketBits)
 		case 15:
-			err = decodeReplicatedLowerHex(c, decoded.SchemaDigest[:],
+			return decodeReplicatedLowerHex(c, decoded.SchemaDigest[:],
 				"vibedb: replicated schema_digest must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated schema_digest")
 		case 16:
-			err = c.Bool(&decoded.Columnar)
+			return c.Bool(&decoded.Columnar)
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if err := requireReplicatedFields(seen, replicatedRelationFieldNames[:], "replicated shard relation"); err != nil {
 		return err
@@ -642,78 +594,61 @@ func decodeReplicatedStoreIdentityVibe(
 	c *vibejson.DecodeCursor,
 	dst *ReplicatedShardStoreIdentity,
 ) error {
-	if err := c.BeginObject("replicated shard store identity"); err != nil {
-		return errors.New("vibedb: replicated shard store identity must be a JSON object")
-	}
 	var decoded ReplicatedShardStoreIdentity
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := replicatedStoreFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("replicated shard store identity", name)
-		}
-		if err := markReplicatedCatalogField(&seen, index, "replicated shard store identity", name); err != nil {
-			return err
-		}
+	seen, err := decodeVibeObject(c, "replicated shard store identity", "replicated shard store identity", "replicated shard store identity", replicatedStoreFields, markReplicatedCatalogField, func(index int) error {
 		switch index {
 		case 0:
-			err = decodeRequiredReplicatedUint16(c, "replicated shard store format", &decoded.Format)
+			return decodeRequiredReplicatedUint16(c, "replicated shard store format", &decoded.Format)
 		case 1:
-			err = checkReplicatedValueByteBound(
+			if err := checkReplicatedValueByteBound(
 				c, maxReplicatedBindingJSONBytes,
 				"vibedb: replicated shard store binding exceeds its byte bound",
-			)
-			if err == nil {
-				err = decodeReplicatedBindingVibe(c, &decoded.Binding)
+			); err != nil {
+				return err
 			}
+			return decodeReplicatedBindingVibe(c, &decoded.Binding)
 		case 2:
-			err = decodeReplicatedLowerHex(c, decoded.LogID[:],
+			return decodeReplicatedLowerHex(c, decoded.LogID[:],
 				"vibedb: replicated log_id must be 128-bit lowercase hexadecimal",
 				"vibedb: replicated log_id")
 		case 3:
-			err = c.String(&decoded.UserTable)
+			return c.String(&decoded.UserTable)
 		case 4:
-			err = c.String(&decoded.UserStorage)
+			return c.String(&decoded.UserStorage)
 		case 5:
-			err = decodeReplicatedPointerArray(
+			return decodeReplicatedPointerArray(
 				c, "replicated user_primary_keys", distribution.KeyspaceWidth,
 				&decoded.UserPrimaryKeys,
 			)
 		case 6:
-			err = checkReplicatedValueByteBound(
+			if err := checkReplicatedValueByteBound(
 				c, maxReplicatedLimitsJSONBytes,
 				"vibedb: replicated shard store limits exceed their byte bound",
-			)
-			if err == nil {
-				err = decodeReplicatedLimitsVibe(c, &decoded.UserLimits)
+			); err != nil {
+				return err
 			}
+			return decodeReplicatedLimitsVibe(c, &decoded.UserLimits)
 		case 7:
-			err = checkReplicatedValueByteBound(
+			if err := checkReplicatedValueByteBound(
 				c, maxReplicatedSidecarsJSONBytes,
 				"vibedb: replicated shard store sidecars exceed their byte bound",
-			)
-			if err == nil {
-				err = decodeReplicatedShardSidecarsVibe(c, &decoded.Sidecars)
+			); err != nil {
+				return err
 			}
+			return decodeReplicatedShardSidecarsVibe(c, &decoded.Sidecars)
 		case 8:
-			err = c.Uint(&decoded.RelationSchemaGeneration)
+			return c.Uint(&decoded.RelationSchemaGeneration)
 		case 9:
-			err = decodeReplicatedLowerHex(c, decoded.RelationManifestDigest[:],
+			return decodeReplicatedLowerHex(c, decoded.RelationManifestDigest[:],
 				"vibedb: replicated relation_manifest_digest must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated relation_manifest_digest")
 		case 10:
-			err = decodeReplicatedRelationArrayVibe(c, &decoded)
+			return decodeReplicatedRelationArrayVibe(c, &decoded)
 		}
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if err := requireReplicatedFields(seen, replicatedStoreFieldNames[:], "replicated shard store identity"); err != nil {
 		return err

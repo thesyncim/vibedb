@@ -365,15 +365,7 @@ func (s *stmt) matchVRS1JoinQuery(
 }
 
 func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
-	if s.query == nil || s.conn == nil || s.conn.db == nil || s.conn.pointRead != nil ||
-		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.clock.depth != 0 ||
-		s.mutationCTE || s.mutation != nil || s.explain || s.referencesGraph ||
-		s.tempOp || s.hasTempDep || s.portal != nil || s.outputProcedure() != nil ||
-		s.views != nil || s.conn.exec.Options.Graph != nil ||
-		(s.conn.db.wasmFuncs != nil && s.conn.db.wasmFuncs.Count() != 0) {
-		return nil, false, nil
-	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil {
+	if !s.vrs1QueryEligible() {
 		return nil, false, nil
 	}
 	sel := s.tree.Select

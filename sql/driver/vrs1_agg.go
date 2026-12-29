@@ -543,83 +543,8 @@ func (r *vrs1Rows) execAgg(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta
 				continue
 			}
 			cb := &r.workCols[r.aggWorkIdx[ai]]
-			if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-				continue
-			}
-			acc.count++
-			switch ao.agg {
-			case sqlast.AggCount:
-				// already incremented
-			case sqlast.AggSum, sqlast.AggAvg:
-				if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-					v := cb.ints[row]
-					if (acc.sumI64 > 0 && v > math.MaxInt64-acc.sumI64) || (acc.sumI64 < 0 && v < math.MinInt64-acc.sumI64) {
-						return durable.ErrTableVRS1Schema // overflow -> exact JSON fallback
-					}
-					acc.sumI64 += v
-					acc.hasVal = true
-				} else {
-					acc.sumF64 += cb.floats[row]
-					acc.hasVal = true
-				}
-			case sqlast.AggMin:
-				switch ao.colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					v := cb.ints[row]
-					if !acc.hasVal || v < acc.minI64 {
-						acc.minI64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColFloat64:
-					v := cb.floats[row]
-					if !acc.hasVal || v < acc.minF64 {
-						acc.minF64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColBool:
-					v := cb.bools[row]
-					if !acc.hasVal || (!v && acc.minBol) {
-						acc.minBol = v
-						acc.hasVal = true
-					}
-				case durable.TypedColText:
-					raw := cb.tSpans[row]
-					if !acc.hasVal || bytes.Compare(raw, r.groupTextArena[acc.minOff:acc.minOff+acc.minLen]) < 0 {
-						acc.minOff = uint32(len(r.groupTextArena))
-						acc.minLen = uint32(len(raw))
-						r.groupTextArena = append(r.groupTextArena, raw...)
-						acc.hasVal = true
-					}
-				}
-			case sqlast.AggMax:
-				switch ao.colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					v := cb.ints[row]
-					if !acc.hasVal || v > acc.maxI64 {
-						acc.maxI64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColFloat64:
-					v := cb.floats[row]
-					if !acc.hasVal || v > acc.maxF64 {
-						acc.maxF64 = v
-						acc.hasVal = true
-					}
-				case durable.TypedColBool:
-					v := cb.bools[row]
-					if !acc.hasVal || (v && !acc.maxBol) {
-						acc.maxBol = v
-						acc.hasVal = true
-					}
-				case durable.TypedColText:
-					raw := cb.tSpans[row]
-					if !acc.hasVal || bytes.Compare(raw, r.groupTextArena[acc.maxOff:acc.maxOff+acc.maxLen]) > 0 {
-						acc.maxOff = uint32(len(r.groupTextArena))
-						acc.maxLen = uint32(len(raw))
-						r.groupTextArena = append(r.groupTextArena, raw...)
-						acc.hasVal = true
-					}
-				}
+			if !foldVRS1AggRow(acc, ao.agg, ao.colKind, cb, row, &r.groupTextArena) {
+				return durable.ErrTableVRS1Schema // overflow -> exact JSON fallback
 			}
 		}
 	}

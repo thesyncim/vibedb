@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -91,6 +92,57 @@ func (c *conn) prepareTempDepMutation(
 	return permTbl, pkPath, triggered, nil
 }
 
+func (c *conn) runTempDepJoin(
+	ctx context.Context,
+	tableName, stmtKind string,
+	filter *sqlast.SelectStmt,
+	jf *query.Statement,
+	args []any,
+	deleteOnly bool,
+) (*table, string, bool, query.Cursor, error) {
+	permTbl, pkPath, triggered, err := c.prepareTempDepMutation(ctx, tableName, stmtKind, jf, deleteOnly)
+	if err != nil || triggered {
+		return permTbl, pkPath, triggered, query.Cursor{}, err
+	}
+	deps := selectExecutablePhysicalDependencies(filter)
+	tables, err := c.snapshotTables(ctx, deps, "")
+	if err != nil {
+		return nil, "", false, query.Cursor{}, err
+	}
+	driving := jf.Table()
+	if driving == "" && len(deps) > 0 {
+		driving = deps[0].name
+	}
+	cur, err := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
+	return permTbl, pkPath, false, cur, err
+}
+
+func (c *conn) nextTempDepMatch(
+	cur *query.Cursor,
+	permTbl *table,
+	pkPtr vibejson.CompiledPointer,
+	maxKeyBytes int,
+	seen *inlineSeenStrings,
+) (oldDoc []byte, pkVal any, keep bool, err error) {
+	oldDoc = cur.Cell(0).Payload()
+	key, err := permTbl.documentKey(oldDoc, maxKeyBytes)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !seen.add(key) {
+		return nil, nil, false, nil
+	}
+	pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
+	if pErr != nil || !found {
+		return nil, nil, false, errors.New("vibedb: matched permanent row missing primary key")
+	}
+	pkVal, err = rawValueToGoScalar(pkRaw)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return oldDoc, pkVal, true, nil
+}
+
 func (c *conn) execPermDeleteWithTempDep(
 	ctx context.Context,
 	s *stmt,
@@ -99,26 +151,12 @@ func (c *conn) execPermDeleteWithTempDep(
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	tree := s.tree.Delete
-	jf := s.mutation.JoinFilter()
-	permTbl, pkPath, triggered, err := c.prepareTempDepMutation(ctx, tree.Table, "DELETE", jf, true)
+	permTbl, pkPath, triggered, cur, err := c.runTempDepJoin(ctx, tree.Table, "DELETE", tree.Filter, s.mutation.JoinFilter(), args, true)
 	if err != nil {
 		return nil, err
 	}
 	if triggered {
 		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
-	}
-	deps := selectExecutablePhysicalDependencies(tree.Filter)
-	tables, err := c.snapshotTables(ctx, deps, "")
-	if err != nil {
-		return nil, err
-	}
-	driving := jf.Table()
-	if driving == "" && len(deps) > 0 {
-		driving = deps[0].name
-	}
-	cur, err := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
-	if err != nil {
-		return nil, err
 	}
 	limits := tempMutationLimits()
 	pkCol := strings.TrimPrefix(pkPath, "/")
@@ -130,21 +168,12 @@ func (c *conn) execPermDeleteWithTempDep(
 	var retDocs [][]byte
 	var seen inlineSeenStrings
 	for cur.Next() {
-		oldDoc := cur.Cell(0).Payload()
-		key, kErr := permTbl.documentKey(oldDoc, limits.MaxKeyBytes)
-		if kErr != nil {
-			return nil, kErr
+		oldDoc, pkScalar, keep, mErr := c.nextTempDepMatch(&cur, permTbl, pkPtr, limits.MaxKeyBytes, &seen)
+		if mErr != nil {
+			return nil, mErr
 		}
-		if !seen.add(key) {
+		if !keep {
 			continue
-		}
-		pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
-		if pErr != nil || !found {
-			return nil, errors.New("vibedb: matched permanent row missing primary key")
-		}
-		pkScalar, sErr := rawValueToGoScalar(pkRaw)
-		if sErr != nil {
-			return nil, sErr
 		}
 		pkVals = append(pkVals, pkScalar)
 		if returning != nil {

@@ -21,16 +21,20 @@ type triggerSavepoint interface {
 	releaseSavepoint(string) error
 }
 
-func finishTriggerMark(mark triggerSavepoint, err error) error {
+func finishSavepointMark(mark triggerSavepoint, name string, err error) error {
 	if err != nil {
-		if undo := mark.rollbackToSavepoint(triggerMark); undo != nil {
+		if undo := mark.rollbackToSavepoint(name); undo != nil {
 			err = errors.Join(err, undo)
 		}
 	}
-	if closeErr := mark.releaseSavepoint(triggerMark); closeErr != nil {
+	if closeErr := mark.releaseSavepoint(name); closeErr != nil {
 		return errors.Join(err, closeErr)
 	}
 	return err
+}
+
+func finishTriggerMark(mark triggerSavepoint, err error) error {
+	return finishSavepointMark(mark, triggerMark, err)
 }
 
 // Resolve the target again inside the transaction. Concurrent schema changes

@@ -76,10 +76,11 @@ func OpenReplicatedShardStoreWithApply(
 // storage identity did not reach its caller. The retained base identity and
 // complete intended options are checked before recovery; success returns the
 // full identity that must be durably retained for ordinary future opens.
-func OpenReplicatedShardStoreWithApplyForSettlement(
+func openReplicatedShardStoreWithApplyMode(
 	path string,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
+	mode shardStoreOpenMode,
 ) (*Database, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
@@ -100,7 +101,7 @@ func OpenReplicatedShardStoreWithApplyForSettlement(
 		return nil, ReplicatedApplyIdentity{}, err
 	}
 	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode:                      shardStoreOpenReplicatedApplySettlement,
+		mode:                      mode,
 		expectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
 		expectedReplicatedOptions: options,
 	})
@@ -109,6 +110,14 @@ func OpenReplicatedShardStoreWithApplyForSettlement(
 	}
 	identity := core.catalog.ReplicatedApply.identity()
 	return &Database{connector: &dbConnector{db: core}}, identity, nil
+}
+
+func OpenReplicatedShardStoreWithApplyForSettlement(
+	path string,
+	expected ReplicatedShardStoreIdentity,
+	options ReplicatedApplyOptions,
+) (*Database, ReplicatedApplyIdentity, error) {
+	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedApplySettlement)
 }
 
 // OpenReplicatedShardStoreForChildStageResume recovers only the non-serving
@@ -122,34 +131,7 @@ func OpenReplicatedShardStoreForChildStageResume(
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
 ) (*Database, ReplicatedApplyIdentity, error) {
-	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
-		return nil, ReplicatedApplyIdentity{}, err
-	}
-	if err := validateReplicatedApplyOptions(expected, options); err != nil {
-		return nil, ReplicatedApplyIdentity{}, err
-	}
-	absolute, err := canonicalCatalogPath(path)
-	if err != nil {
-		return nil, ReplicatedApplyIdentity{}, err
-	}
-	if _, err := os.Stat(absolute); err != nil {
-		if os.IsNotExist(err) {
-			return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-				"%w: %s", ErrReplicatedApplyUninitialized, absolute,
-			)
-		}
-		return nil, ReplicatedApplyIdentity{}, err
-	}
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode:                      shardStoreOpenReplicatedChildStageResume,
-		expectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
-		expectedReplicatedOptions: options,
-	})
-	if err != nil {
-		return nil, ReplicatedApplyIdentity{}, err
-	}
-	identity := core.catalog.ReplicatedApply.identity()
-	return &Database{connector: &dbConnector{db: core}}, identity, nil
+	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedChildStageResume)
 }
 
 // OpenReplicatedApply creates or acquires the sole trusted apply claim over an

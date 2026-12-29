@@ -266,16 +266,7 @@ func growReusable[T any](s []T) []T {
 // The caller guarantees key is not already present. Key bytes are copied into
 // keyArena and the index arena so callers need not keep key alive.
 func (w *txWriteSet) insertValue(key string, entry txMutation) int {
-	if w.index == nil {
-		w.index = bytemap.NewTable[uint32](0)
-	}
-	idx := len(w.entries)
-	off := uint32(len(w.keyArena))
-	w.keyArena = append(w.keyArena, key...)
-	w.keySpans = append(growReusable(w.keySpans), txKeySpan{off: off, len: uint32(len(key))})
-	w.entries = append(growReusable(w.entries), entry)
-	w.index.PutString(key, uint32(idx))
-	return idx
+	return w.insertBytes(byteview.Bytes(key), entry)
 }
 
 // insertBytes appends a new binary key and entry by value without allocating a

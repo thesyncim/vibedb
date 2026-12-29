@@ -534,6 +534,84 @@ func (c *conn) nextPartitionSavepointName(t *tx) string {
 // active transaction. Multi-partition writes run under a statement savepoint so
 // any mid-statement failure rolls back every earlier partition touched by the
 // statement.
+func (c *conn) execPartitionedSavepointLoop(
+	ctx context.Context,
+	t *tx,
+	count int,
+	argsFor func(int) ([]any, error),
+	prep func(int) (*query.DMLStatement, error),
+	returning *query.Statement,
+	returned *query.Cursor,
+) (bool, sqldriver.Result, error) {
+	if count == 0 {
+		if returning != nil && returned != nil {
+			res := initMergedReturningResult(returning)
+			cur, cerr := query.NewResultCursor(&res)
+			if cerr != nil {
+				return true, nil, cerr
+			}
+			*returned = cur
+		}
+		return true, result{affected: 0}, nil
+	}
+	spName := c.nextPartitionSavepointName(t)
+	if err := t.savepoint(spName); err != nil {
+		return true, nil, err
+	}
+	rollback := func(err error) (bool, sqldriver.Result, error) {
+		_ = t.rollbackToSavepoint(spName)
+		_ = t.releaseSavepoint(spName)
+		return true, nil, err
+	}
+	var (
+		totalAffected int64
+		merged        query.Result
+		cellScratch   []byte
+	)
+	if returning != nil {
+		merged = initMergedReturningResult(returning)
+	}
+	for i := range count {
+		childDML, perr := prep(i)
+		if perr != nil {
+			return rollback(perr)
+		}
+		childArgs, aerr := argsFor(i)
+		if aerr != nil {
+			return rollback(aerr)
+		}
+		var childCur query.Cursor
+		var childCurPtr *query.Cursor
+		if returning != nil {
+			childCurPtr = &childCur
+		}
+		res, execErr := t.execMutationCore(ctx, childDML, childArgs, returning, childCurPtr, nil)
+		if execErr != nil {
+			return rollback(execErr)
+		}
+		if returning != nil {
+			if merr := appendMergedReturningResult(&merged, childCurPtr, &cellScratch); merr != nil {
+				return rollback(merr)
+			}
+		}
+		if res != nil {
+			n, _ := res.RowsAffected()
+			totalAffected += n
+		}
+	}
+	if err := t.releaseSavepoint(spName); err != nil {
+		return true, nil, err
+	}
+	if returning != nil && returned != nil {
+		cur, cerr := query.NewResultCursor(&merged)
+		if cerr != nil {
+			return true, nil, cerr
+		}
+		*returned = cur
+	}
+	return true, result{affected: totalAffected}, nil
+}
+
 func (c *conn) tryExecPartitionedInTx(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -713,59 +791,13 @@ func (c *conn) tryExecPartitionedInTx(
 			copy(childArgs[len(args):], extraArgs)
 		}
 
-		spName := c.nextPartitionSavepointName(t)
-		if err := t.savepoint(spName); err != nil {
-			return true, nil, err
-		}
-		var (
-			totalAffected int64
-			merged        query.Result
-			cellScratch   []byte
+		return c.execPartitionedSavepointLoop(ctx, t, len(groups),
+			func(int) ([]any, error) { return childArgs, nil },
+			func(i int) (*query.DMLStatement, error) {
+				return prepareChildInsertDML(statement, groups[i].name, cols, groups[i].rows)
+			},
+			returning, returned,
 		)
-		if returning != nil {
-			merged = initMergedReturningResult(returning)
-		}
-		for i := range groups {
-			childDML, perr := prepareChildInsertDML(statement, groups[i].name, cols, groups[i].rows)
-			if perr != nil {
-				_ = t.rollbackToSavepoint(spName)
-				_ = t.releaseSavepoint(spName)
-				return true, nil, perr
-			}
-			var childCur query.Cursor
-			var childCurPtr *query.Cursor
-			if returning != nil {
-				childCurPtr = &childCur
-			}
-			res, execErr := t.execMutationCore(ctx, childDML, childArgs, returning, childCurPtr, nil)
-			if execErr != nil {
-				_ = t.rollbackToSavepoint(spName)
-				_ = t.releaseSavepoint(spName)
-				return true, nil, execErr
-			}
-			if returning != nil {
-				if merr := appendMergedReturningResult(&merged, childCurPtr, &cellScratch); merr != nil {
-					_ = t.rollbackToSavepoint(spName)
-					_ = t.releaseSavepoint(spName)
-					return true, nil, merr
-				}
-			}
-			if res != nil {
-				n, _ := res.RowsAffected()
-				totalAffected += n
-			}
-		}
-		if err := t.releaseSavepoint(spName); err != nil {
-			return true, nil, err
-		}
-		if returning != nil && returned != nil {
-			cur, cerr := query.NewResultCursor(&merged)
-			if cerr != nil {
-				return true, nil, cerr
-			}
-			*returned = cur
-		}
-		return true, result{affected: totalAffected}, nil
 	}
 
 	// UPDATE / DELETE routed across pruned child partitions atomically.
@@ -778,96 +810,39 @@ func (c *conn) tryExecPartitionedInTx(
 	}
 	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
 	matched, _, _ := pm.prune(rng)
-	if len(matched) == 0 {
-		if returning != nil && returned != nil {
-			res := initMergedReturningResult(returning)
-			cur, cerr := query.NewResultCursor(&res)
-			if cerr != nil {
-				return true, nil, cerr
+	return c.execPartitionedSavepointLoop(ctx, t, len(matched),
+		func(int) ([]any, error) { return args, nil },
+		func(i int) (*query.DMLStatement, error) {
+			childName := matched[i]
+			childTree := *origTree
+			if origTree.Kind == sqlast.KindUpdate {
+				u := *origTree.Update
+				u.Table = childName
+				if u.Filter != nil && len(u.Filter.From) > 0 {
+					f := *u.Filter
+					from := slices.Clone(f.From)
+					from[0].Name = childName
+					f.From = from
+					u.Filter = &f
+				}
+				childTree.Update = &u
+			} else {
+				del := *origTree.Delete
+				del.Table = childName
+				if del.Filter != nil && len(del.Filter.From) > 0 {
+					f := *del.Filter
+					from := slices.Clone(f.From)
+					from[0].Name = childName
+					f.From = from
+					del.Filter = &f
+				}
+				childTree.Delete = &del
 			}
-			*returned = cur
-		}
-		return true, result{affected: 0}, nil
-	}
-
-	spName := c.nextPartitionSavepointName(t)
-	if err := t.savepoint(spName); err != nil {
-		return true, nil, err
-	}
-	var (
-		totalAffected int64
-		merged        query.Result
-		cellScratch   []byte
+			var scratch query.DMLScratch
+			return scratch.Prepare("", &childTree, nil)
+		},
+		returning, returned,
 	)
-	if returning != nil {
-		merged = initMergedReturningResult(returning)
-	}
-	for _, childName := range matched {
-		childTree := *origTree
-		if origTree.Kind == sqlast.KindUpdate {
-			u := *origTree.Update
-			u.Table = childName
-			if u.Filter != nil && len(u.Filter.From) > 0 {
-				f := *u.Filter
-				from := slices.Clone(f.From)
-				from[0].Name = childName
-				f.From = from
-				u.Filter = &f
-			}
-			childTree.Update = &u
-		} else {
-			del := *origTree.Delete
-			del.Table = childName
-			if del.Filter != nil && len(del.Filter.From) > 0 {
-				f := *del.Filter
-				from := slices.Clone(f.From)
-				from[0].Name = childName
-				f.From = from
-				del.Filter = &f
-			}
-			childTree.Delete = &del
-		}
-		var scratch query.DMLScratch
-		childDML, perr := scratch.Prepare("", &childTree, nil)
-		if perr != nil {
-			_ = t.rollbackToSavepoint(spName)
-			_ = t.releaseSavepoint(spName)
-			return true, nil, perr
-		}
-		var childCur query.Cursor
-		var childCurPtr *query.Cursor
-		if returning != nil {
-			childCurPtr = &childCur
-		}
-		res, execErr := t.execMutationCore(ctx, childDML, args, returning, childCurPtr, nil)
-		if execErr != nil {
-			_ = t.rollbackToSavepoint(spName)
-			_ = t.releaseSavepoint(spName)
-			return true, nil, execErr
-		}
-		if returning != nil {
-			if merr := appendMergedReturningResult(&merged, childCurPtr, &cellScratch); merr != nil {
-				_ = t.rollbackToSavepoint(spName)
-				_ = t.releaseSavepoint(spName)
-				return true, nil, merr
-			}
-		}
-		if res != nil {
-			n, _ := res.RowsAffected()
-			totalAffected += n
-		}
-	}
-	if err := t.releaseSavepoint(spName); err != nil {
-		return true, nil, err
-	}
-	if returning != nil && returned != nil {
-		cur, cerr := query.NewResultCursor(&merged)
-		if cerr != nil {
-			return true, nil, cerr
-		}
-		*returned = cur
-	}
-	return true, result{affected: totalAffected}, nil
 }
 
 func (c *conn) insertPartitionedLocked(

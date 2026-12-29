@@ -123,58 +123,7 @@ func (c *conn) pointTableSource(
 	if !t.isColumnar() {
 		return c.pointDiskTableSource(ctx, t.collection, keys, validatedRaw)
 	}
-	c.pointDocs.Reset()
-	limit, err := driverQueryMemory(c.exec.Options)
-	if err != nil {
-		return query.Source{}, err
-	}
-	budget := pointMaterializationBudget{limit: limit}
-	document := c.pointRaw[:0]
-	if validatedRaw && len(keys) == 1 {
-		if err := contextCheckpoint(ctx); err != nil {
-			return query.Source{}, err
-		}
-		var found bool
-		document, found, err = getColumnarRowJSONFromTable(document, t.collection, byteview.Bytes(keys[0]))
-		c.pointRaw = document
-		if err != nil {
-			return query.Source{}, err
-		}
-		if !found {
-			return query.FromSnapshot(store.Snapshot{}), nil
-		}
-		if err := budget.add(keys[0], document); err != nil {
-			return query.Source{}, err
-		}
-		c.pointSource.Bind(document)
-		return query.FromValidatedRaw(&c.pointSource), nil
-	}
-	for _, key := range keys {
-		if err := contextCheckpoint(ctx); err != nil {
-			c.pointRaw = document
-			c.pointDocs.Reset()
-			return query.Source{}, err
-		}
-		var found bool
-		document, found, err = getColumnarRowJSONFromTable(document[:0], t.collection, byteview.Bytes(key))
-		if err != nil {
-			c.pointRaw = document
-			return query.Source{}, err
-		}
-		if found {
-			if err := budget.add(key, document); err != nil {
-				c.pointRaw = document
-				c.pointDocs.Reset()
-				return query.Source{}, err
-			}
-			if _, err := c.pointDocs.Append(document); err != nil {
-				c.pointRaw = document
-				return query.Source{}, err
-			}
-		}
-	}
-	c.pointRaw = document
-	return query.FromSegment(&c.pointDocs), nil
+	return c.pointDurableSource(ctx, t.collection, keys, validatedRaw, true)
 }
 
 func (c *conn) pointDiskTableSource(
@@ -183,6 +132,16 @@ func (c *conn) pointDiskTableSource(
 	keys []string,
 	validatedRaw bool,
 ) (query.Source, error) {
+	return c.pointDurableSource(ctx, collection, keys, validatedRaw, false)
+}
+
+func (c *conn) pointDurableSource(
+	ctx context.Context,
+	collection *durable.Table,
+	keys []string,
+	validatedRaw bool,
+	columnar bool,
+) (query.Source, error) {
 	c.pointDocs.Reset()
 	limit, err := driverQueryMemory(c.exec.Options)
 	if err != nil {
@@ -190,12 +149,18 @@ func (c *conn) pointDiskTableSource(
 	}
 	budget := pointMaterializationBudget{limit: limit}
 	document := c.pointRaw[:0]
+	readDoc := func(dst []byte, key string) ([]byte, bool, error) {
+		if columnar {
+			return getColumnarRowJSONFromTable(dst, collection, byteview.Bytes(key))
+		}
+		return collection.AppendDocument(dst, byteview.Bytes(key))
+	}
 	if validatedRaw && len(keys) == 1 {
 		if err := contextCheckpoint(ctx); err != nil {
 			return query.Source{}, err
 		}
 		var found bool
-		document, found, err = collection.AppendDocument(document, byteview.Bytes(keys[0]))
+		document, found, err = readDoc(document, keys[0])
 		c.pointRaw = document
 		if err != nil {
 			return query.Source{}, err
@@ -215,11 +180,8 @@ func (c *conn) pointDiskTableSource(
 			c.pointDocs.Reset()
 			return query.Source{}, err
 		}
-		var (
-			found bool
-			err   error
-		)
-		document, found, err = collection.AppendDocument(document[:0], byteview.Bytes(key))
+		var found bool
+		document, found, err = readDoc(document[:0], key)
 		if err != nil {
 			c.pointRaw = document
 			return query.Source{}, err
@@ -233,7 +195,7 @@ func (c *conn) pointDiskTableSource(
 			// Reserve only on cold materialization. A flat point document
 			// usually needs fewer than 16 entries; wider shapes retain the
 			// ordinary spill/growth path after this capacity hint.
-			if c.pointDocs.Len() == 0 {
+			if !columnar && c.pointDocs.Len() == 0 {
 				c.pointDocs.Reserve(1, len(document), 16)
 			}
 			if _, err := c.pointDocs.Append(document); err != nil {

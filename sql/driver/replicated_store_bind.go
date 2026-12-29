@@ -49,7 +49,7 @@ func (d *Database) BindReplicatedShardStoreStorageIdentity(
 			"%w: user storage identity: %v", ErrReplicatedShardStoreProfile, err,
 		)
 	}
-	return d.bindReplicatedShardStoreExact(binding, userTable, strings.Clone(userStorage), nil)
+	return d.bindReplicatedShardStoreCore(binding, userTable, nil, nil, strings.Clone(userStorage), false, nil)
 }
 
 // BindReplicatedShardStoreBundle permanently binds one base JSON table and a
@@ -92,7 +92,7 @@ func (d *Database) bindReplicatedShardStoreBundle(
 	globalIndexes []ReplicatedGlobalIndexRelation,
 	persist func(*database) (bool, error),
 ) (ReplicatedShardStoreIdentity, error) {
-	return d.bindReplicatedShardStoreBundleExact(binding, userTable, globalIndexes, nil, persist)
+	return d.bindReplicatedShardStoreCore(binding, userTable, globalIndexes, nil, "", true, persist)
 }
 
 func (d *Database) bindReplicatedShardStoreBundleExact(
@@ -102,43 +102,58 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	expected *ReplicatedShardStoreIdentity,
 	persist func(*database) (bool, error),
 ) (ReplicatedShardStoreIdentity, error) {
+	return d.bindReplicatedShardStoreCore(binding, userTable, globalIndexes, expected, "", true, persist)
+}
+
+func (d *Database) bindReplicatedShardStoreCore(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+	expected *ReplicatedShardStoreIdentity,
+	reservedUserStorage string,
+	isBundle bool,
+	persist func(*database) (bool, error),
+) (ReplicatedShardStoreIdentity, error) {
 	if err := validateReplicatedShardStoreBinding(binding); err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}
 	if err := validateReplicatedBundleRelationName(userTable); err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}
-	if (len(globalIndexes) == 0 && expected == nil) || len(globalIndexes)+1 > replication.MaxRelationsPerBundle {
+	if isBundle && ((len(globalIndexes) == 0 && expected == nil) || len(globalIndexes)+1 > replication.MaxRelationsPerBundle) {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
 			"%w: global relation count", ErrReplicatedShardStoreProfile,
 		)
 	}
-	ownedGlobals := make([]ReplicatedGlobalIndexRelation, len(globalIndexes))
-	for i := range globalIndexes {
-		relation := globalIndexes[i]
-		if relation.Relation != uint16(i+2) ||
-			validateReplicatedBundleRelationName(relation.Table) != nil ||
-			relation.IndexID == 0 || relation.Incarnation == 0 ||
-			relation.LocatorCount == 0 || relation.LocatorCount > 8 ||
-			!validReplicatedGlobalIndexPlacement(
-				relation.KeyEncoding, relation.KeyArity, relation.TupleVersion,
-				relation.MapperVersion, relation.BucketBits,
-			) {
-			return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-				"%w: invalid global relation slot %d", ErrReplicatedShardStoreProfile, i+2,
-			)
+	var ownedGlobals []ReplicatedGlobalIndexRelation
+	if isBundle {
+		ownedGlobals = make([]ReplicatedGlobalIndexRelation, len(globalIndexes))
+		for i := range globalIndexes {
+			relation := globalIndexes[i]
+			if relation.Relation != uint16(i+2) ||
+				validateReplicatedBundleRelationName(relation.Table) != nil ||
+				relation.IndexID == 0 || relation.Incarnation == 0 ||
+				relation.LocatorCount == 0 || relation.LocatorCount > 8 ||
+				!validReplicatedGlobalIndexPlacement(
+					relation.KeyEncoding, relation.KeyArity, relation.TupleVersion,
+					relation.MapperVersion, relation.BucketBits,
+				) {
+				return ReplicatedShardStoreIdentity{}, fmt.Errorf(
+					"%w: invalid global relation slot %d", ErrReplicatedShardStoreProfile, i+2,
+				)
+			}
+			duplicate := relation.Table == userTable
+			for prior := 0; !duplicate && prior < i; prior++ {
+				duplicate = relation.Table == ownedGlobals[prior].Table
+			}
+			if duplicate {
+				return ReplicatedShardStoreIdentity{}, fmt.Errorf(
+					"%w: duplicate relation table", ErrReplicatedShardStoreProfile,
+				)
+			}
+			relation.Table = strings.Clone(relation.Table)
+			ownedGlobals[i] = relation
 		}
-		duplicate := relation.Table == userTable
-		for prior := 0; !duplicate && prior < i; prior++ {
-			duplicate = relation.Table == ownedGlobals[prior].Table
-		}
-		if duplicate {
-			return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-				"%w: duplicate relation table", ErrReplicatedShardStoreProfile,
-			)
-		}
-		relation.Table = strings.Clone(relation.Table)
-		ownedGlobals[i] = relation
 	}
 	sidecars := canonicalReplicatedShardStoreSidecars()
 	binding = ownedReplicatedShardStoreBinding(binding)
@@ -147,6 +162,9 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
 	}
 
+	// Keep connector.mu continuously through publication. Connect takes the same
+	// lock, so either it establishes a live ref first (and bind returns Busy), or
+	// it receives a connection whose immutable direct-write flag is fenced.
 	d.connector.mu.Lock()
 	defer d.connector.mu.Unlock()
 	if d.connector.closed || d.connector.db == nil {
@@ -163,18 +181,25 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	if core.closed {
 		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
 	}
+	bindLabel := "replicated"
+	if isBundle {
+		bindLabel = "replicated bundle"
+	}
 	if current := core.catalog.ReplicatedShardStore; current != nil {
-		if current.Binding != binding || current.UserTable != userTable ||
-			current.Sidecars != sidecars ||
-			(expected != nil && !current.Equal(*expected)) ||
-			!replicatedBundleProvisioningMatches(*current, ownedGlobals) {
+		mismatch := current.Binding != binding || current.UserTable != userTable || current.Sidecars != sidecars
+		if isBundle {
+			mismatch = mismatch || (expected != nil && !current.Equal(*expected)) || !replicatedBundleProvisioningMatches(*current, ownedGlobals)
+		} else {
+			mismatch = mismatch || (reservedUserStorage != "" && current.UserStorage != reservedUserStorage)
+		}
+		if mismatch {
 			return ReplicatedShardStoreIdentity{}, fmt.Errorf(
 				"%w: catalog is already bound", ErrReplicatedShardStoreIdentityMismatch,
 			)
 		}
 		if err := core.settleCatalogLocked(); err != nil {
 			return ownedReplicatedShardStoreIdentity(*current), fmt.Errorf(
-				"vibedb: settle replicated shard bundle binding: %w", err,
+				"vibedb: settle replicated shard store binding: %w", err,
 			)
 		}
 		if err := core.txnLog.EnsureMinted(); err != nil {
@@ -186,7 +211,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	}
 	if err := core.settleCatalogLocked(); err != nil {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"vibedb: settle SQL catalog before replicated bundle bind: %w", err,
+			"vibedb: settle SQL catalog before %s bind: %w", bindLabel, err,
 		)
 	}
 	if core.servingClaim != nil || core.catalog.ShardStoreFence != nil || len(core.retired) != 0 {
@@ -197,7 +222,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	}
 	if core.catalog.ShardStore == nil {
 		return ReplicatedShardStoreIdentity{}, &ShardStoreError{
-			Op: "bind replicated bundle", Path: core.path, Err: ErrShardStoreUnbound,
+			Op: "bind " + bindLabel, Path: core.path, Err: ErrShardStoreUnbound,
 		}
 	}
 	local := *core.catalog.ShardStore
@@ -205,7 +230,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		string(local.Shard) != binding.Shard ||
 		uint64(local.AllocationGeneration) != binding.AllocationGeneration {
 		return ReplicatedShardStoreIdentity{}, &ShardStoreError{
-			Op: "bind replicated bundle", Path: core.path,
+			Op: "bind " + bindLabel, Path: core.path,
 			Expected: ShardStoreBinding{
 				Distribution: distribution.DistributionName(binding.Distribution),
 				Shard:        distribution.ShardID(binding.Shard),
@@ -217,9 +242,14 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		}
 	}
 	if core.catalog.Tables.len() != len(ownedGlobals)+1 || core.catalog.Views.len() != 0 {
+		if isBundle {
+			return ReplicatedShardStoreIdentity{}, fmt.Errorf(
+				"%w: relation manifest must name the complete table catalog",
+				ErrReplicatedShardStoreProfile,
+			)
+		}
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: relation manifest must name the complete table catalog",
-			ErrReplicatedShardStoreProfile,
+			"%w: require exactly one table and no views", ErrReplicatedShardStoreProfile,
 		)
 	}
 	type pendingRelation struct {
@@ -232,7 +262,10 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	appendInput := func(name string, global *ReplicatedGlobalIndexRelation) error {
 		t := core.tables.get(name)
 		if t == nil || core.catalog.Tables.get(name) == nil {
-			return fmt.Errorf("%w: missing relation table %q", ErrReplicatedShardStoreProfile, name)
+			if isBundle {
+				return fmt.Errorf("%w: missing relation table %q", ErrReplicatedShardStoreProfile, name)
+			}
+			return fmt.Errorf("%w: user table %q is not the sole catalog table", ErrReplicatedShardStoreProfile, name)
 		}
 		if err := validateReplicatedTableCatalogProfile(name, t); err != nil {
 			return err
@@ -283,6 +316,28 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 			ErrReplicatedShardStoreProfile, err,
 		)
 	}
+	if !isBundle && reservedUserStorage != "" {
+		path := filepath.Join(core.dataDir, reservedUserStorage+".vjc")
+		journal := durable.RecoveryJournalPath(path)
+		if core.storagePathInUseLocked(path) {
+			return ReplicatedShardStoreIdentity{}, errors.Join(
+				ErrReplicatedShardStoreProfile,
+				core.txnLog.ReconfigureUnminted(previousTxnOptions),
+			)
+		}
+		for _, candidate := range [...]string{path, journal} {
+			if _, statErr := os.Lstat(candidate); statErr == nil || !os.IsNotExist(statErr) {
+				return ReplicatedShardStoreIdentity{}, errors.Join(
+					ErrReplicatedShardStoreProfile, statErr,
+					core.txnLog.ReconfigureUnminted(previousTxnOptions),
+				)
+			}
+		}
+	}
+	unpubTag := " (unpublished replicated bind)"
+	if isBundle {
+		unpubTag = " (unpublished replicated bundle bind)"
+	}
 	rollback := func(cause error) error {
 		errs := []error{cause}
 		for i := len(pending) - 1; i >= 0; i-- {
@@ -291,10 +346,10 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 				continue
 			}
 			if detachErr := core.txnLog.DetachTable(candidate.collection); detachErr != nil {
+				candPath := core.tablePathForMeta(candidate.meta)
 				core.retired = append(core.retired, retiredTable{
-					name:    pending[i].name + " (unpublished replicated bundle bind)",
-					path:    core.tablePathForMeta(candidate.meta),
-					journal: durable.RecoveryJournalPath(core.tablePathForMeta(candidate.meta)),
+					name: pending[i].name + unpubTag, path: candPath,
+					journal: durable.RecoveryJournalPath(candPath),
 					file:    candidate.file, collection: candidate.collection,
 				})
 				candidate.file = nil
@@ -309,9 +364,12 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	}
 	for i := range pending {
 		var storage string
-		if expected != nil {
+		switch {
+		case expected != nil:
 			storage = expected.Relations[i].Storage
-		} else {
+		case !isBundle && reservedUserStorage != "":
+			storage = reservedUserStorage
+		default:
 			var err error
 			storage, err = core.newStorageIdentityLocked()
 			if err != nil {
@@ -354,46 +412,48 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	if err != nil {
 		return ReplicatedShardStoreIdentity{}, rollback(err)
 	}
-	identity.RelationCount = uint16(len(pending))
-	identity.RelationSchemaGeneration = binding.Authority.SchemaGeneration
-	identity.Relations = make([]ReplicatedShardRelationIdentity, len(pending))
-	for i := range pending {
-		candidate := pending[i].candidate
-		relation := ReplicatedShardRelationIdentity{
-			Relation: uint16(i + 1), Table: strings.Clone(pending[i].name),
-			Storage: strings.Clone(candidate.meta.Storage),
-			Limits: ReplicatedShardStoreLimits{
-				MaxKeyBytes:       candidate.collection.MaxKeyBytes(),
-				MaxDocumentBytes:  candidate.collection.MaxDocumentBytes(),
-				MaxBatchDocuments: candidate.collection.MaxBatchDocuments(),
-				MaxBatchBytes:     candidate.collection.MaxBatchBytes(),
-			},
+	if isBundle {
+		identity.RelationCount = uint16(len(pending))
+		identity.RelationSchemaGeneration = binding.Authority.SchemaGeneration
+		identity.Relations = make([]ReplicatedShardRelationIdentity, len(pending))
+		for i := range pending {
+			candidate := pending[i].candidate
+			relation := ReplicatedShardRelationIdentity{
+				Relation: uint16(i + 1), Table: strings.Clone(pending[i].name),
+				Storage: strings.Clone(candidate.meta.Storage),
+				Limits: ReplicatedShardStoreLimits{
+					MaxKeyBytes:       candidate.collection.MaxKeyBytes(),
+					MaxDocumentBytes:  candidate.collection.MaxDocumentBytes(),
+					MaxBatchDocuments: candidate.collection.MaxBatchDocuments(),
+					MaxBatchBytes:     candidate.collection.MaxBatchBytes(),
+				},
+			}
+			if pending[i].global == nil {
+				relation.Kind = ReplicatedShardRelationJSON
+				relation.LocalIndexDigest = replicatedLocalIndexDigest(candidate.meta.Indexes)
+				relation.SchemaDigest = candidate.meta.replicatedDigest()
+				relation.Columnar = candidate.meta.Columnar
+			} else {
+				relation.Kind = ReplicatedShardRelationGlobalIndex
+				relation.IndexID = pending[i].global.IndexID
+				relation.Incarnation = pending[i].global.Incarnation
+				relation.LocatorCount = pending[i].global.LocatorCount
+				relation.Unique = pending[i].global.Unique
+				relation.KeyEncoding = pending[i].global.KeyEncoding
+				relation.KeyArity = pending[i].global.KeyArity
+				relation.TupleVersion = pending[i].global.TupleVersion
+				relation.MapperVersion = pending[i].global.MapperVersion
+				relation.BucketBits = pending[i].global.BucketBits
+			}
+			identity.Relations[i] = relation
 		}
-		if pending[i].global == nil {
-			relation.Kind = ReplicatedShardRelationJSON
-			relation.LocalIndexDigest = replicatedLocalIndexDigest(candidate.meta.Indexes)
-			relation.SchemaDigest = candidate.meta.replicatedDigest()
-			relation.Columnar = candidate.meta.Columnar
-		} else {
-			relation.Kind = ReplicatedShardRelationGlobalIndex
-			relation.IndexID = pending[i].global.IndexID
-			relation.Incarnation = pending[i].global.Incarnation
-			relation.LocatorCount = pending[i].global.LocatorCount
-			relation.Unique = pending[i].global.Unique
-			relation.KeyEncoding = pending[i].global.KeyEncoding
-			relation.KeyArity = pending[i].global.KeyArity
-			relation.TupleVersion = pending[i].global.TupleVersion
-			relation.MapperVersion = pending[i].global.MapperVersion
-			relation.BucketBits = pending[i].global.BucketBits
+		identity.RelationManifestDigest = replicatedRelationManifestDigest(identity)
+		if err := validateReplicatedShardStoreIdentity(identity); err != nil {
+			return ReplicatedShardStoreIdentity{}, rollback(err)
 		}
-		identity.Relations[i] = relation
-	}
-	identity.RelationManifestDigest = replicatedRelationManifestDigest(identity)
-	if err := validateReplicatedShardStoreIdentity(identity); err != nil {
-		return ReplicatedShardStoreIdentity{}, rollback(err)
-	}
-	if expected != nil && !expected.Equal(identity) {
-		return ReplicatedShardStoreIdentity{}, rollback(ErrReplicatedShardStoreIdentityMismatch)
+		if expected != nil && !expected.Equal(identity) {
+			return ReplicatedShardStoreIdentity{}, rollback(ErrReplicatedShardStoreIdentityMismatch)
+		}
 	}
 	members := make([]durable.NamedTable, len(pending))
 	for i := range pending {
@@ -426,6 +486,10 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		err = errors.New("catalog persistence returned without publication")
 	}
 	if err != nil {
+		pubErr := fmt.Errorf("vibedb: publish replicated shard store binding: %w", err)
+		if isBundle {
+			pubErr = fmt.Errorf("vibedb: publish replicated shard bundle binding: %w", err)
+		}
 		if !published && !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 			for i := range pending {
 				core.catalog.Tables.set(pending[i].name, pending[i].original.meta)
@@ -434,16 +498,12 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 			core.catalog.ReplicatedShardStore = nil
 			core.catalogWritePending = previousPending
 			core.advanceLayoutEpochLocked()
-			return ReplicatedShardStoreIdentity{}, rollback(fmt.Errorf(
-				"vibedb: publish replicated shard bundle binding: %w", err,
-			))
+			return ReplicatedShardStoreIdentity{}, rollback(pubErr)
 		}
 		if !published {
 			core.catalogWritePending = true
 		}
-		return ownedReplicatedShardStoreIdentity(identity), fmt.Errorf(
-			"vibedb: publish replicated shard bundle binding: %w", err,
-		)
+		return ownedReplicatedShardStoreIdentity(identity), pubErr
 	}
 	if err := core.txnLog.EnsureMinted(); err != nil {
 		return ownedReplicatedShardStoreIdentity(identity), fmt.Errorf(
@@ -541,293 +601,7 @@ func (d *Database) bindReplicatedShardStore(
 	userTable string,
 	persist func(*database) (bool, error),
 ) (ReplicatedShardStoreIdentity, error) {
-	return d.bindReplicatedShardStoreExact(binding, userTable, "", persist)
-}
-
-func (d *Database) bindReplicatedShardStoreExact(
-	binding ReplicatedShardStoreBinding,
-	userTable string,
-	reservedUserStorage string,
-	persist func(*database) (bool, error),
-) (ReplicatedShardStoreIdentity, error) {
-	if err := validateReplicatedShardStoreBinding(binding); err != nil {
-		return ReplicatedShardStoreIdentity{}, err
-	}
-	if err := validateReplicatedBundleRelationName(userTable); err != nil {
-		return ReplicatedShardStoreIdentity{}, err
-	}
-	sidecars := canonicalReplicatedShardStoreSidecars()
-	binding = ownedReplicatedShardStoreBinding(binding)
-	userTable = strings.Clone(userTable)
-	if d == nil || d.connector == nil {
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
-	}
-
-	// Keep connector.mu continuously through publication. Connect takes the same
-	// lock, so either it establishes a live ref first (and bind returns Busy), or
-	// it receives a connection whose immutable direct-write flag is fenced.
-	d.connector.mu.Lock()
-	defer d.connector.mu.Unlock()
-	if d.connector.closed || d.connector.db == nil {
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
-	}
-	if d.connector.refs != 0 {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: %d live SQL session(s)", ErrReplicatedShardStoreBusy, d.connector.refs,
-		)
-	}
-	core := d.connector.db
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if core.closed {
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
-	}
-	if current := core.catalog.ReplicatedShardStore; current != nil {
-		if current.Binding != binding || current.UserTable != userTable ||
-			current.Sidecars != sidecars ||
-			(reservedUserStorage != "" && current.UserStorage != reservedUserStorage) {
-			return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-				"%w: catalog is already bound", ErrReplicatedShardStoreIdentityMismatch,
-			)
-		}
-		if err := core.settleCatalogLocked(); err != nil {
-			return ownedReplicatedShardStoreIdentity(*current), fmt.Errorf(
-				"vibedb: settle replicated shard store binding: %w", err,
-			)
-		}
-		if err := core.txnLog.EnsureMinted(); err != nil {
-			return ownedReplicatedShardStoreIdentity(*current), fmt.Errorf(
-				"vibedb: qualify replicated transaction marker: %w", err,
-			)
-		}
-		return ownedReplicatedShardStoreIdentity(*current), nil
-	}
-	if err := core.settleCatalogLocked(); err != nil {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"vibedb: settle SQL catalog before replicated bind: %w", err,
-		)
-	}
-	if core.servingClaim != nil || core.catalog.ShardStoreFence != nil || len(core.retired) != 0 {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: local serving, a durable serving fence, or table retirement is present",
-			ErrReplicatedShardStoreBusy,
-		)
-	}
-	if core.catalog.ShardStore == nil {
-		return ReplicatedShardStoreIdentity{}, &ShardStoreError{
-			Op: "bind replicated", Path: core.path, Err: ErrShardStoreUnbound,
-		}
-	}
-	local := *core.catalog.ShardStore
-	if string(local.Distribution) != binding.Distribution ||
-		string(local.Shard) != binding.Shard ||
-		uint64(local.AllocationGeneration) != binding.AllocationGeneration {
-		return ReplicatedShardStoreIdentity{}, &ShardStoreError{
-			Op: "bind replicated", Path: core.path,
-			Expected: ShardStoreBinding{
-				Distribution: distribution.DistributionName(binding.Distribution),
-				Shard:        distribution.ShardID(binding.Shard),
-				AllocationGeneration: distribution.ShardAllocationGeneration(
-					binding.AllocationGeneration,
-				),
-			},
-			Actual: local, Err: ErrReplicatedShardStoreIdentityMismatch,
-		}
-	}
-	if core.catalog.Tables.len() != 1 || core.catalog.Views.len() != 0 {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: require exactly one table and no views", ErrReplicatedShardStoreProfile,
-		)
-	}
-	t := core.tables.get(userTable)
-	if t == nil || core.catalog.Tables.get(userTable) == nil {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: user table %q is not the sole catalog table",
-			ErrReplicatedShardStoreProfile, userTable,
-		)
-	}
-	if err := validateReplicatedTableCatalogProfile(userTable, t); err != nil {
-		return ReplicatedShardStoreIdentity{}, err
-	}
-	if t.collection != nil || t.file != nil || t.meta.Materialized {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: user table %q must be unmaterialized",
-			ErrReplicatedShardStoreProfile, userTable,
-		)
-	}
-	if err := core.checkRetirementCapacityLocked(1); err != nil {
-		return ReplicatedShardStoreIdentity{}, err
-	}
-	if core.txnLog == nil {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: transaction log is unavailable", ErrReplicatedShardStoreProfile,
-		)
-	}
-	previousTxnOptions := core.txnLog.Options()
-	sealedTxnOptions := durable.TxnLogOptions{
-		Capacity: sidecars.TransactionMarkerBytes, SealedCapacity: true, PortableCapacity: true,
-	}
-	if err := core.txnLog.ReconfigureUnminted(sealedTxnOptions); err != nil {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: transaction marker must be absent before bind: %w",
-			ErrReplicatedShardStoreProfile, err,
-		)
-	}
-	storage := reservedUserStorage
-	if storage == "" {
-		var err error
-		storage, err = core.newStorageIdentityLocked()
-		if err != nil {
-			return ReplicatedShardStoreIdentity{}, errors.Join(
-				err, core.txnLog.ReconfigureUnminted(previousTxnOptions),
-			)
-		}
-	} else {
-		path := filepath.Join(core.dataDir, storage+".vjc")
-		journal := durable.RecoveryJournalPath(path)
-		if core.storagePathInUseLocked(path) {
-			return ReplicatedShardStoreIdentity{}, errors.Join(
-				ErrReplicatedShardStoreProfile,
-				core.txnLog.ReconfigureUnminted(previousTxnOptions),
-			)
-		}
-		for _, candidate := range [...]string{path, journal} {
-			if _, statErr := os.Lstat(candidate); statErr == nil || !os.IsNotExist(statErr) {
-				return ReplicatedShardStoreIdentity{}, errors.Join(
-					ErrReplicatedShardStoreProfile, statErr,
-					core.txnLog.ReconfigureUnminted(previousTxnOptions),
-				)
-			}
-		}
-	}
-	meta := t.meta.clone()
-	meta.Storage = storage
-	meta.Materialized = false
-	meta.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
-	candidate := &table{meta: meta, schema: t.schema, primary: t.primary, primaries: t.primaries}
-	rollbackProfile := func(cause error) error {
-		return errors.Join(cause, core.txnLog.ReconfigureUnminted(previousTxnOptions))
-	}
-	if err := meta.bindReplicatedTriggers(); err != nil {
-		return ReplicatedShardStoreIdentity{}, rollbackProfile(err)
-	}
-	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
-		return ReplicatedShardStoreIdentity{}, rollbackProfile(fmt.Errorf(
-			"%w: sealed user storage options: %v",
-			ErrReplicatedShardStoreProfile, err,
-		))
-	}
-	if err := core.buildReplacementStorageLocked(
-		context.Background(), userTable, t, candidate, false,
-	); err != nil {
-		return ReplicatedShardStoreIdentity{}, rollbackProfile(err)
-	}
-	if err := core.txnLog.AdoptTable(candidate.collection); err != nil {
-		return ReplicatedShardStoreIdentity{}, rollbackProfile(errors.Join(
-			err, core.discardTableStorageLocked(userTable, candidate),
-		))
-	}
-	rollbackCandidate := func(cause error) error {
-		detachErr := core.txnLog.DetachTable(candidate.collection)
-		if detachErr != nil {
-			core.retired = append(core.retired, retiredTable{
-				name: userTable + " (unpublished replicated bind)",
-				path: core.tablePathForMeta(candidate.meta),
-				journal: durable.RecoveryJournalPath(
-					core.tablePathForMeta(candidate.meta),
-				),
-				file: candidate.file, collection: candidate.collection,
-			})
-			candidate.file = nil
-			candidate.collection = nil
-			return rollbackProfile(errors.Join(cause, detachErr))
-		}
-		return rollbackProfile(errors.Join(
-			cause, core.discardTableStorageLocked(userTable, candidate),
-		))
-	}
-	identity, err := replicatedIdentityForTable(
-		binding, local.LogID, userTable, candidate, sidecars, true,
-	)
-	if err != nil {
-		return ReplicatedShardStoreIdentity{}, rollbackCandidate(err)
-	}
-	if err := core.txnLog.ValidateTables([]durable.NamedTable{{
-		Name: userTable, Table: candidate.collection,
-	}}); err != nil {
-		return ReplicatedShardStoreIdentity{}, rollbackCandidate(
-			fmt.Errorf(
-				"%w: transaction-log membership: %v",
-				ErrReplicatedShardStoreProfile, err,
-			),
-		)
-	}
-
-	previousPending := core.catalogWritePending
-	oldMeta := core.catalog.Tables.get(userTable)
-	stored := ownedReplicatedShardStoreIdentity(identity)
-	core.catalog.Tables.set(userTable, meta)
-	core.tables.set(userTable, candidate)
-	core.catalog.ReplicatedShardStore = &stored
-	core.catalogWritePending = true
-	core.advanceLayoutEpochLocked()
-	var published bool
-	if persist != nil {
-		published, err = persist(core)
-	} else {
-		published, err = core.persistCatalogLocked()
-	}
-	if err == nil && !published {
-		err = errors.New("catalog persistence returned without publication")
-	}
-	if err != nil {
-		if !published && !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-			core.catalog.Tables.set(userTable, oldMeta)
-			core.tables.set(userTable, t)
-			core.catalog.ReplicatedShardStore = nil
-			core.catalogWritePending = previousPending
-			core.advanceLayoutEpochLocked()
-			detachErr := core.txnLog.DetachTable(candidate.collection)
-			if detachErr != nil {
-				core.retired = append(core.retired, retiredTable{
-					name: userTable + " (unpublished replicated bind)",
-					path: core.tablePathForMeta(candidate.meta),
-					journal: durable.RecoveryJournalPath(
-						core.tablePathForMeta(candidate.meta),
-					),
-					file: candidate.file, collection: candidate.collection,
-				})
-				candidate.file = nil
-				candidate.collection = nil
-				restoreErr := core.txnLog.ReconfigureUnminted(previousTxnOptions)
-				return ReplicatedShardStoreIdentity{}, errors.Join(
-					fmt.Errorf("vibedb: publish replicated shard store binding: %w", err),
-					detachErr, restoreErr,
-				)
-			}
-			cleanupErr := core.discardTableStorageLocked(userTable, candidate)
-			restoreErr := core.txnLog.ReconfigureUnminted(previousTxnOptions)
-			return ReplicatedShardStoreIdentity{}, errors.Join(
-				fmt.Errorf("vibedb: publish replicated shard store binding: %w", err),
-				cleanupErr, restoreErr,
-			)
-		} else if !published {
-			core.catalogWritePending = true
-		}
-		publicationErr := fmt.Errorf(
-			"vibedb: publish replicated shard store binding: %w", err,
-		)
-		if published || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-			return ownedReplicatedShardStoreIdentity(identity), publicationErr
-		}
-		return ReplicatedShardStoreIdentity{}, publicationErr
-	}
-	if err := core.txnLog.EnsureMinted(); err != nil {
-		return ownedReplicatedShardStoreIdentity(identity), fmt.Errorf(
-			"vibedb: qualify replicated transaction marker: %w", err,
-		)
-	}
-	return ownedReplicatedShardStoreIdentity(identity), nil
+	return d.bindReplicatedShardStoreCore(binding, userTable, nil, nil, "", false, persist)
 }
 
 func validateReplicatedTableCatalogProfile(name string, t *table) error {

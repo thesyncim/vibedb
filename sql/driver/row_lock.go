@@ -300,31 +300,35 @@ func (rl *rowLockTable) releaseOwner(owner *tx) {
 	rl.releaseFrom(owner, 0)
 }
 
+func (rl *rowLockTable) releaseHolderLocked(owner *tx, keyBuf []byte, key rowLockKey) {
+	if rl.index == nil {
+		return
+	}
+	keyBytes := appendRowLockKey(keyBuf[:0], key.table, key.pk)
+	slot, ok := rl.index.Get(keyBytes)
+	if !ok {
+		return
+	}
+	entry := &rl.slots[slot]
+	if entry.removeHolder(owner) {
+		if entry.waitCh != nil {
+			close(entry.waitCh)
+			entry.waitCh = nil
+		}
+		if len(entry.holders) == 0 {
+			rl.reclaimSlotLocked(keyBytes, slot)
+		}
+	}
+}
+
 func (rl *rowLockTable) releaseFrom(owner *tx, startIdx int) {
 	if owner == nil || startIdx >= len(owner.rowLocks) {
 		return
 	}
 	var keyBuf [128]byte
 	rl.mu.Lock()
-	if rl.index != nil {
-		for i := startIdx; i < len(owner.rowLocks); i++ {
-			key := owner.rowLocks[i]
-			keyBytes := appendRowLockKey(keyBuf[:0], key.table, key.pk)
-			slot, ok := rl.index.Get(keyBytes)
-			if !ok {
-				continue
-			}
-			entry := &rl.slots[slot]
-			if entry.removeHolder(owner) {
-				if entry.waitCh != nil {
-					close(entry.waitCh)
-					entry.waitCh = nil
-				}
-				if len(entry.holders) == 0 {
-					rl.reclaimSlotLocked(keyBytes, slot)
-				}
-			}
-		}
+	for i := startIdx; i < len(owner.rowLocks); i++ {
+		rl.releaseHolderLocked(owner, keyBuf[:], owner.rowLocks[i])
 	}
 	clear(owner.rowLocks[startIdx:])
 	owner.rowLocks = owner.rowLocks[:startIdx]
@@ -353,21 +357,7 @@ func (rl *rowLockTable) releaseExcept(
 			writeIdx++
 			continue
 		}
-		if rl.index != nil {
-			keyBytes := appendRowLockKey(keyBuf[:0], key.table, key.pk)
-			if slot, ok := rl.index.Get(keyBytes); ok {
-				entry := &rl.slots[slot]
-				if entry.removeHolder(owner) {
-					if entry.waitCh != nil {
-						close(entry.waitCh)
-						entry.waitCh = nil
-					}
-					if len(entry.holders) == 0 {
-						rl.reclaimSlotLocked(keyBytes, slot)
-					}
-				}
-			}
-		}
+		rl.releaseHolderLocked(owner, keyBuf[:], key)
 	}
 	clear(owner.rowLocks[writeIdx:])
 	owner.rowLocks = owner.rowLocks[:writeIdx]

@@ -173,6 +173,100 @@ func (t *schemaDDLTransform) close() {
 	}
 }
 
+func decodeObjectKeyBytes(key vibejson.RawValue, scratch *[]byte) ([]byte, error) {
+	if raw, clean := key.StringBytes(); clean {
+		return raw, nil
+	}
+	var err error
+	*scratch, _, err = key.AppendText((*scratch)[:0])
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: decode document key: %w", err)
+	}
+	return *scratch, nil
+}
+
+// rewriteTopLevelJSONObject parses document as a JSON object and emits a new
+// object by invoking emit(out, keyBytes, keyRaw, valRaw) for each member.
+// Calling emit with nil keyBytes allows appending extra members at the end.
+func rewriteTopLevelJSONObject(
+	root vibejson.Node,
+	capHint int,
+	maxBytes int,
+	keyScratch *[]byte,
+	emit func(out []byte, keyBytes []byte, keyRaw, valRaw vibejson.RawValue, wrote *int) ([]byte, error),
+	tail func(out []byte, wrote *int) []byte,
+) ([]byte, error) {
+	out := make([]byte, 0, capHint)
+	out = append(out, '{')
+	wrote := 0
+	iter, _ := root.ObjectIter()
+	for {
+		key, value, ok := iter.NextRaw()
+		if !ok {
+			break
+		}
+		keyBytes, err := decodeObjectKeyBytes(key, keyScratch)
+		if err != nil {
+			return nil, err
+		}
+		out, err = emit(out, keyBytes, key, value, &wrote)
+		if err != nil {
+			return nil, err
+		}
+		if maxBytes > 0 && len(out)+1 > maxBytes {
+			return nil, durable.ErrDocumentTooLarge
+		}
+	}
+	if tail != nil {
+		out = tail(out, &wrote)
+	}
+	out = append(out, '}')
+	if maxBytes > 0 && len(out) > maxBytes {
+		return nil, durable.ErrDocumentTooLarge
+	}
+	return out, nil
+}
+
+func appendJSONMember(out, rawKey, rawVal []byte, wrote *int) []byte {
+	if *wrote != 0 {
+		out = append(out, ',')
+	}
+	out = append(out, rawKey...)
+	out = append(out, ':')
+	out = append(out, rawVal...)
+	*wrote++
+	return out
+}
+
+func parseObjectForRewrite(document []byte, opLabel string) (vibejson.Node, bool, error) {
+	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	if err != nil {
+		return vibejson.Node{}, false, fmt.Errorf("vibedb: %s requires an object document: %w", opLabel, err)
+	}
+	root := parsed.Node()
+	if _, ok := root.ObjectIter(); !ok {
+		return vibejson.Node{}, false, fmt.Errorf("vibedb: %s requires an object document", opLabel)
+	}
+	return root, true, nil
+}
+
+func objectHasTopLevelKey(root vibejson.Node, target string, keyScratch *[]byte) (bool, []byte, error) {
+	iter, _ := root.ObjectIter()
+	for {
+		key, val, ok := iter.NextRaw()
+		if !ok {
+			return false, nil, nil
+		}
+		keyBytes, err := decodeObjectKeyBytes(key, keyScratch)
+		if err != nil {
+			return false, nil, err
+		}
+		if string(keyBytes) == target {
+			return true, val.Bytes(), nil
+		}
+	}
+}
+
 // RewriteJSONDocumentDropColumn removes a top-level JSON object key dropKey
 // from document while preserving exact scalar representations and member order.
 // If dropKey is absent, a copy of document is returned unchanged.
@@ -180,82 +274,23 @@ func RewriteJSONDocumentDropColumn(document []byte, dropKey string, maxBytes int
 	if dropKey == "" {
 		return append([]byte(nil), document...), nil
 	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	root, _, err := parseObjectForRewrite(document, "DROP COLUMN")
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: DROP COLUMN requires an object document: %w", err)
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, errors.New("vibedb: DROP COLUMN requires an object document")
+		return nil, err
 	}
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
-	found := false
-	memberCount := 0
-	for {
-		key, _, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		memberCount++
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
+	found, _, err := objectHasTopLevelKey(root, dropKey, &keyText)
+	if err != nil || !found {
+		return append([]byte(nil), document...), err
+	}
+	return rewriteTopLevelJSONObject(root, len(document), maxBytes, &keyText,
+		func(out, keyBytes []byte, key, value vibejson.RawValue, wrote *int) ([]byte, error) {
+			if string(keyBytes) == dropKey {
+				return out, nil
 			}
-			keyBytes = keyText
-		}
-		if string(keyBytes) == dropKey {
-			found = true
-		}
-	}
-	if !found {
-		return append([]byte(nil), document...), nil
-	}
-	out := make([]byte, 0, len(document))
-	out = append(out, '{')
-	wrote := 0
-	iter, _ = root.ObjectIter()
-	for i := 0; i < memberCount; i++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
-			}
-			keyBytes = keyText
-		}
-		if string(keyBytes) == dropKey {
-			continue
-		}
-		if wrote != 0 {
-			out = append(out, ',')
-		}
-		out = append(out, key.Bytes()...)
-		out = append(out, ':')
-		out = append(out, value.Bytes()...)
-		wrote++
-		if maxBytes > 0 && len(out)+1 > maxBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-	}
-	out = append(out, '}')
-	if maxBytes > 0 && len(out) > maxBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
+			return appendJSONMember(out, key.Bytes(), value.Bytes(), wrote), nil
+		}, nil)
 }
 
 // RewriteJSONDocumentAddDefaultColumn injects top-level key colKey with raw
@@ -265,71 +300,24 @@ func RewriteJSONDocumentAddDefaultColumn(document []byte, colKey string, default
 	if colKey == "" || len(defaultJSON) == 0 {
 		return append([]byte(nil), document...), nil
 	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	root, _, err := parseObjectForRewrite(document, "ADD COLUMN DEFAULT")
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: ADD COLUMN DEFAULT requires an object document: %w", err)
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, errors.New("vibedb: ADD COLUMN DEFAULT requires an object document")
+		return nil, err
 	}
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
-	memberCount := 0
-	for {
-		key, _, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		memberCount++
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
-			}
-			keyBytes = keyText
-		}
-		if string(keyBytes) == colKey {
-			return append([]byte(nil), document...), nil
-		}
+	found, _, err := objectHasTopLevelKey(root, colKey, &keyText)
+	if err != nil || found {
+		return append([]byte(nil), document...), err
 	}
 	encodedKey := appendJSONString(make([]byte, 0, len(colKey)+2), colKey)
-	out := make([]byte, 0, len(document)+len(encodedKey)+len(defaultJSON)+2)
-	out = append(out, '{')
-	wrote := 0
-	iter, _ = root.ObjectIter()
-	for i := 0; i < memberCount; i++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		if wrote != 0 {
-			out = append(out, ',')
-		}
-		out = append(out, key.Bytes()...)
-		out = append(out, ':')
-		out = append(out, value.Bytes()...)
-		wrote++
-		if maxBytes > 0 && len(out)+1 > maxBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-	}
-	if wrote != 0 {
-		out = append(out, ',')
-	}
-	out = append(out, encodedKey...)
-	out = append(out, ':')
-	out = append(out, defaultJSON...)
-	out = append(out, '}')
-	if maxBytes > 0 && len(out) > maxBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
+	return rewriteTopLevelJSONObject(root, len(document)+len(encodedKey)+len(defaultJSON)+2, maxBytes, &keyText,
+		func(out, _ []byte, key, value vibejson.RawValue, wrote *int) ([]byte, error) {
+			return appendJSONMember(out, key.Bytes(), value.Bytes(), wrote), nil
+		},
+		func(out []byte, wrote *int) []byte {
+			return appendJSONMember(out, encodedKey, defaultJSON, wrote)
+		})
 }
 
 // rewriteJSONDocumentRenameColumn renames a top-level JSON object key from
@@ -339,89 +327,30 @@ func rewriteJSONDocumentRenameColumn(document []byte, oldKey, newKey string, max
 	if oldKey == "" || newKey == "" || oldKey == newKey {
 		return append([]byte(nil), document...), nil
 	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	root, _, err := parseObjectForRewrite(document, "RENAME COLUMN")
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: RENAME COLUMN requires an object document: %w", err)
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, errors.New("vibedb: RENAME COLUMN requires an object document")
+		return nil, err
 	}
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
-	oldFound := false
-	memberCount := 0
-	for {
-		key, _, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		memberCount++
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
-			}
-			keyBytes = keyText
-		}
-		if string(keyBytes) == oldKey {
-			oldFound = true
-		}
-	}
-	if !oldFound {
-		return append([]byte(nil), document...), nil
+	oldFound, _, err := objectHasTopLevelKey(root, oldKey, &keyText)
+	if err != nil || !oldFound {
+		return append([]byte(nil), document...), err
 	}
 	encodedNewKey := appendJSONString(make([]byte, 0, len(newKey)+2), newKey)
-	out := make([]byte, 0, len(document)+len(encodedNewKey))
-	out = append(out, '{')
-	wrote := 0
-	iter, _ = root.ObjectIter()
-	for i := 0; i < memberCount; i++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
+	return rewriteTopLevelJSONObject(root, len(document)+len(encodedNewKey), maxBytes, &keyText,
+		func(out, keyBytes []byte, key, value vibejson.RawValue, wrote *int) ([]byte, error) {
+			k := string(keyBytes)
+			// Drop any stale pre-existing newKey member when oldKey is being moved to newKey.
+			if k == newKey {
+				return out, nil
 			}
-			keyBytes = keyText
-		}
-		k := string(keyBytes)
-		// Drop any stale pre-existing newKey member when oldKey is being moved to newKey.
-		if k == newKey {
-			continue
-		}
-		if wrote != 0 {
-			out = append(out, ',')
-		}
-		if k == oldKey {
-			out = append(out, encodedNewKey...)
-		} else {
-			out = append(out, key.Bytes()...)
-		}
-		out = append(out, ':')
-		out = append(out, value.Bytes()...)
-		wrote++
-		if maxBytes > 0 && len(out)+1 > maxBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-	}
-	out = append(out, '}')
-	if maxBytes > 0 && len(out) > maxBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
+			rawKey := key.Bytes()
+			if k == oldKey {
+				rawKey = encodedNewKey
+			}
+			return appendJSONMember(out, rawKey, value.Bytes(), wrote), nil
+		}, nil)
 }
 
 func validateAlterTypeUsingExpr(text string, pos int, expr *sqlast.ScalarExpr, usingSQL string) error {

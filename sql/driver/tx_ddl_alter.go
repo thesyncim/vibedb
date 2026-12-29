@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -93,9 +94,7 @@ func (t *tx) stageAlterTable(
 				return nil, err
 			}
 		}
-		prevMeta := nextMeta.Schema
-		nextMeta.Schema = schemaMetaFrom(schema)
-		nextMeta.Schema.preserveFieldMetadata(prevMeta)
+		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
 		nextSchema = schema
 		nextTable.schema = schema
 		added.declare(nextMeta)
@@ -176,9 +175,7 @@ func (t *tx) stageAlterTable(
 		if err != nil || noOp {
 			return result{}, err
 		}
-		prevMeta := nextMeta.Schema
-		nextMeta.Schema = schemaMetaFrom(schema)
-		nextMeta.Schema.preserveFieldMetadata(prevMeta)
+		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
 		nextSchema = schema
 		nextTable.schema = schema
 		var ok bool
@@ -202,9 +199,7 @@ func (t *tx) stageAlterTable(
 		}); err != nil {
 			return nil, err
 		}
-		prevMeta := nextMeta.Schema
-		nextMeta.Schema = schemaMetaFrom(schema)
-		nextMeta.Schema.preserveFieldMetadata(prevMeta)
+		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
 		nextSchema = schema
 		nextTable.schema = schema
 
@@ -220,9 +215,7 @@ func (t *tx) stageAlterTable(
 		if err != nil || noOp {
 			return result{}, err
 		}
-		prevMeta := nextMeta.Schema
-		nextMeta.Schema = schemaMetaFrom(schema)
-		nextMeta.Schema.preserveFieldMetadata(prevMeta)
+		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
 		nextSchema = schema
 		nextTable.schema = schema
 
@@ -239,9 +232,7 @@ func (t *tx) stageAlterTable(
 			return result{}, err
 		}
 		before := &tableMeta{Schema: nextMeta.Schema}
-		prevMeta := nextMeta.Schema
-		nextMeta.Schema = schemaMetaFrom(schema)
-		nextMeta.Schema.preserveFieldMetadata(prevMeta)
+		nextMeta.Schema = nextMeta.Schema.prepareAltered(schema)
 		if alt != nil {
 			for i := range nextMeta.Schema.Fields {
 				if nextMeta.Schema.Fields[i].Path == definition.Field.Path {
@@ -343,39 +334,18 @@ func (t *tx) stageAlterTable(
 			}
 		}
 
-	case sqlast.AlterSetDefault:
+	case sqlast.AlterSetDefault, sqlast.AlterDropDefault:
 		if alt != nil && nextMeta.Schema != nil && alt.Column.Path != nil {
-			ptr := string(alt.Column.Path.AppendPointer(nil))
-			for i := range nextMeta.Schema.Fields {
-				if nextMeta.Schema.Fields[i].Path == ptr {
-					if nextMeta.Schema.Fields[i].GeneratedExpr != "" {
-						return nil, fmt.Errorf("%w: column %q is a generated column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					if nextMeta.Schema.Fields[i].Identity != "" {
-						return nil, fmt.Errorf("%w: column %q is an identity column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					nextMeta.Schema.Fields[i].DefaultSQL = alt.Column.DefaultSQL
-					nextMeta.invalidateCompiledConstraints()
-					break
-				}
+			verb, val := "have a", alt.Column.DefaultSQL
+			if definition.Action == sqlast.AlterDropDefault {
+				verb, val = "drop a", ""
 			}
-		}
-
-	case sqlast.AlterDropDefault:
-		if alt != nil && nextMeta.Schema != nil && alt.Column.Path != nil {
-			ptr := string(alt.Column.Path.AppendPointer(nil))
-			for i := range nextMeta.Schema.Fields {
-				if nextMeta.Schema.Fields[i].Path == ptr {
-					if nextMeta.Schema.Fields[i].GeneratedExpr != "" {
-						return nil, fmt.Errorf("%w: column %q is a generated column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					if nextMeta.Schema.Fields[i].Identity != "" {
-						return nil, fmt.Errorf("%w: column %q is an identity column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					nextMeta.Schema.Fields[i].DefaultSQL = ""
-					nextMeta.invalidateCompiledConstraints()
-					break
-				}
+			f, _, err := nextMeta.mutableDefaultField(alt, definition.Field.Path, verb)
+			if err == nil {
+				f.DefaultSQL = val
+				nextMeta.invalidateCompiledConstraints()
+			} else if !errors.Is(err, query.ErrUndefinedColumn) {
+				return nil, err
 			}
 		}
 
@@ -499,39 +469,15 @@ func (t *tx) stageAlterTable(
 		t.tables.remove(definition.Table)
 		t.tables.set(definition.NewName, state)
 		// Update FK references in other shadow tables pointing to definition.Table.
-		var fkChildTables []string
-		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
-			if otherName == definition.Table || otherTbl.meta == nil {
-				return true
-			}
-			for _, fk := range otherTbl.meta.ForeignKeys {
-				if fk.RefTable == definition.Table {
-					fkChildTables = append(fkChildTables, otherName)
-					return true
+		if err := t.rewriteReferencingShadowFKsLocked(ctx, ddl, definition.Table, func(fks []foreignKeyMeta) []foreignKeyMeta {
+			for i := range fks {
+				if fks[i].RefTable == definition.Table {
+					fks[i].RefTable = definition.NewName
 				}
 			}
-			return true
-		})
-		slices.Sort(fkChildTables)
-		for _, otherName := range fkChildTables {
-			otherState, err := t.ensureShadowTableMaterializedLocked(ctx, otherName)
-			if err != nil {
-				return nil, err
-			}
-			t.recordBaseTableLocked(otherName)
-			otherCloned := otherState.incarnation.cloneShadow()
-			for i := range otherCloned.meta.ForeignKeys {
-				if otherCloned.meta.ForeignKeys[i].RefTable == definition.Table {
-					otherCloned.meta.ForeignKeys[i].RefTable = definition.NewName
-				}
-			}
-			otherState.incarnation = otherCloned
-			otherInfo, ok := ddl.tableInfo(otherName)
-			if !ok {
-				otherInfo = txShadowTableMeta{originName: otherName}
-			}
-			otherInfo.altered = true
-			ddl.setTableInfo(otherName, otherInfo)
+			return fks
+		}); err != nil {
+			return nil, err
 		}
 		ddl.opCount++
 		return result{}, nil

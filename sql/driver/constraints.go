@@ -644,56 +644,65 @@ func rewriteJSONObjectWithSlots(
 	slots []defaultFieldSlot,
 	maxDocumentBytes int,
 ) ([]byte, error) {
-	iter, _ := root.ObjectIter()
+	return rewriteJSONObjectPatchingSlots(root, len(slots), maxDocumentBytes,
+		func(i int) (string, []byte, bool, bool) {
+			return slots[i].key, slots[i].value, slots[i].replace, slots[i].present
+		})
+}
+
+func rewriteJSONObjectPatchingSlots(
+	root vibejson.Node,
+	numSlots int,
+	maxDocumentBytes int,
+	slotAt func(i int) (key string, value []byte, replace, present bool),
+) ([]byte, error) {
+	iter, isObj := root.ObjectIter()
 	out := make([]byte, 0, 128)
 	out = append(out, '{')
 	wrote := 0
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
-	for {
-		key, val, hasNext := iter.NextRaw()
-		if !hasNext {
-			break
-		}
-		var keyStr string
-		if raw, clean := key.StringBytes(); clean {
-			keyStr = string(raw)
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, textErr
-			}
-			keyStr = string(keyText)
-		}
-		if wrote > 0 {
-			out = append(out, ',')
-		}
-		out = appendJSONString(out, keyStr)
-		out = append(out, ':')
-		replaced := false
-		for i := range slots {
-			if slots[i].replace && slots[i].key == keyStr {
-				out = append(out, slots[i].value...)
-				replaced = true
+	if isObj {
+		for {
+			key, val, hasNext := iter.NextRaw()
+			if !hasNext {
 				break
 			}
+			keyBytes, err := decodeObjectKeyBytes(key, &keyText)
+			if err != nil {
+				return nil, err
+			}
+			if wrote > 0 {
+				out = append(out, ',')
+			}
+			out = appendJSONStringBytes(out, keyBytes)
+			out = append(out, ':')
+			replaced := false
+			for i := range numSlots {
+				sk, sv, replace, _ := slotAt(i)
+				if replace && sk == string(keyBytes) {
+					out = append(out, sv...)
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				out = append(out, val.Bytes()...)
+			}
+			wrote++
 		}
-		if !replaced {
-			out = append(out, val.Bytes()...)
-		}
-		wrote++
 	}
-	for i := range slots {
-		if slots[i].present {
+	for i := range numSlots {
+		sk, sv, _, present := slotAt(i)
+		if present {
 			continue
 		}
 		if wrote > 0 {
 			out = append(out, ',')
 		}
-		out = appendJSONString(out, slots[i].key)
+		out = appendJSONString(out, sk)
 		out = append(out, ':')
-		out = append(out, slots[i].value...)
+		out = append(out, sv...)
 		wrote++
 	}
 	out = append(out, '}')

@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -26,6 +25,228 @@ func (d *database) createTableLockedContext(
 ) (sqldriver.Result, error) {
 	return d.createTableLockedContextJob(ctx, statement, 0)
 }
+func resolveCreateTablePrimaryKeys(
+	definition query.TableDefinition,
+	ct *sqlast.CreateTableStmt,
+) (pointers []string, primaries []vibejson.CompiledPointer, pointer string, primary vibejson.CompiledPointer, err error) {
+	if len(definition.PrimaryKey) == 0 {
+		pointer = syntheticRowIDPath
+		primary, err = vibejson.CompilePointer(pointer)
+		if err != nil {
+			return nil, nil, "", vibejson.CompiledPointer{}, fmt.Errorf("vibedb: compile synthetic primary-key path %q: %w", pointer, err)
+		}
+		return []string{pointer}, []vibejson.CompiledPointer{primary}, pointer, primary, nil
+	}
+	return compileTablePrimaryKeyPaths("CREATE TABLE", definition.Name, ct.PrimaryKey, definition.Schema)
+}
+
+func compileTablePrimaryKeyPaths(
+	label, tableName string,
+	pkPaths []*sqlast.PathExpr,
+	schema *store.Schema,
+) (pointers []string, primaries []vibejson.CompiledPointer, pointer string, primary vibejson.CompiledPointer, err error) {
+	pointers = make([]string, len(pkPaths))
+	primaries = make([]vibejson.CompiledPointer, len(pkPaths))
+	for i, path := range pkPaths {
+		ptr := string(path.AppendPointer(nil))
+		pointers[i] = ptr
+		compiled, cpErr := vibejson.CompilePointer(ptr)
+		if cpErr != nil {
+			return nil, nil, "", vibejson.CompiledPointer{}, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
+		}
+		primaries[i] = compiled
+		if err := validatePrimarySchema(ptr, schema); err != nil {
+			return nil, nil, "", vibejson.CompiledPointer{}, fmt.Errorf("vibedb: %s %q primary key: %w", label, tableName, err)
+		}
+	}
+	return pointers, primaries, pointers[0], primaries[0], nil
+}
+
+func buildCreateTableUniqueIndexes(
+	tableName string,
+	ct *sqlast.CreateTableStmt,
+	pkPointers []string,
+	pgNames bool,
+) []indexMeta {
+	if ct == nil {
+		return nil
+	}
+	var uniqueIndexes []indexMeta
+	idxOrdinal := 0
+	addUnique := func(paths []string) {
+		if len(paths) == 0 || slices.Equal(paths, pkPointers) {
+			return
+		}
+		var name string
+		if pgNames {
+			colNames := make([]string, len(paths))
+			for i, p := range paths {
+				colNames[i] = columnNameFromPointer(p)
+			}
+			base := fmt.Sprintf("%s_%s_key", tableName, strings.Join(colNames, "_"))
+			name = base
+			for suffix := 1; ; suffix++ {
+				dup := false
+				for _, existing := range uniqueIndexes {
+					if existing.Name == name {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					break
+				}
+				name = fmt.Sprintf("%s%d", base, suffix)
+			}
+		} else {
+			idxOrdinal++
+			name = fmt.Sprintf("%s_uq_%d", tableName, idxOrdinal)
+		}
+		uniqueIndexes = append(uniqueIndexes, indexMeta{
+			Name:   name,
+			Paths:  paths,
+			Unique: true,
+		})
+	}
+	for _, col := range ct.Columns {
+		if col.Unique && col.Path != nil {
+			addUnique([]string{string(col.Path.AppendPointer(nil))})
+		}
+	}
+	for _, uq := range ct.UniqueConstraints {
+		paths := make([]string, 0, len(uq))
+		for _, p := range uq {
+			if p != nil {
+				paths = append(paths, string(p.AppendPointer(nil)))
+			}
+		}
+		addUnique(paths)
+	}
+	return uniqueIndexes
+}
+
+type createTableColAttr struct {
+	defaultSQL   string
+	identity     string
+	identitySeq  string
+	generatedSQL string
+	sqlType      string
+	exactNumeric bool
+}
+
+func collectCreateTableColumnMeta(
+	tableName string,
+	ct *sqlast.CreateTableStmt,
+	schemaMetaVal *schemaMeta,
+	autoCheckName bool,
+	onSeq func(colName string, state sequenceMeta) (string, error),
+) (checkSQLs []string, checkNames []string, err error) {
+	if ct == nil {
+		return nil, nil, nil
+	}
+	addCheck := func(cname, sqlText string) {
+		if sqlText == "" {
+			return
+		}
+		checkSQLs = append(checkSQLs, sqlText)
+		checkNames = append(checkNames, cname)
+	}
+	var colAttrs ddlRecordMap[createTableColAttr]
+	var pathBuf [64]byte
+	for _, col := range ct.Columns {
+		if schemaMetaVal != nil && col.Path != nil {
+			hasDef := col.HasDefault && col.DefaultSQL != ""
+			hasGen := col.HasGenerated && col.GeneratedSQL != ""
+			hasSeq := col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone
+			if hasDef || hasGen || col.ExactNumeric || col.SQLType != "" || hasSeq {
+				colPath := string(col.Path.AppendPointer(pathBuf[:0]))
+				attr := colAttrs.getOrAdd(colPath)
+				if hasDef {
+					attr.defaultSQL = col.DefaultSQL
+				}
+				if hasGen {
+					attr.generatedSQL = col.GeneratedSQL
+				}
+				if col.ExactNumeric {
+					attr.exactNumeric = true
+				}
+				if col.SQLType != "" {
+					attr.sqlType = col.SQLType
+				}
+				if hasSeq {
+					colName := strings.TrimPrefix(colPath, "/")
+					state, seqErr := columnSequence(col.Serial, col.IdentityOptions, tableName, colName)
+					if seqErr != nil {
+						return nil, nil, seqErr
+					}
+					seqName, addErr := onSeq(colName, state)
+					if addErr != nil {
+						return nil, nil, addErr
+					}
+					attr.identitySeq = seqName
+					switch {
+					case col.Serial != sqlast.SerialNone:
+						attr.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+					case col.Identity == sqlast.IdentityAlways:
+						attr.identity = "always"
+					case col.Identity == sqlast.IdentityByDefault:
+						attr.identity = "by_default"
+					}
+				}
+			}
+		}
+		if col.CheckSQL != "" {
+			chkName := col.CheckName
+			if autoCheckName && chkName == "" && col.Path != nil {
+				colName := columnNameFromPointer(string(col.Path.AppendPointer(pathBuf[:0])))
+				base := tableName + "_" + colName + "_check"
+				chkName = base
+				for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
+					chkName = fmt.Sprintf("%s%d", base, suffix)
+				}
+			}
+			addCheck(chkName, col.CheckSQL)
+		}
+	}
+	for i, chkSQL := range ct.CheckSQLs {
+		if chkSQL != "" {
+			chkName := ""
+			if i < len(ct.CheckNames) {
+				chkName = ct.CheckNames[i]
+			}
+			addCheck(chkName, chkSQL)
+		}
+	}
+	if schemaMetaVal != nil {
+		for i := range schemaMetaVal.Fields {
+			f := &schemaMetaVal.Fields[i]
+			a, ok := colAttrs.get(f.Path)
+			if !ok {
+				continue
+			}
+			if a.defaultSQL != "" {
+				f.DefaultSQL = a.defaultSQL
+			}
+			if a.identity != "" {
+				f.Identity = a.identity
+			}
+			if a.identitySeq != "" {
+				f.IdentitySequence = a.identitySeq
+			}
+			if a.generatedSQL != "" {
+				f.GeneratedExpr = a.generatedSQL
+			}
+			if a.exactNumeric {
+				f.ExactNumeric = true
+			}
+			if a.sqlType != "" {
+				f.SQLType = a.sqlType
+			}
+		}
+	}
+	return checkSQLs, checkNames, nil
+}
+
 func (d *database) createTableLockedContextJob(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -65,40 +286,9 @@ func (d *database) createTableLockedContextJob(
 	if len(definition.PrimaryKey) > maxPrimaryKeyColumns {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 	}
-	var pointers []string
-	var primaries []vibejson.CompiledPointer
-	var pointer string
-	var primary vibejson.CompiledPointer
-	if len(definition.PrimaryKey) == 0 {
-		pointer = syntheticRowIDPath
-		compiled, cpErr := vibejson.CompilePointer(pointer)
-		if cpErr != nil {
-			return nil, fmt.Errorf("vibedb: compile synthetic primary-key path %q: %w", pointer, cpErr)
-		}
-		primary = compiled
-		pointers = []string{pointer}
-		primaries = []vibejson.CompiledPointer{primary}
-	} else {
-		pkPaths := statement.Tree().CreateTable.PrimaryKey
-		pointers = make([]string, len(pkPaths))
-		primaries = make([]vibejson.CompiledPointer, len(pkPaths))
-		for i, path := range pkPaths {
-			ptr := string(path.AppendPointer(nil))
-			pointers[i] = ptr
-			compiled, cpErr := vibejson.CompilePointer(ptr)
-			if cpErr != nil {
-				return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
-			}
-			primaries[i] = compiled
-			if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
-				return nil, fmt.Errorf(
-					"vibedb: CREATE TABLE %q primary key: %w",
-					definition.Name, err,
-				)
-			}
-		}
-		pointer = pointers[0]
-		primary = primaries[0]
+	pointers, primaries, pointer, primary, err := resolveCreateTablePrimaryKeys(definition, statement.Tree().CreateTable)
+	if err != nil {
+		return nil, err
 	}
 	if err := d.cluster.validatePlacementLocality(definition.Name, pointers); err != nil {
 		return nil, err
@@ -107,52 +297,7 @@ func (d *database) createTableLockedContextJob(
 	if err != nil {
 		return nil, err
 	}
-	var uniqueIndexes []indexMeta
-	if ct := statement.Tree().CreateTable; ct != nil {
-		addUnique := func(paths []string) {
-			if len(paths) == 0 || slices.Equal(paths, pointers) {
-				return
-			}
-			colNames := make([]string, len(paths))
-			for i, p := range paths {
-				colNames[i] = columnNameFromPointer(p)
-			}
-			base := fmt.Sprintf("%s_%s_key", definition.Name, strings.Join(colNames, "_"))
-			name := base
-			for suffix := 1; ; suffix++ {
-				dup := false
-				for _, existing := range uniqueIndexes {
-					if existing.Name == name {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					break
-				}
-				name = fmt.Sprintf("%s%d", base, suffix)
-			}
-			uniqueIndexes = append(uniqueIndexes, indexMeta{
-				Name:   name,
-				Paths:  paths,
-				Unique: true,
-			})
-		}
-		for _, col := range ct.Columns {
-			if col.Unique && col.Path != nil {
-				addUnique([]string{string(col.Path.AppendPointer(nil))})
-			}
-		}
-		for _, uq := range ct.UniqueConstraints {
-			paths := make([]string, 0, len(uq))
-			for _, p := range uq {
-				if p != nil {
-					paths = append(paths, string(p.AppendPointer(nil)))
-				}
-			}
-			addUnique(paths)
-		}
-	}
+	uniqueIndexes := buildCreateTableUniqueIndexes(definition.Name, statement.Tree().CreateTable, pointers, true)
 	var primaryKeysMeta []string
 	var tablePrimaries []vibejson.CompiledPointer
 	if len(pointers) > 1 {
@@ -162,13 +307,6 @@ func (d *database) createTableLockedContextJob(
 	schemaMetaVal := schemaMetaForCreate(definition.Schema, statement.Tree().CreateTable)
 	var checkSQLs []string
 	var checkNames []string
-	addCheck := func(name, sqlText string) {
-		if sqlText == "" {
-			return
-		}
-		checkSQLs = append(checkSQLs, sqlText)
-		checkNames = append(checkNames, name)
-	}
 	var createdSequences *nameTable[*sequenceMeta]
 	if ct := statement.Tree().CreateTable; ct != nil {
 		var funcResolver func(string) bool
@@ -178,174 +316,16 @@ func (d *database) createTableLockedContextJob(
 		if err := validateGeneratedColumnDefsWithResolver(ct.Columns, funcResolver); err != nil {
 			return nil, err
 		}
-		if schemaMetaVal != nil {
-			type createColumnMeta struct {
-				pathOff      uint32
-				pathLen      uint32
-				defaultSQL   string
-				identity     string
-				identitySeq  string
-				generatedSQL string
-				sqlType      string
-				exactNumeric bool
+		checkSQLs, checkNames, err = collectCreateTableColumnMeta(definition.Name, ct, schemaMetaVal, true, func(colName string, state sequenceMeta) (string, error) {
+			if createdSequences == nil {
+				createdSequences = newNameTable[*sequenceMeta](0)
 			}
-			var colMetaIdx bytemap.Table[uint32]
-			var colMetas []createColumnMeta
-			var ptrArena []byte
-			var ptrBuf []byte
-			useIdx := len(ct.Columns) > 16
-			lookupColMeta := func(ptr []byte) (int, bool) {
-				if useIdx {
-					idx, ok := colMetaIdx.Get(ptr)
-					return int(idx), ok
-				}
-				for i := range colMetas {
-					cm := &colMetas[i]
-					if int(cm.pathLen) == len(ptr) && string(ptrArena[cm.pathOff:cm.pathOff+cm.pathLen]) == string(ptr) {
-						return i, true
-					}
-				}
-				return -1, false
-			}
-			lookupColMetaString := func(ptr string) (int, bool) {
-				if useIdx {
-					idx, ok := colMetaIdx.GetString(ptr)
-					return int(idx), ok
-				}
-				for i := range colMetas {
-					cm := &colMetas[i]
-					if int(cm.pathLen) == len(ptr) && string(ptrArena[cm.pathOff:cm.pathOff+cm.pathLen]) == ptr {
-						return i, true
-					}
-				}
-				return -1, false
-			}
-			ensureColMeta := func(ptr []byte) *createColumnMeta {
-				if idx, ok := lookupColMeta(ptr); ok {
-					return &colMetas[idx]
-				}
-				off := uint32(len(ptrArena))
-				ptrArena = append(ptrArena, ptr...)
-				idx := len(colMetas)
-				colMetas = append(colMetas, createColumnMeta{
-					pathOff: off,
-					pathLen: uint32(len(ptr)),
-				})
-				if useIdx {
-					colMetaIdx.Put(ptr, uint32(idx))
-				}
-				return &colMetas[idx]
-			}
-			for _, col := range ct.Columns {
-				if col.Path != nil {
-					hasDef := col.HasDefault && col.DefaultSQL != ""
-					hasGen := col.HasGenerated && col.GeneratedSQL != ""
-					hasSeq := col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone
-					hasAttr := hasDef || hasGen || col.ExactNumeric || col.SQLType != "" || hasSeq
-					if hasAttr {
-						ptrBuf = col.Path.AppendPointer(ptrBuf[:0])
-						cm := ensureColMeta(ptrBuf)
-						if hasDef {
-							cm.defaultSQL = col.DefaultSQL
-						}
-						if hasGen {
-							cm.generatedSQL = col.GeneratedSQL
-						}
-						if col.ExactNumeric {
-							cm.exactNumeric = true
-						}
-						if col.SQLType != "" {
-							cm.sqlType = col.SQLType
-						}
-						if hasSeq {
-							colName := strings.TrimPrefix(string(ptrBuf), "/")
-							if createdSequences == nil {
-								createdSequences = newNameTable[*sequenceMeta](0)
-							}
-							seqName := d.allocateOwnedSequenceNameLocked(definition.Name, colName, createdSequences)
-							state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
-							if seqErr != nil {
-								return nil, seqErr
-							}
-							createdSequences.set(seqName, &state)
-							cm.identitySeq = seqName
-							if col.Serial != sqlast.SerialNone {
-								cm.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-							} else if col.Identity == sqlast.IdentityAlways {
-								cm.identity = "always"
-							} else if col.Identity == sqlast.IdentityByDefault {
-								cm.identity = "by_default"
-							}
-						}
-					}
-				}
-				if col.CheckSQL != "" {
-					chkName := col.CheckName
-					if chkName == "" && col.Path != nil {
-						ptrBuf = col.Path.AppendPointer(ptrBuf[:0])
-						colName := columnNameFromPointer(string(ptrBuf))
-						base := definition.Name + "_" + colName + "_check"
-						chkName = base
-						for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
-							chkName = fmt.Sprintf("%s%d", base, suffix)
-						}
-					}
-					addCheck(chkName, col.CheckSQL)
-				}
-			}
-			if len(colMetas) > 0 {
-				for i := range schemaMetaVal.Fields {
-					idx, ok := lookupColMetaString(schemaMetaVal.Fields[i].Path)
-					if !ok {
-						continue
-					}
-					cm := &colMetas[idx]
-					if cm.defaultSQL != "" {
-						schemaMetaVal.Fields[i].DefaultSQL = cm.defaultSQL
-					}
-					if cm.identity != "" {
-						schemaMetaVal.Fields[i].Identity = cm.identity
-					}
-					if cm.identitySeq != "" {
-						schemaMetaVal.Fields[i].IdentitySequence = cm.identitySeq
-					}
-					if cm.generatedSQL != "" {
-						schemaMetaVal.Fields[i].GeneratedExpr = cm.generatedSQL
-					}
-					if cm.exactNumeric {
-						schemaMetaVal.Fields[i].ExactNumeric = true
-					}
-					if cm.sqlType != "" {
-						schemaMetaVal.Fields[i].SQLType = cm.sqlType
-					}
-				}
-			}
-		} else {
-			var ptrBuf []byte
-			for _, col := range ct.Columns {
-				if col.CheckSQL != "" {
-					chkName := col.CheckName
-					if chkName == "" && col.Path != nil {
-						ptrBuf = col.Path.AppendPointer(ptrBuf[:0])
-						colName := columnNameFromPointer(string(ptrBuf))
-						base := definition.Name + "_" + colName + "_check"
-						chkName = base
-						for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
-							chkName = fmt.Sprintf("%s%d", base, suffix)
-						}
-					}
-					addCheck(chkName, col.CheckSQL)
-				}
-			}
-		}
-		for i, chkSQL := range ct.CheckSQLs {
-			if chkSQL != "" {
-				chkName := ""
-				if i < len(ct.CheckNames) {
-					chkName = ct.CheckNames[i]
-				}
-				addCheck(chkName, chkSQL)
-			}
+			seqName := d.allocateOwnedSequenceNameLocked(definition.Name, colName, createdSequences)
+			createdSequences.set(seqName, &state)
+			return seqName, nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	if !hasNonEmptyString(checkNames) {

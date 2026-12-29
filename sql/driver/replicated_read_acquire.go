@@ -49,6 +49,47 @@ func (a *ReplicatedApply) AcquireReplicatedDataReadInto(
 	return err
 }
 
+func (a *ReplicatedApply) acquireReplicatedReadLease(
+	ctx context.Context,
+	key replicatedReadReuseKey,
+	text string,
+	parameterTypes []ParamType,
+	dst *ReplicatedReadLease,
+	bindWarm func(*ReplicatedReadSession) error,
+	newCold func() (*ReplicatedReadSession, error),
+) (*ReplicatedReadLease, error) {
+	cache := a.replicatedReadReuseCache()
+	if cache == nil {
+		return nil, ErrReplicatedApplyClosed
+	}
+	slot, lease, err := cache.reserveInto(key, dst)
+	if err != nil {
+		return nil, err
+	}
+	if lease != nil {
+		bindErr := func() error {
+			defer cache.retireLeaseOnPanic(slot, lease)
+			if err := bindWarm(slot.reader); err != nil {
+				return err
+			}
+			return a.validateReadReuseKey(key, slot.prepared)
+		}()
+		if bindErr != nil {
+			_ = cache.finish(lease, bindErr)
+			return nil, bindErr
+		}
+		return lease, nil
+	}
+	var reader *ReplicatedReadSession
+	defer cache.retirePendingOnPanic(slot, &reader)
+	reader, err = newCold()
+	if err != nil {
+		cache.cancelReservation(slot)
+		return nil, err
+	}
+	return a.installReadLease(ctx, cache, slot, reader, text, parameterTypes, key, dst)
+}
+
 func (a *ReplicatedApply) acquireReplicatedDataRead(
 	ctx context.Context,
 	cut *replicatedstate.DataReadCut,
@@ -66,67 +107,21 @@ func (a *ReplicatedApply) acquireReplicatedDataRead(
 	if err != nil {
 		return nil, err
 	}
-	cache := a.replicatedReadReuseCache()
-	if cache == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	slot, lease, err := cache.reserveInto(key, dst)
-	if err != nil {
-		return nil, err
-	}
-	if lease != nil {
-		if bindErr := a.bindWarmDataReadSlot(ctx, cache, slot, lease, cut, key, options); bindErr != nil {
-			_ = cache.finish(lease, bindErr)
-			return nil, bindErr
-		}
-		return lease, nil
-	}
-	return a.acquireReplicatedDataReadCold(
-		ctx, cache, slot, cut, text, parameterTypes, key, options, dst,
+	return a.acquireReplicatedReadLease(ctx, key, text, parameterTypes, dst,
+		func(slotReader *ReplicatedReadSession) error {
+			reader, constructErr := a.newDataReadSessionInto(ctx, cut, options, slotReader)
+			if constructErr != nil {
+				return constructErr
+			}
+			if reader != slotReader {
+				return ErrReplicatedReadReuseUnsupported
+			}
+			return nil
+		},
+		func() (*ReplicatedReadSession, error) {
+			return a.newDataReadSessionInto(ctx, cut, options, nil)
+		},
 	)
-}
-
-func (a *ReplicatedApply) bindWarmDataReadSlot(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	lease *ReplicatedReadLease,
-	cut *replicatedstate.DataReadCut,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-) error {
-	defer cache.retireLeaseOnPanic(slot, lease)
-	reader, constructErr := a.newDataReadSessionInto(
-		ctx, cut, options, slot.reader,
-	)
-	if constructErr != nil {
-		return constructErr
-	}
-	if reader != slot.reader {
-		return ErrReplicatedReadReuseUnsupported
-	}
-	return a.validateReadReuseKey(key, slot.prepared)
-}
-
-func (a *ReplicatedApply) acquireReplicatedDataReadCold(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	cut *replicatedstate.DataReadCut,
-	text string,
-	parameterTypes []ParamType,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) (*ReplicatedReadLease, error) {
-	var reader *ReplicatedReadSession
-	defer cache.retirePendingOnPanic(slot, &reader)
-	reader, err := a.newDataReadSessionInto(ctx, cut, options, nil)
-	if err != nil {
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	return a.installReadLease(ctx, cache, slot, reader, text, parameterTypes, key, dst)
 }
 
 // AcquireReplicatedPointRead is the point-read counterpart. Point bytes are
@@ -216,79 +211,19 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	cache := a.replicatedReadReuseCache()
-	if cache == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	slot, lease, err := cache.reserveInto(key, dst)
-	if err != nil {
-		return nil, err
-	}
-	if lease != nil {
-		if bindErr := a.bindWarmPointReadSlot(
-			ctx, cache, slot, lease, relation, keyBytes, found,
-			raw, primaryPaths, key, options, trustedPoint,
-		); bindErr != nil {
-			_ = cache.finish(lease, bindErr)
-			return nil, bindErr
-		}
-		return lease, nil
-	}
-	return a.acquireReplicatedPointReadCold(
-		ctx, cache, slot, relation, keyBytes, found, raw,
-		primaryPaths, text, parameterTypes, key, options, dst,
+	return a.acquireReplicatedReadLease(ctx, key, text, parameterTypes, dst,
+		func(slotReader *ReplicatedReadSession) error {
+			return a.bindPointExecutionChecked(
+				ctx, relation, keyBytes, found, raw, primaryPaths,
+				options, slotReader, trustedPoint,
+			)
+		},
+		func() (*ReplicatedReadSession, error) {
+			return a.newPointReadSessionInto(
+				ctx, relation, keyBytes, found, raw, primaryPaths, options, nil,
+			)
+		},
 	)
-}
-
-func (a *ReplicatedApply) bindWarmPointReadSlot(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	lease *ReplicatedReadLease,
-	relation replication.RelationID,
-	keyBytes []byte,
-	found bool,
-	raw []byte,
-	primaryPaths [][]byte,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-	trustedPoint bool,
-) error {
-	defer cache.retireLeaseOnPanic(slot, lease)
-	if constructErr := a.bindPointExecutionChecked(
-		ctx, relation, keyBytes, found, raw, primaryPaths,
-		options, slot.reader, trustedPoint,
-	); constructErr != nil {
-		return constructErr
-	}
-	return a.validateReadReuseKey(key, slot.prepared)
-}
-
-func (a *ReplicatedApply) acquireReplicatedPointReadCold(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	relation replication.RelationID,
-	keyBytes []byte,
-	found bool,
-	raw []byte,
-	primaryPaths [][]byte,
-	text string,
-	parameterTypes []ParamType,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) (*ReplicatedReadLease, error) {
-	var reader *ReplicatedReadSession
-	defer cache.retirePendingOnPanic(slot, &reader)
-	reader, err := a.newPointReadSessionInto(
-		ctx, relation, keyBytes, found, raw, primaryPaths, options, nil,
-	)
-	if err != nil {
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	return a.installReadLease(ctx, cache, slot, reader, text, parameterTypes, key, dst)
 }
 
 // A panic can happen before or after install publishes the reader. Retire

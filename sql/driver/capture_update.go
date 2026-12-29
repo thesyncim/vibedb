@@ -103,6 +103,79 @@ func (p *Prepared) CaptureMutationImagesInto(
 	return nil
 }
 
+func (s *stmt) prepareMutationCaptureLocked(ctx context.Context) (*table, durable.Options, error) {
+	d := s.conn.db
+	if d.closed {
+		return nil, durable.Options{}, sqldriver.ErrBadConn
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, durable.Options{}, err
+	}
+	if err := d.settleCatalogLocked(); err != nil {
+		return nil, durable.Options{}, err
+	}
+	if err := s.validateViewDependenciesLocked(); err != nil {
+		return nil, durable.Options{}, err
+	}
+	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
+		return nil, durable.Options{}, err
+	}
+	t, ok := d.tables.find(s.mutation.Table())
+	if !ok {
+		return nil, durable.Options{}, fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
+	}
+	limits, err := t.mutationLimits()
+	if err != nil {
+		return nil, durable.Options{}, err
+	}
+	return t, limits, nil
+}
+
+func appendSnapshotDocOrConflict(snapshot *durable.Snapshot, dst []byte, key string) ([]byte, error) {
+	out, found, err := snapshot.AppendDocument(dst, byteview.Bytes(key))
+	if err != nil {
+		return out, err
+	}
+	if !found {
+		return out, ErrTransactionConflict
+	}
+	return out, nil
+}
+
+func checkUpdateReplacementKey(t *table, key string, replacement []byte, maxKeyBytes int) error {
+	if isSyntheticRowID(t.meta.PrimaryKey) {
+		return nil
+	}
+	newKey, err := t.documentKey(replacement, maxKeyBytes)
+	if err != nil {
+		return err
+	}
+	if key != newKey {
+		return fmt.Errorf("%w: replacement key %q does not match selected key %q", ErrUpdatePrimaryKey, newKey, key)
+	}
+	return nil
+}
+
+func checkUpdateReplacementKeys(t *table, replacement []byte, keys []string, maxKeyBytes int) error {
+	newKey, err := t.documentKey(replacement, maxKeyBytes)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if key != newKey {
+			return fmt.Errorf("%w: replacement key %q does not match selected key %q", ErrUpdatePrimaryKey, newKey, key)
+		}
+	}
+	return nil
+}
+
+func admitUpdateCaptureBytes(stagedBytes, keyLen, docLen, maxBatchBytes int, tableName string) (int, error) {
+	if keyLen > maxBatchBytes-stagedBytes || docLen > maxBatchBytes-stagedBytes-keyLen {
+		return stagedBytes, fmt.Errorf("vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w", maxBatchBytes, tableName, durable.ErrBatchTooLarge)
+	}
+	return stagedBytes + keyLen + docLen, nil
+}
+
 func (s *stmt) captureMutationInto(
 	ctx context.Context,
 	args []any,
@@ -119,26 +192,7 @@ func (s *stmt) captureMutationInto(
 		return err
 	}
 	defer d.mu.Unlock()
-	if d.closed {
-		return sqldriver.ErrBadConn
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return err
-	}
-	if err := d.settleCatalogLocked(); err != nil {
-		return err
-	}
-	if err := s.validateViewDependenciesLocked(); err != nil {
-		return err
-	}
-	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
-		return err
-	}
-	t, ok := d.tables.find(s.mutation.Table())
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
-	}
-	limits, err := t.mutationLimits()
+	t, limits, err := s.prepareMutationCaptureLocked(ctx)
 	if err != nil {
 		return err
 	}
@@ -208,17 +262,8 @@ func (s *stmt) captureMutationInto(
 		if documentErr != nil {
 			return documentErr
 		}
-		newKey, keyErr := t.documentKey(document, limits.MaxKeyBytes)
-		if keyErr != nil {
-			return keyErr
-		}
-		for _, key := range keys {
-			if key != newKey {
-				return fmt.Errorf(
-					"%w: replacement key %q does not match selected key %q",
-					ErrUpdatePrimaryKey, newKey, key,
-				)
-			}
+		if err := checkUpdateReplacementKeys(t, document, keys, limits.MaxKeyBytes); err != nil {
+			return err
 		}
 	}
 	if t.collection == nil || len(keys) == 0 {
@@ -241,15 +286,9 @@ func (s *stmt) captureMutationInto(
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
-			var found bool
-			scratch, found, err = snapshot.AppendDocument(
-				scratch[:0], byteview.Bytes(key),
-			)
+			scratch, err = appendSnapshotDocOrConflict(snapshot, scratch[:0], key)
 			if err != nil {
 				return err
-			}
-			if !found {
-				return ErrTransactionConflict
 			}
 			replacement, err := ApplyColumnAssignments(
 				scratch, assignments, args, limits.MaxDocumentBytes,
@@ -273,42 +312,25 @@ func (s *stmt) captureMutationInto(
 			if err != nil {
 				return err
 			}
-			if !isSyntheticRowID(t.meta.PrimaryKey) {
-				newKey, err := t.documentKey(replacement, limits.MaxKeyBytes)
-				if err != nil {
-					return err
-				}
-				if key != newKey {
-					return fmt.Errorf(
-						"%w: replacement key %q does not match selected key %q",
-						ErrUpdatePrimaryKey, newKey, key,
-					)
-				}
+			if err := checkUpdateReplacementKey(t, key, replacement, limits.MaxKeyBytes); err != nil {
+				return err
 			}
-			if len(key) > limits.MaxBatchBytes-stagedBytes ||
-				len(replacement) > limits.MaxBatchBytes-stagedBytes-len(key) {
-				return fmt.Errorf(
-					"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
-					limits.MaxBatchBytes, s.mutation.Table(), durable.ErrBatchTooLarge,
-				)
+			stagedBytes, err = admitUpdateCaptureBytes(stagedBytes, len(key), len(replacement), limits.MaxBatchBytes, s.mutation.Table())
+			if err != nil {
+				return err
 			}
-			stagedBytes += len(key) + len(replacement)
 		}
 	}
 	for _, key := range keys {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		var found bool
-		scratch, found, err = snapshot.AppendDocument(scratch[:0], byteview.Bytes(key))
+		// The catalog mutex excludes every driver-mediated publisher. Treat a
+		// disappearing selected key as a conflict instead of returning a
+		// capture that could not describe the eventual mutation.
+		scratch, err = appendSnapshotDocOrConflict(snapshot, scratch[:0], key)
 		if err != nil {
 			return err
-		}
-		if !found {
-			// The catalog mutex excludes every driver-mediated publisher. Treat a
-			// disappearing selected key as a conflict instead of returning a
-			// capture that could not describe the eventual mutation.
-			return ErrTransactionConflict
 		}
 		if err := visit(byteview.Bytes(key), scratch); err != nil {
 			return err
@@ -333,26 +355,7 @@ func (s *stmt) captureMutationImagesInto(
 		return err
 	}
 	defer d.mu.Unlock()
-	if d.closed {
-		return sqldriver.ErrBadConn
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return err
-	}
-	if err := d.settleCatalogLocked(); err != nil {
-		return err
-	}
-	if err := s.validateViewDependenciesLocked(); err != nil {
-		return err
-	}
-	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
-		return err
-	}
-	t, ok := d.tables.find(s.mutation.Table())
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
-	}
-	limits, err := t.mutationLimits()
+	t, limits, err := s.prepareMutationCaptureLocked(ctx)
 	if err != nil {
 		return err
 	}
@@ -439,19 +442,9 @@ func (s *stmt) captureMutationImagesInto(
 	if err != nil {
 		return err
 	}
-	var wholeDocumentKey string
 	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
-		wholeDocumentKey, err = t.documentKey(document, limits.MaxKeyBytes)
-		if err != nil {
+		if err := checkUpdateReplacementKeys(t, document, keys, limits.MaxKeyBytes); err != nil {
 			return err
-		}
-		for _, key := range keys {
-			if key != wholeDocumentKey {
-				return fmt.Errorf(
-					"%w: replacement key %q does not match selected key %q",
-					ErrUpdatePrimaryKey, wholeDocumentKey, key,
-				)
-			}
 		}
 	}
 	if len(keys) == 0 {
@@ -550,30 +543,16 @@ func (s *stmt) captureMutationImagesInto(
 				if err != nil {
 					return err
 				}
-				if !isSyntheticRowID(t.meta.PrimaryKey) {
-					newKey, keyErr := t.documentKey(replacement, limits.MaxKeyBytes)
-					if keyErr != nil {
-						return keyErr
-					}
-					if key != newKey {
-						return fmt.Errorf(
-							"%w: replacement key %q does not match selected key %q",
-							ErrUpdatePrimaryKey, newKey, key,
-						)
-					}
+				if err := checkUpdateReplacementKey(t, key, replacement, limits.MaxKeyBytes); err != nil {
+					return err
 				}
-				if len(key) > limits.MaxBatchBytes-stagedBytes ||
-					len(replacement) > limits.MaxBatchBytes-stagedBytes-len(key) {
-					return fmt.Errorf(
-						"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
-						limits.MaxBatchBytes, s.mutation.Table(),
-						durable.ErrBatchTooLarge,
-					)
+				stagedBytes, err = admitUpdateCaptureBytes(stagedBytes, len(key), len(replacement), limits.MaxBatchBytes, s.mutation.Table())
+				if err != nil {
+					return err
 				}
 				postimages = append(postimages, seedDocument{
 					key: key, document: replacement,
 				})
-				stagedBytes += len(key) + len(replacement)
 			}
 		}
 		if !hasJoinUpdateSeeds {

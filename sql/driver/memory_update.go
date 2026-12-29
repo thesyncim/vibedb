@@ -5,7 +5,6 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	dml "github.com/thesyncim/vibedb/internal/stmt"
@@ -457,22 +456,7 @@ func (k *memoryChangedForeignKeys) keep(b []byte) []byte {
 }
 
 func (k *memoryChangedForeignKeys) Changed(_ context.Context, c *tableaccess.Changes) error {
-	k.changes = slices.Grow(k.changes, c.Len())
-	for i := range c.Len() {
-		var kept keptChange
-		kept.oldKey, kept.old = c.Old(i)
-		kept.oldKey, kept.old = k.keep(kept.oldKey), k.keep(kept.old)
-		if c.Kind(i) == tableaccess.Update {
-			kept.key, kept.doc = c.New(i)
-			kept.doc = k.keep(kept.doc)
-			if c.Moves(i) {
-				kept.key = k.keep(kept.key)
-			} else {
-				kept.key = kept.oldKey
-			}
-		}
-		k.changes = append(k.changes, kept)
-	}
+	k.changes = appendKeptChanges(k.changes, &k.arena, c)
 	return nil
 }
 

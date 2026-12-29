@@ -503,15 +503,7 @@ func (t *tx) checkParents(ctx context.Context, state *txTable, mark *savepointTa
 }
 
 func (t *tx) finishStatementMark(name string, err error) error {
-	if err != nil {
-		if undo := t.rollbackToSavepoint(name); undo != nil {
-			err = errors.Join(err, undo)
-		}
-	}
-	if closeErr := t.releaseSavepoint(name); closeErr != nil {
-		return errors.Join(err, closeErr)
-	}
-	return err
+	return finishSavepointMark(t, name, err)
 }
 
 // consume validates one source row and writes it into the target.

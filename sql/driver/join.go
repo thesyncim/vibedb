@@ -749,32 +749,8 @@ func (s *stmt) tryRunTxCleanDurableCatalog(
 		}
 		return query.Cursor{}, false, nil
 	}
-	joinIdxSrc := s.conn.bindDurableJoinIndexSource(catalog)
-	catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
-	prevWorkers := s.conn.exec.Options.Workers
-	if w := driverDynamicWorkers(prevWorkers, catalogRows, false); w != prevWorkers {
-		s.conn.exec.Options.Workers = w
-	}
-	s.conn.exec.Options.JoinIndexSource = joinIdxSrc
-	cursor, runErr := s.query.RunInto(
-		&s.conn.exec,
-		query.FromFileDatabase(*catalog, s.query.Table()),
-		args,
-	)
-	s.conn.exec.Options.JoinIndexSource = nil
-	s.conn.exec.Options.Workers = prevWorkers
-	s.conn.unbindJoinIndexSource()
-	closeErr := catalog.Close()
-	if runErr != nil {
-		if closeErr != nil {
-			return query.Cursor{}, true, errors.Join(runErr, closeErr)
-		}
-		return query.Cursor{}, true, runErr
-	}
-	if closeErr != nil {
-		return query.Cursor{}, true, closeErr
-	}
-	return cursor, true, nil
+	cursor, err = s.runDurableCatalogCursor(args, catalog)
+	return cursor, true, err
 }
 
 // txDirectJoinEligible reports whether a prepared statement inside an open

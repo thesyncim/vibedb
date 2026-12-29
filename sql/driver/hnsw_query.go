@@ -269,14 +269,7 @@ type hnswFilterEval struct {
 	err        error
 }
 
-func (f *hnswFilterEval) match(docID uint64) bool {
-	if f.err != nil {
-		return false
-	}
-	if docID == 0 || docID >= uint64(len(f.entry.docIDToKey)) {
-		return false
-	}
-	key := f.entry.docIDToKey[docID]
+func (f *hnswFilterEval) matchKey(key string) bool {
 	if key == "" {
 		return false
 	}
@@ -301,6 +294,13 @@ func (f *hnswFilterEval) match(docID uint64) bool {
 		return false
 	}
 	return cursor.Next()
+}
+
+func (f *hnswFilterEval) match(docID uint64) bool {
+	if f.err != nil || docID == 0 || docID >= uint64(len(f.entry.docIDToKey)) {
+		return false
+	}
+	return f.matchKey(f.entry.docIDToKey[docID])
 }
 
 // hnswQuerySource attempts to push an ORDER BY <distance> LIMIT K query straight

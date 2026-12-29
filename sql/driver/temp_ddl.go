@@ -8,7 +8,6 @@ import (
 	"io"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -48,11 +47,15 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 	if len(ct.Excludes) != 0 {
 		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "EXCLUDE constraints on temporary or memory tables are not supported")
 	}
-	singlePKPtr := ""
-	if len(ct.PrimaryKey) == 1 {
-		singlePKPtr = pointer
+	var pkPointers []string
+	if len(ct.PrimaryKey) > 0 {
+		if len(ct.PrimaryKey) > 1 {
+			pkPointers = primaryKeysMeta
+		} else {
+			pkPointers = []string{pointer}
+		}
 	}
-	uniqueIndexes := buildTempUniqueIndexes(name, ct, singlePKPtr)
+	uniqueIndexes := buildCreateTableUniqueIndexes(name, ct, pkPointers, false)
 
 	if err := validateGeneratedColumnDefs(ct.Columns); err != nil {
 		return nil, err
@@ -117,22 +120,10 @@ func compileTempPrimaryKeys(
 	if len(ct.PrimaryKey) == 0 {
 		return "", primary, nil, nil, nil
 	}
-	pointers := make([]string, len(ct.PrimaryKey))
-	primaries := make([]vibejson.CompiledPointer, len(ct.PrimaryKey))
-	for i, path := range ct.PrimaryKey {
-		ptr := string(path.AppendPointer(nil))
-		pointers[i] = ptr
-		compiled, cpErr := vibejson.CompilePointer(ptr)
-		if cpErr != nil {
-			return "", primary, nil, nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
-		}
-		primaries[i] = compiled
-		if err := validatePrimarySchema(ptr, schema); err != nil {
-			return "", primary, nil, nil, fmt.Errorf("vibedb: CREATE TEMP TABLE %q primary key: %w", name, err)
-		}
+	pointers, primaries, pointer, primary, err := compileTablePrimaryKeyPaths("CREATE TEMP TABLE", name, ct.PrimaryKey, schema)
+	if err != nil {
+		return "", primary, nil, nil, err
 	}
-	pointer = pointers[0]
-	primary = primaries[0]
 	if len(pointers) > 1 {
 		primaryKeysMeta = pointers
 		tablePrimaries = primaries
@@ -140,169 +131,25 @@ func compileTempPrimaryKeys(
 	return pointer, primary, primaryKeysMeta, tablePrimaries, nil
 }
 
-func buildTempUniqueIndexes(name string, ct *sqlast.CreateTableStmt, singlePKPtr string) []indexMeta {
-	var uniqueIndexes []indexMeta
-	idxOrdinal := 0
-	addUnique := func(paths []string) {
-		if len(paths) == 0 || (singlePKPtr != "" && len(paths) == 1 && paths[0] == singlePKPtr) {
-			return
-		}
-		idxOrdinal++
-		uniqueIndexes = append(uniqueIndexes, indexMeta{
-			Name:   fmt.Sprintf("%s_uq_%d", name, idxOrdinal),
-			Paths:  paths,
-			Unique: true,
-		})
-	}
-	for _, col := range ct.Columns {
-		if col.Unique && col.Path != nil {
-			addUnique([]string{string(col.Path.AppendPointer(nil))})
-		}
-	}
-	for _, uq := range ct.UniqueConstraints {
-		paths := make([]string, 0, len(uq))
-		for _, p := range uq {
-			if p != nil {
-				paths = append(paths, string(p.AppendPointer(nil)))
-			}
-		}
-		addUnique(paths)
-	}
-	return uniqueIndexes
-}
-
 func (tc *tempCatalog) applyCreateColumnMeta(
 	tableName string,
 	ct *sqlast.CreateTableStmt,
 	schemaMetaVal *schemaMeta,
 ) ([]namedMetaEntry[*localSequence], []string, []string, error) {
-	type tempColAttr struct {
-		path         string
-		defaultSQL   string
-		identity     string
-		identitySeq  string
-		generatedSQL string
-		sqlType      string
-		exactNumeric bool
-	}
-	var checkSQLs []string
-	var checkNames []string
-	addCheck := func(cname, sqlText string) {
-		if sqlText == "" {
-			return
-		}
-		checkSQLs = append(checkSQLs, sqlText)
-		checkNames = append(checkNames, cname)
-	}
-
 	var createdSeqIdx bytemap.Set
 	defer createdSeqIdx.Close()
 	var createdSeqs []namedMetaEntry[*localSequence]
-	var attrBuf [16]tempColAttr
-	attrs := attrBuf[:0]
-	if schemaMetaVal != nil && len(ct.Columns) > len(attrBuf) {
-		attrs = make([]tempColAttr, 0, len(ct.Columns))
-	}
-	var pathBuf [64]byte
-	for _, col := range ct.Columns {
-		if schemaMetaVal != nil && col.Path != nil {
-			colPath := string(col.Path.AppendPointer(pathBuf[:0]))
-			colName := strings.TrimPrefix(colPath, "/")
-			attr := tempColAttr{
-				path:         colPath,
-				exactNumeric: col.ExactNumeric,
-				sqlType:      col.SQLType,
-			}
-			if col.HasDefault && col.DefaultSQL != "" {
-				attr.defaultSQL = col.DefaultSQL
-			}
-			if col.HasGenerated && col.GeneratedSQL != "" {
-				attr.generatedSQL = col.GeneratedSQL
-			}
-			if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-				seqName := tc.allocateOwnedSequenceName(tableName, colName, &createdSeqIdx)
-				state, err := columnSequence(col.Serial, col.IdentityOptions, tableName, colName)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				createdSeqIdx.AddString(seqName)
-				createdSeqs = append(createdSeqs, namedMetaEntry[*localSequence]{
-					name: seqName,
-					val:  newLocalSequence(seqName, state),
-				})
-				attr.identitySeq = seqName
-				switch {
-				case col.Serial != sqlast.SerialNone:
-					attr.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-				case col.Identity == sqlast.IdentityAlways:
-					attr.identity = "always"
-				case col.Identity == sqlast.IdentityByDefault:
-					attr.identity = "by_default"
-				}
-			}
-			attrs = append(attrs, attr)
-		}
-		if col.CheckSQL != "" {
-			addCheck(col.CheckName, col.CheckSQL)
-		}
-	}
-	for i, chkSQL := range ct.CheckSQLs {
-		if chkSQL != "" {
-			chkName := ""
-			if i < len(ct.CheckNames) {
-				chkName = ct.CheckNames[i]
-			}
-			addCheck(chkName, chkSQL)
-		}
-	}
-	if schemaMetaVal == nil {
-		return createdSeqs, checkSQLs, checkNames, nil
-	}
-	var attrIdx bytemap.Table[uint32]
-	defer attrIdx.Close()
-	if len(attrs) > 16 {
-		attrIdx.Reserve(len(attrs))
-		for i := range attrs {
-			attrIdx.PutString(attrs[i].path, uint32(i))
-		}
-	}
-	for i := range schemaMetaVal.Fields {
-		f := &schemaMetaVal.Fields[i]
-		pos := -1
-		if attrIdx.Len() > 0 {
-			if v, ok := attrIdx.GetString(f.Path); ok {
-				pos = int(v)
-			}
-		} else {
-			for j := range attrs {
-				if attrs[j].path == f.Path {
-					pos = j
-					break
-				}
-			}
-		}
-		if pos < 0 {
-			continue
-		}
-		a := &attrs[pos]
-		if a.defaultSQL != "" {
-			f.DefaultSQL = a.defaultSQL
-		}
-		if a.identity != "" {
-			f.Identity = a.identity
-		}
-		if a.identitySeq != "" {
-			f.IdentitySequence = a.identitySeq
-		}
-		if a.generatedSQL != "" {
-			f.GeneratedExpr = a.generatedSQL
-		}
-		if a.exactNumeric {
-			f.ExactNumeric = true
-		}
-		if a.sqlType != "" {
-			f.SQLType = a.sqlType
-		}
+	checkSQLs, checkNames, err := collectCreateTableColumnMeta(tableName, ct, schemaMetaVal, false, func(colName string, state sequenceMeta) (string, error) {
+		seqName := tc.allocateOwnedSequenceName(tableName, colName, &createdSeqIdx)
+		createdSeqIdx.AddString(seqName)
+		createdSeqs = append(createdSeqs, namedMetaEntry[*localSequence]{
+			name: seqName,
+			val:  newLocalSequence(seqName, state),
+		})
+		return seqName, nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	return createdSeqs, checkSQLs, checkNames, nil
 }

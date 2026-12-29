@@ -528,34 +528,30 @@ func (d *database) dropPropertyGraphLocked(ctx context.Context, drop *sqlast.Dro
 	return result{}, nil
 }
 
-func firstDependentPropertyGraph(graphs *nameTable[*propertyGraphMeta], tableName string) string {
+func firstDependentGraph[T any](graphs *nameTable[*T], tableName string, endpoints func(*T) (string, string)) string {
 	var first string
-	for name, meta := range graphs.all {
-		if meta == nil {
+	for name, g := range graphs.all {
+		if g == nil {
 			continue
 		}
-		if meta.Vertices == tableName || meta.Edges == tableName {
-			if first == "" || name < first {
-				first = name
-			}
+		v, e := endpoints(g)
+		if (v == tableName || e == tableName) && (first == "" || name < first) {
+			first = name
 		}
 	}
 	return first
 }
 
+func firstDependentPropertyGraph(graphs *nameTable[*propertyGraphMeta], tableName string) string {
+	return firstDependentGraph(graphs, tableName, func(m *propertyGraphMeta) (string, string) {
+		return m.Vertices, m.Edges
+	})
+}
+
 func firstDependentMemoryPropertyGraph(graphs *nameTable[*propertyGraph], tableName string) string {
-	var first string
-	for name, p := range graphs.all {
-		if p == nil {
-			continue
-		}
-		if p.Vertices == tableName || p.Edges == tableName {
-			if first == "" || name < first {
-				first = name
-			}
-		}
-	}
-	return first
+	return firstDependentGraph(graphs, tableName, func(p *propertyGraph) (string, string) {
+		return p.Vertices, p.Edges
+	})
 }
 
 func (d *database) firstDependentPropertyGraphLocked(tableName string) string {

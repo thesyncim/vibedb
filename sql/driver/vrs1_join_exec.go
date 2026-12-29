@@ -316,13 +316,19 @@ func (r *vrs1JoinRows) updateAgg(acc *vrs1AggAcc, ao vrs1JoinAggOutput, cb *vrs1
 		}
 		return true
 	}
+	return foldVRS1AggRow(acc, ao.agg, ao.colKind, cb, row, &r.aggTextArena)
+}
+
+func foldVRS1AggRow(acc *vrs1AggAcc, agg sqlast.AggKind, colKind durable.TypedColumnKind, cb *vrs1ColBuf, row int, textArena *[]byte) bool {
 	if cb.isNull(row) {
 		return true
 	}
 	acc.count++
-	switch ao.agg {
+	switch agg {
+	case sqlast.AggCount:
+		// already incremented
 	case sqlast.AggSum, sqlast.AggAvg:
-		if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
+		if colKind == durable.TypedColInt64 || colKind == durable.TypedColTimestamp {
 			v := cb.ints[row]
 			if (acc.sumI64 > 0 && v > math.MaxInt64-acc.sumI64) || (acc.sumI64 < 0 && v < math.MinInt64-acc.sumI64) {
 				return false // overflow -> exact fallback
@@ -334,7 +340,7 @@ func (r *vrs1JoinRows) updateAgg(acc *vrs1AggAcc, ao vrs1JoinAggOutput, cb *vrs1
 			acc.hasVal = true
 		}
 	case sqlast.AggMin:
-		switch ao.colKind {
+		switch colKind {
 		case durable.TypedColInt64, durable.TypedColTimestamp:
 			v := cb.ints[row]
 			if !acc.hasVal || v < acc.minI64 {
@@ -355,15 +361,15 @@ func (r *vrs1JoinRows) updateAgg(acc *vrs1AggAcc, ao vrs1JoinAggOutput, cb *vrs1
 			}
 		case durable.TypedColText:
 			raw := cb.tSpans[row]
-			if !acc.hasVal || bytes.Compare(raw, r.aggTextArena[acc.minOff:acc.minOff+acc.minLen]) < 0 {
-				acc.minOff = uint32(len(r.aggTextArena))
+			if !acc.hasVal || bytes.Compare(raw, (*textArena)[acc.minOff:acc.minOff+acc.minLen]) < 0 {
+				acc.minOff = uint32(len(*textArena))
 				acc.minLen = uint32(len(raw))
-				r.aggTextArena = append(r.aggTextArena, raw...)
+				*textArena = append(*textArena, raw...)
 				acc.hasVal = true
 			}
 		}
 	case sqlast.AggMax:
-		switch ao.colKind {
+		switch colKind {
 		case durable.TypedColInt64, durable.TypedColTimestamp:
 			v := cb.ints[row]
 			if !acc.hasVal || v > acc.maxI64 {
@@ -384,10 +390,10 @@ func (r *vrs1JoinRows) updateAgg(acc *vrs1AggAcc, ao vrs1JoinAggOutput, cb *vrs1
 			}
 		case durable.TypedColText:
 			raw := cb.tSpans[row]
-			if !acc.hasVal || bytes.Compare(raw, r.aggTextArena[acc.maxOff:acc.maxOff+acc.maxLen]) > 0 {
-				acc.maxOff = uint32(len(r.aggTextArena))
+			if !acc.hasVal || bytes.Compare(raw, (*textArena)[acc.maxOff:acc.maxOff+acc.maxLen]) > 0 {
+				acc.maxOff = uint32(len(*textArena))
 				acc.maxLen = uint32(len(raw))
-				r.aggTextArena = append(r.aggTextArena, raw...)
+				*textArena = append(*textArena, raw...)
 				acc.hasVal = true
 			}
 		}
@@ -596,32 +602,7 @@ func (r *vrs1JoinRows) Next(dest []sqldriver.Value) error {
 		}
 		ao := r.plan.aggOutputs[i]
 		if ao.agg == sqlast.AggNone {
-			k := &keys[gi]
-			if k.isNull {
-				dest[i] = nil
-				continue
-			}
-			switch r.plan.groupKind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				dest[i] = k.i64
-			case durable.TypedColFloat64:
-				dest[i] = k.f64
-			case durable.TypedColBool:
-				dest[i] = k.bol
-			case durable.TypedColText:
-				raw := keyArena[k.tOff : k.tOff+k.tLen]
-				if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone {
-					if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
-						dest[i] = parsed
-						continue
-					}
-				}
-				if len(raw) == 0 {
-					dest[i] = []byte{}
-				} else {
-					dest[i] = raw
-				}
-			}
+			dest[i] = formatVRS1GroupKeyValue(&keys[gi], r.plan.groupKind, keyArena, tsCols, i)
 			continue
 		}
 		if r.fastSumMode {
@@ -641,61 +622,7 @@ func (r *vrs1JoinRows) Next(dest []sqldriver.Value) error {
 			}
 			continue
 		}
-		acc := &r.groupAggs[base+i]
-		if ao.agg == sqlast.AggCount {
-			dest[i] = acc.count
-			continue
-		}
-		if !acc.hasVal {
-			dest[i] = nil
-			continue
-		}
-		switch ao.agg {
-		case sqlast.AggSum:
-			if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-				dest[i] = acc.sumI64
-			} else {
-				dest[i] = acc.sumF64
-			}
-		case sqlast.AggAvg:
-			if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-				dest[i] = float64(acc.sumI64) / float64(acc.count)
-			} else {
-				dest[i] = acc.sumF64 / float64(acc.count)
-			}
-		case sqlast.AggMin:
-			switch ao.colKind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				dest[i] = acc.minI64
-			case durable.TypedColFloat64:
-				dest[i] = acc.minF64
-			case durable.TypedColBool:
-				dest[i] = acc.minBol
-			case durable.TypedColText:
-				raw := r.aggTextArena[acc.minOff : acc.minOff+acc.minLen]
-				if len(raw) == 0 {
-					dest[i] = []byte{}
-				} else {
-					dest[i] = raw
-				}
-			}
-		case sqlast.AggMax:
-			switch ao.colKind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				dest[i] = acc.maxI64
-			case durable.TypedColFloat64:
-				dest[i] = acc.maxF64
-			case durable.TypedColBool:
-				dest[i] = acc.maxBol
-			case durable.TypedColText:
-				raw := r.aggTextArena[acc.maxOff : acc.maxOff+acc.maxLen]
-				if len(raw) == 0 {
-					dest[i] = []byte{}
-				} else {
-					dest[i] = raw
-				}
-			}
-		}
+		dest[i] = formatVRS1AggValue(&r.groupAggs[base+i], ao.agg, ao.colKind, r.aggTextArena)
 	}
 	return nil
 }

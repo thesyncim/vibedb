@@ -146,18 +146,9 @@ func (a *ReplicatedApply) PointReadAdmittedInto(
 	dst []byte,
 	admission replicatedstate.PointReadAdmission,
 ) (replicatedstate.PointReadResult, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.PointReadResult{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.PointReadResult{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.PointReadResult{}, err
-	}
-	return a.machine.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, admission)
+	return replicatedApplyRead(a, false, func() (replicatedstate.PointReadResult, error) {
+		return a.machine.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, admission)
+	})
 }
 
 // TransactionRecoveryReadInto forwards the closed hidden-state recovery read
@@ -169,18 +160,31 @@ func (a *ReplicatedApply) TransactionRecoveryReadInto(
 	records []replicatedstate.TransactionRecoveryRecord,
 	payload []byte,
 ) (replicatedstate.TransactionRecoveryReadResult, error) {
+	return replicatedApplyRead(a, false, func() (replicatedstate.TransactionRecoveryReadResult, error) {
+		return a.machine.TransactionRecoveryReadInto(request, records, payload)
+	})
+}
+
+func replicatedApplyRead[R any](a *ReplicatedApply, activeOnly bool, fn func() (R, error)) (R, error) {
+	var zero R
 	if a == nil || a.database == nil {
-		return replicatedstate.TransactionRecoveryReadResult{}, ErrReplicatedApplyClosed
+		return zero, ErrReplicatedApplyClosed
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.TransactionRecoveryReadResult{}, err
+	if activeOnly {
+		if err := a.checkActiveLocked(); err != nil {
+			return zero, err
+		}
+	} else {
+		if err := a.checkLocked(); err != nil {
+			return zero, err
+		}
+		if err := a.checkActivationBaseLocked(); err != nil {
+			return zero, err
+		}
 	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.TransactionRecoveryReadResult{}, err
-	}
-	return a.machine.TransactionRecoveryReadInto(request, records, payload)
+	return fn()
 }
 
 // RequestLedgerReadInto forwards one full-key hidden request-ledger read under
@@ -190,18 +194,9 @@ func (a *ReplicatedApply) RequestLedgerReadInto(
 	request replicatedstate.RequestLedgerReadRequest,
 	dst []byte,
 ) (replicatedstate.RequestLedgerReadResult, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.RequestLedgerReadResult{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.RequestLedgerReadResult{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.RequestLedgerReadResult{}, err
-	}
-	return a.machine.RequestLedgerReadInto(request, dst)
+	return replicatedApplyRead(a, false, func() (replicatedstate.RequestLedgerReadResult, error) {
+		return a.machine.RequestLedgerReadInto(request, dst)
+	})
 }
 
 // DataReadCutInto captures a data-only cut under the live apply and catalog
@@ -210,15 +205,10 @@ func (a *ReplicatedApply) RequestLedgerReadInto(
 func (a *ReplicatedApply) DataReadCutInto(
 	relations []replication.RelationID, minimumApplied uint64, dst *replicatedstate.DataReadCut,
 ) error {
-	if a == nil || a.database == nil {
-		return ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return err
-	}
-	return a.machine.DataReadCutInto(relations, minimumApplied, dst)
+	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
+		return struct{}{}, a.machine.DataReadCutInto(relations, minimumApplied, dst)
+	})
+	return err
 }
 
 // CommittedReadCutInto is DataReadCutInto of every relation under read's intent
@@ -226,15 +216,10 @@ func (a *ReplicatedApply) DataReadCutInto(
 func (a *ReplicatedApply) CommittedReadCutInto(
 	read replicatedstate.CommittedRead, minimumApplied uint64, dst *replicatedstate.DataReadCut,
 ) error {
-	if a == nil || a.database == nil {
-		return ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return err
-	}
-	return a.machine.CommittedReadCutInto(read, minimumApplied, dst)
+	_, err := replicatedApplyRead(a, true, func() (struct{}, error) {
+		return struct{}{}, a.machine.CommittedReadCutInto(read, minimumApplied, dst)
+	})
+	return err
 }
 
 // ArmAsOf arms the underlying replicated state machine's before-image history

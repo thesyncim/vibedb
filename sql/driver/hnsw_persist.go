@@ -70,17 +70,7 @@ func (d *database) persistHNSWCatalogLocked() error {
 	if d.hnsw == nil {
 		return nil
 	}
-	if err := os.MkdirAll(d.dataDir, 0o700); err != nil {
-		return fmt.Errorf("vibedb: create table directory for HNSW catalog: %w", err)
-	}
-	payload, err := json.Marshal(hnswCatalogFile{
-		Version: 1,
-		Indexes: d.hnsw.snapshotMetas(),
-	})
-	if err != nil {
-		return fmt.Errorf("vibedb: encode HNSW catalog: %w", err)
-	}
-	return atomicWriteFile(d.hnswCatalogPath(), payload, d.directorySync)
+	return persistSidecarCatalog(d, &d.hnsw.sidecarRegistry, d.hnswCatalogPath(), "HNSW catalog", readHNSWIndexMeta, cmpHNSWIndexMeta)
 }
 
 func (e *hnswIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) error) error {

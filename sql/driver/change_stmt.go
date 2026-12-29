@@ -406,30 +406,34 @@ type changedForeignKeys struct {
 // keptChange is one change with its bytes in an arena of the statement.
 type keptChange struct{ oldKey, old, key, doc []byte }
 
-func (k *changedForeignKeys) Changed(_ context.Context, c *tableaccess.Changes) error {
-	k.changes = slices.Grow(k.changes, c.Len())
+func appendKeptChanges(changes []keptChange, arena *[]byte, c *tableaccess.Changes) []keptChange {
+	keep := func(b []byte) []byte {
+		start := len(*arena)
+		*arena = append(*arena, b...)
+		return (*arena)[start:len(*arena):len(*arena)]
+	}
+	changes = slices.Grow(changes, c.Len())
 	for i := range c.Len() {
 		var kept keptChange
 		kept.oldKey, kept.old = c.Old(i)
-		kept.oldKey, kept.old = k.keep(kept.oldKey), k.keep(kept.old)
+		kept.oldKey, kept.old = keep(kept.oldKey), keep(kept.old)
 		if c.Kind(i) == tableaccess.Update {
 			kept.key, kept.doc = c.New(i)
-			kept.doc = k.keep(kept.doc)
+			kept.doc = keep(kept.doc)
 			if c.Moves(i) {
-				kept.key = k.keep(kept.key)
+				kept.key = keep(kept.key)
 			} else {
 				kept.key = kept.oldKey
 			}
 		}
-		k.changes = append(k.changes, kept)
+		changes = append(changes, kept)
 	}
-	return nil
+	return changes
 }
 
-func (k *changedForeignKeys) keep(b []byte) []byte {
-	start := len(k.arena)
-	k.arena = append(k.arena, b...)
-	return k.arena[start:len(k.arena):len(k.arena)]
+func (k *changedForeignKeys) Changed(_ context.Context, c *tableaccess.Changes) error {
+	k.changes = appendKeptChanges(k.changes, &k.arena, c)
+	return nil
 }
 
 // record tells plan about a change, which a transaction already holds.

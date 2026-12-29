@@ -96,24 +96,7 @@ func (a *ReplicatedApply) ApplyNormalBatch(
 	entries []raftmodel.NormalApply,
 	dataChainWitnesses [][32]byte,
 ) (int, raftmodel.Publication, error) {
-	clear(dataChainWitnesses[:min(len(entries), len(dataChainWitnesses))])
-	if a == nil || a.database == nil {
-		return 0, raftmodel.Publication{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return 0, raftmodel.Publication{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return 0, raftmodel.Publication{}, err
-	}
-	a.attemptGeneration = a.table.collection.Generation()
-	a.attemptState = replicatedAttemptBatch
-	applied, publication, err := a.machine.ApplyNormalBatch(entries, dataChainWitnesses)
-	a.attemptState = replicatedAttemptIdle
-	a.attemptGeneration = 0
-	return applied, publication, err
+	return a.applyNormalBatch(entries, dataChainWitnesses, nil)
 }
 
 // ApplyNormalBatchWithCompletions is ApplyNormalBatch with bounded original
@@ -124,9 +107,17 @@ func (a *ReplicatedApply) ApplyNormalBatchWithCompletions(
 	completions *raftmodel.NormalApplyBatchCompletions,
 ) (int, raftmodel.Publication, error) {
 	if completions == nil {
-		return a.ApplyNormalBatch(entries, dataChainWitnesses)
+		return a.applyNormalBatch(entries, dataChainWitnesses, nil)
 	}
 	completions.Reset()
+	return a.applyNormalBatch(entries, dataChainWitnesses, completions)
+}
+
+func (a *ReplicatedApply) applyNormalBatch(
+	entries []raftmodel.NormalApply,
+	dataChainWitnesses [][32]byte,
+	completions *raftmodel.NormalApplyBatchCompletions,
+) (int, raftmodel.Publication, error) {
 	clear(dataChainWitnesses[:min(len(entries), len(dataChainWitnesses))])
 	if a == nil || a.database == nil {
 		return 0, raftmodel.Publication{}, ErrReplicatedApplyClosed
@@ -141,27 +132,36 @@ func (a *ReplicatedApply) ApplyNormalBatchWithCompletions(
 	}
 	a.attemptGeneration = a.table.collection.Generation()
 	a.attemptState = replicatedAttemptBatch
-	applied, publication, err := a.machine.ApplyNormalBatchWithCompletions(
-		entries, dataChainWitnesses, completions,
+	var (
+		applied     int
+		publication raftmodel.Publication
+		err         error
 	)
-	if err == nil && applied > 0 {
-		a.batchCompletionBatches++
-		captured := 0
-		complete := true
-		for index := 0; index < applied; index++ {
-			if len(entries[index].Data) == 0 {
-				continue
+	if completions != nil {
+		applied, publication, err = a.machine.ApplyNormalBatchWithCompletions(
+			entries, dataChainWitnesses, completions,
+		)
+		if err == nil && applied > 0 {
+			a.batchCompletionBatches++
+			captured := 0
+			complete := true
+			for index := 0; index < applied; index++ {
+				if len(entries[index].Data) == 0 {
+					continue
+				}
+				if _, ok := completions.Completion(index); ok {
+					captured++
+				} else {
+					complete = false
+				}
 			}
-			if _, ok := completions.Completion(index); ok {
-				captured++
-			} else {
-				complete = false
+			a.batchCompletionEntries += uint64(captured)
+			if complete {
+				a.batchCompletionComplete++
 			}
 		}
-		a.batchCompletionEntries += uint64(captured)
-		if complete {
-			a.batchCompletionComplete++
-		}
+	} else {
+		applied, publication, err = a.machine.ApplyNormalBatch(entries, dataChainWitnesses)
 	}
 	a.attemptState = replicatedAttemptIdle
 	a.attemptGeneration = 0
@@ -279,18 +279,9 @@ func (a *ReplicatedApply) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp)
 func (a *ReplicatedApply) LookupCompletion(
 	data []byte,
 ) (replicatedstate.CompletionLookup, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.CompletionLookup{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.CompletionLookup{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.CompletionLookup{}, err
-	}
-	return a.machine.LookupCompletion(data)
+	return replicatedApplyRead(a, false, func() (replicatedstate.CompletionLookup, error) {
+		return a.machine.LookupCompletion(data)
+	})
 }
 
 // LookupCompletionInto returns an exact completion in caller-owned storage.
@@ -300,18 +291,9 @@ func (a *ReplicatedApply) LookupCompletionInto(
 	data []byte,
 	dst []byte,
 ) (replicatedstate.CompletionLookup, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.CompletionLookup{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.CompletionLookup{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.CompletionLookup{}, err
-	}
-	return a.machine.LookupCompletionInto(data, dst)
+	return replicatedApplyRead(a, false, func() (replicatedstate.CompletionLookup, error) {
+		return a.machine.LookupCompletionInto(data, dst)
+	})
 }
 
 // BeginCompletionLookupBatch captures one exact completion snapshot and holds

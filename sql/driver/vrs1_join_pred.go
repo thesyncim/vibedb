@@ -1,11 +1,8 @@
 package driver
 
 import (
-	"slices"
-
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (cb *vrs1ColBuf) isNull(row int) bool {
@@ -32,117 +29,7 @@ func (bp *vrs1BoundPred) evalColPred(cb *vrs1ColBuf, row int) bool {
 	if isNull {
 		return false
 	}
-	switch bp.kind {
-	case durable.TypedColInt64, durable.TypedColTimestamp:
-		v := cb.ints[row]
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			switch bp.op {
-			case sqlast.OpEq:
-				return v == bp.i1
-			case sqlast.OpNe:
-				return v != bp.i1
-			case sqlast.OpLt:
-				return v < bp.i1
-			case sqlast.OpLe:
-				return v <= bp.i1
-			case sqlast.OpGt:
-				return v > bp.i1
-			case sqlast.OpGe:
-				return v >= bp.i1
-			}
-		case sqlast.ExprBetween:
-			in := v >= bp.i1 && v <= bp.i2
-			if bp.negated {
-				return !in
-			}
-			return in
-		case sqlast.ExprIn:
-			found := slices.Contains(bp.iList, v)
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
-	case durable.TypedColFloat64:
-		v := cb.floats[row]
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			switch bp.op {
-			case sqlast.OpEq:
-				return v == bp.f1
-			case sqlast.OpNe:
-				return v != bp.f1
-			case sqlast.OpLt:
-				return v < bp.f1
-			case sqlast.OpLe:
-				return v <= bp.f1
-			case sqlast.OpGt:
-				return v > bp.f1
-			case sqlast.OpGe:
-				return v >= bp.f1
-			}
-		case sqlast.ExprBetween:
-			in := v >= bp.f1 && v <= bp.f2
-			if bp.negated {
-				return !in
-			}
-			return in
-		case sqlast.ExprIn:
-			found := slices.Contains(bp.fList, v)
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
-	case durable.TypedColBool:
-		v := cb.bools[row]
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			if bp.op == sqlast.OpEq {
-				return v == bp.b1
-			}
-			return v != bp.b1
-		case sqlast.ExprIn:
-			found := slices.Contains(bp.bList, v)
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
-	case durable.TypedColText:
-		raw := byteview.String(cb.tSpans[row])
-		switch bp.exprKind {
-		case sqlast.ExprCompare:
-			switch bp.op {
-			case sqlast.OpEq:
-				return raw == bp.s1
-			case sqlast.OpNe:
-				return raw != bp.s1
-			case sqlast.OpLt:
-				return raw < bp.s1
-			case sqlast.OpLe:
-				return raw <= bp.s1
-			case sqlast.OpGt:
-				return raw > bp.s1
-			case sqlast.OpGe:
-				return raw >= bp.s1
-			}
-		case sqlast.ExprBetween:
-			in := raw >= bp.s1 && raw <= bp.s2
-			if bp.negated {
-				return !in
-			}
-			return in
-		case sqlast.ExprIn:
-			found := slices.Contains(bp.sList, raw)
-			if bp.negated {
-				return !found
-			}
-			return found
-		}
-	}
-	return false
+	return bp.evalColValue(cb, row, false)
 }
 
 func bindStaticVRS1Pred(p vrs1Pred) (vrs1BoundPred, bool, bool) {

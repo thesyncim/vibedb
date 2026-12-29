@@ -597,26 +597,5 @@ func (s *stmt) applyVirtualCatalogOutputSchema(cols []query.OutputColumn) {
 	if s.tree != nil {
 		tree = s.tree.Select
 	}
-	isRoleTable := selectTargetsRoleCatalog(tree)
-	for i := range cols {
-		if cols[i].Representation != 0 || cols[i].Reduction != query.ReductionNone {
-			continue
-		}
-		name := cols[i].Header
-		if tree != nil && i < len(tree.Columns) {
-			if path := tree.Columns[i].Path; path != nil && len(path.Segments) > 0 {
-				if seg := path.Segments[len(path.Segments)-1]; !seg.IsIndex {
-					name = seg.Key
-				}
-			}
-		}
-		switch {
-		case isVirtualCatalogTextColumn(name):
-			cols[i].Representation = query.OutputSQLText
-		case isVirtualCatalogBoolColumn(name):
-			cols[i].Representation = query.OutputSQLBool
-		case isVirtualCatalogInt8Column(name, isRoleTable):
-			cols[i].Reduction = query.ReductionWindowInteger
-		}
-	}
+	ApplyVirtualPGCatalogOutputSchema(tree, cols)
 }

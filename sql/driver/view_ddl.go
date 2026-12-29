@@ -25,6 +25,13 @@ type preparedViewDDL struct {
 	analyze        *sqlast.AnalyzeStmt
 }
 
+func (c *conn) effectiveCatalogLocked() (*nameTable[*table], *nameTable[*viewMeta], *nameTable[*propertyGraphMeta]) {
+	if c.tx != nil && c.tx.ddl != nil {
+		return c.tx.effectiveTablesLocked(), c.tx.views, c.tx.effectivePropertyGraphsLocked()
+	}
+	return c.db.tables, c.db.catalog.Views, c.db.catalog.PropertyGraphs
+}
+
 func (c *conn) prepareViewDDL(
 	ctx context.Context,
 	source string,
@@ -40,12 +47,7 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		catalogTables := c.db.tables
-		catalogViews := c.db.catalog.Views
-		if c.tx != nil && c.tx.ddl != nil {
-			catalogTables = c.tx.effectiveTablesLocked()
-			catalogViews = c.tx.views
-		}
+		catalogTables, catalogViews, effGraphs := c.effectiveCatalogLocked()
 		if tree.CreateView.Materialized {
 			if tree.CreateView.IfNotExists {
 				if t, exists := catalogTables.find(tree.CreateView.Name); exists && t.meta.isMaterializedView() {
@@ -53,31 +55,12 @@ func (c *conn) prepareViewDDL(
 					return prepared, nil
 				}
 			}
-			_, err := buildViewMeta(
-				ctx, c.exec.Options.Cancel,
-				tree.CreateView.Name,
-				tree.CreateView.QuerySQL,
-				tree.CreateView.Columns,
-				catalogViews,
-				catalogTables,
-				tree.CreateView.QueryPos,
-			)
-			c.db.mu.RUnlock()
-			if err != nil {
-				return nil, err
-			}
-			return prepared, nil
-		}
-		if tree.CreateView.OrReplace {
+		} else if tree.CreateView.OrReplace {
 			if t, exists := catalogTables.find(tree.CreateView.Name); exists {
 				c.db.mu.RUnlock()
 				return nil, wrongCreateOrReplaceViewObjectType(
 					tree.CreateView.Name, tree.CreateView.Pos, t,
 				)
-			}
-			effGraphs := c.db.catalog.PropertyGraphs
-			if c.tx != nil && c.tx.ddl != nil {
-				effGraphs = c.tx.effectivePropertyGraphsLocked()
 			}
 			if _, isGraph := effGraphs.find(tree.CreateView.Name); isGraph {
 				c.db.mu.RUnlock()
@@ -105,18 +88,9 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		catalogTables := c.db.tables
-		catalogViews := c.db.catalog.Views
-		if c.tx != nil && c.tx.ddl != nil {
-			catalogTables = c.tx.effectiveTablesLocked()
-			catalogViews = c.tx.views
-		}
+		catalogTables, catalogViews, effGraphs := c.effectiveCatalogLocked()
 		_, viewExists := catalogViews.find(tree.DropView.Name)
 		tbl, tableExists := catalogTables.find(tree.DropView.Name)
-		effGraphs := c.db.catalog.PropertyGraphs
-		if c.tx != nil && c.tx.ddl != nil {
-			effGraphs = c.tx.effectivePropertyGraphsLocked()
-		}
 		_, graphExists := effGraphs.find(tree.DropView.Name)
 		c.db.mu.RUnlock()
 		if tree.DropView.Materialized {
@@ -157,12 +131,7 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		catalogTables := c.db.tables
-		catalogViews := c.db.catalog.Views
-		if c.tx != nil && c.tx.ddl != nil {
-			catalogTables = c.tx.effectiveTablesLocked()
-			catalogViews = c.tx.views
-		}
+		catalogTables, catalogViews, _ := c.effectiveCatalogLocked()
 		_, viewExists := catalogViews.find(tree.RefreshMaterializedView.Name)
 		tbl, tableExists := catalogTables.find(tree.RefreshMaterializedView.Name)
 		c.db.mu.RUnlock()
@@ -275,80 +244,35 @@ func (d *database) createViewLocked(
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
 	}
+	var oldMeta *viewMeta
+	replacing := false
 	if definition.OrReplace {
 		if t, exists := d.tables.find(name); exists {
 			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, t)
 		}
-		oldMeta, replacing := d.catalog.Views.find(name)
-		if !replacing {
-			if err := checkCatalogViewCount(d.catalog.Views.len() + 1); err != nil {
-				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
+		oldMeta, replacing = d.catalog.Views.find(name)
+	} else {
+		if _, exists := d.tables.find(name); exists {
+			return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
+		}
+		if _, exists := d.catalog.PropertyGraphs.find(name); exists {
+			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
+		}
+		if _, exists := d.catalog.Views.find(name); exists {
+			if definition.IfNotExists {
+				return result{}, nil
 			}
+			return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 		}
-		meta, err := buildViewMeta(
-			ctx, cancel, name, definition.QuerySQL, definition.Columns,
-			d.catalog.Views, d.tables,
-			definition.QueryPos,
-		)
-		if err != nil {
-			return nil, err
-		}
-		var updatedDependents []namedMetaEntry[*viewMeta]
-		if replacing {
-			updatedDependents, err = d.revalidateDependentViewsLocked(ctx, cancel, name, meta)
-			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
-				return nil, err
+	}
+	if !replacing {
+		if err := checkCatalogViewCount(d.catalog.Views.len() + 1); err != nil {
+			prefix := "CREATE VIEW"
+			if definition.OrReplace {
+				prefix = "CREATE OR REPLACE VIEW"
 			}
+			return nil, fmt.Errorf("vibedb: %s %q: %w", prefix, name, err)
 		}
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		previousPending := d.catalogWritePending
-		var savedStack [8]namedMetaEntry[*viewMeta]
-		saved := savedStack[:0]
-		if 1+len(updatedDependents) > len(savedStack) {
-			saved = make([]namedMetaEntry[*viewMeta], 0, 1+len(updatedDependents))
-		}
-		if oldMeta, existed := d.catalog.Views.find(name); existed {
-			saved = append(saved, namedMetaEntry[*viewMeta]{name: name, val: oldMeta})
-		}
-		d.catalog.Views.set(name, meta)
-		for _, dep := range updatedDependents {
-			saved = append(saved, namedMetaEntry[*viewMeta]{name: dep.name, val: d.catalog.Views.get(dep.name)})
-			d.catalog.Views.set(dep.name, dep.val)
-		}
-		published, err := d.persistCatalogLocked()
-		if err != nil {
-			if !published {
-				if !replacing {
-					d.catalog.Views.remove(name)
-				}
-				for _, sv := range saved {
-					d.catalog.Views.set(sv.name, sv.val)
-				}
-				d.catalogWritePending = previousPending
-			} else {
-				d.advanceLayoutEpochLocked()
-			}
-			return nil, err
-		}
-		d.advanceLayoutEpochLocked()
-		return result{}, nil
-	}
-	if _, exists := d.tables.find(name); exists {
-		return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
-	}
-	if _, exists := d.catalog.PropertyGraphs.find(name); exists {
-		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
-	}
-	if _, exists := d.catalog.Views.find(name); exists {
-		if definition.IfNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
-	}
-	if err := checkCatalogViewCount(d.catalog.Views.len() + 1); err != nil {
-		return nil, fmt.Errorf("vibedb: CREATE VIEW %q: %w", name, err)
 	}
 	meta, err := buildViewMeta(
 		ctx, cancel, name, definition.QuerySQL, definition.Columns,
@@ -358,15 +282,39 @@ func (d *database) createViewLocked(
 	if err != nil {
 		return nil, err
 	}
+	var updatedDependents []namedMetaEntry[*viewMeta]
+	if replacing {
+		updatedDependents, err = d.revalidateDependentViewsLocked(ctx, cancel, name, meta)
+		if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
+			return nil, err
+		}
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
 	previousPending := d.catalogWritePending
+	var savedStack [8]namedMetaEntry[*viewMeta]
+	saved := savedStack[:0]
+	if 1+len(updatedDependents) > len(savedStack) {
+		saved = make([]namedMetaEntry[*viewMeta], 0, 1+len(updatedDependents))
+	}
+	if replacing {
+		saved = append(saved, namedMetaEntry[*viewMeta]{name: name, val: oldMeta})
+	}
 	d.catalog.Views.set(name, meta)
+	for _, dep := range updatedDependents {
+		saved = append(saved, namedMetaEntry[*viewMeta]{name: dep.name, val: d.catalog.Views.get(dep.name)})
+		d.catalog.Views.set(dep.name, dep.val)
+	}
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
-			d.catalog.Views.remove(name)
+			if !replacing {
+				d.catalog.Views.remove(name)
+			}
+			for _, sv := range saved {
+				d.catalog.Views.set(sv.name, sv.val)
+			}
 			d.catalogWritePending = previousPending
 		} else {
 			d.advanceLayoutEpochLocked()

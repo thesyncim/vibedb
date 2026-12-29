@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -197,97 +195,9 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 	}
 
-	detachedOld := false
-	adoptedCandidate := false
-	if old.collection != nil {
-		if d.txnLog == nil {
-			return errors.Join(
-				errors.New("vibedb: database transaction log is not open"),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		if err := d.txnLog.DetachTable(old.collection); err != nil {
-			return errors.Join(
-				fmt.Errorf("vibedb: detach replaced table %q from transaction log: %w", name, err),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		detachedOld = true
-		if candidate.collection == nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-			return errors.Join(
-				errors.New("vibedb: replacement table has no durable table"),
-				adoptErr,
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-			return errors.Join(
-				fmt.Errorf("vibedb: attach replacement table %q to transaction log: %w", name, err),
-				adoptErr,
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		adoptedCandidate = true
-	}
-
-	oldMeta := d.catalog.Tables.get(name)
-	oldPath := d.tablePathForMeta(oldMeta)
-	previousPending := d.catalogWritePending
-	retiredBefore := len(d.retired)
-	d.catalog.Tables.set(name, meta)
-	d.tables.set(name, candidate)
-	d.retired = append(d.retired, retiredTable{
-		name:       name,
-		path:       oldPath,
-		journal:    durable.RecoveryJournalPath(oldPath),
-		file:       old.file,
-		collection: old.collection,
+	return d.swapTableIncarnationLocked(name, old, candidate, false, "replaced table", " (unpublished replacement)", func() {
+		d.primaryKeyRewrites.Add(1)
 	})
-	published, persistErr := d.persistCatalogLocked()
-	if persistErr != nil && !published {
-		d.catalog.Tables.set(name, oldMeta)
-		d.tables.set(name, old)
-		d.retired = d.retired[:retiredBefore]
-		d.catalogWritePending = previousPending
-		var candidateDetachErr error
-		if adoptedCandidate {
-			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
-		}
-		var oldAdoptErr error
-		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
-			if oldAdoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-		}
-		if candidateDetachErr != nil {
-			d.retired = append(d.retired, retiredTable{
-				name:       name + " (unpublished replacement)",
-				path:       d.tablePathForMeta(candidate.meta),
-				journal:    durable.RecoveryJournalPath(d.tablePathForMeta(candidate.meta)),
-				file:       candidate.file,
-				collection: candidate.collection,
-			})
-			candidate.file = nil
-			candidate.collection = nil
-			return errors.Join(persistErr, candidateDetachErr, oldAdoptErr)
-		}
-		return errors.Join(persistErr, oldAdoptErr, d.discardTableStorageLocked(name, candidate))
-	}
-	d.advanceLayoutEpochLocked()
-	d.primaryKeyRewrites.Add(1)
-	if persistErr != nil {
-		return persistErr
-	}
-	return d.settleDroppedTablesLocked()
 }
 
 func (d *database) buildRekeyedReplacementStorageLocked(
@@ -296,120 +206,30 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 	old *table,
 	candidate *table,
 ) error {
-	if err := d.ensureDataDir(); err != nil {
-		return err
-	}
-	path := d.tablePathForMeta(candidate.meta)
-	file, err := createPublishableTableTemp(
-		d.dataDir, "."+filepath.Base(path)+".tmp-",
-	)
-	if err != nil {
-		return err
-	}
-	tmpPath := file.Name()
-	collection, err := durable.Create(file, candidate.durableOptions())
+	var tape []vibejson.IndexEntry
 	// The replacement stays private until publishTableStorageLocked renames it
-	// into place, so its bounded batches need no per-batch barrier: they are
-	// deferred and ResumeSyncs fences the whole file once before publication.
-	if err == nil {
-		err = collection.DeferSyncs()
-	}
-	var copied uint64
-	if err == nil && old.collection != nil {
-		var snapshot *durable.Snapshot
-		snapshot, err = old.collection.Snapshot()
-		if err == nil {
-			batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
-			batchBytes := 0
-			var tape []vibejson.IndexEntry
-			flush := func() error {
-				if len(batch) == 0 {
-					return nil
+	// into place, so its bounded batches are deferred and fenced once.
+	return d.buildReplacementStorageCoreLocked(
+		ctx, old, candidate, true, true, "rekeyed SQL storage",
+		func(collection *durable.Table, _, document []byte) (string, []byte, error) {
+			if candidate.schema != nil {
+				if valErr := validateDocument(candidate.schema, document, collection.MaxDocumentBytes(), &tape); valErr != nil {
+					return "", nil, valErr
 				}
-				if candidate.isColumnar() {
-					if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
-						return putErr
-					}
-				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
-					for i := range batch {
-						if putErr := write.Put([]byte(batch[i].key), batch[i].document); putErr != nil {
-							return putErr
-						}
-					}
-					return nil
-				}); updateErr != nil {
-					return updateErr
-				}
-				for i := range batch {
-					batch[i] = seedDocument{}
-				}
-				batch = batch[:0]
-				batchBytes = 0
-				return nil
 			}
-			err = old.rangeSnapshotRaw(snapshot, collection.MaxKeyBytes(), func(_, document []byte) error {
-				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
-					return checkpointErr
-				}
-				if candidate.schema != nil {
-					if valErr := validateDocument(candidate.schema, document, collection.MaxDocumentBytes(), &tape); valErr != nil {
-						return valErr
-					}
-				}
-				newKey, keyErr := candidate.documentKey(document, collection.MaxKeyBytes())
-				if keyErr != nil {
-					return keyErr
-				}
-				copied++
-				docCopy := append([]byte(nil), document...)
-				entryBytes := len(newKey) + len(docCopy)
-				if entryBytes > collection.MaxBatchBytes() {
-					return durable.ErrBatchTooLarge
-				}
-				if len(batch) == collection.MaxBatchDocuments() ||
-					batchBytes > collection.MaxBatchBytes()-entryBytes {
-					if flushErr := flush(); flushErr != nil {
-						return flushErr
-					}
-				}
-				batch = append(batch, seedDocument{key: newKey, document: docCopy})
-				batchBytes += entryBytes
-				return nil
-			})
-			if err == nil {
-				err = flush()
+			newKey, keyErr := candidate.documentKey(document, collection.MaxKeyBytes())
+			if keyErr != nil {
+				return "", nil, keyErr
 			}
-			if closeErr := snapshot.Close(); closeErr != nil {
-				err = errors.Join(err, closeErr)
+			return newKey, append([]byte(nil), document...), nil
+		},
+		func(collection *durable.Table, copied uint64) error {
+			// A repeated new key overwrites its earlier row, so the replacement
+			// holds fewer rows than were copied exactly when the new key is not unique.
+			if collection.Len() != copied {
+				return fmt.Errorf("%w: table %q contains duplicate primary key values", ErrDuplicatePrimaryKey, name)
 			}
-		}
-	}
-	// A repeated new key overwrites its earlier row, so the replacement holds
-	// fewer rows than were copied exactly when the new key is not unique. This
-	// costs no per-row memory, unlike a set of every key seen.
-	if err == nil && collection.Len() != copied {
-		err = fmt.Errorf("%w: table %q contains duplicate primary key values", ErrDuplicatePrimaryKey, name)
-	}
-	if err == nil {
-		err = collection.ResumeSyncs()
-	}
-	if err != nil {
-		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
-	}
-	if _, statErr := os.Lstat(path); statErr == nil || !os.IsNotExist(statErr) {
-		if statErr == nil {
-			statErr = errors.New("storage identity path already exists")
-		}
-		return errors.Join(statErr, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
-	}
-	file, collection, err = d.publishTableStorageLocked(
-		tmpPath, path, file, collection, candidate.durableOptions(),
+			return nil
+		},
 	)
-	if err != nil {
-		return fmt.Errorf("vibedb: publish rekeyed SQL storage: %w", err)
-	}
-	candidate.file = file
-	candidate.collection = collection
-	candidate.meta.Materialized = true
-	return nil
 }

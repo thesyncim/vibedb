@@ -235,27 +235,65 @@ func ApplyDropRole(cur RBACCatalogSnapshot, s *sqlast.DropRoleStmt, activeRole s
 	return next, true, nil
 }
 
+func rbacRoleMap(roles []RBACRole) *bytemap.Table[*RBACRole] {
+	m := bytemap.NewTable[*RBACRole](len(roles))
+	for i := range roles {
+		m.Put(byteview.Bytes(roles[i].Name), &roles[i])
+	}
+	return m
+}
+
+func validateRBACRoleRefs(roleMap *bytemap.Table[*RBACRole], roles, grantees []string) error {
+	for _, parent := range roles {
+		if !roleMap.Has(byteview.Bytes(parent)) {
+			return fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
+		}
+	}
+	for _, grantee := range grantees {
+		if !roleMap.Has(byteview.Bytes(grantee)) {
+			return fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
+		}
+	}
+	return nil
+}
+
+func validateRBACPrivilegeRefs(roleMap *bytemap.Table[*RBACRole], objKind RBACObjectKind, objects, grantees []string, v RBACObjectValidator) error {
+	for _, obj := range objects {
+		if err := validateRBACTargetObject(objKind, obj, v); err != nil {
+			return err
+		}
+	}
+	for _, grantee := range grantees {
+		if grantee != sqlast.PublicRole && !roleMap.Has(byteview.Bytes(grantee)) {
+			return fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
+		}
+	}
+	return nil
+}
+
+func finalizeRBACMutation(cur, next RBACCatalogSnapshot, changed bool) (RBACCatalogSnapshot, bool, error) {
+	if !changed {
+		return cur, false, nil
+	}
+	next.Generation = cur.Generation + 1
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		return cur, false, err
+	}
+	return next, true, nil
+}
+
 // ApplyGrant applies either role membership GRANT or object privilege GRANT to cur.
 func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValidator) (RBACCatalogSnapshot, bool, error) {
 	if s == nil {
 		return cur, false, errors.New("vibedb: internal GRANT statement is nil")
 	}
 	next := cur.Clone()
-	roleMap := bytemap.NewTable[*RBACRole](len(next.Roles))
-	for i := range next.Roles {
-		roleMap.Put(byteview.Bytes(next.Roles[i].Name), &next.Roles[i])
-	}
+	roleMap := rbacRoleMap(next.Roles)
 
 	if s.IsRoleGrant {
-		for _, parent := range s.Roles {
-			if !roleMap.Has(byteview.Bytes(parent)) {
-				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
-			}
-		}
-		for _, grantee := range s.Grantees {
-			if !roleMap.Has(byteview.Bytes(grantee)) {
-				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
-			}
+		if err := validateRBACRoleRefs(roleMap, s.Roles, s.Grantees); err != nil {
+			return cur, false, err
 		}
 		visited := bytemap.NewSet(len(next.Roles))
 		var stack []string
@@ -280,35 +318,20 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 				}
 			}
 		}
-		if !changed {
-			return cur, false, nil
-		}
-		for _, grantee := range s.Grantees {
-			visited.Reset()
-			if rbacRoleHasAncestor(roleMap, visited, &stack, grantee, grantee) {
-				return cur, false, fmt.Errorf("%w: role membership cycle detected for %q", ErrRoleCycle, grantee)
+		if changed {
+			for _, grantee := range s.Grantees {
+				visited.Reset()
+				if rbacRoleHasAncestor(roleMap, visited, &stack, grantee, grantee) {
+					return cur, false, fmt.Errorf("%w: role membership cycle detected for %q", ErrRoleCycle, grantee)
+				}
 			}
 		}
-		next.Generation = cur.Generation + 1
-		next.Normalize()
-		if err := next.Validate(); err != nil {
-			return cur, false, err
-		}
-		return next, true, nil
+		return finalizeRBACMutation(cur, next, changed)
 	}
 
 	objKind := RBACObjectKindFromAST(s.ObjectType)
-	for _, obj := range s.Objects {
-		if err := validateRBACTargetObject(objKind, obj, v); err != nil {
-			return cur, false, err
-		}
-	}
-	for _, grantee := range s.Grantees {
-		if grantee != sqlast.PublicRole {
-			if !roleMap.Has(byteview.Bytes(grantee)) {
-				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
-			}
-		}
+	if err := validateRBACPrivilegeRefs(roleMap, objKind, s.Objects, s.Grantees, v); err != nil {
+		return cur, false, err
 	}
 	addMask := uint8(s.Privileges)
 	changed := false
@@ -319,8 +342,7 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 				g := &next.Grants[i]
 				if g.Grantee == grantee && g.ObjectKind == objKind && g.ObjectName == obj {
 					found = true
-					updated := g.Privileges | addMask
-					if updated != g.Privileges {
+					if updated := g.Privileges | addMask; updated != g.Privileges {
 						g.Privileges = updated
 						changed = true
 					}
@@ -338,15 +360,7 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 			}
 		}
 	}
-	if !changed {
-		return cur, false, nil
-	}
-	next.Generation = cur.Generation + 1
-	next.Normalize()
-	if err := next.Validate(); err != nil {
-		return cur, false, err
-	}
-	return next, true, nil
+	return finalizeRBACMutation(cur, next, changed)
 }
 
 // ApplyRevoke applies either role membership REVOKE or object privilege REVOKE to cur.
@@ -355,21 +369,11 @@ func ApplyRevoke(cur RBACCatalogSnapshot, s *sqlast.RevokeStmt, v RBACObjectVali
 		return cur, false, errors.New("vibedb: internal REVOKE statement is nil")
 	}
 	next := cur.Clone()
-	roleMap := bytemap.NewTable[*RBACRole](len(next.Roles))
-	for i := range next.Roles {
-		roleMap.Put(byteview.Bytes(next.Roles[i].Name), &next.Roles[i])
-	}
+	roleMap := rbacRoleMap(next.Roles)
 
 	if s.IsRoleRevoke {
-		for _, parent := range s.Roles {
-			if !roleMap.Has(byteview.Bytes(parent)) {
-				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
-			}
-		}
-		for _, grantee := range s.Grantees {
-			if !roleMap.Has(byteview.Bytes(grantee)) {
-				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
-			}
+		if err := validateRBACRoleRefs(roleMap, s.Roles, s.Grantees); err != nil {
+			return cur, false, err
 		}
 		changed := false
 		for _, grantee := range s.Grantees {
@@ -381,29 +385,12 @@ func ApplyRevoke(cur RBACCatalogSnapshot, s *sqlast.RevokeStmt, v RBACObjectVali
 				}
 			}
 		}
-		if !changed {
-			return cur, false, nil
-		}
-		next.Generation = cur.Generation + 1
-		next.Normalize()
-		if err := next.Validate(); err != nil {
-			return cur, false, err
-		}
-		return next, true, nil
+		return finalizeRBACMutation(cur, next, changed)
 	}
 
 	objKind := RBACObjectKindFromAST(s.ObjectType)
-	for _, obj := range s.Objects {
-		if err := validateRBACTargetObject(objKind, obj, v); err != nil {
-			return cur, false, err
-		}
-	}
-	for _, grantee := range s.Grantees {
-		if grantee != sqlast.PublicRole {
-			if !roleMap.Has(byteview.Bytes(grantee)) {
-				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
-			}
-		}
+	if err := validateRBACPrivilegeRefs(roleMap, objKind, s.Objects, s.Grantees, v); err != nil {
+		return cur, false, err
 	}
 	clearMask := uint8(s.Privileges)
 	changed := false

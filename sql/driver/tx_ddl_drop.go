@@ -31,6 +31,45 @@ func (t *tx) firstReferencingShadowFK(name string, excludeSelf bool) (string, st
 	return bestTable, bestFK
 }
 
+func (t *tx) rewriteReferencingShadowFKsLocked(
+	ctx context.Context,
+	ddl *txDDLState,
+	targetTable string,
+	rewrite func([]foreignKeyMeta) []foreignKeyMeta,
+) error {
+	var fkChildTables []string
+	t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
+		if otherName == targetTable || otherTbl.meta == nil || len(otherTbl.meta.ForeignKeys) == 0 {
+			return true
+		}
+		for _, fk := range otherTbl.meta.ForeignKeys {
+			if fk.RefTable == targetTable {
+				fkChildTables = append(fkChildTables, otherName)
+				return true
+			}
+		}
+		return true
+	})
+	slices.Sort(fkChildTables)
+	for _, otherName := range fkChildTables {
+		otherState, err := t.ensureShadowTableMaterializedLocked(ctx, otherName)
+		if err != nil {
+			return err
+		}
+		t.recordBaseTableLocked(otherName)
+		cloned := otherState.incarnation.cloneShadow()
+		cloned.meta.ForeignKeys = rewrite(cloned.meta.ForeignKeys)
+		otherState.incarnation = cloned
+		info, ok := ddl.tableInfo(otherName)
+		if !ok {
+			info = txShadowTableMeta{originName: otherName}
+		}
+		info.altered = true
+		ddl.setTableInfo(otherName, info)
+	}
+	return nil
+}
+
 func (t *tx) stageDropTable(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -108,35 +147,10 @@ func (t *tx) stageDropTable(
 			t.ensurePropertyGraphsClonedLocked().remove(gName)
 			ddl.markGraphDropped(gName)
 		}
-		var fkChildTables []string
-		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
-			if otherName == name || otherTbl.meta == nil || len(otherTbl.meta.ForeignKeys) == 0 {
-				return true
-			}
-			for _, fk := range otherTbl.meta.ForeignKeys {
-				if fk.RefTable == name {
-					fkChildTables = append(fkChildTables, otherName)
-					return true
-				}
-			}
-			return true
-		})
-		slices.Sort(fkChildTables)
-		for _, otherName := range fkChildTables {
-			otherState, err := t.ensureShadowTableMaterializedLocked(ctx, otherName)
-			if err != nil {
-				return nil, err
-			}
-			t.recordBaseTableLocked(otherName)
-			cloned := otherState.incarnation.cloneShadow()
-			cloned.meta.ForeignKeys = withoutReferencingFKs(cloned.meta.ForeignKeys, name)
-			otherState.incarnation = cloned
-			info, ok := ddl.tableInfo(otherName)
-			if !ok {
-				info = txShadowTableMeta{originName: otherName}
-			}
-			info.altered = true
-			ddl.setTableInfo(otherName, info)
+		if err := t.rewriteReferencingShadowFKsLocked(ctx, ddl, name, func(fks []foreignKeyMeta) []foreignKeyMeta {
+			return withoutReferencingFKs(fks, name)
+		}); err != nil {
+			return nil, err
 		}
 	}
 

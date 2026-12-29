@@ -12,16 +12,7 @@ import (
 func (a *ReplicatedApply) RouteGateRead(
 	minimumApplied uint64,
 ) (replicatedstate.RouteGateReadResult, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.RouteGateReadResult{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.RouteGateReadResult{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.RouteGateReadResult{}, err
-	}
-	return a.machine.RouteGateRead(minimumApplied)
+	return replicatedApplyRead(a, false, func() (replicatedstate.RouteGateReadResult, error) {
+		return a.machine.RouteGateRead(minimumApplied)
+	})
 }
