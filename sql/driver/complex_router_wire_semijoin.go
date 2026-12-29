@@ -40,24 +40,6 @@ type semiJoinVal struct {
 	b    bool
 }
 
-func compareSemiJoinNumeric(a, b semiJoinVal) int {
-	if a.kind == sjInt64 && b.kind == sjInt64 {
-		return cmp.Compare(a.i, b.i)
-	}
-	var af, bf float64
-	if a.kind == sjInt64 {
-		af = float64(a.i)
-	} else {
-		af = a.f
-	}
-	if b.kind == sjInt64 {
-		bf = float64(b.i)
-	} else {
-		bf = b.f
-	}
-	return cmp.Compare(af, bf)
-}
-
 func cmpNulls(aNull, bNull, nullsFirst bool) int {
 	if aNull && bNull {
 		return 0
@@ -93,7 +75,14 @@ func compareSemiJoinOrder(a, b semiJoinVal, desc, nullsFirst bool) int {
 	case a.kind == sjInt64 && b.kind == sjInt64:
 		c = cmp.Compare(a.i, b.i)
 	case (a.kind == sjInt64 || a.kind == sjFloat64) && (b.kind == sjInt64 || b.kind == sjFloat64):
-		c = compareSemiJoinNumeric(a, b)
+		af, bf := a.f, b.f
+		if a.kind == sjInt64 {
+			af = float64(a.i)
+		}
+		if b.kind == sjInt64 {
+			bf = float64(b.i)
+		}
+		c = cmp.Compare(af, bf)
 	case a.kind == sjString && b.kind == sjString:
 		c = strings.Compare(a.s, b.s)
 	case a.kind == sjBool && b.kind == sjBool:
@@ -388,20 +377,13 @@ func matchSemiJoinFTSTopKPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) 
 	if len(sel.OrderBy) < 1 || len(sel.OrderBy) > 2 {
 		return p, false
 	}
-	if sel.Limit.Kind != sqlast.OperandNumber {
-		return p, false
-	}
-	lim, err := strconv.Atoi(sel.Limit.Text)
-	if err != nil || lim < 0 {
+	lim, ok := parseNonNegOperandInt(sel.Limit)
+	if !ok {
 		return p, false
 	}
 	off := 0
 	if sel.Offset != nil {
-		if sel.Offset.Kind != sqlast.OperandNumber {
-			return p, false
-		}
-		off, err = strconv.Atoi(sel.Offset.Text)
-		if err != nil || off < 0 {
+		if off, ok = parseNonNegOperandInt(sel.Offset); !ok {
 			return p, false
 		}
 	}
@@ -445,29 +427,21 @@ func matchSemiJoinFTSTopKPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) 
 	for _, term := range flattenAndExprs(sel.Where, nil) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
-			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil || term.Subquery != nil || sj.scopeCol != "" {
+			if sj.scopeCol != "" {
 				return p, false
 			}
-			col, ok := simpleColumnName(term.Path)
+			col, val, ok := matchSemiJoinLiteralEq(term)
 			if !ok {
-				return p, false
-			}
-			val, ok := operandToSemiJoinVal(term.Value)
-			if !ok || (val.kind != sjInt64 && val.kind != sjFloat64 && val.kind != sjString) {
 				return p, false
 			}
 			sj.scopeCol = col
 			sj.scopeVal = val
 
 		case sqlast.ExprIsNull:
-			if term.Negated || sj.delCol != "" {
+			var ok bool
+			if sj.delCol, ok = matchSemiJoinIsNullCol(term, sj.delCol); !ok {
 				return p, false
 			}
-			col, ok := simpleColumnName(term.Path)
-			if !ok {
-				return p, false
-			}
-			sj.delCol = col
 
 		case sqlast.ExprScalarTruth:
 			if term.Negated || sj.tsPlan != nil {
@@ -576,23 +550,19 @@ func matchSemiJoinFTSExists(sub *sqlast.SelectStmt, sj *semiJoinFTSPlan) bool {
 			if hasKey {
 				return false
 			}
-			val, ok := operandToSemiJoinVal(term.Value)
-			if !ok || (val.kind != sjInt64 && val.kind != sjFloat64 && val.kind != sjString) {
+			mcol, val, ok := matchSemiJoinLiteralEq(term)
+			if !ok {
 				return false
 			}
-			sj.memberKey = col
+			sj.memberKey = mcol
 			sj.memberVal = val
 			hasKey = true
 
 		case sqlast.ExprIsNull:
-			if term.Negated || sj.memberDel != "" {
+			var ok bool
+			if sj.memberDel, ok = matchSemiJoinIsNullCol(term, sj.memberDel); !ok {
 				return false
 			}
-			col, ok := simpleColumnName(term.Path)
-			if !ok {
-				return false
-			}
-			sj.memberDel = col
 
 		default:
 			return false
@@ -601,44 +571,58 @@ func matchSemiJoinFTSExists(sub *sqlast.SelectStmt, sj *semiJoinFTSPlan) bool {
 	return hasScope && hasJoin && hasKey
 }
 
+func matchSemiJoinIsNullCol(term *sqlast.Expr, current string) (string, bool) {
+	if term.Negated || current != "" {
+		return "", false
+	}
+	return simpleColumnName(term.Path)
+}
+
+func matchSemiJoinLiteralEq(term *sqlast.Expr) (string, semiJoinVal, bool) {
+	if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil || term.Subquery != nil {
+		return "", semiJoinVal{}, false
+	}
+	col, ok := simpleColumnName(term.Path)
+	if !ok {
+		return "", semiJoinVal{}, false
+	}
+	val, ok := operandToSemiJoinVal(term.Value)
+	if !ok || (val.kind != sjInt64 && val.kind != sjFloat64 && val.kind != sjString) {
+		return "", semiJoinVal{}, false
+	}
+	return col, val, true
+}
+
 func (sj *semiJoinFTSPlan) compilePointers() bool {
-	var err error
-	if sj.pScopePtr, err = vibejson.CompilePointer("/" + sj.scopeCol); err != nil {
-		return false
-	}
-	if sj.pJoinPtr, err = vibejson.CompilePointer("/" + sj.parentJoin); err != nil {
-		return false
-	}
-	if sj.delCol != "" {
-		if sj.pDelPtr, err = vibejson.CompilePointer("/" + sj.delCol); err != nil {
+	compile := func(col string, dst *vibejson.CompiledPointer) bool {
+		if col == "" {
+			return true
+		}
+		ptr, err := vibejson.CompilePointer("/" + col)
+		if err != nil {
 			return false
 		}
+		*dst = ptr
+		return true
 	}
-	if sj.pTSVPtr, err = vibejson.CompilePointer("/" + sj.tsvCol); err != nil {
+	if !compile(sj.scopeCol, &sj.pScopePtr) ||
+		!compile(sj.parentJoin, &sj.pJoinPtr) ||
+		!compile(sj.delCol, &sj.pDelPtr) ||
+		!compile(sj.tsvCol, &sj.pTSVPtr) ||
+		!compile(sj.scopeCol, &sj.mScopePtr) ||
+		!compile(sj.memberJoin, &sj.mJoinPtr) ||
+		!compile(sj.memberKey, &sj.mKeyPtr) ||
+		!compile(sj.memberDel, &sj.mDelPtr) {
 		return false
 	}
 	for i := range sj.ordCount {
-		if sj.pOrdPtr[i], err = vibejson.CompilePointer("/" + sj.ord[i].col); err != nil {
+		if !compile(sj.ord[i].col, &sj.pOrdPtr[i]) {
 			return false
 		}
 	}
 	sj.pOutPtr = make([]vibejson.CompiledPointer, len(sj.outCols))
 	for i, c := range sj.outCols {
-		if sj.pOutPtr[i], err = vibejson.CompilePointer("/" + c); err != nil {
-			return false
-		}
-	}
-	if sj.mScopePtr, err = vibejson.CompilePointer("/" + sj.scopeCol); err != nil {
-		return false
-	}
-	if sj.mJoinPtr, err = vibejson.CompilePointer("/" + sj.memberJoin); err != nil {
-		return false
-	}
-	if sj.mKeyPtr, err = vibejson.CompilePointer("/" + sj.memberKey); err != nil {
-		return false
-	}
-	if sj.memberDel != "" {
-		if sj.mDelPtr, err = vibejson.CompilePointer("/" + sj.memberDel); err != nil {
+		if !compile(c, &sj.pOutPtr[i]) {
 			return false
 		}
 	}

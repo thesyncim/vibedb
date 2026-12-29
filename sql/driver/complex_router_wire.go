@@ -199,28 +199,12 @@ func appendComplexKeyPartArg(dst []byte, v any) ([]byte, bool) {
 			return dst, false
 		}
 		return appendComplexCanonicalIntNumber(dst, string(*x))
-	case string:
-		if len(x) > cap(dst)-len(dst) {
-			return dst, false
-		}
-		return append(dst, x...), true
-	case *string:
-		if x == nil || len(*x) > cap(dst)-len(dst) {
-			return dst, false
-		}
-		return append(dst, (*x)...), true
-	case []byte:
-		if len(x) > cap(dst)-len(dst) {
-			return dst, false
-		}
-		return append(dst, x...), true
-	case *[]byte:
-		if x == nil || len(*x) > cap(dst)-len(dst) {
-			return dst, false
-		}
-		return append(dst, (*x)...), true
 	default:
-		return dst, false
+		s, ok := extractComplexStringArg(v)
+		if !ok || len(s) > cap(dst)-len(dst) {
+			return dst, false
+		}
+		return append(dst, s...), true
 	}
 }
 
@@ -362,6 +346,16 @@ func resolveComplexTSVKey(dst, scope []byte, args []any, cfgIdx, termIdx int, co
 	return append(out, constTerm...), true
 }
 
+func resolveComplexIntArg(args []any, paramIdx, fallback int) (int, bool) {
+	if paramIdx < 0 {
+		return fallback, true
+	}
+	if paramIdx >= len(args) {
+		return 0, false
+	}
+	return asComplexNonNegInt(args[paramIdx])
+}
+
 func (plan *complexRouterPlan) resolveArgs(args []any, ra *resolvedComplexArgs) bool {
 	if plan.scopeParamIdx >= 0 {
 		if plan.scopeParamIdx >= len(args) {
@@ -379,36 +373,15 @@ func (plan *complexRouterPlan) resolveArgs(args []any, ra *resolvedComplexArgs) 
 		ra.scope = append(ra.scopeBuf[:0], plan.scopeVal...)
 	}
 
-	if plan.limitParamIdx >= 0 {
-		if plan.limitParamIdx >= len(args) {
-			return false
-		}
-		lim, ok := asComplexNonNegInt(args[plan.limitParamIdx])
-		if !ok {
-			return false
-		}
-		ra.limit = lim
-	} else {
-		ra.limit = plan.limit
+	var ok bool
+	if ra.limit, ok = resolveComplexIntArg(args, plan.limitParamIdx, plan.limit); !ok {
+		return false
 	}
-	if plan.offsetParamIdx >= 0 {
-		if plan.offsetParamIdx >= len(args) {
-			return false
-		}
-		off, ok := asComplexNonNegInt(args[plan.offsetParamIdx])
-		if !ok {
-			return false
-		}
-		ra.offset = off
-	} else {
-		ra.offset = plan.offset
+	if ra.offset, ok = resolveComplexIntArg(args, plan.offsetParamIdx, plan.offset); !ok {
+		return false
 	}
 	if plan.latLimitParamIdx >= 0 {
-		if plan.latLimitParamIdx >= len(args) {
-			return false
-		}
-		v, ok := asComplexNonNegInt(args[plan.latLimitParamIdx])
-		if !ok || v != 1 {
+		if v, ok := resolveComplexIntArg(args, plan.latLimitParamIdx, 0); !ok || v != 1 {
 			return false
 		}
 	}
@@ -524,12 +497,6 @@ func appendComplexPairKey(dst []byte, a, b string) []byte {
 	return append(dst, b...)
 }
 
-func appendComplexPairKeyBytes(dst []byte, a string, b []byte) []byte {
-	dst = append(dst[:0], a...)
-	dst = append(dst, 0)
-	return append(dst, b...)
-}
-
 func (p *complexRouterPlan) populateMemberKeys() {
 	if len(p.memberVals) == 0 {
 		return
@@ -548,6 +515,21 @@ type complexDBCache struct {
 }
 
 var complexDBCaches sync.Map // *database -> *complexDBCache
+
+func (t *table) isComplexRouterSource() bool {
+	return t != nil && t.collection != nil && t.meta != nil && !t.meta.isMaterializedView()
+}
+
+func (t *table) complexToken(name string) complexTableToken {
+	return complexTableToken{name: name, schemaRev: t.schemaRev, pos: t.collection.ImagePosition(), rowCount: t.collection.Len()}
+}
+
+func (cache *complexDBCache) acquireRowSlot() *complexRouterRows {
+	if rows := cache.rowSlot.Swap(nil); rows != nil {
+		return rows
+	}
+	return &complexRouterRows{cache: cache}
+}
 
 func (db *database) complexCache() *complexDBCache {
 	if v, ok := complexDBCaches.Load(db); ok {

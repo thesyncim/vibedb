@@ -49,34 +49,15 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 	for _, term := range terms {
 		switch term.Kind {
 		case sqlast.ExprCompare:
-			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil || term.Subquery != nil {
-				return p, false
-			}
-			col, ok := simplePathKey(term.Path)
-			if !ok || p.scopeCol != "" {
-				return p, false
-			}
-			switch term.Value.Kind {
-			case sqlast.OperandNumber, sqlast.OperandString:
-				p.scopeCol = col
-				p.scopeVal = term.Value.Text
-			case sqlast.OperandParam:
-				p.scopeCol = col
-				p.scopeParamIdx = base + term.Value.Ordinal
-				p.hasParams = true
-			default:
+			if !matchComplexScopeTerm(term, &p, base) {
 				return p, false
 			}
 
 		case sqlast.ExprIsNull:
-			if term.Negated {
+			var ok bool
+			if p.delCol, ok = matchIsNullCol(term, p.delCol); !ok {
 				return p, false
 			}
-			col, ok := simplePathKey(term.Path)
-			if !ok || p.delCol != "" {
-				return p, false
-			}
-			p.delCol = col
 
 		case sqlast.ExprScalarTruth:
 			if col, ok := matchDriverIsNotTrue(term); ok {
@@ -173,35 +154,40 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 	return p, true
 }
 
+func parseNonNegOperandInt(op *sqlast.Operand) (int, bool) {
+	if op == nil || op.Kind != sqlast.OperandNumber {
+		return 0, false
+	}
+	n, err := strconv.Atoi(op.Text)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func matchComplexBoundArg(op *sqlast.Operand, paramBase int, p *complexRouterPlan) (val, paramIdx int, ok bool) {
+	switch op.Kind {
+	case sqlast.OperandNumber:
+		n, ok := parseNonNegOperandInt(op)
+		return n, -1, ok
+	case sqlast.OperandParam:
+		p.hasParams = true
+		return 0, paramBase + op.Ordinal, true
+	default:
+		return 0, -1, false
+	}
+}
+
 func matchGreatestOrderLimit(sel *sqlast.SelectStmt, p *complexRouterPlan, paramBase int) bool {
 	if sel.Limit == nil || sel.FetchWithTies() {
 		return false
 	}
-	switch sel.Limit.Kind {
-	case sqlast.OperandNumber:
-		lim, err := strconv.Atoi(sel.Limit.Text)
-		if err != nil || lim < 0 {
-			return false
-		}
-		p.limit = lim
-	case sqlast.OperandParam:
-		p.limitParamIdx = paramBase + sel.Limit.Ordinal
-		p.hasParams = true
-	default:
+	var ok bool
+	if p.limit, p.limitParamIdx, ok = matchComplexBoundArg(sel.Limit, paramBase, p); !ok {
 		return false
 	}
 	if sel.Offset != nil {
-		switch sel.Offset.Kind {
-		case sqlast.OperandNumber:
-			off, err := strconv.Atoi(sel.Offset.Text)
-			if err != nil || off < 0 {
-				return false
-			}
-			p.offset = off
-		case sqlast.OperandParam:
-			p.offsetParamIdx = paramBase + sel.Offset.Ordinal
-			p.hasParams = true
-		default:
+		if p.offset, p.offsetParamIdx, ok = matchComplexBoundArg(sel.Offset, paramBase, p); !ok {
 			return false
 		}
 	}
@@ -274,16 +260,7 @@ func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan, pare
 				return false
 			}
 			if term.RightPath != nil {
-				outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath)
-				if !bound {
-					return false
-				}
-				switch {
-				case col == p.scopeCol && outerCol == p.scopeCol:
-					hasScope = true
-				case col == p.pkCol && outerCol == p.pkCol:
-					hasPK = true
-				default:
+				if !matchComplexCorrPair(sub, term, p, &hasScope, &hasPK) {
 					return false
 				}
 				continue
@@ -308,14 +285,10 @@ func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan, pare
 			}
 
 		case sqlast.ExprIsNull:
-			if term.Negated {
+			var ok bool
+			if p.memberDelCol, ok = matchIsNullCol(term, p.memberDelCol); !ok {
 				return false
 			}
-			col, ok := simplePathKey(term.Path)
-			if !ok || (p.memberDelCol != "" && p.memberDelCol != col) {
-				return false
-			}
-			p.memberDelCol = col
 
 		default:
 			return false
@@ -385,22 +358,7 @@ func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan, parentBase int
 	for _, term := range flattenAndExprs(sub.Where, subTermBuf[:0]) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
-			if term.Op != sqlast.OpEq || term.Negated || term.RightPath == nil {
-				return false
-			}
-			col, ok := simplePathKey(term.Path)
-			if !ok {
-				return false
-			}
-			outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath)
-			if !bound {
-				return false
-			}
-			if col == p.scopeCol && outerCol == p.scopeCol {
-				hasScope = true
-			} else if col == p.pkCol && outerCol == p.pkCol {
-				hasPK = true
-			} else {
+			if term.RightPath == nil || !matchComplexCorrPair(sub, term, p, &hasScope, &hasPK) {
 				return false
 			}
 
@@ -493,33 +451,14 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 	for _, term := range flattenAndExprs(innerCTE.Where, cteTermBuf[:0]) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
-			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil {
-				return p, false
-			}
-			col, ok := simplePathKey(term.Path)
-			if !ok || p.scopeCol != "" {
-				return p, false
-			}
-			switch term.Value.Kind {
-			case sqlast.OperandNumber, sqlast.OperandString:
-				p.scopeCol = col
-				p.scopeVal = term.Value.Text
-			case sqlast.OperandParam:
-				p.scopeCol = col
-				p.scopeParamIdx = cteBase + term.Value.Ordinal
-				p.hasParams = true
-			default:
+			if !matchComplexScopeTerm(term, &p, cteBase) {
 				return p, false
 			}
 		case sqlast.ExprIsNull:
-			if term.Negated {
+			var ok bool
+			if p.delCol, ok = matchIsNullCol(term, ""); !ok {
 				return p, false
 			}
-			col, ok := simplePathKey(term.Path)
-			if !ok {
-				return p, false
-			}
-			p.delCol = col
 		case sqlast.ExprExists:
 			if term.Negated || hasExists || !matchChildExistsSubquery(term.Subquery, &p, cteBase) {
 				return p, false
@@ -671,6 +610,64 @@ func simplePathKey(p *sqlast.PathExpr) (string, bool) {
 		return "", false
 	}
 	return p.Segments[0].Key, true
+}
+
+func matchIsNullCol(term *sqlast.Expr, current string) (string, bool) {
+	if term.Negated {
+		return "", false
+	}
+	col, ok := simplePathKey(term.Path)
+	if !ok || (current != "" && current != col) {
+		return "", false
+	}
+	return col, true
+}
+
+func matchComplexScopeTerm(term *sqlast.Expr, p *complexRouterPlan, paramBase int) bool {
+	if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil || term.Subquery != nil || p.scopeCol != "" {
+		return false
+	}
+	col, ok := simplePathKey(term.Path)
+	if !ok {
+		return false
+	}
+	switch term.Value.Kind {
+	case sqlast.OperandNumber, sqlast.OperandString:
+		p.scopeCol = col
+		p.scopeVal = term.Value.Text
+		return true
+	case sqlast.OperandParam:
+		p.scopeCol = col
+		p.scopeParamIdx = paramBase + term.Value.Ordinal
+		p.hasParams = true
+		return true
+	default:
+		return false
+	}
+}
+
+func matchComplexCorrPair(sub *sqlast.SelectStmt, term *sqlast.Expr, p *complexRouterPlan, hasScope, hasPK *bool) bool {
+	if term.Op != sqlast.OpEq || term.Negated || term.Subquery != nil {
+		return false
+	}
+	col, ok := simplePathKey(term.Path)
+	if !ok {
+		return false
+	}
+	outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath)
+	if !bound {
+		return false
+	}
+	switch {
+	case col == p.scopeCol && outerCol == p.scopeCol:
+		*hasScope = true
+		return true
+	case col == p.pkCol && outerCol == p.pkCol:
+		*hasPK = true
+		return true
+	default:
+		return false
+	}
 }
 
 func lookupCorrKey(spec *sqlast.CorrelationSpec, rp *sqlast.PathExpr) (string, bool) {
