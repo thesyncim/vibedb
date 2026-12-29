@@ -6,12 +6,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/resourceguard"
-	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
@@ -458,10 +459,91 @@ func asPGError(err error) *pgError {
 	return asPGErrorAcyclic(err)
 }
 
+// ErrorMapper maps a domain-specific error into a PostgreSQL SQLSTATE code and
+// message. Returning ok == false leaves classification to the remaining rules.
+type ErrorMapper func(error) (sqlstate, message string, ok bool)
+
+// UnknownOutcomeCheck reports whether err represents an indeterminate commit
+// or mutation outcome that must map to SQLSTATE 40003.
+type UnknownOutcomeCheck func(error) bool
+
+var (
+	pgErrorHookMu        sync.Mutex
+	errorMappers         atomic.Pointer[[]ErrorMapper]
+	unknownOutcomeChecks atomic.Pointer[[]UnknownOutcomeCheck]
+)
+
+// RegisterErrorMapper installs a thread-safe error classification hook used
+// by pgwire to map domain-package errors to SQLSTATE codes without importing
+// those packages.
+func RegisterErrorMapper(fn func(error) (sqlstate, message string, ok bool)) {
+	if fn == nil {
+		return
+	}
+	pgErrorHookMu.Lock()
+	defer pgErrorHookMu.Unlock()
+	var next []ErrorMapper
+	if cur := errorMappers.Load(); cur != nil {
+		next = make([]ErrorMapper, len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = fn
+	} else {
+		next = []ErrorMapper{fn}
+	}
+	errorMappers.Store(&next)
+}
+
+// RegisterUnknownOutcomeCheck installs a thread-safe predicate identifying
+// indeterminate outcome errors that must map to SQLSTATE 40003
+// (statement_completion_unknown).
+func RegisterUnknownOutcomeCheck(fn func(error) bool) {
+	if fn == nil {
+		return
+	}
+	pgErrorHookMu.Lock()
+	defer pgErrorHookMu.Unlock()
+	var next []UnknownOutcomeCheck
+	if cur := unknownOutcomeChecks.Load(); cur != nil {
+		next = make([]UnknownOutcomeCheck, len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = fn
+	} else {
+		next = []UnknownOutcomeCheck{fn}
+	}
+	unknownOutcomeChecks.Store(&next)
+}
+
 func isUnknownOutcomeError(err error) bool {
-	return errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
-		isDistributedTxnUnknownOutcome(err) ||
-		errors.Is(err, schemainstall.ErrOutcomeUnknown)
+	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		return true
+	}
+	if checks := unknownOutcomeChecks.Load(); checks != nil {
+		for _, fn := range *checks {
+			if fn(err) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mapRegisteredError(err error) *pgError {
+	mappers := errorMappers.Load()
+	if mappers == nil {
+		return nil
+	}
+	for _, fn := range *mappers {
+		if code, msg, ok := fn(err); ok {
+			if !validSQLState(code) {
+				continue
+			}
+			if msg == "" {
+				msg = err.Error()
+			}
+			return newError(code, msg)
+		}
+	}
+	return nil
 }
 
 func asPGErrorAcyclic(err error) (mapped *pgError) {
@@ -528,8 +610,6 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded),
 		errors.Is(err, syscall.ENOSPC):
 		return newError(sqlstateDiskFull, err.Error())
-	case errors.Is(err, schemainstall.ErrConflict):
-		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
 	case errors.Is(err, sqlfunc.ErrMaxRecursionDepth):
@@ -557,7 +637,7 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	if code, ok := matchSQLState(err, sqlstateRuntimeMappings); ok {
 		return newError(code, err.Error())
 	}
-	if pe := mapDistributedTxnError(err); pe != nil {
+	if pe := mapRegisteredError(err); pe != nil {
 		return pe
 	}
 	if code, ok := matchSQLState(err, sqlstatePostDistributedMappings); ok {
@@ -779,7 +859,6 @@ var sqlstateExactMappings = []sqlstateMapping{
 	{sqldriver.ErrJoinMaterializationTooLarge, sqlstateProgramLimitExceeded}, {store.ErrTooLarge, sqlstateProgramLimitExceeded},
 	{store.ErrCheckpointTooLarge, sqlstateProgramLimitExceeded}, {durable.ErrBatchTooLarge, sqlstateProgramLimitExceeded},
 	{durable.ErrDocumentTooLarge, sqlstateProgramLimitExceeded}, {durable.ErrKeyTooLarge, sqlstateProgramLimitExceeded},
-	{schemainstall.ErrBound, sqlstateProgramLimitExceeded},
 }
 
 var sqlstateRuntimeMappings = []sqlstateMapping{

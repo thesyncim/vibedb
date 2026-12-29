@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
@@ -23,8 +24,8 @@ import (
 // predicate, keep the per-shard row lane.
 type graphAdjacency struct {
 	ready    bool
-	probe    graphwalk.Probe // Relation, fence, Source = 1, Target
-	edge     uint16          // one-based locator ordinal of the edge key
+	probe    graphprobe.Probe // Relation, fence, Source = 1, Target
+	edge     uint16           // one-based locator ordinal of the edge key
 	locators [distribution.KeyspaceWidth]string
 	count    uint8
 	base     int // first ordinal of the index's groups in plan.groups
@@ -65,8 +66,8 @@ func (snap *Snapshot) planAdjacency(e driver.TableInfo, d driver.SessionGraphDef
 		a := graphAdjacency{
 			ready: true, edge: edge, count: idx.LocatorCount,
 			locators: idx.LocatorPaths, manifest: prep.manifest, bits: prep.mapper.VirtualBucketBits(),
-			probe: graphwalk.Probe{
-				Relation: uint16(prep.profile.Relation), SchemaHash: graphwalk.AdjacencyFence(idx.IndexID, idx.Incarnation),
+			probe: graphprobe.Probe{
+				Relation: uint16(prep.profile.Relation), SchemaHash: graphprobe.AdjacencyFence(idx.IndexID, idx.Incarnation),
 				Source: 1, Target: target,
 			},
 		}
@@ -77,9 +78,9 @@ func (snap *Snapshot) planAdjacency(e driver.TableInfo, d driver.SessionGraphDef
 
 // project maps a row projection to locator ordinals. A zero Target means the
 // locator cannot answer the projection exactly.
-func (a *graphAdjacency) project(schema *store.Schema, p graphwalk.Projection) graphwalk.Probe {
+func (a *graphAdjacency) project(schema *store.Schema, p graphwalk.Projection) graphprobe.Probe {
 	if !a.ready || p.Filter != 0 || len(p.Predicate) != 0 || len(p.Value) != 0 {
-		return graphwalk.Probe{}
+		return graphprobe.Probe{}
 	}
 	probe := a.probe
 	if p.Edge != 0 {
@@ -88,7 +89,7 @@ func (a *graphAdjacency) project(schema *store.Schema, p graphwalk.Projection) g
 	if p.Weight != 0 {
 		f, ok := schema.FieldAt(int(p.Weight) - 1)
 		if !ok {
-			return graphwalk.Probe{}
+			return graphprobe.Probe{}
 		}
 		for i := uint8(0); i < a.count; i++ {
 			if a.locators[i] == f.Path {
@@ -96,7 +97,7 @@ func (a *graphAdjacency) project(schema *store.Schema, p graphwalk.Projection) g
 			}
 		}
 		if probe.Weight == 0 {
-			return graphwalk.Probe{}
+			return graphprobe.Probe{}
 		}
 		probe.Blocks = p.Blocks
 	}

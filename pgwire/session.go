@@ -8,7 +8,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -31,7 +30,7 @@ import (
 func (s *Server) newSession(conn net.Conn) *session {
 	session := &session{
 		server:           s,
-		sessionTransport: sessionTransport{baseContext: serviceauthz.FrontendConnectionContextFromConn(context.Background(), conn)},
+		sessionTransport: sessionTransport{baseContext: FrontendConnectionContextFromConn(context.Background(), conn)},
 		params:           bytemap.NewBytesTable(len(parameters)),
 		// The backend starts at the default bound.
 		sessionTransaction: sessionTransaction{

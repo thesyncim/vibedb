@@ -8,6 +8,9 @@ import (
 	"slices"
 )
 
+// ErrPage reports a malformed graph page or route payload.
+var ErrPage = errors.New("vibedb: malformed graph page")
+
 // Route describes a single projected path. Column names and values borrow
 // statement storage and must be released when the read cut ends.
 type Route struct {

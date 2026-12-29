@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -32,7 +32,7 @@ func adjacencyEntry(t testing.TB, source, id, target, weight int) []byte {
 
 // Edge i leaves source i%4 for i+1 with weight i%3. The adjacency holds the
 // same edges as the row fixture, but placed by source in an index relation.
-func adjacencyProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.DataReadCut, graphwalk.Probe) {
+func adjacencyProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.DataReadCut, graphprobe.Probe) {
 	t.Helper()
 	_, db, binding, _ := prepareReplicatedTestRoot(t, "graph-adjacency", false)
 	t.Cleanup(func() { db.Close() })
@@ -97,7 +97,7 @@ func adjacencyProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedst
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cut.Close() })
-	return a, cut, graphwalk.Probe{Relation: 2, SchemaHash: graphwalk.AdjacencyFence(51, 3), Source: 1, Target: 2, IDs: make([]byte, 4)}
+	return a, cut, graphprobe.Probe{Relation: 2, SchemaHash: graphprobe.AdjacencyFence(51, 3), Source: 1, Target: 2, IDs: make([]byte, 4)}
 }
 
 func TestReplicatedAdjacencyProbe(t *testing.T) {
@@ -151,11 +151,11 @@ func TestReplicatedAdjacencyProbe(t *testing.T) {
 	if _, err := a.ReadGraphPageInto(ctx, cut, weighted, &work, buf[:0], len(buf), 8<<20); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []graphwalk.Probe{
-		func() graphwalk.Probe { p := probe; p.SchemaHash++; return p }(),
-		func() graphwalk.Probe { p := probe; p.Target = 4; return p }(),
-		func() graphwalk.Probe { p := probe; p.Source = 2; return p }(),
-		func() graphwalk.Probe { p := probe; p.Predicate = []byte("true"); return p }(),
+	for _, bad := range []graphprobe.Probe{
+		func() graphprobe.Probe { p := probe; p.SchemaHash++; return p }(),
+		func() graphprobe.Probe { p := probe; p.Target = 4; return p }(),
+		func() graphprobe.Probe { p := probe; p.Source = 2; return p }(),
+		func() graphprobe.Probe { p := probe; p.Predicate = []byte("true"); return p }(),
 	} {
 		if _, err := a.ReadGraphPageInto(ctx, cut, bad, &work, nil, 128, 8<<20); !errors.Is(err, ErrReplicatedApplyMismatch) {
 			t.Fatal("accepted a mismatched adjacency probe", err)

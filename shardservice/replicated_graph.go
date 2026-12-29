@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -38,15 +38,15 @@ func (g *GraphReadResult) Trim() {
 }
 
 // GraphPage validates the entire packed response before the caller can use it.
-func (r *ShardResponse) GraphPage() (graphwalk.Page, error) {
+func (r *ShardResponse) GraphPage() (graphprobe.Page, error) {
 	if r == nil || r.Kind != ResponseRecords || len(r.Columns) != 1 || r.Columns[0].Name != graphColumn || r.Columns[0].TypeOID != graphOID || len(r.Records) != 1 || len(r.Records[0]) != 1 || r.Records[0][0].Null {
-		return graphwalk.Page{}, errBadGraphRead
+		return graphprobe.Page{}, errBadGraphRead
 	}
-	return graphwalk.DecodePage(r.Records[0][0].Bytes)
+	return graphprobe.DecodePage(r.Records[0][0].Bytes)
 }
 
 type graphProbeSource interface {
-	ReadGraphPageInto(context.Context, *replicatedstate.DataReadCut, graphwalk.Probe, *sqldriver.ReplicatedGraphProbe, []byte, int, int64) (graphwalk.Page, error)
+	ReadGraphPageInto(context.Context, *replicatedstate.DataReadCut, graphprobe.Probe, *sqldriver.ReplicatedGraphProbe, []byte, int, int64) (graphprobe.Page, error)
 }
 
 func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.DataReadCut, req *ShardRequest, frame *replicatedSQLLease, limit int, work int64, direct bool) (fencedSQLResult, error) {

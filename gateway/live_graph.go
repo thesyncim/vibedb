@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -34,7 +35,7 @@ func (s *postgresSession) graphBudget() int64 {
 type liveGraphPlan struct {
 	edgeKey         string
 	definition      driver.SessionGraphDefinition
-	vertices, edges graphwalk.Probe
+	vertices, edges graphprobe.Probe
 	generation      uint64
 	vertex, edge    replicatedTableResolvePrep
 	groups          []ReplicatedRoute
@@ -63,7 +64,7 @@ type liveGraphCatalog struct {
 	counted        bool
 	frontier       graphwalk.Frontier
 	projection     graphwalk.Projection
-	adjacent       graphwalk.Probe // the route's adjacency probe, if covered
+	adjacent       graphprobe.Probe // the route's adjacency probe, if covered
 	memoryMark     int64
 	cached         bool
 	src, dst, hops uint32
@@ -140,8 +141,8 @@ func (snap *Snapshot) planLiveGraph(d driver.SessionGraphDefinition, budget int6
 	if vSchema == nil || !srcOK || !dstOK || max(source, target) >= math.MaxUint16 {
 		return p, ErrStaleGeneration
 	}
-	p.vertices = graphwalk.Probe{Relation: uint16(p.vertex.profile.Relation), SchemaHash: vSchema.Hash}
-	p.edges = graphwalk.Probe{Relation: uint16(p.edge.profile.Relation), SchemaHash: eSchema.Hash, Source: uint16(source + 1), Target: uint16(target + 1)}
+	p.vertices = graphprobe.Probe{Relation: uint16(p.vertex.profile.Relation), SchemaHash: vSchema.Hash}
+	p.edges = graphprobe.Probe{Relation: uint16(p.edge.profile.Relation), SchemaHash: eSchema.Hash, Source: uint16(source + 1), Target: uint16(target + 1)}
 	p.edgeKey = e.PrimaryKey
 	p.edges.Predicate = byteview.Bytes(d.Predicate)
 	p.definition, p.generation = d, snap.Generation()
@@ -376,16 +377,16 @@ func (g *liveGraphCatalog) validate(ctx context.Context) error {
 	return nil
 }
 
-func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Probe) (graphwalk.Page, error) {
+func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphprobe.Probe) (graphprobe.Page, error) {
 	if g.answer.used {
 		g.answer.used = false
 		g.answer.ready = false
 	}
 	if g.s.flag.Canceled() {
-		return graphwalk.Page{}, query.ErrCanceled
+		return graphprobe.Page{}, query.ErrCanceled
 	}
 	if err := ctx.Err(); err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	limit := g.pageBytes
 	if probe.Source == 0 {
@@ -394,13 +395,13 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 		limit /= 2
 	}
 	if err := g.charge(g.frontier.Bytes()); err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	g.direct.Graph = &g.result
 	var applied uint64
 	page, err := g.readPage(ctx, i, probe, g.applied[i], limit, &g.req, &g.direct, &applied)
 	if err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	if g.applied[i] == 0 {
 		g.applied[i], g.last = applied, i
@@ -410,7 +411,7 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 
 // readPage writes only to the caller's lane. A zero floor always
 // requests a fresh linearizable read from the owner.
-func (g *liveGraphCatalog) readPage(ctx context.Context, i int, probe graphwalk.Probe, floor uint64, limit int64, req *shardservice.ShardRequest, direct *shardservice.DirectSQLTarget, applied *uint64) (graphwalk.Page, error) {
+func (g *liveGraphCatalog) readPage(ctx context.Context, i int, probe graphprobe.Probe, floor uint64, limit int64, req *shardservice.ShardRequest, direct *shardservice.DirectSQLTarget, applied *uint64) (graphprobe.Page, error) {
 	route := g.plan.groups[i]
 
 	req.Authority = g.s.authority
@@ -430,21 +431,21 @@ func (g *liveGraphCatalog) readPage(ctx context.Context, i int, probe graphwalk.
 	req.MaxRows, req.MaxResultBytes = 1, uint64(limit)
 	resp, err := g.data.querySQLDirect(ctx, route, req, direct, applied)
 	if err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	if *applied == 0 || floor != 0 && *applied != floor {
-		return graphwalk.Page{}, driver.ErrTransactionConflict
+		return graphprobe.Page{}, driver.ErrTransactionConflict
 	}
 	page, err := resp.GraphPage()
 	if err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	if len(page.IDs)+len(page.Next) > int(limit)-64 {
-		return graphwalk.Page{}, graphwalk.ErrPage
+		return graphprobe.Page{}, graphprobe.ErrPage
 	}
 	if len(page.Next) > 0 {
 		if probe.Source == 0 || 4*int(page.Skip) >= len(probe.IDs) || page.Skip == 0 && bytes.Compare(page.Next, probe.Start) <= 0 {
-			return graphwalk.Page{}, graphwalk.ErrPage
+			return graphprobe.Page{}, graphprobe.ErrPage
 		}
 	}
 	return page, nil
@@ -611,7 +612,7 @@ func (g *liveGraphCatalog) walk(ctx context.Context, src, dst uint32) (uint32, b
 // A continuation is scoped to one owner and its applied index. The next
 // request can overwrite its predecessor's receive arena, so retain just the
 // bounded primary key and advance the slice of input IDs in place.
-func (g *liveGraphCatalog) expand(ctx context.Context, i int, probe graphwalk.Probe, dst uint32) (bool, error) {
+func (g *liveGraphCatalog) expand(ctx context.Context, i int, probe graphprobe.Probe, dst uint32) (bool, error) {
 	for {
 		page, err := g.read(ctx, i, probe)
 		if err != nil {
@@ -649,8 +650,8 @@ func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint
 		g.answer.parallel = false
 		g.answer.first = false
 		g.projection = graphwalk.Projection{}
-		g.adjacent = graphwalk.Probe{}
-		g.req.GraphRead = graphwalk.Probe{}
+		g.adjacent = graphprobe.Probe{}
+		g.req.GraphRead = graphprobe.Probe{}
 	}()
 	if hit, err := g.repeat(ctx, q); err != nil {
 		return nil, 0, false, err
@@ -687,7 +688,7 @@ func (g *liveGraphCatalog) ExpandRoute(ctx context.Context, id uint32) error {
 		probe.IDs = binary.LittleEndian.AppendUint32(g.ids[:0], id)
 		prefetched := a.parallel
 		for {
-			var page graphwalk.Page
+			var page graphprobe.Page
 			if prefetched {
 				page = a.lanes[i].page()
 				prefetched = false
