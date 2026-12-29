@@ -683,13 +683,8 @@ func (builder *GenerationBuilder) syncParentDirectory() error {
 		return err
 	}
 	defer root.Close()
-	info, err := root.Stat(".")
-	if err != nil {
+	if err := verifyPinnedDir(root, builder.directoryInfo); err != nil {
 		return err
-	}
-	if builder.directoryInfo == nil || !info.IsDir() ||
-		!os.SameFile(builder.directoryInfo, info) {
-		return ErrNamespaceChanged
 	}
 	return syncPinnedDirectory(root)
 }
@@ -703,13 +698,8 @@ func (builder *GenerationBuilder) removeStage(base string, expected os.FileInfo)
 		return err
 	}
 	defer root.Close()
-	directory, err := root.Stat(".")
-	if err != nil {
+	if err := verifyPinnedDir(root, builder.directoryInfo); err != nil {
 		return err
-	}
-	if builder.directoryInfo == nil || !directory.IsDir() ||
-		!os.SameFile(builder.directoryInfo, directory) {
-		return ErrNamespaceChanged
 	}
 	entry, err := root.Lstat(base)
 	if errors.Is(err, os.ErrNotExist) {

@@ -167,21 +167,12 @@ func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 			return persistenceError("advance Ready group sequence", false, ErrBounds)
 		}
 		sequence := pending.next.recordSequence + 1
-		flags := uint8(0)
-		if batch.MustSync {
-			flags = 1
-		}
-		record, recordDigest, _, err := marshalRecordInto(
-			store.recordArena[recordOffset:recordOffset], &store.recordEncode,
-			recordKindReady, flags, sequence, batch.NodeIncarnation, batch.ReadyID,
-			pending.next.chainDigest, payloads[index], store.header, store.options,
+		record, recordDigest, end, err := store.encodeReadyRecordLocked(
+			store.recordArena[recordOffset:recordOffset], sequence, batch,
+			pending.next.chainDigest, payloads[index], pending.next.walEnd, "Ready group record",
 		)
 		if err != nil {
-			return persistenceError("encode Ready group record", false, err)
-		}
-		end, ok := addInt64(pending.next.walEnd, len(record))
-		if !ok || end > store.options.maxFileBytes {
-			return persistenceError("reserve Ready group record", false, ErrFull)
+			return err
 		}
 		pending.groupRecords[index] = record
 		recordOffset += len(record)
@@ -282,19 +273,12 @@ func (store *Store) Persist(batch raftmodel.PersistBatch) error {
 		return persistenceError("advance WAL sequence", false, ErrBounds)
 	}
 	sequence := store.current.recordSequence + 1
-	flags := uint8(0)
-	if batch.MustSync {
-		flags = 1
-	}
-	record, recordDigest, _, err := marshalRecordInto(store.recordArena[:0], &store.recordEncode,
-		recordKindReady, flags, sequence, batch.NodeIncarnation, batch.ReadyID,
-		store.current.chainDigest, payloadBytes, store.header, store.options)
+	record, recordDigest, end, err := store.encodeReadyRecordLocked(
+		store.recordArena[:0], sequence, batch,
+		store.current.chainDigest, payloadBytes, store.current.walEnd, "Ready record",
+	)
 	if err != nil {
-		return persistenceError("encode Ready record", false, err)
-	}
-	end, ok := addInt64(store.current.walEnd, len(record))
-	if !ok || end > store.options.maxFileBytes {
-		return persistenceError("reserve Ready record", false, ErrFull)
+		return err
 	}
 	if err := writeExactAt(store.options.ops, store.file, record, store.current.walEnd); err != nil {
 		return persistenceError("write Ready record", false, err)
@@ -316,6 +300,35 @@ func (store *Store) Persist(batch raftmodel.PersistBatch) error {
 	}
 	store.pending = pending
 	return store.settlePendingLocked()
+}
+
+func (store *Store) encodeReadyRecordLocked(
+	dst []byte,
+	sequence uint64,
+	batch raftmodel.PersistBatch,
+	prevDigest [32]byte,
+	payload []byte,
+	walEnd int64,
+	op string,
+) (record []byte, recordDigest [32]byte, end int64, err error) {
+	flags := uint8(0)
+	if batch.MustSync {
+		flags = 1
+	}
+	record, recordDigest, _, err = marshalRecordInto(
+		dst, &store.recordEncode,
+		recordKindReady, flags, sequence, batch.NodeIncarnation, batch.ReadyID,
+		prevDigest, payload, store.header, store.options,
+	)
+	if err != nil {
+		return nil, [32]byte{}, 0, persistenceError("encode "+op, false, err)
+	}
+	var ok bool
+	end, ok = addInt64(walEnd, len(record))
+	if !ok || end > store.options.maxFileBytes {
+		return nil, [32]byte{}, 0, persistenceError("reserve "+op, false, ErrFull)
+	}
+	return record, recordDigest, end, nil
 }
 
 func (store *Store) settlePendingLocked() error {

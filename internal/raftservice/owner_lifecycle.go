@@ -401,12 +401,8 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 						loop.flushReadWave()
 					}
 					if hasTrailing {
-						if trailing.kind == requestProposal {
-							if err := loop.ingestProposal(trailing); err != nil {
-								return owner.stop(err)
-							}
-						} else if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
-							leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
+						if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
+							readIngressCandidate(trailing) {
 							if err := loop.handleRequest(trailing); err != nil {
 								if errors.Is(err, errOwnerReadDeferred) {
 									loop.deferredReads.retain(trailing)
@@ -414,13 +410,8 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 								}
 								return owner.stop(err)
 							}
-						} else {
-							if loop.collector.active() {
-								if err := loop.flushProposalWave(false, false); err != nil {
-									return owner.stop(err)
-								}
-							}
-							loop.ingressBarrier, loop.ingressBarrierPending = trailing, true
+						} else if err := loop.dispatchOrBarrier(trailing); err != nil {
+							return owner.stop(err)
 						}
 					}
 					continue
@@ -499,13 +490,9 @@ func (owner *Owner) stop(cause error) error {
 	owner.pendingReads.drainAll(func(key [16]byte, delivery, waiters *readDelivery) {
 		group := delivery.serving.Identity.Group
 		owner.settleReadDelivery(delivery, closedErr)
-		for w := waiters; w != nil; {
-			next := w.nextShared
-			w.nextShared = nil
+		owner.drainSharedWaiters(waiters, func(w *readDelivery) {
 			owner.settleReadDelivery(w, closedErr)
-			owner.sharedReadWaiterCount--
-			w = next
-		}
+		})
 		owner.clearSharedReadBarrier(group, key)
 	})
 	for len(owner.parkedReads) > 0 {
@@ -514,11 +501,7 @@ func (owner *Owner) stop(cause error) error {
 	for {
 		select {
 		case request := <-owner.ingress:
-			if request.read.delivery != nil {
-				owner.settleReadDelivery(request.read.delivery, closedErr)
-			} else {
-				request.reply.send(closedErr)
-			}
+			owner.settleOrSend(request, closedErr)
 			owner.release(request.bytes)
 		default:
 			return cause

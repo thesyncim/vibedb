@@ -22,24 +22,7 @@ func Create(path string, identity Identity, key Key, bootstrap Bootstrap, option
 	if err != nil {
 		return nil, err
 	}
-	staticHeader, header, err := marshalStaticHeader(identity, key, bootstrap, normalized)
-	if err != nil {
-		return nil, err
-	}
-	bootstrapPayload, _, err := marshalBootstrap(bootstrap, identity.MemberID)
-	if err != nil {
-		return nil, err
-	}
-	bootstrapRecord, bootstrapDigest, _, err := marshalRecord(recordKindBootstrap, 0, 1, 0, 0, header.headerDigest, bootstrapPayload, header, normalized)
-	if err != nil {
-		return nil, err
-	}
-	if len(bootstrapRecord) > MaxSnapshotBaseRecordBytes {
-		return nil, fmt.Errorf("%w: snapshot-base record %d exceeds reserved %d", ErrBounds, len(bootstrapRecord), MaxSnapshotBaseRecordBytes)
-	}
-	walEnd := int64(HeaderBytes + len(bootstrapRecord))
-	current := initialCurrent(header, walEnd, 1, bootstrapDigest)
-	currentBytes, _, err := marshalCurrentSlot(current, 0, header)
+	image, err := prepareInitialWALImage(identity, key, bootstrap, normalized)
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +84,9 @@ func Create(path string, identity Identity, key Key, bootstrap Bootstrap, option
 		return store, nil
 	}
 	tempName := walCreateStageBase(base)
-	if err := reclaimWALCreateStage(
-		root, directoryInfo, tempName, normalized,
+	if err := reclaimPinnedStage(
+		root, directoryInfo, tempName, ErrNamespaceChanged,
+		normalized.ops.syncDirectory, "WAL creation stage", true,
 	); err != nil {
 		return nil, err
 	}
@@ -127,25 +111,9 @@ func Create(path string, identity Identity, key Key, bootstrap Bootstrap, option
 		return nil, errors.Join(ErrLocked, err)
 	}
 	locked = true
-	if err := normalized.ops.preallocate(file, normalized.maxFileBytes); err != nil {
+	if err := writeInitialWALStage(normalized.ops, file, image, true); err != nil {
 		cleanup()
-		return nil, persistenceError("preallocate", false, err)
-	}
-	if err := writeExactAt(normalized.ops, file, staticHeader, 0); err != nil {
-		cleanup()
-		return nil, persistenceError("write static header", false, err)
-	}
-	if err := writeExactAt(normalized.ops, file, bootstrapRecord, HeaderBytes); err != nil {
-		cleanup()
-		return nil, persistenceError("write bootstrap record", false, err)
-	}
-	if err := writeExactAt(normalized.ops, file, currentBytes, StaticHeaderBytes); err != nil {
-		cleanup()
-		return nil, persistenceError("write initial current slot", false, err)
-	}
-	if err := normalized.ops.sync(file); err != nil {
-		cleanup()
-		return nil, persistenceError("sync complete temporary WAL", false, err)
+		return nil, err
 	}
 	if err := proveNamedFile(root, parentPath, directoryInfo, tempName, file, normalized.maxFileBytes); err != nil {
 		cleanup()
@@ -158,46 +126,13 @@ func Create(path string, identity Identity, key Key, bootstrap Bootstrap, option
 		cleanup()
 		return nil, err
 	}
-	if err := root.Link(tempName, base); err != nil {
-		entry, statErr := root.Lstat(base)
-		lockedEntry, fileErr := file.Stat()
-		switch {
-		case statErr == nil && fileErr == nil && entry.Mode().IsRegular() && os.SameFile(entry, lockedEntry):
-			// The no-replace link is official despite the reported error.
-		case errors.Is(statErr, os.ErrNotExist) && fileErr == nil:
-			cleanup()
-			return nil, persistenceError("publish WAL name", false, err)
-		case statErr == nil && fileErr == nil:
-			cleanup()
-			return nil, persistenceError("publish WAL name", false, err)
-		default:
-			// Settlement itself failed. The official hard link may exist, so do
-			// not remove the construction name or claim definite absence.
-			published = true
-			cleanup()
-			return nil, persistenceError("settle WAL publication", true, errors.Join(err, statErr, fileErr))
-		}
-	}
-	published = true
-	if err := proveNamedFile(root, parentPath, directoryInfo, base, file, normalized.maxFileBytes); err != nil {
+	published, err = publishPinnedLink(
+		root, parentPath, directoryInfo, tempName, base, file, normalized.maxFileBytes,
+		root.Link, normalized.ops.syncDirectory, nil, "WAL",
+	)
+	if err != nil {
 		cleanup()
-		return nil, persistenceError("prove published WAL namespace", true, err)
-	}
-	if err := normalized.ops.syncDirectory(root); err != nil {
-		cleanup()
-		return nil, persistenceError("sync WAL parent directory", true, err)
-	}
-	if err := root.Remove(tempName); err != nil {
-		cleanup()
-		return nil, persistenceError("remove WAL creation stage", true, err)
-	}
-	if err := normalized.ops.syncDirectory(root); err != nil {
-		cleanup()
-		return nil, persistenceError("sync WAL creation stage removal", true, err)
-	}
-	if err := proveNamedFile(root, parentPath, directoryInfo, base, file, normalized.maxFileBytes); err != nil {
-		cleanup()
-		return nil, persistenceError("re-prove published WAL namespace", true, err)
+		return nil, err
 	}
 	fileInfo, err := file.Stat()
 	if err != nil {
@@ -210,8 +145,8 @@ func Create(path string, identity Identity, key Key, bootstrap Bootstrap, option
 			slotGeneration: 1, phase: familyPhaseSource,
 			familyID:           familyID,
 			identityDigest:     generationIdentityDigest(identity),
-			activeFileID:       header.fileID,
-			activeHeaderDigest: header.headerDigest,
+			activeFileID:       image.header.fileID,
+			activeHeaderDigest: image.header.headerDigest,
 		},
 		key, normalized,
 	)
@@ -222,8 +157,8 @@ func Create(path string, identity Identity, key Key, bootstrap Bootstrap, option
 	store := &Store{
 		path: absPath, logicalPath: absPath, parentPath: parentPath,
 		base: base, logicalBase: base, root: root, directoryInfo: directoryInfo,
-		file: file, fileInfo: fileInfo, locked: true, options: normalized, header: header,
-		current: current, image: bootstrapImage(bootstrap.Snapshot), family: family,
+		file: file, fileInfo: fileInfo, locked: true, options: normalized, header: image.header,
+		current: image.current, image: bootstrapImage(bootstrap.Snapshot), family: family,
 		syncCount: 1,
 	}
 	keepRoot = true
@@ -397,6 +332,17 @@ func resumeCreatedSource(
 	return store, nil
 }
 
+func inspectPinnedSameInode(root *os.Root, base string, expected os.FileInfo, conflictErr error) (bool, error) {
+	entry, err := root.Lstat(base)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || !entry.Mode().IsRegular() || expected == nil || !os.SameFile(entry, expected) {
+		return false, errors.Join(conflictErr, err)
+	}
+	return true, nil
+}
+
 func (store *Store) settleCreatedSourceLocked() error {
 	if store == nil || store.root == nil || store.file == nil || store.family == nil ||
 		store.family.file == nil {
@@ -414,15 +360,11 @@ func (store *Store) settleCreatedSourceLocked() error {
 		return err
 	}
 	stageBase := store.family.base + ".stage"
-	stage, err := store.root.Lstat(stageBase)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	present, err := inspectPinnedSameInode(store.root, stageBase, store.family.fileInfo, ErrNamespaceChanged)
+	if err != nil {
 		return err
-	case !stage.Mode().IsRegular() || store.family.fileInfo == nil ||
-		!os.SameFile(stage, store.family.fileInfo):
-		return ErrNamespaceChanged
-	default:
+	}
+	if present {
 		if err := store.root.Remove(stageBase); err != nil {
 			return err
 		}
@@ -471,12 +413,12 @@ func settleWALCreateStage(
 		return persistenceError("settle WAL creation publication", true, err)
 	}
 	tempName := walCreateStageBase(logicalBase)
-	entry, err := root.Lstat(tempName)
-	if errors.Is(err, os.ErrNotExist) {
-		return proveFamilyAndWAL(root, parentPath, directoryInfo, family, logicalBase, file, options.maxFileBytes)
+	present, err := inspectPinnedSameInode(root, tempName, fileInfo, ErrNamespaceChanged)
+	if err != nil {
+		return err
 	}
-	if err != nil || !entry.Mode().IsRegular() || !os.SameFile(entry, fileInfo) {
-		return errors.Join(ErrNamespaceChanged, err)
+	if !present {
+		return proveFamilyAndWAL(root, parentPath, directoryInfo, family, logicalBase, file, options.maxFileBytes)
 	}
 	// The surviving hard link witnesses an unsettled prior publication or
 	// removal. Confirm both official names before dropping that witness.
@@ -504,14 +446,8 @@ func inspectWALCreateStage(
 	if root == nil || fileInfo == nil || logicalBase == "" {
 		return ErrClosed
 	}
-	entry, err := root.Lstat(walCreateStageBase(logicalBase))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil || !entry.Mode().IsRegular() || !os.SameFile(entry, fileInfo) {
-		return errors.Join(ErrNamespaceChanged, err)
-	}
-	return nil
+	_, err := inspectPinnedSameInode(root, walCreateStageBase(logicalBase), fileInfo, ErrNamespaceChanged)
+	return err
 }
 
 func requireWALCreateStageAbsent(root *os.Root, logicalBase string) error {
@@ -549,47 +485,125 @@ func walCreateLockBase(logicalBase string) string {
 	return generationFamilyPrefix(walCreateNamespaceID(logicalBase)) + ".create.lock"
 }
 
-type walCreateLease struct {
+type initialWALImage struct {
+	staticHeader    []byte
+	bootstrapRecord []byte
+	currentBytes    []byte
+	header          headerState
+	current         currentState
+	maxFileBytes    int64
+}
+
+func prepareInitialWALImage(
+	identity Identity,
+	key Key,
+	bootstrap Bootstrap,
+	options normalizedOptions,
+) (initialWALImage, error) {
+	staticHeader, header, err := marshalStaticHeader(identity, key, bootstrap, options)
+	if err != nil {
+		return initialWALImage{}, err
+	}
+	bootstrapPayload, _, err := marshalBootstrap(bootstrap, identity.MemberID)
+	if err != nil {
+		return initialWALImage{}, err
+	}
+	bootstrapRecord, bootstrapDigest, _, err := marshalRecord(
+		recordKindBootstrap, 0, 1, 0, 0, header.headerDigest, bootstrapPayload, header, options,
+	)
+	if err != nil {
+		return initialWALImage{}, err
+	}
+	if len(bootstrapRecord) > MaxSnapshotBaseRecordBytes {
+		return initialWALImage{}, fmt.Errorf("%w: snapshot-base record %d exceeds reserved %d",
+			ErrBounds, len(bootstrapRecord), MaxSnapshotBaseRecordBytes)
+	}
+	current := initialCurrent(header, int64(HeaderBytes+len(bootstrapRecord)), 1, bootstrapDigest)
+	currentBytes, _, err := marshalCurrentSlot(current, 0, header)
+	if err != nil {
+		return initialWALImage{}, err
+	}
+	return initialWALImage{
+		staticHeader: staticHeader, bootstrapRecord: bootstrapRecord, currentBytes: currentBytes,
+		header: header, current: current, maxFileBytes: options.maxFileBytes,
+	}, nil
+}
+
+func writeInitialWALStage(ops fileOps, file *os.File, image initialWALImage, syncFile bool) error {
+	if err := ops.preallocate(file, image.maxFileBytes); err != nil {
+		return persistenceError("preallocate", false, err)
+	}
+	if err := writeExactAt(ops, file, image.staticHeader, 0); err != nil {
+		return persistenceError("write static header", false, err)
+	}
+	if err := writeExactAt(ops, file, image.bootstrapRecord, HeaderBytes); err != nil {
+		return persistenceError("write bootstrap record", false, err)
+	}
+	if err := writeExactAt(ops, file, image.currentBytes, StaticHeaderBytes); err != nil {
+		return persistenceError("write initial current slot", false, err)
+	}
+	if syncFile {
+		if err := ops.sync(file); err != nil {
+			return persistenceError("sync complete temporary WAL", false, err)
+		}
+	}
+	return nil
+}
+
+func publishPinnedLink(
+	root *os.Root,
+	parentPath string,
+	directoryInfo os.FileInfo,
+	stageBase, finalBase string,
+	file *os.File,
+	expectedSize int64,
+	link func(string, string) error,
+	syncDir func(*os.Root) error,
+	conflictErr error,
+	label string,
+) (published bool, err error) {
+	if err := link(stageBase, finalBase); err != nil {
+		entry, entryErr := root.Lstat(finalBase)
+		fileInfo, fileErr := file.Stat()
+		switch {
+		case entryErr == nil && fileErr == nil && entry.Mode().IsRegular() && os.SameFile(entry, fileInfo):
+			// The no-replace link landed despite the reported error.
+		case errors.Is(entryErr, os.ErrNotExist) && fileErr == nil:
+			return false, persistenceError("publish "+label, false, err)
+		case entryErr == nil && fileErr == nil:
+			if conflictErr != nil {
+				return false, errors.Join(conflictErr, err)
+			}
+			return false, persistenceError("publish "+label, false, err)
+		default:
+			return true, persistenceError("settle "+label+" publication", true, errors.Join(err, entryErr, fileErr))
+		}
+	}
+	if err := proveNamedSizedFile(root, parentPath, directoryInfo, finalBase, file, expectedSize); err != nil {
+		return true, persistenceError("prove published "+label, true, err)
+	}
+	if err := syncDir(root); err != nil {
+		return true, persistenceError("sync "+label+" directory", true, err)
+	}
+	if err := root.Remove(stageBase); err != nil {
+		return true, persistenceError("remove "+label+" stage", true, err)
+	}
+	if err := syncDir(root); err != nil {
+		return true, persistenceError("sync "+label+" stage removal", true, err)
+	}
+	if err := proveNamedSizedFile(root, parentPath, directoryInfo, finalBase, file, expectedSize); err != nil {
+		return true, persistenceError("re-prove published "+label, true, err)
+	}
+	return true, nil
+}
+
+type pinnedFileLease struct {
+	root   *os.Root
 	file   *os.File
 	locked bool
 }
 
-func acquireWALCreateLease(
-	root *os.Root,
-	directoryInfo os.FileInfo,
-	logicalBase string,
-) (*walCreateLease, error) {
-	if root == nil || directoryInfo == nil || logicalBase == "" {
-		return nil, ErrInvalid
-	}
-	base := walCreateLockBase(logicalBase)
-	file, err := root.OpenFile(base, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	lease := &walCreateLease{file: file}
-	fail := func(cause error) (*walCreateLease, error) {
-		return nil, errors.Join(cause, lease.close())
-	}
-	if err := storeio.LockWriter(file); err != nil {
-		return fail(errors.Join(ErrLocked, err))
-	}
-	lease.locked = true
-	entry, entryErr := root.Lstat(base)
-	fileInfo, fileErr := file.Stat()
-	parentInfo, parentErr := root.Stat(".")
-	if entryErr != nil || fileErr != nil || parentErr != nil ||
-		!entry.Mode().IsRegular() || !os.SameFile(entry, fileInfo) ||
-		fileInfo.Size() != 0 || !parentInfo.IsDir() ||
-		!os.SameFile(parentInfo, directoryInfo) {
-		return fail(errors.Join(
-			ErrNamespaceChanged, entryErr, fileErr, parentErr,
-		))
-	}
-	return lease, nil
-}
-
-func (lease *walCreateLease) close() error {
+func (lease *pinnedFileLease) Close() error {
 	if lease == nil {
 		return nil
 	}
@@ -602,32 +616,85 @@ func (lease *walCreateLease) close() error {
 		err = errors.Join(err, lease.file.Close())
 		lease.file = nil
 	}
+	if lease.root != nil {
+		err = errors.Join(err, lease.root.Close())
+		lease.root = nil
+	}
 	return err
 }
 
-func reclaimWALCreateStage(
+func (lease *pinnedFileLease) close() error { return lease.Close() }
+
+func verifyPinnedDir(root *os.Root, directoryInfo os.FileInfo) error {
+	info, err := root.Stat(".")
+	if err != nil || directoryInfo == nil || !info.IsDir() || !os.SameFile(directoryInfo, info) {
+		return errors.Join(ErrNamespaceChanged, err)
+	}
+	return nil
+}
+
+func acquireWALCreateLease(
+	root *os.Root,
+	directoryInfo os.FileInfo,
+	logicalBase string,
+) (*pinnedFileLease, error) {
+	if root == nil || directoryInfo == nil || logicalBase == "" {
+		return nil, ErrInvalid
+	}
+	base := walCreateLockBase(logicalBase)
+	file, err := root.OpenFile(base, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	lease := &pinnedFileLease{file: file}
+	fail := func(cause error) (*pinnedFileLease, error) {
+		return nil, errors.Join(cause, lease.close())
+	}
+	if err := storeio.LockWriter(file); err != nil {
+		return fail(errors.Join(ErrLocked, err))
+	}
+	lease.locked = true
+	entry, entryErr := root.Lstat(base)
+	fileInfo, fileErr := file.Stat()
+	parentErr := verifyPinnedDir(root, directoryInfo)
+	if entryErr != nil || fileErr != nil || parentErr != nil ||
+		!entry.Mode().IsRegular() || !os.SameFile(entry, fileInfo) ||
+		fileInfo.Size() != 0 {
+		return fail(errors.Join(ErrNamespaceChanged, entryErr, fileErr, parentErr))
+	}
+	return lease, nil
+}
+
+func reclaimPinnedStage(
 	root *os.Root,
 	directoryInfo os.FileInfo,
 	base string,
-	options normalizedOptions,
+	conflictErr error,
+	syncDir func(*os.Root) error,
+	label string,
+	preSync bool,
 ) error {
-	// Absence is reusable authority only after a parent barrier. A prior crash
-	// may have removed this deterministic name but lost or returned an unknown
-	// result from its directory Sync; creating a different inode before settling
-	// that unlink could resurrect the old name over the new construction image.
-	if err := options.ops.syncDirectory(root); err != nil {
-		return persistenceError("settle WAL creation stage namespace", true, err)
-	}
-	pinnedDirectory, err := root.Stat(".")
-	if err != nil || !os.SameFile(directoryInfo, pinnedDirectory) {
-		return errors.Join(ErrNamespaceChanged, err)
+	if preSync {
+		// Absence is reusable authority only after a parent barrier.
+		if err := syncDir(root); err != nil {
+			return persistenceError("settle "+label+" namespace", true, err)
+		}
+		if err := verifyPinnedDir(root, directoryInfo); err != nil {
+			return err
+		}
 	}
 	entry, err := root.Lstat(base)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil || !entry.Mode().IsRegular() {
-		return errors.Join(ErrNamespaceChanged, err)
+	if err != nil {
+		if preSync {
+			return errors.Join(conflictErr, err)
+		}
+		return err
+	}
+	if !entry.Mode().IsRegular() {
+		return conflictErr
 	}
 	file, err := root.OpenFile(base, os.O_RDWR, 0)
 	if err != nil {
@@ -644,21 +711,25 @@ func reclaimWALCreateStage(
 		return errors.Join(ErrLocked, err)
 	}
 	locked = true
-	pinnedDirectory, err = root.Stat(".")
-	if err != nil || !os.SameFile(directoryInfo, pinnedDirectory) {
-		return errors.Join(ErrNamespaceChanged, err)
+	if preSync {
+		if err := verifyPinnedDir(root, directoryInfo); err != nil {
+			return err
+		}
 	}
 	pinned, entryErr := root.Lstat(base)
 	fileInfo, fileErr := file.Stat()
 	if entryErr != nil || fileErr != nil || !pinned.Mode().IsRegular() ||
-		!os.SameFile(pinned, fileInfo) {
+		!os.SameFile(pinned, fileInfo) || (!preSync && !os.SameFile(entry, fileInfo)) {
 		return errors.Join(ErrNamespaceChanged, entryErr, fileErr)
 	}
 	if err := root.Remove(base); err != nil {
 		return err
 	}
-	if err := options.ops.syncDirectory(root); err != nil {
-		return persistenceError("reclaim WAL creation stage", true, err)
+	if err := syncDir(root); err != nil {
+		if preSync {
+			return persistenceError("reclaim "+label, true, err)
+		}
+		return err
 	}
 	return nil
 }

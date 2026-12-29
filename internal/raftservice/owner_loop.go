@@ -94,6 +94,22 @@ func (loop *ownerLoop) evaluateProposalWave(now time.Time) bool {
 // request or ordering barrier from owner.ingress; draining past a held
 // request would reorder later ingress ahead of it or overwrite
 // ingressBarrier.
+func (loop *ownerLoop) dispatchOrBarrier(next ownerRequest) error {
+	if next.kind == requestProposal {
+		return loop.ingestProposal(next)
+	}
+	if leaderTransferRequest(next) {
+		return loop.handleRequest(next)
+	}
+	if loop.collector.active() {
+		if err := loop.flushProposalWave(false, false); err != nil {
+			return err
+		}
+	}
+	loop.ingressBarrier, loop.ingressBarrierPending = next, true
+	return nil
+}
+
 func (loop *ownerLoop) flushProposalWave(timedOut, drainIngress bool) error {
 	loop.proposalWaves.stopTimer()
 	if !loop.collector.active() {
@@ -357,21 +373,8 @@ func (loop *ownerLoop) handleInboundOrReadBurst(request ownerRequest) error {
 			if len(loop.readWaves.pending) > 0 {
 				loop.flushReadWave()
 			}
-			if next.kind == requestProposal {
-				if err := loop.ingestProposal(next); err != nil {
-					return err
-				}
-			} else if leaderTransferRequest(next) {
-				if err := loop.handleRequest(next); err != nil {
-					return err
-				}
-			} else {
-				if loop.collector.active() {
-					if err := loop.flushProposalWave(false, false); err != nil {
-						return err
-					}
-				}
-				loop.ingressBarrier, loop.ingressBarrierPending = next, true
+			if err := loop.dispatchOrBarrier(next); err != nil {
+				return err
 			}
 		default:
 		}
@@ -381,6 +384,14 @@ func (loop *ownerLoop) handleInboundOrReadBurst(request ownerRequest) error {
 		owner.releaseBatch(releasedItems, releasedBytes)
 	}
 	return nil
+}
+
+func (owner *Owner) settleOrSend(request ownerRequest, reply ownerReply) {
+	if request.read.delivery != nil {
+		owner.settleReadDelivery(request.read.delivery, reply)
+	} else {
+		request.reply.send(reply)
+	}
 }
 
 func (loop *ownerLoop) cleanup(runErr error) {
@@ -403,11 +414,7 @@ func (loop *ownerLoop) cleanup(runErr error) {
 		loop.owner.release(request.bytes)
 	}
 	if loop.ingressBarrierPending {
-		if loop.ingressBarrier.read.delivery != nil {
-			loop.owner.settleReadDelivery(loop.ingressBarrier.read.delivery, reply)
-		} else {
-			loop.ingressBarrier.reply.send(reply)
-		}
+		loop.owner.settleOrSend(loop.ingressBarrier, reply)
 		loop.owner.release(loop.ingressBarrier.bytes)
 		loop.ingressBarrier = ownerRequest{}
 		loop.ingressBarrierPending = false

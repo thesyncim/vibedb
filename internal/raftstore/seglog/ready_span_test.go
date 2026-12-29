@@ -41,36 +41,25 @@ func resealUnauthenticatedFrame(frame []byte) {
 
 func readySpanIdentityOffsets(frame []byte) (version, span, digest int, err error) {
 	cursor := canonicalCursor{data: frame[72:]}
-	if _, err = cursor.uvarint(); err != nil { // batch count
-		return 0, 0, 0, err
-	}
-	if _, err = cursor.uvarint(); err != nil { // group delta
-		return 0, 0, 0, err
-	}
-	flags, err := cursor.byte()
-	if err != nil || flags&batchIdentity == 0 {
+	cursor.uvarint() // batch count
+	cursor.uvarint() // group delta
+	flags := cursor.byte()
+	if cursor.err != nil || flags&batchIdentity == 0 {
 		return 0, 0, 0, ErrCorrupt
 	}
-	if _, err = cursor.uvarint(); err != nil { // incarnation
-		return 0, 0, 0, err
-	}
+	cursor.uvarint() // incarnation
 	marker := 72 + cursor.off
-	if marker >= len(frame) || frame[marker] != 0 {
+	if cursor.err != nil || marker >= len(frame) || frame[marker] != 0 {
 		return 0, 0, 0, ErrCorrupt
 	}
-	if _, err = cursor.uvarint(); err != nil { // reserved zero marker
-		return 0, 0, 0, err
-	}
+	cursor.uvarint() // reserved zero marker
 	version = 72 + cursor.off
-	if _, err = cursor.uvarint(); err != nil { // version
-		return 0, 0, 0, err
-	}
+	cursor.uvarint() // version
 	span = 72 + cursor.off
-	if _, err = cursor.uvarint(); err != nil { // span
-		return 0, 0, 0, err
-	}
-	if _, err = cursor.uvarint(); err != nil { // final ReadyID
-		return 0, 0, 0, err
+	cursor.uvarint() // span
+	cursor.uvarint() // final ReadyID
+	if cursor.err != nil {
+		return 0, 0, 0, cursor.err
 	}
 	digest = 72 + cursor.off
 	return version, span, digest, nil

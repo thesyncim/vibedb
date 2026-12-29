@@ -6,8 +6,6 @@ import (
 	"slices"
 	"sync/atomic"
 
-	pb "go.etcd.io/raft/v3/raftpb"
-
 	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
@@ -271,18 +269,7 @@ func (e *Engine) Group(group uint64) (GroupState, bool) {
 					routeErr = err
 					break
 				}
-				result.Entries = append(result.Entries, EntryLocation{
-					SegmentID:  run.SegmentID,
-					Offset:     route.ExtentOffset,
-					Bytes:      route.ExtentBytes,
-					Index:      index,
-					Term:       route.Term,
-					Type:       pb.EntryType(route.Type),
-					DataOffset: route.DataOffset,
-					DataBytes:  route.DataBytes,
-					BatchID:    route.BatchID,
-					ExtentID:   route.ExtentID,
-				})
+				result.Entries = append(result.Entries, route.toEntryLocation(run.SegmentID, index))
 				if index == ^uint64(0) {
 					break
 				}

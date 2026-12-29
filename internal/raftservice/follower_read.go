@@ -163,10 +163,7 @@ func (owner *Owner) ReadFollowerDataInto(
 	}
 	if err := context.Cause(ctx); err != nil {
 		reply.read.generation.release()
-		if useAsOf {
-			return errors.Join(err, dst.asOf.Close())
-		}
-		return errors.Join(err, dst.data.Close())
+		return errors.Join(err, closeFollowerCut(dst, useAsOf))
 	}
 	var fence replicatedstate.SnapshotFence
 	if useAsOf {
@@ -175,12 +172,7 @@ func (owner *Owner) ReadFollowerDataInto(
 		fence = dst.data.Fence()
 	}
 	if !pointReadFenceMatches(fence, request.Fence) || fence.Applied < reply.read.minimumApplied {
-		var closeErr error
-		if useAsOf {
-			closeErr = dst.asOf.Close()
-		} else {
-			closeErr = dst.data.Close()
-		}
+		closeErr := closeFollowerCut(dst, useAsOf)
 		reply.read.generation.release()
 		return errors.Join(ErrServingFence, closeErr)
 	}
@@ -190,6 +182,13 @@ func (owner *Owner) ReadFollowerDataInto(
 	dst.state = reply.read.state
 	admitted = true
 	return nil
+}
+
+func closeFollowerCut(dst *LinearizableDataReadCut, useAsOf bool) error {
+	if useAsOf {
+		return dst.asOf.Close()
+	}
+	return dst.data.Close()
 }
 
 // ReadFollowerDataInto forwards to the owning lane for request.Fence.Group.

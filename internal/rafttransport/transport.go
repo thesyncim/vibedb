@@ -89,12 +89,9 @@ type OrdinaryTransport struct {
 	boot             uint64
 	frames           boundedFrameBufferCache
 
-	// peers and byNode are mutated only under mu. Hot-path lookups read the
-	// immutable COW snapshot published in dirSnap without acquiring mu.
-	// byNode stays nil while len(peers) <= transportLinearPeerCap.
+	// peers is mutated only under mu. Hot-path lookups read the immutable COW
+	// snapshot published in dirSnap without acquiring mu.
 	peers    []*ordinaryPeer
-	byNode   []peerHashSlot
-	byMask   uint64
 	dirSnap  atomic.Pointer[peerDirectorySnap]
 	workerWG sync.WaitGroup
 

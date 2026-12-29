@@ -149,14 +149,6 @@ type catalogRecord struct {
 //	3832..3868 retired-checkpoint count and canonical zero padding
 //	3868..4060 four 48-byte retired checkpoint ID/hash descriptors
 //	4060..4092 HMAC-SHA256; 4092..4096 CRC32C
-func marshalMetadataSlot(dst []byte, slot metadataSlot, key [32]byte) error {
-	if key == ([32]byte{}) {
-		return ErrBounds
-	}
-	var sum [32]byte
-	return marshalMetadataSlotMAC(dst, slot, hmac.New(sha256.New, key[:]), &sum)
-}
-
 func marshalMetadataSlotMAC(dst []byte, slot metadataSlot, mac hash.Hash, sum *[32]byte) error {
 	if len(dst) != metadataSlotBytes || mac == nil || validateMetadataSlot(slot) != nil {
 		return ErrBounds

@@ -74,18 +74,15 @@ func (owner *Owner) ReadLinearizableBarrier(
 		if reply.read.authorityFast {
 			// The token's commit floor is linearizable only once the token is
 			// proven still current after capture, as for a data read.
-			if validationErr := owner.validateReadAuthority(
-				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken,
+			if retry, validationErr := owner.confirmReadAuthority(
+				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken, attempt == 0,
 			); validationErr != nil {
-				retry := attempt == 0 && readAuthorityFallback(validationErr)
-				owner.recordAuthorityValidation(request.Fence.Group, validationErr, retry)
 				reply.read.generation.release()
 				if retry {
 					continue
 				}
 				return LinearizableBarrierResult{}, validationErr
 			}
-			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		reply.read.generation.release()
 		if err := context.Cause(ctx); err != nil {

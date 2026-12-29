@@ -31,7 +31,8 @@ func TestCanonicalUvarintParity(t *testing.T) {
 		wantOK := n > 0 && binary.PutUvarint(canonical[:], wantVal) == n
 
 		c := canonicalCursor{data: raw}
-		gotVal, err := c.uvarint()
+		gotVal := c.uvarint()
+		err := c.err
 		if (err == nil) != wantOK || (wantOK && (gotVal != wantVal || c.off != n)) {
 			t.Fatalf("cursor case %d (%x): got=(%d,%d,%v) want=(%d,%d,%v)", i, raw, gotVal, c.off, err, wantVal, n, wantOK)
 		}

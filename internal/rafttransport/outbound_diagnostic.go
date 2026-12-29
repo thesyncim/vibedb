@@ -7,8 +7,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -70,14 +69,14 @@ func peerFailureFromFrame(node NodeID, phase string, frame []byte, err error) Pe
 			frame = frame[StreamRecordHeaderBytes : StreamRecordHeaderBytes+frameSize]
 		}
 	}
-	header, _, parseErr := parseFrame(frame)
+	header, payload, parseErr := parseFrame(frame)
 	if parseErr != nil {
 		return failure
 	}
 	failure.Group = header.group
 	failure.From, failure.To = header.from, header.to
 	failure.Version = header.version
-	failure.MessageType, failure.Index, failure.Term = outboundFrameMetadata(header, frame)
+	failure.MessageType, failure.Index, failure.Term = outboundFrameMetadata(header, payload)
 	switch header.kind {
 	case frameKindAuthority:
 		failure.Kind = "authority"
@@ -119,21 +118,43 @@ func (transport *OrdinaryTransport) recordPeerFailure(
 }
 
 // outboundFrameMetadata extracts protobuf metadata only after the frame
-// header has passed parseFrame. Authority and closed-timestamp frames
-// intentionally have no Raft message index/term and retain zero values.
-func outboundFrameMetadata(header frameHeader, frame []byte) (int32, uint64, uint64) {
-	if header.kind != frameKindOrdinary || len(frame) < FrameHeaderBytes {
+// header has passed parseFrame. Authority frames intentionally have no Raft
+// message index/term and retain zero values.
+func outboundFrameMetadata(header frameHeader, payload []byte) (int32, uint64, uint64) {
+	if header.kind != frameKindOrdinary {
 		return 0, 0, 0
 	}
-	_, payload, err := parseFrame(frame)
-	if err != nil {
-		return 0, 0, 0
+	var msgType int32
+	var index, term uint64
+	for len(payload) > 0 {
+		num, wt, n := protowire.ConsumeTag(payload)
+		if n < 0 {
+			return 0, 0, 0
+		}
+		payload = payload[n:]
+		if wt == protowire.VarintType && (num == 1 || num == 4 || num == 6) {
+			v, vn := protowire.ConsumeVarint(payload)
+			if vn < 0 {
+				return 0, 0, 0
+			}
+			switch num {
+			case 1:
+				msgType = int32(v)
+			case 4:
+				term = v
+			case 6:
+				index = v
+			}
+			payload = payload[vn:]
+			continue
+		}
+		vn := protowire.ConsumeFieldValue(num, wt, payload)
+		if vn < 0 {
+			return 0, 0, 0
+		}
+		payload = payload[vn:]
 	}
-	message := new(pb.Message)
-	if err := (proto.UnmarshalOptions{DiscardUnknown: false, RecursionLimit: 8}).Unmarshal(payload, message); err != nil {
-		return 0, 0, 0
-	}
-	return int32(message.GetType()), message.GetIndex(), message.GetTerm()
+	return msgType, index, term
 }
 
 // outboundFailure adds only the routing metadata needed to correlate a

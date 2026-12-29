@@ -19,59 +19,67 @@ type Metrics struct {
 	Syncs     uint64
 }
 
-func (store *Store) Metrics() Metrics {
+func storeRead[T any](store *Store, fromSnap func(*storeReadSnapshot) T, fromStore func(*Store) T) T {
 	if store == nil {
-		return Metrics{}
+		var zero T
+		return zero
 	}
 	if snap := store.readSnap.Load(); snap != nil {
-		if snap.closed {
-			return Metrics{}
-		}
-		live := snap.liveBytes
-		if live < 0 {
-			live = 0
-		}
-		return Metrics{LiveBytes: uint64(live), Entries: uint64(len(snap.entries)), Syncs: snap.syncCount}
+		return fromSnap(snap)
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
-	if store.closed {
-		return Metrics{}
+	return fromStore(store)
+}
+
+func storeReadChecked[T any](store *Store, fromSnap func(*storeReadSnapshot) T, fromStore func(*Store) T) (T, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				var zero T
+				return zero, snap.usableErr
+			}
+			return fromSnap(snap), nil
+		}
 	}
-	entries := uint64(len(store.image.entries))
-	live := store.image.liveBytes
-	if live < 0 {
-		live = 0
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if err := store.checkLocked(); err != nil {
+		var zero T
+		return zero, err
 	}
-	return Metrics{LiveBytes: uint64(live), Entries: entries, Syncs: store.syncCount}
+	return fromStore(store), nil
+}
+
+func (store *Store) Metrics() Metrics {
+	return storeRead(store,
+		func(s *storeReadSnapshot) Metrics {
+			if s.closed {
+				return Metrics{}
+			}
+			return Metrics{LiveBytes: uint64(max(s.liveBytes, 0)), Entries: uint64(len(s.entries)), Syncs: s.syncCount}
+		},
+		func(s *Store) Metrics {
+			if s.closed {
+				return Metrics{}
+			}
+			return Metrics{LiveBytes: uint64(max(s.image.liveBytes, 0)), Entries: uint64(len(s.image.entries)), Syncs: s.syncCount}
+		},
+	)
 }
 
 // CapacityProfile returns the authenticated static-base and sealed live-entry
 // bound used by higher-level admission proofs. It neither reserves WAL space
 // nor predicts whether ReserveReady will succeed for the next input.
 func (store *Store) CapacityProfile() (CapacityProfile, error) {
-	if store != nil {
-		if snap := store.readSnap.Load(); snap != nil {
-			if snap.usableErr != nil {
-				return CapacityProfile{}, snap.usableErr
-			}
-			return CapacityProfile{
-				Format:       CapacityFormatImmutableBase,
-				LogBaseIndex: snap.snapshotIndex,
-				MaxEntries:   store.options.maxEntries,
-			}, nil
-		}
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	if err := store.checkLocked(); err != nil {
-		return CapacityProfile{}, err
-	}
-	return CapacityProfile{
-		Format:       CapacityFormatImmutableBase,
-		LogBaseIndex: store.header.snapshot.GetMetadata().GetIndex(),
-		MaxEntries:   store.options.maxEntries,
-	}, nil
+	return storeReadChecked(store,
+		func(s *storeReadSnapshot) CapacityProfile {
+			return CapacityProfile{Format: CapacityFormatImmutableBase, LogBaseIndex: s.snapshotIndex, MaxEntries: store.options.maxEntries}
+		},
+		func(s *Store) CapacityProfile {
+			return CapacityProfile{Format: CapacityFormatImmutableBase, LogBaseIndex: s.header.snapshot.GetMetadata().GetIndex(), MaxEntries: s.options.maxEntries}
+		},
+	)
 }
 
 // ReserveReady checks proposal or inbound-append admission headroom for one
@@ -345,27 +353,15 @@ func (store *Store) LastIndex() (uint64, error) {
 // published copy-on-write vector capped at its length, so later appends and
 // generation adoption never mutate what the view holds.
 func (store *Store) FrozenLogView() (raftmodel.FrozenLog, error) {
-	if store != nil {
-		if snap := store.readSnap.Load(); snap != nil {
-			if snap.usableErr != nil {
-				return raftmodel.FrozenLog{}, snap.usableErr
-			}
-			return raftmodel.FrozenLog{
-				First: snap.first, Last: snap.last, BaseTerm: snap.baseTerm,
-				Entries: snap.entries,
-			}, nil
-		}
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	if err := store.checkLocked(); err != nil {
-		return raftmodel.FrozenLog{}, err
-	}
-	entries := store.image.entries
-	return raftmodel.FrozenLog{
-		First: store.image.first, Last: store.image.last, BaseTerm: store.image.baseTerm,
-		Entries: entries[:len(entries):len(entries)],
-	}, nil
+	return storeReadChecked(store,
+		func(s *storeReadSnapshot) raftmodel.FrozenLog {
+			return raftmodel.FrozenLog{First: s.first, Last: s.last, BaseTerm: s.baseTerm, Entries: s.entries}
+		},
+		func(s *Store) raftmodel.FrozenLog {
+			entries := s.image.entries
+			return raftmodel.FrozenLog{First: s.image.first, Last: s.image.last, BaseTerm: s.image.baseTerm, Entries: entries[:len(entries):len(entries)]}
+		},
+	)
 }
 
 // FirstIndex implements raft.Storage.
@@ -389,71 +385,45 @@ func (store *Store) FirstIndex() (uint64, error) {
 // Snapshot implements raft.Storage and returns the detached immutable base
 // sealed into this WAL generation.
 func (store *Store) Snapshot() (*pb.Snapshot, error) {
-	if store != nil {
-		if snap := store.readSnap.Load(); snap != nil {
-			if snap.usableErr != nil {
-				return nil, snap.usableErr
-			}
-			return cloneSnapshot(snap.snapshot), nil
-		}
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	if err := store.checkLocked(); err != nil {
-		return nil, err
-	}
-	return cloneSnapshot(store.header.snapshot), nil
+	return storeReadChecked(store,
+		func(s *storeReadSnapshot) *pb.Snapshot { return cloneSnapshot(s.snapshot) },
+		func(s *Store) *pb.Snapshot { return cloneSnapshot(s.header.snapshot) },
+	)
 }
 
 // SnapshotIndex returns the base index of the sealed immutable snapshot without
 // cloning its payload.
 func (store *Store) SnapshotIndex() (uint64, error) {
-	if store != nil {
-		if snap := store.readSnap.Load(); snap != nil {
-			if snap.usableErr != nil {
-				return 0, snap.usableErr
-			}
-			return snap.snapshotIndex, nil
-		}
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	if err := store.checkLocked(); err != nil {
-		return 0, err
-	}
-	return store.header.snapshot.GetMetadata().GetIndex(), nil
+	return storeReadChecked(store,
+		func(s *storeReadSnapshot) uint64 { return s.snapshotIndex },
+		func(s *Store) uint64 { return s.header.snapshot.GetMetadata().GetIndex() },
+	)
 }
 
 // Identity returns a detached copy of the sealed immutable identity.
 func (store *Store) Identity() Identity {
-	if store == nil {
-		return Identity{}
-	}
-	if snap := store.readSnap.Load(); snap != nil {
-		result := snap.identity
-		result.Distribution = strings.Clone(result.Distribution)
-		result.Shard = strings.Clone(result.Shard)
-		return result
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	result := store.header.identity
-	result.Distribution = strings.Clone(result.Distribution)
-	result.Shard = strings.Clone(result.Shard)
-	return result
+	return storeRead(store,
+		func(s *storeReadSnapshot) Identity {
+			r := s.identity
+			r.Distribution = strings.Clone(r.Distribution)
+			r.Shard = strings.Clone(r.Shard)
+			return r
+		},
+		func(s *Store) Identity {
+			r := s.header.identity
+			r.Distribution = strings.Clone(r.Distribution)
+			r.Shard = strings.Clone(r.Shard)
+			return r
+		},
+	)
 }
 
 // WrappedKeyMetadata returns detached opaque provider metadata.
 func (store *Store) WrappedKeyMetadata() []byte {
-	if store == nil {
-		return nil
-	}
-	if snap := store.readSnap.Load(); snap != nil {
-		return append([]byte(nil), snap.wrapped...)
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	return append([]byte(nil), store.header.wrapped...)
+	return storeRead(store,
+		func(s *storeReadSnapshot) []byte { return append([]byte(nil), s.wrapped...) },
+		func(s *Store) []byte { return append([]byte(nil), s.header.wrapped...) },
+	)
 }
 
 // AuthenticatedWrappedKeyMetadata returns the retained provider metadata only
@@ -476,15 +446,10 @@ func (store *Store) AuthenticatedWrappedKeyMetadata(key Key) ([]byte, error) {
 }
 
 func (store *Store) TopologyRecoveryEpoch() uint64 {
-	if store == nil {
-		return 0
-	}
-	if snap := store.readSnap.Load(); snap != nil {
-		return snap.topologyRecoveryEpoch
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	return store.header.topologyRecoveryEpoch
+	return storeRead(store,
+		func(s *storeReadSnapshot) uint64 { return s.topologyRecoveryEpoch },
+		func(s *Store) uint64 { return s.header.topologyRecoveryEpoch },
+	)
 }
 
 // RecoveredTornCurrentSlot reports that Open selected one authenticated slot
@@ -493,25 +458,15 @@ func (store *Store) TopologyRecoveryEpoch() uint64 {
 // emit high-severity telemetry and quarantine the member before serving or
 // topology rejoin.
 func (store *Store) RecoveredTornCurrentSlot() bool {
-	if store == nil {
-		return false
-	}
-	if snap := store.readSnap.Load(); snap != nil {
-		return snap.recoveredTornSlot
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	return store.recoveredTornSlot
+	return storeRead(store,
+		func(s *storeReadSnapshot) bool { return s.recoveredTornSlot },
+		func(s *Store) bool { return s.recoveredTornSlot },
+	)
 }
 
 func (store *Store) SyncCount() uint64 {
-	if store == nil {
-		return 0
-	}
-	if snap := store.readSnap.Load(); snap != nil {
-		return snap.syncCount
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	return store.syncCount
+	return storeRead(store,
+		func(s *storeReadSnapshot) uint64 { return s.syncCount },
+		func(s *Store) uint64 { return s.syncCount },
+	)
 }

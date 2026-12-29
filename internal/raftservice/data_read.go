@@ -468,11 +468,9 @@ func (owner *Owner) readLinearizableDataInto(
 			return errors.Join(ErrServingFence, closeErr)
 		}
 		if reply.read.authorityFast {
-			if validationErr := owner.validateReadAuthority(
-				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken,
+			if retry, validationErr := owner.confirmReadAuthority(
+				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken, attempt == 0,
 			); validationErr != nil {
-				retry := attempt == 0 && readAuthorityFallback(validationErr)
-				owner.recordAuthorityValidation(request.Fence.Group, validationErr, retry)
 				closeErr := dst.data.Close()
 				reply.read.generation.release()
 				if retry && closeErr == nil {
@@ -480,7 +478,6 @@ func (owner *Owner) readLinearizableDataInto(
 				}
 				return errors.Join(validationErr, closeErr)
 			}
-			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		dst.generation, dst.owner = reply.read.generation, owner
 		dst.source = source

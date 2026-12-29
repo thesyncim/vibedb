@@ -54,14 +54,9 @@ func (owner *Owner) beginLeaderTransfer(request ownerRequest) error {
 		// the Owner's coalesced wake gets a turn. Reap only that canceled entry
 		// here, preserving the exact successor guard and never releasing a
 		// successor's lifecycle state.
-		if pending.prepared {
-			cancelErr := owner.host.CancelLeaderTransfer(request.group, pending.guard)
-			if cancelErr != nil && !errors.Is(cancelErr, raftmember.ErrLeaderTransferGuard) {
-				owner.settlePendingLeaderTransfer(request.group, pending, cancelErr)
-				return cancelErr
-			}
+		if err := owner.abortPendingLeaderTransfer(request.group, pending); err != nil {
+			return err
 		}
-		owner.settlePendingLeaderTransfer(request.group, pending, context.Canceled)
 	}
 	if request.transferDelivery.state.Load() != transferDeliveryPending {
 		// Cancellation can race the cleanup above. Recheck before the first
@@ -163,6 +158,18 @@ func leaderTransferRetryable(err error) bool {
 		errors.Is(err, raftmember.ErrResultSettlementPending)
 }
 
+func (owner *Owner) abortPendingLeaderTransfer(key raftmember.GroupKey, pending *pendingLeaderTransfer) error {
+	if pending.prepared {
+		cancelErr := owner.host.CancelLeaderTransfer(key, pending.guard)
+		if cancelErr != nil && !errors.Is(cancelErr, raftmember.ErrLeaderTransferGuard) {
+			owner.settlePendingLeaderTransfer(key, pending, cancelErr)
+			return cancelErr
+		}
+	}
+	owner.settlePendingLeaderTransfer(key, pending, context.Canceled)
+	return nil
+}
+
 func (owner *Owner) settlePendingLeaderTransfer(
 	key raftmember.GroupKey, pending *pendingLeaderTransfer, err error,
 ) {
@@ -224,17 +231,7 @@ func (owner *Owner) advancePendingLeaderTransfers() error {
 		}
 		delivery := pending.request.transferDelivery
 		if delivery != nil && delivery.state.Load() == transferDeliveryCanceled {
-			if pending.prepared {
-				cancelErr := owner.host.CancelLeaderTransfer(key, pending.guard)
-				if cancelErr != nil && !errors.Is(cancelErr, raftmember.ErrLeaderTransferGuard) {
-					// A consumed guard cannot be canceled, but it should never be
-					// present in this branch because Dispatching is one-way. Preserve
-					// the exact cleanup error without touching a successor guard.
-					owner.settlePendingLeaderTransfer(key, pending, cancelErr)
-					continue
-				}
-			}
-			owner.settlePendingLeaderTransfer(key, pending, context.Canceled)
+			_ = owner.abortPendingLeaderTransfer(key, pending)
 			continue
 		}
 		if delivery != nil && delivery.state.Load() != transferDeliveryPending {
@@ -269,11 +266,7 @@ func (owner *Owner) advancePendingLeaderTransfers() error {
 		switch pending.request.kind {
 		case requestMembership:
 			_, validationErr = owner.validateMembershipAdmission(pending.request.membership)
-		case requestSplitSourceLeadership:
-			validationErr = owner.validateLeaderTransferAdmission(
-				pending.request.fence, pending.request.targetMember,
-			)
-		case requestSchemaLeadershipTransfer:
+		case requestSplitSourceLeadership, requestSchemaLeadershipTransfer:
 			validationErr = owner.validateLeaderTransferAdmission(
 				pending.request.fence, pending.request.targetMember,
 			)

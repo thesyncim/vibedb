@@ -278,7 +278,7 @@ func (owner *Owner) ReadPoint(
 			Value: value.Value, State: reply.read.state}, lease, nil
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		reply, err := owner.enqueuePointRead(ctx, request, key, attempt != 0)
+		reply, err := owner.enqueueAuthorizedPointRead(ctx, request.Fence, request.MinimumApplied, request.Capability, request.Authorize, cap(key), attempt != 0)
 		if err != nil {
 			return PointReadResult{}, nil, err
 		}
@@ -307,11 +307,9 @@ func (owner *Owner) ReadPoint(
 				generation.release()
 				return PointReadResult{}, nil, cause
 			}
-			if validationErr := owner.validateReadAuthority(
-				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken,
+			if retry, validationErr := owner.confirmReadAuthority(
+				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken, attempt == 0,
 			); validationErr != nil {
-				retry := attempt == 0 && readAuthorityFallback(validationErr)
-				owner.recordAuthorityValidation(request.Fence.Group, validationErr, retry)
 				generation.release()
 				if retry {
 					lease.releaseValue()
@@ -319,7 +317,6 @@ func (owner *Owner) ReadPoint(
 				}
 				return PointReadResult{}, nil, validationErr
 			}
-			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		generation.release()
 		handedOff = true
@@ -373,7 +370,7 @@ func (owner *Owner) ReadPointBatch(
 	}()
 	owned := append([]byte(nil), request.Packed...)
 	for attempt := 0; attempt < 2; attempt++ {
-		reply, err := owner.enqueuePointBatchRead(ctx, request, owned, attempt != 0)
+		reply, err := owner.enqueueAuthorizedPointRead(ctx, request.Fence, request.MinimumApplied, request.Capability, request.Authorize, cap(owned), attempt != 0)
 		if err != nil {
 			return PointReadBatchResult{}, nil, err
 		}
@@ -412,18 +409,15 @@ func (owner *Owner) ReadPointBatch(
 				generation.release()
 				return PointReadBatchResult{}, nil, cause
 			}
-			if validationErr := owner.validateReadAuthority(
-				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken,
+			if retry, validationErr := owner.confirmReadAuthority(
+				ctx, request.Fence, reply.read.generation, reply.read.authorityPermit, reply.read.authorityToken, attempt == 0,
 			); validationErr != nil {
-				retry := attempt == 0 && readAuthorityFallback(validationErr)
-				owner.recordAuthorityValidation(request.Fence.Group, validationErr, retry)
 				generation.release()
 				if retry {
 					continue
 				}
 				return PointReadBatchResult{}, nil, validationErr
 			}
-			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		generation.release()
 		handedOff = true
@@ -431,6 +425,15 @@ func (owner *Owner) ReadPointBatch(
 			State: reply.read.state}, lease, nil
 	}
 	return PointReadBatchResult{}, nil, ErrServingFence
+}
+
+// ReadPointBatch routes the complete batch to its exact published group owner.
+// The owner retains the same single ReadIndex, generation lease and coherent
+// relation-cut checks as a direct batch call; this layer does not split it.
+func (owners *ExecutionOwners) ReadPointBatch(ctx context.Context, request PointReadBatchRequest) (PointReadBatchResult, PointReadLease, error) {
+	return routeLease(owners, request.Fence.Group, func(owner *Owner) (PointReadBatchResult, PointReadLease, error) {
+		return owner.ReadPointBatch(ctx, request)
+	})
 }
 
 // ReadTransaction serves one bounded transaction-control recovery read after
@@ -619,19 +622,10 @@ func (owner *Owner) ReadLinearizableSnapshot(ctx context.Context,
 }
 
 func pointReadFenceMatches(fence replicatedstate.SnapshotFence, serving ServingFence) bool {
-	binding := fence.Binding
-	return binding.ClusterID == serving.Group.ClusterID &&
-		binding.ClusterIncarnation == serving.Group.ClusterIncarnation &&
-		binding.TopologyRecoveryEpoch == serving.Group.TopologyRecoveryEpoch &&
-		binding.ShardIncarnation == serving.Group.ShardIncarnation &&
-		binding.GroupID == serving.Group.GroupID &&
-		binding.AllocationGeneration == serving.AllocationGeneration &&
-		binding.ActivePolicyGeneration == serving.Command.ActivePolicyGeneration &&
-		binding.ProtectionEpoch == serving.Command.ProtectionEpoch &&
-		binding.OwnershipEpoch == serving.Command.OwnershipEpoch &&
-		binding.SchemaGeneration == serving.Command.SchemaGeneration &&
+	b := fence.Binding
+	return bindingMatchesGroup(b, serving.Group, serving.AllocationGeneration) &&
+		bindingMatchesCommand(b, serving.Command) &&
+		b.SchemaGeneration == serving.Command.SchemaGeneration &&
 		fence.RelationManifestDigest == serving.Command.RelationManifestDigest &&
-		fence.ReplicaSetVersion == serving.Command.ReplicaSetVersion &&
-		binding.RoutingVersion == serving.Command.RoutingVersion &&
-		binding.RouteGeneration == serving.Command.RouteGeneration
+		fence.ReplicaSetVersion == serving.Command.ReplicaSetVersion
 }

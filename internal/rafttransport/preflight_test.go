@@ -32,8 +32,9 @@ func TestPreflightAcceptsCanonicalOrdinaryPayloads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
 			}
-			if err := preflightOrdinaryPayload(payload); err != nil {
-				t.Fatalf("preflightOrdinaryPayload: %v", err)
+			var hb *heartbeatSlot
+			if _, err := decodeCanonicalOrdinaryMessage(payload, 12, 11, nil, nil, &hb); err != nil {
+				t.Fatalf("decodeCanonicalOrdinaryMessage: %v", err)
 			}
 		})
 	}
@@ -44,7 +45,8 @@ func TestPreflightTimeoutNowRequiresExactCanonicalFields(t *testing.T) {
 	payload = wireVarint(payload, 2, 11)
 	payload = wireVarint(payload, 3, 12)
 	payload = wireVarint(payload, 4, 5)
-	if err := preflightOrdinaryPayload(payload); err != nil {
+	var hb *heartbeatSlot
+	if _, err := decodeCanonicalOrdinaryMessage(payload, 12, 11, nil, nil, &hb); err != nil {
 		t.Fatalf("exact TimeoutNow: %v", err)
 	}
 	largeEntry := wireVarint(nil, 1, uint64(pb.EntryNormal))
@@ -61,7 +63,7 @@ func TestPreflightTimeoutNowRequiresExactCanonicalFields(t *testing.T) {
 		append(append([]byte(nil), payload...), 0x80),
 	}
 	for index, malformed := range tests {
-		if err := preflightOrdinaryPayload(malformed); !errors.Is(err, ErrInvalidFrame) {
+		if _, err := decodeCanonicalOrdinaryMessage(malformed, 12, 11, nil, nil, &hb); !errors.Is(err, ErrInvalidFrame) {
 			t.Fatalf("case %d error = %v, want ErrInvalidFrame", index, err)
 		}
 	}
@@ -109,7 +111,7 @@ func TestPreflightRejectsMalformedAndNoncanonicalProtobuf(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if err := preflightOrdinaryPayload(test.payload); !errors.Is(err, ErrInvalidFrame) {
+			if _, err := decodeCanonicalOrdinaryMessage(test.payload, 0, 0, nil, nil, nil); !errors.Is(err, ErrInvalidFrame) {
 				t.Fatalf("error = %v, want ErrInvalidFrame", err)
 			}
 		})
@@ -131,7 +133,7 @@ func TestPreflightRejectsGraphAmplificationFieldsBeforeTraversal(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if err := preflightOrdinaryPayload(test.payload); !errors.Is(err, ErrUnsupportedFrame) {
+			if _, err := decodeCanonicalOrdinaryMessage(test.payload, 0, 0, nil, nil, nil); !errors.Is(err, ErrUnsupportedFrame) {
 				t.Fatalf("error = %v, want ErrUnsupportedFrame", err)
 			}
 		})
@@ -143,17 +145,17 @@ func TestPreflightRejectsTooManyTinyEntries(t *testing.T) {
 	for range raftmodel.MaxMessageEntries + 1 {
 		payload = wireBytes(payload, 7, nil)
 	}
-	if err := preflightOrdinaryPayload(payload); !errors.Is(err, ErrFrameTooLarge) {
+	if _, err := decodeCanonicalOrdinaryMessage(payload, 0, 0, nil, nil, nil); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("error = %v, want ErrFrameTooLarge", err)
 	}
 }
 
 func TestPreflightRejectsContextAndEntryDataAboveSemanticBounds(t *testing.T) {
-	if err := preflightOrdinaryPayload(wireBytes(nil, 12, make([]byte, raftmodel.MaxReadContextBytes+1))); !errors.Is(err, ErrFrameTooLarge) {
+	if _, err := decodeCanonicalOrdinaryMessage(wireBytes(nil, 12, make([]byte, raftmodel.MaxReadContextBytes+1)), 0, 0, nil, nil, nil); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("context error = %v, want ErrFrameTooLarge", err)
 	}
 	entry := wireBytes(nil, 4, make([]byte, raftmodel.MaxProposalBytes+1))
-	if err := preflightOrdinaryPayload(wireBytes(nil, 7, entry)); !errors.Is(err, ErrFrameTooLarge) {
+	if _, err := decodeCanonicalOrdinaryMessage(wireBytes(nil, 7, entry), 0, 0, nil, nil, nil); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("entry data error = %v, want ErrFrameTooLarge", err)
 	}
 }

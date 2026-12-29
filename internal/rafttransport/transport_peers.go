@@ -140,9 +140,6 @@ func peerCacheShard(node NodeID) uint8 {
 }
 
 func (transport *OrdinaryTransport) peerByNodeLocked(node NodeID) *ordinaryPeer {
-	if len(transport.byNode) > 0 {
-		return lookupPeerHashSlots(transport.peers, transport.byNode, transport.byMask, node)
-	}
 	for _, peer := range transport.peers {
 		if peer.node == node {
 			return peer
@@ -151,34 +148,20 @@ func (transport *OrdinaryTransport) peerByNodeLocked(node NodeID) *ordinaryPeer 
 	return nil
 }
 
-func (transport *OrdinaryTransport) rebuildByNodeLocked() {
-	if len(transport.peers) <= transportLinearPeerCap {
-		transport.byNode = nil
-		transport.byMask = 0
-		return
-	}
-	transport.byNode, transport.byMask = buildPeerHashSlots(transport.peers)
-}
-
 func (transport *OrdinaryTransport) addPeerLocked(peer *ordinaryPeer) {
 	transport.peers = append(transport.peers, peer)
-	transport.rebuildByNodeLocked()
 }
 
 func (transport *OrdinaryTransport) removePeerLocked(peer *ordinaryPeer) bool {
-	if transport.peerByNodeLocked(peer.node) != peer {
-		return false
-	}
 	for index, candidate := range transport.peers {
 		if candidate == peer {
 			copy(transport.peers[index:], transport.peers[index+1:])
 			transport.peers[len(transport.peers)-1] = nil
 			transport.peers = transport.peers[:len(transport.peers)-1]
-			break
+			return true
 		}
 	}
-	transport.rebuildByNodeLocked()
-	return true
+	return false
 }
 
 func (transport *OrdinaryTransport) publishByNodeLocked() {
@@ -279,7 +262,7 @@ func (transport *OrdinaryTransport) EnrollPeerContext(
 	if transport == nil || transport.registry == nil {
 		return ErrInvalidTransport
 	}
-	return transport.registry.EnrollPeerContextWithCommit(ctx, intent, verifier, nil)
+	return transport.registry.enrollPeerWithCommitContext(ctx, intent, verifier, nil)
 }
 
 // EnrollMember is the atomic physical-peer plus existing-group member
@@ -289,17 +272,7 @@ func (transport *OrdinaryTransport) EnrollMember(
 	intent EnrollmentIntent,
 	verifier EnrollmentVerifier,
 ) error {
-	return transport.EnrollMemberContext(context.Background(), intent, verifier)
-}
-
-// EnrollMemberContext is the cancellation-aware exact-member enrollment path.
-// Verifier I/O completes before registry/transport locks are taken.
-func (transport *OrdinaryTransport) EnrollMemberContext(
-	ctx context.Context,
-	intent EnrollmentIntent,
-	verifier EnrollmentVerifier,
-) error {
-	return transport.EnrollMemberContextWithCommit(ctx, intent, verifier, nil)
+	return transport.EnrollMemberContextWithCommit(context.Background(), intent, verifier, nil)
 }
 
 // EnrollMemberContextWithCommit enrolls one existing-group member and runs
@@ -425,60 +398,4 @@ func (transport *OrdinaryTransport) startPeerLocked(peer *ordinaryPeer) {
 		defer close(peer.done)
 		transport.runPeer(peer)
 	}()
-}
-
-// RetirePeer removes one transport worker only after the registry proves that
-// no current authority or transition references the physical identity and the
-// queue has no outstanding send.  The worker is joined before its map entry is
-// forgotten, which prevents abandoned reconnect goroutines during churn.
-func (transport *OrdinaryTransport) RetirePeer(node NodeID) error {
-	if transport == nil || node == (NodeID{}) {
-		return ErrNodeNotFound
-	}
-	peerRecord, err := transport.registry.PhysicalPeer(node)
-	if err != nil {
-		return err
-	}
-	proof := PeerRetirementProof{
-		NodeID: node, Incarnation: peerRecord.Incarnation, Revision: peerRecord.Revision,
-		DirectoryRevision: transport.registry.PeerDirectoryRevision(),
-		DirectoryDigest:   transport.registry.PeerDirectoryDigest(),
-	}
-	return transport.RetirePeerWithProof(proof)
-}
-
-func (transport *OrdinaryTransport) RetirePeerWithProof(proof PeerRetirementProof) error {
-	if transport == nil || proof.NodeID == (NodeID{}) {
-		return ErrNodeNotFound
-	}
-	var peer *ordinaryPeer
-	err := transport.registry.RetirePhysicalPeer(proof, func() error {
-		transport.mu.Lock()
-		defer transport.mu.Unlock()
-		peer = transport.peerByNodeLocked(proof.NodeID)
-		if peer == nil {
-			// A registry may be used without a local queue (for example before
-			// an empty node starts its transport).  Retiring its directory entry
-			// is still safe; there is no worker or pending frame to join.
-			return nil
-		}
-		peer.mu.Lock()
-		defer peer.mu.Unlock()
-		if peer.state.isRetiring() {
-			return ErrPeerConflict
-		}
-		if peer.count != 0 || peer.reservedFrames != 0 || peer.bytes != 0 || peer.reservedBytes != 0 ||
-			peer.inFlightFrames != 0 || peer.inFlightBytes != 0 {
-			return ErrPeerBusy
-		}
-		peer.markRetiringLocked()
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if peer != nil {
-		transport.releaseRetiredPeer(peer)
-	}
-	return nil
 }

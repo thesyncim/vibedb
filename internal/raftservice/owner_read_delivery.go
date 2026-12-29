@@ -95,18 +95,19 @@ type readDelivery struct {
 	generation     *ownerGeneration
 }
 
-type pendingReadSlot struct {
-	key         [16]byte
+type pendingReadVal struct {
 	delivery    *readDelivery
 	waitersHead *readDelivery
-	occupied    bool
 }
+
+type readContextHasher struct{}
+
+func (readContextHasher) hash(key [16]byte) uint64 { return hashReadContext64(key) }
 
 // pendingReadTable is a zero-unsafe open-addressed table keyed by 16-byte
 // ReadIndex context with intrusive waiter lists and backward-shift deletion.
 type pendingReadTable struct {
-	slots []pendingReadSlot
-	len   int
+	openTable[[16]byte, pendingReadVal, readContextHasher]
 }
 
 func hashReadContext64(key [16]byte) uint64 {
@@ -126,128 +127,27 @@ func newPendingReadTable(hint int) pendingReadTable {
 	return t
 }
 
-func (t *pendingReadTable) grow(newCap int) {
-	if newCap < 8 {
-		newCap = 8
-	}
-	if newCap&(newCap-1) != 0 {
-		n := 8
-		for n < newCap {
-			n <<= 1
-		}
-		newCap = n
-	}
-	old := t.slots
-	t.slots = make([]pendingReadSlot, newCap)
-	mask := uint64(newCap - 1)
-	t.len = 0
-	for i := range old {
-		if !old[i].occupied {
-			continue
-		}
-		idx := hashReadContext64(old[i].key) & mask
-		for t.slots[idx].occupied {
-			idx = (idx + 1) & mask
-		}
-		t.slots[idx] = old[i]
-		t.len++
-	}
-}
-
-func (t *pendingReadTable) has(key [16]byte) bool {
-	n := len(t.slots)
-	if n == 0 {
-		return false
-	}
-	mask := uint64(n - 1)
-	idx := hashReadContext64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return false
-		}
-		if s.key == key {
-			return true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
 func (t *pendingReadTable) put(key [16]byte, delivery *readDelivery) {
-	if len(t.slots) == 0 {
-		t.grow(8)
-	} else if (t.len+1)*4 >= len(t.slots)*3 {
-		t.grow(len(t.slots) * 2)
+	if slot, ok := t.getPtr(key); ok {
+		slot.delivery = delivery
+		return
 	}
-	mask := uint64(len(t.slots) - 1)
-	idx := hashReadContext64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			t.slots[idx] = pendingReadSlot{key: key, delivery: delivery, occupied: true}
-			t.len++
-			return
-		}
-		if s.key == key {
-			s.delivery = delivery
-			return
-		}
-		idx = (idx + 1) & mask
-	}
+	t.openTable.put(key, pendingReadVal{delivery: delivery})
 }
 
 func (t *pendingReadTable) addWaiter(key [16]byte, waiter *readDelivery) bool {
-	n := len(t.slots)
-	if n == 0 {
+	slot, ok := t.getPtr(key)
+	if !ok {
 		return false
 	}
-	mask := uint64(n - 1)
-	idx := hashReadContext64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return false
-		}
-		if s.key == key {
-			waiter.nextShared = s.waitersHead
-			s.waitersHead = waiter
-			return true
-		}
-		idx = (idx + 1) & mask
-	}
+	waiter.nextShared = slot.waitersHead
+	slot.waitersHead = waiter
+	return true
 }
 
 func (t *pendingReadTable) take(key [16]byte) (*readDelivery, *readDelivery, bool) {
-	n := len(t.slots)
-	if n == 0 {
-		return nil, nil, false
-	}
-	mask := uint64(n - 1)
-	hole := hashReadContext64(key) & mask
-	for {
-		s := &t.slots[hole]
-		if !s.occupied {
-			return nil, nil, false
-		}
-		if s.key == key {
-			break
-		}
-		hole = (hole + 1) & mask
-	}
-	delivery := t.slots[hole].delivery
-	waiters := t.slots[hole].waitersHead
-	j := (hole + 1) & mask
-	for t.slots[j].occupied {
-		home := hashReadContext64(t.slots[j].key) & mask
-		if (j-home)&mask >= (j-hole)&mask {
-			t.slots[hole] = t.slots[j]
-			hole = j
-		}
-		j = (j + 1) & mask
-	}
-	t.slots[hole] = pendingReadSlot{}
-	t.len--
-	return delivery, waiters, true
+	v, ok := t.openTable.take(key)
+	return v.delivery, v.waitersHead, ok
 }
 
 func (t *pendingReadTable) drainAll(fn func(key [16]byte, delivery, waiters *readDelivery)) {
@@ -256,43 +156,10 @@ func (t *pendingReadTable) drainAll(fn func(key [16]byte, delivery, waiters *rea
 			continue
 		}
 		slot := t.slots[i]
-		t.slots[i] = pendingReadSlot{}
-		fn(slot.key, slot.delivery, slot.waitersHead)
+		t.slots[i] = openSlot[[16]byte, pendingReadVal]{}
+		fn(slot.key, slot.val.delivery, slot.val.waitersHead)
 	}
 	t.len = 0
-}
-
-func (t *pendingReadTable) sharedWaiterCount(key [16]byte) int {
-	n := len(t.slots)
-	if n == 0 {
-		return 0
-	}
-	mask := uint64(n - 1)
-	idx := hashReadContext64(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return 0
-		}
-		if s.key == key {
-			count := 0
-			for w := s.waitersHead; w != nil; w = w.nextShared {
-				count++
-			}
-			return count
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *pendingReadTable) sharedKeyCount() int {
-	count := 0
-	for i := range t.slots {
-		if t.slots[i].occupied && t.slots[i].waitersHead != nil {
-			count++
-		}
-	}
-	return count
 }
 
 // sharedReadBarrier freezes eligibility before ReadIndex is invoked. Only
@@ -339,14 +206,14 @@ func (owner *Owner) clearSharedReadBarrier(group raftmember.GroupKey, context [1
 	}
 }
 
-func (owner *Owner) inflightBarrierCount() int {
-	count := 0
-	for i := range owner.members.slots {
-		if owner.members.slots[i].occupied && owner.members.slots[i].val.inflightBarrier.context != ([16]byte{}) {
-			count++
-		}
+func (owner *Owner) drainSharedWaiters(waiters *readDelivery, fn func(*readDelivery)) {
+	for w := waiters; w != nil; {
+		next := w.nextShared
+		w.nextShared = nil
+		fn(w)
+		owner.sharedReadWaiterCount--
+		w = next
 	}
-	return count
 }
 
 func (owner *Owner) nextReadContext(incarnation uint64) ([16]byte, error) {
@@ -381,13 +248,9 @@ func (owner *Owner) finishReadOutcomes(outcomes []raftmodel.ReadOutcome) {
 		}
 		group := delivery.serving.Identity.Group
 		owner.settleReadBarrierDelivery(delivery, outcome)
-		for w := waiters; w != nil; {
-			next := w.nextShared
-			w.nextShared = nil
+		owner.drainSharedWaiters(waiters, func(w *readDelivery) {
 			owner.settleReadBarrierDelivery(w, outcome)
-			owner.sharedReadWaiterCount--
-			w = next
-		}
+		})
 		owner.clearSharedReadBarrier(group, key)
 	}
 }

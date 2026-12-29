@@ -74,10 +74,6 @@ type generationSeal struct {
 	bindingDigest            [sha256.Size]byte
 }
 
-func marshalGenerationSeal(seal generationSeal) ([]byte, error) {
-	return appendGenerationSeal(make([]byte, 0, generationSealPayloadBytes), seal)
-}
-
 // appendGenerationSeal appends the canonical fixed-width generationSeal
 // envelope to dst without allocating when cap(dst)-len(dst) >= generationSealPayloadBytes.
 func appendGenerationSeal(dst []byte, seal generationSeal) ([]byte, error) {
@@ -140,138 +136,60 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 		return generationSeal{}, fmt.Errorf("%w: generation seal envelope", ErrCorrupt)
 	}
 	reader := decoder{data: data[8:]}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return generationSeal{}, fmt.Errorf("%w: generation seal version", ErrCorrupt)
 	}
-	flags, err := reader.u16()
-	if err != nil || flags != 0 {
+	flags := reader.u16()
+	if reader.err != nil || flags != 0 {
 		return generationSeal{}, fmt.Errorf("%w: generation seal flags", ErrCorrupt)
 	}
 	var seal generationSeal
-	if err := reader.readGenerationFixed(seal.familyID[:]); err != nil {
-		return generationSeal{}, err
-	}
-	seal.generation, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.parentBindingDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.identityDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.sourceFileID[:]); err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.sourceHeaderDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceCurrentGeneration, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceWALEnd, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceRecordSequence, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.sourceChainDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceCurrentIncarnation, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.topologyRecoveryEpoch, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.baseIndex, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.baseTerm, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.bootstrapDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.snapshotBaseDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.confDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.retentionCommitment[:]); err != nil {
-		return generationSeal{}, err
-	}
-	hardTerm, err := reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	hardVote, err := reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	hardCommit, err := reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
+	reader.fixed(seal.familyID[:])
+	seal.generation = reader.u64()
+	reader.fixed(seal.parentBindingDigest[:])
+	reader.fixed(seal.identityDigest[:])
+	reader.fixed(seal.sourceFileID[:])
+	reader.fixed(seal.sourceHeaderDigest[:])
+	seal.sourceCurrentGeneration = reader.u64()
+	seal.sourceWALEnd = reader.u64()
+	seal.sourceRecordSequence = reader.u64()
+	reader.fixed(seal.sourceChainDigest[:])
+	seal.sourceCurrentIncarnation = reader.u64()
+	seal.topologyRecoveryEpoch = reader.u64()
+	seal.baseIndex = reader.u64()
+	seal.baseTerm = reader.u64()
+	reader.fixed(seal.bootstrapDigest[:])
+	reader.fixed(seal.snapshotBaseDigest[:])
+	reader.fixed(seal.confDigest[:])
+	reader.fixed(seal.retentionCommitment[:])
 	var hardSlab struct {
 		hs     pb.HardState
 		term   uint64
 		vote   uint64
 		commit uint64
 	}
-	hardSlab.term = hardTerm
-	hardSlab.vote = hardVote
-	hardSlab.commit = hardCommit
+	hardSlab.term = reader.u64()
+	hardSlab.vote = reader.u64()
+	hardSlab.commit = reader.u64()
 	hardSlab.hs.Term = &hardSlab.term
 	hardSlab.hs.Vote = &hardSlab.vote
 	hardSlab.hs.Commit = &hardSlab.commit
 	seal.hard = &hardSlab.hs
-	seal.suffixFirst, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
+	seal.suffixFirst = reader.u64()
+	seal.suffixLast = reader.u64()
+	seal.suffixCount = reader.u64()
+	seal.suffixBytes = reader.u64()
+	reader.fixed(seal.suffixDigest[:])
+	seal.sourceFirst = reader.u64()
+	seal.sourceLast = reader.u64()
+	seal.sourceReadyID = reader.u64()
+	reader.fixed(seal.bindingDigest[:])
+	reserved := reader.u32()
+	if reader.err != nil {
+		return generationSeal{}, reader.err
 	}
-	seal.suffixLast, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.suffixCount, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.suffixBytes, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.suffixDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceFirst, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceLast, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	seal.sourceReadyID, err = reader.u64()
-	if err != nil {
-		return generationSeal{}, err
-	}
-	if err := reader.readGenerationFixed(seal.bindingDigest[:]); err != nil {
-		return generationSeal{}, err
-	}
-	reserved, err := reader.u32()
-	if err != nil || reserved != 0 {
+	if reserved != 0 {
 		return generationSeal{}, fmt.Errorf("%w: generation seal reserved", ErrCorrupt)
 	}
 	if err := reader.done(); err != nil {
@@ -284,15 +202,6 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 		return generationSeal{}, fmt.Errorf("%w: generation binding digest", ErrCorrupt)
 	}
 	return seal, nil
-}
-
-func (reader *decoder) readGenerationFixed(destination []byte) error {
-	value, err := reader.take(len(destination))
-	if err != nil {
-		return err
-	}
-	copy(destination, value)
-	return nil
 }
 
 func validateGenerationSealStatic(seal generationSeal) error {
@@ -638,61 +547,25 @@ func appendRetainedEntryBatch(dst []byte, batch *retainedEntryBatch) ([]byte, er
 	return dst, nil
 }
 
-func marshalRetainedEntries(entries []*pb.Entry) ([]byte, error) {
-	if len(entries) == 0 || len(entries) > MaxReadyEntries {
-		return nil, fmt.Errorf("%w: retained entry count", ErrBounds)
-	}
-	capacity := retainedPayloadHeaderBytes
-	var dataBytes uint64
-	for _, entry := range entries {
-		if entry == nil || len(entry.ProtoReflect().GetUnknown()) != 0 ||
-			entry.GetType() < pb.EntryNormal || entry.GetType() > pb.EntryConfChangeV2 ||
-			entry.GetIndex() == 0 || entry.GetIndex() == math.MaxUint64 ||
-			entry.GetTerm() == 0 || entry.GetTerm() == math.MaxUint64 ||
-			len(entry.GetData()) > raftmodel.MaxProposalBytes ||
-			capacity > math.MaxInt-32-len(entry.GetData()) {
-			return nil, fmt.Errorf("%w: retained entry geometry", ErrBounds)
-		}
-		capacity += 32 + len(entry.GetData())
-		dataBytes += uint64(len(entry.GetData()))
-	}
-	result := make([]byte, capacity)
-	copy(result[0:8], retainedMagic[:])
-	binary.LittleEndian.PutUint16(result[8:10], codecVersion)
-	binary.LittleEndian.PutUint32(result[12:16], uint32(len(entries)))
-	binary.LittleEndian.PutUint64(result[16:24], dataBytes)
-	off := retainedPayloadHeaderBytes
-	for _, entry := range entries {
-		data := entry.GetData()
-		binary.LittleEndian.PutUint32(result[off:], uint32(entry.GetType()))
-		binary.LittleEndian.PutUint64(result[off+8:], entry.GetTerm())
-		binary.LittleEndian.PutUint64(result[off+16:], entry.GetIndex())
-		binary.LittleEndian.PutUint32(result[off+24:], uint32(len(data)))
-		off += 32
-		off += copy(result[off:], data)
-	}
-	return result, nil
-}
-
 func parseRetainedHeader(data []byte, options normalizedOptions) (decoder, uint32, uint64, error) {
 	if len(data) < retainedPayloadHeaderBytes || !bytes.Equal(data[:8], retainedMagic[:]) {
 		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload envelope", ErrCorrupt)
 	}
 	reader := decoder{data: data[8:]}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload version", ErrCorrupt)
 	}
-	flags, err := reader.u16()
-	if err != nil || flags != 0 {
+	flags := reader.u16()
+	if reader.err != nil || flags != 0 {
 		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload flags", ErrCorrupt)
 	}
-	count, err := reader.u32()
-	if err != nil || count == 0 || count > MaxReadyEntries || uint64(count) > options.maxEntries {
+	count := reader.u32()
+	if reader.err != nil || count == 0 || count > MaxReadyEntries || uint64(count) > options.maxEntries {
 		return decoder{}, 0, 0, fmt.Errorf("%w: retained entry count", ErrCorrupt)
 	}
-	wantDataBytes, err := reader.u64()
-	if err != nil || wantDataBytes > uint64(options.maxLiveBytes) ||
+	wantDataBytes := reader.u64()
+	if reader.err != nil || wantDataBytes > uint64(options.maxLiveBytes) ||
 		uint64(count) > uint64(len(data)-retainedPayloadHeaderBytes)/32 ||
 		wantDataBytes > uint64(len(data)-retainedPayloadHeaderBytes)-uint64(count)*32 {
 		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload geometry", ErrCorrupt)
@@ -704,36 +577,18 @@ func (reader *decoder) readRetainedEntry(
 	options normalizedOptions,
 	dataBytes uint64,
 ) (pb.EntryType, uint64, uint64, []byte, error) {
-	entryType, decodeErr := reader.u32()
+	entryType, term, index, length, decodeErr := reader.decodeEntryWireHeader("retained ")
 	if decodeErr != nil {
 		return 0, 0, 0, nil, decodeErr
 	}
-	reservedType, decodeErr := reader.u32()
-	if decodeErr != nil || reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
-		return 0, 0, 0, nil, fmt.Errorf("%w: retained entry type", ErrCorrupt)
-	}
-	term, decodeErr := reader.u64()
-	if decodeErr != nil {
-		return 0, 0, 0, nil, decodeErr
-	}
-	index, decodeErr := reader.u64()
-	if decodeErr != nil {
-		return 0, 0, 0, nil, decodeErr
-	}
-	length, decodeErr := reader.u32()
-	if decodeErr != nil || length > raftmodel.MaxProposalBytes ||
-		dataBytes > uint64(options.maxLiveBytes)-uint64(length) {
+	if dataBytes > uint64(options.maxLiveBytes)-uint64(length) {
 		return 0, 0, 0, nil, fmt.Errorf("%w: retained entry bytes", ErrCorrupt)
 	}
-	reservedEntry, decodeErr := reader.u32()
-	if decodeErr != nil || reservedEntry != 0 {
-		return 0, 0, 0, nil, fmt.Errorf("%w: retained entry reserved", ErrCorrupt)
+	payload := reader.take(int(length))
+	if reader.err != nil {
+		return 0, 0, 0, nil, reader.err
 	}
-	payload, decodeErr := reader.take(int(length))
-	if decodeErr != nil {
-		return 0, 0, 0, nil, decodeErr
-	}
-	return pb.EntryType(entryType), term, index, payload, nil
+	return entryType, term, index, payload, nil
 }
 
 // unmarshal decodes retained entries into dst without

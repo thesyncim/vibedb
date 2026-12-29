@@ -51,31 +51,132 @@ func makePointReadAuthorizeFn(
 	}
 }
 
-// normalizePointReadRequest gives the serialized fallback the same decision
-// as a concurrent admission callback. The two callback forms are mutually
-// exclusive: accepting both would make a fallback trust an unverified claim
-// that two independently supplied predicates are equivalent.
+func normalizeReadAuth(
+	auth ProposalAuthorization,
+	concurrent ConcurrentReadAuthorization,
+) (ProposalAuthorization, error) {
+	if auth != nil && concurrent != nil {
+		return nil, ErrInvalidOwner
+	}
+	if concurrent != nil {
+		return func(state ServingState) bool {
+			return concurrent(state)
+		}, nil
+	}
+	return auth, nil
+}
+
 func normalizeDataReadRequest(
 	request LinearizableDataReadRequest,
 ) (LinearizableDataReadRequest, error) {
-	if request.Authorize != nil && request.ConcurrentAuthorize != nil {
-		return LinearizableDataReadRequest{}, ErrInvalidOwner
+	auth, err := normalizeReadAuth(request.Authorize, request.ConcurrentAuthorize)
+	if err != nil {
+		return LinearizableDataReadRequest{}, err
 	}
-	if request.ConcurrentAuthorize != nil {
-		concurrent := request.ConcurrentAuthorize
-		request.Authorize = func(state ServingState) bool {
-			return concurrent(state)
-		}
-		request.ConcurrentAuthorize = nil
-	}
+	request.Authorize, request.ConcurrentAuthorize = auth, nil
 	return request, nil
+}
+
+type warmReadAdmission struct {
+	view      *pointReadView
+	admission multiraft.PointReadAdmission
+}
+
+// acquireWarmReadView validates, reserves 1 pending read, pins view.generation,
+// and performs the bounded direct admission attempt. When ok is true, the
+// caller owns both the pending-read reservation and the generation pin.
+func (owner *Owner) acquireWarmReadView(
+	ctx context.Context,
+	fence ServingFence,
+	authorize ProposalAuthorization,
+	concurrent ConcurrentReadAuthorization,
+	slot *pointReadViewSlot,
+	requireDataSource bool,
+) (warm warmReadAdmission, handled bool, err error) {
+	if authorize != nil && concurrent != nil {
+		return warm, true, ErrInvalidOwner
+	}
+	if (authorize != nil && concurrent == nil) || slot == nil {
+		return warm, false, nil
+	}
+	view := slot.value.Load()
+	if view == nil || view.owner != owner || view.group != fence.Group ||
+		view.source == nil || view.generation == nil || view.permit == nil ||
+		!view.permit.valid(fence, view.generation) {
+		return warm, false, nil
+	}
+	if requireDataSource {
+		if _, ok := view.source.(DataReadSource); !ok {
+			return warm, false, nil
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return warm, true, err
+	}
+	if err := owner.reservePendingRead(1); err != nil {
+		return warm, true, err
+	}
+	release := true
+	defer func() {
+		if release {
+			owner.releasePendingRead(1)
+		}
+	}()
+	if !view.generation.acquire() {
+		return warm, false, nil
+	}
+	if !view.permit.valid(fence, view.generation) {
+		view.generation.release()
+		return warm, false, nil
+	}
+	pinned := true
+	defer func() {
+		if pinned {
+			view.generation.release()
+		}
+	}()
+	if err := context.Cause(ctx); err != nil {
+		return warm, true, err
+	}
+	direct, ok := owner.host.(pointReadAdmissionHost)
+	if !ok {
+		return warm, false, nil
+	}
+	var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
+	if concurrent != nil {
+		authorizeFn = makePointReadAuthorizeFn(concurrent, view.command)
+	}
+	attempted, admitted, authorized, admission, err := direct.TryReadPointAdmission(
+		fence.Group, view.identity, fence.Term, authorizeFn,
+	)
+	if err != nil {
+		return warm, true, err
+	}
+	if !attempted {
+		return warm, false, nil
+	}
+	if admission.AuthorityRoundAttempt {
+		owner.metrics.observeAuthorityRoundAttempt(fence.Group)
+	}
+	if err := context.Cause(ctx); err != nil {
+		return warm, true, err
+	}
+	if !admitted {
+		return warm, false, nil
+	}
+	if !authorized {
+		return warm, true, ErrServingAuthorization
+	}
+	if !view.permit.valid(fence, view.generation) || admission.Status.Commit == 0 {
+		return warm, true, ErrServingFence
+	}
+	pinned = false
+	release = false
+	return warmReadAdmission{view: view, admission: admission}, true, nil
 }
 
 // tryReadLinearizableDataInto attempts the warm direct read-authority path for
 // one ExecutionOwners data cut (range scans, aggregations, general SQL reads).
-// It captures the immutable DataReadCutInto snapshot and validates the read
-// authority token before making the cut visible. Any authority unavailability,
-// expiry, or source fallback falls back cleanly to a single ReadIndex round.
 func (owner *Owner) tryReadLinearizableDataInto(
 	ctx context.Context,
 	request LinearizableDataReadRequest,
@@ -88,99 +189,34 @@ func (owner *Owner) tryReadLinearizableDataInto(
 		len(request.Relations) > replication.MaxRelationsPerBundle {
 		return true, ErrInvalidOwner
 	}
-	if request.Authorize != nil && request.ConcurrentAuthorize != nil {
-		return true, ErrInvalidOwner
-	}
 	if dst.owner != nil {
 		return true, replicatedstate.ErrDataReadOpen
 	}
-	if request.Authorize != nil && request.ConcurrentAuthorize == nil {
-		return false, nil
+	warm, handled, err := owner.acquireWarmReadView(
+		ctx, request.Fence, request.Authorize, request.ConcurrentAuthorize, slot, true,
+	)
+	if !handled || err != nil {
+		return handled, err
 	}
-	if slot == nil {
-		return false, nil
-	}
-	view := slot.value.Load()
-	if view == nil || view.owner != owner || view.group != request.Fence.Group ||
-		view.source == nil || view.generation == nil || view.permit == nil ||
-		!view.permit.valid(request.Fence, view.generation) {
-		return false, nil
-	}
-	source, ok := view.source.(DataReadSource)
-	if !ok {
-		return false, nil
-	}
-	if err := context.Cause(ctx); err != nil {
-		return true, err
-	}
-	if err := owner.reservePendingRead(1); err != nil {
-		return true, err
-	}
+	view, admission := warm.view, warm.admission
+	source := view.source.(DataReadSource)
+	minimumApplied := admission.Status.Commit
 	retained := false
 	defer func() {
 		if !retained {
+			view.generation.release()
 			owner.releasePendingRead(1)
 		}
 	}()
-	if !view.generation.acquire() {
-		return false, nil
-	}
-	if !view.permit.valid(request.Fence, view.generation) {
+	fallback := func() (bool, error) {
 		view.generation.release()
-		return false, nil
-	}
-	pinned := true
-	defer func() {
-		if pinned {
-			view.generation.release()
-		}
-	}()
-	if err := context.Cause(ctx); err != nil {
-		return true, err
-	}
-	direct, ok := owner.host.(pointReadAdmissionHost)
-	if !ok {
-		return false, nil
-	}
-	var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
-	if request.ConcurrentAuthorize != nil {
-		authorizeFn = makePointReadAuthorizeFn(request.ConcurrentAuthorize, view.command)
-	}
-	attempted, admitted, authorized, admission, err := direct.TryReadPointAdmission(
-		request.Fence.Group, view.identity, request.Fence.Term, authorizeFn,
-	)
-	if err != nil {
-		return true, err
-	}
-	if !attempted {
-		return false, nil
-	}
-	if admission.AuthorityRoundAttempt {
-		owner.metrics.observeAuthorityRoundAttempt(request.Fence.Group)
-	}
-	if err := context.Cause(ctx); err != nil {
-		return true, err
-	}
-	if !admitted {
-		return false, nil
-	}
-	if !authorized {
-		return true, ErrServingAuthorization
-	}
-	if !view.permit.valid(request.Fence, view.generation) {
-		return true, ErrServingFence
-	}
-	minimumApplied := admission.Status.Commit
-	if minimumApplied == 0 {
-		return true, ErrServingFence
+		owner.releasePendingRead(1)
+		retained = true
+		return true, owner.readLinearizableDataInto(ctx, request, dst, true)
 	}
 	if err := request.capture(source, minimumApplied, &dst.data); err != nil {
 		if readAuthoritySourceFallback(err, false) {
-			view.generation.release()
-			pinned = false
-			owner.releasePendingRead(1)
-			retained = true
-			return true, owner.readLinearizableDataInto(ctx, request, dst, true)
+			return fallback()
 		}
 		return true, err
 	}
@@ -191,34 +227,22 @@ func (owner *Owner) tryReadLinearizableDataInto(
 	if !pointReadFenceMatches(fence, request.Fence) || fence.Applied < minimumApplied {
 		closeErr := dst.data.Close()
 		if closeErr == nil && readAuthoritySourceFallback(nil, false) {
-			view.generation.release()
-			pinned = false
-			owner.releasePendingRead(1)
-			retained = true
-			return true, owner.readLinearizableDataInto(ctx, request, dst, true)
+			return fallback()
 		}
 		return true, errors.Join(ErrServingFence, closeErr)
 	}
-	if validationErr := owner.validateReadAuthority(
-		ctx, request.Fence, view.generation, view.permit, admission.Token,
+	if retry, validationErr := owner.confirmReadAuthority(
+		ctx, request.Fence, view.generation, view.permit, admission.Token, true,
 	); validationErr != nil {
-		retry := readAuthorityFallback(validationErr)
-		owner.recordAuthorityValidation(request.Fence.Group, validationErr, retry)
 		closeErr := dst.data.Close()
 		if retry && closeErr == nil {
-			view.generation.release()
-			pinned = false
-			owner.releasePendingRead(1)
-			retained = true
-			return true, owner.readLinearizableDataInto(ctx, request, dst, true)
+			return fallback()
 		}
 		return true, errors.Join(validationErr, closeErr)
 	}
-	owner.recordAuthorityHit(request.Fence.Group)
 	dst.generation, dst.owner = view.generation, owner
 	dst.source = source
 	dst.state = ServingState{Identity: admission.Identity, Command: view.command, Status: admission.Status}
-	pinned = false
 	retained = true
 	return true, nil
 }
@@ -226,25 +250,18 @@ func (owner *Owner) tryReadLinearizableDataInto(
 func normalizePointReadRequest(
 	request LinearizablePointReadRequest,
 ) (LinearizablePointReadRequest, error) {
-	if request.Authorize != nil && request.ConcurrentAuthorize != nil {
-		return LinearizablePointReadRequest{}, ErrInvalidOwner
+	auth, err := normalizeReadAuth(request.Authorize, request.ConcurrentAuthorize)
+	if err != nil {
+		return LinearizablePointReadRequest{}, err
 	}
-	if request.ConcurrentAuthorize != nil {
-		concurrent := request.ConcurrentAuthorize
-		request.Authorize = func(state ServingState) bool {
-			return concurrent(state)
-		}
-		request.ConcurrentAuthorize = nil
-	}
+	request.Authorize, request.ConcurrentAuthorize = auth, nil
 	return request, nil
 }
 
 // tryReadLinearizablePointInto attempts the bounded direct admission for one
 // ExecutionOwners route. It returns admitted=false when the immutable view is
 // cold, revoked, unsupported, or the lane is busy; those cases deliberately
-// use the existing Owner queue. Once fresh lane state has been obtained,
-// authorization and lifecycle failures are terminal and are never silently
-// bypassed by another direct attempt.
+// use the existing Owner queue.
 func (owner *Owner) tryReadLinearizablePointInto(
 	ctx context.Context,
 	request LinearizablePointReadRequest,
@@ -255,104 +272,19 @@ func (owner *Owner) tryReadLinearizablePointInto(
 		request.Capability != serviceauthz.CapabilityDataRead {
 		return true, ErrInvalidOwner
 	}
-	if request.Authorize != nil && request.ConcurrentAuthorize != nil {
-		return true, ErrInvalidOwner
-	}
 	if dst.owner != nil {
 		return true, replicatedstate.ErrDataReadOpen
 	}
-	if request.Authorize != nil && request.ConcurrentAuthorize == nil {
-		// A legacy callback is explicitly serialized. Do not accidentally run it
-		// concurrently merely because a warm permit exists.
-		return false, nil
+	warm, handled, err := owner.acquireWarmReadView(
+		ctx, request.Fence, request.Authorize, request.ConcurrentAuthorize, slot, false,
+	)
+	if !handled || err != nil {
+		return handled, err
 	}
-	if slot == nil {
-		return false, nil
-	}
-	view := slot.value.Load()
-	if view == nil || view.owner != owner || view.group != request.Fence.Group ||
-		view.source == nil || view.generation == nil || view.permit == nil ||
-		!view.permit.valid(request.Fence, view.generation) {
-		return false, nil
-	}
-	if err := context.Cause(ctx); err != nil {
-		return true, err
-	}
-	if err := owner.reservePendingRead(1); err != nil {
-		return true, err
-	}
-	retained := false
-	defer func() {
-		if !retained {
-			owner.releasePendingRead(1)
-		}
-	}()
-	if !view.generation.acquire() {
-		return false, nil
-	}
-	if !view.permit.valid(request.Fence, view.generation) {
-		view.generation.release()
-		return false, nil
-	}
-	pinned := true
-	defer func() {
-		if pinned {
-			view.generation.release()
-		}
-	}()
-	if err := context.Cause(ctx); err != nil {
-		return true, err
-	}
-	if !view.permit.valid(request.Fence, view.generation) {
-		return false, nil
-	}
-
-	var admission multiraft.PointReadAdmission
-	var authorized bool
-	var attempted bool
-	var admitted bool
-	var err error
-	if direct, ok := owner.host.(pointReadAdmissionHost); ok {
-		var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
-		if request.ConcurrentAuthorize != nil {
-			authorizeFn = makePointReadAuthorizeFn(request.ConcurrentAuthorize, view.command)
-		}
-		attempted, admitted, authorized, admission, err = direct.TryReadPointAdmission(
-			request.Fence.Group, view.identity, request.Fence.Term, authorizeFn,
-		)
-	} else {
-		return false, nil
-	}
-	if err != nil {
-		return true, err
-	}
-	if !attempted {
-		return false, nil
-	}
-	if admission.AuthorityRoundAttempt {
-		owner.metrics.observeAuthorityRoundAttempt(request.Fence.Group)
-	}
-	if err := context.Cause(ctx); err != nil {
-		return true, err
-	}
-	if !admitted {
-		return false, nil
-	}
-	if !authorized {
-		return true, ErrServingAuthorization
-	}
-	if !view.permit.valid(request.Fence, view.generation) {
-		return true, ErrServingFence
-	}
-	// The request starts at the caller's floor. The fresh Runtime commit floor
-	// is the authority-backed floor used by the serialized Owner path.
-	minimumApplied := admission.Status.Commit
-	if minimumApplied == 0 {
-		return true, ErrServingFence
-	}
+	view, admission := warm.view, warm.admission
 	dst.source = view.source
 	dst.fence = request.Fence
-	dst.minimumApplied = minimumApplied
+	dst.minimumApplied = admission.Status.Commit
 	dst.state = ServingState{Identity: admission.Identity, Command: view.command, Status: admission.Status}
 	dst.generation = view.generation
 	dst.owner = owner
@@ -361,7 +293,5 @@ func (owner *Owner) tryReadLinearizablePointInto(
 	dst.authorityFast = true
 	dst.authorityPermit = view.permit
 	dst.released.Store(false)
-	pinned = false
-	retained = true
 	return true, nil
 }

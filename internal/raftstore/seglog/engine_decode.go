@@ -153,10 +153,6 @@ func (e *Engine) isTornActiveTail(off, scanEnd uint64) bool {
 	return true
 }
 
-func decodeWaveFrame(frame []byte, expectedSequence uint64) (WaveID, [32]byte, []ReadyBatch, error) {
-	return decodeWaveFrameForEngine(frame, expectedSequence, nil)
-}
-
 func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Engine) (WaveID, [32]byte, []ReadyBatch, error) {
 	if len(frame) < 72 {
 		return WaveID{}, [32]byte{}, nil, ErrCorrupt
@@ -182,111 +178,77 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 		return id, digest, nil, ErrCorrupt
 	}
 	cursor := canonicalCursor{data: frame[72:]}
-	count, err := cursor.uvarint()
-	if err != nil || count == 0 || count > uint64(len(cursor.data)-cursor.off)/3 {
+	count := cursor.uvarint()
+	if cursor.err != nil || count == 0 || count > uint64(len(cursor.data)-cursor.off)/3 {
 		return id, digest, nil, ErrCorrupt
 	}
 	batches := make([]ReadyBatch, 0, count)
 	previous := uint64(0)
 	for range count {
-		delta, err := cursor.uvarint()
-		if err != nil || delta == 0 || previous > ^uint64(0)-delta {
+		delta := cursor.uvarint()
+		if cursor.err != nil || delta == 0 || previous > ^uint64(0)-delta {
 			return id, digest, nil, ErrCorrupt
 		}
 		group := previous + delta
 		if group == engineWaveGroup {
 			return id, digest, nil, ErrCorrupt
 		}
-		flags, err := cursor.byte()
-		if err != nil || flags & ^byte(batchReplace|batchPrefix|batchCheckpoint|batchHard|batchTypes|batchIdentity|batchBlob|batchBegin) != 0 {
+		flags := cursor.byte()
+		if cursor.err != nil || flags & ^byte(batchReplace|batchPrefix|batchCheckpoint|batchHard|batchTypes|batchIdentity|batchBlob|batchBegin) != 0 {
 			return id, digest, nil, ErrCorrupt
 		}
 		batch := ReadyBatch{GroupID: group, ReadySpan: 1}
 		if flags&batchIdentity != 0 {
-			batch.NodeIncarnation, err = cursor.uvarint()
-			if err != nil || batch.NodeIncarnation == 0 {
-				return id, digest, nil, ErrCorrupt
-			}
-			batch.ReadyID, err = cursor.uvarint()
-			if err != nil {
+			batch.NodeIncarnation = cursor.uvarint()
+			batch.ReadyID = cursor.uvarint()
+			if cursor.err != nil || batch.NodeIncarnation == 0 {
 				return id, digest, nil, ErrCorrupt
 			}
 			if batch.ReadyID == 0 {
-				version, versionErr := cursor.uvarint()
-				span, spanErr := cursor.uvarint()
-				batch.ReadyID, err = cursor.uvarint()
-				if versionErr != nil || spanErr != nil || err != nil || version != readySpanVersion || span <= 1 || span > maxReadySpan || batch.ReadyID == 0 {
+				version := cursor.uvarint()
+				span := cursor.uvarint()
+				batch.ReadyID = cursor.uvarint()
+				if cursor.err != nil || version != readySpanVersion || span <= 1 || span > maxReadySpan || batch.ReadyID == 0 {
 					return id, digest, nil, ErrCorrupt
 				}
 				batch.ReadySpan = span
-			} else {
-				batch.ReadySpan = 1
 			}
-			value, takeErr := cursor.take(16)
-			if takeErr != nil {
-				return id, digest, nil, ErrCorrupt
-			}
-			copy(batch.ReadyDigest[:], value)
-			if batch.ReadyDigest == ([16]byte{}) {
+			cursor.fixed(batch.ReadyDigest[:])
+			if cursor.err != nil || batch.ReadyDigest == ([16]byte{}) {
 				return id, digest, nil, ErrCorrupt
 			}
 		}
 		if flags&batchBegin != 0 {
-			batch.BeginIncarnation, err = cursor.uvarint()
-			if err != nil || batch.BeginIncarnation == 0 {
+			batch.BeginIncarnation = cursor.uvarint()
+			if cursor.err != nil || batch.BeginIncarnation == 0 {
 				return id, digest, nil, ErrCorrupt
 			}
 		}
 		if flags&batchReplace != 0 {
-			batch.ReplaceFrom, err = cursor.uvarint()
-			if err != nil || batch.ReplaceFrom == 0 {
+			batch.ReplaceFrom = cursor.uvarint()
+			if cursor.err != nil || batch.ReplaceFrom == 0 {
 				return id, digest, nil, ErrCorrupt
 			}
 		}
 		if flags&batchPrefix != 0 {
-			batch.TruncateIndex, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
-			batch.TruncateTerm, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
+			batch.TruncateIndex = cursor.uvarint()
+			batch.TruncateTerm = cursor.uvarint()
 		}
 		if flags&batchCheckpoint != 0 {
-			reference, readErr := cursor.take(16)
-			if readErr != nil {
-				return id, digest, nil, readErr
-			}
-			checkpoint := Checkpoint{}
-			copy(checkpoint.ID[:], reference)
-			checkpoint.Index, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
-			checkpoint.Term, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
+			var checkpoint Checkpoint
+			cursor.fixed(checkpoint.ID[:])
+			checkpoint.Index = cursor.uvarint()
+			checkpoint.Term = cursor.uvarint()
 			batch.Checkpoint = &checkpoint
 		}
 		if flags&batchHard != 0 {
-			hard := HardState{}
-			hard.Term, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
-			hard.Vote, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
-			hard.Commit, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
+			var hard HardState
+			hard.Term = cursor.uvarint()
+			hard.Vote = cursor.uvarint()
+			hard.Commit = cursor.uvarint()
 			batch.Hard = &hard
 		}
-		entryCount, err := cursor.uvarint()
+		entryCount := cursor.uvarint()
 		minimumEntryBytes := uint64(3)
 		if flags&batchTypes != 0 {
 			minimumEntryBytes++
@@ -294,74 +256,57 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 		if flags&batchBlob != 0 {
 			minimumEntryBytes++
 		}
-		if err != nil || entryCount > uint64(len(cursor.data)-cursor.off)/minimumEntryBytes {
+		if cursor.err != nil || entryCount > uint64(len(cursor.data)-cursor.off)/minimumEntryBytes {
 			return id, digest, nil, ErrCorrupt
 		}
 		batch.Entries = make([]Entry, 0, entryCount)
 		for range entryCount {
-			entry := Entry{}
-			entry.Index, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
-			entry.Term, err = cursor.uvarint()
-			if err != nil {
-				return id, digest, nil, ErrCorrupt
-			}
+			var entry Entry
+			entry.Index = cursor.uvarint()
+			entry.Term = cursor.uvarint()
 			if flags&batchTypes != 0 {
-				entryType, typeErr := cursor.uvarint()
-				if typeErr != nil || entryType > uint64(pb.EntryConfChangeV2) {
+				entryType := cursor.uvarint()
+				if cursor.err != nil || entryType > uint64(pb.EntryConfChangeV2) {
 					return id, digest, nil, ErrCorrupt
 				}
 				entry.Type = pb.EntryType(entryType)
 			}
-			if !validEntryType(entry.Type) {
+			if cursor.err != nil || !validEntryType(entry.Type) {
 				return id, digest, nil, ErrCorrupt
 			}
 			if flags&batchBlob != 0 {
-				entry.ExtentID, err = cursor.uvarint()
-				if err != nil {
-					return id, digest, nil, ErrCorrupt
-				}
-				entry.ExtentOffset, err = cursor.uvarint()
-				if err != nil {
-					return id, digest, nil, ErrCorrupt
-				}
-				entry.ExtentBytes, err = cursor.uvarint()
-				if err != nil || entry.ExtentBytes < 16 || entry.ExtentOffset > ^uint64(0)-entry.ExtentBytes {
-					return id, digest, nil, ErrCorrupt
-				}
-				entry.DataOffset, err = cursor.uvarint()
-				if err != nil {
-					return id, digest, nil, ErrCorrupt
-				}
-				entry.DataBytes, err = cursor.uvarint()
-				if err != nil || entry.DataOffset > ^uint64(0)-entry.DataBytes || entry.DataOffset+entry.DataBytes > entry.ExtentBytes-16 {
+				entry.ExtentID = cursor.uvarint()
+				entry.ExtentOffset = cursor.uvarint()
+				entry.ExtentBytes = cursor.uvarint()
+				entry.DataOffset = cursor.uvarint()
+				entry.DataBytes = cursor.uvarint()
+				if cursor.err != nil || entry.ExtentBytes < 16 || entry.ExtentOffset > ^uint64(0)-entry.ExtentBytes ||
+					entry.DataOffset > ^uint64(0)-entry.DataBytes || entry.DataOffset+entry.DataBytes > entry.ExtentBytes-16 {
 					return id, digest, nil, ErrCorrupt
 				}
 			} else {
-				size, readErr := cursor.uvarint()
-				if readErr != nil || size > uint64(len(cursor.data)-cursor.off) {
+				size := cursor.uvarint()
+				if cursor.err != nil || size > uint64(len(cursor.data)-cursor.off) {
 					return id, digest, nil, ErrCorrupt
 				}
 				entry.dataOffset = uint64(72 + cursor.off)
-				data, readErr := cursor.take(int(size))
-				if readErr != nil {
+				entry.Data = cursor.take(int(size))
+				if cursor.err != nil {
 					return id, digest, nil, ErrCorrupt
 				}
-				entry.Data = data
 			}
 			batch.Entries = append(batch.Entries, entry)
 		}
 		batches = append(batches, batch)
 		previous = group
 	}
-	blobSize, err := cursor.uvarint()
-	if err != nil || blobSize > uint64(len(cursor.data)-cursor.off) {
+	blobSize := cursor.uvarint()
+	if cursor.err != nil || blobSize > uint64(len(cursor.data)-cursor.off) {
 		return id, digest, nil, ErrCorrupt
 	}
 	blobOffset := uint64(72 + cursor.off)
-	if _, err = cursor.take(int(blobSize)); err != nil {
+	cursor.take(int(blobSize))
+	if cursor.err != nil {
 		return id, digest, nil, ErrCorrupt
 	}
 	for i := range batches {
@@ -376,10 +321,7 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 			entry.dataOffset = blobOffset + entry.ExtentOffset
 		}
 	}
-	if err = validateWaveExtents(batches, blobSize); err != nil {
-		return id, digest, nil, ErrCorrupt
-	}
-	if !cursor.empty() {
+	if err = validateWaveExtents(batches, blobSize); err != nil || !cursor.empty() {
 		return id, digest, nil, ErrCorrupt
 	}
 	return id, digest, batches, nil

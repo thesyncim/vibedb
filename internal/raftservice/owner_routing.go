@@ -161,26 +161,34 @@ func servingFenceMatchesIdentity(
 	return member.state != memberRetiring && servingFenceMatchesMemberIdentity(fence, member)
 }
 
-func (owner *Owner) applyOwnershipTransition(fence ServingFence, command []byte, drainExpired bool) error {
+func (owner *Owner) verifyTransitionLeader(fence ServingFence, expectedVersion uint64) (ownerMember, raftmodel.Publication, raftmember.RuntimeStatus, error) {
 	member, found := owner.members.get(fence.Group)
 	if !found || !servingFenceMatchesIdentity(fence, member) {
-		return ErrServingFence
+		return ownerMember{}, raftmodel.Publication{}, raftmember.RuntimeStatus{}, ErrServingFence
 	}
+	publication, err := owner.host.Publication(fence.Group)
+	if err != nil || publication.ReplicaSetVersion != expectedVersion {
+		return ownerMember{}, raftmodel.Publication{}, raftmember.RuntimeStatus{}, errors.Join(err, ErrServingFence)
+	}
+	status, err := owner.host.Status(fence.Group)
+	if err != nil {
+		return ownerMember{}, raftmodel.Publication{}, raftmember.RuntimeStatus{}, err
+	}
+	if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
+		status.Term != fence.Term {
+		return ownerMember{}, raftmodel.Publication{}, raftmember.RuntimeStatus{}, &NotLeaderError{Status: status}
+	}
+	return member, publication, status, nil
+}
+
+func (owner *Owner) applyOwnershipTransition(fence ServingFence, command []byte, drainExpired bool) error {
 	transition, err := replicatedstate.OpenOwnershipTransition(command)
 	if err != nil || !ownershipTransitionMatchesFence(transition, fence) {
 		return errors.Join(err, ErrServingFence)
 	}
-	publication, err := owner.host.Publication(fence.Group)
-	if err != nil || publication.ReplicaSetVersion != transition.ExpectedReplicaSetVersion {
-		return errors.Join(err, ErrServingFence)
-	}
-	status, err := owner.host.Status(fence.Group)
+	member, publication, status, err := owner.verifyTransitionLeader(fence, transition.ExpectedReplicaSetVersion)
 	if err != nil {
 		return err
-	}
-	if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
-		status.Term != fence.Term {
-		return &NotLeaderError{Status: status}
 	}
 	digest := sha256.Sum256(command)
 	member.state = memberProposalQuiesced
@@ -288,19 +296,18 @@ func ownershipTransitionMatchesFence(
 	transition replicatedstate.OwnershipTransitionView,
 	fence ServingFence,
 ) bool {
-	return transition.ClusterID == fence.Group.ClusterID &&
-		transition.ClusterIncarnation == fence.Group.ClusterIncarnation &&
-		transition.TopologyRecoveryEpoch == fence.Group.TopologyRecoveryEpoch &&
-		transition.ShardIncarnation == fence.Group.ShardIncarnation &&
-		transition.GroupID == fence.Group.GroupID &&
-		transition.AllocationGeneration == fence.AllocationGeneration &&
+	return bindingMatchesGroup(replicatedstate.Binding{
+		ClusterID: transition.ClusterID, ClusterIncarnation: transition.ClusterIncarnation,
+		TopologyRecoveryEpoch: transition.TopologyRecoveryEpoch, ShardIncarnation: transition.ShardIncarnation,
+		GroupID: transition.GroupID, AllocationGeneration: transition.AllocationGeneration,
+	}, fence.Group, fence.AllocationGeneration) &&
 		transition.ExpectedReplicaSetVersion == fence.Command.ReplicaSetVersion &&
-		transition.ActivePolicyGeneration == fence.Command.ActivePolicyGeneration &&
-		transition.ProtectionEpoch == fence.Command.ProtectionEpoch &&
-		transition.OwnershipEpoch == fence.Command.OwnershipEpoch &&
-		transition.SchemaGeneration == fence.Command.SchemaGeneration &&
-		transition.RoutingVersion == fence.Command.RoutingVersion &&
-		transition.RouteGeneration == fence.Command.RouteGeneration
+		bindingMatchesCommand(replicatedstate.Binding{
+			ActivePolicyGeneration: transition.ActivePolicyGeneration, ProtectionEpoch: transition.ProtectionEpoch,
+			OwnershipEpoch: transition.OwnershipEpoch, RoutingVersion: transition.RoutingVersion,
+			RouteGeneration: transition.RouteGeneration,
+		}, fence.Command) &&
+		transition.SchemaGeneration == fence.Command.SchemaGeneration
 }
 
 type membershipAdmission struct {
@@ -645,9 +652,5 @@ func validReplicaHealthObservation(
 }
 
 func stateMatchesReplicaGroup(state replicatedstate.State, group raftmember.GroupKey) bool {
-	return [16]byte(state.Binding.ClusterID) == group.ClusterID &&
-		[16]byte(state.Binding.ClusterIncarnation) == group.ClusterIncarnation &&
-		state.Binding.TopologyRecoveryEpoch == group.TopologyRecoveryEpoch &&
-		[16]byte(state.Binding.ShardIncarnation) == group.ShardIncarnation &&
-		[16]byte(state.Binding.GroupID) == group.GroupID
+	return bindingMatchesGroup(state.Binding, group, state.Binding.AllocationGeneration)
 }

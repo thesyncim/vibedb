@@ -45,6 +45,24 @@ func checkpointRefs(slot metadataSlot) [2]checkpointRef {
 	}
 }
 
+func forEachValidCheckpointRef(slot metadataSlot, fn func(checkpointRef) error) error {
+	for _, ref := range checkpointRefs(slot) {
+		if ref.id == (fileID{}) {
+			if ref.hash != ([32]byte{}) {
+				return ErrCorrupt
+			}
+			continue
+		}
+		if ref.hash == ([32]byte{}) {
+			return ErrCorrupt
+		}
+		if err := fn(ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // carryCheckpointRetirements records only checkpoint files that disappear from
 // both banks after this publication. The opposite bank is still on disk after
 // publish, so checking only the candidate slot would delete a file needed by
@@ -64,37 +82,20 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 		}
 		return false
 	}
-	addProtected := func(id fileID) {
-		if !hasProtected(id) {
-			protected[protectedN] = id
+	addProtected := func(ref checkpointRef) error {
+		if !hasProtected(ref.id) {
+			protected[protectedN] = ref.id
 			protectedN++
 		}
+		return nil
 	}
-	for _, ref := range checkpointRefs(working) {
-		if ref.id == (fileID{}) {
-			if ref.hash != ([32]byte{}) {
-				return ErrCorrupt
-			}
-			continue
-		}
-		if ref.hash == ([32]byte{}) {
-			return ErrCorrupt
-		}
-		addProtected(ref.id)
+	if err := forEachValidCheckpointRef(working, addProtected); err != nil {
+		return err
 	}
 	// publish overwrites the bank opposite slotIndex. The selected bank is the
 	// post-publication fallback bank and must remain protected as a whole.
-	for _, ref := range checkpointRefs(store.bankSlots[store.slotIndex]) {
-		if ref.id == (fileID{}) {
-			if ref.hash != ([32]byte{}) {
-				return ErrCorrupt
-			}
-			continue
-		}
-		if ref.hash == ([32]byte{}) {
-			return ErrCorrupt
-		}
-		addProtected(ref.id)
+	if err := forEachValidCheckpointRef(store.bankSlots[store.slotIndex], addProtected); err != nil {
+		return err
 	}
 
 	var queued [maxRetiredCheckpoints]checkpointRef
@@ -109,10 +110,7 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 	}
 	for i := 0; i < int(working.RetiredCheckpointCount); i++ {
 		ref := working.RetiredCheckpoints[i]
-		if ref.ID == (fileID{}) || ref.Hash == ([32]byte{}) {
-			return ErrCorrupt
-		}
-		if hasProtected(ref.ID) {
+		if ref.ID == (fileID{}) || ref.Hash == ([32]byte{}) || hasProtected(ref.ID) {
 			return ErrCorrupt
 		}
 		if _, exists := findQueued(ref.ID); exists {
@@ -129,24 +127,15 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 		if !store.bankUsable[bank] {
 			continue
 		}
-		for _, ref := range checkpointRefs(slot) {
-			if ref.id == (fileID{}) {
-				if ref.hash != ([32]byte{}) {
-					return ErrCorrupt
-				}
-				continue
-			}
-			if ref.hash == ([32]byte{}) {
-				return ErrCorrupt
-			}
+		if err := forEachValidCheckpointRef(slot, func(ref checkpointRef) error {
 			if hasProtected(ref.id) {
-				continue
+				return nil
 			}
 			if previous, exists := findQueued(ref.id); exists {
 				if previous != ref.hash {
 					return ErrCorrupt
 				}
-				continue
+				return nil
 			}
 			if working.RetiredCheckpointCount >= maxRetiredCheckpoints {
 				return errors.Join(ErrBounds, errCheckpointRetirementCapacity)
@@ -155,6 +144,9 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 			working.RetiredCheckpointCount++
 			queued[queuedN] = ref
 			queuedN++
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	*next = working

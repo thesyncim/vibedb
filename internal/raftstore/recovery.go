@@ -1,6 +1,7 @@
 package raftstore
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
@@ -138,12 +139,106 @@ func (s *recoveryScanner) readBody(file *os.File, offset int64, size int) error 
 	return err
 }
 
+func decodeBootstrapRecord(record decodedRecord, header *headerState, baseErr error, label string) (Bootstrap, error) {
+	if record.envelope.kind != recordKindBootstrap ||
+		uint64(len(record.payload)) != header.reference.size ||
+		sha256.Sum256(record.payload) != header.reference.digest {
+		return Bootstrap{}, fmt.Errorf("%w: %sbootstrap reference", baseErr, label)
+	}
+	bootstrap, snapshotBytes, decodeErr := unmarshalBootstrap(record.payload, header.identity.MemberID)
+	if decodeErr != nil {
+		return Bootstrap{}, decodeErr
+	}
+	if bootstrap.Snapshot.GetMetadata().GetIndex() != header.reference.index ||
+		bootstrap.Snapshot.GetMetadata().GetTerm() != header.reference.term {
+		return Bootstrap{}, fmt.Errorf("%w: %sbootstrap metadata", baseErr, label)
+	}
+	header.topologyRecoveryEpoch = bootstrap.TopologyRecoveryEpoch
+	header.snapshot = bootstrap.Snapshot
+	header.snapshotBytes = snapshotBytes
+	return bootstrap, nil
+}
+
+func scanWALRecords(
+	file *os.File,
+	buffered *bufio.Reader,
+	header *headerState,
+	current currentState,
+	options normalizedOptions,
+	baseErr error,
+	label string,
+	scan *recoveryScanner,
+	beforeRecord func() error,
+	onRecord func(sequence uint64, record decodedRecord) error,
+) error {
+	offset := int64(HeaderBytes)
+	previousDigest := header.headerDigest
+	prefix := scan.prefix[:]
+	for sequence := uint64(1); sequence <= current.recordSequence; sequence++ {
+		if beforeRecord != nil {
+			if err := beforeRecord(); err != nil {
+				return err
+			}
+		}
+		var err error
+		if buffered != nil {
+			_, err = io.ReadFull(buffered, prefix)
+		} else {
+			_, err = file.ReadAt(prefix, offset)
+		}
+		if err != nil {
+			return fmt.Errorf("%w: read %srecord %d prefix: %v", baseErr, label, sequence, err)
+		}
+		envelope, err := inspectRecordPrefixWithWorkspace(prefix, *header, options, &scan.decode)
+		if err != nil {
+			return fmt.Errorf("%srecord %d: %w", label, sequence, err)
+		}
+		end, ok := addInt64(offset, envelope.total)
+		if !ok || end > current.walEnd {
+			return fmt.Errorf("%w: %srecord %d exceeds selected WAL end", baseErr, label, sequence)
+		}
+		if buffered != nil {
+			if cap(scan.data) < envelope.total {
+				clear(scan.data[:cap(scan.data)])
+				scan.data = make([]byte, envelope.total)
+			} else {
+				scan.data = scan.data[:envelope.total]
+			}
+			copy(scan.data[:recordPrefixBytes], prefix)
+			var n int
+			n, err = io.ReadFull(buffered, scan.data[recordPrefixBytes:])
+			if err == nil && n != envelope.total-recordPrefixBytes {
+				err = io.ErrUnexpectedEOF
+			}
+		} else {
+			err = scan.readBody(file, offset, envelope.total)
+		}
+		if err != nil {
+			return fmt.Errorf("%w: read %srecord %d: %v", baseErr, label, sequence, err)
+		}
+		record, err := unmarshalInspectedRecord(scan.data, envelope, *header, &scan.decode)
+		if err != nil {
+			return fmt.Errorf("%srecord %d: %w", label, sequence, err)
+		}
+		if record.envelope.sequence != sequence || record.envelope.previous != previousDigest {
+			return fmt.Errorf("%w: %srecord %d chain or sequence gap", baseErr, label, sequence)
+		}
+		if err := onRecord(sequence, record); err != nil {
+			return err
+		}
+		previousDigest = record.digest
+		offset = end
+	}
+	if offset != current.walEnd || previousDigest != current.chainDigest {
+		return fmt.Errorf("%w: selected current slot does not bind %sWAL end", baseErr, label)
+	}
+	return nil
+}
+
 func recoverRecords(file *os.File, header *headerState, current currentState, options normalizedOptions) (logImage, generationRecovery, error) {
 	if header == nil {
 		return logImage{}, generationRecovery{}, fmt.Errorf("%w: nil header", ErrCorrupt)
 	}
-	offset := int64(HeaderBytes)
-	previousDigest := header.headerDigest
 	var image logImage
 	var lastReady retryKey
 	var lastReadyDigest [32]byte
@@ -154,75 +249,39 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 	var retainedBytes uint64
 	scan := recoveryScanner{decode: newRecordDecodeWorkspace(*header)}
 	defer scan.clear()
-	prefix := scan.prefix[:]
-	for sequence := uint64(1); sequence <= current.recordSequence; sequence++ {
-		if _, err := file.ReadAt(prefix, offset); err != nil {
-			return logImage{}, generationRecovery{}, fmt.Errorf("%w: read record %d prefix: %v", ErrCorrupt, sequence, err)
-		}
-		envelope, err := inspectRecordPrefixWithWorkspace(prefix, *header, options, &scan.decode)
-		if err != nil {
-			return logImage{}, generationRecovery{}, fmt.Errorf("record %d: %w", sequence, err)
-		}
-		end, ok := addInt64(offset, envelope.total)
-		if !ok || end > current.walEnd {
-			return logImage{}, generationRecovery{}, fmt.Errorf("%w: record %d exceeds selected WAL end", ErrCorrupt, sequence)
-		}
-		if err := scan.readBody(file, offset, envelope.total); err != nil {
-			return logImage{}, generationRecovery{}, fmt.Errorf("%w: read record %d: %v", ErrCorrupt, sequence, err)
-		}
-		record, err := unmarshalInspectedRecord(scan.data, envelope, *header, &scan.decode)
-		if err != nil {
-			return logImage{}, generationRecovery{}, fmt.Errorf("record %d: %w", sequence, err)
-		}
-		if record.envelope.sequence != sequence || record.envelope.previous != previousDigest {
-			return logImage{}, generationRecovery{}, fmt.Errorf("%w: record %d chain or sequence gap", ErrCorrupt, sequence)
-		}
+	err := scanWALRecords(file, nil, header, current, options, ErrCorrupt, "", &scan, nil, func(sequence uint64, record decodedRecord) error {
 		switch {
 		case sequence == 1:
-			if record.envelope.kind != recordKindBootstrap || uint64(len(record.payload)) != header.reference.size || sha256.Sum256(record.payload) != header.reference.digest {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: bootstrap record reference", ErrCorrupt)
-			}
-			bootstrap, snapshotBytes, decodeErr := unmarshalBootstrap(record.payload, header.identity.MemberID)
+			bootstrap, decodeErr := decodeBootstrapRecord(record, header, ErrCorrupt, "")
 			if decodeErr != nil {
-				return logImage{}, generationRecovery{}, decodeErr
+				return decodeErr
 			}
-			if bootstrap.Snapshot.GetMetadata().GetIndex() != header.reference.index || bootstrap.Snapshot.GetMetadata().GetTerm() != header.reference.term {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: bootstrap metadata differs from header", ErrCorrupt)
-			}
-			header.topologyRecoveryEpoch = bootstrap.TopologyRecoveryEpoch
-			header.snapshot = bootstrap.Snapshot
-			header.snapshotBytes = snapshotBytes
 			image = bootstrapImage(bootstrap.Snapshot)
 
 		case record.envelope.kind == recordKindRetainedEntries:
 			if generation.present || lastReady != (retryKey{}) {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: retained entries after generation seal or Ready", ErrCorrupt)
+				return fmt.Errorf("%w: retained entries after generation seal or Ready", ErrCorrupt)
 			}
 			if retainedIncarnation == 0 {
 				retainedIncarnation = record.envelope.incarnation
 			} else if retainedIncarnation != record.envelope.incarnation {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: retained-entry incarnation changed", ErrCorrupt)
+				return fmt.Errorf("%w: retained-entry incarnation changed", ErrCorrupt)
 			}
 			entries, decodeErr := unmarshalRetainedEntries(record.payload, options)
 			if decodeErr != nil {
-				return logImage{}, generationRecovery{}, decodeErr
+				return decodeErr
 			}
-			// Retained records precede the seal that authenticates the source
-			// HardState. Use only an entry-derived provisional term and the already
-			// authenticated snapshot-base commit while validating/appending the
-			// suffix. No incomplete generation is ever returned, and the seal below
-			// must replace this provisional state with its bound HardState.
 			provisional := &pb.HardState{
 				Term:   uint64Pointer(entries[len(entries)-1].GetTerm()),
 				Commit: uint64Pointer(header.reference.index),
 			}
 			payload := readyPayload{hard: provisional, entries: entries}
 			if applyErr := image.applyReadyPayload(payload, options); applyErr != nil {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: recover retained entries: %w", ErrCorrupt, applyErr)
+				return fmt.Errorf("%w: recover retained entries: %w", ErrCorrupt, applyErr)
 			}
 			for _, entry := range entries {
 				if retainedCount == math.MaxUint64 || retainedBytes > math.MaxUint64-uint64(32+len(entry.GetData())) {
-					return logImage{}, generationRecovery{}, fmt.Errorf("%w: retained suffix overflow", ErrCorrupt)
+					return fmt.Errorf("%w: retained suffix overflow", ErrCorrupt)
 				}
 				retainedHash.add(entry)
 				retainedCount++
@@ -231,64 +290,66 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 
 		case record.envelope.kind == recordKindGenerationSeal:
 			if generation.present || lastReady != (retryKey{}) {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: repeated or late generation seal", ErrCorrupt)
+				return fmt.Errorf("%w: repeated or late generation seal", ErrCorrupt)
 			}
 			seal, decodeErr := unmarshalGenerationSeal(record.payload)
 			if decodeErr != nil {
-				return logImage{}, generationRecovery{}, decodeErr
+				return decodeErr
 			}
 			if record.envelope.incarnation != seal.sourceCurrentIncarnation ||
 				(retainedIncarnation != 0 && retainedIncarnation != seal.sourceCurrentIncarnation) {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: generation record incarnation", ErrCorrupt)
+				return fmt.Errorf("%w: generation record incarnation", ErrCorrupt)
 			}
 			if err := validateRecoveredGenerationSeal(
 				seal, *header, current, image, retainedCount, retainedBytes,
 				retainedHash.finish(), options,
 			); err != nil {
-				return logImage{}, generationRecovery{}, err
+				return err
 			}
 			delta, planErr := image.planReadyPayload(readyPayload{hard: seal.hard}, options)
 			if planErr != nil {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: generation HardState: %w", ErrCorrupt, planErr)
+				return fmt.Errorf("%w: generation HardState: %w", ErrCorrupt, planErr)
 			}
 			image.commitDelta(delta)
 			generation = generationRecovery{present: true, seal: seal}
 
 		case record.envelope.kind == recordKindReady:
 			if retainedIncarnation != 0 && !generation.present {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: Ready precedes generation seal", ErrCorrupt)
+				return fmt.Errorf("%w: Ready precedes generation seal", ErrCorrupt)
 			}
 			if current.currentIncarnation == 0 || record.envelope.incarnation > current.currentIncarnation ||
 				(lastReady.incarnation != 0 && (record.envelope.incarnation < lastReady.incarnation ||
 					(record.envelope.incarnation == lastReady.incarnation && record.envelope.readyID <= lastReady.readyID))) {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: Ready identity regression", ErrCorrupt)
+				return fmt.Errorf("%w: Ready identity regression", ErrCorrupt)
 			}
 			if generation.present && !generationReadyAfterSource(generation.seal, record.envelope.incarnation, record.envelope.readyID) {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: generation Ready regressed source cursor", ErrCorrupt)
+				return fmt.Errorf("%w: generation Ready regressed source cursor", ErrCorrupt)
 			}
 			payload, decodeErr := scan.ready.decode(record.payload, options)
 			if decodeErr != nil {
-				return logImage{}, generationRecovery{}, decodeErr
+				return decodeErr
 			}
 			if bool(record.envelope.flags&1 != 0) != payload.mustSync {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: Ready sync flag mismatch", ErrCorrupt)
+				return fmt.Errorf("%w: Ready sync flag mismatch", ErrCorrupt)
 			}
 			if applyErr := image.applyReadyPayload(payload, options); applyErr != nil {
-				return logImage{}, generationRecovery{}, fmt.Errorf("%w: recover Ready %d: %v", ErrCorrupt, sequence, applyErr)
+				return fmt.Errorf("%w: recover Ready %d: %v", ErrCorrupt, sequence, applyErr)
 			}
 			lastReady = retryKey{incarnation: record.envelope.incarnation, readyID: record.envelope.readyID}
 			lastReadyDigest = sha256.Sum256(record.payload)
 
 		default:
-			return logImage{}, generationRecovery{}, fmt.Errorf("%w: invalid record order", ErrCorrupt)
+			return fmt.Errorf("%w: invalid record order", ErrCorrupt)
 		}
-		previousDigest = record.digest
-		offset = end
+		return nil
+	})
+	if err != nil {
+		return logImage{}, generationRecovery{}, err
 	}
 	if retainedIncarnation != 0 && !generation.present {
 		return logImage{}, generationRecovery{}, fmt.Errorf("%w: retained suffix lacks generation seal", ErrCorrupt)
 	}
-	if offset != current.walEnd || previousDigest != current.chainDigest || header.snapshot == nil ||
+	if header.snapshot == nil ||
 		image.first != current.first || image.last != current.last || !proto.Equal(image.hard, current.hard) ||
 		header.topologyRecoveryEpoch != current.topologyRecoveryEpoch {
 		return logImage{}, generationRecovery{}, fmt.Errorf("%w: selected current slot does not bind recovered image", ErrCorrupt)

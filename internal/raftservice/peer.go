@@ -218,11 +218,13 @@ type AuthenticatedPeerOptions struct {
 	MaxInboundStreams int
 }
 
-// AuthenticatedPeerRuntime owns one Host lane, a bounded authenticated outbox,
-// and a bounded authenticated listener. It deliberately has no snapshot or
-// learner path; those require a separately budgeted traffic capability.
-type AuthenticatedPeerRuntime struct {
-	owner     *Owner
+type peerLaneRunner interface {
+	Run(context.Context) error
+	Started() <-chan struct{}
+	Running() bool
+}
+
+type authenticatedPeerCore struct {
 	transport *rafttransport.OrdinaryTransport
 	server    *PeerServer
 
@@ -231,83 +233,227 @@ type AuthenticatedPeerRuntime struct {
 	done    chan struct{}
 }
 
-// NewAuthenticatedPeerRuntime constructs one fail-closed serving composition.
-func NewAuthenticatedPeerRuntime(options AuthenticatedPeerOptions) (*AuthenticatedPeerRuntime, error) {
-	identity := options.TLS.LocalIdentity()
-	if options.Registry == nil || options.TLS == nil || options.Dial == nil ||
-		options.Listener == nil || options.HandshakeDeadline == nil ||
-		options.Owner.Outbound != nil || options.Transport.Registry != nil ||
-		options.Owner.MembershipAuthority != nil ||
-		options.Transport.Dialer != nil || options.Transport.BootIncarnation != 0 ||
-		options.Receiver.Registry != nil ||
-		options.Receiver.Handle != nil || identity.Node != options.Registry.LocalNode() ||
-		identity.TrustDomain != options.Registry.TrustDomain() {
-		return nil, ErrInvalidPeerServer
+func newAuthenticatedPeerCore(
+	dst *authenticatedPeerCore,
+	registry *rafttransport.StaticRegistry,
+	peerTLS *rafttransport.PeerTLS,
+	dial rafttransport.RawPeerDialFunc,
+	listener net.Listener,
+	transportOptions rafttransport.OrdinaryTransportOptions,
+	receiverOptions rafttransport.OrdinaryReceiverOptions,
+	handshakeDeadline rafttransport.DeadlineFunc,
+	maxInboundStreams int,
+	bootIncarnation uint64,
+	nestedOutboundSet, nestedAuthoritySet bool,
+	onDisconnect func(rafttransport.NodeID),
+	buildLane func(*rafttransport.OrdinaryTransport) (func(context.Context, rafttransport.Inbound) error, func(), error),
+) error {
+	if peerTLS == nil {
+		return ErrInvalidPeerServer
 	}
-	var peerOwner atomic.Pointer[Owner]
-	transportOptions := options.Transport
-	transportOptions.Registry = options.Registry
-	transportOptions.BootIncarnation = multiraft.NewBootIncarnation()
-	if options.Owner.Host != nil {
-		transportOptions.BootIncarnation = options.Owner.Host.BootIncarnation()
+	identity := peerTLS.LocalIdentity()
+	if registry == nil || dial == nil || listener == nil || handshakeDeadline == nil ||
+		nestedOutboundSet || nestedAuthoritySet ||
+		transportOptions.Registry != nil || transportOptions.Dialer != nil || transportOptions.BootIncarnation != 0 ||
+		receiverOptions.Registry != nil || receiverOptions.Handle != nil ||
+		identity.Node != registry.LocalNode() || identity.TrustDomain != registry.TrustDomain() {
+		return ErrInvalidPeerServer
 	}
+	transportOptions.Registry = registry
+	transportOptions.BootIncarnation = bootIncarnation
 	transportOptions.Dialer = rafttransport.TLSOrdinaryDialer{
-		TLS: options.TLS, Dial: options.Dial,
-		HandshakeDeadline: options.HandshakeDeadline,
+		TLS: peerTLS, Dial: dial, HandshakeDeadline: handshakeDeadline,
 	}
 	userTransportDisconnect := transportOptions.OnPeerDisconnect
 	transportOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
-		if active := peerOwner.Load(); active != nil {
-			active.NotifyPeerDisconnect()
-		}
+		onDisconnect(node)
 		if userTransportDisconnect != nil {
 			userTransportDisconnect(node)
 		}
 	}
 	transport, err := rafttransport.NewOrdinaryTransport(transportOptions)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	ownerOptions := options.Owner
-	ownerOptions.Outbound = transport
-	ownerOptions.MembershipAuthority = options.Registry
-	owner, err := NewOwner(ownerOptions)
+	handle, cleanupLane, err := buildLane(transport)
 	if err != nil {
 		_ = transport.Close()
-		return nil, err
+		return err
 	}
-	peerOwner.Store(owner)
-
-	receiverOptions := options.Receiver
-	receiverOptions.Registry = options.Registry
+	fail := func(err error) error {
+		_ = transport.Close()
+		if cleanupLane != nil {
+			cleanupLane()
+		}
+		return err
+	}
+	receiverOptions.Registry = registry
 	receiverOptions.RecycleHeartbeats = true
-	receiverOptions.Handle = owner.TryInboundBestEffort
+	receiverOptions.Handle = handle
 	userReceiverDisconnect := receiverOptions.OnPeerDisconnect
 	receiverOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
-		owner.NotifyPeerDisconnect()
+		onDisconnect(node)
 		if userReceiverDisconnect != nil {
 			userReceiverDisconnect(node)
 		}
 	}
 	receiver, err := rafttransport.NewOrdinaryReceiver(receiverOptions)
 	if err != nil {
-		_ = transport.Close()
-		return nil, err
+		return fail(err)
 	}
 	server, err := NewPeerServer(PeerServerOptions{
-		Listener: options.Listener, TLS: options.TLS, Receiver: receiver,
-		HandshakeDeadline: options.HandshakeDeadline,
-		MaxStreams:        options.MaxInboundStreams,
+		Listener: listener, TLS: peerTLS, Receiver: receiver,
+		HandshakeDeadline: handshakeDeadline, MaxStreams: maxInboundStreams,
 	})
 	if err != nil {
-		_ = transport.Close()
+		return fail(err)
+	}
+	dst.transport = transport
+	dst.server = server
+	dst.started = make(chan struct{})
+	dst.done = make(chan struct{})
+	return nil
+}
+
+// run starts the outbound workers before publishing the lane and listener.
+// The first component exit cancels and joins the complete composition.
+func (core *authenticatedPeerCore) run(parent context.Context, lane peerLaneRunner) error {
+	if core == nil || parent == nil ||
+		!core.state.CompareAndSwap(peerRuntimeReady, peerRuntimeRunning) {
+		return ErrPeerServerClosed
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(ErrPeerServerClosed)
+	defer close(core.done)
+	defer core.state.Store(peerRuntimeClosed)
+
+	results := make(chan peerComponentResult, 3)
+	go func() { results <- peerComponentResult{kind: 1, err: core.transport.Run(ctx)} }()
+	select {
+	case <-core.transport.Started():
+	case <-ctx.Done():
+	}
+	if !core.transport.Running() {
+		cause := context.Cause(ctx)
+		if cause == nil {
+			cause = ErrPeerServerClosed
+		}
+		cancel(cause)
+	}
+
+	// Lane and listener are always started, even if outbound startup failed.
+	// Their canceled startup path deterministically closes adopted resources;
+	// returning early here would leak both owned capabilities.
+	go func() { results <- peerComponentResult{kind: 2, err: lane.Run(ctx)} }()
+	go func() { results <- peerComponentResult{kind: 3, err: core.server.Run(ctx)} }()
+	select {
+	case <-lane.Started():
+	case <-ctx.Done():
+	}
+	select {
+	case <-core.server.Started():
+	case <-ctx.Done():
+	}
+	close(core.started)
+	if !lane.Running() || !core.server.Running() {
+		cancel(ErrPeerServerClosed)
+	}
+
+	first := <-results
+	cause := first.err
+	if cause == nil {
+		cause = ErrPeerServerClosed
+	}
+	cancel(cause)
+	// Cancellation closes both components with this exact cause. A concurrent
+	// explicit Close would race it with an unrelated "closed" sentinel.
+	joined := cause
+	for completed := 1; completed < 3; completed++ {
+		result := <-results
+		if result.err != nil && !errors.Is(result.err, cause) {
+			joined = errors.Join(joined, result.err)
+		}
+	}
+	return joined
+}
+
+func (core *authenticatedPeerCore) TransportStats(node rafttransport.NodeID) (rafttransport.PeerStats, error) {
+	if core == nil || core.transport == nil {
+		return rafttransport.PeerStats{}, rafttransport.ErrNodeNotFound
+	}
+	return core.transport.Stats(node)
+}
+
+func (core *authenticatedPeerCore) InboundStats() PeerServerStats {
+	if core == nil || core.server == nil {
+		return PeerServerStats{}
+	}
+	return core.server.Stats()
+}
+
+func (core *authenticatedPeerCore) Started() <-chan struct{} {
+	if core == nil {
+		return nil
+	}
+	return core.started
+}
+
+func (core *authenticatedPeerCore) Done() <-chan struct{} {
+	if core == nil {
+		return nil
+	}
+	return core.done
+}
+
+func (core *authenticatedPeerCore) runningBase() bool {
+	return core != nil && core.state.Load() == peerRuntimeRunning &&
+		core.transport.Running() && core.server.Running()
+}
+
+// AuthenticatedPeerRuntime owns one Host lane, a bounded authenticated outbox,
+// and a bounded authenticated listener. It deliberately has no snapshot or
+// learner path; those require a separately budgeted traffic capability.
+type AuthenticatedPeerRuntime struct {
+	authenticatedPeerCore
+	owner *Owner
+}
+
+// NewAuthenticatedPeerRuntime constructs one fail-closed serving composition.
+func NewAuthenticatedPeerRuntime(options AuthenticatedPeerOptions) (*AuthenticatedPeerRuntime, error) {
+	boot := multiraft.NewBootIncarnation()
+	if options.Owner.Host != nil {
+		boot = options.Owner.Host.BootIncarnation()
+	}
+	var peerOwner atomic.Pointer[Owner]
+	runtime := &AuthenticatedPeerRuntime{}
+	err := newAuthenticatedPeerCore(
+		&runtime.authenticatedPeerCore,
+		options.Registry, options.TLS, options.Dial, options.Listener,
+		options.Transport, options.Receiver, options.HandshakeDeadline,
+		options.MaxInboundStreams, boot,
+		options.Owner.Outbound != nil, options.Owner.MembershipAuthority != nil,
+		func(rafttransport.NodeID) {
+			if active := peerOwner.Load(); active != nil {
+				active.NotifyPeerDisconnect()
+			}
+		},
+		func(transport *rafttransport.OrdinaryTransport) (func(context.Context, rafttransport.Inbound) error, func(), error) {
+			ownerOptions := options.Owner
+			ownerOptions.Outbound = transport
+			ownerOptions.MembershipAuthority = options.Registry
+			owner, err := NewOwner(ownerOptions)
+			if err != nil {
+				return nil, nil, err
+			}
+			peerOwner.Store(owner)
+			return owner.TryInboundBestEffort, nil, nil
+		},
+	)
+	if err != nil {
 		return nil, err
 	}
-	return &AuthenticatedPeerRuntime{
-		owner: owner, transport: transport, server: server,
-		started: make(chan struct{}), done: make(chan struct{}),
-	}, nil
+	runtime.owner = peerOwner.Load()
+	return runtime, nil
 }
 
 type peerComponentResult struct {
@@ -318,67 +464,10 @@ type peerComponentResult struct {
 // Run starts the outbound workers before publishing the Owner and listener.
 // The first component exit cancels and joins the complete composition.
 func (runtime *AuthenticatedPeerRuntime) Run(parent context.Context) error {
-	if runtime == nil || parent == nil ||
-		!runtime.state.CompareAndSwap(peerRuntimeReady, peerRuntimeRunning) {
+	if runtime == nil {
 		return ErrPeerServerClosed
 	}
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(ErrPeerServerClosed)
-	defer close(runtime.done)
-	defer runtime.state.Store(peerRuntimeClosed)
-
-	results := make(chan peerComponentResult, 3)
-	go func() {
-		results <- peerComponentResult{kind: 1, err: runtime.transport.Run(ctx)}
-	}()
-	select {
-	case <-runtime.transport.Started():
-	case <-ctx.Done():
-	}
-	if !runtime.transport.Running() {
-		cause := context.Cause(ctx)
-		if cause == nil {
-			cause = ErrPeerServerClosed
-		}
-		cancel(cause)
-	}
-
-	// Owner and listener are always started, even if outbound startup failed.
-	// Their canceled startup path deterministically closes the adopted Host and
-	// listener; returning early here would leak both owned capabilities.
-	go func() { results <- peerComponentResult{kind: 2, err: runtime.owner.Run(ctx)} }()
-	go func() { results <- peerComponentResult{kind: 3, err: runtime.server.Run(ctx)} }()
-	select {
-	case <-runtime.owner.Started():
-	case <-ctx.Done():
-	}
-	select {
-	case <-runtime.server.Started():
-	case <-ctx.Done():
-	}
-	close(runtime.started)
-	if !runtime.owner.Running() || !runtime.server.Running() {
-		cancel(ErrPeerServerClosed)
-	}
-
-	first := <-results
-	cause := first.err
-	if cause == nil {
-		cause = ErrPeerServerClosed
-	}
-	cancel(cause)
-	// Both components close their resources when ctx is canceled. Calling
-	// Close as well races that cause with their independent "closed" sentinel
-	// and can turn an ordinary requested shutdown into a spurious failure.
-
-	joined := cause
-	for completed := 1; completed < 3; completed++ {
-		result := <-results
-		if result.err != nil && !errors.Is(result.err, cause) {
-			joined = errors.Join(joined, result.err)
-		}
-	}
-	return joined
+	return runtime.run(parent, runtime.owner)
 }
 
 // Owner returns the sole serialized serving capability. Request listeners may
@@ -390,47 +479,7 @@ func (runtime *AuthenticatedPeerRuntime) Owner() *Owner {
 	return runtime.owner
 }
 
-// TransportStats returns one detached outbound-peer counter snapshot. It is an
-// observability capability only: the caller cannot enqueue, drain, or otherwise
-// influence transport work through the returned value. SentBytes counts exact
-// encoded Raft frame bytes and excludes the four-byte stream record prefix.
-func (runtime *AuthenticatedPeerRuntime) TransportStats(
-	node rafttransport.NodeID,
-) (rafttransport.PeerStats, error) {
-	if runtime == nil || runtime.transport == nil {
-		return rafttransport.PeerStats{}, rafttransport.ErrNodeNotFound
-	}
-	return runtime.transport.Stats(node)
-}
-
-// InboundStats returns a detached snapshot of the authenticated peer listener.
-// It exposes no listener or receiver authority.
-func (runtime *AuthenticatedPeerRuntime) InboundStats() PeerServerStats {
-	if runtime == nil || runtime.server == nil {
-		return PeerServerStats{}
-	}
-	return runtime.server.Stats()
-}
-
-// Started closes when the complete runtime has either published all three
-// lanes or failed before publication. Running distinguishes those states.
-func (runtime *AuthenticatedPeerRuntime) Started() <-chan struct{} {
-	if runtime == nil {
-		return nil
-	}
-	return runtime.started
-}
-
 // Running reports whether the complete runtime is currently serving.
 func (runtime *AuthenticatedPeerRuntime) Running() bool {
-	return runtime != nil && runtime.state.Load() == peerRuntimeRunning &&
-		runtime.transport.Running() && runtime.server.Running()
-}
-
-// Done closes after all three lanes and active peer streams are joined.
-func (runtime *AuthenticatedPeerRuntime) Done() <-chan struct{} {
-	if runtime == nil {
-		return nil
-	}
-	return runtime.done
+	return runtime != nil && runtime.runningBase()
 }

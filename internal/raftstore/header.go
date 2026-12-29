@@ -139,7 +139,7 @@ func marshalStaticHeader(identity Identity, key Key, bootstrap Bootstrap, option
 	aad := header[:staticPrefixBytes+locatorLength]
 	ciphertext := aead.Seal(nil, nonce[:], payload, aad)
 	copy(header[position:], ciphertext)
-	sealSectorChecksum(header)
+	sealDualCRC(header, sectorChecksumBytes)
 	ownedIdentity := identity
 	ownedIdentity.Distribution = strings.Clone(identity.Distribution)
 	ownedIdentity.Shard = strings.Clone(identity.Shard)
@@ -158,7 +158,7 @@ func unmarshalStaticHeader(header []byte, expected Identity, key Key, options no
 	if len(header) != StaticHeaderBytes {
 		return headerState{}, nil, fmt.Errorf("%w: static header length", ErrCorrupt)
 	}
-	if !validSectorChecksum(header) {
+	if !validDualCRC(header, sectorChecksumBytes) {
 		return headerState{}, nil, fmt.Errorf("%w: static header checksum", ErrCorrupt)
 	}
 	if !bytes.Equal(header[0:8], staticMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != codecVersion ||
@@ -281,7 +281,7 @@ func marshalCurrentSlot(state currentState, slot int, header headerState) ([]byt
 	aadLen := copy(aadBuf[:], result[:aadEnd])
 	aadLen += copy(aadBuf[aadLen:], header.headerDigest[:])
 	aead.Seal(result[aadEnd:aadEnd], nonce[:], payload, aadBuf[:aadLen])
-	sealSectorChecksum(result)
+	sealDualCRC(result, sectorChecksumBytes)
 	return result, nonce, nil
 }
 
@@ -292,7 +292,7 @@ func unmarshalCurrentSlot(data []byte, slot int, header headerState) (slotDecode
 	if allZero(data) {
 		return slotDecode{absent: true}, nil
 	}
-	if !validSectorChecksum(data) {
+	if !validDualCRC(data, sectorChecksumBytes) {
 		// The complete sector checksum is written last as part of the same
 		// positional slot image. Only this state is eligible for crash fallback;
 		// any CRC-valid structural or authentication failure below is corruption.
@@ -359,10 +359,6 @@ func unmarshalCurrentSlot(data []byte, slot int, header headerState) (slotDecode
 	return slotDecode{state: state, generation: generation}, nil
 }
 
-func marshalCurrentPayload(state currentState) ([]byte, error) {
-	return appendCurrentPayload(make([]byte, 0, 236), state)
-}
-
 func appendCurrentPayload(dst []byte, state currentState) ([]byte, error) {
 	if state.hard == nil || state.walEnd < HeaderBytes || state.first == 0 || state.last == ^uint64(0) ||
 		state.snapshotID == ([16]byte{}) || state.snapshotIndex == 0 || state.snapshotTerm == 0 || state.snapshotChunks == 0 ||
@@ -401,128 +397,71 @@ func appendCurrentPayload(dst []byte, state currentState) ([]byte, error) {
 
 func unmarshalCurrentPayload(data []byte) (currentState, error) {
 	reader := decoder{data: data}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return currentState{}, fmt.Errorf("%w: current codec version", ErrCorrupt)
 	}
-	flags, err := reader.u16()
-	if err != nil || flags&^uint16(1) != 0 {
+	flags := reader.u16()
+	if reader.err != nil || flags&^uint16(1) != 0 {
 		return currentState{}, fmt.Errorf("%w: current flags", ErrCorrupt)
 	}
-	walEnd, err := reader.u64()
-	if err != nil || walEnd > uint64(^uint64(0)>>1) {
+	walEnd := reader.u64()
+	if reader.err != nil || walEnd > uint64(^uint64(0)>>1) {
 		return currentState{}, fmt.Errorf("%w: current WAL end", ErrCorrupt)
 	}
-	sequence, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
+	var state currentState
+	state.walEnd = int64(walEnd)
+	state.recordSequence = reader.u64()
+	reader.fixed(state.chainDigest[:])
+	state.currentIncarnation = reader.u64()
+	term := reader.u64()
+	vote := reader.u64()
+	commit := reader.u64()
+	state.first = reader.u64()
+	state.last = reader.u64()
+	state.retryPresent = flags&1 != 0
+	state.retry.incarnation = reader.u64()
+	state.retry.readyID = reader.u64()
+	reader.fixed(state.retryDigest[:])
+	reader.fixed(state.snapshotID[:])
+	state.snapshotIndex = reader.u64()
+	state.snapshotTerm = reader.u64()
+	state.snapshotSize = reader.u64()
+	state.snapshotChunks = reader.u32()
+	reserved := reader.u32()
+	if reader.err != nil {
+		return currentState{}, reader.err
 	}
-	chain, err := reader.take(32)
-	if err != nil {
-		return currentState{}, err
-	}
-	currentIncarnation, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	term, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	vote, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	commit, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	first, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	last, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	incarnation, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	readyID, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	retryDigest, err := reader.take(32)
-	if err != nil {
-		return currentState{}, err
-	}
-	snapshotIDBytes, err := reader.take(16)
-	if err != nil {
-		return currentState{}, err
-	}
-	snapshotIndex, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	snapshotTerm, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	snapshotSize, err := reader.u64()
-	if err != nil {
-		return currentState{}, err
-	}
-	snapshotChunks, err := reader.u32()
-	if err != nil {
-		return currentState{}, err
-	}
-	reserved, err := reader.u32()
-	if err != nil || reserved != 0 {
+	if reserved != 0 {
 		return currentState{}, fmt.Errorf("%w: current reserved field", ErrCorrupt)
 	}
-	snapshotDigest, err := reader.take(32)
-	if err != nil {
-		return currentState{}, err
-	}
-	topologyRecoveryEpoch, err := reader.u64()
-	if err != nil || topologyRecoveryEpoch == 0 {
+	reader.fixed(state.snapshotDigest[:])
+	state.topologyRecoveryEpoch = reader.u64()
+	if reader.err != nil || state.topologyRecoveryEpoch == 0 {
 		return currentState{}, fmt.Errorf("%w: current topology epoch", ErrCorrupt)
 	}
 	if err := reader.done(); err != nil {
 		return currentState{}, err
 	}
-	state := currentState{
-		walEnd: int64(walEnd), recordSequence: sequence, currentIncarnation: currentIncarnation,
-		hard:  newHardState(term, vote, commit),
-		first: first, last: last, retryPresent: flags&1 != 0,
-		retry: retryKey{incarnation: incarnation, readyID: readyID}, snapshotIndex: snapshotIndex,
-		snapshotTerm: snapshotTerm, snapshotSize: snapshotSize, snapshotChunks: snapshotChunks,
-		topologyRecoveryEpoch: topologyRecoveryEpoch,
-	}
-	copy(state.chainDigest[:], chain)
-	copy(state.retryDigest[:], retryDigest)
-	copy(state.snapshotID[:], snapshotIDBytes)
-	copy(state.snapshotDigest[:], snapshotDigest)
+	state.hard = newHardState(term, vote, commit)
 	if !state.retryPresent && (state.retry != (retryKey{}) || state.retryDigest != ([32]byte{})) {
 		return currentState{}, fmt.Errorf("%w: absent retry has data", ErrCorrupt)
 	}
 	return state, nil
 }
 
-func sealSectorChecksum(data []byte) {
-	checksum := crc32.Checksum(data[:len(data)-sectorChecksumBytes], crcTable)
+func sealDualCRC(data []byte, trailer int) {
+	checksum := crc32.Checksum(data[:len(data)-trailer], crcTable)
 	binary.LittleEndian.PutUint32(data[len(data)-8:len(data)-4], checksum)
 	binary.LittleEndian.PutUint32(data[len(data)-4:], ^checksum)
 }
 
-func validSectorChecksum(data []byte) bool {
-	if len(data) < sectorChecksumBytes {
+func validDualCRC(data []byte, trailer int) bool {
+	if len(data) < trailer {
 		return false
 	}
 	want := binary.LittleEndian.Uint32(data[len(data)-8 : len(data)-4])
-	complement := binary.LittleEndian.Uint32(data[len(data)-4:])
-	return complement == ^want && crc32.Checksum(data[:len(data)-sectorChecksumBytes], crcTable) == want
+	return binary.LittleEndian.Uint32(data[len(data)-4:]) == ^want && crc32.Checksum(data[:len(data)-trailer], crcTable) == want
 }
 
 func allZero(b []byte) bool {
@@ -531,13 +470,6 @@ func allZero(b []byte) bool {
 		return binary.LittleEndian.Uint64(b) == 0
 	}
 	return zerospan.All(b)
-}
-
-func currentTagContext(slot int, fileID [16]byte) []byte {
-	result := make([]byte, 17)
-	result[0] = byte(slot)
-	copy(result[1:], fileID[:])
-	return result
 }
 
 func currentTagContextArray(slot int, fileID [16]byte) [17]byte {

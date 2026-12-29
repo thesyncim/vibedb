@@ -44,27 +44,10 @@ type ProgressMetrics struct {
 	// bounded-local-work rule as ProposalFailure.
 	LeaderTransferSettled func(LeaderTransferReport)
 	// Leaders is optional and must be set before the owner starts.
-	Leaders                         *LeaderWatch
-	proposalFailureSeen             atomic.Uint64
-	proposalBatches                 atomic.Uint64
-	proposalCommands                atomic.Uint64
-	proposalBytes                   atomic.Uint64
-	applyBatches                    atomic.Uint64
-	appliedEntries                  atomic.Uint64
-	commitAdvancements              atomic.Uint64
-	committedEntries                atomic.Uint64
-	readyPersisted                  atomic.Uint64
-	snapshotsFinished               atomic.Uint64
-	readCompletions                 atomic.Uint64
-	faults                          atomic.Uint64
-	authorityReadHits               atomic.Uint64
-	authorityReadIndexFallbacks     atomic.Uint64
-	authorityReadValidationRetries  atomic.Uint64
-	authorityReadValidationFailures atomic.Uint64
-	authorityRoundAttempts          atomic.Uint64
-	readIndexShared                 atomic.Uint64
-	scheduler                       progressMetricsSchedulerCounters
-	groups                          atomic.Pointer[progressMetricsGroupTable]
+	Leaders             *LeaderWatch
+	proposalFailureSeen atomic.Uint64
+	counters            progressMetricsCounters
+	groups              atomic.Pointer[progressMetricsGroupTable]
 }
 
 type progressMetricsGroup struct {
@@ -234,35 +217,7 @@ func (metrics *ProgressMetrics) observeProgress(progress multiraft.Progress, don
 			progress.Kind == multiraft.ProgressFault && progress.ProposalCount != 0) {
 		metrics.observeProposalFailure(progress.Group, err)
 	}
-	if progress.ProposalCount > 0 {
-		metrics.proposalBatches.Add(1)
-		metrics.proposalCommands.Add(uint64(progress.ProposalCount))
-		metrics.proposalBytes.Add(uint64(progress.ProposalBytes))
-	}
-	metrics.scheduler.observe(progress)
-	if progress.AppliedCount > 0 {
-		metrics.applyBatches.Add(1)
-		metrics.appliedEntries.Add(uint64(progress.AppliedCount))
-	}
-	if progress.CommitAdvancements != 0 {
-		metrics.commitAdvancements.Add(progress.CommitAdvancements)
-	}
-	if progress.CommittedEntries != 0 {
-		metrics.committedEntries.Add(progress.CommittedEntries)
-	}
-	switch progress.ReadyKind {
-	case raftmember.DrivePersisted:
-		metrics.readyPersisted.Add(1)
-	case raftmember.DriveSnapshotFinished:
-		metrics.snapshotsFinished.Add(1)
-	case raftmember.DriveReadStatesFinished:
-		if count := len(progress.ReadOutcomes); count != 0 {
-			metrics.readCompletions.Add(uint64(count))
-		}
-	}
-	if err != nil && done {
-		metrics.faults.Add(1)
-	}
+	metrics.counters.observe(progress, done, err)
 	if group := metrics.group(progress.Group); group != nil {
 		group.counters.observe(progress, done, err)
 	}
@@ -291,71 +246,75 @@ func (counters *progressMetricsCounters) observe(progress multiraft.Progress, do
 	case raftmember.DriveSnapshotFinished:
 		counters.snapshotsFinished.Add(1)
 	case raftmember.DriveReadStatesFinished:
-		counters.readCompletions.Add(uint64(len(progress.ReadOutcomes)))
+		if count := len(progress.ReadOutcomes); count != 0 {
+			counters.readCompletions.Add(uint64(count))
+		}
 	}
 	if err != nil && done {
 		counters.faults.Add(1)
 	}
 }
 
-func (metrics *ProgressMetrics) observeAuthorityReadHit(group raftmember.GroupKey) {
+const (
+	metricAuthorityReadHit uint8 = iota
+	metricAuthorityReadIndexFallback
+	metricAuthorityReadValidationFailure
+	metricAuthorityReadValidationRetry
+	metricAuthorityRoundAttempt
+	metricReadIndexShared
+)
+
+func (counters *progressMetricsCounters) counterByID(id uint8) *atomic.Uint64 {
+	switch id {
+	case metricAuthorityReadHit:
+		return &counters.authorityReadHits
+	case metricAuthorityReadIndexFallback:
+		return &counters.authorityReadIndexFallbacks
+	case metricAuthorityReadValidationFailure:
+		return &counters.authorityReadValidationFailures
+	case metricAuthorityReadValidationRetry:
+		return &counters.authorityReadValidationRetries
+	case metricAuthorityRoundAttempt:
+		return &counters.authorityRoundAttempts
+	case metricReadIndexShared:
+		return &counters.readIndexShared
+	default:
+		return nil
+	}
+}
+
+func (metrics *ProgressMetrics) addAuthorityCounter(group raftmember.GroupKey, id uint8) {
 	if metrics == nil {
 		return
 	}
-	metrics.authorityReadHits.Add(1)
-	if counters := metrics.group(group); counters != nil {
-		counters.counters.authorityReadHits.Add(1)
+	metrics.counters.counterByID(id).Add(1)
+	if slot := metrics.group(group); slot != nil {
+		slot.counters.counterByID(id).Add(1)
 	}
+}
+
+func (metrics *ProgressMetrics) observeAuthorityReadHit(group raftmember.GroupKey) {
+	metrics.addAuthorityCounter(group, metricAuthorityReadHit)
 }
 
 func (metrics *ProgressMetrics) observeAuthorityReadIndexFallback(group raftmember.GroupKey) {
-	if metrics == nil {
-		return
-	}
-	metrics.authorityReadIndexFallbacks.Add(1)
-	if counters := metrics.group(group); counters != nil {
-		counters.counters.authorityReadIndexFallbacks.Add(1)
-	}
+	metrics.addAuthorityCounter(group, metricAuthorityReadIndexFallback)
 }
 
 func (metrics *ProgressMetrics) observeAuthorityReadValidationFailure(group raftmember.GroupKey) {
-	if metrics == nil {
-		return
-	}
-	metrics.authorityReadValidationFailures.Add(1)
-	if counters := metrics.group(group); counters != nil {
-		counters.counters.authorityReadValidationFailures.Add(1)
-	}
+	metrics.addAuthorityCounter(group, metricAuthorityReadValidationFailure)
 }
 
 func (metrics *ProgressMetrics) observeAuthorityReadValidationRetry(group raftmember.GroupKey) {
-	if metrics == nil {
-		return
-	}
-	metrics.authorityReadValidationRetries.Add(1)
-	if counters := metrics.group(group); counters != nil {
-		counters.counters.authorityReadValidationRetries.Add(1)
-	}
+	metrics.addAuthorityCounter(group, metricAuthorityReadValidationRetry)
 }
 
 func (metrics *ProgressMetrics) observeAuthorityRoundAttempt(group raftmember.GroupKey) {
-	if metrics == nil {
-		return
-	}
-	metrics.authorityRoundAttempts.Add(1)
-	if counters := metrics.group(group); counters != nil {
-		counters.counters.authorityRoundAttempts.Add(1)
-	}
+	metrics.addAuthorityCounter(group, metricAuthorityRoundAttempt)
 }
 
 func (metrics *ProgressMetrics) observeReadIndexShared(group raftmember.GroupKey) {
-	if metrics == nil {
-		return
-	}
-	metrics.readIndexShared.Add(1)
-	if counters := metrics.group(group); counters != nil {
-		counters.counters.readIndexShared.Add(1)
-	}
+	metrics.addAuthorityCounter(group, metricReadIndexShared)
 }
 
 // ConfigureGroups publishes a bounded immutable open-addressed directory for
@@ -375,7 +334,7 @@ func (metrics *ProgressMetrics) ConfigureGroups(identities []raftmember.RuntimeI
 		if identity.Group == (raftmember.GroupKey{}) || identity.MemberID == 0 {
 			return ErrProgressMetricsGroups
 		}
-		index := progressMetricsGroupHash(identity.Group) & table.mask
+		index := hashGroupKey(identity.Group) & table.mask
 		for probes := 0; probes < size; probes++ {
 			slot := &table.slots[index]
 			if slot.identity.Group == (raftmember.GroupKey{}) {
@@ -394,7 +353,7 @@ func (metrics *ProgressMetrics) ConfigureGroups(identities []raftmember.RuntimeI
 	return nil
 }
 
-func progressMetricsGroupHash(group raftmember.GroupKey) uint64 {
+func hashGroupKey(group raftmember.GroupKey) uint64 {
 	// SplitMix64 finalization over every fixed identity limb. This is a lookup
 	// table hash, not an authority digest; exact GroupKey equality resolves a
 	// collision without allocation or attacker-controlled string hashing.
@@ -417,7 +376,7 @@ func (metrics *ProgressMetrics) group(key raftmember.GroupKey) *progressMetricsG
 	if table == nil {
 		return nil
 	}
-	index := progressMetricsGroupHash(key) & table.mask
+	index := hashGroupKey(key) & table.mask
 	for probes := 0; probes < len(table.slots); probes++ {
 		slot := &table.slots[index]
 		if slot.identity.Group == key {
@@ -431,21 +390,20 @@ func (metrics *ProgressMetrics) group(key raftmember.GroupKey) *progressMetricsG
 	return nil
 }
 
-// GroupProgressMetrics returns one local member's exact process-incarnation
-// counter cut. The immutable directory makes the read lock-free and bounded.
-func (metrics *ProgressMetrics) GroupProgressMetrics(group raftmember.GroupKey) (raftmember.RuntimeIdentity, ProgressMetricsSnapshot, bool) {
-	slot := metrics.group(group)
-	if slot == nil {
-		return raftmember.RuntimeIdentity{}, ProgressMetricsSnapshot{}, false
-	}
-	c := &slot.counters
+func (c *progressMetricsCounters) snapshot() ProgressMetricsSnapshot {
 	snapshot := ProgressMetricsSnapshot{
-		ProposalBatches: c.proposalBatches.Load(), ProposalCommands: c.proposalCommands.Load(),
-		ProposalBytes: c.proposalBytes.Load(), ApplyBatches: c.applyBatches.Load(),
-		AppliedEntries: c.appliedEntries.Load(), ReadyPersisted: c.readyPersisted.Load(),
-		CommitAdvancements: c.commitAdvancements.Load(), CommittedEntries: c.committedEntries.Load(),
-		SnapshotsFinished: c.snapshotsFinished.Load(), ReadCompletions: c.readCompletions.Load(),
-		Faults: c.faults.Load(), AuthorityReadHits: c.authorityReadHits.Load(),
+		ProposalBatches:                 c.proposalBatches.Load(),
+		ProposalCommands:                c.proposalCommands.Load(),
+		ProposalBytes:                   c.proposalBytes.Load(),
+		ApplyBatches:                    c.applyBatches.Load(),
+		AppliedEntries:                  c.appliedEntries.Load(),
+		CommitAdvancements:              c.commitAdvancements.Load(),
+		CommittedEntries:                c.committedEntries.Load(),
+		ReadyPersisted:                  c.readyPersisted.Load(),
+		SnapshotsFinished:               c.snapshotsFinished.Load(),
+		ReadCompletions:                 c.readCompletions.Load(),
+		Faults:                          c.faults.Load(),
+		AuthorityReadHits:               c.authorityReadHits.Load(),
 		AuthorityReadIndexFallbacks:     c.authorityReadIndexFallbacks.Load(),
 		AuthorityReadValidationRetries:  c.authorityReadValidationRetries.Load(),
 		AuthorityReadValidationFailures: c.authorityReadValidationFailures.Load(),
@@ -453,32 +411,22 @@ func (metrics *ProgressMetrics) GroupProgressMetrics(group raftmember.GroupKey) 
 		ReadIndexShared:                 c.readIndexShared.Load(),
 	}
 	c.scheduler.snapshot(&snapshot)
-	return slot.identity, snapshot, true
+	return snapshot
+}
+
+// GroupProgressMetrics returns one local member's exact process-incarnation
+// counter cut. The immutable directory makes the read lock-free and bounded.
+func (metrics *ProgressMetrics) GroupProgressMetrics(group raftmember.GroupKey) (raftmember.RuntimeIdentity, ProgressMetricsSnapshot, bool) {
+	slot := metrics.group(group)
+	if slot == nil {
+		return raftmember.RuntimeIdentity{}, ProgressMetricsSnapshot{}, false
+	}
+	return slot.identity, slot.counters.snapshot(), true
 }
 
 func (metrics *ProgressMetrics) Snapshot() ProgressMetricsSnapshot {
 	if metrics == nil {
 		return ProgressMetricsSnapshot{}
 	}
-	snapshot := ProgressMetricsSnapshot{
-		ProposalBatches:                 metrics.proposalBatches.Load(),
-		ProposalCommands:                metrics.proposalCommands.Load(),
-		ProposalBytes:                   metrics.proposalBytes.Load(),
-		ApplyBatches:                    metrics.applyBatches.Load(),
-		AppliedEntries:                  metrics.appliedEntries.Load(),
-		CommitAdvancements:              metrics.commitAdvancements.Load(),
-		CommittedEntries:                metrics.committedEntries.Load(),
-		ReadyPersisted:                  metrics.readyPersisted.Load(),
-		SnapshotsFinished:               metrics.snapshotsFinished.Load(),
-		ReadCompletions:                 metrics.readCompletions.Load(),
-		Faults:                          metrics.faults.Load(),
-		AuthorityReadHits:               metrics.authorityReadHits.Load(),
-		AuthorityReadIndexFallbacks:     metrics.authorityReadIndexFallbacks.Load(),
-		AuthorityReadValidationRetries:  metrics.authorityReadValidationRetries.Load(),
-		AuthorityReadValidationFailures: metrics.authorityReadValidationFailures.Load(),
-		AuthorityRoundAttempts:          metrics.authorityRoundAttempts.Load(),
-		ReadIndexShared:                 metrics.readIndexShared.Load(),
-	}
-	metrics.scheduler.snapshot(&snapshot)
-	return snapshot
+	return metrics.counters.snapshot()
 }

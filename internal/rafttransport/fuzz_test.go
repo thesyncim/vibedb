@@ -103,7 +103,8 @@ func FuzzPreflightOrdinaryPayload(f *testing.F) {
 	f.Add(wireBytes(nil, 14, []byte{0x80}))
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
-		_ = preflightOrdinaryPayload(payload)
+		var hb *heartbeatSlot
+		_, _ = decodeCanonicalOrdinaryMessage(payload, 12, 11, nil, nil, &hb)
 	})
 }
 

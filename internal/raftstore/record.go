@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"hash/crc32"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -259,7 +258,7 @@ func marshalRecordInto(
 	if len(ciphertext) != cipherLength {
 		return nil, [32]byte{}, [12]byte{}, fmt.Errorf("%w: record ciphertext length", ErrBounds)
 	}
-	sealRecordChecksum(result)
+	sealDualCRC(result, recordChecksumBytes)
 	digest := sha256.Sum256(result)
 	return result, digest, *nonce, nil
 }
@@ -328,17 +327,6 @@ func inspectRecordPrefixWithWorkspace(
 	return envelope, nil
 }
 
-func unmarshalRecord(data []byte, header headerState, options normalizedOptions) (decodedRecord, error) {
-	if len(data) < recordPrefixBytes {
-		return decodedRecord{}, fmt.Errorf("%w: short record", ErrCorrupt)
-	}
-	envelope, err := inspectRecordPrefix(data[:recordPrefixBytes], header, options)
-	if err != nil {
-		return decodedRecord{}, err
-	}
-	return unmarshalInspectedRecord(data, envelope, header, nil)
-}
-
 // unmarshalInspectedRecord avoids re-parsing and re-deriving the authenticated
 // prefix when a bounded sequential scanner already inspected these exact
 // bytes. workspace is caller-owned and may be reused after the returned payload
@@ -352,7 +340,7 @@ func unmarshalInspectedRecord(
 	if len(data) != envelope.total {
 		return decodedRecord{}, fmt.Errorf("%w: record length", ErrCorrupt)
 	}
-	if !validRecordChecksum(data) {
+	if !validDualCRC(data, recordChecksumBytes) {
 		return decodedRecord{}, fmt.Errorf("%w: record checksum", ErrCorrupt)
 	}
 	keyEnd := recordPrefixBytes + len(header.keyID)
@@ -428,10 +416,6 @@ func unmarshalInspectedRecord(
 	return decodedRecord{envelope: envelope, payload: plaintext, digest: sha256.Sum256(data)}, nil
 }
 
-func marshalReadyPayload(batch raftmodel.PersistBatch) ([]byte, error) {
-	return marshalReadyPayloadInto(nil, batch)
-}
-
 func readyPayloadSize(batch raftmodel.PersistBatch) (int, error) {
 	capacity := 40
 	for _, entry := range batch.Entries {
@@ -503,37 +487,31 @@ type readyPayloadHeader struct {
 }
 
 func (reader *decoder) decodeReadyPayloadHeader(options normalizedOptions) (readyPayloadHeader, error) {
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return readyPayloadHeader{}, fmt.Errorf("%w: Ready codec version", ErrCorrupt)
 	}
-	flags, err := reader.u16()
-	if err != nil || flags&^uint16(1) != 0 {
+	flags := reader.u16()
+	if reader.err != nil || flags&^uint16(1) != 0 {
 		return readyPayloadHeader{}, fmt.Errorf("%w: Ready flags", ErrCorrupt)
 	}
-	entryCount, err := reader.u32()
-	if err != nil || entryCount > MaxReadyEntries || uint64(entryCount) > options.maxEntries {
+	entryCount := reader.u32()
+	if reader.err != nil || entryCount > MaxReadyEntries || uint64(entryCount) > options.maxEntries {
 		return readyPayloadHeader{}, fmt.Errorf("%w: Ready entry count", ErrCorrupt)
 	}
-	hardPresent, err := reader.u8()
-	if err != nil || hardPresent > 1 {
+	hardPresent := reader.u8()
+	if reader.err != nil || hardPresent > 1 {
 		return readyPayloadHeader{}, fmt.Errorf("%w: Ready HardState marker", ErrCorrupt)
 	}
-	reserved, err := reader.take(7)
-	if err != nil || !allZero(reserved) {
+	reserved := reader.take(7)
+	if reader.err != nil || !allZero(reserved) {
 		return readyPayloadHeader{}, fmt.Errorf("%w: Ready reserved bytes", ErrCorrupt)
 	}
-	term, err := reader.u64()
-	if err != nil {
-		return readyPayloadHeader{}, err
-	}
-	vote, err := reader.u64()
-	if err != nil {
-		return readyPayloadHeader{}, err
-	}
-	commit, err := reader.u64()
-	if err != nil {
-		return readyPayloadHeader{}, err
+	term := reader.u64()
+	vote := reader.u64()
+	commit := reader.u64()
+	if reader.err != nil {
+		return readyPayloadHeader{}, reader.err
 	}
 	if hardPresent == 0 && (term != 0 || vote != 0 || commit != 0) {
 		return readyPayloadHeader{}, fmt.Errorf("%w: absent HardState has data", ErrCorrupt)
@@ -551,40 +529,43 @@ func (reader *decoder) decodeReadyPayloadHeader(options normalizedOptions) (read
 	}, nil
 }
 
+func (reader *decoder) decodeEntryWireHeader(errLabel string) (pb.EntryType, uint64, uint64, uint32, error) {
+	entryType := reader.u32()
+	reservedType := reader.u32()
+	term := reader.u64()
+	index := reader.u64()
+	length := reader.u32()
+	reservedEntry := reader.u32()
+	if reader.err != nil {
+		return 0, 0, 0, 0, reader.err
+	}
+	if reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
+		return 0, 0, 0, 0, fmt.Errorf("%w: %sentry type", ErrCorrupt, errLabel)
+	}
+	if length > raftmodel.MaxProposalBytes {
+		return 0, 0, 0, 0, fmt.Errorf("%w: %sentry bytes", ErrCorrupt, errLabel)
+	}
+	if reservedEntry != 0 {
+		return 0, 0, 0, 0, fmt.Errorf("%w: %sentry reserved", ErrCorrupt, errLabel)
+	}
+	return pb.EntryType(entryType), term, index, length, nil
+}
+
 func (reader *decoder) decodeReadyEntry(options normalizedOptions, totalData int64) (retainedEntry, int, error) {
-	entryType, decodeErr := reader.u32()
+	entryType, entryTerm, entryIndex, dataLength, decodeErr := reader.decodeEntryWireHeader("")
 	if decodeErr != nil {
 		return retainedEntry{}, 0, decodeErr
-	}
-	reservedType, decodeErr := reader.u32()
-	if decodeErr != nil || reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
-		return retainedEntry{}, 0, fmt.Errorf("%w: entry type", ErrCorrupt)
-	}
-	entryTerm, decodeErr := reader.u64()
-	if decodeErr != nil {
-		return retainedEntry{}, 0, decodeErr
-	}
-	entryIndex, decodeErr := reader.u64()
-	if decodeErr != nil {
-		return retainedEntry{}, 0, decodeErr
-	}
-	dataLength, decodeErr := reader.u32()
-	if decodeErr != nil || dataLength > raftmodel.MaxProposalBytes {
-		return retainedEntry{}, 0, fmt.Errorf("%w: entry bytes", ErrCorrupt)
-	}
-	reservedEntry, decodeErr := reader.u32()
-	if decodeErr != nil || reservedEntry != 0 {
-		return retainedEntry{}, 0, fmt.Errorf("%w: entry reserved", ErrCorrupt)
 	}
 	if totalData > options.maxLiveBytes-int64(dataLength) {
 		return retainedEntry{}, 0, fmt.Errorf("%w: recovered entry bytes", ErrBounds)
 	}
 	dataOff := reader.offset
-	if _, decodeErr = reader.take(int(dataLength)); decodeErr != nil {
-		return retainedEntry{}, 0, decodeErr
+	reader.take(int(dataLength))
+	if reader.err != nil {
+		return retainedEntry{}, 0, reader.err
 	}
 	return retainedEntry{
-		entryType: pb.EntryType(entryType),
+		entryType: entryType,
 		term:      entryTerm,
 		index:     entryIndex,
 		dataOff:   uint32(dataOff),
@@ -668,20 +649,6 @@ func unmarshalReadyPayloadMode(
 		return readyPayload{}, err
 	}
 	return result, nil
-}
-
-func sealRecordChecksum(data []byte) {
-	checksum := crc32.Checksum(data[:len(data)-recordChecksumBytes], crcTable)
-	binary.LittleEndian.PutUint32(data[len(data)-8:len(data)-4], checksum)
-	binary.LittleEndian.PutUint32(data[len(data)-4:], ^checksum)
-}
-
-func validRecordChecksum(data []byte) bool {
-	if len(data) < recordChecksumBytes {
-		return false
-	}
-	want := binary.LittleEndian.Uint32(data[len(data)-8 : len(data)-4])
-	return binary.LittleEndian.Uint32(data[len(data)-4:]) == ^want && crc32.Checksum(data[:len(data)-recordChecksumBytes], crcTable) == want
 }
 
 func isEmptyHardState(state *pb.HardState) bool {

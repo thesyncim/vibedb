@@ -26,32 +26,53 @@ type proposalWaveGroupEntry struct {
 
 const proposalWaveLinearCap = 16
 
-type proposalWaveTracker struct {
-	lastIdx  int
-	states   []proposalWaveGroupEntry
-	index    []int32 // open-addressed hash table: slot stores state index + 1, 0 = empty
+type waveTimer struct {
 	timer    *time.Timer
 	timerC   <-chan time.Time
 	deadline time.Time
 }
 
-func hashGroupKey(group raftmember.GroupKey) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for _, b := range group.GroupID {
-		h ^= uint64(b)
-		h *= prime64
+func (t *waveTimer) stopTimer() {
+	t.deadline = time.Time{}
+	if t.timer != nil && t.timerC != nil {
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
+		t.timerC = nil
 	}
-	for _, b := range group.ShardIncarnation {
-		h ^= uint64(b)
-		h *= prime64
+}
+
+func (t *waveTimer) arm(now time.Time, d time.Duration, shorten bool) {
+	newDeadline := now.Add(d)
+	if t.timerC != nil {
+		if !shorten || (!t.deadline.IsZero() && !newDeadline.Before(t.deadline)) {
+			return
+		}
+		t.stopTimer()
 	}
-	h ^= group.TopologyRecoveryEpoch
-	h *= prime64
-	return h ^ (h >> 33)
+	t.deadline = newDeadline
+	if t.timer == nil {
+		t.timer = time.NewTimer(d)
+	} else {
+		t.timer.Reset(d)
+	}
+	t.timerC = t.timer.C
+}
+
+func (t *waveTimer) close() {
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+}
+
+type proposalWaveTracker struct {
+	lastIdx int
+	states  []proposalWaveGroupEntry
+	index   []int32 // open-addressed hash table: slot stores state index + 1, 0 = empty
+	waveTimer
 }
 
 func (t *proposalWaveTracker) growIndex() {
@@ -117,44 +138,12 @@ func (t *proposalWaveTracker) stateFor(group raftmember.GroupKey) *proposalWaveG
 	return &t.states[idx].state
 }
 
-func (t *proposalWaveTracker) stopTimer() {
-	t.deadline = time.Time{}
-	if t.timer != nil && t.timerC != nil {
-		if !t.timer.Stop() {
-			select {
-			case <-t.timer.C:
-			default:
-			}
-		}
-		t.timerC = nil
-	}
-}
-
 func (t *proposalWaveTracker) armTimer(now time.Time, d time.Duration) {
-	newDeadline := now.Add(d)
-	if t.timerC != nil {
-		if !t.deadline.IsZero() && !newDeadline.Before(t.deadline) {
-			return
-		}
-		t.stopTimer()
-	}
-	t.deadline = newDeadline
-	if t.timer == nil {
-		t.timer = time.NewTimer(d)
-	} else {
-		t.timer.Reset(d)
-	}
-	t.timerC = t.timer.C
+	t.arm(now, d, true)
 }
 
 func (t *proposalWaveTracker) expired(now time.Time) bool {
 	return !t.deadline.IsZero() && !now.Before(t.deadline)
-}
-
-func (t *proposalWaveTracker) close() {
-	if t.timer != nil {
-		t.timer.Stop()
-	}
 }
 
 func (t *proposalWaveTracker) evaluate(
@@ -382,10 +371,10 @@ func (owner *Owner) submit(
 	if cause := context.Cause(ctx); cause != nil {
 		return Result{}, cause
 	}
-	if err := owner.reservePendingProposalForGroup(fence.Group, int64(len(command))); err != nil {
+	if err := owner.reservePendingProposal(int64(len(command))); err != nil {
 		return Result{}, err
 	}
-	defer owner.releasePendingProposalForGroup(fence.Group, int64(len(command)))
+	defer owner.releasePendingProposal(int64(len(command)))
 	// Exact-length allocation keeps the ingress byte charge equal to retained
 	// capacity instead of relying on append growth-class rounding.
 	owned := command
@@ -470,10 +459,6 @@ func (owner *Owner) submit(
 // reservation stays charged across registry admission, Wait, completion take,
 // cancellation, and exact unknown-outcome handoff.
 func (owner *Owner) reservePendingProposal(bytes int64) error {
-	return owner.reservePendingProposalForGroup(raftmember.GroupKey{}, bytes)
-}
-
-func (owner *Owner) reservePendingProposalForGroup(_ raftmember.GroupKey, bytes int64) error {
 	if owner == nil || bytes <= 0 || bytes > owner.limits.MaxPendingProposalBytes {
 		return ErrPendingProposalsFull
 	}
@@ -493,10 +478,6 @@ func (owner *Owner) reservePendingProposalForGroup(_ raftmember.GroupKey, bytes 
 }
 
 func (owner *Owner) releasePendingProposal(bytes int64) {
-	owner.releasePendingProposalForGroup(raftmember.GroupKey{}, bytes)
-}
-
-func (owner *Owner) releasePendingProposalForGroup(_ raftmember.GroupKey, bytes int64) {
 	owner.mu.Lock()
 	owner.pendingProposalItems--
 	owner.pendingProposalBytes -= bytes

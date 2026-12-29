@@ -614,19 +614,23 @@ func parseCertificateChain(encoded [][]byte) ([]*x509.Certificate, error) {
 	return result, nil
 }
 
-func validEncodedCertificateChainBounds(encoded [][]byte) bool {
-	if len(encoded) == 0 || len(encoded) > AbsoluteMaxPeerCertificateChain {
+func checkChainBytes(n int, get func(int) ([]byte, bool)) bool {
+	if n == 0 || n > AbsoluteMaxPeerCertificateChain {
 		return false
 	}
 	total := 0
-	for _, certificate := range encoded {
-		if len(certificate) == 0 ||
-			len(certificate) > AbsoluteMaxPeerCertificateDERBytes-total {
+	for i := range n {
+		raw, ok := get(i)
+		if !ok || len(raw) == 0 || len(raw) > AbsoluteMaxPeerCertificateDERBytes-total {
 			return false
 		}
-		total += len(certificate)
+		total += len(raw)
 	}
 	return true
+}
+
+func validEncodedCertificateChainBounds(encoded [][]byte) bool {
+	return checkChainBytes(len(encoded), func(i int) ([]byte, bool) { return encoded[i], true })
 }
 
 func hasExplicitExtendedKeyUsage(certificate *x509.Certificate, usage x509.ExtKeyUsage) bool {
@@ -671,17 +675,14 @@ func (peerTLS *PeerTLS) verifyCertificateChainValidity(
 	usage x509.ExtKeyUsage,
 	validity *peerProfileProof,
 ) (PeerIdentity, error) {
-	if peerTLS == nil || credential == nil || credential.roots == nil || len(chain) == 0 ||
-		len(chain) > AbsoluteMaxPeerCertificateChain {
+	if peerTLS == nil || credential == nil || credential.roots == nil ||
+		!checkChainBytes(len(chain), func(i int) ([]byte, bool) {
+			if chain[i] == nil {
+				return nil, false
+			}
+			return chain[i].Raw, true
+		}) {
 		return PeerIdentity{}, ErrPeerAuthentication
-	}
-	total := 0
-	for _, certificate := range chain {
-		if certificate == nil || len(certificate.Raw) == 0 ||
-			len(certificate.Raw) > AbsoluteMaxPeerCertificateDERBytes-total {
-			return PeerIdentity{}, ErrPeerAuthentication
-		}
-		total += len(certificate.Raw)
 	}
 	identity, err := ParsePeerIdentity(peerTLS.identityOID, chain[0])
 	if err != nil {

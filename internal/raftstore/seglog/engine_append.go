@@ -490,6 +490,30 @@ func (e *Engine) applyEvent(event segmentEvent, segmentID uint64, prevalidated b
 	return e.applyEventWithGroup(event, nil, segmentID, prevalidated)
 }
 
+func (e *Engine) recordWaveRef(g *engineGroup, id WaveID, digest [32]byte, seq uint64, conflictErr error) error {
+	if g.latestWaveID != id {
+		e.releaseWaveReference(g.latestWaveID)
+		state := e.waves[id]
+		if state.digest != ([32]byte{}) && (state.digest != digest || state.sequence != seq) {
+			return conflictErr
+		}
+		state.digest, state.sequence, state.refs = digest, seq, state.refs+1
+		e.waves[id] = state
+	}
+	g.latestWaveID, g.latestWaveDigest, g.latestWaveSequence = id, digest, seq
+	return nil
+}
+
+func (g *engineGroup) truncateThrough(index, term uint64) {
+	cut := findEntryIndexGT(g.Entries, index)
+	g.Entries = slices.Delete(g.Entries, 0, cut)
+	g.clipSealedThrough(index)
+	g.TruncateIndex, g.TruncateTerm = index, term
+	if len(g.Entries) == 0 && g.lastIndex < index {
+		g.lastIndex, g.lastTerm = index, term
+	}
+}
+
 func (e *Engine) applyEventWithGroup(event segmentEvent, g *engineGroup, segmentID uint64, prevalidated bool) error {
 	if event.Kind == eventWave {
 		id := WaveID(event.Reference)
@@ -519,16 +543,9 @@ func (e *Engine) applyEventWithGroup(event segmentEvent, g *engineGroup, segment
 		if id == (WaveID{}) || event.Digest == ([32]byte{}) || event.Index != e.sequence+1 {
 			return ErrCorrupt
 		}
-		if g.latestWaveID != id {
-			e.releaseWaveReference(g.latestWaveID)
-			state := e.waves[id]
-			if state.digest != ([32]byte{}) && (state.digest != event.Digest || state.sequence != event.Index) {
-				return ErrWaveConflict
-			}
-			state.digest, state.sequence, state.refs = event.Digest, event.Index, state.refs+1
-			e.waves[id] = state
+		if err := e.recordWaveRef(g, id, event.Digest, event.Index, ErrWaveConflict); err != nil {
+			return err
 		}
-		g.latestWaveID, g.latestWaveDigest, g.latestWaveSequence = id, event.Digest, event.Index
 	case eventIncarnation:
 		// Batch validation already restricts a nonconsecutive first fence to
 		// a virgin checkpoint bootstrap. Replaying its individual events must
@@ -596,25 +613,13 @@ func (e *Engine) applyEventWithGroup(event segmentEvent, g *engineGroup, segment
 		if event.Index < g.TruncateIndex || event.Index > durableLast(g) {
 			return ErrRaftState
 		}
-		cut := findEntryIndexGT(g.Entries, event.Index)
-		g.Entries = slices.Delete(g.Entries, 0, cut)
-		g.clipSealedThrough(event.Index)
-		g.TruncateIndex, g.TruncateTerm = event.Index, event.Term
-		if len(g.Entries) == 0 && g.lastIndex < event.Index {
-			g.lastIndex, g.lastTerm = event.Index, event.Term
-		}
+		g.truncateThrough(event.Index, event.Term)
 	case eventCheckpoint:
 		if event.Reference == ([16]byte{}) || event.Index < g.Checkpoint.Index || event.Term == 0 {
 			return ErrRaftState
 		}
-		cut := findEntryIndexGT(g.Entries, event.Index)
-		g.Entries = slices.Delete(g.Entries, 0, cut)
-		g.clipSealedThrough(event.Index)
-		g.TruncateIndex, g.TruncateTerm = event.Index, event.Term
+		g.truncateThrough(event.Index, event.Term)
 		g.Checkpoint = Checkpoint{ID: event.Reference, Index: event.Index, Term: event.Term}
-		if len(g.Entries) == 0 && g.lastIndex < event.Index {
-			g.lastIndex, g.lastTerm = event.Index, event.Term
-		}
 	case eventHardState:
 		if event.Term < g.Hard.Term || event.Commit < g.Hard.Commit || event.Commit > durableLast(g) || event.Term == g.Hard.Term && g.Hard.Vote != 0 && event.Vote != g.Hard.Vote {
 			return ErrRaftState

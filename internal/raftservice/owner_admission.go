@@ -33,6 +33,16 @@ func (owner *Owner) leavePublish(shard *publishGateShard) {
 	shard.state.Add(^uint64(0))
 }
 
+func (owner *Owner) abortPublish(shard *publishGateShard, releaseItems bool, bytes int64) {
+	if bytes > 0 {
+		owner.ingressBytes.Add(-bytes)
+	}
+	if releaseItems {
+		owner.ingressItems.Add(-1)
+	}
+	owner.leavePublish(shard)
+}
+
 func (owner *Owner) closePublishGate() {
 	for i := range owner.publishGate {
 		owner.publishGate[i].state.Or(publishClosedBit)
@@ -93,16 +103,14 @@ func (owner *Owner) publish(request ownerRequest) error {
 		}
 	}
 	if owner.ingressItems.Add(1) > itemLimit {
-		owner.ingressItems.Add(-1)
-		owner.leavePublish(shard)
+		owner.abortPublish(shard, true, 0)
 		return ErrIngressFull
 	}
 	if bytes > 0 {
 		for {
 			cur := owner.ingressBytes.Load()
 			if cur >= byteLimit || bytes > byteLimit-cur {
-				owner.ingressItems.Add(-1)
-				owner.leavePublish(shard)
+				owner.abortPublish(shard, true, 0)
 				return ErrIngressFull
 			}
 			if owner.ingressBytes.CompareAndSwap(cur, cur+bytes) {
@@ -114,11 +122,7 @@ func (owner *Owner) publish(request ownerRequest) error {
 		for {
 			cur := owner.readAdmissionSequence.Load()
 			if cur == ^uint64(0) {
-				if bytes > 0 {
-					owner.ingressBytes.Add(-bytes)
-				}
-				owner.ingressItems.Add(-1)
-				owner.leavePublish(shard)
+				owner.abortPublish(shard, true, bytes)
 				return ErrIngressFull
 			}
 			if owner.readAdmissionSequence.CompareAndSwap(cur, cur+1) {
@@ -132,11 +136,7 @@ func (owner *Owner) publish(request ownerRequest) error {
 		owner.leavePublish(shard)
 		return nil
 	default:
-		if bytes > 0 {
-			owner.ingressBytes.Add(-bytes)
-		}
-		owner.ingressItems.Add(-1)
-		owner.leavePublish(shard)
+		owner.abortPublish(shard, true, bytes)
 		return errors.Join(ErrInvalidOwner, ErrIngressFull)
 	}
 }
@@ -254,58 +254,34 @@ func (owner *Owner) enqueue(ctx context.Context, request ownerRequest) (ownerRep
 		}
 		return ownerReply{}, err
 	}
-	if request.delivery == nil {
-		if request.transferDelivery != nil {
-			select {
-			case <-request.reply.done:
-				return owner.takeReply(request.reply, pooled)
-			case <-ctx.Done():
-				if request.transferDelivery.state.CompareAndSwap(
-					transferDeliveryPending, transferDeliveryCanceled,
-				) {
-					owner.transferCancelWake.Store(1)
-					owner.notifyTransfer()
-					cause := context.Cause(ctx)
-					return ownerReply{}, errors.Join(errOwnerTransferCanceled, cause)
-				}
-				// Dispatching is one-way. The owner completes the synchronous
-				// Host admission and the transfer's bounded outcome before
-				// publishing this buffered result.
-				reply := request.reply.recv()
-				if pooled {
-					owner.releaseReplySlot(request.reply)
-				}
-				return reply, reply.err
-			}
-		}
+	if request.transferDelivery != nil {
 		select {
 		case <-request.reply.done:
 			return owner.takeReply(request.reply, pooled)
 		case <-ctx.Done():
-			return ownerReply{}, context.Cause(ctx)
+			if request.transferDelivery.state.CompareAndSwap(
+				transferDeliveryPending, transferDeliveryCanceled,
+			) {
+				owner.transferCancelWake.Store(1)
+				owner.notifyTransfer()
+				cause := context.Cause(ctx)
+				return ownerReply{}, errors.Join(errOwnerTransferCanceled, cause)
+			}
+			// Dispatching is one-way. The owner completes the synchronous
+			// Host admission and the transfer's bounded outcome before
+			// publishing this buffered result.
+			reply := request.reply.recv()
+			if pooled {
+				owner.releaseReplySlot(request.reply)
+			}
+			return reply, reply.err
 		}
-	}
-	select {
-	case <-request.reply.done:
-		return owner.takeReply(request.reply, pooled)
-	default:
 	}
 	select {
 	case <-request.reply.done:
 		return owner.takeReply(request.reply, pooled)
 	case <-ctx.Done():
-		if request.delivery.state.CompareAndSwap(
-			proposalDeliveryPending, proposalDeliveryAbandoned,
-		) {
-			return ownerReply{}, errors.Join(ErrOutcomeUnknown, context.Cause(ctx))
-		}
-		// Owner won the handoff CAS and publishes to the buffered channel
-		// immediately afterward. This receive cannot wait on Raft or storage.
-		reply := request.reply.recv()
-		if pooled {
-			owner.releaseReplySlot(request.reply)
-		}
-		return reply, reply.err
+		return ownerReply{}, context.Cause(ctx)
 	}
 }
 
@@ -321,20 +297,22 @@ func inboundPayloadCount(inbound rafttransport.Inbound) int {
 	return count
 }
 
-// inboundFixedPayloadBytes is the ingress charge of a fixed-width payload; an
-// ordinary message is measured instead.
-func inboundFixedPayloadBytes(inbound rafttransport.Inbound) int {
-	return raftauthority.CanonicalMessageBytes
-}
-
-func inboundPayloadBytes(inbound rafttransport.Inbound) (int, error) {
+func validateInboundSize(inbound rafttransport.Inbound) (int64, bool, error) {
+	if inbound.Ping != 0 {
+		// A node-pair ping carries no group; only node liveness reads it.
+		return 0, true, nil
+	}
+	if inboundPayloadCount(inbound) != 1 {
+		return 0, false, ErrInvalidOwner
+	}
 	if inbound.Message != nil {
 		if measured := inbound.PayloadBytes(); measured > 0 && measured <= raftmodel.MaxInboundMessageBytes {
-			return measured, nil
+			return int64(measured), false, nil
 		}
-		return raftmember.MeasureOrdinaryMessage(inbound.Message)
+		n, err := raftmember.MeasureOrdinaryMessage(inbound.Message)
+		return int64(n), false, err
 	}
-	return inboundFixedPayloadBytes(inbound), nil
+	return raftauthority.CanonicalMessageBytes, false, nil
 }
 
 // isTransientInboundAdoptError matches only exact drop-safe local backpressure
@@ -364,20 +342,12 @@ func (owner *Owner) InboundDropped() uint64 {
 // Inbound already owns its protobuf message, so ingress transfers it without a
 // clone and waits for Host adoption.
 func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
-	if inbound.Ping != 0 {
-		// A node-pair ping carries no group; only node liveness reads it.
-		return nil
-	}
-	if inboundPayloadCount(inbound) != 1 {
-		return ErrInvalidOwner
-	}
-	size, err := inboundPayloadBytes(inbound)
-	if err != nil {
+	size, skip, err := validateInboundSize(inbound)
+	if skip || err != nil {
 		return err
 	}
 	_, err = owner.enqueue(ctx, ownerRequest{
-		kind: requestInbound, group: inbound.Group, inbound: inbound,
-		bytes: int64(size),
+		kind: requestInbound, group: inbound.Group, inbound: inbound, bytes: size,
 	})
 	return err
 }
@@ -387,22 +357,13 @@ func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inb
 // acceptance means bounded local ownership, not Raft processing. A later Host
 // refusal is a lane invariant failure and stops the Owner.
 func (owner *Owner) TryInbound(inbound rafttransport.Inbound) error {
-	if inbound.Ping != 0 {
-		// A node-pair ping carries no group; only node liveness reads it.
-		return nil
-	}
-	if inboundPayloadCount(inbound) != 1 {
-		return ErrInvalidOwner
-	}
-	size, err := inboundPayloadBytes(inbound)
-	if err != nil {
+	size, skip, err := validateInboundSize(inbound)
+	if skip || err != nil {
 		return err
 	}
-	request := ownerRequest{
-		kind: requestInbound, group: inbound.Group, inbound: inbound,
-		bytes: int64(size), async: true,
-	}
-	return owner.publish(request)
+	return owner.publish(ownerRequest{
+		kind: requestInbound, group: inbound.Group, inbound: inbound, bytes: size, async: true,
+	})
 }
 
 // TryInboundBestEffort transfers one authenticated inbound message into the
@@ -426,15 +387,8 @@ func (owner *Owner) TryInboundBestEffort(ctx context.Context, inbound rafttransp
 	if state == uint32(ownerClosed) {
 		return owner.closedError()
 	}
-	if inbound.Ping != 0 {
-		// A node-pair ping carries no group; only node liveness reads it.
-		return nil
-	}
-	if inboundPayloadCount(inbound) != 1 {
-		return ErrInvalidOwner
-	}
-	size, err := inboundPayloadBytes(inbound)
-	if err != nil {
+	size, skip, err := validateInboundSize(inbound)
+	if skip || err != nil {
 		return err
 	}
 	if state != uint32(ownerRunning) {
@@ -446,11 +400,10 @@ func (owner *Owner) TryInboundBestEffort(ctx context.Context, inbound rafttransp
 			return errors.Join(ErrOwnerClosed, failure)
 		}
 	}
-	request := ownerRequest{
+	if err := owner.publish(ownerRequest{
 		kind: requestInbound, group: inbound.Group, inbound: inbound,
-		bytes: int64(size), async: true, dropTransient: true,
-	}
-	if err := owner.publish(request); err != nil {
+		bytes: size, async: true, dropTransient: true,
+	}); err != nil {
 		if err == ErrIngressFull {
 			if release := inbound.ControlRelease(); release != nil {
 				release()

@@ -41,14 +41,7 @@ type ExecutionPinScanResult struct {
 // executionPinScanResponseCharge covers the detached records and the encoded
 // response frame for the requested page.
 func executionPinScanResponseCharge(limit int) (int64, bool) {
-	if limit <= 0 || limit > replicatedstate.MaxExecutionPinActiveScanRows {
-		return 0, false
-	}
-	encoded, ok := pointReadResponseCharge(limit*executionpin.RecordBytes + 64)
-	if !ok {
-		return 0, false
-	}
-	return encoded + int64(limit)*int64(executionpin.RecordBytes), true
+	return scanResponseCharge(limit, replicatedstate.MaxExecutionPinActiveScanRows, executionpin.RecordBytes, 64)
 }
 
 // ScanExecutionPins serves one bounded page of the active execution-pin
@@ -104,9 +97,7 @@ func (owners *ExecutionOwners) ScanExecutionPins(
 	ctx context.Context,
 	request ExecutionPinScanRequest,
 ) (ExecutionPinScanResult, ExecutionPinReadLease, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return ExecutionPinScanResult{}, nil, err
-	}
-	return owner.ScanExecutionPins(ctx, request)
+	return routeLease(owners, request.Fence.Group, func(owner *Owner) (ExecutionPinScanResult, ExecutionPinReadLease, error) {
+		return owner.ScanExecutionPins(ctx, request)
+	})
 }

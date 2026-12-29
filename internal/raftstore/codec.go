@@ -21,50 +21,66 @@ const codecVersion uint16 = 2
 type decoder struct {
 	data   []byte
 	offset int
+	err    error
 }
 
-func (d *decoder) take(size int) ([]byte, error) {
+func (d *decoder) fail(err error) {
+	if d.err == nil {
+		d.err = err
+	}
+}
+
+func (d *decoder) take(size int) []byte {
+	if d.err != nil {
+		return nil
+	}
 	if size < 0 || d.offset > len(d.data)-size {
-		return nil, fmt.Errorf("%w: truncated codec payload", ErrCorrupt)
+		d.fail(fmt.Errorf("%w: truncated codec payload", ErrCorrupt))
+		return nil
 	}
 	result := d.data[d.offset : d.offset+size]
 	d.offset += size
-	return result, nil
+	return result
 }
 
-func (d *decoder) u8() (uint8, error) {
-	value, err := d.take(1)
-	if err != nil {
-		return 0, err
+func (d *decoder) fixed(dst []byte) {
+	if value := d.take(len(dst)); value != nil {
+		copy(dst, value)
 	}
-	return value[0], nil
 }
 
-func (d *decoder) u16() (uint16, error) {
-	value, err := d.take(2)
-	if err != nil {
-		return 0, err
+func (d *decoder) u8() uint8 {
+	if value := d.take(1); value != nil {
+		return value[0]
 	}
-	return binary.LittleEndian.Uint16(value), nil
+	return 0
 }
 
-func (d *decoder) u32() (uint32, error) {
-	value, err := d.take(4)
-	if err != nil {
-		return 0, err
+func (d *decoder) u16() uint16 {
+	if value := d.take(2); value != nil {
+		return binary.LittleEndian.Uint16(value)
 	}
-	return binary.LittleEndian.Uint32(value), nil
+	return 0
 }
 
-func (d *decoder) u64() (uint64, error) {
-	value, err := d.take(8)
-	if err != nil {
-		return 0, err
+func (d *decoder) u32() uint32 {
+	if value := d.take(4); value != nil {
+		return binary.LittleEndian.Uint32(value)
 	}
-	return binary.LittleEndian.Uint64(value), nil
+	return 0
+}
+
+func (d *decoder) u64() uint64 {
+	if value := d.take(8); value != nil {
+		return binary.LittleEndian.Uint64(value)
+	}
+	return 0
 }
 
 func (d *decoder) done() error {
+	if d.err != nil {
+		return d.err
+	}
 	if d.offset != len(d.data) {
 		return fmt.Errorf("%w: %d trailing codec bytes", ErrCorrupt, len(d.data)-d.offset)
 	}
@@ -121,6 +137,14 @@ func newObjectCryptoWorkspace(
 		objectKeyMAC: hmac.New(sha256.New, dataKey[:]),
 		authMAC:      hmac.New(sha256.New, nonceKey[:]),
 	}
+}
+
+func writeObjectMACPrefix(mac hash.Hash, prefix []byte, domain string, sequence uint64, seqBuf *[8]byte) {
+	mac.Reset()
+	_, _ = mac.Write(prefix)
+	_, _ = io.WriteString(mac, domain)
+	binary.LittleEndian.PutUint64(seqBuf[:], sequence)
+	_, _ = mac.Write(seqBuf[:])
 }
 
 func (workspace *objectCryptoWorkspace) deriveObjectKey(
@@ -213,43 +237,34 @@ func makeObjectAEADFromKey(derived [32]byte) (cipher.AEAD, error) {
 }
 
 func deriveObjectKey(dataKey [32]byte, domain string, sequence uint64, digest [32]byte) [32]byte {
-	mac := hmac.New(sha256.New, dataKey[:])
-	_, _ = mac.Write(objectKeyPrefix)
-	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
-	binary.LittleEndian.PutUint64(encoded[:], sequence)
-	_, _ = mac.Write(encoded[:])
-	_, _ = mac.Write(digest[:])
 	var result [32]byte
+	mac := hmac.New(sha256.New, dataKey[:])
+	writeObjectMACPrefix(mac, objectKeyPrefix, domain, sequence, &encoded)
+	_, _ = mac.Write(digest[:])
 	_ = mac.Sum(result[:0])
 	return result
 }
 
 func makeObjectTag(key [32]byte, domain string, sequence uint64, context, payload []byte) [32]byte {
-	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write(objectTagPrefix)
-	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
-	binary.LittleEndian.PutUint64(encoded[:], sequence)
-	_, _ = mac.Write(encoded[:])
+	var result [32]byte
+	mac := hmac.New(sha256.New, key[:])
+	writeObjectMACPrefix(mac, objectTagPrefix, domain, sequence, &encoded)
 	_, _ = mac.Write(context)
 	_, _ = mac.Write(payload)
-	var result [32]byte
 	_ = mac.Sum(result[:0])
 	return result
 }
 
 func deriveObjectNonce(key [32]byte, domain string, sequence uint64, digest [32]byte) [12]byte {
-	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write(objectNoncePrefix)
-	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
-	binary.LittleEndian.PutUint64(encoded[:], sequence)
-	_, _ = mac.Write(encoded[:])
-	_, _ = mac.Write(digest[:])
 	var sum [sha256.Size]byte
-	_ = mac.Sum(sum[:0])
 	var result [12]byte
+	mac := hmac.New(sha256.New, key[:])
+	writeObjectMACPrefix(mac, objectNoncePrefix, domain, sequence, &encoded)
+	_, _ = mac.Write(digest[:])
+	_ = mac.Sum(sum[:0])
 	copy(result[:], sum[:])
 	return result
 }
@@ -388,45 +403,24 @@ func snapshotPayloadSize(snapshot *pb.Snapshot) (int, error) {
 
 func unmarshalSnapshot(data []byte, memberID uint64) (*pb.Snapshot, error) {
 	reader := decoder{data: data}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return nil, fmt.Errorf("%w: snapshot codec version", ErrCorrupt)
 	}
-	flags, err := reader.u16()
-	if err != nil || flags&^uint16(1) != 0 {
+	flags := reader.u16()
+	if reader.err != nil || flags&^uint16(1) != 0 {
 		return nil, fmt.Errorf("%w: snapshot flags", ErrCorrupt)
 	}
-	index, err := reader.u64()
-	if err != nil {
-		return nil, err
-	}
-	term, err := reader.u64()
-	if err != nil {
-		return nil, err
-	}
-	voters, err := reader.u16()
-	if err != nil {
-		return nil, err
-	}
-	learners, err := reader.u16()
-	if err != nil {
-		return nil, err
-	}
-	outgoing, err := reader.u16()
-	if err != nil {
-		return nil, err
-	}
-	next, err := reader.u16()
-	if err != nil {
-		return nil, err
-	}
-	dataLength, err := reader.u32()
-	if err != nil {
-		return nil, err
-	}
-	reserved, err := reader.u32()
-	if err != nil {
-		return nil, err
+	index := reader.u64()
+	term := reader.u64()
+	voters := reader.u16()
+	learners := reader.u16()
+	outgoing := reader.u16()
+	next := reader.u16()
+	dataLength := reader.u32()
+	reserved := reader.u32()
+	if reader.err != nil {
+		return nil, reader.err
 	}
 	if outgoing != 0 || next != 0 || reserved != 0 || int(voters)+int(learners) > MaxBootstrapMembers || dataLength > MaxSnapshotBaseBytes {
 		return nil, fmt.Errorf("%w: snapshot geometry", ErrCorrupt)
@@ -436,21 +430,12 @@ func unmarshalSnapshot(data []byte, memberID uint64) (*pb.Snapshot, error) {
 		conf.AutoLeave = boolPointer(false)
 	}
 	for position := range conf.Voters {
-		conf.Voters[position], err = reader.u64()
-		if err != nil {
-			return nil, err
-		}
+		conf.Voters[position] = reader.u64()
 	}
 	for position := range conf.Learners {
-		conf.Learners[position], err = reader.u64()
-		if err != nil {
-			return nil, err
-		}
+		conf.Learners[position] = reader.u64()
 	}
-	payload, err := reader.take(int(dataLength))
-	if err != nil {
-		return nil, err
-	}
+	payload := reader.take(int(dataLength))
 	if err := reader.done(); err != nil {
 		return nil, err
 	}
@@ -547,30 +532,27 @@ func marshalBootstrap(bootstrap Bootstrap, memberID uint64) ([]byte, []byte, err
 
 func unmarshalBootstrap(data []byte, memberID uint64) (Bootstrap, []byte, error) {
 	reader := decoder{data: data}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return Bootstrap{}, nil, fmt.Errorf("%w: bootstrap codec version", ErrCorrupt)
 	}
-	flags, err := reader.u16()
-	if err != nil || flags != 0 {
+	flags := reader.u16()
+	if reader.err != nil || flags != 0 {
 		return Bootstrap{}, nil, fmt.Errorf("%w: bootstrap flags", ErrCorrupt)
 	}
-	epoch, err := reader.u64()
-	if err != nil || epoch == 0 {
+	epoch := reader.u64()
+	if reader.err != nil || epoch == 0 {
 		return Bootstrap{}, nil, fmt.Errorf("%w: bootstrap epoch", ErrCorrupt)
 	}
-	snapshotLength, err := reader.u32()
-	if err != nil || snapshotLength > MaxSnapshotBaseBytes+1024 {
+	snapshotLength := reader.u32()
+	if reader.err != nil || snapshotLength > MaxSnapshotBaseBytes+1024 {
 		return Bootstrap{}, nil, fmt.Errorf("%w: bootstrap length", ErrCorrupt)
 	}
-	reserved, err := reader.u32()
-	if err != nil || reserved != 0 {
+	reserved := reader.u32()
+	if reader.err != nil || reserved != 0 {
 		return Bootstrap{}, nil, fmt.Errorf("%w: bootstrap reserved", ErrCorrupt)
 	}
-	snapshotBytes, err := reader.take(int(snapshotLength))
-	if err != nil {
-		return Bootstrap{}, nil, err
-	}
+	snapshotBytes := reader.take(int(snapshotLength))
 	if err := reader.done(); err != nil {
 		return Bootstrap{}, nil, err
 	}
@@ -618,117 +600,50 @@ func marshalIdentity(identity Identity, reference snapshotReference, bounds form
 
 func unmarshalIdentity(data []byte) (Identity, snapshotReference, formatBounds, error) {
 	reader := decoder{data: data}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
+	version := reader.u16()
+	if reader.err != nil || version != codecVersion {
 		return Identity{}, snapshotReference{}, formatBounds{}, fmt.Errorf("%w: identity codec version", ErrCorrupt)
 	}
-	distributionLength, err := reader.u16()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	shardLength, err := reader.u16()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	reserved, err := reader.u16()
-	if err != nil || reserved != 0 || distributionLength == 0 || distributionLength > MaxIdentityComponentBytes || shardLength == 0 || shardLength > MaxIdentityComponentBytes {
+	distributionLength := reader.u16()
+	shardLength := reader.u16()
+	reserved := reader.u16()
+	if reader.err != nil || reserved != 0 || distributionLength == 0 || distributionLength > MaxIdentityComponentBytes || shardLength == 0 || shardLength > MaxIdentityComponentBytes {
 		return Identity{}, snapshotReference{}, formatBounds{}, fmt.Errorf("%w: identity string geometry", ErrCorrupt)
 	}
 	var identity Identity
-	value, err := reader.take(16)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(identity.ClusterID[:], value)
-	value, err = reader.take(16)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(identity.ClusterIncarnation[:], value)
-	identity.AllocationGeneration, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	value, err = reader.take(16)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(identity.ShardIncarnation[:], value)
-	value, err = reader.take(16)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(identity.GroupID[:], value)
-	identity.MemberID, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	value, err = reader.take(16)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(identity.StoreID[:], value)
 	var reference snapshotReference
-	value, err = reader.take(16)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(reference.id[:], value)
-	value, err = reader.take(32)
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	copy(reference.digest[:], value)
-	reference.size, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	reference.index, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	reference.term, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
 	var bounds formatBounds
-	bounds.fileBytes, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
+	reader.fixed(identity.ClusterID[:])
+	reader.fixed(identity.ClusterIncarnation[:])
+	identity.AllocationGeneration = reader.u64()
+	reader.fixed(identity.ShardIncarnation[:])
+	reader.fixed(identity.GroupID[:])
+	identity.MemberID = reader.u64()
+	reader.fixed(identity.StoreID[:])
+	reader.fixed(reference.id[:])
+	reader.fixed(reference.digest[:])
+	reference.size = reader.u64()
+	reference.index = reader.u64()
+	reference.term = reader.u64()
+	bounds.fileBytes = reader.u64()
+	bounds.recordBytes = reader.u32()
+	reservedBounds := reader.u32()
+	if reader.err != nil {
+		return Identity{}, snapshotReference{}, formatBounds{}, reader.err
 	}
-	bounds.recordBytes, err = reader.u32()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	reservedBounds, err := reader.u32()
-	if err != nil || reservedBounds != 0 {
+	if reservedBounds != 0 {
 		return Identity{}, snapshotReference{}, formatBounds{}, fmt.Errorf("%w: bounds reserved", ErrCorrupt)
 	}
-	bounds.records, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	bounds.entries, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	bounds.liveBytes, err = reader.u64()
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	value, err = reader.take(int(distributionLength))
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	identity.Distribution = string(value)
-	value, err = reader.take(int(shardLength))
-	if err != nil {
-		return Identity{}, snapshotReference{}, formatBounds{}, err
-	}
-	identity.Shard = string(value)
+	bounds.records = reader.u64()
+	bounds.entries = reader.u64()
+	bounds.liveBytes = reader.u64()
+	dist := reader.take(int(distributionLength))
+	shard := reader.take(int(shardLength))
 	if err := reader.done(); err != nil {
 		return Identity{}, snapshotReference{}, formatBounds{}, err
 	}
+	identity.Distribution = string(dist)
+	identity.Shard = string(shard)
 	if err := validateIdentity(identity); err != nil {
 		return Identity{}, snapshotReference{}, formatBounds{}, fmt.Errorf("%w: decoded identity: %v", ErrCorrupt, err)
 	}

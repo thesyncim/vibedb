@@ -296,28 +296,25 @@ type ReplicaHealthObservation struct {
 // Transport backpressure drops that ordinary Raft packet and lets Raft repair
 // the loss; accepted frames, durable Ready state, ingress, and results remain
 // owned by their existing queues.
-type ownerMemberSlot struct {
-	key      raftmember.GroupKey
-	val      ownerMember
+type openSlot[K comparable, V any] struct {
+	key      K
+	val      V
 	occupied bool
 }
 
-// ownerMemberTable is a zero-unsafe open-addressed table keyed by
-// raftmember.GroupKey with tombstone-free backward-shift deletion.
-type ownerMemberTable struct {
-	slots []ownerMemberSlot
+type openHasher[K any] interface {
+	hash(K) uint64
+}
+
+// openTable is a zero-unsafe open-addressed table with tombstone-free
+// backward-shift deletion. Using a zero-size type-parameter hasher lets the
+// compiler stencil and inline probes with zero allocations.
+type openTable[K comparable, V any, H openHasher[K]] struct {
+	slots []openSlot[K, V]
 	len   int
 }
 
-func newOwnerMemberTable(hint int) ownerMemberTable {
-	var t ownerMemberTable
-	if hint > 0 {
-		t.grow(hint * 2)
-	}
-	return t
-}
-
-func (t *ownerMemberTable) grow(newCap int) {
+func (t *openTable[K, V, H]) grow(newCap int) {
 	if newCap < 8 {
 		newCap = 8
 	}
@@ -328,15 +325,16 @@ func (t *ownerMemberTable) grow(newCap int) {
 		}
 		newCap = n
 	}
+	var h H
 	old := t.slots
-	t.slots = make([]ownerMemberSlot, newCap)
+	t.slots = make([]openSlot[K, V], newCap)
 	mask := uint64(newCap - 1)
 	t.len = 0
 	for i := range old {
 		if !old[i].occupied {
 			continue
 		}
-		idx := hashGroupKey(old[i].key) & mask
+		idx := h.hash(old[i].key) & mask
 		for t.slots[idx].occupied {
 			idx = (idx + 1) & mask
 		}
@@ -345,32 +343,14 @@ func (t *ownerMemberTable) grow(newCap int) {
 	}
 }
 
-func (t *ownerMemberTable) get(key raftmember.GroupKey) (ownerMember, bool) {
-	n := len(t.slots)
-	if n == 0 {
-		return ownerMember{}, false
-	}
-	mask := uint64(n - 1)
-	idx := hashGroupKey(key) & mask
-	for {
-		s := &t.slots[idx]
-		if !s.occupied {
-			return ownerMember{}, false
-		}
-		if s.key == key {
-			return s.val, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (t *ownerMemberTable) getPtr(key raftmember.GroupKey) (*ownerMember, bool) {
+func (t *openTable[K, V, H]) getPtr(key K) (*V, bool) {
 	n := len(t.slots)
 	if n == 0 {
 		return nil, false
 	}
+	var h H
 	mask := uint64(n - 1)
-	idx := hashGroupKey(key) & mask
+	idx := h.hash(key) & mask
 	for {
 		s := &t.slots[idx]
 		if !s.occupied {
@@ -383,23 +363,32 @@ func (t *ownerMemberTable) getPtr(key raftmember.GroupKey) (*ownerMember, bool) 
 	}
 }
 
-func (t *ownerMemberTable) has(key raftmember.GroupKey) bool {
-	_, ok := t.get(key)
+func (t *openTable[K, V, H]) get(key K) (V, bool) {
+	if ptr, ok := t.getPtr(key); ok {
+		return *ptr, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (t *openTable[K, V, H]) has(key K) bool {
+	_, ok := t.getPtr(key)
 	return ok
 }
 
-func (t *ownerMemberTable) put(key raftmember.GroupKey, val ownerMember) {
+func (t *openTable[K, V, H]) put(key K, val V) {
 	if len(t.slots) == 0 {
 		t.grow(8)
 	} else if (t.len+1)*4 >= len(t.slots)*3 {
 		t.grow(len(t.slots) * 2)
 	}
+	var h H
 	mask := uint64(len(t.slots) - 1)
-	idx := hashGroupKey(key) & mask
+	idx := h.hash(key) & mask
 	for {
 		s := &t.slots[idx]
 		if !s.occupied {
-			t.slots[idx] = ownerMemberSlot{key: key, val: val, occupied: true}
+			t.slots[idx] = openSlot[K, V]{key: key, val: val, occupied: true}
 			t.len++
 			return
 		}
@@ -411,34 +400,59 @@ func (t *ownerMemberTable) put(key raftmember.GroupKey, val ownerMember) {
 	}
 }
 
-func (t *ownerMemberTable) delete(key raftmember.GroupKey) {
+func (t *openTable[K, V, H]) take(key K) (V, bool) {
 	n := len(t.slots)
 	if n == 0 {
-		return
+		var zero V
+		return zero, false
 	}
+	var h H
 	mask := uint64(n - 1)
-	hole := hashGroupKey(key) & mask
+	hole := h.hash(key) & mask
 	for {
 		s := &t.slots[hole]
 		if !s.occupied {
-			return
+			var zero V
+			return zero, false
 		}
 		if s.key == key {
 			break
 		}
 		hole = (hole + 1) & mask
 	}
+	val := t.slots[hole].val
 	j := (hole + 1) & mask
 	for t.slots[j].occupied {
-		home := hashGroupKey(t.slots[j].key) & mask
+		home := h.hash(t.slots[j].key) & mask
 		if (j-home)&mask >= (j-hole)&mask {
 			t.slots[hole] = t.slots[j]
 			hole = j
 		}
 		j = (j + 1) & mask
 	}
-	t.slots[hole] = ownerMemberSlot{}
+	t.slots[hole] = openSlot[K, V]{}
 	t.len--
+	return val, true
+}
+
+func (t *openTable[K, V, H]) delete(key K) {
+	_, _ = t.take(key)
+}
+
+type groupKeyHasher struct{}
+
+func (groupKeyHasher) hash(key raftmember.GroupKey) uint64 { return hashGroupKey(key) }
+
+type ownerMemberTable struct {
+	openTable[raftmember.GroupKey, ownerMember, groupKeyHasher]
+}
+
+func newOwnerMemberTable(hint int) ownerMemberTable {
+	var t ownerMemberTable
+	if hint > 0 {
+		t.grow(hint * 2)
+	}
+	return t
 }
 
 type Owner struct {
@@ -690,18 +704,6 @@ func (owner *Owner) findParkedReads(group raftmember.GroupKey) int {
 		}
 	}
 	return -1
-}
-
-func (owner *Owner) parkedReadCountFor(group raftmember.GroupKey) int {
-	idx := owner.findParkedReads(group)
-	if idx < 0 {
-		return 0
-	}
-	count := 0
-	for w := owner.parkedReads[idx].head; w != nil; w = w.nextShared {
-		count++
-	}
-	return count
 }
 
 func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) {

@@ -6,10 +6,10 @@ package rafttransport
 // intent verifier and the service-directory authorizer at their boundary.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -18,7 +18,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/raftmodel"
 )
 
 var (
@@ -382,132 +381,6 @@ func (client *EnrollmentControlClient) enrollMemberOnce(
 	return ack, 0, nil
 }
 
-// ReplayEnrollment is an explicit restart spelling. StaticRegistry accepts an
-// exact already-published intent idempotently, while a changed intent or a
-// stale directory revision is rejected.
-func (client *EnrollmentControlClient) ReplayEnrollment(
-	ctx context.Context,
-	target NodeID,
-	intent EnrollmentIntent,
-) (EnrollmentAck, error) {
-	return client.EnrollMember(ctx, target, intent)
-}
-
-// EnrollmentFanoutTarget binds a current voter identity to one local or
-// remote enrollment operation. The caller must derive the target list from
-// the exact committed ConfState; this type never turns the list into
-// authority by itself.
-type EnrollmentFanoutTarget struct {
-	Node   NodeID
-	Enroll func(context.Context, EnrollmentIntent) (EnrollmentAck, error)
-}
-
-// EnrollmentFanoutResult is bounded by MaxConfStateMembers and is suitable
-// for a durable controller journal. Pending includes the failed voter and all
-// later voters, so a restart can call Replay with the same exact intent.
-type EnrollmentFanoutResult struct {
-	IntentDigest [32]byte
-	Group        raftmember.GroupKey
-	MemberID     uint64
-	RosterDigest [32]byte
-	Acks         []EnrollmentAck
-	Pending      []NodeID
-}
-
-// EnrollmentFanout serializes the bounded voter calls. Sequential calls keep
-// network I/O outside registry locks and avoid one goroutine per voter on
-// repeated churn. Each target operation is idempotent by intent digest.
-type EnrollmentFanout struct {
-	targets []EnrollmentFanoutTarget
-}
-
-func NewEnrollmentFanout(targets []EnrollmentFanoutTarget) (*EnrollmentFanout, error) {
-	if len(targets) == 0 || len(targets) > raftmodel.MaxConfStateMembers {
-		return nil, ErrEnrollmentControl
-	}
-	owned := slices.Clone(targets)
-	slices.SortFunc(owned, func(left, right EnrollmentFanoutTarget) int {
-		return slices.Compare(left.Node[:], right.Node[:])
-	})
-	for index, target := range owned {
-		if target.Node == (NodeID{}) || target.Enroll == nil ||
-			(index > 0 && owned[index-1].Node == target.Node) {
-			return nil, ErrEnrollmentControl
-		}
-	}
-	return &EnrollmentFanout{targets: owned}, nil
-}
-
-// Enroll calls every configured current voter in deterministic NodeID order.
-// A failed call returns the partial ACKs and a replayable pending suffix.
-func (fanout *EnrollmentFanout) Enroll(
-	ctx context.Context,
-	intent EnrollmentIntent,
-) (EnrollmentFanoutResult, error) {
-	return fanout.enroll(ctx, intent)
-}
-
-// Replay retries the same exact intent after a crash or partial fanout. It is
-// intentionally the same idempotent operation as Enroll.
-func (fanout *EnrollmentFanout) Replay(
-	ctx context.Context,
-	intent EnrollmentIntent,
-) (EnrollmentFanoutResult, error) {
-	return fanout.enroll(ctx, intent)
-}
-
-func (fanout *EnrollmentFanout) enroll(
-	ctx context.Context,
-	intent EnrollmentIntent,
-) (EnrollmentFanoutResult, error) {
-	if fanout == nil || ctx == nil {
-		return EnrollmentFanoutResult{}, ErrEnrollmentControl
-	}
-	canonical, err := canonicalEnrollmentIntent(intent)
-	if err != nil {
-		return EnrollmentFanoutResult{}, err
-	}
-	intent = canonical
-	result := EnrollmentFanoutResult{
-		IntentDigest: intent.Digest, Group: intent.Group,
-		MemberID: intent.Member.MemberID,
-		Acks:     make([]EnrollmentAck, 0, len(fanout.targets)),
-		Pending:  make([]NodeID, 0, len(fanout.targets)),
-	}
-	for index, target := range fanout.targets {
-		if err := context.Cause(ctx); err != nil {
-			result.Pending = append(result.Pending, targetNodes(fanout.targets[index:])...)
-			return result, err
-		}
-		ack, err := target.Enroll(ctx, intent)
-		if err != nil {
-			result.Pending = append(result.Pending, targetNodes(fanout.targets[index:])...)
-			return result, fmt.Errorf("%w: voter %x: %w", ErrEnrollmentControl, target.Node, err)
-		}
-		if !ack.valid() || ack.IntentDigest != intent.Digest || ack.Group != intent.Group ||
-			ack.MemberID != intent.Member.MemberID || ack.Node != intent.Peer.NodeID {
-			result.Pending = append(result.Pending, targetNodes(fanout.targets[index:])...)
-			return result, ErrEnrollmentControl
-		}
-		if index == 0 {
-			result.RosterDigest = ack.RosterDigest
-		} else if ack.RosterDigest != result.RosterDigest {
-			result.Pending = append(result.Pending, targetNodes(fanout.targets[index:])...)
-			return result, ErrEnrollmentControl
-		}
-		result.Acks = append(result.Acks, ack)
-	}
-	return result, nil
-}
-
-func targetNodes(targets []EnrollmentFanoutTarget) []NodeID {
-	result := make([]NodeID, len(targets))
-	for index := range targets {
-		result[index] = targets[index].Node
-	}
-	return result
-}
-
 // EnrollmentAck returns a receipt for a locally applied intent. It lets a
 // fanout include the local voter using the same ACK and replay semantics as a
 // network client.
@@ -565,6 +438,54 @@ func WriteEnrollmentRequest(writer io.Writer, intent EnrollmentIntent) error {
 	return writeFull(writer, raw)
 }
 
+type wireCursor struct {
+	buf []byte
+	off int
+}
+
+func (c *wireCursor) put(src []byte) {
+	copy(c.buf[c.off:], src)
+	c.off += len(src)
+}
+
+func (c *wireCursor) putByte(v byte) {
+	c.buf[c.off] = v
+	c.off++
+}
+
+func (c *wireCursor) putU64(v uint64) {
+	binary.BigEndian.PutUint64(c.buf[c.off:], v)
+	c.off += 8
+}
+
+func (c *wireCursor) putGroup(g raftmember.GroupKey) {
+	appendGroupKey(c.buf[c.off:c.off+72], g)
+	c.off += 72
+}
+
+func (c *wireCursor) take(dst []byte) {
+	copy(dst, c.buf[c.off:])
+	c.off += len(dst)
+}
+
+func (c *wireCursor) u8() byte {
+	v := c.buf[c.off]
+	c.off++
+	return v
+}
+
+func (c *wireCursor) u64() uint64 {
+	v := binary.BigEndian.Uint64(c.buf[c.off:])
+	c.off += 8
+	return v
+}
+
+func (c *wireCursor) group() raftmember.GroupKey {
+	g := openGroupKey(c.buf[c.off : c.off+72])
+	c.off += 72
+	return g
+}
+
 func AppendEnrollmentRequest(dst []byte, intent EnrollmentIntent) ([]byte, error) {
 	canonical, err := canonicalEnrollmentIntent(intent)
 	if err != nil || len(canonical.Peer.Endpoint) > MaxPeerEndpointBytes {
@@ -583,40 +504,24 @@ func AppendEnrollmentRequest(dst []byte, intent EnrollmentIntent) ([]byte, error
 	b[8] = enrollmentControlVersion
 	// b[9] is flags; b[10:12] are reserved and must remain zero.
 	binary.BigEndian.PutUint16(b[12:14], uint16(len(endpoint)))
-	offset := 14
-	copy(b[offset:offset+32], intent.Digest[:])
-	offset += 32
-	copy(b[offset:offset+16], intent.Domain.ClusterID[:])
-	offset += 16
-	copy(b[offset:offset+16], intent.Domain.ClusterIncarnation[:])
-	offset += 16
-	copy(b[offset:offset+16], intent.Peer.NodeID[:])
-	offset += 16
-	binary.BigEndian.PutUint64(b[offset:offset+8], intent.Peer.Incarnation)
-	offset += 8
-	binary.BigEndian.PutUint64(b[offset:offset+8], intent.Peer.Revision)
-	offset += 8
-	copy(b[offset:offset+32], intent.Peer.ServiceKeyDigest[:])
-	offset += 32
-	b[offset] = byte(intent.Peer.State)
-	offset++
-	appendGroupKey(b[offset:offset+72], intent.Group)
-	offset += 72
-	binary.BigEndian.PutUint64(b[offset:offset+8], intent.Member.ReplicaSetVersion)
-	offset += 8
-	binary.BigEndian.PutUint64(b[offset:offset+8], intent.Member.MemberID)
-	offset += 8
-	copy(b[offset:offset+16], intent.Member.Node[:])
-	offset += 16
-	b[offset] = byte(intent.Member.Role)
-	offset++
-	copy(b[offset:offset+32], intent.ExpectedRosterDigest[:])
-	offset += 32
-	binary.BigEndian.PutUint64(b[offset:offset+8], intent.DirectoryRevision)
-	offset += 8
-	appendEnrollmentGrant(b[offset:offset+enrollmentGrantBytes], intent.Grant)
-	offset += enrollmentGrantBytes
-	copy(b[offset:], endpoint)
+	c := wireCursor{buf: b, off: 14}
+	c.put(intent.Digest[:])
+	c.put(intent.Domain.ClusterID[:])
+	c.put(intent.Domain.ClusterIncarnation[:])
+	c.put(intent.Peer.NodeID[:])
+	c.putU64(intent.Peer.Incarnation)
+	c.putU64(intent.Peer.Revision)
+	c.put(intent.Peer.ServiceKeyDigest[:])
+	c.putByte(byte(intent.Peer.State))
+	c.putGroup(intent.Group)
+	c.putU64(intent.Member.ReplicaSetVersion)
+	c.putU64(intent.Member.MemberID)
+	c.put(intent.Member.Node[:])
+	c.putByte(byte(intent.Member.Role))
+	c.put(intent.ExpectedRosterDigest[:])
+	c.putU64(intent.DirectoryRevision)
+	appendEnrollmentGrant(b[c.off:c.off+enrollmentGrantBytes], intent.Grant)
+	copy(b[c.off+enrollmentGrantBytes:], endpoint)
 	return dst, nil
 }
 
@@ -632,30 +537,20 @@ func appendEnrollmentGrant(dst []byte, grant membershipgrant.Grant) {
 	if grant == (membershipgrant.Grant{}) {
 		return
 	}
-	offset := 0
-	appendGroupKey(dst[offset:offset+72], grant.Group)
-	offset += 72
-	copy(dst[offset:offset+16], grant.TransitionID[:])
-	offset += 16
-	binary.BigEndian.PutUint64(dst[offset:offset+8], grant.MetadataEpoch)
-	offset += 8
-	binary.BigEndian.PutUint64(dst[offset:offset+8], grant.CatalogGeneration)
-	offset += 8
-	binary.BigEndian.PutUint64(dst[offset:offset+8], grant.InitialReplicaSetVersion)
-	offset += 8
+	c := wireCursor{buf: dst}
+	c.putGroup(grant.Group)
+	c.put(grant.TransitionID[:])
+	c.putU64(grant.MetadataEpoch)
+	c.putU64(grant.CatalogGeneration)
+	c.putU64(grant.InitialReplicaSetVersion)
 	for _, voter := range grant.InitialVoters {
-		binary.BigEndian.PutUint64(dst[offset:offset+8], voter)
-		offset += 8
+		c.putU64(voter)
 	}
-	copy(dst[offset:offset+32], grant.InitialRosterDigest[:])
-	offset += 32
-	copy(dst[offset:offset+32], grant.InitialDescriptorDigest[:])
-	offset += 32
-	binary.BigEndian.PutUint64(dst[offset:offset+8], grant.SourceMember)
-	offset += 8
-	binary.BigEndian.PutUint64(dst[offset:offset+8], grant.TargetMember)
-	offset += 8
-	copy(dst[offset:offset+16], grant.TargetNode[:])
+	c.put(grant.InitialRosterDigest[:])
+	c.put(grant.InitialDescriptorDigest[:])
+	c.putU64(grant.SourceMember)
+	c.putU64(grant.TargetMember)
+	c.put(grant.TargetNode[:])
 }
 
 func openEnrollmentGrant(src []byte) membershipgrant.Grant {
@@ -663,30 +558,20 @@ func openEnrollmentGrant(src []byte) membershipgrant.Grant {
 		return membershipgrant.Grant{}
 	}
 	var grant membershipgrant.Grant
-	offset := 0
-	grant.Group = openGroupKey(src[offset : offset+72])
-	offset += 72
-	copy(grant.TransitionID[:], src[offset:offset+16])
-	offset += 16
-	grant.MetadataEpoch = binary.BigEndian.Uint64(src[offset : offset+8])
-	offset += 8
-	grant.CatalogGeneration = binary.BigEndian.Uint64(src[offset : offset+8])
-	offset += 8
-	grant.InitialReplicaSetVersion = binary.BigEndian.Uint64(src[offset : offset+8])
-	offset += 8
+	c := wireCursor{buf: src}
+	grant.Group = c.group()
+	c.take(grant.TransitionID[:])
+	grant.MetadataEpoch = c.u64()
+	grant.CatalogGeneration = c.u64()
+	grant.InitialReplicaSetVersion = c.u64()
 	for index := range grant.InitialVoters {
-		grant.InitialVoters[index] = binary.BigEndian.Uint64(src[offset : offset+8])
-		offset += 8
+		grant.InitialVoters[index] = c.u64()
 	}
-	copy(grant.InitialRosterDigest[:], src[offset:offset+32])
-	offset += 32
-	copy(grant.InitialDescriptorDigest[:], src[offset:offset+32])
-	offset += 32
-	grant.SourceMember = binary.BigEndian.Uint64(src[offset : offset+8])
-	offset += 8
-	grant.TargetMember = binary.BigEndian.Uint64(src[offset : offset+8])
-	offset += 8
-	copy(grant.TargetNode[:], src[offset:offset+16])
+	c.take(grant.InitialRosterDigest[:])
+	c.take(grant.InitialDescriptorDigest[:])
+	grant.SourceMember = c.u64()
+	grant.TargetMember = c.u64()
+	c.take(grant.TargetNode[:])
 	return grant
 }
 
@@ -701,7 +586,7 @@ func OpenEnrollmentRequest(reader io.Reader) (EnrollmentIntent, error) {
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return EnrollmentIntent{}, errors.Join(ErrEnrollmentControl, err)
 	}
-	if !equalBytes(header[:8], enrollmentRequestMagic[:]) || header[8] != enrollmentControlVersion ||
+	if !bytes.Equal(header[:8], enrollmentRequestMagic[:]) || header[8] != enrollmentControlVersion ||
 		header[9] != 0 || binary.BigEndian.Uint16(header[10:12]) != 0 {
 		return EnrollmentIntent{}, ErrEnrollmentControl
 	}
@@ -714,45 +599,30 @@ func OpenEnrollmentRequest(reader io.Reader) (EnrollmentIntent, error) {
 		return EnrollmentIntent{}, errors.Join(ErrEnrollmentControl, err)
 	}
 	var intent EnrollmentIntent
-	offset := 14
-	copy(intent.Digest[:], header[offset:offset+32])
-	offset += 32
-	copy(intent.Domain.ClusterID[:], header[offset:offset+16])
-	offset += 16
-	copy(intent.Domain.ClusterIncarnation[:], header[offset:offset+16])
-	offset += 16
-	copy(intent.Peer.NodeID[:], header[offset:offset+16])
+	c := wireCursor{buf: header, off: 14}
+	c.take(intent.Digest[:])
+	c.take(intent.Domain.ClusterID[:])
+	c.take(intent.Domain.ClusterIncarnation[:])
+	c.take(intent.Peer.NodeID[:])
 	intent.Peer.Node = intent.Peer.NodeID
-	offset += 16
-	intent.Peer.Incarnation = binary.BigEndian.Uint64(header[offset : offset+8])
-	offset += 8
-	intent.Peer.Revision = binary.BigEndian.Uint64(header[offset : offset+8])
-	offset += 8
-	copy(intent.Peer.ServiceKeyDigest[:], header[offset:offset+32])
-	offset += 32
-	intent.Peer.State = PeerState(header[offset])
-	offset++
-	intent.Group = openGroupKey(header[offset : offset+72])
-	offset += 72
+	intent.Peer.Incarnation = c.u64()
+	intent.Peer.Revision = c.u64()
+	c.take(intent.Peer.ServiceKeyDigest[:])
+	intent.Peer.State = PeerState(c.u8())
+	intent.Group = c.group()
 	intent.Member = Member{Group: intent.Group}
-	intent.Member.ReplicaSetVersion = binary.BigEndian.Uint64(header[offset : offset+8])
-	offset += 8
-	intent.Member.MemberID = binary.BigEndian.Uint64(header[offset : offset+8])
-	offset += 8
-	copy(intent.Member.Node[:], header[offset:offset+16])
-	offset += 16
-	intent.Member.Role = MemberRole(header[offset])
-	offset++
-	copy(intent.ExpectedRosterDigest[:], header[offset:offset+32])
-	offset += 32
-	intent.DirectoryRevision = binary.BigEndian.Uint64(header[offset : offset+8])
-	offset += 8
-	intent.Grant = openEnrollmentGrant(header[offset : offset+enrollmentGrantBytes])
+	intent.Member.ReplicaSetVersion = c.u64()
+	intent.Member.MemberID = c.u64()
+	c.take(intent.Member.Node[:])
+	intent.Member.Role = MemberRole(c.u8())
+	c.take(intent.ExpectedRosterDigest[:])
+	intent.DirectoryRevision = c.u64()
+	intent.Grant = openEnrollmentGrant(header[c.off : c.off+enrollmentGrantBytes])
 	intent.Peer.TrustDomain = intent.Domain
 	intent.Peer.Endpoint = string(endpoint)
 	intent.Peer.Address = intent.Peer.Endpoint
 	intent.Peer.EnrollmentDigest = intent.Digest
-	if !validEnrollmentWireIntent(intent) {
+	if _, err := canonicalEnrollmentIntent(intent); err != nil {
 		return EnrollmentIntent{}, ErrEnrollmentControl
 	}
 	return intent, nil
@@ -785,27 +655,16 @@ func writeEnrollmentResponseFrame(writer io.Writer, kind byte, ack EnrollmentAck
 	copy(raw[:8], enrollmentAckMagic[:])
 	raw[8] = enrollmentControlVersion
 	raw[9] = kind
-	// raw[10:12] remain zero.
-	offset := 12
-	copy(raw[offset:offset+32], ack.IntentDigest[:])
-	offset += 32
-	appendGroupKey(raw[offset:offset+72], ack.Group)
-	offset += 72
-	binary.BigEndian.PutUint64(raw[offset:offset+8], ack.MemberID)
-	offset += 8
-	binary.BigEndian.PutUint64(raw[offset:offset+8], ack.DirectoryRevision)
-	offset += 8
-	copy(raw[offset:offset+16], ack.Node[:])
-	offset += 16
-	copy(raw[offset:offset+32], ack.PeerDirectoryDigest[:])
-	offset += 32
-	copy(raw[offset:offset+32], ack.RosterDigest[:])
+	c := wireCursor{buf: raw, off: 12}
+	c.put(ack.IntentDigest[:])
+	c.putGroup(ack.Group)
+	c.putU64(ack.MemberID)
+	c.putU64(ack.DirectoryRevision)
+	c.put(ack.Node[:])
+	c.put(ack.PeerDirectoryDigest[:])
+	c.put(ack.RosterDigest[:])
 	return writeFull(writer, raw)
 }
-
-// OpenEnrollmentAck reads a committed receipt. A conflict hint (see
-// writeEnrollmentConflict) is rejected here; only EnrollMember's internal
-// retry path is expected to see one, via openEnrollmentConflict.
 
 // openEnrollmentConflict reads either a committed receipt or a current-
 // revision hint. Exactly one of the two results is meaningful: a nonzero
@@ -840,32 +699,21 @@ func openEnrollmentResponseFrame(reader io.Reader) (EnrollmentAck, byte, error) 
 	if _, err := io.ReadFull(reader, raw); err != nil {
 		return EnrollmentAck{}, 0, errors.Join(ErrEnrollmentControl, err)
 	}
-	if !equalBytes(raw[:8], enrollmentAckMagic[:]) || raw[8] != enrollmentControlVersion ||
+	if !bytes.Equal(raw[:8], enrollmentAckMagic[:]) || raw[8] != enrollmentControlVersion ||
 		raw[10] != 0 || raw[11] != 0 {
 		return EnrollmentAck{}, 0, ErrEnrollmentControl
 	}
 	kind := raw[9]
 	var ack EnrollmentAck
-	offset := 12
-	copy(ack.IntentDigest[:], raw[offset:offset+32])
-	offset += 32
-	ack.Group = openGroupKey(raw[offset : offset+72])
-	offset += 72
-	ack.MemberID = binary.BigEndian.Uint64(raw[offset : offset+8])
-	offset += 8
-	ack.DirectoryRevision = binary.BigEndian.Uint64(raw[offset : offset+8])
-	offset += 8
-	copy(ack.Node[:], raw[offset:offset+16])
-	offset += 16
-	copy(ack.PeerDirectoryDigest[:], raw[offset:offset+32])
-	offset += 32
-	copy(ack.RosterDigest[:], raw[offset:offset+32])
+	c := wireCursor{buf: raw, off: 12}
+	c.take(ack.IntentDigest[:])
+	ack.Group = c.group()
+	ack.MemberID = c.u64()
+	ack.DirectoryRevision = c.u64()
+	c.take(ack.Node[:])
+	c.take(ack.PeerDirectoryDigest[:])
+	c.take(ack.RosterDigest[:])
 	return ack, kind, nil
-}
-
-func validEnrollmentWireIntent(intent EnrollmentIntent) bool {
-	_, err := canonicalEnrollmentIntent(intent)
-	return err == nil
 }
 
 func canonicalEnrollmentIntent(intent EnrollmentIntent) (EnrollmentIntent, error) {
@@ -897,18 +745,6 @@ func canonicalEnrollmentIntent(intent EnrollmentIntent) (EnrollmentIntent, error
 	peer.EnrollmentDigest = intent.Digest
 	intent.Peer = peer
 	return intent, nil
-}
-
-func equalBytes(left, right []byte) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index] != right[index] {
-			return false
-		}
-	}
-	return true
 }
 
 func enrollmentControlDeadline(ctx context.Context, requested time.Time) time.Time {

@@ -218,27 +218,34 @@ func (registry *StaticRegistry) preflightAuthorityOutbound(
 		view.roleOf(outbound.To) != MemberVoter {
 		return outboundFramePlan{}, fmt.Errorf("%w: authority endpoints are not current voters", ErrUnauthorized)
 	}
-	request := message.Request
-	if request.Group != authorityGroup(outbound.Group) {
-		return outboundFramePlan{}, fmt.Errorf("%w: authority group differs from frame group", ErrInvalidFrame)
-	}
-	switch message.Kind {
-	case raftauthority.MessageRequest:
-		if request.Holder != outbound.From {
-			return outboundFramePlan{}, fmt.Errorf("%w: authority request route", ErrInvalidFrame)
-		}
-	case raftauthority.MessageGrant:
-		if message.Grant.Voter != outbound.From || request.Holder != outbound.To {
-			return outboundFramePlan{}, fmt.Errorf("%w: authority grant route", ErrInvalidFrame)
-		}
-	default:
-		return outboundFramePlan{}, fmt.Errorf("%w: unknown authority kind", ErrUnsupportedFrame)
+	if err := validateAuthorityRoute(*message, outbound.Group, outbound.From, outbound.To); err != nil {
+		return outboundFramePlan{}, err
 	}
 	return outboundFramePlan{
 		kind: frameKindAuthority, destination: destination, roster: roster,
 		version: view.version, payloadSize: raftauthority.CanonicalMessageBytes,
 		frameSize: AuthorityFrameHeaderBytes + raftauthority.CanonicalMessageBytes,
 	}, nil
+}
+
+func validateAuthorityRoute(message raftauthority.Message, group raftmember.GroupKey, from, to uint64) error {
+	request := message.Request
+	if request.Group != authorityGroup(group) {
+		return fmt.Errorf("%w: authority group differs from frame group", ErrInvalidFrame)
+	}
+	switch message.Kind {
+	case raftauthority.MessageRequest:
+		if request.Holder != from {
+			return fmt.Errorf("%w: authority request route", ErrInvalidFrame)
+		}
+	case raftauthority.MessageGrant:
+		if message.Grant.Voter != from || request.Holder != to {
+			return fmt.Errorf("%w: authority grant route", ErrInvalidFrame)
+		}
+	default:
+		return fmt.Errorf("%w: unknown authority kind", ErrUnsupportedFrame)
+	}
+	return nil
 }
 
 func outboundPayloadCount(outbound raftmember.OutboundMessage) int {
@@ -542,20 +549,8 @@ func (registry *StaticRegistry) decodeAuthorityInbound(
 	if err != nil {
 		return Inbound{}, fmt.Errorf("%w: authority payload: %w", ErrInvalidFrame, err)
 	}
-	if message.Request.Group != authorityGroup(header.group) {
-		return Inbound{}, fmt.Errorf("%w: authority group differs from frame group", ErrInvalidFrame)
-	}
-	switch message.Kind {
-	case raftauthority.MessageRequest:
-		if message.Request.Holder != header.from {
-			return Inbound{}, fmt.Errorf("%w: authority request route", ErrInvalidFrame)
-		}
-	case raftauthority.MessageGrant:
-		if message.Grant.Voter != header.from || message.Request.Holder != header.to {
-			return Inbound{}, fmt.Errorf("%w: authority grant route", ErrInvalidFrame)
-		}
-	default:
-		return Inbound{}, fmt.Errorf("%w: unknown authority kind", ErrUnsupportedFrame)
+	if err := validateAuthorityRoute(message, header.group, header.from, header.to); err != nil {
+		return Inbound{}, err
 	}
 	if slab != nil {
 		slab.authority = message
@@ -895,6 +890,41 @@ func (view *authorityView) authorizedCommittedConfReplay(
 	}
 }
 
+func consumeConfChangeField(data []byte, expectVarint bool) (protowire.Number, uint64, []byte, []byte, error) {
+	num, wt, tagLen, err := consumeCanonicalTag(data)
+	if err != nil || tagLen != 1 {
+		return 0, 0, nil, nil, ErrInvalidFrame
+	}
+	data = data[tagLen:]
+	if expectVarint || wt == protowire.VarintType {
+		if wt != protowire.VarintType {
+			return 0, 0, nil, nil, ErrInvalidFrame
+		}
+		v, n, err := consumeCanonicalVarint(data)
+		if err != nil {
+			return 0, 0, nil, nil, ErrInvalidFrame
+		}
+		return num, v, nil, data[n:], nil
+	}
+	if wt != protowire.BytesType {
+		return 0, 0, nil, nil, ErrInvalidFrame
+	}
+	b, n, err := consumeCanonicalBytes(data)
+	if err != nil {
+		return 0, 0, nil, nil, ErrInvalidFrame
+	}
+	return num, 0, b, data[n:], nil
+}
+
+func openConfChangeDigest(b []byte) ([raftmember.MembershipTransitionDigestBytes]byte, error) {
+	var digest [raftmember.MembershipTransitionDigestBytes]byte
+	if len(b) != raftmember.MembershipTransitionDigestBytes {
+		return digest, ErrInvalidFrame
+	}
+	copy(digest[:], b)
+	return digest, nil
+}
+
 func openSingleConfChange(
 	entry *pb.Entry,
 ) (pb.ConfChangeType, uint64, [raftmember.MembershipTransitionDigestBytes]byte, error) {
@@ -907,91 +937,67 @@ func openSingleConfChange(
 		changeType pb.ConfChangeType
 		member     uint64
 		lastField  protowire.Number
-		context    []byte
+		hasContext bool
+		hasChange  bool
+		digest     [raftmember.MembershipTransitionDigestBytes]byte
 	)
 	switch entry.GetType() {
 	case pb.EntryConfChange:
 		for len(data) != 0 {
-			num, wt, tagLen, err := consumeCanonicalTag(data)
-			if err != nil || tagLen != 1 || num < 1 || num > 4 || num <= lastField {
+			num, v, b, rest, err := consumeConfChangeField(data, false)
+			if err != nil || num < 1 || num > 4 || num <= lastField {
 				return 0, 0, zero, ErrInvalidFrame
 			}
-			lastField = num
-			data = data[tagLen:]
-			switch num {
-			case 1, 2, 3:
-				if wt != protowire.VarintType {
+			lastField, data = num, rest
+			if num == 4 {
+				if b == nil {
 					return 0, 0, zero, ErrInvalidFrame
 				}
-				v, n, err := consumeCanonicalVarint(data)
-				if err != nil {
+				if digest, err = openConfChangeDigest(b); err != nil {
 					return 0, 0, zero, ErrInvalidFrame
 				}
-				if num == 2 {
-					if uint64(int64(int32(v))) != v {
-						return 0, 0, zero, ErrInvalidFrame
-					}
-					changeType = pb.ConfChangeType(int32(v))
-				} else if num == 3 {
-					member = v
-				}
-				data = data[n:]
-			case 4:
-				if wt != protowire.BytesType {
+				hasContext = true
+				continue
+			}
+			if b != nil {
+				return 0, 0, zero, ErrInvalidFrame
+			}
+			if num == 2 {
+				if uint64(int64(int32(v))) != v {
 					return 0, 0, zero, ErrInvalidFrame
 				}
-				b, n, err := consumeCanonicalBytes(data)
-				if err != nil || len(b) != raftmember.MembershipTransitionDigestBytes {
-					return 0, 0, zero, ErrInvalidFrame
-				}
-				context = b
-				data = data[n:]
+				changeType = pb.ConfChangeType(int32(v))
+			} else if num == 3 {
+				member = v
 			}
 		}
-		if context == nil {
+		if !hasContext {
 			return 0, 0, zero, ErrInvalidFrame
 		}
-		copy(zero[:], context)
-		return changeType, member, zero, nil
+		return changeType, member, digest, nil
 	case pb.EntryConfChangeV2:
-		var hasChange bool
 		for len(data) != 0 {
-			num, wt, tagLen, err := consumeCanonicalTag(data)
-			if err != nil || tagLen != 1 || num < 1 || num > 3 || num <= lastField {
+			num, v, b, rest, err := consumeConfChangeField(data, false)
+			if err != nil || num < 1 || num > 3 || num <= lastField {
 				return 0, 0, zero, ErrInvalidFrame
 			}
-			lastField = num
-			data = data[tagLen:]
+			lastField, data = num, rest
 			switch num {
 			case 1:
-				if wt != protowire.VarintType {
+				if b != nil || v != uint64(pb.ConfChangeTransition_ConfChangeTransitionAuto) {
 					return 0, 0, zero, ErrInvalidFrame
 				}
-				v, n, err := consumeCanonicalVarint(data)
-				if err != nil || v != uint64(pb.ConfChangeTransition_ConfChangeTransitionAuto) {
-					return 0, 0, zero, ErrInvalidFrame
-				}
-				data = data[n:]
 			case 2:
-				if wt != protowire.BytesType {
-					return 0, 0, zero, ErrInvalidFrame
-				}
-				b, n, err := consumeCanonicalBytes(data)
-				if err != nil {
+				if b == nil {
 					return 0, 0, zero, ErrInvalidFrame
 				}
 				var singleLast protowire.Number
 				for len(b) != 0 {
-					snum, swt, stagLen, serr := consumeCanonicalTag(b)
-					if serr != nil || stagLen != 1 || snum < 1 || snum > 2 || snum <= singleLast || swt != protowire.VarintType {
+					snum, sv, _, srest, serr := consumeConfChangeField(b, true)
+					if serr != nil || snum < 1 || snum > 2 || snum <= singleLast {
 						return 0, 0, zero, ErrInvalidFrame
 					}
-					singleLast = snum
-					b = b[stagLen:]
-					sv, sn, serr := consumeCanonicalVarint(b)
-					if serr != nil {
-						return 0, 0, zero, ErrInvalidFrame
-					}
+					singleLast, b = snum, srest
 					if snum == 1 {
 						if uint64(int64(int32(sv))) != sv {
 							return 0, 0, zero, ErrInvalidFrame
@@ -1000,27 +1006,22 @@ func openSingleConfChange(
 					} else {
 						member = sv
 					}
-					b = b[sn:]
 				}
 				hasChange = true
-				data = data[n:]
 			case 3:
-				if wt != protowire.BytesType {
+				if b == nil {
 					return 0, 0, zero, ErrInvalidFrame
 				}
-				b, n, err := consumeCanonicalBytes(data)
-				if err != nil || len(b) != raftmember.MembershipTransitionDigestBytes {
+				if digest, err = openConfChangeDigest(b); err != nil {
 					return 0, 0, zero, ErrInvalidFrame
 				}
-				context = b
-				data = data[n:]
+				hasContext = true
 			}
 		}
-		if !hasChange || context == nil {
+		if !hasChange || !hasContext {
 			return 0, 0, zero, ErrInvalidFrame
 		}
-		copy(zero[:], context)
-		return changeType, member, zero, nil
+		return changeType, member, digest, nil
 	default:
 		return 0, 0, zero, ErrInvalidFrame
 	}

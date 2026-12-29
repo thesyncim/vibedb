@@ -195,18 +195,15 @@ func (owner *Owner) handleInbound(request ownerRequest, reply *ownerReply) {
 		reply.err = authorityHost.AdoptAuthenticatedAuthorityMessage(
 			request.group, request.inbound.From, request.inbound.Authority,
 		)
-		if errors.Is(reply.err, raftauthority.ErrPolicyDisabled) {
-			reply.err = nil
-		}
 	} else if authorityHost, ok := owner.host.(authorityInboundHost); !ok {
 		// The authority protocol is opt-in. A correctly authenticated control
 		// frame is safely discarded when this owner still uses ReadIndex.
 		reply.err = nil
 	} else {
 		reply.err = authorityHost.AdoptAuthorityMessage(request.group, request.inbound.Authority)
-		if errors.Is(reply.err, raftauthority.ErrPolicyDisabled) {
-			reply.err = nil
-		}
+	}
+	if request.inbound.Message == nil && errors.Is(reply.err, raftauthority.ErrPolicyDisabled) {
+		reply.err = nil
 	}
 	if release != nil {
 		release()

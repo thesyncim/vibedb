@@ -13,42 +13,12 @@ type readWaveTracker struct {
 	concurrentUntil   time.Time
 	lastSize          int
 	lastUsedReadIndex bool
-	timer             *time.Timer
-	timerC            <-chan time.Time
-	deadline          time.Time
-	pending           []ownerRequest
-}
-
-func (t *readWaveTracker) stopTimer() {
-	t.deadline = time.Time{}
-	if t.timer != nil && t.timerC != nil {
-		if !t.timer.Stop() {
-			select {
-			case <-t.timer.C:
-			default:
-			}
-		}
-		t.timerC = nil
-	}
+	waveTimer
+	pending []ownerRequest
 }
 
 func (t *readWaveTracker) armTimer(now time.Time, d time.Duration) {
-	if t.timerC != nil {
-		return
-	}
-	t.deadline = now.Add(d)
-	if t.timer == nil {
-		t.timer = time.NewTimer(d)
-	} else {
-		t.timer.Reset(d)
-	}
-	t.timerC = t.timer.C
-}
-
-func (t *readWaveTracker) close() {
-	if t.timer != nil {
-		t.timer.Stop()
-	}
+	t.arm(now, d, false)
 }
 
 func (t *readWaveTracker) readyToFlush(pendingReads int) bool {

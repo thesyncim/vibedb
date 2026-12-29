@@ -53,6 +53,26 @@ func readUnpublishedSealedFile(file *os.File, fileID fileID, capacity uint64, lo
 	return want, footer, nil
 }
 
+func verifySegmentHeaderAndCert(
+	headerBytes []byte,
+	id, generation uint64,
+	fid fileID,
+	capacity uint64,
+	logID [16]byte,
+	previousID uint64,
+	previousHash, key [32]byte,
+) (segmentHeader, error) {
+	segment, err := unmarshalSegmentHeader(headerBytes)
+	descriptor := reserveDescriptor{FileID: fid, Capacity: capacity, Ready: true}
+	if err != nil || !validReserveCertificate(headerBytes[segmentIdentityBytes:], descriptor, logID, key) ||
+		segment.ID != id || segment.Generation != generation || segment.LogID != logID ||
+		segment.FileID != fid || segment.Capacity != capacity ||
+		segment.PreviousID != previousID || segment.PreviousHash != previousHash {
+		return segmentHeader{}, ErrCorrupt
+	}
+	return segment, nil
+}
+
 func readSealedSealedMetadata(file *os.File, want SegmentMeta, capacity uint64, logID [16]byte, previousID uint64, previousHash, key [32]byte) (segmentFooter, sealedIndexHeader, []sealedGroupRun, uint64, error) {
 	stat, err := file.Stat()
 	if err != nil {
@@ -65,10 +85,9 @@ func readSealedSealedMetadata(file *os.File, want SegmentMeta, capacity uint64, 
 	if _, err = file.ReadAt(headerBytes[:], 0); err != nil {
 		return segmentFooter{}, sealedIndexHeader{}, nil, 0, err
 	}
-	segment, err := unmarshalSegmentHeader(headerBytes[:])
-	descriptor := reserveDescriptor{FileID: want.FileID, Capacity: capacity, Ready: true}
-	if err != nil || !validReserveCertificate(headerBytes[segmentIdentityBytes:], descriptor, logID, key) || segment.ID != want.ID || segment.Generation != want.Generation || segment.LogID != logID || segment.FileID != want.FileID || segment.Capacity != capacity || segment.PreviousID != previousID || segment.PreviousHash != previousHash {
-		return segmentFooter{}, sealedIndexHeader{}, nil, 0, ErrCorrupt
+	segment, err := verifySegmentHeaderAndCert(headerBytes[:], want.ID, want.Generation, want.FileID, capacity, logID, previousID, previousHash, key)
+	if err != nil {
+		return segmentFooter{}, sealedIndexHeader{}, nil, 0, err
 	}
 	var footerBytes [segmentFooterBytes]byte
 	if _, err = file.ReadAt(footerBytes[:], stat.Size()-segmentFooterBytes); err != nil {
@@ -175,16 +194,9 @@ func (e *Engine) applySealedRun(group *engineGroup, segment SegmentMeta, header 
 		if group.latestWaveID == summary.LatestWaveID && (group.latestWaveDigest != summary.LatestWaveDigest || group.latestWaveSequence != summary.LatestWaveSequence) {
 			return ErrCorrupt
 		}
-		if group.latestWaveID != summary.LatestWaveID {
-			e.releaseWaveReference(group.latestWaveID)
-			state := e.waves[summary.LatestWaveID]
-			if state.digest != ([32]byte{}) && (state.digest != summary.LatestWaveDigest || state.sequence != summary.LatestWaveSequence) {
-				return ErrCorrupt
-			}
-			state.digest, state.sequence, state.refs = summary.LatestWaveDigest, summary.LatestWaveSequence, state.refs+1
-			e.waves[summary.LatestWaveID] = state
+		if err := e.recordWaveRef(group, summary.LatestWaveID, summary.LatestWaveDigest, summary.LatestWaveSequence, ErrCorrupt); err != nil {
+			return err
 		}
-		group.latestWaveID, group.latestWaveDigest, group.latestWaveSequence = summary.LatestWaveID, summary.LatestWaveDigest, summary.LatestWaveSequence
 	} else if group.latestWaveID != (WaveID{}) || group.latestWaveDigest != ([32]byte{}) || group.latestWaveSequence != 0 {
 		return ErrCorrupt
 	}
@@ -205,60 +217,6 @@ func (e *Engine) applySealedRoute(group *engineGroup, segment SegmentMeta, heade
 		group.clipSealedSuffix(run.First - 1)
 		descriptorBase := segment.IndexOffset + uint64(header.DescriptorOffset) + run.DescriptorOrdinal*sealedRouteDescriptorBytes
 		group.addSealedRun(sealedRunRef{SegmentID: segment.ID, GroupID: run.GroupID, First: run.First, Last: run.Last, RouteFirst: run.First, RouteLast: run.Last, DescriptorBase: descriptorBase, DescriptorCount: run.DescriptorCount, BlockEntries: run.BlockEntries, ExtentOffset: run.ExtentOffset, ExtentBytes: run.ExtentBytes, Inline: run.Inline})
-	}
-	return nil
-}
-
-func verifySealedRuns(file *os.File, segment SegmentMeta, header sealedIndexHeader, runs []sealedGroupRun, verifier *Engine, key [32]byte) error {
-	router, err := newLazyRouteReader(file, key, verifier.log.state.LogID, segment.ID, 0, true)
-	if err != nil {
-		return err
-	}
-	for i := range runs {
-		run := runs[i]
-		group := verifier.groups[run.GroupID]
-		if group == nil {
-			return ErrCorrupt
-		}
-		last := durableLast(group)
-		lastTerm := uint64(0)
-		if last != 0 {
-			lastTerm, err = termAt(group, nil, last)
-			if err != nil {
-				return err
-			}
-		}
-		wantSummary := sealedRunSummary{LastIndex: last, LastTerm: lastTerm, Hard: group.Hard, TruncateIndex: group.TruncateIndex, TruncateTerm: group.TruncateTerm, Checkpoint: group.Checkpoint, NodeIncarnation: group.NodeIncarnation, ReadyID: group.ReadyID, ReadyDigest: group.ReadyDigest, ReadyWaveID: group.ReadyWaveID, LatestWaveID: group.latestWaveID, LatestWaveDigest: group.latestWaveDigest, LatestWaveSequence: group.latestWaveSequence}
-		// RetryOrdinal is a dictionary coordinate, not replayed group state.
-		// decodeSealedDirectory already validated the reference; compare its
-		// resolved wave identity/digest/sequence with the actual log frames.
-		gotSummary := run.Summary
-		gotSummary.RetryOrdinal = 0
-		if gotSummary != wantSummary {
-			return fmt.Errorf("%w: group %d sealed summary", ErrCorrupt, run.GroupID)
-		}
-		first := sort.Search(len(group.Entries), func(j int) bool { return group.Entries[j].SegmentID >= segment.ID })
-		active := group.Entries[first:]
-		if len(active) == 0 {
-			if run.First != 0 {
-				return ErrCorrupt
-			}
-			continue
-		}
-		if run.First != active[0].Index || run.Last != active[len(active)-1].Index {
-			return ErrCorrupt
-		}
-		ref := sealedRunRef{SegmentID: segment.ID, GroupID: run.GroupID, First: run.First, Last: run.Last, RouteFirst: run.First, RouteLast: run.Last, DescriptorBase: segment.IndexOffset + uint64(header.DescriptorOffset) + run.DescriptorOrdinal*sealedRouteDescriptorBytes, DescriptorCount: run.DescriptorCount, BlockEntries: run.BlockEntries, ExtentOffset: run.ExtentOffset, ExtentBytes: run.ExtentBytes, Inline: run.Inline}
-		for j := range active {
-			route, routeErr := router.Point(ref, active[j].Index)
-			if routeErr != nil {
-				return routeErr
-			}
-			want := routeEntry{Term: active[j].Term, Type: uint16(active[j].Type), ExtentOffset: active[j].Offset, ExtentBytes: active[j].Bytes, ExtentID: active[j].ExtentID, DataOffset: active[j].DataOffset, DataBytes: active[j].DataBytes, BatchID: active[j].BatchID}
-			if route != want {
-				return ErrCorrupt
-			}
-		}
 	}
 	return nil
 }

@@ -1,36 +1,25 @@
 package seglog
 
 import (
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 )
-
-func parseLowerHexNibble(b byte) (byte, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return b - '0', true
-	case b >= 'a' && b <= 'f':
-		return b - 'a' + 10, true
-	default:
-		return 0, false
-	}
-}
 
 func parseLowerHexID(src string) (fileID, bool) {
 	var id fileID
 	if len(src) != len(id)*2 {
 		return fileID{}, false
 	}
-	for i := range id {
-		hi, ok1 := parseLowerHexNibble(src[i*2])
-		lo, ok2 := parseLowerHexNibble(src[i*2+1])
-		if !ok1 || !ok2 {
+	for i := range len(src) {
+		c := src[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return fileID{}, false
 		}
-		id[i] = (hi << 4) | lo
 	}
-	return id, id != (fileID{})
+	n, err := hex.Decode(id[:], []byte(src))
+	return id, err == nil && n == len(id) && id != (fileID{})
 }
 
 func parseSeglogSegmentName(name string) (fileID, bool) {
@@ -146,35 +135,32 @@ func (e *Engine) sweepStartupOrphans() error {
 		}
 
 		if name == ".META.tmp" {
-			if removeErr := os.Remove(path); removeErr == nil {
-				removed = true
-			} else if !errors.Is(removeErr, os.ErrNotExist) {
+			didRemove, removeErr := removeOrphanFile(path, nil)
+			if removeErr != nil {
 				return removeErr
 			}
+			removed = removed || didRemove
 			continue
 		}
 
 		if id, isTemp, ok := parseSeglogCheckpointName(name); ok {
 			if isTemp {
-				if removeErr := os.Remove(path); removeErr == nil {
-					removed = true
-				} else if !errors.Is(removeErr, os.ErrNotExist) {
+				didRemove, removeErr := removeOrphanFile(path, nil)
+				if removeErr != nil {
 					return removeErr
 				}
+				removed = removed || didRemove
 				continue
 			}
 			if _, keep := protectedCheckpoints[id]; keep {
 				continue
 			}
 			if stat, authOK := authenticateOrphanCheckpoint(path, id, logID, e.authKey); authOK {
-				check, checkErr := os.Lstat(path)
-				if checkErr == nil && os.SameFile(stat, check) {
-					if removeErr := os.Remove(path); removeErr == nil {
-						removed = true
-					} else if !errors.Is(removeErr, os.ErrNotExist) {
-						return removeErr
-					}
+				didRemove, removeErr := removeOrphanFile(path, stat)
+				if removeErr != nil {
+					return removeErr
 				}
+				removed = removed || didRemove
 			}
 			continue
 		}
@@ -184,14 +170,11 @@ func (e *Engine) sweepStartupOrphans() error {
 				continue
 			}
 			if stat, authOK := authenticateOrphanReserve(path, id, capacity, logID, e.authKey); authOK {
-				check, checkErr := os.Lstat(path)
-				if checkErr == nil && os.SameFile(stat, check) {
-					if removeErr := os.Remove(path); removeErr == nil {
-						removed = true
-					} else if !errors.Is(removeErr, os.ErrNotExist) {
-						return removeErr
-					}
+				didRemove, removeErr := removeOrphanFile(path, stat)
+				if removeErr != nil {
+					return removeErr
 				}
+				removed = removed || didRemove
 			}
 		}
 	}
@@ -200,6 +183,22 @@ func (e *Engine) sweepStartupOrphans() error {
 		return syncDir(dir)
 	}
 	return nil
+}
+
+func removeOrphanFile(path string, expected os.FileInfo) (bool, error) {
+	if expected != nil {
+		check, err := os.Lstat(path)
+		if err != nil || !os.SameFile(expected, check) {
+			return false, nil
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func authenticateOrphanCheckpoint(path string, id fileID, logID [16]byte, key [32]byte) (os.FileInfo, bool) {

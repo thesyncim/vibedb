@@ -230,40 +230,23 @@ func (s *NodeStore) CheckpointDescriptorCatalog() error {
 	if err = writeCatalogPart(file, trailer, nil); err != nil {
 		return err
 	}
+	var onTempWritten, onFileSynced, onRenamed, onDirSynced func() error
 	if hook != nil {
-		if err = hook(DescriptorCheckpointTempWritten); err != nil {
-			simulatedCrash = true
-			return err
-		}
+		onTempWritten = func() error { return hook(DescriptorCheckpointTempWritten) }
+		onFileSynced = func() error { return hook(DescriptorCheckpointFileSynced) }
+		onRenamed = func() error { return hook(DescriptorCheckpointRenamed) }
+		onDirSynced = func() error { return hook(DescriptorCheckpointDirectorySynced) }
 	}
-	if err = file.Sync(); err != nil {
+	var hookFailed bool
+	renamed, hookFailed, err = syncAndPublishTempFile(
+		file, tmp, final, filepath.Join(s.dir, nodeCheckpointDir),
+		onTempWritten, onFileSynced, onRenamed, onDirSynced,
+	)
+	if err != nil {
+		simulatedCrash = hookFailed && !renamed
 		return err
 	}
 	if hook != nil {
-		if err = hook(DescriptorCheckpointFileSynced); err != nil {
-			simulatedCrash = true
-			return err
-		}
-	}
-	if err = file.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp, final); err != nil {
-		return err
-	}
-	renamed = true
-	if hook != nil {
-		if err = hook(DescriptorCheckpointRenamed); err != nil {
-			return err
-		}
-	}
-	if err = syncNodeDirectory(filepath.Join(s.dir, nodeCheckpointDir)); err != nil {
-		return err
-	}
-	if hook != nil {
-		if err = hook(DescriptorCheckpointDirectorySynced); err != nil {
-			return err
-		}
 		if err = hook(DescriptorCheckpointBeforeLogReference); err != nil {
 			return err
 		}
@@ -460,17 +443,10 @@ func (s *NodeStore) publishDescriptorCatalogReference(candidate descriptorCatalo
 }
 
 func (s *NodeStore) publishDescriptorCatalogReferenceLocked(candidate descriptorCatalogCandidate, sequenced bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(sequenced); err != nil {
 		return err
 	}
-	if sequenced != (s.sequencer != nil) {
-		if s.sequencer != nil {
-			return ErrSequencerActive
-		}
-		return ErrInvalid
-	}
+	defer s.mu.Unlock()
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
 		return err
@@ -489,16 +465,8 @@ func (s *NodeStore) publishDescriptorCatalogReferenceLocked(candidate descriptor
 	digest := sha256.Sum256(canonical[:])
 	var waveID seglog.WaveID
 	copy(waveID[:], digest[:16])
-	if err := s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:1]}); err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
+	if err := s.persistControlWave("descriptor catalog cut", seglog.Wave{ID: waveID, Batches: s.waveBatches[:1]}, false, false); err != nil {
 		return err
-	}
-	if err := s.proveNamespace(); err != nil {
-		s.poisonWithStateLock(err)
-		return errors.Join(ErrPersistenceUnknown, err)
 	}
 	s.stateMu.Lock()
 	s.cacheValid = false

@@ -443,18 +443,7 @@ func (e *Engine) runMetadataMaintenance() {
 		return
 	}
 	limit := min(e.reclaimMaxSegments, maxRetiredSegments)
-	cut, reclaimedBytes := 0, uint64(0)
-	for cut < len(e.log.state.Segments) && cut < limit {
-		segment := e.log.state.Segments[cut]
-		if segment.State != SegmentSealed || cut >= len(e.reclaimAfter) || e.liveSealed[segment.ID] != 0 || e.reclaimAfter[cut] == 0 || e.reclaimAfter[cut] > e.sealedSequence {
-			break
-		}
-		if reclaimedBytes > ^uint64(0)-segment.Bytes {
-			break
-		}
-		reclaimedBytes += segment.Bytes
-		cut++
-	}
+	cut, reclaimedBytes, _ := e.deadPrefixCut(limit)
 	if reclaimThresholdReachedWithMinimum(cut, limit, reclaimedBytes, e.log.state.SegmentCapacity, e.reclaimMinSegments) {
 		e.metaMu.Unlock()
 		_, _ = e.beginReclaim()
@@ -503,6 +492,16 @@ func (e *Engine) runMetadataMaintenance() {
 		}
 	}
 
+	cleanup := func() {
+		for i := range reserveFiles {
+			if reserveFiles[i] != nil {
+				cleanupUnpublishedFile(reserveFiles[i], segmentPath(dir, reserves[i].FileID), dir)
+			}
+		}
+		if checkpointHash != ([32]byte{}) {
+			cleanupUnpublishedCheckpoint(dir, checkpointCandidate, checkpointHash, e.authKey)
+		}
+	}
 	e.metadataMu.Lock()
 	defer e.metadataMu.Unlock()
 	e.metaMu.RLock()
@@ -512,14 +511,7 @@ func (e *Engine) runMetadataMaintenance() {
 		e.metaMu.Lock()
 		e.maintenanceBusy = false
 		e.metaMu.Unlock()
-		for i := range reserveFiles {
-			if reserveFiles[i] != nil {
-				cleanupUnpublishedFile(reserveFiles[i], segmentPath(dir, reserves[i].FileID), dir)
-			}
-		}
-		if checkpointHash != ([32]byte{}) {
-			cleanupUnpublishedCheckpoint(dir, checkpointCandidate, checkpointHash, e.authKey)
-		}
+		cleanup()
 		return
 	}
 	next := baseSlot
@@ -560,14 +552,7 @@ func (e *Engine) runMetadataMaintenance() {
 		prepared, err = e.log.metadata.prepareAndSync(next, nil)
 	}
 	if err != nil {
-		for i := range reserveFiles {
-			if reserveFiles[i] != nil {
-				cleanupUnpublishedFile(reserveFiles[i], segmentPath(dir, reserves[i].FileID), dir)
-			}
-		}
-		if checkpointHash != ([32]byte{}) {
-			cleanupUnpublishedCheckpoint(dir, checkpointCandidate, checkpointHash, e.authKey)
-		}
+		cleanup()
 		e.metaMu.Lock()
 		e.maintenanceBusy = false
 		e.log.poison(err)

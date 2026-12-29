@@ -77,10 +77,6 @@ func (cache *boundedFrameBufferCache) get(size int) (*pooledFrameBuffer, error) 
 	return cache.getStorage(size, capacity, class, cacheable, false, -1)
 }
 
-func (cache *boundedFrameBufferCache) getFramed(frameSize int) (*pooledFrameBuffer, error) {
-	return cache.getFramedShard(frameSize, -1)
-}
-
 func (cache *boundedFrameBufferCache) getFramedShard(frameSize int, shard int) (*pooledFrameBuffer, error) {
 	if cache == nil || frameSize <= 0 ||
 		frameSize > int(^uint(0)>>1)-StreamRecordHeaderBytes {
@@ -123,61 +119,23 @@ func (cache *boundedFrameBufferCache) tryPopCached(
 	framed bool,
 	hint int,
 ) *pooledFrameBuffer {
+	start := 0
 	if hint >= 0 {
-		start := hint & (frameCacheShards - 1)
-		shard := &cache.shards[start]
-		if shard.freeCount.Load() > 0 {
-			if shard.mu.TryLock() {
-				buffer := cache.popFromShard(shard, class, framed)
-				shard.mu.Unlock()
-				if buffer != nil {
-					return buffer
-				}
-			}
-		}
-		for offset := 1; offset < frameCacheShards; offset++ {
-			s := &cache.shards[(start+offset)&(frameCacheShards-1)]
-			if s.freeCount.Load() <= 0 {
-				continue
-			}
-			if s.mu.TryLock() {
-				buffer := cache.popFromShard(s, class, framed)
-				s.mu.Unlock()
-				if buffer != nil {
-					return buffer
-				}
-			}
-		}
-		for offset := 0; offset < frameCacheShards; offset++ {
-			s := &cache.shards[(start+offset)&(frameCacheShards-1)]
-			if s.freeCount.Load() <= 0 {
-				continue
-			}
-			s.mu.Lock()
-			buffer := cache.popFromShard(s, class, framed)
-			s.mu.Unlock()
-			if buffer != nil {
-				return buffer
-			}
-		}
-		return nil
+		start = hint & (frameCacheShards - 1)
 	}
-	// Unhinted lookup: try uncontended shards first, then blocking scan.
-	for i := range cache.shards {
-		s := &cache.shards[i]
-		if s.freeCount.Load() <= 0 {
+	for offset := range frameCacheShards {
+		s := &cache.shards[(start+offset)&(frameCacheShards-1)]
+		if s.freeCount.Load() <= 0 || !s.mu.TryLock() {
 			continue
 		}
-		if s.mu.TryLock() {
-			buffer := cache.popFromShard(s, class, framed)
-			s.mu.Unlock()
-			if buffer != nil {
-				return buffer
-			}
+		buffer := cache.popFromShard(s, class, framed)
+		s.mu.Unlock()
+		if buffer != nil {
+			return buffer
 		}
 	}
-	for i := range cache.shards {
-		s := &cache.shards[i]
+	for offset := range frameCacheShards {
+		s := &cache.shards[(start+offset)&(frameCacheShards-1)]
 		if s.freeCount.Load() <= 0 {
 			continue
 		}

@@ -18,6 +18,90 @@ type checkpointGroupSummary struct {
 	Summary sealedRunSummary
 }
 
+func summaryFlags(s sealedRunSummary, waveBit byte) byte {
+	var flags byte
+	if s.Hard != (HardState{}) {
+		flags |= summaryHard
+	}
+	if s.TruncateIndex != 0 {
+		flags |= summaryTruncate
+	}
+	if s.Checkpoint != (Checkpoint{}) {
+		flags |= summaryCheckpoint
+	}
+	if s.NodeIncarnation != 0 {
+		flags |= summaryReady
+	}
+	if s.LatestWaveID != (WaveID{}) {
+		flags |= waveBit
+	}
+	return flags
+}
+
+func appendSummaryFields(dst []byte, s sealedRunSummary, flags, waveBit byte, inlineWave bool) ([]byte, error) {
+	if flags&summaryHard != 0 {
+		dst = appendUvarint(dst, s.Hard.Term)
+		dst = appendUvarint(dst, s.Hard.Vote)
+		dst = appendUvarint(dst, s.Hard.Commit)
+	}
+	if flags&summaryTruncate != 0 {
+		dst = appendUvarint(dst, s.TruncateIndex)
+		dst = appendUvarint(dst, s.TruncateTerm)
+	}
+	if flags&summaryCheckpoint != 0 {
+		dst = append(dst, s.Checkpoint.ID[:]...)
+		dst = appendUvarint(dst, s.Checkpoint.Index)
+		dst = appendUvarint(dst, s.Checkpoint.Term)
+	}
+	if flags&summaryReady != 0 {
+		dst = appendUvarint(dst, s.NodeIncarnation)
+		dst = appendUvarint(dst, s.ReadyID)
+		dst = append(dst, s.ReadyDigest[:]...)
+		dst = append(dst, s.ReadyWaveID[:]...)
+	}
+	if flags&waveBit != 0 {
+		if inlineWave {
+			dst = append(dst, s.LatestWaveID[:]...)
+			dst = append(dst, s.LatestWaveDigest[:]...)
+			dst = appendUvarint(dst, s.LatestWaveSequence)
+		} else {
+			if s.RetryOrdinal == 0 {
+				return nil, ErrCorrupt
+			}
+			dst = appendUvarint(dst, uint64(s.RetryOrdinal))
+		}
+	}
+	return dst, nil
+}
+
+func readSummaryFields(s *sealedRunSummary, flags, waveBit byte, inlineWave bool, readVar func() uint64, readFixed func([]byte)) {
+	if flags&summaryHard != 0 {
+		s.Hard.Term = readVar()
+		s.Hard.Vote = readVar()
+		s.Hard.Commit = readVar()
+	}
+	if flags&summaryTruncate != 0 {
+		s.TruncateIndex = readVar()
+		s.TruncateTerm = readVar()
+	}
+	if flags&summaryCheckpoint != 0 {
+		readFixed(s.Checkpoint.ID[:])
+		s.Checkpoint.Index = readVar()
+		s.Checkpoint.Term = readVar()
+	}
+	if flags&summaryReady != 0 {
+		s.NodeIncarnation = readVar()
+		s.ReadyID = readVar()
+		readFixed(s.ReadyDigest[:])
+		readFixed(s.ReadyWaveID[:])
+	}
+	if flags&waveBit != 0 && inlineWave {
+		readFixed(s.LatestWaveID[:])
+		readFixed(s.LatestWaveDigest[:])
+		s.LatestWaveSequence = readVar()
+	}
+}
+
 // appendCheckpointGroupSummary is the compact canonical control-state codec
 // used by streamed anchor checkpoints. It carries no route geometry and stores
 // the latest retry identity inline because checkpoint groups are independent.
@@ -27,51 +111,11 @@ func appendCheckpointGroupSummary(dst []byte, previousGroup uint64, group checkp
 		return nil, ErrCorrupt
 	}
 	dst = appendUvarint(dst, group.GroupID-previousGroup)
-	flags := byte(0)
-	if s.Hard != (HardState{}) {
-		flags |= checkpointSummaryHard
-	}
-	if s.TruncateIndex != 0 {
-		flags |= checkpointSummaryTruncate
-	}
-	if s.Checkpoint != (Checkpoint{}) {
-		flags |= checkpointSummaryCheckpoint
-	}
-	if s.NodeIncarnation != 0 {
-		flags |= checkpointSummaryReady
-	}
-	if s.LatestWaveID != (WaveID{}) {
-		flags |= checkpointSummaryWave
-	}
+	flags := summaryFlags(s, checkpointSummaryWave)
 	dst = append(dst, flags)
 	dst = appendUvarint(dst, s.LastIndex)
 	dst = appendUvarint(dst, s.LastTerm)
-	if flags&checkpointSummaryHard != 0 {
-		dst = appendUvarint(dst, s.Hard.Term)
-		dst = appendUvarint(dst, s.Hard.Vote)
-		dst = appendUvarint(dst, s.Hard.Commit)
-	}
-	if flags&checkpointSummaryTruncate != 0 {
-		dst = appendUvarint(dst, s.TruncateIndex)
-		dst = appendUvarint(dst, s.TruncateTerm)
-	}
-	if flags&checkpointSummaryCheckpoint != 0 {
-		dst = append(dst, s.Checkpoint.ID[:]...)
-		dst = appendUvarint(dst, s.Checkpoint.Index)
-		dst = appendUvarint(dst, s.Checkpoint.Term)
-	}
-	if flags&checkpointSummaryReady != 0 {
-		dst = appendUvarint(dst, s.NodeIncarnation)
-		dst = appendUvarint(dst, s.ReadyID)
-		dst = append(dst, s.ReadyDigest[:]...)
-		dst = append(dst, s.ReadyWaveID[:]...)
-	}
-	if flags&checkpointSummaryWave != 0 {
-		dst = append(dst, s.LatestWaveID[:]...)
-		dst = append(dst, s.LatestWaveDigest[:]...)
-		dst = appendUvarint(dst, s.LatestWaveSequence)
-	}
-	return dst, nil
+	return appendSummaryFields(dst, s, flags, checkpointSummaryWave, true)
 }
 
 type checkpointByteReader interface {
@@ -102,64 +146,41 @@ func readCanonicalUvarint(reader io.ByteReader) (uint64, error) {
 }
 
 func readCheckpointGroupSummary(reader checkpointByteReader, previousGroup uint64) (checkpointGroupSummary, error) {
-	delta, err := readCanonicalUvarint(reader)
+	var err error
+	readVar := func() uint64 {
+		if err != nil {
+			return 0
+		}
+		v, e := readCanonicalUvarint(reader)
+		if e != nil {
+			err = e
+		}
+		return v
+	}
+	readFixed := func(dst []byte) {
+		if err != nil {
+			return
+		}
+		if _, e := io.ReadFull(reader, dst); e != nil {
+			err = e
+		}
+	}
+	delta := readVar()
 	if err != nil || delta == 0 || previousGroup > ^uint64(0)-delta {
 		return checkpointGroupSummary{}, ErrCorrupt
 	}
-	flags, err := reader.ReadByte()
-	if err != nil || flags&^(checkpointSummaryHard|checkpointSummaryTruncate|checkpointSummaryCheckpoint|checkpointSummaryReady|checkpointSummaryWave) != 0 {
+	flags, ferr := reader.ReadByte()
+	if ferr != nil || flags&^(checkpointSummaryHard|checkpointSummaryTruncate|checkpointSummaryCheckpoint|checkpointSummaryReady|checkpointSummaryWave) != 0 {
 		return checkpointGroupSummary{}, ErrCorrupt
 	}
 	group := checkpointGroupSummary{GroupID: previousGroup + delta}
 	s := &group.Summary
-	if s.LastIndex, err = readCanonicalUvarint(reader); err != nil {
+	s.LastIndex = readVar()
+	s.LastTerm = readVar()
+	if err != nil || (s.LastIndex == 0) != (s.LastTerm == 0) {
 		return checkpointGroupSummary{}, ErrCorrupt
 	}
-	if s.LastTerm, err = readCanonicalUvarint(reader); err != nil || (s.LastIndex == 0) != (s.LastTerm == 0) {
-		return checkpointGroupSummary{}, ErrCorrupt
-	}
-	if flags&checkpointSummaryHard != 0 {
-		if s.Hard.Term, err = readCanonicalUvarint(reader); err == nil {
-			s.Hard.Vote, err = readCanonicalUvarint(reader)
-		}
-		if err == nil {
-			s.Hard.Commit, err = readCanonicalUvarint(reader)
-		}
-	}
-	if err == nil && flags&checkpointSummaryTruncate != 0 {
-		if s.TruncateIndex, err = readCanonicalUvarint(reader); err == nil {
-			s.TruncateTerm, err = readCanonicalUvarint(reader)
-		}
-	}
-	if err == nil && flags&checkpointSummaryCheckpoint != 0 {
-		_, err = io.ReadFull(reader, s.Checkpoint.ID[:])
-		if err == nil {
-			s.Checkpoint.Index, err = readCanonicalUvarint(reader)
-		}
-		if err == nil {
-			s.Checkpoint.Term, err = readCanonicalUvarint(reader)
-		}
-	}
-	if err == nil && flags&checkpointSummaryReady != 0 {
-		if s.NodeIncarnation, err = readCanonicalUvarint(reader); err == nil {
-			s.ReadyID, err = readCanonicalUvarint(reader)
-		}
-		if err == nil {
-			_, err = io.ReadFull(reader, s.ReadyDigest[:])
-		}
-		if err == nil {
-			_, err = io.ReadFull(reader, s.ReadyWaveID[:])
-		}
-	}
-	if err == nil && flags&checkpointSummaryWave != 0 {
-		_, err = io.ReadFull(reader, s.LatestWaveID[:])
-		if err == nil {
-			_, err = io.ReadFull(reader, s.LatestWaveDigest[:])
-		}
-		if err == nil {
-			s.LatestWaveSequence, err = readCanonicalUvarint(reader)
-		}
-	}
+	readSummaryFields(s, flags, checkpointSummaryWave, true, readVar, readFixed)
 	if err != nil || (s.TruncateIndex == 0) != (s.TruncateTerm == 0) || flags&checkpointSummaryCheckpoint != 0 && (s.Checkpoint.ID == ([16]byte{}) || s.Checkpoint.Index == 0 || s.Checkpoint.Term == 0) || flags&checkpointSummaryReady != 0 && s.NodeIncarnation == 0 || flags&checkpointSummaryWave != 0 && (s.LatestWaveID == (WaveID{}) || s.LatestWaveDigest == ([32]byte{}) || s.LatestWaveSequence == 0) {
 		return checkpointGroupSummary{}, ErrCorrupt
 	}

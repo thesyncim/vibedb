@@ -155,38 +155,15 @@ func NewExecutionOwners(options ExecutionOptions) (*ExecutionOwners, error) {
 		recoveries []TransactionRecoverySource
 	}
 	metadata := make([]laneMetadata, count)
-	seen := make([]raftmember.GroupKey, 0, len(options.Members))
-	var seenIdx []int32
+	var seen openTable[raftmember.GroupKey, struct{}, groupKeyHasher]
 	if len(options.Members) > executionOwnerLinearCap {
-		capSize := 64
-		for capSize < len(options.Members)*2 {
-			capSize <<= 1
-		}
-		seenIdx = make([]int32, capSize)
+		seen.grow(len(options.Members) * 2)
 	}
 	for index, member := range options.Members {
-		if len(seenIdx) != 0 {
-			mask := uint64(len(seenIdx) - 1)
-			slot := hashGroupKey(member.Group) & mask
-			for {
-				entry := seenIdx[slot]
-				if entry == 0 {
-					seenIdx[slot] = int32(len(seen) + 1)
-					break
-				}
-				if seen[entry-1] == member.Group {
-					return nil, ErrInvalidOwner
-				}
-				slot = (slot + 1) & mask
-			}
-		} else {
-			for i := range seen {
-				if seen[i] == member.Group {
-					return nil, ErrInvalidOwner
-				}
-			}
+		if seen.has(member.Group) {
+			return nil, ErrInvalidOwner
 		}
-		seen = append(seen, member.Group)
+		seen.put(member.Group, struct{}{})
 		lane, err := options.Lanes.Lane(member.Group)
 		if err != nil {
 			return nil, ErrInvalidOwner
@@ -612,153 +589,94 @@ func (owners *ExecutionOwners) NotifyPeerDisconnect() {
 		owner.NotifyPeerDisconnect()
 	}
 }
-func (owners *ExecutionOwners) SubmitOwned(ctx context.Context, fence ServingFence, data []byte) (Result, error) {
-	owner, err := owners.owner(fence.Group)
+func routeErr(owners *ExecutionOwners, group raftmember.GroupKey, fn func(*Owner) error) error {
+	owner, err := owners.owner(group)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
-	return owner.SubmitOwned(ctx, fence, data)
+	return fn(owner)
 }
-func (owners *ExecutionOwners) SubmitOwnedAuthorized(
-	ctx context.Context,
-	fence ServingFence,
-	data []byte,
-	authorize ProposalAuthorization,
-) (Result, error) {
-	owner, err := owners.owner(fence.Group)
+
+func routeVal[R any](owners *ExecutionOwners, group raftmember.GroupKey, fn func(*Owner) (R, error)) (R, error) {
+	owner, err := owners.owner(group)
 	if err != nil {
-		return Result{}, err
+		var zero R
+		return zero, err
 	}
-	return owner.SubmitOwnedAuthorized(ctx, fence, data, authorize)
+	return fn(owner)
+}
+
+func routeLease[R, L any](owners *ExecutionOwners, group raftmember.GroupKey, fn func(*Owner) (R, L, error)) (R, L, error) {
+	owner, err := owners.owner(group)
+	if err != nil {
+		var zeroR R
+		var zeroL L
+		return zeroR, zeroL, err
+	}
+	return fn(owner)
+}
+
+func (owners *ExecutionOwners) SubmitOwned(ctx context.Context, fence ServingFence, data []byte) (Result, error) {
+	return routeVal(owners, fence.Group, func(o *Owner) (Result, error) { return o.SubmitOwned(ctx, fence, data) })
+}
+func (owners *ExecutionOwners) SubmitOwnedAuthorized(ctx context.Context, fence ServingFence, data []byte, authorize ProposalAuthorization) (Result, error) {
+	return routeVal(owners, fence.Group, func(o *Owner) (Result, error) { return o.SubmitOwnedAuthorized(ctx, fence, data, authorize) })
 }
 func (owners *ExecutionOwners) ApplyMembership(ctx context.Context, request MembershipRequest) error {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return err
-	}
-	return owner.ApplyMembership(ctx, request)
+	return routeErr(owners, request.Fence.Group, func(o *Owner) error { return o.ApplyMembership(ctx, request) })
 }
 func (owners *ExecutionOwners) ProposeOwnershipTransition(ctx context.Context, fence ServingFence, command []byte) error {
-	owner, err := owners.owner(fence.Group)
-	if err != nil {
-		return err
-	}
-	return owner.ProposeOwnershipTransition(ctx, fence, command)
+	return routeErr(owners, fence.Group, func(o *Owner) error { return o.ProposeOwnershipTransition(ctx, fence, command) })
 }
 func (owners *ExecutionOwners) ProposeSchemaTransition(ctx context.Context, fence ServingFence, command []byte) error {
-	owner, err := owners.owner(fence.Group)
-	if err != nil {
-		return err
-	}
-	return owner.ProposeSchemaTransition(ctx, fence, command)
+	return routeErr(owners, fence.Group, func(o *Owner) error { return o.ProposeSchemaTransition(ctx, fence, command) })
 }
-func (owners *ExecutionOwners) ObserveSchemaTransition(
-	ctx context.Context, group raftmember.GroupKey, command []byte,
-) (bool, error) {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return false, err
-	}
-	return owner.ObserveSchemaTransition(ctx, group, command)
+func (owners *ExecutionOwners) ObserveSchemaTransition(ctx context.Context, group raftmember.GroupKey, command []byte) (bool, error) {
+	return routeVal(owners, group, func(o *Owner) (bool, error) { return o.ObserveSchemaTransition(ctx, group, command) })
 }
 func (owners *ExecutionOwners) QuiesceSchemaGeneration(ctx context.Context, fence ServingFence, command []byte) error {
-	owner, err := owners.owner(fence.Group)
-	if err != nil {
-		return err
-	}
-	return owner.QuiesceSchemaGeneration(ctx, fence, command)
+	return routeErr(owners, fence.Group, func(o *Owner) error { return o.QuiesceSchemaGeneration(ctx, fence, command) })
 }
-func (owners *ExecutionOwners) QuiesceCommittedSchemaGeneration(
-	ctx context.Context, group raftmember.GroupKey, command []byte,
-) error {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return err
-	}
-	return owner.QuiesceCommittedSchemaGeneration(ctx, group, command)
+func (owners *ExecutionOwners) QuiesceCommittedSchemaGeneration(ctx context.Context, group raftmember.GroupKey, command []byte) error {
+	return routeErr(owners, group, func(o *Owner) error { return o.QuiesceCommittedSchemaGeneration(ctx, group, command) })
 }
-func (owners *ExecutionOwners) FenceCommittedSchemaGeneration(
-	ctx context.Context, group raftmember.GroupKey, command []byte,
-) error {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return err
-	}
-	return owner.FenceCommittedSchemaGeneration(ctx, group, command)
+func (owners *ExecutionOwners) FenceCommittedSchemaGeneration(ctx context.Context, group raftmember.GroupKey, command []byte) error {
+	return routeErr(owners, group, func(o *Owner) error { return o.FenceCommittedSchemaGeneration(ctx, group, command) })
 }
-func (owners *ExecutionOwners) InstallSchemaGeneration(
-	ctx context.Context, group raftmember.GroupKey,
-	database *sqldriver.Database, apply *sqldriver.ReplicatedApply,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-) error {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return err
-	}
-	return owner.InstallSchemaGeneration(
-		ctx, group, database, apply, expectedSQL, expectedApply,
-	)
+func (owners *ExecutionOwners) InstallSchemaGeneration(ctx context.Context, group raftmember.GroupKey, database *sqldriver.Database, apply *sqldriver.ReplicatedApply, expectedSQL sqldriver.ReplicatedShardStoreIdentity, expectedApply sqldriver.ReplicatedApplyIdentity) error {
+	return routeErr(owners, group, func(o *Owner) error {
+		return o.InstallSchemaGeneration(ctx, group, database, apply, expectedSQL, expectedApply)
+	})
 }
 func (owners *ExecutionOwners) RetireReplicaSource(ctx context.Context, request ReplicaRetirementRequest) error {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return err
-	}
-	return owner.RetireReplicaSource(ctx, request)
+	return routeErr(owners, request.Fence.Group, func(o *Owner) error { return o.RetireReplicaSource(ctx, request) })
 }
 func (owners *ExecutionOwners) ObserveReplica(ctx context.Context, group raftmember.GroupKey, target uint64) (ReplicaObservation, error) {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return ReplicaObservation{}, err
-	}
-	return owner.ObserveReplica(ctx, group, target)
+	return routeVal(owners, group, func(o *Owner) (ReplicaObservation, error) { return o.ObserveReplica(ctx, group, target) })
 }
-func (owners *ExecutionOwners) ObserveReplicaHealth(
-	ctx context.Context, group raftmember.GroupKey, target uint64,
-) (ReplicaHealthObservation, error) {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return ReplicaHealthObservation{}, err
-	}
-	return owner.ObserveReplicaHealth(ctx, group, target)
+func (owners *ExecutionOwners) ObserveReplicaHealth(ctx context.Context, group raftmember.GroupKey, target uint64) (ReplicaHealthObservation, error) {
+	return routeVal(owners, group, func(o *Owner) (ReplicaHealthObservation, error) { return o.ObserveReplicaHealth(ctx, group, target) })
 }
 func (owners *ExecutionOwners) ReadPoint(ctx context.Context, request PointReadRequest) (PointReadResult, PointReadLease, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return PointReadResult{}, nil, err
-	}
-	return owner.ReadPoint(ctx, request)
+	return routeLease(owners, request.Fence.Group, func(o *Owner) (PointReadResult, PointReadLease, error) { return o.ReadPoint(ctx, request) })
 }
 func (owners *ExecutionOwners) ReadTransaction(ctx context.Context, request TransactionReadRequest) (TransactionReadResult, TransactionReadLease, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return TransactionReadResult{}, nil, err
-	}
-	return owner.ReadTransaction(ctx, request)
+	return routeLease(owners, request.Fence.Group, func(o *Owner) (TransactionReadResult, TransactionReadLease, error) {
+		return o.ReadTransaction(ctx, request)
+	})
 }
 func (owners *ExecutionOwners) ReadRequestLedger(ctx context.Context, request RequestLedgerReadRequest) (RequestLedgerReadResult, RequestLedgerReadLease, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return RequestLedgerReadResult{}, nil, err
-	}
-	return owner.ReadRequestLedger(ctx, request)
+	return routeLease(owners, request.Fence.Group, func(o *Owner) (RequestLedgerReadResult, RequestLedgerReadLease, error) {
+		return o.ReadRequestLedger(ctx, request)
+	})
 }
 func (owners *ExecutionOwners) ReadExecutionPin(ctx context.Context, request ExecutionPinReadRequest) (ExecutionPinReadResult, ExecutionPinReadLease, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return ExecutionPinReadResult{}, nil, err
-	}
-	return owner.ReadExecutionPin(ctx, request)
+	return routeLease(owners, request.Fence.Group, func(o *Owner) (ExecutionPinReadResult, ExecutionPinReadLease, error) {
+		return o.ReadExecutionPin(ctx, request)
+	})
 }
-func (owners *ExecutionOwners) ReadLinearizableSnapshot(ctx context.Context,
-	request LinearizableSnapshotRequest,
-) (*LinearizableSnapshotCut, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return nil, err
-	}
-	return owner.ReadLinearizableSnapshot(ctx, request)
+func (owners *ExecutionOwners) ReadLinearizableSnapshot(ctx context.Context, request LinearizableSnapshotRequest) (*LinearizableSnapshotCut, error) {
+	return routeVal(owners, request.Fence.Group, func(o *Owner) (*LinearizableSnapshotCut, error) { return o.ReadLinearizableSnapshot(ctx, request) })
 }
 func (owners *ExecutionOwners) Started() <-chan struct{} {
 	if owners == nil {
