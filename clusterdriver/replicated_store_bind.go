@@ -1,0 +1,253 @@
+package clusterdriver
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+// BindReplicatedShardStore permanently converts one opened, prepared local
+// shard root into replicated mode.
+func (d *Database) BindReplicatedShardStore(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+) (ReplicatedShardStoreIdentity, error) {
+	return d.bindReplicatedShardStore(binding, userTable, nil)
+}
+
+// BindReplicatedShardStoreStorageIdentity is the topology-preparation form of
+// BindReplicatedShardStore.
+func (d *Database) BindReplicatedShardStoreStorageIdentity(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	userStorage string,
+) (ReplicatedShardStoreIdentity, error) {
+	if err := validateStorageIdentity(userStorage); err != nil {
+		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
+			"%w: user storage identity: %v", ErrReplicatedShardStoreProfile, err,
+		)
+	}
+	return d.bindReplicatedShardStoreCore(binding, userTable, nil, nil, strings.Clone(userStorage), false, nil)
+}
+
+// BindReplicatedShardStoreBundle permanently binds one base JSON table and a
+// dense list of independently stored global-index relations to one replicated
+// shard group.
+func (d *Database) BindReplicatedShardStoreBundle(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+) (ReplicatedShardStoreIdentity, error) {
+	return d.bindReplicatedShardStoreBundle(binding, userTable, globalIndexes, nil)
+}
+
+// BindReplicatedShardStoreBundleIdentity provisions a complete bundle using the
+// retained identity of every relation.
+func (d *Database) BindReplicatedShardStoreBundleIdentity(
+	expected ReplicatedShardStoreIdentity,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+) (ReplicatedShardStoreIdentity, error) {
+	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
+		return ReplicatedShardStoreIdentity{}, err
+	}
+	if !replicatedBundleProvisioningMatches(expected, globalIndexes) {
+		return ReplicatedShardStoreIdentity{}, ErrReplicatedShardStoreIdentityMismatch
+	}
+	expected = ownedReplicatedShardStoreIdentity(expected)
+	return d.bindReplicatedShardStoreBundleExact(
+		expected.Binding, expected.UserTable, globalIndexes, &expected, nil,
+	)
+}
+
+func (d *Database) bindReplicatedShardStoreBundle(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+	persist func(*database) (bool, error),
+) (ReplicatedShardStoreIdentity, error) {
+	return d.bindReplicatedShardStoreCore(binding, userTable, globalIndexes, nil, "", true, persist)
+}
+
+func (d *Database) bindReplicatedShardStoreBundleExact(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+	expected *ReplicatedShardStoreIdentity,
+	persist func(*database) (bool, error),
+) (ReplicatedShardStoreIdentity, error) {
+	return d.bindReplicatedShardStoreCore(binding, userTable, globalIndexes, expected, "", true, persist)
+}
+
+func (d *Database) bindReplicatedShardStoreCore(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+	expected *ReplicatedShardStoreIdentity,
+	reservedUserStorage string,
+	isBundle bool,
+	persist func(*database) (bool, error),
+) (ReplicatedShardStoreIdentity, error) {
+	if d == nil || d.connector == nil {
+		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
+	}
+	adapter := &bindHostAdapter{
+		d:       d,
+		persist: persist,
+		origs:   make(map[string]*table, len(globalIndexes)+1),
+	}
+	var exp *replstore.StoreIdentity
+	if expected != nil {
+		v := toRSIdentity(*expected)
+		exp = &v
+	}
+	id, err := replstore.BindCore(
+		adapter, toRSBinding(binding), userTable, toRSGlobals(globalIndexes),
+		exp, reservedUserStorage, isBundle, persist != nil,
+	)
+	if err != nil {
+		if errors.Is(err, ErrShardStoreUnbound) || errors.Is(err, ErrReplicatedShardStoreIdentityMismatch) {
+			if adapter.core != nil && adapter.core.catalog.getShardStore() == nil && errors.Is(err, ErrShardStoreUnbound) {
+				bindLabel := "replicated"
+				if isBundle {
+					bindLabel = "replicated bundle"
+				}
+				return ReplicatedShardStoreIdentity{}, &ShardStoreError{
+					Op: "bind " + bindLabel, Path: adapter.core.path, Err: ErrShardStoreUnbound,
+				}
+			}
+			if adapter.core != nil && errors.Is(err, ErrReplicatedShardStoreIdentityMismatch) {
+				if local := adapter.core.catalog.getShardStore(); local != nil &&
+					(string(local.Distribution) != binding.Distribution ||
+						string(local.Shard) != binding.Shard ||
+						uint64(local.AllocationGeneration) != binding.AllocationGeneration) {
+					bindLabel := "replicated"
+					if isBundle {
+						bindLabel = "replicated bundle"
+					}
+					return ReplicatedShardStoreIdentity{}, &ShardStoreError{
+						Op: "bind " + bindLabel, Path: adapter.core.path,
+						Expected: ShardStoreBinding{
+							Distribution:         replstore.DistributionName(binding.Distribution),
+							Shard:                replstore.ShardID(binding.Shard),
+							AllocationGeneration: replstore.ShardAllocationGeneration(binding.AllocationGeneration),
+						},
+						Actual: *local, Err: ErrReplicatedShardStoreIdentityMismatch,
+					}
+				}
+			}
+		}
+		if id.IsZero() {
+			return ReplicatedShardStoreIdentity{}, err
+		}
+		return fromRSIdentity(id), err
+	}
+	return fromRSIdentity(id), nil
+}
+
+func (d *database) validateReservedReplicatedBundleLocked(
+	expected ReplicatedShardStoreIdentity,
+	sidecars ReplicatedShardStoreSidecarProfile,
+	logID [16]byte,
+) error {
+	if expected.LogID != logID || expected.Sidecars != sidecars ||
+		!slices.Equal(expected.UserPrimaryKeys, d.tables.get(expected.UserTable).meta.primaryKeyPaths()) {
+		return ErrReplicatedShardStoreIdentityMismatch
+	}
+	for i, relation := range expected.Relations {
+		t := d.tables.get(relation.Table)
+		sealedOptions := t.durableOptions()
+		sealedOptions.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
+		sealedOptions.PortableSealedCapacity = true
+		sealedOptions.MaxBatchDocuments = replicatedMaxDistinctMutations
+		sealedOptions.MaxBatchBytes = replicatedMaxBatchBytes
+		normalized, err := durable.NormalizeOptions(sealedOptions)
+		if err != nil {
+			return fmt.Errorf("%w: relation options: %v", ErrReplicatedShardStoreProfile, err)
+		}
+		limits := ReplicatedShardStoreLimits{
+			MaxKeyBytes: normalized.MaxKeyBytes, MaxDocumentBytes: normalized.MaxDocumentBytes,
+			MaxBatchDocuments: normalized.MaxBatchDocuments, MaxBatchBytes: normalized.MaxBatchBytes,
+		}
+		profile := t.meta
+		for _, n := range profile.CheckNames {
+			if strings.HasPrefix(n, ReplicatedTriggerPrefix) {
+				profile = profile.clone()
+				if err := profile.bindReplicatedTriggers(); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if relation.Limits != limits || relation.SchemaDigest != profile.replicatedDigest() ||
+			relation.Columnar != t.meta.Columnar ||
+			i == 0 && relation.LocalIndexDigest != replicatedLocalIndexDigest(t.meta.Indexes) {
+			return ErrReplicatedShardStoreIdentityMismatch
+		}
+		for prior := 0; prior < i; prior++ {
+			if expected.Relations[prior].Storage == relation.Storage {
+				return fmt.Errorf("%w: duplicate reserved relation storage", ErrReplicatedShardStoreIdentityMismatch)
+			}
+		}
+		path := filepath.Join(d.dataDir, relation.Storage+".vjc")
+		if d.storagePathInUseLocked(path) {
+			return fmt.Errorf("%w: reserved relation storage is in use", ErrReplicatedShardStoreIdentityMismatch)
+		}
+		for _, candidate := range [...]string{path, durable.RecoveryJournalPath(path)} {
+			if _, err := os.Lstat(candidate); err == nil || !os.IsNotExist(err) {
+				return errors.Join(ErrReplicatedShardStoreIdentityMismatch, err)
+			}
+		}
+	}
+	return nil
+}
+
+func replicatedBundleProvisioningMatches(
+	identity ReplicatedShardStoreIdentity,
+	globalIndexes []ReplicatedGlobalIndexRelation,
+) bool {
+	return replstore.BundleProvisioningMatches(toRSIdentity(identity), toRSGlobals(globalIndexes))
+}
+
+func (d *Database) bindReplicatedShardStore(
+	binding ReplicatedShardStoreBinding,
+	userTable string,
+	persist func(*database) (bool, error),
+) (ReplicatedShardStoreIdentity, error) {
+	return d.bindReplicatedShardStoreCore(binding, userTable, nil, nil, "", false, persist)
+}
+
+func validateReplicatedTableCatalogProfile(name string, t *table) error {
+	if t == nil || t.meta == nil || !t.replicatedSchemaMatches() ||
+		t.meta.Storage == "" {
+		return fmt.Errorf(
+			"%w: table %q catalog metadata must match its schema and have an explicit storage identity",
+			ErrReplicatedShardStoreProfile, name,
+		)
+	}
+	if err := t.meta.validateReplicatedTriggers(); err != nil {
+		return err
+	}
+	if err := validateReplicatedPrimaryKeyPointers(t.meta.primaryKeyPaths()); err != nil {
+		return fmt.Errorf(
+			"%w: table %q has an invalid primary key", ErrReplicatedShardStoreProfile, name,
+		)
+	}
+	normalized, err := durable.NormalizeOptions(t.durableOptions())
+	if err != nil {
+		return fmt.Errorf("%w: table %q options: %v", ErrReplicatedShardStoreProfile, name, err)
+	}
+	limits := ReplicatedShardStoreLimits{
+		MaxKeyBytes: normalized.MaxKeyBytes, MaxDocumentBytes: normalized.MaxDocumentBytes,
+		MaxBatchDocuments: normalized.MaxBatchDocuments, MaxBatchBytes: normalized.MaxBatchBytes,
+	}
+	if err := validateReplicatedShardStoreLimits(limits); err != nil {
+		return fmt.Errorf("%w: table %q limits: %v", ErrReplicatedShardStoreProfile, name, err)
+	}
+	return nil
+}
