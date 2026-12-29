@@ -136,54 +136,7 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 		*cp = compiledPredicate{kind: predCorrelationKnown, col: -1, slot: int(p.slot)}
 		return cp, nil
 	case predIn:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		lits := c.lits.alloc(len(p.values))[:0]
-		for _, value := range p.values {
-			lit, err := c.makeLiteral(value)
-			if err != nil {
-				return nil, err
-			}
-			lits = append(lits, classifyLiteral(lit))
-		}
-		if p.sem != semanticDefault {
-			slices.SortStableFunc(lits, func(a, b scalar) int { return compareSemantic(p.sem, a, b) })
-			lits = slices.CompactFunc(lits, func(a, b scalar) bool { return compareSemantic(p.sem, a, b) == 0 })
-			cp := c.nodes.one()
-			*cp = compiledPredicate{kind: predIn, sem: p.sem, col: col, op: Eq, lits: lits}
-			return cp, nil
-		}
-		slices.SortStableFunc(lits, compareScalar)
-		lits = slices.CompactFunc(lits, func(a, b scalar) bool { return compareScalar(a, b) == 0 })
-		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: predIn, col: col, op: Eq, lits: lits}
-		// One alternative without a scalar needle makes the whole membership
-		// unindexable: the index could then answer only part of the set, and a
-		// partial candidate mask is not a sound superset of the rows In accepts.
-		needles := c.idxs.alloc(len(lits))[:0]
-		for _, lit := range lits {
-			raw, ok := c.eqNeedle(lit)
-			if !ok {
-				needles = nil
-				break
-			}
-			idx, err := c.buildNeedleIndex(raw)
-			if err != nil {
-				return nil, err
-			}
-			needles = append(needles, idx)
-		}
-		cp.needles = needles
-		// The Segment posting layer addresses one top-level field, so a
-		// membership prunes there only when every alternative has a needle and
-		// the path is that narrow shape. Declared table indexes are matched
-		// later, against the snapshot's own catalog.
-		if len(needles) == len(lits) && len(lits) > 0 && reg.paths[col].single {
-			cp.probe = postProbe{kind: postIn, path: reg.paths[col].name}
-		}
-		return cp, nil
+		return c.compileInPredicate(p, reg)
 	case predLike:
 		col, err := c.addPath(reg, p.path)
 		if err != nil {
@@ -361,6 +314,57 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 	default:
 		return nil, fmt.Errorf("query: invalid predicate")
 	}
+}
+
+func (c *compiler) compileInPredicate(p Predicate, reg *pathRegistry) (*compiledPredicate, error) {
+	col, err := c.addPath(reg, p.path)
+	if err != nil {
+		return nil, err
+	}
+	lits := c.lits.alloc(len(p.values))[:0]
+	for _, value := range p.values {
+		lit, err := c.makeLiteral(value)
+		if err != nil {
+			return nil, err
+		}
+		lits = append(lits, classifyLiteral(lit))
+	}
+	if p.sem != semanticDefault {
+		slices.SortStableFunc(lits, func(a, b scalar) int { return compareSemantic(p.sem, a, b) })
+		lits = slices.CompactFunc(lits, func(a, b scalar) bool { return compareSemantic(p.sem, a, b) == 0 })
+		cp := c.nodes.one()
+		*cp = compiledPredicate{kind: predIn, sem: p.sem, col: col, op: Eq, lits: lits}
+		return cp, nil
+	}
+	slices.SortStableFunc(lits, compareScalar)
+	lits = slices.CompactFunc(lits, func(a, b scalar) bool { return compareScalar(a, b) == 0 })
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: predIn, col: col, op: Eq, lits: lits}
+	// One alternative without a scalar needle makes the whole membership
+	// unindexable: the index could then answer only part of the set, and a
+	// partial candidate mask is not a sound superset of the rows In accepts.
+	needles := c.idxs.alloc(len(lits))[:0]
+	for _, lit := range lits {
+		raw, ok := c.eqNeedle(lit)
+		if !ok {
+			needles = nil
+			break
+		}
+		idx, err := c.buildNeedleIndex(raw)
+		if err != nil {
+			return nil, err
+		}
+		needles = append(needles, idx)
+	}
+	cp.needles = needles
+	// The Segment posting layer addresses one top-level field, so a
+	// membership prunes there only when every alternative has a needle and
+	// the path is that narrow shape. Declared table indexes are matched
+	// later, against the snapshot's own catalog.
+	if len(needles) == len(lits) && len(lits) > 0 && reg.paths[col].single {
+		cp.probe = postProbe{kind: postIn, path: reg.paths[col].name}
+	}
+	return cp, nil
 }
 
 const maxIndexedContainmentLeaves = 64
