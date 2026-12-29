@@ -209,6 +209,106 @@ func TestColumnarDynamicTopKParityAndZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestColumnarDynamicTopKNoNullAndAllNullAndKChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "topk_dyn.vdb")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "val", Type: columnbatch.TypeInt64},
+		{Name: "score", Type: columnbatch.TypeFloat64},
+		{Name: "allnull", Type: columnbatch.TypeInt64},
+	}
+	tbl, err := durable.Create(f, durable.Options{ColumnarCols: specs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+
+	const rows = 4096
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	for start := 0; start < rows; start += 512 {
+		n := min(512, rows-start)
+		keys := make([][]byte, n)
+		b.ResetSchema(specs...)
+		for i := range n {
+			id := start + i
+			var k [8]byte
+			binary.BigEndian.PutUint64(k[:], uint64(id))
+			keys[i] = k[:]
+			b.Cols[0].AppendInt64(int64(id))
+			v := int64(((id * 17) % 100) - 50) // heavy ties + negatives
+			b.Cols[1].AppendInt64(v)
+			b.Cols[2].AppendFloat64(float64(v) * 0.5)
+			b.Cols[3].AppendNull()
+		}
+		b.Rows = n
+		if err := tbl.PutColumnarBatch(keys, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tbl.SealWideColumnar([]int{0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	schema := &query.ColumnarSchema{
+		Columns: []string{"id", "val", "score", "allnull"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeInt64},
+	}
+	src := query.FromFileColumnar(snap, schema)
+
+	var e query.Exec
+	defer e.Release()
+	e.Options.Workers = 1
+
+	// Verify DESC/ASC tie-breaking (lowest row id wins ties) and K switching.
+	for _, tc := range []struct {
+		sql     string
+		wantCnt int
+		wantID0 int64
+		wantAll bool
+	}{
+		{`SELECT id, val FROM t ORDER BY val DESC LIMIT 5`, 5, 47, false},
+		{`SELECT id, val FROM t ORDER BY val DESC LIMIT 20`, 20, 47, false},
+		{`SELECT id, val FROM t ORDER BY val ASC LIMIT 5`, 5, 0, false},
+		{`SELECT id, score FROM t ORDER BY score DESC LIMIT 5`, 5, 47, false},
+		{`SELECT id, score FROM t ORDER BY score ASC LIMIT 5`, 5, 0, false},
+		{`SELECT id, allnull FROM t ORDER BY allnull DESC NULLS LAST LIMIT 5`, 5, 0, true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := query.PrepareStatement(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stmt.RunInto(&e, src, nil); err != nil {
+				t.Fatal(err)
+			}
+			if e.Result.RowCount != tc.wantCnt {
+				t.Fatalf("RowCount=%d want=%d", e.Result.RowCount, tc.wantCnt)
+			}
+			id0, _ := e.Result.Columns[0].Cells[0].Int64()
+			if id0 != tc.wantID0 {
+				t.Fatalf("id0=%d want=%d", id0, tc.wantID0)
+			}
+			if tc.wantAll {
+				for r := range e.Result.RowCount {
+					if !e.Result.Columns[1].Cells[r].IsNull() {
+						t.Fatalf("row %d expected NULL", r)
+					}
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkColumnarDynamicTopK20k(b *testing.B) {
 	for _, clustered := range []bool{false, true} {
 		label := "random"

@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -12,11 +13,47 @@ import (
 )
 
 const (
-	vcsbCacheSlots    = 8
-	vcsbCacheMaxRows  = 262144
-	vcsbPipeCacheMax  = 64
-	vcsbDenseGroupCap = 1024
+	vcsbCacheSlots      = 8
+	vcsbCacheMaxRows    = 262144
+	vcsbPipeCacheMax    = 64
+	vcsbDenseGroupCap   = 1024
+	vcsbMorselRows      = 4096
+	vcsbAdaptiveMinRows = 65536
 )
+
+type vcsbOffHeapBuf struct {
+	slice *exprjit.OffHeapInt64Slice
+	refs  atomic.Int64
+}
+
+func newVCSBOffHeapBuf(s *exprjit.OffHeapInt64Slice) *vcsbOffHeapBuf {
+	b := &vcsbOffHeapBuf{slice: s}
+	b.refs.Store(1)
+	return b
+}
+
+func (b *vcsbOffHeapBuf) retain() {
+	if b != nil {
+		b.refs.Add(1)
+	}
+}
+
+func (b *vcsbOffHeapBuf) release() {
+	if b != nil && b.refs.Add(-1) == 0 && b.slice != nil {
+		b.slice.Release()
+	}
+}
+
+type vcsbEntryCol struct {
+	physCol       int
+	offHeap       *vcsbOffHeapBuf
+	heapVals      []int64 // lazily populated only for non-refcounted lookupVCSBCachedCols callers
+	nulls         []uint64
+	hasNulls      bool
+	safeSum       bool
+	zoneMaps      []exprjit.ZoneMap
+	morselAllNull []bool
+}
 
 type vcsbCachedCol struct {
 	physCol  int
@@ -32,7 +69,7 @@ type vcsbSnapCacheEntry struct {
 	rows     uint64
 	batches  uint64
 	peakRows int
-	cols     []vcsbCachedCol
+	cols     []vcsbEntryCol
 	badCols  uint64
 }
 
@@ -42,16 +79,40 @@ var vcsbColCache struct {
 	entries [vcsbCacheSlots]*vcsbSnapCacheEntry
 }
 
-func (e *vcsbSnapCacheEntry) findCol(physCol int) (vcsbCachedCol, bool, bool) {
+func (e *vcsbSnapCacheEntry) findEntryCol(physCol int) (vcsbEntryCol, bool, bool) {
 	for i := range e.cols {
 		if e.cols[i].physCol == physCol {
 			return e.cols[i], true, false
 		}
 	}
 	if physCol >= 0 && physCol < 64 && e.badCols&(uint64(1)<<uint(physCol)) != 0 {
-		return vcsbCachedCol{}, false, true
+		return vcsbEntryCol{}, false, true
 	}
-	return vcsbCachedCol{}, false, false
+	return vcsbEntryCol{}, false, false
+}
+
+func releaseUnsharedOffHeap(old, next *vcsbSnapCacheEntry) {
+	if old == nil {
+		return
+	}
+	for i := range old.cols {
+		buf := old.cols[i].offHeap
+		if buf == nil {
+			continue
+		}
+		shared := false
+		if next != nil {
+			for j := range next.cols {
+				if next.cols[j].offHeap == buf {
+					shared = true
+					break
+				}
+			}
+		}
+		if !shared {
+			buf.release()
+		}
+	}
 }
 
 func findVCSBCacheEntryLocked(router *storeio.ResidentPrimaryRouter, gen, rows uint64) int {
@@ -76,6 +137,7 @@ func markVCSBBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, bad
 		vcsbColCache.mu.Unlock()
 		return
 	}
+	evicted := vcsbColCache.entries[vcsbColCache.nextIdx]
 	vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{
 		router:  router,
 		gen:     gen,
@@ -84,6 +146,7 @@ func markVCSBBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, bad
 	}
 	vcsbColCache.nextIdx = (vcsbColCache.nextIdx + 1) % vcsbCacheSlots
 	vcsbColCache.mu.Unlock()
+	releaseUnsharedOffHeap(evicted, nil)
 }
 
 func copyVCSBColChunk(dst []int64, nulls *[]uint64, hasNulls *bool, col *columnbatch.Column, off, totalRows int) bool {
@@ -107,18 +170,54 @@ func copyVCSBColChunk(dst []int64, nulls *[]uint64, hasNulls *bool, col *columnb
 	return true
 }
 
-func vcsbInt64SliceSafeSum(vals []int64) bool {
+func vcsbAnalyzeInt64(vals []int64, nulls []uint64, hasNulls bool) (safeSum bool, zms []exprjit.ZoneMap, allNull []bool) {
 	var posSat, negSat uint64
-	for _, v := range vals {
-		mask := uint64(v >> 63)
-		uv := uint64(v)
-		posSat += uv &^ mask
-		negSat += (0 - uv) & mask
-		if int64(posSat|negSat) < 0 {
-			return false
-		}
+	safeSum = true
+	n := len(vals)
+	nMorsels := (n + vcsbMorselRows - 1) / vcsbMorselRows
+	if nMorsels > 0 {
+		zms = make([]exprjit.ZoneMap, nMorsels)
+		allNull = make([]bool, nMorsels)
 	}
-	return true
+	for m := range nMorsels {
+		start := m * vcsbMorselRows
+		end := min(start+vcsbMorselRows, n)
+		var mn, mx int64
+		mHasNull := false
+		mHasVal := false
+		for i := start; i < end; i++ {
+			if hasNulls && (nulls[i>>6]&(uint64(1)<<uint(i&63))) != 0 {
+				mHasNull = true
+				continue
+			}
+			v := vals[i]
+			if safeSum {
+				mask := uint64(v >> 63)
+				uv := uint64(v)
+				posSat += uv &^ mask
+				negSat += (0 - uv) & mask
+				if int64(posSat|negSat) < 0 {
+					safeSum = false
+				}
+			}
+			if !mHasVal {
+				mn, mx, mHasVal = v, v, true
+			} else {
+				if v < mn {
+					mn = v
+				}
+				if v > mx {
+					mx = v
+				}
+			}
+		}
+		if !mHasVal {
+			allNull[m] = true
+			continue
+		}
+		zms[m].Cols = []exprjit.ColRange{{Min: mn, Max: mx, HasNulls: mHasNull}}
+	}
+	return safeSum, zms, allNull
 }
 
 func vcsbSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRouter, uint64, uint64, bool) {
@@ -137,7 +236,7 @@ func vcsbSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRoute
 	return router, gen, rows, true
 }
 
-func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b vcsbCachedCol, batches uint64, peakRows int, ok bool) {
+func acquireVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b vcsbEntryCol, batches uint64, peakRows int, ok bool) {
 	router, gen, rows, eligible := vcsbSnapshotCacheKey(snap)
 	if !eligible {
 		return a, b, 0, 0, false
@@ -149,26 +248,98 @@ func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b vcsbCach
 	}
 	if ent != nil {
 		var hitA, badA, hitB, badB bool
-		a, hitA, badA = ent.findCol(colA)
+		a, hitA, badA = ent.findEntryCol(colA)
 		if colB >= 0 && colB != colA {
-			b, hitB, badB = ent.findCol(colB)
+			b, hitB, badB = ent.findEntryCol(colB)
 		} else {
 			b, hitB = a, hitA
 		}
 		batches, peakRows = ent.batches, ent.peakRows
-		vcsbColCache.mu.RUnlock()
 		if badA || badB {
+			vcsbColCache.mu.RUnlock()
 			return a, b, 0, 0, false
 		}
 		if hitA && hitB {
+			a.offHeap.retain()
+			if colB >= 0 && colB != colA {
+				b.offHeap.retain()
+			}
+			vcsbColCache.mu.RUnlock()
 			return a, b, batches, peakRows, true
 		}
-	} else {
-		vcsbColCache.mu.RUnlock()
 	}
+	vcsbColCache.mu.RUnlock()
 
-	// Build missing column(s) in a single VCSB scan.
 	return buildVCSBCachedCols(snap, router, gen, rows, colA, colB)
+}
+
+func ensureVCSBEntryHeapVals(router *storeio.ResidentPrimaryRouter, gen, rows uint64, col *vcsbEntryCol) []int64 {
+	if col.heapVals != nil {
+		return col.heapVals
+	}
+	vcsbColCache.mu.Lock()
+	defer vcsbColCache.mu.Unlock()
+	if i := findVCSBCacheEntryLocked(router, gen, rows); i >= 0 {
+		ent := vcsbColCache.entries[i]
+		for j := range ent.cols {
+			if ent.cols[j].physCol == col.physCol {
+				if ent.cols[j].heapVals == nil {
+					src := ent.cols[j].offHeap.slice.Data()
+					hv := make([]int64, len(src))
+					copy(hv, src)
+					nextCols := append([]vcsbEntryCol(nil), ent.cols...)
+					nextCols[j].heapVals = hv
+					next := *ent
+					next.cols = nextCols
+					vcsbColCache.entries[i] = &next
+					return hv
+				}
+				return ent.cols[j].heapVals
+			}
+		}
+	}
+	src := col.offHeap.slice.Data()
+	hv := make([]int64, len(src))
+	copy(hv, src)
+	return hv
+}
+
+// lookupVCSBCachedCols preserves the GC-managed slice contract for external
+// callers (file_columnar_group_result.go) while backing the cache off-heap.
+func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b vcsbCachedCol, batches uint64, peakRows int, ok bool) {
+	router, gen, rows, eligible := vcsbSnapshotCacheKey(snap)
+	if !eligible {
+		return a, b, 0, 0, false
+	}
+	ea, eb, batches, peakRows, hit := acquireVCSBCachedCols(snap, colA, colB)
+	if !hit {
+		return a, b, 0, 0, false
+	}
+	defer func() {
+		ea.offHeap.release()
+		if colB >= 0 && colB != colA {
+			eb.offHeap.release()
+		}
+	}()
+	a = vcsbCachedCol{
+		physCol:  ea.physCol,
+		vals:     ensureVCSBEntryHeapVals(router, gen, rows, &ea),
+		nulls:    ea.nulls,
+		hasNulls: ea.hasNulls,
+		safeSum:  ea.safeSum,
+	}
+	if colB >= 0 && colB != colA {
+		b = vcsbCachedCol{
+			physCol:  eb.physCol,
+			vals:     ensureVCSBEntryHeapVals(router, gen, rows, &eb),
+			nulls:    eb.nulls,
+			hasNulls: eb.hasNulls,
+			safeSum:  eb.safeSum,
+		}
+	} else {
+		b = a
+	}
+	return a, b, batches, peakRows, true
 }
 
 func buildVCSBCachedCols(
@@ -176,7 +347,7 @@ func buildVCSBCachedCols(
 	router *storeio.ResidentPrimaryRouter,
 	gen, rows uint64,
 	colA, colB int,
-) (a, b vcsbCachedCol, batches uint64, peakRows int, ok bool) {
+) (a, b vcsbEntryCol, batches uint64, peakRows int, ok bool) {
 	n := int(rows)
 	needB := colB >= 0 && colB != colA
 	var proj [2]int
@@ -186,10 +357,29 @@ func buildVCSBCachedCols(
 		proj[1] = colB
 		projLen = 2
 	}
-	valsA := make([]int64, n)
+	valsASlice, err := exprjit.NewOffHeapInt64Slice(nil, n)
+	if err != nil {
+		return a, b, 0, 0, false
+	}
+	if err := valsASlice.SetLen(n); err != nil {
+		valsASlice.Release()
+		return a, b, 0, 0, false
+	}
+	valsA := valsASlice.Data()
+	var valsBSlice *exprjit.OffHeapInt64Slice
 	var valsB []int64
 	if needB {
-		valsB = make([]int64, n)
+		valsBSlice, err = exprjit.NewOffHeapInt64Slice(nil, n)
+		if err != nil {
+			valsASlice.Release()
+			return a, b, 0, 0, false
+		}
+		if err := valsBSlice.SetLen(n); err != nil {
+			valsASlice.Release()
+			valsBSlice.Release()
+			return a, b, 0, 0, false
+		}
+		valsB = valsBSlice.Data()
 	}
 	var nullsA, nullsB []uint64
 	var hasNullsA, hasNullsB bool
@@ -197,7 +387,7 @@ func buildVCSBCachedCols(
 	var batch columnbatch.Batch
 	bad := false
 	badCol := -1
-	err := snap.ScanColumnarInto(proj[:projLen], &batch, func(bt *columnbatch.Batch) error {
+	err = snap.ScanColumnarInto(proj[:projLen], &batch, func(bt *columnbatch.Batch) error {
 		if bt.Rows == 0 {
 			return nil
 		}
@@ -221,39 +411,68 @@ func buildVCSBCachedCols(
 		return nil
 	})
 	if err != nil || bad || off != n {
+		valsASlice.Release()
+		if valsBSlice != nil {
+			valsBSlice.Release()
+		}
 		if badCol >= 0 {
 			markVCSBBadCol(router, gen, rows, badCol)
 		}
 		return a, b, 0, 0, false
 	}
-	a = vcsbCachedCol{
-		physCol:  colA,
-		vals:     valsA,
-		nulls:    nullsA,
-		hasNulls: hasNullsA,
-		safeSum:  vcsbInt64SliceSafeSum(valsA),
+	safeA, zmA, allNullA := vcsbAnalyzeInt64(valsA, nullsA, hasNullsA)
+	a = vcsbEntryCol{
+		physCol:       colA,
+		offHeap:       newVCSBOffHeapBuf(valsASlice),
+		nulls:         nullsA,
+		hasNulls:      hasNullsA,
+		safeSum:       safeA,
+		zoneMaps:      zmA,
+		morselAllNull: allNullA,
 	}
 	if needB {
-		b = vcsbCachedCol{
-			physCol:  colB,
-			vals:     valsB,
-			nulls:    nullsB,
-			hasNulls: hasNullsB,
-			safeSum:  vcsbInt64SliceSafeSum(valsB),
+		safeB, zmB, allNullB := vcsbAnalyzeInt64(valsB, nullsB, hasNullsB)
+		b = vcsbEntryCol{
+			physCol:       colB,
+			offHeap:       newVCSBOffHeapBuf(valsBSlice),
+			nulls:         nullsB,
+			hasNulls:      hasNullsB,
+			safeSum:       safeB,
+			zoneMaps:      zmB,
+			morselAllNull: allNullB,
 		}
 	} else {
 		b = a
 	}
 
 	// Publish immutable entry (copy-on-write slice, deduplicated by physCol).
+	return publishVCSBCachedCols(router, gen, rows, batches, peakRows, a, b, needB)
+}
+
+func publishVCSBCachedCols(
+	router *storeio.ResidentPrimaryRouter,
+	gen, rows, batches uint64,
+	peakRows int,
+	a, b vcsbEntryCol,
+	needB bool,
+) (vcsbEntryCol, vcsbEntryCol, uint64, int, bool) {
+	// Retain one caller ref on returned buffers before releasing the lock.
+	var toRelease [2]*vcsbOffHeapBuf
+	var evicted *vcsbSnapCacheEntry
+	var replaced *vcsbSnapCacheEntry
 	vcsbColCache.mu.Lock()
 	targetIdx := findVCSBCacheEntryLocked(router, gen, rows)
 	if targetIdx < 0 {
-		cols := make([]vcsbCachedCol, 0, 2)
+		cols := make([]vcsbEntryCol, 0, 2)
 		cols = append(cols, a)
 		if needB {
 			cols = append(cols, b)
 		}
+		a.offHeap.retain()
+		if needB {
+			b.offHeap.retain()
+		}
+		evicted = vcsbColCache.entries[vcsbColCache.nextIdx]
 		vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{
 			router:   router,
 			gen:      gen,
@@ -264,28 +483,40 @@ func buildVCSBCachedCols(
 		}
 		vcsbColCache.nextIdx = (vcsbColCache.nextIdx + 1) % vcsbCacheSlots
 		vcsbColCache.mu.Unlock()
+		releaseUnsharedOffHeap(evicted, nil)
 		return a, b, batches, peakRows, true
 	}
 	cur := vcsbColCache.entries[targetIdx]
 	next := *cur
 	next.batches = batches
 	next.peakRows = peakRows
-	nextCols := append([]vcsbCachedCol(nil), cur.cols...)
-	addCol := func(c vcsbCachedCol) {
+	nextCols := append([]vcsbEntryCol(nil), cur.cols...)
+	addCol := func(c vcsbEntryCol, slot int) vcsbEntryCol {
 		for i := range nextCols {
 			if nextCols[i].physCol == c.physCol {
-				return
+				toRelease[slot] = c.offHeap
+				c = nextCols[i]
+				c.offHeap.retain()
+				return c
 			}
 		}
 		nextCols = append(nextCols, c)
+		c.offHeap.retain()
+		return c
 	}
-	addCol(a)
+	a = addCol(a, 0)
 	if needB {
-		addCol(b)
+		b = addCol(b, 1)
+	} else {
+		b = a
 	}
 	next.cols = nextCols
+	replaced = cur
 	vcsbColCache.entries[targetIdx] = &next
 	vcsbColCache.mu.Unlock()
+	releaseUnsharedOffHeap(replaced, &next)
+	toRelease[0].release()
+	toRelease[1].release()
 	return a, b, next.batches, next.peakRows, true
 }
 
@@ -298,12 +529,33 @@ type vcsbPipeKey struct {
 
 var (
 	vcsbJITCodeCache  = exprjit.NewCodeCache(exprjit.DefaultCodeCacheBytes)
-	vcsbPipeScratch   = sync.Pool{New: func() any { return exprjit.NewPipelineScratch(0, 0) }}
+	vcsbPipeScratch   = exprjit.NewOffHeapScratchPool(nil, 0, 0)
+	vcsbPipeFastSlot  atomic.Pointer[exprjit.PipelineScratch]
+	vcsbAdaptivePool  = exprjit.NewOffHeapMultiAggScratchPool(nil, 8192, exprjit.MaxAggs, 0)
 	vcsbPipelineCache struct {
 		mu sync.RWMutex
 		m  map[vcsbPipeKey]*exprjit.CompiledPipeline
 	}
 )
+
+func getVCSBPipeScratch() (*exprjit.PipelineScratch, error) {
+	if ps := vcsbPipeFastSlot.Swap(nil); ps != nil {
+		return ps, nil
+	}
+	return vcsbPipeScratch.Get()
+}
+
+func putVCSBPipeScratch(ps *exprjit.PipelineScratch) {
+	if ps == nil {
+		return
+	}
+	ps.EvalIn = exprjit.EvalInput{}
+	ps.EvalRes = exprjit.EvalResult{}
+	if vcsbPipeFastSlot.CompareAndSwap(nil, ps) {
+		return
+	}
+	vcsbPipeScratch.Put(ps)
+}
 
 func exprjitCmpOp(op Op) (exprjit.Op, bool) {
 	switch op {
@@ -434,6 +686,163 @@ func (p *plan) matchVCSBSimpleFilterAgg() (vcsbSimpleFilterAgg, bool) {
 	return out, true
 }
 
+func vcsbAllMorselsSkipped(col *vcsbEntryCol, op Op, lit int64) bool {
+	if len(col.zoneMaps) == 0 {
+		return false
+	}
+	for m, zm := range col.zoneMaps {
+		if col.morselAllNull[m] {
+			continue
+		}
+		if len(zm.Cols) == 0 {
+			return false
+		}
+		mn, mx := zm.Cols[0].Min, zm.Cols[0].Max
+		switch op {
+		case Eq:
+			if lit >= mn && lit <= mx {
+				return false
+			}
+		case Ne:
+			if mn != lit || mx != lit {
+				return false
+			}
+		case Lt:
+			if mn < lit {
+				return false
+			}
+		case Le:
+			if mn <= lit {
+				return false
+			}
+		case Gt:
+			if mx > lit {
+				return false
+			}
+		case Ge:
+			if mx >= lit {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func runVCSBAdaptiveFilterAgg(
+	spec vcsbSimpleFilterAgg,
+	fCol, vCol *vcsbEntryCol,
+	valIsFilter bool,
+) (res exprjit.EvalResult, stats exprjit.AdaptiveStats, ok bool) {
+	jOp, jOK := exprjitCmpOp(spec.op)
+	if !jOK {
+		return res, stats, false
+	}
+	fVals := fCol.offHeap.slice.Data()
+	in := exprjit.EvalInput{RowCount: len(fVals)}
+	in.Cols[0] = fVals
+	if fCol.hasNulls {
+		in.ColNulls[0] = fCol.nulls
+	}
+	filterProg := exprjit.Program{
+		NumCols: 1,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.ConstI64(spec.lit),
+			exprjit.Binary(jOp, 0, 1),
+		},
+		FilterNode: 2,
+		ValueNode:  -1,
+		Sink:       exprjit.SinkFilterIndices,
+	}
+	aggProg := exprjit.Program{
+		NumCols:    1,
+		FilterNode: -1,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkCount,
+	}
+	if spec.hasVal {
+		aggProg.Sink = exprjit.SinkSumI64
+		if valIsFilter {
+			aggProg.Nodes = []exprjit.Node{exprjit.ColRef(0)}
+			aggProg.ValueNode = 0
+		} else {
+			vVals := vCol.offHeap.slice.Data()
+			aggProg.NumCols = 2
+			aggProg.Nodes = []exprjit.Node{exprjit.ColRef(1)}
+			aggProg.ValueNode = 0
+			in.Cols[1] = vVals
+			if vCol.hasNulls {
+				in.ColNulls[1] = vCol.nulls
+			}
+		}
+	}
+	ae, err := exprjit.NewAdaptiveExecutor(exprjit.AdaptiveConfig{
+		Cache:              vcsbJITCodeCache,
+		ScratchPool:        vcsbAdaptivePool,
+		LateMatSelectivity: 0.10,
+		DenseMaxGroups:     vcsbDenseGroupCap,
+		MorselRows:         vcsbMorselRows,
+		ZoneMaps:           fCol.zoneMaps,
+	})
+	if err != nil {
+		return res, stats, false
+	}
+	defer func() { _ = ae.Close() }()
+	if err := ae.EvalFilterAgg(&filterProg, &aggProg, &in, &res); err != nil {
+		return res, stats, false
+	}
+	return res, ae.Stats(), true
+}
+
+func runVCSBAdaptiveGroupedAgg(
+	gCol, vCol *vcsbEntryCol,
+	hasSum bool,
+	denseMaxGroups int,
+) (out exprjit.AdaptiveGroupResult, stats exprjit.AdaptiveStats, err error) {
+	gVals := gCol.offHeap.slice.Data()
+	prog := exprjit.Program{
+		NumCols:    1,
+		GroupCol:   0,
+		FilterNode: -1,
+		ValueNode:  -1,
+		Sink:       exprjit.SinkGroupMultiAgg,
+		MaxGroups:  denseMaxGroups,
+		Aggs:       []exprjit.AggSpec{{Op: exprjit.AggCount, ValueNode: -1}},
+	}
+	in := exprjit.EvalInput{RowCount: len(gVals)}
+	in.Cols[0] = gVals
+	if gCol.hasNulls {
+		in.ColNulls[0] = gCol.nulls
+	}
+	if hasSum {
+		prog.NumCols = 2
+		prog.Nodes = []exprjit.Node{exprjit.ColRef(1)}
+		prog.Aggs = append(prog.Aggs, exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: 0})
+		in.Cols[1] = vCol.offHeap.slice.Data()
+		if vCol.hasNulls {
+			in.ColNulls[1] = vCol.nulls
+		}
+	}
+	ae, err := exprjit.NewAdaptiveExecutor(exprjit.AdaptiveConfig{
+		Cache:          vcsbJITCodeCache,
+		ScratchPool:    vcsbAdaptivePool,
+		DenseMaxGroups: denseMaxGroups,
+		MorselRows:     vcsbMorselRows,
+	})
+	if err != nil {
+		return out, stats, err
+	}
+	defer func() { _ = ae.Close() }()
+	var res exprjit.EvalResult
+	if err := ae.EvalGroupedMultiAgg(&prog, &in, &res, &out); err != nil {
+		return out, ae.Stats(), err
+	}
+	return out, ae.Stats(), nil
+}
+
 func (p *plan) tryRunFileColumnarFilterAggJIT(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -458,55 +867,96 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 		}
 		vPhys = projCols[vSlot]
 	}
-	fCol, vCol, batches, peakRows, hit := lookupVCSBCachedCols(snapshot, fPhys, vPhys)
+	fCol, vCol, batches, peakRows, hit := acquireVCSBCachedCols(snapshot, fPhys, vPhys)
 	if !hit {
 		return false, nil
 	}
+	releaseBoth := vPhys >= 0 && vPhys != fPhys
 	if spec.hasVal && (!vCol.safeSum || (spec.hasCountStar && vCol.hasNulls)) {
-		return false, nil
-	}
-	valIsFilter := spec.hasVal && vPhys == fPhys
-	key := vcsbPipeKey{
-		op:          spec.op,
-		lit:         spec.lit,
-		hasVal:      spec.hasVal,
-		valIsFilter: valIsFilter,
-	}
-	cp, ok := acquireVCSBAggPipeline(key)
-	if !ok {
-		return false, nil
-	}
-	pCols := exprjit.PipelineCols{RowCount: len(fCol.vals)}
-	pCols.Cols[0] = fCol.vals
-	if fCol.hasNulls {
-		pCols.ColNulls[0] = fCol.nulls
-	}
-	if spec.hasVal && !valIsFilter {
-		pCols.Cols[1] = vCol.vals
-		if vCol.hasNulls {
-			pCols.ColNulls[1] = vCol.nulls
+		fCol.offHeap.release()
+		if releaseBoth {
+			vCol.offHeap.release()
 		}
-	}
-	ps := vcsbPipeScratch.Get().(*exprjit.PipelineScratch)
-	pRes, err := cp.ExecInto(ps, &pCols, nil, nil)
-	vcsbPipeScratch.Put(ps)
-	if err != nil {
 		return false, nil
+	}
+	fVals := fCol.offHeap.slice.Data()
+	valIsFilter := spec.hasVal && vPhys == fPhys
+
+	var cnt, sumI64 int64
+	if vcsbAllMorselsSkipped(&fCol, spec.op, spec.lit) {
+		cnt, sumI64 = 0, 0
+	} else if len(fVals) >= vcsbAdaptiveMinRows {
+		if aRes, _, aOK := runVCSBAdaptiveFilterAgg(spec, &fCol, &vCol, valIsFilter); aOK {
+			cnt, sumI64 = int64(aRes.Count), aRes.Sum
+		} else {
+			fCol.offHeap.release()
+			if releaseBoth {
+				vCol.offHeap.release()
+			}
+			return false, nil
+		}
+	} else {
+		key := vcsbPipeKey{
+			op:          spec.op,
+			lit:         spec.lit,
+			hasVal:      spec.hasVal,
+			valIsFilter: valIsFilter,
+		}
+		cp, ok := acquireVCSBAggPipeline(key)
+		if !ok {
+			fCol.offHeap.release()
+			if releaseBoth {
+				vCol.offHeap.release()
+			}
+			return false, nil
+		}
+		pCols := exprjit.PipelineCols{RowCount: len(fVals)}
+		pCols.Cols[0] = fVals
+		if fCol.hasNulls {
+			pCols.ColNulls[0] = fCol.nulls
+		}
+		if spec.hasVal && !valIsFilter {
+			pCols.Cols[1] = vCol.offHeap.slice.Data()
+			if vCol.hasNulls {
+				pCols.ColNulls[1] = vCol.nulls
+			}
+		}
+		ps, err := getVCSBPipeScratch()
+		if err != nil {
+			fCol.offHeap.release()
+			if releaseBoth {
+				vCol.offHeap.release()
+			}
+			return false, nil
+		}
+		pRes, err := cp.ExecInto(ps, &pCols, nil, nil)
+		putVCSBPipeScratch(ps)
+		if err != nil {
+			fCol.offHeap.release()
+			if releaseBoth {
+				vCol.offHeap.release()
+			}
+			return false, nil
+		}
+		cnt, sumI64 = int64(pRes.Count), pRes.SumI64
+	}
+	fCol.offHeap.release()
+	if releaseBoth {
+		vCol.offHeap.release()
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
-	cnt := int64(pRes.Count)
 	for ci, pc := range p.columns {
 		st := &sc.aggs[ci]
 		st.count = cnt
 		if spec.hasVal && (pc.agg == aggSum || pc.agg == aggAvg) {
 			st.colType = columnbatch.TypeInt64
-			st.sumI64 = pRes.SumI64
+			st.sumI64 = sumI64
 		}
 	}
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
-	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(fCol.vals)), batches, peakRows)
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(fVals)), batches, peakRows)
 	return true, nil
 }
 

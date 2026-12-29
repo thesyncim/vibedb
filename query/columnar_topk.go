@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -25,25 +26,52 @@ const (
 )
 
 type columnarTopKCol struct {
-	typ      columnbatch.ColType
-	hasNulls bool
-	nulls    []uint64
-	ints     []int64
-	floats   []float64
-	bools    []uint64
-	byteOff  []uint32
-	byteLen  []uint32
+	typ       columnbatch.ColType
+	hasNulls  bool
+	nulls     []uint64
+	intsOff   *exprjit.OffHeapInt64Slice
+	floatsOff *exprjit.OffHeapFloat64Slice
+	ints      []int64
+	floats    []float64
+	bools     []uint64
+	byteOff   []uint32
+	byteLen   []uint32
 }
 
 func (c *columnarTopKCol) reset(typ columnbatch.ColType) {
 	c.typ = typ
 	c.hasNulls = false
 	c.nulls = c.nulls[:0]
-	c.ints = c.ints[:0]
-	c.floats = c.floats[:0]
+	if typ != columnbatch.TypeInt64 && c.intsOff != nil {
+		c.intsOff.Release()
+		c.intsOff = nil
+	} else if c.intsOff != nil {
+		c.intsOff.Reset()
+	}
+	if typ != columnbatch.TypeFloat64 && c.floatsOff != nil {
+		c.floatsOff.Release()
+		c.floatsOff = nil
+	} else if c.floatsOff != nil {
+		c.floatsOff.Reset()
+	}
+	c.ints = nil
+	c.floats = nil
 	c.bools = c.bools[:0]
 	c.byteOff = c.byteOff[:0]
 	c.byteLen = c.byteLen[:0]
+}
+
+func (c *columnarTopKCol) release() {
+	if c.intsOff != nil {
+		c.intsOff.Release()
+		c.intsOff = nil
+	}
+	if c.floatsOff != nil {
+		c.floatsOff.Release()
+		c.floatsOff = nil
+	}
+	c.ints = nil
+	c.floats = nil
 }
 
 func (c *columnarTopKCol) isNull(row int) bool {
@@ -104,7 +132,34 @@ type columnarTopKCache struct {
 	dictCodes      []uint32
 	dictSlots      []uint32
 	winners        []uint32
+	dynExec        *exprjit.DynamicTopKExecutor
+	dynK           int
+	dynMinMode     bool
+	dynZoneMaps    []exprjit.ZoneMap
+	dynIdx         []int32
+	dynI64Scores   []int64
+	dynF64Scores   []float64
+	dynI64Prog     exprjit.Program
+	dynF64Prog     exprjit.Program
 	batch          columnbatch.Batch
+}
+
+// Close releases off-heap column backing slices and any DynamicTopKExecutor.
+func (tc *columnarTopKCache) Close() error {
+	if tc == nil {
+		return nil
+	}
+	var err error
+	if tc.dynExec != nil {
+		err = tc.dynExec.Close()
+		tc.dynExec = nil
+	}
+	for i := range tc.cols {
+		tc.cols[i].release()
+	}
+	tc.cols = nil
+	tc.dynZoneMaps = nil
+	return err
 }
 
 func (tc *columnarTopKCache) ensure(
@@ -133,8 +188,13 @@ func (tc *columnarTopKCache) ensure(
 	}
 
 	if cap(tc.cols) < len(projCols) {
+		prev := tc.cols
 		tc.cols = make([]columnarTopKCol, len(projCols))
+		copy(tc.cols, prev)
 	} else {
+		for i := len(projCols); i < len(tc.cols); i++ {
+			tc.cols[i].release()
+		}
 		tc.cols = tc.cols[:len(projCols)]
 	}
 	tc.arena = tc.arena[:0]
@@ -210,6 +270,10 @@ func (tc *columnarTopKCache) ensure(
 		return false
 	}
 
+	return tc.rebuildIndex(cv, rowCount)
+}
+
+func (tc *columnarTopKCache) rebuildIndex(cv colview.ColView, rowCount int) bool {
 	blockSize := columnarTopKBlockSize
 	if rowCount >= 65536 {
 		blockSize = 1024
@@ -244,9 +308,206 @@ func (tc *columnarTopKCache) ensure(
 			sortTopKBlockOrder(tc.blockOrderDesc, blocks, true, func(b BlockZoneMap) float64 { return b.MaxFlt })
 		}
 	}
+	tc.rebuildDynZoneMaps(cv.Kind, blocks)
+	if tc.dynExec != nil {
+		_ = tc.dynExec.Close()
+		tc.dynExec = nil
+	}
 	tc.colView = cv
 	tc.eligible = true
 	return true
+}
+
+func (tc *columnarTopKCache) rebuildDynZoneMaps(kind colview.ColKind, blocks []BlockZoneMap) {
+	if cap(tc.dynZoneMaps) < len(blocks) {
+		tc.dynZoneMaps = make([]exprjit.ZoneMap, len(blocks))
+	} else {
+		tc.dynZoneMaps = tc.dynZoneMaps[:len(blocks)]
+	}
+	for i, b := range blocks {
+		if b.NonNullCount == 0 {
+			tc.dynZoneMaps[i].Cols = nil
+			continue
+		}
+		switch kind {
+		case colview.ColInt64:
+			tc.dynZoneMaps[i].Cols = []exprjit.ColRange{{
+				Min:      b.MinInt,
+				Max:      b.MaxInt,
+				HasNulls: b.HasNull,
+			}}
+		case colview.ColFloat64:
+			if b.HasNaN || !b.HasNonNaN {
+				tc.dynZoneMaps[i].Cols = nil
+			} else {
+				tc.dynZoneMaps[i].Cols = []exprjit.ColRange{{
+					HasF64:   true,
+					MinF64:   b.MinFlt,
+					MaxF64:   b.MaxFlt,
+					HasNulls: b.HasNull,
+					HasNaN:   false,
+				}}
+			}
+		default:
+			tc.dynZoneMaps[i].Cols = nil
+		}
+	}
+}
+
+func (tc *columnarTopKCache) ensureDynExec(k int, minMode bool) (*exprjit.DynamicTopKExecutor, error) {
+	if tc.dynExec != nil && tc.dynK == k && tc.dynMinMode == minMode {
+		return tc.dynExec, nil
+	}
+	if tc.dynExec != nil {
+		_ = tc.dynExec.Close()
+		tc.dynExec = nil
+	}
+	ex, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+		K:          k,
+		MinMode:    minMode,
+		MorselRows: tc.zm.BlockSize,
+		Cache:      vcsbJITCodeCache,
+		ZoneMaps:   tc.dynZoneMaps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	tc.dynExec = ex
+	tc.dynK = k
+	tc.dynMinMode = minMode
+	return ex, nil
+}
+
+func sortTopKWinnersOrdered[T cmp.Ordered](idxs []int32, scores []T, desc bool) {
+	n := len(idxs)
+	for i := 1; i < n; i++ {
+		ki, ks := idxs[i], scores[i]
+		j := i - 1
+		for j >= 0 {
+			sj, ij := scores[j], idxs[j]
+			if desc {
+				if sj > ks || (sj == ks && ij < ki) {
+					break
+				}
+			} else {
+				if sj < ks || (sj == ks && ij < ki) {
+					break
+				}
+			}
+			idxs[j+1], scores[j+1] = ij, sj
+			j--
+		}
+		idxs[j+1], scores[j+1] = ki, ks
+	}
+}
+
+func (tc *columnarTopKCache) appendTrailingNullRows(out []uint32, k int) []uint32 {
+	if len(out) >= k || len(tc.colView.Nulls) == 0 {
+		return out
+	}
+	for r := range tc.colView.RowCount {
+		if colview.IsNullBit(tc.colView.Nulls, r) {
+			out = append(out, uint32(r))
+			if len(out) >= k {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (tc *columnarTopKCache) scanWithDynamicTopK(k int, desc, nullsLast bool) (winners []uint32, stats TopKStats, ok bool) {
+	hasNulls := len(tc.colView.Nulls) > 0
+	if hasNulls && !nullsLast {
+		return nil, stats, false
+	}
+	kind := tc.colView.Kind
+	if kind != colview.ColInt64 && (kind != colview.ColFloat64 || tc.hasNaN) {
+		return nil, stats, false
+	}
+	k = min(k, tc.colView.RowCount)
+	if k <= 0 {
+		return tc.winners[:0], stats, true
+	}
+	ex, err := tc.ensureDynExec(k, !desc)
+	if err != nil {
+		return nil, stats, false
+	}
+	if cap(tc.dynIdx) < k {
+		tc.dynIdx = make([]int32, k)
+	} else {
+		tc.dynIdx = tc.dynIdx[:k]
+	}
+	in := exprjit.EvalInput{
+		RowCount:    tc.colView.RowCount,
+		TopK:        k,
+		TopKMinMode: !desc,
+	}
+	if hasNulls {
+		in.ColNulls[0] = tc.colView.Nulls
+	}
+	ex.ResetStats()
+	var n int
+	if kind == colview.ColInt64 {
+		if len(tc.dynI64Prog.Nodes) == 0 {
+			tc.dynI64Prog = exprjit.Program{
+				NumCols:    1,
+				Nodes:      []exprjit.Node{exprjit.ColRef(0)},
+				FilterNode: -1,
+				ValueNode:  0,
+				Sink:       exprjit.SinkTopKI64,
+			}
+		}
+		if cap(tc.dynI64Scores) < k {
+			tc.dynI64Scores = make([]int64, k)
+		} else {
+			tc.dynI64Scores = tc.dynI64Scores[:k]
+		}
+		in.Cols[0] = tc.colView.Ints
+		n, _, err = ex.EvalTopKI64(&tc.dynI64Prog, &in, tc.dynIdx, tc.dynI64Scores)
+		if err != nil {
+			return nil, stats, false
+		}
+		sortTopKWinnersOrdered(tc.dynIdx[:n], tc.dynI64Scores[:n], desc)
+	} else {
+		if len(tc.dynF64Prog.Nodes) == 0 {
+			tc.dynF64Prog = exprjit.Program{
+				NumCols:    1,
+				Nodes:      []exprjit.Node{exprjit.F64ColRef(0)},
+				FilterNode: -1,
+				ValueNode:  0,
+				Sink:       exprjit.SinkTopKF64,
+			}
+		}
+		if cap(tc.dynF64Scores) < k {
+			tc.dynF64Scores = make([]float64, k)
+		} else {
+			tc.dynF64Scores = tc.dynF64Scores[:k]
+		}
+		in.F64Cols[0] = tc.colView.Floats
+		n, _, err = ex.EvalTopKF64(&tc.dynF64Prog, &in, tc.dynIdx, tc.dynF64Scores)
+		if err != nil {
+			return nil, stats, false
+		}
+		sortTopKWinnersOrdered(tc.dynIdx[:n], tc.dynF64Scores[:n], desc)
+	}
+	out := resizeFileProjection(tc.winners, n)
+	for i := range n {
+		out[i] = uint32(tc.dynIdx[i])
+	}
+	if n < k && hasNulls {
+		out = tc.appendTrailingNullRows(out, k)
+	}
+	tc.winners = out
+	ds := ex.Stats()
+	stats = TopKStats{
+		TotalBlocks:   int(ds.MorselsTotal),
+		BlocksSkipped: int(ds.MorselsZoneSkipped),
+		BlocksVisited: int(ds.MorselsTotal - ds.MorselsZoneSkipped),
+		RowsScanned:   int(ds.RowsScanned),
+		EarlyStopped:  ds.MorselsZoneSkipped > 0,
+	}
+	return out, stats, true
 }
 
 func sortTopKBlockOrder[T cmp.Ordered](order []uint32, blocks []BlockZoneMap, desc bool, key func(BlockZoneMap) T) {
@@ -519,9 +780,29 @@ func appendColumnarTopKCol(dst *columnarTopKCol, src *columnbatch.Column, n, row
 	}
 	switch dst.typ {
 	case columnbatch.TypeInt64:
-		dst.ints = append(dst.ints, src.I64[:n]...)
+		if dst.intsOff == nil {
+			s, err := exprjit.NewOffHeapInt64Slice(nil, max(n, 256))
+			if err != nil {
+				return false
+			}
+			dst.intsOff = s
+		}
+		if err := dst.intsOff.AppendSlice(src.I64[:n]); err != nil {
+			return false
+		}
+		dst.ints = dst.intsOff.Data()
 	case columnbatch.TypeFloat64:
-		dst.floats = append(dst.floats, src.F64[:n]...)
+		if dst.floatsOff == nil {
+			s, err := exprjit.NewOffHeapFloat64Slice(nil, max(n, 256))
+			if err != nil {
+				return false
+			}
+			dst.floatsOff = s
+		}
+		if err := dst.floatsOff.AppendSlice(src.F64[:n]); err != nil {
+			return false
+		}
+		dst.floats = dst.floatsOff.Data()
 	case columnbatch.TypeBool:
 		dst.bools = growBitmapWords(dst.bools, colview.NullBitmapWords(rowBase+n))
 		for i := range n {
@@ -666,22 +947,26 @@ func (p *plan) tryRunColumnarDynamicTopK(
 		winners []uint32
 		tkStats TopKStats
 		err     error
+		usedDyn bool
 	)
-	if len(tc.colView.Nulls) == 0 && tc.colView.Kind == colview.ColInt64 {
-		winners, tkStats = tc.scanFastInt64NoNull(p.limit, dir.descending())
-	} else if len(tc.colView.Nulls) == 0 && !tc.hasNaN && tc.colView.Kind == colview.ColFloat64 {
-		winners, tkStats = tc.scanFastFloat64NoNullNoNaN(p.limit, dir.descending())
-	} else {
-		spec := OrderSpec{
-			Desc:        dir.descending(),
-			NullsLast:   !dir.nullsFirst(),
-			TieBreakAsc: true,
+	winners, tkStats, usedDyn = tc.scanWithDynamicTopK(p.limit, dir.descending(), !dir.nullsFirst())
+	if !usedDyn {
+		if len(tc.colView.Nulls) == 0 && tc.colView.Kind == colview.ColInt64 {
+			winners, tkStats = tc.scanFastInt64NoNull(p.limit, dir.descending())
+		} else if len(tc.colView.Nulls) == 0 && !tc.hasNaN && tc.colView.Kind == colview.ColFloat64 {
+			winners, tkStats = tc.scanFastFloat64NoNullNoNaN(p.limit, dir.descending())
+		} else {
+			spec := OrderSpec{
+				Desc:        dir.descending(),
+				NullsLast:   !dir.nullsFirst(),
+				TieBreakAsc: true,
+			}
+			winners, tkStats, err = tc.scanner.Scan(tc.winners[:0], tc.colView, &tc.zm, p.limit, spec)
+			if err != nil {
+				return false, nil
+			}
+			tc.winners = winners
 		}
-		winners, tkStats, err = tc.scanner.Scan(tc.winners[:0], tc.colView, &tc.zm, p.limit, spec)
-		if err != nil {
-			return false, nil
-		}
-		tc.winners = winners
 	}
 
 	r := &e.Result

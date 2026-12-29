@@ -24,17 +24,334 @@ var (
 // Zero unsafe and zero background goroutines are used. Not safe for concurrent
 // use on the same instance; give each connection or worker its own executor.
 type MemoryFastExecutor struct {
-	jit      *query.TieredExprExecutor
-	cols     [exprjit.MaxCols][]int64
-	keysBuf  []int64
-	valsBuf  []int64
-	idxOut   []uint32
-	gSums    []int64
-	gCnts    []uint64
-	optNodes []exprjit.Node
-	wireProg exprjit.Program
-	wireCols [exprjit.MaxCols]int
-	radix    pipe.FastRadixScratch
+	jit         *query.TieredExprExecutor
+	cols        [exprjit.MaxCols][]int64
+	keysBuf     []int64
+	valsBuf     []int64
+	idxOut      []uint32
+	gSums       []int64
+	gCnts       []uint64
+	optNodes    []exprjit.Node
+	wireProg    exprjit.Program
+	wireCols    [exprjit.MaxCols]int
+	radix       pipe.FastRadixScratch
+	packedCache map[packedProgKey]*exprjit.Program
+}
+
+const maxPackedProgCache = 64
+
+type packedProgKey struct {
+	origFP uint64
+	widths [exprjit.MaxCols]uint8
+	ops    [exprjit.MaxCols]uint8
+}
+
+func compressedPinnedBudgetOK(prog *exprjit.Program, distinctWidths int) bool {
+	// Matches vibeexpr v0.4.0 tryPlanARM64CompressedNEON(..., pinWidths=true)
+	// caller-saved 24-NEON-register budget conservatively.
+	pinned := 5 + 3*distinctWidths
+	switch prog.Sink {
+	case exprjit.SinkCount:
+		pinned++
+	case exprjit.SinkSumI64:
+		pinned += 2
+	case exprjit.SinkMinMaxSumCount:
+		pinned += 4
+	}
+	consts, nonConsts := 0, 0
+	for _, n := range prog.Nodes {
+		switch n.Op {
+		case exprjit.OpConstI64, exprjit.OpParamI64:
+			consts++
+		case exprjit.OpInBitset64:
+			if n.Mask != 0 {
+				pinned++
+				if n.Imm != 0 {
+					pinned++
+				}
+			}
+			nonConsts++
+		default:
+			nonConsts++
+		}
+	}
+	return pinned+consts+2*nonConsts <= 24
+}
+
+func widthBit(w uint8) uint8 {
+	switch w {
+	case 2:
+		return 1
+	case 4:
+		return 2
+	case 8:
+		return 4
+	case 16:
+		return 8
+	case 32:
+		return 16
+	default:
+		return 0
+	}
+}
+
+func fitsCompressedPinnedAllPages(prog *exprjit.Program, d *memoryColumns, colIndices []int, used [exprjit.MaxCols]bool, numPages int) bool {
+	// Matches vibeexpr v0.4.0 tryPlanARM64CompressedNEON(..., pinWidths=true)
+	// caller-saved 24-NEON-register budget conservatively to avoid the
+	// upstream pinWidths=false codegen bug on multi-width programs.
+	var seen uint8
+	nWidths := 0
+	for pIdx := range numPages {
+		var pSeen uint8
+		pn := 0
+		for c := range prog.NumCols {
+			if !used[c] {
+				continue
+			}
+			b := widthBit(d.fields[colIndices[c]].pages[pIdx].width)
+			if pSeen&b == 0 {
+				pSeen |= b
+				pn++
+			}
+			if seen&b == 0 {
+				seen |= b
+				nWidths++
+			}
+		}
+		if !compressedPinnedBudgetOK(prog, pn) {
+			return false
+		}
+	}
+	return nWidths <= 1 || compressedPinnedBudgetOK(prog, nWidths)
+}
+
+func isZeroDecompWidth(w uint8) bool {
+	return w == 2 || w == 4 || w == 8 || w == 16 || w == 32
+}
+
+func isZeroDecompOp(op exprjit.Op) bool {
+	switch op {
+	case exprjit.OpColRef, exprjit.OpColRefBitPacked, exprjit.OpColRefZigZagW, exprjit.OpColRefFOR,
+		exprjit.OpConstI64, exprjit.OpParamI64,
+		exprjit.OpNeg, exprjit.OpAbs, exprjit.OpNot,
+		exprjit.OpAdd, exprjit.OpSub, exprjit.OpMul,
+		exprjit.OpBitAnd, exprjit.OpBitOr, exprjit.OpBitXor,
+		exprjit.OpEq, exprjit.OpNe, exprjit.OpLt, exprjit.OpLe, exprjit.OpGt, exprjit.OpGe,
+		exprjit.OpMin2, exprjit.OpMax2,
+		exprjit.OpAnd, exprjit.OpOr, exprjit.OpBetween,
+		exprjit.OpSelect, exprjit.OpCoalesce,
+		exprjit.OpIsNull, exprjit.OpIsNotNull, exprjit.OpIsDistinctFrom,
+		exprjit.OpNullIf, exprjit.OpInBitset64:
+		return true
+	default:
+		return false
+	}
+}
+
+func isZeroDecompSink(s exprjit.SinkKind) bool {
+	switch s {
+	case exprjit.SinkCount, exprjit.SinkSumI64, exprjit.SinkMinMaxSumCount, exprjit.SinkFilterIndices:
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeEvalResult(dst, src *exprjit.EvalResult) {
+	dst.Count += src.Count
+	dst.Sum += src.Sum
+	if src.HasMin {
+		if !dst.HasMin {
+			dst.Min, dst.Max, dst.HasMin = src.Min, src.Max, true
+		} else {
+			dst.Min = min(dst.Min, src.Min)
+			dst.Max = max(dst.Max, src.Max)
+		}
+	}
+}
+
+func (e *MemoryFastExecutor) getOrBuildPackedProg(orig *exprjit.Program, key packedProgKey) *exprjit.Program {
+	if p := e.packedCache[key]; p != nil {
+		return p
+	}
+	nodes := make([]exprjit.Node, len(orig.Nodes))
+	copy(nodes, orig.Nodes)
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Op == exprjit.OpColRef {
+			c := int(n.Col)
+			n.Op = exprjit.Op(key.ops[c])
+			n.Mask = uint64(key.widths[c])
+		}
+	}
+	cp := *orig
+	cp.Nodes = nodes
+	if e.packedCache == nil {
+		e.packedCache = make(map[packedProgKey]*exprjit.Program, 8)
+	}
+	if len(e.packedCache) >= maxPackedProgCache {
+		for k := range e.packedCache {
+			delete(e.packedCache, k)
+			break
+		}
+	}
+	e.packedCache[key] = &cp
+	return &cp
+}
+
+func (e *MemoryFastExecutor) tryEvalZeroDecomp(
+	m *memoryRows,
+	colIndices []int,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) (bool, error) {
+	d := m.columns
+	if d == nil || m.count == 0 || !isZeroDecompSink(prog.Sink) ||
+		len(prog.Nodes) == 0 || len(prog.Nodes) > exprjit.MaxOps {
+		return false, nil
+	}
+	var ops [exprjit.MaxCols]uint8
+	var used [exprjit.MaxCols]bool
+	var refField *memoryField
+	hasCol := false
+	for _, n := range prog.Nodes {
+		if !isZeroDecompOp(n.Op) {
+			return false, nil
+		}
+		if n.Op == exprjit.OpColRefBitPacked || n.Op == exprjit.OpColRefZigZagW || n.Op == exprjit.OpColRefFOR {
+			return false, nil
+		}
+		if n.Op != exprjit.OpColRef {
+			continue
+		}
+		c := int(n.Col)
+		if c < 0 || c >= len(colIndices) {
+			return false, nil
+		}
+		slot := colIndices[c]
+		if slot < 0 || slot >= len(d.fields) || slot == d.primary {
+			return false, nil
+		}
+		f := &d.fields[slot]
+		op := exprjit.OpColRefZigZagW
+		if f.text != nil {
+			op = exprjit.OpColRefBitPacked
+		}
+		ops[c] = uint8(op)
+		if refField == nil {
+			refField = f
+		} else if len(f.pages) != len(refField.pages) {
+			return false, nil
+		}
+		used[c] = true
+		hasCol = true
+	}
+	if !hasCol || refField == nil {
+		return false, nil
+	}
+
+	// Validate all page widths, boundaries, packed byte lengths, and null alignments
+	// before executing page 0 so fallback never leaves partial state in res.
+	rowOff := 0
+	for pIdx := range refField.pages {
+		take := min(int(refField.pages[pIdx].rows), m.count-rowOff)
+		if take <= 0 {
+			return false, nil
+		}
+		for c := range prog.NumCols {
+			if !used[c] {
+				continue
+			}
+			p := &d.fields[colIndices[c]].pages[pIdx]
+			if !isZeroDecompWidth(p.width) || min(int(p.rows), m.count-rowOff) != take {
+				return false, nil
+			}
+			needBytes := (take*int(p.width) + 7) >> 3
+			if len(p.data) < needBytes {
+				return false, nil
+			}
+			if len(nulls[c]) > 0 {
+				if (rowOff&63) != 0 || len(nulls[c]) < (rowOff+take+63)>>6 {
+					return false, nil
+				}
+			}
+		}
+		rowOff += take
+	}
+	if rowOff != m.count {
+		return false, nil
+	}
+
+	if !fitsCompressedPinnedAllPages(prog, d, colIndices, used, len(refField.pages)) {
+		return false, nil
+	}
+
+	if prog.Sink == exprjit.SinkFilterIndices {
+		e.idxOut = growSlice(e.idxOut, m.count)
+	}
+	origFP := prog.Fingerprint()
+	rowOff = 0
+	jit := e.ensureJIT()
+	for pIdx := range refField.pages {
+		take := min(int(refField.pages[pIdx].rows), m.count-rowOff)
+		var widths [exprjit.MaxCols]uint8
+		var pCols [exprjit.MaxCols][]byte
+		var pNulls [exprjit.MaxCols][]uint64
+		for c := range prog.NumCols {
+			if !used[c] {
+				continue
+			}
+			p := &d.fields[colIndices[c]].pages[pIdx]
+			widths[c] = p.width
+			pCols[c] = p.data
+			if len(nulls[c]) > 0 {
+				pNulls[c] = nulls[c][rowOff>>6 : (rowOff+take+63)>>6]
+			}
+		}
+		pProg := e.getOrBuildPackedProg(prog, packedProgKey{origFP: origFP, widths: widths, ops: ops})
+		in := exprjit.EvalInput{
+			RowCount:       take,
+			RowBase:        rowOff,
+			CompressedCols: pCols,
+			ColNulls:       pNulls,
+		}
+		if prog.Sink == exprjit.SinkFilterIndices {
+			in.OutIndices = e.idxOut[res.Count:]
+		}
+		var pageRes exprjit.EvalResult
+		if err := jit.Eval(pProg, &in, &pageRes); err != nil {
+			return true, err
+		}
+		mergeEvalResult(res, &pageRes)
+		rowOff += take
+	}
+	return true, nil
+}
+
+// EvalPacked executes a pre-encoded zero-decompression program (using
+// OpColRefBitPacked, OpColRefZigZagW, or OpColRefFOR) directly over packed byte
+// columns via TieredExprExecutor with zero unpacking and 0 allocs warm.
+func (e *MemoryFastExecutor) EvalPacked(
+	packedCols [exprjit.MaxCols][]byte,
+	rowCount int,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) error {
+	if prog == nil || res == nil || rowCount < 0 {
+		return exprjit.ErrInvalidIR
+	}
+	in := exprjit.EvalInput{
+		RowCount:       rowCount,
+		CompressedCols: packedCols,
+		ColNulls:       nulls,
+	}
+	if prog.Sink == exprjit.SinkFilterIndices {
+		e.idxOut = growSlice(e.idxOut, rowCount)
+		in.OutIndices = e.idxOut
+	}
+	return e.ensureJIT().Eval(prog, &in, res)
 }
 
 // NewMemoryFastExecutor constructs a reusable executor backed by a bounded
@@ -168,6 +485,9 @@ func (e *MemoryFastExecutor) EvalExpr(
 		return exprjit.ErrInvalidIR
 	}
 	m := &tbl.rows
+	if ok, err := e.tryEvalZeroDecomp(m, colIndices, nulls, prog, res); ok {
+		return err
+	}
 	var cols [exprjit.MaxCols][]int64
 	for c, slot := range colIndices {
 		buf, ok := m.decodeInt64ColumnInto(slot, e.cols[c])
