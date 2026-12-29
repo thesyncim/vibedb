@@ -284,13 +284,13 @@ func TestOnlineCreateIndexMatchesCanonicalAggregation(t *testing.T) {
 			mask[0] = bits
 			live[tileID] = mask
 		}
-		for walk := bucket.walk(); walk.next(); {
-			tiles := terms[string(walk.key)]
+		for walk := bucket.walk(); walk.Next(); {
+			tiles := terms[string(walk.Key())]
 			if tiles == nil {
 				tiles = make(map[uint32]uint64, 4)
-				terms[string(walk.key)] = tiles
+				terms[string(walk.Key())] = tiles
 			}
-			for quadrant, bits := range walk.masks {
+			for quadrant, bits := range walk.Masks() {
 				if bits != 0 {
 					tiles[uint32(bucketID)<<2|uint32(quadrant)] = bits
 				}
@@ -310,11 +310,11 @@ func TestOnlineCreateIndexMatchesCanonicalAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var merged []storeio.IndexTermLeafTerm
-	for r := range order.ranges {
-		if err := order.ranges[r].eachRun(
+	for r := range order.Ranges {
+		if err := order.Ranges[r].EachRun(
 			online.storeID, func(tileID uint32) bool { return live[tileID] != nil },
 			func(run *onlineIndexTermRun, _, _ bool) error {
-				merged, *run = append(merged, run.terms...), onlineIndexTermRun{}
+				merged, *run = append(merged, run.Terms...), onlineIndexTermRun{}
 				return nil
 			},
 		); err != nil {

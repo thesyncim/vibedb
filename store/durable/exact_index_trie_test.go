@@ -108,13 +108,14 @@ func TestExactIndexPlanParityAndEdgeCases(t *testing.T) {
 
 	// 1. Single-document byte-for-byte parity vs appendPrimaryExactDocumentTerm.
 	for di, raw := range docs {
-		mask, err := plan.ExtractFieldsInto(raw, &sc.extractSc)
+		ex := sc.ExtractScratch()
+		mask, err := plan.ExtractFieldsInto(raw, ex)
 		if err != nil {
 			t.Fatalf("doc %d ExtractFieldsInto: %v", di, err)
 		}
-		sc.resetForPlan(plan, mask)
+		sc.ResetForPlan(plan, mask)
 		for idxID, exact := range indexes {
-			got, gotOK, err := plan.EncodeIndexTermInto(idxID, &sc.extractSc, &sc)
+			got, gotOK, err := plan.EncodeIndexTermInto(idxID, ex, &sc)
 			if err != nil {
 				t.Fatalf("doc %d idx %d plan error: %v", di, idxID, err)
 			}
@@ -230,22 +231,6 @@ func TestExactIndexPlanParityAndEdgeCases(t *testing.T) {
 	}
 	assertDeltasEqual("LEAF_256", gotLeaf, wantLeaf)
 
-	// 4. Fail-closed validation checks.
-	if _, err := parseRFC6901Tokens("no_slash"); err == nil {
-		t.Fatal("expected error for pointer without leading slash")
-	}
-	if _, err := parseRFC6901Tokens("/bad~2escape"); err == nil {
-		t.Fatal("expected error for invalid ~2 RFC 6901 escape")
-	}
-	if _, err := parseRFC6901Tokens("/trailing~"); err == nil {
-		t.Fatal("expected error for trailing tilde escape")
-	}
-	if _, err := plan.ExtractFieldsInto([]byte(`{"a":1`), &sc.extractSc); err == nil {
-		t.Fatal("expected error for truncated JSON")
-	}
-	if _, err := plan.ExtractFieldsInto([]byte(`{"a":1} trailing`), &sc.extractSc); err == nil {
-		t.Fatal("expected error for trailing garbage JSON")
-	}
 	// >64 unique leaf paths must fail closed.
 	overSpecs := make([][]string, MaxExactTrieCols+1)
 	for i := range overSpecs {
@@ -273,7 +258,7 @@ func TestExactIndexPlanZeroAllocsWarm(t *testing.T) {
 		name string
 		fn   func()
 	}{
-		{"ExtractFieldsInto", func() { _, _ = plan.ExtractFieldsInto(oldDoc, &sc.extractSc) }},
+		{"ExtractFieldsInto", func() { _, _ = plan.ExtractFieldsInto(oldDoc, sc.ExtractScratch()) }},
 		{"PlanMutation_INSERT", func() { _, _ = plan.PlanMutationInto(nil, oldDoc, false, false, &sc, emitNoOp) }},
 		{"PlanMutation_Unchanged", func() { _, _ = plan.PlanMutationInto(oldDoc, oldDoc, true, false, &sc, emitNoOp) }},
 		{"PlanMutation_Partial", func() { _, _ = plan.PlanMutationInto(oldDoc, partDoc, true, false, &sc, emitNoOp) }},
@@ -503,13 +488,14 @@ func TestExactIndexPlanTypedColumnsParityAndFailClosed(t *testing.T) {
 			}
 			// Compare against both ExtractFieldsInto+EncodeIndexTermInto AND appendPrimaryExactDocumentTerm.
 			raw := []byte(tc.doc)
-			mask, err := plan.ExtractFieldsInto(raw, &sc.extractSc)
+			ex := sc.ExtractScratch()
+			mask, err := plan.ExtractFieldsInto(raw, ex)
 			if err != nil {
 				t.Fatalf("idx=%d case=%s ExtractFieldsInto: %v", nIdx, tc.name, err)
 			}
-			sc.resetForPlan(plan, mask)
+			sc.ResetForPlan(plan, mask)
 			for idxID, exact := range indexes {
-				trieTerm, trieOK, err := plan.EncodeIndexTermInto(idxID, &sc.extractSc, &sc)
+				trieTerm, trieOK, err := plan.EncodeIndexTermInto(idxID, ex, &sc)
 				if err != nil {
 					t.Fatalf("idx=%d case=%s trie error: %v", nIdx, tc.name, err)
 				}
@@ -527,8 +513,7 @@ func TestExactIndexPlanTypedColumnsParityAndFailClosed(t *testing.T) {
 			// Verify PlanMutationInto with pendingTypedActive matches JSON INSERT parity.
 			mutTyped := make(map[int][]byte)
 			mutJSON := make(map[int][]byte)
-			sc.pendingTyped = tc.cols
-			sc.pendingTypedActive = true
+			sc.SetPendingTyped(tc.cols)
 			_, err = plan.PlanMutationInto(nil, raw, false, false, &sc, func(idxID int, term []byte, add bool) error {
 				if !add {
 					t.Fatalf("unexpected delete on insert")
@@ -536,8 +521,7 @@ func TestExactIndexPlanTypedColumnsParityAndFailClosed(t *testing.T) {
 				mutTyped[idxID] = append([]byte(nil), term...)
 				return nil
 			})
-			sc.pendingTyped = nil
-			sc.pendingTypedActive = false
+			sc.ClearPendingTyped()
 			if err != nil {
 				t.Fatalf("idx=%d case=%s PlanMutationInto typed: %v", nIdx, tc.name, err)
 			}

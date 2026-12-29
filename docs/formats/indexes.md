@@ -149,16 +149,17 @@ bounded at `1 << 28` on load. A separate minimal `VVRMAP01` map (8 B magic +
 ### 3.2.1 Extraction Plan and Epoch Residency
 
 Durable exact indexes on ordered-primary tables are compiled once into an
-immutable `ExactIndexPlan` (`store/durable/exact_index_trie.go`):
+immutable `ExactIndexPlan` (alias for `exacttrie.Plan` in
+`github.com/thesyncim/vibetin/exacttrie`, adapted in
+`store/durable/exact_index_trie.go`):
 
 - Tracks up to `MaxExactTrieCols = 64` unique leaf JSON paths (exact 1:1 with a
   `uint64` dirty-column bitmask) and rejects JSON pointer nesting deeper than
   `MaxExactTrieDepth = 32`.
-- Stores a flat prefix trie (`exactTrieNode`, `exactTrieEdge`, optional
-  power-of-two `edgeHash`) plus a shared-prefix canonical-term DAG
-  (`exactDAGNode`). When every indexed path is a single-segment top-level key
-  (`IsFlatOnly()`), typed columns (`ExactTypedColumn`) encode terms without
-  parsing JSON.
+- Stores a flat prefix trie (`trieNode`, `trieEdge`, optional power-of-two
+  `edgeHash`) plus a shared-prefix canonical-term DAG (`dagNode`). When every
+  indexed path is a single-segment top-level key (`IsFlatOnly()`), typed columns
+  (`ExactTypedColumn`) encode terms without parsing JSON.
 - Safe for concurrent use across writers and readers once built; each caller
   supplies its own scratch buffers (`ExactExtractScratch`, `ExactTermScratch`).
 
@@ -953,7 +954,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | --- | --- | --- |
 | Shared `SealedV2` container | `internal/storeio/sealed_mmap.go` (removed) | `SealedHeaderV2`, `SealedSectionDesc`, `SectionAlign`, `SealedContainerVersion`, `MmapRegion` |
 | Shared sidecar ID maps | [`sql/driver/sidecar_map.go`](../../sql/driver/sidecar_map.go), [`sql/driver/sidecar_vector_map.go`](../../sql/driver/sidecar_vector_map.go) | `sidecarMapHeaderSize`, `sidecarMapWriter`, `saveVectorMap`, `loadVectorMap` |
-| Exact index extraction plan | [`store/durable/exact_index_trie.go`](../../store/durable/exact_index_trie.go) | `ExactIndexPlan`, `ExactTypedColumn`, `MaxExactTrieCols`, `MaxExactTrieDepth` |
+| Exact index extraction plan | [`store/durable/exact_index_trie.go`](../../store/durable/exact_index_trie.go), [`vibetin/exacttrie/trie.go`](https://github.com/thesyncim/vibetin/blob/v0.4.0/exacttrie/trie.go) | `ExactIndexPlan`, `ExactTypedColumn`, `MaxExactTrieCols`, `MaxExactTrieDepth` |
 | Exact index epoch residency | [`store/durable/store_file_primary_exact.go`](../../store/durable/store_file_primary_exact.go), [`store/durable/store_file_index_bound.go`](../../store/durable/store_file_index_bound.go) | `primaryExactLeaf`, `primaryExactResident`, `primaryExactLeafAt`, `IndexProbeMemoryBound` |
 | Adaptive in-RAM postings | `store/durable/exact_posting_hybrid.go` (removed) | `ExactPostingSet`, `ExactPostingScratch`, `postingKindArray`, `postingKindRun`, `postingKindBitset` |
 | `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../pkg/storeio/index_term_leaf.go), [`vibetin/termleaf/leaf.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `termleaf.OpenWithCodec` |

@@ -678,7 +678,7 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 			} else if errors.Is(planErr, errExactPlanEmitStop) && !emitOK {
 				return false, nil
 			} else if !errors.Is(planErr, ErrExactPlanMalformedJSON) {
-				return false, planErr
+				return false, mapExactTrieErr(planErr)
 			}
 		}
 	}

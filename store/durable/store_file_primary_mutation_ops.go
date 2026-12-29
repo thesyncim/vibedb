@@ -99,12 +99,8 @@ func (c *Table) mutatePrimary(
 	}()
 	if !deleting && len(typedCols) > 0 {
 		sc := c.exactTermScratch()
-		sc.pendingTyped = typedCols
-		sc.pendingTypedActive = true
-		defer func() {
-			sc.pendingTyped = nil
-			sc.pendingTypedActive = false
-		}()
+		sc.SetPendingTyped(typedCols)
+		defer sc.ClearPendingTyped()
 	}
 	if ownerErr := c.rejectCheckpointGroupOwner(); ownerErr != nil {
 		return false, ownerErr

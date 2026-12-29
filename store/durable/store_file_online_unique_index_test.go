@@ -211,9 +211,9 @@ func onlineUniqueCollisionScanWitness(
 	if err != nil || !present {
 		return 0, [4]uint64{}, fmt.Errorf("canonical needle present=%v: %w", present, err)
 	}
-	for walk := bucket.walk(); walk.next(); {
-		if bytes.Equal(walk.key, needle) {
-			return walk.rows(), walk.masks, nil
+	for walk := bucket.walk(); walk.Next(); {
+		if bytes.Equal(walk.Key(), needle) {
+			return walk.Rows(), walk.Masks(), nil
 		}
 	}
 	return 0, [4]uint64{}, nil
