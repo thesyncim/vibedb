@@ -25,10 +25,11 @@ import (
 //     between lexically adjacent leaf extents, the gate metric named under
 //     "Allocator and locality".
 //
-// This is measurement only: no engine behavior changes. Class-5 leaves split
-// and merge only when their dynamic extent/row limits require it; the workload
-// therefore accepts zero structural transactions when the unified packing
-// absorbs the whole population curve without crossing either limit.
+// This is measurement only: no engine behavior changes. Unindexed bulk builds
+// pack up to CompactPrimaryStripeMaxRows (4096) rows per leaf, so flat churn
+// splits each initially-full leaf once (~2048 rows/leaf). After that initial
+// relief, the +30% growth phase fits without further splits, and the settled
+// delete tail remains the reclaim measurement.
 //
 // The workload is steady mixed churn over a fixed key population:
 //
@@ -181,9 +182,9 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 	phase1End := samples[len(samples)-1]
 
 	// Phase 2 -- net growth then delete-heavy -- measures how dynamic class-5
-	// extents respond to a +30%/-30% population curve. Depending on the starting
-	// packing, growth can remain within the 256-row ceiling and correctly require
-	// no split; the settled delete tail remains the reclaim measurement.
+	// extents respond to a +30%/-30% population curve. After flat churn splits
+	// initially-full 4096-row leaves, growth fits without further splits and the
+	// settled delete tail remains the reclaim measurement.
 	growth := cfg.present * 30 / 100
 	runPhase := func(name string, steps int, step func()) {
 		sinceCP, sinceS := 0, 0
@@ -262,10 +263,22 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 		"reclaim gate: end-of-delete leaf %.3f B/key vs %.1f target -- %s (flat-churn was %.3f)",
 		deleteEnd.leafBytesPerKey, reclaimGate, gateStatus, phase1End.leafBytesPerKey,
 	)
-	if stats.PrimaryLeafSplitRequired != 0 {
+	if fullnessFallbacks != 0 {
 		t.Fatalf(
-			"unified growth hit %d split-required fallbacks",
-			stats.PrimaryLeafSplitRequired,
+			"churn surfaced %d ErrPrimaryLeafSplitRequired fallbacks",
+			fullnessFallbacks,
+		)
+	}
+	if growthSplitRequired := growthEnd.splitStat - phase1End.splitStat; growthSplitRequired != 0 {
+		t.Fatalf(
+			"unified growth hit %d split-required fallbacks (total %d across %d splits)",
+			growthSplitRequired, stats.PrimaryLeafSplitRequired, stats.PrimaryLeafSplits,
+		)
+	}
+	if maxInitialSplits := uint64(samples[0].leaves); stats.PrimaryLeafSplits > maxInitialSplits {
+		t.Fatalf(
+			"churn performed %d splits for %d initial leaves",
+			stats.PrimaryLeafSplits, samples[0].leaves,
 		)
 	}
 	if deleteEnd.leafBytesPerKey > reclaimGateHeadroom {
