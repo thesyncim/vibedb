@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -533,7 +532,7 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		return transform, false, dirErr
 	}
 	relName := UniqueGlobalIndexRelationName(name, definition.Definition.Name)
-	bucketBits := uint8(schemaddl.DefaultVirtualBucketBits)
+	bucketBits := clusterDefaultVirtualBucketBits
 	var indexID uint64
 	if hasDir {
 		relName = dir.Relation
@@ -559,8 +558,8 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 			return transform, false, ErrIndexExists
 		}
 	}
-	if len(rs.Relations) >= schemaddl.MaxRelationsPerBundle {
-		return transform, false, fmt.Errorf("%w: relation bundle limit (%d) reached", ErrReplicatedShardStoreProfile, schemaddl.MaxRelationsPerBundle)
+	if len(rs.Relations) >= clusterMaxRelationsPerBundle {
+		return transform, false, fmt.Errorf("%w: relation bundle limit (%d) reached", ErrReplicatedShardStoreProfile, clusterMaxRelationsPerBundle)
 	}
 	relMeta := &tableMeta{
 		PrimaryKey:                 "/key",
@@ -588,8 +587,8 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		Unique:        definition.Unique,
 		KeyEncoding:   ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      uint8(len(definition.Definition.Paths)),
-		TupleVersion:  schemaddl.CurrentTupleVersion,
-		MapperVersion: schemaddl.NativeMapperVersion,
+		TupleVersion:  clusterCurrentTupleVersion,
+		MapperVersion: clusterNativeMapperVersion,
 		BucketBits:    bucketBits,
 	})
 	rs.RelationCount = uint16(len(rs.Relations))

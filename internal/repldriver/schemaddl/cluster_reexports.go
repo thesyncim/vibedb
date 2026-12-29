@@ -18,16 +18,17 @@ const (
 )
 
 type (
-	DataReadCut             = replicatedstate.DataReadCut
-	SchemaImageAudit        = replicatedstate.SchemaImageAudit
-	SnapshotFence           = replicatedstate.SnapshotFence
-	TransitionCapture       = replicatedstate.TransitionCapture
-	TransitionCaptureTarget = replicatedstate.TransitionCaptureTarget
-	RelationID              = replication.RelationID
-	CaptureConfig           = schemachange.CaptureConfig
-	CaptureDescriptor       = schemachange.CaptureDescriptor
-	CaptureWorkspace        = schemachange.CaptureWorkspace
-	Cursor                  = schemachange.Cursor
-	Entry                   = schemachange.Entry
-	SourceCapture           = schemachange.SourceCapture
+	DataReadCut               = replicatedstate.DataReadCut
+	SchemaImageAudit          = replicatedstate.SchemaImageAudit
+	SchemaSourceRecoveryProof = replicatedstate.SchemaSourceRecoveryProof
+	SnapshotFence             = replicatedstate.SnapshotFence
+	TransitionCapture         = replicatedstate.TransitionCapture
+	TransitionCaptureTarget   = replicatedstate.TransitionCaptureTarget
+	RelationID                = replication.RelationID
+	CaptureConfig             = schemachange.CaptureConfig
+	CaptureDescriptor         = schemachange.CaptureDescriptor
+	CaptureWorkspace          = schemachange.CaptureWorkspace
+	Cursor                    = schemachange.Cursor
+	Entry                     = schemachange.Entry
+	SourceCapture             = schemachange.SourceCapture
 )

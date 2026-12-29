@@ -277,7 +277,9 @@ func (d *Database) openReplicatedApplyMachine(
 	machineOptions.SchemaMembershipWitness = core.getSchemaMembership()
 	machineOptions.SchemaAuthorizationDigest = core.getSchemaAuthorization()
 	machineOptions.SchemaCatalogCASDigest = core.getSchemaCatalogCAS()
-	machineOptions.SchemaSourceRecovery = core.getSchemaSourceRecovery()
+	if raw := core.getSchemaSourceRecovery(); raw != nil {
+		machineOptions.SchemaSourceRecovery = raw.(*replapply.SchemaSourceRecoveryProof)
+	}
 	machineOptions.SchemaImageAudit = audit
 	machineOptions.BootstrapRows = bootstrapRows
 	machineOptions.ResumeLedgerBootstrap = resumeLedger

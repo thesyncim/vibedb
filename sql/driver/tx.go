@@ -64,7 +64,7 @@ func (w *txDMLWork) recycle() {
 type txTable struct {
 	work            *txDMLWork
 	access          *txTableAccess
-	readCut         *driverReadCut
+	readCut         driverReadCut
 	readRelation    driverRelationID
 	filterSource    query.FileFilterSource
 	name            string

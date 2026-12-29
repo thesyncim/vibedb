@@ -2,17 +2,14 @@
 
 package driver
 
-import (
-	"github.com/thesyncim/vibedb/internal/repldriver"
-)
+type driverReadCut interface {
+	FullOwnership() bool
+	OwnsKey(relation uint16, key []byte) bool
+}
 
-type (
-	driverReadCut        = repldriver.DataReadCut
-	driverRelationID     = repldriver.RelationID
-	driverSourceRecovery = repldriver.SchemaSourceRecoveryProof
-)
+type driverRelationID = uint16
 
 const (
-	driverSystemTableName            = repldriver.SystemTableName
-	driverTransitionCaptureTableName = repldriver.TransitionCaptureTableName
+	driverSystemTableName            = clusterSystemTableName
+	driverTransitionCaptureTableName = clusterTransitionCaptureTableName
 )

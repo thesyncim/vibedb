@@ -11,6 +11,18 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+type replReadCutAdapter struct {
+	cut *replread.DataReadCut
+}
+
+func (a replReadCutAdapter) FullOwnership() bool {
+	return a.cut.FullOwnership()
+}
+
+func (a replReadCutAdapter) OwnsKey(relation uint16, key []byte) bool {
+	return a.cut.OwnsKey(replread.RelationID(relation), key)
+}
+
 // ReplicatedReadSession executes SQL against a borrowed, quorum-fenced cut.
 type ReplicatedReadSession struct {
 	session        Session
@@ -67,7 +79,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 		if err != nil {
 			return nil, err
 		}
-		state.snapshot, state.readCut, state.readRelation = snapshot, baseCut, id
+		state.snapshot, state.readCut, state.readRelation = snapshot, replReadCutAdapter{cut: baseCut}, uint16(id)
 		state.filterSource = query.NewFileFilterSource(state)
 		if err := replread.OverlayAsOfUndo(
 			cut, id, snapshot, state.incarnation.isColumnar(), hasColumnarKeyInSnapshot,
@@ -168,7 +180,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 		if err != nil {
 			return nil, err
 		}
-		state.snapshot, state.readCut, state.readRelation = snapshot, cut, id
+		state.snapshot, state.readCut, state.readRelation = snapshot, replReadCutAdapter{cut: cut}, uint16(id)
 		state.filterSource = query.NewFileFilterSource(state)
 		transaction.tables.set(name, state)
 	}

@@ -2,8 +2,6 @@
 
 package driver
 
-import "github.com/thesyncim/vibedb/internal/repldriver"
-
 // ReplicationHooks defines the narrow boundary separating standalone SQL
 // execution from replicated/cluster metadata, ownership cuts, and system tables.
 //
@@ -41,16 +39,16 @@ var (
 func (activeReplicationHooks) Enabled() bool { return true }
 
 func (activeReplicationHooks) SystemTableName() string {
-	return repldriver.SystemTableName
+	return clusterSystemTableName
 }
 
 func (activeReplicationHooks) TransitionCaptureTableName() string {
-	return repldriver.TransitionCaptureTableName
+	return clusterTransitionCaptureTableName
 }
 
 func (activeReplicationHooks) IsSystemTable(name string) bool {
-	return name == repldriver.SystemTableName ||
-		name == repldriver.TransitionCaptureTableName
+	return name == clusterSystemTableName ||
+		name == clusterTransitionCaptureTableName
 }
 
 func (activeReplicationHooks) HasReplicatedApply(d *database) bool {

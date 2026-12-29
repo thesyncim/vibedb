@@ -83,7 +83,7 @@ type shardStoreOpenPolicy struct {
 	schemaCheckpointAuthority   [32]byte
 	schemaAuthorization         [32]byte
 	schemaCatalogCAS            [32]byte
-	schemaSourceRecovery        *driverSourceRecovery
+	schemaSourceRecovery        any
 }
 
 type ShardStoreBinding struct {

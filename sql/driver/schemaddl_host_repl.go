@@ -60,7 +60,7 @@ func (h schemaDDLHost) EnsureCaptureStorageLocked() (*durable.Table, error) {
 }
 
 func (h schemaDDLHost) SourceRecoveryCommand() ([]byte, bool) {
-	recovery := h.a.database.getSchemaSourceRecovery()
+	recovery, _ := h.a.database.getSchemaSourceRecovery().(*schemaddl.SchemaSourceRecoveryProof)
 	if recovery == nil {
 		return nil, false
 	}

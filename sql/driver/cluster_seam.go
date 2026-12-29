@@ -18,6 +18,15 @@ const (
 	clusterExtReplicatedShardStore = "replicated_shard_store"
 	clusterExtReplicatedApply      = "replicated_apply"
 	clusterExtReplicatedChildApply = "replicated_child_apply"
+
+	// Frozen cluster protocol constants mirrored here so core files do not
+	// import internal/repldriver just for immutable wire/format values.
+	clusterSystemTableName            = "__vibedb_replicated_state"
+	clusterTransitionCaptureTableName = "__vibedb_split_capture"
+	clusterDefaultVirtualBucketBits   = uint8(20)
+	clusterCurrentTupleVersion        = 1
+	clusterNativeMapperVersion        = 1
+	clusterMaxRelationsPerBundle      = 59
 )
 
 // ClusterCodec encodes, decodes, bounds-checks, and validates the opaque
@@ -526,7 +535,7 @@ type databaseClusterState struct {
 	schemaCheckpointAuthority    [32]byte
 	schemaAuthorization          [32]byte
 	schemaCatalogCAS             [32]byte
-	schemaSourceRecovery         *driverSourceRecovery
+	schemaSourceRecovery         any
 	distributedTxnFile           *os.File
 	distributedTxnTable          *durable.Table
 	replicatedSeedRecovery       bool
@@ -866,11 +875,11 @@ func (d *database) setSchemaCatalogCAS(v [32]byte) {
 	setDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaCatalogCAS }, v)
 }
 
-func (d *database) getSchemaSourceRecovery() *driverSourceRecovery {
-	return getDBClusterField(d, func(cs *databaseClusterState) **driverSourceRecovery { return &cs.schemaSourceRecovery })
+func (d *database) getSchemaSourceRecovery() any {
+	return getDBClusterField(d, func(cs *databaseClusterState) *any { return &cs.schemaSourceRecovery })
 }
-func (d *database) setSchemaSourceRecovery(v *driverSourceRecovery) {
-	setDBClusterField(d, func(cs *databaseClusterState) **driverSourceRecovery { return &cs.schemaSourceRecovery }, v)
+func (d *database) setSchemaSourceRecovery(v any) {
+	setDBClusterField(d, func(cs *databaseClusterState) *any { return &cs.schemaSourceRecovery }, v)
 }
 
 func (d *database) getDistributedTxnFile() *os.File {

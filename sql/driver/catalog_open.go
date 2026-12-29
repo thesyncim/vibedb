@@ -80,7 +80,9 @@ func openDatabaseWithShardStorePolicy(
 		d.setSchemaCheckpointAuthority(shardPolicy.schemaCheckpointAuthority)
 		d.setSchemaAuthorization(shardPolicy.schemaAuthorization)
 		d.setSchemaCatalogCAS(shardPolicy.schemaCatalogCAS)
-		d.setSchemaSourceRecovery(shardPolicy.schemaSourceRecovery)
+		if shardPolicy.schemaSourceRecovery != nil {
+			d.setSchemaSourceRecovery(shardPolicy.schemaSourceRecovery)
+		}
 	}
 	d.layoutEpoch.Store(newCatalogLayoutEpoch(nil, nil))
 	d.propertyGraphs = newNameTable[*propertyGraph](0)

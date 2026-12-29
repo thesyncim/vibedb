@@ -47,7 +47,7 @@ func TestReplicationHooksDefault(t *testing.T) {
 	if h.HasActiveReadCut(st) {
 		t.Fatal("empty txTable should report false")
 	}
-	st.readCut = new(replicatedstate.DataReadCut)
+	st.readCut = replReadCutAdapter{cut: new(replicatedstate.DataReadCut)}
 	if !h.HasActiveReadCut(st) {
 		t.Fatal("txTable with readCut should report true")
 	}
