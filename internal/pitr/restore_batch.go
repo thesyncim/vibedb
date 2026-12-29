@@ -1,8 +1,7 @@
 package pitr
 
 import (
-	"bytes"
-
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -14,103 +13,6 @@ type restorePendingMutation struct {
 	valOff   int
 	valLen   int
 	isDelete bool
-}
-
-type replayKeySlot struct {
-	hash     uint64
-	idxPlus1 int32
-	_        int32
-}
-
-// replayKeyIndex is a pointer-free open-addressing map from borrowed key bytes
-// (referencing restoreTableBatcher.keys) to entry index. It avoids allocating
-// heap strings for map lookups/inserts and holds zero GC pointers.
-type replayKeyIndex struct {
-	slots []replayKeySlot
-	mask  uint64
-	count int
-}
-
-func newReplayKeyIndex(capHint int) replayKeyIndex {
-	want := capHint + (capHint >> 2) + 4
-	n := 16
-	for n < want {
-		n <<= 1
-	}
-	return replayKeyIndex{
-		slots: make([]replayKeySlot, n),
-		mask:  uint64(n - 1),
-	}
-}
-
-func hashReplayKey(key []byte) uint64 {
-	var h uint64 = 14695981039346656037
-	for _, b := range key {
-		h ^= uint64(b)
-		h *= 1099511628211
-	}
-	h ^= h >> 30
-	h *= 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	return h
-}
-
-func (idx *replayKeyIndex) reset() {
-	clear(idx.slots)
-	idx.count = 0
-}
-
-func (idx *replayKeyIndex) find(entries []restorePendingMutation, keys []byte, key []byte, h uint64) (int, bool) {
-	if len(idx.slots) == 0 {
-		return 0, false
-	}
-	mask := idx.mask
-	i := h & mask
-	for {
-		s := idx.slots[i]
-		if s.idxPlus1 == 0 {
-			return 0, false
-		}
-		if s.hash == h {
-			e := entries[s.idxPlus1-1]
-			if bytes.Equal(keys[e.keyOff:e.keyOff+e.keyLen], key) {
-				return int(s.idxPlus1 - 1), true
-			}
-		}
-		i = (i + 1) & mask
-	}
-}
-
-func (idx *replayKeyIndex) grow(newCap int) {
-	old := idx.slots
-	idx.slots = make([]replayKeySlot, newCap)
-	idx.mask = uint64(newCap - 1)
-	mask := idx.mask
-	for _, s := range old {
-		if s.idxPlus1 == 0 {
-			continue
-		}
-		i := s.hash & mask
-		for idx.slots[i].idxPlus1 != 0 {
-			i = (i + 1) & mask
-		}
-		idx.slots[i] = s
-	}
-}
-
-func (idx *replayKeyIndex) put(entryIdx int, h uint64) {
-	if len(idx.slots) == 0 {
-		idx.grow(16)
-	} else if (idx.count+1)*5 > len(idx.slots)*4 {
-		idx.grow(len(idx.slots) << 1)
-	}
-	mask := idx.mask
-	i := h & mask
-	for idx.slots[i].idxPlus1 != 0 {
-		i = (i + 1) & mask
-	}
-	idx.slots[i] = replayKeySlot{hash: h, idxPlus1: int32(entryIdx + 1)}
-	idx.count++
 }
 
 // restoreTableBatcher buffers mutations replayed into restored.vdb up to
@@ -126,7 +28,7 @@ type restoreTableBatcher struct {
 	maxKeyBytes  int
 	maxDocBytes  int
 	entries      []restorePendingMutation
-	posByKey     replayKeyIndex
+	posByKey     *bytemap.Table[int32]
 	keys         []byte
 	vals         []byte
 	logicalBytes int
@@ -151,7 +53,7 @@ func newRestoreTableBatcherWithLimits(col *durable.Table, maxDocs, maxBytes int)
 		maxKeyBytes: col.MaxKeyBytes(),
 		maxDocBytes: col.MaxDocumentBytes(),
 		entries:     make([]restorePendingMutation, 0, min(maxDocs, 256)),
-		posByKey:    newReplayKeyIndex(min(maxDocs, 256)),
+		posByKey:    bytemap.NewTable[int32](min(maxDocs, 256)),
 	}
 }
 
@@ -167,8 +69,7 @@ func (b *restoreTableBatcher) add(key, val []byte, isDelete bool) error {
 		newValLen = len(val)
 	}
 
-	h := hashReplayKey(key)
-	if at, exists := b.posByKey.find(b.entries, b.keys, key, h); exists {
+	if at, exists := b.posByKey.Get(key); exists {
 		oldValLen := b.entries[at].valLen
 		newLogical := b.logicalBytes - oldValLen + newValLen
 		newArena := len(b.keys) + len(b.vals) + newValLen
@@ -215,32 +116,29 @@ func (b *restoreTableBatcher) add(key, val []byte, isDelete bool) error {
 		valLen:   newValLen,
 		isDelete: isDelete,
 	})
-	b.posByKey.put(len(b.entries)-1, h)
+	b.posByKey.Put(key, int32(len(b.entries)-1))
 	b.logicalBytes += addBytes
 	return nil
 }
 
-func decodeArchivedCommand(data []byte) ([]byte, replication.CommandView, bool) {
-	payload := data
-	cmd, err := replication.OpenCommand(payload)
-	if err != nil {
-		if _, stripped, splitErr := raftmodel.SplitEntryData(data); splitErr == nil {
-			if strippedCmd, openErr := replication.OpenCommand(stripped); openErr == nil {
-				payload = stripped
-				cmd = strippedCmd
-				err = nil
-			}
+func unwrapCommandPayload(data []byte) (raftmodel.EntryStamp, []byte, replication.CommandView, bool) {
+	if cmd, err := replication.OpenCommand(data); err == nil {
+		return raftmodel.EntryStamp{}, data, cmd, true
+	}
+	if stamp, stripped, err := raftmodel.SplitEntryData(data); err == nil {
+		if cmd, err := replication.OpenCommand(stripped); err == nil {
+			return stamp, stripped, cmd, true
 		}
 	}
-	return payload, cmd, err == nil && cmd.Kind() == replication.CommandMutationBatch
+	return raftmodel.EntryStamp{}, data, replication.CommandView{}, false
 }
 
 func (b *restoreTableBatcher) ApplyEntry(entry ArchivedEntry) error {
 	if len(entry.Data) == 0 {
 		return nil
 	}
-	payload, cmd, isBatch := decodeArchivedCommand(entry.Data)
-	if isBatch {
+	_, payload, cmd, ok := unwrapCommandPayload(entry.Data)
+	if ok && cmd.Kind() == replication.CommandMutationBatch {
 		if cmd.MutationCount() == 0 {
 			return nil
 		}
@@ -298,7 +196,7 @@ func (b *restoreTableBatcher) Flush() error {
 	b.entries = b.entries[:0]
 	b.keys = b.keys[:0]
 	b.vals = b.vals[:0]
-	b.posByKey.reset()
+	b.posByKey.Reset()
 	b.logicalBytes = 0
 	b.flushCount++
 	return nil

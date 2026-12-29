@@ -60,13 +60,8 @@ func (r *BackupRepository) openChunkedArtifactLocked(recipe ChunkRecipe) (*Publi
 					continue
 				}
 				r.activeChunkPins.Delete(hash[:])
-				if !r.closed && !r.failed && r.root != nil {
-					if !r.chunks.Has(hash[:]) &&
-						chunkPinCount(&r.stagingChunks, hash) == 0 &&
-						!r.isChunkPinnedByResumeLocked(hash) {
-						_ = r.root.Remove(chunkName(hash))
-						removedAny = true
-					}
+				if r.removeUnreferencedChunkLocked(hash) {
+					removedAny = true
 				}
 			}
 			if removedAny && r.root != nil {
@@ -93,21 +88,11 @@ func (cr *chunkedArtifactReader) Read(dst []byte) (int, error) {
 		}
 		entry := cr.recipe.Chunks[cr.chunkIdx]
 		cr.chunkIdx++
-		f, err := openBackupRegular(cr.root, chunkName(entry.ChunkHash), os.O_RDONLY, 0)
+		rawBlob, err := readBackupFile(cr.root, chunkName(entry.ChunkHash), int64(entry.StoredBytes), int64(entry.StoredBytes), cr.readBuf)
 		if err != nil {
 			return 0, errors.Join(ErrChunkCorrupt, err)
 		}
-		info, statErr := f.Stat()
-		if statErr != nil || info.Size() != int64(entry.StoredBytes) {
-			_ = f.Close()
-			return 0, errors.Join(ErrChunkCorrupt, statErr)
-		}
-		cr.readBuf = chunkReadBuffer(cr.readBuf, int(entry.StoredBytes))
-		_, readErr := io.ReadFull(f, cr.readBuf)
-		closeErr := f.Close()
-		if readErr != nil || closeErr != nil {
-			return 0, errors.Join(ErrChunkCorrupt, readErr, closeErr)
-		}
+		cr.readBuf = rawBlob
 		raw, hdr, decErr := decodeChunkBlob(cr.readBuf, entry.ChunkHash, cr.decompBuf)
 		if decErr != nil {
 			return 0, decErr

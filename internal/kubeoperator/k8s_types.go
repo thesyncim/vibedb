@@ -3,6 +3,7 @@ package kubeoperator
 import (
 	"encoding/json"
 	"maps"
+	"slices"
 	"time"
 )
 
@@ -41,14 +42,8 @@ type ObjectMeta struct {
 // DeepCopy returns an independent clone of ObjectMeta.
 func (m ObjectMeta) DeepCopy() ObjectMeta {
 	out := m
-	if m.CreationTimestamp != nil {
-		t := *m.CreationTimestamp
-		out.CreationTimestamp = &t
-	}
-	if m.DeletionTimestamp != nil {
-		t := *m.DeletionTimestamp
-		out.DeletionTimestamp = &t
-	}
+	out.CreationTimestamp = clonePtr(m.CreationTimestamp)
+	out.DeletionTimestamp = clonePtr(m.DeletionTimestamp)
 	if len(m.Labels) > 0 {
 		out.Labels = maps.Clone(m.Labels)
 	}
@@ -56,22 +51,14 @@ func (m ObjectMeta) DeepCopy() ObjectMeta {
 		out.Annotations = maps.Clone(m.Annotations)
 	}
 	if len(m.Finalizers) > 0 {
-		out.Finalizers = make([]string, len(m.Finalizers))
-		copy(out.Finalizers, m.Finalizers)
+		out.Finalizers = slices.Clone(m.Finalizers)
 	}
 	if len(m.OwnerReferences) > 0 {
 		out.OwnerReferences = make([]OwnerReference, len(m.OwnerReferences))
 		for i, ref := range m.OwnerReferences {
-			copied := ref
-			if ref.Controller != nil {
-				b := *ref.Controller
-				copied.Controller = &b
-			}
-			if ref.BlockOwnerDeletion != nil {
-				b := *ref.BlockOwnerDeletion
-				copied.BlockOwnerDeletion = &b
-			}
-			out.OwnerReferences[i] = copied
+			ref.Controller = clonePtr(ref.Controller)
+			ref.BlockOwnerDeletion = clonePtr(ref.BlockOwnerDeletion)
+			out.OwnerReferences[i] = ref
 		}
 	}
 	return out
@@ -127,7 +114,6 @@ type PodSecurityContext struct {
 // SecurityContext models container-level security controls.
 type SecurityContext struct {
 	AllowPrivilegeEscalation *bool         `json:"allowPrivilegeEscalation,omitempty"`
-	ReadOnlyRootFilesystem   *bool         `json:"readOnlyRootFilesystem,omitempty"`
 	Capabilities             *Capabilities `json:"capabilities,omitempty"`
 }
 
@@ -160,14 +146,8 @@ type TCPSocketAction struct {
 	Port IntOrString `json:"port"`
 }
 
-type HTTPGetAction struct {
-	Path string      `json:"path"`
-	Port IntOrString `json:"port"`
-}
-
 type Probe struct {
 	TCPSocket           *TCPSocketAction `json:"tcpSocket,omitempty"`
-	HTTPGet             *HTTPGetAction   `json:"httpGet,omitempty"`
 	InitialDelaySeconds int32            `json:"initialDelaySeconds,omitempty"`
 	PeriodSeconds       int32            `json:"periodSeconds,omitempty"`
 	TimeoutSeconds      int32            `json:"timeoutSeconds,omitempty"`
@@ -248,18 +228,10 @@ type PodCondition struct {
 	Message string          `json:"message,omitempty"`
 }
 
-type ContainerStatus struct {
-	Name         string `json:"name"`
-	Image        string `json:"image"`
-	Ready        bool   `json:"ready"`
-	RestartCount int32  `json:"restartCount"`
-}
-
 type PodStatus struct {
-	Phase             string            `json:"phase,omitempty"`
-	PodIP             string            `json:"podIP,omitempty"`
-	Conditions        []PodCondition    `json:"conditions,omitempty"`
-	ContainerStatuses []ContainerStatus `json:"containerStatuses,omitempty"`
+	Phase      string         `json:"phase,omitempty"`
+	PodIP      string         `json:"podIP,omitempty"`
+	Conditions []PodCondition `json:"conditions,omitempty"`
 }
 
 type Pod struct {
@@ -308,20 +280,10 @@ type StatefulSetSpec struct {
 	VolumeClaimTemplates                 []PersistentVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
 }
 
-type StatefulSetStatus struct {
-	Replicas        int32  `json:"replicas"`
-	ReadyReplicas   int32  `json:"readyReplicas"`
-	CurrentReplicas int32  `json:"currentReplicas"`
-	UpdatedReplicas int32  `json:"updatedReplicas"`
-	CurrentRevision string `json:"currentRevision,omitempty"`
-	UpdateRevision  string `json:"updateRevision,omitempty"`
-}
-
 type StatefulSet struct {
 	TypeMeta `json:",inline"`
-	Metadata ObjectMeta        `json:"metadata"`
-	Spec     StatefulSetSpec   `json:"spec"`
-	Status   StatefulSetStatus `json:"status,omitempty"`
+	Metadata ObjectMeta      `json:"metadata"`
+	Spec     StatefulSetSpec `json:"spec"`
 }
 
 type RollingUpdateDeployment struct {
@@ -341,18 +303,10 @@ type DeploymentSpec struct {
 	Template PodTemplateSpec    `json:"template"`
 }
 
-type DeploymentStatus struct {
-	Replicas          int32 `json:"replicas"`
-	ReadyReplicas     int32 `json:"readyReplicas"`
-	AvailableReplicas int32 `json:"availableReplicas"`
-	UpdatedReplicas   int32 `json:"updatedReplicas"`
-}
-
 type Deployment struct {
 	TypeMeta `json:",inline"`
-	Metadata ObjectMeta       `json:"metadata"`
-	Spec     DeploymentSpec   `json:"spec"`
-	Status   DeploymentStatus `json:"status,omitempty"`
+	Metadata ObjectMeta     `json:"metadata"`
+	Spec     DeploymentSpec `json:"spec"`
 }
 
 type ServicePort struct {
@@ -396,18 +350,10 @@ type PodDisruptionBudgetSpec struct {
 	Selector       *LabelSelector `json:"selector"`
 }
 
-type PodDisruptionBudgetStatus struct {
-	CurrentHealthy     int32 `json:"currentHealthy"`
-	DesiredHealthy     int32 `json:"desiredHealthy"`
-	DisruptionsAllowed int32 `json:"disruptionsAllowed"`
-	ExpectedPods       int32 `json:"expectedPods"`
-}
-
 type PodDisruptionBudget struct {
 	TypeMeta `json:",inline"`
-	Metadata ObjectMeta                `json:"metadata"`
-	Spec     PodDisruptionBudgetSpec   `json:"spec"`
-	Status   PodDisruptionBudgetStatus `json:"status,omitempty"`
+	Metadata ObjectMeta              `json:"metadata"`
+	Spec     PodDisruptionBudgetSpec `json:"spec"`
 }
 
 type JobSpec struct {
@@ -428,16 +374,10 @@ type CronJobSpec struct {
 	JobTemplate                JobTemplateSpec `json:"jobTemplate"`
 }
 
-type CronJobStatus struct {
-	LastScheduleTime   *time.Time `json:"lastScheduleTime,omitempty"`
-	LastSuccessfulTime *time.Time `json:"lastSuccessfulTime,omitempty"`
-}
-
 type CronJob struct {
 	TypeMeta `json:",inline"`
-	Metadata ObjectMeta    `json:"metadata"`
-	Spec     CronJobSpec   `json:"spec"`
-	Status   CronJobStatus `json:"status,omitempty"`
+	Metadata ObjectMeta  `json:"metadata"`
+	Spec     CronJobSpec `json:"spec"`
 }
 
 type LeaseSpec struct {
@@ -494,6 +434,14 @@ func (n NamespacedName) String() string {
 		return n.Name
 	}
 	return n.Namespace + "/" + n.Name
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func boolPtr(v bool) *bool    { return &v }

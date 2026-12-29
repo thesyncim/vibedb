@@ -1,6 +1,7 @@
 package kubeoperator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -102,16 +103,21 @@ func (idx *shardMemberIndex) release() bool {
 	return keep
 }
 
-func (r *Reconciler) markRolloutWait(key NamespacedName, now time.Time) time.Time {
-	r.waitMu.Lock()
-	defer r.waitMu.Unlock()
+func (r *Reconciler) waitMapLocked() map[NamespacedName]time.Time {
 	if r.rolloutWaitSince == nil {
 		r.rolloutWaitSince = make(map[NamespacedName]time.Time)
 	}
-	if start, ok := r.rolloutWaitSince[key]; ok {
+	return r.rolloutWaitSince
+}
+
+func (r *Reconciler) markRolloutWait(key NamespacedName, now time.Time) time.Time {
+	r.waitMu.Lock()
+	defer r.waitMu.Unlock()
+	m := r.waitMapLocked()
+	if start, ok := m[key]; ok {
 		return start
 	}
-	r.rolloutWaitSince[key] = now
+	m[key] = now
 	return now
 }
 
@@ -123,10 +129,7 @@ func (r *Reconciler) resetRolloutWait(key NamespacedName) {
 
 func (r *Reconciler) setRolloutWait(key NamespacedName, t time.Time) {
 	r.waitMu.Lock()
-	if r.rolloutWaitSince == nil {
-		r.rolloutWaitSince = make(map[NamespacedName]time.Time)
-	}
-	r.rolloutWaitSince[key] = t
+	r.waitMapLocked()[key] = t
 	r.waitMu.Unlock()
 }
 
@@ -152,14 +155,9 @@ func (r *Reconciler) reconcileRollingUpgrade(
 
 	// Gate 1: Never roll any pod when Raft quorum is unhealthy.
 	if desired.VerifyQuorumBeforeRoll() && !quorumHealthy {
-		status.Phase = PhaseDegraded
-		status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
+		return r.requeueUpgrade(ctx, cluster, status, PhaseDegraded, ConditionTrue,
 			"WaitingForQuorum", "rolling upgrade paused: Raft quorum is unhealthy",
 			"QuorumUnhealthy", "rolling upgrade paused until Raft quorum recovers", now)
-		if err := r.updateStatus(ctx, cluster, *status); err != nil {
-			return ReconcileResult{}, false, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
 	}
 
 	// Gate 2: Require all desired shard pods to exist, be Ready, and report Raft replica catch-up
@@ -201,20 +199,12 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	if waitingReason != "" {
 		waitSince := r.markRolloutWait(key, now)
 		if now.Sub(waitSince) >= desired.ReadinessTimeout() {
-			status.Phase = PhaseDegraded
-			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
+			return r.requeueUpgrade(ctx, cluster, status, PhaseDegraded, ConditionFalse,
 				"UpgradeReadinessTimeout", fmt.Sprintf("rolling upgrade timed out after %s: %s", desired.ReadinessTimeout(), waitingReason),
 				"UpgradeReadinessTimeout", waitingReason, now)
-		} else {
-			status.Phase = PhaseUpgrading
-			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
-				"WaitingForPodCatchUp", waitingReason,
-				"Upgrading", waitingReason, now)
 		}
-		if err := r.updateStatus(ctx, cluster, *status); err != nil {
-			return ReconcileResult{}, false, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
+		return r.requeueUpgrade(ctx, cluster, status, PhaseUpgrading, ConditionTrue,
+			"WaitingForPodCatchUp", waitingReason, "Upgrading", waitingReason, now)
 	}
 
 	// All pods are ready and caught up; clear wait timer.
@@ -223,23 +213,14 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	if plan.shards == 0 {
 		if r.UpgradeControl != nil {
 			if status.ReadyGateways < desired.Spec.Gateways.Replicas || plan.gateways > 0 {
-				status.Phase = PhaseUpgrading
-				status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
+				return r.requeueUpgrade(ctx, cluster, status, PhaseUpgrading, ConditionTrue,
 					"WaitingForGateways", fmt.Sprintf("waiting for gateway pods to finish rolling to %s (%d/%d ready, %d outdated)", desired.Spec.Image, status.ReadyGateways, desired.Spec.Gateways.Replicas, plan.gateways),
 					"Upgrading", "waiting for all gateway pods to roll before finalizing active version", now)
-				if err := r.updateStatus(ctx, cluster, *status); err != nil {
-					return ReconcileResult{}, false, err
-				}
-				return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
 			}
 			if hasTargetVer {
 				finalState, finErr := r.UpgradeControl.Finalize(ctx, desired, targetVer)
 				if finErr != nil {
-					status.Phase = PhaseDegraded
-					status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
-						"UpgradeFinalizeFailed", finErr.Error(), "UpgradeFinalizeFailed", finErr.Error(), now)
-					_ = r.updateStatus(ctx, cluster, *status)
-					return ReconcileResult{}, false, finErr
+					return r.failUpgrade(ctx, cluster, status, "UpgradeFinalizeFailed", finErr, now)
 				}
 				if finalState.ActiveVersion.Valid() {
 					status.ActiveVersion = finalState.ActiveVersion.String()
@@ -255,11 +236,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	if r.UpgradeControl != nil && hasTargetVer {
 		upState, prepErr := r.UpgradeControl.EnsureRolling(ctx, desired, targetVer)
 		if prepErr != nil {
-			status.Phase = PhaseDegraded
-			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
-				"UpgradePrepareFailed", prepErr.Error(), "UpgradePrepareFailed", prepErr.Error(), now)
-			_ = r.updateStatus(ctx, cluster, *status)
-			return ReconcileResult{}, false, prepErr
+			return r.failUpgrade(ctx, cluster, status, "UpgradePrepareFailed", prepErr, now)
 		}
 		if upState.ActiveVersion.Valid() {
 			status.ActiveVersion = upState.ActiveVersion.String()
@@ -270,11 +247,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	// Before deleting a Raft leader pod, transfer leadership and drain gracefully.
 	if plan.leader && r.Admin != nil {
 		if drainErr := r.Admin.TransferLeadershipAndDrain(ctx, desired, victim, desired.DrainTimeout()); drainErr != nil {
-			status.Phase = PhaseDegraded
-			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
-				"LeaderDrainFailed", drainErr.Error(), "LeaderDrainFailed", drainErr.Error(), now)
-			_ = r.updateStatus(ctx, cluster, *status)
-			return ReconcileResult{}, false, drainErr
+			return r.failUpgrade(ctx, cluster, status, "LeaderDrainFailed", drainErr, now)
 		}
 	}
 
@@ -284,14 +257,9 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	}
 	r.setRolloutWait(key, now)
 
-	status.Phase = PhaseUpgrading
-	status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
+	return r.requeueUpgrade(ctx, cluster, status, PhaseUpgrading, ConditionTrue,
 		"RollingPod", fmt.Sprintf("rolling shard pod %s to %s (%d remaining)", victim, desired.Spec.Image, plan.shards-1),
 		"Upgrading", fmt.Sprintf("rolling shard pod %s", victim), now)
-	if err := r.updateStatus(ctx, cluster, *status); err != nil {
-		return ReconcileResult{}, false, err
-	}
-	return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
 }
 
 func (r *Reconciler) listComponentPods(ctx context.Context, namespace, clusterName, component string) ([]Pod, error) {
@@ -331,6 +299,40 @@ func countReadyPods(pods []Pod) int32 {
 	return count
 }
 
+func (r *Reconciler) requeueUpgrade(
+	ctx context.Context, cluster *VibeDBCluster, status *VibeDBClusterStatus,
+	phase ClusterPhase, upStatus ConditionStatus,
+	upReason, upMsg, readyReason, readyMsg string, now time.Time,
+) (ReconcileResult, bool, error) {
+	status.Phase = phase
+	status.setUpgradeConditions(cluster.Metadata.Generation, upStatus, upReason, upMsg, readyReason, readyMsg, now)
+	if err := r.updateStatus(ctx, cluster, *status); err != nil {
+		return ReconcileResult{}, false, err
+	}
+	return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
+}
+
+func (r *Reconciler) failUpgrade(
+	ctx context.Context, cluster *VibeDBCluster, status *VibeDBClusterStatus,
+	reason string, err error, now time.Time,
+) (ReconcileResult, bool, error) {
+	status.Phase = PhaseDegraded
+	msg := err.Error()
+	status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse, reason, msg, reason, msg, now)
+	_ = r.updateStatus(ctx, cluster, *status)
+	return ReconcileResult{}, false, err
+}
+
+func (status *VibeDBClusterStatus) setCond(condType string, st ConditionStatus, gen int64, reason, msg string, now time.Time) {
+	status.SetCondition(Condition{
+		Type:               condType,
+		Status:             st,
+		ObservedGeneration: gen,
+		Reason:             reason,
+		Message:            msg,
+	}, now)
+}
+
 func (status *VibeDBClusterStatus) setUpgradeConditions(
 	generation int64,
 	upgradingStatus ConditionStatus,
@@ -338,20 +340,8 @@ func (status *VibeDBClusterStatus) setUpgradeConditions(
 	readyReason, readyMessage string,
 	now time.Time,
 ) {
-	status.SetCondition(Condition{
-		Type:               ConditionUpgrading,
-		Status:             upgradingStatus,
-		ObservedGeneration: generation,
-		Reason:             upgradingReason,
-		Message:            upgradingMessage,
-	}, now)
-	status.SetCondition(Condition{
-		Type:               ConditionReady,
-		Status:             ConditionFalse,
-		ObservedGeneration: generation,
-		Reason:             readyReason,
-		Message:            readyMessage,
-	}, now)
+	status.setCond(ConditionUpgrading, upgradingStatus, generation, upgradingReason, upgradingMessage, now)
+	status.setCond(ConditionReady, ConditionFalse, generation, readyReason, readyMessage, now)
 }
 
 func (pod *Pod) containerImage(name string) string {
@@ -431,14 +421,10 @@ func (members *shardMemberIndex) appendJoinCandidates(dst []string, pods []Pod) 
 }
 
 func comparePodNames(a, b string) int {
-	oi, oj := extractOrdinal(a), extractOrdinal(b)
-	if oi < oj {
-		return -1
+	if c := cmp.Compare(extractOrdinal(a), extractOrdinal(b)); c != 0 {
+		return c
 	}
-	if oi > oj {
-		return 1
-	}
-	return strings.Compare(a, b)
+	return cmp.Compare(a, b)
 }
 
 func extractImageTag(image string) string {

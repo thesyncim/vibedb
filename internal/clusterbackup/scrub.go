@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"slices"
@@ -46,23 +44,6 @@ func (l *indexedFileList) set(idx int, name string) {
 	*l = slices.Insert(cur, pos, indexedFile{index: idx, name: name})
 }
 
-func putDigestString(tbl *bytemap.Table[int], vals *[]string, key [sha256.Size]byte, val string) {
-	if slot, ok := tbl.Get(key[:]); ok {
-		(*vals)[slot] = val
-		return
-	}
-	tbl.Put(key[:], len(*vals))
-	*vals = append(*vals, val)
-}
-
-func getDigestString(tbl *bytemap.Table[int], vals []string, key [sha256.Size]byte) (string, bool) {
-	slot, ok := tbl.Get(key[:])
-	if !ok {
-		return "", false
-	}
-	return vals[slot], true
-}
-
 func putDigestFile(tbl *bytemap.Table[int], lists *[]indexedFileList, key [sha256.Size]byte, idx int, name string) {
 	slot, ok := tbl.Get(key[:])
 	if !ok {
@@ -79,6 +60,21 @@ func getDigestFiles(tbl *bytemap.Table[int], lists []indexedFileList, key [sha25
 		return nil
 	}
 	return lists[slot]
+}
+
+func (r *ScrubReport) addFinding(kind, backup, file string, groupIdx int, detail string) {
+	r.Findings = append(r.Findings, ScrubFinding{Kind: kind, Backup: backup, File: file, GroupIndex: groupIdx, Detail: detail})
+}
+
+func addOrphanIndexedFiles(dst *[]string, certIdx *bytemap.Table[int], fileIdx *bytemap.Table[int], lists []indexedFileList) {
+	fileIdx.Iterate(func(key []byte, slot int) bool {
+		if !certIdx.Has(key) {
+			for _, f := range lists[slot] {
+				*dst = append(*dst, f.name)
+			}
+		}
+		return true
+	})
 }
 
 func errText(err error) string {
@@ -217,117 +213,35 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 			continue
 		}
 		if entry.Type()&fs.ModeType != 0 {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "invalid_entry",
-				File:   name,
-				Detail: "non-regular repository entry " + strconv.Quote(name) + " (type=" + entry.Type().String() + ")",
-			})
+			report.addFinding("invalid_entry", "", name, 0, "non-regular repository entry "+strconv.Quote(name)+" (type="+entry.Type().String()+")")
 			continue
 		}
 		if info, statErr := entry.Info(); statErr == nil && info.Size() > 0 {
 			report.OnDiskBytes += uint64(info.Size())
 		}
 
-		switch {
-		case func() bool {
-			d, ok := parseDigestName(name, "c-")
-			if ok {
-				putDigestString(&certFileIdx, &certFileNames, d, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			d, ok := parseDigestName(name, "d-")
-			if ok {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:   "pending_deletion",
-					Backup: digestText(d),
-					File:   name,
-					Detail: "unfinished deletion marker " + strconv.Quote(name),
-				})
-			}
-			return ok
-		}():
-		case func() bool {
-			d, idx, ok := parseArtifactName(name, "a-")
-			if ok {
-				putDigestFile(&flatFileIdx, &flatFileLists, d, idx, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			d, idx, ok := parseArtifactName(name, "m-")
-			if ok {
-				putDigestFile(&recipeFileIdx, &recipeFileLists, d, idx, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			h, ok := parseDigestName(name, "k-")
-			if ok {
-				putDigestString(&chunkFileIdx, &chunkFileNames, h, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			d, isTemp, ok := parseConsistentSidecarName(name)
-			if ok {
-				if isTemp {
-					report.OrphanFiles = append(report.OrphanFiles, name)
-				} else {
-					putDigestString(&consistentFileIdx, &consistentFileNames, d, name)
-				}
-			}
-			return ok
-		}():
-		case func() bool {
-			_, _, ok := parseResumeName(name)
-			if ok {
-				report.OrphanFiles = append(report.OrphanFiles, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			_, ok := parseDigestName(name, "tc-")
-			if ok {
-				report.OrphanFiles = append(report.OrphanFiles, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			_, _, ok := parseArtifactName(name, "ta-")
-			if ok {
-				report.OrphanFiles = append(report.OrphanFiles, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			_, _, ok := parseArtifactName(name, "tm-")
-			if ok {
-				report.OrphanFiles = append(report.OrphanFiles, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			_, ok := parseChunkTempName(name)
-			if ok {
-				report.OrphanFiles = append(report.OrphanFiles, name)
-			}
-			return ok
-		}():
-		case func() bool {
-			_, _, ok := parseArtifactName(name, "lb-")
-			if ok {
-				report.OrphanFiles = append(report.OrphanFiles, name)
-			}
-			return ok
-		}():
-		default:
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "unknown_entry",
-				File:   name,
-				Detail: "unrecognized file " + strconv.Quote(name) + " in backup repository",
-			})
+		kind, d, idx, ok := classifyRepoEntry(name)
+		if !ok {
+			report.addFinding("unknown_entry", "", name, 0, "unrecognized file "+strconv.Quote(name)+" in backup repository")
+			continue
+		}
+		switch kind {
+		case repoEntryCert:
+			slotPut(&certFileIdx, &certFileNames, nil, d, name)
+		case repoEntryDeleting:
+			report.addFinding("pending_deletion", digestText(d), name, 0, "unfinished deletion marker "+strconv.Quote(name))
+		case repoEntryArtifact:
+			putDigestFile(&flatFileIdx, &flatFileLists, d, idx, name)
+		case repoEntryRecipe:
+			putDigestFile(&recipeFileIdx, &recipeFileLists, d, idx, name)
+		case repoEntryChunk:
+			slotPut(&chunkFileIdx, &chunkFileNames, nil, d, name)
+		case repoEntryConsistent:
+			slotPut(&consistentFileIdx, &consistentFileNames, nil, d, name)
+		case repoEntryConsistentTemp, repoEntryResume, repoEntryResumeTemp,
+			repoEntryCertTemp, repoEntryArtifactTemp, repoEntryRecipeTemp,
+			repoEntryChunkTemp, repoEntryLiveDraft:
+			report.OrphanFiles = append(report.OrphanFiles, name)
 		}
 	}
 
@@ -349,48 +263,15 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 		if cause := context.Cause(ctx); cause != nil {
 			return ScrubReport{}, cause
 		}
-		name, _ := getDigestString(&certFileIdx, certFileNames, digest)
-		file, openErr := openBackupRegular(root, name, os.O_RDONLY, 0)
-		if openErr != nil {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "certificate_corrupt",
-				Backup: digestText(digest),
-				File:   name,
-				Detail: "open certificate: " + openErr.Error(),
-			})
-			continue
-		}
-		info, statErr := file.Stat()
-		if statErr != nil || info.Size() < HeaderBytes+GroupCutBytes+TrailerBytes || info.Size() > AbsoluteMaxCertificateBytes {
-			_ = file.Close()
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "certificate_corrupt",
-				Backup: digestText(digest),
-				File:   name,
-				Detail: "invalid certificate size: err=" + errText(statErr),
-			})
-			continue
-		}
-		raw := make([]byte, info.Size())
-		_, readErr := io.ReadFull(file, raw)
-		closeErr := file.Close()
-		if readErr != nil || closeErr != nil {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "certificate_corrupt",
-				Backup: digestText(digest),
-				File:   name,
-				Detail: "read certificate: " + errText(errors.Join(readErr, closeErr)),
-			})
+		name, _ := slotGet(&certFileIdx, certFileNames, digest)
+		raw, readErr := readBackupFile(root, name, HeaderBytes+GroupCutBytes+TrailerBytes, AbsoluteMaxCertificateBytes, nil)
+		if readErr != nil {
+			report.addFinding("certificate_corrupt", digestText(digest), name, 0, "read certificate: "+errText(readErr))
 			continue
 		}
 		cert, decErr := OpenCertificate(raw)
 		if decErr != nil || cert.Digest != digest {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "certificate_corrupt",
-				Backup: digestText(digest),
-				File:   name,
-				Detail: "certificate schema/digest verification failed: " + errText(decErr),
-			})
+			report.addFinding("certificate_corrupt", digestText(digest), name, 0, "certificate schema/digest verification failed: "+errText(decErr))
 			continue
 		}
 		certIdx.Put(digest[:], len(certs))
@@ -398,22 +279,8 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 	}
 
 	// Detect orphaned flat/recipe/sidecar files belonging to non-existent certs.
-	flatFileIdx.Iterate(func(key []byte, slot int) bool {
-		if !certIdx.Has(key) {
-			for _, f := range flatFileLists[slot] {
-				report.OrphanFiles = append(report.OrphanFiles, f.name)
-			}
-		}
-		return true
-	})
-	recipeFileIdx.Iterate(func(key []byte, slot int) bool {
-		if !certIdx.Has(key) {
-			for _, f := range recipeFileLists[slot] {
-				report.OrphanFiles = append(report.OrphanFiles, f.name)
-			}
-		}
-		return true
-	})
+	addOrphanIndexedFiles(&report.OrphanFiles, &certIdx, &flatFileIdx, flatFileLists)
+	addOrphanIndexedFiles(&report.OrphanFiles, &certIdx, &recipeFileIdx, recipeFileLists)
 	consistentFileIdx.Iterate(func(key []byte, slot int) bool {
 		if !certIdx.Has(key) {
 			report.OrphanFiles = append(report.OrphanFiles, consistentFileNames[slot])
@@ -445,7 +312,7 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 		if cause := context.Cause(ctx); cause != nil {
 			return ScrubReport{}, cause
 		}
-		certName, _ := getDigestString(&certFileIdx, certFileNames, digest)
+		certName, _ := slotGet(&certFileIdx, certFileNames, digest)
 		digestHex := digestText(digest)
 		summary := ScrubBackupSummary{
 			Certificate:       digestHex,
@@ -474,48 +341,22 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 		if err := CheckBuildIdentity(cert); err != nil {
 			summary.BuildCompatible = false
 			if !opts.AllowForeignBuild {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:   "build_identity_mismatch",
-					Backup: digestHex,
-					File:   certName,
-					Detail: err.Error(),
-				})
+				report.addFinding("build_identity_mismatch", digestHex, certName, 0, err.Error())
 			}
 		} else {
 			summary.BuildCompatible = true
 		}
 
 		// Consistency HLC sidecar check (if present).
-		if sidecarName, hasSidecar := getDigestString(&consistentFileIdx, consistentFileNames, digest); hasSidecar {
-			f, openErr := openBackupRegular(root, sidecarName, os.O_RDONLY, 0)
-			if openErr != nil {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:   "consistent_sidecar_corrupt",
-					Backup: digestHex,
-					File:   sidecarName,
-					Detail: openErr.Error(),
-				})
+		if sidecarName, hasSidecar := slotGet(&consistentFileIdx, consistentFileNames, digest); hasSidecar {
+			rawSidecar, readErr := readBackupFile(root, sidecarName, 0, AbsoluteMaxCertificateBytes, nil)
+			if readErr != nil {
+				report.addFinding("consistent_sidecar_corrupt", digestHex, sidecarName, 0, "read sidecar: "+errText(readErr))
+			} else if cc, ccErr := OpenConsistentCertificate(rawSidecar, cert); ccErr != nil {
+				report.addFinding("consistent_sidecar_corrupt", digestHex, sidecarName, 0, ccErr.Error())
 			} else {
-				rawSidecar, readErr := io.ReadAll(io.LimitReader(f, AbsoluteMaxCertificateBytes+1))
-				closeErr := f.Close()
-				if readErr != nil || closeErr != nil {
-					report.Findings = append(report.Findings, ScrubFinding{
-						Kind:   "consistent_sidecar_corrupt",
-						Backup: digestHex,
-						File:   sidecarName,
-						Detail: "read sidecar: " + errText(errors.Join(readErr, closeErr)),
-					})
-				} else if cc, ccErr := OpenConsistentCertificate(rawSidecar, cert); ccErr != nil {
-					report.Findings = append(report.Findings, ScrubFinding{
-						Kind:   "consistent_sidecar_corrupt",
-						Backup: digestHex,
-						File:   sidecarName,
-						Detail: ccErr.Error(),
-					})
-				} else {
-					summary.ConsistentHLCWall = cc.SnapshotTimestamp.WallTime
-					summary.ConsistentHLCLog = cc.SnapshotTimestamp.Logical
-				}
+				summary.ConsistentHLCWall = cc.SnapshotTimestamp.WallTime
+				summary.ConsistentHLCLog = cc.SnapshotTimestamp.Logical
 			}
 		}
 
@@ -524,12 +365,7 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 			summary.RangeCoverageOK = false
 			report.RangeCoverageOK = false
 			for _, issue := range rangeIssues {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:   issue.Kind,
-					Backup: digestHex,
-					File:   certName,
-					Detail: issue.Detail,
-				})
+				report.addFinding(issue.Kind, digestHex, certName, 0, issue.Detail)
 			}
 		}
 
@@ -569,23 +405,12 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 			recName, hasRecipe := recipeList.get(idx)
 			if !hasFlat && !hasRecipe {
 				summary.ArtifactsOK = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "missing_artifact",
-					Backup:     digestHex,
-					GroupIndex: idx,
-					Detail:     "group " + strconv.Itoa(idx) + " artifact missing (neither " + artifactName(digest, idx) + " nor " + recipeName(digest, idx) + " found)",
-				})
+				report.addFinding("missing_artifact", digestHex, "", idx, "group "+strconv.Itoa(idx)+" artifact missing (neither "+artifactName(digest, idx)+" nor "+recipeName(digest, idx)+" found)")
 				continue
 			}
 			if hasFlat && hasRecipe {
 				summary.ArtifactsOK = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "ambiguous_artifact",
-					Backup:     digestHex,
-					File:       recName,
-					GroupIndex: idx,
-					Detail:     "group " + strconv.Itoa(idx) + " has both flat artifact " + flatName + " and chunk recipe " + recName,
-				})
+				report.addFinding("ambiguous_artifact", digestHex, recName, idx, "group "+strconv.Itoa(idx)+" has both flat artifact "+flatName+" and chunk recipe "+recName)
 				continue
 			}
 
@@ -630,11 +455,7 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 	slices.Sort(report.OrphanFiles)
 	if opts.FailOnOrphans {
 		for _, name := range report.OrphanFiles {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "orphan_file",
-				File:   name,
-				Detail: "orphaned/incomplete upload artifact " + strconv.Quote(name),
-			})
+			report.addFinding("orphan_file", "", name, 0, "orphaned/incomplete upload artifact "+strconv.Quote(name))
 		}
 	}
 
@@ -644,79 +465,34 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 
 func verifyCertParentChain(cert Certificate, certIdx *bytemap.Table[int], certs []Certificate) []ScrubFinding {
 	digestHex := digestText(cert.Digest)
-	var visitedStack [16][sha256.Size]byte
-	visitedN := 0
-	var visitedSet bytemap.Set
-	defer visitedSet.Close()
-	useSet := false
+	fail := func(kind, backup, detail string) []ScrubFinding {
+		return []ScrubFinding{{Kind: kind, Backup: backup, Detail: detail}}
+	}
+	var visited cycleDetector
+	defer visited.close()
 	cur := cert
 	for {
-		if useSet {
-			if !visitedSet.Add(cur.Digest[:]) {
-				return []ScrubFinding{{
-					Kind:   "chain_cycle",
-					Backup: digestHex,
-					Detail: "incremental parent chain cycles at " + digestText(cur.Digest),
-				}}
-			}
-		} else {
-			for i := range visitedN {
-				if visitedStack[i] == cur.Digest {
-					return []ScrubFinding{{
-						Kind:   "chain_cycle",
-						Backup: digestHex,
-						Detail: "incremental parent chain cycles at " + digestText(cur.Digest),
-					}}
-				}
-			}
-			if visitedN < len(visitedStack) {
-				visitedStack[visitedN] = cur.Digest
-				visitedN++
-			} else {
-				useSet = true
-				visitedSet.Reserve(int(cert.ChainDepth) + 1)
-				for i := range visitedN {
-					visitedSet.Add(visitedStack[i][:])
-				}
-				visitedSet.Add(cur.Digest[:])
-			}
+		if !visited.add(cur.Digest, int(cert.ChainDepth)+1) {
+			return fail("chain_cycle", digestHex, "incremental parent chain cycles at "+digestText(cur.Digest))
 		}
 		if cur.ChainDepth == 0 {
 			if cur.Digest != cert.BaseBackupID {
-				return []ScrubFinding{{
-					Kind:   "broken_chain",
-					Backup: digestHex,
-					Detail: "base_backup_id " + digestText(cert.BaseBackupID) + " does not match root full backup " + digestText(cur.Digest),
-				}}
+				return fail("broken_chain", digestHex, "base_backup_id "+digestText(cert.BaseBackupID)+" does not match root full backup "+digestText(cur.Digest))
 			}
 			return nil
 		}
 		pSlot, ok := certIdx.Get(cur.ParentBackupID[:])
 		if !ok {
-			return []ScrubFinding{{
-				Kind:   "missing_parent",
-				Backup: digestText(cur.Digest),
-				Detail: "incremental backup " + digestText(cur.Digest) + " references missing parent " + digestText(cur.ParentBackupID),
-			}}
+			return fail("missing_parent", digestText(cur.Digest), "incremental backup "+digestText(cur.Digest)+" references missing parent "+digestText(cur.ParentBackupID))
 		}
 		parent := certs[pSlot]
 		if cur.ChainDepth != parent.ChainDepth+1 {
-			return []ScrubFinding{{
-				Kind:   "broken_chain",
-				Backup: digestHex,
-				Detail: "chain_depth=" + strconv.FormatUint(uint64(cur.ChainDepth), 10) +
-					" != parent " + digestText(parent.Digest) +
-					" chain_depth+1 (" + strconv.FormatUint(uint64(parent.ChainDepth+1), 10) + ")",
-			}}
+			return fail("broken_chain", digestHex, "chain_depth="+strconv.FormatUint(uint64(cur.ChainDepth), 10)+
+				" != parent "+digestText(parent.Digest)+" chain_depth+1 ("+strconv.FormatUint(uint64(parent.ChainDepth+1), 10)+")")
 		}
 		if cur.CatalogGeneration < parent.CatalogGeneration {
-			return []ScrubFinding{{
-				Kind:   "chain_generation_regression",
-				Backup: digestHex,
-				Detail: "catalog_generation=" + strconv.FormatUint(cur.CatalogGeneration, 10) +
-					" regressed below parent " + digestText(parent.Digest) +
-					" catalog_generation=" + strconv.FormatUint(parent.CatalogGeneration, 10),
-			}}
+			return fail("chain_generation_regression", digestHex, "catalog_generation="+strconv.FormatUint(cur.CatalogGeneration, 10)+
+				" regressed below parent "+digestText(parent.Digest)+" catalog_generation="+strconv.FormatUint(parent.CatalogGeneration, 10))
 		}
 		cur = parent
 	}

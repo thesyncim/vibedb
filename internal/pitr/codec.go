@@ -340,24 +340,25 @@ func (d *SegmentDecoder) maxDecompressed() int {
 }
 
 func parseSegmentHeaderRaw(data []byte) (SegmentHeader, error) {
+	fail := func(sentinel error, format string, args ...any) (SegmentHeader, error) {
+		return SegmentHeader{}, fmt.Errorf("%w: "+format, append([]any{sentinel}, args...)...)
+	}
 	if len(data) < SegmentHeaderSize {
-		return SegmentHeader{}, fmt.Errorf("%w: segment header too short (%d bytes)", ErrCorrupted, len(data))
+		return fail(ErrCorrupted, "segment header too short (%d bytes)", len(data))
 	}
-	if data[0] != segmentMagic[0] || data[1] != segmentMagic[1] || data[2] != segmentMagic[2] || data[3] != segmentMagic[3] {
-		return SegmentHeader{}, fmt.Errorf("%w: bad segment magic", ErrCorrupted)
+	if [4]byte(data[:4]) != segmentMagic {
+		return fail(ErrCorrupted, "bad segment magic")
 	}
-	version := data[4]
+	version, comp := data[4], CompressionKind(data[5])
 	if version != segmentFormatVersion {
-		return SegmentHeader{}, fmt.Errorf("%w: unsupported segment version %d", ErrCorrupted, version)
+		return fail(ErrCorrupted, "unsupported segment version %d", version)
 	}
-	comp := CompressionKind(data[5])
 	if comp != CompressionNone && comp != CompressionLZ4 {
-		return SegmentHeader{}, fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, comp)
+		return fail(ErrCorrupted, "unsupported compression %d", comp)
 	}
 	if binary.LittleEndian.Uint16(data[6:8]) != 0 {
-		return SegmentHeader{}, fmt.Errorf("%w: non-zero reserved header bytes", ErrCorrupted)
+		return fail(ErrCorrupted, "non-zero reserved header bytes")
 	}
-
 	hdr := SegmentHeader{
 		Version:         version,
 		Compression:     comp,
@@ -371,31 +372,23 @@ func parseSegmentHeaderRaw(data []byte) (SegmentHeader, error) {
 		UncompressedLen: binary.LittleEndian.Uint32(data[88:92]),
 	}
 	copy(hdr.PrevSegmentSHA256[:], data[48:80])
-
-	if hdr.RecordCount == 0 {
-		return SegmentHeader{}, fmt.Errorf("%w: zero record count", ErrCorrupted)
-	}
-	if hdr.FirstLSN == 0 || hdr.LastLSN < hdr.FirstLSN {
-		return SegmentHeader{}, fmt.Errorf("%w: invalid LSN range [%d, %d]", ErrCorrupted, hdr.FirstLSN, hdr.LastLSN)
-	}
-	lsnSpan := hdr.LastLSN - hdr.FirstLSN
-	if lsnSpan > uint64(hdr.RecordCount)-1 {
-		return SegmentHeader{}, fmt.Errorf("%w: LSN range [%d, %d] has gaps for %d records", ErrLSNGap, hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
-	}
-	if lsnSpan < uint64(hdr.RecordCount)-1 {
-		return SegmentHeader{}, fmt.Errorf("%w: LSN range [%d, %d] too small for %d records", ErrCorrupted, hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
-	}
-	if hdr.MaxTimestamp < hdr.MinTimestamp {
-		return SegmentHeader{}, fmt.Errorf("%w: invalid timestamp range [%d, %d]", ErrCorrupted, hdr.MinTimestamp, hdr.MaxTimestamp)
-	}
-	if hdr.UncompressedLen == 0 {
-		return SegmentHeader{}, fmt.Errorf("%w: zero uncompressed payload length", ErrCorrupted)
-	}
-	if hdr.Compression == CompressionNone && hdr.UncompressedLen != hdr.PayloadLen {
-		return SegmentHeader{}, fmt.Errorf("%w: uncompressed length %d != raw payload length %d", ErrCorrupted, hdr.UncompressedLen, hdr.PayloadLen)
-	}
-	if hdr.Compression == CompressionLZ4 && hdr.PayloadLen == 0 {
-		return SegmentHeader{}, fmt.Errorf("%w: empty lz4 payload", ErrCorrupted)
+	switch {
+	case hdr.RecordCount == 0:
+		return fail(ErrCorrupted, "zero record count")
+	case hdr.FirstLSN == 0 || hdr.LastLSN < hdr.FirstLSN:
+		return fail(ErrCorrupted, "invalid LSN range [%d, %d]", hdr.FirstLSN, hdr.LastLSN)
+	case hdr.LastLSN-hdr.FirstLSN > uint64(hdr.RecordCount)-1:
+		return fail(ErrLSNGap, "LSN range [%d, %d] has gaps for %d records", hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
+	case hdr.LastLSN-hdr.FirstLSN < uint64(hdr.RecordCount)-1:
+		return fail(ErrCorrupted, "LSN range [%d, %d] too small for %d records", hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
+	case hdr.MaxTimestamp < hdr.MinTimestamp:
+		return fail(ErrCorrupted, "invalid timestamp range [%d, %d]", hdr.MinTimestamp, hdr.MaxTimestamp)
+	case hdr.UncompressedLen == 0:
+		return fail(ErrCorrupted, "zero uncompressed payload length")
+	case hdr.Compression == CompressionNone && hdr.UncompressedLen != hdr.PayloadLen:
+		return fail(ErrCorrupted, "uncompressed length %d != raw payload length %d", hdr.UncompressedLen, hdr.PayloadLen)
+	case hdr.Compression == CompressionLZ4 && hdr.PayloadLen == 0:
+		return fail(ErrCorrupted, "empty lz4 payload")
 	}
 	return hdr, nil
 }
@@ -415,19 +408,25 @@ func parseSegmentHeaderFields(data []byte) (SegmentHeader, error) {
 	return hdr, nil
 }
 
+func verifySegmentChecksum(data []byte) ([32]byte, error) {
+	checksumOffset := len(data) - SegmentChecksumSize
+	expectedSum := sha256.Sum256(data[:checksumOffset])
+	if !bytes.Equal(expectedSum[:], data[checksumOffset:]) {
+		return [32]byte{}, fmt.Errorf("%w: segment sha256 checksum mismatch", ErrCorrupted)
+	}
+	return expectedSum, nil
+}
+
 func decodeSegmentHeader(data []byte) (SegmentHeader, [32]byte, error) {
 	hdr, err := parseSegmentHeaderFields(data)
 	if err != nil {
 		return SegmentHeader{}, [32]byte{}, err
 	}
-
-	checksumOffset := len(data) - SegmentChecksumSize
-	expectedSum := sha256.Sum256(data[:checksumOffset])
-	if !bytes.Equal(expectedSum[:], data[checksumOffset:]) {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment sha256 checksum mismatch", ErrCorrupted)
+	sum, err := verifySegmentChecksum(data)
+	if err != nil {
+		return SegmentHeader{}, [32]byte{}, err
 	}
-
-	return hdr, expectedSum, nil
+	return hdr, sum, nil
 }
 
 // decodeSegmentHeaderWithFullSHA verifies the segment header and trailing SHA-256
@@ -487,7 +486,7 @@ func (d *SegmentDecoder) DecodeStream(r io.Reader, fn func(WALRecord) error) ([]
 	var (
 		hdrRaw  [SegmentHeaderSize]byte
 		headers []SegmentHeader
-		lastSum [32]byte
+		chain   walChainValidator
 	)
 	maxSize := d.maxDecompressed()
 	maxLZ4Payload := uint64(maxSize)
@@ -501,28 +500,28 @@ func (d *SegmentDecoder) DecodeStream(r io.Reader, fn func(WALRecord) error) ([]
 			if len(headers) == 0 {
 				return nil, [32]byte{}, fmt.Errorf("%w: empty vpit stream", ErrCorrupted)
 			}
-			return headers, lastSum, nil
+			return headers, chain.prevSHA, nil
 		}
 		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return headers, lastSum, fmt.Errorf("%w: truncated segment header", ErrCorrupted)
+			return headers, chain.prevSHA, fmt.Errorf("%w: truncated segment header", ErrCorrupted)
 		}
 		if err != nil {
-			return headers, lastSum, err
+			return headers, chain.prevSHA, err
 		}
 
 		hdr, err := parseSegmentHeaderRaw(hdrRaw[:])
 		if err != nil {
-			return headers, lastSum, err
+			return headers, chain.prevSHA, err
 		}
 		if uint64(hdr.UncompressedLen) > uint64(maxSize) {
-			return headers, lastSum, fmt.Errorf("%w: decompressed segment length %d exceeds limit %d", ErrCorrupted, hdr.UncompressedLen, maxSize)
+			return headers, chain.prevSHA, fmt.Errorf("%w: decompressed segment length %d exceeds limit %d", ErrCorrupted, hdr.UncompressedLen, maxSize)
 		}
 		maxPayload := uint64(maxSize)
 		if hdr.Compression == CompressionLZ4 {
 			maxPayload = maxLZ4Payload
 		}
 		if uint64(hdr.PayloadLen) > maxPayload {
-			return headers, lastSum, fmt.Errorf("%w: encoded segment payload length %d exceeds limit %d", ErrCorrupted, hdr.PayloadLen, maxPayload)
+			return headers, chain.prevSHA, fmt.Errorf("%w: encoded segment payload length %d exceeds limit %d", ErrCorrupted, hdr.PayloadLen, maxPayload)
 		}
 
 		totalLen := SegmentHeaderSize + int(hdr.PayloadLen) + SegmentChecksumSize
@@ -534,32 +533,33 @@ func (d *SegmentDecoder) DecodeStream(r io.Reader, fn func(WALRecord) error) ([]
 		copy(d.streamBuf[:SegmentHeaderSize], hdrRaw[:])
 		if _, err := io.ReadFull(r, d.streamBuf[SegmentHeaderSize:totalLen]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return headers, lastSum, fmt.Errorf("%w: truncated segment payload", ErrCorrupted)
+				return headers, chain.prevSHA, fmt.Errorf("%w: truncated segment payload", ErrCorrupted)
 			}
-			return headers, lastSum, err
+			return headers, chain.prevSHA, err
 		}
 
-		checksumOffset := totalLen - SegmentChecksumSize
-		sum := sha256.Sum256(d.streamBuf[:checksumOffset])
-		if !bytes.Equal(sum[:], d.streamBuf[checksumOffset:totalLen]) {
-			return headers, lastSum, fmt.Errorf("%w: segment sha256 checksum mismatch", ErrCorrupted)
+		sum, err := verifySegmentChecksum(d.streamBuf[:totalLen])
+		if err != nil {
+			return headers, chain.prevSHA, err
 		}
 
-		if len(headers) > 0 {
-			prevHdr := headers[len(headers)-1]
-			if hdr.FirstLSN != prevHdr.LastLSN+1 {
-				return headers, lastSum, fmt.Errorf("%w: segment %d FirstLSN=%d != prev LastLSN+1=%d", ErrLSNGap, hdr.SegmentID, hdr.FirstLSN, prevHdr.LastLSN+1)
-			}
-			if hdr.PrevSegmentSHA256 != lastSum {
-				return headers, lastSum, fmt.Errorf("%w: segment %d PrevSegmentSHA256 mismatch", ErrChainBroken, hdr.SegmentID)
+		if chain.hasPrev {
+			var linkErr error
+			chain.verifyLink(fmt.Sprintf("%d", hdr.SegmentID), hdr, func(_ string, err error) {
+				if linkErr == nil {
+					linkErr = err
+				}
+			})
+			if linkErr != nil {
+				return headers, chain.prevSHA, linkErr
 			}
 		}
 
 		if err := d.decodePayload(d.streamBuf[:totalLen], hdr, fn); err != nil {
-			return headers, lastSum, err
+			return headers, chain.prevSHA, err
 		}
 		headers = append(headers, hdr)
-		lastSum = sum
+		chain.advance(hdr, sum)
 	}
 }
 
@@ -573,69 +573,68 @@ func (d *SegmentDecoder) DecodeFile(path string, fn func(WALRecord) error) ([]Se
 	return d.DecodeStream(f, fn)
 }
 
+func readCanonicalUvarint(payload []byte, offset int) (uint64, int, bool) {
+	v, n := binary.Uvarint(payload[offset:])
+	return v, offset + n, n > 0 && (n == 1 || payload[offset+n-1] != 0)
+}
+
+func readCanonicalVarint(payload []byte, offset int) (int64, int, bool) {
+	v, n := binary.Varint(payload[offset:])
+	return v, offset + n, n > 0 && (n == 1 || payload[offset+n-1] != 0)
+}
+
 // decodePayload decompresses (if needed) and decodes records from an already-verified segment.
 // Callers MUST have validated data and hdr via DecodeHeader before calling decodePayload.
 func (d *SegmentDecoder) decodePayload(data []byte, hdr SegmentHeader, fn func(WALRecord) error) error {
 	rawPayload := data[SegmentHeaderSize : len(data)-SegmentChecksumSize]
 	var payload []byte
-
 	switch hdr.Compression {
 	case CompressionNone:
 		payload = rawPayload
 	case CompressionLZ4:
-		decompressed, err := d.decompressLZ4(rawPayload, hdr.UncompressedLen)
-		if err != nil {
+		var err error
+		if payload, err = d.decompressLZ4(rawPayload, hdr.UncompressedLen); err != nil {
 			return err
 		}
-		payload = decompressed
 	default:
 		return fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, hdr.Compression)
 	}
 
-	offset := 0
-	var prevLSN uint64
-	var prevTS int64
-	var actualMinTS, actualMaxTS int64
-
+	var (
+		offset                           int
+		prevLSN                          uint64
+		prevTS, actualMinTS, actualMaxTS int64
+	)
 	for i := uint32(0); i < hdr.RecordCount; i++ {
 		if offset >= len(payload) {
 			return fmt.Errorf("%w: truncated record %d header", ErrCorrupted, i)
 		}
-
-		lsnDelta, n := binary.Uvarint(payload[offset:])
-		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+		lsnDelta, nextOff, ok := readCanonicalUvarint(payload, offset)
+		if !ok {
 			return fmt.Errorf("%w: invalid record %d LSN varint", ErrCorrupted, i)
 		}
-		offset += n
 		if lsnDelta > ^uint64(0)-prevLSN {
 			return fmt.Errorf("%w: record %d LSN overflow", ErrCorrupted, i)
 		}
 		lsn := prevLSN + lsnDelta
-
-		tsDelta, n := binary.Varint(payload[offset:])
-		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+		tsDelta, nextOff, ok := readCanonicalVarint(payload, nextOff)
+		if !ok {
 			return fmt.Errorf("%w: invalid record %d timestamp varint", ErrCorrupted, i)
 		}
-		offset += n
 		ts := prevTS + tsDelta
-
-		if offset >= len(payload) {
+		if nextOff >= len(payload) {
 			return fmt.Errorf("%w: truncated record %d kind", ErrCorrupted, i)
 		}
-		kind := RecordKind(payload[offset])
-		offset++
-
-		keyLen, n := binary.Uvarint(payload[offset:])
-		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+		kind := RecordKind(payload[nextOff])
+		keyLen, nextOff, ok := readCanonicalUvarint(payload, nextOff+1)
+		if !ok {
 			return fmt.Errorf("%w: invalid record %d key length varint", ErrCorrupted, i)
 		}
-		offset += n
-
-		valLen, n := binary.Uvarint(payload[offset:])
-		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+		valLen, nextOff, ok := readCanonicalUvarint(payload, nextOff)
+		if !ok {
 			return fmt.Errorf("%w: invalid record %d value length varint", ErrCorrupted, i)
 		}
-		offset += n
+		offset = nextOff
 
 		if keyLen > uint64(^uint32(0)) || valLen > uint64(^uint32(0)) {
 			return fmt.Errorf("%w: record %d key or value length exceeds uint32", ErrCorrupted, i)
@@ -649,46 +648,30 @@ func (d *SegmentDecoder) decodePayload(data []byte, hdr SegmentHeader, fn func(W
 		val := payload[offset : offset+int(valLen)]
 		offset += int(valLen)
 
-		if lsn == 0 {
+		switch {
+		case lsn == 0:
 			return fmt.Errorf("%w: record %d has LSN 0", ErrCorrupted, i)
-		}
-		if !validRecordKind(kind) {
+		case !validRecordKind(kind):
 			return fmt.Errorf("%w: record %d has invalid kind %d", ErrCorrupted, i, kind)
-		}
-		if i == 0 {
+		case i == 0:
 			if lsn != hdr.FirstLSN {
 				return fmt.Errorf("%w: first record LSN %d != header FirstLSN %d", ErrCorrupted, lsn, hdr.FirstLSN)
 			}
-			actualMinTS = ts
-			actualMaxTS = ts
-		} else {
-			if lsn <= prevLSN {
-				return fmt.Errorf("%w: non-monotonic LSN %d after %d", ErrCorrupted, lsn, prevLSN)
-			}
-			if lsn != prevLSN+1 {
-				return fmt.Errorf("%w: non-contiguous LSN %d after %d", ErrLSNGap, lsn, prevLSN)
-			}
-			if ts < actualMinTS {
-				actualMinTS = ts
-			}
-			if ts > actualMaxTS {
-				actualMaxTS = ts
-			}
+			actualMinTS, actualMaxTS = ts, ts
+		case lsn <= prevLSN:
+			return fmt.Errorf("%w: non-monotonic LSN %d after %d", ErrCorrupted, lsn, prevLSN)
+		case lsn != prevLSN+1:
+			return fmt.Errorf("%w: non-contiguous LSN %d after %d", ErrLSNGap, lsn, prevLSN)
+		default:
+			actualMinTS, actualMaxTS = min(actualMinTS, ts), max(actualMaxTS, ts)
 		}
 		if i == hdr.RecordCount-1 && lsn != hdr.LastLSN {
 			return fmt.Errorf("%w: last record LSN %d != header LastLSN %d", ErrCorrupted, lsn, hdr.LastLSN)
 		}
-		prevLSN = lsn
-		prevTS = ts
+		prevLSN, prevTS = lsn, ts
 
 		if fn != nil {
-			if err := fn(WALRecord{
-				LSN:               lsn,
-				TimestampUnixNano: ts,
-				Kind:              kind,
-				Key:               key,
-				Value:             val,
-			}); err != nil {
+			if err := fn(WALRecord{LSN: lsn, TimestampUnixNano: ts, Kind: kind, Key: key, Value: val}); err != nil {
 				return err
 			}
 		}
@@ -813,28 +796,24 @@ func (w *segmentStreamWriter) Commit(targetPath string) (segments int, lastSegSH
 		return 0, [32]byte{}, [32]byte{}, nil
 	}
 	w.committing = true
-	if err := w.file.Sync(); err != nil {
+	defer func() {
 		w.committing = false
+		w.releaseHash()
+	}()
+	if err := w.file.Sync(); err != nil {
 		_ = w.Close()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: fsync staged vpit file: %w", err)
 	}
 	if err := w.Close(); err != nil {
-		w.committing = false
-		w.releaseHash()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: close staged vpit file: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
-		w.releaseHash()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: create parent directory for %q: %w", targetPath, err)
 	}
-	if err := os.Rename(w.stagePath, targetPath); err != nil {
-		w.releaseHash()
-		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: rename %q -> %q: %w", w.stagePath, targetPath, err)
+	if err := renameAndSyncDir(w.stagePath, targetPath, false); err != nil {
+		return 0, [32]byte{}, [32]byte{}, err
 	}
-	_ = syncDir(filepath.Dir(targetPath))
 	w.fileHash.h.Sum(fileSHA[:0])
-	w.committing = false
-	w.releaseHash()
 	return w.segments, w.prevSHA, fileSHA, nil
 }
 

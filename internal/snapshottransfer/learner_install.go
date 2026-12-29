@@ -84,38 +84,31 @@ func (s *LearnerInstallSettlement) settle() error {
 	return s.settleLocked()
 }
 
-func (s *LearnerInstallSettlement) settleLocked() error {
-	if s.runtime != nil {
-		if err := learnerInstallCloseRuntime(s.runtime); err != nil {
-			return err
-		}
-		s.runtime = nil
+func closeField[T any](slot **T, closeFn func(*T) error) error {
+	if *slot == nil {
+		return nil
 	}
-	if s.stage != nil {
-		if err := learnerInstallCloseStage(s.stage); err != nil {
-			return err
-		}
-		s.stage = nil
+	if err := closeFn(*slot); err != nil {
+		return err
 	}
-	if s.apply != nil {
-		if err := learnerInstallCloseApply(s.apply); err != nil {
-			return err
-		}
-		s.apply = nil
-	}
-	if s.database != nil {
-		if err := learnerInstallCloseDatabase(s.database); err != nil {
-			return err
-		}
-		s.database = nil
-	}
-	if s.wal != nil {
-		if err := learnerInstallCloseWAL(s.wal); err != nil {
-			return err
-		}
-		s.wal = nil
-	}
+	*slot = nil
 	return nil
+}
+
+func (s *LearnerInstallSettlement) settleLocked() error {
+	if err := closeField(&s.runtime, learnerInstallCloseRuntime); err != nil {
+		return err
+	}
+	if err := closeField(&s.stage, learnerInstallCloseStage); err != nil {
+		return err
+	}
+	if err := closeField(&s.apply, learnerInstallCloseApply); err != nil {
+		return err
+	}
+	if err := closeField(&s.database, learnerInstallCloseDatabase); err != nil {
+		return err
+	}
+	return closeField(&s.wal, learnerInstallCloseWAL)
 }
 
 // LearnerInstallPlan contains only independently retained cold control-plane
@@ -215,7 +208,7 @@ func InstallPublishedLearner(plan LearnerInstallPlan) (raftmember.RuntimeIdentit
 				return raftmember.RuntimeIdentity{}, err
 			}
 		}
-		reader := budgetedReader{ctx: ctx, budget: plan.Budget, lease: lease, reader: artifact}
+		reader := budgetedReader{ctx: ctx, budget: plan.Budget, lease: lease, reader: artifact, cost: stageCopyCost}
 		_, receiveErr := stage.Receive(reader, plan.Cursor.Persist)
 		closeErr := artifact.Close()
 		if lease != nil {

@@ -2,53 +2,32 @@ package pitr
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/ratelimit"
 )
 
-func lowerASCIIInto(dst []byte, s string) []byte {
-	n := min(len(dst), len(s))
-	for i := range n {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst[i] = c
-	}
-	return dst[:n]
-}
-
 func isRetryableS3Status(code int) bool {
-	switch code {
-	case http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusInternalServerError ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
 }
 
 func isRetryableS3Error(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var (
@@ -59,23 +38,11 @@ func isRetryableS3Error(ctx context.Context, err error) bool {
 	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	if errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ETIMEDOUT) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
+	return errors.Is(err, syscall.ECONNABORTED) || ratelimit.TransientIO(err)
 }
 
 func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw = strings.TrimSpace(raw); raw == "" {
 		return 0, false
 	}
 	if secs, err := strconv.Atoi(raw); err == nil {
@@ -88,11 +55,7 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(raw); err == nil {
-		d := t.Sub(now)
-		if d < 0 {
-			d = 0
-		}
-		return d, true
+		return max(t.Sub(now), 0), true
 	}
 	return 0, false
 }
@@ -113,29 +76,16 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 func (s *S3Store) retryDelay(attempt int, retryAfterHeader string) time.Duration {
 	if d, ok := parseRetryAfter(retryAfterHeader, s.now().UTC()); ok {
-		if d > s.retryMaxBackoff {
-			return s.retryMaxBackoff
-		}
-		return d
+		return min(d, s.retryMaxBackoff)
 	}
-	base := s.retryBaseBackoff
-	maxD := s.retryMaxBackoff
-	if base <= 0 {
+	if s.retryBaseBackoff <= 0 {
 		return 0
 	}
-	delay := base
-	for i := 0; i < attempt; i++ {
-		if delay >= maxD/2 {
-			delay = maxD
-			break
-		}
-		delay *= 2
+	delay := min(s.retryBaseBackoff, s.retryMaxBackoff)
+	for range attempt {
+		delay += min(delay, s.retryMaxBackoff-delay)
 	}
-	if delay > maxD {
-		delay = maxD
-	}
-	quarter := delay / 4
-	if quarter > 0 {
+	if quarter := delay / 4; quarter > 0 {
 		delay = delay - quarter + time.Duration(rand.Int64N(int64(quarter)+1))
 	}
 	return delay
@@ -143,88 +93,89 @@ func (s *S3Store) retryDelay(attempt int, retryAfterHeader string) time.Duration
 
 // doWithRetry executes an idempotent S3 HTTP request with bounded exponential
 // backoff, Retry-After handling, and fresh SigV4 signing on every attempt.
-// handleResp must always close resp.Body and returns (retryable, err).
+// handleResp owns closing resp.Body and returns (retryable, err). When
+// keepCallerCtx is true, the request stays bound to ctx so a streaming body
+// returned by handleResp may outlive the call.
 func (s *S3Store) doWithRetry(
 	ctx context.Context,
+	keepCallerCtx bool,
 	op, key, method, objectKey string,
 	query url.Values,
 	body []byte,
 	precomputedSHA256 string,
 	handleResp func(*http.Response) (retryable bool, err error),
 ) error {
-	payloadHash := precomputedSHA256
-	if payloadHash == "" && len(body) > 0 {
-		sum := sha256.Sum256(body)
-		payloadHash = hex.EncodeToString(sum[:])
+	var opBuf [64]byte
+	opLower := appendLowerASCII(opBuf[:0], op)
+	payloadHash, err := resolvePayloadSHA256(body, precomputedSHA256)
+	if err != nil {
+		return fmt.Errorf("pitr: s3 %s request: %w", opLower, err)
 	}
 
-	opCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
-	defer cancel()
+	opCtx := ctx
+	if !keepCallerCtx {
+		var cancel context.CancelFunc
+		opCtx, cancel = context.WithTimeout(ctx, s.requestTimeout)
+		defer cancel()
+	}
+
+	waitRetry := func(attempt int, retryAfter string, fallback error) error {
+		if sleepErr := s.sleep(opCtx, s.retryDelay(attempt, retryAfter)); sleepErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fallback
+		}
+		return nil
+	}
 
 	for attempt := 0; attempt < s.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		req, err := s.newSignedRequest(opCtx, method, objectKey, query, body, payloadHash)
-		if err != nil {
-			var opBuf [64]byte
-			return fmt.Errorf("pitr: s3 %s request: %w", lowerASCIIInto(opBuf[:], op), err)
+		req, reqErr := s.newSignedRequest(opCtx, method, objectKey, query, body, payloadHash)
+		if reqErr != nil {
+			return fmt.Errorf("pitr: s3 %s request: %w", opLower, reqErr)
 		}
-		resp, err := s.client.Do(req)
-		if err != nil {
-			if attempt+1 < s.maxAttempts && isRetryableS3Error(opCtx, err) {
-				delay := s.retryDelay(attempt, "")
-				if sleepErr := s.sleep(opCtx, delay); sleepErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					var opBuf [64]byte
-					return fmt.Errorf("pitr: s3 %s %q: %w", lowerASCIIInto(opBuf[:], op), key, err)
+		resp, doErr := s.client.Do(req)
+		if doErr != nil {
+			fallback := fmt.Errorf("pitr: s3 %s %q: %w", opLower, key, doErr)
+			if attempt+1 < s.maxAttempts && isRetryableS3Error(opCtx, doErr) {
+				if err := waitRetry(attempt, "", fallback); err != nil {
+					return err
 				}
 				continue
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			var opBuf [64]byte
-			return fmt.Errorf("pitr: s3 %s %q: %w", lowerASCIIInto(opBuf[:], op), key, err)
+			return fallback
 		}
-
 		if isRetryableS3Status(resp.StatusCode) {
 			statusErr := s3StatusError(op, key, resp)
 			retryAfter := resp.Header.Get("Retry-After")
 			drainAndClose(resp.Body)
 			if attempt+1 < s.maxAttempts && opCtx.Err() == nil {
-				delay := s.retryDelay(attempt, retryAfter)
-				if sleepErr := s.sleep(opCtx, delay); sleepErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					return statusErr
+				if err := waitRetry(attempt, retryAfter, statusErr); err != nil {
+					return err
 				}
 				continue
 			}
 			return statusErr
 		}
-
 		retryable, handleErr := handleResp(resp)
 		if handleErr == nil {
 			return nil
 		}
 		if retryable && attempt+1 < s.maxAttempts && isRetryableS3Error(opCtx, handleErr) {
-			delay := s.retryDelay(attempt, "")
-			if sleepErr := s.sleep(opCtx, delay); sleepErr != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				return handleErr
+			if err := waitRetry(attempt, "", handleErr); err != nil {
+				return err
 			}
 			continue
 		}
 		return handleErr
 	}
-	var opBuf [64]byte
-	return fmt.Errorf("pitr: s3 %s %q: exhausted %d attempts", lowerASCIIInto(opBuf[:], op), key, s.maxAttempts)
+	return fmt.Errorf("pitr: s3 %s %q: exhausted %d attempts", opLower, key, s.maxAttempts)
 }
 
 type s3HTTPStatusError struct {

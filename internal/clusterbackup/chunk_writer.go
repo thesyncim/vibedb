@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"hash"
-	"os"
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
@@ -118,38 +117,10 @@ func (w *chunkStreamWriter) flushChunk() error {
 
 	// Fast path: check if this content-addressed chunk is already committed in
 	// the repository (or already staged by another group/earlier chunk in this op).
-	w.repo.mu.Lock()
-	if w.repo.closed || w.repo.failed {
-		w.repo.mu.Unlock()
-		return ErrRepository
-	}
-	if meta, exists := w.repo.chunks.Get(chunkHash[:]); exists {
-		if meta.rawBytes != rawLen {
-			w.repo.mu.Unlock()
-			return ErrChunkCorrupt
-		}
-		incChunkPin(&w.repo.stagingChunks, chunkHash)
-		w.repo.mu.Unlock()
-		w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
+	if reused, err := w.tryPinExistingChunk(chunkHash, rawLen); err != nil {
+		return err
+	} else if reused {
 		return nil
-	}
-	w.repo.mu.Unlock()
-
-	if w.createdByOpMu != nil {
-		w.createdByOpMu.Lock()
-		if meta, exists := w.createdByOp.Get(chunkHash[:]); exists {
-			w.createdByOpMu.Unlock()
-			w.repo.mu.Lock()
-			if w.repo.closed || w.repo.failed {
-				w.repo.mu.Unlock()
-				return ErrRepository
-			}
-			incChunkPin(&w.repo.stagingChunks, chunkHash)
-			w.repo.mu.Unlock()
-			w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
-			return nil
-		}
-		w.createdByOpMu.Unlock()
 	}
 
 	// Encode and atomically persist the new content-addressed chunk blob.
@@ -193,6 +164,37 @@ func (w *chunkStreamWriter) flushChunk() error {
 	return nil
 }
 
+func (w *chunkStreamWriter) tryPinExistingChunk(chunkHash [sha256.Size]byte, rawLen uint32) (bool, error) {
+	var opMeta chunkMeta
+	var inOp bool
+	if w.createdByOpMu != nil {
+		w.createdByOpMu.Lock()
+		opMeta, inOp = w.createdByOp.Get(chunkHash[:])
+		w.createdByOpMu.Unlock()
+	}
+	w.repo.mu.Lock()
+	if w.repo.closed || w.repo.failed {
+		w.repo.mu.Unlock()
+		return false, ErrRepository
+	}
+	meta, exists := w.repo.chunks.Get(chunkHash[:])
+	if exists && meta.rawBytes != rawLen {
+		w.repo.mu.Unlock()
+		return false, ErrChunkCorrupt
+	}
+	if !exists && inOp {
+		meta, exists = opMeta, true
+	}
+	if exists {
+		incChunkPin(&w.repo.stagingChunks, chunkHash)
+	}
+	w.repo.mu.Unlock()
+	if exists {
+		w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
+	}
+	return exists, nil
+}
+
 func (w *chunkStreamWriter) recordReusedChunk(chunkHash [sha256.Size]byte, rawLen, storedBytes uint32) {
 	w.stagedHashes = append(w.stagedHashes, chunkHash)
 	w.entries = append(w.entries, ChunkRecipeEntry{
@@ -222,16 +224,9 @@ func (r *BackupRepository) writeContentAddressedChunk(
 	root := r.root
 	r.mu.RUnlock()
 
-	file, err := openBackupRegular(root, tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return 0, false, err
-	}
-	writeErr := writeBackupFull(file, encoded)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
+	if err := writeBackupFile(root, tmpName, encoded); err != nil {
 		_ = root.Remove(tmpName)
-		return 0, false, errors.Join(writeErr, syncErr, closeErr)
+		return 0, false, err
 	}
 
 	r.mu.Lock()

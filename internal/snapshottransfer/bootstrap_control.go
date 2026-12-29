@@ -1,14 +1,12 @@
 package snapshottransfer
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 
@@ -115,16 +113,12 @@ type BootstrapControlOptions struct {
 // no serving authority. Fixed stripes serialize exact-operation retries while
 // a bounded semaphore limits independent bootstrap work.
 type BootstrapControlService struct {
-	journal       BootstrapJournal
+	core          controlCore[BootstrapRequest, BootstrapRecord]
 	receiver      BootstrapReceiver
 	installer     BootstrapInstaller
 	releaser      BootstrapArtifactReleaser
 	authorize     BootstrapAuthorizeFunc
 	sourceNode    BootstrapSourceNodeFunc
-	readDeadline  rafttransport.DeadlineFunc
-	writeDeadline rafttransport.DeadlineFunc
-	slots         chan struct{}
-	stripes       []sync.Mutex
 	receiverStats *Receiver
 	requests      atomic.Uint64
 	completions   atomic.Uint64
@@ -172,11 +166,23 @@ func NewBootstrapControlService(options BootstrapControlOptions) (*BootstrapCont
 		return nil, ErrBootstrapControl
 	}
 	service := &BootstrapControlService{
-		journal: options.Journal, receiver: options.Receiver, installer: options.Installer, releaser: options.Releaser,
+		core: newControlCore(options.MaxConcurrent, options.ReadDeadline, options.WriteDeadline,
+			controlCoreConfig[BootstrapRequest, BootstrapRecord]{
+				invalidErr: ErrBootstrapControl, missingErr: ErrBootstrapMissing,
+				conflictErr: ErrBootstrapConflict, outcomeErr: ErrBootstrapOutcomeUnknown,
+				operationOf: func(r BootstrapRequest) [32]byte { return r.Operation },
+				recordOp:    func(r BootstrapRecord) [32]byte { return r.Request.Operation },
+				recordReq:   func(r BootstrapRecord) BootstrapRequest { return r.Request },
+				validReq:    validBootstrapRequest,
+				validRec:    validBootstrapRecord,
+				newRunning: func(r BootstrapRequest) BootstrapRecord {
+					return BootstrapRecord{Request: r, Revision: 1, State: BootstrapRunning}
+				},
+				readRec:    options.Journal.ReadBootstrap,
+				publishRec: options.Journal.PublishBootstrap,
+			}),
+		receiver: options.Receiver, installer: options.Installer, releaser: options.Releaser,
 		authorize: options.Authorize, sourceNode: options.SourceNode,
-		readDeadline: options.ReadDeadline, writeDeadline: options.WriteDeadline,
-		slots:   make(chan struct{}, options.MaxConcurrent),
-		stripes: make([]sync.Mutex, options.MaxConcurrent),
 	}
 	service.receiverStats, _ = options.Receiver.(*Receiver)
 	return service, nil
@@ -205,9 +211,7 @@ func (service *BootstrapControlService) Serve(
 	}()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
-	if deadline := service.readDeadline(); deadline.IsZero() {
-		return ErrBootstrapControl
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
+	if err := setStreamDeadline(connection.SetReadDeadline, service.core.readDeadline, ErrBootstrapControl); err != nil {
 		return err
 	}
 	request, err := ReadBootstrapRequest(connection)
@@ -222,147 +226,67 @@ func (service *BootstrapControlService) serveRequest(
 ) error {
 	if service == nil || ctx == nil || connection == nil ||
 		connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		!validBootstrapRequest(request) {
-		return ErrBootstrapUnauthorized
-	}
-	identity := connection.PeerIdentity()
-	if !service.authorize(identity, request) {
+		!validBootstrapRequest(request) || !service.authorize(connection.PeerIdentity(), request) {
 		return ErrBootstrapUnauthorized
 	}
 	record, err := service.Execute(ctx, request)
 	if err != nil {
 		return err
 	}
-	if deadline := service.writeDeadline(); deadline.IsZero() {
-		return ErrBootstrapControl
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	return WriteBootstrapResponse(connection, record)
+	return service.core.writeResponse(connection, func(w io.Writer) error {
+		return WriteBootstrapResponse(w, record)
+	})
 }
 
 // Execute durably records exact intent before network or install work. Every
 // retry either resumes the same descriptor or returns the already-settled
 // terminal identity.
-func (service *BootstrapControlService) Execute(
-	ctx context.Context,
-	request BootstrapRequest,
-) (BootstrapRecord, error) {
-	if service == nil || ctx == nil || !validBootstrapRequest(request) {
+func (service *BootstrapControlService) Execute(ctx context.Context, request BootstrapRequest) (BootstrapRecord, error) {
+	if service == nil {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return BootstrapRecord{}, cause
-	}
-	select {
-	case service.slots <- struct{}{}:
-		defer func() { <-service.slots }()
-	default:
-		return BootstrapRecord{}, ErrBound
-	}
-	stripe := &service.stripes[binary.LittleEndian.Uint64(request.Operation[:8])%uint64(len(service.stripes))]
-	stripe.Lock()
-	defer stripe.Unlock()
-
-	record, err := service.loadOrCreate(ctx, request)
-	if err != nil {
-		return record, err
-	}
-	if record.State == BootstrapComplete {
-		if err = service.releaser.ReleaseInstalledArtifact(ctx, request, record.Identity); err != nil {
-			return BootstrapRecord{}, err
-		}
-		return record, nil
-	}
-	installed, found, err := service.installer.ObserveInstalled(ctx, request.Descriptor)
-	if err != nil {
-		return BootstrapRecord{}, err
-	}
-	if !found {
-		source, ok := service.sourceNode(request.Descriptor)
-		if !ok || source == (rafttransport.NodeID{}) {
-			return BootstrapRecord{}, ErrBootstrapUnauthorized
-		}
-		if err = service.receiver.Receive(ctx, source, request.Descriptor); err != nil {
-			return BootstrapRecord{}, err
-		}
-		installed, err = service.installer.InstallPublishedLearner(ctx, request.Descriptor)
-		if err != nil {
-			observed, observedFound, observeErr := service.installer.ObserveInstalled(ctx, request.Descriptor)
-			if observeErr != nil || !observedFound {
-				return BootstrapRecord{}, errors.Join(err, observeErr)
+	return service.core.execute(ctx, request,
+		func(r BootstrapRecord) bool { return r.State == BootstrapComplete },
+		func(record BootstrapRecord) (BootstrapRecord, uint64, error) {
+			installed, found, err := service.installer.ObserveInstalled(ctx, request.Descriptor)
+			if err != nil {
+				return BootstrapRecord{}, 0, err
 			}
-			installed = observed
-		}
-	}
-	if !runtimeMatchesDescriptor(installed, request.Descriptor) {
-		return BootstrapRecord{}, ErrBootstrapConflict
-	}
-	terminal := record
-	terminal.Revision++
-	terminal.State = BootstrapComplete
-	terminal.Identity = installed
-	if err = service.publishExact(ctx, record.Revision, terminal); err != nil {
-		return BootstrapRecord{}, err
-	}
-	if err = service.releaser.ReleaseInstalledArtifact(ctx, request, installed); err != nil {
-		return BootstrapRecord{}, err
-	}
-	return terminal, nil
+			if !found {
+				source, ok := service.sourceNode(request.Descriptor)
+				if !ok || source == (rafttransport.NodeID{}) {
+					return BootstrapRecord{}, 0, ErrBootstrapUnauthorized
+				}
+				if err = service.receiver.Receive(ctx, source, request.Descriptor); err != nil {
+					return BootstrapRecord{}, 0, err
+				}
+				if installed, err = service.installer.InstallPublishedLearner(ctx, request.Descriptor); err != nil {
+					observed, ok, obsErr := service.installer.ObserveInstalled(ctx, request.Descriptor)
+					if obsErr != nil || !ok {
+						return BootstrapRecord{}, 0, errors.Join(err, obsErr)
+					}
+					installed = observed
+				}
+			}
+			if !runtimeMatchesDescriptor(installed, request.Descriptor) {
+				return BootstrapRecord{}, 0, ErrBootstrapConflict
+			}
+			return BootstrapRecord{Request: request, Revision: record.Revision + 1, State: BootstrapComplete, Identity: installed}, record.Revision, nil
+		},
+		func(r BootstrapRecord) error {
+			return service.releaser.ReleaseInstalledArtifact(ctx, request, r.Identity)
+		},
+	)
 }
 
 func (service *BootstrapControlService) Observe(
 	ctx context.Context,
 	operation [32]byte,
 ) (BootstrapRecord, error) {
-	if service == nil || ctx == nil || operation == ([32]byte{}) {
+	if service == nil {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
-	record, err := service.journal.ReadBootstrap(ctx, operation)
-	if err != nil {
-		return BootstrapRecord{}, err
-	}
-	if !validBootstrapRecord(record) || record.Request.Operation != operation {
-		return BootstrapRecord{}, ErrBootstrapConflict
-	}
-	return record, nil
-}
-
-func (service *BootstrapControlService) loadOrCreate(
-	ctx context.Context,
-	request BootstrapRequest,
-) (BootstrapRecord, error) {
-	record, err := service.journal.ReadBootstrap(ctx, request.Operation)
-	if errors.Is(err, ErrBootstrapMissing) {
-		record = BootstrapRecord{Request: request, Revision: 1, State: BootstrapRunning}
-		if err = service.publishExact(ctx, 0, record); err != nil {
-			return BootstrapRecord{}, err
-		}
-		return record, nil
-	}
-	if err != nil {
-		return BootstrapRecord{}, err
-	}
-	if !validBootstrapRecord(record) || record.Request != request {
-		return BootstrapRecord{}, ErrBootstrapConflict
-	}
-	return record, nil
-}
-
-func (service *BootstrapControlService) publishExact(
-	ctx context.Context,
-	expected uint64,
-	desired BootstrapRecord,
-) error {
-	err := service.journal.PublishBootstrap(ctx, expected, desired)
-	if err == nil {
-		return nil
-	}
-	settled, readErr := service.journal.ReadBootstrap(ctx, desired.Request.Operation)
-	if readErr == nil && equalBootstrapRecord(settled, desired) {
-		return nil
-	}
-	return errors.Join(ErrBootstrapOutcomeUnknown, err, readErr)
+	return service.core.observe(ctx, operation)
 }
 
 func validBootstrapRequest(request BootstrapRequest) bool {
@@ -381,10 +305,6 @@ func validBootstrapRecord(record BootstrapRecord) bool {
 	return runtimeMatchesDescriptor(record.Identity, record.Request.Descriptor)
 }
 
-func equalBootstrapRecord(left, right BootstrapRecord) bool {
-	return left == right
-}
-
 func runtimeMatchesDescriptor(identity raftmember.RuntimeIdentity, descriptor Descriptor) bool {
 	return runtimeIdentityValid(identity) && identity.Group == descriptor.Group &&
 		identity.MemberID == descriptor.TargetMember && identity.StoreID == descriptor.TargetStore &&
@@ -398,26 +318,24 @@ func AppendBootstrapRequest(dst []byte, request BootstrapRequest) ([]byte, error
 	}
 	start := len(dst)
 	dst = append(dst, make([]byte, BootstrapRequestBytes)...)
-	copy(dst[start:start+8], bootstrapRequestMagic[:])
-	copy(dst[start+8:start+40], request.Operation[:])
-	copy(dst[start+40:start+72], request.Step[:])
+	appendControlRequestPrefix(dst[start:], bootstrapRequestMagic, request.Operation, request.Step)
 	encoded, err := AppendDescriptor(dst[start+72:start+72], request.Descriptor)
 	if err != nil || len(encoded) != DescriptorBytes {
 		return dst[:start], errors.Join(ErrBootstrapControl, err)
 	}
-	copy(dst[start+72:], encoded)
 	return dst, nil
 }
 
 func OpenBootstrapRequest(raw []byte) (BootstrapRequest, error) {
-	if len(raw) != BootstrapRequestBytes || !bytes.Equal(raw[:8], bootstrapRequestMagic[:]) {
+	if len(raw) != BootstrapRequestBytes {
 		return BootstrapRequest{}, ErrBootstrapControl
 	}
-	var request BootstrapRequest
-	copy(request.Operation[:], raw[8:40])
-	copy(request.Step[:], raw[40:72])
+	op, step, err := openControlRequestPrefix(raw, bootstrapRequestMagic, ErrBootstrapControl)
+	if err != nil {
+		return BootstrapRequest{}, err
+	}
 	descriptor, err := OpenDescriptor(raw[72:])
-	request.Descriptor = descriptor
+	request := BootstrapRequest{Operation: op, Step: step, Descriptor: descriptor}
 	if err != nil || !validBootstrapRequest(request) {
 		return BootstrapRequest{}, errors.Join(ErrBootstrapControl, err)
 	}
@@ -426,19 +344,12 @@ func OpenBootstrapRequest(raw []byte) (BootstrapRequest, error) {
 
 func ReadBootstrapRequest(reader io.Reader) (BootstrapRequest, error) {
 	var raw [BootstrapRequestBytes]byte
-	if _, err := io.ReadFull(reader, raw[:]); err != nil {
-		return BootstrapRequest{}, err
-	}
-	return OpenBootstrapRequest(raw[:])
+	return readFixed(reader, raw[:], OpenBootstrapRequest)
 }
 
 func WriteBootstrapRequest(writer io.Writer, request BootstrapRequest) error {
 	var raw [BootstrapRequestBytes]byte
-	encoded, err := AppendBootstrapRequest(raw[:0], request)
-	if err != nil {
-		return err
-	}
-	return writeFull(writer, encoded)
+	return writeEncoded(writer, raw[:], request, AppendBootstrapRequest)
 }
 
 func AppendBootstrapResponse(dst []byte, record BootstrapRecord) ([]byte, error) {
@@ -453,50 +364,32 @@ func AppendBootstrapResponse(dst []byte, record BootstrapRecord) ([]byte, error)
 	start := len(dst)
 	dst = append(dst, make([]byte, length)...)
 	b := dst[start:]
-	copy(b[:8], bootstrapResponseMagic[:])
-	b[8] = byte(record.State)
-	binary.BigEndian.PutUint64(b[16:24], record.Revision)
-	copy(b[24:56], record.Request.Operation[:])
-	copy(b[56:88], record.Request.Step[:])
-	encodedDescriptor, err := AppendDescriptor(b[88:88], record.Request.Descriptor)
-	if err != nil || len(encodedDescriptor) != DescriptorBytes {
-		return dst[:start], errors.Join(ErrBootstrapControl, err)
+	if err := appendControlResponsePrefix(b, bootstrapResponseMagic, byte(record.State),
+		record.Revision, record.Request.Operation, record.Request.Step, record.Request.Descriptor, ErrBootstrapControl); err != nil {
+		return dst[:start], err
 	}
-	copy(b[88:320], encodedDescriptor)
-	appendRuntimeIdentity(b[320:464], identity)
-	binary.BigEndian.PutUint16(b[464:466], uint16(len(identity.Distribution)))
-	binary.BigEndian.PutUint16(b[466:468], uint16(len(identity.Shard)))
-	copy(b[bootstrapResponseBase:], identity.Distribution)
-	copy(b[bootstrapResponseBase+len(identity.Distribution):], identity.Shard)
+	appendLenPrefixedRuntimeIdentity(b[controlResponsePrefixBytes:], identity)
 	return dst, nil
 }
 
 func OpenBootstrapResponse(raw []byte) (BootstrapRecord, error) {
-	if len(raw) < bootstrapResponseBase || len(raw) > MaxBootstrapResponseBytes ||
-		!bytes.Equal(raw[:8], bootstrapResponseMagic[:]) || raw[8] != byte(BootstrapComplete) ||
-		!allZero(raw[9:16]) {
+	if len(raw) < bootstrapResponseBase || len(raw) > MaxBootstrapResponseBytes {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
-	distributionBytes := int(binary.BigEndian.Uint16(raw[464:466]))
-	shardBytes := int(binary.BigEndian.Uint16(raw[466:468]))
-	if distributionBytes == 0 || shardBytes == 0 ||
-		distributionBytes > replication.MaxIdentityBytes || shardBytes > replication.MaxIdentityBytes ||
-		len(raw) != bootstrapResponseBase+distributionBytes+shardBytes {
-		return BootstrapRecord{}, ErrBootstrapControl
-	}
-	var record BootstrapRecord
-	record.State = BootstrapComplete
-	record.Revision = binary.BigEndian.Uint64(raw[16:24])
-	copy(record.Request.Operation[:], raw[24:56])
-	copy(record.Request.Step[:], raw[56:88])
-	descriptor, err := OpenDescriptor(raw[88:320])
+	_, revision, operation, step, descriptor, err := openControlResponsePrefix(
+		raw, bootstrapResponseMagic, func(s byte) bool { return s == byte(BootstrapComplete) }, ErrBootstrapControl,
+	)
 	if err != nil {
-		return BootstrapRecord{}, errors.Join(ErrBootstrapControl, err)
+		return BootstrapRecord{}, err
 	}
-	record.Request.Descriptor = descriptor
-	record.Identity = openRuntimeIdentity(raw[320:464])
-	record.Identity.Distribution = string(raw[bootstrapResponseBase : bootstrapResponseBase+distributionBytes])
-	record.Identity.Shard = string(raw[bootstrapResponseBase+distributionBytes:])
+	identity, err := openLenPrefixedRuntimeIdentity(raw[controlResponsePrefixBytes:], ErrBootstrapControl)
+	if err != nil {
+		return BootstrapRecord{}, err
+	}
+	record := BootstrapRecord{
+		Request:  BootstrapRequest{Operation: operation, Step: step, Descriptor: descriptor},
+		Revision: revision, State: BootstrapComplete, Identity: identity,
+	}
 	if !validBootstrapRecord(record) {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
@@ -523,38 +416,45 @@ func ReadBootstrapResponse(reader io.Reader) (BootstrapRecord, error) {
 
 func WriteBootstrapResponse(writer io.Writer, record BootstrapRecord) error {
 	var raw [MaxBootstrapResponseBytes]byte
-	encoded, err := AppendBootstrapResponse(raw[:0], record)
-	if err != nil {
-		return err
-	}
-	return writeFull(writer, encoded)
+	return writeEncoded(writer, raw[:], record, AppendBootstrapResponse)
 }
 
-func appendRuntimeIdentity(dst []byte, identity raftmember.RuntimeIdentity) {
-	copy(dst[0:16], identity.Group.ClusterID[:])
-	copy(dst[16:32], identity.Group.ClusterIncarnation[:])
-	binary.BigEndian.PutUint64(dst[32:40], identity.Group.TopologyRecoveryEpoch)
-	copy(dst[40:56], identity.Group.ShardIncarnation[:])
-	copy(dst[56:72], identity.Group.GroupID[:])
+func appendLenPrefixedRuntimeIdentity(dst []byte, identity raftmember.RuntimeIdentity) {
+	appendGroupKey(dst[0:72], identity.Group)
 	binary.BigEndian.PutUint64(dst[72:80], identity.AllocationGeneration)
 	binary.BigEndian.PutUint64(dst[80:88], identity.MemberID)
 	copy(dst[88:104], identity.StoreID[:])
 	binary.BigEndian.PutUint64(dst[104:112], identity.NodeIncarnation)
 	copy(dst[112:144], identity.RelationManifestDigest[:])
+	binary.BigEndian.PutUint16(dst[144:146], uint16(len(identity.Distribution)))
+	binary.BigEndian.PutUint16(dst[146:148], uint16(len(identity.Shard)))
+	cursor := 148
+	cursor += copy(dst[cursor:], identity.Distribution)
+	copy(dst[cursor:], identity.Shard)
 }
 
-func openRuntimeIdentity(src []byte) (identity raftmember.RuntimeIdentity) {
-	copy(identity.Group.ClusterID[:], src[0:16])
-	copy(identity.Group.ClusterIncarnation[:], src[16:32])
-	identity.Group.TopologyRecoveryEpoch = binary.BigEndian.Uint64(src[32:40])
-	copy(identity.Group.ShardIncarnation[:], src[40:56])
-	copy(identity.Group.GroupID[:], src[56:72])
-	identity.AllocationGeneration = binary.BigEndian.Uint64(src[72:80])
-	identity.MemberID = binary.BigEndian.Uint64(src[80:88])
+func openLenPrefixedRuntimeIdentity(src []byte, invalidErr error) (raftmember.RuntimeIdentity, error) {
+	if len(src) < 148 {
+		return raftmember.RuntimeIdentity{}, invalidErr
+	}
+	distributionBytes := int(binary.BigEndian.Uint16(src[144:146]))
+	shardBytes := int(binary.BigEndian.Uint16(src[146:148]))
+	if distributionBytes == 0 || shardBytes == 0 ||
+		distributionBytes > replication.MaxIdentityBytes || shardBytes > replication.MaxIdentityBytes ||
+		len(src) != 148+distributionBytes+shardBytes {
+		return raftmember.RuntimeIdentity{}, invalidErr
+	}
+	identity := raftmember.RuntimeIdentity{
+		Group:                openGroupKey(src[0:72]),
+		AllocationGeneration: binary.BigEndian.Uint64(src[72:80]),
+		MemberID:             binary.BigEndian.Uint64(src[80:88]),
+		NodeIncarnation:      binary.BigEndian.Uint64(src[104:112]),
+		Distribution:         string(src[148 : 148+distributionBytes]),
+		Shard:                string(src[148+distributionBytes:]),
+	}
 	copy(identity.StoreID[:], src[88:104])
-	identity.NodeIncarnation = binary.BigEndian.Uint64(src[104:112])
 	copy(identity.RelationManifestDigest[:], src[112:144])
-	return identity
+	return identity, nil
 }
 
 func runtimeIdentityValid(identity raftmember.RuntimeIdentity) bool {
@@ -564,13 +464,4 @@ func runtimeIdentityValid(identity raftmember.RuntimeIdentity) bool {
 		len(identity.Distribution) <= replication.MaxIdentityBytes && len(identity.Shard) <= replication.MaxIdentityBytes &&
 		utf8.ValidString(identity.Distribution) && utf8.ValidString(identity.Shard) &&
 		!strings.ContainsRune(identity.Distribution, 0) && !strings.ContainsRune(identity.Shard, 0)
-}
-
-func allZero(src []byte) bool {
-	for _, value := range src {
-		if value != 0 {
-			return false
-		}
-	}
-	return true
 }

@@ -380,7 +380,7 @@ func TestExportToDirChunkedSmallThresholdAndOver64MiB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if gotSHA := ComputeSHA256Hex(fileBytes); gotSHA != manifest.RecordsSHA256 {
+		if gotSHA := sha256Hex(fileBytes); gotSHA != manifest.RecordsSHA256 {
 			t.Fatalf("RecordsSHA256 mismatch: manifest=%s actual=%s", manifest.RecordsSHA256, gotSHA)
 		}
 

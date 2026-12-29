@@ -172,83 +172,48 @@ metadata:
 ---
 `
 
-const kubeRoleTemplate = `apiVersion: v1
-kind: Service
-metadata: {name: vibedb-%s-peer, namespace: %s}
-spec:
-  clusterIP: None
-  publishNotReadyAddresses: true
-  selector: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}
-  ports:
-    - {name: peer, port: 7411, targetPort: peer}
-    - {name: native, port: 7511, targetPort: native}
-    - {name: snapshot, port: 7611, targetPort: snapshot}
-    - {name: control, port: 7711, targetPort: control}
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata: {name: vibedb-%s, namespace: %s}
-spec:
-  maxUnavailable: 1
-  selector: {matchLabels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}}
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: vibedb-%s
-  namespace: %s
-  annotations: {vibedb.io/raft-role: %s}
-spec:
-  serviceName: vibedb-%s-peer
-  replicas: 3
-  minReadySeconds: 5
-  revisionHistoryLimit: 2
-  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
-  podManagementPolicy: Parallel
-  updateStrategy: {type: RollingUpdate}
-  selector: {matchLabels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}}
-  template:
-    metadata: {labels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}}
-    spec:
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      terminationGracePeriodSeconds: 120
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        fsGroupChangePolicy: OnRootMismatch
-        seccompProfile: {type: RuntimeDefault}
-      topologySpreadConstraints:
+const (
+	yamlShardServicePorts = "    - {name: peer, port: 7411, targetPort: peer}\n    - {name: native, port: 7511, targetPort: native}\n    - {name: snapshot, port: 7611, targetPort: snapshot}\n    - {name: control, port: 7711, targetPort: control}\n"
+	yamlPVCRetention      = "  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}\n"
+	yamlPodHardening      = "      automountServiceAccountToken: false\n      enableServiceLinks: false\n      terminationGracePeriodSeconds: 120\n      securityContext:\n        runAsNonRoot: true\n        runAsUser: 65532\n        runAsGroup: 65532\n        fsGroup: 65532\n        fsGroupChangePolicy: OnRootMismatch\n        seccompProfile: {type: RuntimeDefault}\n"
+	yamlContainerSecCtx   = "          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}\n"
+	yamlShardVolumeMounts = "            - {name: data, mountPath: /var/lib/vibedb}\n            - {name: bootstrap, mountPath: /bootstrap, readOnly: true}\n            - {name: tls, mountPath: /run/secrets/vibedb, readOnly: true}\n"
+	yamlPVCStorage        = "      spec:\n        accessModes: [ReadWriteOnce]\n        resources:\n          requests: {storage: %s}%s\n"
+	yamlRoleSelector      = "{app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}"
+	yamlResources         = "          resources: {requests: {cpu: \"500m\", memory: 1Gi}}\n"
+	yamlHeadlessHeader    = "apiVersion: v1\nkind: Service\nmetadata: {name: vibedb-"
+	yamlHeadlessMid       = "-peer, namespace: %s}\nspec:\n  clusterIP: None\n  publishNotReadyAddresses: true\n  selector: "
+	yamlPDBHeader         = "---\napiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata: {name: vibedb-"
+	yamlSTSHeader         = "---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:"
+)
+
+const kubeRoleTemplate = yamlHeadlessHeader + "%s" + yamlHeadlessMid + yamlRoleSelector + "\n  ports:\n" + yamlShardServicePorts +
+	yamlPDBHeader + "%s, namespace: %s}\nspec:\n  maxUnavailable: 1\n  selector: {matchLabels: " + yamlRoleSelector + "}\n" +
+	yamlSTSHeader + "\n  name: vibedb-%s\n  namespace: %s\n  annotations: {vibedb.io/raft-role: %s}\nspec:\n  serviceName: vibedb-%s-peer\n  replicas: 3\n  minReadySeconds: 5\n  revisionHistoryLimit: 2\n" +
+	yamlPVCRetention + "  podManagementPolicy: Parallel\n  updateStrategy: {type: RollingUpdate}\n  selector: {matchLabels: " + yamlRoleSelector + "}\n  template:\n    metadata: {labels: " + yamlRoleSelector + "}\n    spec:\n" +
+	yamlPodHardening + `      topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector:
-            matchLabels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}
+            matchLabels: ` + yamlRoleSelector + `
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - topologyKey: kubernetes.io/hostname
               labelSelector:
-                matchLabels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: %s}
+                matchLabels: ` + yamlRoleSelector + `
       initContainers:
         - name: prepare
           image: %s
           command: [vibedb-operator]
           args: [prepare, -manifest-dir=/bootstrap, -data-dir=/var/lib/vibedb/member]
-          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-          volumeMounts:
-            - {name: data, mountPath: /var/lib/vibedb}
-            - {name: bootstrap, mountPath: /bootstrap, readOnly: true}
-            - {name: tls, mountPath: /run/secrets/vibedb, readOnly: true}
-      containers:
+` + yamlContainerSecCtx + "          volumeMounts:\n" + yamlShardVolumeMounts + `      containers:
         - name: shard
           image: %s
           command: [vibedb-shard]
           args: [serve-rf3, -manifest, /var/lib/vibedb/member/serve-rf3.vibejson]
-          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-          ports:
+` + yamlContainerSecCtx + `          ports:
             - {name: peer, containerPort: 7411}
             - {name: native, containerPort: 7511}
             - {name: snapshot, containerPort: 7611}
@@ -256,32 +221,16 @@ spec:
           startupProbe: {tcpSocket: {port: native}, failureThreshold: 60, periodSeconds: 2}
           readinessProbe: {tcpSocket: {port: native}, periodSeconds: 2, failureThreshold: 2}
           livenessProbe: {tcpSocket: {port: native}, periodSeconds: 10, failureThreshold: 6}
-          resources: {requests: {cpu: "500m", memory: 1Gi}}
-          volumeMounts:
-            - {name: data, mountPath: /var/lib/vibedb}
-            - {name: bootstrap, mountPath: /bootstrap, readOnly: true}
-            - {name: tls, mountPath: /run/secrets/vibedb, readOnly: true}
-      volumes:
+` + yamlResources + "          volumeMounts:\n" + yamlShardVolumeMounts + `      volumes:
         - name: bootstrap
           configMap: {name: %s}
         - name: tls
           secret: {secretName: %s}
   volumeClaimTemplates:
     - metadata: {name: data}
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests: {storage: %s}%s
----
-`
+` + yamlPVCStorage + "---\n"
 
-const kubeGatewayTemplate = `apiVersion: v1
-kind: Service
-metadata: {name: vibedb-gateway-peer, namespace: %s}
-spec:
-  clusterIP: None
-  publishNotReadyAddresses: true
-  selector: {app.kubernetes.io/name: vibedb-gateway}
+const kubeGatewayTemplate = yamlHeadlessHeader + "gateway" + yamlHeadlessMid + `{app.kubernetes.io/name: vibedb-gateway}
   ports:
     - {name: client, port: 7400, targetPort: client}
     - {name: control, port: 7401, targetPort: control}
@@ -293,42 +242,15 @@ spec:
   type: ClusterIP
   selector: {app.kubernetes.io/name: vibedb-gateway}
   ports: [{name: client, port: 7400, targetPort: client}]
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata: {name: vibedb-gateway, namespace: %s}
-spec:
-  minAvailable: 1
-  selector: {matchLabels: {app.kubernetes.io/name: vibedb-gateway}}
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata: {name: vibedb-gateway, namespace: %s}
-spec:
-  serviceName: vibedb-gateway-peer
-  replicas: 1
-  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
-  selector: {matchLabels: {app.kubernetes.io/name: vibedb-gateway}}
-  template:
-    metadata: {labels: {app.kubernetes.io/name: vibedb-gateway}}
-    spec:
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      terminationGracePeriodSeconds: 120
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        fsGroupChangePolicy: OnRootMismatch
-        seccompProfile: {type: RuntimeDefault}
-      initContainers:
+` + yamlPDBHeader + "gateway, namespace: %s}\nspec:\n  minAvailable: 1\n  selector: {matchLabels: {app.kubernetes.io/name: vibedb-gateway}}\n" +
+	yamlSTSHeader + " {name: vibedb-gateway, namespace: %s}\nspec:\n  serviceName: vibedb-gateway-peer\n  replicas: 1\n" +
+	yamlPVCRetention + "  selector: {matchLabels: {app.kubernetes.io/name: vibedb-gateway}}\n  template:\n    metadata: {labels: {app.kubernetes.io/name: vibedb-gateway}}\n    spec:\n" +
+	yamlPodHardening + `      initContainers:
         - name: prepare-catalog
           image: %s
           command: [vibedb-operator]
           args: [prepare-gateway, -catalog-source=/etc/vibedb/cluster.vibejson, -catalog-target=/var/lib/vibedb/catalog-genesis.vibejson]
-          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-          volumeMounts:
+` + yamlContainerSecCtx + `          volumeMounts:
             - {name: data, mountPath: /var/lib/vibedb}
             - {name: config, mountPath: /etc/vibedb, readOnly: true}
       containers:
@@ -360,15 +282,13 @@ spec:
             - -shard-peer=vibedb-data-0.vibedb-data-peer:7511=%s
             - -shard-peer=vibedb-data-1.vibedb-data-peer:7511=%s
             - -shard-peer=vibedb-data-2.vibedb-data-peer:7511=%s
-          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-          ports:
+` + yamlContainerSecCtx + `          ports:
             - {name: client, containerPort: 7400}
             - {name: control, containerPort: 7401}
           startupProbe: {tcpSocket: {port: client}, failureThreshold: 60, periodSeconds: 2}
           readinessProbe: {tcpSocket: {port: client}, periodSeconds: 2, failureThreshold: 2}
           livenessProbe: {tcpSocket: {port: client}, periodSeconds: 10, failureThreshold: 6}
-          resources: {requests: {cpu: "500m", memory: 1Gi}}
-          volumeMounts:
+` + yamlResources + `          volumeMounts:
             - {name: data, mountPath: /var/lib/vibedb}
             - {name: config, mountPath: /etc/vibedb, readOnly: true}
             - {name: tls, mountPath: /run/secrets/vibedb, readOnly: true}
@@ -379,55 +299,15 @@ spec:
           secret: {secretName: %s}
   volumeClaimTemplates:
     - metadata: {name: data}
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests: {storage: %s}%s
----
-apiVersion: v1
-kind: Service
-metadata: {name: vibedb-replacement-peer, namespace: %s}
-spec:
-  clusterIP: None
-  publishNotReadyAddresses: true
-  selector: {app.kubernetes.io/component: replacement}
-  ports:
-    - {name: peer, port: 7411, targetPort: peer}
-    - {name: native, port: 7511, targetPort: native}
-    - {name: snapshot, port: 7611, targetPort: snapshot}
-    - {name: control, port: 7711, targetPort: control}
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: vibedb-learner-bootstrap-template
-  namespace: %s
-  annotations: {vibedb.io/template: "true"}
-spec:
-  serviceName: vibedb-replacement-peer
-  replicas: 0
-  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
-  selector: {matchLabels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: replacement}}
-  template:
-    metadata: {labels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: replacement}}
-    spec:
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      terminationGracePeriodSeconds: 120
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        fsGroupChangePolicy: OnRootMismatch
-        seccompProfile: {type: RuntimeDefault}
-      containers:
+` + yamlPVCStorage + "---\n" + yamlHeadlessHeader + "replacement" + yamlHeadlessMid + "{app.kubernetes.io/component: replacement}\n  ports:\n" + yamlShardServicePorts +
+	yamlSTSHeader + "\n  name: vibedb-learner-bootstrap-template\n  namespace: %s\n  annotations: {vibedb.io/template: \"true\"}\nspec:\n  serviceName: vibedb-replacement-peer\n  replicas: 0\n" +
+	yamlPVCRetention + "  selector: {matchLabels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: replacement}}\n  template:\n    metadata: {labels: {app.kubernetes.io/name: vibedb-shard, app.kubernetes.io/component: replacement}}\n    spec:\n" +
+	yamlPodHardening + `      containers:
         - name: bootstrap
           image: %s
           command: [vibedb-shard]
           args: [bootstrap-rf3, -manifest, /etc/vibedb/bootstrap-rf3.vibejson]
-          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-          volumeMounts:
+` + yamlContainerSecCtx + `          volumeMounts:
             - {name: target-data, mountPath: /var/lib/vibedb}
             - {name: target-config, mountPath: /etc/vibedb, readOnly: true}
             - {name: target-tls, mountPath: /run/secrets/vibedb, readOnly: true}
@@ -438,8 +318,4 @@ spec:
           secret: {secretName: replace-with-target-tls}
   volumeClaimTemplates:
     - metadata: {name: target-data}
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests: {storage: %s}%s
-`
+` + yamlPVCStorage

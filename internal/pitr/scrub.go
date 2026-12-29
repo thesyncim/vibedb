@@ -1,7 +1,6 @@
 package pitr
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -76,30 +75,30 @@ type ScrubReport struct {
 // SHA-256, LZ4 decompression, hash chain, LSN continuity, Raft index
 // continuity, and HLC timestamp continuity).
 func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (ScrubReport, error) {
-	if err := ctx.Err(); err != nil {
+	if err := validateOutputOp(ctx, store, 0); err != nil {
 		return ScrubReport{}, err
-	}
-	if store == nil {
-		return ScrubReport{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 
 	limiter := ratelimit.NewBandwidth(opts.BytesPerSecond, opts.BurstBytes)
 	report := ScrubReport{
-		Backups:            make([]BackupSummary, 0),
-		Segments:           make([]SegmentSummary, 0),
-		Groups:             make([]GroupRange, 0),
-		Gaps:               make([]ArchiveGap, 0),
-		Findings:           make([]ScrubFinding, 0),
-		ChainVerified:      true,
-		ParentChainsClosed: true,
+		Backups: make([]BackupSummary, 0), Segments: make([]SegmentSummary, 0),
+		Groups: make([]GroupRange, 0), Gaps: make([]ArchiveGap, 0), Findings: make([]ScrubFinding, 0),
+		ChainVerified: true, ParentChainsClosed: true,
 	}
 
-	owners, err := ArchiveOwners(ctx, store)
-	if err != nil {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:   "owner_metadata_corrupt",
-			Detail: err.Error(),
-		})
+	addFinding := func(kind, segKey string, lsn uint64, detail string) {
+		report.Findings = append(report.Findings, ScrubFinding{Kind: kind, SegmentKey: segKey, LSN: lsn, Detail: detail})
+	}
+	checkHLCGap := func(segKey string, lsn uint64, fromTS, toTS int64, label string) {
+		if opts.MaxHLCGap > 0 && fromTS > 0 && toTS > fromTS {
+			if gap := time.Duration(toTS - fromTS); gap > opts.MaxHLCGap {
+				addFinding("wal_hlc_gap", segKey, lsn, fmt.Sprintf("%s %v (%d -> %d) exceeds threshold %v", label, gap, fromTS, toTS, opts.MaxHLCGap))
+			}
+		}
+	}
+
+	if owners, err := ArchiveOwners(ctx, store); err != nil {
+		addFinding("owner_metadata_corrupt", "", 0, err.Error())
 	} else {
 		report.Owners = owners
 	}
@@ -116,10 +115,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 		}
 		raw, getErr := store.Get(ctx, obj.Key)
 		if getErr != nil {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "manifest_unreadable",
-				Detail: fmt.Sprintf("manifest %q: %v", obj.Key, getErr),
-			})
+			addFinding("manifest_unreadable", "", 0, fmt.Sprintf("manifest %q: %v", obj.Key, getErr))
 			continue
 		}
 		if !limiter.WaitBytes(ctx, len(raw)) {
@@ -127,19 +123,13 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 		}
 		m, decErr := UnmarshalBaseBackupManifest(raw)
 		if decErr != nil {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:   "manifest_corrupt",
-				Detail: fmt.Sprintf("manifest %q: %v", obj.Key, decErr),
-			})
+			addFinding("manifest_corrupt", "", 0, fmt.Sprintf("manifest %q: %v", obj.Key, decErr))
 			continue
 		}
-		expectedKey := backupManifestObjectKey(m.BaseLSN, m.BackupID)
-		if obj.Key != expectedKey {
+		if expectedKey := backupManifestObjectKey(m.BaseLSN, m.BackupID); obj.Key != expectedKey {
 			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:     "manifest_key_mismatch",
-				BackupID: m.BackupID,
-				LSN:      m.BaseLSN,
-				Detail:   fmt.Sprintf("manifest key %q does not match expected %q", obj.Key, expectedKey),
+				Kind: "manifest_key_mismatch", BackupID: m.BackupID, LSN: m.BaseLSN,
+				Detail: fmt.Sprintf("manifest key %q does not match expected %q", obj.Key, expectedKey),
 			})
 		}
 		manifests = append(manifests, loadedManifest{key: obj.Key, manifest: m})
@@ -147,29 +137,21 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 	sortManifests(manifests)
 
 	// 2. Verify incremental parent-chain closure across all valid manifests.
-	idx := manifestIndex{manifests: manifests}
-	if len(manifests) > 0 {
-		idx.byID.Reserve(len(manifests))
-		for i, m := range manifests {
-			if idx.byID.HasString(m.manifest.BackupID) {
-				report.ParentChainsClosed = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:     "duplicate_backup_id",
-					BackupID: m.manifest.BackupID,
-					Detail:   fmt.Sprintf("duplicate backup_id %q in archive", m.manifest.BackupID),
-				})
-				continue
-			}
-			idx.byID.PutString(m.manifest.BackupID, uint32(i))
-		}
-	}
+	idx := buildManifestIndexWithDup(manifests, func(backupID string) {
+		report.ParentChainsClosed = false
+		report.Findings = append(report.Findings, ScrubFinding{
+			Kind: "duplicate_backup_id", BackupID: backupID,
+			Detail: fmt.Sprintf("duplicate backup_id %q in archive", backupID),
+		})
+	})
 	var visited bytemap.Set
 	for _, m := range manifests {
 		if m.manifest.ChainDepth == 0 {
 			continue
 		}
-		if err := checkManifestChainForScrub(m.manifest, &idx, &visited, &report); err != nil {
+		if _, finding, err := walkManifestChain(m.manifest, &idx, &visited); err != nil {
 			report.ParentChainsClosed = false
+			report.Findings = append(report.Findings, finding)
 		}
 	}
 
@@ -181,6 +163,10 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 	}
 	var verifiedBlobIdx bytemap.Table[uint32]
 	var verifiedBlobs []verifiedBlobInfo
+	stats := archiveStats{
+		backups:  make([]BackupSummary, 0, len(manifests)),
+		segments: make([]SegmentSummary, 0),
+	}
 	readBuf := make([]byte, 64<<10)
 	var snapPayloadBuf []byte
 
@@ -217,24 +203,14 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 				info.flags = verifiedBlobOK
 				report.BlobsVerified++
 				report.BlobsBytes += size
-				report.TotalArchiveBytes += size
+				stats.totalArchiveBytes += size
 			}
 			verifiedBlobIdx.PutString(art.SHA256, uint32(len(verifiedBlobs)))
 			verifiedBlobs = append(verifiedBlobs, info)
 			backupBytes += art.SizeBytes
 		}
-		report.Backups = append(report.Backups, newBackupSummary(m.manifest, backupBytes))
-		if m.manifest.BaseLSN > report.LatestLSN {
-			report.LatestLSN = m.manifest.BaseLSN
-		}
-		if report.EarliestTimestamp == 0 || (m.manifest.TimestampUnixNano > 0 && m.manifest.TimestampUnixNano < report.EarliestTimestamp) {
-			report.EarliestTimestamp = m.manifest.TimestampUnixNano
-		}
-		if m.manifest.TimestampUnixNano > report.LatestTimestamp {
-			report.LatestTimestamp = m.manifest.TimestampUnixNano
-		}
+		stats.recordBackup(m.manifest, backupBytes)
 	}
-	report.BackupCount = len(report.Backups)
 
 	// 4. Deep-verify every WAL segment (header, SHA-256, LZ4 decompression,
 	// LSN continuity, hash chain, Raft index continuity, and HLC continuity).
@@ -247,12 +223,14 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 	tracker := newContinuityTracker()
 
 	var (
-		prevHdr      SegmentHeader
-		prevSHA      [32]byte
-		hasPrev      bool
+		chain        walChainValidator
+		oldestBase   uint64
 		prevRecordTS int64
 		hasPrevRecTS bool
 	)
+	if len(manifests) > 0 {
+		oldestBase = manifests[0].manifest.BaseLSN
+	}
 
 	for _, obj := range walObjs {
 		if err := ctx.Err(); err != nil {
@@ -261,11 +239,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 		raw, getErr := store.Get(ctx, obj.Key)
 		if getErr != nil {
 			report.ChainVerified = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "segment_unreadable",
-				SegmentKey: obj.Key,
-				Detail:     getErr.Error(),
-			})
+			addFinding("segment_unreadable", obj.Key, 0, getErr.Error())
 			continue
 		}
 		if !limiter.WaitBytes(ctx, len(raw)) {
@@ -279,135 +253,47 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			if strings.Contains(decErr.Error(), "sha256") {
 				kind = "segment_checksum_mismatch"
 			}
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       kind,
-				SegmentKey: obj.Key,
-				Detail:     decErr.Error(),
-			})
+			addFinding(kind, obj.Key, 0, decErr.Error())
 			continue
 		}
 
 		keyFirst, keyLast, keySegID, keyOK := parseWALSegmentObjectKey(obj.Key)
-		if keyOK && (hdr.FirstLSN != keyFirst || hdr.LastLSN != keyLast || hdr.SegmentID != keySegID) {
+		if keyErr := verifySegmentKeyMeta(obj.Key, hdr, keyFirst, keyLast, keySegID, keyOK); keyErr != nil {
 			report.ChainVerified = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "segment_key_mismatch",
-				SegmentKey: obj.Key,
-				LSN:        hdr.FirstLSN,
-				Detail:     fmt.Sprintf("key (%d,%d,%d) != header (%d,%d,%d)", keyFirst, keyLast, keySegID, hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID),
-			})
+			addFinding("segment_key_mismatch", obj.Key, hdr.FirstLSN, keyErr.Error())
 		}
 
-		if hasPrev {
-			if hdr.FirstLSN != prevHdr.LastLSN+1 {
-				report.ChainVerified = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_lsn_gap",
-					SegmentKey: obj.Key,
-					LSN:        hdr.FirstLSN,
-					Detail:     fmt.Sprintf("FirstLSN=%d != previous LastLSN+1=%d", hdr.FirstLSN, prevHdr.LastLSN+1),
-				})
+		if chain.hasPrev {
+			if chain.prevHdr.MaxTimestamp > 0 && hdr.MaxTimestamp > 0 && hdr.MaxTimestamp < chain.prevHdr.MaxTimestamp {
+				addFinding("wal_hlc_regression", obj.Key, hdr.FirstLSN,
+					fmt.Sprintf("segment MaxTimestamp %d regressed below previous segment MaxTimestamp %d", hdr.MaxTimestamp, chain.prevHdr.MaxTimestamp))
 			}
-			if hdr.PrevSegmentSHA256 != prevSHA {
-				report.ChainVerified = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_chain_broken",
-					SegmentKey: obj.Key,
-					LSN:        hdr.FirstLSN,
-					Detail:     "PrevSegmentSHA256 does not match prior segment",
-				})
-			}
-			// Cross-segment HLC continuity checks.
-			if prevHdr.MaxTimestamp > 0 && hdr.MaxTimestamp > 0 && hdr.MaxTimestamp < prevHdr.MaxTimestamp {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_hlc_regression",
-					SegmentKey: obj.Key,
-					LSN:        hdr.FirstLSN,
-					Detail:     fmt.Sprintf("segment MaxTimestamp %d regressed below previous segment MaxTimestamp %d", hdr.MaxTimestamp, prevHdr.MaxTimestamp),
-				})
-			}
-			if opts.MaxHLCGap > 0 && prevHdr.MaxTimestamp > 0 && hdr.MinTimestamp > prevHdr.MaxTimestamp {
-				gap := time.Duration(hdr.MinTimestamp - prevHdr.MaxTimestamp)
-				if gap > opts.MaxHLCGap {
-					report.Findings = append(report.Findings, ScrubFinding{
-						Kind:       "wal_hlc_gap",
-						SegmentKey: obj.Key,
-						LSN:        hdr.FirstLSN,
-						Detail:     fmt.Sprintf("HLC gap %v between previous MaxTimestamp %d and MinTimestamp %d exceeds threshold %v", gap, prevHdr.MaxTimestamp, hdr.MinTimestamp, opts.MaxHLCGap),
-					})
-				}
-			}
-		} else if hdr.FirstLSN > 1 {
-			if len(manifests) == 0 || manifests[0].manifest.BaseLSN < hdr.FirstLSN-1 {
-				report.ChainVerified = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_lsn_gap",
-					SegmentKey: obj.Key,
-					LSN:        hdr.FirstLSN,
-					Detail:     fmt.Sprintf("first segment starts at LSN %d with no covering oldest base backup", hdr.FirstLSN),
-				})
-			}
-		} else {
-			var zeroSHA [32]byte
-			if hdr.PrevSegmentSHA256 != zeroSHA {
-				report.ChainVerified = false
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_chain_broken",
-					SegmentKey: obj.Key,
-					LSN:        hdr.FirstLSN,
-					Detail:     "genesis segment has non-zero PrevSegmentSHA256",
-				})
-			}
+			checkHLCGap(obj.Key, hdr.FirstLSN, chain.prevHdr.MaxTimestamp, hdr.MinTimestamp, "HLC gap")
 		}
+		chain.verifyChain(obj.Key, hdr, true, len(manifests) > 0, oldestBase, func(kind string, err error) {
+			report.ChainVerified = false
+			addFinding(kind, obj.Key, hdr.FirstLSN, err.Error())
+		})
 
-		// Check against oldest covering base backup timestamp when present.
-		if len(manifests) > 0 && hdr.FirstLSN > manifests[0].manifest.BaseLSN &&
+		if len(manifests) > 0 && hdr.FirstLSN > oldestBase &&
 			manifests[0].manifest.TimestampUnixNano > 0 && hdr.MaxTimestamp > 0 &&
 			hdr.MaxTimestamp < manifests[0].manifest.TimestampUnixNano {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "wal_hlc_regression",
-				SegmentKey: obj.Key,
-				LSN:        hdr.FirstLSN,
-				Detail:     fmt.Sprintf("segment MaxTimestamp %d precedes covering base backup %q timestamp %d", hdr.MaxTimestamp, manifests[0].manifest.BackupID, manifests[0].manifest.TimestampUnixNano),
-			})
+			addFinding("wal_hlc_regression", obj.Key, hdr.FirstLSN,
+				fmt.Sprintf("segment MaxTimestamp %d precedes covering base backup %q timestamp %d", hdr.MaxTimestamp, manifests[0].manifest.BackupID, manifests[0].manifest.TimestampUnixNano))
 		}
-
-		prevHdr = hdr
-		prevSHA = sum
-		hasPrev = true
+		chain.advance(hdr, sum)
 
 		payloadErr := decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
 			if rec.TimestampUnixNano <= 0 {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_timestamp_invalid",
-					SegmentKey: obj.Key,
-					LSN:        rec.LSN,
-					Detail:     fmt.Sprintf("non-positive WAL record timestamp %d", rec.TimestampUnixNano),
-				})
+				addFinding("wal_timestamp_invalid", obj.Key, rec.LSN, fmt.Sprintf("non-positive WAL record timestamp %d", rec.TimestampUnixNano))
 			} else {
 				if hasPrevRecTS {
 					if opts.RequireMonotonicTimestamps && rec.TimestampUnixNano < prevRecordTS {
-						report.Findings = append(report.Findings, ScrubFinding{
-							Kind:       "wal_hlc_regression",
-							SegmentKey: obj.Key,
-							LSN:        rec.LSN,
-							Detail:     fmt.Sprintf("record timestamp %d regressed below previous %d", rec.TimestampUnixNano, prevRecordTS),
-						})
+						addFinding("wal_hlc_regression", obj.Key, rec.LSN, fmt.Sprintf("record timestamp %d regressed below previous %d", rec.TimestampUnixNano, prevRecordTS))
 					}
-					if opts.MaxHLCGap > 0 && rec.TimestampUnixNano > prevRecordTS {
-						gap := time.Duration(rec.TimestampUnixNano - prevRecordTS)
-						if gap > opts.MaxHLCGap {
-							report.Findings = append(report.Findings, ScrubFinding{
-								Kind:       "wal_hlc_gap",
-								SegmentKey: obj.Key,
-								LSN:        rec.LSN,
-								Detail:     fmt.Sprintf("record HLC gap %v (lsn %d) exceeds threshold %v", gap, rec.LSN, opts.MaxHLCGap),
-							})
-						}
-					}
+					checkHLCGap(obj.Key, rec.LSN, prevRecordTS, rec.TimestampUnixNano, "record HLC gap")
 				}
-				prevRecordTS = rec.TimestampUnixNano
-				hasPrevRecTS = true
+				prevRecordTS, hasPrevRecTS = rec.TimestampUnixNano, true
 			}
 			gap, obsErr := tracker.observe(rec)
 			if obsErr != nil {
@@ -415,12 +301,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			}
 			if gap != nil {
 				report.Gaps = append(report.Gaps, *gap)
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:       "wal_raft_gap",
-					SegmentKey: obj.Key,
-					LSN:        gap.LSN,
-					Detail:     fmt.Sprintf("group %q missing Raft indexes %d..%d (recorded=%t)", gap.Group, gap.FromIndex, gap.ToIndex, gap.Recorded),
-				})
+				addFinding("wal_raft_gap", obj.Key, gap.LSN, fmt.Sprintf("group %q missing Raft indexes %d..%d (recorded=%t)", gap.Group, gap.FromIndex, gap.ToIndex, gap.Recorded))
 			}
 			return nil
 		})
@@ -430,36 +311,18 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			if strings.Contains(payloadErr.Error(), "lz4") {
 				kind = "segment_lz4_corrupt"
 			}
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       kind,
-				SegmentKey: obj.Key,
-				LSN:        hdr.FirstLSN,
-				Detail:     payloadErr.Error(),
-			})
+			addFinding(kind, obj.Key, hdr.FirstLSN, payloadErr.Error())
 			continue
 		}
-
-		report.Segments = append(report.Segments, newSegmentSummary(obj.Key, hdr, sum, int64(len(raw))))
-		report.TotalRecords += uint64(hdr.RecordCount)
-		report.TotalArchiveBytes += int64(len(raw))
-		if report.EarliestLSN == 0 || hdr.FirstLSN < report.EarliestLSN {
-			report.EarliestLSN = hdr.FirstLSN
-		}
-		if hdr.LastLSN > report.LatestLSN {
-			report.LatestLSN = hdr.LastLSN
-		}
-		if report.EarliestTimestamp == 0 || (hdr.MinTimestamp > 0 && hdr.MinTimestamp < report.EarliestTimestamp) {
-			report.EarliestTimestamp = hdr.MinTimestamp
-		}
-		if hdr.MaxTimestamp > report.LatestTimestamp {
-			report.LatestTimestamp = hdr.MaxTimestamp
-		}
+		stats.recordSegment(obj.Key, hdr, sum, int64(len(raw)))
 	}
 
-	report.SegmentCount = len(report.Segments)
-	if report.EarliestLSN == 0 && len(manifests) > 0 {
-		report.EarliestLSN = manifests[0].manifest.BaseLSN
-	}
+	stats.finalize(manifests)
+	report.BackupCount, report.Backups = len(stats.backups), stats.backups
+	report.SegmentCount, report.Segments = len(stats.segments), stats.segments
+	report.EarliestLSN, report.LatestLSN = stats.earliestLSN, stats.latestLSN
+	report.EarliestTimestamp, report.LatestTimestamp = stats.earliestTimestamp, stats.latestTimestamp
+	report.TotalRecords, report.TotalArchiveBytes = stats.totalRecords, stats.totalArchiveBytes
 	report.Groups = tracker.ranges()
 	report.Continuous = len(report.Gaps) == 0
 
@@ -471,9 +334,8 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 				report.OrphanBlobs = append(report.OrphanBlobs, obj.Key)
 				if opts.FailOnOrphans {
 					report.Findings = append(report.Findings, ScrubFinding{
-						Kind:       "orphan_blob",
-						BlobSHA256: digest,
-						Detail:     fmt.Sprintf("blob %q is not referenced by any backup manifest", obj.Key),
+						Kind: "orphan_blob", BlobSHA256: digest,
+						Detail: fmt.Sprintf("blob %q is not referenced by any backup manifest", obj.Key),
 					})
 				}
 			}
@@ -484,10 +346,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			for _, tmp := range temps {
 				report.OrphanTempFiles = append(report.OrphanTempFiles, tmp.Key)
 				if opts.FailOnOrphans {
-					report.Findings = append(report.Findings, ScrubFinding{
-						Kind:   "orphan_temp_file",
-						Detail: fmt.Sprintf("unfinished temporary upload file %q", tmp.Key),
-					})
+					addFinding("orphan_temp_file", "", 0, fmt.Sprintf("unfinished temporary upload file %q", tmp.Key))
 				}
 			}
 		}
@@ -511,59 +370,6 @@ func unwrapFileStore(store ObjectStore) (*FileStore, bool) {
 	return nil, false
 }
 
-func checkManifestChainForScrub(m *BaseBackupManifest, idx *manifestIndex, visited *bytemap.Set, report *ScrubReport) error {
-	visited.Reset()
-	cur := m
-	for {
-		if !visited.AddString(cur.BackupID) {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:     "chain_cycle",
-				BackupID: m.BackupID,
-				Detail:   fmt.Sprintf("incremental backup %q parent chain cycles at %q", m.BackupID, cur.BackupID),
-			})
-			return ErrInvalidChain
-		}
-		if cur.ChainDepth == 0 {
-			if cur.BackupID != m.BaseBackupID {
-				report.Findings = append(report.Findings, ScrubFinding{
-					Kind:     "broken_chain",
-					BackupID: m.BackupID,
-					Detail:   fmt.Sprintf("backup %q base_backup_id=%q does not match root %q", m.BackupID, m.BaseBackupID, cur.BackupID),
-				})
-				return ErrInvalidChain
-			}
-			return nil
-		}
-		parent, ok := idx.get(cur.ParentBackupID)
-		if !ok {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:     "missing_parent",
-				BackupID: cur.BackupID,
-				Detail:   fmt.Sprintf("incremental backup %q references missing parent %q", cur.BackupID, cur.ParentBackupID),
-			})
-			return ErrInvalidChain
-		}
-		if cur.ChainDepth != parent.ChainDepth+1 {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:     "broken_chain",
-				BackupID: cur.BackupID,
-				Detail:   fmt.Sprintf("backup %q chain_depth=%d != parent %q chain_depth+1 (%d)", cur.BackupID, cur.ChainDepth, parent.BackupID, parent.ChainDepth+1),
-			})
-			return ErrInvalidChain
-		}
-		if cur.BaseLSN < parent.BaseLSN {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:     "broken_chain",
-				BackupID: cur.BackupID,
-				LSN:      cur.BaseLSN,
-				Detail:   fmt.Sprintf("backup %q base_lsn=%d precedes parent %q base_lsn=%d", cur.BackupID, cur.BaseLSN, parent.BackupID, parent.BaseLSN),
-			})
-			return ErrInvalidChain
-		}
-		cur = parent
-	}
-}
-
 func scrubBlobStreaming(
 	ctx context.Context,
 	store ObjectStore,
@@ -574,45 +380,23 @@ func scrubBlobStreaming(
 	snapPayloadBuf []byte,
 ) (int64, []ScrubFinding, []byte, error) {
 	bKey := blobObjectKey(art.SHA256)
-	var (
-		rc  io.ReadCloser
-		err error
-	)
-	if streaming, ok := store.(StreamingObjectStore); ok {
-		rc, _, err = streaming.Open(ctx, bKey)
-	} else {
-		var data []byte
-		data, err = store.Get(ctx, bKey)
-		if err == nil {
-			rc = io.NopCloser(bytes.NewReader(data))
-		}
+	makeFinding := func(kind, format string, args ...any) ScrubFinding {
+		return ScrubFinding{Kind: kind, BackupID: backupID, ArtifactPath: art.Path, BlobSHA256: art.SHA256, Detail: fmt.Sprintf(format, args...)}
 	}
+	rc, _, err := openObjectStream(ctx, store, bKey)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return 0, []ScrubFinding{{
-				Kind:         "missing_blob",
-				BackupID:     backupID,
-				ArtifactPath: art.Path,
-				BlobSHA256:   art.SHA256,
-				Detail:       fmt.Sprintf("missing artifact blob %q for %q", art.SHA256, art.Path),
-			}}, snapPayloadBuf, nil
+			return 0, []ScrubFinding{makeFinding("missing_blob", "missing artifact blob %q for %q", art.SHA256, art.Path)}, snapPayloadBuf, nil
 		}
 		if ctx.Err() != nil {
 			return 0, nil, snapPayloadBuf, ctx.Err()
 		}
-		return 0, []ScrubFinding{{
-			Kind:         "blob_unreadable",
-			BackupID:     backupID,
-			ArtifactPath: art.Path,
-			BlobSHA256:   art.SHA256,
-			Detail:       fmt.Sprintf("read blob %q: %v", bKey, err),
-		}}, snapPayloadBuf, nil
+		return 0, []ScrubFinding{makeFinding("blob_unreadable", "read blob %q: %v", bKey, err)}, snapPayloadBuf, nil
 	}
 
 	hs := sha256Pool.Get()
 	hs.h.Reset()
 	defer sha256Pool.Put(hs)
-	h := hs.h
 	var (
 		totalSize int64
 		magic     [8]byte
@@ -630,10 +414,9 @@ func scrubBlobStreaming(
 				return totalSize, nil, snapPayloadBuf, ctx.Err()
 			}
 			if magicLen < len(magic) {
-				copied := copy(magic[magicLen:], readBuf[:n])
-				magicLen += copied
+				magicLen += copy(magic[magicLen:], readBuf[:n])
 			}
-			_, _ = h.Write(readBuf[:n])
+			_, _ = hs.h.Write(readBuf[:n])
 			totalSize += int64(n)
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -641,94 +424,41 @@ func scrubBlobStreaming(
 		}
 		if readErr != nil {
 			_ = rc.Close()
-			return totalSize, []ScrubFinding{{
-				Kind:         "blob_unreadable",
-				BackupID:     backupID,
-				ArtifactPath: art.Path,
-				BlobSHA256:   art.SHA256,
-				Detail:       fmt.Sprintf("stream blob %q: %v", bKey, readErr),
-			}}, snapPayloadBuf, nil
+			return totalSize, []ScrubFinding{makeFinding("blob_unreadable", "stream blob %q: %v", bKey, readErr)}, snapPayloadBuf, nil
 		}
 	}
-	closeErr := rc.Close()
-	if closeErr != nil {
-		return totalSize, []ScrubFinding{{
-			Kind:         "blob_unreadable",
-			BackupID:     backupID,
-			ArtifactPath: art.Path,
-			BlobSHA256:   art.SHA256,
-			Detail:       fmt.Sprintf("close blob %q: %v", bKey, closeErr),
-		}}, snapPayloadBuf, nil
+	if closeErr := rc.Close(); closeErr != nil {
+		return totalSize, []ScrubFinding{makeFinding("blob_unreadable", "close blob %q: %v", bKey, closeErr)}, snapPayloadBuf, nil
 	}
 
 	var findings []ScrubFinding
 	if totalSize != art.SizeBytes {
-		findings = append(findings, ScrubFinding{
-			Kind:         "blob_size_mismatch",
-			BackupID:     backupID,
-			ArtifactPath: art.Path,
-			BlobSHA256:   art.SHA256,
-			Detail:       fmt.Sprintf("artifact %q size mismatch: manifest=%d actual=%d", art.Path, art.SizeBytes, totalSize),
-		})
+		findings = append(findings, makeFinding("blob_size_mismatch", "artifact %q size mismatch: manifest=%d actual=%d", art.Path, art.SizeBytes, totalSize))
 	}
 	var sum [32]byte
-	h.Sum(sum[:0])
-	actualSHA := hex.EncodeToString(sum[:])
-	if actualSHA != art.SHA256 {
-		findings = append(findings, ScrubFinding{
-			Kind:         "blob_checksum_mismatch",
-			BackupID:     backupID,
-			ArtifactPath: art.Path,
-			BlobSHA256:   art.SHA256,
-			Detail:       fmt.Sprintf("artifact %q sha256 mismatch: manifest=%s actual=%s", art.Path, art.SHA256, actualSHA),
-		})
+	hs.h.Sum(sum[:0])
+	if actualSHA := hex.EncodeToString(sum[:]); actualSHA != art.SHA256 {
+		findings = append(findings, makeFinding("blob_checksum_mismatch", "artifact %q sha256 mismatch: manifest=%s actual=%s", art.Path, art.SHA256, actualSHA))
 	}
 
-	// If this blob is a replicatedstate snapshot artifact (VDBSNAP\x00), verify
-	// its internal framing, LZ4 chunks, and footer with bounded streaming RAM.
 	if len(findings) == 0 && magicLen == len(magic) && magic == snapshotArtifactMagic {
-		var snapRC io.ReadCloser
-		var openErr error
-		if streaming, ok := store.(StreamingObjectStore); ok {
-			snapRC, _, openErr = streaming.Open(ctx, bKey)
-		} else {
-			data, getErr := store.Get(ctx, bKey)
-			openErr = getErr
-			if getErr == nil {
-				snapRC = io.NopCloser(bytes.NewReader(data))
-			}
-		}
+		snapRC, _, openErr := openObjectStream(ctx, store, bKey)
 		if openErr != nil {
-			findings = append(findings, ScrubFinding{
-				Kind:         "blob_snapshot_corrupt",
-				BackupID:     backupID,
-				ArtifactPath: art.Path,
-				BlobSHA256:   art.SHA256,
-				Detail:       fmt.Sprintf("reopen snapshot blob %q: %v", bKey, openErr),
-			})
+			findings = append(findings, makeFinding("blob_snapshot_corrupt", "reopen snapshot blob %q: %v", bKey, openErr))
 		} else {
 			if snapPayloadBuf == nil {
 				snapPayloadBuf = make([]byte, 0, replicatedstate.DefaultSnapshotArtifactChunkBytes)
 			}
 			throttled := &throttledReader{ctx: ctx, inner: snapRC, limiter: limiter}
-			_, verifyErr := replicatedstate.VerifySnapshotArtifact(throttled, replicatedstate.SnapshotArtifactCallbacks{
-				PayloadBuffer: snapPayloadBuf,
-			})
+			_, verifyErr := replicatedstate.VerifySnapshotArtifact(throttled, replicatedstate.SnapshotArtifactCallbacks{PayloadBuffer: snapPayloadBuf})
 			_ = snapRC.Close()
 			if verifyErr != nil {
 				if ctx.Err() != nil {
 					return totalSize, nil, snapPayloadBuf, ctx.Err()
 				}
-				findings = append(findings, ScrubFinding{
-					Kind:         "blob_snapshot_corrupt",
-					BackupID:     backupID,
-					ArtifactPath: art.Path,
-					BlobSHA256:   art.SHA256,
-					Detail:       fmt.Sprintf("snapshot artifact %q internal/LZ4 verification failed: %v", art.Path, verifyErr),
-				})
+				findings = append(findings, makeFinding("blob_snapshot_corrupt", "snapshot artifact %q internal/LZ4 verification failed: %v", art.Path, verifyErr))
 			}
 		}
 	}
-
 	return totalSize, findings, snapPayloadBuf, nil
 }

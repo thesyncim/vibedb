@@ -36,23 +36,6 @@ type orphanTempCleaner interface {
 	CleanOrphanTempFiles(ctx context.Context, minAge time.Duration) (int, error)
 }
 
-// Pruner reclaims obsolete backups, unreferenced blobs, and obsolete WAL segments.
-type Pruner struct {
-	store ObjectStore
-}
-
-// NewPruner creates a new Pruner backed by store.
-func NewPruner(store ObjectStore) *Pruner {
-	return &Pruner{store: store}
-}
-
-// PruneBefore safely deletes obsolete base backups, unreferenced content-addressed
-// artifacts (preserving any blob still referenced by a retained backup), and WAL
-// segments at or before the oldest retained base backup's BaseLSN.
-func (p *Pruner) PruneBefore(ctx context.Context, cutoffLSN uint64) (PruneResult, error) {
-	return PruneBefore(ctx, p.store, cutoffLSN)
-}
-
 // PruneBefore safely deletes obsolete base backups, unreferenced blobs, and obsolete
 // WAL segments from store while preserving recoverability to cutoffLSN and later
 // and preserving every ancestor backup required by retained incremental chains.
@@ -65,8 +48,8 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 	if err != nil {
 		return PruneResult{}, err
 	}
-	if len(manifests) == 0 {
-		var res PruneResult
+	var res PruneResult
+	cleanOrphans := func() (PruneResult, error) {
 		if cleaner, ok := store.(orphanTempCleaner); ok {
 			cleaned, cleanErr := cleaner.CleanOrphanTempFiles(ctx, DefaultFileOrphanTempMaxAge)
 			if cleanErr != nil {
@@ -75,6 +58,9 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 			res.DeletedTempFiles = cleaned
 		}
 		return res, nil
+	}
+	if len(manifests) == 0 {
+		return cleanOrphans()
 	}
 
 	// Find the latest backup with BaseLSN <= cutoffLSN (anchor needed to recover to cutoffLSN).
@@ -136,7 +122,7 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		return obsolete[i].key < obsolete[j].key
 	})
 
-	res := PruneResult{
+	res = PruneResult{
 		RetainedBackups:    len(retained),
 		PinnedByDependency: pinnedByDep,
 	}
@@ -198,17 +184,9 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		_, lastLSN, _, ok := parseWALSegmentObjectKey(obj.Key)
-		if !ok {
-			raw, err := store.Get(ctx, obj.Key)
-			if err != nil {
-				return res, fmt.Errorf("pitr: read wal segment %q for pruning: %w", obj.Key, err)
-			}
-			hdr, _, err := decodeSegmentHeader(raw)
-			if err != nil {
-				return res, fmt.Errorf("pitr: verify wal segment %q for pruning: %w", obj.Key, err)
-			}
-			lastLSN = hdr.LastLSN
+		lastLSN, err := readSegmentLastLSN(ctx, store, obj.Key)
+		if err != nil {
+			return res, fmt.Errorf("pitr: read wal segment %q for pruning: %w", obj.Key, err)
 		}
 		if lastLSN <= minRetainedBaseLSN {
 			if err := store.Delete(ctx, obj.Key); err != nil {
@@ -218,13 +196,5 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		}
 	}
 
-	if cleaner, ok := store.(orphanTempCleaner); ok {
-		cleaned, cleanErr := cleaner.CleanOrphanTempFiles(ctx, DefaultFileOrphanTempMaxAge)
-		if cleanErr != nil {
-			return res, cleanErr
-		}
-		res.DeletedTempFiles = cleaned
-	}
-
-	return res, nil
+	return cleanOrphans()
 }

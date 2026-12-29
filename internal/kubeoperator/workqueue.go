@@ -1,6 +1,7 @@
 package kubeoperator
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"time"
@@ -33,20 +34,14 @@ type WorkQueue struct {
 
 // NewWorkQueue creates a WorkQueue with exponential backoff bounds.
 func NewWorkQueue(baseDelay, maxDelay time.Duration) *WorkQueue {
-	if baseDelay <= 0 {
-		baseDelay = defaultWorkqueueBaseDelay
-	}
+	baseDelay = cmp.Or(baseDelay, defaultWorkqueueBaseDelay)
 	if maxDelay < baseDelay {
 		maxDelay = defaultWorkqueueMaxDelay
 	}
 	return &WorkQueue{
-		notify:     make(chan struct{}, 1),
-		dirty:      make(map[NamespacedName]struct{}),
-		processing: make(map[NamespacedName]struct{}),
-		failures:   make(map[NamespacedName]int),
-		timers:     make(map[NamespacedName]*time.Timer),
-		baseDelay:  baseDelay,
-		maxDelay:   maxDelay,
+		notify: make(chan struct{}, 1), dirty: make(map[NamespacedName]struct{}),
+		processing: make(map[NamespacedName]struct{}), failures: make(map[NamespacedName]int),
+		timers: make(map[NamespacedName]*time.Timer), baseDelay: baseDelay, maxDelay: maxDelay,
 	}
 }
 
@@ -59,17 +54,11 @@ func (q *WorkQueue) signal() {
 
 func (q *WorkQueue) pushLocked(key NamespacedName) {
 	if q.count == len(q.queue) {
-		newCap := len(q.queue) * 2
-		if newCap < 16 {
-			newCap = 16
-		}
-		grown := make([]NamespacedName, newCap)
+		grown := make([]NamespacedName, max(len(q.queue)*2, 16))
 		if q.count > 0 {
-			tail := copy(grown, q.queue[q.head:])
-			copy(grown[tail:], q.queue[:q.head])
+			copy(grown[copy(grown, q.queue[q.head:]):], q.queue[:q.head])
 		}
-		q.queue = grown
-		q.head = 0
+		q.queue, q.head = grown, 0
 	}
 	idx := q.head + q.count
 	if idx >= len(q.queue) {
@@ -154,16 +143,14 @@ func (q *WorkQueue) AddRateLimited(key NamespacedName) time.Duration {
 	exp := q.failures[key]
 	q.failures[key] = exp + 1
 	delay := q.baseDelay
-	for i := 0; i < exp && delay < q.maxDelay; i++ {
+	for range exp {
 		if delay > q.maxDelay/2 {
 			delay = q.maxDelay
 			break
 		}
 		delay *= 2
 	}
-	if delay > q.maxDelay {
-		delay = q.maxDelay
-	}
+	delay = min(delay, q.maxDelay)
 	q.mu.Unlock()
 	q.AddAfter(key, delay)
 	return delay

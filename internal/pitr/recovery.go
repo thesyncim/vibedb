@@ -2,7 +2,6 @@ package pitr
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -110,14 +109,9 @@ func (r *Replayer) Recover(
 			if len(walObjs) == 0 {
 				return RecoveryResult{}, fmt.Errorf("%w: target LSN %d exceeds archive LSN %d", ErrTargetOutOfRange, target.LSN, selected.manifest.BaseLSN)
 			}
-			lastKey := walObjs[len(walObjs)-1].Key
-			_, lastLSN, _, keyOK := parseWALSegmentObjectKey(lastKey)
-			if !keyOK {
-				lastHdr, err := readSegmentHeaderFromStore(ctx, r.store, lastKey)
-				if err != nil {
-					return RecoveryResult{}, err
-				}
-				lastLSN = lastHdr.LastLSN
+			lastLSN, err := readSegmentLastLSN(ctx, r.store, walObjs[len(walObjs)-1].Key)
+			if err != nil {
+				return RecoveryResult{}, err
 			}
 			if lastLSN < target.LSN {
 				return RecoveryResult{}, fmt.Errorf("%w: target LSN %d exceeds archive LSN %d", ErrTargetOutOfRange, target.LSN, lastLSN)
@@ -140,30 +134,8 @@ func (r *Replayer) Recover(
 	}
 
 	// Verify and replay base backup artifacts fail-closed.
-	for _, art := range selected.manifest.Artifacts {
-		if err := ctx.Err(); err != nil {
-			return RecoveryResult{}, err
-		}
-		bKey := blobObjectKey(art.SHA256)
-		data, err := r.store.Get(ctx, bKey)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return RecoveryResult{}, fmt.Errorf("%w: missing backup artifact blob %q for %q", ErrCorrupted, art.SHA256, art.Path)
-			}
-			return RecoveryResult{}, fmt.Errorf("pitr: read backup artifact blob %q: %w", bKey, err)
-		}
-		if int64(len(data)) != art.SizeBytes {
-			return RecoveryResult{}, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d", ErrCorrupted, art.Path, art.SizeBytes, len(data))
-		}
-		actualSHA := sha256Hex(data)
-		if actualSHA != art.SHA256 {
-			return RecoveryResult{}, fmt.Errorf("%w: artifact %q sha256 mismatch: manifest=%s actual=%s", ErrCorrupted, art.Path, art.SHA256, actualSHA)
-		}
-		if baseHandler != nil {
-			if err := baseHandler(art, data); err != nil {
-				return RecoveryResult{}, err
-			}
-		}
+	if _, _, err := verifyBaseArtifacts(ctx, r.store, selected.manifest.Artifacts, nil, baseHandler); err != nil {
+		return RecoveryResult{}, err
 	}
 
 	res := RecoveryResult{
@@ -186,10 +158,7 @@ func (r *Replayer) Recover(
 
 	decoder := getPooledDecoder()
 	defer putPooledDecoder(decoder)
-	var prevHdr SegmentHeader
-	var prevSHA [32]byte
-	hasPrev := false
-	bridgedBase := false
+	var chain walChainValidator
 	stopped := false
 
 	for _, obj := range walObjs {
@@ -214,21 +183,10 @@ func (r *Replayer) Recover(
 		if err != nil {
 			return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, err)
 		}
-		if keyOK && (hdr.FirstLSN != keyFirst || hdr.LastLSN != keyLast || hdr.SegmentID != keySegID) {
-			return RecoveryResult{}, fmt.Errorf("%w: segment %q key metadata (%d,%d,%d) != header (%d,%d,%d)",
-				ErrCorrupted, obj.Key, keyFirst, keyLast, keySegID, hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID)
+		if err := chain.verifyKeyAndHeader(obj.Key, hdr, keyFirst, keyLast, keySegID, keyOK, false, false, 0); err != nil {
+			return RecoveryResult{}, err
 		}
-		if hasPrev {
-			if hdr.FirstLSN != prevHdr.LastLSN+1 {
-				return RecoveryResult{}, fmt.Errorf("%w: segment %q FirstLSN=%d != prev LastLSN+1=%d", ErrLSNGap, obj.Key, hdr.FirstLSN, prevHdr.LastLSN+1)
-			}
-			if hdr.PrevSegmentSHA256 != prevSHA {
-				return RecoveryResult{}, fmt.Errorf("%w: segment %q PrevSegmentSHA256 mismatch", ErrChainBroken, obj.Key)
-			}
-		}
-		prevHdr = hdr
-		prevSHA = sum
-		hasPrev = true
+		chain.advance(hdr, sum)
 
 		// Skip segments entirely at or before BaseLSN (fallback when key did not parse).
 		if hdr.LastLSN <= selected.manifest.BaseLSN {
@@ -236,11 +194,8 @@ func (r *Replayer) Recover(
 		}
 
 		// Ensure there is no gap between BaseLSN and the first segment containing LSN > BaseLSN.
-		if !bridgedBase {
-			if hdr.FirstLSN > selected.manifest.BaseLSN+1 {
-				return RecoveryResult{}, fmt.Errorf("%w: missing LSNs between base backup LSN %d and segment %q FirstLSN %d", ErrLSNGap, selected.manifest.BaseLSN, obj.Key, hdr.FirstLSN)
-			}
-			bridgedBase = true
+		if err := chain.checkBaseBridge(obj.Key, hdr.FirstLSN, selected.manifest.BaseLSN); err != nil {
+			return RecoveryResult{}, err
 		}
 
 		segmentContributed := false

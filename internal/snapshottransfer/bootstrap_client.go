@@ -2,15 +2,13 @@ package snapshottransfer
 
 import (
 	"context"
-	"errors"
-	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
 
 // BootstrapControlStreamOpener is the narrow authenticated shard-control
-// capability consumed by BootstrapControlClient. Implementations must open a
-// fresh stream authenticated for TrafficShardControl and the requested node.
+// capability consumed by control clients. Implementations must open a fresh
+// stream authenticated for TrafficShardControl and the requested node.
 type BootstrapControlStreamOpener interface {
 	OpenShardControl(context.Context, rafttransport.NodeID) (rafttransport.PeerConnection, error)
 }
@@ -53,65 +51,22 @@ func (client *BootstrapControlClient) Execute(
 		!validBootstrapRequest(request) {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return BootstrapRecord{}, cause
-	}
-	connection, err := client.opener.OpenShardControl(ctx, target)
+	var raw [BootstrapRequestBytes]byte
+	encoded, err := AppendBootstrapRequest(raw[:0], request)
 	if err != nil {
-		if connection != nil {
-			_ = connection.Close()
-		}
 		return BootstrapRecord{}, err
 	}
-	if connection == nil {
-		return BootstrapRecord{}, ErrBootstrapControl
-	}
-	defer connection.Close()
-	peer := connection.PeerIdentity()
-	wantDomain := rafttransport.TrustDomain{
-		ClusterID:          request.Descriptor.Group.ClusterID,
-		ClusterIncarnation: request.Descriptor.Group.ClusterIncarnation,
-	}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		peer.Node != target || peer.TrustDomain != wantDomain {
-		return BootstrapRecord{}, ErrBootstrapUnauthorized
-	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	writeDeadline := boundedBootstrapDeadline(ctx, client.writeDeadline())
-	if writeDeadline.IsZero() {
-		return BootstrapRecord{}, ErrBootstrapControl
-	}
-	if err = connection.SetWriteDeadline(writeDeadline); err != nil {
-		return BootstrapRecord{}, err
-	}
-	if err = WriteBootstrapRequest(connection, request); err != nil {
-		return BootstrapRecord{}, errors.Join(ErrBootstrapOutcomeUnknown, err)
-	}
-	readDeadline := boundedBootstrapDeadline(ctx, client.readDeadline())
-	if readDeadline.IsZero() {
-		return BootstrapRecord{}, ErrBootstrapOutcomeUnknown
-	}
-	if err = connection.SetReadDeadline(readDeadline); err != nil {
-		return BootstrapRecord{}, errors.Join(ErrBootstrapOutcomeUnknown, err)
-	}
-	record, err := ReadBootstrapResponse(connection)
+	record, err := executeControlExchange(
+		ctx, client.opener, client.readDeadline, client.writeDeadline,
+		target, request.Descriptor.Group, encoded, ReadBootstrapResponse,
+		ErrBootstrapControl, ErrBootstrapUnauthorized, ErrBootstrapOutcomeUnknown,
+	)
 	if err != nil {
-		return BootstrapRecord{}, errors.Join(ErrBootstrapOutcomeUnknown, err)
+		return BootstrapRecord{}, err
 	}
 	if record.Request != request || record.State != BootstrapComplete ||
 		!runtimeMatchesDescriptor(record.Identity, request.Descriptor) {
 		return BootstrapRecord{}, ErrBootstrapConflict
 	}
 	return record, nil
-}
-
-func boundedBootstrapDeadline(ctx context.Context, configured time.Time) time.Time {
-	if configured.IsZero() {
-		return time.Time{}
-	}
-	if deadline, found := ctx.Deadline(); found && deadline.Before(configured) {
-		return deadline
-	}
-	return configured
 }

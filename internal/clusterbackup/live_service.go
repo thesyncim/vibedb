@@ -38,8 +38,8 @@ func (request LiveRequest) Valid() bool {
 	return request.Operation != ([sha256.Size]byte{}) && validGroup(request.Group) && request.SourceMember != 0
 }
 
-func AppendLiveRequest(request LiveRequest) (raw [LiveRequestBytes]byte) {
-	copy(raw[:8], liveRequest[:])
+func appendLiveRequestFrame(magic [8]byte, request LiveRequest) (raw [LiveRequestBytes]byte) {
+	copy(raw[:8], magic[:])
 	copy(raw[8:40], request.Operation[:])
 	appendGroup(raw[40:40], request.Group)
 	binary.BigEndian.PutUint64(raw[112:120], request.SourceMember)
@@ -48,8 +48,8 @@ func AppendLiveRequest(request LiveRequest) (raw [LiveRequestBytes]byte) {
 	return raw
 }
 
-func OpenLiveRequest(raw []byte) (LiveRequest, error) {
-	if len(raw) != LiveRequestBytes || [8]byte(raw[:8]) != liveRequest ||
+func openLiveRequestFrame(raw []byte, magic [8]byte) (LiveRequest, error) {
+	if len(raw) != LiveRequestBytes || [8]byte(raw[:8]) != magic ||
 		sha256.Sum256(raw[:128]) != [sha256.Size]byte(raw[128:]) {
 		return LiveRequest{}, ErrLiveBackup
 	}
@@ -59,6 +59,14 @@ func OpenLiveRequest(raw []byte) (LiveRequest, error) {
 		return LiveRequest{}, ErrLiveBackup
 	}
 	return request, nil
+}
+
+func AppendLiveRequest(request LiveRequest) [LiveRequestBytes]byte {
+	return appendLiveRequestFrame(liveRequest, request)
+}
+
+func OpenLiveRequest(raw []byte) (LiveRequest, error) {
+	return openLiveRequestFrame(raw, liveRequest)
 }
 
 func openLiveGroup(raw []byte) (group raftmember.GroupKey) {
@@ -110,6 +118,7 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 	if cause := context.Cause(ctx); cause != nil {
 		return GroupCut{}, cause
 	}
+	reqRaw := AppendLiveRequest(request)
 	var connection rafttransport.PeerConnection
 	var cut GroupCut
 	if err := Retry(ctx, client.Retry, func(_ int) error {
@@ -121,53 +130,11 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 			_ = conn.SetDeadline(time.Now())
 			_ = conn.Close()
 		})
-		if err = conn.SetWriteDeadline(client.WriteDeadline()); err != nil {
-			stopCancel()
-			_ = conn.Close()
-			return err
-		}
-		raw := AppendLiveRequest(request)
-		if err = writeFull(conn, raw[:]); err != nil {
-			stopCancel()
-			_ = conn.Close()
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
-			}
-			return liveExchangeError(err)
-		}
-		if err = conn.SetReadDeadline(client.ReadDeadline()); err != nil {
-			stopCancel()
-			_ = conn.Close()
-			return err
-		}
 		var response [LiveResponseBytes]byte
-		if _, err = io.ReadFull(conn, response[:8]); err == nil && [8]byte(response[:8]) == consistentLiveError {
-			// A typed refusal sent before any artifact byte, such as busy
-			// stream slots.
-			var errFrame [ConsistentLiveErrorBytes]byte
-			copy(errFrame[:8], response[:8])
-			_, err = io.ReadFull(conn, errFrame[8:])
+		if err = openFramedReply(ctx, conn, client.WriteDeadline, client.ReadDeadline, reqRaw[:], request.Operation, liveResponse, response[:], true); err != nil {
 			stopCancel()
 			_ = conn.Close()
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrLiveBackup, err)
-			}
-			remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], request.Operation)
-			if parseErr != nil {
-				return parseErr
-			}
-			return remoteErr
-		}
-		if err == nil {
-			_, err = io.ReadFull(conn, response[8:])
-		}
-		if err != nil {
-			stopCancel()
-			_ = conn.Close()
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
-			}
-			return liveExchangeError(err)
+			return err
 		}
 		openedCut, err := OpenLiveResponse(response[:], request.Operation)
 		if err != nil || openedCut.Group != request.Group || openedCut.SourceMember != request.SourceMember {
@@ -190,59 +157,131 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 	defer stopCancel()
 
 	throttledDst := ThrottleWriter(ctx, destination, client.Limiter)
-	digest := sha256.New()
+	if err := streamVerifiedArtifact(ctx, connection, client.ReadDeadline, throttledDst, cut.ArtifactBytes, cut.ArtifactHash, true); err != nil {
+		return GroupCut{}, err
+	}
+	return cut, nil
+}
+
+func exchangeErrOrCancel(ctx context.Context, err error, checkCancel bool) error {
+	if checkCancel {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+	}
+	return liveExchangeError(err)
+}
+
+func openFramedReply(
+	ctx context.Context,
+	conn rafttransport.PeerConnection,
+	writeDeadline, readDeadline rafttransport.DeadlineFunc,
+	reqRaw []byte,
+	operation [sha256.Size]byte,
+	wantMagic [8]byte,
+	replyBuf []byte,
+	checkCancel bool,
+) error {
+	if err := conn.SetWriteDeadline(writeDeadline()); err != nil {
+		return err
+	}
+	if err := writeFull(conn, reqRaw); err != nil {
+		return exchangeErrOrCancel(ctx, err, checkCancel)
+	}
+	if err := conn.SetReadDeadline(readDeadline()); err != nil {
+		return err
+	}
+	var magic [8]byte
+	if _, err := io.ReadFull(conn, magic[:]); err != nil {
+		return exchangeErrOrCancel(ctx, err, checkCancel)
+	}
+	if magic == consistentLiveError {
+		var errFrame [ConsistentLiveErrorBytes]byte
+		copy(errFrame[:8], magic[:])
+		if _, err := io.ReadFull(conn, errFrame[8:]); err != nil {
+			return exchangeErrOrCancel(ctx, err, checkCancel)
+		}
+		remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], operation)
+		if parseErr != nil {
+			return parseErr
+		}
+		return remoteErr
+	}
+	if magic != wantMagic {
+		return ErrLiveBackup
+	}
+	copy(replyBuf[:8], magic[:])
+	if _, err := io.ReadFull(conn, replyBuf[8:]); err != nil {
+		return exchangeErrOrCancel(ctx, err, checkCancel)
+	}
+	return nil
+}
+
+func streamVerifiedArtifact(
+	ctx context.Context,
+	conn rafttransport.PeerConnection,
+	readDeadline rafttransport.DeadlineFunc,
+	dst io.Writer,
+	expectedBytes uint64,
+	expectedHash [sha256.Size]byte,
+	checkCancel bool,
+) error {
+	digest := acquireBackupSHA256()
+	defer releaseBackupSHA256(digest)
 	var buffer [32 << 10]byte
-	remaining := cut.ArtifactBytes
+	remaining := expectedBytes
 	streamTerminal := false
 	for remaining != 0 {
 		if cause := context.Cause(ctx); cause != nil {
-			return GroupCut{}, cause
+			return cause
 		}
-		if err := connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-			return GroupCut{}, err
+		if err := conn.SetReadDeadline(readDeadline()); err != nil {
+			return err
 		}
 		chunk := buffer[:min(uint64(len(buffer)), remaining)]
-		n, readErr := io.ReadFull(connection, chunk)
+		n, readErr := io.ReadFull(conn, chunk)
 		if n > 0 {
-			if writeErr := writeFull(throttledDst, chunk[:n]); writeErr != nil {
-				return GroupCut{}, writeErr
+			if writeErr := writeFull(dst, chunk[:n]); writeErr != nil {
+				return writeErr
 			}
-			_, _ = digest.Write(chunk[:n])
+			_, _ = digest.h.Write(chunk[:n])
 			remaining -= uint64(n)
 		}
 		if readErr != nil && remaining != 0 {
-			if cause := context.Cause(ctx); cause != nil {
-				return GroupCut{}, cause
-			}
-			return GroupCut{}, liveExchangeError(readErr)
+			return exchangeErrOrCancel(ctx, readErr, checkCancel)
 		}
 		streamTerminal = readErr != nil
 	}
 	var got [sha256.Size]byte
-	copy(got[:], digest.Sum(nil))
-	if got != cut.ArtifactHash {
-		return GroupCut{}, ErrLiveBackup
+	digest.h.Sum(got[:0])
+	if got != expectedHash {
+		return ErrLiveBackup
 	}
 	if streamTerminal {
-		return cut, nil
+		return nil
 	}
+	return checkTrailingEOF(conn)
+}
+
+func checkTrailingEOF(conn rafttransport.PeerConnection) error {
 	var trailing [1]byte
-	n, trailingErr := connection.Read(trailing[:])
+	n, trailingErr := conn.Read(trailing[:])
 	if n != 0 || trailingErr == nil {
-		return GroupCut{}, liveExchangeError(trailingErr)
+		return liveExchangeError(trailingErr)
 	}
 	if networkErr, ok := trailingErr.(net.Error); ok && networkErr.Timeout() {
-		return GroupCut{}, liveExchangeError(trailingErr)
+		return liveExchangeError(trailingErr)
 	}
-	return cut, nil
+	return nil
 }
 
 func writeFull(writer io.Writer, raw []byte) error {
 	for len(raw) != 0 {
 		n, err := writer.Write(raw)
-		if n > 0 {
-			raw = raw[n:]
+		if n < 0 || n > len(raw) {
+			return io.ErrShortWrite
 		}
+		raw = raw[n:]
 		if err != nil {
 			return err
 		}

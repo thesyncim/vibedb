@@ -135,10 +135,6 @@ func (c Certificate) Provenance() ChainProvenance {
 	}
 }
 
-func (c Certificate) IsIncremental() bool {
-	return c.ChainDepth > 0
-}
-
 // GroupCutFromVerifiedArtifact converts the manifest returned by the ordinary
 // complete artifact verifier into backup evidence. It does not accept a
 // transfer Descriptor because that structure is bound to a learner target.
@@ -373,11 +369,7 @@ func appendGroupCut(dst []byte, cut GroupCut) {
 }
 
 func openGroupCut(src []byte) (cut GroupCut) {
-	copy(cut.Group.ClusterID[:], src[:16])
-	copy(cut.Group.ClusterIncarnation[:], src[16:32])
-	cut.Group.TopologyRecoveryEpoch = binary.BigEndian.Uint64(src[32:40])
-	copy(cut.Group.ShardIncarnation[:], src[40:56])
-	copy(cut.Group.GroupID[:], src[56:72])
+	cut.Group = openLiveGroup(src[:72])
 	cut.SourceMember = binary.BigEndian.Uint64(src[72:80])
 	cut.SchemaGeneration = binary.BigEndian.Uint64(src[80:88])
 	cut.ReplicaSetVersion = binary.BigEndian.Uint64(src[88:96])

@@ -10,7 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -70,16 +69,7 @@ func (s *MachineRestoreSink) ApplyArchivedEntry(ctx context.Context, entry Archi
 	if term == 0 {
 		term = 1
 	}
-	payload := entry.Data
-	var stamp raftmodel.EntryStamp
-	if _, rawErr := replication.OpenCommand(entry.Data); rawErr != nil {
-		if decodedStamp, decodedPayload, err := raftmodel.SplitEntryData(entry.Data); err == nil {
-			if _, decErr := replication.OpenCommand(decodedPayload); decErr == nil {
-				stamp = decodedStamp
-				payload = decodedPayload
-			}
-		}
-	}
+	stamp, payload, _, _ := unwrapCommandPayload(entry.Data)
 	if stamp == (raftmodel.EntryStamp{}) && entry.TimestampUnixNano > 0 {
 		wall := entry.TimestampUnixNano
 		logical := int32(0)
@@ -163,11 +153,8 @@ func replayArchive(
 	sink RestoreSink,
 	singlePass bool,
 ) (ReplayResult, error) {
-	if err := ctx.Err(); err != nil {
+	if err := validateOutputOp(ctx, store, 0); err != nil {
 		return ReplayResult{}, err
-	}
-	if store == nil {
-		return ReplayResult{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 	if sink == nil {
 		return ReplayResult{}, fmt.Errorf("%w: nil restore sink", ErrInvalidTarget)
@@ -211,29 +198,8 @@ func replayArchive(
 		default:
 			selected = &manifests[len(manifests)-1]
 		}
-		for _, art := range selected.manifest.Artifacts {
-			if err := ctx.Err(); err != nil {
-				return ReplayResult{}, err
-			}
-			bKey := blobObjectKey(art.SHA256)
-			data, getErr := store.Get(ctx, bKey)
-			if getErr != nil {
-				if errors.Is(getErr, ErrNotFound) {
-					return ReplayResult{}, fmt.Errorf("%w: missing backup artifact blob %q for %q", ErrCorrupted, art.SHA256, art.Path)
-				}
-				return ReplayResult{}, fmt.Errorf("pitr: read backup artifact blob %q: %w", bKey, getErr)
-			}
-			if int64(len(data)) != art.SizeBytes {
-				return ReplayResult{}, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d", ErrCorrupted, art.Path, art.SizeBytes, len(data))
-			}
-			if actualSHA := sha256Hex(data); actualSHA != art.SHA256 {
-				return ReplayResult{}, fmt.Errorf("%w: artifact %q sha256 mismatch: manifest=%s actual=%s", ErrCorrupted, art.Path, art.SHA256, actualSHA)
-			}
-			if opts.BaseHandler != nil {
-				if err := opts.BaseHandler(art, data); err != nil {
-					return ReplayResult{}, err
-				}
-			}
+		if _, _, err := verifyBaseArtifacts(ctx, store, selected.manifest.Artifacts, nil, opts.BaseHandler); err != nil {
+			return ReplayResult{}, err
 		}
 		res.BackupID = selected.manifest.BackupID
 		res.BaseLSN = selected.manifest.BaseLSN
@@ -261,10 +227,7 @@ func replayArchive(
 		maxLSN     uint64
 	}
 	var (
-		prevHdr           SegmentHeader
-		prevSHA           [32]byte
-		hasPrev           bool
-		bridgedBase       bool
+		chain             walChainValidator
 		stopped           bool
 		validatedSegments []validatedSegment
 		plannedCount      uint64
@@ -273,6 +236,22 @@ func replayArchive(
 	)
 	if selected != nil {
 		baseLSN = selected.manifest.BaseLSN
+	}
+
+	applyEntry := func(index uint64, rec WALRecord, data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entry := ArchivedEntry{Group: selectedGroup, Index: index, LSN: rec.LSN, TimestampUnixNano: rec.TimestampUnixNano, Data: data}
+		if err := sink.ApplyArchivedEntry(ctx, entry); err != nil {
+			return fmt.Errorf("pitr: replay group %q index %d (lsn %d): %w", entry.Group, entry.Index, entry.LSN, err)
+		}
+		if res.FirstIndex == 0 {
+			res.FirstIndex = entry.Index
+		}
+		res.FinalIndex, res.FinalLSN, res.FinalTimestampUnixNano = entry.Index, entry.LSN, entry.TimestampUnixNano
+		res.AppliedCount++
+		return nil
 	}
 
 	for _, obj := range walObjs {
@@ -292,43 +271,18 @@ func replayArchive(
 		if decErr != nil {
 			return ReplayResult{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, decErr)
 		}
-		if keyOK && (hdr.FirstLSN != keyFirst || hdr.LastLSN != keyLast || hdr.SegmentID != keySegID) {
-			return ReplayResult{}, fmt.Errorf("%w: segment %q key metadata (%d,%d,%d) != header (%d,%d,%d)",
-				ErrCorrupted, obj.Key, keyFirst, keyLast, keySegID, hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID)
+		if err := chain.verifyKeyAndHeader(obj.Key, hdr, keyFirst, keyLast, keySegID, keyOK, true, selected != nil, baseLSN); err != nil {
+			return ReplayResult{}, err
 		}
-		if hasPrev {
-			if hdr.FirstLSN != prevHdr.LastLSN+1 {
-				return ReplayResult{}, fmt.Errorf("%w: segment %q FirstLSN=%d != prev LastLSN+1=%d",
-					ErrLSNGap, obj.Key, hdr.FirstLSN, prevHdr.LastLSN+1)
-			}
-			if hdr.PrevSegmentSHA256 != prevSHA {
-				return ReplayResult{}, fmt.Errorf("%w: segment %q PrevSegmentSHA256 mismatch", ErrChainBroken, obj.Key)
-			}
-		} else if hdr.FirstLSN > 1 {
-			if selected == nil || baseLSN < hdr.FirstLSN-1 {
-				return ReplayResult{}, fmt.Errorf("%w: first segment %q starts at LSN %d with no covering base backup",
-					ErrLSNGap, obj.Key, hdr.FirstLSN)
-			}
-		} else {
-			var zeroSHA [32]byte
-			if hdr.PrevSegmentSHA256 != zeroSHA {
-				return ReplayResult{}, fmt.Errorf("%w: genesis segment %q must have zero PrevSegmentSHA256",
-					ErrChainBroken, obj.Key)
-			}
-		}
-		prevHdr = hdr
-		prevSHA = sum
-		hasPrev = true
+		chain.advance(hdr, sum)
 
 		if selected != nil && hdr.LastLSN <= baseLSN {
 			continue
 		}
-		if selected != nil && !bridgedBase {
-			if hdr.FirstLSN > baseLSN+1 {
-				return ReplayResult{}, fmt.Errorf("%w: missing LSNs between base backup LSN %d and segment %q FirstLSN %d",
-					ErrLSNGap, baseLSN, obj.Key, hdr.FirstLSN)
+		if selected != nil {
+			if err := chain.checkBaseBridge(obj.Key, hdr.FirstLSN, baseLSN); err != nil {
+				return ReplayResult{}, err
 			}
-			bridgedBase = true
 		}
 
 		res.SegmentsScanned++
@@ -336,6 +290,16 @@ func replayArchive(
 			segEntryCount uint64
 			segMaxLSN     uint64
 		)
+		observe := func(rec WALRecord) error {
+			gap, obsErr := tracker.observe(rec)
+			if obsErr != nil {
+				return obsErr
+			}
+			if gap != nil {
+				return gapError(gap, baseLSN)
+			}
+			return nil
+		}
 		err = decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
 			if selected != nil && rec.LSN <= baseLSN {
 				return nil
@@ -349,29 +313,11 @@ func replayArchive(
 				if len(selectedGroupBytes) != 0 && !bytes.Equal(gapGroup, selectedGroupBytes) {
 					return nil
 				}
-				if stopped {
-					res.StoppedBeforeGap = true
+				if stopped || (opts.UntilIndex > 0 && opts.UntilIndex < fromIdx) || (opts.UntilTimeUnixNano > 0 && rec.TimestampUnixNano > opts.UntilTimeUnixNano) {
+					stopped, res.StoppedBeforeGap = true, true
 					return nil
 				}
-				// Check if the caller's explicit bound stopped strictly BEFORE this gap.
-				if opts.UntilIndex > 0 && opts.UntilIndex < fromIdx {
-					stopped = true
-					res.StoppedBeforeGap = true
-					return nil
-				}
-				if opts.UntilTimeUnixNano > 0 && rec.TimestampUnixNano > opts.UntilTimeUnixNano {
-					stopped = true
-					res.StoppedBeforeGap = true
-					return nil
-				}
-				gap, obsErr := tracker.observe(rec)
-				if obsErr != nil {
-					return obsErr
-				}
-				if gap != nil {
-					return gapError(gap, baseLSN)
-				}
-				return nil
+				return observe(rec)
 			}
 			if rec.Kind != RecordPut {
 				return nil
@@ -386,28 +332,16 @@ func replayArchive(
 				selectedGroupBytes = []byte(selectedGroup)
 			} else if !bytes.Equal(group, selectedGroupBytes) {
 				if strings.TrimSpace(opts.Group) == "" {
-					return fmt.Errorf("%w: archive contains multiple groups (%q, %q); specify --group-id",
-						ErrInvalidTarget, selectedGroup, string(group))
+					return fmt.Errorf("%w: archive contains multiple groups (%q, %q); specify --group-id", ErrInvalidTarget, selectedGroup, string(group))
 				}
 				return nil
 			}
 			if stopped {
 				return nil
 			}
-			// Check upper bounds BEFORE checking continuity with this post-bound entry,
-			// so a gap strictly after UntilIndex / UntilTimeUnixNano does not reject
-			// a target that was explicitly bounded before the gap.
 			if opts.UntilIndex > 0 && index > opts.UntilIndex {
-				// If there was a gap between the previous entry and opts.UntilIndex,
-				// that gap lies BEFORE or AT our bound and MUST be rejected!
 				if lastIdx, has := tracker.lastIndex(group); has && lastIdx < opts.UntilIndex {
-					return gapError(&ArchiveGap{
-						Group:             selectedGroup,
-						FromIndex:         lastIdx + 1,
-						ToIndex:           index - 1,
-						LSN:               rec.LSN,
-						TimestampUnixNano: rec.TimestampUnixNano,
-					}, baseLSN)
+					return gapError(&ArchiveGap{Group: selectedGroup, FromIndex: lastIdx + 1, ToIndex: index - 1, LSN: rec.LSN, TimestampUnixNano: rec.TimestampUnixNano}, baseLSN)
 				}
 				stopped = true
 				if lastIdx, has := tracker.lastIndex(group); has && index > lastIdx+1 {
@@ -422,39 +356,13 @@ func replayArchive(
 				}
 				return nil
 			}
-			gap, obsErr := tracker.observe(rec)
-			if obsErr != nil {
-				return obsErr
+			if err := observe(rec); err != nil {
+				return err
 			}
-			if gap != nil {
-				return gapError(gap, baseLSN)
-			}
-			plannedCount++
-			lastPlannedIndex = index
-			segEntryCount++
-			segMaxLSN = rec.LSN
+			plannedCount, lastPlannedIndex = plannedCount+1, index
+			segEntryCount, segMaxLSN = segEntryCount+1, rec.LSN
 			if singlePass {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				entry := ArchivedEntry{
-					Group:             selectedGroup,
-					Index:             index,
-					LSN:               rec.LSN,
-					TimestampUnixNano: rec.TimestampUnixNano,
-					Data:              rec.Value,
-				}
-				if applyErr := sink.ApplyArchivedEntry(ctx, entry); applyErr != nil {
-					return fmt.Errorf("pitr: replay group %q index %d (lsn %d): %w",
-						entry.Group, entry.Index, entry.LSN, applyErr)
-				}
-				if res.FirstIndex == 0 {
-					res.FirstIndex = entry.Index
-				}
-				res.FinalIndex = entry.Index
-				res.FinalLSN = entry.LSN
-				res.FinalTimestampUnixNano = entry.TimestampUnixNano
-				res.AppliedCount++
+				return applyEntry(index, rec, rec.Value)
 			}
 			return nil
 		})
@@ -545,24 +453,9 @@ func replayArchive(
 			if !ok || !bytes.Equal(group, selectedGroupBytes) {
 				return nil
 			}
-			entry := ArchivedEntry{
-				Group:             selectedGroup,
-				Index:             index,
-				LSN:               rec.LSN,
-				TimestampUnixNano: rec.TimestampUnixNano,
-				Data:              append([]byte(nil), rec.Value...),
+			if err := applyEntry(index, rec, append([]byte(nil), rec.Value...)); err != nil {
+				return err
 			}
-			if applyErr := sink.ApplyArchivedEntry(ctx, entry); applyErr != nil {
-				return fmt.Errorf("pitr: replay group %q index %d (lsn %d): %w",
-					entry.Group, entry.Index, entry.LSN, applyErr)
-			}
-			if res.FirstIndex == 0 {
-				res.FirstIndex = entry.Index
-			}
-			res.FinalIndex = entry.Index
-			res.FinalLSN = entry.LSN
-			res.FinalTimestampUnixNano = entry.TimestampUnixNano
-			res.AppliedCount++
 			segApplied++
 			if segApplied == seg.entryCount {
 				return errStopSegment

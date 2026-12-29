@@ -107,20 +107,15 @@ func ExportPinnedSnapshot(plan SourceExportPlan) (
 	scratch := sha256Pool.Get()
 	scratch.h.Reset()
 	defer sha256Pool.Put(scratch)
-	writer := singlePassExportWriter{
-		stage:     stage,
+	writer := chunkedExportWriter{
 		digest:    scratch.h,
 		workspace: plan.TransferWorkspace[:0],
 		ctx:       ctx,
 		budget:    plan.Budget,
 		lease:     lease,
+		writeFn:   stage.writeChunk,
 	}
-	singlePass := budgetedWriter{
-		ctx: ctx, budget: plan.Budget, lease: lease, writer: &writer,
-		cost: func(bytes uint64) migrationbudget.Cost {
-			return migrationbudget.Cost{CPU: bytes}
-		},
-	}
+	singlePass := budgetedWriter{ctx: ctx, budget: plan.Budget, lease: lease, writer: &writer, cost: cpuCost}
 	manifest, err := replicatedstate.WriteSnapshotArtifact(singlePass, plan.Snapshot, options)
 	if err == nil {
 		err = writer.flush()
@@ -154,12 +149,7 @@ func exportPinnedSnapshotResumable(
 	scratch := sha256Pool.Get()
 	scratch.h.Reset()
 	defer sha256Pool.Put(scratch)
-	firstPass := budgetedWriter{
-		ctx: ctx, budget: plan.Budget, lease: lease, writer: scratch.h,
-		cost: func(bytes uint64) migrationbudget.Cost {
-			return migrationbudget.Cost{CPU: bytes}
-		},
-	}
+	firstPass := budgetedWriter{ctx: ctx, budget: plan.Budget, lease: lease, writer: scratch.h, cost: cpuCost}
 	manifest, err := replicatedstate.WriteSnapshotArtifact(firstPass, plan.Snapshot, options)
 	if err != nil {
 		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, err
@@ -175,24 +165,42 @@ func exportPinnedSnapshotResumable(
 	if complete {
 		return descriptor, manifest, nil
 	}
-	writer := repositoryExportWriter{
-		repository: plan.Repository,
-		descriptor: descriptor,
-		workspace:  plan.TransferWorkspace[:0],
-		offset:     offset,
-		ctx:        ctx,
-		budget:     plan.Budget,
-		lease:      lease,
+	writer := chunkedExportWriter{
+		workspace: plan.TransferWorkspace[:0],
+		skip:      offset,
+		ctx:       ctx,
+		budget:    plan.Budget,
+		lease:     lease,
 	}
-	secondPass := budgetedWriter{
-		ctx: ctx, budget: plan.Budget, lease: lease, writer: &writer,
-		cost: func(bytes uint64) migrationbudget.Cost {
-			return migrationbudget.Cost{CPU: bytes}
-		},
+	writer.writeFn = func(chunk []byte) error {
+		start := writer.skip
+		end := start + uint64(len(chunk))
+		next, _, err := plan.Repository.appendVerifiedContext(ctx, lease, descriptor, start, chunk)
+		if err != nil {
+			settled, _, settleErr := plan.Repository.OffsetContextWithLease(ctx, lease, descriptor)
+			if settleErr == nil && settled >= end {
+				next, err = settled, nil
+			} else {
+				return errors.Join(err, settleErr)
+			}
+		}
+		if next < end {
+			return ErrOutcomeUnknown
+		}
+		writer.skip = next
+		return nil
 	}
+	secondPass := budgetedWriter{ctx: ctx, budget: plan.Budget, lease: lease, writer: &writer, cost: cpuCost}
 	written, writeErr := replicatedstate.WriteSnapshotArtifact(secondPass, plan.Snapshot, options)
 	if writeErr == nil {
-		writeErr = writer.finish()
+		if writer.streamed != descriptor.ArtifactBytes {
+			writeErr = io.ErrUnexpectedEOF
+		} else if writeErr = writer.flush(); writeErr == nil {
+			finalOffset, finalComplete, offsetErr := plan.Repository.OffsetContextWithLease(ctx, lease, descriptor)
+			if offsetErr != nil || !finalComplete || finalOffset != descriptor.ArtifactBytes {
+				writeErr = errors.Join(ErrOutcomeUnknown, offsetErr)
+			}
+		}
 	}
 	if writeErr != nil {
 		return descriptor, replicatedstate.SnapshotArtifactManifest{}, writeErr
@@ -274,78 +282,21 @@ func sourceDescriptorWithDigest(
 	}
 }
 
-type singlePassExportWriter struct {
-	stage     *exportStage
-	digest    hash.Hash
+type chunkedExportWriter struct {
 	workspace []byte
+	digest    hash.Hash
+	skip      uint64
 	streamed  uint64
 	ctx       context.Context
 	budget    *migrationbudget.Budget
 	lease     *migrationbudget.Lease
+	writeFn   func([]byte) error
 }
 
-func (writer *singlePassExportWriter) Write(src []byte) (int, error) {
+func (writer *chunkedExportWriter) Write(src []byte) (int, error) {
 	original := len(src)
-	for len(src) != 0 {
-		available := cap(writer.workspace) - len(writer.workspace)
-		if available == 0 {
-			if err := writer.flush(); err != nil {
-				return original - len(src), err
-			}
-			available = cap(writer.workspace)
-		}
-		count := min(len(src), available)
-		chunk := src[:count]
-		writer.workspace = append(writer.workspace, chunk...)
-		_, _ = writer.digest.Write(chunk)
-		writer.streamed += uint64(count)
-		src = src[count:]
-	}
-	return original, nil
-}
-
-func (writer *singlePassExportWriter) flush() error {
-	if len(writer.workspace) == 0 {
-		return nil
-	}
-	remaining := writer.workspace
-	for len(remaining) != 0 {
-		count := len(remaining)
-		if writer.budget != nil {
-			bounded, err := consumeBudgetBytes(writer.ctx, writer.budget, writer.lease,
-				uint64(count), func(bytes uint64) migrationbudget.Cost {
-					return migrationbudget.Cost{DiskWrite: bytes}
-				})
-			if err != nil {
-				return err
-			}
-			count = int(bounded)
-		}
-		if err := writer.stage.writeChunk(remaining[:count]); err != nil {
-			return err
-		}
-		remaining = remaining[count:]
-	}
-	// Keep the original backing array and capacity.
-	writer.workspace = writer.workspace[:0]
-	return nil
-}
-
-type repositoryExportWriter struct {
-	repository *Repository
-	descriptor Descriptor
-	workspace  []byte
-	offset     uint64
-	streamed   uint64
-	ctx        context.Context
-	budget     *migrationbudget.Budget
-	lease      *migrationbudget.Lease
-}
-
-func (writer *repositoryExportWriter) Write(src []byte) (int, error) {
-	original := len(src)
-	if writer.streamed < writer.offset {
-		skip := min(uint64(len(src)), writer.offset-writer.streamed)
+	if writer.streamed < writer.skip {
+		skip := min(uint64(len(src)), writer.skip-writer.streamed)
 		writer.streamed += skip
 		src = src[skip:]
 	}
@@ -358,28 +309,18 @@ func (writer *repositoryExportWriter) Write(src []byte) (int, error) {
 			available = cap(writer.workspace)
 		}
 		count := min(len(src), available)
-		writer.workspace = append(writer.workspace, src[:count]...)
+		chunk := src[:count]
+		writer.workspace = append(writer.workspace, chunk...)
+		if writer.digest != nil {
+			_, _ = writer.digest.Write(chunk)
+		}
 		writer.streamed += uint64(count)
 		src = src[count:]
 	}
 	return original, nil
 }
 
-func (writer *repositoryExportWriter) finish() error {
-	if writer.streamed != writer.descriptor.ArtifactBytes {
-		return io.ErrUnexpectedEOF
-	}
-	if err := writer.flush(); err != nil {
-		return err
-	}
-	offset, complete, err := writer.repository.OffsetContextWithLease(writer.ctx, writer.lease, writer.descriptor)
-	if err != nil || !complete || offset != writer.descriptor.ArtifactBytes {
-		return errors.Join(ErrOutcomeUnknown, err)
-	}
-	return nil
-}
-
-func (writer *repositoryExportWriter) flush() error {
+func (writer *chunkedExportWriter) flush() error {
 	if len(writer.workspace) == 0 {
 		return nil
 	}
@@ -387,33 +328,15 @@ func (writer *repositoryExportWriter) flush() error {
 	for len(remaining) != 0 {
 		count := len(remaining)
 		if writer.budget != nil {
-			bounded, err := consumeBudgetBytes(writer.ctx, writer.budget, writer.lease,
-				uint64(count), func(bytes uint64) migrationbudget.Cost {
-					return migrationbudget.Cost{DiskWrite: bytes}
-				})
+			bounded, err := consumeBudgetBytes(writer.ctx, writer.budget, writer.lease, uint64(count), diskWriteCost)
 			if err != nil {
 				return err
 			}
 			count = int(bounded)
 		}
-		chunk := remaining[:count]
-		start := writer.offset
-		end := start + uint64(len(chunk))
-		next, _, err := writer.repository.appendVerifiedContext(writer.ctx, writer.lease,
-			writer.descriptor, start, chunk,
-		)
-		if err != nil {
-			settled, _, settleErr := writer.repository.OffsetContextWithLease(writer.ctx, writer.lease, writer.descriptor)
-			if settleErr == nil && settled >= end {
-				next, err = settled, nil
-			} else {
-				return errors.Join(err, settleErr)
-			}
+		if err := writer.writeFn(remaining[:count]); err != nil {
+			return err
 		}
-		if next < end {
-			return ErrOutcomeUnknown
-		}
-		writer.offset = next
 		remaining = remaining[count:]
 	}
 	writer.workspace = writer.workspace[:0]

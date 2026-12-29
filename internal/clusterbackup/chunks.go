@@ -552,10 +552,7 @@ func openResumableCheckpoint(raw []byte) (resumableCheckpoint, error) {
 }
 
 func formatPrefixDigest(prefix string, hash [sha256.Size]byte) string {
-	var buf [96]byte
-	n := copy(buf[:], prefix)
-	hex.Encode(buf[n:n+sha256.Size*2], hash[:])
-	return string(buf[:n+sha256.Size*2])
+	return formatPrefixDigestSuffix(prefix, hash, "")
 }
 
 func formatPrefixDigestSuffix(prefix string, hash [sha256.Size]byte, suffix string) string {
@@ -595,10 +592,6 @@ func resumeTempName(operation [sha256.Size]byte) string {
 }
 
 func parseChunkTempName(name string) (digest [sha256.Size]byte, ok bool) {
-	if d, _, ok := parseArtifactName(name, "tk-"); ok {
-		return d, true
-	}
-	// Also tolerate non-hex-31bit uint64 nonce suffixes on tk-<64hex>-<hex>.
 	const prefix = "tk-"
 	base := len(prefix) + sha256.Size*2
 	if len(name) <= base+1 || !strings.HasPrefix(name, prefix) || name[base] != '-' {
@@ -609,22 +602,21 @@ func parseChunkTempName(name string) (digest [sha256.Size]byte, ok bool) {
 		return digest, false
 	}
 	if _, err := strconv.ParseUint(name[base+1:], 16, 64); err != nil {
-		return digest, false
+		return [sha256.Size]byte{}, false
 	}
 	return digest, true
 }
 
-func parseConsistentSidecarName(name string) (digest [sha256.Size]byte, temp bool, ok bool) {
-	const prefix = "consistent-"
+func parsePrefixDigestSuffix(name, prefix, suffix string) (digest [sha256.Size]byte, temp bool, ok bool) {
 	if !strings.HasPrefix(name, prefix) {
 		return digest, false, false
 	}
 	rest := name[len(prefix):]
-	if strings.HasSuffix(rest, ".cert.tmp") {
+	if strings.HasSuffix(rest, suffix+".tmp") {
 		temp = true
-		rest = strings.TrimSuffix(rest, ".cert.tmp")
-	} else if strings.HasSuffix(rest, ".cert") {
-		rest = strings.TrimSuffix(rest, ".cert")
+		rest = rest[:len(rest)-len(suffix)-4]
+	} else if strings.HasSuffix(rest, suffix) {
+		rest = rest[:len(rest)-len(suffix)]
 	} else {
 		return digest, false, false
 	}
@@ -632,22 +624,91 @@ func parseConsistentSidecarName(name string) (digest [sha256.Size]byte, temp boo
 	return digest, temp, ok
 }
 
-func parseResumeName(name string) (operation [sha256.Size]byte, temp bool, ok bool) {
-	const prefix = "resume-"
-	if !strings.HasPrefix(name, prefix) {
-		return operation, false, false
+type repoEntryKind uint8
+
+const (
+	repoEntryUnknown repoEntryKind = iota
+	repoEntryCert
+	repoEntryDeleting
+	repoEntryArtifact
+	repoEntryRecipe
+	repoEntryChunk
+	repoEntryConsistent
+	repoEntryConsistentTemp
+	repoEntryResume
+	repoEntryResumeTemp
+	repoEntryCertTemp
+	repoEntryArtifactTemp
+	repoEntryRecipeTemp
+	repoEntryChunkTemp
+	repoEntryLiveDraft
+)
+
+// classifyRepoEntry classifies one repository directory entry using pure
+// string slicing with zero closures or allocations.
+func classifyRepoEntry(name string) (kind repoEntryKind, digest [sha256.Size]byte, index int, ok bool) {
+	if len(name) < 66 {
+		return repoEntryUnknown, digest, 0, false
 	}
-	rest := name[len(prefix):]
-	if strings.HasSuffix(rest, ".chk.tmp") {
-		temp = true
-		rest = strings.TrimSuffix(rest, ".chk.tmp")
-	} else if strings.HasSuffix(rest, ".chk") {
-		rest = strings.TrimSuffix(rest, ".chk")
-	} else {
-		return operation, false, false
+	switch name[0] {
+	case 'c':
+		if d, matched := parseDigestName(name, "c-"); matched {
+			return repoEntryCert, d, 0, true
+		}
+		if d, isTemp, matched := parsePrefixDigestSuffix(name, "consistent-", ".cert"); matched {
+			if isTemp {
+				return repoEntryConsistentTemp, d, 0, true
+			}
+			return repoEntryConsistent, d, 0, true
+		}
+	case 'd':
+		if d, matched := parseDigestName(name, "d-"); matched {
+			return repoEntryDeleting, d, 0, true
+		}
+	case 'a':
+		if d, idx, matched := parseArtifactName(name, "a-"); matched {
+			return repoEntryArtifact, d, idx, true
+		}
+	case 'm':
+		if d, idx, matched := parseArtifactName(name, "m-"); matched {
+			return repoEntryRecipe, d, idx, true
+		}
+	case 'k':
+		if d, matched := parseDigestName(name, "k-"); matched {
+			return repoEntryChunk, d, 0, true
+		}
+	case 'r':
+		if d, isTemp, matched := parsePrefixDigestSuffix(name, "resume-", ".chk"); matched {
+			if isTemp {
+				return repoEntryResumeTemp, d, 0, true
+			}
+			return repoEntryResume, d, 0, true
+		}
+	case 'l':
+		if d, idx, matched := parseArtifactName(name, "lb-"); matched {
+			return repoEntryLiveDraft, d, idx, true
+		}
+	case 't':
+		switch name[1] {
+		case 'c':
+			if d, matched := parseDigestName(name, "tc-"); matched {
+				return repoEntryCertTemp, d, 0, true
+			}
+		case 'a':
+			if d, idx, matched := parseArtifactName(name, "ta-"); matched {
+				return repoEntryArtifactTemp, d, idx, true
+			}
+		case 'm':
+			if d, idx, matched := parseArtifactName(name, "tm-"); matched {
+				return repoEntryRecipeTemp, d, idx, true
+			}
+		case 'k':
+			if d, matched := parseChunkTempName(name); matched {
+				return repoEntryChunkTemp, d, 0, true
+			}
+		}
 	}
-	operation, ok = parseHexDigestLower(rest)
-	return operation, temp, ok
+	return repoEntryUnknown, digest, 0, false
 }
 
 func normalizeDedupChunkBytes(requested int) (int, error) {

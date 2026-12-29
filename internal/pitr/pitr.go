@@ -164,11 +164,8 @@ func (a *Archiver) archiveBackup(
 	}
 	prepared := make([]preparedArtifact, 0, len(artifacts))
 	for _, art := range artifacts {
-		if err := ValidateKey(art.Path); err != nil {
-			return nil, fmt.Errorf("pitr: invalid artifact path %q: %w", art.Path, err)
-		}
-		if !seenPaths.AddString(art.Path) {
-			return nil, fmt.Errorf("%w: duplicate artifact path %q", ErrConflict, art.Path)
+		if err := checkUniqueArtifactPath(&seenPaths, art.Path, ErrInvalidKey, ErrConflict); err != nil {
+			return nil, err
 		}
 		prepared = append(prepared, preparedArtifact{
 			path:   art.Path,
@@ -191,23 +188,20 @@ func (a *Archiver) archiveBackup(
 
 	// Fast idempotent retry check before uploading blobs again.
 	mKey := backupManifestObjectKey(baseLSN, backupID)
-	if existingRaw, err := a.store.Get(ctx, mKey); err == nil {
-		existing, decErr := UnmarshalBaseBackupManifest(existingRaw)
-		if decErr == nil && manifestsLogicallyEqual(existing, &BaseBackupManifest{
-			Version:           manifestFormatVersion,
-			BackupID:          backupID,
-			BaseLSN:           baseLSN,
-			TimestampUnixNano: timestampUnixNano,
-			BaseBackupID:      baseBackupID,
-			ParentBackupID:    parentBackupID,
-			ChainDepth:        chainDepth,
-			Artifacts:         manifestArtifacts,
-		}) {
-			return existing, nil
-		}
-		return nil, fmt.Errorf("%w: base backup manifest %q already exists with different content", ErrConflict, mKey)
-	} else if !errors.Is(err, ErrNotFound) {
-		return nil, fmt.Errorf("pitr: check existing base backup manifest %q: %w", mKey, err)
+	expectedManifest := &BaseBackupManifest{
+		Version:           manifestFormatVersion,
+		BackupID:          backupID,
+		BaseLSN:           baseLSN,
+		TimestampUnixNano: timestampUnixNano,
+		BaseBackupID:      baseBackupID,
+		ParentBackupID:    parentBackupID,
+		ChainDepth:        chainDepth,
+		Artifacts:         manifestArtifacts,
+	}
+	if existing, found, err := checkExistingManifest(ctx, a.store, mKey, expectedManifest, nil); err != nil {
+		return nil, err
+	} else if found {
+		return existing, nil
 	}
 
 	// Deduplicate identical digests within the same backup before upload so
@@ -237,80 +231,22 @@ func (a *Archiver) archiveBackup(
 		}
 
 		info, err := a.store.Head(uctx, bKey)
-		if err != nil {
-			if !errors.Is(err, ErrNotFound) {
-				return fmt.Errorf("pitr: head blob %q: %w", bKey, err)
-			}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("pitr: head blob %q: %w", bKey, err)
+		}
+		if errors.Is(err, ErrNotFound) || info.Size != int64(len(item.data)) || (isValidSHA256Hex(info.ETag) && info.ETag != item.digest) {
 			if err := putObjectWithSHA256(uctx, a.store, bKey, item.data, item.digest); err != nil {
 				return fmt.Errorf("pitr: put blob %q: %w", bKey, err)
 			}
-			outcomes[idx] = uploadOutcome{reused: false, bytes: uint64(len(item.data))}
-			return nil
-		}
-		if info.Size != int64(len(item.data)) || (isValidSHA256Hex(info.ETag) && info.ETag != item.digest) {
-			if err := putObjectWithSHA256(uctx, a.store, bKey, item.data, item.digest); err != nil {
-				return fmt.Errorf("pitr: repair blob %q: %w", bKey, err)
-			}
-			outcomes[idx] = uploadOutcome{reused: false, bytes: uint64(len(item.data))}
+			outcomes[idx] = uploadOutcome{bytes: uint64(len(item.data))}
 			return nil
 		}
 		outcomes[idx] = uploadOutcome{reused: true, bytes: uint64(len(item.data))}
 		return nil
 	}
 
-	concurrency := a.maxConcurrency
-	if concurrency <= 1 || len(prepared) <= 1 {
-		for i := range prepared {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if err := uploadOne(ctx, i); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		if concurrency > len(prepared) {
-			concurrency = len(prepared)
-		}
-		workerCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		jobs := make(chan int, len(prepared))
-		for i := range prepared {
-			jobs <- i
-		}
-		close(jobs)
-		var errMu sync.Mutex
-		var firstErr error
-		var wg sync.WaitGroup
-		wg.Add(concurrency)
-		for range concurrency {
-			go func() {
-				defer wg.Done()
-				for idx := range jobs {
-					if err := workerCtx.Err(); err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-						}
-						errMu.Unlock()
-						return
-					}
-					if err := uploadOne(workerCtx, idx); err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-							cancel()
-						}
-						errMu.Unlock()
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return nil, firstErr
-		}
+	if err := runIndexed(ctx, a.maxConcurrency, len(prepared), uploadOne); err != nil {
+		return nil, err
 	}
 
 	var reusedCount, newCount, savedBytes uint64
@@ -341,21 +277,32 @@ func (a *Archiver) archiveBackup(
 		return nil, err
 	}
 
-	if existing, err := a.store.Get(ctx, mKey); err == nil {
-		if bytes.Equal(existing, raw) {
-			return manifest, nil
-		}
-		if decoded, decErr := UnmarshalBaseBackupManifest(existing); decErr == nil && manifestsLogicallyEqual(decoded, manifest) {
-			return decoded, nil
-		}
-		return nil, fmt.Errorf("%w: base backup manifest %q already exists with different content", ErrConflict, mKey)
-	} else if !errors.Is(err, ErrNotFound) {
-		return nil, fmt.Errorf("pitr: check existing base backup manifest %q: %w", mKey, err)
+	if existing, found, err := checkExistingManifest(ctx, a.store, mKey, manifest, raw); err != nil {
+		return nil, err
+	} else if found {
+		return existing, nil
 	}
 	if err := a.store.Put(ctx, mKey, raw); err != nil {
 		return nil, fmt.Errorf("pitr: put base backup manifest %q: %w", mKey, err)
 	}
 	return manifest, nil
+}
+
+func checkExistingManifest(ctx context.Context, store ObjectStore, mKey string, expected *BaseBackupManifest, expectedRaw []byte) (*BaseBackupManifest, bool, error) {
+	existingRaw, err := store.Get(ctx, mKey)
+	if errors.Is(err, ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("pitr: check existing base backup manifest %q: %w", mKey, err)
+	}
+	if expectedRaw != nil && bytes.Equal(existingRaw, expectedRaw) {
+		return expected, true, nil
+	}
+	if decoded, decErr := UnmarshalBaseBackupManifest(existingRaw); decErr == nil && manifestsLogicallyEqual(decoded, expected) {
+		return decoded, true, nil
+	}
+	return nil, false, fmt.Errorf("%w: base backup manifest %q already exists with different content", ErrConflict, mKey)
 }
 
 // NextChainState returns the expected next segment ID, next first LSN, and previous
@@ -408,34 +355,29 @@ func (a *Archiver) ArchiveWALSegment(ctx context.Context, encodedSegment []byte)
 	fullSumHex := hex.EncodeToString(fullSum[:])
 
 	// Check for idempotent retry or conflict via Head (avoiding full object download).
-	info, err := a.store.Head(ctx, segKey)
-	if err == nil {
+	if info, err := a.store.Head(ctx, segKey); err == nil {
 		if info.Size != int64(len(encodedSegment)) {
 			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different size (%d != %d)", ErrConflict, segKey, info.Size, len(encodedSegment))
 		}
-		if isValidSHA256Hex(info.ETag) {
-			if info.ETag == fullSumHex {
-				return hdr, sum, nil
+		var same bool
+		switch {
+		case isValidSHA256Hex(info.ETag):
+			same = info.ETag == fullSumHex
+		case hasLast && lastHeader.SegmentID == hdr.SegmentID && lastHeader.FirstLSN == hdr.FirstLSN && lastHeader.LastLSN == hdr.LastLSN:
+			same = lastSHA256 == sum
+		default:
+			// Cross-archiver retry/conflict where ETag does not carry SHA-256.
+			existing, getErr := a.store.Get(ctx, segKey)
+			if getErr != nil {
+				return SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: read existing segment %q: %w", segKey, getErr)
 			}
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different sha256", ErrConflict, segKey)
-		}
-		if hasLast && lastHeader.SegmentID == hdr.SegmentID && lastHeader.FirstLSN == hdr.FirstLSN && lastHeader.LastLSN == hdr.LastLSN {
-			if lastSHA256 == sum {
-				return hdr, sum, nil
+			_, existingSum, decErr := decodeSegmentHeader(existing)
+			if decErr != nil {
+				return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: existing segment %q corrupted: %v", ErrCorrupted, segKey, decErr)
 			}
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different sha256", ErrConflict, segKey)
+			same = existingSum == sum
 		}
-		// Rare cross-archiver retry/conflict where ETag does not carry SHA-256:
-		// fall back to Get to verify exact segment checksum fail-closed.
-		existing, getErr := a.store.Get(ctx, segKey)
-		if getErr != nil {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: read existing segment %q: %w", segKey, getErr)
-		}
-		_, existingSum, decErr := decodeSegmentHeader(existing)
-		if decErr != nil {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: existing segment %q corrupted: %v", ErrCorrupted, segKey, decErr)
-		}
-		if existingSum == sum {
+		if same {
 			return hdr, sum, nil
 		}
 		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different sha256", ErrConflict, segKey)
@@ -490,6 +432,59 @@ func (a *Archiver) ArchiveWALSegment(ctx context.Context, encodedSegment []byte)
 	}
 	a.mu.Unlock()
 	return hdr, sum, nil
+}
+
+func runIndexed(ctx context.Context, concurrency, count int, fn func(context.Context, int) error) error {
+	if concurrency <= 1 || count <= 1 {
+		for i := range count {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fn(ctx, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	concurrency = min(concurrency, count)
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, count)
+	for i := range count {
+		jobs <- i
+	}
+	close(jobs)
+	var (
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	wg.Add(concurrency)
+	for range concurrency {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if err := workerCtx.Err(); err != nil {
+					setErr(err)
+					return
+				}
+				if err := fn(workerCtx, idx); err != nil {
+					setErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func (a *Archiver) acquireFirstLSNSlot(ctx context.Context, firstLSN uint64) (func(), error) {
@@ -566,6 +561,17 @@ func (a *Archiver) ensureChainLoaded(ctx context.Context) (hasLast bool, lastHea
 	lastSHA256 = a.lastSHA256
 	a.mu.Unlock()
 	return hasLast, lastHeader, lastSHA256, nil
+}
+
+func readSegmentLastLSN(ctx context.Context, store ObjectStore, key string) (uint64, error) {
+	if _, lastLSN, _, ok := parseWALSegmentObjectKey(key); ok {
+		return lastLSN, nil
+	}
+	hdr, err := readSegmentHeaderFromStore(ctx, store, key)
+	if err != nil {
+		return 0, err
+	}
+	return hdr.LastLSN, nil
 }
 
 func readSegmentHeaderFromStore(ctx context.Context, store ObjectStore, key string) (SegmentHeader, error) {

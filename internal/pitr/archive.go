@@ -111,11 +111,8 @@ func validateManifest(m *BaseBackupManifest) error {
 		seen.Reserve(len(m.Artifacts))
 	}
 	for _, art := range m.Artifacts {
-		if err := ValidateKey(art.Path); err != nil {
-			return fmt.Errorf("%w: invalid artifact path %q", ErrCorrupted, art.Path)
-		}
-		if !seen.AddString(art.Path) {
-			return fmt.Errorf("%w: duplicate artifact path %q", ErrCorrupted, art.Path)
+		if err := checkUniqueArtifactPath(&seen, art.Path, ErrCorrupted, ErrCorrupted); err != nil {
+			return err
 		}
 		if !isValidSHA256Hex(art.SHA256) {
 			return fmt.Errorf("%w: invalid artifact sha256 %q", ErrCorrupted, art.SHA256)
@@ -123,6 +120,16 @@ func validateManifest(m *BaseBackupManifest) error {
 		if art.SizeBytes < 0 {
 			return fmt.Errorf("%w: negative artifact size %d", ErrCorrupted, art.SizeBytes)
 		}
+	}
+	return nil
+}
+
+func checkUniqueArtifactPath(seen *bytemap.Set, path string, invalidErr, dupErr error) error {
+	if err := ValidateKey(path); err != nil {
+		return fmt.Errorf("%w: invalid artifact path %q", invalidErr, path)
+	}
+	if !seen.AddString(path) {
+		return fmt.Errorf("%w: duplicate artifact path %q", dupErr, path)
 	}
 	return nil
 }

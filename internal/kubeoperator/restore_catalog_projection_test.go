@@ -100,11 +100,15 @@ func TestRestoreCatalogProjectionIsOperationBoundAndExcludesSourceAuthority(t *t
 	raw, policy := restoreTestSchemaProjection(t, []restoreSchemaTemplate{template}, operation)
 	operation.TargetCatalogDigest = sha256.Sum256(raw)
 	operation.TargetPolicyDigest = sha256.Sum256(policy)
-	machine, logical, err := restorePlannedSchemaDigests(raw, template)
+	_, snapshot, _, err := openValidatedRestoreSchemaSet(raw, operation, operation.CatalogOrdinal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machine, logical, err := resolvePlannedSchemaDigests(snapshot, template)
 	if err != nil || machine != ([32]byte{1}) || logical != ([32]byte{90}) || machine == logical {
 		t.Fatalf("separate planned schema commitments: machine=%x logical=%x err=%v", machine, logical, err)
 	}
-	rows, err := openRestoreCatalogProjection(raw, operation)
+	_, _, rows, err := openValidatedRestoreSchemaSet(raw, operation, operation.CatalogOrdinal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +120,7 @@ func TestRestoreCatalogProjectionIsOperationBoundAndExcludesSourceAuthority(t *t
 			t.Fatal("source authority retained")
 		}
 	}
-	again, err := openRestoreCatalogProjection(raw, operation)
+	_, _, again, err := openValidatedRestoreSchemaSet(raw, operation, operation.CatalogOrdinal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,12 +130,12 @@ func TestRestoreCatalogProjectionIsOperationBoundAndExcludesSourceAuthority(t *t
 		}
 	}
 	operation.TargetPolicyDigest[0] ^= 1
-	if _, err := openRestoreCatalogProjection(raw, operation); err == nil {
+	if _, _, _, err := openValidatedRestoreSchemaSet(raw, operation, operation.CatalogOrdinal); err == nil {
 		t.Fatal("changed policy accepted")
 	}
 	operation.TargetPolicyDigest[0] ^= 1
 	operation.Targets[0].Replicas[0].Store[0] ^= 1
-	if _, err := openRestoreCatalogProjection(raw, operation); err == nil {
+	if _, _, _, err := openValidatedRestoreSchemaSet(raw, operation, operation.CatalogOrdinal); err == nil {
 		t.Fatal("changed target identity accepted")
 	}
 }

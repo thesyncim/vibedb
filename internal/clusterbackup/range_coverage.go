@@ -27,6 +27,44 @@ func appendKeyRange(dst []byte, r distribution.KeyRange) []byte {
 	return append(dst, ')')
 }
 
+func rangeHoleIssue(prefix string, from, to distribution.KeyspacePoint, toMax bool, mid string, r1, r2 *distribution.KeyRange) RangeCoverageIssue {
+	var b [256]byte
+	out := append(b[:0], prefix...)
+	out = append(out, '[')
+	out = appendHexSlice(out, from[:])
+	out = append(out, ',', ' ')
+	if toMax {
+		out = append(out, "max)"...)
+	} else {
+		out = appendHexSlice(out, to[:])
+		out = append(out, ')')
+	}
+	if mid != "" {
+		out = append(out, mid...)
+	}
+	if r1 != nil {
+		out = appendKeyRange(out, *r1)
+	}
+	if r2 != nil {
+		out = append(out, " and "...)
+		out = appendKeyRange(out, *r2)
+	}
+	return RangeCoverageIssue{Kind: "range_coverage_gap", Detail: string(out)}
+}
+
+func rangeOverlapIssue(prefix string, r1 distribution.KeyRange, mid string, r2 *distribution.KeyRange, frontier *distribution.KeyspacePoint) RangeCoverageIssue {
+	var b [256]byte
+	out := append(b[:0], prefix...)
+	out = appendKeyRange(out, r1)
+	out = append(out, mid...)
+	if r2 != nil {
+		out = appendKeyRange(out, *r2)
+	} else if frontier != nil {
+		out = appendHexSlice(out, frontier[:])
+	}
+	return RangeCoverageIssue{Kind: "range_coverage_overlap", Detail: string(out)}
+}
+
 // RangeCoverageIssue describes a single gap, overlap, or invalid shard range
 // discovered by VerifyRangeCoverage.
 type RangeCoverageIssue struct {
@@ -41,7 +79,6 @@ func VerifyRangeCoverage(groups []GroupCut, strictSingleKeyspace bool) []RangeCo
 		return []RangeCoverageIssue{{Kind: "range_coverage_gap", Detail: "backup has zero shard groups"}}
 	}
 	var issues []RangeCoverageIssue
-	fullCount := 0
 	partials := make([]distribution.KeyRange, 0, len(groups))
 	all := make([]distribution.KeyRange, 0, len(groups))
 
@@ -53,16 +90,11 @@ func VerifyRangeCoverage(groups []GroupCut, strictSingleKeyspace bool) []RangeCo
 			out = strconv.AppendInt(out, int64(i), 10)
 			out = append(out, " has invalid owned range "...)
 			out = appendKeyRange(out, r)
-			issues = append(issues, RangeCoverageIssue{
-				Kind:   "range_invalid",
-				Detail: string(out),
-			})
+			issues = append(issues, RangeCoverageIssue{Kind: "range_invalid", Detail: string(out)})
 			continue
 		}
 		all = append(all, r)
-		if r.Start == (distribution.KeyspacePoint{}) && r.End.Max {
-			fullCount++
-		} else {
+		if r.Start != (distribution.KeyspacePoint{}) || !r.End.Max {
 			partials = append(partials, r)
 		}
 	}
@@ -85,78 +117,34 @@ func VerifyRangeCoverage(groups []GroupCut, strictSingleKeyspace bool) []RangeCo
 		})
 	}
 
+	var zero distribution.KeyspacePoint
 	if strictSingleKeyspace {
 		sortRanges(all)
-		var zero distribution.KeyspacePoint
 		if all[0].Start != zero {
-			var b [160]byte
-			out := append(b[:0], "missing leading keyspace ["...)
-			out = appendHexSlice(out, zero[:])
-			out = append(out, ',', ' ')
-			out = appendHexSlice(out, all[0].Start[:])
-			out = append(out, ')')
-			issues = append(issues, RangeCoverageIssue{
-				Kind:   "range_coverage_gap",
-				Detail: string(out),
-			})
+			issues = append(issues, rangeHoleIssue("missing leading keyspace ", zero, all[0].Start, false, "", nil, nil))
 		}
 		prev := all[0]
 		for i := 1; i < len(all); i++ {
 			cur := all[i]
 			if prev.End.Max {
-				var b [192]byte
-				out := append(b[:0], "shard range "...)
-				out = appendKeyRange(out, cur)
-				out = append(out, " overlaps prior full-tail range "...)
-				out = appendKeyRange(out, prev)
-				issues = append(issues, RangeCoverageIssue{
-					Kind:   "range_coverage_overlap",
-					Detail: string(out),
-				})
+				issues = append(issues, rangeOverlapIssue("shard range ", cur, " overlaps prior full-tail range ", &prev, nil))
 				continue
 			}
 			cmp := distribution.ComparePoints(cur.Start, prev.End.Point)
 			if cmp < 0 {
-				var b [192]byte
-				out := append(b[:0], "overlapping shard ranges "...)
-				out = appendKeyRange(out, prev)
-				out = append(out, " and "...)
-				out = appendKeyRange(out, cur)
-				issues = append(issues, RangeCoverageIssue{
-					Kind:   "range_coverage_overlap",
-					Detail: string(out),
-				})
+				issues = append(issues, rangeOverlapIssue("overlapping shard ranges ", prev, " and ", &cur, nil))
 				if cur.End.Max || (!prev.End.Max && distribution.ComparePoints(cur.End.Point, prev.End.Point) > 0) {
 					prev = cur
 				}
 				continue
 			}
 			if cmp > 0 {
-				var b [256]byte
-				out := append(b[:0], "keyspace coverage hole ["...)
-				out = appendHexSlice(out, prev.End.Point[:])
-				out = append(out, ',', ' ')
-				out = appendHexSlice(out, cur.Start[:])
-				out = append(out, ") between "...)
-				out = appendKeyRange(out, prev)
-				out = append(out, " and "...)
-				out = appendKeyRange(out, cur)
-				issues = append(issues, RangeCoverageIssue{
-					Kind:   "range_coverage_gap",
-					Detail: string(out),
-				})
+				issues = append(issues, rangeHoleIssue("keyspace coverage hole ", prev.End.Point, cur.Start, false, " between ", &prev, &cur))
 			}
 			prev = cur
 		}
 		if !prev.End.Max {
-			var b [128]byte
-			out := append(b[:0], "missing trailing keyspace ["...)
-			out = appendHexSlice(out, prev.End.Point[:])
-			out = append(out, ", max)"...)
-			issues = append(issues, RangeCoverageIssue{
-				Kind:   "range_coverage_gap",
-				Detail: string(out),
-			})
+			issues = append(issues, rangeHoleIssue("missing trailing keyspace ", prev.End.Point, zero, true, "", nil, nil))
 		}
 		return issues
 	}
@@ -168,38 +156,30 @@ func VerifyRangeCoverage(groups []GroupCut, strictSingleKeyspace bool) []RangeCo
 		return nil
 	}
 	sortRanges(partials)
-	var zero distribution.KeyspacePoint
-	type openLayer struct {
-		frontier distribution.KeyspacePoint
-	}
-	var open []openLayer
-	for _, r := range partials {
-		matched := -1
-		for i, l := range open {
-			if l.frontier == r.Start {
-				matched = i
-				break
-			}
+	var open []distribution.KeyspacePoint
+	advance := func(idx int, r distribution.KeyRange) {
+		if r.End.Max {
+			open = slices.Delete(open, idx, idx+1)
+		} else {
+			open[idx] = r.End.Point
 		}
+	}
+	for _, r := range partials {
+		matched := slices.Index(open, r.Start)
 		if matched >= 0 {
-			if r.End.Max {
-				open = slices.Delete(open, matched, matched+1)
-			} else {
-				open[matched].frontier = r.End.Point
-			}
+			advance(matched, r)
 			continue
 		}
 		if r.Start == zero {
 			if !r.End.Max {
-				open = append(open, openLayer{frontier: r.End.Point})
+				open = append(open, r.End.Point)
 			}
 			continue
 		}
 		// Could not attach cleanly and does not start at 0: diagnose exact overlap or gap.
-		overlapIdx := -1
-		gapIdx := -1
-		for i, l := range open {
-			cmp := distribution.ComparePoints(r.Start, l.frontier)
+		overlapIdx, gapIdx := -1, -1
+		for i, frontier := range open {
+			cmp := distribution.ComparePoints(r.Start, frontier)
 			if cmp < 0 {
 				overlapIdx = i
 				break
@@ -209,68 +189,22 @@ func VerifyRangeCoverage(groups []GroupCut, strictSingleKeyspace bool) []RangeCo
 			}
 		}
 		if overlapIdx >= 0 {
-			var b [192]byte
-			out := append(b[:0], "shard range "...)
-			out = appendKeyRange(out, r)
-			out = append(out, " overlaps existing frontier "...)
-			out = appendHexSlice(out, open[overlapIdx].frontier[:])
-			issues = append(issues, RangeCoverageIssue{
-				Kind:   "range_coverage_overlap",
-				Detail: string(out),
-			})
-			if r.End.Max {
-				open = slices.Delete(open, overlapIdx, overlapIdx+1)
-			} else if distribution.ComparePoints(r.End.Point, open[overlapIdx].frontier) > 0 {
-				open[overlapIdx].frontier = r.End.Point
+			issues = append(issues, rangeOverlapIssue("shard range ", r, " overlaps existing frontier ", nil, &open[overlapIdx]))
+			if r.End.Max || distribution.ComparePoints(r.End.Point, open[overlapIdx]) > 0 {
+				advance(overlapIdx, r)
 			}
 		} else if gapIdx >= 0 {
-			var b [256]byte
-			out := append(b[:0], "keyspace coverage hole ["...)
-			out = appendHexSlice(out, open[gapIdx].frontier[:])
-			out = append(out, ',', ' ')
-			out = appendHexSlice(out, r.Start[:])
-			out = append(out, ") before shard range "...)
-			out = appendKeyRange(out, r)
-			issues = append(issues, RangeCoverageIssue{
-				Kind:   "range_coverage_gap",
-				Detail: string(out),
-			})
-			if r.End.Max {
-				open = slices.Delete(open, gapIdx, gapIdx+1)
-			} else {
-				open[gapIdx].frontier = r.End.Point
-			}
+			issues = append(issues, rangeHoleIssue("keyspace coverage hole ", open[gapIdx], r.Start, false, " before shard range ", &r, nil))
+			advance(gapIdx, r)
 		} else {
-			var b [256]byte
-			out := append(b[:0], "missing leading keyspace ["...)
-			out = appendHexSlice(out, zero[:])
-			out = append(out, ',', ' ')
-			out = appendHexSlice(out, r.Start[:])
-			out = append(out, ") before shard range "...)
-			out = appendKeyRange(out, r)
-			issues = append(issues, RangeCoverageIssue{
-				Kind:   "range_coverage_gap",
-				Detail: string(out),
-			})
+			issues = append(issues, rangeHoleIssue("missing leading keyspace ", zero, r.Start, false, " before shard range ", &r, nil))
 			if !r.End.Max {
-				open = append(open, openLayer{frontier: r.End.Point})
+				open = append(open, r.End.Point)
 			}
 		}
 	}
-	for _, l := range open {
-		var b [128]byte
-		out := append(b[:0], "missing trailing keyspace ["...)
-		out = appendHexSlice(out, l.frontier[:])
-		out = append(out, ", max)"...)
-		issues = append(issues, RangeCoverageIssue{
-			Kind:   "range_coverage_gap",
-			Detail: string(out),
-		})
+	for _, frontier := range open {
+		issues = append(issues, rangeHoleIssue("missing trailing keyspace ", frontier, zero, true, "", nil, nil))
 	}
 	return issues
-}
-
-func formatKeyRange(r distribution.KeyRange) string {
-	var b [128]byte
-	return string(appendKeyRange(b[:0], r))
 }

@@ -1,13 +1,11 @@
 package snapshottransfer
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -50,7 +48,7 @@ const (
 type sourceControlCommand uint8
 
 const (
-	sourceControlPrepare sourceControlCommand = iota
+	_ sourceControlCommand = iota
 	sourceControlRelease
 	sourceControlAbandon
 )
@@ -229,13 +227,9 @@ type SourceControlOptions struct {
 // stream. Fixed stripes serialize retries for the same operation and the
 // semaphore bounds snapshot scans and repository IO across operations.
 type SourceControlService struct {
-	journal       SourceControlJournal
-	exporter      SourceControlExporter
-	authorize     SourceControlAuthorizeFunc
-	readDeadline  rafttransport.DeadlineFunc
-	writeDeadline rafttransport.DeadlineFunc
-	slots         chan struct{}
-	stripes       []sync.Mutex
+	core      controlCore[SourceControlRequest, SourceControlRecord]
+	exporter  SourceControlExporter
+	authorize SourceControlAuthorizeFunc
 }
 
 func NewSourceControlService(options SourceControlOptions) (*SourceControlService, error) {
@@ -245,10 +239,22 @@ func NewSourceControlService(options SourceControlOptions) (*SourceControlServic
 		return nil, ErrSourceControl
 	}
 	return &SourceControlService{
-		journal: options.Journal, exporter: options.Exporter, authorize: options.Authorize,
-		readDeadline: options.ReadDeadline, writeDeadline: options.WriteDeadline,
-		slots:   make(chan struct{}, options.MaxConcurrent),
-		stripes: make([]sync.Mutex, options.MaxConcurrent),
+		core: newControlCore(options.MaxConcurrent, options.ReadDeadline, options.WriteDeadline,
+			controlCoreConfig[SourceControlRequest, SourceControlRecord]{
+				invalidErr: ErrSourceControl, missingErr: ErrSourceMissing,
+				conflictErr: ErrSourceConflict, outcomeErr: ErrSourceOutcomeUnknown,
+				operationOf: func(r SourceControlRequest) [32]byte { return r.Operation },
+				recordOp:    func(r SourceControlRecord) [32]byte { return r.Request.Operation },
+				recordReq:   func(r SourceControlRecord) SourceControlRequest { return r.Request },
+				validReq:    validSourceControlRequest,
+				validRec:    validSourceControlRecord,
+				newRunning: func(r SourceControlRequest) SourceControlRecord {
+					return SourceControlRecord{Request: r, Revision: 1, State: SourceControlRunning}
+				},
+				readRec:    options.Journal.ReadSourceExport,
+				publishRec: options.Journal.PublishSourceExport,
+			}),
+		exporter: options.Exporter, authorize: options.Authorize,
 	}, nil
 }
 
@@ -260,9 +266,7 @@ func (service *SourceControlService) Serve(ctx context.Context, connection raftt
 	defer connection.Close()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
-	if deadline := service.readDeadline(); deadline.IsZero() {
-		return ErrSourceControl
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
+	if err := setStreamDeadline(connection.SetReadDeadline, service.core.readDeadline, ErrSourceControl); err != nil {
 		return err
 	}
 	command, request, err := readSourceControlCommand(connection)
@@ -292,256 +296,175 @@ func (service *SourceControlService) authorizeControlPeer(
 func (service *SourceControlService) writeControlResponse(
 	connection rafttransport.PeerConnection, record SourceControlRecord,
 ) error {
-	deadline := service.writeDeadline()
-	if deadline.IsZero() {
-		return ErrSourceControl
+	return service.core.writeResponse(connection, func(w io.Writer) error {
+		return WriteSourceControlResponse(w, record)
+	})
+}
+
+func (service *SourceControlService) serveAuthorized(
+	ctx context.Context, connection rafttransport.PeerConnection,
+	request SourceControlRequest, validExtra bool, run func() (SourceControlRecord, error),
+) error {
+	if service == nil || ctx == nil || connection == nil ||
+		connection.TrafficClass() != rafttransport.TrafficShardControl ||
+		!validExtra || !validSourceControlRequest(request) ||
+		!service.authorizeControlPeer(connection, request) {
+		return ErrSourceUnauthorized
 	}
-	if err := connection.SetWriteDeadline(deadline); err != nil {
+	record, err := run()
+	if err != nil {
 		return err
 	}
-	return WriteSourceControlResponse(connection, record)
+	return service.writeControlResponse(connection, record)
 }
 
 func (service *SourceControlService) serveCommand(
 	ctx context.Context, connection rafttransport.PeerConnection,
 	command sourceControlCommand, request SourceControlRequest,
 ) error {
-	if service == nil || ctx == nil || connection == nil ||
-		connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		command > sourceControlRelease || !validSourceControlRequest(request) ||
-		!service.authorizeControlPeer(connection, request) {
-		return ErrSourceUnauthorized
-	}
-	var (
-		record SourceControlRecord
-		err    error
-	)
-	if command == sourceControlRelease {
-		record, err = service.Release(ctx, request)
-	} else {
-		record, err = service.Execute(ctx, request)
-	}
-	if err != nil {
-		return err
-	}
-	return service.writeControlResponse(connection, record)
+	return service.serveAuthorized(ctx, connection, request, command <= sourceControlRelease, func() (SourceControlRecord, error) {
+		if command == sourceControlRelease {
+			return service.Release(ctx, request)
+		}
+		return service.Execute(ctx, request)
+	})
 }
 
 func (service *SourceControlService) serveAbandonCommand(
 	ctx context.Context, connection rafttransport.PeerConnection, request SourceControlRequest,
 	witness ArtifactAbandonmentWitness,
 ) error {
-	if service == nil || ctx == nil || connection == nil ||
-		connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		!validSourceControlRequest(request) || !witness.Valid() ||
-		!service.authorizeControlPeer(connection, request) {
-		return ErrSourceUnauthorized
-	}
-	record, err := service.Abandon(ctx, request, witness)
-	if err != nil {
-		return err
-	}
-	return service.writeControlResponse(connection, record)
-}
-
-func (service *SourceControlService) acquireOperation(operation [32]byte) (func(), error) {
-	select {
-	case service.slots <- struct{}{}:
-	default:
-		return nil, ErrBound
-	}
-	stripe := &service.stripes[binary.LittleEndian.Uint64(operation[:8])%uint64(len(service.stripes))]
-	stripe.Lock()
-	return func() {
-		stripe.Unlock()
-		<-service.slots
-	}, nil
+	return service.serveAuthorized(ctx, connection, request, witness.Valid(), func() (SourceControlRecord, error) {
+		return service.Abandon(ctx, request, witness)
+	})
 }
 
 // Execute records immutable intent before invoking the exporter. Unknown
 // exporter outcomes are settled through Observe, and unknown journal outcomes
 // are settled through an exact record read.
 func (service *SourceControlService) Execute(ctx context.Context, request SourceControlRequest) (SourceControlRecord, error) {
-	if service == nil || ctx == nil || !validSourceControlRequest(request) {
+	if service == nil {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return SourceControlRecord{}, cause
-	}
-	release, err := service.acquireOperation(request.Operation)
+	return service.core.execute(ctx, request,
+		func(r SourceControlRecord) bool {
+			return r.State == SourceControlComplete || r.State == SourceControlReleased
+		},
+		func(record SourceControlRecord) (SourceControlRecord, uint64, error) {
+			descriptor, found, err := service.exporter.ObserveReplicaMoveSnapshot(ctx, request)
+			if err != nil {
+				return SourceControlRecord{}, 0, err
+			}
+			if !found {
+				if descriptor, err = service.exporter.ExportReplicaMoveSnapshot(ctx, request); err != nil {
+					observed, ok, obsErr := service.exporter.ObserveReplicaMoveSnapshot(ctx, request)
+					if obsErr != nil || !ok {
+						return SourceControlRecord{}, 0, errors.Join(err, obsErr)
+					}
+					descriptor = observed
+				}
+			}
+			if !descriptorMatchesSourceRequest(descriptor, request) {
+				return SourceControlRecord{}, 0, ErrSourceConflict
+			}
+			return SourceControlRecord{Request: request, Revision: record.Revision + 1, State: SourceControlComplete, Descriptor: descriptor}, record.Revision, nil
+		},
+		nil,
+	)
+}
+
+func (service *SourceControlService) retireRecord(
+	ctx context.Context, request SourceControlRequest,
+	precheck func(SourceControlRecord) (Descriptor, bool, error),
+	action func(Descriptor) error,
+	readErrWrap error,
+) (SourceControlRecord, error) {
+	stripe, err := service.core.acquire(request.Operation)
 	if err != nil {
 		return SourceControlRecord{}, err
 	}
-	defer release()
-	record, err := service.loadOrCreate(ctx, request)
-	if err != nil || record.State == SourceControlComplete || record.State == SourceControlReleased {
+	defer service.core.release(stripe)
+	record, err := service.core.cfg.readRec(ctx, request.Operation)
+	if err != nil || !validSourceControlRecord(record) || record.Request != request {
+		if readErrWrap != nil {
+			return SourceControlRecord{}, errors.Join(err, readErrWrap)
+		}
+		if err != nil {
+			return SourceControlRecord{}, err
+		}
+		return SourceControlRecord{}, ErrSourceConflict
+	}
+	desc, already, err := precheck(record)
+	if err != nil || already {
 		return record, err
 	}
-	descriptor, found, err := service.exporter.ObserveReplicaMoveSnapshot(ctx, request)
-	if err != nil {
+	if err = action(desc); err != nil {
 		return SourceControlRecord{}, err
 	}
-	if !found {
-		descriptor, err = service.exporter.ExportReplicaMoveSnapshot(ctx, request)
-		if err != nil {
-			observed, observedFound, observeErr := service.exporter.ObserveReplicaMoveSnapshot(ctx, request)
-			if observeErr != nil || !observedFound {
-				return SourceControlRecord{}, errors.Join(err, observeErr)
-			}
-			descriptor = observed
-		}
-	}
-	if !descriptorMatchesSourceRequest(descriptor, request) {
-		return SourceControlRecord{}, ErrSourceConflict
-	}
-	terminal := record
-	terminal.Revision++
-	terminal.State = SourceControlComplete
-	terminal.Descriptor = descriptor
-	if err = service.publishExact(ctx, record.Revision, terminal); err != nil {
+	retired := SourceControlRecord{Request: request, Revision: record.Revision + 1, State: SourceControlReleased, Descriptor: desc}
+	if err = service.core.publishExact(ctx, record.Revision, retired); err != nil {
 		return SourceControlRecord{}, err
 	}
-	return terminal, nil
+	return retired, nil
 }
 
-// Release durably retires the exact completed export. A running export is
-// never eligible: the target may still need its resumable source bytes. The
-// repository release precedes the Released journal transition, so a crash at
-// either boundary is settled by replaying the same operation and step.
-func (service *SourceControlService) Release(
-	ctx context.Context,
-	request SourceControlRequest,
-) (SourceControlRecord, error) {
+// Release durably retires the exact completed export before updating the journal.
+func (service *SourceControlService) Release(ctx context.Context, request SourceControlRequest) (SourceControlRecord, error) {
 	if service == nil || ctx == nil || !validSourceControlRequest(request) {
 		return SourceControlRecord{}, ErrSourceControl
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		return SourceControlRecord{}, cause
 	}
-	release, err := service.acquireOperation(request.Operation)
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	defer release()
-	record, err := service.journal.ReadSourceExport(ctx, request.Operation)
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	if !validSourceControlRecord(record) || record.Request != request {
-		return SourceControlRecord{}, ErrSourceConflict
-	}
-	if record.State == SourceControlReleased {
-		return record, nil
-	}
-	if record.State != SourceControlComplete {
-		return SourceControlRecord{}, ErrSourceConflict
-	}
-	if err := service.exporter.ReleaseReplicaMoveSnapshot(
-		ctx, request, record.Descriptor,
-	); err != nil {
-		return SourceControlRecord{}, err
-	}
-	released := record
-	released.Revision++
-	released.State = SourceControlReleased
-	if err := service.publishExact(ctx, record.Revision, released); err != nil {
-		return SourceControlRecord{}, err
-	}
-	return released, nil
+	return service.retireRecord(ctx, request,
+		func(r SourceControlRecord) (Descriptor, bool, error) {
+			if r.State == SourceControlReleased {
+				return r.Descriptor, true, nil
+			}
+			if r.State != SourceControlComplete {
+				return Descriptor{}, false, ErrSourceConflict
+			}
+			return r.Descriptor, false, nil
+		},
+		func(d Descriptor) error { return service.exporter.ReleaseReplicaMoveSnapshot(ctx, request, d) },
+		nil,
+	)
 }
 
-// Abandon accepts no local timeout. Only an exact replicated witness which
-// fences the source owner lease may authorize repository deletion.
-func (service *SourceControlService) Abandon(
-	ctx context.Context, request SourceControlRequest, witness ArtifactAbandonmentWitness,
-) (SourceControlRecord, error) {
-	if service == nil || ctx == nil || !validSourceControlRequest(request) || !witness.Valid() ||
-		witness.Operation != request.Operation || witness.Step != request.Step ||
-		witness.Owner != request.SourceNode || !descriptorMatchesSourceRequest(witness.Descriptor, request) {
+// Abandon accepts no local timeout; only an exact replicated witness authorizes deletion.
+func (service *SourceControlService) Abandon(ctx context.Context, request SourceControlRequest, witness ArtifactAbandonmentWitness) (SourceControlRecord, error) {
+	if service == nil || ctx == nil || !validSourceControlRequest(request) || !witness.matchesRequest(request) {
 		return SourceControlRecord{}, ErrAbandonment
 	}
 	abandoner, ok := service.exporter.(SourceControlAbandoner)
 	if !ok {
 		return SourceControlRecord{}, ErrAbandonment
 	}
-	release, err := service.acquireOperation(request.Operation)
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	defer release()
-	record, err := service.journal.ReadSourceExport(ctx, request.Operation)
-	if err != nil || !validSourceControlRecord(record) || record.Request != request {
-		return SourceControlRecord{}, errors.Join(err, ErrSourceConflict)
-	}
-	if record.State == SourceControlReleased {
-		if record.Descriptor != witness.Descriptor {
-			return SourceControlRecord{}, ErrSourceConflict
-		}
-		return record, nil
-	}
-	if err = abandoner.AbandonReplicaMoveSnapshot(ctx, request, witness); err != nil {
-		return SourceControlRecord{}, err
-	}
-	retired := record
-	retired.Revision++
-	retired.State = SourceControlReleased
-	retired.Descriptor = witness.Descriptor
-	if err = service.publishExact(ctx, record.Revision, retired); err != nil {
-		return SourceControlRecord{}, err
-	}
-	return retired, nil
+	return service.retireRecord(ctx, request,
+		func(r SourceControlRecord) (Descriptor, bool, error) {
+			if r.State == SourceControlReleased {
+				if r.Descriptor != witness.Descriptor {
+					return Descriptor{}, false, ErrSourceConflict
+				}
+				return r.Descriptor, true, nil
+			}
+			return witness.Descriptor, false, nil
+		},
+		func(Descriptor) error { return abandoner.AbandonReplicaMoveSnapshot(ctx, request, witness) },
+		ErrSourceConflict,
+	)
 }
 
 func (service *SourceControlService) Observe(ctx context.Context, operation [32]byte) (SourceControlRecord, error) {
-	if service == nil || ctx == nil || operation == ([32]byte{}) {
+	if service == nil {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	record, err := service.journal.ReadSourceExport(ctx, operation)
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	if !validSourceControlRecord(record) || record.Request.Operation != operation {
-		return SourceControlRecord{}, ErrSourceConflict
-	}
-	return record, nil
-}
-
-func (service *SourceControlService) loadOrCreate(ctx context.Context, request SourceControlRequest) (SourceControlRecord, error) {
-	record, err := service.journal.ReadSourceExport(ctx, request.Operation)
-	if errors.Is(err, ErrSourceMissing) {
-		record = SourceControlRecord{Request: request, Revision: 1, State: SourceControlRunning}
-		if err = service.publishExact(ctx, 0, record); err != nil {
-			return SourceControlRecord{}, err
-		}
-		return record, nil
-	}
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	if !validSourceControlRecord(record) || record.Request != request {
-		return SourceControlRecord{}, ErrSourceConflict
-	}
-	return record, nil
-}
-
-func (service *SourceControlService) publishExact(ctx context.Context, expected uint64, desired SourceControlRecord) error {
-	err := service.journal.PublishSourceExport(ctx, expected, desired)
-	if err == nil {
-		return nil
-	}
-	settled, readErr := service.journal.ReadSourceExport(ctx, desired.Request.Operation)
-	if readErr == nil && settled == desired {
-		return nil
-	}
-	return errors.Join(ErrSourceOutcomeUnknown, err, readErr)
+	return service.core.observe(ctx, operation)
 }
 
 func validSourceControlRequest(request SourceControlRequest) bool {
-	group := request.Group
 	return request.Operation != ([32]byte{}) && request.Step != ([32]byte{}) &&
-		group.ClusterID != ([16]byte{}) && group.ClusterIncarnation != ([16]byte{}) &&
-		group.TopologyRecoveryEpoch != 0 && group.ShardIncarnation != ([16]byte{}) &&
-		group.GroupID != ([16]byte{}) && request.SourceMember != 0 &&
+		validGroupKey(request.Group) && request.SourceMember != 0 &&
 		request.TargetMember != 0 && request.SourceMember != request.TargetMember &&
 		request.TargetStore != ([16]byte{}) && request.TargetIncarnation != 0 &&
 		request.ReplicaSetVersion != 0 && request.SourceNode != (rafttransport.NodeID{})
@@ -573,14 +496,8 @@ func AppendSourceControlRequest(dst []byte, request SourceControlRequest) ([]byt
 	start := len(dst)
 	dst = append(dst, make([]byte, SourceControlRequestBytes)...)
 	b := dst[start:]
-	copy(b[:8], sourceRequestMagic[:])
-	copy(b[8:40], request.Operation[:])
-	copy(b[40:72], request.Step[:])
-	copy(b[72:88], request.Group.ClusterID[:])
-	copy(b[88:104], request.Group.ClusterIncarnation[:])
-	binary.BigEndian.PutUint64(b[104:112], request.Group.TopologyRecoveryEpoch)
-	copy(b[112:128], request.Group.ShardIncarnation[:])
-	copy(b[128:144], request.Group.GroupID[:])
+	appendControlRequestPrefix(b, sourceRequestMagic, request.Operation, request.Step)
+	appendGroupKey(b[72:144], request.Group)
 	binary.BigEndian.PutUint64(b[144:152], request.SourceMember)
 	binary.BigEndian.PutUint64(b[152:160], request.TargetMember)
 	copy(b[160:176], request.TargetStore[:])
@@ -592,23 +509,21 @@ func AppendSourceControlRequest(dst []byte, request SourceControlRequest) ([]byt
 }
 
 func OpenSourceControlRequest(raw []byte) (SourceControlRequest, error) {
-	if len(raw) != SourceControlRequestBytes || !bytes.Equal(raw[:8], sourceRequestMagic[:]) ||
-		binary.BigEndian.Uint64(raw[208:216]) != 0 {
+	if len(raw) != SourceControlRequestBytes || binary.BigEndian.Uint64(raw[208:216]) != 0 {
 		return SourceControlRequest{}, ErrSourceControl
 	}
-	var request SourceControlRequest
-	copy(request.Operation[:], raw[8:40])
-	copy(request.Step[:], raw[40:72])
-	copy(request.Group.ClusterID[:], raw[72:88])
-	copy(request.Group.ClusterIncarnation[:], raw[88:104])
-	request.Group.TopologyRecoveryEpoch = binary.BigEndian.Uint64(raw[104:112])
-	copy(request.Group.ShardIncarnation[:], raw[112:128])
-	copy(request.Group.GroupID[:], raw[128:144])
-	request.SourceMember = binary.BigEndian.Uint64(raw[144:152])
-	request.TargetMember = binary.BigEndian.Uint64(raw[152:160])
+	op, step, err := openControlRequestPrefix(raw, sourceRequestMagic, ErrSourceControl)
+	if err != nil {
+		return SourceControlRequest{}, err
+	}
+	request := SourceControlRequest{
+		Operation: op, Step: step, Group: openGroupKey(raw[72:144]),
+		SourceMember:      binary.BigEndian.Uint64(raw[144:152]),
+		TargetMember:      binary.BigEndian.Uint64(raw[152:160]),
+		TargetIncarnation: binary.BigEndian.Uint64(raw[176:184]),
+		ReplicaSetVersion: binary.BigEndian.Uint64(raw[184:192]),
+	}
 	copy(request.TargetStore[:], raw[160:176])
-	request.TargetIncarnation = binary.BigEndian.Uint64(raw[176:184])
-	request.ReplicaSetVersion = binary.BigEndian.Uint64(raw[184:192])
 	copy(request.SourceNode[:], raw[192:208])
 	if !validSourceControlRequest(request) {
 		return SourceControlRequest{}, ErrSourceControl
@@ -628,8 +543,7 @@ func appendSourceControlReleaseRequest(dst []byte, request SourceControlRequest)
 func appendSourceControlAbandonRequest(
 	dst []byte, request SourceControlRequest, witness ArtifactAbandonmentWitness,
 ) ([]byte, error) {
-	if !witness.Valid() || witness.Operation != request.Operation || witness.Step != request.Step ||
-		witness.Owner != request.SourceNode || !descriptorMatchesSourceRequest(witness.Descriptor, request) {
+	if !witness.matchesRequest(request) {
 		return dst, ErrAbandonment
 	}
 	start := len(dst)
@@ -647,15 +561,10 @@ func appendSourceControlAbandonRequest(
 
 func readAbandonmentWitness(reader io.Reader) (ArtifactAbandonmentWitness, error) {
 	var raw [AbandonmentWitnessBytes]byte
-	if _, err := io.ReadFull(reader, raw[:]); err != nil {
-		return ArtifactAbandonmentWitness{}, err
-	}
-	return OpenAbandonmentWitness(raw[:])
+	return readFixed(reader, raw[:], OpenAbandonmentWitness)
 }
 
-func readSourceControlCommand(reader io.Reader) (
-	sourceControlCommand, SourceControlRequest, error,
-) {
+func readSourceControlCommand(reader io.Reader) (sourceControlCommand, SourceControlRequest, error) {
 	var raw [SourceControlRequestBytes]byte
 	if _, err := io.ReadFull(reader, raw[:]); err != nil {
 		return 0, SourceControlRequest{}, err
@@ -663,9 +572,7 @@ func readSourceControlCommand(reader io.Reader) (
 	return openSourceControlCommand(raw)
 }
 
-func openSourceControlCommand(raw [SourceControlRequestBytes]byte) (
-	sourceControlCommand, SourceControlRequest, error,
-) {
+func openSourceControlCommand(raw [SourceControlRequestBytes]byte) (sourceControlCommand, SourceControlRequest, error) {
 	command := sourceControlCommand(raw[208])
 	if command > sourceControlAbandon || !allZero(raw[209:216]) {
 		return 0, SourceControlRequest{}, ErrSourceControl
@@ -677,19 +584,7 @@ func openSourceControlCommand(raw [SourceControlRequestBytes]byte) (
 
 func ReadSourceControlRequest(reader io.Reader) (SourceControlRequest, error) {
 	var raw [SourceControlRequestBytes]byte
-	if _, err := io.ReadFull(reader, raw[:]); err != nil {
-		return SourceControlRequest{}, err
-	}
-	return OpenSourceControlRequest(raw[:])
-}
-
-func WriteSourceControlRequest(writer io.Writer, request SourceControlRequest) error {
-	var raw [SourceControlRequestBytes]byte
-	encoded, err := AppendSourceControlRequest(raw[:0], request)
-	if err != nil {
-		return err
-	}
-	return writeFull(writer, encoded)
+	return readFixed(reader, raw[:], OpenSourceControlRequest)
 }
 
 func AppendSourceControlResponse(dst []byte, record SourceControlRecord) ([]byte, error) {
@@ -701,43 +596,36 @@ func AppendSourceControlResponse(dst []byte, record SourceControlRecord) ([]byte
 	start := len(dst)
 	dst = append(dst, make([]byte, SourceControlResponseBytes)...)
 	b := dst[start:]
-	copy(b[:8], sourceResponseMagic[:])
-	b[8] = byte(record.State)
-	binary.BigEndian.PutUint64(b[16:24], record.Revision)
-	copy(b[24:56], record.Request.Operation[:])
-	copy(b[56:88], record.Request.Step[:])
-	encoded, err := AppendDescriptor(b[88:88], record.Descriptor)
-	if err != nil || len(encoded) != DescriptorBytes {
-		return dst[:start], errors.Join(ErrSourceControl, err)
+	if err := appendControlResponsePrefix(b, sourceResponseMagic, byte(record.State),
+		record.Revision, record.Request.Operation, record.Request.Step, record.Descriptor, ErrSourceControl); err != nil {
+		return dst[:start], err
 	}
-	copy(b[88:], encoded)
-	copy(b[320:336], record.Request.SourceNode[:])
+	copy(b[controlResponsePrefixBytes:SourceControlResponseBytes], record.Request.SourceNode[:])
 	return dst, nil
 }
 
 func OpenSourceControlResponse(raw []byte) (SourceControlRecord, error) {
-	if len(raw) != SourceControlResponseBytes || !bytes.Equal(raw[:8], sourceResponseMagic[:]) ||
-		(raw[8] != byte(SourceControlComplete) && raw[8] != byte(SourceControlReleased)) ||
-		!allZero(raw[9:16]) {
+	if len(raw) != SourceControlResponseBytes {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	var record SourceControlRecord
-	record.State = SourceControlState(raw[8])
-	record.Revision = binary.BigEndian.Uint64(raw[16:24])
-	copy(record.Request.Operation[:], raw[24:56])
-	copy(record.Request.Step[:], raw[56:88])
-	descriptor, err := OpenDescriptor(raw[88:320])
+	state, revision, operation, step, descriptor, err := openControlResponsePrefix(
+		raw, sourceResponseMagic, func(s byte) bool {
+			return s == byte(SourceControlComplete) || s == byte(SourceControlReleased)
+		}, ErrSourceControl,
+	)
 	if err != nil {
-		return SourceControlRecord{}, errors.Join(ErrSourceControl, err)
+		return SourceControlRecord{}, err
 	}
-	record.Descriptor = descriptor
-	record.Request.Group = descriptor.Group
-	record.Request.SourceMember = descriptor.SourceMember
-	record.Request.TargetMember = descriptor.TargetMember
-	record.Request.TargetStore = descriptor.TargetStore
-	record.Request.TargetIncarnation = descriptor.TargetIncarnation
-	record.Request.ReplicaSetVersion = descriptor.ReplicaSetVersion
-	copy(record.Request.SourceNode[:], raw[320:336])
+	record := SourceControlRecord{
+		State: SourceControlState(state), Revision: revision, Descriptor: descriptor,
+		Request: SourceControlRequest{
+			Operation: operation, Step: step, Group: descriptor.Group,
+			SourceMember: descriptor.SourceMember, TargetMember: descriptor.TargetMember,
+			TargetStore: descriptor.TargetStore, TargetIncarnation: descriptor.TargetIncarnation,
+			ReplicaSetVersion: descriptor.ReplicaSetVersion,
+		},
+	}
+	copy(record.Request.SourceNode[:], raw[controlResponsePrefixBytes:SourceControlResponseBytes])
 	if !validSourceControlRecord(record) {
 		return SourceControlRecord{}, ErrSourceControl
 	}
@@ -746,17 +634,10 @@ func OpenSourceControlResponse(raw []byte) (SourceControlRecord, error) {
 
 func ReadSourceControlResponse(reader io.Reader) (SourceControlRecord, error) {
 	var raw [SourceControlResponseBytes]byte
-	if _, err := io.ReadFull(reader, raw[:]); err != nil {
-		return SourceControlRecord{}, err
-	}
-	return OpenSourceControlResponse(raw[:])
+	return readFixed(reader, raw[:], OpenSourceControlResponse)
 }
 
 func WriteSourceControlResponse(writer io.Writer, record SourceControlRecord) error {
 	var raw [SourceControlResponseBytes]byte
-	encoded, err := AppendSourceControlResponse(raw[:0], record)
-	if err != nil {
-		return err
-	}
-	return writeFull(writer, encoded)
+	return writeEncoded(writer, raw[:], record, AppendSourceControlResponse)
 }

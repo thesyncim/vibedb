@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"slices"
@@ -131,12 +130,8 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 			depsOf[slot] = append(depsOf[slot], depSlot)
 			childrenOf[depSlot] = append(childrenOf[depSlot], slot)
 		}
-		if rec.certificate.ParentBackupID != ([sha256.Size]byte{}) {
-			addDep(rec.certificate.ParentBackupID)
-		}
-		if rec.certificate.BaseBackupID != ([sha256.Size]byte{}) {
-			addDep(rec.certificate.BaseBackupID)
-		}
+		addDep(rec.certificate.ParentBackupID)
+		addDep(rec.certificate.BaseBackupID)
 		for _, recipe := range rec.recipes {
 			if recipe.HasParentRef {
 				addDep(recipe.ParentRefDigest)
@@ -398,11 +393,7 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 				return true
 			})
 			orphans, orphanBytes := r.scanOrphansLocked(&allLiveCerts, &allLiveChunks, policy.PreserveResumableCheckpoints)
-			for _, name := range orphans {
-				if _, isChunk := parseDigestName(name, "k-"); isChunk {
-					report.DeletedChunks++
-				}
-			}
+			report.DeletedChunks += countChunkFiles(orphans)
 			report.DeletedOrphanFiles = len(orphans)
 			report.ReclaimedBytes += orphanBytes
 		}
@@ -459,12 +450,10 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return report, err
 			}
-			if _, isChunk := parseDigestName(name, "k-"); isChunk {
-				report.DeletedChunks++
-			}
 			report.DeletedOrphanFiles++
 			removedAny = true
 		}
+		report.DeletedChunks += countChunkFiles(orphans)
 		report.ReclaimedBytes += orphanBytes
 		if removedAny {
 			if err := syncBackupRoot(r.root); err != nil {
@@ -488,13 +477,8 @@ func (r *BackupRepository) selectPITRWindowBackupsLocked(windowStart hlc.Timesta
 			continue
 		}
 		digest := rec.certificate.Digest
-		f, err := openBackupRegular(r.root, consistentSidecarName(digest), os.O_RDONLY, 0)
+		raw, err := readBackupFile(r.root, consistentSidecarName(digest), 0, AbsoluteMaxCertificateBytes, nil)
 		if err != nil {
-			continue
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(f, AbsoluteMaxCertificateBytes+1))
-		closeErr := f.Close()
-		if readErr != nil || closeErr != nil {
 			continue
 		}
 		cc, err := OpenConsistentCertificate(raw, rec.certificate)
@@ -527,21 +511,7 @@ func (r *BackupRepository) scanOrphansLocked(
 	}
 	var resumePinnedChunks bytemap.Set
 	defer resumePinnedChunks.Close()
-	for i := range r.resumes {
-		cp := &r.resumes[i]
-		if cp.Operation == ([sha256.Size]byte{}) {
-			continue
-		}
-		busy := r.inFlightOps.Has(cp.Operation[:])
-		if !preserveResumes && !busy {
-			continue
-		}
-		for _, item := range cp.Completed {
-			for _, entry := range item.Recipe.Chunks {
-				resumePinnedChunks.Add(entry.ChunkHash[:])
-			}
-		}
-	}
+	r.collectResumePinnedChunksLocked(&resumePinnedChunks, preserveResumes)
 	var orphans []string
 	var totalBytes uint64
 	noInFlight := r.inFlightOps.Len() == 0
@@ -550,87 +520,31 @@ func (r *BackupRepository) scanOrphansLocked(
 		if name == "repository.lock" || entry.Type()&fs.ModeType != 0 {
 			continue
 		}
+		kind, d, idx, ok := classifyRepoEntry(name)
+		if !ok {
+			continue
+		}
 		isOrphan := false
-		switch {
-		case func() bool { _, ok := parseDigestName(name, "tc-"); return ok }():
+		switch kind {
+		case repoEntryCertTemp, repoEntryArtifactTemp, repoEntryRecipeTemp, repoEntryChunkTemp, repoEntryConsistentTemp:
 			isOrphan = noInFlight
-		case func() bool { _, _, ok := parseArtifactName(name, "ta-"); return ok }():
-			isOrphan = noInFlight
-		case func() bool { _, _, ok := parseArtifactName(name, "tm-"); return ok }():
-			isOrphan = noInFlight
-		case func() bool { _, ok := parseChunkTempName(name); return ok }():
-			isOrphan = noInFlight
-		case func() bool {
-			op, _, ok := parseArtifactName(name, "lb-")
-			if !ok {
-				return false
-			}
-			return !r.inFlightOps.Has(op[:])
-		}():
-			isOrphan = true
-		case func() bool {
-			op, isTemp, ok := parseResumeName(name)
-			if !ok {
-				return false
-			}
-			if r.inFlightOps.Has(op[:]) {
-				return false
-			}
-			if isTemp {
-				return true
-			}
-			return !preserveResumes
-		}():
-			isOrphan = true
-		case func() bool {
-			d, isTemp, ok := parseConsistentSidecarName(name)
-			if !ok {
-				return false
-			}
-			if isTemp {
-				return noInFlight
-			}
-			return !liveCerts.Has(d[:])
-		}():
-			isOrphan = true
-		case func() bool {
-			d, idx, ok := parseArtifactName(name, "a-")
-			if !ok {
-				return false
-			}
+		case repoEntryLiveDraft:
+			isOrphan = !r.inFlightOps.Has(d[:])
+		case repoEntryResumeTemp:
+			isOrphan = !r.inFlightOps.Has(d[:])
+		case repoEntryResume:
+			isOrphan = !r.inFlightOps.Has(d[:]) && !preserveResumes
+		case repoEntryConsistent:
+			isOrphan = !liveCerts.Has(d[:])
+		case repoEntryArtifact, repoEntryRecipe:
 			if !liveCerts.Has(d[:]) {
-				return true
+				isOrphan = true
+			} else if rec, exists := r.recordGetLocked(d); exists && idx >= len(rec.certificate.Groups) {
+				isOrphan = true
 			}
-			rec, ok := r.recordGetLocked(d)
-			return ok && idx >= len(rec.certificate.Groups)
-		}():
-			isOrphan = true
-		case func() bool {
-			d, idx, ok := parseArtifactName(name, "m-")
-			if !ok {
-				return false
-			}
-			if !liveCerts.Has(d[:]) {
-				return true
-			}
-			rec, ok := r.recordGetLocked(d)
-			return ok && idx >= len(rec.certificate.Groups)
-		}():
-			isOrphan = true
-		case func() bool {
-			h, ok := parseDigestName(name, "k-")
-			if !ok {
-				return false
-			}
-			if liveChunks.Has(h[:]) || resumePinnedChunks.Has(h[:]) {
-				return false
-			}
-			if chunkPinCount(&r.activeChunkPins, h) > 0 || chunkPinCount(&r.stagingChunks, h) > 0 {
-				return false
-			}
-			return true
-		}():
-			isOrphan = true
+		case repoEntryChunk:
+			isOrphan = !liveChunks.Has(d[:]) && !resumePinnedChunks.Has(d[:]) &&
+				chunkPinCount(&r.activeChunkPins, d) == 0 && chunkPinCount(&r.stagingChunks, d) == 0
 		}
 		if isOrphan {
 			orphans = append(orphans, name)
@@ -669,6 +583,16 @@ func (r *BackupRepository) sortedBackupDigestsDescLocked() [][sha256.Size]byte {
 		return bytes.Compare(b[:], a[:])
 	})
 	return out
+}
+
+func countChunkFiles(names []string) int {
+	n := 0
+	for _, name := range names {
+		if _, ok := parseDigestName(name, "k-"); ok {
+			n++
+		}
+	}
+	return n
 }
 
 func sortedDigests(set *bytemap.Set) [][sha256.Size]byte {

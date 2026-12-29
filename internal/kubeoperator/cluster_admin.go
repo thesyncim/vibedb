@@ -1,12 +1,9 @@
 package kubeoperator
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -128,45 +125,12 @@ func NewHTTPClusterAdminClient(cfg HTTPClusterAdminConfig) *HTTPClusterAdminClie
 }
 
 func (a *HTTPClusterAdminClient) do(ctx context.Context, cluster *VibeDBCluster, method, path string, reqBody, respBody any) error {
-	base := strings.TrimRight(a.resolve(cluster), "/")
-	var reader io.Reader
-	if reqBody != nil {
-		raw, err := json.Marshal(reqBody)
-		if err != nil {
-			return fmt.Errorf("clusteradmin: marshal request: %w", err)
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, base+path, reader)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/json")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if a.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+a.bearerToken)
-	}
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return fmt.Errorf("clusteradmin: read response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("clusteradmin: %s %s failed (http %d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	if respBody != nil && len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, respBody); err != nil {
-			return fmt.Errorf("clusteradmin: decode response: %w", err)
-		}
-	}
-	return nil
+	fullURL := strings.TrimRight(a.resolve(cluster), "/") + path
+	return doHTTPJSON(ctx, a.client, method, fullURL, "", bearerHeader(a.bearerToken),
+		"application/json", 4<<20, "clusteradmin", reqBody, respBody, isHTTP2xx,
+		func(code int, raw []byte) error {
+			return fmt.Errorf("clusteradmin: %s %s failed (http %d): %s", method, path, code, strings.TrimSpace(string(raw)))
+		})
 }
 
 func (a *HTTPClusterAdminClient) GetQuorumStatus(ctx context.Context, cluster *VibeDBCluster) (ClusterQuorumStatus, error) {

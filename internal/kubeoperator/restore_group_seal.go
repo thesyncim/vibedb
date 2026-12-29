@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
@@ -40,7 +39,8 @@ func sealRestoreGroup(config RestoreGroupConfig, witness clusterrestore.RootWitn
 		SchemaSet: hex.EncodeToString(config.Operation.TargetCatalogDigest[:]), Ordinal: config.Ordinal, Witness: witness}
 	directory := restoreGroupDirectory(config.Root, config.Ordinal)
 	for index := range seal.Receipts {
-		raw, err := readRestoreBounded(filepath.Join(directory, fmt.Sprintf("replica-%d", index+1), "activation.vibejson"))
+		raw, err := readBoundedFile(filepath.Join(directory, fmt.Sprintf("replica-%d", index+1), "activation.vibejson"),
+			restoreReceiptMaxBytes, true, false, ErrBootstrap)
 		if err != nil {
 			return err
 		}
@@ -93,19 +93,13 @@ func recoverSealedRestoreGroup(ctx context.Context, config RestoreGroupConfig, t
 	}
 	for index := range seal.Receipts {
 		root := filepath.Join(directory, fmt.Sprintf("replica-%d", index+1))
-		raw, readErr := readRestoreBounded(filepath.Join(root, "activation.vibejson"))
-		digest := sha256.Sum256(raw)
-		if readErr != nil || hex.EncodeToString(digest[:]) != seal.Receipts[index] {
-			return RestoreGroupResult{}, true, errors.Join(ErrBootstrap, readErr)
-		}
-		receipt, present, readErr := readRestoreReceipt(filepath.Join(root, "activation.vibejson"), config.Operation, config.Ordinal, uint8(index))
-		state, stateErr := OpenRestoredReplicaState(root)
-		allocation, allocated, allocationErr := readRestoreAllocation(filepath.Join(root, "allocation.vibejson"), config.Operation, config.Ordinal, uint8(index))
+		allocation, receipt, state, rawDigest, readErr := openRestoredReplicaArtifacts(root)
 		binding, bindingErr := factory.binding(config.Operation, config.Ordinal, uint8(index))
-		if readErr != nil || !present || stateErr != nil || bindingErr != nil || allocationErr != nil || !allocated || state.Identity.Binding != binding ||
-			state.OperationDigest != config.Operation.Digest || state.GroupOrdinal != config.Ordinal || state.ReplicaOrdinal != uint8(index) ||
+		if readErr != nil || bindingErr != nil || hex.EncodeToString(rawDigest[:]) != seal.Receipts[index] ||
+			state.Identity.Binding != binding || state.OperationDigest != config.Operation.Digest ||
+			state.GroupOrdinal != config.Ordinal || state.ReplicaOrdinal != uint8(index) ||
 			state.Identity.UserTable != template.BaseTable || receipt.RootDigest != hex.EncodeToString(seal.Witness.ReplicaRoots[index][:]) {
-			return RestoreGroupResult{}, true, errors.Join(ErrBootstrap, readErr, stateErr, bindingErr, allocationErr)
+			return RestoreGroupResult{}, true, errors.Join(ErrBootstrap, readErr, bindingErr)
 		}
 		logical, logicalErr := sqldriver.ReplicatedRelationManifestDigest(state.Identity)
 		if logicalErr != nil || logical != template.logicalSchemaDigest {
@@ -172,24 +166,4 @@ func (reader *restoreCountingReader) Read(dst []byte) (int, error) {
 	n, err := reader.reader.Read(dst)
 	reader.bytes += uint64(n)
 	return n, err
-}
-
-func readRestoreBounded(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > restoreReceiptMaxBytes {
-		return nil, ErrBootstrap
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, restoreReceiptMaxBytes+1))
-	err = errors.Join(readErr, file.Close())
-	if err != nil || len(raw) == 0 || len(raw) > restoreReceiptMaxBytes {
-		return nil, errors.Join(ErrBootstrap, err)
-	}
-	return raw, nil
 }

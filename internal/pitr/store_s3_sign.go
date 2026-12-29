@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -29,22 +28,13 @@ func (s *S3Store) getSigningKey(dateStamp string) []byte {
 func (s *S3Store) newSignedRequest(ctx context.Context, method, objectKey string, query url.Values, body []byte, precomputedSHA256 string) (*http.Request, error) {
 	u, rawPath := s.buildURL(objectKey, query)
 
+	payloadHash, err := resolvePayloadSHA256(body, precomputedSHA256)
+	if err != nil {
+		return nil, err
+	}
 	var bodyReader io.Reader
-	payloadHash := emptyPayloadSHA256
-	if precomputedSHA256 != "" {
-		if !isValidSHA256Hex(precomputedSHA256) {
-			return nil, fmt.Errorf("%w: invalid precomputed sha256 digest", ErrCorrupted)
-		}
-		if len(body) > 0 {
-			bodyReader = bytes.NewReader(body)
-			payloadHash = precomputedSHA256
-		} else if precomputedSHA256 != emptyPayloadSHA256 {
-			return nil, fmt.Errorf("%w: precomputed sha256 does not match empty payload", ErrCorrupted)
-		}
-	} else if len(body) > 0 {
+	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
-		sum := sha256.Sum256(body)
-		payloadHash = hex.EncodeToString(sum[:])
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
@@ -143,20 +133,16 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 	})
 
 	var reqBuf [512]byte
-	creq := reqBuf[:0]
-	creq = append(creq, req.Method...)
+	creq := append(reqBuf[:0], req.Method...)
 	creq = append(creq, '\n')
 	creq = append(creq, canonicalURI...)
 	creq = append(creq, '\n')
 	creq = append(creq, canonicalQuery...)
 	creq = append(creq, '\n')
-
 	for i := 0; i < len(headers); {
 		key := lower[headers[i].keyOff : headers[i].keyOff+headers[i].keyLen]
-		creq = append(creq, key...)
-		creq = append(creq, ':')
-		first := true
-		for i < len(headers) && bytes.Equal(lower[headers[i].keyOff:headers[i].keyOff+headers[i].keyLen], key) {
+		creq = append(append(creq, key...), ':')
+		for first := true; i < len(headers) && bytes.Equal(lower[headers[i].keyOff:headers[i].keyOff+headers[i].keyLen], key); i++ {
 			for _, v := range headers[i].vals {
 				if !first {
 					creq = append(creq, ',')
@@ -164,15 +150,12 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 				first = false
 				creq = appendCollapsedHeaderVal(creq, v)
 			}
-			i++
 		}
 		creq = append(creq, '\n')
 	}
 	creq = append(creq, '\n')
-
 	signedStart := len(creq)
-	firstKey := true
-	for i := 0; i < len(headers); {
+	for i, firstKey := 0, true; i < len(headers); {
 		key := lower[headers[i].keyOff : headers[i].keyOff+headers[i].keyLen]
 		if !firstKey {
 			creq = append(creq, ';')
@@ -184,29 +167,20 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 		}
 	}
 	signedEnd := len(creq)
-	creq = append(creq, '\n')
-	creq = append(creq, payloadHash...)
-
+	creq = append(append(creq, '\n'), payloadHash...)
 	canonicalReqSum := sha256.Sum256(creq)
-	signedHeaders := creq[signedStart:signedEnd]
 
 	var stsBuf [256]byte
-	sts := stsBuf[:0]
-	sts = append(sts, sigV4Algorithm...)
-	sts = append(sts, '\n')
-	sts = append(sts, amzDate...)
+	sts := append(stsBuf[:0], sigV4Algorithm...)
+	sts = append(append(sts, '\n'), amzDate...)
 	sts = append(sts, '\n')
 	scopeStart := len(sts)
-	sts = append(sts, dateStamp...)
-	sts = append(sts, '/')
-	sts = append(sts, region...)
-	sts = append(sts, '/')
-	sts = append(sts, s3ServiceName...)
-	sts = append(sts, '/')
+	sts = append(append(sts, dateStamp...), '/')
+	sts = append(append(sts, region...), '/')
+	sts = append(append(sts, s3ServiceName...), '/')
 	sts = append(sts, sigV4Terminator...)
 	scopeEnd := len(sts)
-	sts = append(sts, '\n')
-	sts = hex.AppendEncode(sts, canonicalReqSum[:])
+	sts = hex.AppendEncode(append(sts, '\n'), canonicalReqSum[:])
 
 	mac := hmac.New(sha256.New, signingKey)
 	_, _ = mac.Write(sts)
@@ -214,17 +188,11 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 	sig := mac.Sum(sigBuf[:0])
 
 	var authBuf [256]byte
-	auth := authBuf[:0]
-	auth = append(auth, sigV4Algorithm...)
-	auth = append(auth, " Credential="...)
-	auth = append(auth, accessKey...)
-	auth = append(auth, '/')
-	auth = append(auth, sts[scopeStart:scopeEnd]...)
-	auth = append(auth, ", SignedHeaders="...)
-	auth = append(auth, signedHeaders...)
-	auth = append(auth, ", Signature="...)
-	auth = hex.AppendEncode(auth, sig)
-	req.Header.Set("Authorization", string(auth))
+	auth := append(append(authBuf[:0], sigV4Algorithm...), " Credential="...)
+	auth = append(append(auth, accessKey...), '/')
+	auth = append(append(auth, sts[scopeStart:scopeEnd]...), ", SignedHeaders="...)
+	auth = append(append(auth, creq[signedStart:signedEnd]...), ", Signature="...)
+	req.Header.Set("Authorization", string(hex.AppendEncode(auth, sig)))
 }
 
 func deriveSigV4SigningKey(secretKey, dateStamp, region, service string) []byte {
@@ -244,37 +212,26 @@ func canonicalQueryString(q url.Values) string {
 	if len(q) == 0 {
 		return ""
 	}
-	type pair struct {
-		k string
-		v string
-	}
-	pairs := make([]pair, 0, len(q))
+	encoded := make([]string, 0, len(q))
 	for k, vals := range q {
 		ek := awsURIEncode(k, true)
 		if len(vals) == 0 {
-			pairs = append(pairs, pair{k: ek, v: ""})
+			encoded = append(encoded, ek+"=")
 			continue
 		}
 		for _, v := range vals {
-			pairs = append(pairs, pair{k: ek, v: awsURIEncode(v, true)})
+			encoded = append(encoded, ek+"="+awsURIEncode(v, true))
 		}
 	}
-	slices.SortFunc(pairs, func(a, b pair) int {
-		if a.k != b.k {
-			return strings.Compare(a.k, b.k)
+	slices.SortFunc(encoded, func(a, b string) int {
+		ak, av, _ := strings.Cut(a, "=")
+		bk, bv, _ := strings.Cut(b, "=")
+		if ak != bk {
+			return strings.Compare(ak, bk)
 		}
-		return strings.Compare(a.v, b.v)
+		return strings.Compare(av, bv)
 	})
-	var b strings.Builder
-	for i, p := range pairs {
-		if i > 0 {
-			b.WriteByte('&')
-		}
-		b.WriteString(p.k)
-		b.WriteByte('=')
-		b.WriteString(p.v)
-	}
-	return b.String()
+	return strings.Join(encoded, "&")
 }
 
 func awsURIEncode(s string, encodeSlash bool) string {

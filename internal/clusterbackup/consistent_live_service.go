@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"net"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -86,6 +85,23 @@ type ClockProbeResult struct {
 	ClosedTimestamp hlc.Timestamp
 	AsOfFloor       hlc.Timestamp
 	AsOfArmed       bool
+}
+
+func putHLC(dst []byte, ts hlc.Timestamp) {
+	binary.BigEndian.PutUint64(dst[:8], uint64(ts.WallTime))
+	binary.BigEndian.PutUint32(dst[8:12], uint32(ts.Logical))
+}
+
+func getHLC(src []byte) hlc.Timestamp {
+	return hlc.Timestamp{
+		WallTime: int64(binary.BigEndian.Uint64(src[:8])),
+		Logical:  int32(binary.BigEndian.Uint32(src[8:12])),
+	}
+}
+
+func appendHLC(dst []byte, ts hlc.Timestamp) []byte {
+	dst = binary.BigEndian.AppendUint64(dst, uint64(ts.WallTime))
+	return binary.BigEndian.AppendUint32(dst, uint32(ts.Logical))
 }
 
 func validHLC(ts hlc.Timestamp, allowZero bool) bool {
@@ -169,31 +185,13 @@ func (e *ConsistentRemoteError) Is(target error) bool {
 
 // AppendClockProbeRequest encodes a fixed-size SHA-256 authenticated HLC clock
 // probe request (VBBACKCK).
-func AppendClockProbeRequest(request LiveRequest) (raw [ClockProbeRequestBytes]byte) {
-	copy(raw[:8], clockProbeRequest[:])
-	copy(raw[8:40], request.Operation[:])
-	appendGroup(raw[40:40], request.Group)
-	binary.BigEndian.PutUint64(raw[112:120], request.SourceMember)
-	digest := sha256.Sum256(raw[:128])
-	copy(raw[128:], digest[:])
-	return raw
+func AppendClockProbeRequest(request LiveRequest) [ClockProbeRequestBytes]byte {
+	return appendLiveRequestFrame(clockProbeRequest, request)
 }
 
 // OpenClockProbeRequest authenticates and decodes a VBBACKCK clock probe frame.
 func OpenClockProbeRequest(raw []byte) (LiveRequest, error) {
-	if len(raw) != ClockProbeRequestBytes || [8]byte(raw[:8]) != clockProbeRequest ||
-		sha256.Sum256(raw[:128]) != [sha256.Size]byte(raw[128:]) {
-		return LiveRequest{}, ErrLiveBackup
-	}
-	request := LiveRequest{
-		Group:        openLiveGroup(raw[40:112]),
-		SourceMember: binary.BigEndian.Uint64(raw[112:120]),
-	}
-	copy(request.Operation[:], raw[8:40])
-	if !request.Valid() || binary.BigEndian.Uint64(raw[120:128]) != 0 {
-		return LiveRequest{}, ErrLiveBackup
-	}
-	return request, nil
+	return openLiveRequestFrame(raw, clockProbeRequest)
 }
 
 // AppendClockProbeResponse encodes a fixed-size SHA-256 authenticated HLC clock
@@ -204,12 +202,9 @@ func AppendClockProbeResponse(operation [sha256.Size]byte, result ClockProbeResu
 	}
 	copy(raw[:8], clockProbeResponse[:])
 	copy(raw[8:40], operation[:])
-	binary.BigEndian.PutUint64(raw[40:48], uint64(result.CommitClock.WallTime))
-	binary.BigEndian.PutUint32(raw[48:52], uint32(result.CommitClock.Logical))
-	binary.BigEndian.PutUint64(raw[52:60], uint64(result.ClosedTimestamp.WallTime))
-	binary.BigEndian.PutUint32(raw[60:64], uint32(result.ClosedTimestamp.Logical))
-	binary.BigEndian.PutUint64(raw[64:72], uint64(result.AsOfFloor.WallTime))
-	binary.BigEndian.PutUint32(raw[72:76], uint32(result.AsOfFloor.Logical))
+	putHLC(raw[40:52], result.CommitClock)
+	putHLC(raw[52:64], result.ClosedTimestamp)
+	putHLC(raw[64:76], result.AsOfFloor)
 	var flags uint32
 	if result.AsOfArmed {
 		flags |= clockProbeFlagAsOfArmed
@@ -220,11 +215,16 @@ func AppendClockProbeResponse(operation [sha256.Size]byte, result ClockProbeResu
 	return raw, nil
 }
 
+func verifyAuthFrame(raw []byte, wantLen int, magic [8]byte, bodyEnd int, op [sha256.Size]byte, checkOp bool) bool {
+	if len(raw) != wantLen || [8]byte(raw[:8]) != magic || sha256.Sum256(raw[:bodyEnd]) != [sha256.Size]byte(raw[bodyEnd:]) {
+		return false
+	}
+	return !checkOp || (op != ([sha256.Size]byte{}) && [sha256.Size]byte(raw[8:40]) == op)
+}
+
 // OpenClockProbeResponse authenticates and decodes a VBBACKCO clock probe reply.
 func OpenClockProbeResponse(raw []byte, operation [sha256.Size]byte) (ClockProbeResult, error) {
-	if len(raw) != ClockProbeResponseBytes || [8]byte(raw[:8]) != clockProbeResponse ||
-		operation == ([sha256.Size]byte{}) || [sha256.Size]byte(raw[8:40]) != operation ||
-		sha256.Sum256(raw[:80]) != [sha256.Size]byte(raw[80:]) {
+	if !verifyAuthFrame(raw, ClockProbeResponseBytes, clockProbeResponse, 80, operation, true) {
 		return ClockProbeResult{}, ErrLiveBackup
 	}
 	flags := binary.BigEndian.Uint32(raw[76:80])
@@ -232,19 +232,10 @@ func OpenClockProbeResponse(raw []byte, operation [sha256.Size]byte) (ClockProbe
 		return ClockProbeResult{}, ErrLiveBackup
 	}
 	result := ClockProbeResult{
-		CommitClock: hlc.Timestamp{
-			WallTime: int64(binary.BigEndian.Uint64(raw[40:48])),
-			Logical:  int32(binary.BigEndian.Uint32(raw[48:52])),
-		},
-		ClosedTimestamp: hlc.Timestamp{
-			WallTime: int64(binary.BigEndian.Uint64(raw[52:60])),
-			Logical:  int32(binary.BigEndian.Uint32(raw[60:64])),
-		},
-		AsOfFloor: hlc.Timestamp{
-			WallTime: int64(binary.BigEndian.Uint64(raw[64:72])),
-			Logical:  int32(binary.BigEndian.Uint32(raw[72:76])),
-		},
-		AsOfArmed: flags&clockProbeFlagAsOfArmed != 0,
+		CommitClock:     getHLC(raw[40:52]),
+		ClosedTimestamp: getHLC(raw[52:64]),
+		AsOfFloor:       getHLC(raw[64:76]),
+		AsOfArmed:       flags&clockProbeFlagAsOfArmed != 0,
 	}
 	if !result.Valid() {
 		return ClockProbeResult{}, ErrLiveBackup
@@ -261,8 +252,7 @@ func AppendConsistentLiveRequest(request ConsistentLiveRequest) (raw [Consistent
 	copy(raw[8:40], request.Operation[:])
 	appendGroup(raw[40:40], request.Group)
 	binary.BigEndian.PutUint64(raw[112:120], request.SourceMember)
-	binary.BigEndian.PutUint64(raw[120:128], uint64(request.SnapshotTimestamp.WallTime))
-	binary.BigEndian.PutUint32(raw[128:132], uint32(request.SnapshotTimestamp.Logical))
+	putHLC(raw[120:132], request.SnapshotTimestamp)
 	digest := sha256.Sum256(raw[:136])
 	copy(raw[136:], digest[:])
 	return raw, nil
@@ -270,11 +260,8 @@ func AppendConsistentLiveRequest(request ConsistentLiveRequest) (raw [Consistent
 
 // OpenConsistentLiveRequest authenticates and decodes a VBBACKU2 request frame.
 func OpenConsistentLiveRequest(raw []byte) (ConsistentLiveRequest, error) {
-	if len(raw) != ConsistentLiveRequestBytes || [8]byte(raw[:8]) != consistentLiveRequest ||
-		sha256.Sum256(raw[:136]) != [sha256.Size]byte(raw[136:]) {
-		return ConsistentLiveRequest{}, ErrLiveBackup
-	}
-	if binary.BigEndian.Uint32(raw[132:136]) != 0 {
+	if !verifyAuthFrame(raw, ConsistentLiveRequestBytes, consistentLiveRequest, 136, [sha256.Size]byte{}, false) ||
+		binary.BigEndian.Uint32(raw[132:136]) != 0 {
 		return ConsistentLiveRequest{}, ErrLiveBackup
 	}
 	request := ConsistentLiveRequest{
@@ -282,10 +269,7 @@ func OpenConsistentLiveRequest(raw []byte) (ConsistentLiveRequest, error) {
 			Group:        openLiveGroup(raw[40:112]),
 			SourceMember: binary.BigEndian.Uint64(raw[112:120]),
 		},
-		SnapshotTimestamp: hlc.Timestamp{
-			WallTime: int64(binary.BigEndian.Uint64(raw[120:128])),
-			Logical:  int32(binary.BigEndian.Uint32(raw[128:132])),
-		},
+		SnapshotTimestamp: getHLC(raw[120:132]),
 	}
 	copy(request.Operation[:], raw[8:40])
 	if !request.Valid() {
@@ -305,11 +289,8 @@ func AppendConsistentLiveResponse(operation [sha256.Size]byte, cut ConsistentGro
 	copy(raw[8:40], operation[:])
 	appendGroupCut(raw[40:40+GroupCutBytes], cut.Cut)
 	off := 40 + GroupCutBytes
-	binary.BigEndian.PutUint64(raw[off:off+8], uint64(cut.SnapshotTimestamp.WallTime))
-	binary.BigEndian.PutUint32(raw[off+8:off+12], uint32(cut.SnapshotTimestamp.Logical))
-	binary.BigEndian.PutUint64(raw[off+12:off+20], uint64(cut.CutTimestamp.WallTime))
-	binary.BigEndian.PutUint32(raw[off+20:off+24], uint32(cut.CutTimestamp.Logical))
-	// raw[off+24:off+28] reserved zero
+	putHLC(raw[off:off+12], cut.SnapshotTimestamp)
+	putHLC(raw[off+12:off+24], cut.CutTimestamp)
 	digest := sha256.Sum256(raw[:consistentLiveResponseBodyEnd])
 	copy(raw[consistentLiveResponseBodyEnd:], digest[:])
 	return raw, nil
@@ -317,31 +298,18 @@ func AppendConsistentLiveResponse(operation [sha256.Size]byte, cut ConsistentGro
 
 // OpenConsistentLiveResponse authenticates and decodes a VBBACKO2 response header.
 func OpenConsistentLiveResponse(raw []byte, operation [sha256.Size]byte) (ConsistentGroupCut, error) {
-	if len(raw) != ConsistentLiveResponseBytes || [8]byte(raw[:8]) != consistentLiveResponse ||
-		operation == ([sha256.Size]byte{}) || [sha256.Size]byte(raw[8:40]) != operation ||
-		sha256.Sum256(raw[:consistentLiveResponseBodyEnd]) != [sha256.Size]byte(raw[consistentLiveResponseBodyEnd:]) {
+	if !verifyAuthFrame(raw, ConsistentLiveResponseBytes, consistentLiveResponse, consistentLiveResponseBodyEnd, operation, true) {
 		return ConsistentGroupCut{}, ErrLiveBackup
 	}
 	cut := openGroupCut(raw[40 : 40+GroupCutBytes])
 	off := 40 + GroupCutBytes
-	snapTS := hlc.Timestamp{
-		WallTime: int64(binary.BigEndian.Uint64(raw[off : off+8])),
-		Logical:  int32(binary.BigEndian.Uint32(raw[off+8 : off+12])),
-	}
-	cutTS := hlc.Timestamp{
-		WallTime: int64(binary.BigEndian.Uint64(raw[off+12 : off+20])),
-		Logical:  int32(binary.BigEndian.Uint32(raw[off+20 : off+24])),
-	}
+	snapTS, cutTS := getHLC(raw[off:off+12]), getHLC(raw[off+12:off+24])
 	if binary.BigEndian.Uint32(raw[off+24:off+28]) != 0 ||
 		!cut.Valid() || !validHLC(snapTS, true) || !validHLC(cutTS, false) ||
 		(!snapTS.IsEmpty() && cutTS.Less(snapTS)) {
 		return ConsistentGroupCut{}, ErrLiveBackup
 	}
-	return ConsistentGroupCut{
-		Cut:               cut,
-		SnapshotTimestamp: snapTS,
-		CutTimestamp:      cutTS,
-	}, nil
+	return ConsistentGroupCut{Cut: cut, SnapshotTimestamp: snapTS, CutTimestamp: cutTS}, nil
 }
 
 // AppendConsistentLiveErrorResponse encodes a structured v2 consistent backup
@@ -355,8 +323,7 @@ func AppendConsistentLiveErrorResponse(
 	copy(raw[:8], consistentLiveError[:])
 	copy(raw[8:40], operation[:])
 	binary.BigEndian.PutUint32(raw[40:44], uint32(code))
-	binary.BigEndian.PutUint64(raw[44:52], uint64(floor.WallTime))
-	binary.BigEndian.PutUint32(raw[52:56], uint32(floor.Logical))
+	putHLC(raw[44:56], floor)
 	digest := sha256.Sum256(raw[:56])
 	copy(raw[56:], digest[:])
 	return raw, nil
@@ -364,16 +331,11 @@ func AppendConsistentLiveErrorResponse(
 
 // OpenConsistentLiveErrorResponse authenticates and decodes a VBBACKE2 refusal.
 func OpenConsistentLiveErrorResponse(raw []byte, operation [sha256.Size]byte) (*ConsistentRemoteError, error) {
-	if len(raw) != ConsistentLiveErrorBytes || [8]byte(raw[:8]) != consistentLiveError ||
-		operation == ([sha256.Size]byte{}) || [sha256.Size]byte(raw[8:40]) != operation ||
-		sha256.Sum256(raw[:56]) != [sha256.Size]byte(raw[56:]) {
+	if !verifyAuthFrame(raw, ConsistentLiveErrorBytes, consistentLiveError, 56, operation, true) {
 		return nil, ErrLiveBackup
 	}
 	code := ConsistentErrorCode(binary.BigEndian.Uint32(raw[40:44]))
-	floor := hlc.Timestamp{
-		WallTime: int64(binary.BigEndian.Uint64(raw[44:52])),
-		Logical:  int32(binary.BigEndian.Uint32(raw[52:56])),
-	}
+	floor := getHLC(raw[44:56])
 	if code == 0 || !validHLC(floor, true) {
 		return nil, ErrLiveBackup
 	}
@@ -392,51 +354,17 @@ func (client LiveClient) ProbeClock(ctx context.Context, request LiveRequest) (C
 		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	defer connection.Close()
-	if err = connection.SetWriteDeadline(client.WriteDeadline()); err != nil {
-		return ClockProbeResult{}, liveExchangeError(err)
-	}
 	raw := AppendClockProbeRequest(request)
-	if err = writeFull(connection, raw[:]); err != nil {
-		return ClockProbeResult{}, liveExchangeError(err)
-	}
-	if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-		return ClockProbeResult{}, liveExchangeError(err)
-	}
-	var magic [8]byte
-	if _, err = io.ReadFull(connection, magic[:]); err != nil {
-		return ClockProbeResult{}, liveExchangeError(err)
-	}
-	if magic == consistentLiveError {
-		var errFrame [ConsistentLiveErrorBytes]byte
-		copy(errFrame[:8], magic[:])
-		if _, err = io.ReadFull(connection, errFrame[8:]); err != nil {
-			return ClockProbeResult{}, liveExchangeError(err)
-		}
-		remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], request.Operation)
-		if parseErr != nil {
-			return ClockProbeResult{}, parseErr
-		}
-		return ClockProbeResult{}, remoteErr
-	}
-	if magic != clockProbeResponse {
-		return ClockProbeResult{}, ErrLiveBackup
-	}
 	var response [ClockProbeResponseBytes]byte
-	copy(response[:8], magic[:])
-	if _, err = io.ReadFull(connection, response[8:]); err != nil {
-		return ClockProbeResult{}, liveExchangeError(err)
+	if err = openFramedReply(ctx, connection, client.WriteDeadline, client.ReadDeadline, raw[:], request.Operation, clockProbeResponse, response[:], false); err != nil {
+		return ClockProbeResult{}, err
 	}
 	result, err := OpenClockProbeResponse(response[:], request.Operation)
 	if err != nil {
 		return ClockProbeResult{}, err
 	}
-	var trailing [1]byte
-	n, trailingErr := connection.Read(trailing[:])
-	if n != 0 || trailingErr == nil {
-		return ClockProbeResult{}, liveExchangeError(trailingErr)
-	}
-	if networkErr, ok := trailingErr.(net.Error); ok && networkErr.Timeout() {
-		return ClockProbeResult{}, liveExchangeError(trailingErr)
+	if err = checkTrailingEOF(connection); err != nil {
+		return ClockProbeResult{}, err
 	}
 	return result, nil
 }
@@ -458,42 +386,13 @@ func (client LiveClient) ExportAt(
 		return ConsistentGroupCut{}, liveExchangeError(err)
 	}
 	defer connection.Close()
-	if err = connection.SetWriteDeadline(client.WriteDeadline()); err != nil {
-		return ConsistentGroupCut{}, err
-	}
 	raw, err := AppendConsistentLiveRequest(request)
 	if err != nil {
 		return ConsistentGroupCut{}, err
 	}
-	if err = writeFull(connection, raw[:]); err != nil {
-		return ConsistentGroupCut{}, liveExchangeError(err)
-	}
-	if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-		return ConsistentGroupCut{}, err
-	}
-	var magic [8]byte
-	if _, err = io.ReadFull(connection, magic[:]); err != nil {
-		return ConsistentGroupCut{}, liveExchangeError(err)
-	}
-	if magic == consistentLiveError {
-		var errFrame [ConsistentLiveErrorBytes]byte
-		copy(errFrame[:8], magic[:])
-		if _, err = io.ReadFull(connection, errFrame[8:]); err != nil {
-			return ConsistentGroupCut{}, liveExchangeError(err)
-		}
-		remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], request.Operation)
-		if parseErr != nil {
-			return ConsistentGroupCut{}, parseErr
-		}
-		return ConsistentGroupCut{}, remoteErr
-	}
-	if magic != consistentLiveResponse {
-		return ConsistentGroupCut{}, ErrLiveBackup
-	}
 	var response [ConsistentLiveResponseBytes]byte
-	copy(response[:8], magic[:])
-	if _, err = io.ReadFull(connection, response[8:]); err != nil {
-		return ConsistentGroupCut{}, liveExchangeError(err)
+	if err = openFramedReply(ctx, connection, client.WriteDeadline, client.ReadDeadline, raw[:], request.Operation, consistentLiveResponse, response[:], false); err != nil {
+		return ConsistentGroupCut{}, err
 	}
 	ccut, err := OpenConsistentLiveResponse(response[:], request.Operation)
 	if err != nil || ccut.Cut.Group != request.Group || ccut.Cut.SourceMember != request.SourceMember ||
@@ -503,51 +402,8 @@ func (client LiveClient) ExportAt(
 	if !request.SnapshotTimestamp.IsEmpty() && ccut.CutTimestamp.Less(request.SnapshotTimestamp) {
 		return ConsistentGroupCut{}, ErrConsistentTimestamp
 	}
-	digest := acquireBackupSHA256()
-	var buffer [32 << 10]byte
-	remaining := ccut.Cut.ArtifactBytes
-	streamTerminal := false
-	for remaining != 0 {
-		if cause := context.Cause(ctx); cause != nil {
-			releaseBackupSHA256(digest)
-			return ConsistentGroupCut{}, cause
-		}
-		if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-			releaseBackupSHA256(digest)
-			return ConsistentGroupCut{}, err
-		}
-		chunk := buffer[:min(uint64(len(buffer)), remaining)]
-		n, readErr := io.ReadFull(connection, chunk)
-		if n > 0 {
-			if writeErr := writeFull(destination, chunk[:n]); writeErr != nil {
-				releaseBackupSHA256(digest)
-				return ConsistentGroupCut{}, writeErr
-			}
-			_, _ = digest.h.Write(chunk[:n])
-			remaining -= uint64(n)
-		}
-		if readErr != nil && remaining != 0 {
-			releaseBackupSHA256(digest)
-			return ConsistentGroupCut{}, liveExchangeError(readErr)
-		}
-		streamTerminal = readErr != nil
-	}
-	var got [sha256.Size]byte
-	digest.h.Sum(got[:0])
-	releaseBackupSHA256(digest)
-	if got != ccut.Cut.ArtifactHash {
-		return ConsistentGroupCut{}, ErrLiveBackup
-	}
-	if streamTerminal {
-		return ccut, nil
-	}
-	var trailing [1]byte
-	n, trailingErr := connection.Read(trailing[:])
-	if n != 0 || trailingErr == nil {
-		return ConsistentGroupCut{}, liveExchangeError(trailingErr)
-	}
-	if networkErr, ok := trailingErr.(net.Error); ok && networkErr.Timeout() {
-		return ConsistentGroupCut{}, liveExchangeError(trailingErr)
+	if err = streamVerifiedArtifact(ctx, connection, client.ReadDeadline, destination, ccut.Cut.ArtifactBytes, ccut.Cut.ArtifactHash, false); err != nil {
+		return ConsistentGroupCut{}, err
 	}
 	return ccut, nil
 }

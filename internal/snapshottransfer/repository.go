@@ -192,22 +192,31 @@ func openRepositoryWithBudget(
 	return r, nil
 }
 
+func (rec *record) ownedBytes(includeCursor bool) uint64 {
+	owned := uint64(DescriptorBytes) + rec.stageBytes
+	if rec.complete {
+		owned = uint64(DescriptorBytes) + rec.descriptor.ArtifactBytes
+	}
+	if includeCursor && rec.cursorLive {
+		owned += cursorBytes
+	}
+	return owned
+}
+
+func prefixedArtifactName(prefix byte, hash [sha256.Size]byte) string {
+	var encoded [2 + sha256.Size*2]byte
+	encoded[0], encoded[1] = prefix, '-'
+	hex.Encode(encoded[2:], hash[:])
+	return string(encoded[:])
+}
+
 func artifactNames(hash [sha256.Size]byte) (stage, cursor, temporary, published string) {
-	var encoded [sha256.Size * 2]byte
-	hex.Encode(encoded[:], hash[:])
-	tail := string(encoded[:])
-	return "s-" + tail, "c-" + tail, "t-" + tail, "p-" + tail
+	return prefixedArtifactName('s', hash), prefixedArtifactName('c', hash),
+		prefixedArtifactName('t', hash), prefixedArtifactName('p', hash)
 }
 
-func deletingArtifactName(hash [sha256.Size]byte) string {
-	_, _, _, published := artifactNames(hash)
-	return "d" + published[1:]
-}
-
-func abandoningArtifactName(hash [sha256.Size]byte) string {
-	_, _, _, published := artifactNames(hash)
-	return "a" + published[1:]
-}
+func deletingArtifactName(hash [sha256.Size]byte) string   { return prefixedArtifactName('d', hash) }
+func abandoningArtifactName(hash [sha256.Size]byte) string { return prefixedArtifactName('a', hash) }
 
 func parseArtifactName(name string) (kind byte, hash [sha256.Size]byte, ok bool) {
 	if len(name) != 2+sha256.Size*2 || name[1] != '-' ||
@@ -406,7 +415,7 @@ func (r *Repository) ManifestContext(ctx context.Context, d Descriptor) (replica
 	defer a.Close()
 	var reader io.Reader = a
 	if budget != nil {
-		reader = budgetedVerifierReader{ctx: ctx, budget: budget, reader: a}
+		reader = budgetedReader{ctx: ctx, budget: budget, reader: a, cost: verifyReadCost}
 	}
 	manifest, err := replicatedstate.VerifySnapshotArtifact(reader, replicatedstate.SnapshotArtifactCallbacks{})
 	if err != nil || manifest.EncodedBytes != d.ArtifactBytes {
