@@ -30,34 +30,7 @@ func run(args []string) int {
 	if len(args) < 3 {
 		return usageError(os.Stderr, "cluster", "missing cluster subcommand")
 	}
-	switch args[2] {
-	case "promote":
-		return runPromotion(args[3:])
-	case "dev":
-		return runClusterDev(args[3:])
-	case "init-operator":
-		return runClusterInitOperator(args[3:])
-	case "init-node":
-		return runClusterInitNode(args[3:])
-	case "rotate-cert":
-		return runClusterRotateCert(args[3:])
-	case "policy":
-		return runClusterPolicy(args[3:])
-	case "version":
-		return runClusterVersion(args[3:])
-	case "upgrade":
-		return runClusterUpgrade(args[3:])
-	case "pitr":
-		return runClusterPITR(args[3:])
-	case "backup":
-		return runClusterBackup(args[3:])
-	case "doctor":
-		return runClusterDoctor(args[3:])
-	case "nodes", "join", "rebalance", "decommission", "status":
-		return runClusterControl("cluster_"+args[2], args[3:])
-	default:
-		return usageError(os.Stderr, "cluster", "unknown cluster subcommand %q", args[2])
-	}
+	return runClusterSubcommand(args[2], args[3:])
 }
 
 // usageLines is the synopsis of every vibedb command, in the order usage

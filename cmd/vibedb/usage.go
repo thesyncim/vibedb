@@ -6,38 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/thesyncim/vibedb/internal/clustercontrol"
 )
-
-// lookupCommandUsage returns the detailed usage printer for commands whose
-// usage is richer than their one-line synopsis in usageLines.
-func lookupCommandUsage(command string) func(io.Writer) {
-	switch command {
-	case "cluster backup":
-		return clusterBackupUsage
-	case "cluster doctor":
-		return clusterDoctorUsage
-	case "cluster pitr":
-		return clusterPITRUsage
-	case "cluster policy":
-		return clusterPolicyUsage
-	case "cluster upgrade":
-		return clusterUpgradeUsage
-	case clusterControlCommand(clustercontrol.OpNodes):
-		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpNodes) }
-	case clusterControlCommand(clustercontrol.OpJoin):
-		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpJoin) }
-	case clusterControlCommand(clustercontrol.OpRebalance):
-		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpRebalance) }
-	case clusterControlCommand(clustercontrol.OpDecommission):
-		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpDecommission) }
-	case clusterControlCommand(clustercontrol.OpStatus):
-		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpStatus) }
-	default:
-		return nil
-	}
-}
 
 // errUsageReported tells a caller that a usage error was already printed.
 var errUsageReported = errors.New("usage error reported")
