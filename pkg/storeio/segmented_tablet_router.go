@@ -134,10 +134,8 @@ func (l *TabletLayout) Encode(
 	header SegmentedTabletRouterHeader,
 	anchorRefs []PageRef,
 ) (root, locator, pages []byte, pageCount int, err error) {
-	root, locator, pages, pageCount, err = l.inner.Encode(
-		rootDst, locatorDst, pageDst, header.toTablet(), toTabletRefs(anchorRefs),
-	)
-	return root, locator, pages, pageCount, mapTabletErr(err)
+	// Encode from live l.leaves (Refs are filled after PlanTabletLayout).
+	return EncodeSegmentedTabletRouter(rootDst, locatorDst, pageDst, header, anchorRefs, l.leaves)
 }
 
 func EncodeSegmentedTabletRouter(

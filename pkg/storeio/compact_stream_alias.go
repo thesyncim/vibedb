@@ -58,9 +58,10 @@ func mapCompactStreamErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, compactstream.ErrCorrupt) ||
-		errors.Is(err, compactstream.ErrFull) ||
-		errors.Is(err, compactstream.ErrInvalidEncoding) {
+	if errors.Is(err, compactstream.ErrFull) {
+		return ErrCommonPrimaryLeafFull
+	}
+	if errors.Is(err, compactstream.ErrCorrupt) || errors.Is(err, compactstream.ErrInvalidEncoding) {
 		return fmt.Errorf("%w: %v", ErrCommonPrimaryLeafCorrupt, err)
 	}
 	return err
