@@ -763,7 +763,7 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 		cap(b.rows) > CompactPrimaryStripeMaxRows ||
 		cap(b.shapes) > unifiedBuilderPoolMaxShapes ||
 		cap(b.records) > CompactPrimaryStripeMaxRows ||
-		cap(b.ws.scratch) > unifiedBuilderPoolMaxBytes ||
+		b.ws.CapacityBytes() > unifiedBuilderPoolMaxBytes+16384*24 ||
 		cap(b.compact.payload) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.overflow) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.rawDocs) > unifiedBuilderPoolMaxBytes ||
@@ -773,9 +773,6 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 		return false
 	}
 	b.indexStore = memlife.ResetSlice(b.indexStore[:cap(b.indexStore)], 16384)
-	b.ws.members = memlife.ReuseCap(b.ws.members, 16384)
-	b.ws.aux = memlife.ReuseCap(b.ws.aux, 16384)
-	b.ws.scratch = memlife.ReuseBytes(b.ws.scratch, unifiedBuilderPoolMaxBytes)
 	b.opaqueValues = false
 	b.vrt1Shape = 0
 	b.typedDocument = nil

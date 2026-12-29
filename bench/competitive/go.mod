@@ -9,7 +9,7 @@ require (
 	github.com/dgraph-io/badger/v4 v4.9.5
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.6.0
-	github.com/thesyncim/vibejson v0.11.1
+	github.com/thesyncim/vibejson v0.12.0
 	github.com/thesyncim/vibekit v0.6.0
 	go.etcd.io/bbolt v1.5.0
 	go.etcd.io/raft/v3 v3.7.0
