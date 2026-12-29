@@ -347,69 +347,43 @@ func (p *plan) fastColumnFilter(c *fileColumns) (fastColumnFilterPlan, bool) {
 		p.runtimeSQLPaths || p.requiresSQLDomainScan() || len(p.columns) == 0 || (p.hasLimit && p.limit == 0) {
 		return fastColumnFilterPlan{}, false
 	}
+	lookup := func(path compiledPath) (int, bool) {
+		col := slices.Index(c.paths, path.indexPath())
+		return col, col >= 0
+	}
 	if p.where == nil {
 		path, ok := p.scalarIntegerExtremaPath()
 		if !ok {
 			return fastColumnFilterPlan{}, false
 		}
-		target := path.indexPath()
-		col := slices.Index(c.paths, target)
-		if col < 0 {
+		col, ok := lookup(path)
+		if !ok {
 			return fastColumnFilterPlan{}, false
 		}
 		var hasMin, hasMax bool
 		for _, pc := range p.columns {
-			if pc.agg == aggMin {
-				hasMin = true
-			} else if pc.agg == aggMax {
-				hasMax = true
-			}
+			hasMin = hasMin || pc.agg == aggMin
+			hasMax = hasMax || pc.agg == aggMax
 		}
-		return fastColumnFilterPlan{
-			kind:   fastFilterExtrema,
-			col:    col,
-			hasMin: hasMin,
-			hasMax: hasMax,
-		}, true
+		return fastColumnFilterPlan{kind: fastFilterExtrema, col: col, hasMin: hasMin, hasMax: hasMax}, true
 	}
 	if path, lower, upper, upperUnbounded, ok := p.scalarCountIntegerIntervalPath(); ok {
-		col := slices.Index(c.paths, path.indexPath())
-		if col < 0 {
-			return fastColumnFilterPlan{}, false
+		if col, ok := lookup(path); ok {
+			return fastColumnFilterPlan{kind: fastFilterInterval, col: col, lower: lower, upper: upper, upperUnbounded: upperUnbounded}, true
 		}
-		return fastColumnFilterPlan{
-			kind:           fastFilterInterval,
-			col:            col,
-			lower:          lower,
-			upper:          upper,
-			upperUnbounded: upperUnbounded,
-		}, true
+		return fastColumnFilterPlan{}, false
 	}
 	if path, lit, op, ok := p.scalarCountIntegerOrderPath(); ok {
-		col := slices.Index(c.paths, path.indexPath())
-		if col < 0 {
-			return fastColumnFilterPlan{}, false
+		if col, ok := lookup(path); ok {
+			return fastColumnFilterPlan{kind: fastFilterOrder, col: col, op: op, lower: lit.ival}, true
 		}
-		return fastColumnFilterPlan{
-			kind:  fastFilterOrder,
-			col:   col,
-			op:    op,
-			lower: lit.ival,
-		}, true
+		return fastColumnFilterPlan{}, false
 	}
 	if path, lit, ok := p.scalarCountEqualityPath(); ok &&
 		(lit.kind == kindString || lit.kind == kindBool || lit.kind == kindNumber) {
-		col := slices.Index(c.paths, path.indexPath())
-		if col < 0 {
-			return fastColumnFilterPlan{}, false
+		if col, ok := lookup(path); ok {
+			return fastColumnFilterPlan{kind: fastFilterEq, col: col, op: Eq, lit: lit, needle: p.where.needle.Src}, true
 		}
-		return fastColumnFilterPlan{
-			kind:   fastFilterEq,
-			col:    col,
-			op:     Eq,
-			lit:    lit,
-			needle: p.where.needle.Src,
-		}, true
 	}
 	return fastColumnFilterPlan{}, false
 }

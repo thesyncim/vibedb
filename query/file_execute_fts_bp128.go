@@ -174,15 +174,16 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 	dst.Reset()
 	dst.Config = pgfts.ConfigSimple
 	terms := (*termsOut)[:0]
-	n := len(raw)
-	i := 0
-	skipWS := func() {
+	n, i := len(raw), 0
+	fail := func() bool {
+		dst.Reset()
+		*termsOut = terms[:0]
+		return false
+	}
+	nextWord := func() (string, bool) {
 		for i < n && fileBP128IsWS(raw[i]) {
 			i++
 		}
-	}
-	nextWord := func() (string, bool) {
-		skipWS()
 		if i >= n {
 			return "", false
 		}
@@ -206,34 +207,26 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 			w, ok := nextWord()
 			if !ok {
 				if i < n || expectTerm {
-					dst.Reset()
-					*termsOut = terms[:0]
-					return false
+					return fail()
 				}
 				break
 			}
 			if w == "OR" {
 				if expectTerm {
-					dst.Reset()
-					*termsOut = terms[:0]
-					return false
+					return fail()
 				}
 				i = save
 				break
 			}
 			if w == "AND" {
 				if expectTerm {
-					dst.Reset()
-					*termsOut = terms[:0]
-					return false
+					return fail()
 				}
 				expectTerm = true
 				continue
 			}
 			if fileBP128IsReservedKeyword(w) {
-				dst.Reset()
-				*termsOut = terms[:0]
-				return false
+				return fail()
 			}
 			lexOff := uint32(len(dst.Arena))
 			h := fileBP128FNVOffset
@@ -244,31 +237,20 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 			}
 			for k := range terms {
 				if terms[k].hash == h {
-					dst.Reset()
-					*termsOut = terms[:0]
-					return false
+					return fail()
 				}
 			}
 			terms = append(terms, fileBP128Term{hash: h})
 			nodeIdx := int32(len(dst.Nodes))
 			dst.Nodes = append(dst.Nodes, pgfts.QueryNode{
-				Op:     pgfts.OpLexeme,
-				Left:   pgfts.NoNode,
-				Right:  pgfts.NoNode,
-				LexOff: lexOff,
-				LexLen: uint32(len(w)),
-				RawOff: lexOff,
-				RawLen: uint32(len(w)),
+				Op: pgfts.OpLexeme, Left: pgfts.NoNode, Right: pgfts.NoNode,
+				LexOff: lexOff, LexLen: uint32(len(w)), RawOff: lexOff, RawLen: uint32(len(w)),
 			})
 			if andRoot == pgfts.NoNode {
 				andRoot = nodeIdx
 			} else {
 				parent := int32(len(dst.Nodes))
-				dst.Nodes = append(dst.Nodes, pgfts.QueryNode{
-					Op:    pgfts.OpAnd,
-					Left:  andRoot,
-					Right: nodeIdx,
-				})
+				dst.Nodes = append(dst.Nodes, pgfts.QueryNode{Op: pgfts.OpAnd, Left: andRoot, Right: nodeIdx})
 				andRoot = parent
 			}
 			expectTerm = false
@@ -279,33 +261,23 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 			curRoot = andRoot
 		} else {
 			parent := int32(len(dst.Nodes))
-			dst.Nodes = append(dst.Nodes, pgfts.QueryNode{
-				Op:    pgfts.OpOr,
-				Left:  curRoot,
-				Right: andRoot,
-			})
+			dst.Nodes = append(dst.Nodes, pgfts.QueryNode{Op: pgfts.OpOr, Left: curRoot, Right: andRoot})
 			curRoot = parent
 		}
 
 		w, ok := nextWord()
 		if !ok {
 			if i < n {
-				dst.Reset()
-				*termsOut = terms[:0]
-				return false
+				return fail()
 			}
 			break
 		}
 		if w != "OR" {
-			dst.Reset()
-			*termsOut = terms[:0]
-			return false
+			return fail()
 		}
 	}
 	if !hasAny || curRoot == pgfts.NoNode {
-		dst.Reset()
-		*termsOut = terms[:0]
-		return false
+		return fail()
 	}
 	dst.Root = curRoot
 	*termsOut = terms

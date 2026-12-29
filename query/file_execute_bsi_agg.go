@@ -44,18 +44,17 @@ func (p *plan) tryRunFileBSI(e *Exec, snapshot *durable.Snapshot, stats ExecStat
 }
 
 func bsiOrderFlags(dir Direction) (desc, nullsFirst, ok bool) {
-	switch dir {
-	case Asc:
-		return false, false, true
-	case AscNullsFirst:
-		return false, true, true
-	case Desc:
-		return true, true, true
-	case DescNullsLast:
-		return true, false, true
-	default:
+	if dir > DescNullsLast {
 		return false, false, false
 	}
+	return dir.descending(), dir.nullsFirst(), true
+}
+
+func int64OrNullCell(v int64, ok bool) Cell {
+	if !ok {
+		return Cell{kind: TypeNull, raw: nullBytes}
+	}
+	return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(v)}
 }
 
 func (e *Exec) finishBSIEngine(sc *fileBSIScratch, defaultEngine ExplainEngine, stats ExecStats) {
@@ -185,11 +184,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 		case aggCount:
 			cell = Cell{kind: TypeNumber, flag: cellInteger, word: matchCnt}
 		case aggSum:
-			if !sumNN {
-				cell = Cell{kind: TypeNull, raw: nullBytes}
-			} else {
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(sumVal)}
-			}
+			cell = int64OrNullCell(sumVal, sumNN)
 		case aggMin, aggMax:
 			var mv int64
 			var ok bool
@@ -202,11 +197,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 			if err != nil {
 				return true, err
 			}
-			if !ok {
-				cell = Cell{kind: TypeNull, raw: nullBytes}
-			} else {
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(mv)}
-			}
+			cell = int64OrNullCell(mv, ok)
 		}
 		if err := e.Result.admitResultCell(cell); err != nil {
 			return true, err
@@ -417,11 +408,7 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 			case aggCount:
 				cell = Cell{kind: TypeNumber, flag: cellInteger, word: gr.count}
 			case aggSum:
-				if !gr.sumNonNull {
-					cell = Cell{kind: TypeNull, raw: nullBytes}
-				} else {
-					cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(gr.sum)}
-				}
+				cell = int64OrNullCell(gr.sum, gr.sumNonNull)
 			}
 			if err := e.Result.admitResultCell(cell); err != nil {
 				return true, err
@@ -473,12 +460,7 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 		return true, err
 	}
 	for r, ent := range sc.topKOut {
-		var cell Cell
-		if ent.IsNull {
-			cell = Cell{kind: TypeNull, raw: nullBytes}
-		} else {
-			cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(ent.Value)}
-		}
+		cell := int64OrNullCell(ent.Value, !ent.IsNull)
 		if err := e.Result.admitResultCell(cell); err != nil {
 			return true, err
 		}

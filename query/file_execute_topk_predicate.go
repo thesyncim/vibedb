@@ -39,32 +39,30 @@ type rangeBoundVal struct {
 	upperInc bool
 }
 
-func (rb *rangeBoundVal) mergeLower(cand *compiledPredicate, val scalar, inc bool) {
-	if rb.lower == nil {
-		rb.lower, rb.lowerVal, rb.lowerInc = cand, val, inc
+func mergeRangeBound(dst **compiledPredicate, dstVal *scalar, dstInc *bool, cand *compiledPredicate, val scalar, inc, pickHigh, preferInc bool) {
+	if *dst == nil {
+		*dst, *dstVal, *dstInc = cand, val, inc
 		return
 	}
-	if val.kind != rb.lowerVal.kind {
+	if val.kind != dstVal.kind {
 		return
 	}
-	c := compareScalar(val, rb.lowerVal)
-	if c > 0 || (c == 0 && !inc && rb.lowerInc) {
-		rb.lower, rb.lowerVal, rb.lowerInc = cand, val, inc
+	c := compareScalar(val, *dstVal)
+	better := c < 0
+	if pickHigh {
+		better = c > 0
+	}
+	if better || (c == 0 && inc == preferInc && *dstInc != preferInc) {
+		*dst, *dstVal, *dstInc = cand, val, inc
 	}
 }
 
+func (rb *rangeBoundVal) mergeLower(cand *compiledPredicate, val scalar, inc bool) {
+	mergeRangeBound(&rb.lower, &rb.lowerVal, &rb.lowerInc, cand, val, inc, true, false)
+}
+
 func (rb *rangeBoundVal) mergeUpper(cand *compiledPredicate, val scalar, inc bool) {
-	if rb.upper == nil {
-		rb.upper, rb.upperVal, rb.upperInc = cand, val, inc
-		return
-	}
-	if val.kind != rb.upperVal.kind {
-		return
-	}
-	c := compareScalar(val, rb.upperVal)
-	if c < 0 || (c == 0 && !inc && rb.upperInc) {
-		rb.upper, rb.upperVal, rb.upperInc = cand, val, inc
-	}
+	mergeRangeBound(&rb.upper, &rb.upperVal, &rb.upperInc, cand, val, inc, false, false)
 }
 
 func (rb rangeBoundVal) toIndexRange(w *Workspace) (store.IndexRange, bool) {
@@ -137,31 +135,17 @@ func (p *compiledPredicate) collectRangeBoundsVal(
 				return rangeBoundVal{}, false
 			}
 			if hasLo {
-				if krb.lower == nil {
-					hasLo = false
-				} else if orLo == nil {
-					orLo, orLoVal, orLoInc = krb.lower, krb.lowerVal, krb.lowerInc
-				} else if krb.lowerVal.kind != orLoVal.kind {
+				if krb.lower == nil || (orLo != nil && krb.lowerVal.kind != orLoVal.kind) {
 					hasLo = false
 				} else {
-					c := compareScalar(krb.lowerVal, orLoVal)
-					if c < 0 || (c == 0 && krb.lowerInc && !orLoInc) {
-						orLo, orLoVal, orLoInc = krb.lower, krb.lowerVal, krb.lowerInc
-					}
+					mergeRangeBound(&orLo, &orLoVal, &orLoInc, krb.lower, krb.lowerVal, krb.lowerInc, false, true)
 				}
 			}
 			if hasHi {
-				if krb.upper == nil {
-					hasHi = false
-				} else if orHi == nil {
-					orHi, orHiVal, orHiInc = krb.upper, krb.upperVal, krb.upperInc
-				} else if krb.upperVal.kind != orHiVal.kind {
+				if krb.upper == nil || (orHi != nil && krb.upperVal.kind != orHiVal.kind) {
 					hasHi = false
 				} else {
-					c := compareScalar(krb.upperVal, orHiVal)
-					if c > 0 || (c == 0 && krb.upperInc && !orHiInc) {
-						orHi, orHiVal, orHiInc = krb.upper, krb.upperVal, krb.upperInc
-					}
+					mergeRangeBound(&orHi, &orHiVal, &orHiInc, krb.upper, krb.upperVal, krb.upperInc, true, true)
 				}
 			}
 			if !hasLo && !hasHi {
@@ -433,11 +417,7 @@ func (s *fileSmallScan) evalOrderedTopKRow(p *plan, vals []storeio.CompactPointV
 		case storeio.CompactPointNull:
 			s.topKRowSlots[ci] = scalar{kind: kindNull, raw: nullBytes}
 		case storeio.CompactPointBool:
-			if cv.BoolVal {
-				s.topKRowSlots[ci] = scalar{kind: kindBool, bval: true, raw: trueBytes}
-			} else {
-				s.topKRowSlots[ci] = scalar{kind: kindBool, bval: false, raw: falseBytes}
-			}
+			s.topKRowSlots[ci] = compactPointBoolScalar(cv.BoolVal)
 		default:
 			s.topKRowSlots[ci] = scalar{}
 		}
@@ -446,62 +426,38 @@ func (s *fileSmallScan) evalOrderedTopKRow(p *plan, vals []storeio.CompactPointV
 }
 
 func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPointValue) (bool, error) {
-	if err := s.work.cancel.err(); err != nil {
+	row, accepted, err := s.acceptOrderedTopKRow(key, vals)
+	if !accepted || err != nil {
 		return false, err
-	}
-	if s.span != nil && !s.span.kept(key) {
-		return false, nil
 	}
 	p := s.p
-	if !s.evalOrderedTopKRow(p, vals) {
-		return false, s.work.eval.firstError()
-	}
-	if err := s.work.eval.firstError(); err != nil {
-		return false, err
-	}
 	// Copy only accepted output columns into s.topKOutCells/s.topKOutText.
-	row := s.topKOutRows
-	s.topKOutRows++
-	numCols := s.topKOutCols
-	for col := range numCols {
+	for col := range s.topKOutCols {
 		vc := p.columns[col].value
-		if vc < 0 {
-			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNull})
-			continue
-		}
-		if vc < len(s.topKIsConst) && s.topKIsConst[vc] {
-			s.topKOutCells = append(s.topKOutCells, s.topKConst[vc])
-			continue
-		}
-		cv := vals[s.maskValColMap[vc]]
-		switch cv.Kind {
-		case storeio.CompactPointInt64:
-			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNumber, isInt: true, ival: cv.IntVal})
-		case storeio.CompactPointString:
-			start := len(s.topKOutText)
-			s.topKOutText = append(s.topKOutText, cv.Raw...)
-			s.topKOutSpans = append(s.topKOutSpans, maskProjectedSpan{
-				col: col, row: row, start: start, end: len(s.topKOutText), isStr: true,
-			})
-			s.topKOutCells = append(s.topKOutCells, scalar{})
-		case storeio.CompactPointRaw:
-			start := len(s.topKOutText)
-			s.topKOutText = append(s.topKOutText, cv.Raw...)
-			s.topKOutSpans = append(s.topKOutSpans, maskProjectedSpan{
-				col: col, row: row, start: start, end: len(s.topKOutText),
-			})
-			s.topKOutCells = append(s.topKOutCells, scalar{})
-		case storeio.CompactPointNull:
-			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNull, raw: nullBytes})
-		case storeio.CompactPointBool:
-			if cv.BoolVal {
-				s.topKOutCells = append(s.topKOutCells, scalar{kind: kindBool, bval: true, raw: trueBytes})
-			} else {
-				s.topKOutCells = append(s.topKOutCells, scalar{kind: kindBool, bval: false, raw: falseBytes})
-			}
+		var sc scalar
+		switch {
+		case vc < 0:
+			sc = scalar{kind: kindNull}
+		case vc < len(s.topKIsConst) && s.topKIsConst[vc]:
+			sc = s.topKConst[vc]
 		default:
-			s.topKOutCells = append(s.topKOutCells, scalar{})
+			cv := vals[s.maskValColMap[vc]]
+			switch cv.Kind {
+			case storeio.CompactPointInt64:
+				sc = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
+			case storeio.CompactPointString, storeio.CompactPointRaw:
+				start := len(s.topKOutText)
+				s.topKOutText = append(s.topKOutText, cv.Raw...)
+				s.topKOutSpans = append(s.topKOutSpans, maskProjectedSpan{
+					col: col, row: row, start: start, end: len(s.topKOutText), isStr: cv.Kind == storeio.CompactPointString,
+				})
+			case storeio.CompactPointNull:
+				sc = scalar{kind: kindNull, raw: nullBytes}
+			case storeio.CompactPointBool:
+				sc = compactPointBoolScalar(cv.BoolVal)
+			}
 		}
+		s.topKOutCells = append(s.topKOutCells, sc)
 	}
 	return true, nil
 }

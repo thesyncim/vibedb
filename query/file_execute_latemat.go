@@ -126,15 +126,7 @@ func (cp *compiledPath) topLevelKey(sp *lateMatScratchPair) ([]byte, bool) {
 	return sp.copyBytes(key)
 }
 
-func isUnescapedJSONString(s string) bool {
-	for i := range len(s) {
-		c := s[i]
-		if c < 0x20 || c == '"' || c == '\\' {
-			return false
-		}
-	}
-	return true
-}
+func isUnescapedJSONString(s string) bool { return isSimpleUnescapedString(s) }
 
 // compileLateMatWhere translates simple single-table WHERE predicates into
 // storeio.LeafPredicate slices inside sp. It is strictly fail-closed and
@@ -242,7 +234,7 @@ func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.Leaf
 				return false
 			}
 		case kindString:
-			if !isUnescapedJSONString(pred.lit.sval) {
+			if !isSimpleUnescapedString(pred.lit.sval) {
 				return false
 			}
 			raw, ok := sp.copyBytes(pred.lit.sval)
@@ -270,19 +262,13 @@ func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.Leaf
 		if !ok {
 			return false
 		}
-		pat := pred.pattern
-		// Reject escapes or internal wildcards; admit pure 'prefix%' or exact 'literal'.
-		if strings.IndexByte(pat, '\\') >= 0 || strings.IndexByte(pat, '_') >= 0 {
+		pat, op := pred.pattern, storeio.LeafPredEqString
+		if pfx, isPfx := parseStrictLikePrefix(pat); isPfx {
+			pat, op = pfx, storeio.LeafPredPrefixString
+		} else if strings.ContainsAny(pat, "\\%_") {
 			return false
 		}
-		op := storeio.LeafPredEqString
-		if idx := strings.IndexByte(pat, '%'); idx >= 0 {
-			if idx != len(pat)-1 {
-				return false
-			}
-			pat, op = pat[:idx], storeio.LeafPredPrefixString
-		}
-		if !isUnescapedJSONString(pat) {
+		if !isSimpleUnescapedString(pat) {
 			return false
 		}
 		pb, ok := sp.copyBytes(pat)
@@ -298,7 +284,7 @@ func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.Leaf
 		}
 		// Only admit pure string IN-list with unescaped strings (zero allocs via sp.inStrs).
 		for i := range pred.lits {
-			if pred.lits[i].kind != kindString || !isUnescapedJSONString(pred.lits[i].sval) {
+			if pred.lits[i].kind != kindString || !isSimpleUnescapedString(pred.lits[i].sval) {
 				return false
 			}
 			sb, ok := sp.copyBytes(pred.lits[i].sval)
@@ -598,11 +584,7 @@ func (p *plan) tryRunLateMatGroupBy(
 		case aggSum, aggMin, aggMax:
 			for row := range outRows {
 				a := groups[row].Aggs[aggIdx]
-				if !a.HasValue {
-					cells[row] = NullCell()
-				} else {
-					cells[row] = Int64Cell(a.IntVal)
-				}
+				cells[row] = int64OrNullCell(a.IntVal, a.HasValue)
 			}
 			aggIdx++
 		}

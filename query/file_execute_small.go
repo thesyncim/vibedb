@@ -821,13 +821,9 @@ func (p *plan) runFileSmallAgg(
 	opts normalizedFileOptions,
 	stats *ExecStats,
 ) (bool, error) {
-	if len(p.valuePaths)+len(p.numPaths) == 0 {
-		return false, nil
-	}
-	if opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows) {
-		return false, nil
-	}
-	if !validateSmallRawPaths(p) {
+	if len(p.valuePaths)+len(p.numPaths) == 0 ||
+		(opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows)) ||
+		!validateSmallRawPaths(p) {
 		return false, nil
 	}
 	s := e.ensureSmallScan()

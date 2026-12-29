@@ -350,64 +350,42 @@ func (w *fileWorkspace) release() {
 	w.small = nil
 	if w.columnar != nil {
 		w.columnar.release()
-		w.columnar = nil
 	}
+	w.small, w.columnar = nil, nil
 	w.index.Release()
 	w.skipFilter = durable.DataSkippingFilter{}
 	clear(w.skipPredicates[:])
-	w.overflow = nil
-	w.accs = nil
-	w.fileGroups = nil
+	w.overflow, w.accs, w.fileGroups = nil, nil, nil
 	if w.tin != nil {
 		w.tin.release()
 		w.tin = nil
 	}
-	w.tokenFilter = nil
-	w.tokenFilterPath = ""
-	w.tokenFilterNeedle = nil
-	w.orderedFilter = nil
-	w.orderedFilterPath = ""
-	w.orderedFilterOp = 0
-	w.orderedFilterNeedle = 0
-	w.intervalFilter = nil
-	w.intervalFilterPath = ""
-	w.intervalLower = 0
-	w.intervalUpper = 0
-	w.intervalUnbounded = false
-	w.extremaFilter = nil
-	w.extremaFilterPath = ""
+	w.tokenFilter, w.tokenFilterPath, w.tokenFilterNeedle = nil, "", nil
+	w.orderedFilter, w.orderedFilterPath, w.orderedFilterOp, w.orderedFilterNeedle = nil, "", 0, 0
+	w.intervalFilter, w.intervalFilterPath = nil, ""
+	w.intervalLower, w.intervalUpper, w.intervalUnbounded = 0, 0, false
+	w.extremaFilter, w.extremaFilterPath = nil, ""
 	w.workers, w.bound, w.merge = nil, 0, nil
 	w.columns, w.spans = fileColumns{}, nil
 	w.fastGroups.release()
 	w.fastFilter.release()
-	w.vecTopKState = fileVecTopKState{}
-	w.vecTopKSc = vecTopKScratch{}
-	w.vecTopKI64 = nil
-	w.vecTopKIdx = nil
-	w.segments = nil
-	w.arenas = nil
-	w.compact = [2]fileArena{}
-	w.slots = nil
-	w.rows = nil
+	w.vecTopKState, w.vecTopKSc = fileVecTopKState{}, vecTopKScratch{}
+	w.vecTopKI64, w.vecTopKIdx = nil, nil
+	w.segments, w.arenas, w.compact, w.slots = nil, nil, [2]fileArena{}, nil
+	w.rows, w.groupSet, w.mergedGroups = nil, nil, nil
 	w.groupIndex.release()
-	w.groupSet = nil
-	w.mergedGroups = nil
-	w.rowRuns = nil
-	w.groupRuns = nil
-	w.spillFiles = nil
+	w.rowRuns, w.groupRuns, w.spillFiles = nil, nil, nil
 }
 
 func (w *fileWorkspace) tokenEqFilterFor(path string, needle []byte) (*durable.EqFilter, error) {
-	if w.tokenFilter != nil && w.tokenFilterPath == path &&
-		slices.Equal(w.tokenFilterNeedle, needle) {
+	if w.tokenFilter != nil && w.tokenFilterPath == path && slices.Equal(w.tokenFilterNeedle, needle) {
 		return w.tokenFilter, nil
 	}
 	filter, err := durable.NewScalarEqFilter(path, needle)
 	if err != nil {
 		return nil, err
 	}
-	w.tokenFilter = filter
-	w.tokenFilterPath = strings.Clone(path)
+	w.tokenFilter, w.tokenFilterPath = filter, strings.Clone(path)
 	w.tokenFilterNeedle = append(w.tokenFilterNeedle[:0], needle...)
 	return filter, nil
 }
@@ -423,10 +401,8 @@ func (w *fileWorkspace) tokenIntegerOrderFilterFor(
 	if err != nil {
 		return nil, err
 	}
-	w.orderedFilter = filter
-	w.orderedFilterPath = strings.Clone(path)
-	w.orderedFilterNeedle = needle
-	w.orderedFilterOp = op
+	w.orderedFilter, w.orderedFilterPath = filter, strings.Clone(path)
+	w.orderedFilterNeedle, w.orderedFilterOp = needle, op
 	return filter, nil
 }
 
@@ -434,8 +410,7 @@ func (w *fileWorkspace) tokenIntegerIntervalFilterFor(
 	path string, interval durable.IntegerInterval,
 ) (*durable.IntegerIntervalFilter, error) {
 	if w.intervalFilter != nil && w.intervalFilterPath == path &&
-		w.intervalLower == interval.Lower &&
-		w.intervalUpper == interval.Upper &&
+		w.intervalLower == interval.Lower && w.intervalUpper == interval.Upper &&
 		w.intervalUnbounded == interval.UpperUnbounded {
 		return w.intervalFilter, nil
 	}
@@ -443,17 +418,12 @@ func (w *fileWorkspace) tokenIntegerIntervalFilterFor(
 	if err != nil {
 		return nil, err
 	}
-	w.intervalFilter = filter
-	w.intervalFilterPath = strings.Clone(path)
-	w.intervalLower = interval.Lower
-	w.intervalUpper = interval.Upper
-	w.intervalUnbounded = interval.UpperUnbounded
+	w.intervalFilter, w.intervalFilterPath = filter, strings.Clone(path)
+	w.intervalLower, w.intervalUpper, w.intervalUnbounded = interval.Lower, interval.Upper, interval.UpperUnbounded
 	return filter, nil
 }
 
-func (w *fileWorkspace) tokenIntegerExtremaFilterFor(
-	path string,
-) (*durable.IntegerExtremaFilter, error) {
+func (w *fileWorkspace) tokenIntegerExtremaFilterFor(path string) (*durable.IntegerExtremaFilter, error) {
 	if w.extremaFilter != nil && w.extremaFilterPath == path {
 		return w.extremaFilter, nil
 	}
@@ -461,8 +431,7 @@ func (w *fileWorkspace) tokenIntegerExtremaFilterFor(
 	if err != nil {
 		return nil, err
 	}
-	w.extremaFilter = filter
-	w.extremaFilterPath = strings.Clone(path)
+	w.extremaFilter, w.extremaFilterPath = filter, strings.Clone(path)
 	return filter, nil
 }
 
@@ -480,26 +449,22 @@ func (w *fileWorkspace) abort() {
 		w.workers[i].clearBorrowedViews()
 	}
 	for i := range w.slots {
-		resetAggs(w.slots[i].accs)
-		clear(w.slots[i].rows)
-		w.slots[i].rows = w.slots[i].rows[:0]
-		clear(w.slots[i].groups)
-		w.slots[i].groups = w.slots[i].groups[:0]
-		w.slots[i].byKey.reset()
-		w.slots[i].partial = filePartial{}
-		w.slots[i].ready = false
+		sl := &w.slots[i]
+		resetAggs(sl.accs)
+		clear(sl.rows)
+		clear(sl.groups)
+		sl.rows, sl.groups = sl.rows[:0], sl.groups[:0]
+		sl.byKey.reset()
+		sl.partial, sl.ready = filePartial{}, false
 	}
 	clear(w.rows)
-	w.rows = w.rows[:0]
-	w.groupIndex.reset()
 	clear(w.groupSet)
-	w.groupSet = w.groupSet[:0]
 	clear(w.mergedGroups)
-	w.mergedGroups = w.mergedGroups[:0]
 	clear(w.rowRuns)
-	w.rowRuns = w.rowRuns[:0]
 	clear(w.groupRuns)
-	w.groupRuns = w.groupRuns[:0]
+	w.groupIndex.reset()
+	w.rows, w.groupSet, w.mergedGroups = w.rows[:0], w.groupSet[:0], w.mergedGroups[:0]
+	w.rowRuns, w.groupRuns = w.rowRuns[:0], w.groupRuns[:0]
 }
 
 // A fileSlot is the scratch one in-flight batch sequence owns: the scan
