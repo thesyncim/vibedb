@@ -55,26 +55,22 @@ func (d *database) collectionCloseDiscardState(
 // mutation may acknowledge success while either fence is pending: a durable
 // table file is useless if its table-directory entry can disappear, and that
 // directory is useless if the catalog parent can recover without it.
-func (d *database) retryNamespaceFencesLocked() error {
-	if d.catalogFencePending {
-		if err := d.directorySync(filepath.Dir(d.path)); err != nil {
-			return fmt.Errorf(
-				"%w: retry SQL catalog namespace fence: %w",
-				durable.ErrCommitOutcomeUnknown, err,
-			)
-		}
-		d.catalogFencePending = false
+func (d *database) syncFenceLocked(flag *bool, dir, label string) error {
+	if !*flag {
+		return nil
 	}
-	if d.tableDirFencePending {
-		if err := d.directorySync(d.dataDir); err != nil {
-			return fmt.Errorf(
-				"%w: retry SQL table namespace fence: %w",
-				durable.ErrCommitOutcomeUnknown, err,
-			)
-		}
-		d.tableDirFencePending = false
+	if err := d.directorySync(dir); err != nil {
+		return fmt.Errorf("%w: %s: %w", durable.ErrCommitOutcomeUnknown, label, err)
 	}
+	*flag = false
 	return nil
+}
+
+func (d *database) retryNamespaceFencesLocked() error {
+	if err := d.syncFenceLocked(&d.catalogFencePending, filepath.Dir(d.path), "retry SQL catalog namespace fence"); err != nil {
+		return err
+	}
+	return d.syncFenceLocked(&d.tableDirFencePending, d.dataDir, "retry SQL table namespace fence")
 }
 
 // settleDroppedTablesLocked finishes physical retirement after DROP TABLE,
@@ -179,14 +175,10 @@ func (d *database) settleDroppedTablesLocked() error {
 	}
 	if removedAny {
 		d.tableDirFencePending = true
-		if err := d.directorySync(d.dataDir); err != nil {
+		if err := d.syncFenceLocked(&d.tableDirFencePending, d.dataDir, "sync SQL table directory after table retirement"); err != nil {
 			d.retired = remaining
-			return fmt.Errorf(
-				"%w: sync SQL table directory after table retirement: %w",
-				durable.ErrCommitOutcomeUnknown, err,
-			)
+			return err
 		}
-		d.tableDirFencePending = false
 	}
 	// Entries marked removed have crossed both namespace fences and no longer
 	// own a resource. Entries retained above are only the ones waiting on a
@@ -599,6 +591,28 @@ func (d *database) closeCompleted() bool {
 	return done
 }
 
+func (d *database) closeCollectionInto(c *durable.Table, result *error, retryable *bool) bool {
+	if c == nil {
+		return false
+	}
+	closeErr, completed := d.collectionCloseState(c)
+	*result = errors.Join(*result, closeErr)
+	if !completed {
+		*retryable = true
+	}
+	return completed
+}
+
+func closeFileInto[T interface {
+	comparable
+	Close() error
+}](f T, result *error) {
+	var zero T
+	if f != zero {
+		*result = errors.Join(*result, f.Close())
+	}
+}
+
 func (d *database) closeWithPolicy(terminal bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -629,73 +643,32 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	if f, ok := d.jobs.Store.(*dbjob.FileStore); ok {
 		result = errors.Join(result, f.Close())
 	}
-	if err := d.flushHNSWIndexesLocked(); err != nil {
-		result = errors.Join(result, err)
-	}
-	if err := d.flushSidecarIndexesLocked(); err != nil {
-		result = errors.Join(result, err)
-	}
+	result = errors.Join(result, d.flushHNSWIndexesLocked(), d.flushSidecarIndexesLocked())
 	d.closeWASMFuncsLocked()
 	retryable := false
-	if applyTable := d.getReplicatedApplyTable(); applyTable != nil {
-		closeErr, completed := d.collectionCloseState(applyTable)
-		result = errors.Join(result, closeErr)
-		if completed {
-			d.setReplicatedApplyTable(nil)
-		} else {
-			retryable = true
-		}
+	if d.closeCollectionInto(d.getReplicatedApplyTable(), &result, &retryable) {
+		d.setReplicatedApplyTable(nil)
 	}
-	if captureTable := d.getReplicatedCaptureTable(); captureTable != nil {
-		closeErr, completed := d.collectionCloseState(captureTable)
-		result = errors.Join(result, closeErr)
-		if completed {
-			d.setReplicatedCaptureTable(nil)
-		} else {
-			retryable = true
-		}
+	if d.closeCollectionInto(d.getReplicatedCaptureTable(), &result, &retryable) {
+		d.setReplicatedCaptureTable(nil)
 	}
 	replicatedRelations := d.getReplicatedRelations()
 	for i := range replicatedRelations {
-		if replicatedRelations[i].table != nil {
-			closeErr, completed := d.collectionCloseState(replicatedRelations[i].table)
-			result = errors.Join(result, closeErr)
-			if completed {
-				replicatedRelations[i].table = nil
-			} else {
-				retryable = true
-			}
+		if d.closeCollectionInto(replicatedRelations[i].table, &result, &retryable) {
+			replicatedRelations[i].table = nil
 		}
 	}
-	if distTable := d.getDistributedTxnTable(); distTable != nil {
-		closeErr, completed := d.collectionCloseState(distTable)
-		result = errors.Join(result, closeErr)
-		if completed {
-			d.setDistributedTxnTable(nil)
-		} else {
-			retryable = true
-		}
+	if d.closeCollectionInto(d.getDistributedTxnTable(), &result, &retryable) {
+		d.setDistributedTxnTable(nil)
 	}
 	for _, t := range d.tables.all {
-		if t.collection != nil {
-			closeErr, completed := d.collectionCloseState(t.collection)
-			result = errors.Join(result, closeErr)
-			if completed {
-				t.collection = nil
-			} else {
-				retryable = true
-			}
+		if d.closeCollectionInto(t.collection, &result, &retryable) {
+			t.collection = nil
 		}
 	}
 	for i := range d.retired {
-		if d.retired[i].collection != nil {
-			closeErr, completed := d.collectionCloseState(d.retired[i].collection)
-			result = errors.Join(result, closeErr)
-			if completed {
-				d.retired[i].collection = nil
-			} else {
-				retryable = true
-			}
+		if d.closeCollectionInto(d.retired[i].collection, &result, &retryable) {
+			d.retired[i].collection = nil
 		}
 	}
 	if retryable {
@@ -705,48 +678,39 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		// engine teardown is incomplete would violate the table lifecycle.
 		return result
 	}
-	if applyFile := d.getReplicatedApplyFile(); applyFile != nil {
-		result = errors.Join(result, applyFile.Close())
+	if f := d.getReplicatedApplyFile(); f != nil {
+		closeFileInto(f, &result)
 		d.setReplicatedApplyFile(nil)
 	}
-	if captureFile := d.getReplicatedCaptureFile(); captureFile != nil {
-		result = errors.Join(result, captureFile.Close())
+	if f := d.getReplicatedCaptureFile(); f != nil {
+		closeFileInto(f, &result)
 		d.setReplicatedCaptureFile(nil)
 	}
 	for i := range replicatedRelations {
-		if replicatedRelations[i].file != nil {
-			result = errors.Join(result, replicatedRelations[i].file.Close())
-		}
+		closeFileInto(replicatedRelations[i].file, &result)
 	}
 	d.setReplicatedRelations(nil)
-	if distFile := d.getDistributedTxnFile(); distFile != nil {
-		result = errors.Join(result, distFile.Close())
+	if f := d.getDistributedTxnFile(); f != nil {
+		closeFileInto(f, &result)
 		d.setDistributedTxnFile(nil)
 	}
 	for _, t := range d.tables.all {
-		if t.file != nil {
-			result = errors.Join(result, t.file.Close())
-			t.file = nil
-		}
+		closeFileInto(t.file, &result)
+		t.file = nil
 	}
 	if terminal {
 		completed, cleanupErr := d.settleTerminalRetiredLocked()
 		result = errors.Join(result, cleanupErr)
 		if !completed {
 			if result == nil {
-				result = fmt.Errorf(
-					"%w: terminal SQL storage retirement remains incomplete",
-					durable.ErrCommitOutcomeUnknown,
-				)
+				result = fmt.Errorf("%w: terminal SQL storage retirement remains incomplete", durable.ErrCommitOutcomeUnknown)
 			}
 			return result
 		}
 	} else {
 		for i := range d.retired {
-			if d.retired[i].file != nil {
-				result = errors.Join(result, d.retired[i].file.Close())
-				d.retired[i].file = nil
-			}
+			closeFileInto(d.retired[i].file, &result)
+			d.retired[i].file = nil
 		}
 	}
 	if d.txnLog != nil {
@@ -754,8 +718,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		d.txnLog = nil
 	}
 	if d.lockFile != nil {
-		result = errors.Join(result, storeio.UnlockWriter(d.lockFile))
-		result = errors.Join(result, d.lockFile.Close())
+		result = errors.Join(result, storeio.UnlockWriter(d.lockFile), d.lockFile.Close())
 		d.lockFile = nil
 	}
 	d.closeDone = true

@@ -76,9 +76,7 @@ func (t *table) syncIndexMeta() (bool, error) {
 	next := make([]indexMeta, len(infos))
 	for i := range infos {
 		next[i].Name = infos[i].Name
-		next[i].Paths = append(
-			[]string(nil), infos[i].Columns[:infos[i].ColumnCount]...,
-		)
+		next[i].Paths = append([]string(nil), infos[i].Columns[:infos[i].ColumnCount]...)
 		next[i].Unique = infos[i].Unique
 		if infos[i].Kind == store.IndexTin {
 			next[i].Method = indexMethodTin
@@ -107,42 +105,27 @@ func (meta *schemaMeta) compile() (*store.Schema, error) {
 	if meta == nil {
 		return nil, nil
 	}
-	definition := store.SchemaDefinition{
-		Root:   store.SchemaType(meta.Root),
-		Fields: make([]store.SchemaField, len(meta.Fields)),
+	fields := make([]store.SchemaField, len(meta.Fields))
+	for i, f := range meta.Fields {
+		fields[i] = store.SchemaField{Path: f.Path, Types: store.SchemaType(f.Types), Required: f.Required}
 	}
-	for i, field := range meta.Fields {
-		definition.Fields[i] = store.SchemaField{
-			Path: field.Path, Types: store.SchemaType(field.Types),
-			Required: field.Required,
-		}
-	}
-	return store.CompileSchema(definition)
+	return store.CompileSchema(store.SchemaDefinition{Root: store.SchemaType(meta.Root), Fields: fields})
 }
 
 func schemaMetaFrom(schema *store.Schema) *schemaMeta {
 	if schema == nil {
 		return nil
 	}
-	definition := schema.Definition()
-	meta := &schemaMeta{
-		Root:   uint16(definition.Root),
-		Fields: make([]schemaFieldMeta, len(definition.Fields)),
+	def := schema.Definition()
+	fields := make([]schemaFieldMeta, len(def.Fields))
+	for i, f := range def.Fields {
+		fields[i] = schemaFieldMeta{Path: f.Path, Types: uint16(f.Types), Required: f.Required}
 	}
-	for i, field := range definition.Fields {
-		meta.Fields[i] = schemaFieldMeta{
-			Path: field.Path, Types: uint16(field.Types),
-			Required: field.Required,
-		}
-	}
-	return meta
+	return &schemaMeta{Root: uint16(def.Root), Fields: fields}
 }
 
 func validatePrimarySchema(primaryKey string, schema *store.Schema) error {
-	if isSyntheticRowID(primaryKey) {
-		return nil
-	}
-	if schema == nil {
+	if isSyntheticRowID(primaryKey) || schema == nil {
 		// Schema-free JSON tables still have a driver-owned physical primary
 		// key. documentKey validates that the pointer exists and resolves to a
 		// scalar on every mutation; a durable document schema is optional.
@@ -162,9 +145,7 @@ func validatePrimarySchema(primaryKey string, schema *store.Schema) error {
 			return fmt.Errorf("schema path %q is not required", primaryKey)
 		}
 		if field.Types == 0 || field.Types&^scalarTypes != 0 {
-			return fmt.Errorf(
-				"schema path %q has non-scalar type set %s",
-				primaryKey, field.Types)
+			return fmt.Errorf("schema path %q has non-scalar type set %s", primaryKey, field.Types)
 		}
 		return nil
 	}
@@ -188,9 +169,7 @@ func validateCatalogTableName(name string) error {
 	case !utf8.ValidString(name):
 		return errors.New("table name must be valid UTF-8")
 	case len(name) > maxCatalogTableNameBytes:
-		return fmt.Errorf(
-			"table name is %d bytes, maximum is %d",
-			len(name), maxCatalogTableNameBytes)
+		return fmt.Errorf("table name is %d bytes, maximum is %d", len(name), maxCatalogTableNameBytes)
 	default:
 		return nil
 	}
@@ -210,25 +189,16 @@ func validateCatalogViewMeta(name string, meta *viewMeta) error {
 		return fmt.Errorf("vibedb: SQL catalog view %q query is not valid UTF-8", name)
 	}
 	if len(meta.Query) > maxCatalogViewQueryBytes {
-		return fmt.Errorf(
-			"vibedb: SQL catalog view %q query is %d bytes, maximum is %d",
-			name, len(meta.Query), maxCatalogViewQueryBytes,
-		)
+		return fmt.Errorf("vibedb: SQL catalog view %q query is %d bytes, maximum is %d", name, len(meta.Query), maxCatalogViewQueryBytes)
 	}
 	if len(meta.Columns) > maxCatalogViewColumns || len(meta.Outputs) > maxCatalogViewColumns {
-		return fmt.Errorf(
-			"vibedb: SQL catalog view %q exceeds the %d-column bound",
-			name, maxCatalogViewColumns,
-		)
+		return fmt.Errorf("vibedb: SQL catalog view %q exceeds the %d-column bound", name, maxCatalogViewColumns)
 	}
 	if len(meta.Outputs) == 0 {
 		return fmt.Errorf("vibedb: SQL catalog view %q has no outputs", name)
 	}
 	if len(meta.Columns) > len(meta.Outputs) {
-		return fmt.Errorf(
-			"vibedb: SQL catalog view %q has %d aliases for %d outputs",
-			name, len(meta.Columns), len(meta.Outputs),
-		)
+		return fmt.Errorf("vibedb: SQL catalog view %q has %d aliases for %d outputs", name, len(meta.Columns), len(meta.Outputs))
 	}
 	if err := validateCatalogViewNames(name, "column", meta.Columns, false); err != nil {
 		return err
@@ -236,57 +206,67 @@ func validateCatalogViewMeta(name string, meta *viewMeta) error {
 	if err := validateCatalogViewNames(name, "output", meta.Outputs, false); err != nil {
 		return err
 	}
-	if len(meta.ViewDependencies) > maxCatalogViewDependencies ||
-		len(meta.TableDependencies) > maxCatalogViewDependencies {
-		return fmt.Errorf(
-			"vibedb: SQL catalog view %q exceeds the %d-dependency bound",
-			name, maxCatalogViewDependencies,
-		)
+	if len(meta.ViewDependencies) > maxCatalogViewDependencies || len(meta.TableDependencies) > maxCatalogViewDependencies {
+		return fmt.Errorf("vibedb: SQL catalog view %q exceeds the %d-dependency bound", name, maxCatalogViewDependencies)
 	}
-	if err := validateCatalogViewNames(
-		name, "view dependency", meta.ViewDependencies, true,
-	); err != nil {
+	if err := validateCatalogViewNames(name, "view dependency", meta.ViewDependencies, true); err != nil {
 		return err
 	}
-	return validateCatalogViewNames(
-		name, "table dependency", meta.TableDependencies, true,
-	)
+	return validateCatalogViewNames(name, "table dependency", meta.TableDependencies, true)
 }
 
-func validateCatalogViewNames(
-	view string,
-	kind string,
-	names []string,
-	allowView bool,
-) error {
+func validateCatalogViewNames(view, kind string, names []string, allowView bool) error {
 	for i, name := range names {
 		if err := validateCatalogTableName(name); err != nil {
-			return fmt.Errorf(
-				"vibedb: SQL catalog view %q %s %q: %w",
-				view, kind, name, err,
-			)
+			return fmt.Errorf("vibedb: SQL catalog view %q %s %q: %w", view, kind, name, err)
 		}
 		if allowView && name == view {
-			return fmt.Errorf(
-				"vibedb: SQL catalog view %q depends on itself", view,
-			)
+			return fmt.Errorf("vibedb: SQL catalog view %q depends on itself", view)
 		}
 		for previous := 0; previous < i; previous++ {
 			if names[previous] == name {
-				return fmt.Errorf(
-					"vibedb: SQL catalog view %q repeats %s %q",
-					view, kind, name,
-				)
+				return fmt.Errorf("vibedb: SQL catalog view %q repeats %s %q", view, kind, name)
 			}
 		}
 	}
 	return nil
 }
 
+type catalogSizer struct{ size int }
+
+func (s *catalogSizer) add(part int) error {
+	if part < 0 || part > maxCatalogBytes-s.size {
+		s.size = maxCatalogBytes + 1
+		return catalogSizeError(s.size)
+	}
+	s.size += part
+	return nil
+}
+
+func (s *catalogSizer) strs(values []string, perItem int) error {
+	for _, value := range values {
+		if err := s.add(encodedJSONStringBytes(value) + perItem); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *catalogSizer) fields(base int, values ...string) error {
+	total := base
+	for _, v := range values {
+		part := encodedJSONStringBytes(v)
+		if part < 0 || total > maxCatalogBytes-part {
+			s.size = maxCatalogBytes + 1
+			return catalogSizeError(s.size)
+		}
+		total += part
+	}
+	return s.add(total)
+}
+
 // checkCatalogSize computes a conservative upper bound for canonical encoding
-// without allocating. The fixed allowances cover field names, punctuation,
-// booleans/numbers, newlines, and indentation at each structural level;
-// encodedJSONStringBytes conservatively accounts for JSON string escaping.
+// without allocating.
 func checkCatalogSize(catalog catalogFile) error {
 	_, err := catalogSizeUpperBound(catalog)
 	return err
@@ -296,27 +276,19 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	if err := validateCatalogSizePreconditions(catalog); err != nil {
 		return maxCatalogBytes + 1, err
 	}
-	size := 256 + integrityEnvelopeHeaderBytes
-	add := func(part int) bool {
-		if part < 0 || part > maxCatalogBytes-size {
-			size = maxCatalogBytes + 1
-			return false
-		}
-		size += part
-		return true
-	}
-	if err := addCatalogIdentitySize(catalog, add); err != nil {
-		return size, err
+	s := catalogSizer{size: 256 + integrityEnvelopeHeaderBytes}
+	if err := addCatalogIdentitySize(catalog, &s); err != nil {
+		return s.size, err
 	}
 	for name, meta := range catalog.Tables.all {
-		if err := addTableMetaSize(name, meta, add); err != nil {
-			return size, err
+		if err := addTableMetaSize(name, meta, &s); err != nil {
+			return s.size, err
 		}
 	}
-	if err := addCatalogObjectsSize(catalog, add); err != nil {
-		return size, err
+	if err := addCatalogObjectsSize(catalog, &s); err != nil {
+		return s.size, err
 	}
-	return size, nil
+	return s.size, nil
 }
 
 func validateCatalogSizePreconditions(catalog catalogFile) error {
@@ -344,244 +316,218 @@ func validateCatalogSizePreconditions(catalog catalogFile) error {
 	if err := validateReplicatedCatalog(catalog); err != nil {
 		return fmt.Errorf("vibedb: invalid replicated shard store identity: %w", err)
 	}
-	if err := checkCatalogTableCount(catalog.Tables.len()); err != nil {
-		return err
-	}
-	if err := checkCatalogViewCount(catalog.Views.len()); err != nil {
-		return err
-	}
-	if err := checkCatalogPropertyGraphCount(catalog.PropertyGraphs.len()); err != nil {
-		return err
-	}
-	if err := checkCatalogSequenceCount(catalog.Sequences.len()); err != nil {
-		return err
-	}
-	return checkCatalogRoleCount(catalog.Roles.len())
-}
-
-func addCatalogIdentitySize(catalog catalogFile, add func(int) bool) error {
-	shardStore := catalog.getShardStore()
-	shardStoreFence := catalog.getShardStoreFence()
-	replicatedShardStore := catalog.getReplicatedShardStore()
-	replicatedApply := catalog.getReplicatedApply()
-	replicatedChildApply := catalog.getReplicatedChildApply()
-	if shardStore != nil {
-		if !add(encodedJSONStringBytes(string(shardStore.Distribution)) +
-			encodedJSONStringBytes(string(shardStore.Shard)) + 512) {
-			return catalogSizeError(maxCatalogBytes + 1)
+	for _, check := range [...]error{
+		checkCatalogTableCount(catalog.Tables.len()),
+		checkCatalogViewCount(catalog.Views.len()),
+		checkCatalogPropertyGraphCount(catalog.PropertyGraphs.len()),
+		checkCatalogSequenceCount(catalog.Sequences.len()),
+		checkCatalogRoleCount(catalog.Roles.len()),
+	} {
+		if check != nil {
+			return check
 		}
-	}
-	if shardStoreFence != nil && !add(256) {
-		return catalogSizeError(maxCatalogBytes + 1)
-	}
-	if replicatedShardStore != nil {
-		r := replicatedShardStore
-		relationBytes := 0
-		for ordinal := 0; ordinal < int(r.RelationCount); ordinal++ {
-			relation := r.Relations[ordinal]
-			part := encodedJSONStringBytes(relation.Table) +
-				encodedJSONStringBytes(relation.Storage) + 1024
-			if part < 0 || relationBytes > maxCatalogBytes-part {
-				relationBytes = maxCatalogBytes + 1
-				break
-			}
-			relationBytes += part
-		}
-		primaryKeyBytes := 16
-		for _, pk := range r.UserPrimaryKeys {
-			primaryKeyBytes += encodedJSONStringBytes(pk) + 4
-		}
-		if !add(encodedJSONStringBytes(r.Binding.Distribution) +
-			encodedJSONStringBytes(r.Binding.Shard) +
-			encodedJSONStringBytes(r.UserTable) +
-			encodedJSONStringBytes(r.UserStorage) +
-			primaryKeyBytes + relationBytes + 4096) {
-			return catalogSizeError(maxCatalogBytes + 1)
-		}
-	}
-	if replicatedApply != nil && !add(replicatedApply.sizeBound()) {
-		return catalogSizeError(maxCatalogBytes + 1)
-	}
-	if replicatedChildApply != nil && !add(replicatedChildApply.sizeBound()) {
-		return catalogSizeError(maxCatalogBytes + 1)
 	}
 	return nil
 }
 
-func addStringSliceSize(values []string, perItem int, add func(int) bool) bool {
-	for _, value := range values {
-		if !add(encodedJSONStringBytes(value) + perItem) {
-			return false
+func addCatalogIdentitySize(catalog catalogFile, s *catalogSizer) error {
+	if ss := catalog.getShardStore(); ss != nil {
+		if err := s.fields(512, string(ss.Distribution), string(ss.Shard)); err != nil {
+			return err
 		}
 	}
-	return true
+	if catalog.getShardStoreFence() != nil {
+		if err := s.add(256); err != nil {
+			return err
+		}
+	}
+	if r := catalog.getReplicatedShardStore(); r != nil {
+		if err := s.fields(4096+16, r.Binding.Distribution, r.Binding.Shard, r.UserTable, r.UserStorage); err != nil {
+			return err
+		}
+		if err := s.strs(r.UserPrimaryKeys, 4); err != nil {
+			return err
+		}
+		for ordinal := 0; ordinal < int(r.RelationCount); ordinal++ {
+			rel := r.Relations[ordinal]
+			if err := s.fields(1024, rel.Table, rel.Storage); err != nil {
+				return err
+			}
+		}
+	}
+	if apply := catalog.getReplicatedApply(); apply != nil {
+		if err := s.add(apply.sizeBound()); err != nil {
+			return err
+		}
+	}
+	if child := catalog.getReplicatedChildApply(); child != nil {
+		if err := s.add(child.sizeBound()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func addTableMetaSize(name string, meta *tableMeta, add func(int) bool) error {
-	if !add(encodedJSONStringBytes(name) + catalogTableOverhead) {
-		return catalogSizeError(maxCatalogBytes + 1)
+func addTableMetaSize(name string, meta *tableMeta, s *catalogSizer) error {
+	if err := s.fields(catalogTableOverhead, name); err != nil || meta == nil {
+		return err
 	}
-	if meta == nil {
-		return nil
-	}
-	if !add(encodedJSONStringBytes(meta.PrimaryKey)) ||
-		!add(encodedJSONStringBytes(meta.Storage)+32) {
-		return catalogSizeError(maxCatalogBytes + 1)
+	if err := s.fields(32, meta.PrimaryKey, meta.Storage); err != nil {
+		return err
 	}
 	if meta.Schema != nil {
-		if !add(256) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.add(256); err != nil {
+			return err
 		}
 		for i := range meta.Schema.Fields {
 			f := &meta.Schema.Fields[i]
-			part := encodedJSONStringBytes(f.Path) + encodedJSONStringBytes(f.DefaultSQL) +
-				encodedJSONStringBytes(f.Identity) + encodedJSONStringBytes(f.IdentitySequence) +
-				encodedJSONStringBytes(f.GeneratedExpr) + encodedJSONStringBytes(f.SQLType) + 256
-			if !add(part) {
-				return catalogSizeError(maxCatalogBytes + 1)
+			if err := s.fields(256, f.Path, f.DefaultSQL, f.Identity, f.IdentitySequence, f.GeneratedExpr, f.SQLType); err != nil {
+				return err
 			}
 		}
 	}
 	for i := range meta.Indexes {
-		index := &meta.Indexes[i]
-		part := encodedJSONStringBytes(index.Name) + 256
-		if index.Unique {
-			part += len(`,"unique":true`)
+		idx := &meta.Indexes[i]
+		extra := 256
+		if idx.Unique {
+			extra += len(`,"unique":true`)
 		}
-		if index.Method != "" {
-			part += len(`,"method":""`) + len(index.Method)
+		if idx.Method != "" {
+			extra += len(`,"method":""`) + len(idx.Method)
 		}
-		if !add(part) || !addStringSliceSize(index.Paths, 64, add) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(extra, idx.Name); err != nil {
+			return err
+		}
+		if err := s.strs(idx.Paths, 64); err != nil {
+			return err
 		}
 	}
 	for _, tr := range meta.Triggers {
-		if !add(encodedJSONStringBytes(tr.Name) + encodedJSONStringBytes(tr.Function) + encodedJSONStringBytes(tr.Predicate) + encodedJSONStringBytes(tr.Message) + encodedJSONStringBytes(tr.Body) + 64) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(64, tr.Name, tr.Function, tr.Predicate, tr.Message, tr.Body); err != nil {
+			return err
 		}
 	}
-	if !addStringSliceSize(meta.Checks, 32, add) || !addStringSliceSize(meta.CheckNames, 32, add) {
-		return catalogSizeError(maxCatalogBytes + 1)
+	if err := s.strs(meta.Checks, 32); err != nil {
+		return err
+	}
+	if err := s.strs(meta.CheckNames, 32); err != nil {
+		return err
 	}
 	for i := range meta.ForeignKeys {
 		fk := &meta.ForeignKeys[i]
-		part := encodedJSONStringBytes(fk.Name) +
-			encodedJSONStringBytes(fk.RefTable) +
-			encodedJSONStringBytes(fk.OnDelete) +
-			encodedJSONStringBytes(fk.OnUpdate) + 256
-		if !add(part) || !addStringSliceSize(fk.Columns, 32, add) || !addStringSliceSize(fk.RefColumns, 32, add) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(256, fk.Name, fk.RefTable, fk.OnDelete, fk.OnUpdate); err != nil {
+			return err
+		}
+		if err := s.strs(fk.Columns, 32); err != nil {
+			return err
+		}
+		if err := s.strs(fk.RefColumns, 32); err != nil {
+			return err
 		}
 	}
 	if mv := meta.MaterializedView; mv != nil {
-		if !add(encodedJSONStringBytes(mv.Query)+256) ||
-			!addStringSliceSize(mv.Columns, 32, add) ||
-			!addStringSliceSize(mv.Outputs, 32, add) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(256, mv.Query); err != nil {
+			return err
+		}
+		if err := s.strs(mv.Columns, 32); err != nil {
+			return err
+		}
+		if err := s.strs(mv.Outputs, 32); err != nil {
+			return err
 		}
 	}
 	if st := meta.Stats; st != nil {
-		if !add(256) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.add(256); err != nil {
+			return err
 		}
 		for i := range st.Columns {
 			col := &st.Columns[i]
-			part := encodedJSONStringBytes(col.Name) +
-				encodedJSONStringBytes(col.MinJSON) +
-				encodedJSONStringBytes(col.MaxJSON) + 256
-			if !add(part) {
-				return catalogSizeError(maxCatalogBytes + 1)
+			if err := s.fields(256, col.Name, col.MinJSON, col.MaxJSON); err != nil {
+				return err
 			}
 		}
 	}
 	if p := meta.Partitioning; p != nil {
-		part := encodedJSONStringBytes(p.KeyColumn) +
-			encodedJSONStringBytes(p.KeyType) +
-			encodedJSONStringBytes(p.DefaultChild) +
-			encodedJSONStringBytes(p.Parent) + 256
-		for _, s := range p.ClusterBy {
-			part += encodedJSONStringBytes(s) + 8
+		if err := s.fields(256, p.KeyColumn, p.KeyType, p.DefaultChild, p.Parent); err != nil {
+			return err
 		}
-		for _, s := range p.SkipColumns {
-			part += encodedJSONStringBytes(s) + 8
+		if err := s.strs(p.ClusterBy, 8); err != nil {
+			return err
 		}
-		if !add(part) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.strs(p.SkipColumns, 8); err != nil {
+			return err
 		}
 		for i := range p.Children {
 			ch := &p.Children[i]
-			cpart := encodedJSONStringBytes(ch.Name) +
-				encodedJSONStringBytes(ch.Lower) +
-				encodedJSONStringBytes(ch.Upper) + 128
-			if !add(cpart) {
-				return catalogSizeError(maxCatalogBytes + 1)
+			if err := s.fields(128, ch.Name, ch.Lower, ch.Upper); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-func addCatalogObjectsSize(catalog catalogFile, add func(int) bool) error {
+func addCatalogObjectsSize(catalog catalogFile, s *catalogSizer) error {
 	for name, meta := range catalog.Views.all {
-		if !add(encodedJSONStringBytes(name) + 512) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(512, name); err != nil {
+			return err
 		}
 		if meta == nil {
 			continue
 		}
-		if !add(encodedJSONStringBytes(meta.Query)+256) ||
-			!addStringSliceSize(meta.Columns, 32, add) ||
-			!addStringSliceSize(meta.Outputs, 32, add) ||
-			!addStringSliceSize(meta.ViewDependencies, 32, add) ||
-			!addStringSliceSize(meta.TableDependencies, 32, add) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(256, meta.Query); err != nil {
+			return err
+		}
+		for _, list := range [...][]string{meta.Columns, meta.Outputs, meta.ViewDependencies, meta.TableDependencies} {
+			if err := s.strs(list, 32); err != nil {
+				return err
+			}
 		}
 	}
 	for name, meta := range catalog.PropertyGraphs.all {
-		if !add(encodedJSONStringBytes(name) + 256) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(256, name); err != nil {
+			return err
 		}
 		if meta == nil {
 			continue
 		}
-		part := encodedJSONStringBytes(meta.Vertices) + encodedJSONStringBytes(meta.Edges) +
-			encodedJSONStringBytes(meta.VertexKey) + encodedJSONStringBytes(meta.EdgeKey) +
-			encodedJSONStringBytes(meta.Source) + encodedJSONStringBytes(meta.Target) +
-			encodedJSONStringBytes(meta.EdgeAlias) + encodedJSONStringBytes(meta.EdgeWhere) + 256
-		if !add(part) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(256, meta.Vertices, meta.Edges, meta.VertexKey, meta.EdgeKey, meta.Source, meta.Target, meta.EdgeAlias, meta.EdgeWhere); err != nil {
+			return err
 		}
 	}
-	if !add(settingsCatalogSizeBound(catalog.Settings)) {
-		return catalogSizeError(maxCatalogBytes + 1)
+	if err := s.add(settingsCatalogSizeBound(catalog.Settings)); err != nil {
+		return err
 	}
 	for name, meta := range catalog.Sequences.all {
-		if !add(encodedJSONStringBytes(name) + 512) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(512, name); err != nil {
+			return err
 		}
-		if meta != nil && !add(encodedJSONStringBytes(meta.OwnerTable)+encodedJSONStringBytes(meta.OwnerColumn)+256) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if meta != nil {
+			if err := s.fields(256, meta.OwnerTable, meta.OwnerColumn); err != nil {
+				return err
+			}
 		}
 	}
 	for name, meta := range catalog.Roles.all {
-		if !add(encodedJSONStringBytes(name) + 512) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(512, name); err != nil {
+			return err
 		}
-		if meta == nil {
-			continue
-		}
-		if !add(encodedJSONStringBytes(meta.PasswordHash)+encodedJSONStringBytes(meta.ValidUntil)) ||
-			!addStringSliceSize(meta.InRoles, 32, add) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if meta != nil {
+			if err := s.fields(0, meta.PasswordHash, meta.ValidUntil); err != nil {
+				return err
+			}
+			if err := s.strs(meta.InRoles, 32); err != nil {
+				return err
+			}
 		}
 	}
 	for role, tableGrants := range catalog.Grants.all {
-		if !add(encodedJSONStringBytes(role) + 64) {
-			return catalogSizeError(maxCatalogBytes + 1)
+		if err := s.fields(64, role); err != nil {
+			return err
 		}
 		for tbl := range tableGrants.all {
-			if !add(encodedJSONStringBytes(tbl) + 32) {
-				return catalogSizeError(maxCatalogBytes + 1)
+			if err := s.fields(32, tbl); err != nil {
+				return err
 			}
 		}
 	}
@@ -604,27 +550,21 @@ func checkCatalogBound(count, maximum int, sentinel error, kind string) error {
 	return fmt.Errorf("%w: catalog has %d %s, maximum is %d", sentinel, count, kind, maximum)
 }
 
-func checkCatalogRoleCount(roles int) error {
-	return checkCatalogBound(roles, maxCatalogRoles, ErrTooManyRoles, "roles")
+func checkCatalogRoleCount(n int) error {
+	return checkCatalogBound(n, maxCatalogRoles, ErrTooManyRoles, "roles")
 }
-
-func checkCatalogSequenceCount(sequences int) error {
-	return checkCatalogBound(sequences, maxCatalogSequences, ErrTooManySequences, "sequences")
+func checkCatalogSequenceCount(n int) error {
+	return checkCatalogBound(n, maxCatalogSequences, ErrTooManySequences, "sequences")
 }
-
-func checkCatalogTableCount(tables int) error {
-	return checkCatalogBound(tables, maxCatalogTables, ErrTooManyTables, "tables")
+func checkCatalogTableCount(n int) error {
+	return checkCatalogBound(n, maxCatalogTables, ErrTooManyTables, "tables")
 }
-
-func checkCatalogViewCount(views int) error {
-	return checkCatalogBound(views, maxCatalogViews, ErrTooManyViews, "views")
+func checkCatalogViewCount(n int) error {
+	return checkCatalogBound(n, maxCatalogViews, ErrTooManyViews, "views")
 }
 
 func catalogSizeError(estimated int) error {
-	return fmt.Errorf(
-		"%w: prospective encoded upper bound exceeds %d bytes (at least %d)",
-		ErrCatalogTooLarge, maxCatalogBytes, estimated,
-	)
+	return fmt.Errorf("%w: prospective encoded upper bound exceeds %d bytes (at least %d)", ErrCatalogTooLarge, maxCatalogBytes, estimated)
 }
 
 func encodedJSONStringBytes(value string) int {
@@ -634,12 +574,9 @@ func encodedJSONStringBytes(value string) int {
 		switch {
 		case r == utf8.RuneError && width == 1:
 			size += 6 // canonical encoding replaces invalid UTF-8 with \ufffd
-		case r == '"' || r == '\\':
+		case r == '"' || r == '\\' || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
 			size += 2
-		case r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
-			size += 2
-		case r < 0x20 || r == '<' || r == '>' || r == '&' ||
-			r == '\u2028' || r == '\u2029':
+		case r < 0x20 || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
 			size += 6
 		default:
 			size += width

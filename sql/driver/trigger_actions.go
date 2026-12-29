@@ -384,6 +384,14 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 	args, slots := r.trigger.args, r.trigger.slots
 	defer clear(args)
 	defer clear(slots)
+	r.trigger.images, err = fillTriggerArgs(cur, args, slots, r.trigger.images, "trigger INSERT requires scalar NEW fields")
+	if err != nil {
+		return nil, err
+	}
+	return doc, emit(c.action.insert, fn.InsertSQL, args)
+}
+
+func fillTriggerArgs(cur query.Cursor, args []any, slots []triggerSlot, images []byte, errMsg string) ([]byte, error) {
 	for i := range args {
 		cell := cur.Cell(i)
 		slot := &slots[i]
@@ -392,6 +400,11 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 			if n, ok := cell.Int64(); ok {
 				slot.integer = n
 				args[i] = &slot.integer
+			} else if images != nil {
+				start := len(images)
+				images = cell.AppendJSON(images)
+				slot.number = query.Number(byteview.String(images[start:]))
+				args[i] = &slot.number
 			} else {
 				slot.number = query.Number(byteview.String(cell.JSON()))
 				args[i] = &slot.number
@@ -404,10 +417,10 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 		case query.TypeNull:
 			args[i] = nil
 		default:
-			return nil, &wasmFuncError{"0A000", "trigger INSERT requires scalar NEW fields"}
+			return images, &wasmFuncError{"0A000", errMsg}
 		}
 	}
-	return doc, emit(c.action.insert, fn.InsertSQL, args)
+	return images, nil
 }
 func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, after bool, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
 	if !m.hasTriggerActions() {
@@ -523,7 +536,11 @@ func (r *compiledStmtRunner) bindTriggerImages(doc, old []byte, paired bool) {
 	r.rawSrc.Bind(b)
 }
 
+func escapeTriggerPointer(column string) string {
+	return "/" + strings.ReplaceAll(strings.ReplaceAll(column, "~", "~0"), "/", "~1")
+}
+
 func triggerRewritesKey(column, pk string, keys []string) bool {
-	path := "/" + strings.ReplaceAll(strings.ReplaceAll(column, "~", "~0"), "/", "~1")
+	path := escapeTriggerPointer(column)
 	return pk == path || slices.Contains(keys, path)
 }

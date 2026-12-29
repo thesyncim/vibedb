@@ -4,7 +4,6 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // The catalog owns only immutable metadata and the compiled runner pool.
@@ -140,31 +139,9 @@ func (r *transitionQueryRows) emit(c *compiledCheckConstraint, emit triggerEmitt
 	defer clear(t.args)
 	defer clear(t.slots)
 	for cur.Next() {
-		t.images = t.images[:0]
-		for i := range t.args {
-			cell := cur.Cell(i)
-			slot := &t.slots[i]
-			switch cell.Kind() {
-			case query.TypeNumber:
-				if v, ok := cell.Int64(); ok {
-					slot.integer = v
-					t.args[i] = &slot.integer
-				} else {
-					start := len(t.images)
-					t.images = cell.AppendJSON(t.images)
-					slot.number = query.Number(byteview.String(t.images[start:]))
-					t.args[i] = &slot.number
-				}
-			case query.TypeBool:
-				t.args[i], _ = cell.Bool()
-			case query.TypeString:
-				slot.text, _ = cell.Text()
-				t.args[i] = &slot.text
-			case query.TypeNull:
-				t.args[i] = nil
-			default:
-				return &wasmFuncError{"0A000", "transition query requires scalar output columns"}
-			}
+		t.images, err = fillTriggerArgs(cur, t.args, t.slots, t.images[:0], "transition query requires scalar output columns")
+		if err != nil {
+			return err
 		}
 		if err := emit(a.insert, a.fn.InsertSQL, t.args); err != nil {
 			return err

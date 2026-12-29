@@ -167,29 +167,26 @@ func preflightCatalogJSON(data []byte) error {
 	return nil
 }
 
+func appendOptCatalogMap[T any](
+	w vibejson.TrustedAppender, key string, values *nameTable[*T],
+	appendValue func(vibejson.TrustedAppender, *T) vibejson.TrustedAppender,
+) vibejson.TrustedAppender {
+	if values.len() == 0 {
+		return w
+	}
+	return appendCatalogMap(w.RawUnchecked(key), values, appendValue)
+}
+
 func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	catalog := catalogFile(*c)
 	w = w.RawUnchecked(`{"version":`).Int(int64(catalog.Version)).RawUnchecked(`,"tables":`)
 	w = appendCatalogMap(w, catalog.Tables, appendTableMeta)
-	if catalog.Views.len() != 0 {
-		w = w.RawUnchecked(`,"views":`)
-		w = appendCatalogMap(w, catalog.Views, appendViewMeta)
-	}
-	if catalog.PropertyGraphs.len() != 0 {
-		w = w.RawUnchecked(`,"property_graphs":`)
-		w = appendCatalogMap(w, catalog.PropertyGraphs, appendPropertyGraphMeta)
-	}
-	if catalog.Sequences.len() != 0 {
-		w = w.RawUnchecked(`,"sequences":`)
-		w = appendCatalogMap(w, catalog.Sequences, appendSequenceMeta)
-	}
-	if catalog.Roles.len() != 0 {
-		w = w.RawUnchecked(`,"roles":`)
-		w = appendCatalogMap(w, catalog.Roles, appendRoleMeta)
-	}
+	w = appendOptCatalogMap(w, `,"views":`, catalog.Views, appendViewMeta)
+	w = appendOptCatalogMap(w, `,"property_graphs":`, catalog.PropertyGraphs, appendPropertyGraphMeta)
+	w = appendOptCatalogMap(w, `,"sequences":`, catalog.Sequences, appendSequenceMeta)
+	w = appendOptCatalogMap(w, `,"roles":`, catalog.Roles, appendRoleMeta)
 	if catalog.Grants.len() != 0 {
-		w = w.RawUnchecked(`,"grants":`)
-		w = appendCatalogGrants(w, catalog.Grants)
+		w = appendCatalogGrants(w.RawUnchecked(`,"grants":`), catalog.Grants)
 	}
 	if cat := (*catalogFile)(c); cat.hasAnyClusterMetadata() {
 		if codec := currentClusterCodec(); codec != nil {
@@ -277,70 +274,8 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 			err = decodeCatalogMap(c, &decoded.Tables, "tables", "table", checkCatalogTableCount)
 		case 2:
 			err = decodeCatalogMap(c, &decoded.Views, "views", "view", checkCatalogViewCount)
-		case 3:
-			if codec := currentClusterCodec(); codec != nil {
-				err = codec.DecodeCatalogExtension(c, clusterExtShardStore, catalogHost{c: &decoded})
-			} else {
-				var identity ShardStoreIdentity
-				err = checkReplicatedValueByteBound(c, maxShardStoreIdentityJSONBytes, "vibedb: shard store identity exceeds its byte bound")
-				if err == nil {
-					err = decodeShardStoreIdentityVibe(c, &identity)
-				}
-				if err == nil {
-					encoded := shardStoreIdentityVibe(identity)
-					decoded.shardStoreRaw, err = vibejson.Marshal(&encoded)
-				}
-			}
-		case 4:
-			if codec := currentClusterCodec(); codec != nil {
-				err = codec.DecodeCatalogExtension(c, clusterExtShardStoreFence, catalogHost{c: &decoded})
-			} else {
-				var fence ShardStoreFence
-				err = checkReplicatedValueByteBound(c, maxShardStoreFenceJSONBytes, "vibedb: shard store fence exceeds its byte bound")
-				if err == nil {
-					err = decodeShardStoreFenceVibe(c, &fence)
-				}
-				if err == nil {
-					encoded := shardStoreFenceVibe(fence)
-					decoded.shardStoreFenceRaw, err = vibejson.Marshal(&encoded)
-				}
-			}
-		case 5:
-			if codec := currentClusterCodec(); codec != nil {
-				err = codec.DecodeCatalogExtension(c, clusterExtReplicatedShardStore, catalogHost{c: &decoded})
-			} else {
-				var identity ReplicatedShardStoreIdentity
-				err = checkReplicatedValueByteBound(c, maxReplicatedStoreJSONBytes, "vibedb: replicated shard store identity exceeds its byte bound")
-				if err == nil {
-					err = decodeReplicatedStoreIdentityVibe(c, &identity)
-				}
-				if err == nil {
-					encoded := replicatedStoreIdentityVibe{identity: identity}
-					decoded.replicatedShardStoreRaw, err = vibejson.Marshal(&encoded)
-				}
-			}
-		case 6:
-			if codec := currentClusterCodec(); codec != nil {
-				err = codec.DecodeCatalogExtension(c, clusterExtReplicatedApply, catalogHost{c: &decoded})
-			} else {
-				var meta replicatedApplyMeta
-				err = decodeReplicatedApplyMetaVibe(c, &meta)
-				if err == nil {
-					encoded := replicatedApplyMetaVibe{meta: meta}
-					decoded.replicatedApplyRaw, err = vibejson.Marshal(&encoded)
-				}
-			}
-		case 7:
-			if codec := currentClusterCodec(); codec != nil {
-				err = codec.DecodeCatalogExtension(c, clusterExtReplicatedChildApply, catalogHost{c: &decoded})
-			} else {
-				var meta replicatedApplyMeta
-				err = decodeReplicatedApplyMetaVibe(c, &meta)
-				if err == nil {
-					encoded := replicatedApplyMetaVibe{meta: meta}
-					decoded.replicatedChildApplyRaw, err = vibejson.Marshal(&encoded)
-				}
-			}
+		case 3, 4, 5, 6, 7:
+			err = decodeCatalogClusterExtension(c, &decoded, index)
 		case 8:
 			err = decodeCatalogMap(c, &decoded.Sequences, "sequences", "sequence", checkCatalogSequenceCount)
 		case 9:
@@ -384,6 +319,61 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 	}
 	*dst = decoded
 	return nil
+}
+
+func decodeCatalogClusterExtension(c *vibejson.DecodeCursor, decoded *catalogFile, index int) error {
+	if codec := currentClusterCodec(); codec != nil {
+		exts := [...]string{
+			clusterExtShardStore,
+			clusterExtShardStoreFence,
+			clusterExtReplicatedShardStore,
+			clusterExtReplicatedApply,
+			clusterExtReplicatedChildApply,
+		}
+		return codec.DecodeCatalogExtension(c, exts[index-3], catalogHost{c: decoded})
+	}
+	var err error
+	switch index {
+	case 3:
+		var v ShardStoreIdentity
+		if err = checkReplicatedValueByteBound(c, maxShardStoreIdentityJSONBytes, "vibedb: shard store identity exceeds its byte bound"); err == nil {
+			err = decodeShardStoreIdentityVibe(c, &v)
+		}
+		if err == nil {
+			enc := shardStoreIdentityVibe(v)
+			decoded.shardStoreRaw, err = vibejson.Marshal(&enc)
+		}
+	case 4:
+		var v ShardStoreFence
+		if err = checkReplicatedValueByteBound(c, maxShardStoreFenceJSONBytes, "vibedb: shard store fence exceeds its byte bound"); err == nil {
+			err = decodeShardStoreFenceVibe(c, &v)
+		}
+		if err == nil {
+			enc := shardStoreFenceVibe(v)
+			decoded.shardStoreFenceRaw, err = vibejson.Marshal(&enc)
+		}
+	case 5:
+		var v ReplicatedShardStoreIdentity
+		if err = checkReplicatedValueByteBound(c, maxReplicatedStoreJSONBytes, "vibedb: replicated shard store identity exceeds its byte bound"); err == nil {
+			err = decodeReplicatedStoreIdentityVibe(c, &v)
+		}
+		if err == nil {
+			enc := replicatedStoreIdentityVibe{identity: v}
+			decoded.replicatedShardStoreRaw, err = vibejson.Marshal(&enc)
+		}
+	case 6, 7:
+		var v replicatedApplyMeta
+		if err = decodeReplicatedApplyMetaVibe(c, &v); err == nil {
+			enc := replicatedApplyMetaVibe{meta: v}
+			raw, merr := vibejson.Marshal(&enc)
+			if index == 6 {
+				decoded.replicatedApplyRaw, err = raw, merr
+			} else {
+				decoded.replicatedChildApplyRaw, err = raw, merr
+			}
+		}
+	}
+	return err
 }
 
 func appendCatalogClusterMetadata(w vibejson.TrustedAppender, catalog *catalogFile) vibejson.TrustedAppender {

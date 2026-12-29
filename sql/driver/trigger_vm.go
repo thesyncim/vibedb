@@ -68,7 +68,8 @@ type triggerVMFrame struct {
 
 func (f *triggerVMFrame) ExecMutation(ctx context.Context, i int, locals []sqlfunc.Value) error {
 	op := f.owner.fn.VM.Inserts[i]
-	if f.owner.inserts[i] == nil {
+	ins := f.owner.inserts[i]
+	if ins == nil {
 		plan, ok := f.tx.(*localTriggerPlan)
 		if !ok || plan == nil || plan.owner == nil || plan.owner.conn == nil {
 			return errors.New("trigger EXECUTE requires transaction")
@@ -82,18 +83,7 @@ func (f *triggerVMFrame) ExecMutation(ctx context.Context, i int, locals []sqlfu
 			if err := d.bind(ctx, &call, &f.owner.dynamicProc, i, locals, nil); err != nil {
 				return err
 			}
-			target := f.owner.fn.VM.Program.IntoTargets(i)
-			var err error
-			if target.Count == 0 {
-				err = call.ExecStep(ctx, d.step, d.args)
-			} else {
-				columns, rows, qerr := call.QueryStep(ctx, d.step, d.args, 0)
-				if qerr != nil {
-					err = qerr
-				} else if rows != nil {
-					err = fetchProcedureRow(target, locals, columns, rows)
-				}
-			}
+			err := execProcedureStep(ctx, &call, d.step, f.owner.fn.VM.Program.IntoTargets(i), d.args, locals)
 			return d.finish(err, call.ReusePlans())
 		}
 		step, err := call.PrepareStep(ctx, op.Text, len(op.Order), false)
@@ -118,7 +108,7 @@ func (f *triggerVMFrame) ExecMutation(ctx context.Context, i int, locals []sqlfu
 	if err := f.fillArgs(op.Order, locals, args); err != nil {
 		return err
 	}
-	return f.emit(f.owner.inserts[i], op.Text, args)
+	return f.emit(ins, op.Text, args)
 }
 
 func (f *triggerVMFrame) fillArgs(order []int, locals []sqlfunc.Value, args []any) error {
@@ -159,30 +149,9 @@ func (a *triggerProgram) runVM(s *triggerScratch, cur query.Cursor, dst, doc []b
 	defer clear(f.values)
 	defer f.scratch.ReleaseFrame()
 	for i := range f.values {
-		c := cur.Cell(i)
-		switch c.Kind() {
-		case query.TypeNull:
-		case query.TypeNumber:
-			if n, ok := c.Int64(); ok {
-				f.values[i] = sqlfunc.Int64Value(n)
-				continue
-			}
-			raw := byteview.String(c.JSON())
-			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				f.values[i] = sqlfunc.Int64Value(n)
-			} else if f64, err := strconv.ParseFloat(raw, 64); err == nil {
-				f.values[i] = sqlfunc.Float64Value(f64)
-			} else {
-				return nil, err
-			}
-		case query.TypeString:
-			v, _ := c.TextBytes()
-			f.values[i] = sqlfunc.TextValue(v)
-		case query.TypeBool:
-			v, _ := c.Bool()
-			f.values[i] = sqlfunc.BoolValue(v)
-		default:
-			return nil, errors.New("trigger variables must be scalar")
+		var err error
+		if f.values[i], err = cellToSQLFuncValue(cur.Cell(i), false, ""); err != nil {
+			return nil, err
 		}
 	}
 	ctx := context.Background()
@@ -200,22 +169,13 @@ func (a *triggerProgram) runVM(s *triggerScratch, cur query.Cursor, dst, doc []b
 			conn = plan.owner.conn
 			outer, conn.triggerFrame = conn.triggerFrame, f
 		}
+		var v sqlfunc.Value
+		var err error
 		if fn.RewriteColumn == "" {
-			err := fn.VM.Program.EvalProcedure(ctx, f.values, &f.scratch, f)
-			if f.dynamic != nil {
-				_ = f.dynamic.Close()
-			}
-			if conn != nil {
-				conn.triggerFrame = outer
-			}
-			if err != nil || f.duplicate != nil && cap(f.duplicate.message) > 4096 {
-				f.duplicate = nil
-			}
-			f.emit = nil
-			f.tx = nil
-			return doc, err
+			err = fn.VM.Program.EvalProcedure(ctx, f.values, &f.scratch, f)
+		} else {
+			v, err = fn.VM.Program.EvalProcedureInto(ctx, f.values, &f.scratch, f)
 		}
-		v, err := fn.VM.Program.EvalProcedureInto(ctx, f.values, &f.scratch, f)
 		if f.dynamic != nil {
 			_ = f.dynamic.Close()
 		}
@@ -224,8 +184,13 @@ func (a *triggerProgram) runVM(s *triggerScratch, cur query.Cursor, dst, doc []b
 		}
 		f.emit = nil
 		f.tx = nil
-		if err != nil {
+		if err != nil || f.duplicate != nil && cap(f.duplicate.message) > 4096 {
 			f.duplicate = nil
+		}
+		if fn.RewriteColumn == "" {
+			return doc, err
+		}
+		if err != nil {
 			return nil, err
 		}
 		return patchTriggerVMRewrite(s, dst, doc, fn.RewriteColumn, v, maxBytes)

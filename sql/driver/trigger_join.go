@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
@@ -21,7 +20,7 @@ func compileTransitionPair(fn *sqlfunc.Trigger, t TriggerInfo) (*transitionPair,
 	if !t.Transition || !t.After || !t.Statement || t.Events != uint8(ast.TriggerUpdate) || !fn.ReturnNull || fn.Transition != "old" || fn.Join.Right != "new" || fn.BindTransition(true) != t.Body {
 		return nil, nil, ErrReplicatedShardStoreProfile
 	}
-	path := "/" + strings.ReplaceAll(strings.ReplaceAll(fn.Join.Key, "~", "~0"), "/", "~1")
+	path := escapeTriggerPointer(fn.Join.Key)
 	ptr, err := vibejson.CompilePointer(path)
 	if err != nil {
 		return nil, nil, err
@@ -29,7 +28,7 @@ func compileTransitionPair(fn *sqlfunc.Trigger, t TriggerInfo) (*transitionPair,
 	other := ptr
 	if fn.Join.RightKey != fn.Join.Key {
 		path = ""
-		other, err = vibejson.CompilePointer("/" + strings.ReplaceAll(strings.ReplaceAll(fn.Join.RightKey, "~", "~0"), "/", "~1"))
+		other, err = vibejson.CompilePointer(escapeTriggerPointer(fn.Join.RightKey))
 		if err != nil {
 			return nil, nil, err
 		}

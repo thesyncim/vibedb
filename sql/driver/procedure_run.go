@@ -202,11 +202,14 @@ func (r *ProcedureRun[S]) ExecMutation(ctx context.Context, index int, locals []
 }
 
 func (r *ProcedureRun[S]) run(ctx context.Context, index int, step S, args []any, locals []sqlfunc.Value) error {
-	target := r.Def.block.IntoTargets(index)
+	return execProcedureStep(ctx, r.Host, step, r.Def.block.IntoTargets(index), args, locals)
+}
+
+func execProcedureStep[S any](ctx context.Context, host ProcedureHost[S], step S, target sqlfunc.IntoTargets, args []any, locals []sqlfunc.Value) error {
 	if target.Count == 0 && target.Cursor == 0 {
-		return r.Host.ExecStep(ctx, step, args)
+		return host.ExecStep(ctx, step, args)
 	}
-	columns, rows, err := r.Host.QueryStep(ctx, step, args, target.Cursor)
+	columns, rows, err := host.QueryStep(ctx, step, args, target.Cursor)
 	if err != nil || rows == nil {
 		return err
 	}
