@@ -345,6 +345,9 @@ func (c *Table) primaryStateValue(
 	if c.journalID != ([16]byte{}) {
 		root.JournalID = c.journalID
 	}
+	if wm := c.effectiveTxnWatermark(storeio.TxnWatermark{}); wm != (storeio.TxnWatermark{}) {
+		root.TxnWatermark = advanceTxnWatermark(root.TxnWatermark, wm)
+	}
 	return fileStoreState{root: root, fileEnd: tx.FileEnd(), freeHead: freeHead}, nil
 }
 

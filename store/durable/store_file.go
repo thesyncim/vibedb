@@ -298,6 +298,14 @@ type tableJournalState struct {
 	// records through the ordinary mutation path: those records are already
 	// durable, and the recycle that follows replay discards them regardless.
 	journalReplaying bool
+	// replayTxnWatermark carries the active committed kind-4 decision identity
+	// while replayRecoveryJournalResolvedPolicyLocked applies it, so any
+	// subsequent checkpoint retains the same durable watermark proof.
+	replayTxnWatermark storeio.TxnWatermark
+	// txnWatermark tracks the highest committed multi-table transaction decision
+	// published on this table under c.writer, including zero-alloc packed-cut
+	// overlay publications whose in-memory fileStoreState is not replaced.
+	txnWatermark storeio.TxnWatermark
 	// journalBypass is set by DeferSyncs and cleared by ResumeSyncs, both under
 	// c.writer. While it is set the journal-backed synchronous lane appends no
 	// recovery record and reserves no journal room; see journalBypassed.

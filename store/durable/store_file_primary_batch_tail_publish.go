@@ -20,6 +20,10 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 	nextRoot.Generation = staged.generation
 	nextRoot.NextLogicalID = stage.nextLogicalID
 	nextRoot.DocumentCount = stage.nextDocumentCount
+	if wm := c.effectiveTxnWatermark(staged.txnWatermark); wm != (storeio.TxnWatermark{}) {
+		c.txnWatermark = wm
+		nextRoot.TxnWatermark = advanceTxnWatermark(nextRoot.TxnWatermark, wm)
+	}
 	nextState := c.nextFileState(nextRoot, stage.nextFileEnd, state.freeHead)
 	lineage := stage.nextLineage
 	lineage.source.volatileRef = storeio.PageRef{}

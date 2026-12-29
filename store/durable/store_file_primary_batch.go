@@ -147,6 +147,7 @@ type stagedPrimaryBatch struct {
 	preparedOverlay primaryUnifiedOverlayBatchPrepared
 	overlayCount    uint64
 	tailSplit       *primaryTailSplitStage
+	txnWatermark    storeio.TxnWatermark
 	syncOverlay     bool
 	held            heldWrite
 	columnarCut     bool

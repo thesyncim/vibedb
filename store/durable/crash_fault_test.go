@@ -745,41 +745,29 @@ func TestCrashFaultMultiTableApplyTableWrites(t *testing.T) {
 	var scenarios atomic.Int64
 	checkDBImage := func(label string, files map[string][]byte) {
 		scenarios.Add(1)
-		run := func(tb *testing.T) {
-			snapDir := materializeSnapshot(tb, dirSnapshot{name: label, files: files})
-			_, panicked := runCrashNoPanic(func() error {
-				rdb, err := OpenDatabase(snapDir, DatabaseOptions{Options: opts})
-				if err != nil {
-					return err
-				}
-				defer func() { _ = rdb.Close() }()
-				got, err := readMultiModel(rdb)
-				if err != nil {
-					return err
-				}
-				for _, want := range legalModels {
-					if multiModelEqual(got, want) {
-						return nil
-					}
-				}
-				tb.Errorf("%s: SILENT CORRUPTION / TORN MULTI-TABLE COMMIT got=%#v (matches no atomic snapshot)",
-					label, got)
-				return nil
-			})
-			if panicked != nil {
-				tb.Fatalf("%s: PANIC: %v", label, panicked)
+		snapDir := materializeSnapshot(t, dirSnapshot{name: label, files: files})
+		_, panicked := runCrashNoPanic(func() error {
+			rdb, err := OpenDatabase(snapDir, DatabaseOptions{Options: opts})
+			if err != nil {
+				return err
 			}
-		}
-		if label == "tx2-partial-checkpoint/marker-flip/3@1578" {
-			t.Run(label, func(st *testing.T) {
-				if os.Getenv("VIBEDB_CRASH_STRICT_TXN_MARKER") == "" {
-					st.Skip("tracked for fail-closed participant txn watermark fix (W61-04); set VIBEDB_CRASH_STRICT_TXN_MARKER=1 to reproduce")
+			defer func() { _ = rdb.Close() }()
+			got, err := readMultiModel(rdb)
+			if err != nil {
+				return err
+			}
+			for _, want := range legalModels {
+				if multiModelEqual(got, want) {
+					return nil
 				}
-				run(st)
-			})
-			return
+			}
+			t.Errorf("%s: SILENT CORRUPTION / TORN MULTI-TABLE COMMIT got=%#v (matches no atomic snapshot)",
+				label, got)
+			return nil
+		})
+		if panicked != nil {
+			t.Fatalf("%s: PANIC: %v", label, panicked)
 		}
-		run(t)
 	}
 
 	for idx, s := range history {
@@ -998,48 +986,36 @@ func TestCrashFaultSeededRandomizedMatrix(t *testing.T) {
 
 		label := fmt.Sprintf("trial=%d snap=%s target=%s fault=%s", trial, curr.name, target, faultKind)
 		scenarios.Add(1)
-		run := func(tb *testing.T) {
-			snapDir := materializeSnapshot(tb, dirSnapshot{name: label, files: mutated})
-			_, panicked := runCrashNoPanic(func() error {
-				rdb, err := OpenDatabase(snapDir, DatabaseOptions{Options: opts})
+		snapDir := materializeSnapshot(t, dirSnapshot{name: label, files: mutated})
+		_, panicked := runCrashNoPanic(func() error {
+			rdb, err := OpenDatabase(snapDir, DatabaseOptions{Options: opts})
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rdb.Close() }()
+			got := map[string]map[string]string{"a": {}, "b": {}}
+			for _, name := range []string{"a", "b"} {
+				tbl, ok := rdb.Table(name)
+				if !ok {
+					t.Fatalf("%s: missing table %s", label, name)
+				}
+				m, err := readTableModel(t, tbl)
 				if err != nil {
 					return err
 				}
-				defer func() { _ = rdb.Close() }()
-				got := map[string]map[string]string{"a": {}, "b": {}}
-				for _, name := range []string{"a", "b"} {
-					tbl, ok := rdb.Table(name)
-					if !ok {
-						tb.Fatalf("%s: missing table %s", label, name)
-					}
-					m, err := readTableModel(tb, tbl)
-					if err != nil {
-						return err
-					}
-					got[name] = m
-				}
-				for _, want := range legal {
-					if multiModelEqual(got, want) {
-						return nil
-					}
-				}
-				tb.Errorf("%s: SILENT CORRUPTION / TORN MULTI-TABLE STATE got=%#v", label, got)
-				return nil
-			})
-			if panicked != nil {
-				tb.Fatalf("%s: PANIC: %v", label, panicked)
+				got[name] = m
 			}
-		}
-		if trial == 34 && curr.name == "s5" && target == txnMarkerFilename && faultKind == "revert-prev" {
-			t.Run(label, func(st *testing.T) {
-				if os.Getenv("VIBEDB_CRASH_STRICT_TXN_MARKER") == "" {
-					st.Skip("tracked for fail-closed participant txn watermark fix (W61-04); set VIBEDB_CRASH_STRICT_TXN_MARKER=1 to reproduce")
+			for _, want := range legal {
+				if multiModelEqual(got, want) {
+					return nil
 				}
-				run(st)
-			})
-			continue
+			}
+			t.Errorf("%s: SILENT CORRUPTION / TORN MULTI-TABLE STATE got=%#v", label, got)
+			return nil
+		})
+		if panicked != nil {
+			t.Fatalf("%s: PANIC: %v", label, panicked)
 		}
-		run(t)
 	}
 
 	t.Logf("TestCrashFaultSeededRandomizedMatrix scenarios=%d", scenarios.Load())

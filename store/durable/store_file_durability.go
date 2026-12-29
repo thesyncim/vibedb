@@ -119,6 +119,9 @@ func (c *Table) nextFileState(
 }
 
 func (c *Table) initializeFileState(state *fileStoreState) {
+	if state != nil {
+		c.txnWatermark = state.root.TxnWatermark
+	}
 	c.state.Store(state)
 	c.durableState.Store(state)
 	c.visibleState.Store(state)

@@ -536,7 +536,15 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			}
 			// Committed: apply like an atomic one-generation batch.
 			// Consumed-on-decode already counted this record.
-			return applyAtomicBatch(rec, false)
+			prevWatermark := c.replayTxnWatermark
+			c.replayTxnWatermark = storeio.TxnWatermark{
+				MarkerID: rec.Conditional.MarkerID,
+				Epoch:    rec.Conditional.MarkerEpoch,
+				TxnID:    rec.Conditional.TxnID,
+			}
+			batchErr := applyAtomicBatch(rec, false)
+			c.replayTxnWatermark = prevWatermark
+			return batchErr
 		}
 		if rec.Generation <= rootGeneration && !replayCoveredAtomicSuffix {
 			if rec.Kind == storeio.RecoveryRecordKindBatch {

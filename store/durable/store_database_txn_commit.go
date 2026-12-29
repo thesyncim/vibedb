@@ -170,6 +170,11 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	// Publish is infallible by construction: every fallible prepare completed
 	// and the decision is durable. Acquire every gate in snapshot order, flip,
 	// then release gates and writers LIFO.
+	watermark := storeio.TxnWatermark{
+		MarkerID: header.MarkerID,
+		Epoch:    header.Epoch,
+		TxnID:    txnID,
+	}
 	for i := range order {
 		c := order[i].Table
 		c.snapshotGate.Lock()
@@ -177,6 +182,7 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	for i := range order {
 		c := order[i].Table
 		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
+		staged[i].txnWatermark = watermark
 		c.publishPrimaryBatchGateHeld(staged[i])
 		staged[i].live = false
 	}
