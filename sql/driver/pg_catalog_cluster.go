@@ -156,19 +156,8 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 		}
 		if meta.isMaterializedView() && len(cols) == 0 {
 			for _, outName := range meta.MaterializedView.Outputs {
-				escaped := strings.ReplaceAll(strings.ReplaceAll(outName, "~", "~0"), "/", "~1")
-				ptr := "/" + escaped
-				if !seenPtr.AddString(ptr) {
-					continue
-				}
-				attnum := int64(len(cols) + 1)
-				cols = append(cols, pgCatalogColSnap{
-					attnum:  attnum,
-					name:    outName,
-					pointer: ptr,
-					pgType:  pgBuiltinTypes[18], // jsonb
-				})
-				colByPtr.PutString(ptr, attnum)
+				ptr := string(appendUpdateColumnPointer(nil, outName))
+				cols = appendPGCatalogJSONBCol(cols, colByPtr, &seenPtr, outName, ptr, false)
 			}
 		}
 		snap.tables = append(snap.tables, buildPGCatalogTableSnap(

@@ -181,18 +181,7 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 	// Stage batch columns into chunked column-major slabs (reusing pooled chunk
 	// backing arrays when available), canonicalizing typed text/bytes columns
 	// immediately so invalid inputs fail in WriteBatch.
-	var chunk copySlabChunk
-	if nSpare := len(s.spareChunks); nSpare > 0 {
-		chunk = s.spareChunks[nSpare-1]
-		s.spareChunks = s.spareChunks[:nSpare-1]
-		if cap(chunk.cols) < holes {
-			chunk.cols = make([]copySlabColChunk, holes)
-		} else {
-			chunk.cols = chunk.cols[:holes]
-		}
-	} else {
-		chunk.cols = make([]copySlabColChunk, holes)
-	}
+	chunk := s.borrowChunk(holes)
 	chunk.rows = rows
 	estDocFixed := 1
 	for h := range holes {
@@ -261,61 +250,10 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 		}
 	}
 
-	// Enforce MaxDocumentBytes using fast conservative upper bounds per column,
-	// avoiding redundant float64/int64 formatting on the hot path. Exact lengths
-	// are computed only when a row approaches MaxDocumentBytes.
-	if s.limits.MaxDocumentBytes > 0 {
-		for r := range rows {
-			docLen := estDocFixed
-			for h := range holes {
-				col := &chunk.cols[h]
-				if col.nullCount > 0 && isNullBit(col.nulls, r) {
-					docLen += 4
-					continue
-				}
-				switch col.kind {
-				case CopyColumnInt64:
-					docLen += 20
-				case CopyColumnFloat64:
-					docLen += 24
-				case CopyColumnBool:
-					docLen += 5
-				case CopyColumnBytes:
-					docLen += int(col.offsets[r+1] - col.offsets[r])
-				}
-			}
-			if docLen <= s.limits.MaxDocumentBytes {
-				continue
-			}
-			exactLen := estDocFixed
-			for h := range holes {
-				col := &chunk.cols[h]
-				if col.nullCount > 0 && isNullBit(col.nulls, r) {
-					exactLen += 4
-					continue
-				}
-				switch col.kind {
-				case CopyColumnInt64:
-					exactLen += len(strconv.AppendInt(s.numBuf[:0], col.ints[r], 10))
-				case CopyColumnFloat64:
-					s.valBuf, _ = appendStoredFloat(s.valBuf[:0], col.floats[r])
-					exactLen += len(s.valBuf)
-				case CopyColumnBool:
-					if col.bools[r] {
-						exactLen += 4
-					} else {
-						exactLen += 5
-					}
-				case CopyColumnBytes:
-					exactLen += int(col.offsets[r+1] - col.offsets[r])
-				}
-			}
-			if exactLen > s.limits.MaxDocumentBytes {
-				s.spareChunks = append(s.spareChunks, chunk)
-				rollback()
-				return durable.ErrDocumentTooLarge
-			}
-		}
+	if err := s.checkBatchDocumentSizes(&chunk, rows, holes, estDocFixed); err != nil {
+		s.spareChunks = append(s.spareChunks, chunk)
+		rollback()
+		return err
 	}
 
 	s.chunks = append(s.chunks, chunk)
@@ -325,6 +263,78 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 		s.uniformChunks = false
 	}
 	s.rows += rows
+	return nil
+}
+
+func (s *txCopyBulkSlab) borrowChunk(holes int) copySlabChunk {
+	if nSpare := len(s.spareChunks); nSpare > 0 {
+		chunk := s.spareChunks[nSpare-1]
+		s.spareChunks = s.spareChunks[:nSpare-1]
+		if cap(chunk.cols) < holes {
+			chunk.cols = make([]copySlabColChunk, holes)
+		} else {
+			chunk.cols = chunk.cols[:holes]
+		}
+		return chunk
+	}
+	return copySlabChunk{cols: make([]copySlabColChunk, holes)}
+}
+
+// checkBatchDocumentSizes enforces MaxDocumentBytes using fast conservative
+// upper bounds per column, computing exact lengths only near the limit.
+func (s *txCopyBulkSlab) checkBatchDocumentSizes(chunk *copySlabChunk, rows, holes, estDocFixed int) error {
+	if s.limits.MaxDocumentBytes <= 0 {
+		return nil
+	}
+	for r := range rows {
+		docLen := estDocFixed
+		for h := range holes {
+			col := &chunk.cols[h]
+			if col.nullCount > 0 && isNullBit(col.nulls, r) {
+				docLen += 4
+				continue
+			}
+			switch col.kind {
+			case CopyColumnInt64:
+				docLen += 20
+			case CopyColumnFloat64:
+				docLen += 24
+			case CopyColumnBool:
+				docLen += 5
+			case CopyColumnBytes:
+				docLen += int(col.offsets[r+1] - col.offsets[r])
+			}
+		}
+		if docLen <= s.limits.MaxDocumentBytes {
+			continue
+		}
+		exactLen := estDocFixed
+		for h := range holes {
+			col := &chunk.cols[h]
+			if col.nullCount > 0 && isNullBit(col.nulls, r) {
+				exactLen += 4
+				continue
+			}
+			switch col.kind {
+			case CopyColumnInt64:
+				exactLen += len(strconv.AppendInt(s.numBuf[:0], col.ints[r], 10))
+			case CopyColumnFloat64:
+				s.valBuf, _ = appendStoredFloat(s.valBuf[:0], col.floats[r])
+				exactLen += len(s.valBuf)
+			case CopyColumnBool:
+				if col.bools[r] {
+					exactLen += 4
+				} else {
+					exactLen += 5
+				}
+			case CopyColumnBytes:
+				exactLen += int(col.offsets[r+1] - col.offsets[r])
+			}
+		}
+		if exactLen > s.limits.MaxDocumentBytes {
+			return durable.ErrDocumentTooLarge
+		}
+	}
 	return nil
 }
 
@@ -547,137 +557,152 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 	return &durable.CopyTypedIngestSource{
 		QuotedKeys: s.quotedKeys,
 		RowCount:   s.rows,
-		KeyAt: func(dst []byte, absRow int) []byte {
-			idx := absRow
-			if !s.allAsc {
-				idx = int(s.order[absRow])
-			}
-			return orderedkey.AppendInt64Ascending(dst, s.pkInts[idx])
-		},
-		Window: func(rowStart, maxCount int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn {
-			dst = slices.Grow(dst[:0], holes)[:holes]
-			if s.allAsc {
-				ci, off := s.locateRow(rowStart)
-				if off+maxCount <= s.chunks[ci].rows {
-					ch := &s.chunks[ci]
-					aligned := off&63 == 0
-					if !aligned {
-						aligned = true
-						for h := range holes {
-							if ch.cols[h].nullCount > 0 {
-								aligned = false
-								break
-							}
-						}
-					}
-					if aligned {
-						for h := range holes {
-							dst[h] = ch.cols[h].toStoreioColumn(off, maxCount)
-						}
-						return dst
-					}
-				}
-			}
-			// Gather cross-chunk or out-of-order window into reusable winScratch.
-			words := colview.NullBitmapWords(maxCount)
-			for h := range holes {
-				w := &s.winScratch[h]
-				w.kind = s.chunks[0].cols[h].kind
-				if cap(w.nulls) < words {
-					w.nulls = make([]uint64, words)
-				} else {
-					w.nulls = w.nulls[:words]
-				}
-				clear(w.nulls)
-				w.nullCount = 0
-				switch w.kind {
-				case CopyColumnInt64:
-					w.ints = slices.Grow(w.ints[:0], maxCount)[:maxCount]
-				case CopyColumnFloat64:
-					w.floats = slices.Grow(w.floats[:0], maxCount)[:maxCount]
-				case CopyColumnBool:
-					w.bools = slices.Grow(w.bools[:0], maxCount)[:maxCount]
-				case CopyColumnBytes:
-					w.data = w.data[:0]
-					w.offsets = slices.Grow(w.offsets[:0], maxCount+1)[:1]
-					w.offsets[0] = 0
-				}
-			}
-			// Fast bulk segment copy across chunk boundaries when monotonic ascending.
-			if s.allAsc {
-				ci, off := s.locateRow(rowStart)
-				copied := 0
-				for copied < maxCount {
-					ch := &s.chunks[ci]
-					take := min(ch.rows-off, maxCount-copied)
-					for h := range holes {
-						src := &ch.cols[h]
-						w := &s.winScratch[h]
-						if src.nullCount > 0 {
-							for j := range take {
-								if isNullBit(src.nulls, off+j) {
-									setNullBit(w.nulls, copied+j)
-									w.nullCount++
-								}
-							}
-						}
-						switch w.kind {
-						case CopyColumnInt64:
-							copy(w.ints[copied:copied+take], src.ints[off:off+take])
-						case CopyColumnFloat64:
-							copy(w.floats[copied:copied+take], src.floats[off:off+take])
-						case CopyColumnBool:
-							copy(w.bools[copied:copied+take], src.bools[off:off+take])
-						case CopyColumnBytes:
-							baseOff := src.offsets[off]
-							endOff := src.offsets[off+take]
-							dstBase := uint32(len(w.data))
-							w.data = append(w.data, src.data[baseOff:endOff]...)
-							for j := range take {
-								w.offsets = append(w.offsets, dstBase+(src.offsets[off+j+1]-baseOff))
-							}
-						}
-					}
-					copied += take
-					ci++
-					off = 0
-				}
-			} else {
-				for i := range maxCount {
-					logical := int(s.order[rowStart+i])
-					ci, off := s.locateRow(logical)
-					ch := &s.chunks[ci]
-					for h := range holes {
-						src := &ch.cols[h]
-						w := &s.winScratch[h]
-						if src.nullCount > 0 && isNullBit(src.nulls, off) {
-							setNullBit(w.nulls, i)
-							w.nullCount++
-							if w.kind == CopyColumnBytes {
-								w.offsets = append(w.offsets, uint32(len(w.data)))
-							}
-							continue
-						}
-						switch w.kind {
-						case CopyColumnInt64:
-							w.ints[i] = src.ints[off]
-						case CopyColumnFloat64:
-							w.floats[i] = src.floats[off]
-						case CopyColumnBool:
-							w.bools[i] = src.bools[off]
-						case CopyColumnBytes:
-							w.data = append(w.data, src.data[src.offsets[off]:src.offsets[off+1]]...)
-							w.offsets = append(w.offsets, uint32(len(w.data)))
-						}
-					}
-				}
-			}
-			for h := range holes {
-				dst[h] = s.winScratch[h].toStoreioColumn(0, maxCount)
-			}
-			return dst
-		},
+		KeyAt:      s.keyAt,
+		Window:     s.window,
 	}, nil
+}
+
+func (s *txCopyBulkSlab) keyAt(dst []byte, absRow int) []byte {
+	idx := absRow
+	if !s.allAsc {
+		idx = int(s.order[absRow])
+	}
+	return orderedkey.AppendInt64Ascending(dst, s.pkInts[idx])
+}
+
+func (s *txCopyBulkSlab) window(rowStart, maxCount int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn {
+	holes := len(s.emitted)
+	dst = slices.Grow(dst[:0], holes)[:holes]
+	if s.allAsc {
+		ci, off := s.locateRow(rowStart)
+		if off+maxCount <= s.chunks[ci].rows {
+			ch := &s.chunks[ci]
+			aligned := off&63 == 0
+			if !aligned {
+				aligned = true
+				for h := range holes {
+					if ch.cols[h].nullCount > 0 {
+						aligned = false
+						break
+					}
+				}
+			}
+			if aligned {
+				for h := range holes {
+					dst[h] = ch.cols[h].toStoreioColumn(off, maxCount)
+				}
+				return dst
+			}
+		}
+	}
+	s.resetWindowScratch(holes, maxCount)
+	if s.allAsc {
+		s.copyWindowAscending(rowStart, maxCount, holes)
+	} else {
+		s.copyWindowScattered(rowStart, maxCount, holes)
+	}
+	for h := range holes {
+		dst[h] = s.winScratch[h].toStoreioColumn(0, maxCount)
+	}
+	return dst
+}
+
+func (s *txCopyBulkSlab) resetWindowScratch(holes, maxCount int) {
+	words := colview.NullBitmapWords(maxCount)
+	for h := range holes {
+		w := &s.winScratch[h]
+		w.kind = s.chunks[0].cols[h].kind
+		if cap(w.nulls) < words {
+			w.nulls = make([]uint64, words)
+		} else {
+			w.nulls = w.nulls[:words]
+		}
+		clear(w.nulls)
+		w.nullCount = 0
+		switch w.kind {
+		case CopyColumnInt64:
+			w.ints = slices.Grow(w.ints[:0], maxCount)[:maxCount]
+		case CopyColumnFloat64:
+			w.floats = slices.Grow(w.floats[:0], maxCount)[:maxCount]
+		case CopyColumnBool:
+			w.bools = slices.Grow(w.bools[:0], maxCount)[:maxCount]
+		case CopyColumnBytes:
+			w.data = w.data[:0]
+			w.offsets = slices.Grow(w.offsets[:0], maxCount+1)[:1]
+			w.offsets[0] = 0
+		}
+	}
+}
+
+func (s *txCopyBulkSlab) copyWindowAscending(rowStart, maxCount, holes int) {
+	ci, off := s.locateRow(rowStart)
+	copied := 0
+	for copied < maxCount {
+		ch := &s.chunks[ci]
+		take := min(ch.rows-off, maxCount-copied)
+		for h := range holes {
+			src := &ch.cols[h]
+			w := &s.winScratch[h]
+			if src.nullCount > 0 {
+				for j := range take {
+					if isNullBit(src.nulls, off+j) {
+						setNullBit(w.nulls, copied+j)
+						w.nullCount++
+					}
+				}
+			}
+			switch w.kind {
+			case CopyColumnInt64:
+				copy(w.ints[copied:copied+take], src.ints[off:off+take])
+			case CopyColumnFloat64:
+				copy(w.floats[copied:copied+take], src.floats[off:off+take])
+			case CopyColumnBool:
+				copy(w.bools[copied:copied+take], src.bools[off:off+take])
+			case CopyColumnBytes:
+				baseOff := src.offsets[off]
+				endOff := src.offsets[off+take]
+				dstBase := uint32(len(w.data))
+				w.data = append(w.data, src.data[baseOff:endOff]...)
+				for j := range take {
+					w.offsets = append(w.offsets, dstBase+(src.offsets[off+j+1]-baseOff))
+				}
+			}
+		}
+		copied += take
+		ci++
+		off = 0
+	}
+}
+
+func (s *txCopyBulkSlab) copyWindowScattered(rowStart, maxCount, holes int) {
+	for i := range maxCount {
+		logical := int(s.order[rowStart+i])
+		ci, off := s.locateRow(logical)
+		ch := &s.chunks[ci]
+		for h := range holes {
+			src := &ch.cols[h]
+			w := &s.winScratch[h]
+			if src.nullCount > 0 && isNullBit(src.nulls, off) {
+				setNullBit(w.nulls, i)
+				w.nullCount++
+				if w.kind == CopyColumnBytes {
+					w.offsets = append(w.offsets, uint32(len(w.data)))
+				}
+				continue
+			}
+			switch w.kind {
+			case CopyColumnInt64:
+				w.ints[i] = src.ints[off]
+			case CopyColumnFloat64:
+				w.floats[i] = src.floats[off]
+			case CopyColumnBool:
+				w.bools[i] = src.bools[off]
+			case CopyColumnBytes:
+				w.data = append(w.data, src.data[src.offsets[off]:src.offsets[off+1]]...)
+				w.offsets = append(w.offsets, uint32(len(w.data)))
+			}
+		}
+	}
 }
 
 func (c *copySlabColChunk) toStoreioColumn(off, n int) storeio.TypedIngestColumn {

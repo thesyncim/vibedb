@@ -298,17 +298,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, false, err
 	}
-	var pkKind CopyColumnKind
-	switch pk.schemaTyp {
-	case store.SchemaInteger:
-		pkKind = CopyColumnInt64
-	case store.SchemaNumber, store.SchemaInteger | store.SchemaNumber:
-		pkKind = CopyColumnFloat64
-	case store.SchemaBool:
-		pkKind = CopyColumnBool
-	default:
-		pkKind = CopyColumnBytes
-	}
+	pkKind := copyColumnKindForSchema(pk.schemaTyp)
 	nowTime := time.Now().UTC()
 	if clk := c.exprEnv().Clock; clk.Statement != 0 {
 		nowTime = time.Unix(0, clk.Statement).UTC()
@@ -349,6 +339,19 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		w.docArena = make([]byte, 0, 4096*96)
 	}
 	return w, true, nil
+}
+
+func copyColumnKindForSchema(st store.SchemaType) CopyColumnKind {
+	switch st {
+	case store.SchemaInteger:
+		return CopyColumnInt64
+	case store.SchemaNumber, store.SchemaInteger | store.SchemaNumber:
+		return CopyColumnFloat64
+	case store.SchemaBool:
+		return CopyColumnBool
+	default:
+		return CopyColumnBytes
+	}
 }
 
 func (s *Session) beginTempCopy(ctx context.Context, tbl *tempTable, name string, cols []string) (*CopyBulkWriter, bool, error) {

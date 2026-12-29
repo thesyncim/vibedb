@@ -6,7 +6,9 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -32,7 +34,7 @@ func (t *table) columnarFKProbe(fk foreignKeyMeta, parent [][]byte) (string, int
 
 func (p *fkMutationPlan) scanColumnarFKChildren(
 	ctx context.Context, childName string, t *table, snap *durable.Snapshot,
-	fk foreignKeyMeta, parent [][]byte, matches func([]byte) (bool, error),
+	fk foreignKeyMeta, parent [][]byte, childPtrs []vibejson.CompiledPointer, targetTuple []byte,
 	existsOnly bool, matched *[]fkMatchedRow,
 ) error {
 	needKey := !existsOnly || p.tableEditsLen(childName) > 0 || p.txPendingCount(childName) > 0
@@ -51,6 +53,8 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 	buf := columnarJournalBuffers.Get()
 	defer columnarJournalBuffers.Put(buf)
 	doc := buf[:0]
+	var rawBuf [store.MaxIndexColumns][]byte
+	var tupleBuf [128]byte
 	return snap.ScanColumnarInto(nil, batch, func(b *columnbatch.Batch) error {
 		idx := -1
 		if name != "" {
@@ -74,7 +78,7 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 				}
 			}
 			doc = appendColumnarBatchRowJSON(doc[:0], b, row)
-			ok, err := matches(doc)
+			ok, err := fkDocMatchesTuple(doc, childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return err
 			}

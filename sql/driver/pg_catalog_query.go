@@ -132,15 +132,9 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 	// into the same in-memory store.Database outside db.mu.RLock, checking
 	// cancellation periodically and enforcing the IntermediateBytes budget.
 	if len(physicalDeps) > 0 {
-		budgetLimit := s.conn.exec.Options.IntermediateBytes
-		switch {
-		case budgetLimit < -1:
-			return nil, fmt.Errorf(
-				"query: IntermediateBytes must be -1, zero, or positive, got %d",
-				budgetLimit,
-			)
-		case budgetLimit == 0:
-			budgetLimit = query.DefaultIntermediateBytes
+		budgetLimit, err := normalizeIntermediateBudget(s.conn.exec.Options.IntermediateBytes)
+		if err != nil {
+			return nil, err
 		}
 		cancelFlag := s.conn.exec.Options.Cancel
 		var materializedBytes int64
@@ -195,10 +189,8 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 						if err := checkRow(len(key), len(doc)); err != nil {
 							return err
 						}
-						if _, err := col.Put(key, doc); err != nil {
-							return err
-						}
-						return nil
+						_, err := col.Put(key, doc)
+						return err
 					}); err != nil {
 						return nil, err
 					}
@@ -402,11 +394,7 @@ func (p *pgCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, 
 				}
 				return columnNameFromPointer(pkPtrs[columnNo-1]), true
 			}
-			cols := make([]string, len(pkPtrs))
-			for k, ptr := range pkPtrs {
-				cols[k] = columnNameFromPointer(ptr)
-			}
-			return "CREATE UNIQUE INDEX " + t.name + "_pkey ON public." + t.name + " USING btree (" + strings.Join(cols, ", ") + ")", true
+			return formatPGIndexDef(t.name, t.name+"_pkey", true, "btree", pkPtrs), true
 		}
 		for j, oid := range t.idxOIDs {
 			if oid != indexOID {
@@ -419,19 +407,11 @@ func (p *pgCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, 
 				}
 				return columnNameFromPointer(idx.Paths[columnNo-1]), true
 			}
-			cols := make([]string, len(idx.Paths))
-			for k, ptr := range idx.Paths {
-				cols[k] = columnNameFromPointer(ptr)
-			}
-			prefix := "CREATE INDEX"
-			if idx.Unique {
-				prefix = "CREATE UNIQUE INDEX"
-			}
 			method := "btree"
 			if idx.Method != "" {
 				method = idx.Method
 			}
-			return prefix + " " + idx.Name + " ON public." + t.name + " USING " + method + " (" + strings.Join(cols, ", ") + ")", true
+			return formatPGIndexDef(t.name, idx.Name, idx.Unique, method, idx.Paths), true
 		}
 	}
 	return "", false
@@ -445,12 +425,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 		t := &p.snap.tables[i]
 		if t.pkIdxOID != 0 {
 			if p.snap.oids.oidFor("con:"+t.name+":"+t.name+"_pkey") == conOID {
-				pkPtrs := t.meta.primaryKeyPointers()
-				cols := make([]string, len(pkPtrs))
-				for k, ptr := range pkPtrs {
-					cols[k] = columnNameFromPointer(ptr)
-				}
-				return "PRIMARY KEY (" + strings.Join(cols, ", ") + ")", true
+				return "PRIMARY KEY (" + strings.Join(columnNamesFromPointers(t.meta.primaryKeyPointers()), ", ") + ")", true
 			}
 		}
 		for _, idx := range t.meta.Indexes {
@@ -458,29 +433,19 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 				continue
 			}
 			if p.snap.oids.oidFor("con:"+t.name+":u:"+idx.Name) == conOID {
-				cols := make([]string, len(idx.Paths))
-				for k, ptr := range idx.Paths {
-					cols[k] = columnNameFromPointer(ptr)
-				}
-				return "UNIQUE (" + strings.Join(cols, ", ") + ")", true
+				return "UNIQUE (" + strings.Join(columnNamesFromPointers(idx.Paths), ", ") + ")", true
 			}
 		}
 		for _, fk := range t.meta.ForeignKeys {
 			if p.snap.oids.oidFor("con:"+t.name+":f:"+fk.Name) == conOID {
-				cols := make([]string, len(fk.Columns))
-				for k, ptr := range fk.Columns {
-					cols[k] = columnNameFromPointer(ptr)
-				}
+				cols := columnNamesFromPointers(fk.Columns)
 				refPtrs := fk.RefColumns
 				if len(refPtrs) == 0 {
 					if refTbl := p.snap.tableByName(fk.RefTable); refTbl != nil {
 						refPtrs = refTbl.meta.primaryKeyPointers()
 					}
 				}
-				refCols := make([]string, len(refPtrs))
-				for k, ptr := range refPtrs {
-					refCols[k] = columnNameFromPointer(ptr)
-				}
+				refCols := columnNamesFromPointers(refPtrs)
 				var b strings.Builder
 				fmt.Fprintf(&b, "FOREIGN KEY (%s) REFERENCES %s(%s)", strings.Join(cols, ", "), fk.RefTable, strings.Join(refCols, ", "))
 				if upd := pgFKActionSQLName(fk.OnUpdate); upd != "NO ACTION" {

@@ -272,9 +272,7 @@ func (t *tx) streamInsertSelect(
 	if s.upsert {
 		s.exec = &query.Exec{Options: c.exec.Options}
 		if !isSyntheticRowID(state.primaryKey) {
-			s.extractKey = func(doc []byte) (string, error) {
-				return state.incarnation.documentKey(doc, state.limits.MaxKeyBytes)
-			}
+			s.extractKey = s.extractDocumentKey
 		}
 	}
 	spillLimit := c.exec.Options.SpillBytes
@@ -506,6 +504,10 @@ func (t *tx) finishStatementMark(name string, err error) error {
 	return finishSavepointMark(t, name, err)
 }
 
+func (s *insertSelectStream) extractDocumentKey(doc []byte) (string, error) {
+	return s.state.incarnation.documentKey(doc, s.state.limits.MaxKeyBytes)
+}
+
 // consume validates one source row and writes it into the target.
 func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	t, state := s.t, s.state
@@ -518,18 +520,14 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	}
 	var document []byte
 	var err error
-	document, s.rowDoc, err = s.plan.rowDocument(s.insert, cursor, s.rowDoc, s.row, limits.MaxDocumentBytes)
+	document, s.rowDoc, err = s.plan.prepareRowDocument(
+		s.insert, cursor, s.rowDoc, s.row, s.meta, limits.MaxDocumentBytes, c.exprEnv(),
+	)
 	if err != nil {
 		return err
 	}
 	row := s.row
 	s.row++
-	document, err = applyColumnDefaultsAndIdentity(
-		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(),
-	)
-	if err != nil {
-		return err
-	}
 	if s.actionMeta != nil {
 		document, err = s.actionMeta.rewriteTriggerRow(document, false, limits.MaxDocumentBytes)
 		if err != nil {
@@ -653,12 +651,8 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 			durable.ErrBatchTooLarge,
 		)
 	}
-	if len(key) > limits.MaxBatchBytes-state.stagedBytes ||
-		len(document) > limits.MaxBatchBytes-state.stagedBytes-len(key) {
-		return fmt.Errorf(
-			"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
-			ErrTransactionTooLarge, limits.MaxBatchBytes, s.insert.Table, durable.ErrBatchTooLarge,
-		)
+	if err := checkInsertSelectBatchBytes(len(key), len(document), state.stagedBytes, limits.MaxBatchBytes, s.insert.Table, true); err != nil {
+		return err
 	}
 	if s.events != nil {
 		s.eventHead[0] = byte(event)

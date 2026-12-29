@@ -15,6 +15,10 @@ type graphPredicate struct {
 	runner *compiledStmtRunner
 }
 
+func buildGraphPredicateSQL(alias, expr string) string {
+	return "SELECT 1 FROM \"" + strings.ReplaceAll(alias, "\"", "\"\"") + "\" WHERE (" + expr + "\n)"
+}
+
 func (f *graphPredicate) prepare(key string) error {
 	if key == "" || f.key == key {
 		return nil
@@ -23,7 +27,7 @@ func (f *graphPredicate) prepare(key string) error {
 	if !ok || alias == "" || expr == "" {
 		return errors.New("vibedb: missing graph edge predicate")
 	}
-	sql := "SELECT 1 FROM \"" + strings.ReplaceAll(alias, "\"", "\"\"") + "\" WHERE (" + expr + "\n)"
+	sql := buildGraphPredicateSQL(alias, expr)
 	tree, err := sqlast.Parse(sql)
 	if err != nil {
 		return err

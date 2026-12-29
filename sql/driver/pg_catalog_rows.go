@@ -404,13 +404,7 @@ func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 			}
 		}
 		for j := range t.meta.Checks {
-			conName := ""
-			if j < len(t.meta.CheckNames) {
-				conName = t.meta.CheckNames[j]
-			}
-			if conName == "" {
-				conName = t.name + "_check_" + strconv.Itoa(j+1)
-			}
+			conName := t.checkConstraintNameAt(j)
 			conOID := snap.oids.oidFor("con:" + t.name + ":c:" + conName)
 			if err := emit(conOID, conName, "c", t.oid, 0, 0, " ", " ", " ", nil, nil); err != nil {
 				return err
@@ -545,12 +539,8 @@ func populatePGViews(col *store.Table, snap *pgCatalogSnapshot) error {
 func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
-	emit := func(tableName, indexName, prefix, method string, ptrs []string) error {
-		cols := make([]string, len(ptrs))
-		for k, ptr := range ptrs {
-			cols[k] = columnNameFromPointer(ptr)
-		}
-		indexDef := prefix + " " + indexName + " ON public." + tableName + method + " (" + strings.Join(cols, ", ") + ")"
+	emit := func(tableName, indexName string, unique bool, method string, ptrs []string) error {
+		indexDef := formatPGIndexDef(tableName, indexName, unique, method, ptrs)
 		seq++
 		w := newPGJSONBuilder(buf[:0]).
 			RawUnchecked(`{"schemaname":"public","tablename":`).String(tableName).
@@ -563,20 +553,12 @@ func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 	for i := range snap.tables {
 		t := &snap.tables[i]
 		if t.pkIdxOID != 0 {
-			if err := emit(t.name, t.name+"_pkey", "CREATE UNIQUE INDEX", "", t.meta.primaryKeyPointers()); err != nil {
+			if err := emit(t.name, t.name+"_pkey", true, "", t.meta.primaryKeyPointers()); err != nil {
 				return err
 			}
 		}
 		for _, idx := range t.meta.Indexes {
-			prefix := "CREATE INDEX"
-			if idx.Unique {
-				prefix = "CREATE UNIQUE INDEX"
-			}
-			method := ""
-			if idx.Method != "" {
-				method = " USING " + idx.Method
-			}
-			if err := emit(t.name, idx.Name, prefix, method, idx.Paths); err != nil {
+			if err := emit(t.name, idx.Name, idx.Unique, idx.Method, idx.Paths); err != nil {
 				return err
 			}
 		}

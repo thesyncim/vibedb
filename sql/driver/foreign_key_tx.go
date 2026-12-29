@@ -7,6 +7,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -238,6 +239,14 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 			continue
 		}
 		st := dirty[i].state
+		refPtrs := make([][]vibejson.CompiledPointer, len(refs))
+		for ri, ref := range refs {
+			ptrs, err := compileFKPointers(ref.fk.RefColumns)
+			if err != nil {
+				return err
+			}
+			refPtrs[ri] = ptrs
+		}
 		for wi := range st.writes.count() {
 			key, m := st.writes.at(wi)
 			oldDoc, found, err := dirty[i].table.snapshotAppendRaw(snap, nil, []byte(key))
@@ -247,12 +256,8 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 			if !found {
 				continue
 			}
-			for _, ref := range refs {
-				refPtrs, err := compileFKPointers(ref.fk.RefColumns)
-				if err != nil {
-					return err
-				}
-				oldVals, oldNull, err := extractFKRawValues(oldDoc, refPtrs, oldBuf[:0])
+			for ri, ref := range refs {
+				oldVals, oldNull, err := extractFKRawValues(oldDoc, refPtrs[ri], oldBuf[:0])
 				if err != nil {
 					return err
 				}
@@ -260,7 +265,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 					continue
 				}
 				if !m.remove {
-					newVals, newNull, err := extractFKRawValues(m.document(), refPtrs, newBuf[:0])
+					newVals, newNull, err := extractFKRawValues(m.document(), refPtrs[ri], newBuf[:0])
 					if err != nil {
 						return err
 					}

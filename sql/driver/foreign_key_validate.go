@@ -223,6 +223,55 @@ func probeUniqueIndexExists(
 	return false, masks, nil
 }
 
+func checkParentSnapshotTupleExists(
+	childName string,
+	fk *foreignKeyMeta,
+	parentTable *table,
+	parentSnap *durable.Snapshot,
+	isPK bool,
+	indexName string,
+	perm []int,
+	rawVals [][]byte,
+	keyStack *[128]byte,
+	workspace *durable.IndexWorkspace,
+	masks []store.Mask,
+	direct bool,
+) ([]store.Mask, error) {
+	if isPK {
+		keyBytes, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
+		if !ok {
+			return masks, fkViolationError(childName, fk.Name, fk.RefTable)
+		}
+		var exists bool
+		var err error
+		if direct && parentTable.collection != nil {
+			exists, err = parentTable.collectionContainsKey(keyBytes)
+		} else if parentSnap != nil {
+			exists, err = parentTable.snapshotContainsKey(parentSnap, keyBytes)
+		}
+		if err != nil {
+			return masks, err
+		}
+		if !exists {
+			return masks, fkViolationError(childName, fk.Name, fk.RefTable)
+		}
+		return masks, nil
+	}
+	if parentSnap == nil {
+		return masks, fkViolationError(childName, fk.Name, fk.RefTable)
+	}
+	var matched bool
+	var err error
+	matched, masks, err = probeUniqueIndexExists(parentSnap, workspace, masks, indexName, rawVals, perm)
+	if err != nil {
+		return masks, err
+	}
+	if !matched {
+		return masks, fkViolationError(childName, fk.Name, fk.RefTable)
+	}
+	return masks, nil
+}
+
 // validateInsertForeignKeysAutocommitLocked validates outgoing FKs for an
 // autocommit INSERT batch (VALUES or INSERT ... SELECT). Uses direct O(log N)
 // PK ContainsKey / unique index probes with zero full-table scans on parent.
@@ -334,46 +383,21 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 			if hasNull {
 				continue
 			}
-			if isPK {
-				keyBytes, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
-				if !ok {
+			if isSelf {
+				if keyBytes, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm); ok {
+					if (isPK && selfSeedKeys.Has(keyBytes)) || (!isPK && selfUniqueTuples.Has(keyBytes)) {
+						continue
+					}
+				} else if isPK {
 					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", ErrForeignKeyViolation, fk.Name, childName)
 				}
-				if isSelf && selfSeedKeys.Has(keyBytes) {
-					continue
-				}
-				var exists bool
-				if direct && parentTable.collection != nil {
-					exists, err = parentTable.collectionContainsKey(keyBytes)
-				} else if parentSnap != nil {
-					exists, err = parentTable.snapshotContainsKey(parentSnap, keyBytes)
-				}
-				if err != nil {
-					return err
-				}
-				if !exists {
-					return fkViolationError(childName, fk.Name, fk.RefTable)
-				}
-			} else {
-				if isSelf {
-					tk, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
-					if ok {
-						if selfUniqueTuples.Has(tk) {
-							continue
-						}
-					}
-				}
-				if parentSnap == nil {
-					return fkViolationError(childName, fk.Name, fk.RefTable)
-				}
-				var matched bool
-				matched, masks, err = probeUniqueIndexExists(parentSnap, &workspace, masks, indexName, rawVals, perm)
-				if err != nil {
-					return err
-				}
-				if !matched {
-					return fkViolationError(childName, fk.Name, fk.RefTable)
-				}
+			}
+			masks, err = checkParentSnapshotTupleExists(
+				childName, fk, parentTable, parentSnap, isPK, indexName, perm,
+				rawVals, &keyStack, &workspace, masks, direct,
+			)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -431,37 +455,13 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 			return err
 		}
 		rawVals, hasNull, err := extractFKRawValues(doc, childPtrs, rawBuf[:0])
-		if err != nil {
+		if err != nil || hasNull {
 			return err
 		}
-		if hasNull {
-			return nil
-		}
-		if parentSnap == nil {
-			return fkViolationError(childName, fk.Name, fk.RefTable)
-		}
-		if isPK {
-			keyBytes, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
-			if !ok {
-				return fkViolationError(childName, fk.Name, fk.RefTable)
-			}
-			exists, err := parentTable.snapshotContainsKey(parentSnap, keyBytes)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return fkViolationError(childName, fk.Name, fk.RefTable)
-			}
-		} else {
-			var matched bool
-			matched, masks, err = probeUniqueIndexExists(parentSnap, &workspace, masks, indexName, rawVals, perm)
-			if err != nil {
-				return err
-			}
-			if !matched {
-				return fkViolationError(childName, fk.Name, fk.RefTable)
-			}
-		}
-		return nil
+		masks, err = checkParentSnapshotTupleExists(
+			childName, &fk, parentTable, parentSnap, isPK, indexName, perm,
+			rawVals, &keyStack, &workspace, masks, false,
+		)
+		return err
 	})
 }

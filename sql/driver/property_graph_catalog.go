@@ -60,7 +60,11 @@ func propertyGraphInfoFromMeta(name string, m *propertyGraphMeta) PropertyGraphI
 	}
 }
 
-func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs *nameTable[*propertyGraphMeta]) []PropertyGraphInfo {
+func cmpPropertyGraphInfoName(a, b PropertyGraphInfo) int {
+	return cmp.Compare(a.Name, b.Name)
+}
+
+func appendSortedGraphInfos[T any](dst []PropertyGraphInfo, graphs *nameTable[*T], build func(string, *T) PropertyGraphInfo) []PropertyGraphInfo {
 	if graphs.len() == 0 {
 		return dst
 	}
@@ -68,43 +72,37 @@ func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs *nameTable[
 	if cap(dst)-len(dst) < graphs.len() {
 		dst = slices.Grow(dst, graphs.len())
 	}
-	for name, meta := range graphs.all {
-		if meta == nil {
+	for name, g := range graphs.all {
+		if g == nil {
 			continue
 		}
-		dst = append(dst, propertyGraphInfoFromMeta(name, meta))
+		dst = append(dst, build(name, g))
 	}
-	slices.SortFunc(dst[start:], func(a, b PropertyGraphInfo) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(dst[start:], cmpPropertyGraphInfoName)
 	return dst
 }
 
+func propertyGraphInfoFromGraph(name string, p *propertyGraph) PropertyGraphInfo {
+	alias, where := SplitPropertyGraphPredicate(p.Predicate)
+	return PropertyGraphInfo{
+		Name:      name,
+		Vertices:  p.Vertices,
+		Edges:     p.Edges,
+		VertexKey: p.VertexKey,
+		EdgeKey:   p.EdgeKey,
+		Source:    p.Source,
+		Target:    p.Target,
+		EdgeAlias: alias,
+		EdgeWhere: where,
+	}
+}
+
+func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs *nameTable[*propertyGraphMeta]) []PropertyGraphInfo {
+	return appendSortedGraphInfos(dst, graphs, propertyGraphInfoFromMeta)
+}
+
 func appendPropertyGraphInfos(dst []PropertyGraphInfo, graphs *nameTable[*propertyGraph]) []PropertyGraphInfo {
-	if graphs.len() == 0 {
-		return dst
-	}
-	start := len(dst)
-	if cap(dst)-len(dst) < graphs.len() {
-		dst = slices.Grow(dst, graphs.len())
-	}
-	for name, p := range graphs.all {
-		if p == nil {
-			continue
-		}
-		alias, where := SplitPropertyGraphPredicate(p.Predicate)
-		dst = append(dst, PropertyGraphInfo{
-			Name:      name,
-			Vertices:  p.Vertices,
-			Edges:     p.Edges,
-			VertexKey: p.VertexKey,
-			EdgeKey:   p.EdgeKey,
-			Source:    p.Source,
-			Target:    p.Target,
-			EdgeAlias: alias,
-			EdgeWhere: where,
-		})
-	}
-	slices.SortFunc(dst[start:], func(a, b PropertyGraphInfo) int { return cmp.Compare(a.Name, b.Name) })
-	return dst
+	return appendSortedGraphInfos(dst, graphs, propertyGraphInfoFromGraph)
 }
 
 func compilePropertyGraphFromMeta(name string, meta *propertyGraphMeta) (*propertyGraph, error) {
@@ -133,40 +131,44 @@ func appendSortedGraphNames(dst []string, graphs *nameTable[*propertyGraphMeta],
 	return dst
 }
 
-func (p *propertyGraph) validateTables(tables *nameTable[*table], revalidating bool) error {
-	v, e := tables.get(p.Vertices), tables.get(p.Edges)
+func (p *propertyGraph) checkTables(v, e *table, checkMatView, revalidating bool) (graphIndexes, error) {
 	if v == nil || e == nil {
 		if revalidating {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q references missing table", p.Name)
+			return graphIndexes{}, fmt.Errorf("vibedb: SQL catalog property graph %q references missing table", p.Name)
 		}
-		return ErrTableNotFound
+		return graphIndexes{}, ErrTableNotFound
 	}
-	if v.meta.isMaterializedView() || e.meta.isMaterializedView() {
+	if checkMatView && (v.meta.isMaterializedView() || e.meta.isMaterializedView()) {
 		if revalidating {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q cannot reference a materialized view", p.Name)
+			return graphIndexes{}, fmt.Errorf("vibedb: SQL catalog property graph %q cannot reference a materialized view", p.Name)
 		}
-		return errors.New("vibedb: a property graph requires base tables, not materialized views")
+		return graphIndexes{}, errors.New("vibedb: a property graph requires base tables, not materialized views")
 	}
 	if v.isColumnar() || e.isColumnar() {
 		if revalidating {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q requires row-store tables", p.Name)
+			return graphIndexes{}, fmt.Errorf("vibedb: SQL catalog property graph %q requires row-store tables", p.Name)
 		}
-		return errors.New("vibedb: session graph needs row-store tables")
+		return graphIndexes{}, errors.New("vibedb: session graph needs row-store tables")
 	}
 	indexes, err := p.check(v.meta, e.meta)
 	if err != nil {
 		if revalidating {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q: %w", p.Name, err)
+			return graphIndexes{}, fmt.Errorf("vibedb: SQL catalog property graph %q: %w", p.Name, err)
 		}
-		return err
+		return graphIndexes{}, err
 	}
 	if indexes.source == "" {
 		if revalidating {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q requires an exact index on %s%s", p.Name, p.Edges, p.Source)
+			return graphIndexes{}, fmt.Errorf("vibedb: SQL catalog property graph %q requires an exact index on %s%s", p.Name, p.Edges, p.Source)
 		}
-		return fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
+		return graphIndexes{}, fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
 	}
-	return nil
+	return indexes, nil
+}
+
+func (p *propertyGraph) validateTables(tables *nameTable[*table], revalidating bool) error {
+	_, err := p.checkTables(tables.get(p.Vertices), tables.get(p.Edges), true, revalidating)
+	return err
 }
 
 func (d *database) validatePropertyGraphCatalog() error {
@@ -369,14 +371,9 @@ func (c *conn) execMemoryPropertyGraphDDL(ctx context.Context, src string, tree 
 		if tbl := tc.tables.get(drop.Name); tbl != nil {
 			tblKind = tbl.objectKind()
 		}
-		if err := checkDropPropertyGraphTarget(drop.Name, drop.Pos, tblKind, tc.views.get(drop.Name) != nil, tc.sequences.get(drop.Name) != nil); err != nil {
+		skip, err := checkDropPropertyGraph(drop, tblKind, tc.views.get(drop.Name) != nil, tc.sequences.get(drop.Name) != nil, tc.propertyGraphs.get(drop.Name) != nil)
+		if err != nil || skip {
 			return result{}, err
-		}
-		if tc.propertyGraphs.get(drop.Name) == nil {
-			if drop.IfExists {
-				return result{}, nil
-			}
-			return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphNotFound, drop.Name)
 		}
 		tc.beforeWrite()
 		tc.propertyGraphs.remove(drop.Name)
@@ -430,17 +427,23 @@ func checkPropertyGraphNameConflict(name string, graphExists, otherExists bool) 
 	return nil
 }
 
-func checkDropPropertyGraphTarget(name string, pos int, tableKind string, isView, isSeq bool) error {
+func checkDropPropertyGraph(drop *sqlast.DropPropertyGraphStmt, tableKind string, isView, isSeq, graphExists bool) (skip bool, err error) {
 	if tableKind != "" {
-		return wrongDropPropertyGraphObjectType(name, pos, tableKind)
+		return false, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tableKind)
 	}
 	if isView {
-		return wrongDropPropertyGraphObjectType(name, pos, "view")
+		return false, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
 	}
 	if isSeq {
-		return wrongDropPropertyGraphObjectType(name, pos, "sequence")
+		return false, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
 	}
-	return nil
+	if !graphExists {
+		if drop.IfExists {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: %q", ErrPropertyGraphNotFound, drop.Name)
+	}
+	return false, nil
 }
 
 func (t *tempTable) objectKind() string {
@@ -507,15 +510,10 @@ func (d *database) dropPropertyGraphLocked(ctx context.Context, drop *sqlast.Dro
 	if tbl, exists := d.tables.find(drop.Name); exists {
 		tblKind = tbl.objectKind()
 	}
-	if err := checkDropPropertyGraphTarget(drop.Name, drop.Pos, tblKind, d.catalog.Views.get(drop.Name) != nil, d.catalog.Sequences.get(drop.Name) != nil); err != nil {
-		return result{}, err
-	}
 	oldMeta, exists := d.catalog.PropertyGraphs.find(drop.Name)
-	if !exists {
-		if drop.IfExists {
-			return result{}, nil
-		}
-		return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphNotFound, drop.Name)
+	skip, err := checkDropPropertyGraph(drop, tblKind, d.catalog.Views.get(drop.Name) != nil, d.catalog.Sequences.get(drop.Name) != nil, exists)
+	if err != nil || skip {
+		return result{}, err
 	}
 	oldGraph := d.propertyGraphs.get(drop.Name)
 	d.catalog.PropertyGraphs.remove(drop.Name)
@@ -692,10 +690,8 @@ func PredicateReferencesColumn(alias, expr, colPtr string) bool {
 	if expr == "" || colPtr == "" {
 		return false
 	}
-	colName := strings.TrimPrefix(colPtr, "/")
-	colName = strings.ReplaceAll(colName, "~1", "/")
-	colName = strings.ReplaceAll(colName, "~0", "~")
-	sql := "SELECT 1 FROM \"" + strings.ReplaceAll(alias, "\"", "\"\"") + "\" WHERE (" + expr + "\n)"
+	colName := columnNameFromPointer(colPtr)
+	sql := buildGraphPredicateSQL(alias, expr)
 	tree, err := sqlast.Parse(sql)
 	if err != nil {
 		return true
@@ -854,14 +850,9 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 		if tbl, exists := effTables.find(drop.Name); exists {
 			tblKind = tbl.objectKind()
 		}
-		if err := checkDropPropertyGraphTarget(drop.Name, drop.Pos, tblKind, effViews.get(drop.Name) != nil, t.effectiveSequenceExistsLocked(drop.Name)); err != nil {
+		skip, err := checkDropPropertyGraph(drop, tblKind, effViews.get(drop.Name) != nil, t.effectiveSequenceExistsLocked(drop.Name), effGraphs.get(drop.Name) != nil)
+		if err != nil || skip {
 			return result{}, err
-		}
-		if effGraphs.get(drop.Name) == nil {
-			if drop.IfExists {
-				return result{}, nil
-			}
-			return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphNotFound, drop.Name)
 		}
 		t.recordBasePropertyGraphLocked(drop.Name)
 		graphs := t.ensurePropertyGraphsClonedLocked()
