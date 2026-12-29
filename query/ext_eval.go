@@ -64,6 +64,7 @@ type extEvalState struct {
 	graph            *GraphBinding
 	extensions       *ext.Manager
 	customFuncs      CustomFuncProvider
+	settings         SessionSettingProvider
 	args             [8]ext.Arg
 	argsSlice        []ext.Arg
 	scratch          []byte
@@ -108,7 +109,7 @@ func (r *statementScalar) customFuncProvider() CustomFuncProvider {
 // or dynamic runtime UDF (such as TinyGo WASM), allowing ordinary core SQL
 // statements to keep r.extState == nil with zero cold allocations.
 func maybeExtOrCustomFuncName(name string) bool {
-	if builtinExtensionProvider(name) != "" || name == "gen_random_uuid" {
+	if builtinExtensionProvider(name) != "" || name == "gen_random_uuid" || name == "current_setting" || name == "set_config" {
 		return true
 	}
 	switch name {
@@ -229,13 +230,13 @@ func isBuiltinSQLStringFunc(name string) bool {
 	switch name {
 	case "btrim", "chr", "clock_timestamp", "col_description", "concat", "concat_ws",
 		"current_catalog", "current_database", "current_date", "current_role", "current_schema",
-		"current_time", "current_timestamp", "current_user", "localtime", "localtimestamp",
+		"current_setting", "current_time", "current_timestamp", "current_user", "localtime", "localtimestamp",
 		"date_trunc", "format_type", "gen_random_uuid", "initcap",
 		"json_extract_path_text", "jsonb_extract_path_text", "jsonb_pretty",
 		"left", "lower", "lpad", "ltrim", "md5", "now", "obj_description",
 		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
 		"regexp_replace", "regexp_substr", "repeat", "replace", "reverse", "right",
-		"rpad", "rtrim", "session_user", "similar_to_escape", "split_part", "statement_timestamp",
+		"rpad", "rtrim", "session_user", "set_config", "similar_to_escape", "split_part", "statement_timestamp",
 		"substr", "substring", "to_timestamp", "transaction_timestamp", "translate", "trim", "upper", "version",
 		"json_typeof", "jsonb_typeof", "array_dims", "array_to_string":
 		return true

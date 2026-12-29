@@ -20,3 +20,7 @@ func (s *session) tlsEnabled() bool {
 func (s *session) handshakeTLS() error {
 	return errors.New("pgwire: TLS is disabled in noext builds")
 }
+
+func (s *session) tryDirectTLS() (bool, error) {
+	return false, nil
+}

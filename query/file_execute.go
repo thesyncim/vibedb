@@ -55,6 +55,15 @@ type CatalogFuncProvider interface {
 	ConstraintDef(constraintOID int64) (string, bool)
 }
 
+// SessionSettingProvider evaluates PostgreSQL run-time parameter functions
+// (current_setting, set_config) against the active session's parameter
+// registry. A nil provider leaves current_setting reporting 42704 (or NULL
+// when missing_ok is true) and preserves legacy echo behavior for set_config.
+type SessionSettingProvider interface {
+	CurrentSetting(name string, missingOK bool) (value string, valid bool, err error)
+	SetConfig(name, value string, valueValid, isLocal bool) (outValue string, outValid bool, err error)
+}
+
 type ExecOptions struct {
 	Workers     int
 	BatchRows   int
@@ -82,6 +91,9 @@ type ExecOptions struct {
 	// CatalogFuncs evaluates PostgreSQL session and catalog introspection
 	// functions against the caller's live catalog metadata when present.
 	CatalogFuncs CatalogFuncProvider
+	// Settings evaluates PostgreSQL run-time parameter functions
+	// (current_setting, set_config) when present. Nil adds one pointer copy.
+	Settings SessionSettingProvider
 	// Clock is the transaction and statement start the SQL date/time value
 	// functions report. The zero value pins the current time once per
 	// top-level execution; see [Clock].

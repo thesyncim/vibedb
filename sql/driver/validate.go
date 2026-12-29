@@ -347,7 +347,7 @@ func (c *conn) selectTableExists(name string) bool {
 	}
 	if c.tx != nil {
 		if c.tx.isDroppedTable(name) {
-			return isVirtualCatalogTable(name)
+			return isVirtualCatalogTable(name) || (c.virtualStatsMode && canonicalVirtualStatTable(name) != "")
 		}
 		if _, exists := c.tx.tableLayoutAtBegin(name); exists {
 			return true
@@ -358,7 +358,7 @@ func (c *conn) selectTableExists(name string) bool {
 			return true
 		}
 	}
-	return isVirtualCatalogTable(name)
+	return isVirtualCatalogTable(name) || (c.virtualStatsMode && canonicalVirtualStatTable(name) != "")
 }
 
 func validateExprSubqueries(

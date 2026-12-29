@@ -37,14 +37,10 @@ import (
 // the entire point of the flag, since an attacker stripping the -PLUS mechanism
 // from the advertisement would otherwise go undetected.
 //
-// SASLprep (RFC 4013) is not implemented, and passwords that would need it are
-// refused at [NewVerifier] rather than mis-normalized at authentication time. A
-// wrong normalization is not a security hole but it is an interoperability trap
-// of the worst kind — the password works from one client and fails from another
-// — and implementing stringprep's tables correctly is a larger and more
-// error-prone job than the rest of this file put together. An ASCII password
-// with no control characters is its own SASLprep output, so the restriction
-// costs nothing for the passwords anyone actually configures programmatically.
+// SASLprep (RFC 4013) is applied to passwords via [normalizeSASLprep] before
+// PBKDF2 key derivation, rejecting prohibited characters and invalid
+// bidirectional sequences while preserving the zero-allocation fast path for
+// printable ASCII.
 //
 // # Not leaking which users exist
 //
@@ -132,22 +128,20 @@ func (v Verifier) valid() bool {
 }
 
 // NewVerifier derives a verifier from a cleartext password with a fresh random
-// salt.
-//
-// It refuses a password that is not printable ASCII, because RFC 5802 requires
-// the password to be SASLprep-normalized and this package does not implement
-// SASLprep; see the file comment. The refusal is here, at configuration time,
-// rather than at authentication time, so the failure is discovered by whoever
-// can fix it.
+// salt after applying RFC 4013 SASLprep normalization and validation.
 func NewVerifier(password string) (Verifier, error) {
-	if err := checkSASLprepSafe(password); err != nil {
-		return Verifier{}, err
+	normalized, err := normalizeSASLprep(password)
+	if err != nil {
+		return Verifier{}, fmt.Errorf("pgwire: invalid SCRAM password: %w", err)
+	}
+	if normalized == "" {
+		return Verifier{}, errors.New("pgwire: a SCRAM password may not be empty")
 	}
 	salt := make([]byte, saltLength)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return Verifier{}, err
 	}
-	return deriveVerifier(password, salt, defaultIterations)
+	return deriveVerifier(normalized, salt, defaultIterations)
 }
 
 func deriveVerifier(password string, salt []byte, iterations int) (Verifier, error) {
@@ -168,27 +162,6 @@ func deriveVerifier(password string, salt []byte, iterations int) (Verifier, err
 		storedKey:  storedSlice,
 		serverKey:  srvSlice,
 	}, nil
-}
-
-// checkSASLprepSafe reports whether password is its own SASLprep output.
-//
-// SASLprep maps some space characters, normalizes to NFKC, and prohibits
-// several ranges. Every one of those transformations is the identity on
-// printable ASCII, so that is the set this package accepts as safe without
-// implementing the rest.
-func checkSASLprepSafe(password string) error {
-	if password == "" {
-		return errors.New("pgwire: a SCRAM password may not be empty")
-	}
-	for i := range len(password) {
-		if c := password[i]; c < 0x20 || c > 0x7e {
-			return fmt.Errorf(
-				"pgwire: this server's SCRAM implementation accepts only printable ASCII "+
-					"passwords, because it does not implement SASLprep (RFC 4013) and will not "+
-					"guess at a normalization; byte %d is %#x", i, c)
-		}
-	}
-	return nil
 }
 
 // SCRAM authenticates with SCRAM-SHA-256, looking each user's verifier up with

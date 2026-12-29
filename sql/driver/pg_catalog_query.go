@@ -51,7 +51,8 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 		if !seenDep.Add(byteview.Bytes(dep.name)) {
 			continue
 		}
-		isVirtual := isVirtualCatalogTable(dep.name) &&
+		isStat := s.conn.virtualStats != nil && canonicalVirtualStatTable(dep.name) != ""
+		isVirtual := (isVirtualCatalogTable(dep.name) || isStat) &&
 			(hasPrefixFoldASCII(dep.name, "pg_catalog.") ||
 				hasPrefixFoldASCII(dep.name, "information_schema.") ||
 				s.conn.db.tables.get(dep.name) == nil)
@@ -118,7 +119,11 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 		if err != nil {
 			return nil, err
 		}
-		if err := populateVirtualCatalogTable(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
+		if canonical := canonicalVirtualStatTable(depName); canonical != "" && s.conn.virtualStats != nil {
+			if err := s.conn.virtualStats(canonical, col); err != nil {
+				return nil, err
+			}
+		} else if err := populateVirtualCatalogTable(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
 			return nil, err
 		}
 	}

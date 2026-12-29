@@ -568,7 +568,11 @@ func (c *conn) classifyQueryCatalogFacts(ctx context.Context, src string, tree *
 	defer c.db.mu.RUnlock()
 
 	checkVirtual := func(name string) bool {
-		if c.isTempName(name) || !isVirtualCatalogTable(name) {
+		if c.isTempName(name) {
+			return false
+		}
+		isStat := c.virtualStatsMode && canonicalVirtualStatTable(name) != ""
+		if !isVirtualCatalogTable(name) && !isStat {
 			return false
 		}
 		if strings.HasPrefix(name, "pg_catalog.") || strings.HasPrefix(name, "information_schema.") {
@@ -736,6 +740,9 @@ func expandVirtualCatalogStar(ctx context.Context, c *conn, src string, sel *sql
 	expanded, ok := ExpandVirtualPGRolesStar(src, sel)
 	if !ok {
 		expanded, ok = ExpandVirtualPGExtensionStar(src, sel)
+	}
+	if !ok && c.virtualStatsMode {
+		expanded, ok = expandVirtualStatStar(src, sel)
 	}
 	if !ok {
 		return "", false

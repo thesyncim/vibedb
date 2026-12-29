@@ -12,25 +12,26 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/thesyncim/vibekit/saslprep"
 )
 
 // HashSCRAMSHA256 derives a PostgreSQL-format SCRAM-SHA-256 verifier string
 // ("SCRAM-SHA-256$<iterations>:<b64salt>$<b64storedKey>:<b64serverKey>") from
-// a printable ASCII password with a fresh random 16-byte salt.
+// a password normalized with RFC 4013 SASLprep and a fresh random 16-byte salt.
 func HashSCRAMSHA256(password string) (string, error) {
-	if password == "" {
-		return "", errors.New("vibedb: SCRAM password may not be empty")
+	normalized, err := saslprep.Normalize(password)
+	if err != nil {
+		return "", fmt.Errorf("vibedb: invalid SCRAM password: %w", err)
 	}
-	for i := range len(password) {
-		if c := password[i]; c < 0x20 || c > 0x7e {
-			return "", fmt.Errorf("vibedb: SCRAM password must be printable ASCII (byte %d is %#x)", i, c)
-		}
+	if normalized == "" {
+		return "", errors.New("vibedb: SCRAM password may not be empty")
 	}
 	salt := make([]byte, scramMinSaltBytes)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return "", err
 	}
-	salted, err := pbkdf2.Key(sha256.New, password, salt, scramDefaultIterations, sha256.Size)
+	salted, err := pbkdf2.Key(sha256.New, normalized, salt, scramDefaultIterations, sha256.Size)
 	if err != nil {
 		return "", err
 	}

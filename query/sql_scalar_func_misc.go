@@ -12,6 +12,21 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+type settingSQLStateError struct {
+	code string
+	msg  string
+}
+
+func (e *settingSQLStateError) Error() string    { return e.msg }
+func (e *settingSQLStateError) SQLState() string { return e.code }
+
+func (r *statementScalar) settingsProvider() SessionSettingProvider {
+	if r.extState == nil {
+		return nil
+	}
+	return r.extState.settings
+}
+
 func (r *statementScalar) evalMiscNonStrictFunc(
 	name string,
 	argIdx []int32,
@@ -105,26 +120,99 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		if argc != 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: set_config requires 3 arguments", ErrScalarType)
 		}
-		if r.values[argIdx[0]].isNull() {
-			return nullScalarValue(), nil
-		}
-		if _, err := requireStringArg(name, r.values[argIdx[0]]); err != nil {
-			return statementScalarValue{}, err
-		}
-		if !r.values[argIdx[2]].isNull() {
-			if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
+		settings := r.settingsProvider()
+		if settings == nil {
+			if r.values[argIdx[0]].isNull() {
+				return nullScalarValue(), nil
+			}
+			if _, err := requireStringArg(name, r.values[argIdx[0]]); err != nil {
 				return statementScalarValue{}, err
 			}
+			if !r.values[argIdx[2]].isNull() {
+				if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
+					return statementScalarValue{}, err
+				}
+			}
+			if r.values[argIdx[1]].isNull() {
+				return nullScalarValue(), nil
+			}
+			valStr, err := requireStringArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			start := len(*arena)
+			*arena = append(*arena, valStr...)
+			return arenaStringValue(arena, start), nil
 		}
-		if r.values[argIdx[1]].isNull() {
-			return nullScalarValue(), nil
+		if r.values[argIdx[0]].isNull() {
+			return statementScalarValue{}, &settingSQLStateError{code: "22004", msg: "SET requires parameter name"}
 		}
-		valStr, err := requireStringArg(name, r.values[argIdx[1]])
+		paramName, err := requireStringArg(name, r.values[argIdx[0]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
+		var valStr string
+		valValid := !r.values[argIdx[1]].isNull()
+		if valValid {
+			valStr, err = requireStringArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		isLocal := false
+		if !r.values[argIdx[2]].isNull() {
+			isLocal, err = requireBoolArg(name, r.values[argIdx[2]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		outVal, outValid, err := settings.SetConfig(paramName, valStr, valValid, isLocal)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if !outValid {
+			return nullScalarValue(), nil
+		}
 		start := len(*arena)
-		*arena = append(*arena, valStr...)
+		*arena = append(*arena, outVal...)
+		return arenaStringValue(arena, start), nil
+	case "current_setting":
+		if argc != 1 && argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: current_setting requires 1 or 2 arguments", ErrScalarType)
+		}
+		if r.values[argIdx[0]].isNull() || (argc == 2 && r.values[argIdx[1]].isNull()) {
+			return nullScalarValue(), nil
+		}
+		paramName, err := requireStringArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		missingOK := false
+		if argc == 2 {
+			missingOK, err = requireBoolArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		settings := r.settingsProvider()
+		if settings == nil {
+			if missingOK {
+				return nullScalarValue(), nil
+			}
+			return statementScalarValue{}, &settingSQLStateError{
+				code: "42704",
+				msg:  fmt.Sprintf("unrecognized configuration parameter %q", paramName),
+			}
+		}
+		outVal, outValid, err := settings.CurrentSetting(paramName, missingOK)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if !outValid {
+			return nullScalarValue(), nil
+		}
+		start := len(*arena)
+		*arena = append(*arena, outVal...)
 		return arenaStringValue(arena, start), nil
 	case "current_schema":
 		if argc != 0 {

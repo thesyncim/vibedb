@@ -62,6 +62,7 @@ func (s *session) transactionTimeoutError() *pgError {
 func (s *session) endTimedOutTransaction() error {
 	if s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
 		s.closeRuntimePortals()
+		s.rollbackHoldCursors()
 		_ = s.sql.Rollback(s.operationContext())
 		s.restoreTxParams(true)
 		s.discardTxNotifications()

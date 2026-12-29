@@ -111,6 +111,7 @@ func (s *Session) SetClock(clock query.Clock) {
 // an UPDATE assignment: sequence functions and the statement's clock.
 type ExprEnv struct {
 	Sequences query.SequenceProvider
+	Settings  query.SessionSettingProvider
 	Clock     query.Clock
 	// Replay is [query.ExecOptions.Replay]: replicated apply sets it.
 	Replay bool
@@ -119,11 +120,16 @@ type ExprEnv struct {
 // bind installs env on an Exec's options for one evaluation.
 func (env ExprEnv) bind(o *query.ExecOptions) {
 	o.Sequences = env.Sequences
+	o.Settings = env.Settings
 	o.Clock = env.Clock
 	o.Replay = env.Replay
 }
 
 // exprEnv is the connection's environment for the current statement.
 func (c *conn) exprEnv() ExprEnv {
-	return ExprEnv{Sequences: &c.sequences, Clock: c.sqlClock()}
+	return ExprEnv{
+		Sequences: &c.sequences,
+		Settings:  c.exec.Options.Settings,
+		Clock:     c.sqlClock(),
+	}
 }

@@ -15,7 +15,7 @@ var scalarFuncNames = [...]string{
 	"citext_cmp", "citext_eq", "citext_hash", "citext_ne", "clock_timestamp",
 	"col_description", "colbert_maxsim", "concat", "concat_ws", "cosine_distance",
 	"crypt", "current_catalog", "current_database", "current_date", "current_role",
-	"current_schema", "current_schemas", "current_time", "current_timestamp", "current_user",
+	"current_schema", "current_schemas", "current_setting", "current_time", "current_timestamp", "current_user",
 	"currval", "date_trunc", "daterange", "daterange_contains_date", "daterange_contains_range",
 	"daterange_overlaps", "digest", "dmetaphone", "dmetaphone_alt", "exp",
 	"extract", "floor", "format_type", "gen_random_bytes", "gen_random_uuid",

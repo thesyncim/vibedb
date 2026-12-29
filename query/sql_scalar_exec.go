@@ -32,10 +32,11 @@ func (r *statementScalar) execute(
 	if r.extState != nil {
 		r.extState.graph = options.Graph
 	}
-	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet) {
+	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet || options.Settings != nil) {
 		st := r.ensureExtState()
 		st.extensions = options.Extensions
 		st.customFuncs = options.CustomFuncs
+		st.settings = options.Settings
 		st.trgmThreshold = options.TrgmSimilarityThreshold
 		st.trgmThresholdSet = options.TrgmSimilarityThresholdSet
 	}
@@ -51,6 +52,7 @@ func (r *statementScalar) execute(
 			r.extState.graph = nil
 			r.extState.extensions = nil
 			r.extState.customFuncs = nil
+			r.extState.settings = nil
 			r.extState.trgmThreshold = 0
 			r.extState.trgmThresholdSet = false
 		}

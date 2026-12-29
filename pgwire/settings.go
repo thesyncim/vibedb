@@ -242,6 +242,12 @@ func (s *session) currentSetting(name string, missingOK bool) (catalogCell, erro
 		}
 		return catalogCell{}, unrecognizedParameter(name)
 	}
+	if _, resolveErr := resolveSetting(name); resolveErr != nil {
+		if missingOK && (resolveErr.code == sqlstateUndefinedObject || resolveErr.code == sqlstateInvalidName) {
+			return catalogCell{}, nil
+		}
+		return catalogCell{}, resolveErr
+	}
 	fixed, err := s.showResult(name)
 	if err != nil {
 		if pgErr, ok := err.(*pgError); ok && missingOK &&
@@ -309,6 +315,32 @@ type settingCall struct {
 	alias     string
 }
 
+// sessionSettingAdapter bridges pgwire's per-session parameter registry to
+// query.SessionSettingProvider for general SQL expression evaluation.
+type sessionSettingAdapter struct {
+	s *session
+}
+
+func (a *sessionSettingAdapter) CurrentSetting(name string, missingOK bool) (string, bool, error) {
+	cell, err := a.s.currentSetting(name, missingOK)
+	if err != nil {
+		return "", false, err
+	}
+	return cell.val, cell.valid, nil
+}
+
+func (a *sessionSettingAdapter) SetConfig(name, value string, valueValid, isLocal bool) (string, bool, error) {
+	var cell catalogCell
+	if valueValid {
+		cell = cellVal(value)
+	}
+	out, err := a.s.setConfig(name, cell, isLocal)
+	if err != nil {
+		return "", false, err
+	}
+	return out.val, out.valid, nil
+}
+
 // parseSettingSelectCancelable recognizes SELECT followed by one or more
 // [pg_catalog.]set_config / current_setting calls, each optionally aliased.
 // It is how clients carry session state (PostgREST sends one SELECT of
@@ -319,6 +351,14 @@ type settingCall struct {
 func parseSettingSelectCancelable(
 	src string,
 	check func() error,
+) (calls []settingCall, wireParams int, recognized bool, err error) {
+	return parseSettingSelectMode(src, check, false)
+}
+
+func parseSettingSelectMode(
+	src string,
+	check func() error,
+	allowFallback bool,
 ) (calls []settingCall, wireParams int, recognized bool, err error) {
 	s := newScanner(src, check)
 	defer func() {
@@ -351,6 +391,9 @@ func parseSettingSelectCancelable(
 		for {
 			arg, dollar, q, ok := s.parseSettingArg(&nextPositional)
 			if !ok {
+				if allowFallback {
+					return nil, 0, false, nil
+				}
 				return nil, 0, true, newError(sqlstateFeatureNotSupported,
 					call.alias+" arguments must be literals, NULL, TRUE, FALSE or bound parameters")
 			}

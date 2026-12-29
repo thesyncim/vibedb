@@ -3,6 +3,7 @@ package pgwire
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -69,6 +70,8 @@ type prepared struct {
 	set setCommand
 	// copy is the decoded COPY FROM STDIN / TO STDOUT command.
 	copy *copyCommand
+	// cursor is the decoded DECLARE, FETCH, MOVE, or CLOSE command.
+	cursor *cursorCommand
 	// notify is the decoded LISTEN, UNLISTEN, or NOTIFY command.
 	notify *notifyCommand
 	// pgNotify is the decoded SELECT pg_notify(...) command.
@@ -86,6 +89,12 @@ type prepared struct {
 	// deallocateName / deallocateAll capture SQL-level DEALLOCATE targets.
 	deallocateName string
 	deallocateAll  bool
+	// sqlPrepare / sqlExecute carry decoded SQL-level PREPARE / EXECUTE commands.
+	sqlPrepare  *sqlPrepareCommand
+	sqlExecute  *sqlExecuteCommand
+	fromSQL     bool
+	prepareSQL  string
+	prepareTime time.Time
 	// typedResults records the session's vibedb.typed_results setting when
 	// cols were constructed so unnamed Parse reuse never serves stale OIDs.
 	typedResults bool
@@ -131,6 +140,11 @@ func (p *prepared) release() {
 		_ = p.runtime.Close()
 		p.runtime = nil
 	}
+	if p.cursor != nil && p.cursor.inner != nil {
+		p.cursor.inner.release()
+		p.cursor.inner = nil
+	}
+	p.cursor = nil
 	p.paramKinds = nil
 	p.paramTypes = nil
 	p.paramTypePositions = nil
@@ -147,6 +161,9 @@ func (p *prepared) release() {
 	p.directSeqParamCount = 0
 	p.statTable = nil
 	p.statEntry = nil
+	p.sqlPrepare = nil
+	p.sqlExecute = nil
+	p.prepareSQL = ""
 }
 
 // statementCommandTag maps transaction and savepoint statement kinds to their
@@ -271,6 +288,23 @@ func (s *session) prepare(
 		p.tag = "DISCARD"
 		return p, nil
 
+	case kindPrepare:
+		cmd, err := parseSQLPrepareCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		p.sqlPrepare = cmd
+		p.tag = "PREPARE"
+		return p, nil
+
+	case kindExecute:
+		cmd, err := parseSQLExecuteCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		p.sqlExecute = cmd
+		return p, nil
+
 	case kindDeallocate:
 		name, all, err := parseDeallocateCancelable(text, s.cancelCheck)
 		if err != nil {
@@ -283,6 +317,78 @@ func (s *session) prepare(
 		} else {
 			p.tag = "DEALLOCATE"
 		}
+		return p, nil
+
+	case kindDeclare:
+		cmd, err := parseDeclareCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		inner, err := s.prepare("", cmd.query, declaredOIDs)
+		if err != nil {
+			return nil, err
+		}
+		if inner.fixed == nil && (inner.runtime == nil || !inner.runtime.ReturnsRows()) {
+			inner.release()
+			return nil, newError(sqlstateSyntaxError, "DECLARE CURSOR query must return rows")
+		}
+		cmd.inner = inner
+		p.cursor = cmd
+		p.tag = "DECLARE CURSOR"
+		p.paramOrder = inner.paramOrder
+		p.wireParams = inner.wireParams
+		p.paramKinds = inner.paramKinds
+		p.paramTypes = inner.paramTypes
+		p.paramTypePositions = inner.paramTypePositions
+		p.paramPositions = inner.paramPositions
+		p.colParamOIDs = inner.colParamOIDs
+		p.dmlValueParams = inner.dmlValueParams
+		return p, nil
+
+	case kindFetch:
+		cmd, err := parseFetchOrMoveCancelable(text, false, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		if cur := s.getHoldCursor(cmd.name); cur != nil {
+			cmd.binary = cur.binary
+			p.cursor = cmd
+			p.cols = cur.cols
+			return p, nil
+		}
+		if s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction {
+			if rt, rtErr := s.sql.Prepare(s.operationContext(), text); rtErr == nil {
+				p.runtime = rt
+				if rt.ReturnsRows() {
+					p.cols = columnsFor(nil, rt.Columns(), rt.AppendSchema(nil))
+				}
+				return p, nil
+			} else if pg := s.backendError(rtErr, text); pg != nil {
+				if pg.code == sqlstateInvalidCursorName {
+					return nil, newError(sqlstateInvalidCursorName,
+						fmt.Sprintf("cursor %q does not exist", cmd.name))
+				}
+				return nil, pg
+			}
+		}
+		p.cursor = cmd
+		return p, nil
+
+	case kindMove:
+		cmd, err := parseFetchOrMoveCancelable(text, true, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		p.cursor = cmd
+		return p, nil
+
+	case kindClose:
+		cmd, err := parseCloseCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		p.cursor = cmd
+		p.tag = "CLOSE CURSOR"
 		return p, nil
 
 	case kindCopy:
@@ -335,7 +441,7 @@ func (s *session) prepare(
 			p.cols = []column{{name: pgCmd.alias, typ: typeVoid}}
 			return p, nil
 		}
-		if calls, wireParams, ok, err := parseSettingSelectCancelable(text, s.cancelCheck); err != nil {
+		if calls, wireParams, ok, err := parseSettingSelectMode(text, s.cancelCheck, s.hasSettingHook()); err != nil {
 			return nil, s.backendError(err, text)
 		} else if ok {
 			p.kind, p.settingCalls, p.tag = kindSettingSelect, calls, "SELECT 1"
@@ -350,6 +456,12 @@ func (s *session) prepare(
 			return nil, s.backendError(err, text)
 		} else if ok {
 			p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
+			return p, nil
+		}
+		if fixed, ok, err := s.preparedStatementsInTxShim(text, s.cancelCheck); err != nil {
+			return nil, asPGErrorIn(err, text)
+		} else if ok {
+			p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
 			return p, nil
 		}
 		shim := shimFunctions{
@@ -395,7 +507,12 @@ func (s *session) prepare(
 	p.lowered = lowered
 	parameterTypes := declaredOccurrenceTypes(declaredOIDs, order)
 	var runtime BackendStatement
-	if typed, ok := s.sql.(BackendSessionParameterPreparer); ok &&
+	if s.sql.State() == sqldriver.SessionInTransaction && s.hasVirtualStatsHook() && hasVirtualStatRef(lowered) {
+		runtime, err = s.prepareVirtualStats(s.operationContext(), lowered, parameterTypes)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+	} else if typed, ok := s.sql.(BackendSessionParameterPreparer); ok &&
 		len(parameterTypes) != 0 {
 		runtime, err = typed.PrepareWithParameterTypes(
 			s.operationContext(), lowered, parameterTypes,
@@ -421,7 +538,16 @@ func (s *session) prepare(
 			}
 			return p, nil
 		}
-		return nil, s.backendError(err, text)
+		if s.sql.State() == sqldriver.SessionIdle && s.hasVirtualStatsHook() && hasVirtualStatRef(lowered) {
+			if vsRuntime, vsErr := s.prepareVirtualStats(s.operationContext(), lowered, parameterTypes); vsErr == nil {
+				runtime = vsRuntime
+				err = nil
+			} else {
+				return nil, s.backendError(vsErr, text)
+			}
+		} else {
+			return nil, s.backendError(err, text)
+		}
 	}
 	p.runtime = runtime
 	p.paramOrder = order

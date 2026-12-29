@@ -63,7 +63,13 @@ const (
 	kindReset
 	kindShow
 	kindDiscard
+	kindPrepare
+	kindExecute
 	kindDeallocate
+	kindDeclare
+	kindFetch
+	kindMove
+	kindClose
 	kindCopy
 	kindListen
 	kindUnlisten
@@ -87,12 +93,6 @@ func unsupportedStatementReason(upper string) string {
 		return "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE"
 	case "VACUUM", "REINDEX", "CLUSTER":
 		return "storage maintenance is the owning application's, not a client's"
-	case "PREPARE":
-		return "SQL-level PREPARE is not supported: use the extended query protocol's Parse message, which every client library exposes"
-	case "EXECUTE":
-		return "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages"
-	case "DECLARE", "MOVE":
-		return "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here"
 	case "LOCK":
 		return "there is no lock manager: readers never block and there is nothing to lock against"
 	default:
@@ -158,9 +158,21 @@ func classifyWord(word string, s *scanner) (statementKind, string) {
 		return kindDiscard, ""
 	case "SAVEPOINT":
 		return kindSavepoint, ""
+	case "PREPARE":
+		return kindPrepare, ""
+	case "EXECUTE":
+		return kindExecute, ""
 	case "DEALLOCATE":
 		return kindDeallocate, ""
-	case "MOVE", "LOCK", "VACUUM", "REPLACE", "REINDEX", "CLUSTER", "PREPARE", "EXECUTE", "DECLARE":
+	case "DECLARE":
+		return kindDeclare, ""
+	case "FETCH":
+		return kindFetch, ""
+	case "MOVE":
+		return kindMove, ""
+	case "CLOSE":
+		return kindClose, ""
+	case "LOCK", "VACUUM", "REPLACE", "REINDEX", "CLUSTER":
 		return kindCatalogSQL, unsupportedStatementReason(string(appendASCIIUpper(buf[:0], word)))
 	default:
 		return kindCatalogSQL, ""
@@ -455,7 +467,7 @@ func (kind statementKind) takesSnapshot() bool {
 	switch kind {
 	case kindEmpty, kindBegin, kindCommit, kindRollback,
 		kindSavepoint, kindReleaseSavepoint, kindRollbackToSavepoint,
-		kindSet, kindReset, kindShow, kindDiscard,
+		kindSet, kindReset, kindShow, kindDiscard, kindClose,
 		kindListen, kindUnlisten, kindNotify:
 		return false
 	default:

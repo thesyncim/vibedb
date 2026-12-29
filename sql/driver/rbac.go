@@ -216,7 +216,7 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	if table == "" || priv == 0 {
 		return reqs
 	}
-	if priv == sqlast.PrivSelect && isVirtualCatalogTable(table) {
+	if priv == sqlast.PrivSelect && (isVirtualCatalogTable(table) || canonicalVirtualStatTable(table) != "") {
 		return reqs
 	}
 	mask := uint8(priv)

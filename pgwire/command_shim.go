@@ -425,7 +425,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	}
 	switch {
 	case eqUpperASCII(word, "VERSION"):
-		return shimColumn{name: "version", value: cellVal(versionString), typ: typeText}, true
+		return shimColumn{name: "version", value: cellVal(fn.server.effectiveVersionString()), typ: typeText}, true
 	case eqUpperASCII(word, "CURRENT_DATABASE"):
 		return shimColumn{name: "current_database", value: cellVal(fn.database), typ: typeText}, true
 	case eqUpperASCII(word, "CURRENT_SCHEMA"):
