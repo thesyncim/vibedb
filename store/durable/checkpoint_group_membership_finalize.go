@@ -37,9 +37,6 @@ func (g *CheckpointGroup) FinalizeMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked && !g.opts.WALBackedAdoptExisting {
-		return ErrCheckpointMembershipTransition
-	}
 	prior, err := g.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(prior) != witness || prior.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
@@ -133,9 +130,6 @@ func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransition(
 	defer g.mu.Unlock()
 	if err := g.checkUsableLocked(); err != nil {
 		return err
-	}
-	if g.walBacked && !g.opts.WALBackedAdoptExisting {
-		return ErrCheckpointMembershipTransition
 	}
 	record, err := g.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(record) != witness || record.authorization != authorization {

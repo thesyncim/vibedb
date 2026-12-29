@@ -619,7 +619,8 @@ func prepareCheckpointGroupSeed(
 	// activation; already-clean images incur no redundant Flush or scan.
 	for _, member := range ordered {
 		member.collection.writer.Lock()
-		pending := member.collection.journal == nil || member.collection.journal.Cursor() != 0
+		pending := (member.collection.journal != nil && member.collection.journal.Cursor() != 0) ||
+			member.collection.hasPendingWALBackedStateLocked()
 		member.collection.writer.Unlock()
 		if pending {
 			if err := member.collection.Flush(); err != nil {

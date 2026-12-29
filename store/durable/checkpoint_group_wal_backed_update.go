@@ -12,6 +12,9 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
+	if err := g.checkSeededUpdateLocked(update); err != nil {
+		return err
+	}
 	if err := g.validateCheckpointGroupUpdateSequence(update); err != nil {
 		return err
 	}
