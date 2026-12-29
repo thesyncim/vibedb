@@ -131,22 +131,13 @@ func (o CommitterOptions) normalized(bufferCount int) (CommitterOptions, error) 
 	if o.CoalesceDelay < 0 || o.CoalesceDelay > maxCommitCoalesce {
 		return CommitterOptions{}, fmt.Errorf("%w: coalesce delay %s", ErrInvalidWrite, o.CoalesceDelay)
 	}
-	if o.MaterializationDamageGranule != 0 &&
-		(o.MaterializationDamageGranule < MaterializationJournalMinSectorSize ||
-			o.MaterializationDamageGranule&(o.MaterializationDamageGranule-1) != 0 ||
-			o.MaterializationDamageGranule > MaterializationJournalMaxData) {
+	if o.MaterializationDamageGranule != 0 {
 		return CommitterOptions{}, fmt.Errorf(
-			"%w: materialization damage granule %d",
+			"%w: canonical materialization is retired (damage granule %d)",
 			ErrInvalidWrite, o.MaterializationDamageGranule,
 		)
 	}
 	if o.ManualCheckpoint {
-		if o.MaterializationDamageGranule != 0 {
-			return CommitterOptions{}, fmt.Errorf(
-				"%w: manual checkpoint with canonical materialization",
-				ErrInvalidWrite,
-			)
-		}
 		o.prewriteGenerationWatermark = o.GroupLimit/2 + 1
 		// A requested checkpoint is one root cut, not a sequence of partially
 		// durable logical generations. Every retained batch therefore belongs
@@ -189,27 +180,19 @@ const (
 // high-water mark after publication or Abort. After publication or Abort, it
 // is invalid until Begin returns that slot again.
 type Batch struct {
-	committer                     *Committer
-	pages                         []Write
-	bufferIndexes                 []uint32
-	root                          Write
-	rootGeneration                uint64
-	rootFileEnd                   uint64
-	journal                       Write
-	journalSequence               uint64
-	journalSlot                   uint32
-	journalCapsuleChecksum        uint32
-	materializationPatchCount     uint16
-	materializationTargetMask     uint8
-	materializationPatchChecksums [MaterializationJournalMaxPatches]uint32
-	materialized                  bool
-	dataBufferCount               uint16
-	generation                    uint64
-	index                         uint32
-	state                         atomic.Uint32
-	publicationDescriptor         []byte
-	expectedPreviousGeneration    uint64
-	conditionalPublication        bool
+	committer                  *Committer
+	pages                      []Write
+	bufferIndexes              []uint32
+	root                       Write
+	rootGeneration             uint64
+	rootFileEnd                uint64
+	dataBufferCount            uint16
+	generation                 uint64
+	index                      uint32
+	state                      atomic.Uint32
+	publicationDescriptor      []byte
+	expectedPreviousGeneration uint64
+	conditionalPublication     bool
 }
 
 // ensureDescriptorStorage grows one exclusively claimed batch slot to the
@@ -257,7 +240,7 @@ func (b *Batch) SetExpectedPreviousGeneration(generation uint64) error {
 // grow after Begin; every retained page must still be initialized with
 // SetPage.
 func (b *Batch) ResizePages(pageCount int) error {
-	if b == nil || b.state.Load() != batchOwned || b.materialized ||
+	if b == nil || b.state.Load() != batchOwned ||
 		pageCount < 0 || pageCount > len(b.pages) {
 		return ErrBatchState
 	}
@@ -422,34 +405,25 @@ type Committer struct {
 	waitMu sync.Mutex
 	wait   *sync.Cond
 
-	commitScratch                      []Write
-	groupPageLimit                     int
-	groupScratch                       []*Batch
-	deviceCommits                      atomic.Uint64
-	batchesDone                        atomic.Uint64
-	materializedDone                   atomic.Uint64
-	materializationJournalBytes        atomic.Uint64
-	materializationTargetBytes         atomic.Uint64
-	materializationFullWriteBytes      atomic.Uint64
-	materializationBarriers            atomic.Uint64
-	supersededRootWrites               atomic.Uint64
-	supersededRootBytes                atomic.Uint64
-	supersededPageWrites               atomic.Uint64
-	mergedGenerations                  atomic.Uint64
-	supersededPageBytes                atomic.Uint64
-	tailWitnessWrites                  atomic.Uint64
-	tailWitnessBytes                   atomic.Uint64
-	prewrittenPageWrites               atomic.Uint64
-	prewrittenPageBytes                atomic.Uint64
-	prewriteDisabled                   atomic.Bool
-	prewritePulseDone                  atomic.Bool
-	deviceBytes                        atomic.Uint64
-	materializationNextSequence        atomic.Uint64
-	materializationNextSlot            atomic.Uint32
-	materializationPublished           atomic.Bool
-	materializationRecoveryInitialized atomic.Bool
-	backend                            Backend
-	observerRequiresDescriptor         bool
+	commitScratch              []Write
+	groupPageLimit             int
+	groupScratch               []*Batch
+	deviceCommits              atomic.Uint64
+	batchesDone                atomic.Uint64
+	supersededRootWrites       atomic.Uint64
+	supersededRootBytes        atomic.Uint64
+	supersededPageWrites       atomic.Uint64
+	mergedGenerations          atomic.Uint64
+	supersededPageBytes        atomic.Uint64
+	tailWitnessWrites          atomic.Uint64
+	tailWitnessBytes           atomic.Uint64
+	prewrittenPageWrites       atomic.Uint64
+	prewrittenPageBytes        atomic.Uint64
+	prewriteDisabled           atomic.Bool
+	prewritePulseDone          atomic.Bool
+	deviceBytes                atomic.Uint64
+	backend                    Backend
+	observerRequiresDescriptor bool
 	// waiters counts callers blocked in Wait. It distinguishes the two writers
 	// that group commit must treat differently: one whose Put has already
 	// returned, for whom a coalescing window costs nothing, and one still
@@ -571,7 +545,6 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 	}
 	c.waitCond.L = &c.waitMu
 	c.wait = &c.waitCond
-	c.materializationNextSequence.Store(1)
 	for i := range c.batches {
 		batch := &c.batches[i]
 		batch.committer = c
@@ -915,29 +888,24 @@ func (c *Committer) Stats() CommitterStats {
 	durable := c.durable.Load()
 	queued := c.tail.Load() - c.head.Load()
 	return CommitterStats{
-		Backend:                       c.backend,
-		PublishedGeneration:           published,
-		DurableGeneration:             durable,
-		FallbackGeneration:            c.fallback.Load(),
-		QueuedGenerations:             queued,
-		DeviceCommits:                 c.deviceCommits.Load(),
-		CommittedBatches:              c.batchesDone.Load(),
-		MaterializedBatches:           c.materializedDone.Load(),
-		MaterializationJournalBytes:   c.materializationJournalBytes.Load(),
-		MaterializationTargetBytes:    c.materializationTargetBytes.Load(),
-		MaterializationFullWriteBytes: c.materializationFullWriteBytes.Load(),
-		MaterializationBarriers:       c.materializationBarriers.Load(),
-		LargestGroup:                  c.largestGroup.Load(),
-		SupersededRootWrites:          c.supersededRootWrites.Load(),
-		SupersededRootBytes:           c.supersededRootBytes.Load(),
-		SupersededPageWrites:          c.supersededPageWrites.Load(),
-		MergedGenerations:             c.mergedGenerations.Load(),
-		SupersededPageBytes:           c.supersededPageBytes.Load(),
-		TailWitnessWrites:             c.tailWitnessWrites.Load(),
-		TailWitnessBytes:              c.tailWitnessBytes.Load(),
-		PrewrittenPageWrites:          c.prewrittenPageWrites.Load(),
-		PrewrittenPageBytes:           c.prewrittenPageBytes.Load(),
-		DeviceBytes:                   c.deviceBytes.Load(),
+		Backend:              c.backend,
+		PublishedGeneration:  published,
+		DurableGeneration:    durable,
+		FallbackGeneration:   c.fallback.Load(),
+		QueuedGenerations:    queued,
+		DeviceCommits:        c.deviceCommits.Load(),
+		CommittedBatches:     c.batchesDone.Load(),
+		LargestGroup:         c.largestGroup.Load(),
+		SupersededRootWrites: c.supersededRootWrites.Load(),
+		SupersededRootBytes:  c.supersededRootBytes.Load(),
+		SupersededPageWrites: c.supersededPageWrites.Load(),
+		MergedGenerations:    c.mergedGenerations.Load(),
+		SupersededPageBytes:  c.supersededPageBytes.Load(),
+		TailWitnessWrites:    c.tailWitnessWrites.Load(),
+		TailWitnessBytes:     c.tailWitnessBytes.Load(),
+		PrewrittenPageWrites: c.prewrittenPageWrites.Load(),
+		PrewrittenPageBytes:  c.prewrittenPageBytes.Load(),
+		DeviceBytes:          c.deviceBytes.Load(),
 	}
 }
 

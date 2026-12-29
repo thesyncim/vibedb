@@ -104,17 +104,6 @@ func TestWALSOTADirtyBufferParity(t *testing.T) {
 	if _, gotN, derr := decodeTxnMarkerRecord(buf[:rn], 2); derr != nil || gotN != rn {
 		t.Fatalf("decodeTxnMarkerRecord(retire): gotN=%d want=%d err=%v", gotN, rn, derr)
 	}
-
-	// EncodeMaterializationJournal into dirty buffer.
-	fixture := newMaterializationJournalFixture(t, 42)
-	slot := make([]byte, MaterializationJournalSize)
-	fillFF(slot)
-	if _, err := EncodeMaterializationJournal(slot, fixture.header, fixture.targets, fixture.patches); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := OpenMaterializationJournal(slot); err != nil {
-		t.Fatalf("OpenMaterializationJournal(dirty): %v", err)
-	}
 }
 
 func TestWALSOTAZeroAllocs(t *testing.T) {
@@ -134,8 +123,6 @@ func TestWALSOTAZeroAllocs(t *testing.T) {
 	batchRec := RecoveryRecord{Sequence: 1, Generation: 2, Kind: recoveryRecordKindBatch, Entries: entries}
 	dst := make([]byte, 16<<10)
 	targets := []TxnTableRef{{StoreID: [16]byte{1}, JournalID: [16]byte{2}, PreparedGeneration: 5}}
-	fixture := newMaterializationJournalFixture(t, 77)
-	slot := make([]byte, MaterializationJournalSize)
 
 	if a := testing.AllocsPerRun(100, func() {
 		if _, err := EncodeRecoveryRecord(dst, sector, rec); err != nil {
@@ -148,12 +135,6 @@ func TestWALSOTAZeroAllocs(t *testing.T) {
 			panic(err)
 		}
 		if _, err := encodeTxnRetirementRecord(dst, 2, [16]byte{3}); err != nil {
-			panic(err)
-		}
-		if _, err := EncodeMaterializationJournal(slot, fixture.header, fixture.targets, fixture.patches); err != nil {
-			panic(err)
-		}
-		if _, err := OpenMaterializationJournal(slot); err != nil {
 			panic(err)
 		}
 	}); a != 0 {
@@ -219,13 +200,4 @@ func BenchmarkEncodeTxnDecision16(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-}
-
-func BenchmarkMaterializationUpdateZeroes4K(b *testing.B) {
-	var sink uint32
-	b.ResetTimer()
-	for range b.N {
-		sink = materializationUpdateZeroes(sink, 4096)
-	}
-	materializationJournalBenchmarkChecksum = uint64(sink)
 }

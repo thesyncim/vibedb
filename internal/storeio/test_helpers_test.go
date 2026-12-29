@@ -60,7 +60,7 @@ func SegmentedTabletRouterRoutingBytesPerDocument(
 }
 
 func (b *Batch) PageBuffer(page int) ([]byte, error) {
-	if b == nil || b.state.Load() != batchOwned || b.materialized ||
+	if b == nil || b.state.Load() != batchOwned ||
 		page < 0 || page >= len(b.pages) {
 		return nil, ErrBatchState
 	}
@@ -77,7 +77,7 @@ func (b *Batch) PageBuffer(page int) ([]byte, error) {
 }
 
 func (b *Batch) SetPage(page int, offset int64, length int) error {
-	if b == nil || b.state.Load() != batchOwned || b.materialized ||
+	if b == nil || b.state.Load() != batchOwned ||
 		page < 0 || page >= len(b.pages) {
 		return ErrBatchState
 	}
@@ -114,10 +114,6 @@ func (b *Batch) Publish(generation uint64) error {
 		return ErrBatchState
 	}
 	return b.committer.publish(b, generation, nil)
-}
-
-func (c *Committer) BeginMaterialized(patchWriteCount int) (*Batch, error) {
-	return c.beginHybridMaterialized(0, patchWriteCount)
 }
 
 func testMutableStoreDataStart(pageSize uint32) uint64 {

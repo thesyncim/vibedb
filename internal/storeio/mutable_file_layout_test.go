@@ -94,17 +94,6 @@ func TestMutableStoreLayoutReservedPrefixIsNeverAllocatable(t *testing.T) {
 				pageSize, err, ErrInvalidWrite,
 			)
 		}
-		targetRef := ref
-		targetRef.Kind = PageOverflow
-		if err := validateMaterializationTargetRef(MaterializationJournalHeader{
-			StoreID: storeID, Sequence: 1, TargetGeneration: 2,
-			PageSize: pageSize, SectorSize: MaterializationJournalMinSectorSize,
-		}, targetRef); !errors.Is(err, ErrInvalidWrite) {
-			t.Fatalf(
-				"page size %d reserved journal target error = %v, want %v",
-				pageSize, err, ErrInvalidWrite,
-			)
-		}
 		tx := WriteTransaction{
 			options: WriteTransactionOptions{
 				Generation: 2, PageSize: pageSize, FileEnd: fileEnd,

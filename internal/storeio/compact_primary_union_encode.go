@@ -696,3 +696,24 @@ func tryBuildUnionStripePayload(
 	}
 	return payload, true, nil
 }
+
+func inplaceKeyHash(key []byte) uint64 {
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	i := 0
+	for ; i+8 <= len(key); i += 8 {
+		h ^= binary.LittleEndian.Uint64(key[i:])
+		h *= prime64
+	}
+	for ; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}

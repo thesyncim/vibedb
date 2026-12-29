@@ -3,6 +3,10 @@ package storeio
 import "fmt"
 
 const (
+	// MaterializationJournalSize preserves the fixed 4-KiB reserved slot size
+	// in the mutable file prefix so DataStart stays compatible with existing
+	// format-0 files after retirement of the in-place undo capsule writer.
+	MaterializationJournalSize   = 4096
 	materializationJournalCopies = 2
 )
 

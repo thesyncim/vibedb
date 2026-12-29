@@ -102,130 +102,6 @@ func format0PostingPage(t *testing.T) []byte {
 	return encoded
 }
 
-func format0MaterializationMaxPatches(t *testing.T) []byte {
-	t.Helper()
-	const pageSize = uint32(8192)
-	layout, err := MutableStoreLayout(pageSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	header := MaterializationJournalHeader{
-		StoreID:          format0StoreID,
-		Sequence:         17,
-		TargetGeneration: 8,
-		PageSize:         pageSize,
-		SectorSize:       MaterializationJournalMinSectorSize,
-	}
-	ref := PageRef{
-		Offset:     layout.DataStart,
-		LogicalID:  5,
-		Generation: 7,
-		Length:     pageSize,
-		Kind:       PageOverflow,
-	}
-	before := make([]byte, pageSize)
-	payload, err := InitPage(before, PageHeader{
-		StoreID:       format0StoreID,
-		Generation:    ref.Generation,
-		LogicalID:     ref.LogicalID,
-		PageSize:      ref.Length,
-		PayloadLength: ref.Length - PageHeaderSize - PageTrailerSize,
-		Kind:          ref.Kind,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	clear(payload)
-	if _, err := SealPage(before); err != nil {
-		t.Fatal(err)
-	}
-	after := append([]byte(nil), before...)
-	offsets := [...]uint32{0, 1024, 2048, 3072, 4096, 5120, 7680}
-	patches := make([]MaterializationPatch, len(offsets))
-	for rank, offset := range offsets {
-		patches[rank] = MaterializationPatch{
-			Offset: offset,
-			Data:   before[offset : offset+MaterializationJournalMinSectorSize],
-		}
-		if offset != 7680 {
-			at := int(offset) + 64 + rank
-			after[at] ^= byte(0x41 + rank)
-		}
-	}
-	if _, err := SealPage(after); err != nil {
-		t.Fatal(err)
-	}
-	target, err := BuildMaterializationTarget(
-		header, ref, before, after, patches, 0,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dst := make([]byte, MaterializationJournalSize)
-	encoded, err := EncodeMaterializationJournal(
-		dst, header, []MaterializationTarget{target}, patches,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return encoded
-}
-
-func format0MaterializationMaxTargets(t *testing.T) []byte {
-	t.Helper()
-	layout, err := MutableStoreLayout(format0PageSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	header := MaterializationJournalHeader{
-		StoreID:          format0StoreID,
-		Sequence:         18,
-		TargetGeneration: 8,
-		PageSize:         format0PageSize,
-		SectorSize:       MaterializationJournalMinSectorSize,
-	}
-	targets := make([]MaterializationTarget, MaterializationJournalMaxTargets)
-	patches := make([]MaterializationPatch, MaterializationJournalMaxTargets)
-	for rank := range targets {
-		ref := PageRef{
-			Offset:    layout.DataStart + uint64(rank)*uint64(format0PageSize),
-			LogicalID: uint64(10 + rank), Generation: 7,
-			Length: format0PageSize, Kind: PageOverflow,
-		}
-		before := make([]byte, format0PageSize)
-		payload, initErr := InitPage(before, PageHeader{
-			StoreID: format0StoreID, Generation: ref.Generation,
-			LogicalID: ref.LogicalID, PageSize: ref.Length,
-			PayloadLength: 128, Kind: ref.Kind,
-		})
-		if initErr != nil {
-			t.Fatal(initErr)
-		}
-		clear(payload)
-		if _, sealErr := SealPage(before); sealErr != nil {
-			t.Fatal(sealErr)
-		}
-		patches[rank] = MaterializationPatch{
-			Target: uint16(rank),
-			Offset: 0,
-			Data:   before[:MaterializationJournalMinSectorSize],
-		}
-		target, buildErr := BuildMaterializationTarget(
-			header, ref, before, before, patches[rank:rank+1], uint16(rank),
-		)
-		if buildErr != nil {
-			t.Fatal(buildErr)
-		}
-		targets[rank] = target
-	}
-	dst := make([]byte, MaterializationJournalSize)
-	encoded, err := EncodeMaterializationJournal(dst, header, targets, patches)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return encoded
-}
-
 func readFormat0Golden(t *testing.T, name string) []byte {
 	t.Helper()
 	path := filepath.Join("testdata", "format0", name+".hex")
@@ -316,12 +192,10 @@ func sparseFormat0Golden(image []byte) string {
 func TestFormat0PrintGolden(t *testing.T) {
 	name := os.Getenv("STOREIO_FORMAT0_GOLDEN")
 	builders := map[string]func(*testing.T) []byte{
-		"mutable_prefix_4k":           format0MutablePrefix,
-		"empty_inline_superblock":     func(t *testing.T) []byte { return format0InlineRoot(t, 7) },
-		"sealed_inline_superblock":    func(t *testing.T) []byte { return format0InlineRootWithCapacity(t, 7, 1<<30) },
-		"posting_page":                format0PostingPage,
-		"materialization_max_patches": format0MaterializationMaxPatches,
-		"materialization_max_targets": format0MaterializationMaxTargets,
+		"mutable_prefix_4k":        format0MutablePrefix,
+		"empty_inline_superblock":  func(t *testing.T) []byte { return format0InlineRoot(t, 7) },
+		"sealed_inline_superblock": func(t *testing.T) []byte { return format0InlineRootWithCapacity(t, 7, 1<<30) },
+		"posting_page":             format0PostingPage,
 	}
 	build, ok := builders[name]
 	if !ok {
@@ -359,16 +233,6 @@ func resealFormat0Inline(image []byte) {
 	)
 }
 
-func resealFormat0Journal(image []byte) {
-	checksum := PageChecksum(image[:materializationTrailerAt])
-	binary.LittleEndian.PutUint32(
-		image[materializationTrailerAt:materializationTrailerAt+4], checksum,
-	)
-	binary.LittleEndian.PutUint32(
-		image[materializationTrailerAt+4:], ^checksum,
-	)
-}
-
 func TestFormat0LayoutConstantsAndKinds(t *testing.T) {
 	for name, gotWant := range map[string][2]int{
 		"PageHeaderSize":                   {PageHeaderSize, 64},
@@ -402,12 +266,6 @@ func TestFormat0LayoutConstantsAndKinds(t *testing.T) {
 		"InlineSuperblockSize":             {InlineSuperblockSize, 4096},
 		"InlineFreeDeltaCapacity":          {InlineFreeDeltaCapacity, 106},
 		"MaterializationJournalSize":       {MaterializationJournalSize, 4096},
-		"MaterializationJournalHeaderSize": {MaterializationJournalHeaderSize, 112},
-		"MaterializationTargetRecordSize":  {MaterializationTargetRecordSize, 56},
-		"MaterializationPatchRecordSize":   {MaterializationPatchRecordSize, 16},
-		"MaterializationJournalMaxTargets": {MaterializationJournalMaxTargets, 6},
-		"MaterializationJournalMaxPatches": {MaterializationJournalMaxPatches, 7},
-		"MaterializationJournalMaxData":    {MaterializationJournalMaxData, 3584},
 		"PostingPagePayloadHeaderSize":     {PostingPagePayloadHeaderSize, 32},
 		"PostingSegmentHeaderSize":         {PostingSegmentHeaderSize, 48},
 	} {
@@ -482,11 +340,6 @@ func TestFormat0GoldenMutablePrefix(t *testing.T) {
 		slot := prefix[offset : offset+MaterializationJournalSize]
 		if !allZero(slot) {
 			t.Fatalf("empty journal at %#x is non-zero", offset)
-		}
-		if _, err := OpenMaterializationJournal(slot); !errors.Is(
-			err, ErrMaterializationJournalNotFound,
-		) {
-			t.Fatalf("empty journal at %#x = %v", offset, err)
 		}
 	}
 }
@@ -573,63 +426,6 @@ func TestFormat0GoldenRepresentativePageKinds(t *testing.T) {
 	}
 }
 
-func TestFormat0GoldenMaterializationJournals(t *testing.T) {
-	maxPatches := format0MaterializationMaxPatches(t)
-	compareFormat0Golden(t, "materialization_max_patches", maxPatches)
-	view, err := OpenMaterializationJournal(maxPatches)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if view.Len() != 1 ||
-		view.PatchLen() != MaterializationJournalMaxPatches ||
-		view.DataLen() != MaterializationJournalMaxData {
-		t.Fatalf(
-			"max-patch journal = targets %d patches %d data %d",
-			view.Len(), view.PatchLen(), view.DataLen(),
-		)
-	}
-	if got := binary.LittleEndian.Uint32(maxPatches[88:92]); got != MaterializationJournalHeaderSize {
-		t.Fatalf("target table offset = %d", got)
-	}
-	wantPatchOffset := MaterializationJournalHeaderSize + MaterializationTargetRecordSize
-	wantDataOffset := wantPatchOffset +
-		MaterializationJournalMaxPatches*MaterializationPatchRecordSize
-	if got := binary.LittleEndian.Uint32(maxPatches[92:96]); got != uint32(wantPatchOffset) {
-		t.Fatalf("patch table offset = %d, want %d", got, wantPatchOffset)
-	}
-	if got := binary.LittleEndian.Uint32(maxPatches[96:100]); got != uint32(wantDataOffset) {
-		t.Fatalf("data offset = %d, want %d", got, wantDataOffset)
-	}
-	for rank := 0; rank < view.PatchLen(); rank++ {
-		patch, ok := view.PatchAt(rank)
-		if !ok || len(patch.Data) != MaterializationJournalMinSectorSize {
-			t.Fatalf("patch %d = (%+v,%v)", rank, patch, ok)
-		}
-		record := wantPatchOffset + rank*MaterializationPatchRecordSize
-		assertFormat0Zero(t, maxPatches, record+12, record+16)
-	}
-	dataEnd := wantDataOffset + view.DataLen()
-	assertFormat0Zero(t, maxPatches, dataEnd, materializationTrailerAt)
-	assertFormat0Checksum(t, maxPatches, materializationTrailerAt)
-
-	maxTargets := format0MaterializationMaxTargets(t)
-	compareFormat0Golden(t, "materialization_max_targets", maxTargets)
-	targetView, err := OpenMaterializationJournal(maxTargets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if targetView.Len() != MaterializationJournalMaxTargets ||
-		targetView.PatchLen() != MaterializationJournalMaxTargets ||
-		targetView.DataLen() != MaterializationJournalMaxTargets*
-			MaterializationJournalMinSectorSize {
-		t.Fatalf(
-			"max-target journal = targets %d patches %d data %d",
-			targetView.Len(), targetView.PatchLen(), targetView.DataLen(),
-		)
-	}
-	assertFormat0Checksum(t, maxTargets, materializationTrailerAt)
-}
-
 func TestFormat0GoldensRejectCorruptionAndNonzeroVersions(t *testing.T) {
 	inline := append([]byte(nil), readFormat0Golden(t, "empty_inline_superblock")...)
 	inline[48] ^= 1
@@ -688,48 +484,5 @@ func TestFormat0GoldensRejectCorruptionAndNonzeroVersions(t *testing.T) {
 	inline[inlineSuperblockChecksumFrom+4] ^= 1
 	if _, err := DecodeInlineSuperblock(inline); !errors.Is(err, ErrSuperblockCorrupt) {
 		t.Fatalf("inline checksum complement bit = %v", err)
-	}
-
-	journal := append([]byte(nil), readFormat0Golden(t, "materialization_max_patches")...)
-	journal[8] ^= 1
-	resealFormat0Journal(journal)
-	if _, err := OpenMaterializationJournal(journal); !errors.Is(
-		err, ErrMaterializationJournalCorrupt,
-	) {
-		t.Fatalf("resealed journal version = %v", err)
-	}
-	journal = append([]byte(nil), readFormat0Golden(t, "materialization_max_patches")...)
-	journal[24] ^= 1
-	resealFormat0Journal(journal)
-	if _, err := OpenMaterializationJournal(journal); !errors.Is(
-		err, ErrMaterializationJournalCorrupt,
-	) {
-		t.Fatalf("resealed commit complement = %v", err)
-	}
-	journal = append([]byte(nil), readFormat0Golden(t, "materialization_max_patches")...)
-	patchOffset := int(binary.LittleEndian.Uint32(journal[92:96]))
-	journal[patchOffset+12] ^= 1
-	resealFormat0Journal(journal)
-	if _, err := OpenMaterializationJournal(journal); !errors.Is(
-		err, ErrMaterializationJournalCorrupt,
-	) {
-		t.Fatalf("resealed patch reserve = %v", err)
-	}
-	journal = append([]byte(nil), readFormat0Golden(t, "materialization_max_patches")...)
-	dataEnd := int(binary.LittleEndian.Uint32(journal[96:100]) +
-		binary.LittleEndian.Uint32(journal[100:104]))
-	journal[dataEnd] ^= 1
-	resealFormat0Journal(journal)
-	if _, err := OpenMaterializationJournal(journal); !errors.Is(
-		err, ErrMaterializationJournalCorrupt,
-	) {
-		t.Fatalf("resealed journal tail = %v", err)
-	}
-	journal = append([]byte(nil), readFormat0Golden(t, "materialization_max_patches")...)
-	journal[materializationTrailerAt] ^= 1
-	if _, err := OpenMaterializationJournal(journal); !errors.Is(
-		err, ErrMaterializationJournalCorrupt,
-	) {
-		t.Fatalf("journal checksum bit = %v", err)
 	}
 }

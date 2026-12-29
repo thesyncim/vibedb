@@ -220,6 +220,10 @@ func openTable(
 			ErrPhysicalCapacity,
 		)
 	}
+	if options.MaterializationDamageGranule != 0 ||
+		bootstrap.MaterializationDamageGranule != 0 {
+		return nil, fmt.Errorf("vibedb: canonical materialization is retired")
+	}
 	if options.PageSize != 0 &&
 		options.PageSize != int(bootstrap.PageSize) ||
 		options.MaxPageSize != 0 &&
@@ -240,19 +244,22 @@ func openTable(
 		return nil, err
 	}
 	scratch := make([]byte, int(bootstrap.MaxPageSize))
-	recovery, err := storeio.RecoverMutableInlineStateRoot(
-		file, bootstrap.PageSize,
-		bootstrap.MaterializationDamageGranule, scratch,
+	inline, root, rootSlot, fallbackGeneration, err :=
+		storeio.RecoverInlineStateRootWithFallback(
+			file, bootstrap.PageSize, scratch,
+		)
+	if err != nil {
+		return nil, err
+	}
+	catalog, err := storeio.OpenStatePageCatalog(
+		file, root, inline.FileEnd, scratch,
 	)
 	if err != nil {
 		return nil, err
 	}
-	inline, root := recovery.Root, recovery.State
-	rootSlot, fallbackGeneration :=
-		recovery.RootSlot, recovery.FallbackGeneration
 	normalized, share, grant, err := reserveResidentAndNormalize(
 		options, func(options Options) (normalizedFileStoreOptions, error) {
-			return normalizeOpenedFileStoreOptions(options, root, recovery.Catalog)
+			return normalizeOpenedFileStoreOptions(options, root, catalog)
 		},
 	)
 	if err != nil {
@@ -332,13 +339,6 @@ func openTable(
 	}
 	collection.committer.InitializeRecoveryFileEnd(rootSlot, inline.FileEnd, fallbackFileEnd)
 	collection.lastFlushReclaimGen = root.Generation
-	if recovery.JournalSequence != 0 {
-		if err := collection.committer.InitializeMaterializationRecovery(
-			recovery.JournalSequence, recovery.JournalSlot,
-		); err != nil {
-			return nil, err
-		}
-	}
 	freeHead := inline.FreeDelta.ExternalPrev()
 	state := &fileStoreState{
 		root: root, fileEnd: inline.FileEnd,

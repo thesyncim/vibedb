@@ -507,3 +507,94 @@ func (b *UnifiedPrimaryLeafBuilder) keepFSST(stored *compactStreamView, hole int
 	return compactStreamEncoding{kind: compactStreamStructural, count: len(m.source), data: dst},
 		len(dst) <= math.MaxUint16
 }
+
+const inplaceLongDictEntry = 32
+
+// compactOverwriteBits masks out the existing width-bit field at bit before
+// writing value (unlike compactPutBits, which assumes zero-initialized memory).
+func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
+	if width <= 0 {
+		return
+	}
+	byteAt := bit >> 3
+	shift := uint(bit & 7)
+	n := len(dst)
+	if byteAt+8 <= n && int(shift)+width <= 64 {
+		var mask uint64
+		if width == 64 {
+			mask = ^uint64(0)
+		} else {
+			mask = ((uint64(1) << uint(width)) - 1) << shift
+		}
+		v := (binary.LittleEndian.Uint64(dst[byteAt:]) &^ mask) | ((value << shift) & mask)
+		binary.LittleEndian.PutUint64(dst[byteAt:], v)
+		return
+	}
+	if byteAt+4 <= n && int(shift)+width <= 32 {
+		var mask uint32
+		if width == 32 {
+			mask = ^uint32(0)
+		} else {
+			mask = ((uint32(1) << uint(width)) - 1) << shift
+		}
+		v := (binary.LittleEndian.Uint32(dst[byteAt:]) &^ mask) | ((uint32(value) << shift) & mask)
+		binary.LittleEndian.PutUint32(dst[byteAt:], v)
+		return
+	}
+	if byteAt+2 <= n && int(shift)+width <= 16 {
+		mask := uint16(((uint32(1) << uint(width)) - 1) << shift)
+		v := (binary.LittleEndian.Uint16(dst[byteAt:]) &^ mask) | ((uint16(value) << shift) & mask)
+		binary.LittleEndian.PutUint16(dst[byteAt:], v)
+		return
+	}
+	if byteAt < n && int(shift)+width <= 8 {
+		mask := byte(((uint16(1) << uint(width)) - 1) << shift)
+		dst[byteAt] = (dst[byteAt] &^ mask) | ((byte(value) << shift) & mask)
+		return
+	}
+	val := value
+	rem := width
+	for rem > 0 {
+		bitsHere := min(8-int(shift), rem)
+		byteMask := byte(((uint16(1) << uint(bitsHere)) - 1) << shift)
+		dst[byteAt] = (dst[byteAt] &^ byteMask) | ((byte(val) << shift) & byteMask)
+		val >>= uint(bitsHere)
+		rem -= bitsHere
+		byteAt++
+		shift = 0
+	}
+}
+
+func (stream *compactStreamView) findDictionaryID(needle []byte) (int, bool) {
+	n := stream.dictCount
+	if n <= 16 {
+		for id := 0; id < n; id++ {
+			entry, ok := stream.dictionaryEntry(id)
+			if !ok {
+				return 0, false
+			}
+			if bytes.Equal(entry, needle) {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		entry, ok := stream.dictionaryEntry(mid)
+		if !ok {
+			return 0, false
+		}
+		cmp := bytes.Compare(entry, needle)
+		if cmp == 0 {
+			return mid, true
+		}
+		if cmp < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return 0, false
+}

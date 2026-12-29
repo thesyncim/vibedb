@@ -245,13 +245,33 @@ func (f *exactCatalogRecoveryFixture) roots(
 	f.writeRoot(t, 1, newest, false)
 }
 
+type testInlineRecovery struct {
+	Root               InlineSuperblock
+	State              StateRoot
+	RootSlot           int
+	FallbackGeneration uint64
+	Catalog            *CanonicalPageCatalog
+}
+
 func (f *exactCatalogRecoveryFixture) recover() (
-	MutableInlineRecovery,
+	testInlineRecovery,
 	error,
 ) {
-	return RecoverMutableInlineStateRoot(
-		f.file, f.pageSize, 0, make([]byte, f.pageSize),
+	scratch := make([]byte, f.pageSize)
+	root, state, slot, fallback, err := RecoverInlineStateRootWithFallback(
+		f.file, f.pageSize, scratch,
 	)
+	if err != nil {
+		return testInlineRecovery{}, err
+	}
+	catalog, err := OpenStatePageCatalog(f.file, state, root.FileEnd, scratch)
+	if err != nil {
+		return testInlineRecovery{}, err
+	}
+	return testInlineRecovery{
+		Root: root, State: state, RootSlot: slot,
+		FallbackGeneration: fallback, Catalog: catalog,
+	}, nil
 }
 
 func TestMutableRecoveryAuthenticatesCompleteCatalogRunAtEveryPageSize(
@@ -498,121 +518,6 @@ func TestFreeLogReplayCatalogFenceAtEveryPageSize(t *testing.T) {
 					t.Fatalf("inline delta overlap = (%+v, %v)", got, err)
 				}
 			})
-		})
-	}
-}
-
-func TestMaterializationCannotTargetCatalogRun(t *testing.T) {
-	const pageSize = uint32(4096)
-	layout, err := MutableStoreLayout(pageSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	header := MaterializationJournalHeader{
-		StoreID: testStoreID, Sequence: 1, TargetGeneration: 9,
-		PageSize: pageSize, SectorSize: MaterializationJournalMinSectorSize,
-	}
-	ref := PageRef{
-		Offset: layout.DataStart, LogicalID: 2, Generation: 8,
-		Length: pageSize, Kind: PageCatalogSegment,
-	}
-	before := makeMutableRecoveryPage(t, testStoreID, ref, 0x20)
-	after := append([]byte(nil), before...)
-	after[PageHeaderSize] ^= 1
-	if _, err := SealPage(after); err != nil {
-		t.Fatal(err)
-	}
-	patches := []MaterializationPatch{
-		{Offset: 0, Data: before[:MaterializationJournalMinSectorSize]},
-		{
-			Offset: pageSize - MaterializationJournalMinSectorSize,
-			Data:   before[pageSize-MaterializationJournalMinSectorSize:],
-		},
-	}
-	if _, err := BuildMaterializationTarget(
-		header, ref, before, after, patches, 0,
-	); !errors.Is(err, ErrInvalidWrite) {
-		t.Fatalf("direct catalog materialization = %v", err)
-	}
-
-	root := InlineSuperblock{
-		StoreID: testStoreID, Generation: 8,
-		PageSize: pageSize,
-		FileEnd:  layout.DataStart + 3*uint64(pageSize),
-		State: StateRoot{
-			StoreID: testStoreID, Generation: 8,
-			PageSize: pageSize, MaxPageSize: pageSize,
-			NextLogicalID: 20,
-			Options:       StateOptionSchema, IndexCatalogHash: 1,
-			PageCatalogHead: PageRef{
-				Offset: layout.DataStart, LogicalID: 10,
-				Generation: 1, Length: pageSize,
-				Kind: PageCatalogSegment,
-			},
-			PageCatalogBytes: PageCatalogCanonicalHeaderSize,
-		},
-	}
-	for _, test := range []struct {
-		name string
-		ref  PageRef
-	}{
-		{
-			name: "physical-overlap",
-			ref: PageRef{
-				Offset: layout.DataStart, LogicalID: 2,
-				Generation: 8, Length: pageSize, Kind: PageOverflow,
-			},
-		},
-		{
-			name: "logical-overlap",
-			ref: PageRef{
-				Offset:    layout.DataStart + uint64(pageSize),
-				LogicalID: 10, Generation: 8,
-				Length: pageSize, Kind: PageOverflow,
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			before := makeMutableRecoveryPage(
-				t, testStoreID, test.ref, 0x30,
-			)
-			after := append([]byte(nil), before...)
-			after[PageHeaderSize+1] ^= 1
-			if _, err := SealPage(after); err != nil {
-				t.Fatal(err)
-			}
-			patches := []MaterializationPatch{
-				{
-					Offset: 0,
-					Data:   before[:MaterializationJournalMinSectorSize],
-				},
-				{
-					Offset: pageSize - MaterializationJournalMinSectorSize,
-					Data:   before[pageSize-MaterializationJournalMinSectorSize:],
-				},
-			}
-			target, err := BuildMaterializationTarget(
-				header, test.ref, before, after, patches, 0,
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			encoded := make([]byte, MaterializationJournalSize)
-			if _, err := EncodeMaterializationJournal(
-				encoded, header,
-				[]MaterializationTarget{target}, patches,
-			); err != nil {
-				t.Fatal(err)
-			}
-			journal, err := OpenMaterializationJournal(encoded)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := validateJournalTargetsForCandidate(
-				journal, root, layout, root.FileEnd,
-			); !errors.Is(err, ErrMaterializationJournalConflict) {
-				t.Fatalf("catalog overlap = %v", err)
-			}
 		})
 	}
 }

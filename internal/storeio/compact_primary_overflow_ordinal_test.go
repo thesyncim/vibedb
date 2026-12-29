@@ -98,16 +98,6 @@ func TestSingleShapeLeafWithOverflowRows(t *testing.T) {
 		changes = append(changes, CompactPrimaryChange{Key: records[row].Key, Value: CommonPrimaryLeafValue{Inline: want[row]}})
 		replacements = append(replacements, CommonPrimaryUnifiedReplacement{Key: records[row].Key, Value: want[row], Slot: uint8(row)})
 	}
-	patched, _, ok, err := TryPatchCompactLeafInPlace(make([]byte, extent), header, base, changes, builder)
-	if err != nil || !ok {
-		t.Fatalf("patch: %t, %v", ok, err)
-	}
-	check("patched", open(patched))
-	patched, _, ok, err = TryPatchCompactLeafInPlaceReplacements(make([]byte, extent), header, base, replacements, builder)
-	if err != nil || !ok {
-		t.Fatalf("patch replacements: %t, %v", ok, err)
-	}
-	check("patched replacements", open(patched))
 	merged, _, err := MergeCompactPrimaryStripe(make([]byte, extent), header, base, changes, rows, builder)
 	if err != nil {
 		t.Fatal(err)

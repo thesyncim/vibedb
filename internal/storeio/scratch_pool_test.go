@@ -29,22 +29,6 @@ func TestStoreScratchRetention(t *testing.T) {
 			t.Fatal("oversized pointer storage survived builder reset")
 		}
 	})
-	t.Run("in-place patches", func(t *testing.T) {
-		var s inplaceDupScratch
-		s.reset(2*CompactPrimaryStripeMaxRows + 1)
-		s.writes = make([]inplaceColumnWrite, inplaceMaxRetainedWrites+1)
-		s.resetForPool()
-		if s.epochs != nil || s.slots != nil || s.writes != nil {
-			t.Fatal("oversized patch storage survived reset")
-		}
-		s.reset(128)
-		s.epochs[1] = s.epoch
-		s.resetForPool()
-		s.reset(128)
-		if s.epochs[1] == s.epoch {
-			t.Fatal("previous epoch remained active")
-		}
-	})
 	t.Run("BP128", func(t *testing.T) {
 		s := bp128PackScratch{deltas: make([]uint32, bp128MaxPooledCap+1), rows: make([]uint32, 32)}
 		s.reset()

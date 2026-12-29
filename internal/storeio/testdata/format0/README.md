@@ -66,4 +66,4 @@ go test ./internal/storeio -count=1
 [Fixture builders and assertions](../../format0_golden_test.go) ·
 [Page envelope](../../page.go) · [State root](../../state_root.go) ·
 [Root slot](../../inline_superblock.go) · [File prefix](../../mutable_file_layout.go)
-· [Undo records](../../materialization_journal.go) · [Posting page](../../posting_page.go)
+· Undo records (`materialization_journal.go`, retired) · [Posting page](../../posting_page.go)

@@ -30,7 +30,7 @@ func (c *Committer) coalesceManualPagesLocked(
 	superseded []FreeExtent,
 ) []FreeExtent {
 	if c == nil || !c.options.ManualCheckpoint || batch == nil ||
-		batch.materialized || retired == nil {
+		retired == nil {
 		return superseded
 	}
 	checkpointThrough := c.checkpointThrough.Load()
@@ -181,8 +181,7 @@ func (c *Committer) coalesceManualBatchLocked(
 	batch *Batch,
 	generation uint64,
 ) {
-	if c == nil || !c.options.ManualCheckpoint || batch == nil ||
-		batch.materialized {
+	if c == nil || !c.options.ManualCheckpoint || batch == nil {
 		return
 	}
 	if previous := c.pendingRoot; previous != nil &&
@@ -232,13 +231,13 @@ func (c *Committer) rebuildManualPendingLocked() {
 func (c *Committer) mergeManualBatchLocked(
 	batch *Batch, generation uint64, tail uint64,
 ) bool {
-	if batch == nil || batch.materialized || batch.dataBufferCount != 0 ||
+	if batch == nil || batch.dataBufferCount != 0 ||
 		batch.rootGeneration == 0 || tail == c.head.Load() {
 		return false
 	}
 	previous := c.pending[(tail-1)&c.pendingMask]
 	if previous == nil || previous.state.Load() != batchPublished ||
-		previous.materialized || previous.dataBufferCount != 0 ||
+		previous.dataBufferCount != 0 ||
 		previous.rootGeneration == 0 ||
 		previous.generation <= c.checkpointThrough.Load() ||
 		previous.generation >= generation ||

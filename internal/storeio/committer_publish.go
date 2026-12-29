@@ -229,13 +229,7 @@ func (c *Committer) publishRetiring(
 	if batch.rootGeneration != 0 && batch.rootGeneration != generation {
 		return superseded, ErrGenerationOrder
 	}
-	if batch.materialized {
-		sequence, err := c.validateMaterializedBatch(batch, generation)
-		if err != nil {
-			return superseded, err
-		}
-		batch.journalSequence = sequence
-	} else if err := validateCommit(
+	if err := validateCommit(
 		c.bufferCount, c.bufferSize, c.producerSeen, batch.pages, batch.root,
 	); err != nil {
 		return superseded, err
@@ -271,12 +265,6 @@ func (c *Committer) publishRetiring(
 	if batch.conditionalPublication &&
 		!c.published.CompareAndSwap(batch.expectedPreviousGeneration, generation) {
 		return superseded, ErrPublicationConflict
-	}
-	if batch.materialized {
-		batch.journalSlot = c.materializationNextSlot.Load()
-		c.materializationNextSequence.Store(batch.journalSequence + 1)
-		c.materializationNextSlot.Store(batch.journalSlot ^ 1)
-		c.materializationPublished.Store(true)
 	}
 	batch.generation = generation
 	for index := range batch.pages {

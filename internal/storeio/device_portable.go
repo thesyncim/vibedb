@@ -7,21 +7,19 @@ import (
 )
 
 type portableDevice struct {
-	file                     *os.File
-	arena                    []byte
-	frameArena               []byte
-	frameSize                int
-	bufferSize               int
-	buffers                  int
-	seen                     []uint64
-	checkpointSync           CheckpointSync
-	checkpointBarrier        func(*os.File) error
-	checkpointFinalSync      func(*os.File) error
-	materializationBarrier   func(*os.File) error
-	materializationFinalSync func(*os.File) error
-	syncs                    *SyncCounters
-	deferral                 *SyncDeferral
-	closed                   bool
+	file                *os.File
+	arena               []byte
+	frameArena          []byte
+	frameSize           int
+	bufferSize          int
+	buffers             int
+	seen                []uint64
+	checkpointSync      CheckpointSync
+	checkpointBarrier   func(*os.File) error
+	checkpointFinalSync func(*os.File) error
+	syncs               *SyncCounters
+	deferral            *SyncDeferral
+	closed              bool
 }
 
 func openPortableDevice(file *os.File, options DeviceOptions) (*portableDevice, error) {
@@ -43,18 +41,16 @@ func openPortableDevice(file *os.File, options DeviceOptions) (*portableDevice, 
 		checkpointFinalSync = filesystemSync
 	}
 	return &portableDevice{
-		file:                     file,
-		arena:                    arena,
-		bufferSize:               options.BufferSize,
-		buffers:                  options.BufferCount,
-		seen:                     make([]uint64, (options.BufferCount+63)/64),
-		checkpointSync:           options.CheckpointSync,
-		checkpointBarrier:        checkpointBarrier,
-		checkpointFinalSync:      checkpointFinalSync,
-		materializationBarrier:   materializationPhaseBarrier,
-		materializationFinalSync: materializationSync,
-		syncs:                    options.SyncCounters,
-		deferral:                 options.SyncDeferral,
+		file:                file,
+		arena:               arena,
+		bufferSize:          options.BufferSize,
+		buffers:             options.BufferCount,
+		seen:                make([]uint64, (options.BufferCount+63)/64),
+		checkpointSync:      options.CheckpointSync,
+		checkpointBarrier:   checkpointBarrier,
+		checkpointFinalSync: checkpointFinalSync,
+		syncs:               options.SyncCounters,
+		deferral:            options.SyncDeferral,
 	}, nil
 }
 
@@ -141,67 +137,6 @@ func (d *portableDevice) Prewrite(pages []Write) error {
 		d.file, d.arena, d.bufferSize,
 		d.frameArena, d.frameSize, pages,
 	)
-}
-
-func (d *portableDevice) CommitMaterialized(
-	journal Write,
-	targets []Write,
-	root Write,
-	mode materializationCommitMode,
-) (materializationCommitResult, error) {
-	if err := validateMaterializationCommit(
-		d.closed, d.buffers, d.bufferSize, d.seen, journal, targets, root, mode,
-	); err != nil {
-		return materializationCommitResult{}, err
-	}
-	if err := d.write(journal); err != nil {
-		return materializationCommitResult{}, err
-	}
-	barrier := d.materializationBarrier
-	if barrier == nil {
-		barrier = materializationPhaseBarrier
-	}
-	countSync(d.syncs.materializationBarriers())
-	if err := barrier(d.file); err != nil {
-		return materializationCommitResult{}, err
-	}
-	if err := writeDataPages(
-		d.file, d.arena, d.bufferSize,
-		d.frameArena, d.frameSize, targets,
-	); err != nil {
-		return materializationCommitResult{
-			CompletedPhases: 1, CompletedBarriers: 1,
-		}, err
-	}
-	result := materializationCommitResult{
-		CompletedPhases: 1, CompletedBarriers: 1,
-	}
-	if mode == materializationHybrid {
-		countSync(d.syncs.materializationBarriers())
-		if err := barrier(d.file); err != nil {
-			return result, err
-		}
-		result.CompletedPhases = 2
-		result.CompletedBarriers = 2
-	} else {
-		result.CompletedPhases = 2
-	}
-	if err := d.write(root); err != nil {
-		result.RootAttempted = true
-		return result, err
-	}
-	result.RootAttempted = true
-	finalSync := d.materializationFinalSync
-	if finalSync == nil {
-		finalSync = materializationSync
-	}
-	countSync(d.syncs.materializationRootSyncs())
-	if err := finalSync(d.file); err != nil {
-		return result, err
-	}
-	result.CompletedPhases = 3
-	result.CompletedBarriers++
-	return result, nil
 }
 
 func (d *portableDevice) write(write Write) error {

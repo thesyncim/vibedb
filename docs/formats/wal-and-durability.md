@@ -30,7 +30,7 @@ revision `fbc9715d1`. For base Format 0 data pages and root slots, see
 - [2.3 `VJW1` compressed batch body](#23-vjw1-compressed-batch-body)
 - [2.4 Recovery state machine, group commit, and recycling](#24-recovery-state-machine-group-commit-and-recycling)
 - [2.5 Cross-table transaction decision log (`VTXNMRK` and `VTMR`)](#25-cross-table-transaction-decision-log-vtxnmrk-and-vtmr)
-- [2.6 Page materialization undo capsule (`SJMTRL00`)](#26-page-materialization-undo-capsule-sjmtrl00)
+- [2.6 Page materialization undo capsule (`SJMTRL00`, retired)](#26-page-materialization-undo-capsule-sjmtrl00-retired)
 - [2.7 Node-wide segmented Raft log (`seglog`) and checkpoints](#27-node-wide-segmented-raft-log-seglog-and-checkpoints)
 - [2.8 Replicated-state snapshots (`VDBRSM`, `VDBSNAP`, `UCT1`) and `snapshot` WAL](#28-replicated-state-snapshots-vdbrsm-vdbsnap-uct1-and-snapshot-wal)
 - [2.9 Streaming backup (`BKI1`), cluster backups, and PITR (`VPIT`)](#29-streaming-backup-bki1-cluster-backups-and-pitr-vpit)
@@ -414,10 +414,13 @@ open fails closed with `ErrTxnMarkerRecord` instead of truncating.
 
 ---
 
-## 2.6 Page materialization undo capsule (`SJMTRL00`)
+## 2.6 Page materialization undo capsule (`SJMTRL00`, retired)
 
-Authoritative source:
-[`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go).
+Status: **Retired** (`internal/storeio/materialization_journal.go` and
+`internal/storeio/materialization_recovery.go` deleted; writes use the
+copy-on-write path unconditionally, and the two 4,096-byte prefix slots remain
+reserved in [`internal/storeio/mutable_file_layout.go`](../../internal/storeio/mutable_file_layout.go)
+to preserve format-0 `DataStart`).
 
 The materialization journal protects in-place updates of canonical pages without
 creating read-visible delta chains. It consists of two fixed **4096-byte**
@@ -776,7 +779,7 @@ Exclusive lock: `.manifest.lock`; staging: `staging/`; reader pins: `pins/`;
 | Batch & conditional records | [`internal/storeio/recovery_journal_batch.go`](../../internal/storeio/recovery_journal_batch.go), [`internal/storeio/recovery_journal_conditional.go`](../../internal/storeio/recovery_journal_conditional.go) | `RecoveryBatchPlan`, `RecoveryConditionalHeader` |
 | Durable WAL ring & group commit | [`store/durable/store_file_wal_ring.go`](../../store/durable/store_file_wal_ring.go), [`store/durable/store_file_group_commit.go`](../../store/durable/store_file_group_commit.go), [`store/durable/store_file_journal_recycle.go`](../../store/durable/store_file_journal_recycle.go), [`store/durable/store_file_recovery_floor.go`](../../store/durable/store_file_recovery_floor.go) | `walRing`, `syncDurationEWMA`, `groupCommitMaxBatch`, `recycleRecoveryJournalLocked`, `effectiveRecoveryFloor` |
 | Decision log (`VTXNMRK\x00`/`VTMR`) | [`internal/storeio/txn_marker.go`](../../internal/storeio/txn_marker.go), [`internal/storeio/txn_marker_framing.go`](../../internal/storeio/txn_marker_framing.go) | `TxnMarker`, `TxnTableRef`, `EncodeTxnMarkerHeader`, `DecodeTxnMarkerHeader`, `decodeTxnMarkerInto` |
-| Undo capsule (`SJMTRL00`) | [`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go) | `EncodeMaterializationJournal`, `MaterializationJournalHeader`, `MaterializationTarget`, `MaterializationPatch` |
+| Undo capsule (`SJMTRL00`) | `internal/storeio/materialization_journal.go` (deleted; slots reserved in [`mutable_file_layout.go`](../../internal/storeio/mutable_file_layout.go)) | Retired; `MaterializationJournalSize` |
 | Raft `seglog` | [`internal/raftstore/seglog/format.go`](../../internal/raftstore/seglog/format.go), [`metadata.go`](../../internal/raftstore/seglog/metadata.go), [`catalog_checkpoint.go`](../../internal/raftstore/seglog/catalog_checkpoint.go), [`sealed_index.go`](../../internal/raftstore/seglog/sealed_index.go), [`reserve.go`](../../internal/raftstore/seglog/reserve.go), [`engine_append.go`](../../internal/raftstore/seglog/engine_append.go), [`engine_recovery.go`](../../internal/raftstore/seglog/engine_recovery.go) | `Engine.PersistWave`, `marshalSegmentHeaderInto`, `marshalSegmentFooterInto`, `marshalMetadataSlot`, `marshalCatalogRecord`, `marshalSealedIndexHeader`, `verifyPhysicalReserve`, `isTornActiveTail` |
 | Node store & checkpoints | [`internal/raftstore/node_store.go`](../../internal/raftstore/node_store.go), [`node_store_checkpoint.go`](../../internal/raftstore/node_store_checkpoint.go), [`node_sequencer.go`](../../internal/raftstore/node_sequencer.go), [`ready_sync_darwin.go`](../../internal/raftstore/ready_sync_darwin.go), [`ready_sync_linux.go`](../../internal/raftstore/ready_sync_linux.go) | `NodeStore`, `Submission`, `publishCheckpointPinnedKey`, `syncReadyRecord` |
 | Replicated snapshots & `UCT1` | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_artifact_writer.go`](../../internal/replicatedstate/snapshot_artifact_writer.go), [`snapshot_artifact_reader.go`](../../internal/replicatedstate/snapshot_artifact_reader.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) | `WriteSnapshotArtifact`, `EncodeSnapshotChunkUCT1`, `DecodeSnapshotChunkUCT1Into` |

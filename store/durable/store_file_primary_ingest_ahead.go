@@ -289,18 +289,6 @@ func (c *Table) ingestMergeColumns(ws *ingestWorkspace, lane *primaryFoldLane, l
 		return // a leaf that grows is cut to the table's leaf size
 	}
 	header := storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: ws.generation, Bucket: l.leaf.bucket}
-	if l.inserted == 0 && l.deleted == 0 {
-		image, n, patched, err := storeio.TryPatchCompactLeafInPlace(lane.page, header, &stripe, lane.changes, lane.builder)
-		if err != nil {
-			return
-		}
-		if patched && n == rows {
-			if l.maxKey, ok = stripe.AppendKey(l.maxKey, rows-1); ok {
-				l.image, l.outcome = append(l.image, image...), ingestMerged
-			}
-			return
-		}
-	}
 	image, n, err := storeio.MergeCompactPrimaryStripe(
 		lane.page, header, &stripe, lane.changes, storeio.CompactPrimaryStripeMaxRows, lane.builder,
 	)

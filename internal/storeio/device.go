@@ -251,27 +251,6 @@ func validateFrameArena(closed bool, current, arena []byte, frameSize int) error
 	return nil
 }
 
-func validateMaterializationCommit(
-	closed bool,
-	buffers, bufferSize int,
-	seen []uint64,
-	journal Write,
-	targets []Write,
-	root Write,
-	mode materializationCommitMode,
-) error {
-	if closed {
-		return ErrClosed
-	}
-	if mode != materializationPatchOnly && mode != materializationHybrid {
-		return ErrInvalidWrite
-	}
-	if _, err := validateWrite(buffers, bufferSize, journal); err != nil {
-		return err
-	}
-	return validateCommit(buffers, bufferSize, seen, targets, root)
-}
-
 func checkDuplicateBuffer(seen []uint64, write Write) error {
 	word, bit := int(write.Buffer)>>6, uint(write.Buffer)&63
 	mask := uint64(1) << bit
