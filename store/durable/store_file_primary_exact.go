@@ -548,17 +548,31 @@ func (c *Table) collectPrimaryExactCatalog(
 	arena []byte,
 	catalogRefs *[]storeio.PageRef,
 ) ([]storeio.PrimaryExactCatalogEntry, []byte, error) {
+	return c.collectPrimaryExactCatalogLevel(ref, bounds, entries, arena, catalogRefs, true)
+}
+
+func (c *Table) collectPrimaryExactCatalogLevel(
+	ref storeio.PageRef,
+	bounds storeio.PrimaryExactIndexBounds,
+	entries []storeio.PrimaryExactCatalogEntry,
+	arena []byte,
+	catalogRefs *[]storeio.PageRef,
+	allowIndex bool,
+) ([]storeio.PrimaryExactCatalogEntry, []byte, error) {
 	lease, err := c.cache.Acquire(ref)
 	if err != nil {
 		return entries, arena, err
 	}
 	view, err := storeio.OpenPrimaryExactCatalogPage(lease.Page(), ref, bounds)
+	if err == nil && !allowIndex && view.Level() != 0 {
+		err = storeio.ErrPrimaryExactIndexCorrupt
+	}
 	if err != nil {
 		lease.Release()
 		return entries, arena, err
 	}
 	*catalogRefs = append(*catalogRefs, ref)
-	if view.Level() == 1 {
+	if allowIndex && view.Level() == 1 {
 		children := make([]storeio.PageRef, 0, view.Len())
 		for i := 0; i < view.Len(); i++ {
 			child, ok := view.Child(uint32(i))
@@ -571,8 +585,8 @@ func (c *Table) collectPrimaryExactCatalog(
 		lease.Release()
 		for _, child := range children {
 			var childErr error
-			entries, arena, childErr = c.collectPrimaryExactCatalogLeafPage(
-				child, bounds, entries, arena, catalogRefs,
+			entries, arena, childErr = c.collectPrimaryExactCatalogLevel(
+				child, bounds, entries, arena, catalogRefs, false,
 			)
 			if childErr != nil {
 				return entries, arena, childErr
@@ -580,31 +594,6 @@ func (c *Table) collectPrimaryExactCatalog(
 		}
 		return entries, arena, nil
 	}
-	entries, arena, err = appendPrimaryExactCatalogEntries(view, entries, arena)
-	lease.Release()
-	return entries, arena, err
-}
-
-func (c *Table) collectPrimaryExactCatalogLeafPage(
-	ref storeio.PageRef,
-	bounds storeio.PrimaryExactIndexBounds,
-	entries []storeio.PrimaryExactCatalogEntry,
-	arena []byte,
-	catalogRefs *[]storeio.PageRef,
-) ([]storeio.PrimaryExactCatalogEntry, []byte, error) {
-	lease, err := c.cache.Acquire(ref)
-	if err != nil {
-		return entries, arena, err
-	}
-	view, err := storeio.OpenPrimaryExactCatalogPage(lease.Page(), ref, bounds)
-	if err == nil && view.Level() != 0 {
-		err = storeio.ErrPrimaryExactIndexCorrupt
-	}
-	if err != nil {
-		lease.Release()
-		return entries, arena, err
-	}
-	*catalogRefs = append(*catalogRefs, ref)
 	entries, arena, err = appendPrimaryExactCatalogEntries(view, entries, arena)
 	lease.Release()
 	return entries, arena, err

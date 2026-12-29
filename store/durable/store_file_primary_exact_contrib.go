@@ -279,6 +279,11 @@ func (c *Table) derivePublishedContribution(
 		quadrant := slot >> 6
 		bit := uint64(1) << uint(slot&63)
 		bucketLive[quadrant] |= bit
+		recordTerm := func(indexID int, key []byte) {
+			contrib := &byIndex[indexID]
+			termID := contrib.intern(key, count, seen)
+			contrib.masks[termID][quadrant] |= bit
+		}
 		if plan != nil && !(vrtSchema != nil && IsTypedTuple(raw)) {
 			mask, extractErr := plan.ExtractFieldsInto(raw, &ts.extractSc)
 			if extractErr == nil {
@@ -290,12 +295,9 @@ func (c *Table) derivePublishedContribution(
 					if termErr != nil {
 						return termErr
 					}
-					if !present {
-						continue
+					if present {
+						recordTerm(indexID, key)
 					}
-					contrib := &byIndex[indexID]
-					termID := contrib.intern(key, count, seen)
-					contrib.masks[termID][quadrant] |= bit
 				}
 				return nil
 			}
@@ -310,12 +312,9 @@ func (c *Table) derivePublishedContribution(
 			if termErr != nil {
 				return termErr
 			}
-			if !present {
-				continue
+			if present {
+				recordTerm(indexID, key)
 			}
-			contrib := &byIndex[indexID]
-			termID := contrib.intern(key, count, seen)
-			contrib.masks[termID][quadrant] |= bit
 		}
 		return nil
 	}

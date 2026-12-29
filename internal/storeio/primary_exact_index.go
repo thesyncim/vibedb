@@ -161,6 +161,27 @@ type PrimaryExactRootEntry struct {
 	LeafCount uint32
 }
 
+func initAndSealPrimaryExactPage(
+	dst []byte, storeID [16]byte, generation, logicalID uint64,
+	kind PageKind, payloadBytes int, fill func([]byte) error,
+) ([]byte, error) {
+	payload, err := InitPage(dst, PageHeader{
+		StoreID: storeID, Generation: generation, LogicalID: logicalID,
+		PageSize: uint32(len(dst)), PayloadLength: uint32(payloadBytes),
+		Kind: kind,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := fill(payload); err != nil {
+		return nil, err
+	}
+	if _, err := sealInitializedPage(dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
 // EncodePrimaryExactRootPage writes the canonical physical-index-id to
 // term-leaf-catalog mapping. Record order is the physical ID, so aliases
 // never duplicate bytes.
@@ -174,32 +195,24 @@ func EncodePrimaryExactRootPage(
 		payloadBytes > len(dst)-PageHeaderSize-PageTrailerSize {
 		return nil, fmt.Errorf("%w: exact root size", ErrInvalidWrite)
 	}
-	header := PageHeader{
-		StoreID: storeID, Generation: generation, LogicalID: logicalID,
-		PageSize: uint32(len(dst)), PayloadLength: uint32(payloadBytes),
-		Kind: PagePrimaryExactRoot,
-	}
-	payload, err := InitPage(dst, header)
-	if err != nil {
-		return nil, err
-	}
-	binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
-	binary.LittleEndian.PutUint32(payload[4:8], uint32(len(entries)))
-	for i, entry := range entries {
-		if entry.LeafCount == 0 != (entry.Catalog == (PageRef{})) ||
-			entry.Catalog != (PageRef{}) &&
-				entry.Catalog.Kind != PagePrimaryExactCatalog {
-			return nil, fmt.Errorf("%w: exact catalog entry", ErrInvalidWrite)
-		}
-		at := primaryExactRootHeaderBytes + i*primaryExactRootEntryBytes
-		binary.LittleEndian.PutUint32(payload[at:at+4], entry.LeafCount)
-		encodePageRef(payload[at+8:at+8+PageRefSize], entry.Catalog)
-	}
-	page := dst
-	if _, err := sealInitializedPage(page); err != nil {
-		return nil, err
-	}
-	return page, nil
+	return initAndSealPrimaryExactPage(
+		dst, storeID, generation, logicalID, PagePrimaryExactRoot, payloadBytes,
+		func(payload []byte) error {
+			binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
+			binary.LittleEndian.PutUint32(payload[4:8], uint32(len(entries)))
+			for i, entry := range entries {
+				if entry.LeafCount == 0 != (entry.Catalog == (PageRef{})) ||
+					entry.Catalog != (PageRef{}) &&
+						entry.Catalog.Kind != PagePrimaryExactCatalog {
+					return fmt.Errorf("%w: exact catalog entry", ErrInvalidWrite)
+				}
+				at := primaryExactRootHeaderBytes + i*primaryExactRootEntryBytes
+				binary.LittleEndian.PutUint32(payload[at:at+4], entry.LeafCount)
+				encodePageRef(payload[at+8:at+8+PageRefSize], entry.Catalog)
+			}
+			return nil
+		},
+	)
 }
 
 // PrimaryExactRootView is a validated exact root: per physical index, the
@@ -365,49 +378,41 @@ func EncodePrimaryExactCatalogLeafPage(
 		payloadBytes > len(dst)-PageHeaderSize-PageTrailerSize {
 		return nil, fmt.Errorf("%w: exact catalog size", ErrInvalidWrite)
 	}
-	header := PageHeader{
-		StoreID: storeID, Generation: generation, LogicalID: logicalID,
-		PageSize: uint32(len(dst)), PayloadLength: uint32(payloadBytes),
-		Kind: PagePrimaryExactCatalog,
-	}
-	payload, err := InitPage(dst, header)
-	if err != nil {
-		return nil, err
-	}
-	binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
-	payload[4] = 0 // level 0
-	payload[6] = 1 // wide term runs
-	if shared {
-		payload[5] = 1
-	}
-	binary.LittleEndian.PutUint32(payload[8:12], uint32(len(entries)))
-	at := primaryExactCatalogHeaderBytes
-	for i := range entries {
-		entry := &entries[i]
-		same := shared && i > 0 && entry.Leaf.Kind == PagePrimaryExactPack && entries[i-1].Leaf == entry.Leaf
-		if !shared {
-			encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
-			at += PageRefSize
-		}
-		binary.LittleEndian.PutUint32(payload[at:at+4], entry.FirstTile)
-		payload[at+4] = entry.Flags
-		payload[at+5] = uint8(len(entry.Prefix))
-		binary.LittleEndian.PutUint16(payload[at+6:at+8], entry.Member)
-		copy(payload[at+8:], entry.Prefix)
-		if same {
-			payload[at+4] |= catalogRepeatPack
-		}
-		at += 8 + len(entry.Prefix)
-		if shared && !same {
-			encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
-			at += PageRefSize
-		}
-	}
-	page := dst
-	if _, err := sealInitializedPage(page); err != nil {
-		return nil, err
-	}
-	return page, nil
+	return initAndSealPrimaryExactPage(
+		dst, storeID, generation, logicalID, PagePrimaryExactCatalog, payloadBytes,
+		func(payload []byte) error {
+			binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
+			payload[4] = 0 // level 0
+			payload[6] = 1 // wide term runs
+			if shared {
+				payload[5] = 1
+			}
+			binary.LittleEndian.PutUint32(payload[8:12], uint32(len(entries)))
+			at := primaryExactCatalogHeaderBytes
+			for i := range entries {
+				entry := &entries[i]
+				same := shared && i > 0 && entry.Leaf.Kind == PagePrimaryExactPack && entries[i-1].Leaf == entry.Leaf
+				if !shared {
+					encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
+					at += PageRefSize
+				}
+				binary.LittleEndian.PutUint32(payload[at:at+4], entry.FirstTile)
+				payload[at+4] = entry.Flags
+				payload[at+5] = uint8(len(entry.Prefix))
+				binary.LittleEndian.PutUint16(payload[at+6:at+8], entry.Member)
+				copy(payload[at+8:], entry.Prefix)
+				if same {
+					payload[at+4] |= catalogRepeatPack
+				}
+				at += 8 + len(entry.Prefix)
+				if shared && !same {
+					encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
+					at += PageRefSize
+				}
+			}
+			return nil
+		},
+	)
 }
 
 // EncodePrimaryExactCatalogIndexPage writes one level-1 catalog page: the
@@ -421,31 +426,23 @@ func EncodePrimaryExactCatalogIndexPage(
 		payloadBytes > len(dst)-PageHeaderSize-PageTrailerSize {
 		return nil, fmt.Errorf("%w: exact catalog size", ErrInvalidWrite)
 	}
-	header := PageHeader{
-		StoreID: storeID, Generation: generation, LogicalID: logicalID,
-		PageSize: uint32(len(dst)), PayloadLength: uint32(payloadBytes),
-		Kind: PagePrimaryExactCatalog,
-	}
-	payload, err := InitPage(dst, header)
-	if err != nil {
-		return nil, err
-	}
-	binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
-	payload[4] = 1 // level 1
-	binary.LittleEndian.PutUint32(payload[8:12], uint32(len(children)))
-	for i, child := range children {
-		if child.Kind != PagePrimaryExactCatalog {
-			return nil, fmt.Errorf("%w: exact catalog child", ErrInvalidWrite)
-		}
-		encodePageRef(
-			payload[primaryExactCatalogHeaderBytes+i*PageRefSize:], child,
-		)
-	}
-	page := dst
-	if _, err := sealInitializedPage(page); err != nil {
-		return nil, err
-	}
-	return page, nil
+	return initAndSealPrimaryExactPage(
+		dst, storeID, generation, logicalID, PagePrimaryExactCatalog, payloadBytes,
+		func(payload []byte) error {
+			binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
+			payload[4] = 1 // level 1
+			binary.LittleEndian.PutUint32(payload[8:12], uint32(len(children)))
+			for i, child := range children {
+				if child.Kind != PagePrimaryExactCatalog {
+					return fmt.Errorf("%w: exact catalog child", ErrInvalidWrite)
+				}
+				encodePageRef(
+					payload[primaryExactCatalogHeaderBytes+i*PageRefSize:], child,
+				)
+			}
+			return nil
+		},
+	)
 }
 
 // PrimaryExactCatalogView is one validated catalog page of either level.
@@ -747,17 +744,23 @@ func (stripe *CompactPrimaryStripeView) visitPostingRow(rank int, id uint8, scra
 // reference-first records. Each page starts with its own full identity.
 const catalogRepeatPack = byte(0x80)
 
+func readCatalogPageRef(raw []byte, at int) (PageRef, int, bool) {
+	if len(raw)-at < PageRefSize || !pageRefReservedZero(raw[at:at+PageRefSize]) {
+		return PageRef{}, at, false
+	}
+	return decodePageRef(raw[at : at+PageRefSize]), at + PageRefSize, true
+}
+
 func (v PrimaryExactCatalogView) readCatalogEntry(at int, prev PageRef) (PrimaryExactCatalogEntry, int, bool) {
 	var entry PrimaryExactCatalogEntry
 	raw := v.payload
 	shared := raw[5] == 1
 	entry.LegacyCuts = raw[6] == 0
 	if !shared {
-		if len(raw)-at < PageRefSize || !pageRefReservedZero(raw[at:at+PageRefSize]) {
+		var ok bool
+		if entry.Leaf, at, ok = readCatalogPageRef(raw, at); !ok {
 			return entry, at, false
 		}
-		entry.Leaf = decodePageRef(raw[at : at+PageRefSize])
-		at += PageRefSize
 	}
 	if len(raw)-at < 8 {
 		return entry, at, false
@@ -780,11 +783,10 @@ func (v PrimaryExactCatalogView) readCatalogEntry(at int, prev PageRef) (Primary
 			entry.Leaf = prev
 			entry.Flags &^= catalogRepeatPack
 		} else {
-			if len(raw)-at < PageRefSize || !pageRefReservedZero(raw[at:at+PageRefSize]) {
+			var ok bool
+			if entry.Leaf, at, ok = readCatalogPageRef(raw, at); !ok {
 				return entry, at, false
 			}
-			entry.Leaf = decodePageRef(raw[at : at+PageRefSize])
-			at += PageRefSize
 		}
 	}
 	return entry, at, entry.Flags&^primaryExactCatalogFlags == 0
