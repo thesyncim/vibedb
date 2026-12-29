@@ -214,6 +214,13 @@ func (r *statementScalar) evalFunc(
 			}
 			return statementScalarValue{value: arenaIntScalar(arena, v)}, nil
 		}
+		if node.sqlType.IsFloat() || isNonFiniteFloat(arg0.value) {
+			f, ok := scalarFloat64(arg0.value)
+			if !ok {
+				return statementScalarValue{}, &ScalarTypeError{Pos: node.pos, Operation: name, Left: valueTypeOfScalar(arg0.value), Right: TypeAny}
+			}
+			return pgFloatTypedResult(arena, math.Abs(f), node.sqlType == sqlast.SQLTypeFloat4), nil
+		}
 		if node.sqlType == sqlast.SQLTypeNumeric && arg0.value.kind == kindNumber && !arg0.value.isInt {
 			// numeric_abs is exact and keeps the scale: abs(-1.50) is 1.50.
 			num := arg0.value.num
@@ -488,9 +495,6 @@ func scalarJSONBytesBounded(
 	*arena = appendScalarJSON(*arena, v)
 	return (*arena)[start:len(*arena):len(*arena)], nil
 }
-
-// jsonPrettyUpperBound computes a tight upper bound on the byte length of
-// vibejson.AppendIndent(dst, raw, "", "    ") without allocating.
 
 func (v statementScalarValue) isNull() bool {
 	if v.direct {

@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -155,6 +154,13 @@ func (r *statementScalar) evalUnaryNode(node *statementScalarNode, arena *[]byte
 	if node.op == sqlast.ScalarPositive {
 		return left, nil
 	}
+	if node.sqlType.IsFloat() || isNonFiniteFloat(left.value) {
+		f, ok := scalarFloat64(left.value)
+		if !ok {
+			return statementScalarValue{}, &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
+		}
+		return pgFloatTypedResult(arena, -f, node.sqlType == sqlast.SQLTypeFloat4), nil
+	}
 	if left.value.isInt && left.value.ival != math.MinInt64 {
 		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: -left.value.ival}}, nil
 	}
@@ -269,9 +275,6 @@ func (r *statementScalar) evalBinaryNode(
 	if !ok {
 		return statementScalarValue{}, fmt.Errorf("query: invalid scalar operation %d", node.op)
 	}
-	if op == sqlScalarDivide && node.sqlType.IsInteger() {
-		op = sqlScalarIntegerDivide
-	}
 	var leftBuf, rightBuf [24]byte
 	start := len(*arena)
 	var err error
@@ -327,22 +330,15 @@ func evalFloatBinary(node *statementScalarNode, left, right scalar, arena *[]byt
 		return statementScalarValue{}, fmt.Errorf("query: invalid float operation %d", node.op)
 	}
 	if node.sqlType == sqlast.SQLTypeFloat4 {
-		r32 := float32(res)
-		if math.IsInf(float64(r32), 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
+		if math.IsInf(float64(float32(res)), 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
 			return statementScalarValue{}, ErrFloat8Overflow
 		}
-		start := len(*arena)
-		*arena = pginput.AppendFloat4(*arena, r32)
-		raw := (*arena)[start:len(*arena):len(*arena)]
-		return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
+		return pgFloatTypedResult(arena, res, true), nil
 	}
 	if math.IsInf(res, 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
 		return statementScalarValue{}, ErrFloat8Overflow
 	}
-	start := len(*arena)
-	*arena = pginput.AppendFloat8(*arena, res)
-	raw := (*arena)[start:len(*arena):len(*arena)]
-	return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
+	return pgFloatTypedResult(arena, res, false), nil
 }
 
 func (r *statementScalar) validateResult(result *Result) error {
