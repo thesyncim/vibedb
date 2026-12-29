@@ -259,21 +259,25 @@ func (d *copyBinaryDecoder) finish() error {
 	return parseCopyBinaryTrailer(d.pending, d.headerDone, d.eofTrailer)
 }
 
+func badCopyBinaryLen(name string, got, want int) error {
+	return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for %s: got %d bytes, want %d", name, got, want))
+}
+
 func decodeCopyBinaryInt(raw []byte, kind copyBinaryKind) (int64, error) {
 	switch kind {
 	case copyBinInt2:
 		if len(raw) != 2 {
-			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for smallint: got %d bytes, want 2", len(raw)))
+			return 0, badCopyBinaryLen("smallint", len(raw), 2)
 		}
 		return int64(int16(binary.BigEndian.Uint16(raw))), nil
 	case copyBinInt4:
 		if len(raw) != 4 {
-			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for integer: got %d bytes, want 4", len(raw)))
+			return 0, badCopyBinaryLen("integer", len(raw), 4)
 		}
 		return int64(int32(binary.BigEndian.Uint32(raw))), nil
 	default:
 		if len(raw) != 8 {
-			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for bigint: got %d bytes, want 8", len(raw)))
+			return 0, badCopyBinaryLen("bigint", len(raw), 8)
 		}
 		return int64(binary.BigEndian.Uint64(raw)), nil
 	}
@@ -285,12 +289,12 @@ func decodeCopyBinaryFloat(raw []byte, kind copyBinaryKind) (float64, error) {
 	switch kind {
 	case copyBinFloat4:
 		if len(raw) != 4 {
-			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for real: got %d bytes, want 4", len(raw)))
+			return 0, badCopyBinaryLen("real", len(raw), 4)
 		}
 		v, name = float64(math.Float32frombits(binary.BigEndian.Uint32(raw))), "real"
 	case copyBinFloat8:
 		if len(raw) != 8 {
-			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for double precision: got %d bytes, want 8", len(raw)))
+			return 0, badCopyBinaryLen("double precision", len(raw), 8)
 		}
 		v, name = math.Float64frombits(binary.BigEndian.Uint64(raw)), "double precision"
 	default:
@@ -401,6 +405,13 @@ func convertCopyBinaryFieldSlot(raw []byte, kind copyBinaryKind, slot *copyValue
 	return &slot.str, nil
 }
 
+func copyCellRawBytes(cell query.Cell) []byte {
+	if raw, ok := cell.TextBytes(); ok {
+		return raw
+	}
+	return cell.Payload()
+}
+
 func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryKind) ([]byte, []byte, error) {
 	if cell.IsNull() {
 		return append(dst, 0xff, 0xff, 0xff, 0xff), scratch, nil
@@ -448,10 +459,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		}
 		return append(dst, 0, 0, 0, 1, 0), scratch, nil
 	case copyBinBytea:
-		raw, ok := cell.TextBytes()
-		if !ok {
-			raw = cell.Payload()
-		}
+		raw := copyCellRawBytes(cell)
 		if isHexBytea(raw) {
 			n := hex.DecodedLen(len(raw) - 2)
 			dst = appendUint32(dst, uint32(n))
@@ -461,10 +469,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		dst = appendUint32(dst, uint32(len(raw)))
 		return append(dst, raw...), scratch, nil
 	case copyBinUUID:
-		raw, ok := cell.TextBytes()
-		if !ok {
-			raw = cell.Payload()
-		}
+		raw := copyCellRawBytes(cell)
 		var u [16]byte
 		if !parsePGUUIDText(raw, &u) {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid uuid value for COPY binary output")
@@ -472,11 +477,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		dst = binary.BigEndian.AppendUint32(dst, 16)
 		return append(dst, u[:]...), scratch, nil
 	case copyBinDate:
-		raw, ok := cell.TextBytes()
-		if !ok {
-			raw = cell.Payload()
-		}
-		y, m, d, okD := parseISODateStrict(trimASCIIBytes(raw))
+		y, m, d, okD := parseISODateStrict(trimASCIIBytes(copyCellRawBytes(cell)))
 		if !okD {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid date value for COPY binary output")
 		}
@@ -484,10 +485,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		dst = binary.BigEndian.AppendUint32(dst, 4)
 		return binary.BigEndian.AppendUint32(dst, uint32(int32(days))), scratch, nil
 	case copyBinTimestamp, copyBinTimestamptz:
-		raw, ok := cell.TextBytes()
-		if !ok {
-			raw = cell.Payload()
-		}
+		raw := copyCellRawBytes(cell)
 		var us int64
 		if at, frac, okISO := isoTimestamp(raw); okISO {
 			us = at.micros(frac)
@@ -527,7 +525,7 @@ func copyCellInt64(cell query.Cell) (int64, bool) {
 		return v, true
 	}
 	if raw := cell.Payload(); len(raw) > 0 {
-		return parseCopyInt64Fast(raw)
+		return parseInt64SWAR(raw)
 	}
 	return 0, false
 }
@@ -543,11 +541,4 @@ func copyCellFloat64(cell query.Cell) (float64, bool) {
 		return parseFloat64Fast(raw)
 	}
 	return 0, false
-}
-
-// parseCopyInt64Fast parses clean signed base-10 ASCII integers without
-// allocations or function-call overhead, returning false on overflow or
-// non-canonical input so callers can fall back to pginput.Integer.
-func parseCopyInt64Fast(raw []byte) (int64, bool) {
-	return parseInt64SWAR(raw)
 }

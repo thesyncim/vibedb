@@ -88,9 +88,7 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 			return nil, err
 		}
 		// Optional schema qualification: public.tbl or pg_temp.tbl
-		s.skip()
-		if s.pos < len(s.src) && s.src[s.pos] == '.' {
-			s.pos++
+		if s.consumeChar('.') {
 			if strings.EqualFold(tbl, "pg_temp") {
 				cmd.schema = "pg_temp"
 			} else if !strings.EqualFold(tbl, "public") {
@@ -160,24 +158,15 @@ afterTarget:
 			_ = s.word()
 			s.skip()
 		}
-		if s.pos < len(s.src) && s.src[s.pos] == '(' {
-			s.pos++
-			for {
-				s.skip()
-				if s.pos < len(s.src) && s.src[s.pos] == ')' {
-					s.pos++
-					break
-				}
+		if s.consumeChar('(') {
+			for !s.consumeChar(')') {
 				if err := s.parseCopyOption(cmd, &delimiterSet, &nullSet, &escapeSet); err != nil {
 					return nil, err
 				}
-				s.skip()
-				if s.pos < len(s.src) && s.src[s.pos] == ',' {
-					s.pos++
+				if s.consumeChar(',') {
 					continue
 				}
-				if s.pos < len(s.src) && s.src[s.pos] == ')' {
-					s.pos++
+				if s.consumeChar(')') {
 					break
 				}
 				return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in COPY options")
@@ -260,6 +249,15 @@ func checkCopyForceOption(cmd *copyCommand, present bool, name string, wantDir c
 		return newError(sqlstateFeatureNotSupported, "COPY "+name+" is only supported in COPY "+dirLabel)
 	}
 	return nil
+}
+
+func (s *scanner) consumeChar(c byte) bool {
+	s.skip()
+	if s.pos < len(s.src) && s.src[s.pos] == c {
+		s.pos++
+		return true
+	}
+	return false
 }
 
 func (s *scanner) skipCopyQuoted(quote byte) {
@@ -519,16 +517,13 @@ func (s *scanner) parseCopyIdentList(what string, expectRParen bool) ([]string, 
 			return nil, err
 		}
 		cols = append(cols, col)
-		s.skip()
-		if s.pos < len(s.src) && s.src[s.pos] == ',' {
-			s.pos++
+		if s.consumeChar(',') {
 			continue
 		}
 		if !expectRParen {
 			return cols, nil
 		}
-		if s.pos < len(s.src) && s.src[s.pos] == ')' {
-			s.pos++
+		if s.consumeChar(')') {
 			return cols, nil
 		}
 		return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in "+what)
@@ -536,9 +531,7 @@ func (s *scanner) parseCopyIdentList(what string, expectRParen bool) ([]string, 
 }
 
 func (s *scanner) parseCopyColumnList() ([]string, error) {
-	s.skip()
-	if s.pos < len(s.src) && s.src[s.pos] == '*' {
-		s.pos++
+	if s.consumeChar('*') {
 		return []string{"*"}, nil
 	}
 	if s.pos >= len(s.src) || s.src[s.pos] != '(' {

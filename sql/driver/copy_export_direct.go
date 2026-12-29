@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/textscan"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -154,10 +155,6 @@ func (sc *copyExportScratch) resetForPool() bool {
 	return true
 }
 
-func appendInt64Fast(dst []byte, v int64) []byte {
-	return fastconv.AppendInt64(dst, v)
-}
-
 func (f *schemaFieldMeta) resolveCopyExportColKind() (copyExportColKind, bool) {
 	fold := parserFoldBuffers.Get()
 	defer parserFoldBuffers.Put(fold)
@@ -220,11 +217,7 @@ func (f *schemaFieldMeta) resolveCopyExportColKind() (copyExportColKind, bool) {
 
 func appendLowerASCII(dst []byte, s string) []byte {
 	for i := range len(s) {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst = append(dst, c)
+		dst = append(dst, textscan.Lower(s[i]))
 	}
 	return dst
 }
@@ -528,7 +521,7 @@ func exportMemoryCopyDirect(
 			if opts.Format == CopyExportBinary {
 				exp.frame = appendBinaryInt(exp.frame, v, cols[ci].kind)
 			} else {
-				exp.frame = appendInt64Fast(exp.frame, v)
+				exp.frame = fastconv.AppendInt64(exp.frame, v)
 				_, sep := copyExportColSep(ci, numCols, opts.Delim)
 				exp.frame = append(exp.frame, sep)
 			}

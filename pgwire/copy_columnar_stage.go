@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -422,8 +423,29 @@ func (s *CopyColumnarStage) bytesArenaSafe(maxAdd uint64) bool {
 	return true
 }
 
-func (s *CopyColumnarStage) compactPendingBuf(usingPending bool, chunk []byte, consumed int) {
-	compactPending(&s.pending, usingPending, chunk, consumed)
+func advanceWordMask(skip, i, wordPos int, wordMask uint64, allowNeg bool) (int, uint64) {
+	if wordMask != 0 {
+		off := skip - wordPos
+		if off >= 8 || (allowNeg && off < 0) {
+			return skip, 0
+		}
+		return i, wordMask &^ ((uint64(1) << uint(off*8)) - 1)
+	}
+	if allowNeg || skip > i {
+		return skip, 0
+	}
+	return i, 0
+}
+
+func (s *CopyColumnarStage) commitRow(row int, onBatch func(cols []CopyColumnSlab, rows int) error) error {
+	s.rowsInBatch = row + 1
+	if s.rowsInBatch >= s.batchRows {
+		if err := s.flushBatch(onBatch); err != nil {
+			s.pending = s.pending[:0]
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *CopyColumnarStage) storeUnescapedScalar(colIdx, row int, raw []byte, arenaSafe bool) copyTextErrKind {
@@ -483,7 +505,6 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 	nullIsDefault := len(nullStr) == 2 && nullStr[0] == '\\' && nullStr[1] == 'N'
 	slabs := s.slabs
 	numCols := len(s.specs)
-	batchRows := s.batchRows
 	n := len(buf)
 	consumed := 0
 
@@ -500,7 +521,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 	arenaSafe := s.bytesArenaSafe(uint64(n))
 
 	if s.opts.Header && !s.headerSkipped {
-		nl := swarFindTextNewline(buf[consumed:])
+		nl := bytes.IndexByte(buf[consumed:], '\n')
 		if nl < 0 {
 			goto doneText
 		}
@@ -557,18 +578,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 					return s.failData("invalid TEXT line: trailing backslash at end of line")
 				}
 				hasBackslash = true
-				skip := pos + 2
-				if wordMask != 0 {
-					off2 := skip - wordPos
-					if off2 >= 8 {
-						wordMask = 0
-						i = skip
-					} else {
-						wordMask &= ^((uint64(1) << uint(off2*8)) - 1)
-					}
-				} else if skip > i {
-					i = skip
-				}
+				i, wordMask = advanceWordMask(pos+2, i, wordPos, wordMask, false)
 				continue
 			}
 
@@ -622,16 +632,12 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 			consumed = rowStart
 			break
 		}
-		s.rowsInBatch = row + 1
-		if s.rowsInBatch >= batchRows {
-			if err := s.flushBatch(onBatch); err != nil {
-				s.pending = s.pending[:0]
-				return err
-			}
+		if err := s.commitRow(row, onBatch); err != nil {
+			return err
 		}
 	}
 
 doneText:
-	s.compactPendingBuf(usingPending, chunk, consumed)
+	compactPending(&s.pending, usingPending, chunk, consumed)
 	return nil
 }

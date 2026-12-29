@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -142,13 +143,7 @@ func (w *wideColumnarCopyWriter) drainPartitionReadyLocked(pb *widePartitionBuf)
 
 	if len(ready) > 1 {
 		slices.SortFunc(ready, func(a, b widePrepResult) int {
-			if a.blkIdx < b.blkIdx {
-				return -1
-			}
-			if a.blkIdx > b.blkIdx {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.blkIdx, b.blkIdx)
 		})
 	}
 	for i := range ready {

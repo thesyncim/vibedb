@@ -10,6 +10,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 var (
@@ -226,7 +227,7 @@ func copyCellTextBytes(cell query.Cell, kind copyBinaryKind, scratch []byte) ([]
 		return copyFalseBytes, scratch
 	case query.TypeNumber:
 		if iv, ok := cell.Int64(); ok {
-			scratch = appendInt64Fast(scratch[:0], iv)
+			scratch = fastconv.AppendInt64(scratch[:0], iv)
 			return scratch, scratch
 		}
 	}

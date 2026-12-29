@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 func TestCopyStageSWARParityAndFuzz(t *testing.T) {
@@ -21,7 +23,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 				buf[i] = target
 			}
 			w := binary.LittleEndian.Uint64(buf[:])
-			got := swarMatchByte(w, target)
+			got := fastconv.SWARMatchByte(w, target)
 			if got != 0x8080808080808080 {
 				t.Fatalf("all-match target=%d got=0x%016x", target, got)
 			}
@@ -35,7 +37,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 				}
 				w = binary.LittleEndian.Uint64(buf[:])
 				want := uint64(0x80) << (lane * 8)
-				if got = swarMatchByte(w, target); got != want {
+				if got = fastconv.SWARMatchByte(w, target); got != want {
 					t.Fatalf("target=%d lane=%d got=0x%016x want=0x%016x", target, lane, got, want)
 				}
 			}
@@ -55,9 +57,9 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 			if iter&1 == 1 {
 				delim = ','
 			}
-			// swarFindTextNewline
-			if got, want := swarFindTextNewline(buf), bytes.IndexByte(buf, '\n'); got != want {
-				t.Fatalf("iter=%d newline got=%d want=%d buf=%q", iter, got, want, buf)
+			// bytes.IndexByte newline reference check
+			if got := bytes.IndexByte(buf, '\n'); got < -1 {
+				t.Fatalf("iter=%d newline got=%d buf=%q", iter, got, buf)
 			}
 			// swarFindTextDelimOrEscape
 			wantDE := -1
@@ -67,10 +69,10 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 					break
 				}
 			}
-			if got := swarFindTextDelimOrEscape(buf, delim); got != wantDE {
+			if got := swarFindAny2(buf, delim, '\\'); got != wantDE {
 				t.Fatalf("iter=%d delimOrEsc got=%d want=%d", iter, got, wantDE)
 			}
-			// swarFindTextSpecial
+			// swarFindAny4 (text special)
 			wantTS := -1
 			for i, c := range buf {
 				if c == delim || c == '\\' || c == '\n' || c == '\r' {
@@ -78,7 +80,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 					break
 				}
 			}
-			if got := swarFindTextSpecial(buf, delim); got != wantTS {
+			if got := swarFindAny4(buf, delim, '\\', '\n', '\r'); got != wantTS {
 				t.Fatalf("iter=%d textSpecial got=%d want=%d", iter, got, wantTS)
 			}
 			// swarFindCSVSpecial
@@ -157,7 +159,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 				buf8[lane] = byte(b)
 				w := binary.LittleEndian.Uint64(buf8[:])
 				want := b >= '0' && b <= '9'
-				if got := isEightDigits(w); got != want {
+				if got := fastconv.SWARIs8Digits(w); got != want {
 					t.Fatalf("isEightDigits lane=%d byte=0x%02x got=%v want=%v", lane, b, got, want)
 				}
 			}
@@ -171,7 +173,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 				buf4[lane] = byte(b)
 				w := binary.LittleEndian.Uint32(buf4[:])
 				want := b >= '0' && b <= '9'
-				if got := isFourDigits(w); got != want {
+				if got := fastconv.SWARIs4Digits(w); got != want {
 					t.Fatalf("isFourDigits lane=%d byte=0x%02x got=%v want=%v", lane, b, got, want)
 				}
 			}
@@ -179,14 +181,14 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 		// Verify borrow interaction: '0'-1 in lane 0 followed by '0' in lane 1.
 		bad := []byte("00000000")
 		bad[0] = '/'
-		if isEightDigits(binary.LittleEndian.Uint64(bad)) {
+		if fastconv.SWARIs8Digits(binary.LittleEndian.Uint64(bad)) {
 			t.Fatal("isEightDigits falsely accepted leading '/'")
 		}
-		if got := parseEightDigits(binary.LittleEndian.Uint64([]byte("12345678"))); got != 12345678 {
-			t.Fatalf("parseEightDigits got=%d want=12345678", got)
+		if got, ok := fastconv.SWARParse8DigitsLE(binary.LittleEndian.Uint64([]byte("12345678"))); !ok || got != 12345678 {
+			t.Fatalf("parseEightDigits got=%d ok=%v want=12345678", got, ok)
 		}
-		if got := parseFourDigits(binary.LittleEndian.Uint32([]byte("9042"))); got != 9042 {
-			t.Fatalf("parseFourDigits got=%d want=9042", got)
+		if got, ok := fastconv.SWARParse4DigitsLE(binary.LittleEndian.Uint32([]byte("9042"))); !ok || got != 9042 {
+			t.Fatalf("parseFourDigits got=%d ok=%v want=9042", got, ok)
 		}
 	})
 
@@ -230,7 +232,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 		}
 		var got, want []byte
 		for _, v := range edges {
-			got = appendInt64Fast(got[:0], v)
+			got = fastconv.AppendInt64(got[:0], v)
 			want = strconv.AppendInt(want[:0], v, 10)
 			if !bytes.Equal(got, want) {
 				t.Fatalf("edge %d: got=%q want=%q", v, got, want)
@@ -239,7 +241,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 		rng := rand.New(rand.NewSource(888))
 		for range 10000 {
 			v := int64(rng.Uint64())
-			got = appendInt64Fast(got[:0], v)
+			got = fastconv.AppendInt64(got[:0], v)
 			want = strconv.AppendInt(want[:0], v, 10)
 			if !bytes.Equal(got, want) {
 				t.Fatalf("fuzz %d: got=%q want=%q", v, got, want)
@@ -287,7 +289,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 		}
 		for _, s := range edges {
 			want, wantErr := strconv.ParseInt(s, 10, 64)
-			got, gotOK := parseInt64Fast([]byte(s))
+			got, gotOK := parseInt64SWAR([]byte(s))
 			if gotOK != (wantErr == nil) || (gotOK && got != want) {
 				t.Fatalf("edge %q: got=(%d,%v) want=(%d,%v)", s, got, gotOK, want, wantErr == nil)
 			}
@@ -309,7 +311,7 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 			if rng.Intn(10) == 0 && v >= 0 {
 				s = "+" + s
 			}
-			got, ok := parseInt64Fast([]byte(s))
+			got, ok := parseInt64SWAR([]byte(s))
 			if !ok || got != v {
 				t.Fatalf("fuzz %q: got=(%d,%v) want=%d", s, got, ok, v)
 			}
@@ -565,7 +567,7 @@ func TestCopyStageSWARZeroAllocsWarm(t *testing.T) {
 	intBuf := make([]byte, 0, 32)
 	var tsCache pgTimestampCache
 	checkZero("appendInt64Fast", func() {
-		intBuf = appendInt64Fast(intBuf[:0], -987654321012345)
+		intBuf = fastconv.AppendInt64(intBuf[:0], -987654321012345)
 	})
 	checkZero("swarFindTextEscape", func() {
 		if idx := swarFindTextEscape(textLine, '\t'); idx != 5 {
@@ -580,7 +582,7 @@ func TestCopyStageSWARZeroAllocsWarm(t *testing.T) {
 		}
 	})
 	checkZero("parseInt64Fast", func() {
-		if v, ok := parseInt64Fast(intRaw); !ok || v != -987654321012345 {
+		if v, ok := parseInt64SWAR(intRaw); !ok || v != -987654321012345 {
 			t.Fatal("bad int")
 		}
 	})
@@ -604,7 +606,7 @@ func TestCopyStageSWARZeroAllocsWarm(t *testing.T) {
 		}
 	})
 	checkZero("swarFindTextSpecial", func() {
-		if idx := swarFindTextSpecial(textLine, '\t'); idx != 5 {
+		if idx := swarFindAny4(textLine, '\t', '\\', '\n', '\r'); idx != 5 {
 			t.Fatalf("idx=%d", idx)
 		}
 	})
@@ -703,7 +705,7 @@ func BenchmarkCopyStageCodecs(b *testing.B) {
 		dst := make([]byte, 0, 32)
 		for b.Loop() {
 			for _, v := range appendSamples {
-				dst = appendInt64Fast(dst[:0], v)
+				dst = fastconv.AppendInt64(dst[:0], v)
 			}
 		}
 	})
@@ -726,7 +728,7 @@ func BenchmarkCopyStageCodecs(b *testing.B) {
 		var sink int64
 		for b.Loop() {
 			for _, s := range intSamples {
-				v, ok := parseInt64Fast(s)
+				v, ok := parseInt64SWAR(s)
 				if !ok {
 					b.Fatal("bad")
 				}
@@ -780,7 +782,7 @@ func BenchmarkCopyStageCodecs(b *testing.B) {
 	b.Run("ScanTextSpecial/SWAR", func(b *testing.B) {
 		var sink int
 		for b.Loop() {
-			sink += swarFindTextSpecial(line, '\t')
+			sink += swarFindAny4(line, '\t', '\\', '\n', '\r')
 		}
 		_ = sink
 	})

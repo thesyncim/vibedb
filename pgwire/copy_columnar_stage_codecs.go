@@ -19,7 +19,6 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 	nullIsEmpty := len(nullStr) == 0
 	slabs := s.slabs
 	numCols := len(s.specs)
-	batchRows := s.batchRows
 	n := len(buf)
 	consumed := 0
 
@@ -101,17 +100,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 					return s.failData("invalid CSV line: unexpected trailing character after quoted field")
 				}
 				pos++
-				if wordMask != 0 {
-					off2 := pos - wordPos
-					if off2 >= 8 || off2 < 0 {
-						wordMask = 0
-						i = pos
-					} else {
-						wordMask &= ^((uint64(1) << uint(off2*8)) - 1)
-					}
-				} else {
-					i = pos
-				}
+				i, wordMask = advanceWordMask(pos, i, wordPos, wordMask, true)
 				continue
 			}
 
@@ -167,18 +156,83 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 			consumed = rowStart
 			break
 		}
-		s.rowsInBatch = row + 1
-		if s.rowsInBatch >= batchRows {
-			if err := s.flushBatch(onBatch); err != nil {
-				s.pending = s.pending[:0]
-				return err
-			}
+		if err := s.commitRow(row, onBatch); err != nil {
+			return err
 		}
 	}
 
 doneCSV:
-	s.compactPendingBuf(usingPending, chunk, consumed)
+	compactPending(&s.pending, usingPending, chunk, consumed)
 	return nil
+}
+
+// scanCSVQuotedField parses one CSV quoted field beginning immediately after
+// the opening quote byte. When scratch is non-empty on exit, field aliases
+// scratch; otherwise it aliases buf[start:end]. On an unclosed field at EOF,
+// closed is false (and unterminatedEsc distinguishes a trailing escape byte
+// when escape != quote).
+func scanCSVQuotedField(
+	buf []byte,
+	start int,
+	quote, escape byte,
+	sameEsc, streaming bool,
+	quoteMask, escMask uint64,
+	scratch *[]byte,
+) (field []byte, nextPos int, closed bool, unterminatedEsc bool) {
+	n := len(buf)
+	pos := start
+	sStart := len(*scratch)
+	needScratch := false
+	for pos < n {
+		chunkStart := pos
+		pos = swarNextQuoteOrEscape(buf, pos, sameEsc, quoteMask, escMask)
+		if needScratch && pos > chunkStart {
+			*scratch = append(*scratch, buf[chunkStart:pos]...)
+		}
+		if pos >= n {
+			return nil, pos, false, false
+		}
+		c := buf[pos]
+		if c == escape {
+			if pos+1 >= n {
+				if streaming {
+					return nil, pos, false, false
+				}
+				if !sameEsc {
+					return nil, pos, false, true
+				}
+				if needScratch {
+					return (*scratch)[sStart:len(*scratch):len(*scratch)], pos + 1, true, false
+				}
+				return buf[start:pos], pos + 1, true, false
+			}
+			if !sameEsc || buf[pos+1] == quote {
+				if !needScratch {
+					*scratch = append(*scratch, buf[start:pos]...)
+					needScratch = true
+				}
+				ch := buf[pos+1]
+				if sameEsc {
+					ch = quote
+				}
+				*scratch = append(*scratch, ch)
+				pos += 2
+				continue
+			}
+			c = quote
+		}
+		if c == quote {
+			if needScratch {
+				return (*scratch)[sStart:len(*scratch):len(*scratch)], pos + 1, true, false
+			}
+			return buf[start:pos], pos + 1, true, false
+		}
+		if needScratch {
+			*scratch = append(*scratch, c)
+		}
+		pos++
+	}
+	return nil, pos, false, false
 }
 
 func (s *CopyColumnarStage) consumeCSVQuotedField(
@@ -189,56 +243,15 @@ func (s *CopyColumnarStage) consumeCSVQuotedField(
 	quoteMask, escMask uint64,
 	nullStr string,
 ) (int, bool, error) {
-	n := len(buf)
-	start := pos
-	needScratch := false
 	s.fieldScratch = s.fieldScratch[:0]
-	for pos < n {
-		chunkStart := pos
-		pos = swarNextQuoteOrEscape(buf, pos, sameEsc, quoteMask, escMask)
-		if needScratch && pos > chunkStart {
-			s.fieldScratch = append(s.fieldScratch, buf[chunkStart:pos]...)
-		}
-		if pos >= n {
-			return pos, false, nil
-		}
-		c := buf[pos]
-		if c == escape {
-			if pos+1 >= n {
-				// Ambiguous escape/quote at chunk end: wait for more bytes or Finish.
-				return pos, false, nil
-			}
-			if !sameEsc || buf[pos+1] == quote {
-				if !needScratch {
-					s.fieldScratch = append(s.fieldScratch[:0], buf[start:pos]...)
-					needScratch = true
-				}
-				ch := buf[pos+1]
-				if sameEsc {
-					ch = quote
-				}
-				s.fieldScratch = append(s.fieldScratch, ch)
-				pos += 2
-				continue
-			}
-			c = quote
-		}
-		if c == quote {
-			field := s.fieldScratch
-			if !needScratch {
-				field = buf[start:pos]
-			}
-			if err := s.storeTextField(colIdx, row, field, false, nullStr, false); err != nil {
-				return pos, false, err
-			}
-			return pos + 1, true, nil
-		}
-		if needScratch {
-			s.fieldScratch = append(s.fieldScratch, c)
-		}
-		pos++
+	field, nextPos, closed, _ := scanCSVQuotedField(buf, pos, quote, escape, sameEsc, true, quoteMask, escMask, &s.fieldScratch)
+	if !closed {
+		return nextPos, false, nil
 	}
-	return pos, false, nil
+	if err := s.storeTextField(colIdx, row, field, false, nullStr, false); err != nil {
+		return pos, false, err
+	}
+	return nextPos, true, nil
 }
 
 func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBackslash bool, nullStr string, allowNull bool) error {
@@ -364,7 +377,7 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			}
 		}
 	}
-	s.compactPendingBuf(usingPending, chunk, off)
+	compactPending(&s.pending, usingPending, chunk, off)
 	return nil
 }
 

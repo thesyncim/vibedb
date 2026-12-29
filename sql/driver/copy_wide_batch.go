@@ -178,11 +178,7 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 	defer w.db.mu.Unlock()
 
 	if !w.isPartitioned {
-		pb, err := w.getOrCreateBufLocked(w.parentName)
-		if err != nil {
-			return err
-		}
-		return w.appendRunToPartitionLocked(pb, cols, 0, rows)
+		return w.appendToPartitionLocked(w.parentName, cols, 0, rows)
 	}
 
 	// Fast path for numeric range-partitioned batches (e.g. chronological logs):
@@ -194,8 +190,7 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 		if bStart, bEnd, ok := alignedBucket(k0, w.pm.IntervalNS); ok {
 			same := true
 			for r := 1; r < rows; r++ {
-				kv := pkCB.Ints[r]
-				if kv < bStart || kv >= bEnd {
+				if kv := pkCB.Ints[r]; kv < bStart || kv >= bEnd {
 					same = false
 					break
 				}
@@ -204,16 +199,11 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 				childName, _, found := w.pm.findForKey(k0, "", true)
 				if !found {
 					var err error
-					childName, err = w.createAutoPartitionLocked(bStart)
-					if err != nil {
+					if childName, err = w.createAutoPartitionLocked(bStart); err != nil {
 						return err
 					}
 				}
-				pb, err := w.getOrCreateBufLocked(childName)
-				if err != nil {
-					return err
-				}
-				return w.appendRunToPartitionLocked(pb, cols, 0, rows)
+				return w.appendToPartitionLocked(childName, cols, 0, rows)
 			}
 		}
 	}
@@ -243,33 +233,30 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 			if !ok {
 				return fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
 			}
-			childName, err = w.createAutoPartitionLocked(bStart)
-			if err != nil {
+			if childName, err = w.createAutoPartitionLocked(bStart); err != nil {
 				return err
 			}
 		}
 		if r == 0 {
-			runStart = 0
-			runTarget = childName
+			runStart, runTarget = 0, childName
 			continue
 		}
 		if childName != runTarget {
-			pb, err := w.getOrCreateBufLocked(runTarget)
-			if err != nil {
+			if err := w.appendToPartitionLocked(runTarget, cols, runStart, r); err != nil {
 				return err
 			}
-			if err := w.appendRunToPartitionLocked(pb, cols, runStart, r); err != nil {
-				return err
-			}
-			runStart = r
-			runTarget = childName
+			runStart, runTarget = r, childName
 		}
 	}
-	pb, err := w.getOrCreateBufLocked(runTarget)
+	return w.appendToPartitionLocked(runTarget, cols, runStart, rows)
+}
+
+func (w *wideColumnarCopyWriter) appendToPartitionLocked(partName string, cols []CopyColumnBatch, start, end int) error {
+	pb, err := w.getOrCreateBufLocked(partName)
 	if err != nil {
 		return err
 	}
-	return w.appendRunToPartitionLocked(pb, cols, runStart, rows)
+	return w.appendRunToPartitionLocked(pb, cols, start, end)
 }
 
 func (w *wideColumnarCopyWriter) ensurePartitionTableLocked(pb *widePartitionBuf) (*table, error) {

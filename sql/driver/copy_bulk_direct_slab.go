@@ -282,6 +282,34 @@ func (s *txCopyBulkSlab) borrowChunk(holes int) copySlabChunk {
 
 // checkBatchDocumentSizes enforces MaxDocumentBytes using fast conservative
 // upper bounds per column, computing exact lengths only near the limit.
+func (s *txCopyBulkSlab) slabColValueLen(col *copySlabColChunk, r int, exact bool) int {
+	if col.nullCount > 0 && isNullBit(col.nulls, r) {
+		return 4
+	}
+	switch col.kind {
+	case CopyColumnInt64:
+		if !exact {
+			return 20
+		}
+		return len(strconv.AppendInt(s.numBuf[:0], col.ints[r], 10))
+	case CopyColumnFloat64:
+		if !exact {
+			return 24
+		}
+		s.valBuf, _ = appendStoredFloat(s.valBuf[:0], col.floats[r])
+		return len(s.valBuf)
+	case CopyColumnBool:
+		if exact && col.bools[r] {
+			return 4
+		}
+		return 5
+	case CopyColumnBytes:
+		return int(col.offsets[r+1] - col.offsets[r])
+	default:
+		return 0
+	}
+}
+
 func (s *txCopyBulkSlab) checkBatchDocumentSizes(chunk *copySlabChunk, rows, holes, estDocFixed int) error {
 	if s.limits.MaxDocumentBytes <= 0 {
 		return nil
@@ -289,47 +317,14 @@ func (s *txCopyBulkSlab) checkBatchDocumentSizes(chunk *copySlabChunk, rows, hol
 	for r := range rows {
 		docLen := estDocFixed
 		for h := range holes {
-			col := &chunk.cols[h]
-			if col.nullCount > 0 && isNullBit(col.nulls, r) {
-				docLen += 4
-				continue
-			}
-			switch col.kind {
-			case CopyColumnInt64:
-				docLen += 20
-			case CopyColumnFloat64:
-				docLen += 24
-			case CopyColumnBool:
-				docLen += 5
-			case CopyColumnBytes:
-				docLen += int(col.offsets[r+1] - col.offsets[r])
-			}
+			docLen += s.slabColValueLen(&chunk.cols[h], r, false)
 		}
 		if docLen <= s.limits.MaxDocumentBytes {
 			continue
 		}
 		exactLen := estDocFixed
 		for h := range holes {
-			col := &chunk.cols[h]
-			if col.nullCount > 0 && isNullBit(col.nulls, r) {
-				exactLen += 4
-				continue
-			}
-			switch col.kind {
-			case CopyColumnInt64:
-				exactLen += len(strconv.AppendInt(s.numBuf[:0], col.ints[r], 10))
-			case CopyColumnFloat64:
-				s.valBuf, _ = appendStoredFloat(s.valBuf[:0], col.floats[r])
-				exactLen += len(s.valBuf)
-			case CopyColumnBool:
-				if col.bools[r] {
-					exactLen += 4
-				} else {
-					exactLen += 5
-				}
-			case CopyColumnBytes:
-				exactLen += int(col.offsets[r+1] - col.offsets[r])
-			}
+			exactLen += s.slabColValueLen(&chunk.cols[h], r, true)
 		}
 		if exactLen > s.limits.MaxDocumentBytes {
 			return durable.ErrDocumentTooLarge

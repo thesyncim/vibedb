@@ -169,16 +169,15 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 	// worker pool for parallel clusterSort + EncodeWideStripe + VTT1 prep!
 	var legacyBufs []*widePartitionBuf
 	for _, pb := range w.bufs {
-		tbl := db.tables.get(pb.tableName)
-		if tbl == nil {
-			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
-		}
-		if (pb.wb.Rows > 0 || len(pb.pendingBlocks) > 0 || pb.inFlight > 0 || len(pb.readyPrep) > 0) && tbl.collection == nil {
-			if _, err := db.materializeLocked(pb.tableName, nil); err != nil {
+		hasWork := pb.wb.Rows > 0 || len(pb.pendingBlocks) > 0 || pb.inFlight > 0 || len(pb.readyPrep) > 0
+		var tbl *table
+		if hasWork {
+			var err error
+			if tbl, err = w.ensurePartitionTableLocked(pb); err != nil {
 				return err
 			}
-			tbl = db.tables.get(pb.tableName)
-			pb.table = tbl
+		} else if db.tables.get(pb.tableName) == nil {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
 		}
 		if pb.wb.Rows == 0 {
 			continue
