@@ -107,10 +107,12 @@ func benchmarkWindowPlan(b *testing.B, input *relationSpool, plan *windowPlan) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		windowSink += executor.result.rows
+		windowBenchSink += executor.result.rows
 		frame.intermediate.release(charge)
 	}
 }
+
+var windowBenchSink int
 
 func BenchmarkWindowKernelWideRange(b *testing.B) {
 	rows := make([][]string, 256)

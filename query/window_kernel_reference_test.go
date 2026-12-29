@@ -393,6 +393,62 @@ func referenceWindowGroups(
 	return append(groups, end-start)
 }
 
+func (input *relationSpool) compareWindowRows(plan *windowPlan, left, right int, cancel *CancelFlag) (int, error) {
+	if err := cancel.err(); err != nil {
+		return 0, err
+	}
+	for _, col := range plan.partition {
+		if c := compareScalar(input.scalarAt(col, left), input.scalarAt(col, right)); c != 0 {
+			return c, nil
+		}
+	}
+	for _, key := range plan.order {
+		c := input.compareWindowOrderCells(input.columns[key.column].cells[left], input.columns[key.column].cells[right], key)
+		if c != 0 {
+			return c, nil
+		}
+	}
+	return 0, nil
+}
+
+func (input *relationSpool) windowPartitionEqual(partition []int, left, right int, cancel *CancelFlag) (bool, error) {
+	if err := cancel.err(); err != nil {
+		return false, err
+	}
+	for _, col := range partition {
+		if compareScalar(input.scalarAt(col, left), input.scalarAt(col, right)) != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (input *relationSpool) windowPeers(keys []windowOrderKey, left, right int, cancel *CancelFlag) (bool, error) {
+	if err := cancel.err(); err != nil {
+		return false, err
+	}
+	for _, key := range keys {
+		if input.compareWindowOrderCells(input.columns[key.column].cells[left], input.columns[key.column].cells[right], key) != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func windowOffsetPosition(position, rows, offset int, lead bool) (int, bool) {
+	if offset < 0 {
+		return 0, false
+	}
+	target := position - offset
+	if lead {
+		target = position + offset
+	}
+	if target < 0 || target >= rows {
+		return 0, false
+	}
+	return target, true
+}
+
 func referenceWindowGroupAt(groups []int, position int) int {
 	group := 0
 	for group+1 < len(groups)-1 && position >= groups[group+1] {

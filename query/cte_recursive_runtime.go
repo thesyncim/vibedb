@@ -266,7 +266,7 @@ func PrepareRecursiveCTEDescriptor(
 	if recursiveCTETermNil(anchor) || recursiveCTETermNil(recursive) {
 		return nil, fmt.Errorf("query: recursive CTE %q has a nil prepared term: %w", name, ErrRecursiveCTEConfig)
 	}
-	if name == "" || !union.valid() || !materialization.valid() {
+	if name == "" || !recursiveUnionModeValid(union) || !materialization.valid() {
 		return nil, fmt.Errorf("query: malformed recursive CTE descriptor: %w", ErrRecursiveCTEConfig)
 	}
 	anchorColumns, recursiveColumns := anchor.RecursiveCTEColumns(), recursive.RecursiveCTEColumns()
@@ -293,7 +293,7 @@ func PrepareRecursiveCTEDescriptor(
 	return &RecursiveCTEDescriptor{
 		name: strings.Clone(name), anchor: anchor, recursive: recursive,
 		union: union, materialize: materialization, limits: options,
-		configuredMax: options.maxBytes, stopAfterRows: -1, columns: cloneStrings(headers),
+		configuredMax: options.MaxBytes, stopAfterRows: -1, columns: cloneStrings(headers),
 	}, nil
 }
 
@@ -466,9 +466,9 @@ func (r *RecursiveCTERuntime) execute(descriptor *RecursiveCTEDescriptor, anchor
 		frame: frame, options: options, configuredMax: descriptor.configuredMax,
 	}
 	fixpointOptions := RecursiveFixpointOptions{
-		Columns: descriptor.limits.columns, Union: descriptor.union,
-		MaxIterations: descriptor.limits.maxIterations, MaxRows: descriptor.limits.maxRows,
-		MaxBytes: descriptor.limits.maxBytes, Cancel: options.Cancel,
+		Columns: descriptor.limits.Columns, Union: descriptor.union,
+		MaxIterations: descriptor.limits.MaxIterations, MaxRows: descriptor.limits.MaxRows,
+		MaxBytes: descriptor.limits.MaxBytes, Cancel: options.Cancel,
 	}
 	fixpoint, runErr := r.fixpoint.run(&r.program, fixpointOptions, descriptor.stopAfterRows)
 	if runErr != nil {
@@ -650,17 +650,7 @@ func (p *recursiveCTEProgram) installByteLimit() {
 			p.frameBaseBytes = max(p.frame.intermediate.used-current, 0)
 		}
 	}
-	p.runtime.fixpoint.options.maxBytes = available
-}
-
-func (f *RecursiveFixpoint) retainedBytes() int64 {
-	if f == nil {
-		return 0
-	}
-	return saturatedBytes(
-		saturatedBytes(f.result.retainedBytes(), f.working.retainedBytes()),
-		f.identity.retainedBytes(),
-	)
+	p.runtime.fixpoint.setMaxBytes(available)
 }
 
 func (r *RecursiveCTERuntime) syncFixpointCharge(frame *statementFrame) error {
@@ -682,7 +672,34 @@ func (r *RecursiveCTERuntime) syncFixpointCharge(frame *statementFrame) error {
 }
 
 func (r *RecursiveCTERuntime) bindDelta(delta RecursiveDelta, frame *statementFrame, cancel *CancelFlag) (int64, error) {
-	return r.bindRecursiveView(delta.view, &r.delta, frame, cancel, "recursive CTE delta view")
+	return r.bindRecursiveView(recursiveRowView{delta: delta}, &r.delta, frame, cancel, "recursive CTE delta view")
+}
+
+type recursiveRowView struct {
+	delta  RecursiveDelta
+	result RecursiveResult
+	isRes  bool
+}
+
+func (v recursiveRowView) rows() int {
+	if v.isRes {
+		return v.result.Rows()
+	}
+	return v.delta.Rows()
+}
+
+func (v recursiveRowView) columns() int {
+	if v.isRes {
+		return v.result.Columns()
+	}
+	return v.delta.Columns()
+}
+
+func (v recursiveRowView) cell(row, col int) Cell {
+	if v.isRes {
+		return v.result.Cell(row, col)
+	}
+	return v.delta.Cell(row, col)
 }
 
 func addSpoolCellPayload(payload *int64, cell Cell, cancel *CancelFlag, overflowErr error) error {
@@ -725,19 +742,36 @@ func beginBudgetedSpool(destination *relationSpool, frame *statementFrame, cance
 	return charge, nil
 }
 
-func (r *RecursiveCTERuntime) bindRecursiveView(view recursiveView, destination *relationSpool, frame *statementFrame, cancel *CancelFlag, resource string) (charge int64, err error) {
+func (r *RecursiveCTERuntime) bindRecursiveView(view recursiveRowView, destination *relationSpool, frame *statementFrame, cancel *CancelFlag, resource string) (charge int64, err error) {
+	rows := view.rows()
 	columns := view.columns()
-	charge, err = beginBudgetedSpool(destination, frame, cancel, view.rows, columns, 0, resource, false, ErrRecursiveSize)
+	var payload int64
+	for column := 0; column < columns; column++ {
+		for row := 0; row < rows; row++ {
+			if err = cancel.checkpoint(row); err != nil {
+				return 0, err
+			}
+			if err = addSpoolCellPayload(&payload, view.cell(row, column), cancel, ErrRecursiveSize); err != nil {
+				return 0, err
+			}
+		}
+	}
+	charge, err = beginBudgetedSpool(destination, frame, cancel, rows, columns, payload, resource, false, ErrRecursiveSize)
 	if err != nil {
 		return 0, err
 	}
 	for column := 0; column < columns; column++ {
-		for row := 0; row < view.rows; row++ {
+		for row := 0; row < rows; row++ {
 			if err = cancel.checkpoint(row); err != nil {
 				abortSpoolReservation(destination, frame, charge)
 				return 0, err
 			}
-			destination.columns[column].cells[row] = destination.cellFromOwnedScalar(view.spool.scalar(view.start+row, column))
+			sc, ownErr := destination.ownCell(view.cell(row, column), cancel)
+			if ownErr != nil {
+				abortSpoolReservation(destination, frame, charge)
+				return 0, ownErr
+			}
+			destination.columns[column].cells[row] = sc
 		}
 	}
 	if err = cancel.err(); err != nil {
@@ -754,7 +788,7 @@ func (r *RecursiveCTERuntime) publishSnapshot(
 	cancel *CancelFlag,
 ) error {
 	charge, err := r.bindRecursiveView(
-		result.view, &r.snapshot, frame, cancel, "recursive CTE result view",
+		recursiveRowView{result: result, isRes: true}, &r.snapshot, frame, cancel, "recursive CTE result view",
 	)
 	if err != nil {
 		return err
@@ -780,10 +814,7 @@ func (r *RecursiveCTERuntime) resetExecution(frame *statementFrame) {
 	r.snapshotBytes = 0
 	frame.intermediate.release(r.fixpointBytes)
 	r.fixpointBytes = 0
-	r.fixpoint.result.reset()
-	r.fixpoint.working.reset()
-	r.fixpoint.identity.reset()
-	r.fixpoint.options = recursiveFixpointOptions{}
+	r.fixpoint.reset()
 	r.delta.reset()
 	clear(r.row)
 	r.anchorExec.Options = ExecOptions{}

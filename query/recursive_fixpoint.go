@@ -5,81 +5,39 @@ import (
 	"fmt"
 	"math"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb-ext/fixpoint"
 )
 
 const (
-	// DefaultRecursiveIterations bounds recursive-term evaluations. The anchor
-	// term is not an iteration.
-	DefaultRecursiveIterations = noRowLimit
-	// DefaultRecursiveRows bounds the complete fixpoint result.
-	DefaultRecursiveRows = noRowLimit
-	// DefaultRecursiveBytes bounds the owned result and DISTINCT identity
-	// workspace retained by one fixpoint execution. It is what stops a recursion
-	// that never ends.
-	DefaultRecursiveBytes int64 = 1 << 30
+	DefaultRecursiveIterations = fixpoint.DefaultRecursiveIterations
+	DefaultRecursiveRows       = fixpoint.DefaultRecursiveRows
+	DefaultRecursiveBytes      = fixpoint.DefaultRecursiveBytes
 )
 
 var (
-	// ErrRecursiveConfig classifies an invalid physical fixpoint configuration.
-	ErrRecursiveConfig = errors.New("query: invalid recursive fixpoint configuration")
-	// ErrRecursiveProgram classifies a missing anchor/step implementation.
-	ErrRecursiveProgram = errors.New("query: recursive fixpoint program is nil")
-	// ErrRecursiveInUse reports concurrent or re-entrant use of one kernel.
-	ErrRecursiveInUse = errors.New("query: recursive fixpoint is already executing")
-	// ErrRecursiveAppenderInactive reports use of an emitter outside its callback.
-	ErrRecursiveAppenderInactive = errors.New("query: recursive appender is inactive")
-	// ErrRecursiveArity classifies a row whose ordinal width differs from the CTE.
-	ErrRecursiveArity = errors.New("query: recursive row arity mismatch")
-	// ErrRecursiveDepth classifies exhaustion of the recursive-iteration limit.
-	ErrRecursiveDepth = errors.New("query: recursive iteration limit exceeded")
-	// ErrRecursiveRows classifies exhaustion of the recursive result-row limit.
-	ErrRecursiveRows = errors.New("query: recursive row limit exceeded")
-	// ErrRecursiveBytes classifies exhaustion of the recursive storage limit.
-	ErrRecursiveBytes = errors.New("query: recursive byte limit exceeded")
-	// ErrRecursiveSize classifies integer or address-space overflow while sizing.
-	ErrRecursiveSize = errors.New("query: recursive fixpoint size overflow")
-	// errRecursiveStopAfterRows terminates a fixpoint cleanly once an outer
-	// exact LIMIT/OFFSET demand has been admitted.
-	errRecursiveStopAfterRows = errors.New("query: recursive stop after rows")
+	ErrRecursiveConfig           = fixpoint.ErrRecursiveConfig
+	ErrRecursiveProgram          = fixpoint.ErrRecursiveProgram
+	ErrRecursiveInUse            = fixpoint.ErrRecursiveInUse
+	ErrRecursiveAppenderInactive = fixpoint.ErrRecursiveAppenderInactive
+	ErrRecursiveArity            = fixpoint.ErrRecursiveArity
+	ErrRecursiveDepth            = fixpoint.ErrRecursiveDepth
+	ErrRecursiveRows             = fixpoint.ErrRecursiveRows
+	ErrRecursiveBytes            = fixpoint.ErrRecursiveBytes
+	ErrRecursiveSize             = fixpoint.ErrRecursiveSize
 )
 
 // RecursiveUnionMode selects the admission rule between the anchor and
 // recursive terms. Both modes preserve first-production order.
-type RecursiveUnionMode uint8
+type RecursiveUnionMode = fixpoint.RecursiveUnionMode
 
 const (
-	// RecursiveUnionAll admits every emitted row.
-	RecursiveUnionAll RecursiveUnionMode = iota
-	// RecursiveUnionDistinct admits the first row in each exact SQL row-identity
-	// class and suppresses later duplicates before they enter the next delta.
-	RecursiveUnionDistinct
+	RecursiveUnionAll      = fixpoint.RecursiveUnionAll
+	RecursiveUnionDistinct = fixpoint.RecursiveUnionDistinct
 )
 
-func (m RecursiveUnionMode) valid() bool {
+func recursiveUnionModeValid(m RecursiveUnionMode) bool {
 	return m == RecursiveUnionAll || m == RecursiveUnionDistinct
-}
-
-// RecursiveFixpointOptions are the physical limits and shape of one run.
-//
-// Zero selects the finite default for each limit. Minus one disables that one
-// limit; values below minus one are invalid. At least one of MaxIterations,
-// MaxRows, or MaxBytes must remain finite. Columns must be positive.
-type RecursiveFixpointOptions struct {
-	Columns       int
-	Union         RecursiveUnionMode
-	MaxIterations int
-	MaxRows       int
-	MaxBytes      int64
-	Cancel        *CancelFlag
-}
-
-type recursiveFixpointOptions struct {
-	columns       int
-	union         RecursiveUnionMode
-	maxIterations int
-	maxRows       int
-	maxBytes      int64
-	cancel        *CancelFlag
 }
 
 func normalizeBudgetLimit[T ~int | ~int64](domain, field string, value, defaultValue T, wrapErr error) (T, error) {
@@ -92,119 +50,111 @@ func normalizeBudgetLimit[T ~int | ~int64](domain, field string, value, defaultV
 	return value, nil
 }
 
+func reserveRecursiveSlice[T any](slice []T, need int) ([]T, error) {
+	if need < 0 {
+		return slice, ErrRecursiveSize
+	}
+	if cap(slice) >= need {
+		return slice, nil
+	}
+	capacity := cap(slice)
+	if capacity < 8 {
+		capacity = 8
+	}
+	for capacity < need {
+		if capacity > math.MaxInt/2 {
+			capacity = need
+			break
+		}
+		capacity *= 2
+	}
+	if capacity < need {
+		return slice, ErrRecursiveSize
+	}
+	next := make([]T, len(slice), capacity)
+	copy(next, slice)
+	return next, nil
+}
+
+type (
+	RecursiveArityError      = fixpoint.RecursiveArityError
+	RecursiveDepthError      = fixpoint.RecursiveDepthError
+	RecursiveRowBudgetError  = fixpoint.RecursiveRowBudgetError
+	RecursiveByteBudgetError = fixpoint.RecursiveByteBudgetError
+	recursiveFixpointOptions = fixpoint.RecursiveFixpointConfig
+)
+
 func normalizeRecursiveFixpointOptions(options RecursiveFixpointOptions) (recursiveFixpointOptions, error) {
-	if options.Columns <= 0 {
-		return recursiveFixpointOptions{}, fmt.Errorf("query: recursive fixpoint needs a positive column count, got %d: %w", options.Columns, ErrRecursiveConfig)
-	}
-	if !options.Union.valid() {
-		return recursiveFixpointOptions{}, fmt.Errorf("query: recursive union mode %d is invalid: %w", options.Union, ErrRecursiveConfig)
-	}
-	iterations, err := normalizeBudgetLimit("recursive", "MaxIterations", options.MaxIterations, DefaultRecursiveIterations, ErrRecursiveConfig)
-	if err != nil {
-		return recursiveFixpointOptions{}, err
-	}
-	rows, err := normalizeBudgetLimit("recursive", "MaxRows", options.MaxRows, DefaultRecursiveRows, ErrRecursiveConfig)
-	if err != nil {
-		return recursiveFixpointOptions{}, err
-	}
-	bytes, err := normalizeBudgetLimit("recursive", "MaxBytes", options.MaxBytes, DefaultRecursiveBytes, ErrRecursiveConfig)
-	if err != nil {
-		return recursiveFixpointOptions{}, err
-	}
-	if iterations < 0 && rows < 0 && bytes < 0 {
-		return recursiveFixpointOptions{}, fmt.Errorf("query: recursive execution must retain at least one finite limit: %w", ErrRecursiveConfig)
-	}
-	return recursiveFixpointOptions{
-		columns: options.Columns, union: options.Union,
-		maxIterations: iterations, maxRows: rows, maxBytes: bytes, cancel: options.Cancel,
-	}, nil
+	return fixpoint.NormalizeRecursiveFixpointOptions(fixpoint.RecursiveFixpointOptions{
+		Columns:       options.Columns,
+		Union:         options.Union,
+		MaxIterations: options.MaxIterations,
+		MaxRows:       options.MaxRows,
+		MaxBytes:      options.MaxBytes,
+	})
 }
 
 // RecursiveFixpointProgram is the lowering-neutral boundary of the physical
-// recursive operator. Anchor emits the non-recursive term. Step receives only
-// the previous breadth-first delta and emits the next candidate level.
-//
-// Implementations are called synchronously and serially. They may lend Cell
-// storage to AppendRow only for that call: the appender copies every admitted
-// value immediately. A long-running callback should call appender.Checkpoint;
-// AppendRow performs the same cancellation check itself.
+// recursive operator.
 type RecursiveFixpointProgram interface {
 	Anchor(*RecursiveAppender) error
 	Step(RecursiveDelta, *RecursiveAppender) error
 }
 
-// RecursiveArityError reports the prepared width and one emitted row's width.
-type RecursiveArityError struct {
-	Columns int
-	Got     int
+// RecursiveFixpointOptions configures one execution of a RecursiveFixpoint.
+type RecursiveFixpointOptions struct {
+	Columns       int
+	Union         RecursiveUnionMode
+	MaxIterations int
+	MaxRows       int
+	MaxBytes      int64
+	Cancel        *CancelFlag
 }
 
-func (e *RecursiveArityError) Error() string {
-	return fmt.Sprintf("query: recursive row has %d columns, want %d: %v", e.Got, e.Columns, ErrRecursiveArity)
+type recursiveProgramAdapter struct {
+	program  RecursiveFixpointProgram
+	qCancel  *CancelFlag
+	fpCancel *fixpoint.CancelFlag
+	rowBuf   []fixpoint.Cell
+	appender RecursiveAppender
 }
 
-func (e *RecursiveArityError) Unwrap() error { return ErrRecursiveArity }
-
-// RecursiveDepthError reports the recursive term evaluation that the
-// configured limit refused. Iteration is one-based; the anchor is iteration 0.
-type RecursiveDepthError struct {
-	Iteration int
-	Limit     int
+func (a *recursiveProgramAdapter) Anchor(out *fixpoint.RecursiveAppender) error {
+	if a.qCancel != nil && a.qCancel.Canceled() {
+		a.fpCancel.Cancel()
+		return fixpoint.ErrCanceled
+	}
+	a.appender.inner = out
+	a.appender.adapter = a
+	err := a.program.Anchor(&a.appender)
+	a.appender.inner = nil
+	a.appender.adapter = nil
+	return err
 }
 
-func (e *RecursiveDepthError) Error() string {
-	return fmt.Sprintf("query: recursive term needs iteration %d, exceeding the limit of %d: %v", e.Iteration, e.Limit, ErrRecursiveDepth)
+func (a *recursiveProgramAdapter) Step(delta fixpoint.RecursiveDelta, out *fixpoint.RecursiveAppender) error {
+	if a.qCancel != nil && a.qCancel.Canceled() {
+		a.fpCancel.Cancel()
+		return fixpoint.ErrCanceled
+	}
+	a.appender.inner = out
+	a.appender.adapter = a
+	err := a.program.Step(RecursiveDelta{inner: delta}, &a.appender)
+	a.appender.inner = nil
+	a.appender.adapter = nil
+	return err
 }
 
-func (e *RecursiveDepthError) Unwrap() error { return ErrRecursiveDepth }
-
-// RecursiveRowBudgetError reports the first result cardinality that could not
-// be admitted.
-type RecursiveRowBudgetError struct {
-	Rows  int
-	Limit int
-}
-
-func (e *RecursiveRowBudgetError) Error() string {
-	return fmt.Sprintf("query: recursive fixpoint needs %d rows, exceeding the limit of %d: %v", e.Rows, e.Limit, ErrRecursiveRows)
-}
-
-func (e *RecursiveRowBudgetError) Unwrap() error { return ErrRecursiveRows }
-
-// RecursiveByteBudgetError reports the first owned result plus DISTINCT-index
-// footprint that could not be admitted.
-type RecursiveByteBudgetError struct {
-	Bytes int64
-	Limit int64
-}
-
-func (e *RecursiveByteBudgetError) Error() string {
-	return fmt.Sprintf("query: recursive fixpoint needs %d bytes, exceeding the limit of %d: %v", e.Bytes, e.Limit, ErrRecursiveBytes)
-}
-
-func (e *RecursiveByteBudgetError) Unwrap() error { return ErrRecursiveBytes }
-
-// RecursiveFixpoint is a reusable, single-owner physical recursive-CTE
-// executor. Its zero value is ready. Run is safe against accidental concurrent
-// or re-entrant calls: one proceeds and the other returns ErrRecursiveInUse.
-// Release must be called only when no Run is active.
-//
-// The result, working level, delta view, and DISTINCT index retain their
-// high-water storage across runs. A failed run publishes no partial relation
-// and leaves the kernel ready for another run.
+// RecursiveFixpoint is a reusable, single-owner physical semi-naive fixpoint
+// executor backed by github.com/thesyncim/vibedb-ext/fixpoint.
 type RecursiveFixpoint struct {
-	running atomic.Bool
-
-	options       recursiveFixpointOptions
-	stopAfterRows int
-	result        recursiveSpool
-	working       recursiveSpool
-	identity      recursiveIdentity
-	appender      RecursiveAppender
+	inner    fixpoint.RecursiveFixpoint
+	active   atomic.Bool
+	adapter  recursiveProgramAdapter
+	fpCancel fixpoint.CancelFlag
 }
 
-// Run evaluates program to a fixpoint in deterministic breadth-first order.
-// The returned result remains valid until the next Run or Release on f.
+// Run evaluates program to fixpoint under options.
 func (f *RecursiveFixpoint) Run(
 	program RecursiveFixpointProgram,
 	options RecursiveFixpointOptions,
@@ -216,385 +166,163 @@ func (f *RecursiveFixpoint) run(
 	program RecursiveFixpointProgram,
 	options RecursiveFixpointOptions,
 	stopAfterRows int,
-) (result RecursiveResult, err error) {
+) (RecursiveResult, error) {
 	if f == nil {
-		return RecursiveResult{}, fmt.Errorf("query: nil recursive fixpoint: %w", ErrRecursiveConfig)
+		return RecursiveResult{}, ErrRecursiveConfig
 	}
-	if !f.running.CompareAndSwap(false, true) {
+	if !f.active.CompareAndSwap(false, true) {
 		return RecursiveResult{}, ErrRecursiveInUse
 	}
-	defer f.running.Store(false)
-
-	f.result.reset()
-	f.working.reset()
-	f.appender.deactivate()
-	f.stopAfterRows = stopAfterRows
-
-	if program == nil {
-		return RecursiveResult{}, ErrRecursiveProgram
+	defer f.active.Store(false)
+	if err := options.Cancel.err(); err != nil {
+		return RecursiveResult{}, err
 	}
-	f.options, err = normalizeRecursiveFixpointOptions(options)
+	var fpCancel *fixpoint.CancelFlag
+	if options.Cancel != nil {
+		f.fpCancel = fixpoint.CancelFlag{}
+		if options.Cancel.Canceled() {
+			f.fpCancel.Cancel()
+		}
+		fpCancel = &f.fpCancel
+	}
+	var prog fixpoint.RecursiveFixpointProgram
+	if program != nil {
+		f.adapter.program = program
+		f.adapter.qCancel = options.Cancel
+		f.adapter.fpCancel = fpCancel
+		prog = &f.adapter
+	}
+	res, err := f.inner.RunStopAfter(prog, fixpoint.RecursiveFixpointOptions{
+		Columns:       options.Columns,
+		Union:         options.Union,
+		MaxIterations: options.MaxIterations,
+		MaxRows:       options.MaxRows,
+		MaxBytes:      options.MaxBytes,
+		Cancel:        fpCancel,
+	}, stopAfterRows)
+	f.adapter.program = nil
+	f.adapter.qCancel = nil
+	f.adapter.fpCancel = nil
 	if err != nil {
-		return RecursiveResult{}, err
-	}
-	f.result.columns = f.options.columns
-	f.working.columns = f.options.columns
-	if f.options.union == RecursiveUnionDistinct {
-		// begin both clears the prior run's membership and initializes the
-		// process-local hash seed. It must occur exactly once per DISTINCT run.
-		f.identity.begin()
-	} else {
-		f.identity.reset()
-	}
-	defer func() {
-		f.appender.deactivate()
-		f.stopAfterRows = -1
-		if err != nil {
-			f.result.reset()
-			f.working.reset()
-			f.identity.reset()
-			result = RecursiveResult{}
+		if errors.Is(err, fixpoint.ErrCanceled) {
+			return RecursiveResult{}, ErrCanceled
 		}
-	}()
-	if err = f.options.cancel.err(); err != nil {
-		return RecursiveResult{}, err
+		return RecursiveResult{}, mapFixpointErr(err)
 	}
-	if f.stopAfterRows == 0 {
-		return RecursiveResult{view: recursiveView{spool: &f.result}}, nil
-	}
-
-	delta, stopped, runErr := f.runStage(0, func(a *RecursiveAppender) error { return program.Anchor(a) })
-	if runErr != nil {
-		err = runErr
-		return RecursiveResult{}, err
-	}
-	iterations := 0
-	for !stopped && delta.view.rows != 0 {
-		if err = f.options.cancel.err(); err != nil {
-			return RecursiveResult{}, err
-		}
-		if f.options.maxIterations >= 0 && iterations >= f.options.maxIterations {
-			err = &RecursiveDepthError{Iteration: iterations + 1, Limit: f.options.maxIterations}
-			return RecursiveResult{}, err
-		}
-		iteration := iterations + 1
-		prev := delta
-		delta, stopped, runErr = f.runStage(iteration, func(a *RecursiveAppender) error { return program.Step(prev, a) })
-		iterations = iteration
-		if runErr != nil {
-			err = runErr
-			return RecursiveResult{}, err
-		}
-	}
-	if err = f.options.cancel.err(); err != nil {
-		return RecursiveResult{}, err
-	}
-	return RecursiveResult{
-		view:       recursiveView{spool: &f.result, rows: f.result.rows},
-		iterations: iterations,
-	}, nil
+	return RecursiveResult{inner: res}, nil
 }
 
-func (f *RecursiveFixpoint) runStage(iteration int, invoke func(*RecursiveAppender) error) (RecursiveDelta, bool, error) {
-	f.appender.activate(f, iteration)
-	err := f.appender.finish(invoke(&f.appender))
-	stopped := errors.Is(err, errRecursiveStopAfterRows)
-	if err != nil && !stopped {
-		return RecursiveDelta{}, false, err
+// retainedBytes returns the byte footprint currently retained by f.
+func (f *RecursiveFixpoint) retainedBytes() int64 {
+	if f == nil {
+		return 0
 	}
-	delta, err := f.publishWorking(iteration)
-	if err != nil {
-		return RecursiveDelta{}, false, err
-	}
-	return delta, stopped || (f.stopAfterRows >= 0 && f.result.rows >= f.stopAfterRows), nil
+	return f.inner.RetainedBytes()
 }
 
-func (f *RecursiveFixpoint) publishWorking(iteration int) (RecursiveDelta, error) {
-	if f.working.rows == 0 {
-		return RecursiveDelta{}, f.options.cancel.err()
+// setMaxBytes updates the active byte limit during execution.
+func (f *RecursiveFixpoint) setMaxBytes(limit int64) {
+	if f == nil {
+		return
 	}
-	start := f.result.rows
-	rows := f.working.rows
-	if err := f.result.appendSpool(&f.working, f.options.cancel); err != nil {
-		return RecursiveDelta{}, err
-	}
-	if f.options.union == RecursiveUnionDistinct {
-		f.identity.promoteWorking(start)
-	}
-	f.working.reset()
-	return RecursiveDelta{view: recursiveView{
-		spool: &f.result, start: start, rows: rows,
-	}, iteration: iteration}, f.options.cancel.err()
+	f.inner.SetMaxBytes(limit)
 }
 
-// Release drops every high-water allocation retained by f. A later Run starts
-// from the ready zero-value state again.
+// reset clears execution state while retaining warmed capacity.
+func (f *RecursiveFixpoint) reset() {
+	if f == nil {
+		return
+	}
+	f.inner.Reset()
+}
+
+// Release drops all high-water storage retained by f.
 func (f *RecursiveFixpoint) Release() {
 	if f == nil {
 		return
 	}
-	f.result.release()
-	f.working.release()
-	f.identity.release()
-	f.options = recursiveFixpointOptions{}
-	f.appender = RecursiveAppender{}
+	f.inner.Release()
+	f.adapter = recursiveProgramAdapter{}
 }
 
-// RecursiveAppender is valid only during one Anchor or Step callback. Its zero
-// value and retained uses outside that interval return ErrRecursiveAppenderInactive.
+func (f *RecursiveFixpoint) resultCellsCap() int   { return f.inner.ResultCellsCap() }
+func (f *RecursiveFixpoint) resultDataCap() int    { return f.inner.ResultDataCap() }
+func (f *RecursiveFixpoint) resultEndsCap() int    { return f.inner.ResultEndsCap() }
+func (f *RecursiveFixpoint) workingCellsCap() int  { return f.inner.WorkingCellsCap() }
+func (f *RecursiveFixpoint) identitySlotsCap() int { return f.inner.IdentitySlotsCap() }
+
+// RecursiveAppender admits rows during one synchronous Anchor or Step call.
 type RecursiveAppender struct {
-	fixpoint  *RecursiveFixpoint
-	iteration int
-	err       error
-	active    bool
+	inner   *fixpoint.RecursiveAppender
+	adapter *recursiveProgramAdapter
 }
 
-func (a *RecursiveAppender) activate(f *RecursiveFixpoint, iteration int) {
-	a.fixpoint = f
-	a.iteration = iteration
-	a.err = nil
-	a.active = true
-}
-
-func (a *RecursiveAppender) deactivate() {
-	a.fixpoint = nil
-	a.iteration = 0
-	a.err = nil
-	a.active = false
-}
-
-func (a *RecursiveAppender) finish(callbackErr error) error {
-	a.active = false
-	emitErr := a.err
-	if emitErr != nil && callbackErr != nil && !errors.Is(callbackErr, emitErr) {
-		return errors.Join(callbackErr, emitErr)
-	}
-	if emitErr != nil {
-		return emitErr
-	}
-	return callbackErr
-}
-
-// Iteration returns zero in Anchor and the one-based recursive-term evaluation
-// number in Step.
+// Iteration returns the active iteration number (0 for Anchor).
 func (a *RecursiveAppender) Iteration() int {
-	if a == nil || !a.active {
+	if a == nil || a.inner == nil {
 		return 0
 	}
-	return a.iteration
+	return a.inner.Iteration()
 }
 
-// Checkpoint observes the run's cooperative cancellation signal. Callback
-// implementations should use it inside long loops that do not call AppendRow.
+// Checkpoint verifies cooperative cancellation.
 func (a *RecursiveAppender) Checkpoint() error {
-	if a == nil || !a.active || a.fixpoint == nil {
+	if a == nil || a.inner == nil {
 		return ErrRecursiveAppenderInactive
 	}
-	if a.err != nil {
-		return a.err
+	if a.adapter != nil && a.adapter.qCancel != nil && a.adapter.qCancel.Canceled() {
+		if a.adapter.fpCancel != nil {
+			a.adapter.fpCancel.Cancel()
+		}
+		return ErrCanceled
 	}
-	a.err = a.fixpoint.options.cancel.err()
-	return a.err
+	return mapFixpointErr(a.inner.Checkpoint())
 }
 
-// AppendRow copies and conditionally admits one positional row. DISTINCT
-// duplicate detection uses exact scalar equality: missing and explicit NULL
-// share SQL's NULL identity, decimal spellings compare by exact numeric value,
-// strings compare by decoded contents, and containers by exact source bytes.
+// AppendRow copies row into the active fixpoint level.
 func (a *RecursiveAppender) AppendRow(row []Cell) error {
-	if a == nil || !a.active || a.fixpoint == nil {
+	if a == nil || a.inner == nil || a.adapter == nil {
 		return ErrRecursiveAppenderInactive
 	}
-	if a.err != nil {
-		return a.err
-	}
-	a.err = a.fixpoint.appendRow(row, a.iteration)
-	return a.err
-}
-
-func (f *RecursiveFixpoint) appendRow(row []Cell, iteration int) error {
-	if err := f.options.cancel.err(); err != nil {
-		return err
-	}
-	if len(row) != f.options.columns {
-		return &RecursiveArityError{Columns: f.options.columns, Got: len(row)}
-	}
-	payload, err := measureRecursiveRow(row, f.options.cancel)
-	if err != nil {
-		return err
-	}
-	rowBytes := recursiveRowRetainedBytes(f.options.columns, payload)
-	if rowBytes == math.MaxInt64 {
-		return ErrRecursiveSize
-	}
-	if f.options.union == RecursiveUnionAll {
-		if err := f.admitIterationAndRows(iteration, 1); err != nil {
-			return err
+	if a.adapter.qCancel != nil && a.adapter.qCancel.Canceled() {
+		if a.adapter.fpCancel != nil {
+			a.adapter.fpCancel.Cancel()
 		}
-		if err := f.admitBytes(rowBytes, 0); err != nil {
-			return err
-		}
-		if err := f.working.appendMeasuredRow(row, payload, f.options.cancel); err != nil {
-			return err
-		}
-		if f.stopAfterRows >= 0 && f.result.rows+f.working.rows >= f.stopAfterRows {
-			return errRecursiveStopAfterRows
-		}
-		return nil
+		return ErrCanceled
 	}
-
-	// DISTINCT must classify a candidate before row/byte admission: a duplicate
-	// at a saturated limit does not enlarge the fixpoint and is still admissible.
-	// The temporary spool row is rolled back unless admitted below.
-	rowIndex := f.working.rows
-	if err := f.working.appendMeasuredRow(row, payload, f.options.cancel); err != nil {
-		return err
+	buf := a.adapter.rowBuf
+	if cap(buf) < len(row) {
+		buf = make([]fixpoint.Cell, len(row))
+	} else {
+		buf = buf[:len(row)]
 	}
-	commit := false
-	defer func() {
-		if !commit {
-			f.working.rollbackLastRow()
-		}
-	}()
-	hash, err := hashRecursiveRow(f.identity.seed, &f.working, rowIndex, f.options.columns, f.options.cancel)
-	if err != nil {
-		return err
+	for i, c := range row {
+		buf[i] = toFixpointCell(c)
 	}
-	if _, found, err := f.identity.find(hash, &f.working, rowIndex, &f.result, &f.working, f.options.columns, f.options.cancel); err != nil {
-		return err
-	} else if found {
-		return nil
-	}
-	if err := f.admitBytes(rowBytes, f.identity.retainedBytes()); err != nil {
-		return err
-	}
-	if err := f.admitIterationAndRows(iteration, 0); err != nil {
-		return err
-	}
-	indexBytes, err := f.identity.retainedBytesForInsert()
-	if err != nil {
-		return err
-	}
-	if err := f.admitBytes(0, indexBytes); err != nil {
-		return err
-	}
-	if err := f.identity.insert(hash, rowIndex, true, f.options.cancel); err != nil {
-		return err
-	}
-	commit = true
-	if f.stopAfterRows >= 0 && f.result.rows+f.working.rows >= f.stopAfterRows {
-		return errRecursiveStopAfterRows
-	}
-	return nil
+	a.adapter.rowBuf = buf
+	return mapFixpointErr(a.inner.AppendRow(buf))
 }
 
-func (f *RecursiveFixpoint) admitIterationAndRows(iteration, additional int) error {
-	if f.options.maxIterations >= 0 && iteration > f.options.maxIterations {
-		return &RecursiveDepthError{Iteration: iteration, Limit: f.options.maxIterations}
-	}
-	if f.options.maxRows >= 0 {
-		working, ok := checkedSizeAdd(f.working.rows, additional)
-		if !ok {
-			return ErrRecursiveSize
-		}
-		rows, ok := checkedSizeAdd(f.result.rows, working)
-		if !ok {
-			return ErrRecursiveSize
-		}
-		if rows > f.options.maxRows {
-			return &RecursiveRowBudgetError{Rows: rows, Limit: f.options.maxRows}
-		}
-	}
-	return nil
-}
-
-func (f *RecursiveFixpoint) admitBytes(additional, indexBytes int64) error {
-	working := saturatedBytes(f.working.retainedBytes(), additional)
-	required := saturatedBytes(
-		saturatedBytes(f.result.retainedBytes(), working), indexBytes,
-	)
-	if required == math.MaxInt64 {
-		return ErrRecursiveSize
-	}
-	if f.options.maxBytes >= 0 && required > f.options.maxBytes {
-		return &RecursiveByteBudgetError{Bytes: required, Limit: f.options.maxBytes}
-	}
-	return nil
-}
-
-type recursiveView struct {
-	spool *recursiveSpool
-	start int
-	rows  int
-}
-
-func (v recursiveView) columns() int {
-	if v.spool == nil {
-		return 0
-	}
-	return v.spool.columns
-}
-
-func (v recursiveView) inBounds(row, column int) bool {
-	return v.spool != nil && row >= 0 && row < v.rows && column >= 0 && column < v.spool.columns
-}
-
-func (v recursiveView) cell(row, column int) Cell {
-	if !v.inBounds(row, column) {
-		return nullCell()
-	}
-	return v.spool.cell(v.start+row, column)
-}
-
-func (v recursiveView) missing(row, column int) bool {
-	return v.inBounds(row, column) && v.spool.missing(v.start+row, column)
-}
-
-// RecursiveDelta is the previous breadth-first level passed to Step. It is a
-// read-only zero-copy view and is valid only for that callback.
+// RecursiveDelta is a read-only view of the previous breadth-first level.
 type RecursiveDelta struct {
-	view      recursiveView
-	iteration int
+	inner fixpoint.RecursiveDelta
 }
 
-// Rows returns the number of rows in this level.
-func (d RecursiveDelta) Rows() int { return d.view.rows }
+func (d RecursiveDelta) Rows() int             { return d.inner.Rows() }
+func (d RecursiveDelta) Columns() int          { return d.inner.Columns() }
+func (d RecursiveDelta) Iteration() int        { return d.inner.Iteration() }
+func (d RecursiveDelta) Cell(r, c int) Cell    { return fromFixpointCell(d.inner.Cell(r, c)) }
+func (d RecursiveDelta) Missing(r, c int) bool { return d.inner.Missing(r, c) }
 
-// Columns returns the positional width of every row.
-func (d RecursiveDelta) Columns() int { return d.view.columns() }
-
-// Iteration returns the level's generation: zero for anchor rows.
-func (d RecursiveDelta) Iteration() int { return d.iteration }
-
-// Cell returns one level cell, or SQL NULL for an invalid ordinal.
-func (d RecursiveDelta) Cell(row, column int) Cell { return d.view.cell(row, column) }
-
-// Missing reports whether a NULL cell came from the engine's missing-path
-// marker rather than an explicit JSON null.
-func (d RecursiveDelta) Missing(row, column int) bool {
-	return d.view.missing(row, column)
-}
-
-// RecursiveResult is the complete breadth-first fixpoint. It borrows its
-// kernel's owned result spool until the next Run or Release.
+// RecursiveResult is the complete breadth-first fixpoint result.
 type RecursiveResult struct {
-	view       recursiveView
-	iterations int
+	inner fixpoint.RecursiveResult
 }
 
-// Rows returns the complete result cardinality.
-func (r RecursiveResult) Rows() int { return r.view.rows }
-
-// Columns returns the positional width of every row.
-func (r RecursiveResult) Columns() int { return r.view.columns() }
-
-// Iterations returns the number of recursive Step evaluations completed.
-func (r RecursiveResult) Iterations() int { return r.iterations }
-
-// Cell returns one result cell, or SQL NULL for an invalid ordinal.
-func (r RecursiveResult) Cell(row, column int) Cell { return r.view.cell(row, column) }
-
-// Missing reports whether a NULL result cell retains the missing-path marker.
-func (r RecursiveResult) Missing(row, column int) bool {
-	return r.view.missing(row, column)
+func (r RecursiveResult) Rows() int             { return r.inner.Rows() }
+func (r RecursiveResult) Columns() int          { return r.inner.Columns() }
+func (r RecursiveResult) Iterations() int       { return r.inner.Iterations() }
+func (r RecursiveResult) Cell(rIdx, c int) Cell { return fromFixpointCell(r.inner.Cell(rIdx, c)) }
+func (r RecursiveResult) Missing(rIdx, c int) bool {
+	return r.inner.Missing(rIdx, c)
 }
