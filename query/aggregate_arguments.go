@@ -133,12 +133,27 @@ func rewriteScalarTail(
 	return nil
 }
 
+func stageDerivedOuter(tree, input *sqlast.SelectStmt, alias string) sqlast.SelectStmt {
+	outer := *tree
+	outer.From = []sqlast.TableRef{{
+		Kind: sqlast.RelationDerived, Query: input,
+		Alias: alias, HasAlias: true,
+	}}
+	outer.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
+	outer.OrderBy = append([]sqlast.OrderTerm(nil), tree.OrderBy...)
+	return outer
+}
+
+func canStageAggregate(tree *sqlast.SelectStmt) bool {
+	return tree != nil && tree.Set == nil && !selectHasWindows(tree)
+}
+
 func stageAggregateArguments(
 	text string,
 	tree *sqlast.SelectStmt,
 	correlation *lateralPrepareFrame,
 ) (*sqlast.SelectStmt, error) {
-	if tree == nil || tree.Set != nil || selectHasWindows(tree) {
+	if !canStageAggregate(tree) {
 		return tree, nil
 	}
 	pos, staged := firstAggregateArgumentPos(tree)
@@ -160,15 +175,9 @@ func stageAggregateArguments(
 		ext.GroupByScalars, ext.DistinctOn = nil, nil
 		input.Extensions = &ext
 	}
-	outer := *tree
+	outer := stageDerivedOuter(tree, &input, "__aggregate_input")
 	outer.Where = nil
-	outer.From = []sqlast.TableRef{{
-		Kind: sqlast.RelationDerived, Query: &input,
-		Alias: "__aggregate_input", HasAlias: true,
-	}}
-	outer.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
 	outer.GroupBy = append([]*sqlast.PathExpr(nil), tree.GroupBy...)
-	outer.OrderBy = append([]sqlast.OrderTerm(nil), tree.OrderBy...)
 
 	var (
 		args       []*sqlast.ScalarExpr
@@ -303,22 +312,10 @@ func stageAggregateArguments(
 // firstAggregateArgumentPos reports the position of the first aggregate whose
 // argument is an expression rather than a plain path.
 func firstAggregateArgumentPos(tree *sqlast.SelectStmt) (int, bool) {
-	pos, found := 0, false
-	visit := func(expr *sqlast.ScalarExpr) {
-		if !found {
-			pos, found = scalarAggregateArgumentPos(expr)
-		}
+	if pos, ok := firstSelectScalarPos(tree, scalarAggregateArgumentPos); ok {
+		return pos, true
 	}
-	for i := range tree.Columns {
-		visit(tree.Columns[i].Scalar)
-	}
-	for i := range tree.OrderBy {
-		visit(tree.OrderBy[i].Scalar)
-	}
-	if !found {
-		pos, found = predicateAggregateArgumentPos(tree.Having)
-	}
-	return pos, found
+	return predicateAggregateArgumentPos(tree.Having)
 }
 
 func findScalarExprPos(expr *sqlast.ScalarExpr, match func(*sqlast.ScalarExpr) (int, bool, bool), skipSubquery, skipPredSubquery bool) (int, bool) {

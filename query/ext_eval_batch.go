@@ -34,42 +34,29 @@ func (r *statementScalar) planBatchCustomCols(customFuncs CustomFuncProvider, pl
 				return false, false
 			}
 			bk := bf.BatchKind()
-			switch bk {
-			case "i64", "f64", "f32", "bytes":
-				if len(node.funcArgs) != 1 {
-					return false, false
-				}
-				argNode := &r.nodes[node.funcArgs[0]]
-				if argNode.kind != statementScalarDependency {
-					return false, false
-				}
-				plans[outIdx] = batchColPlan{
-					isBatch:   true,
-					depCol:    argNode.dependency,
-					batchKind: bk,
-					fn:        bf,
-				}
-				hasBatch = true
-			case "i64_binary":
-				if len(node.funcArgs) != 2 {
-					return false, false
-				}
-				argA := &r.nodes[node.funcArgs[0]]
-				argB := &r.nodes[node.funcArgs[1]]
-				if argA.kind != statementScalarDependency || argB.kind != statementScalarDependency {
-					return false, false
-				}
-				plans[outIdx] = batchColPlan{
-					isBatch:   true,
-					depCol:    argA.dependency,
-					depColB:   argB.dependency,
-					batchKind: bk,
-					fn:        bf,
-				}
-				hasBatch = true
-			default:
+			needArgs := 1
+			if bk == "i64_binary" {
+				needArgs = 2
+			} else if bk != "i64" && bk != "f64" && bk != "f32" && bk != "bytes" {
 				return false, false
 			}
+			if len(node.funcArgs) != needArgs {
+				return false, false
+			}
+			argA := &r.nodes[node.funcArgs[0]]
+			if argA.kind != statementScalarDependency {
+				return false, false
+			}
+			plan := batchColPlan{isBatch: true, depCol: argA.dependency, batchKind: bk, fn: bf}
+			if needArgs == 2 {
+				argB := &r.nodes[node.funcArgs[1]]
+				if argB.kind != statementScalarDependency {
+					return false, false
+				}
+				plan.depColB = argB.dependency
+			}
+			plans[outIdx] = plan
+			hasBatch = true
 		default:
 			return false, false
 		}
@@ -175,6 +162,7 @@ func (r *statementScalar) execBatchCustomCol(
 		clear(st.nulls)
 	}
 	strict := p.fn.Strict()
+	src := result.Columns[p.depCol].Cells
 	emitFloat := func(f float64, i int) error {
 		if (strict && st.nulls[i]) || math.IsNaN(f) || math.IsInf(f, 0) {
 			dstCells[i] = nullCell()
@@ -205,86 +193,22 @@ func (r *statementScalar) execBatchCustomCol(
 
 	switch p.batchKind {
 	case "i64":
-		st.inI64 = resize(st.inI64, rows)
-		st.outI64 = resize(st.outI64, rows)
-		srcCells := result.Columns[p.depCol].Cells
-		for i := range rows {
-			c := srcCells[rowOf(i)]
-			if c.IsNull() {
-				st.nulls[i], st.inI64[i] = true, 0
-				continue
-			}
-			v, ok := cellExtractInt64(c)
-			if !ok {
-				return false, nil
-			}
-			st.inI64[i] = v
-		}
-		if err := p.fn.EvalI64Batch(st.inI64, st.outI64); err != nil {
-			return true, err
-		}
-		for i := range rows {
-			if err := emitInt(st.outI64[i], i); err != nil {
-				return true, err
-			}
-		}
+		return execUnaryNumBatch(src, st, &st.inI64, &st.outI64, rows, rowOf, cellExtractInt64, p.fn.EvalI64Batch, emitInt)
 	case "f64":
-		st.inF64 = resize(st.inF64, rows)
-		st.outF64 = resize(st.outF64, rows)
-		srcCells := result.Columns[p.depCol].Cells
-		for i := range rows {
-			c := srcCells[rowOf(i)]
-			if c.IsNull() {
-				st.nulls[i], st.inF64[i] = true, 0
-				continue
-			}
-			v, ok := cellExtractFloat64(c)
-			if !ok {
-				return false, nil
-			}
-			st.inF64[i] = v
-		}
-		if err := p.fn.EvalF64Batch(st.inF64, st.outF64); err != nil {
-			return true, err
-		}
-		for i := range rows {
-			if err := emitFloat(st.outF64[i], i); err != nil {
-				return true, err
-			}
-		}
+		return execUnaryNumBatch(src, st, &st.inF64, &st.outF64, rows, rowOf, cellExtractFloat64, p.fn.EvalF64Batch, emitFloat)
 	case "f32":
-		st.inF32 = resize(st.inF32, rows)
-		st.outF32 = resize(st.outF32, rows)
-		srcCells := result.Columns[p.depCol].Cells
-		for i := range rows {
-			c := srcCells[rowOf(i)]
-			if c.IsNull() {
-				st.nulls[i], st.inF32[i] = true, 0
-				continue
-			}
-			v, ok := cellExtractFloat64(c)
-			if !ok {
-				return false, nil
-			}
-			st.inF32[i] = float32(v)
-		}
-		if err := p.fn.EvalF32Batch(st.inF32, st.outF32); err != nil {
-			return true, err
-		}
-		for i := range rows {
-			if err := emitFloat(float64(st.outF32[i]), i); err != nil {
-				return true, err
-			}
-		}
+		return execUnaryNumBatch(src, st, &st.inF32, &st.outF32, rows, rowOf,
+			func(c Cell) (float32, bool) { v, ok := cellExtractFloat64(c); return float32(v), ok },
+			p.fn.EvalF32Batch,
+			func(v float32, i int) error { return emitFloat(float64(v), i) })
 	case "i64_binary":
 		st.inI64 = resize(st.inI64, rows)
 		st.inI64B = resize(st.inI64B, rows)
 		st.outI64 = resize(st.outI64, rows)
-		srcA := result.Columns[p.depCol].Cells
 		srcB := result.Columns[p.depColB].Cells
 		for i := range rows {
 			sr := rowOf(i)
-			ca, cb := srcA[sr], srcB[sr]
+			ca, cb := src[sr], srcB[sr]
 			if ca.IsNull() || cb.IsNull() {
 				st.nulls[i], st.inI64[i], st.inI64B[i] = true, 0, 0
 				continue
@@ -394,21 +318,40 @@ func cellExtractInt64(c Cell) (int64, bool) {
 }
 
 func cellExtractFloat64(c Cell) (float64, bool) {
-	if c.kind != TypeNumber {
-		return 0, false
+	return c.Float64()
+}
+
+func execUnaryNumBatch[T interface{ int64 | float64 | float32 }](
+	src []Cell,
+	st *extEvalState,
+	in, out *[]T,
+	rows int,
+	rowOf func(int) int,
+	extract func(Cell) (T, bool),
+	eval func([]T, []T) error,
+	emit func(T, int) error,
+) (bool, error) {
+	inBuf, outBuf := resize(*in, rows), resize(*out, rows)
+	*in, *out = inBuf, outBuf
+	for i := range rows {
+		c := src[rowOf(i)]
+		if c.IsNull() {
+			st.nulls[i], inBuf[i] = true, 0
+			continue
+		}
+		v, ok := extract(c)
+		if !ok {
+			return false, nil
+		}
+		inBuf[i] = v
 	}
-	if v, ok := c.Int64(); ok {
-		return float64(v), true
+	if err := eval(inBuf, outBuf); err != nil {
+		return true, err
 	}
-	if len(c.raw) > 0 {
-		if f, err := strconv.ParseFloat(byteview.String(c.raw), 64); err == nil {
-			return f, true
+	for i := range rows {
+		if err := emit(outBuf[i], i); err != nil {
+			return true, err
 		}
 	}
-	var buf [64]byte
-	raw := c.AppendJSON(buf[:0])
-	if f, err := strconv.ParseFloat(byteview.String(raw), 64); err == nil {
-		return f, true
-	}
-	return 0, false
+	return true, nil
 }

@@ -28,7 +28,6 @@ func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) error {
 		var spelled [32]byte
 		value.num = cell.AppendJSON(spelled[:0])
 		value.raw = value.num
-		return st.num.accumulateNumber(aggSum, value, &ext.numBudget)
 	}
 	return st.num.accumulateNumber(aggSum, value, &ext.numBudget)
 }
@@ -83,143 +82,102 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 	}
 }
 
-func (ext *statementExtAgg) orderedStrNodes(sp *extAggColumnSpec, head uint32) []uint32 {
+func (ext *statementExtAgg) forEachOrderedNode(
+	sp *extAggColumnSpec,
+	head uint32,
+	next func(uint32) uint32,
+	order func(uint32) uint32,
+	visit func(idx uint32),
+) {
+	if len(sp.orderCols) == 0 {
+		for idx := head; idx != 0; idx = next(idx) {
+			visit(idx)
+		}
+		return
+	}
 	ordered := ext.sortScratch[:0]
-	for idx := head; idx != 0; idx = ext.strNodes[idx-1].next {
+	for idx := head; idx != 0; idx = next(idx) {
 		ordered = append(ordered, idx)
 	}
 	slices.SortStableFunc(ordered, func(a, b uint32) int {
-		return ext.compareOrderKeys(sp, ext.strNodes[a-1].order, ext.strNodes[b-1].order)
+		return ext.compareOrderKeys(sp, order(a), order(b))
 	})
 	ext.sortScratch = ordered
-	return ordered
-}
-
-func (ext *statementExtAgg) orderedElemNodes(sp *extAggColumnSpec, head uint32) []uint32 {
-	ordered := ext.sortScratch[:0]
-	for idx := head; idx != 0; idx = ext.elemNodes[idx-1].next {
-		ordered = append(ordered, idx)
+	for _, idx := range ordered {
+		visit(idx)
 	}
-	slices.SortStableFunc(ordered, func(a, b uint32) int {
-		return ext.compareOrderKeys(sp, ext.elemNodes[a-1].order, ext.elemNodes[b-1].order)
-	})
-	ext.sortScratch = ordered
-	return ordered
 }
 
 func (ext *statementExtAgg) finalizeStringAgg(sp *extAggColumnSpec, st *extAggState) Cell {
 	if st.strHead == 0 {
 		return NullCell()
 	}
-	var ordered []uint32
-	if len(sp.orderCols) > 0 {
-		ordered = ext.orderedStrNodes(sp, st.strHead)
-	}
 	sepBytes := byteview.Bytes(sp.separator)
+	next := func(i uint32) uint32 { return ext.strNodes[i-1].next }
+	order := func(i uint32) uint32 { return ext.strNodes[i-1].order }
+	appendPass := func(jsonEscape bool) bool {
+		escaped, first := false, true
+		ext.forEachOrderedNode(sp, st.strHead, next, order, func(idx uint32) {
+			nd := ext.strNodes[idx-1]
+			seg := ext.strArena[nd.off : nd.off+nd.length]
+			if !first && len(sepBytes) > 0 {
+				if jsonEscape {
+					var sepEsc bool
+					ext.valArena, sepEsc = appendJSONStringContent(ext.valArena, sepBytes)
+					escaped = escaped || sepEsc
+				} else {
+					ext.valArena = append(ext.valArena, sepBytes...)
+				}
+			}
+			first = false
+			if jsonEscape {
+				var segEsc bool
+				ext.valArena, segEsc = appendJSONStringContent(ext.valArena, seg)
+				escaped = escaped || segEsc
+			} else {
+				ext.valArena = append(ext.valArena, seg...)
+			}
+		})
+		return escaped
+	}
 	rawStart := len(ext.valArena)
 	ext.valArena = append(ext.valArena, '"')
-	escaped := ext.appendStringAggPass(st.strHead, ordered, sepBytes, true)
+	escaped := appendPass(true)
 	ext.valArena = append(ext.valArena, '"')
 	raw := ext.valArena[rawStart:len(ext.valArena):len(ext.valArena)]
 	if !escaped {
 		return Cell{kind: TypeString, raw: raw, text: byteview.String(raw[1 : len(raw)-1])}
 	}
 	textStart := len(ext.valArena)
-	ext.appendStringAggPass(st.strHead, ordered, sepBytes, false)
+	appendPass(false)
 	return Cell{kind: TypeString, raw: raw, text: byteview.String(ext.valArena[textStart:len(ext.valArena):len(ext.valArena)])}
-}
-
-func (ext *statementExtAgg) appendStringAggPass(head uint32, ordered []uint32, sepBytes []byte, jsonEscape bool) bool {
-	escaped := false
-	first := true
-	pos := 0
-	for {
-		var idx uint32
-		if ordered != nil {
-			if pos >= len(ordered) {
-				return escaped
-			}
-			idx = ordered[pos]
-			pos++
-		} else {
-			if head == 0 {
-				return escaped
-			}
-			idx = head
-			head = ext.strNodes[idx-1].next
-		}
-		if !first && len(sepBytes) > 0 {
-			if jsonEscape {
-				var sepEsc bool
-				ext.valArena, sepEsc = appendJSONStringContent(ext.valArena, sepBytes)
-				escaped = escaped || sepEsc
-			} else {
-				ext.valArena = append(ext.valArena, sepBytes...)
-			}
-		}
-		first = false
-		nd := ext.strNodes[idx-1]
-		seg := ext.strArena[nd.off : nd.off+nd.length]
-		if jsonEscape {
-			var segEsc bool
-			ext.valArena, segEsc = appendJSONStringContent(ext.valArena, seg)
-			escaped = escaped || segEsc
-		} else {
-			ext.valArena = append(ext.valArena, seg...)
-		}
-	}
 }
 
 func (ext *statementExtAgg) finalizeArrayOrJSONAgg(sp *extAggColumnSpec, st *extAggState) Cell {
 	if st.elemHead == 0 {
 		return NullCell()
 	}
-	var ordered []uint32
-	if len(sp.orderCols) > 0 {
-		ordered = ext.orderedElemNodes(sp, st.elemHead)
-	}
+	next := func(i uint32) uint32 { return ext.elemNodes[i-1].next }
+	order := func(i uint32) uint32 { return ext.elemNodes[i-1].order }
 	if sp.subscript > 0 {
-		target := sp.subscript - 1
-		if ordered != nil {
-			if target >= len(ordered) {
-				return NullCell()
-			}
-			return ext.elemNodes[ordered[target]-1].cell
-		}
-		cur := 0
-		for idx := st.elemHead; idx != 0; idx = ext.elemNodes[idx-1].next {
+		target, cur, out := sp.subscript-1, 0, NullCell()
+		ext.forEachOrderedNode(sp, st.elemHead, next, order, func(idx uint32) {
 			if cur == target {
-				return ext.elemNodes[idx-1].cell
+				out = ext.elemNodes[idx-1].cell
 			}
 			cur++
-		}
-		return NullCell()
+		})
+		return out
 	}
-	start := len(ext.valArena)
+	start, first := len(ext.valArena), true
 	ext.valArena = append(ext.valArena, '[')
-	first := true
-	head, pos := st.elemHead, 0
-	for {
-		var idx uint32
-		if ordered != nil {
-			if pos >= len(ordered) {
-				break
-			}
-			idx = ordered[pos]
-			pos++
-		} else {
-			if head == 0 {
-				break
-			}
-			idx = head
-			head = ext.elemNodes[idx-1].next
-		}
+	ext.forEachOrderedNode(sp, st.elemHead, next, order, func(idx uint32) {
 		if !first {
 			ext.valArena = append(ext.valArena, ',')
 		}
 		first = false
 		ext.valArena = ext.elemNodes[idx-1].cell.AppendJSON(ext.valArena)
-	}
+	})
 	ext.valArena = append(ext.valArena, ']')
 	return Cell{kind: TypeJSON, raw: ext.valArena[start:len(ext.valArena):len(ext.valArena)]}
 }
@@ -310,20 +268,9 @@ func (ext *statementExtAgg) evalHaving(e *sqlast.Expr, row []Cell, args []any) b
 			return false
 		}
 		c := compareExtAggCells(left, right)
-		switch e.Op {
-		case sqlast.OpEq:
-			return c == 0
-		case sqlast.OpNe:
-			return c != 0
-		case sqlast.OpLt:
-			return c < 0
-		case sqlast.OpLe:
-			return c <= 0
-		case sqlast.OpGt:
-			return c > 0
-		case sqlast.OpGe:
-			return c >= 0
-		}
+		return (e.Op == sqlast.OpEq && c == 0) || (e.Op == sqlast.OpNe && c != 0) ||
+			(e.Op == sqlast.OpLt && c < 0) || (e.Op == sqlast.OpLe && c <= 0) ||
+			(e.Op == sqlast.OpGt && c > 0) || (e.Op == sqlast.OpGe && c >= 0)
 	case sqlast.ExprBetween:
 		if left.IsNull() || len(e.List) < 2 {
 			return false
@@ -415,6 +362,13 @@ func extAggNumberCell(s string) (Cell, bool) {
 	return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: byteview.Bytes(s)}, true
 }
 
+func extPtrCell[T any](p *T, conv func(T) (Cell, bool)) (Cell, bool) {
+	if p == nil {
+		return NullCell(), true
+	}
+	return conv(*p)
+}
+
 func paramToExtAggCell(v any) (Cell, bool) {
 	if v == nil {
 		return NullCell(), true
@@ -423,19 +377,13 @@ func paramToExtAggCell(v any) (Cell, bool) {
 	case bool:
 		return extAggBoolCell(x), true
 	case *bool:
-		if x == nil {
-			return NullCell(), true
-		}
-		return extAggBoolCell(*x), true
+		return extPtrCell(x, func(b bool) (Cell, bool) { return extAggBoolCell(b), true })
 	case int:
 		return extAggIntCell(int64(x)), true
 	case int64:
 		return extAggIntCell(x), true
 	case *int64:
-		if x == nil {
-			return NullCell(), true
-		}
-		return extAggIntCell(*x), true
+		return extPtrCell(x, func(n int64) (Cell, bool) { return extAggIntCell(n), true })
 	case int32:
 		return extAggIntCell(int64(x)), true
 	case int16:
@@ -455,26 +403,17 @@ func paramToExtAggCell(v any) (Cell, bool) {
 	case float64:
 		return extAggFloatCell(x)
 	case *float64:
-		if x == nil {
-			return NullCell(), true
-		}
-		return extAggFloatCell(*x)
+		return extPtrCell(x, extAggFloatCell)
 	case float32:
 		return extAggFloatCell(float64(x))
 	case string:
 		return Cell{kind: TypeString, text: x}, true
 	case *string:
-		if x == nil {
-			return NullCell(), true
-		}
-		return Cell{kind: TypeString, text: *x}, true
+		return extPtrCell(x, func(s string) (Cell, bool) { return Cell{kind: TypeString, text: s}, true })
 	case Number:
 		return extAggNumberCell(string(x))
 	case *Number:
-		if x == nil {
-			return NullCell(), true
-		}
-		return extAggNumberCell(string(*x))
+		return extPtrCell(x, func(n Number) (Cell, bool) { return extAggNumberCell(string(n)) })
 	case []byte:
 		c, err := ParseJSONCell(x)
 		return c, err == nil
@@ -562,19 +501,13 @@ func (ext *statementExtAgg) compareOrderKeys(sp *extAggColumnSpec, a, b uint32) 
 func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
 	aNull, bNull := a.IsNull(), b.IsNull()
 	if aNull || bNull {
-		if aNull && bNull {
+		if aNull == bNull {
 			return 0
 		}
-		if aNull {
-			if nullsFirst {
-				return -1
-			}
-			return 1
+		if aNull == nullsFirst {
+			return -1
 		}
-		if nullsFirst {
-			return 1
-		}
-		return -1
+		return 1
 	}
 	c := compareExtAggCells(a, b)
 	if desc {

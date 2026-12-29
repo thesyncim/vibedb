@@ -30,12 +30,7 @@ func swissMatchH2(ctrl *[16]byte, h2 byte) uint16 {
 }
 
 func swissMatchEmpty(ctrl *[16]byte) uint16 {
-	w := archsimd.LoadUint8x16Array(&swissBitWeights)
-	m := w.Masked(archsimd.LoadUint8x16Array((*[16]uint8)(ctrl)).Equal(archsimd.BroadcastUint8x16(swissCtrlEmpty)))
-	s := m.ReshapeToUint64s()
-	lo := (s.GetElem(0) * swissPackByteSumMul) >> 56
-	hi := (s.GetElem(1) * swissPackByteSumMul) >> 56
-	return uint16(lo | (hi << 8))
+	return swissMatchH2(ctrl, swissCtrlEmpty)
 }
 
 func swissHasEmpty(ctrl *[16]byte) bool {

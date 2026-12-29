@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"container/heap"
 	"errors"
 	"io"
@@ -261,11 +262,18 @@ func (o *OrderedPages) compactSlab() {
 	o.bytes = int64(len(o.data)) + int64(len(o.desc))*orderedRowDescBytes
 }
 
-func compareDescOrdinal(a, b orderedRowDesc) int {
-	if a.ordinal < b.ordinal {
-		return -1
+func compareDescKey(a, b orderedRowDesc, nullsFirst bool) int {
+	ac, bc := a.keyClass(), b.keyClass()
+	if ac == slabKeyInt && bc == slabKeyInt {
+		return cmp.Compare(a.key, b.key)
 	}
-	if a.ordinal > b.ordinal {
+	if ac == slabKeyNull || bc == slabKeyNull {
+		if ac == bc {
+			return 0
+		}
+		if (ac == slabKeyNull) == nullsFirst {
+			return -1
+		}
 		return 1
 	}
 	return 0
@@ -279,74 +287,42 @@ func (o *OrderedPages) compareFunc() func(a, b orderedRowDesc) int {
 	if len(order) == 1 {
 		return func(a, b orderedRowDesc) int {
 			ac, bc := a.keyClass(), b.keyClass()
-			if ac == slabKeyInt && bc == slabKeyInt {
-				if a.key < b.key {
-					return -1
+			if ac != slabKeySlow && bc != slabKeySlow {
+				if c := compareDescKey(a, b, nullsFirst); c != 0 {
+					return c
 				}
-				if a.key > b.key {
-					return 1
-				}
-				return compareDescOrdinal(a, b)
+				return cmp.Compare(a.ordinal, b.ordinal)
 			}
 			if ac == slabKeyNull || bc == slabKeyNull {
-				if ac == bc {
-					return compareDescOrdinal(a, b)
-				}
-				if (ac == slabKeyNull) == nullsFirst {
-					return -1
-				}
-				return 1
+				return compareDescKey(a, b, nullsFirst)
 			}
 			ab := data[a.off : a.off+a.rowLen()]
 			bb := data[b.off : b.off+b.rowLen()]
-			c, _, _ := compareSlabScalar(ab, 0, bb, 0, firstDir)
-			if c != 0 {
+			if c, _, _ := compareSlabScalar(ab, 0, bb, 0, firstDir); c != 0 {
 				return c
 			}
-			return compareDescOrdinal(a, b)
+			return cmp.Compare(a.ordinal, b.ordinal)
 		}
 	}
 	return func(a, b orderedRowDesc) int {
-		ac, bc := a.keyClass(), b.keyClass()
-		if ac == slabKeyInt && bc == slabKeyInt {
-			if a.key < b.key {
-				return -1
-			}
-			if a.key > b.key {
-				return 1
-			}
-		} else if ac == slabKeyNull || bc == slabKeyNull {
-			if ac != bc {
-				if (ac == slabKeyNull) == nullsFirst {
-					return -1
-				}
-				return 1
-			}
+		if c := compareDescKey(a, b, nullsFirst); c != 0 {
+			return c
 		}
 		ab := data[a.off : a.off+a.rowLen()]
 		bb := data[b.off : b.off+b.rowLen()]
-		ap, bp := 0, 0
-		if ac != slabKeySlow && ac == bc {
+		ap, bp, terms := 0, 0, order
+		if ac := a.keyClass(); ac != slabKeySlow && ac == b.keyClass() {
 			// Primary keys already matched; advance past them in both rows.
-			ap = skipSlabScalar(ab, 0)
-			bp = skipSlabScalar(bb, 0)
-			for _, ord := range order[1:] {
-				var c int
-				c, ap, bp = compareSlabScalar(ab, ap, bb, bp, ord.dir)
-				if c != 0 {
-					return c
-				}
-			}
-			return compareDescOrdinal(a, b)
+			ap, bp, terms = skipSlabScalar(ab, 0), skipSlabScalar(bb, 0), order[1:]
 		}
-		for _, ord := range order {
+		for _, ord := range terms {
 			var c int
 			c, ap, bp = compareSlabScalar(ab, ap, bb, bp, ord.dir)
 			if c != 0 {
 				return c
 			}
 		}
-		return compareDescOrdinal(a, b)
+		return cmp.Compare(a.ordinal, b.ordinal)
 	}
 }
 
@@ -384,17 +360,10 @@ func (o *OrderedPages) trim() error {
 // and ascending row ordinals, matching OrderedPages.compareFunc with zero
 // closure calls and zero slab dereferences.
 func orderedDescLess(a, b orderedRowDesc, nullsFirst bool) bool {
-	ac, bc := a.keyClass(), b.keyClass()
-	if ac == slabKeyInt && bc == slabKeyInt {
-		if a.key != b.key {
-			return a.key < b.key
-		}
-		return a.ordinal < b.ordinal
+	if c := compareDescKey(a, b, nullsFirst); c != 0 {
+		return c < 0
 	}
-	if ac == bc {
-		return a.ordinal < b.ordinal
-	}
-	return (ac == slabKeyNull) == nullsFirst
+	return a.ordinal < b.ordinal
 }
 
 func siftDownOrderedDesc(heap []orderedRowDesc, root int, nullsFirst bool) {

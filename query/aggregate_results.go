@@ -28,7 +28,7 @@ func stageAggregateResults(
 	tree *sqlast.SelectStmt,
 	correlation *lateralPrepareFrame,
 ) (*sqlast.SelectStmt, error) {
-	if tree == nil || tree.Set != nil || selectHasWindows(tree) {
+	if !canStageAggregate(tree) {
 		return tree, nil
 	}
 	pos, nested := firstNestedExtendedAggregatePos(tree)
@@ -64,15 +64,8 @@ func stageAggregateResults(
 		ext.DistinctOn = nil
 		groups.Extensions = &ext
 	}
-	outer := *tree
-	outer.Where, outer.GroupBy, outer.Having = nil, nil, nil
-	outer.From = []sqlast.TableRef{{
-		Kind: sqlast.RelationDerived, Query: &groups,
-		Alias: "__aggregate_groups", HasAlias: true,
-	}}
-	outer.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
-	outer.OrderBy = append([]sqlast.OrderTerm(nil), tree.OrderBy...)
-	outer.Extensions = nil
+	outer := stageDerivedOuter(tree, &groups, "__aggregate_groups")
+	outer.Where, outer.GroupBy, outer.Having, outer.Extensions = nil, nil, nil, nil
 	groupKeys := tree.GroupByScalarExprs()
 
 	var staged []*sqlast.ScalarExpr
@@ -220,6 +213,20 @@ func stageAggregateResults(
 	return &outer, nil
 }
 
+func firstSelectScalarPos(tree *sqlast.SelectStmt, fn func(*sqlast.ScalarExpr) (int, bool)) (int, bool) {
+	for i := range tree.Columns {
+		if pos, ok := fn(tree.Columns[i].Scalar); ok {
+			return pos, true
+		}
+	}
+	for i := range tree.OrderBy {
+		if pos, ok := fn(tree.OrderBy[i].Scalar); ok {
+			return pos, true
+		}
+	}
+	return 0, false
+}
+
 // firstNestedExtendedAggregatePos reports the position of the first extended
 // aggregate the statement reads inside an expression rather than as a whole
 // output column.
@@ -241,31 +248,16 @@ func firstNestedExtendedAggregatePos(tree *sqlast.SelectStmt) (int, bool) {
 			return pos, true
 		}
 	}
-	if pos, ok := predicateExtendedAggregatePos(tree.Having); ok {
-		return pos, true
-	}
-	return 0, false
+	return predicateExtendedAggregatePos(tree.Having)
 }
 
 // firstNestedAggregatePos reports the position of the first aggregate of
 // any kind the statement reads inside an expression.
 func firstNestedAggregatePos(tree *sqlast.SelectStmt) (int, bool) {
-	for i := range tree.Columns {
-		expr := tree.Columns[i].Scalar
-		if expr == nil || expr.Kind == sqlast.ScalarAggregate {
-			continue
-		}
-		if _, _, whole := unwrapScalarExtendedAgg(expr); whole {
-			continue
-		}
-		if pos, ok := scalarAggregatePos(expr); ok {
-			return pos, true
-		}
-	}
-	for i := range tree.OrderBy {
-		if pos, ok := scalarAggregatePos(nestedOrderScalar(tree.OrderBy[i].Scalar)); ok {
-			return pos, true
-		}
+	if pos, ok := firstSelectScalarPos(tree, func(expr *sqlast.ScalarExpr) (int, bool) {
+		return scalarAggregatePos(nestedOrderScalar(expr))
+	}); ok {
+		return pos, true
 	}
 	return predicateNestedAggregatePos(tree.Having)
 }
@@ -275,26 +267,16 @@ func firstNestedAggregatePos(tree *sqlast.SelectStmt) (int, bool) {
 // a whole aggregate. A constant is one.
 func firstComputedResultPos(tree *sqlast.SelectStmt) (int, bool) {
 	groupKeys := tree.GroupByScalarExprs()
-	computed := func(expr *sqlast.ScalarExpr) bool {
-		if expr == nil || expr.Kind == sqlast.ScalarAggregate {
-			return false
-		}
-		if _, _, whole := unwrapScalarExtendedAgg(expr); whole {
-			return false
-		}
-		return !slices.ContainsFunc(groupKeys, func(key *sqlast.ScalarExpr) bool {
+	if pos, ok := firstSelectScalarPos(tree, func(expr *sqlast.ScalarExpr) (int, bool) {
+		expr = nestedOrderScalar(expr)
+		if expr == nil || slices.ContainsFunc(groupKeys, func(key *sqlast.ScalarExpr) bool {
 			return sqlast.SameScalarExpr(expr, key)
-		})
-	}
-	for i := range tree.Columns {
-		if expr := tree.Columns[i].Scalar; computed(expr) {
-			return expr.Pos, true
+		}) {
+			return 0, false
 		}
-	}
-	for i := range tree.OrderBy {
-		if expr := tree.OrderBy[i].Scalar; computed(expr) {
-			return expr.Pos, true
-		}
+		return expr.Pos, true
+	}); ok {
+		return pos, true
 	}
 	return predicateComputedPos(tree.Having)
 }

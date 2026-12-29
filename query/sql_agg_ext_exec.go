@@ -89,18 +89,22 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 	return cur, err
 }
 
-func (ext *statementExtAgg) releaseFrame(
-	frame *statementFrame,
-	budget *intermediateBudget,
-	inputCharged *int64,
-	charged *int64,
-) {
+func (ext *statementExtAgg) releaseInput(frame *statementFrame, budget *intermediateBudget, inputCharged *int64) {
 	ext.inExec.clearBorrowedViews()
 	ext.input.releaseRelations(frame)
 	if *inputCharged > 0 {
 		budget.release(*inputCharged)
 		*inputCharged = 0
 	}
+}
+
+func (ext *statementExtAgg) releaseFrame(
+	frame *statementFrame,
+	budget *intermediateBudget,
+	inputCharged *int64,
+	charged *int64,
+) {
+	ext.releaseInput(frame, budget, inputCharged)
 	if *charged > 0 {
 		budget.release(*charged)
 		*charged = 0
@@ -141,9 +145,7 @@ func (ext *statementExtAgg) resolveGroup(
 			kb = appendExtKeyCell(kb, cursor.Cell(colIdx))
 		}
 		ext.keyScratch = kb
-		idx, inserted, err = ext.groupTable.findOrInsert(
-			kb, budget, charged, "extended aggregate group table",
-		)
+		idx, inserted, err = ext.groupTable.findOrInsert(kb, budget, charged, "extended aggregate group table")
 	}
 	if err != nil {
 		return 0, numGroups, err
@@ -319,8 +321,7 @@ func (ext *statementExtAgg) accumulateSpec(
 	case sqlast.AggBoolAnd, sqlast.AggBoolOr:
 		if b, ok := cell.Bool(); ok {
 			if !st.hasBool {
-				st.boolVal = b
-				st.hasBool = true
+				st.boolVal, st.hasBool = b, true
 			} else if sp.agg == sqlast.AggBoolAnd {
 				st.boolVal = st.boolVal && b
 			} else {
@@ -348,11 +349,7 @@ func (ext *statementExtAgg) finalizeGroups(
 	if err := budget.reserveExt(charged, "extended aggregate output staging", finalBytes); err != nil {
 		return err
 	}
-	if cap(ext.finalCells) < totalFinal {
-		ext.finalCells = make([]Cell, totalFinal)
-	} else {
-		ext.finalCells = ext.finalCells[:totalFinal]
-	}
+	ext.finalCells = resize(ext.finalCells, totalFinal)
 
 	for g := range numGroups {
 		if err := cancel.checkpoint(g); err != nil {
@@ -416,6 +413,12 @@ func (s *Statement) runExtAggIntoFrame(
 
 	budget := &frame.intermediate
 	var charged, inputCharged int64
+	done := false
+	defer func() {
+		if !done {
+			ext.releaseFrame(frame, budget, &inputCharged, &charged)
+		}
+	}()
 
 	aggregateBytes, err := normalizeAggregateBytes(e.Options)
 	if err != nil {
@@ -453,12 +456,10 @@ func (s *Statement) runExtAggIntoFrame(
 				Limit:    budget.limit,
 			}
 		}
-		ext.releaseFrame(frame, budget, &inputCharged, &charged)
 		return Cursor{}, 0, err
 	}
 	if ext.inExec.Result.resultBytesUsed > 0 {
 		if err := budget.reserve("extended aggregate input", ext.inExec.Result.resultBytesUsed); err != nil {
-			ext.releaseFrame(frame, budget, &inputCharged, &charged)
 			return Cursor{}, 0, err
 		}
 		inputCharged = ext.inExec.Result.resultBytesUsed
@@ -472,7 +473,6 @@ func (s *Statement) runExtAggIntoFrame(
 	for {
 		ok, err := cursor.NextWithCancel(cancel)
 		if err != nil {
-			ext.releaseFrame(frame, budget, &inputCharged, &charged)
 			return Cursor{}, 0, err
 		}
 		if !ok {
@@ -481,7 +481,6 @@ func (s *Statement) runExtAggIntoFrame(
 		var gIdx int
 		gIdx, numGroups, err = ext.resolveGroup(cursor, budget, &charged, numGroups, numSpecs, numGroupCols, singleGroupCol)
 		if err != nil {
-			ext.releaseFrame(frame, budget, &inputCharged, &charged)
 			return Cursor{}, 0, err
 		}
 		stateBase := gIdx * numSpecs
@@ -491,7 +490,6 @@ func (s *Statement) runExtAggIntoFrame(
 				continue
 			}
 			if err := ext.accumulateSpec(cursor, sp, &ext.states[stateBase+i], gIdx, i, budget, &charged); err != nil {
-				ext.releaseFrame(frame, budget, &inputCharged, &charged)
 				return Cursor{}, 0, err
 			}
 		}
@@ -499,16 +497,10 @@ func (s *Statement) runExtAggIntoFrame(
 
 	// Input cursor is fully consumed; release input buffers and intermediate charge
 	// before materializing finalized group rows.
-	ext.inExec.clearBorrowedViews()
-	ext.input.releaseRelations(frame)
-	if inputCharged > 0 {
-		budget.release(inputCharged)
-		inputCharged = 0
-	}
+	ext.releaseInput(frame, budget, &inputCharged)
 
 	if !ext.grouped && numGroups == 0 {
 		if err := ext.appendZeroStates(numSpecs, budget, &charged); err != nil {
-			ext.releaseFrame(frame, budget, &inputCharged, &charged)
 			return Cursor{}, 0, err
 		}
 		numGroups = 1
@@ -517,13 +509,11 @@ func (s *Statement) runExtAggIntoFrame(
 	// Finalize all groups into a flat matrix so HAVING and ORDER BY operate
 	// without per-row slice allocations.
 	if err := ext.finalizeGroups(numGroups, numSpecs, numGroupCols, args, budget, &charged, cancel); err != nil {
-		ext.releaseFrame(frame, budget, &inputCharged, &charged)
 		return Cursor{}, 0, err
 	}
 
 	out, retained, err := ext.finalizeSurvivingGroups(e, budget, args, cancel, rootIntermediate, resRows, resBytes, numSpecs)
 	if err != nil {
-		ext.releaseFrame(frame, budget, &inputCharged, &charged)
 		return Cursor{}, 0, err
 	}
 
@@ -537,9 +527,9 @@ func (s *Statement) runExtAggIntoFrame(
 
 	cur, err := NewResultCursor(out)
 	if err != nil {
-		ext.resetExecution()
 		return Cursor{}, 0, err
 	}
+	done = true
 	cur.st = s
 	return cur, retained, nil
 }
@@ -652,12 +642,7 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 	}
 	for i := range vis {
 		out.Columns[i].Header = ext.specs[i].header
-		cells := out.Columns[i].Cells
-		if cap(cells) < len(surviving) {
-			cells = make([]Cell, len(surviving))
-		} else {
-			cells = cells[:len(surviving)]
-		}
+		cells := resize(out.Columns[i].Cells, len(surviving))
 		for r, g := range surviving {
 			cells[r] = ext.finalCells[int(g)*numSpecs+i]
 		}

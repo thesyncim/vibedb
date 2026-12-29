@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"encoding/binary"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -223,25 +224,25 @@ func readSlabStringView(b []byte, pos int, tag byte) (string, int) {
 	return sval, pos
 }
 
+func dirCmp[T cmp.Ordered](a, b T, dir Direction) int {
+	c := cmp.Compare(a, b)
+	if dir.descending() {
+		return -c
+	}
+	return c
+}
+
 func compareSlabScalar(ab []byte, ap int, bb []byte, bp int, dir Direction) (int, int, int) {
 	atag, btag := ab[ap], bb[bp]
 	ak, bk := scalarKind(atag&slabKindMask), scalarKind(btag&slabKindMask)
 	if ak == kindNull || bk == kindNull {
-		c := compareOrderedNulls(ak == kindNull, bk == kindNull, dir)
-		if c != 0 {
+		if c := compareOrderedNulls(ak == kindNull, bk == kindNull, dir); c != 0 {
 			return c, 0, 0
 		}
 		return 0, ap + 1, bp + 1
 	}
 	if ak != bk {
-		c := -1
-		if ak > bk {
-			c = 1
-		}
-		if dir.descending() {
-			c = -c
-		}
-		return c, 0, 0
+		return dirCmp(ak, bk, dir), 0, 0
 	}
 	switch ak {
 	case kindBool:
@@ -249,50 +250,25 @@ func compareSlabScalar(ab []byte, ap int, bb []byte, bp int, dir Direction) (int
 		if av == bv {
 			return 0, ap + 1, bp + 1
 		}
-		c := -1
-		if av {
-			c = 1
-		}
-		if dir.descending() {
-			c = -c
-		}
-		return c, 0, 0
+		return dirCmp(boolInt(av), boolInt(bv), dir), 0, 0
 	case kindNumber:
 		if atag&slabFlagA != 0 && btag&slabFlagA != 0 {
 			ai, an := binary.Varint(ab[ap+1:])
 			bi, bn := binary.Varint(bb[bp+1:])
 			if ai != bi {
-				c := -1
-				if ai > bi {
-					c = 1
-				}
-				if dir.descending() {
-					c = -c
-				}
-				return c, 0, 0
+				return dirCmp(ai, bi, dir), 0, 0
 			}
 			return 0, skipSlabNumberTail(ab, ap+1+an, atag), skipSlabNumberTail(bb, bp+1+bn, btag)
 		}
-		as, ap2 := decodeSlabScalar(ab, ap)
-		bs, bp2 := decodeSlabScalar(bb, bp)
-		return compareOrderedScalar(as, bs, dir), ap2, bp2
 	case kindString:
 		as, ap2 := readSlabStringView(ab, ap+1, atag)
 		bs, bp2 := readSlabStringView(bb, bp+1, btag)
 		if as == bs {
 			return 0, ap2, bp2
 		}
-		c := -1
-		if as > bs {
-			c = 1
-		}
-		if dir.descending() {
-			c = -c
-		}
-		return c, 0, 0
-	default:
-		as, ap2 := decodeSlabScalar(ab, ap)
-		bs, bp2 := decodeSlabScalar(bb, bp)
-		return compareOrderedScalar(as, bs, dir), ap2, bp2
+		return dirCmp(as, bs, dir), 0, 0
 	}
+	as, ap2 := decodeSlabScalar(ab, ap)
+	bs, bp2 := decodeSlabScalar(bb, bp)
+	return compareOrderedScalar(as, bs, dir), ap2, bp2
 }
