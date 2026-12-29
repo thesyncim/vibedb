@@ -662,8 +662,15 @@ func TestSQLancerTLPOracle(t *testing.T) {
 							}
 						}
 					}
-					t.Run("known_limit_cross_table_where_predicate", func(t *testing.T) {
-						t.Skip("known vibedb limitation: UNION ALL over a 2-way INNER JOIN triggers optimizeLegacyTwoWayJoin (query/join_optimize.go:222, missing s.setSQL() != nil guard) on the outer set wrapper where s.relationJoin()==nil, causing query/sqllower.go:714 to reject cross-table predicates with 'query: a WHERE condition reads two tables at once' (standalone direct JOIN WHERE passes TLP above)")
+					t.Run("cross_table_where_union_all", func(t *testing.T) {
+						crossPreds := []string{
+							"t1.a = t2.c",
+							"t1.a > t2.c AND t1.flag",
+							"(t1.a IS NULL OR t2.c BETWEEN 0 AND 5)",
+						}
+						for _, p := range crossPreds {
+							assertTLPWhere(t, db, "", "t1.id, t1.a, t2.id, t2.c, t2.d", "t1 INNER JOIN t2 ON t1.id = t2.t1_id", "", p)
+						}
 					})
 				}
 			})
@@ -854,8 +861,14 @@ func TestSQLancerTLPOracle(t *testing.T) {
 					assertTLPWhere(t, db, "", "t1.id, t1.a, t1.s", "t1", "", p)
 				}
 				if seed == 1 {
-					t.Run("known_limit_join_where_lowering", func(t *testing.T) {
-						t.Skip("known vibedb limitation: UNION ALL over a 2-way INNER JOIN enters optimizeLegacyTwoWayJoin (query/join_optimize.go:222, missing s.setSQL() != nil guard) on the outer set wrapper where s.nested.scalar==nil, causing query/sqllower.go:734 -> query/sqllower_predicate.go:314 to fail with 'query: unsupported predicate in SQL lowering' (standalone direct JOIN WHERE passes 3VL TLP in Joins above)")
+					t.Run("join_where_union_all", func(t *testing.T) {
+						joinPreds := []string{
+							"t1.a > 0 AND t2.c IS NOT NULL",
+							"NOT (t2.c IN (0, 1, NULL) AND t1.flag)",
+						}
+						for _, p := range joinPreds {
+							assertTLPWhere(t, db, "", "t1.id, t1.a, t2.id, t2.c", "t1 INNER JOIN t2 ON t1.id = t2.t1_id", "", p)
+						}
 					})
 				}
 
