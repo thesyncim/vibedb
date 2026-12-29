@@ -6,22 +6,27 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+func flipCmpOp(op sqlast.CmpOp) sqlast.CmpOp {
+	switch op {
+	case sqlast.OpLt:
+		return sqlast.OpGt
+	case sqlast.OpLe:
+		return sqlast.OpGe
+	case sqlast.OpGt:
+		return sqlast.OpLt
+	case sqlast.OpGe:
+		return sqlast.OpLe
+	}
+	return op
+}
+
 func (c *colCompiler) compare(op sqlast.CmpOp, x, y *colExpr) *colExpr {
 	if x == nil || y == nil || !x.unify(y) {
 		return nil
 	}
 	if x.op == colOpConst && y.op != colOpConst {
 		x, y = y, x
-		switch op {
-		case sqlast.OpLt:
-			op = sqlast.OpGt
-		case sqlast.OpLe:
-			op = sqlast.OpGe
-		case sqlast.OpGt:
-			op = sqlast.OpLt
-		case sqlast.OpGe:
-			op = sqlast.OpLe
-		}
+		op = flipCmpOp(op)
 	}
 	return &colExpr{op: colOpCompare, cmp: op, typ: colType{kind: colBool}, kids: []*colExpr{x, y}}
 }

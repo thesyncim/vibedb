@@ -143,24 +143,16 @@ func (s *Statement) prepareWindow(
 		if window == nil {
 			continue
 		}
-		if window.ArgumentScalar != nil {
-			w.ensureScalarInput(window.ArgumentScalar)
-		} else {
-			w.ensureInput(window.Argument)
-		}
+		w.ensureExprInput(window.Argument, window.ArgumentScalar)
 		for j, path := range window.Spec.PartitionBy {
-			if j < len(window.Spec.PartitionScalars) && window.Spec.PartitionScalars[j] != nil {
-				w.ensureScalarInput(window.Spec.PartitionScalars[j])
-			} else {
-				w.ensureInput(path)
+			var sc *sqlast.ScalarExpr
+			if j < len(window.Spec.PartitionScalars) {
+				sc = window.Spec.PartitionScalars[j]
 			}
+			w.ensureExprInput(path, sc)
 		}
 		for j := range window.Spec.OrderBy {
-			if window.Spec.OrderBy[j].Scalar != nil {
-				w.ensureScalarInput(window.Spec.OrderBy[j].Scalar)
-			} else {
-				w.ensureInput(window.Spec.OrderBy[j].Path)
-			}
+			w.ensureExprInput(window.Spec.OrderBy[j].Path, window.Spec.OrderBy[j].Scalar)
 		}
 	}
 	w.orderInput = make([]int, len(s.tree.OrderBy))
@@ -237,11 +229,11 @@ func (s *Statement) prepareWindow(
 		stage.base = next
 		stage.plan.partition = make([]int, len(stage.spec.PartitionBy))
 		for j, path := range stage.spec.PartitionBy {
-			if j < len(stage.spec.PartitionScalars) && stage.spec.PartitionScalars[j] != nil {
-				stage.plan.partition[j] = w.inputScalarOrdinal(stage.spec.PartitionScalars[j])
-			} else {
-				stage.plan.partition[j] = w.inputOrdinal(path)
+			var sc *sqlast.ScalarExpr
+			if j < len(stage.spec.PartitionScalars) {
+				sc = stage.spec.PartitionScalars[j]
 			}
+			stage.plan.partition[j] = w.exprOrdinal(path, sc)
 		}
 		stage.plan.order = make([]windowOrderKey, len(stage.spec.OrderBy))
 		for j := range stage.spec.OrderBy {
@@ -251,12 +243,8 @@ func (s *Statement) prepareWindow(
 				term.Nulls == sqlast.WindowNullsDefault && term.Desc {
 				nulls = windowNullsFirst
 			}
-			col := w.inputOrdinal(term.Path)
-			if term.Scalar != nil {
-				col = w.inputScalarOrdinal(term.Scalar)
-			}
 			stage.plan.order[j] = windowOrderKey{
-				column: col, descending: term.Desc, nulls: nulls,
+				column: w.exprOrdinal(term.Path, term.Scalar), descending: term.Desc, nulls: nulls,
 			}
 		}
 		stage.plan.functions = make([]windowFunctionSpec, len(stage.exprs))
@@ -265,12 +253,7 @@ func (s *Statement) prepareWindow(
 			if err != nil {
 				return err
 			}
-			argCol := w.inputOrdinal(expr.Argument)
-			if expr.ArgumentScalar != nil {
-				argCol = w.inputScalarOrdinal(expr.ArgumentScalar)
-			} else if expr.Argument == nil {
-				argCol = -1
-			}
+			argCol := w.exprOrdinal(expr.Argument, expr.ArgumentScalar)
 			spec := windowFunctionSpec{
 				kind:     kind,
 				column:   argCol,
@@ -335,10 +318,7 @@ func (s *Statement) prepareWindow(
 				w.outputs[len(w.outputs)-1].representation = extremeRepresentation(column.Window.Argument.Type)
 			}
 			if windowFunctionPreservesInputSchema(column.Window.Kind) {
-				ordinal := w.inputOrdinal(column.Window.Argument)
-				if column.Window.ArgumentScalar != nil {
-					ordinal = w.inputScalarOrdinal(column.Window.ArgumentScalar)
-				}
+				ordinal := w.exprOrdinal(column.Window.Argument, column.Window.ArgumentScalar)
 				if ordinal < 0 || ordinal >= len(inputSchema) {
 					return fmt.Errorf(
 						"query: window argument ordinal %d exceeds input schema width %d",
@@ -455,6 +435,23 @@ func sqlWindowFunctionUsesFrame(kind sqlast.WindowFunctionKind) bool {
 	default:
 		return false
 	}
+}
+
+func (w *statementWindow) ensureExprInput(path *sqlast.PathExpr, sc *sqlast.ScalarExpr) int {
+	if sc != nil {
+		return w.ensureScalarInput(sc)
+	}
+	return w.ensureInput(path)
+}
+
+func (w *statementWindow) exprOrdinal(path *sqlast.PathExpr, sc *sqlast.ScalarExpr) int {
+	if sc != nil {
+		return w.inputScalarOrdinal(sc)
+	}
+	if path == nil {
+		return -1
+	}
+	return w.inputOrdinal(path)
 }
 
 func (w *statementWindow) ensureScalarInput(sc *sqlast.ScalarExpr) int {

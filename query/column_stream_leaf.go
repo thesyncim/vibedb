@@ -424,16 +424,7 @@ func (b *leafQueryBuilder) collectScalarWhere(expr *sqlast.Expr, args []any) boo
 	fn, litExpr := expr.ScalarLeft, expr.ScalarRight
 	if litExpr.Kind == sqlast.ScalarBinary || litExpr.Kind == sqlast.ScalarFunc {
 		fn, litExpr = litExpr, fn
-		switch op {
-		case sqlast.OpLt:
-			op = sqlast.OpGt
-		case sqlast.OpLe:
-			op = sqlast.OpGe
-		case sqlast.OpGt:
-			op = sqlast.OpLt
-		case sqlast.OpGe:
-			op = sqlast.OpLe
-		}
+		op = flipCmpOp(op)
 	}
 	if fn.Kind == sqlast.ScalarFunc && strings.EqualFold(fn.Value.Text, "lower") {
 		return b.compileLowerEq(fn, op, litExpr, args)

@@ -369,15 +369,13 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 					rW := sc.width[comp]
 					outRows := lRows * rRows
 					if hasEdge {
-						applyEdge := func(ei int) {
-							if sc.edgeEqui[ei] {
-								hasEqui = true
-							}
-							crossSel *= sc.edgeSel[ei]
-						}
 						if allEdgesInMask {
 							for ce := crossEdges; ce != 0; ce &= ce - 1 {
-								applyEdge(bits.TrailingZeros32(ce))
+								ei := bits.TrailingZeros32(ce)
+								if sc.edgeEqui[ei] {
+									hasEqui = true
+								}
+								crossSel *= sc.edgeSel[ei]
 							}
 							outRows *= crossSel
 							if hasSafeBound {
@@ -391,7 +389,10 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 								lb := uint16(1) << uint(sc.edgeL[ei])
 								rb := uint16(1) << uint(sc.edgeR[ei])
 								if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
-									applyEdge(ei)
+									if sc.edgeEqui[ei] {
+										hasEqui = true
+									}
+									crossSel *= sc.edgeSel[ei]
 								}
 							}
 							outRows *= crossSel

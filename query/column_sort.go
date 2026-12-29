@@ -99,6 +99,12 @@ func (s *colSort) first(n, keep int) {
 	if s.packed == len(s.keys) {
 		return
 	}
+	cmpItem := func(a, b colKeyed) int {
+		if c := s.compare(a.row, b.row, s.packed, len(s.keys)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.row, b.row)
+	}
 	for lo := 0; lo < n; {
 		hi := lo + 1
 		for hi < n && s.items[hi].key == s.items[lo].key {
@@ -108,12 +114,7 @@ func (s *colSort) first(n, keep int) {
 			if hi-lo >= 16 {
 				s.prepareTextHeaders(s.items[lo:hi], s.packed, len(s.keys))
 			}
-			slices.SortFunc(s.items[lo:hi], func(a, b colKeyed) int {
-				if c := s.compare(a.row, b.row, s.packed, len(s.keys)); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.row, b.row)
-			})
+			slices.SortFunc(s.items[lo:hi], cmpItem)
 			if hi-lo >= 16 {
 				clear(s.rowOK[s.packed:len(s.keys)])
 			}

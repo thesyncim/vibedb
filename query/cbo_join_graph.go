@@ -32,24 +32,31 @@ func (s *Statement) OptimizeJoinsFromVCS1(
 			Analyzed: true,
 		}
 		if colName != nil && vs.ColCount > 0 {
-			cols := make([]planner.JoinColumnStats, 0, vs.ColCount)
-			for i := range vs.ColCount {
-				cv := vs.ColumnAt(i)
-				name := colName(cv.ColID)
-				if name == "" {
-					continue
-				}
-				cols = append(cols, planner.JoinColumnStats{
-					Name:             name,
-					NullCount:        cv.NullCount,
-					NonNullCount:     cv.NonNullCount,
-					DistinctEstimate: cv.NDV,
-				})
-			}
-			jts.Columns = cols
+			jts.Columns = appendVCS1JoinColumns(make([]planner.JoinColumnStats, 0, vs.ColCount), vs, colName)
 		}
 		return jts, preFiltered, true
 	})
+}
+
+func appendVCS1JoinColumns(
+	cols []planner.JoinColumnStats,
+	vs *storeio.VCS1StatsView,
+	colName func(colID uint32) string,
+) []planner.JoinColumnStats {
+	for i := range vs.ColCount {
+		cv := vs.ColumnAt(i)
+		name := colName(cv.ColID)
+		if name == "" {
+			continue
+		}
+		cols = append(cols, planner.JoinColumnStats{
+			Name:             name,
+			NullCount:        cv.NullCount,
+			NonNullCount:     cv.NonNullCount,
+			DistinctEstimate: cv.NDV,
+		})
+	}
+	return cols
 }
 
 // JoinGraphSOTAInfo summarizes S1 join-graph structural properties used to
@@ -437,20 +444,7 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 			} else {
 				cols = make([]planner.JoinColumnStats, 0, in.Stats.ColCount)
 			}
-			for i := range in.Stats.ColCount {
-				cv := in.Stats.ColumnAt(i)
-				name := in.ColName(cv.ColID)
-				if name == "" {
-					continue
-				}
-				cols = append(cols, planner.JoinColumnStats{
-					Name:             name,
-					NullCount:        cv.NullCount,
-					NonNullCount:     cv.NonNullCount,
-					DistinctEstimate: cv.NDV,
-				})
-			}
-			jts.Columns = cols
+			jts.Columns = appendVCS1JoinColumns(cols, in.Stats, in.ColName)
 		}
 		return jts, preFiltered, true
 	})
