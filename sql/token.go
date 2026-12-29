@@ -52,6 +52,8 @@ const (
 	tokVecInnerProduct // <#>
 	tokOverlaps        // &&
 	tokTSMatch         // @@
+	tokLShift          // <<
+	tokRShift          // >>
 )
 
 // A token is one lexeme. text is a slice of the source for identifiers,

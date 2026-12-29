@@ -668,7 +668,7 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		return checkScalarInvariants(t, s, e.Left, outer)
 	case ScalarBinary:
 		validOp := e.Op <= ScalarConcat || e.Op.Conditional() || e.Op.VectorDistance() ||
-			e.Op.RangePredicate() || e.Op == ScalarSubscript || e.Op == ScalarTSMatch
+			e.Op.RangePredicate() || e.Op.BitShift() || e.Op == ScalarSubscript || e.Op == ScalarTSMatch
 		if e.Left == nil || e.Right == nil || !validOp {
 			t.Fatalf("scalar binary has invalid payload: %+v", e)
 		}

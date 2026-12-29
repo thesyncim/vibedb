@@ -431,6 +431,9 @@ func (e *ScalarExpr) typedConstantOutputName() string {
 func (expr *ScalarExpr) CastTypeName() string {
 	switch expr.Cast {
 	case ScalarCastText:
+		if expr.CastHint == ScalarCastHintQChar {
+			return "char"
+		}
 		return "text"
 	case ScalarCastBoolean:
 		return "bool"

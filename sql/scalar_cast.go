@@ -19,7 +19,7 @@ type scalarTypeSpec struct {
 var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"text", ScalarCastText, ScalarCastHintNone, true, true, true, true},
 	{"varchar", ScalarCastText, ScalarCastHintNone, true, true, false, false},
-	{"char", ScalarCastText, ScalarCastHintBPChar, true, true, false, false},
+	{"char", ScalarCastText, ScalarCastHintBPChar, true, true, true, false},
 	{"character", ScalarCastText, ScalarCastHintBPChar, true, true, false, false},
 	{"bpchar", ScalarCastText, ScalarCastHintBPChar, true, false, false, false},
 	{"name", ScalarCastText, ScalarCastHintNone, true, false, false, false},
@@ -444,7 +444,7 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 	if err := p.consumeCastQualifier(postfix); err != nil {
 		return nil, err
 	}
-	name, targetPos := p.tok.text, p.tok.pos
+	name, targetPos, quoted := p.tok.text, p.tok.pos, p.tok.kind == tokQuotedIdent
 	target, ok := scalarCastTargetOf(name)
 	if !ok {
 		label := "CAST"
@@ -517,6 +517,9 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 	node := p.newScalar(ScalarCast, pos)
 	node.Cast, node.Left, node.TargetPos = target, child, targetPos
 	node.CastHint = castTargetHint(target, name)
+	if quoted && name == "char" && target == ScalarCastText {
+		node.CastHint = ScalarCastHintQChar
+	}
 	node.TypeMod = typeMod
 	if withTZ && node.CastHint == ScalarCastHintTimestamp {
 		node.CastHint = ScalarCastHintTimestamptz
@@ -581,6 +584,9 @@ func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value O
 	node.Cast, node.Left, node.TargetPos = target, literal, head.pos
 	node.TypedConstant = true
 	node.CastHint = castTargetHint(target, head.text)
+	if node.CastHint == ScalarCastHintBPChar {
+		node.TypeMod = 1
+	}
 	return node
 }
 
@@ -624,9 +630,9 @@ func (p *Parser) integerConstant(head, literal token) (Operand, error) {
 	n, err := pginput.Integer(literal.text, bits, check)
 	switch err {
 	case pginput.ErrIntegerSyntax:
-		return Operand{}, newInvalidTextRepresentationError(p.lx.src, literal.pos, name, "invalid input syntax for type "+name)
+		return Operand{}, newInvalidTextRepresentationError(p.lx.src, literal.pos, name, "invalid input syntax for type "+name+": \""+literal.text+"\"")
 	case pginput.ErrIntegerRange:
-		return Operand{}, &IntegerRangeError{parseErrorAt(p.lx.src, literal.pos, "value out of range for type "+name)}
+		return Operand{}, &IntegerRangeError{parseErrorAt(p.lx.src, literal.pos, "value \""+literal.text+"\" is out of range for type "+name)}
 	case nil:
 	default:
 		return Operand{}, err

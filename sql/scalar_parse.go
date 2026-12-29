@@ -299,7 +299,7 @@ func isJSONScalarExpr(e *ScalarExpr) bool {
 func scalarContinues(tok token) bool {
 	switch tok.kind {
 	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONArrow, tokJSONText,
-		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct, tokLBracket:
+		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct, tokLBracket, tokLShift, tokRShift:
 		return true
 	case tokNumber:
 		// The legacy lexer keeps a directly adjacent negative sign in a JSON
@@ -526,6 +526,10 @@ func scalarBinaryToken(tok token) (ScalarOp, int, int, bool) {
 	switch tok.kind {
 	case tokConcat:
 		return ScalarConcat, 1, tok.pos, false
+	case tokLShift:
+		return ScalarShiftLeft, 1, tok.pos, false
+	case tokRShift:
+		return ScalarShiftRight, 1, tok.pos, false
 	case tokVecCosineDist:
 		return ScalarVecCosineDist, 1, tok.pos, false
 	case tokVecL2Dist:

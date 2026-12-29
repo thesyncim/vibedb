@@ -422,7 +422,7 @@ func (p *Parser) parseDerivedTableRef(
 	capture *correlationCapture,
 ) (TableRef, error) {
 	p.advance() // consume '('
-	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && !p.atKeyword(kwValues) {
+	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && !p.atKeyword(kwValues) && !p.atKeyword(kwTable) {
 		return ref, p.errHere("expected SELECT, WITH or VALUES in a derived table")
 	}
 	var scope *correlationRangeScope
@@ -441,9 +441,11 @@ func (p *Parser) parseDerivedTableRef(
 		return ref, p.errHere("a derived table requires a non-empty alias, written AS alias or directly after ')'")
 	}
 	if p.tok.kind == tokLParen {
-		if err := p.parseDerivedColumnAliases(query); err != nil {
+		count, err := p.parseDerivedColumnAliases(query)
+		if err != nil {
 			return ref, err
 		}
+		ref.ColumnAliasCount = count
 	}
 	ref.Kind = RelationDerived
 	ref.Query = query
@@ -562,8 +564,63 @@ func (p *Parser) finishCorrelationCapture(
 // A VALUES operand has a fixed width and synthetic names column1, column2,
 // etc. Replace the named prefix on this child only. A general SELECT may
 // defer its width (for instance until a wildcard is expanded).
-func (p *Parser) parseDerivedColumnAliases(query *SelectStmt) error {
+func (p *Parser) parseDerivedColumnAliases(query *SelectStmt) (int, error) {
 	values := query.Set != nil && query.Set.Root.Kind == SetValuesExpr
+	tableExpr := query.Set != nil && query.Set.Root.Kind == SetTableExpr
+	pos := p.tok.pos
+	p.advance() // consume '('
+	items := 0
+	for {
+		switch p.tok.kind {
+		case tokError:
+			return 0, p.errHere(p.tok.text)
+		case tokIdent, tokQuotedIdent:
+			if p.tok.text == "" {
+				return 0, p.errHere("a derived-table column alias may not be empty")
+			}
+		default:
+			return 0, p.errHere("expected a column name in the derived-table alias list")
+		}
+		if values {
+			if items >= len(query.Columns) {
+				return 0, p.errHere("more column aliases than VALUES columns")
+			}
+			name := p.internToken(p.tok)
+			query.Columns[items].Alias = name
+			query.Set.Outputs[items].Name = name
+		}
+		items++
+		if items > maxClauseItems {
+			return 0, p.errfAt(pos,
+				"a derived-table alias list may hold at most %d columns", maxClauseItems)
+		}
+		p.advance()
+		if p.tok.kind == tokRParen {
+			if values {
+				p.advance()
+				return 0, nil
+			}
+			if tableExpr {
+				p.advance()
+				return items, nil
+			}
+			return 0, newFeatureNotSupportedError(
+				p.lx.src,
+				pos,
+				"derived-table column alias lists are not supported yet; name each inner SELECT output with AS instead",
+			)
+		}
+		if p.tok.kind != tokComma {
+			return 0, p.errHere("expected ',' or ')' after a derived-table column alias")
+		}
+		p.advance()
+	}
+}
+
+func (p *Parser) parseTableColumnAliases(ref *TableRef) error {
+	if p.tok.kind != tokLParen {
+		return nil
+	}
 	pos := p.tok.pos
 	p.advance() // consume '('
 	items := 0
@@ -573,38 +630,24 @@ func (p *Parser) parseDerivedColumnAliases(query *SelectStmt) error {
 			return p.errHere(p.tok.text)
 		case tokIdent, tokQuotedIdent:
 			if p.tok.text == "" {
-				return p.errHere("a derived-table column alias may not be empty")
+				return p.errHere("a table column alias may not be empty")
 			}
 		default:
-			return p.errHere("expected a column name in the derived-table alias list")
-		}
-		if values {
-			if items >= len(query.Columns) {
-				return p.errHere("more column aliases than VALUES columns")
-			}
-			name := p.internToken(p.tok)
-			query.Columns[items].Alias = name
-			query.Set.Outputs[items].Name = name
+			return p.errHere("expected a column name in the table alias list")
 		}
 		items++
 		if items > maxClauseItems {
 			return p.errfAt(pos,
-				"a derived-table alias list may hold at most %d columns", maxClauseItems)
+				"a table alias list may hold at most %d columns", maxClauseItems)
 		}
 		p.advance()
 		if p.tok.kind == tokRParen {
-			if values {
-				p.advance()
-				return nil
-			}
-			return newFeatureNotSupportedError(
-				p.lx.src,
-				pos,
-				"derived-table column alias lists are not supported yet; name each inner SELECT output with AS instead",
-			)
+			p.advance()
+			ref.ColumnAliasCount = items
+			return nil
 		}
 		if p.tok.kind != tokComma {
-			return p.errHere("expected ',' or ')' after a derived-table column alias")
+			return p.errHere("expected ',' or ')' after a table column alias")
 		}
 		p.advance()
 	}

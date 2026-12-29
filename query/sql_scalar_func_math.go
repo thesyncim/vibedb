@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibeexpr/sqldecimal"
 )
 
@@ -89,6 +90,56 @@ func (r *statementScalar) evalMathFunc(
 			return statementScalarValue{}, ErrScalarNumericRange
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Sqrt(n))}, nil
+	case "gcd", "lcm":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
+		}
+		a, okA := scalarInt64(r.values[argIdx[0]].value)
+		b, okB := scalarInt64(r.values[argIdx[1]].value)
+		if !okA || !okB {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires integer arguments", ErrScalarType, name)
+		}
+		isInt8 := r.nodes[argIdx[0]].sqlType == sqlast.SQLTypeInt8 || r.nodes[argIdx[1]].sqlType == sqlast.SQLTypeInt8
+		errType := sqlast.SQLTypeInt4
+		maxPos := uint64(math.MaxInt32)
+		minNeg := int64(math.MinInt32)
+		if isInt8 {
+			errType = sqlast.SQLTypeInt8
+			maxPos = math.MaxInt64
+			minNeg = math.MinInt64
+		}
+		absU64 := func(x int64) uint64 {
+			if x < 0 {
+				return uint64(-(x + 1)) + 1
+			}
+			return uint64(x)
+		}
+		if name == "gcd" {
+			if (a == minNeg && (b == 0 || b == minNeg)) || (b == minNeg && a == 0) {
+				return statementScalarValue{}, &ScalarIntegerRangeError{Type: errType}
+			}
+			u, v := absU64(a), absU64(b)
+			for v != 0 {
+				u, v = v, u%v
+			}
+			if u > maxPos {
+				return statementScalarValue{}, &ScalarIntegerRangeError{Type: errType}
+			}
+			return statementScalarValue{value: arenaIntScalar(arena, int64(u))}, nil
+		}
+		if a == 0 || b == 0 {
+			return statementScalarValue{value: arenaIntScalar(arena, 0)}, nil
+		}
+		ua, ub := absU64(a), absU64(b)
+		u, v := ua, ub
+		for v != 0 {
+			u, v = v, u%v
+		}
+		q := ua / u
+		if q > maxPos/ub {
+			return statementScalarValue{}, &ScalarIntegerRangeError{Type: errType}
+		}
+		return statementScalarValue{value: arenaIntScalar(arena, int64(q*ub))}, nil
 	case "mod":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: mod requires 2 arguments", ErrScalarType)

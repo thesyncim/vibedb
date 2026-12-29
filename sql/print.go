@@ -418,6 +418,17 @@ func (p *printer) tableRef(ref *TableRef, index int) {
 		p.word("AS")
 		p.ident(ref.Alias)
 	}
+	if ref.ColumnAliasCount > 0 {
+		p.raw(" (")
+		for i := range ref.ColumnAliasCount {
+			if i > 0 {
+				p.raw(", ")
+			}
+			p.raw("c")
+			p.rawInt(int64(i + 1))
+		}
+		p.raw(")")
+	}
 }
 
 // derivedValues prints a VALUES list with its column names. An empty list,
@@ -827,8 +838,33 @@ func (p *printer) setValue(v *SetValue) {
 		p.typedConstant(v.Cast, ScalarCastHintNone, v.Operand)
 	case v.Cast == ScalarCastNumeric:
 		p.typedConstant(v.Cast, ScalarCastHintInt8, v.Operand)
+	case v.Operand.Type != SQLTypeUnknown && v.Operand.Kind == OperandNumber:
+		p.operand(Operand{Kind: v.Operand.Kind, Text: v.Operand.Text})
+		p.raw("::")
+		p.raw(sqlTypeCastSpelling(v.Operand.Type))
 	default:
 		p.operand(v.Operand)
+	}
+}
+
+func sqlTypeCastSpelling(t SQLType) string {
+	switch t {
+	case SQLTypeInt2:
+		return "int2"
+	case SQLTypeInt4:
+		return "int4"
+	case SQLTypeInt8:
+		return "int8"
+	case SQLTypeFloat4:
+		return "float4"
+	case SQLTypeFloat8:
+		return "float8"
+	case SQLTypeNumeric:
+		return "numeric"
+	case SQLTypeBool:
+		return "bool"
+	default:
+		return "text"
 	}
 }
 

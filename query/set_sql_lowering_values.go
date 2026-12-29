@@ -78,6 +78,7 @@ func (r *setSQLValuesRunner) prepare(expr *sqlast.SetExpr) error {
 	r.names = resize(r.names, expr.Columns)
 	r.schema = resize(r.schema, expr.Columns)
 	types := make([]ValueType, expr.Columns)
+	sqlTypes := make([]sqlast.SQLType, expr.Columns)
 	dynamic := make([]bool, expr.Columns)
 	var typedColumns []setSQLTypedColumn
 	for column := 0; column < expr.Columns; column++ {
@@ -150,6 +151,13 @@ func (r *setSQLValuesRunner) prepare(expr *sqlast.SetExpr) error {
 			if valueType == TypeNull {
 				continue
 			}
+			if value.Operand.Type != sqlast.SQLTypeUnknown {
+				if sqlTypes[column] == sqlast.SQLTypeUnknown {
+					sqlTypes[column] = value.Operand.Type
+				} else {
+					sqlTypes[column] = sqlast.CommonType(sqlTypes[column], value.Operand.Type)
+				}
+			}
 			if types[column] == TypeNull {
 				types[column] = valueType
 			} else if types[column] != valueType {
@@ -171,6 +179,9 @@ func (r *setSQLValuesRunner) prepare(expr *sqlast.SetExpr) error {
 			r.schema[column].Type = TypeAny
 		} else {
 			r.schema[column].Type = types[column]
+			if sqlTypes[column].IsNumeric() {
+				r.schema[column].Representation = numericRepresentation(sqlTypes[column])
+			}
 		}
 	}
 	r.cursor.outputs = expr.Columns

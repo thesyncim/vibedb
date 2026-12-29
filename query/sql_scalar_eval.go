@@ -405,6 +405,10 @@ func evalInt64Binary(op sqlast.ScalarOp, a, b int64) (int64, bool) {
 		return checkedSubInt64(a, b)
 	case sqlast.ScalarMultiply:
 		return checkedMulInt64(a, b)
+	case sqlast.ScalarShiftLeft:
+		return evalIntShiftLeft(a, b, sqlast.SQLTypeInt8), true
+	case sqlast.ScalarShiftRight:
+		return evalIntShiftRight(a, b, sqlast.SQLTypeInt8), true
 	default:
 		return 0, false
 	}
@@ -456,6 +460,10 @@ func scalarOperationName(op sqlast.ScalarOp) string {
 		return "division"
 	case sqlast.ScalarModulo:
 		return "modulo"
+	case sqlast.ScalarShiftLeft:
+		return "bitwise shift left"
+	case sqlast.ScalarShiftRight:
+		return "bitwise shift right"
 	case sqlast.ScalarConcat:
 		return "concatenation"
 	case sqlast.ScalarSubscript:

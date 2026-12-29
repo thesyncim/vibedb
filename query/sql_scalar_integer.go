@@ -91,6 +91,10 @@ func (node *statementScalarNode) evalIntegerBinary(left, right scalar) (int64, e
 		if b != -1 {
 			v = a % b
 		}
+	case sqlast.ScalarShiftLeft:
+		return evalIntShiftLeft(a, b, node.sqlType), nil
+	case sqlast.ScalarShiftRight:
+		return evalIntShiftRight(a, b, node.sqlType), nil
 	default:
 		return 0, fmt.Errorf("query: invalid integer operation %d", node.op)
 	}
@@ -98,6 +102,55 @@ func (node *statementScalarNode) evalIntegerBinary(left, right scalar) (int64, e
 		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 	}
 	return node.checkIntegerRange(v)
+}
+
+func evalIntShiftLeft(a, b int64, t sqlast.SQLType) int64 {
+	switch t {
+	case sqlast.SQLTypeInt2:
+		if b < 0 || b >= 16 {
+			return 0
+		}
+		return int64(int16(uint16(a) << uint(b)))
+	case sqlast.SQLTypeInt4:
+		if b < 0 || b >= 32 {
+			return 0
+		}
+		return int64(int32(uint32(a) << uint(b)))
+	default:
+		if b < 0 || b >= 64 {
+			return 0
+		}
+		return int64(uint64(a) << uint(b))
+	}
+}
+
+func evalIntShiftRight(a, b int64, t sqlast.SQLType) int64 {
+	switch t {
+	case sqlast.SQLTypeInt2:
+		if b < 0 {
+			return 0
+		}
+		if b >= 16 {
+			b = 15
+		}
+		return int64(int16(a) >> uint(b))
+	case sqlast.SQLTypeInt4:
+		if b < 0 {
+			return 0
+		}
+		if b >= 32 {
+			b = 31
+		}
+		return int64(int32(a) >> uint(b))
+	default:
+		if b < 0 {
+			return 0
+		}
+		if b >= 64 {
+			b = 63
+		}
+		return a >> uint(b)
+	}
 }
 
 // evalIntegerNegate is unary minus/plus over a bounded integer type.

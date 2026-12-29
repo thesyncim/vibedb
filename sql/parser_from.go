@@ -368,6 +368,9 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		ref.Kind = RelationCTE
 		ref.Query = definition.Query
 	}
+	if err := p.parseTableColumnAliases(&ref); err != nil {
+		return ref, err
+	}
 	return ref, p.rejectDuplicateRangeAlias(ref)
 }
 

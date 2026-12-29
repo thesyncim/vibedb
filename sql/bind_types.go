@@ -928,6 +928,12 @@ func ScalarType(e *ScalarExpr) SQLType {
 			// Every || this dialect resolves is text || text or
 			// anynonarray || text, both of which return text.
 			return SQLTypeText
+		case ScalarShiftLeft, ScalarShiftRight:
+			l := ScalarType(e.Left)
+			if l.IsInteger() {
+				return l
+			}
+			return SQLTypeInt8
 		case ScalarDistinct, ScalarNotDistinct:
 			return SQLTypeBool
 		}
@@ -975,6 +981,9 @@ func funcType(name string) SQLType {
 
 // OperandType is the static type of a literal operand.
 func OperandType(v Operand) SQLType {
+	if v.Type != SQLTypeUnknown {
+		return v.Type
+	}
 	switch v.Kind {
 	case OperandNumber:
 		return NumberLiteralType(v.Text)
