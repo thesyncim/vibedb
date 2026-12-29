@@ -275,7 +275,7 @@ func (d *database) addUniqueConstraintLockedContext(
 		return err
 	}
 	idxName, paths := idx.Name, idx.Paths
-	if err := d.clusterRoutingState().validateUniqueIndexLocality(tableName, idxName, paths); err != nil {
+	if err := d.clusterRoutingState().ValidateUniqueIndexLocality(tableName, idxName, paths); err != nil {
 		return err
 	}
 	def := query.IndexDefinition{

@@ -1,6 +1,4 @@
-//go:build !norepl
-
-package driver
+package repldriver
 
 import (
 	"errors"
@@ -17,59 +15,59 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-// Ensure clusterKeyspaceWidth stays equal to distribution.KeyspaceWidth.
+// Ensure ClusterKeyspaceWidth stays equal to distribution.KeyspaceWidth.
 const (
-	_ uint = clusterKeyspaceWidth - distribution.KeyspaceWidth
-	_ uint = distribution.KeyspaceWidth - clusterKeyspaceWidth
+	_ uint = ClusterKeyspaceWidth - distribution.KeyspaceWidth
+	_ uint = distribution.KeyspaceWidth - ClusterKeyspaceWidth
 )
 
-// placementBinding is the runtime routing context for one placed table: its
+// PlacementBinding is the runtime routing context for one placed table: its
 // static placement, the distribution spec, the mapper and manifest that route
 // the distribution, the admission policy, and the compiled shard-key pointers
 // that extract post-coercion values from a document. It is immutable after
 // construction and safe to share; each execution supplies its own Router.
-type placementBinding struct {
-	placement distribution.TablePlacement
-	spec      distribution.DistributionSpec
-	mapper    distribution.Mapper
-	native    *distribution.NativeMapper
-	manifest  *distribution.Manifest
-	policy    distribution.RoutePolicy
-	pointers  []vibejson.CompiledPointer
+type PlacementBinding struct {
+	Placement distribution.TablePlacement
+	Spec      distribution.DistributionSpec
+	Mapper    distribution.Mapper
+	Native    *distribution.NativeMapper
+	Manifest  *distribution.Manifest
+	Policy    distribution.RoutePolicy
+	Pointers  []vibejson.CompiledPointer
 }
 
-// newPlacementBinding assembles the runtime binding for table from a validated
+// NewPlacementBinding assembles the runtime binding for table from a validated
 // cluster configuration, reporting false when the table is unplaced. It compiles
 // one shard-key pointer per placement column and selects the frozen native
 // mapper for the distribution's arity. The zero-value RoutePolicy is fail-closed
 // (targeted routes only), the correct default for current single-shard writes.
-func newPlacementBinding(cfg distribution.ClusterConfig, table string) (placementBinding, bool, error) {
+func NewPlacementBinding(cfg distribution.ClusterConfig, table string) (PlacementBinding, bool, error) {
 	placement, ok := cfg.Placement(table)
 	if !ok {
-		return placementBinding{}, false, nil
+		return PlacementBinding{}, false, nil
 	}
 	spec, ok := cfg.Spec(placement.Distribution)
 	if !ok {
-		return placementBinding{}, false, fmt.Errorf(
+		return PlacementBinding{}, false, fmt.Errorf(
 			"vibedb: table %q references unknown distribution %q", table, placement.Distribution)
 	}
 	manifest, ok := cfg.Manifest(placement.Distribution)
 	if !ok {
-		return placementBinding{}, false, fmt.Errorf(
+		return PlacementBinding{}, false, fmt.Errorf(
 			"vibedb: distribution %q has no manifest", placement.Distribution)
 	}
 	if spec.MapperVersion != distribution.NativeMapperVersion {
-		return placementBinding{}, false, fmt.Errorf(
+		return PlacementBinding{}, false, fmt.Errorf(
 			"vibedb: distribution %q requires unsupported mapper version %d",
 			placement.Distribution, spec.MapperVersion)
 	}
 	if spec.Arity < 1 || spec.Arity > distribution.KeyspaceWidth {
-		return placementBinding{}, false, fmt.Errorf(
+		return PlacementBinding{}, false, fmt.Errorf(
 			"vibedb: distribution %q has arity %d outside 1..%d",
 			placement.Distribution, spec.Arity, distribution.KeyspaceWidth)
 	}
 	if len(placement.Columns) != spec.Arity {
-		return placementBinding{}, false, fmt.Errorf(
+		return PlacementBinding{}, false, fmt.Errorf(
 			"vibedb: table %q lists %d shard-key columns but distribution %q has arity %d",
 			table, len(placement.Columns), placement.Distribution, spec.Arity)
 	}
@@ -77,30 +75,28 @@ func newPlacementBinding(cfg distribution.ClusterConfig, table string) (placemen
 	for i, col := range placement.Columns {
 		p, err := vibejson.CompilePointer(col)
 		if err != nil {
-			return placementBinding{}, false, fmt.Errorf("vibedb: compile shard-key path %q: %w", col, err)
+			return PlacementBinding{}, false, fmt.Errorf("vibedb: compile shard-key path %q: %w", col, err)
 		}
 		pointers[i] = p
 	}
 	native := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	return placementBinding{
-		placement: placement,
-		spec:      spec,
-		mapper:    native,
-		native:    native,
-		manifest:  manifest,
-		pointers:  pointers,
+	return PlacementBinding{
+		Placement: placement,
+		Spec:      spec,
+		Mapper:    native,
+		Native:    native,
+		Manifest:  manifest,
+		Pointers:  pointers,
 	}, true, nil
 }
 
-// validateShardKeyLocality enforces the uniqueness-locality invariant for a
+// ValidateShardKeyLocality enforces the uniqueness-locality invariant for a
 // placed table: every primary or local unique key must contain every shard-key
-// column, so per-shard uniqueness remains global uniqueness. This helper checks
-// the single-path primary key; CREATE UNIQUE INDEX and open-time validation use
-// keyContainsShardColumns for their compound paths. Pointer spellings are
-// compared directly, matching the driver's column identity. It returns
+// column, so per-shard uniqueness remains global uniqueness. Pointer spellings
+// are compared directly, matching the driver's column identity. It returns
 // ErrShardKeyNotLocal on violation, failing closed.
-func validateShardKeyLocality(table string, shardColumns, primaryKeys []string) error {
-	if keyContainsShardColumns(primaryKeys, shardColumns) {
+func ValidateShardKeyLocality(table string, shardColumns, primaryKeys []string) error {
+	if KeyContainsShardColumns(primaryKeys, shardColumns) {
 		return nil
 	}
 	return fmt.Errorf(
@@ -108,9 +104,9 @@ func validateShardKeyLocality(table string, shardColumns, primaryKeys []string) 
 		ErrShardKeyNotLocal, table, primaryKeys, shardColumns)
 }
 
-// keyContainsShardColumns reports whether every shard-key column appears in the
+// KeyContainsShardColumns reports whether every shard-key column appears in the
 // unique key's column list, both as JSON-pointer spellings.
-func keyContainsShardColumns(keyColumns, shardColumns []string) bool {
+func KeyContainsShardColumns(keyColumns, shardColumns []string) bool {
 	for _, sc := range shardColumns {
 		found := false
 		for _, kc := range keyColumns {
@@ -126,13 +122,10 @@ func keyContainsShardColumns(keyColumns, shardColumns []string) bool {
 	return true
 }
 
-// constraintProgram discovers, once per placed statement shape, which WHERE
-// conjuncts bind each shard-key ordinal, so binding typed arguments yields
-// distribution.BoundConstraints without re-walking the SQL text. It is immutable
-// after compilation and safe to share across executions; the bound values and
-// the resulting route belong to one execution.
-type constraintProgram struct {
-	binding *placementBinding
+// BoundConstraintProgram pairs a PlacementBinding with its immutable
+// ConstraintProgram for single-table write routing.
+type BoundConstraintProgram struct {
+	binding *PlacementBinding
 	shared  *ConstraintProgram
 }
 
@@ -142,37 +135,27 @@ type constraintProgram struct {
 // Bind supplies typed parameters later and produces ordinal constraints without
 // reparsing SQL. The program borrows the parsed AST and remains valid for the
 // same lifetime as that AST.
-//
-// It is exported so the embedded cluster facade and distributed gateway share
-// one exact routing implementation rather than maintaining parity by convention.
 type ConstraintProgram struct {
 	slots   []predicateSlot
 	boolean *booleanConstraintProgram
 }
 
-// predicateSlot collects the narrowing predicates a WHERE tree places on one
-// shard-key ordinal.
 type predicateSlot struct {
 	constraints []shardConstraint
 }
 
-// shardConstraint is one discovered equality or membership predicate over a
-// shard-key ordinal. operands holds the equality operand or the IN alternatives;
-// unbindable marks a predicate whose value cannot be bound (a subquery-fed set),
-// which never narrows routing.
 type shardConstraint struct {
 	operands   []sqlast.Operand
 	unbindable bool
 }
 
-// compileConstraintProgram walks a WHERE tree once, matching each conjunct leaf
-// against binding's shard-key columns and recording the equality and membership
-// predicates per ordinal. It is the plan-time half of route-after-bind; Bind is
-// the per-execution half.
-func (binding *placementBinding) compileConstraintProgram(where *sqlast.Expr) *constraintProgram {
-	return &constraintProgram{
+// CompileBoundConstraintProgram walks a WHERE tree once, matching each conjunct
+// leaf against binding's shard-key columns and recording the equality and
+// membership predicates per ordinal.
+func (binding *PlacementBinding) CompileBoundConstraintProgram(where *sqlast.Expr) *BoundConstraintProgram {
+	return &BoundConstraintProgram{
 		binding: binding,
-		shared:  CompileConstraintProgram(binding.placement.Columns, where),
+		shared:  CompileConstraintProgram(binding.Placement.Columns, where),
 	}
 }
 
@@ -189,10 +172,6 @@ func CompileConstraintProgram(placementColumns []string, where *sqlast.Expr) *Co
 	return prog
 }
 
-// discover splits conjuncts and records the equality and membership predicates
-// each leaf places on a shard-key ordinal. Inequalities, ranges, negated IN, and
-// non-shard-key leaves are ignored: they never narrow a finite domain, so the
-// ordinal stays unknown and routing fails closed.
 func (p *ConstraintProgram) discover(where *sqlast.Expr, placementColumns []string) {
 	if containsRuntimeSQLPathComparison(where) {
 		return
@@ -256,9 +235,6 @@ func (p *ConstraintProgram) discoverResolved(where *sqlast.Expr, placementColumn
 	}
 }
 
-// matchColumn returns the shard-key ordinal a base-table path addresses. Only
-// the base table (source 0) carries the shard-key columns a single-table write
-// routes on.
 func matchPlacementColumn(path *sqlast.PathExpr, placementColumns []string) (int, bool) {
 	if path == nil || path.Source != 0 {
 		return 0, false
@@ -334,8 +310,6 @@ func (s *ConstraintBindScratch) Reserve(constraints, scalars int) {
 // BindInto converts the discovered predicates to distribution.BoundConstraints
 // for one set of typed arguments, writing into caller-owned scratch so
 // steady-state single-equality binds execute with zero heap allocations.
-// The returned BoundConstraints and any Scalar values backed by []byte args or
-// formatted numbers remain valid until scratch is reused or args are mutated.
 func (p *ConstraintProgram) BindInto(scratch *ConstraintBindScratch, args []any) (distribution.BoundConstraints, error) {
 	if scratch == nil {
 		return p.Bind(args)
@@ -351,9 +325,7 @@ func (p *ConstraintProgram) BindInto(scratch *ConstraintBindScratch, args []any)
 
 // BindAppend is like BindInto, but appends its BoundConstraints, Scalars, and
 // formatted numbers into scratch without overwriting slices returned by earlier
-// BindAppend calls on the same scratch. Callers can bind multiple independent
-// statements in one transaction against a single pooled scratch at zero
-// per-statement heap allocations, then call scratch.Reset() on return.
+// BindAppend calls on the same scratch.
 func (p *ConstraintProgram) BindAppend(scratch *ConstraintBindScratch, args []any) (distribution.BoundConstraints, error) {
 	if scratch == nil {
 		return p.Bind(args)
@@ -455,10 +427,7 @@ func (p *ConstraintProgram) bindSlotsInto(
 }
 
 // Bind converts the discovered predicates to distribution.BoundConstraints for
-// one set of typed arguments. An ordinal with no narrowing predicate is
-// DomainUnknown; intersecting predicates that contradict yield DomainEmpty; and
-// a value that cannot be bound to a placement scalar preserves DomainUnknown, so
-// routing is never narrowed by a value it cannot canonically encode.
+// one set of typed arguments.
 func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, error) {
 	if p.boolean != nil {
 		return p.boolean.bind(args)
@@ -469,26 +438,23 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 	return p.bindSlotsInto(cons, args, scratch, false)
 }
 
-func (p *constraintProgram) Bind(args []any) (distribution.BoundConstraints, error) {
+// Bind binds args against the underlying ConstraintProgram.
+func (p *BoundConstraintProgram) Bind(args []any) (distribution.BoundConstraints, error) {
 	return p.shared.Bind(args)
 }
 
 // Route binds args and resolves the placed statement to an immutable route using
 // the caller-owned router. It is the route-after-bind entry point.
-func (p *constraintProgram) Route(router *distribution.Router, args []any) (distribution.Route, error) {
+func (p *BoundConstraintProgram) Route(router *distribution.Router, args []any) (distribution.Route, error) {
 	scratch := constraintBindScratchPool.Get()
 	defer constraintBindScratchPool.Put(scratch)
 	cons, err := p.shared.BindInto(scratch, args)
 	if err != nil {
 		return distribution.Route{}, err
 	}
-	return router.Route(cons, p.binding.mapper, p.binding.manifest, p.binding.policy)
+	return router.Route(cons, p.binding.Mapper, p.binding.Manifest, p.binding.Policy)
 }
 
-// bindOperandScalars converts a predicate's operands to placement scalars,
-// skipping SQL NULLs, appending into dst. It reports unbindable when any non-null
-// operand resolves to a value outside the closed String/Number placement set, so
-// a predicate carrying such a value never narrows routing.
 func bindOperandScalars(operands []sqlast.Operand, args []any, dst []distribution.Scalar) ([]distribution.Scalar, bool, error) {
 	return bindOperandScalarsScratch(operands, args, dst, nil, false)
 }
@@ -520,12 +486,6 @@ func bindOperandScalarsScratch(
 	return dst, false, nil
 }
 
-// scalarFromValue converts a coerced operand or document value to a placement
-// scalar. It reports ok=false for a value outside the closed String/Number
-// placement set (for example a bool). Numbers keep their exact spelling and
-// native numeric parameters are rendered exactly as the primary-key path renders
-// them, so a constant and a parameter carrying the same value canonicalize to
-// one routing identity.
 func scalarFromValue(value any) (distribution.Scalar, bool, error) {
 	return scalarFromValueScratch(value, nil, false)
 }
@@ -624,7 +584,6 @@ func formatFloatNumberScalar(v float64, numBuf *[]byte) (distribution.Scalar, bo
 	return numberScalar(byteview.String((*numBuf)[start:]))
 }
 
-// numberScalar builds a Number scalar from a JSON number spelling.
 func numberScalar(spelling string) (distribution.Scalar, bool, error) {
 	s, err := distribution.NewNumber(spelling)
 	if err != nil {
@@ -633,24 +592,22 @@ func numberScalar(spelling string) (distribution.Scalar, bool, error) {
 	return s, true, nil
 }
 
-// documentShardKey extracts the post-coercion shard-key scalars from a built
-// insert or replacement document, one per placement column, using the same
-// compiled-pointer + GetRaw path documentKey uses for the primary key. A
-// missing, null, or non-scalar shard-key value is a routing error.
-func documentShardKey(
+// DocumentShardKey extracts the post-coercion shard-key scalars from a built
+// insert or replacement document, one per placement column.
+func DocumentShardKey(
 	document []byte,
-	binding *placementBinding,
+	binding *PlacementBinding,
 	dst []distribution.Scalar,
 	textScratch []byte,
 ) ([]distribution.Scalar, []byte, error) {
 	dst = dst[:0]
 	textScratch = textScratch[:0]
-	for i, ptr := range binding.pointers {
+	for i, ptr := range binding.Pointers {
 		value, found, err := ptr.GetRaw(document)
 		if err != nil {
 			return dst, textScratch, fmt.Errorf("vibedb: invalid JSON document: %w", err)
 		}
-		column := binding.placement.Columns[i]
+		column := binding.Placement.Columns[i]
 		if !found || value.IsNull() {
 			return dst, textScratch, rowkey.NotNull(column, found)
 		}
@@ -660,10 +617,6 @@ func documentShardKey(
 				dst = append(dst, distribution.NewString(byteview.String(text)))
 				break
 			}
-			// The first escaped component reserves the whole document length. The
-			// sum of all decoded shard-key strings cannot exceed their source JSON,
-			// so later components cannot reallocate and invalidate Scalars already
-			// aliasing this caller-owned scratch.
 			if cap(textScratch) < len(document) {
 				textScratch = make([]byte, 0, len(document))
 			}
@@ -700,20 +653,19 @@ func documentShardKey(
 	return dst, textScratch, nil
 }
 
-// routeShardKey routes one full shard key (one scalar per placement column) to
-// its fenced leader target. A full native key resolves to one keyspace point,
-// so this path bypasses relation-style destination slices entirely.
-func (binding *placementBinding) routeShardKey(key []distribution.Scalar) (distribution.Target, error) {
-	if binding == nil || binding.native == nil || binding.manifest == nil {
+// RouteShardKey routes one full shard key (one scalar per placement column) to
+// its fenced leader target.
+func (binding *PlacementBinding) RouteShardKey(key []distribution.Scalar) (distribution.Target, error) {
+	if binding == nil || binding.Native == nil || binding.Manifest == nil {
 		return distribution.Target{}, errors.New(
 			"vibedb: incomplete placed-table routing binding",
 		)
 	}
-	point, err := binding.native.PointFor(key)
+	point, err := binding.Native.PointFor(key)
 	if err != nil {
 		return distribution.Target{}, err
 	}
-	target, ok := binding.manifest.ResolvePointTarget(point)
+	target, ok := binding.Manifest.ResolvePointTarget(point)
 	if !ok {
 		return distribution.Target{}, fmt.Errorf(
 			"%w: full shard key maps outside the active manifest",
@@ -723,39 +675,43 @@ func (binding *placementBinding) routeShardKey(key []distribution.Scalar) (distr
 	return target, nil
 }
 
-type insertPreflightState struct {
-	key    [distribution.KeyspaceWidth]distribution.Scalar
-	text   []byte
-	target distribution.Target
-	set    bool
+// InsertPreflightState tracks the fenced leader target across rows of a
+// placed INSERT batch with zero heap allocations on the warm path.
+type InsertPreflightState struct {
+	Key    [distribution.KeyspaceWidth]distribution.Scalar
+	Text   []byte
+	Target distribution.Target
+	Set    bool
 }
 
-func (s *insertPreflightState) add(
-	binding *placementBinding,
+// Add routes document for row and fails closed if it targets a different shard
+// or fencing epoch than row 0.
+func (s *InsertPreflightState) Add(
+	binding *PlacementBinding,
 	document []byte,
 	row int,
 ) error {
-	key, text, err := documentShardKey(
-		document, binding, s.key[:0], s.text,
+	key, text, err := DocumentShardKey(
+		document, binding, s.Key[:0], s.Text,
 	)
-	s.text = text
+	s.Text = text
 	if err != nil {
 		return err
 	}
-	target, err := binding.routeShardKey(key)
+	target, err := binding.RouteShardKey(key)
 	if err != nil {
 		return err
 	}
-	if !s.set {
-		s.target = target
-		s.set = true
+	if !s.Set {
+		s.Target = target
+		s.Set = true
 		return nil
 	}
-	if target.Shard != s.target.Shard ||
-		target.AllocationGeneration != s.target.AllocationGeneration ||
-		target.Endpoint != s.target.Endpoint ||
-		target.OwnershipEpoch != s.target.OwnershipEpoch ||
-		target.Role != s.target.Role {
+	if target.Shard != s.Target.Shard ||
+		target.AllocationGeneration != s.Target.AllocationGeneration ||
+		target.Endpoint != s.Target.Endpoint ||
+		target.OwnershipEpoch != s.Target.OwnershipEpoch ||
+		target.Role != s.Target.Role {
 		return fmt.Errorf(
 			"%w: row %d routes to a different shard than row 0",
 			ErrCrossShardWrite, row,
@@ -764,33 +720,29 @@ func (s *insertPreflightState) add(
 	return nil
 }
 
-// insertPreflight routes every row of an insert to its physical shard, mapping
-// all rows before any dispatch, and returns the single target route. Rows that
-// do not all resolve to the same one shard return ErrCrossShardWrite; no row is
-// dispatched, matching the current single-target-shard rule.
-func (binding *placementBinding) insertPreflight(documents [][]byte) (distribution.Route, error) {
-	var state insertPreflightState
+// InsertPreflight routes every row of an insert to its physical shard, mapping
+// all rows before any dispatch, and returns the single target route.
+func (binding *PlacementBinding) InsertPreflight(documents [][]byte) (distribution.Route, error) {
+	var state InsertPreflightState
 	for idx, document := range documents {
-		if err := state.add(binding, document, idx); err != nil {
+		if err := state.Add(binding, document, idx); err != nil {
 			return distribution.Route{}, err
 		}
 	}
-	if !state.set {
+	if !state.Set {
 		return distribution.Route{Kind: distribution.RouteEmpty}, nil
 	}
 	return distribution.Route{
 		Kind:           distribution.RouteSingle,
-		Distribution:   binding.manifest.Distribution(),
-		RoutingVersion: binding.manifest.Version(),
-		Targets:        []distribution.Target{state.target},
+		Distribution:   binding.Manifest.Distribution(),
+		RoutingVersion: binding.Manifest.Version(),
+		Targets:        []distribution.Target{state.Target},
 	}, nil
 }
 
-// singleShardRoute binds a placed update or delete predicate and requires it to
-// resolve to exactly one physical shard. A RouteEmpty (no
-// matching rows) is accepted as a no-op. An unknown, targeted multi-shard, or
-// scatter route returns ErrScatterWrite before any dispatch.
-func (prog *constraintProgram) singleShardRoute(router *distribution.Router, args []any) (distribution.Route, error) {
+// SingleShardRoute binds a placed update or delete predicate and requires it to
+// resolve to exactly one physical shard.
+func (prog *BoundConstraintProgram) SingleShardRoute(router *distribution.Router, args []any) (distribution.Route, error) {
 	route, err := prog.Route(router, args)
 	if err != nil {
 		if errors.Is(err, distribution.ErrScatterRejected) {
@@ -808,16 +760,16 @@ func (prog *constraintProgram) singleShardRoute(router *distribution.Router, arg
 	}
 }
 
-// checkShardKeyImmutable verifies a whole-document UPDATE's replacement routes to
-// the same shard the update targets, so the replacement cannot move a row across
-// shards. It is a no-op when the update matched no rows. A replacement whose
-// shard-key columns route elsewhere returns ErrShardKeyImmutable.
-func (binding *placementBinding) checkShardKeyImmutable(router *distribution.Router, target distribution.Route, replacement []byte) error {
-	_, err := binding.checkShardKeyImmutableInto(router, target, replacement, nil)
+// CheckShardKeyImmutable verifies a whole-document UPDATE's replacement routes
+// to the same shard the update targets.
+func (binding *PlacementBinding) CheckShardKeyImmutable(router *distribution.Router, target distribution.Route, replacement []byte) error {
+	_, err := binding.CheckShardKeyImmutableInto(router, target, replacement, nil)
 	return err
 }
 
-func (binding *placementBinding) checkShardKeyImmutableInto(
+// CheckShardKeyImmutableInto is CheckShardKeyImmutable with caller-owned text
+// scratch.
+func (binding *PlacementBinding) CheckShardKeyImmutableInto(
 	router *distribution.Router,
 	target distribution.Route,
 	replacement []byte,
@@ -827,13 +779,13 @@ func (binding *placementBinding) checkShardKeyImmutableInto(
 		return textScratch, nil
 	}
 	var scratch [distribution.KeyspaceWidth]distribution.Scalar
-	key, textScratch, err := documentShardKey(
+	key, textScratch, err := DocumentShardKey(
 		replacement, binding, scratch[:0], textScratch,
 	)
 	if err != nil {
 		return textScratch, err
 	}
-	routed, err := binding.routeShardKey(key)
+	routed, err := binding.RouteShardKey(key)
 	if err != nil {
 		return textScratch, err
 	}
@@ -848,8 +800,8 @@ func (binding *placementBinding) checkShardKeyImmutableInto(
 	return textScratch, nil
 }
 
-// sameShardSet reports whether two routes select the same physical shards.
-func sameShardSet(a, b distribution.Route) bool {
+// SameShardSet reports whether two routes select the same physical shards.
+func SameShardSet(a, b distribution.Route) bool {
 	if len(a.Targets) != len(b.Targets) {
 		return false
 	}

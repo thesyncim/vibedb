@@ -5,11 +5,103 @@ package driver
 import (
 	stdsql "database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	vibejson "github.com/thesyncim/vibejson"
 )
+
+// fullManifest builds a single-shard manifest covering the whole keyspace.
+func fullManifest(t *testing.T) *distribution.Manifest {
+	t.Helper()
+	m, err := distribution.NewManifest("d", 1, []distribution.Shard{{
+		ID:                   "s0",
+		AllocationGeneration: 1,
+		Range:                distribution.KeyRange{Start: distribution.KeyspacePoint{}, End: distribution.KeyspaceEnd{Max: true}},
+		Leaders:              []distribution.EndpointID{"e0"},
+	}})
+	if err != nil {
+		t.Fatalf("NewManifest full: %v", err)
+	}
+	return m
+}
+
+// newTestBinding builds a placementBinding over columns routed by manifest.
+func newTestBinding(t *testing.T, columns []string, manifest *distribution.Manifest) *placementBinding {
+	t.Helper()
+	pointers := make([]vibejson.CompiledPointer, len(columns))
+	for i, col := range columns {
+		p, err := vibejson.CompilePointer(col)
+		if err != nil {
+			t.Fatalf("CompilePointer(%q): %v", col, err)
+		}
+		pointers[i] = p
+	}
+	native := distribution.NewNativeMapper(len(columns))
+	return &placementBinding{
+		Placement: distribution.TablePlacement{Table: "t", Distribution: "d", Columns: columns},
+		Spec:      distribution.DistributionSpec{Name: "d", Arity: len(columns), MapperVersion: distribution.NativeMapperVersion},
+		Mapper:    native,
+		Native:    native,
+		Manifest:  manifest,
+		Pointers:  pointers,
+	}
+}
+
+func doc(t *testing.T, value string) []byte {
+	t.Helper()
+	return []byte(fmt.Sprintf(`{"tenant_id":%s}`, strconv.Quote(value)))
+}
+
+// twoShardFixture builds a binding whose two-shard manifest boundary is derived
+// from the reference mapper's own routed points.
+func twoShardFixture(t *testing.T) (binding *placementBinding, router *distribution.Router, same, diff [2]string) {
+	t.Helper()
+	mapper := distribution.NewNativeMapper(1)
+	type valuePoint struct {
+		value string
+		point distribution.KeyspacePoint
+	}
+	points := make([]valuePoint, 0, 64)
+	for i := 0; i < 64; i++ {
+		v := fmt.Sprintf("tenant-%d", i)
+		p, err := mapper.PointFor([]distribution.Scalar{distribution.NewString(v)})
+		if err != nil {
+			t.Fatalf("PointFor(%q): %v", v, err)
+		}
+		points = append(points, valuePoint{v, p})
+	}
+	sort.Slice(points, func(i, j int) bool {
+		return distribution.ComparePoints(points[i].point, points[j].point) < 0
+	})
+	mid := -1
+	for k := len(points) / 2; k < len(points); k++ {
+		if distribution.ComparePoints(points[k-1].point, points[k].point) < 0 {
+			mid = k
+			break
+		}
+	}
+	if mid < 2 {
+		t.Fatalf("probe values did not yield a usable shard boundary")
+	}
+	boundary := points[mid].point
+	manifest, err := distribution.NewManifest("d", 1, []distribution.Shard{
+		{ID: "s0", AllocationGeneration: 1, Range: distribution.KeyRange{Start: distribution.KeyspacePoint{}, End: distribution.KeyspaceEnd{Point: boundary}}, Leaders: []distribution.EndpointID{"e0"}},
+		{ID: "s1", AllocationGeneration: 2, Range: distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}, Leaders: []distribution.EndpointID{"e1"}},
+	})
+	if err != nil {
+		t.Fatalf("NewManifest two-shard: %v", err)
+	}
+	binding = newTestBinding(t, []string{"/tenant_id"}, manifest)
+	router = distribution.NewRouter()
+	same = [2]string{points[0].value, points[1].value}
+	diff = [2]string{points[0].value, points[mid].value}
+	return binding, router, same, diff
+}
 
 // oneShardConfig builds a degenerate single-shard cluster configuration placing
 // table on the given shard-key columns over the whole-keyspace manifest.

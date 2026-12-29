@@ -100,7 +100,7 @@ func (d *database) prepareCreateIndexLocked(
 		return definition, nil, false, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
 	if definition.Unique {
-		if err := d.clusterRoutingState().validateUniqueIndexLocality(
+		if err := d.clusterRoutingState().ValidateUniqueIndexLocality(
 			definition.Table, definition.Definition.Name,
 			definition.Definition.Paths,
 		); err != nil {

@@ -2,51 +2,10 @@
 
 package driver
 
-import (
-	"fmt"
+import "github.com/thesyncim/vibedb/internal/repldriver"
 
-	"github.com/thesyncim/vibedb/internal/clusterversion"
-)
-
-var catalogFormatMigrations = func() *clusterversion.FormatMigrationRegistry[*catalogFile] {
-	var reg clusterversion.FormatMigrationRegistry[*catalogFile]
-	// V1_0 -> V1_1: normalize optional top-level metadata maps introduced in
-	// v1.1 and preserve backward-compatible schema metadata without rewriting
-	// replicated canonical images.
-	if err := reg.Register(clusterversion.FormatV1_0, clusterversion.FormatV1_1, func(c *catalogFile) error {
-		c.ensureObjectMaps()
-		// Standalone catalogs record the upgraded format_version explicitly;
-		// replicated shard catalogs keep empty format_version if originally
-		// unversioned so canonical shard image digests stay byte-identical.
-		if !c.hasReplicatedShardStore() && !c.hasShardStore() {
-			c.FormatVersion = clusterversion.FormatV1_1.String()
-		}
-		return nil
-	}); err != nil {
-		panic("driver: register catalog format migration: " + err.Error())
-	}
-	return &reg
-}()
-
-// migrateFormatOnOpen validates c.FormatVersion against
-// [clusterversion.MinReadableFormatVersion, clusterversion.CurrentFormatVersion]
-// and applies registered monotonic forward migrations in memory.
-// Legacy catalogs without format_version are treated as FormatV1_0.
+// migrateFormatOnOpen delegates catalog format validation and forward
+// migrations to internal/repldriver via the CatalogHost interface.
 func (c *catalogFile) migrateFormatOnOpen() (int, error) {
-	if c == nil {
-		return 0, fmt.Errorf("vibedb: nil catalog")
-	}
-	ver := clusterversion.FormatV1_0
-	if c.FormatVersion != "" {
-		parsed, err := clusterversion.ParseVersion(c.FormatVersion)
-		if err != nil {
-			return 0, fmt.Errorf("invalid catalog format_version %q: %w", c.FormatVersion, err)
-		}
-		ver = parsed
-	}
-	if err := clusterversion.CheckFormatReadable(ver); err != nil {
-		return 0, err
-	}
-	_, steps, err := catalogFormatMigrations.Migrate(c, ver, clusterversion.CurrentFormatVersion)
-	return steps, err
+	return repldriver.MigrateCatalogFormatOnOpen(c.replCatalogHost())
 }

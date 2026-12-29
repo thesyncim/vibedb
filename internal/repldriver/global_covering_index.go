@@ -1,14 +1,10 @@
-package driver
+package repldriver
 
 import (
 	"slices"
 
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
-
-// clusterKeyspaceWidth matches distribution.KeyspaceWidth (verified at compile
-// time in !norepl builds) without importing distribution in untagged core.
-const clusterKeyspaceWidth = 8
 
 // A non-unique CREATE INDEX with INCLUDE on the cluster endpoint is a global
 // covering index. Its hidden relation is placed by the index key, and each
@@ -33,5 +29,5 @@ func CoveringIndexLocator(primaryKeys, include []string) ([]string, bool) {
 			out = append(out, path)
 		}
 	}
-	return out, len(out) >= 1 && len(out) <= clusterKeyspaceWidth
+	return out, len(out) >= 1 && len(out) <= ClusterKeyspaceWidth
 }

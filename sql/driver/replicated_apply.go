@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
@@ -36,7 +37,7 @@ const (
 
 var (
 	ErrReplicatedApplyUninitialized = errors.New("vibedb: replicated apply is not initialized")
-	ErrReplicatedApplyMismatch      = errors.New("vibedb: replicated apply profile mismatch")
+	ErrReplicatedApplyMismatch      = repldriver.ErrReplicatedApplyMismatch
 	ErrReplicatedApplyBusy          = errors.New("vibedb: replicated apply already has an owner")
 	ErrReplicatedApplyClosed        = errors.New("vibedb: replicated apply is closed")
 	ErrReplicatedApplyBasePending   = errors.New("vibedb: replicated child snapshot base is not installed")

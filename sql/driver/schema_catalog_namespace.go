@@ -170,7 +170,7 @@ func activateReplicatedSchemaNamespace(
 		if err != nil || !os.SameFile(info, move.info) {
 			return errors.Join(ErrReplicatedSchemaCatalogImage, err, file.Close())
 		}
-		if err := openOptions.lockWriter(file); err != nil {
+		if err := lockReplicatedWriter(openOptions, file); err != nil {
 			return errors.Join(err, file.Close())
 		}
 		locked = append(locked, file)

@@ -334,9 +334,9 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 
 func TestPlacedInsertStreamingRoutingIsAtomicAndZeroAllocation(t *testing.T) {
 	binding, router, same, diff := twoShardFixture(t)
-	native := distribution.NewNativeMapperWithBucketBits(binding.spec.Arity, binding.spec.EffectiveBucketBits())
-	binding.mapper = native
-	binding.native = native
+	native := distribution.NewNativeMapperWithBucketBits(binding.Spec.Arity, binding.Spec.EffectiveBucketBits())
+	binding.Mapper = native
+	binding.Native = native
 	sameDocs := [][]byte{doc(t, same[0]), doc(t, same[1])}
 	seeds := []seedDocument{
 		{key: "a", document: sameDocs[0]},
@@ -434,18 +434,18 @@ func TestPlacedInsertStreamingRoutingIsAtomicAndZeroAllocation(t *testing.T) {
 
 func TestDocumentShardKeyCompositeEscapesKeepStableScratchAliases(t *testing.T) {
 	binding := publicationRoutingBinding(t)
-	binding.placement.Columns = []string{"/first", "/second"}
-	binding.spec.Arity = 2
-	binding.pointers = make([]vibejson.CompiledPointer, 2)
-	for i, pointer := range binding.placement.Columns {
+	binding.Placement.Columns = []string{"/first", "/second"}
+	binding.Spec.Arity = 2
+	binding.Pointers = make([]vibejson.CompiledPointer, 2)
+	for i, pointer := range binding.Placement.Columns {
 		compiled, err := vibejson.CompilePointer(pointer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		binding.pointers[i] = compiled
+		binding.Pointers[i] = compiled
 	}
-	binding.native = distribution.NewNativeMapper(2)
-	binding.mapper = binding.native
+	binding.Native = distribution.NewNativeMapper(2)
+	binding.Mapper = binding.Native
 	document := []byte(`{"first":"alpha\u002dbeta","second":"gamma\u002ddelta"}`)
 	var scalarScratch [distribution.KeyspaceWidth]distribution.Scalar
 	key, text, err := documentShardKey(
@@ -454,11 +454,11 @@ func TestDocumentShardKeyCompositeEscapesKeepStableScratchAliases(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := binding.native.PointFor(key)
+	got, err := binding.Native.PointFor(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := binding.native.PointFor([]distribution.Scalar{
+	want, err := binding.Native.PointFor([]distribution.Scalar{
 		distribution.NewString("alpha-beta"),
 		distribution.NewString("gamma-delta"),
 	})
@@ -778,16 +778,16 @@ func publicationRoutingBinding(tb testing.TB) *placementBinding {
 	}
 	native := distribution.NewNativeMapper(1)
 	return &placementBinding{
-		placement: distribution.TablePlacement{
+		Placement: distribution.TablePlacement{
 			Table: "t", Distribution: "publication", Columns: []string{"/tenant_id"},
 		},
-		spec: distribution.DistributionSpec{
+		Spec: distribution.DistributionSpec{
 			Name: "publication", Arity: 1,
 			MapperVersion: distribution.NativeMapperVersion,
 		},
-		mapper:   native,
-		native:   native,
-		manifest: manifest,
-		pointers: []vibejson.CompiledPointer{pointer},
+		Mapper:   native,
+		Native:   native,
+		Manifest: manifest,
+		Pointers: []vibejson.CompiledPointer{pointer},
 	}
 }

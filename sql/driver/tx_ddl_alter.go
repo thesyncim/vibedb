@@ -336,7 +336,7 @@ func (op *alterTableOp) addConstraint() (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if err := op.db.clusterRoutingState().validateUniqueIndexLocality(op.def.Table, idx.Name, idx.Paths); err != nil {
+		if err := op.db.clusterRoutingState().ValidateUniqueIndexLocality(op.def.Table, idx.Name, idx.Paths); err != nil {
 			return false, err
 		}
 		if err := op.state.validateVisibleRowsUnique(idx); err != nil {

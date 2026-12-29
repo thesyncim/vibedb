@@ -30,6 +30,25 @@ type ClusterCodec interface {
 	ExtensionsSizeUpperBound(catalog CatalogHost) (int, error)
 }
 
+// IndexMetaView is the immutable read-only projection of a table index needed
+// by cluster schema validation and routing locality checks.
+type IndexMetaView struct {
+	Name   string
+	Paths  []string
+	Unique bool
+}
+
+// TableMetaHost exposes the narrow read-only table metadata boundary needed by
+// cluster routing, schema validation, and replication without leaking *tableMeta.
+type TableMetaHost interface {
+	PrimaryKeyPaths() []string
+	Indexes() []IndexMetaView
+	HasChecks() bool
+	HasTriggers() bool
+	IsColumnar() bool
+	ReplicatedDigest() [32]byte
+}
+
 // CatalogHost exposes the narrow catalog metadata and opaque extension slots
 // needed across the driver/cluster boundary without exposing catalogFile fields.
 type CatalogHost interface {

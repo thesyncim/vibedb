@@ -47,7 +47,7 @@ func openDatabaseWithShardStorePolicy(
 	if err != nil {
 		return nil, err
 	}
-	if err := shardPolicy.openOptions.lockWriter(lockFile); err != nil {
+	if err := lockReplicatedWriter(shardPolicy.openOptions, lockFile); err != nil {
 		_ = lockFile.Close()
 		return nil, fmt.Errorf("vibedb: lock SQL catalog %s: %w", absolute, err)
 	}
