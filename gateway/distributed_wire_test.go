@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 )
 
 func z9Manifest16(t testing.TB, dist distribution.DistributionName) *distribution.Manifest {

@@ -3,7 +3,7 @@ package query
 import (
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )

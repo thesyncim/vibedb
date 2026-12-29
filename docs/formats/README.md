@@ -144,7 +144,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `HLL1` | `0x314c4c48` | Streaming HyperLogLog++ 16K sketch | LE; trailing 4 B CRC32C | Test-only | [`query/streaming_sketches_impl_test.go`](../../query/streaming_sketches_impl_test.go) |
 | `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch | LE; trailing 4 B CRC32C | Test-only | [`query/streaming_sketches_impl_test.go`](../../query/streaming_sketches_impl_test.go) |
 | `SBF1` | `0x31464253` | SafeBound join cardinality upper-bound stats | LE; CRC32C validated | Live | [`query/safebound_stats.go`](../../query/safebound_stats.go) |
-| `VDBSTAT1` | `56 44 42 53 54 41 54 31` | Persisted `ANALYZE` statistics blob | LE; checksummed | Live | [`planner/analyze_wire.go`](../../planner/analyze_wire.go) |
+| `VDBSTAT1` | `56 44 42 53 54 41 54 31` | Persisted `ANALYZE` statistics blob | LE; checksummed | Live | [`vibedb-ext/planner/analyze_wire.go`](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze_wire.go) |
 | `VGRAPH01` | `56 47 52 41 50 48 30 31` | Property graph persistent format | LE; checksummed | Live | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go) |
 | `BFS1` | `0x31534642` | Graph traversal stream frame | LE; checksummed | Live | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) |
 | `VRNG0001` / `VRNGEND1` | ASCII 8 B | Range index persistent header/footer | LE; checksummed | Live | [`internal/rangeidx/persist.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/rangeidx/persist.go) |

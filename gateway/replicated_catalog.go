@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"slices"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 )
 
 // ServingReplicaCount is the only public data topology served by this native

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	queryplanner "github.com/thesyncim/vibedb/planner"
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 

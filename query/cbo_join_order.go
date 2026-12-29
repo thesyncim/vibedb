@@ -4,8 +4,8 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

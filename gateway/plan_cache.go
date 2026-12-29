@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 )
 
 // executorPlanCacheMax bounds the shared physical-plan cache. The cache is

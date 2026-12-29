@@ -3,7 +3,7 @@ package store
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 )
 
 func TestSnapshotAnalyzePinsRowsAndPreservesNumericEquality(t *testing.T) {
