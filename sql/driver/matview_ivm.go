@@ -3,9 +3,13 @@ package driver
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
+	"sync"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // MatViewIVMKind classifies whether a materialized view query can be maintained
@@ -135,13 +139,18 @@ func classifyIVMFromAndCols(stmt *sqlast.SelectStmt) MatViewIVMPlan {
 // materialized-view maintenance with an explicit fallback flag for unsupported
 // view shapes or invalidated state.
 type MatViewIVMTracker struct {
+	mu               sync.Mutex
 	name             string
 	query            string
 	plan             MatViewIVMPlan
+	outputs          []string
+	colKinds         []ivmOutColKind
 	needsFullRefresh bool
 	fallbackReason   string
 	deltasApplied    uint64
 	fullRefreshes    uint64
+	pendingLeft      *query.ZSet
+	pendingRight     *query.ZSet
 
 	filter  func(query.ZRow) bool
 	project func(query.ZRow) query.ZRow
@@ -181,8 +190,24 @@ func (t *MatViewIVMTracker) Close() {
 	if t == nil {
 		return
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.clearPendingLocked()
 	t.rows.Close()
 	t.join.Close()
+}
+
+func (t *MatViewIVMTracker) invalidateLocked(reason string) {
+	t.clearPendingLocked()
+	t.fullRefreshes++
+	t.needsFullRefresh = true
+	t.fallbackReason = reason
+}
+
+func (t *MatViewIVMTracker) invalidate(reason string) {
+	t.mu.Lock()
+	t.invalidateLocked(reason)
+	t.mu.Unlock()
 }
 
 // SetFilter configures an optional linear selection predicate for filter/project
@@ -204,8 +229,10 @@ func (t *MatViewIVMTracker) NeedsFullRefresh() bool {
 
 // MarkNeedsFullRefresh forces fallback to full refresh until state is reset.
 func (t *MatViewIVMTracker) MarkNeedsFullRefresh(reason string) {
+	t.mu.Lock()
 	t.needsFullRefresh = true
 	t.fallbackReason = reason
+	t.mu.Unlock()
 }
 
 // RefreshIncremental applies a single-table Z-Set delta to the view state.
@@ -359,4 +386,326 @@ func (t *MatViewIVMTracker) Stats() MatViewIVMStats {
 		st.LiveEntries = t.out.Len()
 	}
 	return st
+}
+
+type ivmOutColKind uint8
+
+const (
+	ivmOutInvalid ivmOutColKind = iota
+	ivmOutKey
+	ivmOutVal
+	ivmOutCountAll
+	ivmOutCountVal
+	ivmOutSum
+	ivmOutAvg
+	ivmOutMin
+	ivmOutMax
+	ivmOutLeftVal
+	ivmOutRightVal
+)
+
+func (t *MatViewIVMTracker) clearPendingLocked() {
+	if t.pendingLeft != nil {
+		t.pendingLeft.Close()
+		t.pendingLeft = nil
+	}
+	if t.pendingRight != nil {
+		t.pendingRight.Close()
+		t.pendingRight = nil
+	}
+}
+
+func classifyIVMOutputCols(kind MatViewIVMKind, querySQL string, outputs []string) []ivmOutColKind {
+	stmt, err := sqlast.Parse(querySQL)
+	if err != nil || len(stmt.Columns) != len(outputs) {
+		return nil
+	}
+	cols := make([]ivmOutColKind, len(stmt.Columns))
+	switch kind {
+	case MatViewIVMFilterProject:
+		if len(cols) != 2 || stmt.Columns[0].Scalar != nil || stmt.Columns[1].Scalar != nil ||
+			stmt.Columns[0].Path == nil || stmt.Columns[1].Path == nil {
+			return nil
+		}
+		return []ivmOutColKind{ivmOutKey, ivmOutVal}
+	case MatViewIVMGroupAgg:
+		for i := range stmt.Columns {
+			c := &stmt.Columns[i]
+			if c.Scalar != nil {
+				return nil
+			}
+			switch c.Agg {
+			case sqlast.AggNone:
+				if c.Path == nil {
+					return nil
+				}
+				cols[i] = ivmOutKey
+			case sqlast.AggCount:
+				if c.Path == nil {
+					cols[i] = ivmOutCountAll
+				} else {
+					cols[i] = ivmOutCountVal
+				}
+			case sqlast.AggSum:
+				cols[i] = ivmOutSum
+			case sqlast.AggAvg:
+				cols[i] = ivmOutAvg
+			case sqlast.AggMin:
+				cols[i] = ivmOutMin
+			case sqlast.AggMax:
+				cols[i] = ivmOutMax
+			default:
+				return nil
+			}
+		}
+		return cols
+	case MatViewIVMEquiJoin:
+		if len(cols) != 3 {
+			return nil
+		}
+		return []ivmOutColKind{ivmOutKey, ivmOutLeftVal, ivmOutRightVal}
+	default:
+		return nil
+	}
+}
+
+func (d *database) dropMatViewIVMLocked(name string) {
+	if tr, ok := d.matViewIVM[name]; ok {
+		delete(d.matViewIVM, name)
+		tr.Close()
+	}
+}
+
+func (d *database) closeAllMatViewIVMLocked() {
+	for name, tr := range d.matViewIVM {
+		tr.Close()
+		delete(d.matViewIVM, name)
+	}
+	d.matViewIVM = nil
+}
+
+// RegisterMatViewIVM registers an incremental DBSP tracker for materialized
+// view name and seeds it with base (nil for an empty starting state).
+// Unsupported view shapes remain registered with NeedsFullRefresh=true so
+// REFRESH MATERIALIZED VIEW seamlessly falls back to full refresh.
+func (c *conn) RegisterMatViewIVM(name string, base *query.ZSet) (*MatViewIVMTracker, error) {
+	d := c.db
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, fmt.Errorf("vibedb: database is closed")
+	}
+	tbl := d.tables.get(name)
+	if tbl == nil || !tbl.meta.isMaterializedView() {
+		return nil, fmt.Errorf("vibedb: %q is not a materialized view", name)
+	}
+	if prev, ok := d.matViewIVM[name]; ok {
+		prev.Close()
+	}
+	mv := tbl.meta.MaterializedView
+	tr := NewMatViewIVMTracker(name, mv.Query)
+	tr.outputs = slices.Clone(mv.Outputs)
+	tr.colKinds = classifyIVMOutputCols(tr.plan.Kind, mv.Query, tr.outputs)
+	if tr.SupportsIncremental() && base != nil {
+		tr.ResetIncrementalState(base)
+		tr.fullRefreshes = 0
+	}
+	if d.matViewIVM == nil {
+		d.matViewIVM = make(map[string]*MatViewIVMTracker)
+	}
+	d.matViewIVM[name] = tr
+	return tr, nil
+}
+
+// QueueMatViewIVMDelta stages a base-table Z-Set delta (and optional right
+// delta for equijoin views) to be applied on the next REFRESH MATERIALIZED VIEW.
+func (c *conn) QueueMatViewIVMDelta(name string, leftDelta, rightDelta *query.ZSet) error {
+	d := c.db
+	d.mu.RLock()
+	tr := d.matViewIVM[name]
+	d.mu.RUnlock()
+	if tr == nil {
+		return fmt.Errorf("vibedb: materialized view %q has no IVM tracker", name)
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if !tr.SupportsIncremental() || tr.needsFullRefresh {
+		return nil
+	}
+	if leftDelta != nil && leftDelta.Len() > 0 {
+		if tr.pendingLeft == nil {
+			tr.pendingLeft = leftDelta.Clone()
+		} else {
+			tr.pendingLeft.Merge(leftDelta)
+		}
+	}
+	if rightDelta != nil && rightDelta.Len() > 0 {
+		if tr.pendingRight == nil {
+			tr.pendingRight = rightDelta.Clone()
+		} else {
+			tr.pendingRight.Merge(rightDelta)
+		}
+	}
+	return nil
+}
+
+func (c *conn) tryBuildIncrementalMatView(
+	ctx context.Context,
+	tr *MatViewIVMTracker,
+	candidate *table,
+) (*matViewStore, bool, error) {
+	if tr == nil {
+		return nil, false, nil
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if !tr.SupportsIncremental() || tr.needsFullRefresh || len(tr.colKinds) == 0 ||
+		(tr.pendingLeft == nil && tr.pendingRight == nil) {
+		return nil, false, nil
+	}
+	var applied bool
+	if tr.plan.Kind == MatViewIVMEquiJoin {
+		applied, _ = tr.RefreshJoinIncremental(tr.pendingLeft, tr.pendingRight)
+	} else if tr.pendingRight == nil {
+		applied, _ = tr.RefreshIncremental(tr.pendingLeft)
+	}
+	tr.clearPendingLocked()
+	if !applied {
+		return nil, false, nil
+	}
+	docs, ok := encodeMatViewIVMDocs(tr)
+	if !ok {
+		tr.needsFullRefresh = true
+		tr.fallbackReason = "negative multiplicity or unsupported output encoding"
+		return nil, false, nil
+	}
+	b, err := c.writeMatViewDocs(ctx, candidate, docs)
+	if err != nil {
+		tr.needsFullRefresh = true
+		tr.fallbackReason = err.Error()
+		return nil, false, err
+	}
+	return b, true, nil
+}
+
+func appendIVMGroupField(dst []byte, kind ivmOutColKind, r query.DBSPGroupResult) []byte {
+	switch kind {
+	case ivmOutKey:
+		return strconv.AppendInt(dst, r.Key, 10)
+	case ivmOutCountAll:
+		return strconv.AppendInt(dst, r.CountAll, 10)
+	case ivmOutCountVal:
+		return strconv.AppendInt(dst, r.CountVal, 10)
+	case ivmOutSum:
+		return appendIVMIntOrNull(dst, r.Sum, r.CountVal == 0)
+	case ivmOutAvg:
+		if !r.HasAvg {
+			return append(dst, "null"...)
+		}
+		return strconv.AppendFloat(dst, r.Avg, 'g', -1, 64)
+	case ivmOutMin:
+		return appendIVMIntOrNull(dst, r.Min, !r.HasMinMax)
+	default:
+		return appendIVMIntOrNull(dst, r.Max, !r.HasMinMax)
+	}
+}
+
+func encodeMatViewIVMDocs(tr *MatViewIVMTracker) ([]seedDocument, bool) {
+	keyJSON := make([][]byte, len(tr.outputs))
+	for i, name := range tr.outputs {
+		keyJSON[i] = appendJSONString(nil, name)
+	}
+	var docs []seedDocument
+	var buf []byte
+	emitRow := func(weight int64, writeFields func([]byte) []byte) bool {
+		if weight < 0 {
+			return false
+		}
+		for range weight {
+			k := string(appendMatViewRowKey(nil, uint64(len(docs))))
+			buf = append(writeFields(append(buf[:0], '{')), '}')
+			docs = append(docs, seedDocument{key: k, document: append([]byte(nil), buf...)})
+		}
+		return true
+	}
+	appendKV := func(dst []byte, idx int, v int64, isNull bool) []byte {
+		if idx > 0 {
+			dst = append(dst, ',')
+		}
+		return appendIVMIntOrNull(append(append(dst, keyJSON[idx]...), ':'), v, isNull)
+	}
+	switch tr.plan.Kind {
+	case MatViewIVMFilterProject:
+		for _, e := range tr.rows.Entries() {
+			if !emitRow(e.Weight, func(dst []byte) []byte {
+				dst = appendKV(dst, 0, e.Row.Key, false)
+				return appendKV(dst, 1, e.Row.Val, e.Row.ValNull)
+			}) {
+				return nil, false
+			}
+		}
+	case MatViewIVMGroupAgg:
+		for _, r := range tr.agg.Results() {
+			if !emitRow(1, func(dst []byte) []byte {
+				for i, kind := range tr.colKinds {
+					if i > 0 {
+						dst = append(dst, ',')
+					}
+					dst = appendIVMGroupField(append(append(dst, keyJSON[i]...), ':'), kind, r)
+				}
+				return dst
+			}) {
+				return nil, false
+			}
+		}
+	case MatViewIVMEquiJoin:
+		for _, e := range tr.out.Entries() {
+			if !emitRow(e.Weight, func(dst []byte) []byte {
+				dst = appendKV(dst, 0, e.Row.Key, false)
+				dst = appendKV(dst, 1, e.Row.LeftVal, e.Row.LeftNull)
+				return appendKV(dst, 2, e.Row.RightVal, e.Row.RightNull)
+			}) {
+				return nil, false
+			}
+		}
+	default:
+		return nil, false
+	}
+	return docs, true
+}
+
+func appendIVMIntOrNull(dst []byte, v int64, isNull bool) []byte {
+	if isNull {
+		return append(dst, "null"...)
+	}
+	return strconv.AppendInt(dst, v, 10)
+}
+
+func (c *conn) writeMatViewDocs(ctx context.Context, candidate *table, docs []seedDocument) (*matViewStore, error) {
+	b, err := c.createMatViewStore(ctx, candidate)
+	if err != nil {
+		return nil, err
+	}
+	b.rows = int64(len(docs))
+	step := max(b.collection.MaxBatchDocuments(), 1)
+	for i := 0; i < len(docs) && err == nil; i += step {
+		chunk := docs[i:min(i+step, len(docs))]
+		err = b.collection.Update(func(batch *durable.WriteBatch) error {
+			for _, doc := range chunk {
+				if putErr := batch.Put([]byte(doc.key), doc.document); putErr != nil {
+					return putErr
+				}
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		c.db.mu.Lock()
+		defer c.db.mu.Unlock()
+		if dErr := b.discardLocked(c.db); dErr != nil {
+			err = fmt.Errorf("%w; discard: %v", err, dErr)
+		}
+		return nil, err
+	}
+	return b, nil
 }

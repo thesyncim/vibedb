@@ -594,6 +594,7 @@ type database struct {
 	detachTable      func(*durable.Table) error
 	catalog          catalogFile
 	tables           *nameTable[*table]
+	matViewIVM       map[string]*MatViewIVMTracker
 	propertyGraphs   *nameTable[*propertyGraph]
 	seqMu            sync.RWMutex
 	seqSnap          atomic.Pointer[sequenceSnapshot]

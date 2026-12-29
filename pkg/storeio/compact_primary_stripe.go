@@ -59,10 +59,21 @@ type CompactPrimaryStripeView struct {
 	dict         *TableDict
 	stampBytes   int
 	learned      *learnedStripeIndex
+	bloom        *stripeBloomFilter
 }
 
 // HasStamps reports whether every row of the stripe carries a stamp.
 func (v *CompactPrimaryStripeView) HasStamps() bool { return v != nil && v.stamped }
+
+// MayContainKey reports whether key may belong to this stripe using its cached
+// RAM-only 128-byte Bloom filter and exact 8-byte prefix bounds. It never
+// returns a false negative and fails open (returns true) when uncached.
+func (v *CompactPrimaryStripeView) MayContainKey(key []byte) bool {
+	if v == nil || v.bloom == nil {
+		return true
+	}
+	return v.bloom.MayContainKey(key)
+}
 
 // StampAt returns the stamp of the row at rank, or false when the stripe is
 // unstamped or rank is out of range. It decodes two fixed-width fields.
@@ -247,6 +258,7 @@ type compactStripeHeaderCacheEntry struct {
 	stampIdxOff  uint32
 	stampIdxLen  uint32
 	learned      learnedStripeIndex
+	bloom        stripeBloomFilter
 }
 
 func (e *compactStripeHeaderCacheEntry) matches(
@@ -321,6 +333,11 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 		v.learned = &e.learned
 	} else {
 		v.learned = nil
+	}
+	if e.bloom.valid() {
+		v.bloom = &e.bloom
+	} else {
+		v.bloom = nil
 	}
 }
 
@@ -430,6 +447,11 @@ func (c *PageCache) buildCompactStripeHeaderCacheEntry(
 		e.learned = buildLearnedStripeIndex(v)
 	} else {
 		e.learned = learnedStripeIndex{}
+	}
+	if bf, ok := buildStripeBloomFromStripe(v); ok {
+		e.bloom = bf
+	} else {
+		e.bloom = stripeBloomFilter{}
 	}
 	return e, true
 }

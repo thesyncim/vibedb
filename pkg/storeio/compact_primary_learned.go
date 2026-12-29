@@ -457,6 +457,9 @@ func (v *CompactPrimaryStripeView) FindKeyLearned(key []byte) (int, bool) {
 	if v == nil || len(key) == 0 || v.rows == 0 {
 		return 0, false
 	}
+	if v.bloom != nil && !v.bloom.MayContainKey(key) {
+		return 0, false
+	}
 	if v.learned != nil && v.learned.valid() {
 		return v.FindKeyWithLearned(key, v.learned)
 	}

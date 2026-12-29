@@ -64,6 +64,9 @@ func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
 	if v == nil || len(key) == 0 || v.rows == 0 {
 		return 0, false
 	}
+	if v.bloom != nil && !v.bloom.MayContainKey(key) {
+		return 0, false
+	}
 	switch v.key.kind {
 	case compactStreamPrefixInt:
 		return v.key.findPrefixInteger(key)

@@ -21,6 +21,9 @@ func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPo
 	if v == nil || v.rows == 0 {
 		return 0, false
 	}
+	if v.bloom != nil && !v.bloom.MayContainKey(key) {
+		return 0, false
+	}
 	k := v.cpKeyIndex()
 	var cpScratch *compactprimary.PointLookupScratch
 	if sc != nil {

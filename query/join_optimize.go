@@ -1150,21 +1150,29 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 	if !plan.Reordered && !addedWhereKeys {
 		if j.execPlan != nil && len(j.execPlan.stages) == 0 && j.execPlan.prefixLen == prefixLen &&
 			j.execPlan.firstOperand == 0 && slices.Equal(j.execPlan.buildRight, plan.BuildRight) {
+			if j.execPlan.predicateTransfer == nil {
+				j.execPlan.predicateTransfer = buildPredicateTransferPlan(prefixLen, allKeys)
+			}
 			return
 		}
 		j.execPlan = &relationJoinExecPlan{
-			prefixLen:    prefixLen,
-			firstOperand: 0,
-			buildRight:   append([]bool(nil), plan.BuildRight...),
+			prefixLen:         prefixLen,
+			firstOperand:      0,
+			buildRight:        append([]bool(nil), plan.BuildRight...),
+			predicateTransfer: buildPredicateTransferPlan(prefixLen, allKeys),
 		}
 		return
 	}
 	if j.execPlan != nil && len(j.execPlan.stages) == prefixLen-1 && j.execPlan.prefixLen == prefixLen &&
 		j.execPlan.firstOperand == plan.Order[0] && slices.Equal(j.execPlan.rightOperand, plan.Order[1:]) &&
 		slices.Equal(j.execPlan.buildRight, plan.BuildRight) {
+		if j.execPlan.predicateTransfer == nil {
+			j.execPlan.predicateTransfer = buildPredicateTransferPlan(prefixLen, allKeys)
+		}
 		return
 	}
 	j.execPlan = j.buildPrefixExecPlan(prefixLen, plan.Order, plan.BuildRight, allKeys, plan.Reordered, false)
+	j.execPlan.predicateTransfer = buildPredicateTransferPlan(prefixLen, allKeys)
 }
 
 type prefixJoinKeyInfo struct {

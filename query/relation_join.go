@@ -81,11 +81,12 @@ type statementRelationJoin struct {
 }
 
 type relationJoinExecPlan struct {
-	prefixLen    int
-	firstOperand int
-	stages       []relationJoinStage
-	rightOperand []int
-	buildRight   []bool
+	prefixLen         int
+	firstOperand      int
+	stages            []relationJoinStage
+	rightOperand      []int
+	buildRight        []bool
+	predicateTransfer *PredicateTransferPlan
 }
 
 const (

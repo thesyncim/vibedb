@@ -645,6 +645,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	result = errors.Join(result, d.flushHNSWIndexesLocked(), d.flushSidecarIndexesLocked())
 	d.closeWASMFuncsLocked()
+	d.closeAllMatViewIVMLocked()
 	retryable := false
 	if d.closeCollectionInto(d.getReplicatedApplyTable(), &result, &retryable) {
 		d.setReplicatedApplyTable(nil)

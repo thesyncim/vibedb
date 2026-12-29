@@ -155,9 +155,8 @@ type matViewStore struct {
 	rows       int64
 }
 
-// buildMaterializedView stores the view's rows in a file of its own, a batch
-// at a time. It holds the database lock only to name the file.
-func (c *conn) buildMaterializedView(ctx context.Context, candidate *table) (*matViewStore, error) {
+// createMatViewStore allocates an unpublished durable table file for candidate.
+func (c *conn) createMatViewStore(ctx context.Context, candidate *table) (*matViewStore, error) {
 	d, meta := c.db, candidate.meta
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
@@ -181,13 +180,27 @@ func (c *conn) buildMaterializedView(ctx context.Context, candidate *table) (*ma
 	}
 	b := &matViewStore{table: candidate, file: file, path: file.Name()}
 	b.collection, err = durable.Create(file, candidate.durableOptions())
-	if err == nil && meta.MaterializedView.Populated {
-		err = c.fillMaterializedView(ctx, b)
-	}
 	if err != nil {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		return nil, errors.Join(err, b.discardLocked(d))
+	}
+	return b, nil
+}
+
+// buildMaterializedView stores the view's rows in a file of its own, a batch
+// at a time. It holds the database lock only to name the file.
+func (c *conn) buildMaterializedView(ctx context.Context, candidate *table) (*matViewStore, error) {
+	b, err := c.createMatViewStore(ctx, candidate)
+	if err != nil {
+		return nil, err
+	}
+	if candidate.meta.MaterializedView.Populated {
+		if err = c.fillMaterializedView(ctx, b); err != nil {
+			c.db.mu.Lock()
+			defer c.db.mu.Unlock()
+			return nil, errors.Join(err, b.discardLocked(c.db))
+		}
 	}
 	return b, nil
 }
@@ -419,17 +432,31 @@ func (c *conn) refreshMaterializedView(ctx context.Context, refresh *sqlast.Refr
 		return false, err
 	}
 	meta := old.meta.clone()
+	tracker := d.matViewIVM[name]
 	d.mu.RUnlock()
 	meta.Materialized = false
 	meta.MaterializedView.Populated = !refresh.WithNoData
 	if refresh.WithNoData {
 		meta.Stats = nil
 	}
-	built, err := c.buildMaterializedView(ctx, &table{
+	candidate := &table{
 		meta: meta, schema: old.schema, primary: old.primary, primaries: old.primaries,
-	})
-	if err != nil {
-		return false, err
+	}
+	var (
+		built   *matViewStore
+		usedIVM bool
+	)
+	if !refresh.WithNoData && tracker != nil {
+		built, usedIVM, err = c.tryBuildIncrementalMatView(ctx, tracker, candidate)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !usedIVM {
+		built, err = c.buildMaterializedView(ctx, candidate)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	d.mu.Lock()
@@ -442,12 +469,28 @@ func (c *conn) refreshMaterializedView(ctx context.Context, refresh *sqlast.Refr
 		err = contextCheckpoint(ctx)
 	}
 	if err != nil || current != old || !slices.EqualFunc(old.meta.Indexes, meta.Indexes, sameIndexMeta) {
+		if usedIVM && tracker != nil {
+			tracker.MarkNeedsFullRefresh("refresh conflict")
+		}
 		return false, errors.Join(err, built.discardLocked(d))
 	}
 	if !refresh.WithNoData {
 		meta.Stats = old.meta.Stats
 	}
-	return true, d.replaceMaterializedViewLocked(ctx, name, old, built)
+	if err := d.replaceMaterializedViewLocked(ctx, name, old, built); err != nil {
+		if usedIVM && tracker != nil {
+			tracker.MarkNeedsFullRefresh("refresh replace failed")
+		}
+		return false, err
+	}
+	if !usedIVM && tracker != nil && tracker == d.matViewIVM[name] {
+		reason := "full refresh"
+		if refresh.WithNoData {
+			reason = "WITH NO DATA"
+		}
+		tracker.invalidate(reason)
+	}
+	return true, nil
 }
 
 func sameIndexMeta(a, b indexMeta) bool {
@@ -513,6 +556,7 @@ func (d *database) dropMaterializedViewLocked(
 	grantsChanged := d.removeObjectGrantsLocked(name)
 	d.catalog.Tables.remove(name)
 	d.tables.remove(name)
+	d.dropMatViewIVMLocked(name)
 	if retire {
 		d.appendRetiredTableLocked(name, storagePath, t)
 	}
