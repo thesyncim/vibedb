@@ -199,22 +199,6 @@ type awaitedLock interface {
 	await(context.Context, func() bool) error
 }
 
-func awaitContextLock(ctx context.Context, mu awaitedLock, tryLock func() bool, unlock func()) error {
-	if err := contextCancellationError(ctx); err != nil {
-		return err
-	}
-	if !tryLock() {
-		if err := mu.await(ctx, tryLock); err != nil {
-			return err
-		}
-	}
-	if err := contextCancellationError(ctx); err != nil {
-		unlock()
-		return err
-	}
-	return nil
-}
-
 // lockContext acquires mu for writing while the acquisition remains
 // cancellable. A context without a Done channel takes the ordinary Lock path,
 // which is the zero-allocation database/sql hot path.
@@ -223,7 +207,19 @@ func lockContext(ctx context.Context, mu awaitedLock) error {
 		mu.Lock()
 		return nil
 	}
-	return awaitContextLock(ctx, mu, mu.TryLock, mu.Unlock)
+	if err := contextCancellationError(ctx); err != nil {
+		return err
+	}
+	if !mu.TryLock() {
+		if err := mu.await(ctx, mu.TryLock); err != nil {
+			return err
+		}
+	}
+	if err := contextCancellationError(ctx); err != nil {
+		mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // rlockContext is the read-lock counterpart to lockContext.
@@ -232,7 +228,19 @@ func rlockContext(ctx context.Context, mu *databaseLock) error {
 		mu.RLock()
 		return nil
 	}
-	return awaitContextLock(ctx, mu, mu.TryRLock, mu.RUnlock)
+	if err := contextCancellationError(ctx); err != nil {
+		return err
+	}
+	if !mu.TryRLock() {
+		if err := mu.await(ctx, mu.TryRLock); err != nil {
+			return err
+		}
+	}
+	if err := contextCancellationError(ctx); err != nil {
+		mu.RUnlock()
+		return err
+	}
+	return nil
 }
 
 // contextCheckpoint is placed immediately before a durable publication.
