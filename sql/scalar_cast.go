@@ -46,10 +46,10 @@ var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"smallint", ScalarCastNumeric, ScalarCastHintInt2, true, true, true, false},
 	{"integer", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, false},
 	{"bigint", ScalarCastNumeric, ScalarCastHintInt8, true, true, true, false},
-	{"float4", ScalarCastNumeric, ScalarCastHintFloat4, true, false, false, false},
-	{"real", ScalarCastNumeric, ScalarCastHintFloat4, true, false, false, false},
-	{"float", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
-	{"float8", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
+	{"float4", ScalarCastNumeric, ScalarCastHintFloat4, true, true, true, false},
+	{"real", ScalarCastNumeric, ScalarCastHintFloat4, true, true, true, false},
+	{"float", ScalarCastNumeric, ScalarCastHintFloat8, true, true, true, false},
+	{"float8", ScalarCastNumeric, ScalarCastHintFloat8, true, true, true, false},
 	{"double", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
 	{"json", ScalarCastJSON, ScalarCastHintNone, true, true, false, false},
 	{"jsonb", ScalarCastJSON, ScalarCastHintJSONB, true, true, false, false},
@@ -272,6 +272,10 @@ func (p *Parser) typedStringOperand(
 		)
 	}
 	if target == ScalarCastNumeric {
+		if spec, ok := lookupScalarTypeSpec(head.text); ok &&
+			(spec.hint == ScalarCastHintFloat4 || spec.hint == ScalarCastHintFloat8) {
+			return Operand{Kind: OperandString, Text: p.internToken(literal), Pos: literal.pos}, nil
+		}
 		return p.integerConstant(head, literal)
 	}
 	literalPos := literal.pos

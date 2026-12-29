@@ -592,8 +592,9 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 			return SetValue{}, err
 		}
 		value.Operand = operand
-		// Integer input already has the native numeric VALUES representation.
-		value.TypedConstant = target != ScalarCastNumeric
+		// Integer input already has the native numeric VALUES representation;
+		// float typed-string operands remain strings until cast/evaluation.
+		value.TypedConstant = target != ScalarCastNumeric || operand.Kind == OperandString
 		value.Cast = target
 		s.advance()
 		return value, nil

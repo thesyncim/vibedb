@@ -482,6 +482,24 @@ func (p *Parser) parseTypedHead(ctx scalarExprContext, allowQualifiedPath, check
 	if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, ctx); matched {
 		return head, fnNode, nil, true, false, err
 	}
+	if p.tok.kind == tokLParen && head.kind == tokIdent &&
+		(equalFoldASCII(head.text, "float8") || equalFoldASCII(head.text, "float4")) {
+		hint := ScalarCastHintFloat8
+		if equalFoldASCII(head.text, "float4") {
+			hint = ScalarCastHintFloat4
+		}
+		p.advance() // '('
+		child, err := p.parseScalarExpression(ctx)
+		if err != nil {
+			return head, nil, nil, false, false, err
+		}
+		if err := p.expect(tokRParen, "')' after float cast"); err != nil {
+			return head, nil, nil, false, false, err
+		}
+		node := p.newScalar(ScalarCast, head.pos)
+		node.Cast, node.CastHint, node.Left, node.FunctionalCast = ScalarCastNumeric, hint, child, true
+		return head, node, nil, false, true, nil
+	}
 	p.consumeTypedHeadTimestampQualifier(&head)
 	if p.tok.kind == tokString {
 		value, err := p.parseTypedStringAfterHead(head, target, supported)

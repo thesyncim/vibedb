@@ -769,11 +769,33 @@ func asPGErrorIn(err error, src string) *pgError {
 		return invalidErrorTree()
 	}
 	var invText *query.ScalarInvalidTextError
-	if errors.As(err, &invText) && invText.Target == "BOOLEAN" {
-		if lit, ok := extractCastBoolLiteral(src, invText.Pos); ok {
-			return newError(sqlstateInvalidTextRepresentation,
-				`invalid input syntax for type boolean: "`+lit+`"`)
+	if errors.As(err, &invText) {
+		if invText.Target == "BOOLEAN" {
+			if lit, ok := extractCastBoolLiteral(src, invText.Pos); ok {
+				return newError(sqlstateInvalidTextRepresentation,
+					`invalid input syntax for type boolean: "`+lit+`"`)
+			}
 		}
+		if invText.Target == "REAL" || invText.Target == "DOUBLE PRECISION" {
+			typ := strings.ToLower(invText.Target)
+			if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
+				e := newError(sqlstateInvalidTextRepresentation,
+					`invalid input syntax for type `+typ+`: "`+lit+`"`)
+				e.position = pos
+				return e
+			}
+		}
+	}
+	var floatRange *query.ScalarFloatRangeError
+	if errors.As(err, &floatRange) {
+		typ := floatRange.Type.String()
+		if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
+			e := newError(sqlstateNumericValueOutOfRange,
+				`"`+lit+`" is out of range for type `+typ)
+			e.position = pos
+			return e
+		}
+		return newError(sqlstateNumericValueOutOfRange, typ+" out of range")
 	}
 	e := asPGErrorAcyclic(err)
 	if e.code == sqlstateDivisionByZero {
@@ -819,10 +841,12 @@ func asPGErrorIn(err error, src string) *pgError {
 			if pos := findSingleInsertLiteralPos(src); pos > 0 {
 				e.position = pos
 			}
-		} else if typ, ok := singleInsertIntegerErrorType(e.message); ok {
+		} else if typ, ok := singleInsertValueErrorType(e.message); ok {
 			if lit, pos, found := extractSingleInsertLiteral(src); found {
 				if e.code == sqlstateInvalidTextRepresentation {
 					e.message = `invalid input syntax for type ` + typ + `: "` + lit + `"`
+				} else if typ == "real" || typ == "double precision" {
+					e.message = `"` + lit + `" is out of range for type ` + typ
 				} else {
 					e.message = `value "` + lit + `" is out of range for type ` + typ
 				}
@@ -833,8 +857,8 @@ func asPGErrorIn(err error, src string) *pgError {
 	return e
 }
 
-func singleInsertIntegerErrorType(msg string) (string, bool) {
-	for _, typ := range [...]string{"smallint", "integer", "bigint"} {
+func singleInsertValueErrorType(msg string) (string, bool) {
+	for _, typ := range [...]string{"smallint", "integer", "bigint", "real", "double precision"} {
 		if strings.HasPrefix(msg, "invalid input syntax for type "+typ+" on column ") ||
 			msg == typ+" out of range" {
 			return typ, true
@@ -895,6 +919,9 @@ func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
 	}
 	castName := strings.ToLower(rest[:end])
 	tail := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest[end:]), ";"))
+	if castName == "double" && strings.EqualFold(tail, "precision") {
+		castName, tail = "double precision", ""
+	}
 	if tail != "" {
 		return "", 0, false
 	}
@@ -905,6 +932,10 @@ func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
 		ok = castName == "int4" || castName == "int" || castName == "integer"
 	case "bigint":
 		ok = castName == "int8" || castName == "bigint"
+	case "real":
+		ok = castName == "float4" || castName == "real"
+	case "double precision":
+		ok = castName == "float8" || castName == "float" || castName == "double precision"
 	default:
 		ok = false
 	}

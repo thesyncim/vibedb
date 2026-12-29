@@ -6,6 +6,7 @@ import (
 	"math"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibeexpr/sqldecimal"
 )
 
@@ -26,6 +27,43 @@ func finiteFloatResult(arena *[]byte, res float64) (statementScalarValue, error)
 		return statementScalarValue{}, ErrScalarNumericRange
 	}
 	return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+}
+
+type scalarMathDomainError struct {
+	code string
+	msg  string
+}
+
+func (e *scalarMathDomainError) Error() string    { return e.msg }
+func (e *scalarMathDomainError) SQLState() string { return e.code }
+func (e *scalarMathDomainError) Unwrap() error    { return ErrScalarNumericRange }
+
+var (
+	errZeroNegPower    = &scalarMathDomainError{code: "2201F", msg: "zero raised to a negative power is undefined"}
+	errLogOfZero       = &scalarMathDomainError{code: "2201E", msg: "cannot take logarithm of zero"}
+	errLogOfNegative   = &scalarMathDomainError{code: "2201E", msg: "cannot take logarithm of a negative number"}
+	errInputOutOfRange = &scalarMathDomainError{code: "22003", msg: "input is out of range"}
+	errValueOverflow   = &scalarMathDomainError{code: "22003", msg: "value out of range: overflow"}
+	errValueUnderflow  = &scalarMathDomainError{code: "22003", msg: "value out of range: underflow"}
+)
+
+func (r *statementScalar) requireFloatArg(name string, argIdx []int32) (float64, error) {
+	if len(argIdx) != 1 {
+		return 0, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
+	}
+	v := r.values[argIdx[0]].value
+	f, ok := scalarFloat64(v)
+	if !ok {
+		return 0, &ScalarTypeError{Operation: name, Left: valueTypeOfScalar(v), Right: TypeAny}
+	}
+	return f, nil
+}
+
+func pgFloatResult(arena *[]byte, res float64) statementScalarValue {
+	start := len(*arena)
+	*arena = pginput.AppendFloat8(*arena, res)
+	raw := (*arena)[start:len(*arena):len(*arena)]
+	return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}
 }
 
 func (r *statementScalar) evalMathFunc(
@@ -78,11 +116,44 @@ func (r *statementScalar) evalMathFunc(
 		}
 		return statementScalarValue{}, fmt.Errorf("%w: %s takes 1 or 2 arguments", ErrScalarType, name)
 	case "power", "pow":
-		a, b, err := r.requireNumberPair(name, argIdx)
-		if err != nil {
-			return statementScalarValue{}, err
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
 		}
-		return finiteFloatResult(arena, math.Pow(a, b))
+		a, okA := scalarFloat64(r.values[argIdx[0]].value)
+		b, okB := scalarFloat64(r.values[argIdx[1]].value)
+		if !okA || !okB {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires numeric arguments", ErrScalarType, name)
+		}
+		if a == 1 || b == 0 {
+			return pgFloatResult(arena, 1), nil
+		}
+		if math.IsNaN(a) || math.IsNaN(b) {
+			return pgFloatResult(arena, math.NaN()), nil
+		}
+		if a == 0 && b < 0 {
+			return statementScalarValue{}, errZeroNegPower
+		}
+		if math.IsInf(b, 0) {
+			if a == -1 {
+				return pgFloatResult(arena, 1), nil
+			}
+			absA := math.Abs(a)
+			if math.IsInf(b, 1) {
+				if absA < 1 {
+					return pgFloatResult(arena, 0), nil
+				}
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			if absA < 1 {
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			return pgFloatResult(arena, 0), nil
+		}
+		res := math.Pow(a, b)
+		if math.IsNaN(res) || (math.IsInf(res, 0) && !math.IsInf(a, 0)) {
+			return statementScalarValue{}, ErrScalarNumericRange
+		}
+		return pgFloatResult(arena, res), nil
 	case "sqrt":
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
@@ -189,8 +260,11 @@ func (r *statementScalar) evalMathFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		if n <= 0 {
-			return statementScalarValue{}, ErrScalarNumericRange
+		if n == 0 {
+			return statementScalarValue{}, errLogOfZero
+		}
+		if n < 0 {
+			return statementScalarValue{}, errLogOfNegative
 		}
 		return finiteFloatResult(arena, math.Log(n))
 	case "log", "log10":
@@ -199,8 +273,11 @@ func (r *statementScalar) evalMathFunc(
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			if n <= 0 {
-				return statementScalarValue{}, ErrScalarNumericRange
+			if n == 0 {
+				return statementScalarValue{}, errLogOfZero
+			}
+			if n < 0 {
+				return statementScalarValue{}, errLogOfNegative
 			}
 			return finiteFloatResult(arena, math.Log10(n))
 		}
@@ -209,18 +286,227 @@ func (r *statementScalar) evalMathFunc(
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			if base <= 0 || base == 1 || val <= 0 {
+			if base == 0 || val == 0 {
+				return statementScalarValue{}, errLogOfZero
+			}
+			if base < 0 || val < 0 {
+				return statementScalarValue{}, errLogOfNegative
+			}
+			if base == 1 {
 				return statementScalarValue{}, ErrScalarNumericRange
 			}
 			return finiteFloatResult(arena, math.Log(val)/math.Log(base))
 		}
 		return statementScalarValue{}, fmt.Errorf("%w: %s invalid argument count", ErrScalarType, name)
 	case "exp":
-		n, err := r.requireOneNumber(name, argIdx)
+		n, err := r.requireFloatArg(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return finiteFloatResult(arena, math.Exp(n))
+		if math.IsNaN(n) {
+			return pgFloatResult(arena, math.NaN()), nil
+		}
+		if math.IsInf(n, 1) {
+			return pgFloatResult(arena, math.Inf(1)), nil
+		}
+		if math.IsInf(n, -1) {
+			return pgFloatResult(arena, 0), nil
+		}
+		res := math.Exp(n)
+		if res == 0 {
+			return statementScalarValue{}, errValueUnderflow
+		}
+		if math.IsInf(res, 0) {
+			return statementScalarValue{}, errValueOverflow
+		}
+		return pgFloatResult(arena, res), nil
+	case "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+		"gamma", "lgamma", "erf", "erfc",
+		"sind", "cosd", "tand", "asind", "acosd", "atand":
+		n, err := r.requireFloatArg(name, argIdx)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if math.IsNaN(n) {
+			return pgFloatResult(arena, math.NaN()), nil
+		}
+		var res float64
+		switch name {
+		case "sinh":
+			if math.IsInf(n, 0) {
+				return pgFloatResult(arena, n), nil
+			}
+			res = math.Sinh(n)
+		case "cosh":
+			if math.IsInf(n, 0) {
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			res = math.Cosh(n)
+		case "tanh":
+			res = math.Tanh(n)
+			return pgFloatResult(arena, res), nil
+		case "asinh":
+			if math.IsInf(n, 0) {
+				return pgFloatResult(arena, n), nil
+			}
+			res = math.Asinh(n)
+		case "acosh":
+			if n < 1 {
+				return statementScalarValue{}, errInputOutOfRange
+			}
+			if math.IsInf(n, 1) {
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			res = math.Acosh(n)
+		case "atanh":
+			if math.Abs(n) > 1 {
+				return statementScalarValue{}, errInputOutOfRange
+			}
+			if n == 1 {
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			if n == -1 {
+				return pgFloatResult(arena, math.Inf(-1)), nil
+			}
+			res = math.Atanh(n)
+		case "gamma":
+			if math.IsInf(n, 1) {
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			if math.IsInf(n, -1) {
+				return statementScalarValue{}, errValueOverflow
+			}
+			if n == 0 {
+				return pgFloatResult(arena, math.Copysign(math.Inf(1), n)), nil
+			}
+			res = math.Gamma(n)
+			if math.IsNaN(res) {
+				return statementScalarValue{}, errValueOverflow
+			}
+			if math.IsInf(res, 0) {
+				return pgFloatResult(arena, res), nil
+			}
+		case "lgamma":
+			if math.IsInf(n, 0) {
+				return pgFloatResult(arena, math.Inf(1)), nil
+			}
+			res, _ = math.Lgamma(n)
+			if math.IsInf(res, 0) {
+				return statementScalarValue{}, errValueOverflow
+			}
+		case "erf":
+			return pgFloatResult(arena, math.Erf(n)), nil
+		case "erfc":
+			return pgFloatResult(arena, math.Erfc(n)), nil
+		case "sind":
+			if math.IsInf(n, 0) {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+			rem := math.Mod(n, 360)
+			if rem < 0 {
+				rem += 360
+			}
+			switch rem {
+			case 0, 180:
+				return pgFloatResult(arena, 0), nil
+			case 30, 150:
+				return pgFloatResult(arena, 0.5), nil
+			case 90:
+				return pgFloatResult(arena, 1), nil
+			case 210, 330:
+				return pgFloatResult(arena, -0.5), nil
+			case 270:
+				return pgFloatResult(arena, -1), nil
+			}
+			return pgFloatResult(arena, math.Sin(rem*math.Pi/180)), nil
+		case "cosd":
+			if math.IsInf(n, 0) {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+			rem := math.Mod(n, 360)
+			if rem < 0 {
+				rem += 360
+			}
+			switch rem {
+			case 0:
+				return pgFloatResult(arena, 1), nil
+			case 60, 300:
+				return pgFloatResult(arena, 0.5), nil
+			case 90, 270:
+				return pgFloatResult(arena, 0), nil
+			case 120, 240:
+				return pgFloatResult(arena, -0.5), nil
+			case 180:
+				return pgFloatResult(arena, -1), nil
+			}
+			return pgFloatResult(arena, math.Cos(rem*math.Pi/180)), nil
+		case "tand":
+			if math.IsInf(n, 0) {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+			rem := math.Mod(n, 360)
+			if rem < 0 {
+				rem += 360
+			}
+			switch rem {
+			case 0, 180:
+				return pgFloatResult(arena, 0), nil
+			case 45, 225:
+				return pgFloatResult(arena, 1), nil
+			case 90, 270:
+				return pgFloatResult(arena, math.Inf(1)), nil
+			case 135, 315:
+				return pgFloatResult(arena, -1), nil
+			}
+			return pgFloatResult(arena, math.Tan(rem*math.Pi/180)), nil
+		case "asind":
+			if math.Abs(n) > 1 {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+			switch n {
+			case -1:
+				return pgFloatResult(arena, -90), nil
+			case -0.5:
+				return pgFloatResult(arena, -30), nil
+			case 0:
+				return pgFloatResult(arena, 0), nil
+			case 0.5:
+				return pgFloatResult(arena, 30), nil
+			case 1:
+				return pgFloatResult(arena, 90), nil
+			}
+			return pgFloatResult(arena, math.Asin(n)*180/math.Pi), nil
+		case "acosd":
+			if math.Abs(n) > 1 {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+			switch n {
+			case -1:
+				return pgFloatResult(arena, 180), nil
+			case -0.5:
+				return pgFloatResult(arena, 120), nil
+			case 0:
+				return pgFloatResult(arena, 90), nil
+			case 0.5:
+				return pgFloatResult(arena, 60), nil
+			case 1:
+				return pgFloatResult(arena, 0), nil
+			}
+			return pgFloatResult(arena, math.Acos(n)*180/math.Pi), nil
+		case "atand":
+			return pgFloatResult(arena, math.Atan(n)*180/math.Pi), nil
+		}
+		return finiteFloatResult(arena, res)
+	case "atan2d":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: atan2d requires 2 arguments", ErrScalarType)
+		}
+		y, okY := scalarFloat64(r.values[argIdx[0]].value)
+		x, okX := scalarFloat64(r.values[argIdx[1]].value)
+		if !okY || !okX {
+			return statementScalarValue{}, fmt.Errorf("%w: atan2d requires numeric arguments", ErrScalarType)
+		}
+		return pgFloatResult(arena, math.Atan2(y, x)*180/math.Pi), nil
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}

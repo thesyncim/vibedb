@@ -723,7 +723,7 @@ func (p *Parser) validateDistinctOnOrder() error {
 			continue
 		}
 		if skipped {
-			return p.errfAt(term.Pos, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+			return p.errfAt(keys[k].Pos, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
 		}
 		if k < len(seen) && !seen[k] {
 			seen[k] = true
