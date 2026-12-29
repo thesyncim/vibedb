@@ -235,17 +235,12 @@ func (c *Table) enumerateTabletLeavesInto(tablet *storeio.GlobalTabletCatalogTab
 // structuralFreeLocalID returns the smallest local ID not currently bound in
 // the tablet, or false when all 4096 are live (a macro-tablet split trigger).
 func structuralFreeLocalID(leaves []structuralLeaf) (uint16, bool) {
-	var used [storeio.TabletLocalIdentityLocalCount / 64]uint64
-	for i := range leaves {
-		id := leaves[i].localID
-		used[id>>6] |= uint64(1) << (id & 63)
+	var out [1]uint16
+	ids, ok := appendStructuralFreeLocalIDs(out[:0], leaves, 1)
+	if !ok {
+		return 0, false
 	}
-	for id := 0; id < storeio.TabletLocalIdentityLocalCount; id++ {
-		if used[id>>6]&(uint64(1)<<uint(id&63)) == 0 {
-			return uint16(id), true
-		}
-	}
-	return 0, false
+	return ids[0], true
 }
 
 // appendStructuralFreeLocalIDs appends count distinct unused local IDs in the

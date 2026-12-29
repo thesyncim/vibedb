@@ -630,7 +630,7 @@ func (ws *ingestWorkspace) beginStep(tx *storeio.WriteTransaction, current []str
 		ws.used[id>>6] |= 1 << (id & 63)
 	}
 	for i := 0; i < start; i++ {
-		ws.final = append(ws.final, current[i].routerLeaf())
+		ws.final = append(ws.final, structuralRouterLeaf(current[i]))
 	}
 }
 
@@ -721,7 +721,7 @@ func (c *Table) ingestStage(
 			if !ws.headBefore(tabletUpper) {
 				break // nothing more for this tablet
 			}
-			ws.final = append(ws.final, current[j].routerLeaf())
+			ws.final = append(ws.final, structuralRouterLeaf(current[j]))
 			continue
 		}
 		if j > start && ws.leaves >= ingestLeavesPerGeneration && !ws.ahead.active {
@@ -745,7 +745,7 @@ func (c *Table) ingestStage(
 		}
 	}
 	for ; j < len(current); j++ {
-		ws.final = append(ws.final, current[j].routerLeaf())
+		ws.final = append(ws.final, structuralRouterLeaf(current[j]))
 	}
 	if len(ws.final) == 0 {
 		// Every row of the tablet was deleted. A tablet keeps one leaf: an
@@ -759,10 +759,4 @@ func (c *Table) ingestStage(
 		})
 	}
 	return nil
-}
-
-func (l structuralLeaf) routerLeaf() storeio.SegmentedTabletRouterLeaf {
-	return storeio.SegmentedTabletRouterLeaf{
-		LocalID: l.localID, Fence: l.fence, Ref: l.ref, Zone: l.zone,
-	}
 }

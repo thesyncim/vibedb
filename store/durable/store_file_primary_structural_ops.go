@@ -86,14 +86,6 @@ func (c *Table) finishPendingSplitFence(synced bool) error {
 	return c.truncateTailIfSafeLocked()
 }
 
-// splitPrimaryLeafForKey runs one split structural transaction for the leaf
-// routed by key under the single-writer lock, waiting for durability when
-// synchronous.
-func (c *Table) splitPrimaryLeafForKey(key []byte) (err error) {
-	_, err = c.splitPrimaryLeafForKeyOrderHeader(key, false)
-	return err
-}
-
 func (c *Table) runStructuralWriterOp(fn func() error) (err error) {
 	c.writer.Lock()
 	var generation uint64
@@ -133,6 +125,9 @@ func (c *Table) runStructuralWriterOp(fn func() error) (err error) {
 	return nil
 }
 
+// splitPrimaryLeafForKeyOrderHeader runs one split structural transaction for
+// the leaf routed by key under the single-writer lock, waiting for durability
+// when synchronous.
 func (c *Table) splitPrimaryLeafForKeyOrderHeader(key []byte, orderHeader bool) (ordered bool, err error) {
 	err = c.runStructuralWriterOp(func() error {
 		prevOrder := c.orderSplitHeader
@@ -169,7 +164,7 @@ func (c *Table) deletePrimaryWithEmptyReclaim(
 		if attempt >= primaryStructuralRetryLimit {
 			return false, err
 		}
-		if splitErr := c.splitPrimaryLeafForKey(key); splitErr != nil {
+		if _, splitErr := c.splitPrimaryLeafForKeyOrderHeader(key, false); splitErr != nil {
 			return false, errors.Join(
 				err, fmt.Errorf("split primary before delete after attempt %d: %w", attempt, splitErr),
 			)

@@ -170,7 +170,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}
 	abort = false
 	c.installPrimaryExactResidentLocked(preparedExact)
-	nextState := r.install(edits, value, part, partCut, kind, docCountDelta, retiring)
+	nextState := r.install(edits, value, part, partCut, retiring)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.extractNeverDurableRetirements(absorbedStart)
@@ -271,7 +271,7 @@ func (r *structuralRouting) recheck(retiring bool) error {
 	return nil
 }
 
-func (r *structuralRouting) install(edits *columnarStage, value fileStoreState, part *structuralPart, partCut uint64, kind primaryStructuralKind, docCountDelta int64, retiring bool) *fileStoreState {
+func (r *structuralRouting) install(edits *columnarStage, value fileStoreState, part *structuralPart, partCut uint64, retiring bool) *fileStoreState {
 	c, generation := r.table, r.generation
 	if c.absorbOverlayStructuralPendingParent {
 		c.primaryPendingParents = c.primaryPendingParents[:0]
@@ -342,7 +342,6 @@ func (r *structuralRouting) account(path *filePrimaryMutationPath, kind primaryS
 }
 
 func (c *Table) finishStructuralCommit(nextState *fileStoreState, kind primaryStructuralKind, silent bool) error {
-
 	// A deferred-canonical structural transaction is a checkpoint, not a volatile
 	// edit. Ordinary deferred-canonical mutations copy-on-write into memory-only
 	// virtual extents and defer every real retirement to the next materialize; a

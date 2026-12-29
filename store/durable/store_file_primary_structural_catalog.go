@@ -38,6 +38,31 @@ func (c *Table) stageTabletRootPage(
 	return tabletPage.Stage()
 }
 
+// stageLocatorPage encodes and stages a tablet's dense locator page.
+func (c *Table) stageLocatorPage(
+	generation uint64,
+	tabletID uint32,
+	bounds storeio.GlobalTabletCatalogBounds,
+	locatorPage storeio.TransactionPage,
+	rawLocator []byte,
+	leaves []storeio.SegmentedTabletRouterLeaf,
+) error {
+	var entries [8]storeio.GlobalTabletCatalogLocatorEntry
+	locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntriesInto(
+		entries[:0], rawLocator, leaves,
+	)
+	if err != nil {
+		return err
+	}
+	if _, err := storeio.EncodeGlobalTabletCatalogLocatorPage(
+		locatorPage.Bytes(), c.storeID, generation, tabletID,
+		generation, bounds, locatorEntries,
+	); err != nil {
+		return err
+	}
+	return locatorPage.Stage()
+}
+
 // appendPrimaryRetirements records every ref in refs for retirement.
 func (c *Table) appendPrimaryRetirements(state *fileStoreState, refs []storeio.PageRef) error {
 	for _, ref := range refs {
@@ -183,20 +208,8 @@ func (c *Table) stageNewPrimaryTablet(
 	if err != nil {
 		return storeio.PageRef{}, 0, err
 	}
-	locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntries(
-		rawLocator, leaves,
-	)
-	if err != nil {
-		return storeio.PageRef{}, 0, err
-	}
 	bounds := c.primaryMutationBounds(tx)
-	if _, err := storeio.EncodeGlobalTabletCatalogLocatorPage(
-		locatorPage.Bytes(), c.storeID, generation, tabletID,
-		generation, bounds, locatorEntries,
-	); err != nil {
-		return storeio.PageRef{}, 0, err
-	}
-	if err := locatorPage.Stage(); err != nil {
+	if err := c.stageLocatorPage(generation, tabletID, bounds, locatorPage, rawLocator, leaves); err != nil {
 		return storeio.PageRef{}, 0, err
 	}
 	if err := c.stageTabletRootPage(tabletPage, generation, bounds, locatorPage.Ref(), rawRoot); err != nil {
@@ -264,7 +277,6 @@ func (c *Table) stageCatalogNodeWithSplit(
 		if err != nil {
 			return storeio.PageRef{}, nil, storeio.PageRef{}, err
 		}
-		bounds := c.primaryMutationBounds(tx)
 		sp, splitErr := node.SplitInsertChildReplacing(
 			page.Bytes(), rightPage.Bytes(), generation, bounds,
 			insertFloor, insertID, insertRef,
@@ -404,7 +416,6 @@ func (c *Table) stagePrimaryStructuralCatalog(
 		if allocateErr != nil {
 			return result, allocateErr
 		}
-		bounds := c.primaryMutationBounds(tx)
 		_, err = path.root.PromoteRootInsertChildReplacing(
 			rootPage.Bytes(), leftBranch.Bytes(), rightBranch.Bytes(),
 			generation, bounds,

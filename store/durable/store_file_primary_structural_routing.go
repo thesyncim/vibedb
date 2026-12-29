@@ -124,12 +124,7 @@ func (r *structuralRouting) stageDirect(retiredLeaves []storeio.PageRef) error {
 			allocatedLeaves: 1,
 		}
 	}
-	for _, ref := range retiredLeaves {
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.appendPrimaryRetirements(state, retiredLeaves)
 }
 
 func (r *structuralRouting) stageTablet(path *filePrimaryMutationPath, edits *columnarStage, layout *storeio.TabletLayout, routerScratch []byte, retiredLeaves []storeio.PageRef) error {
@@ -370,32 +365,14 @@ func (r *structuralRouting) stageLocalAnchors(path *filePrimaryMutationPath, old
 
 func (r *structuralRouting) rebuildAnchors(path *filePrimaryMutationPath, edits *columnarStage, layout *storeio.TabletLayout, oldLocator storeio.PageRef, locatorPage storeio.TransactionPage, oldAnchorRefs []storeio.PageRef, routerScratch []byte) ([]byte, error) {
 	c, tx, tabletID, generation := r.table, r.tx, r.tabletID, r.generation
-	// The leaf stager has copied every image into transaction pages.
-	// Reuse its encode buffer until the tablet root is sealed below.
-	if edits != nil && len(routerScratch) == 0 {
-		routerScratch = nil
-	}
 	rawRoot, rawLocator, pageCount, err := c.stageTabletAnchorPages(
 		tx, tabletID, generation, layout, oldAnchorRefs, routerScratch,
 	)
 	if err != nil {
 		return nil, err
 	}
-	var entries [8]storeio.GlobalTabletCatalogLocatorEntry
-	locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntriesInto(
-		entries[:0], rawLocator, r.leaves,
-	)
-	if err != nil {
-		return nil, err
-	}
 	bounds := c.primaryMutationBounds(tx)
-	if _, err := storeio.EncodeGlobalTabletCatalogLocatorPage(
-		locatorPage.Bytes(), c.storeID, generation, tabletID,
-		generation, bounds, locatorEntries,
-	); err != nil {
-		return nil, err
-	}
-	if err := locatorPage.Stage(); err != nil {
+	if err := c.stageLocatorPage(generation, tabletID, bounds, locatorPage, rawLocator, r.leaves); err != nil {
 		return nil, err
 	}
 	r.staged = uint64(

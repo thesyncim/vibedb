@@ -314,12 +314,9 @@ func (c *Table) ingestPlaceAhead(ws *ingestWorkspace, at int) (placed bool, err 
 	a.at = l.to
 	ws.aheadRow()
 	ws.nextFence, ws.firstOut = nil, false
-	leaf := l.leaf.routerLeaf()
+	leaf := structuralRouterLeaf(l.leaf)
 	if l.outcome != ingestUnchanged {
-		bounds := storeio.CommonPrimaryLeafBounds{
-			FileEnd: ws.state.fileEnd, NextLogicalID: ws.state.root.NextLogicalID,
-			AllocationQuantum: uint32(c.options.PageSize),
-		}
+		bounds := c.primaryLeafBounds(ws.state)
 		for _, head := range l.overflow {
 			if ws.overflow, err = c.collectPrimaryOverflowExtents(ws.overflow[:0], head, bounds); err != nil {
 				return false, err
