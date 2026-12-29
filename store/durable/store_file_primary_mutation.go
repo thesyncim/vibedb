@@ -211,11 +211,7 @@ func (c *Table) acquirePrimaryPath(
 		}
 		return c.admitPrimaryMutationLeaf(path, state)
 	}
-	bounds := storeio.GlobalTabletCatalogBounds{
-		StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
-		FileEnd:       state.fileEnd,
-		NextLogicalID: state.root.NextLogicalID,
-	}
+	bounds := c.primaryCatalogBounds(state)
 	path.rootLease, err = c.cache.Acquire(state.root.PrimaryRoot)
 	if err != nil {
 		return err

@@ -72,17 +72,7 @@ catalogChanges:
 	); err != nil {
 		return err
 	}
-	tx, err := c.beginWriteTransaction(
-		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize: uint32(c.options.PageSize),
-			FileEnd:  state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-			Reusable: c.reusable, ReuseJournal: c.reuseJournal,
-			ReusableIndex:    &c.freeExtentIndex,
-			ReusablePromoter: c.reusableExtentPromoter(),
-		},
-	)
+	tx, err := c.beginWriteTransaction(c.options.maxTransactionPages, c.primaryWriteTxOptions(state, generation))
 	if err != nil {
 		return err
 	}

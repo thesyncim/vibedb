@@ -53,23 +53,8 @@ func (s *Snapshot) SupportsIntegerGroups(f *IntegerGroupFilter) (bool, error) {
 	if f == nil || f.inner == nil {
 		return false, fmt.Errorf("vibedb: nil unified integer group filter")
 	}
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(&cursor, nil, nil); err != nil {
 		return false, err
 	}
 	defer cursor.Close()
@@ -107,23 +92,8 @@ func (s *Snapshot) FilterIntegerGroupsWithScratch(
 	if f == nil || f.inner == nil || visit == nil {
 		return FilterIntegerGroupsResult{}, fmt.Errorf("vibedb: nil unified integer group filter")
 	}
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(&cursor, nil, nil); err != nil {
 		return FilterIntegerGroupsResult{}, err
 	}
 	defer cursor.Close()

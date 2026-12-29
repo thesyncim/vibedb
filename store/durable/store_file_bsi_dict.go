@@ -2,7 +2,6 @@ package durable
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -54,20 +53,18 @@ func (idx *TableDictBSIIndex) MatchesSnapshot(s *Snapshot) bool {
 	return idx.Identity == s.identity()
 }
 
+func dictBSIColMeta(c *TableDictBSIColumn) (string, bool, *storeio.DictBSIView) {
+	return c.Name, c.Supported, &c.view
+}
+
+func dictBSIColRawLen(c *TableDictBSIColumn) int { return len(c.raw) }
+
 // Column returns the validated DictBSIView for name, or (nil, false) if absent/unsupported.
 func (idx *TableDictBSIIndex) Column(name string) (*storeio.DictBSIView, bool) {
 	if idx == nil {
 		return nil, false
 	}
-	for i := range idx.Cols {
-		if idx.Cols[i].Name == name {
-			if !idx.Cols[i].Supported {
-				return nil, false
-			}
-			return &idx.Cols[i].view, true
-		}
-	}
-	return nil, false
+	return sidecarLookup(idx.Cols, name, dictBSIColMeta)
 }
 
 // Bytes returns total compressed VBD1 bytes across all supported columns.
@@ -75,26 +72,14 @@ func (idx *TableDictBSIIndex) Bytes() int {
 	if idx == nil {
 		return 0
 	}
-	total := 0
-	for i := range idx.Cols {
-		total += len(idx.Cols[i].raw)
-	}
-	return total
+	return sidecarTotalBytes(idx.Cols, dictBSIColRawLen)
 }
 
 func (idx *TableDictBSIIndex) resolveCol(name string) (*storeio.DictBSIView, error) {
 	if idx == nil {
 		return nil, ErrTableDictBSINotFound
 	}
-	for i := range idx.Cols {
-		if idx.Cols[i].Name == name {
-			if !idx.Cols[i].Supported {
-				return nil, ErrTableDictBSIUnsupported
-			}
-			return &idx.Cols[i].view, nil
-		}
-	}
-	return nil, ErrTableDictBSINotFound
+	return sidecarResolve(idx.Cols, name, ErrTableDictBSINotFound, ErrTableDictBSIUnsupported, dictBSIColMeta)
 }
 
 // parseStrictJSONString decodes a JSON string or null literal. Returns (bytes,
@@ -298,17 +283,11 @@ func AppendTableDictBSIInto(dst []byte, idx *TableDictBSIIndex) []byte {
 	if idx == nil {
 		return dst
 	}
-	start := len(dst)
-	dst = appendSidecarIdentityHeader(
+	return appendSidecarTable(
 		dst, [4]byte{tableDictBSIMagic0, tableDictBSIMagic1, tableDictBSIMagic2, tableDictBSIMagic3},
-		tableDictBSIVer, uint16(len(idx.Cols)), false, 0, idx.Identity, idx.RowCount,
+		tableDictBSIVer, idx.Identity, idx.RowCount, idx.Cols,
+		func(c *TableDictBSIColumn) (string, bool, []byte) { return c.Name, c.Supported, c.raw },
 	)
-	for i := range idx.Cols {
-		c := &idx.Cols[i]
-		dst = appendSidecarStr(dst, c.Name)
-		dst = appendSidecarOptionalBlob(dst, c.Supported, c.raw)
-	}
-	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
 }
 
 // DecodeTableDictBSIInto validates a TDI1 block (magic, version, flags, CRC32C,

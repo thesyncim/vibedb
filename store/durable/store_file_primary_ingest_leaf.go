@@ -524,10 +524,7 @@ func (c *Table) ingestEncode(
 		if err != nil {
 			return storeio.PageRef{}, err
 		}
-		if err := c.accumulateStructuralLeafLocked(bucket, image, storeio.CommonPrimaryLeafBounds{
-			FileEnd: ws.tx.FileEnd(), NextLogicalID: ws.tx.NextLogicalID(),
-			AllocationQuantum: uint32(c.options.PageSize),
-		}); err != nil {
+		if err := c.accumulateStructuralLeafLocked(bucket, image, c.structuralLeafBounds(ws.tx)); err != nil {
 			return storeio.PageRef{}, err
 		}
 		if err := page.Stage(); err != nil {
@@ -603,10 +600,7 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 					if err != nil {
 						return nil, nil, nil, err
 					}
-					bounds := storeio.CommonPrimaryLeafBounds{
-						FileEnd: tx.FileEnd(), NextLogicalID: tx.NextLogicalID(),
-						AllocationQuantum: uint32(c.options.PageSize),
-					}
+					bounds := c.structuralLeafBounds(tx)
 					if c.primaryExactActive() {
 						// Postings name the bucket: they move with the leaf.
 						if err := c.captureStructuralOldLocked(source.bucket, lease.Page(), bounds); err != nil {

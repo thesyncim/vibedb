@@ -550,9 +550,7 @@ func (c *Table) emitSplitMoves(
 func (c *Table) prepareLeafSplitExactLocked(
 	split *leafSplit, state *fileStoreState, visible, generation uint64,
 ) (primaryExactPrepared, error) {
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID, AllocationQuantum: state.root.PageSize,
-	}
+	bounds := c.primaryLeafBounds(state)
 	bucket := split.route.Bucket
 	if c.structuralScratch == nil {
 		c.structuralScratch = new(structuralPostingScratch)

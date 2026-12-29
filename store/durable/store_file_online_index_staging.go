@@ -287,6 +287,9 @@ func (c *Table) reserveOnlineIndexStagingLocked(
 
 // commitStagingRegionLocked publishes one generation that retires the
 // region the root names, if any, and, when bytes is non-zero, reserves and
+// commitInlineRootLocked publishes nextState under the reader fence and commits
+// the matching free log. Callers that already reserved retirements call
+// publishInlineFencedLocked directly.
 func (c *Table) commitInlineRootLocked(
 	tx *storeio.WriteTransaction,
 	generation uint64,
@@ -298,36 +301,35 @@ func (c *Table) commitInlineRootLocked(
 	if err := c.reserveFileRetirements(); err != nil {
 		return false, err
 	}
+	return true, c.publishInlineFencedLocked(tx, nextState, nextInline, freeLog, true, func() {
+		if onPublish != nil {
+			onPublish()
+		}
+		c.primaryRouter.Load().AdvanceGeneration(generation)
+		c.pageValidator.update(nextState)
+		c.declareSameRows(nextState.root.Generation)
+		c.publishFileState(nextState)
+	})
+}
+
+func (c *Table) publishInlineFencedLocked(
+	tx *storeio.WriteTransaction,
+	nextState *fileStoreState,
+	nextInline storeio.InlineFreeDelta,
+	freeLog freeLogCommit,
+	allowRetire bool,
+	onPublish func(),
+) error {
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	retiring := !c.anyActiveReaders()
+	retiring := allowRetire && !c.anyActiveReaders()
 	absorbedStart := len(c.retirementAbsorbed)
-	if retiring {
-		absorbed := c.retirementAbsorbed
-		var extracted []storeio.FreeExtent
-		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
-			c.retireRefScratch, c.retireScratch,
-			c.neverDurableRetirementOutput(),
-		)
-		c.retirementAbsorbed = absorbed[:len(extracted)]
-	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
-	}
-	if err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed = c.retirementAbsorbed[:absorbedStart]
+	if err := c.publishPrimaryMutationInline(tx, nextState.root, nextInline, retiring); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
-		return true, err
+		return err
 	}
-	if onPublish != nil {
-		onPublish()
-	}
-	c.primaryRouter.Load().AdvanceGeneration(generation)
-	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
-	c.publishFileState(nextState)
+	onPublish()
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.extractNeverDurableRetirements(absorbedStart)
@@ -337,7 +339,7 @@ func (c *Table) commitInlineRootLocked(
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
-	return true, nil
+	return nil
 }
 
 // names a new one. It changes nothing else.

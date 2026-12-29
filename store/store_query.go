@@ -97,38 +97,36 @@ func (s Snapshot) appendWhereKeys(dst []string, kind storeProbeKind, path string
 
 // AppendWhereExistsKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) AppendWhereExistsKeys(dst []string, path string) []string {
-	snap10, _ := c.Snapshot()
-	return snap10.AppendWhereExistsKeys(dst, path)
+	s, _ := c.Snapshot()
+	return s.AppendWhereExistsKeys(dst, path)
 }
 
 // WhereExistsKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) WhereExistsKeys(path string) []string {
-	snap9, _ := c.Snapshot()
-	return snap9.WhereExistsKeys(path)
+	s, _ := c.Snapshot()
+	return s.WhereExistsKeys(path)
 }
 
-// AppendWhereContainsKeys probes the current snapshot. See the Snapshot
-// method.
+// AppendWhereContainsKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) AppendWhereContainsKeys(dst []string, path string, needle []byte) ([]string, error) {
-	snap8, _ := c.Snapshot()
-	return snap8.AppendWhereContainsKeys(dst, path, needle)
+	s, _ := c.Snapshot()
+	return s.AppendWhereContainsKeys(dst, path, needle)
 }
 
 // WhereContainsKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) WhereContainsKeys(path string, needle []byte) ([]string, error) {
-	snap7, _ := c.Snapshot()
-	return snap7.WhereContainsKeys(path, needle)
+	s, _ := c.Snapshot()
+	return s.WhereContainsKeys(path, needle)
 }
 
-// AppendWhereContainsIndexKeys probes the current snapshot. See the Snapshot
-// method.
+// AppendWhereContainsIndexKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) AppendWhereContainsIndexKeys(dst []string, path string, needle vibejson.Index) []string {
-	snap6, _ := c.Snapshot()
-	return snap6.AppendWhereContainsIndexKeys(dst, path, needle)
+	s, _ := c.Snapshot()
+	return s.AppendWhereContainsIndexKeys(dst, path, needle)
 }
 
 // WhereContainsIndexKeys probes the current snapshot. See the Snapshot method.
 func (c *Table) WhereContainsIndexKeys(path string, needle vibejson.Index) []string {
-	snap5, _ := c.Snapshot()
-	return snap5.WhereContainsIndexKeys(path, needle)
+	s, _ := c.Snapshot()
+	return s.WhereContainsIndexKeys(path, needle)
 }

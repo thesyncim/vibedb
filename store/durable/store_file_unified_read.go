@@ -164,21 +164,10 @@ type FilterIntegerExtremaResult struct {
 // through the snapshot's reused chain buffer. A warmed filter scan allocates
 // nothing.
 func (s *Snapshot) initUnifiedCursor(cursor *storeio.PrimaryGraphCursor) (storeio.CommonPrimaryLeafBounds, error) {
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
+	leafBounds := s.leafBounds()
 	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
+		cursor, s.collection.cache, s.state.root.PrimaryRoot,
+		s.catalogBounds(), leafBounds, nil, nil,
 	); err != nil {
 		return storeio.CommonPrimaryLeafBounds{}, err
 	}

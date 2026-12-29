@@ -203,12 +203,7 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		}
 		curState := c.state.Load()
 		rebuiltRouter, routerErr := storeio.BuildResidentPrimaryRouter(
-			c.cache, build.primary, storeio.GlobalTabletCatalogBounds{
-				StoreID:                c.storeID,
-				SelectedRootGeneration: curState.root.Generation,
-				FileEnd:                curState.fileEnd,
-				NextLogicalID:          curState.root.NextLogicalID,
-			},
+			c.cache, build.primary, c.primaryCatalogBounds(curState),
 		)
 		if routerErr != nil {
 			return nil, false, routerErr

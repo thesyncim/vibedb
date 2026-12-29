@@ -79,12 +79,8 @@ func (s *Snapshot) BeginBatchProbe(sc *BatchProbeScratch) BatchProbeSession {
 		router:     router,
 		storeID:    s.state.root.StoreID,
 		generation: gen,
-		bounds: storeio.CommonPrimaryLeafBounds{
-			FileEnd:           s.state.fileEnd,
-			NextLogicalID:     s.state.root.NextLogicalID,
-			AllocationQuantum: s.state.root.PageSize,
-		},
-		canRoute: canRoute,
+		bounds:     s.leafBounds(),
+		canRoute:   canRoute,
 	}
 }
 

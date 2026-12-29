@@ -152,16 +152,8 @@ func (s *Snapshot) VisitRawColumnStreamsFiltered(
 	if len(lower) != 0 && len(upper) != 0 && string(lower) >= string(upper) {
 		return RawStreamResult{Handled: true}, nil
 	}
-	root := &s.state.root
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
 	cursor := &scratch.cursor
-	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, lower, upper,
-	); err != nil {
+	if err := s.initPrimaryCursor(cursor, lower, upper); err != nil {
 		return RawStreamResult{}, err
 	}
 	defer func() {

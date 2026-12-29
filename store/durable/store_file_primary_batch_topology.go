@@ -640,10 +640,7 @@ func (c *Table) prepareTopologyExactContribution(
 			}
 		}
 		if !unchanged {
-			bounds := storeio.CommonPrimaryLeafBounds{
-				FileEnd: target.state.fileEnd, NextLogicalID: target.state.root.NextLogicalID,
-				AllocationQuantum: target.state.root.PageSize,
-			}
+			bounds := c.primaryLeafBounds(target.state)
 			if err := c.captureStructuralContribution(
 				&c.structuralExactOld, target.route.Bucket, nil, bounds, rows.baseRows,
 			); err != nil {
@@ -659,11 +656,7 @@ func (c *Table) prepareTopologyExactContribution(
 	// the source bucket; the remaining floors are fresh tiles.
 	if err := c.captureStructuralOldLocked(
 		target.route.Bucket, path.leafLease.Page(),
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd:           tx.FileEnd(),
-			NextLogicalID:     tx.NextLogicalID(),
-			AllocationQuantum: uint32(c.options.PageSize),
-		},
+		c.structuralLeafBounds(tx),
 	); err != nil {
 		return false, err
 	}

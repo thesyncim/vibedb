@@ -39,50 +39,24 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 	if sc == nil || len(projKeys) == 0 || onBatch == nil || onRaw == nil {
 		return s.RangeMasksBoundsRawBuffer(masks, lower, upper, rawScratch, lowerExclusive, onRaw)
 	}
-	state, router, bounds, catalogBounds, err := s.preparePrimaryMaskGroups(masks)
+	it, err := s.newPrimaryMaskGroupIter(masks, lower, upper, lowerExclusive)
 	if err != nil {
 		return rawScratch, err
 	}
-	if len(s.maskGroups) == 0 {
-		return rawScratch, nil
-	}
-
-	var cursor storeio.PrimaryGraphCursor
-	defer cursor.Close()
-	rooted := false
-	newest := state.root.Generation
-	if s.live != nil {
-		newest = s.live.leaves
-	}
-	for groupAt := range s.maskGroups {
-		group := &s.maskGroups[groupAt]
-		if len(upper) != 0 && bytes.Compare(group.floor, upper) >= 0 {
-			break
-		}
-		if len(lower) != 0 && groupAt+1 < len(s.maskGroups) &&
-			bytes.Compare(s.maskGroups[groupAt+1].floor, lower) <= 0 {
-			continue
-		}
-		if group.selected[0]|group.selected[1]|group.selected[2]|group.selected[3] == 0 {
-			continue
-		}
-		stripe, header, payload, lease, err := s.acquirePrimaryMaskGroupLeaf(
-			state, router, catalogBounds, bounds, group, newest, &cursor, &rooted,
-		)
-		if err != nil {
+	defer it.close()
+	for {
+		group, leafLower, leafUpper, leafExclusive, stripe, header, payload, lease, ok, err := it.next()
+		if err != nil || !ok {
 			return rawScratch, err
 		}
 		if lease.Page() != nil {
-			var ok bool
-			stripe, ok = lease.CompactPrimaryStripe(state.root.StoreID, group.bucket)
-			if !ok {
+			var stripeOK bool
+			stripe, stripeOK = lease.CompactPrimaryStripe(it.state.root.StoreID, group.bucket)
+			if !stripeOK {
 				lease.Release()
 				return rawScratch, storeio.ErrPrimaryExactIndexCorrupt
 			}
 		}
-		leafLower, leafUpper, leafExclusive := maskGroupLeafBounds(
-			s.maskGroups, groupAt, lower, upper, lowerExclusive,
-		)
 		waiting := s.waitingLeaf(group.bucket)
 		var nRows int
 		var projected bool
@@ -105,41 +79,21 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 			}
 		case waiting:
 			rawScratch, err = s.rangePrimaryOverlayMaskedLeaf(
-				header, payload, group.bucket, bounds, group.selected,
+				header, payload, group.bucket, it.bounds, group.selected,
 				leafLower, leafUpper, leafExclusive, rawScratch,
 				func(_ store.Location, key, value []byte) error {
 					return onRaw(key, value)
 				},
 			)
 		default:
-			rawScratch, err = stripe.VisitSelectedPostingRows(
-				group.selected, rawScratch,
-				func(_ uint8, key, raw []byte, overflow bool) error {
-					if !rawKeyWithinBounds(key, leafLower, leafUpper, leafExclusive) {
-						return nil
-					}
-					value := raw
-					if overflow {
-						resolved, rErr := s.collection.appendPrimaryOverflowValue(
-							s.overflowScanValue[:0],
-							storeio.DecodePrimaryOverflowRef(raw), bounds,
-						)
-						if rErr != nil {
-							return rErr
-						}
-						s.overflowScanValue = resolved
-						value = resolved
-					}
-					return onRaw(key, value)
-				},
-			)
+			rawScratch, err = it.visitPostingRows(stripe, group.selected, leafLower, leafUpper, leafExclusive, rawScratch,
+				func(_ uint8, key, value []byte) error { return onRaw(key, value) })
 		}
 		lease.Release()
 		if err != nil {
 			return rawScratch, err
 		}
 	}
-	return rawScratch, nil
 }
 
 // waitingLeaf reports whether rows of bucket may wait in the overlay.

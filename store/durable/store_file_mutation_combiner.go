@@ -288,36 +288,7 @@ func (c *Table) submitPrimaryMutation(
 }
 
 func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
-	combiner := c.mutationCombiner
-	combiner.mu.Lock()
-	defer combiner.mu.Unlock()
-	if combiner.ringLen == 0 {
-		combiner.running = false
-		combiner.leaderState.Store(0)
-		combiner.syncQueueLen()
-		if combiner.waiters > 0 {
-			combiner.cond.Broadcast()
-		}
-		return nil
-	}
-	group := combiner.group[:0]
-	bytesUsed := 0
-	for len(group) < combiner.groupMax && combiner.ringLen > 0 {
-		request := combiner.peekFront()
-		requestBytes := len(request.key) + len(request.value)
-		if len(group) != 0 &&
-			bytesUsed > combiner.byteMax-requestBytes {
-			break
-		}
-		combiner.popFront()
-		group = append(group, request)
-		bytesUsed += requestBytes
-	}
-	combiner.syncQueueLen()
-	combiner.group = group
-	if combiner.waiters > 0 {
-		combiner.cond.Broadcast()
-	}
+	group, _ := c.drainPrimaryMutationGroupLocked(nil)
 	return group
 }
 
@@ -396,11 +367,7 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 	}
 	leaf, err := storeio.AdmittedPrimaryLeafForMutationWithScratch(
 		page, c.storeID, route.Bucket,
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd:           state.fileEnd,
-			NextLogicalID:     state.root.NextLogicalID,
-			AllocationQuantum: state.root.PageSize,
-		}, c.primaryLeafMutationScratch,
+		c.primaryLeafBounds(&state), c.primaryLeafMutationScratch,
 	)
 	if err != nil {
 		return false, err

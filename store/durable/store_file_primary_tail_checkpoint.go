@@ -82,10 +82,7 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 		return nil, fmt.Errorf("%w: primary tail split identity", storeio.ErrInvalidWrite)
 	}
 
-	baseBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID: c.storeID, SelectedRootGeneration: base.root.Generation,
-		FileEnd: base.fileEnd, NextLogicalID: base.root.NextLogicalID,
-	}
+	baseBounds := c.primaryCatalogBounds(base)
 	tabletLease, err := c.cache.Acquire(source.tabletRoute.Ref)
 	if err != nil {
 		return nil, err

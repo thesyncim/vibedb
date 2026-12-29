@@ -515,21 +515,20 @@ func (leaf *storeIndexMaskLeaf) empty() bool {
 	return true
 }
 
-func (node *storeIndexMaskBranch) empty(level uint8) bool {
-	if level == 1 {
-		for _, leaf := range node.leaves {
-			if leaf != nil {
-				return false
-			}
-		}
-		return true
-	}
-	for _, child := range node.children {
-		if child != nil {
+func allNilPtrs[T any](s []*T) bool {
+	for _, p := range s {
+		if p != nil {
 			return false
 		}
 	}
 	return true
+}
+
+func (node *storeIndexMaskBranch) empty(level uint8) bool {
+	if level == 1 {
+		return allNilPtrs(node.leaves[:])
+	}
+	return allNilPtrs(node.children[:])
 }
 
 func (v storeIndexMaskVector) each(fn func(uint32, uint64) bool) {

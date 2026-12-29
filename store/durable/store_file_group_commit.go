@@ -430,20 +430,39 @@ func (c *Table) runGroupCommitLeader(self *primaryMutationRequest) {
 func (c *Table) takePrimaryMutationGroupWithLeader(
 	self *primaryMutationRequest,
 ) (group []*primaryMutationRequest, closed bool) {
+	return c.drainPrimaryMutationGroupLocked(self)
+}
+
+func (c *Table) drainPrimaryMutationGroupLocked(
+	self *primaryMutationRequest,
+) (group []*primaryMutationRequest, closed bool) {
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
 	defer combiner.mu.Unlock()
-	if combiner.closed {
-		self.err = ErrClosed
-		return nil, true
+	if self != nil {
+		if combiner.closed {
+			self.err = ErrClosed
+			return nil, true
+		}
+	} else if combiner.ringLen == 0 {
+		combiner.running = false
+		combiner.leaderState.Store(0)
+		combiner.syncQueueLen()
+		if combiner.waiters > 0 {
+			combiner.cond.Broadcast()
+		}
+		return nil, false
 	}
 	group = combiner.group[:0]
-	group = append(group, self)
-	bytesUsed := len(self.key) + len(self.value)
+	bytesUsed := 0
+	if self != nil {
+		group = append(group, self)
+		bytesUsed = len(self.key) + len(self.value)
+	}
 	for len(group) < combiner.groupMax && combiner.ringLen > 0 {
 		request := combiner.peekFront()
 		requestBytes := len(request.key) + len(request.value)
-		if bytesUsed > combiner.byteMax-requestBytes {
+		if len(group) != 0 && bytesUsed > combiner.byteMax-requestBytes {
 			break
 		}
 		combiner.popFront()

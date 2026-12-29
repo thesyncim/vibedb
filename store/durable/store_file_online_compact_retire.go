@@ -447,13 +447,7 @@ func (c *Table) publishOnlineMigrationRetirementLocked(
 		c.retireScratch = append(c.retireScratch, extent)
 	}
 	generation := state.root.Generation + 1
-	tx, err := c.beginWriteTransaction(c.options.singleDocumentTransactionPages, storeio.WriteTransactionOptions{
-		StoreID: c.storeID, Generation: generation,
-		PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-		NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
-		ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
-		ReusablePromoter: c.reusableExtentPromoter(),
-	})
+	tx, err := c.beginWriteTransaction(c.options.singleDocumentTransactionPages, c.primaryWriteTxOptions(state, generation))
 	if err != nil {
 		return err
 	}

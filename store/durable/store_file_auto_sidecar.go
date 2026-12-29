@@ -660,16 +660,8 @@ func (s *Snapshot) discoverAutoSidecarOptions() (SidecarBundleOptions, bool) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return SidecarBundleOptions{}, false
 	}
-	root := &s.state.root
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), bounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(&cursor, nil, nil); err != nil {
 		return SidecarBundleOptions{}, false
 	}
 	defer cursor.Close()

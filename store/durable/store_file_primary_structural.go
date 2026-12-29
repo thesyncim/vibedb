@@ -412,11 +412,7 @@ func (c *Table) stageFittedStructuralLeaf(tx *storeio.WriteTransaction, bucket s
 		// rebuild the affected postings atomically with the tablet.
 		if err := c.accumulateStructuralLeafLocked(
 			bucket, c.primaryLeafScratch[:extent],
-			storeio.CommonPrimaryLeafBounds{
-				FileEnd:           tx.FileEnd(),
-				NextLogicalID:     tx.NextLogicalID(),
-				AllocationQuantum: uint32(c.options.PageSize),
-			},
+			c.structuralLeafBounds(tx),
 		); err != nil {
 			return storeio.PageRef{}, err
 		}
