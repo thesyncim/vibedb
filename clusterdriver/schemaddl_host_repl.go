@@ -51,15 +51,16 @@ func (h schemaDDLHost) DataDir() string {
 }
 
 func (h schemaDDLHost) CaptureTable() *durable.Table {
-	return h.a.database.getReplicatedCaptureTable()
+	return h.a.database.ReplicatedCaptureTable()
 }
 
 func (h schemaDDLHost) EnsureCaptureStorageLocked() (*durable.Table, error) {
+	// TODO(seam): export DriverStoreOps.EnsureReplicatedCaptureStorageLocked() in sql/driver/cluster_seam_store.go
 	return h.a.database.ensureReplicatedCaptureStorageLocked()
 }
 
 func (h schemaDDLHost) SourceRecoveryCommand() ([]byte, bool) {
-	recovery, _ := h.a.database.getSchemaSourceRecovery().(*schemaddl.SchemaSourceRecoveryProof)
+	recovery, _ := h.a.database.SchemaSourceRecovery().(*schemaddl.SchemaSourceRecoveryProof)
 	if recovery == nil {
 		return nil, false
 	}
@@ -173,8 +174,8 @@ func (h schemaDDLHost) ShadowSource() ([]byte, uint64, error) {
 	if err := h.a.checkActivationBaseLocked(); err != nil {
 		return nil, 0, err
 	}
-	// TODO(seam): export CatalogHost.MarshalJSON() or AppendCatalogHostJSON in sql/driver/cluster_seam_schema.go
-	raw, err := driver.AppendCatalogJSON(nil, h.a.database.Catalog())
+	raw, err := driver.AppendCatalogHostJSON(nil, h.a.database.Catalog())
+	// TODO(seam): export CatalogHost.GetReplicatedShardStore() in sql/driver/cluster_seam_schema.go
 	return raw, h.a.database.Catalog().getReplicatedShardStore().RelationSchemaGeneration, err
 }
 
@@ -201,13 +202,12 @@ func (h schemaDDLHost) ValidateCatalogImage(raw []byte) (uint64, error) {
 }
 
 func (h schemaDDLHost) LowerShadowDDL(source []byte, statement *query.DMLStatement) (bool, bool, error) {
-	// TODO(seam): export CatalogFile / CatalogFileVibe in sql/driver/cluster_seam_schema.go
 	var decoded catalogFileVibe
 	if err := driver.DecodeCatalogJSON(source, &decoded); err != nil {
 		return false, false, err
 	}
 	target := catalogFile(decoded)
-	return target.lowerReplicatedSchemaDDL(statement)
+	return lowerReplicatedSchemaDDL(&target, statement)
 }
 
 func (h schemaDDLHost) BuildShadowImage(
@@ -262,6 +262,7 @@ func (h schemaDDLHost) OpenReplayPlan(source, target []byte, sqlText, dataDir st
 		sourceRS:    sourceRS,
 		collections: driver.NewUint64Map[*durable.Table](len(catalogRS.Relations)),
 	}
+	// TODO(seam): export SchemaDDLTransform field accessors and Close/PrepareExpireTransform/ShouldExpireDocument in sql/driver/cluster_seam_schema.go
 	if parsed, pErr := sqlast.ParseStatement(sqlText); pErr == nil &&
 		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil {
 		alt := parsed.AlterTable
@@ -425,6 +426,7 @@ type schemaDDLReplayPlan struct {
 
 func (p *schemaDDLReplayPlan) Close() error {
 	var resultErr error
+	// TODO(seam): export uint64Map.ForEach/Get/Set (or use a Go map[*durable.Table]) in sql/driver/cluster_seam_store.go
 	p.collections.forEach(func(_ uint64, tbl *durable.Table) bool {
 		resultErr = errors.Join(resultErr, tbl.Close())
 		return true
@@ -471,13 +473,15 @@ func (p *schemaDDLReplayPlan) OpenTarget(targetRoot *os.Root, id schemaddl.Relat
 		return c, relation.Limits.MaxDocumentBytes, hasChecks, nil
 	}
 	meta := p.catalog.Tables.get(relation.Table)
-	candidate := &table{meta: meta}
+	candidate := driver.CloneTableForReplacement(nil, meta)
+	candHost := driver.AsTableHost(candidate)
 	var err error
+	// TODO(seam): export TableHost.SetSchema / CompileSchemaMeta in sql/driver/cluster_seam_apply.go
 	candidate.schema, err = meta.Schema.compile()
 	if err != nil {
 		return nil, 0, false, err
 	}
-	if err := candidate.initColumnarLayout(); err != nil {
+	if err := candHost.InitColumnarLayout(); err != nil {
 		return nil, 0, false, err
 	}
 	file, err := openSchemaDDLRegular(targetRoot, relation.Storage+".vjc", os.O_RDWR)
@@ -485,7 +489,7 @@ func (p *schemaDDLReplayPlan) OpenTarget(targetRoot *os.Root, id schemaddl.Relat
 		return nil, 0, false, err
 	}
 	p.files = append(p.files, file)
-	c, err := durable.Open(file, candidate.durableOptions())
+	c, err := durable.Open(file, candHost.DurableOptions())
 	if err != nil {
 		return nil, 0, false, err
 	}

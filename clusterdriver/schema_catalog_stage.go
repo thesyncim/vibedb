@@ -75,9 +75,9 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 		raw, expectedApplied, authorization,
 		target.RelationSchemaGeneration, targetStorages, sourceStorages,
 		func() (durable.CheckpointMembershipWitness, error) {
-			// TODO(seam): *database staged apply/capture table setters & getters not exposed on DriverHost/DriverStoreOps
-			staged.setReplicatedApplyTable(a.database.getReplicatedApplyTable())
-			staged.setReplicatedCaptureTable(a.database.getReplicatedCaptureTable())
+			// TODO(seam): *database staged apply/capture table setters & DriverStoreOps adapter not exported for staged *database
+			staged.setReplicatedApplyTable(a.database.ReplicatedApplyTable())
+			staged.setReplicatedCaptureTable(a.database.ReplicatedCaptureTable())
 			members, err := replicatedApplyCheckpointMembers(target, staged)
 			if err != nil {
 				return durable.CheckpointMembershipWitness{}, err
@@ -187,7 +187,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	if targetIdentity.Binding != wantBinding ||
 		targetIdentity.RelationSchemaGeneration != wantBinding.Authority.SchemaGeneration ||
 		targetIdentity.LogID != current.LogID ||
-		ValidateReplicatedUserTableName(targetIdentity.UserTable) != nil ||
+		validateReplicatedUserTableName(targetIdentity.UserTable) != nil ||
 		!slices.Equal(targetIdentity.UserPrimaryKeys, current.UserPrimaryKeys) ||
 		targetSS == nil ||
 		*targetSS != *currentSS ||
@@ -238,13 +238,14 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		if openErr != nil {
 			return proof, openErr
 		}
+		// TODO(seam): export TableHost.SetSchema/SetDurable/SetPrimary/File constructor for unpublished relation staging in sql/driver/cluster_seam_store.go
 		candidate := &table{meta: meta, file: file}
 		candidate.schema, openErr = meta.Schema.compile()
 		if openErr != nil {
 			_ = file.Close()
 			return proof, openErr
 		}
-		options := candidate.durableOptions()
+		options := driver.AsTableHost(candidate).DurableOptions()
 		options.Indexes = nil
 		candidate.collection, openErr = durable.Open(file, options)
 		if openErr != nil {

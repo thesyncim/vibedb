@@ -39,6 +39,7 @@ func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.
 	if err != nil {
 		return nil, nil, zero, err
 	}
+	// TODO(seam): use driver.ImageTable once clusterdriver promotion helpers accept it or expose ImageTable alias/wrapper in clusterdriver
 	apply, identity, err := db.openReplicatedApplyWithSchemaAudit(id, bootstrap, options, nil, nil, image.Rows)
 	if err != nil {
 		return nil, nil, zero, errors.Join(err, db.Close())
@@ -58,6 +59,7 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	if err = validateReplicatedCatalog(c); err != nil {
 		return image, store, apply, err
 	}
+	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() (or replicated metadata decode helpers) in sql/driver/cluster_seam_schema.go
 	store = *c.getReplicatedShardStore()
 	applyMeta := c.getReplicatedApply()
 	apply = applyMeta.identity()

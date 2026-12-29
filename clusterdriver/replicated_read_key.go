@@ -33,8 +33,7 @@ func (a *ReplicatedApply) readReuseDataKey(
 }
 
 func reuseKeyFromReplRead(k replread.ReuseKey, parameterTypes []sqldriver.ParamType) replicatedReadReuseKey {
-	// TODO(seam): catalogLayoutIdentity is unexported in sql/driver; expose an opaque layout token type (e.g. LayoutToken).
-	token, _ := k.LayoutToken.(*catalogLayoutIdentity)
+	token, _ := k.LayoutToken.(*sqldriver.LayoutToken)
 	return replicatedReadReuseKey{
 		sql:              k.SQL,
 		paramTypes:       parameterTypes,
@@ -65,32 +64,25 @@ func (k replicatedReadReuseKey) toReplRead() replread.ReuseKey {
 func (a *ReplicatedApply) validateReadReuseKey(
 	key replicatedReadReuseKey, prepared *sqldriver.Prepared,
 ) error {
-	// TODO(seam): Prepared/Session/conn unexported fields (statement, session, conn, db, tx, layoutEpoch, preparedReadPrimaryKeyPathsMatch) are not exposed.
-	if prepared == nil || prepared.statement == nil || prepared.statement.query == nil ||
-		prepared.session == nil || prepared.session.conn == nil {
+	if key.layoutToken == nil {
 		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
-	connection := prepared.session.conn
-	if connection.db != a.database || key.layoutToken == nil {
+	connToken, table, ok := sqldriver.PreparedLayoutToken(prepared, a.database)
+	if !ok {
 		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
-	var connToken *catalogLayoutIdentity
-	if connection.pointExecution() != nil {
-		connToken = connection.pointExecution().layoutToken()
-	} else if connection.tx != nil {
-		connToken = connection.tx.layoutEpoch.identityToken()
-	} else {
+	if connToken == nil {
 		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	if err := replread.ValidateReuseKey(
 		replReadKeyHost{a: a},
 		key.toReplRead(),
-		prepared.statement.query.Table(),
+		table,
 		connToken,
 	); err != nil {
 		return err
 	}
-	if !prepared.statement.preparedReadPrimaryKeyPathsMatch(key.primaryPaths[:key.primaryPathCount]) {
+	if !sqldriver.PreparedPrimaryKeyPathsMatch(prepared, key.primaryPaths[:key.primaryPathCount]) {
 		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	return nil

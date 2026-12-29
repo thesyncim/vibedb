@@ -51,6 +51,7 @@ func DescribeReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogDe
 	if err != nil {
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
+	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() and CatalogFile.Tables lookup in sql/driver/cluster_seam_schema.go
 	identity := catalog.getReplicatedShardStore().Clone()
 	logical, err := ReplicatedRelationManifestDigest(identity)
 	if err != nil {
@@ -84,7 +85,6 @@ func openReplicatedSchemaCatalogImage(
 	envelopeMagic := driver.CatalogEnvelopeMagic()
 	commitMagic := driver.CatalogCommitMagic()
 	if bytes.HasPrefix(raw, envelopeMagic[:]) || bytes.HasPrefix(raw, commitMagic[:]) {
-		// TODO(seam): export UnwrapCatalogEnvelope in sql/driver/cluster_seam_schema.go
 		unwrapped, err := unwrapCatalogEnvelope(raw)
 		if err != nil {
 			return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
@@ -94,7 +94,6 @@ func openReplicatedSchemaCatalogImage(
 	if len(raw) == 0 || !utf8.Valid(raw) {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
-	// TODO(seam): export CatalogFile / CatalogFileVibe (or opaque catalog handle) in sql/driver/cluster_seam_schema.go
 	var decoded catalogFileVibe
 	if err := driver.DecodeCatalogJSON(raw, &decoded); err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
@@ -120,9 +119,9 @@ func openReplicatedSchemaCatalogImage(
 		)
 	}
 	identity := *catalogRS
-	// TODO(seam): export (*table).replicatedApplyLocalIndexes or TableMetaHost.LocalIndexes in sql/driver/cluster_seam_schema.go
+	// TODO(seam): export CatalogFile.Tables.Get(name) in sql/driver/cluster_seam_schema.go
 	manifest, err := ReplicatedSchemaManifest(identity, catalogApply.Placement,
-		(&table{meta: catalog.Tables.get(identity.UserTable)}).replicatedApplyLocalIndexes())
+		replicatedApplyLocalIndexes(driver.AsTableHost(driver.CloneTableForReplacement(nil, catalog.Tables.get(identity.UserTable)))))
 	if err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
@@ -146,17 +145,18 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	if err != nil {
 		return ReplicatedSchemaCatalogImage{}, err
 	}
-	if d == nil || d.connector == nil {
+	conn := d.ConnectorHost()
+	if d == nil || conn == nil {
 		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
 	}
-	d.connector.Lock()
-	if d.connector.Closed() || d.connector.Driver() == nil {
-		d.connector.Unlock()
+	conn.Lock()
+	if conn.Closed() || conn.Driver() == nil {
+		conn.Unlock()
 		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
 	}
-	core := d.connector.Driver()
+	core := conn.Driver()
 	core.RLock()
-	d.connector.Unlock()
+	conn.Unlock()
 	defer core.RUnlock()
 	if core.Closed() {
 		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
@@ -173,7 +173,7 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	coreSS := core.Catalog().getShardStore()
 	if next.Binding != wantBinding || next.LogID != current.LogID ||
 		next.RelationSchemaGeneration != current.RelationSchemaGeneration+1 ||
-		ValidateReplicatedUserTableName(next.UserTable) != nil ||
+		validateReplicatedUserTableName(next.UserTable) != nil ||
 		!slices.Equal(next.UserPrimaryKeys, current.UserPrimaryKeys) ||
 		targetSS == nil || coreSS == nil ||
 		*targetSS != *coreSS {

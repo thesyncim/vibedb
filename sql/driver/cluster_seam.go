@@ -101,7 +101,23 @@ type CatalogHost interface {
 	TableCount() int
 	ViewCount() int
 	TableMeta(name string) (*tableMeta, bool)
+	SetTableMeta(name string, meta *tableMeta)
+	RemoveTableMeta(name string)
 	LookupTableMeta(name string) (TableMetaHost, bool)
+	GetShardStore() *ShardStoreIdentity
+	GetShardStoreErr() (*ShardStoreIdentity, error)
+	SetShardStore(v *ShardStoreIdentity)
+	GetShardStoreFence() *ShardStoreFence
+	SetShardStoreFence(v *ShardStoreFence)
+	GetReplicatedShardStore() *ReplicatedShardStoreIdentity
+	GetReplicatedShardStoreErr() (*ReplicatedShardStoreIdentity, error)
+	SetReplicatedShardStore(v *ReplicatedShardStoreIdentity)
+	GetReplicatedApply() *replicatedApplyMeta
+	GetReplicatedApplyErr() (*replicatedApplyMeta, error)
+	SetReplicatedApply(v *replicatedApplyMeta)
+	GetReplicatedChildApply() *replicatedApplyMeta
+	GetReplicatedChildApplyErr() (*replicatedApplyMeta, error)
+	SetReplicatedChildApply(v *replicatedApplyMeta)
 	EnsureObjectMaps()
 }
 
@@ -211,6 +227,17 @@ type DriverHost interface {
 	TablePathForMeta(meta *tableMeta) string
 	NextTableSchemaRevLocked() uint64
 	AdvanceLayoutEpochLocked()
+	CatalogWritePending() bool
+	SetCatalogWritePending(pending bool)
+	CatalogFencePending() bool
+	SetCatalogFencePending(pending bool)
+	GetClusterSlot(key string) any
+	SetClusterSlot(key string, val any)
+	GetSchemaTransition() []byte
+	GetSchemaMembership() durable.CheckpointMembershipWitness
+	GetSchemaAuthorization() [32]byte
+	GetSchemaCatalogCAS() [32]byte
+	CachedReplicatedShardStore() *ReplicatedShardStoreIdentity
 	Close() error
 }
 
@@ -223,6 +250,7 @@ type ConnectorHost interface {
 	SetClosed(closed bool)
 	Refs() int
 	IncrementRefs()
+	AddRef()
 	Exclusive() bool
 	SetExclusive(exclusive bool)
 	Driver() DriverHost
@@ -388,6 +416,53 @@ func (h catalogHost) TableMeta(name string) (*tableMeta, bool) {
 		return nil, false
 	}
 	return h.c.Tables.find(name)
+}
+
+func (h catalogHost) SetTableMeta(name string, meta *tableMeta) {
+	if h.c == nil {
+		return
+	}
+	h.c.Tables.set(name, meta)
+}
+
+func (h catalogHost) RemoveTableMeta(name string) {
+	if h.c == nil {
+		return
+	}
+	h.c.Tables.remove(name)
+}
+
+func (h catalogHost) GetShardStore() *ShardStoreIdentity { return h.c.getShardStore() }
+func (h catalogHost) GetShardStoreErr() (*ShardStoreIdentity, error) {
+	return h.c.getShardStoreErr()
+}
+func (h catalogHost) SetShardStore(v *ShardStoreIdentity) { h.c.setShardStore(v) }
+func (h catalogHost) GetShardStoreFence() *ShardStoreFence {
+	return h.c.getShardStoreFence()
+}
+func (h catalogHost) SetShardStoreFence(v *ShardStoreFence) { h.c.setShardStoreFence(v) }
+func (h catalogHost) GetReplicatedShardStore() *ReplicatedShardStoreIdentity {
+	return h.c.getReplicatedShardStore()
+}
+func (h catalogHost) GetReplicatedShardStoreErr() (*ReplicatedShardStoreIdentity, error) {
+	return h.c.getReplicatedShardStoreErr()
+}
+func (h catalogHost) SetReplicatedShardStore(v *ReplicatedShardStoreIdentity) {
+	h.c.setReplicatedShardStore(v)
+}
+func (h catalogHost) GetReplicatedApply() *replicatedApplyMeta { return h.c.getReplicatedApply() }
+func (h catalogHost) GetReplicatedApplyErr() (*replicatedApplyMeta, error) {
+	return h.c.getReplicatedApplyErr()
+}
+func (h catalogHost) SetReplicatedApply(v *replicatedApplyMeta) { h.c.setReplicatedApply(v) }
+func (h catalogHost) GetReplicatedChildApply() *replicatedApplyMeta {
+	return h.c.getReplicatedChildApply()
+}
+func (h catalogHost) GetReplicatedChildApplyErr() (*replicatedApplyMeta, error) {
+	return h.c.getReplicatedChildApplyErr()
+}
+func (h catalogHost) SetReplicatedChildApply(v *replicatedApplyMeta) {
+	h.c.setReplicatedChildApply(v)
 }
 
 func (h catalogHost) LookupTableMeta(name string) (TableMetaHost, bool) {
@@ -645,6 +720,44 @@ func (c *catalogFile) setReplicatedChildApply(v *replicatedApplyMeta) {
 	encodeClusterExt(c, &c.replicatedChildApplyRaw, v, nil, func(m replicatedApplyMeta) replicatedApplyMetaVibe { return replicatedApplyMetaVibe{meta: m} })
 }
 
+// Exported catalogFile extension accessors for clusterdriver staging and validation paths.
+func (c *catalogFile) GetShardStore() *ShardStoreIdentity { return c.getShardStore() }
+func (c *catalogFile) GetShardStoreErr() (*ShardStoreIdentity, error) {
+	return c.getShardStoreErr()
+}
+func (c *catalogFile) SetShardStore(v *ShardStoreIdentity) { c.setShardStore(v) }
+func (c *catalogFile) HasShardStoreFence() bool            { return c.hasShardStoreFence() }
+func (c *catalogFile) GetShardStoreFence() *ShardStoreFence {
+	return c.getShardStoreFence()
+}
+func (c *catalogFile) SetShardStoreFence(v *ShardStoreFence) { c.setShardStoreFence(v) }
+func (c *catalogFile) GetReplicatedShardStore() *ReplicatedShardStoreIdentity {
+	return c.getReplicatedShardStore()
+}
+func (c *catalogFile) GetReplicatedShardStoreErr() (*ReplicatedShardStoreIdentity, error) {
+	return c.getReplicatedShardStoreErr()
+}
+func (c *catalogFile) SetReplicatedShardStore(v *ReplicatedShardStoreIdentity) {
+	c.setReplicatedShardStore(v)
+}
+func (c *catalogFile) HasReplicatedApply() bool { return c.hasReplicatedApply() }
+func (c *catalogFile) GetReplicatedApply() *replicatedApplyMeta {
+	return c.getReplicatedApply()
+}
+func (c *catalogFile) GetReplicatedApplyErr() (*replicatedApplyMeta, error) {
+	return c.getReplicatedApplyErr()
+}
+func (c *catalogFile) SetReplicatedApply(v *replicatedApplyMeta) { c.setReplicatedApply(v) }
+func (c *catalogFile) GetReplicatedChildApply() *replicatedApplyMeta {
+	return c.getReplicatedChildApply()
+}
+func (c *catalogFile) GetReplicatedChildApplyErr() (*replicatedApplyMeta, error) {
+	return c.getReplicatedChildApplyErr()
+}
+func (c *catalogFile) SetReplicatedChildApply(v *replicatedApplyMeta) {
+	c.setReplicatedChildApply(v)
+}
+
 // databaseHost adapts *database to DriverHost.
 type databaseHost struct {
 	d *database
@@ -735,6 +848,43 @@ func (h databaseHost) NextTableSchemaRevLocked() uint64 {
 func (h databaseHost) AdvanceLayoutEpochLocked() {
 	h.d.advanceLayoutEpochLocked()
 }
+func (h databaseHost) CatalogWritePending() bool {
+	return h.d != nil && h.d.catalogWritePending
+}
+func (h databaseHost) SetCatalogWritePending(pending bool) {
+	if h.d != nil {
+		h.d.catalogWritePending = pending
+	}
+}
+func (h databaseHost) CatalogFencePending() bool {
+	return h.d != nil && h.d.catalogFencePending
+}
+func (h databaseHost) SetCatalogFencePending(pending bool) {
+	if h.d != nil {
+		h.d.catalogFencePending = pending
+	}
+}
+func (h databaseHost) GetClusterSlot(key string) any {
+	return h.d.getClusterSlot(key)
+}
+func (h databaseHost) SetClusterSlot(key string, val any) {
+	h.d.setClusterSlot(key, val)
+}
+func (h databaseHost) GetSchemaTransition() []byte {
+	return h.d.getSchemaTransition()
+}
+func (h databaseHost) GetSchemaMembership() durable.CheckpointMembershipWitness {
+	return h.d.getSchemaMembership()
+}
+func (h databaseHost) GetSchemaAuthorization() [32]byte {
+	return h.d.getSchemaAuthorization()
+}
+func (h databaseHost) GetSchemaCatalogCAS() [32]byte {
+	return h.d.getSchemaCatalogCAS()
+}
+func (h databaseHost) CachedReplicatedShardStore() *ReplicatedShardStoreIdentity {
+	return h.d.cachedReplicatedShardStore()
+}
 func (h databaseHost) Close() error {
 	return h.d.close()
 }
@@ -784,6 +934,7 @@ func (h connectorHost) IncrementRefs() {
 		h.c.refs++
 	}
 }
+func (h connectorHost) AddRef()              { h.IncrementRefs() }
 func (h connectorHost) Exclusive() bool      { return h.c.isExclusive() }
 func (h connectorHost) SetExclusive(v bool)  { h.c.setExclusive(v) }
 func (h connectorHost) Driver() DriverHost   { return h.c.db.driverHost() }
@@ -826,6 +977,7 @@ type databaseClusterState struct {
 	cacheMu                  sync.RWMutex
 	cachedReplicatedStoreRaw []byte
 	cachedReplicatedStore    *ReplicatedShardStoreIdentity
+	slots                    map[string]any
 
 	connMu sync.RWMutex
 	conns  map[*conn]*connClusterState
@@ -1005,6 +1157,51 @@ func setConnClusterField[T comparable](c *conn, field func(*connClusterState) *T
 func (d *database) setClusterRoutingState(routing *clusterRouting) {
 	setDBClusterField(d, func(cs *databaseClusterState) **clusterRouting { return &cs.routing }, routing)
 }
+
+func (d *database) getClusterSlot(key string) any {
+	cs := d.clusterStatePtr()
+	if cs == nil {
+		return nil
+	}
+	cs.cacheMu.RLock()
+	v := cs.slots[key]
+	cs.cacheMu.RUnlock()
+	return v
+}
+
+func (d *database) setClusterSlot(key string, val any) {
+	if d == nil {
+		return
+	}
+	if val == nil {
+		cs := d.clusterStatePtr()
+		if cs == nil {
+			return
+		}
+		cs.cacheMu.Lock()
+		delete(cs.slots, key)
+		cs.cacheMu.Unlock()
+		return
+	}
+	cs := d.ensureClusterState()
+	cs.cacheMu.Lock()
+	if cs.slots == nil {
+		cs.slots = make(map[string]any)
+	}
+	cs.slots[key] = val
+	cs.cacheMu.Unlock()
+}
+
+// Well-known opaque cluster slot keys for DriverHost.GetClusterSlot/SetClusterSlot.
+const (
+	ClusterSlotServingClaim                 = "serving_claim"
+	ClusterSlotReplicatedApplyClaim         = "replicated_apply_claim"
+	ClusterSlotReplicatedChildStageClaim    = "replicated_child_stage_claim"
+	ClusterSlotReplicatedSnapshotStageClaim = "replicated_snapshot_stage_claim"
+	ClusterSlotReplicatedRestoreStageClaim  = "replicated_restore_stage_claim"
+	ClusterSlotReplicatedRelations          = "replicated_relations"
+	ClusterSlotReplicatedRelationDirectory  = "replicated_relation_directory"
+)
 
 func (d *database) getServingClaim() *ShardStoreServingClaim {
 	return getDBClusterField(d, func(cs *databaseClusterState) **ShardStoreServingClaim { return &cs.servingClaim })

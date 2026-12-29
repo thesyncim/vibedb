@@ -22,9 +22,9 @@ var (
 type ReplicatedChildStage struct {
 	mu sync.Mutex
 
-	owner    *dbConnector
-	database *database
-	table    *table
+	owner    sqldriver.ConnectorHost
+	database sqldriver.DriverStoreOps
+	table    sqldriver.TableHost
 	base     ReplicatedShardStoreIdentity
 	options  ReplicatedApplyOptions
 	stage    *replstore.ChildStage
@@ -64,7 +64,7 @@ func (d *Database) OpenReplicatedChildStage(
 	}
 	expected = ownedReplicatedShardStoreIdentity(expected)
 	applyOptions.Placement = ownedReplicatedPlacementProfile(applyOptions.Placement)
-	if d == nil || d.connector == nil {
+	if d.ConnectorHost() == nil {
 		return nil, sqldriver.ErrDatabaseClosed
 	}
 	claim := &ReplicatedChildStage{base: expected, options: applyOptions}
@@ -209,18 +209,20 @@ func (s *ReplicatedChildStage) Close() error {
 		s.closed = true
 		return nil
 	}
-	connector.mu.Lock()
-	core.mu.Lock()
-	if core.getReplicatedChildStageClaim() != s || !connector.isExclusive() {
-		core.mu.Unlock()
-		connector.mu.Unlock()
+	connector.Lock()
+	core.Lock()
+	// TODO(seam): DriverStoreOps does not expose ReplicatedChildStageClaim()/SetReplicatedChildStageClaim() or unlocked connector.release().
+	if core.Core().getReplicatedChildStageClaim() != s || !connector.Exclusive() {
+		core.Unlock()
+		connector.Unlock()
 		return ErrReplicatedChildStageClosed
 	}
-	core.setReplicatedChildStageClaim(nil)
-	connector.setExclusive(false)
+	core.Core().setReplicatedChildStageClaim(nil)
+	connector.SetExclusive(false)
 	s.closed = true
 	s.stage = nil
-	core.mu.Unlock()
-	connector.mu.Unlock()
-	return connector.release()
+	core.Unlock()
+	err := connector.ReleaseLocked()
+	connector.Unlock()
+	return err
 }

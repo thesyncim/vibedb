@@ -1,6 +1,10 @@
 package clusterdriver
 
-import "errors"
+import (
+	"errors"
+
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+)
 
 // PrepareReplicatedSnapshotTarget reserves the complete allocator-issued apply
 // identity in an empty bound SQL root. It creates neither a state machine nor a
@@ -33,32 +37,31 @@ func OpenReplicatedSnapshotTarget(
 	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
 		return nil, err
 	}
-	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode:                    shardStoreOpenReplicatedSnapshotTarget,
-		expectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
-		expectedReplicatedApply: expectedApply,
-		openOptions:             options,
+	core, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode:                    sqldriver.ShardStoreOpenReplicatedSnapshotTarget,
+		ExpectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
+		ExpectedReplicatedApply: expectedApply,
+		OpenOptions:             options,
 	})
 	if err != nil {
 		return nil, err
 	}
-	d := &Database{connector: &dbConnector{db: core}}
+	d := wrapOpenedDatabase(core)
 	valid := true
-	if core.catalog.getReplicatedChildApply() != nil {
-		valid = core.checkpointGroup == nil && core.catalog.getReplicatedApply() == nil
+	if core.Catalog().HasReplicatedChildApply() {
+		valid = core.CheckpointGroup() == nil && !core.Catalog().HasReplicatedApply()
 		for ordinal := 0; valid && ordinal < int(expected.RelationCount); ordinal++ {
-			table := core.tables.get(expected.Relations[ordinal].Table)
-			valid = table != nil && table.collection != nil && table.collection.Len() == 0
+			th, ok := core.LookupTableHost(expected.Relations[ordinal].Table)
+			valid = ok && th != nil && th.Durable() != nil && th.Durable().Len() == 0
 		}
-	} else if core.checkpointGroup != nil {
-		_, valid = core.checkpointGroup.SeedAppliedIndex()
+	} else if core.CheckpointGroup() != nil {
+		_, valid = core.CheckpointGroup().SeedAppliedIndex()
 	}
 	if !valid {
 		return nil, errors.Join(ErrReplicatedSnapshotStageProof, d.Close())
 	}
 	// A missing group may have caused normal table recovery to clear its
 	// pending flag. Snapshot-only opens never authorize ordinary SQL/apply.
-	core.setReplicatedSeedPending(true)
+	core.SetReplicatedSeedPending(true)
 	return d, nil
 }

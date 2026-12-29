@@ -88,8 +88,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	}
 	var raw []byte
 	if err == nil {
-		// TODO(seam): export CatalogHost.MarshalJSON() or AppendCatalogHostJSON in sql/driver/cluster_seam_schema.go
-		raw, err = driver.AppendCatalogJSON(nil, core.Catalog())
+		raw, err = driver.AppendCatalogHostJSON(nil, core.Catalog())
 	}
 	if err == nil && online != nil {
 		// The online copy pairs this cut with a capture cursor at the same
@@ -114,7 +113,6 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 			return result, errors.Join(err, driver.ErrTransactionConflict)
 		}
 	}
-	// TODO(seam): export CatalogFile / CatalogFileVibe in sql/driver/cluster_seam_schema.go
 	var decoded catalogFileVibe
 	if err := driver.DecodeCatalogJSON(raw, &decoded); err != nil {
 		return result, err
@@ -126,7 +124,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	for _, rel := range identity.Relations {
 		sourceRelByTable.PutString(rel.Table, schemaddl.RelationID(rel.Relation))
 	}
-	transform, noOp, err := target.lowerReplicatedSchemaDDLForIdentity(statement, identity)
+	transform, noOp, err := lowerReplicatedSchemaDDLForIdentity(&target, statement, identity)
 	defer transform.close()
 	if err != nil || noOp {
 		return ReplicatedSchemaDDLTarget{NoOp: noOp}, err
@@ -152,7 +150,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		meta := target.Tables.get(relation.Table)
 		meta.Storage, relation.Storage, meta.Materialized = storage, storage, true
 	}
-	target.refreshSchemaDDLTargetIdentity(identity)
+	refreshSchemaDDLTargetIdentity(&target, identity)
 	if reserve != nil {
 		if err := reserve(&target); err != nil {
 			return result, err
@@ -185,12 +183,14 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		}
 		relation := &identity.Relations[ordinal]
 		meta := target.Tables.get(relation.Table)
-		candidate := &table{meta: meta}
+		candidate := driver.CloneTableForReplacement(nil, meta)
+		candHost := driver.AsTableHost(candidate)
+		// TODO(seam): export TableHost.SetSchema / CompileSchemaMeta in sql/driver/cluster_seam_apply.go
 		candidate.schema, err = meta.Schema.compile()
 		if err != nil {
 			return result, err
 		}
-		if err := candidate.initColumnarLayout(); err != nil {
+		if err := candHost.InitColumnarLayout(); err != nil {
 			return result, err
 		}
 		path := filepath.Join(directory, relation.Storage+".vjc")
@@ -199,7 +199,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 			return result, err
 		}
 		created = append(created, path)
-		collection, err := durable.Create(file, candidate.durableOptions())
+		collection, err := durable.Create(file, candHost.DurableOptions())
 		if err == nil && !truncate {
 			var sourceID schemaddl.RelationID
 			var existed bool
@@ -218,8 +218,8 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 					rowTransform = &transform
 				}
 				err = copyReplicatedSchemaRelation(ctx, &cut, sourceID, collection, checkMeta, rowTransform, relation.Limits.MaxDocumentBytes)
-				if err == nil && ordinal == 0 && candidate.isColumnar() && (transform.seal || transform.expirePartitions) {
-					_, err = collection.SealWideColumnar(nil, candidate.resolveColumnarSkipTextCols())
+				if err == nil && ordinal == 0 && candHost.IsColumnar() && (transform.seal || transform.expirePartitions) {
+					_, err = collection.SealWideColumnar(nil, resolveColumnarSkipTextCols(candidate))
 				}
 			}
 		}
@@ -279,7 +279,8 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	return ReplicatedSchemaDDLTarget{Catalog: raw, Proof: proof}, nil
 }
 
-func (target *catalogFile) refreshSchemaDDLTargetIdentity(identity *ReplicatedShardStoreIdentity) {
+func refreshSchemaDDLTargetIdentity(target *catalogFile, identity *ReplicatedShardStoreIdentity) {
+	// TODO(seam): export CatalogFile.Get/SetReplicatedShardStore(), Get/SetReplicatedApply(), and Tables.Get() in sql/driver/cluster_seam_schema.go
 	if identity == nil {
 		identity = target.getReplicatedShardStore()
 	}
@@ -287,7 +288,7 @@ func (target *catalogFile) refreshSchemaDDLTargetIdentity(identity *ReplicatedSh
 	identity.UserStorage = identity.Relations[0].Storage
 	meta := target.Tables.get(identity.UserTable)
 	identity.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(meta.Indexes)
-	identity.Relations[0].SchemaDigest = meta.replicatedDigest()
+	identity.Relations[0].SchemaDigest = driver.AsTableMetaOps(meta).ReplicatedDigest()
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(*identity)
 	target.setReplicatedShardStore(identity)
 	apply := target.getReplicatedApply()
@@ -323,7 +324,8 @@ func UniqueGlobalIndexRelationName(table, indexName string) string {
 	return schemaddl.UniqueGlobalIndexRelationName(table, indexName, validateReplicatedBundleRelationName)
 }
 
-func (t *table) resolveColumnarSkipTextCols() []int {
+// TODO(seam): export TableHost.ColumnarCols() (or ResolveColumnarSkipTextCols) in sql/driver/cluster_seam_apply.go
+func resolveColumnarSkipTextCols(t *table) []int {
 	if t == nil || len(t.columnarCols) == 0 {
 		return nil
 	}

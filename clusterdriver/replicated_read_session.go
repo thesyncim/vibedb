@@ -2,7 +2,6 @@ package clusterdriver
 
 import (
 	"context"
-	"errors"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/query"
@@ -24,9 +23,7 @@ func (a replReadCutAdapter) OwnsKey(relation uint16, key []byte) bool {
 
 // ReplicatedReadSession executes SQL against a borrowed, quorum-fenced cut.
 type ReplicatedReadSession struct {
-	session sqldriver.Session
-	// TODO(seam): conn is unexported in sql/driver; expose a read-session host/factory API.
-	conn           conn
+	handle         *sqldriver.ReadSessionHandle
 	pointProof     replicatedPointSessionProof
 	pointExecution replicatedPointExecution
 }
@@ -53,17 +50,16 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.cachedReplicatedShardStore()
+	base := sqldriver.DriverCachedReplicatedStore(a.database)
 	baseCut := cut.BaseDataCut()
 	if base == nil || baseCut == nil || !a.machine.OwnsAsOfReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	if options.Workers == 0 {
-		options.Workers = sqldriver.DriverQueryWorkers
+	handle, err := sqldriver.NewReadCutSession(a.database, options, int(base.RelationCount), nil)
+	if err != nil {
+		return nil, err
 	}
-	reader := &ReplicatedReadSession{}
-	transaction := newReplicatedReadTx(a.database, reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replread.RelationID(ordinal + 1)
 		snapshot, admitted := baseCut.Relation(id)
@@ -71,62 +67,21 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 			continue
 		}
 		name := base.Relations[ordinal].Table
-		layout, exists := transaction.layoutEpoch.tableLayout(name)
-		if !exists || snapshot == nil {
+		rt, err := handle.AttachTable(name, snapshot, replReadCutAdapter{cut: baseCut}, uint16(id), true)
+		if err != nil {
 			return nil, ErrReplicatedApplyMismatch
 		}
-		state, err := sqldriver.NewTransactionTableState(name, layout, true)
-		if err != nil {
-			return nil, err
-		}
-		state.snapshot, state.readCut, state.readRelation = snapshot, replReadCutAdapter{cut: baseCut}, uint16(id)
-		state.filterSource = query.NewFileFilterSource(state)
 		if err := replread.OverlayAsOfUndo(
-			cut, id, snapshot, state.incarnation.isColumnar(), sqldriver.HasColumnarKeyInSnapshot,
+			cut, id, snapshot, rt.IsColumnar(), sqldriver.HasColumnarKeyInSnapshot,
 			func(m replread.AsOfUndoMutation) error {
-				// TODO(seam): txMutation and state.writes are unexported in sql/driver.
-				state.writes.insertBytes(m.Key, txMutation{
-					bytes:   m.Before,
-					remove:  m.Remove,
-					existed: m.Existed,
-				})
+				rt.InsertUndoMutation(m.Key, m.Before, m.Remove, m.Existed)
 				return nil
 			},
 		); err != nil {
 			return nil, err
 		}
-		transaction.tables.set(name, state)
 	}
-	return finishReplicatedReadSession(a.database, reader, transaction, options, nil), nil
-}
-
-// TODO(seam): database.layoutEpoch, tx, txTable, and Session internals are unexported in sql/driver.
-func newReplicatedReadTx(db sqldriver.DriverHost, reader *ReplicatedReadSession, relationCount uint16) *tx {
-	epoch := db.layoutEpoch.Load()
-	return &tx{
-		conn: &reader.conn, readOnly: true, isolation: sqldriver.IsolationRepeatableRead,
-		borrowedSnapshots: true, layoutEpoch: epoch, views: epoch.views,
-		tables: sqldriver.NewNameTable[*txTable](int(relationCount)),
-	}
-}
-
-func finishReplicatedReadSession(
-	db sqldriver.DriverHost,
-	reader *ReplicatedReadSession,
-	transaction *tx,
-	options query.ExecOptions,
-	prepared []*sqldriver.Prepared,
-) *ReplicatedReadSession {
-	reader.conn.db = db
-	reader.conn.setDirectWritesFenced(true)
-	reader.conn.exec.Options = options
-	sqldriver.AdoptConnClock(&reader.conn, options.Clock)
-	transaction.conn = &reader.conn
-	reader.conn.tx = transaction
-	reader.session = sqldriver.Session{
-		conn: &reader.conn, state: sqldriver.SessionInTransaction, prepared: prepared,
-	}
-	return reader
+	return &ReplicatedReadSession{handle: handle}, nil
 }
 
 func (a *ReplicatedApply) newDataReadSessionInto(
@@ -146,28 +101,19 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.cachedReplicatedShardStore()
+	base := sqldriver.DriverCachedReplicatedStore(a.database)
 	if base == nil || !a.machine.OwnsDataReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	if options.Workers == 0 {
-		options.Workers = sqldriver.DriverQueryWorkers
+	var reuseHandle *sqldriver.ReadSessionHandle
+	if reuse != nil {
+		reuseHandle = reuse.handle
 	}
-	reader := reuse
-	var prepared []*sqldriver.Prepared
-	if reader == nil {
-		reader = &ReplicatedReadSession{}
-	} else {
-		if reader.session.current != nil || reader.conn.open {
-			return nil, sqldriver.ErrCursorOpen
-		}
-		if reader.conn.tx != nil {
-			return nil, errors.New("vibedb: reusable replicated read has an active transaction")
-		}
-		prepared = reader.session.prepared
+	handle, err := sqldriver.NewReadCutSession(a.database, options, int(base.RelationCount), reuseHandle)
+	if err != nil {
+		return nil, err
 	}
-	transaction := newReplicatedReadTx(a.database, reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replread.RelationID(ordinal + 1)
 		snapshot, admitted := cut.Relation(id)
@@ -175,19 +121,15 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 			continue
 		}
 		name := base.Relations[ordinal].Table
-		layout, exists := transaction.layoutEpoch.tableLayout(name)
-		if !exists || snapshot == nil {
+		if _, err := handle.AttachTable(name, snapshot, replReadCutAdapter{cut: cut}, uint16(id), false); err != nil {
 			return nil, ErrReplicatedApplyMismatch
 		}
-		state, err := sqldriver.NewTransactionTableState(name, layout, false)
-		if err != nil {
-			return nil, err
-		}
-		state.snapshot, state.readCut, state.readRelation = snapshot, replReadCutAdapter{cut: cut}, uint16(id)
-		state.filterSource = query.NewFileFilterSource(state)
-		transaction.tables.set(name, state)
 	}
-	return finishReplicatedReadSession(a.database, reader, transaction, options, prepared), nil
+	if reuse != nil {
+		reuse.handle = handle
+		return reuse, nil
+	}
+	return &ReplicatedReadSession{handle: handle}, nil
 }
 
 func (reader *ReplicatedReadSession) Prepare(ctx context.Context, text string) (*sqldriver.Prepared, error) {
@@ -213,19 +155,20 @@ func (reader *ReplicatedReadSession) PreparePartialAggregateWithParameterTypes(
 func (reader *ReplicatedReadSession) prepare(
 	ctx context.Context, text string, partial bool, parameterTypes []sqldriver.ParamType,
 ) (*sqldriver.Prepared, error) {
-	if reader == nil {
+	if reader == nil || reader.handle == nil {
 		return nil, sqldriver.ErrSessionClosed
 	}
+	sess := reader.handle.Session()
 	var prepared *sqldriver.Prepared
 	var err error
 	if partial && len(parameterTypes) != 0 {
-		prepared, err = reader.session.PreparePartialAggregateWithParameterTypes(ctx, text, parameterTypes)
+		prepared, err = sess.PreparePartialAggregateWithParameterTypes(ctx, text, parameterTypes)
 	} else if partial {
-		prepared, err = reader.session.PreparePartialAggregate(ctx, text)
+		prepared, err = sess.PreparePartialAggregate(ctx, text)
 	} else if len(parameterTypes) != 0 {
-		prepared, err = reader.session.PrepareWithParameterTypes(ctx, text, parameterTypes)
+		prepared, err = sess.PrepareWithParameterTypes(ctx, text, parameterTypes)
 	} else {
-		prepared, err = reader.session.Prepare(ctx, text)
+		prepared, err = sess.Prepare(ctx, text)
 	}
 	if err != nil {
 		return nil, err
@@ -237,8 +180,8 @@ func (reader *ReplicatedReadSession) prepare(
 }
 
 func (reader *ReplicatedReadSession) Close() error {
-	if reader == nil {
+	if reader == nil || reader.handle == nil {
 		return nil
 	}
-	return reader.session.Close()
+	return reader.handle.Close()
 }

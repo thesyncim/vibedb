@@ -13,13 +13,14 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func (target *catalogFile) lowerReplicatedSchemaDDL(statement *query.DMLStatement) (truncate, noOp bool, err error) {
-	transform, noOp, err := target.lowerReplicatedSchemaDDLWithTransform(statement)
+func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement) (truncate, noOp bool, err error) {
+	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(target, statement)
+	// TODO(seam): export SchemaDDLTransform field accessors and Close/PrepareExpireTransform in sql/driver/cluster_seam_schema.go
 	defer transform.close()
 	return transform.truncate, noOp, err
 }
 
-func (meta *tableMeta) checkColumnNotReferenced(tableName, colPtr, verb string) error {
+func checkColumnNotReferenced(meta *tableMeta, tableName, colPtr, verb string) error {
 	colName := strings.TrimPrefix(colPtr, "/")
 	for _, idx := range meta.Indexes {
 		if slices.Contains(idx.Paths, colPtr) {
@@ -37,19 +38,20 @@ func (meta *tableMeta) checkColumnNotReferenced(tableName, colPtr, verb string) 
 	return nil
 }
 
-func (target *catalogFile) lowerReplicatedSchemaDDLWithTransform(statement *query.DMLStatement) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query.DMLStatement) (transform schemaDDLTransform, noOp bool, err error) {
+	// TODO(seam): export CatalogFile.Get/SetReplicatedShardStore(), HasReplicatedApply(), and Tables.Get/Set/Remove in sql/driver/cluster_seam_schema.go
 	rs := target.getReplicatedShardStore()
 	if rs == nil || !target.hasReplicatedApply() {
 		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
-	transform, noOp, err = target.lowerReplicatedSchemaDDLForIdentity(statement, rs)
+	transform, noOp, err = lowerReplicatedSchemaDDLForIdentity(target, statement, rs)
 	if err == nil && !noOp {
 		target.setReplicatedShardStore(rs)
 	}
 	return transform, noOp, err
 }
 
-func (target *catalogFile) lowerReplicatedSchemaDDLForIdentity(statement *query.DMLStatement, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerReplicatedSchemaDDLForIdentity(target *catalogFile, statement *query.DMLStatement, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if rs == nil || !target.hasReplicatedApply() {
 		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
@@ -61,11 +63,11 @@ func (target *catalogFile) lowerReplicatedSchemaDDLForIdentity(statement *query.
 	tree := statement.Tree()
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
-		return target.lowerReplicatedAlterTable(statement, tree, name, meta, rs)
+		return lowerReplicatedAlterTable(target, statement, tree, name, meta, rs)
 	case sqlast.KindCreateIndex:
-		return target.lowerReplicatedCreateIndex(statement, tree, name, meta, rs)
+		return lowerReplicatedCreateIndex(target, statement, tree, name, meta, rs)
 	case sqlast.KindDropIndex:
-		return target.lowerReplicatedDropIndex(statement, tree, name, meta, rs)
+		return lowerReplicatedDropIndex(target, statement, tree, name, meta, rs)
 	case sqlast.KindTruncate:
 		if tree.Truncate.Table != name {
 			return transform, false, driver.ErrTableNotFound
@@ -77,7 +79,7 @@ func (target *catalogFile) lowerReplicatedSchemaDDLForIdentity(statement *query.
 	}
 }
 
-func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerReplicatedAlterTable(target *catalogFile, statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	definition, err := statement.LowerAlterTable()
 	if err != nil {
 		return transform, false, err
@@ -93,14 +95,13 @@ func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStateme
 		return transform, false, err
 	}
 	if len(meta.Triggers) > 0 && !((alt.Action == sqlast.AlterAddConstraint || alt.Action == sqlast.AlterDropConstraint) && strings.HasPrefix(alt.NewName, driver.ReplicatedTriggerPrefix)) {
-		// TODO(seam): export ErrTriggerDependency in sql/driver/cluster_seam_schema.go
 		return transform, false, errTriggerDependency
 	}
 	switch alt.Action {
 	case sqlast.AlterAddColumn:
-		return target.lowerAlterAddColumn(name, meta, alt, definition, rs)
+		return lowerAlterAddColumn(target, name, meta, alt, definition, rs)
 	case sqlast.AlterRenameTable:
-		return target.lowerAlterRenameTable(name, meta, alt, rs)
+		return lowerAlterRenameTable(target, name, meta, alt, rs)
 	case sqlast.AlterDropColumn:
 		return lowerAlterDropColumn(name, meta, definition)
 	case sqlast.AlterRenameColumn:
@@ -125,6 +126,7 @@ func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStateme
 		transform.seal = true
 		return transform, false, nil
 	case sqlast.AlterExpirePartitions:
+		// TODO(seam): export Partitioning.IsParent() in sql/driver/cluster_seam_schema.go
 		if meta.Partitioning == nil || !meta.Partitioning.isParent() {
 			return transform, false, fmt.Errorf("vibedb: table %q is not a partitioned table", name)
 		}
@@ -137,14 +139,13 @@ func (target *catalogFile) lowerReplicatedAlterTable(statement *query.DMLStateme
 	}
 }
 
-func (target *catalogFile) lowerAlterAddColumn(name string, meta *tableMeta, alt *sqlast.AlterTableStmt, definition query.AlterTableDefinition, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerAlterAddColumn(target *catalogFile, name string, meta *tableMeta, alt *sqlast.AlterTableStmt, definition query.AlterTableDefinition, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	ops := driver.AsTableMetaOps(meta)
 	schema, noOp, err := ops.CompileAddedColumnSchema(definition.Field, definition.IfNotExists)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	// TODO(seam): export schemaMeta.prepareAltered in sql/driver/cluster_seam_schema.go
-	nextSchema := meta.Schema.prepareAltered(schema)
+	nextSchema := driver.PrepareAlteredSchema(meta.Schema, schema)
 	if nextSchema != nil && alt.Column.Path != nil {
 		colPtr := string(alt.Column.Path.AppendPointer(nil))
 		var defaultSQL string
@@ -183,9 +184,9 @@ func (target *catalogFile) lowerAlterAddColumn(name string, meta *tableMeta, alt
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerAlterRenameTable(name string, meta *tableMeta, alt *sqlast.AlterTableStmt, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerAlterRenameTable(target *catalogFile, name string, meta *tableMeta, alt *sqlast.AlterTableStmt, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	newName := alt.NewName
-	if err := ValidateReplicatedUserTableName(newName); err != nil {
+	if err := validateReplicatedUserTableName(newName); err != nil {
 		return transform, false, err
 	}
 	if newName == name || target.Tables.get(newName) != nil {
@@ -213,7 +214,7 @@ func lowerAlterDropColumn(name string, meta *tableMeta, definition query.AlterTa
 	if slices.Contains(ops.PrimaryKeyPaths(), colPtr) {
 		return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", driver.ErrDependentObjects, colPtr)
 	}
-	if err := meta.checkColumnNotReferenced(name, colPtr, "drop"); err != nil {
+	if err := checkColumnNotReferenced(meta, name, colPtr, "drop"); err != nil {
 		return transform, false, err
 	}
 	var allCols []string
@@ -232,7 +233,7 @@ func lowerAlterDropColumn(name string, meta *tableMeta, definition query.AlterTa
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	meta.Schema = prevSchema.prepareAltered(schema)
+	meta.Schema = driver.PrepareAlteredSchema(prevSchema, schema)
 	if len(meta.Checks) != 0 {
 		keptChecks := make([]string, 0, len(meta.Checks))
 		var keptNames []string
@@ -269,14 +270,13 @@ func lowerAlterRenameColumn(sqlText, name string, meta *tableMeta, alt *sqlast.A
 		return transform, false, sqlast.NewFeatureNotSupportedError(sqlText, alt.Pos,
 			fmt.Sprintf("ALTER TABLE cannot rename primary key column %q on a cluster table", strings.TrimPrefix(colPtr, "/")))
 	}
-	if err := meta.checkColumnNotReferenced(name, colPtr, "rename"); err != nil {
+	if err := checkColumnNotReferenced(meta, name, colPtr, "rename"); err != nil {
 		return transform, false, err
 	}
 	oldCol := strings.TrimPrefix(colPtr, "/")
 	newCol := alt.NewName
 	newPtr := "/" + newCol
-	// TODO(seam): export schemaMeta.findField / copyColumnMetadata in sql/driver/cluster_seam_schema.go
-	renamedField, _ := prevSchema.findField(colPtr)
+	renamedField, _ := driver.FindSchemaField(prevSchema, colPtr)
 	if renamedField.GeneratedExpr != "" {
 		return transform, false, sqlast.NewFeatureNotSupportedError(sqlText, alt.Pos,
 			fmt.Sprintf("ALTER TABLE RENAME COLUMN on generated column %q is not supported on the cluster endpoint", oldCol))
@@ -285,8 +285,8 @@ func lowerAlterRenameColumn(sqlText, name string, meta *tableMeta, alt *sqlast.A
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	nextSchema := prevSchema.prepareAltered(schema)
-	nextSchema.copyColumnMetadata(newPtr, renamedField)
+	nextSchema := driver.PrepareAlteredSchema(prevSchema, schema)
+	driver.CopySchemaColumnMetadata(nextSchema, newPtr, renamedField)
 	meta.Schema = nextSchema
 	for i := range meta.Checks {
 		meta.Checks[i] = RewriteCheckColumnName(meta.Checks[i], oldCol, newCol)
@@ -300,14 +300,14 @@ func lowerAlterRenameColumn(sqlText, name string, meta *tableMeta, alt *sqlast.A
 func lowerAlterSetNotNull(meta *tableMeta, definition query.AlterTableDefinition) (transform schemaDDLTransform, noOp bool, err error) {
 	ops := driver.AsTableMetaOps(meta)
 	prevSchema := meta.Schema
-	if f, ok := prevSchema.findField(definition.Field.Path); ok && f.Required && store.SchemaType(f.Types)&store.SchemaNull == 0 {
+	if f, ok := driver.FindSchemaField(prevSchema, definition.Field.Path); ok && f.Required && store.SchemaType(f.Types)&store.SchemaNull == 0 {
 		return transform, true, nil
 	}
 	schema, noOp, err := ops.CompileSetNullabilitySchema(definition.Field.Path, true)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	meta.Schema = prevSchema.prepareAltered(schema)
+	meta.Schema = driver.PrepareAlteredSchema(prevSchema, schema)
 	return transform, false, nil
 }
 
@@ -317,14 +317,14 @@ func lowerAlterDropNotNull(meta *tableMeta, definition query.AlterTableDefinitio
 		return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", driver.ErrInvalidTableDefinition, definition.Field.Path)
 	}
 	prevSchema := meta.Schema
-	if f, ok := prevSchema.findField(definition.Field.Path); ok && !f.Required && store.SchemaType(f.Types)&store.SchemaNull != 0 {
+	if f, ok := driver.FindSchemaField(prevSchema, definition.Field.Path); ok && !f.Required && store.SchemaType(f.Types)&store.SchemaNull != 0 {
 		return transform, true, nil
 	}
 	schema, noOp, err := ops.CompileSetNullabilitySchema(definition.Field.Path, false)
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	meta.Schema = prevSchema.prepareAltered(schema)
+	meta.Schema = driver.PrepareAlteredSchema(prevSchema, schema)
 	return transform, false, nil
 }
 
@@ -333,7 +333,7 @@ func lowerAlterSetType(sqlText, name string, meta *tableMeta, alt *sqlast.AlterT
 	prevSchema := meta.Schema
 	colPtr := definition.Field.Path
 	colName := strings.TrimPrefix(colPtr, "/")
-	oldField, ok := prevSchema.findField(colPtr)
+	oldField, ok := driver.FindSchemaField(prevSchema, colPtr)
 	if !ok {
 		return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, colPtr)
 	}
@@ -370,9 +370,8 @@ func lowerAlterSetType(sqlText, name string, meta *tableMeta, alt *sqlast.AlterT
 	if err != nil || noOp {
 		return transform, noOp, err
 	}
-	nextSchema := prevSchema.prepareAltered(schema)
-	// TODO(seam): export schemaMeta.setColumnTypeMeta in sql/driver/cluster_seam_schema.go
-	nextSchema.setColumnTypeMeta(colPtr, alt.Column.ExactNumeric, alt.Column.SQLType)
+	nextSchema := driver.PrepareAlteredSchema(prevSchema, schema)
+	driver.SetSchemaColumnTypeMeta(nextSchema, colPtr, alt.Column.ExactNumeric, alt.Column.SQLType)
 	meta.Schema = nextSchema
 	ops.InvalidateCompiledConstraints()
 	if driver.AlterTypeNeedsRowRewrite(oldSQLType, newSQLType, usingSQL) {
@@ -482,7 +481,7 @@ func lowerAlterRenameConstraint(name string, meta *tableMeta, alt *sqlast.AlterT
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerReplicatedCreateIndex(target *catalogFile, statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if err := driver.ValidateClusterSchemaStatement(statement.SQL(), tree, driver.ClusterSchemaOnline); err != nil {
 		return transform, false, err
 	}
@@ -494,7 +493,7 @@ func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatem
 		return transform, false, driver.ErrTableNotFound
 	}
 	if definition.Unique || len(definition.Include) != 0 {
-		return target.lowerReplicatedCreateGlobalIndex(statement.SQL(), name, meta, definition, rs)
+		return lowerReplicatedCreateGlobalIndex(target, statement.SQL(), name, meta, definition, rs)
 	}
 	index, err := driver.CompileReplicatedLocalIndex(definition.Definition)
 	if err != nil {
@@ -512,7 +511,7 @@ func (target *catalogFile) lowerReplicatedCreateIndex(statement *query.DMLStatem
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string, meta *tableMeta, definition query.IndexDefinition, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerReplicatedCreateGlobalIndex(target *catalogFile, sqlText, name string, meta *tableMeta, definition query.IndexDefinition, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if len(definition.Definition.Paths) < 1 || len(definition.Definition.Paths) > 4 {
 		return transform, false, sqlast.NewFeatureNotSupportedError(
 			sqlText, 0,
@@ -546,7 +545,6 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		return transform, false, dirErr
 	}
 	relName := UniqueGlobalIndexRelationName(name, definition.Definition.Name)
-	// TODO(seam): export ClusterDefaultVirtualBucketBits, ClusterCurrentTupleVersion, ClusterNativeMapperVersion, ClusterMaxRelationsPerBundle in sql/driver/cluster_seam.go
 	bucketBits := clusterDefaultVirtualBucketBits
 	var indexID uint64
 	if hasDir {
@@ -581,7 +579,7 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 		Materialized:               true,
 		SealedRecoveryJournalBytes: rs.Sidecars.UserRecoveryJournalBytes,
 	}
-	normalized, normErr := durable.NormalizeOptions((&table{meta: relMeta}).durableOptions())
+	normalized, normErr := durable.NormalizeOptions(driver.AsTableHost(driver.CloneTableForReplacement(nil, relMeta)).DurableOptions())
 	if normErr != nil {
 		return transform, false, normErr
 	}
@@ -611,7 +609,7 @@ func (target *catalogFile) lowerReplicatedCreateGlobalIndex(sqlText, name string
 	return transform, false, nil
 }
 
-func (target *catalogFile) lowerReplicatedDropIndex(statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
+func lowerReplicatedDropIndex(target *catalogFile, statement *query.DMLStatement, tree *sqlast.Statement, name string, meta *tableMeta, rs *ReplicatedShardStoreIdentity) (transform schemaDDLTransform, noOp bool, err error) {
 	if tree.DropIndex.HasTable && tree.DropIndex.Table != name {
 		return transform, false, driver.ErrTableNotFound
 	}

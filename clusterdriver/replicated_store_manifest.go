@@ -60,21 +60,27 @@ func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdenti
 	return replstore.RelationDescriptorDigest(domain, toRSIdentity(identity), includeStorage)
 }
 
-func (t *table) replicatedCollectionIndexFamiliesMatch() bool {
+func replicatedCollectionIndexFamiliesMatch(t sqldriver.TableHost) bool {
+	if t == nil || t.MetaOps() == nil || t.Durable() == nil {
+		return false
+	}
 	return replstore.CollectionIndexFamiliesMatch(
-		toRSIndexViews(t.meta.Indexes),
-		t.collection.HasIndexes(),
-		t.collection.HasTinIndexes(),
+		toRSIndexMetaViews(t.MetaOps().Indexes()),
+		t.Durable().HasIndexes(),
+		t.Durable().HasTinIndexes(),
 		sqldriver.IndexMethodTin,
 	)
 }
 
-func (t *table) replicatedSchemaMatches() bool {
-	return (t.schema == nil) == (t.meta.Schema == nil) &&
-		sqldriver.SchemaMetaFrom(t.schema).replicatedDigest() == t.meta.Schema.replicatedDigest()
+func replicatedSchemaMatches(t sqldriver.TableHost) bool {
+	if t == nil || t.Meta() == nil {
+		return false
+	}
+	return (t.Schema() == nil) == (t.Meta().Schema == nil) &&
+		sqldriver.SchemaReplicatedDigest(t.Schema()) == schemaMetaReplicatedDigest(t.Meta().Schema)
 }
 
-func (meta *schemaMeta) replicatedDigest() [sha256.Size]byte {
+func schemaMetaReplicatedDigest(meta *schemaMeta) [sha256.Size]byte {
 	return replstore.SchemaDigest(toRSSchemaView(meta))
 }
 

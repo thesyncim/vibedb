@@ -2,7 +2,6 @@ package clusterdriver
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -11,7 +10,6 @@ import (
 )
 
 func replReadErrors() replread.Errors {
-	// TODO(seam): errGraphProjection, errGraphID, errGraphWeight, errGraphEdgeID are unexported in sql/driver.
 	return replread.Errors{
 		Closed:              ErrReplicatedApplyClosed,
 		Mismatch:            ErrReplicatedApplyMismatch,
@@ -102,15 +100,14 @@ func (h replReadKeyHost) HasReplicatedShardStore() bool {
 	return h.a.database.Catalog().HasReplicatedShardStore()
 }
 func (h replReadKeyHost) BaseStoreMeta() (userTable string, relationCount uint16, schemaGen, allocationGen uint64, layoutToken any, ok bool) {
-	base := h.a.database.cachedReplicatedShardStore()
+	base := sqldriver.DriverCachedReplicatedStore(h.a.database)
 	if base == nil {
 		return "", 0, 0, 0, nil, false
 	}
-	// TODO(seam): DriverHost does not expose layoutEpoch.Load().identityToken().
-	return base.UserTable, base.RelationCount, uint64(base.Binding.Authority.SchemaGeneration), uint64(base.Binding.AllocationGeneration), h.a.database.layoutEpoch.Load().identityToken(), true
+	return base.UserTable, base.RelationCount, uint64(base.Binding.Authority.SchemaGeneration), uint64(base.Binding.AllocationGeneration), sqldriver.DriverLayoutTokenPtr(h.a.database), true
 }
 func (h replReadKeyHost) RelationTableAt(id uint16) (string, bool) {
-	base := h.a.database.cachedReplicatedShardStore()
+	base := sqldriver.DriverCachedReplicatedStore(h.a.database)
 	if base == nil || id == 0 || int(id) > len(base.Relations) {
 		return "", false
 	}
@@ -140,10 +137,107 @@ func (h replReadKeyHost) RelationManifestDigest() ([32]byte, error) {
 }
 func (h replReadKeyHost) Errors() replread.Errors { return replReadErrors() }
 
+func relationIdentityFromDriver(r sqldriver.ReplicatedShardRelationIdentity) ReplicatedShardRelationIdentity {
+	return ReplicatedShardRelationIdentity{
+		Relation:         r.Relation,
+		Kind:             ReplicatedShardRelationKind(r.Kind),
+		Table:            r.Table,
+		Storage:          r.Storage,
+		Limits:           ReplicatedShardStoreLimits(r.Limits),
+		LocalIndexDigest: r.LocalIndexDigest,
+		SchemaDigest:     r.SchemaDigest,
+		Columnar:         r.Columnar,
+		IndexID:          r.IndexID,
+		Incarnation:      r.Incarnation,
+		LocatorCount:     r.LocatorCount,
+		Unique:           r.Unique,
+		KeyEncoding:      ReplicatedRelationKeyEncoding(r.KeyEncoding),
+		KeyArity:         r.KeyArity,
+		TupleVersion:     r.TupleVersion,
+		MapperVersion:    r.MapperVersion,
+		BucketBits:       r.BucketBits,
+	}
+}
+
+func replicatedStoreFromDriver(s *sqldriver.ReplicatedShardStoreIdentity) ReplicatedShardStoreIdentity {
+	if s == nil {
+		return ReplicatedShardStoreIdentity{}
+	}
+	rels := make([]ReplicatedShardRelationIdentity, len(s.Relations))
+	for i, r := range s.Relations {
+		rels[i] = relationIdentityFromDriver(r)
+	}
+	return ReplicatedShardStoreIdentity{
+		Format: s.Format,
+		Binding: ReplicatedShardStoreBinding{
+			ClusterID:             s.Binding.ClusterID,
+			ClusterIncarnation:    s.Binding.ClusterIncarnation,
+			TopologyRecoveryEpoch: s.Binding.TopologyRecoveryEpoch,
+			Distribution:          s.Binding.Distribution,
+			Shard:                 s.Binding.Shard,
+			AllocationGeneration:  s.Binding.AllocationGeneration,
+			ShardIncarnation:      s.Binding.ShardIncarnation,
+			GroupID:               s.Binding.GroupID,
+			MemberID:              s.Binding.MemberID,
+			StoreID:               s.Binding.StoreID,
+			Authority:             ReplicatedAuthorityProfile(s.Binding.Authority),
+		},
+		LogID:                    s.LogID,
+		UserTable:                s.UserTable,
+		UserStorage:              s.UserStorage,
+		UserPrimaryKeys:          s.UserPrimaryKeys,
+		UserLimits:               ReplicatedShardStoreLimits(s.UserLimits),
+		Sidecars:                 s.Sidecars,
+		RelationCount:            s.RelationCount,
+		RelationSchemaGeneration: s.RelationSchemaGeneration,
+		RelationManifestDigest:   s.RelationManifestDigest,
+		Relations:                rels,
+	}
+}
+
+func replicatedStoreEqualDriver(local ReplicatedShardStoreIdentity, s *sqldriver.ReplicatedShardStoreIdentity) bool {
+	if s == nil ||
+		local.Format != s.Format ||
+		local.LogID != s.LogID ||
+		local.UserTable != s.UserTable ||
+		local.UserStorage != s.UserStorage ||
+		local.UserLimits != ReplicatedShardStoreLimits(s.UserLimits) ||
+		local.Sidecars != s.Sidecars ||
+		local.RelationCount != s.RelationCount ||
+		local.RelationSchemaGeneration != s.RelationSchemaGeneration ||
+		local.RelationManifestDigest != s.RelationManifestDigest ||
+		len(local.UserPrimaryKeys) != len(s.UserPrimaryKeys) ||
+		len(local.Relations) != len(s.Relations) ||
+		local.Binding.ClusterID != s.Binding.ClusterID ||
+		local.Binding.ClusterIncarnation != s.Binding.ClusterIncarnation ||
+		local.Binding.TopologyRecoveryEpoch != s.Binding.TopologyRecoveryEpoch ||
+		local.Binding.Distribution != s.Binding.Distribution ||
+		local.Binding.Shard != s.Binding.Shard ||
+		local.Binding.AllocationGeneration != s.Binding.AllocationGeneration ||
+		local.Binding.ShardIncarnation != s.Binding.ShardIncarnation ||
+		local.Binding.GroupID != s.Binding.GroupID ||
+		local.Binding.MemberID != s.Binding.MemberID ||
+		local.Binding.StoreID != s.Binding.StoreID ||
+		local.Binding.Authority != ReplicatedAuthorityProfile(s.Binding.Authority) {
+		return false
+	}
+	for i := range local.UserPrimaryKeys {
+		if local.UserPrimaryKeys[i] != s.UserPrimaryKeys[i] {
+			return false
+		}
+	}
+	for i := range local.Relations {
+		if local.Relations[i] != relationIdentityFromDriver(s.Relations[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // replReadGraphHost adapts *ReplicatedApply + *graphPredicate to replread.GraphHost.
 type replReadGraphHost struct {
 	a      *ReplicatedApply
-	filter *graphPredicate
+	filter *sqldriver.GraphPredicateFilter
 }
 
 func (h *replReadGraphHost) Valid() bool        { return h.a != nil && h.a.database != nil }
@@ -157,11 +251,11 @@ func (h *replReadGraphHost) OwnsDataReadCut(cut *replread.DataReadCut) bool {
 	return h.a.machine.OwnsDataReadCut(cut)
 }
 func (h *replReadGraphHost) RelationDescriptorAt(id uint16) (replread.RelationDescriptor, uint64, uint16, bool) {
-	base := h.a.database.cachedReplicatedShardStore()
+	base := sqldriver.DriverCachedReplicatedStore(h.a.database)
 	if base == nil || id == 0 || id > base.RelationCount {
 		return replread.RelationDescriptor{}, 0, 0, false
 	}
-	return relationDescriptorToReplRead(base.Relations[id-1]), uint64(base.Binding.Authority.SchemaGeneration), base.RelationCount, true
+	return relationDescriptorToReplRead(relationIdentityFromDriver(base.Relations[id-1])), uint64(base.Binding.Authority.SchemaGeneration), base.RelationCount, true
 }
 func (h *replReadGraphHost) GraphRelationInfo(tableName string) (
 	schema *store.Schema, primaryKey string, primaryKeyCount int, primaryIsInt bool,
@@ -171,22 +265,16 @@ func (h *replReadGraphHost) GraphRelationInfo(tableName string) (
 	if !found || t == nil || t.MetaOps() == nil {
 		return nil, "", 0, false, false, false
 	}
-	// TODO(seam): TableHost/TableMetaOps do not expose table.schema or tableMeta.graphInteger().
-	pks := t.MetaOps().PrimaryKeyPointers()
-	pk := ""
-	if len(pks) == 1 {
-		pk = pks[0]
-	}
-	return nil, pk, len(pks), false, t.IsColumnar(), true
+	pk, pks := sqldriver.TableHostPrimaryPointers(t)
+	return t.Schema(), pk, len(pks), sqldriver.TableMetaGraphInteger(t.MetaOps(), pk), t.IsColumnar(), true
 }
 func (h *replReadGraphHost) FindGraphIndex(tableName, fromPath string) string {
 	m, ok := h.a.database.Catalog().LookupTableMeta(tableName)
 	if !ok {
 		return ""
 	}
-	// TODO(seam): IndexMetaView does not expose Method (needed to require Method == "").
 	for _, candidate := range m.Indexes() {
-		if len(candidate.Paths) == 1 && candidate.Paths[0] == fromPath && candidate.Name != "" {
+		if candidate.Method == "" && len(candidate.Paths) == 1 && candidate.Paths[0] == fromPath && candidate.Name != "" {
 			return candidate.Name
 		}
 	}
@@ -208,56 +296,45 @@ func (h *replReadGraphHost) AppendOrderedScalar(dst, raw []byte) ([]byte, bool) 
 	return sqldriver.AppendOrderedScalarFromRaw(dst, raw)
 }
 func (h *replReadGraphHost) PreparePredicate(key string) error {
-	return h.filter.prepare(key)
+	return h.filter.Prepare(key)
 }
 func (h *replReadGraphHost) MatchPredicate(doc []byte, budget int64) (bool, error) {
-	return h.filter.match(doc, budget)
+	return h.filter.Match(doc, budget)
 }
 func (h *replReadGraphHost) Errors() replread.Errors { return replReadErrors() }
 
-// globalIndexWriteHost adapts (*sqldriver.Session, *tx, *txTable) to replread.GlobalIndexWriteHost.
+// globalIndexWriteHost adapts *sqldriver.GlobalIndexMutationHandle to replread.GlobalIndexWriteHost.
 type globalIndexWriteHost struct {
-	s        *sqldriver.Session
-	tx       *tx
-	state    *txTable
+	gh       *sqldriver.GlobalIndexMutationHandle
 	relation string
 }
 
 func (h *globalIndexWriteHost) ValidateTarget() (int, error) {
-	// TODO(seam): tx, txTable, and stagedTxMutation are unexported in sql/driver.
-	state := h.tx.tables.get(h.relation)
-	if state == nil {
-		return 0, fmt.Errorf("%w: %q", sqldriver.ErrTableNotFound, h.relation)
-	}
-	if state.schema != nil || len(state.incarnation.meta.Indexes) != 0 {
-		return 0, fmt.Errorf("%w: relation %q must be schemaless and locally unindexed", ErrGlobalIndexRelation, h.relation)
-	}
-	h.state = state
-	return state.limits.MaxKeyBytes, nil
+	return h.gh.MaxKeyBytes(), nil
 }
 func (h *globalIndexWriteHost) TrackSerializablePointRead(key string) {
-	sqldriver.TxTrackSerializablePointRead(h.tx, h.state, key)
+	h.gh.TrackRead(key)
 }
 func (h *globalIndexWriteHost) AppendRaw(dst []byte, key string) ([]byte, bool, error) {
-	return h.state.appendRaw(dst, key)
+	return h.gh.AppendRaw(dst, key)
 }
-func (h *globalIndexWriteHost) PointRaw() []byte     { return h.s.conn.pointRaw }
-func (h *globalIndexWriteHost) SetPointRaw(b []byte) { h.s.conn.pointRaw = b }
+func (h *globalIndexWriteHost) PointRaw() []byte     { return h.gh.PointRaw() }
+func (h *globalIndexWriteHost) SetPointRaw(b []byte) { h.gh.SetPointRaw(b) }
 func (h *globalIndexWriteHost) AdmitStaged(relation string, staged []replread.GlobalIndexStagedEntry) error {
-	var buf [2]stagedTxMutation
+	var buf [2]sqldriver.GlobalIndexMutationEntry
 	out := buf[:0]
 	for _, e := range staged {
-		out = append(out, stagedTxMutation{key: e.Key, document: e.Document, remove: e.Remove, existed: e.Existed})
+		out = append(out, sqldriver.GlobalIndexMutationEntry{Key: e.Key, Document: e.Document, Remove: e.Remove, Existed: e.Existed})
 	}
-	return admitGlobalIndexStaged(h.state, relation, out)
+	return h.gh.AdmitStaged(relation, out)
 }
 func (h *globalIndexWriteHost) ApplyResolved(staged []replread.GlobalIndexStagedEntry) error {
-	var buf [2]stagedTxMutation
+	var buf [2]sqldriver.GlobalIndexMutationEntry
 	out := buf[:0]
 	for _, e := range staged {
-		out = append(out, stagedTxMutation{key: e.Key, document: e.Document, remove: e.Remove, existed: e.Existed})
+		out = append(out, sqldriver.GlobalIndexMutationEntry{Key: e.Key, Document: e.Document, Remove: e.Remove, Existed: e.Existed})
 	}
-	return sqldriver.TxApplyResolvedMutations(h.tx, h.state, out)
+	return h.gh.ApplyResolved(out)
 }
 func (h *globalIndexWriteHost) Checkpoint(ctx context.Context) error {
 	return sqldriver.ContextCheckpoint(ctx)
@@ -302,7 +379,7 @@ func tableMetaToDeclView(m *tableMeta) replread.TableDeclView {
 		Checks:      m.Checks,
 		Fields:      schemaMetaToFieldViews(m.Schema),
 		ForeignKeys: fks,
-		PrimaryKeys: m.primaryKeyPointers(),
+		PrimaryKeys: sqldriver.AsTableMetaOps(m).PrimaryKeyPointers(),
 	}
 }
 

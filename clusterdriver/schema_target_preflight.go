@@ -97,7 +97,7 @@ func (v *VerifiedReplicatedSchemaTarget) Prepare(ctx context.Context, authorizat
 		return ReplicatedSchemaTargetProof{}, err
 	}
 	for i, candidate := range v.opened {
-		if !candidate.collection.MatchesDurableImage(v.images[i]) {
+		if !driver.AsTableHost(candidate).Durable().MatchesDurableImage(v.images[i]) {
 			return ReplicatedSchemaTargetProof{}, fmt.Errorf("schema target relation %d changed after preflight: %w",
 				i, driver.ErrTransactionConflict)
 		}
@@ -144,7 +144,8 @@ func (v *VerifiedReplicatedSchemaTarget) Close() error {
 	v.closed = true
 	var result error
 	for i := len(v.opened) - 1; i >= 0; i-- {
-		result = errors.Join(result, v.opened[i].collection.Close(), v.opened[i].file.Close())
+		th := driver.AsTableHost(v.opened[i])
+		result = errors.Join(result, th.Durable().Close(), th.File().Close())
 	}
 	clear(v.opened)
 	v.opened, v.images, v.staged = nil, nil, nil

@@ -38,7 +38,7 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 	)
 }
 
-// TODO(seam): export SchemaMeta type or CheckDeclaredColumns helper in sql/driver/cluster_seam_schema.go
-func (source *schemaMeta) checkDeclaredColumns(declared *schemaMeta) error {
+// TODO(seam): export CheckDeclaredColumns helper or use SchemaMetaFields in sql/driver/cluster_seam_schema.go
+func checkDeclaredColumns(source *schemaMeta, declared *schemaMeta) error {
 	return replread.CheckDeclaredColumns(schemaMetaToFieldViews(source), schemaMetaToFieldViews(declared))
 }

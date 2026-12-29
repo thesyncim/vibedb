@@ -22,9 +22,9 @@ var (
 // state, sessions, ledgers, route gates, transaction intents, and transition
 // capture are never written into the destination store.
 type ReplicatedRestoreStage struct {
-	owner    *dbConnector
-	database *database
-	table    *table
+	owner    sqldriver.ConnectorHost
+	database sqldriver.DriverStoreOps
+	table    sqldriver.TableHost
 	base     ReplicatedShardStoreIdentity
 	identity ReplicatedApplyIdentity
 	core     *repldriver.RestoreStage
@@ -34,39 +34,36 @@ type replRestoreStageHost struct {
 	stage *ReplicatedRestoreStage
 }
 
-func (h replRestoreStageHost) ConnectorLock()   { h.stage.owner.mu.Lock() }
-func (h replRestoreStageHost) ConnectorUnlock() { h.stage.owner.mu.Unlock() }
-func (h replRestoreStageHost) DriverLock()      { h.stage.database.mu.Lock() }
-func (h replRestoreStageHost) DriverUnlock()    { h.stage.database.mu.Unlock() }
+func (h replRestoreStageHost) ConnectorLock()   { h.stage.owner.Lock() }
+func (h replRestoreStageHost) ConnectorUnlock() { h.stage.owner.Unlock() }
+func (h replRestoreStageHost) DriverLock()      { h.stage.database.Lock() }
+func (h replRestoreStageHost) DriverUnlock()    { h.stage.database.Unlock() }
 
 func (h replRestoreStageHost) ActiveForActivate() bool {
 	c, core := h.stage.owner, h.stage.database
-	return !c.closed && c.db == core && c.isExclusive() && c.refs == 1 &&
-		!core.closed && core.getReplicatedRestoreStageClaim() == h.stage && core.getReplicatedApplyClaim() == nil
+	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
+	return !c.Closed() && c.Driver() == core && c.Exclusive() && c.Refs() == 1 &&
+		!core.Closed() && core.Core().getReplicatedRestoreStageClaim() == h.stage && core.Core().getReplicatedApplyClaim() == nil
 }
 
 func (h replRestoreStageHost) ActiveForClose() bool {
-	return h.stage.database.getReplicatedRestoreStageClaim() == h.stage && h.stage.owner.isExclusive()
+	return h.stage.database.Core().getReplicatedRestoreStageClaim() == h.stage && h.stage.owner.Exclusive()
 }
 
 func (h replRestoreStageHost) RelationTable(name string) *durable.Table {
-	t := h.stage.database.tables.get(name)
-	if t == nil {
-		return nil
-	}
-	return t.collection
+	return h.stage.database.TableDurable(name)
 }
 
-func (h replRestoreStageHost) UserTable() *durable.Table { return h.stage.table.collection }
+func (h replRestoreStageHost) UserTable() *durable.Table { return h.stage.table.Durable() }
 func (h replRestoreStageHost) ApplyTable() *durable.Table {
-	return h.stage.database.getReplicatedApplyTable()
+	return h.stage.database.ReplicatedApplyTable()
 }
-func (h replRestoreStageHost) TxnLog() *durable.TxnLog { return h.stage.database.txnLog }
+func (h replRestoreStageHost) TxnLog() *durable.TxnLog { return h.stage.database.TxnLog() }
 func (h replRestoreStageHost) CheckpointGroup() *durable.CheckpointGroup {
-	return h.stage.database.checkpointGroup
+	return h.stage.database.CheckpointGroup()
 }
 func (h replRestoreStageHost) SetCheckpointGroup(group *durable.CheckpointGroup) {
-	h.stage.database.checkpointGroup = group
+	h.stage.database.SetCheckpointGroup(group)
 }
 
 func (h replRestoreStageHost) PrepareActivation(_ repldriver.RestoreActivationSpec) (
@@ -97,18 +94,20 @@ func (h replRestoreStageHost) CommitActivation(claimAny any, machine *repldriver
 	claim := claimAny.(*ReplicatedApply)
 	claim.machine = machine
 	claim.activationBasePending = activationBaseDigest
-	h.stage.database.setReplicatedRestoreStageClaim(nil)
-	h.stage.database.setReplicatedApplyClaim(claim)
-	h.stage.database.setReplicatedSeedPending(true)
+	h.stage.database.Core().setReplicatedRestoreStageClaim(nil)
+	h.stage.database.Core().setReplicatedApplyClaim(claim)
+	h.stage.database.SetReplicatedSeedPending(true)
 }
 
 func (h replRestoreStageHost) ClearClaim() {
-	h.stage.database.setReplicatedRestoreStageClaim(nil)
-	h.stage.owner.setExclusive(false)
+	h.stage.database.Core().setReplicatedRestoreStageClaim(nil)
+	h.stage.owner.SetExclusive(false)
 }
 
 func (h replRestoreStageHost) Release() error {
-	return h.stage.owner.release()
+	h.stage.owner.Lock()
+	defer h.stage.owner.Unlock()
+	return h.stage.owner.ReleaseLocked()
 }
 
 // OpenReplicatedRestoreStage opens or resumes a fresh destination import.
@@ -156,40 +155,43 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	}
 	expected = ownedReplicatedShardStoreIdentity(expected)
 	applyOptions.Placement = ownedReplicatedPlacementProfile(applyOptions.Placement)
-	if d == nil || d.connector == nil {
+	connector := d.ConnectorHost()
+	if connector == nil {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	connector := d.connector
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil {
+	connector.Lock()
+	defer connector.Unlock()
+	if connector.Closed() || connector.Driver() == nil {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	if connector.refs != 0 || connector.isExclusive() {
+	if connector.Refs() != 0 || connector.Exclusive() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageBusy
 	}
-	core := connector.db
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if core.closed || core.getReplicatedApplyClaim() != nil || core.getReplicatedChildStageClaim() != nil ||
-		core.getReplicatedSnapshotStageClaim() != nil || core.getReplicatedRestoreStageClaim() != nil {
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	if !ok {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
+	}
+	core.Lock()
+	defer core.Unlock()
+	if core.Closed() || core.Core().getReplicatedApplyClaim() != nil || core.Core().getReplicatedChildStageClaim() != nil ||
+		core.Core().getReplicatedSnapshotStageClaim() != nil || core.Core().getReplicatedRestoreStageClaim() != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageBusy
 	}
-	if core.catalog.getReplicatedShardStore() == nil || !core.catalog.getReplicatedShardStore().Equal(expected) {
+	if core.Catalog().getReplicatedShardStore() == nil || !core.Catalog().getReplicatedShardStore().Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
 	if expected.RelationCount > 1 {
 		sourcePlacement := applyOptions.Placement
 		sourcePlacement.Range = source.State.Binding.OwnedRange
-		digest, err := core.replicatedRestoreManifestAt(expected, sourcePlacement, restoreSourceSchemaBinding(expected.Binding, source.State.Binding))
+		digest, err := replicatedRestoreManifestAt(core, expected, sourcePlacement, restoreSourceSchemaBinding(expected.Binding, source.State.Binding))
 		if err != nil || digest != source.RelationManifestDigest {
 			return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: authenticated source machine relation manifest: %v", ErrReplicatedRestoreStageProof, err)
 		}
 	}
-	if err := core.settleCatalogLocked(); err != nil {
+	if err := core.SettleCatalogLocked(); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	if core.txnLog == nil || core.txnLog.Options() != expectedTxnLogOptions(expected) {
+	if core.TxnLog() == nil || core.TxnLog().Options() != expectedTxnLogOptions(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
 	var cursor *repldriver.SnapshotArtifactCursor
@@ -200,10 +202,10 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 			return nil, ReplicatedApplyIdentity{}, errors.Join(ErrReplicatedRestoreStageProof, err)
 		}
 	}
-	if core.catalog.getReplicatedApply() == nil {
+	if core.Catalog().getReplicatedApply() == nil {
 		for i := range expected.Relations {
-			t := core.tables.get(expected.Relations[i].Table)
-			if t == nil || t.collection == nil || t.collection.Len() != 0 {
+			tbl := core.TableDurable(expected.Relations[i].Table)
+			if tbl == nil || tbl.Len() != 0 {
 				return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageProof
 			}
 		}
@@ -211,27 +213,27 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 			return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageProof
 		}
 	}
-	identity, err := core.prepareReplicatedApplyStorageLocked(expected, applyOptions, nil)
+	identity, err := prepareReplicatedApplyStorageLocked(core, expected, applyOptions, nil)
 	if err != nil {
 		return nil, identity, err
 	}
-	applyTable := core.getReplicatedApplyTable()
-	captureTable := core.getReplicatedCaptureTable()
+	applyTable := core.ReplicatedApplyTable()
+	captureTable := core.ReplicatedCaptureTable()
 	if applyTable == nil ||
 		(captureTable != nil && captureTable.Len() != 0) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
-	if core.checkpointGroup == nil && applyTable.Len() != 0 {
+	if core.CheckpointGroup() == nil && applyTable.Len() != 0 {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
-	if projection == nil && cursor != nil && !core.restoreRowsCoverPrefix(expected, cursor.PrefixManifest()) {
+	if projection == nil && cursor != nil && !restoreRowsCoverPrefix(core, expected, cursor.PrefixManifest()) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
-	table := core.tables.get(expected.UserTable)
-	if table == nil || table.collection == nil {
+	table, ok := core.LookupTableHost(expected.UserTable)
+	if !ok || table == nil || table.Durable() == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
 	}
-	if projection != nil && !repldriver.RestoreProjectionPrefix(table.collection, projection) {
+	if projection != nil && !repldriver.RestoreProjectionPrefix(table.Durable(), projection) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
 	if projection != nil {
@@ -265,27 +267,27 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 		owner: connector, database: core, table: table, base: expected, identity: identity,
 	}
 	stage.core = repldriver.NewRestoreStage(replRestoreStageHost{stage: stage}, spec, source, cursor, projection)
-	core.setReplicatedRestoreStageClaim(stage)
-	core.setReplicatedSeedPending(true)
-	connector.setExclusive(true)
-	connector.refs++
+	core.Core().setReplicatedRestoreStageClaim(stage)
+	core.SetReplicatedSeedPending(true)
+	connector.SetExclusive(true)
+	connector.IncrementRefs()
 	return stage, identity, nil
 }
 
-func (core *database) restoreRowsCoverPrefix(base ReplicatedShardStoreIdentity, prefix repldriver.SnapshotArtifactManifest) bool {
+func restoreRowsCoverPrefix(core sqldriver.DriverStoreOps, base ReplicatedShardStoreIdentity, prefix repldriver.SnapshotArtifactManifest) bool {
 	if core == nil {
 		return false
 	}
 	if base.RelationCount == 1 {
-		t := core.tables.get(base.UserTable)
-		return t != nil && t.collection != nil && t.collection.Len() >= prefix.UserRows
+		t := core.TableDurable(base.UserTable)
+		return t != nil && t.Len() >= prefix.UserRows
 	}
 	if len(prefix.Relations) != len(base.Relations) {
 		return false
 	}
 	for i := range base.Relations {
-		t := core.tables.get(base.Relations[i].Table)
-		if t == nil || t.collection == nil || t.collection.Len() < prefix.Relations[i].Rows {
+		t := core.TableDurable(base.Relations[i].Table)
+		if t == nil || t.Len() < prefix.Relations[i].Rows {
 			return false
 		}
 	}

@@ -131,12 +131,11 @@ func (h schemaCatPublishHost) FinalizeMembershipTransition(membership durable.Ch
 	return h.a.database.CheckpointGroup().FinalizeMembershipTransition(membership, authorization, applied, commandDigest)
 }
 func (h schemaCatPublishHost) MarshalCatalogLocked() ([]byte, error) {
-	// TODO(seam): export CatalogHost.MarshalJSON() / CatalogSizeUpperBound / AppendCatalogJSON for CatalogHost in sql/driver/cluster_seam_schema.go
-	bound, err := driver.CatalogSizeUpperBound(h.a.database.Catalog())
+	bound, err := driver.CatalogHostSizeUpperBound(h.a.database.Catalog())
 	if err != nil {
 		return nil, err
 	}
-	return driver.AppendCatalogJSON(make([]byte, 0, bound), h.a.database.Catalog())
+	return driver.AppendCatalogHostJSON(make([]byte, 0, bound), h.a.database.Catalog())
 }
 func (h schemaCatPublishHost) DirectorySync(dir string) error {
 	return h.a.database.DirectorySync(dir)
@@ -161,6 +160,7 @@ func (h schemaCatTransitionHost) CheckLocked() error {
 }
 func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64) (schemacat.TransitionSourceState, error) {
 	d := h.a.database
+	// TODO(seam): export CatalogHost / CatalogFile GetReplicatedShardStore() and GetReplicatedApply() in sql/driver/cluster_seam_schema.go
 	base := d.Catalog().getReplicatedShardStore()
 	apply := d.Catalog().getReplicatedApply()
 	if base == nil || apply == nil {
@@ -179,11 +179,11 @@ func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64
 		return schemacat.TransitionSourceState{}, err
 	}
 	publication := h.a.machine.Published()
-	bound, err := driver.CatalogSizeUpperBound(d.Catalog())
+	bound, err := driver.CatalogHostSizeUpperBound(d.Catalog())
 	if err != nil {
 		return schemacat.TransitionSourceState{}, err
 	}
-	canonical, err := driver.AppendCatalogJSON(make([]byte, 0, bound), d.Catalog())
+	canonical, err := driver.AppendCatalogHostJSON(make([]byte, 0, bound), d.Catalog())
 	if err != nil {
 		return schemacat.TransitionSourceState{}, err
 	}
@@ -246,7 +246,7 @@ func (h schemaCatDiscardHost) SchemaGeneration() (uint64, bool) {
 	return rs.RelationSchemaGeneration, true
 }
 func (h schemaCatDiscardHost) CaptureTable() *durable.Table {
-	return h.a.database.getReplicatedCaptureTable()
+	return h.a.database.ReplicatedCaptureTable()
 }
 func (h schemaCatDiscardHost) SchemaCapture() *schemacat.SourceCapture {
 	return h.a.schemaCapture
@@ -316,7 +316,7 @@ func (h schemaCatJournalBuildHost) ReadBuildSource(expectedApplied uint64) (stri
 	var generation uint64
 	var unchanged bool
 	if err == nil {
-		source, err = driver.AppendCatalogJSON(nil, core.Catalog())
+		source, err = driver.AppendCatalogHostJSON(nil, core.Catalog())
 		generation = core.Catalog().getReplicatedShardStore().RelationSchemaGeneration
 		unchanged = h.a.machine.ContentUnchangedSince(expectedApplied)
 	}

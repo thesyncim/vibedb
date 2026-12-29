@@ -63,7 +63,7 @@ func (l *ReplicatedReadLease) Stats() query.ExecStats {
 	if l == nil || l.live() != nil {
 		return query.ExecStats{}
 	}
-	return l.slot.reader.conn.exec.Stats
+	return l.slot.reader.handle.ExecStats()
 }
 
 func (l *ReplicatedReadLease) Finish(err error) error {
@@ -274,7 +274,7 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 		return slot, nil, nil
 	}
 	c.mu.Unlock()
-	return nil, nil, ErrReplicatedReadReuseUnsupported
+	return nil, nil, sqldriver.ErrReplicatedReadReuseUnsupported
 }
 
 func (c *replicatedReadReuseCache) leaseFor(slot *replicatedReadReuseSlot) *ReplicatedReadLease {
@@ -335,11 +335,8 @@ func (c *replicatedReadReuseCache) retireLeaseOnPanic(slot *replicatedReadReuseS
 
 func (c *replicatedReadReuseCache) detachAndMeasureSlot(slot *replicatedReadReuseSlot) (retained int64, keep bool, err error) {
 	defer c.retireLeaseOnPanic(slot, nil)
-	if reader := slot.reader; reader != nil && reader.session.current != nil {
-		err = reader.session.current.Close()
-	}
-	if slot.reader != nil && slot.reader.conn.open {
-		err = errors.Join(err, sqldriver.ErrCursorOpen)
+	if reader := slot.reader; reader != nil && reader.handle != nil {
+		err = reader.handle.CloseCurrentCursor()
 	}
 	if err != nil {
 		return 0, false, err
@@ -407,26 +404,24 @@ func (c *replicatedReadReuseCache) finish(lease *ReplicatedReadLease, executionE
 }
 
 func (slot *replicatedReadReuseSlot) detach() error {
-	if slot == nil || slot.reader == nil || slot.prepared == nil ||
-		slot.prepared.statement == nil {
-		return ErrReplicatedReadReuseUnsupported
+	if slot == nil || slot.reader == nil || slot.prepared == nil {
+		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
-	if err := slot.prepared.statement.resetReadForReuse(); err != nil {
+	if err := sqldriver.ResetPreparedForReuse(slot.prepared); err != nil {
 		return err
 	}
 	return slot.reader.resetForReadReuse()
 }
 
 func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
-	if slot == nil || slot.reader == nil || slot.prepared == nil ||
-		slot.prepared.statement == nil {
+	if slot == nil || slot.reader == nil || slot.reader.handle == nil || slot.prepared == nil {
 		return 0, false
 	}
-	retained, ok := slot.prepared.statement.readReuseRetainedBytes()
+	retained, ok := sqldriver.PreparedReuseRetainedBytes(slot.prepared)
 	if !ok {
 		return 0, false
 	}
-	if len(slot.reader.session.prepared) != 1 || !slot.reader.session.hasPrepared(slot.prepared) {
+	if !slot.reader.handle.CheckReuseSlotPrepared(slot.prepared) {
 		return 0, false
 	}
 	const fixed = replicatedReadReuseFixedBytes
@@ -434,10 +429,11 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 		return 0, false
 	}
 	retained += fixed
-	if !sqldriver.AddRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) ||
+	execBytes := slot.reader.handle.ExecReadReuseCapacityBytes()
+	if execBytes < 0 ||
+		!sqldriver.AddRetainedBytes(&retained, execBytes) ||
 		!sqldriver.AddRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) ||
 		!sqldriver.AddRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.Key))+int64(cap(slot.reader.pointExecution.Raw))) ||
-		!sqldriver.AddRetainedBytes(&retained, sqldriver.ConnReadReuseArgsBytes(&slot.reader.conn)) ||
 		!sqldriver.AddRetainedBytes(&retained, int64(len(slot.key.sql))) {
 		return 0, false
 	}
@@ -480,9 +476,8 @@ func (c *replicatedReadReuseCache) retire(slot *replicatedReadReuseSlot) *Replic
 }
 
 func (reader *ReplicatedReadSession) closeReuseSlot() {
-	if reader != nil {
-		_ = reader.conn.rowset.Close()
-		_ = reader.Close()
+	if reader != nil && reader.handle != nil {
+		reader.handle.CloseReuseSlot()
 	}
 }
 
@@ -518,20 +513,9 @@ func (c *replicatedReadReuseCache) shutdown() {
 }
 
 func (reader *ReplicatedReadSession) resetForReadReuse() error {
-	if reader == nil || reader.conn.db == nil {
+	if reader == nil || reader.handle == nil {
 		return ErrReplicatedReadLeaseClosed
 	}
-	// TODO(seam): Session/conn unexported fields (current, open, tx, state) and conn.resetForReadReuse (use ConnHost.ResetForReadReuse).
-	if reader.session.current != nil || reader.conn.open {
-		return sqldriver.ErrCursorOpen
-	}
-	if reader.conn.tx != nil {
-		if err := reader.conn.tx.Rollback(); err != nil {
-			return err
-		}
-		reader.conn.tx = nil
-	}
-	reader.session.state = sqldriver.SessionIdle
 	reader.pointExecution.reset()
-	return reader.conn.resetForReadReuse()
+	return reader.handle.ResetForReadReuse()
 }

@@ -232,8 +232,7 @@ func (a *ReplicatedApply) installReadLease(
 ) (*ReplicatedReadLease, error) {
 	prepared, err := prepareReplicatedRead(ctx, reader, text, parameterTypes)
 	if err == nil {
-		// TODO(seam): Prepared does not expose Statement()/StmtHost accessor.
-		cacheable := sqldriver.AsStmtHost(prepared.statement).ReplicatedReadReuseEligible()
+		cacheable := sqldriver.PreparedStmtHost(prepared).ReplicatedReadReuseEligible()
 		if cacheable {
 			err = a.validateReadReuseKey(key, prepared)
 			if errors.Is(err, sqldriver.ErrReplicatedReadReuseUnsupported) {
@@ -260,11 +259,5 @@ func prepareReplicatedRead(
 	ctx context.Context, reader *ReplicatedReadSession, text string,
 	parameterTypes []sqldriver.ParamType,
 ) (*sqldriver.Prepared, error) {
-	// TODO(seam): conn.retainReadPreparation is unexported in sql/driver.
-	reader.conn.retainReadPreparation = true
-	defer func() { reader.conn.retainReadPreparation = false }()
-	if len(parameterTypes) == 0 {
-		return reader.Prepare(ctx, text)
-	}
-	return reader.PrepareWithParameterTypes(ctx, text, parameterTypes)
+	return reader.handle.PrepareRetained(ctx, text, parameterTypes)
 }

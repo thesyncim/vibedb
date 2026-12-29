@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -59,6 +60,13 @@ type DriverStoreOps interface {
 	DiscardUnpublishedStorageLocked(collection *durable.Table, file *os.File, paths ...string) error
 	PublishTableStorageLocked(tmpPath, path string, file *os.File, collection *durable.Table, options durable.Options) (*os.File, *durable.Table, error)
 	LookupTableHost(name string) (TableHost, bool)
+	SetTable(name string, t TableHost)
+	SetTableMeta(name string, meta *tableMeta)
+	RetiredLen() int
+	AppendRetired(name, path, journal string, file *os.File, collection *durable.Table)
+	CloneTableForReplacementHost(orig TableHost, meta *tableMeta) TableHost
+	BuildReplacementStorageLockedHost(ctx context.Context, name string, old, candidate TableHost, copyDocuments bool) error
+	DiscardTableStorageLockedHost(name string, t TableHost) error
 	ReplicatedApplyFile() *os.File
 	SetReplicatedApplyFile(f *os.File)
 	ReplicatedApplyTable() *durable.Table
@@ -133,6 +141,58 @@ func (h driverStoreOps) LookupTableHost(name string) (TableHost, bool) {
 		return nil, false
 	}
 	return AsTableHost(t), true
+}
+func (h driverStoreOps) SetTable(name string, tbl TableHost) {
+	if h.d == nil {
+		return
+	}
+	th, ok := tbl.(tableHost)
+	if !ok {
+		return
+	}
+	h.d.tables.set(name, th.t)
+}
+func (h driverStoreOps) SetTableMeta(name string, meta *tableMeta) {
+	if h.d != nil {
+		h.d.catalog.Tables.set(name, meta)
+	}
+}
+func (h driverStoreOps) RetiredLen() int {
+	if h.d == nil {
+		return 0
+	}
+	return len(h.d.retired)
+}
+func (h driverStoreOps) AppendRetired(name, path, journal string, file *os.File, collection *durable.Table) {
+	if h.d != nil {
+		h.d.retired = append(h.d.retired, retiredTable{
+			name: name, path: path, journal: journal, file: file, collection: collection,
+		})
+	}
+}
+func (h driverStoreOps) CloneTableForReplacementHost(orig TableHost, meta *tableMeta) TableHost {
+	var o *table
+	if th, ok := orig.(tableHost); ok {
+		o = th.t
+	}
+	return AsTableHost(CloneTableForReplacement(o, meta))
+}
+func (h driverStoreOps) BuildReplacementStorageLockedHost(ctx context.Context, name string, old, candidate TableHost, copyDocuments bool) error {
+	var oldT, candT *table
+	if th, ok := old.(tableHost); ok {
+		oldT = th.t
+	}
+	if th, ok := candidate.(tableHost); ok {
+		candT = th.t
+	}
+	return h.d.buildReplacementStorageLocked(ctx, name, oldT, candT, copyDocuments)
+}
+func (h driverStoreOps) DiscardTableStorageLockedHost(name string, tbl TableHost) error {
+	var t *table
+	if th, ok := tbl.(tableHost); ok {
+		t = th.t
+	}
+	return h.d.discardTableStorageLocked(name, t)
 }
 func (h driverStoreOps) ReplicatedApplyFile() *os.File     { return h.d.getReplicatedApplyFile() }
 func (h driverStoreOps) SetReplicatedApplyFile(f *os.File) { h.d.setReplicatedApplyFile(f) }
@@ -266,6 +326,51 @@ func NewNameTable[V any](hint int) *nameTable[V] {
 // NewUint64Map exposes newUint64Map for clusterdriver flat lookup maps.
 func NewUint64Map[V any](hint int) uint64Map[V] {
 	return newUint64Map[V](hint)
+}
+
+// Exported staging constructors and collection/path helpers for clusterdriver.
+func NewStagingDatabase(dataDir string, catalog *CatalogFile) *database {
+	var c catalogFile
+	if catalog != nil {
+		c = *catalog
+	}
+	return &database{
+		dataDir: dataDir,
+		catalog: c,
+		tables:  newNameTable[*table](c.Tables.len()),
+	}
+}
+
+func NewStagingTable(meta *tableMeta, schema *store.Schema, file *os.File, collection *durable.Table) *table {
+	return &table{meta: meta, schema: schema, file: file, collection: collection}
+}
+
+func NewRetiredTable(name, path, journal string, file *os.File, collection *durable.Table) retiredTable {
+	return retiredTable{name: name, path: path, journal: journal, file: file, collection: collection}
+}
+
+func CompileSchemaMeta(schema *store.Schema) *schemaMeta {
+	return schemaMetaFrom(schema)
+}
+
+func (t *nameTable[V]) Get(name string) V               { return t.get(name) }
+func (t *nameTable[V]) Set(name string, val V)          { t.set(name, val) }
+func (t *nameTable[V]) Remove(name string)              { t.remove(name) }
+func (t *nameTable[V]) Len() int                        { return t.len() }
+func (t *nameTable[V]) ForEach(fn func(string, V) bool) { t.all(fn) }
+
+func (m *uint64Map[V]) Get(key uint64) (V, bool)        { return m.get(key) }
+func (m *uint64Map[V]) Set(key uint64, val V) bool      { return m.set(key, val) }
+func (m *uint64Map[V]) ForEach(fn func(uint64, V) bool) { m.forEach(fn) }
+
+func (p *protectedStoragePaths) Set(path, name string) { p.set(path, name) }
+
+// DatabaseCoreStoreOps returns DriverStoreOps for a raw *database staging value.
+func DatabaseCoreStoreOps(d *database) DriverStoreOps {
+	if d == nil {
+		return nil
+	}
+	return driverStoreOps{databaseHost: databaseHost{d: d}}
 }
 
 var _ DriverStoreOps = driverStoreOps{}

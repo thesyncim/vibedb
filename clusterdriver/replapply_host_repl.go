@@ -344,10 +344,10 @@ func (h replApplyHost) BundleIdentityLocked(base replapply.StoreIdentity) replap
 	return replapply.BundleIdentity(base, toReplOpenRelations(h.a.database.getReplicatedRelations()))
 }
 func (h replApplyHost) ApplyTable() *durable.Table {
-	return h.a.database.getReplicatedApplyTable()
+	return h.a.database.ReplicatedApplyTable()
 }
 func (h replApplyHost) CaptureTable() *durable.Table {
-	return h.a.database.getReplicatedCaptureTable()
+	return h.a.database.ReplicatedCaptureTable()
 }
 func (h replApplyHost) EnsureCaptureStorageLocked() (*durable.Table, error) {
 	return ensureReplicatedCaptureStorageLocked(h.a.database)
@@ -377,7 +377,7 @@ func (h replApplyHost) ClearActivationBasePending() {
 	h.a.activationBasePending = [sha256.Size]byte{}
 }
 func (h replApplyHost) SetSeedPending(pending bool) {
-	h.a.database.setReplicatedSeedPending(pending)
+	h.a.database.SetReplicatedSeedPending(pending)
 }
 func (h replApplyHost) SetAttempt(state replapply.AttemptState, generation uint64) {
 	h.a.attemptState = replicatedApplyAttemptState(state)
@@ -400,7 +400,7 @@ func (h replApplyHost) PlacementRange() replapply.KeyRange {
 	return h.a.identity.Placement.Range
 }
 func (h replApplyHost) CaptureGenerationLocked() uint64 {
-	return h.a.database.captureGenerationLocked()
+	return captureGenerationLocked(h.a.database)
 }
 func (h replApplyHost) ScanHook() func() {
 	return captureWALBaseScanHook
@@ -443,17 +443,17 @@ func (h replStorageHost) ReservedChildApply() (*replapply.ApplyMeta, bool) {
 	conv := toReplApplyMeta(*m)
 	return &conv, true
 }
-func (h replStorageHost) ApplyTable() *durable.Table   { return h.d.getReplicatedApplyTable() }
-func (h replStorageHost) ApplyFile() *os.File          { return h.d.getReplicatedApplyFile() }
-func (h replStorageHost) CaptureTable() *durable.Table { return h.d.getReplicatedCaptureTable() }
-func (h replStorageHost) CaptureFile() *os.File        { return h.d.getReplicatedCaptureFile() }
+func (h replStorageHost) ApplyTable() *durable.Table   { return h.d.ReplicatedApplyTable() }
+func (h replStorageHost) ApplyFile() *os.File          { return h.d.ReplicatedApplyFile() }
+func (h replStorageHost) CaptureTable() *durable.Table { return h.d.ReplicatedCaptureTable() }
+func (h replStorageHost) CaptureFile() *os.File        { return h.d.ReplicatedCaptureFile() }
 func (h replStorageHost) SetApplyStorage(table *durable.Table, file *os.File) {
-	h.d.setReplicatedApplyTable(table)
-	h.d.setReplicatedApplyFile(file)
+	h.d.SetReplicatedApplyTable(table)
+	h.d.SetReplicatedApplyFile(file)
 }
 func (h replStorageHost) SetCaptureStorage(table *durable.Table, file *os.File) {
-	h.d.setReplicatedCaptureTable(table)
-	h.d.setReplicatedCaptureFile(file)
+	h.d.SetReplicatedCaptureTable(table)
+	h.d.SetReplicatedCaptureFile(file)
 }
 func (h replStorageHost) SetApplyMeta(meta *replapply.ApplyMeta) {
 	if meta == nil {
@@ -568,8 +568,7 @@ func (h *replShardStoreHost) ConnectorReady() (bool, error) {
 	if h.d == nil {
 		return false, sqldriver.ErrDatabaseClosed
 	}
-	// TODO(seam): Database does not expose ConnectorHost().
-	connector := h.d.connectorHost()
+	connector := h.d.ConnectorHost()
 	if connector == nil {
 		return false, sqldriver.ErrDatabaseClosed
 	}

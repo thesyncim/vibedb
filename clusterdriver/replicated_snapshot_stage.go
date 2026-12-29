@@ -42,54 +42,58 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if err := validateReplicatedApplyOptions(expected, applyOptions); err != nil {
 		return activation, false, err
 	}
-	if d == nil || d.connector == nil {
+	connector := d.ConnectorHost()
+	if connector == nil {
 		return activation, false, sqldriver.ErrDatabaseClosed
 	}
-	connector := d.connector
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil || connector.refs != 0 || connector.isExclusive() {
+	connector.Lock()
+	defer connector.Unlock()
+	if connector.Closed() || connector.Driver() == nil || connector.Refs() != 0 || connector.Exclusive() {
 		return activation, false, ErrReplicatedSnapshotStageBusy
 	}
-	core := connector.db
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if core.closed || core.getReplicatedApplyClaim() != nil || core.getReplicatedChildStageClaim() != nil ||
-		core.getReplicatedSnapshotStageClaim() != nil {
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	if !ok {
+		return activation, false, sqldriver.ErrDatabaseClosed
+	}
+	core.Lock()
+	defer core.Unlock()
+	// TODO(seam): DriverStoreOps does not expose claim getters/setters (*Claim()).
+	if core.Closed() || core.Core().getReplicatedApplyClaim() != nil || core.Core().getReplicatedChildStageClaim() != nil ||
+		core.Core().getReplicatedSnapshotStageClaim() != nil {
 		return activation, false, ErrReplicatedSnapshotStageBusy
 	}
-	if core.checkpointGroup == nil {
+	if core.CheckpointGroup() == nil {
 		return activation, false, nil
 	}
-	seedApplied, seeded := core.checkpointGroup.SeedAppliedIndex()
+	seedApplied, seeded := core.CheckpointGroup().SeedAppliedIndex()
 	if !seeded || seedApplied != manifest.State.Applied {
 		return activation, false, fmt.Errorf(
 			"%w: durable seed cut %d/%d seeded=%v",
 			ErrReplicatedSnapshotStageProof, seedApplied, manifest.State.Applied, seeded,
 		)
 	}
-	if core.checkpointGroup.SeedActivationPending() {
+	if core.CheckpointGroup().SeedActivationPending() {
 		return activation, false, nil
 	}
-	if core.catalog.getReplicatedShardStore() == nil ||
-		!core.catalog.getReplicatedShardStore().Equal(expected) ||
-		core.catalog.getReplicatedApply() == nil ||
+	if core.Catalog().getReplicatedShardStore() == nil ||
+		!core.Catalog().getReplicatedShardStore().Equal(expected) ||
+		core.Catalog().getReplicatedApply() == nil ||
 		manifest.State.Binding != replicatedStateBindingAt(expected, applyOptions.Placement.Range) ||
 		!equalWALBaseManifestShape(manifest, expected) {
 		return activation, false, fmt.Errorf("%w: durable activation identity", ErrReplicatedSnapshotStageProof)
 	}
-	if err := core.settleCatalogLocked(); err != nil {
+	if err := core.SettleCatalogLocked(); err != nil {
 		return activation, false, err
 	}
-	table := core.tables.get(expected.UserTable)
-	if table == nil || table.collection == nil || core.getReplicatedApplyTable() == nil {
+	table, ok := core.LookupTableHost(expected.UserTable)
+	if !ok || table == nil || table.Durable() == nil || core.ReplicatedApplyTable() == nil {
 		return activation, false, fmt.Errorf("%w: durable activation tables", ErrReplicatedSnapshotStageProof)
 	}
 	members, err := replicatedApplyCheckpointMembers(expected, core)
-	if err != nil || !core.checkpointGroup.Owns(members) {
+	if err != nil || !core.CheckpointGroup().Owns(members) {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	identity, err := core.prepareReplicatedApplyStorageLocked(expected, applyOptions, nil)
+	identity, err := prepareReplicatedApplyStorageLocked(core, expected, applyOptions, nil)
 	if err != nil {
 		return activation, false, err
 	}
@@ -109,25 +113,25 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	}
 	machine, err := repldriver.OpenBundle(
 		replicatedStateBindingAt(expected, applyOptions.Placement.Range), staticBootstrap,
-		repldriver.TableTarget{Table: core.getReplicatedApplyTable(),
+		repldriver.TableTarget{Table: core.ReplicatedApplyTable(),
 			Validation: repldriver.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits)},
-		relations, core.txnLog, claim.servingMachineOptions(expected),
+		relations, core.TxnLog(), claim.servingMachineOptions(expected),
 	)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
 	if err := repldriver.VerifyResumedSnapshotMachine(
-		machine, manifest, certificate.Digest, core.getReplicatedCaptureTable() != nil,
+		machine, manifest, certificate.Digest, core.ReplicatedCaptureTable() != nil,
 	); err != nil {
 		return activation, false, err
 	}
 	claim.machine = machine
 	claim.activationBasePending = certificate.Digest
-	core.setReplicatedApplyClaim(claim)
-	core.setReplicatedSeedPending(true)
-	connector.setExclusive(true)
-	connector.refs++
+	core.Core().setReplicatedApplyClaim(claim)
+	core.SetReplicatedSeedPending(true)
+	connector.SetExclusive(true)
+	connector.IncrementRefs()
 	return ReplicatedChildActivation{Apply: claim, ApplyIdentity: identity,
 		SnapshotBase: snapshotBase, ArtifactManifest: repldriver.OwnedSnapshotManifest(manifest)}, true, nil
 }
@@ -136,9 +140,9 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 // replica while one authenticated snapshot artifact is written directly into
 // its final hidden and dense relation tables.
 type ReplicatedSnapshotStage struct {
-	owner    *dbConnector
-	database *database
-	table    *table
+	owner    sqldriver.ConnectorHost
+	database sqldriver.DriverStoreOps
+	table    sqldriver.TableHost
 	base     ReplicatedShardStoreIdentity
 	identity ReplicatedApplyIdentity
 	expected repldriver.SnapshotArtifactManifest
@@ -149,33 +153,34 @@ type replSnapshotStageHost struct {
 	stage *ReplicatedSnapshotStage
 }
 
-func (h replSnapshotStageHost) ConnectorLock()   { h.stage.owner.mu.Lock() }
-func (h replSnapshotStageHost) ConnectorUnlock() { h.stage.owner.mu.Unlock() }
-func (h replSnapshotStageHost) DriverLock()      { h.stage.database.mu.Lock() }
-func (h replSnapshotStageHost) DriverUnlock()    { h.stage.database.mu.Unlock() }
+func (h replSnapshotStageHost) ConnectorLock()   { h.stage.owner.Lock() }
+func (h replSnapshotStageHost) ConnectorUnlock() { h.stage.owner.Unlock() }
+func (h replSnapshotStageHost) DriverLock()      { h.stage.database.Lock() }
+func (h replSnapshotStageHost) DriverUnlock()    { h.stage.database.Unlock() }
 
 func (h replSnapshotStageHost) ActiveForActivate() bool {
 	c, core := h.stage.owner, h.stage.database
-	return !c.closed && c.db == core && c.isExclusive() && c.refs == 1 &&
-		!core.closed && core.getReplicatedSnapshotStageClaim() == h.stage && core.getReplicatedApplyClaim() == nil
+	// TODO(seam): DriverStoreOps does not expose claim getters (*Claim()).
+	return !c.Closed() && c.Driver() == core && c.Exclusive() && c.Refs() == 1 &&
+		!core.Closed() && core.Core().getReplicatedSnapshotStageClaim() == h.stage && core.Core().getReplicatedApplyClaim() == nil
 }
 
 func (h replSnapshotStageHost) ActiveForClose() bool {
-	return h.stage.database.getReplicatedSnapshotStageClaim() == h.stage && h.stage.owner.isExclusive()
+	return h.stage.database.Core().getReplicatedSnapshotStageClaim() == h.stage && h.stage.owner.Exclusive()
 }
 
 func (h replSnapshotStageHost) ApplyTable() *durable.Table {
-	return h.stage.database.getReplicatedApplyTable()
+	return h.stage.database.ReplicatedApplyTable()
 }
 func (h replSnapshotStageHost) CaptureTable() *durable.Table {
-	return h.stage.database.getReplicatedCaptureTable()
+	return h.stage.database.ReplicatedCaptureTable()
 }
-func (h replSnapshotStageHost) TxnLog() *durable.TxnLog { return h.stage.database.txnLog }
+func (h replSnapshotStageHost) TxnLog() *durable.TxnLog { return h.stage.database.TxnLog() }
 func (h replSnapshotStageHost) CheckpointGroup() *durable.CheckpointGroup {
-	return h.stage.database.checkpointGroup
+	return h.stage.database.CheckpointGroup()
 }
 func (h replSnapshotStageHost) SetCheckpointGroup(group *durable.CheckpointGroup) {
-	h.stage.database.checkpointGroup = group
+	h.stage.database.SetCheckpointGroup(group)
 }
 func (h replSnapshotStageHost) CheckpointMembers() ([]durable.NamedTable, error) {
 	return replicatedApplyCheckpointMembers(h.stage.base, h.stage.database)
@@ -195,28 +200,30 @@ func (h replSnapshotStageHost) OpenMachine(claimAny any, staticBootstrap *pb.Sna
 	return repldriver.OpenBundle(
 		replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
 		repldriver.TableTarget{
-			Table:      s.database.getReplicatedApplyTable(),
+			Table:      s.database.ReplicatedApplyTable(),
 			Validation: repldriver.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
 		},
 		relations,
-		s.database.txnLog, claim.servingMachineOptions(s.base),
+		s.database.TxnLog(), claim.servingMachineOptions(s.base),
 	)
 }
 func (h replSnapshotStageHost) CommitActivation(claimAny any, machine *repldriver.Machine, activationBaseDigest [32]byte) {
 	claim := claimAny.(*ReplicatedApply)
 	claim.machine = machine
 	claim.activationBasePending = activationBaseDigest
-	h.stage.database.setReplicatedSnapshotStageClaim(nil)
-	h.stage.database.setReplicatedApplyClaim(claim)
-	h.stage.database.setReplicatedSeedPending(true)
+	h.stage.database.Core().setReplicatedSnapshotStageClaim(nil)
+	h.stage.database.Core().setReplicatedApplyClaim(claim)
+	h.stage.database.SetReplicatedSeedPending(true)
 }
 func (h replSnapshotStageHost) ClearClaim() {
-	h.stage.database.setReplicatedSnapshotStageClaim(nil)
-	h.stage.owner.setExclusive(false)
+	h.stage.database.Core().setReplicatedSnapshotStageClaim(nil)
+	h.stage.owner.SetExclusive(false)
 }
 func (h replSnapshotStageHost) Release() error {
-	return h.stage.owner.release()
+	h.stage.owner.Lock()
+	defer h.stage.owner.Unlock()
+	return h.stage.owner.ReleaseLocked()
 }
 
 // OpenReplicatedSnapshotStage creates or resumes the sole non-serving snapshot
@@ -242,43 +249,46 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	}
 	expected = ownedReplicatedShardStoreIdentity(expected)
 	applyOptions.Placement = ownedReplicatedPlacementProfile(applyOptions.Placement)
-	if d == nil || d.connector == nil {
+	connector := d.ConnectorHost()
+	if connector == nil {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	connector := d.connector
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil {
+	connector.Lock()
+	defer connector.Unlock()
+	if connector.Closed() || connector.Driver() == nil {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	if connector.refs != 0 || connector.isExclusive() {
+	if connector.Refs() != 0 || connector.Exclusive() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageBusy
 	}
-	core := connector.db
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if core.closed || core.getReplicatedApplyClaim() != nil ||
-		core.getReplicatedChildStageClaim() != nil || core.getReplicatedSnapshotStageClaim() != nil {
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	if !ok {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
+	}
+	core.Lock()
+	defer core.Unlock()
+	if core.Closed() || core.Core().getReplicatedApplyClaim() != nil ||
+		core.Core().getReplicatedChildStageClaim() != nil || core.Core().getReplicatedSnapshotStageClaim() != nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageBusy
 	}
-	if core.catalog.getReplicatedShardStore() == nil ||
-		!core.catalog.getReplicatedShardStore().Equal(expected) {
+	if core.Catalog().getReplicatedShardStore() == nil ||
+		!core.Catalog().getReplicatedShardStore().Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
-	if err := core.settleCatalogLocked(); err != nil {
+	if err := core.SettleCatalogLocked(); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	if core.txnLog == nil || core.txnLog.Options() != expectedTxnLogOptions(expected) {
+	if core.TxnLog() == nil || core.TxnLog().Options() != expectedTxnLogOptions(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	t := core.tables.get(expected.UserTable)
-	if t == nil || t.collection == nil {
+	t, ok := core.LookupTableHost(expected.UserTable)
+	if !ok || t == nil || t.Durable() == nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	if core.catalog.getReplicatedApply() == nil {
+	if core.Catalog().getReplicatedApply() == nil {
 		for ordinal := range expected.Relations {
-			table := core.tables.get(expected.Relations[ordinal].Table)
-			if table == nil || table.collection == nil || table.collection.Len() != 0 {
+			tbl, ok := core.LookupTableHost(expected.Relations[ordinal].Table)
+			if !ok || tbl == nil || tbl.Durable() == nil || tbl.Durable().Len() != 0 {
 				return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageProof
 			}
 		}
@@ -286,11 +296,11 @@ func (d *Database) OpenReplicatedSnapshotStage(
 			return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageProof
 		}
 	}
-	if core.checkpointGroup != nil {
+	if core.CheckpointGroup() != nil {
 		cursor, cursorErr := repldriver.OpenSnapshotArtifactCursor(persistedCursor)
 		members, membersErr := replicatedApplyCheckpointMembers(expected, core)
 		offset := cursor.Offset()
-		owns := membersErr == nil && core.checkpointGroup.Owns(members)
+		owns := membersErr == nil && core.CheckpointGroup().Owns(members)
 		footerOffset, footerBound := uint64(0), manifest.EncodedBytes >= repldriver.SnapshotArtifactFooterBytes
 		if footerBound {
 			footerOffset = manifest.EncodedBytes - repldriver.SnapshotArtifactFooterBytes
@@ -303,15 +313,15 @@ func (d *Database) OpenReplicatedSnapshotStage(
 			)
 		}
 	}
-	identity, err := core.prepareReplicatedApplyStorageLocked(expected, applyOptions, nil)
+	identity, err := prepareReplicatedApplyStorageLocked(core, expected, applyOptions, nil)
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.getReplicatedApplyTable() == nil {
+	if core.ReplicatedApplyTable() == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
 	}
-	if manifest.CaptureRows > 0 && core.getReplicatedCaptureTable() == nil {
-		if _, err := core.ensureReplicatedCaptureStorageLocked(); err != nil {
+	if manifest.CaptureRows > 0 && core.ReplicatedCaptureTable() == nil {
+		if _, err := ensureReplicatedCaptureStorageLocked(core); err != nil {
 			return nil, identity, err
 		}
 	}
@@ -320,7 +330,7 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	if capture := core.getReplicatedCaptureTable(); capture != nil {
+	if capture := core.ReplicatedCaptureTable(); capture != nil {
 		stageOptions.Capture = repldriver.TableTarget{
 			Table:      capture,
 			Validation: repldriver.ValidationOpaqueBinary,
@@ -333,7 +343,7 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		}
 	}
 	systemTarget := repldriver.TableTarget{
-		Table:      core.getReplicatedApplyTable(),
+		Table:      core.ReplicatedApplyTable(),
 		Validation: repldriver.ValidationOpaqueBinary,
 		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
@@ -365,10 +375,10 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		Ledger:        snapshotLedgerContract(identity),
 	}
 	claim.core = repldriver.NewSnapshotStage(replSnapshotStageHost{stage: claim}, config, stage)
-	core.setReplicatedSnapshotStageClaim(claim)
-	core.setReplicatedSeedPending(true)
-	connector.setExclusive(true)
-	connector.refs++
+	core.Core().setReplicatedSnapshotStageClaim(claim)
+	core.SetReplicatedSeedPending(true)
+	connector.SetExclusive(true)
+	connector.IncrementRefs()
 	return claim, identity, nil
 }
 

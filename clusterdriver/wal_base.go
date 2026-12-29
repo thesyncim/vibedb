@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -103,9 +104,11 @@ func (a *ReplicatedApply) ValidateWALBasePreparation(preparation *WALBasePrepara
 
 var errWALBaseCaptureMoved = replapply.ErrCaptureMoved
 
-// TODO(seam): attach captureGenerationLocked to driver.DriverHost/DriverStoreOps or S2/S3 host helper
-func (d *database) captureGenerationLocked() uint64 {
-	capture := d.getReplicatedCaptureTable()
+func captureGenerationLocked(d sqldriver.DriverStoreOps) uint64 {
+	if d == nil {
+		return 0
+	}
+	capture := d.ReplicatedCaptureTable()
 	if capture == nil {
 		return 0
 	}

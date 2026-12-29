@@ -19,7 +19,7 @@ func OpenReplicatedShardStoreWithApply(
 	expected ReplicatedShardStoreIdentity,
 	expectedApply ReplicatedApplyIdentity,
 	opening ...ReplicatedOpenOptions,
-) (*sqldriver.Database, error) {
+) (*Database, error) {
 	absolute, openOptions, err := validateReplicatedOpenRequest(path, expected, expectedApply, opening)
 	if err != nil {
 		return nil, err
@@ -35,12 +35,11 @@ func OpenReplicatedShardStoreWithApply(
 		}
 		return nil, err
 	}
-	policy := sqldriver.ShardStoreOpenPolicy{
-		// TODO(seam): shardStoreOpenPolicy fields and mode constants are unexported in sql/driver.
-		mode:                    shardStoreOpenReplicatedApplyExisting,
-		openOptions:             openOptions,
-		expectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
-		expectedReplicatedApply: expectedApply,
+	policy := sqldriver.OpenPolicy{
+		Mode:                    sqldriver.ShardStoreOpenReplicatedApplyExisting,
+		OpenOptions:             openOptions,
+		ExpectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
+		ExpectedReplicatedApply: expectedApply,
 	}
 	if lineage, selected, err := selectedSchemaLineage(absolute); err != nil {
 		return nil, err
@@ -55,17 +54,17 @@ func OpenReplicatedShardStoreWithApply(
 		if err != nil {
 			return nil, err
 		}
-		policy.schemaMembershipSelected = true
-		policy.schemaTransition = machineCommand
-		policy.schemaMembership = lineage.marker.membership
-		policy.schemaAuthorization = machineTransition.AuthorizationDigest
-		policy.schemaCatalogCAS = machineTransition.CatalogCASDigest
+		policy.SchemaMembershipSelected = true
+		policy.SchemaTransition = machineCommand
+		policy.SchemaMembership = lineage.marker.membership
+		policy.SchemaAuthorization = machineTransition.AuthorizationDigest
+		policy.SchemaCatalogCAS = machineTransition.CatalogCASDigest
 	}
-	core, err := sqldriver.OpenWithPolicy(path, nil, policy)
+	// TODO(seam): OpenWithPolicySpec does not yet type-assert OpenOptions/ExpectedReplicated/ExpectedReplicatedApply to clusterdriver types.
+	core, err := sqldriver.OpenWithPolicySpec(path, nil, policy)
 	if err != nil {
 		return nil, err
 	}
-	// TODO(seam): construct *sqldriver.Database from DriverStoreOps (or OpenDatabaseWithPolicy returning *sqldriver.Database).
 	return wrapOpenedDatabase(core), nil
 }
 
@@ -73,8 +72,8 @@ func openReplicatedShardStoreWithApplyMode(
 	path string,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
-	mode shardStoreOpenMode,
-) (*sqldriver.Database, ReplicatedApplyIdentity, error) {
+	mode sqldriver.ShardStoreOpenMode,
+) (*Database, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
@@ -91,14 +90,16 @@ func openReplicatedShardStoreWithApplyMode(
 		}
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	core, err := sqldriver.OpenWithPolicy(path, nil, sqldriver.ShardStoreOpenPolicy{
-		mode:                      mode,
-		expectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
-		expectedReplicatedOptions: options,
+	// TODO(seam): OpenWithPolicySpec does not yet type-assert ExpectedReplicated/ExpectedReplicatedOptions to clusterdriver types.
+	core, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode:                      mode,
+		ExpectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
+		ExpectedReplicatedOptions: options,
 	})
 	if err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
+	// TODO(seam): CatalogHost does not expose decoded getReplicatedApply() helper (use ExtensionRaw("replicated_apply") or export helper).
 	identity := core.catalog.getReplicatedApply().identity()
 	return wrapOpenedDatabase(core), identity, nil
 }
@@ -107,53 +108,49 @@ func OpenReplicatedShardStoreWithApplyForSettlement(
 	path string,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
-) (*sqldriver.Database, ReplicatedApplyIdentity, error) {
-	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedApplySettlement)
+) (*Database, ReplicatedApplyIdentity, error) {
+	return openReplicatedShardStoreWithApplyMode(path, expected, options, sqldriver.ShardStoreOpenReplicatedApplySettlement)
 }
 
 func OpenReplicatedShardStoreForChildStageResume(
 	path string,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
-) (*sqldriver.Database, ReplicatedApplyIdentity, error) {
-	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedChildStageResume)
+) (*Database, ReplicatedApplyIdentity, error) {
+	return openReplicatedShardStoreWithApplyMode(path, expected, options, sqldriver.ShardStoreOpenReplicatedChildStageResume)
 }
 
 // OpenReplicatedApply creates or acquires the sole trusted apply claim over an
 // exactly bound root.
-func OpenReplicatedApply(
-	d *sqldriver.Database,
+func (d *Database) OpenReplicatedApply(
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return openReplicatedApply(d, expected, bootstrap, options, nil)
+	return d.openReplicatedApply(expected, bootstrap, options, nil)
 }
 
-func openReplicatedApply(
-	d *sqldriver.Database,
+func (d *Database) openReplicatedApply(
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 	persist func(sqldriver.DriverStoreOps) (bool, error),
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return openReplicatedApplyWithSchemaAudit(d, expected, bootstrap, options, persist, nil, 0)
+	return d.openReplicatedApplyWithSchemaAudit(expected, bootstrap, options, persist, nil, 0)
 }
 
-func openReplicatedApplyWithSchemaAudit(
-	d *sqldriver.Database,
+func (d *Database) openReplicatedApplyWithSchemaAudit(
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 	persist func(sqldriver.DriverStoreOps) (bool, error),
 	audit *replapply.SchemaImageAudit, bootstrapRows uint64,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return openReplicatedApplyMachine(d, expected, bootstrap, options, persist, audit, bootstrapRows, false)
+	return d.openReplicatedApplyMachine(expected, bootstrap, options, persist, audit, bootstrapRows, false)
 }
 
 // OpenPrivateLedgerSplitApply opens an exclusively owned, non-serving voter.
-func OpenPrivateLedgerSplitApply(
-	d *sqldriver.Database,
+func (d *Database) OpenPrivateLedgerSplitApply(
 	expected ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions, child replapply.RequestLedgerRange,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, *replapply.Machine, error) {
@@ -162,15 +159,14 @@ func OpenPrivateLedgerSplitApply(
 		options.RequestLedgerRangeEnd != child.End {
 		return nil, ReplicatedApplyIdentity{}, nil, ErrReplicatedApplyMismatch
 	}
-	claim, id, err := openReplicatedApplyMachine(d, expected, bootstrap, options, nil, nil, 0, true)
+	claim, id, err := d.openReplicatedApplyMachine(expected, bootstrap, options, nil, nil, 0, true)
 	if err != nil {
 		return nil, ReplicatedApplyIdentity{}, nil, err
 	}
 	return claim, id, claim.machine, nil
 }
 
-func openReplicatedApplyMachine(
-	d *sqldriver.Database,
+func (d *Database) openReplicatedApplyMachine(
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
@@ -187,8 +183,7 @@ func openReplicatedApplyMachine(
 	if d == nil {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	// TODO(seam): Database does not expose ConnectorHost(); ConnectorHost does not expose IncrementRefs/SetCheckpointGroup.
-	connector := d.connectorHost()
+	connector := d.ConnectorHost()
 	if connector == nil {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
@@ -211,7 +206,7 @@ func openReplicatedApplyMachine(
 	if core.Closed() {
 		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	if core.isReplicatedSeedPending() {
+	if core.ReplicatedSeedPending() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedChildStageBusy
 	}
 	if core.getReplicatedApplyClaim() != nil {
@@ -261,7 +256,7 @@ func openReplicatedApplyMachine(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.getReplicatedApplyTable() == nil {
+	if core.ReplicatedApplyTable() == nil {
 		return nil, identity, fmt.Errorf("%w: hidden table is not open", ErrReplicatedApplyMismatch)
 	}
 	groupMembers, err := replicatedApplyCheckpointMembers(expected, core)
@@ -274,7 +269,7 @@ func openReplicatedApplyMachine(
 		if cgErr != nil {
 			return nil, identity, fmt.Errorf("vibedb: activate replicated checkpoint group: %w", cgErr)
 		}
-		core.setCheckpointGroup(cg)
+		core.SetCheckpointGroup(cg)
 	} else if !core.CheckpointGroup().Owns(groupMembers) {
 		return nil, identity, fmt.Errorf("%w: checkpoint-group membership", ErrReplicatedApplyMismatch)
 	}
@@ -291,7 +286,7 @@ func openReplicatedApplyMachine(
 	machineOptions.SchemaMembershipWitness = core.getSchemaMembership()
 	machineOptions.SchemaAuthorizationDigest = core.getSchemaAuthorization()
 	machineOptions.SchemaCatalogCASDigest = core.getSchemaCatalogCAS()
-	if raw := core.getSchemaSourceRecovery(); raw != nil {
+	if raw := core.SchemaSourceRecovery(); raw != nil {
 		machineOptions.SchemaSourceRecovery = raw.(*replapply.SchemaSourceRecoveryProof)
 	}
 	machineOptions.SchemaImageAudit = audit
@@ -300,7 +295,7 @@ func openReplicatedApplyMachine(
 	machine, err := replapply.OpenBundle(
 		initialBinding, bootstrap,
 		replapply.TableTarget{
-			Table:      core.getReplicatedApplyTable(),
+			Table:      core.ReplicatedApplyTable(),
 			Validation: replapply.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits),
 		},
@@ -392,8 +387,8 @@ func replicatedApplyCheckpointMembers(
 	}
 	return replapply.ApplyCheckpointMembers(
 		toReplStoreIdentity(base),
-		database.getReplicatedApplyTable(),
-		database.getReplicatedCaptureTable(),
+		database.ReplicatedApplyTable(),
+		database.ReplicatedCaptureTable(),
 		func(name string) *durable.Table {
 			return database.TableDurable(name)
 		},

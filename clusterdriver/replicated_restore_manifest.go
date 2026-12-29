@@ -11,25 +11,28 @@ import (
 // digest from opened SQL/index definitions at an explicitly supplied binding.
 // It does not acquire serving authority, prepare apply storage, or mutate rows.
 func (d *Database) ReplicatedRelationManifestForBinding(identity ReplicatedShardStoreIdentity, placement ReplicatedPlacementProfile, binding ReplicatedShardStoreBinding) ([32]byte, error) {
-	if d == nil || d.connector == nil {
+	connector := d.ConnectorHost()
+	if connector == nil {
 		return [32]byte{}, sqldriver.ErrDatabaseClosed
 	}
-	connector := d.connector
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil {
+	connector.Lock()
+	defer connector.Unlock()
+	if connector.Closed() || connector.Driver() == nil {
 		return [32]byte{}, sqldriver.ErrDatabaseClosed
 	}
-	core := connector.db
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	if core.closed || core.catalog.getReplicatedShardStore() == nil || !core.catalog.getReplicatedShardStore().Equal(identity) {
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	if !ok {
+		return [32]byte{}, sqldriver.ErrDatabaseClosed
+	}
+	core.RLock()
+	defer core.RUnlock()
+	if core.Closed() || core.Catalog().getReplicatedShardStore() == nil || !core.Catalog().getReplicatedShardStore().Equal(identity) {
 		return [32]byte{}, ErrReplicatedShardStoreIdentityMismatch
 	}
-	return core.replicatedRestoreManifestAt(identity, placement, binding)
+	return replicatedRestoreManifestAt(core, identity, placement, binding)
 }
 
-func (core *database) replicatedRestoreManifestAt(identity ReplicatedShardStoreIdentity, placement ReplicatedPlacementProfile, binding ReplicatedShardStoreBinding) ([32]byte, error) {
+func replicatedRestoreManifestAt(core sqldriver.DriverStoreOps, identity ReplicatedShardStoreIdentity, placement ReplicatedPlacementProfile, binding ReplicatedShardStoreBinding) ([32]byte, error) {
 	projected := ownedReplicatedShardStoreIdentity(identity)
 	projected.Binding = binding
 	if projected.RelationSchemaGeneration != binding.Authority.SchemaGeneration {

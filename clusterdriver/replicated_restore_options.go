@@ -21,19 +21,20 @@ type replSplitCaptureHost struct {
 }
 
 func (h replSplitCaptureHost) CheckpointGroup() *durable.CheckpointGroup {
-	return h.apply.database.checkpointGroup
+	return h.apply.database.CheckpointGroup()
 }
 
 func (h replSplitCaptureHost) CaptureTable() *durable.Table {
-	return h.apply.database.getReplicatedCaptureTable()
+	return h.apply.database.ReplicatedCaptureTable()
 }
 
 func (h replSplitCaptureHost) ValidateSplitRelations(partitioner *repldriver.Partitioner, proofErr error) error {
-	return validateReplicatedSplitRelations(h.apply.database.replicatedBundleIdentityLocked(h.base), partitioner, proofErr)
+	// TODO(seam): replicatedBundleIdentityLocked currently has receiver *database in replicated_relation_directory.go; expose on DriverStoreOps or switch receiver to DriverStoreOps
+	return validateReplicatedSplitRelations(h.apply.database.Core().replicatedBundleIdentityLocked(h.base), partitioner, proofErr)
 }
 
 func (h replSplitCaptureHost) EnsureCaptureTable() (*durable.Table, error) {
-	return h.apply.database.ensureReplicatedCaptureStorageLocked()
+	return ensureReplicatedCaptureStorageLocked(h.apply.database)
 }
 
 func (h replSplitCaptureHost) RelationStorage() repldriver.RelationStorage {

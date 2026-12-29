@@ -39,7 +39,7 @@ var (
 
 // ShardStoreServingClaim is one exclusive, process-local permission to serve a shard Database.
 type ShardStoreServingClaim struct {
-	database *database
+	database sqldriver.DriverStoreOps
 	identity ShardStoreIdentity
 	fence    ShardStoreFence
 	once     sync.Once
@@ -68,32 +68,32 @@ func (c *ShardStoreServingClaim) Close() error {
 		if core == nil {
 			return
 		}
-		core.mu.Lock()
-		if core.getServingClaim() == c {
-			core.setServingClaim(nil)
+		core.Lock()
+		// TODO(seam): DriverStoreOps does not expose getServingClaim()/setServingClaim().
+		if core.Core().getServingClaim() == c {
+			core.Core().setServingClaim(nil)
 		}
-		core.mu.Unlock()
+		core.Unlock()
 		c.database = nil
 	})
 	return nil
 }
 
-type shardStoreOpenMode uint8
+type shardStoreOpenMode = sqldriver.ShardStoreOpenMode
 
 const (
-	shardStoreOpenGeneric shardStoreOpenMode = iota
-	shardStoreOpenInitialize
-	shardStoreOpenExisting
-	shardStoreOpenReplicatedExisting
-	shardStoreOpenReplicatedSettlement
-	shardStoreOpenReplicatedApplyExisting
-	shardStoreOpenReplicatedApplySettlement
-	shardStoreOpenReplicatedChildStageResume
-	shardStoreOpenReplicatedSchemaTransition
-	shardStoreOpenReplicatedSnapshotTarget
+	shardStoreOpenGeneric                    = sqldriver.ShardStoreOpenGeneric
+	shardStoreOpenInitialize                 = sqldriver.ShardStoreOpenInitialize
+	shardStoreOpenExisting                   = sqldriver.ShardStoreOpenExisting
+	shardStoreOpenReplicatedExisting         = sqldriver.ShardStoreOpenReplicatedExisting
+	shardStoreOpenReplicatedSettlement       = sqldriver.ShardStoreOpenReplicatedSettlement
+	shardStoreOpenReplicatedApplyExisting    = sqldriver.ShardStoreOpenReplicatedApplyExisting
+	shardStoreOpenReplicatedApplySettlement  = sqldriver.ShardStoreOpenReplicatedApplySettlement
+	shardStoreOpenReplicatedChildStageResume = sqldriver.ShardStoreOpenReplicatedChildStageResume
+	shardStoreOpenReplicatedSchemaTransition = sqldriver.ShardStoreOpenReplicatedSchemaTransition
+	shardStoreOpenReplicatedSnapshotTarget   = sqldriver.ShardStoreOpenReplicatedSnapshotTarget
 )
 
-// TODO(seam): export shardStoreOpenMode constants and ShardStoreOpenPolicy fields in sql/driver.
 type shardStoreOpenPolicy struct {
 	localOpenContext            context.Context
 	openOptions                 ReplicatedOpenOptions
@@ -120,14 +120,14 @@ func InitializeShardStore(path string, binding ShardStoreBinding) (*Database, er
 		return nil, err
 	}
 	binding = ownedShardStoreBinding(binding)
-	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
-	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode: shardStoreOpenInitialize, expected: binding,
+	ops, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode:     sqldriver.ShardStoreOpenInitialize,
+		Expected: binding,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Database{connector: &dbConnector{db: database}}, nil
+	return wrapOpenedDatabase(ops), nil
 }
 
 func InitializeShardStoreIdentity(path string, identity ShardStoreIdentity) (*Database, error) {
@@ -136,14 +136,15 @@ func InitializeShardStoreIdentity(path string, identity ShardStoreIdentity) (*Da
 	}
 	identity.Distribution = replapply.DistributionName(strings.Clone(string(identity.Distribution)))
 	identity.Shard = replapply.ShardID(strings.Clone(string(identity.Shard)))
-	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
-	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode: shardStoreOpenInitialize, expected: identity.Binding(), expectedIdentity: identity,
+	ops, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode:             sqldriver.ShardStoreOpenInitialize,
+		Expected:         identity.Binding(),
+		ExpectedIdentity: identity,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Database{connector: &dbConnector{db: database}}, nil
+	return wrapOpenedDatabase(ops), nil
 }
 
 func OpenShardStore(path string, binding ShardStoreBinding) (*Database, error) {
@@ -164,43 +165,47 @@ func OpenShardStore(path string, binding ShardStoreBinding) (*Database, error) {
 		}
 		return nil, err
 	}
-	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
-	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode: shardStoreOpenExisting, expected: binding,
+	ops, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode:     sqldriver.ShardStoreOpenExisting,
+		Expected: binding,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Database{connector: &dbConnector{db: database}}, nil
+	return wrapOpenedDatabase(ops), nil
 }
 
 func (d *Database) ShardStoreIdentity() (ShardStoreIdentity, error) {
-	if d == nil || d.connector == nil {
+	connector := d.ConnectorHost()
+	if connector == nil {
 		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	d.connector.mu.Lock()
-	if d.connector.closed || d.connector.db == nil {
-		d.connector.mu.Unlock()
+	connector.Lock()
+	if connector.Closed() || connector.Driver() == nil {
+		connector.Unlock()
 		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	core := d.connector.db
-	d.connector.mu.Unlock()
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	connector.Unlock()
+	if !ok {
+		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
+	}
 
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	if core.closed {
+	core.RLock()
+	defer core.RUnlock()
+	if core.Closed() {
 		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	if core.catalog.hasReplicatedShardStore() {
+	if core.Catalog().HasReplicatedShardStore() {
 		return ShardStoreIdentity{}, fmt.Errorf(
 			"vibedb: inspect local shard identity for replicated root %s: %w",
-			core.path, ErrDirectWriteFenced,
+			core.Path(), ErrDirectWriteFenced,
 		)
 	}
-	shardStore := core.catalog.getShardStore()
+	shardStore := core.Catalog().getShardStore()
 	if shardStore == nil {
 		return ShardStoreIdentity{}, &ShardStoreError{
-			Op: "inspect", Path: core.path, Err: ErrShardStoreUnbound,
+			Op: "inspect", Path: core.Path(), Err: ErrShardStoreUnbound,
 		}
 	}
 	return *shardStore, nil
@@ -233,15 +238,19 @@ func (d *Database) claimShardStoreServing(
 	fence ShardStoreFence,
 	persist func(*database) (bool, error),
 ) (*ShardStoreServingClaim, error) {
-	host := &replShardStoreHost{d: d}
+	host := &replShardStoreHost{d: d.Core()}
 	var custom func() (bool, error)
 	if persist != nil {
-		custom = func() (bool, error) { return persist(host.core) }
+		custom = func() (bool, error) {
+			ops, _ := sqldriver.AsDriverStoreOps(host.core)
+			return persist(ops.Core())
+		}
 	}
 	if err := replapply.ClaimShardStoreServing(host, expected, fence, custom); err != nil {
 		return nil, err
 	}
-	return host.core.getServingClaim(), nil
+	ops, _ := sqldriver.AsDriverStoreOps(host.core)
+	return ops.Core().getServingClaim(), nil
 }
 
 func validateShardStoreBinding(binding ShardStoreBinding) error {

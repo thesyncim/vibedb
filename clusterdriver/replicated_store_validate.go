@@ -8,28 +8,29 @@ import (
 func validateReplicatedCatalog(catalog catalogFile) error {
 	return replstore.ValidateCatalog(replstoreValidationHost(), replstoreCatalogFileView(catalog), func(name string) [32]byte {
 		if meta := catalog.Tables.get(name); meta != nil {
-			return meta.replicatedDigest()
+			return sqldriver.AsTableMetaOps(meta).ReplicatedDigest()
 		}
 		return [32]byte{}
 	})
 }
 
-func (d *database) validateReplicatedCatalog() error {
+func validateOpenedReplicatedCatalog(d sqldriver.DriverStoreOps) error {
 	return replstore.ValidateOpenedCatalog(replstoreValidationHost(), replstoreOpenedDBView(d), func(name string) [32]byte {
-		if tbl := d.tables.get(name); tbl != nil && tbl.meta != nil {
-			return tbl.meta.replicatedDigest()
+		if th, ok := d.LookupTableHost(name); ok && th != nil && th.MetaOps() != nil {
+			return th.MetaOps().ReplicatedDigest()
 		}
 		return [32]byte{}
 	})
 }
 
-func (t *table) openedReplicatedRelationMatches(
+func openedReplicatedRelationMatches(
+	t sqldriver.TableHost,
 	relation ReplicatedShardRelationIdentity,
 	sidecars ReplicatedShardStoreSidecarProfile,
 ) bool {
 	var schemaDigest [32]byte
-	if t != nil && t.meta != nil {
-		schemaDigest = t.meta.replicatedDigest()
+	if t != nil && t.MetaOps() != nil {
+		schemaDigest = t.MetaOps().ReplicatedDigest()
 	}
 	return replstore.OpenedRelationMatches(
 		toRSTableValidationView(t), schemaDigest, toRSRelation(relation), toRSSidecars(sidecars), sqldriver.IndexMethodTin,

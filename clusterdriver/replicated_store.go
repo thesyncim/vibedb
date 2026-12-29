@@ -198,15 +198,14 @@ func OpenReplicatedShardStore(
 		}
 		return nil, err
 	}
-	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode:               shardStoreOpenReplicatedExisting,
-		expectedReplicated: expected,
+	ops, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode:               sqldriver.ShardStoreOpenReplicatedExisting,
+		ExpectedReplicated: expected,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Database{connector: &dbConnector{db: core}}, nil
+	return wrapOpenedDatabase(ops), nil
 }
 
 // OpenReplicatedShardStoreForSettlement recovers the narrow crash window in
@@ -244,46 +243,49 @@ func OpenReplicatedShardStoreForSettlement(
 		}
 		return nil, ReplicatedShardStoreIdentity{}, err
 	}
-	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
-		mode: shardStoreOpenReplicatedSettlement,
-		expectedReplicated: ReplicatedShardStoreIdentity{
+	ops, err := sqldriver.OpenWithPolicySpec(path, nil, sqldriver.OpenPolicy{
+		Mode: sqldriver.ShardStoreOpenReplicatedSettlement,
+		ExpectedReplicated: ReplicatedShardStoreIdentity{
 			Binding: expected, Sidecars: sidecars,
 		},
-		expectedReplicatedLogID:     expectedLogID,
-		expectedReplicatedUserTable: userTable,
+		ExpectedReplicatedLogID:     expectedLogID,
+		ExpectedReplicatedUserTable: userTable,
 	})
 	if err != nil {
 		return nil, ReplicatedShardStoreIdentity{}, err
 	}
-	identity := ownedReplicatedShardStoreIdentity(*core.catalog.getReplicatedShardStore())
-	return &Database{connector: &dbConnector{db: core}}, identity, nil
+	identity := ownedReplicatedShardStoreIdentity(*ops.Catalog().getReplicatedShardStore())
+	return wrapOpenedDatabase(ops), identity, nil
 }
 
 // ReplicatedShardStoreIdentity returns the complete immutable binding and
 // explicit table profile.
 func (d *Database) ReplicatedShardStoreIdentity() (ReplicatedShardStoreIdentity, error) {
-	if d == nil || d.connector == nil {
+	connector := d.ConnectorHost()
+	if connector == nil {
 		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	d.connector.mu.Lock()
-	if d.connector.closed || d.connector.db == nil {
-		d.connector.mu.Unlock()
+	connector.Lock()
+	if connector.Closed() || connector.Driver() == nil {
+		connector.Unlock()
 		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	core := d.connector.db
-	d.connector.mu.Unlock()
-	core.mu.RLock()
-	defer core.mu.RUnlock()
-	if core.closed {
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	connector.Unlock()
+	if !ok {
 		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	if core.catalog.getReplicatedShardStore() == nil {
+	core.RLock()
+	defer core.RUnlock()
+	if core.Closed() {
+		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
+	}
+	if core.Catalog().getReplicatedShardStore() == nil {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: %s", ErrReplicatedShardStoreUnbound, core.path,
+			"%w: %s", ErrReplicatedShardStoreUnbound, core.Path(),
 		)
 	}
-	return ownedReplicatedShardStoreIdentity(*core.catalog.getReplicatedShardStore()), nil
+	return ownedReplicatedShardStoreIdentity(*core.Catalog().getReplicatedShardStore()), nil
 }
 
 // RequireReplicatedShardStore compares the entire retained identity.
@@ -307,13 +309,13 @@ func replicatedIdentityForTable(
 	binding ReplicatedShardStoreBinding,
 	logID [16]byte,
 	name string,
-	t *table,
+	t sqldriver.TableHost,
 	sidecars ReplicatedShardStoreSidecarProfile,
 	requireEmpty bool,
 ) (ReplicatedShardStoreIdentity, error) {
 	var schemaDigest [sha256.Size]byte
-	if t != nil && t.meta != nil {
-		schemaDigest = t.meta.replicatedDigest()
+	if t != nil && t.MetaOps() != nil {
+		schemaDigest = t.MetaOps().ReplicatedDigest()
 	}
 	id, err := replstore.IdentityForTableWithDigest(
 		replstoreValidationHost(),

@@ -123,17 +123,17 @@ func (a *ReplicatedApply) BeginCompletionLookupBatch(
 	if workspace == nil || workspace.owner != nil {
 		return replapply.ErrCompletionWorkspaceBusy
 	}
-	a.database.mu.RLock()
+	a.database.RLock()
 	if err := a.checkLocked(); err != nil {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return err
 	}
 	if err := a.checkActivationBaseLocked(); err != nil {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return err
 	}
 	if err := a.machine.BeginCompletionLookupBatch(&workspace.machine, expected); err != nil {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return err
 	}
 	workspace.owner = a
@@ -159,7 +159,7 @@ func (a *ReplicatedApply) EndCompletionLookupBatch(workspace *CompletionLookupWo
 	}
 	workspace.owner = nil
 	err := a.machine.EndCompletionLookupBatch(&workspace.machine)
-	a.database.mu.RUnlock()
+	a.database.RUnlock()
 	return err
 }
 

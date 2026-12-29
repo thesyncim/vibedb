@@ -4,15 +4,15 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibegraph/graphprobe"
 )
 
 // ReplicatedGraphProbe is single-owner workspace for one leased data cut.
 // Only bounded scratch survives a call, never a snapshot or schema.
 type ReplicatedGraphProbe struct {
-	core replread.GraphProbe
-	// TODO(seam): graphPredicate is unexported in sql/driver; expose a seam wrapper or move predicate matching into replread/clusterdriver.
-	filter graphPredicate
+	core   replread.GraphProbe
+	filter sqldriver.GraphPredicateFilter
 	host   replReadGraphHost
 }
 

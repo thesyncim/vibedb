@@ -88,8 +88,7 @@ func (a *ReplicatedApply) ObserveJournaledReplicatedSchemaDDLBuild(
 	directory := a.database.DataDir()
 	var current []byte
 	if err == nil {
-		// TODO(seam): export CatalogHost.MarshalJSON() or AppendCatalogHostJSON in sql/driver/cluster_seam_schema.go
-		current, err = driver.AppendCatalogJSON(nil, a.database.Catalog())
+		current, err = driver.AppendCatalogHostJSON(nil, a.database.Catalog())
 	}
 	a.database.RUnlock()
 	if err != nil {
@@ -122,6 +121,7 @@ func openSchemaDDLRegular(root *os.Root, name string, flags int) (*os.File, erro
 
 func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previousCatalog []byte) error {
 	retained, image, err := openReplicatedSchemaCatalogImage(previousCatalog)
+	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / Tables lookup in sql/driver/cluster_seam_schema.go
 	retainedRS := retained.getReplicatedShardStore()
 	targetRS := target.getReplicatedShardStore()
 	if err != nil || len(retainedRS.Relations) != len(targetRS.Relations) {
@@ -135,7 +135,7 @@ func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previou
 		}
 		relation.Storage, target.Tables.get(relation.Table).Storage = old.Storage, old.Storage
 	}
-	target.refreshSchemaDDLTargetIdentity(targetRS)
+	refreshSchemaDDLTargetIdentity(target, targetRS)
 	raw, err := driver.AppendCatalogJSON(nil, *target)
 	if err != nil || !bytes.Equal(raw, previousCatalog) {
 		return fmt.Errorf("%w: rebuilt target catalog identity differs: %v", ErrReplicatedSchemaDDLConflict, err)

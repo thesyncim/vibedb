@@ -253,8 +253,7 @@ func (a *ReplicatedApply) ClaimRuntimeOwnership(database *sqldriver.Database) er
 	if a == nil || database == nil {
 		return ErrReplicatedApplyClosed
 	}
-	// TODO(seam): Database does not expose its ConnectorHost accessor (e.g. database.ConnectorHost()).
-	connector := database.connectorHost()
+	connector := database.ConnectorHost()
 	if connector == nil {
 		return ErrReplicatedApplyClosed
 	}

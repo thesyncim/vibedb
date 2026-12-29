@@ -51,6 +51,7 @@ func PublishedReplicatedSchemaActivationIdentity(
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
 	transition, err := schemacat.OpenSchemaTransition(record.command)
+	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() in sql/driver/cluster_seam_schema.go
 	rs := catalog.getReplicatedShardStore()
 	applyMeta := catalog.getReplicatedApply()
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
@@ -193,6 +194,7 @@ func verifyReplicatedSchemaCatalogIdentity(
 	expectedApply ReplicatedApplyIdentity,
 ) error {
 	selected, _, err := openReplicatedSchemaCatalogImage(raw)
+	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() in sql/driver/cluster_seam_schema.go
 	selectedRS := selected.getReplicatedShardStore()
 	selectedApply := selected.getReplicatedApply()
 	if err != nil || selectedRS == nil || selectedApply == nil ||
@@ -261,23 +263,22 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	if err := activateReplicatedSchemaNamespace(dataDir, marker, expected, openOptions); err != nil {
 		return nil, err
 	}
-	// TODO(seam): export shardStoreOpenReplicatedSchemaTransition mode constant and ShardStoreOpenPolicy constructor/fields in sql/driver/cluster_seam_store.go
-	core, err := driver.OpenWithPolicy(path, nil, driver.ShardStoreOpenPolicy{
-		mode:                      shardStoreOpenReplicatedSchemaTransition,
-		openOptions:               openOptions,
-		expectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
-		expectedReplicatedApply:   expectedApply,
-		schemaTransition:          machineCommand,
-		schemaMembership:          marker.membership,
-		schemaCheckpointAuthority: transition.RequestDigest,
-		schemaAuthorization:       machineTransition.AuthorizationDigest,
-		schemaCatalogCAS:          machineTransition.CatalogCASDigest,
+	// TODO(seam): wire OpenWithPolicySpec ExpectedReplicatedApply and clusterdriver/driver type conversion in sql/driver/cluster_seam_store.go
+	core, err := driver.OpenWithPolicySpec(path, nil, driver.OpenPolicy{
+		Mode:                      driver.ShardStoreOpenReplicatedSchemaTransition,
+		OpenOptions:               openOptions,
+		ExpectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
+		ExpectedReplicatedApply:   expectedApply,
+		SchemaTransition:          machineCommand,
+		SchemaMembership:          marker.membership,
+		SchemaCheckpointAuthority: transition.RequestDigest,
+		SchemaAuthorization:       machineTransition.AuthorizationDigest,
+		SchemaCatalogCAS:          machineTransition.CatalogCASDigest,
 	})
 	if err != nil {
 		return nil, err
 	}
-	// TODO(seam): wrap driver.DriverStoreOps in Database via exported connector constructor
-	return &Database{connector: &dbConnector{db: core}}, nil
+	return wrapOpenedDatabase(core), nil
 }
 
 // PersistReplicatedSchemaTransition records the exact authorized command

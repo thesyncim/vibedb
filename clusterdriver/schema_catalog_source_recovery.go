@@ -32,17 +32,16 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 	if err != nil {
 		return nil, err
 	}
-	// TODO(seam): export shardStoreOpenReplicatedApplyExisting mode constant and ShardStoreOpenPolicy constructor/fields in sql/driver/cluster_seam_store.go
-	core, err := driver.OpenWithPolicy(path, nil, driver.ShardStoreOpenPolicy{
-		mode:                    shardStoreOpenReplicatedApplyExisting,
-		openOptions:             openOptions,
-		expectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
-		expectedReplicatedApply: expectedApply,
-		schemaSourceRecovery:    proof,
+	// TODO(seam): wire OpenWithPolicySpec ExpectedReplicatedApply and clusterdriver/driver type conversion in sql/driver/cluster_seam_store.go
+	core, err := driver.OpenWithPolicySpec(path, nil, driver.OpenPolicy{
+		Mode:                    driver.ShardStoreOpenReplicatedApplyExisting,
+		OpenOptions:             openOptions,
+		ExpectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
+		ExpectedReplicatedApply: expectedApply,
+		SchemaSourceRecovery:    proof,
 	})
 	if err != nil {
 		return nil, err
 	}
-	// TODO(seam): wrap driver.DriverStoreOps in Database via exported connector constructor
-	return &Database{connector: &dbConnector{db: core}}, nil
+	return wrapOpenedDatabase(core), nil
 }

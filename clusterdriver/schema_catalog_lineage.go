@@ -69,6 +69,7 @@ func RetainedReplicatedSchemaLineageIdentity(path string, retained ReplicatedSha
 		return retained, retainedApply, false, err
 	}
 	first, _, err := openReplicatedSchemaCatalogImage(origin)
+	// TODO(seam): export CatalogFile.GetReplicatedShardStore() / GetReplicatedApply() in sql/driver/cluster_seam_schema.go
 	if err != nil || !first.getReplicatedShardStore().Equal(retained) || !first.getReplicatedApply().identity().Equal(retainedApply) {
 		return retained, retainedApply, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}

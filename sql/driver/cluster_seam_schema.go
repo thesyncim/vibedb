@@ -28,6 +28,7 @@ type TableMetaOps interface {
 	InvalidateCompiledConstraints()
 	CompiledConstraintsFor() *compiledTableConstraints
 	ValidateRowChecks(document []byte, fireTriggers bool, env ExprEnv) error
+	ValidateRowChecksDetailed(document []byte, fireTriggers bool, env ExprEnv) (failedSQL string, compileErr bool, runErr error, violated bool)
 	ValidateRules() error
 	HasTriggerActions() bool
 	AddReplicatedTrigger(tr TriggerInfo) error
@@ -69,6 +70,43 @@ func (h tableMetaOps) CompiledConstraintsFor() *compiledTableConstraints {
 func (h tableMetaOps) ValidateRowChecks(doc []byte, fire bool, env ExprEnv) error {
 	return h.m.validateRowChecks(doc, fire, env)
 }
+func (h tableMetaOps) ValidateRowChecksDetailed(doc []byte, fire bool, env ExprEnv) (string, bool, error, bool) {
+	if h.m == nil || len(h.m.Checks)+len(h.m.Triggers) == 0 {
+		return "", false, nil, false
+	}
+	cc := h.m.compiledConstraintsFor()
+	if cc == nil || len(cc.checks) == 0 {
+		return "", false, nil, false
+	}
+	first := 0
+	if !fire {
+		first = len(h.m.Triggers)
+	}
+	for i := first; i < len(cc.checks); i++ {
+		if i < len(h.m.Triggers) && h.m.Triggers[i].special() {
+			continue
+		}
+		check := &cc.checks[i]
+		if check.runner.compileErr != nil {
+			return check.sql, true, nil, false
+		}
+		r, err := check.runner.acquire()
+		if err != nil {
+			return check.sql, true, err, false
+		}
+		r.rawSrc.Bind(doc)
+		env.bind(&r.exec.Options)
+		violated, runErr := r.stmt.SelectsRow(&r.exec, &r.rawSrc)
+		check.runner.release(r)
+		if runErr != nil {
+			return check.sql, false, runErr, false
+		}
+		if violated {
+			return check.sql, false, nil, true
+		}
+	}
+	return "", false, nil, false
+}
 func (h tableMetaOps) ValidateRules() error                      { return h.m.validateRules() }
 func (h tableMetaOps) HasTriggerActions() bool                   { return h.m.hasTriggerActions() }
 func (h tableMetaOps) AddReplicatedTrigger(tr TriggerInfo) error { return h.m.addReplicatedTrigger(tr) }
@@ -106,6 +144,57 @@ func SchemaMetaFields(meta *schemaMeta) []store.SchemaField {
 		return nil
 	}
 	return meta.fields()
+}
+
+// Exported accessors on core schema, constraint, partition, and DDL transform types.
+func (m *schemaMeta) ReplicatedDigest() [32]byte       { return m.replicatedDigest() }
+func (m *tableMeta) ReplicatedDigest() [32]byte        { return m.replicatedDigest() }
+func (m *tableMeta) ValidateReplicatedTriggers() error { return m.validateReplicatedTriggers() }
+func (t ImageTable) Meta() *tableMeta                  { return t.meta }
+func (p *tablePartitionMeta) IsParent() bool           { return p.isParent() }
+func (env ExprEnv) Bind(o *query.ExecOptions)          { env.bind(o) }
+
+func (c *ClusterTableConstraints) Meta() *tableMeta {
+	if c == nil {
+		return nil
+	}
+	return c.meta
+}
+
+func (c *ClusterTableConstraints) FKs() []ClusterForeignKey {
+	if c == nil {
+		return nil
+	}
+	return c.fks
+}
+
+func (t *schemaDDLTransform) Truncate() bool                    { return t != nil && t.truncate }
+func (t *schemaDDLTransform) SetTruncate(v bool)                { t.truncate = v }
+func (t *schemaDDLTransform) Seal() bool                        { return t != nil && t.seal }
+func (t *schemaDDLTransform) SetSeal(v bool)                    { t.seal = v }
+func (t *schemaDDLTransform) DropKey() string                   { return t.dropKey }
+func (t *schemaDDLTransform) SetDropKey(v string)               { t.dropKey = v }
+func (t *schemaDDLTransform) AddDefaultKey() string             { return t.addDefaultKey }
+func (t *schemaDDLTransform) SetAddDefaultKey(v string)         { t.addDefaultKey = v }
+func (t *schemaDDLTransform) AddDefaultVal() []byte             { return t.addDefaultVal }
+func (t *schemaDDLTransform) SetAddDefaultVal(v []byte)         { t.addDefaultVal = v }
+func (t *schemaDDLTransform) RenameOldKey() string              { return t.renameOldKey }
+func (t *schemaDDLTransform) SetRenameOldKey(v string)          { t.renameOldKey = v }
+func (t *schemaDDLTransform) RenameNewKey() string              { return t.renameNewKey }
+func (t *schemaDDLTransform) SetRenameNewKey(v string)          { t.renameNewKey = v }
+func (t *schemaDDLTransform) TypeConv() *AlterTypeConverter     { return t.typeConv }
+func (t *schemaDDLTransform) SetTypeConv(v *AlterTypeConverter) { t.typeConv = v }
+func (t *schemaDDLTransform) ExpirePartitions() bool            { return t != nil && t.expirePartitions }
+func (t *schemaDDLTransform) SetExpirePartitions(v bool)        { t.expirePartitions = v }
+func (t *schemaDDLTransform) Close()                            { t.close() }
+func (t *schemaDDLTransform) PrepareExpireTransform(pm *tablePartitionMeta, expireBefore *sqlast.Operand) error {
+	return t.prepareExpireTransform(pm, expireBefore)
+}
+func (t *schemaDDLTransform) ShouldExpireDocument(doc []byte) (bool, error) {
+	return t.shouldExpireDocument(doc)
+}
+func (t *schemaDDLTransform) CopyDocument(value []byte, maxBytes int) ([]byte, error) {
+	return t.copyDocument(value, maxBytes)
 }
 
 // Immutable catalog and protocol constants mirrored for clusterdriver.

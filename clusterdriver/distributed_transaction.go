@@ -63,7 +63,7 @@ func distributedTransactionStatePath(d sqldriver.DriverHost) string {
 }
 
 func ensureDistributedTransactionStateLocked(d sqldriver.DriverStoreOps) error {
-	if table := d.getDistributedTxnTable(); table != nil {
+	if table := d.DistributedTxnTable(); table != nil {
 		return validateDistributedTransactionStateTable(table)
 	}
 	path := distributedTransactionStatePath(d)
@@ -98,8 +98,8 @@ func ensureDistributedTransactionStateLocked(d sqldriver.DriverStoreOps) error {
 	if err := d.TxnLog().AdoptTable(collection); err != nil {
 		return errors.Join(err, d.DiscardUnpublishedStorageLocked(collection, file, path))
 	}
-	d.setDistributedTxnFile(file)
-	d.setDistributedTxnTable(collection)
+	d.SetDistributedTxnFile(file)
+	d.SetDistributedTxnTable(collection)
 	return nil
 }
 
@@ -113,12 +113,12 @@ func openDistributedTargetState(src []byte) (revision uint64, rowsAffected int64
 
 // OpenDistributedTransactionJournal opens the shard-local transaction journal
 // next to this catalog's owned table storage.
-// TODO(seam): Database does not expose ConnectorHost(); attach methods on clusterdriver wrapper or expose on sql/driver.Database.
+// TODO(seam): Database.ConnectorHost() is exported; remove stale comment.
 func OpenDistributedTransactionJournal(d *sqldriver.Database) (*replread.DistributedTxnJournal, error) {
 	if d == nil {
 		return nil, sqldriver.ErrDatabaseClosed
 	}
-	connector := d.connectorHost()
+	connector := d.ConnectorHost()
 	if connector == nil {
 		return nil, sqldriver.ErrDatabaseClosed
 	}
@@ -152,8 +152,7 @@ func DistributedTargetStatus(d *sqldriver.Database, id replread.DistributedTxnID
 	if d == nil {
 		return 0, 0, false, sqldriver.ErrDatabaseClosed
 	}
-	// TODO(seam): Database does not expose ConnectorHost() or DriverHost.getDistributedTxnTable().
-	connector := d.connectorHost()
+	connector := d.ConnectorHost()
 	if connector == nil {
 		return 0, 0, false, sqldriver.ErrDatabaseClosed
 	}
@@ -162,11 +161,14 @@ func DistributedTargetStatus(d *sqldriver.Database, id replread.DistributedTxnID
 		connector.Unlock()
 		return 0, 0, false, sqldriver.ErrDatabaseClosed
 	}
-	core := connector.Driver()
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
 	connector.Unlock()
+	if !ok {
+		return 0, 0, false, sqldriver.ErrDatabaseClosed
+	}
 	core.RLock()
 	defer core.RUnlock()
-	distTable := core.getDistributedTxnTable()
+	distTable := core.DistributedTxnTable()
 	if core.Closed() || distTable == nil {
 		return 0, 0, false, sqldriver.ErrDatabaseClosed
 	}
@@ -189,7 +191,7 @@ func CommitDistributedTarget(
 	if s.current != nil {
 		return 0, sqldriver.ErrCursorOpen
 	}
-	if s.state != sqldriver.SessionInTransaction || s.conn.tx == nil {
+	if s.State() != sqldriver.SessionInTransaction || s.conn.tx == nil {
 		return 0, sqldriver.ErrNoTransaction
 	}
 	meta, err := replread.NewDistributedTargetCommit(id, expectedRevision, rowsAffected)
