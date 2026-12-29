@@ -1,222 +1,39 @@
 package query
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sync"
 )
 
-// vecTopKInt64Entry is a compact, pointer-free (noscan, 16 B) heap entry for
-// ORDER BY <int64> LIMIT K selection.
-type vecTopKInt64Entry struct {
-	key int64
+// vecTopKEntry is a compact, pointer-free (noscan, 16 B) heap entry for
+// ORDER BY <key> LIMIT K selection.
+type vecTopKEntry[K int64 | float64] struct {
+	key K
 	idx uint32
 }
 
-// vecTopKFloat64Entry is a compact, pointer-free (noscan, 16 B) heap entry for
-// ORDER BY <float64> LIMIT K selection.
-type vecTopKFloat64Entry struct {
-	key float64
-	idx uint32
-}
+type vecTopKFloat64Entry = vecTopKEntry[float64]
 
 // vecTopKScratch holds caller-owned, pointer-free (noscan) reusable buffers for
 // zero-allocation ORDER BY ... LIMIT K selection.
 type vecTopKScratch struct {
-	i64Heap []vecTopKInt64Entry
-	f64Heap []vecTopKFloat64Entry
+	i64Heap []vecTopKEntry[int64]
+	f64Heap []vecTopKEntry[float64]
 	nulls   []uint32
 	idxHeap []int
 }
 
-// vecTopKInt64 selects the top k row indices of vals ordered by key (ASC or
-// DESC) with deterministic tie-breaking by ascending original row index.
-// Zero heap allocations warm when dst and sc are pre-sized.
-func vecTopKInt64(dst []uint32, vals []int64, k int, desc bool, sc *vecTopKScratch) []uint32 {
-	dst = dst[:0]
-	n := len(vals)
-	if k <= 0 || n == 0 {
-		return dst
+func vecTopKReuse[T any](buf []T, need int) []T {
+	if cap(buf) >= need {
+		return buf[:0]
 	}
-	if k == 1 {
-		bestKey := vals[0]
-		bestIdx := uint32(0)
-		if !desc {
-			for i := 1; i < n; i++ {
-				if vals[i] < bestKey {
-					bestKey = vals[i]
-					bestIdx = uint32(i)
-				}
-			}
-		} else {
-			for i := 1; i < n; i++ {
-				if vals[i] > bestKey {
-					bestKey = vals[i]
-					bestIdx = uint32(i)
-				}
-			}
-		}
-		return append(dst, bestIdx)
-	}
-	if k >= n {
-		k = n
-	}
-	var heap []vecTopKInt64Entry
-	if sc != nil && cap(sc.i64Heap) >= k {
-		heap = sc.i64Heap[:k]
-	} else {
-		heap = make([]vecTopKInt64Entry, k)
-	}
-	for i := range k {
-		heap[i] = vecTopKInt64Entry{key: vals[i], idx: uint32(i)}
-	}
-	// Build a max-heap of the worst element at index 0.
-	for i := k/2 - 1; i >= 0; i-- {
-		siftDownInt64(heap, i, k, desc)
-	}
-	// Threshold check keeps cutoff in registers so rejected rows never touch
-	// the heap or execute siftDown. 4-way unroll hides branch latency on wide OoO cores.
-	cutKey := heap[0].key
-	for i := k; i < n; i++ {
-		v := vals[i]
-		if (!desc && v < cutKey) || (desc && v > cutKey) {
-			heap[0] = vecTopKInt64Entry{key: v, idx: uint32(i)}
-			siftDownInt64(heap, 0, k, desc)
-			cutKey = heap[0].key
-		}
-	}
-	// Heapsort in-place yields exact ascending (key, idx) order.
-	for end := k - 1; end > 0; end-- {
-		heap[0], heap[end] = heap[end], heap[0]
-		siftDownInt64(heap, 0, end, desc)
-	}
-	if cap(dst) < k {
-		dst = make([]uint32, k)
-	} else {
-		dst = dst[:k]
-	}
-	for i := range k {
-		dst[i] = heap[i].idx
-	}
-	if sc != nil {
-		sc.i64Heap = heap
-	}
-	return dst
+	return make([]T, 0, need)
 }
 
-// vecTopKInt64Nullable selects the top k row indices of vals where bit i of
-// valid (LSB-first per uint64 word) indicates row i is non-null. Null rows are
-// separated outside the inner heap loop so non-null selection runs branch-free
-// on nullity. Exact NULLS FIRST / NULLS LAST and deterministic ascending index
-// tie-breaking. Zero heap allocations warm when dst and sc are pre-sized.
-func vecTopKInt64Nullable(
-	dst []uint32,
-	vals []int64,
-	valid []uint64,
-	k int,
-	desc, nullsFirst bool,
-	sc *vecTopKScratch,
-) []uint32 {
-	dst = dst[:0]
-	n := len(vals)
-	if k <= 0 || n == 0 {
-		return dst
-	}
-	if k > n {
-		k = n
-	}
-	var nulls []uint32
-	if sc != nil && cap(sc.nulls) >= k {
-		nulls = sc.nulls[:0]
-	} else {
-		nulls = make([]uint32, 0, k)
-	}
-	if nullsFirst {
-		// Collect up to k null indices first; stop immediately if nulls fill k.
-		for i := 0; i < n && len(nulls) < k; i++ {
-			if (valid[i>>6]>>(uint(i)&63))&1 == 0 {
-				nulls = append(nulls, uint32(i))
-			}
-		}
-		if len(nulls) >= k {
-			if sc != nil {
-				sc.nulls = nulls
-			}
-			return append(dst, nulls[:k]...)
-		}
-	}
-	need := k - len(nulls)
-	var heap []vecTopKInt64Entry
-	if sc != nil && cap(sc.i64Heap) >= need {
-		heap = sc.i64Heap[:0]
-	} else {
-		heap = make([]vecTopKInt64Entry, 0, need)
-	}
-	finishHeap := func(heap []vecTopKInt64Entry, i, need int) {
-		heapLen := len(heap)
-		for j := heapLen/2 - 1; j >= 0; j-- {
-			siftDownInt64(heap, j, heapLen, desc)
-		}
-		if heapLen == need {
-			cutKey := heap[0].key
-			for ; i < n; i++ {
-				if (valid[i>>6]>>(uint(i)&63))&1 == 0 {
-					continue
-				}
-				v := vals[i]
-				if (!desc && v >= cutKey) || (desc && v <= cutKey) {
-					continue
-				}
-				heap[0] = vecTopKInt64Entry{key: v, idx: uint32(i)}
-				siftDownInt64(heap, 0, need, desc)
-				cutKey = heap[0].key
-			}
-		}
-		for end := heapLen - 1; end > 0; end-- {
-			heap[0], heap[end] = heap[end], heap[0]
-			siftDownInt64(heap, 0, end, desc)
-		}
-	}
-	i := 0
-	for ; i < n && len(heap) < need; i++ {
-		if (valid[i>>6]>>(uint(i)&63))&1 == 0 {
-			if !nullsFirst && len(nulls) < k {
-				nulls = append(nulls, uint32(i))
-			}
-			continue
-		}
-		heap = append(heap, vecTopKInt64Entry{key: vals[i], idx: uint32(i)})
-	}
-	finishHeap(heap, i, need)
-	if nullsFirst {
-		dst = append(dst, nulls...)
-	}
-	for j := range heap {
-		dst = append(dst, heap[j].idx)
-	}
-	if !nullsFirst {
-		if rem := k - len(heap); rem > 0 {
-			dst = append(dst, nulls[:rem]...)
-		}
-	}
-	if sc != nil {
-		sc.i64Heap = heap
-		sc.nulls = nulls
-	}
-	return dst
-}
-
-func siftDownInt64(heap []vecTopKInt64Entry, root, n int, desc bool) {
+func vecSiftDown[E any](heap []E, root, n int, worse func(a, b E) bool) {
 	item := heap[root]
-	worse := func(a, b vecTopKInt64Entry) bool {
-		if a.key != b.key {
-			if desc {
-				return a.key < b.key
-			}
-			return a.key > b.key
-		}
-		return a.idx > b.idx
-	}
 	for {
 		child := root*2 + 1
 		if child >= n {
@@ -235,63 +52,28 @@ func siftDownInt64(heap []vecTopKInt64Entry, root, n int, desc bool) {
 	heap[root] = item
 }
 
-// vecTopKFloat64 selects the top k row indices of vals ordered by float64 key
-// with PostgreSQL ordering semantics (-0.0 == +0.0, NaN > all finite/infinite
-// numbers) and deterministic ascending index tie-breaking.
-// Zero heap allocations warm when dst and sc are pre-sized.
-func vecTopKFloat64(dst []uint32, vals []float64, k int, desc bool, sc *vecTopKScratch) []uint32 {
-	dst = dst[:0]
-	n := len(vals)
-	if k <= 0 || n == 0 {
-		return dst
-	}
-	if k > n {
-		k = n
-	}
-	var heap []vecTopKFloat64Entry
-	if sc != nil && cap(sc.f64Heap) >= k {
-		heap = sc.f64Heap[:k]
-	} else {
-		heap = make([]vecTopKFloat64Entry, k)
-	}
-	for i := range k {
-		heap[i] = vecTopKFloat64Entry{key: normalizeTopKFloat(vals[i]), idx: uint32(i)}
-	}
-	for i := k/2 - 1; i >= 0; i-- {
-		siftDownFloat64(heap, i, k, desc)
-	}
-	cutKey := heap[0].key
-	cutNaN := math.IsNaN(cutKey)
-	for i := k; i < n; i++ {
-		v := normalizeTopKFloat(vals[i])
-		if !cutNaN && ((!desc && v >= cutKey) || (desc && v <= cutKey)) {
-			continue
+func vecTopKDrain[E any](heap []E, build bool, worse func(a, b E) bool) {
+	if build {
+		for j := len(heap)/2 - 1; j >= 0; j-- {
+			vecSiftDown(heap, j, len(heap), worse)
 		}
-		cand := vecTopKFloat64Entry{key: v, idx: uint32(i)}
-		if worseFloat64(cand, heap[0], desc) {
-			continue
-		}
-		heap[0] = cand
-		siftDownFloat64(heap, 0, k, desc)
-		cutKey = heap[0].key
-		cutNaN = math.IsNaN(cutKey)
 	}
-	for end := k - 1; end > 0; end-- {
+	for end := len(heap) - 1; end > 0; end-- {
 		heap[0], heap[end] = heap[end], heap[0]
-		siftDownFloat64(heap, 0, end, desc)
+		vecSiftDown(heap, 0, end, worse)
 	}
-	if cap(dst) < k {
-		dst = make([]uint32, k)
-	} else {
-		dst = dst[:k]
+}
+
+func worseInt64Entry(desc bool) func(a, b vecTopKEntry[int64]) bool {
+	return func(a, b vecTopKEntry[int64]) bool {
+		if a.key != b.key {
+			if desc {
+				return a.key < b.key
+			}
+			return a.key > b.key
+		}
+		return a.idx > b.idx
 	}
-	for i := range k {
-		dst[i] = heap[i].idx
-	}
-	if sc != nil {
-		sc.f64Heap = heap
-	}
-	return dst
 }
 
 func normalizeTopKFloat(v float64) float64 {
@@ -301,93 +83,233 @@ func normalizeTopKFloat(v float64) float64 {
 	return v
 }
 
-func worseFloat64(a, b vecTopKFloat64Entry, desc bool) bool {
+func worseFloat64(a, b vecTopKEntry[float64], desc bool) bool {
 	aNaN, bNaN := math.IsNaN(a.key), math.IsNaN(b.key)
-	var cmp int
+	var c int
 	switch {
 	case aNaN && bNaN:
-		cmp = 0
 	case aNaN:
-		cmp = 1
+		c = 1
 	case bNaN:
-		cmp = -1
-	case a.key < b.key:
-		cmp = -1
-	case a.key > b.key:
-		cmp = 1
+		c = -1
+	default:
+		c = cmp.Compare(a.key, b.key)
 	}
 	if desc {
-		cmp = -cmp
+		c = -c
 	}
-	if cmp != 0 {
-		return cmp > 0
+	if c != 0 {
+		return c > 0
 	}
 	return a.idx > b.idx
 }
 
-func siftDownFloat64(heap []vecTopKFloat64Entry, root, n int, desc bool) {
-	item := heap[root]
-	for {
-		child := root*2 + 1
-		if child >= n {
-			break
+func vecTopKPushInt64(heap []vecTopKEntry[int64], key int64, idx uint32, k int, desc bool, worse func(a, b vecTopKEntry[int64]) bool) []vecTopKEntry[int64] {
+	if len(heap) < k {
+		heap = append(heap, vecTopKEntry[int64]{key: key, idx: idx})
+		if len(heap) == k {
+			for j := k/2 - 1; j >= 0; j-- {
+				vecSiftDown(heap, j, k, worse)
+			}
 		}
-		c := heap[child]
-		if right := child + 1; right < n && worseFloat64(heap[right], c, desc) {
-			child = right
-			c = heap[right]
-		}
-		if !worseFloat64(c, item, desc) {
-			break
-		}
-		heap[root] = c
-		root = child
+		return heap
 	}
-	heap[root] = item
+	if cut := heap[0]; (!desc && (key > cut.key || (key == cut.key && idx >= cut.idx))) ||
+		(desc && (key < cut.key || (key == cut.key && idx >= cut.idx))) {
+		return heap
+	}
+	heap[0] = vecTopKEntry[int64]{key: key, idx: idx}
+	vecSiftDown(heap, 0, k, worse)
+	return heap
 }
 
-// vecTopKSpool selects the top k row ordinals of input ordered by keys (multi-
-// column ASC/DESC, NULLS FIRST/LAST) with deterministic ascending row-ordinal
-// tie-breaking. Reuses compareWindowOrderCells and caller-owned scratch for
-// 0 heap allocations warm.
-func vecTopKSpool(
-	dst []int,
-	input *relationSpool,
-	keys []windowOrderKey,
-	k int,
-	sc *vecTopKScratch,
-) []int {
+func vecTopKExtractIdx[K int64 | float64](dst []uint32, heap []vecTopKEntry[K]) []uint32 {
+	k := len(heap)
+	if cap(dst) < k {
+		dst = make([]uint32, k)
+	} else {
+		dst = dst[:k]
+	}
+	for i := range k {
+		dst[i] = heap[i].idx
+	}
+	return dst
+}
+
+func vecTopKInt64(dst []uint32, vals []int64, k int, desc bool, sc *vecTopKScratch) []uint32 {
+	dst = dst[:0]
+	n := len(vals)
+	if k <= 0 || n == 0 {
+		return dst
+	}
+	if k == 1 {
+		bestKey, bestIdx := vals[0], uint32(0)
+		for i := 1; i < n; i++ {
+			if (!desc && vals[i] < bestKey) || (desc && vals[i] > bestKey) {
+				bestKey, bestIdx = vals[i], uint32(i)
+			}
+		}
+		return append(dst, bestIdx)
+	}
+	k = min(k, n)
+	var heap []vecTopKEntry[int64]
+	if sc != nil {
+		heap = vecTopKReuse(sc.i64Heap, k)[:k]
+	} else {
+		heap = make([]vecTopKEntry[int64], k)
+	}
+	for i := range k {
+		heap[i] = vecTopKEntry[int64]{key: vals[i], idx: uint32(i)}
+	}
+	worse := worseInt64Entry(desc)
+	for i := k/2 - 1; i >= 0; i-- {
+		vecSiftDown(heap, i, k, worse)
+	}
+	cutKey := heap[0].key
+	for i := k; i < n; i++ {
+		if v := vals[i]; (!desc && v < cutKey) || (desc && v > cutKey) {
+			heap[0] = vecTopKEntry[int64]{key: v, idx: uint32(i)}
+			vecSiftDown(heap, 0, k, worse)
+			cutKey = heap[0].key
+		}
+	}
+	vecTopKDrain(heap, false, worse)
+	dst = vecTopKExtractIdx(dst, heap)
+	if sc != nil {
+		sc.i64Heap = heap
+	}
+	return dst
+}
+
+func vecTopKInt64Nullable(dst []uint32, vals []int64, valid []uint64, k int, desc, nullsFirst bool, sc *vecTopKScratch) []uint32 {
+	dst = dst[:0]
+	n := len(vals)
+	if k <= 0 || n == 0 {
+		return dst
+	}
+	k = min(k, n)
+	var nulls []uint32
+	if sc != nil {
+		nulls = vecTopKReuse(sc.nulls, k)
+	} else {
+		nulls = make([]uint32, 0, k)
+	}
+	isNull := func(i int) bool { return (valid[i>>6]>>(uint(i)&63))&1 == 0 }
+	if nullsFirst {
+		for i := 0; i < n && len(nulls) < k; i++ {
+			if isNull(i) {
+				nulls = append(nulls, uint32(i))
+			}
+		}
+		if len(nulls) >= k {
+			if sc != nil {
+				sc.nulls = nulls
+			}
+			return append(dst, nulls[:k]...)
+		}
+	}
+	need := k - len(nulls)
+	var heap []vecTopKEntry[int64]
+	if sc != nil {
+		heap = vecTopKReuse(sc.i64Heap, need)
+	} else {
+		heap = make([]vecTopKEntry[int64], 0, need)
+	}
+	worse := worseInt64Entry(desc)
+	for i := range n {
+		if isNull(i) {
+			if !nullsFirst && len(nulls) < k {
+				nulls = append(nulls, uint32(i))
+			}
+			continue
+		}
+		heap = vecTopKPushInt64(heap, vals[i], uint32(i), need, desc, worse)
+	}
+	vecTopKDrain(heap, len(heap) < need, worse)
+	if nullsFirst {
+		dst = append(dst, nulls...)
+	}
+	for j := range heap {
+		dst = append(dst, heap[j].idx)
+	}
+	if !nullsFirst && k > len(heap) {
+		dst = append(dst, nulls[:k-len(heap)]...)
+	}
+	if sc != nil {
+		sc.i64Heap, sc.nulls = heap, nulls
+	}
+	return dst
+}
+
+func vecTopKFloat64(dst []uint32, vals []float64, k int, desc bool, sc *vecTopKScratch) []uint32 {
+	dst = dst[:0]
+	n := len(vals)
+	if k <= 0 || n == 0 {
+		return dst
+	}
+	k = min(k, n)
+	var heap []vecTopKEntry[float64]
+	if sc != nil {
+		heap = vecTopKReuse(sc.f64Heap, k)[:k]
+	} else {
+		heap = make([]vecTopKEntry[float64], k)
+	}
+	for i := range k {
+		heap[i] = vecTopKEntry[float64]{key: normalizeTopKFloat(vals[i]), idx: uint32(i)}
+	}
+	worse := func(a, b vecTopKEntry[float64]) bool { return worseFloat64(a, b, desc) }
+	for i := k/2 - 1; i >= 0; i-- {
+		vecSiftDown(heap, i, k, worse)
+	}
+	cutKey := heap[0].key
+	cutNaN := math.IsNaN(cutKey)
+	for i := k; i < n; i++ {
+		v := normalizeTopKFloat(vals[i])
+		if !cutNaN && ((!desc && v >= cutKey) || (desc && v <= cutKey)) {
+			continue
+		}
+		if cand := (vecTopKEntry[float64]{key: v, idx: uint32(i)}); !worseFloat64(cand, heap[0], desc) {
+			heap[0] = cand
+			vecSiftDown(heap, 0, k, worse)
+			cutKey = heap[0].key
+			cutNaN = math.IsNaN(cutKey)
+		}
+	}
+	vecTopKDrain(heap, false, worse)
+	dst = vecTopKExtractIdx(dst, heap)
+	if sc != nil {
+		sc.f64Heap = heap
+	}
+	return dst
+}
+
+func vecTopKSpool(dst []int, input *relationSpool, keys []windowOrderKey, k int, sc *vecTopKScratch) []int {
 	dst = dst[:0]
 	n := input.rows
 	if k <= 0 || n <= 0 {
 		return dst
 	}
-	if k > n {
-		k = n
-	}
+	k = min(k, n)
 	var heap []int
-	if sc != nil && cap(sc.idxHeap) >= k {
-		heap = sc.idxHeap[:k]
+	if sc != nil {
+		heap = vecTopKReuse(sc.idxHeap, k)[:k]
 	} else {
 		heap = make([]int, k)
 	}
 	for i := range k {
 		heap[i] = i
 	}
+	worse := func(a, b int) bool { return input.compareTopK(keys, a, b) > 0 }
 	for i := k/2 - 1; i >= 0; i-- {
-		input.siftDown(keys, heap, i, k)
+		vecSiftDown(heap, i, k, worse)
 	}
 	for i := k; i < n; i++ {
-		if input.compareTopK(keys, i, heap[0]) >= 0 {
-			continue
+		if input.compareTopK(keys, i, heap[0]) < 0 {
+			heap[0] = i
+			vecSiftDown(heap, 0, k, worse)
 		}
-		heap[0] = i
-		input.siftDown(keys, heap, 0, k)
 	}
-	for end := k - 1; end > 0; end-- {
-		heap[0], heap[end] = heap[end], heap[0]
-		input.siftDown(keys, heap, 0, end)
-	}
+	vecTopKDrain(heap, false, worse)
 	dst = append(dst, heap...)
 	if sc != nil {
 		sc.idxHeap = heap
@@ -398,70 +320,35 @@ func vecTopKSpool(
 func (input *relationSpool) compareTopK(keys []windowOrderKey, left, right int) int {
 	for _, key := range keys {
 		col := input.columns[key.column].cells
-		owner := input.colOwner(key.column)
-		if cmp := owner.compareWindowOrderCells(col[left], col[right], key); cmp != 0 {
-			return cmp
+		if c := input.colOwner(key.column).compareWindowOrderCells(col[left], col[right], key); c != 0 {
+			return c
 		}
 	}
-	if left < right {
-		return -1
-	}
-	if left > right {
-		return 1
-	}
-	return 0
+	return cmp.Compare(left, right)
 }
 
-func (input *relationSpool) siftDown(keys []windowOrderKey, heap []int, root, n int) {
-	for {
-		child := root*2 + 1
-		if child >= n {
-			return
-		}
-		if right := child + 1; right < n && input.compareTopK(keys, heap[right], heap[child]) > 0 {
-			child = right
-		}
-		if input.compareTopK(keys, heap[child], heap[root]) <= 0 {
-			return
-		}
-		heap[root], heap[child] = heap[child], heap[root]
-		root = child
-	}
-}
-
-// vecTopKInt64Parallel partitions vals across up to workers goroutines, runs
-// lock-free local Top-K selection on pointer-free slabs, and merges the local
-// winners deterministically in ascending (key, idx) order.
 func vecTopKInt64Parallel(dst []uint32, vals []int64, k int, desc bool, workers int) []uint32 {
 	n := len(vals)
 	if workers <= 1 || k <= 0 || n < 32768 || k >= n/4 {
 		return vecTopKInt64(dst, vals, k, desc, nil)
 	}
-	if workers > n/8192 {
-		workers = n / 8192
-	}
-	if workers <= 1 {
+	if workers = min(workers, n/8192); workers <= 1 {
 		return vecTopKInt64(dst, vals, k, desc, nil)
 	}
 	locals := make([][]uint32, workers)
 	var wg sync.WaitGroup
 	runOne := func(w int) {
-		lo := (w * n) / workers
-		hi := ((w + 1) * n) / workers
+		lo, hi := (w*n)/workers, ((w+1)*n)/workers
 		var sc vecTopKScratch
 		local := vecTopKInt64(nil, vals[lo:hi], k, desc, &sc)
-		base := uint32(lo)
 		for i := range local {
-			local[i] += base
+			local[i] += uint32(lo)
 		}
 		locals[w] = local
 	}
 	wg.Add(workers - 1)
 	for w := 1; w < workers; w++ {
-		go func(id int) {
-			defer wg.Done()
-			runOne(id)
-		}(w)
+		go func(id int) { defer wg.Done(); runOne(id) }(w)
 	}
 	runOne(0)
 	wg.Wait()
@@ -472,46 +359,16 @@ func vecTopKInt64Parallel(dst []uint32, vals []int64, k int, desc bool, workers 
 	slices.SortFunc(merged, func(a, b uint32) int {
 		if vals[a] != vals[b] {
 			if desc {
-				if vals[a] > vals[b] {
-					return -1
-				}
-				return 1
+				return cmp.Compare(vals[b], vals[a])
 			}
-			if vals[a] < vals[b] {
-				return -1
-			}
-			return 1
+			return cmp.Compare(vals[a], vals[b])
 		}
-		if a < b {
-			return -1
-		}
-		if a > b {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a, b)
 	})
-	if len(merged) > k {
-		merged = merged[:k]
-	}
-	return append(dst[:0], merged...)
+	return append(dst[:0], merged[:min(k, len(merged))]...)
 }
 
-// vecTopKSelectScalars selects and orders the top k row indices of selected
-// when every visited value in col is an exact int64 or SQL NULL. It uses a
-// register-cached cutoff worst-first heap over scratch buffers with zero
-// indirect closure calls and zero heap allocations once warm.
-//
-// Tie-breaking matches execute.go's compareRows: ascending row ordinal (a < b).
-// On any non-int64/non-null scalar, it returns (selected, false, nil) without
-// mutating selected so callers fall back seamlessly to generic comparison.
-func vecTopKSelectScalars(
-	selected []int,
-	col []scalar,
-	dir Direction,
-	k int,
-	cancel *CancelFlag,
-	sc *vecTopKScratch,
-) ([]int, bool, error) {
+func vecTopKSelectScalars(selected []int, col []scalar, dir Direction, k int, cancel *CancelFlag, sc *vecTopKScratch) ([]int, bool, error) {
 	n := len(selected)
 	if k <= 0 || n == 0 {
 		return selected[:0], true, nil
@@ -519,230 +376,79 @@ func vecTopKSelectScalars(
 	if uint64(len(col)) > uint64(math.MaxUint32) {
 		return selected, false, nil
 	}
-	if cancel != nil {
-		if err := cancel.err(); err != nil {
-			return nil, true, err
-		}
+	if err := cancel.err(); err != nil {
+		return nil, true, err
 	}
-	desc := dir.descending()
-	nullsFirst := dir.nullsFirst()
-
+	desc, nullsFirst := dir.descending(), dir.nullsFirst()
+	worse := worseInt64Entry(desc)
 	var nulls []uint32
-	if sc != nil && cap(sc.nulls) >= k {
-		nulls = sc.nulls[:0]
+	var heap []vecTopKEntry[int64]
+	if sc != nil {
+		nulls, heap = vecTopKReuse(sc.nulls, k), vecTopKReuse(sc.i64Heap, k)
 	} else {
-		nulls = make([]uint32, 0, k)
+		nulls, heap = make([]uint32, 0, k), make([]vecTopKEntry[int64], 0, k)
 	}
-	var heap []vecTopKInt64Entry
-	if sc != nil && cap(sc.i64Heap) >= k {
-		heap = sc.i64Heap[:0]
-	} else {
-		heap = make([]vecTopKInt64Entry, 0, k)
-	}
-
-	if nullsFirst {
-		// Pass 1: fast check for nulls while verifying int64/null domain.
-		// Stop early if k nulls already fill the output.
-		for i := range n {
-			if cancel != nil && i&4095 == 0 {
-				if err := cancel.checkpoint(i); err != nil {
-					return nil, true, err
-				}
-			}
-			row := selected[i]
-			v := col[row]
-			if v.kind == kindNull {
-				nulls = append(nulls, uint32(row))
-				if len(nulls) == k {
-					for j := range k {
-						selected[j] = int(nulls[j])
-					}
-					if sc != nil {
-						sc.nulls = nulls
-						sc.i64Heap = heap
-					}
-					return selected[:k], true, nil
-				}
-				continue
-			}
-			if v.kind != kindNumber || !v.isInt {
-				if sc != nil {
-					sc.nulls = nulls
-					sc.i64Heap = heap
-				}
-				return selected, false, nil
-			}
-			// Keep nullsFirst ordering exact by sorting only the remaining need
-			// after scanning all nulls (handled cleanly below on first null).
-			if len(nulls) > 0 {
-				// Defer non-null heap scan until we have counted all nulls.
-				continue
-			}
-			if len(heap) < k {
-				heap = append(heap, vecTopKInt64Entry{key: v.ival, idx: uint32(row)})
-				if len(heap) == k {
-					for j := k/2 - 1; j >= 0; j-- {
-						siftDownInt64(heap, j, k, desc)
-					}
-				}
-				continue
-			}
-			// Fast register cutoff when no nulls have been seen yet.
-			cut := heap[0]
-			if !desc {
-				if v.ival > cut.key || (v.ival == cut.key && uint32(row) >= cut.idx) {
-					continue
-				}
-			} else {
-				if v.ival < cut.key || (v.ival == cut.key && uint32(row) >= cut.idx) {
-					continue
-				}
-			}
-			heap[0] = vecTopKInt64Entry{key: v.ival, idx: uint32(row)}
-			siftDownInt64(heap, 0, k, desc)
-		}
-		if len(nulls) == 0 {
-			// Common zero-NULL fast path: heap already holds top-k non-nulls!
-			heapLen := len(heap)
-			for end := heapLen - 1; end > 0; end-- {
-				heap[0], heap[end] = heap[end], heap[0]
-				siftDownInt64(heap, 0, end, desc)
-			}
-			for j := range heapLen {
-				selected[j] = int(heap[j].idx)
-			}
-			if sc != nil {
-				sc.nulls = nulls
-				sc.i64Heap = heap
-			}
-			return selected[:heapLen], true, nil
-		}
-		// Nulls were present (< k); keep nulls sorted by ascending row ordinal
-		// (selected may be unsorted on non-scan callers) and select remaining
-		// `need := k - len(nulls)` non-nulls.
-		slices.Sort(nulls)
-		need := k - len(nulls)
-		heap = heap[:0]
-		for i := range n {
-			if cancel != nil && i&4095 == 0 {
-				if err := cancel.checkpoint(i); err != nil {
-					return nil, true, err
-				}
-			}
-			row := selected[i]
-			v := col[row]
-			if v.kind == kindNull {
-				continue
-			}
-			if len(heap) < need {
-				heap = append(heap, vecTopKInt64Entry{key: v.ival, idx: uint32(row)})
-				if len(heap) == need {
-					for j := need/2 - 1; j >= 0; j-- {
-						siftDownInt64(heap, j, need, desc)
-					}
-				}
-				continue
-			}
-			cut := heap[0]
-			if !desc {
-				if v.ival > cut.key || (v.ival == cut.key && uint32(row) >= cut.idx) {
-					continue
-				}
-			} else {
-				if v.ival < cut.key || (v.ival == cut.key && uint32(row) >= cut.idx) {
-					continue
-				}
-			}
-			heap[0] = vecTopKInt64Entry{key: v.ival, idx: uint32(row)}
-			siftDownInt64(heap, 0, need, desc)
-		}
-		heapLen := len(heap)
-		for end := heapLen - 1; end > 0; end-- {
-			heap[0], heap[end] = heap[end], heap[0]
-			siftDownInt64(heap, 0, end, desc)
-		}
-		out := 0
-		for _, nr := range nulls {
-			selected[out] = int(nr)
-			out++
-		}
-		for j := range heapLen {
-			selected[out] = int(heap[j].idx)
-			out++
-		}
+	save := func() {
 		if sc != nil {
-			sc.nulls = nulls
-			sc.i64Heap = heap
+			sc.nulls, sc.i64Heap = nulls, heap
 		}
-		return selected[:out], true, nil
 	}
-
-	// NULLS LAST: build pure int64 max-heap for k slots and record up to k nulls
-	// as fallback (maintaining ascending null row order via a max-heap if needed
-	// or sorting the <= k nulls at the end).
 	hasFullNulls := false
-	for i := range n {
+	for i, row := range selected {
 		if cancel != nil && i&4095 == 0 {
 			if err := cancel.checkpoint(i); err != nil {
 				return nil, true, err
 			}
 		}
-		row := selected[i]
 		v := col[row]
 		if v.kind == kindNull {
 			if len(nulls) < k {
 				nulls = append(nulls, uint32(row))
+				if nullsFirst && len(nulls) == k {
+					for j := range k {
+						selected[j] = int(nulls[j])
+					}
+					save()
+					return selected[:k], true, nil
+				}
 			} else {
 				hasFullNulls = true
 			}
 			continue
 		}
 		if v.kind != kindNumber || !v.isInt {
-			if sc != nil {
-				sc.nulls = nulls
-				sc.i64Heap = heap
-			}
+			save()
 			return selected, false, nil
 		}
-		if len(heap) < k {
-			heap = append(heap, vecTopKInt64Entry{key: v.ival, idx: uint32(row)})
-			if len(heap) == k {
-				for j := k/2 - 1; j >= 0; j-- {
-					siftDownInt64(heap, j, k, desc)
+		if !nullsFirst || len(nulls) == 0 {
+			heap = vecTopKPushInt64(heap, v.ival, uint32(row), k, desc, worse)
+		}
+	}
+	if nullsFirst && len(nulls) > 0 {
+		slices.Sort(nulls)
+		need := k - len(nulls)
+		heap = heap[:0]
+		for i, row := range selected {
+			if cancel != nil && i&4095 == 0 {
+				if err := cancel.checkpoint(i); err != nil {
+					return nil, true, err
 				}
 			}
-			continue
-		}
-		cut := heap[0]
-		if !desc {
-			if v.ival > cut.key || (v.ival == cut.key && uint32(row) >= cut.idx) {
-				continue
-			}
-		} else {
-			if v.ival < cut.key || (v.ival == cut.key && uint32(row) >= cut.idx) {
-				continue
+			if v := col[row]; v.kind != kindNull {
+				heap = vecTopKPushInt64(heap, v.ival, uint32(row), need, desc, worse)
 			}
 		}
-		heap[0] = vecTopKInt64Entry{key: v.ival, idx: uint32(row)}
-		siftDownInt64(heap, 0, k, desc)
 	}
-	heapLen := len(heap)
-	if heapLen > 1 && heapLen < k {
-		for j := heapLen/2 - 1; j >= 0; j-- {
-			siftDownInt64(heap, j, heapLen, desc)
-		}
+	target := k
+	if nullsFirst {
+		target -= len(nulls)
 	}
-	for end := heapLen - 1; end > 0; end-- {
-		heap[0], heap[end] = heap[end], heap[0]
-		siftDownInt64(heap, 0, end, desc)
-	}
-	if rem := k - heapLen; rem > 0 {
+	vecTopKDrain(heap, len(heap) > 1 && len(heap) < target, worse)
+	rem := k - len(heap)
+	if !nullsFirst && rem > 0 {
 		if hasFullNulls {
-			// Rare case where >k nulls existed and <k non-nulls: collect exact
-			// smallest row ordinals BEFORE writing winners into selected.
 			nulls = nulls[:0]
-			for i := range n {
-				row := selected[i]
+			for _, row := range selected {
 				if col[row].kind == kindNull {
 					nulls = append(nulls, uint32(row))
 				}
@@ -751,19 +457,19 @@ func vecTopKSelectScalars(
 		slices.Sort(nulls)
 	}
 	out := 0
-	for j := range heapLen {
-		selected[out] = int(heap[j].idx)
-		out++
-	}
-	if rem := k - heapLen; rem > 0 {
-		for j := range min(rem, len(nulls)) {
-			selected[out] = int(nulls[j])
-			out++
+	if nullsFirst {
+		for _, nr := range nulls {
+			selected[out], out = int(nr), out+1
 		}
 	}
-	if sc != nil {
-		sc.nulls = nulls
-		sc.i64Heap = heap
+	for j := range heap {
+		selected[out], out = int(heap[j].idx), out+1
 	}
+	if !nullsFirst && rem > 0 {
+		for j := range min(rem, len(nulls)) {
+			selected[out], out = int(nulls[j]), out+1
+		}
+	}
+	save()
 	return selected[:out], true, nil
 }

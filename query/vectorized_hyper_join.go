@@ -6,105 +6,60 @@ import (
 	"sync/atomic"
 )
 
-// ============================================================================
-// Join Engine (8-way SWAR directory + duplicate chains + late-mat []uint32)
-// ============================================================================
+type hyperJoinSpan = hyperPartSpan
 
-// hyperJoinSpan records the output slice of one partition inside its owning
-// worker's local late-materialized output buffers.
-type hyperJoinSpan struct {
-	worker int32
-	start  int32
-	count  int32
-}
-
-// hyperJoinEntry packs key, rowID, and duplicate chain link into a single
-// 16-byte pointer-free (noscan) record so probe verification hits 1 cache line.
+// hyperJoinEntry packs key, rowID, and duplicate chain link into a 16-byte noscan record.
 type hyperJoinEntry struct {
 	key   int64
 	rowID uint32
 	next  uint32 // 1-based next duplicate entry, 0 == end
 }
 
-// hyperJoinTable is a worker-private, 100% pointer-free (noscan) 8-way SWAR
-// hash multimap storing unique build keys in the directory and duplicate rowIDs
-// linked via 1-based chains (`0` == end).
 type hyperJoinTable struct {
-	ctrls     []uint64 // len == numGroups (8 tags/word, 0x80 == empty)
-	slots     []uint32 // len == numGroups * 8 (1-based head entry index, 0 == empty)
-	groupMask uint64
-	hasDup    bool
-
-	// Packed 100% noscan entry array (index = entryID-1).
+	hyperDir
+	hasDup  bool
 	entries []hyperJoinEntry
 }
 
 func (t *hyperJoinTable) build(buildKeys []int64, buildRowIDs []uint32, seed uint64) {
 	n := len(buildKeys)
-	numGroups := hyperNextGroupCount(n)
-	totalSlots := numGroups * hyperGroupWidth
-
-	t.ctrls = hyperGrowSlice(t.ctrls, numGroups)
-	for i := range t.ctrls {
-		t.ctrls[i] = hyperCtrlEmpty
-	}
-	t.slots = hyperGrowSlice(t.slots, totalSlots)
-	clear(t.slots)
-	t.groupMask = uint64(numGroups - 1)
+	t.resetGroups(hyperNextGroupCount(n))
 	t.hasDup = false
-
 	t.entries = hyperGrowSlice(t.entries, n)
 	if n == 0 {
 		return
 	}
-
-	ctrls := t.ctrls
-	slots := t.slots
-	gMask := t.groupMask
-	entries := t.entries
+	ctrls, slots, gMask, entries := t.ctrls, t.slots, t.groupMask, t.entries
 	_ = ctrls[gMask]
 	_ = slots[int(gMask)*hyperGroupWidth+hyperGroupWidth-1]
 	if buildRowIDs != nil {
 		_ = buildRowIDs[n-1]
 	}
-
-	// Insert back-to-front so duplicate chains read forward in ascending input order.
 	hasDup := false
 	for i := n - 1; i >= 0; i-- {
-		k := buildKeys[i]
-		rid := uint32(i)
+		k, rid := buildKeys[i], uint32(i)
 		if buildRowIDs != nil {
 			rid = buildRowIDs[i]
 		}
 		h := hyperHashInt64(k, seed)
-		tag := uint8((h >> 32) & 0x7f)
-		g := h & gMask
-
+		tag, g := uint8((h>>32)&0x7f), h&gMask
 		for {
 			cw := ctrls[g]
-			// 1) Check existing slots matching tag for duplicate-key coalescing.
 			m := hyperMatchTag8(cw, tag)
 			slotBase := int(g * hyperGroupWidth)
 			for m != 0 {
 				lane := bits.TrailingZeros64(m) >> 3
 				m &= m - 1
 				sIdx := slotBase + lane
-				head := slots[sIdx]
-				if entries[head-1].key == k {
-					// Coalesce duplicate key onto existing chain head.
+				if head := slots[sIdx]; entries[head-1].key == k {
 					entries[i] = hyperJoinEntry{key: k, rowID: rid, next: head}
-					slots[sIdx] = uint32(i + 1)
-					hasDup = true
+					slots[sIdx], hasDup = uint32(i+1), true
 					goto inserted
 				}
 			}
-			// 2) No match in this group; insert into first empty lane if present.
 			if emp := cw & hyperCtrlEmpty; emp != 0 {
-				lane := bits.TrailingZeros64(emp) >> 3
-				shift := uint(lane * 8)
-				ctrls[g] = (cw &^ (uint64(0xff) << shift)) | (uint64(tag) << shift)
-				slots[slotBase+lane] = uint32(i + 1)
 				entries[i] = hyperJoinEntry{key: k, rowID: rid}
+				t.placeEmpty(g, emp, tag, uint32(i+1))
 				goto inserted
 			}
 			g = (g + 1) & gMask
@@ -114,140 +69,89 @@ func (t *hyperJoinTable) build(buildKeys []int64, buildRowIDs []uint32, seed uin
 	t.hasDup = hasDup
 }
 
-func hyperGrowOutPair(leftOut, rightOut []uint32, need int) ([]uint32, []uint32) {
-	if cap(leftOut) < need {
-		newCap := max(cap(leftOut)*2, need)
-		nextL := make([]uint32, len(leftOut), newCap)
-		copy(nextL, leftOut)
-		leftOut = nextL
+func (t *hyperJoinTable) lookup(k int64, seed uint64) (hyperJoinEntry, bool) {
+	h := hyperHashInt64(k, seed)
+	tag, g := uint8((h>>32)&0x7f), h&t.groupMask
+	for {
+		cw := t.ctrls[g]
+		m := hyperMatchTag8(cw, tag)
+		slotBase := int(g * hyperGroupWidth)
+		for m != 0 {
+			lane := bits.TrailingZeros64(m) >> 3
+			m &= m - 1
+			if ent := t.entries[t.slots[slotBase+lane]-1]; ent.key == k {
+				return ent, true
+			}
+		}
+		if cw&hyperCtrlEmpty != 0 {
+			return hyperJoinEntry{}, false
+		}
+		g = (g + 1) & t.groupMask
 	}
-	if cap(rightOut) < need {
-		newCap := max(cap(rightOut)*2, need)
-		nextR := make([]uint32, len(rightOut), newCap)
-		copy(nextR, rightOut)
-		rightOut = nextR
-	}
-	return leftOut, rightOut
 }
 
-// probeBatch appends late-materialized matching (leftRowID, rightRowID) pairs
-// using register-resident hashing + 8-way SWAR tag filtering. Zero heap
-// allocations warm.
-func (t *hyperJoinTable) probeBatch(
-	probeKeys []int64,
-	probeRowIDs []uint32,
-	seed uint64,
-	leftOut []uint32,
-	rightOut []uint32,
-) ([]uint32, []uint32) {
+func hyperGrowOutPair(leftOut, rightOut []uint32, need int) ([]uint32, []uint32) {
+	grow := func(s []uint32) []uint32 {
+		if cap(s) >= need {
+			return s
+		}
+		next := make([]uint32, len(s), max(cap(s)*2, need))
+		copy(next, s)
+		return next
+	}
+	return grow(leftOut), grow(rightOut)
+}
+
+func (t *hyperJoinTable) probeBatch(probeKeys []int64, probeRowIDs []uint32, seed uint64, leftOut, rightOut []uint32) ([]uint32, []uint32) {
 	n := len(probeKeys)
 	if n == 0 || len(t.entries) == 0 {
 		return leftOut, rightOut
 	}
-	ctrls := t.ctrls
-	slots := t.slots
-	gMask := t.groupMask
-	entries := t.entries
-	_ = ctrls[gMask]
-	_ = slots[int(gMask)*hyperGroupWidth+hyperGroupWidth-1]
-
 	if !t.hasDup {
-		// Unique build keys emit at most 1 match per probe row: reserve per
-		// 64-row chunk and store directly without per-match append checks.
 		outN := len(leftOut)
 		for base := 0; base < n; base += hyperProbeBatchSize {
-			end := base + hyperProbeBatchSize
-			if end > n {
-				end = n
-			}
-			chunk := probeKeys[base:end]
-			need := outN + len(chunk)
+			end := min(base+hyperProbeBatchSize, n)
+			chunk, need := probeKeys[base:end], outN+(end-base)
 			if cap(leftOut) < need || cap(rightOut) < need {
 				leftOut, rightOut = hyperGrowOutPair(leftOut[:outN], rightOut[:outN], need)
 			}
-			leftOut = leftOut[:need]
-			rightOut = rightOut[:need]
+			leftOut, rightOut = leftOut[:need], rightOut[:need]
 			var srcR []uint32
 			if probeRowIDs != nil {
 				srcR = probeRowIDs[base:end]
 			}
 			for i, k := range chunk {
-				h := hyperHashInt64(k, seed)
-				tag := uint8((h >> 32) & 0x7f)
-				g := h & gMask
-				for {
-					cw := ctrls[g]
-					m := hyperMatchTag8(cw, tag)
-					slotBase := int(g * hyperGroupWidth)
-					for m != 0 {
-						lane := bits.TrailingZeros64(m) >> 3
-						m &= m - 1
-						ent := entries[slots[slotBase+lane]-1]
-						if ent.key == k {
-							leftOut[outN] = ent.rowID
-							if srcR == nil {
-								rightOut[outN] = uint32(base + i)
-							} else {
-								rightOut[outN] = srcR[i]
-							}
-							outN++
-							goto doneUnique
-						}
+				if ent, ok := t.lookup(k, seed); ok {
+					leftOut[outN] = ent.rowID
+					if srcR == nil {
+						rightOut[outN] = uint32(base + i)
+					} else {
+						rightOut[outN] = srcR[i]
 					}
-					if cw&hyperCtrlEmpty != 0 {
-						break
-					}
-					g = (g + 1) & gMask
+					outN++
 				}
-			doneUnique:
 			}
 		}
 		return leftOut[:outN], rightOut[:outN]
-	}
-
-	if probeRowIDs != nil {
-		_ = probeRowIDs[n-1]
 	}
 	for i, k := range probeKeys {
 		rRow := uint32(i)
 		if probeRowIDs != nil {
 			rRow = probeRowIDs[i]
 		}
-		h := hyperHashInt64(k, seed)
-		tag := uint8((h >> 32) & 0x7f)
-		g := h & gMask
-		for {
-			cw := ctrls[g]
-			m := hyperMatchTag8(cw, tag)
-			slotBase := int(g * hyperGroupWidth)
-			for m != 0 {
-				lane := bits.TrailingZeros64(m) >> 3
-				m &= m - 1
-				head := slots[slotBase+lane]
-				ent := entries[head-1]
-				if ent.key == k {
-					for {
-						leftOut = append(leftOut, ent.rowID)
-						rightOut = append(rightOut, rRow)
-						if ent.next == 0 {
-							break
-						}
-						ent = entries[ent.next-1]
-					}
-					goto doneDupProbe
+		if ent, ok := t.lookup(k, seed); ok {
+			for {
+				leftOut, rightOut = append(leftOut, ent.rowID), append(rightOut, rRow)
+				if ent.next == 0 {
+					break
 				}
+				ent = t.entries[ent.next-1]
 			}
-			if cw&hyperCtrlEmpty != 0 {
-				break
-			}
-			g = (g + 1) & gMask
 		}
-	doneDupProbe:
 	}
 	return leftOut, rightOut
 }
 
-// hyperJoinWorker holds reusable per-worker state for morsel-parallel join.
 type hyperJoinWorker struct {
 	tbl      hyperJoinTable
 	leftOut  []uint32
@@ -255,63 +159,26 @@ type hyperJoinWorker struct {
 	entry    func()
 }
 
-// HyperJoinResult carries late-materialized matching (leftRowID, rightRowID)
-// pairs aliasing HyperJoinArena's flat noscan buffers.
+// HyperJoinResult carries late-materialized matching (leftRowID, rightRowID) pairs.
 type HyperJoinResult struct {
 	Left  []uint32
 	Right []uint32
 }
 
-// HyperJoinArena owns all reusable, 100% pointer-free (noscan) slabs for
-// repeated zero-allocation HyperExecJoin executions. Not safe for concurrent
-// calls on the same arena instance.
+// HyperJoinArena owns reusable, 100% pointer-free slabs for zero-alloc HyperExecJoin.
 type HyperJoinArena struct {
-	// Late-materialized output buffers.
-	LeftOut  []uint32
-	RightOut []uint32
-
-	// Radix partitioning buffers (used only when cardinality > RadixThreshold).
-	leftRadix  hyperRadixBuf
-	rightRadix hyperRadixBuf
-
-	// Per-worker private tables and local output buffers.
-	workers   []hyperJoinWorker
-	partSpans [hyperMaxPartitions]hyperJoinSpan
-	nextPart  atomic.Int32
-	// Single-thread / direct path table.
-	directTbl hyperJoinTable
-	phaseSync hyperPhaseSync
-
-	// Transient run inputs shared across the single worker wave (read-only after launch).
+	hyperArenaState
+	LeftOut      []uint32
+	RightOut     []uint32
+	leftRadix    hyperRadixBuf
+	rightRadix   hyperRadixBuf
+	workers      []hyperJoinWorker
+	nextPart     atomic.Int32
+	directTbl    hyperJoinTable
 	runLeftKeys  []int64
 	runLeftIDs   []uint32
 	runRightKeys []int64
 	runRightIDs  []uint32
-	runParts     int
-	runWorkers   int
-	runShift     uint
-	runSeed      uint64
-	runYield     *CooperativeYield
-
-	// Telemetry from the last execution.
-	LastRadixBits int
-	LastWorkers   int
-}
-
-func (a *HyperJoinArena) ensureWorkers(w int) {
-	if cap(a.workers) < w {
-		next := make([]hyperJoinWorker, w)
-		copy(next, a.workers)
-		a.workers = next
-	} else {
-		a.workers = a.workers[:w]
-	}
-	for i := 1; i < w; i++ {
-		if a.workers[i].entry == nil {
-			idx := i
-			a.workers[i].entry = func() { hyperJoinWorkerEntry(a, idx) }
-		}
-	}
 }
 
 func (a *HyperJoinArena) runJoinWorker(w, parts int, seed uint64, yield *CooperativeYield) {
@@ -332,18 +199,8 @@ func (a *HyperJoinArena) runJoinWorker(w, parts int, seed uint64, yield *Coopera
 		}
 		wk.tbl.build(a.leftRadix.keys[lLo:lHi], a.leftRadix.auxU32[lLo:lHi], seed)
 		start := len(wk.leftOut)
-		wk.leftOut, wk.rightOut = wk.tbl.probeBatch(
-			a.rightRadix.keys[rLo:rHi],
-			a.rightRadix.auxU32[rLo:rHi],
-			seed,
-			wk.leftOut,
-			wk.rightOut,
-		)
-		a.partSpans[p] = hyperJoinSpan{
-			worker: int32(w),
-			start:  int32(start),
-			count:  int32(len(wk.leftOut) - start),
-		}
+		wk.leftOut, wk.rightOut = wk.tbl.probeBatch(a.rightRadix.keys[rLo:rHi], a.rightRadix.auxU32[rLo:rHi], seed, wk.leftOut, wk.rightOut)
+		a.partSpans[p] = hyperJoinSpan{worker: int32(w), start: int32(start), count: int32(len(wk.leftOut) - start)}
 	}
 }
 
@@ -361,191 +218,113 @@ func hyperJoinWorkerEntry(a *HyperJoinArena, w int) {
 }
 
 // HyperExecJoin executes an inner equi-join on int64 keys returning
-// late-materialized (leftRowID, rightRowID) []uint32 pairs in deterministic
-// order with 0 B/op, 0 allocs/op warm.
-//
-// Pass nil for leftRowIDs/rightRowIDs to use implicit 0..len-1 row IDs.
-func HyperExecJoin(
-	arena *HyperJoinArena,
-	leftKeys []int64,
-	leftRowIDs []uint32,
-	rightKeys []int64,
-	rightRowIDs []uint32,
-	cfg HyperConfig,
-) (HyperJoinResult, error) {
+// late-materialized (leftRowID, rightRowID) pairs in deterministic order.
+func HyperExecJoin(arena *HyperJoinArena, leftKeys []int64, leftRowIDs []uint32, rightKeys []int64, rightRowIDs []uint32, cfg HyperConfig) (HyperJoinResult, error) {
 	if arena == nil {
 		arena = &HyperJoinArena{}
 	}
-	if leftRowIDs != nil && len(leftRowIDs) != len(leftKeys) {
-		return HyperJoinResult{}, ErrHyperInputMismatch
-	}
-	if rightRowIDs != nil && len(rightRowIDs) != len(rightKeys) {
+	if (leftRowIDs != nil && len(leftRowIDs) != len(leftKeys)) || (rightRowIDs != nil && len(rightRowIDs) != len(rightKeys)) {
 		return HyperJoinResult{}, ErrHyperInputMismatch
 	}
 	if uint64(len(leftKeys)) > math.MaxUint32 || uint64(len(rightKeys)) > math.MaxUint32 {
 		return HyperJoinResult{}, ErrHyperRowIDOverflow
 	}
-	arena.LeftOut = arena.LeftOut[:0]
-	arena.RightOut = arena.RightOut[:0]
+	arena.LeftOut, arena.RightOut = arena.LeftOut[:0], arena.RightOut[:0]
 	if len(leftKeys) == 0 || len(rightKeys) == 0 {
-		arena.LastRadixBits = 0
-		arena.LastWorkers = 1
+		arena.LastRadixBits, arena.LastWorkers = 0, 1
 		return HyperJoinResult{Left: arena.LeftOut, Right: arena.RightOut}, nil
 	}
-
 	maxRows := max(len(leftKeys), len(rightKeys))
 	threshold, radixBits, workers, seed := cfg.normalize(maxRows)
-
-	// Fast L1/L2 direct path (zero radix scatter overhead).
 	if maxRows <= threshold || radixBits == 0 {
-		arena.LastRadixBits = 0
-		arena.LastWorkers = 1
+		arena.LastRadixBits, arena.LastWorkers = 0, 1
 		if cfg.Yield != nil {
 			cfg.Yield.Check()
 		}
 		arena.directTbl.build(leftKeys, leftRowIDs, seed)
-		arena.LeftOut, arena.RightOut = arena.directTbl.probeBatch(
-			rightKeys, rightRowIDs, seed, arena.LeftOut, arena.RightOut,
-		)
+		arena.LeftOut, arena.RightOut = arena.directTbl.probeBatch(rightKeys, rightRowIDs, seed, arena.LeftOut, arena.RightOut)
 		return HyperJoinResult{Left: arena.LeftOut, Right: arena.RightOut}, nil
 	}
-
 	arena.runPartitioned(leftKeys, leftRowIDs, rightKeys, rightRowIDs, radixBits, workers, seed, cfg.Yield)
 	return HyperJoinResult{Left: arena.LeftOut, Right: arena.RightOut}, nil
 }
 
-func (arena *HyperJoinArena) runPartitioned(
-	leftKeys []int64, leftRowIDs []uint32,
-	rightKeys []int64, rightRowIDs []uint32,
-	radixBits, workers int, seed uint64, yield *CooperativeYield,
-) {
-	// Cache-conscious radix-partitioned morsel-parallel path.
-	parts := 1 << radixBits
-	shift := uint(64 - radixBits)
-	if workers > parts {
-		workers = parts
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	arena.LastRadixBits = radixBits
-	arena.LastWorkers = workers
-
-	arena.leftRadix.prepareJoin(len(leftKeys), workers)
-	arena.rightRadix.prepareJoin(len(rightKeys), workers)
-
+func (a *HyperJoinArena) runPartitioned(leftKeys []int64, leftRowIDs []uint32, rightKeys []int64, rightRowIDs []uint32, radixBits, workers int, seed uint64, yield *CooperativeYield) {
+	parts, shift := 1<<radixBits, uint(64-radixBits)
+	workers = max(min(workers, parts), 1)
+	a.LastRadixBits, a.LastWorkers = radixBits, workers
+	a.leftRadix.prepareJoin(len(leftKeys), workers)
+	a.rightRadix.prepareJoin(len(rightKeys), workers)
 	if workers == 1 {
-		arena.leftRadix.histRange(leftKeys, 0, 1, parts, shift, seed)
-		arena.rightRadix.histRange(rightKeys, 0, 1, parts, shift, seed)
+		a.leftRadix.histRange(leftKeys, 0, 1, parts, shift, seed)
+		a.rightRadix.histRange(rightKeys, 0, 1, parts, shift, seed)
 		if yield != nil {
 			yield.Check()
 		}
-		arena.leftRadix.prefixSum(1, parts)
-		arena.rightRadix.prefixSum(1, parts)
-		arena.leftRadix.scatterJoinRange(leftKeys, leftRowIDs, 0, 1, shift, seed)
-		arena.rightRadix.scatterJoinRange(rightKeys, rightRowIDs, 0, 1, shift, seed)
-		if yield != nil {
-			yield.Check()
-		}
-		// Single-worker path writes matching pairs straight into arena outputs.
-		leftOut := arena.LeftOut[:0]
-		rightOut := arena.RightOut[:0]
-		tbl := &arena.directTbl
+		a.leftRadix.prefixSum(1, parts)
+		a.rightRadix.prefixSum(1, parts)
+		a.leftRadix.scatterJoinRange(leftKeys, leftRowIDs, 0, 1, shift, seed)
+		a.rightRadix.scatterJoinRange(rightKeys, rightRowIDs, 0, 1, shift, seed)
+		leftOut, rightOut, tbl := a.LeftOut[:0], a.RightOut[:0], &a.directTbl
 		for p := range parts {
-			lLo, lHi := arena.leftRadix.offsets[p], arena.leftRadix.offsets[p+1]
-			rLo, rHi := arena.rightRadix.offsets[p], arena.rightRadix.offsets[p+1]
+			lLo, lHi := a.leftRadix.offsets[p], a.leftRadix.offsets[p+1]
+			rLo, rHi := a.rightRadix.offsets[p], a.rightRadix.offsets[p+1]
 			if lLo == lHi || rLo == rHi {
 				continue
 			}
 			if yield != nil {
 				yield.Check()
 			}
-			tbl.build(arena.leftRadix.keys[lLo:lHi], arena.leftRadix.auxU32[lLo:lHi], seed)
-			leftOut, rightOut = tbl.probeBatch(
-				arena.rightRadix.keys[rLo:rHi],
-				arena.rightRadix.auxU32[rLo:rHi],
-				seed,
-				leftOut,
-				rightOut,
-			)
+			tbl.build(a.leftRadix.keys[lLo:lHi], a.leftRadix.auxU32[lLo:lHi], seed)
+			leftOut, rightOut = tbl.probeBatch(a.rightRadix.keys[rLo:rHi], a.rightRadix.auxU32[rLo:rHi], seed, leftOut, rightOut)
 		}
-		arena.LeftOut = leftOut
-		arena.RightOut = rightOut
+		a.LeftOut, a.RightOut = leftOut, rightOut
 		return
 	}
-
-	sub := workers - 1
-	arena.ensureWorkers(workers)
+	a.workers = hyperEnsureWorkers(a.workers, workers, func(ws []hyperJoinWorker, i int) {
+		if ws[i].entry == nil {
+			ws[i].entry = func() { hyperJoinWorkerEntry(a, i) }
+		}
+	})
 	for w := range workers {
-		arena.workers[w].leftOut = arena.workers[w].leftOut[:0]
-		arena.workers[w].rightOut = arena.workers[w].rightOut[:0]
+		a.workers[w].leftOut, a.workers[w].rightOut = a.workers[w].leftOut[:0], a.workers[w].rightOut[:0]
 	}
-	arena.phaseSync.ensure(sub)
-	arena.runLeftKeys = leftKeys
-	arena.runLeftIDs = leftRowIDs
-	arena.runRightKeys = rightKeys
-	arena.runRightIDs = rightRowIDs
-	arena.runParts = parts
-	arena.runWorkers = workers
-	arena.runShift = shift
-	arena.runSeed = seed
-	arena.runYield = yield
-
+	a.runLeftKeys, a.runLeftIDs, a.runRightKeys, a.runRightIDs = leftKeys, leftRowIDs, rightKeys, rightRowIDs
+	a.setRun(parts, workers, shift, seed, yield)
 	for w := 1; w < workers; w++ {
-		go arena.workers[w].entry()
+		go a.workers[w].entry()
 	}
-	arena.leftRadix.histRange(leftKeys, 0, workers, parts, shift, seed)
-	arena.rightRadix.histRange(rightKeys, 0, workers, parts, shift, seed)
-	arena.phaseSync.await(sub)
-
+	a.phaseSync.runWave(workers-1, yield,
+		func() {
+			a.leftRadix.histRange(leftKeys, 0, workers, parts, shift, seed)
+			a.rightRadix.histRange(rightKeys, 0, workers, parts, shift, seed)
+		},
+		func() {
+			a.leftRadix.prefixSum(workers, parts)
+			a.rightRadix.prefixSum(workers, parts)
+		},
+		func() {
+			a.leftRadix.scatterJoinRange(leftKeys, leftRowIDs, 0, workers, shift, seed)
+			a.rightRadix.scatterJoinRange(rightKeys, rightRowIDs, 0, workers, shift, seed)
+		},
+		func() { a.nextPart.Store(0) },
+		func() { a.runJoinWorker(0, parts, seed, yield) },
+	)
+	a.runLeftKeys, a.runLeftIDs, a.runRightKeys, a.runRightIDs, a.runYield = nil, nil, nil, nil, nil
 	if yield != nil {
 		yield.Check()
 	}
-	arena.leftRadix.prefixSum(workers, parts)
-	arena.rightRadix.prefixSum(workers, parts)
-	arena.phaseSync.release(sub)
-
-	arena.leftRadix.scatterJoinRange(leftKeys, leftRowIDs, 0, workers, shift, seed)
-	arena.rightRadix.scatterJoinRange(rightKeys, rightRowIDs, 0, workers, shift, seed)
-	arena.phaseSync.await(sub)
-
-	if yield != nil {
-		yield.Check()
-	}
-	arena.nextPart.Store(0)
-	arena.phaseSync.release(sub)
-
-	arena.runJoinWorker(0, parts, seed, yield)
-	arena.phaseSync.await(sub)
-	arena.runLeftKeys = nil
-	arena.runLeftIDs = nil
-	arena.runRightKeys = nil
-	arena.runRightIDs = nil
-	arena.runYield = nil
-	if yield != nil {
-		yield.Check()
-	}
-
-	// Deterministic O(total) merge in ascending partition order (0 allocs warm).
-	total := 0
-	for p := range parts {
-		total += int(arena.partSpans[p].count)
-	}
+	total := hyperTotalSpans(&a.partSpans, parts)
 	if total == 0 {
 		return
 	}
-	arena.LeftOut = hyperGrowSlice(arena.LeftOut, total)
-	arena.RightOut = hyperGrowSlice(arena.RightOut, total)
+	a.LeftOut, a.RightOut = hyperGrowSlice(a.LeftOut, total), hyperGrowSlice(a.RightOut, total)
 	pos := 0
 	for p := range parts {
-		sp := arena.partSpans[p]
-		if sp.count == 0 {
-			continue
+		if sp := a.partSpans[p]; sp.count > 0 {
+			wk := &a.workers[sp.worker]
+			copy(a.LeftOut[pos:], wk.leftOut[sp.start:sp.start+sp.count])
+			pos += copy(a.RightOut[pos:], wk.rightOut[sp.start:sp.start+sp.count])
 		}
-		wk := &arena.workers[sp.worker]
-		s, e := int(sp.start), int(sp.start+sp.count)
-		copy(arena.LeftOut[pos:], wk.leftOut[s:e])
-		copy(arena.RightOut[pos:], wk.rightOut[s:e])
-		pos += int(sp.count)
 	}
 }

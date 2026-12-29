@@ -7,7 +7,6 @@ import (
 	"slices"
 )
 
-// colSortKey is one sort key of a colSort: a column and its direction.
 type colSortKey struct {
 	vec        colVec
 	typ        colType
@@ -15,36 +14,31 @@ type colSortKey struct {
 	nullsFirst bool
 }
 
-// colKeyed is a row beside its packed leading sort keys.
 type colKeyed struct {
 	key uint64
 	row int32
 }
 
-// colSort orders rows by several keys, and rows with equal keys by number. It
-// packs as many leading keys as fit into one integer: a number as its distance
-// from the first value in the key's direction, a string as its rank.
+// colSort orders rows by several keys, and rows with equal keys by number,
+// packing as many leading keys as fit into a single uint64.
 type colSort struct {
-	keys  []colSortKey
-	items []colKeyed
-	spare []colKeyed
-
+	keys   []colSortKey
+	items  []colKeyed
+	spare  []colKeyed
 	packed int     // how many keys the integers hold
 	low    []uint8 // low[k] is the number of bits below key k-1; low[0] is unused
 	ranks  []int64
 	codes  []int64
-	gs     []germanString   // germanString headers for dict ranking
-	rowGS  [][]germanString // per-key germanString headers for unpacked text tie-breaks
-	rowOK  []bool           // whether rowGS[k] holds valid headers for the active range
+	gs     []germanString
+	rowGS  [][]germanString
+	rowOK  []bool
 }
 
 const (
 	colRadixBits = 11
-	// colRadixRows is the fewest rows that pay for counting digits.
 	colRadixRows = 512
 )
 
-// begin starts a sort with n keys, which the caller then fills in.
 func (s *colSort) begin(n int) []colSortKey {
 	s.keys = colGrow(s.keys, n)
 	s.rowOK = colGrow(s.rowOK, n)
@@ -52,11 +46,8 @@ func (s *colSort) begin(n int) []colSortKey {
 	return s.keys
 }
 
-// sort orders the rows 0 to n-1 into s.items.
 func (s *colSort) sort(n int) { s.first(n, n) }
 
-// first is sort for a caller that reads only the first keep items. It may
-// leave rows that sort after them out of s.items.
 func (s *colSort) first(n, keep int) {
 	s.items = colGrow(s.items, n)
 	for i := range s.items {
@@ -123,7 +114,6 @@ func (s *colSort) first(n, keep int) {
 	}
 }
 
-// list takes rows that are sorted by the keys already.
 func (s *colSort) list(rows []int32) {
 	s.items, s.packed = colGrow(s.items, len(rows)), 0
 	for i, row := range rows {
@@ -131,8 +121,6 @@ func (s *colSort) list(rows []int32) {
 	}
 }
 
-// cut drops rows whose leading key bits put them after the first keep rows. The
-// others stay in row order.
 func (s *colSort) cut(width, keep int) {
 	const digitBits = 8
 	shift := max(width-digitBits, 0)
@@ -154,7 +142,6 @@ func (s *colSort) cut(width, keep int) {
 	s.items, s.spare = s.spare[:at], s.items
 }
 
-// radix sorts by the low width bits of the packed keys, a digit at a time.
 func (s *colSort) radix(width int) {
 	var counts [1 << colRadixBits]int32
 	s.spare = colGrow(s.spare, len(s.items))
@@ -180,7 +167,6 @@ func (s *colSort) radix(width int) {
 	}
 }
 
-// pack appends key k to the packed keys if room bits hold it.
 func (s *colSort) pack(k, n, room int) (width int, ok bool) {
 	key := &s.keys[k]
 	v := &key.vec
@@ -218,9 +204,7 @@ func (s *colSort) pack(k, n, room int) (width int, ok bool) {
 	if !some {
 		return 0, true
 	}
-	span := uint64(high) - uint64(low)
-	base := uint64(0) // of the first value that is not NULL
-	null := uint64(0)
+	span, base, null := uint64(high)-uint64(low), uint64(0), uint64(0)
 	if holes {
 		if span == 1<<64-1 {
 			return 0, false
@@ -235,7 +219,6 @@ func (s *colSort) pack(k, n, room int) (width int, ok bool) {
 	if width = bits.Len64(span); width > room {
 		return 0, false
 	}
-	// A shift by all 64 bits leaves nothing, as it should.
 	switch {
 	case holes:
 		for r := range s.items {
@@ -274,8 +257,7 @@ func (s *colSort) prepareTextHeaders(items []colKeyed, from, to int) {
 			continue
 		}
 		v := &key.vec
-		total := len(v.ints)
-		buf := colGrow(s.rowGS[k], total)
+		buf := colGrow(s.rowGS[k], len(v.ints))
 		s.rowGS[k] = buf
 		okAll := true
 		for _, item := range items {
@@ -293,12 +275,8 @@ func (s *colSort) prepareTextHeaders(items []colKeyed, from, to int) {
 	}
 }
 
-// rank puts the rank of each row's string among the strings of v into s.codes.
-// It declines when most rows have a string of their own, which are better
-// compared as they are.
 func (s *colSort) rank(v *colVec, n int) bool {
-	s.ranks = colGrow(s.ranks, len(v.dict))
-	s.gs = colGrow(s.gs, len(v.dict))
+	s.ranks, s.gs = colGrow(s.ranks, len(v.dict)), colGrow(s.gs, len(v.dict))
 	clear(s.ranks)
 	used := s.codes[:0]
 	for r, code := range v.ints[:n] {
@@ -335,7 +313,6 @@ func (s *colSort) rank(v *colVec, n int) bool {
 	return true
 }
 
-// compare orders rows a and b by the keys from to to.
 func (s *colSort) compare(a, b int32, from, to int) int {
 	for k := from; k < to; k++ {
 		key := &s.keys[k]
@@ -355,23 +332,15 @@ func (s *colSort) compare(a, b int32, from, to int) int {
 				continue
 			}
 		}
-		c := 0
+		var c int
 		switch key.typ.kind {
 		case colText:
 			if k < len(s.rowOK) && s.rowOK[k] {
-				rgs := s.rowGS[k]
-				ga, gb := rgs[a], rgs[b]
+				ga, gb := s.rowGS[k][a], s.rowGS[k][b]
 				if ga.length <= germanInlineLimit && gb.length <= germanInlineLimit {
 					c = compareGermanHeader(ga, gb, nil, nil)
-				} else {
-					pa, pb := ga.PrefixUint32BE(), gb.PrefixUint32BE()
-					if pa < pb {
-						c = -1
-					} else if pa > pb {
-						c = 1
-					} else {
-						c = compareGermanHeader(ga, gb, v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
-					}
+				} else if c = cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c == 0 {
+					c = compareGermanHeader(ga, gb, v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
 				}
 			} else {
 				c = bytes.Compare(v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
@@ -391,7 +360,6 @@ func (s *colSort) compare(a, b int32, from, to int) int {
 	return 0
 }
 
-// same reports whether the i-th and j-th rows agree in the first n keys.
 func (s *colSort) same(i, j, n int) bool {
 	a, b := &s.items[i], &s.items[j]
 	if n <= s.packed {
