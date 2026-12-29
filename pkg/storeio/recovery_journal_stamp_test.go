@@ -36,7 +36,7 @@ func TestRecoveryStampedPutEntryRoundTrip(t *testing.T) {
 			t.Fatalf("kind %d: decode: %v", kind, err)
 		}
 		gotStamp, value, ok := got.Entries[1].StampedValue()
-		if !ok || gotStamp != stamp || !bytes.Equal(value, []byte(`{"v":1}`)) {
+		if !ok || gotStamp.Wall != stamp.Wall || gotStamp.Logical != stamp.Logical || !bytes.Equal(value, []byte(`{"v":1}`)) {
 			t.Fatalf("kind %d: stamped entry = %+v %q %v", kind, gotStamp, value, ok)
 		}
 		if _, _, ok := got.Entries[0].StampedValue(); ok {

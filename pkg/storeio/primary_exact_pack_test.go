@@ -408,9 +408,6 @@ func TestPrimaryExactPackSkipsLZ4WithinSingleQuantum(t *testing.T) {
 	if err := encoder.Prepare(1, len(leaf)); err != nil {
 		t.Fatal(err)
 	}
-	// Clear compressed scratch to prove LZ4 is not even invoked when raw fits
-	// inside the minimum physical quantum.
-	encoder.compressed = nil
 	if err := encoder.Append(11, leaf); err != nil {
 		t.Fatal(err)
 	}
@@ -445,8 +442,6 @@ func TestPrimaryExactPackQuantumBoundaryLZ4(t *testing.T) {
 	if err := enc.Prepare(1, exactFitLen+1); err != nil {
 		t.Fatal(err)
 	}
-	savedCompressed := enc.compressed
-	enc.compressed = nil
 	if err := enc.Append(7, exactFitLeaf); err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +454,6 @@ func TestPrimaryExactPackQuantumBoundaryLZ4(t *testing.T) {
 	}
 
 	// One byte over quantum (rawUsed == 4097): must run LZ4 and compress into 1 quantum.
-	enc.compressed = savedCompressed
 	enc.Reset()
 	overLeaf := bytes.Repeat([]byte{'a'}, exactFitLen+1)
 	if err := enc.Append(7, overLeaf); err != nil {

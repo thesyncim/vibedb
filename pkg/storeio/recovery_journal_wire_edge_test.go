@@ -631,7 +631,7 @@ func TestRecoveryJournalLogicalRecordBeforePaddingMayReplay(t *testing.T) {
 		},
 		{
 			name: "atomic-batch", kind: RecoveryRecordKindBatch,
-			logicalLen: RecoveryJournalRecordPrefixSize + int(atomicPlan.bodyLen) +
+			logicalLen: RecoveryJournalRecordPrefixSize + int(atomicPlan.inner.BodyLen()) +
 				RecoveryJournalRecordTrailerSize,
 			append: func(journal *RecoveryJournal) (uint64, error) {
 				return journal.AppendPreparedBatch(2, entries, atomicPlan)
@@ -639,7 +639,7 @@ func TestRecoveryJournalLogicalRecordBeforePaddingMayReplay(t *testing.T) {
 		},
 		{
 			name: "delta-batch", kind: RecoveryRecordKindDeltaBatch,
-			logicalLen: RecoveryJournalRecordPrefixSize + int(deltaPlan.bodyLen) +
+			logicalLen: RecoveryJournalRecordPrefixSize + int(deltaPlan.inner.BodyLen()) +
 				RecoveryJournalRecordTrailerSize,
 			append: func(journal *RecoveryJournal) (uint64, error) {
 				return journal.AppendPreparedDeltaBatch(2, entries, deltaPlan)
@@ -647,7 +647,7 @@ func TestRecoveryJournalLogicalRecordBeforePaddingMayReplay(t *testing.T) {
 		},
 		{
 			name: "conditional-batch", kind: RecoveryRecordKindConditionalBatch,
-			logicalLen: RecoveryJournalRecordPrefixSize + int(conditionalPlan.bodyLen) +
+			logicalLen: RecoveryJournalRecordPrefixSize + int(conditionalPlan.inner.BodyLen()) +
 				RecoveryJournalRecordTrailerSize,
 			append: func(journal *RecoveryJournal) (uint64, error) {
 				return journal.AppendPreparedConditionalBatch(

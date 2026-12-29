@@ -1,444 +1,215 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
-	"fmt"
-	"slices"
+	"io"
+
+	"github.com/thesyncim/vibecodec/storeframe"
 )
 
 const (
-	PageCatalogMaxIndexColumns    = 8
-	PageCatalogMaxLogicalIndexes  = 4096
-	PageCatalogMaxPhysicalIndexes = 64
-	// PageCatalogMaxSkipIndexes bounds the compact min/max summaries carried by
-	// every primary stripe. A small fixed ceiling keeps write amplification and
-	// per-leaf metadata predictable; wider predicates can still use exact
-	// indexes or residual scans.
-	PageCatalogMaxSkipIndexes  = 8
-	PageCatalogMaxSchemaFields = 4096
-	// PageCatalogMaxTinIndexes bounds the versioned full-text definitions
-	// carried beside the exact family. Tin records hold no postings yet;
-	// they persist the declared name and path so a reopen advertises the
-	// same catalog the writer published.
-	PageCatalogMaxTinIndexes = 64
-	// PageCatalogMaxUniqueStrings is the exact sum of every independently
-	// addressable maximum: 4096 exact aliases, 64*8 physical paths, 8 skip
-	// paths, 4096 schema fields, and 64 tin names plus 64 tin paths.
-	PageCatalogMaxUniqueStrings  = 8840
-	PageCatalogMaxStringBytes    = 1<<16 - 1
-	PageCatalogMaxCanonicalBytes = 32 << 20
-	PageCatalogDigestSize        = 16
+	PageCatalogMaxIndexColumns          = storeframe.PageCatalogMaxIndexColumns
+	PageCatalogMaxLogicalIndexes        = storeframe.PageCatalogMaxLogicalIndexes
+	PageCatalogMaxPhysicalIndexes       = storeframe.PageCatalogMaxPhysicalIndexes
+	PageCatalogMaxSkipIndexes           = storeframe.PageCatalogMaxSkipIndexes
+	PageCatalogMaxSchemaFields          = storeframe.PageCatalogMaxSchemaFields
+	PageCatalogMaxTinIndexes            = storeframe.PageCatalogMaxTinIndexes
+	PageCatalogMaxUniqueStrings         = storeframe.PageCatalogMaxUniqueStrings
+	PageCatalogMaxStringBytes           = storeframe.PageCatalogMaxStringBytes
+	PageCatalogMaxCanonicalBytes        = storeframe.PageCatalogMaxCanonicalBytes
+	PageCatalogDigestSize               = storeframe.PageCatalogDigestSize
+	PageCatalogCanonicalHeaderSize      = storeframe.PageCatalogCanonicalHeaderSize
+	PageCatalogSegmentPageSize          = storeframe.PageCatalogSegmentPageSize
+	PageCatalogSegmentPayloadHeaderSize = storeframe.PageCatalogSegmentPayloadHeaderSize
+	PageCatalogSegmentDataCapacity      = storeframe.PageCatalogSegmentDataCapacity
 
-	PageCatalogCanonicalHeaderSize      = 64
-	PageCatalogSegmentPageSize          = uint32(4096)
-	PageCatalogSegmentPayloadHeaderSize = 64
-	PageCatalogSegmentDataCapacity      = int(PageCatalogSegmentPageSize) -
-		PageHeaderSize - PageTrailerSize - PageCatalogSegmentPayloadHeaderSize
-
-	pageCatalogCanonicalVersion = DevelopmentFormatVersion
-	pageCatalogSegmentVersion   = DevelopmentFormatVersion
+	PageCatalogSchemaNull    = storeframe.PageCatalogSchemaNull
+	PageCatalogSchemaBool    = storeframe.PageCatalogSchemaBool
+	PageCatalogSchemaNumber  = storeframe.PageCatalogSchemaNumber
+	PageCatalogSchemaInteger = storeframe.PageCatalogSchemaInteger
+	PageCatalogSchemaString  = storeframe.PageCatalogSchemaString
+	PageCatalogSchemaArray   = storeframe.PageCatalogSchemaArray
+	PageCatalogSchemaObject  = storeframe.PageCatalogSchemaObject
+	PageCatalogSchemaAny     = storeframe.PageCatalogSchemaAny
 )
-
-const (
-	pageCatalogSchemaNull uint16 = 1 << iota
-	pageCatalogSchemaBool
-	pageCatalogSchemaNumber
-	pageCatalogSchemaInteger
-	pageCatalogSchemaString
-	pageCatalogSchemaArray
-	pageCatalogSchemaObject
-)
-
-const (
-	PageCatalogSchemaNull    = pageCatalogSchemaNull
-	PageCatalogSchemaBool    = pageCatalogSchemaBool
-	PageCatalogSchemaNumber  = pageCatalogSchemaNumber
-	PageCatalogSchemaInteger = pageCatalogSchemaInteger
-	PageCatalogSchemaString  = pageCatalogSchemaString
-	PageCatalogSchemaArray   = pageCatalogSchemaArray
-	PageCatalogSchemaObject  = pageCatalogSchemaObject
-	PageCatalogSchemaAny     = pageCatalogSchemaNull | pageCatalogSchemaBool |
-		pageCatalogSchemaNumber | pageCatalogSchemaString |
-		pageCatalogSchemaArray | pageCatalogSchemaObject
-
-	pageCatalogSchemaKnown = PageCatalogSchemaAny | PageCatalogSchemaInteger
-)
-
-const (
-	pageCatalogCanonicalSchema    = uint16(1)
-	pageCatalogCanonicalSkipPaths = uint16(1 << 1)
-	// pageCatalogCanonicalTinIndexes marks a trailing versioned tin
-	// section. Binaries that predate the section reject the flag rather
-	// than misreading the tail as a corrupt exact catalog.
-	pageCatalogCanonicalTinIndexes = uint16(1 << 2)
-	pageCatalogIndexUnique         = byte(1)
-)
-
-// pageCatalogTinEncodingVersion versions the tin record spelling itself:
-// one name string, one path string, and the tokenizer contract that
-// version implies. The decoder accepts exactly this version; a newer
-// writer must bump it and older readers then refuse loudly.
-const pageCatalogTinEncodingVersion = uint16(1)
-
-// pageCatalogTinRecordSize is the fixed record width: name and path string
-// IDs, the record encoding version, and a reserved zero.
-const pageCatalogTinRecordSize = 8
 
 var (
-	pageCatalogCanonicalMagic = [8]byte{'S', 'J', 'C', 'A', 'T', 'C', '0', '0'}
-
 	// ErrPageCatalogDefinition reports caller input that cannot have one
 	// unambiguous durable meaning.
-	ErrPageCatalogDefinition = errors.New("vibedb: invalid Store page catalog definition")
+	ErrPageCatalogDefinition = storeframe.ErrPageCatalogDefinition
 	// ErrPageCatalogCorrupt reports a checksum-valid catalog page or complete
 	// chain that is malformed, non-canonical, out of bounds, or grafted from a
 	// different Store image.
-	ErrPageCatalogCorrupt = errors.New("vibedb: corrupt Store page catalog")
+	ErrPageCatalogCorrupt = storeframe.ErrPageCatalogCorrupt
 )
 
-// PageCatalogIndex is one logical alias and its ordered physical exact-index
-// columns. Several names with identical Paths share one physical definition.
-type PageCatalogIndex struct {
-	Name   string
-	Paths  []string
-	Unique bool
+type (
+	PageCatalogIndex       = storeframe.PageCatalogIndex
+	PageCatalogSchemaField = storeframe.PageCatalogSchemaField
+	PageCatalogSchema      = storeframe.PageCatalogSchema
+	PageCatalogTinIndex    = storeframe.PageCatalogTinIndex
+	PageCatalogDefinition  = storeframe.PageCatalogDefinition
+	CanonicalPageCatalog   = storeframe.CanonicalPageCatalog
+	PageCatalogBounds      = storeframe.PageCatalogBounds
+)
+
+// PageCatalogSegmentHeader identifies one immutable catalog chain page.
+type PageCatalogSegmentHeader struct {
+	StoreID    [16]byte
+	Generation uint64
+	LogicalID  uint64
+	Ordinal    uint16
+	Next       PageRef
 }
 
-// PageCatalogSchemaField is one canonical RFC 6901 schema constraint.
-type PageCatalogSchemaField struct {
-	Path     string
-	Types    uint16
-	Required bool
+// PageCatalogChainPage pairs a physical reference with its exact page image.
+type PageCatalogChainPage struct {
+	Ref  PageRef
+	Page []byte
 }
 
-// PageCatalogSchema is an optional schema. A nil schema means no schema;
-// a non-nil zero value means an explicit SchemaAny root.
-type PageCatalogSchema struct {
-	Root   uint16
-	Fields []PageCatalogSchemaField
+// PageCatalogSegmentView exposes one validated catalog chain page.
+type PageCatalogSegmentView struct {
+	inner storeframe.PageCatalogSegmentView
 }
 
-// PageCatalogTinIndex is one declared full-text definition: its catalog
-// name and the single text path it covers. Tin records carry no postings;
-// the section exists so the catalog round-trips the declaration with a
-// version stamp the future postings format can key off.
-type PageCatalogTinIndex struct {
-	Name string
-	Path string
-}
-
-// PageCatalogDefinition is the complete configuration needed to reopen a
-// Store without caller-supplied index or schema options.
-type PageCatalogDefinition struct {
-	Indexes    []PageCatalogIndex
-	TinIndexes []PageCatalogTinIndex
-	SkipPaths  []string
-	Schema     *PageCatalogSchema
-}
-
-type pageCatalogPhysicalDefinition struct {
-	paths []string
-}
-
-// CanonicalPageCatalog owns immutable canonical bytes and the corresponding
-// value model. The byte image, not Digest, is the durable authority.
-type CanonicalPageCatalog struct {
-	canonical []byte
-	digest    [PageCatalogDigestSize]byte
-	indexes   []PageCatalogIndex
-	tin       []PageCatalogTinIndex
-	physical  []pageCatalogPhysicalDefinition
-	skipPaths []string
-	schema    *PageCatalogSchema
-}
-
-// CanonicalSize returns the exact number of authoritative catalog bytes.
-func (c *CanonicalPageCatalog) CanonicalSize() int {
-	if c == nil {
-		return 0
+func (v PageCatalogSegmentView) Header() PageCatalogSegmentHeader {
+	h := v.inner.Header()
+	return PageCatalogSegmentHeader{
+		StoreID:    h.StoreID,
+		Generation: h.Generation,
+		LogicalID:  h.LogicalID,
+		Ordinal:    h.Ordinal,
+		Next:       fromStoreframePageRef(h.Next),
 	}
-	return len(c.canonical)
+}
+func (v PageCatalogSegmentView) Digest() [PageCatalogDigestSize]byte { return v.inner.Digest() }
+func (v PageCatalogSegmentView) TotalBytes() int                     { return v.inner.TotalBytes() }
+func (v PageCatalogSegmentView) SegmentCount() int                   { return v.inner.SegmentCount() }
+func (v PageCatalogSegmentView) DataOffset() int                     { return v.inner.DataOffset() }
+func (v PageCatalogSegmentView) Data() []byte                        { return v.inner.Data() }
+
+func toStoreframePageRef(r PageRef) storeframe.PageRef {
+	return storeframe.PageRef{
+		Offset:     r.Offset,
+		LogicalID:  r.LogicalID,
+		Generation: r.Generation,
+		Length:     r.Length,
+		Kind:       storeframe.PageKind(r.Kind),
+	}
 }
 
-// Digest returns the truncated SHA-256 fast-reject identity carried by every
-// segment. Readers still reconstruct and validate the exact canonical bytes.
-func (c *CanonicalPageCatalog) Digest() [PageCatalogDigestSize]byte {
-	if c == nil {
-		return [PageCatalogDigestSize]byte{}
+func fromStoreframePageRef(r storeframe.PageRef) PageRef {
+	return PageRef{
+		Offset:     r.Offset,
+		LogicalID:  r.LogicalID,
+		Generation: r.Generation,
+		Length:     r.Length,
+		Kind:       PageKind(r.Kind),
 	}
-	return c.digest
 }
 
-// AppendCanonical appends the authoritative bytes without exposing mutable
-// catalog-owned storage.
-func (c *CanonicalPageCatalog) AppendCanonical(dst []byte) []byte {
-	if c == nil {
-		return dst
+func mapPageCatalogErr(err error) error {
+	if errors.Is(err, storeframe.ErrInvalidWrite) {
+		return errors.Join(ErrInvalidWrite, err)
 	}
-	return append(dst, c.canonical...)
+	return err
 }
 
-// Equal reports exact canonical-byte equality. Digest equality is only a
-// cheap rejection before this comparison.
-func (c *CanonicalPageCatalog) Equal(other *CanonicalPageCatalog) bool {
-	if c == nil || other == nil {
-		return c == other
-	}
-	return c.digest == other.digest && bytes.Equal(c.canonical, other.canonical)
+func BuildCanonicalPageCatalog(definition PageCatalogDefinition) (*CanonicalPageCatalog, error) {
+	cat, err := storeframe.BuildCanonicalPageCatalog(definition)
+	return cat, mapPageCatalogErr(err)
 }
 
-// Definition returns an independent canonical declarative copy.
-func (c *CanonicalPageCatalog) Definition() PageCatalogDefinition {
-	if c == nil {
-		return PageCatalogDefinition{}
+func OpenCanonicalPageCatalog(src []byte) (*CanonicalPageCatalog, error) {
+	cat, err := storeframe.OpenCanonicalPageCatalog(src)
+	return cat, mapPageCatalogErr(err)
+}
+
+func EncodePageCatalogSegment(
+	dst []byte,
+	header PageCatalogSegmentHeader,
+	catalog *CanonicalPageCatalog,
+	bounds PageCatalogBounds,
+) ([]byte, error) {
+	out, err := storeframe.EncodePageCatalogSegment(
+		dst,
+		storeframe.PageCatalogSegmentHeader{
+			StoreID:    header.StoreID,
+			Generation: header.Generation,
+			LogicalID:  header.LogicalID,
+			Ordinal:    header.Ordinal,
+			Next:       toStoreframePageRef(header.Next),
+		},
+		catalog,
+		bounds,
+	)
+	return out, mapPageCatalogErr(err)
+}
+
+func OpenPageCatalogSegment(src []byte, bounds PageCatalogBounds) (PageCatalogSegmentView, error) {
+	v, err := storeframe.OpenPageCatalogSegment(src, bounds)
+	if err != nil {
+		return PageCatalogSegmentView{}, mapPageCatalogErr(err)
 	}
-	out := PageCatalogDefinition{
-		Indexes:    clonePageCatalogIndexes(c.indexes),
-		TinIndexes: clonePageCatalogTinIndexes(c.tin),
-		SkipPaths:  slices.Clone(c.skipPaths),
+	return PageCatalogSegmentView{inner: v}, nil
+}
+
+func OpenPageCatalogChainAt(
+	reader io.ReaderAt,
+	head PageRef,
+	bounds PageCatalogBounds,
+	scratch []byte,
+) (*CanonicalPageCatalog, error) {
+	cat, err := storeframe.OpenPageCatalogChainAt(reader, toStoreframePageRef(head), bounds, scratch)
+	return cat, mapPageCatalogErr(err)
+}
+
+func OpenPageCatalogChain(pages []PageCatalogChainPage, bounds PageCatalogBounds) (*CanonicalPageCatalog, error) {
+	if len(pages) == 0 && bounds == (PageCatalogBounds{}) {
+		return storeframe.OpenCanonicalPageCatalog(nil)
 	}
-	if c.schema != nil {
-		out.Schema = &PageCatalogSchema{
-			Root:   c.schema.Root,
-			Fields: slices.Clone(c.schema.Fields),
+	sfPages := make([]storeframe.PageCatalogChainPage, len(pages))
+	for i, p := range pages {
+		sfPages[i] = storeframe.PageCatalogChainPage{
+			Ref:  toStoreframePageRef(p.Ref),
+			Page: p.Page,
 		}
 	}
-	return out
+	cat, err := storeframe.OpenPageCatalogChain(sfPages, bounds)
+	return cat, mapPageCatalogErr(err)
 }
 
-// PhysicalIndexCount is the number of distinct physical exact-index layouts
-// after alias deduplication.
-func (c *CanonicalPageCatalog) PhysicalIndexCount() int {
-	if c == nil {
-		return 0
-	}
-	return len(c.physical)
-}
-
-// PhysicalIndexes returns independent ordered path vectors in their canonical
-// durable-ID order. Runtime index IDs must be compiled from this order rather
-// than caller alias order, or a zero-option reopen could reinterpret postings.
-func (c *CanonicalPageCatalog) PhysicalIndexes() [][]string {
-	if c == nil {
-		return nil
-	}
-	out := make([][]string, len(c.physical))
-	for i, definition := range c.physical {
-		out[i] = slices.Clone(definition.paths)
-	}
-	return out
-}
-
-// SegmentCount returns the deterministic number of minimum-quantum pages
-// required for this catalog.
-func (c *CanonicalPageCatalog) SegmentCount() int {
-	count, _ := c.SegmentCountFor(PageCatalogSegmentPageSize)
-	return count
-}
-
-// SegmentCountFor returns the deterministic number of allocation-quantum
-// pages required for this catalog. The bool is false for an invalid Store page
-// size. An empty catalog needs zero segments at every valid page size.
-func (c *CanonicalPageCatalog) SegmentCountFor(pageSize uint32) (int, bool) {
-	capacity, ok := pageCatalogSegmentDataCapacity(pageSize)
-	if !ok {
+func pageCatalogSegmentDataCapacity(pageSize uint32) (int, bool) {
+	if !storeframe.ValidPhysicalPageSize(pageSize) {
 		return 0, false
 	}
-	if c == nil || len(c.canonical) == 0 {
-		return 0, true
-	}
-	return (len(c.canonical) + capacity - 1) / capacity, true
+	return int(pageSize) - PageHeaderSize - PageTrailerSize - PageCatalogSegmentPayloadHeaderSize, true
 }
 
-// BuildCanonicalPageCatalog validates, owns, orders, deduplicates, front-codes,
-// and encodes one definition. Caller order and nil versus empty slices do not
-// affect the result.
-func BuildCanonicalPageCatalog(
-	definition PageCatalogDefinition,
-) (*CanonicalPageCatalog, error) {
-	normalized, physical, normalizedTin, err := normalizePageCatalogDefinition(definition)
-	if err != nil {
-		return nil, err
+func pageCatalogSegmentCountFor(total, pageSize uint32) uint16 {
+	capacity, ok := pageCatalogSegmentDataCapacity(pageSize)
+	if !ok || total == 0 {
+		return 0
 	}
-	if len(normalized.Indexes) == 0 && len(normalizedTin) == 0 &&
-		len(normalized.SkipPaths) == 0 && normalized.Schema == nil {
-		return &CanonicalPageCatalog{}, nil
-	}
-	stringsTable, stringIDs, err := pageCatalogStrings(normalized, physical)
-	if err != nil {
-		return nil, err
-	}
-	stringBytes := 0
-	previous := ""
-	for _, value := range stringsTable {
-		prefix := pageCatalogCommonPrefix(previous, value)
-		stringBytes += 4 + len(value) - prefix
-		previous = value
-	}
-	physicalBytes := 0
-	for _, definition := range physical {
-		physicalBytes += 2 + 2*len(definition.paths)
-	}
-	total64 := uint64(PageCatalogCanonicalHeaderSize) +
-		uint64(stringBytes) + uint64(physicalBytes) +
-		uint64(len(normalized.Indexes))*4 +
-		uint64(len(normalized.SkipPaths))*2 +
-		uint64(len(normalizedTin))*pageCatalogTinRecordSize
-	if normalized.Schema != nil {
-		total64 += uint64(len(normalized.Schema.Fields)) * 6
-	}
-	if total64 > PageCatalogMaxCanonicalBytes {
-		return nil, fmt.Errorf(
-			"%w: canonical image has %d bytes, maximum is %d",
-			ErrPageCatalogDefinition, total64, PageCatalogMaxCanonicalBytes,
-		)
-	}
-	canonical := make([]byte, int(total64))
-	copy(canonical[0:8], pageCatalogCanonicalMagic[:])
-	binary.LittleEndian.PutUint32(canonical[8:12], pageCatalogCanonicalVersion)
-	binary.LittleEndian.PutUint16(canonical[12:14], PageCatalogCanonicalHeaderSize)
-	flags := uint16(0)
-	schemaFields := 0
-	schemaRoot := uint16(0)
-	if normalized.Schema != nil {
-		flags |= pageCatalogCanonicalSchema
-		schemaFields = len(normalized.Schema.Fields)
-		schemaRoot = normalized.Schema.Root
-	}
-	if len(normalized.SkipPaths) != 0 {
-		flags |= pageCatalogCanonicalSkipPaths
-	}
-	if len(normalizedTin) != 0 {
-		flags |= pageCatalogCanonicalTinIndexes
-	}
-	binary.LittleEndian.PutUint16(canonical[14:16], flags)
-	binary.LittleEndian.PutUint32(canonical[16:20], uint32(len(canonical)))
-	binary.LittleEndian.PutUint32(canonical[20:24], uint32(len(stringsTable)))
-	binary.LittleEndian.PutUint32(canonical[24:28], uint32(len(physical)))
-	binary.LittleEndian.PutUint32(canonical[28:32], uint32(len(normalized.Indexes)))
-	binary.LittleEndian.PutUint32(canonical[32:36], uint32(schemaFields))
-	binary.LittleEndian.PutUint32(canonical[36:40], uint32(stringBytes))
-	binary.LittleEndian.PutUint32(canonical[40:44], uint32(physicalBytes))
-	binary.LittleEndian.PutUint16(canonical[44:46], schemaRoot)
-	binary.LittleEndian.PutUint32(canonical[46:50], uint32(len(normalized.SkipPaths)))
-	// The tin count and record version occupy formerly reserved header
-	// bytes. Images written before the section exist read back as zero
-	// here; images carrying a section fail a pre-section decoder on its
-	// nonzero reserved bytes before any section math runs.
-	binary.LittleEndian.PutUint32(canonical[50:54], uint32(len(normalizedTin)))
-	if len(normalizedTin) != 0 {
-		binary.LittleEndian.PutUint16(
-			canonical[54:56], pageCatalogTinEncodingVersion,
-		)
-	}
-
-	cursor := PageCatalogCanonicalHeaderSize
-	previous = ""
-	for _, value := range stringsTable {
-		prefix := pageCatalogCommonPrefix(previous, value)
-		suffix := value[prefix:]
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], uint16(prefix))
-		binary.LittleEndian.PutUint16(canonical[cursor+2:cursor+4], uint16(len(suffix)))
-		copy(canonical[cursor+4:], suffix)
-		cursor += 4 + len(suffix)
-		previous = value
-	}
-	lookup := func(s string) uint16 {
-		id, _ := stringIDs.GetString(s)
-		return id
-	}
-	for _, definition := range physical {
-		canonical[cursor] = byte(len(definition.paths))
-		cursor += 2
-		for _, path := range definition.paths {
-			binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(path))
-			cursor += 2
-		}
-	}
-	for _, index := range normalized.Indexes {
-		physicalID := pageCatalogPhysicalIndex(physical, index.Paths)
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(index.Name))
-		canonical[cursor+2] = byte(physicalID)
-		if index.Unique {
-			canonical[cursor+3] = pageCatalogIndexUnique
-		}
-		cursor += 4
-	}
-	for _, path := range normalized.SkipPaths {
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(path))
-		cursor += 2
-	}
-	if normalized.Schema != nil {
-		for _, field := range normalized.Schema.Fields {
-			binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(field.Path))
-			binary.LittleEndian.PutUint16(canonical[cursor+2:cursor+4], field.Types)
-			if field.Required {
-				canonical[cursor+4] = 1
-			}
-			cursor += 6
-		}
-	}
-	for _, tin := range normalizedTin {
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(tin.Name))
-		binary.LittleEndian.PutUint16(canonical[cursor+2:cursor+4], lookup(tin.Path))
-		binary.LittleEndian.PutUint16(
-			canonical[cursor+4:cursor+6], pageCatalogTinEncodingVersion,
-		)
-		cursor += pageCatalogTinRecordSize
-	}
-	if cursor != len(canonical) {
-		panic("page catalog size calculation disagrees with encoder")
-	}
-	return &CanonicalPageCatalog{
-		canonical: canonical,
-		digest:    pageCatalogDigest(canonical),
-		indexes:   normalized.Indexes,
-		tin:       normalizedTin,
-		physical:  physical,
-		skipPaths: normalized.SkipPaths,
-		schema:    normalized.Schema,
-	}, nil
+	return uint16((uint64(total) + uint64(capacity) - 1) / uint64(capacity))
 }
 
-// OpenCanonicalPageCatalog rejects any non-canonical byte spelling, even when
-// it describes the same logical configuration.
-func OpenCanonicalPageCatalog(src []byte) (*CanonicalPageCatalog, error) {
-	if len(src) == 0 {
-		return &CanonicalPageCatalog{}, nil
+func catalogSegmentRef(head PageRef, pageSize uint32, ordinal uint64) PageRef {
+	return PageRef{
+		Offset:     head.Offset + ordinal*uint64(pageSize),
+		LogicalID:  head.LogicalID + ordinal,
+		Generation: head.Generation,
+		Length:     pageSize,
+		Kind:       PageCatalogSegment,
 	}
-	return openOwnedCanonicalPageCatalog(slices.Clone(src))
 }
 
-// openOwnedCanonicalPageCatalog validates and adopts canonical. Callers must
-// not retain another mutable alias. The decoder checks every canonical
-// ordering, identifier, reserved-byte, and section-tiling rule directly, so an
-// already-owned image does not need a second encoded rebuild merely to compare
-// it with itself.
-func openOwnedCanonicalPageCatalog(
-	canonical []byte,
-) (*CanonicalPageCatalog, error) {
-	if len(canonical) == 0 {
-		return &CanonicalPageCatalog{}, nil
+func pageCatalogCommonPrefix(a, b string) int {
+	limit := min(len(a), len(b))
+	n := 0
+	for n < limit && a[n] == b[n] {
+		n++
 	}
-	definition, physical, err := decodeCanonicalPageCatalog(canonical)
-	if err != nil {
-		return nil, err
-	}
-	return &CanonicalPageCatalog{
-		canonical: canonical,
-		digest:    pageCatalogDigest(canonical),
-		indexes:   definition.Indexes,
-		tin:       definition.TinIndexes,
-		physical:  physical,
-		skipPaths: definition.SkipPaths,
-		schema:    definition.Schema,
-	}, nil
-}
-
-func decodeCanonicalPageCatalog(
-	src []byte,
-) (PageCatalogDefinition, []pageCatalogPhysicalDefinition, error) {
-	return decodeCanonicalPageCatalogDefinition(src)
+	return n
 }

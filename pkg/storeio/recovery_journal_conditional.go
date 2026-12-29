@@ -1,50 +1,17 @@
 package storeio
 
-import (
-	"encoding/binary"
-)
-
-// Conditional batch records (kind 4) are the prepare half of a multi-table
-// commit. On the wire they reuse the kind-3 batch envelope and entry grammar —
-// one sequence, one generation, one CRC32C plus complement, sector-padded —
-// with a 32-byte conditional header prefixed to the entry body:
-//
-//	MarkerID    [16]byte
-//	MarkerEpoch uint64
-//	TxnID       uint64
-//
-// The single CRC covers the 32-byte envelope, the conditional header, and every
-// framed entry. This package decodes and surfaces (MarkerID, MarkerEpoch,
-// TxnID, batch); skipping, applying, or failing closed is the durable layer's
-// decision. Torn-tail truncation, strict sequence validation, and recycle
-// behavior are inherited from the ordinary journal manager unchanged.
-//
-// Kind 4 is the authenticated grammar discriminator. The current journal
-// container admits it alongside ordinary atomic and delta records, while its
-// body remains restricted to put, delete, and stamped-put entries.
+import "github.com/thesyncim/vibecodec/vjw1"
 
 func recoveryConditionalHeaderValid(h RecoveryConditionalHeader) bool {
-	return h.MarkerID != ([16]byte{}) && h.MarkerEpoch != 0 && h.TxnID != 0
+	return h.Valid()
 }
 
 func encodeRecoveryConditionalHeader(dst []byte, h RecoveryConditionalHeader) {
-	copy(dst[0:16], h.MarkerID[:])
-	binary.LittleEndian.PutUint64(dst[16:24], h.MarkerEpoch)
-	binary.LittleEndian.PutUint64(dst[24:32], h.TxnID)
+	vjw1.EncodeConditionalHeader(dst, h)
 }
 
 func decodeRecoveryConditionalHeader(src []byte) (RecoveryConditionalHeader, bool) {
-	if len(src) < RecoveryConditionalHeaderSize {
-		return RecoveryConditionalHeader{}, false
-	}
-	var h RecoveryConditionalHeader
-	copy(h.MarkerID[:], src[0:16])
-	h.MarkerEpoch = binary.LittleEndian.Uint64(src[16:24])
-	h.TxnID = binary.LittleEndian.Uint64(src[24:32])
-	if !recoveryConditionalHeaderValid(h) {
-		return RecoveryConditionalHeader{}, false
-	}
-	return h, true
+	return vjw1.DecodeConditionalHeader(src)
 }
 
 func prepareRecoveryConditionalBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
