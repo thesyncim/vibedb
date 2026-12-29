@@ -21,6 +21,17 @@ import (
 
 // --- DDL Execution ----------------------------------------------------------
 
+func (d *database) lookupPartitionParentLocked(parentName string) (*table, error) {
+	parent, ok := d.tables.find(parentName)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
+	}
+	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		return nil, fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+	}
+	return parent, nil
+}
+
 func (d *database) createPartitionChildLockedContextJob(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -38,12 +49,9 @@ func (d *database) createPartitionChildLockedContextJob(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableExists, childName)
 	}
-	parent, ok := d.tables.find(spec.Parent)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, spec.Parent)
-	}
-	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
-		return nil, fmt.Errorf("vibedb: table %q is not a partitioned table", spec.Parent)
+	parent, err := d.lookupPartitionParentLocked(spec.Parent)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkCatalogTableCount(d.tables.len() + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", childName, err)
@@ -51,7 +59,6 @@ func (d *database) createPartitionChildLockedContextJob(
 	pm := parent.meta.Partitioning
 	var desc childPartitionMeta
 	var newChildren []childPartitionMeta
-	var err error
 	if spec.Default {
 		if pm.DefaultChild != "" {
 			return nil, fmt.Errorf("vibedb: partitioned table %q already has default partition %q", spec.Parent, pm.DefaultChild)
@@ -274,12 +281,9 @@ func (d *database) ensureAutoPartitionChildrenLocked(
 func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
 	parentName := alt.Table
 	childName := alt.PartitionChild
-	parent, ok := d.tables.find(parentName)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
-	}
-	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
-		return fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+	parent, err := d.lookupPartitionParentLocked(parentName)
+	if err != nil {
+		return err
 	}
 	child, ok := d.tables.find(childName)
 	if !ok {
@@ -435,12 +439,9 @@ func validateAttachPartitionRowsLocked(
 func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
 	parentName := alt.Table
 	childName := alt.PartitionChild
-	parent, ok := d.tables.find(parentName)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
-	}
-	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
-		return fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+	parent, err := d.lookupPartitionParentLocked(parentName)
+	if err != nil {
+		return err
 	}
 	pm := parent.meta.Partitioning
 	oldChildren := pm.Children
@@ -519,15 +520,12 @@ func (d *database) dropPartitionChildrenBatchedLocked(
 // commits without row-level delete write amplification.
 func (d *database) expirePartitionsLocked(ctx context.Context, alt *sqlast.AlterTableStmt) (int64, error) {
 	parentName := alt.Table
-	parent, ok := d.tables.find(parentName)
-	if !ok {
-		if alt.IfExists {
+	parent, err := d.lookupPartitionParentLocked(parentName)
+	if err != nil {
+		if alt.IfExists && errors.Is(err, ErrTableNotFound) {
 			return 0, nil
 		}
-		return 0, fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
-	}
-	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
-		return 0, fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+		return 0, err
 	}
 	pm := parent.meta.Partitioning
 	cutoffNum, cutoffStr, cutoffIsNum, err := parsePartitionCutoff(alt.ExpireBefore, pm)

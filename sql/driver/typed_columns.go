@@ -620,15 +620,11 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			}
 			return nil, col.syntaxError()
 		}
-		text, clean := val.StringBytes()
-		if !clean {
-			decoded, ok, decErr := val.AppendText(textScratch[:0])
-			if decErr != nil || !ok {
-				releasePooledJSONIndex(poolBuf)
-				scratch.release()
-				return nil, col.syntaxError()
-			}
-			text = decoded
+		text, decErr := col.decodeJSONString(&val, textScratch[:0])
+		if decErr != nil {
+			releasePooledJSONIndex(poolBuf)
+			scratch.release()
+			return nil, decErr
 		}
 		if col.kind == typedTimestamp || col.kind == typedTimestampTZ {
 			if sqlast.IsCanonicalTimestamptzASCII(text) {
@@ -804,13 +800,9 @@ func (col *typedColumn) assignInteger(src []byte, val *vibejson.RawValue, textBu
 		}
 		return strconv.AppendInt(dst, v, 10), true, nil
 	case src[0] == '"':
-		text, clean := val.StringBytes()
-		if !clean {
-			decoded, ok, err := val.AppendText(textBuf)
-			if err != nil || !ok {
-				return nil, false, col.syntaxError()
-			}
-			text = decoded
+		text, err := col.decodeJSONString(val, textBuf)
+		if err != nil {
+			return nil, false, err
 		}
 		v, err := pginput.Integer(byteview.String(text), bits, nil)
 		switch err {
@@ -834,13 +826,9 @@ func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf,
 	}
 	text, isText := src, src[0] == '"'
 	if isText {
-		decoded, clean := val.StringBytes()
-		if !clean {
-			var ok bool
-			var err error
-			if decoded, ok, err = val.AppendText(textBuf); err != nil || !ok {
-				return nil, false, col.syntaxError()
-			}
+		decoded, err := col.decodeJSONString(val, textBuf)
+		if err != nil {
+			return nil, false, err
 		}
 		text = bytes.TrimSpace(decoded)
 	} else if pginput.IsPlainFloat8(src) {

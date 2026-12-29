@@ -98,14 +98,17 @@ func buildPartitionQuerySource(pinned []partitionOverlayPart, hasColumnar bool) 
 	return query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema)
 }
 
-func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []any) (*rows, error) {
-	pm := parent.meta.Partitioning
+func (s *stmt) prunePartitionMeta(pm *tablePartitionMeta, args []any) (matched []string, pruned, total int) {
 	var where *sqlast.Expr
 	if s.tree != nil && s.tree.Select != nil {
 		where = s.tree.Select.Where
 	}
 	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	matched, _, _ := pm.prune(rng)
+	return pm.prune(rng)
+}
+
+func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []any) (*rows, error) {
+	matched, _, _ := s.prunePartitionMeta(parent.meta.Partitioning, args)
 
 	pinned := make([]partitionOverlayPart, 0, len(matched))
 	releaseAll := func() {
@@ -346,13 +349,7 @@ func (s *stmt) explainPartitionPruning(ctx context.Context, args []any) (string,
 		s.conn.db.mu.RUnlock()
 		return "", nil
 	}
-	pm := t.meta.Partitioning
-	var where *sqlast.Expr
-	if s.tree != nil && s.tree.Select != nil {
-		where = s.tree.Select.Where
-	}
-	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	matched, pruned, total := pm.prune(rng)
+	matched, pruned, total := s.prunePartitionMeta(t.meta.Partitioning, args)
 	s.conn.db.mu.RUnlock()
 	return fmt.Sprintf("\n  Partitions Pruned: %d/%d (scanned: %d)", pruned, total, len(matched)), nil
 }

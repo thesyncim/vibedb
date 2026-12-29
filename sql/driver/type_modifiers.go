@@ -85,33 +85,51 @@ func (c *pgCatalogColSnap) atttypmod() int64 {
 	return c.typmod
 }
 
+// decodeJSONString returns the unescaped bytes of a JSON string value, using
+// textBuf as scratch when decoding is required.
+func (col *typedColumn) decodeJSONString(val *vibejson.RawValue, textBuf []byte) ([]byte, error) {
+	text, clean := val.StringBytes()
+	if !clean {
+		decoded, ok, err := val.AppendText(textBuf)
+		if err != nil || !ok {
+			return nil, col.syntaxError()
+		}
+		text = decoded
+	}
+	return text, nil
+}
+
+func (col *typedColumn) assignNonStringText(src, textBuf []byte, truncate func([]byte) ([]byte, error)) ([]byte, bool, error) {
+	text, ok := appendScalarText(textBuf, src)
+	if !ok {
+		return nil, false, nil // the schema check reports an array or object
+	}
+	if truncate != nil {
+		var err error
+		if text, err = truncate(text); err != nil {
+			return nil, false, err
+		}
+	}
+	return text, true, nil
+}
+
 // assignText is PostgreSQL's assignment to VARCHAR(n) or CHAR(n). The common
 // value has at most n bytes and is not decoded.
 func (col *typedColumn) assignText(val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
 	src := val.Src
 	if len(src) != 0 && src[0] != '"' {
-		text, ok := appendScalarText(textBuf, src)
-		if !ok {
-			return nil, false, nil // the schema check reports an array or object
-		}
+		var trunc func([]byte) ([]byte, error)
 		if col.kind != typedText {
-			var err error
-			if text, err = col.cutText(text); err != nil {
-				return nil, false, err
-			}
+			trunc = col.cutText
 		}
-		return text, true, nil
+		return col.assignNonStringText(src, textBuf, trunc)
 	}
 	if len(src)-2 <= col.dim && (col.kind == typedVarchar || len(src) == 2 || src[len(src)-2] != ' ') {
 		return nil, false, nil
 	}
-	text, clean := val.StringBytes()
-	if !clean {
-		decoded, ok, err := val.AppendText(textBuf)
-		if err != nil || !ok {
-			return nil, false, col.syntaxError()
-		}
-		text = decoded
+	text, err := col.decodeJSONString(val, textBuf)
+	if err != nil {
+		return nil, false, err
 	}
 	cut, err := col.cutText(text)
 	return cut, err == nil && len(cut) != len(text), err
@@ -122,22 +140,16 @@ func (col *typedColumn) assignText(val *vibejson.RawValue, textBuf []byte) ([]by
 func (col *typedColumn) assignName(val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
 	src := val.Src
 	if len(src) != 0 && src[0] != '"' {
-		text, ok := appendScalarText(textBuf, src)
-		if !ok {
-			return nil, false, nil
-		}
-		return sqlast.TruncatePGNameBytes(text), true, nil
+		return col.assignNonStringText(src, textBuf, func(b []byte) ([]byte, error) {
+			return sqlast.TruncatePGNameBytes(b), nil
+		})
 	}
 	if len(src)-2 <= sqlast.PGNameMaxBytes {
 		return nil, false, nil
 	}
-	text, clean := val.StringBytes()
-	if !clean {
-		decoded, ok, err := val.AppendText(textBuf)
-		if err != nil || !ok {
-			return nil, false, col.syntaxError()
-		}
-		text = decoded
+	text, err := col.decodeJSONString(val, textBuf)
+	if err != nil {
+		return nil, false, err
 	}
 	cut := sqlast.TruncatePGNameBytes(text)
 	return cut, len(cut) != len(text), nil
@@ -171,13 +183,9 @@ func (col *typedColumn) assignBool(val *vibejson.RawValue, textBuf []byte) ([]by
 	if len(val.Src) == 0 || val.Src[0] != '"' {
 		return nil, false, col.assignmentMismatch(val.Src)
 	}
-	text, clean := val.StringBytes()
-	if !clean {
-		decoded, ok, err := val.AppendText(textBuf)
-		if err != nil || !ok {
-			return nil, false, col.syntaxError()
-		}
-		text = decoded
+	text, err := col.decodeJSONString(val, textBuf)
+	if err != nil {
+		return nil, false, err
 	}
 	v, ok := settings.ParseBool(byteview.String(text))
 	if !ok {
@@ -255,13 +263,9 @@ func (col *typedColumn) cutText(text []byte) ([]byte, error) {
 func (col *typedColumn) assignNumeric(val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
 	src, isText := val.Src, false
 	if len(src) != 0 && src[0] == '"' {
-		text, clean := val.StringBytes()
-		if !clean {
-			decoded, ok, err := val.AppendText(textBuf)
-			if err != nil || !ok {
-				return nil, false, col.syntaxError()
-			}
-			text = decoded
+		text, err := col.decodeJSONString(val, textBuf)
+		if err != nil {
+			return nil, false, err
 		}
 		if ok, err := pginput.Numeric(byteview.String(text), 0, 0, nil); err != nil || !ok {
 			return nil, false, col.syntaxError()
