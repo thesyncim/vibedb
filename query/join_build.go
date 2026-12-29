@@ -280,18 +280,30 @@ func int64ToInt(n int64) int {
 	return int(n)
 }
 
-func matchJoinScalar(v *scalar, cell scalar) bool {
-	if v.kind == cell.kind {
-		switch v.kind {
+const (
+	joinHashTrue  uint64 = 0x9e3779b97f4a7c15
+	joinHashFalse uint64 = 0xbf58476d1ce4e5b9
+)
+
+func matchExactPrimitiveScalar(a, b scalar) (matched, decided bool) {
+	if a.kind == b.kind {
+		switch a.kind {
 		case kindNumber:
-			if v.isInt && cell.isInt {
-				return v.ival == cell.ival
+			if a.isInt && b.isInt {
+				return a.ival == b.ival, true
 			}
 		case kindString:
-			return v.sval == cell.sval
+			return a.sval == b.sval, true
 		case kindBool:
-			return v.bval == cell.bval
+			return a.bval == b.bval, true
 		}
+	}
+	return false, false
+}
+
+func matchJoinScalar(v *scalar, cell scalar) bool {
+	if matched, decided := matchExactPrimitiveScalar(*v, cell); decided {
+		return matched
 	}
 	return compareScalar(*v, cell) == 0
 }
@@ -366,9 +378,9 @@ func hashJoinValue(seed maphash.Seed, cell scalar) uint64 {
 	switch cell.kind {
 	case kindBool:
 		if cell.bval {
-			return 0x9e3779b97f4a7c15
+			return joinHashTrue
 		}
-		return 0xbf58476d1ce4e5b9
+		return joinHashFalse
 	case kindNumber:
 		if cell.isInt {
 			return hashExactJoinInt64(seed, cell.ival)

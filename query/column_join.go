@@ -166,7 +166,10 @@ type colHashSlot struct {
 	head int32
 }
 
-const colHashMiss = math.MaxUint64
+const (
+	colHashMiss = math.MaxUint64
+	colHashMul  = uint64(0x9E3779B97F4A7C15)
+)
 
 func (h *colHash) reset(columns int) {
 	h.keys = colGrow(h.keys, columns)
@@ -252,7 +255,7 @@ func (h *colHash) headOf(key uint64, insert bool) *int32 {
 		return &h.heads[key]
 	}
 	mask := uint64(len(h.slots) - 1)
-	for at := key * 0x9E3779B97F4A7C15 >> h.shift; ; at = (at + 1) & mask {
+	for at := key * colHashMul >> h.shift; ; at = (at + 1) & mask {
 		s := &h.slots[at]
 		if s.head == 0 {
 			if insert {
@@ -262,6 +265,20 @@ func (h *colHash) headOf(key uint64, insert bool) *int32 {
 		}
 		if s.key == key {
 			return &s.head
+		}
+	}
+}
+
+func (h *colHash) lookupOpen(key uint64) int32 {
+	slots := h.slots
+	mask := uint64(len(slots) - 1)
+	for at := key * colHashMul >> h.shift; ; at = (at + 1) & mask {
+		s := &slots[at]
+		if s.head == 0 {
+			return 0
+		}
+		if s.key == key {
+			return s.head
 		}
 	}
 }
@@ -364,9 +381,6 @@ func (k *colKeys) find(h *colHash, n int) int {
 			return found
 		}
 		useBloom := h.bloom.Active()
-		slots := h.slots
-		mask := uint64(len(slots) - 1)
-		shift := h.shift
 		for r := range hits {
 			if nulls != nil && nulls[r&m] {
 				hits[r] = 0
@@ -377,17 +391,7 @@ func (k *colKeys) find(h *colHash, n int) int {
 				hits[r] = 0
 				continue
 			}
-			var hit int32
-			for at := d * 0x9E3779B97F4A7C15 >> shift; ; at = (at + 1) & mask {
-				s := &slots[at]
-				if s.head == 0 {
-					break
-				}
-				if s.key == d {
-					hit = s.head
-					break
-				}
-			}
+			hit := h.lookupOpen(d)
 			hits[r] = hit
 			found += int(colBit(hit != 0))
 		}
@@ -431,25 +435,12 @@ func (k *colKeys) find(h *colHash, n int) int {
 		return found
 	}
 	useBloom := h.bloom.Active()
-	slots := h.slots
-	mask := uint64(len(slots) - 1)
-	shift := h.shift
 	for r, key := range packed {
 		if key == colHashMiss || (useBloom && !h.bloom.MayContainUint64(key)) {
 			hits[r] = 0
 			continue
 		}
-		var hit int32
-		for at := key * 0x9E3779B97F4A7C15 >> shift; ; at = (at + 1) & mask {
-			s := &slots[at]
-			if s.head == 0 {
-				break
-			}
-			if s.key == key {
-				hit = s.head
-				break
-			}
-		}
+		hit := h.lookupOpen(key)
 		hits[r] = hit
 		found += int(colBit(hit != 0))
 	}

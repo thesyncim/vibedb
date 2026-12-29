@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -75,7 +74,7 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 			prepared.singleKeyOK = true
 		}
 		var buf [64]byte
-		data := appendRelationJoinPointer(buf[:0], segments)
+		data := appendJSONPointer(buf[:0], segments)
 		prepared.spec = string(data)
 		compiled, err := vibejson.CompilePointer(prepared.spec)
 		if err != nil {
@@ -85,27 +84,6 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 	}
 	j.paths = append(j.paths, relationJoinPreparedPath{ast: path, path: prepared})
 	return prepared, nil
-}
-
-func appendRelationJoinPointer(dst []byte, segments []sqlast.Segment) []byte {
-	for _, segment := range segments {
-		dst = append(dst, '/')
-		if segment.IsIndex {
-			dst = strconv.AppendInt(dst, int64(segment.Index), 10)
-			continue
-		}
-		for i := 0; i < len(segment.Key); i++ {
-			switch segment.Key[i] {
-			case '~':
-				dst = append(dst, '~', '0')
-			case '/':
-				dst = append(dst, '~', '1')
-			default:
-				dst = append(dst, segment.Key[i])
-			}
-		}
-	}
-	return dst
 }
 
 func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJoinStage) error {
