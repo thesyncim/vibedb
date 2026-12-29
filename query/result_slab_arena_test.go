@@ -40,12 +40,12 @@ func TestResultByteSlabArenaMultiSlabAndOversized(t *testing.T) {
 	saved = append(saved, ownedBig1, ownedBig2)
 	expected = append(expected, bytes.Repeat([]byte("X"), 300<<10), bytes.Repeat([]byte("Y"), 420<<10))
 
-	if len(arena.slabs) < 4 {
-		t.Fatalf("expected multi-slab growth, got %d slabs", len(arena.slabs))
+	if arena.SlabCount() < 4 {
+		t.Fatalf("expected multi-slab growth, got %d slabs", arena.SlabCount())
 	}
-	for i, slab := range arena.slabs {
-		if cap(slab) > byteSlabMaxBytes {
-			t.Fatalf("standard slab %d cap=%d exceeds max=%d", i, cap(slab), byteSlabMaxBytes)
+	for i := range arena.SlabCount() {
+		if cap(arena.Slab(i)) > byteSlabMaxBytes {
+			t.Fatalf("standard slab %d cap=%d exceeds max=%d", i, cap(arena.Slab(i)), byteSlabMaxBytes)
 		}
 	}
 	if arena.largeSlabsLen() != 2 {
@@ -86,7 +86,8 @@ func TestResultByteSlabArenaMultiSlabAndOversized(t *testing.T) {
 	if arena.len() != 0 || arena.cap() != capBefore {
 		t.Fatalf("scrubAndReset len/cap = %d/%d, want 0/%d", arena.len(), arena.cap(), capBefore)
 	}
-	for i, slab := range arena.slabs {
+	for i := range arena.SlabCount() {
+		slab := arena.Slab(i)
 		full := slab[:cap(slab)]
 		for j, b := range full {
 			if b != 0 {
@@ -95,7 +96,7 @@ func TestResultByteSlabArenaMultiSlabAndOversized(t *testing.T) {
 		}
 	}
 	arena.release()
-	if arena.len() != 0 || arena.cap() != 0 || arena.slabs != nil || arena.extra != nil {
+	if arena.len() != 0 || arena.cap() != 0 || arena.SlabCount() != 0 || arena.HasExtra() {
 		t.Fatalf("release retained storage: %+v", arena)
 	}
 }
@@ -149,9 +150,9 @@ func TestResultFileDataSlabParityAndReuse(t *testing.T) {
 		if exec.Result.RowCount != rows {
 			t.Fatalf("run %d RowCount = %d, want %d", run, exec.Result.RowCount, rows)
 		}
-		if len(exec.Result.fileData.slabs) < 2 || exec.Result.fileData.largeSlabsLen() != 1 {
+		if exec.Result.fileData.SlabCount() < 2 || exec.Result.fileData.largeSlabsLen() != 1 {
 			t.Fatalf("run %d expected multi-slab + 1 largeSlab, got slabs=%d largeSlabs=%d",
-				run, len(exec.Result.fileData.slabs), exec.Result.fileData.largeSlabsLen())
+				run, exec.Result.fileData.SlabCount(), exec.Result.fileData.largeSlabsLen())
 		}
 		for i := range rows {
 			got, ok := exec.Result.Columns[1].Cells[i].Text()
@@ -208,9 +209,9 @@ func TestStatementScalarOrderedSlabArenaMultiSlabAndOversized(t *testing.T) {
 			t.Fatalf("run %d RowCount = %d, want %d", run, exec.Result.RowCount, rows)
 		}
 		ord := stmt.scalarStatement().ordered
-		if len(ord.arena.slabs) < 2 || ord.arena.largeSlabsLen() != 1 {
+		if ord.arena.SlabCount() < 2 || ord.arena.largeSlabsLen() != 1 {
 			t.Fatalf("run %d expected multi-slab + 1 largeSlab in ordered.arena, got slabs=%d largeSlabs=%d",
-				run, len(ord.arena.slabs), ord.arena.largeSlabsLen())
+				run, ord.arena.SlabCount(), ord.arena.largeSlabsLen())
 		}
 		for i := range rows {
 			wantID := int64(rows - 1 - i)
@@ -239,9 +240,9 @@ func TestStatementScalarOrderedSlabArenaMultiSlabAndOversized(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(warmStmt.scalarStatement().ordered.arena.slabs) < 2 {
+	if warmStmt.scalarStatement().ordered.arena.SlabCount() < 2 {
 		t.Fatalf("expected multi-slab warm ordered.arena, got %d slabs",
-			len(warmStmt.scalarStatement().ordered.arena.slabs))
+			warmStmt.scalarStatement().ordered.arena.SlabCount())
 	}
 	allocs := alloctest.PerRun(50, func() {
 		if _, err := warmStmt.RunInto(&warmExec, warmSeg, nil); err != nil {

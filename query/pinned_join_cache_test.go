@@ -169,14 +169,13 @@ func TestPinnedDimTableParityAndExactNumbers(t *testing.T) {
 	if matched != wantMatched {
 		t.Fatalf("ProbeInt64Batch matched=%d, want %d", matched, wantMatched)
 	}
-	for _, k := range probeKeys {
+	for i, k := range probeKeys {
 		exp, ok := want[k]
-		row, found := tbl.ProbeInt64(k)
-		if found != ok {
-			t.Fatalf("probe key=%d found=%v, want %v", k, found, ok)
+		if sc.OutFound()[i] != ok {
+			t.Fatalf("probe[%d] key=%d outFound=%v, want %v", i, k, sc.OutFound()[i], ok)
 		}
-		if ok && row != exp[0] {
-			t.Fatalf("probe key=%d row=%d, want %d", k, row, exp[0])
+		if ok && sc.OutRows()[i] != exp[0] {
+			t.Fatalf("probe[%d] key=%d outRow=%d, want %d", i, k, sc.OutRows()[i], exp[0])
 		}
 	}
 
