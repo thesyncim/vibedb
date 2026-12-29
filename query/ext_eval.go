@@ -203,6 +203,36 @@ func (r *statementScalar) isExtOrCustomFunc(name string) bool {
 	return false
 }
 
+func (r *statementScalar) callExtScalarDef(
+	def *ext.ScalarFuncDef,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	argc := len(argIdx)
+	if argc < def.MinArgs || (def.MaxArgs >= 0 && argc > def.MaxArgs) {
+		return statementScalarValue{}, fmt.Errorf("%w: function %s expects %d..%d arguments, got %d", ErrScalarType, def.Name, def.MinArgs, def.MaxArgs, argc)
+	}
+	if def.Strict && r.anyArgNull(argIdx) {
+		return nullScalarValue(), nil
+	}
+	args := r.buildExtArgs(argIdx)
+	if len(args) == 2 {
+		if v, ok := r.tryFastVectorBinary(def.Name, args[0], args[1], arena); ok {
+			return v, nil
+		}
+	}
+	return r.invokeExtResult(def.ReturnKind, args, arena, def.Func.EvalInto)
+}
+
+func (r *statementScalar) anyArgNull(argIdx []int32) bool {
+	for _, idx := range argIdx {
+		if r.values[idx].isNull() {
+			return true
+		}
+	}
+	return false
+}
+
 // evalExtOrCustomFunc dispatches a scalar function call to:
 //  1. An enabled built-in ext.Manager scalar function (0 B/op, 0 allocs/op)
 //  2. A runtime-registered CustomFunc (e.g. TinyGo WASM UDF, 0 B/op, 0 allocs/op)
@@ -220,39 +250,18 @@ func (r *statementScalar) evalExtOrCustomFunc(
 	// 1. Built-in ext.Manager enabled function (lock-free, 0 allocs/op).
 	if extMgr := r.extManager(); extMgr != nil {
 		if def, ok := extMgr.LookupScalar(name); ok {
-			argc := len(argIdx)
-			if argc < def.MinArgs || (def.MaxArgs >= 0 && argc > def.MaxArgs) {
-				return statementScalarValue{}, fmt.Errorf("%w: function %s expects %d..%d arguments, got %d", ErrScalarType, def.Name, def.MinArgs, def.MaxArgs, argc)
-			}
-			if def.Strict {
-				for _, idx := range argIdx {
-					if r.values[idx].isNull() {
-						return nullScalarValue(), nil
-					}
-				}
-			}
-			args := r.buildExtArgs(argIdx)
-			if len(args) == 2 {
-				if v, ok := r.tryFastVectorBinary(name, args[0], args[1], arena); ok {
-					return v, nil
-				}
-			}
-			return r.invokeExtScalar(def.Func, def.ReturnKind, args, arena)
+			return r.callExtScalarDef(def, argIdx, arena)
 		}
 	}
 
 	// 2. Runtime custom function (TinyGo WASM UDF).
 	if cf := r.customFuncProvider(); cf != nil {
 		if fn, ok := cf.LookupCustomFunc(name); ok {
-			if fn.Strict() {
-				for _, idx := range argIdx {
-					if r.values[idx].isNull() {
-						return nullScalarValue(), nil
-					}
-				}
+			if fn.Strict() && r.anyArgNull(argIdx) {
+				return nullScalarValue(), nil
 			}
 			args := r.buildExtArgs(argIdx)
-			return r.invokeCustomScalar(fn, args, arena)
+			return r.invokeExtResult(fn.ReturnKind(), args, arena, fn.EvalScalarInto)
 		}
 	}
 
@@ -261,10 +270,8 @@ func (r *statementScalar) evalExtOrCustomFunc(
 		if len(argIdx) < 1 || len(argIdx) > 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: function immutable_unaccent expects 1..2 arguments, got %d", ErrScalarType, len(argIdx))
 		}
-		for _, idx := range argIdx {
-			if r.values[idx].isNull() {
-				return nullScalarValue(), nil
-			}
+		if r.anyArgNull(argIdx) {
+			return nullScalarValue(), nil
 		}
 		srcArg := scalarValueToExtArg(r.values[argIdx[len(argIdx)-1]])
 		start := len(*arena)
@@ -273,35 +280,21 @@ func (r *statementScalar) evalExtOrCustomFunc(
 	}
 	if isPGCoreExtFallback(name) {
 		if name == "to_char" && len(argIdx) == 2 {
-			first := r.values[argIdx[0]]
-			second := r.values[argIdx[1]]
+			first, second := r.values[argIdx[0]], r.values[argIdx[1]]
 			if first.isNull() || second.isNull() {
 				return nullScalarValue(), nil
 			}
 			if first.value.kind == kindNumber && second.value.kind == kindString {
 				start := len(*arena)
 				var err error
-				*arena, err = appendPGToCharNumber(*arena, first, second.value.sval)
-				if err != nil {
+				if *arena, err = appendPGToCharNumber(*arena, first, second.value.sval); err != nil {
 					return statementScalarValue{}, err
 				}
 				return arenaStringValue(arena, start), nil
 			}
 		}
 		if def, ok := lookupCorePGExtFunc(name); ok {
-			argc := len(argIdx)
-			if argc < def.MinArgs || (def.MaxArgs >= 0 && argc > def.MaxArgs) {
-				return statementScalarValue{}, fmt.Errorf("%w: function %s expects %d..%d arguments, got %d", ErrScalarType, def.Name, def.MinArgs, def.MaxArgs, argc)
-			}
-			if def.Strict {
-				for _, idx := range argIdx {
-					if r.values[idx].isNull() {
-						return nullScalarValue(), nil
-					}
-				}
-			}
-			args := r.buildExtArgs(argIdx)
-			return r.invokeExtScalar(def.Func, def.ReturnKind, args, arena)
+			return r.callExtScalarDef(def, argIdx, arena)
 		}
 	}
 
@@ -530,16 +523,16 @@ func scalarValueToExtArg(v statementScalarValue) ext.Arg {
 	}
 }
 
-func (r *statementScalar) invokeExtScalar(
-	fn ext.ScalarFunc,
+func (r *statementScalar) invokeExtResult(
 	expectedKind ext.Kind,
 	args []ext.Arg,
 	arena *[]byte,
+	eval func(dst []byte, args []ext.Arg) ([]byte, ext.Kind, bool, error),
 ) (statementScalarValue, error) {
 	// Text and UUID results write straight into *arena with zero extra copy.
 	if expectedKind == ext.KindText || expectedKind == ext.KindUUID {
 		start := len(*arena)
-		out, kind, isNull, err := fn.EvalInto(*arena, args)
+		out, kind, isNull, err := eval(*arena, args)
 		if err != nil {
 			*arena = (*arena)[:start]
 			return statementScalarValue{}, err
@@ -553,7 +546,7 @@ func (r *statementScalar) invokeExtScalar(
 	}
 
 	st := r.ensureExtState()
-	out, kind, isNull, err := fn.EvalInto(st.scratch[:0], args)
+	out, kind, isNull, err := eval(st.scratch[:0], args)
 	st.scratch = out
 	if err != nil {
 		return statementScalarValue{}, err
@@ -629,35 +622,6 @@ func (r *statementScalar) tryFastVectorBinaryNeg(
 		return nullScalarValue(), true
 	}
 	return statementScalarValue{value: arenaFloatScalar(arena, d)}, true
-}
-
-func (r *statementScalar) invokeCustomScalar(
-	fn CustomFunc,
-	args []ext.Arg,
-	arena *[]byte,
-) (statementScalarValue, error) {
-	if rk := fn.ReturnKind(); rk == ext.KindText || rk == ext.KindUUID {
-		start := len(*arena)
-		out, kind, isNull, err := fn.EvalScalarInto(*arena, args)
-		if err != nil {
-			*arena = (*arena)[:start]
-			return statementScalarValue{}, err
-		}
-		*arena = out
-		if isNull || kind == ext.KindNull {
-			*arena = (*arena)[:start]
-			return nullScalarValue(), nil
-		}
-		return arenaStringValue(arena, start), nil
-	}
-
-	st := r.ensureExtState()
-	out, kind, isNull, err := fn.EvalScalarInto(st.scratch[:0], args)
-	st.scratch = out
-	if err != nil {
-		return statementScalarValue{}, err
-	}
-	return decodeExtResult(out, kind, isNull, arena)
 }
 
 const extHexDigits = "0123456789abcdef"

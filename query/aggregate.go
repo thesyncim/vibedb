@@ -301,6 +301,68 @@ func (a *aggAcc) number(b *aggregateBudget) (*numberAcc, error) {
 	return a.num, nil
 }
 
+func (a *aggAcc) addBigSum(value scalar, b *aggregateBudget) error {
+	n, err := a.number(b)
+	if err != nil {
+		return err
+	}
+	if err := n.sum.add(value, &a.lease, b); err != nil {
+		return err
+	}
+	n.n++
+	return nil
+}
+
+func (a *aggAcc) tryInlineSum(value scalar) bool {
+	if value.isInt {
+		if a.flags&aggFlagInlineSum == 0 {
+			a.flags |= aggFlagInlineSum
+			a.smallCoeff, a.smallScale = value.ival, 0
+			a.numN++
+			return true
+		}
+		switch {
+		case a.smallScale == 0:
+			if sum, ok := checkedAddInt64(a.smallCoeff, value.ival); ok {
+				a.smallCoeff = sum
+				a.numN++
+				return true
+			}
+		case a.smallScale > 0:
+			if cur, ok := multiplyPow10Int64(a.smallCoeff, a.smallScale); ok {
+				if sum, ok := checkedAddInt64(cur, value.ival); ok {
+					a.smallCoeff, a.smallScale = sum, 0
+					a.numN++
+					return true
+				}
+			}
+		default:
+			if sum, scale, ok := addSmallDecimals(a.smallCoeff, a.smallScale, value.ival, 0); ok {
+				a.smallCoeff, a.smallScale = sum, scale
+				a.numN++
+				return true
+			}
+		}
+		return false
+	}
+	_, _, termCoeff, termScale, termSmall := parseCompactDecimal(value.num)
+	if !termSmall {
+		return false
+	}
+	if a.flags&aggFlagInlineSum == 0 {
+		a.flags |= aggFlagInlineSum
+		a.smallCoeff, a.smallScale = termCoeff, termScale
+		a.numN++
+		return true
+	}
+	if sum, scale, ok := addSmallDecimals(a.smallCoeff, a.smallScale, termCoeff, termScale); ok {
+		a.smallCoeff, a.smallScale = sum, scale
+		a.numN++
+		return true
+	}
+	return false
+}
+
 func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget) error {
 	switch kind {
 	case aggSum, aggAvg:
@@ -308,80 +370,18 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			a.noteScale(numericDisplayScale(value.num))
 		}
 		if a.flags&aggFlagOverflow == 0 {
-			inputNeed := aggregateAccBaseBytes + 8*int64(len(value.num)+32)
-			if err := a.lease.reserve(b, inputNeed); err != nil {
+			if err := a.lease.reserve(b, aggregateAccBaseBytes+8*int64(len(value.num)+32)); err != nil {
 				return err
 			}
-			if value.isInt {
-				if a.flags&aggFlagInlineSum == 0 {
-					a.flags |= aggFlagInlineSum
-					a.smallCoeff = value.ival
-					a.smallScale = 0
-					a.numN++
-					return nil
-				}
-				if a.smallScale == 0 {
-					if sum, sumOK := checkedAddInt64(a.smallCoeff, value.ival); sumOK {
-						a.smallCoeff = sum
-						a.numN++
-						return nil
-					}
-				} else if a.smallScale > 0 {
-					if current, ok := multiplyPow10Int64(a.smallCoeff, a.smallScale); ok {
-						if sum, sumOK := checkedAddInt64(current, value.ival); sumOK {
-							a.smallCoeff = sum
-							a.smallScale = 0
-							a.numN++
-							return nil
-						}
-					}
-				} else if sum, scale, ok := addSmallDecimals(a.smallCoeff, a.smallScale, value.ival, 0); ok {
-					a.smallCoeff = sum
-					a.smallScale = scale
-					a.numN++
-					return nil
-				}
-				var intBuf [24]byte
-				if len(value.num) == 0 {
-					value.num = strconv.AppendInt(intBuf[:0], value.ival, 10)
-				}
-				n, err := a.number(b)
-				if err != nil {
-					return err
-				}
-				if err := n.sum.add(value, &a.lease, b); err != nil {
-					return err
-				}
-				n.n++
+			if a.tryInlineSum(value) {
 				return nil
 			}
-
-			_, _, termCoeff, termScale, termSmall := parseCompactDecimal(value.num)
-			if termSmall {
-				if a.flags&aggFlagInlineSum == 0 {
-					a.flags |= aggFlagInlineSum
-					a.smallCoeff = termCoeff
-					a.smallScale = termScale
-					a.numN++
-					return nil
-				}
-				if sum, scale, ok := addSmallDecimals(a.smallCoeff, a.smallScale, termCoeff, termScale); ok {
-					a.smallCoeff = sum
-					a.smallScale = scale
-					a.numN++
-					return nil
-				}
+			if value.isInt && len(value.num) == 0 {
+				var intBuf [24]byte
+				value.num = strconv.AppendInt(intBuf[:0], value.ival, 10)
 			}
 		}
-		n, err := a.number(b)
-		if err != nil {
-			return err
-		}
-		if err := n.sum.add(value, &a.lease, b); err != nil {
-			return err
-		}
-		n.n++
-		return nil
+		return a.addBigSum(value, b)
 	case aggMin, aggMax:
 		isMax := kind == aggMax
 		if a.flags&aggFlagOverflow == 0 && isCanonicalInlineInt64(value) {

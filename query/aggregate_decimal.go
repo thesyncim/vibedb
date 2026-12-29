@@ -20,28 +20,19 @@ func addSmallDecimals(aCoeff, aScale, bCoeff, bScale int64) (int64, int64, bool)
 		sum, ok := checkedAddInt64(aCoeff, bCoeff)
 		return sum, aScale, ok
 	}
-	if aScale > bScale {
-		diff, ok := checkedSubInt64(aScale, bScale)
-		if !ok || diff > 18 {
-			return 0, 0, false
-		}
-		scaled, ok := multiplyPow10Int64(aCoeff, diff)
-		if !ok {
-			return 0, 0, false
-		}
-		sum, ok := checkedAddInt64(scaled, bCoeff)
-		return sum, bScale, ok
+	if aScale < bScale {
+		aCoeff, aScale, bCoeff, bScale = bCoeff, bScale, aCoeff, aScale
 	}
-	diff, ok := checkedSubInt64(bScale, aScale)
+	diff, ok := checkedSubInt64(aScale, bScale)
 	if !ok || diff > 18 {
 		return 0, 0, false
 	}
-	scaled, ok := multiplyPow10Int64(bCoeff, diff)
+	scaled, ok := multiplyPow10Int64(aCoeff, diff)
 	if !ok {
 		return 0, 0, false
 	}
-	sum, ok := checkedAddInt64(aCoeff, scaled)
-	return sum, aScale, ok
+	sum, ok := checkedAddInt64(scaled, bCoeff)
+	return sum, bScale, ok
 }
 
 func checkedSubInt64(a, b int64) (int64, bool) {
@@ -141,6 +132,10 @@ func (s *decimalSum) add(value scalar, lease *aggregateLease, budget *aggregateB
 	return s.addBigTerm(lease, budget)
 }
 
+func (s *decimalSum) reserveDigits(digits int, lease *aggregateLease, budget *aggregateBudget) error {
+	return lease.reserve(budget, aggregateAccBaseBytes+8*int64(max(s.digits, digits)+96))
+}
+
 func (s *decimalSum) addSum(other *decimalSum, lease *aggregateLease, budget *aggregateBudget) error {
 	if !other.set {
 		return nil
@@ -148,8 +143,7 @@ func (s *decimalSum) addSum(other *decimalSum, lease *aggregateLease, budget *ag
 	if !other.big {
 		return s.addCompact(other.smallCoeff, other.smallScale, other.digits, lease, budget)
 	}
-	need := aggregateAccBaseBytes + 8*int64(max(s.digits, other.digits)+96)
-	if err := lease.reserve(budget, need); err != nil {
+	if err := s.reserveDigits(other.digits, lease, budget); err != nil {
 		return err
 	}
 	if !s.set {
@@ -173,8 +167,7 @@ func (s *decimalSum) addCompact(
 	lease *aggregateLease,
 	budget *aggregateBudget,
 ) error {
-	need := aggregateAccBaseBytes + 8*int64(max(s.digits, digits)+96)
-	if err := lease.reserve(budget, need); err != nil {
+	if err := s.reserveDigits(digits, lease, budget); err != nil {
 		return err
 	}
 	if !s.set {
@@ -249,20 +242,15 @@ func (s *decimalSum) promote() {
 
 func (s *decimalSum) addBigTerm(lease *aggregateLease, budget *aggregateBudget) error {
 	cmp := s.scale.Cmp(&s.termScale)
-	shift := int64(0)
-	switch {
-	case cmp > 0:
-		s.tmp.Sub(&s.scale, &s.termScale)
-		var ok bool
-		shift, ok = boundedBigShift(&s.tmp, budget.limit)
-		if !ok {
-			return budget.budgetError(math.MaxInt64)
+	var shift int64
+	if cmp != 0 {
+		if cmp > 0 {
+			s.tmp.Sub(&s.scale, &s.termScale)
+		} else {
+			s.tmp.Sub(&s.termScale, &s.scale)
 		}
-	case cmp < 0:
-		s.tmp.Sub(&s.termScale, &s.scale)
 		var ok bool
-		shift, ok = boundedBigShift(&s.tmp, budget.limit)
-		if !ok {
+		if shift, ok = boundedBigShift(&s.tmp, budget.limit); !ok {
 			return budget.budgetError(math.MaxInt64)
 		}
 	}

@@ -39,6 +39,23 @@ func (b *aggregateBudget) releasePageGroup(g fileGroup) {
 	}
 }
 
+func (r *groupPageStream) releaseCurrentGroups(g *pageGroups) {
+	for _, group := range g.groups {
+		r.manager.budget.releasePageGroup(group)
+	}
+	clear(g.groups)
+	g.groups = g.groups[:0]
+	clear(g.arena.heads)
+	clear(g.arena.accs)
+	g.arena.rewind()
+}
+
+func (g *pageGroups) encodeOrdinalKey(first uint64) (string, error) {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], first)
+	return g.arena.takeString(buf[:])
+}
+
 // At most fanIn-1 runs live at each level, just as in OrderedPages.
 func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 	fromSlab := g.slab.active() && len(g.slab.descs) > 0
@@ -54,11 +71,7 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 	if _, err := r.manager.writeGroups(g.groups); err != nil {
 		return err
 	}
-	for _, group := range g.groups {
-		r.manager.budget.releasePageGroup(group)
-	}
-	clear(g.groups)
-	g.groups = g.groups[:0]
+	r.releaseCurrentGroups(g)
 	clear(g.scratchScalars)
 	g.scratchScalars = g.scratchScalars[:0]
 	clear(g.scratchAccs)
@@ -67,15 +80,11 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 		b.rollback(b.checkpoint() - g.bytes)
 	}
 	g.bytes = 0
-	clear(g.arena.heads)
-	clear(g.arena.accs)
-	g.arena.rewind()
 	g.index.reset()
 	if fromSlab {
 		g.slab.reset()
 	}
-	batch := r.manager.batch[r.manager.phase]
-	if batch.used == maxSpillFanIn {
+	if batch := r.manager.batch[r.manager.phase]; batch.used == maxSpillFanIn {
 		return batch.promote(&r.manager)
 	}
 	return nil
@@ -140,9 +149,7 @@ func (r *groupPageStream) start(g *pageGroups) error {
 	if err = r.manager.mergeGroups(runs, func(group fileGroup) error {
 		var key string
 		if spilledPhase1 {
-			var buf [8]byte
-			binary.BigEndian.PutUint64(buf[:], group.first)
-			if key, err = g.arena.takeString(buf[:]); err != nil {
+			if key, err = g.encodeOrdinalKey(group.first); err != nil {
 				return err
 			}
 		}
@@ -153,10 +160,8 @@ func (r *groupPageStream) start(g *pageGroups) error {
 		if g.bytes >= r.target || len(r.manager.columns) != 0 && r.manager.budget.used.Load() >= r.manager.budget.limit/2 {
 			if !spilledPhase1 {
 				spilledPhase1 = true
-				var buf [8]byte
 				for i := range g.groups {
-					binary.BigEndian.PutUint64(buf[:], g.groups[i].first)
-					if g.groups[i].key, err = g.arena.takeString(buf[:]); err != nil {
+					if g.groups[i].key, err = g.encodeOrdinalKey(g.groups[i].first); err != nil {
 						return err
 					}
 				}
@@ -207,14 +212,7 @@ func (r *groupPageStream) page(g *pageGroups, n int) ([]fileGroup, error) {
 		r.at = end
 		return groups, nil
 	}
-	for _, group := range g.groups {
-		r.manager.budget.releasePageGroup(group)
-	}
-	clear(g.groups)
-	g.groups = g.groups[:0]
-	clear(g.arena.accs)
-	clear(g.arena.heads)
-	g.arena.rewind()
+	r.releaseCurrentGroups(g)
 	var bytes int64
 	for len(g.groups) < n && r.heap.Len() > 0 && bytes < r.target {
 		c := heap.Pop(r.heap).(*groupCursor)

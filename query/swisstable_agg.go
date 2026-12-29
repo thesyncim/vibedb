@@ -63,14 +63,18 @@ func swissMatchH2Sparse(ctrl *[16]byte, h2 byte) (uint64, uint64) {
 	return m0, m1
 }
 
+// swissPackSWAR packs the high bit of each byte in m0/m1 into a 16-bit lane mask.
+func swissPackSWAR(m0, m1 uint64) uint16 {
+	b0 := ((m0 >> 7) * swissMaskMul) >> 56
+	b1 := ((m1 >> 7) * swissMaskMul) >> 56
+	return uint16(b0 | (b1 << 8))
+}
+
 // swissMatchH2SWAR matches byte h2 across 16 control bytes using borrow-free
 // 64-bit SWAR (exact for all byte values 0x00..0xFF). Bit i of the returned
 // mask is 1 iff ctrl[i] == h2.
 func swissMatchH2SWAR(ctrl *[16]byte, h2 byte) uint16 {
-	m0, m1 := swissMatchH2Sparse(ctrl, h2)
-	b0 := ((m0 >> 7) * swissMaskMul) >> 56
-	b1 := ((m1 >> 7) * swissMaskMul) >> 56
-	return uint16(b0 | (b1 << 8))
+	return swissPackSWAR(swissMatchH2Sparse(ctrl, h2))
 }
 
 // swissMatchEmptySWAR reports empty slots (ctrl[i] == 0x80) across 16 bytes.
@@ -78,9 +82,7 @@ func swissMatchH2SWAR(ctrl *[16]byte, h2 byte) uint16 {
 func swissMatchEmptySWAR(ctrl *[16]byte) uint16 {
 	m0 := binary.LittleEndian.Uint64(ctrl[0:8]) & swissSWARHighs
 	m1 := binary.LittleEndian.Uint64(ctrl[8:16]) & swissSWARHighs
-	b0 := ((m0 >> 7) * swissMaskMul) >> 56
-	b1 := ((m1 >> 7) * swissMaskMul) >> 56
-	return uint16(b0 | (b1 << 8))
+	return swissPackSWAR(m0, m1)
 }
 
 func swissMix64(a, b uint64) uint64 {
@@ -133,27 +135,114 @@ func swissGroupCountForCapHint(capHint int) int {
 	return groups
 }
 
-// SwissInt64Agg is a 100% pointer-free (noscan) 16-way SwissTable for
-// high-cardinality int64 GROUP BY and DISTINCT aggregation at 87.5% max load.
-// Every backing slice contains only primitive values, so the Go GC never scans
-// the table even at hundreds of thousands of groups.
-type SwissInt64Agg struct {
+// swissAggBase holds the pointer-free control bytes, aggregate slabs, and NULL
+// group shared by SwissInt64Agg and SwissBytesAgg.
+type swissAggBase struct {
 	ctrl      []byte // len = cap + 16 (mirror tail)
-	keys      []int64
 	counts    []uint64
 	valCounts []uint64 // lazily allocated only when Nullable APIs are used
 	sums      []int64
 	mins      []int64
 	maxs      []int64
 
-	cap         int
-	groupMask   uint64
+	cap       int
+	groupMask uint64
+	maxLoad   int
+	seed      uint64
+	hasNull   bool
+	nullAgg   SwissAgg
+	trackMM   bool
+}
+
+func (b *swissAggBase) allocCtrl(groups int) int {
+	c := groups * swissGroupWidth
+	ctrl := make([]byte, c+swissGroupWidth)
+	fillSwissCtrlEmpty(ctrl)
+	b.ctrl = ctrl
+	b.cap = c
+	b.groupMask = uint64(groups - 1)
+	b.maxLoad = (c * swissMaxLoadNum) / swissMaxLoadDen
+	return c
+}
+
+func (b *swissAggBase) setCtrl(idx int, h2 byte) {
+	b.ctrl[idx] = h2
+	if idx < swissGroupWidth {
+		b.ctrl[b.cap+idx] = h2
+	}
+}
+
+func (b *swissAggBase) insertEmpty(h uint64) int {
+	h2 := byte(h & 0x7f)
+	g := (h >> 7) & b.groupMask
+	for step := uint64(1); ; step++ {
+		base := int(g * swissGroupWidth)
+		if lane, ok := swissFirstEmpty((*[16]byte)(b.ctrl[base:])); ok {
+			idx := base + lane
+			b.setCtrl(idx, h2)
+			return idx
+		}
+		g = (g + step) & b.groupMask
+	}
+}
+
+// SetSeed configures the hash seed. Must be called when empty.
+func (b *swissAggBase) SetSeed(seed uint64) { b.seed = seed }
+
+// LookupNull returns the NULL group's aggregate and whether any NULL key was seen.
+func (b *swissAggBase) LookupNull() (SwissAgg, bool) {
+	if !b.hasNull {
+		return SwissAgg{}, false
+	}
+	return b.nullAgg, true
+}
+
+func (b *swissAggBase) resetBase() {
+	fillSwissCtrlEmpty(b.ctrl)
+	b.hasNull = false
+	b.nullAgg = SwissAgg{}
+}
+
+func (b *swissAggBase) aggAt(idx, vcLen int) SwissAgg {
+	a := SwissAgg{Count: b.counts[idx], ValCount: b.counts[idx], Sum: b.sums[idx]}
+	if len(b.valCounts) == vcLen {
+		a.ValCount = b.valCounts[idx]
+	}
+	if b.trackMM && a.ValCount > 0 {
+		a.Min, a.Max = b.mins[idx], b.maxs[idx]
+	}
+	return a
+}
+
+func (b *swissAggBase) updateVal(idx, vcLen int, val int64) {
+	b.counts[idx]++
+	hasVC := len(b.valCounts) == vcLen
+	if hasVC && b.valCounts[idx] == 0 {
+		b.sums[idx] = val
+		if b.trackMM {
+			b.mins[idx], b.maxs[idx] = val, val
+		}
+		b.valCounts[idx] = 1
+		return
+	}
+	if hasVC {
+		b.valCounts[idx]++
+	}
+	b.sums[idx] += val
+	if b.trackMM {
+		b.mins[idx] = min(b.mins[idx], val)
+		b.maxs[idx] = max(b.maxs[idx], val)
+	}
+}
+
+// SwissInt64Agg is a 100% pointer-free (noscan) 16-way SwissTable for
+// high-cardinality int64 GROUP BY and DISTINCT aggregation at 87.5% max load.
+// Every backing slice contains only primitive values, so the Go GC never scans
+// the table even at hundreds of thousands of groups.
+type SwissInt64Agg struct {
+	swissAggBase
+	keys        []int64
 	len         int
-	maxLoad     int
-	seed        uint64
-	hasNull     bool
-	nullAgg     SwissAgg
-	trackMM     bool
 	hyperArena  *HyperAggArena
 	hyperGroups []HyperAggGroup
 	hyperMode   bool
@@ -163,38 +252,24 @@ type SwissInt64Agg struct {
 // capHint distinct groups without rehashing. If trackMinMax is false, mins and
 // maxs slabs are not allocated to minimize memory usage.
 func NewSwissInt64Agg(capHint int, trackMinMax bool) *SwissInt64Agg {
-	t := &SwissInt64Agg{
-		seed:    swissDefaultSeed,
-		trackMM: trackMinMax,
-	}
+	t := &SwissInt64Agg{swissAggBase: swissAggBase{seed: swissDefaultSeed, trackMM: trackMinMax}}
 	t.alloc(swissGroupCountForCapHint(capHint))
 	return t
 }
 
 func (t *SwissInt64Agg) alloc(groups int) {
-	c := groups * swissGroupWidth
-	ctrl := make([]byte, c+swissGroupWidth)
-	fillSwissCtrlEmpty(ctrl)
-	t.ctrl = ctrl
+	c := t.allocCtrl(groups)
 	t.keys = make([]int64, c)
 	t.counts = make([]uint64, c)
 	t.sums = make([]int64, c)
 	if t.trackMM {
-		t.mins = make([]int64, c)
-		t.maxs = make([]int64, c)
+		t.mins, t.maxs = make([]int64, c), make([]int64, c)
 	} else {
-		t.mins = nil
-		t.maxs = nil
+		t.mins, t.maxs = nil, nil
 	}
 	t.valCounts = nil
-	t.cap = c
-	t.groupMask = uint64(groups - 1)
 	t.len = 0
-	t.maxLoad = (c * swissMaxLoadNum) / swissMaxLoadDen
 }
-
-// SetSeed configures the hash seed. Must be called when empty.
-func (t *SwissInt64Agg) SetSeed(seed uint64) { t.seed = seed }
 
 // Len returns the number of distinct groups (including the NULL group if seen).
 func (t *SwissInt64Agg) Len() int {
@@ -210,17 +285,13 @@ func (t *SwissInt64Agg) Len() int {
 
 // BytesUsed returns the total backing slice memory in bytes (0 Go pointers).
 func (t *SwissInt64Agg) BytesUsed() int {
-	n := len(t.ctrl) + len(t.keys)*8 + len(t.counts)*8 + len(t.sums)*8 +
-		len(t.mins)*8 + len(t.maxs)*8 + len(t.valCounts)*8
-	return n
+	return len(t.ctrl) + (len(t.keys)+len(t.counts)+len(t.sums)+len(t.mins)+len(t.maxs)+len(t.valCounts))*8
 }
 
 // Reset clears all groups while retaining every backing slab for zero-alloc reuse.
 func (t *SwissInt64Agg) Reset() {
-	fillSwissCtrlEmpty(t.ctrl)
+	t.resetBase()
 	t.len = 0
-	t.hasNull = false
-	t.nullAgg = SwissAgg{}
 	t.hyperGroups = t.hyperGroups[:0]
 	t.hyperMode = false
 }
@@ -244,52 +315,19 @@ func (t *SwissInt64Agg) flushHyper() {
 	if len(groups) == 0 {
 		return
 	}
-	needGroups := swissGroupCountForCapHint(len(groups))
-	if t.cap/swissGroupWidth < needGroups {
-		t.alloc(needGroups)
+	if need := swissGroupCountForCapHint(len(groups)); t.cap/swissGroupWidth < need {
+		t.alloc(need)
 	} else {
 		fillSwissCtrlEmpty(t.ctrl)
 		t.len = 0
 	}
-	ctrl := t.ctrl
-	keys := t.keys
-	counts := t.counts
-	sums := t.sums
-	mins := t.mins
-	maxs := t.maxs
-	gMask := t.groupMask
-	cCap := t.cap
-	trackMM := t.trackMM
-	seed := t.seed
-
-	for i := range groups {
-		gr := groups[i]
-		h := swissHashInt64(gr.Key, seed)
-		h2 := byte(h & 0x7f)
-		g := (h >> 7) & gMask
-		step := uint64(1)
-		for {
-			base := int(g * swissGroupWidth)
-			grp := (*[16]byte)(ctrl[base:])
-			if lane, ok := swissFirstEmpty(grp); ok {
-				idx := base + lane
-				ctrl[idx] = h2
-				if idx < swissGroupWidth {
-					ctrl[cCap+idx] = h2
-				}
-				keys[idx] = gr.Key
-				counts[idx] = gr.Count
-				sums[idx] = gr.Sum
-				if trackMM {
-					mins[idx] = gr.Min
-					maxs[idx] = gr.Max
-				}
-				t.len++
-				break
-			}
-			g = (g + step) & gMask
-			step++
+	for _, gr := range groups {
+		idx := t.insertEmpty(swissHashInt64(gr.Key, t.seed))
+		t.keys[idx], t.counts[idx], t.sums[idx] = gr.Key, gr.Count, gr.Sum
+		if t.trackMM {
+			t.mins[idx], t.maxs[idx] = gr.Min, gr.Max
 		}
+		t.len++
 	}
 	t.hyperGroups = t.hyperGroups[:0]
 }
@@ -299,7 +337,7 @@ func (t *SwissInt64Agg) ensureValCounts() {
 		return
 	}
 	vc := make([]uint64, t.cap)
-	for i := 0; i < t.cap; i++ {
+	for i := range t.cap {
 		if t.ctrl[i] != swissCtrlEmpty {
 			vc[i] = t.counts[i]
 		}
@@ -308,57 +346,26 @@ func (t *SwissInt64Agg) ensureValCounts() {
 }
 
 func (t *SwissInt64Agg) grow() {
-	oldCtrl := t.ctrl
-	oldKeys := t.keys
-	oldCounts := t.counts
-	oldValCounts := t.valCounts
-	oldSums := t.sums
-	oldMins := t.mins
-	oldMaxs := t.maxs
-	oldCap := t.cap
-
-	newGroups := (oldCap / swissGroupWidth) * 2
-	if newGroups == 0 {
-		newGroups = 1
-	}
-	hadVC := len(oldValCounts) == oldCap
-	t.alloc(newGroups)
+	oldCtrl, oldKeys, oldCounts, oldVC := t.ctrl, t.keys, t.counts, t.valCounts
+	oldSums, oldMins, oldMaxs, oldCap := t.sums, t.mins, t.maxs, t.cap
+	hadVC := len(oldVC) == oldCap
+	t.alloc(max((oldCap/swissGroupWidth)*2, 1))
 	if hadVC {
 		t.valCounts = make([]uint64, t.cap)
 	}
-	for i := 0; i < oldCap; i++ {
+	for i := range oldCap {
 		if oldCtrl[i] == swissCtrlEmpty {
 			continue
 		}
-		k := oldKeys[i]
-		h := swissHashInt64(k, t.seed)
-		h2 := byte(h & 0x7f)
-		g := (h >> 7) & t.groupMask
-		step := uint64(1)
-		for {
-			grp := (*[16]byte)(t.ctrl[g*swissGroupWidth:])
-			if lane, ok := swissFirstEmpty(grp); ok {
-				idx := int(g*swissGroupWidth) + lane
-				t.ctrl[idx] = h2
-				if idx < swissGroupWidth {
-					t.ctrl[t.cap+idx] = h2
-				}
-				t.keys[idx] = k
-				t.counts[idx] = oldCounts[i]
-				t.sums[idx] = oldSums[i]
-				if t.trackMM {
-					t.mins[idx] = oldMins[i]
-					t.maxs[idx] = oldMaxs[i]
-				}
-				if hadVC {
-					t.valCounts[idx] = oldValCounts[i]
-				}
-				t.len++
-				break
-			}
-			g = (g + step) & t.groupMask
-			step++
+		idx := t.insertEmpty(swissHashInt64(oldKeys[i], t.seed))
+		t.keys[idx], t.counts[idx], t.sums[idx] = oldKeys[i], oldCounts[i], oldSums[i]
+		if t.trackMM {
+			t.mins[idx], t.maxs[idx] = oldMins[i], oldMaxs[i]
 		}
+		if hadVC {
+			t.valCounts[idx] = oldVC[i]
+		}
+		t.len++
 	}
 }
 
@@ -425,11 +432,7 @@ func (t *SwissInt64Agg) findOrInsertSlot(k int64) (idx int, inserted bool) {
 		t.grow()
 		return t.findOrInsertSlot(k)
 	}
-	h2 := byte(h & 0x7f)
-	t.ctrl[empty] = h2
-	if empty < swissGroupWidth {
-		t.ctrl[t.cap+empty] = h2
-	}
+	t.setCtrl(empty, byte(h&0x7f))
 	t.keys[empty] = k
 	t.len++
 	return empty, true
@@ -439,75 +442,34 @@ func (t *SwissInt64Agg) findOrInsertSlot(k int64) (idx int, inserted bool) {
 // its row count. Returns true if key created a new group.
 func (t *SwissInt64Agg) AddInt64Key(key int64) bool {
 	idx, inserted := t.findOrInsertSlot(key)
-	if inserted {
-		t.counts[idx] = 1
-		t.sums[idx] = 0
-		if t.trackMM {
-			t.mins[idx] = 0
-			t.maxs[idx] = 0
-		}
-		if len(t.valCounts) == t.cap {
-			t.valCounts[idx] = 0
-		}
-		return true
+	if !inserted {
+		t.counts[idx]++
+		return false
 	}
-	t.counts[idx]++
-	return false
+	t.counts[idx], t.sums[idx] = 1, 0
+	if t.trackMM {
+		t.mins[idx], t.maxs[idx] = 0, 0
+	}
+	if len(t.valCounts) == t.cap {
+		t.valCounts[idx] = 0
+	}
+	return true
 }
 
 // AddInt64 inserts or updates one non-NULL (key, val) observation.
 func (t *SwissInt64Agg) AddInt64(key, val int64) {
 	idx, inserted := t.findOrInsertSlot(key)
-	if inserted {
-		t.counts[idx] = 1
-		t.sums[idx] = val
-		if t.trackMM {
-			t.mins[idx] = val
-			t.maxs[idx] = val
-		}
-		if len(t.valCounts) == t.cap {
-			t.valCounts[idx] = 1
-		}
+	if !inserted {
+		t.updateVal(idx, t.cap, val)
 		return
 	}
-	t.counts[idx]++
-	if len(t.valCounts) == t.cap {
-		if t.valCounts[idx] == 0 {
-			t.sums[idx] = val
-			if t.trackMM {
-				t.mins[idx] = val
-				t.maxs[idx] = val
-			}
-			t.valCounts[idx] = 1
-			return
-		}
-		t.valCounts[idx]++
-	}
-	t.sums[idx] += val
+	t.counts[idx], t.sums[idx] = 1, val
 	if t.trackMM {
-		if val < t.mins[idx] {
-			t.mins[idx] = val
-		}
-		if val > t.maxs[idx] {
-			t.maxs[idx] = val
-		}
-	}
-}
-
-func (t *SwissInt64Agg) aggAt(idx int) SwissAgg {
-	a := SwissAgg{
-		Count:    t.counts[idx],
-		ValCount: t.counts[idx],
-		Sum:      t.sums[idx],
+		t.mins[idx], t.maxs[idx] = val, val
 	}
 	if len(t.valCounts) == t.cap {
-		a.ValCount = t.valCounts[idx]
+		t.valCounts[idx] = 1
 	}
-	if t.trackMM && a.ValCount > 0 {
-		a.Min = t.mins[idx]
-		a.Max = t.maxs[idx]
-	}
-	return a
 }
 
 // LookupInt64 returns the aggregate for key and whether key exists.
@@ -525,38 +487,24 @@ func (t *SwissInt64Agg) LookupInt64(key int64) (SwissAgg, bool) {
 	if !found {
 		return SwissAgg{}, false
 	}
-	return t.aggAt(cand), true
-}
-
-// LookupNull returns the NULL group's aggregate and whether any NULL key was seen.
-func (t *SwissInt64Agg) LookupNull() (SwissAgg, bool) {
-	if !t.hasNull {
-		return SwissAgg{}, false
-	}
-	return t.nullAgg, true
+	return t.aggAt(cand, t.cap), true
 }
 
 // ForEachInt64 visits every non-NULL group.
 func (t *SwissInt64Agg) ForEachInt64(fn func(key int64, agg SwissAgg)) {
 	if t.hyperMode {
-		for i := range t.hyperGroups {
-			gr := t.hyperGroups[i]
-			a := SwissAgg{
-				Count:    gr.Count,
-				ValCount: gr.Count,
-				Sum:      gr.Sum,
-			}
+		for _, gr := range t.hyperGroups {
+			a := SwissAgg{Count: gr.Count, ValCount: gr.Count, Sum: gr.Sum}
 			if t.trackMM && gr.Count > 0 {
-				a.Min = gr.Min
-				a.Max = gr.Max
+				a.Min, a.Max = gr.Min, gr.Max
 			}
 			fn(gr.Key, a)
 		}
 		return
 	}
-	for i := 0; i < t.cap; i++ {
+	for i := range t.cap {
 		if t.ctrl[i] != swissCtrlEmpty {
-			fn(t.keys[i], t.aggAt(i))
+			fn(t.keys[i], t.aggAt(i, t.cap))
 		}
 	}
 }

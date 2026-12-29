@@ -464,37 +464,28 @@ func (s *noscanGroupSlab) retainedBytes() uint64 {
 		uint64(cap(s.overflow)+cap(s.overflowFree))*uint64(wordBytes)
 }
 
-func (s *noscanGroupSlab) reset() {
+func (s *noscanGroupSlab) resetWith(pool bool) {
 	s.index.reset()
-	s.descs = s.descs[:0]
-	s.keyData = s.keyData[:0]
-	s.valData = s.valData[:0]
-	s.accs = s.accs[:0]
-	s.order = s.order[:0]
-	for i, n := range s.overflow {
-		s.overflow[i] = nil
-		if n != nil && len(s.overflowFree) < 16 && cap(n.owned) <= 128 && n.sum.fitsPagePool() && n.average.fitsPagePool() {
-			n.reset()
-			s.overflowFree = append(s.overflowFree, n)
+	s.descs, s.keyData, s.valData, s.accs, s.order = s.descs[:0], s.keyData[:0], s.valData[:0], s.accs[:0], s.order[:0]
+	if pool {
+		clear(s.overflow[:cap(s.overflow)])
+		clear(s.overflowFree[:cap(s.overflowFree)])
+		s.overflowFree = s.overflowFree[:0]
+	} else {
+		for i, n := range s.overflow {
+			s.overflow[i] = nil
+			if n != nil && len(s.overflowFree) < 16 && cap(n.owned) <= 128 && n.sum.fitsPagePool() && n.average.fitsPagePool() {
+				n.reset()
+				s.overflowFree = append(s.overflowFree, n)
+			}
 		}
 	}
 	s.overflow = s.overflow[:0]
 	s.configured = false
 }
 
-func (s *noscanGroupSlab) resetForPool() {
-	s.index.reset()
-	s.descs = s.descs[:0]
-	s.keyData = s.keyData[:0]
-	s.valData = s.valData[:0]
-	s.accs = s.accs[:0]
-	s.order = s.order[:0]
-	clear(s.overflow[:cap(s.overflow)])
-	s.overflow = s.overflow[:0]
-	clear(s.overflowFree[:cap(s.overflowFree)])
-	s.overflowFree = s.overflowFree[:0]
-	s.configured = false
-}
+func (s *noscanGroupSlab) reset()        { s.resetWith(false) }
+func (s *noscanGroupSlab) resetForPool() { s.resetWith(true) }
 
 func (s *noscanGroupSlab) loadAccs(id int, dst []aggAcc) {
 	base := id * s.accStride
@@ -634,24 +625,12 @@ func (g *pageGroups) materializeRange(start, end int, useOrder bool) {
 	totalScalars := count * scCount
 	totalAccs := count * accStride
 
-	if cap(g.groups) < count {
-		g.groups = make([]fileGroup, count)
-	} else {
-		g.groups = g.groups[:count]
-	}
+	g.groups = resize(g.groups, count)
 	if totalScalars > 0 {
-		if cap(g.scratchScalars) < totalScalars {
-			g.scratchScalars = make([]scalar, totalScalars)
-		} else {
-			g.scratchScalars = g.scratchScalars[:totalScalars]
-		}
+		g.scratchScalars = resize(g.scratchScalars, totalScalars)
 	}
 	if totalAccs > 0 {
-		if cap(g.scratchAccs) < totalAccs {
-			g.scratchAccs = make([]aggAcc, totalAccs)
-		} else {
-			g.scratchAccs = g.scratchAccs[:totalAccs]
-		}
+		g.scratchAccs = resize(g.scratchAccs, totalAccs)
 	}
 	for i := range count {
 		id := start + i
@@ -704,11 +683,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 	g.slab.offHeap = true
 	g.slab.configure(len(p.groupCols), accStride)
 	if accStride > 0 {
-		if cap(g.scratchAccs) < accStride {
-			g.scratchAccs = make([]aggAcc, accStride)
-		} else {
-			g.scratchAccs = g.scratchAccs[:accStride]
-		}
+		g.scratchAccs = resize(g.scratchAccs, accStride)
 	}
 	fixed, copies := p.heapGroupFixedBytes(1), int64(2)
 	if !p.hasAggregate {

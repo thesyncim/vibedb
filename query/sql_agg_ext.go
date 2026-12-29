@@ -263,13 +263,16 @@ func relationOutputNames(ref *sqlast.TableRef) []string {
 }
 
 func extAggNullsFirst(desc bool, nulls sqlast.WindowNullOrder) bool {
-	if nulls == sqlast.WindowNullsFirst {
-		return true
-	}
-	if nulls == sqlast.WindowNullsLast {
-		return false
+	if nulls == sqlast.WindowNullsFirst || nulls == sqlast.WindowNullsLast {
+		return nulls == sqlast.WindowNullsFirst
 	}
 	return desc
+}
+
+func appendExtAggInputCol(inputTree *sqlast.SelectStmt, col sqlast.ResultColumn) int {
+	idx := len(inputTree.Columns)
+	inputTree.Columns = append(inputTree.Columns, col)
+	return idx
 }
 
 func extAggColumnHeader(col *sqlast.ResultColumn, idx int) string {
@@ -318,14 +321,9 @@ func tryBuildExtAggWholeRowJSON(
 	spec.wholeRowNames.Reset()
 	for k, nm := range outNames {
 		spec.wholeRowNames.Append(byteview.Bytes(nm))
-		spec.wholeRowCols[k] = len(inputTree.Columns)
-		inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{
-			Path: &sqlast.PathExpr{
-				Source:   aggPath.Source,
-				Segments: []sqlast.Segment{{Key: nm}},
-				Pos:      aggPath.Pos,
-			},
-			Pos: aggPath.Pos,
+		spec.wholeRowCols[k] = appendExtAggInputCol(inputTree, sqlast.ResultColumn{
+			Path: &sqlast.PathExpr{Source: aggPath.Source, Segments: []sqlast.Segment{{Key: nm}}, Pos: aggPath.Pos},
+			Pos:  aggPath.Pos,
 		})
 	}
 	return true
@@ -337,24 +335,17 @@ func appendExtAggOrderCols(
 	spec *extAggColumnSpec,
 ) {
 	for _, oterm := range aggOrder {
-		oColIdx := len(inputTree.Columns)
-		if oterm.Scalar != nil {
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Scalar: oterm.Scalar, Pos: oterm.Pos})
-		} else if oterm.Path != nil {
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: oterm.Path, Pos: oterm.Pos})
-		} else {
+		if oterm.Scalar == nil && oterm.Path == nil {
 			continue
 		}
+		oColIdx := appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: oterm.Scalar, Path: oterm.Path, Pos: oterm.Pos})
 		spec.orderCols = append(spec.orderCols, extAggOrderSpec{
-			colIdx:     oColIdx,
-			desc:       oterm.Desc,
-			nullsFirst: extAggNullsFirst(oterm.Desc, oterm.Nulls),
+			colIdx: oColIdx, desc: oterm.Desc, nullsFirst: extAggNullsFirst(oterm.Desc, oterm.Nulls),
 		})
 	}
 }
 
 func appendExtAggFilterCol(inputTree *sqlast.SelectStmt, col *sqlast.ResultColumn) int {
-	filterCol := len(inputTree.Columns)
 	caseExpr := &sqlast.ScalarExpr{
 		Kind: sqlast.ScalarCase,
 		Whens: []sqlast.ScalarWhen{{
@@ -362,11 +353,10 @@ func appendExtAggFilterCol(inputTree *sqlast.SelectStmt, col *sqlast.ResultColum
 			Result:    &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: sqlast.Operand{Kind: sqlast.OperandBool, Bool: true}, Pos: col.Pos},
 			Pos:       col.Pos,
 		}},
-		Else: &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: sqlast.Operand{Kind: sqlast.OperandBool, Bool: false}, Pos: col.Pos},
+		Else: &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: sqlast.Operand{Kind: sqlast.OperandBool}, Pos: col.Pos},
 		Pos:  col.Pos,
 	}
-	inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Scalar: caseExpr, Pos: col.Pos})
-	return filterCol
+	return appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: caseExpr, Pos: col.Pos})
 }
 
 func (ext *statementExtAgg) buildOutputSpec(
@@ -380,31 +370,23 @@ func (ext *statementExtAgg) buildOutputSpec(
 	header := extAggColumnHeader(col, idx)
 	ext.names = append(ext.names, header)
 	spec := extAggColumnSpec{
-		header:    header,
-		agg:       col.Agg,
-		distinct:  col.AggDistinct,
-		separator: col.AggSeparator,
-		inputCol:  -1,
-		filterCol: -1,
+		header: header, agg: col.Agg, distinct: col.AggDistinct,
+		separator: col.AggSeparator, inputCol: -1, filterCol: -1,
 	}
 	aggOrder, aggPath := col.AggOrder, col.Path
 	if col.Agg == sqlast.AggNone {
 		if aggNode, subIdx, isScalarAgg := unwrapScalarExtendedAgg(col.Scalar); isScalarAgg {
-			spec.agg = aggNode.Agg
-			spec.distinct = aggNode.TypedConstant
+			spec.agg, spec.distinct, spec.subscript = aggNode.Agg, aggNode.TypedConstant, subIdx
 			if aggNode.Value.Kind == sqlast.OperandString {
 				spec.separator = aggNode.Value.Text
 			}
-			spec.subscript = subIdx
-			aggPath = aggNode.Path
-			aggOrder = decodeScalarAggOrderWhens(aggNode.Whens)
+			aggPath, aggOrder = aggNode.Path, decodeScalarAggOrderWhens(aggNode.Whens)
 		}
 	}
 	if spec.agg != sqlast.AggNone {
 		if !tryBuildExtAggWholeRowJSON(tree, inputTree, aggPath, &spec) && aggPath != nil {
 			spec.argType = aggPath.Type
-			spec.inputCol = len(inputTree.Columns)
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
+			spec.inputCol = appendExtAggInputCol(inputTree, sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
 		}
 		appendExtAggOrderCols(inputTree, aggOrder, &spec)
 		if col.AggFilter != nil {
@@ -412,32 +394,25 @@ func (ext *statementExtAgg) buildOutputSpec(
 		}
 		return spec
 	}
-	spec.isGroupKey = true
-	spec.groupKeyIdx = -1
-	if col.Scalar != nil {
+	spec.isGroupKey, spec.groupKeyIdx = true, -1
+	switch {
+	case col.Scalar != nil:
 		for gi, gscalar := range groupByScalars {
 			if sqlast.SameScalarExpr(col.Scalar, gscalar) {
-				spec.groupKeyIdx = scalarGroupBase + gi
-				spec.inputCol = ext.groupCols[scalarGroupBase+gi]
+				spec.groupKeyIdx, spec.inputCol = scalarGroupBase+gi, ext.groupCols[scalarGroupBase+gi]
 				break
 			}
 		}
-		if spec.inputCol < 0 {
-			spec.inputCol = len(inputTree.Columns)
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Scalar: col.Scalar, Pos: col.Pos})
-		}
-	} else if col.Path != nil {
+	case col.Path != nil:
 		for gi, gpath := range tree.GroupBy {
 			if gpath != nil && col.Path.Spec() == gpath.Spec() {
-				spec.groupKeyIdx = gi
-				spec.inputCol = ext.groupCols[gi]
+				spec.groupKeyIdx, spec.inputCol = gi, ext.groupCols[gi]
 				break
 			}
 		}
-		if spec.inputCol < 0 {
-			spec.inputCol = len(inputTree.Columns)
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: col.Path, Pos: col.Pos})
-		}
+	}
+	if spec.inputCol < 0 && (col.Scalar != nil || col.Path != nil) {
+		spec.inputCol = appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: col.Scalar, Path: col.Path, Pos: col.Pos})
 	}
 	return spec
 }
@@ -545,13 +520,11 @@ func prepareExtendedAggregateStatement(
 	}
 
 	for _, gpath := range tree.GroupBy {
-		ext.groupCols = append(ext.groupCols, len(inputTree.Columns))
-		inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: gpath, Pos: gpath.Pos})
+		ext.groupCols = append(ext.groupCols, appendExtAggInputCol(&inputTree, sqlast.ResultColumn{Path: gpath, Pos: gpath.Pos}))
 	}
 	scalarGroupBase := len(tree.GroupBy)
 	for _, gscalar := range groupByScalars {
-		ext.groupCols = append(ext.groupCols, len(inputTree.Columns))
-		inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Scalar: gscalar, Pos: gscalar.Pos})
+		ext.groupCols = append(ext.groupCols, appendExtAggInputCol(&inputTree, sqlast.ResultColumn{Scalar: gscalar, Pos: gscalar.Pos}))
 	}
 
 	for i := range tree.Columns {

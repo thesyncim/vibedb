@@ -176,6 +176,15 @@ func (b *groupBatch) release(phase int) error {
 	return err
 }
 
+func (b *groupBatch) releaseWindow() {
+	if b.file.window != nil {
+		b.file.window.put()
+		b.file.window = nil
+		b.file.first = nil
+		b.file.buf = nil
+	}
+}
+
 func (b *groupBatch) ensureDiskFile() error {
 	if b.file.f != nil {
 		return nil
@@ -184,12 +193,20 @@ func (b *groupBatch) ensureDiskFile() error {
 	if err := b.file.openIn(b.dir); err != nil {
 		return err
 	}
-	if b.file.window != nil {
-		b.file.window.put()
-		b.file.window = nil
-		b.file.first = nil
-		b.file.buf = nil
+	b.releaseWindow()
+	return nil
+}
+
+func (b *groupBatch) writeDisk(p []byte) error {
+	if err := b.ensureDiskFile(); err != nil {
+		return err
 	}
+	n, err := b.file.f.Write(p)
+	if err != nil {
+		return err
+	}
+	b.flushed += int64(n)
+	b.file.offset = b.flushed
 	return nil
 }
 
@@ -197,15 +214,9 @@ func (b *groupBatch) flushToDisk() error {
 	if b.wbuf == nil || len(*b.wbuf) == 0 {
 		return nil
 	}
-	if err := b.ensureDiskFile(); err != nil {
+	if err := b.writeDisk(*b.wbuf); err != nil {
 		return err
 	}
-	n, err := b.file.f.Write(*b.wbuf)
-	if err != nil {
-		return err
-	}
-	b.flushed += int64(n)
-	b.file.offset = b.flushed
 	*b.wbuf = (*b.wbuf)[:0]
 	return nil
 }
@@ -226,15 +237,9 @@ func (b *groupBatch) writeGroup(m *spillManager, g fileGroup) error {
 			return err
 		}
 		if len(b.frame) >= groupWriteBufBytes {
-			if err := b.ensureDiskFile(); err != nil {
+			if err := b.writeDisk(b.frame); err != nil {
 				return err
 			}
-			written, err := b.file.f.Write(b.frame)
-			if err != nil {
-				return err
-			}
-			b.flushed += int64(written)
-			b.file.offset = b.flushed
 			m.live = saturatedBytes(m.live, n)
 			return nil
 		}
@@ -318,12 +323,7 @@ func (b *groupBatch) stopWriting() error {
 		// stayed in memory; prepare resets offset before any future openIn.
 		b.file.offset = int64(len(*b.wbuf))
 	}
-	if b.file.window != nil {
-		b.file.window.put()
-		b.file.window = nil
-		b.file.first = nil
-		b.file.buf = nil
-	}
+	b.releaseWindow()
 	return nil
 }
 

@@ -1,9 +1,5 @@
 package query
 
-import (
-	"math/bits"
-)
-
 // AddInt64BatchHyper executes a high-cardinality non-NULL (keys, vals) GROUP BY
 // directly through HyperExecAgg (8-way SWAR + automatic L1/L2 radix partitioning)
 // and returns the finalized unique groups without rehashing into the SwissTable
@@ -34,14 +30,12 @@ func (t *SwissInt64Agg) AddInt64Batch(keys, vals []int64, sel []uint32) {
 		}
 	}
 	if sel != nil {
-		if vals == nil {
-			for _, row := range sel {
-				t.AddInt64Key(keys[row])
-			}
-			return
-		}
 		for _, row := range sel {
-			t.AddInt64(keys[row], vals[row])
+			if vals == nil {
+				t.AddInt64Key(keys[row])
+			} else {
+				t.AddInt64(keys[row], vals[row])
+			}
 		}
 		return
 	}
@@ -60,116 +54,42 @@ func (t *SwissInt64Agg) AddInt64Batch(keys, vals []int64, sel []uint32) {
 		}
 		return
 	}
-	if t.cap == 0 {
-		t.alloc(1)
-	}
 	n := len(keys)
 	if n == 0 {
 		return
 	}
-	_ = vals[n-1]
-	ctrl := t.ctrl
-	tKeys := t.keys
-	counts := t.counts
-	sums := t.sums
-	mins := t.mins
-	maxs := t.maxs
-	gMask := t.groupMask
-	cCap := t.cap
-	maxLoad := t.maxLoad
-	tLen := t.len
-	seed := t.seed
-	trackMM := t.trackMM
-
-	for i := range n {
-		k := keys[i]
-		v := vals[i]
-		h := swissHashInt64(k, seed)
-		h2 := byte(h & 0x7f)
-		g := (h >> 7) & gMask
-		step := uint64(1)
-		for {
-			base := int(g * swissGroupWidth)
-			grp := (*[16]byte)(ctrl[base:])
-			found := -1
-			if swissUseSparseSWAR {
-				m0, m1 := swissMatchH2Sparse(grp, h2)
-				for ; m0 != 0; m0 &= m0 - 1 {
-					cand := base + (bits.TrailingZeros64(m0) >> 3)
-					if tKeys[cand] == k {
-						found = cand
-						break
-					}
-				}
-				if found < 0 {
-					for ; m1 != 0; m1 &= m1 - 1 {
-						cand := base + 8 + (bits.TrailingZeros64(m1) >> 3)
-						if tKeys[cand] == k {
-							found = cand
-							break
-						}
-					}
-				}
-			} else {
-				for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-					cand := base + bits.TrailingZeros16(matches)
-					if tKeys[cand] == k {
-						found = cand
-						break
-					}
-				}
-			}
-			if found >= 0 {
-				counts[found]++
-				sums[found] += v
-				if trackMM {
-					if v < mins[found] {
-						mins[found] = v
-					}
-					if v > maxs[found] {
-						maxs[found] = v
-					}
-				}
-				break
-			}
-			if lane, ok := swissFirstEmpty(grp); ok {
-				if tLen >= maxLoad {
-					t.len = tLen
-					t.grow()
-					ctrl = t.ctrl
-					tKeys = t.keys
-					counts = t.counts
-					sums = t.sums
-					mins = t.mins
-					maxs = t.maxs
-					gMask = t.groupMask
-					cCap = t.cap
-					maxLoad = t.maxLoad
-					tLen = t.len
-					g = (h >> 7) & gMask
-					step = 1
-					continue
-				}
-				idx := base + lane
-				ctrl[idx] = h2
-				if idx < swissGroupWidth {
-					ctrl[cCap+idx] = h2
-				}
-				tKeys[idx] = k
-				counts[idx] = 1
-				sums[idx] = v
-				if trackMM {
-					mins[idx] = v
-					maxs[idx] = v
-				}
-				tLen++
-				break
-			}
-			g = (g + step) & gMask
-			step++
-		}
+	if t.cap == 0 {
+		t.alloc(1)
 	}
-	t.len = tLen
+	_ = vals[n-1]
+	trackMM := t.trackMM
+	for i := range n {
+		k, v := keys[i], vals[i]
+		h := swissHashInt64(k, t.seed)
+		cand, empty, found := swissProbe(t.ctrl, t.groupMask, h, true, func(c int) bool {
+			return t.keys[c] == k
+		})
+		if found {
+			t.counts[cand]++
+			t.sums[cand] += v
+			if trackMM {
+				t.mins[cand] = min(t.mins[cand], v)
+				t.maxs[cand] = max(t.maxs[cand], v)
+			}
+			continue
+		}
+		if t.len >= t.maxLoad {
+			t.grow()
+			empty = t.insertEmpty(h)
+		} else {
+			t.setCtrl(empty, byte(h&0x7f))
+		}
+		t.keys[empty], t.counts[empty], t.sums[empty] = k, 1, v
+		if trackMM {
+			t.mins[empty], t.maxs[empty] = v, v
+		}
+		t.len++
+	}
 }
 
 func swissRowIsNull(bits []uint64, row int) bool {

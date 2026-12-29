@@ -55,17 +55,21 @@ func (t *extKeyTable) ensureSeed() {
 	}
 }
 
+func (t *extKeyTable) bumpGen() {
+	t.gen++
+	if t.gen == 0 {
+		clear(t.slots)
+		t.gen = 1
+	}
+}
+
 func (t *extKeyTable) reset() {
 	t.tableCharged = false
 	if int64(cap(t.slots))*extKeySlotBytes > maxRetainedOperatorSlabBytes {
 		t.slots = nil
 		t.gen = 0
 	} else if len(t.slots) > 0 {
-		t.gen++
-		if t.gen == 0 {
-			clear(t.slots)
-			t.gen = 1
-		}
+		t.bumpGen()
 	}
 	t.hashes = resetOrDropSlice(t.hashes, uint64Bytes)
 	t.keyOff = resetOrDropSlice(t.keyOff, uint32Bytes)
@@ -115,11 +119,7 @@ func (t *extKeyTable) ensureTableReady(
 			// A previously warmed table may be larger than a tight per-call
 			// budget; shrink its logical view to 16 slots and validate that.
 			t.slots = t.slots[:16]
-			t.gen++
-			if t.gen == 0 {
-				clear(t.slots)
-				t.gen = 1
-			}
+			t.bumpGen()
 			need = saturatedProduct(16, extKeySlotBytes)
 		}
 		if err := budget.reserveExt(charged, resource, need); err != nil {
@@ -148,11 +148,7 @@ func (t *extKeyTable) grow(
 	}
 	if cap(t.slots) >= newCap {
 		t.slots = t.slots[:newCap]
-		t.gen++
-		if t.gen == 0 {
-			clear(t.slots)
-			t.gen = 1
-		}
+		t.bumpGen()
 	} else {
 		t.slots = make([]extKeySlot, newCap)
 		t.gen = 1
@@ -302,8 +298,8 @@ func (t *extKeyTable) findOrInsertCell(
 			return 0, false, err
 		}
 	}
-	prefixLen := 0
 	var prefixMix uint64
+	prefixLen := 0
 	if hasPrefix {
 		prefixLen = 6
 		prefixMix = mixGroupInt64(t.intSeed, int64(uint64(gIdx)|(uint64(specIdx)<<32)))
@@ -313,14 +309,12 @@ func (t *extKeyTable) findOrInsertCell(
 	}
 	appendPrefix := func(dst []byte) []byte {
 		if hasPrefix {
-			dst = binary.LittleEndian.AppendUint32(dst, gIdx)
-			dst = binary.LittleEndian.AppendUint16(dst, specIdx)
+			return binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint32(dst, gIdx), specIdx)
 		}
 		return dst
 	}
 	fallback := func(tag byte, appendVal func([]byte) []byte) (int32, bool, error) {
-		kb := appendPrefix((*scratch)[:0])
-		kb = append(kb, tag)
+		kb := append(appendPrefix((*scratch)[:0]), tag)
 		if appendVal != nil {
 			kb = appendVal(kb)
 		}
@@ -428,18 +422,20 @@ func (t *extKeyTable) findOrInsertDistinctCell(
 	return t.findOrInsertCell(true, gIdx, specIdx, c, scratch, budget, charged, resource)
 }
 
+func appendExtKeyPayload(dst []byte, c Cell) []byte {
+	if c.kind == TypeNumber {
+		return appendCellNumberKey(dst, c)
+	}
+	return c.AppendJSON(dst)
+}
+
 func appendExtKeyCell(dst []byte, c Cell) []byte {
 	if c.IsNull() {
 		return append(dst, 0)
 	}
-	dst = append(dst, 1)
-	lenAt := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
-	if c.kind == TypeNumber {
-		dst = appendCellNumberKey(dst, c)
-	} else {
-		dst = c.AppendJSON(dst)
-	}
+	dst = append(dst, 1, 0, 0, 0, 0)
+	lenAt := len(dst) - 4
+	dst = appendExtKeyPayload(dst, c)
 	binary.LittleEndian.PutUint32(dst[lenAt:lenAt+4], uint32(len(dst)-lenAt-4))
 	return dst
 }
@@ -448,11 +444,7 @@ func appendExtSingleKeyCell(dst []byte, c Cell) []byte {
 	if c.IsNull() {
 		return append(dst, 0)
 	}
-	dst = append(dst, 1)
-	if c.kind == TypeNumber {
-		return appendCellNumberKey(dst, c)
-	}
-	return c.AppendJSON(dst)
+	return appendExtKeyPayload(append(dst, 1), c)
 }
 
 // appendCellNumberKey appends a number cell's value-canonical key. Numeric
