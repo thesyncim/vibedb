@@ -11,6 +11,23 @@ import (
 	"github.com/thesyncim/vibecodec/vkl1"
 )
 
+func vli1TypeHasPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Map, reflect.Slice,
+		reflect.String, reflect.Interface, reflect.Func, reflect.Chan:
+		return true
+	case reflect.Array:
+		return vli1TypeHasPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if vli1TypeHasPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func TestVKL1LeafModelPointerFree(t *testing.T) {
 	if vli1TypeHasPointer(reflect.TypeOf(vkl1.LeafModel{})) {
 		t.Fatal("vkl1.LeafModel contains a Go pointer")

@@ -1,42 +1,54 @@
 package storeio
 
-import "encoding/binary"
+import (
+	"encoding/binary"
 
-// appendValueOrdinalVCC1 renders a shape containing compactStreamCrossDelta or
-// compactStreamCrossFD streams using O(1) stack-cached reference values/IDs.
+	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
+)
+
+func toCPTemplateView(t compactPrimaryTemplateView) compactprimary.TemplateView {
+	return compactprimary.TemplateView{
+		Raw:    t.raw,
+		Holes:  t.holes,
+		Ends:   t.ends,
+		Static: t.static,
+	}
+}
+
+func toCPShapeView(entry compactPrimaryShapeView, dict *TableDict) compactprimary.ShapeView {
+	return compactprimary.ShapeView{
+		Rows:      entry.rows,
+		Template:  toCPTemplateView(entry.template),
+		StreamRaw: entry.streamRaw,
+		Dict:      dict.rawTableDict(),
+	}
+}
+
+func toCPRefs(oldRefs *[vccMaxRefHoles]compactStreamView) *[compactstream.VCCMaxRefHoles]compactstream.View {
+	var conv [compactstream.VCCMaxRefHoles]compactstream.View
+	for i := range oldRefs {
+		conv[i] = oldRefs[i].toCodec()
+	}
+	return &conv
+}
+
+func fromCPPointValue(pv compactprimary.PointValue) CompactPointValue {
+	return CompactPointValue{
+		Kind:    CompactPointKind(pv.Kind),
+		BoolVal: pv.BoolVal,
+		IntVal:  pv.IntVal,
+		Text:    pv.Text,
+		Raw:     pv.Raw,
+	}
+}
+
 func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 	dst []byte,
 	entry compactPrimaryShapeView,
 	row, ordinal int,
 ) ([]byte, bool) {
-	holes := entry.template.holes
-	if len(entry.template.ends) < (holes+1)*4 {
-		return dst, false
-	}
-	start := len(dst)
-	var refInt [vccMaxRefHoles]int64
-	var refDict [vccMaxRefHoles]uint32
-	var refIntMask, refDictMask uint16
-	static, ends, streamRaw, previous := entry.template.static, entry.template.ends, entry.streamRaw, uint32(0)
-	for hole := range holes {
-		end := binary.LittleEndian.Uint32(ends[hole*4:])
-		dst = append(dst, static[previous:end]...)
-		previous = end
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-		if !admitted {
-			return dst[:start], false
-		}
-		var ok bool
-		dst, ok = appendStreamHoleVCC1(
-			dst, stream, hole, stream.shapeCoordinate(row, ordinal),
-			true, &refInt, &refDict, &refIntMask, &refDictMask,
-		)
-		if !ok {
-			return dst[:start], false
-		}
-		streamRaw = streamRaw[stream.encoded:]
-	}
-	return append(dst, static[previous:]...), true
+	return compactprimary.AppendValueOrdinalVCC1(dst, toCPShapeView(entry, v.dict), row, ordinal)
 }
 
 func vcc1HoleLength(
@@ -46,70 +58,11 @@ func vcc1HoleLength(
 	refDict *[vccMaxRefHoles]uint32,
 	refIntMask, refDictMask *uint16,
 ) (int, bool) {
-	switch stream.kind {
-	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
-		val, decOK := stream.vccIntAt(ordinal)
-		if !decOK {
-			return 0, false
-		}
-		if hole < vccMaxRefHoles {
-			refInt[hole] = val
-			*refIntMask |= 1 << uint(hole)
-		}
-		if stream.kind == compactStreamDate {
-			return 12, true
-		}
-		return vccCanonicalIntLen(val), true
-	case compactStreamDictionary:
-		id, decOK := stream.vccDictIDAt(ordinal)
-		if !decOK {
-			return 0, false
-		}
-		if hole < vccMaxRefHoles {
-			refDict[hole] = id
-			*refDictMask |= 1 << uint(hole)
-		}
-		val, entryOK := stream.dictionaryEntry(int(id))
-		return len(val), entryOK
-	case compactStreamCrossDelta:
-		if len(stream.data) < vccCrossDeltaHdrBytes {
-			return 0, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole >= hole || refHole >= vccMaxRefHoles || *refIntMask&(1<<uint(refHole)) == 0 {
-			return 0, false
-		}
-		val, isDate, decOK := stream.decodeCrossDeltaAt(ordinal, refInt[refHole])
-		if !decOK {
-			return 0, false
-		}
-		if isDate {
-			return 12, true
-		}
-		return vccCanonicalIntLen(val), true
-	case compactStreamCrossFD:
-		if len(stream.data) < vccCrossFDHdrBytes {
-			return 0, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole >= hole || refHole >= vccMaxRefHoles || *refDictMask&(1<<uint(refHole)) == 0 {
-			return 0, false
-		}
-		bID, decOK := stream.crossFDIDAt(ordinal, refDict[refHole])
-		if !decOK {
-			return 0, false
-		}
-		val, entryOK := stream.dictionaryEntry(bID)
-		return len(val), entryOK
-	default:
-		part, _, ok := stream.projectionValueLen(stream.shapeCoordinate(row, ordinal))
-		return part, ok
-	}
+	return compactprimary.VCC1HoleLength(
+		stream.toCodec(), hole, row, ordinal, refInt, refDict, refIntMask, refDictMask,
+	)
 }
 
-// appendStreamHoleVCC1 decodes one hole stream while maintaining the stack-local
-// reference caches for any subsequent compactStreamCrossDelta or compactStreamCrossFD
-// hole in the same shape.
 func appendStreamHoleVCC1(
 	dst []byte,
 	stream compactStreamView,
@@ -179,15 +132,13 @@ func appendStreamHoleVCC1(
 	}
 }
 
-// appendStreamHoleWithOldRefs decodes row from oldStream using pre-opened
-// oldRefs for any CrossDelta/CrossFD reference.
 func appendStreamHoleWithOldRefs(
 	dst []byte,
 	oldStream compactStreamView,
 	hole, coord int,
 	oldRefs *[vccMaxRefHoles]compactStreamView,
 ) ([]byte, bool) {
-	return appendStreamHoleWithCoords(dst, oldStream, hole, coord, coord, oldRefs)
+	return compactprimary.AppendStreamHoleWithOldRefs(dst, oldStream.toCodec(), hole, coord, toCPRefs(oldRefs))
 }
 
 func appendStreamHoleWithCoords(
@@ -196,39 +147,7 @@ func appendStreamHoleWithCoords(
 	hole, rank, ord int,
 	oldRefs *[vccMaxRefHoles]compactStreamView,
 ) ([]byte, bool) {
-	coord := oldStream.shapeCoordinate(rank, ord)
-	switch oldStream.kind {
-	case compactStreamCrossDelta:
-		if len(oldStream.data) < vccCrossDeltaHdrBytes {
-			return dst, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(oldStream.data[0:]))
-		if refHole >= hole || refHole >= vccMaxRefHoles {
-			return dst, false
-		}
-		refCoord := oldRefs[refHole].shapeCoordinate(rank, ord)
-		refVal, ok := oldRefs[refHole].vccIntAt(refCoord)
-		if !ok {
-			return dst, false
-		}
-		return oldStream.appendCrossDeltaAt(dst, coord, refVal)
-	case compactStreamCrossFD:
-		if len(oldStream.data) < vccCrossFDHdrBytes {
-			return dst, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(oldStream.data[0:]))
-		if refHole >= hole || refHole >= vccMaxRefHoles {
-			return dst, false
-		}
-		refCoord := oldRefs[refHole].shapeCoordinate(rank, ord)
-		refID, ok := oldRefs[refHole].vccDictIDAt(refCoord)
-		if !ok {
-			return dst, false
-		}
-		return oldStream.appendCrossFDAt(dst, coord, refID)
-	default:
-		return oldStream.appendValue(dst, coord)
-	}
+	return compactprimary.AppendStreamHoleWithCoords(dst, oldStream.toCodec(), hole, rank, ord, toCPRefs(oldRefs))
 }
 
 func decodeVCC1PointCell(
@@ -238,24 +157,6 @@ func decodeVCC1PointCell(
 	valueBuf *[]byte,
 	keepRaw bool,
 ) (CompactPointValue, bool) {
-	coord := stream.shapeCoordinate(rank, ord)
-	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		if refHole < hole && refHole < vccMaxRefHoles {
-			refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
-			if refVal, ok := vccRefs[refHole].vccIntAt(refCoord); ok {
-				if iv, _, ok := stream.decodeCrossDeltaAt(coord, refVal); ok {
-					return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
-				}
-			}
-		}
-		return CompactPointValue{}, false
-	}
-	start := len(*valueBuf)
-	out, ok := appendStreamHoleWithCoords(*valueBuf, stream, hole, rank, ord, vccRefs)
-	if !ok {
-		return CompactPointValue{}, false
-	}
-	*valueBuf = out
-	return parseCompactPointScalar(out[start:], keepRaw)
+	pv, ok := compactprimary.DecodeVCC1PointCell(stream.toCodec(), hole, rank, ord, toCPRefs(vccRefs), valueBuf, keepRaw)
+	return fromCPPointValue(pv), ok
 }

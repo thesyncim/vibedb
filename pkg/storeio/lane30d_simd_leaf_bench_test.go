@@ -232,27 +232,23 @@ func TestLane30DCompactUnpackFORParity(t *testing.T) {
 		for i := range s64 {
 			s64[i] = uint8(rng.Uint32())
 		}
-		var g, w [32]int64
+		var g [32]int64
+		checkFOR := func(name string, src []byte, width int) {
+			for i := range 32 {
+				want := base + int64(compactReadBits(src, i*width, width))
+				if g[i] != want {
+					t.Fatalf("%s base=%d i=%d got=%d want=%d", name, base, i, g[i], want)
+				}
+			}
+		}
 		compactUnpackFOR4x32SIMD(&g, &s16, base)
-		compactUnpackFOR4x32Scalar(&w, &s16, base)
-		if g != w {
-			t.Fatalf("FOR4 base=%d mismatch", base)
-		}
+		checkFOR("FOR4", s16[:], 4)
 		compactUnpackFOR8x32SIMD(&g, &s32, base)
-		compactUnpackFOR8x32Scalar(&w, &s32, base)
-		if g != w {
-			t.Fatalf("FOR8 base=%d mismatch", base)
-		}
+		checkFOR("FOR8", s32[:], 8)
 		compactUnpackFOR10x32SIMD(&g, &s40, base)
-		compactUnpackFOR10x32Scalar(&w, &s40, base)
-		if g != w {
-			t.Fatalf("FOR10 base=%d mismatch", base)
-		}
+		checkFOR("FOR10", s40[:], 10)
 		compactUnpackFOR16x32SIMD(&g, &s64, base)
-		compactUnpackFOR16x32Scalar(&w, &s64, base)
-		if g != w {
-			t.Fatalf("FOR16 base=%d mismatch", base)
-		}
+		checkFOR("FOR16", s64[:], 16)
 	}
 }
 

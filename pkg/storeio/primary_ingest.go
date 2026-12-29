@@ -150,7 +150,7 @@ func (r *ResidentPrimaryRouter) UpperFence(route ResidentPrimaryRoute) ([]byte, 
 	if r == nil {
 		return nil, false
 	}
-	next := int(route.rank) + 1
+	next := route.Rank() + 1
 	if next >= r.Len() {
 		return nil, false
 	}

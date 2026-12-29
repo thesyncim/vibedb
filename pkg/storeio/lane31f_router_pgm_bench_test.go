@@ -105,17 +105,38 @@ func BenchmarkLane31FBP128Unpack(b *testing.B) {
 	}
 }
 
+func lane31fPut14(dst []byte, localID, code uint16) {
+	bit := int(localID) * 14
+	at, shift := bit>>3, uint(bit&7)
+	val := uint32(code & 0x3fff)
+	mask := ^(uint32(0x3fff) << shift)
+	if at+4 <= len(dst) {
+		binary.LittleEndian.PutUint32(dst[at:], binary.LittleEndian.Uint32(dst[at:])&mask|val<<shift)
+		return
+	}
+	binary.LittleEndian.PutUint16(dst[at:], uint16(uint32(binary.LittleEndian.Uint16(dst[at:]))&mask|val<<shift))
+}
+
+func lane31fGet14(src []byte, localID uint16) uint16 {
+	bit := int(localID) * 14
+	at, shift := bit>>3, uint(bit&7)
+	if at+4 <= len(src) {
+		return uint16(binary.LittleEndian.Uint32(src[at:])>>shift) & 0x3fff
+	}
+	return (binary.LittleEndian.Uint16(src[at:]) >> shift) & 0x3fff
+}
+
 func BenchmarkLane31FLocatorPacked14(b *testing.B) {
 	var packed [globalTabletCatalogPackedBytes]byte
 	for id := range uint16(TabletLocalIdentityLocalCount) {
 		code := uint16(GlobalTabletCatalogLocatorLive)<<12 | (id & 0x0fff)
-		globalTabletCatalogPut14(packed[:], id, code)
+		lane31fPut14(packed[:], id, code)
 	}
 	b.Run("get14_rotating", func(b *testing.B) {
 		b.ReportAllocs()
 		var sum uint32
 		for i := 0; b.Loop(); i++ {
-			sum += uint32(globalTabletCatalogGet14(packed[:], uint16(i&4095)))
+			sum += uint32(lane31fGet14(packed[:], uint16(i&4095)))
 		}
 		lane31fU32Sink = sum
 	})
@@ -123,14 +144,16 @@ func BenchmarkLane31FLocatorPacked14(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
 			id := uint16(i & 4095)
-			globalTabletCatalogPut14(packed[:], id, uint16(GlobalTabletCatalogLocatorLive)<<12|(id&0x0fff))
+			lane31fPut14(packed[:], id, uint16(GlobalTabletCatalogLocatorLive)<<12|(id&0x0fff))
 		}
 	})
 }
 
 func BenchmarkLane31FBuildLocatorEntriesInto(b *testing.B) {
 	var locator [SegmentedTabletRouterLocatorBytes]byte
-	fillEmptyTabletIDs(locator[:])
+	for i := range locator {
+		locator[i] = 0xff
+	}
 	leaves := make([]SegmentedTabletRouterLeaf, 3072)
 	for i := range leaves {
 		// Guarantee uniqueness for modular stride.
