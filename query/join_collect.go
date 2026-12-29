@@ -91,23 +91,20 @@ func (j *planJoin) collectDrainRow(
 	return false, b.seedBloom(workBudget)
 }
 
-func (j *planJoin) buildSide(
+func (j *planJoin) prepareCollectMasks(
 	b *joinBinding,
 	inner store.Snapshot,
-	budget *joinPairBudget,
 	workBudget *heapWorkBudget,
-) error {
+) ([]store.Mask, int, error) {
 	scan := &b.scan
 	if err := b.initCollectScan(workBudget); err != nil {
-		return err
+		return nil, 0, err
 	}
-
-	chunks := inner.Chunks()
 	if workBudget != nil {
 		if err := workBudget.admitJoinCandidates(
-			j.inner, inner.Len(), heapWorkSnapshot, false, chunks,
+			j.inner, inner.Len(), heapWorkSnapshot, false, inner.Chunks(),
 		); err != nil {
-			return err
+			return nil, 0, err
 		}
 	}
 	var masks []store.Mask
@@ -115,11 +112,11 @@ func (j *planJoin) buildSide(
 		var err error
 		masks, err = j.inner.storeCandidateMasks(inner, scan)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 	}
 	if err := scan.cancel.err(); err != nil {
-		return err
+		return nil, 0, err
 	}
 	if masks == nil {
 		b.masks = inner.AppendLiveMasks(b.masks[:0])
@@ -127,7 +124,7 @@ func (j *planJoin) buildSide(
 	}
 	candidates, err := popcountMasks(masks, scan.cancel)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	if workBudget != nil {
 		if err := workBudget.admitJoinBatch(
@@ -136,8 +133,51 @@ func (j *planJoin) buildSide(
 			heapWorkSnapshot,
 			j.innerPath == joinPrimaryKey,
 		); err != nil {
-			return err
+			return nil, 0, err
 		}
+	}
+	return masks, candidates, nil
+}
+
+func (j *planJoin) extractAndSelectBatch(
+	b *joinBinding,
+	inner store.Snapshot,
+) ([]int, error) {
+	scan := &b.scan
+	if err := scan.cancel.err(); err != nil {
+		return nil, err
+	}
+	ctx := &scan.ctx
+	ctx.s, ctx.rows = nil, len(b.rows)
+	if err := ctx.extractSnapshotValues(
+		j.inner, inner, j.inner.filterCols, b.rows, true, &scan.text, scan,
+	); err != nil {
+		return nil, err
+	}
+	j.observeSQLInnerKinds(b, ctx)
+	selected, err := j.inner.selectRows(ctx, nil, true, scan)
+	if err != nil {
+		return nil, err
+	}
+	if err := scan.eval.firstError(); err != nil {
+		return nil, err
+	}
+	if j.innerPath == joinPrimaryKey {
+		b.keys = inner.AppendRowKeys(b.keys[:0], b.rows)
+	}
+	return selected, nil
+}
+
+func (j *planJoin) buildSide(
+	b *joinBinding,
+	inner store.Snapshot,
+	budget *joinPairBudget,
+	workBudget *heapWorkBudget,
+) error {
+	scan := &b.scan
+	masks, _, err := j.prepareCollectMasks(b, inner, workBudget)
+	if err != nil {
+		return err
 	}
 	b.rows = b.rows[:0]
 	for i, mask := range masks {
@@ -180,26 +220,10 @@ func (j *planJoin) drainBuild(
 		return nil
 	}
 	scan := &b.scan
-	if err := scan.cancel.err(); err != nil {
-		return err
-	}
 	ctx := &scan.ctx
-	ctx.s, ctx.rows = nil, len(b.rows)
-	if err := ctx.extractSnapshotValues(
-		j.inner, inner, j.inner.filterCols, b.rows, true, &scan.text, scan,
-	); err != nil {
-		return err
-	}
-	j.observeSQLInnerKinds(b, ctx)
-	selected, err := j.inner.selectRows(ctx, nil, true, scan)
+	selected, err := j.extractAndSelectBatch(b, inner)
 	if err != nil {
 		return err
-	}
-	if err := scan.eval.firstError(); err != nil {
-		return err
-	}
-	if j.innerPath == joinPrimaryKey {
-		b.keys = inner.AppendRowKeys(b.keys[:0], b.rows)
 	}
 	for at, row := range selected {
 		if err := scan.cancel.checkpoint(at); err != nil {
@@ -252,41 +276,7 @@ func (j *planJoin) collect(
 	workBudget *heapWorkBudget,
 ) (bool, error) {
 	scan := &b.scan
-	if err := b.initCollectScan(workBudget); err != nil {
-		return false, err
-	}
-	chunks := inner.Chunks()
-	if workBudget != nil {
-		if err := workBudget.admitJoinCandidates(
-			j.inner, inner.Len(), heapWorkSnapshot, false, chunks,
-		); err != nil {
-			return false, err
-		}
-	}
-	var masks []store.Mask
-	if !j.runtimeSQLJoinComparison() {
-		var err error
-		masks, err = j.inner.storeCandidateMasks(inner, scan)
-		if err != nil {
-			return false, err
-		}
-	}
-	if err := scan.cancel.err(); err != nil {
-		return false, err
-	}
-	if masks == nil {
-		// An unbounded inner predicate scans the whole inner table. The
-		// live universe is one word per chunk, so naming it this way costs the
-		// chunk count rather than the row count even on a large table.
-		b.masks = inner.AppendLiveMasks(b.masks[:0])
-		masks = b.masks
-	}
-
-	// The candidate count is the exact number of inner rows this scan will
-	// read: one bit per row, already materialized as words. Counting them is a
-	// popcount per chunk, and it is the input the filter decision needs — an
-	// exact cardinality rather than an estimate of one.
-	candidates, err := popcountMasks(masks, scan.cancel)
+	masks, candidates, err := j.prepareCollectMasks(b, inner, workBudget)
 	if err != nil {
 		return false, err
 	}
@@ -294,16 +284,6 @@ func (j *planJoin) collect(
 	b.outerRows = outerRows
 	b.ratio = joinBloomEffectiveRatio(ratio)
 	b.filtering = stoppable && joinBloomWorthwhile(candidates, outerRows, limit, b.ratio)
-	if workBudget != nil {
-		if err := workBudget.admitJoinBatch(
-			j.inner,
-			min(candidates, joinBatchRows),
-			heapWorkSnapshot,
-			j.innerPath == joinPrimaryKey,
-		); err != nil {
-			return false, err
-		}
-	}
 
 	b.rows = b.rows[:0]
 	for i, mask := range masks {
@@ -389,26 +369,10 @@ func (j *planJoin) drain(
 		return false, nil
 	}
 	scan := &b.scan
-	if err := scan.cancel.err(); err != nil {
-		return false, err
-	}
 	ctx := &scan.ctx
-	ctx.s, ctx.rows = nil, len(b.rows)
-	if err := ctx.extractSnapshotValues(
-		j.inner, inner, j.inner.filterCols, b.rows, true, &scan.text, scan,
-	); err != nil {
-		return false, err
-	}
-	j.observeSQLInnerKinds(b, ctx)
-	selected, err := j.inner.selectRows(ctx, nil, true, scan)
+	selected, err := j.extractAndSelectBatch(b, inner)
 	if err != nil {
 		return false, err
-	}
-	if err := scan.eval.firstError(); err != nil {
-		return false, err
-	}
-	if j.innerPath == joinPrimaryKey {
-		b.keys = inner.AppendRowKeys(b.keys[:0], b.rows)
 	}
 	for at, row := range selected {
 		if err := scan.cancel.checkpoint(at); err != nil {

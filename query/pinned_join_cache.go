@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"hash/maphash"
-
-	"github.com/thesyncim/vibedb/internal/filterterm"
 )
 
 // DefaultPinnedDimCacheMaxEntries bounds the default number of immutable
@@ -130,14 +128,21 @@ func newPinnedDimTable(key PinnedDimCacheKey, buckets int, rows []uint64, allInt
 		next:     make([]int32, len(rows)),
 		rows:     make([]uint64, len(rows)),
 	}
-	for i := range t.buckets {
-		t.buckets[i] = joinBuildEmpty
-	}
+	fillSlice(t.buckets, joinBuildEmpty)
 	copy(t.rows, rows)
 	return t
 }
 
-func (t *PinnedDimTable) linkEntries(n int, bloomEnabled bool, hashAt func(i int) (uint64, bool)) {
+func (t *PinnedDimTable) finalizeBloom(bloomHashes []uint64) {
+	if len(bloomHashes) > 0 {
+		t.bloom.reset(len(bloomHashes))
+		t.bloom.insertBatch(bloomHashes)
+		t.bloomOn = true
+	}
+}
+
+func (t *PinnedDimTable) linkInt64Entries(keys []int64, bloomEnabled bool) {
+	n := len(keys)
 	useBloom := bloomEnabled && n >= joinBuildBloomMinEntries
 	var bloomHashes []uint64
 	if useBloom {
@@ -145,11 +150,7 @@ func (t *PinnedDimTable) linkEntries(n int, bloomEnabled bool, hashAt func(i int
 	}
 	// Link back-to-front so forward chain traversal yields ascending entry order.
 	for i := n - 1; i >= 0; i-- {
-		h, ok := hashAt(i)
-		if !ok {
-			t.next[i] = joinBuildEmpty
-			continue
-		}
+		h := hashExactJoinInt64(t.seed, keys[i])
 		if useBloom {
 			bloomHashes = append(bloomHashes, h)
 		}
@@ -157,11 +158,32 @@ func (t *PinnedDimTable) linkEntries(n int, bloomEnabled bool, hashAt func(i int
 		t.next[i] = t.buckets[slot]
 		t.buckets[slot] = int32(i)
 	}
-	if useBloom && len(bloomHashes) > 0 {
-		t.bloom.reset(len(bloomHashes))
-		t.bloom.insertBatch(bloomHashes)
-		t.bloomOn = true
+	t.finalizeBloom(bloomHashes)
+}
+
+func (t *PinnedDimTable) linkMetaEntries(bloomEnabled bool) {
+	n := len(t.keyMeta)
+	useBloom := bloomEnabled && n >= joinBuildBloomMinEntries
+	var bloomHashes []uint64
+	if useBloom {
+		bloomHashes = make([]uint64, 0, n)
 	}
+	// Link back-to-front so forward chain traversal yields ascending entry order.
+	for i := n - 1; i >= 0; i-- {
+		m := t.keyMeta[i]
+		if scalarKind(m.kind) == kindNull {
+			t.next[i] = joinBuildEmpty
+			continue
+		}
+		h := t.hashMeta(m)
+		if useBloom {
+			bloomHashes = append(bloomHashes, h)
+		}
+		slot := uint32(h) & t.mask
+		t.next[i] = t.buckets[slot]
+		t.buckets[slot] = int32(i)
+	}
+	t.finalizeBloom(bloomHashes)
 }
 
 // BuildPinnedDimTableFromInt64 constructs an immutable noscan dimension hash
@@ -185,9 +207,7 @@ func BuildPinnedDimTableFromInt64(
 	t := newPinnedDimTable(key, buckets, rows, true)
 	t.intKeys = make([]int64, n)
 	copy(t.intKeys, keys)
-	t.linkEntries(n, bloomEnabled, func(i int) (uint64, bool) {
-		return hashExactJoinInt64(t.seed, keys[i]), true
-	})
+	t.linkInt64Entries(keys, bloomEnabled)
 	return t, nil
 }
 
@@ -237,13 +257,8 @@ func BuildPinnedDimTableFromScalars(
 		case kindString:
 			totalBytes += len(c.sval)
 		case kindNumber:
-			if !c.isInt {
-				if _, ok := parseExactInt64JSON(c.num); !ok {
-					d := filterterm.ParseDecimal(c.num)
-					if _, ok := decimalToExactInt64(&d); !ok {
-						totalBytes += len(c.num)
-					}
-				}
+			if _, ok := scalarExactInt64(c); !ok {
+				totalBytes += len(c.num)
 			}
 		case kindNull, kindBool:
 		default:
@@ -265,22 +280,13 @@ func BuildPinnedDimTableFromScalars(
 				m.ival = 1
 			}
 		case kindNumber:
-			if c.isInt {
-				m.ival = c.ival
-				m.flags = pinnedKeyFlagIsInt
-			} else if iv, ok := parseExactInt64JSON(c.num); ok {
+			if iv, ok := scalarExactInt64(c); ok {
 				m.ival = iv
 				m.flags = pinnedKeyFlagIsInt
 			} else {
-				d := filterterm.ParseDecimal(c.num)
-				if iv, ok := decimalToExactInt64(&d); ok {
-					m.ival = iv
-					m.flags = pinnedKeyFlagIsInt
-				} else {
-					m.offset = uint32(len(t.keyBytes))
-					m.length = uint32(len(c.num))
-					t.keyBytes = append(t.keyBytes, c.num...)
-				}
+				m.offset = uint32(len(t.keyBytes))
+				m.length = uint32(len(c.num))
+				t.keyBytes = append(t.keyBytes, c.num...)
 			}
 		case kindString:
 			m.offset = uint32(len(t.keyBytes))
@@ -294,13 +300,7 @@ func BuildPinnedDimTableFromScalars(
 		t.keyMeta[i] = m
 	}
 
-	t.linkEntries(n, bloomEnabled, func(i int) (uint64, bool) {
-		m := t.keyMeta[i]
-		if scalarKind(m.kind) == kindNull {
-			return 0, false
-		}
-		return t.hashMeta(m), true
-	})
+	t.linkMetaEntries(bloomEnabled)
 	return t, nil
 }
 
@@ -308,9 +308,9 @@ func (t *PinnedDimTable) hashMeta(m pinnedDimKeyMeta) uint64 {
 	switch scalarKind(m.kind) {
 	case kindBool:
 		if m.ival != 0 {
-			return 0x9e3779b97f4a7c15
+			return joinHashTrue
 		}
-		return 0xbf58476d1ce4e5b9
+		return joinHashFalse
 	case kindNumber:
 		if m.flags&pinnedKeyFlagIsInt != 0 {
 			return hashExactJoinInt64(t.seed, m.ival)
@@ -415,6 +415,16 @@ func (t *PinnedDimTable) AppendMatchesInt64(dst []uint64, key int64) []uint64 {
 	return dst
 }
 
+func (t *PinnedDimTable) probeInt64At(idx int, key int64, hash uint64, outRows []uint64, outFound []bool) int {
+	for i := t.buckets[uint32(hash)&t.mask]; i != joinBuildEmpty; i = t.next[i] {
+		if t.matchEntryInt64(int(i), key) {
+			outRows[idx], outFound[idx] = t.rows[i], true
+			return 1
+		}
+	}
+	return 0
+}
+
 // ProbeInt64Batch runs a SIMD blocked-Bloom pre-filter followed by exact bucket
 // chain probes ONLY for Bloom-admitted keys. Writes per-position match status
 // into sc.outFound[:len(keys)] and first matched row into sc.outRows[:len(keys)].
@@ -430,28 +440,16 @@ func (t *PinnedDimTable) ProbeInt64Batch(keys []int64, sc *PinnedDimProbeScratch
 	if len(t.rows) == 0 {
 		return 0
 	}
-	for i, k := range keys {
-		hashes[i] = hashExactJoinInt64(t.seed, k)
-	}
-	probeOne := func(idx int) int {
-		k := keys[idx]
-		for i := t.buckets[uint32(hashes[idx])&t.mask]; i != joinBuildEmpty; i = t.next[i] {
-			if t.matchEntryInt64(int(i), k) {
-				outRows[idx], outFound[idx] = t.rows[i], true
-				return 1
-			}
-		}
-		return 0
-	}
+	hashInt64Chunk(t.seed, keys, hashes)
 	matched := 0
 	if t.bloomOn {
 		for _, idx := range t.bloom.selectAdmitted(hashes, sc.admitted[:n], nil) {
-			matched += probeOne(int(idx))
+			matched += t.probeInt64At(int(idx), keys[idx], hashes[idx], outRows, outFound)
 		}
 		return matched
 	}
-	for idx := range keys {
-		matched += probeOne(idx)
+	for idx, k := range keys {
+		matched += t.probeInt64At(idx, k, hashes[idx], outRows, outFound)
 	}
 	return matched
 }

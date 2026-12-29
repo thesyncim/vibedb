@@ -73,24 +73,14 @@ func (h *hashJoin) compileKeys() error {
 			}
 		}
 		if matched {
-			if cap(h.kinds[0]) < want[0] {
-				h.kinds[0] = make([]uint8, want[0])
-			} else {
-				h.kinds[0] = h.kinds[0][:want[0]]
-				clear(h.kinds[0])
-			}
-			if cap(h.kinds[1]) < want[1] {
-				h.kinds[1] = make([]uint8, want[1])
-			} else {
-				h.kinds[1] = h.kinds[1][:want[1]]
-				clear(h.kinds[1])
+			for side := range h.kinds {
+				h.kinds[side] = resize(h.kinds[side], want[side])
+				clear(h.kinds[side])
 			}
 			return nil
 		}
 	}
-	h.keys[0], h.keys[1] = h.keys[0][:0], h.keys[1][:0]
-	h.keyPaths[0], h.keyPaths[1] = h.keyPaths[0][:0], h.keyPaths[1][:0]
-	h.kinds[0], h.kinds[1] = h.kinds[0][:0], h.kinds[1][:0]
+	h.resetCompiledKeys()
 	for _, key := range onKeys {
 		for _, path := range [2]*sqlast.PathExpr{key.Left, key.Right} {
 			tmp := appendJSONPointer(h.key[:0], path.Segments)
@@ -98,9 +88,7 @@ func (h *hashJoin) compileKeys() error {
 			ptrStr := string(tmp)
 			pointer, err := vibejson.CompilePointer(ptrStr)
 			if err != nil {
-				h.keys[0], h.keys[1] = h.keys[0][:0], h.keys[1][:0]
-				h.keyPaths[0], h.keyPaths[1] = h.keyPaths[0][:0], h.keyPaths[1][:0]
-				h.kinds[0], h.kinds[1] = h.kinds[0][:0], h.kinds[1][:0]
+				h.resetCompiledKeys()
 				return err
 			}
 			s := path.Source
@@ -110,6 +98,14 @@ func (h *hashJoin) compileKeys() error {
 		}
 	}
 	return nil
+}
+
+func (h *hashJoin) resetCompiledKeys() {
+	for side := range h.keys {
+		h.keys[side] = h.keys[side][:0]
+		h.keyPaths[side] = h.keyPaths[side][:0]
+		h.kinds[side] = h.kinds[side][:0]
+	}
 }
 
 func appendJSONPointer(dst []byte, segments []sqlast.Segment) []byte {
@@ -279,11 +275,7 @@ func (h *hashJoin) checkKeyDomains() error {
 // route appends a row to its partition. A row without a complete key matches
 // nothing: it is dropped, or lands in the first partition if the join
 // preserves its side.
-func (h *hashJoin) route(side int, doc []byte) error {
-	hash, ok, err := h.hash(side, doc)
-	if err != nil {
-		return err
-	}
+func (h *hashJoin) routeHashed(side int, doc []byte, hash uint64, ok bool) error {
 	if !ok {
 		if !h.preserves(side) {
 			return nil
@@ -291,6 +283,14 @@ func (h *hashJoin) route(side int, doc []byte) error {
 		hash = 0
 	}
 	return h.put(int(hash&(hashJoinFanout-1)), doc)
+}
+
+func (h *hashJoin) route(side int, doc []byte) error {
+	hash, ok, err := h.hash(side, doc)
+	if err != nil {
+		return err
+	}
+	return h.routeHashed(side, doc, hash, ok)
 }
 
 // hashBatch hashes every document in docs into hashes/oks using caller-owned
@@ -306,45 +306,39 @@ func (h *hashJoin) hashBatch(side int, docs [][]byte, hashes []uint64, oks []boo
 	return nil
 }
 
+func (h *hashJoin) flushRouteBatch(side int, docs [][]byte, hashes []uint64, oks []bool) error {
+	if len(docs) == 0 {
+		return nil
+	}
+	if err := h.hashBatch(side, docs, hashes, oks); err != nil {
+		return err
+	}
+	for i, doc := range docs {
+		if err := h.routeHashed(side, doc, hashes[i], oks[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *hashJoin) routeArena() error {
 	const batchSize = 64
 	var docs [batchSize][]byte
 	var hashes [batchSize]uint64
 	var oks [batchSize]bool
 	start, n := 0, 0
-	flush := func() error {
-		if n == 0 {
-			return nil
-		}
-		if err := h.hashBatch(h.build, docs[:n], hashes[:n], oks[:n]); err != nil {
-			return err
-		}
-		for i := range n {
-			hash := hashes[i]
-			if !oks[i] {
-				if !h.preserves(h.build) {
-					continue
-				}
-				hash = 0
-			}
-			if err := h.put(int(hash&(hashJoinFanout-1)), docs[i]); err != nil {
-				return err
-			}
-		}
-		n = 0
-		return nil
-	}
 	for _, end := range h.ends {
 		docs[n] = h.arena[start:end]
 		start = end
 		n++
 		if n == batchSize {
-			if err := flush(); err != nil {
+			if err := h.flushRouteBatch(h.build, docs[:n], hashes[:n], oks[:n]); err != nil {
 				return err
 			}
+			n = 0
 		}
 	}
-	if err := flush(); err != nil {
+	if err := h.flushRouteBatch(h.build, docs[:n], hashes[:n], oks[:n]); err != nil {
 		return err
 	}
 	h.resetArena()
