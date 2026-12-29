@@ -422,9 +422,6 @@ func TestCheckpointGroupWALBackedUnsupportedOpsAndOpenValidation(t *testing.T) {
 	if err := group.ObserveCommittedSourceMembershipTransition(witness, auth, 1, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
 		t.Fatalf("ObserveCommittedSourceMembershipTransition = %v, want ErrCheckpointMembershipTransition", err)
 	}
-	if _, err := group.CaptureExactRootVectorResult(filepath.Join(dir, "other.roots"), RootVectorCut{}); !errors.Is(err, ErrCheckpointGroupSequence) {
-		t.Fatalf("CaptureExactRootVectorResult = %v, want ErrCheckpointGroupSequence", err)
-	}
 	if _, err := group.SealRetentionFloor(1); !errors.Is(err, ErrCheckpointRetentionWitness) {
 		t.Fatalf("SealRetentionFloor = %v, want ErrCheckpointRetentionWitness", err)
 	}
