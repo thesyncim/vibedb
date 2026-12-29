@@ -349,7 +349,7 @@ slices, achieving zero warm allocations with `ExactPostingScratch`.
 
 ### 3.3.1 `VLI2` Multi-Level PGM Learned Index
 
-Authoritative source: [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go).
+Authoritative source: [`internal/storeio/vli2_pgm_index_impl_test.go`](../../internal/storeio/vli2_pgm_index_impl_test.go).
 
 `VLI2` encodes a multi-level Piecewise Geometric Model (PGM) index over sorted
 non-decreasing `uint64` or signed `int64` keys (bijectively mapped via
@@ -960,7 +960,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VJDS` dense term leaf | [`vibetin/termleaf/dense.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
 | `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
 | `VRP1` roaring postings | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
-| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
+| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index_impl_test.go`](../../internal/storeio/vli2_pgm_index_impl_test.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
 | `LCI1` learned-CDF dir | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go), [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) | `LearnedCDF`, `BuildLearnedCDF`, `OpenLCI1`, `leafDirLCI`, `lciMinLeaves` |
 | `BFF1` Binary Fuse filter | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) | `BinaryFuse8`, `BinaryFuse16`, `BuildBinaryFuse8`, `OpenBinaryFuse8`, `OpenBinaryFuse16` |
 | `EF01` Elias-Fano sequence | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |
