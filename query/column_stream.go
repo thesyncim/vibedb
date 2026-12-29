@@ -11,20 +11,12 @@ import (
 // A ColumnSink receives a query's rows as typed columns straight from stored
 // leaves. Everything passed to it is borrowed until the call returns.
 type ColumnSink interface {
-	// AppendBlocks adds rows rows; output column c is blocks[outputs[c]].
 	AppendBlocks(rows int, blocks []storeio.ColumnBlock, outputs []int) error
-	// AppendSpellings adds one row as exact JSON spellings, nil for a missing
-	// value; output column c is values[outputs[c]].
 	AppendSpellings(values [][]byte, outputs []int) error
-	// SplitShapes reports whether the blocks that follow may hold objects and
-	// arrays as [storeio.ColumnBlockShape].
 	SplitShapes() bool
 }
 
-// RawColumnSink is an optional extension of [ColumnSink] that receives clean
-// zero-transcode raw leaf streams straight from stored snapshots before falling
-// back to [durable.Snapshot.VisitColumnBlocks]. Returning handled=false leaves
-// the sink empty so the caller falls back seamlessly.
+// RawColumnSink is an optional extension of [ColumnSink] for zero-transcode raw leaf streams.
 type RawColumnSink interface {
 	TryStreamRaw(
 		snap *durable.Snapshot,
@@ -37,10 +29,8 @@ type RawColumnSink interface {
 	) (rows int, handled bool, err error)
 }
 
-// RawFilteredColumnSink is an optional extension of [RawColumnSink] that
-// evaluates a compiled compressed-domain [storeio.LeafQuery] directly on stored
-// leaves and streams only matching rows as row-masked CWPT frames. Returning
-// handled=false leaves the sink empty so the caller falls back to RunInto.
+// RawFilteredColumnSink is an optional extension of [RawColumnSink] that evaluates
+// a compiled compressed-domain [storeio.LeafQuery] directly on stored leaves.
 type RawFilteredColumnSink interface {
 	TryStreamRawFiltered(
 		snap *durable.Snapshot,
@@ -56,50 +46,38 @@ type RawFilteredColumnSink interface {
 
 // columnStream is the retained state of one Exec's StreamColumns runs.
 type columnStream struct {
-	filter   *durable.ProjectionFilter
-	paths    []string
-	wanted   []string
-	values   []int // valuePaths ordinal of each distinct path
-	outputs  []int
-	spelled  [][]byte
-	scratch  durable.ColumnBlockScratch
-	sink     ColumnSink
-	exec     *Exec
-	plan     *plan
-	rows     int
-	blockFn  func(int, []storeio.ColumnBlock) error
-	rowFn    func([]byte) error
-	rowLimit int
-	// byteLimit bounds the cells a reader builds from the rows, as it bounds
-	// those of a result.
-	byteLimit int64
-	// Reusable buffers for zero-alloc compiled WHERE -> storeio.LeafQuery lowering.
+	filter       *durable.ProjectionFilter
+	paths        []string
+	wanted       []string
+	values       []int // valuePaths ordinal of each distinct path
+	outputs      []int
+	spelled      [][]byte
+	scratch      durable.ColumnBlockScratch
+	sink         ColumnSink
+	exec         *Exec
+	plan         *plan
+	rows         int
+	blockFn      func(int, []storeio.ColumnBlock) error
+	rowFn        func([]byte) error
+	rowLimit     int
+	byteLimit    int64
 	leafPreds    [32]storeio.LeafPredicate
 	leafOrPreds  [32]storeio.LeafPredicate
 	leafInStrs   [64][]byte
 	leafKeyBytes [1024]byte
 }
 
-// StreamColumns binds args and runs s into sink without materializing a
-// result, and reports false, having delivered nothing, when s is not a plain
-// projection of stored rows; the caller then uses [Statement.RunInto]. It
-// serves unfiltered scans and primary ranges that cover their predicate, in
-// primary-key order. Rows are charged to ExecOptions.ResultRows, and the cells
-// they decode to to ResultBytes, as they are delivered; the sink bounds the
-// values themselves. After an error the sink may hold a
-// prefix of the rows. e.Stats describes the scan, and e.Result is left empty.
 func (s *Statement) onlyScalarWhere() bool {
-	if s == nil || s.nested == nil || s.nested.scalar == nil {
+	if s == nil || s.nested == nil || s.nested.scalar == nil || s.tree == nil {
 		return false
 	}
-	n := s.nested
+	n, t := s.nested, s.tree
 	if n.scalar.ordered != nil || n.derived != nil || n.relationJoin != nil ||
 		n.tableBatch != nil || n.window != nil || n.set != nil || n.ctes != nil ||
 		n.cte != nil || len(n.subqueries) != 0 || len(n.decorrelated) != 0 {
 		return false
 	}
-	t := s.tree
-	if t == nil || t.Where == nil || t.Distinct || len(t.DistinctOnExprs()) != 0 ||
+	if t.Where == nil || t.Distinct || len(t.DistinctOnExprs()) != 0 ||
 		len(t.GroupBy) != 0 || t.Having != nil || len(t.Columns) == 0 {
 		return false
 	}
@@ -111,6 +89,12 @@ func (s *Statement) onlyScalarWhere() bool {
 	return true
 }
 
+func needsLeafFilter(p *plan, span *FileRangeSource, scalarWhere bool) bool {
+	return scalarWhere || (p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath))
+}
+
+// StreamColumns binds args and runs s into sink without materializing a result,
+// returning false when s is not a plain projection of stored rows.
 func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSink) (bool, error) {
 	scalarWhere := s != nil && s.onlyScalarWhere()
 	if e == nil || (s.nested != nil && !scalarWhere) || s.distinctOn != nil || s.extAgg != nil ||
@@ -175,8 +159,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err := e.Options.Cancel.err(); err != nil {
 		return true, err
 	}
-	needLeafFilter := scalarWhere || (p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath))
-	if needLeafFilter {
+	if needsLeafFilter(p, span, scalarWhere) {
 		rawFilt, ok := sink.(RawFilteredColumnSink)
 		if !ok {
 			return false, nil
@@ -190,11 +173,8 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 			return false, nil
 		}
 		rows, handled, rawErr := rawFilt.TryStreamRawFiltered(src.file, c.filter, lower, upper, exclusive, &lq, limit, maxRows, e.Options.Cancel)
-		if rawErr != nil {
-			return true, rawErr
-		}
-		if !handled {
-			return false, nil
+		if rawErr != nil || !handled {
+			return rawErr != nil, rawErr
 		}
 		recordRawStream(e, rows)
 		return true, nil
@@ -212,24 +192,18 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 		}
 	}
 	c.scratch.SplitShapes(sink.SplitShapes())
-	read, err := src.file.VisitColumnBlocks(
-		c.filter, lower, upper, exclusive, limit, 0, nil, &c.scratch, c.blockFn, c.rowFn,
-	)
-	e.Stats.RowsScanned = uint64(read.Rows)
-	e.Stats.CandidateRows = uint64(read.Rows)
-	e.Stats.ProjectedRows = uint64(read.Native)
+	read, err := src.file.VisitColumnBlocks(c.filter, lower, upper, exclusive, limit, 0, nil, &c.scratch, c.blockFn, c.rowFn)
+	e.Stats.RowsScanned, e.Stats.CandidateRows, e.Stats.ProjectedRows = uint64(read.Rows), uint64(read.Rows), uint64(read.Native)
 	e.Stats.BufferedBytes = c.scratch.Bytes()
 	return true, err
 }
 
-// columnStreamEligible proves that p returns stored paths unchanged, in
-// primary order, from every row of span or of the whole table.
 func (p *plan) columnStreamEligible(span *FileRangeSource, sink ColumnSink, scalarWhere bool) bool {
 	if p.grouped || p.hasAggregate || len(p.joins) != 0 || len(p.marks) != 0 ||
 		p.matchCount != 0 || p.requiresSQLDomainScan() || len(p.columns) == 0 {
 		return false
 	}
-	if scalarWhere || (p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath)) {
+	if needsLeafFilter(p, span, scalarWhere) {
 		if _, ok := sink.(RawFilteredColumnSink); !ok {
 			return false
 		}
@@ -253,8 +227,6 @@ func (p *plan) columnStreamEligible(span *FileRangeSource, sink ColumnSink, scal
 	return true
 }
 
-// prepare maps p's output columns to distinct stored paths and reuses the
-// path filter of the previous run when the paths are the same.
 func (c *columnStream) prepare(p *plan) bool {
 	c.wanted, c.values, c.outputs = c.wanted[:0], c.values[:0], c.outputs[:0]
 	for _, column := range p.columns {
@@ -366,14 +338,9 @@ func (c *columnStream) rawStreamMaxRows(resultRows int, resultBytes int64, limit
 func recordRawStream(e *Exec, rows int) {
 	e.Options.EngineStats.SetEngine(ExplainEngineCWPT)
 	e.Options.EngineStats.SetWire(ExplainWireCWPT, 0)
-	e.Stats.RowsScanned = uint64(rows)
-	e.Stats.CandidateRows = uint64(rows)
-	e.Stats.ProjectedRows = uint64(rows)
+	e.Stats.RowsScanned, e.Stats.CandidateRows, e.Stats.ProjectedRows = uint64(rows), uint64(rows), uint64(rows)
 }
 
-// resetForReuse drops what the last run borrowed and scrubs stored values from
-// the buffers it keeps, or drops those too when they exceed maxBytes. The path
-// filter stays: it belongs to the statement that is kept with it.
 func (c *columnStream) resetForReuse(maxBytes int64) {
 	if c.filter == nil || c.bytes() > maxBytes {
 		*c = columnStream{}
@@ -390,7 +357,7 @@ func (c *columnStream) bytes() int64 {
 	}
 	n := c.scratch.Bytes() + 8*int64(cap(c.values)+cap(c.outputs)) + 16*int64(cap(c.paths)+cap(c.wanted)) + 24*int64(cap(c.spelled))
 	for _, path := range c.paths {
-		n += 4 * int64(len(path)) // in the names and twice in the filter
+		n += 4 * int64(len(path))
 	}
-	return n + 256 // the filter and the two callbacks
+	return n + 256
 }

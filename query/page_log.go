@@ -10,21 +10,16 @@ import (
 )
 
 const (
-	// pageLogMemory is how many bytes of a repeated input stay in memory.
 	pageLogMemory = 256 << 10
-	// pageLogWindow is the read buffer of one input over a spilled log.
 	pageLogWindow = 32 << 10
-	// pageLogRetain is the largest buffer that goes back to the pool: a full
-	// log, with room for the slack that append leaves.
 	pageLogRetain = 2 * pageLogMemory
 )
 
-var errPageLogCorrupt = errors.New("query: invalid join input log")
+var (
+	errPageLogCorrupt = errors.New("query: invalid join input log")
+	pageLogPool       = memlife.NewBytePool(0, pageLogRetain)
+)
 
-var pageLogPool = memlife.NewBytePool(0, pageLogRetain)
-
-// scratchBudget charges the scratch files of one statement against its
-// temporary file limit.
 type scratchBudget struct {
 	dir         string
 	used, limit int64
@@ -38,18 +33,14 @@ func (b *scratchBudget) charge(n int) error {
 	return nil
 }
 
-// pageLog holds documents read from an input that cannot rewind. Offsets
-// count from the first document. While keep is set every document stays
-// readable, in memory first and in a scratch file beyond pageLogMemory;
-// otherwise a fill replaces the page before it.
 type pageLog struct {
 	budget  *scratchBudget
 	memory  *[]byte
-	base    int64 // offset of memory[0]
+	base    int64
 	end     int64
 	docs    int
 	pages   int
-	size    int // rows asked for by the current fill
+	size    int
 	sink    PageSink
 	file    spill.Scratch
 	spilled bool
@@ -61,8 +52,6 @@ func (l *pageLog) append(doc []byte, rows int) error {
 	if l.memory == nil {
 		l.memory = pageLogPool.Get(len(doc) + 4)
 	}
-	// A source that delivers more than it was asked for cannot pause, so
-	// even a log that is read once must spill.
 	if len(*l.memory) != 0 && len(*l.memory)+len(doc) > pageLogMemory && (l.keep || rows > l.size) {
 		if err := l.flush(); err != nil {
 			return err
@@ -98,12 +87,9 @@ func (l *pageLog) flush() error {
 	return nil
 }
 
-// fill reads the next page of the input. Small first pages answer an early
-// reader quickly; later ones save requests.
 func (l *pageLog) fill(src PageSource, input, largest int) error {
 	if !l.keep && l.memory != nil {
-		l.base = l.end
-		*l.memory = (*l.memory)[:0]
+		l.base, *l.memory = l.end, (*l.memory)[:0]
 	}
 	l.size = min(largest, 32<<min(2*l.pages, 16))
 	l.pages++
@@ -123,15 +109,12 @@ func (l *pageLog) close() error {
 	return err
 }
 
-// pageLogReader reads a log from any offset through its own window.
 type pageLogReader struct {
-	at     int64 // offset of the next document
+	at     int64
 	window []byte
-	from   int64 // offset of window[0]
+	from   int64
 }
 
-// next returns the document at the reader's offset, borrowed until the next
-// call or fill. The caller checks at against the log's end first.
 func (r *pageLogReader) next(l *pageLog) ([]byte, error) {
 	if r.at >= l.base {
 		b := (*l.memory)[r.at-l.base:]
@@ -154,7 +137,6 @@ func (r *pageLogReader) next(l *pageLog) ([]byte, error) {
 	return b[4 : 4+n : 4+n], nil
 }
 
-// load makes n bytes at the reader's offset available from the file.
 func (r *pageLogReader) load(l *pageLog, n int) ([]byte, error) {
 	if off := r.at - r.from; off >= 0 && off+int64(n) <= int64(len(r.window)) {
 		return r.window[off : off+int64(n)], nil
@@ -166,8 +148,7 @@ func (r *pageLogReader) load(l *pageLog, n int) ([]byte, error) {
 	if cap(r.window) < size {
 		r.window = make([]byte, size)
 	}
-	r.window = r.window[:size]
-	r.from = r.at
+	r.window, r.from = r.window[:size], r.at
 	if _, err := l.file.ReadAt(r.window, r.at); err != nil {
 		r.window = r.window[:0]
 		return nil, err
@@ -175,9 +156,6 @@ func (r *pageLogReader) load(l *pageLog, n int) ([]byte, error) {
 	return r.window[:n], nil
 }
 
-// pageMasks keeps one bitmap of matched rows per page of an input. Pages
-// have stable ordinals. Only the tail spills, with sparse zeroes for pages
-// without a match.
 type pageMasks struct {
 	words   []uint64
 	file    spill.Scratch
@@ -196,7 +174,6 @@ func (m *pageMasks) close() error {
 	return m.file.Close()
 }
 
-// mask adds matches to page i and returns all of its matches so far.
 func (m *pageMasks) mask(b *scratchBudget, i int, add uint64) (uint64, error) {
 	if i < pageMaskWords {
 		if i >= len(m.words) {
@@ -222,8 +199,7 @@ func (m *pageMasks) mask(b *scratchBudget, i int, add uint64) (uint64, error) {
 	}
 	off := int64(i-pageMaskWords) * 8
 	var raw [8]byte
-	n, err := m.file.ReadAt(raw[:], off)
-	if err != nil && !(err == io.EOF && n == 0) {
+	if n, err := m.file.ReadAt(raw[:], off); err != nil && !(err == io.EOF && n == 0) {
 		return 0, err
 	}
 	v := binary.LittleEndian.Uint64(raw[:])
@@ -237,6 +213,6 @@ func (m *pageMasks) mask(b *scratchBudget, i int, add uint64) (uint64, error) {
 	}
 	v |= add
 	binary.LittleEndian.PutUint64(raw[:], v)
-	_, err = m.file.WriteAt(raw[:], off)
+	_, err := m.file.WriteAt(raw[:], off)
 	return v, err
 }

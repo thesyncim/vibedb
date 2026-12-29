@@ -10,19 +10,11 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-// pageJoin runs a join of any number of tables over page combinations. It
-// walks the combinations depth first: each prefix of inputs stays fixed while
-// the input after it is read to its end. An outer stage decides an unmatched
-// row only after every page on the other side: rows of the prefix on the last
-// page of the stage, rows of a RIGHT or FULL stage in a final pass over that
-// input, with the rows matched so far kept as one bitmap per page.
-//
-// Inputs that cannot rewind keep their rows in a log. An input that is known
-// to be read once, because the whole prefix fits its first pages, keeps none.
+// pageJoin runs a join of any number of tables over page combinations depth first.
 type pageJoin struct {
 	inputs []pageJoinInput
 	names  []NamedSnapshot
-	pages  []MultiOuterPage // one per input; empty without outer stages
+	pages  []MultiOuterPage
 	pageJoinRun
 }
 
@@ -32,11 +24,11 @@ type pageJoinRun struct {
 	ownsPlan  bool
 	open      bool
 	started   bool
-	swapped   bool // a two-table RIGHT join holds its right input fixed
-	rights    bool // some stage preserves its right input
-	empty     bool // the first input is empty and nothing else is preserved
-	stop      bool // an inner join met an empty input
-	dropBatch bool // limits pool storage independently of the caller's page limit
+	swapped   bool
+	rights    bool
+	empty     bool
+	stop      bool
+	dropBatch bool
 	largest   int
 	retain    int64
 }
@@ -47,14 +39,14 @@ type pageJoinInput struct {
 	reader  pageLogReader
 	masks   pageMasks
 	log     pageLog
-	holder  int // the input whose log holds this table's rows
+	holder  int
 	width   int
-	ordinal int // pages read in this pass
+	ordinal int
 	right   bool
-	rewinds bool // the source repeats this input by itself
-	active  bool // this pass has more pages
-	direct  bool // read once: no later prefix exists
-	anti    bool // final pass, for unmatched rows
+	rewinds bool
+	active  bool
+	direct  bool
+	anti    bool
 	large   bool
 }
 
@@ -72,8 +64,7 @@ func (j *pageJoin) resetForPool() bool {
 		in.batch.Reset()
 		in.masks = pageMasks{words: memlife.ReuseCap(in.masks.words, 2*pageMaskWords)}
 		in.reader = pageLogReader{window: memlife.ReuseBytes(in.reader.window, pageLogWindow)}
-		in.sink = PageSink{}
-		in.width, in.ordinal, in.holder = 0, 0, 0
+		in.sink, in.width, in.ordinal, in.holder = PageSink{}, 0, 0, 0
 		in.right, in.rewinds, in.active, in.direct, in.anti, in.large = false, false, false, false, false, false
 	}
 	j.names = memlife.ResetSlice(j.names[:cap(j.names)], 8)
@@ -97,13 +88,9 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 	j.budget = scratchBudget{dir: opts.spillDir, limit: opts.spillBytes}
 	j.largest, j.retain = d.limits.Input, d.limits.Retain
 	if cap(j.inputs) < n {
-		j.inputs = make([]pageJoinInput, n)
-		j.names = make([]NamedSnapshot, n)
+		j.inputs, j.names = make([]pageJoinInput, n), make([]NamedSnapshot, n)
 	}
 	j.inputs, j.names = j.inputs[:n], j.names[:n]
-	// Bound the rows of one combination: 1,024 pairs for a nested loop, and
-	// 4,096 where every stage has a key to probe with. Earlier inputs get the
-	// remainder, so fewer prefixes repeat the inputs after them.
 	outer, self, budget := false, false, 12
 	for i := 1; i < n; i++ {
 		l, r := pageJoinPreserves(from[i].Join)
@@ -116,9 +103,7 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 		in := &j.inputs[i]
 		share := min(6, budget/(i+1))
 		budget -= share
-		in.width, in.holder = 1<<share, i
-		in.log.budget = &j.budget
-		in.rewinds = src.Rewind(i)
+		in.width, in.holder, in.log.budget, in.rewinds = 1<<share, i, &j.budget, src.Rewind(i)
 		_, in.right = pageJoinPreserves(from[i].Join)
 	}
 	for i := range j.inputs {
@@ -127,8 +112,6 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 			if from[k].Name != from[i].Name {
 				continue
 			}
-			// The catalog of one run is keyed by table name, so a repeated
-			// table gets a private name.
 			self = true
 			j.names[i].Name = pageJoinName(i)
 			j.inputs[i].holder = k
@@ -137,8 +120,7 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 		}
 	}
 	if n == 2 && from[1].Join == sqlast.JoinRight {
-		j.swapped, j.rights = true, false
-		j.inputs[1].right = false
+		j.swapped, j.rights, j.inputs[1].right = true, false, false
 	}
 	if outer {
 		if cap(j.pages) < n {
@@ -147,8 +129,6 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 		j.pages = j.pages[:n]
 	}
 	j.plan = d.statement
-	// The storage join of two tables has no page hooks; its FULL form always
-	// takes the general pipeline, whose extra misses the page state drops.
 	if full := outer && d.statement.relationJoin() == nil; self || full {
 		return j.preparePlan(d.statement, outer && n == 2)
 	}
@@ -158,7 +138,6 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 func (j *pageJoin) preparePlan(s *Statement, full bool) (err error) {
 	j.ownsPlan = true
 	if full {
-		// Only this shape needs a FULL plan, so the statement's cached plan is one.
 		if j.plan = s.pagePlan; j.plan != nil {
 			s.pagePlan = nil
 			return nil
@@ -170,8 +149,6 @@ func (j *pageJoin) preparePlan(s *Statement, full bool) (err error) {
 	return err
 }
 
-// takePagePlan returns the statement prepared over private table names. It is
-// kept with the statement between executions.
 func (s *Statement) takePagePlan(names []NamedSnapshot) (*Statement, error) {
 	if p := s.pagePlan; p != nil {
 		s.pagePlan = nil
@@ -180,8 +157,6 @@ func (s *Statement) takePagePlan(names []NamedSnapshot) (*Statement, error) {
 	return s.preparePagePlan(names, false)
 }
 
-// keepPagePlan returns a plan to the statement, which may have been released
-// while its cursor was open.
 func (s *Statement) keepPagePlan(p *Statement) {
 	if s.tree != nil && s.pagePlan == nil && len(s.tree.Columns) <= 16 {
 		s.pagePlan = p
@@ -190,9 +165,6 @@ func (s *Statement) keepPagePlan(p *Statement) {
 	}
 }
 
-// preparePagePlan prepares the statement again with its tables under names,
-// and its join as FULL if asked: the match state of the pages then drops the
-// rows that the authored join does not preserve.
 func (s *Statement) preparePagePlan(names []NamedSnapshot, full bool) (*Statement, error) {
 	tree := *s.tree
 	tree.From = append([]sqlast.TableRef(nil), s.tree.From...)
@@ -217,9 +189,6 @@ func pageJoinName(i int) string {
 	return "\x00join" + strconv.Itoa(i)
 }
 
-// at maps a depth of the walk to its input.
-func (j *pageJoin) at(depth int) *pageJoinInput { return &j.inputs[j.index(depth)] }
-
 func (j *pageJoin) index(depth int) int {
 	if j.swapped {
 		return 1 - depth
@@ -227,7 +196,8 @@ func (j *pageJoin) index(depth int) int {
 	return depth
 }
 
-// next evaluates the next page combination.
+func (j *pageJoin) at(depth int) *pageJoinInput { return &j.inputs[j.index(depth)] }
+
 func (j *pageJoin) next(d *PageDriver, src PageSource) (Cursor, bool, error) {
 	if !j.open {
 		if err := j.start(d, src); err != nil {
@@ -258,8 +228,7 @@ func (j *pageJoin) next(d *PageDriver, src PageSource) (Cursor, bool, error) {
 		return Cursor{}, false, err
 	}
 	for i := range j.pages {
-		in, p := &j.inputs[i], &j.pages[i]
-		if in.right && !p.Anti && p.RightMatches != 0 {
+		if in, p := &j.inputs[i], &j.pages[i]; in.right && !p.Anti && p.RightMatches != 0 {
 			if _, err := in.masks.mask(&j.budget, in.ordinal-1, p.RightMatches); err != nil {
 				return Cursor{}, false, err
 			}
@@ -268,8 +237,6 @@ func (j *pageJoin) next(d *PageDriver, src PageSource) (Cursor, bool, error) {
 	return c, true, d.budget.Admit(&d.exec.Result)
 }
 
-// complete joins small inputs in one run. A selective join often fits even
-// when the product of its inputs is large; the executor checks each stage.
 func (j *pageJoin) complete(d *PageDriver, src PageSource) (Cursor, bool, error) {
 	fits := true
 	for i := range j.inputs {
@@ -278,8 +245,6 @@ func (j *pageJoin) complete(d *PageDriver, src PageSource) (Cursor, bool, error)
 			j.names[i].Snapshot = h.batch.Snapshot()
 			continue
 		}
-		// The page of one shard can be short, so read on until the input
-		// ends or proves too large. The walk starts over with these rows.
 		keep := in.log.keep
 		in.log.keep = true
 		for !in.rewinds && !in.log.ended && in.log.docs <= 64 {
@@ -295,13 +260,7 @@ func (j *pageJoin) complete(d *PageDriver, src PageSource) (Cursor, bool, error)
 		if err := j.load(src, d.exec.Options.Cancel, i, 64); err != nil {
 			return Cursor{}, false, err
 		}
-		if in.active {
-			fits = false
-			break
-		}
-		if i == 0 && !j.rights && in.batch.Snapshot().Len() == 0 {
-			// Nothing can follow an empty first input. The walk runs the
-			// statement once without reading the others.
+		if in.active || (i == 0 && !j.rights && in.batch.Snapshot().Len() == 0) {
 			fits = false
 			break
 		}
@@ -323,9 +282,6 @@ func (j *pageJoin) complete(d *PageDriver, src PageSource) (Cursor, bool, error)
 	return Cursor{}, false, nil
 }
 
-// advance moves to the next page of the input at depth, and of the inputs
-// before it when that one ends. A missing input still yields an empty page,
-// so that later RIGHT and FULL stages can preserve their rows.
 func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool, error) {
 	i := j.index(depth)
 	in := &j.inputs[i]
@@ -350,8 +306,6 @@ func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool,
 				if !in.right {
 					return false, nil
 				}
-				// Every earlier input is exhausted. Empty them all, so that
-				// the final pass cannot repeat a match.
 				for k := range i {
 					j.inputs[k].batch.Reset()
 					j.names[k].Snapshot = j.inputs[k].batch.Snapshot()
@@ -388,7 +342,6 @@ func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool,
 		if in.batch.Snapshot().Len() != bits.OnesCount64(matched) {
 			break
 		}
-		// Every row of this page matched: no need to probe the stages after.
 		if !in.active {
 			return false, nil
 		}
@@ -397,8 +350,7 @@ func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool,
 		j.empty = true
 	}
 	if page != nil {
-		page.Final = !in.active
-		page.RightMatches = 0
+		page.Final, page.RightMatches = !in.active, 0
 	} else if in.ordinal == 1 && !in.active && in.batch.Snapshot().Len() == 0 {
 		j.stop = true
 	}
@@ -406,9 +358,6 @@ func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool,
 	return true, nil
 }
 
-// load replaces the batch of input i with its next page of up to width rows,
-// starting over when no pass is active. Page boundaries depend only on the
-// rows, so a repeated pass sees the same pages.
 func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) (err error) {
 	if err := cancel.err(); err != nil {
 		return err
@@ -425,8 +374,7 @@ func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) (err e
 		if !in.active && !src.Rewind(i) {
 			return errors.New("query: join input cannot rewind")
 		}
-		more, err := src.ReadPage(i, width, sink)
-		in.active = more
+		in.active, err = src.ReadPage(i, width, sink)
 		return err
 	}
 	log := &j.inputs[in.holder].log
