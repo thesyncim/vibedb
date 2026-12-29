@@ -12,8 +12,6 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -280,13 +278,13 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 			}
 		}
 	}
-	var certificate replicatedstate.RelationImageCertificate
-	var audit *replicatedstate.SchemaImageAudit
+	var certificate schemacat.RelationImageCertificate
+	var audit *schemacat.SchemaImageAudit
 	if handoff != nil {
-		audit, err = replicatedstate.AuditSchemaImages(binding, relations)
+		audit, err = schemacat.AuditSchemaImages(binding, relations)
 		certificate = audit.Certificate()
 	} else {
-		certificate, err = replicatedstate.CertifyRelationImages(binding, relations)
+		certificate, err = schemacat.CertifyRelationImages(binding, relations)
 	}
 	if err != nil || certificate.ManifestDigest != image.RelationManifestDigest {
 		return proof, errors.Join(err, ErrReplicatedSchemaCatalogImage)
@@ -296,15 +294,15 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 			return proof, ErrTransactionConflict
 		}
 	}
-	contract, err := replicatedstate.RelationBundleApplyContractDigest(
-		binding, relations, replicatedstate.BundleApplyContractOptions{
+	contract, err := schemacat.RelationBundleApplyContractDigest(
+		binding, relations, schemacat.BundleApplyContractOptions{
 			MaxSessions: applyIdentity.MaxSessions, RetryWindow: applyIdentity.RetryWindow,
 			RequestLedgerCapacityBytes:       applyIdentity.RequestLedgerCapacityBytes,
 			RequestLedgerCleanupReserveBytes: applyIdentity.RequestLedgerCleanupReserveBytes,
-			RequestLedgerRange: replicatedstate.RequestLedgerRange{
-				Start:    requestledger.LedgerHome(applyIdentity.RequestLedgerRangeStart),
-				End:      requestledger.LedgerHome(applyIdentity.RequestLedgerRangeEnd),
-				Identity: requestledger.Digest(applyIdentity.RequestLedgerRangeIdentity),
+			RequestLedgerRange: schemacat.RequestLedgerRange{
+				Start:    schemacat.LedgerHome(applyIdentity.RequestLedgerRangeStart),
+				End:      schemacat.LedgerHome(applyIdentity.RequestLedgerRangeEnd),
+				Identity: schemacat.RequestLedgerDigest(applyIdentity.RequestLedgerRangeIdentity),
 			},
 		},
 	)

@@ -7,8 +7,6 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -203,7 +201,7 @@ func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64
 		SourceCanonical:     canonical,
 	}, nil
 }
-func (h schemaCatTransitionHost) VerifySourceCatalogMatchesLocked(sourceRaw []byte, expectedFrom replicatedstate.Binding, expectedManifest [32]byte) error {
+func (h schemaCatTransitionHost) VerifySourceCatalogMatchesLocked(sourceRaw []byte, expectedFrom schemacat.Binding, expectedManifest [32]byte) error {
 	h.a.database.mu.RLock()
 	base := *h.a.database.catalog.getReplicatedShardStore()
 	applyProfile := *h.a.database.catalog.getReplicatedApply()
@@ -250,22 +248,22 @@ func (h schemaCatDiscardHost) SchemaGeneration() (uint64, bool) {
 func (h schemaCatDiscardHost) CaptureTable() *durable.Table {
 	return h.a.database.getReplicatedCaptureTable()
 }
-func (h schemaCatDiscardHost) SchemaCapture() *schemachange.SourceCapture {
+func (h schemaCatDiscardHost) SchemaCapture() *schemacat.SourceCapture {
 	return h.a.schemaCapture
 }
-func (h schemaCatDiscardHost) SetSchemaCapture(c *schemachange.SourceCapture) {
+func (h schemaCatDiscardHost) SetSchemaCapture(c *schemacat.SourceCapture) {
 	h.a.schemaCapture = c
 }
-func (h schemaCatDiscardHost) AttachTransitionCaptureTarget(target replicatedstate.TransitionCaptureTarget) error {
+func (h schemaCatDiscardHost) AttachTransitionCaptureTarget(target schemacat.TransitionCaptureTarget) error {
 	return h.a.machine.AttachTransitionCaptureTarget(target)
 }
-func (h schemaCatDiscardHost) DiscardUnpublishedCapture(capture *schemachange.SourceCapture, header [32]byte, generation uint64) (bool, error) {
+func (h schemaCatDiscardHost) DiscardUnpublishedCapture(capture *schemacat.SourceCapture, header [32]byte, generation uint64) (bool, error) {
 	return h.a.machine.DiscardUnpublishedCapture(capture, header, generation)
 }
-func (h schemaCatDiscardHost) ReadShadowRecord(root *os.Root) ([32]byte, uint64, schemachange.CaptureConfig, []byte, bool, func(string) (bool, error), error) {
+func (h schemaCatDiscardHost) ReadShadowRecord(root *os.Root) ([32]byte, uint64, schemacat.CaptureConfig, []byte, bool, func(string) (bool, error), error) {
 	shadow, found, err := readSchemaDDLShadowRecord(root)
 	if err != nil || !found {
-		return [32]byte{}, 0, schemachange.CaptureConfig{}, nil, found, nil, err
+		return [32]byte{}, 0, schemacat.CaptureConfig{}, nil, found, nil, err
 	}
 	matchesRetired := func(path string) (bool, error) {
 		lineage, selected, err := selectedSchemaLineage(path)

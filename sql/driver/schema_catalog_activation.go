@@ -7,7 +7,6 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -52,7 +51,7 @@ func PublishedReplicatedSchemaActivationIdentity(
 	if err != nil || record.targetDigest != image.Digest {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
+	transition, err := schemacat.OpenSchemaTransition(record.command)
 	rs := catalog.getReplicatedShardStore()
 	applyMeta := catalog.getReplicatedApply()
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
@@ -116,7 +115,7 @@ func (a *ReplicatedApply) ReplicatedSchemaCatalogCASDigest(
 // command only when its target catalog is the currently durable catalog.
 func ObservePublishedReplicatedSchemaTransition(
 	path string,
-) (replicatedstate.SchemaTransitionView, bool, error) {
+) (schemacat.SchemaTransitionView, bool, error) {
 	return schemacat.ObservePublishedTransition(path, schemaCatActivationDeps())
 }
 
@@ -125,7 +124,7 @@ func ObservePublishedReplicatedSchemaTransition(
 // publication.
 func ObservePersistedReplicatedSchemaTransition(
 	path string,
-) (replicatedstate.SchemaTransitionView, bool, error) {
+) (schemacat.SchemaTransitionView, bool, error) {
 	return schemacat.ObservePersistedTransition(path, schemaCatActivationDeps())
 }
 
@@ -182,10 +181,10 @@ func validateReplicatedOpenRequest(
 }
 
 func resolveCommittedSchemaTransition(
-	transition replicatedstate.SchemaTransitionView,
+	transition schemacat.SchemaTransitionView,
 	rawCommand []byte,
 	committedRaw string,
-) ([]byte, replicatedstate.SchemaTransitionView, error) {
+) ([]byte, schemacat.SchemaTransitionView, error) {
 	return schemacat.ResolveCommittedTransition(transition, rawCommand, committedRaw, ErrReplicatedSchemaCatalogImage)
 }
 
@@ -230,7 +229,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	if err != nil || !activationFound || record.targetDigest != image.Digest {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	transition, err := replicatedstate.OpenSchemaTransition(record.command)
+	transition, err := schemacat.OpenSchemaTransition(record.command)
 	if err != nil || transition.ToSchemaGeneration != image.SchemaGeneration ||
 		transition.ToManifest != image.RelationManifestDigest ||
 		transition.ToApplyContract == ([32]byte{}) {

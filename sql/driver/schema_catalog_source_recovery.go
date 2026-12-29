@@ -4,12 +4,11 @@ package driver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
 // ErrSchemaSourceNotCommitted identifies an authenticated prepared source cut,
 // not a corrupt, mismatched, or outcome-unknown recovery attempt.
-var ErrSchemaSourceNotCommitted = replicatedstate.ErrSchemaSourceNotCommitted
+var ErrSchemaSourceNotCommitted = schemacat.ErrSchemaSourceNotCommitted
 
 // OpenReplicatedShardStoreWithSchemaSourceTransition opens the original source
 // membership without selecting or publishing its prepared replacement.
