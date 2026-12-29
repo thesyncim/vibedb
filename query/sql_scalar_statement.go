@@ -440,8 +440,11 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 			"HAVING must filter every group before a post-output stable ORDER BY stage can apply LIMIT/OFFSET")
 	}
 	if exprHasScalar(s.tree.Where) && (len(s.tree.GroupBy) != 0 || selectHasAggregate(s.tree)) {
+		// stageGroupedScalarPredicate rewrites non-correlated grouped queries
+		// with computed scalar WHERE before prepareScalar; keep this guard so
+		// no bypassed path can run a row predicate after aggregation.
 		return sqlast.NewFeatureNotSupportedError(s.text, firstScalarExprPos(s.tree.Where),
-			"computed scalar WHERE expressions must run before grouping and cannot yet share a grouped statement")
+			"computed scalar WHERE expressions must be staged before grouping")
 	}
 	runtime := new(statementScalar)
 	// Slot zero is a bound ==> node, so SCORE()'s slot starts unbound; the

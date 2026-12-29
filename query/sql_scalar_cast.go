@@ -51,13 +51,8 @@ func (r *statementScalar) evalCast(
 		if left.value.kind == kindNumber && node.cast == sqlast.ScalarCastText {
 			if sourceNode.sqlType.IsFloat() {
 				if v, ok := scalarNumberToFloat64(left.value); ok {
-					start := len(*arena)
-					if sourceNode.sqlType == sqlast.SQLTypeFloat4 {
-						*arena = pginput.AppendFloat4(*arena, float32(v))
-					} else {
-						*arena = pginput.AppendFloat8(*arena, v)
-					}
-					return arenaStringValue(arena, start), nil
+					res := pgFloatTypedResult(arena, v, sourceNode.sqlType == sqlast.SQLTypeFloat4)
+					return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String(res.value.num)}}, nil
 				}
 			} else if len(left.value.num) > 0 && hasASCIIExponentBytes(left.value.num) {
 				start := len(*arena)
@@ -208,10 +203,18 @@ func castScalarFloat(node *statementScalarNode, left statementScalarValue, arena
 	var f float64
 	switch left.value.kind {
 	case kindNumber:
+		if !left.value.isInt {
+			if _, ferr := strconv.ParseFloat(byteview.String(left.value.num), bits); errors.Is(ferr, strconv.ErrRange) {
+				return statementScalarValue{}, &ScalarFloatRangeError{Pos: node.pos, Type: node.sqlType}
+			}
+		}
 		var ok bool
 		f, ok = scalarFloat64(left.value)
 		if !ok {
 			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: target}
+		}
+		if isFloat4 && !math.IsInf(f, 0) && math.IsInf(float64(float32(f)), 0) {
+			return statementScalarValue{}, &ScalarFloatRangeError{Pos: node.pos, Type: node.sqlType}
 		}
 	case kindString:
 		trimmed := strings.TrimSpace(left.value.sval)
@@ -234,14 +237,7 @@ func castScalarFloat(node *statementScalarNode, left statementScalarValue, arena
 			Pos: node.pos, Operation: "cast to " + node.sqlType.String(), Left: valueTypeOfScalar(left.value), Right: TypeAny,
 		}
 	}
-	start := len(*arena)
-	if isFloat4 {
-		*arena = pginput.AppendFloat4(*arena, float32(f))
-	} else {
-		*arena = pginput.AppendFloat8(*arena, f)
-	}
-	raw := (*arena)[start:len(*arena):len(*arena)]
-	return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
+	return pgFloatTypedResult(arena, f, isFloat4), nil
 }
 
 // ScalarFloatRangeError reports an out-of-range real/double precision literal cast.
@@ -448,6 +444,10 @@ func castScalarArray(
 
 	inner := text[1 : len(text)-1]
 	start := len(*arena)
+	badArray := func() (statementScalarValue, error) {
+		*arena = (*arena)[:start]
+		return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+	}
 	*arena = append(*arena, '[')
 	if len(trimSQLSpace(inner)) > 0 {
 		first := true
@@ -460,8 +460,7 @@ func castScalarArray(
 				i++
 			}
 			if i >= len(inner) {
-				*arena = (*arena)[:start]
-				return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+				return badArray()
 			}
 			if inner[i] == '"' {
 				i++
@@ -485,17 +484,15 @@ func castScalarArray(
 					i++
 				}
 				if !closed {
-					*arena = (*arena)[:start]
-					return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+					return badArray()
 				}
 				*arena = append(*arena, '"')
 				for i < len(inner) && isASCIISpace(inner[i]) {
 					i++
 				}
 				if i < len(inner) {
-					if inner[i] != ',' {
-						*arena = (*arena)[:start]
-						return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+					if inner[i] != ',' || i+1 >= len(inner) {
+						return badArray()
 					}
 					i++
 				}
@@ -506,8 +503,14 @@ func castScalarArray(
 				i++
 			}
 			elem := trimSQLSpace(inner[elemStart:i])
+			if len(elem) == 0 {
+				return badArray()
+			}
 			if i < len(inner) && inner[i] == ',' {
 				i++
+				if i >= len(inner) {
+					return badArray()
+				}
 			}
 			if len(elem) == 4 &&
 				(elem[0]|0x20) == 'n' && (elem[1]|0x20) == 'u' &&
@@ -575,11 +578,11 @@ func evalScalarSubscript(
 	if len(raw) < 2 || raw[0] != '[' {
 		return nullScalarValue(), nil
 	}
-	target := int(idx - 1)
+	target := idx - 1
 	var found vibejson.RawValue
 	hasFound := false
 	_ = vibejson.EachArray(raw, func(i int, elem vibejson.RawValue) error {
-		if i == target {
+		if int64(i) == target {
 			found = elem
 			hasFound = true
 		}
