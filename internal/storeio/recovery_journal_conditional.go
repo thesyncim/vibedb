@@ -2,7 +2,6 @@ package storeio
 
 import (
 	"encoding/binary"
-	"fmt"
 )
 
 // Conditional batch records (kind 4) are the prepare half of a multi-table
@@ -56,10 +55,6 @@ func encodeRecoveryConditionalBatchRecordPrepared(dst []byte, sectorSize uint32,
 	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, true)
 }
 
-func decodeRecoveryConditionalBatchRecord(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, discard bool) (RecoveryRecord, int, error) {
-	return decodeRecoveryBatchFrame(src, sectorSize, expectedSequence, recoveryRecordKindConditionalBatch, scratch, discard, true)
-}
-
 // RecoveryConditionalBatchRecordPaddedSize returns the on-disk byte cost of one
 // conditional batch record carrying entries, padded to the sector granule.
 // Unrepresentable inputs saturate at the largest int, matching
@@ -80,13 +75,7 @@ func RecoveryConditionalBatchRecordPaddedSize(
 func (rj *RecoveryJournal) PrepareConditionalBatch(
 	entries []RecoveryBatchEntry,
 ) (RecoveryBatchPlan, error) {
-	plan, ok := prepareRecoveryConditionalBatch(rj.header.SectorSize, entries)
-	if !ok {
-		return RecoveryBatchPlan{}, fmt.Errorf(
-			"%w: conditional batch record length", ErrInvalidWrite,
-		)
-	}
-	return plan, nil
+	return rj.prepareBatchKind(recoveryRecordKindConditionalBatch, "conditional batch", entries)
 }
 
 // FitsConditionalBatch reports whether one conditional batch record carrying

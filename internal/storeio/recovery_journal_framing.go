@@ -669,12 +669,7 @@ func EncodeRecoveryRecord(dst []byte, sectorSize uint32, rec RecoveryRecord) (in
 func DecodeRecoveryRecord(
 	src []byte, sectorSize uint32, expectedSequence uint64,
 ) (RecoveryRecord, int, error) {
-	return decodeRecoveryInto(src, sectorSize, expectedSequence, nil)
-}
-
-// decodeRecoveryInto may borrow entries from scratch for the returned record.
-func decodeRecoveryInto(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry) (RecoveryRecord, int, error) {
-	return scanRecoveryRecord(src, sectorSize, expectedSequence, scratch, false)
+	return scanRecoveryRecord(src, sectorSize, expectedSequence, nil, false)
 }
 
 // scanRecoveryRecord validates the same framing and semantics for replay and
@@ -699,11 +694,11 @@ func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence u
 	kind := binary.LittleEndian.Uint16(src[4:6])
 	switch kind {
 	case recoveryRecordKindBatch, recoveryRecordKindDeltaBatch:
-		return decodeRecoveryBatchRecord(src, sectorSize, expectedSequence, kind, scratch, discard)
+		return decodeRecoveryBatchFrame(src, sectorSize, expectedSequence, kind, scratch, discard, false)
 	case recoveryRecordKindCompressedBatch, recoveryRecordKindCompressedDeltaBatch:
 		return decodeRecoveryCompressedBatchRecord(src, sectorSize, expectedSequence, kind, scratch, vjwSc, discard)
 	case recoveryRecordKindConditionalBatch:
-		return decodeRecoveryConditionalBatchRecord(src, sectorSize, expectedSequence, scratch, discard)
+		return decodeRecoveryBatchFrame(src, sectorSize, expectedSequence, recoveryRecordKindConditionalBatch, scratch, discard, true)
 	}
 	sequence := binary.LittleEndian.Uint64(src[8:16])
 	if sequence != expectedSequence && sequence != 0 {

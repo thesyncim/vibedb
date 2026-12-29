@@ -130,6 +130,13 @@ func alignRecoveryUp(target, limit, sector uint64) (uint64, bool) {
 	return target, true
 }
 
+func alignRecoveryUpOrMax(target, maxCap, sector uint64) uint64 {
+	if aligned, ok := alignRecoveryUp(target, maxCap, sector); ok {
+		return aligned
+	}
+	return maxCap
+}
+
 func roundUpRecoveryCapacity(capacity, sector uint64) (uint64, bool) {
 	if capacity == 0 {
 		return 0, false
@@ -163,11 +170,7 @@ func nextAdaptiveJournalCapacity(current, needed, maxCap, sector uint64) (uint64
 	if target < needed {
 		target = needed
 	}
-	if aligned, ok := alignRecoveryUp(target, maxCap, sector); ok {
-		target = aligned
-	} else {
-		target = maxCap
-	}
+	target = alignRecoveryUpOrMax(target, maxCap, sector)
 	return target, target >= needed && target <= maxCap && target%sector == 0
 }
 
@@ -285,11 +288,7 @@ func (rj *RecoveryJournal) RaiseAdaptiveFloor(target uint64, powerSafe bool) err
 	if sector == 0 || target <= rj.header.Capacity {
 		return nil
 	}
-	if aligned, ok := alignRecoveryUp(target, rj.header.MaxCapacity, sector); ok {
-		target = aligned
-	} else {
-		target = rj.header.MaxCapacity
-	}
+	target = alignRecoveryUpOrMax(target, rj.header.MaxCapacity, sector)
 	if target <= rj.header.Capacity {
 		return nil
 	}
