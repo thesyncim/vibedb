@@ -289,6 +289,11 @@ func (p *plan) runMultiColumnarTopN(
 	if !p.columnarTopNEligible() {
 		return false, nil
 	}
+	if len(snaps) == 1 && !unbounded && p.where == nil && len(preds) == 0 && !hasUnhandled && len(p.order) == 1 {
+		if handled, err := p.tryRunColumnarDynamicTopK(e, snaps[0], projCols, sc, stats); handled || err != nil {
+			return handled, err
+		}
+	}
 	var orderSlotsBuf [16]int
 	var projSlotsBuf [32]int
 	orderSlots, projSlots := p.fillTopNSlots(sc, orderSlotsBuf[:], projSlotsBuf[:])
@@ -301,42 +306,76 @@ func (p *plan) runMultiColumnarTopN(
 		ws[w].topN.reset(k, p.order, len(p.columns))
 	}
 
-	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
-		func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-			ww := &ws[wIdx]
-			if err := e.Workspace.cancel.err(); err != nil {
-				return err
-			}
-			dst := ww.cSc.ensureDecodeBatch()
-			where := p.columnarResidual(hasUnhandled, residual)
-			var err error
-			ww.sel16Buf, err = decodeWideOrSparse(e, dst, stripe, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
-				func(b *columnbatch.Batch, sel16 []uint16) error {
-					if hasDynamicTopNCol(b, orderSlots, projSlots) {
-						return errColumnarNeedFallback
-					}
-					sel16, active, ferr := where.filterColumnar(b, sc.valToBatch, sel16, &ww.pred)
-					if ferr != nil || active == 0 {
-						return ferr
-					}
-					for idx := 0; idx < active; idx++ {
-						row := idx
-						if sel16 != nil {
-							row = int(sel16[idx])
-						}
-						if unbounded {
-							if ww.topN.count >= maxUnboundedOrderRows {
-								return errColumnarNeedFallback
-							}
-							ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
-						} else if ww.topN.count < k || rowBeatsHeapRoot(b, row, &ww.topN, orderSlots, 0) {
-							ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
-						}
-					}
-					return nil
-				})
+	var (
+		cs      CompressedExecStats
+		scanErr error
+	)
+	processTopNBlock := func(ww *fileColumnarWorker, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+		if err := e.Workspace.cancel.err(); err != nil {
 			return err
+		}
+		dst := ww.cSc.ensureDecodeBatch()
+		where := p.columnarResidual(hasUnhandled, residual)
+		var err error
+		ww.sel16Buf, err = decodeWideOrSparse(e, dst, stripe, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+			func(b *columnbatch.Batch, sel16 []uint16) error {
+				if hasDynamicTopNCol(b, orderSlots, projSlots) {
+					return errColumnarNeedFallback
+				}
+				sel16, active, ferr := where.filterColumnar(b, sc.valToBatch, sel16, &ww.pred)
+				if ferr != nil || active == 0 {
+					return ferr
+				}
+				for idx := 0; idx < active; idx++ {
+					row := idx
+					if sel16 != nil {
+						row = int(sel16[idx])
+					}
+					if unbounded {
+						if ww.topN.count >= maxUnboundedOrderRows {
+							return errColumnarNeedFallback
+						}
+						ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
+					} else if ww.topN.count < k || rowBeatsHeapRoot(b, row, &ww.topN, orderSlots, 0) {
+						ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
+					}
+				}
+				return nil
+			})
+		return err
+	}
+
+	if workers == 1 && len(snaps) == 1 && !unbounded && len(p.order) == 1 && orderSlots[0] >= 0 && orderSlots[0] < len(projCols) {
+		orderPhysCol := projCols[orderSlots[0]]
+		orderDir := p.order[0].dir
+		ww := &ws[0]
+		sc0 := cScs[0]
+		scanErr = snaps[0].ScanColumnarRawStripesInto(&sc0.rawScan, func(v *durable.ColumnarRawBlockView) error {
+			if canSkipWideBlockForTopK(v.SkipMeta(), orderPhysCol, &ww.topN, k, orderDir) {
+				rows := uint64(v.Rows())
+				cs.BlocksTotal++
+				cs.BlocksSkippedMinMax++
+				cs.RowsTotal += rows
+				cs.RowsSkipped += rows
+				return nil
+			}
+			stripe, skip, merr := recordAndMaterializeBlock(&cs, sc0, v, preds)
+			if merr != nil || skip {
+				return merr
+			}
+			sel, hasSel, residual, matched, merr := evalStripePreds(stripe, v.Rows(), preds, sc0)
+			if merr != nil || (hasSel && len(sel) == 0) {
+				return merr
+			}
+			cs.RowsMatched += matched
+			return processTopNBlock(ww, v.Rows(), stripe, sel, hasSel, residual)
 		})
+	} else {
+		cs, scanErr = scanWideBlocksParallel(snaps, workers, preds, cScs,
+			func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+				return processTopNBlock(&ws[wIdx], blockRows, stripe, sel, hasSel, residual)
+			})
+	}
 	if scanErr != nil {
 		return columnarScanErr(scanErr)
 	}
