@@ -15,6 +15,9 @@ import (
 )
 
 func TestObservabilityHTTPStatStatementsActivityResetAndPrometheus(t *testing.T) {
+	if !observabilityClusterAggregationEnabled {
+		t.Skip("cluster aggregation is disabled in noext builds")
+	}
 	// Set up an OTLP mock collector and exporter to verify OTel metrics in /metrics.
 	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

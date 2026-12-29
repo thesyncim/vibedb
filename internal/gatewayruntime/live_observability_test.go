@@ -76,6 +76,9 @@ func TestLiveObservabilityZeroAllocWhenDisabled(t *testing.T) {
 }
 
 func TestLiveObservabilityTwoPeerClusterFanOutOTLPExportAndMetrics(t *testing.T) {
+	if !observabilityClusterAggregationEnabled {
+		t.Skip("cluster aggregation is disabled in noext builds")
+	}
 	// Capture OTLP/HTTP JSON trace payloads in a live test collector.
 	type otlpAnyVal struct {
 		StringValue *string `json:"stringValue,omitempty"`

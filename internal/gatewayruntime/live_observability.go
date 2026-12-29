@@ -185,7 +185,7 @@ func NewLiveObservability(cfg ObservabilityConfig) (*LiveObservability, error) {
 	peers := normalizePeerEndpoints(cfg.PeerObservabilityEndpoints)
 	peerTimeout := cfg.PeerTimeout
 	if peerTimeout <= 0 {
-		peerTimeout = statstatements.DefaultPeerTimeout
+		peerTimeout = defaultObservabilityPeerTimeout
 	}
 
 	peerClient := cfg.PeerHTTPClient
