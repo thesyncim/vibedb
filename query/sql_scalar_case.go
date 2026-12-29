@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"slices"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -232,14 +233,20 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 type scalarCaseCompileMark struct {
 	nodes, dependencies, predicates int
 	cases, arms, conditionals       int
+	subqueries                      int
 	hasAggregate                    bool
 }
 
 func (r *statementScalar) caseCompileMark() scalarCaseCompileMark {
+	subqueries := 0
+	if r.subqueries != nil {
+		subqueries = len(r.subqueries.entries)
+	}
 	return scalarCaseCompileMark{
 		nodes: len(r.nodes), dependencies: len(r.deps),
 		predicates: len(r.predicates), cases: len(r.cases),
-		arms: len(r.caseArms), conditionals: len(r.conditionals), hasAggregate: r.hasAggregate,
+		arms: len(r.caseArms), conditionals: len(r.conditionals),
+		subqueries: subqueries, hasAggregate: r.hasAggregate,
 	}
 }
 
@@ -256,6 +263,19 @@ func (r *statementScalar) rewindCaseCompile(mark scalarCaseCompileMark) {
 	r.caseArms = r.caseArms[:mark.arms]
 	clear(r.conditionals[mark.conditionals:])
 	r.conditionals = r.conditionals[:mark.conditionals]
+	if r.subqueries != nil && len(r.subqueries.entries) > mark.subqueries {
+		for i := mark.subqueries; i < len(r.subqueries.entries); i++ {
+			e := &r.subqueries.entries[i]
+			e.stmt.Release()
+			e.exec.Release()
+			e.cachedArena, e.args, e.slots = nil, nil, nil
+		}
+		clear(r.subqueries.entries[mark.subqueries:])
+		r.subqueries.entries = r.subqueries.entries[:mark.subqueries]
+		if len(r.subqueries.entries) == 0 {
+			r.subqueries = nil
+		}
+	}
 	r.hasAggregate = mark.hasAggregate
 }
 
@@ -635,9 +655,18 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			node.pos = expr.Value.Pos
 			node.right, err = r.compileDependency(s, expr.RightPath, sqlast.AggNone, expr.RightPath.Pos)
 		} else if expr.Subquery != nil {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, expr.Pos, "subqueries in searched CASE WHEN require a correlated scalar-subquery stage",
-			)
+			if len(expr.Subquery.Columns) != 1 {
+				return 0, fmt.Errorf("query: a scalar or IN subquery must return exactly one column")
+			}
+			subExpr := &sqlast.ScalarExpr{
+				Kind: sqlast.ScalarSubquery,
+				Pos:  expr.Pos,
+				Whens: []sqlast.ScalarWhen{{
+					Predicate: &sqlast.Expr{Kind: sqlast.ExprCompare, Subquery: expr.Subquery, Pos: expr.Pos},
+					Pos:       expr.Pos,
+				}},
+			}
+			node.right, err = r.compileScalarSubquery(s, subExpr)
 		} else {
 			node.right = r.compileCaseOperand(expr.Value)
 		}
@@ -658,9 +687,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		node.left, node.end = left, int32(len(r.nodes))
 	case sqlast.ExprIn:
 		if expr.Subquery != nil {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, expr.Pos, "subqueries in scalar IN predicates require a correlated scalar-subquery stage",
-			)
+			return r.compileInSubqueryCasePredicate(s, expr)
 		}
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
@@ -754,4 +781,181 @@ func (r *statementScalar) compileCaseOperand(operand sqlast.Operand) int32 {
 		pos: operand.Pos,
 	})
 	return int32(len(r.nodes) - 1)
+}
+
+// compileInSubqueryCasePredicate lowers a scalar/3VL IN (SELECT ...) predicate
+// to exact PostgreSQL three-valued logic over three EXISTS probes:
+//
+//	x IN (Q)  <=>  (x IS NOT NULL AND E_match)
+//	            OR (E_any AND (x IS NULL OR E_null) AND UNKNOWN)
+//
+// This keeps empty-subquery semantics exact (NULL IN (empty) is FALSE), keeps
+// NULL-element semantics exact (non-matching x with NULL in Q is UNKNOWN), and
+// works for both NOT (...) and (...) IS NULL wrappers as well as CASE WHEN.
+func (r *statementScalar) compileInSubqueryCasePredicate(s *Statement, expr *sqlast.Expr) (int32, error) {
+	sub := expr.Subquery
+	if len(sub.Columns) != 1 {
+		return 0, fmt.Errorf("query: a scalar or IN subquery must return exactly one column")
+	}
+	if expr.Agg != sqlast.AggNone || expr.Path == nil || len(expr.Path.Segments) == 0 {
+		return 0, sqlast.NewFeatureNotSupportedError(
+			s.text, expr.Pos, "subqueries in scalar IN predicates require a correlated scalar-subquery stage",
+		)
+	}
+	col := &sub.Columns[0]
+	var (
+		baseSub   sqlast.SelectStmt
+		colScalar *sqlast.ScalarExpr
+	)
+	simpleDirect := sub.Set == nil &&
+		len(sub.GroupBy) == 0 && sub.Having == nil &&
+		sub.Limit == nil && sub.Offset == nil &&
+		len(sub.Windows) == 0 && len(sub.DistinctOnExprs()) == 0 &&
+		col.Agg == sqlast.AggNone && !scalarHasAggregate(col.Scalar) &&
+		(col.Scalar != nil || (col.Path != nil && len(col.Path.Segments) > 0))
+	if simpleDirect {
+		baseSub = *sub
+		baseSub.Distinct = false
+		if col.Scalar != nil {
+			colScalar = col.Scalar
+		} else {
+			colScalar = &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: col.Path, Pos: col.Pos}
+		}
+	} else if sub.Correlation == nil && sub.Set == nil {
+		derived := *sub
+		cols := make([]sqlast.ResultColumn, len(sub.Columns))
+		copy(cols, sub.Columns)
+		cols[0].Alias = "__in_val"
+		derived.Columns = cols
+		derivedPath := &sqlast.PathExpr{
+			Source:   0,
+			Segments: []sqlast.Segment{{Key: "__in_val"}},
+			Pos:      col.Pos,
+		}
+		colScalar = &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: derivedPath, Pos: col.Pos}
+		baseSub = sqlast.SelectStmt{
+			Columns: []sqlast.ResultColumn{{Path: derivedPath, Pos: col.Pos}},
+			From: []sqlast.TableRef{{
+				Kind:  sqlast.RelationDerived,
+				Query: &derived,
+				Alias: "__in_sub",
+				Pos:   expr.Pos,
+			}},
+			ParamBase: sub.ParamBase,
+			Params:    sub.Params,
+		}
+	} else {
+		return 0, sqlast.NewFeatureNotSupportedError(
+			s.text, expr.Pos, "subqueries in scalar IN predicates require a correlated scalar-subquery stage",
+		)
+	}
+
+	andWhere := func(base, extra *sqlast.Expr) *sqlast.Expr {
+		if base == nil {
+			return extra
+		}
+		return &sqlast.Expr{Kind: sqlast.ExprAnd, Kids: []*sqlast.Expr{base, extra}, Column: -1, Pos: expr.Pos}
+	}
+	existsOf := func(stmt sqlast.SelectStmt) *sqlast.Expr {
+		return &sqlast.Expr{Kind: sqlast.ExprExists, Subquery: &stmt, Column: -1, Pos: expr.Pos}
+	}
+
+	// 1. E_any: whether Q produces at least one row.
+	qAny := baseSub
+
+	// 2. E_null: whether Q produces at least one row with a NULL value.
+	qNull := baseSub
+	qNull.Where = andWhere(baseSub.Where, &sqlast.Expr{
+		Kind: sqlast.ExprScalarIsNull, ScalarLeft: colScalar, Column: -1, Pos: expr.Pos,
+	})
+
+	// 3. E_match: whether Q produces at least one row equal to the outer operand.
+	outerPath := &sqlast.PathExpr{
+		Source:   expr.Path.Source,
+		Segments: expr.Path.Segments,
+		Type:     expr.Path.Type,
+		Pos:      expr.Path.Pos,
+	}
+	outerScalar := &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: outerPath, Pos: expr.Pos}
+	var corr sqlast.CorrelationSpec
+	if baseSub.Correlation != nil {
+		corr = *baseSub.Correlation
+		corr.Bindings = append([]sqlast.CorrelationBinding(nil), baseSub.Correlation.Bindings...)
+		corr.References = append([]sqlast.CorrelationReference(nil), baseSub.Correlation.References...)
+	} else {
+		corr.Pos = expr.Pos
+	}
+	bindingIdx := -1
+	for i := range corr.Bindings {
+		b := &corr.Bindings[i]
+		if b.Depth == 1 && b.Source == outerPath.Source && slices.Equal(b.Segments, outerPath.Segments) {
+			bindingIdx = i
+			break
+		}
+	}
+	if bindingIdx < 0 {
+		bindingIdx = len(corr.Bindings)
+		corr.Bindings = append(corr.Bindings, sqlast.CorrelationBinding{
+			Depth:    1,
+			Source:   outerPath.Source,
+			Segments: outerPath.Segments,
+			Pos:      outerPath.Pos,
+		})
+	}
+	corr.References = append(corr.References, sqlast.CorrelationReference{
+		Path:    outerPath,
+		Binding: bindingIdx,
+	})
+	qMatch := baseSub
+	qMatch.Correlation = &corr
+	qMatch.Where = andWhere(baseSub.Where, &sqlast.Expr{
+		Kind:        sqlast.ExprScalarCompare,
+		Op:          sqlast.OpEq,
+		ScalarLeft:  colScalar,
+		ScalarRight: outerScalar,
+		Column:      -1,
+		Pos:         expr.Pos,
+	})
+
+	xIsNull := &sqlast.Expr{Kind: sqlast.ExprIsNull, Path: expr.Path, Column: -1, Pos: expr.Pos}
+	xNotNull := &sqlast.Expr{Kind: sqlast.ExprIsNull, Path: expr.Path, Negated: true, Column: -1, Pos: expr.Pos}
+	unknownConst := &sqlast.Expr{
+		Kind:       sqlast.ExprScalarTruth,
+		ScalarLeft: &sqlast.ScalarExpr{Kind: sqlast.ScalarNull, Pos: expr.Pos},
+		Column:     -1,
+		Pos:        expr.Pos,
+	}
+	matchBranch := &sqlast.Expr{
+		Kind:   sqlast.ExprAnd,
+		Kids:   []*sqlast.Expr{xNotNull, existsOf(qMatch)},
+		Column: -1,
+		Pos:    expr.Pos,
+	}
+	// Evaluate E_any first so empty subqueries short-circuit to FALSE without
+	// probing E_null, and check x IS NULL before E_null.
+	nullBranch := &sqlast.Expr{
+		Kind: sqlast.ExprAnd,
+		Kids: []*sqlast.Expr{
+			existsOf(qAny),
+			{Kind: sqlast.ExprOr, Kids: []*sqlast.Expr{xIsNull, existsOf(qNull)}, Column: -1, Pos: expr.Pos},
+			unknownConst,
+		},
+		Column: -1,
+		Pos:    expr.Pos,
+	}
+	rewritten := &sqlast.Expr{
+		Kind:   sqlast.ExprOr,
+		Kids:   []*sqlast.Expr{matchBranch, nullBranch},
+		Column: -1,
+		Pos:    expr.Pos,
+	}
+	if expr.Negated {
+		rewritten = &sqlast.Expr{
+			Kind:   sqlast.ExprNot,
+			Kids:   []*sqlast.Expr{rewritten},
+			Column: -1,
+			Pos:    expr.Pos,
+		}
+	}
+	return r.compileCasePredicate(s, rewritten)
 }

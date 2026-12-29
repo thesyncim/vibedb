@@ -618,9 +618,52 @@ func TestSQLancerTLPOracle(t *testing.T) {
 				}
 
 				// Document vibedb's known refusal for cross-table OR/NOT predicates in WHERE.
+				// Verify direct JOIN WHERE 3VL semantics (including IS [NOT] TRUE/FALSE,
+				// BETWEEN NULL, IS [NOT] DISTINCT FROM, NULLIF, and cross-table NOT)
+				// by partitioning via separate queries (avoids the UNION ALL wrapper bug below).
 				if seed == 1 {
+					direct3VL := []string{
+						"t1.flag IS TRUE",
+						"t1.flag IS FALSE",
+						"t1.flag IS NOT TRUE",
+						"t1.flag IS NOT FALSE",
+						"t1.a BETWEEN NULL AND 5",
+						"t1.a BETWEEN 0 AND NULL",
+						"t2.c BETWEEN NULL AND 5",
+						"t1.a IS DISTINCT FROM 0",
+						"t1.a IS NOT DISTINCT FROM NULL",
+						"NULLIF(t1.a, 0) IS NULL",
+						"NOT (t1.a = t2.c)",
+						"(t1.a IS NULL OR t2.c BETWEEN 0 AND 5)",
+						"NOT (t2.c IN (0, 1, NULL) AND t1.flag)",
+					}
+					for _, joinSQL := range joinSpecs {
+						baseQ := fmt.Sprintf("SELECT t1.id, t1.a, t2.id, t2.c, t2.d FROM %s", joinSQL)
+						baseRows, _, err := queryRawRows(db, baseQ)
+						if err != nil {
+							t.Fatalf("direct join base %q: %v", baseQ, err)
+						}
+						want := multisetFromRows(baseRows)
+						for _, p := range direct3VL {
+							tlpQueriesExecuted.Add(3)
+							var combined [][]any
+							for _, part := range []string{p, "NOT (" + p + ")", "(" + p + ") IS NULL"} {
+								pq := fmt.Sprintf("SELECT t1.id, t1.a, t2.id, t2.c, t2.d FROM %s WHERE %s", joinSQL, part)
+								pr, _, err := queryRawRows(db, pq)
+								if err != nil {
+									t.Fatalf("direct join 3VL part %q: %v", pq, err)
+								}
+								combined = append(combined, pr...)
+							}
+							got := multisetFromRows(combined)
+							if !slices.Equal(want, got) {
+								t.Fatalf("direct join 3VL mismatch for %s / %q:\n  want: %s\n  got:  %s",
+									joinSQL, p, formatMultiset(want), formatMultiset(got))
+							}
+						}
+					}
 					t.Run("known_limit_cross_table_where_predicate", func(t *testing.T) {
-						t.Skip("known vibedb limitation: WHERE rejects cross-table predicates outside top-level AND terms (e.g. 'SELECT t1.id FROM t1 INNER JOIN t2 ON t1.id = t2.t1_id WHERE NOT (t1.a = t2.c)' returns 'query: a WHERE condition reads two tables at once')")
+						t.Skip("known vibedb limitation: UNION ALL over a 2-way INNER JOIN triggers optimizeLegacyTwoWayJoin (query/join_optimize.go:222, missing s.setSQL() != nil guard) on the outer set wrapper where s.relationJoin()==nil, causing query/sqllower.go:714 to reject cross-table predicates with 'query: a WHERE condition reads two tables at once' (standalone direct JOIN WHERE passes TLP above)")
 					})
 				}
 			})
@@ -801,34 +844,34 @@ func TestSQLancerTLPOracle(t *testing.T) {
 					assertTLPWhere(t, db, "", "t1.id, t1.a, t1.s", "t1", "", p)
 				}
 
-				// 3. Correlated scalar subquery predicates.
-				//    Use direct TLP only where lowering supports IS NULL / NOT wrapping;
-				//    verify the rest as clean known limitations below.
+				// 3. Correlated scalar subquery predicates (full TLP including NOT and IS NULL).
 				scalarSubPreds := []string{
 					"t1.a > (SELECT MIN(t2.c) FROM t2 WHERE t2.t1_id = t1.id)",
 					"(SELECT COUNT(*) FROM t2 WHERE t2.t1_id = t1.id) > 0",
 					"COALESCE((SELECT MAX(t2.c) FROM t2 WHERE t2.t1_id = t1.id), -100) >= t1.a",
 				}
 				for _, p := range scalarSubPreds {
-					tlpQueriesExecuted.Add(1)
-					q := fmt.Sprintf("SELECT t1.id, t1.a, t1.s FROM t1 WHERE %s", p)
-					if _, _, err := queryRawRows(db, q); err != nil {
-						t.Fatalf("scalar subquery %q failed: %v", q, err)
-					}
+					assertTLPWhere(t, db, "", "t1.id, t1.a, t1.s", "t1", "", p)
 				}
 				if seed == 1 {
-					t.Run("known_limit_scalar_subquery_is_null", func(t *testing.T) {
-						t.Skip("known vibedb limitation: '(t1.a > (SELECT MIN(t2.c) FROM t2 WHERE t2.t1_id = t1.id)) IS NULL' fails with 'subqueries in searched CASE WHEN require a correlated scalar-subquery stage' (positive predicate works)")
-					})
 					t.Run("known_limit_join_where_lowering", func(t *testing.T) {
-						t.Skip("known vibedb limitation: direct JOIN WHERE rejects IS NOT TRUE / IS DISTINCT FROM / NULLIF / BETWEEN-with-NULL-bound predicates with 'query: unsupported predicate in SQL lowering' (query/sqllower_predicate.go:314; same predicates pass TLP over CTE-materialized joins)")
+						t.Skip("known vibedb limitation: UNION ALL over a 2-way INNER JOIN enters optimizeLegacyTwoWayJoin (query/join_optimize.go:222, missing s.setSQL() != nil guard) on the outer set wrapper where s.nested.scalar==nil, causing query/sqllower.go:734 -> query/sqllower_predicate.go:314 to fail with 'query: unsupported predicate in SQL lowering' (standalone direct JOIN WHERE passes 3VL TLP in Joins above)")
 					})
 				}
 
-				// 3. Test IN/NOT IN subquery inside NOT (...) / (...) IS NULL.
-				t.Run("known_limit_negated_in_subquery", func(t *testing.T) {
-					t.Skip("known vibedb limitation: 'NOT (t1.a IN (SELECT t2.c FROM t2))' and '(t1.a IN (SELECT t2.c FROM t2)) IS NULL' fail with 'subqueries in scalar IN predicates require a correlated scalar-subquery stage' (positive top-level IN/NOT IN subquery works)")
-				})
+				// 4. Full TLP for IN / NOT IN subqueries (including NOT (...) and (...) IS NULL).
+				inSubPreds := []string{
+					"t1.a IN (SELECT t2.c FROM t2)",
+					"t1.a NOT IN (SELECT t2.c FROM t2)",
+					"t1.a IN (SELECT t2.c FROM t2 WHERE t2.c IS NOT NULL)",
+					"t1.a NOT IN (SELECT t2.c FROM t2 WHERE t2.c IS NOT NULL)",
+					"t1.a IN (SELECT t2.c FROM t2 WHERE 1 = 0)",
+					"t1.a IN (SELECT t2.c FROM t2 WHERE t2.t1_id = t1.id)",
+					"t1.a IN (SELECT t2.c FROM t2 GROUP BY t2.c)",
+				}
+				for _, p := range inSubPreds {
+					assertTLPWhere(t, db, "", "t1.id, t1.a, t1.s", "t1", "", p)
+				}
 
 				// Also verify positive IN/NOT IN subquery result counts against CTE-equivalent form.
 				tlpQueriesExecuted.Add(4)

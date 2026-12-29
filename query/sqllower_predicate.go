@@ -630,6 +630,11 @@ func (s *Statement) subqueryInForm(e *sqlast.Expr, spec string) (leafForm, error
 			guard: s.c.not(IsNull(spec)),
 		}, nil
 	}
+	if len(sub.values) == 0 && !sub.hasNull {
+		// PostgreSQL 3VL: an empty IN subquery is FALSE for every row,
+		// including NULL, so NOT IN over an empty subquery is total TRUE.
+		return leafForm{pred: neverTrue(), total: true}, nil
+	}
 	p := In(spec, sub.values...)
 	p.sem = sem
 	return leafForm{
@@ -685,6 +690,9 @@ func (s *Statement) inForm(e *sqlast.Expr, spec string, args []any) (leafForm, e
 			continue
 		}
 		values = append(values, value)
+	}
+	if len(values) == 0 && !nullAlternative {
+		return leafForm{pred: neverTrue(), total: true}, nil
 	}
 	p := In(spec, values...)
 	p.sem = semanticOrderOf(e.Path.Type)
