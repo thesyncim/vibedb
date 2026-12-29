@@ -14,7 +14,6 @@ require (
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/thesyncim/vibecodec v0.2.1 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
 	github.com/thesyncim/vibedb-ext v0.3.0 // indirect
 	github.com/thesyncim/vibegraph v0.2.0 // indirect
