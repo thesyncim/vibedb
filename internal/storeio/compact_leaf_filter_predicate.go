@@ -37,13 +37,7 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 		switch p.Op {
 		case LeafPredEqInt, LeafPredRangeInt, LeafPredEqString, LeafPredPrefixString, LeafPredInStrings,
 			LeafPredEqDecimal, LeafPredRangeDecimal, LeafPredIsNull, LeafPredIsNotNull, LeafPredIsMissing:
-			clear(sc.dictMatch[:])
-			for id := range st.dictCount {
-				entry, ok := st.dictionaryEntry(id)
-				if ok && p.matchesValue(entry, true) {
-					sc.dictMatch[id>>6] |= uint64(1) << uint(id&63)
-				}
-			}
+			st.fillDictMatch(&sc.dictMatch, p)
 			for wi := range aw {
 				w := mask.words[wi]
 				for w != 0 {
@@ -77,17 +71,7 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 				} else {
 					iv = int64(uint64(fBase) + compactReadBits(packed, (base+local)*width, width))
 				}
-				var hit bool
-				if p.Op == LeafPredEqInt {
-					hit = iv == p.IntLo
-				} else {
-					hit = (iv > p.IntLo || (p.LoIncl && iv == p.IntLo)) &&
-						(iv < p.IntHi || (p.HiIncl && iv == p.IntHi))
-				}
-				if p.Negate {
-					hit = !hit
-				}
-				if !hit {
+				if !p.matchesInt64(iv) {
 					mask.clearBit(local)
 				}
 			}
@@ -471,21 +455,32 @@ func (st *compactStreamView) integerValue(row int) (int64, bool) {
 	}
 }
 
+func (st *compactStreamView) fillDictMatch(dst *[4]uint64, p *LeafPredicate) {
+	clear(dst[:])
+	for id := range st.dictCount {
+		entry, ok := st.dictionaryEntry(id)
+		if ok && p.matchesValue(entry, true) {
+			dst[id>>6] |= uint64(1) << uint(id&63)
+		}
+	}
+}
+
+func (p *LeafPredicate) matchesInt64(iv int64) bool {
+	var hit bool
+	if p.Op == LeafPredEqInt {
+		hit = iv == p.IntLo
+	} else {
+		hit = (iv > p.IntLo || (p.LoIncl && iv == p.IntLo)) &&
+			(iv < p.IntHi || (p.HiIncl && iv == p.IntHi))
+	}
+	return hit != p.Negate
+}
+
 func (st *compactStreamView) evalPredicateAt(p *LeafPredicate, row int, sc *LateMatScratch) bool {
 	// Fast integer paths (zero ASCII formatting!).
 	if p.Op == LeafPredEqInt || p.Op == LeafPredRangeInt {
 		if iv, ok := st.integerValue(row); ok {
-			var hit bool
-			if p.Op == LeafPredEqInt {
-				hit = iv == p.IntLo
-			} else {
-				hit = (iv > p.IntLo || (p.LoIncl && iv == p.IntLo)) &&
-					(iv < p.IntHi || (p.HiIncl && iv == p.IntHi))
-			}
-			if p.Negate {
-				return !hit
-			}
-			return hit
+			return p.matchesInt64(iv)
 		}
 	}
 

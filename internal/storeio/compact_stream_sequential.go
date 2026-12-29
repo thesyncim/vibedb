@@ -36,33 +36,11 @@ func (s *compactStreamSequentialState) appendArithmeticPrefixKey(
 	s.next++
 	prefixValue, _ := v.dictionaryEntry(0)
 	suffixValue, _ := v.dictionaryEntry(1)
-	dst = append(dst, prefixValue...)
-	digits := len(dst)
-	width := int(v.data[1])
-	if v.data[0]&1 != 0 && width == 8 && value < 100_000_000 {
-		dst = appendFixedUint8(dst, uint32(value))
-	} else if value < 1_000_000 {
-		dst = appendCanonicalUint6(dst, uint64(value))
-	} else {
-		dst = strconv.AppendUint(dst, uint64(value), 10)
+	width := 0
+	if v.data[0]&1 != 0 {
+		width = int(v.data[1])
 	}
-	if v.data[0]&1 != 0 && width != 8 {
-		n := len(dst) - digits
-		if n > width {
-			return dst, false
-		}
-		if n < width {
-			gap := width - n
-			for range gap {
-				dst = append(dst, 0)
-			}
-			copy(dst[digits+gap:], dst[digits:digits+n])
-			for at := digits; at < digits+gap; at++ {
-				dst[at] = '0'
-			}
-		}
-	}
-	return append(dst, suffixValue...), true
+	return appendCompactPaddedUint(dst, value, width, prefixValue, suffixValue)
 }
 
 func (s *compactStreamSequentialState) appendDictionary(
@@ -355,35 +333,6 @@ func (s *compactStreamSequentialState) appendValue(
 	width := 0
 	if v.data[0]&1 != 0 {
 		width = int(v.data[1])
-	}
-	if width == 8 && s.value < 100_000_000 {
-		// Preserve historical exact formatting when width==8 on non-linear prefixInt.
-		width = -8
-	}
-	if width == -8 {
-		if s.value < 0 {
-			return dst, false
-		}
-		dst = append(dst, prefixValue...)
-		digits := len(dst)
-		if s.value < 1_000_000 {
-			dst = appendCanonicalUint6(dst, uint64(s.value))
-		} else {
-			dst = strconv.AppendUint(dst, uint64(s.value), 10)
-		}
-		if n := len(dst) - digits; n > 8 {
-			return dst, false
-		} else if n < 8 {
-			gap := 8 - n
-			for range gap {
-				dst = append(dst, 0)
-			}
-			copy(dst[digits+gap:], dst[digits:digits+n])
-			for at := digits; at < digits+gap; at++ {
-				dst[at] = '0'
-			}
-		}
-		return append(dst, suffixValue...), true
 	}
 	return appendCompactPaddedUint(dst, s.value, width, prefixValue, suffixValue)
 }

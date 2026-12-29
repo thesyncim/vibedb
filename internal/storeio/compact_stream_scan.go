@@ -86,48 +86,56 @@ func (v compactStreamView) countIntegerEqual(needle int64) (matched int, support
 			v.data[8:], v.count, int(v.width), delta,
 		), true
 	case compactStreamDelta:
-		restarts := (v.count + compactStreamRestart - 1) / compactStreamRestart
-		cursor := 4 * restarts
-		var value int64
-		for row := 0; row < v.count; row++ {
-			if row%compactStreamRestart == 0 {
-				value = int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-				cursor += 8
-			} else {
-				u, n, _ := readCompactUvarint(v.data[cursor:])
-				cursor += n
-				value += int64(u>>1) ^ -int64(u&1)
-			}
-			if value == needle {
-				matched++
-			}
-		}
-		return matched, true
+		return countCompactRestartVarintEqual(v.data, v.count, 0, needle), true
 	case compactStreamDeltaPack:
-		blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
-		for block := 0; block < blocks; block++ {
-			cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-			value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-			width := int(v.data[cursor+8])
-			packed := v.data[cursor+9:]
-			rows := min(compactStreamRestart, v.count-block*compactStreamRestart)
-			if value == needle {
-				matched++
-			}
-			for row := 1; row < rows; row++ {
-				u := compactReadBits(packed, (row-1)*width, width)
-				value += int64(u>>1) ^ -int64(u&1)
-				if value == needle {
-					matched++
-				}
-			}
-		}
-		return matched, true
+		return countCompactPackedDeltaEqual(v.data, v.count, 0, needle), true
 	case compactStreamPrefixInt:
 		return v.countBarePrefixIntegerEqual(needle)
 	default:
 		return 0, false
 	}
+}
+
+func countCompactRestartVarintEqual(data []byte, count, prefix int, needle int64) (matched int) {
+	restarts := (count + compactStreamRestart - 1) / compactStreamRestart
+	cursor := prefix + 4*restarts
+	var value int64
+	for row := range count {
+		if row%compactStreamRestart == 0 {
+			value = int64(binary.LittleEndian.Uint64(data[cursor:]))
+			cursor += 8
+		} else {
+			u, n, _ := readCompactUvarint(data[cursor:])
+			cursor += n
+			value += int64(u>>1) ^ -int64(u&1)
+		}
+		if value == needle {
+			matched++
+		}
+	}
+	return matched
+}
+
+func countCompactPackedDeltaEqual(data []byte, count, prefix int, needle int64) (matched int) {
+	blocks := (count + compactStreamRestart - 1) / compactStreamRestart
+	for block := range blocks {
+		cursor := int(binary.LittleEndian.Uint32(data[prefix+block*4:]))
+		value := int64(binary.LittleEndian.Uint64(data[cursor:]))
+		width := int(data[cursor+8])
+		packed := data[cursor+9:]
+		rows := min(compactStreamRestart, count-block*compactStreamRestart)
+		if value == needle {
+			matched++
+		}
+		for row := 1; row < rows; row++ {
+			u := compactReadBits(packed, (row-1)*width, width)
+			value += int64(u>>1) ^ -int64(u&1)
+			if value == needle {
+				matched++
+			}
+		}
+	}
+	return matched
 }
 
 func (v compactStreamView) validIntegerFORData() bool {
@@ -657,43 +665,9 @@ func (v compactStreamView) countPrefixIntegerEqual(needle []byte) (matched int, 
 		return matched, true
 	}
 	if v.data[0]&4 != 0 {
-		blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
-		for block := 0; block < blocks; block++ {
-			cursor := int(binary.LittleEndian.Uint32(v.data[2+block*4:]))
-			value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-			width := int(v.data[cursor+8])
-			packed := v.data[cursor+9:]
-			rows := min(compactStreamRestart, v.count-block*compactStreamRestart)
-			if value == want {
-				matched++
-			}
-			for row := 1; row < rows; row++ {
-				u := compactReadBits(packed, (row-1)*width, width)
-				value += int64(u>>1) ^ -int64(u&1)
-				if value == want {
-					matched++
-				}
-			}
-		}
-		return matched, true
+		return countCompactPackedDeltaEqual(v.data, v.count, 2, want), true
 	}
-	restarts := (v.count + compactStreamRestart - 1) / compactStreamRestart
-	cursor := 2 + 4*restarts
-	var value int64
-	for row := 0; row < v.count; row++ {
-		if row%compactStreamRestart == 0 {
-			value = int64(binary.LittleEndian.Uint64(v.data[cursor:]))
-			cursor += 8
-		} else {
-			u, n, _ := readCompactUvarint(v.data[cursor:])
-			cursor += n
-			value += int64(u>>1) ^ -int64(u&1)
-		}
-		if value == want {
-			matched++
-		}
-	}
-	return matched, true
+	return countCompactRestartVarintEqual(v.data, v.count, 2, want), true
 }
 
 // countDictionaryEqual performs a complete encoded-id scan. supported is

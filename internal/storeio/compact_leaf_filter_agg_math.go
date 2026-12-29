@@ -15,22 +15,34 @@ func checkedAddInt64(a, b int64) (int64, bool) {
 	return c, true
 }
 
-func checkedMulAddInt64(acc, val int64, count int) (int64, bool) {
-	if count == 0 || val == 0 {
-		return acc, true
+func checkedMulInt64(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
 	}
-	hi, lo := bits.Mul64(uint64(val), uint64(count))
-	// Signed check via sign-extended high word.
-	sign := uint64(0)
-	if val < 0 {
-		sign = ^uint64(0)
-		// unsigned Mul64 gave (val + 2^64) * count = val*count + count*2^64
-		hi -= uint64(count)
+	hi, lo := bits.Mul64(uint64(a), uint64(b))
+	if a < 0 {
+		hi -= uint64(b)
 	}
-	if hi != sign || (val < 0 && lo < uint64(1<<63)) || (val >= 0 && lo >= uint64(1<<63)) {
+	if b < 0 {
+		hi -= uint64(a)
+	}
+	neg := (a < 0) != (b < 0)
+	if neg {
+		if hi != ^uint64(0) || lo < uint64(1<<63) {
+			return 0, false
+		}
+	} else if hi != 0 || lo >= uint64(1<<63) {
 		return 0, false
 	}
-	return checkedAddInt64(acc, int64(lo))
+	return int64(lo), true
+}
+
+func checkedMulAddInt64(acc, val int64, count int) (int64, bool) {
+	prod, ok := checkedMulInt64(val, int64(count))
+	if !ok {
+		return 0, false
+	}
+	return checkedAddInt64(acc, prod)
 }
 
 func (acc *LeafAggAcc) addInt(val int64, op LeafAggOp) bool {
@@ -380,12 +392,6 @@ func commitFORGroupAggs(
 	return true
 }
 
-// aggDecimalGroupOnChunk evaluates one or more decimal aggregates over an
-// ALP DecimalFOR or DecimalDelta stream in a single O(chunk) pass using block
-// unpacking, an advancing exception cursor, and zero ASCII formatting for
-// non-exception rows. Returns false only to signal fallback (e.g., raw mode or
-// scale mismatch / overflow).
-
 func closedFormLinearSum(first, step, n int64) (int64, bool) {
 	if n <= 0 {
 		return 0, true
@@ -441,19 +447,7 @@ func pow10Int64(exp int) (int64, bool) {
 }
 
 func checkedScaleInt64(v, factor int64) (int64, bool) {
-	if factor == 1 || v == 0 {
-		return v, true
-	}
-	hi, lo := bits.Mul64(uint64(v), uint64(factor))
-	sign := uint64(0)
-	if v < 0 {
-		sign = ^uint64(0)
-		hi -= uint64(factor)
-	}
-	if hi != sign || (v < 0 && lo < uint64(1<<63)) || (v >= 0 && lo >= uint64(1<<63)) {
-		return 0, false
-	}
-	return int64(lo), true
+	return checkedMulInt64(v, factor)
 }
 
 func parseDecimalAtScale(raw []byte, targetScale uint8) (int64, bool) {

@@ -329,6 +329,27 @@ func vcc1CrossFDRowOK(ref *compactStreamView, directRef bool, rw int, rData []by
 	return int(aID) < refDictCount && vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) != 0
 }
 
+func (st *compactStreamView) evalVCC1FallbackOnChunk(p *LeafPredicate, base int, mask *leafSelMask, sc *LateMatScratch) {
+	aw := mask.activeWords()
+	for wi := range aw {
+		w := mask.words[wi]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			w &= w - 1
+			local := wi*64 + bit
+			raw, ok := appendStreamValueVCC1(sc.rawBuf[:0], st, base+local, sc)
+			if !ok {
+				mask.clearBit(local)
+				continue
+			}
+			sc.rawBuf = raw
+			if !p.matchesValue(raw, true) {
+				mask.clearBit(local)
+			}
+		}
+	}
+}
+
 // evalCrossFDPredicateOnChunk evaluates predicates over a CrossFD column by
 // translating the predicate's matching colB dictID bitmap through fdMap onto
 // refHole's packed dictionary IDs (zero string decoding per row, single
@@ -357,13 +378,7 @@ func (st *compactStreamView) evalCrossFDPredicateOnChunk(
 		switch p.Op {
 		case LeafPredEqInt, LeafPredRangeInt, LeafPredEqString, LeafPredPrefixString, LeafPredInStrings,
 			LeafPredEqDecimal, LeafPredRangeDecimal, LeafPredIsNull, LeafPredIsNotNull, LeafPredIsMissing:
-			clear(sc.dictMatch[:])
-			for id := range st.dictCount {
-				entry, ok := st.dictionaryEntry(id)
-				if ok && p.matchesValue(entry, true) {
-					sc.dictMatch[id>>6] |= uint64(1) << uint(id&63)
-				}
-			}
+			st.fillDictMatch(&sc.dictMatch, p)
 			mapLen := refDictCount * mapWidth
 			mapData := st.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
 			excData := st.data[vccCrossFDHdrBytes+mapLen:]
@@ -438,24 +453,7 @@ func (st *compactStreamView) evalCrossFDPredicateOnChunk(
 	}
 
 	// Generic fallback (e.g. >256 dict entries or timestamp/UUID/IP ops).
-	for wi := range aw {
-		w := mask.words[wi]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			w &= w - 1
-			local := wi*64 + bit
-			row := base + local
-			raw, ok := appendStreamValueVCC1(sc.rawBuf[:0], st, row, sc)
-			if !ok {
-				mask.clearBit(local)
-				continue
-			}
-			sc.rawBuf = raw
-			if !p.matchesValue(raw, true) {
-				mask.clearBit(local)
-			}
-		}
-	}
+	st.evalVCC1FallbackOnChunk(p, base, mask, sc)
 	return true
 }
 
@@ -494,11 +492,9 @@ func (st *compactStreamView) evalCrossDeltaPredicateOnChunk(
 		ref := &sc.vccRefs[refHole]
 		minDelta := int64(binary.LittleEndian.Uint64(st.data[4:]))
 		excCount := int(binary.LittleEndian.Uint32(st.data[12:]))
-		packedLen := vccCrossDeltaPackedBytes(st.count, bw)
+		packedLen := vccPackedBytes(st.count, bw)
 		packed := st.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen]
 		excData := st.data[vccCrossDeltaHdrBytes+packedLen:]
-		isEq := p.Op == LeafPredEqInt
-		lo, hi, loIncl, hiIncl, neg := p.IntLo, p.IntHi, p.LoIncl, p.HiIncl, p.Negate
 		excIdx := 0
 		forRef := vcc1DirectFOR(ref)
 		wBits := int(bw)
@@ -525,17 +521,7 @@ func (st *compactStreamView) evalCrossDeltaPredicateOnChunk(
 					}
 				}
 			check:
-				var match bool
-				if isEq {
-					match = iv == lo
-				} else {
-					match = (iv > lo || (loIncl && iv == lo)) &&
-						(iv < hi || (hiIncl && iv == hi))
-				}
-				if neg {
-					match = !match
-				}
-				if !match {
+				if !p.matchesInt64(iv) {
 					mask.clearBit(local)
 				}
 			}
@@ -544,24 +530,7 @@ func (st *compactStreamView) evalCrossDeltaPredicateOnChunk(
 	}
 
 	// Date CrossDelta or string/decimal/timestamp predicate fallback.
-	for wi := range aw {
-		w := mask.words[wi]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			w &= w - 1
-			local := wi*64 + bit
-			row := base + local
-			raw, ok := appendStreamValueVCC1(sc.rawBuf[:0], st, row, sc)
-			if !ok {
-				mask.clearBit(local)
-				continue
-			}
-			sc.rawBuf = raw
-			if !p.matchesValue(raw, true) {
-				mask.clearBit(local)
-			}
-		}
-	}
+	st.evalVCC1FallbackOnChunk(p, base, mask, sc)
 	return true
 }
 
@@ -645,7 +614,7 @@ func (st *compactStreamView) aggCrossDeltaGroupOnChunk(
 	bw := st.data[2]
 	minDelta := int64(binary.LittleEndian.Uint64(st.data[4:]))
 	excCount := int(binary.LittleEndian.Uint32(st.data[12:]))
-	packedLen := vccCrossDeltaPackedBytes(st.count, bw)
+	packedLen := vccPackedBytes(st.count, bw)
 	packed := st.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen]
 	excData := st.data[vccCrossDeltaHdrBytes+packedLen:]
 	forRef := vcc1DirectFOR(&sc.vccRefs[refHole])
@@ -780,17 +749,7 @@ func (st *compactStreamView) aggCrossFDGroupOnChunk(
 					continue
 				}
 			}
-			var aID uint32
-			if directRef {
-				aID = uint32(compactReadBits(rData, row*rw, rw))
-			} else {
-				var ok bool
-				aID, ok = resolveVCC1DictIDAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
-				if !ok {
-					return false
-				}
-			}
-			if int(aID) < refDictCount && sc.vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) != 0 {
+			if vcc1CrossFDRowOK(ref, directRef, rw, rData, &sc.vccRefs, sc.vccRefCount, refHole, refDictCount, row, &sc.vccDictMatch) {
 				nn++
 			}
 		}
