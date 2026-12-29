@@ -282,28 +282,7 @@ func (b *joinBuild) appendAllInt64Matches(
 	admitted []uint32,
 	sc *joinProbeScratch,
 ) []joinProbePair {
-	buckets := b.buckets
-	entries := b.int64Entries
-	rows := b.rows
-	mask := b.mask
-	if b.packedLocs {
-		for _, localIdx := range admitted {
-			probeIdx := uint32(base) + localIdx
-			want := keys[probeIdx]
-			var found int
-			for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
-				ent := entries[i]
-				if ent.key == want {
-					dst = append(dst, joinProbePair{probeIdx: probeIdx, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
-					found++
-				}
-				i = ent.next
-			}
-			sc.stats.Probed++
-			sc.stats.Matched += uint64(found)
-		}
-		return dst
-	}
+	buckets, entries, rows, mask, packed := b.buckets, b.int64Entries, b.rows, b.mask, b.packedLocs
 	for _, localIdx := range admitted {
 		probeIdx := uint32(base) + localIdx
 		want := keys[probeIdx]
@@ -311,7 +290,11 @@ func (b *joinBuild) appendAllInt64Matches(
 		for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
 			ent := entries[i]
 			if ent.key == want {
-				dst = append(dst, makeJoinProbePair(probeIdx, rows[i]))
+				if packed {
+					dst = append(dst, joinProbePair{probeIdx: probeIdx, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
+				} else {
+					dst = append(dst, makeJoinProbePair(probeIdx, rows[i]))
+				}
 				found++
 			}
 			i = ent.next
@@ -331,26 +314,6 @@ func (b *joinBuild) finishInt64RowsChunk(
 	sc *joinProbeScratch,
 ) []uint32 {
 	if kind == joinProbeSemi {
-		if b.allInt64 {
-			buckets := b.buckets
-			entries := b.int64Entries
-			mask := b.mask
-			for _, localIdx := range admitted {
-				probeIdx := uint32(base) + localIdx
-				want := keys[probeIdx]
-				sc.stats.Probed++
-				for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
-					ent := entries[i]
-					if ent.key == want {
-						dst = append(dst, probeIdx)
-						sc.stats.Matched++
-						break
-					}
-					i = ent.next
-				}
-			}
-			return dst
-		}
 		for _, localIdx := range admitted {
 			probeIdx := uint32(base) + localIdx
 			sc.stats.Probed++

@@ -310,6 +310,32 @@ func (p *plan) bindJoins(
 		})
 }
 
+func (j *planJoin) beginBind(b *joinBinding, cancel *CancelFlag, matches []tin.Query, ok bool) error {
+	b.reset()
+	b.sem = j.sem
+	b.build.sem = j.sem
+	b.scan.cancel = cancel
+	// Slots are statement-global, so the clause's inner scan aliases the
+	// outer binding: bindMatches already parsed its ==> nodes against this
+	// same inner snapshot. Installed after reset, which clears the scan.
+	if matches != nil {
+		b.scan.eval.bindMatches(matches)
+	}
+	if err := b.scan.cancel.err(); err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf(
+			"query: join: table %q is not in the database snapshot", j.collection)
+	}
+	if j.runtimeSQLJoinComparison() && j.innerPath == joinPrimaryKey {
+		// Table keys are a declared text domain even when the inner WHERE
+		// has no survivor (or the table is empty).
+		b.sqlInnerKinds |= 1 << uint(kindString-1)
+	}
+	return nil
+}
+
 // bind runs one join clause's inner side and installs the strategy it measured.
 func (j *planJoin) bind(
 	b *joinBinding,
@@ -321,26 +347,9 @@ func (j *planJoin) bind(
 	stats *ExecStats,
 	matches []tin.Query,
 ) error {
-	b.reset()
-	b.sem = j.sem
-	b.build.sem = j.sem
-	b.scan.cancel = cancel
-	// Slots are statement-global, so the clause's inner scan aliases the
-	// outer binding: bindMatches already parsed its ==> nodes against this
-	// same inner snapshot. Installed after reset, which clears the scan.
-	b.scan.eval.bindMatches(matches)
-	if err := b.scan.cancel.err(); err != nil {
-		return err
-	}
 	inner, ok := catalog.Table(j.collection)
-	if !ok {
-		return fmt.Errorf(
-			"query: join: table %q is not in the database snapshot", j.collection)
-	}
-	if j.runtimeSQLJoinComparison() && j.innerPath == joinPrimaryKey {
-		// Table keys are a declared text domain even when the inner WHERE
-		// has no survivor (or the table is empty).
-		b.sqlInnerKinds |= 1 << uint(kindString-1)
+	if err := j.beginBind(b, cancel, matches, ok); err != nil {
+		return err
 	}
 
 	if j.fanOut {

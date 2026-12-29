@@ -171,6 +171,24 @@ func appendOperandProjectedKeys(
 	return keys, true
 }
 
+func appendProjectedCompactScalar(dst []byte, kind ValueType, bval bool, ival int64, text []byte) []byte {
+	switch kind {
+	case TypeBool:
+		if bval {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case TypeNumber:
+		return strconv.AppendInt(dst, ival, 10)
+	case TypeString:
+		dst = append(dst, '"')
+		dst = append(dst, text...)
+		return append(dst, '"')
+	default:
+		return append(dst, "null"...)
+	}
+}
+
 // appendProjectedJSON encodes decoded top-level scalar fields into a compact
 // canonical JSON object in dst without heap allocations. Missing fields are
 // omitted so IS MISSING, IS NULL, and COALESCE semantics stay exact.
@@ -189,24 +207,7 @@ func appendProjectedJSON(dst []byte, keys []string, vals []JoinProjectedValue) [
 		dst = append(dst, '"')
 		dst = append(dst, key...)
 		dst = append(dst, '"', ':')
-		switch v.Kind {
-		case TypeNull:
-			dst = append(dst, "null"...)
-		case TypeBool:
-			if v.Bool {
-				dst = append(dst, "true"...)
-			} else {
-				dst = append(dst, "false"...)
-			}
-		case TypeNumber:
-			dst = strconv.AppendInt(dst, v.Int64, 10)
-		case TypeString:
-			dst = append(dst, '"')
-			dst = append(dst, v.Text...)
-			dst = append(dst, '"')
-		default:
-			dst = append(dst, "null"...)
-		}
+		dst = appendProjectedCompactScalar(dst, v.Kind, v.Bool, v.Int64, v.Text)
 	}
 	return append(dst, '}')
 }
@@ -514,6 +515,38 @@ func estimateOperandRowsWithIndexes(meta JoinTableIndexMeta, localEqs []inljLoca
 	return rows
 }
 
+func inljRatioMatches(outer, inner float64, match inljIndexMatch, primaryMult float64, hasLimit bool) bool {
+	if match.index.Primary && match.fullMatch {
+		if outer <= 64 && inner >= outer {
+			return true
+		}
+		if outer*primaryMult < inner {
+			return true
+		}
+		return hasLimit && inner >= outer
+	}
+	if match.fullMatch {
+		if match.index.Unique && outer <= 64 && inner >= outer {
+			return true
+		}
+		if outer <= 64 && inner > outer*2 {
+			return true
+		}
+		if outer*16 < inner {
+			return true
+		}
+		return hasLimit && inner > outer*4
+	}
+	// Prefix match on ordered exact index.
+	if outer <= 32 && inner > outer*8 {
+		return true
+	}
+	if outer*32 < inner {
+		return true
+	}
+	return hasLimit && inner > outer*16
+}
+
 func shouldPlanINLJ(
 	outerEst float64,
 	innerRows uint64,
@@ -527,36 +560,7 @@ func shouldPlanINLJ(
 	if innerRows == 0 {
 		return false
 	}
-	innerF := float64(innerRows)
-	if match.index.Primary && match.fullMatch {
-		if outerEst <= 64 && innerF >= outerEst {
-			return true
-		}
-		if outerEst*8 < innerF {
-			return true
-		}
-		return hasLimit && innerF >= outerEst
-	}
-	if match.fullMatch {
-		if match.index.Unique && outerEst <= 64 && innerF >= outerEst {
-			return true
-		}
-		if outerEst <= 64 && innerF > outerEst*2 {
-			return true
-		}
-		if outerEst*16 < innerF {
-			return true
-		}
-		return hasLimit && innerF > outerEst*4
-	}
-	// Prefix match on ordered exact index.
-	if outerEst <= 32 && innerF > outerEst*8 {
-		return true
-	}
-	if outerEst*32 < innerF {
-		return true
-	}
-	return hasLimit && innerF > outerEst*16
+	return inljRatioMatches(outerEst, float64(innerRows), match, 8, hasLimit)
 }
 
 func shouldExecuteINLJ(
@@ -567,10 +571,7 @@ func shouldExecuteINLJ(
 	earlyStopLimit int,
 	intermediateLimit int64,
 ) bool {
-	if outerRows == 0 {
-		return true
-	}
-	if innerRows == 0 {
+	if outerRows == 0 || innerRows == 0 {
 		return true
 	}
 	// Always choose INLJ when materializing the inner table would threaten the
@@ -585,25 +586,5 @@ func shouldExecuteINLJ(
 	if earlyStopLimit >= 0 && uint64(earlyStopLimit)*4 < innerRows {
 		return true
 	}
-	outerU := uint64(outerRows)
-	if match.index.Primary && match.fullMatch {
-		if outerRows <= 64 && innerRows >= outerU {
-			return true
-		}
-		return outerU*4 < innerRows
-	}
-	if match.fullMatch {
-		if match.index.Unique && outerRows <= 64 && innerRows >= outerU {
-			return true
-		}
-		if outerRows <= 64 && innerRows > outerU*2 {
-			return true
-		}
-		return outerU*16 < innerRows
-	}
-	// Prefix match on ordered exact index.
-	if outerRows <= 32 && innerRows > outerU*8 {
-		return true
-	}
-	return outerU*32 < innerRows
+	return inljRatioMatches(float64(outerRows), float64(innerRows), match, 4, false)
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func flatJSONKeyEligible(key string) bool {
@@ -151,35 +152,10 @@ func findFlatObjectKeyLastWins(raw []byte, key string) (resolved []byte, found b
 
 func parseFastJSONInt64(raw []byte) (int64, bool) {
 	n := len(raw)
-	if n == 0 || n > 19 {
+	if n == 0 || (raw[0] == '0' && n > 1) || (raw[0] == '-' && (n == 1 || raw[1] == '0' || n > 19)) || (raw[0] != '-' && n > 18) {
 		return 0, false
 	}
-	i := 0
-	neg := false
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-		if i >= n || raw[i] == '0' {
-			return 0, false
-		}
-	} else if n > 1 && raw[0] == '0' {
-		return 0, false
-	}
-	if n-i > 18 {
-		return 0, false
-	}
-	var v int64
-	for ; i < n; i++ {
-		d := raw[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		v = v*10 + int64(d)
-	}
-	if neg {
-		return -v, true
-	}
-	return v, true
+	return int64Spelling(byteview.String(raw))
 }
 
 const (
@@ -224,7 +200,7 @@ func (spool *relationSpool) joinPathInt64Fast(
 		if !found {
 			return 0, true, false, scalar{kind: kindNull}, nil
 		}
-		if iv, intOK := parseFastJSONInt64(resolved); intOK {
+		if iv, intOK := int64Spelling(byteview.String(resolved)); intOK {
 			return iv, false, true, scalar{}, nil
 		}
 		if len(resolved) == 4 && string(resolved) == "null" {
@@ -338,6 +314,58 @@ func scalarExactInt64(v scalar) (int64, bool) {
 	return decimalToExactInt64(&d)
 }
 
+func (j *statementRelationJoin) hashStageRowInto(
+	stage *relationJoinStage,
+	left, right *relationSpool,
+	row int,
+	fromRight bool,
+	build bool,
+	probeOut []scalar,
+	text *[]byte,
+) (uint64, bool, error) {
+	hash := relationJoinHashInit
+	known := true
+	for i := range stage.keys {
+		path := stage.keys[i].right
+		spool := right
+		if !fromRight {
+			path = stage.keys[i].left
+			spool = left
+		}
+		var value scalar
+		if probeOut != nil && path.root && spool != nil && path.column >= 0 && path.column < len(spool.columns) && row >= 0 && row < spool.rows {
+			value = spool.scalarAt(path.column, row)
+		} else {
+			if probeOut == nil {
+				*text = (*text)[:0]
+			}
+			var err error
+			value, err = spool.joinPathScalar(row, path, text)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if probeOut != nil {
+			probeOut[i] = value
+		}
+		if value.kind == kindNull {
+			known = false
+			continue
+		}
+		if build {
+			j.keyKinds[i] |= uint8(1) << value.kind
+		} else if err := validateRelationJoinKeyDomains(
+			stage.keySemAt(i),
+			stage.keyPositions[i], stage.keyReversed[i],
+			j.keyKinds[i], value, fromRight,
+		); err != nil {
+			return 0, false, err
+		}
+		hash = mixRelationJoinHash(hash, hashSemanticValue(j.seed, stage.keySemAt(i), value), i)
+	}
+	return hash, known, nil
+}
+
 func (j *statementRelationJoin) probeHashInto(
 	stage *relationJoinStage,
 	left, right *relationSpool,
@@ -346,40 +374,7 @@ func (j *statementRelationJoin) probeHashInto(
 	probeOut []scalar,
 ) (uint64, bool, error) {
 	j.probeText = j.probeText[:0]
-	hash := relationJoinHashInit
-	known := true
-	for i := range stage.keys {
-		path := stage.keys[i].right
-		spool := right
-		if !probeRight {
-			path = stage.keys[i].left
-			spool = left
-		}
-		var value scalar
-		if path.root && spool != nil && path.column >= 0 && path.column < len(spool.columns) && row >= 0 && row < spool.rows {
-			value = spool.scalarAt(path.column, row)
-		} else {
-			var err error
-			value, err = spool.joinPathScalar(row, path, &j.probeText)
-			if err != nil {
-				return 0, false, err
-			}
-		}
-		probeOut[i] = value
-		if value.kind == kindNull {
-			known = false
-			continue
-		}
-		if err := validateRelationJoinKeyDomains(
-			stage.keySemAt(i),
-			stage.keyPositions[i], stage.keyReversed[i],
-			j.keyKinds[i], value, probeRight,
-		); err != nil {
-			return 0, false, err
-		}
-		hash = mixRelationJoinHash(hash, hashSemanticValue(j.seed, stage.keySemAt(i), value), i)
-	}
-	return hash, known, nil
+	return j.hashStageRowInto(stage, left, right, row, probeRight, false, probeOut, &j.probeText)
 }
 
 func (j *statementRelationJoin) keysMatchCachedProbe(
