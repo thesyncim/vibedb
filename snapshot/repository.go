@@ -200,6 +200,24 @@ func initSnapshotRoot(root string) error {
 	return nil
 }
 
+func addManifestFile(m *snapshotManifest, root, name, path string, buf []byte) error {
+	hash, err := dbimage.Digest(path, buf)
+	if err != nil {
+		return err
+	}
+	m.Files.Set(name, hash)
+	return (dbimage.File{Path: path, Digest: hash}).Install(filepath.Join(root, blobName(hash)), buf)
+}
+
+func marshalAndPublish(root string, m snapshotManifest) (string, error) {
+	data, err := json.Marshal(m)
+	if err != nil || len(data) > manifestLimit {
+		return "", errors.Join(err, errors.New("invalid snapshot manifest size"))
+	}
+	id := hexSum(data)
+	return id, publishSnapshot(root, id, data)
+}
+
 func captureSnapshot(src, root string) (string, error) {
 	src, err := filepath.EvalSymlinks(src)
 	if err != nil {
@@ -212,12 +230,7 @@ func captureSnapshot(src, root string) (string, error) {
 		buf := block[:]
 		m := snapshotManifest{Version: 1, Files: newManifestFiles()}
 		add := func(name, path string) error {
-			hash, e := dbimage.Digest(path, buf)
-			if e != nil {
-				return e
-			}
-			m.Files.Set(name, hash)
-			return (dbimage.File{Path: path, Digest: hash}).Install(filepath.Join(root, blobName(hash)), buf)
+			return addManifestFile(&m, root, name, path, buf)
 		}
 		if e := add("data.vdb", src); e != nil {
 			return e
@@ -248,15 +261,9 @@ func captureSnapshot(src, root string) (string, error) {
 				return e
 			}
 		}
-		data, e := json.Marshal(m)
-		if e != nil {
-			return e
-		}
-		if len(data) > 4<<20 {
-			return errors.New("snapshot manifest too large")
-		}
-		id = hexSum(data)
-		return publishSnapshot(root, id, data)
+		var e error
+		id, e = marshalAndPublish(root, m)
+		return e
 	})
 	return id, err
 }
@@ -289,10 +296,7 @@ func validSnapshotID(id string) bool {
 
 func parseSnapshot(id string, data []byte) (snapshotManifest, error) {
 	var m snapshotManifest
-	sum := sha256.Sum256(data)
-	var name [64]byte
-	hex.Encode(name[:], sum[:])
-	if string(name[:]) != id {
+	if hexSum(data) != id {
 		return m, errors.New("snapshot manifest checksum mismatch")
 	}
 	if json.Unmarshal(data, &m) != nil || (m.Version != 1 && m.Version != 2) || m.Files.Hash("data.vdb") == ([32]byte{}) {
@@ -341,7 +345,7 @@ func restore(root, id, dst string, private bool) error {
 		return e
 	}
 	id = pos.Base
-	data, err := dbimage.ReadFile(filepath.Join(root, id+".manifest"), 4<<20)
+	data, err := dbimage.ReadFile(filepath.Join(root, id+".manifest"), manifestLimit)
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ package stmt
 
 import (
 	"context"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -100,16 +99,8 @@ func (r *Rows) fill() {
 		r.at++
 		return
 	}
-	if cap(r.keys) < n {
-		r.keys = slices.Grow(r.keys[:0], n)[:n]
-	} else {
-		r.keys = r.keys[:n]
-	}
-	if cap(r.found) < n {
-		r.found = slices.Grow(r.found[:0], n)[:n]
-	} else {
-		r.found = r.found[:n]
-	}
+	r.keys = growSlice(r.keys, n)
+	r.found = growSlice(r.found, n)
 	clear(r.found)
 	src := r.Keys[r.at : r.at+n]
 	for i := range src {

@@ -35,7 +35,7 @@ type journalSource struct {
 }
 
 func (c *JournalChanges) open(root string, from Position) error {
-	raw, e := dbimage.ReadFile(filepath.Join(root, from.Base+".manifest"), 4<<20)
+	raw, e := dbimage.ReadFile(filepath.Join(root, from.Base+".manifest"), manifestLimit)
 	if e != nil {
 		return e
 	}
@@ -70,14 +70,9 @@ func (c *JournalChanges) open(root string, from Position) error {
 			}
 			continue
 		}
-		var best storeio.RecoveryJournalHeader
-		for _, slot := range [2][]byte{headers[:512], headers[512:]} {
-			if h, e := storeio.DecodeRecoveryJournalHeader(slot); e == nil && h.RecycleCount > best.RecycleCount {
-				best = h
-			}
-		}
-		if best.RecycleCount == 0 {
-			return errWAL
+		best, e := bestDualHeader(headers[:], storeio.DecodeRecoveryJournalHeader, func(h storeio.RecoveryJournalHeader) uint64 { return h.RecycleCount }, storeio.RecoveryJournalHeader{})
+		if e != nil {
+			return e
 		}
 		c.headers.PutString(name, journalSource{name, best})
 	}
@@ -100,18 +95,38 @@ func (c *JournalChanges) loadMarker(b []byte) error {
 	return updateJournalMarker(&c.marker, b)
 }
 
-func updateJournalMarker(marker *storeio.TxnMarkerHeader, b []byte) error {
+func bestDualHeader[H any](b []byte, decode func([]byte) (H, error), recycle func(H) uint64, best H) (H, error) {
 	if len(b) < 1024 {
-		return errWAL
+		return best, errWAL
 	}
 	for _, slot := range [2][]byte{b[:512], b[512:1024]} {
-		if h, e := storeio.DecodeTxnMarkerHeader(slot); e == nil && h.RecycleCount > marker.RecycleCount {
-			*marker = h
+		if h, e := decode(slot); e == nil && recycle(h) > recycle(best) {
+			best = h
 		}
 	}
-	if marker.RecycleCount == 0 {
-		return errWAL
+	if recycle(best) == 0 {
+		return best, errWAL
 	}
+	return best, nil
+}
+
+func updateJournalMarker(marker *storeio.TxnMarkerHeader, b []byte) error {
+	best, err := bestDualHeader(b, storeio.DecodeTxnMarkerHeader, func(h storeio.TxnMarkerHeader) uint64 { return h.RecycleCount }, *marker)
+	if err != nil {
+		return err
+	}
+	*marker = best
+	return nil
+}
+
+func (c *JournalChanges) takeMarker(off uint64, data []byte, decisions *storeio.ImageDecisions) error {
+	if off == 0 {
+		if err := c.loadMarker(data); err != nil {
+			return err
+		}
+		data = data[1024:]
+	}
+	decisions.Reset(data)
 	return nil
 }
 
@@ -233,13 +248,9 @@ func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {
 					return err
 				}
 				if string(name) == "txn.vtm" {
-					if off == 0 {
-						if err = c.loadMarker(data); err != nil {
-							return err
-						}
-						data = data[1024:]
+					if err = c.takeMarker(off, data, &decisions); err != nil {
+						return err
 					}
-					decisions.Reset(data)
 				} else if off != 0 {
 					if err = c.deliver(name, data, &decisions, visit); err != nil {
 						return err
@@ -266,13 +277,9 @@ func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {
 			if string(name) != "txn.vtm" {
 				continue
 			}
-			if off == 0 {
-				if e = c.loadMarker(data); e != nil {
-					return e
-				}
-				data = data[1024:]
+			if e = c.takeMarker(off, data, &decisions); e != nil {
+				return e
 			}
-			decisions.Reset(data)
 		}
 		for d := storeio.ImageDelta(payload); len(d) > 0; {
 			name, off, _, data, e := c.inflater.Take(&d)
@@ -426,13 +433,5 @@ func (l *walLog) readHistory(b *walBlocks, size int, scratch *imageblock.Block, 
 			left -= len(chunk)
 		}
 	}
-	l.buf = l.buf[:sha256.Size]
-	if _, err := io.ReadFull(f, l.buf); err != nil {
-		return err
-	}
-	if !bytes.Equal(b.digest.Sum(b.header[:0]), l.buf) {
-		return errWAL
-	}
-	l.streamed = size
-	return nil
+	return l.finishDigest(f, b, size)
 }

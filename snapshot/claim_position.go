@@ -36,16 +36,16 @@ func (h Handoff) storePosition(ctx context.Context, key, old, value string, p Po
 		// A fresh session has no previous plan or ticket buffer. Recover
 		// the prior ticket from the durable position before replacing it.
 		read := handoffRead{args: [1]any{ticket}}
-		state, e := h.previousState(ctx, nil, &read, retire)
-		if e != nil {
-			return e
-		}
-		if state != "ready" && state != "" {
-			return errors.New("cannot advance a released RF3 position")
+		if err = h.checkPriorState(ctx, nil, &read, retire); err != nil {
+			return err
 		}
 		result, e := h.Ledger.Exec(ctx, advancePositionSQL, value, key, old)
 		changed, err = result.RowsAffected, e
 	}
+	return h.confirmPosition(ctx, key, value, changed, err)
+}
+
+func (h Handoff) confirmPosition(ctx context.Context, key, value string, changed int64, err error) error {
 	if err == nil && changed == 1 {
 		return nil
 	}

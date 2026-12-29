@@ -55,22 +55,14 @@ func (poll *ClaimPoll) register(ctx context.Context, h Handoff, owner string, p 
 	// Reuse only the expected value of the next conditional update. Never
 	// cache a ticket's state. An intervening writer must cause a mismatch.
 	if r.owner == owner && r.name == h.Name && r.last.Base == p.Base && r.last.End < p.End {
-		state, err := h.previousState(ctx, r, &r.prior, poll.RetireReady)
-		if err != nil {
+		if err := h.checkPriorState(ctx, r, &r.prior, poll.RetireReady); err != nil {
 			return err
-		}
-		if state != "ready" && state != "" {
-			return errors.New("cannot advance a released RF3 position")
 		}
 		r.next = ""
 		r.next = byteview.String(p.appendTo(r.nextBuf[:0]))
 		result, err := r.exec(ctx, &r.advance, advancePositionSQL, r.args[:])
-		if err != nil || result.RowsAffected != 1 {
-			// A previous update may have committed before its reply was lost.
-			got, e := h.state(ctx, r.key)
-			if e != nil || got != r.next {
-				return errors.Join(err, e, errors.New("cannot establish RF3 claim position"))
-			}
+		if err := h.confirmPosition(ctx, r.key, r.next, result.RowsAffected, err); err != nil {
+			return err
 		}
 	} else {
 		if err := h.recordPosition(ctx, owner, p, poll.RetireReady); err != nil {
@@ -106,6 +98,17 @@ func (r *claimRegistration) exec(ctx context.Context, plan **vibedb.Prepared, sq
 		*plan = p
 	}
 	return (*plan).Exec(ctx, args)
+}
+
+func (h Handoff) checkPriorState(ctx context.Context, r *claimRegistration, read *handoffRead, retire bool) error {
+	state, err := h.previousState(ctx, r, read, retire)
+	if err != nil {
+		return err
+	}
+	if state != "ready" && state != "" {
+		return errors.New("cannot advance a released RF3 position")
+	}
+	return nil
 }
 
 // The predicate protects a concurrent release. If nothing was deleted,

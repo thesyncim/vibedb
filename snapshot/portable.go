@@ -84,13 +84,21 @@ func stagePortable(ctx context.Context, db vibedb.DB, path string) (err error) {
 	return nil
 }
 
+func simplePointerName(path string) (string, bool) {
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path[1:], "/~") {
+		return "", false
+	}
+	return path[1:], true
+}
+
 func keyNames(paths []string) (string, error) {
 	var names []string
 	for _, path := range paths {
-		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path[1:], "/~") {
+		name, ok := simplePointerName(path)
+		if !ok {
 			return "", fmt.Errorf("invalid key path %q", path)
 		}
-		names = append(names, ident(path[1:]))
+		names = append(names, ident(name))
 	}
 	return strings.Join(names, ","), nil
 }
@@ -109,10 +117,10 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 		defer lookup.Close()
 	}
 	for _, c := range t.Columns {
-		if !strings.HasPrefix(c.Path, "/") || strings.ContainsAny(c.Path[1:], "/~") || c.GeneratedExpr != "" || c.Identity != "" || c.DefaultSQL != "" || c.IdentitySequence != "" || c.Serial || !portableSQLType(c) {
+		name, ok := simplePointerName(c.Path)
+		if !ok || c.GeneratedExpr != "" || c.Identity != "" || c.DefaultSQL != "" || c.IdentitySequence != "" || c.Serial || !portableSQLType(c) {
 			return fmt.Errorf("unsupported portable column %q", c.Path)
 		}
-		name := c.Path[1:]
 		quoted := ident(name)
 		if len(t.Indexes) > 0 {
 			lookup.PutString(c.Path, len(names))
@@ -263,16 +271,20 @@ func portableSQLType(c driver.ColumnInfo) bool {
 	return false
 }
 
-func equalPortableTables(a, b []vibedb.TableInfo) bool {
+func equalSliceFunc[T any](a, b []T, eq func(T, T) bool) bool {
 	if (a == nil) != (b == nil) || len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if !equalPortableTable(a[i], b[i]) {
+		if !eq(a[i], b[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func equalPortableTables(a, b []vibedb.TableInfo) bool {
+	return equalSliceFunc(a, b, equalPortableTable)
 }
 
 func equalPortableTable(a, b vibedb.TableInfo) bool {
@@ -294,35 +306,16 @@ func equalSlice[T comparable](a, b []T) bool {
 }
 
 func equalIndexes(a, b []driver.IndexInfo) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Name != b[i].Name ||
-			a[i].Unique != b[i].Unique ||
-			a[i].Method != b[i].Method ||
-			!equalSlice(a[i].Paths, b[i].Paths) {
-			return false
-		}
-	}
-	return true
+	return equalSliceFunc(a, b, func(x, y driver.IndexInfo) bool {
+		return x.Name == y.Name && x.Unique == y.Unique && x.Method == y.Method && equalSlice(x.Paths, y.Paths)
+	})
 }
 
 func equalForeignKeys(a, b []driver.ForeignKeyInfo) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Name != b[i].Name ||
-			a[i].RefTable != b[i].RefTable ||
-			a[i].OnDelete != b[i].OnDelete ||
-			a[i].OnUpdate != b[i].OnUpdate ||
-			!equalSlice(a[i].Columns, b[i].Columns) ||
-			!equalSlice(a[i].RefColumns, b[i].RefColumns) {
-			return false
-		}
-	}
-	return true
+	return equalSliceFunc(a, b, func(x, y driver.ForeignKeyInfo) bool {
+		return x.Name == y.Name && x.RefTable == y.RefTable && x.OnDelete == y.OnDelete && x.OnUpdate == y.OnUpdate &&
+			equalSlice(x.Columns, y.Columns) && equalSlice(x.RefColumns, y.RefColumns)
+	})
 }
 
 func equalMaterializedView(a, b *driver.MaterializedViewInfo) bool {

@@ -2,7 +2,6 @@ package stmt
 
 import (
 	"context"
-	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -104,7 +103,7 @@ func (u *Update) applySplit(ctx context.Context, in *tableaccess.Changes, from i
 			return 0, false, nil
 		}
 	}
-	u.split = slices.Grow(u.split[:0], rows)[:rows]
+	u.split = growSlice(u.split, rows)
 	var ends [maxSplits]int // where each share stopped
 	var errs [maxSplits]error
 	var wait sync.WaitGroup

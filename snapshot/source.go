@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -184,12 +183,7 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sum, e := dbimage.Digest(file, buf)
-		if e != nil {
-			return e
-		}
-		m.Files.Set(filepath.Base(file), sum)
-		return (dbimage.File{Path: file, Digest: sum}).Install(filepath.Join(root, blobName(sum)), buf)
+		return addManifestFile(&m, root, filepath.Base(file), file, buf)
 	}
 	if err = add(path); err != nil {
 		return "", err
@@ -241,15 +235,10 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 			return "", fmt.Errorf("invalid table %q: %v", f.Name(), report.Findings[0])
 		}
 	}
-	data, err := json.Marshal(m)
-	if err != nil || len(data) > 4<<20 {
-		return "", errors.Join(err, errors.New("invalid snapshot manifest size"))
-	}
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
-	id := hexSum(data)
-	return id, publishSnapshot(root, id, data)
+	return marshalAndPublish(root, m)
 }
 
 func imageMember(name string, version int) bool {

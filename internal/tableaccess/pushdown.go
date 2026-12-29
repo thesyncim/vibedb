@@ -169,7 +169,7 @@ func NewPushdown(names []string, terms []Term, project []int) (*Pushdown, error)
 func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdown, error) {
 	// Size flat arenas so names, quoted keys, pointers, and literals share
 	// two pointer-free backing allocations instead of allocating per element.
-	nameBytes := 0
+	nameBytes, byteArenaSize := 0, 0
 	for _, c := range columns {
 		if c.Purpose&^purposeMask != 0 {
 			return nil, fmt.Errorf("%w: column %q: purpose %#x", ErrPushdown, c.Name, c.Purpose)
@@ -179,9 +179,6 @@ func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdow
 		if strings.IndexByte(c.Name, '~') >= 0 || strings.IndexByte(c.Name, '/') >= 0 {
 			nameBytes += len(c.Name)
 		}
-	}
-	byteArenaSize := 0
-	for _, c := range columns {
 		byteArenaSize += len(c.Name) + 3
 	}
 	for _, t := range terms {
@@ -266,17 +263,14 @@ func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdow
 				default:
 					return nil, fmt.Errorf("%w: term %d: bool literal %q", ErrPushdown, i, t.Lit)
 				}
-			case LitNumber:
-				raw := vibejson.RawValue{Src: t.Lit}
-				if _, ok := raw.NumberBytes(); !ok {
-					return nil, fmt.Errorf("%w: term %d: number literal %q", ErrPushdown, i, t.Lit)
+			case LitNumber, LitString:
+				if t.Kind == LitNumber {
+					raw := vibejson.RawValue{Src: t.Lit}
+					if _, ok := raw.NumberBytes(); !ok {
+						return nil, fmt.Errorf("%w: term %d: number literal %q", ErrPushdown, i, t.Lit)
+					}
+					pt.ival, pt.isInt = raw.Int64()
 				}
-				ls := len(byteSlab)
-				byteSlab = append(byteSlab, t.Lit...)
-				le := len(byteSlab)
-				pt.lit = byteSlab[ls:le:le]
-				pt.ival, pt.isInt = raw.Int64()
-			case LitString:
 				ls := len(byteSlab)
 				byteSlab = append(byteSlab, t.Lit...)
 				le := len(byteSlab)

@@ -43,14 +43,18 @@ type MergeReader struct {
 
 const maxMergeGetArenaBytes = 64 << 10
 
-// Reset points the reader at another table and keeps its buffers.
-func (r *MergeReader) Reset(base Reader, staged Staged) {
-	r.base, r.staged = base, staged
+func (r *MergeReader) resetGetArena() {
 	if cap(r.getArena) > maxMergeGetArenaBytes {
 		r.getArena = nil
 	} else {
 		r.getArena = r.getArena[:0]
 	}
+}
+
+// Reset points the reader at another table and keeps its buffers.
+func (r *MergeReader) Reset(base Reader, staged Staged) {
+	r.base, r.staged = base, staged
+	r.resetGetArena()
 }
 
 // Ordered is false: the stored rows follow the base rows.
@@ -62,11 +66,7 @@ func (r *MergeReader) lends() bool {
 }
 
 func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
-	if cap(r.getArena) > maxMergeGetArenaBytes {
-		r.getArena = nil
-	} else {
-		r.getArena = r.getArena[:0]
-	}
+	r.resetGetArena()
 	lends := r.lends()
 	runStart := -1
 	for i, key := range keys {
@@ -151,29 +151,11 @@ func (r *MergeReader) deliver(b *RowBatch) error {
 func (r *MergeReader) dropWritten(b *RowBatch) error {
 	kept := 0
 	staged := r.staged
-	if len(b.views) != 0 {
-		views := b.views
-		n := len(views) / 2
-		for i := range n {
-			if _, _, shadowed := staged.Lookup(views[2*i]); !shadowed {
-				if kept != i {
-					views[2*kept], views[2*kept+1] = views[2*i], views[2*i+1]
-				}
-				kept++
-			}
-		}
-	} else {
-		data := b.data
-		off := b.off
-		n := len(off) / 3
-		for i := range n {
-			if _, _, shadowed := staged.Lookup(data[off[3*i]:off[3*i+1]]); !shadowed {
-				if kept != i {
-					d, s := 3*kept, 3*i
-					off[d], off[d+1], off[d+2] = off[s], off[s+1], off[s+2]
-				}
-				kept++
-			}
+	n := b.Len()
+	for i := range n {
+		if _, _, shadowed := staged.Lookup(b.Key(i)); !shadowed {
+			b.moveRow(kept, i)
+			kept++
 		}
 	}
 	b.truncate(kept)

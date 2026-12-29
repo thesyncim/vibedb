@@ -139,6 +139,19 @@ func (b *walBlocks) next(f *os.File, patch func(string, int64, uint64, []byte) e
 	return v, nil
 }
 
+func (l *walLog) finishDigest(f *os.File, b *walBlocks, size int) error {
+	l.buf = l.buf[:sha256.Size]
+	if _, err := io.ReadFull(f, l.buf); err != nil {
+		return err
+	}
+	var sum [sha256.Size]byte
+	if !bytes.Equal(b.digest.Sum(sum[:0]), l.buf) {
+		return errWAL
+	}
+	l.streamed = size
+	return nil
+}
+
 // restoreGroup writes only to the unpublished restore directory. Any
 // error discards that directory. The cursor advances only after the
 // trailer authenticates every byte consumed by the private copy.
@@ -151,8 +164,9 @@ func (l *walLog) restoreGroup(f *os.File, size int, inflater *storeio.ImageInfla
 		return errWAL
 	}
 	if l.blocks == nil {
-		l.blocks = &walBlocks{digest: sha256.New()}
-	} else if l.blocks.digest == nil {
+		l.blocks = new(walBlocks)
+	}
+	if l.blocks.digest == nil {
 		l.blocks.digest = sha256.New()
 	}
 	b := l.blocks
@@ -174,15 +188,9 @@ func (l *walLog) restoreGroup(f *os.File, size int, inflater *storeio.ImageInfla
 			}
 		}
 	}
-	l.buf = l.buf[:sha256.Size]
-	if _, err := io.ReadFull(f, l.buf); err != nil {
+	if err := l.finishDigest(f, b, size); err != nil {
 		return err
 	}
-	var sum [sha256.Size]byte
-	if !bytes.Equal(b.digest.Sum(sum[:0]), l.buf) {
-		return errWAL
-	}
-	l.streamed = size
 	l.advance()
 	return nil
 }
