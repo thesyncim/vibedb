@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/store"

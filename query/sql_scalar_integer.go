@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibeexpr/sqldecimal"

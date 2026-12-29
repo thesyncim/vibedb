@@ -3,7 +3,7 @@ package query
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 )
 
 func checkedAddInt64(a, b int64) (int64, bool) { return filterterm.AddInt64(a, b) }

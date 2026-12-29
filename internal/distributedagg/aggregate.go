@@ -13,7 +13,7 @@ import (
 	"strconv"
 
 	queryplanner "github.com/thesyncim/vibedb-ext/planner"
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibeexpr/pginput"
 	vibejson "github.com/thesyncim/vibejson"

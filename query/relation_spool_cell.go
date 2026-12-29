@@ -5,7 +5,7 @@ import (
 	"cmp"
 	"math"
 
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

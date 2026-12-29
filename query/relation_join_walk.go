@@ -199,15 +199,10 @@ func (j *statementRelationJoin) walkStage(
 					probeKey, keyOK = scalarExactInt64(val)
 				}
 				if keyOK && pb != nil {
-					h := hashExactJoinInt64(pb.seed, probeKey)
-					if !pb.bloomOn || pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask].test(uint32(h)) {
-						for idx := pb.buckets[uint32(h)&pb.mask]; idx != joinBuildEmpty; idx = pb.next[idx] {
-							if pb.intKeys[idx] != probeKey {
-								continue
-							}
-							if err := emitMatch(prow, int(pb.rows[idx]), &found); err != nil {
-								return pairs, err
-							}
+					j.pinnedMatches = pb.AppendMatchesInt64(j.pinnedMatches[:0], probeKey)
+					for _, row := range j.pinnedMatches {
+						if err := emitMatch(prow, int(row), &found); err != nil {
+							return pairs, err
 						}
 					}
 				} else if keyOK {
