@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	extpgdump "github.com/thesyncim/vibedb-ext/pgdump"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -33,14 +34,6 @@ type bulkLoader interface {
 	BeginBulkLoad(ctx context.Context) error
 	EndBulkLoad(ctx context.Context) error
 }
-
-// ErrContinueOnErrorUnsupported reports WithContinueOnError(true) against a
-// target whose import path stops at the first failure.
-var ErrContinueOnErrorUnsupported = errors.New("pgdump: continue-on-error is not supported by this target")
-
-// ErrBulkUnsupported reports WithBulk(true) against a target that cannot defer
-// durability for a bulk load.
-var ErrBulkUnsupported = errors.New("pgdump: bulk import is not supported by this target")
 
 func withBulkLoader(conn *sql.Conn, fn func(bulkLoader) error) error {
 	found := false
@@ -337,8 +330,8 @@ func (ir *importRunner) run() error {
 func (ir *importRunner) handleSQL(sqlBytes []byte) error {
 	sqlText := string(sqlBytes)
 	if ir.cfg.Bulk && !ir.inUserTx {
-		switch classifyDumpStatement(sqlBytes) {
-		case stmtDeferred:
+		switch extpgdump.ClassifyDumpStatement(sqlBytes) {
+		case extpgdump.StmtDeferred:
 			if ir.deferredBytes+len(sqlText) > ir.cfg.MaxDeferredBytes {
 				return fmt.Errorf(
 					"pgdump: bulk import: deferred post-data statements exceed %d bytes at statement %q; "+
@@ -348,7 +341,7 @@ func (ir *importRunner) handleSQL(sqlBytes []byte) error {
 			ir.deferred = append(ir.deferred, sqlText)
 			ir.deferredBytes += len(sqlText)
 			return nil
-		case stmtBarrier:
+		case extpgdump.StmtBarrier:
 			if err := ir.replayDeferred(sqlText); err != nil {
 				return err
 			}
@@ -538,30 +531,18 @@ func isSkippableDumpError(sqlText string, err error) bool {
 	if errors.As(err, &unsupported) {
 		return true
 	}
-	var pgErr *PGError
-	if errors.As(err, &pgErr) && pgErr.Code == "0A000" {
-		return true
-	}
-	trimmed := strings.TrimSpace(sqlText)
-	if hasPrefixFoldASCII(trimmed, "CREATE POLICY") ||
-		hasPrefixFoldASCII(trimmed, "ALTER POLICY") ||
-		hasPrefixFoldASCII(trimmed, "DROP POLICY") ||
-		hasPrefixFoldASCII(trimmed, "CREATE RULE") ||
-		hasPrefixFoldASCII(trimmed, "GRANT ") ||
-		hasPrefixFoldASCII(trimmed, "REVOKE ") ||
-		hasPrefixFoldASCII(trimmed, "ALTER DEFAULT PRIVILEGES") ||
-		hasPrefixFoldASCII(trimmed, "SECURITY LABEL") {
-		return true
-	}
-	return false
+	return extpgdump.IsSkippableDumpError(sqlText, err)
 }
 
-func truncateSnippet(s string, maxLen int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= maxLen {
-		return s
+func hasLeadingKeywordFold(src []byte, kw string) bool {
+	if len(src) < len(kw) || !textscan.EqualFoldUpper(src[:len(kw)], kw) {
+		return false
 	}
-	return s[:maxLen] + "..."
+	if len(src) == len(kw) {
+		return true
+	}
+	next := src[len(kw)]
+	return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '('
 }
 
 func appendLowerKey(dst []byte, s string) []byte {
@@ -576,33 +557,23 @@ func appendLowerKey(dst []byte, s string) []byte {
 	return dst
 }
 
-func appendLowerASCII(dst []byte, s string) []byte {
-	dst = dst[:0]
-	for i := range len(s) {
-		dst = append(dst, textscan.Lower(s[i]))
-	}
-	return dst
-}
-
-func hasPrefixFoldASCII(s, prefix string) bool {
-	if len(s) < len(prefix) {
-		return false
-	}
-	for i := range len(prefix) {
-		if textscan.Lower(s[i]) != textscan.Lower(prefix[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 func containsFoldASCII(s, needle string) bool {
 	if len(needle) == 0 {
 		return true
 	}
 	first := textscan.Lower(needle[0])
 	for i := 0; i <= len(s)-len(needle); i++ {
-		if textscan.Lower(s[i]) == first && hasPrefixFoldASCII(s[i:], needle) {
+		if textscan.Lower(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needle); j++ {
+			if textscan.Lower(s[i+j]) != textscan.Lower(needle[j]) {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
 	}
@@ -727,7 +698,7 @@ func resolveCopyTableColumns(
 		byName.put(colName, sqldriver.ColumnInfo{
 			Path:    "/" + colName,
 			Types:   inferJSONTypeFromInfoSchema(dataType),
-			SQLType: upperASCIIIfNeeded(dataType),
+			SQLType: strings.ToUpper(dataType),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -739,52 +710,6 @@ func resolveCopyTableColumns(
 	}
 	return cols, lookupColumnInfos(cols, &byName), nil
 }
-
-func caseASCIIIfNeeded(s string, upper bool) string {
-	lo, hi := byte('A'), byte('Z')
-	if upper {
-		lo, hi = 'a', 'z'
-	}
-	for i := range len(s) {
-		c := s[i]
-		if c >= utf8.RuneSelf {
-			if upper {
-				return strings.ToUpper(s)
-			}
-			return strings.ToLower(s)
-		}
-		if c >= lo && c <= hi {
-			var buf [64]byte
-			out := buf[:0]
-			if len(s) > len(buf) {
-				out = make([]byte, 0, len(s))
-			}
-			out = append(out, s[:i]...)
-			for j := i; j < len(s); j++ {
-				ch := s[j]
-				if ch >= utf8.RuneSelf {
-					if upper {
-						return strings.ToUpper(s)
-					}
-					return strings.ToLower(s)
-				}
-				if ch >= lo && ch <= hi {
-					if upper {
-						ch -= 'a' - 'A'
-					} else {
-						ch += 'a' - 'A'
-					}
-				}
-				out = append(out, ch)
-			}
-			return string(out)
-		}
-	}
-	return s
-}
-
-func lowerASCIIIfNeeded(s string) string { return caseASCIIIfNeeded(s, false) }
-func upperASCIIIfNeeded(s string) string { return caseASCIIIfNeeded(s, true) }
 
 func inferJSONTypeFromInfoSchema(dataType string) sqlast.JSONType {
 	var buf [32]byte

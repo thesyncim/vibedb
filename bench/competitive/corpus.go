@@ -13,7 +13,7 @@ import (
 	"compress/gzip"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/benchcorpus"
+	"github.com/thesyncim/vibedb-ext/benchcorpus"
 	"github.com/thesyncim/vibejson"
 )
 
