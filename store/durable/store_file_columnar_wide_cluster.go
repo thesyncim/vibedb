@@ -9,8 +9,8 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func compareWideColRows(col *columnbatch.Column, a, b int) int {

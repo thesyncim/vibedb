@@ -5,7 +5,7 @@ package seglog
 import (
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // File.Sync is the strongest portable primitive; supported platforms may

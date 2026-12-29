@@ -2,7 +2,7 @@ package driver
 
 import (
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/statstatements"
+	"github.com/thesyncim/vibedb-ext/statstatements"
 )
 
 type statStatementsAdapter struct {

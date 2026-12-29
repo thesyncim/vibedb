@@ -9,8 +9,8 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // txSpillSet is one table's write set on disk. See the package comment above.

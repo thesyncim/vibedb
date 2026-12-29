@@ -5,7 +5,7 @@ package storeio
 import (
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func dataSync(file *os.File) error { return pageio.DataSync(file) }

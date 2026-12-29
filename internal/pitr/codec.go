@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

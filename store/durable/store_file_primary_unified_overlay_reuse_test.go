@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {

@@ -3,9 +3,9 @@ package gateway
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Nesting, ON CONFLICT and cascading mutations each have independent

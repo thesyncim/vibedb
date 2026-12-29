@@ -8,8 +8,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // PublishedArtifact is an independently opened exact artifact view. Closing

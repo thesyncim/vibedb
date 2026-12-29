@@ -5,13 +5,13 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // postgresProcedureHost prepares and runs the statements of one CALL as the

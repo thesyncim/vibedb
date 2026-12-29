@@ -5,9 +5,9 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // pageJoin runs a join of any number of tables over page combinations. It

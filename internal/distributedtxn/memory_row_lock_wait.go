@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/rowlock"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/rowlock"
 )
 
 // AcquireRowLocks implements ParticipantRowLocker on MemoryParticipantStore.

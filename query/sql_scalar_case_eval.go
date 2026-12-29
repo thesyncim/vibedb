@@ -3,11 +3,11 @@ package query
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func (r *statementScalar) evalCase(

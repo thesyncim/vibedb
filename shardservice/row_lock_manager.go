@@ -13,7 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/rowlock"
+	"github.com/thesyncim/vibekit/rowlock"
 )
 
 const (

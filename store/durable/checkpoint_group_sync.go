@@ -5,8 +5,8 @@ import (
 	"math"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // markerAdmissionSnapshotLocked is a lock-free read under the group's

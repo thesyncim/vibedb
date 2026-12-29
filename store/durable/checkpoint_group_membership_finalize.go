@@ -4,7 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"math"
 	"os"
 	"path/filepath"

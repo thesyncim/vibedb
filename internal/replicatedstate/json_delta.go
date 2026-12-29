@@ -7,10 +7,10 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var jsonDeltaRowsPool = memlife.NewBytePool(1024, maxNormalBatchRetainedBufferBytes)

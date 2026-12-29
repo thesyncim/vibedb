@@ -7,9 +7,9 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/spill"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 func (h *hashJoin) createFile() error {

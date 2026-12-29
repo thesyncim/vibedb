@@ -10,10 +10,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/coremesh"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/coremesh"
 	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibemem/memlife"
 	"golang.org/x/sys/unix"
 )
 

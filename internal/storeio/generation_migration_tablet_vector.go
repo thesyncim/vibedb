@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"io"
 	"os"
 	"sync"

@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/ratelimit"
+	"github.com/thesyncim/vibekit/ratelimit"
 )
 
 func isRetryableS3Status(code int) bool {

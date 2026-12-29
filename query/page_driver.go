@@ -3,8 +3,8 @@ package query
 import (
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // PageSource reads the stored inputs of one statement. An input is a FROM

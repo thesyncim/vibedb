@@ -10,8 +10,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var replicatedRelationManifestDomain = []byte(

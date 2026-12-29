@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // A transaction workspace keeps its first entries on the heap and moves

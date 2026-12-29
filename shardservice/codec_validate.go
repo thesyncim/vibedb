@@ -5,9 +5,9 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // validSQLClock admits the absent (zero) clock or one that names both

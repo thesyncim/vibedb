@@ -4,7 +4,7 @@ package durable
 
 import (
 	"errors"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"os"
 	"path/filepath"
 )

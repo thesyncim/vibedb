@@ -11,7 +11,7 @@ require (
 	github.com/thesyncim/vibejson v0.11.1
 	go.etcd.io/bbolt v1.5.0
 	go.etcd.io/raft/v3 v3.7.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.54.0
 )
 
@@ -50,11 +50,11 @@ require (
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/thesyncim/vibecodec v0.2.1 // indirect
 	github.com/thesyncim/vibedb-corpus v0.2.0 // indirect
-	github.com/thesyncim/vibedb-ext v0.1.0 // indirect
+	github.com/thesyncim/vibedb-ext v0.2.0 // indirect
 	github.com/thesyncim/vibeexpr v0.1.0 // indirect
 	github.com/thesyncim/vibegraph v0.2.0 // indirect
-	github.com/thesyncim/vibekit v0.2.0 // indirect
-	github.com/thesyncim/vibemem v0.1.2 // indirect
+	github.com/thesyncim/vibekit v0.3.1 // indirect
+	github.com/thesyncim/vibemem v0.2.0 // indirect
 	github.com/thesyncim/vibetin v0.1.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect

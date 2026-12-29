@@ -22,12 +22,12 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.28 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/thesyncim/vibecodec v0.2.1 // indirect
-	github.com/thesyncim/vibedb-ext v0.1.0 // indirect
+	github.com/thesyncim/vibedb-ext v0.2.0 // indirect
 	github.com/thesyncim/vibeexpr v0.1.0 // indirect
 	github.com/thesyncim/vibegraph v0.2.0 // indirect
 	github.com/thesyncim/vibejson v0.11.1 // indirect
-	github.com/thesyncim/vibekit v0.2.0 // indirect
-	github.com/thesyncim/vibemem v0.1.2 // indirect
+	github.com/thesyncim/vibekit v0.3.1 // indirect
+	github.com/thesyncim/vibemem v0.2.0 // indirect
 	github.com/thesyncim/vibetin v0.1.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	github.com/zeebo/xxh3 v1.0.2 // indirect
@@ -36,7 +36,7 @@ require (
 	golang.org/x/exp v0.0.0-20231006140011-7918f672742d // indirect
 	golang.org/x/mod v0.24.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/tools v0.31.0 // indirect
 	golang.org/x/xerrors v0.0.0-20220907171357-04be3eba64a2 // indirect
 )

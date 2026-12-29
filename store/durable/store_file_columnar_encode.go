@@ -6,9 +6,9 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // A tablet rewrite owns one workspace through staging. Encoded leaves and

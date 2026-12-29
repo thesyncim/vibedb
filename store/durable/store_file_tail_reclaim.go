@@ -1,8 +1,8 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 const (

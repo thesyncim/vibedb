@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/ratelimit"
+	"github.com/thesyncim/vibekit/ratelimit"
 )
 
 func TestPITRIncrementalChainDedupAndDependencySafePrune(t *testing.T) {

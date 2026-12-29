@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storekey"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Multi-table write (Memory / heap profile).

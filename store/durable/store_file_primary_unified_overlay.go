@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var overlayArenaMmap = memlife.NewMmapBackend()

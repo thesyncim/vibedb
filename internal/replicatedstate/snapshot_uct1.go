@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

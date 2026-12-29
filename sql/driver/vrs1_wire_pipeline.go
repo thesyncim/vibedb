@@ -3,10 +3,10 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type vrs1WireBuildBuf struct {

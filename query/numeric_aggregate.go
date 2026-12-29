@@ -6,10 +6,10 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Exact SUM and AVG follow PostgreSQL's numeric aggregates. The running sum

@@ -3,10 +3,10 @@ package gateway
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Each INSERT SELECT owns one statement boundary, even when it produces no

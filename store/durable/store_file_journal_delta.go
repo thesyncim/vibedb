@@ -5,8 +5,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const maxPooledJournalDeltaEntries = 4096

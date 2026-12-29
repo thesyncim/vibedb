@@ -7,8 +7,8 @@ import (
 	"math/bits"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // primaryWaitingLeaf is a leaf with waiting records and the key of one of them.

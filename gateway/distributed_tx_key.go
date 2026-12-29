@@ -9,13 +9,13 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // EncodeDistributedKey encodes the row key of a single-column string primary

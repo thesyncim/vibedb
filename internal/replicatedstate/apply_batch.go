@@ -7,10 +7,10 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibemem/memlife"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

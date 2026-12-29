@@ -5,11 +5,11 @@ import (
 	"hash/maphash"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/spill"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // hashJoin runs a two-table equi-join over page sources with bounded memory.

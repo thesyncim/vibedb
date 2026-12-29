@@ -7,12 +7,12 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/scanner"
+	"github.com/thesyncim/vibemem/memlife"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"

@@ -6,10 +6,10 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type mergeScratch struct {

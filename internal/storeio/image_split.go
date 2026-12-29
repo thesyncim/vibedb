@@ -8,7 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 const splitRetentionBytes = 1 << 20

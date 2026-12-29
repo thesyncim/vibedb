@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func TestColumnarSlabOffHeapLifecycleAndFallback(t *testing.T) {

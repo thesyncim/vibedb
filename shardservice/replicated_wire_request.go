@@ -5,9 +5,9 @@ import (
 	"io"
 	"net"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func EncodeReplicatedRequest(w io.Writer, request *ReplicatedRequest) error {

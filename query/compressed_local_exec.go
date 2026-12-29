@@ -3,9 +3,9 @@ package query
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // LocalCompressedScratch holds reusable per-worker buffers for executing

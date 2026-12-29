@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func TestStoreIDSetHashChurnAndClone(t *testing.T) {

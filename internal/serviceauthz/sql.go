@@ -5,8 +5,8 @@ package serviceauthz
 import (
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const maxRetainedAuthorizationSQLBytes = 64 << 10

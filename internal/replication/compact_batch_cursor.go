@@ -7,7 +7,7 @@ import (
 	"hash/crc32"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Each template hole keeps its static offset and decoding state together.

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func TestDirectWriteCombinerConcurrentInsertUpdateAndReopen(t *testing.T) {

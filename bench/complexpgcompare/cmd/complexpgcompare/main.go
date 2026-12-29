@@ -10,7 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/bench/complexpgcompare"
 	"github.com/thesyncim/vibedb/bench/pgcompare"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func main() {

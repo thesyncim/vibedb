@@ -7,13 +7,13 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
-	"github.com/thesyncim/vibedb/internal/coremesh"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/coremesh"
 )
 
 const AbsoluteMaxExecutionLanes = 64

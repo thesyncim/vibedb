@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func openSyncGroupCommitTable(t testing.TB, opts Options) (*Table, string) {

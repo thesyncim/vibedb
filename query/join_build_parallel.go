@@ -4,8 +4,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // joinProbeKind selects the join semantics evaluated by batched and

@@ -6,8 +6,8 @@ import (
 	"hash"
 	"io"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type sha256Scratch struct {

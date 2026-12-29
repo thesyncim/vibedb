@@ -3,7 +3,7 @@ package pgwire
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func TestShowWalSyncMethod(t *testing.T) {

@@ -6,11 +6,11 @@ import (
 	"reflect"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/keyhash"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // CanPageAggregate reports whether a query can fold a sequence of segments

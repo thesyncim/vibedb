@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/cpuwait"
 )
 
 // The low half of InteractiveTxn.inFlight: a count of calls and statements

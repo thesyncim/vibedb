@@ -3,7 +3,7 @@ package seglog
 import (
 	"crypto/sha256"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"hash"
 	"io"
 	"os"

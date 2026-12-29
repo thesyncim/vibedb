@@ -3,8 +3,8 @@ package driver
 import (
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func eqFoldASCII(a, b string) bool {

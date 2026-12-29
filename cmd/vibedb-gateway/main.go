@@ -7,8 +7,8 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
-	"github.com/thesyncim/vibedb/internal/processprofile"
-	"github.com/thesyncim/vibedb/internal/runtimeopt"
+	"github.com/thesyncim/vibekit/processprofile"
+	"github.com/thesyncim/vibekit/runtimeopt"
 )
 
 func main() {

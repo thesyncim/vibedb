@@ -6,10 +6,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibemem/memlife"
 	"hash"
 	"io"
 )

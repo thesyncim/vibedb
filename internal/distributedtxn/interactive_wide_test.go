@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 func TestWideInteractiveCommit(t *testing.T) {

@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func setupReactorUpgradeDB(tb testing.TB, opts Options) (*sqldriver.Database, *Server) {

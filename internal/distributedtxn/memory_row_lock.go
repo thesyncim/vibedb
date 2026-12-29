@@ -10,8 +10,8 @@ import (
 	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/rowlock"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/rowlock"
 )
 
 var _ ParticipantRowLocker = (*MemoryParticipantStore)(nil)

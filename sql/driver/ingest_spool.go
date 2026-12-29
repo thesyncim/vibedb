@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // ingestSpool is a first-in first-out queue of records in bounded memory. A

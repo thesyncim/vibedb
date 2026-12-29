@@ -8,7 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 func BenchmarkInteractiveKeyTrackingWarm(b *testing.B) {

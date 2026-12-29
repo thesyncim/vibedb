@@ -1,6 +1,6 @@
 package driver
 
-import "github.com/thesyncim/vibedb/internal/memlife"
+import "github.com/thesyncim/vibemem/memlife"
 
 // Keep small working sets warm. The direct group arrays are fixed at
 // vrs1DirectGroupCap. Projection storage varies with both width and row count.

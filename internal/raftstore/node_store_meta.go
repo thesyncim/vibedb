@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
+	"github.com/thesyncim/vibekit/pageio"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

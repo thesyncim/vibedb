@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var vccUnpackPool = memlife.NewPool(func() *[]int64 {

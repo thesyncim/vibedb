@@ -6,8 +6,8 @@ import (
 	"crypto/sha256"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const maxParticipantWidth = 4

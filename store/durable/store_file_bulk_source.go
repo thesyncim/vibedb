@@ -6,9 +6,9 @@ import (
 	"math/bits"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const maxBulkRecordPoolCap = 1 << 17

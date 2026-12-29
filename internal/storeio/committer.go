@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/coremesh"
+	"github.com/thesyncim/vibekit/coremesh"
 )
 
 const (

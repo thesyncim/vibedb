@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // The byte budget covers all retained arenas and scratch, including growth

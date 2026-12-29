@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type logicalCommandCompactScratch struct {

@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ownProcess runs the test again in a process of its own, where no other test

@@ -7,7 +7,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // A chain consists of one complete VSP1 image and zero or more single

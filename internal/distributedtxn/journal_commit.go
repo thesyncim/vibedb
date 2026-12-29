@@ -7,9 +7,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/cpuwait"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func writeAndSyncJournalBuf(file *os.File, buf []byte, syncHook func(*os.File) error) error {

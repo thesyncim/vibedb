@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func setTestWALSyncFsync(t testing.TB) {

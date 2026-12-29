@@ -6,8 +6,8 @@ import (
 	"hash/crc32"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

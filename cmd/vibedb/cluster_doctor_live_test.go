@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb-ext/statstatements"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
-	"github.com/thesyncim/vibedb/internal/statstatements"
 )
 
 func liveDoctorStaticCatalog(t *testing.T) string {

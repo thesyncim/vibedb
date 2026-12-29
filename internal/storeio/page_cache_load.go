@@ -5,7 +5,7 @@ import (
 	"io"
 	"runtime"
 
-	"github.com/thesyncim/vibedb/internal/coremesh"
+	"github.com/thesyncim/vibekit/coremesh"
 )
 
 func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {

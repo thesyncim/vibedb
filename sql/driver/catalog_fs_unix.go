@@ -4,7 +4,7 @@ package driver
 
 import (
 	"errors"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"os"
 )
 

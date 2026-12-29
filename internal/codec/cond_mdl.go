@@ -6,7 +6,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Table-level MDL Bayes-net conditional code domain model (in-degree <= 2,

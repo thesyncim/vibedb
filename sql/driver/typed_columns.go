@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibemem/memlife"
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb/internal/pginput"

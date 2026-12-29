@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ReplicatedCallRoundTripper is the semantic transport extension used by a

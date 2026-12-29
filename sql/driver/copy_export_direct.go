@@ -5,12 +5,12 @@ import (
 	"encoding/binary"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // CopyExportFormat selects the PostgreSQL COPY TO STDOUT wire format.

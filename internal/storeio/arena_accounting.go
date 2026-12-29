@@ -1,6 +1,6 @@
 package storeio
 
-import "github.com/thesyncim/vibedb/internal/memlife"
+import "github.com/thesyncim/vibemem/memlife"
 
 // ArenaMappedBytes returns the live bytes of anonymous arena memory currently
 // mapped outside the Go heap: the sum of capacities of every successful arena

@@ -1,9 +1,9 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // Each expression holds its own reusable execution pool. No execution

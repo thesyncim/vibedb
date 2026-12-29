@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/spill"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // logBlockBytes is how many bytes of changes a Log keeps in memory. Each full

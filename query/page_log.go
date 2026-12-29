@@ -5,8 +5,8 @@ import (
 	"errors"
 	"io"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 const (

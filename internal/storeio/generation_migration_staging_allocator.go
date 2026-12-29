@@ -2,7 +2,7 @@ package storeio
 
 import (
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"os"
 )
 

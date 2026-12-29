@@ -49,14 +49,14 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/pageio"
-	"github.com/thesyncim/vibedb/internal/processprofile"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/runtimeopt"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/pageio"
+	"github.com/thesyncim/vibekit/processprofile"
+	"github.com/thesyncim/vibekit/runtimeopt"
 )
 
 func main() {

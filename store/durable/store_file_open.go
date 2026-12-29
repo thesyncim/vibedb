@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // checkpointGroupGenericOpenBeforeNamespaceHook is a package-test seam for the
