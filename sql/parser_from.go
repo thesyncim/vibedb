@@ -372,10 +372,18 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 }
 
 func (p *Parser) tryParseTableFuncRef(ref TableRef, head token) (TableRef, bool, error) {
-	peek := p.lx
-	if peek.next().kind != tokLParen {
+	if !tokenTextEqual(head, "UNNEST") && !tokenTextEqual(head, "GENERATE_SERIES") && !tokenTextEqual(head, "PARSE_IDENT") {
 		return ref, false, nil
 	}
+	peek := p.lx
+	if peek.next().kind != tokLParen {
+		if peek.cancelErr != nil {
+			p.lx.cancelErr = peek.cancelErr
+			return ref, true, peek.cancelErr
+		}
+		return ref, false, nil
+	}
+	ref.Name = ""
 	switch {
 	case tokenTextEqual(head, "UNNEST"):
 		p.advance()
