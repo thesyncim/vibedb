@@ -762,10 +762,6 @@ func (c *conn) inImplicitTx(ctx context.Context, run func() (sqldriver.Result, e
 	return res, nil
 }
 
-func (s *stmt) hasPointExecution() bool {
-	return s != nil && s.conn.pointExecution() != nil
-}
-
 func (s *stmt) pointExecution() *replicatedPointExecution {
 	if s == nil {
 		return nil

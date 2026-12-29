@@ -169,10 +169,6 @@ func parseHNSWQuantName(s string) (hnsw.Quantization, string, error) {
 	return indexcodec.ParseHNSWQuantName(s)
 }
 
-func parseHNSWQuantAndRBQ(s string) (hnsw.Quantization, int, string, error) {
-	return indexcodec.ParseHNSWQuantAndRBQ(s)
-}
-
 func parseHNSWQuantOptions(s string) (hnsw.Quantization, int, bool, string, error) {
 	return indexcodec.ParseHNSWQuantOptions(s)
 }

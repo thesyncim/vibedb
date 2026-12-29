@@ -79,15 +79,12 @@ func (d *database) newStorageIdentityLocked() (string, error) {
 }
 
 func (d *database) storagePathInUseLocked(path string) bool {
-	if apply := d.catalog.getReplicatedApply(); apply != nil &&
-		(d.replicatedApplyPath(apply) == path ||
-			d.replicatedCapturePath(apply) == path) {
-		return true
-	}
-	if childApply := d.catalog.getReplicatedChildApply(); childApply != nil &&
-		(d.replicatedApplyPath(childApply) == path ||
-			d.replicatedCapturePath(childApply) == path) {
-		return true
+	if rs := currentReplicatedStorageSeam(); rs != nil {
+		for _, fn := range [2]func(string, CatalogHost) (ReplicatedStorageSpec, bool, error){rs.ActiveApplySpec, rs.ReservedApplySpec} {
+			if spec, ok, err := fn(d.dataDir, d.catalog.catalogHost()); err == nil && ok && (spec.ApplyPath == path || spec.CapturePath == path) {
+				return true
+			}
+		}
 	}
 	for _, meta := range d.catalog.Tables.all {
 		if d.tablePathForMeta(meta) == path {
@@ -117,15 +114,18 @@ func (d *database) recoverOrphanedTableStorage(protected *protectedStoragePaths)
 
 	var protectedNames bytemap.Set
 	protectedNames.Reserve(len(protected.entries) * 2)
-	replicatedApply := d.catalog.getReplicatedApply()
+	activeSpec, hasActiveSpec, specErr := d.activeReplicatedApplySpec()
+	if specErr != nil {
+		return specErr
+	}
 	for _, entry := range protected.entries {
 		path, name := entry.path, entry.name
 		base := filepath.Base(path)
 		protectedNames.AddString(base)
 		meta := d.catalog.Tables.get(name)
 		protectJournal := meta != nil && meta.Materialized
-		if apply := replicatedApply; apply != nil &&
-			(d.replicatedApplyPath(apply) == path || d.replicatedCapturePath(apply) == path) {
+		if hasActiveSpec &&
+			(activeSpec.ApplyPath == path || activeSpec.CapturePath == path) {
 			protectJournal = true
 		}
 		if !protectJournal {

@@ -121,29 +121,6 @@ func unquoteJSONString(raw []byte) (string, bool) {
 	return s, true
 }
 
-func formatJSONString(s string) string {
-	clean := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == '"' || c == '\\' || c >= 0x7f {
-			clean = false
-			break
-		}
-	}
-	if clean {
-		buf := make([]byte, len(s)+2)
-		buf[0] = '"'
-		copy(buf[1:], s)
-		buf[len(s)+1] = '"'
-		return string(buf)
-	}
-	b, err := vibejson.Marshal(&s)
-	if err != nil {
-		return strconv.Quote(s)
-	}
-	return string(b)
-}
-
 func clampHLL(est, nonNull uint64) uint64 {
 	if nonNull == 0 {
 		return 0

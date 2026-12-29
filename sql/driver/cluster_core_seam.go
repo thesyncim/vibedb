@@ -171,8 +171,6 @@ type replicatedApplyMeta struct {
 	Storage        string
 	CaptureStorage string
 	Placement      replicatedPlacementStub
-	SystemLimits   struct{}
-	CaptureLimits  struct{}
 	Sidecars       replicatedStoreSidecars
 }
 
@@ -188,8 +186,6 @@ type replicatedAddedRelation struct {
 	Name    string
 	Storage string
 }
-
-func (*replicatedAddedRelation) durableOptions() durable.Options { return durable.Options{} }
 
 type replicatedOpenRelation struct {
 	entry replicatedAddedRelation
@@ -224,22 +220,23 @@ type distributedTargetCommit struct {
 	document     []byte
 }
 
-type shardStoreIdentityVibe ShardStoreIdentity
+type noReplVibeStub struct{}
 
-func (*shardStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+func (noReplVibeStub) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
 }
-func (*shardStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+func (noReplVibeStub) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	return c, errNoReplBuild
 }
 
-type shardStoreFenceVibe ShardStoreFence
-
-func (*shardStoreFenceVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	return w.RawUnchecked(`{}`)
+type shardStoreIdentityVibe struct {
+	noReplVibeStub
+	ShardStoreIdentity
 }
-func (*shardStoreFenceVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
-	return c, errNoReplBuild
+
+type shardStoreFenceVibe struct {
+	noReplVibeStub
+	ShardStoreFence
 }
 
 func decodeShardStoreIdentityVibe(*vibejson.DecodeCursor, *ShardStoreIdentity) error {
@@ -250,30 +247,71 @@ func decodeShardStoreFenceVibe(*vibejson.DecodeCursor, *ShardStoreFence) error {
 }
 
 type replicatedStoreIdentityVibe struct {
+	noReplVibeStub
 	identity ReplicatedShardStoreIdentity
 }
 
-func (v *replicatedStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	return w.RawUnchecked(`{}`)
-}
-func (v *replicatedStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
-	return c, errNoReplBuild
-}
-
 type replicatedApplyMetaVibe struct {
+	noReplVibeStub
 	meta replicatedApplyMeta
 }
 
-func (v *replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	return w.RawUnchecked(`{}`)
-}
-func (v *replicatedApplyMetaVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
-	return c, errNoReplBuild
+// ReplicatedStorageSpec carries the resolved file paths and durable table
+// options for a replicated apply table and its optional transition-capture table.
+type ReplicatedStorageSpec struct {
+	ApplyPath      string
+	ApplyOptions   durable.Options
+	CapturePath    string
+	CaptureOptions durable.Options
 }
 
-func (d *database) replicatedApplyPath(*replicatedApplyMeta) string   { return "" }
-func (d *database) replicatedCapturePath(*replicatedApplyMeta) string { return "" }
-func (d *database) replicatedRelationPath(string) string              { return "" }
+// ReplicatedRelationOpenSpec carries the name, resolved path, and durable
+// options for one added relation listed in the replicated relation directory.
+type ReplicatedRelationOpenSpec struct {
+	Name    string
+	Path    string
+	Options durable.Options
+}
+
+// replicatedStorageSeam is an optional interface implemented by ClusterSeam
+// providers (such as clusterdriver) so standalone sql/driver can resolve,
+// open, validate, and protect replicated apply/capture/relation storage without
+// importing cluster packages.
+type replicatedStorageSeam interface {
+	ActiveApplySpec(dataDir string, c CatalogHost) (ReplicatedStorageSpec, bool, error)
+	ReservedApplySpec(dataDir string, c CatalogHost) (ReplicatedStorageSpec, bool, error)
+	ReadAddedRelations(dataDir string) ([]ReplicatedRelationOpenSpec, error)
+	ValidateApplyTable(c CatalogHost, table *durable.Table) error
+	AddSchemaStageProtection(dataDir string, add func(path, owner string)) error
+}
+
+func currentReplicatedStorageSeam() replicatedStorageSeam {
+	if seam := currentClusterSeam(); seam != nil {
+		if rs, ok := seam.(replicatedStorageSeam); ok {
+			return rs
+		}
+	}
+	return nil
+}
+
+func (d *database) activeReplicatedApplySpec() (ReplicatedStorageSpec, bool, error) {
+	if rs := currentReplicatedStorageSeam(); rs != nil {
+		return rs.ActiveApplySpec(d.dataDir, d.catalog.catalogHost())
+	}
+	return ReplicatedStorageSpec{}, false, nil
+}
+
+func replicatedTransactionMarkerBytes(raw []byte) uint64 {
+	var parsed struct {
+		Sidecars struct {
+			TransactionMarkerBytes uint64 `json:"transaction_marker_bytes"`
+		} `json:"sidecars"`
+	}
+	if len(raw) == 0 || vibejson.Unmarshal(raw, &parsed) != nil {
+		return 0
+	}
+	return parsed.Sidecars.TransactionMarkerBytes
+}
 
 type distributedTxnSeam interface {
 	DistributedTransactionMember() string
@@ -308,7 +346,27 @@ func (d *database) distributedTransactionStatePath() string {
 	}
 	return ""
 }
-func (t *tx) checkDistributedTargetLocked() error { return nil }
+
+type distributedTargetCheckSeam interface {
+	CheckDistributedTarget(id [16]byte, revision uint64, table *durable.Table) (rowsAffected int64, alreadyApplied bool, err error)
+}
+
+func (t *tx) checkDistributedTargetLocked() error {
+	commit := t.distributedTarget
+	if commit == nil {
+		return nil
+	}
+	if ds := currentDistributedTxnSeam(); ds != nil {
+		if checker, ok := ds.(distributedTargetCheckSeam); ok {
+			rows, alreadyApplied, err := checker.CheckDistributedTarget(commit.id, commit.revision, t.conn.db.getDistributedTxnTable())
+			if alreadyApplied {
+				commit.rowsAffected = rows
+			}
+			return err
+		}
+	}
+	return nil
+}
 
 func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (*rows, error) {
 	return nil, ErrReplicatedReadReuseUnsupported
@@ -334,9 +392,6 @@ func (d *database) validateReplicatedCatalog() error {
 	return validateReplicatedCatalog(d.catalog)
 }
 
-func (*replicatedApplyMeta) validate(*ReplicatedShardStoreIdentity) error {
-	return errNoReplBuild
-}
 func validateReplicatedUserTableName(name string) error {
 	if ds := currentDistributedTxnSeam(); ds != nil {
 		return ds.ValidateReplicatedUserTableName(name)
@@ -349,25 +404,16 @@ func (*replicatedApplyMeta) matchesOptions(ReplicatedShardStoreIdentity, Replica
 func randomShardStoreIdentity(ShardStoreBinding) (ShardStoreIdentity, error) {
 	return ShardStoreIdentity{}, errNoReplBuild
 }
-func addReplicatedSchemaStageProtection(string, *protectedStoragePaths) error { return nil }
 func distributedTransactionStateOptions() durable.Options {
 	if ds := currentDistributedTxnSeam(); ds != nil {
 		return ds.DistributedTransactionStateOptions()
 	}
 	return durable.Options{}
 }
-func replicatedApplyDurableOptions(struct{}) durable.Options   { return durable.Options{} }
-func replicatedCaptureDurableOptions(struct{}) durable.Options { return durable.Options{} }
-func readReplicatedRelationDirectory(string) ([]replicatedAddedRelation, error) {
-	return nil, errNoReplBuild
-}
 func validateDistributedTransactionStateTable(collection *durable.Table) error {
 	if ds := currentDistributedTxnSeam(); ds != nil {
 		return ds.ValidateDistributedTransactionStateTable(collection)
 	}
-	return errNoReplBuild
-}
-func validateReplicatedApplyTable(*durable.Table, struct{}, replicatedStoreSidecars) error {
 	return errNoReplBuild
 }
 func decodeReplicatedStoreIdentityVibe(*vibejson.DecodeCursor, *ReplicatedShardStoreIdentity) error {

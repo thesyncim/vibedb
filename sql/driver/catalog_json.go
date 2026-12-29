@@ -360,10 +360,12 @@ func decodeCatalogClusterExtension(c *vibejson.DecodeCursor, decoded *catalogFil
 	switch index {
 	case 3:
 		raw, err = decodeAndMarshalClusterExt(c, maxShardStoreIdentityJSONBytes, "vibedb: shard store identity exceeds its byte bound",
-			decodeShardStoreIdentityVibe, func(v ShardStoreIdentity) shardStoreIdentityVibe { return shardStoreIdentityVibe(v) })
+			decodeShardStoreIdentityVibe, func(v ShardStoreIdentity) shardStoreIdentityVibe {
+				return shardStoreIdentityVibe{ShardStoreIdentity: v}
+			})
 	case 4:
 		raw, err = decodeAndMarshalClusterExt(c, maxShardStoreFenceJSONBytes, "vibedb: shard store fence exceeds its byte bound",
-			decodeShardStoreFenceVibe, func(v ShardStoreFence) shardStoreFenceVibe { return shardStoreFenceVibe(v) })
+			decodeShardStoreFenceVibe, func(v ShardStoreFence) shardStoreFenceVibe { return shardStoreFenceVibe{ShardStoreFence: v} })
 	case 5:
 		raw, err = decodeAndMarshalClusterExt(c, maxReplicatedStoreJSONBytes, "vibedb: replicated shard store identity exceeds its byte bound",
 			decodeReplicatedStoreIdentityVibe, func(v ReplicatedShardStoreIdentity) replicatedStoreIdentityVibe {

@@ -75,6 +75,7 @@ type DriverStoreOps interface {
 	SetDirectorySync(fn func(string) error)
 	SetCloseTableHook(fn func(*durable.Table) error)
 	SetAdoptTableHook(fn func(*durable.Table) error)
+	AdoptTable(collection *durable.Table) error
 	CloneTableForReplacementHost(orig TableHost, meta *tableMeta) TableHost
 	BuildReplacementStorageLockedHost(ctx context.Context, name string, old, candidate TableHost, copyDocuments bool) error
 	DiscardTableStorageLockedHost(name string, t TableHost) error
@@ -214,6 +215,15 @@ func (h driverStoreOps) SetAdoptTableHook(fn func(*durable.Table) error) {
 	if h.d != nil {
 		h.d.adoptTable = fn
 	}
+}
+func (h driverStoreOps) AdoptTable(collection *durable.Table) error {
+	if h.d != nil && h.d.adoptTable != nil {
+		return h.d.adoptTable(collection)
+	}
+	if h.d == nil || h.d.txnLog == nil {
+		return ErrDatabaseClosed
+	}
+	return h.d.txnLog.AdoptTable(collection)
 }
 func (h driverStoreOps) AppendRetired(name, path, journal string, file *os.File, collection *durable.Table) {
 	if h.d != nil {

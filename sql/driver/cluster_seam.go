@@ -617,10 +617,6 @@ func (c *catalogFile) hasReplicatedApply() bool {
 	return c != nil && len(c.replicatedApplyRaw) != 0
 }
 
-func (c *catalogFile) hasReplicatedChildApply() bool {
-	return c != nil && len(c.replicatedChildApplyRaw) != 0
-}
-
 // malformedClusterExtSentinel marks an opaque slot that was assigned an
 // invalid or unencodable metadata value so fail-closed validators reject it
 // instead of silently treating the slot as absent.
@@ -673,26 +669,28 @@ func (c *catalogFile) getShardStoreErr() (*ShardStoreIdentity, error) {
 	if c == nil {
 		return nil, nil
 	}
-	return decodeClusterExt(c.shardStoreRaw, func(d shardStoreIdentityVibe) ShardStoreIdentity { return ShardStoreIdentity(d) })
+	return decodeClusterExt(c.shardStoreRaw, func(d shardStoreIdentityVibe) ShardStoreIdentity { return d.ShardStoreIdentity })
 }
 func (c *catalogFile) getShardStore() *ShardStoreIdentity {
 	return decodeClusterExtOrNil(c.getShardStoreErr)
 }
 func (c *catalogFile) setShardStore(v *ShardStoreIdentity) {
-	encodeClusterExt(c, &c.shardStoreRaw, v, nil, func(s ShardStoreIdentity) shardStoreIdentityVibe { return shardStoreIdentityVibe(s) })
+	encodeClusterExt(c, &c.shardStoreRaw, v, nil, func(s ShardStoreIdentity) shardStoreIdentityVibe {
+		return shardStoreIdentityVibe{ShardStoreIdentity: s}
+	})
 }
 
 func (c *catalogFile) getShardStoreFenceErr() (*ShardStoreFence, error) {
 	if c == nil {
 		return nil, nil
 	}
-	return decodeClusterExt(c.shardStoreFenceRaw, func(d shardStoreFenceVibe) ShardStoreFence { return ShardStoreFence(d) })
+	return decodeClusterExt(c.shardStoreFenceRaw, func(d shardStoreFenceVibe) ShardStoreFence { return d.ShardStoreFence })
 }
 func (c *catalogFile) getShardStoreFence() *ShardStoreFence {
 	return decodeClusterExtOrNil(c.getShardStoreFenceErr)
 }
 func (c *catalogFile) setShardStoreFence(v *ShardStoreFence) {
-	encodeClusterExt(c, &c.shardStoreFenceRaw, v, nil, func(s ShardStoreFence) shardStoreFenceVibe { return shardStoreFenceVibe(s) })
+	encodeClusterExt(c, &c.shardStoreFenceRaw, v, nil, func(s ShardStoreFence) shardStoreFenceVibe { return shardStoreFenceVibe{ShardStoreFence: s} })
 }
 
 func (c *catalogFile) getReplicatedShardStoreErr() (*ReplicatedShardStoreIdentity, error) {
@@ -1225,13 +1223,6 @@ const (
 	ClusterSlotReplicatedRelationDirectory  = "replicated_relation_directory"
 )
 
-func (d *database) getServingClaim() *ShardStoreServingClaim {
-	return getDBClusterField(d, func(cs *databaseClusterState) **ShardStoreServingClaim { return &cs.servingClaim })
-}
-func (d *database) setServingClaim(claim *ShardStoreServingClaim) {
-	setDBClusterField(d, func(cs *databaseClusterState) **ShardStoreServingClaim { return &cs.servingClaim }, claim)
-}
-
 func (d *database) getReplicatedApplyFile() *os.File {
 	return getDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.replicatedApplyFile })
 }
@@ -1282,32 +1273,8 @@ func (d *database) appendReplicatedRelation(rel replicatedOpenRelation) {
 	cs.replicatedRelations = append(cs.replicatedRelations, rel)
 }
 
-func (d *database) getReplicatedApplyClaim() *ReplicatedApply {
-	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedApply { return &cs.replicatedApplyClaim })
-}
-func (d *database) setReplicatedApplyClaim(claim *ReplicatedApply) {
-	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedApply { return &cs.replicatedApplyClaim }, claim)
-}
-
 func (d *database) getReplicatedChildStageClaim() *ReplicatedChildStage {
 	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedChildStage { return &cs.replicatedChildStageClaim })
-}
-func (d *database) setReplicatedChildStageClaim(claim *ReplicatedChildStage) {
-	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedChildStage { return &cs.replicatedChildStageClaim }, claim)
-}
-
-func (d *database) getReplicatedSnapshotStageClaim() *ReplicatedSnapshotStage {
-	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedSnapshotStage { return &cs.replicatedSnapshotStageClaim })
-}
-func (d *database) setReplicatedSnapshotStageClaim(claim *ReplicatedSnapshotStage) {
-	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedSnapshotStage { return &cs.replicatedSnapshotStageClaim }, claim)
-}
-
-func (d *database) getReplicatedRestoreStageClaim() *ReplicatedRestoreStage {
-	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedRestoreStage { return &cs.replicatedRestoreStageClaim })
-}
-func (d *database) setReplicatedRestoreStageClaim(claim *ReplicatedRestoreStage) {
-	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedRestoreStage { return &cs.replicatedRestoreStageClaim }, claim)
 }
 
 func (d *database) isReplicatedSeedRecovery() bool {
@@ -1417,9 +1384,6 @@ func (c *conn) setDirectWritesFenced(v bool) {
 
 func (c *conn) pointExecution() *replicatedPointExecution {
 	return getConnClusterField(c, func(st *connClusterState) **replicatedPointExecution { return &st.pointRead })
-}
-func (c *conn) setPointExecution(exec *replicatedPointExecution) {
-	setConnClusterField(c, func(st *connClusterState) **replicatedPointExecution { return &st.pointRead }, exec)
 }
 
 func (c *conn) clusterRouterRaw() any {

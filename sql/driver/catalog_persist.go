@@ -638,8 +638,6 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		result = errors.Join(result, closeErr)
 		d.checkpointGroup = nil
 	}
-	d.closed = true
-	d.closedAtomic.Store(true)
 	if f, ok := d.jobs.Store.(*dbjob.FileStore); ok {
 		result = errors.Join(result, f.Close())
 	}
@@ -678,6 +676,8 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		// engine teardown is incomplete would violate the table lifecycle.
 		return result
 	}
+	d.closed = true
+	d.closedAtomic.Store(true)
 	if f := d.getReplicatedApplyFile(); f != nil {
 		closeFileInto(f, &result)
 		d.setReplicatedApplyFile(nil)
