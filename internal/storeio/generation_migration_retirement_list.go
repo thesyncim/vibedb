@@ -374,20 +374,12 @@ func VisitGenerationMigrationRetirementList(
 	return nil
 }
 
-// AppendGenerationMigrationListExtents appends the staging extents that hold
-// the retirement list (each whole, including its chain link) by walking the
-// staging chain back from its tail until the list's start. Only these links
-// are read: the links of the target's extents are list entries and may
-// already be free.
-func AppendGenerationMigrationListExtents(
-	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest, scratch []byte,
+func appendStagingChainExtents(
+	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest,
+	scratch []byte, op string, minOffset, retiredGeneration uint64,
 ) ([]FreeExtent, error) {
-	start := manifest.RetirementList.Start
-	if start == 0 {
-		return dst, fmt.Errorf("%w: migration list extents", ErrInvalidWrite)
-	}
 	err := walkGenerationMigrationStagingChain(
-		file, manifest, scratch, "migration list extents", start,
+		file, manifest, scratch, op, minOffset,
 		func(_ PageRef, view GenerationMigrationStagingChainPageView) error {
 			it := view.Iterator()
 			for {
@@ -395,14 +387,26 @@ func AppendGenerationMigrationListExtents(
 				if !ok {
 					return nil
 				}
-				if extent.Offset < start {
+				if minOffset != 0 && extent.Offset < minOffset {
 					return ErrGenerationMigrationManifestCorrupt
 				}
-				dst = append(dst, FreeExtent{Offset: extent.Offset, Length: extent.Length})
+				dst = append(dst, FreeExtent{
+					Offset: extent.Offset, Length: extent.Length,
+					RetiredGeneration: retiredGeneration,
+				})
 			}
 		},
 	)
 	return dst, err
+}
+
+func AppendGenerationMigrationListExtents(
+	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest, scratch []byte,
+) ([]FreeExtent, error) {
+	if manifest.RetirementList.Start == 0 {
+		return dst, fmt.Errorf("%w: migration list extents", ErrInvalidWrite)
+	}
+	return appendStagingChainExtents(dst, file, manifest, scratch, "migration list extents", manifest.RetirementList.Start, 0)
 }
 
 // AppendGenerationMigrationChainLinks appends the chain link page of every

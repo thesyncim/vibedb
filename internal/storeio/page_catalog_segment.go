@@ -41,29 +41,20 @@ type PageCatalogSegmentView struct {
 	data         []byte
 }
 
-func (v PageCatalogSegmentView) Header() PageCatalogSegmentHeader {
-	return v.header
+func pageCatalogCorruptf(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrPageCatalogCorrupt}, args...)...)
 }
 
-func (v PageCatalogSegmentView) Digest() [PageCatalogDigestSize]byte {
-	return v.digest
+func pageCatalogInvalidWrite(msg string) error {
+	return fmt.Errorf("%w: %s", ErrInvalidWrite, msg)
 }
 
-func (v PageCatalogSegmentView) TotalBytes() int {
-	return int(v.totalBytes)
-}
-
-func (v PageCatalogSegmentView) SegmentCount() int {
-	return int(v.segmentCount)
-}
-
-func (v PageCatalogSegmentView) DataOffset() int {
-	return int(v.header.Ordinal) * v.dataCapacity
-}
-
-func (v PageCatalogSegmentView) Data() []byte {
-	return v.data
-}
+func (v PageCatalogSegmentView) Header() PageCatalogSegmentHeader    { return v.header }
+func (v PageCatalogSegmentView) Digest() [PageCatalogDigestSize]byte { return v.digest }
+func (v PageCatalogSegmentView) TotalBytes() int                     { return int(v.totalBytes) }
+func (v PageCatalogSegmentView) SegmentCount() int                   { return int(v.segmentCount) }
+func (v PageCatalogSegmentView) DataOffset() int                     { return int(v.header.Ordinal) * v.dataCapacity }
+func (v PageCatalogSegmentView) Data() []byte                        { return v.data }
 
 // PageCatalogChainPage pairs a physical reference with its exact page image.
 // OpenPageCatalogChain requires pages in Next order starting at the catalog
@@ -86,15 +77,12 @@ func EncodePageCatalogSegment(
 	if catalog == nil || !geometryOK || !countOK ||
 		bounds.TotalBytes != uint32(catalog.CanonicalSize()) ||
 		bounds.ExpectedDigest != catalog.Digest() ||
-		segmentCountInt == 0 ||
-		segmentCountInt > int(^uint16(0)) ||
+		segmentCountInt == 0 || segmentCountInt > int(^uint16(0)) ||
 		int(header.Ordinal) >= segmentCountInt {
-		return nil, fmt.Errorf("%w: catalog segment ordinal", ErrInvalidWrite)
+		return nil, pageCatalogInvalidWrite("catalog segment ordinal")
 	}
 	segmentCount := uint16(segmentCountInt)
-	if err := validatePageCatalogSegmentHeader(
-		header, bounds, segmentCount,
-	); err != nil {
+	if err := validatePageCatalogSegmentHeader(header, bounds, segmentCount); err != nil {
 		return nil, err
 	}
 	offset := int(header.Ordinal) * dataCapacity
@@ -115,10 +103,7 @@ func EncodePageCatalogSegment(
 	binary.LittleEndian.PutUint32(payload[12:16], uint32(length))
 	copy(payload[16:32], catalog.digest[:])
 	encodePageRef(payload[32:64], header.Next)
-	copy(
-		payload[PageCatalogSegmentPayloadHeaderSize:],
-		catalog.canonical[offset:offset+length],
-	)
+	copy(payload[PageCatalogSegmentPayloadHeaderSize:], catalog.canonical[offset:offset+length])
 	page := dst[:pageSize]
 	if _, err := sealInitializedPage(page); err != nil {
 		return nil, err
@@ -126,33 +111,20 @@ func EncodePageCatalogSegment(
 	return page, nil
 }
 
-// OpenPageCatalogSegment validates one complete common-format page. Chain-wide
-// reference equality, byte continuity, and digest validation are performed by
-// OpenPageCatalogChain.
-func OpenPageCatalogSegment(
-	src []byte, bounds PageCatalogBounds,
-) (PageCatalogSegmentView, error) {
+// OpenPageCatalogSegment validates one complete common-format page.
+func OpenPageCatalogSegment(src []byte, bounds PageCatalogBounds) (PageCatalogSegmentView, error) {
 	pageHeader, payload, err := OpenPage(src)
 	if err != nil {
-		return PageCatalogSegmentView{}, fmt.Errorf(
-			"%w: %w", ErrPageCatalogCorrupt, err,
-		)
+		return PageCatalogSegmentView{}, pageCatalogCorruptf("%w", err)
 	}
 	pageSize, dataCapacity, geometryOK := pageCatalogSegmentGeometry(bounds)
-	if !geometryOK ||
-		pageHeader.Kind != PageCatalogSegment ||
-		pageHeader.PageSize != pageSize ||
-		len(payload) < PageCatalogSegmentPayloadHeaderSize ||
-		pageHeader.StoreID != bounds.StoreID ||
-		pageHeader.Generation == 0 ||
-		pageHeader.Generation > bounds.Generation ||
-		pageHeader.LogicalID == 0 ||
-		pageHeader.LogicalID >= bounds.NextLogicalID ||
+	if !geometryOK || pageHeader.Kind != PageCatalogSegment || pageHeader.PageSize != pageSize ||
+		len(payload) < PageCatalogSegmentPayloadHeaderSize || pageHeader.StoreID != bounds.StoreID ||
+		pageHeader.Generation == 0 || pageHeader.Generation > bounds.Generation ||
+		pageHeader.LogicalID == 0 || pageHeader.LogicalID >= bounds.NextLogicalID ||
 		binary.LittleEndian.Uint32(payload[0:4]) != pageCatalogSegmentVersion ||
 		!pageRefReservedZero(payload[32:64]) {
-		return PageCatalogSegmentView{}, fmt.Errorf(
-			"%w: segment header or reserved bytes", ErrPageCatalogCorrupt,
-		)
+		return PageCatalogSegmentView{}, pageCatalogCorruptf("segment header or reserved bytes")
 	}
 	ordinal := binary.LittleEndian.Uint16(payload[4:6])
 	count := binary.LittleEndian.Uint16(payload[6:8])
@@ -162,43 +134,30 @@ func OpenPageCatalogSegment(
 	expectedOffset64 := uint64(ordinal) * uint64(dataCapacity)
 	expectedLength := uint32(0)
 	if expectedOffset64 < uint64(total) {
-		expectedLength = uint32(min(
-			dataCapacity,
-			int(uint64(total)-expectedOffset64),
-		))
+		expectedLength = uint32(min(dataCapacity, int(uint64(total)-expectedOffset64)))
 	}
 	if count == 0 || count != expectedCount || ordinal >= count ||
-		total < PageCatalogCanonicalHeaderSize ||
-		total > PageCatalogMaxCanonicalBytes ||
-		total != bounds.TotalBytes ||
-		length != expectedLength ||
-		uint64(PageCatalogSegmentPayloadHeaderSize)+uint64(length) !=
-			uint64(len(payload)) {
-		return PageCatalogSegmentView{}, fmt.Errorf(
-			"%w: segment geometry", ErrPageCatalogCorrupt,
-		)
+		total < PageCatalogCanonicalHeaderSize || total > PageCatalogMaxCanonicalBytes ||
+		total != bounds.TotalBytes || length != expectedLength ||
+		uint64(PageCatalogSegmentPayloadHeaderSize)+uint64(length) != uint64(len(payload)) {
+		return PageCatalogSegmentView{}, pageCatalogCorruptf("segment geometry")
 	}
 	var digest [PageCatalogDigestSize]byte
 	copy(digest[:], payload[16:32])
 	if digest != bounds.ExpectedDigest {
-		return PageCatalogSegmentView{}, fmt.Errorf(
-			"%w: catalog digest", ErrPageCatalogCorrupt,
-		)
+		return PageCatalogSegmentView{}, pageCatalogCorruptf("catalog digest")
 	}
 	header := PageCatalogSegmentHeader{
 		StoreID: pageHeader.StoreID, Generation: pageHeader.Generation,
-		LogicalID: pageHeader.LogicalID, Ordinal: ordinal,
-		Next: decodePageRef(payload[32:64]),
+		LogicalID: pageHeader.LogicalID, Ordinal: ordinal, Next: decodePageRef(payload[32:64]),
 	}
 	if err := validatePageCatalogSegmentHeader(header, bounds, count); err != nil {
-		return PageCatalogSegmentView{}, fmt.Errorf(
-			"%w: segment link", ErrPageCatalogCorrupt,
-		)
+		return PageCatalogSegmentView{}, pageCatalogCorruptf("segment link")
 	}
-	data := payload[PageCatalogSegmentPayloadHeaderSize:]
 	return PageCatalogSegmentView{
 		header: header, digest: digest, totalBytes: total,
-		segmentCount: count, dataCapacity: dataCapacity, data: data,
+		segmentCount: count, dataCapacity: dataCapacity,
+		data: payload[PageCatalogSegmentPayloadHeaderSize:],
 	}, nil
 }
 
@@ -208,170 +167,114 @@ func OpenPageCatalogSegment(
 // byte image, derives every physical and logical reference from head and the
 // ordinal, validates each encoded Next against that derivation, and returns a
 // catalog that owns the image.
+func catalogSegmentRef(head PageRef, pageSize uint32, ordinal uint64) PageRef {
+	return PageRef{
+		Offset: head.Offset + ordinal*uint64(pageSize), LogicalID: head.LogicalID + ordinal,
+		Generation: head.Generation, Length: pageSize, Kind: PageCatalogSegment,
+	}
+}
+
+func finalizeCatalogCanonical(canonical []byte, expectedDigest [PageCatalogDigestSize]byte) (*CanonicalPageCatalog, error) {
+	if pageCatalogDigest(canonical) != expectedDigest {
+		return nil, pageCatalogCorruptf("canonical digest")
+	}
+	catalog, err := openOwnedCanonicalPageCatalog(canonical)
+	if err != nil {
+		return nil, err
+	}
+	if catalog.digest != expectedDigest {
+		return nil, pageCatalogCorruptf("rebuilt digest")
+	}
+	return catalog, nil
+}
+
 func OpenPageCatalogChainAt(
-	reader io.ReaderAt,
-	head PageRef,
-	bounds PageCatalogBounds,
-	scratch []byte,
+	reader io.ReaderAt, head PageRef, bounds PageCatalogBounds, scratch []byte,
 ) (*CanonicalPageCatalog, error) {
 	pageSize, dataCapacity, geometryOK := pageCatalogSegmentGeometry(bounds)
 	if reader == nil || !geometryOK ||
 		bounds.TotalBytes < PageCatalogCanonicalHeaderSize ||
 		bounds.TotalBytes > PageCatalogMaxCanonicalBytes ||
 		uint64(len(scratch)) < uint64(pageSize) {
-		return nil, fmt.Errorf(
-			"%w: streaming catalog contract", ErrInvalidWrite,
-		)
+		return nil, pageCatalogInvalidWrite("streaming catalog contract")
 	}
 	count := pageCatalogSegmentCountFor(bounds.TotalBytes, pageSize)
 	if count == 0 {
-		return nil, fmt.Errorf(
-			"%w: streaming catalog geometry", ErrInvalidWrite,
-		)
+		return nil, pageCatalogInvalidWrite("streaming catalog geometry")
 	}
 	if err := validatePageCatalogRef(head, bounds); err != nil {
-		return nil, fmt.Errorf(
-			"%w: catalog head reference", ErrPageCatalogCorrupt,
-		)
+		return nil, pageCatalogCorruptf("catalog head reference")
 	}
 	lastOrdinal := uint64(count - 1)
 	lastOffsetDelta := lastOrdinal * uint64(pageSize)
-	if head.Offset > maxSuperblockFileOffset-lastOffsetDelta ||
-		head.LogicalID > ^uint64(0)-lastOrdinal {
-		return nil, fmt.Errorf(
-			"%w: contiguous catalog extent overflow",
-			ErrPageCatalogCorrupt,
-		)
+	if head.Offset > maxSuperblockFileOffset-lastOffsetDelta || head.LogicalID > ^uint64(0)-lastOrdinal {
+		return nil, pageCatalogCorruptf("contiguous catalog extent overflow")
 	}
-	last := PageRef{
-		Offset:     head.Offset + lastOffsetDelta,
-		LogicalID:  head.LogicalID + lastOrdinal,
-		Generation: head.Generation, Length: pageSize,
-		Kind: PageCatalogSegment,
-	}
-	if err := validatePageCatalogRef(last, bounds); err != nil {
-		return nil, fmt.Errorf(
-			"%w: contiguous catalog extent bounds",
-			ErrPageCatalogCorrupt,
-		)
+	if err := validatePageCatalogRef(catalogSegmentRef(head, pageSize, lastOrdinal), bounds); err != nil {
+		return nil, pageCatalogCorruptf("contiguous catalog extent bounds")
 	}
 
 	canonical := make([]byte, int(bounds.TotalBytes))
 	page := scratch[:int(pageSize):int(pageSize)]
 	for ordinal := range count {
 		ordinal64 := uint64(ordinal)
-		ref := PageRef{
-			Offset:     head.Offset + ordinal64*uint64(pageSize),
-			LogicalID:  head.LogicalID + ordinal64,
-			Generation: head.Generation, Length: pageSize,
-			Kind: PageCatalogSegment,
-		}
+		ref := catalogSegmentRef(head, pageSize, ordinal64)
 		clear(page)
 		n, readErr := reader.ReadAt(page, int64(ref.Offset))
 		if readErr != nil && !(readErr == io.EOF && n == len(page)) {
-			return nil, fmt.Errorf(
-				"%w: catalog segment %d read: %w",
-				ErrPageCatalogCorrupt, ordinal, readErr,
-			)
+			return nil, pageCatalogCorruptf("catalog segment %d read: %w", ordinal, readErr)
 		}
 		if n != len(page) {
-			return nil, fmt.Errorf(
-				"%w: catalog segment %d short read",
-				ErrPageCatalogCorrupt, ordinal,
-			)
+			return nil, pageCatalogCorruptf("catalog segment %d short read", ordinal)
 		}
 		view, err := OpenPageCatalogSegment(page, bounds)
 		if err != nil {
 			return nil, err
 		}
 		header := view.Header()
-		if header.StoreID != bounds.StoreID ||
-			header.Generation != ref.Generation ||
-			header.LogicalID != ref.LogicalID ||
-			header.Ordinal != ordinal ||
-			view.SegmentCount() != int(count) ||
-			view.TotalBytes() != int(bounds.TotalBytes) ||
-			view.Digest() != bounds.ExpectedDigest ||
-			view.DataOffset() != int(ordinal)*dataCapacity {
-			return nil, fmt.Errorf(
-				"%w: catalog segment %d identity or geometry",
-				ErrPageCatalogCorrupt, ordinal,
-			)
+		if header.StoreID != bounds.StoreID || header.Generation != ref.Generation ||
+			header.LogicalID != ref.LogicalID || header.Ordinal != ordinal ||
+			view.SegmentCount() != int(count) || view.TotalBytes() != int(bounds.TotalBytes) ||
+			view.Digest() != bounds.ExpectedDigest || view.DataOffset() != int(ordinal)*dataCapacity {
+			return nil, pageCatalogCorruptf("catalog segment %d identity or geometry", ordinal)
 		}
 		var next PageRef
 		if ordinal+1 < count {
-			nextOrdinal := ordinal64 + 1
-			next = PageRef{
-				Offset:     head.Offset + nextOrdinal*uint64(pageSize),
-				LogicalID:  head.LogicalID + nextOrdinal,
-				Generation: head.Generation, Length: pageSize,
-				Kind: PageCatalogSegment,
-			}
+			next = catalogSegmentRef(head, pageSize, ordinal64+1)
 		}
 		if header.Next != next {
-			return nil, fmt.Errorf(
-				"%w: catalog segment %d contiguous link",
-				ErrPageCatalogCorrupt, ordinal,
-			)
+			return nil, pageCatalogCorruptf("catalog segment %d contiguous link", ordinal)
 		}
-		offset := view.DataOffset()
-		data := view.Data()
-		if offset < 0 || offset > len(canonical) ||
-			len(data) > len(canonical)-offset {
-			return nil, fmt.Errorf(
-				"%w: catalog segment %d canonical bounds",
-				ErrPageCatalogCorrupt, ordinal,
-			)
+		offset, data := view.DataOffset(), view.Data()
+		if offset < 0 || offset > len(canonical) || len(data) > len(canonical)-offset {
+			return nil, pageCatalogCorruptf("catalog segment %d canonical bounds", ordinal)
 		}
 		copy(canonical[offset:offset+len(data)], data)
 	}
-	if pageCatalogDigest(canonical) != bounds.ExpectedDigest {
-		return nil, fmt.Errorf(
-			"%w: canonical digest", ErrPageCatalogCorrupt,
-		)
-	}
-	catalog, err := openOwnedCanonicalPageCatalog(canonical)
-	if err != nil {
-		return nil, err
-	}
-	if catalog.digest != bounds.ExpectedDigest {
-		return nil, fmt.Errorf(
-			"%w: rebuilt digest", ErrPageCatalogCorrupt,
-		)
-	}
-	return catalog, nil
+	return finalizeCatalogCanonical(canonical, bounds.ExpectedDigest)
 }
 
 // OpenPageCatalogChain reconstructs, authenticates, and canonically parses one
-// complete catalog chain. A zero-page chain is the canonical empty catalog and
-// requires a completely empty bounds contract.
-func OpenPageCatalogChain(
-	pages []PageCatalogChainPage, bounds PageCatalogBounds,
-) (*CanonicalPageCatalog, error) {
+// complete catalog chain.
+func OpenPageCatalogChain(pages []PageCatalogChainPage, bounds PageCatalogBounds) (*CanonicalPageCatalog, error) {
 	if len(pages) == 0 {
 		if bounds != (PageCatalogBounds{}) {
-			return nil, fmt.Errorf(
-				"%w: empty chain has non-empty bounds", ErrPageCatalogCorrupt,
-			)
+			return nil, pageCatalogCorruptf("empty chain has non-empty bounds")
 		}
 		return &CanonicalPageCatalog{}, nil
 	}
 	if len(pages) > int(^uint16(0)) {
-		return nil, fmt.Errorf("%w: chain length", ErrPageCatalogCorrupt)
+		return nil, pageCatalogCorruptf("chain length")
 	}
 	first, err := OpenPageCatalogSegment(pages[0].Page, bounds)
 	if err != nil {
 		return nil, err
 	}
-	if first.header.Ordinal != 0 ||
-		first.segmentCount != uint16(len(pages)) {
-		return nil, fmt.Errorf(
-			"%w: chain length", ErrPageCatalogCorrupt,
-		)
+	if first.header.Ordinal != 0 || first.segmentCount != uint16(len(pages)) {
+		return nil, pageCatalogCorruptf("chain length")
 	}
 	canonical := make([]byte, int(first.totalBytes))
-	digest := first.digest
-	generation := first.header.Generation
+	digest, generation := first.digest, first.header.Generation
 	var previousLogical uint64
 	var seenStack [16]uint64
 	var seenTable []uint64
@@ -382,54 +285,40 @@ func OpenPageCatalogChain(
 		for size < len(pages)*2 {
 			size <<= 1
 		}
-		seenTable = make([]uint64, size)
-		seenMask = uint64(size - 1)
+		seenTable, seenMask = make([]uint64, size), uint64(size-1)
 	}
 	for i, chainPage := range pages {
 		if err := validatePageCatalogRef(chainPage.Ref, bounds); err != nil {
-			return nil, fmt.Errorf(
-				"%w: chain reference %d", ErrPageCatalogCorrupt, i,
-			)
+			return nil, pageCatalogCorruptf("chain reference %d", i)
 		}
 		off := chainPage.Ref.Offset
 		if seenTable != nil {
 			if off == 0 {
 				if seenZero {
-					return nil, fmt.Errorf(
-						"%w: duplicate chain extent", ErrPageCatalogCorrupt,
-					)
+					return nil, pageCatalogCorruptf("duplicate chain extent")
 				}
 				seenZero = true
 			} else {
-				slot := cascadeMix64(off) & seenMask
-				for {
-					cur := seenTable[slot]
-					if cur == 0 {
+				for slot := cascadeMix64(off) & seenMask; ; slot = (slot + 1) & seenMask {
+					if seenTable[slot] == 0 {
 						seenTable[slot] = off
 						break
 					}
-					if cur == off {
-						return nil, fmt.Errorf(
-							"%w: duplicate chain extent", ErrPageCatalogCorrupt,
-						)
+					if seenTable[slot] == off {
+						return nil, pageCatalogCorruptf("duplicate chain extent")
 					}
-					slot = (slot + 1) & seenMask
 				}
 			}
 		} else {
 			for j := range i {
 				if seenStack[j] == off {
-					return nil, fmt.Errorf(
-						"%w: duplicate chain extent", ErrPageCatalogCorrupt,
-					)
+					return nil, pageCatalogCorruptf("duplicate chain extent")
 				}
 			}
 			seenStack[i] = off
 		}
 		if len(chainPage.Page) != int(chainPage.Ref.Length) {
-			return nil, fmt.Errorf(
-				"%w: chain page length", ErrPageCatalogCorrupt,
-			)
+			return nil, pageCatalogCorruptf("chain page length")
 		}
 		view, openErr := OpenPageCatalogSegment(chainPage.Page, bounds)
 		if openErr != nil {
@@ -437,45 +326,22 @@ func OpenPageCatalogChain(
 		}
 		pageHeader, _ := decodePageHeader(chainPage.Page)
 		if !pageHeader.matches(bounds.StoreID, chainPage.Ref) ||
-			view.header.Ordinal != uint16(i) ||
-			view.segmentCount != uint16(len(pages)) ||
-			view.totalBytes != first.totalBytes ||
-			view.digest != digest ||
-			view.header.Generation != generation ||
-			i != 0 && view.header.LogicalID <= previousLogical {
-			return nil, fmt.Errorf(
-				"%w: chain identity, order, or digest", ErrPageCatalogCorrupt,
-			)
+			view.header.Ordinal != uint16(i) || view.segmentCount != uint16(len(pages)) ||
+			view.totalBytes != first.totalBytes || view.digest != digest ||
+			view.header.Generation != generation || (i != 0 && view.header.LogicalID <= previousLogical) {
+			return nil, pageCatalogCorruptf("chain identity, order, or digest")
 		}
 		copy(canonical[view.DataOffset():], view.data)
 		previousLogical = view.header.LogicalID
 		if i+1 == len(pages) {
 			if view.header.Next != (PageRef{}) {
-				return nil, fmt.Errorf(
-					"%w: non-zero chain tail", ErrPageCatalogCorrupt,
-				)
+				return nil, pageCatalogCorruptf("non-zero chain tail")
 			}
 		} else if view.header.Next != pages[i+1].Ref {
-			return nil, fmt.Errorf(
-				"%w: chain link mismatch", ErrPageCatalogCorrupt,
-			)
+			return nil, pageCatalogCorruptf("chain link mismatch")
 		}
 	}
-	if pageCatalogDigest(canonical) != digest {
-		return nil, fmt.Errorf(
-			"%w: canonical digest", ErrPageCatalogCorrupt,
-		)
-	}
-	catalog, err := openOwnedCanonicalPageCatalog(canonical)
-	if err != nil {
-		return nil, err
-	}
-	if catalog.digest != digest {
-		return nil, fmt.Errorf(
-			"%w: rebuilt digest", ErrPageCatalogCorrupt,
-		)
-	}
-	return catalog, nil
+	return finalizeCatalogCanonical(canonical, digest)
 }
 
 func pageCatalogSegmentCountFor(total, pageSize uint32) uint16 {
@@ -513,55 +379,39 @@ func pageCatalogSegmentDataCapacity(pageSize uint32) (int, bool) {
 	return int(pageSize) - overhead, true
 }
 
-func validatePageCatalogSegmentHeader(
-	header PageCatalogSegmentHeader,
-	bounds PageCatalogBounds,
-	segmentCount uint16,
-) error {
+func validatePageCatalogSegmentHeader(header PageCatalogSegmentHeader, bounds PageCatalogBounds, segmentCount uint16) error {
 	pageSize, _, geometryOK := pageCatalogSegmentGeometry(bounds)
-	if bounds.StoreID == ([16]byte{}) || bounds.Generation == 0 ||
-		!geometryOK ||
-		bounds.DataStart == 0 ||
-		bounds.DataStart%uint64(pageSize) != 0 ||
-		bounds.FileEnd < bounds.DataStart ||
-		bounds.FileEnd > maxSuperblockFileOffset ||
-		bounds.NextLogicalID <= 1 ||
-		header.StoreID != bounds.StoreID || header.Generation == 0 ||
-		header.Generation > bounds.Generation ||
-		header.LogicalID == 0 ||
-		header.LogicalID >= bounds.NextLogicalID ||
+	if bounds.StoreID == ([16]byte{}) || bounds.Generation == 0 || !geometryOK ||
+		bounds.DataStart == 0 || bounds.DataStart%uint64(pageSize) != 0 ||
+		bounds.FileEnd < bounds.DataStart || bounds.FileEnd > maxSuperblockFileOffset ||
+		bounds.NextLogicalID <= 1 || header.StoreID != bounds.StoreID ||
+		header.Generation == 0 || header.Generation > bounds.Generation ||
+		header.LogicalID == 0 || header.LogicalID >= bounds.NextLogicalID ||
 		segmentCount == 0 || header.Ordinal >= segmentCount {
-		return fmt.Errorf("%w: catalog segment identity", ErrInvalidWrite)
+		return pageCatalogInvalidWrite("catalog segment identity")
 	}
-	last := uint32(header.Ordinal)+1 == uint32(segmentCount)
-	if last {
+	if uint32(header.Ordinal)+1 == uint32(segmentCount) {
 		if header.Next != (PageRef{}) {
-			return fmt.Errorf("%w: catalog segment tail", ErrInvalidWrite)
+			return pageCatalogInvalidWrite("catalog segment tail")
 		}
 		return nil
 	}
 	if err := validatePageCatalogRef(header.Next, bounds); err != nil ||
-		header.Next.Generation != header.Generation ||
-		header.Next.LogicalID <= header.LogicalID {
-		return fmt.Errorf("%w: catalog segment next", ErrInvalidWrite)
+		header.Next.Generation != header.Generation || header.Next.LogicalID <= header.LogicalID {
+		return pageCatalogInvalidWrite("catalog segment next")
 	}
 	return nil
 }
 
 func validatePageCatalogRef(ref PageRef, bounds PageCatalogBounds) error {
 	pageSize, _, geometryOK := pageCatalogSegmentGeometry(bounds)
-	if !geometryOK ||
-		bounds.FileEnd > maxSuperblockFileOffset ||
-		ref.Kind != PageCatalogSegment ||
-		ref.Generation == 0 || ref.Generation > bounds.Generation ||
-		ref.LogicalID == 0 ||
-		ref.LogicalID >= bounds.NextLogicalID ||
-		ref.Length != pageSize ||
-		ref.Offset < bounds.DataStart ||
-		ref.Offset%uint64(pageSize) != 0 ||
-		ref.Offset > maxSuperblockFileOffset ||
-		!ref.fitsIn(bounds.FileEnd) {
-		return fmt.Errorf("%w: catalog page reference", ErrInvalidWrite)
+	if !geometryOK || bounds.FileEnd > maxSuperblockFileOffset ||
+		ref.Kind != PageCatalogSegment || ref.Generation == 0 ||
+		ref.Generation > bounds.Generation || ref.LogicalID == 0 ||
+		ref.LogicalID >= bounds.NextLogicalID || ref.Length != pageSize ||
+		ref.Offset < bounds.DataStart || ref.Offset%uint64(pageSize) != 0 ||
+		ref.Offset > maxSuperblockFileOffset || !ref.fitsIn(bounds.FileEnd) {
+		return pageCatalogInvalidWrite("catalog page reference")
 	}
 	return nil
 }

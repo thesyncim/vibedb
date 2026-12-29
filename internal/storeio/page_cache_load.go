@@ -110,56 +110,33 @@ func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
 		if readErr == nil && n != len(page) {
 			readErr = io.ErrUnexpectedEOF
 		}
+		var header PageHeader
 		if readErr == nil {
-			var header PageHeader
 			header, readErr = c.validateLoadedPage(page, ref)
-			c.mu.Lock()
-			c.pageReads++
-			c.readBytes += uint64(n)
-			c.activeLoads--
-			frame = c.frameAt(index)
-			frame.lock.Lock()
-			if readErr == nil {
-				frame.payloadLength = header.PayloadLength
-				frame.state.Store(pageCacheReady)
-				if pin {
-					// Add, not Store: a transient fast pin can be
-					// validating concurrently (it aborts on the loading
-					// state, but its announcement is balanced only if
-					// every increment here merges with it).
-					frame.pins.Add(1)
-				}
-				c.cond.Broadcast()
-				if !pin {
-					frame.lock.Unlock()
-					c.mu.Unlock()
-					return PageLease{}, nil
-				}
-				lease := PageLease{cache: c, frame: index, key: key, payloadLength: header.PayloadLength,
-					page: data, epoch: frame.epoch.Load()}
-				frame.lock.Unlock()
-				c.mu.Unlock()
-				return lease, nil
-			}
-			c.readErrors++
-			// Loading frames are invisible to the slow path and writers, so
-			// only transient lock-free validations can race here; each retry
-			// re-bumps the epoch and their aborts balance within nanoseconds.
-			for !c.resetExtentLocked(index) {
-			}
-			frame.lock.Unlock()
-			c.cond.Broadcast()
-			c.mu.Unlock()
-			return PageLease{}, readErr
 		}
-
 		c.mu.Lock()
 		c.pageReads++
 		c.readBytes += uint64(n)
 		c.activeLoads--
 		frame = c.frameAt(index)
-		c.readErrors++
 		frame.lock.Lock()
+		if readErr == nil {
+			frame.payloadLength = header.PayloadLength
+			frame.state.Store(pageCacheReady)
+			if pin {
+				frame.pins.Add(1)
+			}
+			c.cond.Broadcast()
+			var lease PageLease
+			if pin {
+				lease = PageLease{cache: c, frame: index, key: key, payloadLength: header.PayloadLength,
+					page: data, epoch: frame.epoch.Load()}
+			}
+			frame.lock.Unlock()
+			c.mu.Unlock()
+			return lease, nil
+		}
+		c.readErrors++
 		for !c.resetExtentLocked(index) {
 		}
 		frame.lock.Unlock()

@@ -2,7 +2,6 @@ package storeio
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"sync/atomic"
 )
@@ -48,18 +47,12 @@ func (rj *RecoveryJournal) flushLocked() error {
 		rj.hasBufferedBytes.Store(false)
 		return nil
 	}
-	rj.writeBufErr = writeRecoveryJournalFull(rj.writeAt, rj.writeBuf, rj.writeBufOff)
+	rj.writeBufErr = writeFullAtPos(rj.writeAt, rj.writeBuf, rj.writeBufOff)
 	rj.writeBuf = rj.writeBuf[:0]
 	rj.hasBufferedBytes.Store(rj.writeBufErr != nil)
 	return rj.writeBufErr
 }
 
-// writeEncoded encodes directly into the coalescing write buffer when
-// bufferedWrites is enabled and the reservation fits inside
-// recoveryJournalWriteBufSize, avoiding an intermediate copy through
-// rj.scratch. When unbuffered (or for oversized records), it encodes into
-// rj.scratch and writes directly to rj.writeAt. encode returns the exact byte
-// count to commit (0 < n <= maxSize); on error, rj.writeBuf is unchanged.
 func (rj *RecoveryJournal) writeEncoded(
 	maxSize int, offset int64, encode func(dst []byte) (int, error),
 ) (int, error) {
@@ -76,7 +69,7 @@ func (rj *RecoveryJournal) writeEncoded(
 		if err != nil {
 			return 0, err
 		}
-		if err := writeRecoveryJournalFull(rj.writeAt, rj.scratch[:n], offset); err != nil {
+		if err := writeFullAtPos(rj.writeAt, rj.scratch[:n], offset); err != nil {
 			return 0, err
 		}
 		return n, nil
@@ -86,12 +79,7 @@ func (rj *RecoveryJournal) writeEncoded(
 	if rj.writeBufErr != nil {
 		return 0, rj.writeBufErr
 	}
-	if len(rj.writeBuf) > 0 && rj.writeBufOff+int64(len(rj.writeBuf)) != offset {
-		if err := rj.flushLocked(); err != nil {
-			return 0, err
-		}
-	}
-	if len(rj.writeBuf)+maxSize > recoveryJournalWriteBufSize && len(rj.writeBuf) > 0 {
+	if len(rj.writeBuf) > 0 && (rj.writeBufOff+int64(len(rj.writeBuf)) != offset || len(rj.writeBuf)+maxSize > recoveryJournalWriteBufSize) {
 		if err := rj.flushLocked(); err != nil {
 			return 0, err
 		}
@@ -183,11 +171,28 @@ func nextAdaptiveJournalCapacity(current, needed, maxCap, sector uint64) (uint64
 	return target, target >= needed && target <= maxCap && target%sector == 0
 }
 
-// PromoteAdaptiveToFixedCapacity expands an AdaptiveCapacity journal to its
-// full MaxCapacity and clears AdaptiveCapacity in the alternate durable header
-// slot so subsequent recycles and reopens keep the fixed nominal capacity
-// without shrinking back to InitialCapacity or issuing mid-apply growth syncs.
-// It is a no-op when the journal is already fixed-capacity.
+func (rj *RecoveryJournal) prepareResize(sealedErr bool) error {
+	if rj == nil || rj.file == nil {
+		return fmt.Errorf("%w: nil recovery journal", ErrInvalidWrite)
+	}
+	if sealedErr && rj.header.SealedCapacity {
+		return fmt.Errorf("%w: recovery journal is sealed", ErrSealedCapacityMismatch)
+	}
+	if rj.header.RecycleCount == ^uint64(0) {
+		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
+	}
+	return nil
+}
+
+func (rj *RecoveryJournal) truncateAndShrinkScratch(target uint64) {
+	if cap(rj.scratch) > max(int(target), 64<<10) {
+		rj.scratch = make([]byte, RecoveryJournalHeaderSize)
+	}
+	if err := rj.file.Truncate(int64(recoveryJournalRegionStart) + int64(target)); err == nil {
+		_ = dataSync(rj.file)
+	}
+}
+
 func (rj *RecoveryJournal) PromoteAdaptiveToFixedCapacity(powerSafe bool) error {
 	if rj == nil || rj.file == nil {
 		return fmt.Errorf("%w: nil recovery journal", ErrInvalidWrite)
@@ -195,11 +200,8 @@ func (rj *RecoveryJournal) PromoteAdaptiveToFixedCapacity(powerSafe bool) error 
 	if !rj.header.AdaptiveCapacity {
 		return nil
 	}
-	if rj.header.SealedCapacity {
-		return fmt.Errorf("%w: recovery journal is sealed", ErrSealedCapacityMismatch)
-	}
-	if rj.header.RecycleCount == ^uint64(0) {
-		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
+	if err := rj.prepareResize(true); err != nil {
+		return err
 	}
 	target := max(rj.header.Capacity, rj.header.MaxCapacity)
 	sector := uint64(rj.header.SectorSize)
@@ -210,16 +212,12 @@ func (rj *RecoveryJournal) PromoteAdaptiveToFixedCapacity(powerSafe bool) error 
 		return err
 	}
 	if target > rj.header.Capacity {
-		total := int64(recoveryJournalRegionStart) + int64(target)
-		if err := recoveryJournalPreallocate(rj.file, total); err != nil {
+		if err := recoveryJournalPreallocate(rj.file, int64(recoveryJournalRegionStart)+int64(target)); err != nil {
 			return err
 		}
 	}
 	next := rj.header
-	next.Capacity = target
-	next.AdaptiveCapacity = false
-	next.InitialCapacity = 0
-	next.MaxCapacity = 0
+	next.Capacity, next.AdaptiveCapacity, next.InitialCapacity, next.MaxCapacity = target, false, 0, 0
 	next.RecycleCount++
 	return rj.commitHeader(next, powerSafe, false)
 }
@@ -257,31 +255,7 @@ func (rj *RecoveryJournal) writeHeader(slot uint32, header RecoveryJournalHeader
 	if _, err := EncodeRecoveryJournalHeader(rj.scratch, header); err != nil {
 		return err
 	}
-	off := int64(slot) * RecoveryJournalHeaderSize
-	if err := writeRecoveryJournalFull(
-		rj.writeAt, rj.scratch[:RecoveryJournalHeaderSize], off,
-	); err != nil {
-		return err
-	}
-	return nil
-}
-
-// writeRecoveryJournalFull preserves the journal manager's all-or-nothing
-// in-memory cursor contract when a positional writer reports a short write.
-// It cannot prove a definite on-disk rejection: a record's complete
-// checksummed body can precede unwritten sector padding, so durable callers
-// classify unexpected append errors as outcome-unknown.
-func writeRecoveryJournalFull(
-	writeAt func([]byte, int64) (int, error), p []byte, off int64,
-) error {
-	n, err := writeAt(p, off)
-	if err != nil {
-		return err
-	}
-	if n != len(p) {
-		return io.ErrShortWrite
-	}
-	return nil
+	return writeFullAtPos(rj.writeAt, rj.scratch[:RecoveryJournalHeaderSize], int64(slot)*RecoveryJournalHeaderSize)
 }
 
 // UseAdaptiveWorkingCapacity restores the ordinary working window on the
@@ -368,29 +342,16 @@ func (rj *RecoveryJournal) GrowCapacity(
 	minimum uint64,
 	powerSafe bool,
 ) error {
-	if rj == nil || rj.file == nil {
-		return fmt.Errorf("%w: nil recovery journal", ErrInvalidWrite)
-	}
-	if rj.header.SealedCapacity {
-		return fmt.Errorf("%w: recovery journal is sealed", ErrSealedCapacityMismatch)
+	if err := rj.prepareResize(true); err != nil {
+		return err
 	}
 	if minimum <= rj.header.Capacity {
 		return nil
 	}
 	sector := uint64(rj.header.SectorSize)
-	if sector == 0 || minimum > RecoveryJournalMaxCapacityBytes {
-		return fmt.Errorf("%w: journal growth capacity", ErrInvalidWrite)
-	}
 	minimum, ok := alignRecoveryUp(minimum, RecoveryJournalMaxCapacityBytes, sector)
 	if !ok {
 		return fmt.Errorf("%w: journal growth capacity", ErrInvalidWrite)
-	}
-	// Growth publishes through the same alternating recycle generation as a
-	// header recycle. Refuse exhaustion before preallocation: growing the file
-	// and only then discovering the wrap would violate the method's
-	// fail-before-mutation contract.
-	if rj.header.RecycleCount == ^uint64(0) {
-		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
 	}
 	minimum = max(minimum, rj.adaptiveWorkingCapacity)
 	if err := rj.Flush(); err != nil {
@@ -415,13 +376,10 @@ func (rj *RecoveryJournal) GrowCapacity(
 	return rj.commitHeader(next, powerSafe, false)
 }
 
-// zeroNewSpace writes the file's new space once. A file system marks reserved
-// space as unwritten, and the sync after each first write to it would also
-// have to commit that it is written now. The header sync covers these zeros.
 func (rj *RecoveryJournal) zeroNewSpace(from, to int64) error {
 	for from < to {
 		n := min(to-from, int64(len(recoveryJournalZeros)))
-		if err := writeRecoveryJournalFull(rj.file.WriteAt, recoveryJournalZeros[:n], from); err != nil {
+		if err := writeFullAtPos(rj.file.WriteAt, recoveryJournalZeros[:n], from); err != nil {
 			return err
 		}
 		from += n
@@ -431,42 +389,22 @@ func (rj *RecoveryJournal) zeroNewSpace(from, to int64) error {
 
 var recoveryJournalZeros [64 << 10]byte
 
-// ShrinkCapacity lowers an empty, non-sealed recovery journal's record-region
-// capacity back to at least target (sector-aligned) and truncates the
-// underlying file once the smaller header is durable. It is a no-op when
-// target >= the current capacity, and refuses non-empty or sealed journals.
-//
-// Crash safety: the smaller capacity is written to the alternate header slot
-// and synced BEFORE truncating the file. A crash before the header sync leaves
-// the larger file under the older header; a crash after the header sync selects
-// the newer header whose smaller capacity fits within the file whether or not
-// Truncate reached disk.
-func (rj *RecoveryJournal) ShrinkCapacity(
-	target uint64,
-	powerSafe bool,
-) error {
-	if rj == nil || rj.file == nil {
-		return fmt.Errorf("%w: nil recovery journal", ErrInvalidWrite)
-	}
-	if rj.header.SealedCapacity {
-		return fmt.Errorf("%w: recovery journal is sealed", ErrSealedCapacityMismatch)
+func (rj *RecoveryJournal) ShrinkCapacity(target uint64, powerSafe bool) error {
+	if err := rj.prepareResize(true); err != nil {
+		return err
 	}
 	if rj.cursor != 0 {
 		return fmt.Errorf("%w: cannot shrink non-empty recovery journal", ErrInvalidWrite)
 	}
-	sector := uint64(rj.header.SectorSize)
 	if target == 0 {
 		return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
 	}
-	target, ok := alignRecoveryUp(target, RecoveryJournalMaxCapacityBytes, sector)
+	target, ok := alignRecoveryUp(target, RecoveryJournalMaxCapacityBytes, uint64(rj.header.SectorSize))
 	if !ok {
 		return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
 	}
 	if target >= rj.header.Capacity {
 		return nil
-	}
-	if rj.header.RecycleCount == ^uint64(0) {
-		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
 	}
 	if err := rj.Flush(); err != nil {
 		return err
@@ -481,13 +419,7 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 	if err := rj.commitHeader(next, powerSafe, false); err != nil {
 		return err
 	}
-	if cap(rj.scratch) > max(int(target), 64<<10) {
-		rj.scratch = make([]byte, RecoveryJournalHeaderSize)
-	}
-	total := int64(recoveryJournalRegionStart) + int64(target)
-	if err := rj.file.Truncate(total); err == nil {
-		_ = dataSync(rj.file)
-	}
+	rj.truncateAndShrinkScratch(target)
 	return nil
 }
 
@@ -563,141 +495,88 @@ type RecoveryConditionalResolver func(
 	header RecoveryConditionalHeader, generation uint64,
 ) (committed bool, err error)
 
-// RecycleResolved advances the journal head after proving the physical root
-// covers every effective record. Nonconditional and delta records must end at
-// or below baseGeneration. A conditional above baseGeneration is discardable
-// only when resolve proves it aborted; a committed conditional must be covered
-// by the physical root. The complete proof runs before either header is
-// written, so a resolver or semantic failure leaves the journal unchanged.
-func (rj *RecoveryJournal) RecycleResolved(
-	baseGeneration uint64,
-	powerSafe bool,
-	resolve RecoveryConditionalResolver,
-) error {
+func (rj *RecoveryJournal) recycleChecked(baseGeneration uint64, powerSafe bool, check func() error) error {
 	if baseGeneration < rj.header.BaseGeneration {
 		return fmt.Errorf("%w: recycle base generation regressed", ErrGenerationOrder)
 	}
 	if rj.cursor != 0 {
-		logicalGeneration := rj.header.BaseGeneration
-		if err := rj.Replay(
-			rj.header.BaseGeneration, func(rec RecoveryRecord) error {
-				if rec.Kind == recoveryRecordKindDeltaBatch {
-					if rec.Generation > baseGeneration {
-						return fmt.Errorf(
-							"%w: recycle generation %d does not cover delta end %d",
-							ErrGenerationOrder, baseGeneration, rec.Generation,
-						)
-					}
-					return nil
-				}
-				if logicalGeneration == ^uint64(0) ||
-					rec.Generation != logicalGeneration+1 {
-					return recoveryJournalSemanticError(
-						"resolved atomic records do not form one logical generation chain",
-					)
-				}
-				if rec.Kind != recoveryRecordKindConditionalBatch {
-					logicalGeneration = rec.Generation
-					if logicalGeneration > baseGeneration {
-						return fmt.Errorf(
-							"%w: recycle generation %d does not cover atomic generation %d",
-							ErrGenerationOrder, baseGeneration, logicalGeneration,
-						)
-					}
-					return nil
-				}
-				if resolve == nil {
-					return fmt.Errorf(
-						"%w: conditional recycle requires a resolver",
-						ErrInvalidWrite,
-					)
-				}
-				committed, err := resolve(rec.Conditional, rec.Generation)
-				if err != nil {
-					return err
-				}
-				if committed {
-					logicalGeneration = rec.Generation
-					if logicalGeneration > baseGeneration {
-						return fmt.Errorf(
-							"%w: committed conditional generation %d is not covered by recycle generation %d",
-							ErrGenerationOrder, logicalGeneration, baseGeneration,
-						)
-					}
-				}
-				return nil
-			},
-		); err != nil {
+		if err := check(); err != nil {
 			return err
 		}
 	}
 	return rj.recycleHeader(baseGeneration, powerSafe, false, false)
 }
 
-// RecycleCertifiedPrefix advances the journal head under a stronger prefix
-// authority than an ordinary transaction resolver. The live window must
-// contain only consecutive conditional prepares. Committed prepares form one
-// prefix covered by baseGeneration; every later prepare is an aborted suffix
-// whose physical generation is validated but need not be covered by the root.
-// This is the narrow primitive used by a checkpoint-group certificate: the
-// certificate, rather than txn.vtm, decides one contiguous transaction cut.
-func (rj *RecoveryJournal) RecycleCertifiedPrefix(
-	baseGeneration uint64,
-	powerSafe bool,
-	resolve RecoveryConditionalResolver,
-) error {
-	if baseGeneration < rj.header.BaseGeneration {
-		return fmt.Errorf("%w: recycle base generation regressed", ErrGenerationOrder)
-	}
-	if resolve == nil {
-		return fmt.Errorf(
-			"%w: certified-prefix recycle requires a resolver",
-			ErrInvalidWrite,
-		)
-	}
-	if rj.cursor != 0 {
-		preparedGeneration := rj.header.BaseGeneration
-		abortedSuffix := false
-		if err := rj.Replay(
-			rj.header.BaseGeneration, func(rec RecoveryRecord) error {
-				if rec.Kind != recoveryRecordKindConditionalBatch {
-					return recoveryJournalSemanticError(
-						"certified-prefix window contains a nonconditional record",
-					)
-				}
-				if preparedGeneration == ^uint64(0) ||
-					rec.Generation != preparedGeneration+1 {
-					return recoveryJournalSemanticError(
-						"certified-prefix prepares do not form one physical generation chain",
-					)
-				}
-				preparedGeneration = rec.Generation
-				committed, err := resolve(rec.Conditional, rec.Generation)
-				if err != nil {
-					return err
-				}
-				if !committed {
-					abortedSuffix = true
-					return nil
-				}
-				if abortedSuffix {
-					return recoveryJournalSemanticError(
-						"certified-prefix commit follows an aborted prepare",
-					)
-				}
+func (rj *RecoveryJournal) RecycleResolved(baseGeneration uint64, powerSafe bool, resolve RecoveryConditionalResolver) error {
+	return rj.recycleChecked(baseGeneration, powerSafe, func() error {
+		logicalGeneration := rj.header.BaseGeneration
+		return rj.Replay(rj.header.BaseGeneration, func(rec RecoveryRecord) error {
+			if rec.Kind == recoveryRecordKindDeltaBatch {
 				if rec.Generation > baseGeneration {
-					return fmt.Errorf(
-						"%w: committed conditional generation %d is not covered by recycle generation %d",
-						ErrGenerationOrder, rec.Generation, baseGeneration,
-					)
+					return fmt.Errorf("%w: recycle generation %d does not cover delta end %d", ErrGenerationOrder, baseGeneration, rec.Generation)
 				}
 				return nil
-			},
-		); err != nil {
-			return err
-		}
+			}
+			if logicalGeneration == ^uint64(0) || rec.Generation != logicalGeneration+1 {
+				return recoveryJournalSemanticError("resolved atomic records do not form one logical generation chain")
+			}
+			if rec.Kind != recoveryRecordKindConditionalBatch {
+				logicalGeneration = rec.Generation
+				if logicalGeneration > baseGeneration {
+					return fmt.Errorf("%w: recycle generation %d does not cover atomic generation %d", ErrGenerationOrder, baseGeneration, logicalGeneration)
+				}
+				return nil
+			}
+			if resolve == nil {
+				return fmt.Errorf("%w: conditional recycle requires a resolver", ErrInvalidWrite)
+			}
+			committed, err := resolve(rec.Conditional, rec.Generation)
+			if err != nil {
+				return err
+			}
+			if committed {
+				logicalGeneration = rec.Generation
+				if logicalGeneration > baseGeneration {
+					return fmt.Errorf("%w: committed conditional generation %d is not covered by recycle generation %d", ErrGenerationOrder, logicalGeneration, baseGeneration)
+				}
+			}
+			return nil
+		})
+	})
+}
+
+func (rj *RecoveryJournal) RecycleCertifiedPrefix(baseGeneration uint64, powerSafe bool, resolve RecoveryConditionalResolver) error {
+	if resolve == nil {
+		return fmt.Errorf("%w: certified-prefix recycle requires a resolver", ErrInvalidWrite)
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe, false, false)
+	return rj.recycleChecked(baseGeneration, powerSafe, func() error {
+		preparedGeneration := rj.header.BaseGeneration
+		abortedSuffix := false
+		return rj.Replay(rj.header.BaseGeneration, func(rec RecoveryRecord) error {
+			if rec.Kind != recoveryRecordKindConditionalBatch {
+				return recoveryJournalSemanticError("certified-prefix window contains a nonconditional record")
+			}
+			if preparedGeneration == ^uint64(0) || rec.Generation != preparedGeneration+1 {
+				return recoveryJournalSemanticError("certified-prefix prepares do not form one physical generation chain")
+			}
+			preparedGeneration = rec.Generation
+			committed, err := resolve(rec.Conditional, rec.Generation)
+			if err != nil {
+				return err
+			}
+			if !committed {
+				abortedSuffix = true
+				return nil
+			}
+			if abortedSuffix {
+				return recoveryJournalSemanticError("certified-prefix commit follows an aborted prepare")
+			}
+			if rec.Generation > baseGeneration {
+				return fmt.Errorf("%w: committed conditional generation %d is not covered by recycle generation %d", ErrGenerationOrder, rec.Generation, baseGeneration)
+			}
+			return nil
+		})
+	})
 }
 
 // OrderRecycleBeforeBatch is only for a power-safe, writer-exclusive
@@ -798,13 +677,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	rj.atomicLastKind = 0
 	rj.conditionalChain = recoveryConditionalChain{}
 	if shrinkTarget != 0 {
-		if cap(rj.scratch) > max(int(shrinkTarget), 64<<10) {
-			rj.scratch = make([]byte, RecoveryJournalHeaderSize)
-		}
-		total := int64(recoveryJournalRegionStart) + int64(shrinkTarget)
-		if err := rj.file.Truncate(total); err == nil {
-			_ = dataSync(rj.file)
-		}
+		rj.truncateAndShrinkScratch(shrinkTarget)
 	}
 	return nil
 }

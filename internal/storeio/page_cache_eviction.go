@@ -345,48 +345,33 @@ func (c *PageCache) finishEvictedReserveLocked(index, evictedSpan, span, pageSiz
 		}
 	}
 	if shrunk && evictedSpan > 0 {
-		startByte := index * pageSize
-		endByte := startByte + evictedSpan*pageSize
-		if endByte <= len(c.arena) {
-			reclaimArena(c.arena[startByte:endByte])
-		}
+		c.reclaimSlotRangeLocked(index, index+evictedSpan, pageSize)
 	}
 	return 0, false
 }
 
-// reclaimUncoveredSlotsLocked returns OS backing pages for any portion of an
-// evicted extent that the replacement allocation did not immediately reuse,
-// keeping physical mmap RSS bounded by maxActiveSlots when shrunk.
-func (c *PageCache) reclaimUncoveredSlotsLocked(
-	evictedStart, evictedSpan, usedStart, usedSpan, pageSize int,
-) {
+func (c *PageCache) reclaimSlotRangeLocked(start, end, pageSize int) {
+	if start >= end {
+		return
+	}
+	startByte := start * pageSize
+	endByte := end * pageSize
+	if endByte <= len(c.arena) {
+		reclaimArena(c.arena[startByte:endByte])
+	}
+}
+
+func (c *PageCache) reclaimUncoveredSlotsLocked(evictedStart, evictedSpan, usedStart, usedSpan, pageSize int) {
 	if evictedSpan <= 0 {
 		return
 	}
-	evictedEnd := evictedStart + evictedSpan
-	usedEnd := usedStart + usedSpan
+	evictedEnd, usedEnd := evictedStart+evictedSpan, usedStart+usedSpan
 	if usedEnd <= evictedStart || usedStart >= evictedEnd {
-		startByte := evictedStart * pageSize
-		endByte := evictedEnd * pageSize
-		if endByte <= len(c.arena) {
-			reclaimArena(c.arena[startByte:endByte])
-		}
+		c.reclaimSlotRangeLocked(evictedStart, evictedEnd, pageSize)
 		return
 	}
-	if evictedStart < usedStart {
-		startByte := evictedStart * pageSize
-		endByte := usedStart * pageSize
-		if endByte <= len(c.arena) {
-			reclaimArena(c.arena[startByte:endByte])
-		}
-	}
-	if usedEnd < evictedEnd {
-		startByte := usedEnd * pageSize
-		endByte := evictedEnd * pageSize
-		if endByte <= len(c.arena) {
-			reclaimArena(c.arena[startByte:endByte])
-		}
-	}
+	c.reclaimSlotRangeLocked(evictedStart, usedStart, pageSize)
+	c.reclaimSlotRangeLocked(usedEnd, evictedEnd, pageSize)
 }
 
 func pageCacheReservedSpan(logicalSpan int) int {
@@ -400,9 +385,7 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// dirty frames, so this cannot be dropping unfenced bytes. Discount it
 	// anyway: the counter must never survive a frame it no longer describes.
 	if frame.dirty != 0 {
-		c.dirtyBytes -= uint64(frame.length())
-		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
-		c.removeDirtyFrameLocked(index)
+		c.clearFrameDirtyLocked(index, frame)
 	}
 	// Drain transient fast pins from stale hints. Only validations that
 	// already aborted can be here: slow pins refuse non-ready frames without
@@ -435,10 +418,8 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	}
 	for slot := 1; slot < reservedSpan; slot++ {
 		tail := c.frameAt(index + slot)
-		tail.dirty = 0
+		tail.dirty, tail.payloadLength, tail.reservationSpan = 0, 0, 0
 		tail.hits.Store(0)
-		tail.payloadLength = 0
-		tail.reservationSpan = 0
 		tail.state.Store(pageCacheTail)
 		tail.referenced.Store(false)
 		tail.flags.Store(0)
@@ -465,28 +446,21 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 	c.removeLocked(cacheKeyHash(key), key)
 	reservedSpan := int(frame.reservationSpan)
 	if frame.dirty != 0 {
-		c.dirtyBytes -= uint64(frame.length())
-		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
-		c.removeDirtyFrameLocked(index)
+		c.clearFrameDirtyLocked(index, frame)
 	}
 	frame.storeKey(pageCacheKey{})
-	frame.dirty = 0
 	c.cacheHitsBase.Add(uint64(frame.hits.Load()))
 	frame.hits.Store(0)
 	frame.payloadLength = 0
 	frame.reservationSpan = 0
-	// No pins.Store(0): the drain proved zero and racing announcements are
-	// balanced pairs (see beginExtentLocked).
 	frame.state.Store(pageCacheEmpty)
 	frame.referenced.Store(false)
 	frame.flags.Store(0)
 	c.dropStripe(index)
 	for slot := 1; slot < reservedSpan; slot++ {
 		tail := c.frameAt(index + slot)
-		tail.dirty = 0
+		tail.dirty, tail.payloadLength, tail.reservationSpan = 0, 0, 0
 		tail.hits.Store(0)
-		tail.payloadLength = 0
-		tail.reservationSpan = 0
 		tail.state.Store(pageCacheEmpty)
 		tail.referenced.Store(false)
 		tail.flags.Store(0)
@@ -550,14 +524,9 @@ func (c *PageCache) reclaimCleanLocked(targetBytes int64) int64 {
 					frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 					(evictReferenced || !frame.referenced.Load()) {
 					if c.resetExtentLocked(index) {
-						extentBytes := span * pageSize
-						start := index * pageSize
-						end := start + extentBytes
-						if end <= len(c.arena) {
-							reclaimArena(c.arena[start:end])
-						}
+						c.reclaimSlotRangeLocked(index, index+span, pageSize)
 						c.evictions++
-						reclaimed += int64(extentBytes)
+						reclaimed += int64(span * pageSize)
 					}
 				}
 				frame.lock.Unlock()
@@ -600,46 +569,15 @@ func (c *PageCache) SetActiveBudgetGrower(
 	c.mu.Unlock()
 }
 
-// ShrinkActiveBudget lowers the active reservation ceiling to at most
-// targetBytes (rounded up to whole pages and clamped to [max(MaxPageSize,
-// DirtyReservedBytes), arenaCapacity]). Any clean unpinned extents still above
-// the lowered ceiling are evicted and MADV_DONTNEED-reclaimed immediately.
-// Returns (0, false) once Close has started.
 func (c *PageCache) ShrinkActiveBudget(targetBytes int64) (int64, bool) {
-	if c == nil {
-		return 0, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing.Load() || c.closed {
-		return 0, false
-	}
-	pageSize := int64(c.options.PageSize)
-	if targetBytes < 0 {
-		targetBytes = 0
-	} else if rem := targetBytes % pageSize; rem != 0 {
-		targetBytes += pageSize - rem
-	}
-	minBytes := max(int64(c.options.MaxPageSize), int64(c.dirtyReservedBytes))
-	arenaBytes := int64(c.frameCount) * pageSize
-	effective := min(max(targetBytes, minBytes), arenaBytes)
-	targetSlots := int(effective / pageSize)
-	if targetSlots < c.maxActiveSlots {
-		c.maxActiveSlots = targetSlots
-	}
-	if c.reservedSlots > c.maxActiveSlots {
-		excessBytes := int64(c.reservedSlots-c.maxActiveSlots) * pageSize
-		if c.reclaimCleanLocked(excessBytes) > 0 {
-			c.cond.Broadcast()
-		}
-	}
-	return int64(c.maxActiveSlots) * pageSize, true
+	return c.resizeActiveBudget(targetBytes, true)
 }
 
-// GrowActiveBudget raises the active reservation ceiling up to targetBytes
-// (rounded down to whole pages and clamped to arenaCapacity). Returns
-// (0, false) once Close has started.
 func (c *PageCache) GrowActiveBudget(targetBytes int64) (int64, bool) {
+	return c.resizeActiveBudget(targetBytes, false)
+}
+
+func (c *PageCache) resizeActiveBudget(targetBytes int64, shrink bool) (int64, bool) {
 	if c == nil {
 		return 0, false
 	}
@@ -650,9 +588,23 @@ func (c *PageCache) GrowActiveBudget(targetBytes int64) (int64, bool) {
 	}
 	pageSize := int64(c.options.PageSize)
 	arenaBytes := int64(c.frameCount) * pageSize
-	effective := min(max(targetBytes, 0), arenaBytes)
-	targetSlots := int(effective / pageSize)
-	if targetSlots > c.maxActiveSlots {
+	if shrink {
+		if targetBytes < 0 {
+			targetBytes = 0
+		} else if rem := targetBytes % pageSize; rem != 0 {
+			targetBytes += pageSize - rem
+		}
+		minBytes := max(int64(c.options.MaxPageSize), int64(c.dirtyReservedBytes))
+		targetSlots := int(min(max(targetBytes, minBytes), arenaBytes) / pageSize)
+		if targetSlots < c.maxActiveSlots {
+			c.maxActiveSlots = targetSlots
+		}
+		if c.reservedSlots > c.maxActiveSlots {
+			if c.reclaimCleanLocked(int64(c.reservedSlots-c.maxActiveSlots)*pageSize) > 0 {
+				c.cond.Broadcast()
+			}
+		}
+	} else if targetSlots := int(min(max(targetBytes, 0), arenaBytes) / pageSize); targetSlots > c.maxActiveSlots {
 		c.maxActiveSlots = targetSlots
 		c.cond.Broadcast()
 	}

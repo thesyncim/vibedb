@@ -235,12 +235,7 @@ func (fm *FaultTxnMarker) writeAt(p []byte, off int64) (int, error) {
 		case TxnMarkerFaultRecoveryInvalidateError:
 			return fm.fault(0, syscall.EIO)
 		case TxnMarkerFaultTornRecoveryInvalidate:
-			prefix := max(len(p)/2, 1)
-			n, err := fm.file.WriteAt(p[:prefix], off)
-			if err != nil {
-				return fm.fault(n, err)
-			}
-			return fm.fault(prefix, io.ErrShortWrite)
+			return writeFaultPrefix(fm.file, p, off, max(len(p)/2, 1), io.ErrShortWrite, fm.fault)
 		}
 		return fm.file.WriteAt(p, off)
 	}
@@ -250,12 +245,7 @@ func (fm *FaultTxnMarker) writeAt(p []byte, off int64) (int, error) {
 		case TxnMarkerFaultENOSPCRecycle:
 			return fm.fault(0, syscall.ENOSPC)
 		case TxnMarkerFaultTornRecycle:
-			prefix := max(len(p)/2, 1)
-			n, err := fm.file.WriteAt(p[:prefix], off)
-			if err != nil {
-				return fm.fault(n, err)
-			}
-			return fm.fault(prefix, io.ErrShortWrite)
+			return writeFaultPrefix(fm.file, p, off, max(len(p)/2, 1), io.ErrShortWrite, fm.fault)
 		}
 		return fm.file.WriteAt(p, off)
 	}
@@ -267,12 +257,7 @@ func (fm *FaultTxnMarker) writeAt(p []byte, off int64) (int, error) {
 		case TxnMarkerFaultENOSPCAppend:
 			return fm.fault(0, syscall.ENOSPC)
 		case TxnMarkerFaultTornAppend:
-			prefix := min(TxnMarkerRecordPrefixSize, len(p))
-			n, err := fm.file.WriteAt(p[:prefix], off)
-			if err != nil {
-				return fm.fault(n, err)
-			}
-			return fm.fault(prefix, nil)
+			return writeFaultPrefix(fm.file, p, off, min(TxnMarkerRecordPrefixSize, len(p)), nil, fm.fault)
 		}
 	}
 	return fm.file.WriteAt(p, off)

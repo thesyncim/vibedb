@@ -11,53 +11,9 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
-// file beside the store. It exists only to make a DurabilitySync in-place value
-// replacement durable with one bounded append plus one sync, instead of the
-// full copy-on-write chain and two ordered barriers a per-mutation root
-// publication pays. Readers never consult it: visibility comes from the
-// canonical frames exactly as before, and the journal is write-only until crash
-// recovery replays it.
-//
-// It is a separate file, never an in-store region, because fdatasync flushes
-// every dirty page of the file it is called on; a journal region inside the
-// store file would drag concurrently pre-written checkpoint pages into every
-// acknowledgement sync and make the acknowledgement latency unpredictable. A
-// dedicated file keeps the sync domain to the journal's own preallocated pages,
-// which is the same reason every production WAL is a separate file.
-//
-// Lifetime: a checkpoint materializes the dirty frames, publishes the alternate
-// root, then recycles the journal head past the checkpointed generation in the
-// same publication. Steady state without crashes never reads a record back.
-//
-// Durability protocol per record:
-//
-//  1. The mutation is applied to the canonical in-memory frames exactly as
-//     buffered-visible mode does (an in-place same-size patch). Only that
-//     eligibility class uses the journal; a ref-changing write falls back to
-//     the ordinary full-chain sync path.
-//  2. One redo record — sequence, generation, key, value, CRC — is appended at
-//     the write cursor. The record is padded to the durable damage granule so a
-//     torn append can only damage its own tail, never the previous record's
-//     already-synced bytes.
-//  3. The mode's sync primitive runs on the journal file alone
-//     (F_FULLFSYNC-class for the power-safe lane, fdatasync-class for the
-//     ordinary-filesystem lane). Acknowledgement returns after that single sync.
-//
-// Recovery selects the newest valid store root, opens the paired journal, and
-// validates the complete live window before replay. Record-kind semantics then
-// decide which covered prefix can be skipped. A torn or reordered append tail
-// truncates before its incomplete record; checksum-authenticated semantic
-// failures stop recovery.
-//
-// An atomic batch record (recoveryRecordKindBatch) is the group-commit form of
-// the same protocol: one sequence, one generation, and an ordered list of put
-// or delete entries, all under a single CRC and made durable by one append plus
-// one sync. A delta batch (recoveryRecordKindDeltaBatch) instead carries one
-// put/delete entry per consecutive generation.
-// Because the whole record is framed by that one CRC, append recovery admits
-// the complete logical record or truncates before it. Applying an admitted
-// record may checkpoint in bounded prefixes during private recovery; the live
-// journal remains until the full record is consumed.
+// RecoveryJournalHeader is the pointer-free format, identity, and geometry of
+// one journal file. BaseGeneration is the store root generation the live region
+// builds upon; BaseSequence anchors monotonic sequence validation across recycles.
 type RecoveryJournalHeader struct {
 	Format         uint32
 	StoreID        [16]byte
@@ -68,29 +24,16 @@ type RecoveryJournalHeader struct {
 	BaseSequence   uint64
 	Capacity       uint64
 	// SealedCapacity requires an exact-size journal; allocation is strict unless
-	// PortableCapacity is explicitly set.
-	// The bit is immutable across recycle and disables capacity growth.
+	// PortableCapacity is explicitly set. Immutable across recycle.
 	SealedCapacity bool
-	// PortableCapacity retains the exact sealed size without requiring private
-	// physical reservation. It is valid only with SealedCapacity.
+	// PortableCapacity retains exact sealed size without private reservation.
 	PortableCapacity bool
-	// AdaptiveCapacity enables compact initial preallocation (InitialCapacity,
-	// defaulting to 64 KiB clamped to MaxCapacity), automatic crash-safe
-	// geometric growth on append up to MaxCapacity (64 KiB -> 256 KiB -> 1 MiB
-	// -> MaxCapacity), and automatic truncation back to InitialCapacity on clean
-	// recycle. It is mutually exclusive with SealedCapacity/PortableCapacity.
+	// AdaptiveCapacity enables compact InitialCapacity, geometric growth up to
+	// MaxCapacity, and shrink back on clean Recycle.
 	AdaptiveCapacity bool
-	// InitialCapacity is the compact starting and post-recycle capacity for an
-	// AdaptiveCapacity journal. Must be zero when AdaptiveCapacity is false.
-	InitialCapacity uint64
-	// MaxCapacity is the upper capacity ceiling for an AdaptiveCapacity journal
-	// before Append reports ErrRecoveryJournalFull. Must be zero when
-	// AdaptiveCapacity is false.
-	MaxCapacity uint64
-	// RecycleCount is strictly monotonic across header publications (recycle or
-	// capacity growth). Recovery selects the semantically valid header slot with
-	// the highest count. A checksum-invalid torn publication may fall back; a
-	// checksum-authenticated semantic error fails closed.
+	InitialCapacity  uint64
+	MaxCapacity      uint64
+	// RecycleCount is strictly monotonic across header publications.
 	RecycleCount uint64
 	// ImageProof binds a recycled base to an exact publisher checkpoint.
 	ImageProof [32]byte `json:",omitzero"`
@@ -355,18 +298,8 @@ func CreateRecoveryJournal(
 	}
 	total := int64(recoveryJournalRegionStart) + int64(h.Capacity)
 	if h.SealedCapacity {
-		info, err := file.Stat()
-		if err != nil {
+		if err := allocateSealedTargetFile(file, total, h.PortableCapacity, "recovery journal"); err != nil {
 			return nil, err
-		}
-		if !info.Mode().IsRegular() || info.Size() != 0 {
-			return nil, fmt.Errorf(
-				"%w: sealed journal create requires an empty regular file",
-				ErrSealedCapacityMismatch,
-			)
-		}
-		if err := allocateSealedFile(file, total, h.PortableCapacity); err != nil {
-			return nil, fmt.Errorf("%w: allocate sealed recovery journal: %w", ErrSealedCapacityMismatch, err)
 		}
 	} else if err := recoveryJournalPreallocate(file, total); err != nil {
 		return nil, err
@@ -435,37 +368,15 @@ func openRecoveryJournal(
 	if options.SealedCapacityBytes > RecoveryJournalMaxCapacityBytes {
 		return nil, fmt.Errorf("%w: recovery journal capacity", ErrSealedCapacityMismatch)
 	}
-	var slots [recoveryJournalHeaderSlots][RecoveryJournalHeaderSize]byte
-	selected := -1
-	var header RecoveryJournalHeader
-	for slot := 0; slot < recoveryJournalHeaderSlots; slot++ {
-		off := int64(slot) * RecoveryJournalHeaderSize
-		if _, err := readFullAt(file, slots[slot][:], off); err != nil {
-			return nil, err
-		}
-		h, err := DecodeRecoveryJournalHeader(slots[slot][:])
-		if err != nil {
-			if recoveryJournalHeaderAuthenticated(slots[slot][:]) {
-				return nil, fmt.Errorf(
-					"%w: authenticated invalid header slot %d: %v",
-					ErrRecoveryJournalCorrupt, slot, err,
-				)
-			}
-			continue
-		}
-		if selected >= 0 && h.RecycleCount == header.RecycleCount && h != header {
-			return nil, fmt.Errorf(
-				"%w: conflicting equal-count header slots",
-				ErrRecoveryJournalCorrupt,
-			)
-		}
-		if selected < 0 || h.RecycleCount > header.RecycleCount {
-			selected = slot
-			header = h
-		}
-	}
-	if selected < 0 {
-		return nil, fmt.Errorf("%w: no valid header slot", ErrRecoveryJournalCorrupt)
+	header, selected, err := selectAlternatingHeader(
+		file, RecoveryJournalHeaderSize,
+		DecodeRecoveryJournalHeader,
+		func(h RecoveryJournalHeader) uint64 { return h.RecycleCount },
+		ErrRecoveryJournalCorrupt,
+		fmt.Errorf("%w: no valid header slot", ErrRecoveryJournalCorrupt),
+	)
+	if err != nil {
+		return nil, err
 	}
 	if options.Pairing != nil {
 		if err := pairRecoveryJournalHeader(header, *options.Pairing); err != nil {
@@ -485,16 +396,8 @@ func openRecoveryJournal(
 	}
 	if header.SealedCapacity {
 		total := int64(recoveryJournalRegionStart) + int64(header.Capacity)
-		if err := requireExactRegularFileSize(file, total); err != nil {
-			return nil, fmt.Errorf("%w: recovery journal: %w", ErrSealedCapacityMismatch, err)
-		}
-		// Portable files promise fixed geometry, not renewed physical backing.
-		// Their successful create/append fences already persist the selected
-		// bytes. Opening them performs no allocation repair and needs no sync.
-		if !inspectionOnly && !header.PortableCapacity {
-			if err := reproveSealedAllocation(file, total, "recovery journal"); err != nil {
-				return nil, err
-			}
+		if err := verifySealedRegularFile(file, total, !inspectionOnly && !header.PortableCapacity, "recovery journal"); err != nil {
+			return nil, err
 		}
 	}
 	rj := newRecoveryJournalManager(file, header)

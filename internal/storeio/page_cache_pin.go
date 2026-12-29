@@ -536,47 +536,20 @@ func (c *PageCache) release(index int, key pageCacheKey, epoch uint64) {
 	}
 }
 
-// releaseDoomed is the last-unpin slow path. Ordinary releases retain their
-// frame-lock-only path. A reset mutates the lookup table and block allocator,
-// so the slow path drops the frame lock before taking c.mu and then reacquires
-// the locks in the cache-wide c.mu -> frame.lock order. The recheck tolerates a
-// stale lookup briefly repinning the doomed bytes or replacement recycling the
-// frame while the locks were dropped.
 func (c *PageCache) releaseDoomed(index int, key pageCacheKey) {
-	c.mu.Lock()
-	frame := c.frameAt(index)
-	frame.lock.Lock()
-	// Absorb transient lock-free announcements before deciding: a deferred
-	// reset is only sound when pins imply a genuine holder, because only a
-	// genuine holder's release retries. Transients abort without retrying,
-	// so deciding on an un-drained count strands doomed frames.
-	c.drainFramePins(index, frame)
-	if frame.state.Load() == uint32(pageCacheReady) && frame.loadKey() == key &&
-		!c.framePinned(index, frame) &&
-		frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
-		frame.flags.Load()&pageCacheFrameDoomed != 0 {
-		// A racing reader can validate between the recheck and the reset;
-		// its abort is already guaranteed. On a transient report, keep the
-		// doomed frame: the next release retries on the same path.
-		if c.resetExtentLocked(index) {
-			c.cond.Broadcast()
-		}
-	}
-	frame.lock.Unlock()
-	c.mu.Unlock()
+	c.releaseDoomedChecked(index, key, true)
 }
 
-// releaseDoomedAny is the transient-abort counterpart to releaseDoomed: a
-// racing tryPinFrameReady that probed with a mismatched key can be the final
-// pins decrement (1 -> 0) after both the real holder's release and
-// MarkUnreachable observed pins != 0. Resetting any unpinned doomed frame at
-// index closes that stranding window.
 func (c *PageCache) releaseDoomedAny(index int) {
+	c.releaseDoomedChecked(index, pageCacheKey{}, false)
+}
+
+func (c *PageCache) releaseDoomedChecked(index int, key pageCacheKey, checkKey bool) {
 	c.mu.Lock()
 	frame := c.frameAt(index)
 	frame.lock.Lock()
 	c.drainFramePins(index, frame)
-	if frame.state.Load() == uint32(pageCacheReady) &&
+	if frame.state.Load() == uint32(pageCacheReady) && (!checkKey || frame.loadKey() == key) &&
 		!c.framePinned(index, frame) &&
 		frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 		frame.flags.Load()&pageCacheFrameDoomed != 0 {

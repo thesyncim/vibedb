@@ -46,27 +46,12 @@ func StageCanonicalPageCatalog(
 		ref := page.Ref()
 		if ordinal == 0 {
 			head = ref
-		} else {
-			want := PageRef{
-				Offset:     head.Offset + uint64(ordinal)*uint64(pageSize),
-				LogicalID:  head.LogicalID + uint64(ordinal),
-				Generation: head.Generation, Length: pageSize,
-				Kind: PageCatalogSegment,
-			}
-			if ref != want {
-				return staged, fmt.Errorf(
-					"%w: non-contiguous staged page catalog", ErrInvalidWrite,
-				)
-			}
+		} else if ref != catalogSegmentRef(head, pageSize, uint64(ordinal)) {
+			return staged, fmt.Errorf("%w: non-contiguous staged page catalog", ErrInvalidWrite)
 		}
 		var next PageRef
 		if ordinal+1 < count {
-			next = PageRef{
-				Offset:     head.Offset + uint64(ordinal+1)*uint64(pageSize),
-				LogicalID:  head.LogicalID + uint64(ordinal+1),
-				Generation: head.Generation, Length: pageSize,
-				Kind: PageCatalogSegment,
-			}
+			next = catalogSegmentRef(head, pageSize, uint64(ordinal+1))
 		}
 		finalFileEnd := max(
 			sink.BuildFileEnd(), head.Offset+uint64(count)*uint64(pageSize),

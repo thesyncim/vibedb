@@ -134,7 +134,7 @@ func (v *GenerationMigrationTabletVector) Visit(fn func(uint32, GenerationMigrat
 }
 
 func validMigrationTabletRef(ref PageRef) bool {
-	return ref.Offset != 0 && ref.LogicalID != 0 && ref.Generation != 0 && ref.Length != 0 && validPhysicalPageSize(ref.Length) && ref.Kind == PageTabletRoute
+	return validGenerationMigrationRoot(ref, PageTabletRoute, true)
 }
 
 func (v *GenerationMigrationTabletVector) readBlockLocked(block uint32) ([GenerationMigrationTabletVectorFanout]GenerationMigrationTabletRef, uint64, bool, error) {

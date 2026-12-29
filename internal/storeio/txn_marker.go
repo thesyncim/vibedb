@@ -9,68 +9,29 @@ import (
 )
 
 // The transaction decision log (txn.vtm) is a database-scoped sidecar that
-// records cross-table commit decisions and target retirements. It is
-// a sibling of the recovery journal: two alternating, independently checksummed
-// 512-byte header sectors, a fixed-capacity preallocated record region,
-// positional sector-aligned appends, strict sequence validation, and torn-tail
-// truncation at the first invalid record. Recovery selects the valid header
-// with the greater recycle count.
-//
-// Creation is fenced: CreateTxnMarker returns success only after file creation,
-// both header sectors, region preallocation, file sync, and parent-directory
-// fsync have all completed. A failure anywhere in that sequence is a typed
-// error and leaves no usable marker — reopen finds the path absent, a
-// valid-empty log, or ErrTxnMarkerNoValidHeader. Policy over that residue
-// (fresh creation versus fail-closed) belongs to the durable layer, not this package.
-//
-// Recycle legality ("no target journal still holds current-epoch kind-4
-// records") is also the caller's rule; this package only provides Recycle.
+// records cross-table commit decisions and target retirements using two
+// alternating 512-byte header sectors and a preallocated record region.
 const (
-	// TxnMarkerHeaderSize is one damage-granule-aligned header sector.
-	TxnMarkerHeaderSize = 512
-	// txnMarkerHeaderSlots is the number of alternating header sectors.
-	txnMarkerHeaderSlots = 2
-	// txnMarkerRegionStart is the byte offset of the record region.
-	txnMarkerRegionStart = TxnMarkerHeaderSize * txnMarkerHeaderSlots
-	// TxnMarkerMinSectorSize is the append/damage granule.
-	TxnMarkerMinSectorSize = 512
-	// TxnMarkerMaxCapacityBytes is the independent decision-log clamp. It does
-	// not inherit recovery-journal envelope overhead: decision records have their
-	// own fixed target ceiling, and a checksummed hostile header must not
-	// gain allocation authority when the recovery-journal bound changes.
-	TxnMarkerMaxCapacityBytes = uint64(16) << 20
-	// txnMarkerDefaultCapacityBytes is the create-time default record region.
+	TxnMarkerHeaderSize           = 512
+	txnMarkerHeaderSlots          = 2
+	txnMarkerRegionStart          = TxnMarkerHeaderSize * txnMarkerHeaderSlots
+	TxnMarkerMinSectorSize        = 512
+	TxnMarkerMaxCapacityBytes     = uint64(16) << 20
 	txnMarkerDefaultCapacityBytes = uint64(1) << 20
+	TxnMarkerFormat               = uint32(0)
 
-	// TxnMarkerFormat is the sole admitted decision-log grammar.
-	TxnMarkerFormat = uint32(0)
-
-	// Sealed capacity fixes the file geometry. Bit 0 alone additionally requires
-	// private physical backing; bit 1 explicitly selects portable allocation.
-	// Older readers reject bit 1. Every other flag remains invalid.
 	txnMarkerFlagSealedCapacity   = uint32(1)
 	txnMarkerFlagPortableCapacity = uint32(2)
 
 	txnMarkerMagic       = "VTXNMRK\x00"
 	txnMarkerRecordMagic = uint32(0x524d5456) // "VTMR", little-endian.
 
-	// TxnMarkerRecordKindDecision is a committed multi-table transaction.
-	TxnMarkerRecordKindDecision = uint16(1)
-	// TxnMarkerRecordKindRetirement covers a StoreID dropped after its
-	// conditional records were folded past.
+	TxnMarkerRecordKindDecision   = uint16(1)
 	TxnMarkerRecordKindRetirement = uint16(2)
-
-	// TxnMarkerRecordPrefixSize is the fixed framing before kind-specific body
-	// bytes that follow the common sequence field.
-	TxnMarkerRecordPrefixSize = 32
-	// TxnMarkerRecordTrailerSize is the CRC32C and its complement.
-	TxnMarkerRecordTrailerSize = 8
-	// TxnTableRefSize is the fixed on-disk target tuple.
-	TxnTableRefSize = 40
-
-	// TxnMarkerMaxTables is the hard encode-time target ceiling for
-	// one decision record. Durable TxnLimits.MaxTables is capped by this.
-	TxnMarkerMaxTables = 64
+	TxnMarkerRecordPrefixSize     = 32
+	TxnMarkerRecordTrailerSize    = 8
+	TxnTableRefSize               = 40
+	TxnMarkerMaxTables            = 64
 )
 
 var (
@@ -243,17 +204,12 @@ func (m *TxnMarker) Flush() error {
 	if len(m.writeBuf) == 0 {
 		return nil
 	}
-	m.writeBufErr = writeTxnMarkerFull(m.writeAt, m.writeBuf, m.writeBufOff)
+	m.writeBufErr = writeFullAtPos(m.writeAt, m.writeBuf, m.writeBufOff)
 	m.writeBuf = m.writeBuf[:0]
 	return m.writeBufErr
 }
 
-// writeEncoded encodes directly into m.writeBuf when bufferedWrites is enabled
-// and the record fits inside txnMarkerWriteBufSize, avoiding an intermediate
-// copy through m.scratch. On error from encode, m.writeBuf is unchanged.
-func (m *TxnMarker) writeEncoded(
-	padded int, offset int64, encode func(dst []byte) error,
-) error {
+func (m *TxnMarker) writeEncoded(padded int, offset int64, encode func(dst []byte) error) error {
 	if m.writeBufErr != nil {
 		return m.writeBufErr
 	}
@@ -269,14 +225,9 @@ func (m *TxnMarker) writeEncoded(
 		if err := encode(m.scratch[:padded]); err != nil {
 			return err
 		}
-		return writeTxnMarkerFull(m.writeAt, m.scratch[:padded], offset)
+		return writeFullAtPos(m.writeAt, m.scratch[:padded], offset)
 	}
-	if len(m.writeBuf) > 0 && m.writeBufOff+int64(len(m.writeBuf)) != offset {
-		if err := m.Flush(); err != nil {
-			return err
-		}
-	}
-	if len(m.writeBuf)+padded > txnMarkerWriteBufSize && len(m.writeBuf) > 0 {
+	if len(m.writeBuf) > 0 && (m.writeBufOff+int64(len(m.writeBuf)) != offset || len(m.writeBuf)+padded > txnMarkerWriteBufSize) {
 		if err := m.Flush(); err != nil {
 			return err
 		}

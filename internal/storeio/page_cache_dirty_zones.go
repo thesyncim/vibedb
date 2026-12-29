@@ -68,30 +68,34 @@ const UnfencedDirtyGeneration = ^uint64(0)
 // dischargeDirtyLocked moves it out. index is the extent's head quantum, which
 // must carry the extent's key, span its reservation span, and generation its
 // dirty generation. The caller holds c.mu.
-func (c *PageCache) chargeDirtyLocked(index int, span uint8, generation uint64) {
+func (c *PageCache) adjustDirtyLocked(index int, span uint8, generation uint64, delta int) {
 	if generation == UnfencedDirtyGeneration {
-		c.countUnfencedLocked(index, span, 1)
+		c.countUnfencedLocked(index, span, delta)
 	}
-	c.dirtyReservedBytes += uint64(span) * uint64(c.options.PageSize)
+	bytes := uint64(span) * uint64(c.options.PageSize)
 	zone := index >> c.zoneShift
-	if c.dirtyZoneSlots[zone] == 0 && zone < c.fullZones {
-		c.dirtyFreeZones--
+	if delta > 0 {
+		c.dirtyReservedBytes += bytes
+		if c.dirtyZoneSlots[zone] == 0 && zone < c.fullZones {
+			c.dirtyFreeZones--
+		}
+		c.dirtyZoneSlots[zone] += uint16(span)
+	} else {
+		c.dirtyReservedBytes -= bytes
+		c.dirtyZoneSlots[zone] -= uint16(span)
+		if c.dirtyZoneSlots[zone] == 0 && zone < c.fullZones {
+			c.dirtyFreeZones++
+		}
 	}
-	c.dirtyZoneSlots[zone] += uint16(span)
 	c.refreshOpenZoneLocked(zone)
 }
 
+func (c *PageCache) chargeDirtyLocked(index int, span uint8, generation uint64) {
+	c.adjustDirtyLocked(index, span, generation, 1)
+}
+
 func (c *PageCache) dischargeDirtyLocked(index int, span uint8, generation uint64) {
-	if generation == UnfencedDirtyGeneration {
-		c.countUnfencedLocked(index, span, -1)
-	}
-	c.dirtyReservedBytes -= uint64(span) * uint64(c.options.PageSize)
-	zone := index >> c.zoneShift
-	c.dirtyZoneSlots[zone] -= uint16(span)
-	if c.dirtyZoneSlots[zone] == 0 && zone < c.fullZones {
-		c.dirtyFreeZones++
-	}
-	c.refreshOpenZoneLocked(zone)
+	c.adjustDirtyLocked(index, span, generation, -1)
 }
 
 // moveDirtyGenerationLocked re-dates the extent at index, which stays dirty.
@@ -192,7 +196,7 @@ func (c *PageCache) claimOpenSlotLocked(start, end int) (int, bool) {
 	}
 	c.blocks.takeAt(victim)
 	if c.maxActiveSlots < c.frameCount {
-		c.reclaimUncoveredSlotsLocked(victim, victimSpan, victim, 1, c.options.PageSize)
+		c.reclaimSlotRangeLocked(victim+1, victim+victimSpan, c.options.PageSize)
 	}
 	return victim, true
 }

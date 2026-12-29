@@ -129,8 +129,7 @@ func linkGenerationMigrationStagingExtent(
 		return manifest, err
 	}
 	linked := manifest
-	linked.PendingExtentOffset, linked.PendingExtentBytes = 0, 0
-	linked.PendingFirstLogicalID, linked.PendingLogicalIDCount = 0, 0
+	linked.clearPendingExtent()
 	linked.StagingChainTail = chainRef
 	linked.StagingChainSequence++
 	linked.StagingExtentCount++
@@ -171,8 +170,7 @@ func ResolveGenerationMigrationPendingExtent(
 	}
 	abandoned := manifest
 	abandoned.Phase = GenerationMigrationAbandoned
-	abandoned.PendingExtentOffset, abandoned.PendingExtentBytes = 0, 0
-	abandoned.PendingFirstLogicalID, abandoned.PendingLogicalIDCount = 0, 0
+	abandoned.clearPendingExtent()
 	abandoned.RetirementList = GenerationMigrationRetirementListHead{}
 	abandoned.RetirementCursor = GenerationMigrationRetirementCursor{}
 	return manifestStore.Advance(abandoned)

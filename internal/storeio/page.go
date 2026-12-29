@@ -211,9 +211,7 @@ func sealPage(page []byte, validatePadding bool) (uint32, error) {
 		validatePadding && !allZero(page[payloadEnd:trailer]) {
 		return 0, fmt.Errorf("%w: non-zero page reserved bytes or padding", ErrInvalidWrite)
 	}
-	checksum := PageChecksum(page[:trailer])
-	binary.LittleEndian.PutUint32(page[trailer:trailer+4], checksum)
-	binary.LittleEndian.PutUint32(page[trailer+4:], ^checksum)
+	checksum := writeCRC32CTrailer(page, trailer)
 	return checksum, nil
 }
 
@@ -247,9 +245,7 @@ func OpenPage(src []byte) (PageHeader, []byte, error) {
 	page := src[:int(header.PageSize)]
 	payloadEnd := PageHeaderSize + int(header.PayloadLength)
 	trailer := len(page) - PageTrailerSize
-	checksum := binary.LittleEndian.Uint32(page[trailer : trailer+4])
-	if binary.LittleEndian.Uint32(page[trailer+4:]) != ^checksum ||
-		PageChecksum(page[:trailer]) != checksum {
+	if !crc32cTrailerValidAt(page, uint64(trailer)) {
 		return PageHeader{}, nil, fmt.Errorf("%w: checksum", ErrPageCorrupt)
 	}
 	if !pageReservedZero(page) {

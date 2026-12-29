@@ -11,51 +11,37 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
-func normalizePageCatalogDefinition(
-	definition PageCatalogDefinition,
-) (PageCatalogDefinition, []pageCatalogPhysicalDefinition, []PageCatalogTinIndex, error) {
+func pageCatalogDefErrf(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrPageCatalogDefinition}, args...)...)
+}
+
+func normalizePageCatalogDefinition(definition PageCatalogDefinition) (PageCatalogDefinition, []pageCatalogPhysicalDefinition, []PageCatalogTinIndex, error) {
 	if len(definition.Indexes) > PageCatalogMaxLogicalIndexes {
-		return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-			"%w: catalog count exceeds format limit", ErrPageCatalogDefinition,
-		)
+		return PageCatalogDefinition{}, nil, nil, pageCatalogDefErrf("catalog count exceeds format limit")
 	}
 	if len(definition.TinIndexes) > PageCatalogMaxTinIndexes {
-		return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-			"%w: %d tin indexes, maximum is %d",
-			ErrPageCatalogDefinition,
-			len(definition.TinIndexes), PageCatalogMaxTinIndexes,
-		)
+		return PageCatalogDefinition{}, nil, nil, pageCatalogDefErrf("%d tin indexes, maximum is %d", len(definition.TinIndexes), PageCatalogMaxTinIndexes)
 	}
 	indexes := make([]PageCatalogIndex, len(definition.Indexes))
-	totalIndexPaths := 0
-	var strBytes int
+	totalIndexPaths, strBytes := 0, 0
 	for i, index := range definition.Indexes {
 		if err := pageCatalogString(index.Name, false); err != nil {
-			return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-				"%w: index %d name: %v", ErrPageCatalogDefinition, i, err,
-			)
+			return PageCatalogDefinition{}, nil, nil, pageCatalogDefErrf("index %d name: %v", i, err)
 		}
 		if len(index.Paths) == 0 || len(index.Paths) > PageCatalogMaxIndexColumns {
-			return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-				"%w: index %q path count", ErrPageCatalogDefinition, index.Name,
-			)
+			return PageCatalogDefinition{}, nil, nil, pageCatalogDefErrf("index %q path count", index.Name)
 		}
 		strBytes += len(index.Name)
 		for pathIndex, path := range index.Paths {
 			if err := pageCatalogPointer(path, true); err != nil {
-				return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-					"%w: index %q path %d: %v",
-					ErrPageCatalogDefinition, index.Name, pathIndex, err,
-				)
+				return PageCatalogDefinition{}, nil, nil, pageCatalogDefErrf("index %q path %d: %v", index.Name, pathIndex, err)
 			}
 			strBytes += len(path)
 		}
 		totalIndexPaths += len(index.Paths)
 	}
 	var strArena strings.Builder
-	if strBytes > 0 {
-		strArena.Grow(strBytes)
-	}
+	strArena.Grow(strBytes)
 	for _, index := range definition.Indexes {
 		strArena.WriteString(index.Name)
 		for _, path := range index.Paths {
@@ -67,8 +53,7 @@ func normalizePageCatalogDefinition(
 	if totalIndexPaths > 0 {
 		pathsArena = make([]string, totalIndexPaths)
 	}
-	strCursor := 0
-	pathCursor := 0
+	strCursor, pathCursor := 0, 0
 	for i, index := range definition.Indexes {
 		name := ownedStrings[strCursor : strCursor+len(index.Name)]
 		strCursor += len(index.Name)
@@ -78,22 +63,12 @@ func normalizePageCatalogDefinition(
 			strCursor += len(path)
 			pathCursor++
 		}
-		indexes[i] = PageCatalogIndex{
-			Name:   name,
-			Paths:  pathsArena[start:pathCursor:pathCursor],
-			Unique: index.Unique,
-		}
+		indexes[i] = PageCatalogIndex{Name: name, Paths: pathsArena[start:pathCursor:pathCursor], Unique: index.Unique}
 	}
-	slices.SortFunc(indexes, func(a, b PageCatalogIndex) int {
+	if err := checkSortedUnique(indexes, func(a, b PageCatalogIndex) int {
 		return strings.Compare(a.Name, b.Name)
-	})
-	for i := 1; i < len(indexes); i++ {
-		if indexes[i-1].Name == indexes[i].Name {
-			return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-				"%w: duplicate index alias %q",
-				ErrPageCatalogDefinition, indexes[i].Name,
-			)
-		}
+	}, func(x PageCatalogIndex) string { return x.Name }, "index alias"); err != nil {
+		return PageCatalogDefinition{}, nil, nil, err
 	}
 
 	physical := make([]pageCatalogPhysicalDefinition, len(indexes))
@@ -109,12 +84,8 @@ func normalizePageCatalogDefinition(
 		return PageCatalogDefinition{}, nil, nil, err
 	}
 	if len(physical) > PageCatalogMaxPhysicalIndexes {
-		return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
-			"%w: %d physical indexes, maximum is %d",
-			ErrPageCatalogDefinition, len(physical), PageCatalogMaxPhysicalIndexes,
-		)
+		return PageCatalogDefinition{}, nil, nil, pageCatalogDefErrf("%d physical indexes, maximum is %d", len(physical), PageCatalogMaxPhysicalIndexes)
 	}
-
 	schema, err := definition.Schema.normalize()
 	if err != nil {
 		return PageCatalogDefinition{}, nil, nil, err
@@ -123,71 +94,58 @@ func normalizePageCatalogDefinition(
 	if err != nil {
 		return PageCatalogDefinition{}, nil, nil, err
 	}
-	return PageCatalogDefinition{
-		Indexes: indexes, TinIndexes: tin, SkipPaths: skipPaths, Schema: schema,
-	}, physical, tin, nil
+	return PageCatalogDefinition{Indexes: indexes, TinIndexes: tin, SkipPaths: skipPaths, Schema: schema}, physical, tin, nil
 }
 
-// normalizePageCatalogTinIndexes validates the tin family against the
-// already-normalized exact aliases. Tin and exact share one catalog
-// namespace — a tin name must not shadow an exact alias — while paths may
-// overlap freely: the families answer different predicates over the same
-// document. Each family keeps its own count budget, so maximum exact
-// catalogs and maximum tin declarations compose.
-func normalizePageCatalogTinIndexes(
-	tin []PageCatalogTinIndex,
-	indexes []PageCatalogIndex,
-) ([]PageCatalogTinIndex, error) {
+func normalizePageCatalogTinIndexes(tin []PageCatalogTinIndex, indexes []PageCatalogIndex) ([]PageCatalogTinIndex, error) {
 	if len(tin) == 0 {
 		return nil, nil
 	}
 	out := make([]PageCatalogTinIndex, len(tin))
 	for i, entry := range tin {
 		if err := pageCatalogString(entry.Name, false); err != nil {
-			return nil, fmt.Errorf(
-				"%w: tin index %d name: %v", ErrPageCatalogDefinition, i, err,
-			)
+			return nil, pageCatalogDefErrf("tin index %d name: %v", i, err)
 		}
 		if err := pageCatalogPointer(entry.Path, true); err != nil {
-			return nil, fmt.Errorf(
-				"%w: tin index %q path: %v",
-				ErrPageCatalogDefinition, entry.Name, err,
-			)
+			return nil, pageCatalogDefErrf("tin index %q path: %v", entry.Name, err)
 		}
-		out[i] = PageCatalogTinIndex{
-			Name: strings.Clone(entry.Name), Path: strings.Clone(entry.Path),
-		}
+		out[i] = PageCatalogTinIndex{Name: strings.Clone(entry.Name), Path: strings.Clone(entry.Path)}
 	}
-	slices.SortFunc(out, func(a, b PageCatalogTinIndex) int {
+	if err := checkSortedUnique(out, func(a, b PageCatalogTinIndex) int {
 		return strings.Compare(a.Name, b.Name)
-	})
-	for i := 1; i < len(out); i++ {
-		if out[i-1].Name == out[i].Name {
-			return nil, fmt.Errorf(
-				"%w: duplicate tin index %q",
-				ErrPageCatalogDefinition, out[i].Name,
-			)
-		}
+	}, func(x PageCatalogTinIndex) string { return x.Name }, "tin index"); err != nil {
+		return nil, err
 	}
-	for _, entry := range out {
-		if _, found := slices.BinarySearchFunc(indexes, entry.Name, func(index PageCatalogIndex, name string) int {
-			return strings.Compare(index.Name, name)
-		}); found {
-			return nil, fmt.Errorf(
-				"%w: tin index %q shadows an exact alias",
-				ErrPageCatalogDefinition, entry.Name,
-			)
-		}
+	if name, shadowed := findTinAliasShadow(out, indexes); shadowed {
+		return nil, pageCatalogDefErrf("tin index %q shadows an exact alias", name)
 	}
 	return out, nil
 }
 
+func checkSortedUnique[T any](items []T, cmp func(a, b T) int, key func(T) string, label string) error {
+	slices.SortFunc(items, cmp)
+	for i := 1; i < len(items); i++ {
+		if key(items[i-1]) == key(items[i]) {
+			return pageCatalogDefErrf("duplicate %s %q", label, key(items[i]))
+		}
+	}
+	return nil
+}
+
+func findTinAliasShadow(tin []PageCatalogTinIndex, indexes []PageCatalogIndex) (string, bool) {
+	for _, entry := range tin {
+		if _, found := slices.BinarySearchFunc(indexes, entry.Name, func(index PageCatalogIndex, name string) int {
+			return strings.Compare(index.Name, name)
+		}); found {
+			return entry.Name, true
+		}
+	}
+	return "", false
+}
+
 func normalizePageCatalogSkipPaths(paths []string) ([]string, error) {
 	if len(paths) > PageCatalogMaxSkipIndexes {
-		return nil, fmt.Errorf(
-			"%w: %d skip paths, maximum is %d",
-			ErrPageCatalogDefinition, len(paths), PageCatalogMaxSkipIndexes,
-		)
+		return nil, pageCatalogDefErrf("%d skip paths, maximum is %d", len(paths), PageCatalogMaxSkipIndexes)
 	}
 	if len(paths) == 0 {
 		return nil, nil
@@ -195,19 +153,12 @@ func normalizePageCatalogSkipPaths(paths []string) ([]string, error) {
 	out := make([]string, len(paths))
 	for i, path := range paths {
 		if err := pageCatalogPointer(path, true); err != nil {
-			return nil, fmt.Errorf(
-				"%w: skip path %d: %v", ErrPageCatalogDefinition, i, err,
-			)
+			return nil, pageCatalogDefErrf("skip path %d: %v", i, err)
 		}
 		out[i] = strings.Clone(path)
 	}
-	slices.Sort(out)
-	for i := 1; i < len(out); i++ {
-		if out[i-1] == out[i] {
-			return nil, fmt.Errorf(
-				"%w: duplicate skip path %q", ErrPageCatalogDefinition, out[i],
-			)
-		}
+	if err := checkSortedUnique(out, strings.Compare, func(x string) string { return x }, "skip path"); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -217,64 +168,42 @@ func (schema *PageCatalogSchema) normalize() (*PageCatalogSchema, error) {
 		return nil, nil
 	}
 	if len(schema.Fields) > PageCatalogMaxSchemaFields {
-		return nil, fmt.Errorf(
-			"%w: schema has too many fields", ErrPageCatalogDefinition,
-		)
+		return nil, pageCatalogDefErrf("schema has too many fields")
 	}
 	root := schema.Root
 	if root == 0 {
 		root = PageCatalogSchemaAny
 	}
 	if !validPageCatalogSchemaTypes(root) {
-		return nil, fmt.Errorf(
-			"%w: schema root types %#x", ErrPageCatalogDefinition, root,
-		)
+		return nil, pageCatalogDefErrf("schema root types %#x", root)
 	}
 	root = canonicalPageCatalogSchemaTypes(root)
 	fields := make([]PageCatalogSchemaField, len(schema.Fields))
-	var strBytes int
+	strBytes := 0
 	for i, field := range schema.Fields {
 		if err := pageCatalogPointer(field.Path, false); err != nil {
-			return nil, fmt.Errorf(
-				"%w: schema field %d: %v", ErrPageCatalogDefinition, i, err,
-			)
+			return nil, pageCatalogDefErrf("schema field %d: %v", i, err)
 		}
 		if !validPageCatalogSchemaTypes(field.Types) {
-			return nil, fmt.Errorf(
-				"%w: schema field %q types %#x",
-				ErrPageCatalogDefinition, field.Path, field.Types,
-			)
+			return nil, pageCatalogDefErrf("schema field %q types %#x", field.Path, field.Types)
 		}
 		strBytes += len(field.Path)
 	}
 	var strArena strings.Builder
-	if strBytes > 0 {
-		strArena.Grow(strBytes)
-	}
+	strArena.Grow(strBytes)
 	for _, field := range schema.Fields {
 		strArena.WriteString(field.Path)
 	}
-	ownedStrings := strArena.String()
-	strCursor := 0
+	ownedStrings, strCursor := strArena.String(), 0
 	for i, field := range schema.Fields {
 		path := ownedStrings[strCursor : strCursor+len(field.Path)]
 		strCursor += len(field.Path)
-		fields[i] = PageCatalogSchemaField{
-			Path:     path,
-			Types:    canonicalPageCatalogSchemaTypes(field.Types),
-			Required: field.Required,
-		}
+		fields[i] = PageCatalogSchemaField{Path: path, Types: canonicalPageCatalogSchemaTypes(field.Types), Required: field.Required}
 	}
-	slices.SortFunc(fields, func(a, b PageCatalogSchemaField) int {
+	if err := checkSortedUnique(fields, func(a, b PageCatalogSchemaField) int {
 		return strings.Compare(a.Path, b.Path)
-	})
-	for i := 1; i < len(fields); i++ {
-		if fields[i-1].Path == fields[i].Path {
-			return nil, fmt.Errorf(
-				"%w: duplicate schema path %q",
-				ErrPageCatalogDefinition, fields[i].Path,
-			)
-		}
+	}, func(x PageCatalogSchemaField) string { return x.Path }, "schema path"); err != nil {
+		return nil, err
 	}
 	return &PageCatalogSchema{Root: root, Fields: fields}, nil
 }
