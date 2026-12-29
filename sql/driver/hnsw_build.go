@@ -3,81 +3,27 @@
 package driver
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
 
-	ext "github.com/thesyncim/vibedb-ext"
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibevec/hnsw"
 )
 
 func hnswRBQLists(n int) int {
-	if n < 64 {
-		return 1
-	}
-	k := int(math.Sqrt(float64(n)))
-	if k < 1 {
-		return 1
-	}
-	if k > 256 {
-		return 256
-	}
-	return k
+	return indexcodec.HNSWRBQLists(n)
 }
 
 // extractVectorFromJSON extracts a float32 vector from doc at colPtr into dst[:0].
-// Returns (vec, true, nil) when present and non-null, (dst[:0], false, nil) when
-// absent or null, or an error when malformed.
+// Returns (vec, strScratch, true, nil) when present and non-null, (dst[:0], strScratch, false, nil)
+// when absent or null, or an error when malformed.
 func extractVectorFromJSON(colPtr vibejson.CompiledPointer, doc []byte, dst []float32, strScratch []byte) ([]float32, []byte, bool, error) {
-	val, found, err := colPtr.GetRaw(doc)
-	if err != nil {
-		return dst[:0], strScratch, false, err
-	}
-	if !found || val.IsNull() {
-		return dst[:0], strScratch, false, nil
-	}
-	switch val.Kind() {
-	case jsondoc.Array:
-		vec, err := ext.ParseVectorTextF32(dst[:0], val.Bytes())
-		if err != nil {
-			return vec[:0], strScratch, false, err
-		}
-		if len(vec) == 0 {
-			return vec[:0], strScratch, false, nil
-		}
-		return vec, strScratch, true, nil
-	case jsondoc.String:
-		raw := val.Bytes()
-		var text []byte
-		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && bytes.IndexByte(raw[1:len(raw)-1], '\\') < 0 {
-			text = raw[1 : len(raw)-1]
-		} else {
-			var decoded string
-			if decErr := json.Unmarshal(raw, &decoded); decErr != nil {
-				return dst[:0], strScratch, false, decErr
-			}
-			strScratch = append(strScratch[:0], decoded...)
-			text = strScratch
-		}
-		vec, err := ext.ParseVectorTextF32(dst[:0], text)
-		if err != nil {
-			return vec[:0], strScratch, false, err
-		}
-		if len(vec) == 0 {
-			return vec[:0], strScratch, false, nil
-		}
-		return vec, strScratch, true, nil
-	default:
-		return dst[:0], strScratch, false, fmt.Errorf("vibedb: HNSW vector column must be a vector string or JSON number array, got %v", val.Kind())
-	}
+	return indexcodec.ExtractVectorFromJSON(colPtr, doc, dst, strScratch)
 }
 
 // HNSW rebuild pipeline bounds. The scan copies rows into one of two

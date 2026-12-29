@@ -4,13 +4,12 @@ package driver
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 
 	"github.com/thesyncim/vibedb-corpus/rangeidx"
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -20,7 +19,7 @@ import (
 // sentinelEqualityRange is stored in PartitionedRangeIndex for pure-equality
 // EXCLUDE USING gist (col1 WITH =, col2 WITH =) constraints so any duplicate
 // partition key triggers a range overlap exclusion conflict.
-var sentinelEqualityRange = rangeidx.DateRange{Lower: 0, Upper: 1}
+var sentinelEqualityRange = indexcodec.SentinelEqualityRange
 
 func (e *rangeIndexEntry) resetPartStorage() {
 	if e.partSlab == nil {
@@ -87,7 +86,7 @@ func (e *rangeIndexEntry) saveMapLocked(tableGen uint64, syncDirFn func(string) 
 		return saveSidecarMapSlab(e.mapPath, rangeMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.docIDDead, e.keyMap, syncDirFn)
 	}
 	// For exclude entries, store (docID, key, partKey) per live doc.
-	totalBytes := 0
+	var entries []indexcodec.RangeExcludeMapEntry
 	var docCount uint64
 	if e.docIDToKey != nil {
 		docCount = uint64(e.docIDToKey.Len())
@@ -100,22 +99,13 @@ func (e *rangeIndexEntry) saveMapLocked(tableGen uint64, syncDirFn func(string) 
 		if cur, ok := e.keyMap.Get(k); !ok || cur != docID {
 			continue
 		}
-		pk := e.getDocPart(docID)
-		totalBytes += 8 + 4 + len(k) + 4 + len(pk)
+		entries = append(entries, indexcodec.RangeExcludeMapEntry{
+			DocID:   docID,
+			Key:     k,
+			PartKey: e.getDocPart(docID),
+		})
 	}
-	w := newSidecarMapWriter(rangeMapMagic, 2, tableGen, e.nextDocID, totalBytes)
-	for docID := uint64(1); docID < docCount; docID++ {
-		k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID)
-		if len(k) == 0 {
-			continue
-		}
-		if cur, ok := e.keyMap.Get(k); !ok || cur != docID {
-			continue
-		}
-		w.add(docID, k)
-		w.appendKey(e.getDocPart(docID))
-	}
-	return w.save(e.mapPath, syncDirFn)
+	return atomicWriteFile(e.mapPath, indexcodec.AppendRangeExcludeMap(nil, tableGen, e.nextDocID, entries), syncDirFn)
 }
 
 func loadRangeExcludeMapFile(path string) (tableGen, nextDocID uint64, docIDToKey *bytemap.OrderedSlab, partSlab *bytemap.OrderedSlab, docPartSlot []int32, keyMap *bytemap.Table[uint64], err error) {
@@ -123,150 +113,14 @@ func loadRangeExcludeMapFile(path string) (tableGen, nextDocID uint64, docIDToKe
 	if err != nil {
 		return 0, 0, nil, nil, nil, nil, err
 	}
-	const minSize = sidecarMapHeaderSize + sha256.Size
-	if len(raw) < minSize {
-		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: truncated range exclude map file")
-	}
-	payloadEnd := len(raw) - sha256.Size
-	sum := sha256.Sum256(raw[:payloadEnd])
-	if !bytes.Equal(sum[:], raw[payloadEnd:]) || !bytes.Equal(raw[0:8], rangeMapMagic[:]) {
-		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: invalid range exclude map file")
-	}
-	if binary.LittleEndian.Uint32(raw[8:12]) != 2 {
-		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: unsupported range exclude map version")
-	}
-	tableGen = binary.LittleEndian.Uint64(raw[12:20])
-	nextDocID = binary.LittleEndian.Uint64(raw[20:28])
-	count := binary.LittleEndian.Uint32(raw[28:32])
-	if nextDocID > 1<<28 {
-		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: range exclude map nextDocID exceeds bounds")
-	}
-	totalKeyBytes := 0
-	sorted := true
-	prevID := uint64(0)
-	off := sidecarMapHeaderSize
-	for i := uint32(0); i < count; i++ {
-		if payloadEnd-off < 12 {
-			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: truncated range exclude map entry")
-		}
-		docID := binary.LittleEndian.Uint64(raw[off : off+8])
-		off += 8
-		klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-		if klen < 0 || klen > payloadEnd-off-4 {
-			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: truncated range exclude map key")
-		}
-		off += klen
-		plen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-		if plen < 0 || plen > payloadEnd-off {
-			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: truncated range exclude map partKey")
-		}
-		off += plen
-		if docID == 0 || docID > nextDocID {
-			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: range exclude map docID out of range")
-		}
-		if docID <= prevID {
-			sorted = false
-		}
-		prevID = docID
-		totalKeyBytes += klen
-	}
-	if off != payloadEnd {
-		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: trailing bytes in range exclude map")
-	}
-	docIDToKey = newDocIDKeySlab(int(nextDocID)+1, totalKeyBytes)
-	partSlab = bytemap.NewOrderedSlab(int(count), int(count)*16)
-	docPartSlot = make([]int32, nextDocID+1)
-	keyMap = bytemap.NewTable[uint64](int(count))
-	if sorted {
-		off = sidecarMapHeaderSize
-		for i := uint32(0); i < count; i++ {
-			docID := binary.LittleEndian.Uint64(raw[off : off+8])
-			off += 8
-			klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
-			off += 4
-			kb := raw[off : off+klen]
-			off += klen
-			plen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
-			off += 4
-			pkb := raw[off : off+plen]
-			off += plen
-			for uint64(docIDToKey.Len()) < docID {
-				docIDToKey.Append(nil)
-			}
-			docIDToKey.Append(kb)
-			if plen > 0 {
-				slot := partSlab.Len()
-				partSlab.Append(pkb)
-				docPartSlot[docID] = int32(slot + 1)
-			}
-			keyMap.Put(kb, docID)
-		}
-		for uint64(docIDToKey.Len()) <= nextDocID {
-			docIDToKey.Append(nil)
-		}
-		return tableGen, nextDocID, docIDToKey, partSlab, docPartSlot, keyMap, nil
-	}
-	type exclSpan struct {
-		kOff, kLen uint32
-		pOff, pLen uint32
-	}
-	spans := make([]exclSpan, nextDocID+1)
-	off = sidecarMapHeaderSize
-	for i := uint32(0); i < count; i++ {
-		docID := binary.LittleEndian.Uint64(raw[off : off+8])
-		off += 8
-		klen := uint32(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-		kOff := uint32(off)
-		off += int(klen)
-		plen := uint32(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-		pOff := uint32(off)
-		off += int(plen)
-		spans[docID] = exclSpan{kOff: kOff, kLen: klen, pOff: pOff, pLen: plen}
-	}
-	for docID := uint64(1); docID <= nextDocID; docID++ {
-		sp := spans[docID]
-		if sp.kLen == 0 {
-			docIDToKey.Append(nil)
-			continue
-		}
-		kb := raw[sp.kOff : sp.kOff+sp.kLen]
-		docIDToKey.Append(kb)
-		if sp.pLen > 0 {
-			slot := partSlab.Len()
-			partSlab.Append(raw[sp.pOff : sp.pOff+sp.pLen])
-			docPartSlot[docID] = int32(slot + 1)
-		}
-		keyMap.Put(kb, docID)
-	}
-	return tableGen, nextDocID, docIDToKey, partSlab, docPartSlot, keyMap, nil
+	return indexcodec.DecodeRangeExcludeMap(raw)
 }
 
 // appendExcludePartitionKey encodes all WITH = partition columns of doc into a
 // canonical length-framed key in dst[:0]. Returns (dst, false, nil) if any
 // partition column is NULL or absent (PostgreSQL NULL never triggers EXCLUDE).
 func appendExcludePartitionKey(dst []byte, doc []byte, ptrs []vibejson.CompiledPointer) ([]byte, bool, error) {
-	out := dst[:0]
-	for _, ptr := range ptrs {
-		val, found, err := ptr.GetRaw(doc)
-		if err != nil {
-			return out[:0], false, err
-		}
-		if !found || val.IsNull() {
-			return out[:0], false, nil
-		}
-		raw := val.Bytes()
-		kind := byte(val.Kind())
-		out = append(out, kind)
-		var lenBuf [4]byte
-		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(raw)))
-		out = append(out, lenBuf[:]...)
-		out = append(out, raw...)
-	}
-	return out, true, nil
+	return indexcodec.AppendExcludePartitionKey(dst, doc, ptrs)
 }
 
 func buildExcludeMeta(tableName string, def sqlast.ExcludeConstraintDef, existing sidecarEntrySlice[rangeIndexEntry]) (rangeIndexMeta, error) {

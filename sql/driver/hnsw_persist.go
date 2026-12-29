@@ -3,37 +3,19 @@
 package driver
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"hash/crc32"
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibevec/hnsw"
 )
 
-var vvr1MapMagic = [8]byte{'V', 'V', 'R', 'M', 'A', 'P', '0', '1'}
-var vvr1MapCRC32C = crc32c.Table
-
 func saveVVR1MapFile(path string, docIDs []uint64, syncDirFn func(string) error) error {
-	payloadLen := len(docIDs) * 8
-	buf := make([]byte, 8+4+payloadLen+4)
-	copy(buf[:8], vvr1MapMagic[:])
-	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(docIDs)))
-	off := 12
-	for _, id := range docIDs {
-		binary.LittleEndian.PutUint64(buf[off:off+8], id)
-		off += 8
-	}
-	sum := crc32.Checksum(buf[:off], vvr1MapCRC32C)
-	binary.LittleEndian.PutUint32(buf[off:off+4], sum)
-	return atomicWriteFile(path, buf, syncDirFn)
+	return atomicWriteFile(path, indexcodec.AppendVVR1Map(nil, docIDs), syncDirFn)
 }
 
 func loadVVR1MapFile(path string) ([]uint64, error) {
@@ -41,25 +23,7 @@ func loadVVR1MapFile(path string) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < 16 || !bytes.Equal(raw[:8], vvr1MapMagic[:]) {
-		return nil, errors.New("vibedb: corrupt VVR1 docID map header")
-	}
-	n := int(binary.LittleEndian.Uint32(raw[8:12]))
-	wantLen := 12 + n*8 + 4
-	if n < 0 || len(raw) != wantLen {
-		return nil, errors.New("vibedb: corrupt VVR1 docID map length")
-	}
-	wantCRC := binary.LittleEndian.Uint32(raw[wantLen-4:])
-	if crc32.Checksum(raw[:wantLen-4], vvr1MapCRC32C) != wantCRC {
-		return nil, errors.New("vibedb: corrupt VVR1 docID map CRC32C")
-	}
-	out := make([]uint64, n)
-	off := 12
-	for i := range n {
-		out[i] = binary.LittleEndian.Uint64(raw[off : off+8])
-		off += 8
-	}
-	return out, nil
+	return indexcodec.DecodeVVR1Map(raw)
 }
 
 func (d *database) hnswCatalogPath() string {

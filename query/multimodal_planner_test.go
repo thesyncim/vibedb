@@ -831,3 +831,29 @@ func TestMultiModalPlannerVVR1ZeroAllocs(t *testing.T) {
 		t.Fatalf("MMPlanVVR1Vamana warm allocs = %.2f, want 0", allocs)
 	}
 }
+
+func mmBetterHit(a, b hybrid.Hit) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	return a.DocID < b.DocID
+}
+
+func mmInsertTopK(dst []hybrid.Hit, k int, item hybrid.Hit) []hybrid.Hit {
+	if k <= 0 {
+		return dst[:0]
+	}
+	if len(dst) == k && !mmBetterHit(item, dst[k-1]) {
+		return dst
+	}
+	pos := len(dst)
+	for pos > 0 && mmBetterHit(item, dst[pos-1]) {
+		pos--
+	}
+	if len(dst) < k {
+		dst = append(dst, hybrid.Hit{})
+	}
+	copy(dst[pos+1:], dst[pos:])
+	dst[pos] = item
+	return dst
+}

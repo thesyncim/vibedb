@@ -2,18 +2,17 @@
 
 package query
 
-type MultiModalStrategy uint8
+import "github.com/thesyncim/vibedb-ext/multimodal"
 
-func (MultiModalStrategy) String() string { return "Disabled" }
+type MultiModalStrategy = multimodal.MultiModalStrategy
+type MultiModalQuerySpec = multimodal.MultiModalQuerySpec
+type MultiModalCostParams = multimodal.MultiModalCostParams
+type MultiModalPlanChoice = multimodal.MultiModalPlanChoice
 
-type MultiModalQuerySpec struct{}
-type MultiModalCostParams struct{}
-type MultiModalPlanChoice struct {
-	Strategy   MultiModalStrategy
-	ChosenCost float64
+func DefaultMultiModalCostParams() MultiModalCostParams {
+	return multimodal.DefaultMultiModalCostParams()
 }
 
-func DefaultMultiModalCostParams() MultiModalCostParams { return MultiModalCostParams{} }
-func PlanMultiModal(_ MultiModalQuerySpec, _ MultiModalCostParams) MultiModalPlanChoice {
-	return MultiModalPlanChoice{}
+func PlanMultiModal(spec MultiModalQuerySpec, params MultiModalCostParams) MultiModalPlanChoice {
+	return multimodal.PlanMultiModal(spec, params)
 }

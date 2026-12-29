@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	ext "github.com/thesyncim/vibedb-ext"
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -18,11 +19,7 @@ type hnswSearchResults struct{}
 type hnswFilterEval struct{}
 type hnswIndexEntry struct{}
 
-type hnswIndexMeta struct {
-	Table      string
-	Name       string
-	ColumnPath string
-}
+type hnswIndexMeta = indexcodec.HNSWIndexMeta
 
 type hnswRegistry struct{}
 

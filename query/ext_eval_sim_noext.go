@@ -8,9 +8,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-type trgmEvalScratch struct{}
-type sparseEvalScratch struct{}
-
 func (r *statementScalar) evalTrgmSimilarityOp(_, _ statementScalarValue) (statementScalarValue, error) {
 	return statementScalarValue{}, errors.New("query: pg_trgm is disabled in noext builds")
 }

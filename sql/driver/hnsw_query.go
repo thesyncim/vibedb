@@ -6,6 +6,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -33,41 +34,11 @@ type vvr1EntryScratch struct {
 }
 
 func hnswRBQNProbe(kLists, ef, searchK int) int {
-	if kLists <= 1 {
-		return kLists
-	}
-	var nprobe int
-	if ef > 0 {
-		nprobe = ef / 2
-		if nprobe < 4 {
-			nprobe = 4
-		}
-	} else {
-		nprobe = max(32, (kLists+3)/4)
-	}
-	if minForK := max(1, (searchK+7)/8); nprobe < minForK {
-		nprobe = minForK
-	}
-	if nprobe > kLists {
-		return kLists
-	}
-	return nprobe
+	return indexcodec.HNSWRBQNProbe(kLists, ef, searchK)
 }
 
 func cmpHNSWSearchResult(a, b hnsw.SearchResult) int {
-	if a.Distance < b.Distance {
-		return -1
-	}
-	if a.Distance > b.Distance {
-		return 1
-	}
-	if a.ID < b.ID {
-		return -1
-	}
-	if a.ID > b.ID {
-		return 1
-	}
-	return 0
+	return indexcodec.CmpHNSWSearchResult(a, b)
 }
 
 // Both search engines keep pointer-free candidate and visited arrays.
