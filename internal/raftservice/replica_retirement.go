@@ -97,14 +97,8 @@ func (owner *Owner) validateProvenReplicaRetirement(request ownerRequest, member
 	}
 	b := state.Binding
 	switch {
-	case b.ClusterID != fence.Group.ClusterID || b.ClusterIncarnation != fence.Group.ClusterIncarnation:
-		return retirementFenceFailure("source snapshot cluster identity differs from fence")
-	case b.TopologyRecoveryEpoch != fence.Group.TopologyRecoveryEpoch:
-		return retirementFenceFailure("source snapshot topology epoch differs from fence")
-	case b.ShardIncarnation != fence.Group.ShardIncarnation || b.GroupID != fence.Group.GroupID:
-		return retirementFenceFailure("source snapshot shard/group identity differs from fence")
-	case b.AllocationGeneration != fence.AllocationGeneration:
-		return retirementFenceFailure("source snapshot allocation differs from fence")
+	case !bindingMatchesGroup(b, fence.Group, fence.AllocationGeneration):
+		return retirementFenceFailure("source snapshot identity/allocation differs from fence")
 	case b.Distribution != string(member.identity.Distribution) || b.Shard != string(member.identity.Shard):
 		return retirementFenceFailure("source snapshot distribution/shard differs from identity")
 	case b.ActivePolicyGeneration > fence.Command.ActivePolicyGeneration:

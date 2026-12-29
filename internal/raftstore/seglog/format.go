@@ -3,7 +3,6 @@ package seglog
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"hash/crc32"
 	"io"
-	"slices"
 )
 
 const (
@@ -202,12 +200,6 @@ func unmarshalSegmentFooter(b []byte) (segmentFooter, error) {
 	return f, nil
 }
 
-func canonicalEventOrder(events []segmentEvent) []segmentEvent {
-	ordered := slices.Clone(events)
-	slices.SortStableFunc(ordered, func(a, b segmentEvent) int { return cmp.Compare(a.GroupID, b.GroupID) })
-	return ordered
-}
-
 func appendUvarint(dst []byte, value uint64) []byte {
 	if value < 0x80 {
 		return append(dst, byte(value))
@@ -220,39 +212,68 @@ func appendUvarint(dst []byte, value uint64) []byte {
 type canonicalCursor struct {
 	data []byte
 	off  int
+	err  error
 }
 
-func (c *canonicalCursor) byte() (byte, error) {
+func (c *canonicalCursor) fail(err error) {
+	if c.err == nil {
+		c.err = err
+	}
+}
+
+func (c *canonicalCursor) byte() byte {
+	if c.err != nil {
+		return 0
+	}
 	if c.off >= len(c.data) {
-		return 0, io.ErrUnexpectedEOF
+		c.fail(io.ErrUnexpectedEOF)
+		return 0
 	}
 	v := c.data[c.off]
 	c.off++
-	return v, nil
+	return v
 }
-func (c *canonicalCursor) take(n int) ([]byte, error) {
+
+func (c *canonicalCursor) take(n int) []byte {
+	if c.err != nil {
+		return nil
+	}
 	if n < 0 || n > len(c.data)-c.off {
-		return nil, io.ErrUnexpectedEOF
+		c.fail(io.ErrUnexpectedEOF)
+		return nil
 	}
 	result := c.data[c.off : c.off+n]
 	c.off += n
-	return result, nil
+	return result
 }
-func (c *canonicalCursor) uvarint() (uint64, error) {
+
+func (c *canonicalCursor) fixed(dst []byte) {
+	if v := c.take(len(dst)); v != nil {
+		copy(dst, v)
+	}
+}
+
+func (c *canonicalCursor) uvarint() uint64 {
+	if c.err != nil {
+		return 0
+	}
 	if c.off >= len(c.data) {
-		return 0, io.ErrUnexpectedEOF
+		c.fail(io.ErrUnexpectedEOF)
+		return 0
 	}
 	if b := c.data[c.off]; b < 0x80 {
 		c.off++
-		return uint64(b), nil
+		return uint64(b)
 	}
 	value, n := binary.Uvarint(c.data[c.off:])
 	if n <= 0 || c.data[c.off+n-1] == 0 {
-		return 0, ErrCorrupt
+		c.fail(ErrCorrupt)
+		return 0
 	}
 	c.off += n
-	return value, nil
+	return value
 }
+
 func (c *canonicalCursor) empty() bool { return c.off == len(c.data) }
 
 func allZero(b []byte) bool {

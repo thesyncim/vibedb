@@ -71,6 +71,19 @@ func (transport *OrdinaryTransport) enableGlobalBytesLocked() {
 	}
 }
 
+func (transport *OrdinaryTransport) finishFramedPublish(
+	peer *ordinaryPeer, storage *pooledFrameBuffer, frame []byte, frameSize, ownedSize int,
+) error {
+	storage.bytes = frame
+	binary.BigEndian.PutUint32(storage.record[:StreamRecordHeaderBytes], uint32(frameSize))
+	if err := transport.publishReservation(peer, storage, frameSize, ownedSize); err != nil {
+		transport.frames.put(storage)
+		return err
+	}
+	peer.notify()
+	return nil
+}
+
 // Send encodes and takes ownership of one ordinary frame during the call. The
 // outbound message and its nested bytes remain borrowed and are not retained.
 func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) error {
@@ -85,8 +98,7 @@ func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) er
 		}
 		return outboundFailure(outbound, err)
 	}
-	wireBytes := plan.frameSize + StreamRecordHeaderBytes
-	if wireBytes > transport.coalesce.MaxBytes {
+	if plan.frameSize+StreamRecordHeaderBytes > transport.coalesce.MaxBytes {
 		return outboundFailure(outbound, ErrFrameTooLarge)
 	}
 	ownedSize, _, _ := framedFrameCapacity(plan.frameSize, transport.frames.retain)
@@ -113,7 +125,6 @@ func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) er
 		transport.frames.put(storage)
 		return outboundFailure(outbound, err)
 	}
-	storage.bytes = frame
 	if len(storage.record) < StreamRecordHeaderBytes+plan.frameSize {
 		transport.unwindReservation(peer, ownedSize)
 		transport.frames.put(storage)
@@ -121,14 +132,9 @@ func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) er
 		transport.cancel(err)
 		return err
 	}
-	binary.BigEndian.PutUint32(
-		storage.record[:StreamRecordHeaderBytes], uint32(plan.frameSize),
-	)
-	if err := transport.publishReservation(peer, storage, plan.frameSize, ownedSize); err != nil {
-		transport.frames.put(storage)
+	if err := transport.finishFramedPublish(peer, storage, frame, plan.frameSize, ownedSize); err != nil {
 		return outboundFailure(outbound, err)
 	}
-	peer.notify()
 	return nil
 }
 
@@ -297,14 +303,7 @@ func (transport *OrdinaryTransport) sendPing(node NodeID, bootIncarnation uint64
 		transport.frames.put(storage)
 		return ErrInvalidTransport
 	}
-	storage.bytes = frame
-	binary.BigEndian.PutUint32(storage.record[:StreamRecordHeaderBytes], uint32(plan.frameSize))
-	if err := transport.publishReservation(peer, storage, plan.frameSize, ownedSize); err != nil {
-		transport.frames.put(storage)
-		return err
-	}
-	peer.notify()
-	return nil
+	return transport.finishFramedPublish(peer, storage, frame, plan.frameSize, ownedSize)
 }
 
 func (transport *OrdinaryTransport) unwindReservation(peer *ordinaryPeer, ownedSize int) {

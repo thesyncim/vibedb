@@ -102,6 +102,27 @@ type TLSOrdinaryDialer struct {
 	HandshakeDeadline DeadlineFunc
 }
 
+func dialAuthenticatedPeer(
+	ctx context.Context,
+	peerTLS *PeerTLS,
+	node NodeID,
+	class TrafficClass,
+	deadline DeadlineFunc,
+	raw net.Conn,
+	dialErr error,
+) (PeerConnection, error) {
+	if dialErr != nil {
+		if raw != nil {
+			_ = raw.Close()
+		}
+		return nil, dialErr
+	}
+	if raw == nil {
+		return nil, ErrInvalidTransport
+	}
+	return peerTLS.Client(ctx, raw, node, class, deadline)
+}
+
 func (dialer TLSOrdinaryDialer) DialOrdinary(
 	ctx context.Context,
 	node NodeID,
@@ -110,18 +131,7 @@ func (dialer TLSOrdinaryDialer) DialOrdinary(
 		return nil, ErrInvalidTransport
 	}
 	raw, err := dialer.Dial(ctx, node)
-	if err != nil {
-		if raw != nil {
-			_ = raw.Close()
-		}
-		return nil, err
-	}
-	if raw == nil {
-		return nil, ErrInvalidTransport
-	}
-	return dialer.TLS.Client(
-		ctx, raw, node, TrafficOrdinary, dialer.HandshakeDeadline,
-	)
+	return dialAuthenticatedPeer(ctx, dialer.TLS, node, TrafficOrdinary, dialer.HandshakeDeadline, raw, err)
 }
 
 // DialOrdinaryEndpoint implements OrdinaryEndpointDialer when the caller
@@ -139,16 +149,7 @@ func (dialer TLSOrdinaryDialer) DialOrdinaryEndpoint(
 		return nil, ErrInvalidTransport
 	}
 	raw, err := dialer.DialEndpoint(ctx, node, endpoint)
-	if err != nil {
-		if raw != nil {
-			_ = raw.Close()
-		}
-		return nil, err
-	}
-	if raw == nil {
-		return nil, ErrInvalidTransport
-	}
-	return dialer.TLS.Client(ctx, raw, node, TrafficOrdinary, dialer.HandshakeDeadline)
+	return dialAuthenticatedPeer(ctx, dialer.TLS, node, TrafficOrdinary, dialer.HandshakeDeadline, raw, err)
 }
 
 // TLSSnapshotStreamOpener authenticates a distinct raw connector as snapshot
@@ -167,18 +168,7 @@ func (opener TLSSnapshotStreamOpener) OpenSnapshot(
 		return nil, ErrInvalidTransport
 	}
 	raw, err := opener.Open(ctx, node)
-	if err != nil {
-		if raw != nil {
-			_ = raw.Close()
-		}
-		return nil, err
-	}
-	if raw == nil {
-		return nil, ErrInvalidTransport
-	}
-	return opener.TLS.Client(
-		ctx, raw, node, TrafficSnapshot, opener.HandshakeDeadline,
-	)
+	return dialAuthenticatedPeer(ctx, opener.TLS, node, TrafficSnapshot, opener.HandshakeDeadline, raw, err)
 }
 
 // InboundHandler receives one owned, fully authenticated, and statically
@@ -264,6 +254,14 @@ func (receiver *OrdinaryReceiver) ServeTLS(
 
 // Serve reads one owned, already authenticated ordinary connection. A clean
 // record-boundary EOF returns nil. Every partial record fails closed.
+func (receiver *OrdinaryReceiver) verifyLiveBinding(connection PeerConnection) error {
+	if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
+		!errors.Is(err, ErrPeerUnauthorized) {
+		return err
+	}
+	return nil
+}
+
 func (receiver *OrdinaryReceiver) Serve(
 	ctx context.Context,
 	connection PeerConnection,
@@ -280,8 +278,7 @@ func (receiver *OrdinaryReceiver) Serve(
 		_ = connection.Close()
 		return ErrInvalidTransport
 	}
-	if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
-		!errors.Is(err, ErrPeerUnauthorized) {
+	if err := receiver.verifyLiveBinding(connection); err != nil {
 		_ = connection.Close()
 		return err
 	}
@@ -323,8 +320,7 @@ func (receiver *OrdinaryReceiver) Serve(
 		// control directory rotates a node's certificate. Revalidate the leaf
 		// binding for every frame so an already-open stream cannot outlive the
 		// committed physical incarnation.
-		if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
-			!errors.Is(err, ErrPeerUnauthorized) {
+		if err := receiver.verifyLiveBinding(connection); err != nil {
 			return err
 		}
 		read, err := io.ReadFull(reader, header[:])
@@ -357,8 +353,7 @@ func (receiver *OrdinaryReceiver) Serve(
 				}
 				return fmt.Errorf("%w: stream record body: %w", ErrInvalidFrame, peekErr)
 			}
-			if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
-				!errors.Is(err, ErrPeerUnauthorized) {
+			if err := receiver.verifyLiveBinding(connection); err != nil {
 				return err
 			}
 			inbound, decodeErr = receiver.registry.decodeInbound(identity, frame, nil, receiver.heartbeats)
@@ -466,20 +461,6 @@ func (pool *frameBufferPool) put(buffer *pooledFrameBuffer) {
 	// the bounded, pointer-free buffer and release any record or queue link.
 	*buffer = pooledFrameBuffer{bytes: memlife.ReuseCap(buffer.bytes, pool.retain)}
 	pool.pool.Put(buffer)
-}
-
-func appendStreamRecord(dst, frame []byte) ([]byte, error) {
-	if len(frame) < FrameHeaderBytes || len(frame) > MaxFrameBytes {
-		return dst, ErrFrameTooLarge
-	}
-	if len(dst) > int(^uint(0)>>1)-StreamRecordHeaderBytes-len(frame) {
-		return dst, ErrFrameTooLarge
-	}
-	start := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
-	binary.BigEndian.PutUint32(dst[start:start+StreamRecordHeaderBytes], uint32(len(frame)))
-	dst = append(dst, frame...)
-	return dst, nil
 }
 
 func writeFull(writer io.Writer, buffer []byte) error {

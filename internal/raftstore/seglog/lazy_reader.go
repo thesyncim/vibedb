@@ -3,8 +3,6 @@ package seglog
 import (
 	"encoding/binary"
 	"io"
-
-	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // sealedRunRef is the only per-segment/group entry routing state retained by
@@ -349,19 +347,7 @@ func (r *LazyRouteReader) RangeInto(run sealedRunRef, lo, hi uint64, dst []Entry
 		if run.First != run.Last || lo != run.First || hi != lo+1 || !validRouteEntry(run.Inline) {
 			return ErrCorrupt
 		}
-		route := run.Inline
-		dst[0] = EntryLocation{
-			SegmentID:  run.SegmentID,
-			Offset:     route.ExtentOffset,
-			Bytes:      route.ExtentBytes,
-			Index:      lo,
-			Term:       route.Term,
-			Type:       pb.EntryType(route.Type),
-			DataOffset: route.DataOffset,
-			DataBytes:  route.DataBytes,
-			BatchID:    route.BatchID,
-			ExtentID:   route.ExtentID,
-		}
+		dst[0] = run.Inline.toEntryLocation(run.SegmentID, lo)
 		return nil
 	}
 	if run.BlockEntries == 0 || lo < routeFirst || hi-1 > routeLast {
@@ -386,19 +372,7 @@ func (r *LazyRouteReader) RangeInto(run sealedRunRef, lo, hi uint64, dst []Entry
 		avail := uint64(len(entries)) - pos
 		take := min(avail, hi-index)
 		for i := uint64(0); i < take; i++ {
-			route := entries[pos+i]
-			dst[out] = EntryLocation{
-				SegmentID:  run.SegmentID,
-				Offset:     route.ExtentOffset,
-				Bytes:      route.ExtentBytes,
-				Index:      index + i,
-				Term:       route.Term,
-				Type:       pb.EntryType(route.Type),
-				DataOffset: route.DataOffset,
-				DataBytes:  route.DataBytes,
-				BatchID:    route.BatchID,
-				ExtentID:   route.ExtentID,
-			}
+			dst[out] = entries[pos+i].toEntryLocation(run.SegmentID, index+i)
 			out++
 		}
 		index += take

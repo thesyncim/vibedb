@@ -216,7 +216,7 @@ func TestEnrollmentControlRoundTripAndRestartReplay(t *testing.T) {
 	go func() { serverDone <- service.Serve(context.Background(), server) }()
 	replayIntent := intent
 	replayIntent.Peer.NodeID = NodeID{} // The wire encoder also accepts the Node alias.
-	replay, err := clientControl.ReplayEnrollment(context.Background(), testNode(2), replayIntent)
+	replay, err := clientControl.EnrollMember(context.Background(), testNode(2), replayIntent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -573,69 +573,5 @@ func TestEnrollmentControlCancellationClosesBlockedResponse(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not close the blocked enrollment stream")
-	}
-}
-
-func TestEnrollmentFanoutReturnsBoundedReplaySuffix(t *testing.T) {
-	group := testGroup(223)
-	domain := TrustDomain{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation}
-	intent := dynamicPeerIntent(&StaticRegistry{trustDomain: domain}, testNode(4), 223, group, 4, sha256.Sum256([]byte("roster")))
-	intent.Peer.Node = intent.Peer.NodeID
-	intent.DirectoryRevision = 1
-	if canonical, canonicalErr := canonicalEnrollmentIntent(intent); canonicalErr != nil {
-		t.Fatalf("fanout intent rejected: %#v err=%v", intent, canonicalErr)
-	} else {
-		intent = canonical
-	}
-	var mu sync.Mutex
-	var calls []NodeID
-	fail := true
-	ack := func(node NodeID) EnrollmentAck {
-		return EnrollmentAck{IntentDigest: intent.Digest, Group: group, MemberID: 4, Node: testNode(4),
-			DirectoryRevision: 2, PeerDirectoryDigest: sha256.Sum256([]byte{byte(node[0]), 1}),
-			RosterDigest: sha256.Sum256([]byte("roster"))}
-	}
-	fanout, err := NewEnrollmentFanout([]EnrollmentFanoutTarget{
-		{Node: testNode(3), Enroll: func(context.Context, EnrollmentIntent) (EnrollmentAck, error) {
-			mu.Lock()
-			calls = append(calls, testNode(3))
-			mu.Unlock()
-			return ack(testNode(3)), nil
-		}},
-		{Node: testNode(1), Enroll: func(context.Context, EnrollmentIntent) (EnrollmentAck, error) {
-			mu.Lock()
-			calls = append(calls, testNode(1))
-			mu.Unlock()
-			return ack(testNode(1)), nil
-		}},
-		{Node: testNode(2), Enroll: func(context.Context, EnrollmentIntent) (EnrollmentAck, error) {
-			mu.Lock()
-			calls = append(calls, testNode(2))
-			mu.Unlock()
-			if fail {
-				return EnrollmentAck{}, errors.New("temporarily unavailable")
-			}
-			return ack(testNode(2)), nil
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := fanout.Enroll(context.Background(), intent)
-	if err == nil || len(result.Acks) != 1 || len(result.Pending) != 2 {
-		t.Fatalf("partial fanout result=%+v err=%v", result, err)
-	}
-	if result.Pending[0] != testNode(2) || result.Pending[1] != testNode(3) {
-		t.Fatalf("pending suffix=%v", result.Pending)
-	}
-	fail = false
-	result, err = fanout.Replay(context.Background(), intent)
-	if err != nil || len(result.Acks) != 3 || len(result.Pending) != 0 {
-		t.Fatalf("replay result=%+v err=%v", result, err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(calls) != 5 {
-		t.Fatalf("fanout calls=%d want 5", len(calls))
 	}
 }

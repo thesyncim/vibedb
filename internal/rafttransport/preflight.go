@@ -171,6 +171,41 @@ func sizeOrdinaryMessage(m *pb.Message) int {
 	return size
 }
 
+func validateOrdinaryHeader(
+	msgType pb.MessageType,
+	from, to, term, logTerm, index, commit uint64,
+	entryCount, contextBytes int,
+) error {
+	if from == 0 || isLocalRaftTarget(from) || to == 0 || isLocalRaftTarget(to) || from == to {
+		return fmt.Errorf("%w: ordinary message has invalid peer identity", ErrInvalidFrame)
+	}
+	switch msgType {
+	case pb.MsgApp, pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp,
+		pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgPreVote, pb.MsgPreVoteResp,
+		pb.MsgTimeoutNow:
+	default:
+		return fmt.Errorf("%w: ordinary message type %s", ErrUnsupportedFrame, msgType)
+	}
+	if term == 0 || term == math.MaxUint64 ||
+		index == math.MaxUint64 || logTerm == math.MaxUint64 || commit == math.MaxUint64 {
+		return fmt.Errorf("%w: ordinary message has invalid Raft term or terminal index", ErrInvalidFrame)
+	}
+	if entryCount != 0 && msgType != pb.MsgApp {
+		return fmt.Errorf("%w: non-append ordinary message carries entries", ErrInvalidFrame)
+	}
+	switch msgType {
+	case pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgVote, pb.MsgPreVote:
+		if contextBytes > raftmodel.MaxReadContextBytes {
+			return fmt.Errorf("%w: Raft context exceeds bound", ErrFrameTooLarge)
+		}
+	default:
+		if contextBytes != 0 {
+			return fmt.Errorf("%w: ordinary message has unexpected context", ErrInvalidFrame)
+		}
+	}
+	return nil
+}
+
 // validateAndMeasureOrdinaryMessage enforces the exact same semantic and size
 // invariants as raftmember.MeasureOrdinaryMessage without protobuf reflection
 // sizing overhead.
@@ -188,25 +223,10 @@ func validateAndMeasureOrdinaryMessage(message *pb.Message) (int, error) {
 	if len(message.ProtoReflect().GetUnknown()) != 0 {
 		return 0, fmt.Errorf("%w: ordinary message has unknown protobuf fields", ErrInvalidFrame)
 	}
-	from := message.GetFrom()
-	to := message.GetTo()
-	if from == 0 || isLocalRaftTarget(from) || to == 0 || isLocalRaftTarget(to) || from == to {
-		return 0, fmt.Errorf("%w: ordinary message has invalid peer identity", ErrInvalidFrame)
-	}
-	switch msgType {
-	case pb.MsgApp, pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp,
-		pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgPreVote, pb.MsgPreVoteResp,
-		pb.MsgTimeoutNow:
-	default:
-		return 0, fmt.Errorf("%w: ordinary message type %s", ErrUnsupportedFrame, msgType)
-	}
-	term := message.GetTerm()
-	index := message.GetIndex()
-	logTerm := message.GetLogTerm()
-	commit := message.GetCommit()
-	if term == 0 || term == math.MaxUint64 ||
-		index == math.MaxUint64 || logTerm == math.MaxUint64 || commit == math.MaxUint64 {
-		return 0, fmt.Errorf("%w: ordinary message has invalid Raft term or terminal index", ErrInvalidFrame)
+	from, to := message.GetFrom(), message.GetTo()
+	term, index, logTerm, commit := message.GetTerm(), message.GetIndex(), message.GetLogTerm(), message.GetCommit()
+	if err := validateOrdinaryHeader(msgType, from, to, term, logTerm, index, commit, len(message.Entries), len(message.Context)); err != nil {
+		return 0, err
 	}
 	if msgType == pb.MsgTimeoutNow &&
 		(message.Type == nil || message.From == nil || message.To == nil || message.Term == nil ||
@@ -219,40 +239,7 @@ func validateAndMeasureOrdinaryMessage(message *pb.Message) (int, error) {
 	if len(message.Entries) > raftmodel.MaxMessageEntries {
 		return 0, fmt.Errorf("%w: too many Raft entries", ErrFrameTooLarge)
 	}
-	if len(message.Entries) != 0 && msgType != pb.MsgApp {
-		return 0, fmt.Errorf("%w: non-append ordinary message carries entries", ErrInvalidFrame)
-	}
-	contextBytes := len(message.Context)
-	switch msgType {
-	case pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgVote, pb.MsgPreVote:
-		if contextBytes > raftmodel.MaxReadContextBytes {
-			return 0, fmt.Errorf("%w: Raft context exceeds bound", ErrFrameTooLarge)
-		}
-	default:
-		if contextBytes != 0 {
-			return 0, fmt.Errorf("%w: ordinary message has unexpected context", ErrInvalidFrame)
-		}
-	}
 
-	size := 0
-	if message.Type != nil {
-		size += 1 + protowire.SizeVarint(uint64(int64(int32(*message.Type))))
-	}
-	if message.To != nil {
-		size += 1 + protowire.SizeVarint(*message.To)
-	}
-	if message.From != nil {
-		size += 1 + protowire.SizeVarint(*message.From)
-	}
-	if message.Term != nil {
-		size += 1 + protowire.SizeVarint(*message.Term)
-	}
-	if message.LogTerm != nil {
-		size += 1 + protowire.SizeVarint(*message.LogTerm)
-	}
-	if message.Index != nil {
-		size += 1 + protowire.SizeVarint(*message.Index)
-	}
 	payloadBytes := int64(0)
 	previousIndex := index
 	previousTerm := logTerm
@@ -278,21 +265,8 @@ func validateAndMeasureOrdinaryMessage(message *pb.Message) (int, error) {
 		payloadBytes += dataBytes
 		previousIndex = entryIndex
 		previousTerm = entryTerm
-		es := sizeOrdinaryEntry(entry)
-		size += 1 + protowire.SizeVarint(uint64(es)) + es
 	}
-	if message.Commit != nil {
-		size += 1 + protowire.SizeVarint(*message.Commit)
-	}
-	if message.Reject != nil {
-		size += 2
-	}
-	if message.RejectHint != nil {
-		size += 1 + protowire.SizeVarint(*message.RejectHint)
-	}
-	if message.Context != nil {
-		size += 1 + protowire.SizeVarint(uint64(contextBytes)) + contextBytes
-	}
+	size := sizeOrdinaryMessage(message)
 	if size < 0 || size > raftmodel.MaxInboundMessageBytes {
 		return 0, fmt.Errorf("%w: encoded Raft message exceeds bound", ErrFrameTooLarge)
 	}
@@ -536,29 +510,8 @@ func decodeCanonicalOrdinaryMessage(
 	if fromVal != expectedFrom || toVal != expectedTo {
 		return nil, fmt.Errorf("%w: outer and protobuf member IDs differ", ErrInvalidFrame)
 	}
-	if fromVal == 0 || isLocalRaftTarget(fromVal) || toVal == 0 || isLocalRaftTarget(toVal) || fromVal == toVal {
-		return nil, fmt.Errorf("%w: ordinary message has invalid peer identity", ErrInvalidFrame)
-	}
-	switch msgType {
-	case pb.MsgApp, pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp,
-		pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgPreVote, pb.MsgPreVoteResp,
-		pb.MsgTimeoutNow:
-	default:
-		return nil, fmt.Errorf("%w: ordinary message type %s", ErrUnsupportedFrame, msgType)
-	}
-	if termVal == 0 || termVal == math.MaxUint64 ||
-		indexVal == math.MaxUint64 || logTermVal == math.MaxUint64 || commitVal == math.MaxUint64 {
-		return nil, fmt.Errorf("%w: ordinary message has invalid Raft term or terminal index", ErrInvalidFrame)
-	}
-	if entryCount != 0 && msgType != pb.MsgApp {
-		return nil, fmt.Errorf("%w: non-append ordinary message carries entries", ErrInvalidFrame)
-	}
-	if len(rawContext) != 0 {
-		switch msgType {
-		case pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgVote, pb.MsgPreVote:
-		default:
-			return nil, fmt.Errorf("%w: ordinary message has unexpected context", ErrInvalidFrame)
-		}
+	if err := validateOrdinaryHeader(msgType, fromVal, toVal, termVal, logTermVal, indexVal, commitVal, entryCount, len(rawContext)); err != nil {
+		return nil, err
 	}
 
 	var (
@@ -748,114 +701,6 @@ func decodeCanonicalOrdinaryMessage(
 		msg.Entries = entryPtrs
 	}
 	return msg, nil
-}
-
-// preflightOrdinaryPayload rejects hostile and noncanonical protobuf graph
-// shapes without allocating message, entry, snapshot, response, or
-// unknown-field objects. Together with proto.Unmarshal (DiscardUnknown: false)
-// and MeasureOrdinaryMessage, it proves exact canonical deterministic proto2
-// wire encoding for pb.Message and pb.Entry without a second marshal pass.
-func preflightOrdinaryPayload(payload []byte) error {
-	var seen uint16
-	var lastNumber protowire.Number
-	var messageType uint64
-	var term uint64
-	entryCount := 0
-	payloadBytes := int64(0)
-	for len(payload) != 0 {
-		number, wireType, tagBytes, err := consumeCanonicalTag(payload)
-		if err != nil {
-			return err
-		}
-		payload = payload[tagBytes:]
-		if number == 9 || number == 13 || number == 14 {
-			return fmt.Errorf("%w: snapshot, local vote, or recursive response field", ErrUnsupportedFrame)
-		}
-		if number < 1 || number > 14 {
-			return fmt.Errorf("%w: unknown protobuf field %d", ErrInvalidFrame, number)
-		}
-		if number == 7 {
-			if number < lastNumber {
-				return fmt.Errorf("%w: noncanonical protobuf field order", ErrInvalidFrame)
-			}
-		} else {
-			bit := uint16(1) << number
-			if seen&bit != 0 {
-				return fmt.Errorf("%w: duplicate protobuf field %d", ErrInvalidFrame, number)
-			}
-			if number <= lastNumber {
-				return fmt.Errorf("%w: noncanonical protobuf field order", ErrInvalidFrame)
-			}
-			seen |= bit
-		}
-		lastNumber = number
-
-		switch number {
-		case 1, 2, 3, 4, 5, 6, 8, 10, 11:
-			if wireType != protowire.VarintType {
-				return wrongWireType(number, wireType)
-			}
-			value, consumed, err := consumeCanonicalVarint(payload)
-			if err != nil {
-				return err
-			}
-			if number == 1 {
-				if uint64(int64(int32(value))) != value {
-					return fmt.Errorf("%w: noncanonical enum varint", ErrInvalidFrame)
-				}
-				messageType = value
-			}
-			if number == 10 && value > 1 {
-				return fmt.Errorf("%w: non-boolean reject field", ErrInvalidFrame)
-			}
-			if number == 4 {
-				term = value
-			}
-			payload = payload[consumed:]
-		case 7:
-			if wireType != protowire.BytesType {
-				return wrongWireType(number, wireType)
-			}
-			entryBytes, consumed, err := consumeCanonicalBytes(payload)
-			if err != nil {
-				return err
-			}
-			entryCount++
-			if entryCount > raftmodel.MaxMessageEntries {
-				return fmt.Errorf("%w: too many Raft entries", ErrFrameTooLarge)
-			}
-			dataBytes, err := preflightEntry(entryBytes)
-			if err != nil {
-				return err
-			}
-			if dataBytes > raftmodel.MaxPendingInputBytes-payloadBytes {
-				return fmt.Errorf("%w: aggregate entry data", ErrFrameTooLarge)
-			}
-			payloadBytes += dataBytes
-			payload = payload[consumed:]
-		case 12:
-			if wireType != protowire.BytesType {
-				return wrongWireType(number, wireType)
-			}
-			context, consumed, err := consumeCanonicalBytes(payload)
-			if err != nil {
-				return err
-			}
-			if len(context) > raftmodel.MaxReadContextBytes {
-				return fmt.Errorf("%w: Raft context bytes", ErrFrameTooLarge)
-			}
-			payload = payload[consumed:]
-		default:
-			return fmt.Errorf("%w: unsupported protobuf field %d", ErrInvalidFrame, number)
-		}
-	}
-	if messageType == uint64(pb.MsgTimeoutNow) {
-		const timeoutNowFields = uint16(1<<1 | 1<<2 | 1<<3 | 1<<4)
-		if seen != timeoutNowFields || term == 0 || entryCount != 0 {
-			return fmt.Errorf("%w: malformed leader-transfer payload", ErrInvalidFrame)
-		}
-	}
-	return nil
 }
 
 func preflightEntry(payload []byte) (int64, error) {

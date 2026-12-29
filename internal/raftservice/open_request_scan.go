@@ -40,17 +40,21 @@ type OpenRequestScanResult struct {
 	State    ServingState
 }
 
-// openRequestScanResponseCharge covers the detached entries and the encoded
-// response frame for the requested page.
-func openRequestScanResponseCharge(limit int) (int64, bool) {
-	if limit <= 0 || limit > replicatedstate.MaxOpenRequestScanRows {
+func scanResponseCharge(limit, maxRows, rowBytes, header int) (int64, bool) {
+	if limit <= 0 || limit > maxRows {
 		return 0, false
 	}
-	encoded, ok := pointReadResponseCharge(limit*requestledger.OpenRequestBytes + 128)
+	encoded, ok := pointReadResponseCharge(limit*rowBytes + header)
 	if !ok {
 		return 0, false
 	}
-	return encoded + int64(limit)*int64(requestledger.OpenRequestBytes), true
+	return encoded + int64(limit)*int64(rowBytes), true
+}
+
+// openRequestScanResponseCharge covers the detached entries and the encoded
+// response frame for the requested page.
+func openRequestScanResponseCharge(limit int) (int64, bool) {
+	return scanResponseCharge(limit, replicatedstate.MaxOpenRequestScanRows, requestledger.OpenRequestBytes, 128)
 }
 
 // ScanOpenRequests serves one bounded page of the ledger group's open-request
@@ -107,9 +111,7 @@ func (owners *ExecutionOwners) ScanOpenRequests(
 	ctx context.Context,
 	request OpenRequestScanRequest,
 ) (OpenRequestScanResult, RequestLedgerReadLease, error) {
-	owner, err := owners.owner(request.Fence.Group)
-	if err != nil {
-		return OpenRequestScanResult{}, nil, err
-	}
-	return owner.ScanOpenRequests(ctx, request)
+	return routeLease(owners, request.Fence.Group, func(owner *Owner) (OpenRequestScanResult, RequestLedgerReadLease, error) {
+		return owner.ScanOpenRequests(ctx, request)
+	})
 }

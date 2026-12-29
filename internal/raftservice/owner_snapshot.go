@@ -51,6 +51,41 @@ func (owner *Owner) handleRemoveExecutionGroup(
 	})
 }
 
+func bindingMatchesGroup(b replicatedstate.Binding, group raftmember.GroupKey, alloc uint64) bool {
+	return b.ClusterID == group.ClusterID &&
+		b.ClusterIncarnation == group.ClusterIncarnation &&
+		b.TopologyRecoveryEpoch == group.TopologyRecoveryEpoch &&
+		b.ShardIncarnation == group.ShardIncarnation &&
+		b.GroupID == group.GroupID &&
+		b.AllocationGeneration == alloc
+}
+
+func bindingMatchesCommand(b replicatedstate.Binding, cmd CommandFence) bool {
+	return b.ActivePolicyGeneration == cmd.ActivePolicyGeneration &&
+		b.ProtectionEpoch == cmd.ProtectionEpoch &&
+		b.OwnershipEpoch == cmd.OwnershipEpoch &&
+		b.RoutingVersion == cmd.RoutingVersion &&
+		b.RouteGeneration == cmd.RouteGeneration
+}
+
+func bindingPositiveEpochs(b replicatedstate.Binding) bool {
+	return b.ActivePolicyGeneration != 0 && b.ProtectionEpoch != 0 &&
+		b.OwnershipEpoch != 0 && b.SchemaGeneration != 0 &&
+		b.RoutingVersion != 0 && b.RouteGeneration != 0
+}
+
+func (owner *Owner) deleteGroupKey(group raftmember.GroupKey) {
+	for index, key := range owner.groups {
+		if key != group {
+			continue
+		}
+		copy(owner.groups[index:], owner.groups[index+1:])
+		owner.groups[len(owner.groups)-1] = raftmember.GroupKey{}
+		owner.groups = owner.groups[:len(owner.groups)-1]
+		break
+	}
+}
+
 func (owner *Owner) quiesceSchemaGeneration(request ownerRequest) error {
 	member, found := owner.members.get(request.group)
 	committedAuthority := request.fence == (ServingFence{})
@@ -61,18 +96,9 @@ func (owner *Owner) quiesceSchemaGeneration(request ownerRequest) error {
 	transition, openErr := replicatedstate.OpenSchemaTransition(request.data)
 	from := transition.From
 	committedIdentity := member.identity.Group == request.group &&
-		[16]byte(from.ClusterID) == request.group.ClusterID &&
-		[16]byte(from.ClusterIncarnation) == request.group.ClusterIncarnation &&
-		from.TopologyRecoveryEpoch == request.group.TopologyRecoveryEpoch &&
-		[16]byte(from.ShardIncarnation) == request.group.ShardIncarnation &&
-		[16]byte(from.GroupID) == request.group.GroupID &&
-		from.AllocationGeneration == member.identity.AllocationGeneration &&
-		from.ActivePolicyGeneration == member.command.ActivePolicyGeneration &&
-		from.ProtectionEpoch == member.command.ProtectionEpoch &&
-		from.OwnershipEpoch == member.command.OwnershipEpoch &&
+		bindingMatchesGroup(from, request.group, member.identity.AllocationGeneration) &&
+		bindingMatchesCommand(from, member.command) &&
 		from.SchemaGeneration == member.command.SchemaGeneration &&
-		from.RoutingVersion == member.command.RoutingVersion &&
-		from.RouteGeneration == member.command.RouteGeneration &&
 		transition.FromManifest == member.command.RelationManifestDigest
 	applied, committed, err := owner.host.ObserveSchemaTransition(request.group, request.data)
 	if openErr != nil || err != nil || !committed || applied == 0 ||
@@ -116,18 +142,9 @@ func (owner *Owner) fenceCommittedSchemaGeneration(request ownerRequest) error {
 	// new generation needs no source fence, and requiring To == Current+1 would
 	// otherwise leave the durable coordinator retrying a completed transition.
 	if openErr == nil && member.identity.Group == request.group &&
-		[16]byte(transition.From.ClusterID) == request.group.ClusterID &&
-		[16]byte(transition.From.ClusterIncarnation) == request.group.ClusterIncarnation &&
-		transition.From.TopologyRecoveryEpoch == request.group.TopologyRecoveryEpoch &&
-		[16]byte(transition.From.ShardIncarnation) == request.group.ShardIncarnation &&
-		[16]byte(transition.From.GroupID) == request.group.GroupID &&
-		transition.From.AllocationGeneration == member.identity.AllocationGeneration &&
+		bindingMatchesGroup(transition.From, request.group, member.identity.AllocationGeneration) &&
 		transition.ExpectedReplicaSetVersion == member.command.ReplicaSetVersion &&
-		transition.From.ActivePolicyGeneration == member.command.ActivePolicyGeneration &&
-		transition.From.ProtectionEpoch == member.command.ProtectionEpoch &&
-		transition.From.OwnershipEpoch == member.command.OwnershipEpoch &&
-		transition.From.RoutingVersion == member.command.RoutingVersion &&
-		transition.From.RouteGeneration == member.command.RouteGeneration &&
+		bindingMatchesCommand(transition.From, member.command) &&
 		transition.ToSchemaGeneration == member.command.SchemaGeneration &&
 		transition.ToManifest == member.command.RelationManifestDigest {
 		return nil
@@ -204,23 +221,13 @@ func validExecutionGroup(group ExecutionGroup) bool {
 // abandon its context; returning outcome-unknown here could leak an adopted
 // Runtime whose ownership the caller still believes it retains.
 func (owner *Owner) installExecutionGroup(group ExecutionGroup, pointReadSlot *pointReadViewSlot, change func(func(func()) error) error) error {
-	if owner == nil || change == nil || !validExecutionGroup(group) {
+	if owner == nil || change == nil || !validExecutionGroup(group) || pointReadSlot == nil {
 		return ErrInvalidOwner
 	}
-	if pointReadSlot == nil {
-		return ErrInvalidOwner
-	}
-	reply := owner.acquireReplySlot()
-	if err := owner.publish(ownerRequest{
+	return owner.enqueueDefinite(context.Background(), ownerRequest{
 		kind: requestInstallExecutionGroup, group: group.Identity.Group,
-		install: group, pointReadSlot: pointReadSlot, registryChange: change, reply: reply,
-	}); err != nil {
-		owner.releaseReplySlot(reply)
-		return err
-	}
-	result := reply.recv()
-	owner.releaseReplySlot(reply)
-	return result.err
+		install: group, pointReadSlot: pointReadSlot, registryChange: change,
+	})
 }
 
 func (owner *Owner) installExecutionGroupNow(group ExecutionGroup, pointReadSlot *pointReadViewSlot, publish func()) error {
@@ -249,17 +256,10 @@ func (owner *Owner) removeExecutionGroup(identity raftmember.RuntimeIdentity, ch
 	if owner == nil || group == (raftmember.GroupKey{}) || change == nil {
 		return ErrInvalidOwner
 	}
-	reply := owner.acquireReplySlot()
-	if err := owner.publish(ownerRequest{
+	return owner.enqueueDefinite(context.Background(), ownerRequest{
 		kind: requestRemoveExecutionGroup, group: group,
-		install: ExecutionGroup{Identity: identity}, registryChange: change, reply: reply,
-	}); err != nil {
-		owner.releaseReplySlot(reply)
-		return err
-	}
-	result := reply.recv()
-	owner.releaseReplySlot(reply)
-	return result.err
+		install: ExecutionGroup{Identity: identity}, registryChange: change,
+	})
 }
 
 func (owner *Owner) removeExecutionGroupNow(
@@ -287,81 +287,29 @@ func (owner *Owner) removeExecutionGroupNow(
 	withdraw()
 	owner.resetClosedTimestamp(group, &member)
 	owner.members.delete(group)
-	for index, key := range owner.groups {
-		if key == group {
-			copy(owner.groups[index:], owner.groups[index+1:])
-			owner.groups[len(owner.groups)-1] = raftmember.GroupKey{}
-			owner.groups = owner.groups[:len(owner.groups)-1]
-			break
-		}
-	}
+	owner.deleteGroupKey(group)
 	return nil
 }
 
-func (owner *Owner) syncCommandFenceFromState(
-	group raftmember.GroupKey,
-	observation ReplicaObservation,
-) error {
-	member, found := owner.members.get(group)
-	if !found {
-		return multiraft.ErrGroupNotFound
-	}
-	binding := observation.State.Binding
-	if binding.ClusterID != group.ClusterID || binding.ClusterIncarnation != group.ClusterIncarnation ||
-		binding.TopologyRecoveryEpoch != group.TopologyRecoveryEpoch ||
-		binding.ShardIncarnation != group.ShardIncarnation || binding.GroupID != group.GroupID ||
-		binding.AllocationGeneration != member.identity.AllocationGeneration ||
-		observation.Publication.ReplicaSetVersion == 0 ||
-		observation.State.ReplicaSetVersion != observation.Publication.ReplicaSetVersion ||
-		binding.ActivePolicyGeneration == 0 || binding.ProtectionEpoch == 0 ||
-		binding.OwnershipEpoch == 0 || binding.SchemaGeneration == 0 ||
-		binding.RoutingVersion == 0 || binding.RouteGeneration == 0 {
-		return ErrServingFence
-	}
-	nextCommand := member.command
-	nextCommand.ReplicaSetVersion = observation.Publication.ReplicaSetVersion
-	nextCommand.ActivePolicyGeneration = binding.ActivePolicyGeneration
-	nextCommand.ProtectionEpoch = binding.ProtectionEpoch
-	nextCommand.OwnershipEpoch = binding.OwnershipEpoch
-	nextCommand.SchemaGeneration = binding.SchemaGeneration
-	nextCommand.RoutingVersion = binding.RoutingVersion
-	nextCommand.RouteGeneration = binding.RouteGeneration
-	logicalMoved := nextCommand.OwnershipEpoch != member.command.OwnershipEpoch ||
-		nextCommand.RoutingVersion != member.command.RoutingVersion ||
-		nextCommand.RouteGeneration != member.command.RouteGeneration
-	if nextCommand != member.command {
-		owner.revokeServingFencePermit(group)
-	}
-	if member.state == memberProposalQuiesced && logicalMoved {
-		member.state = memberServing
-	}
-	member.command = nextCommand
-	owner.storeOwnerMember(group, member)
-	return nil
-}
-
-func (owner *Owner) syncCommandFenceFromSnapshot(
+func (owner *Owner) syncCommandFenceFromBinding(
 	group raftmember.GroupKey,
 	publication raftmodel.Publication,
-	fence replicatedstate.SnapshotFence,
+	replicaSetVersion uint64,
+	binding replicatedstate.Binding,
+	manifest [32]byte,
+	checkManifest bool,
 ) error {
 	member, found := owner.members.get(group)
 	if !found {
 		return multiraft.ErrGroupNotFound
 	}
-	binding := fence.Binding
-	if binding.ClusterID != group.ClusterID || binding.ClusterIncarnation != group.ClusterIncarnation ||
-		binding.TopologyRecoveryEpoch != group.TopologyRecoveryEpoch ||
-		binding.ShardIncarnation != group.ShardIncarnation || binding.GroupID != group.GroupID ||
-		binding.AllocationGeneration != member.identity.AllocationGeneration ||
+	if !bindingMatchesGroup(binding, group, member.identity.AllocationGeneration) ||
 		publication.ReplicaSetVersion == 0 ||
-		fence.ReplicaSetVersion != publication.ReplicaSetVersion ||
-		fence.RelationManifestDigest == ([32]byte{}) ||
-		fence.RelationManifestDigest != member.identity.RelationManifestDigest ||
-		fence.RelationManifestDigest != member.command.RelationManifestDigest ||
-		binding.ActivePolicyGeneration == 0 || binding.ProtectionEpoch == 0 ||
-		binding.OwnershipEpoch == 0 || binding.SchemaGeneration == 0 ||
-		binding.RoutingVersion == 0 || binding.RouteGeneration == 0 {
+		replicaSetVersion != publication.ReplicaSetVersion ||
+		(checkManifest && (manifest == ([32]byte{}) ||
+			manifest != member.identity.RelationManifestDigest ||
+			manifest != member.command.RelationManifestDigest)) ||
+		!bindingPositiveEpochs(binding) {
 		return ErrServingFence
 	}
 	nextCommand := member.command
@@ -386,31 +334,39 @@ func (owner *Owner) syncCommandFenceFromSnapshot(
 	return nil
 }
 
+func (owner *Owner) syncCommandFenceFromState(
+	group raftmember.GroupKey,
+	observation ReplicaObservation,
+) error {
+	return owner.syncCommandFenceFromBinding(
+		group, observation.Publication, observation.State.ReplicaSetVersion,
+		observation.State.Binding, [32]byte{}, false,
+	)
+}
+
+func (owner *Owner) syncCommandFenceFromSnapshot(
+	group raftmember.GroupKey,
+	publication raftmodel.Publication,
+	fence replicatedstate.SnapshotFence,
+) error {
+	return owner.syncCommandFenceFromBinding(
+		group, publication, fence.ReplicaSetVersion,
+		fence.Binding, fence.RelationManifestDigest, true,
+	)
+}
+
 // sharedReadBarrierFor returns the group's pending barrier context when a new
 // read may join it: pre-issue admission, same generation/term, and still pending. A
 // completed or superseded barrier is dropped lazily so a later read issues a
 // fresh round instead of joining a dead one.
 
 func (owner *Owner) applySchemaTransition(fence ServingFence, command []byte) error {
-	member, found := owner.members.get(fence.Group)
-	if !found || !servingFenceMatchesIdentity(fence, member) {
-		return ErrServingFence
-	}
 	transition, err := replicatedstate.OpenSchemaTransition(command)
 	if err != nil || !schemaTransitionMatchesFence(transition, fence) {
 		return errors.Join(err, ErrServingFence)
 	}
-	publication, err := owner.host.Publication(fence.Group)
-	if err != nil || publication.ReplicaSetVersion != transition.ExpectedReplicaSetVersion {
-		return errors.Join(err, ErrServingFence)
-	}
-	status, err := owner.host.Status(fence.Group)
-	if err != nil {
+	if _, _, _, err := owner.verifyTransitionLeader(fence, transition.ExpectedReplicaSetVersion); err != nil {
 		return err
-	}
-	if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
-		status.Term != fence.Term {
-		return &NotLeaderError{Status: status}
 	}
 	return owner.host.EnqueueProposal(fence.Group, command)
 }
@@ -420,20 +376,11 @@ func schemaTransitionMatchesFence(
 	fence ServingFence,
 ) bool {
 	from := transition.From
-	return from.ClusterID == fence.Group.ClusterID &&
-		from.ClusterIncarnation == fence.Group.ClusterIncarnation &&
-		from.TopologyRecoveryEpoch == fence.Group.TopologyRecoveryEpoch &&
-		from.ShardIncarnation == fence.Group.ShardIncarnation &&
-		from.GroupID == fence.Group.GroupID &&
-		from.AllocationGeneration == fence.AllocationGeneration &&
+	return bindingMatchesGroup(from, fence.Group, fence.AllocationGeneration) &&
 		transition.ExpectedReplicaSetVersion == fence.Command.ReplicaSetVersion &&
-		from.ActivePolicyGeneration == fence.Command.ActivePolicyGeneration &&
-		from.ProtectionEpoch == fence.Command.ProtectionEpoch &&
-		from.OwnershipEpoch == fence.Command.OwnershipEpoch &&
+		bindingMatchesCommand(from, fence.Command) &&
 		from.SchemaGeneration == fence.Command.SchemaGeneration &&
-		transition.FromManifest == fence.Command.RelationManifestDigest &&
-		from.RoutingVersion == fence.Command.RoutingVersion &&
-		from.RouteGeneration == fence.Command.RouteGeneration
+		transition.FromManifest == fence.Command.RelationManifestDigest
 }
 
 func (owner *Owner) validateReplicaRetirement(request ownerRequest) error {
@@ -496,14 +443,7 @@ func (owner *Owner) retireReplica(request ownerRequest) error {
 	}
 	owner.resetClosedTimestamp(request.group, &member)
 	owner.members.delete(request.group)
-	for index, group := range owner.groups {
-		if group != request.group {
-			continue
-		}
-		copy(owner.groups[index:], owner.groups[index+1:])
-		owner.groups = owner.groups[:len(owner.groups)-1]
-		break
-	}
+	owner.deleteGroupKey(request.group)
 	return nil
 }
 
@@ -513,18 +453,9 @@ func retirementStateMatches(
 	sourceMember, targetMember uint64,
 ) bool {
 	binding := state.Binding
-	if binding.ClusterID != fence.Group.ClusterID ||
-		binding.ClusterIncarnation != fence.Group.ClusterIncarnation ||
-		binding.TopologyRecoveryEpoch != fence.Group.TopologyRecoveryEpoch ||
-		binding.ShardIncarnation != fence.Group.ShardIncarnation ||
-		binding.GroupID != fence.Group.GroupID ||
-		binding.AllocationGeneration != fence.AllocationGeneration ||
-		binding.ActivePolicyGeneration != fence.Command.ActivePolicyGeneration ||
-		binding.ProtectionEpoch != fence.Command.ProtectionEpoch ||
-		binding.OwnershipEpoch != fence.Command.OwnershipEpoch ||
+	if !bindingMatchesGroup(binding, fence.Group, fence.AllocationGeneration) ||
+		!bindingMatchesCommand(binding, fence.Command) ||
 		binding.SchemaGeneration != fence.Command.SchemaGeneration ||
-		binding.RoutingVersion != fence.Command.RoutingVersion ||
-		binding.RouteGeneration != fence.Command.RouteGeneration ||
 		state.ReplicaSetVersion != fence.Command.ReplicaSetVersion ||
 		len(state.ConfState.GetVotersOutgoing()) != 0 ||
 		len(state.ConfState.GetLearnersNext()) != 0 || state.ConfState.GetAutoLeave() {
@@ -538,38 +469,38 @@ type publishedLogicalEpochs interface {
 	PublishedLogicalEpochs(raftmember.GroupKey) (policy, protection, ownership, schema, routing, generation uint64, ok bool)
 }
 
-func (owner *Owner) dataEpochsMatchApplied(group raftmember.GroupKey, command replication.CommandView) bool {
+func (owner *Owner) appliedEpochsMatch(group raftmember.GroupKey, cmd CommandFence) (matched, published bool) {
 	source, ok := owner.host.(publishedLogicalEpochs)
 	if !ok {
-		return true
+		return true, false
 	}
-	policy, protection, ownership, schema, routing, generation, published := source.PublishedLogicalEpochs(group)
-	if !published {
-		return true
+	policy, protection, ownership, schema, routing, generation, ok := source.PublishedLogicalEpochs(group)
+	if !ok {
+		return true, false
 	}
-	return command.ActivePolicyGeneration == policy &&
-		command.ProtectionEpoch == protection &&
-		command.OwnershipEpoch == ownership &&
-		command.SchemaGeneration == schema &&
-		command.RoutingVersion == routing &&
-		command.RouteGeneration == generation
+	return cmd.ActivePolicyGeneration == policy &&
+		cmd.ProtectionEpoch == protection &&
+		cmd.OwnershipEpoch == ownership &&
+		cmd.SchemaGeneration == schema &&
+		cmd.RoutingVersion == routing &&
+		cmd.RouteGeneration == generation, true
+}
+
+func (owner *Owner) dataEpochsMatchApplied(group raftmember.GroupKey, command replication.CommandView) bool {
+	matched, _ := owner.appliedEpochsMatch(group, CommandFence{
+		ActivePolicyGeneration: command.ActivePolicyGeneration,
+		ProtectionEpoch:        command.ProtectionEpoch,
+		OwnershipEpoch:         command.OwnershipEpoch,
+		SchemaGeneration:       command.SchemaGeneration,
+		RoutingVersion:         command.RoutingVersion,
+		RouteGeneration:        command.RouteGeneration,
+	})
+	return matched
 }
 
 func (owner *Owner) memberEpochsLagApplied(group raftmember.GroupKey, command CommandFence) bool {
-	source, ok := owner.host.(publishedLogicalEpochs)
-	if !ok {
-		return false
-	}
-	policy, protection, ownership, schema, routing, generation, published := source.PublishedLogicalEpochs(group)
-	if !published {
-		return false
-	}
-	return command.ActivePolicyGeneration != policy ||
-		command.ProtectionEpoch != protection ||
-		command.OwnershipEpoch != ownership ||
-		command.SchemaGeneration != schema ||
-		command.RoutingVersion != routing ||
-		command.RouteGeneration != generation
+	matched, published := owner.appliedEpochsMatch(group, command)
+	return published && !matched
 }
 
 func commandMatchesFence(command replication.CommandView, fence ServingFence) bool {
@@ -588,6 +519,30 @@ func commandMatchesFence(command replication.CommandView, fence ServingFence) bo
 		command.RouteGeneration == fence.Command.RouteGeneration
 }
 
+func (owner *Owner) enqueueSchemaCommand(
+	ctx context.Context,
+	kind requestKind,
+	group raftmember.GroupKey,
+	fence ServingFence,
+	command []byte,
+	definite bool,
+) (ownerReply, error) {
+	if owner == nil || ctx == nil || len(command) == 0 ||
+		len(command) > replicatedstate.MaxSchemaTransitionBytes ||
+		(fence == (ServingFence{}) && group == (raftmember.GroupKey{})) {
+		return ownerReply{}, ErrInvalidOwner
+	}
+	owned := append([]byte(nil), command...)
+	req := ownerRequest{
+		kind: kind, group: group, fence: fence,
+		data: owned, bytes: int64(len(owned)),
+	}
+	if definite {
+		return ownerReply{}, owner.enqueueDefinite(ctx, req)
+	}
+	return owner.enqueue(ctx, req)
+}
+
 // ObserveSchemaTransition settles the exact replicated schema command without
 // changing admissions or SQL handles. Callers use this boundary before the
 // catalog CAS; the later quiesce repeats the observation defensively.
@@ -596,16 +551,7 @@ func (owner *Owner) ObserveSchemaTransition(
 	group raftmember.GroupKey,
 	command []byte,
 ) (bool, error) {
-	if owner == nil || ctx == nil || group == (raftmember.GroupKey{}) || len(command) == 0 ||
-		len(command) > replicatedstate.MaxSchemaTransitionBytes {
-		return false, ErrInvalidOwner
-	}
-	owned := make([]byte, len(command))
-	copy(owned, command)
-	reply, err := owner.enqueue(ctx, ownerRequest{
-		kind: requestObserveSchemaTransition, group: group, data: owned,
-		bytes: int64(len(owned)),
-	})
+	reply, err := owner.enqueueSchemaCommand(ctx, requestObserveSchemaTransition, group, ServingFence{}, command, false)
 	return reply.committed, err
 }
 
@@ -618,15 +564,8 @@ func (owner *Owner) QuiesceSchemaGeneration(
 	fence ServingFence,
 	command []byte,
 ) error {
-	if owner == nil || ctx == nil || len(command) == 0 ||
-		len(command) > replicatedstate.MaxSchemaTransitionBytes {
-		return ErrInvalidOwner
-	}
-	owned := append([]byte(nil), command...)
-	return owner.enqueueDefinite(ctx, ownerRequest{
-		kind: requestQuiesceSchemaGeneration, group: fence.Group, fence: fence,
-		data: owned, bytes: int64(len(owned)),
-	})
+	_, err := owner.enqueueSchemaCommand(ctx, requestQuiesceSchemaGeneration, fence.Group, fence, command, true)
+	return err
 }
 
 // QuiesceCommittedSchemaGeneration uses the exact applied schema envelope as
@@ -636,27 +575,14 @@ func (owner *Owner) QuiesceSchemaGeneration(
 func (owner *Owner) QuiesceCommittedSchemaGeneration(
 	ctx context.Context, group raftmember.GroupKey, command []byte,
 ) error {
-	if owner == nil || ctx == nil || group == (raftmember.GroupKey{}) || len(command) == 0 ||
-		len(command) > replicatedstate.MaxSchemaTransitionBytes {
-		return ErrInvalidOwner
-	}
-	owned := append([]byte(nil), command...)
-	return owner.enqueueDefinite(ctx, ownerRequest{
-		kind: requestQuiesceSchemaGeneration, group: group, data: owned,
-		bytes: int64(len(owned)),
-	})
+	_, err := owner.enqueueSchemaCommand(ctx, requestQuiesceSchemaGeneration, group, ServingFence{}, command, true)
+	return err
 }
 
 func (owner *Owner) FenceCommittedSchemaGeneration(
 	ctx context.Context, group raftmember.GroupKey, command []byte,
 ) error {
-	if owner == nil || ctx == nil || group == (raftmember.GroupKey{}) || len(command) == 0 ||
-		len(command) > replicatedstate.MaxSchemaTransitionBytes {
-		return ErrInvalidOwner
-	}
-	owned := append([]byte(nil), command...)
-	_, err := owner.enqueue(ctx, ownerRequest{kind: requestFenceCommittedSchemaGeneration,
-		group: group, data: owned, bytes: int64(len(owned))})
+	_, err := owner.enqueueSchemaCommand(ctx, requestFenceCommittedSchemaGeneration, group, ServingFence{}, command, false)
 	return err
 }
 

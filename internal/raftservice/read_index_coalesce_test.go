@@ -154,7 +154,7 @@ func TestSharedReadBarrierCoalescesConcurrentReads(t *testing.T) {
 	if fixture.owner.pendingReads.len != 0 || fixture.owner.pendingReads.sharedKeyCount() != 0 {
 		t.Fatal("completed barrier retained state")
 	}
-	if got := fixture.owner.metrics.readIndexShared.Load(); got != 2 {
+	if got := fixture.owner.metrics.counters.readIndexShared.Load(); got != 2 {
 		t.Fatalf("shared counter=%d want 2", got)
 	}
 	// A lone read after completion issues a fresh round: sharing never delays
@@ -165,7 +165,7 @@ func TestSharedReadBarrierCoalescesConcurrentReads(t *testing.T) {
 	}
 	fixture.settleAll(t, nil)
 	settleDeliveryReply(t, lone, 9)
-	if got := fixture.owner.metrics.readIndexShared.Load(); got != 2 {
+	if got := fixture.owner.metrics.counters.readIndexShared.Load(); got != 2 {
 		t.Fatalf("shared counter=%d want still 2", got)
 	}
 }
@@ -383,4 +383,24 @@ func TestPublishConcurrentStopAndMaxIngressItemsOne(t *testing.T) {
 		f.owner.stop(errTestSharedBarrier)
 		wg.Wait()
 	}
+}
+
+func (t *pendingReadTable) sharedKeyCount() int {
+	count := 0
+	for i := range t.slots {
+		if t.slots[i].occupied && t.slots[i].val.waitersHead != nil {
+			count++
+		}
+	}
+	return count
+}
+
+func (owner *Owner) inflightBarrierCount() int {
+	count := 0
+	for i := range owner.members.slots {
+		if owner.members.slots[i].occupied && owner.members.slots[i].val.inflightBarrier.context != ([16]byte{}) {
+			count++
+		}
+	}
+	return count
 }

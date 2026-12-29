@@ -119,19 +119,11 @@ func decodeSealedDirectoryInto(src []byte, header sealedIndexHeader, dst []seale
 	}
 	cursor := canonicalCursor{data: src[:header.RetryBytes]}
 	for range header.RetryCount {
-		id, err := cursor.take(16)
-		if err != nil {
-			return nil, ErrCorrupt
-		}
 		state := sealedRetryState{}
-		copy(state.ID[:], id)
-		digest, err := cursor.take(32)
-		if err != nil {
-			return nil, ErrCorrupt
-		}
-		copy(state.Digest[:], digest)
-		state.Sequence, err = cursor.uvarint()
-		if err != nil || state.ID == (WaveID{}) || state.Digest == ([32]byte{}) || state.Sequence == 0 {
+		cursor.fixed(state.ID[:])
+		cursor.fixed(state.Digest[:])
+		state.Sequence = cursor.uvarint()
+		if cursor.err != nil || state.ID == (WaveID{}) || state.Digest == ([32]byte{}) || state.Sequence == 0 {
 			return nil, ErrCorrupt
 		}
 		for i := range retries {
@@ -244,21 +236,6 @@ func unmarshalSealedIndexHeader(b []byte) (sealedIndexHeader, error) {
 	return h, nil
 }
 
-func sealedTopMAC(key [32]byte, logID [16]byte, segmentID, generation uint64, header, directory []byte) [32]byte {
-	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write(sealedTopDomain)
-	var context [32]byte
-	copy(context[:16], logID[:])
-	binary.LittleEndian.PutUint64(context[16:24], segmentID)
-	binary.LittleEndian.PutUint64(context[24:32], generation)
-	_, _ = mac.Write(context[:])
-	_, _ = mac.Write(header)
-	_, _ = mac.Write(directory)
-	var result [32]byte
-	_ = mac.Sum(result[:0])
-	return result
-}
-
 func segmentSealedMetadataMAC(key [32]byte, header segmentHeader, top []byte, footer segmentFooter) [32]byte {
 	footer.Auth = [32]byte{}
 	var encodedHeader [segmentIdentityBytes]byte
@@ -350,22 +327,7 @@ func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 		dst = appendUvarint(dst, uint64(run.BlockEntries))
 		dst = appendUvarint(dst, run.ExtentOffset)
 		dst = appendUvarint(dst, run.ExtentBytes)
-		flags := byte(0)
-		if run.Summary.Hard != (HardState{}) {
-			flags |= summaryHard
-		}
-		if run.Summary.TruncateIndex != 0 {
-			flags |= summaryTruncate
-		}
-		if run.Summary.Checkpoint != (Checkpoint{}) {
-			flags |= summaryCheckpoint
-		}
-		if run.Summary.NodeIncarnation != 0 {
-			flags |= summaryReady
-		}
-		if run.Summary.LatestWaveID != (WaveID{}) {
-			flags |= summaryWave
-		}
+		flags := summaryFlags(run.Summary, summaryWave)
 		if inline && !controlOnly {
 			flags |= runInline
 		}
@@ -383,39 +345,14 @@ func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 			dst = appendUvarint(dst, run.Inline.DataBytes)
 			dst = append(dst, run.Inline.BatchID[:]...)
 		}
-		if flags&summaryHard != 0 {
-			dst = appendUvarint(dst, run.Summary.Hard.Term)
-			dst = appendUvarint(dst, run.Summary.Hard.Vote)
-			dst = appendUvarint(dst, run.Summary.Hard.Commit)
-		}
-		if flags&summaryTruncate != 0 {
-			dst = appendUvarint(dst, run.Summary.TruncateIndex)
-			dst = appendUvarint(dst, run.Summary.TruncateTerm)
-		}
-		if flags&summaryCheckpoint != 0 {
-			dst = append(dst, run.Summary.Checkpoint.ID[:]...)
-			dst = appendUvarint(dst, run.Summary.Checkpoint.Index)
-			dst = appendUvarint(dst, run.Summary.Checkpoint.Term)
-		}
-		if flags&summaryReady != 0 {
-			dst = appendUvarint(dst, run.Summary.NodeIncarnation)
-			dst = appendUvarint(dst, run.Summary.ReadyID)
-			dst = append(dst, run.Summary.ReadyDigest[:]...)
-			dst = append(dst, run.Summary.ReadyWaveID[:]...)
-		}
-		if flags&summaryWave != 0 {
-			if run.Summary.RetryOrdinal == 0 {
-				return nil, ErrCorrupt
-			}
-			dst = appendUvarint(dst, uint64(run.Summary.RetryOrdinal))
+		var err error
+		dst, err = appendSummaryFields(dst, run.Summary, flags, summaryWave, false)
+		if err != nil {
+			return nil, err
 		}
 		previousGroup = run.GroupID
 	}
 	return dst, nil
-}
-
-func decodeRunDirectory(src []byte, count uint64) ([]sealedGroupRun, error) {
-	return decodeRunDirectoryInto(src, count, nil)
 }
 
 func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]sealedGroupRun, error) {
@@ -431,134 +368,55 @@ func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]s
 	cursor := canonicalCursor{data: src}
 	previousGroup := uint64(0)
 	for range count {
-		delta, err := cursor.uvarint()
-		if err != nil || delta == 0 || previousGroup > ^uint64(0)-delta {
+		delta := cursor.uvarint()
+		if cursor.err != nil || delta == 0 || previousGroup > ^uint64(0)-delta {
 			return nil, ErrCorrupt
 		}
 		run := sealedGroupRun{GroupID: previousGroup + delta}
-		run.First, err = cursor.uvarint()
-		if err != nil {
-			return nil, ErrCorrupt
-		}
-		span, err := cursor.uvarint()
-		if err != nil || run.First > ^uint64(0)-span {
+		run.First = cursor.uvarint()
+		span := cursor.uvarint()
+		if cursor.err != nil || run.First > ^uint64(0)-span {
 			return nil, ErrCorrupt
 		}
 		run.Last = run.First + span
-		run.DescriptorOrdinal, err = cursor.uvarint()
-		if err != nil {
-			return nil, ErrCorrupt
-		}
-		descriptorCount, err := cursor.uvarint()
-		if err != nil || descriptorCount > uint64(^uint32(0)) {
+		run.DescriptorOrdinal = cursor.uvarint()
+		descriptorCount := cursor.uvarint()
+		blockEntries := cursor.uvarint()
+		if cursor.err != nil || descriptorCount > uint64(^uint32(0)) || blockEntries > uint64(^uint32(0)) {
 			return nil, ErrCorrupt
 		}
 		run.DescriptorCount = uint32(descriptorCount)
-		blockEntries, err := cursor.uvarint()
-		if err != nil || blockEntries > uint64(^uint32(0)) {
-			return nil, ErrCorrupt
-		}
 		run.BlockEntries = uint32(blockEntries)
-		run.ExtentOffset, err = cursor.uvarint()
-		if err != nil {
+		run.ExtentOffset = cursor.uvarint()
+		run.ExtentBytes = cursor.uvarint()
+		flags := cursor.byte()
+		if cursor.err != nil || flags & ^byte(summaryHard|summaryTruncate|summaryCheckpoint|summaryReady|runInline|summaryTail|summaryWave) != 0 || flags&summaryTail == 0 {
 			return nil, ErrCorrupt
 		}
-		run.ExtentBytes, err = cursor.uvarint()
-		if err != nil {
-			return nil, ErrCorrupt
-		}
-		flags, err := cursor.byte()
-		if err != nil || flags & ^byte(summaryHard|summaryTruncate|summaryCheckpoint|summaryReady|runInline|summaryTail|summaryWave) != 0 || flags&summaryTail == 0 {
-			return nil, ErrCorrupt
-		}
-		run.Summary.LastIndex, err = cursor.uvarint()
-		if err == nil {
-			run.Summary.LastTerm, err = cursor.uvarint()
-		}
+		run.Summary.LastIndex = cursor.uvarint()
+		run.Summary.LastTerm = cursor.uvarint()
 		if flags&runInline != 0 {
-			run.Inline.Term, err = cursor.uvarint()
-			var entryType, offsetDelta uint64
-			if err == nil {
-				entryType, err = cursor.uvarint()
-			}
-			if entryType > uint64(eventBlobEntryConfV2) {
-				err = ErrCorrupt
+			run.Inline.Term = cursor.uvarint()
+			entryType := cursor.uvarint()
+			offsetDelta := cursor.uvarint()
+			if entryType > uint64(eventBlobEntryConfV2) || offsetDelta > ^uint64(0)-run.ExtentOffset {
+				return nil, ErrCorrupt
 			}
 			run.Inline.Type = uint16(entryType)
-			if err == nil {
-				offsetDelta, err = cursor.uvarint()
-			}
-			if offsetDelta > ^uint64(0)-run.ExtentOffset {
-				err = ErrCorrupt
-			} else {
-				run.Inline.ExtentOffset = run.ExtentOffset + offsetDelta
-			}
-			if err == nil {
-				run.Inline.ExtentBytes, err = cursor.uvarint()
-			}
-			if err == nil {
-				run.Inline.ExtentID, err = cursor.uvarint()
-			}
-			if err == nil {
-				run.Inline.DataOffset, err = cursor.uvarint()
-			}
-			if err == nil {
-				run.Inline.DataBytes, err = cursor.uvarint()
-			}
-			if err == nil {
-				var batch []byte
-				batch, err = cursor.take(16)
-				copy(run.Inline.BatchID[:], batch)
-			}
+			run.Inline.ExtentOffset = run.ExtentOffset + offsetDelta
+			run.Inline.ExtentBytes = cursor.uvarint()
+			run.Inline.ExtentID = cursor.uvarint()
+			run.Inline.DataOffset = cursor.uvarint()
+			run.Inline.DataBytes = cursor.uvarint()
+			cursor.fixed(run.Inline.BatchID[:])
 		}
-		if flags&summaryHard != 0 {
-			run.Summary.Hard.Term, err = cursor.uvarint()
-			if err == nil {
-				run.Summary.Hard.Vote, err = cursor.uvarint()
+		readSummaryFields(&run.Summary, flags, summaryWave, false, cursor.uvarint, cursor.fixed)
+		if flags&summaryWave != 0 {
+			ordinal := cursor.uvarint()
+			if ordinal == 0 || ordinal > uint64(^uint32(0)) {
+				return nil, ErrCorrupt
 			}
-			if err == nil {
-				run.Summary.Hard.Commit, err = cursor.uvarint()
-			}
-		}
-		if err == nil && flags&summaryTruncate != 0 {
-			run.Summary.TruncateIndex, err = cursor.uvarint()
-			if err == nil {
-				run.Summary.TruncateTerm, err = cursor.uvarint()
-			}
-		}
-		if err == nil && flags&summaryCheckpoint != 0 {
-			var value []byte
-			value, err = cursor.take(16)
-			if err == nil {
-				copy(run.Summary.Checkpoint.ID[:], value)
-				run.Summary.Checkpoint.Index, err = cursor.uvarint()
-			}
-			if err == nil {
-				run.Summary.Checkpoint.Term, err = cursor.uvarint()
-			}
-		}
-		if err == nil && flags&summaryReady != 0 {
-			run.Summary.NodeIncarnation, err = cursor.uvarint()
-			if err == nil {
-				run.Summary.ReadyID, err = cursor.uvarint()
-			}
-			var value []byte
-			if err == nil {
-				value, err = cursor.take(16)
-				copy(run.Summary.ReadyDigest[:], value)
-			}
-			if err == nil {
-				value, err = cursor.take(16)
-				copy(run.Summary.ReadyWaveID[:], value)
-			}
-		}
-		if err == nil && flags&summaryWave != 0 {
-			ordinal, ordinalErr := cursor.uvarint()
-			if ordinalErr != nil || ordinal == 0 || ordinal > uint64(^uint32(0)) {
-				err = ErrCorrupt
-			} else {
-				run.Summary.RetryOrdinal = uint32(ordinal)
-			}
+			run.Summary.RetryOrdinal = uint32(ordinal)
 		}
 		wantDescriptors := uint64(0)
 		if run.First != 0 {
@@ -572,7 +430,7 @@ func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]s
 		if flags&runInline != 0 {
 			wantDescriptors = 0
 		}
-		if err != nil || uint64(run.DescriptorCount) != wantDescriptors || flags&runInline != 0 && (run.First != run.Last || !validRouteEntry(run.Inline)) {
+		if cursor.err != nil || uint64(run.DescriptorCount) != wantDescriptors || flags&runInline != 0 && (run.First != run.Last || !validRouteEntry(run.Inline)) {
 			return nil, ErrCorrupt
 		}
 		runs = append(runs, run)
@@ -651,12 +509,9 @@ func decodeRoutePayload(src []byte, count uint32, dst []routeEntry) ([]routeEntr
 	extentID := uint64(0)
 	var batchID WaveID
 	for i := range dst {
-		flags, err := cursor.byte()
-		if err != nil || flags&0x30 != 0 || uint16(flags&0x0f) > 2 {
-			return nil, ErrCorrupt
-		}
-		encodedDelta, err := cursor.uvarint()
-		if err != nil {
+		flags := cursor.byte()
+		encodedDelta := cursor.uvarint()
+		if cursor.err != nil || flags&0x30 != 0 || uint16(flags&0x0f) > 2 {
 			return nil, ErrCorrupt
 		}
 		term, ok := applySignedDelta(previousTerm, encodedDelta)
@@ -670,34 +525,24 @@ func decodeRoutePayload(src []byte, count uint32, dst []routeEntry) ([]routeEntr
 			return nil, ErrCorrupt
 		}
 		if flags&0x80 != 0 {
-			delta, readErr := cursor.uvarint()
-			if readErr != nil || i != 0 && (delta == 0 || delta < extentBytes) || previousExtent > ^uint64(0)-delta {
+			delta := cursor.uvarint()
+			if cursor.err != nil || i != 0 && (delta == 0 || delta < extentBytes) || previousExtent > ^uint64(0)-delta {
 				return nil, ErrCorrupt
 			}
 			previousExtent += delta
-			extentBytes, err = cursor.uvarint()
-			if err != nil || previousExtent > sealedMaxSegmentBytes || extentBytes > sealedMaxSegmentBytes-previousExtent {
+			extentBytes = cursor.uvarint()
+			if cursor.err != nil || previousExtent > sealedMaxSegmentBytes || extentBytes > sealedMaxSegmentBytes-previousExtent {
 				return nil, ErrCorrupt
 			}
-			extentID, err = cursor.uvarint()
-			if err != nil {
-				return nil, ErrCorrupt
-			}
+			extentID = cursor.uvarint()
 			previousDataEnd = 0
-			batch, takeErr := cursor.take(16)
-			if takeErr != nil {
-				return nil, ErrCorrupt
-			}
-			copy(batchID[:], batch)
+			cursor.fixed(batchID[:])
 		} else if i == 0 {
 			return nil, ErrCorrupt
 		}
-		dataOffset, err := cursor.uvarint()
-		if err != nil {
-			return nil, ErrCorrupt
-		}
-		dataBytes, err := cursor.uvarint()
-		if err != nil || dataOffset < previousDataEnd || dataOffset > extentBytes || dataBytes > extentBytes-dataOffset {
+		dataOffset := cursor.uvarint()
+		dataBytes := cursor.uvarint()
+		if cursor.err != nil || dataOffset < previousDataEnd || dataOffset > extentBytes || dataBytes > extentBytes-dataOffset {
 			return nil, ErrCorrupt
 		}
 		dst[i] = routeEntry{Term: term, Type: uint16(flags & 0x0f), ExtentOffset: previousExtent, ExtentBytes: extentBytes, ExtentID: extentID, DataOffset: dataOffset, DataBytes: dataBytes, BatchID: batchID}

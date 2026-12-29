@@ -21,27 +21,35 @@ var errRetiredOutboundSource = errors.New("rafttransport: outbound source was re
 // keeps the stream: the sender may not have applied its removal yet.
 var ErrRetiredSourceResponse = errors.New("rafttransport: heartbeat response from a removed member")
 
-func (view *authorityView) retiredOutboundSource(message *pb.Message) bool {
+func (view *authorityView) retiredOutbound(message *pb.Message, sourceRemoved bool) bool {
 	if view == nil || message == nil || !exactCompletedGrantCut(view.roles, view.grant) ||
-		view.grant.SourceMember == 0 || message.GetFrom() != view.grant.SourceMember {
+		view.grant.SourceMember == 0 {
 		return false
 	}
-	if view.roles.has(message.GetFrom()) {
+	removed, peer := message.GetTo(), message.GetFrom()
+	allowLearner := message.GetType() == pb.MsgAppResp || message.GetType() == pb.MsgHeartbeatResp
+	if sourceRemoved {
+		removed, peer = message.GetFrom(), message.GetTo()
+		allowLearner = message.GetType() == pb.MsgApp || message.GetType() == pb.MsgHeartbeat
+	}
+	if removed != view.grant.SourceMember || view.roles.has(removed) {
 		return false
 	}
 	if _, err := view.validateAuthorizedConfiguration(message.GetEntries()); err != nil {
 		return false
 	}
-	to := view.roles.roleOf(message.GetTo())
+	role := view.roles.roleOf(peer)
 	switch message.GetType() {
-	case pb.MsgApp, pb.MsgHeartbeat:
-		return to == MemberVoter || to == MemberLearner
-	case pb.MsgAppResp, pb.MsgHeartbeatResp, pb.MsgVote, pb.MsgVoteResp,
-		pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgTimeoutNow:
-		return to == MemberVoter
+	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgAppResp, pb.MsgHeartbeatResp,
+		pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgTimeoutNow:
+		return role == MemberVoter || (allowLearner && role == MemberLearner)
 	default:
 		return false
 	}
+}
+
+func (view *authorityView) retiredOutboundSource(message *pb.Message) bool {
+	return view.retiredOutbound(message, true)
 }
 
 // retiredOutboundDestination runs only after preflight has established local
@@ -50,24 +58,5 @@ func (view *authorityView) retiredOutboundSource(message *pb.Message) bool {
 // an enrolled learner, unknown destination or unauthorized configuration is
 // not an expected stale message.
 func (view *authorityView) retiredOutboundDestination(message *pb.Message) bool {
-	if view == nil || message == nil || !exactCompletedGrantCut(view.roles, view.grant) ||
-		view.grant.SourceMember == 0 || message.GetTo() != view.grant.SourceMember {
-		return false
-	}
-	if view.roles.has(message.GetTo()) {
-		return false
-	}
-	if _, err := view.validateAuthorizedConfiguration(message.GetEntries()); err != nil {
-		return false
-	}
-	from := view.roles.roleOf(message.GetFrom())
-	switch message.GetType() {
-	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgVote, pb.MsgVoteResp,
-		pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgTimeoutNow:
-		return from == MemberVoter
-	case pb.MsgAppResp, pb.MsgHeartbeatResp:
-		return from == MemberVoter || from == MemberLearner
-	default:
-		return false
-	}
+	return view.retiredOutbound(message, false)
 }

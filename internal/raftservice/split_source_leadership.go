@@ -7,20 +7,28 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
 
-// TransferSplitSourceLeadership is an internal admitted-split capability, not
-// a public membership API. It preserves the voter set and admits a handoff
-// only from the exact current leader fence to another existing voter.
-func (owner *Owner) TransferSplitSourceLeadership(ctx context.Context, fence ServingFence, target uint64) error {
-	if owner == nil || ctx == nil || target == 0 || target == fence.MemberID {
+func (owner *Owner) enqueueLeaderTransfer(ctx context.Context, kind requestKind, fence ServingFence, target uint64) error {
+	if owner == nil || ctx == nil {
 		return ErrInvalidOwner
 	}
-	_, err := owner.enqueue(ctx, ownerRequest{kind: requestSplitSourceLeadership,
-		group: fence.Group, fence: fence, targetMember: target,
-		transferDelivery: &transferDelivery{}})
+	_, err := owner.enqueue(ctx, ownerRequest{
+		kind: kind, group: fence.Group, fence: fence, targetMember: target,
+		transferDelivery: &transferDelivery{},
+	})
 	if errors.Is(err, errOwnerTransferCanceled) {
 		return context.Cause(ctx)
 	}
 	return err
+}
+
+// TransferSplitSourceLeadership is an internal admitted-split capability, not
+// a public membership API. It preserves the voter set and admits a handoff
+// only from the exact current leader fence to another existing voter.
+func (owner *Owner) TransferSplitSourceLeadership(ctx context.Context, fence ServingFence, target uint64) error {
+	if target == 0 || target == fence.MemberID {
+		return ErrInvalidOwner
+	}
+	return owner.enqueueLeaderTransfer(ctx, requestSplitSourceLeadership, fence, target)
 }
 
 func (owners *ExecutionOwners) TransferSplitSourceLeadership(ctx context.Context, fence ServingFence, target uint64) error {
@@ -35,16 +43,7 @@ func (owners *ExecutionOwners) TransferSplitSourceLeadership(ctx context.Context
 // the local SQL generation. Selecting the voter inside the serialized owner
 // binds the choice to the same committed ConfState used by the transfer.
 func (owner *Owner) TransferSchemaLeadership(ctx context.Context, fence ServingFence) error {
-	if owner == nil || ctx == nil {
-		return ErrInvalidOwner
-	}
-	_, err := owner.enqueue(ctx, ownerRequest{kind: requestSchemaLeadershipTransfer,
-		group: fence.Group, fence: fence,
-		transferDelivery: &transferDelivery{}})
-	if errors.Is(err, errOwnerTransferCanceled) {
-		return context.Cause(ctx)
-	}
-	return err
+	return owner.enqueueLeaderTransfer(ctx, requestSchemaLeadershipTransfer, fence, 0)
 }
 
 func (owners *ExecutionOwners) TransferSchemaLeadership(ctx context.Context, fence ServingFence) error {

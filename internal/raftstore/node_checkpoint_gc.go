@@ -2,6 +2,7 @@ package raftstore
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,30 +14,18 @@ type groupCheckpointKey struct {
 	id    [16]byte
 }
 
-func decodeLowerHexNibble(b byte) (byte, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return b - '0', true
-	case b >= 'a' && b <= 'f':
-		return b - 'a' + 10, true
-	default:
-		return 0, false
-	}
-}
-
 func decodeLowerHex(dst []byte, src string) bool {
 	if len(src) != len(dst)*2 {
 		return false
 	}
-	for i := range dst {
-		hi, ok1 := decodeLowerHexNibble(src[i*2])
-		lo, ok2 := decodeLowerHexNibble(src[i*2+1])
-		if !ok1 || !ok2 {
+	for i := range len(src) {
+		c := src[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
-		dst[i] = (hi << 4) | lo
 	}
-	return true
+	n, err := hex.Decode(dst, []byte(src))
+	return err == nil && n == len(dst)
 }
 
 // parseGroupCheckpointArtifact strictly parses per-group checkpoint filenames

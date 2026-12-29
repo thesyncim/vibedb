@@ -225,29 +225,16 @@ func (store *Store) settleSelectionStagesLocked(
 	if err != nil {
 		return err
 	}
-	stagePresent := false
-	entry, err := candidate.root.Lstat(builder.stageBase())
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	stagePresent, err := inspectPinnedSameInode(candidate.root, builder.stageBase(), candidateInfo, ErrGenerationConflict)
+	if err != nil {
 		return err
-	case !entry.Mode().IsRegular() || !os.SameFile(entry, candidateInfo):
-		return ErrGenerationConflict
-	default:
-		stagePresent = true
 	}
 	createPresent := false
 	createBase := walCreateStageBase(store.logicalBase)
 	if settleCreate {
-		entry, err = candidate.root.Lstat(createBase)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
+		createPresent, err = inspectPinnedSameInode(candidate.root, createBase, store.fileInfo, ErrNamespaceChanged)
+		if err != nil {
 			return err
-		case !entry.Mode().IsRegular() || !os.SameFile(entry, store.fileInfo):
-			return errors.Join(ErrNamespaceChanged, err)
-		default:
-			createPresent = true
 		}
 	}
 	prove := func() error {

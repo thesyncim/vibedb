@@ -80,10 +80,10 @@ func TestNodeStoreRegistrationRetryOfInitialGroup(t *testing.T) {
 		}
 		// A controller-directed install must still match its exact committed
 		// incarnation; the ordinary descriptor retry above grants no bypass.
-		if _, err := store.registerGroupLockedAt(descriptor, snapshot, 1); !errors.Is(err, ErrRetryConflict) {
+		if _, _, err := store.registerGroupLockedMode(descriptor, snapshot, 1, true, nil); !errors.Is(err, ErrRetryConflict) {
 			t.Fatalf("dynamic install accepted initial incarnation zero: %v", err)
 		}
-		if _, err := store.registerGroupLockedAt(descriptor, snapshot, 0); !errors.Is(err, ErrInvalid) {
+		if _, _, err := store.registerGroupLockedMode(descriptor, snapshot, 0, true, nil); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("dynamic install accepted zero request: %v", err)
 		}
 

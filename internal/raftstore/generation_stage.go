@@ -15,11 +15,7 @@ import (
 // open can split contenders across two inodes. The full-size stage beside it is
 // deterministic and is the only construction image a crashed builder can
 // leave behind.
-type generationBuildLease struct {
-	root   *os.Root
-	file   *os.File
-	locked bool
-}
+type generationBuildLease = pinnedFileLease
 
 func (builder *GenerationBuilder) stageBase() string {
 	return builder.candidateBase + ".stage"
@@ -34,59 +30,35 @@ func (builder *GenerationBuilder) acquireBuildLease() (*generationBuildLease, er
 	if err != nil {
 		return nil, err
 	}
-	fail := func(cause error, file *os.File, locked bool) (*generationBuildLease, error) {
-		if locked {
-			cause = errors.Join(cause, storeio.UnlockWriter(file))
-		}
-		if file != nil {
-			cause = errors.Join(cause, file.Close())
-		}
-		cause = errors.Join(cause, root.Close())
-		return nil, cause
+	lease := &pinnedFileLease{root: root}
+	fail := func(cause error) (*generationBuildLease, error) {
+		return nil, errors.Join(cause, lease.close())
 	}
 	if parentPath != builder.parentPath || builder.directoryInfo == nil ||
 		!os.SameFile(builder.directoryInfo, directoryInfo) {
-		return fail(ErrNamespaceChanged, nil, false)
+		return fail(ErrNamespaceChanged)
 	}
 	liveSource, err := root.Lstat(builder.base)
 	if err != nil || !liveSource.Mode().IsRegular() ||
 		!os.SameFile(liveSource, builder.sourceInfo) {
-		return fail(fmt.Errorf("%w: generation source leaf changed", ErrNamespaceChanged), nil, false)
+		return fail(fmt.Errorf("%w: generation source leaf changed", ErrNamespaceChanged))
 	}
 	file, err := root.OpenFile(builder.buildLockBase(), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fail(err, nil, false)
+		return fail(err)
 	}
+	lease.file = file
 	if err := storeio.LockWriter(file); err != nil {
-		return fail(errors.Join(ErrLocked, err), file, false)
+		return fail(errors.Join(ErrLocked, err))
 	}
+	lease.locked = true
 	entry, statErr := root.Lstat(builder.buildLockBase())
 	fileInfo, fileErr := file.Stat()
 	if statErr != nil || fileErr != nil || !entry.Mode().IsRegular() ||
 		!os.SameFile(entry, fileInfo) || fileInfo.Size() != 0 {
-		return fail(errors.Join(ErrNamespaceChanged, statErr, fileErr), file, true)
+		return fail(errors.Join(ErrNamespaceChanged, statErr, fileErr))
 	}
-	return &generationBuildLease{root: root, file: file, locked: true}, nil
-}
-
-func (lease *generationBuildLease) Close() error {
-	if lease == nil {
-		return nil
-	}
-	var err error
-	if lease.locked {
-		err = storeio.UnlockWriter(lease.file)
-		lease.locked = false
-	}
-	if lease.file != nil {
-		err = errors.Join(err, lease.file.Close())
-		lease.file = nil
-	}
-	if lease.root != nil {
-		err = errors.Join(err, lease.root.Close())
-		lease.root = nil
-	}
-	return err
+	return lease, nil
 }
 
 func (builder *GenerationBuilder) reclaimAbandonedStage() error {
@@ -99,44 +71,10 @@ func (builder *GenerationBuilder) reclaimAbandonedStage() error {
 		!os.SameFile(builder.directoryInfo, directoryInfo) {
 		return ErrNamespaceChanged
 	}
-	base := builder.stageBase()
-	entry, err := root.Lstat(base)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !entry.Mode().IsRegular() {
-		return ErrGenerationConflict
-	}
-	file, err := root.OpenFile(base, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	locked := false
-	defer func() {
-		if locked {
-			_ = storeio.UnlockWriter(file)
-		}
-		_ = file.Close()
-	}()
-	if err := storeio.LockWriter(file); err != nil {
-		return errors.Join(ErrLocked, err)
-	}
-	locked = true
-	fileInfo, err := file.Stat()
-	if err != nil || !os.SameFile(entry, fileInfo) {
-		return errors.Join(ErrNamespaceChanged, err)
-	}
-	pinned, err := root.Lstat(base)
-	if err != nil || !pinned.Mode().IsRegular() || !os.SameFile(pinned, fileInfo) {
-		return errors.Join(ErrNamespaceChanged, err)
-	}
-	if err := root.Remove(base); err != nil {
-		return err
-	}
-	return syncPinnedDirectory(root)
+	return reclaimPinnedStage(
+		root, directoryInfo, builder.stageBase(), ErrGenerationConflict,
+		syncPinnedDirectory, "WAL generation stage", false,
+	)
 }
 
 func (builder *GenerationBuilder) createStage() (*Store, error) {
@@ -146,30 +84,7 @@ func (builder *GenerationBuilder) createStage() (*Store, error) {
 		TopologyRecoveryEpoch: builder.header.topologyRecoveryEpoch,
 		Snapshot:              builder.input.Snapshot,
 	}
-	staticHeader, header, err := marshalStaticHeader(
-		builder.header.identity, builder.key, bootstrap, options,
-	)
-	if err != nil {
-		return nil, err
-	}
-	bootstrapPayload, _, err := marshalBootstrap(bootstrap, builder.header.identity.MemberID)
-	if err != nil {
-		return nil, err
-	}
-	bootstrapRecord, bootstrapDigest, _, err := marshalRecord(
-		recordKindBootstrap, 0, 1, 0, 0, header.headerDigest,
-		bootstrapPayload, header, options,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if len(bootstrapRecord) > MaxSnapshotBaseRecordBytes {
-		return nil, fmt.Errorf("%w: snapshot-base record %d exceeds reserved %d",
-			ErrBounds, len(bootstrapRecord), MaxSnapshotBaseRecordBytes)
-	}
-	walEnd := int64(HeaderBytes + len(bootstrapRecord))
-	current := initialCurrent(header, walEnd, 1, bootstrapDigest)
-	currentBytes, _, err := marshalCurrentSlot(current, 0, header)
+	image, err := prepareInitialWALImage(builder.header.identity, builder.key, bootstrap, options)
 	if err != nil {
 		return nil, err
 	}
@@ -237,17 +152,8 @@ func (builder *GenerationBuilder) createStage() (*Store, error) {
 		return nil, cleanup(errors.Join(ErrLocked, err))
 	}
 	locked = true
-	if err := options.ops.preallocate(file, options.maxFileBytes); err != nil {
-		return nil, cleanup(persistenceError("preallocate WAL generation stage", false, err))
-	}
-	if err := writeExactAt(options.ops, file, staticHeader, 0); err != nil {
-		return nil, cleanup(persistenceError("write WAL generation static header", false, err))
-	}
-	if err := writeExactAt(options.ops, file, bootstrapRecord, HeaderBytes); err != nil {
-		return nil, cleanup(persistenceError("write WAL generation bootstrap", false, err))
-	}
-	if err := writeExactAt(options.ops, file, currentBytes, StaticHeaderBytes); err != nil {
-		return nil, cleanup(persistenceError("write WAL generation current slot", false, err))
+	if err := writeInitialWALStage(options.ops, file, image, false); err != nil {
+		return nil, cleanup(err)
 	}
 	if err := proveNamedFile(
 		root, builder.parentPath, builder.directoryInfo, base, file, options.maxFileBytes,
@@ -262,7 +168,7 @@ func (builder *GenerationBuilder) createStage() (*Store, error) {
 		path: filepath.Join(builder.parentPath, base), logicalPath: filepath.Join(builder.parentPath, base),
 		parentPath: builder.parentPath, base: base, logicalBase: base,
 		root: root, directoryInfo: directoryInfo, file: file, fileInfo: fileInfo,
-		locked: true, options: options, header: header, current: current,
+		locked: true, options: options, header: image.header, current: image.current,
 		image: bootstrapImage(bootstrap.Snapshot),
 	}
 	keepRoot = true

@@ -90,7 +90,7 @@ func TestCRCValidCurrentAuthenticationCorruptionNeverRollsBack(t *testing.T) {
 	}
 	corrupt := append([]byte(nil), thirdBytes...)
 	corrupt[currentPrefixBytes+len(header.keyID)+3] ^= 0x80
-	sealSectorChecksum(corrupt)
+	sealDualCRC(corrupt, sectorChecksumBytes)
 	if _, err := file.WriteAt(corrupt, StaticHeaderBytes); err != nil {
 		t.Fatal(err)
 	}

@@ -1,12 +1,14 @@
 package seglog
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"sort"
 	"sync"
 )
 
@@ -15,10 +17,6 @@ func OpenEngineAuthenticated(dir string, logID [16]byte, key [32]byte) (*Engine,
 		return nil, ErrRaftState
 	}
 	return openEngineAuthenticated(dir, syncActiveData, logID, key)
-}
-
-func openEngine(dir string, startupSync func(*os.File) error, logID [16]byte, key [32]byte) (*Engine, error) {
-	return openEngineAuthenticated(dir, startupSync, logID, key)
 }
 
 func openEngineAuthenticated(dir string, startupSync func(*os.File) error, logID [16]byte, key [32]byte) (*Engine, error) {
@@ -134,6 +132,15 @@ func (e *Engine) promoteCompletePending(want SegmentMeta, previousID uint64, pre
 	return meta, footer, header, runs, true, nil
 }
 
+func (e *Engine) ensureGroup(id uint64) *engineGroup {
+	group := e.groups[id]
+	if group == nil {
+		group = &engineGroup{owner: e, id: id}
+		e.groups[id] = group
+	}
+	return group
+}
+
 func (e *Engine) rebuild() error {
 	previousID, previousHash := e.log.state.AnchorID, e.log.state.AnchorHash
 	baseApplied := e.log.metadata.base.Sequence == 0
@@ -147,12 +154,7 @@ func (e *Engine) rebuild() error {
 		e.sequence = e.log.metadata.base.Sequence
 		for i := range e.log.metadata.base.Groups {
 			item := e.log.metadata.base.Groups[i]
-			group := e.groups[item.GroupID]
-			if group == nil {
-				group = &engineGroup{owner: e, id: item.GroupID}
-				e.groups[item.GroupID] = group
-			}
-			if err := e.applySealedRun(group, SegmentMeta{}, sealedIndexHeader{LastSequence: e.sequence}, sealedGroupRun{GroupID: item.GroupID, Summary: item.Summary}); err != nil {
+			if err := e.applySealedRun(e.ensureGroup(item.GroupID), SegmentMeta{}, sealedIndexHeader{LastSequence: e.sequence}, sealedGroupRun{GroupID: item.GroupID, Summary: item.Summary}); err != nil {
 				return err
 			}
 			e.recordSealedSummary(item.GroupID, item.Summary, e.sequence)
@@ -175,12 +177,7 @@ func (e *Engine) rebuild() error {
 				}
 				for i := range runs {
 					run := runs[i]
-					group := e.groups[run.GroupID]
-					if group == nil {
-						group = &engineGroup{owner: e, id: run.GroupID}
-						e.groups[run.GroupID] = group
-					}
-					if applyErr := e.applySealedRun(group, sealed, sealedHeader, run); applyErr != nil {
+					if applyErr := e.applySealedRun(e.ensureGroup(run.GroupID), sealed, sealedHeader, run); applyErr != nil {
 						return applyErr
 					}
 				}
@@ -197,11 +194,12 @@ func (e *Engine) rebuild() error {
 			}
 			headerBytes := make([]byte, segmentHeaderBytes)
 			_, headerErr := file.ReadAt(headerBytes, 0)
-			header, decodeErr := unmarshalSegmentHeader(headerBytes)
-			certificateOK := validReserveCertificate(headerBytes[segmentIdentityBytes:], reserveDescriptor{FileID: want.FileID, Capacity: e.log.state.SegmentCapacity, Ready: true}, e.log.state.LogID, e.authKey)
-			if headerErr != nil || decodeErr != nil || !certificateOK || header.ID != want.ID || header.Generation != want.Generation || header.PreviousID != previousID || header.PreviousHash != previousHash || header.LogID != e.log.state.LogID || header.FileID != want.FileID || header.Capacity != e.log.state.SegmentCapacity {
+			if _, verifyErr := verifySegmentHeaderAndCert(
+				headerBytes, want.ID, want.Generation, want.FileID,
+				e.log.state.SegmentCapacity, e.log.state.LogID, previousID, previousHash, e.authKey,
+			); headerErr != nil || verifyErr != nil {
 				_ = file.Close()
-				return errors.Join(ErrCorrupt, headerErr, decodeErr)
+				return errors.Join(ErrCorrupt, headerErr, verifyErr)
 			}
 			st, statErr := file.Stat()
 			if statErr != nil || uint64(st.Size()) < want.Bytes {
@@ -283,11 +281,7 @@ func (e *Engine) rebuild() error {
 		}
 		for i := range runs {
 			run := runs[i]
-			group := e.groups[run.GroupID]
-			if group == nil {
-				group = &engineGroup{owner: e, id: run.GroupID}
-				e.groups[run.GroupID] = group
-			}
+			group := e.ensureGroup(run.GroupID)
 			if belowBase {
 				err = e.applySealedRoute(group, want, header, run)
 			} else {
@@ -313,13 +307,13 @@ func (e *Engine) rebuild() error {
 	if _, err := e.log.active.ReadAt(headerBytes, 0); err != nil {
 		return err
 	}
-	header, err := unmarshalSegmentHeader(headerBytes)
+	header, err := verifySegmentHeaderAndCert(
+		headerBytes, e.log.state.ActiveID, e.log.state.ActiveGeneration,
+		e.log.state.ActiveFileID, e.log.state.SegmentCapacity,
+		e.log.state.LogID, previousID, previousHash, e.authKey,
+	)
 	if err != nil {
 		return err
-	}
-	certificateOK := validReserveCertificate(headerBytes[segmentIdentityBytes:], reserveDescriptor{FileID: e.log.state.ActiveFileID, Capacity: e.log.state.SegmentCapacity, Ready: true}, e.log.state.LogID, e.authKey)
-	if !certificateOK || header.ID != e.log.state.ActiveID || header.Generation != e.log.state.ActiveGeneration || header.PreviousID != previousID || header.PreviousHash != previousHash || header.LogID != e.log.state.LogID || header.FileID != e.log.state.ActiveFileID || header.Capacity != e.log.state.SegmentCapacity {
-		return ErrCorrupt
 	}
 	stat, err := e.log.active.Stat()
 	if err != nil {
@@ -429,6 +423,63 @@ func (e *Engine) rebuild() error {
 	}
 	e.log.activeOffset = off
 	e.log.activeHash = recoveryHash
+	return nil
+}
+
+func canonicalEventOrder(events []segmentEvent) []segmentEvent {
+	ordered := slices.Clone(events)
+	slices.SortStableFunc(ordered, func(a, b segmentEvent) int { return cmp.Compare(a.GroupID, b.GroupID) })
+	return ordered
+}
+
+func verifySealedRuns(file *os.File, segment SegmentMeta, header sealedIndexHeader, runs []sealedGroupRun, verifier *Engine, key [32]byte) error {
+	router, err := newLazyRouteReader(file, key, verifier.log.state.LogID, segment.ID, 0, true)
+	if err != nil {
+		return err
+	}
+	for i := range runs {
+		run := runs[i]
+		group := verifier.groups[run.GroupID]
+		if group == nil {
+			return ErrCorrupt
+		}
+		last := durableLast(group)
+		lastTerm := uint64(0)
+		if last != 0 {
+			lastTerm, err = termAt(group, nil, last)
+			if err != nil {
+				return err
+			}
+		}
+		wantSummary := sealedRunSummary{LastIndex: last, LastTerm: lastTerm, Hard: group.Hard, TruncateIndex: group.TruncateIndex, TruncateTerm: group.TruncateTerm, Checkpoint: group.Checkpoint, NodeIncarnation: group.NodeIncarnation, ReadyID: group.ReadyID, ReadyDigest: group.ReadyDigest, ReadyWaveID: group.ReadyWaveID, LatestWaveID: group.latestWaveID, LatestWaveDigest: group.latestWaveDigest, LatestWaveSequence: group.latestWaveSequence}
+		gotSummary := run.Summary
+		gotSummary.RetryOrdinal = 0
+		if gotSummary != wantSummary {
+			return fmt.Errorf("%w: group %d sealed summary", ErrCorrupt, run.GroupID)
+		}
+		first := sort.Search(len(group.Entries), func(j int) bool { return group.Entries[j].SegmentID >= segment.ID })
+		active := group.Entries[first:]
+		if len(active) == 0 {
+			if run.First != 0 {
+				return ErrCorrupt
+			}
+			continue
+		}
+		if run.First != active[0].Index || run.Last != active[len(active)-1].Index {
+			return ErrCorrupt
+		}
+		ref := sealedRunRef{SegmentID: segment.ID, GroupID: run.GroupID, First: run.First, Last: run.Last, RouteFirst: run.First, RouteLast: run.Last, DescriptorBase: segment.IndexOffset + uint64(header.DescriptorOffset) + run.DescriptorOrdinal*sealedRouteDescriptorBytes, DescriptorCount: run.DescriptorCount, BlockEntries: run.BlockEntries, ExtentOffset: run.ExtentOffset, ExtentBytes: run.ExtentBytes, Inline: run.Inline}
+		for j := range active {
+			route, routeErr := router.Point(ref, active[j].Index)
+			if routeErr != nil {
+				return routeErr
+			}
+			want := routeEntry{Term: active[j].Term, Type: uint16(active[j].Type), ExtentOffset: active[j].Offset, ExtentBytes: active[j].Bytes, ExtentID: active[j].ExtentID, DataOffset: active[j].DataOffset, DataBytes: active[j].DataBytes, BatchID: active[j].BatchID}
+			if route != want {
+				return ErrCorrupt
+			}
+		}
+	}
 	return nil
 }
 

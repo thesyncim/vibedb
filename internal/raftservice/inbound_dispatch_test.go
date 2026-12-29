@@ -1087,16 +1087,16 @@ func TestOwnerInboundPayloadBytesUsesMeasuredDecodeAndRejectsInvalidSynthetic(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	measured, err := inboundPayloadBytes(decoded)
-	if err != nil || measured != decoded.PayloadBytes() || measured <= 0 {
-		t.Fatalf("inboundPayloadBytes(decoded) = (%d, %v), want (%d, nil)", measured, err, decoded.PayloadBytes())
+	measured, _, err := validateInboundSize(decoded)
+	if err != nil || measured != int64(decoded.PayloadBytes()) || measured <= 0 {
+		t.Fatalf("validateInboundSize(decoded) = (%d, %v), want (%d, nil)", measured, err, decoded.PayloadBytes())
 	}
 
 	// Synthetic unmeasured snapshot message must still be rejected.
 	snap := &pb.Message{
 		Type: pb.MsgSnap.Enum(), From: peerServerU64(1), To: peerServerU64(2), Term: peerServerU64(3),
 	}
-	if _, err := inboundPayloadBytes(rafttransport.Inbound{Group: group, From: 1, Message: snap}); err == nil {
+	if _, _, err := validateInboundSize(rafttransport.Inbound{Group: group, From: 1, Message: snap}); err == nil {
 		t.Fatal("synthetic MsgSnap was unexpectedly accepted")
 	}
 }

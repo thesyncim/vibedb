@@ -734,22 +734,6 @@ func TestStaticRegistryConcurrentCOWReadWrite(t *testing.T) {
 		if err := registry.EnrollMember(intent, allow); err != nil {
 			t.Fatalf("round %d EnrollMember: %v", round, err)
 		}
-		if err := registry.RetireMember(MemberRetirementProof{
-			Group:             churnGroup,
-			MemberID:          2,
-			Node:              peer2,
-			AuthorityVersion:  1,
-			RosterDigest:      roster,
-			DirectoryRevision: registry.PeerDirectoryRevision(),
-		}); err != nil {
-			t.Fatalf("round %d RetireMember: %v", round, err)
-		}
-		if _, err := registry.Node(churnGroup, 2); !errors.Is(err, ErrMemberNotFound) {
-			t.Fatalf("round %d retired node still visible: %v", round, err)
-		}
-		if _, err := registry.Member(churnGroup, peer2); !errors.Is(err, ErrNodeNotFound) {
-			t.Fatalf("round %d retired member still visible: %v", round, err)
-		}
 		if err := registry.RemoveGroup(churnGroup, func(withdraw func()) error { withdraw(); return nil }); err != nil {
 			t.Fatalf("round %d RemoveGroup: %v", round, err)
 		}

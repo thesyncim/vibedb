@@ -12,31 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type generationCandidateLock struct {
-	root   *os.Root
-	file   *os.File
-	locked bool
-}
-
-func (candidate *generationCandidateLock) close() error {
-	if candidate == nil {
-		return nil
-	}
-	var err error
-	if candidate.locked {
-		err = storeio.UnlockWriter(candidate.file)
-		candidate.locked = false
-	}
-	if candidate.file != nil {
-		err = errors.Join(err, candidate.file.Close())
-		candidate.file = nil
-	}
-	if candidate.root != nil {
-		err = errors.Join(err, candidate.root.Close())
-		candidate.root = nil
-	}
-	return err
-}
+type generationCandidateLock = pinnedFileLease
 
 // lockGenerationCandidate streams and writer-locks one immutable freshly-built
 // candidate. It intentionally rejects later Ready records: the deterministic
@@ -146,8 +122,6 @@ func streamFreshGenerationRecords(
 	if file == nil || header == nil {
 		return generationSeal{}, ErrCorrupt
 	}
-	offset := int64(HeaderBytes)
-	previousDigest := header.headerDigest
 	retainedHash := newRetainedSuffixHash(header.reference.index, header.reference.term)
 	retainedLast := header.reference.index
 	retainedTerm := header.reference.term
@@ -157,63 +131,21 @@ func streamFreshGenerationRecords(
 	var recovered generationSeal
 	scan := recoveryScanner{decode: newRecordDecodeWorkspace(*header)}
 	defer scan.clear()
-	prefix := scan.prefix[:]
-	for sequence := uint64(1); sequence <= current.recordSequence; sequence++ {
-		if _, err := file.ReadAt(prefix, offset); err != nil {
-			return generationSeal{}, fmt.Errorf("%w: read candidate record %d prefix: %v",
-				ErrCorrupt, sequence, err)
-		}
-		envelope, err := inspectRecordPrefixWithWorkspace(prefix, *header, options, &scan.decode)
-		if err != nil {
-			return generationSeal{}, fmt.Errorf("candidate record %d: %w", sequence, err)
-		}
-		end, ok := addInt64(offset, envelope.total)
-		if !ok || end > current.walEnd {
-			return generationSeal{}, fmt.Errorf("%w: candidate record %d exceeds current",
-				ErrCorrupt, sequence)
-		}
-		if err := scan.readBody(file, offset, envelope.total); err != nil {
-			return generationSeal{}, fmt.Errorf("%w: read candidate record %d: %v",
-				ErrCorrupt, sequence, err)
-		}
-		record, err := unmarshalInspectedRecord(scan.data, envelope, *header, &scan.decode)
-		if err != nil {
-			return generationSeal{}, fmt.Errorf("candidate record %d: %w", sequence, err)
-		}
-		if record.envelope.sequence != sequence || record.envelope.previous != previousDigest {
-			return generationSeal{}, fmt.Errorf("%w: candidate record %d chain gap",
-				ErrCorrupt, sequence)
-		}
+	err := scanWALRecords(file, nil, header, current, options, ErrCorrupt, "candidate ", &scan, nil, func(sequence uint64, record decodedRecord) error {
 		switch {
 		case sequence == 1:
-			if record.envelope.kind != recordKindBootstrap ||
-				uint64(len(record.payload)) != header.reference.size ||
-				sha256.Sum256(record.payload) != header.reference.digest {
-				return generationSeal{}, fmt.Errorf("%w: candidate bootstrap reference", ErrCorrupt)
-			}
-			bootstrap, snapshotBytes, decodeErr := unmarshalBootstrap(
-				record.payload, header.identity.MemberID,
-			)
-			if decodeErr != nil {
-				return generationSeal{}, decodeErr
-			}
-			if bootstrap.Snapshot.GetMetadata().GetIndex() != header.reference.index ||
-				bootstrap.Snapshot.GetMetadata().GetTerm() != header.reference.term {
-				return generationSeal{}, fmt.Errorf("%w: candidate bootstrap metadata", ErrCorrupt)
-			}
-			header.topologyRecoveryEpoch = bootstrap.TopologyRecoveryEpoch
-			header.snapshot = bootstrap.Snapshot
-			header.snapshotBytes = snapshotBytes
+			_, decodeErr := decodeBootstrapRecord(record, header, ErrCorrupt, "candidate ")
+			return decodeErr
 
 		case record.envelope.kind == recordKindRetainedEntries && recovered.hard == nil:
 			if retainedIncarnation == 0 {
 				retainedIncarnation = record.envelope.incarnation
 			} else if retainedIncarnation != record.envelope.incarnation {
-				return generationSeal{}, fmt.Errorf("%w: candidate retained incarnation", ErrCorrupt)
+				return fmt.Errorf("%w: candidate retained incarnation", ErrCorrupt)
 			}
 			entries, decodeErr := unmarshalRetainedEntriesView(record.payload, options)
 			if decodeErr != nil {
-				return generationSeal{}, decodeErr
+				return decodeErr
 			}
 			for _, entry := range entries {
 				footprint := uint64(32 + len(entry.GetData()))
@@ -223,7 +155,7 @@ func streamFreshGenerationRecords(
 					footprint > uint64(options.maxLiveBytes) ||
 					retainedBytes > math.MaxUint64-footprint ||
 					retainedBytes > uint64(options.maxLiveBytes)-footprint {
-					return generationSeal{}, fmt.Errorf("%w: candidate retained sequence", ErrCorrupt)
+					return fmt.Errorf("%w: candidate retained sequence", ErrCorrupt)
 				}
 				retainedLast = entry.GetIndex()
 				retainedTerm = entry.GetTerm()
@@ -234,36 +166,30 @@ func streamFreshGenerationRecords(
 
 		case record.envelope.kind == recordKindGenerationSeal && recovered.hard == nil:
 			if sequence != current.recordSequence {
-				return generationSeal{}, fmt.Errorf("%w: candidate seal is not terminal", ErrCorrupt)
+				return fmt.Errorf("%w: candidate seal is not terminal", ErrCorrupt)
 			}
 			seal, decodeErr := unmarshalGenerationSeal(record.payload)
 			if decodeErr != nil {
-				return generationSeal{}, decodeErr
+				return decodeErr
 			}
-			if record.envelope.incarnation != seal.sourceCurrentIncarnation ||
-				(retainedIncarnation != 0 && retainedIncarnation != seal.sourceCurrentIncarnation) ||
-				seal.identityDigest != generationIdentityDigest(header.identity) ||
-				seal.topologyRecoveryEpoch != header.topologyRecoveryEpoch ||
-				seal.baseIndex != header.reference.index || seal.baseTerm != header.reference.term ||
-				seal.bootstrapDigest != header.reference.digest ||
-				seal.confDigest != generationConfDigest(header.snapshot.GetMetadata().GetConfState()) ||
-				seal.suffixFirst != header.reference.index+1 || seal.suffixLast != retainedLast ||
-				seal.suffixCount != retainedCount || seal.suffixBytes != retainedBytes ||
-				seal.suffixDigest != retainedHash.finish() ||
-				seal.hard.GetTerm() < retainedTerm || seal.hard.GetCommit() < seal.baseIndex ||
-				seal.hard.GetCommit() > retainedLast {
-				return generationSeal{}, fmt.Errorf("%w: candidate generation seal binding", ErrCorrupt)
+			if !generationSealMatchesReplay(
+				seal, *header, record.envelope.incarnation, retainedIncarnation,
+				header.reference.index+1, retainedLast, retainedCount, retainedBytes,
+				retainedHash.finish(), retainedTerm,
+			) {
+				return fmt.Errorf("%w: candidate generation seal binding", ErrCorrupt)
 			}
 			recovered = seal
 
 		default:
-			return generationSeal{}, fmt.Errorf("%w: candidate is not a fresh generation", ErrCorrupt)
+			return fmt.Errorf("%w: candidate is not a fresh generation", ErrCorrupt)
 		}
-		previousDigest = record.digest
-		offset = end
+		return nil
+	})
+	if err != nil {
+		return generationSeal{}, err
 	}
-	if recovered.hard == nil || offset != current.walEnd ||
-		previousDigest != current.chainDigest || header.snapshot == nil ||
+	if recovered.hard == nil || header.snapshot == nil ||
 		current.first != recovered.suffixFirst || current.last != recovered.suffixLast ||
 		current.currentIncarnation != recovered.sourceCurrentIncarnation ||
 		current.retryPresent || current.retry != (retryKey{}) ||
@@ -278,6 +204,28 @@ func streamFreshGenerationRecords(
 		return generationSeal{}, fmt.Errorf("%w: candidate current does not bind generation", ErrCorrupt)
 	}
 	return recovered, nil
+}
+
+func generationSealMatchesReplay(
+	seal generationSeal,
+	header headerState,
+	envelopeIncarnation, retainedIncarnation uint64,
+	suffixFirst, suffixLast, suffixCount, suffixBytes uint64,
+	suffixDigest [sha256.Size]byte,
+	minHardTerm uint64,
+) bool {
+	return envelopeIncarnation == seal.sourceCurrentIncarnation &&
+		(retainedIncarnation == 0 || retainedIncarnation == seal.sourceCurrentIncarnation) &&
+		seal.identityDigest == generationIdentityDigest(header.identity) &&
+		seal.topologyRecoveryEpoch == header.topologyRecoveryEpoch &&
+		seal.baseIndex == header.reference.index && seal.baseTerm == header.reference.term &&
+		seal.bootstrapDigest == header.reference.digest &&
+		seal.confDigest == generationConfDigest(header.snapshot.GetMetadata().GetConfState()) &&
+		seal.suffixFirst == suffixFirst && seal.suffixLast == suffixLast &&
+		seal.suffixCount == suffixCount && seal.suffixBytes == suffixBytes &&
+		seal.suffixDigest == suffixDigest &&
+		seal.hard.GetTerm() >= minHardTerm && seal.hard.GetCommit() >= seal.baseIndex &&
+		seal.hard.GetCommit() <= suffixLast
 }
 
 func (builder *GenerationBuilder) candidateSealMatches(

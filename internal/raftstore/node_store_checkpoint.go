@@ -122,23 +122,22 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	if _, err = f.Write(header[:]); err == nil {
 		_, err = f.Write(ciphertext)
 	}
-	if err == nil && s.checkpointHookTest != nil {
-		err = s.checkpointHookTest(CheckpointTempWritten)
-	}
+	var renamed bool
 	if err == nil {
-		err = f.Sync()
-	}
-	if err == nil && s.checkpointHookTest != nil {
-		err = s.checkpointHookTest(CheckpointFileSynced)
-	}
-	if err == nil {
-		err = f.Close()
-	}
-	if err == nil {
-		err = os.Rename(tmp, final)
+		var onTempWritten, onFileSynced, onRenamed, onDirSynced func() error
+		if s.checkpointHookTest != nil {
+			onTempWritten = func() error { return s.checkpointHookTest(CheckpointTempWritten) }
+			onFileSynced = func() error { return s.checkpointHookTest(CheckpointFileSynced) }
+			onRenamed = func() error { return s.checkpointHookTest(CheckpointRenamed) }
+			onDirSynced = func() error { return s.checkpointHookTest(CheckpointDirectorySynced) }
+		}
+		renamed, _, err = syncAndPublishTempFile(
+			f, tmp, final, filepath.Join(s.dir, nodeCheckpointDir),
+			onTempWritten, onFileSynced, onRenamed, onDirSynced,
+		)
 	}
 	if err != nil {
-		if s.checkpointLeaveTempTest {
+		if renamed || s.checkpointLeaveTempTest {
 			return seglog.Checkpoint{}, err
 		}
 		_ = f.Close()
@@ -149,20 +148,47 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 		}
 		return seglog.Checkpoint{}, errors.Join(ErrCheckpointUnwritten, err)
 	}
-	if s.checkpointHookTest != nil {
-		err = s.checkpointHookTest(CheckpointRenamed)
-	}
-	if err == nil {
-		err = syncNodeDirectory(filepath.Join(s.dir, nodeCheckpointDir))
-	}
-	if err == nil && s.checkpointHookTest != nil {
-		err = s.checkpointHookTest(CheckpointDirectorySynced)
-	}
-	if err != nil {
-		return seglog.Checkpoint{}, err
-	}
 	published = true
 	return seglog.Checkpoint{ID: id, Index: index, Term: term}, nil
+}
+
+func syncAndPublishTempFile(
+	file *os.File, tmp, final, dir string,
+	onTempWritten, onFileSynced, onRenamed, onDirSynced func() error,
+) (renamed, hookFailed bool, err error) {
+	if onTempWritten != nil {
+		if err = onTempWritten(); err != nil {
+			return false, true, err
+		}
+	}
+	if err = file.Sync(); err != nil {
+		return false, false, err
+	}
+	if onFileSynced != nil {
+		if err = onFileSynced(); err != nil {
+			return false, true, err
+		}
+	}
+	if err = file.Close(); err != nil {
+		return false, false, err
+	}
+	if err = os.Rename(tmp, final); err != nil {
+		return false, false, err
+	}
+	if onRenamed != nil {
+		if err = onRenamed(); err != nil {
+			return true, true, err
+		}
+	}
+	if err = syncNodeDirectory(dir); err != nil {
+		return true, false, err
+	}
+	if onDirSynced != nil {
+		if err = onDirSynced(); err != nil {
+			return true, true, err
+		}
+	}
+	return true, false, nil
 }
 
 func syncNodeDirectory(path string) error {

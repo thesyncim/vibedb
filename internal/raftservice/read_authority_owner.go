@@ -163,12 +163,27 @@ func readAuthoritySourceFallback(err error, fenceOK bool) bool {
 		errors.Is(err, replicatedstate.ErrReadBehind)
 }
 
+func (owner *Owner) confirmReadAuthority(
+	ctx context.Context,
+	fence ServingFence,
+	generation *ownerGeneration,
+	permit *servingFencePermit,
+	token raftauthority.AuthorityToken,
+	canRetry bool,
+) (retry bool, err error) {
+	if err = owner.validateReadAuthority(ctx, fence, generation, permit, token); err != nil {
+		retry = canRetry && readAuthorityFallback(err)
+		owner.recordAuthorityValidation(fence.Group, err, retry)
+		return retry, err
+	}
+	owner.recordAuthorityHit(fence.Group)
+	return false, nil
+}
+
 func (owner *Owner) recordAuthorityValidation(
 	group raftmember.GroupKey, err error, retry bool,
 ) {
-	if owner == nil || err == nil || errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOwnerClosed) ||
-		errors.Is(err, ErrIngressFull) || errors.Is(err, ErrInvalidOwner) {
+	if owner == nil || !readAuthorityFallback(err) {
 		return
 	}
 	owner.metrics.observeAuthorityReadValidationFailure(group)
@@ -183,32 +198,22 @@ func (owner *Owner) recordAuthorityHit(group raftmember.GroupKey) {
 	}
 }
 
-func (owner *Owner) enqueuePointRead(
-	ctx context.Context, request PointReadRequest, key []byte, forceReadIndex bool,
+func (owner *Owner) enqueueAuthorizedPointRead(
+	ctx context.Context,
+	fence ServingFence,
+	minimumApplied uint64,
+	capability serviceauthz.Capability,
+	authorize ProposalAuthorization,
+	payloadBytes int,
+	forceReadIndex bool,
 ) (ownerReply, error) {
 	delivery := owner.acquireReadDelivery()
 	return owner.enqueueRead(ctx, ownerRequest{
-		kind: requestReadLinear, group: request.Fence.Group, reply: delivery.reply,
-		bytes: int64(cap(key)), read: readRequest{
-			fence: request.Fence, minimumApplied: request.MinimumApplied,
-			delivery: delivery, authorize: request.Authorize,
-			authorityEligible: request.Capability == serviceauthz.CapabilityDataRead && !forceReadIndex,
-			forceReadIndex:    forceReadIndex,
-			authorityFallback: forceReadIndex,
-		},
-	}, delivery)
-}
-
-func (owner *Owner) enqueuePointBatchRead(
-	ctx context.Context, request PointReadBatchRequest, packed []byte, forceReadIndex bool,
-) (ownerReply, error) {
-	delivery := owner.acquireReadDelivery()
-	return owner.enqueueRead(ctx, ownerRequest{
-		kind: requestReadLinear, group: request.Fence.Group, reply: delivery.reply,
-		bytes: int64(cap(packed)), read: readRequest{
-			fence: request.Fence, minimumApplied: request.MinimumApplied,
-			delivery: delivery, authorize: request.Authorize,
-			authorityEligible: request.Capability == serviceauthz.CapabilityDataRead && !forceReadIndex,
+		kind: requestReadLinear, group: fence.Group, reply: delivery.reply,
+		bytes: int64(payloadBytes), read: readRequest{
+			fence: fence, minimumApplied: minimumApplied,
+			delivery: delivery, authorize: authorize,
+			authorityEligible: capability == serviceauthz.CapabilityDataRead && !forceReadIndex,
 			forceReadIndex:    forceReadIndex,
 			authorityFallback: forceReadIndex,
 		},

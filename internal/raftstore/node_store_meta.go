@@ -223,9 +223,7 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 	for index, descriptor := range descriptors {
 		if isRetiredGroupDescriptor(descriptor) {
 			retiredKey := retiredDescriptorLogKey(descriptor)
-			position, found := slices.BinarySearchFunc(order, descriptor.GroupID, func(i uint32, group [16]byte) int {
-				return bytes.Compare(descriptors[i].GroupID[:], group[:])
-			})
+			position, found := findDescriptorOrder(descriptors, order, descriptor.GroupID)
 			if !found || descriptors[order[position]].LogKey != retiredKey || descriptors[order[position]].StoreID != descriptor.StoreID {
 				return ErrCorrupt
 			}
@@ -233,9 +231,7 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 			retiredLogKeys = append(retiredLogKeys, retiredKey)
 			continue
 		}
-		position, found := slices.BinarySearchFunc(order, descriptor.GroupID, func(i uint32, group [16]byte) int {
-			return bytes.Compare(descriptors[i].GroupID[:], group[:])
-		})
+		position, found := findDescriptorOrder(descriptors, order, descriptor.GroupID)
 		if found {
 			if !replacementDescriptor(descriptors[order[position]], descriptor) {
 				return ErrCorrupt

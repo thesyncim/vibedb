@@ -46,8 +46,10 @@ func TestEncodeOutboundAndPreflightAllocateNothingWithCallerBuffer(t *testing.T)
 	}); got != 0 {
 		t.Fatalf("outbound preflight allocations = %v, want 0", got)
 	}
+	var slab InboundDecodeSlab
+	var hb *heartbeatSlot
 	if got := testing.AllocsPerRun(1000, func() {
-		if preflightErr := preflightOrdinaryPayload(payload); preflightErr != nil {
+		if _, preflightErr := decodeCanonicalOrdinaryMessage(payload, outbound.From, outbound.To, &slab, nil, &hb); preflightErr != nil {
 			panic(preflightErr)
 		}
 	}); got != 0 {

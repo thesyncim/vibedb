@@ -34,12 +34,8 @@ func (registry *StaticRegistry) authoritySlot(group raftmember.GroupKey) *author
 		if g, ok := snap.lookupGroup(group); ok {
 			return g.authority
 		}
-		return nil
 	}
-	if slot := registry.staticAuthority(group); slot != nil {
-		return slot
-	}
-	return registry.dynamicAuthority(group)
+	return nil
 }
 
 // InstallTransitionGrant installs an exact catalog-replicated grant at a legal
@@ -155,8 +151,8 @@ func (current *authorityView) grantFitsCommittedCut(grant membershipgrant.Grant)
 	if current.version == grant.InitialReplicaSetVersion {
 		return exactInitialGrantCut(current.roles, grant)
 	}
-	return exactLearnerGrantCut(current.roles, grant) ||
-		exactPromotedGrantCut(current.roles, grant) ||
+	return exactProgressedGrantCut(current.roles, grant, MemberLearner) ||
+		exactProgressedGrantCut(current.roles, grant, MemberVoter) ||
 		exactCompletedGrantCut(current.roles, grant)
 }
 
@@ -170,14 +166,6 @@ func exactInitialGrantCut(roles memberRoleList, grant membershipgrant.Grant) boo
 		}
 	}
 	return true
-}
-
-func exactLearnerGrantCut(roles memberRoleList, grant membershipgrant.Grant) bool {
-	return exactProgressedGrantCut(roles, grant, MemberLearner)
-}
-
-func exactPromotedGrantCut(roles memberRoleList, grant membershipgrant.Grant) bool {
-	return exactProgressedGrantCut(roles, grant, MemberVoter)
 }
 
 func exactProgressedGrantCut(

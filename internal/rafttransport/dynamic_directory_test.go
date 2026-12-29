@@ -156,21 +156,6 @@ func TestEnrollExistingMemberCertifiesBothRegistryStoragePaths(t *testing.T) {
 			if registry.PeerDirectoryRevision() != beforeRevision+1 {
 				t.Fatal("idempotent certification advanced directory revision")
 			}
-			if err := registry.RetireMember(MemberRetirementProof{
-				Group: group, MemberID: 2, Node: remote, AuthorityVersion: 1,
-				RosterDigest: roster, DirectoryRevision: registry.PeerDirectoryRevision(),
-			}); err != nil {
-				t.Fatalf("retire certified member: %v", err)
-			}
-			if _, err := registry.Node(group, 2); !errors.Is(err, ErrMemberNotFound) {
-				t.Fatalf("retired mapping remains visible: %v", err)
-			}
-			if got := registry.effectiveMemberCount(registry.dynamic.Load()); got != 1 {
-				t.Fatalf("retirement member count: got %d want 1", got)
-			}
-			if err := registry.EnrollMember(intent, EnrollmentVerifierFunc(allowEnrollment)); err == nil {
-				t.Fatal("obsolete enrollment replay restored a retired mapping")
-			}
 		})
 	}
 }
@@ -302,27 +287,6 @@ func TestEnrollPeerRefreshesMonotonicDirectoryRevisionWithoutRotatingGrant(t *te
 	}
 }
 
-func TestEmptyRegistryRestoresCertifiedLocalIncarnation(t *testing.T) {
-	group := testGroup(206)
-	domain := TrustDomain{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation}
-	local := testNode(1)
-	key := sha256.Sum256([]byte("restored-local-key"))
-	registry, err := NewEmptyRegistryWithLocalPeer(PhysicalPeer{
-		NodeID: local, TrustDomain: domain, Incarnation: 9, Revision: 14,
-		ServiceKeyDigest: key, Endpoint: "127.0.0.1:25009", State: PeerEnrolled,
-	}, Limits{MaxGroups: 1, MaxMembers: 2, MaxPeers: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	peer, err := registry.PhysicalPeer(local)
-	if err != nil || peer.Incarnation != 9 || peer.Revision != 14 || peer.ServiceKeyDigest != key {
-		t.Fatalf("restored local peer=%+v err=%v", peer, err)
-	}
-	if err := registry.VerifyPeerBinding(PeerIdentity{TrustDomain: domain, Node: local}, key); err != nil {
-		t.Fatalf("restored local key binding: %v", err)
-	}
-}
-
 func TestEnrollmentDoesNotFenceCurrentMemberReplication(t *testing.T) {
 	group := testGroup(202)
 	members := []Member{
@@ -375,142 +339,6 @@ func TestEnrollmentDoesNotFenceCurrentMemberReplication(t *testing.T) {
 		Group: group, From: 1, To: 4, Message: frameTestMessage(pb.MsgHeartbeat, 1, 4),
 	}); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("ungranted target traffic error = %v, want ErrUnauthorized", err)
-	}
-}
-
-func TestEnrollmentDigestRotatesAcrossCompletedReplacement(t *testing.T) {
-	group := testGroup(204)
-	members := []Member{
-		{Group: group, ReplicaSetVersion: 1, MemberID: 1, Node: testNode(1), Role: MemberVoter},
-		{Group: group, ReplicaSetVersion: 1, MemberID: 2, Node: testNode(2), Role: MemberVoter},
-		{Group: group, ReplicaSetVersion: 1, MemberID: 3, Node: testNode(3), Role: MemberVoter},
-	}
-	newRegistry := func(local NodeID) *StaticRegistry {
-		registry, err := NewStaticRegistry(local, members, Limits{
-			MaxGroups: 1, MaxMembers: 5, MaxPeers: 5,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return registry
-	}
-	sender := newRegistry(testNode(2))
-	oldReceiver := newRegistry(testNode(3))
-	updatedReceiver := newRegistry(testNode(3))
-	firstDigest, ok := sender.rosterDigest(group)
-	if !ok {
-		t.Fatal("missing initial roster digest")
-	}
-	firstTarget := testNode(4)
-	for _, registry := range []*StaticRegistry{sender, oldReceiver, updatedReceiver} {
-		if err := registry.EnrollMember(
-			dynamicPeerIntent(registry, firstTarget, 4, group, 4, firstDigest),
-			EnrollmentVerifierFunc(allowEnrollment),
-		); err != nil {
-			t.Fatalf("first EnrollMember: %v", err)
-		}
-		grant := replacementTestGrant(group, 1, 4, firstTarget, [3]uint64{1, 2, 3})
-		if err := registry.InstallTransitionGrant(grant); err != nil {
-			t.Fatalf("InstallTransitionGrant: %v", err)
-		}
-		if err := registry.PublishCommittedAuthority(group, 2, &pb.ConfState{
-			Voters: []uint64{1, 2, 3}, Learners: []uint64{4},
-		}); err != nil {
-			t.Fatalf("publish learner cut: %v", err)
-		}
-		if err := registry.PublishCommittedAuthority(group, 3, &pb.ConfState{
-			Voters: []uint64{1, 2, 3, 4},
-		}); err != nil {
-			t.Fatalf("publish promotion cut: %v", err)
-		}
-	}
-	firstCycleDigest, ok := sender.rosterDigest(group)
-	if !ok || firstCycleDigest == firstDigest {
-		t.Fatalf("first replacement did not change roster digest: %x", firstCycleDigest)
-	}
-	for _, registry := range []*StaticRegistry{sender, oldReceiver, updatedReceiver} {
-		if err := registry.CompleteRosterHandoff(RosterHandoffProof{
-			Group: group, LegacyDigest: firstDigest, CurrentDigest: firstCycleDigest,
-			AuthorityVersion: 3, DirectoryRevision: registry.PeerDirectoryRevision(),
-		}); err != nil {
-			t.Fatalf("complete first roster handoff: %v", err)
-		}
-		if err := registry.PublishCommittedAuthority(group, 4, &pb.ConfState{
-			Voters: []uint64{2, 3, 4},
-		}); err != nil {
-			t.Fatalf("publish source removal cut: %v", err)
-		}
-	}
-	queuedBeforeCompaction, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-		Group: group, From: 2, To: 3, Message: frameTestMessage(pb.MsgHeartbeat, 2, 3),
-	})
-	if err != nil {
-		t.Fatalf("pre-compaction queued frame: %v", err)
-	}
-	for _, registry := range []*StaticRegistry{sender, oldReceiver, updatedReceiver} {
-		grant := replacementTestGrant(group, 1, 4, firstTarget, [3]uint64{1, 2, 3})
-		if err := registry.RevokeTransitionGrant(grant); err != nil {
-			t.Fatalf("revoke completed grant: %v", err)
-		}
-		before := registry.PeerDirectoryRevision()
-		if err := registry.RetireMember(MemberRetirementProof{
-			Group: group, MemberID: 1, Node: testNode(1),
-			AuthorityVersion: 4, RosterDigest: firstCycleDigest,
-			DirectoryRevision: before,
-		}); err != nil {
-			t.Fatalf("compact removed source mapping: %v", err)
-		}
-	}
-	secondDigest, ok := sender.rosterDigest(group)
-	if !ok || secondDigest == firstCycleDigest {
-		t.Fatalf("source compaction did not change roster digest: %x", secondDigest)
-	}
-	if _, err := oldReceiver.DecodeInbound(testPeerIdentity(oldReceiver, testNode(2)), queuedBeforeCompaction); err != nil {
-		t.Fatalf("old receiver rejected queued pre-compaction frame: %v", err)
-	}
-	for _, registry := range []*StaticRegistry{sender, oldReceiver, updatedReceiver} {
-		if err := registry.CompleteRosterHandoff(RosterHandoffProof{
-			Group: group, LegacyDigest: firstCycleDigest, CurrentDigest: secondDigest,
-			AuthorityVersion: 4, DirectoryRevision: registry.PeerDirectoryRevision(),
-		}); err != nil {
-			t.Fatalf("complete compaction roster handoff: %v", err)
-		}
-	}
-	secondTarget := testNode(5)
-	for _, registry := range []*StaticRegistry{sender, updatedReceiver} {
-		intent := dynamicPeerIntent(registry, secondTarget, 5, group, 5, secondDigest)
-		intent.Member.ReplicaSetVersion = 4
-		if err := registry.EnrollMember(
-			intent,
-			EnrollmentVerifierFunc(allowEnrollment),
-		); err != nil {
-			t.Fatalf("second EnrollMember: %v", err)
-		}
-	}
-	frame, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-		Group: group, From: 2, To: 3, Message: frameTestMessage(pb.MsgHeartbeat, 2, 3),
-	})
-	if err != nil {
-		t.Fatalf("old-member traffic after second enrollment: %v", err)
-	}
-	header, _, err := parseFrame(frame)
-	if err != nil || header.roster != ([32]byte{}) {
-		t.Fatalf("second-cycle outbound roster = %x, parse error %v; want adjacent %x", header.roster, err, secondDigest)
-	}
-	// The receiver that stopped after source compaction is still on secondDigest
-	// and accepts the queued frame during the staggered update.
-	if _, err := oldReceiver.DecodeInbound(testPeerIdentity(oldReceiver, testNode(2)), frame); err != nil {
-		t.Fatalf("old receiver rejected queued frame: %v", err)
-	}
-	// The second-cycle receiver has a new current digest and one adjacent legacy
-	// cut (secondDigest), so the same preencoded frame remains admissible.
-	if _, err := updatedReceiver.DecodeInbound(testPeerIdentity(updatedReceiver, testNode(2)), frame); err != nil {
-		t.Fatalf("updated receiver rejected queued frame: %v", err)
-	}
-	if _, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-		Group: group, From: 2, To: 5, Message: frameTestMessage(pb.MsgHeartbeat, 2, 5),
-	}); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("ungranted second target traffic error = %v, want ErrUnauthorized", err)
 	}
 }
 
@@ -583,8 +411,16 @@ func TestEmptyTransportEnrollsAndRetiresBoundedPeer(t *testing.T) {
 	}
 	var retired []NodeID
 	registry.OnPeerRetired(func(node NodeID) { retired = append(retired, node) })
-	if err := transport.RetirePeer(remote); err != nil {
-		t.Fatalf("RetirePeer: %v", err)
+	peerRecord, err := registry.PhysicalPeer(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.RetirePhysicalPeer(PeerRetirementProof{
+		NodeID: remote, Incarnation: peerRecord.Incarnation, Revision: peerRecord.Revision,
+		DirectoryRevision: registry.PeerDirectoryRevision(),
+		DirectoryDigest:   registry.PeerDirectoryDigest(),
+	}); err != nil {
+		t.Fatalf("RetirePhysicalPeer: %v", err)
 	}
 	if len(retired) != 1 || retired[0] != remote {
 		t.Fatalf("retirement hook saw %v, want exactly %v", retired, remote)

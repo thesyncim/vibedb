@@ -344,40 +344,81 @@ func validateExistingCatalogCheckpoint(dir string, checkpoint catalogCheckpoint,
 	return digest, nil
 }
 
+type parsedCheckpointHeader struct {
+	generation, tail           uint64
+	logID, id                  [16]byte
+	catalogHash, anchorHash    [32]byte
+	anchorID, anchorGeneration uint64
+	count, baseSeq             uint64
+	groupCount, summaryBytes   uint64
+	contentBytes, segmentBytes uint64
+}
+
+func parseCatalogCheckpointHeader(file *os.File, stat os.FileInfo) (parsedCheckpointHeader, error) {
+	if stat.Size() < catalogCheckpointHeaderBytes+catalogCheckpointTrailerBytes || stat.Size() > int64(catalogCheckpointMaxBytes) {
+		return parsedCheckpointHeader{}, ErrCorrupt
+	}
+	var header [catalogCheckpointHeaderBytes]byte
+	if err := readFullAt(file, header[:], 0); err != nil {
+		return parsedCheckpointHeader{}, err
+	}
+	if !bytes.Equal(header[:8], catalogCheckpointMagic[:]) ||
+		binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker ||
+		binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes ||
+		!allZero(header[12:16]) {
+		return parsedCheckpointHeader{}, ErrCorrupt
+	}
+	h := parsedCheckpointHeader{
+		generation:       binary.LittleEndian.Uint64(header[16:24]),
+		tail:             binary.LittleEndian.Uint64(header[56:64]),
+		anchorID:         binary.LittleEndian.Uint64(header[96:104]),
+		anchorGeneration: binary.LittleEndian.Uint64(header[104:112]),
+		count:            binary.LittleEndian.Uint64(header[144:152]),
+		baseSeq:          binary.LittleEndian.Uint64(header[152:160]),
+		groupCount:       binary.LittleEndian.Uint64(header[160:168]),
+		summaryBytes:     binary.LittleEndian.Uint64(header[168:176]),
+		contentBytes:     uint64(stat.Size() - catalogCheckpointTrailerBytes),
+	}
+	copy(h.logID[:], header[24:40])
+	copy(h.id[:], header[40:56])
+	copy(h.catalogHash[:], header[64:96])
+	copy(h.anchorHash[:], header[112:144])
+	h.segmentBytes = h.count * catalogCheckpointEntryBytes
+	if h.count > catalogCheckpointMaxEntries || h.segmentBytes/catalogCheckpointEntryBytes != h.count ||
+		h.summaryBytes > uint64(catalogCheckpointMaxBytes) ||
+		uint64(catalogCheckpointHeaderBytes)+h.segmentBytes > h.contentBytes ||
+		uint64(catalogCheckpointHeaderBytes)+h.segmentBytes+h.summaryBytes != h.contentBytes {
+		return parsedCheckpointHeader{}, ErrCorrupt
+	}
+	return h, nil
+}
+
 func authenticateCheckpointPath(path string, wantID fileID, wantLogID [16]byte, wantHash [32]byte, key [32]byte) (os.FileInfo, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	stat, err := file.Stat()
-	if err != nil || stat.Size() < catalogCheckpointHeaderBytes+catalogCheckpointTrailerBytes || stat.Size() > int64(catalogCheckpointMaxBytes) {
+	if err != nil {
 		_ = file.Close()
 		return nil, errors.Join(ErrCorrupt, err)
 	}
-	var header [catalogCheckpointHeaderBytes]byte
+	h, err := parseCatalogCheckpointHeader(file, stat)
 	var trailer [catalogCheckpointTrailerBytes]byte
-	if err = readFullAt(file, header[:], 0); err == nil {
-		err = readFullAt(file, trailer[:], stat.Size()-catalogCheckpointTrailerBytes)
+	if err == nil {
+		err = readFullAt(file, trailer[:], int64(h.contentBytes))
 	}
 	if err != nil {
 		_ = file.Close()
 		return nil, err
 	}
-	var id, logID [16]byte
-	var catalogHash, anchorHash, digest [32]byte
-	copy(logID[:], header[24:40])
-	copy(id[:], header[40:56])
-	copy(catalogHash[:], header[64:96])
-	copy(anchorHash[:], header[112:144])
+	var digest [32]byte
 	copy(digest[:], trailer[:32])
-	count, summaryBytes := binary.LittleEndian.Uint64(header[144:152]), binary.LittleEndian.Uint64(header[168:176])
-	contentBytes := uint64(stat.Size() - catalogCheckpointTrailerBytes)
-	segmentBytes := count * catalogCheckpointEntryBytes
-	if key == ([32]byte{}) || !bytes.Equal(header[:8], catalogCheckpointMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes || !allZero(header[12:16]) || id != [16]byte(wantID) || logID != wantLogID || digest != wantHash || count > catalogCheckpointMaxEntries || segmentBytes/catalogCheckpointEntryBytes != count || summaryBytes > uint64(catalogCheckpointMaxBytes) || uint64(catalogCheckpointHeaderBytes)+segmentBytes > contentBytes || uint64(catalogCheckpointHeaderBytes)+segmentBytes+summaryBytes != contentBytes {
+	if key == ([32]byte{}) || h.id != [16]byte(wantID) || h.logID != wantLogID || digest != wantHash {
 		_ = file.Close()
 		return nil, ErrCorrupt
 	}
-	if _, err = verifyCatalogCheckpointMAC(file, contentBytes, trailer[:], key); err != nil {
+	if _, err = verifyCatalogCheckpointMAC(file, h.contentBytes, trailer[:], key); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -410,30 +451,17 @@ func readCatalogCheckpointFile(file *os.File, slot metadataSlot, key [32]byte) (
 		return nil, checkpointBase{}, metadataCatalogStart, zero, 0, nil
 	}
 	stat, err := file.Stat()
-	if err != nil || stat.Size() < catalogCheckpointHeaderBytes+catalogCheckpointTrailerBytes || stat.Size() > int64(catalogCheckpointMaxBytes) {
+	if err != nil {
 		return nil, checkpointBase{}, 0, zero, 0, errors.Join(ErrCorrupt, err)
 	}
-	var header [catalogCheckpointHeaderBytes]byte
-	if err = readFullAt(file, header[:], 0); err != nil {
+	h, err := parseCatalogCheckpointHeader(file, stat)
+	if err != nil {
 		return nil, checkpointBase{}, 0, zero, 0, err
 	}
-	if !bytes.Equal(header[:8], catalogCheckpointMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes || !allZero(header[12:16]) {
-		return nil, checkpointBase{}, 0, zero, 0, ErrCorrupt
-	}
-	generation, tail := binary.LittleEndian.Uint64(header[16:24]), binary.LittleEndian.Uint64(header[56:64])
-	var logID, gotID [16]byte
-	copy(logID[:], header[24:40])
-	copy(gotID[:], header[40:56])
-	var catalogHash, anchorHash [32]byte
-	copy(catalogHash[:], header[64:96])
-	anchorID, anchorGeneration := binary.LittleEndian.Uint64(header[96:104]), binary.LittleEndian.Uint64(header[104:112])
-	copy(anchorHash[:], header[112:144])
-	count := binary.LittleEndian.Uint64(header[144:152])
-	base := checkpointBase{Sequence: binary.LittleEndian.Uint64(header[152:160])}
-	groupCount, summaryBytes := binary.LittleEndian.Uint64(header[160:168]), binary.LittleEndian.Uint64(header[168:176])
-	segmentBytes := count * catalogCheckpointEntryBytes
-	contentBytes := uint64(stat.Size() - catalogCheckpointTrailerBytes)
-	if count > catalogCheckpointMaxEntries || segmentBytes/catalogCheckpointEntryBytes != count || summaryBytes > uint64(catalogCheckpointMaxBytes) || uint64(catalogCheckpointHeaderBytes)+segmentBytes > contentBytes || uint64(catalogCheckpointHeaderBytes)+segmentBytes+summaryBytes != contentBytes || (groupCount == 0) != (base.Sequence == 0) || logID != slot.LogID || gotID != slot.CheckpointID || tail != slot.CheckpointTail || tail > slot.CatalogTail || generation > slot.Generation || catalogHash == zero || anchorID != slot.AnchorID || anchorGeneration != slot.AnchorGeneration || anchorHash != slot.AnchorHash {
+	generation, tail, anchorID, anchorGeneration, anchorHash := h.generation, h.tail, h.anchorID, h.anchorGeneration, h.anchorHash
+	count, groupCount, summaryBytes, contentBytes := h.count, h.groupCount, h.summaryBytes, h.contentBytes
+	base := checkpointBase{Sequence: h.baseSeq}
+	if (groupCount == 0) != (base.Sequence == 0) || h.logID != slot.LogID || h.id != slot.CheckpointID || tail != slot.CheckpointTail || tail > slot.CatalogTail || generation > slot.Generation || h.catalogHash == zero || anchorID != slot.AnchorID || anchorGeneration != slot.AnchorGeneration || anchorHash != slot.AnchorHash {
 		return nil, checkpointBase{}, 0, zero, 0, ErrCorrupt
 	}
 	var trailer [catalogCheckpointTrailerBytes]byte
@@ -482,7 +510,7 @@ func readCatalogCheckpointFile(file *os.File, slot metadataSlot, key [32]byte) (
 	if _, readErr := reader.ReadByte(); readErr != io.EOF {
 		return nil, checkpointBase{}, 0, zero, 0, ErrCorrupt
 	}
-	return segments, base, tail, catalogHash, generation, nil
+	return segments, base, tail, h.catalogHash, generation, nil
 }
 
 func verifyCatalogCheckpointMAC(file *os.File, contentBytes uint64, trailer []byte, key [32]byte) ([32]byte, error) {

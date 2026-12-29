@@ -44,10 +44,6 @@ const (
 
 var reclaimPublishHook func(reclaimPublishPhase) error
 
-func reclaimThresholdReached(count, limit int, bytes, capacity uint64) bool {
-	return reclaimThresholdReachedWithMinimum(count, limit, bytes, capacity, reclaimMinSegments)
-}
-
 func reclaimThresholdReachedWithMinimum(count, limit int, bytes, capacity uint64, minimum int) bool {
 	if count == 0 {
 		return false
@@ -112,6 +108,35 @@ func (e *Engine) StartReclaimDeadPrefix() error {
 	}
 }
 
+func (e *Engine) deadPrefixCut(limit int) (cut int, reclaimedBytes uint64, overflow bool) {
+	for cut < len(e.log.state.Segments) && cut < limit {
+		segment := e.log.state.Segments[cut]
+		if segment.State != SegmentSealed || cut >= len(e.reclaimAfter) || e.liveSealed[segment.ID] != 0 || e.reclaimAfter[cut] == 0 || e.reclaimAfter[cut] > e.sealedSequence {
+			break
+		}
+		if reclaimedBytes > ^uint64(0)-segment.Bytes {
+			return cut, reclaimedBytes, true
+		}
+		reclaimedBytes += segment.Bytes
+		cut++
+	}
+	return cut, reclaimedBytes, false
+}
+
+func (e *Engine) submitCleanupTicket(ticket *reclaimTicket) (*reclaimTicket, error) {
+	e.cleanupTicket = ticket
+	e.metaMu.Unlock()
+	if err := e.enqueueCleanupTicket(ticket); err != nil {
+		e.metaMu.Lock()
+		if e.cleanupTicket == ticket {
+			e.cleanupTicket = nil
+		}
+		e.metaMu.Unlock()
+		return nil, err
+	}
+	return ticket, nil
+}
+
 func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	e.metaMu.Lock()
 	if e.sealPending {
@@ -146,25 +171,9 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 			return e.beginReclaim()
 		}
 		if slot.ReclaimPhase == reclaimNone {
-			// Checkpoint-file retirement is already an authenticated maintenance
-			// ticket. It shares the cleaner with segment retirement and must not
-			// be interpreted as a segment cut.
-			ticket := &reclaimTicket{
-				slot:           slot,
-				done:           make(chan error, 1),
-				checkpointOnly: true,
-			}
-			e.cleanupTicket = ticket
-			e.metaMu.Unlock()
-			if err := e.enqueueCleanupTicket(ticket); err != nil {
-				e.metaMu.Lock()
-				if e.cleanupTicket == ticket {
-					e.cleanupTicket = nil
-				}
-				e.metaMu.Unlock()
-				return nil, err
-			}
-			return ticket, nil
+			return e.submitCleanupTicket(&reclaimTicket{
+				slot: slot, done: make(chan error, 1), checkpointOnly: true,
+			})
 		}
 		if slot.RetiredReserveMask != 0 {
 			e.metaMu.Unlock()
@@ -179,37 +188,20 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 		}
 		e.metaMu.Lock()
 		slot = e.log.metadata.slot
-		ticket := &reclaimTicket{slot: slot, retired: append([]retiredDescriptor(nil), slot.Retired[:slot.RetiredCount]...), done: make(chan error, 1), checkpointOnly: slot.ReclaimPhase == reclaimNone}
-		e.cleanupTicket = ticket
-		e.metaMu.Unlock()
-		if err := e.enqueueCleanupTicket(ticket); err != nil {
-			e.metaMu.Lock()
-			if e.cleanupTicket == ticket {
-				e.cleanupTicket = nil
-			}
-			e.metaMu.Unlock()
-			return nil, err
-		}
-		return ticket, nil
+		return e.submitCleanupTicket(&reclaimTicket{
+			slot: slot, retired: append([]retiredDescriptor(nil), slot.Retired[:slot.RetiredCount]...),
+			done: make(chan error, 1), checkpointOnly: slot.ReclaimPhase == reclaimNone,
+		})
 	}
 	if e.cleanupTicket != nil || e.maintenanceBusy || e.log == nil || e.log.usable() != nil || e.log.metadata == nil || e.log.metadata.needsHealing || e.log.metadata.slot.HasPending || e.log.metadata.slot.ReclaimPhase != reclaimNone {
 		e.metaMu.Unlock()
 		return nil, errBoundsReclaimBusy
 	}
 	limit := min(e.reclaimMaxSegments, maxRetiredSegments)
-	cut := 0
-	usedBytes := uint64(0)
-	for cut < len(e.log.state.Segments) && cut < limit {
-		segment := e.log.state.Segments[cut]
-		if segment.State != SegmentSealed || cut >= len(e.reclaimAfter) || e.liveSealed[segment.ID] != 0 || e.reclaimAfter[cut] == 0 || e.reclaimAfter[cut] > e.sealedSequence {
-			break
-		}
-		if usedBytes > ^uint64(0)-segment.Bytes {
-			e.metaMu.Unlock()
-			return nil, ErrBounds
-		}
-		usedBytes += segment.Bytes
-		cut++
+	cut, usedBytes, overflow := e.deadPrefixCut(limit)
+	if overflow {
+		e.metaMu.Unlock()
+		return nil, ErrBounds
 	}
 	if !reclaimThresholdReachedWithMinimum(cut, limit, usedBytes, e.log.state.SegmentCapacity, e.reclaimMinSegments) {
 		e.metaMu.Unlock()
@@ -279,38 +271,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	if err = runReclaimHook(reclaimPreparedPublished); err != nil {
 		return nil, err
 	}
-	checkpointBID := derivedCheckpointID(e.authKey, baseSlot.LogID, cutA.Generation+1, tail, catalogHash, anchor.ID, anchor.Generation, anchor.Hash, checkpointRoleReclaimB)
-	checkpointB := checkpointA
-	checkpointB.ID, checkpointB.Generation = checkpointBID, cutA.Generation+1
-	checkpointBHash, err := catalogCheckpointWriter(e.log.dir, checkpointB, e.authKey)
-	if err != nil {
-		return nil, fmt.Errorf("reclaim checkpoint B: %w", err)
-	}
-	if err = runReclaimHook(reclaimCheckpointBPublished); err != nil {
-		return nil, err
-	}
-	cutB := cutA
-	cutB.Generation++
-	cutB.ReclaimPhase = reclaimDurable
-	cutB.PreviousCheckpointID, cutB.PreviousCheckpointTail, cutB.PreviousCheckpointHash = cutB.CheckpointID, cutB.CheckpointTail, cutB.CheckpointHash
-	cutB.CheckpointID, cutB.CheckpointTail, cutB.CheckpointHash = [16]byte(checkpointBID), tail, checkpointBHash
-	if validateErr := validateMetadataSlot(cutB); validateErr != nil {
-		cleanupUnpublishedCheckpoint(e.log.dir, checkpointB, checkpointBHash, e.authKey)
-		return nil, fmt.Errorf("reclaim cut B slot: %w", validateErr)
-	}
-	e.metadataMu.Lock()
-	_, err = e.publishMetadataLocked(cutB, nil, nil)
-	e.metadataMu.Unlock()
-	if err != nil {
-		e.metaMu.Lock()
-		e.log.poison(err)
-		e.metaMu.Unlock()
-	}
-	if err != nil {
-		cleanupUnpublishedCheckpoint(e.log.dir, checkpointB, checkpointBHash, e.authKey)
-		return nil, fmt.Errorf("reclaim cut B: %w", err)
-	}
-	if err = runReclaimHook(reclaimDurablePublished); err != nil {
+	if _, err = e.publishReclaimCutB(cutA, retained, false); err != nil {
 		return nil, err
 	}
 	nextSegments := retained
@@ -326,17 +287,79 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	ticket := &reclaimTicket{slot: slot, retired: append([]retiredDescriptor(nil), slot.Retired[:slot.RetiredCount]...), done: make(chan error, 1)}
 	e.maintenanceBusy = false
 	maintenanceHeld = false
-	e.cleanupTicket = ticket
-	e.metaMu.Unlock()
-	if err := e.enqueueCleanupTicket(ticket); err != nil {
-		e.metaMu.Lock()
-		if e.cleanupTicket == ticket {
-			e.cleanupTicket = nil
-		}
-		e.metaMu.Unlock()
-		return nil, err
+	return e.submitCleanupTicket(ticket)
+}
+
+func (e *Engine) publishReclaimCutB(slot metadataSlot, retained []SegmentMeta, updateGen bool) (metadataSlot, error) {
+	checkpointID := derivedCheckpointID(e.authKey, slot.LogID, slot.Generation+1, slot.CatalogTail, slot.CatalogHash, slot.AnchorID, slot.AnchorGeneration, slot.AnchorHash, checkpointRoleReclaimB)
+	checkpoint := catalogCheckpoint{
+		ID: checkpointID, LogID: slot.LogID, Generation: slot.Generation + 1, Tail: slot.CatalogTail,
+		CatalogHash: slot.CatalogHash, AnchorID: slot.AnchorID, AnchorGeneration: slot.AnchorGeneration,
+		AnchorHash: slot.AnchorHash, Segments: retained, BaseSequence: e.sealedSequence,
+		GroupIDs: e.sealedSummaryOrder, GroupSummaries: e.sealedSummaries,
 	}
-	return ticket, nil
+	checkpointHash, err := catalogCheckpointWriter(e.log.dir, checkpoint, e.authKey)
+	if err != nil {
+		return metadataSlot{}, fmt.Errorf("reclaim checkpoint B: %w", err)
+	}
+	if err = runReclaimHook(reclaimCheckpointBPublished); err != nil {
+		return metadataSlot{}, err
+	}
+	next := slot
+	next.Generation++
+	next.ReclaimPhase = reclaimDurable
+	next.PreviousCheckpointID, next.PreviousCheckpointTail, next.PreviousCheckpointHash = next.CheckpointID, next.CheckpointTail, next.CheckpointHash
+	next.CheckpointID, next.CheckpointTail, next.CheckpointHash = [16]byte(checkpointID), next.CatalogTail, checkpointHash
+	if !updateGen {
+		if validateErr := validateMetadataSlot(next); validateErr != nil {
+			cleanupUnpublishedCheckpoint(e.log.dir, checkpoint, checkpointHash, e.authKey)
+			return metadataSlot{}, fmt.Errorf("reclaim cut B slot: %w", validateErr)
+		}
+	}
+	var applyFn func(metadataSlot)
+	if updateGen {
+		applyFn = func(s metadataSlot) { e.log.state.Generation = s.Generation }
+	}
+	e.metadataMu.Lock()
+	published, pubErr := e.publishMetadataLocked(next, nil, applyFn)
+	e.metadataMu.Unlock()
+	if pubErr != nil {
+		e.poisonEngine(pubErr)
+		cleanupUnpublishedCheckpoint(e.log.dir, checkpoint, checkpointHash, e.authKey)
+		return metadataSlot{}, fmt.Errorf("reclaim cut B: %w", pubErr)
+	}
+	if err = runReclaimHook(reclaimDurablePublished); err != nil {
+		return metadataSlot{}, err
+	}
+	return published, nil
+}
+
+func (e *Engine) publishPairedClear(clearA metadataSlot, hookFirst, hookSecond reclaimPublishPhase) error {
+	clearA.Generation++
+	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
+	if err != nil {
+		e.poisonEngine(err)
+		return err
+	}
+	if hookFirst != 0 {
+		if err := runReclaimHook(hookFirst); err != nil {
+			return err
+		}
+	}
+	clearB := publishedA
+	clearB.Generation++
+	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
+		e.log.state.Generation = s.Generation
+	}); err != nil {
+		e.poisonEngine(err)
+		return err
+	}
+	if hookSecond != 0 {
+		if err := runReclaimHook(hookSecond); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Engine) poisonEngine(err error) {
@@ -370,31 +393,8 @@ func (e *Engine) resumeReclaim() error {
 		for len(retained) != 0 && retained[0].ID <= slot.AnchorID {
 			retained = retained[1:]
 		}
-		checkpointID := derivedCheckpointID(e.authKey, slot.LogID, slot.Generation+1, slot.CatalogTail, slot.CatalogHash, slot.AnchorID, slot.AnchorGeneration, slot.AnchorHash, checkpointRoleReclaimB)
-		checkpoint := catalogCheckpoint{ID: checkpointID, LogID: slot.LogID, Generation: slot.Generation + 1, Tail: slot.CatalogTail, CatalogHash: slot.CatalogHash, AnchorID: slot.AnchorID, AnchorGeneration: slot.AnchorGeneration, AnchorHash: slot.AnchorHash, Segments: retained, BaseSequence: e.sealedSequence, GroupIDs: e.sealedSummaryOrder, GroupSummaries: e.sealedSummaries}
-		checkpointHash, err := catalogCheckpointWriter(e.log.dir, checkpoint, e.authKey)
+		published, err := e.publishReclaimCutB(slot, retained, true)
 		if err != nil {
-			return err
-		}
-		if err = runReclaimHook(reclaimCheckpointBPublished); err != nil {
-			return err
-		}
-		next := slot
-		next.Generation++
-		next.ReclaimPhase = reclaimDurable
-		next.PreviousCheckpointID, next.PreviousCheckpointTail, next.PreviousCheckpointHash = next.CheckpointID, next.CheckpointTail, next.CheckpointHash
-		next.CheckpointID, next.CheckpointTail, next.CheckpointHash = [16]byte(checkpointID), next.CatalogTail, checkpointHash
-		e.metadataMu.Lock()
-		published, pubErr := e.publishMetadataLocked(next, nil, func(s metadataSlot) {
-			e.log.state.Generation = s.Generation
-		})
-		e.metadataMu.Unlock()
-		if pubErr != nil {
-			e.poisonEngine(pubErr)
-			cleanupUnpublishedCheckpoint(e.log.dir, checkpoint, checkpointHash, e.authKey)
-			return pubErr
-		}
-		if err = runReclaimHook(reclaimDurablePublished); err != nil {
 			return err
 		}
 		slot = published
@@ -651,29 +651,9 @@ func (e *Engine) finishRetiredFiles(ticket *reclaimTicket) error {
 		}
 	}
 	clearA := latest
-	clearA.Generation++
 	clearA.ReclaimPhase, clearA.RetiredCount, clearA.RetiredReserveMask = reclaimNone, 0, 0
 	clear(clearA.Retired[:])
-	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
-	if err != nil {
-		e.poisonEngine(err)
-		e.metadataMu.Unlock()
-		return err
-	}
-	if err := runReclaimHook(reclaimQueueClearFirst); err != nil {
-		e.metadataMu.Unlock()
-		return err
-	}
-	clearB := publishedA
-	clearB.Generation++
-	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
-		e.log.state.Generation = s.Generation
-	}); err != nil {
-		e.poisonEngine(err)
-		e.metadataMu.Unlock()
-		return err
-	}
-	if err := runReclaimHook(reclaimQueueClearSecond); err != nil {
+	if err := e.publishPairedClear(clearA, reclaimQueueClearFirst, reclaimQueueClearSecond); err != nil {
 		e.metadataMu.Unlock()
 		return err
 	}
@@ -846,24 +826,10 @@ func (e *Engine) removeCheckpointRetirementTicket(ticket []retiredCheckpointDesc
 		}
 	}
 	clearA := latest
-	clearA.Generation++
 	clearA.RetiredCheckpointCount = remainingCount
 	clear(clearA.RetiredCheckpoints[:])
 	copy(clearA.RetiredCheckpoints[:], remaining[:remainingCount])
-	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
-	if err != nil {
-		e.poisonEngine(err)
-		return err
-	}
-	clearB := publishedA
-	clearB.Generation++
-	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
-		e.log.state.Generation = s.Generation
-	}); err != nil {
-		e.poisonEngine(err)
-		return err
-	}
-	return nil
+	return e.publishPairedClear(clearA, 0, 0)
 }
 
 // StragglerPin identifies one group whose live sealed run is blocking

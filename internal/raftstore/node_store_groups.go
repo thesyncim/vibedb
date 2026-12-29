@@ -13,17 +13,50 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+func (s *NodeStore) lockUsable(sequenced bool) error {
+	s.mu.Lock()
+	if err := s.usable(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if sequenced != (s.sequencer != nil) {
+		s.mu.Unlock()
+		if s.sequencer != nil {
+			return ErrSequencerActive
+		}
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (s *NodeStore) persistControlWave(op string, wave seglog.Wave, checkBackpressure, describe bool) error {
+	if err := s.engine.PersistWave(wave); err != nil {
+		if fatal := s.engine.FatalError(); fatal != nil {
+			s.poisonWithStateLock(fatal)
+			return errors.Join(ErrPersistenceUnknown, err, fatal)
+		}
+		if checkBackpressure && errors.Is(err, seglog.ErrBackpressure) {
+			return errors.Join(ErrDurabilityBackpressure, err)
+		}
+		if describe {
+			return s.describeRejectedWave(op, wave, err)
+		}
+		return err
+	}
+	if err := s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return errors.Join(ErrPersistenceUnknown, err)
+	}
+	return nil
+}
+
 // BeginIncarnations durably allocates the exact next incarnation for each
 // caller-sorted group in one control wave and one durability barrier.
 func (s *NodeStore) BeginIncarnations(groups []uint64) ([]GroupIncarnation, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(false); err != nil {
 		return nil, err
 	}
-	if s.sequencer != nil {
-		return nil, ErrSequencerActive
-	}
+	defer s.mu.Unlock()
 	if len(groups) == 0 || len(groups) > MaxPersistGroupBatches {
 		return nil, ErrInvalid
 	}
@@ -35,14 +68,10 @@ func (s *NodeStore) BeginIncarnations(groups []uint64) ([]GroupIncarnation, erro
 }
 
 func (s *NodeStore) beginIncarnationsSequenced(groups []uint64, requests []GroupIncarnation) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(true); err != nil {
 		return err
 	}
-	if s.sequencer == nil {
-		return ErrInvalid
-	}
+	defer s.mu.Unlock()
 	return s.beginIncarnationsLocked(groups, requests)
 }
 
@@ -76,26 +105,18 @@ func (s *NodeStore) beginIncarnationsLocked(groups []uint64, requests []GroupInc
 // PersistIncarnations is the exact retry form for an allocation whose sync
 // outcome was unknown. A request already durable with ReadyID zero is omitted.
 func (s *NodeStore) PersistIncarnations(requests []GroupIncarnation) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(false); err != nil {
 		return err
 	}
-	if s.sequencer != nil {
-		return ErrSequencerActive
-	}
+	defer s.mu.Unlock()
 	return s.persistIncarnationsLocked(requests)
 }
 
 func (s *NodeStore) persistIncarnationsSequenced(requests []GroupIncarnation) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(true); err != nil {
 		return err
 	}
-	if s.sequencer == nil {
-		return ErrInvalid
-	}
+	defer s.mu.Unlock()
 	return s.persistIncarnationsLocked(requests)
 }
 
@@ -159,14 +180,10 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 // initial CreateNodeStore groups return zero until their first runtime starts.
 // It is disabled once the node sequencer owns submission ordering.
 func (s *NodeStore) RegisterGroup(descriptor GroupDescriptor) (GroupIncarnation, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(false); err != nil {
 		return GroupIncarnation{}, err
 	}
-	if s.sequencer != nil {
-		return GroupIncarnation{}, ErrSequencerActive
-	}
+	defer s.mu.Unlock()
 	return s.registerGroupLocked(descriptor, nil)
 }
 
@@ -179,14 +196,10 @@ func (s *NodeStore) RegisterGroup(descriptor GroupDescriptor) (GroupIncarnation,
 // A retry preserves the current incarnation, including zero for initial groups
 // that have never started a runtime.
 func (s *NodeStore) RegisterGroupWithSnapshot(descriptor GroupDescriptor, snapshot *pb.Snapshot) (GroupIncarnation, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	if err := s.lockUsable(false); err != nil {
 		return GroupIncarnation{}, err
 	}
-	if s.sequencer != nil {
-		return GroupIncarnation{}, ErrSequencerActive
-	}
+	defer s.mu.Unlock()
 	if snapshot == nil {
 		return GroupIncarnation{}, ErrInvalid
 	}
@@ -200,14 +213,8 @@ func (s *NodeStore) RegisterGroupWithSnapshot(descriptor GroupDescriptor, snapsh
 func (s *NodeStore) registerGroupSequencedAt(
 	descriptor GroupDescriptor, snapshot *pb.Snapshot, incarnation uint64, replaces *GroupDescriptor,
 ) (GroupIncarnation, error) {
-	s.mu.Lock()
-	if err := s.usable(); err != nil {
-		s.mu.Unlock()
+	if err := s.lockUsable(true); err != nil {
 		return GroupIncarnation{}, err
-	}
-	if s.sequencer == nil {
-		s.mu.Unlock()
-		return GroupIncarnation{}, ErrInvalid
 	}
 	result, previousCP, err := s.registerGroupLockedMode(descriptor, snapshot, incarnation, true, replaces)
 	s.mu.Unlock()
@@ -219,13 +226,6 @@ func (s *NodeStore) registerGroupSequencedAt(
 
 func (s *NodeStore) registerGroupLocked(descriptor GroupDescriptor, snapshot *pb.Snapshot) (GroupIncarnation, error) {
 	result, _, err := s.registerGroupLockedMode(descriptor, snapshot, 1, false, nil)
-	return result, err
-}
-
-func (s *NodeStore) registerGroupLockedAt(
-	descriptor GroupDescriptor, snapshot *pb.Snapshot, incarnation uint64,
-) (GroupIncarnation, error) {
-	result, _, err := s.registerGroupLockedMode(descriptor, snapshot, incarnation, true, nil)
 	return result, err
 }
 
@@ -243,9 +243,7 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 			return GroupIncarnation{}, groupCheckpointKey{}, err
 		}
 	}
-	position, found := slices.BinarySearchFunc(s.descriptorOrder, descriptor.GroupID, func(index uint32, target [16]byte) int {
-		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
-	})
+	position, found := findDescriptorOrder(s.descriptors, s.descriptorOrder, descriptor.GroupID)
 	var previous GroupDescriptor
 	var previousCP groupCheckpointKey
 	var retiredIncarnation uint64
@@ -403,16 +401,8 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	if err = s.packWaveExtents(waveID, waveCount); err != nil {
 		return GroupIncarnation{}, groupCheckpointKey{}, err
 	}
-	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:waveCount], Blob: s.cipherArena}); err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return GroupIncarnation{}, groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
+	if err = s.persistControlWave("register group", seglog.Wave{ID: waveID, Batches: s.waveBatches[:waveCount], Blob: s.cipherArena}, false, false); err != nil {
 		return GroupIncarnation{}, groupCheckpointKey{}, err
-	}
-	if err = s.proveNamespace(); err != nil {
-		s.poisonWithStateLock(err)
-		return GroupIncarnation{}, groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err)
 	}
 	s.stateMu.Lock()
 	s.descriptors = append(s.descriptors, descriptor)
@@ -497,9 +487,7 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) (groupCheckpointKey, err
 	if groupID == ([16]byte{}) {
 		return groupCheckpointKey{}, ErrInvalid
 	}
-	position, found := slices.BinarySearchFunc(s.descriptorOrder, groupID, func(index uint32, target [16]byte) int {
-		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
-	})
+	position, found := findDescriptorOrder(s.descriptors, s.descriptorOrder, groupID)
 	if !found {
 		return groupCheckpointKey{}, nil
 	}
@@ -539,19 +527,8 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) (groupCheckpointKey, err
 		return groupCheckpointKey{}, err
 	}
 	retireWave := seglog.Wave{ID: waveID, Batches: s.waveBatches[:2], Blob: s.cipherArena}
-	if err = s.engine.PersistWave(retireWave); err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
-		if errors.Is(err, seglog.ErrBackpressure) {
-			return groupCheckpointKey{}, errors.Join(ErrDurabilityBackpressure, err)
-		}
-		return groupCheckpointKey{}, s.describeRejectedWave("retire group", retireWave, err)
-	}
-	if err = s.proveNamespace(); err != nil {
-		s.poisonWithStateLock(err)
-		return groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err)
+	if err = s.persistControlWave("retire group", retireWave, true, true); err != nil {
+		return groupCheckpointKey{}, err
 	}
 	s.stateMu.Lock()
 	s.descriptors = append(s.descriptors, tombstone)
@@ -595,9 +572,7 @@ func (s *NodeStore) isActiveLogKeyLocked(logKey uint64) bool {
 			return false
 		}
 	}
-	position, found := slices.BinarySearchFunc(s.descriptorOrder, d.GroupID, func(index uint32, target [16]byte) int {
-		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
-	})
+	position, found := findDescriptorOrder(s.descriptors, s.descriptorOrder, d.GroupID)
 	return found && s.descriptors[s.descriptorOrder[position]].LogKey == logKey
 }
 
@@ -690,19 +665,5 @@ func (s *NodeStore) truncateDeadLogKeyLocked(logKey uint64) error {
 	digest := sha256.Sum256(canonical[:])
 	var waveID seglog.WaveID
 	copy(waveID[:], digest[:16])
-	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:1]}); err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
-		if errors.Is(err, seglog.ErrBackpressure) {
-			return errors.Join(ErrDurabilityBackpressure, err)
-		}
-		return err
-	}
-	if err = s.proveNamespace(); err != nil {
-		s.poisonWithStateLock(err)
-		return errors.Join(ErrPersistenceUnknown, err)
-	}
-	return nil
+	return s.persistControlWave("truncate dead log key", seglog.Wave{ID: waveID, Batches: s.waveBatches[:1]}, true, false)
 }

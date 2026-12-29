@@ -71,14 +71,11 @@ func openFamilyManifest(
 		return fail(err)
 	}
 	stageBase := base + ".stage"
-	stage, stageErr := root.Lstat(stageBase)
-	switch {
-	case errors.Is(stageErr, os.ErrNotExist):
-	case stageErr != nil:
+	present, stageErr := inspectPinnedSameInode(root, stageBase, entry, ErrNamespaceChanged)
+	if stageErr != nil {
 		return fail(stageErr)
-	case !stage.Mode().IsRegular() || !os.SameFile(stage, entry):
-		return fail(ErrNamespaceChanged)
-	default:
+	}
+	if present {
 		// The stage hard link is a durable witness that an earlier official
 		// link publication returned outcome-unknown. Settle that parent barrier
 		// before ordinary Open may serve the family.
@@ -313,39 +310,12 @@ func createFamilyManifest(
 	); err != nil {
 		return nil, cleanup(persistenceError("prove WAL family manifest", true, err))
 	}
-	if err := root.Link(stageBase, base); err != nil {
-		entry, entryErr := root.Lstat(base)
-		fileInfo, fileErr := file.Stat()
-		switch {
-		case entryErr == nil && fileErr == nil && entry.Mode().IsRegular() &&
-			os.SameFile(entry, fileInfo):
-			// The no-replace link landed despite the reported error.
-		case errors.Is(entryErr, os.ErrNotExist) && fileErr == nil:
-			return nil, cleanup(persistenceError("publish WAL family manifest", false, err))
-		case entryErr == nil && fileErr == nil:
-			return nil, cleanup(errors.Join(ErrGenerationConflict, err))
-		default:
-			published = true
-			return nil, cleanup(persistenceError(
-				"settle WAL family manifest publication", true,
-				errors.Join(err, entryErr, fileErr),
-			))
-		}
-	}
-	published = true
-	if err := options.ops.syncDirectory(root); err != nil {
-		return nil, cleanup(persistenceError("sync WAL family manifest directory", true, err))
-	}
-	if err := root.Remove(stageBase); err != nil {
-		return nil, cleanup(persistenceError("remove WAL family manifest stage", true, err))
-	}
-	if err := options.ops.syncDirectory(root); err != nil {
-		return nil, cleanup(persistenceError("sync WAL family manifest stage removal", true, err))
-	}
-	if err := proveNamedSizedFile(
-		root, parentPath, directoryInfo, base, file, familyManifestBytes,
-	); err != nil {
-		return nil, cleanup(persistenceError("re-prove WAL family manifest", true, err))
+	published, err = publishPinnedLink(
+		root, parentPath, directoryInfo, stageBase, base, file, familyManifestBytes,
+		root.Link, options.ops.syncDirectory, ErrGenerationConflict, "WAL family manifest",
+	)
+	if err != nil {
+		return nil, cleanup(err)
 	}
 	ownedKey := key
 	ownedKey.ID = strings.Clone(key.ID)
@@ -362,55 +332,10 @@ func reclaimFamilyManifestStage(
 	base string,
 	options normalizedOptions,
 ) error {
-	// The deterministic stage name cannot be reused until a parent barrier has
-	// settled any earlier outcome-unknown unlink. Otherwise a crash may expose an
-	// old inode under the name after a different family image has been created.
-	if err := options.ops.syncDirectory(root); err != nil {
-		return persistenceError("settle WAL family stage namespace", true, err)
-	}
-	pinnedDirectory, err := root.Stat(".")
-	if err != nil || !os.SameFile(directoryInfo, pinnedDirectory) {
-		return errors.Join(ErrNamespaceChanged, err)
-	}
-	entry, err := root.Lstat(base)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil || !entry.Mode().IsRegular() {
-		return errors.Join(ErrGenerationConflict, err)
-	}
-	file, err := root.OpenFile(base, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	locked := false
-	defer func() {
-		if locked {
-			_ = storeio.UnlockWriter(file)
-		}
-		_ = file.Close()
-	}()
-	if err := storeio.LockWriter(file); err != nil {
-		return errors.Join(ErrLocked, err)
-	}
-	locked = true
-	pinnedDirectory, err = root.Stat(".")
-	if err != nil || !os.SameFile(directoryInfo, pinnedDirectory) {
-		return errors.Join(ErrNamespaceChanged, err)
-	}
-	pinned, entryErr := root.Lstat(base)
-	fileInfo, fileErr := file.Stat()
-	if entryErr != nil || fileErr != nil || !pinned.Mode().IsRegular() ||
-		!os.SameFile(pinned, fileInfo) {
-		return errors.Join(ErrNamespaceChanged, entryErr, fileErr)
-	}
-	if err := root.Remove(base); err != nil {
-		return err
-	}
-	if err := options.ops.syncDirectory(root); err != nil {
-		return persistenceError("reclaim WAL family manifest stage", true, err)
-	}
-	return nil
+	return reclaimPinnedStage(
+		root, directoryInfo, base, ErrGenerationConflict,
+		options.ops.syncDirectory, "WAL family manifest stage", true,
+	)
 }
 
 func (manifest *familyManifest) writeNext(

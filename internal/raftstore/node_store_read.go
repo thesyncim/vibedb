@@ -107,28 +107,55 @@ func (v *GroupView) LogBounds() (last, commit uint64, err error) {
 	return cut.last, max(cut.commit, cut.liveCommit), err
 }
 
-func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
+func (v *GroupView) acquirePinnedCheckpoint(useCache bool) (seglog.Checkpoint, seglog.GroupMetadata, uint64, error) {
 	s := v.store
 	s.stateMu.RLock()
 	if err := s.usableReadLocked(); err != nil {
 		s.stateMu.RUnlock()
-		return nil, nil, err
+		return seglog.Checkpoint{}, seglog.GroupMetadata{}, 0, err
 	}
-	state, ok := s.engine.Metadata(v.group)
-	if !ok {
-		s.stateMu.RUnlock()
-		return nil, nil, raft.ErrUnavailable
+	var (
+		cp    seglog.Checkpoint
+		state seglog.GroupMetadata
+		found bool
+		err   error
+	)
+	if useCache {
+		cp, found, err = v.cachedCheckpoint()
+		if err != nil {
+			s.stateMu.RUnlock()
+			return seglog.Checkpoint{}, seglog.GroupMetadata{}, 0, err
+		}
+	}
+	if !found {
+		var ok bool
+		state, ok = s.engine.Metadata(v.group)
+		if !ok {
+			s.stateMu.RUnlock()
+			return seglog.Checkpoint{}, seglog.GroupMetadata{}, 0, raft.ErrUnavailable
+		}
+		if !useCache {
+			state = s.liveNodeMetadata(v.group, state)
+		}
+		cp = state.Checkpoint
 	}
 	descriptor, ok := s.descriptorForLogKey(v.group)
 	if !ok {
 		s.stateMu.RUnlock()
-		return nil, nil, ErrCorrupt
+		return seglog.Checkpoint{}, seglog.GroupMetadata{}, 0, ErrCorrupt
 	}
-	state = s.liveNodeMetadata(v.group, state)
-	s.pinCheckpoint(v.group, state.Checkpoint.ID)
+	s.pinCheckpoint(v.group, cp.ID)
 	s.stateMu.RUnlock()
-	defer s.unpinCheckpoint(v.group, state.Checkpoint.ID)
-	snapshot, err := s.loadCheckpointForMember(v.group, descriptor.MemberID, state.Checkpoint)
+	return cp, state, descriptor.MemberID, nil
+}
+
+func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
+	cp, state, memberID, err := v.acquirePinnedCheckpoint(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer v.store.unpinCheckpoint(v.group, cp.ID)
+	snapshot, err := v.store.loadCheckpointForMember(v.group, memberID, cp)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -137,34 +164,12 @@ func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
 }
 
 func (v *GroupView) Snapshot() (*pb.Snapshot, error) {
-	s := v.store
-	s.stateMu.RLock()
-	if err := s.usableReadLocked(); err != nil {
-		s.stateMu.RUnlock()
-		return nil, err
-	}
-	cp, found, err := v.cachedCheckpoint()
+	cp, _, memberID, err := v.acquirePinnedCheckpoint(true)
 	if err != nil {
-		s.stateMu.RUnlock()
 		return nil, err
 	}
-	if !found {
-		state, ok := s.engine.Metadata(v.group)
-		if !ok {
-			s.stateMu.RUnlock()
-			return nil, raft.ErrUnavailable
-		}
-		cp = state.Checkpoint
-	}
-	descriptor, ok := s.descriptorForLogKey(v.group)
-	if !ok {
-		s.stateMu.RUnlock()
-		return nil, ErrCorrupt
-	}
-	s.pinCheckpoint(v.group, cp.ID)
-	s.stateMu.RUnlock()
-	defer s.unpinCheckpoint(v.group, cp.ID)
-	return s.loadCheckpointForMember(v.group, descriptor.MemberID, cp)
+	defer v.store.unpinCheckpoint(v.group, cp.ID)
+	return v.store.loadCheckpointForMember(v.group, memberID, cp)
 }
 
 // CheckpointIndex returns the durable checkpoint base index for this group
@@ -360,32 +365,14 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 			var origLen int
 			var encoded []byte
 			if loc.Bytes != 0 {
-				if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
-					if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
-						ws.lease.Close()
-						return nil, ErrBounds
-					}
-					if uint64(cap(ws.cipherBuf)) < loc.Bytes {
-						ws.cipherBuf = make([]byte, int(loc.Bytes))
-					}
-					var ciphertext []byte
-					var readErr error
-					if ws.lease.Valid() {
-						ciphertext, readErr = ws.lease.Read(loc, ws.cipherBuf[:int(loc.Bytes)])
-					} else {
-						ciphertext, readErr = s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
-					}
-					if readErr != nil {
-						ws.lease.Close()
+				if readErr := s.readExtentPlaintext(ws, loc, false); readErr != nil {
+					ws.lease.Close()
+					if !errors.Is(readErr, ErrBounds) && !errors.Is(readErr, ErrCorrupt) {
 						if coordErr := s.coordinateReadError(); coordErr != nil {
 							return nil, coordErr
 						}
-						return nil, readErr
 					}
-					if err := s.decryptExtentIntoWorkspace(ws, loc, ciphertext); err != nil {
-						ws.lease.Close()
-						return nil, err
-					}
+					return nil, readErr
 				}
 				if loc.DataOffset > uint64(len(ws.plainBuf)) || loc.DataBytes > uint64(len(ws.plainBuf))-loc.DataOffset {
 					ws.lease.Close()
@@ -542,30 +529,44 @@ func (s *NodeStore) readEntry(group uint64, loc seglog.EntryLocation) (*pb.Entry
 	return s.readEntryWithWorkspace(ws, loc)
 }
 
+func (s *NodeStore) readExtentPlaintext(ws *nodeReadWorkspace, loc seglog.EntryLocation, prepare bool) error {
+	if ws.cacheValid && ws.cachedSegment == loc.SegmentID && ws.cachedOffset == loc.Offset &&
+		ws.cachedBatch == loc.BatchID && ws.cachedExtent == loc.ExtentID {
+		return nil
+	}
+	if prepare {
+		if err := s.engine.PrepareSegment(loc.SegmentID); err != nil {
+			return err
+		}
+	}
+	if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
+		return ErrBounds
+	}
+	if prepare && loc.Bytes < uint64(s.crypto.aead.Overhead()) {
+		return ErrCorrupt
+	}
+	if uint64(cap(ws.cipherBuf)) < loc.Bytes {
+		ws.cipherBuf = make([]byte, int(loc.Bytes))
+	}
+	var ciphertext []byte
+	var err error
+	if !prepare && ws.lease.Valid() {
+		ciphertext, err = ws.lease.Read(loc, ws.cipherBuf[:int(loc.Bytes)])
+	} else {
+		ciphertext, err = s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
+	}
+	if err != nil {
+		return err
+	}
+	return s.decryptExtentIntoWorkspace(ws, loc, ciphertext)
+}
+
 func (s *NodeStore) readEntryWithWorkspace(ws *nodeReadWorkspace, loc seglog.EntryLocation) (*pb.Entry, error) {
 	if loc.Bytes == 0 {
 		return newEntrySlab(loc.Term, loc.Index, loc.Type, nil), nil
 	}
-	if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
-		if err := s.engine.PrepareSegment(loc.SegmentID); err != nil {
-			return nil, err
-		}
-		if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
-			return nil, ErrBounds
-		}
-		if loc.Bytes < uint64(s.crypto.aead.Overhead()) {
-			return nil, ErrCorrupt
-		}
-		if uint64(cap(ws.cipherBuf)) < loc.Bytes {
-			ws.cipherBuf = make([]byte, int(loc.Bytes))
-		}
-		ciphertext, err := s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
-		if err != nil {
-			return nil, err
-		}
-		if err = s.decryptExtentIntoWorkspace(ws, loc, ciphertext); err != nil {
-			return nil, err
-		}
+	if err := s.readExtentPlaintext(ws, loc, true); err != nil {
+		return nil, err
 	}
 	if loc.DataOffset > uint64(len(ws.plainBuf)) || loc.DataBytes > uint64(len(ws.plainBuf))-loc.DataOffset {
 		return nil, ErrCorrupt

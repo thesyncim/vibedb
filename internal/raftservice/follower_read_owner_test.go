@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -534,4 +535,16 @@ func BenchmarkOwnerAppliedFloorParkSettle(b *testing.B) {
 		appliedFloorParkSettleCycle(fixture, delivery, applied)
 		applied++
 	}
+}
+
+func (owner *Owner) parkedReadCountFor(group raftmember.GroupKey) int {
+	idx := owner.findParkedReads(group)
+	if idx < 0 {
+		return 0
+	}
+	count := 0
+	for w := owner.parkedReads[idx].head; w != nil; w = w.nextShared {
+		count++
+	}
+	return count
 }

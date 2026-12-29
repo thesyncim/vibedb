@@ -230,30 +230,6 @@ type PeerRetirementProof struct {
 	DirectoryDigest   [sha256.Size]byte
 }
 
-// MemberRetirementProof authorizes bounded compaction of one historical
-// member-to-node mapping after the committed authority no longer references
-// it. Physical peer retirement remains a separate operation: the node record
-// may still be needed by another group or by the transport drain fence.
-type MemberRetirementProof struct {
-	Group             raftmember.GroupKey
-	MemberID          uint64
-	Node              NodeID
-	AuthorityVersion  uint64
-	RosterDigest      [sha256.Size]byte
-	DirectoryRevision uint64
-}
-
-// RosterHandoffProof certifies that every currently authorized endpoint has
-// drained the old roster cut. The registry uses it to retire the one adjacent
-// compatibility digest before a subsequent enrollment starts a new handoff.
-type RosterHandoffProof struct {
-	Group             raftmember.GroupKey
-	LegacyDigest      [sha256.Size]byte
-	CurrentDigest     [sha256.Size]byte
-	AuthorityVersion  uint64
-	DirectoryRevision uint64
-}
-
 type memberKey struct {
 	group    raftmember.GroupKey
 	memberID uint64
@@ -633,21 +609,6 @@ func NewEmptyRegistry(local NodeID, domain TrustDomain, limits Limits) (*StaticR
 		NodeID: local, Node: local, TrustDomain: domain,
 		Incarnation: 1, Revision: 1, State: PeerEnrolled,
 	}, limits, false)
-}
-
-// NewEmptyRegistryWithLocalPeer restores an empty node from the committed
-// physical directory when the local incarnation or leaf key is not the
-// process-default placeholder. The supplied local record is the certified
-// authority cut; it cannot be used to add any remote peer or Raft member.
-func NewEmptyRegistryWithLocalPeer(local PhysicalPeer, limits Limits) (*StaticRegistry, error) {
-	if local.ServiceKeyDigest == ([sha256.Size]byte{}) {
-		return nil, ErrPeerUnauthorized
-	}
-	node := local.NodeID
-	if node == (NodeID{}) {
-		node = local.Node
-	}
-	return newEmptyRegistry(node, local.TrustDomain, local, limits, true)
 }
 
 func newEmptyRegistry(

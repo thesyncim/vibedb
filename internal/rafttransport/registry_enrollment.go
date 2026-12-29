@@ -205,14 +205,6 @@ func (registry *StaticRegistry) EnrollPeer(
 	return registry.enrollPeerWithCommitContext(context.Background(), intent, verifier, nil)
 }
 
-func (registry *StaticRegistry) EnrollPeerWithCommit(
-	intent EnrollmentIntent,
-	verifier EnrollmentVerifier,
-	commit func() error,
-) error {
-	return registry.enrollPeerWithCommitContext(context.Background(), intent, verifier, commit)
-}
-
 // EnrollPeerContext is the context-aware physical enrollment form. Remote
 // verification happens before registry locks are acquired.
 func (registry *StaticRegistry) EnrollPeerContext(
@@ -223,15 +215,55 @@ func (registry *StaticRegistry) EnrollPeerContext(
 	return registry.enrollPeerWithCommitContext(ctx, intent, verifier, nil)
 }
 
-// EnrollPeerContextWithCommit combines context-aware verification with the
-// queue publication callback used by OrdinaryTransport.
-func (registry *StaticRegistry) EnrollPeerContextWithCommit(
+func (registry *StaticRegistry) prepareEnrollment(
 	ctx context.Context,
 	intent EnrollmentIntent,
 	verifier EnrollmentVerifier,
-	commit func() error,
-) error {
-	return registry.enrollPeerWithCommitContext(ctx, intent, verifier, commit)
+	wantGroup bool,
+) (EnrollmentIntent, error) {
+	if ctx == nil {
+		return EnrollmentIntent{}, ErrPeerUnauthorized
+	}
+	if err := context.Cause(ctx); err != nil {
+		return EnrollmentIntent{}, err
+	}
+	intent, err := registry.normalizeEnrollment(intent)
+	if err != nil {
+		return EnrollmentIntent{}, err
+	}
+	if (intent.Group != (raftmember.GroupKey{})) != wantGroup {
+		return EnrollmentIntent{}, ErrInvalidGroup
+	}
+	if err := verifyEnrollmentContext(ctx, intent, verifier); err != nil {
+		return EnrollmentIntent{}, err
+	}
+	if intent.Peer.NodeID == registry.local {
+		return EnrollmentIntent{}, ErrPeerConflict
+	}
+	return intent, nil
+}
+
+func (registry *StaticRegistry) commitDynamic(next *dynamicEnrollment, current *dynamicEnrollment, merged flatTable[NodeID, PhysicalPeer], commit func() error) error {
+	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
+	next.peerDigest = physicalPeerDigest(merged)
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	registry.publishDynamic(next)
+	return nil
+}
+
+func canBindInitialOrRetiredPeer(existing, candidate PhysicalPeer) bool {
+	if existing.EnrollmentDigest == ([sha256.Size]byte{}) &&
+		samePhysicalPrincipal(existing, candidate) &&
+		existing.State == PeerEnrolled {
+		return true
+	}
+	return existing.State == PeerRetired && candidate.State == PeerEnrolled &&
+		candidate.Incarnation > existing.Incarnation &&
+		candidate.Revision > existing.Revision
 }
 
 func (registry *StaticRegistry) enrollPeerWithCommitContext(
@@ -240,31 +272,13 @@ func (registry *StaticRegistry) enrollPeerWithCommitContext(
 	verifier EnrollmentVerifier,
 	commit func() error,
 ) error {
-	if ctx == nil {
-		return ErrPeerUnauthorized
-	}
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	intent, err := registry.normalizeEnrollment(intent)
+	intent, err := registry.prepareEnrollment(ctx, intent, verifier, false)
 	if err != nil {
 		return err
-	}
-	if intent.Group != (raftmember.GroupKey{}) {
-		return ErrInvalidGroup
-	}
-	if err := verifyEnrollmentContext(ctx, intent, verifier); err != nil {
-		return err
-	}
-	if intent.Peer.NodeID == registry.local {
-		return ErrPeerConflict
 	}
 	registry.dynamicMu.Lock()
 	defer registry.dynamicMu.Unlock()
 	current := registry.dynamic.Load()
-	if current == nil {
-		current = &dynamicEnrollment{directoryRevision: registry.directoryRevision}
-	}
 	if existing, ok := registry.physicalPeerFrom(current, intent.Peer.NodeID); ok {
 		// An exact authenticated enrollment retry may precede later lifecycle
 		// revisions of the same principal. Acknowledge it without changing the
@@ -283,29 +297,18 @@ func (registry *StaticRegistry) enrollPeerWithCommitContext(
 				intent.DirectoryRevision, registry.currentDirectoryRevision(current),
 			)
 		}
-		// Static bootstrap rosters know the authenticated node but have no
-		// endpoint proof.  The first certified directory intent may bind that
-		// endpoint in place at the exact current revision.
-		if existing.EnrollmentDigest == ([sha256.Size]byte{}) &&
-			samePhysicalPrincipal(existing, intent.Peer) &&
-			existing.State == PeerEnrolled {
-			// Continue below as a bounded copy-on-write update.
-		} else if existing.State == PeerEnrolled && intent.Peer.State == PeerEnrolled &&
+		if existing.State == PeerEnrolled && intent.Peer.State == PeerEnrolled &&
 			samePhysicalBinding(existing, intent.Peer) && intent.Peer.Revision > existing.Revision {
 			// A newer authenticated directory cut may refresh lifecycle/revision
 			// metadata without rotating the physical enrollment proof. Keep the
 			// first grant digest bound to this endpoint while publishing the newer
 			// monotone revision.
 			intent.Peer.EnrollmentDigest = existing.EnrollmentDigest
-		} else {
-			if existing.State != PeerRetired || intent.Peer.State != PeerEnrolled ||
-				intent.Peer.Incarnation <= existing.Incarnation ||
-				intent.Peer.Revision <= existing.Revision {
-				return physicalPeerConflictContext(
-					"existing enrolled identity is not a newer retired incarnation", existing, intent.Peer,
-					intent.DirectoryRevision, registry.currentDirectoryRevision(current),
-				)
-			}
+		} else if !canBindInitialOrRetiredPeer(existing, intent.Peer) {
+			return physicalPeerConflictContext(
+				"existing enrolled identity is not a newer retired incarnation", existing, intent.Peer,
+				intent.DirectoryRevision, registry.currentDirectoryRevision(current),
+			)
 		}
 	} else if intent.DirectoryRevision != registry.currentDirectoryRevision(current) {
 		return ErrPeerConflict
@@ -318,16 +321,8 @@ func (registry *StaticRegistry) enrollPeerWithCommitContext(
 	next := current.clone()
 	next.purgedPhysical.delete(intent.Peer.NodeID, nodeIDKeyHash)
 	next.physical.set(intent.Peer.NodeID, intent.Peer, nodeIDKeyHash)
-	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	merged.set(intent.Peer.NodeID, intent.Peer, nodeIDKeyHash)
-	next.peerDigest = physicalPeerDigest(merged)
-	if commit != nil {
-		if err := commit(); err != nil {
-			return err
-		}
-	}
-	registry.publishDynamic(next)
-	return nil
+	return registry.commitDynamic(next, current, merged, commit)
 }
 
 // EnrollMember atomically adds a stable member-to-node mapping in an existing
@@ -353,15 +348,6 @@ func (registry *StaticRegistry) EnrollMemberWithCommit(
 	return registry.enrollMemberWithCommitContext(context.Background(), intent, verifier, commit)
 }
 
-// EnrollMemberContext is the context-aware group-member enrollment form.
-func (registry *StaticRegistry) EnrollMemberContext(
-	ctx context.Context,
-	intent EnrollmentIntent,
-	verifier EnrollmentVerifier,
-) error {
-	return registry.enrollMemberWithCommitContext(ctx, intent, verifier, nil)
-}
-
 // EnrollMemberContextWithCommit combines context-aware verification with the
 // queue publication callback used by OrdinaryTransport.
 func (registry *StaticRegistry) EnrollMemberContextWithCommit(
@@ -379,35 +365,14 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 	verifier EnrollmentVerifier,
 	commit func() error,
 ) error {
-	if ctx == nil {
-		return ErrPeerUnauthorized
-	}
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	intent, err := registry.normalizeEnrollment(intent)
+	intent, err := registry.prepareEnrollment(ctx, intent, verifier, true)
 	if err != nil {
 		return err
-	}
-	if intent.Group == (raftmember.GroupKey{}) {
-		return ErrInvalidGroup
-	}
-	if err := verifyEnrollmentContext(ctx, intent, verifier); err != nil {
-		return err
-	}
-	if intent.Peer.NodeID == registry.local {
-		return ErrPeerConflict
 	}
 	registry.dynamicMu.Lock()
 	defer registry.dynamicMu.Unlock()
 	current := registry.dynamic.Load()
-	if current == nil {
-		current = &dynamicEnrollment{directoryRevision: registry.directoryRevision}
-	}
-	slot := registry.staticAuthority(intent.Group)
-	if slot == nil {
-		slot = current.authorities.getOrZero(intent.Group, groupKeyHash)
-	}
+	slot := registry.authoritySlot(intent.Group)
 	if slot == nil {
 		return ErrGroupNotFound
 	}
@@ -502,12 +467,6 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 			return ErrDuplicateNode
 		}
 	}
-	if registry.localMembers.has(intent.Group, groupKeyHash) && intent.Peer.NodeID == registry.local {
-		return ErrLocalMember
-	}
-	if current.localMembers.has(intent.Group, groupKeyHash) && intent.Peer.NodeID == registry.local {
-		return ErrLocalMember
-	}
 	oldMembers := registry.membersForGroup(intent.Group, current)
 	removed := 0
 	if successor {
@@ -517,18 +476,10 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		registry.effectiveMemberCount(current)-removed >= registry.limits.MaxMembers {
 		return ErrRegistryBound
 	}
-	if existingPeer, ok := registry.physicalPeerFrom(current, intent.Peer.NodeID); ok {
-		if !samePhysicalIdentity(existingPeer, intent.Peer) {
-			if existingPeer.EnrollmentDigest == ([sha256.Size]byte{}) &&
-				samePhysicalPrincipal(existingPeer, intent.Peer) &&
-				existingPeer.State == PeerEnrolled {
-				// Bind the first certified endpoint to a static bootstrap peer.
-			} else if existingPeer.State != PeerRetired || intent.Peer.State != PeerEnrolled ||
-				intent.Peer.Incarnation <= existingPeer.Incarnation ||
-				intent.Peer.Revision <= existingPeer.Revision {
-				return ErrPeerConflict
-			}
-		}
+	if existingPeer, ok := registry.physicalPeerFrom(current, intent.Peer.NodeID); ok &&
+		!samePhysicalIdentity(existingPeer, intent.Peer) &&
+		!canBindInitialOrRetiredPeer(existingPeer, intent.Peer) {
+		return ErrPeerConflict
 	}
 	merged := registry.mergedPhysical(current)
 	if !merged.has(intent.Peer.NodeID, nodeIDKeyHash) &&
@@ -589,42 +540,8 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		next.legacyDigests.set(intent.Group, priorDigest, groupKeyHash)
 	}
 	next.memberCount++
-	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	merged.set(intent.Peer.NodeID, peer, nodeIDKeyHash)
-	next.peerDigest = physicalPeerDigest(merged)
-	if commit != nil {
-		if err := commit(); err != nil {
-			return err
-		}
-	}
-	registry.publishDynamic(next)
-	return nil
-}
-
-func (registry *StaticRegistry) groupHasPendingEnrollment(
-	group raftmember.GroupKey,
-	current *dynamicEnrollment,
-) bool {
-	view, ok := registry.currentAuthority(group)
-	if !ok || view == nil {
-		return false
-	}
-	for _, member := range registry.membersForGroup(group, current) {
-		if !view.roles.has(member.MemberID) {
-			// A completed replacement intentionally leaves the retired source
-			// mapping in the bounded history until the control plane proves it
-			// can be compacted. It is absent from the current roles, but that is
-			// a removal cut rather than a pending enrollment. Dynamic enrollment
-			// records carry a nonzero intent digest, so they distinguish a newly
-			// enrolled target that has not reached ConfState from static/tombstone
-			// history without retaining an unbounded compatibility list.
-			record, found := registry.memberRecord(group, member.MemberID, current)
-			if found && record.enrollmentDigest != ([sha256.Size]byte{}) {
-				return true
-			}
-		}
-	}
-	return false
+	return registry.commitDynamic(next, current, merged, commit)
 }
 
 func (registry *StaticRegistry) memberRecord(
@@ -683,12 +600,7 @@ func validateMember(member Member) error {
 	if member.ReplicaSetVersion == 0 {
 		return ErrReplicaSet
 	}
-	group := member.Group
-	if group.ClusterID == ([16]byte{}) ||
-		group.ClusterIncarnation == ([16]byte{}) ||
-		group.TopologyRecoveryEpoch == 0 ||
-		group.ShardIncarnation == ([16]byte{}) ||
-		group.GroupID == ([16]byte{}) {
+	if validateFrameGroup(member.Group) != nil {
 		return ErrInvalidGroup
 	}
 	return nil
@@ -851,6 +763,20 @@ func (registry *StaticRegistry) knownNode(dynamic *dynamicEnrollment, node NodeI
 // RemoveGroup withdraws one dynamically installed group at the exact point
 // chosen by its serialized execution owner. Static bootstrap enrollment is
 // immutable. A failed uninstall leaves transport authority untouched.
+func deleteGroupEntries[K comparable, V any](t *flatTable[K, V], hashFn func(K) uint64, match func(K) bool) int {
+	removed := 0
+	for i := 0; i < len(t.entries); {
+		key := t.entries[i].key
+		if match(key) {
+			t.delete(key, hashFn)
+			removed++
+			continue
+		}
+		i++
+	}
+	return removed
+}
+
 func (registry *StaticRegistry) RemoveGroup(
 	group raftmember.GroupKey,
 	uninstall func(withdraw func()) error,
@@ -868,35 +794,17 @@ func (registry *StaticRegistry) RemoveGroup(
 		return ErrGroupNotFound
 	}
 	next := current.clone()
-	removed := 0
-	for i := 0; i < len(next.nodes.entries); {
-		key := next.nodes.entries[i].key
-		if key.group == group {
-			next.nodes.delete(key, memberKeyHash)
-			removed++
-			continue
+	removed := deleteGroupEntries(&next.nodes, memberKeyHash, func(k memberKey) bool { return k.group == group })
+	deleteGroupEntries(&next.members, nodeKeyHash, func(k nodeKey) bool { return k.group == group })
+	deleteGroupEntries(&next.retiredMembers, memberKeyHash, func(k memberKey) bool {
+		if k.group != group {
+			return false
 		}
-		i++
-	}
-	for i := 0; i < len(next.members.entries); {
-		key := next.members.entries[i].key
-		if key.group == group {
-			next.members.delete(key, nodeKeyHash)
-			continue
+		if registry.nodes.has(k, memberKeyHash) {
+			next.retiredCount--
 		}
-		i++
-	}
-	for i := 0; i < len(next.retiredMembers.entries); {
-		key := next.retiredMembers.entries[i].key
-		if key.group == group {
-			if registry.nodes.has(key, memberKeyHash) {
-				next.retiredCount--
-			}
-			next.retiredMembers.delete(key, memberKeyHash)
-			continue
-		}
-		i++
-	}
+		return true
+	})
 	next.localMembers.delete(group, groupKeyHash)
 	next.digests.delete(group, groupKeyHash)
 	next.legacyDigests.delete(group, groupKeyHash)

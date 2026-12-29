@@ -672,12 +672,16 @@ func (s *NodeStore) descriptorForLogKey(group uint64) (GroupDescriptor, bool) {
 // log key, is superseded; a log key the store never issued is invalid.
 // superseded is the refusal class for the first two: a checkpoint is merely
 // declined, while an incarnation on a fenced log key is invalid.
+func findDescriptorOrder(descriptors []GroupDescriptor, order []uint32, groupID [16]byte) (int, bool) {
+	return slices.BinarySearchFunc(order, groupID, func(index uint32, target [16]byte) int {
+		return bytes.Compare(descriptors[index].GroupID[:], target[:])
+	})
+}
+
 func (s *NodeStore) activeGroupLocked(op string, group uint64, superseded error) (GroupDescriptor, error) {
 	descriptor, registered := s.descriptorForLogKey(group)
 	if registered {
-		position, found := slices.BinarySearchFunc(s.descriptorOrder, descriptor.GroupID, func(index uint32, target [16]byte) int {
-			return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
-		})
+		position, found := findDescriptorOrder(s.descriptors, s.descriptorOrder, descriptor.GroupID)
 		if found && s.descriptors[s.descriptorOrder[position]].LogKey == group {
 			return descriptor, nil
 		}

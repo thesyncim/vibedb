@@ -445,80 +445,53 @@ func (registry *StaticRegistry) buildReadSnapshot(current *dynamicEnrollment) *r
 
 	// Dynamic authorities first, then static (static takes precedence, matching authoritySlot).
 	if current != nil {
-		for i := range current.authorities.entries {
-			e := current.authorities.entries[i]
-			idx := ensureGroup(e.key)
-			groups.entries[idx].val.authority = e.val
+		for _, e := range current.authorities.entries {
+			groups.entries[ensureGroup(e.key)].val.authority = e.val
 		}
 	}
-	for i := range registry.authorities.entries {
-		e := registry.authorities.entries[i]
-		idx := ensureGroup(e.key)
-		groups.entries[idx].val.authority = e.val
+	for _, e := range registry.authorities.entries {
+		groups.entries[ensureGroup(e.key)].val.authority = e.val
 	}
-
-	// Static digests first, then dynamic overlay.
-	for i := range registry.digests.entries {
-		e := registry.digests.entries[i]
-		idx := ensureGroup(e.key)
-		groups.entries[idx].val.digest = e.val
-		groups.entries[idx].val.hasDigest = true
-	}
-	if current != nil {
-		for i := range current.digests.entries {
-			e := current.digests.entries[i]
-			idx := ensureGroup(e.key)
-			groups.entries[idx].val.digest = e.val
-			groups.entries[idx].val.hasDigest = true
-		}
-		for i := range current.legacyDigests.entries {
-			e := current.legacyDigests.entries[i]
-			idx := ensureGroup(e.key)
-			groups.entries[idx].val.legacyDigest = e.val
+	setDigest := func(tbl flatTable[raftmember.GroupKey, [sha256.Size]byte]) {
+		for _, e := range tbl.entries {
+			g := &groups.entries[ensureGroup(e.key)].val
+			g.digest, g.hasDigest = e.val, true
 		}
 	}
-
-	// Local members: static first, then dynamic overlay.
-	for i := range registry.localMembers.entries {
-		e := registry.localMembers.entries[i]
-		idx := ensureGroup(e.key)
-		groups.entries[idx].val.localMember = e.val
-		groups.entries[idx].val.hasLocalMember = true
-	}
-	if current != nil {
-		for i := range current.localMembers.entries {
-			e := current.localMembers.entries[i]
-			idx := ensureGroup(e.key)
-			groups.entries[idx].val.localMember = e.val
-			groups.entries[idx].val.hasLocalMember = true
+	setDigest(registry.digests)
+	setLocal := func(tbl flatTable[raftmember.GroupKey, uint64]) {
+		for _, e := range tbl.entries {
+			g := &groups.entries[ensureGroup(e.key)].val
+			g.localMember, g.hasLocalMember = e.val, true
 		}
 	}
-
-	// Nodes: static first, then dynamic overlay (excluding retired members).
-	setMember := func(k memberKey, node NodeID) {
-		idx := ensureGroup(k.group)
-		ms := groups.entries[idx].val.members
-		for j := range ms {
-			if ms[j].memberID == k.memberID {
-				ms[j].node = node
-				return
+	setLocal(registry.localMembers)
+	setMember := func(tbl flatTable[memberKey, memberRecord]) {
+		for _, e := range tbl.entries {
+			if registry.memberIsRetired(current, e.key) {
+				continue
+			}
+			g := &groups.entries[ensureGroup(e.key.group)].val
+			found := false
+			for j := range g.members {
+				if g.members[j].memberID == e.key.memberID {
+					g.members[j].node, found = e.val.node, true
+					break
+				}
+			}
+			if !found {
+				g.members = append(g.members, groupMemberNode{memberID: e.key.memberID, node: e.val.node})
 			}
 		}
-		groups.entries[idx].val.members = append(ms, groupMemberNode{memberID: k.memberID, node: node})
 	}
-	for i := range registry.nodes.entries {
-		e := registry.nodes.entries[i]
-		if !registry.memberIsRetired(current, e.key) {
-			setMember(e.key, e.val.node)
-		}
-	}
+	setMember(registry.nodes)
 	if current != nil {
-		for i := range current.nodes.entries {
-			e := current.nodes.entries[i]
-			if !registry.memberIsRetired(current, e.key) {
-				setMember(e.key, e.val.node)
-			}
+		setDigest(current.digests)
+		for _, e := range current.legacyDigests.entries {
+			groups.entries[ensureGroup(e.key)].val.legacyDigest = e.val
 		}
+		setLocal(current.localMembers)
+		setMember(current.nodes)
 	}
 
 	// Physical peers: static first, then dynamic overlay, minus purged.
@@ -551,18 +524,8 @@ func (registry *StaticRegistry) lookupGroupFrameContext(
 			}
 			return fromNode, toNode, fromOK, toOK, view, g.digest, g.hasDigest
 		}
-		return NodeID{}, NodeID{}, false, false, nil, [sha256.Size]byte{}, false
 	}
-	var err error
-	if fromNode, err = registry.Node(group, from); err == nil {
-		fromOK = true
-	}
-	if toNode, err = registry.Node(group, to); err == nil {
-		toOK = true
-	}
-	view, _ = registry.currentAuthority(group)
-	roster, hasRoster = registry.rosterDigest(group)
-	return
+	return NodeID{}, NodeID{}, false, false, nil, [sha256.Size]byte{}, false
 }
 
 func (registry *StaticRegistry) publishDynamic(next *dynamicEnrollment) {
@@ -693,25 +656,15 @@ func (registry *StaticRegistry) LocalMember(group raftmember.GroupKey) (uint64, 
 	if registry == nil {
 		return 0, ErrGroupNotFound
 	}
-	if snap := registry.readSnap.Load(); snap != nil {
-		g, ok := snap.lookupGroup(group)
-		if !ok || !g.hasLocalMember {
-			return 0, ErrGroupNotFound
-		}
-		return g.localMember, nil
-	}
-	view := registry.dynamic.Load()
-	memberID, ok := uint64(0), false
-	if view != nil {
-		memberID, ok = view.localMembers.get(group, groupKeyHash)
-	}
-	if !ok {
-		memberID, ok = registry.localMembers.get(group, groupKeyHash)
-	}
-	if !ok {
+	snap := registry.readSnap.Load()
+	if snap == nil {
 		return 0, ErrGroupNotFound
 	}
-	return memberID, nil
+	g, ok := snap.lookupGroup(group)
+	if !ok || !g.hasLocalMember {
+		return 0, ErrGroupNotFound
+	}
+	return g.localMember, nil
 }
 
 // Node returns the node hosting memberID in group.
@@ -719,33 +672,19 @@ func (registry *StaticRegistry) Node(group raftmember.GroupKey, memberID uint64)
 	if registry == nil {
 		return NodeID{}, ErrMemberNotFound
 	}
-	if snap := registry.readSnap.Load(); snap != nil {
-		g, ok := snap.lookupGroup(group)
-		if !ok {
-			return NodeID{}, ErrMemberNotFound
-		}
-		node, ok := g.lookupMember(memberID)
-		if !ok {
-			return NodeID{}, ErrMemberNotFound
-		}
-		return node, nil
-	}
-	key := memberKey{group: group, memberID: memberID}
-	view := registry.dynamic.Load()
-	if registry.memberIsRetired(view, key) {
+	snap := registry.readSnap.Load()
+	if snap == nil {
 		return NodeID{}, ErrMemberNotFound
 	}
-	record, ok := memberRecord{}, false
-	if view != nil {
-		record, ok = view.nodes.get(key, memberKeyHash)
-	}
-	if !ok {
-		record, ok = registry.nodes.get(key, memberKeyHash)
-	}
+	g, ok := snap.lookupGroup(group)
 	if !ok {
 		return NodeID{}, ErrMemberNotFound
 	}
-	return record.node, nil
+	node, ok := g.lookupMember(memberID)
+	if !ok {
+		return NodeID{}, ErrMemberNotFound
+	}
+	return node, nil
 }
 
 // Role returns memberID's current committed dynamic role in group.
@@ -794,29 +733,15 @@ func (registry *StaticRegistry) Member(group raftmember.GroupKey, node NodeID) (
 	if registry == nil {
 		return 0, ErrNodeNotFound
 	}
-	if snap := registry.readSnap.Load(); snap != nil {
-		g, ok := snap.lookupGroup(group)
-		if !ok {
-			return 0, ErrNodeNotFound
-		}
-		memberID, ok := g.lookupNode(node)
-		if !ok {
-			return 0, ErrNodeNotFound
-		}
-		return memberID, nil
-	}
-	key := nodeKey{group: group, node: node}
-	view := registry.dynamic.Load()
-	memberID, ok := uint64(0), false
-	if view != nil {
-		memberID, ok = view.members.get(key, nodeKeyHash)
-	}
-	if !ok {
-		memberID, ok = registry.members.get(key, nodeKeyHash)
-	}
-	if ok && registry.memberIsRetired(view, memberKey{group: group, memberID: memberID}) {
+	snap := registry.readSnap.Load()
+	if snap == nil {
 		return 0, ErrNodeNotFound
 	}
+	g, ok := snap.lookupGroup(group)
+	if !ok {
+		return 0, ErrNodeNotFound
+	}
+	memberID, ok := g.lookupNode(node)
 	if !ok {
 		return 0, ErrNodeNotFound
 	}
@@ -827,21 +752,14 @@ func (registry *StaticRegistry) rosterDigest(group raftmember.GroupKey) ([sha256
 	if registry == nil {
 		return [sha256.Size]byte{}, false
 	}
-	if snap := registry.readSnap.Load(); snap != nil {
-		if g, ok := snap.lookupGroup(group); ok && g.hasDigest {
-			return g.digest, true
-		}
+	snap := registry.readSnap.Load()
+	if snap == nil {
 		return [sha256.Size]byte{}, false
 	}
-	view := registry.dynamic.Load()
-	digest, ok := [sha256.Size]byte{}, false
-	if view != nil {
-		digest, ok = view.digests.get(group, groupKeyHash)
+	if g, ok := snap.lookupGroup(group); ok && g.hasDigest {
+		return g.digest, true
 	}
-	if !ok {
-		digest, ok = registry.digests.get(group, groupKeyHash)
-	}
-	return digest, ok
+	return [sha256.Size]byte{}, false
 }
 
 // RosterDigest returns the exact stable member-to-node enrollment digest for
@@ -862,21 +780,18 @@ func (registry *StaticRegistry) AcceptsRosterDigest(
 	if registry == nil || digest == ([sha256.Size]byte{}) {
 		return false
 	}
-	if snap := registry.readSnap.Load(); snap != nil {
-		g, ok := snap.lookupGroup(group)
-		if !ok {
-			return false
-		}
-		if g.hasDigest && g.digest == digest {
-			return true
-		}
-		return g.legacyDigest == digest
+	snap := registry.readSnap.Load()
+	if snap == nil {
+		return false
 	}
-	if current, found := registry.rosterDigest(group); found && current == digest {
+	g, ok := snap.lookupGroup(group)
+	if !ok {
+		return false
+	}
+	if g.hasDigest && g.digest == digest {
 		return true
 	}
-	view := registry.dynamic.Load()
-	return view != nil && view.legacyDigests.getOrZero(group, groupKeyHash) == digest
+	return g.legacyDigest == digest
 }
 
 // AcceptsEnrollmentRosterDigest accepts the normal current roster cut and the

@@ -50,11 +50,9 @@ func (owner *Owner) ObserveRaftDiagnostics(ctx context.Context, group raftmember
 func (owners *ExecutionOwners) ObserveRaftDiagnostics(
 	ctx context.Context, group raftmember.GroupKey,
 ) (RaftGroupDiagnostics, error) {
-	owner, err := owners.owner(group)
-	if err != nil {
-		return RaftGroupDiagnostics{}, err
-	}
-	return owner.ObserveRaftDiagnostics(ctx, group)
+	return routeVal(owners, group, func(owner *Owner) (RaftGroupDiagnostics, error) {
+		return owner.ObserveRaftDiagnostics(ctx, group)
+	})
 }
 
 func (owner *Owner) observeRaftDiagnostics(group raftmember.GroupKey) (*RaftGroupDiagnostics, error) {
