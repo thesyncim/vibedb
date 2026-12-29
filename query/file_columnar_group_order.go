@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"math"
 	"math/bits"
 	"slices"
@@ -10,37 +11,44 @@ import (
 
 // --- Compact Dense Direct-Indexed & Sparse Flat Open-Addressed GROUP BY ---
 
-func applyOrderDir(cmp int, dir Direction) int {
+func applyOrderDir(c int, dir Direction) int {
 	if dir.descending() {
-		return -cmp
+		return -c
 	}
-	return cmp
+	return c
+}
+
+func cmpFloat64PG(a, b float64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	case math.IsNaN(a) && !math.IsNaN(b):
+		return 1
+	case !math.IsNaN(a) && math.IsNaN(b):
+		return -1
+	default:
+		return 0
+	}
+}
+
+func cmpBool(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if !a {
+		return -1
+	}
+	return 1
 }
 
 func compareOrderedInt64(a, b int64, dir Direction) int {
-	var cmp int
-	switch {
-	case a < b:
-		cmp = -1
-	case a > b:
-		cmp = 1
-	}
-	return applyOrderDir(cmp, dir)
+	return applyOrderDir(cmp.Compare(a, b), dir)
 }
 
 func compareOrderedFloat64(a, b float64, dir Direction) int {
-	var cmp int
-	switch {
-	case a < b:
-		cmp = -1
-	case a > b:
-		cmp = 1
-	case math.IsNaN(a) && !math.IsNaN(b):
-		cmp = 1
-	case !math.IsNaN(a) && math.IsNaN(b):
-		cmp = -1
-	}
-	return applyOrderDir(cmp, dir)
+	return applyOrderDir(cmpFloat64PG(a, b), dir)
 }
 
 // compareOrderedRatioI64 compares sumA/cntA vs sumB/cntB (cntA>0, cntB>0) with
@@ -213,16 +221,7 @@ func (p *plan) materializeGroupPartsPostOrder(
 		return c
 	}
 
-	order := sc.partOrder[:0]
-	if cap(order) < totalGroups {
-		order = make([]uint64, 0, totalGroups)
-	}
-	for pi := range parts {
-		pHigh := uint64(pi) << 32
-		for ei := range parts[pi].entries {
-			order = append(order, pHigh|uint64(ei))
-		}
-	}
+	order := collectGroupPartOrder(sc.partOrder, parts, totalGroups)
 	if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
 		if k := p.groupPostOffset + p.groupPostLimit; k > 0 && k < len(order) {
 			order = topNFunc(order, k, cmpRefs)

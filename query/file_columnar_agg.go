@@ -1,7 +1,6 @@
 package query
 
 import (
-	"errors"
 	"math"
 	"strconv"
 
@@ -43,6 +42,63 @@ func float64MaxPG(cur, v float64) float64 {
 	return cur
 }
 
+func checkedAddFloat64(a, b float64) (float64, bool) {
+	sum := a + b
+	if math.IsInf(sum, 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
+		return 0, false
+	}
+	return sum, true
+}
+
+func mergeExtremeI64(has *bool, mn, mx *int64, sMin, sMax int64) {
+	if !*has {
+		*mn, *mx, *has = sMin, sMax, true
+		return
+	}
+	if sMin < *mn {
+		*mn = sMin
+	}
+	if sMax > *mx {
+		*mx = sMax
+	}
+}
+
+func mergeExtremeF64(has *bool, mn, mx *float64, sMin, sMax float64) {
+	if !*has {
+		*mn, *mx, *has = sMin, sMax, true
+		return
+	}
+	*mn = float64MinPG(*mn, sMin)
+	*mx = float64MaxPG(*mx, sMax)
+}
+
+func columnarBoolCell(v bool) Cell {
+	if v {
+		return Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+	}
+	return Cell{kind: TypeBool, raw: falseBytes}
+}
+
+func (p *plan) prepareSingleRowAggShortcut(e *Exec, projCols int, totalRows uint64) (handled bool, usedCols int, err error) {
+	if p.hasLimit && p.limit == 0 {
+		return true, projCols, e.Result.prepare(p, 0)
+	}
+	// Metadata fast path: unfiltered SELECT COUNT(*) is answered from the exact
+	// snapshot row count without scanning or decoding any columnar leaves.
+	if p.where == nil && p.allColumnarCountStar() {
+		r := &e.Result
+		if err := r.prepare(p, 1); err != nil {
+			return true, 0, err
+		}
+		cnt := int64(totalRows)
+		for i := range p.columns {
+			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
+		}
+		return true, 0, nil
+	}
+	return false, 0, nil
+}
+
 func (dst *columnarAggState) merge(src *columnarAggState) bool {
 	if src.count == 0 && !src.hasExtreme {
 		return true
@@ -63,20 +119,15 @@ func (dst *columnarAggState) merge(src *columnarAggState) bool {
 				return false
 			}
 			dst.sumI64 = total
-			dst.count += src.count
-			return true
 		case columnbatch.TypeFloat64:
-			sum := dst.sumF64 + src.sumF64
-			if math.IsInf(sum, 0) && !math.IsInf(dst.sumF64, 0) && !math.IsInf(src.sumF64, 0) {
+			sum, ok := checkedAddFloat64(dst.sumF64, src.sumF64)
+			if !ok {
 				return false
 			}
 			dst.sumF64 = sum
-			dst.count += src.count
-			return true
-		default:
-			dst.count += src.count
-			return true
 		}
+		dst.count += src.count
+		return true
 	case aggMin, aggMax:
 		if !src.hasExtreme {
 			return true
@@ -87,15 +138,9 @@ func (dst *columnarAggState) merge(src *columnarAggState) bool {
 		}
 		switch dst.colType {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-			if src.minI64 < dst.minI64 {
-				dst.minI64 = src.minI64
-			}
-			if src.maxI64 > dst.maxI64 {
-				dst.maxI64 = src.maxI64
-			}
+			mergeExtremeI64(&dst.hasExtreme, &dst.minI64, &dst.maxI64, src.minI64, src.maxI64)
 		case columnbatch.TypeFloat64:
-			dst.minF64 = float64MinPG(dst.minF64, src.minF64)
-			dst.maxF64 = float64MaxPG(dst.maxF64, src.maxF64)
+			mergeExtremeF64(&dst.hasExtreme, &dst.minF64, &dst.maxF64, src.minF64, src.maxF64)
 		}
 		dst.count += src.count
 		return true
@@ -104,11 +149,7 @@ func (dst *columnarAggState) merge(src *columnarAggState) bool {
 }
 
 func (p *plan) resetColumnarAggs(aggs []columnarAggState) []columnarAggState {
-	if cap(aggs) < len(p.columns) {
-		aggs = make([]columnarAggState, len(p.columns))
-	} else {
-		aggs = aggs[:len(p.columns)]
-	}
+	aggs = resetSliceCap(aggs, len(p.columns))
 	for i, col := range p.columns {
 		aggs[i].reset(col.agg)
 	}
@@ -171,27 +212,11 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) (bool, error) {
-	if p.hasLimit && p.limit == 0 {
-		if err := e.Result.prepare(p, 0); err != nil {
+	if handled, usedCols, err := p.prepareSingleRowAggShortcut(e, len(projCols), snapshot.Len()); handled {
+		if err != nil {
 			return true, err
 		}
-		e.finishFileColumnarStats(stats, 1, len(projCols), 0, 0, 0)
-		return true, nil
-	}
-
-	// O(1) metadata fast path: SELECT COUNT(*) FROM t with no WHERE predicate
-	// is answered directly from the snapshot's exact atomic row count without
-	// scanning or decoding any columnar leaves.
-	if p.where == nil && p.allColumnarCountStar() {
-		r := &e.Result
-		if err := r.prepare(p, 1); err != nil {
-			return true, err
-		}
-		cnt := int64(snapshot.Len())
-		for i := range p.columns {
-			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
-		}
-		e.finishFileColumnarStats(stats, 1, 0, 0, 0, 0)
+		e.finishFileColumnarStats(stats, 1, usedCols, 0, 0, 0)
 		return true, nil
 	}
 
@@ -200,10 +225,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	var rowsScanned uint64
 	var batches uint64
 	var peakRows int
-	workers := stats.Workers
-	if workers < 1 || snapshot.Len() < columnarParallelMinRows {
-		workers = 1
-	}
+	workers := columnarScanWorkerCount(stats.Workers, snapshot.Len())
 
 	var scanErr error
 	if workers == 1 {
@@ -215,11 +237,9 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		})
 	} else {
 		ws := sc.ensureWorkers(workers)
+		resetColumnarWorkerStats(ws)
 		for w := 0; w < workers; w++ {
 			ws[w].aggs = p.resetColumnarAggs(ws[w].aggs)
-			ws[w].rowsScanned = 0
-			ws[w].batches = 0
-			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
 			ww := &ws[w]
@@ -229,15 +249,10 @@ func (p *plan) runFileColumnarSingleRowAgg(
 			return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, p.where, &ww.pred, nil)
 		})
 		if scanErr == nil {
+			rowsScanned, batches, peakRows = sumColumnarWorkerStats(ws)
 			for w := 0; w < workers; w++ {
-				ww := &ws[w]
-				rowsScanned += ww.rowsScanned
-				batches += ww.batches
-				if ww.peakRows > peakRows {
-					peakRows = ww.peakRows
-				}
 				for ci := range p.columns {
-					if !sc.aggs[ci].merge(&ww.aggs[ci]) {
+					if !sc.aggs[ci].merge(&ws[w].aggs[ci]) {
 						scanErr = errColumnarNeedFallback
 						break
 					}
@@ -248,11 +263,8 @@ func (p *plan) runFileColumnarSingleRowAgg(
 			}
 		}
 	}
-	if errors.Is(scanErr, errColumnarNeedFallback) {
-		return false, nil
-	}
 	if scanErr != nil {
-		return true, scanErr
+		return columnarScanErr(scanErr)
 	}
 
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
@@ -285,18 +297,7 @@ func (st *columnarAggState) accumulateBatch(col *columnbatch.Column, sel []uint1
 			if cnt == 0 {
 				return true
 			}
-			if !st.hasExtreme {
-				st.minI64 = mn
-				st.maxI64 = mx
-				st.hasExtreme = true
-			} else {
-				if mn < st.minI64 {
-					st.minI64 = mn
-				}
-				if mx > st.maxI64 {
-					st.maxI64 = mx
-				}
-			}
+			mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, mn, mx)
 			st.count += cnt
 			return true
 		}
@@ -317,14 +318,7 @@ func (st *columnarAggState) accumulateBatch(col *columnbatch.Column, sel []uint1
 			if cnt == 0 {
 				return true
 			}
-			if !st.hasExtreme {
-				st.minF64 = mn
-				st.maxF64 = mx
-				st.hasExtreme = true
-			} else {
-				st.minF64 = float64MinPG(st.minF64, mn)
-				st.maxF64 = float64MaxPG(st.maxF64, mx)
-			}
+			mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, mn, mx)
 			st.count += cnt
 			return true
 		}

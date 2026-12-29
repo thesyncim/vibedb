@@ -105,15 +105,7 @@ func joinFindOrInsertGroup(
 			gIdx = len(gs)
 			nOut := len(outputs)
 			aggStart := len(*groupAggs)
-			aggs := *groupAggs
-			if cap(aggs) >= aggStart+nOut {
-				aggs = aggs[:aggStart+nOut]
-			} else {
-				newCap := max(cap(aggs)*2, aggStart+nOut, 16)
-				grown := make([]columnarAggState, aggStart+nOut, newCap)
-				copy(grown, aggs)
-				aggs = grown
-			}
+			aggs := resize(*groupAggs, aggStart+nOut)
 			for i := 0; i < nOut; i++ {
 				aggs[aggStart+i].reset(joinAggKindToQuery(outputs[i].Kind))
 			}
@@ -483,14 +475,9 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if v.HasStripeOverflow() {
 		dim.dimStripeBuf = stripe
 	}
-	var sel []uint32
-	var hasSel bool
-	var residual []CompressedPredicate
-	if len(preds) > 0 {
-		sel, hasSel, residual, err = evalCompressedPreds(stripe, v.Rows(), preds, sc)
-		if err != nil || hasSel && len(sel) == 0 {
-			return err
-		}
+	sel, hasSel, residual, _, err := evalStripePreds(stripe, v.Rows(), preds, sc)
+	if err != nil || hasSel && len(sel) == 0 {
+		return err
 	}
 	db := joinDimBlock{
 		stripeOff: len(dim.dimArena), stripeLen: len(stripe), rows: v.Rows(),

@@ -224,8 +224,9 @@ func evalCompressedPreds(
 	for oi := 0; oi < n; oi++ {
 		p := &preds[order[oi]]
 		var (
-			matched []uint32
-			handled bool
+			matched      []uint32
+			handled      bool
+			keepResidual bool
 		)
 		switch p.Kind {
 		case PredInt64Range:
@@ -240,16 +241,8 @@ func evalCompressedPreds(
 			} else {
 				matched, handled, err = columnbatch.FilterEncodedFloat64Range(stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			}
-			if err == nil && handled && (p.StrictLo || p.StrictHi) {
-				// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
-				hasSel = sc.mergeSelection(matched, hasSel)
-				residual = append(residual, *p)
-				if len(sc.sel) == 0 {
-					sc.residual = residual
-					return sc.sel, true, residual, nil
-				}
-				continue
-			}
+			// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
+			keepResidual = p.StrictLo || p.StrictHi
 		case PredBytesEq:
 			if hasVerified {
 				matched, handled, err = sc.verified.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
@@ -268,15 +261,7 @@ func evalCompressedPreds(
 			} else {
 				matched, handled, err = columnbatch.FilterEncodedDictRange(stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			}
-			if err == nil && handled && (p.StrictLo || p.StrictHi) {
-				hasSel = sc.mergeSelection(matched, hasSel)
-				residual = append(residual, *p)
-				if len(sc.sel) == 0 {
-					sc.residual = residual
-					return sc.sel, true, residual, nil
-				}
-				continue
-			}
+			keepResidual = p.StrictLo || p.StrictHi
 		case PredBytesLike:
 			rowLo, rowHi := 0, rows
 			if hasSel && len(sc.sel) > 0 {
@@ -301,6 +286,9 @@ func evalCompressedPreds(
 			continue
 		}
 		hasSel = sc.mergeSelection(matched, hasSel)
+		if keepResidual {
+			residual = append(residual, *p)
+		}
 		if len(sc.sel) == 0 {
 			sc.residual = residual
 			return sc.sel, true, residual, nil
@@ -421,6 +409,16 @@ func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []Compress
 		}
 	}
 	return true
+}
+
+func appendBytesLikePred(preds []CompressedPredicate, col int, pattern string, insensitive bool) []CompressedPredicate {
+	return append(preds, CompressedPredicate{
+		Kind:            PredBytesLike,
+		Col:             col,
+		Pattern:         pattern,
+		PatternBytes:    byteview.Bytes(pattern),
+		CaseInsensitive: insensitive,
+	})
 }
 
 func appendTypedRangePred(preds []CompressedPredicate, col int, ct columnbatch.ColType, isInt bool, iv int64, fv float64, op Op) (out []CompressedPredicate, unhandled, alwaysFalse bool) {
@@ -591,13 +589,7 @@ func extractCompressedPredicates(
 				hasUnhandled = true
 				return
 			}
-			preds = append(preds, CompressedPredicate{
-				Kind:            PredBytesLike,
-				Col:             ci,
-				Pattern:         n.pattern,
-				PatternBytes:    byteview.Bytes(n.pattern),
-				CaseInsensitive: n.insensitive,
-			})
+			preds = appendBytesLikePred(preds, ci, n.pattern, n.insensitive)
 		case predIn:
 			ci, ct, ok := colIdx(n.col)
 			if !ok || len(n.lits) == 0 {
@@ -816,13 +808,7 @@ func extractASTCompressedPreds(
 				hasUnhandled = true
 				return
 			}
-			preds = append(preds, CompressedPredicate{
-				Kind:            PredBytesLike,
-				Col:             ci,
-				Pattern:         pat,
-				PatternBytes:    byteview.Bytes(pat),
-				CaseInsensitive: e.Insensitive,
-			})
+			preds = appendBytesLikePred(preds, ci, pat, e.Insensitive)
 		case sqlast.ExprIn:
 			if len(e.List) != 1 || e.Subquery != nil {
 				hasUnhandled = true

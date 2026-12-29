@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math"
 	"slices"
@@ -55,14 +56,8 @@ func (p *plan) runFileColumnarProjection(
 		return true, scanErr
 	}
 
-	stats.Workers = 1
-	stats.RowsScanned = rowsScanned
 	stats.ProjectedRows = uint64(r.RowCount)
-	stats.Batches = batches
-	stats.PeakBatchRows = peakRows
-	stats.ColumnarScan = true
-	stats.ColumnarProjectedCols = len(projCols)
-	e.Stats = stats
+	e.finishFileColumnarStats(stats, 1, len(projCols), rowsScanned, batches, peakRows)
 	return true, nil
 }
 
@@ -132,10 +127,7 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 	case columnbatch.TypeFloat64:
 		return Cell{kind: TypeNumber, word: math.Float64bits(col.F64[row])}
 	case columnbatch.TypeBool:
-		if col.Bool(row) {
-			return Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
-		}
-		return Cell{kind: TypeBool, raw: falseBytes}
+		return columnarBoolCell(col.Bool(row))
 	case columnbatch.TypeDecimal:
 		return columnarDecimalCell(col.I64[row], col.Scale, r)
 	case columnbatch.TypeBytes:
@@ -150,41 +142,18 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 // --- Columnar Ordered Comparison & Bounded Top-N Heap ---
 
 func compareColumnarTyped(typ columnbatch.ColType, ai64, bi64 int64, af, bf float64, ab, bb bool, as, bs []byte, dir Direction) int {
-	var cmp int
+	var c int
 	switch typ {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		switch {
-		case ai64 < bi64:
-			cmp = -1
-		case ai64 > bi64:
-			cmp = 1
-		}
+		c = cmp.Compare(ai64, bi64)
 	case columnbatch.TypeFloat64:
-		switch {
-		case af < bf:
-			cmp = -1
-		case af > bf:
-			cmp = 1
-		case math.IsNaN(af) && !math.IsNaN(bf):
-			cmp = 1
-		case !math.IsNaN(af) && math.IsNaN(bf):
-			cmp = -1
-		}
+		c = cmpFloat64PG(af, bf)
 	case columnbatch.TypeBool:
-		if ab != bb {
-			if !ab {
-				cmp = -1
-			} else {
-				cmp = 1
-			}
-		}
+		c = cmpBool(ab, bb)
 	case columnbatch.TypeBytes:
-		cmp = bytes.Compare(as, bs)
+		c = bytes.Compare(as, bs)
 	}
-	if dir.descending() {
-		return -cmp
-	}
-	return cmp
+	return applyOrderDir(c, dir)
 }
 
 func (a *columnarGroupKeyVal) compare(b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
@@ -271,11 +240,7 @@ func (h *columnarTopNHeap) reset(limit int, order []planOrder, numProj int) {
 	h.limit = limit
 	h.numOrder = len(order)
 	h.numProj = numProj
-	if cap(h.orderDirs) < len(order) {
-		h.orderDirs = make([]Direction, len(order))
-	} else {
-		h.orderDirs = h.orderDirs[:len(order)]
-	}
+	h.orderDirs = resetSliceCap(h.orderDirs, len(order))
 	for i := range order {
 		h.orderDirs[i] = order[i].dir
 	}
@@ -299,29 +264,26 @@ func (h *columnarTopNHeap) release() {
 	h.count = 0
 }
 
+func compactKeyValArena(vals []columnarGroupKeyVal, src, dst []byte) []byte {
+	for i := range vals {
+		kv := &vals[i]
+		if !kv.isNull && kv.typ == columnbatch.TypeBytes && kv.strLen > 0 {
+			off := len(dst)
+			dst = append(dst, src[kv.strOff:kv.strOff+kv.strLen]...)
+			kv.strOff = off
+		}
+	}
+	return dst
+}
+
 // compactArenaIfNeeded reclaims dead string bytes left behind by evicted heap
 // winners so pathological eviction orders stay bounded to O(live winners).
 func (h *columnarTopNHeap) compactArenaIfNeeded() {
 	if len(h.arena) <= 64*1024 || len(h.arena) <= h.liveBytes*4 {
 		return
 	}
-	dst := h.arenaTmp[:0]
-	for i := range h.orderVals {
-		kv := &h.orderVals[i]
-		if !kv.isNull && kv.typ == columnbatch.TypeBytes && kv.strLen > 0 {
-			off := len(dst)
-			dst = append(dst, h.arena[kv.strOff:kv.strOff+kv.strLen]...)
-			kv.strOff = off
-		}
-	}
-	for i := range h.projVals {
-		kv := &h.projVals[i]
-		if !kv.isNull && kv.typ == columnbatch.TypeBytes && kv.strLen > 0 {
-			off := len(dst)
-			dst = append(dst, h.arena[kv.strOff:kv.strOff+kv.strLen]...)
-			kv.strOff = off
-		}
-	}
+	dst := compactKeyValArena(h.orderVals, h.arena, h.arenaTmp[:0])
+	dst = compactKeyValArena(h.projVals, h.arena, dst)
 	h.arenaTmp = h.arena[:0]
 	h.arena = dst
 	h.liveBytes = len(dst)
@@ -487,6 +449,37 @@ func (h *columnarTopNHeap) mergeFrom(src *columnarTopNHeap) {
 // runFileColumnarTopN executes SELECT ... FROM t [WHERE ...] ORDER BY ... LIMIT k
 // directly over ScanColumnarInto / ScanColumnarParallel using a bounded max-heap
 // of size k with fast first-key rejection and zero JSON materialization.
+func (p *plan) columnarTopNEligible() bool {
+	for _, pc := range p.columns {
+		if pc.value < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeTopNWorkers(dst *columnarTopNHeap, ws []fileColumnarWorker, unbounded bool) (batches uint64, peakRows int, ok bool) {
+	if unbounded {
+		totalCount := 0
+		for w := range ws {
+			totalCount += ws[w].topN.count
+		}
+		if totalCount > maxUnboundedOrderRows {
+			return 0, 0, false
+		}
+	}
+	for w := range ws {
+		batches += ws[w].batches
+		if ws[w].peakRows > peakRows {
+			peakRows = ws[w].peakRows
+		}
+		if dst != &ws[w].topN {
+			dst.mergeFrom(&ws[w].topN)
+		}
+	}
+	return batches, peakRows, true
+}
+
 func (p *plan) runFileColumnarTopN(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -502,10 +495,8 @@ func (p *plan) runFileColumnarTopN(
 		e.finishFileColumnarStats(stats, 1, len(projCols), 0, 0, 0)
 		return true, nil
 	}
-	for _, pc := range p.columns {
-		if pc.value < 0 {
-			return false, nil
-		}
+	if !p.columnarTopNEligible() {
+		return false, nil
 	}
 
 	var orderSlotsBuf [16]int
@@ -634,10 +625,7 @@ func (p *plan) runFileColumnarTopN(
 	var rowsScanned uint64
 	var batches uint64
 	var peakRows int
-	workers := stats.Workers
-	if workers < 1 || snapshot.Len() < columnarParallelMinRows {
-		workers = 1
-	}
+	workers := columnarScanWorkerCount(stats.Workers, snapshot.Len())
 
 	sc.topN.reset(k, p.order, len(p.columns))
 	var scanErr error
@@ -650,11 +638,9 @@ func (p *plan) runFileColumnarTopN(
 		})
 	} else {
 		ws := sc.ensureWorkers(workers)
+		resetColumnarWorkerStats(ws)
 		for w := 0; w < workers; w++ {
 			ws[w].topN.reset(k, p.order, len(p.columns))
-			ws[w].rowsScanned = 0
-			ws[w].batches = 0
-			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
 			ww := &ws[w]
@@ -664,22 +650,12 @@ func (p *plan) runFileColumnarTopN(
 			return processBatch(b, &ww.topN, &ww.pred)
 		})
 		if scanErr == nil {
-			for w := 0; w < workers; w++ {
-				ww := &ws[w]
-				rowsScanned += ww.rowsScanned
-				batches += ww.batches
-				if ww.peakRows > peakRows {
-					peakRows = ww.peakRows
-				}
-				sc.topN.mergeFrom(&ww.topN)
-			}
+			rowsScanned, _, _ = sumColumnarWorkerStats(ws)
+			batches, peakRows, _ = mergeTopNWorkers(&sc.topN, ws, false)
 		}
 	}
-	if errors.Is(scanErr, errColumnarNeedFallback) {
-		return false, nil
-	}
 	if scanErr != nil {
-		return true, scanErr
+		return columnarScanErr(scanErr)
 	}
 
 	outRows, err := p.emitColumnarTopNWinners(e, &sc.topN, sc.topN.slots)
@@ -687,14 +663,8 @@ func (p *plan) runFileColumnarTopN(
 		return true, err
 	}
 
-	stats.Workers = workers
-	stats.RowsScanned = rowsScanned
 	stats.ProjectedRows = uint64(outRows)
-	stats.Batches = batches
-	stats.PeakBatchRows = peakRows
-	stats.ColumnarScan = true
-	stats.ColumnarProjectedCols = len(projCols)
-	e.Stats = stats
+	e.finishFileColumnarStats(stats, workers, len(projCols), rowsScanned, batches, peakRows)
 	return true, nil
 }
 

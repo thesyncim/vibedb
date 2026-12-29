@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -116,13 +117,7 @@ func CompressedTimeBucketAgg(
 	})
 	if err == nil {
 		slices.SortFunc(dst, func(a, b columnbatch.TimeBucketCount) int {
-			if a.Bucket < b.Bucket {
-				return -1
-			}
-			if a.Bucket > b.Bucket {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.Bucket, b.Bucket)
 		})
 	}
 	return dst, stats, err
@@ -274,28 +269,22 @@ func mergeTBAggState(dst, src *columnbatch.TimeBucketAggState, op columnbatch.Ti
 			dst.Count += src.Count
 			return true
 		case columnbatch.TimeBucketAggMin, columnbatch.TimeBucketAggMax:
-			if src.MinI64 < dst.MinI64 {
-				dst.MinI64 = src.MinI64
-			}
-			if src.MaxI64 > dst.MaxI64 {
-				dst.MaxI64 = src.MaxI64
-			}
+			mergeExtremeI64(&dst.HasExtreme, &dst.MinI64, &dst.MaxI64, src.MinI64, src.MaxI64)
 			dst.Count += src.Count
 			return true
 		}
 	case columnbatch.TypeFloat64:
 		switch op {
 		case columnbatch.TimeBucketAggSum, columnbatch.TimeBucketAggAvg:
-			sum := dst.SumF64 + src.SumF64
-			if math.IsInf(sum, 0) && !math.IsInf(dst.SumF64, 0) && !math.IsInf(src.SumF64, 0) {
+			sum, ok := checkedAddFloat64(dst.SumF64, src.SumF64)
+			if !ok {
 				return false
 			}
 			dst.SumF64 = sum
 			dst.Count += src.Count
 			return true
 		case columnbatch.TimeBucketAggMin, columnbatch.TimeBucketAggMax:
-			dst.MinF64 = float64MinPG(dst.MinF64, src.MinF64)
-			dst.MaxF64 = float64MaxPG(dst.MaxF64, src.MaxF64)
+			mergeExtremeF64(&dst.HasExtreme, &dst.MinF64, &dst.MaxF64, src.MinF64, src.MaxF64)
 			dst.Count += src.Count
 			return true
 		}
@@ -340,15 +329,8 @@ func (ms *tbMergeScratch) findOrInsert(k tbGroupKey, isBytes bool, nSpecs int) (
 			ms.keys = append(ms.keys, k)
 			base := len(ms.aggs)
 			need := base + nSpecs
-			if cap(ms.aggs) >= need {
-				ms.aggs = ms.aggs[:need]
-				clear(ms.aggs[base:need])
-			} else {
-				newCap := max(cap(ms.aggs)*2, need, 64)
-				grown := make([]columnbatch.TimeBucketAggState, need, newCap)
-				copy(grown, ms.aggs)
-				ms.aggs = grown
-			}
+			ms.aggs = resize(ms.aggs, need)
+			clear(ms.aggs[base:need])
 			tab[slot] = uint32(idx + 1)
 			return idx, true
 		}
@@ -562,12 +544,7 @@ func (s *Statement) finalizeTimeBucketGroups(
 	nAggs := len(aggSpecs)
 	numSpecs := len(ext.specs)
 	numGroups := len(ms.keys)
-	totalFinal := numGroups * numSpecs
-	if cap(ext.finalCells) < totalFinal {
-		ext.finalCells = make([]Cell, totalFinal)
-	} else {
-		ext.finalCells = ext.finalCells[:totalFinal]
-	}
+	ext.finalCells = resetSliceCap(ext.finalCells, numGroups*numSpecs)
 	ext.surviving = ext.surviving[:0]
 	ext.valArena = ext.valArena[:0]
 	if p.isGroupBytes && len(ms.arena) > 0 {
