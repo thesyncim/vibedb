@@ -3,23 +3,20 @@
 package driver
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
 )
 
 var (
-	ErrReplicatedRestoreStageBusy   = errors.New("vibedb: replicated restore stage already has an owner")
-	ErrReplicatedRestoreStageClosed = errors.New("vibedb: replicated restore stage is closed")
-	ErrReplicatedRestoreStageProof  = errors.New("vibedb: replicated restore stage proof mismatch")
+	ErrReplicatedRestoreStageBusy   = repldriver.ErrRestoreStageBusy
+	ErrReplicatedRestoreStageClosed = repldriver.ErrRestoreStageClosed
+	ErrReplicatedRestoreStageProof  = repldriver.ErrRestoreStageProof
 )
 
 // ReplicatedRestoreStage is a non-serving import owner. It authenticates the
@@ -27,22 +24,93 @@ var (
 // state, sessions, ledgers, route gates, transaction intents, and transition
 // capture are never written into the destination store.
 type ReplicatedRestoreStage struct {
-	mu sync.Mutex
-
 	owner    *dbConnector
 	database *database
 	table    *table
 	base     ReplicatedShardStoreIdentity
 	identity ReplicatedApplyIdentity
-	source   replicatedstate.SnapshotArtifactManifest
-	cursor   *replicatedstate.SnapshotArtifactCursor
+	core     *repldriver.RestoreStage
+}
 
-	payload      []byte
-	cursorBuffer []byte
-	complete     bool
-	closed       bool
-	activation   ReplicatedChildActivation
-	projection   []replicatedstate.ProjectionRow
+type replRestoreStageHost struct {
+	stage *ReplicatedRestoreStage
+}
+
+func (h replRestoreStageHost) ConnectorLock()   { h.stage.owner.mu.Lock() }
+func (h replRestoreStageHost) ConnectorUnlock() { h.stage.owner.mu.Unlock() }
+func (h replRestoreStageHost) DriverLock()      { h.stage.database.mu.Lock() }
+func (h replRestoreStageHost) DriverUnlock()    { h.stage.database.mu.Unlock() }
+
+func (h replRestoreStageHost) ActiveForActivate() bool {
+	c, core := h.stage.owner, h.stage.database
+	return !c.closed && c.db == core && c.isExclusive() && c.refs == 1 &&
+		!core.closed && core.getReplicatedRestoreStageClaim() == h.stage && core.getReplicatedApplyClaim() == nil
+}
+
+func (h replRestoreStageHost) ActiveForClose() bool {
+	return h.stage.database.getReplicatedRestoreStageClaim() == h.stage && h.stage.owner.isExclusive()
+}
+
+func (h replRestoreStageHost) RelationTable(name string) *durable.Table {
+	t := h.stage.database.tables.get(name)
+	if t == nil {
+		return nil
+	}
+	return t.collection
+}
+
+func (h replRestoreStageHost) UserTable() *durable.Table { return h.stage.table.collection }
+func (h replRestoreStageHost) ApplyTable() *durable.Table {
+	return h.stage.database.getReplicatedApplyTable()
+}
+func (h replRestoreStageHost) TxnLog() *durable.TxnLog { return h.stage.database.txnLog }
+func (h replRestoreStageHost) CheckpointGroup() *durable.CheckpointGroup {
+	return h.stage.database.checkpointGroup
+}
+func (h replRestoreStageHost) SetCheckpointGroup(group *durable.CheckpointGroup) {
+	h.stage.database.checkpointGroup = group
+}
+
+func (h replRestoreStageHost) PrepareActivation(_ repldriver.RestoreActivationSpec) (
+	any, []replicatedstate.RelationTable, []durable.NamedTable, replicatedstate.Options, error,
+) {
+	s := h.stage
+	claim := &ReplicatedApply{
+		owner: s.owner, database: s.database, table: s.table,
+		identity: s.identity, exclusiveConnector: true,
+	}
+	relations, err := replicatedApplyRelations(s.base, s.identity, s.database, claim)
+	if err != nil {
+		return nil, nil, nil, replicatedstate.Options{}, err
+	}
+	members, err := replicatedApplyCheckpointMembers(s.base, s.database)
+	if err != nil {
+		return nil, nil, nil, replicatedstate.Options{}, err
+	}
+	return claim, relations, members, claim.servingMachineOptions(s.base), nil
+}
+
+func (h replRestoreStageHost) ValidateProjectionRow(validator replicatedstate.MutationValidator, key, value []byte) bool {
+	image, ok := validator.(*replicatedSQLMutationValidator)
+	return ok && image.ValidateImageRow(key, value) == replicatedstate.MutationValidationAccept
+}
+
+func (h replRestoreStageHost) CommitActivation(claimAny any, machine *replicatedstate.Machine, activationBaseDigest [32]byte) {
+	claim := claimAny.(*ReplicatedApply)
+	claim.machine = machine
+	claim.activationBasePending = activationBaseDigest
+	h.stage.database.setReplicatedRestoreStageClaim(nil)
+	h.stage.database.setReplicatedApplyClaim(claim)
+	h.stage.database.setReplicatedSeedPending(true)
+}
+
+func (h replRestoreStageHost) ClearClaim() {
+	h.stage.database.setReplicatedRestoreStageClaim(nil)
+	h.stage.owner.setExclusive(false)
+}
+
+func (h replRestoreStageHost) Release() error {
+	return h.stage.owner.release()
 }
 
 // OpenReplicatedRestoreStage opens or resumes a fresh destination import.
@@ -65,23 +133,11 @@ func (d *Database) OpenReplicatedRestoreProjection(expected ReplicatedShardStore
 	source replicatedstate.SnapshotArtifactManifest, persistedCursor []byte,
 	applyOptions ReplicatedApplyOptions, rows []replicatedstate.ProjectionRow,
 ) (*ReplicatedRestoreStage, ReplicatedApplyIdentity, error) {
-	if expected.RelationCount != 1 || len(rows) == 0 || applyOptions.TxnLimits.MaxDocuments <= 0 || applyOptions.TxnLimits.MaxBytes <= 0 || uint64(len(rows)) > uint64(applyOptions.TxnLimits.MaxDocuments) {
-		return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageProof
-	}
-	var total uint64
-	for i, row := range rows {
-		if len(row.Key) == 0 || len(row.Key) > replication.MaxMutationKeyBytes || len(row.Value) == 0 || len(row.Value) > replication.MaxMutationValueBytes || i > 0 && bytes.Compare(rows[i-1].Key, row.Key) >= 0 {
-			return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageProof
-		}
-		width := uint64(len(row.Key)) + uint64(len(row.Value))
-		if width > uint64(applyOptions.TxnLimits.MaxBytes)-total {
-			return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageProof
-		}
-		total += width
-	}
-	owned := make([]replicatedstate.ProjectionRow, len(rows))
-	for i, row := range rows {
-		owned[i] = replicatedstate.ProjectionRow{Key: bytes.Clone(row.Key), Value: bytes.Clone(row.Value)}
+	owned, err := repldriver.ValidateAndCloneProjectionRows(
+		int(expected.RelationCount), applyOptions.TxnLimits.MaxDocuments, int64(applyOptions.TxnLimits.MaxBytes), rows,
+	)
+	if err != nil {
+		return nil, ReplicatedApplyIdentity{}, err
 	}
 	return d.openReplicatedRestoreStage(expected, source, persistedCursor, applyOptions, owned)
 }
@@ -142,7 +198,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	var err error
 	if len(persistedCursor) != 0 {
 		cursor, err = replicatedstate.OpenSnapshotArtifactCursor(persistedCursor)
-		if err != nil || !restorePrefixMatchesSource(cursor, source) {
+		if err != nil || !repldriver.RestorePrefixMatchesSource(cursor, source) {
 			return nil, ReplicatedApplyIdentity{}, errors.Join(ErrReplicatedRestoreStageProof, err)
 		}
 	}
@@ -177,7 +233,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if table == nil || table.collection == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
 	}
-	if projection != nil && !restoreProjectionPrefix(table.collection, projection) {
+	if projection != nil && !repldriver.RestoreProjectionPrefix(table.collection, projection) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
 	if projection != nil {
@@ -188,37 +244,34 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 			}
 		}
 	}
+	relations := make([]repldriver.StageRelationSpec, len(expected.Relations))
+	for i, rel := range expected.Relations {
+		relations[i] = repldriver.StageRelationSpec{
+			Relation: uint32(rel.Relation),
+			Kind:     uint8(rel.Kind),
+			Table:    rel.Table,
+		}
+	}
+	spec := repldriver.RestoreActivationSpec{
+		Binding:       replicatedStateBindingAt(expected, identity.Placement.Range),
+		RelationCount: int(expected.RelationCount),
+		UserTable:     expected.UserTable,
+		Relations:     relations,
+		TxnLimits:     identity.TxnLimits,
+		SystemLimits:  replicatedStateTableLimits(identity.SystemLimits),
+		MaxSessions:   identity.MaxSessions,
+		RetryWindow:   identity.RetryWindow,
+		Ledger:        snapshotLedgerContract(identity),
+	}
 	stage := &ReplicatedRestoreStage{
 		owner: connector, database: core, table: table, base: expected, identity: identity,
-		source: source.Clone(), cursor: cursor,
-		projection: projection,
-		payload:    make([]byte, 0, replicatedstate.DefaultSnapshotArtifactChunkBytes),
 	}
+	stage.core = repldriver.NewRestoreStage(replRestoreStageHost{stage: stage}, spec, source, cursor, projection)
 	core.setReplicatedRestoreStageClaim(stage)
 	core.setReplicatedSeedPending(true)
 	connector.setExclusive(true)
 	connector.refs++
 	return stage, identity, nil
-}
-
-func restorePrefixMatchesSource(cursor *replicatedstate.SnapshotArtifactCursor, source replicatedstate.SnapshotArtifactManifest) bool {
-	if cursor == nil {
-		return false
-	}
-	prefix := cursor.PrefixManifest()
-	if prefix.HeaderDigest != source.HeaderDigest || prefix.Bundle != source.Bundle ||
-		prefix.RelationManifestDigest != source.RelationManifestDigest ||
-		!bytes.Equal(prefix.UserTable, source.UserTable) || len(prefix.Relations) != len(source.Relations) {
-		return false
-	}
-	for i := range prefix.Relations {
-		if prefix.Relations[i].Relation != source.Relations[i].Relation ||
-			prefix.Relations[i].Kind != source.Relations[i].Kind ||
-			!bytes.Equal(prefix.Relations[i].Table, source.Relations[i].Table) {
-			return false
-		}
-	}
-	return true
 }
 
 func (core *database) restoreRowsCoverPrefix(base ReplicatedShardStoreIdentity, prefix replicatedstate.SnapshotArtifactManifest) bool {
@@ -243,15 +296,10 @@ func (core *database) restoreRowsCoverPrefix(base ReplicatedShardStoreIdentity, 
 
 // Offset returns the next exact source byte required by Receive.
 func (s *ReplicatedRestoreStage) Offset() uint64 {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return 0
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cursor == nil {
-		return 0
-	}
-	return s.cursor.Offset()
+	return s.core.Offset()
 }
 
 // Receive authenticates the source range at Offset, applies only user
@@ -259,291 +307,41 @@ func (s *ReplicatedRestoreStage) Offset() uint64 {
 func (s *ReplicatedRestoreStage) Receive(r io.Reader, persist replicatedstate.SnapshotCursorPersistence) (
 	replicatedstate.SnapshotArtifactManifest, error,
 ) {
-	if s == nil || r == nil || persist == nil {
+	if s == nil || s.core == nil {
 		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedRestoreStageClosed
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedRestoreStageClosed
-	}
-	if s.complete {
-		return s.source.Clone(), nil
-	}
-	manifest, cursor, err := replicatedstate.ContinueSnapshotArtifact(
-		r, s.cursor, replicatedstate.SnapshotArtifactCallbacks{
-			PayloadBuffer: s.payload,
-			Rows: func(_ replicatedstate.SnapshotArtifactCheckpoint, rows replicatedstate.SnapshotArtifactRows) error {
-				if s.projection != nil || rows.Table() != replicatedstate.SnapshotArtifactUser {
-					return nil
-				}
-				collection, lookupErr := s.relationTable(int(rows.Relation()))
-				if lookupErr != nil {
-					return lookupErr
-				}
-				return restoreApplyRows(collection, rows)
-			},
-			Chunk: func(_ replicatedstate.SnapshotArtifactCheckpoint, next *replicatedstate.SnapshotArtifactCursor) error {
-				encoded, encodeErr := replicatedstate.AppendSnapshotArtifactCursor(s.cursorBuffer[:0], next)
-				if encodeErr != nil {
-					return encodeErr
-				}
-				s.cursorBuffer = encoded
-				return persist(encoded)
-			},
-		},
-	)
-	if cursor != nil {
-		s.cursor = cursor
-	}
-	if err != nil {
-		return replicatedstate.SnapshotArtifactManifest{}, err
-	}
-	if manifest.Digest != s.source.Digest || !equalReplicatedSnapshotImage(manifest, s.source) {
-		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedRestoreStageProof
-	}
-	s.complete = true
-	return manifest.Clone(), nil
-}
-
-func (s *ReplicatedRestoreStage) relationTable(relation int) (*durable.Table, error) {
-	ordinal := 0
-	if s.base.RelationCount > 1 {
-		if relation == 0 {
-			return nil, ErrReplicatedRestoreStageProof
-		}
-		ordinal = relation - 1
-	} else if relation != 0 {
-		return nil, ErrReplicatedRestoreStageProof
-	}
-	if ordinal < 0 || ordinal >= len(s.base.Relations) {
-		return nil, ErrReplicatedRestoreStageProof
-	}
-	t := s.database.tables.get(s.base.Relations[ordinal].Table)
-	if t == nil || t.collection == nil {
-		return nil, ErrReplicatedRestoreStageProof
-	}
-	return t.collection, nil
-}
-
-func restoreApplyRows(collection *durable.Table, rows replicatedstate.SnapshotArtifactRows) error {
-	iterator := rows.Iterator()
-	remaining := rows.Len()
-	var key, value []byte
-	pending := false
-	for pending || remaining != 0 {
-		added := 0
-		err := collection.Update(func(batch *durable.WriteBatch) error {
-			for pending || remaining != 0 {
-				if !pending {
-					var ok bool
-					key, value, ok = iterator.Next()
-					if !ok {
-						break
-					}
-					pending = true
-					remaining--
-				}
-				if err := batch.Put(key, value); err != nil {
-					if errors.Is(err, durable.ErrBatchTooLarge) && added != 0 {
-						return nil
-					}
-					return err
-				}
-				pending = false
-				added++
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if added == 0 {
-			return ErrReplicatedRestoreStageProof
-		}
-	}
-	return nil
-}
-
-func restoreProjectionPrefix(collection *durable.Table, rows []replicatedstate.ProjectionRow) bool {
-	var foundRows uint64
-	for _, row := range rows {
-		value, found, err := collection.AppendDocument(nil, row.Key)
-		if err != nil || found && !bytes.Equal(value, row.Value) {
-			return false
-		}
-		if found {
-			foundRows++
-		}
-	}
-	return collection.Len() == foundRows
+	return s.core.Receive(r, persist)
 }
 
 // Activate audits the imported relation image, synthesizes destination-owned
 // state at cut, certifies it with a fresh checkpoint group, and returns a
-// non-serving apply claim plus snapshot base. The caller must still initialize
-// Raft storage and adopt the claim into an authorized runtime.
+// non-serving apply claim plus snapshot base.
 func (s *ReplicatedRestoreStage) Activate(
 	staticBootstrap *pb.Snapshot,
 	cut replicatedstate.StagedSnapshotCut,
 	artifactOptions replicatedstate.SnapshotArtifactOptions,
 ) (ReplicatedChildActivation, error) {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return ReplicatedChildActivation{}, ErrReplicatedRestoreStageClosed
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed && s.activation.Apply != nil {
-		return ownedReplicatedSnapshotActivation(s.activation), nil
-	}
-	if s.closed || !s.complete || s.owner == nil || s.database == nil {
-		return ReplicatedChildActivation{}, ErrReplicatedRestoreStageClosed
-	}
-	connector, core := s.owner, s.database
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if connector.closed || connector.db != core || !connector.isExclusive() || connector.refs != 1 ||
-		core.closed || core.getReplicatedRestoreStageClaim() != s || core.getReplicatedApplyClaim() != nil {
-		return ReplicatedChildActivation{}, ErrReplicatedRestoreStageClosed
-	}
-	claim := &ReplicatedApply{
-		owner: connector, database: core, table: s.table,
-		identity: s.identity, exclusiveConnector: true,
-	}
-	relations, err := replicatedApplyRelations(s.base, s.identity, core, claim)
+	res, err := s.core.Activate(staticBootstrap, cut, artifactOptions)
 	if err != nil {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
+		return ReplicatedChildActivation{}, err
 	}
-	if s.projection != nil {
-		if !restoreProjectionPrefix(s.table.collection, s.projection) {
-			return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
-		}
-		image, ok := relations[0].Target.Validator.(*replicatedSQLMutationValidator)
-		if !ok {
-			return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
-		}
-		for _, row := range s.projection {
-			if image.ValidateImageRow(row.Key, row.Value) != replicatedstate.MutationValidationAccept {
-				return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
-			}
-			if err := s.table.collection.Update(func(batch *durable.WriteBatch) error { return batch.Put(row.Key, row.Value) }); err != nil {
-				return ReplicatedChildActivation{}, err
-			}
-		}
-	}
-	members, err := replicatedApplyCheckpointMembers(s.base, core)
-	if err != nil {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-	}
-	machineOptions := claim.servingMachineOptions(s.base)
-	systemTarget := replicatedstate.TableTarget{
-		Table:      core.getReplicatedApplyTable(),
-		Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
-	}
-	var prepared *replicatedstate.StagedSnapshotPreparation
-	if len(relations) == 1 {
-		prepared, err = replicatedstate.PrepareStagedSnapshot(
-			replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
-			systemTarget,
-			replicatedstate.UserTable{
-				Name: relations[0].Name, Target: relations[0].Target,
-				LocalIndexes: relations[0].LocalIndexes,
-			},
-			core.txnLog, machineOptions, cut, artifactOptions,
-		)
-	} else {
-		prepared, err = replicatedstate.PrepareStagedSnapshotBundle(
-			replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
-			systemTarget, relations, core.txnLog, machineOptions, cut, artifactOptions,
-		)
-	}
-	if err != nil {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-	}
-	seedEnvelope := prepared.AppendSeedEnvelope(nil)
-	seedKey := prepared.AppendSeedKey(nil)
-	seedImages := make([]durable.CheckpointGroupSeedImage, len(members))
-	for i := range members {
-		seedImages[i] = durable.CheckpointGroupSeedImage{
-			Table:      members[i].Table,
-			Generation: members[i].Table.Generation(),
-		}
-	}
-	seed := durable.CheckpointGroupSeed{
-		Applied: prepared.AppliedIndex(), Member: prepared.SeedMember(),
-		Envelope: seedEnvelope, Images: seedImages,
-	}
-	if core.checkpointGroup == nil {
-		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(core.txnLog, members, seed, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
-		if err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-		}
-	}
-	if !core.checkpointGroup.Owns(members) {
-		return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
-	}
-	if core.checkpointGroup.SeedActivationPending() {
-		if err := core.checkpointGroup.Seed(seed, members[0], s.identity.TxnLimits, seedKey); err != nil {
-			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-		}
-	}
-	machineOptions.CheckpointGroup = core.checkpointGroup
-	machine, snapshotBase, manifest, err := prepared.Finish(core.checkpointGroup)
-	if err != nil {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-	}
-	publication, err := machine.InstallSnapshot(snapshotBase)
-	if err != nil || publication.Applied != cut.Applied {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-	}
-	certificate, err := replicatedstate.OpenSnapshotBase(snapshotBase)
-	if err != nil || !proto.Equal(certificate.StaticBootstrap, staticBootstrap) {
-		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
-	}
-	claim.machine = machine
-	claim.activationBasePending = certificate.Digest
-	core.setReplicatedRestoreStageClaim(nil)
-	core.setReplicatedApplyClaim(claim)
-	core.setReplicatedSeedPending(true)
-	result := ReplicatedChildActivation{
-		Apply: claim, ApplyIdentity: s.identity, SnapshotBase: snapshotBase,
-		ArtifactManifest: manifest,
-	}
-	s.activation = ownedReplicatedSnapshotActivation(result)
-	s.closed = true
-	return ownedReplicatedSnapshotActivation(result), nil
+	claim, _ := res.Claim.(*ReplicatedApply)
+	return ReplicatedChildActivation{
+		Apply:            claim,
+		ApplyIdentity:    s.identity,
+		SnapshotBase:     res.SnapshotBase,
+		ArtifactManifest: res.ArtifactManifest,
+	}, nil
 }
 
 // Close releases an unactivated restore owner. Durable relation rows and the
 // verifier cursor remain caller-owned recovery state and are never deleted.
 func (s *ReplicatedRestoreStage) Close() error {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	connector, core := s.owner, s.database
-	if connector == nil || core == nil {
-		s.closed = true
-		return nil
-	}
-	connector.mu.Lock()
-	core.mu.Lock()
-	if core.getReplicatedRestoreStageClaim() != s || !connector.isExclusive() {
-		core.mu.Unlock()
-		connector.mu.Unlock()
-		return ErrReplicatedRestoreStageClosed
-	}
-	core.setReplicatedRestoreStageClaim(nil)
-	connector.setExclusive(false)
-	s.closed = true
-	core.mu.Unlock()
-	connector.mu.Unlock()
-	return connector.release()
+	return s.core.Close()
 }

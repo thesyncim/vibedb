@@ -3,8 +3,10 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"io"
+
+	"github.com/thesyncim/vibedb/internal/repldriver"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
 // ReplicatedRelationManifestForBinding computes the exact state-machine schema
@@ -40,7 +42,7 @@ func (core *database) replicatedRestoreManifestAt(identity ReplicatedShardStoreI
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return replicatedstate.RelationTableManifestDigest(replicatedStateBindingAt(projected, placement.Range), relations)
+	return repldriver.RestoreRelationManifest(replicatedStateBindingAt(projected, placement.Range), relations)
 }
 
 func restoreSourceSchemaBinding(target ReplicatedShardStoreBinding, source replicatedstate.Binding) ReplicatedShardStoreBinding {
@@ -75,5 +77,5 @@ func VerifyReplicatedRestoreImage(identity ReplicatedShardStoreIdentity, apply R
 			profiles[i].ValidationDigest = replicatedGlobalIndexValidationDigest(identity, r, logical)
 		}
 	}
-	return replicatedstate.RehashSnapshotArtifact(reader, profiles)
+	return repldriver.RehashRestoreImage(reader, profiles)
 }
