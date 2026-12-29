@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // The ledger-home group's commit clock runs two minutes ahead of the

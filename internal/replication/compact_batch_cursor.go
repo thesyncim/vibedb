@@ -6,7 +6,7 @@ import (
 	"hash"
 	"hash/crc32"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

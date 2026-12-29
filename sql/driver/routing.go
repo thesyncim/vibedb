@@ -8,7 +8,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/rowkey"
+	"github.com/thesyncim/vibedb/pkg/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"

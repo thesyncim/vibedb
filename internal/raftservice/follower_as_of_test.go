@@ -4,10 +4,10 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 type stubAsOfSource struct {

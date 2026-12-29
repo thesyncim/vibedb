@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func TestInteractiveHotKey64GoroutinesForwardProgressAndLivenessRace(t *testing.T) {

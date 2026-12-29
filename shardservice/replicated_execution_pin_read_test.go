@@ -3,7 +3,7 @@ package shardservice
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // The pin read value carries the read cut's commit clock, the clock a lease

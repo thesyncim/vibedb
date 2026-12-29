@@ -3,7 +3,7 @@ package replication
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // RelationBatchView is one borrowed relation batch. Its mutation bytes alias

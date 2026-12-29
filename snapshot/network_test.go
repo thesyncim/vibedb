@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 

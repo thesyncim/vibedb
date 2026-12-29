@@ -3,8 +3,8 @@ package replicatedstate
 import (
 	"bytes"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"math"
 )
 

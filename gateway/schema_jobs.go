@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 )
 
 var jobsID = []byte("schema/jobs")

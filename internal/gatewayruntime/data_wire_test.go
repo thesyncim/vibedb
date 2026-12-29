@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibedb/pkg/tablename"
 	vibejson "github.com/thesyncim/vibejson"
 )
 

@@ -11,8 +11,8 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibekit/resourceguard"
 )
 

@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func settlementPinAcquire(t testing.TB) executionpin.Command {

@@ -36,7 +36,7 @@ jobs:
           done
           go mod download
       - name: Verify portable sidecar recovery and strict-mode separation
-        run: go test -count=1 ./internal/storeio ./store/durable ./sql/driver -run 'TestPortable|TestSealed|TestReplicatedShardStorePortableSealedBind'
+        run: go test -count=1 ./pkg/storeio ./store/durable ./sql/driver -run 'TestPortable|TestSealed|TestReplicatedShardStorePortableSealedBind'
       - name: Check full-batch heap budgets for split retention and indexed commits
         shell: bash
         run: |
@@ -48,7 +48,7 @@ jobs:
               -count=3 -cpu=1 -benchmem | tee "$output"
             awk -v name="$name" -v iterations="$iterations" -f scripts/ci/heap-budget.awk "$output"
           }
-          check_heap ./internal/storeio BenchmarkImageSplitMemoryReuse 100
+          check_heap ./pkg/storeio BenchmarkImageSplitMemoryReuse 100
           check_heap . BenchmarkDurablePointCommitBlock 1
       - name: Verify ownership retries, core admission, and promotion catch-up
         run: go test -count=1 ./internal/multiraft ./internal/raftservice ./internal/rafttransport -run 'TestHostControlProposalReturnsCoreAdmission|TestReplicaActionFencesOwnershipAndRetirementExactly|TestPromotionHeartbeatReachesLearnerAfterLostAppendOrCommit|TestAdditiveMembershipHeartbeatReachesLaggingVoter|TestTransportDiscardsOnlyCommittedRemovedSource'
@@ -326,7 +326,7 @@ jobs:
         run: >-
           go test -count=1 -timeout=5m
           -run '^(TestImageSplitAcknowledgedCheckpoint|TestImageSplitCheckpointReplay|TestColumnarImageCheckpoint|TestColumnarAcknowledgedCheckpointInGroup|TestDirectSplitDecisions)$'
-          ./internal/storeio ./store/durable ./sql/driver
+          ./pkg/storeio ./store/durable ./sql/driver
       - name: Promote across three isolated voter filesystems
         shell: bash
         run: |
@@ -424,7 +424,7 @@ jobs:
         env:
           GOAMD64: v1
         run: |
-          GOEXPERIMENT=nosimd go test -count=1 -timeout=5m ./internal/storeio -run 'Test(CountCompact|CompactPacked|CompactInteger(Ordered|Interval|Extrema)|CompactStream|CompactPrimaryStripe|CompactRankAffine|PrimaryGraphIntegerExtrema)'
+          GOEXPERIMENT=nosimd go test -count=1 -timeout=5m ./pkg/storeio -run 'Test(CountCompact|CompactPacked|CompactInteger(Ordered|Interval|Extrema)|CompactStream|CompactPrimaryStripe|CompactRankAffine|PrimaryGraphIntegerExtrema)'
           GOEXPERIMENT=nosimd go test -count=1 -timeout=5m ./query -run '^TestFilePacked(EqualityCount|OrderedCount|IntegerInterval|IntegerExtrema).*$'
       - name: SIMD packed-count fallback with AVX2 disabled (AMD64)
         if: matrix.runner == 'ubuntu-latest'
@@ -446,9 +446,9 @@ jobs:
             printf 'GODEBUG=%s\n' "${GODEBUG}"
           } > "${evidence}/environment.txt"
           tests='Test(CountCompact|CompactPacked|CompactInteger(Ordered|Interval|Extrema)|PrimaryGraphIntegerExtrema)|^TestFilePacked(EqualityCount|OrderedCount|IntegerInterval|IntegerExtrema).*$'
-          printf 'GOAMD64=v1 GOEXPERIMENT=simd GODEBUG=cpu.avx2=off go test -v -count=1 -timeout=5m ./internal/storeio ./query -run %q\n' \
+          printf 'GOAMD64=v1 GOEXPERIMENT=simd GODEBUG=cpu.avx2=off go test -v -count=1 -timeout=5m ./pkg/storeio ./query -run %q\n' \
             "${tests}" > "${evidence}/commands.txt"
-          go test -v -count=1 -timeout=5m ./internal/storeio ./query \
+          go test -v -count=1 -timeout=5m ./pkg/storeio ./query \
             -run "${tests}" 2>&1 | tee "${evidence}/tests.txt"
       - name: Upload AVX2-disabled fallback evidence
         if: ${{ always() && matrix.runner == 'ubuntu-latest' }}

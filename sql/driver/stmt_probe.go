@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"hash/maphash"
 
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"

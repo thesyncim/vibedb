@@ -6,14 +6,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
+	"github.com/thesyncim/vibedb/pkg/storeio/zerospan"
 	"hash"
 	"io"
 	"math"
 	"os"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibekit/pageio"
 )
 

@@ -7,7 +7,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // segmentSpan returns the half-open range of an offset-sorted set that published

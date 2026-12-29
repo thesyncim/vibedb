@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // TestExactReleaseOfALapsingSessionDeletesItsLapseRow retires and releases an

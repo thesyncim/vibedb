@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func TestWideColumnarFullLifecycleAndReopenVerify(t *testing.T) {

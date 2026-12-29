@@ -113,10 +113,10 @@ All multi-byte integers are **little-endian** unless explicitly marked
 ## 2.2 Recovery journal (`VJOURNAL` and `VRED`)
 
 Authoritative sources:
-[`internal/storeio/recovery_journal.go`](../../internal/storeio/recovery_journal.go),
-[`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go),
-[`internal/storeio/recovery_journal_batch.go`](../../internal/storeio/recovery_journal_batch.go),
-[`internal/storeio/recovery_journal_conditional.go`](../../internal/storeio/recovery_journal_conditional.go).
+[`internal/storeio/recovery_journal.go`](../../pkg/storeio/recovery_journal.go),
+[`internal/storeio/recovery_journal_framing.go`](../../pkg/storeio/recovery_journal_framing.go),
+[`internal/storeio/recovery_journal_batch.go`](../../pkg/storeio/recovery_journal_batch.go),
+[`internal/storeio/recovery_journal_conditional.go`](../../pkg/storeio/recovery_journal_conditional.go).
 
 A `RecoveryJournal` is a single-writer sibling file dedicated to one table's
 durable mutations. Readers never inspect it; visibility stays in canonical
@@ -231,8 +231,8 @@ One unrecycled journal window is strictly homogeneous: either **atomic** (kinds
 ## 2.3 `VJW1` compressed batch body
 
 Authoritative sources:
-[`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go),
-[`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go).
+[`internal/storeio/vjw_common.go`](../../pkg/storeio/vjw_common.go),
+[`internal/storeio/vjw1_journal_codec.go`](../../pkg/storeio/vjw1_journal_codec.go).
 
 `VJW1` compresses batch bodies inside the standard `VRED` wire envelope (wire
 kinds `7` and `8`). Decoding maps kind `7` back to logical
@@ -295,8 +295,8 @@ memory across GC cycles; `DrainVJWCompressorCache` clears them explicitly.
 ## 2.4 Recovery state machine, group commit, and recycling
 
 Authoritative sources:
-[`internal/storeio/recovery_journal_replay.go`](../../internal/storeio/recovery_journal_replay.go),
-[`internal/storeio/recovery_journal_sync.go`](../../internal/storeio/recovery_journal_sync.go),
+[`internal/storeio/recovery_journal_replay.go`](../../pkg/storeio/recovery_journal_replay.go),
+[`internal/storeio/recovery_journal_sync.go`](../../pkg/storeio/recovery_journal_sync.go),
 [`store/durable/store_file_wal_ring.go`](../../store/durable/store_file_wal_ring.go),
 [`store/durable/store_file_group_commit.go`](../../store/durable/store_file_group_commit.go),
 [`store/durable/store_file_journal_recycle.go`](../../store/durable/store_file_journal_recycle.go),
@@ -366,8 +366,8 @@ every accepted record and the exact truncation boundary:
 ## 2.5 Cross-table transaction decision log (`VTXNMRK` and `VTMR`)
 
 Authoritative sources:
-[`internal/storeio/txn_marker.go`](../../internal/storeio/txn_marker.go),
-[`internal/storeio/txn_marker_framing.go`](../../internal/storeio/txn_marker_framing.go).
+[`internal/storeio/txn_marker.go`](../../pkg/storeio/txn_marker.go),
+[`internal/storeio/txn_marker_framing.go`](../../pkg/storeio/txn_marker_framing.go).
 
 `txn.vtm` is a database-scoped sibling log recording commit decisions and
 table retirements for cross-table transactions whose prepare records live in
@@ -418,7 +418,7 @@ open fails closed with `ErrTxnMarkerRecord` instead of truncating.
 ## 2.6 Page materialization undo capsule (`SJMTRL00`)
 
 Authoritative source:
-[`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go).
+[`internal/storeio/materialization_journal.go`](../../pkg/storeio/materialization_journal.go).
 
 The materialization journal protects in-place updates of canonical pages without
 creating read-visible delta chains. It consists of two fixed **4096-byte**
@@ -770,14 +770,14 @@ Exclusive lock: `.manifest.lock`; staging: `staging/`; reader pins: `pins/`;
 
 | Component | Repository path | Primary symbols |
 | --- | --- | --- |
-| `VJW1` shared primitives | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go) | `vjwBatchMagic`, `vjwChecksum`, `vjwCommonPrefix` |
-| `VJW1` batch codec | [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) | `encodeVJWBatchBody`, `encodeVJWBatchRecordInto`, `decodeRecoveryCompressedBatchRecord`, `DrainVJWCompressorCache` |
-| Recovery journal header & `VRED` | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) | `EncodeRecoveryJournalHeader`, `DecodeRecoveryJournalHeader`, `EncodeRecoveryRecord`, `DecodeRecoveryRecord`, `AppendRecoveryFieldDeltaValue` |
-| Recovery journal lifecycle & scan | [`internal/storeio/recovery_journal.go`](../../internal/storeio/recovery_journal.go), [`internal/storeio/recovery_journal_replay.go`](../../internal/storeio/recovery_journal_replay.go), [`internal/storeio/recovery_journal_sync.go`](../../internal/storeio/recovery_journal_sync.go) | `CreateRecoveryJournal`, `RecoveryJournal.Replay`, `RecoveryJournal.GrowCapacity`, `RecoveryJournal.ShrinkCapacity`, `RecoveryJournal.Recycle`, `RecoveryJournal.RecycleResolved`, `RecoveryJournal.RecycleCertifiedPrefix` |
-| Batch & conditional records | [`internal/storeio/recovery_journal_batch.go`](../../internal/storeio/recovery_journal_batch.go), [`internal/storeio/recovery_journal_conditional.go`](../../internal/storeio/recovery_journal_conditional.go) | `RecoveryBatchPlan`, `RecoveryConditionalHeader` |
+| `VJW1` shared primitives | [`internal/storeio/vjw_common.go`](../../pkg/storeio/vjw_common.go) | `vjwBatchMagic`, `vjwChecksum`, `vjwCommonPrefix` |
+| `VJW1` batch codec | [`internal/storeio/vjw1_journal_codec.go`](../../pkg/storeio/vjw1_journal_codec.go) | `encodeVJWBatchBody`, `encodeVJWBatchRecordInto`, `decodeRecoveryCompressedBatchRecord`, `DrainVJWCompressorCache` |
+| Recovery journal header & `VRED` | [`internal/storeio/recovery_journal_framing.go`](../../pkg/storeio/recovery_journal_framing.go) | `EncodeRecoveryJournalHeader`, `DecodeRecoveryJournalHeader`, `EncodeRecoveryRecord`, `DecodeRecoveryRecord`, `AppendRecoveryFieldDeltaValue` |
+| Recovery journal lifecycle & scan | [`internal/storeio/recovery_journal.go`](../../pkg/storeio/recovery_journal.go), [`internal/storeio/recovery_journal_replay.go`](../../pkg/storeio/recovery_journal_replay.go), [`internal/storeio/recovery_journal_sync.go`](../../pkg/storeio/recovery_journal_sync.go) | `CreateRecoveryJournal`, `RecoveryJournal.Replay`, `RecoveryJournal.GrowCapacity`, `RecoveryJournal.ShrinkCapacity`, `RecoveryJournal.Recycle`, `RecoveryJournal.RecycleResolved`, `RecoveryJournal.RecycleCertifiedPrefix` |
+| Batch & conditional records | [`internal/storeio/recovery_journal_batch.go`](../../pkg/storeio/recovery_journal_batch.go), [`internal/storeio/recovery_journal_conditional.go`](../../pkg/storeio/recovery_journal_conditional.go) | `RecoveryBatchPlan`, `RecoveryConditionalHeader` |
 | Durable WAL ring & group commit | [`store/durable/store_file_wal_ring.go`](../../store/durable/store_file_wal_ring.go), [`store/durable/store_file_group_commit.go`](../../store/durable/store_file_group_commit.go), [`store/durable/store_file_journal_recycle.go`](../../store/durable/store_file_journal_recycle.go), [`store/durable/store_file_recovery_floor.go`](../../store/durable/store_file_recovery_floor.go) | `walRing`, `syncDurationEWMA`, `groupCommitMaxBatch`, `recycleRecoveryJournalLocked`, `effectiveRecoveryFloor` |
-| Decision log (`VTXNMRK\x00`/`VTMR`) | [`internal/storeio/txn_marker.go`](../../internal/storeio/txn_marker.go), [`internal/storeio/txn_marker_framing.go`](../../internal/storeio/txn_marker_framing.go) | `TxnMarker`, `TxnTableRef`, `EncodeTxnMarkerHeader`, `DecodeTxnMarkerHeader`, `decodeTxnMarkerInto` |
-| Undo capsule (`SJMTRL00`) | [`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go) | `EncodeMaterializationJournal`, `MaterializationJournalHeader`, `MaterializationTarget`, `MaterializationPatch` |
+| Decision log (`VTXNMRK\x00`/`VTMR`) | [`internal/storeio/txn_marker.go`](../../pkg/storeio/txn_marker.go), [`internal/storeio/txn_marker_framing.go`](../../pkg/storeio/txn_marker_framing.go) | `TxnMarker`, `TxnTableRef`, `EncodeTxnMarkerHeader`, `DecodeTxnMarkerHeader`, `decodeTxnMarkerInto` |
+| Undo capsule (`SJMTRL00`) | [`internal/storeio/materialization_journal.go`](../../pkg/storeio/materialization_journal.go) | `EncodeMaterializationJournal`, `MaterializationJournalHeader`, `MaterializationTarget`, `MaterializationPatch` |
 | Raft `seglog` | [`internal/raftstore/seglog/format.go`](../../internal/raftstore/seglog/format.go), [`metadata.go`](../../internal/raftstore/seglog/metadata.go), [`catalog_checkpoint.go`](../../internal/raftstore/seglog/catalog_checkpoint.go), [`sealed_index.go`](../../internal/raftstore/seglog/sealed_index.go), [`reserve.go`](../../internal/raftstore/seglog/reserve.go), [`engine_append.go`](../../internal/raftstore/seglog/engine_append.go), [`engine_recovery.go`](../../internal/raftstore/seglog/engine_recovery.go) | `Engine.PersistWave`, `marshalSegmentHeaderInto`, `marshalSegmentFooterInto`, `marshalMetadataSlot`, `marshalCatalogRecord`, `marshalSealedIndexHeader`, `verifyPhysicalReserve`, `isTornActiveTail` |
 | Node store & checkpoints | [`internal/raftstore/node_store.go`](../../internal/raftstore/node_store.go), [`node_store_checkpoint.go`](../../internal/raftstore/node_store_checkpoint.go), [`node_sequencer.go`](../../internal/raftstore/node_sequencer.go), [`ready_sync_darwin.go`](../../internal/raftstore/ready_sync_darwin.go), [`ready_sync_linux.go`](../../internal/raftstore/ready_sync_linux.go) | `NodeStore`, `Submission`, `publishCheckpointPinnedKey`, `syncReadyRecord` |
 | Replicated snapshots & `UCT1` | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_artifact_writer.go`](../../internal/replicatedstate/snapshot_artifact_writer.go), [`snapshot_artifact_reader.go`](../../internal/replicatedstate/snapshot_artifact_reader.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) | `WriteSnapshotArtifact`, `EncodeSnapshotChunkUCT1`, `DecodeSnapshotChunkUCT1Into` |

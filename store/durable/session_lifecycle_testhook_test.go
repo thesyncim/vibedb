@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // InstallJournalFaultForSessionLifecycleTest wraps one exact live
 // target instead of relying on the global journal-open hook (which cannot

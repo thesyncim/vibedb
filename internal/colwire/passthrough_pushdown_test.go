@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func buildLeafFromDocs(t testing.TB, docs [][]byte) ([]byte, storeio.CompactPrimaryStripeView) {

@@ -10,7 +10,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/schemachange"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
 

@@ -5,7 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"net"
 	"runtime"
 	"slices"

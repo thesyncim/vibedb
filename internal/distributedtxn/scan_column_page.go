@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // ErrColumnPageFallback asks ScanColumnPage to fall back to the established

@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 const AbsoluteMaxWorkspaceBytes = 64 << 20

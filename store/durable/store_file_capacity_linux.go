@@ -5,7 +5,7 @@ package durable
 import (
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func strictlyAllocateFile(file *os.File, _ int64, target int64) error {

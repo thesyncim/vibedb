@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibedb/pkg/tablename"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )

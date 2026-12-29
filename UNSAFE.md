@@ -70,31 +70,31 @@ internal/replicatedstate/apply_batch.go
 internal/replicatedstate/codec_overlap.go
 internal/replicatedstate/mutation_canonical.go
 internal/replication/types.go
-internal/storeio/arena_mmap.go
-internal/storeio/column_block_text.go
-internal/storeio/common_primary_leaf.go
-internal/storeio/common_primary_unified_scalar_capacity.go
-internal/storeio/compact_primary_integer_groups.go
-internal/storeio/compact_primary_merge.go
-internal/storeio/generation_leases.go
-internal/storeio/index_term_leaf.go
-internal/storeio/page_cache_inplace.go
-internal/storeio/page_checksum_simd_amd64.go
-internal/storeio/page_checksum_simd_arm64.go
-internal/storeio/path_unix.go
-internal/storeio/primary_graph.go
-internal/storeio/read_epochs.go
-internal/storeio/recovery_journal.go
-internal/storeio/resident_primary_router.go
-internal/storeio/resident_primary_router_index.go
-internal/storeio/resident_primary_router_tree.go
-internal/storeio/retired_interval_index.go
-internal/storeio/ring_linux.go
-internal/storeio/sealed_mmap.go
-internal/storeio/sealed_mmap_windows.go
-internal/storeio/unified_canonical_form.go
 pgwire/extended.go
 pgwire/pgerror.go
+pkg/storeio/arena_mmap.go
+pkg/storeio/column_block_text.go
+pkg/storeio/common_primary_leaf.go
+pkg/storeio/common_primary_unified_scalar_capacity.go
+pkg/storeio/compact_primary_integer_groups.go
+pkg/storeio/compact_primary_merge.go
+pkg/storeio/generation_leases.go
+pkg/storeio/index_term_leaf.go
+pkg/storeio/page_cache_inplace.go
+pkg/storeio/page_checksum_simd_amd64.go
+pkg/storeio/page_checksum_simd_arm64.go
+pkg/storeio/path_unix.go
+pkg/storeio/primary_graph.go
+pkg/storeio/read_epochs.go
+pkg/storeio/recovery_journal.go
+pkg/storeio/resident_primary_router.go
+pkg/storeio/resident_primary_router_index.go
+pkg/storeio/resident_primary_router_tree.go
+pkg/storeio/retired_interval_index.go
+pkg/storeio/ring_linux.go
+pkg/storeio/sealed_mmap.go
+pkg/storeio/sealed_mmap_windows.go
+pkg/storeio/unified_canonical_form.go
 query/exec.go
 query/portal_disk_unix.go
 sql/driver/insert_select_exec.go
@@ -131,6 +131,6 @@ store/store_owned_documents.go
 ## Source map
 
 - [Inventory checks](internal/unsafeaudit/) compare the list with parsed imports.
-- [Storage memory](internal/storemem/) and [storage I/O](internal/storeio/) manage backing storage.
+- [Storage memory](internal/storemem/) and [storage I/O](pkg/storeio/) manage backing storage.
 - [Mapped keys](store/store_mapped_keys.go), [mapped documents](store/store_mapped_docs.go)
   and [owned documents](store/store_owned_documents.go) show how the store handles different lifetimes.

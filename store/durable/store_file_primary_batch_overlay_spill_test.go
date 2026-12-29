@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill saturates one tablet's

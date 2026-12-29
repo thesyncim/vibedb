@@ -40,7 +40,7 @@ class StorageRace(unittest.TestCase):
             result, commands[lane] = self.run_lane(lane)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-        self.assertEqual(commands["storeio"][-1], "./internal/storeio/")
+        self.assertEqual(commands["storeio"][-1], "./pkg/storeio/")
         for lane in ("durable-heavy", "durable-rest"):
             self.assertEqual(commands[lane][-1], "./store/durable/")
 
@@ -66,7 +66,7 @@ class StorageRace(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(commands), 3)
-        self.assertEqual(sum("./internal/storeio/" in command for command in commands), 1)
+        self.assertEqual(sum("./pkg/storeio/" in command for command in commands), 1)
         self.assertEqual(sum(any(arg == "-test.run=^TestFilePrimaryAdvancedRepackAmplification$"
                                  for arg in command) for command in commands), 1)
         self.assertEqual(sum(any(arg.startswith("-test.skip=Qualification|")

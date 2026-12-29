@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // Package-test seams for forcing the two otherwise nanosecond-scale load
 // boundaries. Production leaves them nil.

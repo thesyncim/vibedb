@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/filterterm"
+	"github.com/thesyncim/vibedb/pkg/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )

@@ -5,8 +5,8 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // A group's closed timestamp is a function of its replicated state:

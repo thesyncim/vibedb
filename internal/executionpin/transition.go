@@ -3,7 +3,7 @@ package executionpin
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // Reason is the closed semantic result mapped by the replicated-state adapter

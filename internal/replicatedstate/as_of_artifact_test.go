@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // asOfArtifactRows writes one artifact of d's group, rewound to T when rewind

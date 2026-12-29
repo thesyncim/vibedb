@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // A transaction borrows up to three helpers. The caller always does work

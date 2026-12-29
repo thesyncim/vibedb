@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // deviceCommit is the store file immediately before and immediately after one

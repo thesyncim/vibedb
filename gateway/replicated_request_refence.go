@@ -3,9 +3,9 @@ package gateway
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // durableRequestWaveProposal returns the bytes a staged transaction wave is

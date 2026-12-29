@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // The offline verify and salvage tools provide read-only structural inspection

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // preparePrimaryBatchTopology performs the shape-only half of an oversized

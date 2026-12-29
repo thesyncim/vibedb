@@ -6,9 +6,9 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

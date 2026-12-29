@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // commitPrimaryStructural runs one bounded structural transaction: it stages the

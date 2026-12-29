@@ -95,7 +95,7 @@ var curated = []curatedBench{
 		policy:    metricPolicy{gateAllocs: true, gateBytes: true},
 	},
 	{
-		pkg:       "./internal/storeio",
+		pkg:       "./pkg/storeio",
 		name:      "BenchmarkCompactPrimaryStripePointRead",
 		benchtime: "20x",
 		policy:    metricPolicy{gateAllocs: true, gateBytes: true},

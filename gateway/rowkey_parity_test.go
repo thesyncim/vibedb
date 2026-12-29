@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/rowkey"
+	"github.com/thesyncim/vibedb/pkg/rowkey"
 )
 
 // rowKeyCorpus holds key column values as JSON text: escapes, surrogate

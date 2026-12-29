@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pgdump"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 

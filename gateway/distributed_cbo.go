@@ -4,7 +4,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	queryengine "github.com/thesyncim/vibedb/query"
 )
 

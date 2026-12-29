@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibedb/pkg/storeio"
+	"github.com/thesyncim/vibedb/pkg/tablename"
 )
 
 func TestVerifierSealedSidecarInspectionIsReadOnly(t *testing.T) {

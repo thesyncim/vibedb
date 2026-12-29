@@ -5,7 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 
-	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
+	sqlstmt "github.com/thesyncim/vibedb/pkg/stmt"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 )

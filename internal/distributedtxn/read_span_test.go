@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/histcheck"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // phantomRecorder records interactive transactions as a histcheck

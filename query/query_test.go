@@ -3,7 +3,7 @@ package query
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/filterterm"
+	"github.com/thesyncim/vibedb/pkg/filterterm"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/document"
 )

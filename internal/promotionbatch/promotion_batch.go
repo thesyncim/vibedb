@@ -6,7 +6,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // A cut stays private until the supervisor activates it. Absolute puts and

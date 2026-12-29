@@ -1,7 +1,7 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // structuralRouting stages the new on-disk graph and prepares its resident

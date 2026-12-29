@@ -3,7 +3,7 @@ package query
 import (
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // AntiJoinOp selects the SQL exclusion semantics executed by EvalAntiJoinInto.

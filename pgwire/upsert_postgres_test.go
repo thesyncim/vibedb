@@ -28,7 +28,7 @@ type upsertCase struct {
 
 func readUpsertCases(t *testing.T) []upsertCase {
 	t.Helper()
-	raw, err := os.ReadFile("../internal/stmt/testdata/upsert_pg16.json")
+	raw, err := os.ReadFile("../pkg/stmt/testdata/upsert_pg16.json")
 	if err != nil {
 		t.Fatal(err)
 	}

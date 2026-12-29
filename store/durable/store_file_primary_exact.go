@@ -3,7 +3,7 @@ package durable
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // primaryExactLeaf is one resident spanned term leaf: a bounded slice of one

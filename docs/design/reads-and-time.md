@@ -356,6 +356,6 @@ isolation, and process `SIGSTOP`/resume.
 
 - Data reads: [internal/raftservice/data_read.go](../../internal/raftservice/data_read.go), [gateway/replicated_sql_read.go](../../gateway/replicated_sql_read.go)
 - Read authority: [internal/raftauthority/authority.go](../../internal/raftauthority/authority.go), [clock_linux.go](../../internal/raftauthority/clock_linux.go), [internal/raftmember/read_authority.go](../../internal/raftmember/read_authority.go)
-- HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../internal/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../internal/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go)
+- HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../pkg/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../pkg/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go)
 - Conflict clock: [internal/txnclock/clock.go](../../internal/txnclock/clock.go)
 - Entry stamps & commit clock: [internal/raftmodel/entry_stamp.go](../../internal/raftmodel/entry_stamp.go), [internal/replicatedstate/apply.go](../../internal/replicatedstate/apply.go)

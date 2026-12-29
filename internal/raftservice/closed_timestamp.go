@@ -3,9 +3,9 @@ package raftservice
 import (
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"go.etcd.io/raft/v3"
 )
 

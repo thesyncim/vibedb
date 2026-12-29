@@ -51,7 +51,7 @@ varies with the iteration count and only bytes are gated.
 | `store/durable` | `BenchmarkFileStoreCreateFromFloor` | 5 |
 | `store/durable` | `BenchmarkUnifiedScanAllBytesLowCardinality` | 5 |
 | `store/durable` | `BenchmarkUnifiedScanAllBytesHighCardinality` | 5 |
-| `internal/storeio` | `BenchmarkCompactPrimaryStripePointRead` | 20 |
+| `pkg/storeio` | `BenchmarkCompactPrimaryStripePointRead` | 20 |
 | `query` | `BenchmarkStoreQueryIndexedProjection` | 20 |
 | `query` | `BenchmarkStoreQueryIndexedCount` | 20 |
 | `query` | `BenchmarkApplyKernelLeftExactMemoizationWarm` | 20 |

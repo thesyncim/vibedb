@@ -3,7 +3,7 @@ package driver
 import (
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
+	"github.com/thesyncim/vibedb/pkg/pgv3enc"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 

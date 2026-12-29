@@ -11,7 +11,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
-	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 

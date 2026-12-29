@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/autosplit"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // One fixed-size checkpoint bounds both recovery work and live admission

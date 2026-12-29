@@ -6,7 +6,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // A page whose offset is at or above this base's FileEnd is volatile (minted by a

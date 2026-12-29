@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
+	"github.com/thesyncim/vibedb/pkg/pgv3enc"
 )
 
 func setupConcurrentVRS1DB(tb testing.TB, rows int) *Database {

@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // enterPhysicalReadEpoch is the original one-pointer epoch entry for every
 // lane that cannot publish a packed logical suffix. Keeping it separate makes

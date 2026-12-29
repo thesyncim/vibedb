@@ -4,7 +4,7 @@ package query
 
 import (
 	"github.com/thesyncim/vibedb-ext/multimodal"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibetin/pgfts"
 )
 

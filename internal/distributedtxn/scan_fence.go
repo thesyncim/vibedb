@@ -3,7 +3,7 @@ package distributedtxn
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // ScanFence identifies one participant's linearizable cut before a scan.

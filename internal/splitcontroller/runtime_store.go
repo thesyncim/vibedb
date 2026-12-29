@@ -14,7 +14,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/autosplit"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 var (

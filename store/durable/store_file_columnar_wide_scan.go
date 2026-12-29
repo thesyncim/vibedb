@@ -2,7 +2,7 @@ package durable
 
 import (
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // ColumnarRawScanScratch owns reusable buffers for zero-alloc-warm scanning

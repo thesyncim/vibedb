@@ -32,7 +32,7 @@ to the chapter that owns the detail.
 **The format is not stable.** This specification describes the current
 development build, and incompatible changes can retain version number
 **0**. Always match codecs to the writer's revision and validate
-against the [golden images](../internal/storeio/testdata/format0/README.md)
+against the [golden images](../pkg/storeio/testdata/format0/README.md)
 before interpreting a file. The [corpus snapshot](https://github.com/thesyncim/vibedb-corpus/blob/main/persist.go)
 uses a separate format.
 
@@ -43,10 +43,10 @@ instead of being skipped. The only bytes recovery discards are those
 that fail their checksum at a position where an interrupted write can
 leave them: one of two alternating slots, or the tail of a journal.
 Reserved ranges are verified by the
-[`zerospan`](../internal/storeio/zerospan/span.go) scanner, which tests
+[`zerospan`](../pkg/storeio/zerospan/span.go) scanner, which tests
 64-byte blocks with SIMD instructions when the build enables them and
 32-byte blocks otherwise; both paths return the same answer for every
-input ([tests](../internal/storeio/zerospan/span_test.go)).
+input ([tests](../pkg/storeio/zerospan/span_test.go)).
 
 ## Recovery unit
 
@@ -117,10 +117,10 @@ the envelope that follows and then fails with `ErrDirectWriteFenced`, so
 a promoted source cannot accept direct writes. A nested prefix is
 corruption.
 
-The separate [job journal](../internal/dbjob/file.go) alternates slots
+The separate [job journal](../pkg/dbjob/file.go) alternates slots
 at byte offsets 0 and 266,240. Each slot begins with the SHA-256 of
 the directory bytes, followed by a little-endian u32 length and up to
-256 KiB of directory data. The [directory codec](../internal/dbjob/codec.go)
+256 KiB of directory data. The [directory codec](../pkg/dbjob/codec.go)
 writes version byte 3, a u64 revision, u16 active count, and u16
 history count. Active records precede history; each starts with four
 u64s (ID, progress, pulse, attempt) followed by eight length-prefixed
@@ -204,7 +204,7 @@ modification.
 ### Find the root
 
 The first 16 KiB of a primary file are reserved; at the fixed 4 KiB
-base page size, the [layout](../internal/storeio/mutable_file_layout.go)
+base page size, the [layout](../pkg/storeio/mutable_file_layout.go)
 allocates four slots:
 
 | File offset | Length | Contents |
@@ -215,7 +215,7 @@ allocates four slots:
 | 12,288 | 4,096 | Materialization undo capsule B |
 | 16,384 | variable | Allocator-managed extents |
 
-Each [root](../internal/storeio/inline_superblock.go) begins with
+Each [root](../pkg/storeio/inline_superblock.go) begins with
 `SJINL000`. Recovery validates both slots, orders the valid ones by
 generation, and takes the newest whose references also resolve; the slot
 index alone does not indicate recency. A torn or invalid newest root
@@ -259,7 +259,7 @@ protect bounded in-place patches independently of logical redo.
 
 ### State root
 
-The 512-byte [state root](../internal/storeio/state_root.go) embedded in
+The 512-byte [state root](../pkg/storeio/state_root.go) embedded in
 each slot holds everything a checkpoint publishes. Offsets are relative
 to slot byte 96:
 
@@ -305,7 +305,7 @@ fixed when the table is created.
 
 ### Free-space records
 
-The [allocator](../internal/storeio/free_log.go) persists changes as
+The [allocator](../pkg/storeio/free_log.go) persists changes as
 deltas so an ordinary commit never rewrites the full free list. The root
 slot carries the newest changes inline:
 
@@ -397,7 +397,7 @@ kind uses a power-of-two length.
 | 64 + P to N − 8, end excluded | Zero padding |
 | Last eight bytes | Checksum pair over the entire preceding page, including padding |
 
-For example, [posting_page.hex](../internal/storeio/testdata/format0/posting_page.hex)
+For example, [posting_page.hex](../pkg/storeio/testdata/format0/posting_page.hex)
 has kind 2, N = 4,096, P = 99, generation 7, and logical ID 4; bytes
 64–163 contain the postings and the checksum starts at offset 4088, so
 a decoder hashing only the first 163 bytes will reject this valid page.
@@ -408,7 +408,7 @@ returns `ErrPageCorrupt`.
 
 Verify identity, generation, length, and kind against both the
 incoming reference and the store, and dispatch strictly by
-[page kind](../internal/storeio/page.go) regardless of payload shape.
+[page kind](../pkg/storeio/page.go) regardless of payload shape.
 
 | Kind | Purpose |
 | --- | --- |
@@ -424,7 +424,7 @@ incoming reference and the store, and dispatch strictly by
 The primary catalog routes keys in lexical order, and the tablet's
 routing and locator pages identify the leaf. Inline values terminate
 the lookup; larger values continue through
-[overflow pages](../internal/storeio/overflow_page.go), where each
+[overflow pages](../pkg/storeio/overflow_page.go), where each
 piece begins with a 60-byte payload header:
 
 | Payload bytes | Meaning |
@@ -453,7 +453,7 @@ also applies to non-opaque checkpoint group members with
 
 ### Read a compact leaf
 
-A [compact stripe](../internal/storeio/compact_primary_stripe.go)
+A [compact stripe](../pkg/storeio/compact_primary_stripe.go)
 factors repeated row structure out into a template (identified by a
 shape) and stores a separate stream of values for each variable
 position, so rows sharing a shape with two variable fields use two
@@ -527,7 +527,7 @@ encodings and the rules for skipping rows that a predicate cannot match.
 
 ### Read a columnar leaf
 
-A [columnar primary leaf](../internal/storeio/columnar_primary_leaf.go)
+A [columnar primary leaf](../pkg/storeio/columnar_primary_leaf.go)
 stores sorted keys followed by a typed stripe in matching row order:
 
 | Payload bytes | Field |
@@ -578,7 +578,7 @@ maintains two 4 KiB slots starting at `MigrationManifestOffset`. The
 highest valid manifest sequence wins. Each step makes the current root
 durable before updating the manifest, and syncs the manifest before
 publishing a dependent root. The
-[manifest codec](../internal/storeio/generation_migration_manifest.go)
+[manifest codec](../pkg/storeio/generation_migration_manifest.go)
 lays out each slot as follows:
 
 | Slot bytes | Field |
@@ -654,7 +654,7 @@ fields.
 
 ## Recovery journal
 
-The [redo journal](../internal/storeio/recovery_journal.go) alternates
+The [redo journal](../pkg/storeio/recovery_journal.go) alternates
 two 512-byte header sectors at offsets 0 and 512, with records starting
 at byte 1024. Recycling writes the inactive header and syncs it, so a
 torn header leaves the prior copy intact; a checksum-valid but
@@ -794,7 +794,7 @@ authorize replay (see
 ### Split archive
 
 While waiting for a publisher to reconnect, a local source may cache
-pending journal records in the [split archive](../internal/storeio/image_archive.go)
+pending journal records in the [split archive](../pkg/storeio/image_archive.go)
 `<table>.vjc.vsplit`. Treat this file as
 table data; it is optional, so its absence never blocks database
 recovery.
@@ -877,7 +877,7 @@ record.
 A checksum pair follows the body and covers both prefix and body. The
 remaining bytes to the next sector boundary are alignment padding. They
 are not zeroed: when at least eight bytes remain, the writer stores a
-[guard word](../internal/storeio/recovery_journal_framing.go) derived from
+[guard word](../pkg/storeio/recovery_journal_framing.go) derived from
 the generation and checksum and leaves the rest untouched, and a shorter
 remainder is cleared. Readers bound each record by its lengths and never
 interpret padding. For example, a standalone put with a three-byte key
@@ -899,9 +899,9 @@ that a journal is empty.
 
 ### Resolve a cross-table decision
 
-The [prepare binding](../internal/storeio/recovery_journal_conditional.go)
+The [prepare binding](../pkg/storeio/recovery_journal_conditional.go)
 contains a 16-byte marker ID, u64 epoch, and u64 transaction ID. The
-[decision log](../internal/storeio/txn_marker.go) alternates two
+[decision log](../pkg/storeio/txn_marker.go) alternates two
 512-byte headers starting with `VTXNMRK\x00`, u32 format, u32 size,
 16-byte marker ID, and u64 epoch, base sequence, capacity, and recycle
 count, with flags at offset 64 and the checksum pair at offset 504. The
@@ -1080,7 +1080,7 @@ session-based acquisition.
 
 ## Source map
 
-- [Store codecs and format fixtures](../internal/storeio/) define the byte layouts.
+- [Store codecs and format fixtures](../pkg/storeio/) define the byte layouts.
 - [Durable tables](../store/durable/) decide when to publish and recover them.
 - [Raft storage](../internal/raftstore/) preserves consensus state.
 - [Replicated state](../internal/replicatedstate/) validates private rows during recovery.

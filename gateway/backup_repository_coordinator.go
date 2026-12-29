@@ -9,8 +9,8 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // BackupRepositoryCoordinator composes the replicated catalog lifecycle with
