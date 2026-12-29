@@ -22,8 +22,9 @@ import (
 // table, one key or a range of them, with rows encoded for the wire straight
 // from the stored columns.
 type directRead struct {
-	epoch *catalogLayoutEpoch // the tables that it was planned for
-	table *durable.Table      // nil when the statement needs the executor
+	epoch    *catalogLayoutEpoch // the tables that it was planned for
+	table    *durable.Table      // nil when the statement needs the executor
+	countAll bool                // SELECT COUNT(*) without WHERE/GROUP/ORDER/LIMIT
 
 	key           string
 	value         sqlast.Operand // the key, unless there are bounds
@@ -183,14 +184,22 @@ func (s *stmt) directRead() *directRead {
 
 func (d *directRead) validatePlanBase(s *stmt, t *table, allowDesc bool) (key string, cols []string, desc bool, ok bool) {
 	meta, sel := t.meta, s.tree.Select
-	if t.collection == nil || meta == nil || meta.Schema == nil || meta.isMaterializedView() ||
-		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 {
+	if t.collection == nil || meta == nil || meta.isMaterializedView() {
 		return "", nil, false, false
 	}
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || sel.With != nil || sel.Set != nil ||
 		sel.Distinct || sel.DistinctGrouped || len(sel.GroupBy) != 0 || sel.Having != nil ||
-		len(sel.Windows) != 0 || sel.Offset != nil || sel.FetchWithTies() || sel.LockMode != 0 || sel.Correlation != nil ||
-		!strings.HasPrefix(meta.PrimaryKey, "/") {
+		len(sel.Windows) != 0 || sel.Offset != nil || sel.FetchWithTies() || sel.LockMode != 0 || sel.Correlation != nil {
+		return "", nil, false, false
+	}
+	if sel.Where == nil && len(sel.OrderBy) == 0 && sel.Limit == nil && len(sel.Columns) == 1 {
+		if c := &sel.Columns[0]; c.Agg == sqlast.AggCount && !c.AggDistinct && c.AggFilter == nil &&
+			c.Path == nil && c.Window == nil && c.Scalar == nil {
+			d.countAll, d.table = true, t.collection
+			return "", nil, false, false
+		}
+	}
+	if meta.Schema == nil || meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 || !strings.HasPrefix(meta.PrimaryKey, "/") {
 		return "", nil, false, false
 	}
 	key = meta.PrimaryKey[1:]
@@ -373,6 +382,17 @@ func directColumn(path *sqlast.PathExpr) (string, bool) {
 // append adds the row of the key, or those of the range, to dst as a DataRow. ok is false, and dst as
 // it was, when the executor must answer.
 func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
+	if d.countAll {
+		n := d.table.Len()
+		if len(oids) != 1 || n > math.MaxInt64 {
+			return dst, 0, false
+		}
+		out, start := pgv3enc.BeginDataRow(dst, 1)
+		if out, ok = appendPGDirectInt64(out, int64(n), oids[0], pgDirectFormatFor(formats, 0)); !ok {
+			return dst, 0, false
+		}
+		return pgv3enc.FinishDataRow(out, start), 1, true
+	}
 	if d.col != nil {
 		if d.bounds != nil {
 			return d.appendColumnarRange(dst, oids, formats, params, paramCount)
