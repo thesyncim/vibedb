@@ -21,7 +21,7 @@ import (
 	"errors"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 )
 
 const defaultTopKBlockSize = 1024

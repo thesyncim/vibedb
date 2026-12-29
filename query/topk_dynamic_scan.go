@@ -1,7 +1,7 @@
 package query
 
 import (
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 )
 
 type topKIntEntry struct {

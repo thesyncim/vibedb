@@ -188,7 +188,7 @@ lengths, offsets, and boundary values:
 | Area | Test |
 | --- | --- |
 | Zero padding | `TestPaddingParity` in [zerospan](../internal/storeio/zerospan/span_test.go) |
-| Column batches | `TestSIMDVsScalarParity` in [columnbatch](../internal/columnbatch/simd_codec_test.go) |
+| Column batches | `TestSIMDVsScalarParity` in [columnbatch](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/simd_codec_test.go) |
 | Bitmaps and visible sums | `TestDenseParity` in `internal/bitmap`, `TestVisibleSumParity` in `internal/delta` |
 | PostgreSQL input | `TestPGInputSIMDScanMatchesNaive` and `TestByteaVectorParity` in `internal/pginput` |
 | Text folding and BM25 | `TestFoldASCIIWideParityAndZeroAllocs`, `TestBM25WideMatchesScalar` in `internal/tin` |

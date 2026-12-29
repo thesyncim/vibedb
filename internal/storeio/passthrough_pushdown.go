@@ -6,7 +6,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 // DecodeStructuralColumnInto copies the already-validated StructuralColumn view

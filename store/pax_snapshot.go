@@ -3,7 +3,7 @@ package store
 import (
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/paxblock"
 )
 

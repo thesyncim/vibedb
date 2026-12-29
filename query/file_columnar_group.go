@@ -3,7 +3,7 @@ package query
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 // --- Vectorized GROUP BY over "VCSB" ---

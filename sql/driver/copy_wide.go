@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pginput"

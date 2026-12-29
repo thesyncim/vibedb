@@ -9,7 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/memlife"
 )
 

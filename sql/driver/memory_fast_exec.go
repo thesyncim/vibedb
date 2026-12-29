@@ -7,7 +7,7 @@ import (
 
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/codec"
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/index"
 	"github.com/thesyncim/vibedb/internal/pipe"

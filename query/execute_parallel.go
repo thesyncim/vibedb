@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"

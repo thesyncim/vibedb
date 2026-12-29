@@ -5,7 +5,7 @@ import (
 	"cmp"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func joinAggKindToQuery(k CompressedJoinAggKind) aggKind {

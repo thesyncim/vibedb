@@ -6,6 +6,7 @@ require (
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/lib/pq v1.12.3
 	github.com/thesyncim/vibedb v0.0.0
+	github.com/thesyncim/vibekit v0.2.0
 	github.com/uptrace/bun v1.2.18
 	github.com/uptrace/bun/dialect/pgdialect v1.2.18
 	github.com/uptrace/bun/driver/pgdriver v1.2.18
@@ -18,8 +19,10 @@ require (
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.28 // indirect
 	github.com/puzpuzpuz/xsync/v3 v3.5.1 // indirect
-	github.com/tetratelabs/wazero v1.12.0 // indirect
+	github.com/thesyncim/vibecodec v0.2.1 // indirect
+	github.com/thesyncim/vibedb-ext v0.1.0 // indirect
 	github.com/thesyncim/vibejson v0.11.1 // indirect
+	github.com/thesyncim/vibemem v0.1.2 // indirect
 	github.com/tmthrgd/go-hex v0.0.0-20190904060850-447a3041c3bc // indirect
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
