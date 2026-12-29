@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !norepl && !linux && !darwin
 
 package main
 
