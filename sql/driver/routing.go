@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -13,6 +15,12 @@ import (
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
+)
+
+// Ensure clusterKeyspaceWidth stays equal to distribution.KeyspaceWidth.
+const (
+	_ uint = clusterKeyspaceWidth - distribution.KeyspaceWidth
+	_ uint = distribution.KeyspaceWidth - clusterKeyspaceWidth
 )
 
 // placementBinding is the runtime routing context for one placed table: its

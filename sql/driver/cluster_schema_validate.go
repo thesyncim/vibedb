@@ -4,7 +4,6 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/thesyncim/vibedb/distribution"
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
@@ -246,7 +245,7 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			if index.Method != "" || index.Where != nil {
 				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports only exact scalar indexes over all rows: no access method or WHERE")
 			}
-			if len(index.Include) >= distribution.KeyspaceWidth {
+			if len(index.Include) >= clusterKeyspaceWidth {
 				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
 			}
 			for i, include := range index.Include {

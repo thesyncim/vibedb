@@ -84,7 +84,7 @@ func TestStoredRelativeLiteralOpens(t *testing.T) {
 		}
 		// A replica answers MutationValidationInvalid for any error that is
 		// not a violated CHECK, a result it records like every other.
-		if err := declared.meta.validateRowChecks(row, true, replayEnv(nil)); err == nil || errors.Is(err, ErrCheckViolation) {
+		if err := declared.meta.validateRowChecks(row, true, replayClockEnv(query.Clock{})); err == nil || errors.Is(err, ErrCheckViolation) {
 			t.Fatalf("replica row %s: %v", day, err)
 		}
 	}

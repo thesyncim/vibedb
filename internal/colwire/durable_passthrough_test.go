@@ -1,4 +1,4 @@
-package durable_test
+package colwire_test
 
 import (
 	"bytes"

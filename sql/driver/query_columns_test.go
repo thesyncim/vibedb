@@ -8,51 +8,102 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
+
+type recordingColumnSink struct {
+	rows []string
+}
+
+func (s *recordingColumnSink) SplitShapes() bool { return false }
+
+func (s *recordingColumnSink) AppendBlocks(rows int, blocks []storeio.ColumnBlock, outputs []int) error {
+	dense := make([]int, len(blocks))
+	var buf []byte
+	for r := range rows {
+		var row strings.Builder
+		for _, out := range outputs {
+			b := &blocks[out]
+			missing := len(b.Nulls) != 0 && (b.Nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+			if missing || b.Kind == storeio.ColumnBlockMissing {
+				row.WriteString("null|")
+				continue
+			}
+			d := dense[out]
+			dense[out]++
+			switch b.Kind {
+			case storeio.ColumnBlockInts:
+				buf = strconv.AppendInt(buf[:0], b.Ints[d], 10)
+				row.Write(buf)
+			case storeio.ColumnBlockNullInts:
+				if b.IsNull[d] {
+					row.WriteString("null")
+				} else {
+					buf = strconv.AppendInt(buf[:0], b.Ints[d], 10)
+					row.Write(buf)
+				}
+			case storeio.ColumnBlockDict:
+				row.Write(b.Entries[b.Codes[d]])
+			case storeio.ColumnBlockDigits:
+				buf = strconv.AppendInt(buf[:0], b.Ints[d], 10)
+				row.Write(b.Prefix)
+				for range b.Width - len(buf) {
+					row.WriteByte('0')
+				}
+				row.Write(buf)
+				row.Write(b.Suffix)
+			case storeio.ColumnBlockJSON:
+				sp := b.Spans[d]
+				row.Write(b.Data[sp.Start:sp.End])
+			default:
+				return fmt.Errorf("unexpected column block kind %d", b.Kind)
+			}
+			row.WriteByte('|')
+		}
+		s.rows = append(s.rows, row.String())
+	}
+	return nil
+}
+
+func (s *recordingColumnSink) AppendSpellings(values [][]byte, outputs []int) error {
+	var row strings.Builder
+	for _, out := range outputs {
+		if len(values[out]) == 0 {
+			row.WriteString("null")
+		} else {
+			row.Write(values[out])
+		}
+		row.WriteByte('|')
+	}
+	s.rows = append(s.rows, row.String())
+	return nil
+}
 
 // readBothWays runs p as columns and through a cursor, fails unless the rows
 // are the same, and returns them with whether columns were delivered.
 func readBothWays(t *testing.T, p *Prepared, args ...any) (rows []string, streamed bool) {
 	t.Helper()
 	columns := len(p.Columns())
-	w := colwire.NewStreamWriter(columns, colwire.StreamOptions{BatchRows: 300})
+	var sink recordingColumnSink
 	var cursor Cursor
-	streamed, err := p.QueryColumnsInto(t.Context(), args, w, &cursor)
+	streamed, err := p.QueryColumnsInto(t.Context(), args, &sink, &cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	if streamed {
-		var dec colwire.Decoder
-		for wire := w.Finish(); len(wire) != 0; {
-			if wire, err = dec.Decode(wire); err != nil {
-				t.Fatal(err)
-			}
-			cells := make([][]query.Cell, columns)
-			for c := range cells {
-				if cells[c], err = dec.Column(c); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for r := range dec.Rows() {
-				row := ""
-				for c := range cells {
-					row += string(cells[c][r].AppendJSON(nil)) + "|"
-				}
-				got = append(got, row)
-			}
-		}
+		got = sink.rows
 		if cursor.Next() {
 			t.Fatal("streamed columns also opened a cursor")
 		}
 	} else {
-		if w.Rows() != 0 {
-			t.Fatalf("a declined read delivered %d rows", w.Rows())
+		if len(sink.rows) != 0 {
+			t.Fatalf("a declined read delivered %d rows", len(sink.rows))
 		}
 		got = drainRows(&cursor, columns)
 	}
@@ -324,7 +375,7 @@ func TestQueryColumnsErrors(t *testing.T) {
 		s.conn.exec.Options.ResultRows, s.conn.exec.Options.ResultBytes = bound.rows, bound.bytes
 		var columnErr, cellErr error
 		inTx(func() {
-			_, columnErr = p.QueryColumnsInto(t.Context(), nil, colwire.NewStreamWriter(1, colwire.StreamOptions{}), &cursor)
+			_, columnErr = p.QueryColumnsInto(t.Context(), nil, &recordingColumnSink{}, &cursor)
 		})
 		inTx(func() { cellErr = p.QueryInto(t.Context(), nil, &cursor) })
 		s.conn.exec.Options = options
