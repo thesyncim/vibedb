@@ -525,49 +525,42 @@ func encodeDirectUpdateScalar(
 			out, ok = vibejsonsimd.AppendFloat64(dst, v)
 			return out, 0, false, ok
 		case string:
-			if colKind != smColText && colKind != smColUntyped {
-				return dst, 0, false, false
-			}
-			if colLimit < math.MaxInt {
-				if len(v) > colLimit && utf8.RuneCountInString(v) > colLimit {
-					return dst, 0, false, false
-				}
-			}
-			if !utf8.ValidString(v) {
-				return dst, 0, false, false
-			}
-			if plainInsertText(v) {
-				dst = append(dst, '"')
-				dst = append(dst, v...)
-				dst = append(dst, '"')
-				return dst, 0, false, true
-			}
-			return appendJSONString(dst, v), 0, false, true
+			return encodeDirectUpdateText(dst, v, colKind, colLimit, appendJSONString)
 		case []byte:
-			if colKind != smColText && colKind != smColUntyped {
-				return dst, 0, false, false
-			}
-			if colLimit < math.MaxInt {
-				if len(v) > colLimit && utf8.RuneCount(v) > colLimit {
-					return dst, 0, false, false
-				}
-			}
-			if !utf8.Valid(v) {
-				return dst, 0, false, false
-			}
-			if plainInsertText(v) {
-				dst = append(dst, '"')
-				dst = append(dst, v...)
-				dst = append(dst, '"')
-				return dst, 0, false, true
-			}
-			return appendJSONStringBytes(dst, v), 0, false, true
+			return encodeDirectUpdateText(dst, v, colKind, colLimit, appendJSONStringBytes)
 		default:
 			return dst, 0, false, false
 		}
 	default:
 		return dst, 0, false, false
 	}
+}
+
+func encodeDirectUpdateText[S string | []byte](
+	dst []byte,
+	v S,
+	colKind simpleMultiColKind,
+	colLimit int,
+	appendEscaped func([]byte, S) []byte,
+) (out []byte, intVal int64, isInt bool, ok bool) {
+	if colKind != smColText && colKind != smColUntyped {
+		return dst, 0, false, false
+	}
+	if colLimit < math.MaxInt {
+		if len(v) > colLimit && utf8.RuneCountInString(string(v)) > colLimit {
+			return dst, 0, false, false
+		}
+	}
+	if !utf8.ValidString(string(v)) {
+		return dst, 0, false, false
+	}
+	if plainInsertText(v) {
+		dst = append(dst, '"')
+		dst = append(dst, v...)
+		dst = append(dst, '"')
+		return dst, 0, false, true
+	}
+	return appendEscaped(dst, v), 0, false, true
 }
 
 func encodeDirectUpdateInt64(

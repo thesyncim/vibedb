@@ -39,11 +39,7 @@ func (c *conn) ensureJoinIndexSource() *driverJoinIndexSource {
 // prepareJoinIndexSourceMetaLocked records immutable per-table primary-key and
 // size metadata while c.db.mu is already held for reading, before capturing the
 // coherent durable snapshot cut. Warm reuse performs zero heap allocations.
-func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependency) {
-	src := c.ensureJoinIndexSource()
-	src.catalog = nil
-	src.tx = nil
-	need := len(dependencies)
+func (src *driverJoinIndexSource) ensureProbers(need int) {
 	for len(src.probers) < need {
 		p := new(driverDurableJoinProber)
 		p.visitDocFn = p.visitDoc
@@ -52,6 +48,13 @@ func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependenc
 		p.visitProjRawFn = p.visitProjRaw
 		src.probers = append(src.probers, p)
 	}
+}
+
+func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependency) {
+	src := c.ensureJoinIndexSource()
+	src.catalog = nil
+	src.tx = nil
+	src.ensureProbers(len(dependencies))
 	src.count = 0
 	for i := range dependencies {
 		name := dependencies[i].name
@@ -112,15 +115,7 @@ func (c *conn) bindTransactionJoinIndexSource(
 	src := c.ensureJoinIndexSource()
 	src.catalog = nil
 	src.tx = transaction
-	need := len(dependencies)
-	for len(src.probers) < need {
-		p := new(driverDurableJoinProber)
-		p.visitDocFn = p.visitDoc
-		p.visitTxDocFn = p.visitTxDoc
-		p.visitProjBatchFn = p.visitProjBatch
-		p.visitProjRawFn = p.visitProjRaw
-		src.probers = append(src.probers, p)
-	}
+	src.ensureProbers(len(dependencies))
 	src.count = 0
 	for i := range dependencies {
 		name := dependencies[i].name

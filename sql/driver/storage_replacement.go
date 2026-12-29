@@ -24,6 +24,123 @@ func (d *database) replaceTableStorageLockedContext(
 	)
 }
 
+// swapTableIncarnationLocked detaches old from the txnLog, adopts candidate,
+// swaps catalog/table maps, persists the catalog, and rolls back cleanly if
+// publication fails with a known-unpublished outcome.
+func (d *database) swapTableIncarnationLocked(
+	name string,
+	old *table,
+	candidate *table,
+	adoptWhenOldNil bool,
+	label string,
+	unpublishedLabel string,
+	onPublished func(),
+) error {
+	retire := old.collection != nil || old.file != nil
+	detachedOld := false
+	adoptedCandidate := false
+	if old.collection != nil {
+		if d.txnLog == nil {
+			return errors.Join(
+				errors.New("vibedb: database transaction log is not open"),
+				d.discardTableStorageLocked(name, candidate),
+			)
+		}
+		if err := d.txnLog.DetachTable(old.collection); err != nil {
+			return errors.Join(
+				fmt.Errorf("vibedb: detach %s %q from transaction log: %w", label, name, err),
+				d.discardTableStorageLocked(name, candidate),
+			)
+		}
+		detachedOld = true
+		if candidate.collection == nil {
+			adoptErr := d.txnLog.AdoptTable(old.collection)
+			if adoptErr != nil {
+				d.retainTxnReattachLocked(old.collection)
+			}
+			return errors.Join(
+				errors.New("vibedb: replacement table has no durable table"),
+				adoptErr,
+				d.discardTableStorageLocked(name, candidate),
+			)
+		}
+		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
+			adoptErr := d.txnLog.AdoptTable(old.collection)
+			if adoptErr != nil {
+				d.retainTxnReattachLocked(old.collection)
+			}
+			return errors.Join(
+				fmt.Errorf("vibedb: attach %s %q to transaction log: %w", label, name, err),
+				adoptErr,
+				d.discardTableStorageLocked(name, candidate),
+			)
+		}
+		adoptedCandidate = true
+	} else if adoptWhenOldNil && d.txnLog != nil && candidate.collection != nil {
+		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
+			return errors.Join(
+				fmt.Errorf("vibedb: attach %s %q to transaction log: %w", label, name, err),
+				d.discardTableStorageLocked(name, candidate),
+			)
+		}
+		adoptedCandidate = true
+	}
+
+	oldMeta := d.catalog.Tables.get(name)
+	oldPath := d.tablePathForMeta(oldMeta)
+	previousPending := d.catalogWritePending
+	retiredBefore := len(d.retired)
+	d.catalog.Tables.set(name, candidate.meta)
+	d.tables.set(name, candidate)
+	if retire {
+		d.retired = append(d.retired, retiredTable{
+			name: name, path: oldPath,
+			journal: durable.RecoveryJournalPath(oldPath),
+			file:    old.file, collection: old.collection,
+		})
+	}
+	published, persistErr := d.persistCatalogLocked()
+	if persistErr != nil && !published {
+		d.catalog.Tables.set(name, oldMeta)
+		d.tables.set(name, old)
+		d.retired = d.retired[:retiredBefore]
+		d.catalogWritePending = previousPending
+		var candidateDetachErr error
+		if adoptedCandidate {
+			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
+		}
+		var oldAdoptErr error
+		if detachedOld {
+			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
+			if oldAdoptErr != nil {
+				d.retainTxnReattachLocked(old.collection)
+			}
+		}
+		if candidateDetachErr != nil {
+			candPath := d.tablePathForMeta(candidate.meta)
+			d.retired = append(d.retired, retiredTable{
+				name: name + unpublishedLabel, path: candPath,
+				journal: durable.RecoveryJournalPath(candPath),
+				file:    candidate.file, collection: candidate.collection,
+			})
+			candidate.file = nil
+			candidate.collection = nil
+			return errors.Join(persistErr, candidateDetachErr, oldAdoptErr)
+		}
+		return errors.Join(persistErr, oldAdoptErr, d.discardTableStorageLocked(name, candidate))
+	}
+	// The new incarnation remains authoritative on success and on a catalog
+	// publication with unknown durability outcome.
+	d.advanceLayoutEpochLocked()
+	if onPublished != nil {
+		onPublished()
+	}
+	if persistErr != nil {
+		return persistErr
+	}
+	return d.settleDroppedTablesLocked()
+}
+
 func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	ctx context.Context,
 	name string,
@@ -47,8 +164,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
-	retire := old.collection != nil || old.file != nil
-	if retire {
+	if old.collection != nil || old.file != nil {
 		if err := d.checkRetirementCapacityLocked(1); err != nil {
 			return err
 		}
@@ -92,115 +208,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 			return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 		}
 	}
-
-	detachedOld := false
-	adoptedCandidate := false
-	if old.collection != nil {
-		if d.txnLog == nil {
-			return errors.Join(
-				errors.New("vibedb: database transaction log is not open"),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		if err := d.txnLog.DetachTable(old.collection); err != nil {
-			return errors.Join(
-				fmt.Errorf(
-					"vibedb: detach replaced table %q from transaction log: %w",
-					name, err,
-				),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		detachedOld = true
-		if candidate.collection == nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-			return errors.Join(
-				errors.New("vibedb: replacement table has no durable table"),
-				adoptErr,
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-			return errors.Join(
-				fmt.Errorf(
-					"vibedb: attach replacement table %q to transaction log: %w",
-					name, err,
-				),
-				adoptErr,
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		adoptedCandidate = true
-	}
-
-	oldMeta := d.catalog.Tables.get(name)
-	oldPath := d.tablePathForMeta(oldMeta)
-	previousPending := d.catalogWritePending
-	retiredBefore := len(d.retired)
-	d.catalog.Tables.set(name, meta)
-	d.tables.set(name, candidate)
-	if retire {
-		d.retired = append(d.retired, retiredTable{
-			name: name, path: oldPath,
-			journal: durable.RecoveryJournalPath(oldPath),
-			file:    old.file, collection: old.collection,
-		})
-	}
-	published, persistErr := d.persistCatalogLocked()
-	if persistErr != nil && !published {
-		d.catalog.Tables.set(name, oldMeta)
-		d.tables.set(name, old)
-		d.retired = d.retired[:retiredBefore]
-		d.catalogWritePending = previousPending
-		var candidateDetachErr error
-		if adoptedCandidate {
-			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
-		}
-		var oldAdoptErr error
-		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
-			if oldAdoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-		}
-		if candidateDetachErr != nil {
-			// A failed detach keeps the candidate registered by contract. Preserve
-			// its complete resource/path ownership in the retirement registry;
-			// closing or unlinking it here would strand a stale TxnLog handle. A
-			// later catalog settlement or terminal close can retry cleanup after
-			// transaction-log recovery has become possible.
-			d.retired = append(d.retired, retiredTable{
-				name: name + " (unpublished replacement)",
-				path: d.tablePathForMeta(candidate.meta),
-				journal: durable.RecoveryJournalPath(
-					d.tablePathForMeta(candidate.meta),
-				),
-				file: candidate.file, collection: candidate.collection,
-			})
-			candidate.file = nil
-			candidate.collection = nil
-			return errors.Join(persistErr, candidateDetachErr, oldAdoptErr)
-		}
-		return errors.Join(
-			persistErr,
-			oldAdoptErr,
-			d.discardTableStorageLocked(name, candidate),
-		)
-	}
-	// The new incarnation remains authoritative on success and on a catalog
-	// publication with unknown durability outcome.
-	d.advanceLayoutEpochLocked()
-	if persistErr != nil {
-		return persistErr
-	}
-	return d.settleDroppedTablesLocked()
+	return d.swapTableIncarnationLocked(name, old, candidate, false, "replaced table", " (unpublished replacement)", nil)
 }
 
 func cloneIndexMeta(source []indexMeta) []indexMeta {
@@ -228,24 +236,18 @@ func (d *database) buildReplacementStorageLocked(
 	)
 }
 
-func (d *database) buildReplacementStorageWithGeneratedLocked(
+func (d *database) buildReplacementStorageCoreLocked(
 	ctx context.Context,
-	name string,
 	old *table,
 	candidate *table,
 	copyDocuments bool,
-	recomputeGenerated bool,
-	transform *schemaDDLTransform,
+	deferSyncs bool,
+	publishLabel string,
+	rewrite func(col *durable.Table, key, doc []byte) (newKey string, docCopy []byte, err error),
+	afterCopy func(col *durable.Table, copied uint64) error,
 ) error {
 	if err := d.ensureDataDir(); err != nil {
 		return err
-	}
-	var added *addedColumn
-	if transform != nil && transform.added != nil {
-		added = transform.added
-		if err := added.prepare(candidate.meta); err != nil {
-			return err
-		}
 	}
 	path := d.tablePathForMeta(candidate.meta)
 	file, err := createPublishableTableTemp(
@@ -256,7 +258,11 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 	}
 	tmpPath := file.Name()
 	collection, err := durable.Create(file, candidate.durableOptions())
-	if err == nil && copyDocuments {
+	if err == nil && deferSyncs {
+		err = collection.DeferSyncs()
+	}
+	var copied uint64
+	if err == nil && copyDocuments && old.collection != nil {
 		var snapshot *durable.Snapshot
 		snapshot, err = old.collection.Snapshot()
 		if err == nil {
@@ -272,9 +278,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 					}
 				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
 					for i := range batch {
-						if putErr := write.Put(
-							[]byte(batch[i].key), batch[i].document,
-						); putErr != nil {
+						if putErr := write.Put([]byte(batch[i].key), batch[i].document); putErr != nil {
 							return putErr
 						}
 					}
@@ -282,9 +286,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				}); updateErr != nil {
 					return updateErr
 				}
-				for i := range batch {
-					batch[i] = seedDocument{}
-				}
+				clear(batch)
 				batch = batch[:0]
 				batchBytes = 0
 				return nil
@@ -293,24 +295,12 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}
-				var docCopy []byte
-				var rewriteErr error
-				if added != nil {
-					docCopy, rewriteErr = added.rewrite(document, candidate.schema, collection.MaxDocumentBytes())
-				} else {
-					docCopy, rewriteErr = transform.copyDocument(document, collection.MaxDocumentBytes())
-				}
+				newKey, docCopy, rewriteErr := rewrite(collection, key, document)
 				if rewriteErr != nil {
 					return rewriteErr
 				}
-				if recomputeGenerated && added == nil {
-					var genErr error
-					docCopy, genErr = applyGeneratedColumns(docCopy, candidate.meta, collection.MaxDocumentBytes(), false)
-					if genErr != nil {
-						return genErr
-					}
-				}
-				entryBytes := len(key) + len(docCopy)
+				copied++
+				entryBytes := len(newKey) + len(docCopy)
 				if entryBytes > collection.MaxBatchBytes() {
 					return durable.ErrBatchTooLarge
 				}
@@ -320,9 +310,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 						return flushErr
 					}
 				}
-				batch = append(batch, seedDocument{
-					key: string(key), document: docCopy,
-				})
+				batch = append(batch, seedDocument{key: newKey, document: docCopy})
 				batchBytes += entryBytes
 				return nil
 			})
@@ -334,29 +322,72 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 			}
 		}
 	}
+	if err == nil && afterCopy != nil {
+		err = afterCopy(collection, copied)
+	}
+	if err == nil && deferSyncs {
+		err = collection.ResumeSyncs()
+	}
 	if err != nil {
-		return errors.Join(err, d.discardUnpublishedStorageLocked(
-			collection, file, tmpPath,
-		))
+		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
 	}
 	if _, statErr := os.Lstat(path); statErr == nil || !os.IsNotExist(statErr) {
 		if statErr == nil {
 			statErr = errors.New("storage identity path already exists")
 		}
-		return errors.Join(statErr, d.discardUnpublishedStorageLocked(
-			collection, file, tmpPath,
-		))
+		return errors.Join(statErr, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
 	}
 	file, collection, err = d.publishTableStorageLocked(
 		tmpPath, path, file, collection, candidate.durableOptions(),
 	)
 	if err != nil {
-		return fmt.Errorf("vibedb: publish replacement SQL storage: %w", err)
+		return fmt.Errorf("vibedb: publish %s: %w", publishLabel, err)
 	}
 	candidate.file = file
 	candidate.collection = collection
 	candidate.meta.Materialized = true
 	return nil
+}
+
+func (d *database) buildReplacementStorageWithGeneratedLocked(
+	ctx context.Context,
+	name string,
+	old *table,
+	candidate *table,
+	copyDocuments bool,
+	recomputeGenerated bool,
+	transform *schemaDDLTransform,
+) error {
+	var added *addedColumn
+	if transform != nil && transform.added != nil {
+		added = transform.added
+		if err := added.prepare(candidate.meta); err != nil {
+			return err
+		}
+	}
+	return d.buildReplacementStorageCoreLocked(
+		ctx, old, candidate, copyDocuments, false, "replacement SQL storage",
+		func(collection *durable.Table, key, document []byte) (string, []byte, error) {
+			var docCopy []byte
+			var rewriteErr error
+			if added != nil {
+				docCopy, rewriteErr = added.rewrite(document, candidate.schema, collection.MaxDocumentBytes())
+			} else {
+				docCopy, rewriteErr = transform.copyDocument(document, collection.MaxDocumentBytes())
+			}
+			if rewriteErr != nil {
+				return "", nil, rewriteErr
+			}
+			if recomputeGenerated && added == nil {
+				docCopy, rewriteErr = applyGeneratedColumns(docCopy, candidate.meta, collection.MaxDocumentBytes(), false)
+				if rewriteErr != nil {
+					return "", nil, rewriteErr
+				}
+			}
+			return string(key), docCopy, nil
+		},
+		nil,
+	)
 }
 
 // publishTableStorageLocked publishes a fully built durable table without
@@ -517,44 +548,7 @@ func (d *database) discardUnpublishedStorageLocked(
 	return result
 }
 
-func (d *database) retainUnpublishedNamespaceLocked(paths ...string) error {
-	if len(paths) == 0 || len(paths) > 2 {
-		return errors.New("vibedb: invalid unpublished storage cleanup path count")
-	}
-	entry := retiredTable{
-		name: "unpublished SQL storage", path: paths[0],
-		journal: durable.RecoveryJournalPath(paths[0]),
-	}
-	if len(paths) == 2 {
-		entry.extraPath = paths[1]
-		entry.extraJournal = durable.RecoveryJournalPath(paths[1])
-	}
-	d.retired = append(d.retired, entry)
-	if len(d.retired) > maxRetiredTables {
-		// Production callers pre-reserve this slot. Preserve the only retry
-		// ownership record if an internal caller violates that invariant, while
-		// ensuring every later catalog mutation fails at the typed bound.
-		return ErrTooManyRetiredTables
-	}
-	return fmt.Errorf(
-		"%w: unpublished SQL storage namespace cleanup is pending retry",
-		durable.ErrCommitOutcomeUnknown,
-	)
-}
-
-// retainUnpublishedStorageLocked transfers a candidate whose engine teardown
-// is incomplete into the bounded retry queue used by replaced table
-// incarnations. Callers reserve one retirement slot before constructing the
-// candidate. At most two store names exist around publication (temporary and
-// final), so the queue entry remains fixed-size.
-func (d *database) retainUnpublishedStorageLocked(
-	collection *durable.Table,
-	file *os.File,
-	paths ...string,
-) error {
-	if collection == nil || collection.CloseCompleted() {
-		return errors.New("vibedb: cannot retain completed unpublished storage")
-	}
+func (d *database) retainUnpublishedEntryLocked(collection *durable.Table, file *os.File, paths ...string) error {
 	if len(paths) == 0 || len(paths) > 2 {
 		return errors.New("vibedb: invalid unpublished storage cleanup path count")
 	}
@@ -569,13 +563,37 @@ func (d *database) retainUnpublishedStorageLocked(
 	}
 	d.retired = append(d.retired, entry)
 	if len(d.retired) > maxRetiredTables {
-		// Candidate construction pre-reserves this slot. Preserve ownership even
-		// if an internal caller violated that invariant, but stop later DDL with
-		// the typed resource bound.
+		// Production callers pre-reserve this slot. Preserve the only retry
+		// ownership record if an internal caller violates that invariant, while
+		// ensuring every later catalog mutation fails at the typed bound.
 		return ErrTooManyRetiredTables
 	}
+	if collection != nil {
+		return fmt.Errorf(
+			"%w: unpublished SQL storage cleanup is pending retry",
+			durable.ErrCommitOutcomeUnknown,
+		)
+	}
 	return fmt.Errorf(
-		"%w: unpublished SQL storage cleanup is pending retry",
+		"%w: unpublished SQL storage namespace cleanup is pending retry",
 		durable.ErrCommitOutcomeUnknown,
 	)
+}
+
+func (d *database) retainUnpublishedNamespaceLocked(paths ...string) error {
+	return d.retainUnpublishedEntryLocked(nil, nil, paths...)
+}
+
+// retainUnpublishedStorageLocked transfers a candidate whose engine teardown
+// is incomplete into the bounded retry queue used by replaced table
+// incarnations.
+func (d *database) retainUnpublishedStorageLocked(
+	collection *durable.Table,
+	file *os.File,
+	paths ...string,
+) error {
+	if collection == nil || collection.CloseCompleted() {
+		return errors.New("vibedb: cannot retain completed unpublished storage")
+	}
+	return d.retainUnpublishedEntryLocked(collection, file, paths...)
 }

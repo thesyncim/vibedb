@@ -37,7 +37,7 @@ const (
 // SQL table. Tables with JSON/JSONB, OBJECT/ARRAY, NUMERIC/DECIMAL/MONEY,
 // nested paths, or mixed union types cleanly return ok=false and continue on
 // the standard JSON path.
-func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
+func (meta *tableMeta) compileTypedColumnSchema(strictFloat bool) (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
 	if meta == nil || !meta.tableCaps().Has(TableCapVRS1Eligible) {
 		return nil, -1, nil, false
 	}
@@ -47,10 +47,7 @@ func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pk
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
 		name := strings.TrimPrefix(f.Path, "/")
-		if name == "" || strings.Contains(name, "/") || strings.Contains(name, "~") {
-			return nil, -1, nil, false
-		}
-		if f.ExactNumeric {
+		if name == "" || strings.Contains(name, "/") || strings.Contains(name, "~") || f.ExactNumeric {
 			return nil, -1, nil, false
 		}
 		var fold foldBuffer
@@ -64,16 +61,21 @@ func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pk
 		case store.SchemaInteger:
 			kind = durable.TypedColInt64
 		case store.SchemaNumber, store.SchemaNumber | store.SchemaInteger:
+			if strictFloat {
+				switch sqlTypeUpper {
+				case "FLOAT", "FLOAT4", "FLOAT8", "REAL", "DOUBLE", "DOUBLE PRECISION":
+				default:
+					// Bare SQL NUMBER holds arbitrary/exact >2^53 integers; stay on JSON.
+					return nil, -1, nil, false
+				}
+			}
 			kind = durable.TypedColFloat64
 		case store.SchemaBool:
 			kind = durable.TypedColBool
 		case store.SchemaString:
-			// Stored as exact text so RFC3339 timestamps, UUIDs, and IPs preserve
-			// byte-for-byte SQL formatting while VRS1 structural codecs compress them.
 			kind = durable.TypedColText
 		default:
 			if sqlTypeUpper == "TSVECTOR" {
-				// Generated/stored tsvector values are exact UTF-8 strings.
 				kind = durable.TypedColText
 			} else {
 				return nil, -1, nil, false
@@ -90,6 +92,10 @@ func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pk
 		return nil, -1, nil, false
 	}
 	return compiled, pkCol, names, true
+}
+
+func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
+	return meta.compileTypedColumnSchema(false)
 }
 
 func (meta *tableMeta) vrs1ColumnIsTemporal(col int) bool {
@@ -205,9 +211,9 @@ type stmtVRS1Cache struct {
 	topKCache vrs1TopKCache
 }
 
-func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
-	if vc.factCacheOwner == idx && vc.factCache != nil {
-		return nil
+func (vc *stmtVRS1Cache) ensureFactCacheMode(idx *durable.TableVRS1Index, nonBlocking bool) (bool, error) {
+	if vc.factCacheOwner == idx && vc.factCache != nil && (!nonBlocking || len(vc.projCols) == len(vc.plan.projCols)) {
+		return true, nil
 	}
 	fc := getOrBuildVRS1FactCache(idx)
 	n := len(vc.plan.projCols)
@@ -217,12 +223,20 @@ func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
 		vc.projCols = vc.projCols[:n]
 	}
 	for i, col := range vc.plan.projCols {
-		cb, err := fc.getCol(col, vc.plan.colKinds[i])
-		if err != nil {
+		var cb *vrs1ColBuf
+		var ok bool
+		var err error
+		if nonBlocking {
+			cb, ok, err = fc.getColTry(col, vc.plan.colKinds[i])
+		} else {
+			cb, err = fc.getCol(col, vc.plan.colKinds[i])
+			ok = true
+		}
+		if err != nil || !ok {
 			vc.factCacheOwner = nil
 			vc.factCache = nil
 			clear(vc.projCols)
-			return err
+			return false, err
 		}
 		vc.projCols[i] = *cb
 	}
@@ -236,7 +250,12 @@ func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
 	vc.cellCols = vc.cellCols[:0]
 	vc.cellRawArena = vc.cellRawArena[:0]
 	vc.cellTextArena = vc.cellTextArena[:0]
-	return nil
+	return true, nil
+}
+
+func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
+	_, err := vc.ensureFactCacheMode(idx, false)
+	return err
 }
 
 // ensureDensePK verifies once per immutable TableVRS1Index whether its int64

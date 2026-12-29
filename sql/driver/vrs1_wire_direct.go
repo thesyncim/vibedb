@@ -88,6 +88,51 @@ func (vc *stmtVRS1Cache) resolveLiveVRS1Clean(db *database, tableName string) (*
 // Returns handled=false (with dst restored and no bytes flushed) whenever any
 // precondition is not met, including cold caches, active delta overlays, or
 // unsupported OIDs/values.
+func validatePGDirectWireShape(colOIDs []int32, formats []int16) (anyFallible bool, ok bool) {
+	width := len(colOIDs)
+	if width == 0 || width > 1664 {
+		return false, false
+	}
+	if len(formats) != 0 && len(formats) != 1 && len(formats) != width {
+		return false, false
+	}
+	if 2+4*width > pgDirectMaxDataRowBytes {
+		return false, false
+	}
+	for i := range width {
+		switch colOIDs[i] {
+		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
+			anyFallible = true
+		default:
+			return false, false
+		}
+		f := pgDirectFormatFor(formats, i)
+		if f != 0 && f != 1 {
+			return false, false
+		}
+	}
+	return anyFallible, true
+}
+
+func appendPGDirectTypedValue(
+	dst []byte, kind durable.TypedColumnKind, iVal int64, fVal float64, bVal bool, tVal []byte, oid int32, fmtCode int16,
+) ([]byte, bool) {
+	switch kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		return appendPGDirectInt64(dst, iVal, oid, fmtCode)
+	case durable.TypedColFloat64:
+		return appendPGDirectFloat64(dst, fVal, oid, fmtCode)
+	case durable.TypedColBool:
+		return appendPGDirectBool(dst, bVal, oid, fmtCode)
+	case durable.TypedColText:
+		return appendPGDirectText(dst, tVal, oid, fmtCode)
+	default:
+		return pgv3enc.AppendNull(dst), true
+	}
+}
+
 func (p *Prepared) WriteDirectPGv3Int64(
 	ctx context.Context,
 	dst []byte,
@@ -116,31 +161,11 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
 		return dst, 0, false, nil
 	}
+	anyFallible, ok := validatePGDirectWireShape(colOIDs, formats)
+	if !ok {
+		return dst, 0, false, nil
+	}
 	width := len(colOIDs)
-	if width == 0 || width > 1664 {
-		return dst, 0, false, nil
-	}
-	if len(formats) != 0 && len(formats) != 1 && len(formats) != width {
-		return dst, 0, false, nil
-	}
-	if 2+4*width > pgDirectMaxDataRowBytes {
-		return dst, 0, false, nil
-	}
-	var anyFallible bool
-	for i := range width {
-		switch colOIDs[i] {
-		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
-		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
-			anyFallible = true
-		default:
-			return dst, 0, false, nil
-		}
-		f := pgDirectFormatFor(formats, i)
-		if f != 0 && f != 1 {
-			return dst, 0, false, nil
-		}
-	}
 	if s.checkPositionalArgumentCount(paramCount) != nil {
 		return dst, 0, false, nil
 	}
@@ -365,30 +390,9 @@ func (p *Prepared) WriteDirectPGv3(
 		}
 		return dst, 0, false, nil
 	}
-	width := len(colOIDs)
-	if width == 0 || width > 1664 {
+	anyFallible, ok := validatePGDirectWireShape(colOIDs, formats)
+	if !ok {
 		return dst, 0, false, nil
-	}
-	if len(formats) != 0 && len(formats) != 1 && len(formats) != width {
-		return dst, 0, false, nil
-	}
-	if 2+4*width > pgDirectMaxDataRowBytes {
-		return dst, 0, false, nil
-	}
-	var anyFallible bool
-	for i := range width {
-		switch colOIDs[i] {
-		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
-		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
-			anyFallible = true
-		default:
-			return dst, 0, false, nil
-		}
-		f := pgDirectFormatFor(formats, i)
-		if f != 0 && f != 1 {
-			return dst, 0, false, nil
-		}
 	}
 
 	if err := p.usable(); err != nil {
@@ -527,19 +531,11 @@ func encodeVRS1RowsDirectPGv3(
 						dst = pgv3enc.AppendNull(dst)
 						continue
 					}
-					switch r.plan.groupKind {
-					case durable.TypedColInt64, durable.TypedColTimestamp:
-						dst, ok = appendPGDirectInt64(dst, k.i64, oid, fmtCode)
-					case durable.TypedColFloat64:
-						dst, ok = appendPGDirectFloat64(dst, k.f64, oid, fmtCode)
-					case durable.TypedColBool:
-						dst, ok = appendPGDirectBool(dst, k.bol, oid, fmtCode)
-					case durable.TypedColText:
-						dst, ok = appendPGDirectText(dst, r.groupTextArena[k.tOff:k.tOff+k.tLen], oid, fmtCode)
-					default:
-						dst = pgv3enc.AppendNull(dst)
-						ok = true
+					var tVal []byte
+					if r.plan.groupKind == durable.TypedColText {
+						tVal = r.groupTextArena[k.tOff : k.tOff+k.tLen]
 					}
+					dst, ok = appendPGDirectTypedValue(dst, r.plan.groupKind, k.i64, k.f64, k.bol, tVal, oid, fmtCode)
 					if !ok {
 						if !flushedAny {
 							return dst[:baseLen], 0, false, nil
@@ -577,33 +573,17 @@ func encodeVRS1RowsDirectPGv3(
 						dst, ok = appendPGDirectFloat64(dst, acc.sumF64/float64(acc.count), oid, fmtCode)
 					}
 				case sqlast.AggMin:
-					switch ao.colKind {
-					case durable.TypedColInt64, durable.TypedColTimestamp:
-						dst, ok = appendPGDirectInt64(dst, acc.minI64, oid, fmtCode)
-					case durable.TypedColFloat64:
-						dst, ok = appendPGDirectFloat64(dst, acc.minF64, oid, fmtCode)
-					case durable.TypedColBool:
-						dst, ok = appendPGDirectBool(dst, acc.minBol, oid, fmtCode)
-					case durable.TypedColText:
-						dst, ok = appendPGDirectText(dst, r.groupTextArena[acc.minOff:acc.minOff+acc.minLen], oid, fmtCode)
-					default:
-						dst = pgv3enc.AppendNull(dst)
-						ok = true
+					var tVal []byte
+					if ao.colKind == durable.TypedColText {
+						tVal = r.groupTextArena[acc.minOff : acc.minOff+acc.minLen]
 					}
+					dst, ok = appendPGDirectTypedValue(dst, ao.colKind, acc.minI64, acc.minF64, acc.minBol, tVal, oid, fmtCode)
 				case sqlast.AggMax:
-					switch ao.colKind {
-					case durable.TypedColInt64, durable.TypedColTimestamp:
-						dst, ok = appendPGDirectInt64(dst, acc.maxI64, oid, fmtCode)
-					case durable.TypedColFloat64:
-						dst, ok = appendPGDirectFloat64(dst, acc.maxF64, oid, fmtCode)
-					case durable.TypedColBool:
-						dst, ok = appendPGDirectBool(dst, acc.maxBol, oid, fmtCode)
-					case durable.TypedColText:
-						dst, ok = appendPGDirectText(dst, r.groupTextArena[acc.maxOff:acc.maxOff+acc.maxLen], oid, fmtCode)
-					default:
-						dst = pgv3enc.AppendNull(dst)
-						ok = true
+					var tVal []byte
+					if ao.colKind == durable.TypedColText {
+						tVal = r.groupTextArena[acc.maxOff : acc.maxOff+acc.maxLen]
 					}
+					dst, ok = appendPGDirectTypedValue(dst, ao.colKind, acc.maxI64, acc.maxF64, acc.maxBol, tVal, oid, fmtCode)
 				default:
 					return dst[:baseLen], 0, false, nil
 				}
@@ -634,19 +614,7 @@ func encodeVRS1RowsDirectPGv3(
 			var ok bool
 			oid := colOIDs[i]
 			fmtCode := pgDirectFormatFor(formats, i)
-			switch r.plan.colKinds[i] {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				dst, ok = appendPGDirectInt64(dst, r.pointInt[i], oid, fmtCode)
-			case durable.TypedColFloat64:
-				dst, ok = appendPGDirectFloat64(dst, r.pointFlt[i], oid, fmtCode)
-			case durable.TypedColBool:
-				dst, ok = appendPGDirectBool(dst, r.pointBol[i], oid, fmtCode)
-			case durable.TypedColText:
-				dst, ok = appendPGDirectText(dst, r.pointTxt[i], oid, fmtCode)
-			default:
-				dst = pgv3enc.AppendNull(dst)
-				ok = true
-			}
+			dst, ok = appendPGDirectTypedValue(dst, r.plan.colKinds[i], r.pointInt[i], r.pointFlt[i], r.pointBol[i], r.pointTxt[i], oid, fmtCode)
 			if !ok {
 				return dst[:baseLen], 0, false, nil
 			}
@@ -721,19 +689,21 @@ func encodeVRS1RowsDirectPGv3(
 				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
+			var iVal int64
+			var fVal float64
+			var bVal bool
+			var tVal []byte
 			switch cb.kind {
 			case durable.TypedColInt64, durable.TypedColTimestamp:
-				dst, ok = appendPGDirectInt64(dst, cb.ints[row], oid, fmtCode)
+				iVal = cb.ints[row]
 			case durable.TypedColFloat64:
-				dst, ok = appendPGDirectFloat64(dst, cb.floats[row], oid, fmtCode)
+				fVal = cb.floats[row]
 			case durable.TypedColBool:
-				dst, ok = appendPGDirectBool(dst, cb.bools[row], oid, fmtCode)
+				bVal = cb.bools[row]
 			case durable.TypedColText:
-				dst, ok = appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
-			default:
-				dst = pgv3enc.AppendNull(dst)
-				ok = true
+				tVal = cb.tSpans[row]
 			}
+			dst, ok = appendPGDirectTypedValue(dst, cb.kind, iVal, fVal, bVal, tVal, oid, fmtCode)
 			if !ok {
 				if !flushedAny {
 					return dst[:baseLen], 0, false, nil

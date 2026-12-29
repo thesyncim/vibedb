@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,6 +14,61 @@ import (
 )
 
 const primaryKeySchemaTypes = store.SchemaBool | store.SchemaNumber | store.SchemaString
+
+func (prevSchema *schemaMeta) prepareAltered(schema *store.Schema) *schemaMeta {
+	nextSchema := schemaMetaFrom(schema)
+	if prevSchema != nil && nextSchema != nil {
+		nextSchema.preserveFieldMetadata(prevSchema)
+	}
+	return nextSchema
+}
+
+func (meta *tableMeta) mutableDefaultField(alt *sqlast.AlterTableStmt, fallbackPath, verb string) (*schemaFieldMeta, string, error) {
+	if meta.Schema == nil || alt.Column.Path == nil {
+		return nil, "", fmt.Errorf("%w: %q", query.ErrUndefinedColumn, fallbackPath)
+	}
+	ptr := string(alt.Column.Path.AppendPointer(nil))
+	for i := range meta.Schema.Fields {
+		if meta.Schema.Fields[i].Path != ptr {
+			continue
+		}
+		f := &meta.Schema.Fields[i]
+		if f.GeneratedExpr != "" {
+			return nil, "", fmt.Errorf("%w: column %q is a generated column and cannot %s DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"), verb)
+		}
+		if f.Identity != "" {
+			return nil, "", fmt.Errorf("%w: column %q is an identity column and cannot %s DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"), verb)
+		}
+		return f, ptr, nil
+	}
+	return nil, "", fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+}
+
+func (d *database) checkPropertyGraphsAlterLocked(tableName string, action sqlast.AlterTableAction, colPath string, prospective *tableMeta) error {
+	return checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, tableName, action, colPath, prospective, func(other string) *tableMeta {
+		if ot := d.tables.get(other); ot != nil {
+			return ot.meta
+		}
+		return nil
+	}, true)
+}
+
+func (d *database) persistTableMetaChangeLocked(t *table, rollback func(), bumpOnPublished bool) error {
+	if published, err := d.persistCatalogLocked(); err != nil {
+		if !published {
+			rollback()
+		} else {
+			if bumpOnPublished {
+				t.schemaRev = d.nextTableSchemaRevLocked()
+			}
+			d.advanceLayoutEpochLocked()
+		}
+		return err
+	}
+	t.schemaRev = d.nextTableSchemaRevLocked()
+	d.advanceLayoutEpochLocked()
+	return nil
+}
 
 // compileAddedColumnSchema builds the complete immutable target schema for one
 // additive ALTER. A schemaless SQL table still has a driver-enforced scalar
@@ -128,12 +184,7 @@ func (d *database) alterTableLockedContext(
 		}
 		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
-		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropColumn, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables.get(other); ot != nil {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
+		if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterDropColumn, definition.Field.Path, prospective); err != nil {
 			return err
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, nil,
@@ -165,12 +216,7 @@ func (d *database) alterTableLockedContext(
 		}
 		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
-		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropNotNull, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables.get(other); ot != nil {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
+		if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterDropNotNull, definition.Field.Path, prospective); err != nil {
 			return err
 		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
@@ -188,12 +234,7 @@ func (d *database) alterTableLockedContext(
 		}
 		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
-		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterSetType, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables.get(other); ot != nil {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
+		if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterSetType, definition.Field.Path, prospective); err != nil {
 			return err
 		}
 		exactNumeric := false
@@ -240,12 +281,7 @@ func (d *database) alterTableLockedContext(
 				}
 			}
 		}
-		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterRenameColumn, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables.get(other); ot != nil {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
+		if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterRenameColumn, definition.Field.Path, prospective); err != nil {
 			return err
 		}
 		newPtr := string(appendUpdateColumnPointer(nil, definition.NewName))
@@ -303,49 +339,25 @@ func (d *database) alterTableLockedContext(
 			newPtr,
 			renamedMeta,
 		)
-	case sqlast.AlterSetDefault:
+	case sqlast.AlterSetDefault, sqlast.AlterDropDefault:
 		if alt := statement.Tree().AlterTable; alt != nil && t.meta != nil && t.meta.Schema != nil && alt.Column.Path != nil {
-			ptr := string(alt.Column.Path.AppendPointer(nil))
-			for i := range t.meta.Schema.Fields {
-				if t.meta.Schema.Fields[i].Path == ptr {
-					if t.meta.Schema.Fields[i].GeneratedExpr != "" {
-						return fmt.Errorf("%w: column %q is a generated column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					if t.meta.Schema.Fields[i].Identity != "" {
-						return fmt.Errorf("%w: column %q is an identity column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					t.meta.Schema.Fields[i].DefaultSQL = alt.Column.DefaultSQL
-					t.meta.invalidateCompiledConstraints()
-					if _, err := d.persistCatalogLocked(); err != nil {
-						return err
-					}
-					t.schemaRev = d.nextTableSchemaRevLocked()
-					d.advanceLayoutEpochLocked()
-					return nil
-				}
+			verb, val := "have a", alt.Column.DefaultSQL
+			if definition.Action == sqlast.AlterDropDefault {
+				verb, val = "drop a", ""
 			}
-		}
-		return nil
-	case sqlast.AlterDropDefault:
-		if alt := statement.Tree().AlterTable; alt != nil && t.meta != nil && t.meta.Schema != nil && alt.Column.Path != nil {
-			ptr := string(alt.Column.Path.AppendPointer(nil))
-			for i := range t.meta.Schema.Fields {
-				if t.meta.Schema.Fields[i].Path == ptr {
-					if t.meta.Schema.Fields[i].GeneratedExpr != "" {
-						return fmt.Errorf("%w: column %q is a generated column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					if t.meta.Schema.Fields[i].Identity != "" {
-						return fmt.Errorf("%w: column %q is an identity column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
-					}
-					t.meta.Schema.Fields[i].DefaultSQL = ""
-					t.meta.invalidateCompiledConstraints()
-					if _, err := d.persistCatalogLocked(); err != nil {
-						return err
-					}
-					t.schemaRev = d.nextTableSchemaRevLocked()
-					d.advanceLayoutEpochLocked()
-					return nil
+			f, _, err := t.meta.mutableDefaultField(alt, definition.Field.Path, verb)
+			if err == nil {
+				f.DefaultSQL = val
+				t.meta.invalidateCompiledConstraints()
+				if _, err := d.persistCatalogLocked(); err != nil {
+					return err
 				}
+				t.schemaRev = d.nextTableSchemaRevLocked()
+				d.advanceLayoutEpochLocked()
+				return nil
+			}
+			if !errors.Is(err, query.ErrUndefinedColumn) {
+				return err
 			}
 		}
 		return nil
@@ -370,17 +382,7 @@ func (d *database) alterTableLockedContext(
 			}
 			prev := t.meta.ForeignKeys
 			t.meta.ForeignKeys = append(t.meta.ForeignKeys, fk)
-			if published, pErr := d.persistCatalogLocked(); pErr != nil {
-				if !published {
-					t.meta.ForeignKeys = prev
-				} else {
-					d.advanceLayoutEpochLocked()
-				}
-				return pErr
-			}
-			t.schemaRev = d.nextTableSchemaRevLocked()
-			d.advanceLayoutEpochLocked()
-			return nil
+			return d.persistTableMetaChangeLocked(t, func() { t.meta.ForeignKeys = prev }, false)
 		}
 		if alt.Exclude != nil {
 			if err := d.registerTableExcludeConstraintsLocked(definition.Table, t, []sqlast.ExcludeConstraintDef{*alt.Exclude}); err != nil {
@@ -466,20 +468,11 @@ func (d *database) alterTableLockedContext(
 		prevChecks := slices.Clone(t.meta.Checks)
 		prevNames := slices.Clone(t.meta.CheckNames)
 		if t.meta.dropCheckConstraint(cname) {
-			if published, pErr := d.persistCatalogLocked(); pErr != nil {
-				if !published {
-					t.meta.Checks = prevChecks
-					t.meta.CheckNames = prevNames
-					t.meta.invalidateCompiledConstraints()
-				} else {
-					t.schemaRev = d.nextTableSchemaRevLocked()
-					d.advanceLayoutEpochLocked()
-				}
-				return pErr
-			}
-			t.schemaRev = d.nextTableSchemaRevLocked()
-			d.advanceLayoutEpochLocked()
-			return nil
+			return d.persistTableMetaChangeLocked(t, func() {
+				t.meta.Checks = prevChecks
+				t.meta.CheckNames = prevNames
+				t.meta.invalidateCompiledConstraints()
+			}, true)
 		}
 		if definition.IfExists || alt.IfExists {
 			return nil
@@ -498,34 +491,15 @@ func (d *database) alterTableLockedContext(
 			if t.meta.ForeignKeys[i].Name == oldName {
 				prev := t.meta.ForeignKeys[i].Name
 				t.meta.ForeignKeys[i].Name = newName
-				if published, pErr := d.persistCatalogLocked(); pErr != nil {
-					if !published {
-						t.meta.ForeignKeys[i].Name = prev
-					} else {
-						d.advanceLayoutEpochLocked()
-					}
-					return pErr
-				}
-				t.schemaRev = d.nextTableSchemaRevLocked()
-				d.advanceLayoutEpochLocked()
-				return nil
+				return d.persistTableMetaChangeLocked(t, func() { t.meta.ForeignKeys[i].Name = prev }, false)
 			}
 		}
 		prevNames := slices.Clone(t.meta.CheckNames)
 		if t.meta.renameCheckConstraint(oldName, newName) {
-			if published, pErr := d.persistCatalogLocked(); pErr != nil {
-				if !published {
-					t.meta.CheckNames = prevNames
-					t.meta.invalidateCompiledConstraints()
-				} else {
-					t.schemaRev = d.nextTableSchemaRevLocked()
-					d.advanceLayoutEpochLocked()
-				}
-				return pErr
-			}
-			t.schemaRev = d.nextTableSchemaRevLocked()
-			d.advanceLayoutEpochLocked()
-			return nil
+			return d.persistTableMetaChangeLocked(t, func() {
+				t.meta.CheckNames = prevNames
+				t.meta.invalidateCompiledConstraints()
+			}, true)
 		}
 		return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, definition.Table)
 	case sqlast.AlterRenameTable:
@@ -535,12 +509,7 @@ func (d *database) alterTableLockedContext(
 		if _, exists := d.catalog.PropertyGraphs.find(definition.NewName); exists {
 			return fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
 		}
-		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterRenameTable, "", t.meta, func(other string) *tableMeta {
-			if ot := d.tables.get(other); ot != nil {
-				return ot.meta
-			}
-			return nil
-		}, true); err != nil {
+		if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterRenameTable, "", t.meta); err != nil {
 			return err
 		}
 		d.tables.set(definition.NewName, t)

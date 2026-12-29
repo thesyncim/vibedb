@@ -384,6 +384,63 @@ func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hn
 	return string(pathExpr.AppendPointer(nil)), metric, qExpr, true
 }
 
+func parseSidecarLimitOffset(sel *sqlast.SelectStmt) (constLimit, limitOrd, constOffset, offsetOrd int, ok bool) {
+	limitOrd, offsetOrd = -1, -1
+	switch sel.Limit.Kind {
+	case sqlast.OperandNumber:
+		n, err := strconv.Atoi(sel.Limit.Text)
+		if err != nil || n < 0 {
+			return 0, 0, 0, 0, false
+		}
+		constLimit = n
+	case sqlast.OperandParam:
+		limitOrd = sel.Limit.Ordinal
+	default:
+		return 0, 0, 0, 0, false
+	}
+	if sel.Offset != nil {
+		switch sel.Offset.Kind {
+		case sqlast.OperandNumber:
+			n, err := strconv.Atoi(sel.Offset.Text)
+			if err != nil || n < 0 {
+				return 0, 0, 0, 0, false
+			}
+			constOffset = n
+		case sqlast.OperandParam:
+			offsetOrd = sel.Offset.Ordinal
+		default:
+			return 0, 0, 0, 0, false
+		}
+	}
+	return constLimit, limitOrd, constOffset, offsetOrd, true
+}
+
+func compileSidecarFilter(src string, sel *sqlast.SelectStmt, dummyCol string) ([]hnswFastPredTerm, *query.Statement, bool) {
+	if sel.Where == nil {
+		return nil, nil, true
+	}
+	fastPred, _ := compileHNSWFastPred(sel.Where)
+	filterSel := &sqlast.SelectStmt{
+		Columns: []sqlast.ResultColumn{{
+			Path: &sqlast.PathExpr{
+				Source:   0,
+				Segments: []sqlast.Segment{{Key: dummyCol}},
+			},
+		}},
+		From:   sel.From,
+		Where:  sel.Where,
+		Params: sel.Params,
+	}
+	filterStmt, err := query.PrepareParsedStatement(src, filterSel)
+	if err != nil || filterStmt.RequiresCatalog() {
+		if filterStmt != nil {
+			filterStmt.Release()
+		}
+		return nil, nil, false
+	}
+	return fastPred, filterStmt, true
+}
+
 func compileHNSWQueryPlan(src string, sel *sqlast.SelectStmt) *hnswQueryPlan {
 	if sel == nil || len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable {
 		return nil
@@ -425,60 +482,15 @@ func compileHNSWQueryPlan(src string, sel *sqlast.SelectStmt) *hnswQueryPlan {
 		return nil
 	}
 
-	switch sel.Limit.Kind {
-	case sqlast.OperandNumber:
-		n, err := strconv.Atoi(sel.Limit.Text)
-		if err != nil || n < 0 {
-			return nil
-		}
-		plan.constLimit = n
-	case sqlast.OperandParam:
-		plan.limitOrdinal = sel.Limit.Ordinal
-	default:
+	var limOK bool
+	plan.constLimit, plan.limitOrdinal, plan.constOffset, plan.offsetOrdinal, limOK = parseSidecarLimitOffset(sel)
+	if !limOK {
 		return nil
 	}
-
-	if sel.Offset != nil {
-		switch sel.Offset.Kind {
-		case sqlast.OperandNumber:
-			n, err := strconv.Atoi(sel.Offset.Text)
-			if err != nil || n < 0 {
-				return nil
-			}
-			plan.constOffset = n
-		case sqlast.OperandParam:
-			plan.offsetOrdinal = sel.Offset.Ordinal
-		default:
-			return nil
-		}
-	}
-
-	if sel.Where != nil {
-		if fastPred, ok := compileHNSWFastPred(sel.Where); ok {
-			plan.fastPred = fastPred
-		}
-		// Prepare a minimal filter-only query reusing the exact placeholder ordinals.
-		// Projecting one lightweight path avoids activating statementScalar unless
-		// the WHERE predicate itself uses scalar expressions.
-		filterSel := &sqlast.SelectStmt{
-			Columns: []sqlast.ResultColumn{{
-				Path: &sqlast.PathExpr{
-					Source:   0,
-					Segments: []sqlast.Segment{{Key: "__hnsw_f"}},
-				},
-			}},
-			From:   sel.From,
-			Where:  sel.Where,
-			Params: sel.Params,
-		}
-		filterStmt, err := query.PrepareParsedStatement(src, filterSel)
-		if err != nil || filterStmt.RequiresCatalog() {
-			if filterStmt != nil {
-				filterStmt.Release()
-			}
-			return nil
-		}
-		plan.filterStmt = filterStmt
+	var filtOK bool
+	plan.fastPred, plan.filterStmt, filtOK = compileSidecarFilter(src, sel, "__hnsw_f")
+	if !filtOK {
+		return nil
 	}
 	return plan
 }

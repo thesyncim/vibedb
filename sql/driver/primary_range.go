@@ -216,41 +216,31 @@ func compileCompositePrimaryRangeProgram(
 // under this table's storage-key ceiling; that case falls back to the full
 // scan because a range comparison is not necessarily empty. A NULL bound makes
 // its conjunct UNKNOWN and therefore makes the WHERE result empty.
-func (c *conn) bindPrimaryRangeProgram(
+func (c *conn) bindPrimaryRangeBounds(
 	program *primaryRangeProgram,
 	args []any,
-	maxKeyBytes int,
-) (binding primaryRangeBinding, eligible, empty bool, err error) {
-	if program == nil {
-		return primaryRangeBinding{}, false, false, nil
-	}
-	if len(program.paths) > 1 {
-		return c.bindCompositePrimaryRangeProgram(program, args, maxKeyBytes)
-	}
-	if len(program.terms) == 0 {
-		return primaryRangeBinding{}, false, false, nil
-	}
-	c.pointKeyRaw = c.pointKeyRaw[:0]
-	lowerStart, lowerEnd := -1, -1
-	upperStart, upperEnd := -1, -1
-	lowerExclusive, upperExclusive := false, false
+	remaining int,
+	composite bool,
+) (lowerStart, lowerEnd, upperStart, upperEnd int, lowerExclusive, upperExclusive, eligible, empty bool, err error) {
+	lowerStart, lowerEnd = -1, -1
+	upperStart, upperEnd = -1, -1
 	for i := range program.terms {
 		term := program.terms[i]
 		start := len(c.pointKeyRaw)
-		var matchable bool
-		var null bool
-		c.pointKeyRaw, matchable, null, err = appendPrimaryRangeOperand(
-			c.pointKeyRaw, term.operand, args, maxKeyBytes,
-		)
+		var matchable, null bool
+		if composite {
+			c.pointKeyRaw, matchable, null, err = term.appendKey(c.pointKeyRaw, args, remaining)
+		} else {
+			c.pointKeyRaw, matchable, null, err = appendPrimaryRangeOperand(c.pointKeyRaw, term.operand, args, remaining)
+		}
 		if err != nil {
-			return primaryRangeBinding{}, false, false,
-				fmt.Errorf("vibedb: primary key range: %w", err)
+			return 0, 0, 0, 0, false, false, false, false, fmt.Errorf("vibedb: primary key range: %w", err)
 		}
 		if null {
-			return primaryRangeBinding{}, true, true, nil
+			return 0, 0, 0, 0, false, false, true, true, nil
 		}
 		if !matchable {
-			return primaryRangeBinding{}, false, false, nil
+			return 0, 0, 0, 0, false, false, false, false, nil
 		}
 		end := len(c.pointKeyRaw)
 		candidate := c.pointKeyRaw[start:end]
@@ -279,12 +269,33 @@ func (c *conn) bindPrimaryRangeProgram(
 		}
 	}
 	if lowerStart >= 0 && upperStart >= 0 {
-		cmp := bytes.Compare(
-			c.pointKeyRaw[lowerStart:lowerEnd], c.pointKeyRaw[upperStart:upperEnd],
-		)
+		cmp := bytes.Compare(c.pointKeyRaw[lowerStart:lowerEnd], c.pointKeyRaw[upperStart:upperEnd])
 		if cmp > 0 || cmp == 0 && (lowerExclusive || upperExclusive) {
-			return primaryRangeBinding{}, true, true, nil
+			return 0, 0, 0, 0, false, false, true, true, nil
 		}
+	}
+	return lowerStart, lowerEnd, upperStart, upperEnd, lowerExclusive, upperExclusive, true, false, nil
+}
+
+func (c *conn) bindPrimaryRangeProgram(
+	program *primaryRangeProgram,
+	args []any,
+	maxKeyBytes int,
+) (binding primaryRangeBinding, eligible, empty bool, err error) {
+	if program == nil {
+		return primaryRangeBinding{}, false, false, nil
+	}
+	if len(program.paths) > 1 {
+		return c.bindCompositePrimaryRangeProgram(program, args, maxKeyBytes)
+	}
+	if len(program.terms) == 0 {
+		return primaryRangeBinding{}, false, false, nil
+	}
+	c.pointKeyRaw = c.pointKeyRaw[:0]
+	lowerStart, lowerEnd, upperStart, upperEnd, lowerExclusive, upperExclusive, eligible, empty, err :=
+		c.bindPrimaryRangeBounds(program, args, maxKeyBytes, false)
+	if err != nil || !eligible || empty {
+		return primaryRangeBinding{}, eligible, empty, err
 	}
 	// The durable upper endpoint is exclusive. Appending a zero byte produces
 	// the immediate lexical successor of the complete encoded key, including an
@@ -354,57 +365,10 @@ func (c *conn) bindCompositePrimaryRangeProgram(
 	if remaining <= 0 {
 		return primaryRangeBinding{}, false, false, nil
 	}
-	lowerStart, lowerEnd := -1, -1
-	upperStart, upperEnd := -1, -1
-	lowerExclusive, upperExclusive := false, false
-	for i := range program.terms {
-		term := program.terms[i]
-		start := len(c.pointKeyRaw)
-		var matchable, null bool
-		c.pointKeyRaw, matchable, null, err = term.appendKey(c.pointKeyRaw, args, remaining)
-		if err != nil {
-			return primaryRangeBinding{}, false, false,
-				fmt.Errorf("vibedb: primary key range: %w", err)
-		}
-		if null {
-			return primaryRangeBinding{}, true, true, nil
-		}
-		if !matchable {
-			return primaryRangeBinding{}, false, false, nil
-		}
-		end := len(c.pointKeyRaw)
-		candidate := c.pointKeyRaw[start:end]
-		if term.lower {
-			cmp := 1
-			if lowerStart >= 0 {
-				cmp = bytes.Compare(candidate, c.pointKeyRaw[lowerStart:lowerEnd])
-			}
-			if lowerStart < 0 || cmp > 0 {
-				lowerStart, lowerEnd = start, end
-				lowerExclusive = !term.inclusive
-			} else if cmp == 0 && !term.inclusive {
-				lowerExclusive = true
-			}
-			continue
-		}
-		cmp := -1
-		if upperStart >= 0 {
-			cmp = bytes.Compare(candidate, c.pointKeyRaw[upperStart:upperEnd])
-		}
-		if upperStart < 0 || cmp < 0 {
-			upperStart, upperEnd = start, end
-			upperExclusive = !term.inclusive
-		} else if cmp == 0 && !term.inclusive {
-			upperExclusive = true
-		}
-	}
-	if lowerStart >= 0 && upperStart >= 0 {
-		cmp := bytes.Compare(
-			c.pointKeyRaw[lowerStart:lowerEnd], c.pointKeyRaw[upperStart:upperEnd],
-		)
-		if cmp > 0 || cmp == 0 && (lowerExclusive || upperExclusive) {
-			return primaryRangeBinding{}, true, true, nil
-		}
+	lowerStart, lowerEnd, upperStart, upperEnd, lowerExclusive, upperExclusive, eligible, empty, err :=
+		c.bindPrimaryRangeBounds(program, args, remaining, true)
+	if err != nil || !eligible || empty {
+		return primaryRangeBinding{}, eligible, empty, err
 	}
 	isLastCol := program.rangeCol == len(program.paths)-1
 	finalLowerStart, finalLowerEnd := -1, -1

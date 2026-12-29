@@ -14,18 +14,9 @@ func (a *ReplicatedApply) ExecutionPinRead(
 	pin executionpin.PinID,
 	minimumApplied uint64,
 ) (replicatedstate.ExecutionPinReadResult, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.ExecutionPinReadResult{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.ExecutionPinReadResult{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.ExecutionPinReadResult{}, err
-	}
-	return a.machine.ExecutionPinRead(pin, minimumApplied)
+	return replicatedApplyRead(a, false, func() (replicatedstate.ExecutionPinReadResult, error) {
+		return a.machine.ExecutionPinRead(pin, minimumApplied)
+	})
 }
 
 // ScanActiveExecutionPins exposes one bounded page of the active pin index
@@ -36,16 +27,7 @@ func (a *ReplicatedApply) ScanActiveExecutionPins(
 	limit int,
 	minimumApplied uint64,
 ) (replicatedstate.ExecutionPinScanResult, error) {
-	if a == nil || a.database == nil {
-		return replicatedstate.ExecutionPinScanResult{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedstate.ExecutionPinScanResult{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return replicatedstate.ExecutionPinScanResult{}, err
-	}
-	return a.machine.ScanActiveExecutionPins(group, after, limit, minimumApplied)
+	return replicatedApplyRead(a, false, func() (replicatedstate.ExecutionPinScanResult, error) {
+		return a.machine.ScanActiveExecutionPins(group, after, limit, minimumApplied)
+	})
 }

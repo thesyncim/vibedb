@@ -159,24 +159,20 @@ func (d *database) settleDroppedTablesLocked() error {
 		if retired.removed {
 			continue
 		}
-		for _, candidate := range [...]string{
-			retired.path, retired.journal,
-			retired.extraPath, retired.extraJournal,
-		} {
-			if candidate == "" {
-				continue
-			}
-			if err := os.Remove(candidate); err != nil {
-				if !os.IsNotExist(err) {
-					return retainFailure(i, fmt.Errorf(
-						"%w: remove retired SQL storage %q for %q: %v",
-						durable.ErrCommitOutcomeUnknown,
-						filepath.Base(candidate), retired.name, err,
-					))
-				}
-			} else {
-				removedAny = true
-			}
+		var removeErr error
+		allRemoved, anyRemoved := d.removeRetiredPaths(retired, func(candidate string, err error) bool {
+			removeErr = retainFailure(i, fmt.Errorf(
+				"%w: remove retired SQL storage %q for %q: %v",
+				durable.ErrCommitOutcomeUnknown,
+				filepath.Base(candidate), retired.name, err,
+			))
+			return false
+		})
+		if !allRemoved {
+			return removeErr
+		}
+		if anyRemoved {
+			removedAny = true
 		}
 		retired.removed = true
 		remaining = append(remaining, *retired)
@@ -206,6 +202,29 @@ func (d *database) settleDroppedTablesLocked() error {
 	}
 	d.retired = remaining
 	return nil
+}
+
+func (d *database) removeRetiredPaths(retired *retiredTable, onErr func(candidate string, err error) bool) (allRemoved, removedAny bool) {
+	allRemoved = true
+	for _, candidate := range [...]string{
+		retired.path, retired.journal,
+		retired.extraPath, retired.extraJournal,
+	} {
+		if candidate == "" {
+			continue
+		}
+		if err := os.Remove(candidate); err != nil {
+			if !os.IsNotExist(err) {
+				allRemoved = false
+				if onErr != nil && !onErr(candidate, err) {
+					return false, removedAny
+				}
+			}
+		} else {
+			removedAny = true
+		}
+	}
+	return allRemoved, removedAny
 }
 
 func (d *database) retainTxnReattachLocked(collection *durable.Table) {
@@ -782,25 +801,15 @@ func (d *database) settleTerminalRetiredLocked() (bool, error) {
 			retired.file = nil
 		}
 		if !retired.removed {
-			removed := true
-			for _, candidate := range [...]string{
-				retired.path, retired.journal,
-				retired.extraPath, retired.extraJournal,
-			} {
-				if candidate == "" {
-					continue
-				}
-				if err := os.Remove(candidate); err != nil {
-					if !os.IsNotExist(err) {
-						removed = false
-						result = errors.Join(result, fmt.Errorf(
-							"remove terminal SQL storage %q for %q: %w",
-							filepath.Base(candidate), retired.name, err,
-						))
-					}
-				} else {
-					removedAny = true
-				}
+			removed, anyRemoved := d.removeRetiredPaths(&retired, func(candidate string, err error) bool {
+				result = errors.Join(result, fmt.Errorf(
+					"remove terminal SQL storage %q for %q: %w",
+					filepath.Base(candidate), retired.name, err,
+				))
+				return true
+			})
+			if anyRemoved {
+				removedAny = true
 			}
 			retired.removed = removed
 		}

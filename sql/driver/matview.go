@@ -497,9 +497,8 @@ func (d *database) refreshTargetLocked(refresh *sqlast.RefreshMaterializedViewSt
 }
 
 func (d *database) replaceMaterializedViewLocked(ctx context.Context, name string, old *table, built *matViewStore) error {
-	candidate, meta := built.table, built.table.meta
-	retire := old.collection != nil || old.file != nil
-	if retire {
+	candidate := built.table
+	if old.collection != nil || old.file != nil {
 		if err := d.checkRetirementCapacityLocked(1); err != nil {
 			return errors.Join(err, built.discardLocked(d))
 		}
@@ -510,96 +509,10 @@ func (d *database) replaceMaterializedViewLocked(ctx context.Context, name strin
 	if err := contextCheckpoint(ctx); err != nil {
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 	}
-
 	if err := dbjob.Publish(ctx, uint64(built.rows)); err != nil {
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 	}
-	detachedOld := false
-	adoptedCandidate := false
-	if old.collection != nil {
-		if d.txnLog == nil {
-			return errors.Join(
-				errors.New("vibedb: database transaction log is not open"),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		if err := d.txnLog.DetachTable(old.collection); err != nil {
-			return errors.Join(
-				fmt.Errorf("vibedb: detach refreshed materialized view %q from transaction log: %w", name, err),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		detachedOld = true
-		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-			return errors.Join(
-				fmt.Errorf("vibedb: attach refreshed materialized view %q to transaction log: %w", name, err),
-				adoptErr,
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		adoptedCandidate = true
-	} else if d.txnLog != nil && candidate.collection != nil {
-		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
-			return errors.Join(
-				fmt.Errorf("vibedb: attach refreshed materialized view %q to transaction log: %w", name, err),
-				d.discardTableStorageLocked(name, candidate),
-			)
-		}
-		adoptedCandidate = true
-	}
-
-	oldMeta := d.catalog.Tables.get(name)
-	oldPath := d.tablePathForMeta(oldMeta)
-	previousPending := d.catalogWritePending
-	retiredBefore := len(d.retired)
-	d.catalog.Tables.set(name, meta)
-	d.tables.set(name, candidate)
-	if retire {
-		d.retired = append(d.retired, retiredTable{
-			name: name, path: oldPath,
-			journal: durable.RecoveryJournalPath(oldPath),
-			file:    old.file, collection: old.collection,
-		})
-	}
-	published, persistErr := d.persistCatalogLocked()
-	if persistErr != nil && !published {
-		d.catalog.Tables.set(name, oldMeta)
-		d.tables.set(name, old)
-		d.retired = d.retired[:retiredBefore]
-		d.catalogWritePending = previousPending
-		var candidateDetachErr error
-		if adoptedCandidate {
-			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
-		}
-		var oldAdoptErr error
-		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
-			if oldAdoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
-		}
-		if candidateDetachErr != nil {
-			d.retired = append(d.retired, retiredTable{
-				name:    name + " (unpublished materialized view refresh)",
-				path:    d.tablePathForMeta(candidate.meta),
-				journal: durable.RecoveryJournalPath(d.tablePathForMeta(candidate.meta)),
-				file:    candidate.file, collection: candidate.collection,
-			})
-			candidate.file = nil
-			candidate.collection = nil
-			return errors.Join(persistErr, candidateDetachErr, oldAdoptErr)
-		}
-		return errors.Join(persistErr, oldAdoptErr, d.discardTableStorageLocked(name, candidate))
-	}
-	d.advanceLayoutEpochLocked()
-	if persistErr != nil {
-		return persistErr
-	}
-	return d.settleDroppedTablesLocked()
+	return d.swapTableIncarnationLocked(name, old, candidate, true, "refreshed materialized view", " (unpublished materialized view refresh)", nil)
 }
 
 func (d *database) dropMaterializedViewLocked(

@@ -62,16 +62,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			}
 		}
 		if hasLimit && limitVal <= 0 {
-			emptySrc, srcErr := s.emptyRowLockSource()
-			if srcErr != nil {
-				return nil, srcErr
-			}
-			cursor, runErr := s.query.RunInto(&s.conn.exec, emptySrc, args)
-			if runErr != nil {
-				return nil, runErr
-			}
-			s.conn.open = true
-			return s.conn.resetRows(s, cursor, nil), nil
+			return s.runEmptyRowLockQuery(args)
 		}
 	}
 
@@ -168,16 +159,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				}
 				if len(lockedPKs) == 0 {
 					s.conn.db.rowLocks.releaseFrom(owner, lockMark)
-					emptySrc, srcErr := s.emptyRowLockSource()
-					if srcErr != nil {
-						return nil, srcErr
-					}
-					cursor, runErr := s.query.RunInto(&s.conn.exec, emptySrc, args)
-					if runErr != nil {
-						return nil, runErr
-					}
-					s.conn.open = true
-					return s.conn.resetRows(s, cursor, nil), nil
+					return s.runEmptyRowLockQuery(args)
 				}
 				// EvalPlanQual: if any commit touched this table between snapRev
 				// and acquiring our row lock(s), refresh our Read Committed
@@ -197,21 +179,9 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 						state = s.conn.tx.tables.get(tableName)
 						refreshed = true
 					}
-				} else if state.conflicts != nil && len(lockedPKs) > 0 {
-					// Under REPEATABLE READ / SERIALIZABLE, if a concurrent
-					// transaction modified any of the locked rows after our
-					// snapshot began, report a serialization conflict instead
-					// of returning a stale row version.
-					s.conn.db.rlockSettledConflicts()
-					_, _, conflict := state.conflicts.conflict(state.conflictRevision, lockedPKs)
-					s.conn.db.mu.RUnlock()
-					if conflict {
-						s.conn.db.rowLocks.releaseFrom(owner, lockMark)
-						return nil, fmt.Errorf(
-							"%w: could not serialize access due to concurrent update on %q",
-							ErrTransactionConflict, tableName,
-						)
-					}
+				} else if err := s.checkRowLockSerializableConflict(state, tableName, lockedPKs); err != nil {
+					s.conn.db.rowLocks.releaseFrom(owner, lockMark)
+					return nil, err
 				}
 				var (
 					finalSource    query.Source
@@ -330,21 +300,9 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				if changed {
 					continue
 				}
-			} else if state.conflicts != nil && len(candidatePKs) > 0 {
-				// Under REPEATABLE READ / SERIALIZABLE, if a concurrent
-				// transaction modified any of the locked rows after our snapshot
-				// began (whether or not lock acquisition blocked), report a
-				// serialization conflict instead of returning a stale row version.
-				s.conn.db.rlockSettledConflicts()
-				_, _, conflict := state.conflicts.conflict(state.conflictRevision, candidatePKs)
-				s.conn.db.mu.RUnlock()
-				if conflict {
-					s.conn.db.rowLocks.releaseFrom(owner, lockMark)
-					return nil, fmt.Errorf(
-						"%w: could not serialize access due to concurrent update on %q",
-						ErrTransactionConflict, tableName,
-					)
-				}
+			} else if err := s.checkRowLockSerializableConflict(state, tableName, candidatePKs); err != nil {
+				s.conn.db.rowLocks.releaseFrom(owner, lockMark)
+				return nil, err
 			}
 
 			cursor, runErr := s.query.RunInto(&s.conn.exec, scanSource, args)
@@ -504,4 +462,33 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 
 	s.conn.db.rowLocks.releaseFrom(owner, lockMark)
 	return nil, errors.New("vibedb: SELECT FOR UPDATE exceeded Read Committed re-evaluation limit")
+}
+
+func (s *stmt) runEmptyRowLockQuery(args []any) (*rows, error) {
+	emptySrc, srcErr := s.emptyRowLockSource()
+	if srcErr != nil {
+		return nil, srcErr
+	}
+	cursor, runErr := s.query.RunInto(&s.conn.exec, emptySrc, args)
+	if runErr != nil {
+		return nil, runErr
+	}
+	s.conn.open = true
+	return s.conn.resetRows(s, cursor, nil), nil
+}
+
+func (s *stmt) checkRowLockSerializableConflict(state *txTable, tableName string, pks []string) error {
+	if state.conflicts == nil || len(pks) == 0 {
+		return nil
+	}
+	s.conn.db.rlockSettledConflicts()
+	_, _, conflict := state.conflicts.conflict(state.conflictRevision, pks)
+	s.conn.db.mu.RUnlock()
+	if conflict {
+		return fmt.Errorf(
+			"%w: could not serialize access due to concurrent update on %q",
+			ErrTransactionConflict, tableName,
+		)
+	}
+	return nil
 }

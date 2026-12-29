@@ -199,38 +199,32 @@ func (c *conn) clusterRouter() *distribution.Router {
 // its physical shard and rejects a cross-shard batch before any dispatch. It is
 // a no-op for an unplaced table or a non-cluster connection.
 
-func (c *conn) routeInsertSeedsWithBinding(
-	binding *placementBinding,
-	seeds []seedDocument,
-) error {
+func routeInsertDocsWithBinding[T any](c *conn, binding *placementBinding, items []T, docOf func(T) []byte) error {
 	if binding == nil {
 		return nil
 	}
 	state := insertPreflightState{text: c.pointRaw[:0]}
 	defer func() { c.pointRaw = state.text[:0] }()
-	for i := range seeds {
-		if err := state.add(binding, seeds[i].document, i); err != nil {
+	for i := range items {
+		if err := state.add(binding, docOf(items[i]), i); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (c *conn) routeInsertSeedsWithBinding(
+	binding *placementBinding,
+	seeds []seedDocument,
+) error {
+	return routeInsertDocsWithBinding(c, binding, seeds, func(s seedDocument) []byte { return s.document })
+}
+
 func (c *conn) routeInsertStagedWithBinding(
 	binding *placementBinding,
 	staged []stagedTxMutation,
 ) error {
-	if binding == nil {
-		return nil
-	}
-	state := insertPreflightState{text: c.pointRaw[:0]}
-	defer func() { c.pointRaw = state.text[:0] }()
-	for i := range staged {
-		if err := state.add(binding, staged[i].document, i); err != nil {
-			return err
-		}
-	}
-	return nil
+	return routeInsertDocsWithBinding(c, binding, staged, func(s stagedTxMutation) []byte { return s.document })
 }
 
 // checkUpsertShardKeyImmutable proves that a conflicting INSERT post-image

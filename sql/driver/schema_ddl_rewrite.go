@@ -2,7 +2,6 @@ package driver
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -12,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 )
@@ -29,18 +27,17 @@ func ValidateReplicatedUserTableName(name string) error {
 	return nil
 }
 
-// CheckReferencesColumn reports whether checkSQL contains a standalone column
-// reference matching colName, ignoring string literals, comments, function
-// names, and dotted field paths.
-func CheckReferencesColumn(checkSQL, colName string) bool {
-	if checkSQL == "" || colName == "" {
-		return false
-	}
+// scanCheckSQLTokens visits each token of checkSQL, invoking onIdent for
+// standalone identifier tokens (quoted or unquoted) not preceded by '.' and
+// not followed by '(' (when unquoted). If out != nil, non-identifier spans are
+// copied verbatim into out.
+func scanCheckSQLTokens(checkSQL string, out *strings.Builder, onIdent func(raw, ident string, quoted bool) bool) bool {
 	n := len(checkSQL)
 	var prevNonSpace byte
 	for i := 0; i < n; {
 		c := checkSQL[i]
 		if c == '\'' {
+			start := i
 			i++
 			for i < n {
 				if checkSQL[i] == '\'' {
@@ -53,17 +50,25 @@ func CheckReferencesColumn(checkSQL, colName string) bool {
 				}
 				i++
 			}
+			if out != nil {
+				out.WriteString(checkSQL[start:i])
+			}
 			prevNonSpace = '\''
 			continue
 		}
 		if c == '-' && i+1 < n && checkSQL[i+1] == '-' {
+			start := i
 			i += 2
 			for i < n && checkSQL[i] != '\n' {
 				i++
 			}
+			if out != nil {
+				out.WriteString(checkSQL[start:i])
+			}
 			continue
 		}
 		if c == '/' && i+1 < n && checkSQL[i+1] == '*' {
+			start := i
 			i += 2
 			for i+1 < n && !(checkSQL[i] == '*' && checkSQL[i+1] == '/') {
 				i++
@@ -73,9 +78,13 @@ func CheckReferencesColumn(checkSQL, colName string) bool {
 			} else {
 				i = n
 			}
+			if out != nil {
+				out.WriteString(checkSQL[start:i])
+			}
 			continue
 		}
 		if c == '"' {
+			start := i
 			i++
 			var unquoted strings.Builder
 			for i < n {
@@ -91,8 +100,13 @@ func CheckReferencesColumn(checkSQL, colName string) bool {
 				unquoted.WriteByte(checkSQL[i])
 				i++
 			}
-			if prevNonSpace != '.' && unquoted.String() == colName {
-				return true
+			raw := checkSQL[start:i]
+			if prevNonSpace != '.' {
+				if !onIdent(raw, unquoted.String(), true) {
+					return true
+				}
+			} else if out != nil {
+				out.WriteString(raw)
 			}
 			prevNonSpace = '"'
 			continue
@@ -109,11 +123,18 @@ func CheckReferencesColumn(checkSQL, colName string) bool {
 				nextIdx++
 			}
 			isFuncCall := nextIdx < n && checkSQL[nextIdx] == '('
-			if prevNonSpace != '.' && !isFuncCall && strings.EqualFold(ident, colName) {
-				return true
+			if prevNonSpace != '.' && !isFuncCall {
+				if !onIdent(ident, ident, false) {
+					return true
+				}
+			} else if out != nil {
+				out.WriteString(ident)
 			}
 			prevNonSpace = 'a'
 			continue
+		}
+		if out != nil {
+			out.WriteByte(c)
 		}
 		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			prevNonSpace = c
@@ -121,6 +142,21 @@ func CheckReferencesColumn(checkSQL, colName string) bool {
 		i++
 	}
 	return false
+}
+
+// CheckReferencesColumn reports whether checkSQL contains a standalone column
+// reference matching colName, ignoring string literals, comments, function
+// names, and dotted field paths.
+func CheckReferencesColumn(checkSQL, colName string) bool {
+	if checkSQL == "" || colName == "" {
+		return false
+	}
+	return scanCheckSQLTokens(checkSQL, nil, func(_, ident string, quoted bool) bool {
+		if quoted {
+			return ident != colName
+		}
+		return !strings.EqualFold(ident, colName)
+	})
 }
 
 // ClassifyCheckColumnDependencies reports whether checkSQL references dropCol,
@@ -297,41 +333,15 @@ func (c *AlterTypeConverter) ConvertDocument(document []byte, maxBytes int) ([]b
 	if c == nil {
 		return append([]byte(nil), document...), nil
 	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	root, _, err := parseObjectForRewrite(document, "ALTER COLUMN TYPE")
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: ALTER COLUMN TYPE requires an object document: %w", err)
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, errors.New("vibedb: ALTER COLUMN TYPE requires an object document")
+		return nil, err
 	}
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
-	var origRaw []byte
-	found := false
-	memberCount := 0
-	for {
-		key, val, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		memberCount++
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
-			}
-			keyBytes = keyText
-		}
-		if string(keyBytes) == c.colName {
-			found = true
-			origRaw = val.Bytes()
-		}
+	found, origRaw, err := objectHasTopLevelKey(root, c.colName, &keyText)
+	if err != nil {
+		return nil, err
 	}
 
 	var convertedRaw []byte
@@ -397,58 +407,22 @@ func (c *AlterTypeConverter) ConvertDocument(document []byte, maxBytes int) ([]b
 	}
 
 	encodedKey := appendJSONString(make([]byte, 0, len(c.colName)+2), c.colName)
-	out := make([]byte, 0, len(document)+len(encodedKey)+len(convertedRaw)+2)
-	out = append(out, '{')
-	wrote := 0
 	replaced := false
-	iter, _ = root.ObjectIter()
-	for i := 0; i < memberCount; i++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
+	return rewriteTopLevelJSONObject(root, len(document)+len(encodedKey)+len(convertedRaw)+2, maxBytes, &keyText,
+		func(out, keyBytes []byte, key, value vibejson.RawValue, wrote *int) ([]byte, error) {
+			val := value.Bytes()
+			if string(keyBytes) == c.colName {
+				val = convertedRaw
+				replaced = true
 			}
-			keyBytes = keyText
-		}
-		if wrote != 0 {
-			out = append(out, ',')
-		}
-		if string(keyBytes) == c.colName {
-			out = append(out, key.Bytes()...)
-			out = append(out, ':')
-			out = append(out, convertedRaw...)
-			replaced = true
-		} else {
-			out = append(out, key.Bytes()...)
-			out = append(out, ':')
-			out = append(out, value.Bytes()...)
-		}
-		wrote++
-		if maxBytes > 0 && len(out)+1 > maxBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-	}
-	if !replaced {
-		if wrote != 0 {
-			out = append(out, ',')
-		}
-		out = append(out, encodedKey...)
-		out = append(out, ':')
-		out = append(out, convertedRaw...)
-	}
-	out = append(out, '}')
-	if maxBytes > 0 && len(out) > maxBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
+			return appendJSONMember(out, key.Bytes(), val, wrote), nil
+		},
+		func(out []byte, wrote *int) []byte {
+			if replaced {
+				return out
+			}
+			return appendJSONMember(out, encodedKey, convertedRaw, wrote)
+		})
 }
 
 func jsonValueMatchesSQLType(raw []byte, target sqlast.JSONType) bool {

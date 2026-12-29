@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,76 +67,43 @@ func newTrgmRegistry() *trgmRegistry {
 	return &trgmRegistry{}
 }
 
-func (r *trgmRegistry) hasIndexName(name string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findName(name) != nil
-}
-
 func (r *trgmRegistry) hasTableIndexes(tableName string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findTable(tableName) != nil
-}
-
-func (r *trgmRegistry) tableEntries(tableName string) sidecarEntrySlice[trgmIndexEntry] {
-	if r == nil {
-		return sidecarEntrySlice[trgmIndexEntry]{}
-	}
-	return r.snap.Load().tableEntries(tableName)
+	return r != nil && r.hasTableEntries(tableName)
 }
 
 func (r *trgmRegistry) lookup(tableName, colPath string) *trgmIndexEntry {
 	if r == nil {
 		return nil
 	}
-	entries := r.snap.Load().tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		if e.meta.ColumnPath == colPath {
-			return e
-		}
-	}
-	return nil
+	return sidecarFindByColumn(&r.sidecarRegistry, tableName, func(e *trgmIndexEntry) bool {
+		return e.meta.ColumnPath == colPath
+	})
 }
 
 func (r *trgmRegistry) addEntry(e *trgmIndexEntry) {
-	r.mu.Lock()
-	r.addLocked(e.meta.Name, e.meta.Table, 0, e)
-	r.mu.Unlock()
+	r.sidecarRegistry.addEntry(e.meta.Name, e.meta.Table, 0, e)
 }
 
 func (r *trgmRegistry) removeEntry(name string) *trgmIndexEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.removeLocked(name)
+	return r.sidecarRegistry.removeEntry(name)
+}
+
+func readTrgmIndexMeta(e *trgmIndexEntry) trgmIndexMeta {
+	e.mu.RLock()
+	m := e.meta
+	e.mu.RUnlock()
+	return m
+}
+
+func cmpTrgmIndexMeta(a, b trgmIndexMeta) int {
+	if c := strings.Compare(a.Table, b.Table); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 func (r *trgmRegistry) snapshotMetas() []trgmIndexMeta {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.entries) == 0 {
-		return nil
-	}
-	out := make([]trgmIndexMeta, 0, len(r.entries))
-	for i := range r.entries {
-		e := r.entries[i].entry
-		e.mu.RLock()
-		out = append(out, e.meta)
-		e.mu.RUnlock()
-	}
-	slices.SortFunc(out, func(a, b trgmIndexMeta) int {
-		if c := strings.Compare(a.Table, b.Table); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
+	return snapshotSidecarMetas(&r.sidecarRegistry, readTrgmIndexMeta, cmpTrgmIndexMeta)
 }
 
 func (d *database) trgmCatalogPath() string {
@@ -148,17 +114,7 @@ func (d *database) persistTrgmCatalogLocked() error {
 	if d.trgmIdx == nil {
 		return nil
 	}
-	if err := os.MkdirAll(d.dataDir, 0o700); err != nil {
-		return fmt.Errorf("vibedb: create directory for trgm index catalog: %w", err)
-	}
-	payload, err := json.Marshal(trgmCatalogFile{
-		Version: 1,
-		Indexes: d.trgmIdx.snapshotMetas(),
-	})
-	if err != nil {
-		return fmt.Errorf("vibedb: encode trgm index catalog: %w", err)
-	}
-	return atomicWriteFile(d.trgmCatalogPath(), payload, d.directorySync)
+	return persistSidecarCatalog(d, &d.trgmIdx.sidecarRegistry, d.trgmCatalogPath(), "trgm index catalog", readTrgmIndexMeta, cmpTrgmIndexMeta)
 }
 
 func newTrgmIndexEntry(dataDir string, meta trgmIndexMeta) (*trgmIndexEntry, error) {
@@ -234,14 +190,7 @@ func (d *database) trgmRegistryLocked() (*trgmRegistry, error) {
 				entry.nextDocID = nextID
 				entry.docIDToKey = idToKey
 				entry.docIDDead = idDead
-				n := idToKey.Len()
-				km := bytemap.NewTable[uint64](n)
-				for i := 1; i < n; i++ {
-					if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) > 0 {
-						km.Put(k, uint64(i))
-					}
-				}
-				entry.keyToDocID = km
+				entry.keyToDocID, _ = buildSidecarKeyToDocID(idToKey, idDead)
 				loaded = true
 			}
 		}
@@ -369,18 +318,9 @@ func (d *database) tryDropTrgmIndexLocked(drop *sqlast.DropIndexStmt) (bool, err
 	if drop == nil || d.trgmIdx == nil {
 		return false, nil
 	}
-	removed := d.trgmIdx.removeEntry(drop.Name)
-	if removed == nil {
-		return false, nil
-	}
-	if err := d.persistTrgmCatalogLocked(); err != nil {
-		d.trgmIdx.addEntry(removed)
-		return true, err
-	}
-	_ = os.Remove(removed.vtrgmPath)
-	_ = os.Remove(removed.mapPath)
-	d.advanceLayoutEpochLocked()
-	return true, nil
+	return tryDropSidecarIndex(d, &d.trgmIdx.sidecarRegistry, drop.Name, d.persistTrgmCatalogLocked, d.trgmIdx.addEntry, func(e *trgmIndexEntry) []string {
+		return []string{e.vtrgmPath, e.mapPath}
+	})
 }
 
 // --- Live Mutation Maintenance -----------------------------------------------
@@ -426,52 +366,42 @@ func (d *database) maybeFlushTrgmEntryLocked(e *trgmIndexEntry, t *table) {
 	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	_ = e.persistLocked(tableGen, d.directorySync)
+	_ = e.persistLocked(sidecarTableGen(t), d.directorySync)
 }
 
 func (d *database) trgmOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.trgmIdx == nil || len(seeds) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
+	if d.trgmIdx == nil || len(seeds) == 0 {
 		return
 	}
-	entries := d.trgmIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
 		}
 		d.maybeFlushTrgmEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) trgmOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.trgmIdx == nil || len(keys) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
+	if d.trgmIdx == nil || len(keys) == 0 {
 		return
 	}
-	entries := d.trgmIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
 		}
 		d.maybeFlushTrgmEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) trgmOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.trgmIdx == nil || state == nil || !d.trgmIdx.hasTableIndexes(tableName) {
+	if d.trgmIdx == nil || state == nil {
 		return
 	}
-	entries := d.trgmIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
 		if state.truncated {
 			_ = d.rebuildTrgmEntryLocked(e, t)
 			e.mu.Lock()
@@ -479,61 +409,33 @@ func (d *database) trgmOnTxTableCommitLocked(tableName string, t *table, state *
 			e.dirtyOps = sidecarFlushDirtyThreshold
 			d.maybeFlushTrgmEntryLocked(e, t)
 			e.mu.Unlock()
-			continue
+			return
 		}
 		e.mu.Lock()
-		for wi := range state.writes.count() {
-			k, mut := state.writes.at(wi)
-			if !mut.existed && mut.remove {
-				continue
-			}
-			if mut.remove || len(mut.document()) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, mut.document())
-			}
-		}
+		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertDocLocked)
 		d.maybeFlushTrgmEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) trgmOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.trgmIdx == nil || tp == nil || len(tp.edits) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
+	if d.trgmIdx == nil || tp == nil || len(tp.edits) == 0 {
 		return
 	}
-	entries := d.trgmIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
 		e.mu.Lock()
-		for i := range tp.edits {
-			ed := &tp.edits[i]
-			if !ed.existed && ed.remove {
-				continue
-			}
-			k := tp.KeyString(i)
-			if ed.remove || len(ed.newDoc) == 0 {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertDocLocked(k, ed.newDoc)
-			}
-		}
+		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertDocLocked)
 		d.maybeFlushTrgmEntryLocked(e, t)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) trgmOnTruncateTableLocked(tableName string, t *table) {
-	if d.trgmIdx == nil || !d.trgmIdx.hasTableIndexes(tableName) {
+	if d.trgmIdx == nil {
 		return
 	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	entries := d.trgmIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	tableGen := sidecarTableGen(t)
+	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
@@ -542,44 +444,32 @@ func (d *database) trgmOnTruncateTableLocked(tableName string, t *table) {
 		e.idx = trgm.New(trgm.Config{CaseSensitive: e.meta.CaseSensitive, Unaccent: e.meta.Unaccent})
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) trgmOnDropTableLocked(tableName string) {
-	if d.trgmIdx == nil || !d.trgmIdx.hasTableIndexes(tableName) {
+	if d.trgmIdx == nil {
 		return
 	}
-	entries := d.trgmIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		d.trgmIdx.removeEntry(e.meta.Name)
-		_ = os.Remove(e.vtrgmPath)
-		_ = os.Remove(e.mapPath)
-	}
-	_ = d.persistTrgmCatalogLocked()
+	sidecarDropTableEntries(&d.trgmIdx.sidecarRegistry, tableName,
+		func(e *trgmIndexEntry) string { return e.meta.Name },
+		func(e *trgmIndexEntry) { _ = os.Remove(e.vtrgmPath); _ = os.Remove(e.mapPath) },
+		d.persistTrgmCatalogLocked,
+	)
 }
 
 func (d *database) flushTrgmIndexesLocked() error {
 	if d.trgmIdx == nil {
 		return nil
 	}
-	entries := d.trgmIdx.snapshotEntries()
-	var firstErr error
-	for _, e := range entries {
-		t := d.tables.get(e.meta.Table)
-		var tableGen uint64
-		if t != nil && t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
+	return flushSidecarIndexes(d, &d.trgmIdx.sidecarRegistry, func(e *trgmIndexEntry) string { return e.meta.Table }, func(e *trgmIndexEntry, tableGen uint64) error {
 		e.mu.Lock()
-		if e.dirty {
-			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		defer e.mu.Unlock()
+		if !e.dirty {
+			return nil
 		}
-		e.mu.Unlock()
-	}
-	return firstErr
+		return e.persistLocked(tableGen, d.directorySync)
+	})
 }
 
 // --- Trigram Query Pushdown (ILIKE/LIKE, %, ORDER BY <-> LIMIT K) ------------
@@ -830,30 +720,5 @@ func (c *conn) trgmQuerySource(
 		return query.Source{}, false, nil
 	}
 
-	if len(docIDs) == 0 {
-		entry.mu.RUnlock()
-		return query.FromSnapshot(store.Snapshot{}), true, nil
-	}
-	if t.collection == nil && snap == nil {
-		entry.mu.RUnlock()
-		return query.FromSnapshot(store.Snapshot{}), true, nil
-	}
-	var ownSnap bool
-	if snap == nil {
-		if err := t.collection.SnapshotInto(&sc.snap); err != nil {
-			entry.mu.RUnlock()
-			return query.Source{}, false, err
-		}
-		snap = &sc.snap
-		ownSnap = true
-	}
-	if ownSnap {
-		defer sc.snap.Close()
-	}
-	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, entry.docIDToKey, entry.docIDDead, docIDs)
-	entry.mu.RUnlock()
-	if err != nil {
-		return query.Source{}, false, err
-	}
-	return src, true, nil
+	return c.materializeSidecarDocIDsSource(ctx, t, snap, &sc.snap, &entry.mu, entry.docIDToKey, entry.docIDDead, docIDs)
 }

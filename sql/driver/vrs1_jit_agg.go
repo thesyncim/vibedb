@@ -32,6 +32,54 @@ func (r *vrs1Rows) tryExecVRS1AggJIT(
 	return r.execVRS1GroupByAggJIT(vc, idx, delta, plan, preds, activePreds, lo, hi, limit)
 }
 
+func vrs1ResolveJITValCol(outputs []vrs1AggOutput, allowMinMax bool) (valCol int, valKind durable.TypedColumnKind, hasCountStar, hasMinMax, ok bool) {
+	valCol = -1
+	for _, ao := range outputs {
+		switch ao.agg {
+		case sqlast.AggNone:
+			continue
+		case sqlast.AggCount:
+			if ao.col < 0 {
+				hasCountStar = true
+				continue
+			}
+		case sqlast.AggSum, sqlast.AggAvg:
+		case sqlast.AggMin, sqlast.AggMax:
+			if !allowMinMax {
+				return -1, 0, false, false, false
+			}
+			hasMinMax = true
+		default:
+			return -1, 0, false, false, false
+		}
+		if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
+			return -1, 0, false, false, false
+		}
+		if valCol < 0 {
+			valCol, valKind = ao.col, ao.colKind
+		} else if valCol != ao.col {
+			return -1, 0, false, false, false
+		}
+	}
+	return valCol, valKind, hasCountStar, hasMinMax, true
+}
+
+func vrs1AcquirePipeline(prog *exprjit.Program, pSink exprjit.PipelineSinkKind) (*exprjit.CompiledPipeline, bool, error) {
+	fp := vrs1PipelineFingerprint(prog, pSink, nil)
+	if pipeCP := lookupVRS1PipelineFast(fp); pipeCP != nil {
+		return pipeCP, true, nil
+	}
+	spec := exprjit.PipelineSpec{
+		NumCols:    prog.NumCols,
+		Nodes:      prog.Nodes,
+		FilterNode: prog.FilterNode,
+		ValueNode:  prog.ValueNode,
+		GroupCol:   prog.GroupCol,
+		Sink:       pSink,
+	}
+	return lookupOrCompileVRS1Pipeline(spec, fp)
+}
+
 func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 	vc *stmtVRS1Cache,
 	idx *durable.TableVRS1Index,
@@ -41,51 +89,12 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 	activePreds int,
 	lo, hi int,
 ) (bool, error) {
-	nAgg := len(plan.aggOutputs)
-	if nAgg == 0 {
+	if len(plan.aggOutputs) == 0 {
 		return false, nil
 	}
-	hasCountStar := false
-	hasMinMax := false
-	valCol := -1
-	valKind := durable.TypedColumnKind(0)
-	for _, ao := range plan.aggOutputs {
-		switch ao.agg {
-		case sqlast.AggCount:
-			if ao.col < 0 {
-				hasCountStar = true
-				continue
-			}
-			if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
-				return false, nil
-			}
-			if valCol < 0 {
-				valCol, valKind = ao.col, ao.colKind
-			} else if valCol != ao.col {
-				return false, nil
-			}
-		case sqlast.AggSum, sqlast.AggAvg:
-			if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
-				return false, nil
-			}
-			if valCol < 0 {
-				valCol, valKind = ao.col, ao.colKind
-			} else if valCol != ao.col {
-				return false, nil
-			}
-		case sqlast.AggMin, sqlast.AggMax:
-			if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
-				return false, nil
-			}
-			hasMinMax = true
-			if valCol < 0 {
-				valCol, valKind = ao.col, ao.colKind
-			} else if valCol != ao.col {
-				return false, nil
-			}
-		default:
-			return false, nil
-		}
+	valCol, valKind, hasCountStar, hasMinMax, ok := vrs1ResolveJITValCol(plan.aggOutputs, true)
+	if !ok {
+		return false, nil
 	}
 
 	// Ensure work columns are loaded from the immutable fact cache.
@@ -213,23 +222,9 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 		if sink == exprjit.SinkSumI64 {
 			pSink = exprjit.PipelineSinkSumI64
 		}
-		fp := vrs1PipelineFingerprint(&prog, pSink, nil)
-		pipeCP := lookupVRS1PipelineFast(fp)
-		cached := true
-		if pipeCP == nil {
-			spec := exprjit.PipelineSpec{
-				NumCols:    slotCount,
-				Nodes:      nodes,
-				FilterNode: filterNode,
-				ValueNode:  valueNode,
-				GroupCol:   -1,
-				Sink:       pSink,
-			}
-			var perr error
-			pipeCP, cached, perr = lookupOrCompileVRS1Pipeline(spec, fp)
-			if perr != nil {
-				return false, nil
-			}
+		pipeCP, cached, perr := vrs1AcquirePipeline(&prog, pSink)
+		if perr != nil {
+			return false, nil
 		}
 		if !cached {
 			defer pipeCP.Release()
@@ -389,39 +384,9 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 		// Delegate filtered GROUP BY to the Go loop for now (keeps cache compact).
 		return false, nil
 	}
-	valCol := -1
-	valKind := durable.TypedColumnKind(0)
-	for _, ao := range plan.aggOutputs {
-		switch ao.agg {
-		case sqlast.AggNone:
-			continue
-		case sqlast.AggCount:
-			if ao.col < 0 {
-				continue
-			}
-			if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
-				return false, nil
-			}
-			if valCol < 0 {
-				valCol, valKind = ao.col, ao.colKind
-			} else if valCol != ao.col {
-				return false, nil
-			}
-		case sqlast.AggSum, sqlast.AggAvg:
-			if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
-				return false, nil
-			}
-			if valCol < 0 {
-				valCol, valKind = ao.col, ao.colKind
-			} else if valCol != ao.col {
-				return false, nil
-			}
-		default:
-			return false, nil
-		}
-	}
-	if valCol < 0 {
-		// Pure GROUP BY COUNT(*) without a SUM/AVG value column.
+	valCol, valKind, _, _, ok := vrs1ResolveJITValCol(plan.aggOutputs, false)
+	if !ok || valCol < 0 {
+		// Pure GROUP BY COUNT(*) without a SUM/AVG value column, or unsupported agg.
 		return false, nil
 	}
 
@@ -451,23 +416,9 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 		Sink:       exprjit.SinkHashGroupSum,
 	}
 
-	fp := vrs1PipelineFingerprint(&prog, exprjit.PipelineSinkHashGroupSum, nil)
-	pipeCP := lookupVRS1PipelineFast(fp)
-	cached := true
-	if pipeCP == nil {
-		spec := exprjit.PipelineSpec{
-			NumCols:    numCols,
-			Nodes:      nodes,
-			FilterNode: -1,
-			ValueNode:  0,
-			GroupCol:   0,
-			Sink:       exprjit.PipelineSinkHashGroupSum,
-		}
-		var perr error
-		pipeCP, cached, perr = lookupOrCompileVRS1Pipeline(spec, fp)
-		if perr != nil {
-			return false, nil
-		}
+	pipeCP, cached, perr := vrs1AcquirePipeline(&prog, exprjit.PipelineSinkHashGroupSum)
+	if perr != nil {
+		return false, nil
 	}
 	if !cached {
 		defer pipeCP.Release()

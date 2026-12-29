@@ -147,30 +147,12 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				if meta.isMaterializedView() && f.Path == matViewPrimaryKey {
 					continue
 				}
-				if !seenPtr.AddString(f.Path) {
-					continue
-				}
-				attnum := int64(len(cols) + 1)
-				isPK := pkSet.HasString(f.Path)
 				isSerial := serialSet.HasString(f.Path) || (f.Identity == "" && f.IdentitySequence != "")
 				defaultSQL := f.DefaultSQL
 				if defaultSQL == "" && isSerial && f.IdentitySequence != "" {
 					defaultSQL = "nextval('" + escapeSQLSingleQuote(f.IdentitySequence) + "')"
 				}
-				cols = append(cols, pgCatalogColSnap{
-					attnum:           attnum,
-					name:             columnNameFromPointer(f.Path),
-					pointer:          f.Path,
-					pgType:           pgTypeForSchemaField(f),
-					typmod:           typeModifier(f.SQLType),
-					notNull:          f.Required || isPK,
-					defaultSQL:       defaultSQL,
-					identity:         f.Identity,
-					identitySequence: f.IdentitySequence,
-					serial:           isSerial,
-					generatedExpr:    f.GeneratedExpr,
-				})
-				colByPtr.PutString(f.Path, attnum)
+				cols = appendPGCatalogSchemaField(cols, colByPtr, &seenPtr, f, pkSet.HasString(f.Path), isSerial, defaultSQL)
 			}
 		}
 		if meta.isMaterializedView() && len(cols) == 0 {
@@ -190,34 +172,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				colByPtr.PutString(ptr, attnum)
 			}
 		}
-		for _, ptr := range pkPtrs {
-			if !seenPtr.AddString(ptr) {
-				continue
-			}
-			attnum := int64(len(cols) + 1)
-			cols = append(cols, pgCatalogColSnap{
-				attnum:  attnum,
-				name:    columnNameFromPointer(ptr),
-				pointer: ptr,
-				pgType:  pgBuiltinTypes[18],
-				notNull: true,
-			})
-			colByPtr.PutString(ptr, attnum)
-		}
+		cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, pkPtrs, true)
 		for _, idx := range meta.Indexes {
-			for _, ptr := range idx.Paths {
-				if !seenPtr.AddString(ptr) {
-					continue
-				}
-				attnum := int64(len(cols) + 1)
-				cols = append(cols, pgCatalogColSnap{
-					attnum:  attnum,
-					name:    columnNameFromPointer(ptr),
-					pointer: ptr,
-					pgType:  pgBuiltinTypes[18],
-				})
-				colByPtr.PutString(ptr, attnum)
-			}
+			cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, idx.Paths, false)
 		}
 		var pkIdxOID int64
 		if !meta.isMaterializedView() && len(pkPtrs) > 0 {

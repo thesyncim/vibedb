@@ -38,17 +38,7 @@ func (c *conn) matchingKeysTransaction(
 		distinct:   state.writes.count(),
 		bytes:      state.stagedBytes,
 	}
-	var where *sqlast.Expr
-	switch statement.Tree().Kind {
-	case sqlast.KindUpdate:
-		if statement.Tree().Update.Filter != nil {
-			where = statement.Tree().Update.Filter.Where
-		}
-	case sqlast.KindDelete:
-		if statement.Tree().Delete.Filter != nil {
-			where = statement.Tree().Delete.Filter.Where
-		}
-	}
+	where := mutationWhereExpr(statement.Tree())
 	keys, point, err := primaryPredicateKeys(
 		where, state.rowKeyPath(), args, c.pointKeys,
 		state.limits.MaxKeyBytes)
@@ -234,5 +224,19 @@ func (b *transactionMatchBudget) admit(key string) error {
 	}
 	b.distinct = nextDistinct
 	b.bytes = nextBytes + len(key) + b.valueBytes
+	return nil
+}
+
+func mutationWhereExpr(tree *sqlast.Statement) *sqlast.Expr {
+	switch tree.Kind {
+	case sqlast.KindUpdate:
+		if tree.Update.Filter != nil {
+			return tree.Update.Filter.Where
+		}
+	case sqlast.KindDelete:
+		if tree.Delete.Filter != nil {
+			return tree.Delete.Filter.Where
+		}
+	}
 	return nil
 }

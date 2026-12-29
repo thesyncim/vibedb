@@ -498,21 +498,25 @@ func (s *Session) Commit(ctx context.Context) error {
 	return nil
 }
 
+func (s *Session) savepointOp(ctx context.Context, name string, tempOp func(string) error, txOp func(*tx, string) error) error {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	if s.conn.db == nil {
+		return tempOp(name)
+	}
+	if s.state != SessionInTransaction || s.conn.tx == nil {
+		return ErrNoTransaction
+	}
+	return s.fail(txOp(s.conn.tx, name))
+}
+
 // Savepoint records a named overlay mark in the active transaction.
 //
 // Valid only in SessionInTransaction. A failed transaction returns
 // ErrTransactionFailed so a wire adapter can map the outcome to SQLSTATE 25P02.
 func (s *Session) Savepoint(ctx context.Context, name string) error {
-	if err := s.ready(ctx); err != nil {
-		return err
-	}
-	if s.conn.db == nil {
-		return s.savepointTempOnly(name)
-	}
-	if s.state != SessionInTransaction || s.conn.tx == nil {
-		return ErrNoTransaction
-	}
-	return s.fail(s.conn.tx.savepoint(name))
+	return s.savepointOp(ctx, name, s.savepointTempOnly, (*tx).savepoint)
 }
 
 // ReleaseSavepoint erases savepoint marks LIFO through name.
@@ -520,16 +524,7 @@ func (s *Session) Savepoint(ctx context.Context, name string) error {
 // Valid only in SessionInTransaction. A failed transaction returns
 // ErrTransactionFailed (SQLSTATE 25P02 at the wire layer).
 func (s *Session) ReleaseSavepoint(ctx context.Context, name string) error {
-	if err := s.ready(ctx); err != nil {
-		return err
-	}
-	if s.conn.db == nil {
-		return s.releaseSavepointTempOnly(name)
-	}
-	if s.state != SessionInTransaction || s.conn.tx == nil {
-		return ErrNoTransaction
-	}
-	return s.fail(s.conn.tx.releaseSavepoint(name))
+	return s.savepointOp(ctx, name, s.releaseSavepointTempOnly, (*tx).releaseSavepoint)
 }
 
 // RollbackTo rewinds the transaction overlay to the named savepoint without

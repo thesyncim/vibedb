@@ -22,14 +22,6 @@ func (target *catalogFile) lowerReplicatedSchemaDDL(statement *query.DMLStatemen
 	return transform.truncate, noOp, err
 }
 
-func (prevSchema *schemaMeta) prepareAltered(schema *store.Schema) *schemaMeta {
-	nextSchema := schemaMetaFrom(schema)
-	if prevSchema != nil && nextSchema != nil {
-		nextSchema.preserveFieldMetadata(prevSchema)
-	}
-	return nextSchema
-}
-
 func (meta *tableMeta) checkColumnNotReferenced(tableName, colPtr, verb string) error {
 	colName := strings.TrimPrefix(colPtr, "/")
 	for _, idx := range meta.Indexes {
@@ -46,27 +38,6 @@ func (meta *tableMeta) checkColumnNotReferenced(tableName, colPtr, verb string) 
 		}
 	}
 	return nil
-}
-
-func (meta *tableMeta) mutableDefaultField(alt *sqlast.AlterTableStmt, fallbackPath, verb string) (*schemaFieldMeta, string, error) {
-	if meta.Schema == nil || alt.Column.Path == nil {
-		return nil, "", fmt.Errorf("%w: %q", query.ErrUndefinedColumn, fallbackPath)
-	}
-	ptr := string(alt.Column.Path.AppendPointer(nil))
-	for i := range meta.Schema.Fields {
-		if meta.Schema.Fields[i].Path != ptr {
-			continue
-		}
-		f := &meta.Schema.Fields[i]
-		if f.GeneratedExpr != "" {
-			return nil, "", fmt.Errorf("%w: column %q is a generated column and cannot %s DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"), verb)
-		}
-		if f.Identity != "" {
-			return nil, "", fmt.Errorf("%w: column %q is an identity column and cannot %s DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"), verb)
-		}
-		return f, ptr, nil
-	}
-	return nil, "", fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 }
 
 func (target *catalogFile) lowerReplicatedSchemaDDLWithTransform(statement *query.DMLStatement) (transform schemaDDLTransform, noOp bool, err error) {

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -82,76 +81,43 @@ func newPGFTSRegistry() *pgftsRegistry {
 	return &pgftsRegistry{}
 }
 
-func (r *pgftsRegistry) hasIndexName(name string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findName(name) != nil
-}
-
 func (r *pgftsRegistry) hasTableIndexes(tableName string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findTable(tableName) != nil
-}
-
-func (r *pgftsRegistry) tableEntries(tableName string) sidecarEntrySlice[pgftsIndexEntry] {
-	if r == nil {
-		return sidecarEntrySlice[pgftsIndexEntry]{}
-	}
-	return r.snap.Load().tableEntries(tableName)
+	return r != nil && r.hasTableEntries(tableName)
 }
 
 func (r *pgftsRegistry) lookup(tableName, colPath string) *pgftsIndexEntry {
 	if r == nil {
 		return nil
 	}
-	entries := r.snap.Load().tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		if e.meta.ColumnPath == colPath {
-			return e
-		}
-	}
-	return nil
+	return sidecarFindByColumn(&r.sidecarRegistry, tableName, func(e *pgftsIndexEntry) bool {
+		return e.meta.ColumnPath == colPath
+	})
 }
 
 func (r *pgftsRegistry) addEntry(e *pgftsIndexEntry) {
-	r.mu.Lock()
-	r.addLocked(e.meta.Name, e.meta.Table, 0, e)
-	r.mu.Unlock()
+	r.sidecarRegistry.addEntry(e.meta.Name, e.meta.Table, 0, e)
 }
 
 func (r *pgftsRegistry) removeEntry(name string) *pgftsIndexEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.removeLocked(name)
+	return r.sidecarRegistry.removeEntry(name)
+}
+
+func readPGFTSIndexMeta(e *pgftsIndexEntry) pgftsIndexMeta {
+	e.mu.RLock()
+	m := e.meta
+	e.mu.RUnlock()
+	return m
+}
+
+func cmpPGFTSIndexMeta(a, b pgftsIndexMeta) int {
+	if c := strings.Compare(a.Table, b.Table); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 func (r *pgftsRegistry) snapshotMetas() []pgftsIndexMeta {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.entries) == 0 {
-		return nil
-	}
-	out := make([]pgftsIndexMeta, 0, len(r.entries))
-	for i := range r.entries {
-		e := r.entries[i].entry
-		e.mu.RLock()
-		out = append(out, e.meta)
-		e.mu.RUnlock()
-	}
-	slices.SortFunc(out, func(a, b pgftsIndexMeta) int {
-		if c := strings.Compare(a.Table, b.Table); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
+	return snapshotSidecarMetas(&r.sidecarRegistry, readPGFTSIndexMeta, cmpPGFTSIndexMeta)
 }
 
 func (d *database) pgftsCatalogPath() string {
@@ -162,17 +128,7 @@ func (d *database) persistPGFTSCatalogLocked() error {
 	if d.pgftsIdx == nil {
 		return nil
 	}
-	if err := os.MkdirAll(d.dataDir, 0o700); err != nil {
-		return fmt.Errorf("vibedb: create directory for pgfts catalog: %w", err)
-	}
-	payload, err := json.Marshal(pgftsCatalogFile{
-		Version: 1,
-		Indexes: d.pgftsIdx.snapshotMetas(),
-	})
-	if err != nil {
-		return fmt.Errorf("vibedb: encode pgfts catalog: %w", err)
-	}
-	return atomicWriteFile(d.pgftsCatalogPath(), payload, d.directorySync)
+	return persistSidecarCatalog(d, &d.pgftsIdx.sidecarRegistry, d.pgftsCatalogPath(), "pgfts catalog", readPGFTSIndexMeta, cmpPGFTSIndexMeta)
 }
 
 func newPGFTSIndexEntry(dataDir string, meta pgftsIndexMeta) (*pgftsIndexEntry, error) {
@@ -454,16 +410,7 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 						entry.nextDocID = nextID
 						entry.docIDToKey = idToKey
 						entry.docIDDead = idDead
-						n := idToKey.Len()
-						km := bytemap.NewTable[uint64](n)
-						for i := 1; i < n; i++ {
-							if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) == 0 {
-								entry.deadDocs++
-							} else {
-								km.Put(k, uint64(i))
-							}
-						}
-						entry.keyToDocID = km
+						entry.keyToDocID, entry.deadDocs = buildSidecarKeyToDocID(idToKey, idDead)
 						loaded = true
 						if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
 							if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
@@ -631,19 +578,9 @@ func (d *database) tryDropPGFTSIndexLocked(drop *sqlast.DropIndexStmt) (bool, er
 	if drop == nil || d.pgftsIdx == nil {
 		return false, nil
 	}
-	removed := d.pgftsIdx.removeEntry(drop.Name)
-	if removed == nil {
-		return false, nil
-	}
-	if err := d.persistPGFTSCatalogLocked(); err != nil {
-		d.pgftsIdx.addEntry(removed)
-		return true, err
-	}
-	_ = os.Remove(removed.vftsPath)
-	_ = os.Remove(removed.vbp1Path)
-	_ = os.Remove(removed.mapPath)
-	d.advanceLayoutEpochLocked()
-	return true, nil
+	return tryDropSidecarIndex(d, &d.pgftsIdx.sidecarRegistry, drop.Name, d.persistPGFTSCatalogLocked, d.pgftsIdx.addEntry, func(e *pgftsIndexEntry) []string {
+		return []string{e.vftsPath, e.vbp1Path, e.mapPath}
+	})
 }
 
 func (e *pgftsIndexEntry) upsertDocLocked(key []byte, doc []byte) {
@@ -896,54 +833,43 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 }
 
 func (d *database) pgftsOnDropTableLocked(tableName string) {
-	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
+	if d.pgftsIdx == nil {
 		return
 	}
-	entries := d.pgftsIdx.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		d.pgftsIdx.removeEntry(e.meta.Name)
-		_ = os.Remove(e.vftsPath)
-		_ = os.Remove(e.vbp1Path)
-		_ = os.Remove(e.mapPath)
-	}
-	_ = d.persistPGFTSCatalogLocked()
+	sidecarDropTableEntries(&d.pgftsIdx.sidecarRegistry, tableName,
+		func(e *pgftsIndexEntry) string { return e.meta.Name },
+		func(e *pgftsIndexEntry) {
+			_ = os.Remove(e.vftsPath)
+			_ = os.Remove(e.vbp1Path)
+			_ = os.Remove(e.mapPath)
+		},
+		d.persistPGFTSCatalogLocked,
+	)
 }
 
 func (d *database) flushPGFTSIndexesLocked() error {
 	if d.pgftsIdx == nil {
 		return nil
 	}
-	entries := d.pgftsIdx.snapshotEntries()
-	var firstErr error
-	for _, e := range entries {
+	return flushSidecarIndexes(d, &d.pgftsIdx.sidecarRegistry, func(e *pgftsIndexEntry) string { return e.meta.Table }, func(e *pgftsIndexEntry, tableGen uint64) error {
 		t := d.tables.get(e.meta.Table)
-		var tableGen uint64
-		if t != nil && t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
 		e.mu.Lock()
-		if e.dirty {
-			// Synchronous inline dead-doc compaction when >= 30% of postings
-			// are dead on a flush/seal boundary (zero background goroutines).
-			if e.shouldCompactDeadLocked() {
-				if err := d.rebuildPGFTSEntryHoldLock(e, t); err != nil {
-					if firstErr == nil {
-						firstErr = err
-					}
-					e.mu.Unlock()
-					continue
-				}
-				e.compactRuns++
-			} else if e.dirtyOps >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
-				e.idx.Seal()
-			}
-			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			e.releaseRedundantTINLocked()
+		defer e.mu.Unlock()
+		if !e.dirty {
+			return nil
 		}
-		e.mu.Unlock()
-	}
-	return firstErr
+		// Synchronous inline dead-doc compaction when >= 30% of postings
+		// are dead on a flush/seal boundary (zero background goroutines).
+		if e.shouldCompactDeadLocked() {
+			if err := d.rebuildPGFTSEntryHoldLock(e, t); err != nil {
+				return err
+			}
+			e.compactRuns++
+		} else if e.dirtyOps >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
+			e.idx.Seal()
+		}
+		err := e.persistLocked(tableGen, d.directorySync)
+		e.releaseRedundantTINLocked()
+		return err
+	})
 }

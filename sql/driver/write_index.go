@@ -177,86 +177,44 @@ func (d *database) createIndexContextJob(
 		}
 	}
 	// Catalog DDL may replace the table while the durable online build is
-	// running without the catalog mutex. Check the exact object identity before
-	// interpreting any durable result: retirement can deliberately close the
-	// old table, and that implementation detail must surface as a logical
-	// serialization conflict rather than ErrClosed. A second identity check is
-	// still required under the publication lock below because replacement can
-	// race this observation.
+	// running without the catalog mutex. Check object identity before
+	// interpreting any durable result and again under the publication lock.
 	d.mu.RLock()
-	current, exists := d.tables.find(definition.Table)
+	idErr := d.checkIndexTargetLocked(definition.Table, t)
 	d.mu.RUnlock()
-	if !exists || current != t {
-		return nil, fmt.Errorf(
-			"%w: table %q storage changed during CREATE INDEX",
-			ErrTransactionConflict, definition.Table,
-		)
+	if idErr != nil {
+		return nil, idErr
 	}
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		// The durable root may already expose the new index. Mirror whatever can
-		// be observed, retain a pending SQL-catalog repair even if the poisoned
-		// table cannot be snapshotted, and fence the retained/unknown layout
-		// before returning the durability error.
-		d.mu.Lock()
-		if current, exists := d.tables.find(definition.Table); !exists || current != t {
-			d.mu.Unlock()
-			return nil, fmt.Errorf(
-				"%w: table %q storage changed during CREATE INDEX",
-				ErrTransactionConflict, definition.Table,
-			)
+		if mErr := d.markPendingIndexMirrorLocked(definition.Table, t); mErr != nil {
+			return nil, mErr
 		}
-		_, _ = t.syncIndexMeta()
-		d.catalogWritePending = true
-		d.advanceLayoutEpochLocked()
-		d.mu.Unlock()
 		return nil, err
 	}
 	if errors.Is(err, store.ErrIndexExists) && definition.IfNotExists {
 		err = nil
 	}
 	if errors.Is(err, store.ErrIndexExists) {
-		return nil, fmt.Errorf(
-			"%w: %q", ErrIndexExists, definition.Definition.Name,
-		)
+		return nil, fmt.Errorf("%w: %q", ErrIndexExists, definition.Definition.Name)
 	}
 	if errors.Is(err, durable.ErrIndexBuildInProgress) {
-		return nil, fmt.Errorf(
-			"%w: table %q", ErrIndexBuildInProgress, definition.Table,
-		)
+		return nil, fmt.Errorf("%w: table %q", ErrIndexBuildInProgress, definition.Table)
 	}
 	if err != nil {
 		return nil, err
 	}
-
 	if err := lockContext(ctx, &d.mu); err != nil {
-		// The durable catalog is already authoritative for this exact storage
-		// incarnation. A canceled SQL metadata mirror is repaired on reopen or by
-		// the next catalog settlement. If catalog DDL replaced the incarnation
-		// while the online build ran, the committed index belongs only to retired
-		// storage and must never be acknowledged as part of the current table.
-		d.mu.Lock()
-		if current, exists := d.tables.find(definition.Table); !exists || current != t {
-			d.mu.Unlock()
-			return nil, fmt.Errorf(
-				"%w: table %q storage changed during CREATE INDEX",
-				ErrTransactionConflict, definition.Table,
-			)
+		if mErr := d.markPendingIndexMirrorLocked(definition.Table, t); mErr != nil {
+			return nil, mErr
 		}
-		_, _ = t.syncIndexMeta()
-		d.catalogWritePending = true
-		d.advanceLayoutEpochLocked()
-		d.mu.Unlock()
 		return nil, fmt.Errorf(
 			"%w: durable index committed before SQL catalog cancellation: %v",
 			durable.ErrCommitOutcomeUnknown, err,
 		)
 	}
 	defer d.mu.Unlock()
-	if current, exists := d.tables.find(definition.Table); !exists || current != t {
-		return nil, fmt.Errorf(
-			"%w: table %q storage changed during CREATE INDEX",
-			ErrTransactionConflict, definition.Table,
-		)
+	if err := d.checkIndexTargetLocked(definition.Table, t); err != nil {
+		return nil, err
 	}
 	// The durable index publication is already visible through snapshots of
 	// this exact table object, even if refreshing or persisting its SQL mirror
@@ -282,6 +240,28 @@ func (d *database) createIndexContextJob(
 		)
 	}
 	return result{}, nil
+}
+
+func (d *database) checkIndexTargetLocked(name string, t *table) error {
+	if current, exists := d.tables.find(name); !exists || current != t {
+		return fmt.Errorf(
+			"%w: table %q storage changed during CREATE INDEX",
+			ErrTransactionConflict, name,
+		)
+	}
+	return nil
+}
+
+func (d *database) markPendingIndexMirrorLocked(name string, t *table) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.checkIndexTargetLocked(name, t); err != nil {
+		return err
+	}
+	_, _ = t.syncIndexMeta()
+	d.catalogWritePending = true
+	d.advanceLayoutEpochLocked()
+	return nil
 }
 
 // createUniqueIndexMaterializedLockedContext holds db.mu across the durable

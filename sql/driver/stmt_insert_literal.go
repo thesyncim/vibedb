@@ -102,7 +102,7 @@ type simpleInsertSpec struct {
 	values [simpleInsertMaxCols]simpleInsertLiteral
 }
 
-func skipASCIIWhitespace(s string, i int) int {
+func skipWS[S ~string | ~[]byte](s S, i int) int {
 	for i < len(s) {
 		switch s[i] {
 		case ' ', '\t', '\r', '\n':
@@ -112,6 +112,10 @@ func skipASCIIWhitespace(s string, i int) int {
 		}
 	}
 	return i
+}
+
+func skipASCIIWhitespace(s string, i int) int {
+	return skipWS(s, i)
 }
 
 func matchASCIIKeyword(s string, i int, kw string) (int, bool) {

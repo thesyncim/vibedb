@@ -724,27 +724,5 @@ func (c *conn) pgftsQuerySource(
 		}
 	}
 	sc.docIDs = docIDs
-
-	if t.collection == nil && snap == nil {
-		entry.mu.RUnlock()
-		return query.FromSnapshot(store.Snapshot{}), true, nil
-	}
-	var ownSnap bool
-	if snap == nil {
-		if err := t.collection.SnapshotInto(&sc.snap); err != nil {
-			entry.mu.RUnlock()
-			return query.Source{}, false, err
-		}
-		snap = &sc.snap
-		ownSnap = true
-	}
-	if ownSnap {
-		defer sc.snap.Close()
-	}
-	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, entry.docIDToKey, entry.docIDDead, docIDs)
-	entry.mu.RUnlock()
-	if err != nil {
-		return query.Source{}, false, err
-	}
-	return src, true, nil
+	return c.materializeSidecarDocIDsSource(ctx, t, snap, &sc.snap, &entry.mu, entry.docIDToKey, entry.docIDDead, docIDs)
 }

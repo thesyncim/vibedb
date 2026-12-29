@@ -24,100 +24,13 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 	cols := fr.res.Columns
 
 	if r.isAgg {
-		for outRow := range numRows {
-			pos := r.cur + outRow
-			gi := r.groupOrder[pos]
-			base := gi * r.numAggOutputs
-			for i := range numCols {
-				if i >= r.numAggOutputs {
-					cols[i].Cells[outRow] = query.NullCell()
-					continue
-				}
-				ao := r.plan.aggOutputs[i]
-				if ao.agg == sqlast.AggNone {
-					k := &r.groupKeys[gi]
-					if k.isNull {
-						cols[i].Cells[outRow] = query.NullCell()
-						continue
-					}
-					switch r.plan.groupKind {
-					case durable.TypedColInt64, durable.TypedColTimestamp:
-						cols[i].Cells[outRow] = query.Int64Cell(k.i64)
-					case durable.TypedColFloat64:
-						cols[i].Cells[outRow] = fr.appendFloat64Cell(k.f64)
-					case durable.TypedColBool:
-						cols[i].Cells[outRow] = query.BoolCell(k.bol)
-					case durable.TypedColText:
-						cell, err := fr.appendTextCell(r.groupTextArena[k.tOff : k.tOff+k.tLen])
-						if err != nil {
-							return query.Cursor{}, err
-						}
-						cols[i].Cells[outRow] = cell
-					default:
-						cols[i].Cells[outRow] = query.NullCell()
-					}
-					continue
-				}
-				acc := &r.groupAggs[base+i]
-				if ao.agg == sqlast.AggCount {
-					cols[i].Cells[outRow] = query.Int64Cell(acc.count)
-					continue
-				}
-				if !acc.hasVal {
-					cols[i].Cells[outRow] = query.NullCell()
-					continue
-				}
-				switch ao.agg {
-				case sqlast.AggSum:
-					if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-						cols[i].Cells[outRow] = query.Int64Cell(acc.sumI64)
-					} else {
-						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.sumF64)
-					}
-				case sqlast.AggAvg:
-					if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-						cols[i].Cells[outRow] = fr.appendFloat64Cell(float64(acc.sumI64) / float64(acc.count))
-					} else {
-						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.sumF64 / float64(acc.count))
-					}
-				case sqlast.AggMin:
-					switch ao.colKind {
-					case durable.TypedColInt64, durable.TypedColTimestamp:
-						cols[i].Cells[outRow] = query.Int64Cell(acc.minI64)
-					case durable.TypedColFloat64:
-						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.minF64)
-					case durable.TypedColBool:
-						cols[i].Cells[outRow] = query.BoolCell(acc.minBol)
-					case durable.TypedColText:
-						cell, err := fr.appendTextCell(r.groupTextArena[acc.minOff : acc.minOff+acc.minLen])
-						if err != nil {
-							return query.Cursor{}, err
-						}
-						cols[i].Cells[outRow] = cell
-					default:
-						cols[i].Cells[outRow] = query.NullCell()
-					}
-				case sqlast.AggMax:
-					switch ao.colKind {
-					case durable.TypedColInt64, durable.TypedColTimestamp:
-						cols[i].Cells[outRow] = query.Int64Cell(acc.maxI64)
-					case durable.TypedColFloat64:
-						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.maxF64)
-					case durable.TypedColBool:
-						cols[i].Cells[outRow] = query.BoolCell(acc.maxBol)
-					case durable.TypedColText:
-						cell, err := fr.appendTextCell(r.groupTextArena[acc.maxOff : acc.maxOff+acc.maxLen])
-						if err != nil {
-							return query.Cursor{}, err
-						}
-						cols[i].Cells[outRow] = cell
-					default:
-						cols[i].Cells[outRow] = query.NullCell()
-					}
-				}
-			}
-		}
-		return query.NewResultCursor(&fr.res)
+		return materializeVRS1AggIntoResult(
+			fr, numCols, r.plan.groupKind, r.plan.aggOutputs,
+			func(ao *vrs1AggOutput) (sqlast.AggKind, durable.TypedColumnKind) { return ao.agg, ao.colKind },
+			r.numAggOutputs, r.groupOrder, r.cur, r.end,
+			r.groupKeys, r.groupAggs, r.groupTextArena, r.groupTextArena,
+			false, nil, nil, nil,
+		)
 	}
 
 	if r.isPoint {
@@ -214,6 +127,16 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 			}
 			continue
 		}
+		rowAt := func(outRow int) int {
+			if r.reverseSeq {
+				return r.end - 1 - outRow
+			}
+			pos := r.cur + outRow
+			if r.useRowList {
+				return r.rowList[pos]
+			}
+			return pos
+		}
 		nulls := cb.nulls
 		hasNulls := len(nulls) != 0
 		switch cb.kind {
@@ -236,16 +159,7 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 				}
 			} else {
 				for outRow := range numRows {
-					var row int
-					if r.reverseSeq {
-						row = r.end - 1 - outRow
-					} else {
-						pos := r.cur + outRow
-						row = pos
-						if r.useRowList {
-							row = r.rowList[pos]
-						}
-					}
+					row := rowAt(outRow)
 					if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 						dst[outRow] = query.NullCell()
 					} else {
@@ -256,16 +170,7 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 		case durable.TypedColFloat64:
 			floats := cb.floats
 			for outRow := range numRows {
-				var row int
-				if r.reverseSeq {
-					row = r.end - 1 - outRow
-				} else {
-					pos := r.cur + outRow
-					row = pos
-					if r.useRowList {
-						row = r.rowList[pos]
-					}
-				}
+				row := rowAt(outRow)
 				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 					dst[outRow] = query.NullCell()
 				} else {
@@ -275,16 +180,7 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 		case durable.TypedColBool:
 			bools := cb.bools
 			for outRow := range numRows {
-				var row int
-				if r.reverseSeq {
-					row = r.end - 1 - outRow
-				} else {
-					pos := r.cur + outRow
-					row = pos
-					if r.useRowList {
-						row = r.rowList[pos]
-					}
-				}
+				row := rowAt(outRow)
 				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 					dst[outRow] = query.NullCell()
 				} else {
@@ -294,16 +190,7 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 		case durable.TypedColText:
 			spans := cb.tSpans
 			for outRow := range numRows {
-				var row int
-				if r.reverseSeq {
-					row = r.end - 1 - outRow
-				} else {
-					pos := r.cur + outRow
-					row = pos
-					if r.useRowList {
-						row = r.rowList[pos]
-					}
-				}
+				row := rowAt(outRow)
 				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 					dst[outRow] = query.NullCell()
 					continue
@@ -330,6 +217,80 @@ func (r *vrs1Rows) Close() error {
 		return nil
 	}
 	r.releaseToPool()
+	return nil
+}
+
+func formatVRS1TextValue(raw []byte, tsCols []sqlast.TimestampTypeKind, i int) sqldriver.Value {
+	if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone {
+		if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
+			return parsed
+		}
+	}
+	if len(raw) == 0 {
+		return []byte{}
+	}
+	return raw
+}
+
+func formatVRS1GroupKeyValue(k *vrs1GroupKey, kind durable.TypedColumnKind, arena []byte, tsCols []sqlast.TimestampTypeKind, i int) sqldriver.Value {
+	if k.isNull {
+		return nil
+	}
+	switch kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		return k.i64
+	case durable.TypedColFloat64:
+		return k.f64
+	case durable.TypedColBool:
+		return k.bol
+	case durable.TypedColText:
+		return formatVRS1TextValue(arena[k.tOff:k.tOff+k.tLen], tsCols, i)
+	default:
+		return nil
+	}
+}
+
+func formatVRS1AggValue(acc *vrs1AggAcc, agg sqlast.AggKind, colKind durable.TypedColumnKind, arena []byte) sqldriver.Value {
+	if agg == sqlast.AggCount {
+		return acc.count
+	}
+	if !acc.hasVal {
+		return nil
+	}
+	switch agg {
+	case sqlast.AggSum:
+		if colKind == durable.TypedColInt64 || colKind == durable.TypedColTimestamp {
+			return acc.sumI64
+		}
+		return acc.sumF64
+	case sqlast.AggAvg:
+		if colKind == durable.TypedColInt64 || colKind == durable.TypedColTimestamp {
+			return float64(acc.sumI64) / float64(acc.count)
+		}
+		return acc.sumF64 / float64(acc.count)
+	case sqlast.AggMin:
+		switch colKind {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			return acc.minI64
+		case durable.TypedColFloat64:
+			return acc.minF64
+		case durable.TypedColBool:
+			return acc.minBol
+		case durable.TypedColText:
+			return formatVRS1TextValue(arena[acc.minOff:acc.minOff+acc.minLen], nil, 0)
+		}
+	case sqlast.AggMax:
+		switch colKind {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			return acc.maxI64
+		case durable.TypedColFloat64:
+			return acc.maxF64
+		case durable.TypedColBool:
+			return acc.maxBol
+		case durable.TypedColText:
+			return formatVRS1TextValue(arena[acc.maxOff:acc.maxOff+acc.maxLen], nil, 0)
+		}
+	}
 	return nil
 }
 
@@ -370,89 +331,10 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 			}
 			ao := r.plan.aggOutputs[i]
 			if ao.agg == sqlast.AggNone {
-				k := &r.groupKeys[gi]
-				if k.isNull {
-					dest[i] = nil
-					continue
-				}
-				switch r.plan.groupKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					dest[i] = k.i64
-				case durable.TypedColFloat64:
-					dest[i] = k.f64
-				case durable.TypedColBool:
-					dest[i] = k.bol
-				case durable.TypedColText:
-					raw := r.groupTextArena[k.tOff : k.tOff+k.tLen]
-					if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone {
-						if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
-							dest[i] = parsed
-							continue
-						}
-					}
-					if len(raw) == 0 {
-						dest[i] = []byte{}
-					} else {
-						dest[i] = raw
-					}
-				}
+				dest[i] = formatVRS1GroupKeyValue(&r.groupKeys[gi], r.plan.groupKind, r.groupTextArena, tsCols, i)
 				continue
 			}
-			acc := &r.groupAggs[base+i]
-			if ao.agg == sqlast.AggCount {
-				dest[i] = acc.count
-				continue
-			}
-			if !acc.hasVal {
-				dest[i] = nil
-				continue
-			}
-			switch ao.agg {
-			case sqlast.AggSum:
-				if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-					dest[i] = acc.sumI64
-				} else {
-					dest[i] = acc.sumF64
-				}
-			case sqlast.AggAvg:
-				if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
-					dest[i] = float64(acc.sumI64) / float64(acc.count)
-				} else {
-					dest[i] = acc.sumF64 / float64(acc.count)
-				}
-			case sqlast.AggMin:
-				switch ao.colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					dest[i] = acc.minI64
-				case durable.TypedColFloat64:
-					dest[i] = acc.minF64
-				case durable.TypedColBool:
-					dest[i] = acc.minBol
-				case durable.TypedColText:
-					raw := r.groupTextArena[acc.minOff : acc.minOff+acc.minLen]
-					if len(raw) == 0 {
-						dest[i] = []byte{}
-					} else {
-						dest[i] = raw
-					}
-				}
-			case sqlast.AggMax:
-				switch ao.colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					dest[i] = acc.maxI64
-				case durable.TypedColFloat64:
-					dest[i] = acc.maxF64
-				case durable.TypedColBool:
-					dest[i] = acc.maxBol
-				case durable.TypedColText:
-					raw := r.groupTextArena[acc.maxOff : acc.maxOff+acc.maxLen]
-					if len(raw) == 0 {
-						dest[i] = []byte{}
-					} else {
-						dest[i] = raw
-					}
-				}
-			}
+			dest[i] = formatVRS1AggValue(&r.groupAggs[base+i], ao.agg, ao.colKind, r.groupTextArena)
 		}
 		return nil
 	}
@@ -475,18 +357,7 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 			case durable.TypedColBool:
 				dest[i] = r.pointBol[i]
 			case durable.TypedColText:
-				raw := r.pointTxt[i]
-				if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone {
-					if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
-						dest[i] = parsed
-						continue
-					}
-				}
-				if len(raw) == 0 {
-					dest[i] = []byte{}
-				} else {
-					dest[i] = raw
-				}
+				dest[i] = formatVRS1TextValue(r.pointTxt[i], tsCols, i)
 			default:
 				dest[i] = nil
 			}
@@ -513,18 +384,7 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 			case durable.TypedColInt64, durable.TypedColTimestamp:
 				dest[i] = r.lateInts[i][pos]
 			case durable.TypedColText:
-				raw := r.lateTxts[i][pos]
-				if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone {
-					if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
-						dest[i] = parsed
-						continue
-					}
-				}
-				if len(raw) == 0 {
-					dest[i] = []byte{}
-				} else {
-					dest[i] = raw
-				}
+				dest[i] = formatVRS1TextValue(r.lateTxts[i][pos], tsCols, i)
 			}
 			continue
 		}
@@ -540,18 +400,7 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 		case durable.TypedColBool:
 			dest[i] = cb.bools[row]
 		case durable.TypedColText:
-			raw := cb.tSpans[row]
-			if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone {
-				if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
-					dest[i] = parsed
-					continue
-				}
-			}
-			if len(raw) == 0 {
-				dest[i] = []byte{}
-			} else {
-				dest[i] = raw
-			}
+			dest[i] = formatVRS1TextValue(cb.tSpans[row], tsCols, i)
 		default:
 			dest[i] = nil
 		}

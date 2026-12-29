@@ -452,58 +452,14 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 
 		if t.meta.Schema != nil && len(t.meta.Schema.Fields) > 0 {
 			for _, f := range t.meta.Schema.Fields {
-				if !seenPtr.AddString(f.Path) {
-					continue
-				}
-				attnum := int64(len(cols) + 1)
-				isPK := pkSet.HasString(f.Path)
-				cols = append(cols, pgCatalogColSnap{
-					attnum:           attnum,
-					name:             columnNameFromPointer(f.Path),
-					pointer:          f.Path,
-					pgType:           pgTypeForSchemaField(f),
-					typmod:           typeModifier(f.SQLType),
-					notNull:          f.Required || isPK,
-					defaultSQL:       f.DefaultSQL,
-					identity:         f.Identity,
-					identitySequence: f.IdentitySequence,
-					serial:           f.Identity == "" && f.IdentitySequence != "",
-					generatedExpr:    f.GeneratedExpr,
-				})
-				colByPtr.PutString(f.Path, attnum)
+				cols = appendPGCatalogSchemaField(cols, colByPtr, &seenPtr, f, pkSet.HasString(f.Path), f.Identity == "" && f.IdentitySequence != "", f.DefaultSQL)
 			}
 		}
 		// Ensure every primary key path appears even for schema-free tables.
-		for _, ptr := range pkPtrs {
-			if !seenPtr.AddString(ptr) {
-				continue
-			}
-			attnum := int64(len(cols) + 1)
-			cols = append(cols, pgCatalogColSnap{
-				attnum:  attnum,
-				name:    columnNameFromPointer(ptr),
-				pointer: ptr,
-				pgType:  pgBuiltinTypes[18], // jsonb
-				notNull: true,
-			})
-			colByPtr.PutString(ptr, attnum)
-		}
+		cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, pkPtrs, true)
 		// Ensure every indexed path appears so pg_index.indkey resolves cleanly.
 		for _, idx := range t.meta.Indexes {
-			for _, ptr := range idx.Paths {
-				if !seenPtr.AddString(ptr) {
-					continue
-				}
-				attnum := int64(len(cols) + 1)
-				cols = append(cols, pgCatalogColSnap{
-					attnum:  attnum,
-					name:    columnNameFromPointer(ptr),
-					pointer: ptr,
-					pgType:  pgBuiltinTypes[18], // jsonb
-					notNull: false,
-				})
-				colByPtr.PutString(ptr, attnum)
-			}
+			cols = appendPGCatalogJSONBCols(cols, colByPtr, &seenPtr, idx.Paths, false)
 		}
 
 		var rowCount uint64
@@ -613,4 +569,57 @@ func columnNameFromPointer(ptr string) string {
 		return trimmed
 	}
 	return strings.ReplaceAll(strings.ReplaceAll(trimmed, "~1", "/"), "~0", "~")
+}
+
+func appendPGCatalogJSONBCols(
+	cols []pgCatalogColSnap,
+	colByPtr *bytemap.Table[int64],
+	seenPtr *bytemap.Set,
+	paths []string,
+	notNull bool,
+) []pgCatalogColSnap {
+	for _, ptr := range paths {
+		if !seenPtr.AddString(ptr) {
+			continue
+		}
+		attnum := int64(len(cols) + 1)
+		cols = append(cols, pgCatalogColSnap{
+			attnum:  attnum,
+			name:    columnNameFromPointer(ptr),
+			pointer: ptr,
+			pgType:  pgBuiltinTypes[18], // jsonb
+			notNull: notNull,
+		})
+		colByPtr.PutString(ptr, attnum)
+	}
+	return cols
+}
+
+func appendPGCatalogSchemaField(
+	cols []pgCatalogColSnap,
+	colByPtr *bytemap.Table[int64],
+	seenPtr *bytemap.Set,
+	f schemaFieldMeta,
+	isPK, isSerial bool,
+	defaultSQL string,
+) []pgCatalogColSnap {
+	if !seenPtr.AddString(f.Path) {
+		return cols
+	}
+	attnum := int64(len(cols) + 1)
+	cols = append(cols, pgCatalogColSnap{
+		attnum:           attnum,
+		name:             columnNameFromPointer(f.Path),
+		pointer:          f.Path,
+		pgType:           pgTypeForSchemaField(f),
+		typmod:           typeModifier(f.SQLType),
+		notNull:          f.Required || isPK,
+		defaultSQL:       defaultSQL,
+		identity:         f.Identity,
+		identitySequence: f.IdentitySequence,
+		serial:           isSerial,
+		generatedExpr:    f.GeneratedExpr,
+	})
+	colByPtr.PutString(f.Path, attnum)
+	return cols
 }

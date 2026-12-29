@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -160,26 +159,12 @@ func (c *conn) execPermUpdateWithTempDep(
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	tree := s.tree.Update
-	jf := s.mutation.JoinFilter()
-	permTbl, pkPath, triggered, err := c.prepareTempDepMutation(ctx, tree.Table, "UPDATE", jf, false)
+	permTbl, pkPath, triggered, cur, err := c.runTempDepJoin(ctx, tree.Table, "UPDATE", tree.Filter, s.mutation.JoinFilter(), args, false)
 	if err != nil {
 		return nil, err
 	}
 	if triggered {
 		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
-	}
-	deps := selectExecutablePhysicalDependencies(tree.Filter)
-	tables, err := c.snapshotTables(ctx, deps, "")
-	if err != nil {
-		return nil, err
-	}
-	driving := jf.Table()
-	if driving == "" && len(deps) > 0 {
-		driving = deps[0].name
-	}
-	cur, err := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
-	if err != nil {
-		return nil, err
 	}
 	limits := tempMutationLimits()
 	assignments := tree.Assignments
@@ -203,21 +188,12 @@ func (c *conn) execPermUpdateWithTempDep(
 	var joined joinedReturning
 	var seen inlineSeenStrings
 	for cur.Next() {
-		oldDoc := cur.Cell(0).Payload()
-		key, kErr := permTbl.documentKey(oldDoc, limits.MaxKeyBytes)
-		if kErr != nil {
-			return nil, kErr
+		oldDoc, pkScalar, keep, mErr := c.nextTempDepMatch(&cur, permTbl, pkPtr, limits.MaxKeyBytes, &seen)
+		if mErr != nil {
+			return nil, mErr
 		}
-		if !seen.add(key) {
+		if !keep {
 			continue
-		}
-		pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
-		if pErr != nil || !found {
-			return nil, errors.New("vibedb: matched permanent row missing primary key")
-		}
-		pkScalar, sErr := rawValueToGoScalar(pkRaw)
-		if sErr != nil {
-			return nil, sErr
 		}
 		for i, a := range assignments {
 			cell := cur.Cell(1 + i)

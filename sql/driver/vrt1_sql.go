@@ -3,11 +3,9 @@ package driver
 import (
 	"errors"
 	"slices"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
@@ -19,55 +17,8 @@ import (
 // NUMERIC/DECIMAL/MONEY, nested paths, or mixed union types cleanly return
 // (nil, false) and remain on the JSON storage path.
 func (meta *tableMeta) compileSQLTypedTupleSchema() (*durable.TypedTupleSchema, bool) {
-	if meta == nil || !meta.tableCaps().Has(TableCapVRS1Eligible) {
-		return nil, false
-	}
-	specs := make([]durable.TypedColumnSpec, 0, len(meta.Schema.Fields))
-	for i := range meta.Schema.Fields {
-		f := &meta.Schema.Fields[i]
-		name := strings.TrimPrefix(f.Path, "/")
-		if name == "" || strings.Contains(name, "/") || strings.Contains(name, "~") {
-			return nil, false
-		}
-		if f.ExactNumeric {
-			return nil, false
-		}
-		var fold foldBuffer
-		sqlTypeUpper := fold.upper(strings.TrimSpace(f.SQLType))
-		if sqlTypeUpper == "JSON" || sqlTypeUpper == "JSONB" {
-			return nil, false
-		}
-		mask := store.SchemaType(f.Types) &^ store.SchemaNull
-		var kind durable.TypedColumnKind
-		switch mask {
-		case store.SchemaInteger:
-			kind = durable.TypedColInt64
-		case store.SchemaNumber, store.SchemaNumber | store.SchemaInteger:
-			switch sqlTypeUpper {
-			case "FLOAT", "FLOAT4", "FLOAT8", "REAL", "DOUBLE", "DOUBLE PRECISION":
-				kind = durable.TypedColFloat64
-			default:
-				// Bare SQL NUMBER holds arbitrary/exact >2^53 integers; stay on JSON.
-				return nil, false
-			}
-		case store.SchemaBool:
-			kind = durable.TypedColBool
-		case store.SchemaString:
-			kind = durable.TypedColText
-		default:
-			if sqlTypeUpper == "TSVECTOR" {
-				kind = durable.TypedColText
-			} else {
-				return nil, false
-			}
-		}
-		specs = append(specs, durable.TypedColumnSpec{Name: name, Kind: kind, NotNull: f.Required})
-	}
-	compiled, err := durable.CompileTypedTupleSchema(specs)
-	if err != nil {
-		return nil, false
-	}
-	return compiled, true
+	schema, _, _, ok := meta.compileTypedColumnSchema(true)
+	return schema, ok
 }
 
 // attachSQLTypedTupleSchema compiles and attaches an immutable VRT1 schema to

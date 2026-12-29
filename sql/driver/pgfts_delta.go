@@ -271,35 +271,7 @@ func (e *pgftsIndexEntry) upsertDeltaDocLocked(key []byte, doc []byte, knownNew 
 		}
 		return
 	}
-	if len(e.tsvScratch.Entries) == 0 {
-		if !knownNew {
-			e.deleteDeltaKeyLocked(key)
-		}
-		return
-	}
-	if !knownNew {
-		if oldID := e.lookupDocIDNoTINLocked(key); oldID > 0 {
-			e.killBP128DeltaIDLocked(oldID, key)
-		}
-	}
-	e.nextDocID++
-	docID := e.nextDocID
-	e.docIDToKey.Append(key)
-	if e.bp128DeltaKeys == nil {
-		e.bp128DeltaKeys = bytemap.NewTable[uint64](64)
-	}
-	e.bp128DeltaKeys.Put(key, docID)
-	if e.keyToDocID != nil {
-		e.keyToDocID.Put(key, docID)
-	}
-	delta := e.ensureBP128DeltaLocked()
-	delta.AddTSVector(&e.tsvScratch)
-	e.bp128DirtyOps++
-	e.dirty = true
-	e.dirtyOps++
-	if delta.ShouldMerge(pgfts.DefaultBP128DeltaMaxDocs) {
-		e.mergeBP128DeltaLocked()
-	}
+	e.upsertDeltaTSVLocked(key, &e.tsvScratch, knownNew)
 }
 
 func (e *pgftsIndexEntry) deleteDeltaKeyLocked(key []byte) {

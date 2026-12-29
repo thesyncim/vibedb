@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,69 +136,43 @@ func (r *hnswRegistry) vectorFallbackExt(base *ext.Manager) *ext.Manager {
 	return cached
 }
 
+func readHNSWIndexMeta(e *hnswIndexEntry) hnswIndexMeta {
+	e.mu.RLock()
+	m := e.meta
+	e.mu.RUnlock()
+	return m
+}
+
+func cmpHNSWIndexMeta(a, b hnswIndexMeta) int {
+	if c := strings.Compare(a.Table, b.Table); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
+}
+
 func (r *hnswRegistry) snapshotMetas() []hnswIndexMeta {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.entries) == 0 {
-		return nil
-	}
-	out := make([]hnswIndexMeta, 0, len(r.entries))
-	for i := range r.entries {
-		e := r.entries[i].entry
-		e.mu.RLock()
-		out = append(out, e.meta)
-		e.mu.RUnlock()
-	}
-	slices.SortFunc(out, func(a, b hnswIndexMeta) int {
-		if c := strings.Compare(a.Table, b.Table); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
+	return snapshotSidecarMetas(&r.sidecarRegistry, readHNSWIndexMeta, cmpHNSWIndexMeta)
 }
 
 func (r *hnswRegistry) lookupForQuery(tableName, colPath string, metric hnsw.Metric) *hnswIndexEntry {
 	if r == nil {
 		return nil
 	}
-	entries := r.snap.Load().tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		if e.meta.ColumnPath == colPath && e.metric == metric {
-			return e
-		}
-	}
-	return nil
+	return sidecarFindByColumn(&r.sidecarRegistry, tableName, func(e *hnswIndexEntry) bool {
+		return e.meta.ColumnPath == colPath && e.metric == metric
+	})
 }
 
 func (r *hnswRegistry) hasTableIndexes(tableName string) bool {
-	if r == nil {
-		return false
-	}
-	return r.snap.Load().findTable(tableName) != nil
-}
-
-func (r *hnswRegistry) tableEntries(tableName string) sidecarEntrySlice[hnswIndexEntry] {
-	if r == nil {
-		return sidecarEntrySlice[hnswIndexEntry]{}
-	}
-	return r.snap.Load().tableEntries(tableName)
+	return r != nil && r.hasTableEntries(tableName)
 }
 
 func (r *hnswRegistry) addEntryLocked(e *hnswIndexEntry) {
-	r.mu.Lock()
-	r.addLocked(e.meta.Name, e.meta.Table, 0, e)
-	r.mu.Unlock()
+	r.sidecarRegistry.addEntry(e.meta.Name, e.meta.Table, 0, e)
 }
 
 func (r *hnswRegistry) removeEntryLocked(name string) *hnswIndexEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.removeLocked(name)
+	return r.sidecarRegistry.removeEntry(name)
 }
 
 func (e *hnswIndexEntry) hnswConfig(dim, initialCap int) hnsw.Config {
@@ -599,97 +572,63 @@ func (d *database) maybeFlushHNSWEntryLocked(e *hnswIndexEntry, t *table) {
 }
 
 func (d *database) hnswOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.hnsw == nil || len(seeds) == 0 || !d.hnsw.hasTableIndexes(tableName) {
+	if d.hnsw == nil || len(seeds) == 0 {
 		return
 	}
-	entries := d.hnsw.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertKeyDocLocked(seeds[i].key, seeds[i].document)
 		}
 		e.mu.Unlock()
 		d.maybeFlushHNSWEntryLocked(e, t)
-	}
+	})
 }
 
 func (d *database) hnswOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.hnsw == nil || len(keys) == 0 || !d.hnsw.hasTableIndexes(tableName) {
+	if d.hnsw == nil || len(keys) == 0 {
 		return
 	}
-	entries := d.hnsw.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
 		}
 		e.mu.Unlock()
 		d.maybeFlushHNSWEntryLocked(e, t)
-	}
+	})
 }
 
 func (d *database) hnswOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.hnsw == nil || state == nil || !d.hnsw.hasTableIndexes(tableName) {
+	if d.hnsw == nil || state == nil {
 		return
 	}
-	entries := d.hnsw.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
 		e.mu.Lock()
-		for wi := range state.writes.count() {
-			k, m := state.writes.at(wi)
-			if !m.existed && m.remove {
-				continue
-			}
-			if m.remove {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertKeyDocLocked(k, m.document())
-			}
-		}
+		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertKeyDocLocked)
 		e.mu.Unlock()
 		d.maybeFlushHNSWEntryLocked(e, t)
-	}
+	})
 }
 
 func (d *database) hnswOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.hnsw == nil || tp == nil || len(tp.edits) == 0 || !d.hnsw.hasTableIndexes(tableName) {
+	if d.hnsw == nil || tp == nil || len(tp.edits) == 0 {
 		return
 	}
-	entries := d.hnsw.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
 		e.mu.Lock()
-		for i := range tp.edits {
-			ed := &tp.edits[i]
-			if !ed.existed && ed.remove {
-				continue
-			}
-			k := tp.KeyString(i)
-			if ed.remove {
-				e.deleteKeyLocked(k)
-			} else {
-				e.upsertKeyDocLocked(k, ed.newDoc)
-			}
-		}
+		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertKeyDocLocked)
 		e.mu.Unlock()
 		d.maybeFlushHNSWEntryLocked(e, t)
-	}
+	})
 }
 
 func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
-	if d.hnsw == nil || !d.hnsw.hasTableIndexes(tableName) {
+	if d.hnsw == nil {
 		return
 	}
-	tableGen := uint64(0)
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	entries := d.hnsw.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
+	tableGen := sidecarTableGen(t)
+	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
@@ -707,24 +646,24 @@ func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
 		}
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
-	}
+	})
 }
 
 func (d *database) hnswOnDropTableLocked(tableName string) {
-	if d.hnsw == nil || !d.hnsw.hasTableIndexes(tableName) {
+	if d.hnsw == nil {
 		return
 	}
-	entries := d.hnsw.tableEntries(tableName)
-	for i := range entries.len() {
-		e := entries.at(i)
-		d.hnsw.removeEntryLocked(e.meta.Name)
-		_ = os.Remove(e.vhnswPath)
-		_ = os.Remove(e.mapPath)
-		_ = os.Remove(e.rbqPath)
-		_ = os.Remove(e.vvr1Path)
-		_ = os.Remove(e.vvr1MapPath)
-	}
-	_ = d.persistHNSWCatalogLocked()
+	sidecarDropTableEntries(&d.hnsw.sidecarRegistry, tableName,
+		func(e *hnswIndexEntry) string { return e.meta.Name },
+		func(e *hnswIndexEntry) {
+			_ = os.Remove(e.vhnswPath)
+			_ = os.Remove(e.mapPath)
+			_ = os.Remove(e.rbqPath)
+			_ = os.Remove(e.vvr1Path)
+			_ = os.Remove(e.vvr1MapPath)
+		},
+		d.persistHNSWCatalogLocked,
+	)
 	_ = d.directorySync(d.dataDir)
 }
 

@@ -216,6 +216,76 @@ func (s *Session) LookupGlobalIndex(
 // acquisition, cancellation, and result bounds are shared across the batch.
 // This is the finite-domain locator-projection lane;
 // it avoids one local snapshot and one network request per IN-list element.
+func validateGlobalIndexLookupArgs(
+	relation string,
+	indexID, incarnation uint64,
+	keyTuples [][]byte,
+	locatorCount uint8,
+	maxRows int,
+	maxBytes int64,
+	visit func(locator []byte) error,
+) error {
+	if relation == "" || indexID == 0 || incarnation == 0 ||
+		len(keyTuples) == 0 ||
+		locatorCount == 0 || locatorCount > 8 ||
+		maxRows < -1 || maxBytes < -1 || visit == nil {
+		return ErrGlobalIndexRelation
+	}
+	for i := range keyTuples {
+		if len(keyTuples[i]) == 0 || keyTuples[i][0] == 0 ||
+			i != 0 && bytes.Compare(keyTuples[i-1], keyTuples[i]) >= 0 {
+			return ErrGlobalIndexRelation
+		}
+	}
+	return nil
+}
+
+func (core *database) validateGlobalIndexRelationLocked(
+	relation string,
+	indexID, incarnation uint64,
+	keyTuples [][]byte,
+	locatorCount uint8,
+	unique bool,
+	requireReplicated bool,
+) (*table, bool, error) {
+	if core.closed {
+		return nil, false, sqldriver.ErrBadConn
+	}
+	table := core.tables.get(relation)
+	if table == nil {
+		return nil, false, fmt.Errorf("%w: %q", ErrTableNotFound, relation)
+	}
+	if table.schema != nil || len(table.meta.Indexes) != 0 {
+		return nil, false, fmt.Errorf(
+			"%w: relation %q must be schemaless and locally unindexed",
+			ErrGlobalIndexRelation, relation,
+		)
+	}
+	replicatedRelation, replicated := core.catalog.ReplicatedShardStore.globalIndexRelation(relation)
+	if (requireReplicated && !replicated) || (replicated && replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex) {
+		return nil, false, fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
+	}
+	if replicated && (replicatedRelation.IndexID != indexID ||
+		replicatedRelation.Incarnation != incarnation ||
+		replicatedRelation.LocatorCount != locatorCount ||
+		replicatedRelation.Unique != unique) {
+		return nil, false, fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
+	}
+	if !requireReplicated && table.collection == nil {
+		return table, replicated, nil
+	}
+	limits, limitsErr := table.mutationLimits()
+	if limitsErr != nil {
+		return nil, false, limitsErr
+	}
+	for i := range keyTuples {
+		if len(keyTuples[i]) > limits.MaxKeyBytes {
+			return nil, false, durable.ErrKeyTooLarge
+		}
+	}
+	return table, replicated, nil
+}
+
 func (s *Session) LookupGlobalIndexKeys(
 	ctx context.Context,
 	relation string,
@@ -233,70 +303,22 @@ func (s *Session) LookupGlobalIndexKeys(
 	if s.state != SessionIdle {
 		return ErrTransactionActive
 	}
-	if relation == "" || indexID == 0 || incarnation == 0 ||
-		len(keyTuples) == 0 ||
-		locatorCount == 0 || locatorCount > 8 ||
-		maxRows < -1 || maxBytes < -1 || visit == nil {
-		return ErrGlobalIndexRelation
-	}
-	for i := range keyTuples {
-		if len(keyTuples[i]) == 0 || keyTuples[i][0] == 0 ||
-			i != 0 && bytes.Compare(keyTuples[i-1], keyTuples[i]) >= 0 {
-			return ErrGlobalIndexRelation
-		}
+	if err := validateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
+		return err
 	}
 
 	core := s.conn.db
 	if err := rlockContext(ctx, &core.mu); err != nil {
 		return err
 	}
-	table := core.tables.get(relation)
-	if core.closed {
+	table, replicated, vErr := core.validateGlobalIndexRelationLocked(relation, indexID, incarnation, keyTuples, locatorCount, unique, false)
+	if vErr != nil {
 		core.mu.RUnlock()
-		return sqldriver.ErrBadConn
+		return vErr
 	}
-	if table == nil {
-		core.mu.RUnlock()
-		return fmt.Errorf("%w: %q", ErrTableNotFound, relation)
-	}
-	if table.schema != nil || len(table.meta.Indexes) != 0 {
-		core.mu.RUnlock()
-		return fmt.Errorf(
-			"%w: relation %q must be schemaless and locally unindexed",
-			ErrGlobalIndexRelation, relation,
-		)
-	}
-	replicatedRelation, replicated := core.catalog.ReplicatedShardStore.globalIndexRelation(relation)
-	if replicated && replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex {
-		core.mu.RUnlock()
-		return fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
-	}
-	if replicated && (replicatedRelation.IndexID != indexID ||
-		replicatedRelation.Incarnation != incarnation ||
-		replicatedRelation.LocatorCount != locatorCount ||
-		replicatedRelation.Unique != unique) {
-		core.mu.RUnlock()
-		return fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
-	}
-	// A freshly provisioned physical index relation has no durable table
-	// until its first claim is written. Under the shard-level read fence this is
-	// an exact empty answer: a concurrent first writer cannot publish until the
-	// fence is released. There is no marker to validate yet, but there is also
-	// no data an older incarnation could expose.
 	if table.collection == nil {
 		core.mu.RUnlock()
 		return nil
-	}
-	limits, limitsErr := table.mutationLimits()
-	if limitsErr != nil {
-		core.mu.RUnlock()
-		return limitsErr
-	}
-	for i := range keyTuples {
-		if len(keyTuples[i]) > limits.MaxKeyBytes {
-			core.mu.RUnlock()
-			return durable.ErrKeyTooLarge
-		}
 	}
 	snapshot, snapshotErr := table.collection.Snapshot()
 	core.mu.RUnlock()
@@ -351,60 +373,18 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
-	if relation == "" || indexID == 0 || incarnation == 0 ||
-		len(keyTuples) == 0 ||
-		locatorCount == 0 || locatorCount > 8 ||
-		maxRows < -1 || maxBytes < -1 || visit == nil {
-		return ErrGlobalIndexRelation
-	}
-	for i := range keyTuples {
-		if len(keyTuples[i]) == 0 || keyTuples[i][0] == 0 ||
-			i != 0 && bytes.Compare(keyTuples[i-1], keyTuples[i]) >= 0 {
-			return ErrGlobalIndexRelation
-		}
+	if err := validateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
+		return err
 	}
 
 	core := reader.conn.db
 	if err := rlockContext(ctx, &core.mu); err != nil {
 		return err
 	}
-	if core.closed {
-		core.mu.RUnlock()
-		return sqldriver.ErrBadConn
-	}
-	table := core.tables.get(relation)
-	if table == nil {
-		core.mu.RUnlock()
-		return fmt.Errorf("%w: %q", ErrTableNotFound, relation)
-	}
-	if table.schema != nil || len(table.meta.Indexes) != 0 {
-		core.mu.RUnlock()
-		return fmt.Errorf(
-			"%w: relation %q must be schemaless and locally unindexed",
-			ErrGlobalIndexRelation, relation,
-		)
-	}
-	replicatedRelation, replicated := core.catalog.ReplicatedShardStore.globalIndexRelation(relation)
-	if !replicated || replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex {
-		core.mu.RUnlock()
-		return fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
-	}
-	if replicatedRelation.IndexID != indexID ||
-		replicatedRelation.Incarnation != incarnation ||
-		replicatedRelation.LocatorCount != locatorCount ||
-		replicatedRelation.Unique != unique {
-		core.mu.RUnlock()
-		return fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
-	}
-	limits, limitsErr := table.mutationLimits()
+	_, _, vErr := core.validateGlobalIndexRelationLocked(relation, indexID, incarnation, keyTuples, locatorCount, unique, true)
 	core.mu.RUnlock()
-	if limitsErr != nil {
-		return limitsErr
-	}
-	for i := range keyTuples {
-		if len(keyTuples[i]) > limits.MaxKeyBytes {
-			return durable.ErrKeyTooLarge
-		}
+	if vErr != nil {
+		return vErr
 	}
 	state := reader.conn.tx.tables.get(relation)
 	if state == nil || state.snapshot == nil {

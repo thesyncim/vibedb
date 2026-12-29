@@ -14,34 +14,8 @@ import (
 func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, finalSeal bool) error {
 	if pb.wb.Rows == 0 {
 		if finalSeal {
-			if len(pb.pendingBlocks) > 0 {
-				tbl := w.db.tables.get(pb.tableName)
-				if tbl == nil {
-					return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
-				}
-				if tbl.collection == nil {
-					if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
-						return err
-					}
-					tbl = w.db.tables.get(pb.tableName)
-					pb.table = tbl
-				}
-				var err error
-				if pb.flushedToDisk {
-					err = tbl.collection.AppendColumnarWideBlocks(pb.pendingBlocks)
-				} else {
-					err = tbl.collection.PutColumnarWideBlocks(pb.pendingBlocks)
-				}
-				if err != nil {
-					return err
-				}
-				if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictSpans) > 0 {
-					tbl.conflicts.recordBinary(pb)
-				}
-				pb.resetPendingConflictKeys()
-				pb.pendingBlocks = nil
-				pb.pendingBytes = 0
-				pb.flushedToDisk = true
+			if err := w.commitPartitionPendingLocked(pb); err != nil {
+				return err
 			}
 			if pb.needsSeal && pb.table != nil && pb.table.collection != nil {
 				if _, err := pb.table.collection.SealWideColumnar(w.clusterByCols, w.skipTextCols); err != nil {
@@ -93,26 +67,13 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 		pb.pendingBytes += prepared.ApproxBytes()
 		pb.flushCount++
 
-		commitNow := finalSeal || pb.pendingBytes >= widePendingFlushBytes
-		if commitNow {
-			if pb.flushedToDisk {
-				err = tbl.collection.AppendColumnarWideBlocks(pb.pendingBlocks)
-			} else {
-				err = tbl.collection.PutColumnarWideBlocks(pb.pendingBlocks)
-			}
-			if err != nil {
+		if finalSeal || pb.pendingBytes >= widePendingFlushBytes {
+			if err := w.commitPartitionPendingLocked(pb); err != nil {
 				return err
 			}
-			if !tbl.conflicts.recordWriteIfNoActive() {
-				if len(pb.pendingConflictSpans) > 0 {
-					tbl.conflicts.recordBinary(pb)
-				}
+			if len(keys) > 0 && !tbl.conflicts.recordWriteIfNoActive() {
 				tbl.conflicts.recordBinary(rawBinaryKeys(keys))
 			}
-			pb.resetPendingConflictKeys()
-			pb.pendingBlocks = nil
-			pb.pendingBytes = 0
-			pb.flushedToDisk = true
 		} else if !tbl.conflicts.recordWriteIfNoActive() {
 			for _, k := range keys {
 				pb.appendPendingConflictKey(k)

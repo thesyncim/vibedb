@@ -72,61 +72,46 @@ func (t *tx) stageCreateView(
 		return nil, sqldriver.ErrBadConn
 	}
 	effTables := t.effectiveTablesLocked()
+	var oldMeta *viewMeta
+	replacing := false
 	if definition.OrReplace {
 		if tbl, exists := effTables.find(name); exists {
 			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, tbl)
 		}
-		oldMeta, replacing := t.views.find(name)
-		if !replacing {
-			if err := checkCatalogViewCount(t.views.len() + 1); err != nil {
-				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
+		oldMeta, replacing = t.views.find(name)
+	} else {
+		if _, exists := effTables.find(name); exists {
+			return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
+		}
+		if _, exists := t.views.find(name); exists {
+			if definition.IfNotExists {
+				return result{}, nil
 			}
+			return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 		}
-		meta, err := buildViewMeta(ctx, t.conn.exec.Options.Cancel, name, definition.QuerySQL, definition.Columns, t.views, effTables, definition.QueryPos)
-		if err != nil {
-			return nil, err
+		if _, exists := t.effectivePropertyGraphsLocked().find(name); exists {
+			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
 		}
-		var updatedDependents []namedMetaEntry[*viewMeta]
-		if replacing {
-			updatedDependents, err = revalidateShadowDependentViews(ctx, t.conn.exec.Options.Cancel, name, meta, t.views, effTables)
-			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
-				return nil, err
+	}
+	if !replacing {
+		if err := checkCatalogViewCount(t.views.len() + 1); err != nil {
+			prefix := "CREATE VIEW"
+			if definition.OrReplace {
+				prefix = "CREATE OR REPLACE VIEW"
 			}
+			return nil, fmt.Errorf("vibedb: %s %q: %w", prefix, name, err)
 		}
-		if err := t.prepareSavepointsForDDL(); err != nil {
-			return nil, err
-		}
-		ddl := t.ensureDDLState()
-		t.ensureViewsClonedLocked()
-		t.recordBaseViewLocked(name)
-		t.views.set(name, meta)
-		ddl.markViewCreated(name)
-		for _, dep := range updatedDependents {
-			t.recordBaseViewLocked(dep.name)
-			t.views.set(dep.name, dep.val)
-			ddl.markViewCreated(dep.name)
-		}
-		ddl.opCount++
-		return result{}, nil
-	}
-	if _, exists := effTables.find(name); exists {
-		return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
-	}
-	if _, exists := t.views.find(name); exists {
-		if definition.IfNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
-	}
-	if _, exists := t.effectivePropertyGraphsLocked().find(name); exists {
-		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
-	}
-	if err := checkCatalogViewCount(t.views.len() + 1); err != nil {
-		return nil, fmt.Errorf("vibedb: CREATE VIEW %q: %w", name, err)
 	}
 	meta, err := buildViewMeta(ctx, t.conn.exec.Options.Cancel, name, definition.QuerySQL, definition.Columns, t.views, effTables, definition.QueryPos)
 	if err != nil {
 		return nil, err
+	}
+	var updatedDependents []namedMetaEntry[*viewMeta]
+	if replacing {
+		updatedDependents, err = revalidateShadowDependentViews(ctx, t.conn.exec.Options.Cancel, name, meta, t.views, effTables)
+		if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
+			return nil, err
+		}
 	}
 	if err := t.prepareSavepointsForDDL(); err != nil {
 		return nil, err
@@ -136,6 +121,11 @@ func (t *tx) stageCreateView(
 	t.recordBaseViewLocked(name)
 	t.views.set(name, meta)
 	ddl.markViewCreated(name)
+	for _, dep := range updatedDependents {
+		t.recordBaseViewLocked(dep.name)
+		t.views.set(dep.name, dep.val)
+		ddl.markViewCreated(dep.name)
+	}
 	ddl.opCount++
 	return result{}, nil
 }

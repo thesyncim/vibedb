@@ -73,21 +73,19 @@ func (w *txSpillSet) acquireDataBuf(need int) {
 	w.dbuf = *w.dbufHolder
 }
 
-func (w *txSpillSet) ensureDataBufCap(need int) {
-	if need <= cap(w.dbuf) {
+func ensureSpillBufCap(buf *[]byte, holder **[]byte, need, maxCap int) {
+	if need <= cap(*buf) {
 		return
 	}
-	size := cap(w.dbuf) * 2
-	if size < need {
-		size = need
-	}
-	if size > txSpillDataBuffer {
-		size = txSpillDataBuffer
-	}
-	grown := make([]byte, len(w.dbuf), size)
-	copy(grown, w.dbuf)
-	w.dbuf = grown
-	*w.dbufHolder = grown
+	size := min(max(cap(*buf)*2, need), maxCap)
+	grown := make([]byte, len(*buf), size)
+	copy(grown, *buf)
+	*buf = grown
+	**holder = grown
+}
+
+func (w *txSpillSet) ensureDataBufCap(need int) {
+	ensureSpillBufCap(&w.dbuf, &w.dbufHolder, need, txSpillDataBuffer)
 }
 
 func (w *txSpillSet) acquireEntryBuf() {
@@ -96,20 +94,7 @@ func (w *txSpillSet) acquireEntryBuf() {
 }
 
 func (w *txSpillSet) ensureEntryBufCap(need int) {
-	if need <= cap(w.ebuf) {
-		return
-	}
-	size := cap(w.ebuf) * 2
-	if size < need {
-		size = need
-	}
-	if size > txSpillEntryBuffer {
-		size = txSpillEntryBuffer
-	}
-	grown := make([]byte, len(w.ebuf), size)
-	copy(grown, w.ebuf)
-	w.ebuf = grown
-	*w.ebufHolder = grown
+	ensureSpillBufCap(&w.ebuf, &w.ebufHolder, need, txSpillEntryBuffer)
 }
 
 func (w *txSpillSet) releaseBuffers() {

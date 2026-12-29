@@ -8,13 +8,8 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-type vrs1TopKI64 struct {
-	val int64
-	row int
-}
-
-type vrs1TopKF64 struct {
-	val float64
+type vrs1TopKItem[T cmp.Ordered] struct {
+	val T
 	row int
 }
 
@@ -120,18 +115,17 @@ func (r *vrs1Rows) topKWithDelta(
 	return h
 }
 
-func (r *vrs1Rows) topKInt64NoNull(vals []int64, lo, hi, k int, desc bool) []int {
-	h := r.heapI64[:0]
+func vrs1TopKNoNull[T cmp.Ordered](heap *[]vrs1TopKItem[T], rowList *[]int, vals []T, lo, hi, k int, desc bool) []int {
+	h := (*heap)[:0]
 	if cap(h) < k {
-		h = make([]vrs1TopKI64, 0, k)
+		h = make([]vrs1TopKItem[T], 0, k)
+	}
+	for row := lo; row < lo+k; row++ {
+		h = append(h, vrs1TopKItem[T]{val: vals[row], row: row})
 	}
 	if desc {
-		// Min-heap of largest K values; h[0] is smallest accepted threshold.
-		for row := lo; row < lo+k; row++ {
-			h = append(h, vrs1TopKI64{val: vals[row], row: row})
-		}
 		for i := k/2 - 1; i >= 0; i-- {
-			vrs1SiftDownI64Min(h, i)
+			vrs1SiftDown(h, i, true)
 		}
 		thresh := h[0].val
 		for row := lo + k; row < hi; row++ {
@@ -139,126 +133,19 @@ func (r *vrs1Rows) topKInt64NoNull(vals []int64, lo, hi, k int, desc bool) []int
 			if v <= thresh {
 				continue
 			}
-			h[0] = vrs1TopKI64{val: v, row: row}
-			vrs1SiftDownI64Min(h, 0)
+			h[0] = vrs1TopKItem[T]{val: v, row: row}
+			vrs1SiftDown(h, 0, true)
 			thresh = h[0].val
 		}
-		slices.SortFunc(h, func(a, b vrs1TopKI64) int {
-			if a.val != b.val {
-				return cmp.Compare(b.val, a.val)
-			}
-			return cmp.Compare(a.row, b.row)
-		})
-	} else {
-		// Max-heap of smallest K values; h[0] is largest accepted threshold.
-		for row := lo; row < lo+k; row++ {
-			h = append(h, vrs1TopKI64{val: vals[row], row: row})
-		}
-		for i := k/2 - 1; i >= 0; i-- {
-			vrs1SiftDownI64Max(h, i)
-		}
-		thresh := h[0].val
-		for row := lo + k; row < hi; row++ {
-			v := vals[row]
-			if v >= thresh {
-				continue
-			}
-			h[0] = vrs1TopKI64{val: v, row: row}
-			vrs1SiftDownI64Max(h, 0)
-			thresh = h[0].val
-		}
-		slices.SortFunc(h, func(a, b vrs1TopKI64) int {
-			if a.val != b.val {
-				return cmp.Compare(a.val, b.val)
-			}
-			return cmp.Compare(a.row, b.row)
-		})
-	}
-	r.heapI64 = h
-	rows := r.rowList[:0]
-	if cap(rows) < k {
-		rows = make([]int, k)
-	} else {
-		rows = rows[:k]
-	}
-	for i := range k {
-		rows[i] = h[i].row
-	}
-	return rows
-}
-
-func vrs1SiftDownI64Min(h []vrs1TopKI64, i int) {
-	n := len(h)
-	for {
-		l := 2*i + 1
-		if l >= n {
-			return
-		}
-		m := l
-		if r := l + 1; r < n && (h[r].val < h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row)) {
-			m = r
-		}
-		if h[i].val < h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row) {
-			return
-		}
-		h[i], h[m] = h[m], h[i]
-		i = m
-	}
-}
-
-func vrs1SiftDownI64Max(h []vrs1TopKI64, i int) {
-	n := len(h)
-	for {
-		l := 2*i + 1
-		if l >= n {
-			return
-		}
-		m := l
-		if r := l + 1; r < n && (h[r].val > h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row)) {
-			m = r
-		}
-		if h[i].val > h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row) {
-			return
-		}
-		h[i], h[m] = h[m], h[i]
-		i = m
-	}
-}
-
-func (r *vrs1Rows) topKFloat64NoNull(vals []float64, lo, hi, k int, desc bool) []int {
-	h := r.heapF64[:0]
-	if cap(h) < k {
-		h = make([]vrs1TopKF64, 0, k)
-	}
-	if desc {
-		for row := lo; row < lo+k; row++ {
-			h = append(h, vrs1TopKF64{val: vals[row], row: row})
-		}
-		for i := k/2 - 1; i >= 0; i-- {
-			vrs1SiftDownF64Min(h, i)
-		}
-		thresh := h[0].val
-		for row := lo + k; row < hi; row++ {
-			v := vals[row]
-			if v <= thresh {
-				continue
-			}
-			h[0] = vrs1TopKF64{val: v, row: row}
-			vrs1SiftDownF64Min(h, 0)
-			thresh = h[0].val
-		}
-		slices.SortFunc(h, func(a, b vrs1TopKF64) int {
+		slices.SortFunc(h, func(a, b vrs1TopKItem[T]) int {
 			if c := cmp.Compare(b.val, a.val); c != 0 {
 				return c
 			}
 			return cmp.Compare(a.row, b.row)
 		})
 	} else {
-		for row := lo; row < lo+k; row++ {
-			h = append(h, vrs1TopKF64{val: vals[row], row: row})
-		}
 		for i := k/2 - 1; i >= 0; i-- {
-			vrs1SiftDownF64Max(h, i)
+			vrs1SiftDown(h, i, false)
 		}
 		thresh := h[0].val
 		for row := lo + k; row < hi; row++ {
@@ -266,19 +153,19 @@ func (r *vrs1Rows) topKFloat64NoNull(vals []float64, lo, hi, k int, desc bool) [
 			if v >= thresh {
 				continue
 			}
-			h[0] = vrs1TopKF64{val: v, row: row}
-			vrs1SiftDownF64Max(h, 0)
+			h[0] = vrs1TopKItem[T]{val: v, row: row}
+			vrs1SiftDown(h, 0, false)
 			thresh = h[0].val
 		}
-		slices.SortFunc(h, func(a, b vrs1TopKF64) int {
+		slices.SortFunc(h, func(a, b vrs1TopKItem[T]) int {
 			if c := cmp.Compare(a.val, b.val); c != 0 {
 				return c
 			}
 			return cmp.Compare(a.row, b.row)
 		})
 	}
-	r.heapF64 = h
-	rows := r.rowList[:0]
+	*heap = h
+	rows := (*rowList)[:0]
 	if cap(rows) < k {
 		rows = make([]int, k)
 	} else {
@@ -287,10 +174,11 @@ func (r *vrs1Rows) topKFloat64NoNull(vals []float64, lo, hi, k int, desc bool) [
 	for i := range k {
 		rows[i] = h[i].row
 	}
+	*rowList = rows
 	return rows
 }
 
-func vrs1SiftDownF64Min(h []vrs1TopKF64, i int) {
+func vrs1SiftDown[T cmp.Ordered](h []vrs1TopKItem[T], i int, minHeap bool) {
 	n := len(h)
 	for {
 		l := 2*i + 1
@@ -298,10 +186,14 @@ func vrs1SiftDownF64Min(h []vrs1TopKF64, i int) {
 			return
 		}
 		m := l
-		if r := l + 1; r < n && (h[r].val < h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row)) {
-			m = r
+		if r := l + 1; r < n {
+			if (minHeap && (h[r].val < h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row))) ||
+				(!minHeap && (h[r].val > h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row))) {
+				m = r
+			}
 		}
-		if h[i].val < h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row) {
+		if (minHeap && (h[i].val < h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row))) ||
+			(!minHeap && (h[i].val > h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row))) {
 			return
 		}
 		h[i], h[m] = h[m], h[i]
@@ -309,23 +201,12 @@ func vrs1SiftDownF64Min(h []vrs1TopKF64, i int) {
 	}
 }
 
-func vrs1SiftDownF64Max(h []vrs1TopKF64, i int) {
-	n := len(h)
-	for {
-		l := 2*i + 1
-		if l >= n {
-			return
-		}
-		m := l
-		if r := l + 1; r < n && (h[r].val > h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row)) {
-			m = r
-		}
-		if h[i].val > h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row) {
-			return
-		}
-		h[i], h[m] = h[m], h[i]
-		i = m
-	}
+func (r *vrs1Rows) topKInt64NoNull(vals []int64, lo, hi, k int, desc bool) []int {
+	return vrs1TopKNoNull(&r.heapI64, &r.rowList, vals, lo, hi, k, desc)
+}
+
+func (r *vrs1Rows) topKFloat64NoNull(vals []float64, lo, hi, k int, desc bool) []int {
+	return vrs1TopKNoNull(&r.heapF64, &r.rowList, vals, lo, hi, k, desc)
 }
 
 func vrs1CompareOrderEntry(a, b vrs1OrderEntry, cb *vrs1ColBuf, desc, nullsFirst bool) int {

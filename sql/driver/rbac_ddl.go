@@ -343,6 +343,22 @@ func (c *conn) execGrant(ctx context.Context, s *sqlast.GrantStmt) error {
 	if s == nil {
 		return errors.New("vibedb: internal GRANT statement is nil")
 	}
+	return c.execACLLocked(ctx, s.IsRoleGrant, true, s.Roles, s.Objects, s.Grantees, uint8(s.Privileges))
+}
+
+func (c *conn) execRevoke(ctx context.Context, s *sqlast.RevokeStmt) error {
+	if s == nil {
+		return errors.New("vibedb: internal REVOKE statement is nil")
+	}
+	return c.execACLLocked(ctx, s.IsRoleRevoke, false, s.Roles, s.Objects, s.Grantees, uint8(s.Privileges))
+}
+
+func (c *conn) execACLLocked(
+	ctx context.Context,
+	isRole, isGrant bool,
+	roles, objects, grantees []string,
+	mask uint8,
+) error {
 	if err := lockContext(ctx, &c.db.mu); err != nil {
 		return err
 	}
@@ -351,10 +367,10 @@ func (c *conn) execGrant(ctx context.Context, s *sqlast.GrantStmt) error {
 	if c.db.closed {
 		return sqldriver.ErrBadConn
 	}
-	if s.IsRoleGrant {
-		return c.execGrantRolesLocked(s)
+	if isRole {
+		return c.execRoleMembershipMutationLocked(isGrant, roles, grantees)
 	}
-	return c.execGrantPrivilegesLocked(s)
+	return c.execPrivilegeMutationLocked(isGrant, objects, grantees, mask)
 }
 
 type savedRoleInRoles struct {
@@ -398,54 +414,11 @@ func (d *database) validatePrivilegeTargetsLocked(objects, grantees []string) er
 	return nil
 }
 
-func (c *conn) execGrantRolesLocked(s *sqlast.GrantStmt) error {
-	if err := c.db.validateRoleMembershipArgsLocked(s.Roles, s.Grantees); err != nil {
-		return err
-	}
-	// Check cycles before mutating.
-	// GRANT parent TO grantee adds edge grantee -> parent.
-	// This forms a cycle iff parent == grantee OR parent already has ancestor grantee.
-	for _, parent := range s.Roles {
-		for _, grantee := range s.Grantees {
-			if parent == grantee {
-				return fmt.Errorf("%w: role %q cannot be a member of itself", ErrRoleCycle, grantee)
-			}
-			if roleHasAncestor(c.db.catalog.Roles, parent, grantee) {
-				return fmt.Errorf("%w: role %q is already a member of %q", ErrRoleCycle, parent, grantee)
-			}
-		}
-	}
-	saved := make([]savedRoleInRoles, 0, len(s.Grantees))
-	var savedSeen bytemap.Set
-	savedSeen.Reserve(len(s.Grantees))
-	changed := false
-	for _, grantee := range s.Grantees {
-		meta := c.db.catalog.Roles.get(grantee)
-		if savedSeen.AddString(grantee) {
-			saved = append(saved, savedRoleInRoles{role: grantee, prev: slices.Clone(meta.InRoles)})
-		}
-		for _, parent := range s.Roles {
-			if !slices.Contains(meta.InRoles, parent) {
-				meta.InRoles = append(meta.InRoles, strings.Clone(parent))
-				changed = true
-			}
-		}
-		slices.Sort(meta.InRoles)
-	}
-	if !changed {
-		return nil
-	}
-	// Verify no multi-edge cycle was introduced within a single multi-role GRANT statement.
-	for _, grantee := range s.Grantees {
-		if roleHasAncestor(c.db.catalog.Roles, grantee, grantee) {
-			c.db.restoreRoleInRolesLocked(saved)
-			return fmt.Errorf("%w: role membership cycle detected for %q", ErrRoleCycle, grantee)
-		}
-	}
+func (c *conn) finalizeRBACPersistLocked(rollback func()) error {
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {
 		if !published {
-			c.db.restoreRoleInRolesLocked(saved)
+			rollback()
 		} else {
 			c.db.publishRBACSnapshotLocked()
 		}
@@ -455,148 +428,111 @@ func (c *conn) execGrantRolesLocked(s *sqlast.GrantStmt) error {
 	return nil
 }
 
-func (c *conn) execGrantPrivilegesLocked(s *sqlast.GrantStmt) error {
-	if err := c.db.validatePrivilegeTargetsLocked(s.Objects, s.Grantees); err != nil {
+func (c *conn) execRoleMembershipMutationLocked(isGrant bool, parents, grantees []string) error {
+	if err := c.db.validateRoleMembershipArgsLocked(parents, grantees); err != nil {
 		return err
 	}
-	savedGrants := cloneCatalogGrants(c.db.catalog.Grants)
-	if c.db.catalog.Grants == nil {
-		c.db.catalog.Grants = newNameTable[*nameTable[uint8]](0)
-	}
-	changed := false
-	addMask := uint8(s.Privileges)
-	for _, grantee := range s.Grantees {
-		gKey := strings.Clone(grantee)
-		tablePrivs := c.db.catalog.Grants.get(gKey)
-		if tablePrivs == nil {
-			tablePrivs = newNameTable[uint8](0)
-			c.db.catalog.Grants.set(gKey, tablePrivs)
-		}
-		for _, obj := range s.Objects {
-			oKey := strings.Clone(obj)
-			prev := tablePrivs.get(oKey)
-			next := prev | addMask
-			if next != prev {
-				tablePrivs.set(oKey, next)
-				changed = true
+	if isGrant {
+		// Check cycles before mutating.
+		// GRANT parent TO grantee adds edge grantee -> parent.
+		// This forms a cycle iff parent == grantee OR parent already has ancestor grantee.
+		for _, parent := range parents {
+			for _, grantee := range grantees {
+				if parent == grantee {
+					return fmt.Errorf("%w: role %q cannot be a member of itself", ErrRoleCycle, grantee)
+				}
+				if roleHasAncestor(c.db.catalog.Roles, parent, grantee) {
+					return fmt.Errorf("%w: role %q is already a member of %q", ErrRoleCycle, parent, grantee)
+				}
 			}
 		}
 	}
-	if !changed {
-		return nil
-	}
-	published, err := c.db.persistCatalogLocked()
-	if err != nil {
-		if !published {
-			c.db.catalog.Grants = savedGrants
-		} else {
-			c.db.publishRBACSnapshotLocked()
-		}
-		return err
-	}
-	c.db.publishRBACSnapshotLocked()
-	return nil
-}
-
-func (c *conn) execRevoke(ctx context.Context, s *sqlast.RevokeStmt) error {
-	if s == nil {
-		return errors.New("vibedb: internal REVOKE statement is nil")
-	}
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return err
-	}
-	defer c.db.mu.Unlock()
-
-	if c.db.closed {
-		return sqldriver.ErrBadConn
-	}
-	if s.IsRoleRevoke {
-		return c.execRevokeRolesLocked(s)
-	}
-	return c.execRevokePrivilegesLocked(s)
-}
-
-func (c *conn) execRevokeRolesLocked(s *sqlast.RevokeStmt) error {
-	if err := c.db.validateRoleMembershipArgsLocked(s.Roles, s.Grantees); err != nil {
-		return err
-	}
-	saved := make([]savedRoleInRoles, 0, len(s.Grantees))
+	saved := make([]savedRoleInRoles, 0, len(grantees))
 	var savedSeen bytemap.Set
-	savedSeen.Reserve(len(s.Grantees))
+	savedSeen.Reserve(len(grantees))
 	changed := false
-	for _, grantee := range s.Grantees {
+	for _, grantee := range grantees {
 		meta := c.db.catalog.Roles.get(grantee)
 		if savedSeen.AddString(grantee) {
 			saved = append(saved, savedRoleInRoles{role: grantee, prev: slices.Clone(meta.InRoles)})
 		}
-		for _, parent := range s.Roles {
-			if idx := slices.Index(meta.InRoles, parent); idx >= 0 {
+		for _, parent := range parents {
+			if isGrant {
+				if !slices.Contains(meta.InRoles, parent) {
+					meta.InRoles = append(meta.InRoles, strings.Clone(parent))
+					changed = true
+				}
+			} else if idx := slices.Index(meta.InRoles, parent); idx >= 0 {
 				meta.InRoles = slices.Delete(meta.InRoles, idx, idx+1)
 				changed = true
 			}
 		}
+		if isGrant {
+			slices.Sort(meta.InRoles)
+		}
 	}
 	if !changed {
 		return nil
 	}
-	published, err := c.db.persistCatalogLocked()
-	if err != nil {
-		if !published {
-			c.db.restoreRoleInRolesLocked(saved)
-		} else {
-			c.db.publishRBACSnapshotLocked()
+	if isGrant {
+		// Verify no multi-edge cycle was introduced within a single multi-role GRANT statement.
+		for _, grantee := range grantees {
+			if roleHasAncestor(c.db.catalog.Roles, grantee, grantee) {
+				c.db.restoreRoleInRolesLocked(saved)
+				return fmt.Errorf("%w: role membership cycle detected for %q", ErrRoleCycle, grantee)
+			}
 		}
-		return err
 	}
-	c.db.publishRBACSnapshotLocked()
-	return nil
+	return c.finalizeRBACPersistLocked(func() { c.db.restoreRoleInRolesLocked(saved) })
 }
 
-func (c *conn) execRevokePrivilegesLocked(s *sqlast.RevokeStmt) error {
-	if err := c.db.validatePrivilegeTargetsLocked(s.Objects, s.Grantees); err != nil {
+func (c *conn) execPrivilegeMutationLocked(isGrant bool, objects, grantees []string, mask uint8) error {
+	if err := c.db.validatePrivilegeTargetsLocked(objects, grantees); err != nil {
 		return err
 	}
 	savedGrants := cloneCatalogGrants(c.db.catalog.Grants)
+	if isGrant && c.db.catalog.Grants == nil {
+		c.db.catalog.Grants = newNameTable[*nameTable[uint8]](0)
+	}
 	changed := false
-	clearMask := uint8(s.Privileges)
-	for _, grantee := range s.Grantees {
+	for _, grantee := range grantees {
 		tablePrivs := c.db.catalog.Grants.get(grantee)
-		if tablePrivs.len() == 0 {
+		if isGrant && tablePrivs == nil {
+			tablePrivs = newNameTable[uint8](0)
+			c.db.catalog.Grants.set(strings.Clone(grantee), tablePrivs)
+		} else if !isGrant && tablePrivs.len() == 0 {
 			continue
 		}
-		for _, obj := range s.Objects {
-			prev, ok := tablePrivs.find(obj)
-			if !ok {
-				continue
-			}
-			next := prev &^ clearMask
-			if next != prev {
-				changed = true
-				if next == 0 {
-					tablePrivs.remove(obj)
-				} else {
-					tablePrivs.set(obj, next)
+		for _, obj := range objects {
+			if isGrant {
+				prev := tablePrivs.get(obj)
+				if next := prev | mask; next != prev {
+					tablePrivs.set(strings.Clone(obj), next)
+					changed = true
+				}
+			} else {
+				prev, ok := tablePrivs.find(obj)
+				if !ok {
+					continue
+				}
+				if next := prev &^ mask; next != prev {
+					changed = true
+					if next == 0 {
+						tablePrivs.remove(obj)
+					} else {
+						tablePrivs.set(obj, next)
+					}
 				}
 			}
 		}
-		if tablePrivs.len() == 0 {
+		if !isGrant && tablePrivs.len() == 0 {
 			c.db.catalog.Grants.remove(grantee)
 		}
 	}
 	if !changed {
 		return nil
 	}
-	published, err := c.db.persistCatalogLocked()
-	if err != nil {
-		if !published {
-			c.db.catalog.Grants = savedGrants
-		} else {
-			c.db.publishRBACSnapshotLocked()
-		}
-		return err
-	}
-	c.db.publishRBACSnapshotLocked()
-	return nil
+	return c.finalizeRBACPersistLocked(func() { c.db.catalog.Grants = savedGrants })
 }
 
 func (d *database) relationExistsLocked(name string) bool {

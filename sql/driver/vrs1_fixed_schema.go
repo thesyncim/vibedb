@@ -13,16 +13,20 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
+func (s *stmt) vrs1QueryEligible() bool {
 	if s.query == nil || s.conn == nil || s.conn.db == nil || s.conn.pointRead != nil ||
 		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.clock.depth != 0 ||
 		s.mutationCTE || s.mutation != nil || s.explain || s.referencesGraph ||
 		s.tempOp || s.hasTempDep || s.portal != nil || s.outputProcedure() != nil ||
 		s.views != nil || s.conn.exec.Options.Graph != nil ||
 		(s.conn.db.wasmFuncs != nil && s.conn.db.wasmFuncs.Count() != 0) {
-		return nil, false, nil
+		return false
 	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
+	return s.tree != nil && s.tree.Kind == sqlast.KindSelect && s.tree.Select != nil
+}
+
+func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
+	if !s.vrs1QueryEligible() ||
 		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
 		return nil, false, nil
 	}
@@ -425,8 +429,8 @@ type vrs1Rows struct {
 	lateNuls [][]bool
 
 	// Top-K reusable heaps.
-	heapI64   []vrs1TopKI64
-	heapF64   []vrs1TopKF64
+	heapI64   []vrs1TopKItem[int64]
+	heapF64   []vrs1TopKItem[float64]
 	orderHeap []vrs1OrderEntry
 
 	// IN-list reusable slices.

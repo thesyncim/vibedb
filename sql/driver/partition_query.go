@@ -71,6 +71,33 @@ func buildPartitionOverlaySource(pinned []partitionOverlayPart, baseIdx int) que
 	return query.FromFileOverlay(pinned[baseIdx].snap, &holder)
 }
 
+func buildPartitionQuerySource(pinned []partitionOverlayPart, hasColumnar bool) query.Source {
+	if len(pinned) == 0 {
+		return query.FromSnapshot(store.Snapshot{})
+	}
+	if len(pinned) == 1 {
+		if pinned[0].tbl.isColumnar() {
+			return query.FromFileColumnar(pinned[0].snap, pinned[0].tbl.columnarSchema)
+		}
+		return query.FromFile(pinned[0].snap)
+	}
+	if !hasColumnar {
+		return buildPartitionOverlaySource(pinned, 0)
+	}
+	for i := range pinned {
+		if !pinned[i].tbl.isColumnar() {
+			// Mixed row + columnar partitions: use the first row partition as the
+			// FromFileOverlay base without allocating any transient store.Table.
+			return buildPartitionOverlaySource(pinned, i)
+		}
+	}
+	snaps := make([]*durable.Snapshot, len(pinned))
+	for i := range pinned {
+		snaps[i] = pinned[i].snap
+	}
+	return query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema)
+}
+
 func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []any) (*rows, error) {
 	pm := parent.meta.Partitioning
 	var where *sqlast.Expr
@@ -118,37 +145,7 @@ func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []a
 		return s.conn.resetRows(s, cursor, nil), nil
 	}
 
-	var source query.Source
-	if len(pinned) == 1 {
-		if pinned[0].tbl.isColumnar() {
-			source = query.FromFileColumnar(pinned[0].snap, pinned[0].tbl.columnarSchema)
-		} else {
-			source = query.FromFile(pinned[0].snap)
-		}
-	} else if !hasColumnar {
-		source = buildPartitionOverlaySource(pinned, 0)
-	} else {
-		baseIdx := -1
-		for i := range pinned {
-			if !pinned[i].tbl.isColumnar() {
-				baseIdx = i
-				break
-			}
-		}
-		if baseIdx < 0 {
-			snaps := make([]*durable.Snapshot, len(pinned))
-			for i := range pinned {
-				snaps[i] = pinned[i].snap
-			}
-			source = query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema)
-		} else {
-			// Mixed row + columnar partitions (e.g., manual ATTACH PARTITION):
-			// use the first row partition as the FromFileOverlay base without
-			// allocating any transient store.Table.
-			source = buildPartitionOverlaySource(pinned, baseIdx)
-		}
-	}
-
+	source := buildPartitionQuerySource(pinned, hasColumnar)
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 	if err != nil {
 		return nil, err
@@ -281,33 +278,7 @@ func (c *conn) buildPartitionedTxSource(
 			}
 			pinned = append(pinned, partitionOverlayPart{tbl: st.incarnation, snap: st.snapshot})
 		}
-		if len(pinned) == 0 {
-			return true, query.FromSnapshot(store.Snapshot{}), nil
-		}
-		if len(pinned) == 1 {
-			if pinned[0].tbl.isColumnar() {
-				return true, query.FromFileColumnar(pinned[0].snap, pinned[0].tbl.columnarSchema), nil
-			}
-			return true, query.FromFile(pinned[0].snap), nil
-		}
-		if hasColumnar {
-			baseIdx := -1
-			for i := range pinned {
-				if !pinned[i].tbl.isColumnar() {
-					baseIdx = i
-					break
-				}
-			}
-			if baseIdx < 0 {
-				snaps := make([]*durable.Snapshot, len(pinned))
-				for i := range pinned {
-					snaps[i] = pinned[i].snap
-				}
-				return true, query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema), nil
-			}
-			return true, buildPartitionOverlaySource(pinned, baseIdx), nil
-		}
-		return true, buildPartitionOverlaySource(pinned, 0), nil
+		return true, buildPartitionQuerySource(pinned, hasColumnar), nil
 	}
 
 	// Merge live rows (snapshot minus shadowed/deleted keys plus uncommitted writes)
@@ -424,52 +395,82 @@ func (t *table) resolveTopLevelColumnIndex(p *sqlast.PathExpr) (int, bool) {
 	return idx, idx >= 0
 }
 
+func derefParamArg(op sqlast.Operand, args []any) (any, bool) {
+	if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+		return nil, false
+	}
+	switch v := args[op.Ordinal].(type) {
+	case *int64:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *int:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *int32:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *uint32:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *float64:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *float32:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *query.Number:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *string:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case *[]byte:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	default:
+		return args[op.Ordinal], true
+	}
+}
+
 func parseOperandInt64(op sqlast.Operand, args []any) (int64, bool) {
 	switch op.Kind {
 	case sqlast.OperandNumber:
 		v, err := strconv.ParseInt(strings.TrimSpace(op.Text), 10, 64)
 		return v, err == nil
 	case sqlast.OperandParam:
-		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+		raw, ok := derefParamArg(op, args)
+		if !ok {
 			return 0, false
 		}
-		switch v := args[op.Ordinal].(type) {
+		switch v := raw.(type) {
 		case int64:
 			return v, true
-		case *int64:
-			if v == nil {
-				return 0, false
-			}
-			return *v, true
 		case int:
 			return int64(v), true
-		case *int:
-			if v == nil {
-				return 0, false
-			}
-			return int64(*v), true
 		case int32:
 			return int64(v), true
-		case *int32:
-			if v == nil {
-				return 0, false
-			}
-			return int64(*v), true
 		case uint32:
 			return int64(v), true
-		case *uint32:
-			if v == nil {
-				return 0, false
-			}
-			return int64(*v), true
 		case query.Number:
 			n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
-			return n, err == nil
-		case *query.Number:
-			if v == nil {
-				return 0, false
-			}
-			n, err := strconv.ParseInt(strings.TrimSpace(string(*v)), 10, 64)
 			return n, err == nil
 		}
 	}
@@ -480,67 +481,28 @@ func parseOperandFloat64(op sqlast.Operand, args []any) (float64, bool) {
 	switch op.Kind {
 	case sqlast.OperandNumber:
 		f, err := strconv.ParseFloat(strings.TrimSpace(op.Text), 64)
-		if err != nil || math.IsNaN(f) {
-			return 0, false
-		}
-		return f, true
+		return f, err == nil && !math.IsNaN(f)
 	case sqlast.OperandParam:
-		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+		raw, ok := derefParamArg(op, args)
+		if !ok {
 			return 0, false
 		}
-		switch v := args[op.Ordinal].(type) {
+		switch v := raw.(type) {
 		case float64:
 			return v, !math.IsNaN(v)
-		case *float64:
-			if v == nil || math.IsNaN(*v) {
-				return 0, false
-			}
-			return *v, true
 		case float32:
 			f := float64(v)
 			return f, !math.IsNaN(f)
-		case *float32:
-			if v == nil {
-				return 0, false
-			}
-			f := float64(*v)
-			return f, !math.IsNaN(f)
 		case int64:
 			return float64(v), true
-		case *int64:
-			if v == nil {
-				return 0, false
-			}
-			return float64(*v), true
 		case int:
 			return float64(v), true
-		case *int:
-			if v == nil {
-				return 0, false
-			}
-			return float64(*v), true
 		case int32:
 			return float64(v), true
-		case *int32:
-			if v == nil {
-				return 0, false
-			}
-			return float64(*v), true
 		case uint32:
 			return float64(v), true
-		case *uint32:
-			if v == nil {
-				return 0, false
-			}
-			return float64(*v), true
 		case query.Number:
 			f, err := strconv.ParseFloat(strings.TrimSpace(string(v)), 64)
-			return f, err == nil && !math.IsNaN(f)
-		case *query.Number:
-			if v == nil {
-				return 0, false
-			}
-			f, err := strconv.ParseFloat(strings.TrimSpace(string(*v)), 64)
 			return f, err == nil && !math.IsNaN(f)
 		}
 	}
@@ -552,24 +514,15 @@ func parseOperandString(op sqlast.Operand, args []any) (string, bool) {
 	case sqlast.OperandString:
 		return op.Text, true
 	case sqlast.OperandParam:
-		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+		raw, ok := derefParamArg(op, args)
+		if !ok {
 			return "", false
 		}
-		switch v := args[op.Ordinal].(type) {
+		switch v := raw.(type) {
 		case string:
 			return v, true
-		case *string:
-			if v == nil {
-				return "", false
-			}
-			return *v, true
 		case []byte:
 			return string(v), true
-		case *[]byte:
-			if v == nil {
-				return "", false
-			}
-			return string(*v), true
 		}
 	}
 	return "", false

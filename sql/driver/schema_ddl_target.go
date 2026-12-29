@@ -541,115 +541,30 @@ func RewriteCheckColumnName(checkSQL, oldCol, newCol string) string {
 	}
 	var out strings.Builder
 	out.Grow(len(checkSQL))
-	n := len(checkSQL)
-	var prevNonSpace byte
-	for i := 0; i < n; {
-		c := checkSQL[i]
-		// Single-quoted string literal
-		if c == '\'' {
-			start := i
-			i++
-			for i < n {
-				if checkSQL[i] == '\'' {
-					i++
-					if i < n && checkSQL[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			out.WriteString(checkSQL[start:i])
-			prevNonSpace = '\''
-			continue
-		}
-		// Line comment
-		if c == '-' && i+1 < n && checkSQL[i+1] == '-' {
-			start := i
-			i += 2
-			for i < n && checkSQL[i] != '\n' {
-				i++
-			}
-			out.WriteString(checkSQL[start:i])
-			continue
-		}
-		// Block comment
-		if c == '/' && i+1 < n && checkSQL[i+1] == '*' {
-			start := i
-			i += 2
-			for i+1 < n && !(checkSQL[i] == '*' && checkSQL[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			} else {
-				i = n
-			}
-			out.WriteString(checkSQL[start:i])
-			continue
-		}
-		// Double-quoted identifier
-		if c == '"' {
-			start := i
-			i++
-			var unquoted strings.Builder
-			for i < n {
-				if checkSQL[i] == '"' {
-					i++
-					if i < n && checkSQL[i] == '"' {
-						unquoted.WriteByte('"')
-						i++
-						continue
-					}
-					break
-				}
-				unquoted.WriteByte(checkSQL[i])
-				i++
-			}
-			if prevNonSpace != '.' && unquoted.String() == oldCol {
+	scanCheckSQLTokens(checkSQL, &out, func(raw, ident string, quoted bool) bool {
+		if quoted {
+			if ident == oldCol {
 				out.WriteByte('"')
 				out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
 				out.WriteByte('"')
 			} else {
-				out.WriteString(checkSQL[start:i])
+				out.WriteString(raw)
 			}
-			prevNonSpace = '"'
-			continue
+			return true
 		}
-		// Unquoted identifier
-		if isSQLIdentStart(c) {
-			start := i
-			i++
-			for i < n && isSQLIdentPart(checkSQL[i]) {
-				i++
-			}
-			ident := checkSQL[start:i]
-			nextIdx := i
-			for nextIdx < n && (checkSQL[nextIdx] == ' ' || checkSQL[nextIdx] == '\t' || checkSQL[nextIdx] == '\n' || checkSQL[nextIdx] == '\r') {
-				nextIdx++
-			}
-			isFuncCall := nextIdx < n && checkSQL[nextIdx] == '('
-			if prevNonSpace != '.' && !isFuncCall && strings.EqualFold(ident, oldCol) {
-				if isPlainSQLIdent(newCol) {
-					out.WriteString(newCol)
-				} else {
-					out.WriteByte('"')
-					out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
-					out.WriteByte('"')
-				}
+		if strings.EqualFold(ident, oldCol) {
+			if isPlainSQLIdent(newCol) {
+				out.WriteString(newCol)
 			} else {
-				out.WriteString(ident)
+				out.WriteByte('"')
+				out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
+				out.WriteByte('"')
 			}
-			prevNonSpace = 'a'
-			continue
+		} else {
+			out.WriteString(raw)
 		}
-		out.WriteByte(c)
-		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
-			prevNonSpace = c
-		}
-		i++
-	}
+		return true
+	})
 	return out.String()
 }
 

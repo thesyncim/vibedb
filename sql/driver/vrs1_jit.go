@@ -468,32 +468,26 @@ func vrs1CompileFilterDAG(
 	return nodes, filterNode, true
 }
 
-func (vc *stmtVRS1Cache) compileAggJIT(p *exprjit.Program) (*exprjit.CompiledProgram, error) {
+func compileCachedJIT(slot **exprjit.CompiledProgram, fpSlot *uint64, p *exprjit.Program) (*exprjit.CompiledProgram, error) {
 	fp := p.Fingerprint()
-	if vc.jitAggProg != nil && vc.jitAggFP == fp {
-		return vc.jitAggProg, nil
+	if *slot != nil && *fpSlot == fp {
+		return *slot, nil
 	}
 	cp, err := getVRS1JITCache().Compile(p)
 	if err != nil {
 		return nil, err
 	}
-	vc.jitAggProg = cp
-	vc.jitAggFP = fp
+	*slot = cp
+	*fpSlot = fp
 	return cp, nil
 }
 
+func (vc *stmtVRS1Cache) compileAggJIT(p *exprjit.Program) (*exprjit.CompiledProgram, error) {
+	return compileCachedJIT(&vc.jitAggProg, &vc.jitAggFP, p)
+}
+
 func (vc *stmtVRS1Cache) compileFilterJIT(p *exprjit.Program) (*exprjit.CompiledProgram, error) {
-	fp := p.Fingerprint()
-	if vc.jitFilterProg != nil && vc.jitFilterFP == fp {
-		return vc.jitFilterProg, nil
-	}
-	cp, err := getVRS1JITCache().Compile(p)
-	if err != nil {
-		return nil, err
-	}
-	vc.jitFilterProg = cp
-	vc.jitFilterFP = fp
-	return cp, nil
+	return compileCachedJIT(&vc.jitFilterProg, &vc.jitFilterFP, p)
 }
 
 // tryExecVRS1FilterJIT evaluates eligible int64/float64 WHERE predicates via
