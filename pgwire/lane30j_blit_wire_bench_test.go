@@ -189,80 +189,6 @@ func TestLane30JWriteBinaryWritesCoalesced(t *testing.T) {
 	}
 }
 
-func TestLane30JTimestampCacheAndIPv4Parity(t *testing.T) {
-	var plan cwptColPlan
-	plan.reset()
-	micros := []int64{
-		0,
-		1,
-		500_000,
-		999_999,
-		1_000_000,
-		1_234_567,
-		-1,
-		-1_000_500,
-		789_012_345_000_000,
-		789_012_345_123_000,
-		789_012_345_123_456,
-	}
-	var got, want []byte
-	for _, m := range micros {
-		for _, withTZ := range []bool{false, true} {
-			got = appendPGMicrosTextCached(got[:0], &plan, m, withTZ)
-			want = appendPGMicrosTextRef(want[:0], m, withTZ)
-			if !bytes.Equal(got, want) {
-				t.Fatalf("micros=%d tz=%v: got %q want %q", m, withTZ, got[4:], want[4:])
-			}
-		}
-	}
-
-	ips := [][4]byte{{0, 0, 0, 0}, {10, 0, 1, 255}, {192, 168, 100, 7}}
-	wants := []string{"0.0.0.0", "10.0.1.255", "192.168.100.7"}
-	for i, ip := range ips {
-		out := appendIPv4Field(nil, ip, false, false)
-		if string(out[4:]) != wants[i] {
-			t.Fatalf("ip=%v: got %q want %q", ip, out[4:], wants[i])
-		}
-		outQ := appendIPv4Field(nil, ip, true, false)
-		if string(outQ[4:]) != `"`+wants[i]+`"` {
-			t.Fatalf("ip quoted=%v: got %q", ip, outQ[4:])
-		}
-		outJ := appendIPv4Field(nil, ip, true, true)
-		if outJ[4] != 1 || string(outJ[5:]) != `"`+wants[i]+`"` {
-			t.Fatalf("ip jsonb=%v: got %q", ip, outJ[4:])
-		}
-	}
-}
-
-func appendPGMicrosTextRef(dst []byte, pgMicros int64, withTZ bool) []byte {
-	unixMicros := pgMicros + pgEpochUnix*1_000_000
-	sec := unixMicros / 1_000_000
-	rem := unixMicros % 1_000_000
-	if rem < 0 {
-		rem += 1_000_000
-		sec--
-	}
-	days := sec / 86400
-	daySec := sec % 86400
-	if daySec < 0 {
-		daySec += 86400
-		days--
-	}
-	y, m, d := civilFromDays(days)
-	h := int(daySec / 3600)
-	mi := int((daySec % 3600) / 60)
-	se := int(daySec % 60)
-	at := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
-	dst = append(appendISODate(dst, y, m, d), ' ')
-	dst = appendISOTime(dst, h, mi, se, int(rem))
-	if withTZ {
-		dst = append(dst, "+00"...)
-	}
-	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-	return dst
-}
-
 func BenchmarkLane30JHotPaths(b *testing.B) {
 	const n = 1000
 	_, rawCols := buildBlitTestDataset(n, false)
@@ -287,27 +213,6 @@ func BenchmarkLane30JHotPaths(b *testing.B) {
 			dst, err = BlitBinaryDataRowsInto(dst[:0], rawCols[1:2], n)
 			if err != nil {
 				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("cwpt_ts_same_sec_1000", func(b *testing.B) {
-		var plan cwptColPlan
-		plan.reset()
-		b.ReportAllocs()
-		for b.Loop() {
-			dst = dst[:0]
-			for i := range n {
-				dst = appendPGMicrosTextCached(dst, &plan, 789_012_345_000_000+int64(i*100), true)
-			}
-		}
-	})
-	b.Run("cwpt_ipv4_1000", func(b *testing.B) {
-		ip := [4]byte{192, 168, 42, 123}
-		b.ReportAllocs()
-		for b.Loop() {
-			dst = dst[:0]
-			for range n {
-				dst = appendIPv4Field(dst, ip, false, false)
 			}
 		}
 	})

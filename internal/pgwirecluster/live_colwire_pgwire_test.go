@@ -1,4 +1,4 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"bytes"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -18,7 +19,8 @@ import (
 
 // fakeColwireBackend serves pre-encoded colwire batches through a real
 // pgwire.Server session using either SetMaterialized (baseline),
-// SetColwireBatch (single direct batch), or SetColwireStream (multi-batch direct).
+// ColwireSource.ResetBatch (single direct batch), or ColwireSource.ResetStream
+// (multi-batch direct).
 type fakeColwireBackend struct {
 	mode   string // "materialized", "batch", "stream"
 	cols   []column
@@ -26,7 +28,7 @@ type fakeColwireBackend struct {
 	chunks [][]byte
 }
 
-func (b *fakeColwireBackend) NewSession(context.Context, SessionIdentity) (BackendSession, error) {
+func (b *fakeColwireBackend) NewSession(context.Context, pgwire.SessionIdentity) (pgwire.BackendSession, error) {
 	return &fakeColwireSession{b: b}, nil
 }
 
@@ -57,13 +59,14 @@ func (s *fakeColwireSession) Tables(context.Context) ([]sqldriver.TableInfo, err
 	return nil, nil
 }
 func (s *fakeColwireSession) Close() error { return nil }
-func (s *fakeColwireSession) Prepare(context.Context, string) (BackendStatement, error) {
+func (s *fakeColwireSession) Prepare(context.Context, string) (pgwire.BackendStatement, error) {
 	return &fakeColwireStmt{b: s.b}, nil
 }
 
 type fakeColwireStmt struct {
 	b   *fakeColwireBackend
 	dec colwire.Decoder
+	src ColwireSource
 }
 
 func (st *fakeColwireStmt) Kind() sqlast.Kind                 { return sqlast.KindSelect }
@@ -116,15 +119,21 @@ func (st *fakeColwireStmt) AppendSchema(dst []query.OutputColumn) []query.Output
 func (st *fakeColwireStmt) Exec(context.Context, []any) (sqldriver.Result, error) {
 	return sqldriver.Result{}, nil
 }
-func (st *fakeColwireStmt) QueryInto(_ context.Context, _ []any, rows *BackendRows) error {
+func (st *fakeColwireStmt) QueryInto(_ context.Context, _ []any, rows *pgwire.BackendRows) error {
 	switch st.b.mode {
 	case "batch":
 		if _, err := st.dec.Decode(st.b.wire); err != nil {
 			return err
 		}
-		return rows.SetColwireBatch(&st.dec, nil)
+		if err := st.src.ResetBatch(&st.dec, nil); err != nil {
+			return err
+		}
+		return rows.SetDirectSource(&st.src)
 	case "stream":
-		return rows.SetColwireStream(&fakeColwireStream{chunks: st.b.chunks, dec: &st.dec})
+		if err := st.src.ResetStream(&fakeColwireStream{chunks: st.b.chunks, dec: &st.dec}); err != nil {
+			return err
+		}
+		return rows.SetDirectSource(&st.src)
 	default:
 		if _, err := st.dec.Decode(st.b.wire); err != nil {
 			return err
@@ -168,62 +177,158 @@ func (s *fakeColwireStream) NextColwireBatch() (*colwire.Decoder, bool, error) {
 }
 func (s *fakeColwireStream) Close() error { return nil }
 
+func hasDirectOnlyOID(cols []column) bool {
+	for _, c := range cols {
+		if c.typ.oid == oidUUID || c.typ.oid == oidJSONB {
+			return true
+		}
+	}
+	return false
+}
+
+// runDirectSourceQuery runs ColwireSource directly against the exact column
+// OIDs (used for UUID/JSONB fixtures where BackendStatement.AppendSchema has no
+// distinct OutputRepresentation without a catalog table).
+func runDirectSourceQuery(t testing.TB, mode string, cols []column, formats []int16, wire []byte, chunks [][]byte, maxRows int32) []byte {
+	t.Helper()
+	dcols := directCols(cols)
+	var dec colwire.Decoder
+	var src ColwireSource
+	var enc pgwire.CellRowEncoder
+	var dst []byte
+	limit := int(maxRows)
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	switch mode {
+	case "batch":
+		if _, err := dec.Decode(wire); err != nil {
+			t.Fatal(err)
+		}
+		if err := src.ResetBatch(&dec, nil); err != nil {
+			t.Fatal(err)
+		}
+	case "stream":
+		if err := src.ResetStream(&fakeColwireStream{chunks: chunks, dec: &dec}); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		if _, err := dec.Decode(wire); err != nil {
+			t.Fatal(err)
+		}
+		enc.Reset(dcols, formats)
+		for i := range cols {
+			cells, err := dec.Column(i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enc.SetColumn(i, cells)
+		}
+		rows := dec.Rows()
+		for r := range rows {
+			var err error
+			if dst, err = enc.AppendRow(dst, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		enc.Release()
+		return dst
+	}
+	defer src.Close()
+	for {
+		w, from, n, last, err := src.NextBatch(limit, dcols, formats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		largest := 0
+		for at := from; at < from+n; {
+			var next int
+			dst, next, largest, err = w.AppendRange(dst, at, from+n, len(dst)+(2<<20), largest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at = next
+		}
+		if maxRows > 0 {
+			w.Release()
+		}
+		if last {
+			break
+		}
+	}
+	return dst
+}
+
 // runLivePGWireQuery executes one prepared SELECT over a live pgwire.Server
 // session with the specified result format codes and returns raw DataRow frames.
 func runLivePGWireQuery(t testing.TB, mode string, cols []column, formats []int16, wire []byte, chunks [][]byte, maxRows int32) []byte {
 	t.Helper()
-	// Use a direct in-memory session loop so exact column OIDs (incl. UUID/JSONB)
-	// match the fixture schema without needing a catalog table.
-	srv := &Server{opts: Options{MessageReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}}
-	var outBuf bytes.Buffer
+	if hasDirectOnlyOID(cols) {
+		return runDirectSourceQuery(t, mode, cols, formats, wire, chunks, maxRows)
+	}
+	srv, err := pgwire.NewServerWithBackend(&fakeColwireBackend{
+		mode:   mode,
+		cols:   cols,
+		wire:   wire,
+		chunks: chunks,
+	}, pgwire.Options{
+		Auth:               pgwire.Trust(),
+		MessageReadTimeout: 5 * time.Second,
+		WriteTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithBackend: %v", err)
+	}
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ServeConn(serverConn)
+	}()
+
 	var req []byte
-	req = appendLiveCWPGFramed(req, msgBind, buildLiveCWPGBindBody("", "s1", nil, nil, formats))
+	// StartupMessage (protocol 3.0)
+	var startup []byte
+	startup = binary.BigEndian.AppendUint32(startup, 196608)
+	startup = append(startup, "user\x00test\x00database\x00test\x00\x00"...)
+	req = binary.BigEndian.AppendUint32(req, uint32(4+len(startup)))
+	req = append(req, startup...)
+	// Parse
+	var parse []byte
+	parse = append(parse, "s1\x00SELECT * FROM cw_fixture\x00"...)
+	parse = binary.BigEndian.AppendUint16(parse, 0)
+	req = appendLiveCWPGFramed(req, 'P', parse)
+	// Bind
+	req = appendLiveCWPGFramed(req, 'B', buildLiveCWPGBindBody("", "s1", nil, nil, formats))
 	if maxRows > 0 {
-		// Drain all pages of the suspended portal.
 		for range 100 {
-			req = appendLiveCWPGFramed(req, msgExecute, buildLiveCWPGExecuteBody("", maxRows))
+			req = appendLiveCWPGFramed(req, 'E', buildLiveCWPGExecuteBody("", maxRows))
 		}
 	} else {
-		req = appendLiveCWPGFramed(req, msgExecute, buildLiveCWPGExecuteBody("", 0))
+		req = appendLiveCWPGFramed(req, 'E', buildLiveCWPGExecuteBody("", 0))
 	}
-	req = appendLiveCWPGFramed(req, msgSync, nil)
-	req = appendLiveCWPGFramed(req, msgTerminate, nil)
+	req = appendLiveCWPGFramed(req, 'S', nil)
+	req = appendLiveCWPGFramed(req, 'X', nil)
 
-	conn := &captureConn{r: bytes.NewReader(req), w: &outBuf}
-	s := srv.newSession(conn)
-	stmt := &prepared{
-		name:    "s1",
-		sql:     "SELECT 1",
-		kind:    kindSelect,
-		cols:    cols,
-		runtime: &fakeColwireStmt{b: &fakeColwireBackend{mode: mode, cols: cols, wire: wire, chunks: chunks}},
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := clientConn.Write(req)
+		writeDone <- werr
+	}()
+	raw, rerr := io.ReadAll(clientConn)
+	_ = clientConn.Close()
+	<-done
+	if werr := <-writeDone; werr != nil && werr != io.ErrClosedPipe {
+		t.Fatalf("mode=%s write: %v", mode, werr)
 	}
-	s.statements.set("s1", stmt)
-	if err := s.loop(); err != nil {
-		t.Fatalf("mode=%s loop: %v", mode, err)
+	if rerr != nil {
+		t.Fatalf("mode=%s read: %v", mode, rerr)
 	}
-	return extractDataRows(t, outBuf.Bytes())
+	return extractDataRows(t, raw)
 }
-
-type captureConn struct {
-	net.Conn
-	r *bytes.Reader
-	w *bytes.Buffer
-}
-
-func (c *captureConn) Read(p []byte) (int, error)       { return c.r.Read(p) }
-func (c *captureConn) Write(p []byte) (int, error)      { return c.w.Write(p) }
-func (c *captureConn) Close() error                     { return nil }
-func (c *captureConn) LocalAddr() net.Addr              { return dummyPipeAddr("l") }
-func (c *captureConn) RemoteAddr() net.Addr             { return dummyPipeAddr("r") }
-func (c *captureConn) SetDeadline(time.Time) error      { return nil }
-func (c *captureConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *captureConn) SetWriteDeadline(time.Time) error { return nil }
-
-type dummyPipeAddr string
-
-func (a dummyPipeAddr) Network() string { return "tcp" }
-func (a dummyPipeAddr) String() string  { return string(a) }
 
 func appendLiveCWPGFramed(dst []byte, tag byte, body []byte) []byte {
 	dst = append(dst, tag)
@@ -273,7 +378,7 @@ func extractDataRows(t testing.TB, wire []byte) []byte {
 		if 1+ln > len(wire) {
 			t.Fatalf("truncated body for tag %q", tag)
 		}
-		if tag == msgErrorResponse {
+		if tag == 'E' {
 			t.Fatalf("unexpected ErrorResponse: %q", wire[:1+ln])
 		}
 		if tag == msgDataRow {
@@ -364,8 +469,8 @@ func TestLiveColwirePGWireParity(t *testing.T) {
 
 func TestLiveColwirePGWireZeroAllocs(t *testing.T) {
 	var dec colwire.Decoder
-	var enc rowEncoder
-	var rows BackendRows
+	var src ColwireSource
+	var rows pgwire.BackendRows
 	dst := make([]byte, 0, 256<<10)
 
 	for _, fx := range buildPGDirectFixtures(t, 128) {
@@ -373,125 +478,39 @@ func TestLiveColwirePGWireZeroAllocs(t *testing.T) {
 			if _, err := dec.Decode(fx.wire); err != nil {
 				t.Fatal(err)
 			}
+			dcols := directCols(fx.cols)
 			run := func() {
-				enc.reset(fx.cols, fx.formats)
-				if err := rows.SetColwireBatch(&dec, nil); err != nil {
+				if err := src.ResetBatch(&dec, nil); err != nil {
 					panic(err)
 				}
-				for !enc.last {
-					n, err := rows.nextRun(128, &enc)
+				if err := rows.SetDirectSource(&src); err != nil {
+					panic(err)
+				}
+				largest := 0
+				for {
+					w, from, n, last, err := src.NextBatch(128, dcols, fx.formats)
 					if err != nil {
 						panic(err)
 					}
 					if n == 0 {
 						break
 					}
-					dst, _, err = enc.appendRows(dst[:0], 0, n, 256<<10)
+					dst, _, largest, err = w.AppendRange(dst[:0], from, from+n, 256<<10, largest)
 					if err != nil {
 						panic(err)
+					}
+					if last {
+						break
 					}
 				}
 				if err := rows.Close(); err != nil {
 					panic(err)
 				}
-				enc.release()
 			}
 			run()
 			if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
-				t.Fatalf("%s live BackendRows+rowEncoder colwire allocs = %v, want 0", fx.name, allocs)
+				t.Fatalf("%s live BackendRows+ColwireSource allocs = %v, want 0", fx.name, allocs)
 			}
 		})
 	}
 }
-
-func BenchmarkLiveColwirePGWire(b *testing.B) {
-	for _, rows := range []int{1, 32, 1024, 4096} {
-		for _, fx := range buildPGDirectFixtures(b, rows) {
-			switch fx.name {
-			case "int", "int_binary", "mixed", "all_types_text", "all_types_binary",
-				"json_shapes", "jsonb_binary_shapes", "multi_json_text", "multi_jsonb_binary",
-				"escaped_text", "timestamp_binary":
-			default:
-				continue
-			}
-			for _, mode := range []string{"materialized", "batch"} {
-				label := "before"
-				if mode == "batch" {
-					label = "after"
-				}
-				b.Run(fmt.Sprintf("%s/rows=%d/%s", fx.name, rows, label), func(b *testing.B) {
-					var dec colwire.Decoder
-					var enc rowEncoder
-					var br BackendRows
-					dst := make([]byte, 0, 2<<20)
-					var wireBytes int
-
-					runOnce := func() {
-						if _, err := dec.Decode(fx.wire); err != nil {
-							b.Fatal(err)
-						}
-						enc.reset(fx.cols, fx.formats)
-						if mode == "batch" {
-							if err := br.SetColwireBatch(&dec, nil); err != nil {
-								b.Fatal(err)
-							}
-						} else {
-							res := query.Result{
-								RowCount: dec.Rows(),
-								Columns:  make([]query.ResultColumn, len(fx.cols)),
-							}
-							for i, c := range fx.cols {
-								cells, err := dec.Column(i)
-								if err != nil {
-									b.Fatal(err)
-								}
-								res.Columns[i] = query.ResultColumn{Header: c.name, Cells: cells}
-							}
-							cur, err := query.NewResultCursor(&res)
-							if err != nil {
-								b.Fatal(err)
-							}
-							if err := br.SetMaterialized(cur, nil); err != nil {
-								b.Fatal(err)
-							}
-						}
-						dst = dst[:0]
-						for !enc.last {
-							n, err := br.nextRun(1<<20, &enc)
-							if err != nil {
-								b.Fatal(err)
-							}
-							if n == 0 {
-								break
-							}
-							for at := 0; at < n; {
-								var err error
-								dst, at, err = enc.appendRows(dst, at, n, 2<<20)
-								if err != nil {
-									b.Fatal(err)
-								}
-							}
-						}
-						wireBytes = len(dst)
-						if err := br.Close(); err != nil {
-							b.Fatal(err)
-						}
-						enc.release()
-					}
-					runOnce()
-					b.ReportAllocs()
-					b.ResetTimer()
-					for range b.N {
-						runOnce()
-					}
-					b.StopTimer()
-					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rows), "ns/row")
-					b.ReportMetric(float64(wireBytes)/float64(rows), "wireB/row")
-				})
-			}
-		}
-	}
-}
-
-// Keep unused imports referenced if build tags vary.
-var _ = io.EOF

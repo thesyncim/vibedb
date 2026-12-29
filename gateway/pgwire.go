@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/pgwirecluster"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -327,6 +328,8 @@ type postgresSession struct {
 	rawColwire         shardservice.RawColwireTarget
 	colwireDec         colwire.Decoder
 	colwireStream      gatewayColwireStream
+	colwireSource      pgwirecluster.ColwireSource
+	cwptSource         pgwirecluster.CWPTSource
 	copyBatchArgs      []any
 	copyBatchSlots     []clusterCopyValueSlot
 	copyBatchStmt      pgwire.BackendStatement

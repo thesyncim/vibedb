@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
@@ -137,14 +138,14 @@ func (s *csbaStreamState) ensureDecoder(colTypes []byte) {
 	s.dec = colwire.NewStreamBatchDecoder(s.spec)
 }
 
-func (s *csbaStreamState) begin(src []byte, cols []column, formats []int16) (rest []byte, rows int, err error) {
-	colTypes, nullColMask, nullRows, csb2Frame, rest, err := ParseCSBAFrame(src, maxResultColumns, 1<<24)
+func (s *csbaStreamState) begin(src []byte, cols []pgwire.DirectColumn, formats []int16) (rest []byte, rows int, err error) {
+	colTypes, nullColMask, nullRows, csb2Frame, rest, err := ParseCSBAFrame(src, pgwire.MaxResultColumns, 1<<24)
 	if err != nil {
 		return nil, 0, err
 	}
 	ncols := len(cols)
 	if len(colTypes) != ncols {
-		return nil, 0, rowWidthMismatch()
+		return nil, 0, pgwire.RowWidthMismatch()
 	}
 	nrows := int(binary.LittleEndian.Uint32(src[8:12]))
 	if nrows == 0 {

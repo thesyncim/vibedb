@@ -1,4 +1,4 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"fmt"
@@ -101,7 +101,7 @@ func TestCWPTDirectVCC1ParityAndZeroAllocs(t *testing.T) {
 			if _, err := dec.Decode(wire); err != nil {
 				t.Fatal(err)
 			}
-			if err := cw.beginCWPT(&dec, cols, tc.formats); err != nil {
+			if err := cw.beginCWPT(&dec, directCols(cols), tc.formats); err != nil {
 				t.Fatalf("beginCWPT: %v", err)
 			}
 			var out []byte
@@ -118,7 +118,7 @@ func TestCWPTDirectVCC1ParityAndZeroAllocs(t *testing.T) {
 				if _, err := dec.Decode(wire); err != nil {
 					t.Fatal(err)
 				}
-				if err := cw.beginCWPT(&dec, cols, tc.formats); err != nil {
+				if err := cw.beginCWPT(&dec, directCols(cols), tc.formats); err != nil {
 					t.Fatal(err)
 				}
 				largest = 64

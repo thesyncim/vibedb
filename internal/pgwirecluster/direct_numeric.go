@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 
 	"github.com/thesyncim/vibedb/query"
@@ -32,55 +33,17 @@ func appendScaledIntNumericBinary(dst []byte, mant int64, scale int) []byte {
 	rem := scale & 3
 	if rem != 0 {
 		pad := 4 - rem
-		mul := pow10[pad]
+		mul := pgwire.Pow10(pad)
 		if u <= math.MaxUint64/mul {
 			u *= mul
-			return appendAlignedBase10000(dst, u, (scale+pad)/4, sign, uint16(scale))
+			return pgwire.AppendAlignedBase10000(dst, u, (scale+pad)/4, sign, uint16(scale))
 		}
 		// Fallback for ultra-large mantissas near uint64 limit.
 		var tmp [32]byte
 		buf := appendScaledDecimalDigits(tmp[:0], mant, scale)
-		spec, _ := parsePGNumericSpec(buf)
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = appendPGNumericBinarySpec(dst, spec)
-		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-		return dst
+		return pgwire.AppendPGNumericBinaryUnchecked(dst, buf)
 	}
-	return appendAlignedBase10000(dst, u, scale/4, sign, uint16(scale))
-}
-
-func appendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
-	var groups [8]uint16
-	n := 0
-	for u > 0 {
-		q := u / 10000
-		groups[n] = uint16(u - q*10000)
-		u = q
-		n++
-	}
-	// Groups are stored least-significant first in groups[0:n].
-	// Weight is the exponent of the most-significant group relative to decimal point.
-	weight := n - 1 - fracGroups
-	if n == 0 {
-		weight = 0
-	}
-	// Trim trailing zero groups (least significant).
-	lo := 0
-	for lo < n && groups[lo] == 0 {
-		lo++
-	}
-	ndigits := n - lo
-	wireLen := uint32(8 + ndigits*2)
-	dst = appendUint32(dst, wireLen)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(ndigits))
-	dst = binary.BigEndian.AppendUint16(dst, uint16(int16(weight)))
-	dst = binary.BigEndian.AppendUint16(dst, sign)
-	dst = binary.BigEndian.AppendUint16(dst, dscale)
-	for i := n - 1; i >= lo; i-- {
-		dst = binary.BigEndian.AppendUint16(dst, groups[i])
-	}
-	return dst
+	return pgwire.AppendAlignedBase10000(dst, u, scale/4, sign, uint16(scale))
 }
 
 func appendScaledDecimalDigits(dst []byte, mant int64, scale int) []byte {
@@ -137,24 +100,24 @@ func appendScaledIntNumericText(dst []byte, mant int64, scale int, jsonb bool) [
 }
 
 func appendJSONNumberField(dst, raw []byte) ([]byte, error) {
-	if hasExponent(raw) {
-		if query.PositionalNumberLen(raw) > maxDataRowBytes {
-			return dst, rowTooLarge()
+	if pgwire.HasExponent(raw) {
+		if query.PositionalNumberLen(raw) > pgwire.MaxDataRowBytes {
+			return dst, pgwire.RowTooLarge()
 		}
 		at := len(dst)
 		dst = query.AppendPositionalNumber(append(dst, 0, 0, 0, 0), raw)
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
 	}
-	return appendField(dst, raw), nil
+	return pgwire.AppendField(dst, raw), nil
 }
 
 func appendJSONBNumberField(dst, raw []byte) ([]byte, error) {
 	at := len(dst)
 	dst = append(dst, 0, 0, 0, 0, 1)
-	if hasExponent(raw) {
-		if query.PositionalNumberLen(raw) > maxDataRowBytes {
-			return dst[:at], rowTooLarge()
+	if pgwire.HasExponent(raw) {
+		if query.PositionalNumberLen(raw) > pgwire.MaxDataRowBytes {
+			return dst[:at], pgwire.RowTooLarge()
 		}
 		dst = query.AppendPositionalNumber(dst, raw)
 	} else {
@@ -165,7 +128,7 @@ func appendJSONBNumberField(dst, raw []byte) ([]byte, error) {
 }
 
 func trimNegZero(raw []byte) []byte {
-	if len(raw) > 1 && raw[0] == '-' && raw[1] == '0' && isZero(raw) {
+	if len(raw) > 1 && raw[0] == '-' && raw[1] == '0' && pgwire.IsZeroNumber(raw) {
 		return raw[1:]
 	}
 	return raw
@@ -173,16 +136,16 @@ func trimNegZero(raw []byte) []byte {
 
 func appendBoundedField(dst, raw []byte, end int) ([]byte, error) {
 	if len(dst)+4+len(raw) > end {
-		return dst, rowTooLarge()
+		return dst, pgwire.RowTooLarge()
 	}
-	return appendField(dst, raw), nil
+	return pgwire.AppendField(dst, raw), nil
 }
 
 func appendBoundedJSONBField(dst, raw []byte, end int) ([]byte, error) {
 	if len(dst)+5+len(raw) > end {
-		return dst, rowTooLarge()
+		return dst, pgwire.RowTooLarge()
 	}
-	return append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
+	return append(append(pgwire.AppendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
 }
 
 func appendNumericTextField(dst, raw []byte) ([]byte, error) {

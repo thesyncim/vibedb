@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"slices"
 
 	"github.com/thesyncim/vibekit/fastconv"
@@ -31,7 +32,7 @@ func (c *timestampTextCache) appendField(dst []byte, unixMicros int64, withTZ bo
 			secOfDay += 86_400
 			days--
 		}
-		y, m, d := civilFromDays(days)
+		y, m, d := pgwire.CivilFromDays(days)
 		if y >= 0 && y <= 9999 {
 			hi := (y / 100) * 2
 			lo := (y % 100) * 2
@@ -57,8 +58,8 @@ func (c *timestampTextCache) appendField(dst []byte, unixMicros int64, withTZ bo
 			c.second = sec
 		} else {
 			dst = dst[:at+4]
-			dst = append(appendISODate(dst, y, m, d), ' ')
-			dst = appendISOTime(dst, secOfDay/3600, secOfDay%3600/60, secOfDay%60, 0)
+			dst = append(pgwire.AppendISODate(dst, y, m, d), ' ')
+			dst = pgwire.AppendISOTime(dst, secOfDay/3600, secOfDay%3600/60, secOfDay%60, 0)
 		}
 	}
 	if sec == c.second {

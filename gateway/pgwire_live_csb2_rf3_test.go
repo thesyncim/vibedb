@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/pgwirecluster"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -114,7 +114,7 @@ func TestLiveRF3AdaptiveCSB2Tunnel(t *testing.T) {
 			}
 			gotMagic := string(raw.Buf[:4])
 			if gotMagic == "CSBA" {
-				if _, _, _, inner, _, err := pgwire.ParseCSBAFrame(raw.Buf, 64, n); err != nil {
+				if _, _, _, inner, _, err := pgwirecluster.ParseCSBAFrame(raw.Buf, 64, n); err != nil {
 					t.Fatalf("%s: ParseCSBAFrame failed: %v", tc.name, err)
 				} else if string(inner[:4]) != "CSB2" {
 					t.Fatalf("%s: inner magic=%q want CSB2", tc.name, string(inner[:4]))
@@ -127,20 +127,20 @@ func TestLiveRF3AdaptiveCSB2Tunnel(t *testing.T) {
 	// 2. Verify fail-closed rejection on corrupt CSBA frames.
 	t.Run("corrupt_csba_rejected", func(t *testing.T) {
 		raw := probe(ordersRoute, fullOrders+" WHERE tenant = 'acme'")
-		if !pgwire.IsCSBA(raw.Buf) {
+		if !pgwirecluster.IsCSBA(raw.Buf) {
 			t.Fatalf("expected CSBA frame")
 		}
 		bad := append([]byte(nil), raw.Buf...)
 		bad[20] ^= 0x01 // corrupt first frame body (outer CSBA CRC32C)
-		if _, _, _, _, _, err := pgwire.ParseCSBAFrame(bad, 64, n); err == nil {
+		if _, _, _, _, _, err := pgwirecluster.ParseCSBAFrame(bad, 64, n); err == nil {
 			t.Fatal("expected error on flipped body byte")
 		}
 		badTail := append([]byte(nil), raw.Buf...)
 		badTail[len(badTail)-1] ^= 0x01 // corrupt last frame tail byte across multi-frame stream
 		var tailErr error
 		for rem := badTail; len(rem) > 0; {
-			if pgwire.IsCSBA(rem) {
-				_, _, _, _, rem, tailErr = pgwire.ParseCSBAFrame(rem, 64, n)
+			if pgwirecluster.IsCSBA(rem) {
+				_, _, _, _, rem, tailErr = pgwirecluster.ParseCSBAFrame(rem, 64, n)
 				if tailErr != nil {
 					break
 				}
@@ -154,15 +154,15 @@ func TestLiveRF3AdaptiveCSB2Tunnel(t *testing.T) {
 		}
 		badHdr := append([]byte(nil), raw.Buf...)
 		badHdr[4] = 99 // bad version
-		if _, _, _, _, _, err := pgwire.ParseCSBAFrame(badHdr, 64, n); err == nil {
+		if _, _, _, _, _, err := pgwirecluster.ParseCSBAFrame(badHdr, 64, n); err == nil {
 			t.Fatal("expected error on bad version")
 		}
 		badFlags := append([]byte(nil), raw.Buf...)
 		badFlags[5] = 0x80 // unknown flag
-		if _, _, _, _, _, err := pgwire.ParseCSBAFrame(badFlags, 64, n); err == nil {
+		if _, _, _, _, _, err := pgwirecluster.ParseCSBAFrame(badFlags, 64, n); err == nil {
 			t.Fatal("expected error on bad flags")
 		}
-		if _, _, _, _, _, err := pgwire.ParseCSBAFrame(raw.Buf[:12], 64, n); err == nil {
+		if _, _, _, _, _, err := pgwirecluster.ParseCSBAFrame(raw.Buf[:12], 64, n); err == nil {
 			t.Fatal("expected error on truncated frame")
 		}
 	})

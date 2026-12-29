@@ -357,3 +357,36 @@ func appendNumericField(dst []byte, neg bool, digits uint64, scale int) []byte {
 	}
 	return appendAlignedBase10000(dst, digits*pow10[pad], (scale+pad)/4, sign, uint16(scale))
 }
+
+func appendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
+	var groups [8]uint16
+	n := 0
+	for u > 0 {
+		q := u / 10000
+		groups[n] = uint16(u - q*10000)
+		u = q
+		n++
+	}
+	// Groups are stored least-significant first in groups[0:n].
+	// Weight is the exponent of the most-significant group relative to decimal point.
+	weight := n - 1 - fracGroups
+	if n == 0 {
+		weight = 0
+	}
+	// Trim trailing zero groups (least significant).
+	lo := 0
+	for lo < n && groups[lo] == 0 {
+		lo++
+	}
+	ndigits := n - lo
+	wireLen := uint32(8 + ndigits*2)
+	dst = appendUint32(dst, wireLen)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(ndigits))
+	dst = binary.BigEndian.AppendUint16(dst, uint16(int16(weight)))
+	dst = binary.BigEndian.AppendUint16(dst, sign)
+	dst = binary.BigEndian.AppendUint16(dst, dscale)
+	for i := n - 1; i >= lo; i-- {
+		dst = binary.BigEndian.AppendUint16(dst, groups[i])
+	}
+	return dst
+}

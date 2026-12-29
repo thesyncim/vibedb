@@ -24,25 +24,6 @@ func TestLane31BReactorRingPeekPair(t *testing.T) {
 	}
 }
 
-func TestLane31BColwireJSONBBinInt(t *testing.T) {
-	cases := []int64{0, 1, 9, 10, 99, 100, -1, -42, -9223372036854775808, 9223372036854775807}
-	for _, v := range cases {
-		got, err := appendDirectInt(make([]byte, 0, 32), v, opJSONBBinary)
-		if err != nil {
-			t.Fatalf("v=%d err=%v", v, err)
-		}
-		// Compare against reference: appendIntField + shift for version byte 0x01.
-		ref := appendIntField(make([]byte, 0, 32), v)
-		ref = append(ref, 0)
-		copy(ref[5:], ref[4:len(ref)-1])
-		ref[4] = 1
-		ref[3]++
-		if !bytes.Equal(got, ref) {
-			t.Fatalf("v=%d got=%x want=%x", v, got, ref)
-		}
-	}
-}
-
 func TestLane31BRowEncoderFixedBinParity(t *testing.T) {
 	const rows = 64
 	cols := []column{
@@ -121,21 +102,6 @@ func BenchmarkLane31BArrayWireUUIDAndNull(b *testing.B) {
 			}
 		}
 	})
-}
-
-func BenchmarkLane31BColwireDirectIntJSONBBin(b *testing.B) {
-	dst := make([]byte, 0, 64*1024)
-	b.ReportAllocs()
-	for b.Loop() {
-		dst = dst[:0]
-		for i := range int64(256) {
-			var err error
-			dst, err = appendDirectInt(dst, i*1234567-987654, opJSONBBinary)
-			if err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
 }
 
 func BenchmarkLane31BRowEncoderFixedBin(b *testing.B) {

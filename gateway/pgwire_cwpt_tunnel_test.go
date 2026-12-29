@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pgwirecluster"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -112,14 +113,18 @@ func TestClusterCWPTTunnelParityAndBufPoisonSafety(t *testing.T) {
 		pooled[i] = 0xAA
 	}
 
-	// Verify SetCWPTStream accepts the detached session buffer cleanly.
+	// Verify CWPTSource + SetDirectSource accepts the detached session buffer cleanly.
 	var br pgwire.BackendRows
+	var cwptSrc pgwirecluster.CWPTSource
 	released := false
-	if err := br.SetCWPTStream(raw.Buf, func() error {
+	if err := cwptSrc.Reset(raw.Buf, func() error {
 		released = true
 		return nil
 	}); err != nil {
-		t.Fatalf("SetCWPTStream: %v", err)
+		t.Fatalf("CWPTSource.Reset: %v", err)
+	}
+	if err := br.SetDirectSource(&cwptSrc); err != nil {
+		t.Fatalf("SetDirectSource: %v", err)
 	}
 	if err := br.Close(); err != nil || !released {
 		t.Fatalf("BackendRows.Close err=%v released=%v", err, released)
@@ -127,7 +132,7 @@ func TestClusterCWPTTunnelParityAndBufPoisonSafety(t *testing.T) {
 
 	// Verify exact byte-for-byte PGv3 DataRow parity across text, binary, and mixed formats.
 	oids := []int32{20, 1184, 25, 25, 2950, 25, 25, 1700}
-	var cwptWriter pgwire.CWPTDataRowWriter
+	var cwptWriter pgwirecluster.CWPTDataRowWriter
 	for _, fmts := range [][]int16{{0}, {1}, {1, 0, 0, 1, 1, 0, 0, 1}} {
 		out, err := cwptWriter.AppendCWPT(nil, raw.Buf, oids, fmts)
 		if err != nil {
@@ -206,7 +211,7 @@ func TestClusterCWPTTunnelZeroAllocs(t *testing.T) {
 	direct := &shardservice.DirectSQLTarget{RawColwire: &raw}
 	var ws shardservice.ResponseDecodeWorkspace
 	var dstReply shardservice.ReplicatedReply
-	var cwptWriter pgwire.CWPTDataRowWriter
+	var cwptWriter pgwirecluster.CWPTDataRowWriter
 	oids := []int32{20, 1184, 25, 25, 2950, 25, 25, 1700}
 	out := make([]byte, 0, 2<<20)
 	fmts := []int16{1}
@@ -277,7 +282,7 @@ func BenchmarkClusterCWPTTunnel(b *testing.B) {
 		direct := &shardservice.DirectSQLTarget{RawColwire: &raw}
 		var ws shardservice.ResponseDecodeWorkspace
 		var dstReply shardservice.ReplicatedReply
-		var cwptWriter pgwire.CWPTDataRowWriter
+		var cwptWriter pgwirecluster.CWPTDataRowWriter
 		out := make([]byte, 0, 2<<20)
 		var wireBytes int
 		b.ReportAllocs()
