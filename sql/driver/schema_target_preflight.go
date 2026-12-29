@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -63,33 +63,12 @@ func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, r
 			resultErr = errors.Join(resultErr, verified.Close())
 		}
 	}()
-	source, generation, err := a.schemaDDLShadowSource()
+	sourceDigest, matchedShadow, err := schemaddl.ValidatePreflightInput(a.schemaDDLHost(), root, raw, expectedApplied, requireUnchanged)
 	if err != nil {
 		return nil, err
 	}
-	verified.sourceDigest = sha256.Sum256(source)
-	shadow, found, err := readSchemaDDLShadowRecord(root)
-	if err != nil {
-		return nil, err
-	}
-	if found {
-		if !shadow.Ready || !bytes.Equal(shadow.Shadow.Catalog, raw) || shadow.SourceGeneration != generation ||
-			shadow.SourceDigest != verified.sourceDigest || shadow.Shadow.Cursor.Publication.Applied != expectedApplied {
-			return nil, ErrReplicatedSchemaDDLConflict
-		}
-		verified.shadow = &shadow
-		if err := verified.checkCapture(); err != nil {
-			return nil, err
-		}
-	} else if record, found, err := readSchemaDDLBuildRecord(root); err != nil {
-		return nil, err
-	} else if found && bytes.Equal(record.Target.Catalog, raw) && (!record.Ready || record.Applied != expectedApplied) {
-		return nil, ErrReplicatedSchemaDDLConflict
-	}
-	if requireUnchanged && !a.contentUnchangedSince(expectedApplied) {
-		return nil, fmt.Errorf("schema target source changed: current=%d target=%d: %w",
-			a.Applied(), expectedApplied, ErrTransactionConflict)
-	}
+	verified.sourceDigest = sourceDigest
+	verified.shadow = matchedShadow
 	if _, err := a.certifyReplicatedSchemaTargetWithHandoff(verified.raw, nil, verified); err != nil {
 		return nil, err
 	}
@@ -97,22 +76,6 @@ func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, r
 		return nil, err
 	}
 	return verified, nil
-}
-
-func (v *VerifiedReplicatedSchemaTarget) checkCapture() error {
-	if v.shadow == nil {
-		return nil
-	}
-	d, err := v.owner.ReplicatedSchemaCaptureDescriptor(v.shadow.Shadow.Operation)
-	if err != nil || d.Config != v.shadow.Capture || d.Abort != schemachange.NotAborted {
-		return errors.Join(err, ErrReplicatedSchemaDDLConflict)
-	}
-	cursor := v.shadow.Shadow.Cursor
-	if d.Head.Publication.Applied < cursor.Publication.Applied ||
-		d.Head.Publication.Applied == cursor.Publication.Applied && d.Head != cursor {
-		return ErrReplicatedSchemaDDLConflict
-	}
-	return nil
 }
 
 // Prepare rechecks source/capture and every opaque durable target identity
@@ -132,16 +95,8 @@ func (v *VerifiedReplicatedSchemaTarget) Prepare(ctx context.Context, authorizat
 	if v.closed || v.owner == nil || v.staged == nil || len(v.opened) == 0 || len(v.opened) != len(v.images) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
-	if v.shadow != nil && authorization != v.shadow.Shadow.Operation {
-		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaDDLConflict
-	}
-	if err := v.checkCapture(); err != nil {
+	if err := schemaddl.CheckPrepareGuards(v.owner.schemaDDLHost(), ctx, v.shadow, authorization, v.sourceDigest); err != nil {
 		return ReplicatedSchemaTargetProof{}, err
-	}
-	source, _, err := v.owner.schemaDDLShadowSource()
-	if err != nil || sha256.Sum256(source) != v.sourceDigest {
-		return ReplicatedSchemaTargetProof{}, fmt.Errorf("schema target source catalog changed after preflight: %w",
-			errors.Join(err, ErrTransactionConflict))
 	}
 	for i, candidate := range v.opened {
 		if !candidate.collection.MatchesDurableImage(v.images[i]) {
@@ -221,9 +176,8 @@ func (v *VerifiedReplicatedSchemaTarget) ResumePrepared(ctx context.Context, a *
 		v.proof.Relations != v.audit.Certificate() || v.proof.Catalog.Digest != sha256.Sum256(raw) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
-	source, _, err := a.schemaDDLShadowSource()
-	if err != nil || sha256.Sum256(source) != v.sourceDigest || !a.contentUnchangedSince(v.expectedApplied) {
-		return ReplicatedSchemaTargetProof{}, errors.Join(err, ErrTransactionConflict)
+	if err := schemaddl.CheckResumeSource(a.schemaDDLHost(), v.expectedApplied, v.sourceDigest); err != nil {
+		return ReplicatedSchemaTargetProof{}, err
 	}
 	proof, err := a.recoverPreparedSchemaTargetProof(raw, request, v.proof)
 	if err != nil || proof != v.proof {
