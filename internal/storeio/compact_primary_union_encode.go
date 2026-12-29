@@ -79,28 +79,30 @@ func resetUnionBuckets(buf []int32, entries int) []int32 {
 	return buf
 }
 
-func (u *compactPrimaryUnionScratch) lookupKey(unquoted []byte) int {
+func (u *compactPrimaryUnionScratch) findKeySlot(unquoted []byte) (slot int, bucket uint64) {
 	mask := uint64(len(u.keyBuckets) - 1)
-	idx := inplaceKeyHash(unquoted) & mask
+	bucket = inplaceKeyHash(unquoted) & mask
 	for {
-		slot := u.keyBuckets[idx]
-		if slot < 0 {
-			return -1
+		s := u.keyBuckets[bucket]
+		if s < 0 {
+			return -1, bucket
 		}
-		ks := u.keySpans[slot]
+		ks := u.keySpans[s]
 		if bytes.Equal(u.unquotedHeap[ks.uStart:ks.uEnd], unquoted) {
-			return int(slot)
+			return int(s), bucket
 		}
-		idx = (idx + 1) & mask
+		bucket = (bucket + 1) & mask
 	}
+}
+
+func (u *compactPrimaryUnionScratch) lookupKey(unquoted []byte) int {
+	slot, _ := u.findKeySlot(unquoted)
+	return slot
 }
 
 func (u *compactPrimaryUnionScratch) insertKey(quoted, unquoted []byte) int {
 	if len(u.keySpans)*2+1 >= len(u.keyBuckets) {
-		newSize := len(u.keyBuckets) * 2
-		if newSize < 64 {
-			newSize = 64
-		}
+		newSize := max(len(u.keyBuckets)*2, 64)
 		u.keyBuckets = resetUnionBuckets(u.keyBuckets, newSize/2)
 		mask := uint64(len(u.keyBuckets) - 1)
 		for i, ks := range u.keySpans {
@@ -111,29 +113,21 @@ func (u *compactPrimaryUnionScratch) insertKey(quoted, unquoted []byte) int {
 			u.keyBuckets[idx] = int32(i)
 		}
 	}
-	mask := uint64(len(u.keyBuckets) - 1)
-	idx := inplaceKeyHash(unquoted) & mask
-	for {
-		slot := u.keyBuckets[idx]
-		if slot < 0 {
-			qStart := uint32(len(u.keyHeap))
-			u.keyHeap = append(u.keyHeap, quoted...)
-			uStart := uint32(len(u.unquotedHeap))
-			u.unquotedHeap = append(u.unquotedHeap, unquoted...)
-			id := len(u.keySpans)
-			u.keySpans = append(u.keySpans, unionKeySpan{
-				qStart: qStart, qEnd: uint32(len(u.keyHeap)),
-				uStart: uStart, uEnd: uint32(len(u.unquotedHeap)),
-			})
-			u.keyBuckets[idx] = int32(id)
-			return id
-		}
-		ks := u.keySpans[slot]
-		if bytes.Equal(u.unquotedHeap[ks.uStart:ks.uEnd], unquoted) {
-			return int(slot)
-		}
-		idx = (idx + 1) & mask
+	slot, bucket := u.findKeySlot(unquoted)
+	if slot >= 0 {
+		return slot
 	}
+	qStart := uint32(len(u.keyHeap))
+	u.keyHeap = append(u.keyHeap, quoted...)
+	uStart := uint32(len(u.unquotedHeap))
+	u.unquotedHeap = append(u.unquotedHeap, unquoted...)
+	id := len(u.keySpans)
+	u.keySpans = append(u.keySpans, unionKeySpan{
+		qStart: qStart, qEnd: uint32(len(u.keyHeap)),
+		uStart: uStart, uEnd: uint32(len(u.unquotedHeap)),
+	})
+	u.keyBuckets[bucket] = int32(id)
+	return id
 }
 
 func (u *compactPrimaryUnionScratch) findOrInsertDictMask(m []byte, varMaskBytes int) uint16 {
@@ -580,13 +574,8 @@ func tryBuildUnionStripePayload(
 		u.keyBlock = append(u.keyBlock, u.keys[col].quoted...)
 	}
 
-	shapeWidth := 0
-	if hasOverflow {
-		shapeWidth = bits.Len(uint(outShapeCount))
-	} else if outShapeCount != 0 {
-		shapeWidth = bits.Len(uint(outShapeCount - 1))
-	}
-	shapeCodeBytes := (rowCount*shapeWidth + 7) / 8
+	shapeWidth := compactShapeWidth(outShapeCount, hasOverflow)
+	shapeCodeBytes := packedBytes(rowCount, shapeWidth)
 	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
 	rankBytes := restarts * outShapeCount * 2
 	u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes = packShapeCodesAndOrder(
@@ -673,8 +662,7 @@ func tryBuildUnionStripePayload(
 		}
 		shapeRows := u.shapeOrder[shapeStart:u.shapeEnds[out]]
 		entryStart := len(payload)
-		var zeroHdr [compactPrimaryShapeHeader]byte
-		payload = append(payload, zeroHdr[:]...)
+		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
 		plan := &builder.shapes[srcShape]
 		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
 		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
@@ -685,13 +673,8 @@ func tryBuildUnionStripePayload(
 		streamsStart := len(payload)
 		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
 		for hole := range plan.holes {
-			values := scratch.streamValues
-			for ordinal, encodedRow := range shapeRows {
-				rowIndex := int(encodedRow)
-				span := builder.spans[int(builder.rows[rowIndex].spanStart)+hole]
-				values[ordinal] = builder.canonicalOf(rowIndex)[span.Start:span.End]
-			}
-			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(values, shapeRows, rowCount), &hasStructural, &hasTableDict)
+			fillShapeHoleValues(scratch.streamValues, builder, shapeRows, hole)
+			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount), &hasStructural, &hasTableDict)
 			if err != nil || !ok {
 				return standardPayload, false, err
 			}

@@ -205,6 +205,27 @@ func SkipJSONValue(src []byte, pos, end int, allowWS bool) int {
 	}
 }
 
+func nextCanonicalObjectMember(src []byte, pos, end int) (m unionMember, nextPos int, ok bool) {
+	if pos >= end || src[pos] != '"' {
+		return m, -1, false
+	}
+	keyStart := pos
+	next, _, ok := ScanJSONString(src, pos, end, false)
+	if !ok || next >= end || src[next] != ':' {
+		return m, -1, false
+	}
+	keyEnd := next
+	valStart := next + 1
+	valEnd := SkipJSONValue(src, valStart, end, false)
+	if valEnd < 0 {
+		return m, -1, false
+	}
+	return unionMember{
+		keyStart: uint32(keyStart), keyEnd: uint32(keyEnd),
+		valStart: uint32(valStart), valEnd: uint32(valEnd),
+	}, valEnd, true
+}
+
 // scanCanonicalObjectMembers parses top-level "key":value pairs of a canonical
 // JSON object without allocating. Keys must be strictly sorted in unquoted
 // UTF-8 order. Returns ok=false for non-objects or malformed input.
@@ -215,49 +236,21 @@ func scanCanonicalObjectMembers(src []byte, out []unionMember) ([]unionMember, b
 	if len(src) == 2 {
 		return out, true
 	}
-	pos := 1
-	end := len(src) - 1
+	pos, end := 1, len(src)-1
 	for {
-		if pos >= end || src[pos] != '"' {
+		m, next, ok := nextCanonicalObjectMember(src, pos, end)
+		if !ok {
 			return out, false
 		}
-		keyStart := pos
-		pos = skipJSONString(src, pos, end)
-		if pos < 0 || pos >= end || src[pos] != ':' {
-			return out, false
-		}
-		keyEnd := pos
-		pos++
-		valStart := pos
-		pos = skipCanonicalJSONValue(src, pos, end)
-		if pos < 0 {
-			return out, false
-		}
-		valEnd := pos
-		out = append(out, unionMember{
-			keyStart: uint32(keyStart), keyEnd: uint32(keyEnd),
-			valStart: uint32(valStart), valEnd: uint32(valEnd),
-		})
-		if pos == end {
+		out = append(out, m)
+		if next == end {
 			return out, true
 		}
-		if src[pos] != ',' {
+		if src[next] != ',' {
 			return out, false
 		}
-		pos++
+		pos = next + 1
 	}
-}
-
-func skipJSONString(src []byte, pos, end int) int {
-	next, _, ok := ScanJSONString(src, pos, end, false)
-	if !ok {
-		return -1
-	}
-	return next
-}
-
-func skipCanonicalJSONValue(src []byte, pos, end int) int {
-	return SkipJSONValue(src, pos, end, false)
 }
 
 func findCanonicalObjectMember(src, target []byte) (val []byte, found, valid bool) {
@@ -268,39 +261,26 @@ func findCanonicalObjectMember(src, target []byte) (val []byte, found, valid boo
 		return nil, false, true
 	}
 	var keyBuf [256]byte
-	pos := 1
-	end := len(src) - 1
+	pos, end := 1, len(src)-1
 	for {
-		if pos >= end || src[pos] != '"' {
+		m, next, ok := nextCanonicalObjectMember(src, pos, end)
+		if !ok {
 			return nil, false, false
 		}
-		keyStart := pos
-		pos = skipJSONString(src, pos, end)
-		if pos < 0 || pos >= end || src[pos] != ':' {
-			return nil, false, false
-		}
-		keyEnd := pos
-		pos++
-		valStart := pos
-		pos = skipCanonicalJSONValue(src, pos, end)
-		if pos < 0 {
-			return nil, false, false
-		}
-		valEnd := pos
-		unquoted, ok := unquoteUnionKey(src[keyStart:keyEnd], keyBuf[:0])
+		unquoted, ok := unquoteUnionKey(src[m.keyStart:m.keyEnd], keyBuf[:0])
 		if !ok {
 			return nil, false, false
 		}
 		if bytes.Equal(unquoted, target) {
-			val = src[valStart:valEnd]
+			val = src[m.valStart:m.valEnd]
 			found = true
 		}
-		if pos == end {
+		if next == end {
 			return val, found, true
 		}
-		if src[pos] != ',' {
+		if src[next] != ',' {
 			return nil, false, false
 		}
-		pos++
+		pos = next + 1
 	}
 }

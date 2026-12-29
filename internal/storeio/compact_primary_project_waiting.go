@@ -139,7 +139,7 @@ func projectWaitingRow(value []byte, projKeys []string, cols []CompactPointValue
 			return false
 		}
 		at = skipMaskWS(value, at+1)
-		end = skipWaitingValue(value, at)
+		end = SkipJSONValue(value, at, len(value), true)
 		if end <= at {
 			return false
 		}
@@ -175,52 +175,4 @@ func projectWaitingRow(value []byte, projKeys []string, cols []CompactPointValue
 		at = skipMaskWS(value, at+1)
 	}
 	return false
-}
-
-// skipWaitingValue returns the end of the JSON value that starts at at, or 0
-// when it has none.
-func skipWaitingValue(value []byte, at int) int {
-	depth := 0
-	for at < len(value) {
-		switch value[at] {
-		case '"':
-			for at++; ; at++ {
-				next := bytes.IndexByte(value[at:], '"')
-				if next < 0 {
-					return 0
-				}
-				// The quote ends the string unless an odd run of backslashes
-				// escapes it.
-				start := at
-				at += next
-				slash := at
-				for slash > start && value[slash-1] == '\\' {
-					slash--
-				}
-				if (at-slash)&1 == 0 {
-					break
-				}
-			}
-			at++
-			if depth == 0 {
-				return at
-			}
-			continue
-		case '{', '[':
-			depth++
-		case '}', ']':
-			if depth == 0 {
-				return at
-			}
-			if depth--; depth == 0 {
-				return at + 1
-			}
-		case ',', ' ', '\t', '\n', '\r':
-			if depth == 0 {
-				return at
-			}
-		}
-		at++
-	}
-	return 0
 }

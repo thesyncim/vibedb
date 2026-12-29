@@ -241,45 +241,76 @@ func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
 	}
 }
 
-// Front decoding reconstructs at most twenty bytes, including intermediate
-// restart values. A long intermediate spelling declines even when a later
-// value is short; the generic scan remains authoritative for that stream.
-func unifiedFrontIntegerValue(v compactStreamView, row int) (int64, bool) {
-	var scratch [20]byte
-	block := row / compactStreamRestart
+func stepFrontEntry(data []byte, cursor, prevLen, maxLen int) (nextCursor, prefix, suffix int, ok bool) {
+	if cursor >= len(data) {
+		return 0, 0, 0, false
+	}
+	packed := data[cursor]
+	cursor++
+	p, s := uint64(packed>>4), uint64(packed&15)
+	if packed == 0xff {
+		var n int
+		p, n, ok = readCompactUvarint(data[cursor:])
+		if !ok {
+			return 0, 0, 0, false
+		}
+		cursor += n
+		s, n, ok = readCompactUvarint(data[cursor:])
+		if !ok {
+			return 0, 0, 0, false
+		}
+		cursor += n
+	}
+	if p > uint64(prevLen) || s > uint64(maxLen)-p || s > uint64(len(data)-cursor) {
+		return 0, 0, 0, false
+	}
+	return cursor, int(p), int(s), true
+}
+
+func walkFrontBlock(v compactStreamView, block, endRow int, scratch *[20]byte, checkEach bool) (int64, bool) {
 	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
+	if cursor < 0 || cursor >= len(v.data) {
+		return 0, false
+	}
 	length, n, ok := readCompactUvarint(v.data[cursor:])
-	if !ok || length > uint64(len(scratch)) {
+	if !ok || length > uint64(len(scratch)) || length > uint64(len(v.data)-cursor-n) {
 		return 0, false
 	}
 	cursor += n
 	raw := scratch[:int(length)]
 	copy(raw, v.data[cursor:cursor+int(length)])
 	cursor += int(length)
-	for at := block * compactStreamRestart; at < row; at++ {
-		packed := v.data[cursor]
-		cursor++
-		prefix, suffix := uint64(packed>>4), uint64(packed&15)
-		if packed == 0xff {
-			prefix, n, ok = readCompactUvarint(v.data[cursor:])
-			if !ok {
-				return 0, false
-			}
-			cursor += n
-			suffix, n, ok = readCompactUvarint(v.data[cursor:])
-			if !ok {
-				return 0, false
-			}
-			cursor += n
-		}
-		if prefix > uint64(len(raw)) || suffix > uint64(len(scratch))-prefix {
+	if checkEach {
+		if _, ok := unifiedCanonicalInt64Value(raw); !ok {
 			return 0, false
 		}
-		raw = scratch[:int(prefix+suffix)]
-		copy(raw[int(prefix):], v.data[cursor:cursor+int(suffix)])
-		cursor += int(suffix)
+	}
+	for at := block * compactStreamRestart; at < endRow; at++ {
+		nextCur, prefix, suffix, stepOK := stepFrontEntry(v.data, cursor, len(raw), len(scratch))
+		if !stepOK {
+			return 0, false
+		}
+		raw = scratch[:prefix+suffix]
+		copy(raw[prefix:], v.data[nextCur:nextCur+suffix])
+		cursor = nextCur + suffix
+		if checkEach {
+			if _, ok := unifiedCanonicalInt64Value(raw); !ok {
+				return 0, false
+			}
+		}
+	}
+	if checkEach {
+		return 0, true
 	}
 	return unifiedCanonicalInt64Value(raw)
+}
+
+// Front decoding reconstructs at most twenty bytes, including intermediate
+// restart values. A long intermediate spelling declines even when a later
+// value is short; the generic scan remains authoritative for that stream.
+func unifiedFrontIntegerValue(v compactStreamView, row int) (int64, bool) {
+	var scratch [20]byte
+	return walkFrontBlock(v, row/compactStreamRestart, row, &scratch, false)
 }
 
 func compactPacked4MaxBelowScalar(data []byte, count, limit int) bool {
@@ -450,50 +481,9 @@ func unifiedCompactIntegerStreamExactFront(v compactStreamView) bool {
 	}
 	var scratch [20]byte
 	for block := range blocks {
-		cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
-		if cursor < 0 || cursor >= len(v.data) {
+		end := min((block+1)*compactStreamRestart, v.count) - 1
+		if _, ok := walkFrontBlock(v, block, end, &scratch, true); !ok {
 			return false
-		}
-		length, n, ok := readCompactUvarint(v.data[cursor:])
-		if !ok || length > uint64(len(scratch)) || length > uint64(len(v.data)-cursor-n) {
-			return false
-		}
-		cursor += n
-		raw := scratch[:int(length)]
-		copy(raw, v.data[cursor:cursor+int(length)])
-		cursor += int(length)
-		if _, ok := unifiedCanonicalInt64Value(raw); !ok {
-			return false
-		}
-		end := min((block+1)*compactStreamRestart, v.count)
-		for at := block*compactStreamRestart + 1; at < end; at++ {
-			if cursor >= len(v.data) {
-				return false
-			}
-			packed := v.data[cursor]
-			cursor++
-			prefix, suffix := uint64(packed>>4), uint64(packed&15)
-			if packed == 0xff {
-				prefix, n, ok = readCompactUvarint(v.data[cursor:])
-				if !ok {
-					return false
-				}
-				cursor += n
-				suffix, n, ok = readCompactUvarint(v.data[cursor:])
-				if !ok {
-					return false
-				}
-				cursor += n
-			}
-			if prefix > uint64(len(raw)) || suffix > uint64(len(scratch))-prefix || suffix > uint64(len(v.data)-cursor) {
-				return false
-			}
-			raw = scratch[:int(prefix+suffix)]
-			copy(raw[int(prefix):], v.data[cursor:cursor+int(suffix)])
-			cursor += int(suffix)
-			if _, ok := unifiedCanonicalInt64Value(raw); !ok {
-				return false
-			}
 		}
 	}
 	return true

@@ -38,7 +38,7 @@ func scanBlitLarge(dst, src []byte) int {
 }
 
 func scanBlitBytes(dst, src []byte) int {
-	return scanBlitSmall(dst, src)
+	return scanCopyFast(dst, src)
 }
 
 func scanWriteFixedUint8(dst []byte, v uint32) {
@@ -122,18 +122,6 @@ func scanCopyFast(dst, src []byte) int {
 	return scanBlitLarge(dst, src)
 }
 
-func scanOpReadBits(op *compactScanHoleOp, ordinal int) (uint64, bool) {
-	width := int(op.width)
-	if width == 0 {
-		return 0, true
-	}
-	bitPos := ordinal * width
-	if (bitPos>>3)+8 <= len(op.data) {
-		return (binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask, true
-	}
-	return scanReadBitsAt(op.data, bitPos, width)
-}
-
 func (d *CompactPrimaryScanDecoder) appendFastRow(
 	dst []byte,
 	meta *compactPrimaryScanShape,
@@ -164,7 +152,7 @@ func (d *CompactPrimaryScanDecoder) appendFastRow(
 		op := &ops[i]
 		switch op.kind {
 		case scanHoleDictFrag16, scanHoleDictFrag32, scanHoleDictFrag:
-			rawID, ok := scanOpReadBits(op, ordinal)
+			rawID, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
 			if !ok || rawID >= uint64(op.dCount) {
 				return out[:start], false
 			}
@@ -196,36 +184,21 @@ func (d *CompactPrimaryScanDecoder) appendFastRow(
 			if pos, ok = scanAppendPaddedUint(out, pos, value, op.pad, op.width); !ok {
 				return out[:start], false
 			}
-			if len(op.suffix) == 1 {
-				out[pos] = op.suffix[0]
-				pos++
-			} else if len(op.suffix) != 0 {
-				pos += scanCopyFast(out[pos:], op.suffix)
-			}
+			pos = appendExtSuffix(out, pos, op.suffix)
 		case scanHoleFOR:
-			offset, ok := scanOpReadBits(op, ordinal)
+			offset, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
 			if !ok {
 				return out[:start], false
 			}
 			pos += scanCopyFast(out[pos:], op.prefix)
-			pos += scanWriteCanonicalInt(out[pos:], op.base+int64(offset))
+			pos += writeCanonicalIntFast(out[pos:], op.base+int64(offset))
 		case scanHoleDate:
-			offset, ok := scanOpReadBits(op, ordinal)
+			offset, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
 			if !ok {
 				return out[:start], false
 			}
 			pos += scanCopyFast(out[pos:], op.prefix)
-			day := int32(op.base) + int32(offset)
-			if day >= 0 && day < dateLimit {
-				scanWriteCompactDate12(out[pos:], day)
-				pos += 12
-			} else {
-				tmp := appendCompactDateArithmetic(out[:pos], day)
-				if len(tmp) > len(out) {
-					out = tmp
-				}
-				pos = len(tmp)
-			}
+			out, pos = appendFastDate(out, pos, int32(op.base)+int32(offset), dateLimit)
 		default:
 			return out[:start], false
 		}

@@ -149,6 +149,14 @@ func ValidateCompactPrimaryStripeLoaded(
 	return err
 }
 
+func hasValidCompactHeader(pageHeader PageHeader, payload []byte, storeID [16]byte, bucket BucketID) bool {
+	logicalID, logicalOK := CommonPrimaryLeafLogicalID(bucket)
+	return logicalOK && pageHeader.StoreID == storeID &&
+		pageHeader.LogicalID == logicalID && pageHeader.Kind == PagePrimaryLeaf &&
+		pageHeader.Generation != 0 && len(payload) >= compactPrimaryHeaderBytes &&
+		string(payload[:4]) == compactPrimaryMagic
+}
+
 // AdmittedCompactPrimaryStripe opens a page already selected and checksum-
 // admitted by the page cache. Selection bounds remain enforced by the cache;
 // this function validates the complete compact payload and page identity.
@@ -158,15 +166,11 @@ func AdmittedCompactPrimaryStripe(
 	bucket BucketID,
 ) (CompactPrimaryStripeView, bool) {
 	pageHeader, payload, err := OpenPage(src)
-	logicalID, logicalOK := CommonPrimaryLeafLogicalID(bucket)
-	if err != nil || !logicalOK || pageHeader.StoreID != storeID ||
-		pageHeader.LogicalID != logicalID || pageHeader.Kind != PagePrimaryLeaf ||
-		pageHeader.Generation == 0 || len(payload) < compactPrimaryHeaderBytes ||
-		string(payload[:4]) != compactPrimaryMagic {
+	if err != nil || !hasValidCompactHeader(pageHeader, payload, storeID, bucket) {
 		return CompactPrimaryStripeView{}, false
 	}
-	view, err := openCompactPrimaryStripePayload(
-		payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false,
+	view, err := openCompactPrimaryStripePayloadWithDict(
+		payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false, nil,
 	)
 	view.page = src[:pageHeader.PageSize:pageHeader.PageSize]
 	return view, err == nil
@@ -459,13 +463,8 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 }
 
 func cachedCompactStripe(pageHeader PageHeader, payload []byte, storeID [16]byte, bucket BucketID, checked bool) (CompactPrimaryStripeView, bool) {
-	logicalID, logicalOK := CommonPrimaryLeafLogicalID(bucket)
-	if !logicalOK || pageHeader.StoreID != storeID ||
-		pageHeader.LogicalID != logicalID || pageHeader.Kind != PagePrimaryLeaf ||
-		pageHeader.Generation == 0 ||
-		pageHeader.PayloadLength != uint32(len(payload)) ||
-		len(payload) < compactPrimaryHeaderBytes ||
-		string(payload[:4]) != compactPrimaryMagic {
+	if pageHeader.PayloadLength != uint32(len(payload)) ||
+		!hasValidCompactHeader(pageHeader, payload, storeID, bucket) {
 		return CompactPrimaryStripeView{}, false
 	}
 	view, err := decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false, checked, nil)
@@ -801,9 +800,9 @@ func (v *CompactPrimaryStripeView) validate(
 	return nil
 }
 
-func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeView, bool) {
+func (v *CompactPrimaryStripeView) shapeRawSlice(shape int) ([]byte, bool) {
 	if v == nil || shape < 0 || shape >= v.shapeCount {
-		return compactPrimaryShapeView{}, false
+		return nil, false
 	}
 	start := uint32(0)
 	if shape != 0 {
@@ -811,10 +810,29 @@ func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeVie
 	}
 	end := binary.LittleEndian.Uint32(v.shapeDir[shape*4:])
 	if end <= start || uint64(end) > uint64(len(v.shapeData)) {
-		return compactPrimaryShapeView{}, false
+		return nil, false
 	}
-	raw := v.shapeData[start:end]
-	if len(raw) < compactPrimaryShapeHeader || (raw[6] != 0 && raw[6] != compactShapeDictTpl) || raw[7] != 0 {
+	return v.shapeData[start:end], true
+}
+
+func validateTemplateEnds(holes int, ends, static []byte) bool {
+	if len(ends) < (holes+1)*4 {
+		return false
+	}
+	previous := uint32(0)
+	for segment := 0; segment <= holes; segment++ {
+		value := binary.LittleEndian.Uint32(ends[segment*4:])
+		if value < previous || uint64(value) > uint64(len(static)) {
+			return false
+		}
+		previous = value
+	}
+	return int(previous) == len(static)
+}
+
+func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeView, bool) {
+	raw, ok := v.shapeRawSlice(shape)
+	if !ok || len(raw) < compactPrimaryShapeHeader || (raw[6] != 0 && raw[6] != compactShapeDictTpl) || raw[7] != 0 {
 		return compactPrimaryShapeView{}, false
 	}
 	rows := int(binary.LittleEndian.Uint32(raw))
@@ -851,15 +869,7 @@ func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeVie
 	}
 	ends := template[8 : 8+endsBytes]
 	static := template[8+endsBytes:]
-	previous := uint32(0)
-	for segment := 0; segment <= holes; segment++ {
-		value := binary.LittleEndian.Uint32(ends[segment*4:])
-		if value < previous || uint64(value) > uint64(len(static)) {
-			return compactPrimaryShapeView{}, false
-		}
-		previous = value
-	}
-	if int(previous) != len(static) {
+	if !validateTemplateEnds(holes, ends, static) {
 		return compactPrimaryShapeView{}, false
 	}
 	return compactPrimaryShapeView{

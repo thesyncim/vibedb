@@ -434,43 +434,36 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
 func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumnVCC1(
 	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, hole, rows, holes int, spans []UnifiedTokenSpan,
 ) error {
-	if stream.kind == compactStreamCrossDelta {
-		if len(stream.data) < vccCrossDeltaHdrBytes {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-		refStream, ok := compactStreamAtHole(shapeStreamRaw, base.dict, refHole)
-		if !ok || !stream.validateCrossDeltaRef(hole, &refStream) {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		for row := range rows {
-			refVal, rok := refStream.vccIntAt(row)
-			if !rok {
-				return ErrCommonPrimaryLeafCorrupt
-			}
-			start := len(b.heap)
-			if b.heap, ok = stream.appendCrossDeltaAt(b.heap, row, refVal); !ok {
-				return ErrCommonPrimaryLeafCorrupt
-			}
-			spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
-		}
-		return nil
+	isDelta := stream.kind == compactStreamCrossDelta
+	minHdr := vccCrossFDHdrBytes
+	if isDelta {
+		minHdr = vccCrossDeltaHdrBytes
 	}
-	if len(stream.data) < vccCrossFDHdrBytes {
+	if len(stream.data) < minHdr {
 		return ErrCommonPrimaryLeafCorrupt
 	}
 	refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
 	refStream, ok := compactStreamAtHole(shapeStreamRaw, base.dict, refHole)
-	if !ok || !stream.validateCrossFDRef(hole, &refStream) {
+	if !ok {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	if isDelta && !stream.validateCrossDeltaRef(hole, &refStream) ||
+		!isDelta && !stream.validateCrossFDRef(hole, &refStream) {
 		return ErrCommonPrimaryLeafCorrupt
 	}
 	for row := range rows {
-		refID, rok := refStream.vccDictIDAt(row)
-		if !rok {
-			return ErrCommonPrimaryLeafCorrupt
-		}
 		start := len(b.heap)
-		if b.heap, ok = stream.appendCrossFDAt(b.heap, row, refID); !ok {
+		var decOK bool
+		if isDelta {
+			if refVal, rok := refStream.vccIntAt(row); rok {
+				b.heap, decOK = stream.appendCrossDeltaAt(b.heap, row, refVal)
+			}
+		} else {
+			if refID, rok := refStream.vccDictIDAt(row); rok {
+				b.heap, decOK = stream.appendCrossFDAt(b.heap, row, refID)
+			}
+		}
+		if !decOK {
 			return ErrCommonPrimaryLeafCorrupt
 		}
 		spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}

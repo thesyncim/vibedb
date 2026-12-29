@@ -117,6 +117,16 @@ type CompactPrimaryScanDecoder struct {
 	keyPrior      [CommonPrimaryLeafMaxKeyBytes]byte
 }
 
+func (d *CompactPrimaryScanDecoder) resetKeyArith() {
+	d.keyArith = false
+	d.keyPad = false
+	d.keyWidth = 0
+	d.keyBase = 0
+	d.keyStep = 0
+	d.keyPrefix = nil
+	d.keySuffix = nil
+}
+
 // ClearBorrowed drops every borrowed slice view into a leaf page lease and
 // resets preparation state without zeroing the fixed-size scratch arrays.
 // Callers pooling CompactPrimaryScanDecoder invoke this before returning it.
@@ -129,13 +139,7 @@ func (d *CompactPrimaryScanDecoder) ClearBorrowed() {
 	d.hasRankAffine = false
 	d.lastRow = -1
 	d.key = compactStreamView{}
-	d.keyArith = false
-	d.keyPad = false
-	d.keyWidth = 0
-	d.keyBase = 0
-	d.keyStep = 0
-	d.keyPrefix = nil
-	d.keySuffix = nil
+	d.resetKeyArith()
 	if d.shapesUsed != 0 {
 		clear(d.shapes[:d.shapesUsed])
 		d.shapesUsed = 0
@@ -170,13 +174,7 @@ func (d *CompactPrimaryScanDecoder) prepare(
 	d.leafRows = int32(v.rows)
 	d.key = v.key
 	d.keyState = compactStreamSequentialState{}
-	d.keyArith = false
-	d.keyPad = false
-	d.keyWidth = 0
-	d.keyBase = 0
-	d.keyStep = 0
-	d.keyPrefix = nil
-	d.keySuffix = nil
+	d.resetKeyArith()
 	if d.key.kind == compactStreamPrefixInt && len(d.key.data) == 18 && d.key.data[0]&2 != 0 {
 		if kp, ok1 := d.key.dictionaryEntry(0); ok1 {
 			if ks, ok2 := d.key.dictionaryEntry(1); ok2 {
@@ -198,18 +196,12 @@ func (d *CompactPrimaryScanDecoder) prepare(
 	fragmentCount := 0
 	extraCount := 0
 	defer func() {
-		if v.shapeCount <= len(d.shapes) && uint8(v.shapeCount) > d.shapesUsed {
-			d.shapesUsed = uint8(v.shapeCount)
+		if v.shapeCount <= len(d.shapes) {
+			d.shapesUsed = max(d.shapesUsed, uint8(v.shapeCount))
 		}
-		if d.streamsUsed < uint8(len(d.streamView)) && streamCount+compactPrimaryScanHoles > int(d.streamsUsed) {
-			if n := streamCount + compactPrimaryScanHoles; n <= len(d.streamView) {
-				d.streamsUsed = uint8(n)
-			} else {
-				d.streamsUsed = uint8(len(d.streamView))
-			}
-		}
-		if extraCount <= len(d.extras) && uint8(extraCount) > d.extrasUsed {
-			d.extrasUsed = uint8(extraCount)
+		d.streamsUsed = max(d.streamsUsed, uint8(min(streamCount+compactPrimaryScanHoles, len(d.streamView))))
+		if extraCount <= len(d.extras) {
+			d.extrasUsed = max(d.extrasUsed, uint8(extraCount))
 		}
 	}()
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -316,11 +308,7 @@ func (d *CompactPrimaryScanDecoder) prepare(
 						ex.prefix = prefixValue
 					}
 					extraCount++
-					digitsMax := uint64(20)
-					if fast.pad != 0 && uint64(fast.width) > digitsMax {
-						digitsMax = uint64(fast.width)
-					}
-					maxRow += uint64(fusedLen) + digitsMax + uint64(len(suffixValue))
+					maxRow += uint64(fusedLen) + digitsMaxForPad(fast.pad, fast.width) + uint64(len(suffixValue))
 				} else {
 					allFast = false
 				}
@@ -411,30 +399,15 @@ func (d *CompactPrimaryScanDecoder) appendKeyAndValue(
 	row, shape, ordinal int,
 ) ([]byte, int, bool) {
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && row > d.lastRow {
-		if d.keyArith && row >= 0 && row < d.key.count && row == d.keyState.next && d.supported && shape >= 0 && shape < v.shapeCount {
-			if need := d.shapeMaxRow[shape]; need != 0 {
-				value := d.keyBase + int64(row)*d.keyStep
-				if value >= 0 && d.keyPad && d.keyWidth == 8 && value < 100_000_000 {
-					start := len(dst)
-					keyNeed := len(d.keyPrefix) + 8 + len(d.keySuffix)
-					if cap(dst)-start < keyNeed+int(need) {
-						grown := make([]byte, start, max(cap(dst)*2, start+keyNeed+int(need)))
-						copy(grown, dst[:start])
-						dst = grown
-					}
-					out := dst[:start+keyNeed]
-					pos := start + copy(out[start:], d.keyPrefix)
-					scanWriteFixedUint8(out[pos:], uint32(value))
-					pos += 8
-					pos += copy(out[pos:], d.keySuffix)
-					d.keyState.value = value
-					d.keyState.next++
-					d.lastRow = row
-					keyEnd := pos
-					res, ok := d.appendFastRow(out[:pos], &d.shapes[shape], need, shape, row, ordinal)
-					return res, keyEnd, ok
-				}
+		d.generation == v.header.Generation && row > d.lastRow &&
+		d.keyArith && row >= 0 && row < d.key.count && row == d.keyState.next &&
+		d.supported && shape >= 0 && shape < v.shapeCount {
+		if need := d.shapeMaxRow[shape]; need != 0 {
+			value := d.keyBase + int64(row)*d.keyStep
+			if out, keyEnd, ok := d.tryAppendFastKey8(dst, value, int(need)); ok {
+				d.lastRow = row
+				res, rok := d.appendFastRow(out, &d.shapes[shape], need, shape, row, ordinal)
+				return res, keyEnd, rok
 			}
 		}
 	}
@@ -446,6 +419,30 @@ func (d *CompactPrimaryScanDecoder) appendKeyAndValue(
 	keyEnd := len(dst)
 	dst, ok = d.appendValue(dst, v, bucket, row, shape, ordinal)
 	return dst, keyEnd, ok
+}
+
+func (d *CompactPrimaryScanDecoder) tryAppendFastKey8(dst []byte, value int64, extraNeed int) ([]byte, int, bool) {
+	if value < 0 || !d.keyPad || d.keyWidth != 8 || value >= 100_000_000 {
+		return nil, 0, false
+	}
+	start := len(dst)
+	keyNeed := len(d.keyPrefix) + 8 + len(d.keySuffix)
+	if extraNeed > 0 || cap(dst)-start >= keyNeed {
+		if cap(dst)-start < keyNeed+extraNeed {
+			grown := make([]byte, start, max(cap(dst)*2, start+keyNeed+extraNeed))
+			copy(grown, dst[:start])
+			dst = grown
+		}
+		out := dst[:start+keyNeed]
+		pos := start + copy(out[start:], d.keyPrefix)
+		writeFixedUint8Fast(out[pos:], uint32(value))
+		pos += 8
+		pos += copy(out[pos:], d.keySuffix)
+		d.keyState.value = value
+		d.keyState.next++
+		return out[:pos], pos, true
+	}
+	return nil, 0, false
 }
 
 func (d *CompactPrimaryScanDecoder) appendKey(
@@ -470,20 +467,11 @@ func (d *CompactPrimaryScanDecoder) appendKey(
 		if value < 0 {
 			return dst, false
 		}
+		if out, _, ok := d.tryAppendFastKey8(dst, value, 0); ok {
+			return out, true
+		}
 		d.keyState.value = value
 		d.keyState.next++
-		if d.keyPad && d.keyWidth == 8 && value < 100_000_000 {
-			start := len(dst)
-			need := len(d.keyPrefix) + 8 + len(d.keySuffix)
-			if cap(dst)-start >= need {
-				out := dst[:start+need]
-				pos := start + copy(out[start:], d.keyPrefix)
-				scanWriteFixedUint8(out[pos:], uint32(value))
-				pos += 8
-				pos += copy(out[pos:], d.keySuffix)
-				return out[:pos], true
-			}
-		}
 		return d.appendCachedArithmeticKey(dst, value)
 	}
 	if d.key.kind == compactStreamFront {
@@ -550,41 +538,44 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 		return v.appendValueOrdinal(dst, row, shape, ordinal)
 	}
 	start := len(dst)
-	if !d.hasRankAffine {
-		previous := uint32(0)
-		for hole := 0; hole < holes; hole++ {
-			end := meta.ends[hole]
-			streamAt := int(meta.first) + hole
-			stream := &d.streamView[streamAt]
-			var ok bool
-			plan := d.streamPlan[streamAt]
-			if plan.dictionaryCount != 0 {
-				dst, ok = d.appendDictionaryFragment(dst, streamAt, ordinal)
+	previous := uint32(0)
+	rankAware := d.hasRankAffine
+	for hole := 0; hole < holes; hole++ {
+		end := meta.ends[hole]
+		streamAt := int(meta.first) + hole
+		stream := &d.streamView[streamAt]
+		var ok bool
+		if d.streamPlan[streamAt].dictionaryCount != 0 {
+			dst, ok = d.appendDictionaryFragment(dst, streamAt, ordinal)
+		} else {
+			dst = append(dst, meta.static[previous:end]...)
+			state := &d.streams[streamAt]
+			if rankAware && stream.kind == compactStreamRankAffine {
+				dst, ok = state.appendRankAffine(dst, stream, row)
 			} else {
-				dst = append(dst, meta.static[previous:end]...)
-				state := &d.streams[streamAt]
 				if ordinal != state.next {
 					state.seek(stream, ordinal)
 				}
 				dst, ok = state.appendValue(dst, stream, ordinal)
 			}
-			previous = end
-			if !ok {
-				return dst[:start], false
-			}
 		}
-		end := meta.ends[holes]
-		return append(dst, meta.static[previous:end]...), true
+		previous = end
+		if !ok {
+			return dst[:start], false
+		}
 	}
-	return d.appendRankAffineValue(dst, meta, row, ordinal)
+	return append(dst, meta.static[previous:meta.ends[holes]]...), true
+}
+
+func digitsMaxForPad(pad, width uint8) uint64 {
+	if pad != 0 && uint64(width) > 20 {
+		return uint64(width)
+	}
+	return 20
 }
 
 func (d *CompactPrimaryScanDecoder) appendCachedArithmeticKey(dst []byte, value int64) ([]byte, bool) {
-	digitsMax := 20
-	if d.keyPad && int(d.keyWidth) > digitsMax {
-		digitsMax = int(d.keyWidth)
-	}
-	need := len(d.keyPrefix) + digitsMax + len(d.keySuffix)
+	need := len(d.keyPrefix) + int(digitsMaxForPad(boolByte(d.keyPad), d.keyWidth)) + len(d.keySuffix)
 	start := len(dst)
 	if cap(dst)-start < need {
 		grown := make([]byte, start, max(cap(dst)*2, start+need))
@@ -609,6 +600,24 @@ func boolByte(b bool) uint8 {
 	return 0
 }
 
+func (d *CompactPrimaryScanDecoder) advanceFixedHoleStates(shape, row, ordinal int) bool {
+	meta := &d.shapes[shape]
+	firstStream := int(meta.first)
+	for hole := range int(meta.holes) {
+		streamAt := firstStream + hole
+		sv := &d.streamView[streamAt]
+		coord := ordinal
+		if d.streamFast[streamAt].kind == scanHoleRankAffine {
+			coord = row
+		}
+		if coord < 0 || coord >= sv.count {
+			return false
+		}
+		d.streams[streamAt].next = coord + 1
+	}
+	return true
+}
+
 // skipValue advances sequential stream state for one row without rendering its
 // JSON bytes. Used by ConsumeCurrentLeafBaseDecoded when an overlay entry
 // replaces or deletes a base row.
@@ -630,28 +639,9 @@ func (d *CompactPrimaryScanDecoder) skipValue(
 		_, ok := d.appendValue(discard[:0], v, bucket, row, shape, ordinal)
 		return ok
 	}
-	meta := &d.shapes[shape]
 	if d.shapeMaxRow[shape] != 0 {
 		d.lastRow = row
-		firstStream := int(meta.first)
-		holes := int(meta.holes)
-		for hole := range holes {
-			streamAt := firstStream + hole
-			fast := &d.streamFast[streamAt]
-			sv := &d.streamView[streamAt]
-			if fast.kind == scanHoleRankAffine {
-				if row < 0 || row >= sv.count {
-					return false
-				}
-				d.streams[streamAt].next = row + 1
-			} else {
-				if ordinal < 0 || ordinal >= sv.count {
-					return false
-				}
-				d.streams[streamAt].next = ordinal + 1
-			}
-		}
-		return true
+		return d.advanceFixedHoleStates(shape, row, ordinal)
 	}
 	if v.hasVCC1() {
 		d.lastRow = row
@@ -660,44 +650,6 @@ func (d *CompactPrimaryScanDecoder) skipValue(
 	var discard [256]byte
 	_, ok := d.appendValue(discard[:0], v, bucket, row, shape, ordinal)
 	return ok
-}
-
-// Keep the rank-aware renderer out of the legacy scan loop's frame and
-// instruction footprint. Most leaves need only the original stream codecs.
-func (d *CompactPrimaryScanDecoder) appendRankAffineValue(
-	dst []byte, meta *compactPrimaryScanShape, row, ordinal int,
-) ([]byte, bool) {
-	start := len(dst)
-	holes := int(meta.holes)
-
-	previous := uint32(0)
-	for hole := 0; hole < holes; hole++ {
-		end := meta.ends[hole]
-		streamAt := int(meta.first) + hole
-		stream := &d.streamView[streamAt]
-		var ok bool
-		plan := d.streamPlan[streamAt]
-		if plan.dictionaryCount != 0 {
-			dst, ok = d.appendDictionaryFragment(dst, streamAt, ordinal)
-		} else {
-			dst = append(dst, meta.static[previous:end]...)
-			state := &d.streams[streamAt]
-			if stream.kind == compactStreamRankAffine {
-				dst, ok = state.appendRankAffine(dst, stream, row)
-			} else {
-				if ordinal != state.next {
-					state.seek(stream, ordinal)
-				}
-				dst, ok = state.appendValue(dst, stream, ordinal)
-			}
-		}
-		previous = end
-		if !ok {
-			return dst[:start], false
-		}
-	}
-	end := meta.ends[holes]
-	return append(dst, meta.static[previous:end]...), true
 }
 
 func (d *CompactPrimaryScanDecoder) appendDictionaryFragment(

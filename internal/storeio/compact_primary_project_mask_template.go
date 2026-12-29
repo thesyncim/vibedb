@@ -43,25 +43,28 @@ type maskShapeTemplate struct {
 	valid       bool
 }
 
-func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeView, projKeys []string) int {
-	tpl := &entry.template
-	idx := -1
-	for i := range sc.cache {
-		c := &sc.cache[i]
+func lookupMaskTemplateCache(cache []maskShapeTemplate, next *int, tpl *compactPrimaryTemplateView) int {
+	for i := range cache {
+		c := &cache[i]
 		if c.valid && c.holes == tpl.holes &&
 			bytes.Equal(c.static, tpl.static) &&
 			bytes.Equal(c.ends, tpl.ends) {
-			idx = i
-			break
+			return i
 		}
 	}
+	idx := *next
+	*next = (idx + 1) % len(cache)
+	if !cache[idx].parse(tpl) {
+		cache[idx].valid = false
+		return -1
+	}
+	return idx
+}
+
+func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeView, projKeys []string) int {
+	idx := lookupMaskTemplateCache(sc.cache[:], &sc.cacheNext, &entry.template)
 	if idx < 0 {
-		idx = sc.cacheNext
-		sc.cacheNext = (sc.cacheNext + 1) % maxMaskCachedShapes
-		if !sc.cache[idx].parse(tpl) {
-			sc.cache[idx].valid = false
-			return -1
-		}
+		return -1
 	}
 	c := &sc.cache[idx]
 	subMatch := c.subValid && c.subCount == len(sc.subfields)
@@ -227,6 +230,29 @@ func scanMaskNestedValue(static, ends []byte, pos, end, h, hEnd int) (nextPos, n
 	return 0, 0, false
 }
 
+func scanMaskMemberValue(static, ends []byte, pos, end, h, hEnd int) (valStart, valEnd, nextPos, nextH int, isDirect, ok bool) {
+	valStart = pos
+	if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
+		afterWS := skipMaskWS(static, pos)
+		if afterWS >= end || (static[afterWS] != ',' && static[afterWS] != '}') {
+			return 0, 0, 0, 0, false, false
+		}
+		return valStart, pos, afterWS, h + 1, true, true
+	}
+	nextPos, nextH, ok = scanMaskNestedValue(static, ends, pos, end, h, hEnd)
+	if !ok || (static[nextPos] != ',' && static[nextPos] != '}') {
+		return 0, 0, 0, 0, false, false
+	}
+	valEnd = nextPos
+	for valEnd > valStart && isMaskWS(static[valEnd-1]) {
+		valEnd--
+	}
+	if valEnd == valStart && nextH == h {
+		return 0, 0, 0, 0, false, false
+	}
+	return valStart, valEnd, nextPos, nextH, false, true
+}
+
 // resolveTemplateSubfield looks up top-level member subKey inside a nested
 // JSON object template span static[m.valStart:m.valEnd) over holes
 // [m.holeStart, m.holeEnd). Returns maskSubNone on any non-object, escape,
@@ -263,39 +289,26 @@ func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey s
 			return maskSubNone, CompactPointValue{}, 0
 		}
 		keyMatch := byteview.String(static[kStart:kEnd]) == subKey
-		pos = vPos
-		vStart := pos
 		vHoleStart := h
-		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
-			afterWS := skipMaskWS(static, pos)
-			if afterWS >= end || (static[afterWS] != ',' && static[afterWS] != '}') {
+		var vStart, vEnd int
+		var isDirect bool
+		vStart, vEnd, pos, h, isDirect, ok = scanMaskMemberValue(static, ends, vPos, end, h, hEnd)
+		if !ok {
+			return maskSubNone, CompactPointValue{}, 0
+		}
+		if keyMatch {
+			if found {
 				return maskSubNone, CompactPointValue{}, 0
 			}
-			h++
-			pos = afterWS
-			if keyMatch {
-				if found {
-					return maskSubNone, CompactPointValue{}, 0
-				}
+			if isDirect {
 				found = true
 				foundKind = maskSubDirectHole
 				foundHole = uint16(vHoleStart)
-			}
-		} else {
-			pos, h, ok = scanMaskNestedValue(static, ends, pos, end, h, hEnd)
-			if !ok {
+			} else if h != vHoleStart {
 				return maskSubNone, CompactPointValue{}, 0
-			}
-			if keyMatch {
-				if found || h != vHoleStart {
-					return maskSubNone, CompactPointValue{}, 0
-				}
-				valRaw := static[skipMaskWS(static, vStart):pos]
-				for len(valRaw) > 0 && isMaskWS(valRaw[len(valRaw)-1]) {
-					valRaw = valRaw[:len(valRaw)-1]
-				}
-				parsed, ok := parseCompactPointRaw(valRaw)
-				if !ok {
+			} else {
+				parsed, pok := parseCompactPointRaw(static[skipMaskWS(static, vStart):vEnd])
+				if !pok {
 					return maskSubNone, CompactPointValue{}, 0
 				}
 				found = true
@@ -360,37 +373,12 @@ func (dst *maskShapeTemplate) parse(tpl *compactPrimaryTemplateView) bool {
 		if !ok {
 			return false
 		}
-		pos = vPos
-		// Advance hole pointer check: hole may sit immediately after ':'.
-		valStart := uint32(pos)
 		holeStart := h
-
-		// Direct single-hole value: ends[h] == pos (immediately after ':').
-		isDirect := false
-		var valEnd uint32
-		if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
-			afterWS := skipMaskWS(static, pos)
-			if afterWS < len(static) && (static[afterWS] == ',' || static[afterWS] == '}') {
-				isDirect = true
-				valEnd = uint32(pos)
-				h++
-				pos = afterWS
-			} else {
-				return false
-			}
-		} else {
-			pos, h, ok = scanMaskNestedValue(static, ends, pos, len(static), h, holes)
-			if !ok || (static[pos] != ',' && static[pos] != '}') {
-				return false
-			}
-			endTrim := pos
-			for endTrim > int(valStart) && isMaskWS(static[endTrim-1]) {
-				endTrim--
-			}
-			if endTrim == int(valStart) && h == holeStart {
-				return false
-			}
-			valEnd = uint32(endTrim)
+		var valStart, valEnd int
+		var isDirect bool
+		valStart, valEnd, pos, h, isDirect, ok = scanMaskMemberValue(static, ends, vPos, len(static), h, holes)
+		if !ok {
+			return false
 		}
 
 		// Reject duplicate top-level keys to keep member mapping exact.
@@ -406,8 +394,8 @@ func (dst *maskShapeTemplate) parse(tpl *compactPrimaryTemplateView) bool {
 		dst.members = append(dst.members, maskProjectMember{
 			keyStart:  ks,
 			keyEnd:    ke,
-			valStart:  valStart,
-			valEnd:    valEnd,
+			valStart:  uint32(valStart),
+			valEnd:    uint32(valEnd),
 			holeStart: uint16(holeStart),
 			holeEnd:   uint16(h),
 			isDirect:  isDirect,

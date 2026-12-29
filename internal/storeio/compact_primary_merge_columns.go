@@ -239,27 +239,25 @@ func (s *compactStreamScratch) encodeAs(kind uint8, values [][]byte, ranks []uin
 // unchanged contiguous spans directly.
 func (b *UnifiedPrimaryLeafBuilder) keepIntegers(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
 	s, m := &b.compact.stream, &b.merge
+	srcEnc := compactStreamEncoding{
+		kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
+	}
 	if m.replaces && len(m.source) == stored.count {
 		s.integers = slices.Grow(s.integers[:0], stored.count)[:stored.count]
-		if !decodeStreamIntValuesInto(s.integers, compactStreamEncoding{
-			kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
-		}) {
+		if !decodeStreamIntValuesInto(s.integers, srcEnc) {
 			return compactStreamEncoding{}, false
 		}
 		for at, source := range m.source {
-			if source >= 0 {
-				continue
-			}
-			var ok bool
-			if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
-				return compactStreamEncoding{}, false
+			if source < 0 {
+				var ok bool
+				if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
+					return compactStreamEncoding{}, false
+				}
 			}
 		}
 	} else {
 		m.integers = slices.Grow(m.integers[:0], stored.count)[:stored.count]
-		if !decodeStreamIntValuesInto(m.integers, compactStreamEncoding{
-			kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
-		}) {
+		if !decodeStreamIntValuesInto(m.integers, srcEnc) {
 			return compactStreamEncoding{}, false
 		}
 		s.integers = slices.Grow(s.integers[:0], len(m.source))[:len(m.source)]
@@ -297,31 +295,20 @@ func (b *UnifiedPrimaryLeafBuilder) keepDates(stored *compactStreamView, hole in
 	if len(stored.data) < 4 || stored.width > 32 {
 		return compactStreamEncoding{}, false
 	}
-	base := int32(binary.LittleEndian.Uint32(stored.data))
-	packed := stored.data[4:]
-	w := int(stored.width)
+	base, packed, w := int32(binary.LittleEndian.Uint32(stored.data)), stored.data[4:], int(stored.width)
 	s.dates = slices.Grow(s.dates[:0], len(m.source))[:len(m.source)]
-	if w == 0 {
-		for at, source := range m.source {
-			if source >= 0 {
-				s.dates[at] = base
-				continue
-			}
+	for at, source := range m.source {
+		if source < 0 {
 			var ok bool
 			if s.dates[at], ok = compactDateOrdinal(b.columnValue(at, hole)); !ok {
 				return compactStreamEncoding{}, false
 			}
+			continue
 		}
-	} else {
-		for at, source := range m.source {
-			if source >= 0 {
-				s.dates[at] = base + int32(compactReadBits(packed, int(source)*w, w))
-				continue
-			}
-			var ok bool
-			if s.dates[at], ok = compactDateOrdinal(b.columnValue(at, hole)); !ok {
-				return compactStreamEncoding{}, false
-			}
+		if w == 0 {
+			s.dates[at] = base
+		} else {
+			s.dates[at] = base + int32(compactReadBits(packed, int(source)*w, w))
 		}
 	}
 	return s.encodeDate(3, s.dates), true

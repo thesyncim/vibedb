@@ -228,8 +228,15 @@ type CompactVRT1Stripe struct {
 	dirOff   int
 }
 
+func vrt1EnsureSlice[T any](dst []T, n int) []T {
+	if cap(dst) < n {
+		return make([]T, n)
+	}
+	return dst[:n]
+}
+
 func vrt1BitmapBytes(rows int) int {
-	return (rows + 7) / 8
+	return packedBytes(rows, 1)
 }
 
 func vrt1UnusedBitmapBitsZero(bitmap []byte, rows int) bool {
@@ -237,42 +244,6 @@ func vrt1UnusedBitmapBitsZero(bitmap []byte, rows int) bool {
 		return (bitmap[len(bitmap)-1] >> rem) == 0
 	}
 	return true
-}
-
-func vrt1PackedBytes(count int, width uint8) int {
-	if width == 0 || count == 0 {
-		return 0
-	}
-	return int((uint64(count)*uint64(width) + 7) / 8)
-}
-
-func vrt1UnpackBitAt(packed []byte, idx int, width uint8) uint64 {
-	if width == 0 {
-		return 0
-	}
-	if width == 64 {
-		return binary.LittleEndian.Uint64(packed[idx*8:])
-	}
-	bitPos := uint64(idx) * uint64(width)
-	byteIdx := bitPos >> 3
-	shift := uint(bitPos & 7)
-	if width <= 56 && byteIdx+8 <= uint64(len(packed)) {
-		return (binary.LittleEndian.Uint64(packed[byteIdx:]) >> shift) & ((uint64(1) << width) - 1)
-	}
-	var v uint64
-	var outShift uint8
-	rem := width
-	for rem > 0 {
-		avail := uint8(8 - shift)
-		take := min(rem, avail)
-		mask := uint64((1 << take) - 1)
-		v |= (uint64(packed[byteIdx]>>shift) & mask) << outShift
-		outShift += take
-		rem -= take
-		byteIdx++
-		shift = 0
-	}
-	return v
 }
 
 func vrt1GrowBytes(dst []byte, extra int) []byte {
@@ -320,7 +291,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 
 	forRange := uint64(maxV) - uint64(minV)
 	forWidth := uint8(bits.Len64(forRange))
-	forSize := 8 + 1 + vrt1PackedBytes(n, forWidth)
+	forSize := 8 + 1 + packedBytes(n, int(forWidth))
 
 	// Measure first-order delta-FOR using unsigned wrap-around deltas.
 	var firstVal int64
@@ -355,7 +326,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 	deltaCount := n - 1 - firstNonNull
 	deltaRange := uint64(maxD) - uint64(minD)
 	deltaWidth := uint8(bits.Len64(deltaRange))
-	deltaSize := 8 + 8 + 1 + vrt1PackedBytes(deltaCount, deltaWidth)
+	deltaSize := 8 + 8 + 1 + packedBytes(deltaCount, int(deltaWidth))
 
 	// Choose strictly smallest encoding.
 	if haveDelta && deltaSize < forSize {
@@ -369,11 +340,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 		if deltaWidth == 0 {
 			return dst
 		}
-		if cap(scratch.ints) < deltaCount {
-			scratch.ints = make([]int64, deltaCount)
-		} else {
-			scratch.ints = scratch.ints[:deltaCount]
-		}
+		scratch.ints = vrt1EnsureSlice(scratch.ints, deltaCount)
 		prev = firstVal
 		out := 0
 		for i := firstNonNull + 1; i < n; i++ {
@@ -396,11 +363,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 	}
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
 	dst = append(dst, forWidth)
-	if cap(scratch.ints) < n {
-		scratch.ints = make([]int64, n)
-	} else {
-		scratch.ints = scratch.ints[:n]
-	}
+	scratch.ints = vrt1EnsureSlice(scratch.ints, n)
 	for i, v := range vals {
 		if hasNulls && (nulls[i>>3]&(1<<(uint(i)&7))) != 0 {
 			scratch.ints[i] = 0
@@ -412,7 +375,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 }
 
 func vrt1PackInt64s(dst []byte, vals []int64, width uint8) []byte {
-	need := vrt1PackedBytes(len(vals), width)
+	need := packedBytes(len(vals), int(width))
 	start := len(dst)
 	dst = vrt1GrowBytes(dst, need)
 	out := dst[start : start+need]
@@ -468,11 +431,7 @@ func tryEncodeVRT1TextDict(dst []byte, texts [][]byte, nulls []byte, hasNulls bo
 	scratch.dictBuf = scratch.dictBuf[:0]
 	scratch.dictOffs = scratch.dictOffs[:0]
 	scratch.dictEnds = scratch.dictEnds[:0]
-	if cap(scratch.dictCodes) < n {
-		scratch.dictCodes = make([]byte, n)
-	} else {
-		scratch.dictCodes = scratch.dictCodes[:n]
-	}
+	scratch.dictCodes = vrt1EnsureSlice(scratch.dictCodes, n)
 	const slotMask = uint64(len(scratch.dictSlots) - 1)
 	maxDict := min(maxVRT1DictEntries, max(1, n/2))
 	for i, s := range texts {
@@ -528,11 +487,7 @@ func encodeVRT1TextColumn(dst []byte, texts [][]byte, nulls []byte, hasNulls boo
 	// Replace NULL slots with empty slices for encoder hygiene without mutating caller slice.
 	encodeRows := texts
 	if hasNulls {
-		if cap(scratch.texts) < n {
-			scratch.texts = make([][]byte, n)
-		} else {
-			scratch.texts = scratch.texts[:n]
-		}
+		scratch.texts = vrt1EnsureSlice(scratch.texts, n)
 		for i, s := range texts {
 			if (nulls[i>>3] & (1 << (uint(i) & 7))) != 0 {
 				scratch.texts[i] = nil
@@ -648,11 +603,7 @@ func EncodeCompactVRT1StripeInto(
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
 
 	dirNeed := len(schema.cols) * 2
-	if cap(scratch.colDir) < dirNeed {
-		scratch.colDir = make([]uint32, dirNeed)
-	} else {
-		scratch.colDir = scratch.colDir[:dirNeed]
-	}
+	scratch.colDir = vrt1EnsureSlice(scratch.colDir, dirNeed)
 
 	for i, c := range schema.cols {
 		in := cols[i]
@@ -672,11 +623,7 @@ func EncodeCompactVRT1StripeInto(
 			}
 			floats := in.Floats
 			if hasNulls {
-				if cap(scratch.floats) < rows {
-					scratch.floats = make([]float64, rows)
-				} else {
-					scratch.floats = scratch.floats[:rows]
-				}
+				scratch.floats = vrt1EnsureSlice(scratch.floats, rows)
 				for r, v := range in.Floats {
 					if (in.Nulls[r>>3] & (1 << (uint(r) & 7))) != 0 {
 						scratch.floats[r] = 0

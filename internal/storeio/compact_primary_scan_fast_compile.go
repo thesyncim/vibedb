@@ -221,44 +221,49 @@ func (f *CompactPrimaryScanFast) tryFuseCrossFDChain(
 	}, endH, base + cnt*stride, true
 }
 
+func (f *CompactPrimaryScanFast) dictMaxFragOL(first, cnt int) (maxFrag, maxFS int) {
+	for id := range cnt {
+		ol := f.dictOL[first+id]
+		maxFS = max(maxFS, int(ol&0xffff))
+		maxFrag = max(maxFrag, int(ol>>16))
+	}
+	return maxFrag, maxFS
+}
+
+func opWidthIn1to8(op *scanCompiledOp) bool {
+	return op.width > 0 && op.width <= 8
+}
+
 func (f *CompactPrimaryScanFast) tryCompileShape10(
 	d *CompactPrimaryScanDecoder,
 	plan *scanCompiledPlan,
 	shapeRows, localSkel, fragsLen int,
 ) int {
 	if plan.opCount != 10 || plan.tailLen != 2 ||
-		plan.ops[0].kind != cmpOpDict16Exact || plan.ops[0].width == 0 || plan.ops[0].width > 8 ||
-		plan.ops[1].kind != cmpOpDict16 || plan.ops[1].width == 0 || plan.ops[1].width > 8 ||
+		plan.ops[0].kind != cmpOpDict16Exact || !opWidthIn1to8(&plan.ops[0]) ||
+		plan.ops[1].kind != cmpOpDict16 || !opWidthIn1to8(&plan.ops[1]) ||
 		plan.ops[2].kind != cmpOpRankAffine || plan.ops[2].staticLen >= 16 || plan.ops[2].extra != 0 ||
 		plan.ops[3].kind != cmpOpRankAffine || plan.ops[3].staticLen >= 16 || plan.ops[3].extra != 1 ||
 		plan.ops[3].base != plan.ops[2].base || plan.ops[3].step != plan.ops[2].step ||
-		plan.ops[4].kind != cmpOpDict128Exact || plan.ops[4].width == 0 || plan.ops[4].width > 8 ||
+		plan.ops[4].kind != cmpOpDict128Exact || !opWidthIn1to8(&plan.ops[4]) ||
 		plan.ops[5].kind != cmpOpDate1900 || plan.ops[5].width > 32 || plan.ops[5].staticLen >= 32 ||
-		plan.ops[6].kind != cmpOpDict32 || plan.ops[6].width == 0 || plan.ops[6].width > 8 ||
-		plan.ops[7].kind != cmpOpDict32Exact || plan.ops[7].width == 0 || plan.ops[7].width > 8 ||
+		plan.ops[6].kind != cmpOpDict32 || !opWidthIn1to8(&plan.ops[6]) ||
+		plan.ops[7].kind != cmpOpDict32Exact || !opWidthIn1to8(&plan.ops[7]) ||
 		(plan.ops[8].kind != cmpOpFOR1000 && plan.ops[8].kind != cmpOpFORUint6) || plan.ops[8].width == 0 || plan.ops[8].width > 32 || plan.ops[8].staticLen >= 16 {
 		return localSkel
 	}
-	switch plan.ops[9].kind {
-	case cmpOpFusedDict32Exact:
-		if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {
+	if opWidthIn1to8(&plan.ops[9]) {
+		switch plan.ops[9].kind {
+		case cmpOpFusedDict32Exact:
 			plan.fastID = 1
-		}
-	case cmpOpFusedDict64Exact:
-		if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {
+		case cmpOpFusedDict64Exact:
 			plan.fastID = 2
 		}
 	}
 	if plan.fastID == 0 {
 		return localSkel
 	}
-	first4, cnt4 := int(plan.ops[4].dFirst), int(plan.ops[4].dCount)
-	maxFrag4, maxFS4 := 0, 0
-	for id := range cnt4 {
-		ol := f.dictOL[first4+id]
-		maxFS4 = max(maxFS4, int(ol&0xffff))
-		maxFrag4 = max(maxFrag4, int(ol>>16))
-	}
+	maxFrag4, maxFS4 := f.dictMaxFragOL(int(plan.ops[4].dFirst), int(plan.ops[4].dCount))
 	if maxFrag4 > 79 || maxFS4+80 > fragsLen {
 		plan.fastID = 0
 		return localSkel
@@ -384,13 +389,7 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 					extra: uint16(h), mask: e.mask, data: e.data,
 				}
 			} else {
-				first, cnt := int(e.dFirst), int(e.dCount)
-				maxFrag, maxFS := 0, 0
-				for id := range cnt {
-					ol := f.dictOL[first+id]
-					maxFS = max(maxFS, int(ol&0xffff))
-					maxFrag = max(maxFrag, int(ol>>16))
-				}
+				maxFrag, maxFS := f.dictMaxFragOL(int(e.dFirst), int(e.dCount))
 				stride, opKind := dictBucketOp(maxFrag, e.pad&4 != 0 && e.width != 0, false)
 				if stride == 0 || maxFS+stride > fragsLen {
 					opKind = cmpOpDictVar
@@ -495,60 +494,23 @@ func writeCanonicalUint6Overflow(buf *[512]byte, p int, v uint64) int {
 	return min(writeCanonicalUint6Fast(buf[p:], v), 6)
 }
 
-func emitCompiledShape10F32(
+func emitCompiledShape10(
 	out []byte,
 	pos int,
 	plan *scanCompiledPlan,
 	row, ordinal int,
 	skel *[scanSkeletonBytes + 128]byte,
 	bits *[scanBitsBytes + 8]byte,
+	wideTail bool,
 ) (int, bool) {
 	if len(out) < pos+512 {
 		return pos, false
 	}
-	n, ok := emitCompiledShape10F32Buf((*[512]byte)(out[pos:]), plan, row, ordinal, skel, bits)
+	n, ok := emitCompiledShape10Buf((*[512]byte)(out[pos:]), plan, row, ordinal, skel, bits, wideTail)
 	if !ok {
 		return pos, false
 	}
 	return pos + n, true
-}
-
-func emitCompiledShape10F32Buf(
-	buf *[512]byte,
-	plan *scanCompiledPlan,
-	row, ordinal int,
-	skel *[scanSkeletonBytes + 128]byte,
-	bits *[scanBitsBytes + 8]byte,
-) (int, bool) {
-	return emitCompiledShape10Buf(buf, plan, row, ordinal, skel, bits, false)
-}
-
-func emitCompiledShape10F64(
-	out []byte,
-	pos int,
-	plan *scanCompiledPlan,
-	row, ordinal int,
-	skel *[scanSkeletonBytes + 128]byte,
-	bits *[scanBitsBytes + 8]byte,
-) (int, bool) {
-	if len(out) < pos+512 {
-		return pos, false
-	}
-	n, ok := emitCompiledShape10F64Buf((*[512]byte)(out[pos:]), plan, row, ordinal, skel, bits)
-	if !ok {
-		return pos, false
-	}
-	return pos + n, true
-}
-
-func emitCompiledShape10F64Buf(
-	buf *[512]byte,
-	plan *scanCompiledPlan,
-	row, ordinal int,
-	skel *[scanSkeletonBytes + 128]byte,
-	bits *[scanBitsBytes + 8]byte,
-) (int, bool) {
-	return emitCompiledShape10Buf(buf, plan, row, ordinal, skel, bits, true)
 }
 
 func emitCompiledShape10Buf(
@@ -632,12 +594,7 @@ func emitCompiledShape10Buf(
 	// 5: date1900 inline
 	*(*[32]byte)(buf[p:]) = *(*[32]byte)(skel[uint(f.s5)&scanSkeletonMask:])
 	p += int(f.l5) & 31
-	d := uint64(f.base5 + int32(off5) - 694020)
-	cycle := (d * 2939745) >> 32
-	packed := compactDateTail6[d-cycle*1461]
-	yr := compactDateYearPrefix[cycle*4+(packed>>56)]
-	binary.LittleEndian.PutUint64(buf[p:], yr|packed<<40)
-	binary.LittleEndian.PutUint32(buf[p+8:], uint32(packed>>24))
+	writeCompactDate1900(buf[p:], f.base5+int32(off5))
 	p += 12
 
 	// 6: aligned dict32
@@ -712,30 +669,32 @@ func (f *CompactPrimaryScanFast) emitCompiledRowFast(
 	for i := range ops {
 		op := &ops[i]
 		switch op.kind {
-		case cmpOpDict16Exact, cmpOpDict32Exact, cmpOpDict64Exact, cmpOpDict128Exact:
+		case cmpOpDict16Exact, cmpOpDict32Exact, cmpOpDict64Exact, cmpOpDict128Exact,
+			cmpOpDict16, cmpOpDict32, cmpOpDict64, cmpOpDict128:
 			id := int(readOpBits(op, ordinal))
-			ol := dictOL[int(op.dFirst)+id]
-			copyFixedFrag(out[pos:], frags[ol&0xffff:], 16<<uint(op.kind-cmpOpDict16Exact))
-			pos += int(ol >> 16)
-		case cmpOpDict16, cmpOpDict32, cmpOpDict64, cmpOpDict128:
-			id := int(readOpBits(op, ordinal))
-			if op.width != 0 && id >= int(op.dCount) {
-				return pos, false
+			exact := op.kind <= cmpOpDict128Exact
+			shift := op.kind - cmpOpDict16Exact
+			if !exact {
+				if op.width != 0 && id >= int(op.dCount) {
+					return pos, false
+				}
+				shift = op.kind - cmpOpDict16
 			}
 			ol := dictOL[int(op.dFirst)+id]
-			copyFixedFrag(out[pos:], frags[ol&0xffff:], 16<<uint(op.kind-cmpOpDict16))
+			copyFixedFrag(out[pos:], frags[ol&0xffff:], 16<<uint(shift))
 			pos += int(ol >> 16)
-		case cmpOpFusedDict16Exact, cmpOpFusedDict32Exact, cmpOpFusedDict64Exact, cmpOpFusedDict128Exact:
-			stride := 16 << uint(op.kind-cmpOpFusedDict16Exact)
-			p := int(op.staticOff) + int(readOpBits(op, ordinal))*stride
-			copyFixedFrag(out[pos:], skel[p+1:], stride)
-			pos += int(skel[p])
-		case cmpOpFusedDict16, cmpOpFusedDict32, cmpOpFusedDict64, cmpOpFusedDict128:
+		case cmpOpFusedDict16Exact, cmpOpFusedDict32Exact, cmpOpFusedDict64Exact, cmpOpFusedDict128Exact,
+			cmpOpFusedDict16, cmpOpFusedDict32, cmpOpFusedDict64, cmpOpFusedDict128:
 			id := int(readOpBits(op, ordinal))
-			if op.width != 0 && id >= int(op.dCount) {
-				return pos, false
+			exact := op.kind <= cmpOpFusedDict128Exact
+			shift := op.kind - cmpOpFusedDict16Exact
+			if !exact {
+				if op.width != 0 && id >= int(op.dCount) {
+					return pos, false
+				}
+				shift = op.kind - cmpOpFusedDict16
 			}
-			stride := 16 << uint(op.kind-cmpOpFusedDict16)
+			stride := 16 << uint(shift)
 			p := int(op.staticOff) + id*stride
 			copyFixedFrag(out[pos:], skel[p+1:], stride)
 			pos += int(skel[p])
@@ -786,12 +745,7 @@ func (f *CompactPrimaryScanFast) emitCompiledRowFast(
 			if op.kind == cmpOpDate {
 				writeCompactDate12Fast(out[pos:], int32(op.base)+int32(offset))
 			} else {
-				d := uint64(int32(op.base) + int32(offset) - 694020)
-				cycle := (d * 2939745) >> 32
-				packed := compactDateTail6[d-cycle*1461]
-				yr := compactDateYearPrefix[cycle*4+(packed>>56)]
-				binary.LittleEndian.PutUint64(out[pos:], yr|packed<<40)
-				binary.LittleEndian.PutUint32(out[pos+8:], uint32(packed>>24))
+				writeCompactDate1900(out[pos:], int32(op.base)+int32(offset))
 			}
 			pos += 12
 		case cmpOpRankAffine, cmpOpRankAffinePad8, cmpOpPrefixIntLinear, cmpOpPrefixIntLinearPad8:

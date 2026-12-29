@@ -60,14 +60,29 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 		return 0, false
 	}
 	if v.payload[11]&compactPrimaryHasVCC1 != 0 {
-		return v.valueLengthVCC1(entry, row, ordinal)
+		return v.valueLengthEntry(entry, row, ordinal, true)
 	}
+	return v.valueLengthEntry(entry, row, ordinal, false)
+}
+
+func (v *CompactPrimaryStripeView) valueLengthEntry(
+	entry compactPrimaryShapeView,
+	row, ordinal int,
+	hasVCC1 bool,
+) (int, bool) {
+	holes, ends, static := entry.template.holes, entry.template.ends, entry.template.static
+	if len(ends) < (holes+1)*4 {
+		return 0, false
+	}
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask, refDictMask uint16
 	length := 0
 	previous := uint32(0)
 	streamRaw := entry.streamRaw
-	for hole := 0; hole < entry.template.holes; hole++ {
-		end := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
-		if end < previous || uint64(end) > uint64(len(entry.template.static)) {
+	for hole := range holes {
+		end := binary.LittleEndian.Uint32(ends[hole*4:])
+		if end < previous || uint64(end) > uint64(len(static)) {
 			return 0, false
 		}
 		part := int(end - previous)
@@ -75,20 +90,25 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 			return 0, false
 		}
 		length += part
+		previous = end
 		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return 0, false
 		}
-		part, _, ok = stream.projectionValueLen(stream.shapeCoordinate(row, ordinal))
+		var ok bool
+		if hasVCC1 {
+			part, ok = vcc1HoleLength(stream, hole, row, ordinal, &refInt, &refDict, &refIntMask, &refDictMask)
+		} else {
+			part, _, ok = stream.projectionValueLen(stream.shapeCoordinate(row, ordinal))
+		}
 		if !ok || length > int(^uint(0)>>1)-part {
 			return 0, false
 		}
 		length += part
 		streamRaw = streamRaw[stream.encoded:]
-		previous = end
 	}
-	last := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
-	if last < previous || uint64(last) > uint64(len(entry.template.static)) {
+	last := binary.LittleEndian.Uint32(ends[holes*4:])
+	if last < previous || uint64(last) > uint64(len(static)) {
 		return 0, false
 	}
 	part := int(last - previous)

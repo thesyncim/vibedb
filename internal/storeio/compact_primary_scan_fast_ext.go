@@ -38,16 +38,37 @@ func readAlphabetCode(data []byte, bit, width int, mask uint64, alphaLen int) (u
 	return code, int(code) < alphaLen
 }
 
-func readScanExtBits(data []byte, width uint8, mask uint64, ordinal int) (uint64, bool) {
-	w := int(width)
-	if w == 0 {
-		return 0, true
+func ensureExtStatic(out []byte, pos int, static []byte, extra int, hasDyn bool) ([]byte, int) {
+	if hasDyn && pos+len(static)+extra > len(out) {
+		out = growScanFastOut(out, pos+len(static)+extra)
 	}
-	bitPos := ordinal * w
-	if (bitPos>>3)+8 <= len(data) {
-		return (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & mask, true
+	if len(static) != 0 {
+		pos += scanCopyTiny(out[pos:], static)
 	}
-	return scanReadBitsAt(data, bitPos, w)
+	return out, pos
+}
+
+func appendExtSuffix(out []byte, pos int, suffix []byte) int {
+	if len(suffix) == 1 {
+		out[pos] = suffix[0]
+		return pos + 1
+	}
+	if len(suffix) != 0 {
+		return pos + scanCopyFast(out[pos:], suffix)
+	}
+	return pos
+}
+
+func appendFastDate(out []byte, pos int, day, dateLimit int32) ([]byte, int) {
+	if day >= 0 && day < dateLimit {
+		writeCompactDate12Fast(out[pos:], day)
+		return out, pos + 12
+	}
+	tmp := appendCompactDateArithmetic(out[:pos], day)
+	if len(tmp) > len(out) {
+		out = tmp
+	}
+	return out, len(tmp)
 }
 
 func appendScanExtAffine(out []byte, pos int, op *scanExtHole, value int64, hasDyn bool) ([]byte, int, bool) {
@@ -55,11 +76,8 @@ func appendScanExtAffine(out []byte, pos int, op *scanExtHole, value int64, hasD
 		return out, pos, false
 	}
 	if hasDyn {
-		padMax := 20
-		if op.pad != 0 && int(op.width) > padMax {
-			padMax = int(op.width)
-		}
-		if need := pos + len(op.static) + len(op.prefix) + padMax + len(op.suffix) + 32; need > len(out) {
+		need := pos + len(op.static) + len(op.prefix) + int(digitsMaxForPad(op.pad, op.width)) + len(op.suffix) + 32
+		if need > len(out) {
 			out = growScanFastOut(out, need)
 		}
 	}
@@ -74,13 +92,7 @@ func appendScanExtAffine(out []byte, pos int, op *scanExtHole, value int64, hasD
 	if !okPad {
 		return out, pos, false
 	}
-	if len(op.suffix) == 1 {
-		out[pos] = op.suffix[0]
-		pos++
-	} else if len(op.suffix) != 0 {
-		pos += scanCopyFast(out[pos:], op.suffix)
-	}
-	return out, pos, true
+	return out, appendExtSuffix(out, pos, op.suffix), true
 }
 
 func appendScanExtAlphabet(out []byte, pos int, op *scanExtHole, st *scanExtStreamState, shapeRows, ordinal int) ([]byte, int, bool) {
@@ -198,13 +210,7 @@ func appendScanExtAlphabet(out []byte, pos int, op *scanExtHole, st *scanExtStre
 	}
 	st.bit += length * int(op.width)
 	st.next = ordinal + 1
-	if len(op.suffix) == 1 {
-		out[pos] = op.suffix[0]
-		pos++
-	} else if len(op.suffix) != 0 {
-		pos += scanCopyFast(out[pos:], op.suffix)
-	}
-	return out, pos, true
+	return out, appendExtSuffix(out, pos, op.suffix), true
 }
 
 func (f *CompactPrimaryScanFast) appendExtRow(
@@ -224,7 +230,7 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 		op := &eOps[i]
 		switch op.kind {
 		case scanExtDictFrag:
-			rawID, ok := readScanExtBits(op.data, op.width, op.mask, ordinal)
+			rawID, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
 			if !ok || (op.pad&4 == 0 && int(rawID) >= int(op.dCount)) {
 				return out, pos, false
 			}
@@ -272,15 +278,10 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if refNeed&(1<<uint(i)) != 0 {
 				f.refInt[i] = st.value
 			}
-			if hasDyn && pos+len(op.static)+53 > len(out) {
-				out = growScanFastOut(out, pos+len(op.static)+53)
-			}
-			if len(op.static) != 0 {
-				pos += scanCopyTiny(out[pos:], op.static)
-			}
+			out, pos = ensureExtStatic(out, pos, op.static, 53, hasDyn)
 			pos += writeCanonicalIntFast(out[pos:], st.value)
 		case scanExtFOR:
-			offset, ok := readScanExtBits(op.data, op.width, op.mask, ordinal)
+			offset, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
 			if !ok {
 				return out, pos, false
 			}
@@ -288,38 +289,19 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if refNeed&(1<<uint(i)) != 0 {
 				f.refInt[i] = val
 			}
-			if hasDyn && pos+len(op.static)+53 > len(out) {
-				out = growScanFastOut(out, pos+len(op.static)+53)
-			}
-			if len(op.static) != 0 {
-				pos += scanCopyTiny(out[pos:], op.static)
-			}
+			out, pos = ensureExtStatic(out, pos, op.static, 53, hasDyn)
 			pos += writeCanonicalIntFast(out[pos:], val)
 		case scanExtDate:
-			offset, ok := readScanExtBits(op.data, op.width, op.mask, ordinal)
+			offset, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
 			if !ok {
 				return out, pos, false
 			}
-			if hasDyn && pos+len(op.static)+44 > len(out) {
-				out = growScanFastOut(out, pos+len(op.static)+44)
-			}
-			if len(op.static) != 0 {
-				pos += scanCopyTiny(out[pos:], op.static)
-			}
+			out, pos = ensureExtStatic(out, pos, op.static, 44, hasDyn)
 			day := int32(op.base) + int32(offset)
 			if refNeed&(1<<uint(i)) != 0 {
 				f.refInt[i] = int64(day)
 			}
-			if day >= 0 && day < dateLimit {
-				writeCompactDate12Fast(out[pos:], day)
-				pos += 12
-			} else {
-				tmp := appendCompactDateArithmetic(out[:pos], day)
-				if len(tmp) > len(out) {
-					out = tmp
-				}
-				pos = len(tmp)
-			}
+			out, pos = appendFastDate(out, pos, day, dateLimit)
 		case scanExtAlphabet:
 			var ok bool
 			if out, pos, ok = appendScanExtAlphabet(out, pos, op, &f.extState[firstStream+i], int(d.shapeRows[shape]), ordinal); !ok {
@@ -335,7 +317,7 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				}
 			}
 			if !foundExc {
-				u, ok := readScanExtBits(op.prefix, op.width, op.mask, ordinal)
+				u, ok := scanReadBitsWord(op.prefix, ordinal, int(op.width), op.mask)
 				if !ok {
 					return out, pos, false
 				}
@@ -344,16 +326,11 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if isDate && (val < 0 || val >= int64(dateLimit)) {
 				return out, pos, false
 			}
-			extra := 21
+			extra := 53
 			if isDate {
-				extra = 12
+				extra = 44
 			}
-			if hasDyn && pos+len(op.static)+extra+32 > len(out) {
-				out = growScanFastOut(out, pos+len(op.static)+extra+32)
-			}
-			if len(op.static) != 0 {
-				pos += scanCopyTiny(out[pos:], op.static)
-			}
+			out, pos = ensureExtStatic(out, pos, op.static, extra, hasDyn)
 			if isDate {
 				writeCompactDate12Fast(out[pos:], int32(val))
 				pos += 12
@@ -394,12 +371,7 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if dEnd < dStart || dEnd > len(op.prefix) {
 				return out, pos, false
 			}
-			if hasDyn && pos+len(op.static)+(dEnd-dStart)+32 > len(out) {
-				out = growScanFastOut(out, pos+len(op.static)+(dEnd-dStart)+32)
-			}
-			if len(op.static) != 0 {
-				pos += scanCopyTiny(out[pos:], op.static)
-			}
+			out, pos = ensureExtStatic(out, pos, op.static, (dEnd-dStart)+32, hasDyn)
 			if dEnd > dStart {
 				pos += scanCopyTiny(out[pos:], op.prefix[dStart:dEnd])
 			}
