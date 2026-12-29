@@ -185,20 +185,8 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 		if !c.compileLeafQueryForStmt(s, p, args, &lq) {
 			return false, nil
 		}
-		identity := true
-		for i, out := range c.outputs {
-			if out != i {
-				identity = false
-				break
-			}
-		}
-		maxRows := resultRows
-		if resultBytes >= 0 && len(c.outputs) > 0 {
-			if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
-				maxRows = int(min(capByBytes, math.MaxInt))
-			}
-		}
-		if !identity || (limit != 0 && resultBytes >= 0 && maxRows <= 0) || (limit >= 0 && maxRows >= 0 && limit > maxRows) {
+		maxRows, ok := c.rawStreamMaxRows(resultRows, resultBytes, limit)
+		if !ok {
 			return false, nil
 		}
 		rows, handled, rawErr := rawFilt.TryStreamRawFiltered(src.file, c.filter, lower, upper, exclusive, &lq, limit, maxRows, e.Options.Cancel)
@@ -208,38 +196,17 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 		if !handled {
 			return false, nil
 		}
-		e.Options.EngineStats.SetEngine(ExplainEngineCWPT)
-		e.Options.EngineStats.SetWire(ExplainWireCWPT, 0)
-		e.Stats.RowsScanned = uint64(rows)
-		e.Stats.CandidateRows = uint64(rows)
-		e.Stats.ProjectedRows = uint64(rows)
+		recordRawStream(e, rows)
 		return true, nil
 	}
 	if raw, ok := sink.(RawColumnSink); ok {
-		identity := true
-		for i, out := range c.outputs {
-			if out != i {
-				identity = false
-				break
-			}
-		}
-		maxRows := resultRows
-		if resultBytes >= 0 && len(c.outputs) > 0 {
-			if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
-				maxRows = int(min(capByBytes, math.MaxInt))
-			}
-		}
-		if identity && (limit == 0 || resultBytes < 0 || maxRows > 0) && (limit < 0 || maxRows < 0 || limit <= maxRows) {
+		if maxRows, ok := c.rawStreamMaxRows(resultRows, resultBytes, limit); ok {
 			rows, handled, rawErr := raw.TryStreamRaw(src.file, c.filter, lower, upper, exclusive, limit, maxRows, e.Options.Cancel)
 			if rawErr != nil {
 				return true, rawErr
 			}
 			if handled {
-				e.Options.EngineStats.SetEngine(ExplainEngineCWPT)
-				e.Options.EngineStats.SetWire(ExplainWireCWPT, 0)
-				e.Stats.RowsScanned = uint64(rows)
-				e.Stats.CandidateRows = uint64(rows)
-				e.Stats.ProjectedRows = uint64(rows)
+				recordRawStream(e, rows)
 				return true, nil
 			}
 		}
@@ -376,6 +343,32 @@ func (c *columnStream) visitRow(raw []byte) error {
 	err = c.sink.AppendSpellings(c.spelled, c.outputs)
 	c.scratch.SplitShapes(c.sink.SplitShapes())
 	return err
+}
+
+func (c *columnStream) rawStreamMaxRows(resultRows int, resultBytes int64, limit int) (int, bool) {
+	for i, out := range c.outputs {
+		if out != i {
+			return 0, false
+		}
+	}
+	maxRows := resultRows
+	if resultBytes >= 0 && len(c.outputs) > 0 {
+		if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
+			maxRows = int(min(capByBytes, math.MaxInt))
+		}
+	}
+	if (limit != 0 && resultBytes >= 0 && maxRows <= 0) || (limit >= 0 && maxRows >= 0 && limit > maxRows) {
+		return 0, false
+	}
+	return maxRows, true
+}
+
+func recordRawStream(e *Exec, rows int) {
+	e.Options.EngineStats.SetEngine(ExplainEngineCWPT)
+	e.Options.EngineStats.SetWire(ExplainWireCWPT, 0)
+	e.Stats.RowsScanned = uint64(rows)
+	e.Stats.CandidateRows = uint64(rows)
+	e.Stats.ProjectedRows = uint64(rows)
 }
 
 // resetForReuse drops what the last run borrowed and scrubs stored values from

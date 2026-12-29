@@ -239,20 +239,31 @@ func columnRangeSelectivity(
 	}
 }
 
-func scoreSingleEquality(index store.IndexInfo, val scalar, present bool, stats planner.TableStatistic) candidateScore {
+func initSingleColumnScore(
+	index store.IndexInfo,
+	stats planner.TableStatistic,
+	selectivity float64,
+	tier uint8,
+	inCount int,
+) (candidateScore, planner.ColumnStatistic, bool, float64) {
 	score := candidateScore{
-		selectivity: 0.05,
-		tier:        candTierSingleExact,
+		selectivity: selectivity,
+		tier:        tier,
+		inCount:     inCount,
 		prefixLen:   1,
 		colCount:    1,
 		indexName:   index.Name,
 	}
-	tableRows := stats.Rows().Value
 	col, hasCol := lookupColumnStat(stats, index.Columns[0])
 	if hasCol {
 		score.distinct = col.Distinct().Value
 		score.mcvFreq = columnMaxMCVFreq(col)
 	}
+	return score, col, hasCol, stats.Rows().Value
+}
+
+func scoreSingleEquality(index store.IndexInfo, val scalar, present bool, stats planner.TableStatistic) candidateScore {
+	score, col, hasCol, tableRows := initSingleColumnScore(index, stats, 0.05, candTierSingleExact, 0)
 	if index.Unique {
 		score.tier = candTierUniqueExact
 		score.selectivity = 1e-9
@@ -292,20 +303,7 @@ func scoreMembership(index store.IndexInfo, lits []scalar, needleCount int, stat
 		tier = candTierBroad
 		defaultSel = min(0.85, 0.40+0.01*float64(needleCount))
 	}
-	score := candidateScore{
-		selectivity: defaultSel,
-		tier:        tier,
-		inCount:     needleCount,
-		prefixLen:   1,
-		colCount:    1,
-		indexName:   index.Name,
-	}
-	tableRows := stats.Rows().Value
-	col, hasCol := lookupColumnStat(stats, index.Columns[0])
-	if hasCol {
-		score.distinct = col.Distinct().Value
-		score.mcvFreq = columnMaxMCVFreq(col)
-	}
+	score, col, hasCol, tableRows := initSingleColumnScore(index, stats, defaultSel, tier, needleCount)
 	if index.Unique {
 		if tableRows > 0 {
 			score.selectivity = min(1.0, float64(needleCount)/tableRows)
