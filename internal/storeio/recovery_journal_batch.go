@@ -265,13 +265,6 @@ func encodeRecoveryBatchFrame(dst []byte, sectorSize uint32, rec RecoveryRecord,
 	return plan.padded, nil
 }
 
-func decodeRecoveryBatchRecord(src []byte, sectorSize uint32, expectedSequence uint64, recordKind uint16, scratch []RecoveryBatchEntry, discard bool) (RecoveryRecord, int, error) {
-	if recordKind != recoveryRecordKindBatch && recordKind != recoveryRecordKindDeltaBatch {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("unsupported batch record kind")
-	}
-	return decodeRecoveryBatchFrame(src, sectorSize, expectedSequence, recordKind, scratch, discard, false)
-}
-
 func decodeRecoveryBatchFrame(src []byte, sectorSize uint32, expectedSequence uint64, recordKind uint16, scratch []RecoveryBatchEntry, discard, withConditional bool) (RecoveryRecord, int, error) {
 	label := "batch"
 	if withConditional {
@@ -582,6 +575,14 @@ func (rj *RecoveryJournal) FitsBatch(entries []RecoveryBatchEntry) bool {
 	return rj.PreparedBatchFits(plan)
 }
 
+func (rj *RecoveryJournal) prepareBatchKind(recordKind uint16, label string, entries []RecoveryBatchEntry) (RecoveryBatchPlan, error) {
+	plan, ok := prepareRecoveryBatchForKind(recordKind, rj.header.SectorSize, entries)
+	if !ok {
+		return RecoveryBatchPlan{}, fmt.Errorf("%w: %s record length", ErrInvalidWrite, label)
+	}
+	return plan, nil
+}
+
 // PrepareBatch validates and sizes one batch without allocating. The returned
 // opaque plan can be reused for the capacity decision, append, and accounting.
 // AppendPreparedBatch still validates every entry while encoding: a body-size
@@ -590,13 +591,7 @@ func (rj *RecoveryJournal) FitsBatch(entries []RecoveryBatchEntry) bool {
 func (rj *RecoveryJournal) PrepareBatch(
 	entries []RecoveryBatchEntry,
 ) (RecoveryBatchPlan, error) {
-	plan, ok := prepareRecoveryBatch(rj.header.SectorSize, entries)
-	if !ok {
-		return RecoveryBatchPlan{}, fmt.Errorf(
-			"%w: batch record length", ErrInvalidWrite,
-		)
-	}
-	return plan, nil
+	return rj.prepareBatchKind(recoveryRecordKindBatch, "batch", entries)
 }
 
 // FitsDeltaBatch reports whether one consecutive-generation delta batch would
@@ -615,13 +610,7 @@ func (rj *RecoveryJournal) FitsDeltaBatch(entries []RecoveryBatchEntry) bool {
 func (rj *RecoveryJournal) PrepareDeltaBatch(
 	entries []RecoveryBatchEntry,
 ) (RecoveryBatchPlan, error) {
-	plan, ok := prepareRecoveryDeltaBatch(rj.header.SectorSize, entries)
-	if !ok {
-		return RecoveryBatchPlan{}, fmt.Errorf(
-			"%w: delta batch record length", ErrInvalidWrite,
-		)
-	}
-	return plan, nil
+	return rj.prepareBatchKind(recoveryRecordKindDeltaBatch, "delta batch", entries)
 }
 
 func (rj *RecoveryJournal) preparedBatchEnd(plan RecoveryBatchPlan) (uint64, error) {
@@ -675,9 +664,9 @@ func (rj *RecoveryJournal) AppendPreparedDeltaBatch(generation uint64, entries [
 }
 
 func (rj *RecoveryJournal) appendBatchKind(recordKind uint16, generation uint64, entries []RecoveryBatchEntry) (uint64, error) {
-	plan, ok := prepareRecoveryBatchForKind(recordKind, rj.header.SectorSize, entries)
-	if !ok {
-		return 0, fmt.Errorf("%w: batch record length", ErrInvalidWrite)
+	plan, err := rj.prepareBatchKind(recordKind, "batch", entries)
+	if err != nil {
+		return 0, err
 	}
 	return rj.appendPreparedBatchWith(recordKind, generation, RecoveryConditionalHeader{}, entries, plan, false)
 }
@@ -707,7 +696,7 @@ func (rj *RecoveryJournal) appendPreparedBatchWith(
 	offset := int64(recoveryJournalRegionStart) + int64(rj.cursor)
 	written, err := rj.writeEncoded(plan.padded, offset, func(dst []byte) (int, error) {
 		if withConditional {
-			return encodeRecoveryConditionalBatchRecordPrepared(dst, rj.header.SectorSize, rec, plan)
+			return encodeRecoveryBatchFrame(dst, rj.header.SectorSize, rec, plan, true)
 		}
 		if wireKind, ok := vjwWireKindFor(recordKind); ok {
 			var compPadded int
