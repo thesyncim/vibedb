@@ -383,10 +383,8 @@ func (e *colExpr) evalArithmetic(rows int, x, y *colVec) (*colVec, error) {
 }
 
 func colMul(a, b int64) (int64, bool) {
-	hi, lo := bits.Mul64(uint64(a), uint64(b))
-	hi -= uint64(a>>63) & uint64(b)
-	hi -= uint64(b>>63) & uint64(a)
-	return int64(lo), int64(hi) == int64(lo)>>63
+	hi, lo := colWide(a, b)
+	return int64(lo), hi == int64(lo)>>63
 }
 
 func (e *colExpr) evalUnary(rows int, x *colVec) (*colVec, error) {

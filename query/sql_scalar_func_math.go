@@ -9,18 +9,31 @@ import (
 	"github.com/thesyncim/vibeexpr/sqldecimal"
 )
 
+func (r *statementScalar) requireNumberPair(name string, argIdx []int32) (float64, float64, error) {
+	if len(argIdx) != 2 {
+		return 0, 0, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
+	}
+	a, err := requireNumberArg(name, r.values[argIdx[0]])
+	if err != nil {
+		return 0, 0, err
+	}
+	b, err := requireNumberArg(name, r.values[argIdx[1]])
+	return a, b, err
+}
+
+func finiteFloatResult(arena *[]byte, res float64) (statementScalarValue, error) {
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return statementScalarValue{}, ErrScalarNumericRange
+	}
+	return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+}
+
 func (r *statementScalar) evalMathFunc(
 	name string,
 	argIdx []int32,
 	argc int,
 	arena *[]byte,
 ) (statementScalarValue, error) {
-	finiteFloat := func(res float64) (statementScalarValue, error) {
-		if math.IsNaN(res) || math.IsInf(res, 0) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
-	}
 	switch name {
 	case "ceil", "ceiling", "floor":
 		if argc == 1 {
@@ -53,11 +66,7 @@ func (r *statementScalar) evalMathFunc(
 			return statementScalarValue{value: arenaFloatScalar(arena, math.Trunc(n))}, nil
 		}
 		if argc == 2 {
-			n, err := requireNumberArg(name, r.values[argIdx[0]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			scale, err := requireNumberArg(name, r.values[argIdx[1]])
+			n, scale, err := r.requireNumberPair(name, argIdx)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
@@ -69,18 +78,11 @@ func (r *statementScalar) evalMathFunc(
 		}
 		return statementScalarValue{}, fmt.Errorf("%w: %s takes 1 or 2 arguments", ErrScalarType, name)
 	case "power", "pow":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
-		}
-		a, err := requireNumberArg(name, r.values[argIdx[0]])
+		a, b, err := r.requireNumberPair(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		b, err := requireNumberArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		return finiteFloat(math.Pow(a, b))
+		return finiteFloatResult(arena, math.Pow(a, b))
 	case "sqrt":
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
@@ -151,18 +153,14 @@ func (r *statementScalar) evalMathFunc(
 			}
 			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival % arg1.value.ival}}, nil
 		}
-		a, err := requireNumberArg(name, arg0)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		b, err := requireNumberArg(name, arg1)
+		a, b, err := r.requireNumberPair(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
 		if b == 0 {
 			return statementScalarValue{}, ErrScalarDivisionByZero
 		}
-		return finiteFloat(math.Mod(a, b))
+		return finiteFloatResult(arena, math.Mod(a, b))
 	case "sign":
 		if argc == 1 {
 			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
@@ -194,7 +192,7 @@ func (r *statementScalar) evalMathFunc(
 		if n <= 0 {
 			return statementScalarValue{}, ErrScalarNumericRange
 		}
-		return finiteFloat(math.Log(n))
+		return finiteFloatResult(arena, math.Log(n))
 	case "log", "log10":
 		if argc == 1 {
 			n, err := requireNumberArg(name, r.values[argIdx[0]])
@@ -204,21 +202,17 @@ func (r *statementScalar) evalMathFunc(
 			if n <= 0 {
 				return statementScalarValue{}, ErrScalarNumericRange
 			}
-			return finiteFloat(math.Log10(n))
+			return finiteFloatResult(arena, math.Log10(n))
 		}
 		if argc == 2 && name == "log" {
-			base, err := requireNumberArg(name, r.values[argIdx[0]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			val, err := requireNumberArg(name, r.values[argIdx[1]])
+			base, val, err := r.requireNumberPair(name, argIdx)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
 			if base <= 0 || base == 1 || val <= 0 {
 				return statementScalarValue{}, ErrScalarNumericRange
 			}
-			return finiteFloat(math.Log(val) / math.Log(base))
+			return finiteFloatResult(arena, math.Log(val)/math.Log(base))
 		}
 		return statementScalarValue{}, fmt.Errorf("%w: %s invalid argument count", ErrScalarType, name)
 	case "exp":
@@ -226,7 +220,7 @@ func (r *statementScalar) evalMathFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return finiteFloat(math.Exp(n))
+		return finiteFloatResult(arena, math.Exp(n))
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
@@ -241,10 +235,6 @@ func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
 		return 0, err
 	}
 	return res, nil
-}
-
-func parseLeadingSign(raw []byte) (int, bool, bool) {
-	return sqldecimal.ParseLeadingSign(raw)
 }
 
 func parseASCIIInt64(raw []byte) (int64, bool) {

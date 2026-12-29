@@ -381,14 +381,18 @@ func selectNeedsPostScalarOrder(tree *sqlast.SelectStmt) bool {
 	return false
 }
 
+func isScalarPredicateLeaf(expr *sqlast.Expr) bool {
+	return expr.Kind == sqlast.ExprScalarCompare || expr.Kind == sqlast.ExprScalarIsNull ||
+		expr.Kind == sqlast.ExprScalarTruth ||
+		(expr.Kind == sqlast.ExprArrayQuant && expr.ScalarLeft != nil) ||
+		(expr.Kind == sqlast.ExprLike && (expr.ScalarLeft != nil || expr.ScalarRight != nil))
+}
+
 func exprHasScalar(expr *sqlast.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if expr.Kind == sqlast.ExprScalarCompare || expr.Kind == sqlast.ExprScalarIsNull ||
-		expr.Kind == sqlast.ExprScalarTruth ||
-		(expr.Kind == sqlast.ExprArrayQuant && expr.ScalarLeft != nil) ||
-		(expr.Kind == sqlast.ExprLike && (expr.ScalarLeft != nil || expr.ScalarRight != nil)) {
+	if isScalarPredicateLeaf(expr) {
 		return true
 	}
 	for _, kid := range expr.Kids {
@@ -743,10 +747,7 @@ func firstScalarExprPos(expr *sqlast.Expr) int {
 	if expr == nil {
 		return 0
 	}
-	if expr.Kind == sqlast.ExprScalarCompare || expr.Kind == sqlast.ExprScalarIsNull ||
-		expr.Kind == sqlast.ExprScalarTruth ||
-		(expr.Kind == sqlast.ExprArrayQuant && expr.ScalarLeft != nil) ||
-		(expr.Kind == sqlast.ExprLike && (expr.ScalarLeft != nil || expr.ScalarRight != nil)) {
+	if isScalarPredicateLeaf(expr) {
 		return expr.Pos
 	}
 	for _, kid := range expr.Kids {

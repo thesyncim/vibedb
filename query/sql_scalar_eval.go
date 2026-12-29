@@ -57,225 +57,24 @@ func (r *statementScalar) evalNodes(
 		case statementScalarNull:
 			value.value = scalar{kind: kindNull}
 		case statementScalarUnary:
-			left := r.values[node.left]
-			if left.value.kind == kindNull {
-				value.value = scalar{kind: kindNull}
-				break
-			}
-			if left.value.kind == kindString && r.nodes[node.left].isInterval {
-				if out, ok, err := evalIntervalUnary(arena, left.value.sval, node.op == sqlast.ScalarNegative); ok {
-					if err != nil {
-						return err
-					}
-					value.value = out
-					break
-				}
-			}
-			if left.value.kind != kindNumber {
-				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
-			}
-			if node.sqlType.IsInteger() {
-				v, err := node.evalIntegerNegate(left.value)
-				if err != nil {
-					return err
-				}
-				value.value = scalar{kind: kindNumber, isInt: true, ival: v}
-				break
-			}
-			if node.op == sqlast.ScalarPositive {
-				value = left
-				break
-			}
-			if left.value.isInt && left.value.ival != math.MinInt64 {
-				value.value = scalar{kind: kindNumber, isInt: true, ival: -left.value.ival}
-				break
-			}
-			var leftBuf [24]byte
-			leftNum := scalarIntNum(left.value, &leftBuf)
-			start := len(*arena)
 			var err error
-			*arena, _, err = r.decimal.binary(sqlScalarSubtract, zeroNumberBytes, leftNum, node.pos, *arena, budget)
+			value, err = r.evalUnaryNode(node, arena, budget)
 			if err != nil {
 				return err
 			}
-			value.value = classifyComputedNumber((*arena)[start:])
 		case statementScalarBinary:
-			left, right := r.values[node.left], r.values[node.right]
-			if left.value.kind == kindNull || right.value.kind == kindNull {
-				value.value = scalar{kind: kindNull}
-				break
-			}
-			if node.op == sqlast.ScalarSubscript {
-				subVal, subErr := evalScalarSubscript(left, right, arena)
-				if subErr != nil {
-					return subErr
-				}
-				value = subVal
-				break
-			}
-			if node.op == sqlast.ScalarTSMatch {
-				tsVal, tsErr := r.evalTSMatch(left, right)
-				if tsErr != nil {
-					return tsErr
-				}
-				value = tsVal
-				break
-			}
-			if node.op == sqlast.ScalarOverlaps {
-				ovVal, ovErr := evalScalarOverlaps(left, right)
-				if ovErr != nil {
-					return ovErr
-				}
-				value = ovVal
-				break
-			}
-			if node.op.VectorDistance() {
-				vecVal, vecErr := r.evalVectorBinaryOp(node.op, left, right, arena)
-				if vecErr != nil {
-					return vecErr
-				}
-				value = vecVal
-				break
-			}
-			if node.op == sqlast.ScalarConcat {
-				if r.isTSVectorScalarNode(node.left) || r.isTSVectorScalarNode(node.right) {
-					tsvVal, tsvErr := r.evalTSVectorConcat(left, right, arena)
-					if tsvErr != nil {
-						return tsvErr
-					}
-					value = tsvVal
-					break
-				}
-				if left.value.kind == kindContainer || right.value.kind == kindContainer ||
-					r.nodes[node.left].isJSON || r.nodes[node.right].isJSON {
-					jbVal, jbErr := evalJSONBConcat(left, right, arena, intermediate, intermediateCharge)
-					if jbErr != nil {
-						return jbErr
-					}
-					value = jbVal
-					break
-				}
-				if left.value.kind != kindString || right.value.kind != kindString {
-					return &ScalarTypeError{Pos: node.pos, Operation: "concatenation", Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
-				}
-				need := saturatedBytes(int64(len(left.value.sval)), int64(len(right.value.sval)))
-				if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar concatenation workspace"); err != nil {
-					return err
-				}
-				growScalarArena(arena, int(need))
-				start := len(*arena)
-				*arena = append(*arena, left.value.sval...)
-				*arena = append(*arena, right.value.sval...)
-				value.value = scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}
-				break
-			}
-			if node.op == sqlast.ScalarSubtract && left.value.kind == kindContainer {
-				jbVal, jbErr := evalJSONBDelete(node.pos, left, right, arena, intermediate, intermediateCharge)
-				if jbErr != nil {
-					return jbErr
-				}
-				value = jbVal
-				break
-			}
-			if (node.op == sqlast.ScalarAdd || node.op == sqlast.ScalarSubtract) &&
-				left.value.kind == kindString && right.value.kind == kindString {
-				if r.nodes[node.left].isInterval && r.nodes[node.right].isInterval {
-					if out, ok, err := evalIntervalBinary(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
-						if err != nil {
-							return err
-						}
-						value.value = out
-						break
-					}
-				}
-				if out, ok := evalTimestampIntervalArith(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
-					value.value = out
-					break
-				}
-			}
-			if node.op == sqlast.ScalarMultiply {
-				if left.value.kind == kindNumber && right.value.kind == kindString && r.nodes[node.right].isInterval {
-					if factor, ok := scalarNumberToFloat64(left.value); ok {
-						if out, scaled := evalIntervalScale(arena, right.value.sval, factor, false); scaled {
-							value.value = out
-							break
-						}
-					}
-				} else if left.value.kind == kindString && right.value.kind == kindNumber && r.nodes[node.left].isInterval {
-					if factor, ok := scalarNumberToFloat64(right.value); ok {
-						if out, scaled := evalIntervalScale(arena, left.value.sval, factor, false); scaled {
-							value.value = out
-							break
-						}
-					}
-				}
-			}
-			if node.op == sqlast.ScalarDivide && left.value.kind == kindString && right.value.kind == kindNumber && r.nodes[node.left].isInterval {
-				if factor, ok := scalarNumberToFloat64(right.value); ok {
-					if _, _, _, _, isInterval := parsePGInterval(left.value.sval); isInterval {
-						if factor == 0 {
-							return &ScalarDivisionByZeroError{Pos: node.pos}
-						}
-						if out, scaled := evalIntervalScale(arena, left.value.sval, factor, true); scaled {
-							value.value = out
-							break
-						}
-					}
-				}
-			}
-			if node.op == sqlast.ScalarModulo &&
-				left.value.kind == kindString && right.value.kind == kindString {
-				simVal, simErr := r.evalTrgmSimilarityOp(left, right)
-				if simErr != nil {
-					return simErr
-				}
-				value = simVal
-				break
-			}
-			if left.value.kind != kindNumber || right.value.kind != kindNumber {
-				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
-			}
-			if node.sqlType.IsInteger() {
-				v, err := node.evalIntegerBinary(left.value, right.value)
-				if err != nil {
-					return err
-				}
-				value.value = scalar{kind: kindNumber, isInt: true, ival: v}
-				break
-			}
-			if left.value.isInt && right.value.isInt {
-				if fast, ok := evalInt64Binary(node.op, left.value.ival, right.value.ival); ok {
-					value.value = scalar{kind: kindNumber, isInt: true, ival: fast}
-					break
-				}
-			}
-			op, ok := decimalOperation(node.op)
-			if !ok {
-				return fmt.Errorf("query: invalid scalar operation %d", node.op)
-			}
-			if op == sqlScalarDivide && node.sqlType.IsInteger() {
-				op = sqlScalarIntegerDivide
-			}
-			var leftBuf, rightBuf [24]byte
-			leftNum := scalarIntNum(left.value, &leftBuf)
-			rightNum := scalarIntNum(right.value, &rightBuf)
-			start := len(*arena)
 			var err error
-			*arena, _, err = r.decimal.binary(op, leftNum, rightNum, node.pos, *arena, budget)
+			value, err = r.evalBinaryNode(node, arena, budget, intermediate, intermediateCharge)
 			if err != nil {
 				return err
 			}
-			value.value = classifyComputedNumber((*arena)[start:])
 		case statementScalarCast:
 			left := r.values[node.left]
 			if node.cast != sqlast.ScalarCastNumeric || !node.sqlType.IsInteger() {
 				left.materializeInt(arena)
 			}
 			var err error
-			value, err = r.evalCast(
-				node, left, arena, budget,
-				intermediate, intermediateCharge,
-			)
+			value, err = r.evalCast(node, left, arena, budget, intermediate, intermediateCharge)
 			if err != nil {
 				return err
 			}
@@ -284,48 +83,36 @@ func (r *statementScalar) evalNodes(
 			if value.value.kind != kindNull && value.value.kind != kindBool {
 				return &ScalarTypeError{Pos: node.pos, Operation: "Boolean predicate", Left: valueTypeOfScalar(value.value), Right: TypeBool}
 			}
-		case statementScalarConditionalNode:
+		case statementScalarConditionalNode, statementScalarCaseNode, statementScalarPredicateNode:
+			ctx := scalarEvalCtx{
+				result: result, row: row, arena: arena, budget: budget,
+				intermediate: intermediate, charge: intermediateCharge, cancel: cancel,
+			}
 			var err error
-			value, err = r.evalConditional(result, row, node, arena, budget,
-				intermediate, intermediateCharge, cancel)
-			if err != nil {
-				return err
-			}
-			if node.skip <= int32(i) || int(node.skip) > end {
-				return fmt.Errorf("query: malformed scalar conditional program range")
-			}
-			i = int(node.skip) - 1
-		case statementScalarCaseNode:
-			var err error
-			value, err = r.evalCase(
-				result, row, node, arena, budget,
-				intermediate, intermediateCharge, cancel,
-			)
-			if err != nil {
-				return err
-			}
-			if node.skip <= int32(i) || int(node.skip) > end {
-				return fmt.Errorf("query: malformed scalar CASE program range")
-			}
-			i = int(node.skip) - 1
-		case statementScalarPredicateNode:
-			truth, err := r.evalCasePredicate(
-				result, row, node.left, arena, budget,
-				intermediate, intermediateCharge, cancel,
-			)
-			if err != nil {
-				return err
-			}
-			switch truth {
-			case triTrue:
-				value = statementScalarValue{value: scalar{kind: kindBool, bval: true}}
-			case triFalse:
-				value = statementScalarValue{value: scalar{kind: kindBool, bval: false}}
+			switch node.kind {
+			case statementScalarConditionalNode:
+				value, err = r.evalConditional(&ctx, node)
+			case statementScalarCaseNode:
+				value, err = r.evalCase(&ctx, node)
 			default:
-				value = statementScalarValue{value: scalar{kind: kindNull}}
+				var truth tri
+				truth, err = r.evalCasePredicate(&ctx, node.left)
+				if err == nil {
+					switch truth {
+					case triTrue:
+						value = statementScalarValue{value: scalar{kind: kindBool, bval: true}}
+					case triFalse:
+						value = statementScalarValue{value: scalar{kind: kindBool, bval: false}}
+					default:
+						value = statementScalarValue{value: scalar{kind: kindNull}}
+					}
+				}
+			}
+			if err != nil {
+				return err
 			}
 			if node.skip <= int32(i) || int(node.skip) > end {
-				return fmt.Errorf("query: malformed scalar predicate program range")
+				return fmt.Errorf("query: malformed scalar program skip range")
 			}
 			i = int(node.skip) - 1
 		case statementScalarSubqueryNode:
@@ -338,6 +125,150 @@ func (r *statementScalar) evalNodes(
 		r.values[write] = value
 	}
 	return nil
+}
+
+func (r *statementScalar) evalUnaryNode(node *statementScalarNode, arena *[]byte, budget *aggregateBudget) (statementScalarValue, error) {
+	left := r.values[node.left]
+	if left.value.kind == kindNull {
+		return statementScalarValue{value: scalar{kind: kindNull}}, nil
+	}
+	if left.value.kind == kindString && r.nodes[node.left].isInterval {
+		if out, ok, err := evalIntervalUnary(arena, left.value.sval, node.op == sqlast.ScalarNegative); ok {
+			return statementScalarValue{value: out}, err
+		}
+	}
+	if left.value.kind != kindNumber {
+		return statementScalarValue{}, &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
+	}
+	if node.sqlType.IsInteger() {
+		v, err := node.evalIntegerNegate(left.value)
+		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: v}}, err
+	}
+	if node.op == sqlast.ScalarPositive {
+		return left, nil
+	}
+	if left.value.isInt && left.value.ival != math.MinInt64 {
+		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: -left.value.ival}}, nil
+	}
+	var leftBuf [24]byte
+	start := len(*arena)
+	var err error
+	*arena, _, err = r.decimal.binary(sqlScalarSubtract, zeroNumberBytes, scalarIntNum(left.value, &leftBuf), node.pos, *arena, budget)
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+}
+
+func (r *statementScalar) evalBinaryNode(
+	node *statementScalarNode, arena *[]byte, budget *aggregateBudget,
+	intermediate *intermediateBudget, intermediateCharge *int64,
+) (statementScalarValue, error) {
+	left, right := r.values[node.left], r.values[node.right]
+	if left.value.kind == kindNull || right.value.kind == kindNull {
+		return statementScalarValue{value: scalar{kind: kindNull}}, nil
+	}
+	switch node.op {
+	case sqlast.ScalarSubscript:
+		return evalScalarSubscript(left, right, arena)
+	case sqlast.ScalarTSMatch:
+		return r.evalTSMatch(left, right)
+	case sqlast.ScalarOverlaps:
+		return evalScalarOverlaps(left, right)
+	case sqlast.ScalarConcat:
+		if r.isTSVectorScalarNode(node.left) || r.isTSVectorScalarNode(node.right) {
+			return r.evalTSVectorConcat(left, right, arena)
+		}
+		if left.value.kind == kindContainer || right.value.kind == kindContainer ||
+			r.nodes[node.left].isJSON || r.nodes[node.right].isJSON {
+			return evalJSONBConcat(left, right, arena, intermediate, intermediateCharge)
+		}
+		if left.value.kind != kindString || right.value.kind != kindString {
+			return statementScalarValue{}, &ScalarTypeError{Pos: node.pos, Operation: "concatenation", Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
+		}
+		need := saturatedBytes(int64(len(left.value.sval)), int64(len(right.value.sval)))
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar concatenation workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
+		start := len(*arena)
+		*arena = append(*arena, left.value.sval...)
+		*arena = append(*arena, right.value.sval...)
+		return arenaStringValue(arena, start), nil
+	}
+	if node.op.VectorDistance() {
+		return r.evalVectorBinaryOp(node.op, left, right, arena)
+	}
+	if node.op == sqlast.ScalarSubtract && left.value.kind == kindContainer {
+		return evalJSONBDelete(node.pos, left, right, arena, intermediate, intermediateCharge)
+	}
+	if (node.op == sqlast.ScalarAdd || node.op == sqlast.ScalarSubtract) &&
+		left.value.kind == kindString && right.value.kind == kindString {
+		if r.nodes[node.left].isInterval && r.nodes[node.right].isInterval {
+			if out, ok, err := evalIntervalBinary(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
+				return statementScalarValue{value: out}, err
+			}
+		}
+		if out, ok := evalTimestampIntervalArith(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
+			return statementScalarValue{value: out}, nil
+		}
+	}
+	if node.op == sqlast.ScalarMultiply {
+		num, iv := left.value, right.value
+		ivNode := r.nodes[node.right].isInterval
+		if left.value.kind == kindString && right.value.kind == kindNumber {
+			num, iv, ivNode = right.value, left.value, r.nodes[node.left].isInterval
+		}
+		if ivNode && num.kind == kindNumber && iv.kind == kindString {
+			if factor, ok := scalarNumberToFloat64(num); ok {
+				if out, scaled := evalIntervalScale(arena, iv.sval, factor, false); scaled {
+					return statementScalarValue{value: out}, nil
+				}
+			}
+		}
+	}
+	if node.op == sqlast.ScalarDivide && left.value.kind == kindString && right.value.kind == kindNumber && r.nodes[node.left].isInterval {
+		if factor, ok := scalarNumberToFloat64(right.value); ok {
+			if _, _, _, _, isInterval := parsePGInterval(left.value.sval); isInterval {
+				if factor == 0 {
+					return statementScalarValue{}, &ScalarDivisionByZeroError{Pos: node.pos}
+				}
+				if out, scaled := evalIntervalScale(arena, left.value.sval, factor, true); scaled {
+					return statementScalarValue{value: out}, nil
+				}
+			}
+		}
+	}
+	if node.op == sqlast.ScalarModulo && left.value.kind == kindString && right.value.kind == kindString {
+		return r.evalTrgmSimilarityOp(left, right)
+	}
+	if left.value.kind != kindNumber || right.value.kind != kindNumber {
+		return statementScalarValue{}, &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
+	}
+	if node.sqlType.IsInteger() {
+		v, err := node.evalIntegerBinary(left.value, right.value)
+		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: v}}, err
+	}
+	if left.value.isInt && right.value.isInt {
+		if fast, ok := evalInt64Binary(node.op, left.value.ival, right.value.ival); ok {
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: fast}}, nil
+		}
+	}
+	op, ok := decimalOperation(node.op)
+	if !ok {
+		return statementScalarValue{}, fmt.Errorf("query: invalid scalar operation %d", node.op)
+	}
+	if op == sqlScalarDivide && node.sqlType.IsInteger() {
+		op = sqlScalarIntegerDivide
+	}
+	var leftBuf, rightBuf [24]byte
+	start := len(*arena)
+	var err error
+	*arena, _, err = r.decimal.binary(op, scalarIntNum(left.value, &leftBuf), scalarIntNum(right.value, &rightBuf), node.pos, *arena, budget)
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
 }
 
 func (r *statementScalar) validateResult(result *Result) error {
@@ -578,20 +509,16 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 	node := &r.predicates[index]
 	var out tri
 	switch node.kind {
-	case sqlast.ExprAnd:
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		shortCircuit := triFalse
 		out = triTrue
-		for _, kid := range node.kids {
-			out = andTri(out, r.evalPredicate(kid))
-			if out == triFalse {
-				break
-			}
+		if node.kind == sqlast.ExprOr {
+			shortCircuit, out = triTrue, triFalse
 		}
-	case sqlast.ExprOr:
-		out = triFalse
 		for _, kid := range node.kids {
 			value := r.evalPredicate(kid)
-			if value == triTrue {
-				out = triTrue
+			if value == shortCircuit {
+				out = shortCircuit
 				break
 			}
 			if value == triUnknown {

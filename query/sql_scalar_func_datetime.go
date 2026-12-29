@@ -194,49 +194,22 @@ func addPGInterval(ts time.Time, years, months, days int, dur time.Duration) tim
 }
 
 func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtract bool) (scalar, bool) {
-	ts, hasTime, ok := parseTimestampForArith(tsStr)
-	if !ok {
-		// An infinite timestamp stays the same whatever is added to it.
-		if infinite, ok := sqlast.InfiniteTimestamp(tsStr); ok {
-			_, _, _, _, ok = parsePGInterval(intervalStr)
-			return scalar{kind: kindString, sval: infinite}, ok
-		}
-		if infinite, ok := sqlast.InfiniteTimestamp(intervalStr); ok && !subtract {
-			_, _, _, _, ok = parsePGInterval(tsStr)
-			return scalar{kind: kindString, sval: infinite}, ok
-		}
-		if !subtract {
-			// Support commutative INTERVAL + TIMESTAMP addition.
-			if ts2, hasTime2, ok2 := parseTimestampForArith(intervalStr); ok2 {
-				years, months, days, dur, iok := parsePGInterval(tsStr)
-				if iok {
-					res := addPGInterval(ts2, years, months, days, dur)
-					start := len(*arena)
-					if !hasTime2 && dur == 0 {
-						*arena = appendISODate(*arena, res)
-					} else {
-						*arena = appendCanonicalTimestampUTC(*arena, res)
-					}
-					return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
-				}
-			}
-		}
-		return scalar{}, false
-	}
 	years, months, days, dur, ok := parsePGInterval(intervalStr)
+	if !ok && !subtract {
+		// Support commutative INTERVAL + TIMESTAMP addition and INTERVAL + infinity.
+		if years2, months2, days2, dur2, iok := parsePGInterval(tsStr); iok {
+			tsStr, years, months, days, dur, ok = intervalStr, years2, months2, days2, dur2, true
+		}
+	}
 	if !ok {
 		return scalar{}, false
 	}
-	if subtract {
-		years, months, days, dur = -years, -months, -days, -dur
-	}
-	res := addPGInterval(ts, years, months, days, dur)
 	start := len(*arena)
-	if !hasTime && dur == 0 {
-		*arena = appendISODate(*arena, res)
-	} else {
-		*arena = appendCanonicalTimestampUTC(*arena, res)
+	out, ok := sqldatetime.AppendTimestampIntervalArith(*arena, tsStr, years, months, days, dur, subtract)
+	if !ok {
+		return scalar{}, false
 	}
+	*arena = out
 	return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
 }
 

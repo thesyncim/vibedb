@@ -624,7 +624,9 @@ func (s *relationSpool) borrowCells(
 		}
 		cell := &cells[i]
 		switch {
-		case cell.raw == nil, cell.kind == TypeString && !cellTextAliasesRaw(*cell):
+		case cell.raw == nil, cell.kind == TypeString && !cellTextAliasesRaw(*cell), cell.kind == TypeBool, cell.kind == TypeNumber:
+			// Materialize missing spellings and pack primitive bools/numbers
+			// into pointer-free spoolCell + byte slab instead of extScalars.
 			value, err := s.ownCellGrow(*cell, cancel, frame, resource, charge)
 			if err != nil {
 				return err
@@ -644,15 +646,6 @@ func (s *relationSpool) borrowCells(
 				}
 				dst[i] = value
 			}
-		case cell.kind == TypeBool, cell.kind == TypeNumber:
-			// Pack primitive bools and numbers (int64 / compact decimal) into
-			// pointer-free spoolCell + byte slab instead of extScalars []scalar
-			// (avoids 3 GC pointers / 88 B per cell).
-			value, err := s.ownCellGrow(*cell, cancel, frame, resource, charge)
-			if err != nil {
-				return err
-			}
-			dst[i] = value
 		case cell.kind == TypeString:
 			dst[i] = s.setExternal(scalar{kind: kindString, sval: cell.text, raw: cell.raw})
 		default:

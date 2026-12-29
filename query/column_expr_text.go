@@ -1,9 +1,7 @@
 package query
 
 import (
-	"encoding/binary"
-	"unicode"
-	"unicode/utf8"
+	"github.com/thesyncim/vibeexpr/sqltext"
 )
 
 // evalLines is evalVerdicts for LIKE on strings that are stored in one piece. It
@@ -91,97 +89,12 @@ func likeMatchFast(l *colLike, s []byte) bool {
 }
 
 func (e *colExpr) foldOne(dictIdx int, s []byte, upper bool, grew *bool) colString {
-	var orAll, mask uint64
-	i := 0
-	if upper {
-		for ; i+8 <= len(s); i += 8 {
-			w := binary.LittleEndian.Uint64(s[i:])
-			orAll |= w
-			mask |= (w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)
-		}
-	} else {
-		for ; i+8 <= len(s); i += 8 {
-			w := binary.LittleEndian.Uint64(s[i:])
-			orAll |= w
-			mask |= (w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)
-		}
-	}
-	if orAll&0x8080808080808080 != 0 {
-		return e.foldUnicode(dictIdx, s, upper, grew)
-	}
-	needsFold := mask&0x8080808080808080 != 0
-	for ; i < len(s); i++ {
-		c := s[i]
-		if c >= utf8.RuneSelf {
-			return e.foldUnicode(dictIdx, s, upper, grew)
-		}
-		if upper {
-			if c >= 'a' && c <= 'z' {
-				needsFold = true
-			}
-		} else if c >= 'A' && c <= 'Z' {
-			needsFold = true
-		}
-	}
-	if !needsFold {
+	start, oldCap := len(e.foldBuf), cap(e.foldBuf)
+	buf, changed := sqltext.AppendCaseBytes(e.foldBuf, s, !upper)
+	if !changed {
 		return colString{text: s}
 	}
-	start := len(e.foldBuf)
-	end := start + len(s)
-	if end > cap(e.foldBuf) {
-		newCap := max(cap(e.foldBuf)*2, end+64)
-		grown := make([]byte, start, newCap)
-		copy(grown, e.foldBuf)
-		e.foldBuf = grown
-		*grew = true
-	}
-	e.foldBuf = e.foldBuf[:end]
-	dst := e.foldBuf[start:end:end]
-	j := 0
-	if upper {
-		for ; j+8 <= len(s); j += 8 {
-			w := binary.LittleEndian.Uint64(s[j:])
-			m := ((w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)) & 0x8080808080808080
-			binary.LittleEndian.PutUint64(dst[j:], w&^(m>>2))
-		}
-		for ; j < len(s); j++ {
-			c := s[j]
-			if c >= 'a' && c <= 'z' {
-				c -= 'a' - 'A'
-			}
-			dst[j] = c
-		}
-	} else {
-		for ; j+8 <= len(s); j += 8 {
-			w := binary.LittleEndian.Uint64(s[j:])
-			m := ((w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)) & 0x8080808080808080
-			binary.LittleEndian.PutUint64(dst[j:], w|(m>>2))
-		}
-		for ; j < len(s); j++ {
-			c := s[j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			dst[j] = c
-		}
-	}
-	return e.foldedString(dictIdx, start)
-}
-
-// Unicode case mappings can change encoded length. Record offsets just as
-// for ASCII so a later buffer growth can rebase all dictionary views.
-func (e *colExpr) foldUnicode(dictIdx int, s []byte, upper bool, grew *bool) colString {
-	start, oldCap := len(e.foldBuf), cap(e.foldBuf)
-	for len(s) > 0 {
-		r, n := utf8.DecodeRune(s)
-		s = s[n:]
-		if upper {
-			r = unicode.ToUpper(r)
-		} else {
-			r = unicode.ToLower(r)
-		}
-		e.foldBuf = utf8.AppendRune(e.foldBuf, r)
-	}
+	e.foldBuf = buf
 	if cap(e.foldBuf) != oldCap {
 		*grew = true
 	}

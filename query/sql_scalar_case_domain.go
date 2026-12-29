@@ -124,9 +124,10 @@ func typedSimpleCaseComparison(expr *sqlast.ScalarExpr) bool {
 }
 
 func typedCaseResults(expr *sqlast.ScalarExpr) bool {
-	if expr == nil || expr.Kind != sqlast.ScalarCase {
-		return false
-	}
+	return expr != nil && expr.Kind == sqlast.ScalarCase && hasTypedCaseResult(expr)
+}
+
+func hasTypedCaseResult(expr *sqlast.ScalarExpr) bool {
 	if scalarExpressionHasTypedResult(expr.Else) {
 		return true
 	}
@@ -149,18 +150,9 @@ func scalarExpressionHasTypedResult(expr *sqlast.ScalarExpr) bool {
 		return true
 	}
 	if expr.Kind != sqlast.ScalarCase {
-		return scalarExpressionHasTypedResult(expr.Left) ||
-			scalarExpressionHasTypedResult(expr.Right)
+		return scalarExpressionHasTypedResult(expr.Left) || scalarExpressionHasTypedResult(expr.Right)
 	}
-	if scalarExpressionHasTypedResult(expr.Else) {
-		return true
-	}
-	for i := range expr.Whens {
-		if scalarExpressionHasTypedResult(expr.Whens[i].Result) {
-			return true
-		}
-	}
-	return false
+	return hasTypedCaseResult(expr)
 }
 
 // validateTypedCaseResultDomains gives the PostgreSQL typed-constant seam the
