@@ -14,12 +14,15 @@ import (
 
 // classifyTempStatement inspects tree to determine whether it is a temp-target
 // operation (tempOp) and/or depends on at least one temp table (hasTempDep).
-func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTempDep bool) {
+func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp, hasTempDep bool) {
 	if tree == nil {
 		return false, false
 	}
-	checkDeps := func(deps []physicalDependency) bool {
-		for _, dep := range deps {
+	hasDep := func(q *sqlast.SelectStmt) bool {
+		if q == nil {
+			return false
+		}
+		for _, dep := range selectExecutablePhysicalDependencies(q) {
 			if c.isTempName(dep.name) {
 				return true
 			}
@@ -28,20 +31,17 @@ func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTe
 	}
 	switch tree.Kind {
 	case sqlast.KindCreateTable:
-		if tree.CreateTable != nil && tree.CreateTable.Temporary {
+		if tree.CreateTable == nil {
+			return false, false
+		}
+		if tree.CreateTable.Temporary {
 			return true, true
 		}
-		if tree.CreateTable != nil && tree.CreateTable.AsQuery != nil {
-			if checkDeps(selectExecutablePhysicalDependencies(tree.CreateTable.AsQuery)) {
-				return false, true
-			}
-		}
-		return false, false
+		return false, hasDep(tree.CreateTable.AsQuery)
 	case sqlast.KindDropTable:
 		if tree.DropTable != nil && c.isTempName(tree.DropTable.Table) {
 			return true, true
 		}
-		return false, false
 	case sqlast.KindTruncate:
 		if tree.Truncate != nil {
 			var single [1]string
@@ -51,67 +51,41 @@ func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTe
 				}
 			}
 		}
-		return false, false
 	case sqlast.KindAlterTable:
 		if tree.AlterTable != nil && c.isTempName(tree.AlterTable.Table) {
 			return true, true
 		}
-		return false, false
 	case sqlast.KindCreateIndex:
 		if tree.CreateIndex != nil && c.isTempName(tree.CreateIndex.Table) {
 			return true, true
 		}
-		return false, false
 	case sqlast.KindDropIndex:
 		if tree.DropIndex != nil && c.isTempIndex(tree.DropIndex.Name, tree.DropIndex.Table) {
 			return true, true
 		}
-		return false, false
 	case sqlast.KindInsert:
-		if tree.Insert == nil {
-			return false, false
+		if tree.Insert != nil {
+			target := c.isTempName(tree.Insert.Table)
+			return target, target || hasDep(tree.Insert.Source)
 		}
-		targetTemp := c.isTempName(tree.Insert.Table)
-		sourceTemp := false
-		if tree.Insert.Source != nil {
-			sourceTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Insert.Source))
-		}
-		return targetTemp, targetTemp || sourceTemp
 	case sqlast.KindUpdate:
-		if tree.Update == nil {
-			return false, false
+		if tree.Update != nil {
+			target := c.isTempName(tree.Update.Table)
+			return target, target || hasDep(tree.Update.Filter)
 		}
-		targetTemp := c.isTempName(tree.Update.Table)
-		filterTemp := false
-		if tree.Update.Filter != nil {
-			filterTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Update.Filter))
-		}
-		return targetTemp, targetTemp || filterTemp
 	case sqlast.KindDelete:
-		if tree.Delete == nil {
-			return false, false
+		if tree.Delete != nil {
+			target := c.isTempName(tree.Delete.Table)
+			return target, target || hasDep(tree.Delete.Filter)
 		}
-		targetTemp := c.isTempName(tree.Delete.Table)
-		filterTemp := false
-		if tree.Delete.Filter != nil {
-			filterTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Delete.Filter))
-		}
-		return targetTemp, targetTemp || filterTemp
 	case sqlast.KindMerge:
-		if tree.Merge == nil {
-			return false, false
+		if tree.Merge != nil {
+			target := c.isTempName(tree.Merge.TargetTable)
+			src := (tree.Merge.SourceTable != "" && c.isTempName(tree.Merge.SourceTable)) || hasDep(tree.Merge.SourceQuery)
+			return target, target || src
 		}
-		targetTemp := c.isTempName(tree.Merge.TargetTable)
-		srcTemp := tree.Merge.SourceTable != "" && c.isTempName(tree.Merge.SourceTable)
-		if !srcTemp && tree.Merge.SourceQuery != nil {
-			srcTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Merge.SourceQuery))
-		}
-		return targetTemp, targetTemp || srcTemp
 	case sqlast.KindSelect:
-		if tree.Select != nil && c.selectReferencesTemp(tree.Select) {
-			return false, true
-		}
-		return false, false
+		return false, tree.Select != nil && c.selectReferencesTemp(tree.Select)
 	}
 	return false, false
 }

@@ -163,9 +163,7 @@ func (c *conn) updateMemoryPoint(
 				tbl.publishFKs(tbl.rows.key(tbl.rows.order[row]))
 			}
 		} else {
-			for i := range tbl.fks {
-				tbl.fks[i].unlink(keys[0])
-			}
+			tbl.unlinkFKs(keys[0])
 			tbl.rows.remove(keys[0])
 			owned, _ := tbl.rows.insert(nextKey, doc)
 			tbl.publishFKs(owned)
@@ -301,31 +299,22 @@ func (k *memoryChangedForeignKeys) Done(ctx context.Context) error {
 			ch := &k.changes[i]
 			oldKey := byteview.String(ch.oldKey)
 			if ch.doc == nil {
-				for j := range t.fks {
-					t.fks[j].unlink(oldKey)
-				}
+				t.unlinkFKs(oldKey)
 				continue
 			}
 			newKey := byteview.String(ch.key)
 			if oldKey != newKey {
-				for j := range t.fks {
-					t.fks[j].unlink(oldKey)
-				}
+				t.unlinkFKs(oldKey)
 			}
 			row, _ := t.rows.readKey(newKey, nil)
 			if row < 0 {
 				continue
 			}
-			ownedKey := newKey
+			ownedKey := strings.Clone(newKey)
 			if t.rows.columns == nil {
 				ownedKey = t.rows.key(t.rows.order[row])
-			} else {
-				ownedKey = strings.Clone(newKey)
 			}
-			for j := range t.fks {
-				_ = t.fks[j].encode(ch.doc)
-			}
-			t.publishFKs(ownedKey)
+			t.encodeAndPublishFKs(ownedKey, ch.doc)
 		}
 		return nil
 	}
@@ -406,14 +395,7 @@ func (mc *memoryChangedCascade) Done(ctx context.Context) error {
 
 // changeRowsMemory runs UPDATE or DELETE of a memory or temporary table on the
 // shared internal/stmt write loop.
-func (c *conn) changeRowsMemory(
-	ctx context.Context,
-	s *stmt,
-	tbl *tempTable,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (res sqldriver.Result, resultErr error) {
+func (c *conn) changeRowsMemory(ctx context.Context, s *stmt, tbl *tempTable, args []any, returning *query.Statement, returned *query.Cursor) (res sqldriver.Result, resultErr error) {
 	if returning != nil && returned == nil {
 		return nil, errors.New("vibedb: internal RETURNING cursor is nil")
 	}

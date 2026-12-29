@@ -210,34 +210,12 @@ func (sc *TempTableBatchScratch) ensureCols(cols []string) error {
 		return nil
 	}
 	sc.names = append(sc.names[:0], cols...)
-	if cap(sc.Cols) < len(cols) {
-		sc.Cols = make([][]query.Cell, len(cols))
-	} else {
-		sc.Cols = sc.Cols[:len(cols)]
-	}
-	if cap(sc.pointers) < len(cols) {
-		sc.pointers = make([]vibejson.CompiledPointer, len(cols))
-	} else {
-		sc.pointers = sc.pointers[:len(cols)]
-	}
-	if cap(sc.fieldIdx) < len(cols) {
-		sc.fieldIdx = make([]int, len(cols))
-	} else {
-		sc.fieldIdx = sc.fieldIdx[:len(cols)]
-	}
+	sc.Cols = growSlice(sc.Cols, len(cols))
+	sc.pointers = growSlice(sc.pointers, len(cols))
+	sc.fieldIdx = growSlice(sc.fieldIdx, len(cols))
 	var ptrBuf []byte
 	for i, name := range cols {
-		ptrBuf = append(ptrBuf[:0], '/')
-		for j := 0; j < len(name); j++ {
-			switch name[j] {
-			case '~':
-				ptrBuf = append(ptrBuf, '~', '0')
-			case '/':
-				ptrBuf = append(ptrBuf, '~', '1')
-			default:
-				ptrBuf = append(ptrBuf, name[j])
-			}
-		}
+		ptrBuf = appendUpdateColumnPointer(ptrBuf[:0], name)
 		ptr, err := vibejson.CompilePointer(string(ptrBuf))
 		if err != nil {
 			sc.names = nil
@@ -248,16 +226,17 @@ func (sc *TempTableBatchScratch) ensureCols(cols []string) error {
 	return nil
 }
 
+func (sc *TempTableBatchScratch) parseCell(raw []byte) (query.Cell, error) {
+	start := len(sc.Arena)
+	sc.Arena = append(sc.Arena, raw...)
+	return query.ParseJSONCellInto(sc.Arena[start:len(sc.Arena):len(sc.Arena)], &sc.Decoded)
+}
+
 // TempTableBatchInto extracts only the named top-level columns of a session
 // temporary table into a query.TableBatch backed by scratch, avoiding building
 // a store.Table or store.Snapshot. Columnar integer/dictionary temp tables are
 // read directly without JSON encoding or parsing.
-func (s *Session) TempTableBatchInto(
-	ctx context.Context,
-	name string,
-	cols []string,
-	scratch *TempTableBatchScratch,
-) (query.TableBatch, bool, error) {
+func (s *Session) TempTableBatchInto(ctx context.Context, name string, cols []string, scratch *TempTableBatchScratch) (query.TableBatch, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return query.TableBatch{}, false, err
 	}
@@ -273,11 +252,7 @@ func (s *Session) TempTableBatchInto(
 	}
 	rows := tbl.rows.count
 	for c := range cols {
-		if cap(scratch.Cols[c]) < rows {
-			scratch.Cols[c] = make([]query.Cell, rows)
-		} else {
-			scratch.Cols[c] = scratch.Cols[c][:rows]
-		}
+		scratch.Cols[c] = growSlice(scratch.Cols[c], rows)
 	}
 	if rows == 0 || len(cols) == 0 {
 		return query.TableBatch{Table: name, Rows: rows, Columns: scratch.Cols}, true, nil
@@ -288,26 +263,18 @@ func (s *Session) TempTableBatchInto(
 	if d := tbl.rows.columns; d != nil {
 		allFound := true
 		for c, colName := range cols {
-			fi := -1
-			for i := range d.fields {
-				if d.fields[i].name == colName {
-					fi = i
-					break
-				}
-			}
-			if fi < 0 {
+			if fi := d.index(colName); fi < 0 {
 				allFound = false
 				break
+			} else {
+				scratch.fieldIdx[c] = fi
 			}
-			scratch.fieldIdx[c] = fi
 		}
 		if allFound {
-			scratch.Arena = scratch.Arena[:0]
-			scratch.Decoded = scratch.Decoded[:0]
+			scratch.Arena, scratch.Decoded = scratch.Arena[:0], scratch.Decoded[:0]
 			for c := range cols {
 				fi := scratch.fieldIdx[c]
-				f := &d.fields[fi]
-				dst := scratch.Cols[c]
+				f, dst := &d.fields[fi], scratch.Cols[c]
 				if fi == d.primary && d.keys != nil {
 					for r := range rows {
 						start := len(scratch.Arena)
@@ -332,8 +299,7 @@ func (s *Session) TempTableBatchInto(
 			return query.TableBatch{Table: name, Rows: rows, Columns: scratch.Cols}, true, nil
 		}
 	}
-	scratch.Arena = scratch.Arena[:0]
-	scratch.Decoded = scratch.Decoded[:0]
+	scratch.Arena, scratch.Decoded = scratch.Arena[:0], scratch.Decoded[:0]
 	var rowErr error
 	r := 0
 	tbl.rows.all(func(_ string, doc []byte) bool {
@@ -360,10 +326,7 @@ func (s *Session) TempTableBatchInto(
 				scratch.Cols[c][r] = query.Cell{}
 				continue
 			}
-			b := raw.Bytes()
-			start := len(scratch.Arena)
-			scratch.Arena = append(scratch.Arena, b...)
-			cell, parseErr := query.ParseJSONCellInto(scratch.Arena[start:len(scratch.Arena):len(scratch.Arena)], &scratch.Decoded)
+			cell, parseErr := scratch.parseCell(raw.Bytes())
 			if parseErr != nil {
 				rowErr = parseErr
 				return false
@@ -440,14 +403,11 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 		for c, col := range cols {
 			if len(key) == len(col) && bytes.Equal(key, byteview.Bytes(col)) {
 				if !matched {
-					start := len(scratch.Arena)
-					scratch.Arena = append(scratch.Arena, doc[vStart:vEnd]...)
-					cell, parseErr := query.ParseJSONCellInto(scratch.Arena[start:len(scratch.Arena):len(scratch.Arena)], &scratch.Decoded)
+					cell, parseErr := scratch.parseCell(doc[vStart:vEnd])
 					if parseErr != nil {
 						return true, parseErr
 					}
-					matchedCell = cell
-					matched = true
+					matchedCell, matched = cell, true
 				}
 				scratch.Cols[c][row] = matchedCell
 				remaining--

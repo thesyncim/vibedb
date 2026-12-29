@@ -181,24 +181,31 @@ func appendTable(tables []query.NamedSnapshot, name string, table *store.Table) 
 	return append(tables, query.NamedSnapshot{Name: name, Snapshot: snapshot}), nil
 }
 
-func buildTable(tables []query.NamedSnapshot, name string, rows heapWriter) ([]query.NamedSnapshot, error) {
-	table, err := rows.table()
-	if err != nil {
-		return nil, err
-	}
-	return appendTable(tables, name, table)
-}
-
 // snapshotTables returns a snapshot of every table in deps: temporary and
 // memory tables, permanent tables (from the active transaction's overlay or a
 // coherent snapshot released before scanning) and virtual pg_catalog tables.
 // injectRowIDFor names a table without a primary key whose documents get
 // their row key as a field.
-func (c *conn) snapshotTables(
-	ctx context.Context,
-	deps []physicalDependency,
-	injectRowIDFor string,
-) ([]query.NamedSnapshot, error) {
+func buildHeapSnapshot(name string, size int, scan func(rows heapWriter) error) (query.NamedSnapshot, error) {
+	rows, err := newHeapWriter(size)
+	if err != nil {
+		return query.NamedSnapshot{}, err
+	}
+	if err := scan(rows); err != nil {
+		return query.NamedSnapshot{}, err
+	}
+	table, err := rows.table()
+	if err != nil {
+		return query.NamedSnapshot{}, err
+	}
+	snap, err := table.Snapshot()
+	if err != nil {
+		return query.NamedSnapshot{}, err
+	}
+	return query.NamedSnapshot{Name: name, Snapshot: snap}, nil
+}
+
+func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, injectRowIDFor string) ([]query.NamedSnapshot, error) {
 	tables := make([]query.NamedSnapshot, 0, len(deps))
 	var permDeps []physicalDependency
 	var virtualDeps []string
@@ -327,41 +334,38 @@ func (c *conn) snapshotTables(
 			if state.snapshot != nil {
 				size += int(state.snapshot.Len())
 			}
-			rows, err := newHeapWriter(size)
+			ns, err := buildHeapSnapshot(dep.name, size, func(rows heapWriter) error {
+				if state.snapshot != nil && !state.truncated {
+					if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+						if state.writes.has(string(key)) || !state.Keep(key) {
+							return nil
+						}
+						if err := checkRow(len(key), len(doc)); err != nil {
+							return err
+						}
+						return rows.add(byteview.String(key), doc)
+					}); err != nil {
+						return err
+					}
+				}
+				for wi := range state.writes.count() {
+					key, mut := state.writes.at(wi)
+					if mut.remove {
+						continue
+					}
+					if err := checkRow(len(key), len(mut.document())); err != nil {
+						return err
+					}
+					if err := rows.add(key, mut.document()); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
-			if state.snapshot != nil && !state.truncated {
-				if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-					if shadowed := state.writes.has(string(key)); shadowed {
-						return nil
-					}
-					if !state.Keep(key) {
-						return nil
-					}
-					if err := checkRow(len(key), len(doc)); err != nil {
-						return err
-					}
-					return rows.add(byteview.String(key), doc)
-				}); err != nil {
-					return nil, err
-				}
-			}
-			for wi := range state.writes.count() {
-				key, mut := state.writes.at(wi)
-				if mut.remove {
-					continue
-				}
-				if err := checkRow(len(key), len(mut.document())); err != nil {
-					return nil, err
-				}
-				if err := rows.add(key, mut.document()); err != nil {
-					return nil, err
-				}
-			}
-			if tables, err = buildTable(tables, dep.name, rows); err != nil {
-				return nil, err
-			}
+			tables = append(tables, ns)
 		}
 		return tables, nil
 	}
@@ -401,20 +405,14 @@ func (c *conn) snapshotTables(
 		var maxKeyBytes int
 		if t.collection != nil {
 			var snapErr error
-			snap, snapErr = t.collection.Snapshot()
-			if snapErr != nil {
+			if snap, snapErr = t.collection.Snapshot(); snapErr != nil {
 				closeSnaps()
 				c.db.mu.RUnlock()
 				return nil, snapErr
 			}
 			maxKeyBytes = t.collection.MaxKeyBytes()
 		}
-		snaps = append(snaps, permSnap{
-			name:        dep.name,
-			table:       t,
-			snap:        snap,
-			maxKeyBytes: maxKeyBytes,
-		})
+		snaps = append(snaps, permSnap{name: dep.name, table: t, snap: snap, maxKeyBytes: maxKeyBytes})
 	}
 	c.db.mu.RUnlock()
 	defer closeSnaps()
@@ -425,23 +423,21 @@ func (c *conn) snapshotTables(
 		if ps.snap != nil {
 			size = int(ps.snap.Len())
 		}
-		rows, err := newHeapWriter(size)
-		if err != nil {
-			return nil, err
-		}
-		if ps.snap != nil {
-			if err := ps.table.rangeSnapshotRaw(ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
+		ns, err := buildHeapSnapshot(ps.name, size, func(rows heapWriter) error {
+			if ps.snap == nil {
+				return nil
+			}
+			return ps.table.rangeSnapshotRaw(ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
 				if err := checkRow(len(key), len(doc)); err != nil {
 					return err
 				}
 				return rows.add(byteview.String(key), doc)
-			}); err != nil {
-				return nil, err
-			}
-		}
-		if tables, err = buildTable(tables, ps.name, rows); err != nil {
+			})
+		})
+		if err != nil {
 			return nil, err
 		}
+		tables = append(tables, ns)
 	}
 	return tables, nil
 }

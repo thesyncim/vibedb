@@ -235,6 +235,12 @@ func (tc *tempCatalog) checkDirectFKs(t *tempTable, doc []byte) error {
 	return nil
 }
 
+func (t *tempTable) unlinkFKs(key string) {
+	for i := range t.fks {
+		t.fks[i].unlink(key)
+	}
+}
+
 func (t *tempTable) publishFKs(key string) {
 	for i := range t.fks {
 		f := &t.fks[i]
@@ -243,6 +249,14 @@ func (t *tempTable) publishFKs(key string) {
 			f.scratch = nil
 		}
 	}
+}
+
+func (t *tempTable) encodeAndPublishFKs(key string, doc []byte) {
+	for i := range t.fks {
+		// Callers validated these exact bytes against outgoing FKs.
+		_ = t.fks[i].encode(doc)
+	}
+	t.publishFKs(key)
 }
 
 func (c *conn) memoryFKPlan() *fkMutationPlan {
@@ -302,18 +316,12 @@ func (p *fkMutationPlan) publishMemoryRows() {
 			key := tp.KeyString(ei)
 			ed := &tp.edits[ei]
 			if ed.remove {
-				for i := range t.fks {
-					t.fks[i].unlink(key)
-				}
+				t.unlinkFKs(key)
 				t.rows.remove(key)
 				continue
 			}
 			owned, _ := t.rows.putRow(key, ed.newDoc, private)
-			for i := range t.fks {
-				// validateAllFinalOutgoingFKs already checked these exact bytes.
-				_ = t.fks[i].encode(ed.newDoc)
-			}
-			t.publishFKs(owned)
+			t.encodeAndPublishFKs(owned, ed.newDoc)
 		}
 	}
 }

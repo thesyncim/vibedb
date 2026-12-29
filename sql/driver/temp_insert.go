@@ -10,13 +10,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-func (c *conn) execInsertTemp(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (res sqldriver.Result, resultErr error) {
+func (c *conn) execInsertTemp(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (res sqldriver.Result, resultErr error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -156,13 +150,7 @@ func (c *conn) snapshotInsertSource(ctx context.Context, plan *insertSelectPlan)
 // respect, conflict arbiter, conflict action, triggers and RETURNING
 // included; only the query reads a snapshot taken before the statement's
 // BEFORE STATEMENT triggers fire.
-func (c *conn) execInsertPermFromTemp(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
+func (c *conn) execInsertPermFromTemp(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
 	if c.db == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, s.tree.Insert.Table)
 	}
@@ -189,13 +177,7 @@ func (c *conn) execInsertPermFromTemp(
 	return res, nil
 }
 
-func (c *conn) execInsertPermFromTempTx(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
+func (c *conn) execInsertPermFromTempTx(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
 	source, err := c.snapshotInsertSource(ctx, s.insertSource)
 	if err != nil {
 		return nil, err

@@ -53,15 +53,11 @@ func (e *MemoryFastExecutor) Close() error {
 	return e.jit.Close()
 }
 
-func growI64(buf []int64, n int) []int64 {
+func growSlice[T any](buf []T, n int) []T {
 	if cap(buf) < n {
-		return make([]int64, n)
+		return make([]T, n)
 	}
 	return buf[:n]
-}
-
-func isRowNull(nulls []uint64, row int) bool {
-	return colview.IsNullBit(nulls, row)
 }
 
 // decodeInt64Into extracts column col from *memoryColumns into dst
@@ -71,17 +67,13 @@ func isRowNull(nulls []uint64, row int) bool {
 // int64. Returns ok=false for non-columnar tables, invalid column indices, or
 // text primary-key columns.
 func (d *memoryColumns) decodeInt64Into(col int, first int64, count int, dst []int64) ([]int64, bool) {
-	if d == nil || col < 0 || col >= len(d.fields) || count < 0 {
+	if d == nil || col < 0 || col >= len(d.fields) || count < 0 || (col == d.primary && d.keys != nil) {
 		return dst, false
 	}
-	if col == d.primary && d.keys != nil {
-		return dst, false
-	}
-	dst = growI64(dst, count)
+	dst = growSlice(dst, count)
 	if count == 0 {
 		return dst[:0], true
 	}
-
 	if col == d.primary {
 		gap := d.gap
 		if gap == 0 || count <= gap {
@@ -94,15 +86,10 @@ func (d *memoryColumns) decodeInt64Into(col int, first int64, count int, dst []i
 			dst[i] = first + int64(i)
 		}
 		f := &d.fields[col]
-		row := gap
-		for pIdx := range f.pages {
+		for pIdx, row := 0, gap; pIdx < len(f.pages) && row < count; pIdx++ {
 			p := &f.pages[pIdx]
-			rem := count - row
-			if rem <= 0 {
-				break
-			}
-			take := min(int(p.rows), rem)
-			p.decodeRawInto(take, dst[row:row+take])
+			take := min(int(p.rows), count-row)
+			p.decodeInto(take, dst[row:row+take], false)
 			for j := range take {
 				dst[row+j] += first + int64(row+j)
 			}
@@ -110,28 +97,18 @@ func (d *memoryColumns) decodeInt64Into(col int, first int64, count int, dst []i
 		}
 		return dst, true
 	}
-
 	f := &d.fields[col]
-	isDict := f.text != nil
-	row := 0
-	for pIdx := range f.pages {
+	zigzag := f.text == nil
+	for pIdx, row := 0, 0; pIdx < len(f.pages) && row < count; pIdx++ {
 		p := &f.pages[pIdx]
-		rem := count - row
-		if rem <= 0 {
-			break
-		}
-		take := min(int(p.rows), rem)
-		if isDict {
-			p.decodeRawInto(take, dst[row:row+take])
-		} else {
-			p.decodeZigzagInto(take, dst[row:row+take])
-		}
+		take := min(int(p.rows), count-row)
+		p.decodeInto(take, dst[row:row+take], zigzag)
 		row += take
 	}
 	return dst, true
 }
 
-func (p *integerPage) decodeRawInto(take int, out []int64) {
+func (p *integerPage) decodeInto(take int, out []int64, zigzag bool) {
 	data := p.data
 	switch p.width {
 	case 2:
@@ -159,39 +136,9 @@ func (p *integerPage) decodeRawInto(take int, out []int64) {
 			out[i] = int64(binary.LittleEndian.Uint64(data[i*8:]))
 		}
 	}
-}
-
-func (p *integerPage) decodeZigzagInto(take int, out []int64) {
-	data := p.data
-	switch p.width {
-	case 2:
+	if zigzag {
 		for i := range take {
-			v := uint64((data[i>>2] >> uint((i&3)*2)) & 3)
-			out[i] = int64(v>>1) ^ -int64(v&1)
-		}
-	case 4:
-		for i := range take {
-			v := uint64((data[i>>1] >> uint((i&1)*4)) & 15)
-			out[i] = int64(v>>1) ^ -int64(v&1)
-		}
-	case 8:
-		for i := range take {
-			v := uint64(data[i])
-			out[i] = int64(v>>1) ^ -int64(v&1)
-		}
-	case 16:
-		for i := range take {
-			v := uint64(binary.LittleEndian.Uint16(data[i*2:]))
-			out[i] = int64(v>>1) ^ -int64(v&1)
-		}
-	case 32:
-		for i := range take {
-			v := uint64(binary.LittleEndian.Uint32(data[i*4:]))
-			out[i] = int64(v>>1) ^ -int64(v&1)
-		}
-	default:
-		for i := range take {
-			v := binary.LittleEndian.Uint64(data[i*8:])
+			v := uint64(out[i])
 			out[i] = int64(v>>1) ^ -int64(v&1)
 		}
 	}
@@ -233,40 +180,18 @@ func (e *MemoryFastExecutor) EvalExpr(
 	return e.evalExprSlices(m.count, cols, nulls, prog, res)
 }
 
-func (e *MemoryFastExecutor) evalExprSlices(
-	rowCount int,
-	cols [exprjit.MaxCols][]int64,
-	nulls [exprjit.MaxCols][]uint64,
-	prog *exprjit.Program,
-	res *exprjit.EvalResult,
-) error {
-	var in exprjit.EvalInput
-	in.RowCount = rowCount
-	in.Cols = cols
-	in.ColNulls = nulls
+func (e *MemoryFastExecutor) evalExprSlices(rowCount int, cols [exprjit.MaxCols][]int64, nulls [exprjit.MaxCols][]uint64, prog *exprjit.Program, res *exprjit.EvalResult) error {
+	in := exprjit.EvalInput{RowCount: rowCount, Cols: cols, ColNulls: nulls}
 	if prog.Sink == exprjit.SinkFilterIndices {
-		if cap(e.idxOut) < rowCount {
-			e.idxOut = make([]uint32, rowCount)
-		} else {
-			e.idxOut = e.idxOut[:rowCount]
-		}
+		e.idxOut = growSlice(e.idxOut, rowCount)
 		in.OutIndices = e.idxOut
 	}
 	if prog.Sink == exprjit.SinkGroupCodeSum {
-		if cap(e.gSums) < prog.MaxGroups {
-			e.gSums = make([]int64, prog.MaxGroups)
-		} else {
-			e.gSums = e.gSums[:prog.MaxGroups]
-		}
-		if cap(e.gCnts) < prog.MaxGroups {
-			e.gCnts = make([]uint64, prog.MaxGroups)
-		} else {
-			e.gCnts = e.gCnts[:prog.MaxGroups]
-		}
+		e.gSums = growSlice(e.gSums, prog.MaxGroups)
+		e.gCnts = growSlice(e.gCnts, prog.MaxGroups)
 		clear(e.gSums)
 		clear(e.gCnts)
-		in.GroupSums = e.gSums
-		in.GroupCounts = e.gCnts
+		in.GroupSums, in.GroupCounts = e.gSums, e.gCnts
 	}
 	return e.ensureJIT().Eval(prog, &in, res)
 }
