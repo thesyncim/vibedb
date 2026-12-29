@@ -477,10 +477,8 @@ func assertSetStatementFuzzCleanup(
 				runtime.execs[leaf].Result.resultBytesUsed)
 		}
 	}
-	for slot := range runtime.tree.slots {
-		if runtime.tree.slots[slot].active {
-			t.Fatalf("set-tree slot %d remained active", slot)
-		}
+	if runtime.tree.active.Load() {
+		t.Fatal("set-tree executor remained active")
 	}
 	if runtime.parent != nil || runtime.args != nil || runtime.source.kind != sourceInvalid {
 		t.Fatal("runtime retained borrowed execution state")
