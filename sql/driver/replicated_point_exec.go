@@ -5,9 +5,8 @@ package driver
 import (
 	"bytes"
 	"context"
-	"errors"
 
-	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -16,23 +15,16 @@ import (
 // A warm point execution consumes the detached result directly. It has no
 // transaction, table map, snapshot, or second storage-key lookup.
 type replicatedPointExecution struct {
-	key, raw    []byte
-	found       bool
-	table       string
-	paths       [distribution.KeyspaceWidth]string
-	pathCount   uint8
-	maxKeyBytes int
-	layout      *catalogLayoutIdentity
+	replread.PointExecution
+}
+
+func (p *replicatedPointExecution) layoutToken() *catalogLayoutIdentity {
+	tok, _ := p.Layout.(*catalogLayoutIdentity)
+	return tok
 }
 
 func (p *replicatedPointExecution) reset() {
-	key, raw := p.key, p.raw
-	clear(key[:cap(key)])
-	clear(raw[:cap(raw)])
-	if cap(key)+cap(raw) > replicatedReadReuseResultBytes {
-		key, raw = nil, nil
-	}
-	*p = replicatedPointExecution{key: key[:0], raw: raw[:0]}
+	p.PointExecution.Reset(replicatedReadReuseResultBytes)
 }
 
 func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relation replication.RelationID,
@@ -71,13 +63,8 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 		options.Workers = driverQueryWorkers
 	}
 	p := &reader.pointExecution
-	p.key = append(p.key[:0], key...)
-	p.raw = append(p.raw[:0], raw...)
-	p.found, p.table = found, reader.pointProof.base.UserTable
-	p.paths = [distribution.KeyspaceWidth]string{}
-	p.pathCount = uint8(len(reader.pointProof.base.UserPrimaryKeys))
-	copy(p.paths[:], reader.pointProof.base.UserPrimaryKeys)
-	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, a.database.layoutEpoch.Load().identityToken()
+	p.Bind(key, raw, found, reader.pointProof.base.UserTable, reader.pointProof.base.UserPrimaryKeys,
+		layout.limits.MaxKeyBytes, a.database.layoutEpoch.Load().identityToken())
 	reader.conn.setPointExecution(p)
 	reader.conn.exec.Options = options
 	reader.conn.adoptClock(options.Clock)
@@ -87,22 +74,12 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 
 func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]byte, keys [][]byte) (*rows, error) {
 	p := s.pointExecution()
-	if !s.replicatedReadReuseEligible() || s.query.Table() != p.table {
+	if !s.replicatedReadReuseEligible() || s.query.Table() != p.Table {
 		return nil, ErrReplicatedReadReuseUnsupported
 	}
-	found := p.found
-	if keys != nil {
-		if !primaryPathsMatchStrings(paths, p.paths[:p.pathCount]) {
-			return nil, errors.New("vibedb: candidate primary path does not match the live table")
-		}
-		for _, key := range keys {
-			if len(key) == 0 || len(key) > p.maxKeyBytes {
-				return nil, errors.New("vibedb: candidate primary key exceeds the live table bound")
-			}
-		}
-		if len(keys) == 1 {
-			found = found && bytes.Equal(keys[0], p.key)
-		}
+	found, err := p.ValidateCandidates(paths, keys, primaryPathsMatchStrings)
+	if err != nil {
+		return nil, err
 	}
 	source := query.FromSnapshot(store.Snapshot{})
 	if found {
@@ -113,16 +90,14 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]by
 					return nil, err
 				}
 				budget := pointMaterializationBudget{limit: limit}
-				if err := budget.addBytes(len(p.key), p.raw); err != nil {
+				if err := budget.addBytes(len(p.Key), p.Raw); err != nil {
 					return nil, err
 				}
 			}
-			s.conn.pointSource.Bind(p.raw)
+			s.conn.pointSource.Bind(p.Raw)
 			defer s.conn.pointSource.Bind(nil)
 			source = query.FromValidatedRaw(&s.conn.pointSource)
 		} else {
-			// The RF3 point request has one key. Preserve the public lease's
-			// multi-candidate semantics through the ordinary bounded materializer.
 			s.conn.pointDocs.Reset()
 			limit, err := driverQueryMemory(s.conn.exec.Options)
 			if err != nil {
@@ -133,13 +108,13 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]by
 				if err := contextCheckpoint(ctx); err != nil {
 					return nil, err
 				}
-				if !bytes.Equal(key, p.key) {
+				if !bytes.Equal(key, p.Key) {
 					continue
 				}
-				if err := budget.addBytes(len(key), p.raw); err != nil {
+				if err := budget.addBytes(len(key), p.Raw); err != nil {
 					return nil, err
 				}
-				if _, err := s.conn.pointDocs.Append(p.raw); err != nil {
+				if _, err := s.conn.pointDocs.Append(p.Raw); err != nil {
 					return nil, err
 				}
 			}

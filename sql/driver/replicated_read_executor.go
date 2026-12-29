@@ -11,44 +11,32 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 )
 
-// The reuse lane is intentionally small and private to one apply claim. It is
-// a bounded optimization for RF3's repeated one-table reads, never a general
-// prepared-statement cache. A request that cannot acquire a slot continues on
-// the ordinary constructor/prepare path.
 const (
-	replicatedReadReuseSlotCount = 16
-	replicatedReadReuseMaxBytes  = 4 << 20
+	replicatedReadReuseSlotCount = replread.ReadReuseSlotCount
+	replicatedReadReuseMaxBytes  = replread.ReadReuseMaxBytes
 )
 
-var ErrReplicatedReadLeaseClosed = errors.New(
-	"vibedb: replicated read lease is closed",
-)
+var ErrReplicatedReadLeaseClosed = replread.ErrReadLeaseClosed
 
-// ReplicatedReadLease owns one exclusive execution slot. Query methods are
-// valid until Release, Abort, or Close. Callers should pass the execution error
-// to Finish so a failed or panicking execution retires the slot.
+// ReplicatedReadLease owns one exclusive execution slot.
 type ReplicatedReadLease struct {
 	cache      *replicatedReadReuseCache
 	slot       *replicatedReadReuseSlot
 	generation uint64
 }
 
-// QueryInto runs the prepared read against the current fresh cut.
-func (l *ReplicatedReadLease) QueryInto(
-	ctx context.Context, values []any, dst *Cursor,
-) error {
+func (l *ReplicatedReadLease) QueryInto(ctx context.Context, values []any, dst *Cursor) error {
 	if err := l.live(); err != nil {
 		return err
 	}
 	return l.slot.prepared.QueryInto(ctx, values, dst)
 }
 
-// QueryColumnsInto is QueryInto for a caller that takes stored columns; see
-// [Prepared.QueryColumnsInto].
 func (l *ReplicatedReadLease) QueryColumnsInto(
 	ctx context.Context, values []any, sink query.ColumnSink, dst *Cursor,
 ) (streamed bool, err error) {
@@ -58,25 +46,15 @@ func (l *ReplicatedReadLease) QueryColumnsInto(
 	return l.slot.prepared.QueryColumnsInto(ctx, values, sink, dst)
 }
 
-// QueryCandidateKeysInto runs the prepared read over caller-owned primary
-// keys. The key bytes are borrowed only for this synchronous call.
 func (l *ReplicatedReadLease) QueryCandidateKeysInto(
-	ctx context.Context,
-	values []any,
-	primaryPaths [][]byte,
-	keys [][]byte,
-	dst *Cursor,
+	ctx context.Context, values []any, primaryPaths [][]byte, keys [][]byte, dst *Cursor,
 ) error {
 	if err := l.live(); err != nil {
 		return err
 	}
-	return l.slot.prepared.QueryCandidateKeysInto(
-		ctx, values, primaryPaths, keys, dst,
-	)
+	return l.slot.prepared.QueryCandidateKeysInto(ctx, values, primaryPaths, keys, dst)
 }
 
-// Columns returns borrowed immutable output names. They remain valid until
-// Finish returns.
 func (l *ReplicatedReadLease) Columns() []string {
 	if l == nil || l.live() != nil {
 		return nil
@@ -84,8 +62,6 @@ func (l *ReplicatedReadLease) Columns() []string {
 	return l.slot.prepared.Columns()
 }
 
-// Stats reports the current execution counters without exposing the retained
-// session. It is useful to diagnostics and remains valid until Finish.
 func (l *ReplicatedReadLease) Stats() query.ExecStats {
 	if l == nil || l.live() != nil {
 		return query.ExecStats{}
@@ -93,9 +69,6 @@ func (l *ReplicatedReadLease) Stats() query.ExecStats {
 	return l.slot.reader.conn.exec.Stats
 }
 
-// Finish releases a successful lease into the fixed cache when err is nil.
-// Any non-nil error retires its session and prepared statement. It is
-// idempotent and safe to call from a defer.
 func (l *ReplicatedReadLease) Finish(err error) error {
 	if l == nil || l.cache == nil || l.slot == nil {
 		return nil
@@ -103,10 +76,8 @@ func (l *ReplicatedReadLease) Finish(err error) error {
 	return l.cache.finish(l, err)
 }
 
-// Release is the successful-execution spelling of Finish(nil).
 func (l *ReplicatedReadLease) Release() error { return l.Finish(nil) }
 
-// Abort retires the slot even when the caller has no execution error to pass.
 func (l *ReplicatedReadLease) Abort(err error) error {
 	if err == nil {
 		err = ErrReplicatedReadLeaseClosed
@@ -114,8 +85,6 @@ func (l *ReplicatedReadLease) Abort(err error) error {
 	return l.Finish(err)
 }
 
-// Close is a conservative alias for Release. Call Abort from error/panic
-// cleanup when a query may have left state bound in the executor.
 func (l *ReplicatedReadLease) Close() error { return l.Release() }
 
 func (l *ReplicatedReadLease) live() error {
@@ -169,16 +138,13 @@ func (k replicatedReadReuseKey) equal(other replicatedReadReuseKey) bool {
 }
 
 const (
-	readReuseSlotIdle    uint32 = 0
-	readReuseSlotParked  uint32 = 1
-	readReuseSlotActive  uint32 = 2
-	readReuseSlotClosing uint32 = 3
+	readReuseSlotIdle    = replread.ReadReuseSlotIdle
+	readReuseSlotParked  = replread.ReadReuseSlotParked
+	readReuseSlotActive  = replread.ReadReuseSlotActive
+	readReuseSlotClosing = replread.ReadReuseSlotClosing
 )
 
-type readReuseSlotState struct {
-	v atomic.Uint32
-	_ [60]byte
-}
+type readReuseSlotState = replread.ReuseSlotState
 
 type replicatedReadReuseSlot struct {
 	slotIdx      uint8
@@ -208,28 +174,13 @@ type replicatedReadReuseCache struct {
 	slots          [replicatedReadReuseSlotCount]replicatedReadReuseSlot
 }
 
-type replicatedReadReuseStats struct {
-	Hits, Misses, Evictions uint64
-	RetainedSlots           int
-	RetainedBytes           int64
-}
+type replicatedReadReuseStats = replread.ReuseStats
 
 func (c *replicatedReadReuseCache) stats() replicatedReadReuseStats {
 	if c == nil {
 		return replicatedReadReuseStats{}
 	}
-	stats := replicatedReadReuseStats{
-		Hits:          c.hits.Load(),
-		Misses:        c.misses.Load(),
-		Evictions:     c.evictions.Load(),
-		RetainedBytes: c.retainedAtomic.Load(),
-	}
-	for i := range c.slots {
-		if c.slotState[i].v.Load() == readReuseSlotParked {
-			stats.RetainedSlots++
-		}
-	}
-	return stats
+	return replread.ReadStats(&c.hits, &c.misses, &c.evictions, &c.retainedAtomic, &c.slotState)
 }
 
 func (a *ReplicatedApply) replicatedReadReuseCache() *replicatedReadReuseCache {
@@ -259,18 +210,12 @@ func (a *ReplicatedApply) replicatedReadReuseStats() replicatedReadReuseStats {
 	return a.readReuseAtomic.Load().stats()
 }
 
-func (c *replicatedReadReuseCache) reserve(
-	key replicatedReadReuseKey,
-) (*replicatedReadReuseSlot, *ReplicatedReadLease, error) {
+func (c *replicatedReadReuseCache) reserve(key replicatedReadReuseKey) (*replicatedReadReuseSlot, *ReplicatedReadLease, error) {
 	return c.reserveInto(key, nil)
 }
 
 func (c *replicatedReadReuseCache) nextGeneration() uint64 {
-	gen := c.nextGen.Add(1)
-	if gen == 0 {
-		gen = c.nextGen.Add(1)
-	}
-	return gen
+	return replread.NextGeneration(&c.nextGen)
 }
 
 func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *ReplicatedReadLease,
@@ -278,14 +223,11 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 	if c.closedAtomic.Load() {
 		return nil, nil, ErrReplicatedApplyClosed
 	}
-	// Lock-free fast path: claim a parked slot atomically via CAS without
-	// taking c.mu. Slot fields (key, reader, prepared) are immutable while
-	// parked and exclusively owned once CAS transitions parked -> active.
 	for i := range c.slots {
-		if c.slotState[i].v.Load() != readReuseSlotParked {
+		if c.slotState[i].V.Load() != readReuseSlotParked {
 			continue
 		}
-		if !c.slotState[i].v.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
+		if !c.slotState[i].V.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
 			continue
 		}
 		slot := &c.slots[i]
@@ -297,8 +239,8 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 			c.hits.Add(1)
 			return slot, c.leaseForInto(slot, dst), nil
 		}
-		c.slotState[i].v.Store(readReuseSlotParked)
-		if c.closedAtomic.Load() && c.slotState[i].v.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
+		c.slotState[i].V.Store(readReuseSlotParked)
+		if c.closedAtomic.Load() && c.slotState[i].V.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
 			c.retireAndClose(slot)
 			return nil, nil, ErrReplicatedApplyClosed
 		}
@@ -308,34 +250,27 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 		c.mu.Unlock()
 		return nil, nil, ErrReplicatedApplyClosed
 	}
-	for i := range c.slots {
-		if !c.slotState[i].v.CompareAndSwap(readReuseSlotIdle, readReuseSlotActive) {
-			continue
-		}
+	if i := replread.TryClaimIdle(&c.slotState); i >= 0 {
 		slot := &c.slots[i]
 		c.misses.Add(1)
 		slot.active, slot.generation, slot.key = true, c.nextGeneration(), key.owned()
 		c.mu.Unlock()
 		return slot, nil, nil
 	}
-	// A schema/layout publication can leave an idle slot with the same SQL
-	// text but a stale physical identity. Reclaim one such bounded slot so a
-	// full fixed cache recovers without routing the shape forever to the cold
-	// path. Close the old session after releasing cache.mu.
 	for i := range c.slots {
-		if !c.slotState[i].v.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
+		if !c.slotState[i].V.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
 			continue
 		}
 		slot := &c.slots[i]
 		if slot.reader == nil || slot.key.sql != key.sql || slot.key.relation != key.relation {
-			c.slotState[i].v.Store(readReuseSlotParked)
+			c.slotState[i].V.Store(readReuseSlotParked)
 			continue
 		}
 		oldReader := slot.reader
 		c.detachSlotLocked(slot)
 		c.misses.Add(1)
 		slot.active, slot.generation, slot.key = true, c.nextGeneration(), key.owned()
-		c.slotState[i].v.Store(readReuseSlotActive)
+		c.slotState[i].V.Store(readReuseSlotActive)
 		c.mu.Unlock()
 		oldReader.closeReuseSlot()
 		return slot, nil, nil
@@ -344,9 +279,7 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 	return nil, nil, ErrReplicatedReadReuseUnsupported
 }
 
-func (c *replicatedReadReuseCache) leaseFor(
-	slot *replicatedReadReuseSlot,
-) *ReplicatedReadLease {
+func (c *replicatedReadReuseCache) leaseFor(slot *replicatedReadReuseSlot) *ReplicatedReadLease {
 	return c.leaseForInto(slot, nil)
 }
 
@@ -365,11 +298,7 @@ func (c *replicatedReadReuseCache) leaseForInto(slot *replicatedReadReuseSlot, d
 }
 
 func (c *replicatedReadReuseCache) install(
-	slot *replicatedReadReuseSlot,
-	key replicatedReadReuseKey,
-	reader *ReplicatedReadSession,
-	prepared *Prepared,
-	cacheable bool,
+	slot *replicatedReadReuseSlot, key replicatedReadReuseKey, reader *ReplicatedReadSession, prepared *Prepared, cacheable bool,
 ) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -382,13 +311,11 @@ func (c *replicatedReadReuseCache) install(
 	return nil
 }
 
-func (c *replicatedReadReuseCache) cancelReservation(
-	slot *replicatedReadReuseSlot,
-) {
+func (c *replicatedReadReuseCache) cancelReservation(slot *replicatedReadReuseSlot) {
 	c.mu.Lock()
 	if slot != nil && slot.active && slot.reader == nil {
 		slot.active, slot.lease, slot.key = false, nil, replicatedReadReuseKey{}
-		c.slotState[slot.slotIdx].v.Store(readReuseSlotIdle)
+		c.slotState[slot.slotIdx].V.Store(readReuseSlotIdle)
 	}
 	c.mu.Unlock()
 }
@@ -397,10 +324,7 @@ func (c *replicatedReadReuseCache) retireAndClose(slot *replicatedReadReuseSlot)
 	c.retire(slot).closeReuseSlot()
 }
 
-func (c *replicatedReadReuseCache) retireLeaseOnPanic(
-	slot *replicatedReadReuseSlot,
-	lease *ReplicatedReadLease,
-) {
+func (c *replicatedReadReuseCache) retireLeaseOnPanic(slot *replicatedReadReuseSlot, lease *ReplicatedReadLease) {
 	if cause := recover(); cause != nil {
 		if lease != nil {
 			lease.slot = nil
@@ -411,9 +335,7 @@ func (c *replicatedReadReuseCache) retireLeaseOnPanic(
 	}
 }
 
-func (c *replicatedReadReuseCache) detachAndMeasureSlot(
-	slot *replicatedReadReuseSlot,
-) (retained int64, keep bool, err error) {
+func (c *replicatedReadReuseCache) detachAndMeasureSlot(slot *replicatedReadReuseSlot) (retained int64, keep bool, err error) {
 	defer c.retireLeaseOnPanic(slot, nil)
 	if reader := slot.reader; reader != nil && reader.session.current != nil {
 		err = reader.session.current.Close()
@@ -429,8 +351,6 @@ func (c *replicatedReadReuseCache) detachAndMeasureSlot(
 	}
 	if detachErr := slot.detach(); detachErr != nil {
 		if errors.Is(detachErr, ErrReplicatedReadReuseUnsupported) {
-			// A stricter reset helper may decline an otherwise valid SQL read.
-			// Retention eligibility must never turn successful SQL into an error.
 			return 0, false, nil
 		}
 		return 0, false, detachErr
@@ -442,10 +362,7 @@ func (c *replicatedReadReuseCache) detachAndMeasureSlot(
 	return retained, true, nil
 }
 
-func (c *replicatedReadReuseCache) finish(
-	lease *ReplicatedReadLease,
-	executionErr error,
-) error {
+func (c *replicatedReadReuseCache) finish(lease *ReplicatedReadLease, executionErr error) error {
 	if lease == nil || lease.cache != c || lease.slot == nil {
 		return nil
 	}
@@ -467,38 +384,30 @@ func (c *replicatedReadReuseCache) finish(
 		c.retireAndClose(slot)
 		return detachErr
 	}
-	// Lock-free fast return: when retained bytes are unchanged (steady state)
-	// and the cache is open, park the slot directly without acquiring c.mu.
 	if !c.closedAtomic.Load() && slot.retainedByte == retained &&
 		slot.active && slot.lease == lease && slot.generation == gen {
 		slot.lease = nil
 		slot.active = false
-		c.slotState[idx].v.Store(readReuseSlotParked)
-		if c.closedAtomic.Load() && c.slotState[idx].v.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
+		c.slotState[idx].V.Store(readReuseSlotParked)
+		if c.closedAtomic.Load() && c.slotState[idx].V.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
 			c.retireAndClose(slot)
 		}
 		return nil
 	}
 	c.mu.Lock()
 	if c.closed || !slot.active || slot.lease != lease || slot.generation != gen ||
-		c.retained-slot.retainedByte > replicatedReadReuseMaxBytes-retained {
+		!replread.UpdateRetainedLocked(&c.retained, &c.retainedAtomic, &slot.retainedByte, retained, replicatedReadReuseMaxBytes) {
 		c.mu.Unlock()
 		c.retireAndClose(slot)
 		return nil
 	}
-	c.retained += retained - slot.retainedByte
-	c.retainedAtomic.Store(c.retained)
-	slot.retainedByte = retained
 	slot.lease = nil
 	slot.active = false
-	c.slotState[idx].v.Store(readReuseSlotParked)
+	c.slotState[idx].V.Store(readReuseSlotParked)
 	c.mu.Unlock()
 	return nil
 }
 
-// detach runs without cache locks. It is the ownership
-// boundary that drops every request/argument/point/rowset/Exec buffer while
-// preserving the parser, typed metadata, and prepared wrapper.
 func (slot *replicatedReadReuseSlot) detach() error {
 	if slot == nil || slot.reader == nil || slot.prepared == nil ||
 		slot.prepared.statement == nil {
@@ -522,10 +431,6 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 	if len(slot.reader.session.prepared) != 1 || !slot.reader.session.hasPrepared(slot.prepared) {
 		return 0, false
 	}
-	// The private map is created once with exactly one Prepared and never
-	// grows. 1 KiB conservatively covers its header and single runtime group.
-	// Charge the entire fixed cache per slot too, so even one parked slot
-	// includes its control storage. Only scrubbed result arrays survive Exec detachment and are charged below.
 	const fixed = replicatedReadReuseFixedBytes
 	if retained > math.MaxInt64-fixed {
 		return 0, false
@@ -533,7 +438,7 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 	retained += fixed
 	if !addRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) ||
 		!addRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) ||
-		!addRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.key))+int64(cap(slot.reader.pointExecution.raw))) ||
+		!addRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.Key))+int64(cap(slot.reader.pointExecution.Raw))) ||
 		!addRetainedBytes(&retained, slot.reader.conn.readReuseArgsBytes()) ||
 		!addRetainedBytes(&retained, int64(len(slot.key.sql))) {
 		return 0, false
@@ -546,19 +451,11 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 	return retained, addRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), readReuseParamTypeSize)
 }
 
-func (c *replicatedReadReuseCache) detachSlotLocked(
-	slot *replicatedReadReuseSlot,
-) {
+func (c *replicatedReadReuseCache) detachSlotLocked(slot *replicatedReadReuseSlot) {
 	if slot == nil {
 		return
 	}
-	if slot.retainedByte > 0 {
-		c.retained -= slot.retainedByte
-		if c.retained < 0 {
-			c.retained = 0
-		}
-		c.retainedAtomic.Store(c.retained)
-	}
+	replread.ReleaseRetainedLocked(&c.retained, &c.retainedAtomic, slot.retainedByte)
 	c.evictions.Add(1)
 	slot.active = false
 	slot.generation = 0
@@ -570,12 +467,10 @@ func (c *replicatedReadReuseCache) detachSlotLocked(
 	slot.prepared = nil
 	slot.cacheable = false
 	slot.retainedByte = 0
-	c.slotState[slot.slotIdx].v.Store(readReuseSlotIdle)
+	c.slotState[slot.slotIdx].V.Store(readReuseSlotIdle)
 }
 
-func (c *replicatedReadReuseCache) retire(
-	slot *replicatedReadReuseSlot,
-) *ReplicatedReadSession {
+func (c *replicatedReadReuseCache) retire(slot *replicatedReadReuseSlot) *ReplicatedReadSession {
 	if c == nil || slot == nil {
 		return nil
 	}
@@ -588,9 +483,6 @@ func (c *replicatedReadReuseCache) retire(
 
 func (reader *ReplicatedReadSession) closeReuseSlot() {
 	if reader != nil {
-		// A panic can occur after queryRows opens the internal rows but before
-		// Prepared publishes a Cursor in Session.current. Close that state too,
-		// otherwise conn.Close refuses to release its executor and transaction.
 		_ = reader.conn.rowset.Close()
 		_ = reader.Close()
 	}
@@ -607,15 +499,15 @@ func (c *replicatedReadReuseCache) shutdown() {
 	}
 	c.closed = true
 	c.closedAtomic.Store(true)
+	var claimed [replicatedReadReuseSlotCount]int
+	n := replread.ClaimParkedForShutdown(&c.slotState, &claimed)
 	var retire [replicatedReadReuseSlotCount]*ReplicatedReadSession
 	count := 0
-	for i := range c.slots {
-		if !c.slotState[i].v.CompareAndSwap(readReuseSlotParked, readReuseSlotClosing) {
-			continue
-		}
+	for k := 0; k < n; k++ {
+		i := claimed[k]
 		slot := &c.slots[i]
 		if slot.reader == nil {
-			c.slotState[i].v.Store(readReuseSlotIdle)
+			c.slotState[i].V.Store(readReuseSlotIdle)
 			continue
 		}
 		retire[count], count = slot.reader, count+1
@@ -627,8 +519,6 @@ func (c *replicatedReadReuseCache) shutdown() {
 	}
 }
 
-// resetForReadReuse drops request and execution storage while retaining the
-// database handle and the address used by a prepared statement.
 func (reader *ReplicatedReadSession) resetForReadReuse() error {
 	if reader == nil || reader.conn.db == nil {
 		return ErrReplicatedReadLeaseClosed

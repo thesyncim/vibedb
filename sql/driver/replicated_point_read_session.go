@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -18,15 +19,7 @@ import (
 )
 
 // NewPointReadSession builds a read-only SQL session over one exact point
-// result returned by the replicated apply machine. The value is detached into
-// the session before this method returns; a miss is represented by found=false
-// and an empty value. No durable snapshot is acquired or retained.
-//
-// The primary path is part of the admission proof even though the prepared
-// statement receives it again through QueryCandidateKeysInto. Checking both
-// copies keeps a stale gateway descriptor from widening the physical source.
-// The caller must keep the apply claim alive until the returned session closes,
-// just as it does for NewDataReadSession.
+// result returned by the replicated apply machine.
 func (a *ReplicatedApply) NewPointReadSession(
 	ctx context.Context,
 	relation replication.RelationID,
@@ -36,14 +29,9 @@ func (a *ReplicatedApply) NewPointReadSession(
 	primaryPaths [][]byte,
 	options query.ExecOptions,
 ) (*ReplicatedReadSession, error) {
-	return a.newPointReadSessionInto(
-		ctx, relation, key, found, raw, primaryPaths, options, nil,
-	)
+	return a.newPointReadSessionInto(ctx, relation, key, found, raw, primaryPaths, options, nil)
 }
 
-// newPointReadSessionInto repeats the live point proof and installs a fresh
-// detached value in a retained session object. The caller owns the key/value
-// only for this call; the reuse lane clears all copies when its lease ends.
 func (a *ReplicatedApply) newPointReadSessionInto(
 	ctx context.Context,
 	relation replication.RelationID,
@@ -76,10 +64,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 		return nil, err
 	}
 	if !capacity.Initialized {
-		return nil, fmt.Errorf(
-			"%w: replicated apply has no initialized publication",
-			ErrReplicatedApplyMismatch,
-		)
+		return nil, fmt.Errorf("%w: replicated apply has no initialized publication", ErrReplicatedApplyMismatch)
 	}
 	layout, _, _, err := a.pointReadSessionLayoutLocked(
 		relation, primaryPaths, key, found, raw, &reader.pointProof,
@@ -103,9 +88,6 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	state.pointKey = string(key)
 	state.pointFound = found
 	if found {
-		// The validator above has already bounded and checked raw. Copy only
-		// after those checks so an oversized or invalid caller value cannot cause
-		// an unbounded retention allocation.
 		state.pointDocument = append([]byte(nil), raw...)
 	}
 	state.filterSource = query.NewFileFilterSource(state)
@@ -120,8 +102,6 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 		}
 		prepared = reader.session.prepared
 	}
-	// Reuse readers have already passed resetForReadReuse. Bind the fresh
-	// identity/options in place so the large, scrubbed Exec need not be copied.
 	reader.conn.db = a.database
 	reader.conn.setDirectWritesFenced(true)
 	reader.conn.exec.Options = options
@@ -142,9 +122,6 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	return reader, nil
 }
 
-// pointReadSessionLayoutLocked validates the complete live identity needed by
-// a one-table point session. The caller holds database.mu.RLock for the full
-// check and must not use the returned layout after changing the catalog.
 func (a *ReplicatedApply) pointReadSessionLayoutLocked(
 	relation replication.RelationID,
 	primaryPaths [][]byte,
@@ -187,9 +164,6 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 			fmt.Errorf("%w: relation %d is outside the live manifest", ErrReplicatedApplyMismatch, relation)
 	}
 	descriptor := base.Relations[int(relation)-1]
-	// SQL point sessions are restricted to the one JSON base relation. Global
-	// index rows are a separate replicated relation and have no SQL document
-	// schema or primary-path source.
 	if relation != 1 || descriptor.Relation != uint16(relation) ||
 		descriptor.Kind != ReplicatedShardRelationJSON ||
 		descriptor.Table != base.UserTable {
@@ -237,29 +211,18 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		proof.apply.Placement = ownedReplicatedPlacementProfile(a.identity.Placement)
 		proof.manifest, proof.valid = expectedManifest, true
 	}
-	if !primaryPathsMatchStrings(primaryPaths, base.UserPrimaryKeys) {
-		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
-			fmt.Errorf("%w: primary path does not match the live relation", ErrReplicatedApplyMismatch)
-	}
-	if len(key) == 0 || len(key) > descriptor.Limits.MaxKeyBytes {
-		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
-			fmt.Errorf("%w: point key exceeds the live relation bound", ErrReplicatedApplyMismatch)
-	}
-	if !found && len(raw) != 0 {
-		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
-			fmt.Errorf("%w: a point miss cannot carry a value", ErrReplicatedApplyMismatch)
-	}
-	if found && (len(raw) == 0 || len(raw) > descriptor.Limits.MaxDocumentBytes) {
-		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
-			fmt.Errorf("%w: point value exceeds the live relation bound", ErrReplicatedApplyMismatch)
+	if err := replread.ValidatePointReadDescriptorBounds(
+		relationDescriptorToReplRead(descriptor),
+		base.UserPrimaryKeys,
+		primaryPaths, key, found, raw,
+		primaryPathsMatchStrings, ErrReplicatedApplyMismatch,
+	); err != nil {
+		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{}, err
 	}
 	if trustedPoint {
 		return layout, table, descriptor, nil
 	}
 
-	// Re-run the same exact key, schema, and owned-range proof used by apply.
-	// This protects the constructor if a caller supplies bytes that did not come
-	// directly from PointReadInto, and keeps malformed or stale keys fail-closed.
 	validator := &proof.validator
 	arity := len(base.UserPrimaryKeys)
 	if validator.placement.mapper == nil || len(validator.primaryKeys) != arity {
@@ -270,8 +233,6 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	validator.schema, validator.maxDocumentBytes = table.schema, base.UserLimits.MaxDocumentBytes
 	validator.placement.target = a.identity.Placement.Range
 	defer func() {
-		// The slot owns scratch, but the schema and compiled primary pointer
-		// belong to this live catalog check and must not survive it.
 		validator.primaryKeys, validator.primary, validator.primaries, validator.schema = nil, vibejson.CompiledPointer{}, nil, nil
 		clear(validator.keyScratch[:cap(validator.keyScratch)])
 		clear(validator.decodeScratch[:cap(validator.decodeScratch)])
@@ -282,13 +243,9 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	}()
 	var validation replicatedstate.MutationValidation
 	if found {
-		validation = validator.ValidatePutOwnership(
-			key, raw, a.identity.Placement.Range,
-		)
+		validation = validator.ValidatePutOwnership(key, raw, a.identity.Placement.Range)
 	} else {
-		validation = validator.ValidatePointOwnership(
-			key, a.identity.Placement.Range,
-		)
+		validation = validator.ValidatePointOwnership(key, a.identity.Placement.Range)
 	}
 	if validation != replicatedstate.MutationValidationAccept {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
@@ -297,10 +254,6 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	return layout, table, descriptor, nil
 }
 
-// Memoize only independently owned identity values and their validated digest.
-// Every read still compares the complete live base/apply identities, opened
-// relation metadata, layout, and machine manifest. No catalog pointer or row is
-// retained, and even in-place descriptor mutations force full revalidation.
 type replicatedPointSessionProof struct {
 	base      ReplicatedShardStoreIdentity
 	apply     ReplicatedApplyIdentity
@@ -355,8 +308,5 @@ var _ interface {
 } = (*ReplicatedApply)(nil)
 
 func layoutPrimaryKeysMatch(layout transactionTableLayout, want []string) bool {
-	if len(want) == 1 && len(layout.primaryKeys) <= 1 {
-		return layout.primaryKey == want[0]
-	}
-	return slices.Equal(layout.primaryKeys, want)
+	return replread.LayoutPrimaryKeysMatch(layout.primaryKey, layout.primaryKeys, want)
 }

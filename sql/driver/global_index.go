@@ -3,59 +3,33 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
-	"errors"
 	"fmt"
-	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejson "github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
-	"github.com/thesyncim/vibejson/x/byteview"
-	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
 var (
 	// ErrGlobalIndexUniqueConflict reports two base locators claiming the same
 	// key in one globally unique index incarnation.
-	ErrGlobalIndexUniqueConflict = errors.New("vibedb: global unique index key is already claimed")
+	ErrGlobalIndexUniqueConflict = replread.ErrGlobalIndexUniqueConflict
 	// ErrGlobalIndexFence reports a command whose index ID/incarnation does not
 	// match the shard-local relation marker or the replicated relation manifest.
-	// It fences delayed gateways and physical-relation reuse without a per-entry
-	// identity tax.
-	ErrGlobalIndexFence = errors.New("vibedb: global index relation incarnation conflicts")
+	ErrGlobalIndexFence = replread.ErrGlobalIndexFence
 	// ErrGlobalIndexRelation reports a physical relation that is not suitable
 	// for raw canonical index keys and compact locator-array documents.
-	ErrGlobalIndexRelation = errors.New("vibedb: invalid global index relation")
+	ErrGlobalIndexRelation = replread.ErrGlobalIndexRelation
 	// ErrGlobalIndexLookupTooLarge reports a raw index lookup that crossed its
-	// caller-supplied row or locator-byte cap. Results are never truncated:
-	// callers either observe the complete key prefix or retry with a larger cap.
-	ErrGlobalIndexLookupTooLarge = errors.New("vibedb: global index lookup exceeds result bound")
+	// caller-supplied row or locator-byte cap.
+	ErrGlobalIndexLookupTooLarge = replread.ErrGlobalIndexLookupTooLarge
 )
 
-const globalIndexMarkerKey = "\x00"
-
-func appendGlobalIndexMarker(dst []byte, indexID, incarnation uint64) []byte {
-	dst = append(dst, '[')
-	dst = strconv.AppendUint(dst, indexID, 10)
-	dst = append(dst, ',')
-	dst = strconv.AppendUint(dst, incarnation, 10)
-	return append(dst, ']')
-}
+const globalIndexMarkerKey = replread.GlobalIndexMarkerKey
 
 // ApplyGlobalIndexMutation stages one byte-native global-index entry in the
-// active SQL transaction. The caller has already admitted the containing
-// distributed target by virtual bucket. This method still validates the
-// relation incarnation and exact locator shape and participates in the SQL
-// runtime's serializable conflict validation before publication.
-//
-// entryKey must be a canonical tuple and therefore cannot begin with the
-// reserved zero tag. value is a compact JSON array of string/exact-number base
-// locator scalars. PUT is idempotent for the same locator. A unique PUT rejects
-// a different locator; DELETE compares its expected locator so a stale delete
-// can never remove a newer claim.
+// active SQL transaction.
 func (s *Session) ApplyGlobalIndexMutation(
 	ctx context.Context,
 	relation string,
@@ -73,125 +47,25 @@ func (s *Session) ApplyGlobalIndexMutation(
 	if s.conn.tx.refusesWrites() {
 		return false, s.fail(ErrReadOnlyTransaction)
 	}
-	if relation == "" || indexID == 0 || incarnation == 0 ||
-		len(entryKey) == 0 || entryKey[0] == 0 ||
-		locatorCount == 0 || locatorCount > 8 {
-		return false, s.fail(ErrGlobalIndexRelation)
-	}
-	tx := s.conn.tx
-	state := tx.tables.get(relation)
-	if state == nil {
-		return false, s.fail(fmt.Errorf("%w: %q", ErrTableNotFound, relation))
-	}
-	if state.schema != nil || len(state.incarnation.meta.Indexes) != 0 {
-		return false, s.fail(fmt.Errorf(
-			"%w: relation %q must be schemaless and locally unindexed",
-			ErrGlobalIndexRelation, relation,
-		))
-	}
-	if len(entryKey) > state.limits.MaxKeyBytes {
-		return false, s.fail(durable.ErrKeyTooLarge)
-	}
-	if err := validateGlobalIndexLocator(value, locatorCount); err != nil {
+	host := globalIndexWriteHost{s: s, tx: s.conn.tx, relation: relation}
+	changed, err = replread.ApplyGlobalIndexMutation(ctx, &host, replread.GlobalIndexMutation{
+		Relation:     relation,
+		IndexID:      indexID,
+		Incarnation:  incarnation,
+		EntryKey:     entryKey,
+		Value:        value,
+		LocatorCount: locatorCount,
+		Unique:       unique,
+		Remove:       remove,
+	})
+	if err != nil {
 		return false, s.fail(err)
 	}
-
-	var markerStorage [43]byte
-	marker := appendGlobalIndexMarker(markerStorage[:0], indexID, incarnation)
-
-	stagedStorage := [2]stagedTxMutation{}
-	staged := stagedStorage[:0]
-	tx.trackSerializablePointRead(state, globalIndexMarkerKey)
-	scratch, markerFound, lookupErr := state.appendRaw(
-		s.conn.pointRaw[:0], globalIndexMarkerKey,
-	)
-	if lookupErr != nil {
-		s.conn.pointRaw = scratch[:0]
-		return false, s.fail(lookupErr)
-	}
-	if markerFound {
-		if !bytes.Equal(scratch, marker) {
-			s.conn.pointRaw = scratch[:0]
-			return false, s.fail(fmt.Errorf(
-				"%w: relation %q", ErrGlobalIndexFence, relation,
-			))
-		}
-	} else {
-		staged = append(staged, stagedTxMutation{
-			key: globalIndexMarkerKey, document: marker, existed: false,
-		})
-	}
-	s.conn.pointRaw = scratch[:0]
-
-	entryKeyString := byteview.String(entryKey)
-	tx.trackSerializablePointRead(state, entryKeyString)
-	scratch, found, lookupErr := state.appendRaw(s.conn.pointRaw[:0], entryKeyString)
-	if lookupErr != nil {
-		s.conn.pointRaw = scratch[:0]
-		return false, s.fail(lookupErr)
-	}
-	if found {
-		equal := globalIndexLocatorsEqual(scratch, value, locatorCount)
-		if remove {
-			if !equal {
-				s.conn.pointRaw = scratch[:0]
-				return false, s.fail(fmt.Errorf(
-					"%w: stale delete for relation %q", ErrTransactionConflict, relation,
-				))
-			}
-			staged = append(staged, stagedTxMutation{
-				key: entryKeyString, remove: true, existed: true,
-			})
-		} else if equal {
-			// Exact placement identity is already present. Retain the original
-			// spelling and avoid a write-amplifying replacement.
-			s.conn.pointRaw = scratch[:0]
-			if len(staged) == 0 {
-				return false, nil
-			}
-		} else if unique {
-			s.conn.pointRaw = scratch[:0]
-			return false, s.fail(fmt.Errorf(
-				"%w: relation %q: %w",
-				ErrTransactionConflict, relation, ErrGlobalIndexUniqueConflict,
-			))
-		} else {
-			s.conn.pointRaw = scratch[:0]
-			return false, s.fail(fmt.Errorf(
-				"%w: non-unique entry key collision in relation %q",
-				ErrTransactionConflict, relation,
-			))
-		}
-	} else if !remove {
-		staged = append(staged, stagedTxMutation{
-			key: entryKeyString, document: value, existed: false,
-		})
-	}
-	s.conn.pointRaw = scratch[:0]
-	if len(staged) == 0 {
-		return false, nil
-	}
-	if err := state.admitGlobalIndexStaged(relation, staged); err != nil {
-		return false, s.fail(err)
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return false, s.fail(err)
-	}
-	if err := tx.applyResolvedMutations(state, staged); err != nil {
-		return false, s.fail(err)
-	}
-	return true, nil
+	return changed, nil
 }
 
 // LookupGlobalIndex reads one complete key from a gateway-maintained global
-// index relation at a single durable snapshot. A unique index performs one
-// point probe. A non-unique index seeks to keyTuple in the ordered primary
-// graph and visits only its contiguous locator suffix range.
-//
-// Each locator passed to visit borrows snapshot or session scratch and is valid
-// only until visit returns. maxRows and maxBytes are hard result bounds; -1 is
-// the explicit unlimited value. A bound crossing fails the whole lookup rather
-// than returning an ambiguous truncated locator set.
+// index relation at a single durable snapshot.
 func (s *Session) LookupGlobalIndex(
 	ctx context.Context,
 	relation string,
@@ -208,36 +82,6 @@ func (s *Session) LookupGlobalIndex(
 		ctx, relation, indexID, incarnation, keys[:], locatorCount,
 		unique, maxRows, maxBytes, visit,
 	)
-}
-
-// LookupGlobalIndexKeys reads a strictly ordered, deduplicated finite key set
-// from one gateway-maintained global index relation at one durable snapshot.
-// Incarnation validation (standalone marker or replicated manifest), snapshot
-// acquisition, cancellation, and result bounds are shared across the batch.
-// This is the finite-domain locator-projection lane;
-// it avoids one local snapshot and one network request per IN-list element.
-func validateGlobalIndexLookupArgs(
-	relation string,
-	indexID, incarnation uint64,
-	keyTuples [][]byte,
-	locatorCount uint8,
-	maxRows int,
-	maxBytes int64,
-	visit func(locator []byte) error,
-) error {
-	if relation == "" || indexID == 0 || incarnation == 0 ||
-		len(keyTuples) == 0 ||
-		locatorCount == 0 || locatorCount > 8 ||
-		maxRows < -1 || maxBytes < -1 || visit == nil {
-		return ErrGlobalIndexRelation
-	}
-	for i := range keyTuples {
-		if len(keyTuples[i]) == 0 || keyTuples[i][0] == 0 ||
-			i != 0 && bytes.Compare(keyTuples[i-1], keyTuples[i]) >= 0 {
-			return ErrGlobalIndexRelation
-		}
-	}
-	return nil
 }
 
 func (core *database) validateGlobalIndexRelationLocked(
@@ -262,30 +106,27 @@ func (core *database) validateGlobalIndexRelationLocked(
 		)
 	}
 	replicatedRelation, replicated := core.catalog.getReplicatedShardStore().globalIndexRelation(relation)
-	if (requireReplicated && !replicated) || (replicated && replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex) {
-		return nil, false, fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
-	}
-	if replicated && (replicatedRelation.IndexID != indexID ||
-		replicatedRelation.Incarnation != incarnation ||
-		replicatedRelation.LocatorCount != locatorCount ||
-		replicatedRelation.Unique != unique) {
-		return nil, false, fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
-	}
-	if !requireReplicated && table.collection == nil {
-		return table, replicated, nil
-	}
-	limits, limitsErr := table.mutationLimits()
-	if limitsErr != nil {
-		return nil, false, limitsErr
-	}
-	for i := range keyTuples {
-		if len(keyTuples[i]) > limits.MaxKeyBytes {
-			return nil, false, durable.ErrKeyTooLarge
+	checkLimits := requireReplicated || table.collection != nil
+	maxKeyBytes := 0
+	if checkLimits {
+		limits, limitsErr := table.mutationLimits()
+		if limitsErr != nil {
+			return nil, false, limitsErr
 		}
+		maxKeyBytes = limits.MaxKeyBytes
+	}
+	if err := replread.ValidateGlobalIndexRelation(
+		relation, indexID, incarnation, keyTuples, locatorCount, unique,
+		requireReplicated, relationDescriptorToReplRead(replicatedRelation), replicated,
+		maxKeyBytes, checkLimits,
+	); err != nil {
+		return nil, false, err
 	}
 	return table, replicated, nil
 }
 
+// LookupGlobalIndexKeys reads a strictly ordered, deduplicated finite key set
+// from one gateway-maintained global index relation at one durable snapshot.
 func (s *Session) LookupGlobalIndexKeys(
 	ctx context.Context,
 	relation string,
@@ -303,7 +144,7 @@ func (s *Session) LookupGlobalIndexKeys(
 	if s.state != SessionIdle {
 		return ErrTransactionActive
 	}
-	if err := validateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
+	if err := replread.ValidateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
 		return err
 	}
 
@@ -327,35 +168,19 @@ func (s *Session) LookupGlobalIndexKeys(
 	}
 	defer snapshot.Close()
 
-	var scratch []byte
-	var found bool
-	var err error
 	if !replicated {
-		var markerStorage [43]byte
-		marker := appendGlobalIndexMarker(markerStorage[:0], indexID, incarnation)
-		scratch, found, err = snapshot.AppendRaw(
-			s.conn.pointRaw[:0], []byte(globalIndexMarkerKey),
-		)
-		if err != nil {
-			s.conn.pointRaw = scratch[:0]
+		if err := replread.VerifyGlobalIndexMarker(snapshot, &s.conn.pointRaw, relation, indexID, incarnation); err != nil {
 			return err
 		}
-		if !found || !bytes.Equal(scratch, marker) {
-			s.conn.pointRaw = scratch[:0]
-			return fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
-		}
-		s.conn.pointRaw = scratch[:0]
 	}
-
-	return lookupGlobalIndexSnapshotKeys(
-		ctx, snapshot, &s.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
+	return replread.LookupGlobalIndexSnapshotKeys(
+		ctx, contextCheckpoint, snapshot, &s.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
 	)
 }
 
 // LookupGlobalIndexKeys serves the raw byte-native global-index lookup lane
 // directly from the borrowed, quorum-fenced RF3 data read cut pinned by this
-// session. It enforces the same incarnation fence, key limits, and result caps
-// as Session.LookupGlobalIndexKeys without opening an independent snapshot.
+// session.
 func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 	ctx context.Context,
 	relation string,
@@ -373,7 +198,7 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
-	if err := validateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
+	if err := replread.ValidateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
 		return err
 	}
 
@@ -390,80 +215,11 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 	if state == nil || state.snapshot == nil {
 		return nil
 	}
-	return lookupGlobalIndexSnapshotKeys(
-		ctx, state.snapshot, &reader.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
+	return replread.LookupGlobalIndexSnapshotKeys(
+		ctx, contextCheckpoint, state.snapshot, &reader.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
 	)
 }
 
-func lookupGlobalIndexSnapshotKeys(
-	ctx context.Context,
-	snapshot *durable.Snapshot,
-	pointRaw *[]byte,
-	keyTuples [][]byte,
-	locatorCount uint8,
-	unique bool,
-	maxRows int,
-	maxBytes int64,
-	visit func(locator []byte) error,
-) error {
-	rows := 0
-	var resultBytes int64
-	emit := func(locator []byte) error {
-		if rows&63 == 0 {
-			if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
-				return checkpointErr
-			}
-		}
-		if err := validateGlobalIndexLocator(locator, locatorCount); err != nil {
-			return err
-		}
-		if maxRows != -1 && rows >= maxRows {
-			return fmt.Errorf(
-				"%w: rows exceed %d", ErrGlobalIndexLookupTooLarge, maxRows,
-			)
-		}
-		locatorBytes := int64(len(locator))
-		if maxBytes != -1 && locatorBytes > maxBytes-resultBytes {
-			return fmt.Errorf(
-				"%w: locator bytes exceed %d", ErrGlobalIndexLookupTooLarge, maxBytes,
-			)
-		}
-		if err := visit(locator); err != nil {
-			return err
-		}
-		rows++
-		resultBytes += locatorBytes
-		return nil
-	}
-
-	var scratch []byte
-	var found bool
-	var err error
-	for i := range keyTuples {
-		keyTuple := keyTuples[i]
-		if unique {
-			scratch, found, err = snapshot.AppendRaw((*pointRaw)[:0], keyTuple)
-			if err == nil && found {
-				err = emit(scratch)
-			}
-			*pointRaw = scratch[:0]
-		} else {
-			err = snapshot.RangePrefixRaw(keyTuple, func(_ []byte, locator []byte) error {
-				return emit(locator)
-			})
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// globalIndexRelation resolves only cold, authenticated catalog
-// identity. Replicated command/apply paths never call this helper: they resolve
-// dense relation IDs directly to pre-opened handles. A catalog-bound global
-// relation carries its incarnation fence once in the manifest, so reads avoid
-// the standalone marker point probe and its per-relation storage tax.
 func (identity *ReplicatedShardStoreIdentity) globalIndexRelation(table string) (ReplicatedShardRelationIdentity, bool) {
 	if identity == nil || identity.RelationCount < 2 || table == "" {
 		return ReplicatedShardRelationIdentity{}, false
@@ -511,71 +267,6 @@ func (state *txTable) admitGlobalIndexStaged(
 	return nil
 }
 
-func validateGlobalIndexLocator(value []byte, count uint8) error {
-	if len(value) == 0 {
-		return ErrGlobalIndexRelation
-	}
-	var entries [9]vibejson.IndexEntry
-	index, err := vibejson.BuildIndex(value, entries[:])
-	if err != nil {
-		return fmt.Errorf("%w: locator JSON: %v", ErrGlobalIndexRelation, err)
-	}
-	root := index.Root()
-	length, ok := root.ArrayLen()
-	if !ok || length != int(count) {
-		return fmt.Errorf(
-			"%w: locator has %d values, want %d",
-			ErrGlobalIndexRelation, length, count,
-		)
-	}
-	for i := 0; i < length; i++ {
-		node, _ := root.Index(i)
-		if node.Kind() != jsondoc.String && node.Kind() != jsondoc.Number {
-			return fmt.Errorf(
-				"%w: locator value %d is not string or number",
-				ErrGlobalIndexRelation, i,
-			)
-		}
-	}
-	return nil
-}
-
 func globalIndexLocatorsEqual(a, b []byte, count uint8) bool {
-	var aEntries, bEntries [9]vibejson.IndexEntry
-	aIndex, aErr := vibejson.BuildIndex(a, aEntries[:])
-	bIndex, bErr := vibejson.BuildIndex(b, bEntries[:])
-	if aErr != nil || bErr != nil {
-		return false
-	}
-	aRoot, bRoot := aIndex.Root(), bIndex.Root()
-	aLen, aOK := aRoot.ArrayLen()
-	bLen, bOK := bRoot.ArrayLen()
-	if !aOK || !bOK || aLen != int(count) || bLen != int(count) {
-		return false
-	}
-	for i := 0; i < int(count); i++ {
-		aNode, _ := aRoot.Index(i)
-		bNode, _ := bRoot.Index(i)
-		if aNode.Kind() != bNode.Kind() {
-			return false
-		}
-		switch aNode.Kind() {
-		case jsondoc.String:
-			if !jsoncmp.RawStringEqual(
-				aNode.Raw().Bytes(), aNode.Entry.Flags(),
-				bNode.Raw().Bytes(), bNode.Entry.Flags(),
-			) {
-				return false
-			}
-		case jsondoc.Number:
-			if !jsoncmp.NumberEqual(
-				aNode.Raw().Bytes(), bNode.Raw().Bytes(),
-			) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
+	return replread.GlobalIndexLocatorsEqual(a, b, count)
 }
