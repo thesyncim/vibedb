@@ -190,7 +190,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	return record.Shadow, nil
 }
 
-func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalogFile, sourceRS, catalogRS *replicatedShardStoreMeta, rowTransform *schemaDDLTransform) error {
+func prepareShadowReplayTransform(sqlText string, sourceCatalog, catalog catalogFile, sourceRS, catalogRS *ReplicatedShardStoreIdentity, rowTransform *schemaDDLTransform) error {
 	parsed, pErr := sqlast.ParseStatement(sqlText)
 	if pErr != nil || parsed.Kind != sqlast.KindAlterTable || parsed.AlterTable == nil {
 		return nil

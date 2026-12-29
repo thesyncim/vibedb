@@ -421,6 +421,9 @@ func (d *database) loadCatalogTableMetasLocked(paths *protectedStoragePaths) err
 }
 
 func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths) error {
+	replicatedApply := d.catalog.getReplicatedApply()
+	replicatedChildApply := d.catalog.getReplicatedChildApply()
+	replicatedShardStore := d.catalog.getReplicatedShardStore()
 	registerAlias := func(path, owner string) error {
 		if previous, duplicate := paths.get(path); duplicate {
 			return fmt.Errorf(
@@ -513,7 +516,7 @@ func (d *database) finalizeOpenDatabaseLocked(
 	if err := d.recoverOrphanedTableStorage(paths); err != nil {
 		return err
 	}
-	if replicatedShardStore != nil {
+	if replicatedShardStore := d.catalog.getReplicatedShardStore(); replicatedShardStore != nil {
 		if err := d.validateReplicatedCatalog(); err != nil {
 			return fmt.Errorf("vibedb: open replicated SQL catalog: %w", err)
 		}
