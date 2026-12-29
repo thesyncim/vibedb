@@ -448,8 +448,8 @@ func (s *Segment) Reset() {
 	// only the newest generation meant re-buying the replacement on every single
 	// fill. See srcFree/entryFree for the measurement.
 	if s.pools != nil {
-		s.pools.src.recycle(cap(s.srcChunk))
-		s.pools.entry.recycle(cap(s.entryChunk))
+		s.pools.src.Recycle(cap(s.srcChunk))
+		s.pools.entry.Recycle(cap(s.entryChunk))
 	}
 	s.srcChunk = s.srcChunk[:0]
 	s.entryChunk = s.entryChunk[:0]

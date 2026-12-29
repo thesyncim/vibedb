@@ -28,7 +28,7 @@ require (
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibejson v0.11.1 // indirect
 	github.com/thesyncim/vibekit v0.5.0 // indirect
-	github.com/thesyncim/vibemem v0.2.0 // indirect
+	github.com/thesyncim/vibemem v0.3.0 // indirect
 	github.com/thesyncim/vibetin v0.1.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	github.com/zeebo/xxh3 v1.0.2 // indirect

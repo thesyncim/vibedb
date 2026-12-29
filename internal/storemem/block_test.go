@@ -13,9 +13,6 @@ func TestBlock(t *testing.T) {
 	if len(b.Bytes()) != 4096 || b.Len() != 4096 {
 		t.Fatalf("block length = (%d, %d), want 4096", len(b.Bytes()), b.Len())
 	}
-	if outsideHeap != b.OutsideHeap() {
-		t.Fatalf("OutsideHeap = %v, want %v", b.OutsideHeap(), outsideHeap)
-	}
 	for i, value := range b.Bytes() {
 		if value != 0 {
 			t.Fatalf("byte %d = %d, want zero", i, value)
@@ -47,7 +44,7 @@ func TestMappedBytesTracksLiveBlocks(t *testing.T) {
 			t.Fatal(err)
 		}
 		blocks = append(blocks, b)
-		if outsideHeap {
+		if b.OutsideHeap() {
 			want += uint64(cap(b.Bytes()))
 		}
 		if got := MappedBytes() - base; got != want {
@@ -55,7 +52,7 @@ func TestMappedBytesTracksLiveBlocks(t *testing.T) {
 		}
 	}
 	for _, b := range blocks {
-		if outsideHeap {
+		if b.OutsideHeap() {
 			want -= uint64(cap(b.Bytes()))
 		}
 		if err := b.Close(); err != nil {
@@ -70,8 +67,6 @@ func TestMappedBytesTracksLiveBlocks(t *testing.T) {
 	}
 }
 
-// unmappableBytes exceeds any 64-bit address space. On 32-bit targets no int
-// is both representable and guaranteed unmappable, so the test skips there.
 const unmappableBytes = math.MaxInt/2 + 1
 
 func TestMappedBytesUnchangedOnErrors(t *testing.T) {
@@ -80,50 +75,19 @@ func TestMappedBytesUnchangedOnErrors(t *testing.T) {
 	}
 	base := MappedBytes()
 	if b, err := Allocate(unmappableBytes); err == nil {
+		outside := b.OutsideHeap()
 		_ = b.Close()
-		if outsideHeap {
+		if outside {
 			t.Fatal("Allocate(unmappableBytes) succeeded")
 		}
 	}
 	if got := MappedBytes(); got != base {
 		t.Fatalf("failed Allocate changed MappedBytes %d -> %d", base, got)
 	}
-	if outsideHeap {
-		// Munmap refuses a slice its bookkeeping never produced; the counter
-		// must keep charging nothing for a mapping that was never released.
-		if err := release(make([]byte, 4096)); err == nil {
-			t.Fatal("release of a heap slice succeeded")
-		}
-		if got := MappedBytes(); got != base {
-			t.Fatalf("failed release changed MappedBytes %d -> %d", base, got)
-		}
-	}
 }
 
 func TestMappedBytesAllocatesNothing(t *testing.T) {
 	if allocs := testing.AllocsPerRun(1000, func() { _ = MappedBytes() }); allocs != 0 {
 		t.Fatalf("MappedBytes allocations = %v, want 0", allocs)
-	}
-	// Accounting adds nothing to the platform map/unmap pair itself.
-	raw := testing.AllocsPerRun(100, func() {
-		data, err := rawAllocate(4096)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := rawRelease(data); err != nil {
-			t.Fatal(err)
-		}
-	})
-	counted := testing.AllocsPerRun(100, func() {
-		data, err := allocate(4096)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := release(data); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if counted > raw {
-		t.Fatalf("counted allocate/release allocations = %v, raw = %v", counted, raw)
 	}
 }

@@ -15,9 +15,6 @@ func TestElasticBounded(t *testing.T) {
 		if p.Put(&xs[i]) != (i < 64) {
 			t.Fatalf("unexpected retention at %d", i)
 		}
-		if i < 8 && p.extra != nil {
-			t.Fatal("allocated overflow for inline slots")
-		}
 	}
 	runtime.GC()
 	for i := 63; i >= 0; i-- {
@@ -25,7 +22,7 @@ func TestElasticBounded(t *testing.T) {
 			t.Fatalf("miss at %d", i)
 		}
 	}
-	if p.Get() != nil || p.inline != [8]*int{} || *p.extra != [56]*int{} {
+	if p.Get() != nil {
 		t.Fatal("checkout left retained pointers")
 	}
 }

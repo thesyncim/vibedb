@@ -50,19 +50,26 @@ func TestGenerationMigrationExactRunSetMergesDiscontinuousExtents(t *testing.T) 
 	if merged.Runs != 1 || merged.Pages == 0 {
 		t.Fatalf("merged=%+v", merged)
 	}
-	span, next, err := scanGenerationMigrationExactRunSpan(read, merged, 0, make([]byte, 4096), testStoreID, 12)
-	if err != nil || next != merged.Pages || span.pages != merged.Pages {
-		t.Fatalf("span=%+v next=%d err=%v", span, next, err)
-	}
-	cursor := generationMigrationExactRunCursor{read: read, span: span, page: make([]byte, 4096)}
-	if err := cursor.start(testStoreID, 12); err != nil {
-		t.Fatal(err)
-	}
+	page := make([]byte, 4096)
 	count := 0
-	for cursor.valid {
-		count++
-		if err := cursor.advance(testStoreID, 12); err != nil {
+	for pageAt := uint64(0); pageAt < merged.Pages; pageAt++ {
+		ref, ok := merged.RefAt(pageAt)
+		if !ok {
+			t.Fatalf("RefAt(%d) failed", pageAt)
+		}
+		if err := read(ref, page); err != nil {
 			t.Fatal(err)
+		}
+		view, err := OpenGenerationMigrationExactRunPage(page, ref, testStoreID, 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		it := view.Iterator()
+		for {
+			if _, ok := it.Next(); !ok {
+				break
+			}
+			count++
 		}
 	}
 	if count != 64 {

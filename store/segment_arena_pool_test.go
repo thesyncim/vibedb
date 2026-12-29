@@ -58,11 +58,11 @@ func TestSegmentResetRecyclesOversizeArenasAlloc(t *testing.T) {
 	for range 4 {
 		refillSegment(t, &s, docs)
 	}
-	if s.pools == nil || len(s.pools.entry.retired) == 0 {
+	if s.pools == nil || s.pools.entry.RetiredCount() == 0 {
 		t.Fatal("the fixture never superseded an entry arena generation, so it " +
 			"cannot show whether superseded generations are recycled")
 	}
-	if len(s.pools.src.retired) == 0 {
+	if s.pools.src.RetiredCount() == 0 {
 		t.Fatal("the fixture never superseded a source arena generation")
 	}
 	const passes = 4
@@ -129,7 +129,7 @@ func TestSegmentResetArenaFreeListStaysBounded(t *testing.T) {
 	var s Segment
 	wide := oversizeResetCorpus(8192)
 	refillSegment(t, &s, wide)
-	spike := len(s.pools.entry.retired)
+	spike := s.pools.entry.RetiredCount()
 	if spike < 2 {
 		t.Fatalf("the widest fill superseded %d entry generations, too few to "+
 			"distinguish a bounded free list from an unbounded one", spike)
@@ -149,8 +149,8 @@ func TestSegmentResetArenaFreeListStaysBounded(t *testing.T) {
 		name string
 		held int
 	}{
-		{"entry", len(s.pools.entry.free) + len(s.pools.entry.retired)},
-		{"source", len(s.pools.src.free) + len(s.pools.src.retired)},
+		{"entry", s.pools.entry.FreeCount() + s.pools.entry.RetiredCount()},
+		{"source", s.pools.src.FreeCount() + s.pools.src.RetiredCount()},
 	} {
 		if pool.held > spike+1 {
 			t.Fatalf("after sixty fills the %s free list holds %d generations "+
