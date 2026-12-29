@@ -3,55 +3,51 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/distribution"
-	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/query"
 )
 
-// Minimal routing stubs for standalone norepl builds until cluster.go moves
-// behind !norepl (owned by 4B-SEAM-DRIVER-PR3).
+// Minimal routing stubs for standalone norepl builds.
 
-type placementBinding struct {
-	placement distribution.TablePlacement
+type clusterRouting struct{}
+
+func (*clusterRouting) binding(string) *placementBinding                 { return nil }
+func (*clusterRouting) validatePlacementLocality(string, []string) error { return nil }
+func (*clusterRouting) validateUniqueIndexLocality(string, string, []string) error {
+	return nil
 }
 
-func newPlacementBinding(distribution.ClusterConfig, string) (placementBinding, bool, error) {
-	return placementBinding{}, false, errNoReplBuild
-}
-
-func validateShardKeyLocality(string, []string, []string) error {
-	return errNoReplBuild
-}
-
-func keyContainsShardColumns(keyColumns, shardColumns []string) bool {
-	return false
-}
-
-type constraintProgram struct{}
-
-func (*placementBinding) compileConstraintProgram(*sqlast.Expr) *constraintProgram {
-	return &constraintProgram{}
-}
-
-func (*constraintProgram) singleShardRoute(*distribution.Router, []any) (distribution.Route, error) {
-	return distribution.Route{}, errNoReplBuild
-}
+type placementBinding struct{}
 
 type insertPreflightState struct {
 	text []byte
 }
 
 func (*insertPreflightState) add(*placementBinding, []byte, int) error {
-	return errNoReplBuild
+	return nil
 }
 
-func (*placementBinding) insertPreflight([][]byte) (distribution.Route, error) {
-	return distribution.Route{}, errNoReplBuild
+func (*conn) clusterBinding(string) *placementBinding { return nil }
+
+func (*conn) routeInsertSeedsWithBinding(*placementBinding, []seedDocument) error {
+	return nil
 }
 
-func (*placementBinding) checkShardKeyImmutable(*distribution.Router, distribution.Route, []byte) error {
-	return errNoReplBuild
+func (*conn) routeInsertStagedWithBinding(*placementBinding, []stagedTxMutation) error {
+	return nil
 }
 
-func (*placementBinding) checkShardKeyImmutableInto(*distribution.Router, distribution.Route, []byte, []byte) ([]byte, error) {
-	return nil, errNoReplBuild
+func (*conn) checkUpsertShardKeyImmutable(string, []byte, []byte) error {
+	return nil
+}
+
+func (*conn) routeUpdate(*query.DMLStatement, []any, []byte) error {
+	return nil
+}
+
+func (*conn) routeUpdateInto(_ *query.DMLStatement, _ []any, _ []byte, text []byte) ([]byte, error) {
+	return text, nil
+}
+
+func (*conn) routeDelete(*query.DMLStatement, []any) error {
+	return nil
 }

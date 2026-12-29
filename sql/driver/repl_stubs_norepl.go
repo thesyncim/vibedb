@@ -12,7 +12,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -88,15 +87,15 @@ type shardStoreOpenPolicy struct {
 }
 
 type ShardStoreBinding struct {
-	Distribution         distribution.DistributionName
-	Shard                distribution.ShardID
-	AllocationGeneration distribution.ShardAllocationGeneration
+	Distribution         string
+	Shard                string
+	AllocationGeneration uint64
 }
 
 type ShardStoreIdentity struct {
-	Distribution         distribution.DistributionName
-	Shard                distribution.ShardID
-	AllocationGeneration distribution.ShardAllocationGeneration
+	Distribution         string
+	Shard                string
+	AllocationGeneration uint64
 	LogID                [16]byte
 }
 
@@ -109,8 +108,8 @@ func (i ShardStoreIdentity) Binding() ShardStoreBinding {
 }
 
 type ShardStoreFence struct {
-	OwnershipEpoch distribution.OwnershipEpoch `json:"ownership_epoch"`
-	RoutingVersion distribution.RoutingVersion `json:"routing_version"`
+	OwnershipEpoch uint64 `json:"ownership_epoch"`
+	RoutingVersion uint64 `json:"routing_version"`
 }
 
 type ShardStoreError struct {
@@ -218,6 +217,34 @@ type replicatedPointExecution struct{}
 type distributedTargetCommit struct {
 	id       [32]byte
 	document []byte
+}
+
+type shardStoreIdentityVibe ShardStoreIdentity
+
+func (*shardStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+	return w.RawUnchecked(`{}`)
+}
+
+func (*shardStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
+}
+
+type shardStoreFenceVibe ShardStoreFence
+
+func (*shardStoreFenceVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+	return w.RawUnchecked(`{}`)
+}
+
+func (*shardStoreFenceVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
+}
+
+func decodeShardStoreIdentityVibe(*vibejson.DecodeCursor, *ShardStoreIdentity) error {
+	return errNoReplBuild
+}
+
+func decodeShardStoreFenceVibe(*vibejson.DecodeCursor, *ShardStoreFence) error {
+	return errNoReplBuild
 }
 
 type replicatedStoreIdentityVibe struct {

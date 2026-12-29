@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -611,7 +610,7 @@ type databaseClusterState struct {
 
 type connClusterState struct {
 	pointRead          *replicatedPointExecution
-	routing            *distribution.Router
+	routing            any
 	directWritesFenced bool
 }
 
@@ -1316,7 +1315,7 @@ func (c *conn) setPointExecution(exec *replicatedPointExecution) {
 	cs.connMu.Unlock()
 }
 
-func (c *conn) clusterRouterRaw() *distribution.Router {
+func (c *conn) clusterRouterRaw() any {
 	if c == nil || c.db == nil {
 		return nil
 	}
@@ -1326,7 +1325,7 @@ func (c *conn) clusterRouterRaw() *distribution.Router {
 	}
 	cs.connMu.RLock()
 	st := cs.conns[c]
-	var router *distribution.Router
+	var router any
 	if st != nil {
 		router = st.routing
 	}
@@ -1334,7 +1333,7 @@ func (c *conn) clusterRouterRaw() *distribution.Router {
 	return router
 }
 
-func (c *conn) setClusterRouter(router *distribution.Router) {
+func (c *conn) setClusterRouter(router any) {
 	if c == nil || c.db == nil {
 		return
 	}

@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -189,7 +191,7 @@ func (c *conn) clusterBinding(table string) *placementBinding {
 // Router per connection is safe because database/sql never uses a connection
 // concurrently, and the Router reuses scratch buffers across calls.
 func (c *conn) clusterRouter() *distribution.Router {
-	if r := c.clusterRouterRaw(); r != nil {
+	if r, ok := c.clusterRouterRaw().(*distribution.Router); ok && r != nil {
 		return r
 	}
 	r := distribution.NewRouter()
