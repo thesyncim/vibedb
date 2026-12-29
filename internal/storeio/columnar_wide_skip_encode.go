@@ -183,30 +183,29 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 	)
 	start := len(dst)
 	dst = slices.Grow(dst, smartskip.VTT1HeaderLen)[:start+smartskip.VTT1HeaderLen]
-	if len(uniqTok) > 0 {
-		if fp, sl, sc, sd, ok := smartskip.BuildFuse8Filter(uniqTok, 0x544f4b4e, &builder.vttScratch); ok {
-			if len(dst)-start+len(fp) > colVTTBudget {
-				return dst[:start], false, nil
-			}
-			flags |= VSK1TTFlagHasToken
-			tokSegLen = sl
-			tokSegCount = sc
-			tokSeed = sd
-			dst = append(dst, fp...)
+	appendFuse := func(uniq []uint64, domain uint32, bit uint8) (segLen uint32, segCount uint16, seed uint32, flag uint8, ok bool) {
+		if len(uniq) == 0 {
+			return 0, 0, 0, 0, true
 		}
-	}
-	if len(uniqTri) > 0 {
-		if fp, sl, sc, sd, ok := smartskip.BuildFuse8Filter(uniqTri, 0x54524947, &builder.vttScratch); ok {
-			if len(dst)-start+len(fp) > colVTTBudget {
-				return dst[:start], false, nil
-			}
-			flags |= VSK1TTFlagHasTrigram
-			triSegLen = sl
-			triSegCount = sc
-			triSeed = sd
-			dst = append(dst, fp...)
+		fp, sl, sc, sd, built := smartskip.BuildFuse8Filter(uniq, domain, &builder.vttScratch)
+		if !built {
+			return 0, 0, 0, 0, true
 		}
+		if len(dst)-start+len(fp) > colVTTBudget {
+			return 0, 0, 0, 0, false
+		}
+		dst = append(dst, fp...)
+		return sl, sc, sd, bit, true
 	}
+	var tf, rf uint8
+	var ok bool
+	if tokSegLen, tokSegCount, tokSeed, tf, ok = appendFuse(uniqTok, 0x544f4b4e, VSK1TTFlagHasToken); !ok {
+		return dst[:start], false, nil
+	}
+	if triSegLen, triSegCount, triSeed, rf, ok = appendFuse(uniqTri, 0x54524947, VSK1TTFlagHasTrigram); !ok {
+		return dst[:start], false, nil
+	}
+	flags = tf | rf
 	if hasFold {
 		flags |= VSK1TTFlagHasFoldToASCII
 	}
@@ -315,13 +314,8 @@ func BuildColumnarWideSkipMetaInto(
 					}
 				}
 			}
-			if first {
-				flags |= wideSkipAllNull | wideSkipHasNull
-			} else {
-				if hasNull {
-					flags |= wideSkipHasNull
-				}
-				flags |= wideSkipHasMinMax
+			flags |= finishMinMaxFlags(first, hasNull)
+			if !first {
 				dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
 				dst = binary.LittleEndian.AppendUint64(dst, uint64(maxV))
 			}
@@ -376,13 +370,8 @@ func BuildColumnarWideSkipMetaInto(
 					minB = 0
 				}
 			}
-			if first {
-				flags |= wideSkipAllNull | wideSkipHasNull
-			} else {
-				if hasNull {
-					flags |= wideSkipHasNull
-				}
-				flags |= wideSkipHasMinMax
+			flags |= finishMinMaxFlags(first, hasNull)
+			if !first {
 				dst = append(dst, minB, maxB)
 			}
 
@@ -456,14 +445,29 @@ func BuildColumnarWideSkipMetaInto(
 		dst[metaPos+1] = flags
 	}
 
+	finalizeWideSkipHeader(dst, start, numCols)
+	return dst, nil
+}
+
+func finalizeWideSkipHeader(dst []byte, start, colCount int) {
 	hdr := dst[start : start+columnarWideSkipHeaderBytes]
 	copy(hdr[0:4], ColumnarWideSkipMagic)
 	hdr[4] = ColumnarWideSkipVersion
 	hdr[5] = 0
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(numCols))
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(colCount))
 	crc := crc32.Checksum(dst[start+columnarWideSkipHeaderBytes:], wideSkipCRCTable)
 	binary.LittleEndian.PutUint32(hdr[8:12], crc)
-	return dst, nil
+}
+
+func finishMinMaxFlags(first, hasNull bool) uint8 {
+	if first {
+		return wideSkipAllNull | wideSkipHasNull
+	}
+	f := wideSkipHasMinMax
+	if hasNull {
+		f |= wideSkipHasNull
+	}
+	return f
 }
 
 // StripColumnarWideSkipVTT1Into copies a validated WSK1 skip trailer into dst
@@ -495,20 +499,13 @@ func StripColumnarWideSkipVTT1Into(dst, src []byte, expectCols int) ([]byte, err
 		// Strip trailing vttLen(4) + VTT1 bytes and clear wideSkipHasVTT1.
 		pos := 2
 		if flags&wideSkipHasMinMax != 0 {
-			minLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
-			pos += 2 + minLen
-			maxLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
-			pos += 2 + maxLen
+			if _, _, next, ok := readWideBytesMinMax(entry, pos); ok {
+				pos = next
+			}
 		}
 		dst = append(dst, entry[0], flags&^wideSkipHasVTT1)
 		dst = append(dst, entry[2:pos]...)
 	}
-	hdr := dst[start : start+columnarWideSkipHeaderBytes]
-	copy(hdr[0:4], ColumnarWideSkipMagic)
-	hdr[4] = ColumnarWideSkipVersion
-	hdr[5] = 0
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(colCount))
-	crc := crc32.Checksum(dst[start+columnarWideSkipHeaderBytes:], wideSkipCRCTable)
-	binary.LittleEndian.PutUint32(hdr[8:12], crc)
+	finalizeWideSkipHeader(dst, start, colCount)
 	return dst, nil
 }

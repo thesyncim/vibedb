@@ -85,16 +85,8 @@ func (b *ColumnarWideLeafBuilder) Reset() {
 // EncodeColumnarKeyBlockInto encodes strictly sorted primary keys into the
 // canonical restart-anchor front-coded keyBlock format.
 func EncodeColumnarKeyBlockInto(dst []byte, keys [][]byte) ([]byte, error) {
-	if len(keys) > ColumnarWideLeafMaxRows {
-		return dst, fmt.Errorf("%w: wide key count %d exceeds %d", ErrInvalidWrite, len(keys), ColumnarWideLeafMaxRows)
-	}
-	for i := range keys {
-		if len(keys[i]) == 0 || len(keys[i]) > CommonPrimaryLeafMaxKeyBytes {
-			return dst, fmt.Errorf("%w: wide key length", ErrInvalidWrite)
-		}
-		if i > 0 && bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			return dst, fmt.Errorf("%w: wide keys not strictly sorted", ErrInvalidWrite)
-		}
+	if err := validateStrictSortedKeys(keys, ColumnarWideLeafMaxRows, "wide"); err != nil {
+		return dst, err
 	}
 	return encodeColumnarKeyBlock(dst, keys), nil
 }
@@ -332,19 +324,8 @@ func openColumnarWideLeafPayload(
 		view.extLastKey = lk
 	} else {
 		view.keyBlock = keySec
-		if rows == 0 && len(keySec) != 0 {
-			return corrupt("non-empty key block for zero rows")
-		}
-		if rows > 0 {
-			numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-			if uint64(numRestarts)*4 > uint64(len(keySec)) {
-				return corrupt("restart table bounds")
-			}
-		}
-		if fullValidate {
-			if err := validateColumnarKeyBlock(keySec, rows); err != nil {
-				return corrupt(err.Error())
-			}
+		if msg := validateInlineKeyBlockHeader(keySec, rows, fullValidate); msg != "" {
+			return corrupt(msg)
 		}
 	}
 
@@ -388,7 +369,7 @@ func openColumnarWideLeafPayload(
 // ColumnarWideLeafView is a zero-copy immutable view over a validated wide
 // "VCSB" leaf (either inline or backed by chained <= 64 KiB PageOverflow extents).
 type ColumnarWideLeafView struct {
-	leaf ColumnarPrimaryLeafView
+	ColumnarPrimaryLeafView
 	skip WideBlockSkipView
 }
 
@@ -429,7 +410,7 @@ func AdmittedCachedColumnarWideLeaf(
 }
 
 func wideViewFromLeaf(v ColumnarPrimaryLeafView) (ColumnarWideLeafView, error) {
-	wv := ColumnarWideLeafView{leaf: v}
+	wv := ColumnarWideLeafView{ColumnarPrimaryLeafView: v}
 	if v.flags&columnarFlagWideSkip != 0 {
 		// Reconstruct zero-copy view without re-hashing CRC when trusted.
 		if len(v.skipSection) < columnarWideSkipHeaderBytes || string(v.skipSection[0:4]) != ColumnarWideSkipMagic {
@@ -445,68 +426,24 @@ func wideViewFromLeaf(v ColumnarPrimaryLeafView) (ColumnarWideLeafView, error) {
 }
 
 // Leaf returns the underlying ColumnarPrimaryLeafView.
-func (w ColumnarWideLeafView) Leaf() ColumnarPrimaryLeafView { return w.leaf }
-
-// Header returns the leaf's CommonPrimaryLeafHeader.
-func (w ColumnarWideLeafView) Header() CommonPrimaryLeafHeader { return w.leaf.header }
+func (w ColumnarWideLeafView) Leaf() ColumnarPrimaryLeafView { return w.ColumnarPrimaryLeafView }
 
 // Rows returns the number of rows in the block.
-func (w ColumnarWideLeafView) Rows() int { return w.leaf.rows }
+func (w ColumnarWideLeafView) Rows() int { return w.rows }
 
 // Cols returns the number of columns in the block.
-func (w ColumnarWideLeafView) Cols() int { return w.leaf.cols }
-
-// IsWide reports whether this leaf carries the wide WSK1 skip trailer.
-func (w ColumnarWideLeafView) IsWide() bool { return w.leaf.flags&columnarFlagWideSkip != 0 }
+func (w ColumnarWideLeafView) Cols() int { return w.cols }
 
 // SkipMeta returns the zero-copy WideBlockSkipView (Valid() == false for legacy v1 leaves).
 func (w ColumnarWideLeafView) SkipMeta() WideBlockSkipView { return w.skip }
 
-// HasStripeOverflow reports whether the VCSB stripe is stored in PageOverflow extents.
-func (w ColumnarWideLeafView) HasStripeOverflow() bool {
-	return w.leaf.flags&columnarFlagStripeOverflow != 0
-}
-
-// HasKeysOverflow reports whether the keyBlock is stored in PageOverflow extents.
-func (w ColumnarWideLeafView) HasKeysOverflow() bool {
-	return w.leaf.flags&columnarFlagKeysOverflow != 0
-}
-
-// InlineStripe returns the zero-copy raw VCSB stripe slice when stored inline.
-func (w ColumnarWideLeafView) InlineStripe() []byte { return w.leaf.stripeData }
-
-// StripeOverflowHead returns the head PageRef of the stripe overflow chain.
-func (w ColumnarWideLeafView) StripeOverflowHead() PageRef { return w.leaf.stripeOverflowHead }
-
-// StripeTotalBytes returns the total byte length of the raw VCSB stripe.
-func (w ColumnarWideLeafView) StripeTotalBytes() uint32 {
-	if w.HasStripeOverflow() {
-		return w.leaf.stripeTotal
-	}
-	return uint32(len(w.leaf.stripeData))
-}
-
-// KeyOverflowHead returns the head PageRef of the keyBlock overflow chain.
-func (w ColumnarWideLeafView) KeyOverflowHead() PageRef { return w.leaf.keyOverflowHead }
-
-// KeyBlockTotalBytes returns the total byte length of the encoded keyBlock.
-func (w ColumnarWideLeafView) KeyBlockTotalBytes() uint32 {
-	if w.HasKeysOverflow() {
-		return w.leaf.keyBlockTotal
-	}
-	return uint32(len(w.leaf.keyBlock))
-}
-
-// FirstKey returns the block's minimum primary key (zero-copy).
-func (w ColumnarWideLeafView) FirstKey() ([]byte, bool) { return w.leaf.FirstKey() }
-
 // LastKey returns the block's maximum primary key (appended to dst when inline).
 func (w ColumnarWideLeafView) LastKey(dst []byte) ([]byte, bool) {
 	if w.HasKeysOverflow() {
-		return append(dst, w.leaf.extLastKey...), len(w.leaf.extLastKey) > 0
+		return append(dst, w.extLastKey...), len(w.extLastKey) > 0
 	}
-	if w.leaf.rows == 0 {
+	if w.rows == 0 {
 		return dst, false
 	}
-	return w.leaf.AppendKey(dst, w.leaf.rows-1)
+	return w.AppendKey(dst, w.rows-1)
 }

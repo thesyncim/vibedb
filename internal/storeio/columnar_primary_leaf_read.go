@@ -10,32 +10,32 @@ import (
 )
 
 // Header returns the leaf's CommonPrimaryLeafHeader.
-func (v *ColumnarPrimaryLeafView) Header() CommonPrimaryLeafHeader { return v.header }
+func (v ColumnarPrimaryLeafView) Header() CommonPrimaryLeafHeader { return v.header }
 
 // Len returns the number of rows in the leaf.
-func (v *ColumnarPrimaryLeafView) Len() int { return v.rows }
+func (v ColumnarPrimaryLeafView) Len() int { return v.rows }
 
 // NumCols returns the number of columns in the leaf.
-func (v *ColumnarPrimaryLeafView) NumCols() int { return v.cols }
+func (v ColumnarPrimaryLeafView) NumCols() int { return v.cols }
 
 // IsWide reports whether this leaf carries wide WSK1 skip metadata.
-func (v *ColumnarPrimaryLeafView) IsWide() bool { return v.flags&columnarFlagWideSkip != 0 }
+func (v ColumnarPrimaryLeafView) IsWide() bool { return v.flags&columnarFlagWideSkip != 0 }
 
 // HasStripeOverflow reports whether the VCSB stripe lives in PageOverflow extents.
-func (v *ColumnarPrimaryLeafView) HasStripeOverflow() bool {
+func (v ColumnarPrimaryLeafView) HasStripeOverflow() bool {
 	return v.flags&columnarFlagStripeOverflow != 0
 }
 
 // HasKeysOverflow reports whether the keyBlock lives in PageOverflow extents.
-func (v *ColumnarPrimaryLeafView) HasKeysOverflow() bool {
+func (v ColumnarPrimaryLeafView) HasKeysOverflow() bool {
 	return v.flags&columnarFlagKeysOverflow != 0
 }
 
 // StripeOverflowHead returns the head PageRef of the stripe overflow chain.
-func (v *ColumnarPrimaryLeafView) StripeOverflowHead() PageRef { return v.stripeOverflowHead }
+func (v ColumnarPrimaryLeafView) StripeOverflowHead() PageRef { return v.stripeOverflowHead }
 
 // StripeTotalBytes returns the total length of the VCSB stripe payload.
-func (v *ColumnarPrimaryLeafView) StripeTotalBytes() uint32 {
+func (v ColumnarPrimaryLeafView) StripeTotalBytes() uint32 {
 	if v.HasStripeOverflow() {
 		return v.stripeTotal
 	}
@@ -43,10 +43,10 @@ func (v *ColumnarPrimaryLeafView) StripeTotalBytes() uint32 {
 }
 
 // KeyOverflowHead returns the head PageRef of the keyBlock overflow chain.
-func (v *ColumnarPrimaryLeafView) KeyOverflowHead() PageRef { return v.keyOverflowHead }
+func (v ColumnarPrimaryLeafView) KeyOverflowHead() PageRef { return v.keyOverflowHead }
 
 // KeyBlockTotalBytes returns the total length of the encoded keyBlock payload.
-func (v *ColumnarPrimaryLeafView) KeyBlockTotalBytes() uint32 {
+func (v ColumnarPrimaryLeafView) KeyBlockTotalBytes() uint32 {
 	if v.HasKeysOverflow() {
 		return v.keyBlockTotal
 	}
@@ -54,7 +54,7 @@ func (v *ColumnarPrimaryLeafView) KeyBlockTotalBytes() uint32 {
 }
 
 // ExtLastKey returns the inline max key when HasKeysOverflow is true.
-func (v *ColumnarPrimaryLeafView) ExtLastKey() ([]byte, bool) {
+func (v ColumnarPrimaryLeafView) ExtLastKey() ([]byte, bool) {
 	if v.HasKeysOverflow() && len(v.extLastKey) > 0 {
 		return v.extLastKey, true
 	}
@@ -62,7 +62,7 @@ func (v *ColumnarPrimaryLeafView) ExtLastKey() ([]byte, bool) {
 }
 
 // InlineStripe returns the raw inline VCSB stripe bytes (nil when overflowed).
-func (v *ColumnarPrimaryLeafView) InlineStripe() []byte { return v.stripeData }
+func (v ColumnarPrimaryLeafView) InlineStripe() []byte { return v.stripeData }
 
 // DecodeKeyBlockInto decodes all keys from a standalone front-coded keyBlock
 // buffer (e.g. gathered from a keyBlock overflow chain) into reusable slices.
@@ -72,7 +72,7 @@ func DecodeKeyBlockInto(data []byte, rows int, dst [][]byte, arena []byte) ([][]
 }
 
 // FirstKey returns a zero-copy slice of the leaf's first key, or (nil, false) if empty.
-func (v *ColumnarPrimaryLeafView) FirstKey() ([]byte, bool) {
+func (v ColumnarPrimaryLeafView) FirstKey() ([]byte, bool) {
 	if v.HasKeysOverflow() {
 		if len(v.extFirstKey) == 0 {
 			return nil, false

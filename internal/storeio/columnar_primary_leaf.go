@@ -55,6 +55,21 @@ func ColumnarPrimaryLeafExtentClass(payloadLen int) int {
 	return compactPrimaryStripeExtentClass(PageHeaderSize + payloadLen + PageTrailerSize)
 }
 
+func validateStrictSortedKeys(keys [][]byte, maxRows int, label string) error {
+	if len(keys) > maxRows {
+		return fmt.Errorf("%w: %s key count %d exceeds %d", ErrInvalidWrite, label, len(keys), maxRows)
+	}
+	for i := range keys {
+		if len(keys[i]) == 0 || len(keys[i]) > CommonPrimaryLeafMaxKeyBytes {
+			return fmt.Errorf("%w: %s key length", ErrInvalidWrite, label)
+		}
+		if i > 0 && bytes.Compare(keys[i-1], keys[i]) >= 0 {
+			return fmt.Errorf("%w: %s keys not strictly sorted", ErrInvalidWrite, label)
+		}
+	}
+	return nil
+}
+
 // BuildColumnarPrimaryLeafPayload encodes sorted primary keys and their aligned
 // typed columnar batch into a canonical version-1 "VCSB" primary leaf payload.
 // The returned slice borrows builder's internal buffer until the next build.
@@ -73,13 +88,8 @@ func BuildColumnarPrimaryLeafPayload(
 	if len(batch.Cols) > columnbatch.MaxBatchCols {
 		return nil, fmt.Errorf("%w: columnar leaf col count", ErrInvalidWrite)
 	}
-	for i := range rows {
-		if len(keys[i]) == 0 || len(keys[i]) > CommonPrimaryLeafMaxKeyBytes {
-			return nil, fmt.Errorf("%w: columnar leaf key length", ErrInvalidWrite)
-		}
-		if i > 0 && bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			return nil, fmt.Errorf("%w: columnar leaf keys not strictly sorted", ErrInvalidWrite)
-		}
+	if err := validateStrictSortedKeys(keys, ColumnarPrimaryLeafMaxRows, "columnar leaf"); err != nil {
+		return nil, err
 	}
 
 	keyBlock := encodeColumnarKeyBlock(builder.keyBlock[:0], keys)
@@ -291,6 +301,20 @@ type ColumnarPrimaryLeafView struct {
 	trustedCRC         bool
 }
 
+func validateColumnarSelector(
+	storeID [16]byte,
+	bucket BucketID,
+	expected PageRef,
+	selectingGeneration uint64,
+	bounds CommonPrimaryLeafBounds,
+) error {
+	if storeID == ([16]byte{}) ||
+		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
+		return fmt.Errorf("%w: columnar leaf selector", ErrCommonPrimaryLeafCorrupt)
+	}
+	return nil
+}
+
 // OpenColumnarPrimaryLeaf validates and opens a "VCSB" primary leaf from raw
 // page bytes, verifying page CRC32C, page identity/bounds, columnar header,
 // strict key-block ordering/bounds, and embedded VCSB stripe CRC32C/bounds.
@@ -302,19 +326,15 @@ func OpenColumnarPrimaryLeaf(
 	selectingGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) (ColumnarPrimaryLeafView, error) {
-	corrupt := func(what string) (ColumnarPrimaryLeafView, error) {
-		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: columnar leaf %s", ErrCommonPrimaryLeafCorrupt, what)
-	}
-	if storeID == ([16]byte{}) ||
-		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
-		return corrupt("selector")
+	if err := validateColumnarSelector(storeID, bucket, expected, selectingGeneration, bounds); err != nil {
+		return ColumnarPrimaryLeafView{}, err
 	}
 	pageHeader, payload, err := OpenPage(src)
 	if err != nil {
 		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: %w", ErrCommonPrimaryLeafCorrupt, err)
 	}
 	if !pageHeader.matches(storeID, expected) {
-		return corrupt("identity")
+		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: columnar leaf identity", ErrCommonPrimaryLeafCorrupt)
 	}
 	view, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, true)
 	if err != nil {
@@ -336,42 +356,15 @@ func ValidateColumnarPrimaryLeafLoaded(
 	selectingGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) error {
-	corrupt := func(what string) error {
-		return fmt.Errorf("%w: columnar leaf %s", ErrCommonPrimaryLeafCorrupt, what)
-	}
-	if storeID == ([16]byte{}) ||
-		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
-		return corrupt("selector")
+	if err := validateColumnarSelector(storeID, bucket, expected, selectingGeneration, bounds); err != nil {
+		return err
 	}
 	if !pageHeader.matches(storeID, expected) ||
 		pageHeader.PayloadLength != uint32(len(payload)) {
-		return corrupt("identity")
+		return fmt.Errorf("%w: columnar leaf identity", ErrCommonPrimaryLeafCorrupt)
 	}
 	_, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, true)
 	return err
-}
-
-// AdmittedColumnarPrimaryLeaf opens a "VCSB" primary leaf page whose enclosing
-// page checksum is verified via OpenPage.
-func AdmittedColumnarPrimaryLeaf(
-	src []byte,
-	storeID [16]byte,
-	bucket BucketID,
-) (ColumnarPrimaryLeafView, bool) {
-	pageHeader, payload, err := OpenPage(src)
-	logicalID, logicalOK := CommonPrimaryLeafLogicalID(bucket)
-	if err != nil || !logicalOK || pageHeader.StoreID != storeID ||
-		pageHeader.LogicalID != logicalID || pageHeader.Kind != PagePrimaryLeaf ||
-		pageHeader.Generation == 0 {
-		return ColumnarPrimaryLeafView{}, false
-	}
-	view, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, false)
-	if err != nil {
-		return ColumnarPrimaryLeafView{}, false
-	}
-	view.page = src[:pageHeader.PageSize:pageHeader.PageSize]
-	view.trustedCRC = true
-	return view, true
 }
 
 // AdmittedCachedColumnarPrimaryLeaf opens a "VCSB" leaf payload whose enclosing
@@ -395,6 +388,24 @@ func AdmittedCachedColumnarPrimaryLeaf(
 	}
 	view.trustedCRC = true
 	return view, true
+}
+
+func validateInlineKeyBlockHeader(keyBlock []byte, rows int, fullValidate bool) string {
+	if rows == 0 && len(keyBlock) != 0 {
+		return "non-empty key block for zero rows"
+	}
+	if rows > 0 {
+		numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
+		if uint64(numRestarts)*4 > uint64(len(keyBlock)) {
+			return "restart table bounds"
+		}
+	}
+	if fullValidate {
+		if err := validateColumnarKeyBlock(keyBlock, rows); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
 }
 
 func openColumnarPrimaryLeafPayload(
@@ -438,20 +449,10 @@ func openColumnarPrimaryLeafPayload(
 	keyBlock := payload[columnarPrimaryHeaderBytes : columnarPrimaryHeaderBytes+keyBlockLen]
 	stripeData := payload[columnarPrimaryHeaderBytes+keyBlockLen : columnarPrimaryHeaderBytes+keyBlockLen+stripeLen]
 
-	if rows == 0 && keyBlockLen != 0 {
-		return corrupt("non-empty key block for zero rows")
+	if msg := validateInlineKeyBlockHeader(keyBlock, rows, fullValidate); msg != "" {
+		return corrupt(msg)
 	}
-	if rows > 0 {
-		numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-		if uint64(numRestarts)*4 > uint64(keyBlockLen) {
-			return corrupt("restart table bounds")
-		}
-	}
-
 	if fullValidate {
-		if err := validateColumnarKeyBlock(keyBlock, rows); err != nil {
-			return corrupt(err.Error())
-		}
 		stripeCols, stripeRows, err := columnbatch.ValidateStripe(stripeData)
 		if err != nil {
 			return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: columnar stripe: %w", ErrCommonPrimaryLeafCorrupt, err)
