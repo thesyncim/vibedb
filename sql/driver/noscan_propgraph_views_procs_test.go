@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 func TestNoscanAppendPropertyGraphInfos(t *testing.T) {

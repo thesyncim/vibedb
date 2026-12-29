@@ -3,8 +3,8 @@ package query
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 func mergeTimestampKind(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeKind {

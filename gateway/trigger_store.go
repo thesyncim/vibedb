@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 	"github.com/thesyncim/vibejson"
 )
 

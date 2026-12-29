@@ -13,9 +13,9 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
-	"github.com/thesyncim/vibedb/internal/pginput"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	queryengine "github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/pginput"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"

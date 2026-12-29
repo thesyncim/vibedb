@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"

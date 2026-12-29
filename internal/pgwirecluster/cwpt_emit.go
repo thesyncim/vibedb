@@ -8,8 +8,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, random bool) ([]byte, error) {

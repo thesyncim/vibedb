@@ -4,9 +4,9 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 const aggregateTriggerBody = "BEGIN INSERT INTO totals(id,n,total,lo,hi,mean) SELECT COUNT(*),COUNT(qty),SUM(qty),MIN(qty),MAX(qty),AVG(qty) FROM changed; RETURN NULL; END;"

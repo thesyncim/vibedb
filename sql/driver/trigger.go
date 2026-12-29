@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 	"github.com/thesyncim/vibejson"
 )
 

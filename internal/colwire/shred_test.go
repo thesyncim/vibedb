@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
-	"github.com/thesyncim/vibedb/internal/jsonb"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/jsonb"
 )
 
 // spaced is the jsonb text of doc: PostgreSQL's key order and spacing.

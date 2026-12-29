@@ -1,6 +1,6 @@
 package sql
 
-import "github.com/thesyncim/vibedb/internal/pginput"
+import "github.com/thesyncim/vibeexpr/pginput"
 
 func isArrayQuantifierToken(tok token) bool {
 	return tok.kind == tokIdent && (tokenTextEqual(tok, "ANY") || tokenTextEqual(tok, "SOME") || tokenTextEqual(tok, "ALL"))

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 func querySingleRowCells(t testing.TB, docs []string, sql string) ([]query.Cell, []column) {

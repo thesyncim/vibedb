@@ -5,8 +5,8 @@ import (
 
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 const transitionJoinBody = "BEGIN INSERT INTO delta(id,prior,current_n) SELECT o.id,o.n,a.n FROM added AS a INNER JOIN gone o ON o.id=a.id; RETURN NULL; END;"

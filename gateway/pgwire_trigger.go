@@ -5,9 +5,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 var errClusterTriggerDependency = sqlStateError{"2BP01", "drop dependent triggers before altering the table"}

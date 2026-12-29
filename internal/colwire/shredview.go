@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/jsonb"
+	"github.com/thesyncim/vibeexpr/jsonb"
 )
 
 // JSONColumn is the decoded object and array values of one column or key:

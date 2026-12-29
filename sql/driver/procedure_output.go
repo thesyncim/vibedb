@@ -4,9 +4,9 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

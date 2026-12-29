@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 const deleteGuardBody = "BEGIN IF OLD.amount < 0 THEN RAISE EXCEPTION 'locked'; END IF; RETURN OLD; END;"

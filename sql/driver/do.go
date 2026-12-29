@@ -5,8 +5,8 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 // A prepared block is private to the session. Reuse its stacks across Exec

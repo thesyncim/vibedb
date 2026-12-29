@@ -4,8 +4,8 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqlfunc"
 )
 
 const transitionBody = "BEGIN INSERT INTO archive(id,n) SELECT gone.id,n FROM gone; RETURN NULL; END;"
