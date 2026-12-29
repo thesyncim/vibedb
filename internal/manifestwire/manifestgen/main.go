@@ -11,6 +11,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -19,9 +20,22 @@ import (
 
 type generator struct {
 	bytes.Buffer
-	structs bytemap.Table[*ast.StructType]
-	queue   []string
-	emitted bytemap.Set
+	structs      bytemap.Table[*ast.StructType]
+	aliases      bytemap.Table[string]
+	localAliases bytemap.Table[string]
+	external     bytemap.Table[bool]
+	inExternal   bool
+	queue        []string
+	emitted      bytemap.Set
+}
+
+func (g *generator) resolveType(name string) string {
+	if g.inExternal {
+		if local, ok := g.localAliases.GetString(name); ok {
+			return local
+		}
+	}
+	return name
 }
 
 func encoderName(name string) string { return "appendWire" + strings.ToUpper(name[:1]) + name[1:] }
@@ -67,17 +81,22 @@ func (g *generator) field(expr ast.Expr, path, key string, omit bool) {
 		case "int", "int64":
 			emit("w.Integer(%q,int64(%s))", literal, path)
 		default:
-			if st, ok := g.structs.GetString(t.Name); !ok || st == nil {
+			name := g.resolveType(t.Name)
+			lookup := name
+			if alias, ok := g.aliases.GetString(name); ok {
+				lookup = alias
+			}
+			if st, ok := g.structs.GetString(lookup); !ok || st == nil {
 				panic("unsupported: " + t.Name)
 			}
-			g.queue = append(g.queue, t.Name)
-			emit("w.Key(%q);%s(w,&%s)", literal, encoderName(t.Name), path)
+			g.queue = append(g.queue, name)
+			emit("w.Key(%q);%s(w,&%s)", literal, encoderName(name), path)
 		}
 	case *ast.StarExpr:
 		if !omit {
 			panic("nullable field requires omitempty: " + path)
 		}
-		name := t.X.(*ast.Ident).Name
+		name := g.resolveType(t.X.(*ast.Ident).Name)
 		g.queue = append(g.queue, name)
 		emit("w.Key(%q);%s(w,%s)", literal, encoderName(name), path)
 	case *ast.SelectorExpr:
@@ -98,8 +117,9 @@ func (g *generator) field(expr ast.Expr, path, key string, omit bool) {
 			case "uint64":
 				encoder = "manifestwire.Uint64"
 			default:
-				g.queue = append(g.queue, e.Name)
-				encoder = encoderName(e.Name)
+				name := g.resolveType(e.Name)
+				g.queue = append(g.queue, name)
+				encoder = encoderName(name)
 			}
 		case *ast.SelectorExpr:
 			encoder = "manifestwire.External"
@@ -120,7 +140,7 @@ func (g *generator) field(expr ast.Expr, path, key string, omit bool) {
 type target struct{ name, dir, pkg, output, roots, files string }
 
 var targets = []target{
-	{"bootstrap", "cmd/vibedb", "main", "cluster_dev_wire_generated.go", "devPrepareNodeManifest devReplicaControlManifest devClusterManifest devPolicy devTableInventory devCatalogGenesisPlan", "cluster_dev.go cluster_dev_types.go cluster_dev_node.go cluster_dev_tables.go cluster_dev_catalog_genesis.go"},
+	{"bootstrap", "cmd/vibedb", "main", "cluster_dev_wire_generated.go", "devPrepareNodeManifest devReplicaControlManifest devClusterManifest devPolicy devTableInventory devCatalogGenesisPlan", "cluster_dev.go cluster_dev_types.go cluster_dev_node.go cluster_dev_tables.go cluster_dev_catalog_genesis.go ../internal/rf3spec/rf3spec.go"},
 	{"catalog", "gateway", "gateway", "catalog_wire_generated.go", "persistedCatalog", "catalog.go replicated_table.go replicated_table_retirement.go replicated_catalog.go replicated_catalog_persist.go replicated_request_ledger_catalog.go replicated_split_origin.go"},
 }
 
@@ -136,14 +156,26 @@ func lookupTarget(name string) (target, bool) {
 func generate(t target) []byte {
 	g := generator{queue: strings.Fields(t.roots)}
 	for _, file := range strings.Fields(t.files) {
+		isExt := strings.HasPrefix(file, "../")
 		src, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
 			panic(err)
 		}
 		ast.Inspect(src, func(node ast.Node) bool {
 			if t, ok := node.(*ast.TypeSpec); ok {
-				if st, ok := t.Type.(*ast.StructType); ok {
-					g.structs.PutString(t.Name.Name, st)
+				switch typ := t.Type.(type) {
+				case *ast.StructType:
+					g.structs.PutString(t.Name.Name, typ)
+					if isExt {
+						g.external.PutString(t.Name.Name, true)
+					}
+				case *ast.SelectorExpr:
+					g.aliases.PutString(t.Name.Name, typ.Sel.Name)
+					if !isExt {
+						if _, ok := g.localAliases.GetString(typ.Sel.Name); !ok {
+							g.localAliases.PutString(typ.Sel.Name, t.Name.Name)
+						}
+					}
 				}
 			}
 			return true
@@ -156,10 +188,15 @@ func generate(t target) []byte {
 		if !g.emitted.AddString(name) {
 			continue
 		}
-		st, ok := g.structs.GetString(name)
+		lookup := name
+		if alias, ok := g.aliases.GetString(name); ok {
+			lookup = alias
+		}
+		st, ok := g.structs.GetString(lookup)
 		if !ok || st == nil {
 			panic("missing struct: " + name)
 		}
+		g.inExternal, _ = g.external.GetString(lookup)
 		fmt.Fprintf(&g.Buffer, "func %s(w *manifestwire.Writer,x *%s){w.Raw(\"{\")\n", encoderName(name), name)
 		for _, f := range st.Fields.List {
 			if len(f.Names) != 1 {
@@ -173,7 +210,7 @@ func generate(t target) []byte {
 			if err != nil {
 				panic(err)
 			}
-			key, option, _ := strings.Cut(jsonTagValue(tag), ",")
+			key, option, _ := strings.Cut(reflect.StructTag(tag).Get("json"), ",")
 			if key == "" || key == "-" || option != "" && option != "omitempty" {
 				panic("unsupported tag: " + tag)
 			}
@@ -186,47 +223,6 @@ func generate(t target) []byte {
 		panic(err)
 	}
 	return raw
-}
-func jsonTagValue(tag string) string {
-	for tag != "" {
-		i := 0
-		for i < len(tag) && tag[i] == ' ' {
-			i++
-		}
-		tag = tag[i:]
-		if tag == "" {
-			break
-		}
-		i = 0
-		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
-			i++
-		}
-		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
-			break
-		}
-		name := tag[:i]
-		tag = tag[i+1:]
-		i = 1
-		for i < len(tag) && tag[i] != '"' {
-			if tag[i] == '\\' {
-				i++
-			}
-			i++
-		}
-		if i >= len(tag) {
-			break
-		}
-		qvalue := tag[:i+1]
-		tag = tag[i+1:]
-		if name == "json" {
-			value, err := strconv.Unquote(qvalue)
-			if err != nil {
-				break
-			}
-			return value
-		}
-	}
-	return ""
 }
 
 func main() {
