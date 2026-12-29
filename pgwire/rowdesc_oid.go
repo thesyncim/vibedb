@@ -553,87 +553,51 @@ func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTab
 	}, true
 }
 
+func hasColPath(cols []sqldriver.ColumnInfo, ptr string) bool {
+	for i := range cols {
+		if cols[i].Path == ptr {
+			return true
+		}
+	}
+	return false
+}
+
 // lookupTableColumn finds pointer's 1-based pg_attribute.attnum and declared
 // ColumnInfo (when present) on info, matching sql/driver's pg_attribute layout.
 func lookupTableColumn(info sqldriver.TableInfo, pointer string) (attrNum int16, col sqldriver.ColumnInfo, hasCol bool, ok bool) {
 	attnum := int32(0)
-	// 1. Declared schema columns in catalog order, skipping duplicates.
+	check := func(p string, c sqldriver.ColumnInfo, has bool) bool {
+		attnum++
+		if p == pointer && attnum <= math.MaxInt16 {
+			attrNum, col, hasCol, ok = int16(attnum), c, has, true
+			return true
+		}
+		return false
+	}
 	for i := range info.Columns {
 		p := info.Columns[i].Path
-		dup := false
-		for j := 0; j < i; j++ {
-			if info.Columns[j].Path == p {
-				dup = true
-				break
-			}
-		}
-		if dup {
-			continue
-		}
-		attnum++
-		if p == pointer {
-			if attnum > math.MaxInt16 {
-				return 0, sqldriver.ColumnInfo{}, false, false
-			}
-			return int16(attnum), info.Columns[i], true, true
+		if !hasColPath(info.Columns[:i], p) && check(p, info.Columns[i], true) {
+			return
 		}
 	}
-	// 2. Primary key pointer (e.g. schema-free table with PRIMARY KEY (id)).
-	if info.PrimaryKey != "" {
-		seen := false
-		for i := range info.Columns {
-			if info.Columns[i].Path == info.PrimaryKey {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			attnum++
-			if info.PrimaryKey == pointer {
-				if attnum > math.MaxInt16 {
-					return 0, sqldriver.ColumnInfo{}, false, false
-				}
-				return int16(attnum), sqldriver.ColumnInfo{}, false, true
-			}
-		}
+	if info.PrimaryKey != "" && !hasColPath(info.Columns, info.PrimaryKey) && check(info.PrimaryKey, sqldriver.ColumnInfo{}, false) {
+		return
 	}
-	// 3. Indexed pointers not in schema or primary key.
 	for ii := range info.Indexes {
 		for pi, ptr := range info.Indexes[ii].Paths {
-			if ptr == info.PrimaryKey {
+			if ptr == info.PrimaryKey || hasColPath(info.Columns, ptr) {
 				continue
 			}
 			seen := false
-			for i := range info.Columns {
-				if info.Columns[i].Path == ptr {
-					seen = true
-					break
-				}
-			}
-			if seen {
-				continue
-			}
 			for prevI := 0; prevI <= ii && !seen; prevI++ {
 				limit := len(info.Indexes[prevI].Paths)
 				if prevI == ii {
 					limit = pi
 				}
-				for prevP := 0; prevP < limit; prevP++ {
-					if info.Indexes[prevI].Paths[prevP] == ptr {
-						seen = true
-						break
-					}
-				}
+				seen = slices.Contains(info.Indexes[prevI].Paths[:limit], ptr)
 			}
-			if seen {
-				continue
-			}
-			attnum++
-			if ptr == pointer {
-				if attnum > math.MaxInt16 {
-					return 0, sqldriver.ColumnInfo{}, false, false
-				}
-				return int16(attnum), sqldriver.ColumnInfo{}, false, true
+			if !seen && check(ptr, sqldriver.ColumnInfo{}, false) {
+				return
 			}
 		}
 	}

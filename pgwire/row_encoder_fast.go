@@ -26,67 +26,11 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 			return dst, from, false
 		}
 	}
+	if op0 == opInt8Binary {
+		return e.tryAppendFixedWidthBinaryRows(dst, from, to, limit)
+	}
 	count := to - from
 	wHi, wLo := byte(width>>8), byte(width)
-
-	if op0 == opInt8Binary {
-		rowBytes := 7 + width*12
-		if rowBytes > limit && len(dst) != 0 {
-			return dst, from, true
-		}
-		avail := limit - len(dst)
-		if avail < rowBytes {
-			return dst, from, false
-		}
-		fit := count
-		if fit > avail/rowBytes {
-			fit = avail / rowBytes
-		}
-		need := len(dst) + fit*rowBytes
-		if cap(dst) < need {
-			dst = growRowBuf(dst, need, limit)
-		}
-		buf := dst[:need]
-		pos := len(dst)
-		msgLen := uint32(rowBytes - 1)
-		var i int
-		for i = 0; i < fit; i++ {
-			row := from + i
-			start := pos
-			buf[pos] = msgDataRow
-			binary.BigEndian.PutUint32(buf[pos+1:pos+5], msgLen)
-			buf[pos+5] = wHi
-			buf[pos+6] = wLo
-			pos += 7
-			ok := true
-			for ci := range width {
-				cell := &cols[ci].cells[row]
-				if query.CellKind(cell) == query.TypeNull {
-					ok = false
-					break
-				}
-				v, valid := query.CellInt64(cell)
-				if !valid {
-					ok = false
-					break
-				}
-				buf[pos] = 0
-				buf[pos+1] = 0
-				buf[pos+2] = 0
-				buf[pos+3] = 8
-				binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v))
-				pos += 12
-			}
-			if !ok {
-				if i == 0 {
-					return dst, from, false
-				}
-				return buf[:start], from + i, true
-			}
-		}
-		e.largest = max(e.largest, rowBytes)
-		return buf[:pos], from + i, true
-	}
 
 	// Text format (opInt8): max 24 bytes per column ([4B len]["-9223372036854775808"]).
 	maxRowBytes := 7 + width*24
@@ -352,6 +296,8 @@ var uuidHexLUT = func() (lut [256]byte) {
 	return lut
 }()
 
+var uuidCanonOffsets = [16]uint8{0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34}
+
 // parseCanonicalUUIDBytes decodes a standard 36-byte hyphenated RFC 4122 UUID
 // directly into dst (16 bytes) using uuidHexLUT without intermediate copying or
 // hex.Decode overhead. Falls back to parseUUIDBytes for non-canonical spellings.
@@ -359,54 +305,11 @@ func parseCanonicalUUIDBytes(text []byte, dst []byte) bool {
 	if len(text) == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' && text[23] == '-' {
 		_ = dst[15]
 		var invalid byte
-		hi, lo := uuidHexLUT[text[0]], uuidHexLUT[text[1]]
-		dst[0] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[2]], uuidHexLUT[text[3]]
-		dst[1] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[4]], uuidHexLUT[text[5]]
-		dst[2] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[6]], uuidHexLUT[text[7]]
-		dst[3] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[9]], uuidHexLUT[text[10]]
-		dst[4] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[11]], uuidHexLUT[text[12]]
-		dst[5] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[14]], uuidHexLUT[text[15]]
-		dst[6] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[16]], uuidHexLUT[text[17]]
-		dst[7] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[19]], uuidHexLUT[text[20]]
-		dst[8] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[21]], uuidHexLUT[text[22]]
-		dst[9] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[24]], uuidHexLUT[text[25]]
-		dst[10] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[26]], uuidHexLUT[text[27]]
-		dst[11] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[28]], uuidHexLUT[text[29]]
-		dst[12] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[30]], uuidHexLUT[text[31]]
-		dst[13] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[32]], uuidHexLUT[text[33]]
-		dst[14] = (hi << 4) | lo
-		invalid |= hi | lo
-		hi, lo = uuidHexLUT[text[34]], uuidHexLUT[text[35]]
-		dst[15] = (hi << 4) | lo
-		invalid |= hi | lo
+		for i, off := range uuidCanonOffsets {
+			hi, lo := uuidHexLUT[text[off]], uuidHexLUT[text[off+1]]
+			dst[i] = (hi << 4) | lo
+			invalid |= hi | lo
+		}
 		return invalid < 16
 	}
 	var value [16]byte

@@ -64,36 +64,11 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 		// COPY (SELECT ...) TO STDOUT
 		start := s.pos + 1
 		depth := 0
-		inSingle, inDouble := false, false
 		for s.pos < len(s.src) {
-			c := s.src[s.pos]
-			if inSingle {
-				if c == '\'' {
-					if s.pos+1 < len(s.src) && s.src[s.pos+1] == '\'' {
-						s.pos += 2
-						continue
-					}
-					inSingle = false
-				}
-				s.pos++
+			switch c := s.src[s.pos]; c {
+			case '\'', '"':
+				s.skipCopyQuoted(c)
 				continue
-			}
-			if inDouble {
-				if c == '"' {
-					if s.pos+1 < len(s.src) && s.src[s.pos+1] == '"' {
-						s.pos += 2
-						continue
-					}
-					inDouble = false
-				}
-				s.pos++
-				continue
-			}
-			switch c {
-			case '\'':
-				inSingle = true
-			case '"':
-				inDouble = true
 			case '(':
 				depth++
 			case ')':
@@ -163,6 +138,7 @@ afterTarget:
 	}
 	dirPos := s.pos
 	dirWord := s.word()
+	var expectTarget, dirLabel string
 	switch {
 	case strings.EqualFold(dirWord, "FROM"):
 		if cmd.query != "" {
@@ -170,37 +146,24 @@ afterTarget:
 			e.position = charPosition(s.src, dirPos)
 			return nil, e
 		}
-		cmd.dir = copyFromStdin
-		s.skip()
-		if s.pos < len(s.src) && s.src[s.pos] == '\'' {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY FROM file is not supported: use COPY ... FROM STDIN")
-		}
-		srcWord := s.word()
-		if strings.EqualFold(srcWord, "PROGRAM") {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY FROM PROGRAM is not supported: use COPY ... FROM STDIN")
-		}
-		if !strings.EqualFold(srcWord, "STDIN") {
-			return nil, newError(sqlstateSyntaxError, "expected STDIN after COPY ... FROM")
-		}
+		cmd.dir, expectTarget, dirLabel = copyFromStdin, "STDIN", "FROM"
 	case strings.EqualFold(dirWord, "TO"):
-		cmd.dir = copyToStdout
-		s.skip()
-		if s.pos < len(s.src) && s.src[s.pos] == '\'' {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY TO file is not supported: use COPY ... TO STDOUT")
-		}
-		dstWord := s.word()
-		if strings.EqualFold(dstWord, "PROGRAM") {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY TO PROGRAM is not supported: use COPY ... TO STDOUT")
-		}
-		if !strings.EqualFold(dstWord, "STDOUT") {
-			return nil, newError(sqlstateSyntaxError, "expected STDOUT after COPY ... TO")
-		}
+		cmd.dir, expectTarget, dirLabel = copyToStdout, "STDOUT", "TO"
 	default:
 		return nil, newError(sqlstateSyntaxError, "expected FROM or TO in COPY")
+	}
+	s.skip()
+	if s.pos < len(s.src) && s.src[s.pos] == '\'' {
+		return nil, newError(sqlstateFeatureNotSupported,
+			"COPY "+dirLabel+" file is not supported: use COPY ... "+dirLabel+" "+expectTarget)
+	}
+	tgtWord := s.word()
+	if strings.EqualFold(tgtWord, "PROGRAM") {
+		return nil, newError(sqlstateFeatureNotSupported,
+			"COPY "+dirLabel+" PROGRAM is not supported: use COPY ... "+dirLabel+" "+expectTarget)
+	}
+	if !strings.EqualFold(tgtWord, expectTarget) {
+		return nil, newError(sqlstateSyntaxError, "expected "+expectTarget+" after COPY ... "+dirLabel)
 	}
 
 	// Optional WITH (...) or legacy unparenthesized options.
@@ -273,44 +236,57 @@ afterTarget:
 			"COPY delimiter cannot appear in the NULL specification")
 	}
 	if cmd.format == copyFormatCSV {
-		if cmd.quote == '\n' || cmd.quote == '\r' {
+		if cmd.quote == '\n' || cmd.quote == '\r' || cmd.escape == '\n' || cmd.escape == '\r' {
+			which := "quote"
+			if cmd.quote != '\n' && cmd.quote != '\r' {
+				which = "escape"
+			}
 			return nil, newError(sqlstateInvalidParameterValue,
-				"COPY quote cannot be newline or carriage return")
+				"COPY "+which+" cannot be newline or carriage return")
 		}
-		if cmd.escape == '\n' || cmd.escape == '\r' {
+		if cmd.delimiter == cmd.quote || cmd.delimiter == cmd.escape {
+			which := "quote"
+			if cmd.delimiter != cmd.quote {
+				which = "escape"
+			}
 			return nil, newError(sqlstateInvalidParameterValue,
-				"COPY escape cannot be newline or carriage return")
-		}
-		if cmd.delimiter == cmd.quote {
-			return nil, newError(sqlstateInvalidParameterValue,
-				"COPY delimiter and quote must be different")
-		}
-		if cmd.delimiter == cmd.escape {
-			return nil, newError(sqlstateInvalidParameterValue,
-				"COPY delimiter and escape must be different")
+				"COPY delimiter and "+which+" must be different")
 		}
 	}
 	if len(cmd.forceNull) > 0 || len(cmd.forceNotNull) > 0 {
-		if cmd.format != copyFormatCSV {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY FORCE_NULL/FORCE_NOT_NULL is only supported in CSV mode")
-		}
-		if cmd.dir != copyFromStdin {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY FORCE_NULL/FORCE_NOT_NULL is only supported in COPY FROM")
+		if cmd.format != copyFormatCSV || cmd.dir != copyFromStdin {
+			msg := "COPY FORCE_NULL/FORCE_NOT_NULL is only supported in CSV mode"
+			if cmd.format == copyFormatCSV {
+				msg = "COPY FORCE_NULL/FORCE_NOT_NULL is only supported in COPY FROM"
+			}
+			return nil, newError(sqlstateFeatureNotSupported, msg)
 		}
 	}
 	if len(cmd.forceQuote) > 0 {
-		if cmd.format != copyFormatCSV {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY FORCE_QUOTE is only supported in CSV mode")
-		}
-		if cmd.dir != copyToStdout {
-			return nil, newError(sqlstateFeatureNotSupported,
-				"COPY FORCE_QUOTE is only supported in COPY TO")
+		if cmd.format != copyFormatCSV || cmd.dir != copyToStdout {
+			msg := "COPY FORCE_QUOTE is only supported in CSV mode"
+			if cmd.format == copyFormatCSV {
+				msg = "COPY FORCE_QUOTE is only supported in COPY TO"
+			}
+			return nil, newError(sqlstateFeatureNotSupported, msg)
 		}
 	}
 	return cmd, nil
+}
+
+func (s *scanner) skipCopyQuoted(quote byte) {
+	s.pos++
+	for s.pos < len(s.src) {
+		if s.src[s.pos] == quote {
+			if s.pos+1 < len(s.src) && s.src[s.pos+1] == quote {
+				s.pos += 2
+				continue
+			}
+			s.pos++
+			return
+		}
+		s.pos++
+	}
 }
 
 // copyQueryHasSelectInto reports whether a COPY (SELECT ...) query contains a
@@ -326,24 +302,9 @@ func copyQueryHasSelectInto(q string) bool {
 		if s.pos >= len(s.src) {
 			return false
 		}
-		c := s.src[s.pos]
-		switch c {
-		case '\'':
-			_, _ = s.quoted()
-			continue
-		case '"':
-			s.pos++
-			for s.pos < len(s.src) {
-				if s.src[s.pos] == '"' {
-					if s.pos+1 < len(s.src) && s.src[s.pos+1] == '"' {
-						s.pos += 2
-						continue
-					}
-					s.pos++
-					break
-				}
-				s.pos++
-			}
+		switch c := s.src[s.pos]; c {
+		case '\'', '"':
+			s.skipCopyQuoted(c)
 			continue
 		case '(':
 			depth++
@@ -458,6 +419,22 @@ func (s *scanner) parseCopyStringLit() (string, error) {
 func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escapeSet *bool) error {
 	var buf [32]byte
 	opt := appendASCIIUpper(buf[:0], s.word())
+	parseStrOpt := func() (string, error) {
+		if strings.EqualFold(s.peekWord(), "AS") {
+			_ = s.word()
+		}
+		return s.parseCopyStringLit()
+	}
+	parseByteOpt := func(name string) (byte, error) {
+		val, err := parseStrOpt()
+		if err != nil {
+			return 0, err
+		}
+		if len(val) != 1 {
+			return 0, newError(sqlstateInvalidParameterValue, fmt.Sprintf("COPY %s must be a single one-byte character", name))
+		}
+		return val[0], nil
+	}
 	switch string(opt) {
 	case "FORMAT":
 		val := appendASCIIUpper(buf[:0], s.word())
@@ -476,83 +453,72 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 	case "BINARY":
 		cmd.format = copyFormatBinary
 	case "DELIMITER":
-		if strings.EqualFold(s.peekWord(), "AS") {
-			_ = s.word()
-		}
-		val, err := s.parseCopyStringLit()
+		b, err := parseByteOpt("delimiter")
 		if err != nil {
 			return err
 		}
-		if len(val) != 1 {
-			return newError(sqlstateInvalidParameterValue, "COPY delimiter must be a single one-byte character")
-		}
-		cmd.delimiter = val[0]
+		cmd.delimiter = b
 		*delimiterSet = true
 	case "NULL":
-		if strings.EqualFold(s.peekWord(), "AS") {
-			_ = s.word()
-		}
-		val, err := s.parseCopyStringLit()
+		val, err := parseStrOpt()
 		if err != nil {
 			return err
 		}
 		cmd.nullStr = val
 		*nullSet = true
 	case "QUOTE":
-		if strings.EqualFold(s.peekWord(), "AS") {
-			_ = s.word()
-		}
-		val, err := s.parseCopyStringLit()
+		b, err := parseByteOpt("quote")
 		if err != nil {
 			return err
 		}
-		if len(val) != 1 {
-			return newError(sqlstateInvalidParameterValue, "COPY quote must be a single one-byte character")
-		}
-		cmd.quote = val[0]
+		cmd.quote = b
 	case "ESCAPE":
-		if strings.EqualFold(s.peekWord(), "AS") {
-			_ = s.word()
-		}
-		val, err := s.parseCopyStringLit()
+		b, err := parseByteOpt("escape")
 		if err != nil {
 			return err
 		}
-		if len(val) != 1 {
-			return newError(sqlstateInvalidParameterValue, "COPY escape must be a single one-byte character")
-		}
-		cmd.escape = val[0]
+		cmd.escape = b
 		*escapeSet = true
-	case "FORCE_NULL":
+	case "FORCE_NULL", "FORCE_NOT_NULL", "FORCE_QUOTE":
 		cols, err := s.parseCopyColumnList()
 		if err != nil {
 			return err
 		}
-		cmd.forceNull = append(cmd.forceNull, cols...)
-	case "FORCE_NOT_NULL":
-		cols, err := s.parseCopyColumnList()
-		if err != nil {
-			return err
+		switch string(opt) {
+		case "FORCE_NULL":
+			cmd.forceNull = append(cmd.forceNull, cols...)
+		case "FORCE_NOT_NULL":
+			cmd.forceNotNull = append(cmd.forceNotNull, cols...)
+		default:
+			cmd.forceQuote = append(cmd.forceQuote, cols...)
 		}
-		cmd.forceNotNull = append(cmd.forceNotNull, cols...)
-	case "FORCE_QUOTE":
-		cols, err := s.parseCopyColumnList()
-		if err != nil {
-			return err
-		}
-		cmd.forceQuote = append(cmd.forceQuote, cols...)
 	case "FORCE":
+		var dst *[]string
+		allowStar := false
 		if strings.EqualFold(s.peekWord(), "NOT") {
 			_ = s.word()
 			if !strings.EqualFold(s.word(), "NULL") {
 				return newError(sqlstateSyntaxError, "expected NULL after FORCE NOT in COPY")
 			}
+			dst = &cmd.forceNotNull
+		} else if strings.EqualFold(s.peekWord(), "QUOTE") {
+			_ = s.word()
+			dst = &cmd.forceQuote
+			allowStar = true
+		} else {
+			return newError(sqlstateSyntaxError, "expected NOT NULL or QUOTE after FORCE in COPY")
+		}
+		s.skip()
+		if allowStar && s.pos < len(s.src) && s.src[s.pos] == '*' {
+			s.pos++
+			*dst = append(*dst, "*")
+		} else {
 			for {
 				col, err := s.parseCopyIdent()
 				if err != nil {
 					return err
 				}
-				cmd.forceNotNull = append(cmd.forceNotNull, col)
+				*dst = append(*dst, col)
 				s.skip()
 				if s.pos < len(s.src) && s.src[s.pos] == ',' {
 					s.pos++
@@ -560,29 +526,6 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 				}
 				break
 			}
-		} else if strings.EqualFold(s.peekWord(), "QUOTE") {
-			_ = s.word()
-			s.skip()
-			if s.pos < len(s.src) && s.src[s.pos] == '*' {
-				s.pos++
-				cmd.forceQuote = append(cmd.forceQuote, "*")
-			} else {
-				for {
-					col, err := s.parseCopyIdent()
-					if err != nil {
-						return err
-					}
-					cmd.forceQuote = append(cmd.forceQuote, col)
-					s.skip()
-					if s.pos < len(s.src) && s.src[s.pos] == ',' {
-						s.pos++
-						continue
-					}
-					break
-				}
-			}
-		} else {
-			return newError(sqlstateSyntaxError, "expected NOT NULL or QUOTE after FORCE in COPY")
 		}
 	case "HEADER":
 		switch matchLower(s.peekWord(), "true", "on", "1", "false", "off", "0") {

@@ -9,40 +9,14 @@ import (
 // JDBC COLUMN_NAME/DATA_TYPE layout. Keep the captured wire contract exact.
 func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer, args []any) (*fixedResult, error) {
 	cols := shape.resultCols
-	ncols := len(cols)
-	rows := fixedRows{ncols: ncols}
-	var buildErr error
-	var totalBytes int64
-	newRow := func() int {
-		if buildErr != nil || ncols == 0 {
-			return -1
+	rb := newDiscoveryRowBuilder(s, len(cols))
+	rows := &rb.rows
+	newRow := rb.newRow
+	finishRow := rb.finishRow
+	setCols := func(r int, cols []int, vals ...string) {
+		for i, c := range cols {
+			rows.set(r, c, vals[i])
 		}
-		if buildErr = s.cancellationError(); buildErr != nil {
-			return -1
-		}
-		if s.server.opts.MaxResultRows >= 0 && rows.nrows >= s.server.opts.MaxResultRows {
-			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
-			return -1
-		}
-		return rows.addBlankRow()
-	}
-	finishRow := func(base int) bool {
-		if buildErr != nil {
-			return false
-		}
-		charge := int64(24 + ncols*16)
-		for i := range ncols {
-			if rows.isValid(base + i) {
-				charge += int64(len(rows.vals[base+i]))
-			}
-		}
-		if s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes {
-			rows.discardLastRow()
-			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
-			return false
-		}
-		totalBytes += charge
-		return true
 	}
 	switch shape.Name {
 	case "JDBC catalogs":
@@ -53,7 +27,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 	case "JDBC schemas", "JDBC public schemas":
 		if !f.hasSchemaName || discoveryLike("public", f.schemaName) {
 			if r := newRow(); r >= 0 {
-				rows.set(r, 0, dValPublic)
+				rows.set(r, 0, "public")
 				finishRow(r)
 			}
 		}
@@ -68,48 +42,20 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			if r < 0 {
 				break
 			}
-			rows.set(r, 1, dValPublic)
-			rows.set(r, 2, t.Name)
-			rows.set(r, 3, dValTable)
-			rows.set(r, 5, dValEmpty)
-			rows.set(r, 6, dValEmpty)
-			rows.set(r, 7, dValEmpty)
-			rows.set(r, 8, dValEmpty)
-			rows.set(r, 9, dValEmpty)
+			setCols(r, []int{1, 2, 3, 5, 6, 7, 8, 9}, "public", t.Name, "TABLE", "", "", "", "", "")
 			if !finishRow(r) {
 				break
 			}
 		}
 	case "JDBC columns documents":
-		colHint := 0
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if f.includes(t.Name) {
-				// discoveryColumnsVisit always appends /$doc (and PK when absent).
-				n := len(t.Columns) + 1
-				if t.PrimaryKey != "" {
-					foundPK := false
-					for ci := range t.Columns {
-						if t.Columns[ci].Path == t.PrimaryKey {
-							foundPK = true
-							break
-						}
-					}
-					if !foundPK {
-						n++
-					}
-				}
-				colHint += n
-			}
-		}
-		rows.reserve(colHint)
+		rows.reserve(discoveryColHint(a.tables, f))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
 			discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
-				if buildErr != nil {
+				if rb.buildErr != nil {
 					return
 				}
 				name := pointerDisplayName(path)
@@ -120,20 +66,12 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if r < 0 {
 					return
 				}
-				rows.set(r, 0, dValPublic)
-				rows.set(r, 1, t.Name)
-				rows.set(r, 2, name)
-				rows.set(r, 3, dValJSONOID)
-				rows.set(r, 4, dBoolVal(required && types&sqlast.TypeNull == 0))
-				rows.set(r, 5, dValNegOne)
-				rows.set(r, 6, dValNegOne)
-				rows.set(r, 7, dValNegOne)
-				rows.set(r, 8, dSmallIntVal(pos))
-				rows.set(r, 13, dValZero)
-				rows.set(r, 14, dValB)
+				setCols(r, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14},
+					"public", t.Name, name, "114", dBoolVal(required && types&sqlast.TypeNull == 0),
+					"-1", "-1", "-1", dSmallIntVal(pos), "0", "b")
 				finishRow(r)
 			})
-			if buildErr != nil {
+			if rb.buildErr != nil {
 				break
 			}
 		}
@@ -146,11 +84,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if r < 0 {
 					break
 				}
-				rows.set(r, 1, dValPublic)
-				rows.set(r, 2, t.Name)
-				rows.set(r, 3, pointerDisplayName(t.PrimaryKey))
-				rows.set(r, 4, dValOne)
-				rows.set(r, 5, t.Name+"_pkey")
+				setCols(r, []int{1, 2, 3, 4, 5}, "public", t.Name, pointerDisplayName(t.PrimaryKey), "1", t.Name+"_pkey")
 				if !finishRow(r) {
 					break
 				}
@@ -172,6 +106,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			}
 		}
 		rows.reserve(idxHint)
+		idxCols := []int{1, 2, 3, 5, 6, 7, 8}
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
@@ -181,13 +116,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			if r < 0 {
 				break
 			}
-			rows.set(r, 1, dValPublic)
-			rows.set(r, 2, t.Name)
-			rows.set(r, 3, dValFalse)
-			rows.set(r, 5, t.Name+"_pkey")
-			rows.set(r, 6, dValThree)
-			rows.set(r, 7, dValOne)
-			rows.set(r, 8, pointerDisplayName(t.PrimaryKey))
+			setCols(r, idxCols, "public", t.Name, "f", t.Name+"_pkey", "3", "1", pointerDisplayName(t.PrimaryKey))
 			if !finishRow(r) {
 				break
 			}
@@ -202,22 +131,16 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 					if ir < 0 {
 						break
 					}
-					rows.set(ir, 1, dValPublic)
-					rows.set(ir, 2, t.Name)
-					rows.set(ir, 3, nonUnique)
-					rows.set(ir, 5, index.Name)
-					rows.set(ir, 6, dValThree)
-					rows.set(ir, 7, dSmallIntVal(k+1))
-					rows.set(ir, 8, pointerDisplayName(path))
+					setCols(ir, idxCols, "public", t.Name, nonUnique, index.Name, "3", dSmallIntVal(k+1), pointerDisplayName(path))
 					if !finishRow(ir) {
 						break
 					}
 				}
-				if buildErr != nil {
+				if rb.buildErr != nil {
 					break
 				}
 			}
-			if buildErr != nil {
+			if rb.buildErr != nil {
 				break
 			}
 		}
@@ -230,9 +153,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if r < 0 {
 					break
 				}
-				rows.set(r, 0, pointerDisplayName(t.PrimaryKey))
-				rows.set(r, 1, dValJSONOID)
-				rows.set(r, 2, dValNegOne)
+				setCols(r, []int{0, 1, 2}, pointerDisplayName(t.PrimaryKey), "114", "-1")
 				if !finishRow(r) {
 					break
 				}
@@ -240,20 +161,19 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 		}
 	case "JDBC imported keys":
 		if r := newRow(); r >= 0 {
-			rows.set(r, 0, dValFour) // supported exact-index key arity
+			rows.set(r, 0, "4") // supported exact-index key arity
 			finishRow(r)
 		}
 	case "JDBC client info properties":
 		if r := newRow(); r >= 0 {
-			rows.set(r, 0, dValNegOne) // no PostgreSQL name-width constraint
+			rows.set(r, 0, "-1") // no PostgreSQL name-width constraint
 			finishRow(r)
 		}
 	case "JDBC type info":
 		rows.reserve(len(jdbcBuiltinTypes))
 		for _, t := range jdbcBuiltinTypes {
 			if r := newRow(); r >= 0 {
-				rows.set(r, 0, t.name)
-				rows.set(r, 1, t.oid)
+				setCols(r, []int{0, 1}, t.name, t.oid)
 				finishRow(r)
 			}
 		}
@@ -261,10 +181,7 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 		rows.reserve(len(jdbcBuiltinTypes))
 		for _, t := range jdbcBuiltinTypes {
 			if r := newRow(); r >= 0 {
-				rows.set(r, 0, dValFalse)
-				rows.set(r, 1, dValB)
-				rows.set(r, 2, t.name)
-				rows.set(r, 3, t.oid)
+				setCols(r, []int{0, 1, 2, 3}, "f", "b", t.name, t.oid)
 				finishRow(r)
 			}
 		}
@@ -275,19 +192,19 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 	default:
 		// No role/column grants, user types, stored functions or procedures.
 	}
-	if buildErr != nil {
-		return nil, buildErr
+	if rb.buildErr != nil {
+		return nil, rb.buildErr
 	}
-	return catalogResult(cols, rows), nil
+	return catalogResult(cols, rb.rows), nil
 }
 
 var jdbcBuiltinTypes = [...]struct{ name, oid string }{
-	{dValBool, dValOIDBool},
-	{dValInt8, dValOIDInt8},
-	{dValInt4, dValOIDInt4},
-	{dValText, dValOIDText},
-	{dValJSON, dValJSONOID},
-	{dValNumeric, dValOIDNumeric},
+	{"bool", "16"},
+	{"int8", "20"},
+	{"int4", "23"},
+	{"text", "25"},
+	{"json", "114"},
+	{"numeric", "1700"},
 }
 
 func jdbcDiscoveryColumnTypes(cols []column) {

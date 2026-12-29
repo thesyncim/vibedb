@@ -320,15 +320,29 @@ func (u *ioUringPoller) removePendingArm(fd int) {
 	}
 }
 
-func (u *ioUringPoller) cancelPoll(id uint64) {
-	if id == 0 {
-		return
-	}
+func (u *ioUringPoller) preparePollRemoveRetry(id uint64) error {
 	err := u.ring.PreparePollRemove(id, uringRemoveUserData)
 	if errors.Is(err, storeio.ErrQueueFull) {
 		_ = u.flushSQ()
 		err = u.ring.PreparePollRemove(id, uringRemoveUserData)
 	}
+	return err
+}
+
+func (u *ioUringPoller) preparePollAddRetry(fd int, mask uint32, id uint64) error {
+	err := u.ring.PreparePollAdd(fd, mask, true, id)
+	if errors.Is(err, storeio.ErrQueueFull) {
+		_ = u.flushSQ()
+		err = u.ring.PreparePollAdd(fd, mask, true, id)
+	}
+	return err
+}
+
+func (u *ioUringPoller) cancelPoll(id uint64) {
+	if id == 0 {
+		return
+	}
+	err := u.preparePollRemoveRetry(id)
 	if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EALREADY) {
 		return
 	}
@@ -350,12 +364,7 @@ func (u *ioUringPoller) armPoll(fd int, mask uint32, arm reactorArmState) {
 		u.setActive(fd, 0, reactorArmNone)
 	}
 	id := u.nextPollID(fd)
-	err := u.ring.PreparePollAdd(fd, mask, true, id)
-	if errors.Is(err, storeio.ErrQueueFull) {
-		_ = u.flushSQ()
-		err = u.ring.PreparePollAdd(fd, mask, true, id)
-	}
-	if err != nil {
+	if err := u.preparePollAddRetry(fd, mask, id); err != nil {
 		if errors.Is(err, storeio.ErrQueueFull) {
 			u.enqueuePendingArm(fd, mask, arm)
 		}
@@ -371,16 +380,10 @@ func (u *ioUringPoller) flushPending() {
 		u.pendingArms = u.pendingArms[:0]
 		return
 	}
-	// Drain deferred cancellations first so freed poll slots become available
-	// before re-attempting deferred arms.
 	if len(u.pendingCancels) > 0 {
 		remaining := 0
 		for i, id := range u.pendingCancels {
-			err := u.ring.PreparePollRemove(id, uringRemoveUserData)
-			if errors.Is(err, storeio.ErrQueueFull) {
-				_ = u.flushSQ()
-				err = u.ring.PreparePollRemove(id, uringRemoveUserData)
-			}
+			err := u.preparePollRemoveRetry(id)
 			if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EALREADY) {
 				continue
 			}
@@ -408,16 +411,10 @@ func (u *ioUringPoller) flushPending() {
 			}
 		}
 		id := u.nextPollID(pa.fd)
-		err := u.ring.PreparePollAdd(pa.fd, pa.mask, true, id)
-		if errors.Is(err, storeio.ErrQueueFull) {
-			_ = u.flushSQ()
-			err = u.ring.PreparePollAdd(pa.fd, pa.mask, true, id)
-		}
-		if err == nil {
+		if err := u.preparePollAddRetry(pa.fd, pa.mask, id); err == nil {
 			u.setActive(pa.fd, id, pa.arm)
 			continue
-		}
-		if errors.Is(err, storeio.ErrQueueFull) {
+		} else if errors.Is(err, storeio.ErrQueueFull) {
 			remaining = copy(u.pendingArms, u.pendingArms[i:])
 			break
 		}

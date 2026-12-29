@@ -756,6 +756,14 @@ func pipelineWriteBatchError(err error) PipelineError {
 	return PipelineError{Severity: pg.severity, Code: code, Message: pg.message, Detail: pg.detail}
 }
 
+func appendPipelineErrorField(dst []byte, pos int, code byte, val string) int {
+	dst[pos] = code
+	pos++
+	pos += copy(dst[pos:], val)
+	dst[pos] = 0
+	return pos + 1
+}
+
 func appendPipelineError(dst []byte, perr *PipelineError) []byte {
 	sev := perr.Severity
 	if sev == "" {
@@ -766,36 +774,19 @@ func appendPipelineError(dst []byte, perr *PipelineError) []byte {
 		code = "XX000"
 	}
 	msg := perr.Message
-	bodyLen := 4 + (1 + len(sev) + 1) + (1 + len(code) + 1) + (1 + len(msg) + 1) + 1
+	bodyLen := 4 + (len(sev) + 2) + (len(code) + 2) + (len(msg) + 2) + 1
 	if perr.Detail != "" {
-		bodyLen += 1 + len(perr.Detail) + 1
+		bodyLen += len(perr.Detail) + 2
 	}
 	start := len(dst)
 	dst = slices.Grow(dst, 1+bodyLen)[:start+1+bodyLen]
 	dst[start] = msgErrorResponse
 	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(bodyLen))
-	pos := start + 5
-	dst[pos] = 'S'
-	pos++
-	pos += copy(dst[pos:], sev)
-	dst[pos] = 0
-	pos++
-	dst[pos] = 'C'
-	pos++
-	pos += copy(dst[pos:], code)
-	dst[pos] = 0
-	pos++
-	dst[pos] = 'M'
-	pos++
-	pos += copy(dst[pos:], msg)
-	dst[pos] = 0
-	pos++
+	pos := appendPipelineErrorField(dst, start+5, 'S', sev)
+	pos = appendPipelineErrorField(dst, pos, 'C', code)
+	pos = appendPipelineErrorField(dst, pos, 'M', msg)
 	if perr.Detail != "" {
-		dst[pos] = 'D'
-		pos++
-		pos += copy(dst[pos:], perr.Detail)
-		dst[pos] = 0
-		pos++
+		pos = appendPipelineErrorField(dst, pos, 'D', perr.Detail)
 	}
 	dst[pos] = 0
 	return dst

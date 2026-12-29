@@ -147,24 +147,15 @@ func appendIPv4Field(dst []byte, ip [4]byte, quoted, jsonb bool) []byte {
 		pos++
 	}
 	lut := &ipv4Octets
-	e0 := lut[ip[0]]
-	out[pos], out[pos+1], out[pos+2] = e0[1], e0[2], e0[3]
-	pos += int(e0[0])
-	out[pos] = '.'
-	pos++
-	e1 := lut[ip[1]]
-	out[pos], out[pos+1], out[pos+2] = e1[1], e1[2], e1[3]
-	pos += int(e1[0])
-	out[pos] = '.'
-	pos++
-	e2 := lut[ip[2]]
-	out[pos], out[pos+1], out[pos+2] = e2[1], e2[2], e2[3]
-	pos += int(e2[0])
-	out[pos] = '.'
-	pos++
-	e3 := lut[ip[3]]
-	out[pos], out[pos+1], out[pos+2] = e3[1], e3[2], e3[3]
-	pos += int(e3[0])
+	for i, oct := range ip {
+		if i > 0 {
+			out[pos] = '.'
+			pos++
+		}
+		e := lut[oct]
+		out[pos], out[pos+1], out[pos+2] = e[1], e[2], e[3]
+		pos += int(e[0])
+	}
 	if quoted {
 		out[pos] = '"'
 		pos++

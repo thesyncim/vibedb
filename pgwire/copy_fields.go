@@ -60,6 +60,15 @@ func (p *copyLineParser) parseTextLine(line []byte, cmd *copyCommand) error {
 	start := 0
 	hasBackslash := false
 	i := 0
+	emit := func(part []byte) {
+		if len(part) == len(nullStr) && string(part) == nullStr {
+			p.fields = append(p.fields, copyField{isNull: true})
+		} else if hasBackslash {
+			p.fields = append(p.fields, copyField{data: p.unescapeText(part)})
+		} else {
+			p.fields = append(p.fields, copyField{data: part})
+		}
+	}
 	for i < n {
 		for n-i >= 8 {
 			w := binary.LittleEndian.Uint64(line[i : i+8])
@@ -83,27 +92,13 @@ func (p *copyLineParser) parseTextLine(line []byte, cmd *copyCommand) error {
 			continue
 		}
 		if c == delim {
-			part := line[start:i]
-			if len(part) == len(nullStr) && string(part) == nullStr {
-				p.fields = append(p.fields, copyField{isNull: true})
-			} else if hasBackslash {
-				p.fields = append(p.fields, copyField{data: p.unescapeText(part)})
-			} else {
-				p.fields = append(p.fields, copyField{data: part})
-			}
+			emit(line[start:i])
 			start = i + 1
 			hasBackslash = false
 		}
 		i++
 	}
-	part := line[start:]
-	if len(part) == len(nullStr) && string(part) == nullStr {
-		p.fields = append(p.fields, copyField{isNull: true})
-	} else if hasBackslash {
-		p.fields = append(p.fields, copyField{data: p.unescapeText(part)})
-	} else {
-		p.fields = append(p.fields, copyField{data: part})
-	}
+	emit(line[start:])
 	return nil
 }
 
@@ -283,44 +278,21 @@ func copyHexDigit(b byte) (byte, bool) {
 }
 
 func parseCopyBool(raw []byte) (bool, bool) {
-	switch len(raw) {
-	case 1:
-		switch raw[0] | 0x20 {
-		case 't', 'y':
-			return true, true
-		case 'f', 'n':
-			return false, true
+	var buf [5]byte
+	if len(raw) == 0 || len(raw) > len(buf) {
+		return false, false
+	}
+	for i, b := range raw {
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
 		}
-		if raw[0] == '1' {
-			return true, true
-		}
-		if raw[0] == '0' {
-			return false, true
-		}
-	case 2:
-		c0, c1 := raw[0]|0x20, raw[1]|0x20
-		if c0 == 'o' && c1 == 'n' {
-			return true, true
-		}
-		if c0 == 'n' && c1 == 'o' {
-			return false, true
-		}
-	case 3:
-		c0, c1, c2 := raw[0]|0x20, raw[1]|0x20, raw[2]|0x20
-		if c0 == 'y' && c1 == 'e' && c2 == 's' {
-			return true, true
-		}
-		if c0 == 'o' && c1 == 'f' && c2 == 'f' {
-			return false, true
-		}
-	case 4:
-		if raw[0]|0x20 == 't' && raw[1]|0x20 == 'r' && raw[2]|0x20 == 'u' && raw[3]|0x20 == 'e' {
-			return true, true
-		}
-	case 5:
-		if raw[0]|0x20 == 'f' && raw[1]|0x20 == 'a' && raw[2]|0x20 == 'l' && raw[3]|0x20 == 's' && raw[4]|0x20 == 'e' {
-			return false, true
-		}
+		buf[i] = b
+	}
+	switch string(buf[:len(raw)]) {
+	case "t", "y", "1", "on", "yes", "true":
+		return true, true
+	case "f", "n", "0", "no", "off", "false":
+		return false, true
 	}
 	return false, false
 }
@@ -427,6 +399,22 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 // appendCopyPGArrayToJSON converts a PostgreSQL text array literal (`{}`,
 // `{a,b}`, `{"direito civil","art. 1.º, \"caput\""}`, `{NULL,a}`) into a
 // canonical JSON array appended into dst with zero allocations once dst is warm.
+func skipArrayWSAndComma(inner []byte, i int) (int, bool) {
+	for i < len(inner) && isPGWhitespace(inner[i]) {
+		i++
+	}
+	if i < len(inner) {
+		if inner[i] != ',' {
+			return i, false
+		}
+		i++
+		if i == len(inner) {
+			return i, false
+		}
+	}
+	return i, true
+}
+
 func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' {
 		return dst, false
@@ -494,17 +482,9 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 			if !ok {
 				return dst[:start], false
 			}
-			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
-				i++
-			}
-			if i < len(inner) {
-				if inner[i] != ',' {
-					return dst[:start], false
-				}
-				i++
-				if i == len(inner) {
-					return dst[:start], false
-				}
+			i, ok = skipArrayWSAndComma(inner, i)
+			if !ok {
+				return dst[:start], false
 			}
 			continue
 		}
@@ -537,17 +517,10 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 				return dst[:start], false
 			}
 			dst = append(dst, '"')
-			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
-				i++
-			}
-			if i < len(inner) {
-				if inner[i] != ',' {
-					return dst[:start], false
-				}
-				i++
-				if i == len(inner) {
-					return dst[:start], false
-				}
+			var ok bool
+			i, ok = skipArrayWSAndComma(inner, i)
+			if !ok {
+				return dst[:start], false
 			}
 			continue
 		}
@@ -559,13 +532,7 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 			}
 			i++
 		}
-		rawElem := inner[elemStart:i]
-		for len(rawElem) > 0 && (rawElem[0] == ' ' || rawElem[0] == '\t' || rawElem[0] == '\r' || rawElem[0] == '\n') {
-			rawElem = rawElem[1:]
-		}
-		for len(rawElem) > 0 && (rawElem[len(rawElem)-1] == ' ' || rawElem[len(rawElem)-1] == '\t' || rawElem[len(rawElem)-1] == '\r' || rawElem[len(rawElem)-1] == '\n') {
-			rawElem = rawElem[:len(rawElem)-1]
-		}
+		rawElem := trimASCIIBytes(inner[elemStart:i])
 		if i < len(inner) && inner[i] == ',' {
 			i++
 			if i == len(inner) {

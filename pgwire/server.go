@@ -399,6 +399,17 @@ var (
 	)
 )
 
+func (s *Server) acceptStateError(fallback error) error {
+	switch s.lifecycleState() {
+	case serverClosed:
+		return ErrServerClosed
+	case serverDraining, serverAdmissionDrained:
+		return ErrServerDraining
+	default:
+		return fallback
+	}
+}
+
 // Serve accepts connections on l until l fails or the server is closed. It
 // takes ownership of l and closes it on return.
 func (s *Server) Serve(l net.Listener) error {
@@ -407,27 +418,13 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 	if !s.addListener(l) {
 		_ = l.Close()
-		switch s.lifecycleState() {
-		case serverClosed:
-			return ErrServerClosed
-		case serverDraining, serverAdmissionDrained:
-			return ErrServerDraining
-		default:
-			return ErrServerClosed
-		}
+		return s.acceptStateError(ErrServerClosed)
 	}
 	defer s.removeListener(l)
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			switch s.lifecycleState() {
-			case serverClosed:
-				return ErrServerClosed
-			case serverDraining, serverAdmissionDrained:
-				return ErrServerDraining
-			default:
-				return err
-			}
+			return s.acceptStateError(err)
 		}
 		slot, ok := s.admitConnection(conn)
 		if !ok {
@@ -682,6 +679,20 @@ func (s *Server) Close() error {
 // connection by protocol design, a chance to reach a fully occupied server. It
 // cannot be a dedicated reserve because the packet type is unknown until after
 // admission and a startup read.
+func (s *Server) allocConnSlotLocked(conn net.Conn) uint32 {
+	var idx uint32
+	if n := len(s.connFree); n > 0 {
+		idx = s.connFree[n-1]
+		s.connFree = s.connFree[:n-1]
+		s.connSlots[idx] = conn
+	} else {
+		idx = uint32(len(s.connSlots))
+		s.connSlots = append(s.connSlots, conn)
+	}
+	s.connCount++
+	return idx + 1
+}
+
 func (s *Server) admitConnection(conn net.Conn) (uint32, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -696,17 +707,7 @@ func (s *Server) admitConnection(conn net.Conn) (uint32, bool) {
 	// prevents a ServeConn admitted concurrently with shutdown from calling
 	// WaitGroup.Add after Close has already begun waiting at a zero count.
 	s.wg.Add(1)
-	var idx uint32
-	if n := len(s.connFree); n > 0 {
-		idx = s.connFree[n-1]
-		s.connFree = s.connFree[:n-1]
-		s.connSlots[idx] = conn
-	} else {
-		idx = uint32(len(s.connSlots))
-		s.connSlots = append(s.connSlots, conn)
-	}
-	s.connCount++
-	return idx + 1, true
+	return s.allocConnSlotLocked(conn), true
 }
 
 func (s *Server) releaseConnection(slot uint32) {
@@ -736,17 +737,7 @@ func (s *Server) transferConnToReactor(sess *session, rc net.Conn) bool {
 	if sess.connSlot > 0 && int(sess.connSlot-1) < len(s.connSlots) {
 		s.connSlots[sess.connSlot-1] = rc
 	} else {
-		var idx uint32
-		if n := len(s.connFree); n > 0 {
-			idx = s.connFree[n-1]
-			s.connFree = s.connFree[:n-1]
-			s.connSlots[idx] = rc
-		} else {
-			idx = uint32(len(s.connSlots))
-			s.connSlots = append(s.connSlots, rc)
-		}
-		sess.connSlot = idx + 1
-		s.connCount++
+		sess.connSlot = s.allocConnSlotLocked(rc)
 	}
 	s.wg.Add(1)
 	return true

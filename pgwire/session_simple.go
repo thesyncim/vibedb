@@ -512,20 +512,20 @@ func isCatalogDDLWord(word string) bool {
 	}
 }
 
-func isMaterializedViewAlterSQL(src string) bool {
+func hasLeadingTwoWords(src, first, second string) bool {
 	if src == "" {
 		return false
 	}
 	sc := newScanner(src, nil)
-	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
+	return eqFoldASCIIUpper(sc.word(), first) && eqFoldASCIIUpper(sc.word(), second)
+}
+
+func isMaterializedViewAlterSQL(src string) bool {
+	return hasLeadingTwoWords(src, "ALTER", "MATERIALIZED")
 }
 
 func isViewAlterSQL(src string) bool {
-	if src == "" {
-		return false
-	}
-	sc := newScanner(src, nil)
-	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "VIEW")
+	return hasLeadingTwoWords(src, "ALTER", "VIEW")
 }
 
 func isMaterializedViewSQL(src string) bool {
@@ -534,10 +534,7 @@ func isMaterializedViewSQL(src string) bool {
 	}
 	sc := newScanner(src, nil)
 	first := sc.word()
-	if !eqFoldASCIIUpper(first, "CREATE") && !eqFoldASCIIUpper(first, "DROP") {
-		return false
-	}
-	return eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
+	return (eqFoldASCIIUpper(first, "CREATE") || eqFoldASCIIUpper(first, "DROP")) && eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
 }
 
 func isSetRoleNoneSQL(src string) bool {

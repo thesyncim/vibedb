@@ -108,20 +108,20 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 	}
 	key := byteview.Bytes(text)
 	evicted := false
+	removeAt := func(i int) {
+		copy(s.simpleOrder[i:], s.simpleOrder[i+1:])
+		s.simpleOrder[len(s.simpleOrder)-1] = nil
+		s.simpleOrder = s.simpleOrder[:len(s.simpleOrder)-1]
+	}
 	if s.simpleCache != nil {
 		if old, ok := s.simpleCache.Get(key); ok {
-			// A generation boundary retired this entry; drop it before the
-			// fresh preparation replaces the slot, keeping the byte budget
-			// and the FIFO order exact.
 			old.release()
 			s.statementBytes -= old.retainedBytes
 			evicted = true
 			s.simpleCache.Delete(key)
 			for i, entry := range s.simpleOrder {
 				if entry == old {
-					copy(s.simpleOrder[i:], s.simpleOrder[i+1:])
-					s.simpleOrder[len(s.simpleOrder)-1] = nil
-					s.simpleOrder = s.simpleOrder[:len(s.simpleOrder)-1]
+					removeAt(i)
 					break
 				}
 			}
@@ -149,9 +149,7 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 			victim.release()
 			evicted = true
 		}
-		copy(s.simpleOrder, s.simpleOrder[1:])
-		s.simpleOrder[len(s.simpleOrder)-1] = nil
-		s.simpleOrder = s.simpleOrder[:len(s.simpleOrder)-1]
+		removeAt(0)
 	}
 	if len(s.simpleOrder) >= simpleCacheMaxEntries ||
 		s.statementBytes+charge > maxPreparedInputBytes {

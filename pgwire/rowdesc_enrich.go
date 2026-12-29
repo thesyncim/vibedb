@@ -269,46 +269,27 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 		case sourceRelDerived, sourceRelView:
 			expanded = append(expanded, src.derived...)
 		case sourceRelTable:
-			if len(sel.Columns) == 1 {
-				// Single expanded table wildcard: match each output column name
-				// directly against src.table.
+			appendCol := func(name string) {
 				var ptrBuf [128]byte
+				if entry, ok := c.lookupTableColumnBytes(src.tableIdx, appendColumnPointer(ptrBuf[:0], name)); ok {
+					expanded = append(expanded, colOrigin{tableOID: src.oid, attrNum: entry.attrNum, colInfo: entry.colInfo, hasColInfo: entry.hasColInfo})
+				} else {
+					expanded = append(expanded, colOrigin{})
+				}
+			}
+			if len(sel.Columns) == 1 {
 				for k := range cols {
 					if cols[k].name == "" || cols[k].name == "*" || strings.HasSuffix(cols[k].name, ".*") {
 						expanded = append(expanded, colOrigin{tableOID: src.oid, attrNum: 0})
-						continue
-					}
-					ptr := appendColumnPointer(ptrBuf[:0], cols[k].name)
-					if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
-						expanded = append(expanded, colOrigin{
-							tableOID:   src.oid,
-							attrNum:    entry.attrNum,
-							colInfo:    entry.colInfo,
-							hasColInfo: entry.hasColInfo,
-						})
 					} else {
-						expanded = append(expanded, colOrigin{})
+						appendCol(cols[k].name)
 					}
 				}
 			} else if src.tableIdx >= 0 && src.tableIdx < len(c.tables) && len(c.tables[src.tableIdx].Columns) > 0 {
-				var ptrBuf [128]byte
 				for _, tcol := range c.tables[src.tableIdx].Columns {
-					name := strings.TrimPrefix(tcol.Path, "/")
-					ptr := appendColumnPointer(ptrBuf[:0], name)
-					if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
-						expanded = append(expanded, colOrigin{
-							tableOID:   src.oid,
-							attrNum:    entry.attrNum,
-							colInfo:    entry.colInfo,
-							hasColInfo: entry.hasColInfo,
-						})
-					} else {
-						expanded = append(expanded, colOrigin{})
-					}
+					appendCol(strings.TrimPrefix(tcol.Path, "/"))
 				}
 			} else {
-				// Mixed wildcard (e.g. physical table * alongside a derived/view *):
-				// the physical table wildcard emits one whole-document column.
 				expanded = append(expanded, colOrigin{tableOID: src.oid, attrNum: 0})
 			}
 		case sourceRelVirtualCatalog:

@@ -11,10 +11,7 @@ import (
 
 func (s *session) commitTxNotifications() {
 	if len(s.txPendingListens) == 0 && len(s.txPendingNotifies) == 0 {
-		if len(s.txNotifySavepoints) > 0 {
-			clear(s.txNotifySavepoints)
-			s.txNotifySavepoints = s.txNotifySavepoints[:0]
-		}
+		clearSlice(&s.txNotifySavepoints)
 		return
 	}
 	var hub *notifyHub
@@ -35,16 +32,12 @@ func (s *session) commitTxNotifications() {
 				}
 			}
 		}
-		clear(s.txPendingListens)
-		s.txPendingListens = s.txPendingListens[:0]
+		clearSlice(&s.txPendingListens)
 	}
 
 	pending := s.txPendingNotifies
 	if len(pending) == 0 {
-		if len(s.txNotifySavepoints) > 0 {
-			clear(s.txNotifySavepoints)
-			s.txNotifySavepoints = s.txNotifySavepoints[:0]
-		}
+		clearSlice(&s.txNotifySavepoints)
 		return
 	}
 	if s.server != nil && hub != nil {
@@ -87,27 +80,23 @@ func (s *session) commitTxNotifications() {
 			}
 		}
 	}
-	clear(s.txPendingNotifies)
-	s.txPendingNotifies = s.txPendingNotifies[:0]
-	clear(s.txNotifySavepoints)
-	s.txNotifySavepoints = s.txNotifySavepoints[:0]
+	clearSlice(&s.txPendingNotifies)
+	clearSlice(&s.txNotifySavepoints)
+}
+
+func clearSlice[T any](s *[]T) {
+	if len(*s) > 0 {
+		clear(*s)
+		*s = (*s)[:0]
+	}
 }
 
 // discardTxNotifications drops all LISTEN/UNLISTEN operations and notifications
 // queued in the current transaction.
 func (s *session) discardTxNotifications() {
-	if len(s.txPendingListens) > 0 {
-		clear(s.txPendingListens)
-		s.txPendingListens = s.txPendingListens[:0]
-	}
-	if len(s.txPendingNotifies) > 0 {
-		clear(s.txPendingNotifies)
-		s.txPendingNotifies = s.txPendingNotifies[:0]
-	}
-	if len(s.txNotifySavepoints) > 0 {
-		clear(s.txNotifySavepoints)
-		s.txNotifySavepoints = s.txNotifySavepoints[:0]
-	}
+	clearSlice(&s.txPendingListens)
+	clearSlice(&s.txPendingNotifies)
+	clearSlice(&s.txNotifySavepoints)
 }
 
 func (s *session) recordNotifySavepoint(name string) {
@@ -294,33 +283,28 @@ func resolvePGNotifyArg(arg pgNotifyArg, wireArgs []any) (string, bool, error) {
 
 const maxNotifyChannelBytes = 63
 
-func validateNotifyChannel(channel string) error {
-	if channel == "" {
-		return newError(sqlstateInvalidParameterValue, "channel name cannot be empty")
+func validateNotifyText(val, label string, maxBytes int, nonEmpty bool) error {
+	if nonEmpty && val == "" {
+		return newError(sqlstateInvalidParameterValue, label+" cannot be empty")
 	}
-	if len(channel) > maxNotifyChannelBytes {
-		return newError(sqlstateInvalidParameterValue, "channel name too long")
+	if len(val) > maxBytes {
+		return newError(sqlstateInvalidParameterValue, label+" too long")
 	}
-	if !utf8.ValidString(channel) {
-		return newError(sqlstateCharacterNotInRepertoire, "channel name is not valid UTF-8")
+	if !utf8.ValidString(val) {
+		return newError(sqlstateCharacterNotInRepertoire, label+" is not valid UTF-8")
 	}
-	if strings.IndexByte(channel, 0) >= 0 {
-		return newError(sqlstateInvalidParameterValue, "channel name must not contain NUL byte")
+	if strings.IndexByte(val, 0) >= 0 {
+		return newError(sqlstateInvalidParameterValue, label+" must not contain NUL byte")
 	}
 	return nil
 }
 
+func validateNotifyChannel(channel string) error {
+	return validateNotifyText(channel, "channel name", maxNotifyChannelBytes, true)
+}
+
 func validateNotifyPayload(payload string) error {
-	if len(payload) > maxNotifyPayloadBytes {
-		return newError(sqlstateInvalidParameterValue, "payload string too long")
-	}
-	if !utf8.ValidString(payload) {
-		return newError(sqlstateCharacterNotInRepertoire, "payload is not valid UTF-8")
-	}
-	if strings.IndexByte(payload, 0) >= 0 {
-		return newError(sqlstateInvalidParameterValue, "payload must not contain NUL byte")
-	}
-	return nil
+	return validateNotifyText(payload, "payload string", maxNotifyPayloadBytes, false)
 }
 
 // parseChannelIdent parses one PostgreSQL channel identifier: unquoted
@@ -392,44 +376,19 @@ func foldASCIIIdentifier(s string) string {
 	return asciiLowerIfUpper(s)
 }
 
-func parseListenCancelable(src string, check func() error) (cmd *notifyCommand, err error) {
+func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() error) (cmd *notifyCommand, err error) {
 	s := newScanner(src, check)
 	defer func() {
 		if s.cancelErr != nil {
-			cmd = nil
-			err = s.cancelErr
+			cmd, err = nil, s.cancelErr
 		}
 	}()
-	if !strings.EqualFold(s.word(), "LISTEN") {
-		return nil, newError(sqlstateSyntaxError, "expected LISTEN")
+	if !strings.EqualFold(s.word(), kw) {
+		return nil, newError(sqlstateSyntaxError, "expected "+kw)
 	}
-	ch, err := s.parseChannelIdent()
-	if err != nil {
-		return nil, err
-	}
-	if !s.atEnd() {
-		return nil, newError(sqlstateSyntaxError, "malformed LISTEN command")
-	}
-	if err := validateNotifyChannel(ch); err != nil {
-		return nil, err
-	}
-	return &notifyCommand{channel: ch}, nil
-}
-
-func parseUnlistenCancelable(src string, check func() error) (cmd *notifyCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			cmd = nil
-			err = s.cancelErr
-		}
-	}()
-	if !strings.EqualFold(s.word(), "UNLISTEN") {
-		return nil, newError(sqlstateSyntaxError, "expected UNLISTEN")
-	}
-	if s.symbol('*') {
+	if allowStar && s.symbol('*') {
 		if !s.atEnd() {
-			return nil, newError(sqlstateSyntaxError, "malformed UNLISTEN command")
+			return nil, newError(sqlstateSyntaxError, "malformed "+kw+" command")
 		}
 		return &notifyCommand{all: true}, nil
 	}
@@ -437,32 +396,8 @@ func parseUnlistenCancelable(src string, check func() error) (cmd *notifyCommand
 	if err != nil {
 		return nil, err
 	}
-	if !s.atEnd() {
-		return nil, newError(sqlstateSyntaxError, "malformed UNLISTEN command")
-	}
-	if err := validateNotifyChannel(ch); err != nil {
-		return nil, err
-	}
-	return &notifyCommand{channel: ch}, nil
-}
-
-func parseNotifyCancelable(src string, check func() error) (cmd *notifyCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			cmd = nil
-			err = s.cancelErr
-		}
-	}()
-	if !strings.EqualFold(s.word(), "NOTIFY") {
-		return nil, newError(sqlstateSyntaxError, "expected NOTIFY")
-	}
-	ch, err := s.parseChannelIdent()
-	if err != nil {
-		return nil, err
-	}
 	payload := ""
-	if s.symbol(',') {
+	if allowPayload && s.symbol(',') {
 		p, ok := s.quoted()
 		if !ok {
 			if s.cancelErr != nil {
@@ -473,12 +408,28 @@ func parseNotifyCancelable(src string, check func() error) (cmd *notifyCommand, 
 		payload = p
 	}
 	if !s.atEnd() {
-		return nil, newError(sqlstateSyntaxError, "malformed NOTIFY command")
+		return nil, newError(sqlstateSyntaxError, "malformed "+kw+" command")
 	}
-	if err := validateNotifyPayload(payload); err != nil {
+	if allowPayload {
+		if err := validateNotifyPayload(payload); err != nil {
+			return nil, err
+		}
+	} else if err := validateNotifyChannel(ch); err != nil {
 		return nil, err
 	}
 	return &notifyCommand{channel: ch, payload: payload}, nil
+}
+
+func parseListenCancelable(src string, check func() error) (*notifyCommand, error) {
+	return parseNotifyCmd(src, "LISTEN", false, false, check)
+}
+
+func parseUnlistenCancelable(src string, check func() error) (*notifyCommand, error) {
+	return parseNotifyCmd(src, "UNLISTEN", true, false, check)
+}
+
+func parseNotifyCancelable(src string, check func() error) (*notifyCommand, error) {
+	return parseNotifyCmd(src, "NOTIFY", false, true, check)
 }
 
 // parsePGNotifySelectCancelable recognizes SELECT [pg_catalog.]pg_notify(arg1, arg2) [AS alias].

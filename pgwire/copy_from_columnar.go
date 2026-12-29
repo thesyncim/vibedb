@@ -26,39 +26,29 @@ type BackendCopyColumnarWriter interface {
 	Close()
 }
 
+var copyStageSpecByKind = [...]CopyStageColumnSpec{
+	copyBinInt2:        CopyStageColInt64(16),
+	copyBinInt4:        CopyStageColInt64(32),
+	copyBinInt8:        CopyStageColInt64(64),
+	copyBinFloat4:      CopyStageColFloat32(),
+	copyBinFloat8:      CopyStageColFloat64(),
+	copyBinFloatAny:    CopyStageColFloatAny(),
+	copyBinBool:        CopyStageColBool(),
+	copyBinText:        CopyStageColText(),
+	copyBinBytea:       CopyStageColBytea(),
+	copyBinUUID:        CopyStageColUUID(),
+	copyBinDate:        CopyStageColDate(),
+	copyBinTimestamp:   CopyStageColTimestamp(),
+	copyBinTimestamptz: CopyStageColTimestamptz(),
+}
+
 func copyStageSpecsForColumns(kinds []copyBinaryKind) ([]CopyStageColumnSpec, bool) {
 	specs := make([]CopyStageColumnSpec, len(kinds))
 	for i, k := range kinds {
-		switch k {
-		case copyBinInt2:
-			specs[i] = CopyStageColInt64(16)
-		case copyBinInt4:
-			specs[i] = CopyStageColInt64(32)
-		case copyBinInt8:
-			specs[i] = CopyStageColInt64(64)
-		case copyBinFloat4:
-			specs[i] = CopyStageColFloat32()
-		case copyBinFloat8:
-			specs[i] = CopyStageColFloat64()
-		case copyBinFloatAny:
-			specs[i] = CopyStageColFloatAny()
-		case copyBinBool:
-			specs[i] = CopyStageColBool()
-		case copyBinText:
-			specs[i] = CopyStageColText()
-		case copyBinBytea:
-			specs[i] = CopyStageColBytea()
-		case copyBinUUID:
-			specs[i] = CopyStageColUUID()
-		case copyBinDate:
-			specs[i] = CopyStageColDate()
-		case copyBinTimestamp:
-			specs[i] = CopyStageColTimestamp()
-		case copyBinTimestamptz:
-			specs[i] = CopyStageColTimestamptz()
-		default:
+		if int(k) >= len(copyStageSpecByKind) {
 			return nil, false
 		}
+		specs[i] = copyStageSpecByKind[k]
 	}
 	return specs, true
 }

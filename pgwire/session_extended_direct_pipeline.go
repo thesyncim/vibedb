@@ -550,13 +550,31 @@ func parseNumericPipelineKey(s string) directPipelineKey {
 	return directPipelineKey{kind: directPipelineKeyKindUint64, u64: mag}
 }
 
+func int64PipelineKey(v int64) directPipelineKey {
+	return directPipelineKey{kind: directPipelineKeyKindInt64, i64: v}
+}
+
+func uint64PipelineKey(v uint64) directPipelineKey {
+	if v <= math.MaxInt64 {
+		return int64PipelineKey(int64(v))
+	}
+	return directPipelineKey{kind: directPipelineKeyKindUint64, u64: v}
+}
+
+func boolPipelineKey(v bool) directPipelineKey {
+	if v {
+		return directPipelineKey{kind: directPipelineKeyKindBool, u64: 1}
+	}
+	return directPipelineKey{kind: directPipelineKeyKindBool}
+}
+
 func float64PipelineKey(v float64) directPipelineKey {
 	if !math.IsNaN(v) && !math.IsInf(v, 0) {
 		if v == 0 {
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: 0}
+			return int64PipelineKey(0)
 		}
 		if v >= -9223372036854775808.0 && v < 9223372036854775808.0 && math.Trunc(v) == v {
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}
+			return int64PipelineKey(int64(v))
 		}
 	}
 	return directPipelineKey{kind: directPipelineKeyKindFloat64, u64: math.Float64bits(v)}
@@ -566,138 +584,116 @@ func resolveDirectPipelineKey(spec directPipelineSpec, args []any) (directPipeli
 	if spec.table == "" || spec.keyCol == "" {
 		return directPipelineKey{}, false
 	}
-	switch spec.keySource {
-	case directPipelineKeyLiteral:
+	if spec.keySource == directPipelineKeyLiteral {
 		return spec.keyLiteral, true
-	case directPipelineKeyParam:
-		if spec.keyParam < 0 || spec.keyParam >= len(args) {
-			return directPipelineKey{}, false
+	}
+	if spec.keySource != directPipelineKeyParam || spec.keyParam < 0 || spec.keyParam >= len(args) {
+		return directPipelineKey{}, false
+	}
+	nullKey := directPipelineKey{kind: directPipelineKeyKindNull}
+	switch v := args[spec.keyParam].(type) {
+	case nil:
+		return nullKey, true
+	case *int64:
+		if v == nil {
+			return nullKey, true
 		}
-		switch v := args[spec.keyParam].(type) {
-		case nil:
-			return directPipelineKey{kind: directPipelineKeyKindNull}, true
-		// Pointer-shaped scalar boxes from portal.valueSlots (bindArgs hot path):
-		case *int64:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: *v}, true
-		case *query.Number:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return parseNumericPipelineKey(string(*v)), true
-		case *string:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindString, str: *v}, true
-		case *float64:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return float64PipelineKey(*v), true
-		case *bool:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			var b uint64
-			if *v {
-				b = 1
-			}
-			return directPipelineKey{kind: directPipelineKeyKindBool, u64: b}, true
-		case *[]byte:
-			if v == nil || *v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(*v)}, true
-		case *int32:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(*v)}, true
-		case *int16:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(*v)}, true
-		case *int8:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(*v)}, true
-		case *int:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(*v)}, true
-		case *uint64:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			if *v <= math.MaxInt64 {
-				return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(*v)}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindUint64, u64: *v}, true
-		case *uint32:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(*v)}, true
-		case *float32:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return float64PipelineKey(float64(*v)), true
-		// Value scalar types:
-		case int64:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: v}, true
-		case int32:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case int16:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case int8:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case int:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case uint64:
-			if v <= math.MaxInt64 {
-				return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindUint64, u64: v}, true
-		case uint32:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case uint16:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case uint8:
-			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-		case uint:
-			if uint64(v) <= math.MaxInt64 {
-				return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(v)}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindUint64, u64: uint64(v)}, true
-		case query.Number:
-			return parseNumericPipelineKey(string(v)), true
-		case string:
-			return directPipelineKey{kind: directPipelineKeyKindString, str: v}, true
-		case []byte:
-			if v == nil {
-				return directPipelineKey{kind: directPipelineKeyKindNull}, true
-			}
-			return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(v)}, true
-		case float64:
-			return float64PipelineKey(v), true
-		case float32:
-			return float64PipelineKey(float64(v)), true
-		case bool:
-			var b uint64
-			if v {
-				b = 1
-			}
-			return directPipelineKey{kind: directPipelineKeyKindBool, u64: b}, true
-		default:
-			return directPipelineKey{}, false
+		return int64PipelineKey(*v), true
+	case *query.Number:
+		if v == nil {
+			return nullKey, true
 		}
+		return parseNumericPipelineKey(string(*v)), true
+	case *string:
+		if v == nil {
+			return nullKey, true
+		}
+		return directPipelineKey{kind: directPipelineKeyKindString, str: *v}, true
+	case *float64:
+		if v == nil {
+			return nullKey, true
+		}
+		return float64PipelineKey(*v), true
+	case *bool:
+		if v == nil {
+			return nullKey, true
+		}
+		return boolPipelineKey(*v), true
+	case *[]byte:
+		if v == nil || *v == nil {
+			return nullKey, true
+		}
+		return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(*v)}, true
+	case *int32:
+		if v == nil {
+			return nullKey, true
+		}
+		return int64PipelineKey(int64(*v)), true
+	case *int16:
+		if v == nil {
+			return nullKey, true
+		}
+		return int64PipelineKey(int64(*v)), true
+	case *int8:
+		if v == nil {
+			return nullKey, true
+		}
+		return int64PipelineKey(int64(*v)), true
+	case *int:
+		if v == nil {
+			return nullKey, true
+		}
+		return int64PipelineKey(int64(*v)), true
+	case *uint64:
+		if v == nil {
+			return nullKey, true
+		}
+		return uint64PipelineKey(*v), true
+	case *uint32:
+		if v == nil {
+			return nullKey, true
+		}
+		return int64PipelineKey(int64(*v)), true
+	case *float32:
+		if v == nil {
+			return nullKey, true
+		}
+		return float64PipelineKey(float64(*v)), true
+	case int64:
+		return int64PipelineKey(v), true
+	case int32:
+		return int64PipelineKey(int64(v)), true
+	case int16:
+		return int64PipelineKey(int64(v)), true
+	case int8:
+		return int64PipelineKey(int64(v)), true
+	case int:
+		return int64PipelineKey(int64(v)), true
+	case uint64:
+		return uint64PipelineKey(v), true
+	case uint32:
+		return int64PipelineKey(int64(v)), true
+	case uint16:
+		return int64PipelineKey(int64(v)), true
+	case uint8:
+		return int64PipelineKey(int64(v)), true
+	case uint:
+		return uint64PipelineKey(uint64(v)), true
+	case query.Number:
+		return parseNumericPipelineKey(string(v)), true
+	case string:
+		return directPipelineKey{kind: directPipelineKeyKindString, str: v}, true
+	case []byte:
+		if v == nil {
+			return nullKey, true
+		}
+		return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(v)}, true
+	case float64:
+		return float64PipelineKey(v), true
+	case float32:
+		return float64PipelineKey(float64(v)), true
+	case bool:
+		return boolPipelineKey(v), true
 	default:
 		return directPipelineKey{}, false
 	}

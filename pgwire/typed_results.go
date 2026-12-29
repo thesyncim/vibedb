@@ -35,61 +35,52 @@ func parseBoolGUC(v string) bool {
 	}
 }
 
-func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
-	switch sqlast.ClassifyTimestampSQLType(col.SQLType) {
+func sqlColumnTypeByName(t string) (columnType, bool) {
+	switch sqlast.ClassifyTimestampSQLType(t) {
 	case sqlast.TimestampTypeNoTZ:
 		return typeTimestamp, true
 	case sqlast.TimestampTypeWithTZ:
 		return typeTimestamptz, true
 	}
-	t := col.SQLType
-	switch len(t) {
-	case 3:
-		if eqFoldASCIIUpper(t, "OID") {
-			return typeInt8, true
-		}
-	case 4:
-		switch {
-		case eqFoldASCIIUpper(t, "DATE"):
-			return typeDate, true
-		case eqFoldASCIIUpper(t, "TIME"):
-			return typeTime, true
-		case eqFoldASCIIUpper(t, "UUID"):
-			return typeUUID, true
-		}
-	case 5:
-		switch {
-		case eqFoldASCIIUpper(t, "BYTEA"):
-			return typeBytea, true
-		case eqFoldASCIIUpper(t, "JSONB"):
-			return typeJSONB, true
-		}
-	case 6:
-		switch {
-		case eqFoldASCIIUpper(t, "TIMETZ"):
-			return typeTimetz, true
-		case eqFoldASCIIUpper(t, "BIGINT"):
-			return typeInt8, true
-		}
-	case 7:
-		switch {
-		case eqFoldASCIIUpper(t, "NUMERIC"):
-			return typeNumeric, true
-		case eqFoldASCIIUpper(t, "INTEGER"):
-			return typeInt4, true
-		}
-	case 8:
-		switch {
-		case eqFoldASCIIUpper(t, "INTERVAL"):
-			return typeInterval, true
-		case eqFoldASCIIUpper(t, "SMALLINT"):
-			return typeInt2, true
-		}
+	var buf [16]byte
+	if len(t) > len(buf) {
+		return columnType{}, false
+	}
+	switch string(appendASCIIUpper(buf[:0], t)) {
+	case "OID", "BIGINT":
+		return typeInt8, true
+	case "DATE":
+		return typeDate, true
+	case "TIME":
+		return typeTime, true
+	case "UUID":
+		return typeUUID, true
+	case "BYTEA":
+		return typeBytea, true
+	case "JSONB":
+		return typeJSONB, true
+	case "TIMETZ":
+		return typeTimetz, true
+	case "NUMERIC":
+		return typeNumeric, true
+	case "INTEGER":
+		return typeInt4, true
+	case "INTERVAL":
+		return typeInterval, true
+	case "SMALLINT":
+		return typeInt2, true
+	}
+	return columnType{}, false
+}
+
+func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
+	if ct, ok := sqlColumnTypeByName(col.SQLType); ok {
+		return ct, true
 	}
 	if sqldriver.ColumnSQLType(col) == sqlast.SQLTypeNumeric {
 		return typeNumeric, true // NUMERIC(p,s)
 	}
-	if len(t) >= 9 && eqFoldASCIIUpper(t[:7], "BPCHAR(") && t[len(t)-1] == ')' {
+	if t := col.SQLType; len(t) >= 9 && eqFoldASCIIUpper(t[:7], "BPCHAR(") && t[len(t)-1] == ')' {
 		return typeBPChar, true
 	}
 	return nativeColumnTypeForJSONType(col.Types)
@@ -437,91 +428,35 @@ func appendPGNumericBinarySpec[S ~[]byte | ~string](dst []byte, spec pgNumericSp
 	slot := int(pHi & 3)
 	var cur uint16
 
-	if spec.firstNZ < nInt {
-		endInt := spec.lastNZ
-		if endInt >= nInt {
-			endInt = nInt - 1
-		}
-		i := spec.firstNZ
-		for i <= endInt && slot != 3 {
-			cur = cur*10 + uint16(spec.intPart[i]-'0')
+	packPart := func(part S, from, to int) {
+		i := from
+		for i <= to && slot != 3 {
+			cur = cur*10 + uint16(part[i]-'0')
 			i++
 			if slot == 0 {
-				out[pos] = byte(cur >> 8)
-				out[pos+1] = byte(cur)
-				pos += 2
-				cur = 0
-				slot = 3
+				out[pos], out[pos+1], pos, cur, slot = byte(cur>>8), byte(cur), pos+2, 0, 3
 				break
 			}
 			slot--
 		}
-		for i+3 <= endInt {
-			v := uint16(spec.intPart[i]-'0')*1000 +
-				uint16(spec.intPart[i+1]-'0')*100 +
-				uint16(spec.intPart[i+2]-'0')*10 +
-				uint16(spec.intPart[i+3]-'0')
-			out[pos] = byte(v >> 8)
-			out[pos+1] = byte(v)
-			pos += 2
-			i += 4
+		for i+3 <= to {
+			v := uint16(part[i]-'0')*1000 + uint16(part[i+1]-'0')*100 + uint16(part[i+2]-'0')*10 + uint16(part[i+3]-'0')
+			out[pos], out[pos+1], pos, i = byte(v>>8), byte(v), pos+2, i+4
 		}
-		for ; i <= endInt; i++ {
-			cur = cur*10 + uint16(spec.intPart[i]-'0')
+		for ; i <= to; i++ {
+			cur = cur*10 + uint16(part[i]-'0')
 			if slot == 0 {
-				out[pos] = byte(cur >> 8)
-				out[pos+1] = byte(cur)
-				pos += 2
-				cur = 0
-				slot = 3
+				out[pos], out[pos+1], pos, cur, slot = byte(cur>>8), byte(cur), pos+2, 0, 3
 			} else {
 				slot--
 			}
 		}
 	}
-
+	if spec.firstNZ < nInt {
+		packPart(spec.intPart, spec.firstNZ, min(spec.lastNZ, nInt-1))
+	}
 	if spec.lastNZ >= nInt {
-		startFrac := 0
-		if spec.firstNZ > nInt {
-			startFrac = spec.firstNZ - nInt
-		}
-		endFrac := spec.lastNZ - nInt
-		i := startFrac
-		for i <= endFrac && slot != 3 {
-			cur = cur*10 + uint16(spec.fracPart[i]-'0')
-			i++
-			if slot == 0 {
-				out[pos] = byte(cur >> 8)
-				out[pos+1] = byte(cur)
-				pos += 2
-				cur = 0
-				slot = 3
-				break
-			}
-			slot--
-		}
-		for i+3 <= endFrac {
-			v := uint16(spec.fracPart[i]-'0')*1000 +
-				uint16(spec.fracPart[i+1]-'0')*100 +
-				uint16(spec.fracPart[i+2]-'0')*10 +
-				uint16(spec.fracPart[i+3]-'0')
-			out[pos] = byte(v >> 8)
-			out[pos+1] = byte(v)
-			pos += 2
-			i += 4
-		}
-		for ; i <= endFrac; i++ {
-			cur = cur*10 + uint16(spec.fracPart[i]-'0')
-			if slot == 0 {
-				out[pos] = byte(cur >> 8)
-				out[pos+1] = byte(cur)
-				pos += 2
-				cur = 0
-				slot = 3
-			} else {
-				slot--
-			}
-		}
+		packPart(spec.fracPart, max(0, spec.firstNZ-nInt), spec.lastNZ-nInt)
 	}
 
 	if slot != 3 {
@@ -549,57 +484,16 @@ func appendPGNumericBinary[S ~[]byte | ~string](dst []byte, raw S) ([]byte, erro
 // columns advertise their declared width. A plain STRING column declared
 // without a SQL type returns text; other schemaless columns return 0.
 func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
-	switch sqlast.ClassifyTimestampSQLType(col.SQLType) {
-	case sqlast.TimestampTypeNoTZ:
-		return oidTimestamp
-	case sqlast.TimestampTypeWithTZ:
-		return oidTimestamptz
+	if allowJSON {
+		if eqFoldASCIIUpper(col.SQLType, "JSON") {
+			return oidJSON
+		}
+		if eqFoldASCIIUpper(col.SQLType, "JSONB") {
+			return oidJSONB
+		}
 	}
-	t := col.SQLType
-	switch len(t) {
-	case 3:
-		if eqFoldASCIIUpper(t, "OID") {
-			return oidInt8
-		}
-	case 4:
-		switch {
-		case eqFoldASCIIUpper(t, "JSON"):
-			if allowJSON {
-				return oidJSON
-			}
-			return 0
-		case eqFoldASCIIUpper(t, "UUID"):
-			return oidUUID
-		case eqFoldASCIIUpper(t, "DATE"):
-			return oidDate
-		case eqFoldASCIIUpper(t, "TIME"):
-			return oidTime
-		}
-	case 5:
-		switch {
-		case eqFoldASCIIUpper(t, "JSONB"):
-			if allowJSON {
-				return oidJSONB
-			}
-			return 0
-		case eqFoldASCIIUpper(t, "BYTEA"):
-			return oidBytea
-		}
-	case 6:
-		if eqFoldASCIIUpper(t, "BIGINT") {
-			return oidInt8
-		}
-	case 7:
-		switch {
-		case eqFoldASCIIUpper(t, "NUMERIC"):
-			return oidNumeric
-		case eqFoldASCIIUpper(t, "INTEGER"):
-			return oidInt4
-		}
-	case 8:
-		if eqFoldASCIIUpper(t, "SMALLINT") {
-			return oidInt2
-		}
+	if ct, ok := sqlColumnTypeByName(col.SQLType); ok && ct.oid != oidTimetz && ct.oid != oidInterval && ct.oid != oidJSONB {
+		return ct.oid
 	}
 	if col.Types&^sqlast.TypeNull == sqlast.TypeBool {
 		return oidBool
@@ -618,14 +512,9 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	return 0
 }
 
-type virtualCatalogColDef struct {
-	name string
-	typ  columnType
-}
-
 type virtualCatalogTableDef struct {
 	name string
-	cols []virtualCatalogColDef
+	cols string // space-separated name:type (i=int8, t=text, b=bool, f=float8)
 }
 
 type virtualCatalogTableIndex struct {
@@ -649,9 +538,24 @@ func init() {
 		def := &virtualCatalogTableDefs[i]
 		dst := &virtualCatalogTables[i]
 		dst.name = def.name
-		dst.cols.Reserve(len(def.cols))
-		for j := range def.cols {
-			dst.cols.PutString(def.cols[j].name, def.cols[j].typ)
+		fields := strings.Fields(def.cols)
+		dst.cols.Reserve(len(fields))
+		for _, spec := range fields {
+			name, kind, _ := strings.Cut(spec, ":")
+			var typ columnType
+			switch kind {
+			case "i":
+				typ = typeInt8
+			case "t":
+				typ = typeText
+			case "b":
+				typ = typeBool
+			case "f":
+				typ = typeFloat8
+			default:
+				panic("unknown virtual catalog col type: " + kind)
+			}
+			dst.cols.PutString(name, typ)
 		}
 		idx := uint32(i)
 		virtualCatalogCanonIdx.PutString(def.name, idx)
@@ -689,423 +593,31 @@ func virtualCatalogColumnType(table, col string) (columnType, bool) {
 // for vibedb.typed_results = on. Array-valued columns (e.g. conkey, confkey)
 // are deliberately omitted so they stay typeJSON.
 var virtualCatalogTableDefs = []virtualCatalogTableDef{
-	{
-		name: "pg_catalog.pg_namespace",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"nspname", typeText},
-			{"nspowner", typeInt8},
-			{"nspacl", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_type",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"typname", typeText},
-			{"typnamespace", typeInt8},
-			{"typowner", typeInt8},
-			{"typlen", typeInt8},
-			{"typbyval", typeBool},
-			{"typtype", typeText},
-			{"typcategory", typeText},
-			{"typisdefined", typeBool},
-			{"typdelim", typeText},
-			{"typrelid", typeInt8},
-			{"typelem", typeInt8},
-			{"typarray", typeInt8},
-			{"typbasetype", typeInt8},
-			{"typtypmod", typeInt8},
-		},
-	},
-	{
-		name: "pg_catalog.pg_class",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"relname", typeText},
-			{"relnamespace", typeInt8},
-			{"reltype", typeInt8},
-			{"relowner", typeInt8},
-			{"relam", typeInt8},
-			{"relfilenode", typeInt8},
-			{"reltablespace", typeInt8},
-			{"relpages", typeInt8},
-			{"reltuples", typeFloat8},
-			{"relallvisible", typeInt8},
-			{"reltoastrelid", typeInt8},
-			{"relhasindex", typeBool},
-			{"relisshared", typeBool},
-			{"relpersistence", typeText},
-			{"relkind", typeText},
-			{"relnatts", typeInt8},
-			{"relchecks", typeInt8},
-			{"relhasrules", typeBool},
-			{"relhastriggers", typeBool},
-			{"relhassubclass", typeBool},
-			{"relrowsecurity", typeBool},
-			{"relforcerowsecurity", typeBool},
-			{"relispopulated", typeBool},
-			{"relreplident", typeText},
-			{"relispartition", typeBool},
-		},
-	},
-	{
-		name: "pg_catalog.pg_attribute",
-		cols: []virtualCatalogColDef{
-			{"attrelid", typeInt8},
-			{"attname", typeText},
-			{"atttypid", typeInt8},
-			{"attlen", typeInt8},
-			{"attnum", typeInt8},
-			{"attndims", typeInt8},
-			{"atttypmod", typeInt8},
-			{"attbyval", typeBool},
-			{"attnotnull", typeBool},
-			{"atthasdef", typeBool},
-			{"atthasmissing", typeBool},
-			{"attidentity", typeText},
-			{"attgenerated", typeText},
-			{"attisdropped", typeBool},
-			{"attislocal", typeBool},
-			{"attinhcount", typeInt8},
-			{"attcollation", typeInt8},
-		},
-	},
-	{
-		name: "pg_catalog.pg_index",
-		cols: []virtualCatalogColDef{
-			{"indexrelid", typeInt8},
-			{"indrelid", typeInt8},
-			{"indnatts", typeInt8},
-			{"indnkeyatts", typeInt8},
-			{"indisunique", typeBool},
-			{"indnullsnotdistinct", typeBool},
-			{"indisprimary", typeBool},
-			{"indisexclusion", typeBool},
-			{"indimmediate", typeBool},
-			{"indisclustered", typeBool},
-			{"indisvalid", typeBool},
-			{"indcheckxmin", typeBool},
-			{"indisready", typeBool},
-			{"indislive", typeBool},
-			{"indisreplident", typeBool},
-			{"indkey", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_constraint",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"conname", typeText},
-			{"connamespace", typeInt8},
-			{"contype", typeText},
-			{"condeferrable", typeBool},
-			{"condeferred", typeBool},
-			{"convalidated", typeBool},
-			{"conrelid", typeInt8},
-			{"contypid", typeInt8},
-			{"conindid", typeInt8},
-			{"conparentid", typeInt8},
-			{"confrelid", typeInt8},
-			{"confupdtype", typeText},
-			{"confdeltype", typeText},
-			{"confmatchtype", typeText},
-			{"conislocal", typeBool},
-			{"coninhcount", typeInt8},
-			{"connoinherit", typeBool},
-		},
-	},
-	{
-		name: "pg_catalog.pg_attrdef",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"adrelid", typeInt8},
-			{"adnum", typeInt8},
-			{"adbin", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_sequences",
-		cols: []virtualCatalogColDef{
-			{"schemaname", typeText},
-			{"sequencename", typeText},
-			{"sequenceowner", typeText},
-			{"data_type", typeText},
-			{"start_value", typeInt8},
-			{"min_value", typeInt8},
-			{"max_value", typeInt8},
-			{"increment_by", typeInt8},
-			{"cycle", typeBool},
-			{"cache_size", typeInt8},
-			{"last_value", typeInt8},
-		},
-	},
-	{
-		name: "pg_catalog.pg_matviews",
-		cols: []virtualCatalogColDef{
-			{"schemaname", typeText},
-			{"matviewname", typeText},
-			{"matviewowner", typeText},
-			{"tablespace", typeText},
-			{"hasindexes", typeBool},
-			{"ispopulated", typeBool},
-			{"definition", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_tables",
-		cols: []virtualCatalogColDef{
-			{"schemaname", typeText},
-			{"tablename", typeText},
-			{"tableowner", typeText},
-			{"tablespace", typeText},
-			{"hasindexes", typeBool},
-			{"hasrules", typeBool},
-			{"hastriggers", typeBool},
-			{"rowsecurity", typeBool},
-		},
-	},
-	{
-		name: "pg_catalog.pg_views",
-		cols: []virtualCatalogColDef{
-			{"schemaname", typeText},
-			{"viewname", typeText},
-			{"viewowner", typeText},
-			{"definition", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_indexes",
-		cols: []virtualCatalogColDef{
-			{"schemaname", typeText},
-			{"tablename", typeText},
-			{"indexname", typeText},
-			{"tablespace", typeText},
-			{"indexdef", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_roles",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"rolname", typeText},
-			{"rolsuper", typeBool},
-			{"rolinherit", typeBool},
-			{"rolcreaterole", typeBool},
-			{"rolcreatedb", typeBool},
-			{"rolcanlogin", typeBool},
-			{"rolreplication", typeBool},
-			{"rolbypassrls", typeBool},
-			{"rolconnlimit", typeInt8},
-			{"rolpassword", typeText},
-			{"rolvaliduntil", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_auth_members",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"roleid", typeInt8},
-			{"member", typeInt8},
-			{"grantor", typeInt8},
-			{"admin_option", typeBool},
-			{"inherit_option", typeBool},
-			{"set_option", typeBool},
-		},
-	},
-	{
-		name: "pg_catalog.pg_description",
-		cols: []virtualCatalogColDef{
-			{"objoid", typeInt8},
-			{"classoid", typeInt8},
-			{"objsubid", typeInt8},
-			{"description", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_am",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"amname", typeText},
-			{"amhandler", typeText},
-			{"amtype", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_enum",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"enumtypid", typeInt8},
-			{"enumsortorder", typeFloat8},
-			{"enumlabel", typeText},
-		},
-	},
-	{
-		name: "pg_catalog.pg_database",
-		cols: []virtualCatalogColDef{
-			{"oid", typeInt8},
-			{"datname", typeText},
-			{"datdba", typeInt8},
-			{"encoding", typeInt8},
-			{"datcollate", typeText},
-			{"datctype", typeText},
-			{"datistemplate", typeBool},
-			{"datallowconn", typeBool},
-			{"datconnlimit", typeInt8},
-			{"datlastsysoid", typeInt8},
-			{"datfrozenxid", typeInt8},
-			{"datminmxid", typeInt8},
-			{"dattablespace", typeInt8},
-			{"datacl", typeText},
-		},
-	},
-	{
-		name: "information_schema.tables",
-		cols: []virtualCatalogColDef{
-			{"table_catalog", typeText},
-			{"table_schema", typeText},
-			{"table_name", typeText},
-			{"table_type", typeText},
-			{"self_referencing_column_name", typeText},
-			{"reference_generation", typeText},
-			{"user_defined_type_catalog", typeText},
-			{"user_defined_type_schema", typeText},
-			{"user_defined_type_name", typeText},
-			{"is_insertable_into", typeText},
-			{"is_typed", typeText},
-			{"commit_action", typeText},
-		},
-	},
-	{
-		name: "information_schema.columns",
-		cols: []virtualCatalogColDef{
-			{"table_catalog", typeText},
-			{"table_schema", typeText},
-			{"table_name", typeText},
-			{"column_name", typeText},
-			{"ordinal_position", typeInt8},
-			{"column_default", typeText},
-			{"is_nullable", typeText},
-			{"data_type", typeText},
-			{"character_maximum_length", typeInt8},
-			{"character_octet_length", typeInt8},
-			{"numeric_precision", typeInt8},
-			{"numeric_precision_radix", typeInt8},
-			{"numeric_scale", typeInt8},
-			{"datetime_precision", typeInt8},
-			{"udt_catalog", typeText},
-			{"udt_schema", typeText},
-			{"udt_name", typeText},
-			{"is_self_referencing", typeText},
-			{"is_identity", typeText},
-			{"identity_generation", typeText},
-			{"identity_start", typeText},
-			{"identity_increment", typeText},
-			{"identity_maximum", typeText},
-			{"identity_minimum", typeText},
-			{"identity_cycle", typeText},
-			{"is_generated", typeText},
-			{"generation_expression", typeText},
-			{"is_updatable", typeText},
-		},
-	},
-	{
-		name: "information_schema.views",
-		cols: []virtualCatalogColDef{
-			{"table_catalog", typeText},
-			{"table_schema", typeText},
-			{"table_name", typeText},
-			{"view_definition", typeText},
-			{"check_option", typeText},
-			{"is_updatable", typeText},
-			{"is_insertable_into", typeText},
-			{"is_trigger_updatable", typeText},
-			{"is_trigger_deletable", typeText},
-			{"is_trigger_insertable_into", typeText},
-		},
-	},
-	{
-		name: "information_schema.table_constraints",
-		cols: []virtualCatalogColDef{
-			{"constraint_catalog", typeText},
-			{"constraint_schema", typeText},
-			{"constraint_name", typeText},
-			{"table_catalog", typeText},
-			{"table_schema", typeText},
-			{"table_name", typeText},
-			{"constraint_type", typeText},
-			{"is_deferrable", typeText},
-			{"initially_deferred", typeText},
-			{"enforced", typeText},
-		},
-	},
-	{
-		name: "information_schema.key_column_usage",
-		cols: []virtualCatalogColDef{
-			{"constraint_catalog", typeText},
-			{"constraint_schema", typeText},
-			{"constraint_name", typeText},
-			{"table_catalog", typeText},
-			{"table_schema", typeText},
-			{"table_name", typeText},
-			{"column_name", typeText},
-			{"ordinal_position", typeInt8},
-			{"position_in_unique_constraint", typeInt8},
-		},
-	},
-	{
-		name: "information_schema.referential_constraints",
-		cols: []virtualCatalogColDef{
-			{"constraint_catalog", typeText},
-			{"constraint_schema", typeText},
-			{"constraint_name", typeText},
-			{"unique_constraint_catalog", typeText},
-			{"unique_constraint_schema", typeText},
-			{"unique_constraint_name", typeText},
-			{"match_option", typeText},
-			{"update_rule", typeText},
-			{"delete_rule", typeText},
-		},
-	},
-	{
-		name: "information_schema.constraint_column_usage",
-		cols: []virtualCatalogColDef{
-			{"table_catalog", typeText},
-			{"table_schema", typeText},
-			{"table_name", typeText},
-			{"column_name", typeText},
-			{"constraint_catalog", typeText},
-			{"constraint_schema", typeText},
-			{"constraint_name", typeText},
-		},
-	},
-	{
-		name: "information_schema.sequences",
-		cols: []virtualCatalogColDef{
-			{"sequence_catalog", typeText},
-			{"sequence_schema", typeText},
-			{"sequence_name", typeText},
-			{"data_type", typeText},
-			{"numeric_precision", typeInt8},
-			{"numeric_precision_radix", typeInt8},
-			{"numeric_scale", typeInt8},
-			{"start_value", typeInt8},
-			{"minimum_value", typeInt8},
-			{"maximum_value", typeInt8},
-			{"increment", typeInt8},
-			{"cycle_option", typeText},
-		},
-	},
-	{
-		name: "information_schema.schemata",
-		cols: []virtualCatalogColDef{
-			{"catalog_name", typeText},
-			{"schema_name", typeText},
-			{"schema_owner", typeText},
-			{"default_character_set_catalog", typeText},
-			{"default_character_set_schema", typeText},
-			{"default_character_set_name", typeText},
-			{"sql_path", typeText},
-		},
-	},
+	{"pg_catalog.pg_namespace", "oid:i nspname:t nspowner:i nspacl:t"},
+	{"pg_catalog.pg_type", "oid:i typname:t typnamespace:i typowner:i typlen:i typbyval:b typtype:t typcategory:t typisdefined:b typdelim:t typrelid:i typelem:i typarray:i typbasetype:i typtypmod:i"},
+	{"pg_catalog.pg_class", "oid:i relname:t relnamespace:i reltype:i relowner:i relam:i relfilenode:i reltablespace:i relpages:i reltuples:f relallvisible:i reltoastrelid:i relhasindex:b relisshared:b relpersistence:t relkind:t relnatts:i relchecks:i relhasrules:b relhastriggers:b relhassubclass:b relrowsecurity:b relforcerowsecurity:b relispopulated:b relreplident:t relispartition:b"},
+	{"pg_catalog.pg_attribute", "attrelid:i attname:t atttypid:i attlen:i attnum:i attndims:i atttypmod:i attbyval:b attnotnull:b atthasdef:b atthasmissing:b attidentity:t attgenerated:t attisdropped:b attislocal:b attinhcount:i attcollation:i"},
+	{"pg_catalog.pg_index", "indexrelid:i indrelid:i indnatts:i indnkeyatts:i indisunique:b indnullsnotdistinct:b indisprimary:b indisexclusion:b indimmediate:b indisclustered:b indisvalid:b indcheckxmin:b indisready:b indislive:b indisreplident:b indkey:t"},
+	{"pg_catalog.pg_constraint", "oid:i conname:t connamespace:i contype:t condeferrable:b condeferred:b convalidated:b conrelid:i contypid:i conindid:i conparentid:i confrelid:i confupdtype:t confdeltype:t confmatchtype:t conislocal:b coninhcount:i connoinherit:b"},
+	{"pg_catalog.pg_attrdef", "oid:i adrelid:i adnum:i adbin:t"},
+	{"pg_catalog.pg_sequences", "schemaname:t sequencename:t sequenceowner:t data_type:t start_value:i min_value:i max_value:i increment_by:i cycle:b cache_size:i last_value:i"},
+	{"pg_catalog.pg_matviews", "schemaname:t matviewname:t matviewowner:t tablespace:t hasindexes:b ispopulated:b definition:t"},
+	{"pg_catalog.pg_tables", "schemaname:t tablename:t tableowner:t tablespace:t hasindexes:b hasrules:b hastriggers:b rowsecurity:b"},
+	{"pg_catalog.pg_views", "schemaname:t viewname:t viewowner:t definition:t"},
+	{"pg_catalog.pg_indexes", "schemaname:t tablename:t indexname:t tablespace:t indexdef:t"},
+	{"pg_catalog.pg_roles", "oid:i rolname:t rolsuper:b rolinherit:b rolcreaterole:b rolcreatedb:b rolcanlogin:b rolreplication:b rolbypassrls:b rolconnlimit:i rolpassword:t rolvaliduntil:t"},
+	{"pg_catalog.pg_auth_members", "oid:i roleid:i member:i grantor:i admin_option:b inherit_option:b set_option:b"},
+	{"pg_catalog.pg_description", "objoid:i classoid:i objsubid:i description:t"},
+	{"pg_catalog.pg_am", "oid:i amname:t amhandler:t amtype:t"},
+	{"pg_catalog.pg_enum", "oid:i enumtypid:i enumsortorder:f enumlabel:t"},
+	{"pg_catalog.pg_database", "oid:i datname:t datdba:i encoding:i datcollate:t datctype:t datistemplate:b datallowconn:b datconnlimit:i datlastsysoid:i datfrozenxid:i datminmxid:i dattablespace:i datacl:t"},
+	{"information_schema.tables", "table_catalog:t table_schema:t table_name:t table_type:t self_referencing_column_name:t reference_generation:t user_defined_type_catalog:t user_defined_type_schema:t user_defined_type_name:t is_insertable_into:t is_typed:t commit_action:t"},
+	{"information_schema.columns", "table_catalog:t table_schema:t table_name:t column_name:t ordinal_position:i column_default:t is_nullable:t data_type:t character_maximum_length:i character_octet_length:i numeric_precision:i numeric_precision_radix:i numeric_scale:i datetime_precision:i udt_catalog:t udt_schema:t udt_name:t is_self_referencing:t is_identity:t identity_generation:t identity_start:t identity_increment:t identity_maximum:t identity_minimum:t identity_cycle:t is_generated:t generation_expression:t is_updatable:t"},
+	{"information_schema.views", "table_catalog:t table_schema:t table_name:t view_definition:t check_option:t is_updatable:t is_insertable_into:t is_trigger_updatable:t is_trigger_deletable:t is_trigger_insertable_into:t"},
+	{"information_schema.table_constraints", "constraint_catalog:t constraint_schema:t constraint_name:t table_catalog:t table_schema:t table_name:t constraint_type:t is_deferrable:t initially_deferred:t enforced:t"},
+	{"information_schema.key_column_usage", "constraint_catalog:t constraint_schema:t constraint_name:t table_catalog:t table_schema:t table_name:t column_name:t ordinal_position:i position_in_unique_constraint:i"},
+	{"information_schema.referential_constraints", "constraint_catalog:t constraint_schema:t constraint_name:t unique_constraint_catalog:t unique_constraint_schema:t unique_constraint_name:t match_option:t update_rule:t delete_rule:t"},
+	{"information_schema.constraint_column_usage", "table_catalog:t table_schema:t table_name:t column_name:t constraint_catalog:t constraint_schema:t constraint_name:t"},
+	{"information_schema.sequences", "sequence_catalog:t sequence_schema:t sequence_name:t data_type:t numeric_precision:i numeric_precision_radix:i numeric_scale:i start_value:i minimum_value:i maximum_value:i increment:i cycle_option:t"},
+	{"information_schema.schemata", "catalog_name:t schema_name:t schema_owner:t default_character_set_catalog:t default_character_set_schema:t default_character_set_name:t sql_path:t"},
 }

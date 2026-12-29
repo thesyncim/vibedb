@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"math"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -298,22 +297,11 @@ func appendBase10000Padded(dst []byte, d uint16) []byte {
 // bindBinaryDate decodes PostgreSQL's 4-byte big-endian int32 days since
 // 2000-01-01 into canonical ISO "YYYY-MM-DD".
 func bindBinaryDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	if len(raw) != 4 {
-		return nil, badBinary("date", len(raw), 4)
-	}
-	days := int32(binary.BigEndian.Uint32(raw))
-	if days == math.MinInt32 || days == math.MaxInt32 {
-		return nil, newError(sqlstateNumericValueOutOfRange,
-			"a binary date parameter is infinite")
-	}
-	if days < minISODateDays || days > maxISODateDays {
-		return nil, newError(sqlstateNumericValueOutOfRange,
-			"a binary date parameter is out of supported range")
-	}
-	t := time.Unix(pgEpochUnix+int64(days)*86400, 0).UTC()
-	y, m, d := t.Date()
 	start := len(*decodeStore)
-	decoded := appendISODate(*decodeStore, y, int(m), d)
+	decoded, err := appendPGDateDaysDirect(*decodeStore, raw)
+	if err != nil {
+		return nil, err
+	}
 	*decodeStore = decoded
 	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
 	return &slot.text, nil
@@ -394,30 +382,14 @@ func storeCanonicalTime(us int64, slot *boundValueSlot, decodeStore *[]byte) any
 // ("YYYY-MM-DD HH:MM:SS[.ffffff]") or TIMESTAMPTZ
 // ("YYYY-MM-DDTHH:MM:SS[.ffffff]Z").
 func bindBinaryTimestamp(raw []byte, withTZ bool, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	name := "timestamp"
-	if withTZ {
-		name = "timestamptz"
+	start := len(*decodeStore)
+	decoded, err := appendPGTimestampMicrosDirect(*decodeStore, raw, withTZ)
+	if err != nil {
+		return nil, err
 	}
-	if len(raw) != 8 {
-		return nil, badBinary(name, len(raw), 8)
-	}
-	us := int64(binary.BigEndian.Uint64(raw))
-	if us == math.MinInt64 || us == math.MaxInt64 {
-		return nil, newError(sqlstateNumericValueOutOfRange,
-			"a binary "+name+" parameter is infinite")
-	}
-	if us < minISOTimestampMicros || us > maxISOTimestampMicros {
-		return nil, newError(sqlstateNumericValueOutOfRange,
-			"a binary "+name+" parameter is out of supported range")
-	}
-	sec := us / 1_000_000
-	rem := us % 1_000_000
-	if rem < 0 {
-		rem += 1_000_000
-		sec--
-	}
-	t := time.Unix(pgEpochUnix+sec, rem*1000).UTC()
-	return storeCanonicalTimestamp(t, withTZ, slot, decodeStore), nil
+	*decodeStore = decoded
+	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
+	return &slot.text, nil
 }
 
 // bindTextTimestamp validates a text-format PostgreSQL timestamp or
@@ -455,12 +427,6 @@ func bindTextTimestamp(raw []byte, withTZ bool, slot *boundValueSlot, decodeStor
 		h, mi, se = u.Clock()
 	}
 	return storeCanonicalTimestampParts(y, m, d, h, mi, se, micros, withTZ, slot, decodeStore), nil
-}
-
-func storeCanonicalTimestamp(t time.Time, withTZ bool, slot *boundValueSlot, decodeStore *[]byte) any {
-	y, mo, d := t.Date()
-	h, mi, se := t.Clock()
-	return storeCanonicalTimestampParts(y, int(mo), d, h, mi, se, t.Nanosecond()/1000, withTZ, slot, decodeStore)
 }
 
 func storeCanonicalTimestampParts(
@@ -596,19 +562,21 @@ func parse2Digits(a, b byte) (int, bool) {
 	return int(a-'0')*10 + int(b-'0'), true
 }
 
+func formatUUIDIntoSlot(u [16]byte, slot *boundValueSlot, decodeStore *[]byte) any {
+	start := len(*decodeStore)
+	decoded := appendFormattedUUID(*decodeStore, u)
+	*decodeStore = decoded
+	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
+	return &slot.text
+}
+
 // bindBinaryUUID decodes PostgreSQL's 16-byte binary UUID into canonical
 // lowercase hyphenated "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx".
 func bindBinaryUUID(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
 	if len(raw) != 16 {
 		return nil, badBinary("uuid", len(raw), 16)
 	}
-	var u [16]byte
-	copy(u[:], raw)
-	start := len(*decodeStore)
-	decoded := appendFormattedUUID(*decodeStore, u)
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return formatUUIDIntoSlot([16]byte(raw), slot, decodeStore), nil
 }
 
 // bindTextUUID validates a PostgreSQL text UUID (hyphenated, compact 32-hex,
@@ -623,11 +591,7 @@ func bindTextUUID(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, e
 		slot.text = byteview.String(raw)
 		return &slot.text, nil
 	}
-	start := len(*decodeStore)
-	decoded := appendFormattedUUID(*decodeStore, u)
-	*decodeStore = decoded
-	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
-	return &slot.text, nil
+	return formatUUIDIntoSlot(u, slot, decodeStore), nil
 }
 
 // bindBinaryBytea encodes arbitrary raw bytes into PostgreSQL hex bytea string
