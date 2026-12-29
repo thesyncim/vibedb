@@ -107,6 +107,83 @@ func admitGlobalIndexTargets(
 	return distribution.RouteTargeted, nil
 }
 
+func emptyGlobalIndexExecution(
+	bound *BoundPlan,
+	shardsFanned int,
+	routeKind distribution.RouteKind,
+) (globalIndexExecution, error) {
+	if bound.emptyReason != "" {
+		return globalIndexExecution{}, &PlanError{
+			Table: bound.table, Reason: bound.emptyReason,
+			cause: ErrDistributedPlanUnsupported,
+		}
+	}
+	result := &Result{Kind: shardservice.ResponseRows}
+	if len(bound.aggregates) != 0 {
+		pl := &plan{
+			aggregates: bound.aggregates, extremeOrders: bound.extremeOrders,
+			groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
+		}
+		result = pl.emptyAggregateResult()
+	}
+	return globalIndexExecution{result: result, shardsFanned: shardsFanned, routeKind: routeKind}, nil
+}
+
+func (e *Executor) prepareGlobalIndexBaseCalls(
+	bound *BoundPlan,
+	q *Query,
+	response *shardservice.ShardResponse,
+	profile Profile,
+	staleCut hlc.Timestamp,
+) ([]shardCall, []distribution.Target, distribution.RouteKind, error) {
+	baseCalls, targets, err := globalIndexBaseCalls(bound.globalIndex.program, response, q, profile)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if !staleCut.IsEmpty() {
+		for i := range baseCalls {
+			baseCalls[i].req.ReadCut = staleCut
+			baseCalls[i].req.ReadAsOf = q.ReadAsOf
+		}
+	}
+	baseKind, err := admitGlobalIndexTargets(len(baseCalls), bound.manifest.ShardCount(), profile)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if len(baseCalls) > 1 && len(bound.groupKeys) != 0 {
+		for i := range baseCalls {
+			baseCalls[i].req.PartialAggregate = true
+		}
+	}
+	if len(baseCalls) > 1 && bound.multiReason != "" {
+		return nil, nil, 0, &PlanError{
+			Table: bound.table, Reason: bound.multiReason,
+			cause: ErrDistributedPlanUnsupported,
+		}
+	}
+	return baseCalls, targets, baseKind, nil
+}
+
+func (e *Executor) runGlobalIndexBaseCalls(
+	ctx context.Context,
+	bound *BoundPlan,
+	baseCalls []shardCall,
+	profile Profile,
+	staleCut hlc.Timestamp,
+) (*Result, error) {
+	if len(baseCalls) == 1 {
+		return e.single(ctx, baseCalls[0], profile)
+	}
+	basePlan := &plan{
+		calls: baseCalls, order: bound.order, limit: bound.limit,
+		offset: bound.offset, hasLimit: bound.hasLimit,
+		aggregates: bound.aggregates, extremeOrders: bound.extremeOrders,
+		groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
+		readCut: staleCut,
+	}
+	return e.fanout(ctx, basePlan, profile)
+}
+
 // queryGlobalIndex executes a dynamic two-level read cut. It fences and probes
 // the independently sharded index first, groups decoded locators by base owner,
 // then acquires only those base scopes under the same identity. A conflict
@@ -130,18 +207,7 @@ func (e *Executor) queryGlobalIndex(
 		}
 	}
 	if bound.globalEmpty {
-		if bound.emptyReason != "" {
-			return globalIndexExecution{}, &PlanError{
-				Table: bound.table, Reason: bound.emptyReason,
-				cause: ErrDistributedPlanUnsupported,
-			}
-		}
-		plan := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
-			aggHeaders: bound.aggHeaders}
-		if len(bound.aggregates) != 0 {
-			return globalIndexExecution{result: plan.emptyAggregateResult()}, nil
-		}
-		return globalIndexExecution{result: &Result{Kind: shardservice.ResponseRows}}, nil
+		return emptyGlobalIndexExecution(bound, 0, 0)
 	}
 	if bound.globalIndex == nil {
 		return globalIndexExecution{}, &PlanError{
@@ -177,7 +243,25 @@ func (e *Executor) queryGlobalIndex(
 		return globalIndexExecution{}, err
 	}
 	if _, native := e.client.(*ReplicatedSQLTransport); native {
-		return e.queryGlobalIndexReplicated(ctx, q, bound, profile, indexCalls, indexKind, staleCut)
+		response, lookupErr := e.globalIndexRoundTrip(ctx, indexCalls, profile)
+		if lookupErr != nil {
+			return globalIndexExecution{}, lookupErr
+		}
+		baseCalls, targets, baseKind, prepErr := e.prepareGlobalIndexBaseCalls(bound, q, response, profile, staleCut)
+		if prepErr != nil {
+			return globalIndexExecution{}, prepErr
+		}
+		if len(baseCalls) == 0 {
+			return emptyGlobalIndexExecution(bound, len(indexCalls), indexKind)
+		}
+		result, queryErr := e.runGlobalIndexBaseCalls(ctx, bound, baseCalls, profile, staleCut)
+		if queryErr != nil {
+			return globalIndexExecution{}, queryErr
+		}
+		return globalIndexExecution{
+			result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
+			routeKind: baseKind, candidateRows: len(response.Records),
+		}, nil
 	}
 	for attempt := 0; ; attempt++ {
 		id, err := newTransactionID(cryptorand.Reader)
@@ -205,59 +289,16 @@ func (e *Executor) queryGlobalIndex(
 			releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id)
 			return globalIndexExecution{}, globalIndexReadError(lookupErr, releaseErr)
 		}
-		baseCalls, targets, locatorErr := globalIndexBaseCalls(
-			bound.globalIndex.program, response, q, profile,
-		)
-		if locatorErr != nil {
+		baseCalls, targets, baseKind, prepErr := e.prepareGlobalIndexBaseCalls(bound, q, response, profile, staleCut)
+		if prepErr != nil {
 			releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id)
-			return globalIndexExecution{}, globalIndexReadError(locatorErr, releaseErr)
-		}
-		if !staleCut.IsEmpty() {
-			for i := range baseCalls {
-				baseCalls[i].req.ReadCut = staleCut
-				baseCalls[i].req.ReadAsOf = q.ReadAsOf
-			}
-		}
-		baseKind, admissionErr := admitGlobalIndexTargets(
-			len(baseCalls), bound.manifest.ShardCount(), profile,
-		)
-		if admissionErr != nil {
-			releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id)
-			return globalIndexExecution{}, globalIndexReadError(admissionErr, releaseErr)
-		}
-		if len(baseCalls) > 1 && len(bound.groupKeys) != 0 {
-			for i := range baseCalls {
-				baseCalls[i].req.PartialAggregate = true
-			}
-		}
-		if len(baseCalls) > 1 && bound.multiReason != "" {
-			releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id)
-			return globalIndexExecution{}, globalIndexReadError(&PlanError{
-				Table: bound.table, Reason: bound.multiReason,
-				cause: ErrDistributedPlanUnsupported,
-			}, releaseErr)
+			return globalIndexExecution{}, globalIndexReadError(prepErr, releaseErr)
 		}
 		if len(baseCalls) == 0 {
-			releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id)
-			if releaseErr != nil {
+			if releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id); releaseErr != nil {
 				return globalIndexExecution{}, releaseErr
 			}
-			if bound.emptyReason != "" {
-				return globalIndexExecution{}, &PlanError{
-					Table: bound.table, Reason: bound.emptyReason,
-					cause: ErrDistributedPlanUnsupported,
-				}
-			}
-			plan := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
-				aggHeaders: bound.aggHeaders}
-			result := &Result{Kind: shardservice.ResponseRows}
-			if len(bound.aggregates) != 0 {
-				result = plan.emptyAggregateResult()
-			}
-			return globalIndexExecution{
-				result: result, shardsFanned: len(indexCalls), routeKind: indexKind,
-				candidateRows: 0,
-			}, nil
+			return emptyGlobalIndexExecution(bound, len(indexCalls), indexKind)
 		}
 
 		if err := e.acquireReadFencesOnce(ctx, baseCalls, profile, id); err != nil {
@@ -273,18 +314,7 @@ func (e *Executor) queryGlobalIndex(
 		for i := range baseCalls {
 			baseCalls[i].req.ReadFenceID = id
 		}
-		basePlan := &plan{
-			calls: baseCalls, order: bound.order, limit: bound.limit,
-			offset: bound.offset, hasLimit: bound.hasLimit,
-			aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
-		}
-		var result *Result
-		var queryErr error
-		if len(baseCalls) == 1 {
-			result, queryErr = e.single(ctx, baseCalls[0], profile)
-		} else {
-			result, queryErr = e.fanout(ctx, basePlan, profile)
-		}
+		result, queryErr := e.runGlobalIndexBaseCalls(ctx, bound, baseCalls, profile, hlc.Timestamp{})
 		allCalls := make([]shardCall, 0, len(baseCalls)+len(indexCalls))
 		allCalls = append(allCalls, baseCalls...)
 		allCalls = append(allCalls, indexCalls...)
@@ -297,92 +327,6 @@ func (e *Executor) queryGlobalIndex(
 			routeKind: baseKind, candidateRows: len(response.Records),
 		}, nil
 	}
-}
-
-// queryGlobalIndexReplicated runs the two-level global-index lookup path over
-// RF3 ReplicatedSQLTransport. Each index and base group executes against its
-// quorum-fenced ReadIndex cut (or the shared ReadStale cut) without legacy
-// transaction read fences.
-func (e *Executor) queryGlobalIndexReplicated(
-	ctx context.Context,
-	q *Query,
-	bound *BoundPlan,
-	profile Profile,
-	indexCalls []shardCall,
-	indexKind distribution.RouteKind,
-	staleCut hlc.Timestamp,
-) (globalIndexExecution, error) {
-	response, lookupErr := e.globalIndexRoundTrip(ctx, indexCalls, profile)
-	if lookupErr != nil {
-		return globalIndexExecution{}, lookupErr
-	}
-	baseCalls, targets, locatorErr := globalIndexBaseCalls(
-		bound.globalIndex.program, response, q, profile,
-	)
-	if locatorErr != nil {
-		return globalIndexExecution{}, locatorErr
-	}
-	if !staleCut.IsEmpty() {
-		for i := range baseCalls {
-			baseCalls[i].req.ReadCut = staleCut
-			baseCalls[i].req.ReadAsOf = q.ReadAsOf
-		}
-	}
-	baseKind, admissionErr := admitGlobalIndexTargets(
-		len(baseCalls), bound.manifest.ShardCount(), profile,
-	)
-	if admissionErr != nil {
-		return globalIndexExecution{}, admissionErr
-	}
-	if len(baseCalls) > 1 && len(bound.groupKeys) != 0 {
-		for i := range baseCalls {
-			baseCalls[i].req.PartialAggregate = true
-		}
-	}
-	if len(baseCalls) > 1 && bound.multiReason != "" {
-		return globalIndexExecution{}, &PlanError{
-			Table: bound.table, Reason: bound.multiReason,
-			cause: ErrDistributedPlanUnsupported,
-		}
-	}
-	if len(baseCalls) == 0 {
-		if bound.emptyReason != "" {
-			return globalIndexExecution{}, &PlanError{
-				Table: bound.table, Reason: bound.emptyReason,
-				cause: ErrDistributedPlanUnsupported,
-			}
-		}
-		pl := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
-			aggHeaders: bound.aggHeaders}
-		result := &Result{Kind: shardservice.ResponseRows}
-		if len(bound.aggregates) != 0 {
-			result = pl.emptyAggregateResult()
-		}
-		return globalIndexExecution{
-			result: result, shardsFanned: len(indexCalls), routeKind: indexKind,
-			candidateRows: 0,
-		}, nil
-	}
-	basePlan := &plan{
-		calls: baseCalls, order: bound.order, limit: bound.limit,
-		offset: bound.offset, hasLimit: bound.hasLimit,
-		aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
-		readCut: staleCut,
-	}
-	var result *Result
-	var queryErr error
-	if len(baseCalls) == 1 {
-		result, queryErr = e.single(ctx, baseCalls[0], profile)
-	} else {
-		result, queryErr = e.fanout(ctx, basePlan, profile)
-	}
-	if queryErr != nil {
-		return globalIndexExecution{}, queryErr
-	}
-	return globalIndexExecution{
-		result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
-		routeKind: baseKind, candidateRows: len(response.Records),
-	}, nil
 }
 
 // globalIndexReadError preserves retry classification only when every held

@@ -29,254 +29,244 @@ func (authority *ReplicatedCatalogAuthority) putEnrollmentIntentWithMove(ctx con
 	if authority == nil || authority.session == nil || ctx == nil || !intent.Valid() {
 		return ErrInvalidScalingMetadata
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	key := enrollmentIntentKey(intent.IntentID)
-	current, err := authority.readRaw(ctx, key, maxEnrollmentRecordBytes)
-	if err != nil {
-		return err
-	}
-	var prior GroupEnrollmentIntent
-	if current.Found {
-		prior, err = openEnrollmentIntentRecord(current.Value, intent.IntentID)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		key := enrollmentIntentKey(intent.IntentID)
+		current, err := authority.readRaw(ctx, key, maxEnrollmentRecordBytes)
 		if err != nil {
 			return err
 		}
-		if move != nil && prior.Revision >= intent.Revision &&
-			(prior.State == EnrollmentMoving || prior.State == EnrollmentComplete) &&
-			prior.MoveOperationID == move.ID && prior.Digest() == intent.Digest() &&
-			prior.Proof != nil && intent.Proof != nil && *prior.Proof == *intent.Proof &&
-			prior.Receipt != nil && intent.Receipt != nil && *prior.Receipt == *intent.Receipt {
-			return authority.validateAdmittedEnrollmentMove(ctx, *move)
-		}
-		if revisionRetryMatches(expectedRevision, intent.Revision) {
-			// A create retry may carry the caller's pre-admission zero head
-			// witness.  The first attempt normalized that field from the
-			// authoritative catalog row before committing the reservation.  Treat
-			// only this exact immutable retry as idempotent; a nonzero mismatch
-			// remains an identity error below.
-			retryIntent := intent
-			if retryIntent.ExpectedCatalogHeadDigest == (replication.Digest{}) {
-				retryIntent.ExpectedCatalogHeadDigest = prior.ExpectedCatalogHeadDigest
+		var prior GroupEnrollmentIntent
+		if current.Found {
+			prior, err = openEnrollmentIntentRecord(current.Value, intent.IntentID)
+			if err != nil {
+				return err
 			}
-			if bytes.Equal(current.Value, mustAppendEnrollmentIntent(retryIntent)) {
-				return nil
+			if move != nil && prior.Revision >= intent.Revision &&
+				(prior.State == EnrollmentMoving || prior.State == EnrollmentComplete) &&
+				prior.MoveOperationID == move.ID && prior.Digest() == intent.Digest() &&
+				prior.Proof != nil && intent.Proof != nil && *prior.Proof == *intent.Proof &&
+				prior.Receipt != nil && intent.Receipt != nil && *prior.Receipt == *intent.Receipt {
+				return authority.validateAdmittedEnrollmentMove(ctx, *move)
 			}
-		}
-		if prior.ExpectedCatalogHeadDigest != intent.ExpectedCatalogHeadDigest {
-			return ErrScalingIdentity
-		}
-		if expectedRevision != prior.Revision || intent.Revision != prior.Revision+1 {
-			return ErrScalingRevision
-		}
-		if prior.State >= EnrollmentComplete {
-			return ErrScalingState
-		}
-		if prior.State == EnrollmentCancelled {
-			return ErrScalingState
-		}
-		if intent.State != prior.State && !prior.State.Allows(intent.State) {
-			return ErrScalingState
-		}
-		if prior.State == EnrollmentReserved && prior.PreparationClaim != ([32]byte{}) {
-			if intent.State == EnrollmentCancelled {
-				// The generic writer must enforce the same cancellation fence as
-				// CancelEnrollmentIntent: a claimed reservation may already have
-				// created a physical artifact whose proof has not been recorded.
-				return ErrScalingState
+			if revisionRetryMatches(expectedRevision, intent.Revision) {
+				// A create retry may carry the caller's pre-admission zero head
+				// witness.  The first attempt normalized that field from the
+				// authoritative catalog row before committing the reservation.  Treat
+				// only this exact immutable retry as idempotent; a nonzero mismatch
+				// remains an identity error below.
+				retryIntent := intent
+				if retryIntent.ExpectedCatalogHeadDigest == (replication.Digest{}) {
+					retryIntent.ExpectedCatalogHeadDigest = prior.ExpectedCatalogHeadDigest
+				}
+				if bytes.Equal(current.Value, mustAppendEnrollmentIntent(retryIntent)) {
+					return nil
+				}
 			}
-			if intent.State == EnrollmentReserved && intent.PreparationClaim != prior.PreparationClaim {
+			if prior.ExpectedCatalogHeadDigest != intent.ExpectedCatalogHeadDigest {
 				return ErrScalingIdentity
 			}
-			if intent.State == EnrollmentPrepared && intent.PreparationClaim != ([32]byte{}) {
+			if expectedRevision != prior.Revision || intent.Revision != prior.Revision+1 {
+				return ErrScalingRevision
+			}
+			if prior.State >= EnrollmentComplete {
 				return ErrScalingState
 			}
-		} else if prior.State == EnrollmentReserved && intent.State == EnrollmentPrepared {
-			// Prepared may only be published after a durable claim.  This closes
-			// the cancellation window between an external Prepare side effect and
-			// its metadata CAS. The claim is consumed by this edge; later states
-			// use the persisted proof and certified receipt as their authority.
-			return ErrScalingState
+			if prior.State == EnrollmentCancelled {
+				return ErrScalingState
+			}
+			if intent.State != prior.State && !prior.State.Allows(intent.State) {
+				return ErrScalingState
+			}
+			if prior.State == EnrollmentReserved && prior.PreparationClaim != ([32]byte{}) {
+				if intent.State == EnrollmentCancelled {
+					// The generic writer must enforce the same cancellation fence as
+					// CancelEnrollmentIntent: a claimed reservation may already have
+					// created a physical artifact whose proof has not been recorded.
+					return ErrScalingState
+				}
+				if intent.State == EnrollmentReserved && intent.PreparationClaim != prior.PreparationClaim {
+					return ErrScalingIdentity
+				}
+				if intent.State == EnrollmentPrepared && intent.PreparationClaim != ([32]byte{}) {
+					return ErrScalingState
+				}
+			} else if prior.State == EnrollmentReserved && intent.State == EnrollmentPrepared {
+				// Prepared may only be published after a durable claim.  This closes
+				// the cancellation window between an external Prepare side effect and
+				// its metadata CAS. The claim is consumed by this edge; later states
+				// use the persisted proof and certified receipt as their authority.
+				return ErrScalingState
+			}
+			if prior.State == EnrollmentPrepared && intent.State == EnrollmentEnrolled && !allowReceipt {
+				return ErrScalingState
+			}
+			if prior.Digest() != intent.Digest() {
+				return ErrScalingIdentity
+			}
+			if prior.Proof != nil && intent.Proof != nil && *prior.Proof != *intent.Proof {
+				return ErrScalingIdentity
+			}
+			if prior.Receipt != nil && intent.Receipt != nil && *prior.Receipt != *intent.Receipt {
+				return ErrScalingIdentity
+			}
+			if prior.Receipt != nil && intent.Receipt == nil {
+				return ErrScalingIdentity
+			}
+			if prior.MoveOperationID != ([32]byte{}) && prior.MoveOperationID != intent.MoveOperationID {
+				return ErrScalingIdentity
+			}
+		} else if expectedRevision != 0 || intent.Revision != 1 || intent.State != EnrollmentReserved ||
+			intent.PreparationClaim != ([32]byte{}) {
+			return ErrScalingRevision
 		}
-		if prior.State == EnrollmentPrepared && intent.State == EnrollmentEnrolled && !allowReceipt {
-			return ErrScalingState
+		var moveMutations []NativeMutation
+		if move != nil {
+			if !current.Found || prior.State != EnrollmentEnrolled {
+				return ErrScalingState
+			}
+			cut, cutErr := authority.readCatalogCut(ctx)
+			if cutErr != nil || !enrollmentReceiptMatchesCatalog(prior, cut) || cut.snapshot.Generation() != move.CatalogGeneration {
+				return errors.Join(cutErr, ErrReplicatedCatalogConflict)
+			}
+			moveMutations, err = authority.prepareOperationAdmission(ctx, []ReplicatedOperationRecord{*move}, expectedOperations, true)
+			if err != nil {
+				return err
+			}
+			moveMutations = append(moveMutations,
+				NativeMutation{Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadKey,
+					Value: cut.head, ExpectedValueLength: uint64(len(cut.head)), ExpectedValueDigest: scalingDigest(cut.head)},
+				NativeMutation{Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadWitnessKey,
+					Value: cut.witness, ExpectedValueLength: uint64(len(cut.witness)), ExpectedValueDigest: scalingDigest(cut.witness)},
+			)
 		}
-		if prior.Digest() != intent.Digest() {
-			return ErrScalingIdentity
-		}
-		if prior.Proof != nil && intent.Proof != nil && *prior.Proof != *intent.Proof {
-			return ErrScalingIdentity
-		}
-		if prior.Receipt != nil && intent.Receipt != nil && *prior.Receipt != *intent.Receipt {
-			return ErrScalingIdentity
-		}
-		if prior.Receipt != nil && intent.Receipt == nil {
-			return ErrScalingIdentity
-		}
-		if prior.MoveOperationID != ([32]byte{}) && prior.MoveOperationID != intent.MoveOperationID {
-			return ErrScalingIdentity
-		}
-	} else if expectedRevision != 0 || intent.Revision != 1 || intent.State != EnrollmentReserved ||
-		intent.PreparationClaim != ([32]byte{}) {
-		return ErrScalingRevision
-	}
-	var moveMutations []NativeMutation
-	if move != nil {
-		if !current.Found || prior.State != EnrollmentEnrolled {
-			return ErrScalingState
-		}
-		cut, cutErr := authority.readCatalogCut(ctx)
-		if cutErr != nil || !enrollmentReceiptMatchesCatalog(prior, cut) || cut.snapshot.Generation() != move.CatalogGeneration {
-			return errors.Join(cutErr, ErrReplicatedCatalogConflict)
-		}
-		moveMutations, err = authority.prepareOperationAdmission(ctx, []ReplicatedOperationRecord{*move}, expectedOperations, true)
+		parentMutations, err := authority.enrollmentParentMutations(ctx, intent, prior, current.Found)
 		if err != nil {
 			return err
 		}
-		moveMutations = append(moveMutations,
-			NativeMutation{Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadKey,
-				Value: cut.head, ExpectedValueLength: uint64(len(cut.head)), ExpectedValueDigest: scalingDigest(cut.head)},
-			NativeMutation{Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadWitnessKey,
-				Value: cut.witness, ExpectedValueLength: uint64(len(cut.witness)), ExpectedValueDigest: scalingDigest(cut.witness)},
+		var enrollmentBaseHead, enrollmentBaseWitness ReplicatedPointResult
+		if !current.Found {
+			headResult, headErr := authority.readRaw(ctx, replicatedCatalogHeadKey, maxReplicatedCatalogBytes)
+			if headErr != nil || !headResult.Found {
+				return errors.Join(headErr, ErrReplicatedCatalogConflict)
+			}
+			enrollmentBaseHead = headResult
+			witnessResult, witnessErr := authority.readRaw(ctx, replicatedCatalogHeadWitnessKey, maxReplicatedCatalogBytes)
+			if witnessErr != nil || !witnessResult.Found {
+				return errors.Join(witnessErr, ErrReplicatedCatalogConflict)
+			}
+			enrollmentBaseWitness = witnessResult
+			headDigest := scalingDigest(headResult.Value)
+			if intent.ExpectedCatalogHeadDigest == (replication.Digest{}) {
+				intent.ExpectedCatalogHeadDigest = headDigest
+			} else if headDigest != intent.ExpectedCatalogHeadDigest {
+				return ErrReplicatedCatalogConflict
+			}
+			headPayload, headErr := openTypedControlPlaneDocument(headResult.Value, replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes)
+			if headErr != nil {
+				return headErr
+			}
+			headSnapshot, headErr := OpenSnapshotDocument(headPayload)
+			if headErr != nil || headSnapshot.Generation() != intent.CatalogGeneration ||
+				validateReplicatedCatalogHeadWitness(witnessResult.Value, headSnapshot.Generation(), headResult.Value) != nil {
+				return errors.Join(headErr, ErrReplicatedCatalogConflict)
+			}
+		}
+		// Reservation must observe an exact Active target revision. The active
+		// enrollment directory is also the durable per-distribution transition
+		// owner: a sibling group queues until the current owner reaches Complete.
+		// Once a reservation has reached Prepared/Enrolled, the target may legitimately
+		// enter Draining while the existing saga finishes; it is still fenced by a
+		// compare-put of the observed target row below and can never be reused for
+		// a new group transition.
+		targetKey := scalingNodeKey(intent.Target.Node, intent.Target.NodeIncarnation)
+		targetResult, err := authority.readRaw(ctx, targetKey, maxScalingNodeRecordBytes)
+		if err != nil || !targetResult.Found {
+			return errors.Join(err, ErrScalingIdentity)
+		}
+		target, err := openScalingNodeRecord(targetResult.Value, intent.Target.Node, intent.Target.NodeIncarnation)
+		if err != nil {
+			return errors.Join(err, ErrScalingIdentity)
+		}
+		if !current.Found {
+			if target.Lifecycle != NodeActive || !target.PlacementEligible() || target.Revision != intent.TargetNodeRevision {
+				return ErrScalingIdentity
+			}
+		} else if target.Lifecycle != NodeActive && target.Lifecycle != NodeDraining {
+			return ErrScalingIdentity
+		}
+		directoryResult, err := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
+		if err != nil {
+			return err
+		}
+		var entries []scalingIDDirectoryEntry
+		if directoryResult.Found {
+			entries, err = openScalingIDDirectory(directoryResult.Value, enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents)
+			if err != nil {
+				return err
+			}
+		}
+		if !current.Found {
+			for _, entry := range entries {
+				var id [32]byte
+				copy(id[:], entry.ID)
+				existing, readErr := authority.readEnrollmentDirectoryEntry(ctx, id, entry)
+				if readErr != nil {
+					return readErr
+				}
+				if existing.Distribution == intent.Distribution && existing.State < EnrollmentComplete &&
+					existing.State != EnrollmentCancelled {
+					return ErrScalingState
+				}
+			}
+		}
+		recordBytes, err := appendEnrollmentIntentRecord(nil, intent)
+		if err != nil {
+			return err
+		}
+		recordDigest := scalingDigest(recordBytes)
+		var historyMutations []NativeMutation
+		if intent.State >= EnrollmentComplete {
+			removeScalingDirectoryEntry(&entries, intent.IntentID)
+			historyMutations, err = authority.enrollmentHistoryMutations(ctx, intent, recordDigest,
+				authority.session.bundle.maxMutations-3-len(parentMutations))
+			if err != nil {
+				return err
+			}
+		} else {
+			insertScalingDirectoryEntry(&entries, intent.IntentID, intent.Revision, recordDigest)
+		}
+		directoryBytes, err := appendScalingIDDirectory(nil, enrollmentDirectoryDocumentID[:], entries, maxEnrollmentDirectoryBytes)
+		if err != nil {
+			return err
+		}
+		targetMutation := NativeMutation{Kind: replication.MutationPutDigestEqual, Key: targetKey,
+			Value: targetResult.Value, ExpectedValueLength: uint64(len(targetResult.Value)),
+			ExpectedValueDigest: scalingDigest(targetResult.Value)}
+		mutations := make([]NativeMutation, 0, 5)
+		if !current.Found {
+			// The immutable base catalog provenance is admitted only together with
+			// the exact head and witness observed above.  A concurrent publication
+			// therefore cannot leave a Reserved intent claiming a stale descriptor
+			// cut or a head/witness pair from different catalog generations.
+			mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
+				Key: replicatedCatalogHeadKey, Value: enrollmentBaseHead.Value,
+				ExpectedValueLength: uint64(len(enrollmentBaseHead.Value)),
+				ExpectedValueDigest: scalingDigest(enrollmentBaseHead.Value)}, NativeMutation{
+				Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadWitnessKey,
+				Value: enrollmentBaseWitness.Value, ExpectedValueLength: uint64(len(enrollmentBaseWitness.Value)),
+				ExpectedValueDigest: scalingDigest(enrollmentBaseWitness.Value)})
+		}
+		mutations = append(mutations,
+			targetMutation,
+			scalingRecordMutation(current, key, recordBytes),
+			scalingDirectoryMutation(directoryResult, enrollmentDirectoryKey, directoryBytes),
 		)
-	}
-	parentMutations, err := authority.enrollmentParentMutations(ctx, intent, prior, current.Found)
-	if err != nil {
-		return err
-	}
-	var enrollmentBaseHead, enrollmentBaseWitness ReplicatedPointResult
-	if !current.Found {
-		headResult, headErr := authority.readRaw(ctx, replicatedCatalogHeadKey, maxReplicatedCatalogBytes)
-		if headErr != nil || !headResult.Found {
-			return errors.Join(headErr, ErrReplicatedCatalogConflict)
-		}
-		enrollmentBaseHead = headResult
-		witnessResult, witnessErr := authority.readRaw(ctx, replicatedCatalogHeadWitnessKey, maxReplicatedCatalogBytes)
-		if witnessErr != nil || !witnessResult.Found {
-			return errors.Join(witnessErr, ErrReplicatedCatalogConflict)
-		}
-		enrollmentBaseWitness = witnessResult
-		headDigest := scalingDigest(headResult.Value)
-		if intent.ExpectedCatalogHeadDigest == (replication.Digest{}) {
-			intent.ExpectedCatalogHeadDigest = headDigest
-		} else if headDigest != intent.ExpectedCatalogHeadDigest {
-			return ErrReplicatedCatalogConflict
-		}
-		headPayload, headErr := openTypedControlPlaneDocument(headResult.Value, replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes)
-		if headErr != nil {
-			return headErr
-		}
-		headSnapshot, headErr := OpenSnapshotDocument(headPayload)
-		if headErr != nil || headSnapshot.Generation() != intent.CatalogGeneration ||
-			validateReplicatedCatalogHeadWitness(witnessResult.Value, headSnapshot.Generation(), headResult.Value) != nil {
-			return errors.Join(headErr, ErrReplicatedCatalogConflict)
-		}
-	}
-	// Reservation must observe an exact Active target revision. The active
-	// enrollment directory is also the durable per-distribution transition
-	// owner: a sibling group queues until the current owner reaches Complete.
-	// Once a reservation has reached Prepared/Enrolled, the target may legitimately
-	// enter Draining while the existing saga finishes; it is still fenced by a
-	// compare-put of the observed target row below and can never be reused for
-	// a new group transition.
-	targetKey := scalingNodeKey(intent.Target.Node, intent.Target.NodeIncarnation)
-	targetResult, err := authority.readRaw(ctx, targetKey, maxScalingNodeRecordBytes)
-	if err != nil || !targetResult.Found {
-		return errors.Join(err, ErrScalingIdentity)
-	}
-	target, err := openScalingNodeRecord(targetResult.Value, intent.Target.Node, intent.Target.NodeIncarnation)
-	if err != nil {
-		return errors.Join(err, ErrScalingIdentity)
-	}
-	if !current.Found {
-		if target.Lifecycle != NodeActive || !target.PlacementEligible() || target.Revision != intent.TargetNodeRevision {
-			return ErrScalingIdentity
-		}
-	} else if target.Lifecycle != NodeActive && target.Lifecycle != NodeDraining {
-		return ErrScalingIdentity
-	}
-	directoryResult, err := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
-	if err != nil {
-		return err
-	}
-	var entries []scalingIDDirectoryEntry
-	if directoryResult.Found {
-		entries, err = openScalingIDDirectory(directoryResult.Value, enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents)
-		if err != nil {
-			return err
-		}
-	}
-	if !current.Found {
-		for _, entry := range entries {
-			var id [32]byte
-			copy(id[:], entry.ID)
-			existing, readErr := authority.readEnrollmentDirectoryEntry(ctx, id, entry)
-			if readErr != nil {
-				return readErr
-			}
-			if existing.Distribution == intent.Distribution && existing.State < EnrollmentComplete &&
-				existing.State != EnrollmentCancelled {
-				return ErrScalingState
-			}
-		}
-	}
-	recordBytes, err := appendEnrollmentIntentRecord(nil, intent)
-	if err != nil {
-		return err
-	}
-	recordDigest := scalingDigest(recordBytes)
-	var historyMutations []NativeMutation
-	if intent.State >= EnrollmentComplete {
-		removeScalingDirectoryEntry(&entries, intent.IntentID)
-		historyMutations, err = authority.enrollmentHistoryMutations(ctx, intent, recordDigest,
-			authority.session.bundle.maxMutations-3-len(parentMutations))
-		if err != nil {
-			return err
-		}
-	} else {
-		insertScalingDirectoryEntry(&entries, intent.IntentID, intent.Revision, recordDigest)
-	}
-	directoryBytes, err := appendScalingIDDirectory(nil, enrollmentDirectoryDocumentID[:], entries, maxEnrollmentDirectoryBytes)
-	if err != nil {
-		return err
-	}
-	targetMutation := NativeMutation{Kind: replication.MutationPutDigestEqual, Key: targetKey,
-		Value: targetResult.Value, ExpectedValueLength: uint64(len(targetResult.Value)),
-		ExpectedValueDigest: scalingDigest(targetResult.Value)}
-	mutations := make([]NativeMutation, 0, 5)
-	if !current.Found {
-		// The immutable base catalog provenance is admitted only together with
-		// the exact head and witness observed above.  A concurrent publication
-		// therefore cannot leave a Reserved intent claiming a stale descriptor
-		// cut or a head/witness pair from different catalog generations.
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadKey, Value: enrollmentBaseHead.Value,
-			ExpectedValueLength: uint64(len(enrollmentBaseHead.Value)),
-			ExpectedValueDigest: scalingDigest(enrollmentBaseHead.Value)}, NativeMutation{
-			Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadWitnessKey,
-			Value: enrollmentBaseWitness.Value, ExpectedValueLength: uint64(len(enrollmentBaseWitness.Value)),
-			ExpectedValueDigest: scalingDigest(enrollmentBaseWitness.Value)})
-	}
-	mutations = append(mutations,
-		targetMutation,
-		scalingRecordMutation(current, key, recordBytes),
-		scalingDirectoryMutation(directoryResult, enrollmentDirectoryKey, directoryBytes),
-	)
-	mutations = append(mutations, parentMutations...)
-	mutations = append(mutations, historyMutations...)
-	mutations = append(mutations, moveMutations...)
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	return scalingMutationError(result, err, authority.session)
+		mutations = append(mutations, parentMutations...)
+		mutations = append(mutations, historyMutations...)
+		mutations = append(mutations, moveMutations...)
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(result, err, authority.session)
+	})
 }
 
 // enrollmentParentMutations keeps operator progress at the same durable
@@ -867,9 +857,7 @@ func insertScalingDirectoryEntry(entries *[]scalingIDDirectoryEntry, id [32]byte
 		values[position].Digest = bytes.Clone(digest[:])
 		return
 	}
-	values = append(values, scalingIDDirectoryEntry{})
-	copy(values[position+1:], values[position:])
-	values[position] = scalingIDDirectoryEntry{ID: bytes.Clone(id[:]), Revision: revision, Digest: bytes.Clone(digest[:])}
+	values = slices.Insert(values, position, scalingIDDirectoryEntry{ID: bytes.Clone(id[:]), Revision: revision, Digest: bytes.Clone(digest[:])})
 	*entries = values
 }
 
@@ -879,8 +867,7 @@ func removeScalingDirectoryEntry(entries *[]scalingIDDirectoryEntry, id [32]byte
 	if !found {
 		return
 	}
-	copy(values[position:], values[position+1:])
-	*entries = values[:len(values)-1]
+	*entries = slices.Delete(values, position, position+1)
 }
 
 // terminalHistoryEntry adds one terminal row to a bounded, lexicographically
@@ -892,20 +879,10 @@ func terminalHistoryEntry(entries *[]scalingIDDirectoryEntry, id [32]byte, revis
 		return scalingIDDirectoryEntry{}, false
 	}
 	values := *entries
-	// A retry or a terminal update for an already retained ID must update the
-	// existing entry in place.  In particular, never choose the just-finished
-	// record as the eviction victim: doing so leaves the caller trying to
-	// compare/delete a digest that was only written by the same terminal CAS.
 	position, found := searchScalingDirectoryEntry(values, id)
-	if found {
-		values[position].Revision = revision
-		values[position].Digest = bytes.Clone(digest[:])
-		*entries = values
-		return scalingIDDirectoryEntry{}, false
-	}
 	var evicted scalingIDDirectoryEntry
 	var evictedFound bool
-	if len(values) >= maximum {
+	if !found && len(values) >= maximum {
 		// Remove the opposite end from the insertion point.  This preserves the
 		// new terminal record even when its ID sorts before every retained row.
 		if position == 0 {
@@ -914,14 +891,11 @@ func terminalHistoryEntry(entries *[]scalingIDDirectoryEntry, id [32]byte, revis
 		} else {
 			evicted = values[0]
 			values = values[1:]
-			position--
 		}
 		evictedFound = true
+		*entries = values
 	}
-	values = append(values, scalingIDDirectoryEntry{})
-	copy(values[position+1:], values[position:])
-	values[position] = scalingIDDirectoryEntry{ID: bytes.Clone(id[:]), Revision: revision, Digest: bytes.Clone(digest[:])}
-	*entries = values
+	insertScalingDirectoryEntry(entries, id, revision, digest)
 	return evicted, evictedFound
 }
 

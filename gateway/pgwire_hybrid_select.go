@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -318,14 +317,8 @@ func (p *gatewayHybridSelectStatement) Close() error {
 
 func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
 	s := p.session
-	if s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
-	}
-	if s.distTx != nil && s.distTx.Expired(ctx) {
-		return distributedtxn.ErrTransactionExpired
+	if err := s.checkReady(ctx); err != nil {
+		return err
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
@@ -358,11 +351,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 	}()
 
 	if p.explain && !p.analyze {
-		plan, planErr := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
-		if planErr != nil {
-			return planErr
-		}
-		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+		return s.explainBoundPlan(p.compiled, args, rows)
 	}
 
 	started := time.Now()
@@ -447,29 +436,29 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		_ = release()
 		return runErr
 	}
-	if p.explain && p.analyze {
-		returned := 0
-		for cursor.Next() {
-			returned++
-		}
-		stats := exec.Stats
-		_ = release()
-		plan, planErr := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
-			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
-			Rows:               returned,
-			ActualAccessPath:   "hybrid-temp-cluster-join",
-			Stats:              stats,
-		})
-		if planErr != nil {
-			return planErr
-		}
-		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+	return s.runExplainOrMaterialize(p.compiled, args, p.explain, p.analyze, "hybrid-temp-cluster-join", started, exec, cursor, release, rows)
+}
+
+func (s *postgresSession) withHybridDistTx(ctx context.Context, fn func(dtx *DistributedTxSession, catalogSnap *Snapshot) error) error {
+	if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+		return ErrNoCatalog
 	}
-	if setErr := rows.SetMaterialized(cursor, release); setErr != nil {
-		_ = release()
-		return setErr
+	catalogSnap := s.backend.Executor.catalog.Current()
+	if catalogSnap == nil {
+		return ErrNoCatalog
 	}
-	return nil
+	dtx := s.distTx
+	if dtx == nil {
+		var beginErr error
+		dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
+		if beginErr != nil {
+			return beginErr
+		}
+		defer func() { _ = dtx.Rollback(ctx) }()
+	}
+	token := dtx.txn.EnterStatement()
+	defer endDistributedStatement(ctx, dtx.txn, token)
+	return fn(dtx, catalogSnap)
 }
 
 // buildPermanentTableBatchInto reads only the live projected columns of a
@@ -490,13 +479,6 @@ func (s *postgresSession) buildPermanentTableBatchInto(
 	}
 
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
-		if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
-			return query.TableBatch{}, ErrNoCatalog
-		}
-		catalogSnap := s.backend.Executor.catalog.Current()
-		if catalogSnap == nil {
-			return query.TableBatch{}, ErrNoCatalog
-		}
 		if err := scratch.ensureCols(cols); err != nil {
 			return query.TableBatch{}, err
 		}
@@ -505,45 +487,36 @@ func (s *postgresSession) buildPermanentTableBatchInto(
 		}
 		scratch.arena = scratch.arena[:0]
 		scratch.decoded = scratch.decoded[:0]
-		dtx := s.distTx
-		if dtx == nil {
-			var beginErr error
-			dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
-			if beginErr != nil {
-				return query.TableBatch{}, beginErr
-			}
-			defer func() { _ = dtx.Rollback(ctx) }()
-		}
-		token := dtx.txn.EnterStatement()
-		defer endDistributedStatement(ctx, dtx.txn, token)
 		nrows := 0
-		scanErr := dtx.scanTable(ctx, catalogSnap, tableName, nil, func(_ uint64, _ int, b *tableaccess.RowBatch) error {
-			for i := range b.Len() {
-				doc := b.Doc(i)
-				for c := range cols {
-					raw, ok, err := scratch.pointers[c].GetRawTrusted(doc)
-					if err != nil {
-						return err
+		scanErr := s.withHybridDistTx(ctx, func(dtx *DistributedTxSession, catalogSnap *Snapshot) error {
+			return dtx.scanTable(ctx, catalogSnap, tableName, nil, func(_ uint64, _ int, b *tableaccess.RowBatch) error {
+				for i := range b.Len() {
+					doc := b.Doc(i)
+					for c := range cols {
+						raw, ok, err := scratch.pointers[c].GetRawTrusted(doc)
+						if err != nil {
+							return err
+						}
+						if !ok {
+							scratch.cols[c] = append(scratch.cols[c], query.Cell{})
+							continue
+						}
+						rb := raw.Bytes()
+						if err := admitHybridDocBytes(&totalBytes, budget, len(rb)); err != nil {
+							return err
+						}
+						start := len(scratch.arena)
+						scratch.arena = append(scratch.arena, rb...)
+						cell, parseErr := query.ParseJSONCellInto(scratch.arena[start:len(scratch.arena):len(scratch.arena)], &scratch.decoded)
+						if parseErr != nil {
+							return parseErr
+						}
+						scratch.cols[c] = append(scratch.cols[c], cell)
 					}
-					if !ok {
-						scratch.cols[c] = append(scratch.cols[c], query.Cell{})
-						continue
-					}
-					rb := raw.Bytes()
-					if err := admitHybridDocBytes(&totalBytes, budget, len(rb)); err != nil {
-						return err
-					}
-					start := len(scratch.arena)
-					scratch.arena = append(scratch.arena, rb...)
-					cell, parseErr := query.ParseJSONCellInto(scratch.arena[start:len(scratch.arena):len(scratch.arena)], &scratch.decoded)
-					if parseErr != nil {
-						return parseErr
-					}
-					scratch.cols[c] = append(scratch.cols[c], cell)
+					nrows++
 				}
-				nrows++
-			}
-			return nil
+				return nil
+			})
 		})
 		if scanErr != nil {
 			return query.TableBatch{}, scanErr
@@ -614,35 +587,19 @@ func (s *postgresSession) buildPermanentTableSnapshotInto(ctx context.Context, t
 	}
 
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
-		if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
-			return store.Snapshot{}, scratch, ErrNoCatalog
-		}
-		catalogSnap := s.backend.Executor.catalog.Current()
-		if catalogSnap == nil {
-			return store.Snapshot{}, scratch, ErrNoCatalog
-		}
-		dtx := s.distTx
-		if dtx == nil {
-			var beginErr error
-			dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
-			if beginErr != nil {
-				return store.Snapshot{}, scratch, beginErr
-			}
-			defer func() { _ = dtx.Rollback(ctx) }()
-		}
-		token := dtx.txn.EnterStatement()
-		defer endDistributedStatement(ctx, dtx.txn, token)
-		scanErr := dtx.scanTable(ctx, catalogSnap, tableName, nil, func(_ uint64, _ int, b *tableaccess.RowBatch) error {
-			for i := range b.Len() {
-				doc := b.Doc(i)
-				if err := admitHybridDocBytes(&totalBytes, budget, len(doc)); err != nil {
-					return err
+		scanErr := s.withHybridDistTx(ctx, func(dtx *DistributedTxSession, catalogSnap *Snapshot) error {
+			return dtx.scanTable(ctx, catalogSnap, tableName, nil, func(_ uint64, _ int, b *tableaccess.RowBatch) error {
+				for i := range b.Len() {
+					doc := b.Doc(i)
+					if err := admitHybridDocBytes(&totalBytes, budget, len(doc)); err != nil {
+						return err
+					}
+					if err := builder.Append(b.Key(i), doc); err != nil {
+						return err
+					}
 				}
-				if err := builder.Append(b.Key(i), doc); err != nil {
-					return err
-				}
-			}
-			return nil
+				return nil
+			})
 		})
 		if scanErr != nil {
 			return store.Snapshot{}, scratch, scanErr

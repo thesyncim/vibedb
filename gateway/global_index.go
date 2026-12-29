@@ -710,26 +710,53 @@ func extractGlobalIndexScalars(
 	label string,
 	rawArray *[]byte,
 ) ([]byte, error) {
+	decoded, _, err := extractGlobalIndexScalarsCore(root, pointers, destination, decoded, label, rawArray, false)
+	return decoded, err
+}
+
+func extractGlobalIndexOptionalScalars(
+	root vibejson.Node,
+	pointers []vibejson.CompiledPointer,
+	destination []distribution.Scalar,
+	decoded []byte,
+	label string,
+) ([]byte, bool, error) {
+	return extractGlobalIndexScalarsCore(root, pointers, destination, decoded, label, nil, true)
+}
+
+func extractGlobalIndexScalarsCore(
+	root vibejson.Node,
+	pointers []vibejson.CompiledPointer,
+	destination []distribution.Scalar,
+	decoded []byte,
+	label string,
+	rawArray *[]byte,
+	optional bool,
+) ([]byte, bool, error) {
 	if rawArray != nil {
 		*rawArray = append((*rawArray)[:0], '[')
 	}
 	for i := range pointers {
 		node, found, err := root.PointerCompiled(pointers[i])
 		if err != nil {
-			return decoded, fmt.Errorf("%w: %s path %d: %v", ErrGlobalIndexDocument, label, i, err)
+			return decoded, false, fmt.Errorf("%w: %s path %d: %v", ErrGlobalIndexDocument, label, i, err)
 		}
 		if !found {
-			return decoded, fmt.Errorf("%w: %s path %d is missing", ErrGlobalIndexDocument, label, i)
+			if optional {
+				return decoded, false, nil
+			}
+			return decoded, false, fmt.Errorf("%w: %s path %d is missing", ErrGlobalIndexDocument, label, i)
 		}
 		value := node.Raw()
 		if value.IsNull() {
-			return decoded, fmt.Errorf("%w: %s path %d is null", ErrGlobalIndexDocument, label, i)
+			if optional {
+				return decoded, false, nil
+			}
+			return decoded, false, fmt.Errorf("%w: %s path %d is null", ErrGlobalIndexDocument, label, i)
 		}
-		decoded, err = extractGlobalIndexScalar(
-			value, &destination[i], decoded, label, i,
-		)
+		decoded, err = extractGlobalIndexScalar(value, &destination[i], decoded, label, i)
 		if err != nil {
-			return decoded, err
+			return decoded, false, err
 		}
 		if rawArray != nil {
 			if i != 0 {
@@ -740,35 +767,6 @@ func extractGlobalIndexScalars(
 	}
 	if rawArray != nil {
 		*rawArray = append(*rawArray, ']')
-	}
-	return decoded, nil
-}
-
-func extractGlobalIndexOptionalScalars(
-	root vibejson.Node,
-	pointers []vibejson.CompiledPointer,
-	destination []distribution.Scalar,
-	decoded []byte,
-	label string,
-) ([]byte, bool, error) {
-	for i := range pointers {
-		node, found, err := root.PointerCompiled(pointers[i])
-		if err != nil {
-			return decoded, false, fmt.Errorf("%w: %s path %d: %v", ErrGlobalIndexDocument, label, i, err)
-		}
-		if !found {
-			return decoded, false, nil
-		}
-		value := node.Raw()
-		if value.IsNull() {
-			return decoded, false, nil
-		}
-		decoded, err = extractGlobalIndexScalar(
-			value, &destination[i], decoded, label, i,
-		)
-		if err != nil {
-			return decoded, false, err
-		}
 	}
 	return decoded, true, nil
 }

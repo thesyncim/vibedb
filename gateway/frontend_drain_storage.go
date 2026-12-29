@@ -201,108 +201,101 @@ func (authority *ReplicatedCatalogAuthority) ReserveFrontendDrainCapacity(ctx co
 	if authority == nil || authority.session == nil || ctx == nil || drainID == ([32]byte{}) {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	directory, current, err := authority.readFrontendDrainDirectory(ctx)
-	if err != nil {
-		return err
-	}
-	if _, _, found := findFrontendDrainEntry(directory, drainID); found {
-		return nil
-	}
-	if _, found := findFrontendDrainReservation(directory, drainID); found {
-		return nil
-	}
-	// The scaling-intent guard is the first admission fence, but retain the
-	// same check here for a restart or an authority that is resuming a durable
-	// intent whose reservation has not yet been consumed. This call still runs
-	// before appending the candidate reservation, and the directory digest CAS
-	// below serializes two authorities that race from one stale cut.
-	activeGatewayDrains, err := authority.activeGatewayFrontendDrainIDs(ctx)
-	if err != nil {
-		return err
-	}
-	if activeGatewayDrains != nil && activeGatewayDrains.Has(drainID[:]) {
-		for _, entry := range directory.Drains {
-			entryID, ok := frontendDrainEntryID(entry)
-			if !ok {
-				return ErrReplicatedCatalog
+	return authority.withMutation(ctx, false, func(ctx context.Context) error {
+		directory, current, err := authority.readFrontendDrainDirectory(ctx)
+		if err != nil {
+			return err
+		}
+		if _, _, found := findFrontendDrainEntry(directory, drainID); found {
+			return nil
+		}
+		if _, found := findFrontendDrainReservation(directory, drainID); found {
+			return nil
+		}
+		// The scaling-intent guard is the first admission fence, but retain the
+		// same check here for a restart or an authority that is resuming a durable
+		// intent whose reservation has not yet been consumed. This call still runs
+		// before appending the candidate reservation, and the directory digest CAS
+		// below serializes two authorities that race from one stale cut.
+		activeGatewayDrains, err := authority.activeGatewayFrontendDrainIDs(ctx)
+		if err != nil {
+			return err
+		}
+		if activeGatewayDrains != nil && activeGatewayDrains.Has(drainID[:]) {
+			for _, entry := range directory.Drains {
+				entryID, ok := frontendDrainEntryID(entry)
+				if !ok {
+					return ErrReplicatedCatalog
+				}
+				if entryID != drainID && activeGatewayDrains.Has(entryID[:]) {
+					return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
+				}
 			}
-			if entryID != drainID && activeGatewayDrains.Has(entryID[:]) {
-				return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
+			for _, reservation := range directory.Reservations {
+				if len(reservation.DrainID) != 32 {
+					return ErrReplicatedCatalog
+				}
+				var reservationID [32]byte
+				copy(reservationID[:], reservation.DrainID)
+				if reservationID != drainID && activeGatewayDrains.Has(reservationID[:]) {
+					return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
+				}
 			}
 		}
-		for _, reservation := range directory.Reservations {
-			if len(reservation.DrainID) != 32 {
-				return ErrReplicatedCatalog
+		var compactedID [32]byte
+		var compactedRaw []byte
+		if len(directory.Drains)+len(directory.Reservations) >= maxReplicatedFrontendDrainEntries {
+			for index, entry := range directory.Drains {
+				record, raw, readErr := frontendDrainRecordFromEntry(ctx, authority, entry)
+				if readErr != nil {
+					return readErr
+				}
+				if record.Lifecycle != FrontendDrainRetired {
+					continue
+				}
+				acknowledged, ackErr := authority.retiredFrontendDrainAcknowledged(ctx, record)
+				if ackErr != nil {
+					return ackErr
+				}
+				if !acknowledged {
+					continue
+				}
+				// A compacted child is already terminal. Existing gates retain its
+				// retired denial; fresh/restarted gates have no grant and therefore
+				// deny every envelope. It can never become an admission authority.
+				compactedID, compactedRaw = record.DrainID, raw
+				directory.Drains = slices.Delete(directory.Drains, index, index+1)
+				break
 			}
-			var reservationID [32]byte
-			copy(reservationID[:], reservation.DrainID)
-			if reservationID != drainID && activeGatewayDrains.Has(reservationID[:]) {
-				return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
+			if compactedRaw == nil {
+				return ErrReplicatedCatalogConflict
 			}
 		}
-	}
-	var compactedID [32]byte
-	var compactedRaw []byte
-	if len(directory.Drains)+len(directory.Reservations) >= maxReplicatedFrontendDrainEntries {
-		for index, entry := range directory.Drains {
-			record, raw, readErr := frontendDrainRecordFromEntry(ctx, authority, entry)
-			if readErr != nil {
-				return readErr
-			}
-			if record.Lifecycle != FrontendDrainRetired {
-				continue
-			}
-			acknowledged, ackErr := authority.retiredFrontendDrainAcknowledged(ctx, record)
-			if ackErr != nil {
-				return ackErr
-			}
-			if !acknowledged {
-				continue
-			}
-			// A compacted child is already terminal. Existing gates retain its
-			// retired denial; fresh/restarted gates have no grant and therefore
-			// deny every envelope. It can never become an admission authority.
-			compactedID, compactedRaw = record.DrainID, raw
-			directory.Drains = slices.Delete(directory.Drains, index, index+1)
-			break
-		}
-		if compactedRaw == nil {
+		if directory.Revision == ^uint64(0) {
 			return ErrReplicatedCatalogConflict
 		}
-	}
-	if directory.Revision == ^uint64(0) {
-		return ErrReplicatedCatalogConflict
-	}
-	directory.Reservations = append(directory.Reservations, replicatedFrontendDrainReservation{DrainID: append([]byte(nil), drainID[:]...)})
-	slices.SortFunc(directory.Reservations, func(left, right replicatedFrontendDrainReservation) int {
-		return bytes.Compare(left.DrainID, right.DrainID)
+		directory.Reservations = append(directory.Reservations, replicatedFrontendDrainReservation{DrainID: append([]byte(nil), drainID[:]...)})
+		slices.SortFunc(directory.Reservations, func(left, right replicatedFrontendDrainReservation) int {
+			return bytes.Compare(left.DrainID, right.DrainID)
+		})
+		if directory.Revision == 0 {
+			directory.Revision = 1
+		} else {
+			directory.Revision++
+		}
+		raw, err := appendReplicatedServiceDirectory(nil, directory)
+		if err != nil {
+			return err
+		}
+		mutations := []NativeMutation{scalingDirectoryMutation(current, replicatedServiceDirectoryKey, raw)}
+		if compactedRaw != nil {
+			mutations = append(mutations, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
+				Key: frontendDrainDocumentKey(compactedID), ExpectedValueLength: uint64(len(compactedRaw)),
+				ExpectedValueDigest: scalingDigest(compactedRaw)})
+		}
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(result, err, authority.session)
 	})
-	if directory.Revision == 0 {
-		directory.Revision = 1
-	} else {
-		directory.Revision++
-	}
-	raw, err := appendReplicatedServiceDirectory(nil, directory)
-	if err != nil {
-		return err
-	}
-	mutations := []NativeMutation{scalingDirectoryMutation(current, replicatedServiceDirectoryKey, raw)}
-	if compactedRaw != nil {
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
-			Key: frontendDrainDocumentKey(compactedID), ExpectedValueLength: uint64(len(compactedRaw)),
-			ExpectedValueDigest: scalingDigest(compactedRaw)})
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	return scalingMutationError(result, err, authority.session)
 }
 
 func frontendDrainRecordFromEntry(
@@ -553,123 +546,113 @@ func (authority *ReplicatedCatalogAuthority) PutFrontendDrainRecord(
 		record.Revision == 0 {
 		return ErrScalingState
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	nodeResult, err := authority.readRaw(ctx, scalingNodeKey(record.PhysicalNode, record.PhysicalIncarnation),
-		maxScalingNodeRecordBytes)
-	if err != nil {
-		return err
-	}
-	if !nodeResult.Found {
-		return ErrScalingNodeMissing
-	}
-	node, err := openScalingNodeRecord(nodeResult.Value, record.PhysicalNode, record.PhysicalIncarnation)
-	if err != nil {
-		return err
-	}
-	if node.Lifecycle != NodeActive || !record.ValidForNode(node) ||
-		record.DrainID != NewFrontendDrainID(record.IntentID, NodeReference{NodeID: node.NodeID, Incarnation: node.Incarnation}) {
-		return ErrScalingIdentity
-	}
-	intentResult, err := authority.readRaw(ctx, scalingIntentKey(record.IntentID), maxScalingIntentRecordBytes)
-	if err != nil {
-		return err
-	}
-	if !intentResult.Found {
-		return ErrScalingIntentMissing
-	}
-	intent, err := openScalingIntentRecord(intentResult.Value, record.IntentID)
-	if err != nil {
-		return err
-	}
-	if intent.Request.Kind != ScalingDecommission ||
-		intent.Request.Drain != (NodeReference{NodeID: node.NodeID, Incarnation: node.Incarnation}) ||
-		(intent.State != ScalingReserved && intent.State != ScalingRunning) {
-		return ErrScalingState
-	}
-	directory, directoryResult, err := authority.readFrontendDrainDirectory(ctx)
-	if err != nil {
-		return err
-	}
-	reservationIndex, reserved := findFrontendDrainReservation(directory, record.DrainID)
-	childKey := frontendDrainDocumentKey(record.DrainID)
-	childResult, err := authority.readRaw(ctx, childKey, maxReplicatedServiceDirectoryBytes)
-	if err != nil {
-		return err
-	}
-	childRaw, err := appendReplicatedFrontendDrainDocument(nil, record)
-	if err != nil {
-		return err
-	}
-	if priorEntry, entryIndex, found := findFrontendDrainEntry(directory, record.DrainID); found {
-		if !childResult.Found || scalingDigest(childResult.Value) != replication.Digest(priorEntry.Digest) {
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		nodeResult, err := authority.readRaw(ctx, scalingNodeKey(record.PhysicalNode, record.PhysicalIncarnation),
+			maxScalingNodeRecordBytes)
+		if err != nil {
+			return err
+		}
+		if !nodeResult.Found {
+			return ErrScalingNodeMissing
+		}
+		node, err := openScalingNodeRecord(nodeResult.Value, record.PhysicalNode, record.PhysicalIncarnation)
+		if err != nil {
+			return err
+		}
+		if node.Lifecycle != NodeActive || !record.ValidForNode(node) ||
+			record.DrainID != NewFrontendDrainID(record.IntentID, NodeReference{NodeID: node.NodeID, Incarnation: node.Incarnation}) {
+			return ErrScalingIdentity
+		}
+		intentResult, err := authority.readRaw(ctx, scalingIntentKey(record.IntentID), maxScalingIntentRecordBytes)
+		if err != nil {
+			return err
+		}
+		if !intentResult.Found {
+			return ErrScalingIntentMissing
+		}
+		intent, err := openScalingIntentRecord(intentResult.Value, record.IntentID)
+		if err != nil {
+			return err
+		}
+		if intent.Request.Kind != ScalingDecommission ||
+			intent.Request.Drain != (NodeReference{NodeID: node.NodeID, Incarnation: node.Incarnation}) ||
+			(intent.State != ScalingReserved && intent.State != ScalingRunning) {
+			return ErrScalingState
+		}
+		directory, directoryResult, err := authority.readFrontendDrainDirectory(ctx)
+		if err != nil {
+			return err
+		}
+		reservationIndex, reserved := findFrontendDrainReservation(directory, record.DrainID)
+		childKey := frontendDrainDocumentKey(record.DrainID)
+		childResult, err := authority.readRaw(ctx, childKey, maxReplicatedServiceDirectoryBytes)
+		if err != nil {
+			return err
+		}
+		childRaw, err := appendReplicatedFrontendDrainDocument(nil, record)
+		if err != nil {
+			return err
+		}
+		if priorEntry, entryIndex, found := findFrontendDrainEntry(directory, record.DrainID); found {
+			if !childResult.Found || scalingDigest(childResult.Value) != replication.Digest(priorEntry.Digest) {
+				return ErrReplicatedCatalogConflict
+			}
+			prior, openErr := openReplicatedFrontendDrainDocument(childResult.Value)
+			if openErr != nil {
+				return openErr
+			}
+			if bytes.Equal(childResult.Value, childRaw) && priorEntry.Revision == record.Revision {
+				return nil
+			}
+			if expectedRevision == 0 || expectedRevision != prior.Revision || record.Revision != prior.Revision+1 ||
+				!samePreparedFrontendDrainImmutable(prior, record) {
+				return ErrReplicatedCatalogConflict
+			}
+			if directory.Revision == ^uint64(0) {
+				return ErrReplicatedCatalog
+			}
+			directory.Drains[entryIndex] = frontendDrainEntry(record, childRaw)
+			directory.Revision++
+			indexRaw, marshalErr := appendReplicatedServiceDirectory(nil, directory)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			result, mutateErr := authority.session.MutateBatch(ctx, []NativeMutation{
+				scalingDirectoryMutation(childResult, childKey, childRaw),
+				scalingDirectoryMutation(directoryResult, replicatedServiceDirectoryKey, indexRaw),
+			})
+			return scalingMutationError(result, mutateErr, authority.session)
+		}
+		if childResult.Found || expectedRevision != 0 {
 			return ErrReplicatedCatalogConflict
 		}
-		prior, openErr := openReplicatedFrontendDrainDocument(childResult.Value)
-		if openErr != nil {
-			return openErr
-		}
-		if bytes.Equal(childResult.Value, childRaw) && priorEntry.Revision == record.Revision {
-			return nil
-		}
-		if expectedRevision == 0 || expectedRevision != prior.Revision || record.Revision != prior.Revision+1 ||
-			!samePreparedFrontendDrainImmutable(prior, record) {
+		if !reserved {
 			return ErrReplicatedCatalogConflict
 		}
 		if directory.Revision == ^uint64(0) {
 			return ErrReplicatedCatalog
 		}
-		directory.Drains[entryIndex] = frontendDrainEntry(record, childRaw)
-		directory.Revision++
-		indexRaw, marshalErr := appendReplicatedServiceDirectory(nil, directory)
-		if marshalErr != nil {
-			return marshalErr
+		directory.Reservations = slices.Delete(directory.Reservations, reservationIndex, reservationIndex+1)
+		directory.Drains = append(directory.Drains, frontendDrainEntry(record, childRaw))
+		slices.SortFunc(directory.Drains, func(left, right replicatedFrontendDrainEntry) int {
+			return bytes.Compare(left.DrainID, right.DrainID)
+		})
+		if directory.Revision == 0 {
+			directory.Revision = 1
+		} else {
+			directory.Revision++
 		}
-		result, mutateErr := authority.session.MutateBatch(ctx, []NativeMutation{
+		indexRaw, err := appendReplicatedServiceDirectory(nil, directory)
+		if err != nil {
+			return err
+		}
+		mutations := []NativeMutation{
 			scalingDirectoryMutation(childResult, childKey, childRaw),
 			scalingDirectoryMutation(directoryResult, replicatedServiceDirectoryKey, indexRaw),
-		})
-		return scalingMutationError(result, mutateErr, authority.session)
-	}
-	if childResult.Found || expectedRevision != 0 {
-		return ErrReplicatedCatalogConflict
-	}
-	if !reserved {
-		return ErrReplicatedCatalogConflict
-	}
-	if directory.Revision == ^uint64(0) {
-		return ErrReplicatedCatalog
-	}
-	directory.Reservations = slices.Delete(directory.Reservations, reservationIndex, reservationIndex+1)
-	directory.Drains = append(directory.Drains, frontendDrainEntry(record, childRaw))
-	slices.SortFunc(directory.Drains, func(left, right replicatedFrontendDrainEntry) int {
-		return bytes.Compare(left.DrainID, right.DrainID)
+		}
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(result, err, authority.session)
 	})
-	if directory.Revision == 0 {
-		directory.Revision = 1
-	} else {
-		directory.Revision++
-	}
-	indexRaw, err := appendReplicatedServiceDirectory(nil, directory)
-	if err != nil {
-		return err
-	}
-	mutations := []NativeMutation{
-		scalingDirectoryMutation(childResult, childKey, childRaw),
-		scalingDirectoryMutation(directoryResult, replicatedServiceDirectoryKey, indexRaw),
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	return scalingMutationError(result, err, authority.session)
 }
 
 // samePreparedFrontendDrainImmutable admits only a receiver-roster fence

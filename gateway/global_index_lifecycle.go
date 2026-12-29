@@ -32,6 +32,15 @@ const (
 	maxOnlineBackfillPageRetries   = 32
 )
 
+func findGlobalIndexDescriptor(indexes []IndexDescriptor, table, index string) int {
+	for i := range indexes {
+		if indexes[i].Table == table && indexes[i].Name == index {
+			return i
+		}
+	}
+	return -1
+}
+
 // BuildGlobalIndexLifecycleTransition constructs an unpublished catalog
 // generation that advances a global index's lifecycle within its current
 // incarnation (for example IndexBuilding -> IndexReady after backfill
@@ -51,13 +60,7 @@ func BuildGlobalIndexLifecycleTransition(
 		return nil, err
 	}
 	indexes := state.indexDescriptors()
-	found := -1
-	for i := range indexes {
-		if indexes[i].Table == table && indexes[i].Name == index {
-			found = i
-			break
-		}
-	}
+	found := findGlobalIndexDescriptor(indexes, table, index)
 	if found < 0 {
 		return nil, ErrIndexNotFound
 	}
@@ -99,13 +102,7 @@ func (current *Snapshot) BuildGlobalIndexAbortTransition(table, index string) (*
 		return nil, err
 	}
 	indexes := state.indexDescriptors()
-	found := -1
-	for i := range indexes {
-		if indexes[i].Table == table && indexes[i].Name == index {
-			found = i
-			break
-		}
-	}
+	found := findGlobalIndexDescriptor(indexes, table, index)
 	if found < 0 {
 		return current, nil
 	}
@@ -391,19 +388,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 			var nextCursor []shardservice.Param
 			committed := false
 			for attempt := 0; attempt < maxOnlineBackfillPageRetries; attempt++ {
-				scanReq := &shardservice.ShardRequest{
-					Distribution:         baseRoute.Distribution,
-					Shard:                baseRoute.Shard,
-					AllocationGeneration: distribution.ShardAllocationGeneration(baseRoute.AllocationGeneration),
-					RoutingVersion:       distribution.RoutingVersion(baseRoute.Command.RoutingVersion),
-					OwnershipEpoch:       distribution.OwnershipEpoch(baseRoute.Command.OwnershipEpoch),
-					ExecutionMode:        shardservice.ExecutionReadOnly,
-					ReadPolicy:           shardservice.ReadStrong,
-					Deadline:             profile.PerShardDeadline,
-					MaxRows:              pageRows,
-					MaxResultBytes:       pageBytes,
-					SQL:                  firstPageSQL,
-				}
+				scanReq := replicatedReadRouteRequest(baseRoute, profile.PerShardDeadline, pageRows, pageBytes, firstPageSQL)
 				if len(afterParams) > 0 {
 					scanReq.SQL = nextPageSQL
 					scanReq.Params = expandKeysetCursorParams(afterParams)
@@ -663,6 +648,36 @@ func buildReplicatedBackfillGroups(
 	return groups, nil
 }
 
+func directMutateBackfill(
+	ctx context.Context,
+	replicatedExec *ReplicatedExecutor,
+	route ReplicatedRoute,
+	batches []replication.RelationMutationBatch,
+	bucketBits uint8,
+	scopes []distributedtxn.IntentScope,
+	tenant []byte,
+	nextKey func(raftmember.GroupKey, replication.Digest) requestledger.RequestKey,
+	metadata IndexMetadata,
+) error {
+	digest, err := replication.TransactionMutationDigest(batches)
+	if err != nil {
+		return err
+	}
+	reqDigest := replication.Digest(digest)
+	res, err := replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
+		Key:           nextKey(route.Group, reqDigest),
+		RequestDigest: reqDigest,
+		Tenant:        tenant,
+		Target: ReplicatedTransactionTarget{
+			Route:        route,
+			Batches:      batches,
+			BucketBits:   bucketBits,
+			IntentScopes: coalesceIntentScopes(scopes),
+		},
+	})
+	return classifyReplicatedBackfillMutateOutcome(res, err, metadata)
+}
+
 func commitReplicatedBackfillColocatedChunk(
 	ctx context.Context,
 	replicatedExec *ReplicatedExecutor,
@@ -694,7 +709,6 @@ func commitReplicatedBackfillColocatedChunk(
 	}
 	slices.SortFunc(baseMutations, func(a, b replication.Mutation) int { return bytes.Compare(a.Key, b.Key) })
 	slices.SortFunc(indexMutations, func(a, b replication.Mutation) int { return bytes.Compare(a.Key, b.Key) })
-	scopes = coalesceIntentScopes(scopes)
 	batches := []replication.RelationMutationBatch{
 		{Relation: baseRel, Mutations: baseMutations},
 		{Relation: indexRel, Mutations: indexMutations},
@@ -702,23 +716,7 @@ func commitReplicatedBackfillColocatedChunk(
 	slices.SortFunc(batches, func(a, b replication.RelationMutationBatch) int {
 		return cmp.Compare(a.Relation, b.Relation)
 	})
-	digest, err := replication.TransactionMutationDigest(batches)
-	if err != nil {
-		return err
-	}
-	reqDigest := replication.Digest(digest)
-	res, err := replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
-		Key:           nextKey(route.Group, reqDigest),
-		RequestDigest: reqDigest,
-		Tenant:        tenant,
-		Target: ReplicatedTransactionTarget{
-			Route:        route,
-			Batches:      batches,
-			BucketBits:   bucketBits,
-			IntentScopes: scopes,
-		},
-	})
-	return classifyReplicatedBackfillMutateOutcome(res, err, metadata)
+	return directMutateBackfill(ctx, replicatedExec, route, batches, bucketBits, scopes, tenant, nextKey, metadata)
 }
 
 func commitReplicatedBackfillRemoteChunk(
@@ -746,27 +744,10 @@ func commitReplicatedBackfillRemoteChunk(
 		scopes = append(scopes, e.indexScope)
 	}
 	slices.SortFunc(indexMutations, func(a, b replication.Mutation) int { return bytes.Compare(a.Key, b.Key) })
-	scopes = coalesceIntentScopes(scopes)
 	batches := []replication.RelationMutationBatch{
 		{Relation: indexRel, Mutations: indexMutations},
 	}
-	digest, err := replication.TransactionMutationDigest(batches)
-	if err != nil {
-		return err
-	}
-	reqDigest := replication.Digest(digest)
-	res, err := replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
-		Key:           nextKey(indexRoute.Group, reqDigest),
-		RequestDigest: reqDigest,
-		Tenant:        tenant,
-		Target: ReplicatedTransactionTarget{
-			Route:        indexRoute,
-			Batches:      batches,
-			BucketBits:   indexBucketBits,
-			IntentScopes: scopes,
-		},
-	})
-	if err := classifyReplicatedBackfillMutateOutcome(res, err, metadata); err != nil {
+	if err := directMutateBackfill(ctx, replicatedExec, indexRoute, batches, indexBucketBits, scopes, tenant, nextKey, metadata); err != nil {
 		return err
 	}
 	// Linearly confirm every base row in this chunk still matches its scanned
@@ -796,25 +777,8 @@ func commitReplicatedBackfillRemoteChunk(
 		return nil
 	}
 	slices.SortFunc(staleDeletes, func(a, b replication.Mutation) int { return bytes.Compare(a.Key, b.Key) })
-	staleScopes = coalesceIntentScopes(staleScopes)
 	cleanBatches := []replication.RelationMutationBatch{{Relation: indexRel, Mutations: staleDeletes}}
-	cleanDigest, err := replication.TransactionMutationDigest(cleanBatches)
-	if err != nil {
-		return err
-	}
-	cleanReqDigest := replication.Digest(cleanDigest)
-	cleanRes, cleanErr := replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
-		Key:           nextKey(indexRoute.Group, cleanReqDigest),
-		RequestDigest: cleanReqDigest,
-		Tenant:        tenant,
-		Target: ReplicatedTransactionTarget{
-			Route:        indexRoute,
-			Batches:      cleanBatches,
-			BucketBits:   indexBucketBits,
-			IntentScopes: staleScopes,
-		},
-	})
-	if err := classifyReplicatedBackfillMutateOutcome(cleanRes, cleanErr, metadata); err != nil {
+	if err := directMutateBackfill(ctx, replicatedExec, indexRoute, cleanBatches, indexBucketBits, staleScopes, tenant, nextKey, metadata); err != nil {
 		// Propagate cleanup failures so stale index entries are never silently
 		// orphaned after a concurrent base-row modification or deletion.
 		if isRetryableBackfillError(err) {

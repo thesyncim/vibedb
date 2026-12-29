@@ -960,6 +960,36 @@ func (session *NativeSession) RetireReleaseAndDestroy(ctx context.Context) error
 	return session.journal.destroyReleased()
 }
 
+func (session *NativeSession) withCertifiedCatalogRoute(
+	nextRoute ReplicatedRoute,
+	nextSnapshot *Snapshot,
+	requireBootstrap bool,
+	restoreOnSuccess bool,
+	fn func() error,
+) error {
+	var scratch [ServingReplicaCount]ReplicatedEndpoint
+	if requireBootstrap && !catalogBootstrapRoute(nextRoute) {
+		return ErrNativeSession
+	}
+	resolved, ok := nextSnapshot.ResolveReplicatedRoute(
+		ReplicatedCatalogDistribution, ReplicatedCatalogShard, scratch[:0],
+	)
+	if !ok || !sameReplicatedCatalogRoute(resolved, nextRoute) ||
+		!catalogRouteRolloverCompatible(session.route, nextRoute) ||
+		!catalogCommandProgression(session.route.Command, nextRoute.Command) {
+		return ErrReplicatedCatalogConflict
+	}
+	oldRoute, oldBootstrap := session.route, session.catalogBootstrap
+	nextRoute.Replicas = append([]ReplicatedEndpoint(nil), nextRoute.Replicas...)
+	session.route, session.catalogBootstrap = nextRoute, nextSnapshot
+	err := fn()
+	if restoreOnSuccess || err != nil {
+		oldRoute.Replicas = append([]ReplicatedEndpoint(nil), oldRoute.Replicas...)
+		session.route, session.catalogBootstrap = oldRoute, oldBootstrap
+	}
+	return err
+}
+
 // SettleCatalogRouteHandoff replays an outcome-unknown catalog command using
 // a newly certified operational route while keeping this session's original
 // journal binding and bootstrap route. It restores the old in-memory route
@@ -971,35 +1001,16 @@ func (session *NativeSession) SettleCatalogRouteHandoff(
 ) error {
 	if session == nil || ctx == nil || !session.catalogControl ||
 		session.journal == nil || nextSnapshot == nil ||
-		!catalogBootstrapRoute(nextRoute) ||
 		(session.phase != nativeSessionActive && session.phase != nativeSessionRetired) {
 		return ErrNativeSession
 	}
-	var scratch [ServingReplicaCount]ReplicatedEndpoint
-	resolved, ok := nextSnapshot.ResolveReplicatedRoute(
-		ReplicatedCatalogDistribution, ReplicatedCatalogShard, scratch[:0],
-	)
-	if !ok || !sameReplicatedCatalogRoute(resolved, nextRoute) ||
-		!catalogRouteRolloverCompatible(session.route, nextRoute) ||
-		!catalogCommandProgression(session.route.Command, nextRoute.Command) {
-		return ErrReplicatedCatalogConflict
-	}
-	if !session.pending {
-		return nil
-	}
-	oldRoute := session.route
-	oldBootstrap := session.catalogBootstrap
-	nextRoute.Replicas = append([]ReplicatedEndpoint(nil), nextRoute.Replicas...)
-	session.route = nextRoute
-	session.catalogBootstrap = nextSnapshot
-	_, err := session.RetryPending(ctx)
-	// The predecessor remains the exact durable owner until the caller has
-	// persisted OldSettled. Restore it even when retry is outcome-unknown so a
-	// crash/retry never derives the old journal identity from a promoted seed.
-	oldRoute.Replicas = append([]ReplicatedEndpoint(nil), oldRoute.Replicas...)
-	session.route = oldRoute
-	session.catalogBootstrap = oldBootstrap
-	return err
+	return session.withCertifiedCatalogRoute(nextRoute, nextSnapshot, true, true, func() error {
+		if !session.pending {
+			return nil
+		}
+		_, err := session.RetryPending(ctx)
+		return err
+	})
 }
 
 // RetireReleaseAndDestroyViaCatalogRoute keeps the predecessor journal
@@ -1016,23 +1027,9 @@ func (session *NativeSession) RetireReleaseAndDestroyViaCatalogRoute(
 			session.phase != nativeSessionReleased) {
 		return ErrNativeSession
 	}
-	var scratch [ServingReplicaCount]ReplicatedEndpoint
-	resolved, ok := nextSnapshot.ResolveReplicatedRoute(
-		ReplicatedCatalogDistribution, ReplicatedCatalogShard, scratch[:0],
-	)
-	if !ok || !sameReplicatedCatalogRoute(resolved, nextRoute) ||
-		!catalogRouteRolloverCompatible(session.route, nextRoute) ||
-		!catalogCommandProgression(session.route.Command, nextRoute.Command) {
-		return ErrReplicatedCatalogConflict
-	}
-	oldRoute, oldBootstrap := session.route, session.catalogBootstrap
-	nextRoute.Replicas = append([]ReplicatedEndpoint(nil), nextRoute.Replicas...)
-	session.route, session.catalogBootstrap = nextRoute, nextSnapshot
-	if err := session.RetireReleaseAndDestroy(ctx); err != nil {
-		session.route, session.catalogBootstrap = oldRoute, oldBootstrap
-		return err
-	}
-	return nil
+	return session.withCertifiedCatalogRoute(nextRoute, nextSnapshot, false, false, func() error {
+		return session.RetireReleaseAndDestroy(ctx)
+	})
 }
 
 // RetryPending resubmits only the retained byte-identical command. It never

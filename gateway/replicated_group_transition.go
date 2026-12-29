@@ -57,17 +57,14 @@ func encodeTransitionDocument[T any](id []byte, value T, limit int) ([]byte, err
 }
 
 func decodeTransitionDocument[T any](raw, id []byte, value *T, limit int) error {
-	payload, err := openTypedControlPlaneDocument(raw, id, limit)
+	decoded, err := openCanonicalControlDoc(raw, id, limit,
+		func(T) bool { return true },
+		func(dst []byte, v T) ([]byte, error) { return encodeTransitionDocument(id, v, limit) },
+		ErrGroupTransition)
 	if err != nil {
 		return err
 	}
-	if err = vibejson.Unmarshal(payload, value); err != nil {
-		return err
-	}
-	canonical, err := encodeTransitionDocument(id, *value, limit)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return errors.Join(err, ErrGroupTransition)
-	}
+	*value = decoded
 	return nil
 }
 

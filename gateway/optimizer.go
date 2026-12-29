@@ -620,18 +620,16 @@ func optimizeSingleGroupAccessFastPath(
 }
 
 func (bound *BoundPlan) distributedMetadataDigest(m distributedPrivate) uint64 {
-	const prime64 = 1099511628211
 	h := bound.statDigest()
-	mix := func(v uint64) { h = (h ^ v) * prime64 }
-	mix(math.Float64bits(m.scanRows))
-	mix(math.Float64bits(m.scanBytes))
-	mix(math.Float64bits(m.outputRows))
-	mix(math.Float64bits(m.finalRows))
-	mix(math.Float64bits(m.reducerGroups))
-	mix(math.Float64bits(m.rowBytes))
-	mix(uint64(m.shards))
+	h = fnv1aMix(h, math.Float64bits(m.scanRows))
+	h = fnv1aMix(h, math.Float64bits(m.scanBytes))
+	h = fnv1aMix(h, math.Float64bits(m.outputRows))
+	h = fnv1aMix(h, math.Float64bits(m.finalRows))
+	h = fnv1aMix(h, math.Float64bits(m.reducerGroups))
+	h = fnv1aMix(h, math.Float64bits(m.rowBytes))
+	h = fnv1aMix(h, uint64(m.shards))
 	if m.disableExchange {
-		mix(1)
+		h = fnv1aMix(h, 1)
 	}
 	return h
 }

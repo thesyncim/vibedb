@@ -621,11 +621,11 @@ func (p *postgresRBACControlStatement) Close() error {
 
 func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (result driver.Result, resultErr error) {
 	s := p.session
-	if p.closed || s.state == driver.SessionClosed {
+	if p.closed {
 		return driver.Result{}, driver.ErrSessionClosed
 	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return driver.Result{}, err
 	}
 	if len(args) != 0 {
 		return driver.Result{}, ErrPlanParameters

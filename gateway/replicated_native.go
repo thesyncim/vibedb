@@ -250,38 +250,9 @@ func (executor *ReplicatedExecutor) doReplicatedInto(
 ) (*shardservice.ReplicatedResponse, error) {
 	into, ok := executor.client.(replicatedIntoRoundTripper)
 	if !ok || dst == nil {
-		return executor.doReplicated(ctx, endpoint, request)
+		return executor.doReplicatedCore(ctx, endpoint, request, executor.attemptTimeout, nil, nil, nil)
 	}
-	attemptCtx, cancel := tightenTimeout(ctx, executor.attemptTimeout)
-	defer cancel()
-	forwarded := request
-	var pooledCopy *shardservice.ReplicatedRequest
-	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
-		pooledCopy = replicatedRequestPool.Get()
-		*pooledCopy = *request
-		pooledCopy.Authority = authority
-		forwarded = pooledCopy
-	}
-	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
-		if pooledCopy != nil {
-			replicatedRequestPool.Put(pooledCopy)
-		}
-		return nil, err
-	}
-	err := into.DoReplicatedInto(attemptCtx, endpoint, forwarded, dst, payloadBuf)
-	if pooledCopy != nil {
-		replicatedRequestPool.Put(pooledCopy)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if dst.HasState &&
-		(dst.State.Fence.MemberID != endpoint.Member ||
-			dst.State.Fence.StoreID != endpoint.StoreID ||
-			dst.State.Fence.NodeIncarnation != endpoint.NodeIncarnation) {
-		return nil, ErrReplicatedRoute
-	}
-	return dst, nil
+	return executor.doReplicatedCore(ctx, endpoint, request, executor.attemptTimeout, into, dst, payloadBuf)
 }
 
 func (executor *ReplicatedExecutor) doReplicated(
@@ -289,8 +260,24 @@ func (executor *ReplicatedExecutor) doReplicated(
 	endpoint ReplicatedEndpoint,
 	request *shardservice.ReplicatedRequest,
 ) (*shardservice.ReplicatedResponse, error) {
-	attemptCtx, cancel := tightenTimeout(ctx, executor.attemptTimeout)
-	defer cancel()
+	return executor.doReplicatedCore(ctx, endpoint, request, executor.attemptTimeout, nil, nil, nil)
+}
+
+func (executor *ReplicatedExecutor) doReplicatedCore(
+	ctx context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+	timeout time.Duration,
+	into replicatedIntoRoundTripper,
+	dst *shardservice.ReplicatedResponse,
+	payloadBuf *[]byte,
+) (*shardservice.ReplicatedResponse, error) {
+	attemptCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		attemptCtx, cancel = tightenTimeout(ctx, timeout)
+		defer cancel()
+	}
 	forwarded := request
 	var pooledCopy *shardservice.ReplicatedRequest
 	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
@@ -305,15 +292,27 @@ func (executor *ReplicatedExecutor) doReplicated(
 		}
 		return nil, err
 	}
-	response, err := executor.client.DoReplicated(attemptCtx, endpoint, forwarded)
+	var (
+		response *shardservice.ReplicatedResponse
+		err      error
+	)
+	if into != nil {
+		err = into.DoReplicatedInto(attemptCtx, endpoint, forwarded, dst, payloadBuf)
+		response = dst
+	} else {
+		response, err = executor.client.DoReplicated(attemptCtx, endpoint, forwarded)
+	}
 	if pooledCopy != nil {
 		replicatedRequestPool.Put(pooledCopy)
 	}
-	if err == nil && response != nil && response.HasState &&
+	if err != nil {
+		return nil, err
+	}
+	if response != nil && response.HasState &&
 		(response.State.Fence.MemberID != endpoint.Member ||
 			response.State.Fence.StoreID != endpoint.StoreID ||
 			response.State.Fence.NodeIncarnation != endpoint.NodeIncarnation) {
 		return nil, ErrReplicatedRoute
 	}
-	return response, err
+	return response, nil
 }

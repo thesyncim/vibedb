@@ -119,226 +119,216 @@ func (authority *ReplicatedCatalogAuthority) putNodeWithExtra(ctx context.Contex
 	if authority == nil || authority.session == nil || ctx == nil || !record.Valid() {
 		return ErrInvalidScalingMetadata
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	key := scalingNodeKey(record.NodeID, record.Incarnation)
-	current, err := authority.readRaw(ctx, key, maxScalingNodeRecordBytes)
-	if err != nil {
-		return err
-	}
-	var priorRecord NodeRecord
-	if current.Found {
-		prior, openErr := openScalingNodeRecord(current.Value, record.NodeID, record.Incarnation)
-		if openErr != nil {
-			return openErr
-		}
-		priorRecord = prior
-		if revisionRetryMatches(expectedRevision, record.Revision) && bytes.Equal(current.Value, mustAppendNode(record)) {
-			return nil
-		}
-		if expectedRevision != prior.Revision || record.Revision != prior.Revision+1 ||
-			record.CatalogGeneration < prior.CatalogGeneration {
-			return ErrScalingRevision
-		}
-		if prior.Lifecycle == NodeDraining && record.Lifecycle == NodeDecommissioned && retirement == nil {
-			return ErrScalingState
-		}
-		// A gateway's Active -> Draining transition carries the immutable
-		// closed-admission proof and the matching service authority in the same
-		// native mutation. Generic PutNode cannot construct that proof, so
-		// allowing it here would publish a lifecycle the receiver projection is
-		// required to reject. Storage-only nodes retain the ordinary lifecycle
-		// path because they have no frontend admission surface.
-		if prior.Lifecycle == NodeActive && record.Lifecycle == NodeDraining &&
-			record.Roles&NodeRoleGateway != 0 && extra == nil {
-			return ErrScalingState
-		}
-		if prior.Lifecycle == NodeDecommissioned {
-			return ErrScalingState
-		}
-		if err = validateNodeTransition(prior, record); err != nil {
-			return err
-		}
-		if retirement != nil && (record.RetirementScanDigest != retirement.Digest ||
-			record.RetirementScanDirectoryRevision != retirement.DirectoryRevision ||
-			record.RetirementScanCutRevision != retirement.DirectoryCutRevision) {
-			return ErrScalingState
-		}
-	} else if expectedRevision != 0 || record.Revision != 1 || record.Lifecycle != NodeJoining {
-		return ErrScalingRevision
-	}
-	directoryResult, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
-	if err != nil {
-		return err
-	}
-	if retirement != nil {
-		if !directoryResult.Found || scalingDigest(directoryResult.Value) != retirement.DirectoryCutDigest {
-			return ErrScalingRevision
-		}
-		if record.Roles&NodeRoleGateway != 0 {
-			if authority.gatewayParticipants == nil {
-				return ErrScalingState
-			}
-			participant, scanErr := authority.gatewayParticipants.ScanGatewayParticipant(ctx, priorRecord)
-			if scanErr != nil {
-				return scanErr
-			}
-			// The live participant scan was taken against the prior Draining
-			// record. The terminal record below necessarily increments its
-			// physical revision, so binding the witness to record would reject a
-			// fresh proof solely because of the CAS it is authorizing.
-			if !participant.ValidFor(priorRecord) || participant.Active ||
-				participant.DirectoryRevision != retirement.GatewayDirectoryRevision ||
-				participant.Digest != retirement.GatewayDirectoryDigest {
-				return ErrScalingRevision
-			}
-		}
-	}
-	var entries []scalingNodeDirectoryEntry
-	var directoryRevision uint64
-	var retiredNodeGC []NativeMutation
-	if directoryResult.Found {
-		entries, err = openScalingNodeDirectory(directoryResult.Value)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		key := scalingNodeKey(record.NodeID, record.Incarnation)
+		current, err := authority.readRaw(ctx, key, maxScalingNodeRecordBytes)
 		if err != nil {
 			return err
 		}
-		payload, openErr := openTypedControlPlaneDocument(directoryResult.Value, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes)
-		if openErr != nil {
-			return openErr
-		}
-		var directory scalingNodeDirectory
-		if err = vibejson.Unmarshal(payload, &directory); err != nil || directory.Revision == 0 {
-			return errors.Join(err, ErrInvalidScalingMetadata)
-		}
-		directoryRevision = directory.Revision
-	}
-	// A physical NodeID may be reincarnated only after its prior incarnation
-	// reached Decommissioned with a durable retirement witness. Retain the new
-	// joining record and remove all older terminal incarnations in the same
-	// directory CAS; otherwise repeated replacement cycles would eventually
-	// exhaust the bounded historical node directory.
-	if !current.Found && record.Lifecycle == NodeJoining {
-		filtered := make([]scalingNodeDirectoryEntry, 0, len(entries))
-		var predecessor NodeRecord
-		var predecessorFound bool
-		for _, oldEntry := range entries {
-			if !bytes.Equal(oldEntry.NodeID, record.NodeID[:]) {
-				filtered = append(filtered, oldEntry)
-				continue
+		var priorRecord NodeRecord
+		if current.Found {
+			prior, openErr := openScalingNodeRecord(current.Value, record.NodeID, record.Incarnation)
+			if openErr != nil {
+				return openErr
 			}
-			if oldEntry.Incarnation >= record.Incarnation {
-				return ErrScalingIdentity
+			priorRecord = prior
+			if revisionRetryMatches(expectedRevision, record.Revision) && bytes.Equal(current.Value, mustAppendNode(record)) {
+				return nil
 			}
-			var oldNode rafttransport.NodeID
-			copy(oldNode[:], oldEntry.NodeID)
-			oldRaw, readErr := authority.readRaw(ctx, scalingNodeKey(oldNode, oldEntry.Incarnation), maxScalingNodeRecordBytes)
-			if readErr != nil || !oldRaw.Found || scalingDigest(oldRaw.Value) != replication.Digest(oldEntry.Digest) {
-				return errors.Join(readErr, ErrReplicatedCatalogConflict)
+			if expectedRevision != prior.Revision || record.Revision != prior.Revision+1 ||
+				record.CatalogGeneration < prior.CatalogGeneration {
+				return ErrScalingRevision
 			}
-			oldRecord, openErr := openScalingNodeRecord(oldRaw.Value, oldNode, oldEntry.Incarnation)
-			if openErr != nil || oldRecord.Lifecycle != NodeDecommissioned ||
-				oldRecord.RetirementScanDigest == (replication.Digest{}) {
-				return errors.Join(openErr, ErrScalingState)
+			if prior.Lifecycle == NodeDraining && record.Lifecycle == NodeDecommissioned && retirement == nil {
+				return ErrScalingState
 			}
-			if !predecessorFound || oldRecord.Incarnation > predecessor.Incarnation {
-				predecessor, predecessorFound = oldRecord, true
+			// A gateway's Active -> Draining transition carries the immutable
+			// closed-admission proof and the matching service authority in the same
+			// native mutation. Generic PutNode cannot construct that proof, so
+			// allowing it here would publish a lifecycle the receiver projection is
+			// required to reject. Storage-only nodes retain the ordinary lifecycle
+			// path because they have no frontend admission surface.
+			if prior.Lifecycle == NodeActive && record.Lifecycle == NodeDraining &&
+				record.Roles&NodeRoleGateway != 0 && extra == nil {
+				return ErrScalingState
 			}
-			retiredNodeGC = append(retiredNodeGC, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
-				Key: scalingNodeKey(oldNode, oldEntry.Incarnation), Value: nil,
-				ExpectedValueLength: uint64(len(oldRaw.Value)), ExpectedValueDigest: scalingDigest(oldRaw.Value)})
-		}
-		entries = filtered
-		if predecessorFound {
-			if err := authority.validateNodeReplacement(ctx, predecessor, record); err != nil {
+			if prior.Lifecycle == NodeDecommissioned {
+				return ErrScalingState
+			}
+			if err = validateNodeTransition(prior, record); err != nil {
 				return err
 			}
-		} else if record.Replacement != nil {
-			return ErrScalingIdentity
-		}
-	}
-	nextDirectoryRevision := directoryRevision + 1
-	if nextDirectoryRevision == 0 {
-		return ErrScalingMetadataBound
-	}
-	recordBytes, err := appendScalingNodeRecord(nil, record)
-	if err != nil {
-		return err
-	}
-	recordDigest := scalingDigest(recordBytes)
-	position := 0
-	entry := scalingNodeDirectoryEntry{NodeID: append([]byte(nil), record.NodeID[:]...), Incarnation: record.Incarnation,
-		Revision: record.Revision, Digest: bytes.Clone(recordDigest[:])}
-	for position < len(entries) && compareNodeDirectoryEntry(entries[position], entry) < 0 {
-		position++
-	}
-	if position == len(entries) || compareNodeDirectoryEntry(entries[position], entry) != 0 {
-		entries = append(entries, scalingNodeDirectoryEntry{})
-		copy(entries[position+1:], entries[position:])
-		entries[position] = entry
-	} else {
-		entries[position] = entry
-	}
-	directoryBytes, err := appendScalingNodeDirectoryAt(nil, entries, nextDirectoryRevision)
-	if err != nil {
-		return err
-	}
-	mutations := []NativeMutation{
-		scalingRecordMutation(current, key, recordBytes),
-		scalingDirectoryMutation(directoryResult, scalingNodeDirectoryKey, directoryBytes),
-	}
-	mutations = append(mutations, retiredNodeGC...)
-	if retirement != nil {
-		if catalogHead == nil || !catalogHead.Found {
-			return ErrScalingState
-		}
-		if catalogHeadDigest := scalingDigest(catalogHead.Value); catalogHeadDigest != retirement.CatalogHeadDigest {
+			if retirement != nil && (record.RetirementScanDigest != retirement.Digest ||
+				record.RetirementScanDirectoryRevision != retirement.DirectoryRevision ||
+				record.RetirementScanCutRevision != retirement.DirectoryCutRevision) {
+				return ErrScalingState
+			}
+		} else if expectedRevision != 0 || record.Revision != 1 || record.Lifecycle != NodeJoining {
 			return ErrScalingRevision
 		}
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadKey, Value: catalogHead.Value,
-			ExpectedValueLength: uint64(len(catalogHead.Value)),
-			ExpectedValueDigest: scalingDigest(catalogHead.Value)})
-		emptyScaling, emptyErr := appendScalingIDDirectory(nil, scalingIntentDirectoryDocumentID[:], nil, maxScalingIntentDirectoryBytes)
-		if emptyErr != nil {
-			return emptyErr
+		directoryResult, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
+		if err != nil {
+			return err
 		}
-		emptyEnrollment, emptyErr := appendScalingIDDirectory(nil, enrollmentDirectoryDocumentID[:], nil, maxEnrollmentDirectoryBytes)
-		if emptyErr != nil {
-			return emptyErr
+		if retirement != nil {
+			if !directoryResult.Found || scalingDigest(directoryResult.Value) != retirement.DirectoryCutDigest {
+				return ErrScalingRevision
+			}
+			if record.Roles&NodeRoleGateway != 0 {
+				if authority.gatewayParticipants == nil {
+					return ErrScalingState
+				}
+				participant, scanErr := authority.gatewayParticipants.ScanGatewayParticipant(ctx, priorRecord)
+				if scanErr != nil {
+					return scanErr
+				}
+				// The live participant scan was taken against the prior Draining
+				// record. The terminal record below necessarily increments its
+				// physical revision, so binding the witness to record would reject a
+				// fresh proof solely because of the CAS it is authorizing.
+				if !participant.ValidFor(priorRecord) || participant.Active ||
+					participant.DirectoryRevision != retirement.GatewayDirectoryRevision ||
+					participant.Digest != retirement.GatewayDirectoryDigest {
+					return ErrScalingRevision
+				}
+			}
 		}
-		emptyOperations, emptyErr := appendReplicatedOperationDirectory(nil, nil)
-		if emptyErr != nil {
-			return emptyErr
+		var entries []scalingNodeDirectoryEntry
+		var directoryRevision uint64
+		var retiredNodeGC []NativeMutation
+		if directoryResult.Found {
+			entries, err = openScalingNodeDirectory(directoryResult.Value)
+			if err != nil {
+				return err
+			}
+			payload, openErr := openTypedControlPlaneDocument(directoryResult.Value, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes)
+			if openErr != nil {
+				return openErr
+			}
+			var directory scalingNodeDirectory
+			if err = vibejson.Unmarshal(payload, &directory); err != nil || directory.Revision == 0 {
+				return errors.Join(err, ErrInvalidScalingMetadata)
+			}
+			directoryRevision = directory.Revision
 		}
-		fences, fenceErr := authority.verifyPresenceFences(ctx, []presenceFence{
-			{key: scalingIntentDirectoryKey, expected: retirement.ScalingDirectoryDigest, empty: emptyScaling, maximum: maxScalingIntentDirectoryBytes},
-			{key: enrollmentDirectoryKey, expected: retirement.EnrollmentDirectoryDigest, empty: emptyEnrollment, maximum: maxEnrollmentDirectoryBytes},
-			{key: replicatedOperationDirectoryKey[:], expected: retirement.OperationDirectoryDigest, empty: emptyOperations, maximum: maxReplicatedOperationDirectoryBytes},
-		}, false)
-		if fenceErr != nil {
-			return fenceErr
+		// A physical NodeID may be reincarnated only after its prior incarnation
+		// reached Decommissioned with a durable retirement witness. Retain the new
+		// joining record and remove all older terminal incarnations in the same
+		// directory CAS; otherwise repeated replacement cycles would eventually
+		// exhaust the bounded historical node directory.
+		if !current.Found && record.Lifecycle == NodeJoining {
+			filtered := make([]scalingNodeDirectoryEntry, 0, len(entries))
+			var predecessor NodeRecord
+			var predecessorFound bool
+			for _, oldEntry := range entries {
+				if !bytes.Equal(oldEntry.NodeID, record.NodeID[:]) {
+					filtered = append(filtered, oldEntry)
+					continue
+				}
+				if oldEntry.Incarnation >= record.Incarnation {
+					return ErrScalingIdentity
+				}
+				var oldNode rafttransport.NodeID
+				copy(oldNode[:], oldEntry.NodeID)
+				oldRaw, readErr := authority.readRaw(ctx, scalingNodeKey(oldNode, oldEntry.Incarnation), maxScalingNodeRecordBytes)
+				if readErr != nil || !oldRaw.Found || scalingDigest(oldRaw.Value) != replication.Digest(oldEntry.Digest) {
+					return errors.Join(readErr, ErrReplicatedCatalogConflict)
+				}
+				oldRecord, openErr := openScalingNodeRecord(oldRaw.Value, oldNode, oldEntry.Incarnation)
+				if openErr != nil || oldRecord.Lifecycle != NodeDecommissioned ||
+					oldRecord.RetirementScanDigest == (replication.Digest{}) {
+					return errors.Join(openErr, ErrScalingState)
+				}
+				if !predecessorFound || oldRecord.Incarnation > predecessor.Incarnation {
+					predecessor, predecessorFound = oldRecord, true
+				}
+				retiredNodeGC = append(retiredNodeGC, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
+					Key: scalingNodeKey(oldNode, oldEntry.Incarnation), Value: nil,
+					ExpectedValueLength: uint64(len(oldRaw.Value)), ExpectedValueDigest: scalingDigest(oldRaw.Value)})
+			}
+			entries = filtered
+			if predecessorFound {
+				if err := authority.validateNodeReplacement(ctx, predecessor, record); err != nil {
+					return err
+				}
+			} else if record.Replacement != nil {
+				return ErrScalingIdentity
+			}
 		}
-		mutations = append(mutations, fences...)
-	}
-	if extra != nil {
-		extraMutations, appendErr := extra(ctx, priorRecord, record, directoryRevision, scalingDigest(directoryResult.Value))
-		if appendErr != nil {
-			return appendErr
+		nextDirectoryRevision := directoryRevision + 1
+		if nextDirectoryRevision == 0 {
+			return ErrScalingMetadataBound
 		}
-		mutations = append(mutations, extraMutations...)
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	return scalingMutationError(result, err, authority.session)
+		recordBytes, err := appendScalingNodeRecord(nil, record)
+		if err != nil {
+			return err
+		}
+		recordDigest := scalingDigest(recordBytes)
+		position := 0
+		entry := scalingNodeDirectoryEntry{NodeID: append([]byte(nil), record.NodeID[:]...), Incarnation: record.Incarnation,
+			Revision: record.Revision, Digest: bytes.Clone(recordDigest[:])}
+		for position < len(entries) && compareNodeDirectoryEntry(entries[position], entry) < 0 {
+			position++
+		}
+		if position == len(entries) || compareNodeDirectoryEntry(entries[position], entry) != 0 {
+			entries = append(entries, scalingNodeDirectoryEntry{})
+			copy(entries[position+1:], entries[position:])
+			entries[position] = entry
+		} else {
+			entries[position] = entry
+		}
+		directoryBytes, err := appendScalingNodeDirectoryAt(nil, entries, nextDirectoryRevision)
+		if err != nil {
+			return err
+		}
+		mutations := []NativeMutation{
+			scalingRecordMutation(current, key, recordBytes),
+			scalingDirectoryMutation(directoryResult, scalingNodeDirectoryKey, directoryBytes),
+		}
+		mutations = append(mutations, retiredNodeGC...)
+		if retirement != nil {
+			if catalogHead == nil || !catalogHead.Found {
+				return ErrScalingState
+			}
+			if catalogHeadDigest := scalingDigest(catalogHead.Value); catalogHeadDigest != retirement.CatalogHeadDigest {
+				return ErrScalingRevision
+			}
+			mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
+				Key: replicatedCatalogHeadKey, Value: catalogHead.Value,
+				ExpectedValueLength: uint64(len(catalogHead.Value)),
+				ExpectedValueDigest: scalingDigest(catalogHead.Value)})
+			emptyScaling, emptyErr := appendScalingIDDirectory(nil, scalingIntentDirectoryDocumentID[:], nil, maxScalingIntentDirectoryBytes)
+			if emptyErr != nil {
+				return emptyErr
+			}
+			emptyEnrollment, emptyErr := appendScalingIDDirectory(nil, enrollmentDirectoryDocumentID[:], nil, maxEnrollmentDirectoryBytes)
+			if emptyErr != nil {
+				return emptyErr
+			}
+			emptyOperations, emptyErr := appendReplicatedOperationDirectory(nil, nil)
+			if emptyErr != nil {
+				return emptyErr
+			}
+			fences, fenceErr := authority.verifyPresenceFences(ctx, []presenceFence{
+				{key: scalingIntentDirectoryKey, expected: retirement.ScalingDirectoryDigest, empty: emptyScaling, maximum: maxScalingIntentDirectoryBytes},
+				{key: enrollmentDirectoryKey, expected: retirement.EnrollmentDirectoryDigest, empty: emptyEnrollment, maximum: maxEnrollmentDirectoryBytes},
+				{key: replicatedOperationDirectoryKey[:], expected: retirement.OperationDirectoryDigest, empty: emptyOperations, maximum: maxReplicatedOperationDirectoryBytes},
+			}, false)
+			if fenceErr != nil {
+				return fenceErr
+			}
+			mutations = append(mutations, fences...)
+		}
+		if extra != nil {
+			extraMutations, appendErr := extra(ctx, priorRecord, record, directoryRevision, scalingDigest(directoryResult.Value))
+			if appendErr != nil {
+				return appendErr
+			}
+			mutations = append(mutations, extraMutations...)
+		}
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(result, err, authority.session)
+	})
 }
 
 func mustAppendNode(record NodeRecord) []byte {

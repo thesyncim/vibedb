@@ -88,6 +88,105 @@ func findReplicatedTableProfile(profiles []ReplicatedTableProfile, table string)
 	return ReplicatedTableProfile{}, false
 }
 
+func validateAndDescribeSchemaDDLBuilds(
+	state *Snapshot,
+	operation [32]byte,
+	sql string,
+	sqlDigest [sha256.Size]byte,
+	builds []SchemaDDLReplicaBuild,
+	want []schemaDDLReplicaWantEntry,
+	descriptors []ReplicatedShardDescriptor,
+	expectedProfile ReplicatedTableProfile,
+	indexes []IndexDescriptor,
+	expected sqldriver.TableInfo,
+	noOp bool,
+	reconcile bool,
+) (logical replication.Digest, finalRelations []sqldriver.ReplicatedShardRelationIdentity, err error) {
+	type groupCutEntry struct {
+		group raftmember.GroupKey
+		proof sqldriver.ReplicatedSchemaTargetProof
+	}
+	var groupCuts []groupCutEntry
+	for _, build := range builds {
+		r := build.Request
+		key := schemaDDLReplicaKey{r.Group, build.Node, build.Member}
+		pos, found := lookupSchemaDDLReplicaWant(want, key)
+		if !found || want[pos].seen {
+			return logical, nil, ErrSchemaRollout
+		}
+		want[pos].seen = true
+		desc := descriptors[want[pos].idx]
+		proof := build.Target.Proof
+		if _, err := schemainstall.BuildRequestDigest(r); err != nil || r.Operation != operation ||
+			r.SQLBytes != uint64(len(sql)) || r.SQLDigest != sqlDigest ||
+			r.AllocationGeneration != desc.AllocationGeneration ||
+			build.Target.NoOp != noOp {
+			if reconcile {
+				return logical, nil, errors.Join(err, ErrSchemaRolloutConflict)
+			}
+			return logical, nil, errors.Join(err, ErrSchemaRollout)
+		}
+		if reconcile {
+			if r.FromSchemaGeneration+1 != desc.Command.SchemaGeneration ||
+				proof.Catalog.SchemaGeneration != desc.Command.SchemaGeneration ||
+				proof.Catalog.RelationManifestDigest != desc.Command.RelationManifestDigest {
+				return logical, nil, ErrSchemaRolloutConflict
+			}
+		} else if r.FromSchemaGeneration != desc.Command.SchemaGeneration ||
+			r.FromRelationManifestDigest != replication.Digest(desc.Command.RelationManifestDigest) {
+			return logical, nil, ErrSchemaRollout
+		}
+		if err := sqldriver.ValidateReplicatedSchemaDDLTarget(build.Target, r.SourceApplied, r.FromSchemaGeneration); err != nil {
+			return logical, nil, err
+		}
+		if noOp {
+			continue
+		}
+		if !reconcile {
+			gcPos, exists := slices.BinarySearchFunc(groupCuts, r.Group, func(e groupCutEntry, g raftmember.GroupKey) int {
+				return compareMembershipGrantGroup(e.group, g)
+			})
+			if exists {
+				prior := groupCuts[gcPos].proof
+				if prior.SourceApplied != proof.SourceApplied || prior.ApplyContract != proof.ApplyContract ||
+					prior.Catalog.RelationManifestDigest != proof.Catalog.RelationManifestDigest || prior.Relations.TotalRows != proof.Relations.TotalRows {
+					return logical, nil, ErrSchemaRollout
+				}
+			} else {
+				groupCuts = slices.Insert(groupCuts, gcPos, groupCutEntry{group: r.Group, proof: proof})
+			}
+		}
+		description, err := sqldriver.DescribeReplicatedSchemaCatalogImage(build.Target.Catalog)
+		if err != nil {
+			return logical, nil, err
+		}
+		if logical != (replication.Digest{}) && logical != replication.Digest(description.LogicalSchemaDigest) {
+			if reconcile {
+				return logical, nil, ErrSchemaRolloutConflict
+			}
+			return logical, nil, ErrSchemaRollout
+		}
+		logical = replication.Digest(description.LogicalSchemaDigest)
+		if finalRelations == nil {
+			finalRelations = slices.Clone(description.Store.Relations)
+		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
+			if reconcile {
+				return logical, nil, ErrSchemaRolloutConflict
+			}
+			return logical, nil, ErrSchemaRollout
+		}
+		validateDesc := desc
+		if reconcile {
+			validateDesc.Command.SchemaGeneration = r.FromSchemaGeneration
+			validateDesc.Command.RelationManifestDigest = r.FromRelationManifestDigest
+		}
+		if err := state.validateSchemaDDLDescription(validateDesc, expectedProfile, build.Member, description, indexes, expected); err != nil {
+			return logical, nil, err
+		}
+	}
+	return logical, finalRelations, nil
+}
+
 // BuildReplicatedSchemaDDLPlan derives one complete distribution schema cut
 // from all three receipts for every affected shard. It updates portable table
 // schema, shard-specific command manifests, and exact index metadata together,
@@ -136,8 +235,6 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if len(want) == 0 || len(builds) != len(want) {
 		return nil, nil, ErrSchemaRollout
 	}
-	// All replica descriptions are compared against the same immutable
-	// table declaration. Decode its predicates only once per rollout.
 	var expected sqldriver.TableInfo
 	if !noOp {
 		var ok bool
@@ -146,70 +243,23 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 			return nil, nil, ErrSchemaRollout
 		}
 	}
-	type groupCutEntry struct {
-		group raftmember.GroupKey
-		proof sqldriver.ReplicatedSchemaTargetProof
-	}
-	var groupCuts []groupCutEntry
-	var logical replication.Digest
-	var finalRelations []sqldriver.ReplicatedShardRelationIdentity
-	sqlDigest := sha256.Sum256([]byte(sql))
-	for _, build := range builds {
-		r := build.Request
-		key := schemaDDLReplicaKey{r.Group, build.Node, build.Member}
-		pos, found := lookupSchemaDDLReplicaWant(want, key)
-		if !found || want[pos].seen {
-			return nil, nil, ErrSchemaRollout
-		}
-		want[pos].seen = true
-		i := want[pos].idx
-		before := sourceDescriptors[i]
-		if _, err := schemainstall.BuildRequestDigest(r); err != nil || r.Operation != operation || r.SQLBytes != uint64(len(sql)) || r.SQLDigest != sqlDigest ||
-			r.AllocationGeneration != before.AllocationGeneration || r.FromSchemaGeneration != before.Command.SchemaGeneration || r.FromRelationManifestDigest != replication.Digest(before.Command.RelationManifestDigest) ||
-			build.Target.NoOp != noOp {
-			return nil, nil, errors.Join(err, ErrSchemaRollout)
-		}
-		if err := sqldriver.ValidateReplicatedSchemaDDLTarget(build.Target, r.SourceApplied, r.FromSchemaGeneration); err != nil {
-			return nil, nil, err
-		}
-		if noOp {
-			continue
-		}
-		proof := build.Target.Proof
-		gcPos, exists := slices.BinarySearchFunc(groupCuts, r.Group, func(e groupCutEntry, g raftmember.GroupKey) int {
-			return compareMembershipGrantGroup(e.group, g)
-		})
-		if exists {
-			prior := groupCuts[gcPos].proof
-			if prior.SourceApplied != proof.SourceApplied || prior.ApplyContract != proof.ApplyContract ||
-				prior.Catalog.RelationManifestDigest != proof.Catalog.RelationManifestDigest || prior.Relations.TotalRows != proof.Relations.TotalRows {
-				return nil, nil, ErrSchemaRollout
-			}
-		} else {
-			groupCuts = slices.Insert(groupCuts, gcPos, groupCutEntry{group: r.Group, proof: proof})
-		}
-		description, err := sqldriver.DescribeReplicatedSchemaCatalogImage(build.Target.Catalog)
-		if err != nil {
-			return nil, nil, err
-		}
-		if logical != (replication.Digest{}) && logical != replication.Digest(description.LogicalSchemaDigest) {
-			return nil, nil, ErrSchemaRollout
-		}
-		logical = replication.Digest(description.LogicalSchemaDigest)
-		if finalRelations == nil {
-			finalRelations = slices.Clone(description.Store.Relations)
-		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
-			return nil, nil, ErrSchemaRollout
-		}
-		if err := state.validateSchemaDDLDescription(before, expectedProfile, build.Member, description, indexes, expected); err != nil {
-			return nil, nil, err
-		}
-		descriptors[i].Command.SchemaGeneration = proof.Catalog.SchemaGeneration
-		descriptors[i].Command.RelationManifestDigest = proof.Catalog.RelationManifestDigest
-		descriptors[i].LogicalSchemaDigest = logical
+	logical, finalRelations, err := validateAndDescribeSchemaDDLBuilds(
+		state, operation, sql, sha256.Sum256([]byte(sql)), builds, want,
+		sourceDescriptors, expectedProfile, indexes, expected, noOp, false,
+	)
+	if err != nil {
+		return nil, nil, err
 	}
 	if noOp {
 		return current, nil, nil
+	}
+	for _, build := range builds {
+		pos, _ := lookupSchemaDDLReplicaWant(want, schemaDDLReplicaKey{build.Request.Group, build.Node, build.Member})
+		i := want[pos].idx
+		proof := build.Target.Proof
+		descriptors[i].Command.SchemaGeneration = proof.Catalog.SchemaGeneration
+		descriptors[i].Command.RelationManifestDigest = proof.Catalog.RelationManifestDigest
+		descriptors[i].LogicalSchemaDigest = logical
 	}
 	config, profiles, err := state.applySchemaDDLGlobalIndexTopology(placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles)
 	if err != nil {
@@ -328,51 +378,12 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if !ok {
 		return nil, true, ErrSchemaRollout
 	}
-	sqlDigest := sha256.Sum256([]byte(sql))
-	var logical replication.Digest
-	var finalRelations []sqldriver.ReplicatedShardRelationIdentity
-	for _, build := range builds {
-		r := build.Request
-		key := schemaDDLReplicaKey{r.Group, build.Node, build.Member}
-		pos, ok := lookupSchemaDDLReplicaWant(want, key)
-		if !ok || want[pos].seen {
-			return nil, true, ErrSchemaRollout
-		}
-		want[pos].seen = true
-		i := want[pos].idx
-		currentDescriptor := descriptors[i]
-		proof := build.Target.Proof
-		if _, err := schemainstall.BuildRequestDigest(r); err != nil || r.Operation != operation ||
-			r.SQLBytes != uint64(len(sql)) || r.SQLDigest != sqlDigest ||
-			r.AllocationGeneration != currentDescriptor.AllocationGeneration ||
-			r.FromSchemaGeneration+1 != currentDescriptor.Command.SchemaGeneration ||
-			proof.Catalog.SchemaGeneration != currentDescriptor.Command.SchemaGeneration ||
-			proof.Catalog.RelationManifestDigest != currentDescriptor.Command.RelationManifestDigest ||
-			build.Target.NoOp {
-			return nil, true, errors.Join(err, ErrSchemaRolloutConflict)
-		}
-		if err := sqldriver.ValidateReplicatedSchemaDDLTarget(build.Target, r.SourceApplied, r.FromSchemaGeneration); err != nil {
-			return nil, true, err
-		}
-		description, err := sqldriver.DescribeReplicatedSchemaCatalogImage(build.Target.Catalog)
-		if err != nil {
-			return nil, true, err
-		}
-		if logical != (replication.Digest{}) && logical != replication.Digest(description.LogicalSchemaDigest) {
-			return nil, true, ErrSchemaRolloutConflict
-		}
-		logical = replication.Digest(description.LogicalSchemaDigest)
-		if finalRelations == nil {
-			finalRelations = slices.Clone(description.Store.Relations)
-		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
-			return nil, true, ErrSchemaRolloutConflict
-		}
-		sourceDescriptor := currentDescriptor
-		sourceDescriptor.Command.SchemaGeneration = r.FromSchemaGeneration
-		sourceDescriptor.Command.RelationManifestDigest = r.FromRelationManifestDigest
-		if err := state.validateSchemaDDLDescription(sourceDescriptor, expectedProfile, build.Member, description, indexes, expected); err != nil {
-			return nil, true, err
-		}
+	logical, finalRelations, err := validateAndDescribeSchemaDDLBuilds(
+		state, operation, sql, sha256.Sum256([]byte(sql)), builds, want,
+		descriptors, expectedProfile, indexes, expected, false, true,
+	)
+	if err != nil {
+		return nil, true, err
 	}
 	for _, profile := range profiles {
 		p, ok := state.Placement(profile.Table)

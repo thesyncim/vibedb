@@ -172,160 +172,150 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaReplacementSet(ctx co
 			return ErrReplicatedCatalog
 		}
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err := authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return err
-	}
-	if cut.snapshot.Generation() != expectedGeneration {
-		return ErrCatalogGenerationMismatch
-	}
-	certified, err := cut.snapshot.validateReplicaReplacementSet(next, ordered, postRemove)
-	if err != nil {
-		return err
-	}
-	head, err := appendReplicatedCatalogDocument(nil, certified, maxReplicatedCatalogBytes)
-	if err != nil {
-		return err
-	}
-	witness, err := appendReplicatedCatalogHeadWitness(nil, certified.Generation(), head)
-	if err != nil {
-		return err
-	}
-	mutations := []NativeMutation{replacementSetCAS(replicatedCatalogHeadKey, cut.head, head), replacementSetCAS(replicatedCatalogHeadWitnessKey[:], cut.witness, witness)}
-	var pages [replicatedMembershipGrantPages]*replacementSetPage
-	for _, grant := range ordered {
-		grantKey, grantPageKey := replicatedMembershipGrantKeys(grant.Group)
-		stored, err := authority.readRaw(ctx, grantKey[:], maxReplicatedMembershipGrantBytes)
-		if err != nil || !stored.Found {
-			return errors.Join(err, ErrReplicatedCatalogConflict)
-		}
-		exact, err := openReplicatedMembershipGrant(stored.Value)
-		if err != nil || exact != grant {
-			return errors.Join(err, ErrReplicatedCatalogConflict)
-		}
-		grantPage, err := authority.readRaw(ctx, grantPageKey[:], maxReplicatedMembershipGrantPageBytes)
-		if err != nil || !grantPage.Found {
-			return errors.Join(err, ErrReplicatedCatalogConflict)
-		}
-		grantGroups, err := openReplicatedMembershipGrantPage(grantPageKey.bucket(), grantPage.Value)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		cut, err := authority.readCatalogCut(ctx)
 		if err != nil {
 			return err
 		}
-		if _, found := findReplicatedMembershipGrantGroup(grantGroups, grant.Group); !found {
-			return ErrReplicatedCatalogConflict
+		if cut.snapshot.Generation() != expectedGeneration {
+			return ErrCatalogGenerationMismatch
 		}
-		receiptKey, pageKey := replicatedReplicaReplacementReceiptKeys(grant.Group)
-		prior, err := authority.readRaw(ctx, receiptKey[:], maxReplicatedReplicaReplacementReceiptBytes)
+		certified, err := cut.snapshot.validateReplicaReplacementSet(next, ordered, postRemove)
 		if err != nil {
 			return err
 		}
-		version, found := next.replicaSetVersionForGroup(grant.Group)
-		if !found {
-			return ErrReplicatedCatalogConflict
+		head, err := appendReplicatedCatalogDocument(nil, certified, maxReplicatedCatalogBytes)
+		if err != nil {
+			return err
 		}
-		var receipt []byte
-		if postRemove {
-			old, err := openReplicaReplacementReceipt(prior.Value)
-			previousVersion, found := cut.snapshot.replicaSetVersionForGroup(grant.Group)
-			if err != nil || !prior.Found || old.Grant != grant || old.NewGeneration != expectedGeneration || old.PostRemoveGeneration != 0 ||
-				old.NewHeadBytes != uint64(len(cut.head)) || old.NewHeadDigest != sha256.Sum256(cut.head) || !found || old.PublishedReplicaSetVersion != previousVersion {
+		witness, err := appendReplicatedCatalogHeadWitness(nil, certified.Generation(), head)
+		if err != nil {
+			return err
+		}
+		mutations := []NativeMutation{replacementSetCAS(replicatedCatalogHeadKey, cut.head, head), replacementSetCAS(replicatedCatalogHeadWitnessKey[:], cut.witness, witness)}
+		var pages [replicatedMembershipGrantPages]*replacementSetPage
+		for _, grant := range ordered {
+			grantKey, grantPageKey := replicatedMembershipGrantKeys(grant.Group)
+			stored, err := authority.readRaw(ctx, grantKey[:], maxReplicatedMembershipGrantBytes)
+			if err != nil || !stored.Found {
 				return errors.Join(err, ErrReplicatedCatalogConflict)
 			}
-			old.PostRemoveGeneration, old.PostRemoveReplicaSetVersion = next.Generation(), version
-			old.PostRemoveHeadBytes, old.PostRemoveHeadDigest = uint64(len(head)), sha256.Sum256(head)
-			receipt, err = appendReplicaReplacementReceiptRecord(nil, old)
+			exact, err := openReplicatedMembershipGrant(stored.Value)
+			if err != nil || exact != grant {
+				return errors.Join(err, ErrReplicatedCatalogConflict)
+			}
+			grantPage, err := authority.readRaw(ctx, grantPageKey[:], maxReplicatedMembershipGrantPageBytes)
+			if err != nil || !grantPage.Found {
+				return errors.Join(err, ErrReplicatedCatalogConflict)
+			}
+			grantGroups, err := openReplicatedMembershipGrantPage(grantPageKey.bucket(), grantPage.Value)
 			if err != nil {
 				return err
 			}
-		} else {
-			page := pages[pageKey.bucket()]
-			if page == nil {
-				result, err := authority.readRaw(ctx, pageKey[:], maxReplicatedMembershipGrantPageBytes)
+			if _, found := findReplicatedMembershipGrantGroup(grantGroups, grant.Group); !found {
+				return ErrReplicatedCatalogConflict
+			}
+			receiptKey, pageKey := replicatedReplicaReplacementReceiptKeys(grant.Group)
+			prior, err := authority.readRaw(ctx, receiptKey[:], maxReplicatedReplicaReplacementReceiptBytes)
+			if err != nil {
+				return err
+			}
+			version, found := next.replicaSetVersionForGroup(grant.Group)
+			if !found {
+				return ErrReplicatedCatalogConflict
+			}
+			var receipt []byte
+			if postRemove {
+				old, err := openReplicaReplacementReceipt(prior.Value)
+				previousVersion, found := cut.snapshot.replicaSetVersionForGroup(grant.Group)
+				if err != nil || !prior.Found || old.Grant != grant || old.NewGeneration != expectedGeneration || old.PostRemoveGeneration != 0 ||
+					old.NewHeadBytes != uint64(len(cut.head)) || old.NewHeadDigest != sha256.Sum256(cut.head) || !found || old.PublishedReplicaSetVersion != previousVersion {
+					return errors.Join(err, ErrReplicatedCatalogConflict)
+				}
+				old.PostRemoveGeneration, old.PostRemoveReplicaSetVersion = next.Generation(), version
+				old.PostRemoveHeadBytes, old.PostRemoveHeadDigest = uint64(len(head)), sha256.Sum256(head)
+				receipt, err = appendReplicaReplacementReceiptRecord(nil, old)
 				if err != nil {
 					return err
 				}
-				page = &replacementSetPage{key: bytes.Clone(pageKey[:]), prior: bytes.Clone(result.Value)}
-				if result.Found {
-					page.groups, err = openReplicaReplacementReceiptPage(pageKey.bucket(), result.Value)
+			} else {
+				page := pages[pageKey.bucket()]
+				if page == nil {
+					result, err := authority.readRaw(ctx, pageKey[:], maxReplicatedMembershipGrantPageBytes)
 					if err != nil {
 						return err
 					}
+					page = &replacementSetPage{key: bytes.Clone(pageKey[:]), prior: bytes.Clone(result.Value)}
+					if result.Found {
+						page.groups, err = openReplicaReplacementReceiptPage(pageKey.bucket(), result.Value)
+						if err != nil {
+							return err
+						}
+					}
+					pages[pageKey.bucket()] = page
 				}
-				pages[pageKey.bucket()] = page
-			}
-			index, found := findReplicatedMembershipGrantGroup(page.groups, grant.Group)
-			if prior.Found != found {
-				return ErrReplicatedCatalogConflict
-			}
-			if prior.Found {
-				old, err := openReplicaReplacementReceipt(prior.Value)
-				oldMatches := old.NewGeneration == expectedGeneration && old.NewHeadBytes == uint64(len(cut.head)) && old.NewHeadDigest == sha256.Sum256(cut.head)
-				postMatches := old.PostRemoveGeneration == expectedGeneration && old.PostRemoveHeadBytes == uint64(len(cut.head)) && old.PostRemoveHeadDigest == sha256.Sum256(cut.head)
-				if err != nil || old.Grant.Group != grant.Group || !oldMatches && !postMatches {
-					return errors.Join(err, ErrReplicatedCatalogConflict)
-				}
-			} else {
-				if len(page.groups) >= maxReplicatedMembershipGrantsPerPage {
+				index, found := findReplicatedMembershipGrantGroup(page.groups, grant.Group)
+				if prior.Found != found {
 					return ErrReplicatedCatalogConflict
 				}
-				page.groups = append(page.groups, raftmember.GroupKey{})
-				copy(page.groups[index+1:], page.groups[index:])
-				page.groups[index] = grant.Group
+				if prior.Found {
+					old, err := openReplicaReplacementReceipt(prior.Value)
+					oldMatches := old.NewGeneration == expectedGeneration && old.NewHeadBytes == uint64(len(cut.head)) && old.NewHeadDigest == sha256.Sum256(cut.head)
+					postMatches := old.PostRemoveGeneration == expectedGeneration && old.PostRemoveHeadBytes == uint64(len(cut.head)) && old.PostRemoveHeadDigest == sha256.Sum256(cut.head)
+					if err != nil || old.Grant.Group != grant.Group || !oldMatches && !postMatches {
+						return errors.Join(err, ErrReplicatedCatalogConflict)
+					}
+				} else {
+					if len(page.groups) >= maxReplicatedMembershipGrantsPerPage {
+						return ErrReplicatedCatalogConflict
+					}
+					page.groups = append(page.groups, raftmember.GroupKey{})
+					copy(page.groups[index+1:], page.groups[index:])
+					page.groups[index] = grant.Group
+				}
+				receipt, err = appendReplicaReplacementReceipt(nil, grant, cut.head, head, version)
+				if err != nil {
+					return err
+				}
 			}
-			receipt, err = appendReplicaReplacementReceipt(nil, grant, cut.head, head, version)
+			mutations = append(mutations, replacementSetCAS(bytes.Clone(receiptKey[:]), prior.Value, receipt))
+		}
+		// Canonical page order also makes outcome-unknown retries byte-identical
+		// when two groups hash to the same receipt directory page.
+		for bucket := 0; bucket < replicatedMembershipGrantPages; bucket++ {
+			page := pages[byte(bucket)]
+			if page == nil {
+				continue
+			}
+			raw, err := appendReplicaReplacementReceiptPage(nil, byte(bucket), page.groups)
 			if err != nil {
 				return err
 			}
+			mutations = append(mutations, replacementSetCAS(page.key, page.prior, raw))
 		}
-		mutations = append(mutations, replacementSetCAS(bytes.Clone(receiptKey[:]), prior.Value, receipt))
-	}
-	// Canonical page order also makes outcome-unknown retries byte-identical
-	// when two groups hash to the same receipt directory page.
-	for bucket := 0; bucket < replicatedMembershipGrantPages; bucket++ {
-		page := pages[byte(bucket)]
-		if page == nil {
-			continue
+		if len(mutations) > authority.session.bundle.maxMutations {
+			return ErrReplicatedCatalog
 		}
-		raw, err := appendReplicaReplacementReceiptPage(nil, byte(bucket), page.groups)
+		result, err := authority.session.MutateBatch(ctx, mutations)
 		if err != nil {
+			if authority.session.Status().Pending {
+				authority.pendingCatalog, authority.pendingExpected = certified, expectedGeneration
+				authority.pendingReplacementSet, authority.pendingReplacementSetPostRemove = ordered, postRemove
+				return errors.Join(err, ErrReplicatedCatalogPending)
+			}
 			return err
 		}
-		mutations = append(mutations, replacementSetCAS(page.key, page.prior, raw))
-	}
-	if len(mutations) > authority.session.bundle.maxMutations {
-		return ErrReplicatedCatalog
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	if err != nil {
-		if authority.session.Status().Pending {
-			authority.pendingCatalog, authority.pendingExpected = certified, expectedGeneration
-			authority.pendingReplacementSet, authority.pendingReplacementSetPostRemove = ordered, postRemove
-			return errors.Join(err, ErrReplicatedCatalogPending)
+		if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
+			return ErrReplicatedCatalogConflict
 		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	if err := authority.observePublishedCatalog(ctx, certified); err != nil {
-		return err
-	}
-	return authority.holder.publishReplicaReplacementSetAfter(expectedGeneration, certified, ordered, postRemove)
+		if result.Completion.ResultCode != replicatedstate.ResultApplied {
+			return ErrReplicatedCatalog
+		}
+		if err := authority.observePublishedCatalog(ctx, certified); err != nil {
+			return err
+		}
+		return authority.holder.publishReplicaReplacementSetAfter(expectedGeneration, certified, ordered, postRemove)
+	})
 }
 
 func replacementSetCAS(key, prior, next []byte) NativeMutation {

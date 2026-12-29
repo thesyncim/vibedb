@@ -13,21 +13,9 @@ import (
 // DistributedShardGroupID maps a (distribution, shard) pair deterministically to
 // a non-zero 64-bit participant group ID for distributedtxn.InteractiveCoordinator.
 func DistributedShardGroupID(dist distribution.DistributionName, shard distribution.ShardID) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := range len(dist) {
-		h ^= uint64(dist[i])
-		h *= prime64
-	}
-	h ^= 0
-	h *= prime64
-	for i := range len(shard) {
-		h ^= uint64(shard[i])
-		h *= prime64
-	}
+	h := fnv1aAppendString(fnv1aOffset64, string(dist))
+	h = fnv1aMix(h, 0)
+	h = fnv1aAppendString(h, string(shard))
 	if h == 0 {
 		return 1
 	}

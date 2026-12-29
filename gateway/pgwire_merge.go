@@ -426,11 +426,8 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		return driver.ErrSessionClosed
 	}
 	s := p.session
-	if s.state == driver.SessionClosed {
-		return driver.ErrSessionClosed
-	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return err
 	}
 	if p.explain {
 		return p.queryExplainInto(ctx, args, rows)
@@ -565,11 +562,11 @@ type mergeExecStats struct {
 
 func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mergeExecStats, error) {
 	s := p.session
-	if p.closed || s.state == driver.SessionClosed {
+	if p.closed {
 		return mergeExecStats{}, driver.ErrSessionClosed
 	}
-	if s.state == driver.SessionFailedTransaction {
-		return mergeExecStats{}, driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return mergeExecStats{}, err
 	}
 	if len(args) != p.params {
 		return mergeExecStats{}, ErrPlanParameters

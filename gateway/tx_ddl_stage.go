@@ -163,13 +163,7 @@ func (work *sessionDDLState) validateCreateTableForeignKeys(create *sqlast.Creat
 	}
 	var keys createTableKeys
 	keys.collect(create)
-	validateOne := func(childPtrs []string, refTable string, refPtrs []string) error {
-		if err := keys.validateColumns(childPtrs, refPtrs); err != nil {
-			return err
-		}
-		if strings.EqualFold(refTable, create.Table) {
-			return keys.validateSelfReference(len(childPtrs), refTable, refPtrs)
-		}
+	return keys.validateAll(create, false, false, strings.EqualFold, func(childPtrs []string, refTable string, refPtrs []string) error {
 		parentEntry, hasParent := work.tableEntry(refTable)
 		if !hasParent || parentEntry.flags&ddlTblShadow == 0 {
 			return nil
@@ -200,24 +194,7 @@ func (work *sessionDDLState) validateCreateTableForeignKeys(create *sqlast.Creat
 		}
 		return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
 			driver.ErrInvalidForeignKey, refTable)
-	}
-
-	for _, col := range create.Columns {
-		if col.ForeignKey != nil && col.Path != nil {
-			refPtrs := foreignKeyPointers(col.ForeignKey.RefColumns)
-			if err := validateOne([]string{string(col.Path.AppendPointer(nil))}, col.ForeignKey.RefTable, refPtrs); err != nil {
-				return err
-			}
-		}
-	}
-	for _, fk := range create.ForeignKeys {
-		childPtrs := foreignKeyPointers(fk.Columns)
-		refPtrs := foreignKeyPointers(fk.RefColumns)
-		if err := validateOne(childPtrs, fk.RefTable, refPtrs); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // checkReferencedTable checks foreign keys in the transaction's shadow catalog.
@@ -469,61 +446,19 @@ func (d sessionDDL) stageAlterTable(
 		ct.CheckNames = append(ct.CheckNames, alt.NewName)
 
 	case sqlast.AlterDropConstraint:
-		cname := alt.NewName
-		removed := false
-		for j := range ct.CheckSQLs {
-			if j < len(ct.CheckNames) && ct.CheckNames[j] == cname {
-				ct.CheckSQLs = append(ct.CheckSQLs[:j], ct.CheckSQLs[j+1:]...)
-				ct.CheckNames = append(ct.CheckNames[:j], ct.CheckNames[j+1:]...)
-				if j < len(ct.CheckConstraints) {
-					ct.CheckConstraints = append(ct.CheckConstraints[:j], ct.CheckConstraints[j+1:]...)
-				}
-				removed = true
-				break
-			}
-		}
-		if !removed {
-			for j := range ct.Columns {
-				if ct.Columns[j].CheckSQL != "" && ct.Columns[j].CheckName == cname {
-					ct.Columns[j].CheckName = ""
-					ct.Columns[j].CheckSQL = ""
-					ct.Columns[j].CheckExpr = nil
-					removed = true
-					break
-				}
-			}
-		}
-		if !removed {
+		if !alterCheckConstraint(ct, alt.NewName, "", true) {
 			if alt.IfExists {
 				return driver.Result{}, nil
 			}
-			return driver.Result{}, fmt.Errorf("%w: constraint %q of relation %q does not exist", driver.ErrConstraintNotFound, cname, table)
+			return driver.Result{}, fmt.Errorf("%w: constraint %q of relation %q does not exist", driver.ErrConstraintNotFound, alt.NewName, table)
 		}
 
 	case sqlast.AlterRenameConstraint:
 		oldName, newName := alt.OldName, alt.NewName
-		existing := collectDDLConstraintNames(table, ct)
-		if slices.Contains(existing, newName) {
+		if slices.Contains(collectDDLConstraintNames(table, ct), newName) {
 			return driver.Result{}, fmt.Errorf("%w: constraint %q for relation %q already exists", driver.ErrConstraintExists, newName, table)
 		}
-		renamed := false
-		for j := range ct.CheckNames {
-			if ct.CheckNames[j] == oldName {
-				ct.CheckNames[j] = newName
-				renamed = true
-				break
-			}
-		}
-		if !renamed {
-			for j := range ct.Columns {
-				if ct.Columns[j].CheckSQL != "" && ct.Columns[j].CheckName == oldName {
-					ct.Columns[j].CheckName = newName
-					renamed = true
-					break
-				}
-			}
-		}
-		if !renamed {
+		if !alterCheckConstraint(ct, oldName, newName, false) {
 			return driver.Result{}, fmt.Errorf("%w: constraint %q of relation %q does not exist", driver.ErrConstraintNotFound, oldName, table)
 		}
 

@@ -141,36 +141,19 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 			paramTypes = base.ParamTypes[:pl.fts.shardParamCount]
 		}
 
-		req := shardRequestPool.Get()
-		*req = shardservice.ShardRequest{
-			Authority:            base.Authority,
-			SQL:                  pl.fts.shardSQL,
-			Params:               params,
-			ParamTypes:           paramTypes,
-			Distribution:         base.Distribution,
-			Shard:                base.Shard,
-			AllocationGeneration: base.AllocationGeneration,
-			RoutingVersion:       base.RoutingVersion,
-			OwnershipEpoch:       base.OwnershipEpoch,
-			ReadPolicy:           base.ReadPolicy,
-			ReadCut:              base.ReadCut,
-			ExecutionMode:        shardservice.ExecutionReadOnly,
-			Deadline:             p.PerShardDeadline,
-			MaxRows:              p.PerShardRows,
-			MaxResultBytes:       p.PerShardBytes,
-			BucketBits:           base.BucketBits,
-			AccessScopes:         base.AccessScopes,
-			ReadFenceID:          base.ReadFenceID,
-			FTSGlobalScore: shardservice.FTSGlobalScoreRequest{
-				Query:        pl.fts.query,
-				GlobalStats:  globalStatsBytes,
-				ScoreCols:    pl.fts.scoreCols,
-				TextCol:      pl.fts.textCol,
-				StripTextCol: pl.fts.stripTextCol,
-				OrderByScore: pl.fts.orderByScore,
-				ScoreAsc:     pl.fts.scoreAsc,
-				TopK:         shardTopK,
-			},
+		req := newFTSReadRequest(base, p)
+		req.SQL = pl.fts.shardSQL
+		req.Params = params
+		req.ParamTypes = paramTypes
+		req.FTSGlobalScore = shardservice.FTSGlobalScoreRequest{
+			Query:        pl.fts.query,
+			GlobalStats:  globalStatsBytes,
+			ScoreCols:    pl.fts.scoreCols,
+			TextCol:      pl.fts.textCol,
+			StripTextCol: pl.fts.stripTextCol,
+			OrderByScore: pl.fts.orderByScore,
+			ScoreAsc:     pl.fts.scoreAsc,
+			TopK:         shardTopK,
 		}
 
 		sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
@@ -274,29 +257,12 @@ func (e *Executor) fanoutFTSStats(
 
 	runFanoutWorkers(opctx, len(pl.calls), workers, nil, func(i int) {
 		base := pl.calls[i].req
-		req := shardRequestPool.Get()
-		*req = shardservice.ShardRequest{
-			Authority:            base.Authority,
-			Distribution:         base.Distribution,
-			Shard:                base.Shard,
-			AllocationGeneration: base.AllocationGeneration,
-			RoutingVersion:       base.RoutingVersion,
-			OwnershipEpoch:       base.OwnershipEpoch,
-			ReadPolicy:           base.ReadPolicy,
-			ReadCut:              base.ReadCut,
-			ExecutionMode:        shardservice.ExecutionReadOnly,
-			Deadline:             p.PerShardDeadline,
-			MaxRows:              p.PerShardRows,
-			MaxResultBytes:       p.PerShardBytes,
-			BucketBits:           base.BucketBits,
-			AccessScopes:         base.AccessScopes,
-			ReadFenceID:          base.ReadFenceID,
-			FTSStats: shardservice.FTSStatsRequest{
-				Table:   pl.fts.table,
-				Path:    pl.fts.matchPath,
-				Query:   pl.fts.query,
-				ShardID: uint32(i),
-			},
+		req := newFTSReadRequest(base, p)
+		req.FTSStats = shardservice.FTSStatsRequest{
+			Table:   pl.fts.table,
+			Path:    pl.fts.matchPath,
+			Query:   pl.fts.query,
+			ShardID: uint32(i),
 		}
 
 		sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
@@ -322,6 +288,28 @@ func (e *Executor) fanoutFTSStats(
 		return firstErr
 	}
 	return opctx.Err()
+}
+
+func newFTSReadRequest(base *shardservice.ShardRequest, p Profile) *shardservice.ShardRequest {
+	req := shardRequestPool.Get()
+	*req = shardservice.ShardRequest{
+		Authority:            base.Authority,
+		Distribution:         base.Distribution,
+		Shard:                base.Shard,
+		AllocationGeneration: base.AllocationGeneration,
+		RoutingVersion:       base.RoutingVersion,
+		OwnershipEpoch:       base.OwnershipEpoch,
+		ReadPolicy:           base.ReadPolicy,
+		ReadCut:              base.ReadCut,
+		ExecutionMode:        shardservice.ExecutionReadOnly,
+		Deadline:             p.PerShardDeadline,
+		MaxRows:              p.PerShardRows,
+		MaxResultBytes:       p.PerShardBytes,
+		BucketBits:           base.BucketBits,
+		AccessScopes:         base.AccessScopes,
+		ReadFenceID:          base.ReadFenceID,
+	}
+	return req
 }
 
 // mergeTopK k-way merges already-sorted per-shard global-BM25 runs using

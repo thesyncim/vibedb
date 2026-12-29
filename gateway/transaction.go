@@ -513,28 +513,12 @@ func newTransactionTargetIndex(hint int) *transactionTargetIndex {
 }
 
 func hashTransactionTargetKey(k transactionTargetKey) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := range len(k.distribution) {
-		h ^= uint64(k.distribution[i])
-		h *= prime64
-	}
-	h ^= 0xff
-	h *= prime64
-	for i := range len(k.shard) {
-		h ^= uint64(k.shard[i])
-		h *= prime64
-	}
-	h ^= uint64(k.routingVersion)
-	h *= prime64
-	h ^= uint64(k.allocationGeneration)
-	h *= prime64
-	h ^= uint64(k.ownershipEpoch)
-	h *= prime64
-	return h
+	h := fnv1aAppendString(fnv1aOffset64, string(k.distribution))
+	h = fnv1aMix(h, 0xff)
+	h = fnv1aAppendString(h, string(k.shard))
+	h = fnv1aMix(h, uint64(k.routingVersion))
+	h = fnv1aMix(h, uint64(k.allocationGeneration))
+	return fnv1aMix(h, uint64(k.ownershipEpoch))
 }
 
 func (idx *transactionTargetIndex) len() int {

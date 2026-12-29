@@ -174,30 +174,13 @@ func (s *ReplicatedShardParticipantStore) heartbeatTxnRecord(
 	rev uint64,
 	participants int,
 ) (uint64, error) {
-	control := s.txnRecordControl(id, distributedtxn.ReplicatedHeartbeatInteractiveCoordinator, rev)
-	code, result, propErr := s.proposeTxnRecord(ctx, anchor, control)
-	if propErr == nil && code == replicatedstate.ResultApplied {
-		return result.Revision, nil
-	}
-	state, readErr := s.lookupTxnRecord(ctx, anchor, id, participants, nil)
-	switch {
-	case readErr != nil:
-		return rev, errors.Join(errTxnRecordUnknown, propErr, readErr)
-	case !state.Found || state.Status != txnRecordPending:
-		return rev, errTxnRecordDecided
-	case state.Revision != rev:
-		// Only the owner heartbeats, so a newer staging revision is this
-		// heartbeat having applied with its acknowledgment lost.
-		return state.Revision, nil
-	default:
-		return rev, errors.Join(errTxnRecordUnknown, propErr, txnRecordCodeError(code))
-	}
+	return s.raiseTxnRecordBegin(ctx, anchor, id, rev, participants, 0)
 }
 
 // raiseTxnRecordBegin heartbeats a staging record at revision rev with
-// begin wall begin, raising the record's begin to at least it, and returns
-// the new revision. errTxnRecordDecided reports a record that has left
-// Staging.
+// begin wall begin (when non-zero), raising the record's begin to at least it,
+// and returns the new revision. errTxnRecordDecided reports a record that has
+// left Staging.
 func (s *ReplicatedShardParticipantStore) raiseTxnRecordBegin(
 	ctx context.Context,
 	anchor uint64,
@@ -218,9 +201,9 @@ func (s *ReplicatedShardParticipantStore) raiseTxnRecordBegin(
 		return rev, errors.Join(errTxnRecordUnknown, propErr, readErr)
 	case !state.Found || state.Status != txnRecordPending:
 		return rev, errTxnRecordDecided
-	case state.Revision != rev && state.BeginWall >= begin:
-		// Only the owner heartbeats: a newer staging revision carrying this
-		// begin is this raise having applied with its acknowledgment lost.
+	case state.Revision != rev && (begin == 0 || state.BeginWall >= begin):
+		// Only the owner heartbeats: a newer staging revision (carrying this
+		// begin, when set) is this heartbeat having applied with its ack lost.
 		return state.Revision, nil
 	default:
 		return rev, errors.Join(errTxnRecordUnknown, propErr, txnRecordCodeError(code))

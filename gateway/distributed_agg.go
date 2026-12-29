@@ -360,16 +360,7 @@ func hashInt64Key(v int64, isNull uint8) uint64 {
 }
 
 func hashBytesFNV1a(b []byte) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= prime64
-	}
-	return splitmix64(h)
+	return splitmix64(fnv1aAppendBytes(fnv1aOffset64, b))
 }
 
 func (t *PartialAggTable) allocGroup() int {

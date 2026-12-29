@@ -147,16 +147,8 @@ func (reader *durableRequestRecipeStreamReader) resetAndReadHeader() error {
 	contract := &reader.Contract
 	contract.CatalogGeneration = binary.LittleEndian.Uint64(recipe[offset : offset+8])
 	offset += 8
-	digests := []*replication.Digest{
-		&contract.KeyDigest, &contract.RequestDigest, &contract.KernelSemanticsDigest,
-		&contract.ApplyContractDigest, &contract.TransactionManifestDigest,
-		&contract.RetryHomeDerivationDigest, &contract.ClockContractDigest,
-		&contract.CoordinatorIdentityDigest, &contract.SchemaManifestDigest,
-		&contract.LineageForwardingDigest, &contract.InitialStateDigest,
-		&contract.CommitTerminalStateDigest, &contract.AbortTerminalStateDigest,
-		&contract.TerminalSummaryDigest,
-	}
-	for _, digest := range digests {
+	d1, d2, values := durableRequestHeaderDigests(contract)
+	for _, digest := range d1 {
 		copy(digest[:], recipe[offset:offset+32])
 		offset += 32
 	}
@@ -164,12 +156,7 @@ func (reader *durableRequestRecipeStreamReader) resetAndReadHeader() error {
 	offset += 16
 	contract.PinEpoch = binary.LittleEndian.Uint64(recipe[offset : offset+8])
 	offset += 8
-	digests = []*replication.Digest{
-		&contract.PinDigest, &contract.RouteSchemaCertificateDigest,
-		&contract.TerminalContractDigest, &contract.ProtocolProgramDigest,
-		&contract.ResultGrammarDigest, &contract.RetirementWitnessDigest,
-	}
-	for _, digest := range digests {
+	for _, digest := range d2 {
 		copy(digest[:], recipe[offset:offset+32])
 		offset += 32
 	}
@@ -177,12 +164,6 @@ func (reader *durableRequestRecipeStreamReader) resetAndReadHeader() error {
 	offset += 4
 	contract.AbortTransitionTag = binary.LittleEndian.Uint32(recipe[offset : offset+4])
 	offset += 4
-	values := []*uint64{
-		&contract.TargetCount, &contract.CommitFinalWaveCount,
-		&contract.AbortFinalWaveCount, &contract.MaxPendingWaveBytes,
-		&contract.MaxContinuationBytes, &contract.MaxTerminalBytes,
-		&contract.MaxActivePayloadBytes, &contract.MaxActivePayloadChunks,
-	}
 	for _, value := range values {
 		*value = binary.LittleEndian.Uint64(recipe[offset : offset+8])
 		offset += 8

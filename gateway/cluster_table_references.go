@@ -178,18 +178,9 @@ func (s *ReplicatedShardParticipantStore) referencingShardKeys(ctx context.Conte
 	if keys.compared {
 		columns = slices.Concat(pkCols, keys.cols)
 	}
-	req := &shardservice.ShardRequest{
-		Distribution:         route.Distribution,
-		Shard:                route.Shard,
-		AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
-		RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
-		OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
-		ExecutionMode:        shardservice.ExecutionReadOnly,
-		ReadPolicy:           shardservice.ReadStrong,
-		CommittedRead:        true,
-		SQL:                  keys.query(columns),
-		Params:               keys.params,
-	}
+	req := replicatedReadRouteRequest(route, 0, 0, 0, keys.query(columns))
+	req.CommittedRead = true
+	req.Params = keys.params
 	if txn != 0 {
 		req.CommittedReadTransaction, req.CommittedReadRelation = s.deriveTxnID(txn), profile.Relation
 	}

@@ -508,182 +508,16 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaReplacement(
 	return authority.publishReplicaReplacement(ctx, expectedGeneration, next, expected, nil)
 }
 
-func (authority *ReplicatedCatalogAuthority) publishReplicaReplacement(ctx context.Context, expectedGeneration uint64, next *Snapshot, expected membershipgrant.Grant, publication *groupTransitionPublication) error {
-	if authority == nil || authority.session == nil || ctx == nil || next == nil ||
-		!expected.Valid() || expected.CatalogGeneration != expectedGeneration ||
-		expectedGeneration == ^uint64(0) || authority.session.bundle.maxMutations < 4 {
-		return ErrReplicatedCatalog
-	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return err
-	}
-	if cut.snapshot.Generation() != expectedGeneration ||
-		next.Generation() != expectedGeneration+1 {
-		return ErrCatalogGenerationMismatch
-	}
-	current, err := cut.snapshot.initialCatalogState()
-	if err != nil {
-		return err
-	}
-	certified, err := current.advanceCatalogStateReplicaReplacement(next, expected)
-	if err != nil {
-		return err
-	}
-	if certified.Generation() != next.Generation() {
-		return ErrReplicatedCatalogConflict
-	}
-
-	recordKey, pageKey := replicatedMembershipGrantKeys(expected.Group)
-	record, err := authority.readRaw(ctx, recordKey[:], maxReplicatedMembershipGrantBytes)
-	if err != nil {
-		return err
-	}
-	if !record.Found {
-		return ErrReplicatedCatalogConflict
-	}
-	stored, err := openReplicatedMembershipGrant(record.Value)
-	if err != nil || stored != expected {
-		return errors.Join(err, ErrReplicatedCatalogConflict)
-	}
-	page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedMembershipGrantPageBytes)
-	if err != nil {
-		return err
-	}
-	if !page.Found {
-		return ErrReplicatedCatalogConflict
-	}
-	groups, err := openReplicatedMembershipGrantPage(pageKey.bucket(), page.Value)
-	if err != nil {
-		return err
-	}
-	_, found := findReplicatedMembershipGrantGroup(groups, expected.Group)
-	if !found {
-		return ErrReplicatedCatalogConflict
-	}
-	receiptKey, receiptPageKey := replicatedReplicaReplacementReceiptKeys(expected.Group)
-	priorReceipt, err := authority.readRaw(
-		ctx, receiptKey[:], maxReplicatedReplicaReplacementReceiptBytes,
-	)
-	if err != nil {
-		return err
-	}
-	receiptPage, err := authority.readRaw(
-		ctx, receiptPageKey[:], maxReplicatedMembershipGrantPageBytes,
-	)
-	if err != nil {
-		return err
-	}
-	var receiptGroups []raftmember.GroupKey
-	if receiptPage.Found {
-		receiptGroups, err = openReplicaReplacementReceiptPage(
-			receiptPageKey.bucket(), receiptPage.Value,
-		)
-		if err != nil {
-			return err
-		}
-	}
-	receiptPosition, receiptFound := findReplicatedMembershipGrantGroup(
-		receiptGroups, expected.Group,
-	)
-	if priorReceipt.Found != receiptFound {
-		return ErrReplicatedCatalogConflict
-	}
-	if priorReceipt.Found {
-		prior, openErr := openReplicaReplacementReceipt(priorReceipt.Value)
-		priorHeadMatches := prior.NewGeneration == cut.snapshot.Generation() &&
-			prior.NewHeadBytes == uint64(len(cut.head)) &&
-			prior.NewHeadDigest == sha256.Sum256(cut.head)
-		postHeadMatches := prior.PostRemoveGeneration == cut.snapshot.Generation() &&
-			prior.PostRemoveHeadBytes == uint64(len(cut.head)) &&
-			prior.PostRemoveHeadDigest == sha256.Sum256(cut.head)
-		if openErr != nil || prior.Grant.Group != expected.Group ||
-			(!priorHeadMatches && !postHeadMatches) {
-			return errors.Join(openErr, ErrReplicatedCatalogConflict)
-		}
-	} else {
-		if len(receiptGroups) >= maxReplicatedMembershipGrantsPerPage {
-			return ErrReplicatedCatalogConflict
-		}
-		receiptGroups = append(receiptGroups, raftmember.GroupKey{})
-		copy(receiptGroups[receiptPosition+1:], receiptGroups[receiptPosition:])
-		receiptGroups[receiptPosition] = expected.Group
-	}
-
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedCatalogDocument(
-		authority.scratch, certified, maxReplicatedCatalogBytes,
-	)
-	if err != nil {
-		return ErrCatalogTooLarge
-	}
-	nextWitness, err := appendReplicatedCatalogHeadWitness(
-		nil, certified.Generation(), authority.scratch,
-	)
-	if err != nil {
-		return err
-	}
-	publishedReplicaSetVersion, found := certified.replicaSetVersionForGroup(expected.Group)
-	if !found {
-		return ErrReplicatedCatalogConflict
-	}
-	receipt, err := appendReplicaReplacementReceipt(
-		nil, expected, cut.head, authority.scratch, publishedReplicaSetVersion,
-	)
-	if err != nil {
-		return err
-	}
-	headDigest := sha256.Sum256(cut.head)
-	witnessDigest := sha256.Sum256(cut.witness)
-	mutations := make([]NativeMutation, 0, 4)
-	mutations = append(mutations,
-		NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadKey, Value: authority.scratch,
-			ExpectedValueLength: uint64(len(cut.head)),
-			ExpectedValueDigest: replication.Digest(headDigest)},
-		NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadWitnessKey, Value: nextWitness,
-			ExpectedValueLength: uint64(len(cut.witness)),
-			ExpectedValueDigest: replication.Digest(witnessDigest)},
-	)
-	if priorReceipt.Found {
-		digest := sha256.Sum256(priorReceipt.Value)
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: receiptKey[:], Value: receipt,
-			ExpectedValueLength: uint64(len(priorReceipt.Value)),
-			ExpectedValueDigest: replication.Digest(digest)})
-	} else {
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutAbsentOrEqual,
-			Key: receiptKey[:], Value: receipt})
-		receiptPageBytes, pageErr := appendReplicaReplacementReceiptPage(
-			nil, receiptPageKey.bucket(), receiptGroups,
-		)
-		if pageErr != nil {
-			return pageErr
-		}
-		if receiptPage.Found {
-			digest := sha256.Sum256(receiptPage.Value)
-			mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-				Key: receiptPageKey[:], Value: receiptPageBytes,
-				ExpectedValueLength: uint64(len(receiptPage.Value)),
-				ExpectedValueDigest: replication.Digest(digest)})
-		} else {
-			mutations = append(mutations, NativeMutation{Kind: replication.MutationPutAbsentOrEqual,
-				Key: receiptPageKey[:], Value: receiptPageBytes})
-		}
-	}
+func (authority *ReplicatedCatalogAuthority) commitReplicaReplacement(
+	ctx context.Context,
+	expectedGeneration uint64,
+	cut replicatedCatalogCut,
+	next *Snapshot,
+	expected membershipgrant.Grant,
+	postRemoveVersion uint64,
+	publication *groupTransitionPublication,
+	mutations []NativeMutation,
+) error {
 	extra, err := authority.groupTransitionMutations(ctx, publication, cut.snapshot, next)
 	if err != nil {
 		return err
@@ -695,9 +529,9 @@ func (authority *ReplicatedCatalogAuthority) publishReplicaReplacement(ctx conte
 	result, err := authority.session.MutateBatch(ctx, mutations)
 	if err != nil {
 		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
-			authority.pendingCatalog, authority.pendingExpected = certified, expectedGeneration
+			authority.pendingCatalog, authority.pendingExpected = next, expectedGeneration
 			authority.pendingGrant = expected
-			authority.pendingPostRemoveReplicaSetVersion = 0
+			authority.pendingPostRemoveReplicaSetVersion = postRemoveVersion
 			return errors.Join(ErrReplicatedCatalogPending, err)
 		}
 		return err
@@ -708,12 +542,152 @@ func (authority *ReplicatedCatalogAuthority) publishReplicaReplacement(ctx conte
 	if result.Completion.ResultCode != replicatedstate.ResultApplied {
 		return ErrReplicatedCatalog
 	}
-	if err = authority.observePublishedCatalog(ctx, certified); err != nil {
+	if err = authority.observePublishedCatalog(ctx, next); err != nil {
 		return err
 	}
-	return authority.holder.publishReplicaReplacementAfter(
-		expectedGeneration, certified, expected,
-	)
+	if postRemoveVersion != 0 {
+		return authority.holder.publishReplicaReplacementPostRemoveAfter(expectedGeneration, next, expected, postRemoveVersion)
+	}
+	return authority.holder.publishReplicaReplacementAfter(expectedGeneration, next, expected)
+}
+
+func replicaReplacementHeadMutations(cut replicatedCatalogCut, nextHead, nextWitness []byte) []NativeMutation {
+	headDigest := sha256.Sum256(cut.head)
+	witnessDigest := sha256.Sum256(cut.witness)
+	return []NativeMutation{
+		{Kind: replication.MutationPutDigestEqual,
+			Key: replicatedCatalogHeadKey, Value: nextHead,
+			ExpectedValueLength: uint64(len(cut.head)),
+			ExpectedValueDigest: replication.Digest(headDigest)},
+		{Kind: replication.MutationPutDigestEqual,
+			Key: replicatedCatalogHeadWitnessKey, Value: nextWitness,
+			ExpectedValueLength: uint64(len(cut.witness)),
+			ExpectedValueDigest: replication.Digest(witnessDigest)},
+	}
+}
+
+func (authority *ReplicatedCatalogAuthority) encodeCatalogHeadAndWitness(next *Snapshot) ([]byte, error) {
+	authority.scratch = authority.scratch[:0]
+	var err error
+	authority.scratch, err = appendReplicatedCatalogDocument(authority.scratch, next, maxReplicatedCatalogBytes)
+	if err != nil {
+		return nil, ErrCatalogTooLarge
+	}
+	return appendReplicatedCatalogHeadWitness(nil, next.Generation(), authority.scratch)
+}
+
+func (authority *ReplicatedCatalogAuthority) publishReplicaReplacement(ctx context.Context, expectedGeneration uint64, next *Snapshot, expected membershipgrant.Grant, publication *groupTransitionPublication) error {
+	if authority == nil || authority.session == nil || ctx == nil || next == nil ||
+		!expected.Valid() || expected.CatalogGeneration != expectedGeneration ||
+		expectedGeneration == ^uint64(0) || authority.session.bundle.maxMutations < 4 {
+		return ErrReplicatedCatalog
+	}
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		cut, err := authority.readCatalogCut(ctx)
+		if err != nil {
+			return err
+		}
+		if cut.snapshot.Generation() != expectedGeneration || next.Generation() != expectedGeneration+1 {
+			return ErrCatalogGenerationMismatch
+		}
+		current, err := cut.snapshot.initialCatalogState()
+		if err != nil {
+			return err
+		}
+		certified, err := current.advanceCatalogStateReplicaReplacement(next, expected)
+		if err != nil {
+			return err
+		}
+		if certified.Generation() != next.Generation() {
+			return ErrReplicatedCatalogConflict
+		}
+
+		recordKey, pageKey := replicatedMembershipGrantKeys(expected.Group)
+		record, err := authority.readRaw(ctx, recordKey[:], maxReplicatedMembershipGrantBytes)
+		if err != nil {
+			return err
+		}
+		if !record.Found {
+			return ErrReplicatedCatalogConflict
+		}
+		stored, err := openReplicatedMembershipGrant(record.Value)
+		if err != nil || stored != expected {
+			return errors.Join(err, ErrReplicatedCatalogConflict)
+		}
+		page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedMembershipGrantPageBytes)
+		if err != nil {
+			return err
+		}
+		if !page.Found {
+			return ErrReplicatedCatalogConflict
+		}
+		groups, err := openReplicatedMembershipGrantPage(pageKey.bucket(), page.Value)
+		if err != nil {
+			return err
+		}
+		if _, found := findReplicatedMembershipGrantGroup(groups, expected.Group); !found {
+			return ErrReplicatedCatalogConflict
+		}
+		receiptKey, receiptPageKey := replicatedReplicaReplacementReceiptKeys(expected.Group)
+		priorReceipt, err := authority.readRaw(ctx, receiptKey[:], maxReplicatedReplicaReplacementReceiptBytes)
+		if err != nil {
+			return err
+		}
+		receiptPage, err := authority.readRaw(ctx, receiptPageKey[:], maxReplicatedMembershipGrantPageBytes)
+		if err != nil {
+			return err
+		}
+		var receiptGroups []raftmember.GroupKey
+		if receiptPage.Found {
+			receiptGroups, err = openReplicaReplacementReceiptPage(receiptPageKey.bucket(), receiptPage.Value)
+			if err != nil {
+				return err
+			}
+		}
+		receiptPosition, receiptFound := findReplicatedMembershipGrantGroup(receiptGroups, expected.Group)
+		if priorReceipt.Found != receiptFound {
+			return ErrReplicatedCatalogConflict
+		}
+		if priorReceipt.Found {
+			prior, openErr := openReplicaReplacementReceipt(priorReceipt.Value)
+			headSum := sha256.Sum256(cut.head)
+			priorHeadMatches := prior.NewGeneration == cut.snapshot.Generation() &&
+				prior.NewHeadBytes == uint64(len(cut.head)) && prior.NewHeadDigest == headSum
+			postHeadMatches := prior.PostRemoveGeneration == cut.snapshot.Generation() &&
+				prior.PostRemoveHeadBytes == uint64(len(cut.head)) && prior.PostRemoveHeadDigest == headSum
+			if openErr != nil || prior.Grant.Group != expected.Group || (!priorHeadMatches && !postHeadMatches) {
+				return errors.Join(openErr, ErrReplicatedCatalogConflict)
+			}
+		} else {
+			if len(receiptGroups) >= maxReplicatedMembershipGrantsPerPage {
+				return ErrReplicatedCatalogConflict
+			}
+			receiptGroups = slices.Insert(receiptGroups, receiptPosition, expected.Group)
+		}
+
+		nextWitness, err := authority.encodeCatalogHeadAndWitness(certified)
+		if err != nil {
+			return err
+		}
+		publishedReplicaSetVersion, found := certified.replicaSetVersionForGroup(expected.Group)
+		if !found {
+			return ErrReplicatedCatalogConflict
+		}
+		receipt, err := appendReplicaReplacementReceipt(nil, expected, cut.head, authority.scratch, publishedReplicaSetVersion)
+		if err != nil {
+			return err
+		}
+		mutations := append(make([]NativeMutation, 0, 4), replicaReplacementHeadMutations(cut, authority.scratch, nextWitness)...)
+		mutations = append(mutations, scalingRecordMutation(priorReceipt, receiptKey[:], receipt))
+		if !priorReceipt.Found {
+			receiptPageBytes, pageErr := appendReplicaReplacementReceiptPage(nil, receiptPageKey.bucket(), receiptGroups)
+			if pageErr != nil {
+				return pageErr
+			}
+			mutations = append(mutations, scalingDirectoryMutation(receiptPage, receiptPageKey[:], receiptPageBytes))
+		}
+		return authority.commitReplicaReplacement(ctx, expectedGeneration, cut, certified, expected, 0, publication, mutations)
+	})
 }
 
 // PublishReplicaReplacementPostRemove publishes the adjacent fence-only cut
@@ -740,119 +714,54 @@ func (authority *ReplicatedCatalogAuthority) publishReplicaReplacementPostRemove
 		observedReplicaSetVersion == 0 || authority.session.bundle.maxMutations < 3 {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return err
-	}
-	if cut.snapshot.Generation() != expectedGeneration {
-		return ErrCatalogGenerationMismatch
-	}
-	if err = cut.snapshot.validateReplicaReplacementPostRemoveTransition(next, expected, observedReplicaSetVersion); err != nil {
-		return err
-	}
-	publishedReplicaSetVersion, found := cut.snapshot.replicaSetVersionForGroup(expected.Group)
-	if !found || observedReplicaSetVersion <= publishedReplicaSetVersion {
-		return ErrReplicatedCatalogConflict
-	}
-	receiptKey, _ := replicatedReplicaReplacementReceiptKeys(expected.Group)
-	receiptResult, err := authority.readRaw(
-		ctx, receiptKey[:], maxReplicatedReplicaReplacementReceiptBytes,
-	)
-	if err != nil {
-		return err
-	}
-	if !receiptResult.Found {
-		return ErrReplicatedCatalogConflict
-	}
-	receipt, err := openReplicaReplacementReceipt(receiptResult.Value)
-	if err != nil || !found || receipt.Grant != expected ||
-		receipt.NewGeneration != expectedGeneration ||
-		receipt.PublishedReplicaSetVersion != publishedReplicaSetVersion ||
-		receipt.NewHeadBytes != uint64(len(cut.head)) ||
-		receipt.NewHeadDigest != sha256.Sum256(cut.head) ||
-		receipt.PostRemoveGeneration != 0 {
-		return errors.Join(err, ErrReplicatedCatalogConflict)
-	}
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedCatalogDocument(
-		authority.scratch, next, maxReplicatedCatalogBytes,
-	)
-	if err != nil {
-		return ErrCatalogTooLarge
-	}
-	nextWitness, err := appendReplicatedCatalogHeadWitness(
-		nil, next.Generation(), authority.scratch,
-	)
-	if err != nil {
-		return err
-	}
-	receipt.PostRemoveGeneration = next.Generation()
-	receipt.PostRemoveReplicaSetVersion = observedReplicaSetVersion
-	receipt.PostRemoveHeadBytes = uint64(len(authority.scratch))
-	receipt.PostRemoveHeadDigest = sha256.Sum256(authority.scratch)
-	updatedReceipt, err := appendReplicaReplacementReceiptRecord(nil, receipt)
-	if err != nil {
-		return err
-	}
-	headDigest := sha256.Sum256(cut.head)
-	witnessDigest := sha256.Sum256(cut.witness)
-	receiptDigest := sha256.Sum256(receiptResult.Value)
-	mutations := []NativeMutation{
-		{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadKey, Value: authority.scratch,
-			ExpectedValueLength: uint64(len(cut.head)),
-			ExpectedValueDigest: replication.Digest(headDigest)},
-		{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadWitnessKey, Value: nextWitness,
-			ExpectedValueLength: uint64(len(cut.witness)),
-			ExpectedValueDigest: replication.Digest(witnessDigest)},
-		{Kind: replication.MutationPutDigestEqual,
-			Key: receiptKey[:], Value: updatedReceipt,
-			ExpectedValueLength: uint64(len(receiptResult.Value)),
-			ExpectedValueDigest: replication.Digest(receiptDigest)},
-	}
-	extra, err := authority.groupTransitionMutations(ctx, publication, cut.snapshot, next)
-	if err != nil {
-		return err
-	}
-	mutations = append(mutations, extra...)
-	if len(mutations) > authority.session.bundle.maxMutations {
-		return ErrReplicatedCatalog
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	if err != nil {
-		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
-			authority.pendingCatalog, authority.pendingExpected = next, expectedGeneration
-			authority.pendingGrant = expected
-			authority.pendingPostRemoveReplicaSetVersion = observedReplicaSetVersion
-			return errors.Join(ErrReplicatedCatalogPending, err)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		cut, err := authority.readCatalogCut(ctx)
+		if err != nil {
+			return err
 		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	if err = authority.observePublishedCatalog(ctx, next); err != nil {
-		return err
-	}
-	return authority.holder.publishReplicaReplacementPostRemoveAfter(
-		expectedGeneration, next, expected, observedReplicaSetVersion,
-	)
+		if cut.snapshot.Generation() != expectedGeneration {
+			return ErrCatalogGenerationMismatch
+		}
+		if err = cut.snapshot.validateReplicaReplacementPostRemoveTransition(next, expected, observedReplicaSetVersion); err != nil {
+			return err
+		}
+		publishedReplicaSetVersion, found := cut.snapshot.replicaSetVersionForGroup(expected.Group)
+		if !found || observedReplicaSetVersion <= publishedReplicaSetVersion {
+			return ErrReplicatedCatalogConflict
+		}
+		receiptKey, _ := replicatedReplicaReplacementReceiptKeys(expected.Group)
+		receiptResult, err := authority.readRaw(ctx, receiptKey[:], maxReplicatedReplicaReplacementReceiptBytes)
+		if err != nil {
+			return err
+		}
+		if !receiptResult.Found {
+			return ErrReplicatedCatalogConflict
+		}
+		receipt, err := openReplicaReplacementReceipt(receiptResult.Value)
+		if err != nil || receipt.Grant != expected ||
+			receipt.NewGeneration != expectedGeneration ||
+			receipt.PublishedReplicaSetVersion != publishedReplicaSetVersion ||
+			receipt.NewHeadBytes != uint64(len(cut.head)) ||
+			receipt.NewHeadDigest != sha256.Sum256(cut.head) ||
+			receipt.PostRemoveGeneration != 0 {
+			return errors.Join(err, ErrReplicatedCatalogConflict)
+		}
+		nextWitness, err := authority.encodeCatalogHeadAndWitness(next)
+		if err != nil {
+			return err
+		}
+		receipt.PostRemoveGeneration = next.Generation()
+		receipt.PostRemoveReplicaSetVersion = observedReplicaSetVersion
+		receipt.PostRemoveHeadBytes = uint64(len(authority.scratch))
+		receipt.PostRemoveHeadDigest = sha256.Sum256(authority.scratch)
+		updatedReceipt, err := appendReplicaReplacementReceiptRecord(nil, receipt)
+		if err != nil {
+			return err
+		}
+		mutations := append(replicaReplacementHeadMutations(cut, authority.scratch, nextWitness),
+			scalingRecordMutation(receiptResult, receiptKey[:], updatedReceipt))
+		return authority.commitReplicaReplacement(ctx, expectedGeneration, cut, next, expected, observedReplicaSetVersion, publication, mutations)
+	})
 }
 
 // FinalizeReplicaReplacement revokes one exact grant only after the caller has

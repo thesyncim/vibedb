@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedagg"
@@ -243,40 +241,7 @@ func (s *exchangeStage) parallel(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan uint32)
-	var wg sync.WaitGroup
-	errs := make([]error, len(s.targets))
-	var failed atomic.Bool
-	for range s.concurrency {
-		wg.Go(func() {
-			for partition := range jobs {
-				if err := operation(workCtx, partition); err != nil {
-					errs[partition] = err
-					if failed.CompareAndSwap(false, true) {
-						cancel()
-					}
-					return
-				}
-			}
-		})
-	}
-	go func() {
-		defer close(jobs)
-		for partition := range s.targets {
-			select {
-			case jobs <- uint32(partition):
-			case <-workCtx.Done():
-				return
-			}
-		}
-	}()
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
+	return runExchangePartitions(ctx, len(s.targets), s.concurrency, func(workCtx context.Context, partition int) error {
+		return operation(workCtx, uint32(partition))
+	})
 }

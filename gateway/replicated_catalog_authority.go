@@ -1054,92 +1054,77 @@ func (authority *ReplicatedCatalogAuthority) RetryPending(ctx context.Context) e
 	return authority.retryCatalogPending(ctx, nil)
 }
 
+func (authority *ReplicatedCatalogAuthority) clearPendingLocked() {
+	authority.pendingCatalog = nil
+	authority.pendingReplacementSet = nil
+	authority.pendingReplacementSetPostRemove = false
+	authority.pendingExpected = 0
+	authority.pendingOwned = false
+	authority.pendingGrant = membershipgrant.Grant{}
+	authority.pendingPostRemoveReplicaSetVersion = 0
+}
+
 func (authority *ReplicatedCatalogAuthority) retryCatalogPending(ctx context.Context, split *RequestLedgerSplit) error {
 	if authority == nil || authority.session == nil || ctx == nil {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if !authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	// Match and replay under the same lock. Another operation can acquire the
-	// shared session between observing a lost reply and asking to retry it.
-	if split != nil && !authority.pendingSplitMatches(split) {
-		return ErrReplicatedCatalogPending
-	}
-	result, err := authority.session.RetryPending(ctx)
-	if err != nil {
-		return errors.Join(ErrReplicatedCatalogPending, err)
-	}
-	authority.pendingSplitParent, authority.pendingSplitEpoch = replication.Digest{}, 0
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		authority.pendingCatalog = nil
-		authority.pendingReplacementSet = nil
-		authority.pendingReplacementSetPostRemove = false
-		authority.pendingExpected = 0
-		authority.pendingOwned = false
-		authority.pendingGrant = membershipgrant.Grant{}
-		authority.pendingPostRemoveReplicaSetVersion = 0
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		authority.pendingCatalog = nil
-		authority.pendingReplacementSet = nil
-		authority.pendingReplacementSetPostRemove = false
-		authority.pendingExpected = 0
-		authority.pendingOwned = false
-		authority.pendingGrant = membershipgrant.Grant{}
-		authority.pendingPostRemoveReplicaSetVersion = 0
-		return ErrReplicatedCatalog
-	}
-	if authority.pendingCatalog != nil {
-		published := authority.pendingCatalog
-		owned := authority.pendingOwned
-		expected := authority.pendingExpected
-		grant := authority.pendingGrant
-		set, setPostRemove := authority.pendingReplacementSet, authority.pendingReplacementSetPostRemove
-		postRemoveReplicaSetVersion := authority.pendingPostRemoveReplicaSetVersion
-		// RetryPending has now settled the durable command. Clear the local
-		// retry witness even when route-seed durability seals this authority;
-		// CompleteQuiescedHandoff must be able to retire a non-pending session.
-		authority.pendingCatalog = nil
-		authority.pendingReplacementSet = nil
-		authority.pendingReplacementSetPostRemove = false
-		authority.pendingExpected = 0
-		authority.pendingOwned = false
-		authority.pendingGrant = membershipgrant.Grant{}
-		authority.pendingPostRemoveReplicaSetVersion = 0
-		if err = authority.observePublishedCatalog(ctx, published); err != nil {
+	return authority.withMutation(ctx, false, func(ctx context.Context) error {
+		if !authority.session.Status().Pending {
+			return ErrReplicatedCatalogPending
+		}
+		// Match and replay under the same lock. Another operation can acquire the
+		// shared session between observing a lost reply and asking to retry it.
+		if split != nil && !authority.pendingSplitMatches(split) {
+			return ErrReplicatedCatalogPending
+		}
+		result, err := authority.session.RetryPending(ctx)
+		if err != nil {
+			return errors.Join(ErrReplicatedCatalogPending, err)
+		}
+		authority.pendingSplitParent, authority.pendingSplitEpoch = replication.Digest{}, 0
+		if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
+			authority.clearPendingLocked()
+			return ErrReplicatedCatalogConflict
+		}
+		if result.Completion.ResultCode != replicatedstate.ResultApplied {
+			authority.clearPendingLocked()
+			return ErrReplicatedCatalog
+		}
+		if authority.pendingCatalog != nil {
+			published := authority.pendingCatalog
+			owned := authority.pendingOwned
+			expected := authority.pendingExpected
+			grant := authority.pendingGrant
+			set, setPostRemove := authority.pendingReplacementSet, authority.pendingReplacementSetPostRemove
+			postRemoveReplicaSetVersion := authority.pendingPostRemoveReplicaSetVersion
+			// RetryPending has now settled the durable command. Clear the local
+			// retry witness even when route-seed durability seals this authority;
+			// CompleteQuiescedHandoff must be able to retire a non-pending session.
+			authority.clearPendingLocked()
+			if err = authority.observePublishedCatalog(ctx, published); err != nil {
+				return err
+			}
+			if owned {
+				raw, encodeErr := appendReplicatedCatalogDocument(nil, published, maxReplicatedCatalogBytes)
+				if encodeErr != nil {
+					return encodeErr
+				}
+				_, err = authority.publishReadCatalogCut(ctx, published, raw)
+			} else if len(set) != 0 {
+				err = authority.holder.publishReplicaReplacementSetAfter(expected, published, set, setPostRemove)
+			} else if postRemoveReplicaSetVersion != 0 && grant.Valid() {
+				err = authority.holder.publishReplicaReplacementPostRemoveAfter(
+					expected, published, grant, postRemoveReplicaSetVersion,
+				)
+			} else if grant.Valid() {
+				err = authority.holder.publishReplicaReplacementAfter(
+					expected, published, grant,
+				)
+			} else {
+				err = authority.publishCommittedCatalogAfter(expected, published)
+			}
 			return err
 		}
-		if owned {
-			raw, encodeErr := appendReplicatedCatalogDocument(nil, published, maxReplicatedCatalogBytes)
-			if encodeErr != nil {
-				return encodeErr
-			}
-			_, err = authority.publishReadCatalogCut(ctx, published, raw)
-		} else if len(set) != 0 {
-			err = authority.holder.publishReplicaReplacementSetAfter(expected, published, set, setPostRemove)
-		} else if postRemoveReplicaSetVersion != 0 && grant.Valid() {
-			err = authority.holder.publishReplicaReplacementPostRemoveAfter(
-				expected, published, grant, postRemoveReplicaSetVersion,
-			)
-		} else if grant.Valid() {
-			err = authority.holder.publishReplicaReplacementAfter(
-				expected, published, grant,
-			)
-		} else {
-			err = authority.publishCommittedCatalogAfter(expected, published)
-		}
-		return err
-	}
-	return nil
+		return nil
+	})
 }

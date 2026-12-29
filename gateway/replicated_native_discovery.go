@@ -102,6 +102,17 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 		}
 		return endpoint, state, err
 	}
+	return executor.probeLeaderCandidates(ctx, route, candidates, preferred, capability, false)
+}
+
+func (executor *ReplicatedExecutor) probeLeaderCandidates(
+	ctx context.Context,
+	route ReplicatedRoute,
+	candidates []ReplicatedEndpoint,
+	preferred uint64,
+	capability serviceauthz.Capability,
+	membership bool,
+) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
 	visited := uint64(0)
 	member := preferred
 	var joined error
@@ -116,7 +127,7 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 		visited |= uint64(1) << ordinal
 		response, observedEndpoint, err := executor.probeReplicated(ctx, route, endpoint, capability)
 		if err != nil {
-			if provesCatalogBehind(err) {
+			if !membership && provesCatalogBehind(err) {
 				// The replica applied a newer committed route than this
 				// catalog names; no member can serve the old one.
 				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, err
@@ -139,12 +150,13 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 			!validReplicatedNonterminalResponse(response) ||
 			response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member {
+			response.State.Fence.MemberID != endpoint.Member ||
+			(membership && response.State.Fence.Command != route.Command) {
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			member = 0
 			continue
 		}
-		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
+		if !membership && !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
 			stale := replicatedStaleRoute(route, response.State.Fence.Command)
 			if provesCatalogBehind(stale) {
 				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, stale
@@ -154,13 +166,14 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 			continue
 		}
 		if response.State.LeaderID == response.State.Fence.MemberID {
-			endpoint = observedEndpoint
-			executor.leaderHints.publish(route, endpoint, response.State)
-			return endpoint, response.State, nil
+			if !membership {
+				executor.leaderHints.publish(route, observedEndpoint, response.State)
+			}
+			return observedEndpoint, response.State, nil
 		}
 		member = response.State.LeaderID
 	}
-	if joined == nil {
+	if !membership && joined == nil {
 		joined = errReplicatedLeaderUnobserved
 	}
 	return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
@@ -202,55 +215,9 @@ func (executor *ReplicatedExecutor) discoverMembershipLeaderFresh(
 	preferred uint64,
 	capability serviceauthz.Capability,
 ) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
-	visited := uint8(0)
-	member := preferred
-	limit := len(route.Serving.Replicas)
-	if route.extraControlEndpoint().Member != 0 {
-		limit++
-	}
-	var joined error
-	for probes := 0; probes < limit; probes++ {
-		endpoint, ordinal, ok := replicatedMembershipEndpoint(route, member)
-		if !ok || visited&(uint8(1)<<ordinal) != 0 {
-			endpoint, ordinal, ok = firstUnvisitedReplicatedMembershipEndpoint(route, visited)
-			if !ok {
-				break
-			}
-		}
-		visited |= uint8(1) << ordinal
-		response, observedEndpoint, err := executor.probeReplicated(ctx, route.Serving, endpoint, capability)
-		if err != nil {
-			joined = errors.Join(joined, err)
-			member = 0
-			continue
-		}
-		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			member = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
-				replicatedResponseRefusal(response)
-		}
-		if response == nil || response.Kind != shardservice.ReplicatedHandshake ||
-			!validReplicatedResponseState(response) ||
-			!validReplicatedNonterminalResponse(response) ||
-			response.State.Fence.Group != route.Serving.Group ||
-			response.State.Fence.AllocationGeneration != route.Serving.AllocationGeneration ||
-			response.State.Fence.Command != route.Serving.Command ||
-			response.State.Fence.MemberID != endpoint.Member {
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			member = 0
-			continue
-		}
-		if response.State.LeaderID == response.State.Fence.MemberID {
-			return observedEndpoint, response.State, nil
-		}
-		member = response.State.LeaderID
-	}
-	return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
-		errors.Join(ErrReplicatedLeader, joined)
+	var scratch [ServingReplicaCount + 1]ReplicatedEndpoint
+	candidates := route.AppendControlEndpoints(scratch[:0])
+	return executor.probeLeaderCandidates(ctx, route.Serving, candidates, preferred, capability, true)
 }
 
 func validReplicatedResponseState(response *shardservice.ReplicatedResponse) bool {
@@ -499,35 +466,6 @@ func replicatedEndpoint(
 func replicatedRouteContainsMember(route ReplicatedRoute, member uint64) bool {
 	_, _, found := replicatedEndpoint(route, member)
 	return found
-}
-
-func replicatedMembershipEndpoint(
-	route ReplicatedMembershipRoute,
-	member uint64,
-) (ReplicatedEndpoint, uint8, bool) {
-	if endpoint, ordinal, ok := replicatedEndpoint(route.Serving, member); ok {
-		return endpoint, uint8(ordinal), true
-	}
-	if extra := route.extraControlEndpoint(); extra.Member != 0 && extra.Member == member {
-		return extra, uint8(len(route.Serving.Replicas)), true
-	}
-	return ReplicatedEndpoint{}, 0, false
-}
-
-func firstUnvisitedReplicatedMembershipEndpoint(
-	route ReplicatedMembershipRoute,
-	visited uint8,
-) (ReplicatedEndpoint, uint8, bool) {
-	for index, endpoint := range route.Serving.Replicas {
-		if visited&(uint8(1)<<uint8(index)) == 0 {
-			return endpoint, uint8(index), true
-		}
-	}
-	ordinal := uint8(len(route.Serving.Replicas))
-	if extra := route.extraControlEndpoint(); extra.Member != 0 && visited&(uint8(1)<<ordinal) == 0 {
-		return extra, ordinal, true
-	}
-	return ReplicatedEndpoint{}, 0, false
 }
 
 func nextReplicatedMember(route ReplicatedRoute, member uint64) uint64 {

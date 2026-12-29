@@ -478,6 +478,23 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 		}
 	}
 	hintPending := hint != nil
+	advanceFailover := func(resp *shardservice.ReplicatedResponse, ep ReplicatedEndpoint, curAttempt int, useUnknown bool) (uint64, error) {
+		next := resp.State.LeaderID
+		if next != 0 && next != ep.Member {
+			return next, nil
+		}
+		next = nextReplicatedMember(route, ep.Member)
+		if curAttempt+1 == executor.maxAttempts {
+			return next, nil
+		}
+		if err := waitReplicatedFailoverRetry(ctx, curAttempt); err != nil {
+			if useUnknown || lastUnknown != nil {
+				return next, replicatedUnknownOutcomeError(original, errors.Join(lastUnknown, err), unknownCommandMode)
+			}
+			return next, errors.Join(ErrReplicatedLeader, err)
+		}
+		return next, nil
+	}
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
 		var endpoint ReplicatedEndpoint
 		var state shardservice.ReplicatedMemberState
@@ -651,20 +668,9 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				lastUnknown = errors.Join(lastUnknown, ErrReplicatedRoute)
 				continue
 			}
-			preferred = response.State.LeaderID
-			if preferred != 0 && preferred != endpoint.Member {
-				continue
-			}
-			preferred = nextReplicatedMember(route, endpoint.Member)
-			if attempt+1 != executor.maxAttempts {
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					if lastUnknown != nil {
-						return ReplicatedResult{}, replicatedUnknownOutcomeError(
-							original, errors.Join(lastUnknown, err), unknownCommandMode,
-						)
-					}
-					return ReplicatedResult{}, errors.Join(ErrReplicatedLeader, err)
-				}
+			var err error
+			if preferred, err = advanceFailover(response, endpoint, attempt, false); err != nil {
+				return ReplicatedResult{}, err
 			}
 			continue
 		case shardservice.ReplicatedOutcomeUnknown:
@@ -674,17 +680,9 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				continue
 			}
 			lastUnknown = errors.Join(lastUnknown, raftservice.ErrOutcomeUnknown)
-			preferred = response.State.LeaderID
-			if preferred != 0 && preferred != endpoint.Member {
-				continue
-			}
-			preferred = nextReplicatedMember(route, endpoint.Member)
-			if attempt+1 != executor.maxAttempts {
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return ReplicatedResult{}, replicatedUnknownOutcomeError(
-						original, errors.Join(lastUnknown, err), unknownCommandMode,
-					)
-				}
+			var err error
+			if preferred, err = advanceFailover(response, endpoint, attempt, true); err != nil {
+				return ReplicatedResult{}, err
 			}
 			continue
 		case shardservice.ReplicatedRefusal:
@@ -726,21 +724,9 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 					lastUnknown = errors.Join(lastUnknown, ErrReplicatedRoute)
 					continue
 				}
-				preferred = response.State.LeaderID
-				if preferred != 0 && preferred != endpoint.Member {
-					continue
-				}
-				preferred = nextReplicatedMember(route, endpoint.Member)
-				if attempt+1 == executor.maxAttempts {
-					continue
-				}
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					if lastUnknown != nil {
-						return ReplicatedResult{}, replicatedUnknownOutcomeError(
-							original, errors.Join(lastUnknown, err), unknownCommandMode,
-						)
-					}
-					return ReplicatedResult{}, errors.Join(ErrReplicatedLeader, err)
+				var err error
+				if preferred, err = advanceFailover(response, endpoint, attempt, false); err != nil {
+					return ReplicatedResult{}, err
 				}
 				continue
 			}

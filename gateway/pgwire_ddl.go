@@ -168,11 +168,11 @@ func (p *postgresDDLStatement) Close() error {
 
 func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver.Result, resultErr error) {
 	s := p.session
-	if p.closed || s.state == driver.SessionClosed {
+	if p.closed {
 		return driver.Result{}, driver.ErrSessionClosed
 	}
-	if s.state == driver.SessionFailedTransaction {
-		return driver.Result{}, driver.ErrTransactionFailed
+	if err := s.checkNotFailed(); err != nil {
+		return driver.Result{}, err
 	}
 	if s.state == driver.SessionInTransaction {
 		if len(args) != 0 {

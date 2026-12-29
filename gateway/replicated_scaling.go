@@ -178,26 +178,39 @@ func CertifiedNodeReplacementDigest(
 	return replication.Digest(sha256.Sum256(sumBuf[:])), nil
 }
 
-func openScalingNodeRecord(raw []byte, node rafttransport.NodeID, incarnation uint64) (NodeRecord, error) {
-	if len(raw) == 0 || len(raw) > maxScalingNodeRecordBytes {
-		return NodeRecord{}, ErrInvalidScalingMetadata
+func openCanonicalControlDoc[T any](
+	raw []byte,
+	documentID []byte,
+	maximum int,
+	valid func(T) bool,
+	encode func([]byte, T) ([]byte, error),
+	invalidErr error,
+) (T, error) {
+	var zero T
+	if len(raw) == 0 || len(raw) > maximum {
+		return zero, invalidErr
 	}
+	payload, err := openTypedControlPlaneDocument(raw, documentID, maximum)
+	if err != nil {
+		return zero, errors.Join(err, invalidErr)
+	}
+	var value T
+	if err = vibejson.Unmarshal(payload, &value); err != nil || !valid(value) {
+		return zero, errors.Join(err, invalidErr)
+	}
+	canonical, err := encode(nil, value)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return zero, errors.Join(err, invalidErr)
+	}
+	return value, nil
+}
+
+func openScalingNodeRecord(raw []byte, node rafttransport.NodeID, incarnation uint64) (NodeRecord, error) {
 	var expected [scalingNodeIdentifierBytes]byte
 	identifier := appendScalingNodeIdentifier(expected[:0], NodeRecord{NodeID: node, Incarnation: incarnation})
-	payload, err := openTypedControlPlaneDocument(raw, identifier, maxScalingNodeRecordBytes)
-	if err != nil {
-		return NodeRecord{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	var record NodeRecord
-	if err = vibejson.Unmarshal(payload, &record); err != nil || record.NodeID != node ||
-		record.Incarnation != incarnation || !record.Valid() {
-		return NodeRecord{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	canonical, err := appendScalingNodeRecord(nil, record)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return NodeRecord{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	return record, nil
+	return openCanonicalControlDoc(raw, identifier, maxScalingNodeRecordBytes,
+		func(r NodeRecord) bool { return r.NodeID == node && r.Incarnation == incarnation && r.Valid() },
+		appendScalingNodeRecord, ErrInvalidScalingMetadata)
 }
 
 func appendScalingNodeDirectoryAt(dst []byte, entries []scalingNodeDirectoryEntry, revision uint64) ([]byte, error) {
@@ -237,29 +250,25 @@ func compareNodeDirectoryEntry(left, right scalingNodeDirectoryEntry) int {
 }
 
 func openScalingNodeDirectory(raw []byte) ([]scalingNodeDirectoryEntry, error) {
-	if len(raw) == 0 || len(raw) > maxScalingNodeDirectoryBytes {
-		return nil, ErrInvalidScalingMetadata
-	}
-	payload, err := openTypedControlPlaneDocument(raw, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes)
-	if err != nil {
-		return nil, err
-	}
-	var directory scalingNodeDirectory
-	if err = vibejson.Unmarshal(payload, &directory); err != nil || directory.Revision == 0 || len(directory.Nodes) > MaxScalingNodes {
-		return nil, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	for index, entry := range directory.Nodes {
-		if len(entry.NodeID) != len(rafttransport.NodeID{}) || entry.Incarnation == 0 || entry.Revision == 0 ||
-			len(entry.Digest) != sha256.Size || allZeroBytes(entry.Digest) ||
-			index != 0 && compareNodeDirectoryEntry(directory.Nodes[index-1], entry) >= 0 {
-			return nil, ErrInvalidScalingMetadata
-		}
-	}
-	canonical, err := appendScalingNodeDirectoryAt(nil, directory.Nodes, directory.Revision)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return nil, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	return directory.Nodes, nil
+	dir, err := openCanonicalControlDoc(raw, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes,
+		func(d scalingNodeDirectory) bool {
+			if d.Revision == 0 || len(d.Nodes) > MaxScalingNodes {
+				return false
+			}
+			for i, e := range d.Nodes {
+				if len(e.NodeID) != len(rafttransport.NodeID{}) || e.Incarnation == 0 || e.Revision == 0 ||
+					len(e.Digest) != sha256.Size || allZeroBytes(e.Digest) ||
+					i != 0 && compareNodeDirectoryEntry(d.Nodes[i-1], e) >= 0 {
+					return false
+				}
+			}
+			return true
+		},
+		func(dst []byte, d scalingNodeDirectory) ([]byte, error) {
+			return appendScalingNodeDirectoryAt(dst, d.Nodes, d.Revision)
+		},
+		ErrInvalidScalingMetadata)
+	return dir.Nodes, err
 }
 
 func appendScalingIDDirectory(dst []byte, documentID []byte, entries []scalingIDDirectoryEntry, maximum int) ([]byte, error) {
@@ -283,29 +292,25 @@ func appendScalingIDDirectory(dst []byte, documentID []byte, entries []scalingID
 }
 
 func openScalingIDDirectory(raw []byte, documentID []byte, maximum, maximumEntries int) ([]scalingIDDirectoryEntry, error) {
-	if len(raw) == 0 || len(raw) > maximum {
-		return nil, ErrInvalidScalingMetadata
-	}
-	payload, err := openTypedControlPlaneDocument(raw, documentID, maximum)
-	if err != nil {
-		return nil, err
-	}
-	var directory scalingIDDirectory
-	if err = vibejson.Unmarshal(payload, &directory); err != nil || len(directory.Entries) > maximumEntries {
-		return nil, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	for index, entry := range directory.Entries {
-		if len(entry.ID) != sha256.Size || entry.Revision == 0 || len(entry.Digest) != sha256.Size ||
-			allZeroBytes(entry.ID) || allZeroBytes(entry.Digest) ||
-			index != 0 && bytes.Compare(directory.Entries[index-1].ID, entry.ID) >= 0 {
-			return nil, ErrInvalidScalingMetadata
-		}
-	}
-	canonical, err := appendScalingIDDirectory(nil, documentID, directory.Entries, maximum)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return nil, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	return directory.Entries, nil
+	dir, err := openCanonicalControlDoc(raw, documentID, maximum,
+		func(d scalingIDDirectory) bool {
+			if len(d.Entries) > maximumEntries {
+				return false
+			}
+			for i, e := range d.Entries {
+				if len(e.ID) != sha256.Size || e.Revision == 0 || len(e.Digest) != sha256.Size ||
+					allZeroBytes(e.ID) || allZeroBytes(e.Digest) ||
+					i != 0 && bytes.Compare(d.Entries[i-1].ID, e.ID) >= 0 {
+					return false
+				}
+			}
+			return true
+		},
+		func(dst []byte, d scalingIDDirectory) ([]byte, error) {
+			return appendScalingIDDirectory(dst, documentID, d.Entries, maximum)
+		},
+		ErrInvalidScalingMetadata)
+	return dir.Entries, err
 }
 
 func appendScalingIntentRecord(dst []byte, intent ScalingIntent) ([]byte, error) {
@@ -321,24 +326,11 @@ func appendScalingIntentRecord(dst []byte, intent ScalingIntent) ([]byte, error)
 }
 
 func openScalingIntentRecord(raw []byte, id [32]byte) (ScalingIntent, error) {
-	if len(raw) == 0 || len(raw) > maxScalingIntentRecordBytes {
-		return ScalingIntent{}, ErrInvalidScalingMetadata
-	}
 	var idBuf [scalingIntentIdentifierBytes]byte
 	identifier := appendScalingIDIdentifier(idBuf[:0], []byte("scale/"), id)
-	payload, err := openTypedControlPlaneDocument(raw, identifier, maxScalingIntentRecordBytes)
-	if err != nil {
-		return ScalingIntent{}, err
-	}
-	var intent ScalingIntent
-	if err = vibejson.Unmarshal(payload, &intent); err != nil || intent.ID != id || !intent.Valid() {
-		return ScalingIntent{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	canonical, err := appendScalingIntentRecord(nil, intent)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return ScalingIntent{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	return intent, nil
+	return openCanonicalControlDoc(raw, identifier, maxScalingIntentRecordBytes,
+		func(i ScalingIntent) bool { return i.ID == id && i.Valid() },
+		appendScalingIntentRecord, ErrInvalidScalingMetadata)
 }
 
 func appendEnrollmentIntentRecord(dst []byte, intent GroupEnrollmentIntent) ([]byte, error) {
@@ -354,24 +346,11 @@ func appendEnrollmentIntentRecord(dst []byte, intent GroupEnrollmentIntent) ([]b
 }
 
 func openEnrollmentIntentRecord(raw []byte, id [32]byte) (GroupEnrollmentIntent, error) {
-	if len(raw) == 0 || len(raw) > maxEnrollmentRecordBytes {
-		return GroupEnrollmentIntent{}, ErrInvalidScalingMetadata
-	}
 	var idBuf [enrollmentIdentifierBytes]byte
 	identifier := appendScalingIDIdentifier(idBuf[:0], []byte("enroll/"), id)
-	payload, err := openTypedControlPlaneDocument(raw, identifier, maxEnrollmentRecordBytes)
-	if err != nil {
-		return GroupEnrollmentIntent{}, err
-	}
-	var intent GroupEnrollmentIntent
-	if err = vibejson.Unmarshal(payload, &intent); err != nil || intent.IntentID != id || !intent.Valid() {
-		return GroupEnrollmentIntent{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	canonical, err := appendEnrollmentIntentRecord(nil, intent)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return GroupEnrollmentIntent{}, errors.Join(err, ErrInvalidScalingMetadata)
-	}
-	return intent, nil
+	return openCanonicalControlDoc(raw, identifier, maxEnrollmentRecordBytes,
+		func(i GroupEnrollmentIntent) bool { return i.IntentID == id && i.Valid() },
+		appendEnrollmentIntentRecord, ErrInvalidScalingMetadata)
 }
 
 func scalingDigest(raw []byte) replication.Digest { return replication.Digest(sha256.Sum256(raw)) }

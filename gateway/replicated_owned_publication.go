@@ -2,13 +2,11 @@ package gateway
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func validOwnedTransitionRecord(record groupTransitionRecord) bool {
@@ -154,81 +152,63 @@ func (current *Snapshot) certifyOwnedPublication(next *Snapshot, record groupTra
 }
 
 func (authority *ReplicatedCatalogAuthority) publishOwnedGroupTransition(ctx context.Context, publication *groupTransitionPublication, next *Snapshot, grant membershipgrant.Grant) error {
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return err
-	}
-	grantKey, _ := replicatedMembershipGrantKeys(grant.Group)
-	grantRaw, err := authority.readRaw(ctx, grantKey[:], maxReplicatedMembershipGrantBytes)
-	if err != nil || !grantRaw.Found {
-		return errors.Join(err, ErrGroupTransition)
-	}
-	stored, err := openReplicatedMembershipGrant(grantRaw.Value)
-	if err != nil || stored != grant {
-		return errors.Join(err, ErrGroupTransition)
-	}
-	publication.grant = grant
-	extra, err := authority.groupTransitionMutations(ctx, publication, cut.snapshot, next)
-	if err != nil {
-		return err
-	}
-	var record groupTransitionRecord
-	id := transitionDocumentID("move-rec/", grant.Group)
-	if err = decodeTransitionDocument(extra[1].Value, id, &record, maxGroupTransitionRecordBytes); err != nil {
-		return err
-	}
-	certified, err := cut.snapshot.certifyOwnedPublication(next, record)
-	if err != nil {
-		return err
-	}
-	raw, err := appendReplicatedCatalogDocument(nil, certified, maxReplicatedCatalogBytes)
-	if err != nil {
-		return err
-	}
-	witness, err := appendReplicatedCatalogHeadWitness(nil, certified.Generation(), raw)
-	if err != nil {
-		return err
-	}
-	headDigest, witnessDigest := sha256.Sum256(cut.head), sha256.Sum256(cut.witness)
-	mutations := []NativeMutation{
-		{Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadKey, Value: raw, ExpectedValueLength: uint64(len(cut.head)), ExpectedValueDigest: replication.Digest(headDigest)},
-		{Kind: replication.MutationPutDigestEqual, Key: replicatedCatalogHeadWitnessKey, Value: witness, ExpectedValueLength: uint64(len(cut.witness)), ExpectedValueDigest: replication.Digest(witnessDigest)},
-		scalingDirectoryMutation(grantRaw, grantKey[:], grantRaw.Value),
-	}
-	mutations = append(mutations, extra...)
-
-	if len(mutations) > authority.session.bundle.maxMutations {
-		return ErrReplicatedCatalog
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	if err != nil {
-		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
-			authority.pendingCatalog, authority.pendingExpected, authority.pendingOwned = certified, cut.snapshot.Generation(), true
-			return errors.Join(err, ErrReplicatedCatalogPending)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		cut, err := authority.readCatalogCut(ctx)
+		if err != nil {
+			return err
 		}
+		grantKey, _ := replicatedMembershipGrantKeys(grant.Group)
+		grantRaw, err := authority.readRaw(ctx, grantKey[:], maxReplicatedMembershipGrantBytes)
+		if err != nil || !grantRaw.Found {
+			return errors.Join(err, ErrGroupTransition)
+		}
+		stored, err := openReplicatedMembershipGrant(grantRaw.Value)
+		if err != nil || stored != grant {
+			return errors.Join(err, ErrGroupTransition)
+		}
+		publication.grant = grant
+		extra, err := authority.groupTransitionMutations(ctx, publication, cut.snapshot, next)
+		if err != nil {
+			return err
+		}
+		var record groupTransitionRecord
+		id := transitionDocumentID("move-rec/", grant.Group)
+		if err = decodeTransitionDocument(extra[1].Value, id, &record, maxGroupTransitionRecordBytes); err != nil {
+			return err
+		}
+		certified, err := cut.snapshot.certifyOwnedPublication(next, record)
+		if err != nil {
+			return err
+		}
+		witness, err := authority.encodeCatalogHeadAndWitness(certified)
+		if err != nil {
+			return err
+		}
+		mutations := append(replicaReplacementHeadMutations(cut, authority.scratch, witness),
+			scalingDirectoryMutation(grantRaw, grantKey[:], grantRaw.Value))
+		mutations = append(mutations, extra...)
+
+		if len(mutations) > authority.session.bundle.maxMutations {
+			return ErrReplicatedCatalog
+		}
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		if err != nil {
+			if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
+				authority.pendingCatalog, authority.pendingExpected, authority.pendingOwned = certified, cut.snapshot.Generation(), true
+				return errors.Join(err, ErrReplicatedCatalogPending)
+			}
+			return err
+		}
+		if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
+			return fmt.Errorf("%w: owned publication CAS group=%x phase=%d head=%d", ErrReplicatedCatalogConflict, grant.Group.GroupID, publication.phase, next.Generation())
+		}
+		if result.Completion.ResultCode != replicatedstate.ResultApplied {
+			return ErrReplicatedCatalog
+		}
+		if err = authority.observePublishedCatalog(ctx, certified); err != nil {
+			return err
+		}
+		_, err = authority.publishReadCatalogCut(ctx, certified, authority.scratch)
 		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return fmt.Errorf("%w: owned publication CAS group=%x phase=%d head=%d", ErrReplicatedCatalogConflict, grant.Group.GroupID, publication.phase, next.Generation())
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	if err = authority.observePublishedCatalog(ctx, certified); err != nil {
-		return err
-	}
-	_, err = authority.publishReadCatalogCut(ctx, certified, raw)
-	return err
+	})
 }
