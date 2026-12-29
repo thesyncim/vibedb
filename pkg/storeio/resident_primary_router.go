@@ -1,18 +1,16 @@
 package storeio
 
 import (
+	"github.com/thesyncim/vibecodec/tablet"
+	"github.com/thesyncim/vibemem/pagecache"
 	"sync/atomic"
 	"time"
-
-	"github.com/thesyncim/vibecodec/tablet"
 )
 
 // pageCacheFrameHint is mutable cache-local acceleration beside the router's
 // immutable routing payload. packed holds a one-based frame index in its low
 // word and an exact-key-derived identity stamp in its high word.
-type pageCacheFrameHint struct {
-	packed atomic.Uint64
-}
+type pageCacheFrameHint = pagecache.FrameHint
 
 // ResidentPrimaryRouter wraps tablet.ResidentPrimaryRouter with PageCache
 // frame-hint integration.

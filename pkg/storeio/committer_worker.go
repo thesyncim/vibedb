@@ -383,7 +383,7 @@ func (c *Committer) bindDeviceFrameArena(
 	if cache == nil || !ok {
 		return ErrUnsupported
 	}
-	return binder.bindFrameArena(cache.arena, cache.options.PageSize)
+	return binder.bindFrameArena(cache.inner.Arena(), cache.options.PageSize)
 }
 
 func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
@@ -436,38 +436,33 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 	}
 	unlockOrder := func(locked int) {
 		for i := locked - 1; i >= 0; i-- {
-			cache.frameAt(int(writes[order[i]].frameIndex)).lock.Unlock()
+			cache.inner.UnlockFrameWrite(int(writes[order[i]].frameIndex))
 		}
 	}
 	for pos, index := range order {
 		write := &writes[index]
-		frame := cache.frameAt(int(write.frameIndex))
-		frame.lock.Lock()
-		if frame.state.Load() != uint32(pageCacheReady) ||
-			frame.dirty == 0 ||
-			frame.flags.Load()&pageCacheFrameWritePinned == 0 ||
-			frame.offset.Load() != uint64(write.Offset) ||
-			frame.length() != write.Length ||
-			frame.kind() != write.kind {
-			frame.lock.Unlock()
+		var resealErr error
+		locked, err := cache.inner.LockFrameWrite(
+			int(write.frameIndex), uint64(write.Offset), write.Length, uint16(write.kind),
+			false,
+			func(page []byte) error {
+				_, resealErr = sealPage(page, false)
+				return resealErr
+			},
+		)
+		if err != nil {
+			unlockOrder(pos)
+			return 0, fmt.Errorf(
+				"%w: reseal frame before checkpoint: %v",
+				ErrInvalidWrite, err,
+			)
+		}
+		if !locked {
 			unlockOrder(pos)
 			return 0, fmt.Errorf(
 				"%w: cache frame changed before checkpoint",
 				ErrInvalidWrite,
 			)
-		}
-		if frame.flags.Load()&pageCacheFrameNeedsReseal != 0 {
-			page := cache.extentBytes(int(write.frameIndex), write.Length)
-			_, err := sealPage(page, false)
-			if err != nil {
-				frame.lock.Unlock()
-				unlockOrder(pos)
-				return 0, fmt.Errorf(
-					"%w: reseal frame before checkpoint: %v",
-					ErrInvalidWrite, err,
-				)
-			}
-			frame.flags.And(^uint32(pageCacheFrameNeedsReseal))
 		}
 	}
 	return len(writes), nil
@@ -483,7 +478,7 @@ func (c *Committer) unlockFrameWrites(writes []Write, through int) {
 	}
 	for index := through - 1; index >= 0; index-- {
 		if writes[index].frameNative() {
-			cache.frameAt(int(writes[index].frameIndex)).lock.Unlock()
+			cache.inner.UnlockFrameWrite(int(writes[index].frameIndex))
 		}
 	}
 }
@@ -614,15 +609,15 @@ func (c *Committer) prewriteStillCurrent(write Write) bool {
 		int(write.frameIndex) >= cache.frameCount {
 		return false
 	}
-	frame := cache.frameAt(int(write.frameIndex))
-	frame.lock.Lock()
-	current := frame.state.Load() == uint32(pageCacheReady) && frame.dirty != 0 &&
-		frame.flags.Load()&pageCacheFrameWritePinned != 0 &&
-		frame.flags.Load()&pageCacheFrameNeedsReseal == 0 &&
-		frame.offset.Load() == uint64(write.Offset) &&
-		frame.length() == write.Length && frame.kind() == write.kind
-	frame.lock.Unlock()
-	return current
+	locked, err := cache.inner.LockFrameWrite(
+		int(write.frameIndex), uint64(write.Offset), write.Length, uint16(write.kind),
+		true, nil,
+	)
+	if !locked || err != nil {
+		return false
+	}
+	cache.inner.UnlockFrameWrite(int(write.frameIndex))
+	return true
 }
 
 // prewriteOldestSealed submits a small oldest-first pulse without a barrier or
@@ -666,14 +661,11 @@ func (c *Committer) prewriteOldestSealed() (bool, error) {
 			if duplicate {
 				continue
 			}
-			frame := cache.frameAt(int(write.frameIndex))
-			frame.lock.Lock()
-			if frame.state.Load() != uint32(pageCacheReady) || frame.dirty == 0 ||
-				frame.flags.Load()&pageCacheFrameWritePinned == 0 ||
-				frame.flags.Load()&pageCacheFrameNeedsReseal != 0 ||
-				frame.offset.Load() != uint64(write.Offset) ||
-				frame.length() != write.Length || frame.kind() != write.kind {
-				frame.lock.Unlock()
+			locked, err := cache.inner.LockFrameWrite(
+				int(write.frameIndex), uint64(write.Offset), write.Length, uint16(write.kind),
+				true, nil,
+			)
+			if !locked || err != nil {
 				continue
 			}
 			writes = append(writes, *write)

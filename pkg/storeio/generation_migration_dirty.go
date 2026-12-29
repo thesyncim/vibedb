@@ -27,6 +27,15 @@ func NewGenerationMigrationDirtySet(capacity int) (*GenerationMigrationDirtySet,
 	return &GenerationMigrationDirtySet{entries: make([]uint64, capacity)}, nil
 }
 
+func s3MixHash(k uint64) uint64 {
+	k ^= k >> 30
+	k *= 0xbf58476d1ce4e5b9
+	k ^= k >> 27
+	k *= 0x94d049bb133111eb
+	k ^= k >> 31
+	return k
+}
+
 func (s *GenerationMigrationDirtySet) markLocked(id uint64) error {
 	// Stored values are biased so zero remains the empty marker.
 	if id == ^uint64(0) {

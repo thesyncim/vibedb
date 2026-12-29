@@ -12,7 +12,7 @@ require (
 	github.com/thesyncim/vibegraph v0.4.0
 	github.com/thesyncim/vibejson v0.12.0
 	github.com/thesyncim/vibekit v0.8.0
-	github.com/thesyncim/vibemem v0.3.0
+	github.com/thesyncim/vibemem v0.3.3
 	github.com/thesyncim/vibetin v0.4.0
 	github.com/thesyncim/vibevec v0.2.0
 	go.etcd.io/raft/v3 v3.7.0

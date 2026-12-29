@@ -226,12 +226,12 @@ accept `DirectOff`, `DirectTry`, and `DirectRequire`. On Linux
 open file description. On non-Linux targets (`page_file_other.go`),
 `DirectRequire` returns `ErrDirectIOUnsupported`.
 
-`PageCache` (`internal/storeio/page_cache.go`) stores pages in a fixed
-off-heap slot arena on Unix (pointer-free slice fallback elsewhere) with
-88-byte pointer-free `pageCacheFrame` descriptors (enforced by
-`TestPageCacheFrameControlIsPointerFree`), S3-FIFO/CLOCK whole-extent eviction
-(`small`, `main`, and ghost rings), and optional zero-rehash admission via
-`PageCacheOptions.ValidateLoaded`.
+`PageCache` (`pkg/storeio/page_cache.go`, backed by
+[`vibemem/pagecache`](https://github.com/thesyncim/vibemem/blob/v0.3.3/pagecache/cache.go))
+stores pages in a fixed off-heap slot arena on Unix (pointer-free slice
+fallback elsewhere) with 88-byte pointer-free frame descriptors, S3-FIFO/CLOCK
+whole-extent eviction (`small`, `main`, and ghost rings), and optional
+zero-rehash admission via `PageCacheOptions.ValidateLoaded`.
 
 ---
 

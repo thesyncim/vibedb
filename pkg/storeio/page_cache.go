@@ -1,32 +1,32 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibekit/coremesh"
+	"github.com/thesyncim/vibemem/pagecache"
 )
 
-const defaultPrefetchQueue = 64
+const (
+	defaultPrefetchQueue    = 64
+	defaultReadConcurrency  = 4
+	frameBlockSize          = 256
+	UnfencedDirtyGeneration = pagecache.UnfencedDirtyGeneration
 
-const defaultReadConcurrency = 4
-
-const pageCacheEvictionScanZones = 64
+	pageCacheFrameCompactKeyChecked = uint32(1)
+)
 
 var (
 	// ErrPageCacheClosed reports use after Close has started.
 	ErrPageCacheClosed = errors.New("vibedb: Store page cache is closed")
 	// ErrPageCachePinned reports that no clean, unpinned contiguous slot span
-	// can admit the requested extent. Releasing leases or fencing dirty pages
-	// can make a victim available without growing the cache. A write
-	// transaction never returns it for dirty pages its committer can still
-	// release: that reservation settles the durability fence first (see
-	// WriteTransaction.reserveDirtyFrameBehindFence) and refuses only for what
-	// is left, naming the holders.
+	// can admit the requested extent.
 	ErrPageCachePinned = errors.New("vibedb: no clean unpinned Store page-cache extent is available")
 	// ErrPageCacheReference reports a malformed or physically unordered page
 	// reference before any file I/O is attempted.
@@ -34,55 +34,26 @@ var (
 	// ErrPageLeaseClosed reports a read or release against a page lease that has
 	// already been closed.
 	ErrPageLeaseClosed = errors.New("vibedb: Store page lease already closed")
+	// ErrCanonicalPageBusy reports that a stable-reference materialization
+	// target is absent, loading, dirty, or pinned.
+	ErrCanonicalPageBusy = errors.New("vibedb: canonical Store page is not exclusively writable")
+	// ErrCanonicalPageChanged reports that the resident page no longer equals
+	// the before-image used to construct a materialization transaction.
+	ErrCanonicalPageChanged = errors.New("vibedb: canonical Store page changed during materialization")
 )
 
 // PageCacheOptions fixes cache residency and every explicit prefetch bound.
-// ResidentBytes is rounded down to Store allocation quanta. Native ring/control
-// mappings and worker stacks are separate bounded runtime overhead. A logical
-// extent reads exactly Length bytes and reserves exactly ceil(Length/PageSize)
-// arena slots. StoreID binds every admitted page to one file.
 type PageCacheOptions struct {
-	// Validate optionally applies a kind-specific payload check before a page
-	// becomes visible, so a reader that later reconstructs a zero-copy view over
-	// the resident bytes does not have to repeat whole-node work on every hit.
-	//
-	// A supplied Validate must be complete for every page kind whose reader
-	// reconstructs an unchecked view — today the ordered-primary descents,
-	// whose cache hits call the Admitted* reconstructors (primary leaves,
-	// tablet catalog nodes and roots, anchor maps). Those views index into the
-	// payload with offsets read from the page itself, so a page admitted
-	// without its structural check is not merely untrusted, it is a panic
-	// waiting for the first malformed offset. Leaving Validate nil is safe and
-	// simply keeps the descents on the fully validating openers.
-	Validate func([]byte, PageRef) error
-	// ValidateLoaded is the zero-rehash equivalent of Validate. When non-nil,
-	// page admission invokes it with the PageHeader and capacity-clipped
-	// payload already checksum-verified by OpenPage, avoiding redundant
-	// full-page CRC32C hashes on cold cache misses. When nil, Validate is used.
-	ValidateLoaded func(PageHeader, []byte, PageRef) error
-	// PageSize is the Store allocation quantum and the exact size of metadata
-	// pages. Document and overflow extents may be larger whole multiples.
-	PageSize int
-	// MaxPageSize is the largest contiguous extent admitted into the arena.
-	// Zero selects PageSize. Value extents may use any whole number of PageSize
-	// slots. A new directory block is allocated on first use of each
-	// additional 256-slot region.
-	MaxPageSize   int
-	ResidentBytes int64
-	StoreID       [16]byte
-	PrefetchQueue int
-	// ReadConcurrency is the fixed number of prefetch workers. Zero selects
-	// four. Demand misses remain synchronous to their caller, while concurrent
-	// misses and prefetches use positional reads safely in parallel.
+	Validate        func([]byte, PageRef) error
+	ValidateLoaded  func(PageHeader, []byte, PageRef) error
+	PageSize        int
+	MaxPageSize     int
+	ResidentBytes   int64
+	StoreID         [16]byte
+	PrefetchQueue   int
 	ReadConcurrency int
-	// ReadQueueDepth bounds one native asynchronous submission. Zero selects
-	// PrefetchQueue. It is independent from portable worker concurrency.
-	ReadQueueDepth int
-	// Backend selects the speculative-read engine. Auto tries one pure-Go
-	// io_uring issuer on supported Linux kernels and falls back to portable
-	// positional reads. Demand misses always retain a synchronous correctness
-	// path.
-	Backend Backend
+	ReadQueueDepth  int
+	Backend         Backend
 }
 
 func (o PageCacheOptions) normalized() (PageCacheOptions, int, error) {
@@ -103,7 +74,7 @@ func (o PageCacheOptions) normalized() (PageCacheOptions, int, error) {
 	}
 	slots64 := o.ResidentBytes / int64(o.PageSize)
 	const maxInt = int64(^uint(0) >> 1)
-	if slots64 <= 0 || slots64 > maxInt/int64(o.PageSize) || slots64 > maxInt/2 || slots64 >= int64(cacheTableTombstone-1) {
+	if slots64 <= 0 || slots64 > maxInt/int64(o.PageSize) || slots64 > maxInt/2 {
 		return PageCacheOptions{}, 0, fmt.Errorf("%w: resident budget overflows address space", ErrPageCacheReference)
 	}
 	if o.PrefetchQueue == 0 {
@@ -130,264 +101,76 @@ func (o PageCacheOptions) normalized() (PageCacheOptions, int, error) {
 	return o, int(slots64), nil
 }
 
-type pageCacheKey struct {
-	offset     uint64
-	logicalID  uint64
-	generation uint64
-	length     uint32
-	kind       PageKind
+// PageCacheDirtyPlacement is one consistent view of the dirty set's placement.
+type PageCacheDirtyPlacement struct {
+	FreeZones          int
+	UnfencedExtents    int
+	UnfencedValuePages int
 }
 
-const (
-	pageCacheEmpty = iota
-	pageCacheLoading
-	pageCacheReady
-	pageCacheTail
-	// pageCacheExclusive gates validators during in-place writes or retirement.
-	// It is never published without the frame lock; its distinct value makes
-	// every state-machine check fail closed if that locking discipline changes.
-	pageCacheExclusive
-
-	cacheTableEmpty     = uint32(0)
-	cacheTableTombstone = ^uint32(0)
-)
-
-const (
-	pageCacheFramePrefetched = 1 << iota
-	pageCacheFrameDoomed
-	pageCacheFrameWritePinned
-	pageCacheFrameNeedsReseal
-	pageCacheFrameBufferedOwned
-	pageCacheFrameCompactKeyChecked
-	pageCacheFrameInMain
-	pageCacheFrameS3FreqShift = 7
-	pageCacheFrameS3FreqMask  = uint32(3) << pageCacheFrameS3FreqShift
-)
-
-type pageCacheS3Ring struct {
-	buf   []uint64 // packed (uint32(epoch)<<32) | uint32(frameIndex)
-	head  uint32
-	tail  uint32
-	count uint32
-}
-
-type pageCacheS3State struct {
-	small       pageCacheS3Ring
-	main        pageCacheS3Ring
-	ghostKeys   []uint64
-	ghostLive   []uint8
-	ghostTable  []uint32
-	ghostMask   uint64
-	ghostHead   int
-	ghostCount  int
-	ghostTombs  int
-	ghostCap    int
-	promotions  uint64
-	ghostHits   uint64
-	smallEvicts uint64
-	mainEvicts  uint64
-}
-
-type pageCacheFrame struct {
-	// The pin fast path (tryPinFrameReady) runs without frame.lock, so every
-	// field it touches is atomic: pins and epoch form the Add-first seqlock
-	// pair, state gates readiness, and referenced/flags carry saturating hit
-	// state. Once referenced is true and S3-FIFO freq is saturated, the first
-	// 56 bytes are strictly read-only across concurrent readers.
-	//
-	// Write-hot and mutation fields follow in the trailing 32 bytes, staying
-	// within the 88-byte frame budget enforced by TestPageCacheFrameControlIsPointerFree.
-	epoch                                     atomic.Uint64
-	state                                     atomic.Uint32
-	payloadLength                             uint32
-	offset, logicalID, generation, lengthKind atomic.Uint64
-	flags                                     atomic.Uint32
-	referenced                                atomic.Bool
-
-	pins  atomic.Uint32
-	hits  atomic.Uint32
-	dirty uint64
-	// One-based position in dirtyFrames, or zero when clean. Owned by c.mu.
-	dirtyPosition uint32
-	lock          sync.Mutex
-	// reservationSpan is the exact number of owned allocation-quantum slots.
-	// key.length remains the exact logical extent length exposed to readers and
-	// used for I/O/accounting. MaxPageSize bounds it far below 255.
-	reservationSpan uint8
-}
-
-// pageCacheRingLoad is one pointer-free in-flight read descriptor owned by the
-// single io_uring worker. frame identifies stable mmap storage; no Go pointer
-// is retained by a kernel request.
-type pageCacheRingLoad struct {
-	ref   PageRef
-	key   pageCacheKey
-	frame int
-	done  bool
-}
-
-// PageCacheStats is a point-in-time accounting snapshot. ResidentBytes counts
-// exact logical extent bytes and ReservedBytes counts their allocation-quantum
-// reservations, both including reads in progress. QueueDepth is sampled from
-// the bounded prefetch queue.
+// PageCacheStats reports bounded residency, lease, I/O, eviction, and prefetch
+// accounting without performing file I/O.
 type PageCacheStats struct {
-	CapacityBytes uint64
-	ResidentBytes uint64
-	ReservedBytes uint64
-	FrameSize     uint32
-	// Frames counts allocation-quantum slots; ReadyFrames and LoadingFrames
-	// count logical whole extents.
-	Frames          uint32
-	ReadyFrames     uint32
-	LoadingFrames   uint32
-	FailedFrames    uint32
-	PinnedFrames    uint32
-	Pins            uint64
-	Hits            uint64
-	Misses          uint64
-	Coalesced       uint64
-	ReadErrors      uint64
-	Prefetches      uint64
-	PinnedPages     uint64
-	DirtyBytes      uint64
-	PageReads       uint64
-	ReadBytes       uint64
-	CacheHits       uint64
-	PrefetchHits    uint64
-	Evictions       uint64
-	PrefetchQueued  uint64
-	PrefetchDropped uint64
-	// CrossClassTakes counts allocator skew fallbacks that place a reservation
-	// in a zone assigned to the other size class.
-	CrossClassTakes uint64
-	// QueueDepth samples references waiting for a read engine.
-	QueueDepth uint64
-	// ReadQueueDepth is the configured native submission bound.
-	ReadQueueDepth uint32
-	ReadBackend    Backend
-	// AsyncReadBatches and LargestReadBatch count successful io_uring
-	// submissions. Portable worker reads do not increment them.
+	CapacityBytes    uint64
+	ResidentBytes    uint64
+	ReservedBytes    uint64
+	FrameSize        uint32
+	Frames           uint32
+	ReadyFrames      uint32
+	LoadingFrames    uint32
+	FailedFrames     uint32
+	PinnedFrames     uint32
+	Pins             uint64
+	Hits             uint64
+	Misses           uint64
+	Coalesced        uint64
+	ReadErrors       uint64
+	Prefetches       uint64
+	PinnedPages      uint64
+	DirtyBytes       uint64
+	PageReads        uint64
+	ReadBytes        uint64
+	CacheHits        uint64
+	PrefetchHits     uint64
+	Evictions        uint64
+	PrefetchQueued   uint64
+	PrefetchDropped  uint64
+	CrossClassTakes  uint64
+	QueueDepth       uint64
+	ReadQueueDepth   uint32
+	ReadBackend      Backend
 	AsyncReadBatches uint64
 	LargestReadBatch uint32
 }
 
-// PageCache owns a fixed off-heap slot arena on common Unix platforms and a
-// portable pointer-free byte arena elsewhere. Its control slice contains no
-// Go pointers: page and payload views are reconstructed only in a lease.
-// It performs explicit positional reads, validates every common page before
-// publication, and applies CLOCK replacement to whole extents. It never relies
-// on demand-paged mmap for admission or eviction decisions.
+// pageCacheFrame tracks per-frame compact-stripe admission metadata beside
+// vibemem/pagecache's frame directory.
+type pageCacheFrame struct {
+	epoch atomic.Uint64
+	flags atomic.Uint32
+}
+
+type pageCacheFrameBlock [frameBlockSize]pageCacheFrame
+type pageCacheStripeBlock [frameBlockSize]atomic.Pointer[compactStripeHeaderCacheEntry]
+
+// PageCache adapts github.com/thesyncim/vibemem/pagecache to Store's PageRef,
+// PageHeader, compact-stripe sidecar, and io_uring prefetch contracts.
 type PageCache struct {
-	file    *os.File
-	options PageCacheOptions
-	// dataStart is fixed once at construction so the Acquire hot path rejects
-	// allocator-excluded roots and journals with one comparison.
+	inner         *pagecache.Cache
+	file          *os.File
+	options       PageCacheOptions
 	dataStart     uint64
 	pageSizeMask  uint64
 	pageSizeShift uint8
-	zoneShift     uint8
-	arena         []byte
-	firstFrames   []pageCacheFrame // first block, stored inline in the directory
 	frameCount    int
+	firstFrames   []pageCacheFrame
 	frameBlocks   []atomic.Pointer[pageCacheFrameBlock]
-	// stripeBlocks holds the parsed leaf headers of the frames, one block for
-	// each frame block. Frames keep no pointers, so the collector skips them.
-	stripeBlocks []atomic.Pointer[pageCacheStripeBlock]
-	// spareStripes holds parsed headers of frames that were reset. A leaf that
-	// every commit rewrites gets one of these instead of a new one.
-	spareStripeLock sync.Mutex
-	spareStripes    []*compactStripeHeaderCacheEntry
-	// Exclusive upper bound of all slots ever assigned under mu. Stats,
-	// hash rebuild and close must not touch the unused metadata suffix.
-	frameHigh     int
-	table         []atomic.Uint32
-	tableView     atomic.Pointer[pageCacheTable]
-	fullTableSize int
-	tableLive     int
-	blocks        pageCacheBlocks
-	tombs         int
-	hand          int
-	s3            pageCacheS3State
-	// evictionScratch holds the head-frame indexes in one exact-span victim
-	// window. It is fixed at construction so reservation-driven replacement
-	// remains allocation-free.
-	evictionScratch []uint32
-	// dirtyBytes is the exact logical byte sum reported in Stats. The writer's
-	// capacity check uses dirtyReservedBytes to account in arena quanta through
-	// each extent's durability fence.
-	dirtyBytes         uint64
-	dirtyReservedBytes uint64
-	// dirtyZoneSlots counts, for each max-page-sized zone, the allocation
-	// quanta held by dirty extents, and dirtyFreeZones counts the whole zones
-	// (the first fullZones) at zero. An extent never crosses a zone, so each
-	// one charges exactly one counter. chargeDirtyLocked and
-	// dischargeDirtyLocked move these together with dirtyReservedBytes, so the
-	// byte answer (DirtyCapacityAvailable) and the placement answer
-	// (DirtyPlacement) always describe the same dirty set.
-	dirtyZoneSlots []uint16
-	dirtyFreeZones int
-	fullZones      int
-	// dirtyOpenZones has one bit per zone a single-quantum dirty extent can
-	// join without taking a zone free of dirty frames (see
-	// reserveOpenSlotLocked).
-	dirtyOpenZones []uint64
-	// unfencedExtents counts dirty extents at UnfencedDirtyGeneration, and
-	// unfencedValuePages the single-quantum PageOverflow ones among them.
-	unfencedExtents    int
-	unfencedValuePages int
-	// dirtyFrames contains only frames that transitioned from clean to dirty.
-	// It lets durability and abort fences visit outstanding writes rather than
-	// scan the complete resident arena on every small mutation.
-	dirtyFrames []uint32
-	// reservedSlots tracks occupied allocation-quantum slots under c.mu.
-	// maxActiveSlots bounds active residency when SharePageCache shrinks this
-	// cache's grant below its fixed mmap arena capacity; budgetGrower, when set,
-	// re-acquires share quota without holding c.mu before growing past it.
-	reservedSlots  int
-	maxActiveSlots int
-	budgetGrower   func(minBytes, maxBytes int64, force bool) int64
-
-	mu                sync.Mutex
-	cond              sync.Cond
-	closing           atomic.Bool
-	closed            bool
-	activeLoads       int
-	prefetchCloseOnce sync.Once
-	prefetch          *coremesh.MPSC[PageRef]
-	prefetchWake      chan struct{}
-	prefetchStop      chan struct{}
-	prefetchClosed    atomic.Bool
-	prefetchPopMu     sync.Mutex
-	workers           sync.WaitGroup
-	readBackend       atomic.Uint32
-
-	pageReads        uint64
-	readBytes        uint64
-	cacheHitsBase    atomic.Uint64
-	cacheMisses      uint64
-	coalesced        uint64
-	readErrors       uint64
-	prefetchHits     atomic.Uint64
-	evictions        uint64
-	prefetchQueued   uint64
-	prefetchDropped  uint64
-	asyncReadBatches uint64
-	largestReadBatch uint32
-
-	_ [64]byte
-	// pinContended latches true once uncontended slot probing observes
-	// concurrent overlap so multi-core callers go straight to the P-local
-	// shard pool without bouncing pinSlots[0].
-	pinContended   atomic.Bool
-	unpooledMisses atomic.Uint32
-	_              [120]byte
-	pinSlots       [pageCacheShards]pageCachePinSlot
+	stripeBlocks  []atomic.Pointer[pageCacheStripeBlock]
+	spareLock     sync.Mutex
+	spareStripes  []*compactStripeHeaderCacheEntry
 }
 
-// NewPageCache creates a bounded read cache over file. The file remains
-// caller-owned and must outlive the cache. Construction allocates the complete
-// slot arena, then starts either one bounded native issuer or the fixed
-// portable prefetch worker set.
+// NewPageCache constructs a PageCache backed by vibemem/pagecache.
 func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 	if file == nil {
 		return nil, fmt.Errorf("%w: nil file", ErrPageCacheReference)
@@ -400,68 +183,244 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid mutable Store layout", ErrPageCacheReference)
 	}
-	arena, err := allocateArena(slotCount * normalized.PageSize)
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: allocate Store page cache: %w", err)
-	}
-	zoneSlots := normalized.MaxPageSize / normalized.PageSize
-	fullZones := slotCount / zoneSlots
 	c := &PageCache{
-		file:           file,
-		options:        normalized,
-		dataStart:      layout.DataStart,
-		pageSizeMask:   uint64(normalized.PageSize - 1),
-		pageSizeShift:  uint8(bits.TrailingZeros32(uint32(normalized.PageSize))),
-		zoneShift:      uint8(bits.TrailingZeros32(uint32(zoneSlots))),
-		arena:          arena,
-		dirtyFreeZones: fullZones,
-		fullZones:      fullZones,
-		maxActiveSlots: slotCount,
+		file:          file,
+		options:       normalized,
+		dataStart:     layout.DataStart,
+		pageSizeMask:  uint64(normalized.PageSize - 1),
+		pageSizeShift: uint8(bits.TrailingZeros32(uint32(normalized.PageSize))),
+		frameCount:    slotCount,
 	}
-	c.initDirectory(slotCount, zoneSlots)
-	c.resetOpenZonesLocked()
-	c.cond.L = &c.mu
-	if err := c.initReadBackend(); err != nil {
-		_ = releaseArena(arena)
-		return nil, err
+	firstLen := min(slotCount, frameBlockSize)
+	c.firstFrames = make([]pageCacheFrame, firstLen)
+	blockCount := (slotCount + frameBlockSize - 1) / frameBlockSize
+	if blockCount > 1 {
+		c.frameBlocks = make([]atomic.Pointer[pageCacheFrameBlock], blockCount-1)
 	}
+	c.stripeBlocks = make([]atomic.Pointer[pageCacheStripeBlock], blockCount)
+
+	pcOpts := pagecache.Options{
+		PageSize:           normalized.PageSize,
+		MaxPageSize:        normalized.MaxPageSize,
+		ResidentBytes:      normalized.ResidentBytes,
+		DataStart:          layout.DataStart,
+		PrefetchQueue:      normalized.PrefetchQueue,
+		ReadConcurrency:    normalized.ReadConcurrency,
+		ReadQueueDepth:     normalized.ReadQueueDepth,
+		RequireAsyncReader: normalized.Backend == BackendIOUring,
+		SingleQuantumKind:  uint16(PageOverflow),
+		PayloadOffset:      PageHeaderSize,
+		TrailerSize:        PageTrailerSize,
+		ValidateKey:        c.validateRefKey,
+		ValidateLoaded: func(key pagecache.Key, page []byte) (int, error) {
+			ref := keyToRef(key)
+			header, payload, openErr := OpenPage(page)
+			if openErr != nil {
+				return 0, openErr
+			}
+			if !header.matches(normalized.StoreID, ref) {
+				return 0, fmt.Errorf("%w: page identity does not match reference", ErrPageCacheReference)
+			}
+			if normalized.ValidateLoaded != nil {
+				if vErr := normalized.ValidateLoaded(header, payload, ref); vErr != nil {
+					return 0, vErr
+				}
+			} else if normalized.Validate != nil {
+				if vErr := normalized.Validate(page, ref); vErr != nil {
+					return 0, vErr
+				}
+			}
+			return int(header.PayloadLength), nil
+		},
+	}
+	if normalized.Backend != BackendPortable {
+		pcOpts.AsyncReader = &ringAsyncReader{file: file}
+	}
+	inner, err := pagecache.New(file, pcOpts)
+	if err != nil {
+		return nil, wrapPageCacheErr(err)
+	}
+	c.inner = inner
 	return c, nil
 }
 
-// Ring setup can fail and must finish during open. Portable point readers
-// and writers need neither a queue nor workers until the first prefetch.
-func (c *PageCache) initReadBackend() error {
-	if c.options.Backend != BackendPortable {
-		initialized := make(chan error)
-		c.workers.Add(1)
-		go c.runRingPrefetch(initialized)
-		if err := <-initialized; err == nil {
-			return nil
-		} else if c.options.Backend == BackendIOUring {
-			c.workers.Wait()
-			return err
-		}
-		c.workers.Wait()
+func (c *PageCache) frameAt(i int) *pageCacheFrame {
+	u := uint(i)
+	if u < frameBlockSize {
+		return &c.firstFrames[u]
 	}
-	c.readBackend.Store(uint32(BackendPortable))
+	slot := &c.frameBlocks[(u>>8)-1]
+	b := slot.Load()
+	if b == nil {
+		b = new(pageCacheFrameBlock)
+		if !slot.CompareAndSwap(nil, b) {
+			b = slot.Load()
+		}
+	}
+	return &b[u&255]
+}
+
+func (c *PageCache) stripeAt(i int) *compactStripeHeaderCacheEntry {
+	u := uint(i)
+	if b := c.stripeBlocks[u>>8].Load(); b != nil {
+		return b[u&255].Load()
+	}
 	return nil
 }
 
-// PageLease pins one validated frame. The value is single-owner and must not
-// be copied after first use. Payload and Header remain valid until Release.
+func (c *PageCache) takeStripe() *compactStripeHeaderCacheEntry {
+	if c.spareLock.TryLock() {
+		defer c.spareLock.Unlock()
+		if n := len(c.spareStripes); n != 0 {
+			e := c.spareStripes[n-1]
+			c.spareStripes = c.spareStripes[:n-1]
+			return e
+		}
+	}
+	return new(compactStripeHeaderCacheEntry)
+}
+
+func (c *PageCache) returnStripe(e *compactStripeHeaderCacheEntry) {
+	c.spareLock.Lock()
+	c.spareStripes = append(c.spareStripes, e)
+	c.spareLock.Unlock()
+}
+
+func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
+	u := uint(i)
+	slot := &c.stripeBlocks[u>>8]
+	b := slot.Load()
+	if b == nil {
+		b = new(pageCacheStripeBlock)
+		if !slot.CompareAndSwap(nil, b) {
+			b = slot.Load()
+		}
+	}
+	entry := &b[u&255]
+	old := entry.Load()
+	if old != nil && old.epoch == e.epoch || !entry.CompareAndSwap(old, e) {
+		c.returnStripe(e)
+	}
+}
+
+func (c *PageCache) dropStripe(i int) {
+	if c.stripeAt(i) == nil {
+		return
+	}
+	u := uint(i)
+	b := c.stripeBlocks[u>>8].Load()
+	if e := b[u&255].Swap(nil); e != nil {
+		c.returnStripe(e)
+	}
+}
+
+func (c *PageCache) syncFrameMeta(index int, epoch uint64) {
+	frame := c.frameAt(index)
+	old := frame.epoch.Load()
+	if old == epoch {
+		return
+	}
+	if frame.epoch.CompareAndSwap(old, epoch) {
+		frame.flags.Store(0)
+		c.dropStripe(index)
+	}
+}
+
+func (c *PageCache) clearFrameCompactMeta(index int) {
+	if index < 0 || index >= c.frameCount {
+		return
+	}
+	c.frameAt(index).flags.And(^uint32(pageCacheFrameCompactKeyChecked))
+	c.dropStripe(index)
+}
+
+func refToKey(ref PageRef) pagecache.Key {
+	return pagecache.Key{
+		Offset:     ref.Offset,
+		LogicalID:  ref.LogicalID,
+		Generation: ref.Generation,
+		Length:     ref.Length,
+		Kind:       uint16(ref.Kind),
+	}
+}
+
+func keyToRef(key pagecache.Key) PageRef {
+	return PageRef{
+		Offset:     key.Offset,
+		LogicalID:  key.LogicalID,
+		Generation: key.Generation,
+		Length:     key.Length,
+		Kind:       PageKind(key.Kind),
+	}
+}
+
+func wrapPageCacheErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, pagecache.ErrClosed):
+		return ErrPageCacheClosed
+	case errors.Is(err, pagecache.ErrPinned):
+		return fmt.Errorf("%w: %v", ErrPageCachePinned, err)
+	case errors.Is(err, pagecache.ErrInvalidRef):
+		return fmt.Errorf("%w: %v", ErrPageCacheReference, err)
+	case errors.Is(err, pagecache.ErrLeaseClosed):
+		return ErrPageLeaseClosed
+	case errors.Is(err, pagecache.ErrCanonicalBusy):
+		return ErrCanonicalPageBusy
+	case errors.Is(err, pagecache.ErrCanonicalChanged):
+		return ErrCanonicalPageChanged
+	default:
+		return err
+	}
+}
+
+func (c *PageCache) validateRefKey(key pagecache.Key) bool {
+	ref := keyToRef(key)
+	pageSize := uint64(c.options.PageSize)
+	length := uint64(ref.Length)
+	return length >= pageSize && length <= uint64(c.options.MaxPageSize) &&
+		validPageExtentSize(ref.Kind, ref.Length) && length&c.pageSizeMask == 0 &&
+		(ref.Length == uint32(c.options.PageSize) ||
+			ref.Kind == PageOverflow || ref.Kind == PagePrimaryCatalog ||
+			ref.Kind == PagePrimaryLocator ||
+			ref.Kind == PageTabletRoute || ref.Kind == PagePrimaryAnchor ||
+			ref.Kind == PagePrimaryLeaf || ref.Kind == PagePrimaryExactLeaf ||
+			ref.Kind == PagePrimaryExactCatalog ||
+			ref.Kind == PagePrimaryExactPack ||
+			ref.Kind == PagePrimaryExactInventory) &&
+		validPageKind(ref.Kind) &&
+		ref.LogicalID != 0 &&
+		ref.Generation != 0 &&
+		ref.Offset >= c.dataStart && ref.Offset&c.pageSizeMask == 0 &&
+		ref.Offset <= uint64(^uint64(0)>>1)-length
+}
+
+func (c *PageCache) validateRef(ref PageRef) (pagecache.Key, error) {
+	key := refToKey(ref)
+	if !c.validateRefKey(key) {
+		return pagecache.Key{}, fmt.Errorf("%w: offset, identity, kind, or length", ErrPageCacheReference)
+	}
+	return key, nil
+}
+
+type pageCacheKey struct {
+	offset     uint64
+	logicalID  uint64
+	generation uint64
+	length     uint32
+	kind       PageKind
+}
+
+// PageLease pins one validated frame. Single-owner; do not copy after first use.
 type PageLease struct {
 	cache         *PageCache
+	inner         pagecache.Lease
 	frame         int
 	key           pageCacheKey
-	payloadLength uint32
 	page          []byte
-	// epoch records the frame identity generation this lease validated.
-	// Release refuses to complete against a recycled frame, which keeps a
-	// double release from corrupting a new incarnation's pin count.
-	epoch uint64
-	// pinSlot is non-zero when this lease holds a sharded pinSlots entry
-	// (stored as slot+1) instead of incrementing frame.pins.
-	pinSlot uint8
+	payloadLength uint32
 }
 
 // Header returns the immutable identity of the leased page.
@@ -469,47 +428,61 @@ func (l *PageLease) Header() PageHeader {
 	if l == nil || l.cache == nil {
 		return PageHeader{}
 	}
+	if l.cache.inner == nil {
+		return PageHeader{
+			StoreID:       l.cache.options.StoreID,
+			Generation:    l.key.generation,
+			LogicalID:     l.key.logicalID,
+			PageSize:      l.key.length,
+			PayloadLength: l.payloadLength,
+			Kind:          l.key.kind,
+		}
+	}
+	key := l.inner.Key()
 	return PageHeader{
-		StoreID: l.cache.options.StoreID, Generation: l.key.generation, LogicalID: l.key.logicalID,
-		PageSize: l.key.length, PayloadLength: l.payloadLength, Kind: l.key.kind,
+		StoreID:       l.cache.options.StoreID,
+		Generation:    key.Generation,
+		LogicalID:     key.LogicalID,
+		PageSize:      key.Length,
+		PayloadLength: uint32(len(l.inner.Payload())),
+		Kind:          PageKind(key.Kind),
 	}
 }
 
-// Payload returns a capacity-clipped view of the validated page payload. The
-// view becomes invalid after Release.
+// Payload returns a capacity-clipped view of the validated page payload.
 func (l *PageLease) Payload() []byte {
-	if l == nil || l.page == nil {
+	if l == nil || l.cache == nil {
 		return nil
 	}
-	end := PageHeaderSize + int(l.payloadLength)
-	return l.page[PageHeaderSize:end:end]
+	if l.cache.inner == nil {
+		end := PageHeaderSize + int(l.payloadLength)
+		return l.page[PageHeaderSize:end:end]
+	}
+	return l.inner.Payload()
 }
 
-// Page returns the complete capacity-clipped common page for typed page
-// decoders. It becomes invalid after Release.
+// Page returns the complete capacity-clipped common page.
 func (l *PageLease) Page() []byte {
-	if l == nil {
+	if l == nil || l.cache == nil {
 		return nil
 	}
-	return l.page
+	if l.cache.inner == nil {
+		return l.page
+	}
+	return l.inner.Page()
 }
 
-// Release unpins the frame. It is idempotent for one PageLease value.
+// Release unpins the frame. Idempotent for one PageLease value.
 func (l *PageLease) Release() {
 	if l == nil || l.cache == nil {
 		return
 	}
-	cache := l.cache
-	pinSlot := l.pinSlot
-	l.pinSlot = 0
-	cache.releaseWithSlot(l.frame, l.key, l.epoch, pinSlot)
+	l.inner.Release()
 	l.cache = nil
-	l.page = nil
-	l.payloadLength = 0
+	l.frame = -1
 }
 
-// Close releases one StorePageReader lease and diagnoses a repeated close.
-// The durable Store uses the idempotent Release form for defer-friendly cleanup.
+// Close releases one lease and diagnoses a repeated close.
 func (l *PageLease) Close() error {
 	if l == nil || l.cache == nil {
 		return ErrPageLeaseClosed
@@ -518,15 +491,34 @@ func (l *PageLease) Close() error {
 	return nil
 }
 
-// Acquire returns a lease over ref. Concurrent misses for the same ref share
-// one physical read. A miss returns ErrPageCachePinned when the fixed budget
-// contains no clean, unpinned contiguous span; it never grows the resident set.
+// Acquire returns a lease over ref.
 func (c *PageCache) Acquire(ref PageRef) (PageLease, error) {
-	return c.load(ref, true, false)
+	if c == nil || c.inner == nil {
+		return PageLease{}, ErrPageCacheClosed
+	}
+	lease, err := c.inner.Acquire(refToKey(ref))
+	if err != nil {
+		return PageLease{}, wrapPageCacheErr(err)
+	}
+	idx := lease.FrameIndex()
+	c.syncFrameMeta(idx, lease.Epoch())
+	return PageLease{cache: c, inner: lease, frame: idx}, nil
 }
 
-// ReadInto copies one validated page payload into dst using the cache's
-// sharded zero-contention pin path with zero heap allocations.
+func (c *PageCache) acquireFrameHinted(ref PageRef, hint *pageCacheFrameHint) (PageLease, error) {
+	if c == nil || c.inner == nil {
+		return PageLease{}, ErrPageCacheClosed
+	}
+	lease, err := c.inner.AcquireHinted(refToKey(ref), hint)
+	if err != nil {
+		return PageLease{}, wrapPageCacheErr(err)
+	}
+	idx := lease.FrameIndex()
+	c.syncFrameMeta(idx, lease.Epoch())
+	return PageLease{cache: c, inner: lease, frame: idx}, nil
+}
+
+// ReadInto copies one validated page payload into dst with zero allocations.
 func (c *PageCache) ReadInto(ref PageRef, dst []byte) (PageHeader, int, error) {
 	lease, err := c.Acquire(ref)
 	if err != nil {
@@ -543,324 +535,344 @@ func (c *PageCache) ReadInto(ref PageRef, dst []byte) (PageHeader, int, error) {
 	return hdr, n, nil
 }
 
-// acquireFrameHinted is the narrow resident-router entry point. The hint never
-// grants access by itself: tryPinFrameReady announces a pin and validates
-// the epoch, ready state and complete key. A miss follows ordinary
-// Acquire semantics and publishes the resulting stable frame for later reads.
-func (c *PageCache) acquireFrameHinted(
-	ref PageRef,
-	hint *pageCacheFrameHint,
-) (PageLease, error) {
-	if hint == nil {
-		return c.Acquire(ref)
-	}
-	key, err := c.validateRef(ref)
-	if err != nil {
-		return PageLease{}, err
-	}
-	stamp := pageCacheKeyStamp(key)
-	packed := hint.packed.Load()
-	if uint32(packed>>32) == stamp {
-		var lease PageLease
-		if c.tryPinFrameReady(int(uint32(packed))-1, key, &lease) {
-			return lease, nil
-		}
-	}
-	lease, err := c.Acquire(ref)
-	if err != nil {
-		return PageLease{}, err
-	}
-	hint.packed.Store(
-		uint64(stamp)<<32 | uint64(uint32(lease.frame)+1),
-	)
-	return lease, nil
-}
-
 // ReservationBytes returns the cache-arena bytes a whole logical extent owns.
-// It returns zero when length is not a non-zero, allocation-quantum-aligned
-// extent within MaxPageSize. The calculation takes no lock and performs no
-// allocation, so read-ahead planners can budget a prospective batch before
-// submitting any reads.
 func (c *PageCache) ReservationBytes(length uint32) uint64 {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return 0
 	}
-	quantum := uint64(c.options.PageSize)
-	logical := uint64(length)
-	if logical < quantum || logical > uint64(c.options.MaxPageSize) ||
-		logical%quantum != 0 {
-		return 0
-	}
-	return uint64(pageCacheReservedSpan(int(logical/quantum))) * quantum
+	return c.inner.ReservationBytes(length)
 }
 
-// Invalidate removes one clean, unpinned admitted reference. Loading, dirty,
-// or leased frames remain in place.
+// Invalidate removes one clean, unpinned admitted reference.
 func (c *PageCache) Invalidate(ref PageRef) bool {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return false
 	}
-	key, err := c.validateRef(ref)
-	if err != nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	index, ok := c.lookupLocked(cacheKeyHash(key), key)
-	if !ok {
-		return false
-	}
-	frame := c.frameAt(index)
-	frame.lock.Lock()
-	defer frame.lock.Unlock()
-	// Drain transients so a busy report implies a genuine holder (which the
-	// caller can retry against), not an aborting announcement.
-	c.drainFramePins(index, frame)
-	if frame.state.Load() == uint32(pageCacheLoading) || frame.dirty != 0 ||
-		c.framePinned(index, frame) || frame.flags.Load()&pageCacheFrameWritePinned != 0 {
-		return false
-	}
-	// A transient fast pin can still be validating (it aborts lock-free);
-	// reset reports it and false stays on the historical busy path.
-	return c.resetExtentLocked(index)
+	return c.inner.Invalidate(refToKey(ref))
 }
 
-func (c *PageCache) validateRef(ref PageRef) (pageCacheKey, error) {
-	pageSize := uint64(c.options.PageSize)
-	length := uint64(ref.Length)
-	if length < pageSize || length > uint64(c.options.MaxPageSize) ||
-		!validPageExtentSize(ref.Kind, ref.Length) || length&c.pageSizeMask != 0 ||
-		ref.Length != uint32(c.options.PageSize) &&
-			ref.Kind != PageOverflow && ref.Kind != PagePrimaryCatalog &&
-			ref.Kind != PagePrimaryLocator &&
-			ref.Kind != PageTabletRoute && ref.Kind != PagePrimaryAnchor &&
-			ref.Kind != PagePrimaryLeaf && ref.Kind != PagePrimaryExactLeaf &&
-			ref.Kind != PagePrimaryExactCatalog &&
-			ref.Kind != PagePrimaryExactPack &&
-			ref.Kind != PagePrimaryExactInventory ||
-		!validPageKind(ref.Kind) ||
-		ref.LogicalID == 0 ||
-		ref.Generation == 0 ||
-		ref.Offset < c.dataStart || ref.Offset&c.pageSizeMask != 0 ||
-		ref.Offset > uint64(^uint64(0)>>1)-length {
-		return pageCacheKey{}, fmt.Errorf("%w: offset, identity, kind, or length", ErrPageCacheReference)
+// Prefetch queues refs for speculative loading.
+func (c *PageCache) Prefetch(refs []PageRef) (int, error) {
+	if c == nil || c.inner == nil {
+		return 0, ErrPageCacheClosed
 	}
-	return pageCacheKey{
-		offset: ref.Offset, logicalID: ref.LogicalID, generation: ref.Generation,
-		length: ref.Length, kind: ref.Kind,
-	}, nil
+	keys := make([]pagecache.Key, len(refs))
+	for i, ref := range refs {
+		keys[i] = refToKey(ref)
+	}
+	n, err := c.inner.Prefetch(keys)
+	return n, wrapPageCacheErr(err)
 }
 
-// Stats returns bounded residency, lease, I/O, eviction, and prefetch
-// accounting without performing file I/O.
+// ReadBackend reports the active speculative-read backend.
+func (c *PageCache) ReadBackend() Backend {
+	if c == nil || c.inner == nil {
+		return BackendPortable
+	}
+	if c.inner.ReadBackend() == pagecache.BackendNative {
+		return BackendIOUring
+	}
+	return BackendPortable
+}
+
+// Stats returns bounded residency, lease, I/O, eviction, and prefetch accounting.
 func (c *PageCache) Stats() PageCacheStats {
-	c.mu.Lock()
-	hits := c.cacheHitsBase.Load()
-	for i := range c.pinSlots {
-		hits += c.pinSlots[i].hits.Load()
+	if c == nil || c.inner == nil {
+		return PageCacheStats{}
 	}
-	var queueDepth uint64
-	if c.prefetch != nil {
-		queueDepth = uint64(c.prefetch.Len())
-	}
-	stats := PageCacheStats{
-		CapacityBytes:    uint64(c.frameCount) * uint64(c.options.PageSize),
-		FrameSize:        uint32(c.options.MaxPageSize),
-		Frames:           uint32(c.frameCount),
-		PageReads:        c.pageReads,
-		ReadBytes:        c.readBytes,
-		Misses:           c.cacheMisses,
-		Coalesced:        c.coalesced,
-		ReadErrors:       c.readErrors,
-		Prefetches:       c.prefetchQueued,
-		PrefetchHits:     c.prefetchHits.Load(),
-		Evictions:        c.evictions,
-		PrefetchQueued:   c.prefetchQueued,
-		PrefetchDropped:  c.prefetchDropped,
-		CrossClassTakes:  c.blocks.crossClassTakes,
-		QueueDepth:       queueDepth,
+	s := c.inner.Stats()
+	return PageCacheStats{
+		CapacityBytes:    s.CapacityBytes,
+		ResidentBytes:    s.ResidentBytes,
+		ReservedBytes:    s.ReservedBytes,
+		FrameSize:        s.FrameSize,
+		Frames:           s.Frames,
+		ReadyFrames:      s.ReadyFrames,
+		LoadingFrames:    s.LoadingFrames,
+		PinnedFrames:     s.PinnedFrames,
+		Pins:             s.Pins,
+		Hits:             s.Hits,
+		Misses:           s.Misses,
+		Coalesced:        s.Coalesced,
+		ReadErrors:       s.ReadErrors,
+		Prefetches:       s.Prefetches,
+		PinnedPages:      s.PinnedPages,
+		DirtyBytes:       s.DirtyBytes,
+		PageReads:        s.PageReads,
+		ReadBytes:        s.ReadBytes,
+		CacheHits:        s.Hits,
+		PrefetchHits:     s.PrefetchHits,
+		Evictions:        s.Evictions,
+		PrefetchQueued:   s.PrefetchQueued,
+		PrefetchDropped:  s.PrefetchDropped,
+		CrossClassTakes:  s.CrossClassTakes,
+		QueueDepth:       s.QueueDepth,
 		ReadQueueDepth:   uint32(c.options.ReadQueueDepth),
 		ReadBackend:      c.ReadBackend(),
-		AsyncReadBatches: c.asyncReadBatches,
-		LargestReadBatch: c.largestReadBatch,
+		AsyncReadBatches: s.AsyncReadBatches,
+		LargestReadBatch: s.LargestReadBatch,
 	}
-	for i := range c.frameHigh {
-		frame := c.residentFrame(i)
-		if frame == nil {
-			continue
-		}
-		state := frame.state.Load()
-		if state == pageCacheTail {
-			continue
-		}
-		frame.lock.Lock()
-		state = frame.state.Load()
-		if state == pageCacheTail {
-			frame.lock.Unlock()
-			continue
-		}
-		switch state {
-		case pageCacheLoading:
-			stats.LoadingFrames++
-		case pageCacheReady:
-			stats.ReadyFrames++
-		}
-		if state != pageCacheEmpty {
-			stats.ResidentBytes += uint64(frame.length())
-			stats.ReservedBytes += uint64(frame.reservationSpan) * uint64(c.options.PageSize)
-		}
-		if pins := c.framePinCount(i, frame); pins != 0 {
-			stats.PinnedPages++
-			stats.PinnedFrames++
-			stats.Pins += uint64(pins)
-		}
-		hits += uint64(frame.hits.Load())
-		frame.lock.Unlock()
-	}
-	stats.DirtyBytes = c.dirtyBytes
-	stats.CacheHits = hits
-	stats.Hits = hits
-	c.mu.Unlock()
-	return stats
 }
 
 func (c *PageCache) DirtyCapacityAvailable() uint64 {
-	dirty, capacity := c.DirtyWindow()
-	if dirty >= capacity {
+	if c == nil || c.inner == nil {
 		return 0
 	}
-	return capacity - dirty
+	return c.inner.DirtyCapacityAvailable()
 }
 
 func (c *PageCache) DirtyReservedBytes() uint64 {
-	dirty, _ := c.DirtyWindow()
-	return dirty
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	return c.inner.DirtyReservedBytes()
 }
 
-// DirtyWindow reports the frame-arena bytes held by dirty pages and the arena
-// capacity they are drawn from, read together under one lock.
 func (c *PageCache) DirtyWindow() (dirty, capacity uint64) {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return 0, 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.dirtyReservedBytes, uint64(c.frameCount) * uint64(c.options.PageSize)
+	return c.inner.DirtyWindow()
 }
 
-// Close stops admission and prefetch, then releases the fixed arena. If a
-// caller still owns a lease, Close returns ErrPageCachePinned without releasing
-// the arena; release those leases and call Close again.
-func (c *PageCache) Close() error {
-	return c.closeWithPolicy(false)
+func (c *PageCache) DirtyPlacement() PageCacheDirtyPlacement {
+	if c == nil || c.inner == nil {
+		return PageCacheDirtyPlacement{}
+	}
+	p := c.inner.DirtyPlacement()
+	return PageCacheDirtyPlacement{
+		FreeZones:          p.FreeZones,
+		UnfencedExtents:    p.UnfencedExtents,
+		UnfencedValuePages: p.UnfencedValuePages,
+	}
 }
 
-// CloseDiscard stops admission and prefetch, then directly unmaps the fixed
-// arena without clearing resident pages or returning it to the idle pool.
-// Callers may use it only for doomed caches whose backing files are detached
-// and about to be removed. If a caller still owns a lease, CloseDiscard
-// returns ErrPageCachePinned without releasing the arena.
-func (c *PageCache) CloseDiscard() error {
-	return c.closeWithPolicy(true)
+func (c *PageCache) ReclaimClean(targetBytes int64) int64 {
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	return c.inner.ReclaimClean(targetBytes)
 }
 
-func (c *PageCache) closeWithPolicy(discard bool) error {
-	if c == nil {
-		return nil
+func (c *PageCache) ActiveBudgetBytes() int64 {
+	if c == nil || c.inner == nil {
+		return 0
 	}
-	c.closing.Store(true)
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
-	if c.prefetch != nil {
-		c.prefetchClosed.Store(true)
-		c.prefetchCloseOnce.Do(func() {
-			if c.prefetchStop != nil {
-				close(c.prefetchStop)
-			}
-		})
-	}
-	c.cond.Broadcast()
-	c.mu.Unlock()
-	c.workers.Wait()
+	return c.inner.ActiveBudgetBytes()
+}
 
-	c.mu.Lock()
-	for c.activeLoads != 0 {
-		c.cond.Wait()
+func (c *PageCache) SetActiveBudgetGrower(grow func(minBytes, maxBytes int64, force bool) int64) {
+	if c == nil || c.inner == nil {
+		return
 	}
-	for i := range c.frameHigh {
-		frame := c.residentFrame(i)
-		if frame == nil {
-			continue
-		}
-		if state := frame.state.Load(); state == pageCacheTail || state == pageCacheEmpty {
-			continue
-		}
-		frame.lock.Lock()
-		// Absorb transient lock-free validations before reporting pinned:
-		// they always abort and balance within nanoseconds.
-		c.drainFramePins(i, frame)
-		pinned := c.framePinned(i, frame)
-		frame.lock.Unlock()
-		if pinned {
-			c.mu.Unlock()
-			return ErrPageCachePinned
-		}
+	c.inner.SetActiveBudgetGrower(grow)
+}
+
+func (c *PageCache) ShrinkActiveBudget(targetBytes int64) (int64, bool) {
+	if c == nil || c.inner == nil {
+		return 0, false
 	}
-	arena := c.arena
-	c.arena = nil
-	for i := range c.frameHigh {
-		frame := c.residentFrame(i)
-		if frame == nil {
-			continue
-		}
-		if frame.state.Load() == pageCacheEmpty {
-			continue
-		}
-		frame.lock.Lock()
-		c.cacheHitsBase.Add(uint64(frame.hits.Load()))
-		frame.storeKey(pageCacheKey{})
-		frame.dirty = 0
-		frame.hits.Store(0)
-		frame.payloadLength = 0
-		frame.reservationSpan = 0
-		frame.pins.Store(0)
-		frame.state.Store(pageCacheEmpty)
-		frame.dirtyPosition = 0
-		frame.referenced.Store(false)
-		frame.flags.Store(0)
-		frame.lock.Unlock()
+	return c.inner.ShrinkActiveBudget(targetBytes)
+}
+
+func (c *PageCache) GrowActiveBudget(targetBytes int64) (int64, bool) {
+	if c == nil || c.inner == nil {
+		return 0, false
 	}
-	for i := range c.table {
-		c.table[i].Store(cacheTableEmpty)
+	return c.inner.GrowActiveBudget(targetBytes)
+}
+
+func (c *PageCache) admitDirtyChecked(ref PageRef, src []byte, dirtyGeneration uint64, bufferedOwned bool) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCacheClosed
 	}
-	clear(c.stripeBlocks)
-	c.spareStripes = nil
-	c.tombs = 0
-	c.tableLive = 0
-	c.s3 = pageCacheS3State{}
-	c.reservedSlots = 0
-	c.dirtyBytes = 0
-	c.dirtyReservedBytes = 0
-	clear(c.dirtyZoneSlots)
-	c.dirtyFreeZones = c.fullZones
-	c.resetOpenZonesLocked()
-	c.unfencedExtents = 0
-	c.unfencedValuePages = 0
-	clear(c.dirtyFrames)
-	c.dirtyFrames = c.dirtyFrames[:0]
-	c.closed = true
-	c.mu.Unlock()
-	var err error
-	if discard {
-		err = releaseArenaDirectUnmap(arena)
-	} else {
-		err = releaseArena(arena)
+	if _, err := c.validateRef(ref); err != nil || dirtyGeneration == 0 || dirtyGeneration < ref.Generation || len(src) < int(ref.Length) {
+		return fmt.Errorf("%w: dirty page reference, generation, or bytes", ErrPageCacheReference)
 	}
+	src = src[:int(ref.Length)]
+	header, _, err := OpenPage(src)
 	if err != nil {
-		return fmt.Errorf("vibedb: release Store page cache: %w", err)
+		return err
 	}
-	return nil
+	if !header.matches(c.options.StoreID, ref) {
+		return fmt.Errorf("%w: dirty page identity does not match reference", ErrPageCacheReference)
+	}
+	return wrapPageCacheErr(c.inner.AdmitDirtyTrusted(refToKey(ref), src, dirtyGeneration, int(header.PayloadLength), bufferedOwned))
+}
+
+func (c *PageCache) AdmitDirty(ref PageRef, src []byte, dirtyGeneration uint64) error {
+	return c.admitDirtyChecked(ref, src, dirtyGeneration, false)
+}
+
+func (c *PageCache) AdmitBufferedDirty(ref PageRef, src []byte, dirtyGeneration uint64) error {
+	return c.admitDirtyChecked(ref, src, dirtyGeneration, true)
+}
+
+func (c *PageCache) admitDirtyTrusted(ref PageRef, src []byte, dirtyGeneration uint64, header PageHeader) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCacheClosed
+	}
+	if !header.matches(c.options.StoreID, ref) {
+		return fmt.Errorf("%w: dirty page identity does not match reference", ErrPageCacheReference)
+	}
+	return wrapPageCacheErr(c.inner.AdmitDirtyTrusted(refToKey(ref), src, dirtyGeneration, int(header.PayloadLength), false))
+}
+
+func (c *PageCache) reserveDirtyFrame(ref PageRef, dirtyGeneration uint64) (int, []byte, error) {
+	if c == nil || c.inner == nil {
+		return 0, nil, ErrPageCacheClosed
+	}
+	idx, buf, err := c.inner.ReserveDirty(refToKey(ref), dirtyGeneration)
+	return idx, buf, wrapPageCacheErr(err)
+}
+
+func (c *PageCache) dirtyReservationRefusal(length uint32, generation uint64) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCachePinned
+	}
+	err := c.inner.DirtyReservationRefusal(length, generation)
+	if err == nil {
+		return nil
+	}
+	msg := strings.NewReplacer(
+		fmt.Sprintf("generation %d holds ", generation),
+		fmt.Sprintf("generation %d's own transaction holds ", generation),
+		"other dirty hold ",
+		"frames awaiting a checkpoint hold ",
+		" unfenced)",
+		" of them buffered writes no checkpoint has copied yet)",
+	).Replace(err.Error())
+	return fmt.Errorf("%w: %s", ErrPageCachePinned, msg)
+}
+
+func (c *PageCache) sealDirtyFrame(index int, ref PageRef, dirtyGeneration uint64, header PageHeader, _ []byte) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCacheClosed
+	}
+	if !header.matches(c.options.StoreID, ref) {
+		return fmt.Errorf("%w: dirty page identity does not match reservation", ErrPageCacheReference)
+	}
+	return wrapPageCacheErr(c.inner.SealDirty(index, refToKey(ref), dirtyGeneration, int(header.PayloadLength)))
+}
+
+func (c *PageCache) releaseFrameWrite(write Write, generation uint64) {
+	if c == nil || c.inner == nil || !write.frameNative() {
+		return
+	}
+	index := int(write.frameIndex)
+	locked, err := c.inner.LockFrameWrite(
+		index, uint64(write.Offset), write.Length, uint16(write.kind), false, nil,
+	)
+	if !locked || err != nil {
+		return
+	}
+	page := c.inner.ExtentBytes(index, write.Length)
+	var logicalID uint64
+	if len(page) >= PageHeaderSize {
+		logicalID = binary.LittleEndian.Uint64(page[32:40])
+	}
+	c.inner.UnlockFrameWrite(index)
+	if logicalID == 0 {
+		return
+	}
+	c.inner.ReleaseWritePin(pagecache.Key{
+		Offset:     uint64(write.Offset),
+		LogicalID:  logicalID,
+		Generation: generation,
+		Length:     write.Length,
+		Kind:       uint16(write.kind),
+	})
+}
+
+func (c *PageCache) MarkDurable(generation uint64) {
+	if c == nil || c.inner == nil {
+		return
+	}
+	c.inner.MarkDurable(generation)
+}
+
+func (c *PageCache) MarkUnreachable(refs []PageRef) {
+	if c == nil || c.inner == nil || len(refs) == 0 {
+		return
+	}
+	keys := make([]pagecache.Key, len(refs))
+	for i, ref := range refs {
+		keys[i] = refToKey(ref)
+	}
+	c.inner.MarkUnreachable(keys)
+}
+
+func (c *PageCache) DiscardDirty(generation uint64) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCacheClosed
+	}
+	return wrapPageCacheErr(c.inner.DiscardDirty(generation))
+}
+
+func (c *PageCache) ReplaceCanonicalDirty(ref PageRef, before, after []byte, dirtyGeneration uint64) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCacheClosed
+	}
+	err := c.inner.ReplaceCanonicalDirty(refToKey(ref), before, after, dirtyGeneration)
+	if err == nil {
+		c.clearAllCompactMeta()
+	}
+	return wrapPageCacheErr(err)
+}
+
+func (c *PageCache) RestoreCanonicalDirty(ref PageRef, before, after []byte, dirtyGeneration uint64) error {
+	if c == nil || c.inner == nil {
+		return ErrPageCacheClosed
+	}
+	err := c.inner.RestoreCanonicalDirty(refToKey(ref), before, after, dirtyGeneration)
+	if err == nil {
+		c.clearAllCompactMeta()
+	}
+	return wrapPageCacheErr(err)
+}
+
+func (c *PageCache) ReplaceLeasedCanonicalDirty(
+	lease *PageLease,
+	from, to PageRef,
+	valueOffset uint32,
+	before, after []byte,
+	dirtyGeneration uint64,
+) (uint64, error) {
+	if c == nil || c.inner == nil || lease == nil || lease.cache != c {
+		return 0, ErrCanonicalPageBusy
+	}
+	prev, err := c.inner.ReplaceLeasedCanonicalDirty(
+		&lease.inner, refToKey(from), refToKey(to), valueOffset, before, after, dirtyGeneration,
+	)
+	if err == nil {
+		c.clearFrameCompactMeta(lease.frame)
+	}
+	return prev, wrapPageCacheErr(err)
+}
+
+func (c *PageCache) clearAllCompactMeta() {
+	for i := range c.frameCount {
+		c.clearFrameCompactMeta(i)
+	}
+}
+
+func (c *PageCache) extentBytes(index int, length uint32) []byte {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return c.inner.ExtentBytes(index, length)
+}
+
+func (c *PageCache) Close() error {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return wrapPageCacheErr(c.inner.Close())
+}
+
+func (c *PageCache) CloseDiscard() error {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return wrapPageCacheErr(c.inner.CloseDiscard())
 }
