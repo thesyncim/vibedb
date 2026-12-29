@@ -110,7 +110,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `SJCATC00` | `53 4a 43 41 54 43 30 30` | Page catalog canonical record | LE; checksummed | Live | [`internal/storeio/page_catalog.go`](../../internal/storeio/page_catalog.go) |
 | `SGMIGR00` | `53 47 4d 49 47 52 30 30` | Generation migration manifest | LE; checksummed | Live | [`internal/storeio/generation_migration_manifest.go`](../../internal/storeio/generation_migration_manifest.go) |
 | `SGTVEC00` | `53 47 54 56 45 43 30 30` | Generation migration tablet vector | LE; checksummed | Removed (`internal/storeio/generation_migration_tablet_vector.go` deleted) | — |
-| `SJMTRL00` | `53 4a 4d 54 52 4c 30 30` | Materialization journal capsule | LE; checksummed | Live | [`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go) |
+| `SJMTRL00` | `53 4a 4d 54 52 4c 30 30` | Materialization journal capsule | LE; checksummed | Retired (slot preserved for format-0 `DataStart`) | `internal/storeio/materialization_journal.go` (deleted) |
 | `VJOURNAL` | `56 4a 4f 55 52 4e 41 4c` | Format 0 redo journal header | LE; checksummed | Live | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) |
 | `VRED` | `0x44455256` | Format 0 redo record frame | LE; sector-padded CRC32C pair | Live | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) |
 | `VJW1` | `0x31574a56` | Front-coded LZ4 batch body inside `VRED` | LE; enclosing `VRED` CRC32C pair | Live | [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go), [`vibecodec/vjw1`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vjw1) |

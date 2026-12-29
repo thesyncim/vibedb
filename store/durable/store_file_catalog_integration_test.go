@@ -42,25 +42,17 @@ func recoverFileCatalogRoot(
 	pageSize uint32,
 ) (storeio.InlineSuperblock, storeio.StateRoot) {
 	t.Helper()
-	// Recover exactly the way Open does: the deferred-canonical lanes settle the
-	// authoritative root through the materialization capsules (and, for un-
-	// checkpointed generations, the recovery journal), so a bare RecoverInlineState-
-	// Root that only trusts the fixed superblock and its direct refs sees no valid
-	// root. RecoverMutableInlineStateRoot resolves the capsules against each root
-	// candidate the same way Open's Open-time recovery does; its scratch must hold
-	// the largest top-level reference, i.e. one MaxPageSize extent.
 	bootstrap, err := storeio.DiscoverMutableInlineBootstrap(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovery, err := storeio.RecoverMutableInlineStateRoot(
-		file, bootstrap.PageSize, bootstrap.MaterializationDamageGranule,
-		make([]byte, bootstrap.MaxPageSize),
+	root, state, _, err := storeio.RecoverInlineStateRoot(
+		file, bootstrap.PageSize, make([]byte, bootstrap.MaxPageSize),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return recovery.Root, recovery.State
+	return root, state
 }
 
 func TestFileStoreExactCatalogZeroOptionReopenAndRootPreservation(
@@ -264,48 +256,22 @@ func TestFileStoreMultiPageExactCatalogZeroOptionReopen(t *testing.T) {
 	}
 }
 
-func TestFileStoreMaterializationRequiresCurrentDeviceAssertion(
-	t *testing.T,
-) {
+func TestFileStoreMaterializationIsRejected(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "file-catalog-materialize-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.Close()
 	options := testFileStoreOptions()
-	// Canonical materialization requires a committer that owns the checkpoint. The
-	// buffered-visible and sync-primary lanes drive it manually (ManualCheckpoint),
-	// which the committer refuses to combine with a materialization granule, so the
-	// device-assertion round trip is exercised on the async lane, whose committer
-	// materializes each generation itself.
 	options.Durability = DurabilityAsyncVisible
 	options.MaterializationDamageGranule =
 		storeio.MaterializationJournalMinSectorSize
-	collection, err := Create(file, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := collection.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Open(file, Options{}); err == nil {
-		t.Fatal(
-			"Open inherited a persisted storage-stack capability assertion",
-		)
-	}
-	reopened, err := Open(file, Options{
-		Durability:                   DurabilityAsyncVisible,
-		MaterializationDamageGranule: options.MaterializationDamageGranule,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatal(err)
+	if _, err := Create(file, options); err == nil {
+		t.Fatal("Create accepted retired canonical materialization")
 	}
 }
 
-func TestCreateFromPrimaryPreservesMaterializationAssertion(t *testing.T) {
+func TestCreateFromPrimaryRejectsMaterialization(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "primary-materialize-*")
 	if err != nil {
 		t.Fatal(err)
@@ -317,23 +283,7 @@ func TestCreateFromPrimaryPreservesMaterializationAssertion(t *testing.T) {
 		storeio.MaterializationJournalMinSectorSize
 	if _, err := CreateFromPrimary(
 		seedPrimaryTable(t), file, options,
-	); err != nil {
-		t.Fatal(err)
-	}
-	_, root := recoverFileCatalogRoot(t, file, uint32(options.PageSize))
-	if root.Options&storeio.StateOptionCanonicalMaterialization == 0 ||
-		root.MaterializationDamageGranule !=
-			uint32(options.MaterializationDamageGranule) {
-		t.Fatalf("bulk root materialization assertion = %+v", root)
-	}
-	reopened, err := Open(file, Options{
-		Durability:                   DurabilityAsyncVisible,
-		MaterializationDamageGranule: options.MaterializationDamageGranule,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatal(err)
+	); err == nil {
+		t.Fatal("CreateFromPrimary accepted retired canonical materialization")
 	}
 }

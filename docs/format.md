@@ -254,7 +254,7 @@ sequenceDiagram
 
 If the root write or the final sync fails, the outcome is unknown until
 the file is reopened, so reopen before deciding whether to retry. The
-[undo capsules](formats/wal-and-durability.md#26-page-materialization-undo-capsule-sjmtrl00)
+[undo capsules](formats/wal-and-durability.md#26-page-materialization-undo-capsule-sjmtrl00-retired)
 protect bounded in-place patches independently of logical redo.
 
 ### State root

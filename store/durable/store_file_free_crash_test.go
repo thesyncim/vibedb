@@ -236,14 +236,13 @@ func newestInlineSuperblockSlot(t *testing.T, path string, pageSize int) int {
 	if err != nil {
 		t.Fatalf("bootstrap %s: %v", path, err)
 	}
-	recovery, err := storeio.RecoverMutableInlineStateRoot(
-		f, bootstrap.PageSize, bootstrap.MaterializationDamageGranule,
-		make([]byte, bootstrap.MaxPageSize),
+	_, _, slot, err := storeio.RecoverInlineStateRoot(
+		f, bootstrap.PageSize, make([]byte, bootstrap.MaxPageSize),
 	)
 	if err != nil {
 		t.Fatalf("recover %s: %v", path, err)
 	}
-	return recovery.RootSlot
+	return slot
 }
 
 func sameSegmentRefs(a, b []storeio.FreeSegment) bool {

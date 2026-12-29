@@ -104,17 +104,15 @@ func (t *WriteTransaction) publishInline(
 	if err := t.resizePages(t.allocated); err != nil {
 		return superseded, err
 	}
-	if !t.batch.materialized {
-		slices.SortFunc(t.fullWrites(), func(a, b Write) int {
-			if a.Offset < b.Offset {
-				return -1
-			}
-			if a.Offset > b.Offset {
-				return 1
-			}
-			return 0
-		})
-	}
+	slices.SortFunc(t.fullWrites(), func(a, b Write) int {
+		if a.Offset < b.Offset {
+			return -1
+		}
+		if a.Offset > b.Offset {
+			return 1
+		}
+		return 0
+	})
 	root := InlineSuperblock{
 		StoreID: t.options.StoreID, Generation: t.options.Generation,
 		FileEnd: t.fileEnd, PageSize: t.options.PageSize, State: state,

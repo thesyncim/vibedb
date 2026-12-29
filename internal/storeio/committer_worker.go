@@ -169,7 +169,7 @@ func (c *Committer) selectCommitGroup(batch *Batch, checkpointTarget uint64) *Ba
 			// manualMu, so read the head's generation under it too.
 			c.manualMu.Lock()
 			next, exists := c.peekBatch()
-			stop := !exists || next.materialized || next.generation > checkpointTarget
+			stop := !exists || next.generation > checkpointTarget
 			c.manualMu.Unlock()
 			if stop {
 				break
@@ -190,7 +190,7 @@ func (c *Committer) selectCommitGroup(batch *Batch, checkpointTarget uint64) *Ba
 	count := len(batch.pages)
 	for len(c.groupScratch) < c.options.GroupLimit {
 		next, exists := c.peekBatch()
-		if !exists || next.materialized || len(next.pages) > c.groupPageLimit-count {
+		if !exists || len(next.pages) > c.groupPageLimit-count {
 			break
 		}
 		next, _ = c.nextBatch(false)
@@ -347,15 +347,6 @@ func (c *Committer) run(file *os.File, open deviceOpener) {
 		batch, ok := c.nextBatch(true)
 		if !ok {
 			return
-		}
-		if batch.materialized {
-			if err := c.commitMaterialized(device, batch); err != nil {
-				c.setFailure(err)
-				c.release(batch)
-				c.drainFailed()
-				return
-			}
-			continue
 		}
 		// Wait briefly only when another generation can realistically join the
 		// durability barriers; a lone synchronous writer would pay full delay.
@@ -886,18 +877,7 @@ func (c *Committer) release(batch *Batch) {
 	if batch.root.pendingFlags&pendingWriteSuperseded == 0 {
 		released = append(released, uint32(batch.root.Buffer))
 	}
-	if batch.materialized {
-		released = append(released, uint32(batch.journal.Buffer))
-	}
 	c.freeBuffers.pushN(released)
-	batch.journal = Write{}
-	batch.journalSequence = 0
-	batch.journalSlot = 0
-	batch.journalCapsuleChecksum = 0
-	batch.materializationPatchCount = 0
-	batch.materializationTargetMask = 0
-	batch.materializationPatchChecksums = [MaterializationJournalMaxPatches]uint32{}
-	batch.materialized = false
 	c.recycleBatchCoreLocked(batch)
 	if c.options.ManualCheckpoint {
 		c.rebuildManualPendingLocked()

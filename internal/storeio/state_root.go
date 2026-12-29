@@ -7,6 +7,13 @@ import (
 )
 
 const (
+	// MaterializationJournalMinSectorSize and MaterializationJournalMaxData
+	// preserve format-0 bounds so legacy roots carrying
+	// StateOptionCanonicalMaterialization remain decodable and fail closed at
+	// Open rather than appearing corrupt.
+	MaterializationJournalMinSectorSize = 512
+	MaterializationJournalMaxData       = 3584
+
 	// StateRootPayloadSize leaves a zero-filled suffix for development fields
 	// within each inline root.
 	StateRootPayloadSize = 512

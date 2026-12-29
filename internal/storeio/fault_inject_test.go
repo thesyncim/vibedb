@@ -644,37 +644,5 @@ func TestTornWriteRootVectorAndMaterializationJournal(t *testing.T) {
 		}
 	}
 
-	// Part B: MaterializationJournal slot.
-	fixture := newMaterializationJournalFixture(t, 42)
-	mjClean := encodeMaterializationFixture(t, fixture)
-	testMJ := func(label string, mutated []byte) {
-		scenarios.Add(1)
-		err, panicked := runNoPanic(func() error {
-			_, err := OpenMaterializationJournal(mutated)
-			return err
-		})
-		if panicked != nil {
-			t.Fatalf("%s: PANIC: %v", label, panicked)
-		}
-		if err == nil {
-			t.Fatalf("%s: expected error on corrupted MaterializationJournal, got nil", label)
-		}
-	}
-	for _, off := range []int{0, 1, 64, 512, len(mjClean) / 2, len(mjClean) - 1} {
-		if off < len(mjClean) {
-			testMJ(fmt.Sprintf("mj-trunc/%d", off), mjClean[:off])
-		}
-	}
-	for off := 0; off < len(mjClean); off += 512 {
-		mut := zeroRangeCopy(mjClean, off, off+512)
-		if !bytes.Equal(mut, mjClean) {
-			testMJ(fmt.Sprintf("mj-zero512/%d", off), mut)
-		}
-	}
-	for i := range 24 {
-		off := rng.Intn(len(mjClean))
-		testMJ(fmt.Sprintf("mj-flip/%d@%d", i, off), flipBitCopy(mjClean, off, byte(1<<uint(rng.Intn(8)))))
-	}
-
 	t.Logf("TestTornWriteRootVectorAndMaterializationJournal scenarios=%d", scenarios.Load())
 }

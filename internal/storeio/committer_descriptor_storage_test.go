@@ -86,13 +86,8 @@ func TestCommitterDescriptorStorageGrowsOnlyClaimedSlot(t *testing.T) {
 	}
 }
 
-func TestCommitterDescriptorStorageReturnsGenericFrameAndMaterializationBuffers(t *testing.T) {
-	pageSize := max(uint32(os.Getpagesize()), testSuperblockPageSize)
-	device := newMaterializationRecordingDevice(8, int(pageSize))
-	committer := newMaterializationTestCommitter(t, device, CommitterOptions{
-		QueueSlots: 4, MaxPagesPerBatch: 4, GroupLimit: 4,
-	})
-	defer committer.Close()
+func TestCommitterDescriptorStorageReturnsGenericAndFrameBuffers(t *testing.T) {
+	committer, _, _ := newPortableCommitter(t, 8, 4)
 	initial := committer.freeBuffers.availableCount()
 
 	generic, err := committer.Begin(2)
@@ -130,49 +125,6 @@ func TestCommitterDescriptorStorageReturnsGenericFrameAndMaterializationBuffers(
 	}
 	if got := committer.freeBuffers.availableCount(); got != initial {
 		t.Fatalf("frame-native Abort buffers = %d, want %d", got, initial)
-	}
-
-	patchOnly, err := committer.BeginMaterialized(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := committer.freeBuffers.availableCount(), initial-3; got != want {
-		t.Fatalf("patch-only Begin buffers = %d, want %d", got, want)
-	}
-	if cap(patchOnly.pages) < 1 || cap(patchOnly.bufferIndexes) < 3 {
-		t.Fatalf("patch-only capacities = pages %d indexes %d, want at least 1 and 3", cap(patchOnly.pages), cap(patchOnly.bufferIndexes))
-	}
-	if got := uint32(patchOnly.journal.Buffer); got != patchOnly.bufferIndexes[int(patchOnly.dataBufferCount)+1] {
-		t.Fatalf("journal index = %d, scratch index = %d", got, patchOnly.bufferIndexes[int(patchOnly.dataBufferCount)+1])
-	}
-	if err := patchOnly.Abort(); err != nil {
-		t.Fatal(err)
-	}
-	if got := committer.freeBuffers.availableCount(); got != initial {
-		t.Fatalf("patch-only Abort buffers = %d, want %d", got, initial)
-	}
-
-	hybrid, err := committer.beginHybridMaterialized(1, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := committer.freeBuffers.availableCount(), initial-4; got != want {
-		t.Fatalf("hybrid Begin buffers = %d, want %d", got, want)
-	}
-	if cap(hybrid.pages) < 2 || cap(hybrid.bufferIndexes) < 4 {
-		t.Fatalf("hybrid capacities = pages %d indexes %d, want at least 2 and 4", cap(hybrid.pages), cap(hybrid.bufferIndexes))
-	}
-	if err := hybrid.resizeMaterializationPages(0); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := committer.freeBuffers.availableCount(), initial-3; got != want {
-		t.Fatalf("hybrid resize buffers = %d, want %d", got, want)
-	}
-	if err := hybrid.Abort(); err != nil {
-		t.Fatal(err)
-	}
-	if got := committer.freeBuffers.availableCount(); got != initial {
-		t.Fatalf("hybrid Abort buffers = %d, want %d", got, initial)
 	}
 }
 

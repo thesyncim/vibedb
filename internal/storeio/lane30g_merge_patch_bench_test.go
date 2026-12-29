@@ -141,65 +141,6 @@ func BenchmarkLane30G(b *testing.B) {
 			}
 		}
 	})
-
-	b.Run("InplacePatch_Replace64_1024", func(b *testing.B) {
-		const rows = 1024
-		tiers := []string{"free", "pro", "team", "ent"}
-		dates := []string{
-			"2024-01-01", "2024-02-15", "2024-03-20", "2024-04-11",
-			"2024-05-05", "2024-06-30", "2024-07-19", "2024-08-22",
-			"2024-09-09", "2024-10-14", "2024-11-28", "2024-12-31",
-		}
-		keys := make([][]byte, rows)
-		records := make([]CommonPrimaryLeafRecord, rows)
-		for i := range rows {
-			keys[i] = fmt.Appendf(nil, "doc:%06d", i)
-			h1 := (uint32(i)*2654435761 + 12345) >> 22
-			h2 := (uint32(i)*2246822519 + 54321) >> 24
-			h3 := (uint32(i)*3266489917 + 77777) >> 24
-			doc := fmt.Appendf(nil, `{"date":"%s","id":%d,"score":%d,"tier":"%s"}`,
-				dates[int(h2)%len(dates)], i, int(h1)%1000, tiers[int(h3)%len(tiers)])
-			records[i] = CommonPrimaryLeafRecord{
-				Key:   keys[i],
-				Value: CommonPrimaryLeafValue{Inline: doc},
-			}
-		}
-		storeID := [16]byte{3, 0, 7, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
-		builder := NewUnifiedPrimaryLeafBuilder()
-		page, err := EncodeCompactPrimaryStripe(
-			make([]byte, CommonPrimaryLeafMaxExtentBytes),
-			CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0, PageSize: CommonPrimaryLeafMaxExtentBytes},
-			records, builder,
-		)
-		if err != nil {
-			b.Fatal(err)
-		}
-		logicalID, _ := CommonPrimaryLeafLogicalID(0)
-		view, err := OpenCompactPrimaryStripe(
-			page, storeID, 0,
-			PageRef{Offset: 4096, Length: CommonPrimaryLeafMaxExtentBytes, LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf},
-			1, unifiedTestBounds(),
-		)
-		if err != nil {
-			b.Fatal(err)
-		}
-		changes := make([]CompactPrimaryChange, 0, 64)
-		for i := 0; i < rows; i += 16 {
-			changes = append(changes, CompactPrimaryChange{
-				Key:   keys[i],
-				Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"date":"2024-06-30","id":%d,"score":500,"tier":"team"}`, i)},
-			})
-		}
-		hdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0}
-		dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			if _, _, ok, err := TryPatchCompactLeafInPlace(dst, hdr, &view, changes, builder); err != nil || !ok {
-				b.Fatalf("ok=%v err=%v", ok, err)
-			}
-		}
-	})
 }
 
 func TestLane30GMergeKeepDateDictIntParity(t *testing.T) {

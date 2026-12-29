@@ -7,17 +7,16 @@ import (
 
 func newWriteTransactionBenchCommitter(b *testing.B, pageSize int) *Committer {
 	b.Helper()
-	device := newMaterializationRecordingDevice(8, pageSize)
 	file, err := os.CreateTemp(b.TempDir(), "write-transaction")
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { _ = file.Close() })
-	committer, err := newCommitter(file, DeviceOptions{
+	committer, err := NewCommitter(file, DeviceOptions{
 		Backend: BackendPortable, BufferCount: 8, BufferSize: pageSize,
 	}, CommitterOptions{
 		QueueSlots: 4, MaxPagesPerBatch: 2, GroupLimit: 4,
-	}, func(*os.File, DeviceOptions) (Device, error) { return device, nil })
+	})
 	if err != nil {
 		b.Fatal(err)
 	}

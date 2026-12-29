@@ -26,23 +26,16 @@ func freeSetFromFile(t *testing.T, path string, pageSize int) []storeio.FreeExte
 		t.Fatal(err)
 	}
 	defer file.Close()
-	// Recover the authoritative root the way Open does. On the deferred-canonical
-	// lanes the fixed superblock is settled through the materialization capsules,
-	// so a bare RecoverInlineStateRoot that trusts only the superblock and its
-	// direct refs finds no valid root; RecoverMutableInlineStateRoot resolves the
-	// capsules against each candidate. Its scratch must hold one MaxPageSize extent.
 	bootstrap, err := storeio.DiscoverMutableInlineBootstrap(file)
 	if err != nil {
 		t.Fatalf("recover: %v", err)
 	}
-	recovery, err := storeio.RecoverMutableInlineStateRoot(
-		file, bootstrap.PageSize, bootstrap.MaterializationDamageGranule,
-		make([]byte, bootstrap.MaxPageSize),
+	root, state, _, err := storeio.RecoverInlineStateRoot(
+		file, bootstrap.PageSize, make([]byte, bootstrap.MaxPageSize),
 	)
 	if err != nil {
 		t.Fatalf("recover: %v", err)
 	}
-	root, state := recovery.Root, recovery.State
 	external := root.FreeDelta.ExternalPrev()
 	if external == (storeio.PageRef{}) && root.FreeDelta.IndexHead() == (storeio.PageRef{}) &&
 		root.FreeDelta.Len() == 0 {

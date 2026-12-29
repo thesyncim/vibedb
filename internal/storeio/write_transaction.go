@@ -131,7 +131,7 @@ func (p TransactionPage) Stage() error {
 	if p.tx == nil || !p.tx.active || p.index < 0 || p.index >= p.tx.allocated || len(p.bytes) != int(p.ref.Length) {
 		return ErrBatchState
 	}
-	writeIndex := p.index + int(p.tx.batch.materializationPatchCount)
+	writeIndex := p.index
 	if writeIndex < 0 || writeIndex >= len(p.tx.batch.pages) {
 		return ErrBatchState
 	}
@@ -302,61 +302,8 @@ func (t *WriteTransaction) SetPublicationDescriptor(descriptor []byte) error {
 	return t.batch.SetPublicationDescriptor(descriptor)
 }
 
-// BeginHybridWriteTransaction acquires one copy-on-write transaction whose
-// immutable pages share a crash-safe publication with patchWriteCount
-// journal-covered canonical writes. The caller prepares and seals the journal
-// through the transaction's Materialization methods before PublishInline.
-//
-// This transaction proves the full-page lane owns fresh or recovery-safe
-// allocator extents. It does not make canonical cache replacement or snapshot
-// exclusion implicit: the Store integration must hold its snapshot publication
-// gate across its final active-reader proof, cache replacement, and
-// PublishInline, and must restore every replacement if publication fails.
-func (committer *Committer) BeginHybridWriteTransaction(
-	cache *PageCache,
-	maxPages, patchWriteCount int,
-	options WriteTransactionOptions,
-) (*WriteTransaction, error) {
-	layout, layoutErr := MutableStoreLayout(options.PageSize)
-	if committer == nil || options.StoreID == ([16]byte{}) || options.Generation == 0 ||
-		patchWriteCount <= 0 ||
-		layoutErr != nil || options.FileEnd < layout.DataStart ||
-		options.FileEnd%uint64(options.PageSize) != 0 || options.FileEnd > maxSuperblockFileOffset ||
-		options.PhysicalHighWaterBytes != 0 &&
-			(options.PhysicalHighWaterBytes < options.FileEnd ||
-				options.PhysicalHighWaterBytes > maxSuperblockFileOffset ||
-				options.PhysicalHighWaterBytes%uint64(options.PageSize) != 0) ||
-		options.NextLogicalID == 0 {
-		return nil, fmt.Errorf("%w: transaction identity or bounds", ErrInvalidWrite)
-	}
-	if options.ReusableIndex != nil &&
-		options.ReusableIndex.Len() != len(options.Reusable) {
-		return nil, fmt.Errorf("%w: reusable extent index", ErrInvalidWrite)
-	}
-	if cache != nil {
-		if err := committer.bindFrameCache(cache); err != nil {
-			return nil, err
-		}
-	}
-	batch, err := committer.beginHybridMaterializedFrames(
-		maxPages, patchWriteCount, cache != nil,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return &WriteTransaction{
-		committer: committer, cache: cache, batch: batch, options: options,
-		fileEnd: options.FileEnd, nextID: options.NextLogicalID, writeLimit: len(batch.pages),
-		reuseEdits: options.ReuseJournal[:0], reuseEnabled: true, active: true,
-	}, nil
-}
-
 func (t *WriteTransaction) writeAt(index int) *Write {
-	if t == nil || t.batch == nil || index < 0 {
-		return nil
-	}
-	index += int(t.batch.materializationPatchCount)
-	if index >= len(t.batch.pages) {
+	if t == nil || t.batch == nil || index < 0 || index >= len(t.batch.pages) {
 		return nil
 	}
 	return &t.batch.pages[index]
@@ -366,77 +313,20 @@ func (t *WriteTransaction) fullWrites() []Write {
 	if t == nil || t.batch == nil {
 		return nil
 	}
-	return t.batch.pages[t.batch.materializationPatchCount:]
+	return t.batch.pages
 }
 
 func (t *WriteTransaction) resizePages(pageCount int) error {
 	if t == nil || t.batch == nil {
 		return ErrBatchState
 	}
-	var err error
-	if t.batch.materialized {
-		err = t.batch.resizeMaterializationPages(pageCount)
-	} else {
-		err = t.batch.ResizePages(pageCount)
-	}
+	err := t.batch.ResizePages(pageCount)
 	if err == nil {
 		// A publish failure can leave the transaction active after
 		// returning unused buffers. Do not reopen that reservation.
 		t.writeLimit = len(t.batch.pages)
 	}
 	return err
-}
-
-// MaterializationSequence returns the capsule sequence reserved by a hybrid
-// transaction.
-func (t *WriteTransaction) MaterializationSequence() (uint64, error) {
-	if t == nil || !t.active || t.batch == nil || !t.batch.materialized {
-		return 0, ErrBatchState
-	}
-	return t.batch.MaterializationSequence()
-}
-
-// MaterializationJournalBuffer returns the hybrid transaction's private
-// journal-capsule buffer.
-func (t *WriteTransaction) MaterializationJournalBuffer() ([]byte, error) {
-	if t == nil || !t.active || t.batch == nil || !t.batch.materialized {
-		return nil, ErrBatchState
-	}
-	return t.batch.MaterializationJournalBuffer()
-}
-
-// SealMaterializationJournal validates and freezes the hybrid transaction's
-// recovery capsule.
-func (t *WriteTransaction) SealMaterializationJournal() error {
-	if t == nil || !t.active || t.batch == nil || !t.batch.materialized {
-		return ErrBatchState
-	}
-	return t.batch.SealMaterializationJournal()
-}
-
-// StageMaterializationTarget checksum-proves one complete canonical
-// after-image and extracts only its journal-covered sectors.
-func (t *WriteTransaction) StageMaterializationTarget(
-	targetRank int, after []byte,
-) error {
-	if t == nil || !t.active || t.batch == nil || !t.batch.materialized {
-		return ErrBatchState
-	}
-	return t.batch.StageMaterializationTarget(targetRank, after)
-}
-
-// StageBuiltMaterializationTarget stages the exact trusted target returned by
-// BuildMaterializationTarget while reusing its already-verified after checksum.
-// Direct or decoded journal targets must use StageMaterializationTarget.
-func (t *WriteTransaction) StageBuiltMaterializationTarget(
-	targetRank int,
-	built MaterializationTarget,
-	after []byte,
-) error {
-	if t == nil || !t.active || t.batch == nil || !t.batch.materialized {
-		return ErrBatchState
-	}
-	return t.batch.StageBuiltMaterializationTarget(targetRank, built, after)
 }
 
 // Allocate reserves one append-only extent. logicalID zero allocates a new
@@ -481,7 +371,7 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 		return TransactionPage{}, ErrTooManyPages
 	}
 	index := t.allocated
-	writeIndex := index + int(t.batch.materializationPatchCount)
+	writeIndex := index
 	if writeIndex >= len(t.batch.pages) {
 		if writeIndex >= t.writeLimit {
 			return TransactionPage{}, ErrTooManyPages
@@ -803,7 +693,7 @@ func (t *WriteTransaction) RemainingPages() int {
 	if t == nil || !t.active || t.batch == nil {
 		return 0
 	}
-	used := t.allocated + int(t.batch.materializationPatchCount)
+	used := t.allocated
 	if used >= t.writeLimit {
 		return 0
 	}

@@ -303,15 +303,7 @@ func (o *Options) validateIO() error {
 		uint64(o.MaxKeyBytes) > math.MaxUint32 ||
 		uint64(o.InlineValueBytes) > math.MaxUint32 ||
 		uint64(o.MaxDocumentBytes) > math.MaxUint32 ||
-		o.MaterializationDamageGranule < 0 ||
-		o.Durability == DurabilityBufferedVisible &&
-			o.MaterializationDamageGranule != 0 ||
-		o.MaterializationDamageGranule != 0 &&
-			(o.MaterializationDamageGranule < storeio.MaterializationJournalMinSectorSize ||
-				o.MaterializationDamageGranule&(o.MaterializationDamageGranule-1) != 0 ||
-				o.MaterializationDamageGranule > storeio.MaterializationJournalMaxData ||
-				o.PageSize%o.MaterializationDamageGranule != 0 ||
-				o.WriteMode != WriteBuffered) ||
+		o.MaterializationDamageGranule != 0 ||
 		o.ReadConcurrency < 1 || o.ReadConcurrency > 32768 ||
 		o.ReadQueueDepth < 1 || o.ReadQueueDepth > 32768 ||
 		o.PrefetchQueue < 1 || o.PrefetchQueue > 32768 ||
