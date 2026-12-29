@@ -138,7 +138,7 @@ func (c *Table) prepareStructuralExactStreamLocked(
 			}
 		}
 	}
-	if len(ws.tiles) == 0 && ws.empty() &&
+	if len(ws.tiles) == 0 && len(ws.changes) == 0 &&
 		c.state.Load().root.ExactIndexRoot != (storeio.PageRef{}) {
 		// The existing root and epoch already describe the result.
 		return primaryExactPrepared{}, true, nil
@@ -225,10 +225,6 @@ func (c *Table) prepareStructuralExactStreamLocked(
 		fresh.exact[indexID].leaves = out
 	}
 	return primaryExactPrepared{active: true, epoch: fresh, gen: generation}, true, nil
-}
-
-func (ws *exactStreamScratch) empty() bool {
-	return len(ws.changes) == 0
 }
 
 // addChanges records the quadrant tiles whose bits for term differ without

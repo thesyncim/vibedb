@@ -108,14 +108,11 @@ func (c *Table) commitRemoveEmptyLeaf(
 				if i == sourceIndex {
 					continue
 				}
-				fence := current[i].fence
+				leaf := structuralRouterLeaf(current[i])
 				if len(final) == 0 {
-					fence = nil
+					leaf.Fence = nil
 				}
-				final = append(final, storeio.SegmentedTabletRouterLeaf{
-					LocalID: current[i].localID, Fence: fence,
-					Ref: current[i].ref, Zone: current[i].zone,
-				})
+				final = append(final, leaf)
 			}
 			return final, []storeio.PageRef{current[sourceIndex].ref}, nil, nil
 		},
@@ -133,6 +130,17 @@ func primaryLeafIsUnderfilled(rows, payloadBytes, extentBytes int) bool {
 	return payloadBytes*8 <= extentBytes*3
 }
 
+func (c *Table) runStructuralBestEffortLocked(keys [][]byte, fn func([]byte)) {
+	prev := c.primaryStructuralActive
+	c.primaryStructuralActive = true
+	defer func() { c.primaryStructuralActive = prev }()
+	for _, key := range keys {
+		if len(key) != 0 {
+			fn(key)
+		}
+	}
+}
+
 // reclaimEmptyPrimaryLeavesLocked removes up to
 // primaryLeafEmptyReclaimBudgetPerFold leaves that became empty during the
 // preceding batch or overlay fold. Best-effort: a skipped or failed removal
@@ -143,16 +151,9 @@ func (c *Table) reclaimEmptyPrimaryLeavesLocked() {
 	if count == 0 || c.closed || c.isColumnar() {
 		return
 	}
-	prev := c.primaryStructuralActive
-	c.primaryStructuralActive = true
-	defer func() { c.primaryStructuralActive = prev }()
-	for i := 0; i < count; i++ {
-		key := c.primaryEmptyKeys[i]
-		if len(key) == 0 {
-			continue
-		}
+	c.runStructuralBestEffortLocked(c.primaryEmptyKeys[:count], func(key []byte) {
 		_ = c.structuralRemoveEmptyPrimaryLeaf(key)
-	}
+	})
 }
 
 func (c *Table) recordUnderfilledPrimaryLeafLocked(key []byte) {
@@ -183,16 +184,9 @@ func (c *Table) mergeUnderfilledPrimaryLeavesLocked() {
 		// stalls during delete churn.
 		return
 	}
-	prev := c.primaryStructuralActive
-	c.primaryStructuralActive = true
-	defer func() { c.primaryStructuralActive = prev }()
-	for i := 0; i < count; i++ {
-		key := c.primaryUnderfilledKeys[i]
-		if len(key) == 0 {
-			continue
-		}
+	c.runStructuralBestEffortLocked(c.primaryUnderfilledKeys[:count], func(key []byte) {
 		_, _ = c.structuralMergeUnderfilledPrimaryLeaf(key)
-	}
+	})
 }
 
 // structuralMergeUnderfilledPrimaryLeaf merges the underfilled leaf routed by
@@ -214,16 +208,8 @@ func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 	}
 
 	// Pick the smaller adjacent sibling in the same tablet.
-	leftIdx, rightIdx := -1, -1
-	if sourceIndex > 0 && sourceIndex+1 < len(current) {
-		if current[sourceIndex-1].ref.Length <= current[sourceIndex+1].ref.Length {
-			leftIdx, rightIdx = sourceIndex-1, sourceIndex
-		} else {
-			leftIdx, rightIdx = sourceIndex, sourceIndex+1
-		}
-	} else if sourceIndex > 0 {
-		leftIdx, rightIdx = sourceIndex-1, sourceIndex
-	} else {
+	leftIdx, rightIdx := sourceIndex-1, sourceIndex
+	if sourceIndex == 0 || (sourceIndex+1 < len(current) && current[sourceIndex+1].ref.Length < current[sourceIndex-1].ref.Length) {
 		leftIdx, rightIdx = sourceIndex, sourceIndex+1
 	}
 

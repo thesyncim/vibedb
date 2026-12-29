@@ -43,15 +43,12 @@ func (c *Table) ingestLeaf(
 		leaf.ref.Length >= ingestFullLeafBytes
 	if carried || rows != 0 && full && bytes.Compare(ws.headKey, maxKey) > 0 {
 		lease.Release()
-		ws.final = append(ws.final, leaf.routerLeaf())
+		ws.final = append(ws.final, structuralRouterLeaf(leaf))
 		ws.prevMax = append(ws.prevMax[:0], maxKey...)
 		ws.nextFence, ws.firstOut = nil, false
 		return c.ingestAppendRange(ws, upper)
 	}
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd: ws.state.fileEnd, NextLogicalID: ws.state.root.NextLogicalID,
-		AllocationQuantum: uint32(c.options.PageSize),
-	}
+	bounds := c.primaryLeafBounds(ws.state)
 	if c.primaryExactActive() {
 		// The leaf's postings leave with it; the first output leaf, which
 		// takes over its identity, contributes the new ones.
@@ -229,14 +226,18 @@ func (ws *ingestWorkspace) firstSpan() ingestRowSpan {
 	return ws.spans[ws.spanHead]
 }
 
+func (ws *ingestWorkspace) resetWindow() {
+	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
+	ws.bulkHoleLens = ws.bulkHoleLens[:0]
+	ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
+}
+
 func (ws *ingestWorkspace) compactWindow() {
 	if ws.spanHead == 0 && ws.arenaHead == 0 && ws.holeHead == 0 {
 		return
 	}
 	if ws.spanHead >= len(ws.spans) {
-		ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
-		ws.bulkHoleLens = ws.bulkHoleLens[:0]
-		ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
+		ws.resetWindow()
 		return
 	}
 	base := ws.arenaHead
@@ -402,9 +403,7 @@ func (ws *ingestWorkspace) shift(n int) {
 	}
 	rem := len(ws.spans) - ws.spanHead - n
 	if rem <= 0 {
-		ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
-		ws.bulkHoleLens = ws.bulkHoleLens[:0]
-		ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
+		ws.resetWindow()
 		return
 	}
 	ws.spanHead += n
@@ -588,7 +587,7 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 			) {
 				ws.final, ws.sibling, ws.retired = ws.final[:0], ws.sibling[:0], ws.retired[:0]
 				for i := 0; i < moveAt; i++ {
-					ws.final = append(ws.final, current[i].routerLeaf())
+					ws.final = append(ws.final, structuralRouterLeaf(current[i]))
 				}
 				for rank, source := range current[moveAt:] {
 					bucketU, ok := storeio.MakeTabletLocalIdentityBucket(siblingID, uint32(rank))

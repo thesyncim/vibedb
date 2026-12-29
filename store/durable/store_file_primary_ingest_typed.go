@@ -49,6 +49,17 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 
 	var firstKeyBuf, lastKeyBuf, savedPrevMax []byte
 
+	checkKey := func(first, last []byte, pos int) error {
+		if len(first) == 0 || len(last) > c.options.MaxKeyBytes ||
+			len(last) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			return ErrKeyTooLarge
+		}
+		if pos > 0 && bytes.Compare(ws.prevMax, first) >= 0 {
+			return ErrIngestOrder
+		}
+		return nil
+	}
+
 	c.ingestDeferFlush = c.redoOwned
 	defer c.finishIngestLocked(ws, &err)
 
@@ -64,12 +75,8 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 			return ws.stats, ErrClosed
 		}
 		firstKeyBuf = src.KeyAt(firstKeyBuf[:0], pos)
-		if len(firstKeyBuf) == 0 || len(firstKeyBuf) > c.options.MaxKeyBytes ||
-			len(firstKeyBuf) > storeio.CommonPrimaryLeafMaxKeyBytes {
-			return ws.stats, ErrKeyTooLarge
-		}
-		if pos > 0 && bytes.Compare(ws.prevMax, firstKeyBuf) >= 0 {
-			return ws.stats, ErrIngestOrder
+		if err := checkKey(firstKeyBuf, firstKeyBuf, pos); err != nil {
+			return ws.stats, err
 		}
 		var path filePrimaryMutationPath
 		current, start, err := c.acquireIngestPath(ws, &path, state, firstKeyBuf)
@@ -92,7 +99,7 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 					ws.stats.LeavesRewritten++
 				} else {
 					// Append past the existing full rightmost leaf.
-					ws.final = append(ws.final, current[start].routerLeaf())
+					ws.final = append(ws.final, structuralRouterLeaf(current[start]))
 					ws.nextFence, ws.firstOut = nil, false
 				}
 				c.structuralExactOldReady = false
@@ -112,12 +119,8 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 					}
 					firstKeyBuf = src.KeyAt(firstKeyBuf[:0], pos)
 					lastKeyBuf = src.KeyAt(lastKeyBuf[:0], pos+n-1)
-					if len(firstKeyBuf) == 0 || len(lastKeyBuf) > c.options.MaxKeyBytes ||
-						len(lastKeyBuf) > storeio.CommonPrimaryLeafMaxKeyBytes {
-						return nil, nil, nil, ErrKeyTooLarge
-					}
-					if pos > 0 && bytes.Compare(ws.prevMax, firstKeyBuf) >= 0 {
-						return nil, nil, nil, ErrIngestOrder
+					if err := checkKey(firstKeyBuf, lastKeyBuf, pos); err != nil {
+						return nil, nil, nil, err
 					}
 					if err := c.ingestEmit(ws, nil, payload, firstKeyBuf, lastKeyBuf); err != nil {
 						return nil, nil, nil, err
