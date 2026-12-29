@@ -1,23 +1,30 @@
-//go:build !norepl
-
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/repldriver"
+	"slices"
+
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
-const clusterKeyspaceWidth = repldriver.ClusterKeyspaceWidth
+// clusterKeyspaceWidth matches distribution.KeyspaceWidth without importing
+// distribution.
+const clusterKeyspaceWidth = 8
 
 // ClusterCoveringIndex reports whether index is a global covering index on
 // the cluster endpoint.
 func ClusterCoveringIndex(index *vibesql.CreateIndexStmt) bool {
-	return repldriver.ClusterCoveringIndex(index)
+	return index != nil && !index.Unique && len(index.Include) != 0
 }
 
 // CoveringIndexLocator returns the primary key followed by each INCLUDE
 // pointer it does not already hold. It reports false when the locator would
 // exceed the keyspace width.
 func CoveringIndexLocator(primaryKeys, include []string) ([]string, bool) {
-	return repldriver.CoveringIndexLocator(primaryKeys, include)
+	out := slices.Clone(primaryKeys)
+	for _, path := range include {
+		if !slices.Contains(out, path) {
+			out = append(out, path)
+		}
+	}
+	return out, len(out) >= 1 && len(out) <= clusterKeyspaceWidth
 }
