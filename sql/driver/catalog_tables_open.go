@@ -405,8 +405,9 @@ func (d *database) attachAndValidateOpenedTablesLocked(
 			continue
 		}
 		if entry.relation != 0 {
-			d.appendReplicatedRelation(replicatedOpenRelation{
-				entry: relationDir[entry.relation-1], file: entry.file, table: collection,
+			rel := relationDir[entry.relation-1]
+			d.appendReplicatedRelation(ReplicatedOpenRelation{
+				Name: rel.Name, Storage: rel.Storage, File: entry.file, Table: collection,
 			})
 			continue
 		}

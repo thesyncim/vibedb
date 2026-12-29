@@ -652,8 +652,8 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	replicatedRelations := d.getReplicatedRelations()
 	for i := range replicatedRelations {
-		if d.closeCollectionInto(replicatedRelations[i].table, &result, &retryable) {
-			replicatedRelations[i].table = nil
+		if d.closeCollectionInto(replicatedRelations[i].Table, &result, &retryable) {
+			replicatedRelations[i].Table = nil
 		}
 	}
 	if d.closeCollectionInto(d.getDistributedTxnTable(), &result, &retryable) {
@@ -687,7 +687,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		d.setReplicatedCaptureFile(nil)
 	}
 	for i := range replicatedRelations {
-		closeFileInto(replicatedRelations[i].file, &result)
+		closeFileInto(replicatedRelations[i].File, &result)
 	}
 	d.setReplicatedRelations(nil)
 	if f := d.getDistributedTxnFile(); f != nil {
