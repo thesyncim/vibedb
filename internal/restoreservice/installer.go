@@ -13,11 +13,11 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -29,15 +29,15 @@ var ErrInstaller = errors.New("restoreservice: group install failed")
 // and returns a unique physical-root digest; on success it takes ownership of
 // Database and the activation claim.
 type ReplicaRoot struct {
-	Database     *sqldriver.Database
-	Identity     sqldriver.ReplicatedShardStoreIdentity
-	ApplyOptions sqldriver.ReplicatedApplyOptions
+	Database     *clusterdriver.Database
+	Identity     clusterdriver.ReplicatedShardStoreIdentity
+	ApplyOptions clusterdriver.ReplicatedApplyOptions
 	Bootstrap    *pb.Snapshot
 	// Projection replaces all source user rows for an explicitly catalog-role
 	// restore. It is authenticated by the factory's sealed target plan.
 	Projection []replicatedstate.ProjectionRow
-	Recover    func(context.Context, replicatedstate.SnapshotArtifactManifest) (sqldriver.ReplicatedChildActivation, [sha256.Size]byte, bool, error)
-	Commit     func(context.Context, sqldriver.ReplicatedChildActivation) ([sha256.Size]byte, error)
+	Recover    func(context.Context, replicatedstate.SnapshotArtifactManifest) (clusterdriver.ReplicatedChildActivation, [sha256.Size]byte, bool, error)
+	Commit     func(context.Context, clusterdriver.ReplicatedChildActivation) ([sha256.Size]byte, error)
 }
 
 // ReplicaFactory provisions or reopens the exact fresh physical root selected
@@ -97,8 +97,8 @@ func (installer GroupInstaller) Install(
 	}
 	appendGroupKey(witness.TargetGroup[:0], target.Group)
 	entryDigest := genesisEntryDigest(operation, ordinal, manifest)
-	var commonBinding sqldriver.ReplicatedShardStoreBinding
-	var commonOptions sqldriver.ReplicatedApplyOptions
+	var commonBinding clusterdriver.ReplicatedShardStoreBinding
+	var commonOptions clusterdriver.ReplicatedApplyOptions
 	var commonBootstrap *pb.Snapshot
 	var expectedImage [32]byte
 	for replica := uint8(0); replica < 3; replica++ {
@@ -156,7 +156,7 @@ func (installer GroupInstaller) Install(
 				artifact, err = os.Open(artifactPath)
 				if err == nil {
 					var sourceAgain replicatedstate.SnapshotArtifactManifest
-					sourceAgain, expectedImage, err = sqldriver.VerifyReplicatedRestoreImage(root.Identity, activation.ApplyIdentity, artifact)
+					sourceAgain, expectedImage, err = clusterdriver.VerifyReplicatedRestoreImage(root.Identity, activation.ApplyIdentity, artifact)
 					err = errors.Join(err, artifact.Close())
 					if sourceAgain.Digest != manifest.Digest {
 						err = errors.Join(ErrInstaller, err)
@@ -183,19 +183,19 @@ func installReplica(
 	root ReplicaRoot, artifactPath, cursorPath string,
 	manifest replicatedstate.SnapshotArtifactManifest,
 	applied, term uint64, entryDigest [sha256.Size]byte,
-) (sqldriver.ReplicatedChildActivation, error) {
+) (clusterdriver.ReplicatedChildActivation, error) {
 	cursor, err := readCursor(cursorPath)
 	if err != nil {
-		return sqldriver.ReplicatedChildActivation{}, err
+		return clusterdriver.ReplicatedChildActivation{}, err
 	}
-	var stage *sqldriver.ReplicatedRestoreStage
+	var stage *clusterdriver.ReplicatedRestoreStage
 	if root.Projection != nil {
 		stage, _, err = root.Database.OpenReplicatedRestoreProjection(root.Identity, manifest, cursor, root.ApplyOptions, root.Projection)
 	} else {
 		stage, _, err = root.Database.OpenReplicatedRestoreStage(root.Identity, manifest, cursor, root.ApplyOptions)
 	}
 	if err != nil {
-		return sqldriver.ReplicatedChildActivation{}, err
+		return clusterdriver.ReplicatedChildActivation{}, err
 	}
 	artifact, err := os.Open(artifactPath)
 	if err == nil {
@@ -208,7 +208,7 @@ func installReplica(
 	if artifact != nil {
 		closeArtifact = artifact.Close()
 	}
-	var activation sqldriver.ReplicatedChildActivation
+	var activation clusterdriver.ReplicatedChildActivation
 	if err == nil && closeArtifact == nil {
 		activation, err = stage.Activate(
 			root.Bootstrap,

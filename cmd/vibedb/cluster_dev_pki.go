@@ -15,11 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -286,11 +286,11 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 		return devReplicaSplitSource{}, err
 	}
 	entry.TopologyRecoveryEpoch, entry.SchemaGeneration, entry.Table = prepare.TopologyRecoveryEpoch, prepare.Authority.SchemaGeneration, prepare.Table
-	binding := sqldriver.ReplicatedShardStoreBinding{
+	binding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: entry.ClusterID, ClusterIncarnation: entry.ClusterIncarnation, TopologyRecoveryEpoch: entry.TopologyRecoveryEpoch,
 		Distribution: prepare.Distribution, Shard: prepare.Shard, AllocationGeneration: prepare.AllocationGeneration,
 		ShardIncarnation: entry.ShardIncarnation, GroupID: entry.GroupID, MemberID: prepare.MemberID, StoreID: storeID,
-		Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: prepare.Authority.ActivePolicyGeneration,
+		Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: prepare.Authority.ActivePolicyGeneration,
 			ProtectionEpoch: prepare.Authority.ProtectionEpoch, OwnershipEpoch: prepare.Authority.OwnershipEpoch,
 			SchemaGeneration: prepare.Authority.SchemaGeneration, RoutingVersion: prepare.Authority.RoutingVersion,
 			RouteGeneration: prepare.Authority.RouteGeneration}}
@@ -305,15 +305,15 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 		!slices.Equal(entry.SQL.UserPrimaryKeys, []string{devDataPrimaryKey}) || entry.SQL.RelationCount != 1 {
 		return devReplicaSplitSource{}, errDevCluster
 	}
-	placement := sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
+	placement := clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat,
 		ShardKeys: slices.Clone(prepare.Apply.ShardKeys), TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}
-	digest, limits, err := sqldriver.InitialReplicatedRelationManifest(binding, placement,
-		sqldriver.InitialReplicatedRelationSchema{Table: prepare.Table, PrimaryKeys: []string{devDataPrimaryKey}})
+	digest, limits, err := clusterdriver.InitialReplicatedRelationManifest(binding, placement,
+		clusterdriver.InitialReplicatedRelationSchema{Table: prepare.Table, PrimaryKeys: []string{devDataPrimaryKey}})
 	if err != nil {
 		return devReplicaSplitSource{}, err
 	}
-	actualDigest, err := sqldriver.ReplicatedSchemaManifest(entry.SQL, placement, nil)
+	actualDigest, err := clusterdriver.ReplicatedSchemaManifest(entry.SQL, placement, nil)
 	if err != nil || actualDigest != digest || entry.SQL.UserLimits != limits {
 		return devReplicaSplitSource{}, errors.Join(errDevCluster, err)
 	}

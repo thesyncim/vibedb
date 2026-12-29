@@ -5,14 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func (a *rf3SchemaActivator) BuildSchema(ctx context.Context, request schemainstall.BuildRequest, sql string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-	var target sqldriver.ReplicatedSchemaDDLTarget
+func (a *rf3SchemaActivator) BuildSchema(ctx context.Context, request schemainstall.BuildRequest, sql string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	_, err := schemainstall.BuildRequestDigest(request)
 	if err != nil || uint64(len(sql)) != request.SQLBytes || sha256.Sum256([]byte(sql)) != request.SQLDigest {
 		return target, errors.Join(err, schemainstall.ErrInvalid)
@@ -89,7 +89,7 @@ func (a *rf3SchemaActivator) BuildSchemaShadow(ctx context.Context, request sche
 		return false, schemainstall.ErrConflict
 	}
 	retained, observeErr := state.apply.ObserveReplicatedSchemaDDLShadow(request.Operation)
-	if observeErr != nil && !errors.Is(observeErr, sqldriver.ErrReplicatedSchemaDDLConflict) {
+	if observeErr != nil && !errors.Is(observeErr, clusterdriver.ErrReplicatedSchemaDDLConflict) {
 		return false, observeErr
 	}
 	if !retained {
@@ -124,9 +124,9 @@ func (a *rf3SchemaActivator) BuildSchemaShadow(ctx context.Context, request sche
 
 func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [32]byte,
 	group raftmember.GroupKey,
-) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
+) (schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error) {
 	var request schemainstall.BuildRequest
-	var target sqldriver.ReplicatedSchemaDDLTarget
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	if ctx == nil || operation == ([32]byte{}) {
 		return request, "", target, false, schemainstall.ErrInvalid
 	}
@@ -164,7 +164,7 @@ func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [3
 	if err != nil || !found {
 		return request, "", target, false, errors.Join(err, schemainstall.ErrMissing)
 	}
-	publishedTransition, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	publishedTransition, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	if err != nil {
 		return request, "", target, false, err
 	}
@@ -191,7 +191,7 @@ func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [3
 		}
 	} else {
 		current := state.apply.ContentApplied()
-		_, staged, stageErr := sqldriver.ObservePreparedReplicatedSchemaTarget(
+		_, staged, stageErr := clusterdriver.ObservePreparedReplicatedSchemaTarget(
 			state.path, record.Target.Catalog, operation,
 		)
 		if stageErr != nil {
@@ -220,7 +220,7 @@ func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [3
 }
 
 func (state *rf3SchemaGeneration) resumedBuildRequest(group raftmember.GroupKey,
-	record sqldriver.ReplicatedSchemaDDLBuildRecord,
+	record clusterdriver.ReplicatedSchemaDDLBuildRecord,
 ) (schemainstall.BuildRequest, error) {
 	request := schemainstall.BuildRequest{
 		Operation: record.Operation, Group: group,
@@ -239,17 +239,17 @@ func (state *rf3SchemaGeneration) resumedBuildRequest(group raftmember.GroupKey,
 // generation for operation's committed successor but has not installed that
 // yet. The receipt lets a new coordinator repeat the activation.
 func (state *rf3SchemaGeneration) resumeStoppedBuild(operation [32]byte, group raftmember.GroupKey,
-) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
-	fail := func(err error) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
-		return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false,
+) (schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error) {
+	fail := func(err error) (schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error) {
+		return schemainstall.BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false,
 			errors.Join(err, schemainstall.ErrConflict)
 	}
 	source := state.base.Binding.Authority.SchemaGeneration
-	transition, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	transition, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	if err != nil || !published || transition.RequestDigest != operation || transition.ToSchemaGeneration != source+1 {
 		return fail(err)
 	}
-	record, found, err := sqldriver.ObserveStoppedReplicatedSchemaDDLBuild(state.path, operation)
+	record, found, err := clusterdriver.ObserveStoppedReplicatedSchemaDDLBuild(state.path, operation)
 	if err != nil || !found || record.SourceSchemaGeneration != source ||
 		record.Target.Proof.Catalog.SchemaGeneration != transition.ToSchemaGeneration ||
 		record.Target.Proof.Catalog.RelationManifestDigest != transition.ToManifest {

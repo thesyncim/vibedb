@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -13,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3AdoptedTestOwner struct {
@@ -77,7 +77,7 @@ func testRF3AdoptedSource(t *testing.T) (*rf3AdoptedSourceResolver, gateway.Repl
 	if err != nil {
 		t.Fatal(err)
 	}
-	makeSource := func(identity raftmember.RuntimeIdentity, command raftservice.CommandFence, _ *sqldriver.ReplicatedApply, registry *splitcontroller.RuntimeStoreRegistry) (splitcontroller.AdmittedSourceRuntime, error) {
+	makeSource := func(identity raftmember.RuntimeIdentity, command raftservice.CommandFence, _ *clusterdriver.ReplicatedApply, registry *splitcontroller.RuntimeStoreRegistry) (splitcontroller.AdmittedSourceRuntime, error) {
 		target, err := splitcontroller.ShardActionTargetForServing(identity, command)
 		return splitcontroller.AdmittedSourceRuntime{Distribution: distribution.DistributionName(identity.Distribution), Shard: distribution.ShardID(identity.Shard), Allocation: distribution.ShardAllocationGeneration(identity.AllocationGeneration), Registry: registry, Target: target,
 			NewExecutor: func(context.Context, *gateway.Snapshot, *splitcontroller.Plan, splitcontroller.PlanAdmission, *splitcontroller.RuntimeStoreLease) (splitcontroller.ShardActionExecutor, error) {

@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ErrApplyCapacity reports that an immutable-base WAL and its bounded apply
@@ -21,22 +21,22 @@ var ErrApplyCapacity = errors.New(
 // immutable apply capacity: each session owns a fixed retry ring.
 func ValidateImmutableBaseApplyCapacity(
 	wal *raftstore.Store,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) error {
 	return validateLiveApplyCapacity(wal, apply, false)
 }
 
 func validateLiveCapacity(
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	profile raftstore.CapacityProfile,
-	bindingFn func(sqldriver.ReplicatedAuthorityProfile) (sqldriver.ReplicatedShardStoreBinding, error),
+	bindingFn func(clusterdriver.ReplicatedAuthorityProfile) (clusterdriver.ReplicatedShardStoreBinding, error),
 	initialState func() (uint64, error),
 	lastIndexFn func() (uint64, error),
 	requireInitialBase bool,
 	isNode bool,
 ) error {
 	if apply == nil {
-		return sqldriver.ErrReplicatedApplyClosed
+		return clusterdriver.ErrReplicatedApplyClosed
 	}
 	applyProfile, err := apply.CapacityQualificationProfile()
 	if err != nil {
@@ -74,7 +74,7 @@ func validateLiveCapacity(
 // not cap total history retained across segments.
 func ValidateNodeApplyCapacity(
 	group *raftstore.GroupView,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) error {
 	if group == nil {
 		return ErrWALUnavailable
@@ -85,7 +85,7 @@ func ValidateNodeApplyCapacity(
 	}
 	return validateLiveCapacity(
 		apply, profile,
-		func(auth sqldriver.ReplicatedAuthorityProfile) (sqldriver.ReplicatedShardStoreBinding, error) {
+		func(auth clusterdriver.ReplicatedAuthorityProfile) (clusterdriver.ReplicatedShardStoreBinding, error) {
 			return BindingFromNodeGroup(group, auth)
 		},
 		func() (uint64, error) {
@@ -108,7 +108,7 @@ func ValidateNodeApplyCapacity(
 
 func validateLiveApplyCapacity(
 	wal *raftstore.Store,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	requireInitialBase bool,
 ) error {
 	if wal == nil {
@@ -123,7 +123,7 @@ func validateLiveApplyCapacity(
 	}
 	return validateLiveCapacity(
 		apply, profile,
-		func(auth sqldriver.ReplicatedAuthorityProfile) (sqldriver.ReplicatedShardStoreBinding, error) {
+		func(auth clusterdriver.ReplicatedAuthorityProfile) (clusterdriver.ReplicatedShardStoreBinding, error) {
 			return BindingFromWAL(wal, auth)
 		},
 		func() (uint64, error) {
@@ -146,7 +146,7 @@ func validateLiveApplyCapacity(
 
 func validateImmutableBaseApplyCapacity(
 	profile raftstore.CapacityProfile,
-	apply sqldriver.ReplicatedApplyCapacityProfile,
+	apply clusterdriver.ReplicatedApplyCapacityProfile,
 	commit uint64,
 	last uint64,
 ) error {
@@ -156,14 +156,14 @@ func validateImmutableBaseApplyCapacity(
 	return validateApplyCapacity(profile, apply, commit, last)
 }
 
-func validateApplyCapacity(profile raftstore.CapacityProfile, apply sqldriver.ReplicatedApplyCapacityProfile, commit, last uint64) error {
+func validateApplyCapacity(profile raftstore.CapacityProfile, apply clusterdriver.ReplicatedApplyCapacityProfile, commit, last uint64) error {
 	if (profile.Format != raftstore.CapacityFormatImmutableBase && profile.Format != raftstore.CapacityFormatSegmentedNode) || profile.LogBaseIndex == 0 {
 		return fmt.Errorf(
 			"%w: unsupported immutable-base profile format=%d base=%d",
 			ErrApplyCapacity, profile.Format, profile.LogBaseIndex,
 		)
 	}
-	if apply.ApplyFormat != sqldriver.ReplicatedApplyFormat {
+	if apply.ApplyFormat != clusterdriver.ReplicatedApplyFormat {
 		return fmt.Errorf(
 			"%w: unsupported apply format %d",
 			ErrApplyCapacity, apply.ApplyFormat,

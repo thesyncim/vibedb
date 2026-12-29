@@ -10,13 +10,13 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 )
 
@@ -73,10 +73,10 @@ type ChildObservation struct {
 	Child uint8
 	Phase ChildPhase
 
-	ApplyIdentity sqldriver.ReplicatedApplyIdentity
-	ApplyProfile  sqldriver.ReplicatedApplyCapacityProfile
+	ApplyIdentity clusterdriver.ReplicatedApplyIdentity
+	ApplyProfile  clusterdriver.ReplicatedApplyCapacityProfile
 
-	WALBinding sqldriver.ReplicatedShardStoreBinding
+	WALBinding clusterdriver.ReplicatedShardStoreBinding
 
 	RuntimeIdentity raftmember.RuntimeIdentity
 
@@ -96,9 +96,9 @@ type ChildObservation struct {
 type ChildReplicaObservation struct {
 	Member          uint64
 	Phase           ChildPhase
-	ApplyIdentity   sqldriver.ReplicatedApplyIdentity
-	ApplyProfile    sqldriver.ReplicatedApplyCapacityProfile
-	WALBinding      sqldriver.ReplicatedShardStoreBinding
+	ApplyIdentity   clusterdriver.ReplicatedApplyIdentity
+	ApplyProfile    clusterdriver.ReplicatedApplyCapacityProfile
+	WALBinding      clusterdriver.ReplicatedShardStoreBinding
 	RuntimeIdentity raftmember.RuntimeIdentity
 }
 

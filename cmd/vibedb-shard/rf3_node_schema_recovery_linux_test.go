@@ -7,9 +7,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -43,7 +43,7 @@ func TestRF3NodeSchemaStartupCommitBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			command, err := claim.AppendReplicatedSchemaTransition(nil, proof, sqldriver.ReplicatedSchemaTransitionAuthority{RequestDigest: [32]byte{41}, AuthorizationDigest: [32]byte{42}, CatalogCASDigest: cas})
+			command, err := claim.AppendReplicatedSchemaTransition(nil, proof, clusterdriver.ReplicatedSchemaTransitionAuthority{RequestDigest: [32]byte{41}, AuthorizationDigest: [32]byte{42}, CatalogCASDigest: cas})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +90,7 @@ func TestRF3NodeSchemaStartupCommitBoundary(t *testing.T) {
 				if uint64(base.Binding.Authority.SchemaGeneration) != wantSchema || claim.Applied() != wantApplied {
 					t.Fatalf("restart %d selected schema/applied %d/%d, want %d/%d", restart, base.Binding.Authority.SchemaGeneration, claim.Applied(), wantSchema, wantApplied)
 				}
-				persisted, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])
+				persisted, found, err := clusterdriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])
 				if err != nil || !found || !bytes.Equal(persisted.Bytes(), command) {
 					t.Fatalf("retained witness changed: %v", err)
 				}
@@ -105,7 +105,7 @@ func TestRF3NodeSchemaStartupCommitBoundary(t *testing.T) {
 					if !base.Equal(f.bases[0]) || !id.Equal(f.applies[0]) {
 						t.Fatal("uncommitted source identity changed")
 					}
-					if _, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(f.paths[0]); err != nil || published {
+					if _, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(f.paths[0]); err != nil || published {
 						t.Fatalf("uncommitted target published: %v", err)
 					}
 				}

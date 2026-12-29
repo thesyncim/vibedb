@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -33,8 +33,8 @@ func (path dynamicSchemaArtifact) OpenArtifact(schemainstall.Request) (*os.File,
 type dynamicSchemaOwner struct {
 	rf3SchemaOwner
 	log       *raftstore.GroupView
-	db        *sqldriver.Database
-	apply     *sqldriver.ReplicatedApply
+	db        *clusterdriver.Database
+	apply     *clusterdriver.ReplicatedApply
 	identity  raftmember.RuntimeIdentity
 	committed bool
 	// neutral commits a new leader's empty entry right after the transition,
@@ -109,8 +109,8 @@ func (o *dynamicSchemaOwner) QuiesceCommittedSchemaGeneration(context.Context, r
 }
 
 func (o *dynamicSchemaOwner) InstallSchemaGeneration(_ context.Context, _ raftmember.GroupKey,
-	db *sqldriver.Database, apply *sqldriver.ReplicatedApply,
-	_ sqldriver.ReplicatedShardStoreIdentity, _ sqldriver.ReplicatedApplyIdentity,
+	db *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
+	_ clusterdriver.ReplicatedShardStoreIdentity, _ clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	profile, err := apply.CapacityQualificationProfile()
 	if err != nil {
@@ -129,7 +129,7 @@ func (o *dynamicSchemaOwner) InstallSchemaGeneration(_ context.Context, _ raftme
 	return nil
 }
 
-func dynamicSchemaIdentity(t *testing.T, apply *sqldriver.ReplicatedApply, incarnation uint64) raftmember.RuntimeIdentity {
+func dynamicSchemaIdentity(t *testing.T, apply *clusterdriver.ReplicatedApply, incarnation uint64) raftmember.RuntimeIdentity {
 	t.Helper()
 	profile, err := apply.CapacityQualificationProfile()
 	if err != nil {

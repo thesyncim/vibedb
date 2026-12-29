@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -33,7 +34,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		return &CatalogError{Reason: "too many replicated table declarations"}
 	}
 	for _, input := range inputs {
-		if len(input.CreateTable) == 0 || len(input.CreateTable) > driver.ReplicatedChildSchemaMaxBytes {
+		if len(input.CreateTable) == 0 || len(input.CreateTable) > clusterdriver.ReplicatedChildSchemaMaxBytes {
 			return &CatalogError{Reason: "replicated table declaration exceeds bound"}
 		}
 		tree, err := sqlast.ParseStatement(input.CreateTable)

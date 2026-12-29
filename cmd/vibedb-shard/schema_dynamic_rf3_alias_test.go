@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -51,8 +52,8 @@ func (o *aliasDynamicSchemaOwner) FenceCommittedSchemaGeneration(_ context.Conte
 }
 
 func (o *aliasDynamicSchemaOwner) InstallSchemaGeneration(
-	ctx context.Context, group raftmember.GroupKey, db *sqldriver.Database, apply *sqldriver.ReplicatedApply,
-	base sqldriver.ReplicatedShardStoreIdentity, applyID sqldriver.ReplicatedApplyIdentity,
+	ctx context.Context, group raftmember.GroupKey, db *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
+	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	if err := o.dynamicSchemaOwner.InstallSchemaGeneration(ctx, group, db, apply, base, applyID); err != nil {
 		return err
@@ -61,7 +62,7 @@ func (o *aliasDynamicSchemaOwner) InstallSchemaGeneration(
 	return nil
 }
 
-func seedRF3CASAliasRow(t *testing.T, identity sqldriver.ReplicatedShardStoreIdentity, owner *dynamicSchemaOwner) {
+func seedRF3CASAliasRow(t *testing.T, identity clusterdriver.ReplicatedShardStoreIdentity, owner *dynamicSchemaOwner) {
 	t.Helper()
 	binding := identity.Binding
 	client := replication.ID128{9}
@@ -257,17 +258,17 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
 	badAuthority := localAuthority
 	badAuthority.RequestDigest[0] ^= 1
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, badAuthority, peer, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, badAuthority, peer, peerIndex); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("foreign operation authority accepted: %v", err)
 	}
 	badAuthority = localAuthority
 	badAuthority.AuthorizationDigest[0] ^= 1
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, badAuthority, peer, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, badAuthority, peer, peerIndex); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("foreign authorization accepted: %v", err)
 	}
 	badProof := proof
 	badProof.Catalog.SchemaGeneration++
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, badProof, localAuthority, peer, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, badProof, localAuthority, peer, peerIndex); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("foreign target identity accepted: %v", err)
 	}
 	badPortable := peerTransition
@@ -276,7 +277,7 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badPortableCommand, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badPortableCommand, peerIndex); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("foreign portable transition field accepted: %v", err)
 	}
 	badSource := peerTransition
@@ -285,7 +286,7 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badSourceCommand, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badSourceCommand, peerIndex); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("foreign source identity accepted: %v", err)
 	}
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
@@ -314,11 +315,11 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 	if err := assertRF3CASAliasSeed(t, owner.apply, true); err != nil {
 		t.Fatal(err)
 	}
-	published, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(f.paths[0])
+	published, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(f.paths[0])
 	if err != nil || !found || published.CatalogCASDigest != localCAS || published.CatalogCASDigest == peerOpened.CatalogCASDigest {
 		t.Fatalf("published local alias found=%t CAS=%x err=%v", found, published.CatalogCASDigest, err)
 	}
-	persisted, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])
+	persisted, found, err := clusterdriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])
 	if err != nil || !found || persisted.CatalogCASDigest != localCAS {
 		t.Fatalf("persisted local alias found=%t CAS=%x err=%v", found, persisted.CatalogCASDigest, err)
 	}
@@ -464,11 +465,11 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutatedRaw := reverseRF3CanonicalSchemaFields(t, sourceRaw)
-	sourceImage, err := sqldriver.ValidateReplicatedSchemaCatalogImage(sourceRaw)
+	sourceImage, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(sourceRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutatedImage, err := sqldriver.ValidateReplicatedSchemaCatalogImage(mutatedRaw)
+	mutatedImage, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(mutatedRaw)
 	if err != nil {
 		t.Fatalf("mutated source image is not canonical and valid: %v", err)
 	}
@@ -487,13 +488,13 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if restoreErr := os.WriteFile(f.paths[0], sourceRaw, 0600); restoreErr != nil {
 		t.Fatal(restoreErr)
 	}
-	if !errors.Is(mismatchErr, sqldriver.ErrReplicatedSchemaCatalogImage) || errors.Is(mismatchErr, sqldriver.ErrCatalogCorrupt) {
+	if !errors.Is(mismatchErr, clusterdriver.ErrReplicatedSchemaCatalogImage) || errors.Is(mismatchErr, sqldriver.ErrCatalogCorrupt) {
 		applied, observed, observeErr := apply.ObserveReplicatedSchemaTransition(mutatedAlias)
 		t.Fatalf("canonical source metadata mismatch was not rejected cleanly: alias accepted applied=%d observed=%t observeErr=%v err=%v", applied, observed, observeErr, mismatchErr)
 	}
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
 
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, peer, peerIndex+1); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, peer, peerIndex+1); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("wrong expected applied index accepted: %v", err)
 	}
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
@@ -503,7 +504,7 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badFinalCommand, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badFinalCommand, peerIndex); !errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("mutated committed command passed the final live proof: %v", err)
 	}
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
@@ -524,11 +525,11 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if err := apply.PersistReplicatedSchemaTransition(alias); err != nil {
 		t.Fatalf("persist local alias before crash: %v", err)
 	}
-	persisted, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])
+	persisted, found, err := clusterdriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])
 	if err != nil || !found || persisted.CatalogCASDigest != localCAS {
 		t.Fatalf("prepublication persisted alias found=%t CAS=%x err=%v", found, persisted.CatalogCASDigest, err)
 	}
-	if published, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(f.paths[0]); err != nil || found {
+	if published, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(f.paths[0]); err != nil || found {
 		t.Fatalf("alias unexpectedly published before crash found=%t transition=%+v err=%v", found, published.SchemaTransition, err)
 	}
 	if err := errors.Join(apply.Close(), db.Close()); err != nil {
@@ -552,7 +553,7 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if err := assertRF3CASAliasSeed(t, recoveredApply, true); err != nil {
 		t.Fatal(err)
 	}
-	published, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(f.paths[0])
+	published, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(f.paths[0])
 	if err != nil || !found || published.CatalogCASDigest != localCAS {
 		t.Fatalf("cold-recovered published alias found=%t CAS=%x err=%v", found, published.CatalogCASDigest, err)
 	}
@@ -643,7 +644,7 @@ func reverseRF3CanonicalSchemaFields(t *testing.T, raw []byte) []byte {
 	return mutated
 }
 
-func assertRF3SchemaAliasNotObserved(t *testing.T, apply *sqldriver.ReplicatedApply, local []byte, expected uint64) {
+func assertRF3SchemaAliasNotObserved(t *testing.T, apply *clusterdriver.ReplicatedApply, local []byte, expected uint64) {
 	t.Helper()
 	applied, observed, err := apply.ObserveReplicatedSchemaTransition(local)
 	if err != nil || observed || applied != expected {
@@ -651,7 +652,7 @@ func assertRF3SchemaAliasNotObserved(t *testing.T, apply *sqldriver.ReplicatedAp
 	}
 }
 
-func assertRF3CASAliasSeed(t *testing.T, apply *sqldriver.ReplicatedApply, withMarker bool) error {
+func assertRF3CASAliasSeed(t *testing.T, apply *clusterdriver.ReplicatedApply, withMarker bool) error {
 	t.Helper()
 	var cut replicatedstate.DataReadCut
 	if err := apply.DataReadCutInto(nil, apply.Applied(), &cut); err != nil {

@@ -7,11 +7,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -25,7 +25,7 @@ func TestBindingFromWALMapsCompleteIdentityWithoutMintingIncarnation(t *testing.
 	if err != nil {
 		t.Fatalf("BindingFromWAL: %v", err)
 	}
-	want := sqldriver.ReplicatedShardStoreBinding{
+	want := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID:             walIdentity.ClusterID,
 		ClusterIncarnation:    walIdentity.ClusterIncarnation,
 		TopologyRecoveryEpoch: testTopologyRecoveryEpoch,
@@ -160,13 +160,13 @@ func TestBindPreparedSQLReturnsAndRequiresFullLocalIdentity(t *testing.T) {
 		_ = wrongRootDB.Close()
 		t.Fatal("settlement identity mismatch nevertheless returned an open database")
 	}
-	if !errors.Is(err, sqldriver.ErrReplicatedShardStoreIdentityMismatch) {
+	if !errors.Is(err, clusterdriver.ErrReplicatedShardStoreIdentityMismatch) {
 		t.Fatalf(
 			"settle another SQL root = %v, want replicated identity mismatch", err,
 		)
 	}
 	if _, err := OpenBoundSQL(secondPath, wal, authority, first); !errors.Is(
-		err, sqldriver.ErrReplicatedShardStoreIdentityMismatch,
+		err, clusterdriver.ErrReplicatedShardStoreIdentityMismatch,
 	) {
 		t.Fatalf(
 			"OpenBoundSQL another SQL root = %v, want replicated identity mismatch", err,
@@ -209,7 +209,7 @@ func TestBindPreparedSQLReturnsAndRequiresFullLocalIdentity(t *testing.T) {
 		_ = wrongTableDB.Close()
 		t.Fatal("settlement table mismatch nevertheless returned an open database")
 	}
-	if !errors.Is(err, sqldriver.ErrReplicatedShardStoreIdentityMismatch) {
+	if !errors.Is(err, clusterdriver.ErrReplicatedShardStoreIdentityMismatch) {
 		t.Fatalf("settle wrong user table = %v, want replicated identity mismatch", err)
 	}
 
@@ -226,7 +226,7 @@ func TestBindPreparedSQLReturnsAndRequiresFullLocalIdentity(t *testing.T) {
 		_ = wrongWALDB.Close()
 		t.Fatal("settlement WAL mismatch nevertheless returned an open database")
 	}
-	if !errors.Is(err, sqldriver.ErrReplicatedShardStoreIdentityMismatch) {
+	if !errors.Is(err, clusterdriver.ErrReplicatedShardStoreIdentityMismatch) {
 		t.Fatalf(
 			"settle with wrong live WAL = %v, want replicated identity mismatch", err,
 		)
@@ -263,7 +263,7 @@ func TestClosedAndPoisonedWALRejectBeforeSQLBinding(t *testing.T) {
 		assertSQLRootUnbound(t, database)
 
 		missing := filepath.Join(t.TempDir(), "must-not-open.vdb")
-		if _, err := OpenBoundSQL(missing, wal, authority, sqldriver.ReplicatedShardStoreIdentity{}); !errors.Is(err, ErrWALUnavailable) {
+		if _, err := OpenBoundSQL(missing, wal, authority, clusterdriver.ReplicatedShardStoreIdentity{}); !errors.Is(err, ErrWALUnavailable) {
 			t.Fatalf("OpenBoundSQL(closed WAL) = %v, want ErrWALUnavailable", err)
 		}
 		if _, _, err := OpenBoundSQLForSettlement(
@@ -311,7 +311,7 @@ func TestClosedAndPoisonedWALRejectBeforeSQLBinding(t *testing.T) {
 
 		missing := filepath.Join(t.TempDir(), "must-not-open.vdb")
 		if _, err := OpenBoundSQL(
-			missing, wal, authority, sqldriver.ReplicatedShardStoreIdentity{},
+			missing, wal, authority, clusterdriver.ReplicatedShardStoreIdentity{},
 		); !errors.Is(err, ErrWALUnavailable) {
 			t.Fatalf("OpenBoundSQL(poisoned WAL) = %v, want ErrWALUnavailable", err)
 		}
@@ -378,7 +378,7 @@ func TestRecoveredTornCurrentSlotQuarantinesBeforeSQLMutation(t *testing.T) {
 
 	missing := filepath.Join(t.TempDir(), "must-not-open.vdb")
 	if _, err := OpenBoundSQL(
-		missing, reopened, testAuthorityProfile(), sqldriver.ReplicatedShardStoreIdentity{},
+		missing, reopened, testAuthorityProfile(), clusterdriver.ReplicatedShardStoreIdentity{},
 	); !errors.Is(err, ErrWALQuarantined) {
 		t.Fatalf("OpenBoundSQL(torn WAL) = %v, want ErrWALQuarantined", err)
 	}
@@ -393,8 +393,8 @@ func TestRecoveredTornCurrentSlotQuarantinesBeforeSQLMutation(t *testing.T) {
 
 const testTopologyRecoveryEpoch uint64 = 29
 
-func testAuthorityProfile() sqldriver.ReplicatedAuthorityProfile {
-	return sqldriver.ReplicatedAuthorityProfile{
+func testAuthorityProfile() clusterdriver.ReplicatedAuthorityProfile {
+	return clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 31,
 		ProtectionEpoch:        37,
 		OwnershipEpoch:         41,
@@ -472,10 +472,10 @@ func prepareSQLRoot(
 	t testing.TB,
 	identity raftstore.Identity,
 	name string,
-) (string, *sqldriver.Database, sqldriver.ShardStoreIdentity) {
+) (string, *clusterdriver.Database, clusterdriver.ShardStoreIdentity) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name+".vdb")
-	database, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(identity.Distribution),
 		Shard:                distribution.ShardID(identity.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -508,7 +508,7 @@ func prepareSQLRoot(
 	return path, database, local
 }
 
-func assertSQLRootUnbound(t testing.TB, database *sqldriver.Database) {
+func assertSQLRootUnbound(t testing.TB, database *clusterdriver.Database) {
 	t.Helper()
 	if _, err := database.ReplicatedShardStoreIdentity(); err == nil {
 		t.Fatal("failed WAL validation nevertheless published replicated SQL binding")

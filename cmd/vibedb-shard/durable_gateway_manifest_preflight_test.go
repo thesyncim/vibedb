@@ -6,10 +6,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Exercise the same four schemas, full singleton renderer, structural
@@ -67,7 +67,7 @@ func TestDurableGatewayFourRoleManifestPreflight(t *testing.T) {
 			t.Fatalf("group %d loses exact local/global child schema metadata", group)
 		}
 		apply := profile.Apply
-		retained := sqldriver.ReplicatedApplyIdentity{
+		retained := clusterdriver.ReplicatedApplyIdentity{
 			MaxSessions: apply.MaxSessions, RetryWindow: apply.RetryWindow,
 			TxnLimits: apply.TxnLimits, Placement: apply.Placement,
 			RequestLedgerCapacityBytes:       apply.RequestLedgerCapacityBytes,
@@ -76,7 +76,7 @@ func TestDurableGatewayFourRoleManifestPreflight(t *testing.T) {
 			RequestLedgerRangeEnd:            apply.RequestLedgerRangeEnd,
 			RequestLedgerRangeIdentity:       apply.RequestLedgerRangeIdentity,
 		}
-		base := sqldriver.ReplicatedShardStoreIdentity{UserTable: profile.Table,
+		base := clusterdriver.ReplicatedShardStoreIdentity{UserTable: profile.Table,
 			UserPrimaryKeys: profile.Apply.Placement.ShardKeys}
 		if !rf3SplitChildTemplateMatchesRetained(registry, base, retained) {
 			t.Fatalf("group %d template does not match exact shared retained profile", group)

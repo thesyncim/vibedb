@@ -6,15 +6,15 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3AdoptedGroupRecovery struct {
 	bundle        rf3ManifestGroup
-	base          sqldriver.ReplicatedShardStoreIdentity
-	apply         sqldriver.ReplicatedApplyIdentity
+	base          clusterdriver.ReplicatedShardStoreIdentity
+	apply         clusterdriver.ReplicatedApplyIdentity
 	runtimeDigest [32]byte
 	peers         []rafttransport.PhysicalPeer
 }

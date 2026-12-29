@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	queryplanner "github.com/thesyncim/vibedb-ext/planner"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -22,7 +23,6 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -332,7 +332,7 @@ func newWideTwoShardCluster(tb testing.TB, rowsPerShard int, payloadBytes int) (
 	}
 
 	makeNode := func(addr string, own shardservice.Ownership) shardNode {
-		db, err := sqldriver.InitializeShardStore(filepath.Join(tb.TempDir(), addr+".vdb"), sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(filepath.Join(tb.TempDir(), addr+".vdb"), clusterdriver.ShardStoreBinding{
 			Distribution:         own.Distribution,
 			Shard:                own.Shard,
 			AllocationGeneration: own.AllocationGeneration,

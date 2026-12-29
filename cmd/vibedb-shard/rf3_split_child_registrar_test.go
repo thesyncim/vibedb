@@ -6,13 +6,13 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // rf3SplitChildRegistrarFixture is a split child whose adoption was
@@ -23,7 +23,7 @@ type rf3SplitChildRegistrarFixture struct {
 	schemas   *rf3SchemaActivator
 	owner     *dynamicSchemaOwner
 	log       *raftstore.GroupView
-	apply     *sqldriver.ReplicatedApply
+	apply     *clusterdriver.ReplicatedApply
 	identity  raftmember.RuntimeIdentity
 	group     raftservice.ExecutionGroup
 	local     rafttransport.NodeID

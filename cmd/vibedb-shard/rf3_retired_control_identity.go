@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // rf3AllManifestSourcesRetired recognizes only positive, journaled retirement
@@ -46,13 +46,13 @@ func rf3AllManifestSourcesRetired(manifest rf3Manifest, records []replicaaction.
 	}
 	seen := make(map[raftmember.GroupKey]struct{}, len(bundles))
 	for index, bundle := range bundles {
-		var base sqldriver.ReplicatedShardStoreIdentity
+		var base clusterdriver.ReplicatedShardStoreIdentity
 		if err := loadRF3IdentityFile(bundle.SQL.IdentityPath, &base); err != nil {
 			return false, fmt.Errorf("%w: retired source %d identity: %w", errRF3Serving, index, err)
 		}
 		binding := base.Binding
 		group := groupFromBinding(binding)
-		if base.Format != sqldriver.ReplicatedShardStoreFormat ||
+		if base.Format != clusterdriver.ReplicatedShardStoreFormat ||
 			group.ClusterID == ([16]byte{}) || group.ClusterIncarnation == ([16]byte{}) ||
 			group.TopologyRecoveryEpoch == 0 || group.ShardIncarnation == ([16]byte{}) || group.GroupID == ([16]byte{}) ||
 			binding.MemberID == 0 || binding.StoreID == ([16]byte{}) || binding.AllocationGeneration == 0 ||

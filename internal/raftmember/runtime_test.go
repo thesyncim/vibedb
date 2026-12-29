@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -23,10 +24,10 @@ type runtimeFixture struct {
 	walPath  string
 	walKey   raftstore.Key
 	walID    raftstore.Identity
-	database *sqldriver.Database
-	apply    *sqldriver.ReplicatedApply
-	base     sqldriver.ReplicatedShardStoreIdentity
-	applyID  sqldriver.ReplicatedApplyIdentity
+	database *clusterdriver.Database
+	apply    *clusterdriver.ReplicatedApply
+	base     clusterdriver.ReplicatedShardStoreIdentity
+	applyID  clusterdriver.ReplicatedApplyIdentity
 	sqlPath  string
 	options  raftstore.Options
 }
@@ -176,8 +177,8 @@ func TestRuntimeIdentityPublishesPortableMachineManifest(t *testing.T) {
 func openRuntimeTestSession(
 	t testing.TB,
 	runtime *Runtime,
-	apply *sqldriver.ReplicatedApply,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	apply *clusterdriver.ReplicatedApply,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) uint64 {
 	t.Helper()
 	command := testApplySessionOpen(base)
@@ -296,7 +297,7 @@ func TestAdoptStagedRuntimeResumesExactPristineIncarnationOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopen := func() (*raftstore.Store, *sqldriver.Database, *sqldriver.ReplicatedApply) {
+	reopen := func() (*raftstore.Store, *clusterdriver.Database, *clusterdriver.ReplicatedApply) {
 		t.Helper()
 		reopenedWAL, openErr := raftstore.Open(walPath, identity,
 			testTopologyRecoveryEpoch, testWALKey(), options)
@@ -682,7 +683,7 @@ func TestRuntimeRestartsFromCertifiedImmutableBaseAndAppendsNormally(t *testing.
 		t.Fatalf("BuildSnapshotBase = %v, %v", base, err)
 	}
 	identity := fixture.wal.Identity()
-	activation := sqldriver.ReplicatedChildActivation{
+	activation := clusterdriver.ReplicatedChildActivation{
 		Apply: fixture.apply, ApplyIdentity: fixture.applyID,
 		SnapshotBase: base, ArtifactManifest: manifest,
 	}

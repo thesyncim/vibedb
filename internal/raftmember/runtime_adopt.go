@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/nodemem"
 )
 
@@ -21,8 +21,8 @@ import (
 // them concurrently with this call or after a successful ownership transfer.
 func AdoptRuntime(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
 ) (*Runtime, error) {
 	return adoptRuntime(wal, database, apply, 0, false)
 }
@@ -32,8 +32,8 @@ func AdoptRuntime(
 // remains single-owner; only WAL I/O executes on its dedicated append lane.
 func AdoptPipelinedRuntime(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
 ) (*Runtime, error) {
 	return adoptRuntime(wal, database, apply, 0, true)
 }
@@ -43,8 +43,8 @@ func AdoptPipelinedRuntime(
 // pristine-incarnation proof. It never silently advances to expected+1.
 func AdoptStagedRuntime(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
 	expected uint64,
 ) (*Runtime, error) {
 	if expected == 0 {
@@ -57,8 +57,8 @@ func AdoptStagedRuntime(
 // AdoptStagedRuntime for a preplanned learner incarnation.
 func AdoptPipelinedStagedRuntime(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
 	expected uint64,
 ) (*Runtime, error) {
 	if expected == 0 {
@@ -74,8 +74,8 @@ func AdoptPipelinedStagedRuntime(
 // node-level resources owned by the caller.
 func AdoptNodeRuntime(
 	persistence *NodeRuntimePersistence,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
 ) (*Runtime, error) {
 	if persistence == nil || persistence.stable == nil || persistence.sequencer == nil ||
 		database == nil || apply == nil || persistence.incarnation == 0 {
@@ -101,7 +101,7 @@ func AdoptNodeRuntime(
 	if err != nil || incarnation != persistence.incarnation {
 		return nil, ErrNodePersistenceBinding
 	}
-	if err = apply.ClaimRuntimeOwnership(database); err != nil {
+	if err = apply.ClaimRuntimeOwnership(database.Core()); err != nil {
 		return nil, fmt.Errorf("%w: claim SQL apply ownership: %w", ErrRuntimeOwnership, err)
 	}
 	runtime := &Runtime{
@@ -175,10 +175,10 @@ func (runtime *Runtime) releaseProposalMemory() {
 // a bound apply claim may adopt from the node-wide log.
 func RuntimeIdentityFromNodeGroup(
 	group *raftstore.GroupView,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (RuntimeIdentity, error) {
 	if apply == nil {
-		return RuntimeIdentity{}, sqldriver.ErrReplicatedApplyClosed
+		return RuntimeIdentity{}, clusterdriver.ErrReplicatedApplyClosed
 	}
 	profile, err := apply.CapacityQualificationProfile()
 	if err != nil {
@@ -189,7 +189,7 @@ func RuntimeIdentityFromNodeGroup(
 
 func runtimeIdentityFromNodeGroup(
 	group *raftstore.GroupView,
-	profile sqldriver.ReplicatedApplyCapacityProfile,
+	profile clusterdriver.ReplicatedApplyCapacityProfile,
 ) (RuntimeIdentity, error) {
 	binding, err := BindingFromNodeGroup(group, profile.Binding.Authority)
 	if err != nil {
@@ -217,8 +217,8 @@ func runtimeIdentityFromNodeGroup(
 
 func adoptRuntime(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
 	expected uint64,
 	pipelined bool,
 ) (*Runtime, error) {
@@ -246,7 +246,7 @@ func adoptRuntime(
 	}
 	// This is the ownership transfer point. It atomically retires the public SQL
 	// connector so no session can race incarnation minting or Node construction.
-	if err := apply.ClaimRuntimeOwnership(database); err != nil {
+	if err := apply.ClaimRuntimeOwnership(database.Core()); err != nil {
 		return nil, fmt.Errorf("%w: claim SQL apply ownership: %w", ErrRuntimeOwnership, err)
 	}
 

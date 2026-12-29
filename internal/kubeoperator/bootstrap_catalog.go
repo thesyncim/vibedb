@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -21,7 +22,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -125,29 +125,29 @@ func bootstrapCatalogGenesisCombinedDigest(catalog, directory []byte) [sha256.Si
 	return sha256.Sum256(input)
 }
 
-func probeBootstrapRole(role bootstrapRole) (replication.Digest, replication.Digest, sqldriver.ReplicatedShardStoreLimits, error) {
-	binding := sqldriver.ReplicatedShardStoreBinding{
+func probeBootstrapRole(role bootstrapRole) (replication.Digest, replication.Digest, clusterdriver.ReplicatedShardStoreLimits, error) {
+	binding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: role.group.ClusterID, ClusterIncarnation: role.group.ClusterIncarnation,
 		TopologyRecoveryEpoch: role.group.TopologyRecoveryEpoch,
 		Distribution:          string(role.distribution), Shard: string(role.shard), AllocationGeneration: 1,
 		ShardIncarnation: role.group.ShardIncarnation, GroupID: role.group.GroupID,
 		MemberID: 1, StoreID: role.stores[0],
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 			SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 		},
 	}
-	placement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{role.primary},
+	placement := clusterdriver.ReplicatedPlacementProfile{
+		Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{role.primary},
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
-	schema := sqldriver.InitialReplicatedRelationSchema{Table: role.table, PrimaryKeys: []string{role.primary}}
-	digest, limits, err := sqldriver.InitialReplicatedRelationManifest(binding, placement, schema)
+	schema := clusterdriver.InitialReplicatedRelationSchema{Table: role.table, PrimaryKeys: []string{role.primary}}
+	digest, limits, err := clusterdriver.InitialReplicatedRelationManifest(binding, placement, schema)
 	if err != nil {
 		return replication.Digest{}, replication.Digest{}, limits, err
 	}
-	logical, err := sqldriver.InitialReplicatedLogicalSchemaDigest(binding, placement, schema)
+	logical, err := clusterdriver.InitialReplicatedLogicalSchemaDigest(binding, placement, schema)
 	return replication.Digest(digest), replication.Digest(logical), limits, err
 }
 

@@ -8,12 +8,12 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -31,8 +31,8 @@ type ChildTarget struct {
 	RelationManifestDigest [sha256.Size]byte
 	WAL                    raftstore.Identity
 	TopologyRecoveryEpoch  uint64
-	Authority              sqldriver.ReplicatedAuthorityProfile
-	SQL                    sqldriver.ReplicatedShardStoreIdentity
+	Authority              clusterdriver.ReplicatedAuthorityProfile
+	SQL                    clusterdriver.ReplicatedShardStoreIdentity
 	LocalIndexes           []store.IndexDefinition
 }
 
@@ -101,8 +101,8 @@ type ChildReplicaTarget struct {
 	WALPath           string
 	SQLPath           string
 	RuntimeRoot       string
-	SQL               sqldriver.ReplicatedShardStoreIdentity
-	Apply             sqldriver.ReplicatedApplyIdentity
+	SQL               clusterdriver.ReplicatedShardStoreIdentity
+	Apply             clusterdriver.ReplicatedApplyIdentity
 	CertificateDigest [sha256.Size]byte
 }
 

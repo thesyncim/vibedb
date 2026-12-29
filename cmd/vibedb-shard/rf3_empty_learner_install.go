@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -31,13 +31,13 @@ type rf3DynamicLearnerInstaller struct {
 	reservationRoot string
 	repository      *snapshottransfer.Repository
 	cursor          *replicatedstate.SnapshotCursorStore
-	base            sqldriver.ReplicatedShardStoreIdentity
-	applyIdentity   sqldriver.ReplicatedApplyIdentity
+	base            clusterdriver.ReplicatedShardStoreIdentity
+	applyIdentity   clusterdriver.ReplicatedApplyIdentity
 	staticBootstrap *pb.Snapshot
 	installed       *raftmember.RuntimeIdentity
 	recovery        *nodecontrol.BootstrapReadReply
 	settlement      snapshottransfer.LearnerInstallSettlement
-	database        *sqldriver.Database
+	database        *clusterdriver.Database
 }
 
 func (installer *rf3DynamicLearnerInstaller) close() error {
@@ -230,7 +230,7 @@ func rf3EnrollRetainedPeers(ctx context.Context, enroller rf3PhysicalPeerEnrolle
 // to the snapshot that originally enrolled this member.
 func (installer *rf3DynamicLearnerInstaller) recoverRuntime(
 	ctx context.Context, descriptor snapshottransfer.Descriptor,
-) (*raftmember.Runtime, *sqldriver.ReplicatedApply, bool, error) {
+) (*raftmember.Runtime, *clusterdriver.ReplicatedApply, bool, error) {
 	identity, receiptFound, err := readRF3EnrollmentRuntime(installer.reservationRoot, installer.intent, installer.proof, descriptor)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("read recovered enrollment receipt: %w", err)
@@ -281,7 +281,7 @@ func (installer *rf3DynamicLearnerInstaller) recoverRuntime(
 	// registration is durable the ordinary retained-log opener must recover
 	// SQL progress, including checkpoint rotation and schema settlement.
 	_, _, database, apply, err := openRF3RetainedApply(filepath.Join(installer.reservationRoot, "member.vdb"),
-		group, installer.base, installer.applyIdentity, sqldriver.ReplicatedOpenOptions{
+		group, installer.base, installer.applyIdentity, clusterdriver.ReplicatedOpenOptions{
 			WriterLockContext: ctx, WriterLockDeadline: installer.factory.deadline(),
 		})
 	if err != nil {
@@ -365,8 +365,8 @@ func (installer *rf3DynamicLearnerInstaller) InstallPublishedLearner(
 	if err != nil {
 		return raftmember.RuntimeIdentity{}, err
 	}
-	database, err := sqldriver.OpenReplicatedSnapshotTarget(filepath.Join(installer.reservationRoot, "member.vdb"),
-		installer.base, installer.applyIdentity, sqldriver.ReplicatedOpenOptions{
+	database, err := clusterdriver.OpenReplicatedSnapshotTarget(filepath.Join(installer.reservationRoot, "member.vdb"),
+		installer.base, installer.applyIdentity, clusterdriver.ReplicatedOpenOptions{
 			WriterLockContext: ctx, WriterLockDeadline: installer.factory.deadline(),
 		})
 	if err != nil {
@@ -394,7 +394,7 @@ func (installer *rf3DynamicLearnerInstaller) InstallPublishedLearner(
 func (installer *rf3DynamicLearnerInstaller) installNode(
 	ctx context.Context, descriptor snapshottransfer.Descriptor,
 	manifest replicatedstate.SnapshotArtifactManifest, snapshot *pb.Snapshot,
-	database *sqldriver.Database, apply *sqldriver.ReplicatedApply,
+	database *clusterdriver.Database, apply *clusterdriver.ReplicatedApply,
 ) (raftmember.RuntimeIdentity, error) {
 	// The callback is entered after snapshottransfer has activated the exact
 	// SQL apply image. Build the node descriptor from that authenticated apply

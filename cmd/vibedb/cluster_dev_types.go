@@ -7,12 +7,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/rf3spec"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"slices"
@@ -57,9 +57,9 @@ type devFreshProof struct {
 	// source is built. A restart always decodes the persisted manifest.
 	prepare             *devFreshPreparation
 	catalog, sql, apply [32]byte
-	image               sqldriver.ReplicatedSchemaCatalogImage
-	store               sqldriver.ReplicatedShardStoreIdentity
-	state               sqldriver.ReplicatedApplyIdentity
+	image               clusterdriver.ReplicatedSchemaCatalogImage
+	store               clusterdriver.ReplicatedShardStoreIdentity
+	state               clusterdriver.ReplicatedApplyIdentity
 }
 
 type devClusterMember struct {
@@ -304,20 +304,20 @@ type devReplicaControlShard struct {
 }
 
 type devReplicaSplitSource struct {
-	ClusterID              [16]byte                               `json:"cluster_id"`
-	ClusterIncarnation     [16]byte                               `json:"cluster_incarnation"`
-	TopologyRecoveryEpoch  uint64                                 `json:"topology_recovery_epoch"`
-	ShardIncarnation       [16]byte                               `json:"shard_incarnation"`
-	GroupID                [16]byte                               `json:"group_id"`
-	SchemaGeneration       uint64                                 `json:"schema_generation"`
-	RelationManifestDigest [32]byte                               `json:"relation_manifest_digest"`
-	Table                  string                                 `json:"table"`
-	SQL                    sqldriver.ReplicatedShardStoreIdentity `json:"sql"`
-	Placement              devReplicaSplitPlacement               `json:"placement"`
-	LocalIndexes           []devReplicaSplitIndex                 `json:"local_indexes,omitempty"`
-	Template               devReplicaSplitTemplate                `json:"template"`
-	Replicas               []devReplicaSplitSourceReplica         `json:"replicas"`
-	DescendantRoots        string                                 `json:"descendant_roots,omitempty"`
+	ClusterID              [16]byte                                   `json:"cluster_id"`
+	ClusterIncarnation     [16]byte                                   `json:"cluster_incarnation"`
+	TopologyRecoveryEpoch  uint64                                     `json:"topology_recovery_epoch"`
+	ShardIncarnation       [16]byte                                   `json:"shard_incarnation"`
+	GroupID                [16]byte                                   `json:"group_id"`
+	SchemaGeneration       uint64                                     `json:"schema_generation"`
+	RelationManifestDigest [32]byte                                   `json:"relation_manifest_digest"`
+	Table                  string                                     `json:"table"`
+	SQL                    clusterdriver.ReplicatedShardStoreIdentity `json:"sql"`
+	Placement              devReplicaSplitPlacement                   `json:"placement"`
+	LocalIndexes           []devReplicaSplitIndex                     `json:"local_indexes,omitempty"`
+	Template               devReplicaSplitTemplate                    `json:"template"`
+	Replicas               []devReplicaSplitSourceReplica             `json:"replicas"`
+	DescendantRoots        string                                     `json:"descendant_roots,omitempty"`
 }
 
 type devReplicaSplitPlacement struct {
@@ -395,18 +395,18 @@ type devPrepareManifest struct {
 	CreateTable           string `json:"create_table"`
 	// The preparer's exact grammar: local CREATE INDEX statements and one
 	// CREATE TABLE per global relation, then that relation's dense slot.
-	SchemaStatements    []string                                  `json:"schema_statements,omitempty"`
-	GlobalIndexes       []sqldriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
-	Authority           devPrepareAuthority                       `json:"authority"`
-	WAL                 devPrepareWAL                             `json:"wal"`
-	Apply               devPrepareApply                           `json:"apply"`
-	Listeners           devPrepareListeners                       `json:"listeners"`
-	TLS                 devPrepareTLS                             `json:"tls"`
-	AuthorizationPolicy string                                    `json:"authorization_policy"`
-	SplitControl        devPrepareSplitControl                    `json:"split_control"`
-	DevelopmentOnly     bool                                      `json:"development_only,omitempty"`
-	ReadAuthority       *devReadAuthority                         `json:"read_authority,omitempty"`
-	Members             []devPrepareMember                        `json:"members"`
+	SchemaStatements    []string                                      `json:"schema_statements,omitempty"`
+	GlobalIndexes       []clusterdriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
+	Authority           devPrepareAuthority                           `json:"authority"`
+	WAL                 devPrepareWAL                                 `json:"wal"`
+	Apply               devPrepareApply                               `json:"apply"`
+	Listeners           devPrepareListeners                           `json:"listeners"`
+	TLS                 devPrepareTLS                                 `json:"tls"`
+	AuthorizationPolicy string                                        `json:"authorization_policy"`
+	SplitControl        devPrepareSplitControl                        `json:"split_control"`
+	DevelopmentOnly     bool                                          `json:"development_only,omitempty"`
+	ReadAuthority       *devReadAuthority                             `json:"read_authority,omitempty"`
+	Members             []devPrepareMember                            `json:"members"`
 }
 type devPrepareAuthority = rf3spec.Authority
 type devPrepareWAL struct {

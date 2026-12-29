@@ -10,6 +10,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -18,11 +19,11 @@ import (
 )
 
 type SchemaBuilder interface {
-	BuildSchema(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error)
+	BuildSchema(context.Context, BuildRequest, string) (clusterdriver.ReplicatedSchemaDDLTarget, error)
 }
 
 type schemaBuildResumer interface {
-	ResumeSchemaBuild(context.Context, [32]byte, raftmember.GroupKey) (BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error)
+	ResumeSchemaBuild(context.Context, [32]byte, raftmember.GroupKey) (BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error)
 }
 
 type schemaShadowBuilder interface {
@@ -179,9 +180,9 @@ func buildResponseCode(err error) ResponseCode {
 	switch {
 	case errors.Is(err, durable.ErrCommitOutcomeUnknown):
 		code = ResponseOutcomeUnknown
-	case errors.Is(err, sqldriver.ErrReplicatedSchemaDDLConflict), errors.Is(err, sqldriver.ErrTransactionConflict):
+	case errors.Is(err, clusterdriver.ErrReplicatedSchemaDDLConflict), errors.Is(err, sqldriver.ErrTransactionConflict):
 		code = ResponseConflict
-	case errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage):
+	case errors.Is(err, clusterdriver.ErrReplicatedSchemaCatalogImage):
 		code = ResponseInvalid
 	}
 	return code
@@ -278,8 +279,8 @@ func (c *Client) sendBuildRequestAndWaitAdmission(
 // Build materializes an unpublished successor on one authenticated replica.
 // Transport errors retain uncertainty: retry this exact request, never mint
 // a replacement operation or infer that a timed-out build did not run.
-func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request BuildRequest, sql string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-	var target sqldriver.ReplicatedSchemaDDLTarget
+func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request BuildRequest, sql string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	if c == nil || ctx == nil || node == (rafttransport.NodeID{}) || request.Shadow || !validBuildRequest(request) ||
 		uint64(len(sql)) != request.SQLBytes || sha256.Sum256([]byte(sql)) != request.SQLDigest {
 		return target, ErrInvalid
@@ -359,9 +360,9 @@ func (c *Client) BuildShadow(ctx context.Context, node rafttransport.NodeID, req
 // It performs no materialization and is used only after coordinator restart.
 func (c *Client) ResumeBuild(ctx context.Context, node rafttransport.NodeID,
 	operation [32]byte, group raftmember.GroupKey,
-) (BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
+) (BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error) {
 	lookup := BuildRequest{Resume: true, Operation: operation, Group: group}
-	var target sqldriver.ReplicatedSchemaDDLTarget
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	if c == nil || ctx == nil || node == (rafttransport.NodeID{}) || !validBuildRequest(lookup) {
 		return BuildRequest{}, "", target, false, ErrInvalid
 	}

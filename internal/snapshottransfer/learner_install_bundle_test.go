@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -16,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -25,11 +25,11 @@ import (
 func learnerBundleDatabase(
 	t *testing.T,
 	name string,
-	binding sqldriver.ReplicatedShardStoreBinding,
-) (string, *sqldriver.Database, sqldriver.ReplicatedShardStoreIdentity) {
+	binding clusterdriver.ReplicatedShardStoreBinding,
+) (string, *clusterdriver.Database, clusterdriver.ReplicatedShardStoreIdentity) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name+".vdb")
-	database, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution: distribution.DistributionName(binding.Distribution),
 		Shard:        distribution.ShardID(binding.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(
@@ -65,10 +65,10 @@ func learnerBundleDatabase(
 		t.Fatal(err)
 	}
 	identity, err := database.BindReplicatedShardStoreBundle(
-		binding, "docs", []sqldriver.ReplicatedGlobalIndexRelation{{
+		binding, "docs", []clusterdriver.ReplicatedGlobalIndexRelation{{
 			Relation: 2, Table: "email_claims", IndexID: 41,
 			Incarnation: 7, LocatorCount: 1, Unique: true,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			BucketBits:    distribution.DefaultVirtualBucketBits,
@@ -91,8 +91,8 @@ func learnerBundleDatabase(
 
 func learnerBundleOptions(
 	t *testing.T,
-	identity sqldriver.ReplicatedShardStoreIdentity,
-) sqldriver.ReplicatedApplyOptions {
+	identity clusterdriver.ReplicatedShardStoreIdentity,
+) clusterdriver.ReplicatedApplyOptions {
 	t.Helper()
 	const retryWindow = uint16(4)
 	documents := 0
@@ -106,20 +106,20 @@ func learnerBundleOptions(
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := sqldriver.ReplicatedApplyOptions{
+	options := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 8, RetryWindow: retryWindow,
 		TxnLimits: durable.TxnLimits{
 			MaxTables:    int(identity.RelationCount) + 2,
 			MaxDocuments: maxDocuments,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
 	}
-	options.TxnLimits.MaxBytes, err = sqldriver.ReplicatedApplyTransactionByteFloor(
+	options.TxnLimits.MaxBytes, err = clusterdriver.ReplicatedApplyTransactionByteFloor(
 		identity, retryWindow,
 	)
 	if err != nil {
@@ -128,7 +128,7 @@ func learnerBundleOptions(
 	return options
 }
 
-func learnerBundleGlobalKey(t *testing.T, relation sqldriver.ReplicatedShardRelationIdentity) []byte {
+func learnerBundleGlobalKey(t *testing.T, relation clusterdriver.ReplicatedShardRelationIdentity) []byte {
 	t.Helper()
 	key, err := distribution.CurrentTupleCodec.AppendTuple(nil, []distribution.Scalar{distribution.NewString("a")})
 	if err != nil {
@@ -141,10 +141,10 @@ func learnerBundleGlobalKey(t *testing.T, relation sqldriver.ReplicatedShardRela
 }
 
 func TestLearnerBundleGlobalKeyPreflight(t *testing.T) {
-	relation := sqldriver.ReplicatedShardRelationIdentity{
-		Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex,
+	relation := clusterdriver.ReplicatedShardRelationIdentity{
+		Relation: 2, Kind: clusterdriver.ReplicatedShardRelationGlobalIndex,
 		IndexID: 41, Incarnation: 7, LocatorCount: 1, Unique: true,
-		KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+		KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		BucketBits: distribution.DefaultVirtualBucketBits,
 	}
@@ -164,11 +164,11 @@ func TestInstallPublishedLearnerInstallsRelationBundleAndReexportsCertificate(t 
 		}
 		return
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 2, ProtectionEpoch: 3, OwnershipEpoch: 4,
 		SchemaGeneration: 5, RoutingVersion: 6, RouteGeneration: 7,
 	}
-	binding := sqldriver.ReplicatedShardStoreBinding{
+	binding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: id(1), ClusterIncarnation: id(2), TopologyRecoveryEpoch: 3,
 		Distribution: "learner-bundle", Shard: "all", AllocationGeneration: 4,
 		ShardIncarnation: id(3), GroupID: id(4), MemberID: 1, StoreID: id(5),
@@ -358,7 +358,7 @@ func TestInstallPublishedLearnerInstallsRelationBundleAndReexportsCertificate(t 
 		t.Fatal(err)
 	}
 
-	reopened, _, err := sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(
+	reopened, _, err := clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		targetPath, targetIdentity, options,
 	)
 	if err != nil {
@@ -435,7 +435,7 @@ func TestInstallPublishedLearnerInstallsRelationBundleAndReexportsCertificate(t 
 		t.Fatalf("installed publication target=%+v source=%+v",
 			targetManifest.State, sourceManifest.State)
 	}
-	retryDatabase, _, err := sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(
+	retryDatabase, _, err := clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		targetPath, targetIdentity, options,
 	)
 	if err != nil {

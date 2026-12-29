@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -22,7 +23,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -251,9 +251,9 @@ func sourceMemberForBootstrap(bootstrap bootstrapRF3Manifest, member rf3Manifest
 type coldRF3Installer struct {
 	repository      *snapshottransfer.Repository
 	cursor          *replicatedstate.SnapshotCursorStore
-	database        *sqldriver.Database
-	base            sqldriver.ReplicatedShardStoreIdentity
-	apply           sqldriver.ReplicatedApplyIdentity
+	database        *clusterdriver.Database
+	base            clusterdriver.ReplicatedShardStoreIdentity
+	apply           clusterdriver.ReplicatedApplyIdentity
 	staticBootstrap *pb.Snapshot
 	walPath         string
 	walKey          raftstore.Key
@@ -302,8 +302,8 @@ func (installer *coldRF3Installer) InstallPublishedLearner(
 	return identity, err
 }
 
-func replicatedApplyOptions(identity sqldriver.ReplicatedApplyIdentity) sqldriver.ReplicatedApplyOptions {
-	return sqldriver.ReplicatedApplyOptions{
+func replicatedApplyOptions(identity clusterdriver.ReplicatedApplyIdentity) clusterdriver.ReplicatedApplyOptions {
+	return clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: identity.MaxSessions, RetryWindow: identity.RetryWindow,
 		WALBacked: true,
 		TxnLimits: identity.TxnLimits, Placement: identity.Placement,

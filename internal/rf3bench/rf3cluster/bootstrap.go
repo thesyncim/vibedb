@@ -13,13 +13,13 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -119,8 +119,8 @@ func makeBootstrapSnapshot() *pb.Snapshot {
 	}
 }
 
-func defaultAuthorityProfile() sqldriver.ReplicatedAuthorityProfile {
-	return sqldriver.ReplicatedAuthorityProfile{
+func defaultAuthorityProfile() clusterdriver.ReplicatedAuthorityProfile {
+	return clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5,
 		ProtectionEpoch:        7,
 		OwnershipEpoch:         11,
@@ -130,8 +130,8 @@ func defaultAuthorityProfile() sqldriver.ReplicatedAuthorityProfile {
 	}
 }
 
-func defaultApplyOptions(kr distribution.KeyRange) sqldriver.ReplicatedApplyOptions {
-	return sqldriver.ReplicatedApplyOptions{
+func defaultApplyOptions(kr distribution.KeyRange) clusterdriver.ReplicatedApplyOptions {
+	return clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 32,
 		RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
@@ -139,8 +139,8 @@ func defaultApplyOptions(kr distribution.KeyRange) sqldriver.ReplicatedApplyOpti
 			MaxDocuments: 1024,
 			MaxBytes:     256 << 20,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -307,7 +307,7 @@ func (c *Cluster) prepareShardOnNode(
 		return nil, err
 	}
 	sqlPath := filepath.Join(node.rootDir, "shards", fmt.Sprintf("%s.vdb", r.shardID))
-	db, err := sqldriver.InitializeShardStore(sqlPath, sqldriver.ShardStoreBinding{
+	db, err := clusterdriver.InitializeShardStore(sqlPath, clusterdriver.ShardStoreBinding{
 		Distribution:         r.distribution,
 		Shard:                r.shardID,
 		AllocationGeneration: distribution.ShardAllocationGeneration(r.allocGen),
@@ -356,7 +356,7 @@ func (c *Cluster) prepareShardOnNode(
 	}, nil
 }
 
-func execSchemaStatements(ctx context.Context, db *sqldriver.Database, stmts ...string) error {
+func execSchemaStatements(ctx context.Context, db *clusterdriver.Database, stmts ...string) error {
 	sess, err := db.NewSession(ctx)
 	if err != nil {
 		return err
@@ -381,7 +381,7 @@ func execSchemaStatements(ctx context.Context, db *sqldriver.Database, stmts ...
 	return errors.Join(runErr, sess.Close())
 }
 
-func commandFenceFor(identity raftmember.RuntimeIdentity, auth sqldriver.ReplicatedAuthorityProfile) raftservice.CommandFence {
+func commandFenceFor(identity raftmember.RuntimeIdentity, auth clusterdriver.ReplicatedAuthorityProfile) raftservice.CommandFence {
 	return raftservice.CommandFence{
 		ReplicaSetVersion:      1,
 		ActivePolicyGeneration: auth.ActivePolicyGeneration,

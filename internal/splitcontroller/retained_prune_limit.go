@@ -1,8 +1,8 @@
 package splitcontroller
 
 import (
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // RetainedPruneKeyLimit is the largest delete batch every relation of the
@@ -17,7 +17,7 @@ func (p *Plan) RetainedPruneKeyLimit() int {
 	return retainedPruneKeyLimit(p.sourceAuthority.Schema.SQL)
 }
 
-func retainedPruneKeyLimit(source sqldriver.ReplicatedShardStoreIdentity) int {
+func retainedPruneKeyLimit(source clusterdriver.ReplicatedShardStoreIdentity) int {
 	limit := replicatedstate.MaxDistinctMutations
 	if documents := source.UserLimits.MaxBatchDocuments; documents > 0 && documents < limit {
 		limit = documents

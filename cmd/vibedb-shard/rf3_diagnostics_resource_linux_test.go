@@ -7,6 +7,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
@@ -39,7 +40,7 @@ func TestRF3DiagnosticRealApplyCurrentSchemaAndDynamicCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command, err := source.AppendReplicatedSchemaTransition(nil, proof, sqldriver.ReplicatedSchemaTransitionAuthority{
+	command, err := source.AppendReplicatedSchemaTransition(nil, proof, clusterdriver.ReplicatedSchemaTransitionAuthority{
 		RequestDigest: [32]byte{41}, AuthorizationDigest: [32]byte{42}, CatalogCASDigest: cas,
 	})
 	if err != nil {

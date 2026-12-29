@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -17,13 +18,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type schemaDDLResumeResult struct {
 	request schemainstall.BuildRequest
 	sql     string
-	target  sqldriver.ReplicatedSchemaDDLTarget
+	target  clusterdriver.ReplicatedSchemaDDLTarget
 	err     error
 }
 
@@ -54,23 +54,23 @@ func TestGatewaySchemaDDLDirectoryAuthorizationRetryIsNarrow(t *testing.T) {
 
 func (f schemaDDLResumeFake) ResumeBuild(_ context.Context, node rafttransport.NodeID,
 	_ [32]byte, _ raftmember.GroupKey,
-) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
+) (schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error) {
 	result, found := f[node]
 	if !found {
-		return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, schemainstall.ErrMissing
+		return schemainstall.BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false, schemainstall.ErrMissing
 	}
 	return result.request, result.sql, result.target, true, result.err
 }
 
 type schemaDDLBuildFake struct {
-	target sqldriver.ReplicatedSchemaDDLTarget
+	target clusterdriver.ReplicatedSchemaDDLTarget
 	err    error
 	calls  int
 }
 
 func (f *schemaDDLBuildFake) Build(_ context.Context, _ rafttransport.NodeID,
 	_ schemainstall.BuildRequest, _ string,
-) (sqldriver.ReplicatedSchemaDDLTarget, error) {
+) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
 	f.calls++
 	return f.target, f.err
 }
@@ -140,7 +140,7 @@ func TestGatewaySchemaDDLBuildResumesRetainedReceiptAfterUnknownOutcome(t *testi
 		SourceApplied:              19, SQLBytes: uint64(len(sql)), SQLDigest: sha256.Sum256([]byte(sql))}
 	retained := request
 	retained.SourceApplied = 17
-	want := sqldriver.ReplicatedSchemaDDLTarget{Catalog: []byte("retained")}
+	want := clusterdriver.ReplicatedSchemaDDLTarget{Catalog: []byte("retained")}
 	builder := &schemaDDLBuildFake{err: errors.Join(schemainstall.ErrOutcomeUnknown, errors.New("lost response"))}
 	runtime := &gatewaySchemaDDLRuntime{builder: builder, resumer: schemaDDLResumeFake{
 		descriptor.Replicas[0].Node: {request: retained, sql: sql, target: want},

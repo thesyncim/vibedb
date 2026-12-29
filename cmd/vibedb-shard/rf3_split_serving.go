@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -22,7 +23,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/splitartifact"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	protocol "github.com/thesyncim/vibedb/shardcontrol"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -61,7 +61,7 @@ type rf3SplitServingOptions struct {
 	// frontend principal in a fused node. Storage identity remains unchanged
 	// for exact physical-node admission and split data-transfer grants.
 	topologyProfile *rafttransport.PeerTLS
-	topologyActions func(raftmember.RuntimeIdentity, *splitcontroller.RuntimeStoreLease, *sqldriver.ReplicatedApply) (rf3SplitTopologyActions, error)
+	topologyActions func(raftmember.RuntimeIdentity, *splitcontroller.RuntimeStoreLease, *clusterdriver.ReplicatedApply) (rf3SplitTopologyActions, error)
 	policy          *serviceauthz.Policy
 	deadline        rafttransport.DeadlineFunc
 }
@@ -142,7 +142,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 		options.policy.Check(authority.Node, serviceauthz.CapabilityDelegate) != serviceauthz.DecisionAllow) {
 		return closeOnError(errRF3Serving)
 	}
-	makeSource := func(identity raftmember.RuntimeIdentity, command raftservice.CommandFence, apply *sqldriver.ReplicatedApply, registry *splitcontroller.RuntimeStoreRegistry) (splitcontroller.AdmittedSourceRuntime, error) {
+	makeSource := func(identity raftmember.RuntimeIdentity, command raftservice.CommandFence, apply *clusterdriver.ReplicatedApply, registry *splitcontroller.RuntimeStoreRegistry) (splitcontroller.AdmittedSourceRuntime, error) {
 		target, targetErr := splitcontroller.ShardActionTargetForServing(identity, command)
 		if targetErr != nil {
 			return splitcontroller.AdmittedSourceRuntime{}, targetErr

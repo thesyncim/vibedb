@@ -4,10 +4,10 @@ import (
 	"crypto/sha256"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func testGlobalIndexRetainedPruneAuthorityWithCertificate(
@@ -113,7 +113,7 @@ func testGlobalIndexRetainedPruneAuthorityWithCertificate(
 
 	// Plan with one global index relation (Relation 2): accepts 1 and 2, rejects 3.
 	indexedPlan := *plan
-	indexedPlan.indexRelations = []sqldriver.ReplicatedShardRelationIdentity{
+	indexedPlan.indexRelations = []clusterdriver.ReplicatedShardRelationIdentity{
 		splitGlobalIndexRelation(true),
 	}
 	if !indexedPlan.validSourceTopologyCommand(observed, payload, ActionPruneRetained, buildPruneCmd(1)) {

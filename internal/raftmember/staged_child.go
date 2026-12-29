@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -21,9 +21,9 @@ func OpenOrCreateStagedChildWAL(
 	identity raftstore.Identity,
 	key raftstore.Key,
 	topologyRecoveryEpoch uint64,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	activation sqldriver.ReplicatedChildActivation,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	activation clusterdriver.ReplicatedChildActivation,
 	options raftstore.Options,
 ) (*raftstore.Store, error) {
 	wal, err := raftstore.Open(path, identity, topologyRecoveryEpoch, key, options)
@@ -54,9 +54,9 @@ func CreateStagedChildWAL(
 	identity raftstore.Identity,
 	key raftstore.Key,
 	topologyRecoveryEpoch uint64,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	activation sqldriver.ReplicatedChildActivation,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	activation clusterdriver.ReplicatedChildActivation,
 	options raftstore.Options,
 ) (*raftstore.Store, error) {
 	planned, err := BindingForNewWAL(identity, topologyRecoveryEpoch, authority)
@@ -113,7 +113,7 @@ func CreateStagedChildWAL(
 
 func stateBindingMatchesSQL(
 	state replicatedstate.Binding,
-	sql sqldriver.ReplicatedShardStoreBinding,
+	sql clusterdriver.ReplicatedShardStoreBinding,
 ) bool {
 	return state.ClusterID == replication.ID128(sql.ClusterID) &&
 		state.ClusterIncarnation == replication.ID128(sql.ClusterIncarnation) &&

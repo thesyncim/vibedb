@@ -13,12 +13,12 @@ package multiraft
 import (
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibekit/coremesh"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"sync/atomic"
@@ -307,10 +307,10 @@ type configurationReplayRuntime interface {
 type schemaGenerationRuntime interface {
 	QuiesceSQLGeneration() error
 	InstallSQLGeneration(
-		*sqldriver.Database,
-		*sqldriver.ReplicatedApply,
-		sqldriver.ReplicatedShardStoreIdentity,
-		sqldriver.ReplicatedApplyIdentity,
+		*clusterdriver.Database,
+		*clusterdriver.ReplicatedApply,
+		clusterdriver.ReplicatedShardStoreIdentity,
+		clusterdriver.ReplicatedApplyIdentity,
 	) error
 }
 

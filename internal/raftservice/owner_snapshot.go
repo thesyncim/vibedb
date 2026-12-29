@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ReplicaRetirementRequest is the exact final local-source fence for one
@@ -595,10 +595,10 @@ func (owner *Owner) FenceCommittedSchemaGeneration(
 func (owner *Owner) InstallSchemaGeneration(
 	ctx context.Context,
 	group raftmember.GroupKey,
-	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
+	database *clusterdriver.Database,
+	apply *clusterdriver.ReplicatedApply,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	if owner == nil || ctx == nil || group == (raftmember.GroupKey{}) ||
 		database == nil || apply == nil {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -32,7 +32,7 @@ func TestThreeRealHostsTransferLeaderThroughAuthenticatedTransportAndContinueApp
 	registries := make([]*rafttransport.StaticRegistry, 0, replicas)
 	members := make([]rafttransport.Member, replicas)
 	nodes := [replicas]rafttransport.NodeID{{1}, {2}, {3}}
-	var commandIdentity sqldriver.ReplicatedShardStoreIdentity
+	var commandIdentity clusterdriver.ReplicatedShardStoreIdentity
 
 	for index := range replicas {
 		runtime, base, _ := newRealTransferRuntime(t, identities[index], voters)
@@ -547,7 +547,7 @@ func newRealTransferRuntime(
 	t *testing.T,
 	identity raftstore.Identity,
 	voters []uint64,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, func() *raftmember.Runtime) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, func() *raftmember.Runtime) {
 	return newRealTransferRuntimeWithLearners(t, identity, voters, nil)
 }
 
@@ -555,7 +555,7 @@ func newRealTransferRuntimeWithLearners(
 	t *testing.T,
 	identity raftstore.Identity,
 	voters, learners []uint64,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, func() *raftmember.Runtime) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, func() *raftmember.Runtime) {
 	t.Helper()
 	bootstrap := realTransferStaticBootstrap(t, voters, learners)
 	walPath := filepath.Join(t.TempDir(), "member.wal")
@@ -568,7 +568,7 @@ func newRealTransferRuntimeWithLearners(
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := sqldriver.InitializeShardStore(sqlPath, sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(sqlPath, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(identity.Distribution),
 		Shard:                distribution.ShardID(identity.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -608,11 +608,11 @@ func newRealTransferRuntimeWithLearners(
 		_ = wal.Close()
 		t.Fatal(err)
 	}
-	apply, applyID, err := raftmember.OpenPreparedApply(wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
+	apply, applyID, err := raftmember.OpenPreparedApply(wal, database, authority, base, clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 16, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
@@ -796,14 +796,14 @@ func realTransferWALKey() raftstore.Key {
 	return key
 }
 
-func realTransferAuthority() sqldriver.ReplicatedAuthorityProfile {
-	return sqldriver.ReplicatedAuthorityProfile{
+func realTransferAuthority() clusterdriver.ReplicatedAuthorityProfile {
+	return clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 31, ProtectionEpoch: 37, OwnershipEpoch: 41,
 		SchemaGeneration: 43, RoutingVersion: 47, RouteGeneration: 53,
 	}
 }
 
-func realTransferSessionOpen(identity sqldriver.ReplicatedShardStoreIdentity) []byte {
+func realTransferSessionOpen(identity clusterdriver.ReplicatedShardStoreIdentity) []byte {
 	binding := identity.Binding
 	command := replication.Command{
 		Kind:                   replication.CommandSessionOpen,

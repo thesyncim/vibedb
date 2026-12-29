@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type executionTestOutbound struct{}
@@ -107,8 +107,8 @@ func TestAuthenticatedExecutionPeerTwoGroupsProgressWithTransportPerPeer(t *test
 	preflightExecutionFixtureLanes(t)
 	const voters = 3
 	var runtimes [voters][2]*raftmember.Runtime
-	var bases [voters][2]sqldriver.ReplicatedShardStoreIdentity
-	var reads [voters][2]*sqldriver.ReplicatedApply
+	var bases [voters][2]clusterdriver.ReplicatedShardStoreIdentity
+	var reads [voters][2]*clusterdriver.ReplicatedApply
 	var groups [2]raftmember.GroupKey
 	for member := 0; member < voters; member++ {
 		for group := 0; group < 2; group++ {

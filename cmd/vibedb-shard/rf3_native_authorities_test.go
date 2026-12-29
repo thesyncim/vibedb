@@ -4,13 +4,13 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func nativeAuthorityFixture(t *testing.T, count int) (*rafttransport.StaticRegistry, *serviceauthz.Gate, []preparedRF3Group, []raftservice.ServingState) {
@@ -27,13 +27,13 @@ func nativeAuthorityFixture(t *testing.T, count int) (*rafttransport.StaticRegis
 		binary.BigEndian.PutUint32(storeID[:4], uint32(index+1))
 		var relationDigest [32]byte
 		binary.BigEndian.PutUint32(relationDigest[:4], uint32(index+1))
-		binding := sqldriver.ReplicatedShardStoreBinding{
+		binding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 			TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, ShardIncarnation: group.ShardIncarnation,
 			GroupID: group.GroupID, MemberID: 1, StoreID: storeID,
 			Distribution: "data", Shard: "shard", AllocationGeneration: uint64(index + 1), Authority: rf3CommandAuthority(),
 		}
-		prepared[index] = preparedRF3Group{manifest: manifest, base: sqldriver.ReplicatedShardStoreIdentity{Binding: binding}}
+		prepared[index] = preparedRF3Group{manifest: manifest, base: clusterdriver.ReplicatedShardStoreIdentity{Binding: binding}}
 		identity := raftmember.RuntimeIdentity{Group: group, MemberID: binding.MemberID, StoreID: binding.StoreID,
 			Distribution: binding.Distribution, Shard: binding.Shard, AllocationGeneration: binding.AllocationGeneration,
 			NodeIncarnation: 1, RelationManifestDigest: relationDigest}

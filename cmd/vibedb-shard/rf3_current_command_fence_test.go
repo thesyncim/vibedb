@@ -3,11 +3,11 @@ package main
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestCommandFenceFromSnapshotFenceUsesCurrentAuthority(t *testing.T) {
@@ -15,7 +15,7 @@ func TestCommandFenceFromSnapshotFenceUsesCurrentAuthority(t *testing.T) {
 		distributionName = "test-distribution"
 		shardName        = "test-shard"
 	)
-	expected := sqldriver.ReplicatedShardStoreBinding{
+	expected := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID:             [16]byte{1},
 		ClusterIncarnation:    [16]byte{2},
 		TopologyRecoveryEpoch: 3,
@@ -26,7 +26,7 @@ func TestCommandFenceFromSnapshotFenceUsesCurrentAuthority(t *testing.T) {
 		GroupID:               [16]byte{6},
 		MemberID:              7,
 		StoreID:               [16]byte{8},
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1,
 			ProtectionEpoch:        1,
 			OwnershipEpoch:         1,
@@ -52,7 +52,7 @@ func TestCommandFenceFromSnapshotFenceUsesCurrentAuthority(t *testing.T) {
 		NodeIncarnation:        2,
 		RelationManifestDigest: digest,
 	}
-	profile := sqldriver.ReplicatedApplyCapacityProfile{Binding: expected, RelationManifestDigest: digest}
+	profile := clusterdriver.ReplicatedApplyCapacityProfile{Binding: expected, RelationManifestDigest: digest}
 	current := replicatedstate.Binding{
 		ClusterID:              replication.ID128(expected.ClusterID),
 		ClusterIncarnation:     replication.ID128(expected.ClusterIncarnation),
@@ -76,7 +76,7 @@ func TestCommandFenceFromSnapshotFenceUsesCurrentAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current fence rejected: %v", err)
 	}
-	want := commandFenceFromPublication(sqldriver.ReplicatedAuthorityProfile{
+	want := commandFenceFromPublication(clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 2,
 		SchemaGeneration: 1, RoutingVersion: 2, RouteGeneration: 2,
 	}, identity, 42)

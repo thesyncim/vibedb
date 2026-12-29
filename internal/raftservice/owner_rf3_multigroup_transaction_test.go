@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -38,7 +39,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/orderedkey"
@@ -157,8 +157,8 @@ type multiGroupRF3Group struct {
 	key           raftmember.GroupKey
 	runtimes      [multiGroupRF3Voters]*raftmember.Runtime
 	wals          [multiGroupRF3Voters]*raftstore.Store
-	bases         [multiGroupRF3Voters]sqldriver.ReplicatedShardStoreIdentity
-	reads         [multiGroupRF3Voters]*sqldriver.ReplicatedApply
+	bases         [multiGroupRF3Voters]clusterdriver.ReplicatedShardStoreIdentity
+	reads         [multiGroupRF3Voters]*clusterdriver.ReplicatedApply
 	storageRoots  [multiGroupRF3Voters]string
 }
 
@@ -502,7 +502,7 @@ func newMultiGroupRF3ClusterWithWALOptions(
 			)
 		}
 		cluster.groups[group].key = cluster.groups[group].runtimes[0].Identity().Group
-		logical, err := sqldriver.ReplicatedRelationManifestDigest(cluster.groups[group].bases[0])
+		logical, err := clusterdriver.ReplicatedRelationManifestDigest(cluster.groups[group].bases[0])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -744,7 +744,7 @@ func multiGroupRF3HostLimits() multiraft.Limits {
 
 func rf3CommandFence(
 	runtime raftmember.RuntimeIdentity,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) CommandFence {
 	authority := base.Binding.Authority
 	return CommandFence{
@@ -860,7 +860,7 @@ func appendRF3Command(t testing.TB, command replication.Command) []byte {
 }
 
 func rf3Command(
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	kind replication.CommandKind,
 	epoch, sequence uint64,
 	mutations []replication.Mutation,
@@ -890,7 +890,7 @@ func rf3Command(
 	return command
 }
 
-func rf3SessionOpenCommand(base sqldriver.ReplicatedShardStoreIdentity) replication.Command {
+func rf3SessionOpenCommand(base clusterdriver.ReplicatedShardStoreIdentity) replication.Command {
 	command := rf3Command(base, replication.CommandSessionOpen, 0, 1, nil)
 	command.NextDeadlineUnixNano = 2_000_000_000_000_000_000
 	return command
@@ -898,7 +898,7 @@ func rf3SessionOpenCommand(base sqldriver.ReplicatedShardStoreIdentity) replicat
 
 func rf3TransactionCommand(
 	t testing.TB,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	control distributedtxn.ReplicatedCommand,
 	batches []replication.RelationMutationBatch,
 ) []byte {
@@ -956,7 +956,7 @@ func newMultiGroupRF3Runtime(
 	group int,
 	memberID uint64,
 	walOptions raftstore.Options,
-) (*raftmember.Runtime, *raftstore.Store, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply, string) {
+) (*raftmember.Runtime, *raftstore.Store, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply, string) {
 	t.Helper()
 	shards := [...]string{"0000-7fff", "8000-ffff", "request-ledger"}
 	distributions := [...]string{"orders-a", "orders-b", "durable-requests"}
@@ -989,8 +989,8 @@ func newMultiGroupRF3Runtime(
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := sqldriver.InitializeShardStore(
-		filepath.Join(storageRoot, "member.vdb"), sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(
+		filepath.Join(storageRoot, "member.vdb"), clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(identity.Distribution),
 			Shard:                distribution.ShardID(identity.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -1015,7 +1015,7 @@ func newMultiGroupRF3Runtime(
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
@@ -1035,11 +1035,11 @@ func newMultiGroupRF3Runtime(
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyOptions := sqldriver.ReplicatedApplyOptions{
+	applyOptions := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 256 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -1388,11 +1388,11 @@ func TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit(t *testing.T) {
 // This host-only preflight exercises the exact fixture constructors before any
 // strict-allocation setup can skip the RF3 fault tests on unsupported hosts.
 func TestMultiGroupRF3CommandFixturesPreflight(t *testing.T) {
-	base := sqldriver.ReplicatedShardStoreIdentity{Binding: sqldriver.ReplicatedShardStoreBinding{
+	base := clusterdriver.ReplicatedShardStoreIdentity{Binding: clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2}, TopologyRecoveryEpoch: 3,
 		Distribution: "orders-a", Shard: "0000-7fff", AllocationGeneration: 7,
 		ShardIncarnation: [16]byte{3}, GroupID: [16]byte{4},
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 			SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 		},
@@ -1510,7 +1510,7 @@ func assertMultiGroupRF3Recovery(
 	id distributedtxn.ID,
 	kind replicatedstate.TransactionRecoveryReadKind,
 	wantPayload []byte,
-	coordinator sqldriver.ReplicatedShardStoreBinding,
+	coordinator clusterdriver.ReplicatedShardStoreBinding,
 ) {
 	t.Helper()
 	state := mustRF3State(t, ctx, cluster.owners[leader], cluster.groups[group].key)

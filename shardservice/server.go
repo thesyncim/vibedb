@@ -10,13 +10,13 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/netpoll"
 )
 
@@ -146,8 +146,8 @@ type ExchangeDialFunc func(ctx context.Context, address []byte) (net.Conn, error
 // A Server is a leader-only shard endpoint. It admits every request against one
 // static ownership identity and executes the admitted statement locally.
 type Server struct {
-	db               *sqldriver.Database
-	claim            *sqldriver.ShardStoreServingClaim
+	db               *clusterdriver.Database
+	claim            *clusterdriver.ShardStoreServingClaim
 	journal          *distributedtxn.Journal
 	readFences       *readFenceSet
 	exchanges        *exchange.Registry
@@ -184,7 +184,7 @@ type Server struct {
 // database is borrowed and remains the caller's responsibility; each SQL-bearing
 // connection lazily opens one independent Session that the server closes on every disconnect path.
 // NewServer defaults and validates opts and rejects an empty ownership identity.
-func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, error) {
+func NewServer(db *clusterdriver.Database, cfg Ownership, opts Options) (*Server, error) {
 	if db == nil {
 		return nil, errors.New("shardservice: a non-nil SQL database is required")
 	}
@@ -260,18 +260,18 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 	// Claim first so an unbound, mismatched, or stale store retains its precise
 	// admission error. Opening the journal afterward may create hidden state;
 	// failure closes the claim and an equal-fence retry resumes safely.
-	claim, err := db.ClaimShardStoreServing(sqldriver.ShardStoreBinding{
+	claim, err := db.ClaimShardStoreServing(clusterdriver.ShardStoreBinding{
 		Distribution:         cfg.Distribution,
 		Shard:                cfg.Shard,
 		AllocationGeneration: cfg.AllocationGeneration,
-	}, sqldriver.ShardStoreFence{
+	}, clusterdriver.ShardStoreFence{
 		OwnershipEpoch: cfg.Epoch,
 		RoutingVersion: cfg.RoutingVersion,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("shardservice: claim SQL shard serving fence: %w", err)
 	}
-	journal, err := db.OpenDistributedTransactionJournal()
+	journal, err := clusterdriver.OpenDistributedTransactionJournal(db.Core())
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("shardservice: open transaction journal: %w", err),

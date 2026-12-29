@@ -4,9 +4,9 @@ import (
 	"strconv"
 
 	queryplanner "github.com/thesyncim/vibedb-ext/planner"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -360,7 +360,7 @@ func coordinatorMapPredicate(e *sqlast.Expr, base int, path func(*sqlast.PathExp
 	return &clone
 }
 func coordinatorBindConstraints(columns []string, e *sqlast.Expr, args []any) (distribution.BoundConstraints, error) {
-	return sqldriver.CompileConstraintProgram(columns, e).Bind(args)
+	return clusterdriver.CompileConstraintProgram(columns, e).Bind(args)
 }
 func coordinatorCombineDomain(a, b distribution.ValueDomain, union bool) (distribution.ValueDomain, error) {
 	if union {

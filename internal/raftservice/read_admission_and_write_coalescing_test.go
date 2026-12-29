@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
@@ -20,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -44,7 +44,7 @@ type singleNodeExecutionFixture struct {
 	owners    *ExecutionOwners
 	identity  raftmember.RuntimeIdentity
 	command   CommandFence
-	base      sqldriver.ReplicatedShardStoreIdentity
+	base      clusterdriver.ReplicatedShardStoreIdentity
 	fence     ServingFence
 	cancel    context.CancelFunc
 	done      chan error
@@ -133,9 +133,9 @@ func newSingleNodeExecutionFixture(
 	f.sequencer = sequencer
 
 	group := store.Group(1)
-	db, err := sqldriver.InitializeShardStore(
+	db, err := clusterdriver.InitializeShardStore(
 		filepath.Join(dir, "shard.vdb"),
-		sqldriver.ShardStoreBinding{
+		clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(dist),
 			Shard:                distribution.ShardID(shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(allocGen),
@@ -168,7 +168,7 @@ func newSingleNodeExecutionFixture(
 		tb.Fatalf("CREATE TABLE: %v", err)
 	}
 
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5,
 		ProtectionEpoch:        7,
 		OwnershipEpoch:         11,
@@ -190,11 +190,11 @@ func newSingleNodeExecutionFixture(
 		tb.Fatalf("BindPreparedNodeSQL: %v", err)
 	}
 	apply, _, err := raftmember.OpenPreparedNodeApply(
-		group, db, authority, base, sqldriver.ReplicatedApplyOptions{
+		group, db, authority, base, clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: 64, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion:  distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -508,7 +508,7 @@ func TestLockFreeReadAdmissionConcurrentShutdownAndFenceRaces(t *testing.T) {
 					if errors.Is(err, ErrOwnerClosed) || errors.Is(err, multiraft.ErrHostClosed) ||
 						errors.Is(err, context.Canceled) ||
 						(stopWriters.Load() && (errors.Is(err, ErrServingFence) ||
-							errors.Is(err, sqldriver.ErrReplicatedApplyClosed))) {
+							errors.Is(err, clusterdriver.ErrReplicatedApplyClosed))) {
 						return
 					}
 					t.Errorf("unexpected cut.PointReadInto error: %v", err)

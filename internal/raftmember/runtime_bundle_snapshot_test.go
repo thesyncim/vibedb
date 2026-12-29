@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -60,10 +60,10 @@ func TestRuntimeSnapshotStateCoversCompleteRelationBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	base, err := database.BindReplicatedShardStoreBundle(
-		binding, "docs", []sqldriver.ReplicatedGlobalIndexRelation{{
+		binding, "docs", []clusterdriver.ReplicatedGlobalIndexRelation{{
 			Relation: 2, Table: "email_claims", IndexID: 41,
 			Incarnation: 7, LocatorCount: 1, Unique: true,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			BucketBits:    distribution.DefaultVirtualBucketBits,

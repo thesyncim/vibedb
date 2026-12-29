@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestGlobalIndexCutUsesCanonicalUniqueAndNonUniquePlacementAtBoundary(t *testing.T) {
@@ -108,11 +108,11 @@ func TestGlobalIndexCutRejectsMalformedAndUnprovableRows(t *testing.T) {
 	}
 }
 
-func splitGlobalIndexRelation(unique bool) sqldriver.ReplicatedShardRelationIdentity {
-	return sqldriver.ReplicatedShardRelationIdentity{
-		Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex, Table: "docs",
+func splitGlobalIndexRelation(unique bool) clusterdriver.ReplicatedShardRelationIdentity {
+	return clusterdriver.ReplicatedShardRelationIdentity{
+		Relation: 2, Kind: clusterdriver.ReplicatedShardRelationGlobalIndex, Table: "docs",
 		IndexID: 91, Incarnation: 7, LocatorCount: 1, Unique: unique,
-		KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+		KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      1,
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,

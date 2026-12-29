@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -13,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestRF3ProxiedSplitTopologyRequiresStorageIdentityAndCommittedStep(t *testing.T) {
@@ -34,7 +34,7 @@ func TestRF3ProxiedSplitTopologyRequiresStorageIdentityAndCommittedStep(t *testi
 		ControlAddress: "127.0.0.1:1", SPKIPinDigest: [32]byte{1}}}
 	identity := raftmember.RuntimeIdentity{Group: group, MemberID: 3, StoreID: [16]byte{4}, NodeIncarnation: 5}
 	authority := serviceauthz.Authority{Node: storage, Generation: 1}
-	lease, apply := new(splitcontroller.RuntimeStoreLease), new(sqldriver.ReplicatedApply)
+	lease, apply := new(splitcontroller.RuntimeStoreLease), new(clusterdriver.ReplicatedApply)
 	actions, err := newRF3ProxiedSplitTopologyActions(profile, authority, seeds, identity, lease, apply)
 	if err != nil {
 		t.Fatal(err)

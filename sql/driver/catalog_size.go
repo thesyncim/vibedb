@@ -292,29 +292,35 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 }
 
 func validateCatalogSizePreconditions(catalog catalogFile) error {
-	shardStore, err := catalog.getShardStoreErr()
-	if err != nil {
-		return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
-	}
-	if shardStore != nil {
-		if err := validateShardStoreIdentity(*shardStore); err != nil {
+	if codec := currentClusterCodec(); codec != nil {
+		if err := codec.ValidateCatalogExtensions(catalog.catalogHost()); err != nil {
+			return err
+		}
+	} else {
+		shardStore, err := catalog.getShardStoreErr()
+		if err != nil {
 			return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
 		}
-	}
-	shardStoreFence, err := catalog.getShardStoreFenceErr()
-	if err != nil {
-		return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
-	}
-	if shardStoreFence != nil {
-		if shardStore == nil {
-			return errors.New("vibedb: shard store fence requires a shard store identity")
+		if shardStore != nil {
+			if err := validateShardStoreIdentity(*shardStore); err != nil {
+				return fmt.Errorf("vibedb: invalid shard store identity: %w", err)
+			}
 		}
-		if err := validateShardStoreFence(*shardStoreFence); err != nil {
+		shardStoreFence, err := catalog.getShardStoreFenceErr()
+		if err != nil {
 			return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
 		}
-	}
-	if err := validateReplicatedCatalog(catalog); err != nil {
-		return fmt.Errorf("vibedb: invalid replicated shard store identity: %w", err)
+		if shardStoreFence != nil {
+			if shardStore == nil {
+				return errors.New("vibedb: shard store fence requires a shard store identity")
+			}
+			if err := validateShardStoreFence(*shardStoreFence); err != nil {
+				return fmt.Errorf("vibedb: invalid shard store fence: %w", err)
+			}
+		}
+		if err := validateReplicatedCatalog(catalog); err != nil {
+			return fmt.Errorf("vibedb: invalid replicated shard store identity: %w", err)
+		}
 	}
 	for _, check := range [...]error{
 		checkCatalogTableCount(catalog.Tables.len()),
@@ -331,6 +337,13 @@ func validateCatalogSizePreconditions(catalog catalogFile) error {
 }
 
 func addCatalogIdentitySize(catalog catalogFile, s *catalogSizer) error {
+	if codec := currentClusterCodec(); codec != nil {
+		n, err := codec.ExtensionsSizeUpperBound(catalog.catalogHost())
+		if err != nil {
+			return err
+		}
+		return s.add(n)
+	}
 	if ss := catalog.getShardStore(); ss != nil {
 		if err := s.fields(512, string(ss.Distribution), string(ss.Shard)); err != nil {
 			return err

@@ -8,10 +8,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -79,13 +79,13 @@ func (c *NodeCheckpointCoordinator) checkpointHeld(logKey, checkpointIndex uint6
 }
 
 type nodeCheckpointTask struct {
-	apply    *sqldriver.ReplicatedApply
+	apply    *clusterdriver.ReplicatedApply
 	result   chan nodeCheckpointBuildResult
 	queuedAt time.Time
 }
 
 type nodeCheckpointBuildResult struct {
-	preparation *sqldriver.WALBasePreparation
+	preparation *clusterdriver.WALBasePreparation
 	snapshot    *pb.Snapshot
 	err         error
 }
@@ -284,13 +284,13 @@ func (c *NodeCheckpointCoordinator) MaintenanceError() error {
 	return err
 }
 
-func (c *NodeCheckpointCoordinator) capture(apply *sqldriver.ReplicatedApply) (result nodeCheckpointBuildResult) {
+func (c *NodeCheckpointCoordinator) capture(apply *clusterdriver.ReplicatedApply) (result nodeCheckpointBuildResult) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			result = nodeCheckpointBuildResult{err: fmt.Errorf("%w: %v", ErrNodeCheckpointPanic, recovered)}
 		}
 	}()
-	preparation, err := apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{Workspace: c.workspace})
+	preparation, err := apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{Workspace: c.workspace})
 	if err != nil {
 		return nodeCheckpointBuildResult{err: err}
 	}
@@ -452,7 +452,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			return nil
 		}
 		if result.preparation == nil || result.snapshot == nil {
-			runtime.reportNodeCheckpointError(sqldriver.ErrWALBasePreparation)
+			runtime.reportNodeCheckpointError(clusterdriver.ErrWALBasePreparation)
 			driver.resetIdle()
 			return nil
 		}
@@ -482,7 +482,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			return err
 		}
 		if baseIndex == 0 || result.snapshot.GetMetadata() == nil {
-			return sqldriver.ErrWALBasePreparation
+			return clusterdriver.ErrWALBasePreparation
 		}
 		if result.snapshot.GetMetadata().GetIndex() <= baseIndex {
 			driver.resetIdle()

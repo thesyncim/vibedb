@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardcontrol"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const AbsoluteMaxShardActionGrants = 65536
@@ -24,11 +24,11 @@ const AbsoluteMaxShardActionGrants = 65536
 // string-bearing PlanIntent separately; this value contains only what a mux,
 // route adapter, and local runtime need to select one exact group.
 type ShardActionTarget struct {
-	Group                  raftmember.GroupKey                  `json:"group"`
-	Allocation             uint64                               `json:"allocation"`
-	Member                 uint64                               `json:"member"`
-	Authority              sqldriver.ReplicatedAuthorityProfile `json:"authority"`
-	RelationManifestDigest [32]byte                             `json:"relation_manifest_digest"`
+	Group                  raftmember.GroupKey                      `json:"group"`
+	Allocation             uint64                                   `json:"allocation"`
+	Member                 uint64                                   `json:"member"`
+	Authority              clusterdriver.ReplicatedAuthorityProfile `json:"authority"`
+	RelationManifestDigest [32]byte                                 `json:"relation_manifest_digest"`
 }
 
 // ShardActionTargetForServing projects an already-adopted local member and
@@ -40,7 +40,7 @@ func ShardActionTargetForServing(
 ) (ShardActionTarget, error) {
 	result := ShardActionTarget{
 		Group: identity.Group, Allocation: identity.AllocationGeneration, Member: identity.MemberID,
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: command.ActivePolicyGeneration,
 			ProtectionEpoch:        command.ProtectionEpoch, OwnershipEpoch: command.OwnershipEpoch,
 			SchemaGeneration: command.SchemaGeneration, RoutingVersion: command.RoutingVersion,
@@ -113,7 +113,7 @@ func (plan *Plan) remoteActionTarget(observed Observation, action Action) (Shard
 			ShardIncarnation:      [16]byte(binding.ShardIncarnation), GroupID: [16]byte(binding.GroupID),
 		},
 		Allocation: binding.AllocationGeneration, Member: member,
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: binding.ActivePolicyGeneration,
 			ProtectionEpoch:        binding.ProtectionEpoch, OwnershipEpoch: binding.OwnershipEpoch,
 			SchemaGeneration: binding.SchemaGeneration, RoutingVersion: binding.RoutingVersion,

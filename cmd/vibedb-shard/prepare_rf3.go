@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -21,9 +21,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/pkg/rf3spec"
 	protocol "github.com/thesyncim/vibedb/shardcontrol"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -43,32 +43,32 @@ const rf3SplitChildBootstrapData = "vibedb-rf3-split-child-bootstrap"
 // cross-directory publication cannot be requested.
 type prepareRF3Manifest struct {
 	image                 *dbimage.File
-	Root                  string                                    `json:"root"`
-	Distribution          string                                    `json:"distribution"`
-	Shard                 string                                    `json:"shard"`
-	ClusterID             string                                    `json:"cluster_id"`
-	ClusterIncarnation    string                                    `json:"cluster_incarnation"`
-	TopologyRecoveryEpoch uint64                                    `json:"topology_recovery_epoch"`
-	AllocationGeneration  uint64                                    `json:"allocation_generation"`
-	ShardIncarnation      string                                    `json:"shard_incarnation"`
-	GroupID               string                                    `json:"group_id"`
-	MemberID              uint64                                    `json:"member_id"`
-	StoreID               string                                    `json:"store_id"`
-	Table                 string                                    `json:"table"`
-	CreateTable           string                                    `json:"create_table"`
-	SchemaStatements      []string                                  `json:"schema_statements,omitempty"`
-	GlobalIndexes         []sqldriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
-	Authority             prepareRF3Authority                       `json:"authority"`
-	WAL                   prepareRF3WAL                             `json:"wal"`
-	Apply                 prepareRF3Apply                           `json:"apply"`
-	Listeners             rf3ManifestListeners                      `json:"listeners"`
-	TLS                   rf3ManifestTLS                            `json:"tls"`
-	AuthorizationPolicy   string                                    `json:"authorization_policy"`
-	SplitControl          prepareRF3SplitControl                    `json:"split_control"`
-	MigrationBudget       *rf3ManifestMigrationBudget               `json:"migration_budget,omitempty"`
-	DevelopmentOnly       bool                                      `json:"development_only,omitempty"`
-	ReadAuthority         *rf3ManifestReadAuthority                 `json:"read_authority,omitempty"`
-	Members               []prepareRF3Member                        `json:"members"`
+	Root                  string                                        `json:"root"`
+	Distribution          string                                        `json:"distribution"`
+	Shard                 string                                        `json:"shard"`
+	ClusterID             string                                        `json:"cluster_id"`
+	ClusterIncarnation    string                                        `json:"cluster_incarnation"`
+	TopologyRecoveryEpoch uint64                                        `json:"topology_recovery_epoch"`
+	AllocationGeneration  uint64                                        `json:"allocation_generation"`
+	ShardIncarnation      string                                        `json:"shard_incarnation"`
+	GroupID               string                                        `json:"group_id"`
+	MemberID              uint64                                        `json:"member_id"`
+	StoreID               string                                        `json:"store_id"`
+	Table                 string                                        `json:"table"`
+	CreateTable           string                                        `json:"create_table"`
+	SchemaStatements      []string                                      `json:"schema_statements,omitempty"`
+	GlobalIndexes         []clusterdriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
+	Authority             prepareRF3Authority                           `json:"authority"`
+	WAL                   prepareRF3WAL                                 `json:"wal"`
+	Apply                 prepareRF3Apply                               `json:"apply"`
+	Listeners             rf3ManifestListeners                          `json:"listeners"`
+	TLS                   rf3ManifestTLS                                `json:"tls"`
+	AuthorizationPolicy   string                                        `json:"authorization_policy"`
+	SplitControl          prepareRF3SplitControl                        `json:"split_control"`
+	MigrationBudget       *rf3ManifestMigrationBudget                   `json:"migration_budget,omitempty"`
+	DevelopmentOnly       bool                                          `json:"development_only,omitempty"`
+	ReadAuthority         *rf3ManifestReadAuthority                     `json:"read_authority,omitempty"`
+	Members               []prepareRF3Member                            `json:"members"`
 	// TargetMember is local adapter state for learner reservation. It is never
 	// serialized into a controller payload or a serving manifest.
 	TargetMember *prepareRF3Member `json:"-"`
@@ -146,18 +146,18 @@ type persistedRF3SplitControl struct {
 }
 
 type persistedRF3SplitChildRegistry struct {
-	Root                 string                                    `json:"root"`
-	MaxOperations        int                                       `json:"max_operations"`
-	StageCheckpointBytes uint64                                    `json:"stage_checkpoint_bytes"`
-	Table                string                                    `json:"table"`
-	CreateTable          string                                    `json:"create_table"`
-	SchemaStatements     []string                                  `json:"schema_statements,omitempty"`
-	GlobalIndexes        []sqldriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
-	WAL                  persistedRF3SplitChildWAL                 `json:"wal"`
-	Apply                persistedRF3SplitChildApply               `json:"apply"`
-	StaticBootstrapPath  string                                    `json:"static_bootstrap_path"`
-	ReplicaSetVersion    uint64                                    `json:"replica_set_version"`
-	Members              []persistedRF3Member                      `json:"members"`
+	Root                 string                                        `json:"root"`
+	MaxOperations        int                                           `json:"max_operations"`
+	StageCheckpointBytes uint64                                        `json:"stage_checkpoint_bytes"`
+	Table                string                                        `json:"table"`
+	CreateTable          string                                        `json:"create_table"`
+	SchemaStatements     []string                                      `json:"schema_statements,omitempty"`
+	GlobalIndexes        []clusterdriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
+	WAL                  persistedRF3SplitChildWAL                     `json:"wal"`
+	Apply                persistedRF3SplitChildApply                   `json:"apply"`
+	StaticBootstrapPath  string                                        `json:"static_bootstrap_path"`
+	ReplicaSetVersion    uint64                                        `json:"replica_set_version"`
+	Members              []persistedRF3Member                          `json:"members"`
 }
 
 type persistedRF3SplitChildApply struct {
@@ -330,7 +330,7 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 		wal, err = raftstore.Create(walPath, identity, key, raftstore.Bootstrap{TopologyRecoveryEpoch: input.TopologyRecoveryEpoch, Snapshot: bootstrap}, options)
 		log = wal
 	} else if nodeGroup != nil {
-		var actual, expected sqldriver.ReplicatedShardStoreBinding
+		var actual, expected clusterdriver.ReplicatedShardStoreBinding
 		actual, err = raftmember.BindingFromNodeGroup(nodeGroup, authority)
 		if err == nil {
 			expected, err = raftmember.BindingForNewWAL(identity, input.TopologyRecoveryEpoch, authority)
@@ -345,7 +345,7 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 	if err != nil {
 		return err
 	}
-	database, err := sqldriver.InitializeShardStore(sqlPath, sqldriver.ShardStoreBinding{Distribution: distribution.DistributionName(input.Distribution), Shard: distribution.ShardID(input.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(input.AllocationGeneration)})
+	database, err := clusterdriver.InitializeShardStore(sqlPath, clusterdriver.ShardStoreBinding{Distribution: distribution.DistributionName(input.Distribution), Shard: distribution.ShardID(input.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(input.AllocationGeneration)})
 	if err != nil {
 		return errors.Join(err, wal.Close())
 	}
@@ -375,8 +375,8 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 	if err != nil {
 		return closeBase(err)
 	}
-	var baseIdentity sqldriver.ReplicatedShardStoreIdentity
-	var binding sqldriver.ReplicatedShardStoreBinding
+	var baseIdentity clusterdriver.ReplicatedShardStoreIdentity
+	var binding clusterdriver.ReplicatedShardStoreBinding
 	if nodeGroup != nil {
 		binding, err = raftmember.BindingFromNodeGroup(nodeGroup, authority)
 	} else if pendingNode {
@@ -396,11 +396,11 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 	if err != nil {
 		return closeBase(err)
 	}
-	if err = sqldriver.ValidateReplicatedChildSchema(baseIdentity, input.CreateTable, input.SchemaStatements, input.GlobalIndexes); err != nil {
+	if err = clusterdriver.ValidateReplicatedChildSchema(baseIdentity, input.CreateTable, input.SchemaStatements, input.GlobalIndexes); err != nil {
 		return closeBase(err)
 	}
-	var applyHandle *sqldriver.ReplicatedApply
-	var applyIdentity sqldriver.ReplicatedApplyIdentity
+	var applyHandle *clusterdriver.ReplicatedApply
+	var applyIdentity clusterdriver.ReplicatedApplyIdentity
 	if input.image != nil {
 		if !pendingNode || nodeGroup != nil {
 			return closeBase(errPrepareRF3)
@@ -413,7 +413,7 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 		if err = errors.Join(os.Remove(dst), os.Remove(dst+".rjournal")); err != nil {
 			return errors.Join(err, wal.Close())
 		}
-		database, applyHandle, applyIdentity, err = sqldriver.BootstrapImage(sqlPath, baseIdentity, bootstrap, apply, *input.image)
+		database, applyHandle, applyIdentity, err = clusterdriver.BootstrapImage(sqlPath, baseIdentity, bootstrap, apply, *input.image)
 		if err != nil {
 			return errors.Join(err, wal.Close())
 		}
@@ -609,9 +609,9 @@ func validateRF3SplitChildBootstrap(
 	return nil
 }
 
-func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID, raftstore.Options, sqldriver.ReplicatedApplyOptions, []byte, error) {
-	bad := func() (raftstore.Identity, sqldriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID, raftstore.Options, sqldriver.ReplicatedApplyOptions, []byte, error) {
-		return raftstore.Identity{}, sqldriver.ReplicatedAuthorityProfile{}, [3]rafttransport.NodeID{}, raftstore.Options{}, sqldriver.ReplicatedApplyOptions{}, nil, errPrepareRF3
+func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, clusterdriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID, raftstore.Options, clusterdriver.ReplicatedApplyOptions, []byte, error) {
+	bad := func() (raftstore.Identity, clusterdriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID, raftstore.Options, clusterdriver.ReplicatedApplyOptions, []byte, error) {
+		return raftstore.Identity{}, clusterdriver.ReplicatedAuthorityProfile{}, [3]rafttransport.NodeID{}, raftstore.Options{}, clusterdriver.ReplicatedApplyOptions{}, nil, errPrepareRF3
 	}
 	if !filepath.IsAbs(input.Root) || filepath.Clean(input.Root) != input.Root || input.Root == string(filepath.Separator) || input.Distribution == "" || input.Shard == "" || input.MemberID == 0 || input.AllocationGeneration == 0 || input.TopologyRecoveryEpoch == 0 || input.Table == "" || input.CreateTable == "" || len(input.Apply.ShardKeys) == 0 {
 		return bad()
@@ -619,7 +619,7 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 	if input.MigrationBudget != nil && input.MigrationBudget.config().Validate() != nil {
 		return bad()
 	}
-	if sqldriver.ValidateReplicatedChildSchemaDefinition(input.Table, input.Apply.ShardKeys,
+	if clusterdriver.ValidateReplicatedChildSchemaDefinition(input.Table, input.Apply.ShardKeys,
 		input.CreateTable, input.SchemaStatements, input.GlobalIndexes) != nil {
 		return bad()
 	}
@@ -633,7 +633,7 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 		return bad()
 	}
 	id.Distribution, id.Shard, id.AllocationGeneration, id.MemberID = input.Distribution, input.Shard, input.AllocationGeneration, input.MemberID
-	a := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: input.Authority.ActivePolicyGeneration, ProtectionEpoch: input.Authority.ProtectionEpoch, OwnershipEpoch: input.Authority.OwnershipEpoch, SchemaGeneration: input.Authority.SchemaGeneration, RoutingVersion: input.Authority.RoutingVersion, RouteGeneration: input.Authority.RouteGeneration}
+	a := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: input.Authority.ActivePolicyGeneration, ProtectionEpoch: input.Authority.ProtectionEpoch, OwnershipEpoch: input.Authority.OwnershipEpoch, SchemaGeneration: input.Authority.SchemaGeneration, RoutingVersion: input.Authority.RoutingVersion, RouteGeneration: input.Authority.RouteGeneration}
 	if a.ActivePolicyGeneration == 0 || a.ProtectionEpoch == 0 || a.OwnershipEpoch == 0 || a.SchemaGeneration == 0 || a.RoutingVersion == 0 || a.RouteGeneration == 0 {
 		return bad()
 	}
@@ -733,16 +733,16 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 	return id, a, nodes, o, ap, material, nil
 }
 
-func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOptions, error) {
-	result := sqldriver.ReplicatedApplyOptions{
+func prepareRF3ApplyOptions(input prepareRF3Apply) (clusterdriver.ReplicatedApplyOptions, error) {
+	result := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: input.MaxSessions, RetryWindow: input.RetryWindow,
 		WALBacked: true,
 		TxnLimits: durable.TxnLimits{
 			MaxTables: input.MaxTables, MaxDocuments: input.MaxDocuments,
 			MaxBytes: input.MaxBytes,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: append([]string(nil), input.ShardKeys...),
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: append([]string(nil), input.ShardKeys...),
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -765,7 +765,7 @@ func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOpt
 			result.RequestLedgerRangeIdentity[:], false) ||
 		(result.RequestLedgerRangeEnd != ([32]byte{}) &&
 			bytes.Compare(result.RequestLedgerRangeStart[:], result.RequestLedgerRangeEnd[:]) >= 0) {
-		return sqldriver.ReplicatedApplyOptions{}, errPrepareRF3
+		return clusterdriver.ReplicatedApplyOptions{}, errPrepareRF3
 	}
 	result.RequestLedgerCapacityBytes = input.RequestLedgerCapacityBytes
 	result.RequestLedgerCleanupReserveBytes = input.RequestLedgerCleanupReserveBytes
@@ -785,7 +785,7 @@ func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.N
 		RequestLedgerRangeStart:          input.Apply.RequestLedgerRangeStart,
 		RequestLedgerRangeEnd:            input.Apply.RequestLedgerRangeEnd,
 		RequestLedgerRangeIdentity:       input.Apply.RequestLedgerRangeIdentity,
-		Format:                           sqldriver.ReplicatedPlacementProfileFormat,
+		Format:                           clusterdriver.ReplicatedPlacementProfileFormat,
 		ShardKeys:                        append([]string(nil), input.Apply.ShardKeys...),
 		TupleVersion:                     uint32(distribution.CurrentTupleVersion),
 		MapperVersion:                    uint32(distribution.NativeMapperVersion),

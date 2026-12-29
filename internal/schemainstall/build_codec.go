@@ -9,10 +9,10 @@ import (
 	"errors"
 	"io"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -20,7 +20,7 @@ const (
 	buildRequestBytes          = 208
 	buildResponseBytes         = 56
 	maxBuildReceiptBytes       = 32 << 20
-	maxBuildResumeReceiptBytes = maxBuildReceiptBytes + sqldriver.ReplicatedChildSchemaMaxBytes + buildRequestBytes + 24
+	maxBuildResumeReceiptBytes = maxBuildReceiptBytes + clusterdriver.ReplicatedChildSchemaMaxBytes + buildRequestBytes + 24
 )
 
 var buildRequestMagic = [8]byte{'V', 'B', 'S', 'B', 'R', 'E', 'Q', 1}
@@ -75,7 +75,7 @@ func validBuildRequest(r BuildRequest) bool {
 		r.Group.ShardIncarnation != ([16]byte{}) && r.Group.GroupID != ([16]byte{}) &&
 		r.AllocationGeneration != 0 && r.FromSchemaGeneration != 0 && r.FromSchemaGeneration != ^uint64(0) &&
 		r.FromRelationManifestDigest != (replication.Digest{}) && (r.Shadow || r.SourceApplied != 0) &&
-		r.SQLBytes > 0 && r.SQLBytes <= sqldriver.ReplicatedChildSchemaMaxBytes && r.SQLDigest != ([32]byte{})
+		r.SQLBytes > 0 && r.SQLBytes <= clusterdriver.ReplicatedChildSchemaMaxBytes && r.SQLDigest != ([32]byte{})
 }
 
 func AppendBuildRequest(dst []byte, r BuildRequest) ([]byte, error) {
@@ -152,8 +152,8 @@ func ReadBuildRequest(reader io.Reader) (BuildRequest, error) {
 	return r, nil
 }
 
-func appendBuildReceipt(target sqldriver.ReplicatedSchemaDDLTarget, request BuildRequest) ([]byte, error) {
-	if err := sqldriver.ValidateReplicatedSchemaDDLTarget(target, request.SourceApplied, request.FromSchemaGeneration); err != nil {
+func appendBuildReceipt(target clusterdriver.ReplicatedSchemaDDLTarget, request BuildRequest) ([]byte, error) {
+	if err := clusterdriver.ValidateReplicatedSchemaDDLTarget(target, request.SourceApplied, request.FromSchemaGeneration); err != nil {
 		return nil, errors.Join(ErrInvalid, err)
 	}
 	raw, err := vibejson.Marshal(&target)
@@ -184,8 +184,8 @@ func readBuildResponseHeader(reader io.Reader, request BuildRequest) (uint64, er
 	return n, nil
 }
 
-func readBuildResponse(reader io.Reader, request BuildRequest) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-	var target sqldriver.ReplicatedSchemaDDLTarget
+func readBuildResponse(reader io.Reader, request BuildRequest) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	n, err := readBuildResponseHeader(reader, request)
 	if err != nil {
 		return target, err
@@ -198,17 +198,17 @@ func readBuildResponse(reader io.Reader, request BuildRequest) (sqldriver.Replic
 		return target, err
 	}
 	if err := vibejson.Unmarshal(body, &target); err != nil {
-		return sqldriver.ReplicatedSchemaDDLTarget{}, errors.Join(ErrInvalid, err)
+		return clusterdriver.ReplicatedSchemaDDLTarget{}, errors.Join(ErrInvalid, err)
 	}
 	canonical, err := appendBuildReceipt(target, request)
 	if err != nil || !bytes.Equal(body, canonical) {
-		return sqldriver.ReplicatedSchemaDDLTarget{}, errors.Join(ErrInvalid, err)
+		return clusterdriver.ReplicatedSchemaDDLTarget{}, errors.Join(ErrInvalid, err)
 	}
 	return target, nil
 }
 
 func appendBuildResumeReceipt(dst []byte, request BuildRequest, sql string,
-	target sqldriver.ReplicatedSchemaDDLTarget, active bool,
+	target clusterdriver.ReplicatedSchemaDDLTarget, active bool,
 ) ([]byte, error) {
 	if request.Resume || request.Shadow || !validBuildRequest(request) || uint64(len(sql)) != request.SQLBytes ||
 		sha256.Sum256([]byte(sql)) != request.SQLDigest {
@@ -235,10 +235,10 @@ func appendBuildResumeReceipt(dst []byte, request BuildRequest, sql string,
 }
 
 func readBuildResumeResponse(reader io.Reader, lookup BuildRequest) (BuildRequest, string,
-	sqldriver.ReplicatedSchemaDDLTarget, bool, error,
+	clusterdriver.ReplicatedSchemaDDLTarget, bool, error,
 ) {
 	var request BuildRequest
-	var target sqldriver.ReplicatedSchemaDDLTarget
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	n, err := readBuildResponseHeader(reader, lookup)
 	if err != nil || n <= buildRequestBytes+24 || n > maxBuildResumeReceiptBytes {
 		return request, "", target, false, errors.Join(err, ErrInvalid)
@@ -265,15 +265,15 @@ func readBuildResumeResponse(reader io.Reader, lookup BuildRequest) (BuildReques
 		return BuildRequest{}, "", target, false, ErrInvalid
 	}
 	if err = vibejson.Unmarshal(body[sqlEnd:], &target); err != nil {
-		return BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, err
+		return BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false, err
 	}
 	targetCanonical, err := appendBuildReceipt(target, request)
 	if err != nil || !bytes.Equal(targetCanonical, body[sqlEnd:]) {
-		return BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, errors.Join(err, ErrInvalid)
+		return BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false, errors.Join(err, ErrInvalid)
 	}
 	canonical, err := appendBuildResumeReceipt(nil, request, sql, target, active)
 	if err != nil || !bytes.Equal(canonical, body) {
-		return BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, errors.Join(err, ErrInvalid)
+		return BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false, errors.Join(err, ErrInvalid)
 	}
 	return request, sql, target, active, nil
 }

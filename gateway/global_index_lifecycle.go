@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -818,7 +819,7 @@ func isUniqueIndexViolationError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, sqldriver.ErrUniqueConstraint) || errors.Is(err, sqldriver.ErrGlobalIndexUniqueConflict) {
+	if errors.Is(err, sqldriver.ErrUniqueConstraint) || errors.Is(err, clusterdriver.ErrGlobalIndexUniqueConflict) {
 		return true
 	}
 	var refusal *ReplicatedDataRefusalError

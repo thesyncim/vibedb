@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -222,7 +223,7 @@ func TestLiveRF3ClusterWideColumnarPartitionDDLAndFailover(t *testing.T) {
 		}
 
 		// Build + replay + finalize shadow targets in parallel across all 3 replicas.
-		var targets [3]sqldriver.ReplicatedSchemaDDLTarget
+		var targets [3]clusterdriver.ReplicatedSchemaDDLTarget
 		var shadowErrs [3]error
 		var wg sync.WaitGroup
 		for m := 0; m < 3; m++ {
@@ -283,8 +284,8 @@ func TestLiveRF3ClusterWideColumnarPartitionDDLAndFailover(t *testing.T) {
 		coordTarget := sha256.Sum256([]byte(fmt.Sprintf("coord-dst-%d", nextSnap.Generation())))
 		coordSeq := nextSnap.Generation()
 
-		var verified [3]*sqldriver.VerifiedReplicatedSchemaTarget
-		var proofs [3]sqldriver.ReplicatedSchemaTargetProof
+		var verified [3]*clusterdriver.VerifiedReplicatedSchemaTarget
+		var proofs [3]clusterdriver.ReplicatedSchemaTargetProof
 		for m := 0; m < 3; m++ {
 			rep := logsGroup.replicas[m]
 			v, preErr := rep.apply.PreflightReplicatedSchemaTarget(ctx, targets[m].Catalog, targetApplied)
@@ -321,7 +322,7 @@ func TestLiveRF3ClusterWideColumnarPartitionDDLAndFailover(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CAS %q: %v", sqlText, err)
 		}
-		committedCmd, err := leaderRep.apply.AppendReplicatedSchemaTransition(nil, proofs[leaderIdx], sqldriver.ReplicatedSchemaTransitionAuthority{
+		committedCmd, err := leaderRep.apply.AppendReplicatedSchemaTransition(nil, proofs[leaderIdx], clusterdriver.ReplicatedSchemaTransitionAuthority{
 			RequestDigest:        op,
 			AuthorizationDigest:  authDigest,
 			CatalogCASDigest:     cas,
@@ -391,7 +392,7 @@ func TestLiveRF3ClusterWideColumnarPartitionDDLAndFailover(t *testing.T) {
 				committedIndex := rep.apply.Applied()
 				aliasCmd, aliasErr := rep.apply.AppendReplicatedSchemaTransitionAlias(
 					nil, proofs[m],
-					sqldriver.ReplicatedSchemaTransitionAuthority{
+					clusterdriver.ReplicatedSchemaTransitionAuthority{
 						RequestDigest:        op,
 						AuthorizationDigest:  authDigest,
 						CoordinationSequence: coordSeq,
@@ -425,15 +426,15 @@ func TestLiveRF3ClusterWideColumnarPartitionDDLAndFailover(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			targetBase, targetApply, ok, actErr := sqldriver.PublishedReplicatedSchemaActivationIdentity(rep.vdbPath)
+			targetBase, targetApply, ok, actErr := clusterdriver.PublishedReplicatedSchemaActivationIdentity(rep.vdbPath)
 			if actErr != nil || !ok {
 				t.Fatalf("PublishedReplicatedSchemaActivationIdentity %q m%d: ok=%t err=%v", sqlText, m+1, ok, actErr)
 			}
-			var openOpts []sqldriver.ReplicatedOpenOptions
+			var openOpts []clusterdriver.ReplicatedOpenOptions
 			if m != leaderIdx {
-				openOpts = []sqldriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(committedCmd)}}
+				openOpts = []clusterdriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(committedCmd)}}
 			}
-			nextDB, openErr := sqldriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, targetBase, targetApply, openOpts...)
+			nextDB, openErr := clusterdriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, targetBase, targetApply, openOpts...)
 			if openErr != nil {
 				t.Fatalf("OpenReplicatedShardStoreWithApply %q m%d: %v", sqlText, m+1, openErr)
 			}
@@ -452,7 +453,7 @@ func TestLiveRF3ClusterWideColumnarPartitionDDLAndFailover(t *testing.T) {
 				_ = nextDB.Close()
 				t.Fatalf("InstallSchemaGeneration %q m%d: %v", sqlText, m+1, instErr)
 			}
-			if _, dErr := sqldriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, localCmd); dErr != nil {
+			if _, dErr := clusterdriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, localCmd); dErr != nil {
 				t.Fatalf("DrainPublishedReplicatedSchemaSource %q m%d: %v", sqlText, m+1, dErr)
 			}
 			for {

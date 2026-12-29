@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 )
 
 var gatewaySchemaDDLOperationDomain = []byte("vibedb/gateway/pgwire-schema-ddl-operation/2\x00")
@@ -44,13 +44,13 @@ type gatewaySchemaDDLRuntime struct {
 
 type gatewaySchemaDDLBuilder interface {
 	Build(context.Context, rafttransport.NodeID, schemainstall.BuildRequest, string) (
-		sqldriver.ReplicatedSchemaDDLTarget, error,
+		clusterdriver.ReplicatedSchemaDDLTarget, error,
 	)
 }
 
 type gatewaySchemaDDLBuildResumer interface {
 	ResumeBuild(context.Context, rafttransport.NodeID, [32]byte, raftmember.GroupKey) (
-		schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error,
+		schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error,
 	)
 }
 
@@ -136,8 +136,8 @@ func (r *gatewaySchemaDDLRuntime) readRouteGate(
 // RPC, so successful DDL and every query retain their existing cost.
 func (r *gatewaySchemaDDLRuntime) buildOrResume(ctx context.Context,
 	node rafttransport.NodeID, request schemainstall.BuildRequest, sql string,
-) (schemainstall.BuildRequest, sqldriver.ReplicatedSchemaDDLTarget, error) {
-	var target sqldriver.ReplicatedSchemaDDLTarget
+) (schemainstall.BuildRequest, clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	if r == nil || r.builder == nil || r.resumer == nil {
 		return schemainstall.BuildRequest{}, target, gateway.ErrSchemaRollout
 	}
@@ -167,9 +167,9 @@ func (r *gatewaySchemaDDLRuntime) buildOrResume(ctx context.Context,
 
 func (r *gatewaySchemaDDLRuntime) resumeBuild(ctx context.Context, node rafttransport.NodeID,
 	operation [32]byte, group raftmember.GroupKey,
-) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
+) (schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error) {
 	if r == nil {
-		return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, gateway.ErrSchemaRollout
+		return schemainstall.BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false, gateway.ErrSchemaRollout
 	}
 	if r.resumer != nil {
 		return r.resumer.ResumeBuild(ctx, node, operation, group)
@@ -177,7 +177,7 @@ func (r *gatewaySchemaDDLRuntime) resumeBuild(ctx context.Context, node rafttran
 	if r.client != nil {
 		return r.client.ResumeBuild(ctx, node, operation, group)
 	}
-	return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, gateway.ErrSchemaRollout
+	return schemainstall.BuildRequest{}, "", clusterdriver.ReplicatedSchemaDDLTarget{}, false, gateway.ErrSchemaRollout
 }
 
 func (r *gatewaySchemaDDLRuntime) buildShadow(ctx context.Context, node rafttransport.NodeID,

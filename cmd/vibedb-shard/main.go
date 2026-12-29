@@ -48,12 +48,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/pageio"
 	"github.com/thesyncim/vibekit/processprofile"
 	"github.com/thesyncim/vibekit/runtimeopt"
@@ -135,12 +135,12 @@ func runInit(args []string) int {
 		usage()
 		return 2
 	}
-	binding := sqldriver.ShardStoreBinding{
+	binding := clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(*distName),
 		Shard:                distribution.ShardID(*shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(*allocation),
 	}
-	db, err := sqldriver.InitializeShardStore(*store, binding)
+	db, err := clusterdriver.InitializeShardStore(*store, binding)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error initialize store=%q: %v\n", *store, err)
 		return 1
@@ -246,12 +246,12 @@ func runServe(args []string) int {
 		}
 	}
 
-	binding := sqldriver.ShardStoreBinding{
+	binding := clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(*distName),
 		Shard:                distribution.ShardID(*shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(*allocation),
 	}
-	db, err := sqldriver.OpenShardStore(*store, binding)
+	db, err := clusterdriver.OpenShardStore(*store, binding)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error open store=%q: %v\n", *store, err)
 		return 1

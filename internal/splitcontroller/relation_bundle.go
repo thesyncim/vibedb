@@ -4,10 +4,10 @@ import (
 	"crypto/sha256"
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // RecipeRelationCount reports how many dense relations the plan's split recipe
@@ -44,7 +44,7 @@ func (p *Plan) IndexRelations() []replication.RelationID {
 }
 
 func sameSplitRelationPlacement(
-	left, right []sqldriver.ReplicatedShardRelationIdentity,
+	left, right []clusterdriver.ReplicatedShardRelationIdentity,
 ) bool {
 	if len(left) != len(right) {
 		return false
@@ -66,10 +66,10 @@ func sameSplitRelationPlacement(
 // bindIndexRelations validates the dense base-plus-index layout. The
 // template belongs to an immutable child target, so the plan can retain its
 // index suffix without cloning the table and storage identities again.
-func (p *Plan) bindIndexRelations(template []sqldriver.ReplicatedShardRelationIdentity) error {
+func (p *Plan) bindIndexRelations(template []clusterdriver.ReplicatedShardRelationIdentity) error {
 	hasIndex := false
 	for i := range template {
-		if template[i].Kind == sqldriver.ReplicatedShardRelationGlobalIndex {
+		if template[i].Kind == clusterdriver.ReplicatedShardRelationGlobalIndex {
 			hasIndex = true
 			break
 		}
@@ -96,7 +96,7 @@ func (p *Plan) bindIndexRelations(template []sqldriver.ReplicatedShardRelationId
 		}
 		if relation.IndexID == 0 || relation.Incarnation == 0 ||
 			relation.LocatorCount == 0 || relation.LocatorCount > 8 ||
-			relation.KeyEncoding != sqldriver.ReplicatedRelationKeyCanonicalTuple ||
+			relation.KeyEncoding != clusterdriver.ReplicatedRelationKeyCanonicalTuple ||
 			relation.KeyArity == 0 || relation.KeyArity > distribution.KeyspaceWidth ||
 			relation.TupleVersion != distribution.CurrentTupleVersion ||
 			relation.MapperVersion != distribution.NativeMapperVersion ||
@@ -117,7 +117,7 @@ func (p *Plan) bindIndexRelations(template []sqldriver.ReplicatedShardRelationId
 // relation is refused before admission: source capture, child artifacts, tail
 // translation, and retained pruning would otherwise omit every index row.
 func (p *Plan) bindRelationBundle(
-	template []sqldriver.ReplicatedShardRelationIdentity,
+	template []clusterdriver.ReplicatedShardRelationIdentity,
 ) error {
 	if p == nil || p.partitioner == nil {
 		return ErrInvalidPlan
@@ -141,7 +141,7 @@ func (p *Plan) bindRelationBundle(
 		return nil
 	}
 	if authority != nil {
-		relations, err := sqldriver.ReplicatedSplitRelationProfiles(authority.Schema.SQL)
+		relations, err := clusterdriver.ReplicatedSplitRelationProfiles(authority.Schema.SQL)
 		if err != nil {
 			return errors.Join(ErrInvalidPlan, err)
 		}

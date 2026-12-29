@@ -3,8 +3,8 @@ package raftmember
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // OpenBoundSQLWithApplyForSchemaSourceTransition opens only an authenticated
@@ -13,12 +13,12 @@ import (
 // local binding and immutable bootstrap checks.
 func OpenBoundSQLWithApplyForSchemaSourceTransition(
 	path string, wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	command []byte,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if wal == nil {
 		return nil, nil, ErrWALUnavailable
 	}
@@ -29,8 +29,8 @@ func OpenBoundSQLWithApplyForSchemaSourceTransition(
 		return nil, nil, err
 	}
 	return openBoundSQLWithApply(path, wal, authority, expectedSQL, expectedApply,
-		func(path string, base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity, options ...sqldriver.ReplicatedOpenOptions) (*sqldriver.Database, error) {
-			return sqldriver.OpenReplicatedShardStoreWithSchemaSourceTransition(path, base, apply, command, options...)
+		func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, options ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error) {
+			return clusterdriver.OpenReplicatedShardStoreWithSchemaSourceTransition(path, base, apply, command, options...)
 		}, opening...)
 }
 
@@ -40,16 +40,16 @@ func OpenBoundSQLWithApplyForSchemaSourceTransition(
 // transition entry from this GroupView before requesting catalog settlement.
 func OpenBoundNodeSQLWithApplyForSchemaSourceTransition(
 	path string, group *raftstore.GroupView,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
 	command []byte,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	return openBoundNodeSQLWithApply(
 		path, group, authority, expectedSQL, expectedApply,
-		func(path string, base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity, options ...sqldriver.ReplicatedOpenOptions) (*sqldriver.Database, error) {
-			return sqldriver.OpenReplicatedShardStoreWithSchemaSourceTransition(path, base, apply, command, options...)
+		func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, options ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error) {
+			return clusterdriver.OpenReplicatedShardStoreWithSchemaSourceTransition(path, base, apply, command, options...)
 		}, opening...,
 	)
 }

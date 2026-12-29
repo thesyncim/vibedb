@@ -14,11 +14,11 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/splitartifact"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // This is a materialized inventory of certified live groups, not an operation
@@ -50,7 +50,7 @@ type rf3AdoptedGroupInventory struct {
 
 type rf3AdoptedRuntime struct {
 	identity raftmember.RuntimeIdentity
-	apply    *sqldriver.ReplicatedApply
+	apply    *clusterdriver.ReplicatedApply
 	// log and entry are retained only for a runtime checkpointed by
 	// CheckpointChildAdoption: the exact recovery log adopted into the
 	// runtime and the durable entry that certifies it. Registration derives

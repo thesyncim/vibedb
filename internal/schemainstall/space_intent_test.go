@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/resourceguard"
 )
 
@@ -127,8 +127,8 @@ type shadowDiscardBuilder struct {
 	discarded bool
 }
 
-func (b *shadowDiscardBuilder) BuildSchema(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-	return sqldriver.ReplicatedSchemaDDLTarget{}, ErrInvalid
+func (b *shadowDiscardBuilder) BuildSchema(context.Context, BuildRequest, string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	return clusterdriver.ReplicatedSchemaDDLTarget{}, ErrInvalid
 }
 
 func (b *shadowDiscardBuilder) BuildSchemaShadow(ctx context.Context, r BuildRequest, sql string) (bool, error) {

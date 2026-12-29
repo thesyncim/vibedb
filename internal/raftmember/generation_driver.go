@@ -6,10 +6,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 var (
@@ -83,7 +83,7 @@ type walGenerationAuthority struct {
 }
 
 type walGenerationBuildResult struct {
-	preparation *sqldriver.WALBasePreparation
+	preparation *clusterdriver.WALBasePreparation
 	builder     *raftstore.GenerationBuilder
 	checkpoint  uint64
 	err         error
@@ -426,8 +426,8 @@ func (runtime *Runtime) dispatchWALGenerationBuild(driver *walGenerationDriver) 
 
 // walGenerationCapture is the worker's capture step; tests wrap it.
 var walGenerationCapture = func(
-	apply *sqldriver.ReplicatedApply, options sqldriver.WALBaseCaptureOptions,
-) (*sqldriver.WALBasePreparation, error) {
+	apply *clusterdriver.ReplicatedApply, options clusterdriver.WALBaseCaptureOptions,
+) (*clusterdriver.WALBasePreparation, error) {
 	return apply.CaptureWALBase(options)
 }
 
@@ -438,7 +438,7 @@ func walMaintenancePanic(recovered any) error {
 func runWALGenerationBuild(
 	driver *walGenerationDriver,
 	wal *raftstore.Store,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	key raftstore.Key,
 	workspace []byte,
 	sealed func(),
@@ -455,7 +455,7 @@ func runWALGenerationBuild(
 	if err != nil {
 		return walGenerationBuildResult{err: err}
 	}
-	preparation, err := walGenerationCapture(apply, sqldriver.WALBaseCaptureOptions{
+	preparation, err := walGenerationCapture(apply, clusterdriver.WALBaseCaptureOptions{
 		Workspace: workspace, Sealed: sealed,
 	})
 	if err != nil {
@@ -581,7 +581,7 @@ func (runtime *Runtime) openWALSettlementWindow() error {
 // an already durable selection.
 func (runtime *Runtime) dispatchWALGenerationSettle(
 	driver *walGenerationDriver,
-	preparation *sqldriver.WALBasePreparation,
+	preparation *clusterdriver.WALBasePreparation,
 	builder *raftstore.GenerationBuilder,
 	commitOnly bool,
 ) error {
@@ -609,7 +609,7 @@ func (runtime *Runtime) dispatchWALGenerationSettle(
 }
 
 func (runtime *Runtime) settleWALGeneration(
-	preparation *sqldriver.WALBasePreparation,
+	preparation *clusterdriver.WALBasePreparation,
 	builder *raftstore.GenerationBuilder,
 	commitOnly bool,
 ) walGenerationSettleResult {
@@ -624,7 +624,7 @@ var walGenerationSettleHook func() error
 // walGenerationSettler is the SQL settler handed to the WAL store.
 
 type walGenerationSettler struct {
-	apply *sqldriver.ReplicatedApply
+	apply *clusterdriver.ReplicatedApply
 }
 
 func (s walGenerationSettler) SettleGenerationActivation(activation raftstore.GenerationActivation) error {
@@ -643,11 +643,11 @@ func (s walGenerationSettler) CompleteGenerationActivation(completion raftstore.
 // walGenerationSettleStep binds the publish/adopt/settle sequence to the
 // handles captured now, so a worker never reads Runtime fields.
 func (runtime *Runtime) walGenerationSettleStep() func(
-	*sqldriver.WALBasePreparation, *raftstore.GenerationBuilder, bool,
+	*clusterdriver.WALBasePreparation, *raftstore.GenerationBuilder, bool,
 ) walGenerationSettleResult {
 	wal, apply := runtime.wal, runtime.apply
 	return func(
-		preparation *sqldriver.WALBasePreparation,
+		preparation *clusterdriver.WALBasePreparation,
 		builder *raftstore.GenerationBuilder,
 		commitOnly bool,
 	) (result walGenerationSettleResult) {
@@ -779,11 +779,11 @@ func (runtime *Runtime) stopWALGeneration() {
 func OpenBoundSQLWithApplyRecoveringGeneration(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if wal == nil {
 		return nil, nil, ErrWALUnavailable
 	}

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -27,8 +27,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -350,7 +350,7 @@ func bootRF3ShardGroup(
 		MaxEntries:     16384,
 		MaxLiveBytes:   raftstore.DefaultMaxLiveBytes,
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5,
 		ProtectionEpoch:        7,
 		OwnershipEpoch:         11,
@@ -360,8 +360,8 @@ func bootRF3ShardGroup(
 	}
 
 	var runtimes [3]*raftmember.Runtime
-	var reads [3]*sqldriver.ReplicatedApply
-	var bases [3]sqldriver.ReplicatedShardStoreIdentity
+	var reads [3]*clusterdriver.ReplicatedApply
+	var bases [3]clusterdriver.ReplicatedShardStoreIdentity
 	for member := 0; member < 3; member++ {
 		memberID := uint64(member + 1)
 		identity := raftstore.Identity{
@@ -390,13 +390,13 @@ func bootRF3ShardGroup(
 			WAL:         walOpts,
 			Bootstrap:   rf3testfixture.InitialBootstrap([]uint64{1, 2, 3}),
 			Authority:   authority,
-			Apply: sqldriver.ReplicatedApplyOptions{
+			Apply: clusterdriver.ReplicatedApplyOptions{
 				MaxSessions: 32,
 				RetryWindow: 8,
 				WALBacked:   true,
 				TxnLimits:   durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 64 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{
-					Format:        sqldriver.ReplicatedPlacementProfileFormat,
+				Placement: clusterdriver.ReplicatedPlacementProfile{
+					Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 					ShardKeys:     []string{"/id"},
 					TupleVersion:  distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion,

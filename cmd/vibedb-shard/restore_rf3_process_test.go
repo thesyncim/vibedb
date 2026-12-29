@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/buildgate"
@@ -35,7 +36,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -252,7 +252,7 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 	fixtures := [2]*rf3FaultFixture{}
 	for ordinal := range fixtures {
 		fixture := &rf3FaultFixture{root: root, group: rf3CommandGroup(), nodes: rf3CommandNodes(),
-			authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 13, RoutingVersion: 1, RouteGeneration: 1}}
+			authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 13, RoutingVersion: 1, RouteGeneration: 1}}
 		if ordinal == 1 {
 			fixture.group.GroupID[0]++
 			fixture.group.ShardIncarnation[0]++
@@ -308,7 +308,7 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 	schemas := [2]restoreRF3Schema{
 		{1, string(gateway.ReplicatedCatalogDistribution), string(gateway.ReplicatedCatalogShard), 23, gateway.ReplicatedCatalogTable, []string{"CREATE TABLE controlplane (PRIMARY KEY (id))"}, nil, apply},
 		{1, "items", "items-0", 23, "items", []string{"CREATE TABLE items (PRIMARY KEY (id))", "CREATE INDEX by_email ON items (email)", "CREATE TABLE email_claims (PRIMARY KEY (key))"},
-			[]restoreRF3GlobalIndex{{2, "email_claims", 41, 7, 1, true, uint8(sqldriver.ReplicatedRelationKeyCanonicalTuple), 1, uint32(distribution.CurrentTupleVersion), uint32(distribution.NativeMapperVersion), distribution.DefaultVirtualBucketBits}}, apply},
+			[]restoreRF3GlobalIndex{{2, "email_claims", 41, 7, 1, true, uint8(clusterdriver.ReplicatedRelationKeyCanonicalTuple), 1, uint32(distribution.CurrentTupleVersion), uint32(distribution.NativeMapperVersion), distribution.DefaultVirtualBucketBits}}, apply},
 	}
 	// The canonical RF3 catalog requires an explicit request-home directory.
 	// Provision its fresh full-range ledger even though this gate exercises
@@ -453,7 +453,7 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 			if code := runAdoptRestoredRF3([]string{"-manifest", preparePath}); code != 0 {
 				t.Fatalf("adopt group %d member %d exit=%d", ordinal, member, code)
 			}
-			var restored sqldriver.ReplicatedShardStoreIdentity
+			var restored clusterdriver.ReplicatedShardStoreIdentity
 			if err = loadRF3IdentityFile(filepath.Join(memberRoot, "sql-identity.vibejson"), &restored); err != nil {
 				t.Fatal(err)
 			}
@@ -481,7 +481,7 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 		if identityErr != nil {
 			t.Fatal(identityErr)
 		}
-		digest, digestErr := sqldriver.ReplicatedRelationManifestDigest(base)
+		digest, digestErr := clusterdriver.ReplicatedRelationManifestDigest(base)
 		if digestErr != nil {
 			t.Fatal(digestErr)
 		}
@@ -605,9 +605,9 @@ func restoreRF3SourceArtifact(t *testing.T, root, label string, ordinal int, sch
 		Table: schema.BaseTable, CreateTable: schema.DDL[0], SchemaStatements: schema.DDL[1:], GlobalIndexes: restoreRF3GlobalRelations(schema),
 		Identity: identity, Key: key, WAL: raftstore.Options{MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 			MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes}, Bootstrap: bootstrap,
-		Authority: rf3CommandAuthority(), Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
+		Authority: rf3CommandAuthority(), Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}})
 	if err != nil {
@@ -707,7 +707,7 @@ func restoreRF3SourceArtifact(t *testing.T, root, label string, ordinal int, sch
 	if err = errors.Join(err, cut.Close()); err != nil {
 		t.Fatal(err)
 	}
-	logicalSchema, err := sqldriver.ReplicatedRelationManifestDigest(prepared.Base)
+	logicalSchema, err := clusterdriver.ReplicatedRelationManifestDigest(prepared.Base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -768,10 +768,10 @@ func restoreRF3AllocatedBytes(t *testing.T, root string) int64 {
 	return total
 }
 
-func restoreRF3GlobalRelations(schema restoreRF3Schema) []sqldriver.ReplicatedGlobalIndexRelation {
-	result := make([]sqldriver.ReplicatedGlobalIndexRelation, len(schema.GlobalIndexes))
+func restoreRF3GlobalRelations(schema restoreRF3Schema) []clusterdriver.ReplicatedGlobalIndexRelation {
+	result := make([]clusterdriver.ReplicatedGlobalIndexRelation, len(schema.GlobalIndexes))
 	for i, r := range schema.GlobalIndexes {
-		result[i] = sqldriver.ReplicatedGlobalIndexRelation{Relation: r.Relation, Table: r.Table, IndexID: r.IndexID, Incarnation: r.Incarnation, LocatorCount: r.LocatorCount, Unique: r.Unique, KeyEncoding: sqldriver.ReplicatedRelationKeyEncoding(r.KeyEncoding), KeyArity: r.KeyArity, TupleVersion: distribution.TupleVersion(r.TupleVersion), MapperVersion: distribution.MapperVersion(r.MapperVersion), BucketBits: r.BucketBits}
+		result[i] = clusterdriver.ReplicatedGlobalIndexRelation{Relation: r.Relation, Table: r.Table, IndexID: r.IndexID, Incarnation: r.Incarnation, LocatorCount: r.LocatorCount, Unique: r.Unique, KeyEncoding: clusterdriver.ReplicatedRelationKeyEncoding(r.KeyEncoding), KeyArity: r.KeyArity, TupleVersion: distribution.TupleVersion(r.TupleVersion), MapperVersion: distribution.MapperVersion(r.MapperVersion), BucketBits: r.BucketBits}
 	}
 	return result
 }

@@ -8,11 +8,11 @@ import (
 	"io"
 	"math"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"go.etcd.io/raft/v3"
 )
@@ -72,8 +72,8 @@ type planObservationWireChild struct {
 	Child           uint8
 	Phase           ChildPhase
 	ApplyIdentity   persistedApplyIdentity
-	ApplyProfile    sqldriver.ReplicatedApplyCapacityProfile
-	WALBinding      *sqldriver.ReplicatedShardStoreBinding `json:",omitempty"`
+	ApplyProfile    clusterdriver.ReplicatedApplyCapacityProfile
+	WALBinding      *clusterdriver.ReplicatedShardStoreBinding `json:",omitempty"`
 	RuntimeIdentity raftmember.RuntimeIdentity
 }
 
@@ -84,7 +84,7 @@ func (runtime *ChildObservation) wire() *planObservationWireChild {
 	result := &planObservationWireChild{Child: runtime.Child, Phase: runtime.Phase,
 		ApplyIdentity: persistApplyIdentity(runtime.ApplyIdentity), ApplyProfile: runtime.ApplyProfile,
 		RuntimeIdentity: runtime.RuntimeIdentity}
-	if runtime.WALBinding != (sqldriver.ReplicatedShardStoreBinding{}) {
+	if runtime.WALBinding != (clusterdriver.ReplicatedShardStoreBinding{}) {
 		binding := runtime.WALBinding
 		result.WALBinding = &binding
 	}

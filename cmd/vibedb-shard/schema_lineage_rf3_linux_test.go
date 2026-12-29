@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -76,7 +76,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 			for step, sql := range []string{"CREATE INDEX by_city ON employees (city)", "DROP INDEX by_city", "TRUNCATE TABLE employees"} {
 				before := apply.Applied()
 				request, authorization := [32]byte{byte(step + 1), 41}, [32]byte{byte(step + 1), 42}
-				var proof sqldriver.ReplicatedSchemaTargetProof
+				var proof clusterdriver.ReplicatedSchemaTargetProof
 				if online {
 					shadow, buildErr := apply.BuildReplicatedSchemaDDLShadow(t.Context(), request, sql, 100, 1<<20)
 					if buildErr != nil {
@@ -102,7 +102,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				if err != nil {
 					t.Fatal(err)
 				}
-				command, err := apply.AppendReplicatedSchemaTransition(nil, proof, sqldriver.ReplicatedSchemaTransitionAuthority{RequestDigest: request, AuthorizationDigest: authorization, CatalogCASDigest: cas})
+				command, err := apply.AppendReplicatedSchemaTransition(nil, proof, clusterdriver.ReplicatedSchemaTransitionAuthority{RequestDigest: request, AuthorizationDigest: authorization, CatalogCASDigest: cas})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -159,7 +159,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				if err != nil || rows != want {
 					t.Fatalf("rows=%d want=%d: %v", rows, want, err)
 				}
-				if drained, err := sqldriver.DrainPublishedReplicatedSchemaSource(member.SQLPath, command); err != nil || !drained {
+				if drained, err := clusterdriver.DrainPublishedReplicatedSchemaSource(member.SQLPath, command); err != nil || !drained {
 					t.Fatalf("drain=%v: %v", drained, err)
 				}
 				for {

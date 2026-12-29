@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestRF3RetiredFirstGroupPreservesSurvivorLogIdentity(t *testing.T) {
@@ -34,7 +34,7 @@ func TestRF3RetiredFirstGroupPreservesSurvivorLogIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestRF3RetiredFirstGroupPreservesSurvivorLogIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 		recovered, err := prepareRF3GroupSetOnNodeWithRetirements(manifest, profile,
-			sqldriver.ReplicatedOpenOptions{}, owner, retirements)
+			clusterdriver.ReplicatedOpenOptions{}, owner, retirements)
 		if err != nil || len(recovered.groups) != 1 {
 			t.Fatalf("restart %d groups=%d err=%v", restart, len(recovered.groups), err)
 		}

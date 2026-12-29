@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -183,12 +184,12 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 					Reason: "RF3 conflict assignment shape is unsupported",
 					cause:  ErrDistributedWriteUnsupported}
 			}
-			if sqldriver.ReplicatedConflictProgram(action) {
+			if clusterdriver.ReplicatedConflictProgram(action) {
 				info, ok := s.declaredTableInfo(plan.table)
 				if !ok {
 					return &PlanError{Table: plan.table, Reason: "RF3 column conflict assignments require an authenticated declaration", cause: ErrDistributedWriteUnsupported}
 				}
-				if err := sqldriver.ValidateReplicatedConflictAction(info, action); err != nil {
+				if err := clusterdriver.ValidateReplicatedConflictAction(info, action); err != nil {
 					return err
 				}
 			}
@@ -242,7 +243,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 	plan.manifest = manifest
 	plan.params = stmt.Params()
 	if hasWhere {
-		plan.constraints = sqldriver.CompileConstraintProgram(placement.Columns, where)
+		plan.constraints = clusterdriver.CompileConstraintProgram(placement.Columns, where)
 	}
 
 	// Compile the shard-key pointers once per plan: whole-document inserts and
@@ -327,7 +328,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 }
 
 func replicatedConflictActionSupported(action *sqlast.InsertConflictUpdate) bool {
-	return action == nil || action.WholeDocument() || sqldriver.ReplicatedConflictProgram(action)
+	return action == nil || action.WholeDocument() || clusterdriver.ReplicatedConflictProgram(action)
 }
 
 // Legacy shards lack an authenticated primary-key placement profile at apply.

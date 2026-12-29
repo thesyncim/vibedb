@@ -6,13 +6,13 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -22,19 +22,19 @@ import (
 const maxGatewaySplitSources = 4096
 
 type persistedGatewaySplitSource struct {
-	ClusterID              [16]byte                               `json:"cluster_id"`
-	ClusterIncarnation     [16]byte                               `json:"cluster_incarnation"`
-	TopologyRecoveryEpoch  uint64                                 `json:"topology_recovery_epoch"`
-	ShardIncarnation       [16]byte                               `json:"shard_incarnation"`
-	GroupID                [16]byte                               `json:"group_id"`
-	SchemaGeneration       uint64                                 `json:"schema_generation"`
-	RelationManifestDigest [32]byte                               `json:"relation_manifest_digest"`
-	Table                  string                                 `json:"table"`
-	SQL                    sqldriver.ReplicatedShardStoreIdentity `json:"sql"`
-	Placement              persistedGatewaySplitPlacement         `json:"placement"`
-	LocalIndexes           []persistedGatewaySplitIndex           `json:"local_indexes,omitempty"`
-	Template               persistedGatewaySplitTemplate          `json:"template"`
-	Replicas               []persistedGatewaySplitReplica         `json:"replicas"`
+	ClusterID              [16]byte                                   `json:"cluster_id"`
+	ClusterIncarnation     [16]byte                                   `json:"cluster_incarnation"`
+	TopologyRecoveryEpoch  uint64                                     `json:"topology_recovery_epoch"`
+	ShardIncarnation       [16]byte                                   `json:"shard_incarnation"`
+	GroupID                [16]byte                                   `json:"group_id"`
+	SchemaGeneration       uint64                                     `json:"schema_generation"`
+	RelationManifestDigest [32]byte                                   `json:"relation_manifest_digest"`
+	Table                  string                                     `json:"table"`
+	SQL                    clusterdriver.ReplicatedShardStoreIdentity `json:"sql"`
+	Placement              persistedGatewaySplitPlacement             `json:"placement"`
+	LocalIndexes           []persistedGatewaySplitIndex               `json:"local_indexes,omitempty"`
+	Template               persistedGatewaySplitTemplate              `json:"template"`
+	Replicas               []persistedGatewaySplitReplica             `json:"replicas"`
 	// DescendantRoots opts a root source into catalog-derived descendant
 	// sources whose per-node child roots nest beneath this entry's child
 	// roots. Only an operator knows that every replica node runs the shared
@@ -55,8 +55,8 @@ type persistedGatewaySplitPlacement struct {
 	RangeEndMax   bool     `json:"range_end_max"`
 }
 
-func (p persistedGatewaySplitPlacement) open() sqldriver.ReplicatedPlacementProfile {
-	return sqldriver.ReplicatedPlacementProfile{Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys), TupleVersion: distribution.TupleVersion(p.TupleVersion), MapperVersion: distribution.MapperVersion(p.MapperVersion),
+func (p persistedGatewaySplitPlacement) open() clusterdriver.ReplicatedPlacementProfile {
+	return clusterdriver.ReplicatedPlacementProfile{Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys), TupleVersion: distribution.TupleVersion(p.TupleVersion), MapperVersion: distribution.MapperVersion(p.MapperVersion),
 		Range: distribution.KeyRange{Start: p.RangeStart, End: distribution.KeyspaceEnd{Point: p.RangeEnd, Max: p.RangeEndMax}}}
 }
 
@@ -76,9 +76,9 @@ type gatewaySplitSource struct {
 	RelationManifestDigest [32]byte
 	LogicalSchemaDigest    replication.Digest
 	Table                  string
-	SQL                    sqldriver.ReplicatedShardStoreIdentity
+	SQL                    clusterdriver.ReplicatedShardStoreIdentity
 	LocalIndexes           []store.IndexDefinition
-	Placement              sqldriver.ReplicatedPlacementProfile
+	Placement              clusterdriver.ReplicatedPlacementProfile
 	Template               persistedGatewaySplitTemplate
 	Replicas               [gateway.ServingReplicaCount]gatewaySplitReplica
 	NestedDescendants      bool
@@ -135,7 +135,7 @@ func openGatewaySplitSources(encoded []persistedGatewaySplitSource, endpoints []
 			return nil, errGatewayReplicaControlManifest
 		}
 		source.SQL = source.SQL.Clone()
-		logical, err := sqldriver.ReplicatedRelationManifestDigest(source.SQL)
+		logical, err := clusterdriver.ReplicatedRelationManifestDigest(source.SQL)
 		if err != nil {
 			return nil, errGatewayReplicaControlManifest
 		}
@@ -150,7 +150,7 @@ func openGatewaySplitSources(encoded []persistedGatewaySplitSource, endpoints []
 		if !gatewaySplitSourcePlacementMatches(source) {
 			return nil, errGatewayReplicaControlManifest
 		}
-		machine, err := sqldriver.ReplicatedSchemaManifest(source.SQL, source.Placement, source.LocalIndexes)
+		machine, err := clusterdriver.ReplicatedSchemaManifest(source.SQL, source.Placement, source.LocalIndexes)
 		if err != nil || machine != source.RelationManifestDigest {
 			return nil, errGatewayReplicaControlManifest
 		}
@@ -240,7 +240,7 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 	// A node-local root cannot authorize two independent source groups.
 	roots := make([]gatewaySplitReplica, 0, len(sources)*gateway.ServingReplicaCount)
 	for _, source := range sources {
-		logical, err := sqldriver.ReplicatedRelationManifestDigest(source.SQL)
+		logical, err := clusterdriver.ReplicatedRelationManifestDigest(source.SQL)
 		if err != nil {
 			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x SQL schema: %v", hotshard.ErrInvalidPressureCut, source.Group.GroupID, err)
 		}
@@ -277,7 +277,7 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 		if !matchedRange || !gatewaySplitSourceRetainedRangeMatches(source, descriptor, sourceRange) {
 			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x catalog %d retained range", hotshard.ErrInvalidPressureCut, source.Group.GroupID, catalog.Generation())
 		}
-		digest, err := sqldriver.ReplicatedSchemaManifest(source.SQL, source.Placement, source.LocalIndexes)
+		digest, err := clusterdriver.ReplicatedSchemaManifest(source.SQL, source.Placement, source.LocalIndexes)
 		if err != nil || digest != source.RelationManifestDigest {
 			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x immutable schema digest: %v", hotshard.ErrInvalidPressureCut, source.Group.GroupID, err)
 		}
@@ -349,7 +349,7 @@ func cloneGatewaySplitIndexes(indexes []store.IndexDefinition) []store.IndexDefi
 }
 
 func gatewaySplitSourceSQLIdentityMatches(source gatewaySplitSource) bool {
-	if _, err := sqldriver.ReplicatedRelationManifestDigest(source.SQL); err != nil {
+	if _, err := clusterdriver.ReplicatedRelationManifestDigest(source.SQL); err != nil {
 		return false
 	}
 	binding := source.SQL.Binding
@@ -384,11 +384,11 @@ func gatewaySplitSourceProfilesMatch(source gatewaySplitSource, profiles []gatew
 			return false
 		}
 		if profile.Relation == 1 {
-			if relation.Kind != sqldriver.ReplicatedShardRelationJSON || !slices.Equal(profile.PrimaryKeys, source.SQL.UserPrimaryKeys) {
+			if relation.Kind != clusterdriver.ReplicatedShardRelationJSON || !slices.Equal(profile.PrimaryKeys, source.SQL.UserPrimaryKeys) {
 				return false
 			}
 			base++
-		} else if relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex {
+		} else if relation.Kind != clusterdriver.ReplicatedShardRelationGlobalIndex {
 			return false
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -22,7 +23,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -37,8 +37,8 @@ const futureReadFloorGap = uint64(1) << 32
 func TestAuthenticatedThreeVoterServingPutSurvivesLeaderLossAndExactRetry(t *testing.T) {
 	const voters = 3
 	runtimes := make([]*raftmember.Runtime, voters)
-	bases := make([]sqldriver.ReplicatedShardStoreIdentity, voters)
-	readSources := make([]*sqldriver.ReplicatedApply, voters)
+	bases := make([]clusterdriver.ReplicatedShardStoreIdentity, voters)
+	readSources := make([]*clusterdriver.ReplicatedApply, voters)
 	for index := range voters {
 		runtimes[index], bases[index], readSources[index] = newRF3Runtime(t, uint64(index+1))
 	}
@@ -415,7 +415,7 @@ func TestAuthenticatedThreeVoterServingPutSurvivesLeaderLossAndExactRetry(t *tes
 
 func rf3CommandFence(
 	runtime raftmember.RuntimeIdentity,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) CommandFence {
 	authority := base.Binding.Authority
 	return CommandFence{
@@ -631,7 +631,7 @@ func appendRF3Command(t testing.TB, command replication.Command) []byte {
 }
 
 func rf3Command(
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	kind replication.CommandKind,
 	epoch, sequence uint64,
 	mutations []replication.Mutation,
@@ -664,7 +664,7 @@ func rf3Command(
 func newRF3Runtime(
 	t testing.TB,
 	memberID uint64,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply) {
 	return newRF3RuntimeWithGlobalIndex(t, memberID, false)
 }
 
@@ -672,7 +672,7 @@ func newRF3RuntimeWithGlobalIndex(
 	t testing.TB,
 	memberID uint64,
 	globalIndex bool,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply) {
 	return newRF3RuntimeForTestGroup(t, memberID, 0, globalIndex)
 }
 
@@ -681,7 +681,7 @@ func newRF3RuntimeForTestGroup(
 	memberID uint64,
 	group int,
 	globalIndex bool,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply) {
 	t.Helper()
 	identity := rf3RuntimeTestIdentity(memberID, group)
 	return newRF3RuntimeForTestIdentity(t, identity, group, globalIndex)
@@ -711,7 +711,7 @@ func rf3RuntimeTestIdentity(memberID uint64, group int) raftstore.Identity {
 
 func newRF3RuntimeForTestIdentity(t testing.TB, identity raftstore.Identity, group int,
 	globalIndex bool,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply) {
 	return newRF3RuntimeForTestIdentityWithVoters(
 		t, identity, group, globalIndex, []uint64{1, 2, 3},
 	)
@@ -719,7 +719,7 @@ func newRF3RuntimeForTestIdentity(t testing.TB, identity raftstore.Identity, gro
 
 func newRF3RuntimeForTestIdentityWithVoters(t testing.TB, identity raftstore.Identity, group int,
 	globalIndex bool, voters []uint64,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply) {
 	t.Helper()
 	if len(voters) == 0 {
 		t.Fatal("RF3 test Runtime requires at least one voter")
@@ -743,8 +743,8 @@ func newRF3RuntimeForTestIdentityWithVoters(t testing.TB, identity raftstore.Ide
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := sqldriver.InitializeShardStore(
-		filepath.Join(t.TempDir(), "member.vdb"), sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(
+		filepath.Join(t.TempDir(), "member.vdb"), clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(identity.Distribution),
 			Shard:                distribution.ShardID(identity.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -776,21 +776,21 @@ func newRF3RuntimeForTestIdentityWithVoters(t testing.TB, identity raftstore.Ide
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if globalIndex {
 		binding, bindingErr := raftmember.BindingFromWAL(wal, authority)
 		if bindingErr != nil {
 			t.Fatal(bindingErr)
 		}
 		base, err = database.BindReplicatedShardStoreBundle(
-			binding, "docs", []sqldriver.ReplicatedGlobalIndexRelation{{
+			binding, "docs", []clusterdriver.ReplicatedGlobalIndexRelation{{
 				Relation: 2, Table: "email_claims", IndexID: 41,
 				Incarnation: 7, LocatorCount: 1, Unique: true,
-				KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+				KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 				TupleVersion:  distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				BucketBits:    distribution.DefaultVirtualBucketBits,
@@ -808,11 +808,11 @@ func newRF3RuntimeForTestIdentityWithVoters(t testing.TB, identity raftstore.Ide
 		t.Fatal(err)
 	}
 	apply, _, err := raftmember.OpenPreparedApply(
-		wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
+		wal, database, authority, base, clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion:  distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},

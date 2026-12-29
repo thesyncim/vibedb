@@ -7,10 +7,11 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/nodemem"
 	"go.etcd.io/raft/v3"
@@ -186,9 +187,9 @@ func (runtime *fakeRuntime) QuiesceSQLGeneration() error {
 }
 func (runtime *fakeRuntime) InstallSQLGeneration(
 	*driver.Database,
-	*driver.ReplicatedApply,
-	driver.ReplicatedShardStoreIdentity,
-	driver.ReplicatedApplyIdentity,
+	*clusterdriver.ReplicatedApply,
+	clusterdriver.ReplicatedShardStoreIdentity,
+	clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -18,7 +19,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -182,7 +182,7 @@ func (source *rf3LiveCapacitySource) observe(ctx context.Context) (replicacontro
 		Demand: demand, MigrationBytes: liveBytes, KnownEmpty: liveBytes == 0, DemandKind: kind}, nil
 }
 
-func rf3CapacityResourceBytes(resources sqldriver.ReplicatedApplyResourceStats) (uint64, error) {
+func rf3CapacityResourceBytes(resources clusterdriver.ReplicatedApplyResourceStats) (uint64, error) {
 	if resources.RelationCount > uint16(len(resources.Relations)) {
 		return 0, replicacontrol.ErrCapacityStale
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -194,7 +195,7 @@ func (c *shardConn) lookupTarget(id distributedtxn.ID) *ShardResponse {
 	if !ok {
 		return transactionError(distributedtxn.ErrJournalNotFound)
 	}
-	revision, rowsAffected, applied, err := c.server.db.DistributedTargetStatus(id)
+	revision, rowsAffected, applied, err := clusterdriver.DistributedTargetStatus(c.server.db.Core(), id)
 	if err != nil {
 		return transactionError(err)
 	}
@@ -211,7 +212,7 @@ func (c *shardConn) lookupTarget(id distributedtxn.ID) *ShardResponse {
 		validReleased := status.TargetState == distributedtxn.TargetReleased &&
 			status.Revision == revision+1
 		if !validApplied && !validReleased {
-			return transactionError(sqldriver.ErrDistributedTransactionConflict)
+			return transactionError(clusterdriver.ErrDistributedTransactionConflict)
 		}
 		resp := transactionStatusResponse(status)
 		resp.RowsAffected = rowsAffected
@@ -362,11 +363,11 @@ func (c *shardConn) applyTarget(req *ShardRequest) *ShardResponse {
 	if status.TargetState != distributedtxn.TargetPrepared || status.Revision != tx.Revision {
 		return transactionError(distributedtxn.ErrJournalConflict)
 	}
-	if revision, rowsAffected, found, err := c.server.db.DistributedTargetStatus(tx.ID); err != nil {
+	if revision, rowsAffected, found, err := clusterdriver.DistributedTargetStatus(c.server.db.Core(), tx.ID); err != nil {
 		return transactionError(err)
 	} else if found {
 		if revision != tx.Revision+1 {
-			return transactionError(sqldriver.ErrDistributedTransactionConflict)
+			return transactionError(clusterdriver.ErrDistributedTransactionConflict)
 		}
 		_, _ = c.server.journal.TransitionTarget(
 			tx.ID, tx.Revision, distributedtxn.TargetApplied,
@@ -459,7 +460,7 @@ func (c *shardConn) executeTargetMutation(
 	if response != nil {
 		return response
 	}
-	affected, err := c.sess.CommitDistributedTarget(
+	affected, err := clusterdriver.CommitDistributedTarget(c.sess,
 		ctx, outer.Transaction.ID, outer.Transaction.Revision, rowsAffected,
 	)
 	invalidation.apply(c.server)
@@ -521,7 +522,7 @@ func (c *shardConn) executeTargetStatements(
 			continue
 		}
 		if mutation.Kind != MutationSQL {
-			_, mutationErr := c.sess.ApplyGlobalIndexMutation(
+			_, mutationErr := clusterdriver.ApplyGlobalIndexMutation(c.sess,
 				ctx, mutation.Relation, mutation.IndexID, mutation.Incarnation,
 				mutation.EntryKey, mutation.Value, mutation.LocatorCount,
 				mutation.Unique, mutation.Kind == MutationGlobalIndexDelete,
@@ -606,7 +607,7 @@ func transactionError(err error) *ShardResponse {
 		errors.Is(err, distributedtxn.ErrJournalBusy) ||
 		errors.Is(err, distributedtxn.ErrInvalidState) ||
 		errors.Is(err, sqldriver.ErrTransactionConflict) ||
-		errors.Is(err, sqldriver.ErrDistributedTransactionConflict) {
+		errors.Is(err, clusterdriver.ErrDistributedTransactionConflict) {
 		return NewErrorResponse(ErrorTransactionConflict, err.Error())
 	}
 	return NewErrorResponse(ErrorMalformedRequest, err.Error())

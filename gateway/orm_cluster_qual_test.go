@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 type liveRF3ORMHarness struct {
@@ -62,14 +62,14 @@ func newLiveRF3ORMHarness(t *testing.T) *liveRF3ORMHarness {
 		event TEXT NOT NULL
 	)`
 
-	emailGlobalRel := []sqldriver.ReplicatedGlobalIndexRelation{{
+	emailGlobalRel := []clusterdriver.ReplicatedGlobalIndexRelation{{
 		Relation:      2,
 		Table:         "accounts__uq_email",
 		IndexID:       1,
 		Incarnation:   1,
 		LocatorCount:  1,
 		Unique:        true,
-		KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+		KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      1,
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,

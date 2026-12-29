@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -11,34 +12,34 @@ import (
 )
 
 func openPreparedApplyWith(
-	binding sqldriver.ReplicatedShardStoreBinding,
+	binding clusterdriver.ReplicatedShardStoreBinding,
 	bootstrap *pb.Snapshot,
-	database *sqldriver.Database,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	options sqldriver.ReplicatedApplyOptions,
-) (*sqldriver.ReplicatedApply, sqldriver.ReplicatedApplyIdentity, error) {
+	database *clusterdriver.Database,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	options clusterdriver.ReplicatedApplyOptions,
+) (*clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
 	if database == nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrInvalidDatabase
+		return nil, clusterdriver.ReplicatedApplyIdentity{}, ErrInvalidDatabase
 	}
 	if expectedSQL.Binding != binding {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
+		return nil, clusterdriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
 	}
 	if _, err := database.RequireReplicatedShardStore(expectedSQL); err != nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, err
+		return nil, clusterdriver.ReplicatedApplyIdentity{}, err
 	}
 	return database.OpenReplicatedApply(expectedSQL, bootstrap, options)
 }
 
 func openBoundSQLPair(
 	path string,
-	binding sqldriver.ReplicatedShardStoreBinding,
+	binding clusterdriver.ReplicatedShardStoreBinding,
 	bootstrap *pb.Snapshot,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	options sqldriver.ReplicatedApplyOptions,
-	open func(string, sqldriver.ReplicatedShardStoreIdentity, sqldriver.ReplicatedApplyIdentity, ...sqldriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	options clusterdriver.ReplicatedApplyOptions,
+	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error),
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if expectedSQL.Binding != binding {
 		return nil, nil, ErrBindingMismatch
 	}
@@ -55,7 +56,7 @@ func openBoundSQLPair(
 		// A source-not-committed proof permits an ordinary reopen only after
 		// this recovery handle closed cleanly. Never hide cleanup uncertainty
 		// behind the otherwise retryable exact-cut sentinel.
-		if closeErr != nil && errors.Is(err, sqldriver.ErrSchemaSourceNotCommitted) {
+		if closeErr != nil && errors.Is(err, clusterdriver.ErrSchemaSourceNotCommitted) {
 			err = fmt.Errorf("%w: schema source cleanup: %v", ErrRuntimeOwnership, err)
 		}
 		if err == nil {
@@ -72,14 +73,14 @@ func openBoundSQLPair(
 // Node, or grant serving authority.
 func OpenPreparedApply(
 	wal *raftstore.Store,
-	database *sqldriver.Database,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	options sqldriver.ReplicatedApplyOptions,
-) (*sqldriver.ReplicatedApply, sqldriver.ReplicatedApplyIdentity, error) {
+	database *clusterdriver.Database,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	options clusterdriver.ReplicatedApplyOptions,
+) (*clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
 	binding, bootstrap, err := applyPrerequisites(wal, authority)
 	if err != nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, err
+		return nil, clusterdriver.ReplicatedApplyIdentity{}, err
 	}
 	return openPreparedApplyWith(binding, bootstrap, database, expectedSQL, options)
 }
@@ -89,14 +90,14 @@ func OpenPreparedApply(
 // incarnation.
 func OpenPreparedNodeApply(
 	group *raftstore.GroupView,
-	database *sqldriver.Database,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	options sqldriver.ReplicatedApplyOptions,
-) (*sqldriver.ReplicatedApply, sqldriver.ReplicatedApplyIdentity, error) {
+	database *clusterdriver.Database,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	options clusterdriver.ReplicatedApplyOptions,
+) (*clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
 	binding, bootstrap, err := nodeApplyPrerequisites(group, authority)
 	if err != nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, err
+		return nil, clusterdriver.ReplicatedApplyIdentity{}, err
 	}
 	options.WALBacked = true
 	return openPreparedApplyWith(binding, bootstrap, database, expectedSQL, options)
@@ -117,16 +118,16 @@ func snapshotBootstrap(
 
 func nodeApplyPrerequisites(
 	group *raftstore.GroupView,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) (sqldriver.ReplicatedShardStoreBinding, *pb.Snapshot, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) (clusterdriver.ReplicatedShardStoreBinding, *pb.Snapshot, error) {
 	binding, err := BindingFromNodeGroup(group, authority)
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	base, err := group.Snapshot()
 	bootstrap, err := snapshotBootstrap(base, err, "read node group checkpoint", "recover static bootstrap from node group checkpoint")
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	return binding, bootstrap, nil
 }
@@ -137,12 +138,12 @@ func nodeApplyPrerequisites(
 func OpenBoundSQLWithApply(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
-	return openBoundSQLWithApply(path, wal, authority, expectedSQL, expectedApply, sqldriver.OpenReplicatedShardStoreWithApply, opening...)
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
+	return openBoundSQLWithApply(path, wal, authority, expectedSQL, expectedApply, clusterdriver.OpenReplicatedShardStoreWithApply, opening...)
 }
 
 // OpenBoundNodeSQLWithApply performs the ordinary exact restart of a SQL/apply
@@ -150,26 +151,26 @@ func OpenBoundSQLWithApply(
 func OpenBoundNodeSQLWithApply(
 	path string,
 	group *raftstore.GroupView,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	return openBoundNodeSQLWithApply(
 		path, group, authority, expectedSQL, expectedApply,
-		sqldriver.OpenReplicatedShardStoreWithApply, opening...,
+		clusterdriver.OpenReplicatedShardStoreWithApply, opening...,
 	)
 }
 
 func openBoundNodeSQLWithApply(
 	path string,
 	group *raftstore.GroupView,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	open func(string, sqldriver.ReplicatedShardStoreIdentity, sqldriver.ReplicatedApplyIdentity, ...sqldriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error),
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	binding, bootstrap, err := nodeApplyPrerequisites(group, authority)
 	if err != nil {
 		return nil, nil, err
@@ -177,8 +178,8 @@ func openBoundNodeSQLWithApply(
 	return openBoundSQLPair(path, binding, bootstrap, expectedSQL, expectedApply, replicatedApplyOptions(expectedApply), open, opening...)
 }
 
-func replicatedApplyOptions(expected sqldriver.ReplicatedApplyIdentity) sqldriver.ReplicatedApplyOptions {
-	return sqldriver.ReplicatedApplyOptions{
+func replicatedApplyOptions(expected clusterdriver.ReplicatedApplyIdentity) clusterdriver.ReplicatedApplyOptions {
+	return clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: expected.MaxSessions, RetryWindow: expected.RetryWindow,
 		WALBacked: true,
 		TxnLimits: expected.TxnLimits, Placement: expected.Placement,
@@ -193,12 +194,12 @@ func replicatedApplyOptions(expected sqldriver.ReplicatedApplyIdentity) sqldrive
 func openBoundSQLWithApply(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	open func(string, sqldriver.ReplicatedShardStoreIdentity, sqldriver.ReplicatedApplyIdentity, ...sqldriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	open func(string, clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, ...clusterdriver.ReplicatedOpenOptions) (*clusterdriver.Database, error),
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, error) {
 	binding, bootstrap, err := applyPrerequisites(wal, authority)
 	if err != nil {
 		return nil, nil, err
@@ -213,22 +214,22 @@ func openBoundSQLWithApply(
 func OpenBoundSQLWithApplyForSettlement(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	options sqldriver.ReplicatedApplyOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, sqldriver.ReplicatedApplyIdentity, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	options clusterdriver.ReplicatedApplyOptions,
+) (*clusterdriver.Database, *clusterdriver.ReplicatedApply, clusterdriver.ReplicatedApplyIdentity, error) {
 	binding, bootstrap, err := applyPrerequisites(wal, authority)
 	if err != nil {
-		return nil, nil, sqldriver.ReplicatedApplyIdentity{}, err
+		return nil, nil, clusterdriver.ReplicatedApplyIdentity{}, err
 	}
 	if expectedSQL.Binding != binding {
-		return nil, nil, sqldriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
+		return nil, nil, clusterdriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
 	}
-	database, identity, err := sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(
+	database, identity, err := clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		path, expectedSQL, options,
 	)
 	if err != nil {
-		return nil, nil, sqldriver.ReplicatedApplyIdentity{}, err
+		return nil, nil, clusterdriver.ReplicatedApplyIdentity{}, err
 	}
 	claim, actual, err := database.OpenReplicatedApply(expectedSQL, bootstrap, options)
 	if err != nil || !actual.Equal(identity) {
@@ -239,7 +240,7 @@ func OpenBoundSQLWithApplyForSettlement(
 		if err == nil {
 			err = sqldriver.ErrReplicatedApplyMismatch
 		}
-		return nil, nil, sqldriver.ReplicatedApplyIdentity{}, errors.Join(err, closeErr)
+		return nil, nil, clusterdriver.ReplicatedApplyIdentity{}, errors.Join(err, closeErr)
 	}
 	return database, claim, identity, nil
 }
@@ -250,16 +251,16 @@ func OpenBoundSQLWithApplyForSettlement(
 
 func applyPrerequisites(
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) (sqldriver.ReplicatedShardStoreBinding, *pb.Snapshot, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) (clusterdriver.ReplicatedShardStoreBinding, *pb.Snapshot, error) {
 	binding, err := BindingFromWAL(wal, authority)
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	base, err := wal.Snapshot()
 	bootstrap, err := snapshotBootstrap(base, err, "read snapshot base", "recover static bootstrap from snapshot base")
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	return binding, bootstrap, nil
 }

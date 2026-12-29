@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibetin/tin"
@@ -127,7 +127,7 @@ func newBenchServer(b *testing.B) (*Server, net.Conn) {
 	b.Helper()
 	path := filepath.Join(b.TempDir(), "bench.vdb")
 	owner := testOwner()
-	db, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+	db, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution: owner.Distribution, Shard: owner.Shard,
 		AllocationGeneration: owner.AllocationGeneration,
 	})

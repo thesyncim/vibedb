@@ -10,11 +10,11 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -31,7 +31,7 @@ type ChildRuntimeAdopter interface {
 // all originate from the same certified child activation.
 type PreparedChildRuntime struct {
 	Runtime *raftmember.Runtime
-	Apply   *sqldriver.ReplicatedApply
+	Apply   *clusterdriver.ReplicatedApply
 	// WAL is the exact file handle adopted into Runtime at this certified
 	// handoff. Serving metadata may borrow it; ownership stays with Runtime.
 	// Nil when the child uses the shared node-wide NodeStore WAL.
@@ -49,8 +49,8 @@ type PreparedChildRuntime struct {
 type LocalChildLifecycleOptions struct {
 	Child    uint8
 	Replica  *ChildReplicaTarget
-	Stage    *sqldriver.ReplicatedChildStage
-	Database *sqldriver.Database
+	Stage    *clusterdriver.ReplicatedChildStage
+	Database *clusterdriver.Database
 
 	StaticBootstrap *pb.Snapshot
 	ArtifactOptions replicatedstate.SnapshotArtifactOptions
@@ -73,8 +73,8 @@ type LocalChildLifecycleOptions struct {
 	WALKey                raftstore.Key
 	WALOptions            raftstore.Options
 	TopologyRecoveryEpoch uint64
-	Authority             sqldriver.ReplicatedAuthorityProfile
-	SQL                   sqldriver.ReplicatedShardStoreIdentity
+	Authority             clusterdriver.ReplicatedAuthorityProfile
+	SQL                   clusterdriver.ReplicatedShardStoreIdentity
 
 	Adopter ChildRuntimeAdopter
 }
@@ -86,14 +86,14 @@ type LocalChildLifecycle struct {
 	mu sync.Mutex
 
 	options           LocalChildLifecycleOptions
-	activation        sqldriver.ReplicatedChildActivation
+	activation        clusterdriver.ReplicatedChildActivation
 	certificateDigest [32]byte
 	wal               *raftstore.Store
 	nodeGroup         *raftstore.GroupView
 	adopted           raftmember.RuntimeIdentity
-	applyID           sqldriver.ReplicatedApplyIdentity
-	profile           sqldriver.ReplicatedApplyCapacityProfile
-	walBinding        sqldriver.ReplicatedShardStoreBinding
+	applyID           clusterdriver.ReplicatedApplyIdentity
+	profile           clusterdriver.ReplicatedApplyCapacityProfile
+	walBinding        clusterdriver.ReplicatedShardStoreBinding
 }
 
 func NewLocalChildLifecycle(options LocalChildLifecycleOptions) (*LocalChildLifecycle, error) {
@@ -251,13 +251,13 @@ func (l *LocalChildLifecycle) ExecuteCreateChildWAL(
 	return nil
 }
 
-func (l *LocalChildLifecycle) registerStagedNodeGroupLocked() (*raftstore.GroupView, sqldriver.ReplicatedShardStoreBinding, error) {
+func (l *LocalChildLifecycle) registerStagedNodeGroupLocked() (*raftstore.GroupView, clusterdriver.ReplicatedShardStoreBinding, error) {
 	planned, err := raftmember.BindingForNewWAL(l.options.WALIdentity, l.options.TopologyRecoveryEpoch, l.options.Authority)
 	if err != nil {
-		return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+		return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 	}
 	if l.options.SQL.Binding != planned || l.options.SQL.LogID == ([16]byte{}) {
-		return nil, sqldriver.ReplicatedShardStoreBinding{}, raftmember.ErrBindingMismatch
+		return nil, clusterdriver.ReplicatedShardStoreBinding{}, raftmember.ErrBindingMismatch
 	}
 	descriptor := raftstore.GroupDescriptor{
 		TopologyRecoveryEpoch: l.options.TopologyRecoveryEpoch,
@@ -274,52 +274,52 @@ func (l *LocalChildLifecycle) registerStagedNodeGroupLocked() (*raftstore.GroupV
 		wantDesc := descriptor
 		wantDesc.LogKey = gotDesc.LogKey
 		if descErr != nil || gotDesc != wantDesc {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, descErr)
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, descErr)
 		}
 		binding, bindErr := l.verifyNodeGroupBinding(existing)
 		if bindErr != nil {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, bindErr
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, bindErr
 		}
 		return existing, binding, nil
 	}
 	if l.options.NodeSequencer != nil {
 		var submission raftstore.Submission
 		if err = submission.Initialize(); err != nil {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 		}
 		if err = submission.PrepareRegisterGroupWithSnapshot(descriptor, l.activation.SnapshotBase); err != nil {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 		}
 		if _, err = l.options.NodeSequencer.TrySubmit(&submission); err != nil {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 		}
 		if _, err = submission.Wait(); err != nil {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 		}
 	} else {
 		if _, err = l.options.NodeStore.RegisterGroupWithSnapshot(descriptor, l.activation.SnapshotBase); err != nil {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+			return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 		}
 	}
 	group, ok := l.options.NodeStore.GroupByID(descriptor.GroupID)
 	if !ok {
-		return nil, sqldriver.ReplicatedShardStoreBinding{}, ErrRuntimeStore
+		return nil, clusterdriver.ReplicatedShardStoreBinding{}, ErrRuntimeStore
 	}
 	binding, err := l.verifyNodeGroupBinding(group)
 	if err != nil {
-		return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+		return nil, clusterdriver.ReplicatedShardStoreBinding{}, err
 	}
 	return group, binding, nil
 }
 
-func (l *LocalChildLifecycle) verifyNodeGroupBinding(group *raftstore.GroupView) (sqldriver.ReplicatedShardStoreBinding, error) {
+func (l *LocalChildLifecycle) verifyNodeGroupBinding(group *raftstore.GroupView) (clusterdriver.ReplicatedShardStoreBinding, error) {
 	binding, err := raftmember.BindingFromNodeGroup(group, l.options.Authority)
 	if err != nil || binding != l.options.SQL.Binding {
-		return sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
+		return clusterdriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
 	}
 	base, err := group.Snapshot()
 	if err != nil || !proto.Equal(base, l.activation.SnapshotBase) {
-		return sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
+		return clusterdriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
 	}
 	return binding, nil
 }
@@ -338,7 +338,7 @@ func (l *LocalChildLifecycle) ObserveChild(child uint8) (*ChildObservation, erro
 	}
 	result := &ChildObservation{Child: child, Phase: ChildPhaseActivated,
 		ApplyIdentity: l.applyID, ApplyProfile: l.profile}
-	if l.walBinding != (sqldriver.ReplicatedShardStoreBinding{}) {
+	if l.walBinding != (clusterdriver.ReplicatedShardStoreBinding{}) {
 		result.Phase, result.WALBinding = ChildPhaseWALCreated, l.walBinding
 	}
 	if l.adopted != (raftmember.RuntimeIdentity{}) {

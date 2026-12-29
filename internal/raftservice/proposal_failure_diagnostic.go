@@ -3,11 +3,11 @@ package raftservice
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 )
 
@@ -23,8 +23,8 @@ var proposalFailureCauses = [...]struct {
 	{raftmodel.ErrReadyPending, "ready-pending"},
 	{raftmodel.ErrAdmissionBound, "raft-admission-bound"},
 	{raftstore.ErrFull, "wal-headroom"},
-	{sqldriver.ErrReplicatedApplyBusy, "apply-busy"},
-	{sqldriver.ErrReplicatedApplyBasePending, "apply-base-pending"},
+	{clusterdriver.ErrReplicatedApplyBusy, "apply-busy"},
+	{clusterdriver.ErrReplicatedApplyBasePending, "apply-base-pending"},
 	{replicatedstate.ErrWrongBinding, "command-binding"},
 	{replicatedstate.ErrTransitionCapture, "transition-capture"},
 	{replicatedstate.ErrStateCorrupt, "state-corrupt"},

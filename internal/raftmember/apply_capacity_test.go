@@ -5,9 +5,9 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestImmutableBaseApplyCapacityBoundary(t *testing.T) {
@@ -16,8 +16,8 @@ func TestImmutableBaseApplyCapacityBoundary(t *testing.T) {
 		LogBaseIndex: 1,
 		MaxEntries:   8192,
 	}
-	baseApply := sqldriver.ReplicatedApplyCapacityProfile{
-		ApplyFormat: sqldriver.ReplicatedApplyFormat,
+	baseApply := clusterdriver.ReplicatedApplyCapacityProfile{
+		ApplyFormat: clusterdriver.ReplicatedApplyFormat,
 		MaxSessions: 128,
 		RetryWindow: 8,
 		Initialized: true,
@@ -26,19 +26,19 @@ func TestImmutableBaseApplyCapacityBoundary(t *testing.T) {
 	tests := []struct {
 		name      string
 		profile   raftstore.CapacityProfile
-		apply     sqldriver.ReplicatedApplyCapacityProfile
+		apply     clusterdriver.ReplicatedApplyCapacityProfile
 		commit    uint64
 		last      uint64
 		wantError bool
 	}{
 		{name: "empty bounded state", profile: base, apply: baseApply, commit: 1, last: 1},
-		{name: "nontrivial unapplied suffix", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "nontrivial unapplied suffix", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied, result.SessionCount, result.SessionSlotCount = 3, 1, 2
 			result.SessionEpochHighWater = 2
 			return result
 		}(), commit: 4, last: 5},
-		{name: "full retry rings do not consume suffix capacity", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "full retry rings do not consume suffix capacity", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.MaxSessions, result.RetryWindow = 2, 2
 			result.Applied, result.SessionCount, result.SessionSlotCount = 5, 2, 4
@@ -48,7 +48,7 @@ func TestImmutableBaseApplyCapacityBoundary(t *testing.T) {
 		{name: "maximum arithmetic", profile: raftstore.CapacityProfile{
 			Format: raftstore.CapacityFormatImmutableBase, LogBaseIndex: 1,
 			MaxEntries: math.MaxUint64,
-		}, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		}, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied = math.MaxUint64 - 1
 			return result
@@ -59,7 +59,7 @@ func TestImmutableBaseApplyCapacityBoundary(t *testing.T) {
 		{name: "zero base", profile: raftstore.CapacityProfile{
 			Format: raftstore.CapacityFormatImmutableBase, MaxEntries: 8192,
 		}, apply: baseApply, wantError: true},
-		{name: "unknown apply format", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "unknown apply format", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.ApplyFormat++
 			return result
@@ -67,73 +67,73 @@ func TestImmutableBaseApplyCapacityBoundary(t *testing.T) {
 		{name: "zero WAL entries", profile: raftstore.CapacityProfile{
 			Format: raftstore.CapacityFormatImmutableBase, LogBaseIndex: 1,
 		}, apply: baseApply, commit: 1, last: 1, wantError: true},
-		{name: "zero sessions", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "zero sessions", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.MaxSessions = 0
 			return result
 		}(), commit: 1, last: 1, wantError: true},
-		{name: "too many configured sessions", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "too many configured sessions", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.MaxSessions = replicatedstate.MaxRetainedSessions + 1
 			return result
 		}(), commit: 1, last: 1, wantError: true},
-		{name: "zero retry window", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "zero retry window", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.RetryWindow = 0
 			return result
 		}(), commit: 1, last: 1, wantError: true},
-		{name: "retry window too large", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "retry window too large", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.RetryWindow = replicatedstate.MaxSessionRetryWindow + 1
 			return result
 		}(), commit: 1, last: 1, wantError: true},
-		{name: "uninitialized", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "uninitialized", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Initialized = false
 			return result
 		}(), commit: 1, last: 1, wantError: true},
 		{name: "apply below base", profile: raftstore.CapacityProfile{
 			Format: raftstore.CapacityFormatImmutableBase, LogBaseIndex: 100, MaxEntries: 8192,
-		}, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		}, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied = 99
 			return result
 		}(), commit: 100, last: 100, wantError: true},
-		{name: "session count ahead of apply", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "session count ahead of apply", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied, result.SessionCount = 2, 2
 			result.SessionEpochHighWater = 1
 			return result
 		}(), commit: 2, last: 2, wantError: true},
-		{name: "slot count ahead of apply", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "slot count ahead of apply", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied, result.SessionCount, result.SessionSlotCount = 2, 1, 2
 			result.SessionEpochHighWater = 1
 			return result
 		}(), commit: 2, last: 2, wantError: true},
-		{name: "session epoch high-water ahead of apply", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "session epoch high-water ahead of apply", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied, result.SessionEpochHighWater = 2, 3
 			return result
 		}(), commit: 2, last: 2, wantError: true},
-		{name: "apply ahead of commit", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "apply ahead of commit", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.Applied = 2
 			return result
 		}(), commit: 1, last: 2, wantError: true},
-		{name: "checkpoint ahead of apply", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "checkpoint ahead of apply", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.CheckpointApplied = result.Applied + 1
 			return result
 		}(), commit: 2, last: 2, wantError: true},
 		{name: "commit ahead of last", profile: base, apply: baseApply, commit: 2, last: 1, wantError: true},
-		{name: "session capacity exceeded", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "session capacity exceeded", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.MaxSessions, result.Applied, result.SessionCount = 1, 3, 2
 			result.SessionEpochHighWater = 2
 			return result
 		}(), commit: 3, last: 3, wantError: true},
-		{name: "retry ring capacity exceeded", profile: base, apply: func() sqldriver.ReplicatedApplyCapacityProfile {
+		{name: "retry ring capacity exceeded", profile: base, apply: func() clusterdriver.ReplicatedApplyCapacityProfile {
 			result := baseApply
 			result.RetryWindow = 2
 			result.Applied, result.SessionCount, result.SessionSlotCount = 4, 1, 3
@@ -162,8 +162,8 @@ func TestImmutableBaseApplyCapacityAdvancedBase(t *testing.T) {
 	profile := raftstore.CapacityProfile{
 		Format: raftstore.CapacityFormatImmutableBase, LogBaseIndex: 100, MaxEntries: 4096,
 	}
-	apply := sqldriver.ReplicatedApplyCapacityProfile{
-		ApplyFormat:           sqldriver.ReplicatedApplyFormat,
+	apply := clusterdriver.ReplicatedApplyCapacityProfile{
+		ApplyFormat:           clusterdriver.ReplicatedApplyFormat,
 		MaxSessions:           128,
 		RetryWindow:           8,
 		Initialized:           true,

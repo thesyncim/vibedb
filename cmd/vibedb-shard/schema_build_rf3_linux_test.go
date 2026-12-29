@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -23,7 +24,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type schemaBuildTestArtifact string
@@ -49,7 +49,7 @@ func (f schemaBuildOpener) OpenShardControl(ctx context.Context, node rafttransp
 	return f(ctx, node)
 }
 
-func buildSchemaThroughControl(t *testing.T, activator *rf3SchemaActivator, request schemainstall.BuildRequest, sql string, replica byte) sqldriver.ReplicatedSchemaDDLTarget {
+func buildSchemaThroughControl(t *testing.T, activator *rf3SchemaActivator, request schemainstall.BuildRequest, sql string, replica byte) clusterdriver.ReplicatedSchemaDDLTarget {
 	t.Helper()
 	deadline := func() time.Time { return time.Now().Add(10 * time.Second) }
 	peer := rafttransport.PeerIdentity{Node: [16]byte{replica}, TrustDomain: rafttransport.TrustDomain{
@@ -152,7 +152,7 @@ func TestRF3SchemaBuildReplicasAndExactPrepareCut(t *testing.T) {
 		write, empty bool
 	}{{name: "nothing"}, {name: "empty entry", empty: true}, {name: "write", write: true}, {name: "write and empty entry", write: true, empty: true}} {
 		t.Run(after.name, func(t *testing.T) {
-			var first sqldriver.ReplicatedSchemaDDLTarget
+			var first clusterdriver.ReplicatedSchemaDDLTarget
 			for replica := 1; replica <= 3; replica++ {
 				options := rf3testfixture.DurableGatewayMemberProfiles()[rf3testfixture.DurableGatewayDataAGroup]
 				options.SchemaStatements, options.GlobalIndexes = nil, nil

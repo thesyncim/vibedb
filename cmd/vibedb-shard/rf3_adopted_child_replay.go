@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // An inventory-restored child already belongs to the serving owner. Replaying
@@ -23,8 +23,8 @@ type rf3AdoptedChildReplay struct {
 }
 
 type rf3AdoptedChildApply interface {
-	Identity() (sqldriver.ReplicatedApplyIdentity, error)
-	CapacityQualificationProfile() (sqldriver.ReplicatedApplyCapacityProfile, error)
+	Identity() (clusterdriver.ReplicatedApplyIdentity, error)
+	CapacityQualificationProfile() (clusterdriver.ReplicatedApplyCapacityProfile, error)
 }
 
 func (executor *rf3AdoptedChildReplay) ExecuteSplitAction(context.Context, *splitcontroller.Plan, splitcontroller.Observation, splitcontroller.Action) error {

@@ -5,11 +5,11 @@ import (
 	"context"
 	"slices"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
@@ -138,7 +138,7 @@ func (statement *replicatedSQLBoundStatement) mutationInput(
 			// put validates its schema and physical key at the replicated apply
 			// point and retains one affected row for inserts and replacements.
 			kind = replication.MutationPut
-		} else if sqldriver.ReplicatedConflictProgram(prepared.statement.Insert.OnConflictUpdate) {
+		} else if clusterdriver.ReplicatedConflictProgram(prepared.statement.Insert.OnConflictUpdate) {
 			kind = replication.MutationPutConflict
 		}
 		var tuple replicatedSQLKeyTuple

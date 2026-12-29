@@ -6,9 +6,10 @@ import (
 	"runtime/trace"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -165,7 +166,7 @@ type replicatedSQLAsOfReadSource interface {
 		context.Context,
 		*replicatedstate.AsOfReadCut,
 		query.ExecOptions,
-	) (*sqldriver.ReplicatedReadSession, error)
+	) (*clusterdriver.ReplicatedReadSession, error)
 }
 
 func (frame *replicatedSQLLease) beginAttempt(ctx context.Context, budget replicatedSQLBudget, req *ShardRequest, withExtensions bool) (query.ExecOptions, func(), error) {
@@ -213,7 +214,7 @@ func executeFencedSQLBudgetAsOf(
 }
 
 func executeFencedSQLBudget(ctx context.Context, source interface {
-	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error)
 }, cut *replicatedstate.DataReadCut, req *ShardRequest, budget replicatedSQLBudget, frame *replicatedSQLLease, semanticDirect bool) (res fencedSQLResult, err error) {
 	defer res.checkContext(ctx, &err)
 	if !req.validFencedSQLRead(true) {
@@ -294,7 +295,7 @@ func executeFencedSQLPointBudget(
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, &frame.cancel, err) }()
 	if reusable, ok := source.(interface {
 		AcquireReplicatedTrustedPointReadInto(context.Context, replication.RelationID, []byte,
-			replicatedstate.PointReadResult, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
+			replicatedstate.PointReadResult, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *clusterdriver.ReplicatedReadLease) error
 	}); ok && point.Fence.Applied != 0 && point.Fence.RelationManifestDigest != ([32]byte{}) {
 		err := reusable.AcquireReplicatedTrustedPointReadInto(ctx, primary.Relation, primary.Keys[0],
 			point, primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
@@ -307,7 +308,7 @@ func executeFencedSQLPointBudget(
 	}
 	if reusable, ok := source.(interface {
 		AcquireReplicatedPointReadInto(context.Context, replication.RelationID, []byte, bool,
-			[]byte, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
+			[]byte, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *clusterdriver.ReplicatedReadLease) error
 	}); ok {
 		err := reusable.AcquireReplicatedPointReadInto(ctx, primary.Relation, primary.Keys[0],
 			point.Found, point.Value, primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
@@ -345,7 +346,7 @@ func executeFencedSQLPointBudget(
 // The caller keeps its read cut and memory reservation alive for the call.
 func executeFencedSQLSession(
 	ctx context.Context,
-	session *sqldriver.ReplicatedReadSession,
+	session *clusterdriver.ReplicatedReadSession,
 	req *ShardRequest,
 	budget replicatedSQLBudget,
 	frame *replicatedSQLLease,
@@ -370,14 +371,14 @@ func executeFencedSQLSession(
 
 func executeFencedSQLLease(
 	ctx context.Context,
-	lease *sqldriver.ReplicatedReadLease,
+	lease *clusterdriver.ReplicatedReadLease,
 	req *ShardRequest,
 	budget replicatedSQLBudget,
 	frame *replicatedSQLLease,
 	semanticDirect bool,
 ) (res fencedSQLResult, err error) {
 	if lease == nil {
-		return fencedSQLResult{}, sqldriver.ErrReplicatedReadLeaseClosed
+		return fencedSQLResult{}, clusterdriver.ErrReplicatedReadLeaseClosed
 	}
 	// Finish invalidates the lease on normal return. During a panic these
 	// defers close the cursor and retire its still-active execution slot.

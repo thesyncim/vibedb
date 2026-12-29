@@ -5,10 +5,10 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -52,7 +52,7 @@ func TestWALGenerationActivationSurvivesEveryRestartBoundary(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	preparation, err := apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {
@@ -72,7 +72,7 @@ func TestWALGenerationActivationSurvivesEveryRestartBoundary(t *testing.T) {
 	}
 	if _, err := apply.ApplyNormal(raftmodel.ApplyMeta{
 		Index: 2, Term: 2, Type: pb.EntryNormal,
-	}, nil); !errors.Is(err, sqldriver.ErrReplicatedApplyBusy) {
+	}, nil); !errors.Is(err, clusterdriver.ErrReplicatedApplyBusy) {
 		t.Fatalf("committed suffix crossed selected base fence: %v", err)
 	}
 	if _, _, err := wal.InitialState(); !errors.Is(err, raftstore.ErrGenerationActivationPending) {
@@ -108,13 +108,13 @@ func TestWALGenerationActivationSurvivesEveryRestartBoundary(t *testing.T) {
 	}
 	if _, err := recoveredApply.ApplyNormal(raftmodel.ApplyMeta{
 		Index: 2, Term: 2, Type: pb.EntryNormal,
-	}, nil); !errors.Is(err, sqldriver.ErrReplicatedApplyBusy) {
+	}, nil); !errors.Is(err, clusterdriver.ErrReplicatedApplyBusy) {
 		t.Fatalf("special activation open served before WAL commit: %v", err)
 	}
 	recoveredApply.CompleteGenerationActivation(raftstore.GenerationActivationCompletion{})
 	if _, err := recoveredApply.ApplyNormal(raftmodel.ApplyMeta{
 		Index: 2, Term: 2, Type: pb.EntryNormal,
-	}, nil); !errors.Is(err, sqldriver.ErrReplicatedApplyBusy) {
+	}, nil); !errors.Is(err, clusterdriver.ErrReplicatedApplyBusy) {
 		t.Fatalf("zero completion released activation fence: %v", err)
 	}
 	if err := selected.CommitGenerationSelection(recoveredApply); err != nil {
@@ -211,7 +211,7 @@ func TestWALGenerationCompletionKeepsOpenApplyLive(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	preparation, err := apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {
@@ -241,7 +241,7 @@ func TestWALGenerationCompletionKeepsOpenApplyLive(t *testing.T) {
 	apply.CompleteGenerationActivation(raftstore.GenerationActivationCompletion{})
 	if _, err := apply.ApplyNormal(raftmodel.ApplyMeta{
 		Index: 2, Term: 2, Type: pb.EntryNormal,
-	}, nil); !errors.Is(err, sqldriver.ErrReplicatedApplyBusy) {
+	}, nil); !errors.Is(err, clusterdriver.ErrReplicatedApplyBusy) {
 		t.Fatalf("zero completion released live apply fence: %v", err)
 	}
 	if err := selected.CommitGenerationSelection(apply); err != nil {
@@ -313,7 +313,7 @@ func TestPrepareWALGenerationRejectsCrossShardApplyBeforeBuild(t *testing.T) {
 	if _, err := secondApply.InstallSnapshot(secondBootstrap); err != nil {
 		t.Fatal(err)
 	}
-	preparation, err := secondApply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := secondApply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {

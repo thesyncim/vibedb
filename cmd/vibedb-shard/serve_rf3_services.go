@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterbackupservice"
@@ -19,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // rf3Services assembles the node before launching the peer. Partial
@@ -273,9 +273,9 @@ func (s *rf3Services) openChildren() error {
 func (s *rf3Services) openSplits() error {
 	manifest, profile, policy := s.manifest, s.profile, s.policy
 	var err error
-	var topologyActions func(raftmember.RuntimeIdentity, *splitcontroller.RuntimeStoreLease, *sqldriver.ReplicatedApply) (rf3SplitTopologyActions, error)
+	var topologyActions func(raftmember.RuntimeIdentity, *splitcontroller.RuntimeStoreLease, *clusterdriver.ReplicatedApply) (rf3SplitTopologyActions, error)
 	if s.frontendProfile == nil && len(manifest.GatewaySeeds) != 0 {
-		topologyActions = func(identity raftmember.RuntimeIdentity, lease *splitcontroller.RuntimeStoreLease, apply *sqldriver.ReplicatedApply) (rf3SplitTopologyActions, error) {
+		topologyActions = func(identity raftmember.RuntimeIdentity, lease *splitcontroller.RuntimeStoreLease, apply *clusterdriver.ReplicatedApply) (rf3SplitTopologyActions, error) {
 			return newRF3ProxiedSplitTopologyActions(profile, serviceauthz.Authority{Node: profile.LocalIdentity().Node, Generation: policy.Generation()}, manifest.GatewaySeeds, identity, lease, apply)
 		}
 	}

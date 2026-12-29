@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
@@ -168,13 +169,13 @@ func prepareRF3ChildSQL(
 	if !rf3SplitChildSchemaMatchesRetained(template, target.SQL) {
 		return splitcontroller.ErrChildPreparation
 	}
-	if database, err := sqldriver.OpenReplicatedShardStore(path, target.SQL); err == nil {
+	if database, err := clusterdriver.OpenReplicatedShardStore(path, target.SQL); err == nil {
 		// Binding and apply reservation are separate durable catalog writes.
 		// Resume the narrow crash window between them without attempting DDL
 		// against an already-bound (and therefore write-fenced) store.
 		return errors.Join(database.ReserveReplicatedChildApply(target.SQL, target.Apply), database.Close())
 	}
-	local := sqldriver.ShardStoreIdentity{
+	local := clusterdriver.ShardStoreIdentity{
 		Distribution: distribution.DistributionName(target.SQL.Binding.Distribution),
 		Shard:        distribution.ShardID(target.SQL.Binding.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(
@@ -182,7 +183,7 @@ func prepareRF3ChildSQL(
 		),
 		LogID: target.SQL.LogID,
 	}
-	database, err := sqldriver.InitializeShardStoreIdentity(path, local)
+	database, err := clusterdriver.InitializeShardStoreIdentity(path, local)
 	if err != nil {
 		return errors.Join(splitcontroller.ErrChildPreparation, err)
 	}
@@ -234,7 +235,7 @@ func prepareRF3ChildSQL(
 func verifyRF3PreparedChildSQL(
 	path string, target splitcontroller.ChildReplicaTarget,
 ) error {
-	database, err := sqldriver.OpenReplicatedShardStore(path, target.SQL)
+	database, err := clusterdriver.OpenReplicatedShardStore(path, target.SQL)
 	if err != nil {
 		return err
 	}

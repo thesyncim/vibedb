@@ -3,9 +3,9 @@ package rf3testfixture
 import (
 	"crypto/sha256"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -21,21 +21,21 @@ const (
 // gateway RF3 process gates and the shard command's strict-manifest preflight.
 // Each data group also hosts the other table's exact global-index relation.
 func DurableGatewayMemberProfiles() [DurableGatewayGroups]MemberOptions {
-	authority := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
 		ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13,
 		RoutingVersion: 17, RouteGeneration: 19}
-	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
+	apply := clusterdriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		}}
-	emailGlobalIndex := func(table string, indexID uint64) []sqldriver.ReplicatedGlobalIndexRelation {
-		return []sqldriver.ReplicatedGlobalIndexRelation{{
+	emailGlobalIndex := func(table string, indexID uint64) []clusterdriver.ReplicatedGlobalIndexRelation {
+		return []clusterdriver.ReplicatedGlobalIndexRelation{{
 			Relation: 2, Table: table, IndexID: indexID, Incarnation: 1,
 			LocatorCount: 1, Unique: true,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			BucketBits:    distribution.DefaultVirtualBucketBits,

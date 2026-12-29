@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
@@ -23,7 +24,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/orderedkey"
@@ -108,7 +108,7 @@ func TestDevClusterManifestResumeIsCanonicalAndDoesNotReprovision(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		image, err := sqldriver.ValidateReplicatedSchemaCatalogImage(imageRaw)
+		image, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(imageRaw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,7 +406,7 @@ func TestInitializeDevRF3BindsHotSplitSourceToDataGroup(t *testing.T) {
 	if source.Table != devDataTable || source.SchemaGeneration != 1 || source.RelationManifestDigest == ([32]byte{}) || len(source.Replicas) != 3 || len(source.LocalIndexes) != 0 {
 		t.Fatalf("source=%+v", source)
 	}
-	if source.Placement.Format != sqldriver.ReplicatedPlacementProfileFormat ||
+	if source.Placement.Format != clusterdriver.ReplicatedPlacementProfileFormat ||
 		len(source.Placement.ShardKeys) != 1 || source.Placement.ShardKeys[0] != devDataPrimaryKey ||
 		source.Placement.TupleVersion != uint16(distribution.CurrentTupleVersion) ||
 		source.Placement.MapperVersion != uint16(distribution.NativeMapperVersion) ||
@@ -730,13 +730,13 @@ func prepareDevTestReplica(
 	if err != nil {
 		t.Fatal(err)
 	}
-	apply := sqldriver.ReplicatedApplyOptions{
+	apply := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
 			MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{primaryKey},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{primaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -765,7 +765,7 @@ func prepareDevTestReplica(
 		Identity:    identity, Key: key,
 		WAL:       minimumDevTestWALOptions(),
 		Bootstrap: bootstrap,
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 			SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 		},
@@ -1015,9 +1015,9 @@ func writeDevTestProcessManifest(
 		Distribution: prepare.Distribution, Shard: prepare.Shard,
 		AllocationGeneration: prepare.AllocationGeneration, ShardIncarnation: shardIncarnation,
 		GroupID: groupID, MemberID: prepare.MemberID, StoreID: storeID}
-	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: prepare.Apply.MaxSessions, RetryWindow: prepare.Apply.RetryWindow,
+	apply := clusterdriver.ReplicatedApplyOptions{MaxSessions: prepare.Apply.MaxSessions, RetryWindow: prepare.Apply.RetryWindow,
 		TxnLimits: durable.TxnLimits{MaxTables: prepare.Apply.MaxTables, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
-		Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: prepare.Apply.ShardKeys, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}
@@ -1027,7 +1027,7 @@ func writeDevTestProcessManifest(
 		Root: filepath.Dir(member.ServeManifest), Table: prepare.Table, CreateTable: prepare.CreateTable,
 		Identity: identity, Key: raftstore.Key{ID: "dev-restart-profile-key", Wrapped: []byte("opaque")},
 		WAL: minimumDevTestWALOptions(), Bootstrap: bootstrap,
-		Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: prepare.Authority.ActivePolicyGeneration,
+		Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: prepare.Authority.ActivePolicyGeneration,
 			ProtectionEpoch: prepare.Authority.ProtectionEpoch, OwnershipEpoch: prepare.Authority.OwnershipEpoch,
 			SchemaGeneration: prepare.Authority.SchemaGeneration, RoutingVersion: prepare.Authority.RoutingVersion,
 			RouteGeneration: prepare.Authority.RouteGeneration},
@@ -1050,17 +1050,17 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 		ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 1, ShardIncarnation: [16]byte{3}, GroupID: [16]byte{4},
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 		SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 	}
-	apply := sqldriver.ReplicatedApplyOptions{
+	apply := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
 			MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:    sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:    clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: []string{devDataPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -1069,7 +1069,7 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 	wal := minimumDevTestWALOptions()
 	bootstrap := rf3testfixture.InitialBootstrap([]uint64{1, 2, 3})
 	bootstrap.TopologyRecoveryEpoch = group.TopologyRecoveryEpoch
-	var portable [3]sqldriver.ReplicatedSchemaCatalogImage
+	var portable [3]clusterdriver.ReplicatedSchemaCatalogImage
 	var local [3][32]byte
 	var machine [3][32]byte
 	var logical [3][32]byte
@@ -1123,12 +1123,12 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 		if err != nil {
 			t.Fatal(err)
 		}
-		portable[index], err = sqldriver.ValidateReplicatedSchemaCatalogImage(raw)
+		portable[index], err = clusterdriver.ValidateReplicatedSchemaCatalogImage(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
 		local[index] = prepared.Base.RelationManifestDigest
-		logical[index], err = sqldriver.ReplicatedRelationManifestDigest(prepared.Base)
+		logical[index], err = clusterdriver.ReplicatedRelationManifestDigest(prepared.Base)
 		if err != nil {
 			t.Fatal(err)
 		}

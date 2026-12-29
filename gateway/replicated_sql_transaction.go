@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -181,7 +182,7 @@ type replicatedSQLPlanWorkspace struct {
 	strArgsBuf        []string
 	boundWrites       []BoundWritePlan
 	statements        []replicatedSQLBoundStatement
-	bindScratch       sqldriver.ConstraintBindScratch
+	bindScratch       clusterdriver.ConstraintBindScratch
 	insertLayout      query.InsertFlatLayout
 	insertPlan        sqldriver.FlatInsertPlan
 	insertTape        []vibejson.IndexEntry
@@ -517,7 +518,7 @@ func (p *replicatedSQLPlanner) bindMutation(statement *replicatedSQLBoundStateme
 	}
 	p.insertBytes += rowBytes
 	insert := prepared.statement.Insert
-	if insert.Returning == nil && sqldriver.ReplicatedConflictProgram(insert.OnConflictUpdate) {
+	if insert.Returning == nil && clusterdriver.ReplicatedConflictProgram(insert.OnConflictUpdate) {
 		action, err := sqldriver.BindConflictDefaults(
 			insert.OnConflictUpdate, p.snapshot.declaredTableConstraints(prepared.table),
 			int(tableProfile.MaxDocumentBytes), sqlExprEnv(p.ctx, p.executor.clusterIDGen()),
@@ -525,7 +526,7 @@ func (p *replicatedSQLPlanner) bindMutation(statement *replicatedSQLBoundStateme
 		if err != nil {
 			return err
 		}
-		statement.conflictProgram, err = sqldriver.EncodeReplicatedConflictProgram(action, args, types)
+		statement.conflictProgram, err = clusterdriver.EncodeReplicatedConflictProgram(action, args, types)
 		return err
 	}
 	return nil

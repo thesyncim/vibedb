@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -13,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -35,8 +35,8 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 					Shard: string(source.Shard), AllocationGeneration: uint64(source.AllocationGeneration), MemberID: source.Replicas[0].Member, StoreID: source.Replicas[0].StoreID},
 				Authority: entry.SQL.Binding.Authority, Bootstrap: rf3testfixture.InitialBootstrap([]uint64{1, 2, 3}),
 				WAL: rf3testfixture.DurableGatewayWALOptions(), Key: raftstore.Key{ID: "composed-schema-key", Wrapped: []byte("wrapped")},
-				Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: entry.Template.MaxSessions, RetryWindow: entry.Template.RetryWindow,
-					TxnLimits: entry.Template.TxnLimits, Placement: sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format,
+				Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: entry.Template.MaxSessions, RetryWindow: entry.Template.RetryWindow,
+					TxnLimits: entry.Template.TxnLimits, Placement: clusterdriver.ReplicatedPlacementProfile{Format: entry.Template.Format,
 						ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 						Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}}
 			options.Bootstrap.TopologyRecoveryEpoch = source.Group.TopologyRecoveryEpoch
@@ -61,7 +61,7 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 			}
 			entry.Template.MaxBatchDocuments, entry.Template.MaxBatchBytes = entry.SQL.UserLimits.MaxBatchDocuments, entry.SQL.UserLimits.MaxBatchBytes
 			source.Command.RelationManifestDigest = entry.RelationManifestDigest
-			logical, err := sqldriver.ReplicatedRelationManifestDigest(entry.SQL)
+			logical, err := clusterdriver.ReplicatedRelationManifestDigest(entry.SQL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -155,10 +155,10 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 				if replica.SQL.RelationCount != entry.SQL.RelationCount {
 					t.Fatal("allocator lost bundle relation")
 				}
-				if err := sqldriver.ValidateReplicatedChildSchema(replica.SQL, options.CreateTable, options.SchemaStatements, options.GlobalIndexes); err != nil {
+				if err := clusterdriver.ValidateReplicatedChildSchema(replica.SQL, options.CreateTable, options.SchemaStatements, options.GlobalIndexes); err != nil {
 					t.Fatal(err)
 				}
-				actual, err := sqldriver.ReplicatedSchemaManifest(replica.SQL, replica.Apply.Placement, entry.LocalIndexes)
+				actual, err := clusterdriver.ReplicatedSchemaManifest(replica.SQL, replica.Apply.Placement, entry.LocalIndexes)
 				if err != nil || actual != target.RelationManifestDigest || actual == entry.RelationManifestDigest {
 					t.Fatalf("child domain mismatch: %v", err)
 				}

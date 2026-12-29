@@ -8,13 +8,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"path/filepath"
 	"slices"
@@ -191,7 +191,7 @@ func inspectDevPreparedBundleRoute(
 	// startup. A killed io_uring owner can retain kernel file references after
 	// reaping, so share one bounded lock-admission deadline across this route.
 	// Only lock acquisition waits; schema validation and recovery run once.
-	opening := sqldriver.ReplicatedOpenOptions{WriterLockContext: context.Background(),
+	opening := clusterdriver.ReplicatedOpenOptions{WriterLockContext: context.Background(),
 		WriterLockDeadline: time.Now().Add(devStartupWriterLockWait)}
 	for index, member := range members {
 		prefix := fmt.Sprintf("%s-member-%d", role, index+1)
@@ -220,12 +220,12 @@ func inspectDevPreparedBundleRoute(
 		if readErr != nil {
 			return devPreparedRoute{}, errors.Join(errDevCluster, readErr)
 		}
-		var image sqldriver.ReplicatedSchemaCatalogImage
+		var image clusterdriver.ReplicatedSchemaCatalogImage
 		var imageErr error
 		if proof := member.fresh; proof != nil {
 			digest := sha256.Sum256(imageRaw)
 			if proof.catalog != digest {
-				proof.image, proof.store, proof.state, imageErr = sqldriver.InspectFreshBootstrap(filepath.Join(devMemberRoot(member), "member.vdb.tables"), imageRaw)
+				proof.image, proof.store, proof.state, imageErr = clusterdriver.InspectFreshBootstrap(filepath.Join(devMemberRoot(member), "member.vdb.tables"), imageRaw)
 				if imageErr == nil {
 					proof.catalog = digest
 					proof.sql, proof.apply = [32]byte{}, [32]byte{}
@@ -233,7 +233,7 @@ func inspectDevPreparedBundleRoute(
 			}
 			image = proof.image
 		} else {
-			image, imageErr = sqldriver.ValidateReplicatedSchemaCatalogImage(imageRaw)
+			image, imageErr = clusterdriver.ValidateReplicatedSchemaCatalogImage(imageRaw)
 		}
 		if imageErr != nil {
 			return devPreparedRoute{}, errors.Join(errDevCluster, imageErr)
@@ -370,8 +370,8 @@ func readDevReplicatedTableProfile(
 	table string, primaryKeys []string,
 	group raftmember.GroupKey,
 	requestLedgerIdentity replication.Digest,
-	image sqldriver.ReplicatedSchemaCatalogImage,
-	opening ...sqldriver.ReplicatedOpenOptions,
+	image clusterdriver.ReplicatedSchemaCatalogImage,
+	opening ...clusterdriver.ReplicatedOpenOptions,
 ) (gateway.ReplicatedTableProfile, [32]byte, error) {
 	profile, _, digest, err := readDevReplicatedBundleProfile(member, distributionName, shard, table, primaryKeys,
 		group, requestLedgerIdentity, nil, image, opening...)
@@ -389,8 +389,8 @@ func readDevReplicatedBundleProfile(
 	group raftmember.GroupKey,
 	requestLedgerIdentity replication.Digest,
 	globals []devTableGlobalIndex,
-	image sqldriver.ReplicatedSchemaCatalogImage,
-	opening ...sqldriver.ReplicatedOpenOptions,
+	image clusterdriver.ReplicatedSchemaCatalogImage,
+	opening ...clusterdriver.ReplicatedOpenOptions,
 ) (gateway.ReplicatedTableProfile, []gateway.ReplicatedTableProfile, [32]byte, error) {
 	fail := func(err error) (gateway.ReplicatedTableProfile, []gateway.ReplicatedTableProfile, [32]byte, error) {
 		return gateway.ReplicatedTableProfile{}, nil, [32]byte{}, err
@@ -404,8 +404,8 @@ func readDevReplicatedBundleProfile(
 	if err != nil {
 		return fail(errors.Join(errDevCluster, err))
 	}
-	var identity sqldriver.ReplicatedShardStoreIdentity
-	var apply sqldriver.ReplicatedApplyIdentity
+	var identity clusterdriver.ReplicatedShardStoreIdentity
+	var apply clusterdriver.ReplicatedApplyIdentity
 	proof := member.fresh
 	if proof != nil && proof.sql == sha256.Sum256(identityRaw) && proof.apply == sha256.Sum256(applyRaw) {
 		identity, apply = proof.store, proof.state
@@ -427,19 +427,19 @@ func readDevReplicatedBundleProfile(
 	if err != nil {
 		return fail(err)
 	}
-	expectedBinding := sqldriver.ReplicatedShardStoreBinding{
+	expectedBinding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 		TopologyRecoveryEpoch: group.TopologyRecoveryEpoch,
 		Distribution:          string(distributionName), Shard: string(shard),
 		AllocationGeneration: 1, ShardIncarnation: group.ShardIncarnation,
 		GroupID: group.GroupID, MemberID: member.Member, StoreID: storeID,
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 			SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 		},
 	}
-	expectedPlacement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(primaryKeys),
+	expectedPlacement := clusterdriver.ReplicatedPlacementProfile{
+		Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(primaryKeys),
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,
 		Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -468,7 +468,7 @@ func readDevReplicatedBundleProfile(
 		return fail(errDevCluster)
 	}
 	relation := identity.Relations[0]
-	if relation.Relation != 1 || relation.Kind != sqldriver.ReplicatedShardRelationJSON ||
+	if relation.Relation != 1 || relation.Kind != clusterdriver.ReplicatedShardRelationJSON ||
 		relation.Table != table || relation.Limits != identity.UserLimits ||
 		identity.UserLimits.MaxKeyBytes <= 0 ||
 		identity.UserLimits.MaxKeyBytes > replication.MaxMutationKeyBytes ||
@@ -479,7 +479,7 @@ func readDevReplicatedBundleProfile(
 	manifestDigest := image.RelationManifestDigest
 	if proof == nil {
 		var manifestErr error
-		database, err := sqldriver.OpenReplicatedShardStoreWithApply(
+		database, err := clusterdriver.OpenReplicatedShardStoreWithApply(
 			filepath.Join(root, "member.vdb"), identity, apply, opening...,
 		)
 		if err != nil {
@@ -510,7 +510,7 @@ func readDevReplicatedBundleProfile(
 // devGlobalRelationProfiles binds each retained global relation slot to its
 // declared index before publishing it. The profile key is the index path: the
 // relation is placed by the index key in the base table's own distribution.
-func devGlobalRelationProfiles(identity sqldriver.ReplicatedShardStoreIdentity, globals []devTableGlobalIndex,
+func devGlobalRelationProfiles(identity clusterdriver.ReplicatedShardStoreIdentity, globals []devTableGlobalIndex,
 	locatorCount int, schemaGeneration uint64, logical replication.Digest,
 ) ([]gateway.ReplicatedTableProfile, error) {
 	if len(identity.Relations) != 1+len(globals) {
@@ -519,7 +519,7 @@ func devGlobalRelationProfiles(identity sqldriver.ReplicatedShardStoreIdentity, 
 	var profiles []gateway.ReplicatedTableProfile
 	for i, global := range globals {
 		relation, want := identity.Relations[i+1], devTableRelationSQL(global, locatorCount)
-		if relation.Relation != uint16(i+2) || relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+		if relation.Relation != uint16(i+2) || relation.Kind != clusterdriver.ReplicatedShardRelationGlobalIndex ||
 			relation.Table != want.Table || relation.IndexID != want.IndexID || relation.Incarnation != want.Incarnation ||
 			relation.LocatorCount != want.LocatorCount || relation.Unique != want.Unique || relation.KeyEncoding != want.KeyEncoding ||
 			relation.KeyArity != want.KeyArity || relation.TupleVersion != want.TupleVersion ||
@@ -547,8 +547,8 @@ func devMemberRoot(member devClusterMember) string {
 	return filepath.Dir(member.ServeManifest)
 }
 
-func devLogicalSchemaForPreparedImage(identity sqldriver.ReplicatedShardStoreIdentity,
-	machine [sha256.Size]byte, image sqldriver.ReplicatedSchemaCatalogImage,
+func devLogicalSchemaForPreparedImage(identity clusterdriver.ReplicatedShardStoreIdentity,
+	machine [sha256.Size]byte, image clusterdriver.ReplicatedSchemaCatalogImage,
 ) ([sha256.Size]byte, error) {
 	if machine == ([sha256.Size]byte{}) || machine != image.RelationManifestDigest ||
 		identity.RelationManifestDigest != image.LocalRelationManifestDigest || identity.RelationSchemaGeneration != image.SchemaGeneration {
@@ -557,7 +557,7 @@ func devLogicalSchemaForPreparedImage(identity sqldriver.ReplicatedShardStoreIde
 	// The image certifies the placement-bound machine manifest. Public table
 	// profiles instead use the portable logical schema derived from the exact
 	// authenticated SQL identity, never that machine digest.
-	return sqldriver.ReplicatedRelationManifestDigest(identity)
+	return clusterdriver.ReplicatedRelationManifestDigest(identity)
 }
 
 // deriveDevLogicalRangeAuthority certifies the three independent logical

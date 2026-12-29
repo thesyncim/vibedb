@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/pkg/dbjob"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -94,7 +95,7 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if err := s.requireCapability(serviceauthz.CapabilitySchema); err != nil {
 		return nil, err
 	}
-	if driver.HasInternalReplicatedDDLDirective(text) || referencesPhysicalTrigger(parsed) {
+	if clusterdriver.HasInternalReplicatedDDLDirective(text) || referencesPhysicalTrigger(parsed) {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "internal schema DDL directives are reserved")
 	}
 	if err := rejectReplicatedUniqueIndex(text, parsed); err != nil {

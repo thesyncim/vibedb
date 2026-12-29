@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
@@ -33,14 +34,14 @@ func TestLiveRF3CompositePrimaryKey2ColEndToEnd(t *testing.T) {
 	rightRange := distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}
 
 	edgesDDL := `CREATE TABLE edges (src TEXT NOT NULL, dst INTEGER NOT NULL, label TEXT, weight INTEGER DEFAULT 1, code TEXT, PRIMARY KEY (src, dst))`
-	codeGlobalRel := []sqldriver.ReplicatedGlobalIndexRelation{{
+	codeGlobalRel := []clusterdriver.ReplicatedGlobalIndexRelation{{
 		Relation:      2,
 		Table:         "edges__uq_code",
 		IndexID:       201,
 		Incarnation:   1,
 		LocatorCount:  2,
 		Unique:        true,
-		KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+		KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      1,
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,

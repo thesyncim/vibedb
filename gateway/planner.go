@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -68,8 +69,8 @@ type PreparedPlan struct {
 	distribution    distribution.DistributionName
 	spec            distribution.DistributionSpec
 	manifest        *distribution.Manifest
-	constraints     *sqldriver.ConstraintProgram
-	statConstraints *sqldriver.ConstraintProgram
+	constraints     *clusterdriver.ConstraintProgram
+	statConstraints *clusterdriver.ConstraintProgram
 	statPaths       []string
 	groupPaths      []string
 	groupLocal      bool
@@ -135,7 +136,7 @@ type PreparedPlan struct {
 
 type preparedGlobalIndexRead struct {
 	program     GlobalIndexProgram
-	constraints *sqldriver.ConstraintProgram
+	constraints *clusterdriver.ConstraintProgram
 }
 
 type boundGlobalIndexRead struct {
@@ -322,11 +323,11 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	plan.spec = spec
 	plan.manifest = manifest
 	plan.params = plan.statement.Params()
-	plan.constraints = sqldriver.CompileConstraintProgram(placement.Columns, selectStmt.Where)
+	plan.constraints = clusterdriver.CompileConstraintProgram(placement.Columns, selectStmt.Where)
 	if stats, ok := s.Statistics(plan.table); ok {
 		plan.statPaths = appendStatisticsPredicatePaths(nil, stats.AppendColumnPaths(nil), selectStmt.Where)
 		if len(plan.statPaths) != 0 {
-			plan.statConstraints = sqldriver.CompileConstraintProgram(plan.statPaths, selectStmt.Where)
+			plan.statConstraints = clusterdriver.CompileConstraintProgram(plan.statPaths, selectStmt.Where)
 		}
 	}
 	// Group statistics are valid only for base-table keys, before any join
@@ -431,9 +432,9 @@ func (p *PreparedPlan) Bind(args []any) (*BoundPlan, error) {
 
 type planBindScratch struct {
 	indexedWrite    *BoundWritePlan
-	constraints     sqldriver.ConstraintBindScratch
-	statConstraints sqldriver.ConstraintBindScratch
-	globalIndex     sqldriver.ConstraintBindScratch
+	constraints     clusterdriver.ConstraintBindScratch
+	statConstraints clusterdriver.ConstraintBindScratch
+	globalIndex     clusterdriver.ConstraintBindScratch
 }
 
 func (s *planBindScratch) resetForPool() bool {
@@ -500,7 +501,7 @@ func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *
 	var globalIndex *boundGlobalIndexRead
 	var globalEmpty bool
 	if !boundConstraintsSinglePoint(constraints, p.spec.Arity) {
-		var giScratch *sqldriver.ConstraintBindScratch
+		var giScratch *clusterdriver.ConstraintBindScratch
 		if scratch != nil && len(p.readGlobalIndexes) == 1 {
 			giScratch = &scratch.globalIndex
 		}
@@ -596,7 +597,7 @@ func (s *Snapshot) prepareGlobalIndexReads(
 		}
 		paths := metadata.Paths[:metadata.PathCount]
 		plan.readGlobalIndexes = append(plan.readGlobalIndexes, preparedGlobalIndexRead{
-			program: program, constraints: sqldriver.CompileConstraintProgram(paths, where),
+			program: program, constraints: clusterdriver.CompileConstraintProgram(paths, where),
 		})
 	}
 	return nil
@@ -604,7 +605,7 @@ func (s *Snapshot) prepareGlobalIndexReads(
 
 func (p *PreparedPlan) bindGlobalIndexReadWithScratch(
 	args []any,
-	scratch *sqldriver.ConstraintBindScratch,
+	scratch *clusterdriver.ConstraintBindScratch,
 ) (*boundGlobalIndexRead, bool, error) {
 	var best *boundGlobalIndexRead
 	bestCost := math.MaxFloat64

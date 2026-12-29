@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/promotionbatch"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/snapshot"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -43,7 +44,7 @@ type tailTable struct {
 // recycle the rows, even when the caller's own checkpoint fails.
 type tailVoter struct {
 	member string
-	handle *sqldriver.BootstrapTail
+	handle *clusterdriver.BootstrapTail
 	input  chan []storeio.RecoveryBatchEntry
 	done   chan struct{}
 	count  uint64
@@ -208,7 +209,7 @@ func (t *promotionTail) apply(id uint32, rows []storeio.RecoveryBatchEntry) erro
 		}
 		for i, member := range table.GroupRoots {
 			v := &t.voters[i]
-			h, err := sqldriver.OpenBootstrapTail(t.job.Root, member, table.Table)
+			h, err := clusterdriver.OpenBootstrapTail(t.job.Root, member, table.Table)
 			if err != nil {
 				return fmt.Errorf("open private member %s: %w", member, err)
 			}

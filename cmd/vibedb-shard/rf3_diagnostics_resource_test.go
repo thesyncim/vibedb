@@ -8,19 +8,19 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
 type rf3DiagnosticResourceApply struct {
-	resources sqldriver.ReplicatedApplyResourceStats
+	resources clusterdriver.ReplicatedApplyResourceStats
 	err       error
 	calls     int
 }
 
-func (apply *rf3DiagnosticResourceApply) ResourceStats() (sqldriver.ReplicatedApplyResourceStats, error) {
+func (apply *rf3DiagnosticResourceApply) ResourceStats() (clusterdriver.ReplicatedApplyResourceStats, error) {
 	apply.calls++
 	return apply.resources, apply.err
 }
@@ -50,8 +50,8 @@ func rf3DiagnosticTestStats(seed uint64) durable.Stats {
 	}
 }
 
-func rf3DiagnosticTestResources(first uint64) sqldriver.ReplicatedApplyResourceStats {
-	return sqldriver.ReplicatedApplyResourceStats{
+func rf3DiagnosticTestResources(first uint64) clusterdriver.ReplicatedApplyResourceStats {
+	return clusterdriver.ReplicatedApplyResourceStats{
 		System:        rf3DiagnosticTestStats(first),
 		Capture:       rf3DiagnosticTestStats(first + 1),
 		Relations:     [replication.MaxRelationsPerBundle]durable.Stats{rf3DiagnosticTestStats(first + 2), rf3DiagnosticTestStats(first + 3)},
@@ -150,10 +150,10 @@ func TestRF3DiagnosticResourceFailuresAreUnavailable(t *testing.T) {
 	for _, group := range groups {
 		expected[group] = struct{}{}
 	}
-	closed := &rf3DiagnosticResourceApply{err: sqldriver.ErrReplicatedApplyClosed}
-	malformed := &rf3DiagnosticResourceApply{resources: sqldriver.ReplicatedApplyResourceStats{}}
-	tooMany := &rf3DiagnosticResourceApply{resources: sqldriver.ReplicatedApplyResourceStats{
-		RelationCount: uint16(len((sqldriver.ReplicatedApplyResourceStats{}).Relations)) + 1,
+	closed := &rf3DiagnosticResourceApply{err: clusterdriver.ErrReplicatedApplyClosed}
+	malformed := &rf3DiagnosticResourceApply{resources: clusterdriver.ReplicatedApplyResourceStats{}}
+	tooMany := &rf3DiagnosticResourceApply{resources: clusterdriver.ReplicatedApplyResourceStats{
+		RelationCount: uint16(len((clusterdriver.ReplicatedApplyResourceStats{}).Relations)) + 1,
 	}}
 	providers := map[raftmember.GroupKey]rf3DiagnosticApply{
 		groups[0]: &rf3DiagnosticResourceApply{resources: rf3DiagnosticTestResources(1)},
@@ -218,13 +218,13 @@ func TestRF3DiagnosticResourceOverflowFailsClosed(t *testing.T) {
 }
 
 func TestRF3DiagnosticResourceErrorIdentity(t *testing.T) {
-	apply := &rf3DiagnosticResourceApply{err: sqldriver.ErrReplicatedApplyClosed}
+	apply := &rf3DiagnosticResourceApply{err: clusterdriver.ErrReplicatedApplyClosed}
 	group := rf3DiagnosticTestGroup(1)
 	totals := aggregateRF3DiagnosticResources(
 		map[raftmember.GroupKey]struct{}{group: {}},
 		map[raftmember.GroupKey]rf3DiagnosticApply{group: apply}, false,
 	)
-	if totals.available || totals.covered != 0 || totals.failures != 1 || !errors.Is(apply.err, sqldriver.ErrReplicatedApplyClosed) {
+	if totals.available || totals.covered != 0 || totals.failures != 1 || !errors.Is(apply.err, clusterdriver.ErrReplicatedApplyClosed) {
 		t.Fatalf("closed apply totals available=%t covered=%d failures=%d err=%v", totals.available, totals.covered, totals.failures, apply.err)
 	}
 }
@@ -234,8 +234,8 @@ func TestRF3DiagnosticResourceErrorIdentity(t *testing.T) {
 // substitute would fold it even though the logical rows remain unchanged.
 type rf3DiagnosticTableApply struct{ collection *durable.Table }
 
-func (apply rf3DiagnosticTableApply) ResourceStats() (sqldriver.ReplicatedApplyResourceStats, error) {
-	return sqldriver.ReplicatedApplyResourceStats{
+func (apply rf3DiagnosticTableApply) ResourceStats() (clusterdriver.ReplicatedApplyResourceStats, error) {
+	return clusterdriver.ReplicatedApplyResourceStats{
 		Relations:     [replication.MaxRelationsPerBundle]durable.Stats{apply.collection.Stats()},
 		RelationCount: 1,
 	}, nil

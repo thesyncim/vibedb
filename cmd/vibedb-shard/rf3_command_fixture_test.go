@@ -4,11 +4,11 @@ import (
 	"encoding/asn1"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const rf3CommandMembers = 3
@@ -59,8 +59,8 @@ func rf3CommandGroup() raftmember.GroupKey {
 	}
 }
 
-func rf3CommandAuthority() sqldriver.ReplicatedAuthorityProfile {
-	return sqldriver.ReplicatedAuthorityProfile{
+func rf3CommandAuthority() clusterdriver.ReplicatedAuthorityProfile {
+	return clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5,
 		ProtectionEpoch:        7,
 		OwnershipEpoch:         11,

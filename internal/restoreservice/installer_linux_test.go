@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
@@ -108,10 +109,10 @@ func TestGroupInstallerBuildsAndRecoversThreeAuthorityFreeRoots(t *testing.T) {
 
 type heldReplica struct {
 	database   *sqldriver.Database
-	identity   sqldriver.ReplicatedShardStoreIdentity
-	options    sqldriver.ReplicatedApplyOptions
+	identity   clusterdriver.ReplicatedShardStoreIdentity
+	options    clusterdriver.ReplicatedApplyOptions
 	bootstrap  *pb.Snapshot
-	activation sqldriver.ReplicatedChildActivation
+	activation clusterdriver.ReplicatedChildActivation
 	digest     [32]byte
 }
 
@@ -130,14 +131,14 @@ func (f *linuxReplicaFactory) OpenReplica(
 	held := &f.roots[ordinal]
 	if held.database == nil {
 		target := operation.Targets[0]
-		binding := sqldriver.ReplicatedShardStoreBinding{
+		binding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: target.Group.ClusterID, ClusterIncarnation: target.Group.ClusterIncarnation,
 			TopologyRecoveryEpoch: target.Group.TopologyRecoveryEpoch,
 			Distribution:          manifest.State.Binding.Distribution, Shard: manifest.State.Binding.Shard,
 			AllocationGeneration: 1, ShardIncarnation: target.Group.ShardIncarnation,
 			GroupID: target.Group.GroupID, MemberID: target.Replicas[ordinal].Member,
 			StoreID: target.Replicas[ordinal].Store,
-			Authority: sqldriver.ReplicatedAuthorityProfile{
+			Authority: clusterdriver.ReplicatedAuthorityProfile{
 				ActivePolicyGeneration: operation.PolicyGeneration, ProtectionEpoch: 1,
 				OwnershipEpoch: 1, SchemaGeneration: operation.Certificate.Groups[0].SchemaGeneration,
 				RoutingVersion: 1, RouteGeneration: 1,
@@ -159,15 +160,15 @@ func (f *linuxReplicaFactory) OpenReplica(
 		Database: held.database, Identity: held.identity, ApplyOptions: held.options,
 		Bootstrap: held.bootstrap,
 		Recover: func(context.Context, replicatedstate.SnapshotArtifactManifest) (
-			sqldriver.ReplicatedChildActivation, [32]byte, bool, error,
+			clusterdriver.ReplicatedChildActivation, [32]byte, bool, error,
 		) {
 			if held.digest == ([32]byte{}) {
-				return sqldriver.ReplicatedChildActivation{}, [32]byte{}, false, nil
+				return clusterdriver.ReplicatedChildActivation{}, [32]byte{}, false, nil
 			}
 			f.recovers++
 			return held.activation, held.digest, true, nil
 		},
-		Commit: func(_ context.Context, activation sqldriver.ReplicatedChildActivation) ([32]byte, error) {
+		Commit: func(_ context.Context, activation clusterdriver.ReplicatedChildActivation) ([32]byte, error) {
 			held.activation = activation
 			held.digest = sha256.Sum256(append([]byte("replica-root"), byte(ordinal)))
 			f.commits++
@@ -220,8 +221,8 @@ func restoreSourceArtifact(t *testing.T) ([]byte, replicatedstate.SnapshotArtifa
 	}
 }
 
-func newBoundRoot(path string, binding sqldriver.ReplicatedShardStoreBinding, bundle bool) (*sqldriver.Database, error) {
-	database, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+func newBoundRoot(path string, binding clusterdriver.ReplicatedShardStoreBinding, bundle bool) (*sqldriver.Database, error) {
+	database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(binding.Distribution),
 		Shard:                distribution.ShardID(binding.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration),
@@ -257,14 +258,14 @@ func newBoundRoot(path string, binding sqldriver.ReplicatedShardStoreBinding, bu
 	return database, nil
 }
 
-func bindBundle(database *sqldriver.Database, binding sqldriver.ReplicatedShardStoreBinding) (
-	sqldriver.ReplicatedShardStoreIdentity, error,
+func bindBundle(database *sqldriver.Database, binding clusterdriver.ReplicatedShardStoreBinding) (
+	clusterdriver.ReplicatedShardStoreIdentity, error,
 ) {
 	return database.BindReplicatedShardStoreBundle(
-		binding, "docs", []sqldriver.ReplicatedGlobalIndexRelation{{
+		binding, "docs", []clusterdriver.ReplicatedGlobalIndexRelation{{
 			Relation: 2, Table: "email_claims", IndexID: 41, Incarnation: 1,
 			LocatorCount: 1, Unique: true,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			BucketBits:    distribution.DefaultVirtualBucketBits,
@@ -272,13 +273,13 @@ func bindBundle(database *sqldriver.Database, binding sqldriver.ReplicatedShardS
 	)
 }
 
-func restoreApplyOptions() sqldriver.ReplicatedApplyOptions {
-	return sqldriver.ReplicatedApplyOptions{
+func restoreApplyOptions() clusterdriver.ReplicatedApplyOptions {
+	return clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
 			MaxTables: 16, MaxDocuments: 4 * replicatedstate.MaxDistinctMutations, MaxBytes: 384 << 20,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
+		Placement: clusterdriver.ReplicatedPlacementProfile{
 			ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -286,12 +287,12 @@ func restoreApplyOptions() sqldriver.ReplicatedApplyOptions {
 	}
 }
 
-func sourceBinding() sqldriver.ReplicatedShardStoreBinding {
-	return sqldriver.ReplicatedShardStoreBinding{
+func sourceBinding() clusterdriver.ReplicatedShardStoreBinding {
+	return clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: filled16(1), ClusterIncarnation: filled16(2), TopologyRecoveryEpoch: 1,
 		Distribution: "restore", Shard: "source", AllocationGeneration: 1,
 		ShardIncarnation: filled16(3), GroupID: filled16(4), MemberID: 1, StoreID: filled16(5),
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 			SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 		},

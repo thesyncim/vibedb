@@ -7,18 +7,18 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 func TestRF3RecoveryRejectsMissingPhysicalAuthority(t *testing.T) {
 	for _, log := range []rf3RecoveryLog{nil, (*raftstore.Store)(nil), (*raftstore.GroupView)(nil)} {
-		_, _, db, apply, err := openRF3RetainedApply("unopened", log, sqldriver.ReplicatedShardStoreIdentity{}, sqldriver.ReplicatedApplyIdentity{})
+		_, _, db, apply, err := openRF3RetainedApply("unopened", log, clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{})
 		if !errors.Is(err, raftmember.ErrWALUnavailable) || db != nil || apply != nil {
 			t.Fatalf("missing authority accepted: %v", err)
 		}
@@ -58,10 +58,10 @@ type rf3NodeRecoveryFixture struct {
 	node         raftstore.NodeIdentity
 	key          raftstore.Key
 	options      raftstore.NodeStoreOptions
-	applyOptions sqldriver.ReplicatedApplyOptions
+	applyOptions clusterdriver.ReplicatedApplyOptions
 	boots        []raftstore.NodeBootstrap
-	bases        [2]sqldriver.ReplicatedShardStoreIdentity
-	applies      [2]sqldriver.ReplicatedApplyIdentity
+	bases        [2]clusterdriver.ReplicatedShardStoreIdentity
+	applies      [2]clusterdriver.ReplicatedApplyIdentity
 	paths        [2]string
 }
 
@@ -105,9 +105,9 @@ func newRF3NodeRecoveryFixtureWithLearnerAndCreateTable(
 	}
 	fixture := &rf3NodeRecoveryFixture{store: nodeStore, path: path, node: node, key: key, options: options}
 	t.Cleanup(func() { _ = fixture.store.Close() })
-	authority := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1}
-	var bases [2]sqldriver.ReplicatedShardStoreIdentity
-	var applies [2]sqldriver.ReplicatedApplyIdentity
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1}
+	var bases [2]clusterdriver.ReplicatedShardStoreIdentity
+	var applies [2]clusterdriver.ReplicatedApplyIdentity
 	var paths [2]string
 	for i := range boots {
 		group, ok := nodeStore.GroupByID(boots[i].Descriptor.GroupID)
@@ -122,7 +122,7 @@ func newRF3NodeRecoveryFixtureWithLearnerAndCreateTable(
 			}
 			paths[i] = filepath.Join(reservation, "member.vdb")
 		}
-		db, err := sqldriver.InitializeShardStore(paths[i], sqldriver.ShardStoreBinding{Distribution: "data", Shard: distribution.ShardID(fmt.Sprint(i)), AllocationGeneration: 1})
+		db, err := clusterdriver.InitializeShardStore(paths[i], clusterdriver.ShardStoreBinding{Distribution: "data", Shard: distribution.ShardID(fmt.Sprint(i)), AllocationGeneration: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,9 +149,9 @@ func newRF3NodeRecoveryFixtureWithLearnerAndCreateTable(
 		if err != nil {
 			t.Fatal(err)
 		}
-		applyOptions := sqldriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
+		applyOptions := clusterdriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}},
+			Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}},
 		}
 		fixture.applyOptions = applyOptions
 		claim, id, err := raftmember.OpenPreparedNodeApply(group, db, authority, bases[i], applyOptions)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -22,7 +23,7 @@ func TestRF3ChildSchemaCanonicalMetadataPreflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parse := func(raw []byte) ([]sqldriver.ReplicatedGlobalIndexRelation, error) {
+	parse := func(raw []byte) ([]clusterdriver.ReplicatedGlobalIndexRelation, error) {
 		document, err := vibejson.ParseOptions(raw, vibejson.Options{})
 		if err != nil {
 			return nil, err
@@ -46,7 +47,7 @@ func TestRF3ChildSchemaCanonicalMetadataPreflight(t *testing.T) {
 			}
 		})
 	}
-	for _, source := range []string{`[]`, `[""]`, `["` + strings.Repeat("x", sqldriver.ReplicatedChildSchemaMaxBytes) + `"]`} {
+	for _, source := range []string{`[]`, `[""]`, `["` + strings.Repeat("x", clusterdriver.ReplicatedChildSchemaMaxBytes) + `"]`} {
 		document, err := vibejson.ParseOptions([]byte(source), vibejson.Options{})
 		if err != nil {
 			t.Fatal(err)
@@ -111,7 +112,7 @@ func TestRF3RenderRetainedCreateTablePreservesFKSerialIdentityAndNamedChecks(t *
 	if !rf3RetainedCreateTableMatches(rendered, info) {
 		t.Fatalf("rf3RetainedCreateTableMatches(%q) = false, want true", rendered)
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("orders", []string{"/id"}, rendered, nil, nil); err != nil {
+	if err := clusterdriver.ValidateReplicatedChildSchemaDefinition("orders", []string{"/id"}, rendered, nil, nil); err != nil {
 		t.Fatalf("ValidateReplicatedChildSchemaDefinition(%q): %v", rendered, err)
 	}
 	// Changing FK or dropping SERIAL/IDENTITY makes rf3RetainedCreateTableMatches return false.
@@ -133,7 +134,7 @@ func TestRF3RenderRetainedTrigger(t *testing.T) {
 	if !rf3RetainedCreateTableMatches(rendered, info) {
 		t.Fatalf("mismatched child %s", rendered)
 	}
-	if err = sqldriver.ValidateReplicatedChildSchemaDefinition("orders", []string{"/id"}, rendered, nil, nil); err != nil {
+	if err = clusterdriver.ValidateReplicatedChildSchemaDefinition("orders", []string{"/id"}, rendered, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	info.Triggers[0].Message = "modified"

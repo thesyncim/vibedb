@@ -7,13 +7,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // A source node retains its native command/session journal locally. Only the
@@ -22,7 +22,7 @@ import (
 func newRF3ProxiedSplitTopologyActions(profile *rafttransport.PeerTLS,
 	authority serviceauthz.Authority, seeds []nodecontrol.BootstrapGatewaySeed,
 	identity raftmember.RuntimeIdentity, lease *splitcontroller.RuntimeStoreLease,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (rf3SplitTopologyActions, error) {
 	if profile == nil || !authority.Valid() || authority.Node != profile.LocalIdentity().Node ||
 		lease == nil || apply == nil || identity.Group == (raftmember.GroupKey{}) ||

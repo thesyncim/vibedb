@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func newGateway(catalogPath string) (*gateway.Executor, *gateway.CatalogHolder, error) {
@@ -38,9 +38,9 @@ type serveShard struct {
 // returns the shard's endpoint, ownership, and bound address.
 func startShard(t *testing.T, endpoint distribution.EndpointID, own shardservice.Ownership) serveShard {
 	t.Helper()
-	db, err := sqldriver.InitializeShardStore(
+	db, err := clusterdriver.InitializeShardStore(
 		filepath.Join(t.TempDir(), string(own.Shard)+".vdb"),
-		sqldriver.ShardStoreBinding{
+		clusterdriver.ShardStoreBinding{
 			Distribution: own.Distribution, Shard: own.Shard,
 			AllocationGeneration: own.AllocationGeneration,
 		},

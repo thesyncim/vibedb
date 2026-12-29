@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
@@ -48,22 +49,22 @@ func ownedRequest(sql string, params ...Param) *ShardRequest {
 }
 
 // openDB opens a fresh durable catalog under path.
-func openDB(t *testing.T, path string) *sqldriver.Database {
+func openDB(t *testing.T, path string) *clusterdriver.Database {
 	t.Helper()
 	owner := testOwner()
-	binding := sqldriver.ShardStoreBinding{
+	binding := clusterdriver.ShardStoreBinding{
 		Distribution: owner.Distribution, Shard: owner.Shard,
 		AllocationGeneration: owner.AllocationGeneration,
 	}
 	_, statErr := os.Stat(path)
-	var db *sqldriver.Database
+	var db *clusterdriver.Database
 	var err error
 	if os.IsNotExist(statErr) {
-		db, err = sqldriver.InitializeShardStore(path, binding)
+		db, err = clusterdriver.InitializeShardStore(path, binding)
 	} else if statErr != nil {
 		t.Fatalf("stat shard store: %v", statErr)
 	} else {
-		db, err = sqldriver.OpenShardStore(path, binding)
+		db, err = clusterdriver.OpenShardStore(path, binding)
 	}
 	if err != nil {
 		t.Fatalf("open shard store: %v", err)
@@ -1062,8 +1063,8 @@ func TestServerGlobalIndexLookupUsesRawBoundedLane(t *testing.T) {
 	if err := session.Begin(ctx, sqldriver.TxOptions{Isolation: sqldriver.IsolationSerializable}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.ApplyGlobalIndexMutation(
-		ctx, "messages_by_email", 17, 3, key, locator, 2, true, false,
+	if _, err := clusterdriver.ApplyGlobalIndexMutation(
+		session, ctx, "messages_by_email", 17, 3, key, locator, 2, true, false,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1382,7 +1383,7 @@ func TestNewServerClaimsDurableFenceAndReleasesAfterDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewServer(db, owner, Options{}); !errors.Is(err, sqldriver.ErrShardStoreServingClaimed) {
+	if _, err := NewServer(db, owner, Options{}); !errors.Is(err, clusterdriver.ErrShardStoreServingClaimed) {
 		t.Fatalf("second live server = %v, want ErrShardStoreServingClaimed", err)
 	}
 
@@ -1417,7 +1418,7 @@ func TestNewServerClaimsDurableFenceAndReleasesAfterDrain(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not begin draining the admitted connection")
 	}
-	if _, err := NewServer(db, owner, Options{}); !errors.Is(err, sqldriver.ErrShardStoreServingClaimed) {
+	if _, err := NewServer(db, owner, Options{}); !errors.Is(err, clusterdriver.ErrShardStoreServingClaimed) {
 		t.Fatalf("server claim released before connection drain = %v", err)
 	}
 	close(closeRelease)
@@ -1496,8 +1497,8 @@ func TestNewServerRequiresMatchingDurableShardStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		_, err = NewServer(db, testOwner(), Options{})
-		if !errors.Is(err, sqldriver.ErrShardStoreUnbound) {
+		_, err = NewServer(clusterdriver.WrapDatabase(db), testOwner(), Options{})
+		if !errors.Is(err, clusterdriver.ErrShardStoreUnbound) {
 			t.Fatalf("NewServer(unbound) = %v, want ErrShardStoreUnbound", err)
 		}
 	})
@@ -1505,7 +1506,7 @@ func TestNewServerRequiresMatchingDurableShardStore(t *testing.T) {
 	t.Run("mismatch", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "shard.vdb")
 		owner := testOwner()
-		db, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 			Distribution: owner.Distribution, Shard: owner.Shard,
 			AllocationGeneration: owner.AllocationGeneration,
 		})
@@ -1515,7 +1516,7 @@ func TestNewServerRequiresMatchingDurableShardStore(t *testing.T) {
 		defer db.Close()
 		owner.AllocationGeneration++
 		_, err = NewServer(db, owner, Options{})
-		if !errors.Is(err, sqldriver.ErrShardStoreIdentityMismatch) {
+		if !errors.Is(err, clusterdriver.ErrShardStoreIdentityMismatch) {
 			t.Fatalf("NewServer(mismatch) = %v, want ErrShardStoreIdentityMismatch", err)
 		}
 	})

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -236,8 +237,8 @@ func hotMutationVerifyFinalStores(t *testing.T, root string, catalog *gateway.Sn
 		replicaProcessStop(t, process)
 	}
 	replicaProcessStop(t, cold)
-	open := func(path string, base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity, inspect func(*sqldriver.Session)) {
-		database, err := sqldriver.OpenReplicatedShardStoreWithApply(path, base, apply)
+	open := func(path string, base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity, inspect func(*sqldriver.Session)) {
+		database, err := clusterdriver.OpenReplicatedShardStoreWithApply(path, base, apply)
 		if err != nil {
 			t.Fatalf("reopen %s: %v", path, err)
 		}
@@ -269,8 +270,8 @@ func hotMutationVerifyFinalStores(t *testing.T, root string, catalog *gateway.Sn
 		}
 		for _, member := range members {
 			memberRoot := filepath.Join(root, fmt.Sprintf("group-%d-member-%d", group, member))
-			var base sqldriver.ReplicatedShardStoreIdentity
-			var apply sqldriver.ReplicatedApplyIdentity
+			var base clusterdriver.ReplicatedShardStoreIdentity
+			var apply clusterdriver.ReplicatedApplyIdentity
 			read := func(name string) []byte {
 				raw, err := os.ReadFile(filepath.Join(memberRoot, name))
 				if err != nil {

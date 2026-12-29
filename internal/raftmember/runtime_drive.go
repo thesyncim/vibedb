@@ -4,12 +4,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -44,7 +44,7 @@ func (runtime *Runtime) beginEmptyInput() error {
 func (runtime *Runtime) admitCommandOrFail(data []byte) error {
 	if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
 		if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
-			errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
+			errors.Is(err, clusterdriver.ErrReplicatedApplyClosed) {
 			return runtime.fail(err)
 		}
 		return err

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
@@ -36,7 +37,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -75,12 +75,12 @@ func TestRF3CommandProcessDocuments(t *testing.T) {
 	}
 	// This fixture serves the catalog table. Parsing alone cannot detect a
 	// stale split-child template that the serving command will reject at open.
-	base := sqldriver.ReplicatedShardStoreIdentity{UserTable: gateway.ReplicatedCatalogTable}
-	apply := sqldriver.ReplicatedApplyIdentity{
+	base := clusterdriver.ReplicatedShardStoreIdentity{UserTable: gateway.ReplicatedCatalogTable}
+	apply := clusterdriver.ReplicatedApplyIdentity{
 		MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{gateway.ReplicatedCatalogPrimaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -217,13 +217,13 @@ func TestServeRF3ShippedCompositionThreeProcesses(t *testing.T) {
 		// prepared snapshot must carry that same source route generation.
 		authority.RouteGeneration = 1
 	}
-	applyOptions := sqldriver.ReplicatedApplyOptions{
+	applyOptions := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
 			MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{gateway.ReplicatedCatalogPrimaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -1448,7 +1448,7 @@ func rf3CommandPreparedFence(t testing.TB, prepared *rf3testfixture.PreparedMemb
 	return rf3CommandFenceFromApply(t, prepared.Apply)
 }
 
-func rf3CommandFenceFromApply(t testing.TB, apply *sqldriver.ReplicatedApply) raftservice.CommandFence {
+func rf3CommandFenceFromApply(t testing.TB, apply *clusterdriver.ReplicatedApply) raftservice.CommandFence {
 	t.Helper()
 	if apply == nil {
 		t.Fatal("RF3 command fence has no live apply claim")

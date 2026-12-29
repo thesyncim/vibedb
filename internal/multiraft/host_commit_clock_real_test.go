@@ -7,12 +7,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
@@ -95,7 +95,7 @@ func steppedEntryClock(start int64) *hlc.Clock {
 	return hlc.NewClock(func() int64 { return now.Add(1_000) }, hlc.DefaultMaxOffset)
 }
 
-func commitClockSessionOpen(identity sqldriver.ReplicatedShardStoreIdentity, client byte) []byte {
+func commitClockSessionOpen(identity clusterdriver.ReplicatedShardStoreIdentity, client byte) []byte {
 	binding := identity.Binding
 	encoded, err := replication.AppendCommand(nil, replication.Command{
 		Kind:                   replication.CommandSessionOpen,
@@ -144,7 +144,7 @@ func TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart(t *
 	members := make([]rafttransport.Member, replicas)
 	nodes := [replicas]rafttransport.NodeID{{1}, {2}, {3}}
 	clocks := []*hlc.Clock{steppedEntryClock(now), steppedEntryClock(hourBehind), steppedEntryClock(hourBehind)}
-	var commandIdentity sqldriver.ReplicatedShardStoreIdentity
+	var commandIdentity clusterdriver.ReplicatedShardStoreIdentity
 	for index := range replicas {
 		runtime, base, reopen := newRealTransferRuntime(t, identities[index], voters)
 		reopens[index] = reopen
@@ -341,7 +341,7 @@ func orderedKey(t *testing.T, jsonKey string) []byte {
 
 // sizedCommand returns a valid mutation command of exactly size bytes for an
 // open session.
-func sizedCommand(t *testing.T, identity sqldriver.ReplicatedShardStoreIdentity, epoch uint64, size int) []byte {
+func sizedCommand(t *testing.T, identity clusterdriver.ReplicatedShardStoreIdentity, epoch uint64, size int) []byte {
 	t.Helper()
 	binding := identity.Binding
 	const documents = 32
@@ -400,7 +400,7 @@ func TestThreeRealHostsReplicateMaximumCommand(t *testing.T) {
 	hosts := make([]*Host, replicas)
 	members := make([]rafttransport.Member, replicas)
 	nodes := [replicas]rafttransport.NodeID{{1}, {2}, {3}}
-	var commandIdentity sqldriver.ReplicatedShardStoreIdentity
+	var commandIdentity clusterdriver.ReplicatedShardStoreIdentity
 	for index := range replicas {
 		runtime, base, _ := newRealTransferRuntime(t, identities[index], voters)
 		host, err := NewHost(testHostLimits())

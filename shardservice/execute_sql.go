@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -337,7 +338,7 @@ func classifyError(err error) *ShardResponse {
 		return NewErrorResponse(ErrorResourceLimit, err.Error())
 	}
 	if errors.Is(err, query.ErrResultBudget) ||
-		errors.Is(err, sqldriver.ErrGlobalIndexLookupTooLarge) ||
+		errors.Is(err, clusterdriver.ErrGlobalIndexLookupTooLarge) ||
 		errors.Is(err, query.ErrIntermediateBudget) ||
 		errors.Is(err, query.ErrWorkBudget) ||
 		errors.Is(err, query.ErrSpillBudget) ||

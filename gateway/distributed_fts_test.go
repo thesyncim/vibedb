@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibetin/tin"
@@ -69,9 +69,9 @@ func newFTSTestCluster(tb testing.TB, nShards int, docs []ftsTestDoc, perShardDo
 			Epoch:                epoch,
 			RoutingVersion:       version,
 		}
-		db, err := sqldriver.InitializeShardStore(
+		db, err := clusterdriver.InitializeShardStore(
 			filepath.Join(tb.TempDir(), string(id)+".vdb"),
-			sqldriver.ShardStoreBinding{
+			clusterdriver.ShardStoreBinding{
 				Distribution:         ownership.Distribution,
 				Shard:                ownership.Shard,
 				AllocationGeneration: ownership.AllocationGeneration,

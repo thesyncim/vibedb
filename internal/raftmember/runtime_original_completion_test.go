@@ -5,10 +5,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func (machine *runtimeMemoryBatchMachine) ApplyNormalWithCompletion(
@@ -23,7 +23,7 @@ func TestRuntimeOriginalCompletionSurvivesSettlementRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := testApplySessionOpen(sqldriver.ReplicatedShardStoreIdentity{Binding: binding})
+	command := testApplySessionOpen(clusterdriver.ReplicatedShardStoreIdentity{Binding: binding})
 	view, err := replication.OpenCommand(command)
 	if err != nil {
 		t.Fatal(err)

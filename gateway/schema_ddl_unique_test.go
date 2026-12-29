@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -101,13 +102,13 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 
 func TestReplicatedChildSchemaRejectsLocalUniqueIndexButKeepsGlobalUniqueDescriptor(t *testing.T) {
 	const createTable = `CREATE TABLE messages (PRIMARY KEY (tenant_id))`
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(
+	if err := clusterdriver.ValidateReplicatedChildSchemaDefinition(
 		"messages", []string{"/tenant_id"}, createTable,
 		[]string{`CREATE UNIQUE INDEX by_email ON messages (email)`}, nil,
 	); !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) {
 		t.Fatalf("local unique child index error = %v, want ErrReplicatedShardStoreProfile", err)
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(
+	if err := clusterdriver.ValidateReplicatedChildSchemaDefinition(
 		"messages", []string{"/tenant_id"}, createTable,
 		[]string{`CREATE INDEX by_email ON messages (email)`}, nil,
 	); err != nil {

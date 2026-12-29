@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -44,7 +44,7 @@ func TestRF3SplitChildKeyMetadataUsesNodeLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = owner.Close() })
-	set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestPrepareRF3NodeSharedLogAndRuntime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+		set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 		if err != nil {
 			_ = owner.Close()
 			t.Fatal(err)
@@ -276,7 +276,7 @@ func TestServeRF3NodeLogThreeServersRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := prepareRF3GroupSetOnNode(manifests[0], profiles[0], sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifests[0], profiles[0], clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		_ = owner.Close()
 		t.Fatal(err)
@@ -495,7 +495,7 @@ func TestPrepareRF3NodeCrossesInitialWaveBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func rf3CommandFenceFromManifestGroup(t testing.TB, manifest rf3Manifest, index 
 	if err != nil {
 		t.Fatalf("load RF3 command fence identities for group %d: %v", index, err)
 	}
-	digest, err := sqldriver.ReplicatedSchemaManifest(base, applyIdentity.Placement, nil)
+	digest, err := clusterdriver.ReplicatedSchemaManifest(base, applyIdentity.Placement, nil)
 	if err != nil {
 		t.Fatalf("derive RF3 command fence schema for group %d: %v", index, err)
 	}

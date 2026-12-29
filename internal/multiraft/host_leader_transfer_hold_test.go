@@ -5,11 +5,11 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 )
 
@@ -17,7 +17,7 @@ import (
 // leading. newHost builds host index's Host.
 func holdTransferCluster(
 	t *testing.T, newHost func(index int) (*Host, error),
-) (*realTransferCluster, []uint64, sqldriver.ReplicatedShardStoreIdentity) {
+) (*realTransferCluster, []uint64, clusterdriver.ReplicatedShardStoreIdentity) {
 	t.Helper()
 	const replicas = 3
 	identities := realTransferIdentities()
@@ -26,7 +26,7 @@ func holdTransferCluster(
 	registries := make([]*rafttransport.StaticRegistry, 0, replicas)
 	members := make([]rafttransport.Member, replicas)
 	nodes := [replicas]rafttransport.NodeID{{1}, {2}, {3}}
-	var commandIdentity sqldriver.ReplicatedShardStoreIdentity
+	var commandIdentity clusterdriver.ReplicatedShardStoreIdentity
 	for index := range replicas {
 		runtime, base, _ := newRealTransferRuntime(t, identities[index], voters)
 		host, err := newHost(index)
@@ -271,7 +271,7 @@ func TestHostTransferToReadyTargetKeepsEveryProposal(t *testing.T) {
 
 // realTransferSessionOpenFor is a session-open command for its own client, so
 // each one is a distinct log entry.
-func realTransferSessionOpenFor(identity sqldriver.ReplicatedShardStoreIdentity, client byte) []byte {
+func realTransferSessionOpenFor(identity clusterdriver.ReplicatedShardStoreIdentity, client byte) []byte {
 	binding := identity.Binding
 	command := replication.Command{
 		Kind:                   replication.CommandSessionOpen,

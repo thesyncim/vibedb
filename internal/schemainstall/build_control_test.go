@@ -12,21 +12,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-type buildTestFunc func(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error)
+type buildTestFunc func(context.Context, BuildRequest, string) (clusterdriver.ReplicatedSchemaDDLTarget, error)
 
-func (f buildTestFunc) BuildSchema(ctx context.Context, r BuildRequest, sql string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
+func (f buildTestFunc) BuildSchema(ctx context.Context, r BuildRequest, sql string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
 	return f(ctx, r, sql)
 }
 
 type shadowBuildTestFunc func(context.Context, BuildRequest, string) (bool, error)
 
-func (f shadowBuildTestFunc) BuildSchema(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-	return sqldriver.ReplicatedSchemaDDLTarget{}, ErrInvalid
+func (f shadowBuildTestFunc) BuildSchema(context.Context, BuildRequest, string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	return clusterdriver.ReplicatedSchemaDDLTarget{}, ErrInvalid
 }
 
 func (f shadowBuildTestFunc) BuildSchemaShadow(ctx context.Context, request BuildRequest, sql string) (bool, error) {
@@ -65,7 +66,7 @@ func TestSchemaBuildCodecRejectsTruncationAndBounds(t *testing.T) {
 			t.Fatalf("accepted prefix=%d", n)
 		}
 	}
-	for _, n := range []uint64{0, sqldriver.ReplicatedChildSchemaMaxBytes + 1, ^uint64(0)} {
+	for _, n := range []uint64{0, clusterdriver.ReplicatedChildSchemaMaxBytes + 1, ^uint64(0)} {
 		bad := bytes.Clone(raw)
 		binary.LittleEndian.PutUint64(bad[168:176], n)
 		if _, err := ReadBuildRequest(bytes.NewReader(bad)); !errors.Is(err, ErrInvalid) {
@@ -99,15 +100,15 @@ func TestSchemaBuildAuthenticatedClientAndAdmission(t *testing.T) {
 			calls := 0
 			var closeServer func() error
 			s, err := NewBuildControlService(BuildControlOptions{
-				Builder: buildTestFunc(func(_ context.Context, got BuildRequest, text string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
+				Builder: buildTestFunc(func(_ context.Context, got BuildRequest, text string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
 					calls++
 					if got != r || text != sql {
-						return sqldriver.ReplicatedSchemaDDLTarget{}, ErrConflict
+						return clusterdriver.ReplicatedSchemaDDLTarget{}, ErrConflict
 					}
 					if mode == "lost-receipt" {
 						_ = closeServer()
 					}
-					return sqldriver.ReplicatedSchemaDDLTarget{NoOp: true}, nil
+					return clusterdriver.ReplicatedSchemaDDLTarget{NoOp: true}, nil
 				}),
 				Authorize:    func(rafttransport.PeerIdentity, BuildRequest) bool { return mode != "denied" },
 				ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 1, BuildTimeout: time.Second,
@@ -205,7 +206,7 @@ func TestSchemaShadowBuildErrorMappingAndTransientOpen(t *testing.T) {
 	}{
 		{
 			name:           "ddl-conflict-maps-to-conflict",
-			builderErr:     sqldriver.ErrReplicatedSchemaDDLConflict,
+			builderErr:     clusterdriver.ErrReplicatedSchemaDDLConflict,
 			wantErr:        ErrConflict,
 			wantNotUnknown: true,
 		},
@@ -217,7 +218,7 @@ func TestSchemaShadowBuildErrorMappingAndTransientOpen(t *testing.T) {
 		},
 		{
 			name:           "catalog-image-maps-to-invalid",
-			builderErr:     sqldriver.ErrReplicatedSchemaCatalogImage,
+			builderErr:     clusterdriver.ErrReplicatedSchemaCatalogImage,
 			wantErr:        ErrInvalid,
 			wantNotUnknown: true,
 		},
@@ -267,8 +268,8 @@ func TestSchemaShadowBuildErrorMappingAndTransientOpen(t *testing.T) {
 	t.Run("build-preserves-invalid-without-outcome-unknown", func(t *testing.T) {
 		request, sql, peer := buildFixture()
 		service, err := NewBuildControlService(BuildControlOptions{
-			Builder: buildTestFunc(func(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-				return sqldriver.ReplicatedSchemaDDLTarget{}, sqldriver.ErrReplicatedSchemaCatalogImage
+			Builder: buildTestFunc(func(context.Context, BuildRequest, string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+				return clusterdriver.ReplicatedSchemaDDLTarget{}, clusterdriver.ErrReplicatedSchemaCatalogImage
 			}),
 			Authorize:    func(rafttransport.PeerIdentity, BuildRequest) bool { return true },
 			ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 1, BuildTimeout: time.Second,
@@ -317,10 +318,10 @@ func TestSchemaBuildSQLDigestAndExecutionDeadline(t *testing.T) {
 		deadline := func() time.Time { return time.Now().Add(time.Second) }
 		calls := 0
 		s, err := NewBuildControlService(BuildControlOptions{
-			Builder: buildTestFunc(func(ctx context.Context, _ BuildRequest, _ string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
+			Builder: buildTestFunc(func(ctx context.Context, _ BuildRequest, _ string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
 				calls++
 				<-ctx.Done()
-				return sqldriver.ReplicatedSchemaDDLTarget{}, ctx.Err()
+				return clusterdriver.ReplicatedSchemaDDLTarget{}, ctx.Err()
 			}), Authorize: func(rafttransport.PeerIdentity, BuildRequest) bool { return true },
 			ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 1, BuildTimeout: time.Millisecond,
 		})

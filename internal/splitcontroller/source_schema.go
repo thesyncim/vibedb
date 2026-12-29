@@ -5,9 +5,9 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -64,11 +64,11 @@ func (p *Plan) validateReplicatedSourceSchema() error {
 		!schema.Placement.Range.End.Max && (p.source.Range.End.Max || bytes.Compare(schema.Placement.Range.End.Point[:], p.source.Range.End.Point[:]) < 0) {
 		return ErrInvalidPlan
 	}
-	digest, err := sqldriver.ReplicatedSchemaManifest(schema.SQL, schema.Placement, schema.LocalIndexes)
+	digest, err := clusterdriver.ReplicatedSchemaManifest(schema.SQL, schema.Placement, schema.LocalIndexes)
 	if err != nil || digest != authority.Command.RelationManifestDigest {
 		return errors.Join(ErrInvalidPlan, err)
 	}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(schema.SQL)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(schema.SQL)
 	if err != nil || logical != authority.LogicalSchemaDigest {
 		return errors.Join(ErrInvalidPlan, err)
 	}
@@ -77,7 +77,7 @@ func (p *Plan) validateReplicatedSourceSchema() error {
 
 func (p *Plan) validateReplicatedChildSchema(target ChildTarget) error {
 	source := p.sourceAuthority.Schema
-	sourceDigest, err := sqldriver.ReplicatedRelationManifestDigest(source.SQL)
+	sourceDigest, err := clusterdriver.ReplicatedRelationManifestDigest(source.SQL)
 	if err != nil {
 		return errors.Join(ErrInvalidPlan, err)
 	}
@@ -85,11 +85,11 @@ func (p *Plan) validateReplicatedChildSchema(target ChildTarget) error {
 		return ErrInvalidPlan
 	}
 	for _, replica := range target.Replicas {
-		digest, err := sqldriver.ReplicatedSchemaManifest(replica.SQL, replica.Apply.Placement, target.LocalIndexes)
+		digest, err := clusterdriver.ReplicatedSchemaManifest(replica.SQL, replica.Apply.Placement, target.LocalIndexes)
 		if err != nil || digest != target.RelationManifestDigest {
 			return errors.Join(ErrInvalidPlan, err)
 		}
-		logical, err := sqldriver.ReplicatedRelationManifestDigest(replica.SQL)
+		logical, err := clusterdriver.ReplicatedRelationManifestDigest(replica.SQL)
 		if err != nil || logical != sourceDigest || replica.Apply.Placement.Format != source.Placement.Format ||
 			!slices.Equal(replica.Apply.Placement.ShardKeys, source.Placement.ShardKeys) || replica.Apply.Placement.TupleVersion != source.Placement.TupleVersion ||
 			replica.Apply.Placement.MapperVersion != source.Placement.MapperVersion {
@@ -106,15 +106,15 @@ func (p *Plan) sourceBindingAuthorityMatches(binding replicatedstate.Binding) bo
 		binding.ActivePolicyGeneration == authority.Command.ActivePolicyGeneration && binding.ProtectionEpoch == authority.Command.ProtectionEpoch && binding.SchemaGeneration == authority.Command.SchemaGeneration
 }
 
-func (p *Plan) validRelationTable(index int, relation sqldriver.ReplicatedShardRelationIdentity) bool {
+func (p *Plan) validRelationTable(index int, relation clusterdriver.ReplicatedShardRelationIdentity) bool {
 	if p == nil || p.partitioner == nil || index < 0 || relation.Relation == 0 ||
 		int(relation.Relation) != index+1 {
 		return false
 	}
 	if index == 0 {
-		return relation.Kind == sqldriver.ReplicatedShardRelationJSON && relation.Table == p.partitioner.TableName()
+		return relation.Kind == clusterdriver.ReplicatedShardRelationJSON && relation.Table == p.partitioner.TableName()
 	}
-	if relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex {
+	if relation.Kind != clusterdriver.ReplicatedShardRelationGlobalIndex {
 		return false
 	}
 	if p.sourceAuthority == nil {

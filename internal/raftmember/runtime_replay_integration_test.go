@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"google.golang.org/protobuf/proto"
 )
@@ -28,8 +28,8 @@ type runtimeReplayImage struct {
 type runtimeReplayHandles struct {
 	runtime  *Runtime
 	wal      *raftstore.Store
-	database *sqldriver.Database
-	apply    *sqldriver.ReplicatedApply
+	database *clusterdriver.Database
+	apply    *clusterdriver.ReplicatedApply
 }
 
 func TestRuntimeReplaysCommittedWALSuffixFromCheckpointCertificate(t *testing.T) {
@@ -358,7 +358,7 @@ func TestRuntimeReplaysCommittedWALSuffixFromCheckpointCertificate(t *testing.T)
 }
 
 func runtimeReplaySessionOpen(
-	identity sqldriver.ReplicatedShardStoreIdentity,
+	identity clusterdriver.ReplicatedShardStoreIdentity,
 	client byte,
 ) []byte {
 	command := testApplyCommandValue(identity, 0, 1, nil, nil)
@@ -453,7 +453,7 @@ func (h *runtimeReplayHandles) close() error {
 
 func captureRuntimeReplayImage(
 	t testing.TB,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	userTable string,
 ) runtimeReplayImage {
 	t.Helper()
@@ -556,7 +556,7 @@ func assertRuntimeReplayPublicationValue(
 
 func captureRuntimeReplayCompletion(
 	t testing.TB,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	command []byte,
 	wantResultCode uint32,
 ) []byte {
@@ -586,7 +586,7 @@ func assertRuntimeReplayBytes(
 
 func assertRuntimeReplayCompletionMissing(
 	t testing.TB,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	command []byte,
 ) {
 	t.Helper()

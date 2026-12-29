@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -14,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -31,8 +31,8 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 	entry := gatewaySplitSourceFixture(t, source, profile)
 	const relationTable = "messages__by_email"
 	locals := []store.IndexDefinition{{Name: "by_kind", Paths: []string{"/kind"}}}
-	globals := []sqldriver.ReplicatedGlobalIndexRelation{{Relation: 2, Table: relationTable, IndexID: 3<<32 | 2, Incarnation: 1,
-		LocatorCount: 1, Unique: true, KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+	globals := []clusterdriver.ReplicatedGlobalIndexRelation{{Relation: 2, Table: relationTable, IndexID: 3<<32 | 2, Incarnation: 1,
+		LocatorCount: 1, Unique: true, KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		BucketBits: distribution.DefaultVirtualBucketBits}}
 	statements := []string{"CREATE INDEX by_kind ON messages (kind)", "CREATE TABLE " + relationTable + " (PRIMARY KEY (key))"}
@@ -44,8 +44,8 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 			Shard: string(source.Shard), AllocationGeneration: uint64(source.AllocationGeneration), MemberID: source.Replicas[0].Member, StoreID: source.Replicas[0].StoreID},
 		Authority: entry.SQL.Binding.Authority, Bootstrap: rf3testfixture.InitialBootstrap([]uint64{1, 2, 3}),
 		WAL: rf3testfixture.DurableGatewayWALOptions(), Key: raftstore.Key{ID: "dev-indexed-key", Wrapped: []byte("wrapped")},
-		Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: entry.Template.MaxSessions, RetryWindow: entry.Template.RetryWindow,
-			TxnLimits: entry.Template.TxnLimits, Placement: sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format,
+		Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: entry.Template.MaxSessions, RetryWindow: entry.Template.RetryWindow,
+			TxnLimits: entry.Template.TxnLimits, Placement: clusterdriver.ReplicatedPlacementProfile{Format: entry.Template.Format,
 				ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}}
 	options.Bootstrap.TopologyRecoveryEpoch = source.Group.TopologyRecoveryEpoch
@@ -59,7 +59,7 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 	}
 	entry.SQL = prepared.Base.Clone()
 	entry.LocalIndexes, entry.NestedDescendants = locals, true
-	entry.RelationManifestDigest, err = sqldriver.ReplicatedSchemaManifest(entry.SQL, entry.Placement, locals)
+	entry.RelationManifestDigest, err = clusterdriver.ReplicatedSchemaManifest(entry.SQL, entry.Placement, locals)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry.Template.MaxBatchDocuments, entry.Template.MaxBatchBytes = entry.SQL.UserLimits.MaxBatchDocuments, entry.SQL.UserLimits.MaxBatchBytes
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(entry.SQL)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(entry.SQL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,12 +154,12 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 		children++
 		for _, replica := range target.Replicas {
 			if replica.SQL.RelationCount != 2 || !slices.EqualFunc(replica.SQL.Relations[1:], entry.SQL.Relations[1:],
-				func(a, b sqldriver.ReplicatedShardRelationIdentity) bool {
+				func(a, b clusterdriver.ReplicatedShardRelationIdentity) bool {
 					return a.Kind == b.Kind && a.Table == b.Table && a.IndexID == b.IndexID && a.Unique == b.Unique
 				}) {
 				t.Fatal("split child lost its global relation")
 			}
-			if err := sqldriver.ValidateReplicatedChildSchema(replica.SQL, createTable, statements, globals); err != nil {
+			if err := clusterdriver.ValidateReplicatedChildSchema(replica.SQL, createTable, statements, globals); err != nil {
 				t.Fatalf("split child schema: %v", err)
 			}
 		}

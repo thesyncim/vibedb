@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -18,16 +19,15 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 type transactionRF3Cluster struct {
 	group      raftmember.GroupKey
-	bases      [3]sqldriver.ReplicatedShardStoreIdentity
+	bases      [3]clusterdriver.ReplicatedShardStoreIdentity
 	fences     [3]CommandFence
-	reads      [3]*sqldriver.ReplicatedApply
+	reads      [3]*clusterdriver.ReplicatedApply
 	owners     [3]*Owner
 	peers      [3]*AuthenticatedPeerRuntime
 	contexts   [3]context.Context
@@ -229,7 +229,7 @@ func (cluster *transactionRF3Cluster) stop(t testing.TB, index int) {
 
 func rf3TransactionCommand(
 	t testing.TB,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	control distributedtxn.ReplicatedCommand,
 	batches []replication.RelationMutationBatch,
 ) []byte {
@@ -267,7 +267,7 @@ func rf3TransactionCommand(
 // is base's own group, bound to the route authority fence admits.
 func rf3TransactionCoordinatorRecord(
 	t testing.TB,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	fence CommandFence,
 	id distributedtxn.ID,
 	digest distributedtxn.Digest,
@@ -314,7 +314,7 @@ func rf3TransactionCoordinatorRecord(
 // own-group target in one proposal.
 func rf3TransactionBegin(
 	t testing.TB,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	fence CommandFence,
 	id distributedtxn.ID,
 	batches []replication.RelationMutationBatch,
@@ -329,7 +329,7 @@ func rf3TransactionBegin(
 
 func rf3TransactionBeginControl(
 	t testing.TB,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	fence CommandFence,
 	id distributedtxn.ID,
 	digest distributedtxn.Digest,
@@ -349,7 +349,7 @@ func rf3TransactionBeginControl(
 	}
 }
 
-func rf3TransactionGlobalKey(t testing.TB, relation sqldriver.ReplicatedShardRelationIdentity) []byte {
+func rf3TransactionGlobalKey(t testing.TB, relation clusterdriver.ReplicatedShardRelationIdentity) []byte {
 	t.Helper()
 	key, err := distribution.CurrentTupleCodec.AppendTuple(nil,
 		[]distribution.Scalar{distribution.NewString("txn@example.com")})
@@ -365,20 +365,20 @@ func rf3TransactionGlobalKey(t testing.TB, relation sqldriver.ReplicatedShardRel
 // Keep the shared transaction fixtures qualified on hosts where strict
 // allocation prevents starting the physical RF3 cluster.
 func TestRF3TransactionCommandFixturesPreflight(t *testing.T) {
-	base := sqldriver.ReplicatedShardStoreIdentity{Binding: sqldriver.ReplicatedShardStoreBinding{
+	base := clusterdriver.ReplicatedShardStoreIdentity{Binding: clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2}, TopologyRecoveryEpoch: 3,
 		Distribution: "orders", Shard: "all", AllocationGeneration: 7,
 		ShardIncarnation: [16]byte{3}, GroupID: [16]byte{4},
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 			SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 		},
 	}}
 	id := distributedtxn.ID{1, 2, 3}
-	relation := sqldriver.ReplicatedShardRelationIdentity{
-		Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex,
+	relation := clusterdriver.ReplicatedShardRelationIdentity{
+		Relation: 2, Kind: clusterdriver.ReplicatedShardRelationGlobalIndex,
 		IndexID: 41, Incarnation: 7, LocatorCount: 1, Unique: true,
-		KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+		KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		BucketBits: distribution.DefaultVirtualBucketBits,
 	}

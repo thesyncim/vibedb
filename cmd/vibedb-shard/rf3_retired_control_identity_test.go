@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func rf3RetiredManifestFixture(t *testing.T, count int) (rf3Manifest, []replicaaction.Record) {
@@ -22,18 +22,18 @@ func rf3RetiredManifestFixture(t *testing.T, count int) (rf3Manifest, []replicaa
 		intent := rf3RecoveryEnrollmentIntent()
 		intent.Group.GroupID[0] += byte(index)
 		intent.Target.StoreID[0] += byte(index)
-		binding := sqldriver.ReplicatedShardStoreBinding{ClusterID: intent.Group.ClusterID,
+		binding := clusterdriver.ReplicatedShardStoreBinding{ClusterID: intent.Group.ClusterID,
 			ClusterIncarnation: intent.Group.ClusterIncarnation, TopologyRecoveryEpoch: intent.Group.TopologyRecoveryEpoch,
 			ShardIncarnation: intent.Group.ShardIncarnation, GroupID: intent.Group.GroupID,
 			MemberID: intent.Target.Member, StoreID: intent.Target.StoreID, AllocationGeneration: uint64(intent.AllocationGeneration),
 			Distribution: string(intent.Distribution), Shard: string(intent.Shard),
-			Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1,
+			Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1,
 				OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1},
 		}
-		base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{
+		base, err := clusterdriver.NewReplicatedChildShardStoreIdentity(clusterdriver.ShardStoreIdentity{
 			Distribution: intent.Distribution, Shard: intent.Shard, AllocationGeneration: intent.AllocationGeneration,
 			LogID: [16]byte{byte(index + 1)},
-		}, binding, "docs", strings.Repeat("a", 64), []string{"/id"}, sqldriver.ReplicatedShardStoreLimits{
+		}, binding, "docs", strings.Repeat("a", 64), []string{"/id"}, clusterdriver.ReplicatedShardStoreLimits{
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
 			MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
 		})

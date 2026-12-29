@@ -3,10 +3,10 @@ package raftmember
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // AppliedBatch is the exact atomically published normal-entry range offered to
@@ -14,7 +14,7 @@ import (
 // next DriveReady call. A sink must not mutate or retain borrowed values.
 type AppliedBatch struct {
 	normal raftmodel.AppliedNormalBatch
-	apply  *sqldriver.ReplicatedApply
+	apply  *clusterdriver.ReplicatedApply
 	source AppliedBatchSource
 }
 
@@ -23,8 +23,8 @@ type AppliedBatch struct {
 // single-consumer, must not be copied, and retains only bounded snapshot
 // scratch between batches.
 type AppliedBatchCompletionWorkspace struct {
-	apply  sqldriver.CompletionLookupWorkspace
-	owner  *sqldriver.ReplicatedApply
+	apply  clusterdriver.CompletionLookupWorkspace
+	owner  *clusterdriver.ReplicatedApply
 	source AppliedBatchSource
 	direct bool
 }

@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3RecoveredReadAuthorityFixture struct {
@@ -87,7 +87,7 @@ func newRF3RecoveredReadAuthorityFixture(t *testing.T) *rf3RecoveredReadAuthorit
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	prepared, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		_ = owner.Close()
 		t.Fatal(err)

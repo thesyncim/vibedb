@@ -18,13 +18,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -76,7 +76,7 @@ type bootstrapRole struct {
 	candidateStores        [3][16]byte
 	digest                 replication.Digest
 	logicalSchema          replication.Digest
-	limits                 sqldriver.ReplicatedShardStoreLimits
+	limits                 clusterdriver.ReplicatedShardStoreLimits
 }
 
 func readBootstrap16(reader io.Reader) (v [16]byte, err error) {

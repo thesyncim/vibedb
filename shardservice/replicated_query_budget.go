@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -40,8 +41,8 @@ type replicatedSQLLease struct {
 	budget    *replicatedFrameByteBudget
 	bytes     int64
 	directSQL *DirectSQLTarget
-	graph     *sqldriver.ReplicatedGraphProbe
-	point     sqldriver.ReplicatedReadLease
+	graph     *clusterdriver.ReplicatedGraphProbe
+	point     clusterdriver.ReplicatedReadLease
 	cursor    sqldriver.Cursor
 	cancel    query.CancelFlag
 	// memory is the attempt's reservation against the node query share.
@@ -122,7 +123,7 @@ func (l *replicatedSQLLease) Release() {
 		_ = l.dataCut.Close()
 		l.cancel.BindDone(nil)
 		l.cancel.BindShed(nil)
-		l.point = sqldriver.ReplicatedReadLease{}
+		l.point = clusterdriver.ReplicatedReadLease{}
 		l.cursor = sqldriver.Cursor{}
 		l.pointBuf = memlife.ReuseBytes(l.pointBuf, maxPooledPointReadScratchBytes)
 		clear(l.encodedBuf)

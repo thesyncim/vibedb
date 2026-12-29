@@ -63,6 +63,31 @@ func (d *Database) NewSession(ctx context.Context) (*Session, error) {
 	}, nil
 }
 
+// StoreOps returns the DriverStoreOps view of the database backing d.
+func (d *Database) StoreOps() (DriverStoreOps, bool) {
+	if d == nil || d.connector == nil || d.connector.db == nil {
+		return nil, false
+	}
+	return driverStoreOps{databaseHost: databaseHost{d: d.connector.db}}, true
+}
+
+// ConnectorHost returns the ConnectorHost view of d's owning connector.
+func (d *Database) ConnectorHost() ConnectorHost {
+	if d == nil || d.connector == nil {
+		return nil
+	}
+	return d.connector.connectorHost()
+}
+
+// DatabaseFromStoreOps wraps a DriverStoreOps handle in a *Database owner.
+func DatabaseFromStoreOps(ops DriverStoreOps) *Database {
+	ds, ok := ops.(driverStoreOps)
+	if !ok || ds.d == nil {
+		return nil
+	}
+	return &Database{connector: &dbConnector{db: ds.d}}
+}
+
 // Close retires the database owner. It is idempotent.
 //
 // Sessions already handed out keep the catalog alive; their Close methods are

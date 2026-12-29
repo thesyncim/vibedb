@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,7 +29,7 @@ func TestDevColdValidationWaitsForRetainedKernelTableLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	image, err := sqldriver.ValidateReplicatedSchemaCatalogImage(before)
+	image, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(before)
 	if err != nil {
 		t.Fatal(err)
 	}

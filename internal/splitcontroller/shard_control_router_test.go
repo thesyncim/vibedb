@@ -6,13 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/shardcontrol"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -161,7 +161,7 @@ func testShardControlRequestRoute() (shardcontrol.Request, gateway.ReplicatedRou
 		AdmissionRevision: 1, Sequence: remoteActionWitnessSequence(Action{Kind: ActionSealSource}),
 		State: []byte{1}, SourceNode: rafttransport.NodeID{9}, Target: ShardActionTarget{
 			Group: group, Allocation: 9,
-			Authority: sqldriver.ReplicatedAuthorityProfile{
+			Authority: clusterdriver.ReplicatedAuthorityProfile{
 				ActivePolicyGeneration: command.ActivePolicyGeneration,
 				ProtectionEpoch:        command.ProtectionEpoch, OwnershipEpoch: command.OwnershipEpoch,
 				SchemaGeneration: command.SchemaGeneration, RoutingVersion: command.RoutingVersion,

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -10,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Both the native authority and the control service must see the same gate
@@ -53,7 +53,7 @@ func newRF3RestoreGates(prepared []preparedRF3Group, identities []raftmember.Run
 // It cannot read catalog contents, perform DDL, or mutate other topology rows.
 func rf3RestoreCatalogPreparingAuthority(
 	authorization *serviceauthz.Gate, operation [32]byte, group raftmember.GroupKey,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	baseServing func(raftservice.ServingState) bool,
 ) func(raftservice.ServingState, *shardservice.ReplicatedRequest) bool {
 	return func(state raftservice.ServingState, request *shardservice.ReplicatedRequest) bool {

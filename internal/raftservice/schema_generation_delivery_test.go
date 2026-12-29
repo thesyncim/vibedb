@@ -6,11 +6,11 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestInstallSchemaGenerationCanceledBeforeAdmission(t *testing.T) {
@@ -19,8 +19,8 @@ func TestInstallSchemaGenerationCanceledBeforeAdmission(t *testing.T) {
 	cause := errors.New("schema installation canceled")
 	cancel(cause)
 	err := owner.InstallSchemaGeneration(ctx, peerServerTestGroup(),
-		&sqldriver.Database{}, &sqldriver.ReplicatedApply{},
-		sqldriver.ReplicatedShardStoreIdentity{}, sqldriver.ReplicatedApplyIdentity{})
+		&clusterdriver.Database{}, &clusterdriver.ReplicatedApply{},
+		clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{})
 	if !errors.Is(err, cause) {
 		t.Fatalf("installation error = %v, want %v", err, cause)
 	}
@@ -129,12 +129,12 @@ func TestInstallSchemaGenerationCancellationWaitsForOwnershipOutcome(t *testing.
 				owner.done = make(chan struct{})
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				database := &sqldriver.Database{}
-				apply := &sqldriver.ReplicatedApply{}
+				database := &clusterdriver.Database{}
+				apply := &clusterdriver.ReplicatedApply{}
 				done := make(chan error, 1)
 				go func() {
 					done <- owner.InstallSchemaGeneration(ctx, peerServerTestGroup(), database, apply,
-						sqldriver.ReplicatedShardStoreIdentity{}, sqldriver.ReplicatedApplyIdentity{})
+						clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{})
 				}()
 				request := <-owner.ingress
 				if request.kind != requestInstallSchemaGeneration ||

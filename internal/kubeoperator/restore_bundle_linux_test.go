@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -32,19 +32,19 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 	)
 	template.GlobalIndexes = []restoreGlobalIndexTemplate{{
 		Relation: 2, Table: "email_claims", IndexID: 41, Incarnation: 7,
-		LocatorCount: 1, Unique: true, KeyEncoding: uint8(sqldriver.ReplicatedRelationKeyCanonicalTuple),
+		LocatorCount: 1, Unique: true, KeyEncoding: uint8(clusterdriver.ReplicatedRelationKeyCanonicalTuple),
 		KeyArity: 1, TupleVersion: uint32(distribution.CurrentTupleVersion),
 		MapperVersion: uint32(distribution.NativeMapperVersion), BucketBits: distribution.DefaultVirtualBucketBits,
 	}}
 	root := t.TempDir()
 	factory := restoreReplicaFactory{root: root, template: template}
 	operation := clusterrestore.Operation{Digest: sha256.Sum256([]byte("bundle-operation"))}
-	binding := sqldriver.ReplicatedShardStoreBinding{
+	binding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2}, TopologyRecoveryEpoch: 1,
 		Distribution: template.Distribution, Shard: template.Shard,
 		AllocationGeneration: template.AllocationGeneration,
 		ShardIncarnation:     [16]byte{3}, GroupID: [16]byte{4}, MemberID: 1, StoreID: [16]byte{5},
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 			SchemaGeneration: 1, RoutingVersion: 17, RouteGeneration: 19,
 		},
@@ -62,7 +62,7 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 	}
 	defer database.Close()
 	if identity.RelationCount != 2 || identity.RelationManifestDigest == ([32]byte{}) ||
-		identity.Relations[1].Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+		identity.Relations[1].Kind != clusterdriver.ReplicatedShardRelationGlobalIndex ||
 		identity.Relations[1].IndexID != 41 || identity.Relations[1].Table != "email_claims" {
 		t.Fatalf("identity=%+v", identity)
 	}
@@ -109,7 +109,7 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 	if err != nil || targetDigest != manifest.RelationManifestDigest {
 		t.Fatalf("identical restored schema changed apply contract: %x source=%x err=%v", targetDigest, manifest.RelationManifestDigest, err)
 	}
-	logicalDigest, err := sqldriver.ReplicatedRelationManifestDigest(identity)
+	logicalDigest, err := clusterdriver.ReplicatedRelationManifestDigest(identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 		state.Identity.Binding.Authority.RouteGeneration != freshBinding.Authority.RouteGeneration {
 		t.Fatal("restored schema reused source identity or routing authority")
 	}
-	held, _, err := sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(filepath.Join(memberRoot, "member.vdb"), state.Identity, options)
+	held, _, err := clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(filepath.Join(memberRoot, "member.vdb"), state.Identity, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 
 // Build a real source artifact rather than relabeling another group's cut.
 // The target digest uses the same live schema with its exact fresh binding.
-func restoreTestSourceArtifact(t *testing.T, template restoreSchemaTemplate, source, target sqldriver.ReplicatedShardStoreBinding) ([]byte, replicatedstate.SnapshotArtifactManifest, restoreTestSchemaDigests) {
+func restoreTestSourceArtifact(t *testing.T, template restoreSchemaTemplate, source, target clusterdriver.ReplicatedShardStoreBinding) ([]byte, replicatedstate.SnapshotArtifactManifest, restoreTestSchemaDigests) {
 	t.Helper()
 	root := t.TempDir()
 	factory := restoreReplicaFactory{root: root, template: template}
@@ -272,7 +272,7 @@ func restoreTestSourceArtifact(t *testing.T, template restoreSchemaTemplate, sou
 	if err != nil {
 		t.Fatal(err)
 	}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(identity)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(identity)
 	if err != nil {
 		t.Fatal(err)
 	}

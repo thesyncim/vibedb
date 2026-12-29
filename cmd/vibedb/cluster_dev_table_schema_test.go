@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -184,12 +185,12 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 	// The shard preparer, which every provisioning path (dev, serve manifests,
 	// the operator) reaches, requires UNIQUE to be lowered into global index
 	// relations rather than passed raw to a shard's local CREATE TABLE.
-	err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", []string{"/id"},
+	err := clusterdriver.ValidateReplicatedChildSchemaDefinition("t", []string{"/id"},
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", nil, nil)
 	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "global index relation") {
 		t.Fatalf("preparer accepted an unlowered inline UNIQUE constraint: %v", err)
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", []string{"/id"},
+	if err := clusterdriver.ValidateReplicatedChildSchemaDefinition("t", []string{"/id"},
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x', n INTEGER CHECK (n > 0))", nil, nil); err != nil {
 		t.Fatalf("preparer refused enforced DEFAULT/CHECK: %v", err)
 	}
@@ -441,7 +442,7 @@ func newDevIndexedTestFixture(t *testing.T, source string, globals []string) dev
 			Peer:      fmt.Sprintf("127.0.0.1:%d", 7101+index), Native: fmt.Sprintf("127.0.0.1:%d", 7201+index),
 			Control: fmt.Sprintf("127.0.0.1:%d", 7301+index)}
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 		SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1}
 	for index, member := range members {
 		if err := os.MkdirAll(member.GroupRoot, 0o700); err != nil {
@@ -464,9 +465,9 @@ func newDevIndexedTestFixture(t *testing.T, source string, globals []string) dev
 				Distribution: table.Distribution, Shard: "all", AllocationGeneration: 1, ShardIncarnation: group.ShardIncarnation,
 				GroupID: group.GroupID, MemberID: member.Member, StoreID: store},
 			Key: key, WAL: minimumDevTestWALOptions(), Bootstrap: bootstrap, Authority: authority,
-			Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
+			Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
+				Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
 					TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 					Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}},
 		})

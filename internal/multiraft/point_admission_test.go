@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -84,9 +85,9 @@ type pointAdmissionSchemaRuntime struct {
 
 func (runtime *pointAdmissionSchemaRuntime) InstallSQLGeneration(
 	*sqldriver.Database,
-	*sqldriver.ReplicatedApply,
-	sqldriver.ReplicatedShardStoreIdentity,
-	sqldriver.ReplicatedApplyIdentity,
+	*clusterdriver.ReplicatedApply,
+	clusterdriver.ReplicatedShardStoreIdentity,
+	clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	runtime.installCalls++
 	runtime.identity.RelationManifestDigest = runtime.nextDigest
@@ -343,8 +344,8 @@ func TestHostPointAdmissionRefreshesIdentityAfterSQLGenerationInstall(t *testing
 	group.schemaQuiesced = true
 	oldIdentity := runtime.identity
 	if err := host.InstallSQLGeneration(
-		key, &sqldriver.Database{}, &sqldriver.ReplicatedApply{},
-		sqldriver.ReplicatedShardStoreIdentity{}, sqldriver.ReplicatedApplyIdentity{},
+		key, &clusterdriver.Database{}, &clusterdriver.ReplicatedApply{},
+		clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{},
 	); err != nil {
 		t.Fatalf("install SQL generation: %v", err)
 	}

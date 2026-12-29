@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -21,7 +22,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -42,9 +42,9 @@ type rf3ColdTargetOptions struct {
 	Distribution          string
 	Shard                 string
 	AllocationGeneration  uint64
-	Authority             sqldriver.ReplicatedAuthorityProfile
+	Authority             clusterdriver.ReplicatedAuthorityProfile
 	WAL                   raftstore.Options
-	Apply                 sqldriver.ReplicatedApplyOptions
+	Apply                 clusterdriver.ReplicatedApplyOptions
 	Key                   raftstore.Key
 	Credential            rf3testfixture.Credential
 	Roots                 string
@@ -351,11 +351,11 @@ func TestPrepareRF3ColdTargetProcessHarness(t *testing.T) {
 		MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
 	}
-	apply := sqldriver.ReplicatedApplyOptions{
+	apply := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{gateway.ReplicatedCatalogPrimaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,

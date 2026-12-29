@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
@@ -22,7 +23,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const gatewayHotSplitPrepareAttempts = 3
@@ -369,7 +369,7 @@ func (factory *gatewayHotSplitFactory) buildChildTarget(
 		return splitcontroller.ChildTarget{}, hotshard.ErrInvalidPressureCut
 	}
 	group := gatewayHotSplitChildGroup(source.Group, admission, child)
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: source.Command.ActivePolicyGeneration,
 		ProtectionEpoch:        source.Command.ProtectionEpoch,
 		OwnershipEpoch:         uint64(descriptor.OwnershipEpoch),
@@ -416,7 +416,7 @@ func (factory *gatewayHotSplitFactory) buildChildTarget(
 			CertificateDigest: gatewayHotSplitDigest("certificate", admission, child, uint8(index)),
 		}
 	}
-	childDigest, digestErr := sqldriver.ReplicatedSchemaManifest(replicas[0].SQL, replicas[0].Apply.Placement, configuration.LocalIndexes)
+	childDigest, digestErr := clusterdriver.ReplicatedSchemaManifest(replicas[0].SQL, replicas[0].Apply.Placement, configuration.LocalIndexes)
 	if digestErr != nil {
 		return splitcontroller.ChildTarget{}, digestErr
 	}
@@ -443,8 +443,8 @@ func gatewayHotSplitChildGroup(parent raftmember.GroupKey, operation [32]byte, c
 type gatewayHotSplitChildReplica struct {
 	StoreID [16]byte
 	WAL     raftstore.Identity
-	SQL     sqldriver.ReplicatedShardStoreIdentity
-	Apply   sqldriver.ReplicatedApplyIdentity
+	SQL     clusterdriver.ReplicatedShardStoreIdentity
+	Apply   clusterdriver.ReplicatedApplyIdentity
 }
 
 // gatewayHotSplitChildReplicaIdentity is a pure function of the operation,
@@ -455,7 +455,7 @@ func gatewayHotSplitChildReplicaIdentity(
 	operation [32]byte, child, replica uint8, group raftmember.GroupKey,
 	distributionName distribution.DistributionName, shard distribution.ShardID,
 	allocation distribution.ShardAllocationGeneration, member uint64,
-	authority sqldriver.ReplicatedAuthorityProfile, childRange distribution.KeyRange,
+	authority clusterdriver.ReplicatedAuthorityProfile, childRange distribution.KeyRange,
 	configuration gatewaySplitSource,
 ) (gatewayHotSplitChildReplica, error) {
 	template := configuration.Template
@@ -471,7 +471,7 @@ func gatewayHotSplitChildReplicaIdentity(
 	if err != nil {
 		return gatewayHotSplitChildReplica{}, err
 	}
-	local := sqldriver.ShardStoreIdentity{
+	local := clusterdriver.ShardStoreIdentity{
 		Distribution: distributionName, Shard: shard, AllocationGeneration: allocation,
 		LogID: gatewayHotSplitID("log", operation, child, replica),
 	}
@@ -479,18 +479,18 @@ func gatewayHotSplitChildReplicaIdentity(
 	for relation := range storages {
 		storages[relation] = gatewayHotSplitStorage("relation-"+strconv.Itoa(relation+1), operation, child, replica)
 	}
-	base, err := sqldriver.NewReplicatedChildShardStoreBundleIdentity(local, binding, configuration.SQL, storages)
+	base, err := clusterdriver.NewReplicatedChildShardStoreBundleIdentity(local, binding, configuration.SQL, storages)
 	if err != nil {
 		return gatewayHotSplitChildReplica{}, err
 	}
-	apply, err := sqldriver.NewReplicatedChildApplyIdentity(
+	apply, err := clusterdriver.NewReplicatedChildApplyIdentity(
 		base, gatewayHotSplitStorage("apply", operation, child, replica),
 		gatewayHotSplitStorage("capture", operation, child, replica),
-		sqldriver.ReplicatedApplyOptions{
+		clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: template.MaxSessions,
 			RetryWindow: template.RetryWindow,
 			TxnLimits:   template.TxnLimits,
-			Placement: sqldriver.ReplicatedPlacementProfile{
+			Placement: clusterdriver.ReplicatedPlacementProfile{
 				Format:        template.Format,
 				ShardKeys:     slices.Clone(template.ShardKeys),
 				TupleVersion:  distribution.TupleVersion(template.TupleVersion),

@@ -14,8 +14,8 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -26,8 +26,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
@@ -100,7 +100,7 @@ func (n *rf3TestNetwork) heal(member int) {
 
 type rf3SQLTestCluster struct {
 	group      raftmember.GroupKey
-	bases      [3]sqldriver.ReplicatedShardStoreIdentity
+	bases      [3]clusterdriver.ReplicatedShardStoreIdentity
 	owners     [3]*raftservice.Owner
 	peers      [3]*raftservice.AuthenticatedPeerRuntime
 	cancels    [3]context.CancelFunc
@@ -120,7 +120,7 @@ func newRF3SQLTestCluster(t testing.TB) *rf3SQLTestCluster {
 		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
 	}
 	var runtimes [3]*raftmember.Runtime
-	var reads [3]*sqldriver.ReplicatedApply
+	var reads [3]*clusterdriver.ReplicatedApply
 	for member := 0; member < 3; member++ {
 		runtimes[member], cluster.bases[member], reads[member] = newRF3MemberRuntime(t, uint64(member+1), walOpts)
 	}
@@ -331,7 +331,7 @@ func newRF3MemberRuntime(
 	t testing.TB,
 	memberID uint64,
 	walOptions raftstore.Options,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, *sqldriver.ReplicatedApply) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, *clusterdriver.ReplicatedApply) {
 	t.Helper()
 	identity := raftstore.Identity{
 		Distribution: "docs", Shard: "all",
@@ -362,8 +362,8 @@ func newRF3MemberRuntime(
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := sqldriver.InitializeShardStore(
-		filepath.Join(storageRoot, "member.vdb"), sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(
+		filepath.Join(storageRoot, "member.vdb"), clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(identity.Distribution),
 			Shard:                distribution.ShardID(identity.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -387,7 +387,7 @@ func newRF3MemberRuntime(
 	if err := errors.Join(prepareErr, session.Close()); err != nil {
 		t.Fatal(err)
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
@@ -404,11 +404,11 @@ func newRF3MemberRuntime(
 		t.Fatal(err)
 	}
 	apply, _, err := raftmember.OpenPreparedApply(
-		wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
+		wal, database, authority, base, clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 64 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion:  distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -488,7 +488,7 @@ func waitRF3SQLClusterApplied(t testing.TB, ctx context.Context, owners []*rafts
 }
 
 func rf3TestCommand(
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	kind replication.CommandKind,
 	epoch, seq uint64,
 	mutations []replication.Mutation,

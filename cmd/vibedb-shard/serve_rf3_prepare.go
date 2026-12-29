@@ -6,13 +6,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"net"
 	"path/filepath"
 	"slices"
@@ -22,14 +22,14 @@ type rf3ListenFunc func(network, address string) (net.Listener, error)
 
 type preparedRF3Group struct {
 	manifest           rf3Manifest
-	base               sqldriver.ReplicatedShardStoreIdentity
-	applyIdentity      sqldriver.ReplicatedApplyIdentity
+	base               clusterdriver.ReplicatedShardStoreIdentity
+	applyIdentity      clusterdriver.ReplicatedApplyIdentity
 	key                raftstore.Key
 	wal                *raftstore.Store
 	nodeLog            *raftstore.GroupView
 	nodeOwner          *rf3NodeOwner
-	database           *sqldriver.Database
-	apply              *sqldriver.ReplicatedApply
+	database           *clusterdriver.Database
+	apply              *clusterdriver.ReplicatedApply
 	publication        raftmodel.Publication
 	restoreOperation   [32]byte
 	splitRuntimeDigest [32]byte
@@ -128,15 +128,15 @@ func closePreparedRF3Groups(groups []preparedRF3Group, cause error) error {
 	return cause
 }
 
-func prepareRF3GroupSetOnNode(manifest rf3Manifest, profile *rafttransport.PeerTLS, opening sqldriver.ReplicatedOpenOptions, nodeOwner *rf3NodeOwner, inventory ...*rf3AdoptedGroupInventory) (preparedRF3Set, error) {
+func prepareRF3GroupSetOnNode(manifest rf3Manifest, profile *rafttransport.PeerTLS, opening clusterdriver.ReplicatedOpenOptions, nodeOwner *rf3NodeOwner, inventory ...*rf3AdoptedGroupInventory) (preparedRF3Set, error) {
 	return prepareRF3GroupSetOnNodeWithRetirements(manifest, profile, opening, nodeOwner, nil, inventory...)
 }
 
-func prepareRF3GroupSetOnNodeWithRetirements(manifest rf3Manifest, profile *rafttransport.PeerTLS, opening sqldriver.ReplicatedOpenOptions, nodeOwner *rf3NodeOwner, retirements []replicaaction.Record, inventory ...*rf3AdoptedGroupInventory) (preparedRF3Set, error) {
+func prepareRF3GroupSetOnNodeWithRetirements(manifest rf3Manifest, profile *rafttransport.PeerTLS, opening clusterdriver.ReplicatedOpenOptions, nodeOwner *rf3NodeOwner, retirements []replicaaction.Record, inventory ...*rf3AdoptedGroupInventory) (preparedRF3Set, error) {
 	return prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest, profile, opening, nodeOwner, retirements, nil, inventory...)
 }
 
-func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profile *rafttransport.PeerTLS, opening sqldriver.ReplicatedOpenOptions, nodeOwner *rf3NodeOwner, retirements []replicaaction.Record, enrollmentPeers []rf3EnrollmentPeerReceipt, inventory ...*rf3AdoptedGroupInventory) (preparedRF3Set, error) {
+func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profile *rafttransport.PeerTLS, opening clusterdriver.ReplicatedOpenOptions, nodeOwner *rf3NodeOwner, retirements []replicaaction.Record, enrollmentPeers []rf3EnrollmentPeerReceipt, inventory ...*rf3AdoptedGroupInventory) (preparedRF3Set, error) {
 	var result preparedRF3Set
 	if (manifest.NodeLog != nil) != (nodeOwner != nil) {
 		return result, errInvalidRF3Manifest
@@ -169,8 +169,8 @@ func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profi
 	for index, bundle := range bundles {
 		single := manifest.withGroup(bundle)
 		adoptedChild := index >= initialCount
-		var base sqldriver.ReplicatedShardStoreIdentity
-		var applyIdentity sqldriver.ReplicatedApplyIdentity
+		var base clusterdriver.ReplicatedShardStoreIdentity
+		var applyIdentity clusterdriver.ReplicatedApplyIdentity
 		var err error
 		var runtimeDigest [32]byte
 		if index < initialCount {
@@ -329,7 +329,7 @@ func rf3RegistryPeerDialer(registry *rafttransport.StaticRegistry) rafttransport
 // adoption both derive it here, so a child's later splits, schema installs
 // and donor exports do not depend on how the process acquired it.
 func rf3HostedGroupManifest(manifest rf3Manifest, bundle rf3ManifestGroup,
-	base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity,
 ) (rf3Manifest, error) {
 	return refreshRF3HostedGroupManifest(manifest.withGroup(bundle), base, apply)
 }
@@ -339,9 +339,9 @@ func rf3HostedGroupManifest(manifest rf3Manifest, bundle rf3ManifestGroup,
 // Refreshing an already refreshed manifest against an unchanged catalog
 // returns it unchanged.
 func refreshRF3HostedGroupManifest(single rf3Manifest,
-	base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity, apply clusterdriver.ReplicatedApplyIdentity,
 ) (rf3Manifest, error) {
-	description, err := sqldriver.DescribeReplicatedSchemaCatalog(single.SQL.Path)
+	description, err := clusterdriver.DescribeReplicatedSchemaCatalog(single.SQL.Path)
 	if err != nil {
 		return single, fmt.Errorf("describe retained schema: %w", err)
 	}
@@ -358,8 +358,8 @@ func refreshRF3HostedGroupManifest(single rf3Manifest,
 
 func rf3SplitChildTemplateMatchesRetained(
 	registry rf3ManifestSplitChildRegistry,
-	base sqldriver.ReplicatedShardStoreIdentity,
-	apply sqldriver.ReplicatedApplyIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
+	apply clusterdriver.ReplicatedApplyIdentity,
 ) bool {
 	return registry.Table == base.UserTable &&
 		registry.Apply.MaxSessions == apply.MaxSessions &&
@@ -378,7 +378,7 @@ func rf3SplitChildTemplateMatchesRetained(
 
 func rf3RouteMatchesBinding(
 	route rf3ManifestGroupRoute,
-	binding sqldriver.ReplicatedShardStoreBinding,
+	binding clusterdriver.ReplicatedShardStoreBinding,
 ) bool {
 	return route.Group == groupFromBinding(binding) &&
 		route.Distribution == binding.Distribution && route.Shard == binding.Shard &&

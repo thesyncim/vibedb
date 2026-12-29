@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -25,7 +26,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -37,7 +37,7 @@ type preparedColdRF3Group struct {
 	repository *snapshottransfer.Repository
 	cursor     *replicatedstate.SnapshotCursorStore
 	journal    *snapshottransfer.BootstrapFileJournal
-	database   *sqldriver.Database
+	database   *clusterdriver.Database
 	key        raftstore.Key
 	installer  *coldRF3Installer
 }
@@ -211,7 +211,7 @@ func runColdRF3Bootstrap(
 			resultErr = errors.Join(resultErr, group.close())
 		}
 	}()
-	openOptions := sqldriver.ReplicatedOpenOptions{
+	openOptions := clusterdriver.ReplicatedOpenOptions{
 		WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait),
 	}
 	for _, index := range pending {
@@ -356,7 +356,7 @@ func runColdRF3Bootstrap(
 func prepareColdRF3Group(
 	bootstrap bootstrapRF3Manifest, member rf3Manifest, profile *rafttransport.PeerTLS,
 	gate *serviceauthz.Gate, deadline rafttransport.DeadlineFunc, host *multiraft.Host,
-	openOptions sqldriver.ReplicatedOpenOptions, migrationBudget *migrationbudget.Budget,
+	openOptions clusterdriver.ReplicatedOpenOptions, migrationBudget *migrationbudget.Budget,
 	strictGroup bool,
 ) (_ *preparedColdRF3Group, resultErr error) {
 	if host == nil {
@@ -382,7 +382,7 @@ func prepareColdRF3Group(
 			resultErr = errors.Join(resultErr, prepared.close())
 		}
 	}()
-	prepared.database, err = sqldriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, applyIdentity, openOptions)
+	prepared.database, err = clusterdriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, applyIdentity, openOptions)
 	if err != nil {
 		return nil, err
 	}

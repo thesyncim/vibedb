@@ -232,7 +232,7 @@ version.
 - [gateway/index_metadata.go](../../gateway/index_metadata.go) ·
   [gateway/global_index_lifecycle.go](../../gateway/global_index_lifecycle.go)
 - [internal/gatewayruntime/pgwire_schema_ddl.go](../../internal/gatewayruntime/pgwire_schema_ddl.go)
-- [sql/driver/schema_ddl_shadow.go](../../sql/driver/schema_ddl_shadow.go) ·
-  [sql/driver/schema_ddl_target.go](../../sql/driver/schema_ddl_target.go)
+- [sql/driver/schema_ddl_shadow.go](../../clusterdriver/schema_ddl_shadow.go) ·
+  [sql/driver/schema_ddl_target.go](../../clusterdriver/schema_ddl_target.go)
 - [internal/routegate/machine.go](../../internal/routegate/machine.go) ·
   [internal/replicatedstate/apply.go](../../internal/replicatedstate/apply.go)

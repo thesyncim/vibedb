@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // run owns the peer and joins it after all request paths have stopped.
@@ -280,7 +280,7 @@ func (a *rf3Admission) wait(parent context.Context) error {
 }
 
 func (a *rf3Admission) announceReady() {
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if len(a.prepared.groups) != 0 {
 		base = a.prepared.groups[0].base
 	}

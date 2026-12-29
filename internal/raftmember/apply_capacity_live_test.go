@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -157,7 +157,7 @@ func TestValidateImmutableBaseApplyCapacityRejectsCrossBindingClaims(t *testing.
 
 	for name, test := range map[string]struct {
 		wal   *raftstore.Store
-		claim *sqldriver.ReplicatedApply
+		claim *clusterdriver.ReplicatedApply
 	}{
 		"first WAL with second claim": {wal: firstWAL, claim: secondClaim},
 		"second WAL with first claim": {wal: secondWAL, claim: firstClaim},
@@ -273,7 +273,7 @@ func TestValidateImmutableBaseApplyCapacityRejectsUnavailableInputs(t *testing.T
 	walIdentity := testWALIdentity(220)
 	_, wal, _, _ := createWAL(t, walIdentity)
 	if err := ValidateImmutableBaseApplyCapacity(wal, nil); !errors.Is(
-		err, sqldriver.ErrReplicatedApplyClosed,
+		err, clusterdriver.ErrReplicatedApplyClosed,
 	) {
 		t.Fatalf("nil apply error = %v, want ErrReplicatedApplyClosed", err)
 	}
@@ -296,7 +296,7 @@ func TestValidateImmutableBaseApplyCapacityRejectsUnavailableInputs(t *testing.T
 		t.Fatal(err)
 	}
 	if err := ValidateImmutableBaseApplyCapacity(wal, claim); !errors.Is(
-		err, sqldriver.ErrReplicatedApplyClosed,
+		err, clusterdriver.ErrReplicatedApplyClosed,
 	) {
 		t.Fatalf("closed apply error = %v, want ErrReplicatedApplyClosed", err)
 	}

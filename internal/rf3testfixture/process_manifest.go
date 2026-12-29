@@ -7,11 +7,11 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -37,13 +37,13 @@ type ProcessTarget struct {
 type ProcessMemberOptions struct {
 	Root, ControlRoot, Table, CreateTable string
 	SchemaStatements                      []string
-	GlobalIndexes                         []sqldriver.ReplicatedGlobalIndexRelation
+	GlobalIndexes                         []clusterdriver.ReplicatedGlobalIndexRelation
 	Identity                              raftstore.Identity
 	Key                                   raftstore.Key
 	WAL                                   raftstore.Options
 	Bootstrap                             raftstore.Bootstrap
-	Authority                             sqldriver.ReplicatedAuthorityProfile
-	Apply                                 sqldriver.ReplicatedApplyOptions
+	Authority                             clusterdriver.ReplicatedAuthorityProfile
+	Apply                                 clusterdriver.ReplicatedApplyOptions
 	Listeners                             ProcessListeners
 	Credential                            Credential
 	Roots, AuthorizationPolicy            string
@@ -394,7 +394,7 @@ func prepareProcessMember(
 			return PreparedProcessMember{}, err
 		}
 	}
-	logicalDigest, err := sqldriver.ReplicatedRelationManifestDigest(prepared.Base)
+	logicalDigest, err := clusterdriver.ReplicatedRelationManifestDigest(prepared.Base)
 	if err != nil {
 		return PreparedProcessMember{}, err
 	}
@@ -476,8 +476,8 @@ func processMemberManifest(
 		options.Nodes[1], options.PeerAddresses[1], options.Nodes[2], options.PeerAddresses[2]))
 	if len(options.SchemaStatements) != 0 || len(options.GlobalIndexes) != 0 {
 		fields, err := vibejson.Marshal(&struct {
-			SchemaStatements []string                                  `json:"schema_statements,omitempty"`
-			GlobalIndexes    []sqldriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
+			SchemaStatements []string                                      `json:"schema_statements,omitempty"`
+			GlobalIndexes    []clusterdriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
 		}{options.SchemaStatements, options.GlobalIndexes})
 		if err != nil {
 			panic(err)

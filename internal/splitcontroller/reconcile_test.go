@@ -9,16 +9,16 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -338,13 +338,13 @@ func TestChildActionsRequireMonotonicExactEvidence(t *testing.T) {
 		t.Fatalf("activate action = %+v, %v, %v", action, ok, err)
 	}
 
-	identity := sqldriver.ReplicatedApplyIdentity{
+	identity := clusterdriver.ReplicatedApplyIdentity{
 		Storage: "apply", ValidationDigest: sha256.Sum256([]byte("apply")),
 		MaxSessions: 8, RetryWindow: 8,
 	}
 	child := &ChildObservation{
 		Child: 1, Phase: ChildPhaseActivated, ApplyIdentity: identity,
-		ApplyProfile: sqldriver.ReplicatedApplyCapacityProfile{
+		ApplyProfile: clusterdriver.ReplicatedApplyCapacityProfile{
 			Binding: target.SQL.Binding, Initialized: true,
 			RelationManifestDigest: target.RelationManifestDigest,
 			MaxSessions:            8, RetryWindow: 8,
@@ -404,13 +404,13 @@ func TestChildActionsRequireMonotonicExactEvidence(t *testing.T) {
 func TestChildActionsRejectSkippedPhaseAndPrematureEvidence(t *testing.T) {
 	plan, _, target, _ := testPlan(t)
 	certificate := rangesplit.CutoverCertificate{}
-	identity := sqldriver.ReplicatedApplyIdentity{
+	identity := clusterdriver.ReplicatedApplyIdentity{
 		Storage: "apply", ValidationDigest: sha256.Sum256([]byte("apply")),
 		MaxSessions: 8, RetryWindow: 8,
 	}
 	child := &ChildObservation{
 		Child: 1, Phase: ChildPhaseActivated, ApplyIdentity: identity,
-		ApplyProfile: sqldriver.ReplicatedApplyCapacityProfile{
+		ApplyProfile: clusterdriver.ReplicatedApplyCapacityProfile{
 			Binding: target.SQL.Binding, Initialized: true, MaxSessions: 8, RetryWindow: 8,
 		},
 		WALBinding: target.SQL.Binding,
@@ -421,7 +421,7 @@ func TestChildActionsRejectSkippedPhaseAndPrematureEvidence(t *testing.T) {
 		t.Fatalf("premature WAL evidence error = %v", err)
 	}
 
-	child.WALBinding = sqldriver.ReplicatedShardStoreBinding{}
+	child.WALBinding = clusterdriver.ReplicatedShardStoreBinding{}
 	child.Phase = ChildPhase(4)
 	if _, _, err := plan.childAction(observed, certificate); !errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("unknown phase error = %v", err)
@@ -522,7 +522,7 @@ func testChildTarget(
 		AllocationGeneration: uint64(child.AllocationGeneration),
 		ShardIncarnation:     testID(3), GroupID: testID(4), MemberID: 1, StoreID: testID(5),
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 1, ProtectionEpoch: 1,
 		OwnershipEpoch: uint64(child.OwnershipEpoch), SchemaGeneration: 1,
 		RoutingVersion: uint64(split.Manifest().Version()), RouteGeneration: 20,
@@ -541,7 +541,7 @@ func testChildTarget(
 		if bindErr != nil {
 			t.Fatal(bindErr)
 		}
-		replicaSQL := sqldriver.ReplicatedShardStoreIdentity{
+		replicaSQL := clusterdriver.ReplicatedShardStoreIdentity{
 			Binding: replicaBinding, LogID: testID(byte(60 + index)),
 			UserTable:              partitioner.TableName(),
 			RelationManifestDigest: sha256.Sum256([]byte("child-local-relations-" + strconv.Itoa(index+1))),
@@ -559,12 +559,12 @@ func testChildTarget(
 			WALPath:         filepath.Join(replicaRoot, "child.wal"),
 			SQLPath:         filepath.Join(replicaRoot, "child.vdb"),
 			SQL:             replicaSQL,
-			Apply: sqldriver.ReplicatedApplyIdentity{
+			Apply: clusterdriver.ReplicatedApplyIdentity{
 				Storage:          "apply-" + strconv.Itoa(index+1),
 				CaptureStorage:   "capture-" + strconv.Itoa(index+1),
 				ValidationDigest: sha256.Sum256([]byte("apply-validation-" + strconv.Itoa(index+1))),
 				MaxSessions:      1, RetryWindow: 1,
-				Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: []string{"/id"}, Range: child.Range},
+				Placement: clusterdriver.ReplicatedPlacementProfile{ShardKeys: []string{"/id"}, Range: child.Range},
 			},
 			CertificateDigest: sha256.Sum256([]byte("replica-certificate-" + strconv.Itoa(index+1))),
 		}
@@ -626,7 +626,7 @@ func testRuntimeIdentity(target ChildTarget) raftmember.RuntimeIdentity {
 
 func testReadyServingStates(
 	target ChildTarget,
-	profile sqldriver.ReplicatedApplyCapacityProfile,
+	profile clusterdriver.ReplicatedApplyCapacityProfile,
 	count int,
 	applied uint64,
 ) []raftservice.ServingState {

@@ -14,10 +14,10 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -425,12 +425,12 @@ func prepareDevTable(root, binary string, cluster devClusterManifest, table devT
 		if err != nil {
 			return nil, group, err
 		}
-		var identity sqldriver.ReplicatedShardStoreIdentity
+		var identity clusterdriver.ReplicatedShardStoreIdentity
 		if err := identity.UnmarshalJSON(identityRaw); err != nil {
 			return nil, group, err
 		}
 		if !completed {
-			if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, nil, nil); err != nil {
+			if err := clusterdriver.ValidateReplicatedChildSchema(identity, table.CreateTable, nil, nil); err != nil {
 				return nil, group, err
 			}
 		}

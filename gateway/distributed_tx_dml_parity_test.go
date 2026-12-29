@@ -15,9 +15,9 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -27,8 +27,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -43,7 +44,7 @@ type liveRF3BundleShardSpec struct {
 	keyRange      distribution.KeyRange
 	baseTable     string
 	baseCreateSQL string
-	globalIndexes []sqldriver.ReplicatedGlobalIndexRelation
+	globalIndexes []clusterdriver.ReplicatedGlobalIndexRelation
 	localIndexSQL string
 	nodeBase      byte
 	groupSalt     byte
@@ -74,7 +75,7 @@ func startLiveRF3BundleShardGroup(
 		MaxRecordBytes: raftstore.MinimumReadyRecordBytes, MaxRecords: 16384,
 		MaxEntries: raftstore.MaxReadyEntries + 16384, MaxLiveBytes: raftstore.MinimumReadyLiveBytes + spare,
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
@@ -85,7 +86,7 @@ func startLiveRF3BundleShardGroup(
 	if spec.guest != nil {
 		local, count = spec.guest.member, 1
 	}
-	var reads [3]*sqldriver.ReplicatedApply
+	var reads [3]*clusterdriver.ReplicatedApply
 	for member := 0; member < 3; member++ {
 		memberID := uint64(member + 1)
 		identity := raftstore.Identity{
@@ -124,8 +125,8 @@ func startLiveRF3BundleShardGroup(
 		if err != nil {
 			t.Fatal(err)
 		}
-		database, err := sqldriver.InitializeShardStore(
-			filepath.Join(storageRoot, "member.vdb"), sqldriver.ShardStoreBinding{
+		database, err := clusterdriver.InitializeShardStore(
+			filepath.Join(storageRoot, "member.vdb"), clusterdriver.ShardStoreBinding{
 				Distribution:         spec.dist,
 				Shard:                spec.shard,
 				AllocationGeneration: distribution.ShardAllocationGeneration(spec.allocGen),
@@ -163,7 +164,7 @@ func startLiveRF3BundleShardGroup(
 			t.Fatal(err)
 		}
 
-		var base sqldriver.ReplicatedShardStoreIdentity
+		var base clusterdriver.ReplicatedShardStoreIdentity
 		if len(spec.globalIndexes) == 0 {
 			base, err = raftmember.BindPreparedSQL(wal, database, authority, spec.baseTable)
 		} else {
@@ -185,11 +186,11 @@ func startLiveRF3BundleShardGroup(
 			t.Fatal(err)
 		}
 		apply, _, err := raftmember.OpenPreparedApply(
-			wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
+			wal, database, authority, base, clusterdriver.ReplicatedApplyOptions{
 				MaxSessions: 32, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 2048, MaxBytes: 64 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{
-					Format:        sqldriver.ReplicatedPlacementProfileFormat,
+				Placement: clusterdriver.ReplicatedPlacementProfile{
+					Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 					ShardKeys:     base.UserPrimaryKeys,
 					TupleVersion:  distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion,
@@ -662,14 +663,14 @@ func newLiveRF3ParityHarness(t *testing.T) *liveRF3ParityHarness {
 
 	usersCreateSQL := `CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, name TEXT DEFAULT 'anon', score INTEGER DEFAULT 0)`
 	stagingCreateSQL := `CREATE TABLE staging (id INTEGER PRIMARY KEY, email TEXT, name TEXT, score INTEGER)`
-	emailGlobalRel := []sqldriver.ReplicatedGlobalIndexRelation{{
+	emailGlobalRel := []clusterdriver.ReplicatedGlobalIndexRelation{{
 		Relation:      2,
 		Table:         "users__users_email_key",
 		IndexID:       1,
 		Incarnation:   1,
 		LocatorCount:  1,
 		Unique:        true,
-		KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+		KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      1,
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,

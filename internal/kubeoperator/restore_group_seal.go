@@ -11,10 +11,10 @@ import (
 	"io"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -75,7 +75,7 @@ func recoverSealedRestoreGroup(ctx context.Context, config RestoreGroupConfig, t
 		if stateErr != nil {
 			return RestoreGroupResult{}, true, stateErr
 		}
-		source, importedImage, err = sqldriver.VerifyReplicatedRestoreImage(first.Identity, first.Apply, reader)
+		source, importedImage, err = clusterdriver.VerifyReplicatedRestoreImage(first.Identity, first.Apply, reader)
 	} else {
 		source, err = replicatedstate.VerifySnapshotArtifact(reader, replicatedstate.SnapshotArtifactCallbacks{})
 	}
@@ -101,7 +101,7 @@ func recoverSealedRestoreGroup(ctx context.Context, config RestoreGroupConfig, t
 			state.Identity.UserTable != template.BaseTable || receipt.RootDigest != hex.EncodeToString(seal.Witness.ReplicaRoots[index][:]) {
 			return RestoreGroupResult{}, true, errors.Join(ErrBootstrap, readErr, bindingErr)
 		}
-		logical, logicalErr := sqldriver.ReplicatedRelationManifestDigest(state.Identity)
+		logical, logicalErr := clusterdriver.ReplicatedRelationManifestDigest(state.Identity)
 		if logicalErr != nil || logical != template.logicalSchemaDigest {
 			return RestoreGroupResult{}, true, errors.Join(ErrBootstrap, logicalErr)
 		}

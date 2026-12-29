@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -20,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -50,7 +50,7 @@ func TestExactLearnerConfStateRequiresTargetLearnerAndSourceVoter(t *testing.T) 
 
 func TestLearnerInstallSettlementRetainsApplyUntilCloseSuccess(t *testing.T) {
 	settlement := &LearnerInstallSettlement{
-		apply: &sqldriver.ReplicatedApply{}, database: &sqldriver.Database{},
+		apply: &clusterdriver.ReplicatedApply{}, database: &clusterdriver.Database{},
 	}
 	fault := errors.New("apply close retry")
 	previousApply, previousDatabase := learnerInstallCloseApply, learnerInstallCloseDatabase
@@ -58,14 +58,14 @@ func TestLearnerInstallSettlementRetainsApplyUntilCloseSuccess(t *testing.T) {
 		learnerInstallCloseApply, learnerInstallCloseDatabase = previousApply, previousDatabase
 	}()
 	applyCalls, databaseCalls := 0, 0
-	learnerInstallCloseApply = func(*sqldriver.ReplicatedApply) error {
+	learnerInstallCloseApply = func(*clusterdriver.ReplicatedApply) error {
 		applyCalls++
 		if applyCalls <= 2 {
 			return fault
 		}
 		return nil
 	}
-	learnerInstallCloseDatabase = func(*sqldriver.Database) error {
+	learnerInstallCloseDatabase = func(*clusterdriver.Database) error {
 		databaseCalls++
 		return nil
 	}
@@ -90,11 +90,11 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 		}
 		return
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 2, ProtectionEpoch: 3, OwnershipEpoch: 4,
 		SchemaGeneration: 5, RoutingVersion: 6, RouteGeneration: 7,
 	}
-	binding := sqldriver.ReplicatedShardStoreBinding{
+	binding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: id(1), ClusterIncarnation: id(2), TopologyRecoveryEpoch: 3,
 		Distribution: "learner", Shard: "all", AllocationGeneration: 4,
 		ShardIncarnation: id(3), GroupID: id(4), MemberID: 1, StoreID: id(5),
@@ -105,19 +105,19 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 	bootstrap := &pb.Snapshot{Data: []byte("learner-install-bootstrap"), Metadata: &pb.SnapshotMetadata{
 		Index: &bootstrapIndex, Term: &bootstrapTerm, ConfState: conf,
 	}}
-	options := sqldriver.ReplicatedApplyOptions{
+	options := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 8, RetryWindow: 4,
 		TxnLimits: durable.TxnLimits{MaxTables: 2, MaxDocuments: 1024, MaxBytes: 32 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
 	}
-	prepare := func(t *testing.T, name string, bind sqldriver.ReplicatedShardStoreBinding) (string, *sqldriver.Database, sqldriver.ReplicatedShardStoreIdentity) {
+	prepare := func(t *testing.T, name string, bind clusterdriver.ReplicatedShardStoreBinding) (string, *clusterdriver.Database, clusterdriver.ReplicatedShardStoreIdentity) {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), name+".vdb")
-		database, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+		database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(bind.Distribution),
 			Shard:                distribution.ShardID(bind.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(bind.AllocationGeneration),
@@ -160,7 +160,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 		t.Fatal(err)
 	}
 	options.TxnLimits.MaxDocuments = requiredDocuments
-	floor, err := sqldriver.ReplicatedApplyTransactionByteFloor(
+	floor, err := clusterdriver.ReplicatedApplyTransactionByteFloor(
 		sourceIdentity, options.RetryWindow,
 	)
 	if err != nil {
@@ -334,7 +334,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 	}
 	learnerInstallCloseRuntime = previousClose
 
-	reopened, _, err := sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(
+	reopened, _, err := clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		targetPath, targetIdentity, options,
 	)
 	if err != nil {
@@ -385,7 +385,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 			targetManifest.UserRows, targetManifest.ImageDigest, manifest.ImageDigest,
 			targetManifest.State, err)
 	}
-	reopened, _, err = sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(
+	reopened, _, err = clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		targetPath, targetIdentity, options,
 	)
 	if err != nil {
@@ -407,7 +407,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 	if err := host.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, _, err = sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(
+	reopened, _, err = clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		targetPath, targetIdentity, options,
 	)
 	if err != nil {
@@ -453,8 +453,8 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 }
 
 func learnerInstallDirectMutationCommand(
-	identity sqldriver.ReplicatedShardStoreIdentity,
-	authority sqldriver.ReplicatedAuthorityProfile,
+	identity clusterdriver.ReplicatedShardStoreIdentity,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	replicaSetVersion uint64,
 	key, document []byte,
 ) ([]byte, error) {
@@ -515,7 +515,7 @@ func learnerInstallDirectMutationCommand(
 }
 
 func learnerInstallCapturePartitioner(
-	t testing.TB, base sqldriver.ReplicatedShardStoreIdentity,
+	t testing.TB, base clusterdriver.ReplicatedShardStoreIdentity,
 ) *rangesplit.Partitioner {
 	t.Helper()
 	full := distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -19,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -147,7 +147,7 @@ func testServeNodeFrontendOpenFailure(t *testing.T, retireGroups bool) {
 		t.Fatalf("failed frontend retained node log ownership: %v", err)
 	}
 	defer owner.Close()
-	prepared, err := prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner, retirements, nil)
+	prepared, err := prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner, retirements, nil)
 	if err != nil {
 		t.Fatalf("failed frontend retained SQL ownership: %v", err)
 	}

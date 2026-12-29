@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -57,13 +57,13 @@ func TestRF3SplitChildTemplateMatchesExactRetainedApply(t *testing.T) {
 		RequestLedgerRangeIdentity: ledgerIdentity,
 		TupleVersion:               distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 	}}
-	base := sqldriver.ReplicatedShardStoreIdentity{UserTable: "docs"}
-	apply := sqldriver.ReplicatedApplyIdentity{
+	base := clusterdriver.ReplicatedShardStoreIdentity{UserTable: "docs"}
+	apply := clusterdriver.ReplicatedApplyIdentity{
 		MaxSessions: 32, RetryWindow: 8, TxnLimits: limits,
 		RequestLedgerCapacityBytes: 64 << 20, RequestLedgerCleanupReserveBytes: 8 << 20,
 		RequestLedgerRangeStart: ledgerStart, RequestLedgerRangeEnd: ledgerEnd,
 		RequestLedgerRangeIdentity: ledgerIdentity,
-		Placement: sqldriver.ReplicatedPlacementProfile{
+		Placement: clusterdriver.ReplicatedPlacementProfile{
 			ShardKeys: []string{"id"}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 		},

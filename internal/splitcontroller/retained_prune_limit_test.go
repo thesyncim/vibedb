@@ -3,9 +3,9 @@ package splitcontroller
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // The planner's batch and the proposer's command are sized from the same
@@ -19,9 +19,9 @@ func TestRetainedPruneKeyLimitIsTheSmallestRelationBatch(t *testing.T) {
 	if got := plan.RetainedPruneKeyLimit(); got != replicatedstate.MaxDistinctMutations {
 		t.Fatalf("limit without a source schema=%d", got)
 	}
-	relation := func(documents int) sqldriver.ReplicatedShardRelationIdentity {
-		return sqldriver.ReplicatedShardRelationIdentity{
-			Limits: sqldriver.ReplicatedShardStoreLimits{MaxBatchDocuments: documents},
+	relation := func(documents int) clusterdriver.ReplicatedShardRelationIdentity {
+		return clusterdriver.ReplicatedShardRelationIdentity{
+			Limits: clusterdriver.ReplicatedShardStoreLimits{MaxBatchDocuments: documents},
 		}
 	}
 	for _, test := range []struct {
@@ -35,8 +35,8 @@ func TestRetainedPruneKeyLimitIsTheSmallestRelationBatch(t *testing.T) {
 		{"narrow index", 64, []int{64, 8}, 8},
 		{"unset relation limit", 64, []int{0}, 64},
 	} {
-		source := sqldriver.ReplicatedShardStoreIdentity{
-			UserLimits: sqldriver.ReplicatedShardStoreLimits{MaxBatchDocuments: test.user},
+		source := clusterdriver.ReplicatedShardStoreIdentity{
+			UserLimits: clusterdriver.ReplicatedShardStoreLimits{MaxBatchDocuments: test.user},
 		}
 		for _, documents := range test.relations {
 			source.Relations = append(source.Relations, relation(documents))

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -55,7 +55,7 @@ func TestRF3NodeRegistrationAuthenticatesPreparationAndPreservesRetry(t *testing
 	}
 	foreign := manifest
 	foreign.SQL.Path = initial.Groups[0].SQL.Path
-	if _, err := owner.ensurePreparedGroup(foreign, base, applyID, sqldriver.ReplicatedOpenOptions{}); err == nil {
+	if _, err := owner.ensurePreparedGroup(foreign, base, applyID, clusterdriver.ReplicatedOpenOptions{}); err == nil {
 		t.Fatal("registered another SQL root")
 	}
 	if _, found := owner.store.GroupByID(base.Binding.GroupID); found {
@@ -78,7 +78,7 @@ func TestRF3NodeRegistrationAuthenticatesPreparationAndPreservesRetry(t *testing
 	if err := os.WriteFile(bootstrapPath, corrupt, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := owner.ensurePreparedGroup(manifest, base, applyID, sqldriver.ReplicatedOpenOptions{}); err == nil {
+	if _, err := owner.ensurePreparedGroup(manifest, base, applyID, clusterdriver.ReplicatedOpenOptions{}); err == nil {
 		t.Fatal("registered foreign bootstrap")
 	}
 	if _, found := owner.store.GroupByID(base.Binding.GroupID); found {
@@ -87,7 +87,7 @@ func TestRF3NodeRegistrationAuthenticatesPreparationAndPreservesRetry(t *testing
 	if err := os.WriteFile(bootstrapPath, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	group, err := owner.ensurePreparedGroup(manifest, base, applyID, sqldriver.ReplicatedOpenOptions{})
+	group, err := owner.ensurePreparedGroup(manifest, base, applyID, clusterdriver.ReplicatedOpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestRF3NodeRegistrationAuthenticatesPreparationAndPreservesRetry(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	group, err = owner.ensurePreparedGroup(manifest, base, applyID, sqldriver.ReplicatedOpenOptions{})
+	group, err = owner.ensurePreparedGroup(manifest, base, applyID, clusterdriver.ReplicatedOpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestRF3NodeRegistrationAuthenticatesPreparationAndPreservesRetry(t *testing
 	}
 	wrong := base
 	wrong.Binding.StoreID[0] ^= 1
-	if _, err := owner.ensurePreparedGroup(manifest, wrong, applyID, sqldriver.ReplicatedOpenOptions{}); !errors.Is(err, raftmember.ErrBindingMismatch) {
+	if _, err := owner.ensurePreparedGroup(manifest, wrong, applyID, clusterdriver.ReplicatedOpenOptions{}); !errors.Is(err, raftmember.ErrBindingMismatch) {
 		t.Fatalf("existing descriptor conflict accepted: %v", err)
 	}
 }
