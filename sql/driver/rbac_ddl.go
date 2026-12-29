@@ -84,11 +84,22 @@ func (c *conn) execSetRole(s *sqlast.SetRoleStmt) error {
 	return nil
 }
 
+func formatRoleValidUntil(raw string) (string, error) {
+	ts, err := ParseValidUntil(raw)
+	if err != nil {
+		return "", err
+	}
+	if ts == nil {
+		return "", nil
+	}
+	return ts.UTC().Format(time.RFC3339), nil
+}
+
 func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) error {
 	if s == nil {
 		return errors.New("vibedb: internal CREATE ROLE statement is nil")
 	}
-	if strings.EqualFold(s.Name, sqlast.PublicRole) {
+	if eqFoldASCII(s.Name, sqlast.PublicRole) {
 		return errors.New("vibedb: role name cannot be PUBLIC")
 	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
@@ -136,12 +147,10 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 	}
 	var validUntil string
 	if s.HasValidUntil {
-		ts, err := ParseValidUntil(s.ValidUntil)
+		var err error
+		validUntil, err = formatRoleValidUntil(s.ValidUntil)
 		if err != nil {
 			return err
-		}
-		if ts != nil {
-			validUntil = ts.UTC().Format(time.RFC3339)
 		}
 	}
 	if c.db.catalog.Roles == nil {
@@ -166,17 +175,7 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 		ValidUntil:   validUntil,
 		InRoles:      inRoles,
 	})
-	published, err := c.db.persistCatalogLocked()
-	if err != nil {
-		if !published {
-			c.db.catalog.Roles.remove(roleName)
-		} else {
-			c.db.publishRBACSnapshotLocked()
-		}
-		return err
-	}
-	c.db.publishRBACSnapshotLocked()
-	return nil
+	return c.finalizeRBACPersistLocked(func() { c.db.catalog.Roles.remove(roleName) })
 }
 
 func (c *conn) execAlterRole(ctx context.Context, s *sqlast.AlterRoleStmt) error {
@@ -237,29 +236,15 @@ func (c *conn) execAlterRole(ctx context.Context, s *sqlast.AlterRoleStmt) error
 		if s.ValidUntilNull {
 			meta.ValidUntil = ""
 		} else {
-			ts, err := ParseValidUntil(s.ValidUntil)
+			vu, err := formatRoleValidUntil(s.ValidUntil)
 			if err != nil {
 				*meta = prev
 				return err
 			}
-			if ts == nil {
-				meta.ValidUntil = ""
-			} else {
-				meta.ValidUntil = ts.UTC().Format(time.RFC3339)
-			}
+			meta.ValidUntil = vu
 		}
 	}
-	published, err := c.db.persistCatalogLocked()
-	if err != nil {
-		if !published {
-			*meta = prev
-		} else {
-			c.db.publishRBACSnapshotLocked()
-		}
-		return err
-	}
-	c.db.publishRBACSnapshotLocked()
-	return nil
+	return c.finalizeRBACPersistLocked(func() { *meta = prev })
 }
 
 func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
@@ -322,21 +307,13 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 	oldSettings := c.db.catalog.Settings.Clone()
 	c.db.catalog.Settings.DropRole(s.Name)
 
-	published, err := c.db.persistCatalogLocked()
-	if err != nil {
-		if !published {
-			c.db.catalog.Settings = oldSettings
-			c.db.catalog.Roles.set(s.Name, oldMeta)
-			for _, m := range modified {
-				c.db.catalog.Roles.get(m.role).InRoles = m.inRoles
-			}
-		} else {
-			c.db.publishRBACSnapshotLocked()
+	return c.finalizeRBACPersistLocked(func() {
+		c.db.catalog.Settings = oldSettings
+		c.db.catalog.Roles.set(s.Name, oldMeta)
+		for _, m := range modified {
+			c.db.catalog.Roles.get(m.role).InRoles = m.inRoles
 		}
-		return err
-	}
-	c.db.publishRBACSnapshotLocked()
-	return nil
+	})
 }
 
 func (c *conn) execGrant(ctx context.Context, s *sqlast.GrantStmt) error {

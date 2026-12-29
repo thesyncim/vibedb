@@ -75,41 +75,17 @@ func matchColumnSetPermutation(target, cols []string) ([]int, bool) {
 	return perm, true
 }
 
-// matchUniqueBacking verifies that refCols is backed by parentMeta's PRIMARY KEY
-// or one of its UNIQUE exact indexes. perm[backingPos] = refColsPos.
-func (parentMeta *tableMeta) matchUniqueBacking(refCols []string) (isPK bool, indexName string, perm []int, ok bool) {
-	if parentMeta == nil || len(refCols) == 0 {
+func (meta *tableMeta) matchIndexBacking(cols []string, requireUnique bool) (isPK bool, indexName string, perm []int, ok bool) {
+	if meta == nil || len(cols) == 0 {
 		return false, "", nil, false
 	}
-	pkCols := parentMeta.primaryKeyPointers()
-	if p, matched := matchColumnSetPermutation(pkCols, refCols); matched {
-		return true, "", p, true
-	}
-	for i := range parentMeta.Indexes {
-		idx := &parentMeta.Indexes[i]
-		if !idx.Unique || idx.Method != "" {
-			continue
-		}
-		if p, matched := matchColumnSetPermutation(idx.Paths, refCols); matched {
-			return false, idx.Name, p, true
-		}
-	}
-	return false, "", nil, false
-}
-
-// findChildLookupIndex checks if childMeta has a PK or exact index matching cols
-// (in any order) so parent DELETE/UPDATE can avoid scanning the child table.
-func (childMeta *tableMeta) findChildLookupIndex(cols []string) (isPK bool, indexName string, perm []int, ok bool) {
-	if childMeta == nil || len(cols) == 0 {
-		return false, "", nil, false
-	}
-	pkCols := childMeta.primaryKeyPointers()
+	pkCols := meta.primaryKeyPointers()
 	if p, matched := matchColumnSetPermutation(pkCols, cols); matched {
 		return true, "", p, true
 	}
-	for i := range childMeta.Indexes {
-		idx := &childMeta.Indexes[i]
-		if idx.Method != "" {
+	for i := range meta.Indexes {
+		idx := &meta.Indexes[i]
+		if idx.Method != "" || (requireUnique && !idx.Unique) {
 			continue
 		}
 		if p, matched := matchColumnSetPermutation(idx.Paths, cols); matched {
@@ -117,6 +93,18 @@ func (childMeta *tableMeta) findChildLookupIndex(cols []string) (isPK bool, inde
 		}
 	}
 	return false, "", nil, false
+}
+
+// matchUniqueBacking verifies that refCols is backed by parentMeta's PRIMARY KEY
+// or one of its UNIQUE exact indexes. perm[backingPos] = refColsPos.
+func (parentMeta *tableMeta) matchUniqueBacking(refCols []string) (isPK bool, indexName string, perm []int, ok bool) {
+	return parentMeta.matchIndexBacking(refCols, true)
+}
+
+// findChildLookupIndex checks if childMeta has a PK or exact index matching cols
+// (in any order) so parent DELETE/UPDATE can avoid scanning the child table.
+func (childMeta *tableMeta) findChildLookupIndex(cols []string) (isPK bool, indexName string, perm []int, ok bool) {
+	return childMeta.matchIndexBacking(cols, false)
 }
 
 func (meta *tableMeta) columnExists(ptr string) bool {
@@ -578,15 +566,7 @@ func (p *fkMutationPlan) propagateDelete(
 				return err
 			}
 		case fkActionSetDefault:
-			childTable, err := p.getTable(ref.childTable)
-			if err != nil {
-				return err
-			}
-			limits, err := p.childLimits(childTable)
-			if err != nil {
-				return err
-			}
-			defVals, err := childTable.meta.evaluateForeignKeyColumnDefaults(ref.fk.Columns, limits.MaxDocumentBytes, p.env)
+			defVals, err := p.resolveFKActionDefaults(ref)
 			if err != nil {
 				return err
 			}
@@ -653,16 +633,9 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 			if err != nil {
 				return err
 			}
-			oldTuple, okOld := appendOrderedTupleFromRaw(oldTupleBuf[:0], oldVals, nil)
-			if !okOld {
+			if !newNull && fkTuplesEqual(oldVals, newVals, oldTupleBuf[:0], newTupleBuf[:0]) {
+				// Referenced key did not change!
 				continue
-			}
-			if !newNull {
-				newTuple, okNew := appendOrderedTupleFromRaw(newTupleBuf[:0], newVals, nil)
-				if okNew && bytes.Equal(oldTuple, newTuple) {
-					// Referenced key did not change!
-					continue
-				}
 			}
 			children, found, err := p.childrenForAction(ctx, ref, oldVals, ref.fk.OnUpdate)
 			if err != nil {
@@ -703,15 +676,7 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 				nullVals := fkNullValues(&nullBuf, len(ref.fk.Columns))
 				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: nullVals})
 			case fkActionSetDefault:
-				childTable, err := p.getTable(ref.childTable)
-				if err != nil {
-					return err
-				}
-				limits, err := p.childLimits(childTable)
-				if err != nil {
-					return err
-				}
-				defVals, err := childTable.meta.evaluateForeignKeyColumnDefaults(ref.fk.Columns, limits.MaxDocumentBytes, p.env)
+				defVals, err := p.resolveFKActionDefaults(ref)
 				if err != nil {
 					return err
 				}
@@ -899,6 +864,27 @@ func fkNullValues(buf *[store.MaxIndexColumns][]byte, n int) [][]byte {
 		out[i] = jsonNullBytes
 	}
 	return out
+}
+
+func fkTuplesEqual(oldVals, newVals [][]byte, oldBuf, newBuf []byte) bool {
+	oldTuple, okOld := appendOrderedTupleFromRaw(oldBuf, oldVals, nil)
+	if !okOld {
+		return false
+	}
+	newTuple, okNew := appendOrderedTupleFromRaw(newBuf, newVals, nil)
+	return okNew && bytes.Equal(oldTuple, newTuple)
+}
+
+func (p *fkMutationPlan) resolveFKActionDefaults(ref referencingFK) ([][]byte, error) {
+	childTable, err := p.getTable(ref.childTable)
+	if err != nil {
+		return nil, err
+	}
+	limits, err := p.childLimits(childTable)
+	if err != nil {
+		return nil, err
+	}
+	return childTable.meta.evaluateForeignKeyColumnDefaults(ref.fk.Columns, limits.MaxDocumentBytes, p.env)
 }
 
 func (meta *tableMeta) evaluateForeignKeyColumnDefaults(

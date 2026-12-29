@@ -54,6 +54,21 @@ type fkMutationPlan struct {
 	insertTape   []vibejson.IndexEntry
 }
 
+func (t *tx) materializeAndAttachTable(ctx context.Context, name string, layout transactionTableLayout) (*txTable, error) {
+	if err := t.materializeTable(ctx, name, layout, true); err != nil {
+		return nil, err
+	}
+	st := t.tables.get(name)
+	if st != nil {
+		if st.conflicts != nil {
+			st.conflictRevision = st.conflicts.begin()
+			st.statementRevision = st.conflictRevision
+		}
+		t.attachTableToSavepoints(st)
+	}
+	return st, nil
+}
+
 func (p *fkMutationPlan) getTable(name string) (*table, error) {
 	if p.tx != nil {
 		if st, ok := p.tx.tables.find(name); ok && st != nil {
@@ -71,15 +86,11 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 			}
 			return nil, fmt.Errorf("%w: table %q was dropped or replaced during a READ COMMITTED transaction", ErrTransactionConflict, name)
 		}
-		if err := p.tx.materializeTable(context.Background(), name, layout, true); err != nil {
+		st, err := p.tx.materializeAndAttachTable(context.Background(), name, layout)
+		if err != nil {
 			return nil, err
 		}
-		if st, ok := p.tx.tables.find(name); ok && st != nil {
-			if st.conflicts != nil {
-				st.conflictRevision = st.conflicts.begin()
-				st.statementRevision = st.conflictRevision
-			}
-			p.tx.attachTableToSavepoints(st)
+		if st != nil {
 			return st.incarnation, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
@@ -324,15 +335,9 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if err != nil || snap == nil {
 		return false, err
 	}
-	var values [store.MaxIndexColumns]vibejson.Index
-	var entries [store.MaxIndexColumns]vibejson.IndexEntry
-	probes, err := buildIndexProbesFromRaw(rawVals, perm, &values, &entries)
-	if err != nil {
-		return false, err
-	}
 	var workspace durable.IndexWorkspace
 	defer workspace.Release()
-	masks, err := snap.AppendIndexMasksInto(nil, &workspace, indexName, probes...)
+	masks, err := appendFKIndexMasks(snap, &workspace, nil, indexName, rawVals, perm)
 	if err != nil {
 		return false, err
 	}
@@ -492,15 +497,9 @@ func (p *fkMutationPlan) scanReferencingChildren(
 				return nil, err
 			}
 		} else if hasIdx {
-			var values [store.MaxIndexColumns]vibejson.Index
-			var entries [store.MaxIndexColumns]vibejson.IndexEntry
-			probes, err := buildIndexProbesFromRaw(parentRawVals, perm, &values, &entries)
-			if err != nil {
-				return nil, err
-			}
 			var workspace durable.IndexWorkspace
 			defer workspace.Release()
-			masks, err := snap.AppendIndexMasksInto(nil, &workspace, indexName, probes...)
+			masks, err := appendFKIndexMasks(snap, &workspace, nil, indexName, parentRawVals, perm)
 			if err != nil {
 				return nil, err
 			}
@@ -707,16 +706,9 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 				matErr = fmt.Errorf("%w: %q", ErrTableNotFound, name)
 				break
 			}
-			if err := p.tx.materializeTable(ctx, name, layout, true); err != nil {
+			if _, err := p.tx.materializeAndAttachTable(ctx, name, layout); err != nil {
 				matErr = err
 				break
-			}
-			if st := p.tx.tables.get(name); st != nil {
-				if st.conflicts != nil {
-					st.conflictRevision = st.conflicts.begin()
-					st.statementRevision = st.conflictRevision
-				}
-				p.tx.attachTableToSavepoints(st)
 			}
 		}
 		p.db.mu.Unlock()

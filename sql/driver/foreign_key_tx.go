@@ -153,15 +153,11 @@ func (t *tx) walkFKClosureLocked(ctx context.Context, rootTable string, material
 			if !materialize {
 				return true, nil
 			}
-			if err := t.materializeTable(ctx, name, layout, true); err != nil {
+			st, err := t.materializeAndAttachTable(ctx, name, layout)
+			if err != nil {
 				return false, err
 			}
-			if st := t.tables.get(name); st != nil {
-				if st.conflicts != nil {
-					st.conflictRevision = st.conflicts.begin()
-					st.statementRevision = st.conflictRevision
-				}
-				t.attachTableToSavepoints(st)
+			if st != nil {
 				tbl = st.incarnation
 			}
 		}
@@ -268,12 +264,8 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 					if err != nil {
 						return err
 					}
-					if !newNull {
-						oldTuple, okOld := appendOrderedTupleFromRaw(oldTupleBuf[:0], oldVals, nil)
-						newTuple, okNew := appendOrderedTupleFromRaw(newTupleBuf[:0], newVals, nil)
-						if okOld && okNew && bytes.Equal(oldTuple, newTuple) {
-							continue
-						}
+					if !newNull && fkTuplesEqual(oldVals, newVals, oldTupleBuf[:0], newTupleBuf[:0]) {
+						continue
 					}
 				}
 				// If another row on parentName now holds oldVals in the post-commit
