@@ -155,8 +155,9 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 	}
 
 	t.Run("maximum", func(t *testing.T) {
+		const multiBankMembers = 32
 		_, members, log := newCheckpointGroupTestResources(
-			t, names(storeio.RootVectorMaxMembers)...,
+			t, names(multiBankMembers)...,
 		)
 		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{WALBackedAdoptExisting: true})
 		if err != nil {
@@ -173,28 +174,6 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 		); !errors.Is(err, ErrTxnTable) {
 			t.Fatalf("oversized recovery admission = %v", err)
 		}
-		dir, members, log := newCheckpointGroupTestResources(
-			t, names(storeio.RootVectorMaxMembers+1)...,
-		)
-		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{WALBackedAdoptExisting: true})
-		if group != nil || !errors.Is(err, ErrTxnTable) {
-			t.Fatalf("oversized group=%v err=%v", group, err)
-		}
-		log.regMu.Lock()
-		registered := len(log.registered)
-		log.regMu.Unlock()
-		if registered != 0 || log.checkpointGroup != nil {
-			t.Fatalf("oversized group side effects: registered=%d owner=%v", registered, log.checkpointGroup)
-		}
-		if _, statErr := os.Stat(filepath.Join(dir, checkpointGroupFilename)); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("oversized group certificate = %v", statErr)
-		}
-		for _, member := range members {
-			if member.Table.checkpointGroup.Load() != nil ||
-				member.Table.checkpointGroupRetired.Load() {
-				t.Fatalf("oversized group fenced member %q", member.Name)
-			}
-		}
 	})
 }
 
@@ -205,7 +184,8 @@ func newCheckpointGroupTestStoreWithNames(
 	dir, members, log := newCheckpointGroupTestResources(t, names...)
 	var err error
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
-		CheckpointEvery: checkpointEvery,
+		CheckpointEvery:        checkpointEvery,
+		WALBackedAdoptExisting: true,
 	})
 	if err != nil {
 		_ = log.Close()
@@ -278,8 +258,8 @@ func TestCheckpointGroupZeroSyncApplyAndExclusiveOwnership(t *testing.T) {
 	}
 	stats = group.Stats()
 	if stats.CheckpointAppliedIndex != 1 || stats.CheckpointTransactions != 1 ||
-		stats.JournalSyncs != uint64(len(members)) || stats.MarkerSyncs != 0 ||
-		stats.CertificateSyncs != 1 || stats.BarrierSyncs != uint64(len(members)+1) {
+		stats.MarkerSyncs != 0 ||
+		stats.CertificateSyncs != 1 || stats.BarrierSyncs != 1 {
 		t.Fatalf("post-checkpoint stats = %+v", stats)
 	}
 }

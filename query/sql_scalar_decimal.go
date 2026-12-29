@@ -100,20 +100,19 @@ func scalarDecimalDigitsUpper(value *big.Int) int64 {
 // zero heap allocations.
 type sqlScalarDecimal struct {
 	inner scalardec.Decimal
-	sb    scalardec.Budget
 }
 
-func (d *sqlScalarDecimal) syncBudget(budget *aggregateBudget) *scalardec.Budget {
+func initScalarDecBudget(sb *scalardec.Budget, budget *aggregateBudget) *scalardec.Budget {
 	if budget == nil {
-		d.sb.Begin(-1)
-		return &d.sb
+		sb.Begin(-1)
+		return sb
 	}
 	rem := budget.limit
 	if rem >= 0 {
 		rem = max(rem-budget.used.Load(), 0)
 	}
-	d.sb.Begin(rem)
-	return &d.sb
+	sb.Begin(rem)
+	return sb
 }
 
 func mapScalarDecErr(err error, budget *aggregateBudget) error {
@@ -169,7 +168,8 @@ func (d *sqlScalarDecimal) binary(
 	dst []byte,
 	budget *aggregateBudget,
 ) ([]byte, int, error) {
-	out, start, err := d.inner.Binary(op, left, right, pos, dst, d.syncBudget(budget))
+	var sb scalardec.Budget
+	out, start, err := d.inner.Binary(op, left, right, pos, dst, initScalarDecBudget(&sb, budget))
 	return out, start, mapScalarDecErr(err, budget)
 }
 
@@ -179,11 +179,13 @@ func (d *sqlScalarDecimal) reserve(
 	operation string,
 	budget *aggregateBudget,
 ) error {
-	return mapScalarDecErr(d.inner.Reserve(need, pos, operation, d.syncBudget(budget)), budget)
+	var sb scalardec.Budget
+	return mapScalarDecErr(d.inner.Reserve(need, pos, operation, initScalarDecBudget(&sb, budget)), budget)
 }
 
 func (d *sqlScalarDecimal) divide(pos int, budget *aggregateBudget) (int64, error) {
-	scale, err := d.inner.Divide(pos, d.syncBudget(budget))
+	var sb scalardec.Budget
+	scale, err := d.inner.Divide(pos, initScalarDecBudget(&sb, budget))
 	return scale, mapScalarDecErr(err, budget)
 }
 

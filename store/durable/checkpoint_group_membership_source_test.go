@@ -36,7 +36,7 @@ func TestCheckpointMembershipObserveCommittedSourceIsReadOnlyAndExact(t *testing
 		}
 		before := group.Stats()
 		files := map[string][]byte{}
-		for _, name := range []string{checkpointMembershipFilename, checkpointGroupFilename} {
+		for _, name := range []string{checkpointMembershipFilename, ExactRootVectorFilename} {
 			raw, err := os.ReadFile(filepath.Join(dir, name))
 			if err != nil {
 				t.Fatal(err)

@@ -137,6 +137,10 @@ func (s *session) executeCopyFromStdinColumnar(
 	defer copyColumnarPool.Put(pooled)
 	stage := pooled.stage
 	bulkCols := pooled.bulkCols
+	var lineOff int64
+	if cmd.header && stageFmt != CopyStageBinary {
+		lineOff = 1
+	}
 	lastJobReport := time.Now()
 	onBatch := func(cols []CopyColumnSlab, rows int) error {
 		if s.takeCancel() {
@@ -158,7 +162,7 @@ func (s *session) executeCopyFromStdinColumnar(
 			lastJobReport = time.Now()
 		}
 		if consumerWriter != nil {
-			lineNum := stage.RowsDecoded() + int64(rows)
+			lineNum := lineOff + stage.RowsDecoded() + int64(rows)
 			firstLine := lineNum - int64(rows) + 1
 			if firstLine < 1 {
 				firstLine = 1
@@ -188,7 +192,7 @@ func (s *session) executeCopyFromStdinColumnar(
 			}
 		}
 		if err := bulkWriter.WriteBatch(bulkCols, rows); err != nil {
-			return copyLineError(err, cmd.table, stage.RowsDecoded()+int64(rows))
+			return copyLineError(err, cmd.table, lineOff+stage.RowsDecoded()+int64(rows))
 		}
 		tx.rows += int64(rows)
 		return nil
@@ -208,12 +212,12 @@ func (s *session) executeCopyFromStdinColumnar(
 			continue
 		}
 		if feedErr := stage.Feed(body, onBatch); feedErr != nil {
-			copyErr = copyLineError(feedErr, cmd.table, stage.RowsDecoded()+1)
+			copyErr = copyLineError(feedErr, cmd.table, lineOff+stage.RowsDecoded()+1)
 		}
 	}
 	if copyErr == nil {
 		if finErr := stage.Finish(onBatch); finErr != nil {
-			copyErr = copyLineError(finErr, cmd.table, stage.RowsDecoded()+1)
+			copyErr = copyLineError(finErr, cmd.table, lineOff+stage.RowsDecoded()+1)
 		}
 	}
 	if copyErr == nil && tx.job != nil && !tx.sealed {

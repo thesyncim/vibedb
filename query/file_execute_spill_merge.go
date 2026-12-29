@@ -173,7 +173,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 		if err != nil {
 			_ = c.file.Close()
 			_ = f.Close()
-			return spillRun{}, err
+			return spillRun{}, mapFilespillErr(err)
 		}
 		if err := c.advance(true); err == nil {
 			heap.Push(h, c)
@@ -187,7 +187,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 	}
 	if err := w.Flush(); err != nil {
 		_ = f.Close()
-		return spillRun{}, err
+		return spillRun{}, mapFilespillErr(err)
 	}
 	return s.finish(f)
 }
@@ -431,10 +431,10 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 		if s.budget != nil {
 			s.budget.releasePageGroup(g)
 		}
-		return writeSpillFrame(w, buf)
+		return mapFilespillErr(writeSpillFrame(w, buf))
 	})
 	if err == nil {
-		err = w.Flush()
+		err = mapFilespillErr(w.Flush())
 	}
 	if err != nil {
 		_ = f.Close()

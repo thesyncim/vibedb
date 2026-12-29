@@ -67,6 +67,16 @@ func (log *TxnLog) newWALBackedCheckpointGroup(
 		return nil, err
 	}
 	defer unlockCheckpointMembershipTables(order)
+	var witnessed map[*Table]struct{}
+	if seed != nil {
+		witnessed = make(map[*Table]struct{}, len(seed.Images))
+		for _, image := range seed.Images {
+			if image.Table.Generation() != image.Generation {
+				return nil, ErrCheckpointGroupSeedChanged
+			}
+			witnessed[image.Table] = struct{}{}
+		}
+	}
 	if err := log.claimCheckpointGroupCatalogLocked(ordered); err != nil {
 		return nil, err
 	}
@@ -77,16 +87,6 @@ func (log *TxnLog) newWALBackedCheckpointGroup(
 	if err := rejectCheckpointGroupCertificate(log.root); err != nil {
 		log.fenceCheckpointGroupActivationLocked(order, err)
 		return nil, err
-	}
-	var witnessed map[*Table]struct{}
-	if seed != nil {
-		witnessed = make(map[*Table]struct{}, len(seed.Images))
-		for _, image := range seed.Images {
-			if image.Table.Generation() != image.Generation {
-				return nil, ErrCheckpointGroupSeedChanged
-			}
-			witnessed[image.Table] = struct{}{}
-		}
 	}
 	for i := range ordered {
 		member := &ordered[i]
@@ -191,6 +191,7 @@ func OpenTablesWithWALBackedCheckpointGroup(
 	names []string,
 	options CheckpointGroupOptions,
 ) ([]*Table, *TxnLog, *CheckpointGroup, error) {
+	options.WALBacked = true
 	return openTablesWithWALBackedCheckpointGroupWithMembership(
 		dir, txnOptions, requests, names, "", false, options, nil,
 	)
@@ -240,7 +241,6 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 	if seedPendingMember != "" && !slices.Contains(names, seedPendingMember) {
 		return nil, nil, nil, fmt.Errorf("%w: seed member %q is outside fixed membership", ErrTxnTable, seedPendingMember)
 	}
-	options.WALBacked = true
 	options, err := options.normalized()
 	if err != nil {
 		return nil, nil, nil, err

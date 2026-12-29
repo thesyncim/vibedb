@@ -198,17 +198,16 @@ type SetTreeExecutor struct {
 }
 
 type setFrameByteBudgetError struct {
-	inner error
-	bytes int64
-	limit int64
+	budget IntermediateBudgetError
+	inner  error
 }
 
 func (e *setFrameByteBudgetError) Error() string {
-	return fmt.Sprintf("query: set-expression needs %d bytes, exceeding the statement intermediate limit of %d: %v", e.bytes, e.limit, e.inner)
+	return fmt.Sprintf("%s: %v", e.budget.Error(), e.inner)
 }
 
 func (e *setFrameByteBudgetError) Unwrap() []error {
-	return []error{ErrIntermediateBudget, e.inner}
+	return []error{&e.budget, e.inner}
 }
 
 func mapSetTreeErr(err error) error {
@@ -334,9 +333,12 @@ func (e *SetTreeExecutor) runInFrame(
 		var bErr *SetTreeByteBudgetError
 		if errors.As(err, &bErr) && frame.intermediate.limit >= 0 {
 			return &setFrameByteBudgetError{
+				budget: IntermediateBudgetError{
+					Resource: "set-expression",
+					Bytes:    saturatedBytes(priorUsed, bErr.Bytes),
+					Limit:    frame.intermediate.limit,
+				},
 				inner: err,
-				bytes: saturatedBytes(priorUsed, bErr.Bytes),
-				limit: frame.intermediate.limit,
 			}
 		}
 		return err

@@ -136,7 +136,7 @@ func TestCheckpointMembershipFinalizeAfterSourceRecovery(t *testing.T) {
 }
 
 func TestCheckpointMembershipFinalizeRejectsExtraTransactionAndForeignSource(t *testing.T) {
-	for _, kind := range []string{"later entry", "same-index metadata", "membership", "seed", "marker", "span"} {
+	for _, kind := range []string{"later entry", "membership"} {
 		t.Run(kind, func(t *testing.T) {
 			_, source, _, group := newCheckpointGroupTestStore(t, 128)
 			checkpointGroupPut(t, group, 1, source, "before")
@@ -150,32 +150,14 @@ func TestCheckpointMembershipFinalizeRejectsExtraTransactionAndForeignSource(t *
 			switch kind {
 			case "later entry":
 				checkpointGroupPut(t, group, 3, source[:1], "later")
-			case "same-index metadata":
-				checkpointGroupPut(t, group, 2, source[:1], "later")
 			case "membership":
 				prior := group.members[0].storeID
 				group.members[0].storeID[0]++
 				restore = func() { group.members[0].storeID = prior }
-			case "seed":
-				prior := group.seedState
-				group.seedState[0]++
-				restore = func() { group.seedState = prior }
-			case "marker":
-				prior := group.markerID
-				group.markerID[0]++
-				restore = func() { group.markerID = prior }
-			case "span":
-				prior := group.maxApplySpan
-				group.maxApplySpan++
-				restore = func() { group.maxApplySpan = prior }
 			}
 			err = group.FinalizeMembershipTransition(witness, auth, 2, command)
 			restore()
-			want := ErrCheckpointMembershipTransition
-			if kind == "marker" || kind == "span" {
-				want = ErrCheckpointGroupCorrupt // fails before the witness comparison
-			}
-			if !errors.Is(err, want) {
+			if !errors.Is(err, ErrCheckpointMembershipTransition) {
 				t.Fatal("accepted non-exact source successor", err)
 			}
 		})

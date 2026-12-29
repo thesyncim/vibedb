@@ -433,10 +433,10 @@ func TestJoinBloomBudgetRejectsBeforeGrowth(t *testing.T) {
 	if !errors.As(err, &budgetErr) || !errors.Is(err, ErrWorkBudget) {
 		t.Fatalf("maximal Bloom filter error = %v, want WorkBudgetError", err)
 	}
-	if filter.blocksN != 0 || filter.active() {
+	if filter.filter.BlockCap() != 0 || filter.active() {
 		t.Fatalf(
 			"rejected Bloom filter grew blocks=%d active=%v",
-			filter.blocksN,
+			filter.filter.BlockCap(),
 			filter.active(),
 		)
 	}
@@ -503,14 +503,14 @@ func TestHeapPrimaryJoinFallsBackWhenMembershipExceedsBudget(t *testing.T) {
 		cap(binding.text) != 0 ||
 		cap(binding.rows) != 0 ||
 		cap(binding.scan.raws) != 0 ||
-		binding.bloom.blocksN != 0 {
+		binding.bloom.filter.BlockCap() != 0 {
 		t.Fatalf(
 			"fallback retained abandoned build capacities: lits=%d text=%d rows=%d scan=%d bloom=%d",
 			cap(binding.lits),
 			cap(binding.text),
 			cap(binding.rows),
 			cap(binding.scan.raws),
-			binding.bloom.blocksN,
+			binding.bloom.filter.BlockCap(),
 		)
 	}
 	if used := exec.Workspace.heapWorkBudget.used.Load(); used > minimumHeapMemoryBytes {

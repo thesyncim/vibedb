@@ -1,5 +1,3 @@
-//go:build darwin || freebsd || netbsd || openbsd || linux
-
 package pgwire
 
 import "github.com/thesyncim/vibekit/reactor"

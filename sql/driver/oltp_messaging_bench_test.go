@@ -129,7 +129,7 @@ func zipfPick(i, limit int, skew float64) int {
 	if limit <= 1 {
 		return 1
 	}
-	u := float64((i*2654435761)&0xffff) / 65536.0
+	u := float64((uint64(i)*2654435761)&0xffff) / 65536.0
 	if u < 1e-6 {
 		u = 1e-6
 	}
