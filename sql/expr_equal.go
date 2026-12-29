@@ -10,7 +10,7 @@ func SameScalarExpr(a, b *ScalarExpr) bool {
 		return false
 	}
 	if a.Kind != b.Kind || a.Op != b.Op || a.Agg != b.Agg || a.Cast != b.Cast ||
-		a.CastHint != b.CastHint || a.TypedConstant != b.TypedConstant || a.Kind == ScalarSubquery {
+		a.CastHint != b.CastHint || a.TypeMod != b.TypeMod || a.TypedConstant != b.TypedConstant || a.Kind == ScalarSubquery {
 		return false
 	}
 	if !sameOperand(a.Value, b.Value) || !a.Path.sameSpec(b.Path) {

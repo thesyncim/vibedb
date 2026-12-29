@@ -42,18 +42,43 @@ func (r *statementScalar) evalCast(
 	}
 	switch node.cast {
 	case sqlast.ScalarCastText, sqlast.ScalarCastVector:
-		if source := r.nodes[node.left].sqlType; left.value.kind == kindNumber && source.IsFloat() && node.cast == sqlast.ScalarCastText {
-			if v, ok := scalarNumberToFloat64(left.value); ok {
-				start := len(*arena)
-				if source == sqlast.SQLTypeFloat4 {
-					*arena = pginput.AppendFloat4(*arena, float32(v))
-				} else {
-					*arena = pginput.AppendFloat8(*arena, v)
+		sourceNode := &r.nodes[node.left]
+		if left.value.kind == kindNumber && node.cast == sqlast.ScalarCastText {
+			if sourceNode.sqlType.IsFloat() {
+				if v, ok := scalarNumberToFloat64(left.value); ok {
+					start := len(*arena)
+					if sourceNode.sqlType == sqlast.SQLTypeFloat4 {
+						*arena = pginput.AppendFloat4(*arena, float32(v))
+					} else {
+						*arena = pginput.AppendFloat8(*arena, v)
+					}
+					return arenaStringValue(arena, start), nil
 				}
+			} else if len(left.value.num) > 0 && hasASCIIExponentBytes(left.value.num) {
+				start := len(*arena)
+				*arena = AppendPositionalNumber(*arena, left.value.num)
 				return arenaStringValue(arena, start), nil
 			}
 		}
+		if node.cast == sqlast.ScalarCastText && left.value.kind == kindContainer &&
+			len(left.value.raw) > 0 && left.value.raw[0] == '[' &&
+			sourceNode.sqlType == sqlast.SQLTypeArray {
+			start := len(*arena)
+			if out, ok := appendJSONArrayAsPGArray(*arena, left.value.raw); ok {
+				*arena = out
+				return arenaStringValue(arena, start), nil
+			}
+			*arena = (*arena)[:start]
+		}
 		out := castScalarText(left)
+		if node.cast == sqlast.ScalarCastText && node.sqlType == sqlast.SQLTypeBPChar && out.value.kind == kindString {
+			s := out.value.sval
+			if n := int(node.typeMod); n > 0 {
+				s = truncateRunes(s, n)
+			}
+			s = trimRightASCIISpace(s)
+			return statementScalarValue{value: scalar{kind: kindString, sval: s}}, nil
+		}
 		if node.isTimestamp && out.value.kind == kindString {
 			var parsed time.Time
 			var ok bool
@@ -93,7 +118,7 @@ func (r *statementScalar) evalCast(
 		}
 		return r.castScalarNumeric(node.pos, left, arena, budget)
 	case sqlast.ScalarCastJSON:
-		return castScalarJSON(node.pos, left, arena, intermediate, intermediateCharge)
+		return castScalarJSON(node.pos, left, node.isJSONB, arena, intermediate, intermediateCharge)
 	case sqlast.ScalarCastArray:
 		return castScalarArray(node.pos, left, arena, intermediate, intermediateCharge)
 	default:
@@ -183,6 +208,7 @@ func scalarCastNumericError(pos int, err error) error {
 func castScalarJSON(
 	pos int,
 	left statementScalarValue,
+	canonicalJSONB bool,
 	arena *[]byte,
 	intermediate *intermediateBudget,
 	intermediateCharge *int64,
@@ -191,10 +217,18 @@ func castScalarJSON(
 	// JSON string's semantic scalar kind is kindString, but casting json to json
 	// is identity: reparsing its decoded contents as SQL text would reject
 	// CAST(CAST('"x"' AS JSON) AS JSON) and lose authored escapes.
-	if left.exact {
+	if left.exact && !canonicalJSONB {
 		return left, nil
 	}
 	if left.value.kind != kindString {
+		if canonicalJSONB && left.value.kind == kindContainer && len(left.value.raw) > 0 {
+			start := len(*arena)
+			*arena = appendCanonicalJSONB(*arena, left.value.raw)
+			end := len(*arena)
+			raw := (*arena)[start:end:end]
+			value := scalar{kind: kindContainer, raw: raw}
+			return statementScalarValue{value: value, cell: cellFromScalar(value), exact: true}, nil
+		}
 		return left, nil
 	}
 	text := trimSQLSpace(left.value.sval)
@@ -213,7 +247,11 @@ func castScalarJSON(
 	// second append is capacity-only and is discarded; reconstructing raw by
 	// offsets keeps it valid if either append grows the arena.
 	start := len(*arena)
-	*arena = append(*arena, rawText...)
+	if canonicalJSONB {
+		*arena = appendCanonicalJSONB(*arena, rawText)
+	} else {
+		*arena = append(*arena, rawText...)
+	}
 	end := len(*arena)
 	if cap(*arena)-end < len(rawText) {
 		*arena = append(*arena, rawText...)
@@ -248,7 +286,7 @@ func castScalarArray(
 	}
 	// Accept JSON array syntax directly when already formatted as '[...]'.
 	if text[0] == '[' && text[len(text)-1] == ']' {
-		return castScalarJSON(pos, left, arena, intermediate, intermediateCharge)
+		return castScalarJSON(pos, left, false, arena, intermediate, intermediateCharge)
 	}
 	if text[0] != '{' || text[len(text)-1] != '}' {
 		return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}

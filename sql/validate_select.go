@@ -57,9 +57,15 @@ func (p *Parser) validate() error {
 		}
 	} else if hasAggregate && firstProjection >= 0 {
 		col := &p.out.Columns[firstProjection]
-		return p.errfAt(col.Pos,
+		path, pos := col.Path, col.Pos
+		if path == nil && col.Scalar != nil {
+			if scalarPath := p.firstUngroupedScalarPath(col.Scalar); scalarPath != nil {
+				path, pos = scalarPath, scalarPath.Pos
+			}
+		}
+		return p.errfAt(pos,
 			"column %q must appear in the GROUP BY clause or be used in an aggregate function",
-			p.ungroupedColumnName(col.Path))
+			p.ungroupedColumnName(path))
 	}
 	if err := p.validateWindows(grouped, hasAggregate); err != nil {
 		return err

@@ -133,14 +133,14 @@ func TestSQLScalarCastJSONWorkspaceIsAdmittedBeforeArenaGrowth(t *testing.T) {
 	budget := intermediateBudget{limit: 13}
 	var arena []byte
 	var charge int64
-	_, err := castScalarJSON(9, left, &arena, &budget, &charge)
+	_, err := castScalarJSON(9, left, false, &arena, &budget, &charge)
 	if !errors.Is(err, ErrIntermediateBudget) || len(arena) != 0 || budget.used != 0 || charge != 0 {
 		t.Fatalf("rejected JSON CAST = arena=%d used=%d charge=%d err=%T %v",
 			len(arena), budget.used, charge, err, err)
 	}
 
 	budget.limit = 14
-	value, err := castScalarJSON(9, left, &arena, &budget, &charge)
+	value, err := castScalarJSON(9, left, false, &arena, &budget, &charge)
 	if err != nil || !value.exact || string(value.cell.raw) != `{"a":1}` ||
 		budget.used != 14 || charge != 14 {
 		t.Fatalf("admitted JSON CAST = value=%+v used=%d charge=%d err=%v",

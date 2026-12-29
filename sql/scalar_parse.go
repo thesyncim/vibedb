@@ -619,7 +619,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 				return nil, err
 			}
 			node := p.newScalar(ScalarFunc, head.pos)
-			node.Value = Operand{Kind: OperandString, Text: "jsonb_build_array", Pos: head.pos}
+			node.Value = Operand{Kind: OperandString, Text: "jsonb_build_array", Type: SQLTypeArray, Pos: head.pos}
 			if n := len(state.whenScratch) - base; n > 0 {
 				args := state.whenRuns.allocDirty(n)
 				copy(args, state.whenScratch[base:])

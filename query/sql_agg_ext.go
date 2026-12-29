@@ -154,7 +154,7 @@ func exprHasExtendedAgg(e *sqlast.Expr) bool {
 }
 
 func hasExtendedAggregate(tree *sqlast.SelectStmt) bool {
-	if tree == nil {
+	if tree == nil || tree.Set != nil {
 		return false
 	}
 	if len(tree.GroupByScalarExprs()) > 0 {

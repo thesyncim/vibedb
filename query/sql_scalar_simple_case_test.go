@@ -152,7 +152,7 @@ func TestSQLScalarCaseSimpleStaticNullFirstMatchAndTypeSemantics(t *testing.T) {
 
 func TestSQLScalarCaseSimpleStaticDeadDependenciesStillEnforceAggregateAndGroupRules(t *testing.T) {
 	_, err := PrepareStatement(`SELECT CASE 1 WHEN 1 THEN 1 WHEN 2 THEN value END, SUM(n) FROM docs`)
-	if err == nil || !strings.Contains(err.Error(), "plain path cannot be selected alongside an aggregate") {
+	if err == nil || !strings.Contains(err.Error(), `column "docs.value" must appear in the GROUP BY clause or be used in an aggregate function`) {
 		t.Fatalf("dead simple projection bypassed aggregate validation: %T %v", err, err)
 	}
 

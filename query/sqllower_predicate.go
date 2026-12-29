@@ -78,6 +78,15 @@ func (s *Statement) lowerNode(e *sqlast.Expr, wantTrue bool, args []any) (Predic
 		if err != nil {
 			return Predicate{}, err
 		}
+		if form.pred.kind == predArrayQuant {
+			// predArrayQuant evaluates exact PostgreSQL 3VL directly: slot=0
+			// matches TRUE and slot=1 matches FALSE, so NULL arrays and NULL
+			// elements stay UNKNOWN under NOT instead of becoming TRUE.
+			if !(wantTrue != e.Negated) {
+				form.pred.slot = 1
+			}
+			return form.pred, nil
+		}
 		return s.resolve(form, wantTrue != e.Negated), nil
 	default:
 		form, err := s.leafForm(e, args)

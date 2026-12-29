@@ -243,7 +243,7 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 		}
 		cp := c.nodes.one()
 		*cp = compiledPredicate{
-			kind: predArrayQuant, col: col, op: p.op, lit: s, insensitive: p.insensitive,
+			kind: predArrayQuant, col: col, op: p.op, lit: s, insensitive: p.insensitive, slot: int(p.slot),
 		}
 		return cp, nil
 	case predMatch:

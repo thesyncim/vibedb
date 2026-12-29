@@ -429,7 +429,7 @@ func (r *statementScalar) evalCasePredicate(
 		); err != nil {
 			return triFalse, err
 		} else {
-			value = boolTri(acceptSign(compareScalar(left.value, right.value), Op(node.op)))
+			value = boolTri(acceptSign(compareScalarSQL(left.value, right.value), Op(node.op)))
 		}
 	}
 	if node.negated {
@@ -457,7 +457,7 @@ func scalarCaseEqual(
 	if err := scalarCaseComparable(left, leftDomain, right, rightDomain, pos); err != nil {
 		return false, err
 	}
-	return compareScalar(left.value, right.value) == 0, nil
+	return compareScalarSQL(left.value, right.value) == 0, nil
 }
 
 func checkScalarCaseDomain(

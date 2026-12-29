@@ -360,6 +360,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 		d.resetExecution(s.names)
 		return Cursor{}, 0, err
 	}
+	cur.st = s
 	retained := int64(0)
 	if rootIntermediate {
 		retained = saturatedBytes(budget.used, out.resultBytesUsed)

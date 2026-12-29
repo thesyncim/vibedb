@@ -329,10 +329,23 @@ func (b *typeBinder) scalar(owner *SelectStmt, e *ScalarExpr) {
 		return
 	}
 	switch e.Kind {
+	case ScalarCast:
+		if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left != nil && e.Left.Kind == ScalarPath {
+			if fn := b.jsonExtractScalar(owner, e.Left.Path, true); fn != nil {
+				*e = *fn
+				return
+			}
+		}
 	case ScalarPath:
 		if sub := b.arraySubscriptScalar(owner, e.Path); sub != nil {
 			*e = *sub
 			return
+		}
+		if e.Path != nil && e.Path.JSONStep {
+			if fn := b.jsonExtractScalar(owner, e.Path, false); fn != nil {
+				*e = *fn
+				return
+			}
 		}
 		b.path(owner, e.Path)
 	case ScalarAggregate:
@@ -471,6 +484,64 @@ func jsonStepType(column SQLType) SQLType {
 		return column
 	}
 	return SQLTypeUnknown
+}
+
+// jsonExtractScalar rewrites -> / ->> paths rooted at a declared JSON/JSONB
+// column into jsonb_extract_path / jsonb_extract_path_text so mixed
+// object/array columns return SQL NULL on key/index mismatches (matching
+// PostgreSQL 18.6) without altering schemaless document pointer semantics.
+func (b *typeBinder) jsonExtractScalar(owner *SelectStmt, p *PathExpr, asText bool) *ScalarExpr {
+	if p == nil || len(p.Segments) < 2 || p.Segments[0].IsIndex {
+		return nil
+	}
+	var rootType SQLType
+	if owner == nil {
+		if b.fallbackTable == "" {
+			return nil
+		}
+		rootType = b.columnType(b.fallbackTable, p.Segments[:1])
+	} else {
+		rootType = b.relationPath(owner, p.Source, p.Segments[:1])
+	}
+	if rootType != SQLTypeJSON && rootType != SQLTypeJSONB {
+		return nil
+	}
+	basePath := &PathExpr{
+		Source:   p.Source,
+		Type:     rootType,
+		Segments: p.Segments[:1],
+		Pos:      p.Pos,
+	}
+	fnName := "jsonb_extract_path"
+	if asText {
+		fnName = "jsonb_extract_path_text"
+	}
+	args := make([]ScalarWhen, len(p.Segments))
+	args[0] = ScalarWhen{
+		Result: &ScalarExpr{Kind: ScalarPath, Path: basePath, Pos: p.Pos},
+		Pos:    p.Pos,
+	}
+	for i := 1; i < len(p.Segments); i++ {
+		seg := p.Segments[i]
+		key := seg.Key
+		if seg.IsIndex {
+			key = strconv.Itoa(seg.Index)
+		}
+		args[i] = ScalarWhen{
+			Result: &ScalarExpr{
+				Kind:  ScalarLiteral,
+				Value: Operand{Kind: OperandString, Text: key, Pos: p.Pos},
+				Pos:   p.Pos,
+			},
+			Pos: p.Pos,
+		}
+	}
+	return &ScalarExpr{
+		Kind:  ScalarFunc,
+		Value: Operand{Kind: OperandString, Text: fnName, Pos: p.Pos},
+		Whens: args,
+		Pos:   p.Pos,
+	}
 }
 
 // capture types every outer reference of a correlated or LATERAL query about

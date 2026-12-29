@@ -487,7 +487,7 @@ func TestSQLScalarCaseStaticDeadDependenciesPreserveSemanticsWithoutPayloadWork(
 
 func TestSQLScalarCaseStaticDeadDependenciesStillEnforceAggregateAndGroupRules(t *testing.T) {
 	_, err := PrepareStatement(`SELECT CASE WHEN TRUE THEN 1 ELSE value END, SUM(n) FROM docs`)
-	if err == nil || !strings.Contains(err.Error(), "plain path cannot be selected alongside an aggregate") {
+	if err == nil || !strings.Contains(err.Error(), `column "docs.value" must appear in the GROUP BY clause or be used in an aggregate function`) {
 		t.Fatalf("dead projection bypassed aggregate validation: %T %v", err, err)
 	}
 

@@ -506,6 +506,7 @@ func (s *Statement) runExtAggIntoFrame(
 		ext.resetExecution()
 		return Cursor{}, 0, err
 	}
+	cur.st = s
 	return cur, retained, nil
 }
 

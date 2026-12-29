@@ -20,6 +20,7 @@ const (
 	SQLTypeFloat4
 	SQLTypeFloat8
 	SQLTypeText
+	SQLTypeBPChar
 	// The declared date/time, uuid and bytea column types. Their stored
 	// spelling is the type's PostgreSQL output form, so a value is TEXT at
 	// run time; the static type fixes ordering, aggregate resolution and
@@ -88,6 +89,8 @@ func (t SQLType) String() string {
 		return "double precision"
 	case SQLTypeText:
 		return "text"
+	case SQLTypeBPChar:
+		return "bpchar"
 	case SQLTypeTimestamp:
 		return "timestamp without time zone"
 	case SQLTypeTimestampTZ:
@@ -168,6 +171,8 @@ func CastType(target ScalarCastTarget, hint ScalarCastHint) SQLType {
 		switch hint {
 		case ScalarCastHintNone, ScalarCastHintOther:
 			return SQLTypeText
+		case ScalarCastHintBPChar:
+			return SQLTypeBPChar
 		case ScalarCastHintTimestamp:
 			return SQLTypeTimestamp
 		case ScalarCastHintTimestamptz:
@@ -257,6 +262,8 @@ func AggregateType(agg AggKind, arg SQLType) SQLType {
 		return SQLTypeBool
 	case AggStringAgg:
 		return SQLTypeText
+	case AggArrayAgg:
+		return SQLTypeArray
 	}
 	return SQLTypeUnknown
 }

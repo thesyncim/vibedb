@@ -169,7 +169,13 @@ func (r *statementScalar) evalFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: arenaIntScalar(arena, int64(len(s)))}, nil
+		byteLen := len(s)
+		if n := int(r.nodes[argIdx[0]].typeMod); n > 0 {
+			if rc := runeCountFast(s); rc < n {
+				byteLen += n - rc
+			}
+		}
+		return statementScalarValue{value: arenaIntScalar(arena, int64(byteLen))}, nil
 	case "trim", "btrim":
 		if argc == 1 {
 			s, err := requireStringArg(name, r.values[argIdx[0]])

@@ -60,6 +60,12 @@ func (p *printer) scalar(e *ScalarExpr, precedence int) {
 	case ScalarScore:
 		p.word("SCORE()")
 	case ScalarFunc:
+		if e.Value.Text == "jsonb_build_array" && e.Value.Type == SQLTypeArray {
+			p.word("ARRAY[")
+			p.list(len(e.Whens), func(i int) { p.scalar(e.Whens[i].Result, 1) })
+			p.raw("]")
+			return
+		}
 		p.word(e.Value.Text)
 		if len(e.Whens) == 0 && isNiladicBuiltinScalarFunc(e.Value.Text) {
 			return
@@ -179,12 +185,21 @@ func (p *printer) cast(e *ScalarExpr) {
 	switch e.Cast {
 	case ScalarCastText:
 		p.raw(textTypeName(e.CastHint))
+		if e.CastHint == ScalarCastHintBPChar && e.TypeMod > 0 {
+			p.raw("(")
+			p.raw(strconv.Itoa(int(e.TypeMod)))
+			p.raw(")")
+		}
 	case ScalarCastNumeric:
 		p.raw(numericTypeName(e.CastHint))
 	case ScalarCastBoolean:
 		p.raw("bool")
 	case ScalarCastJSON:
-		p.raw("json")
+		if e.CastHint == ScalarCastHintJSONB {
+			p.raw("jsonb")
+		} else {
+			p.raw("json")
+		}
 	case ScalarCastArray:
 		p.raw("text[]")
 	case ScalarCastVector:
@@ -211,6 +226,9 @@ func binaryOpSpelling(op ScalarOp) string {
 }
 
 func textTypeName(hint ScalarCastHint) string {
+	if hint == ScalarCastHintBPChar {
+		return "bpchar"
+	}
 	if s := [...]string{
 		ScalarCastHintInterval: "interval", ScalarCastHintTimestamp: "timestamp",
 		ScalarCastHintTimestamptz: "timestamptz", ScalarCastHintOther: "date",
