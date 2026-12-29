@@ -124,12 +124,14 @@ SELECT id FROM t3vl WHERE NOT (a = b)
 2
 6
 
-# 2. IS [NOT] NULL (and VibeDB rejects literal `= NULL` / `!= NULL` at parse time)
-statement error NULL is not a comparison operand
+# 2. IS [NOT] NULL (3VL comparisons with literal NULL evaluate to UNKNOWN / 0 rows)
+query I rowsort
 SELECT id FROM t3vl WHERE a = NULL
+----
 
-statement error NULL is not a comparison operand
+query I rowsort
 SELECT id FROM t3vl WHERE a != NULL
+----
 
 query I rowsort
 SELECT id FROM t3vl WHERE a IS NULL

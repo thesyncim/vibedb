@@ -447,22 +447,8 @@ func vkl1CompareAlphaRestart(
 	if !ok {
 		return 0, false
 	}
-	if useWord && length == targetLen && (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
-		word := (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & wordMask
-		if word == targetWord {
-			return 0, true
-		}
-		diff := word ^ targetWord
-		uSymWidth := uint(symWidth)
-		shift := uint(bits.TrailingZeros64(diff)) / uSymWidth * uSymWidth
-		candCode := (word >> shift) & symMask
-		if candCode >= alphaLen {
-			return 0, false
-		}
-		if candCode < (targetWord>>shift)&symMask {
-			return -1, true
-		}
-		return 1, true
+	if useWord && length == targetLen {
+		return cmpAlphabetWord(data, dataBits, bitPos, targetLen, symWidth, uint(symWidth), symMask, alphaLen, wordMask, targetWord, codes)
 	}
 	return cmpAlphabetCodes(data, dataBits, bitPos, length, symWidth, symMask, alphaLen, codes)
 }

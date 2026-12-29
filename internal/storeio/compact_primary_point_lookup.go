@@ -343,7 +343,7 @@ func decodeAlphabetBlockHeader(data []byte, block, rows int) (base uint64, lengt
 }
 
 func cmpAlphabetWord(data []byte, dataBits, bitPos, targetLen, symWidth int, uSymWidth uint, symMask, alphaLen, wordMask, targetWord uint64, codes []byte) (cmp int, valid bool) {
-	if (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
+	if (bitPos&7)+targetLen*symWidth <= 64 && (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
 		word := (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & wordMask
 		if word == targetWord {
 			return 0, true

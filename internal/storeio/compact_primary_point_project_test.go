@@ -316,3 +316,45 @@ func TestFrontLowerBoundFastSWARWindowsAndPrefixInt(t *testing.T) {
 		})
 	}
 }
+
+func TestCmpAlphabetWordUnalignedSpanningNineBytes(t *testing.T) {
+	// 12 symbols * 5 bits = 60 bits: when bitPos&7 >= 5, the encoded key spans
+	// 9 bytes and cannot be extracted with a single shifted Uint64 load.
+	const (
+		targetLen = 12
+		symWidth  = 5
+		alphaLen  = uint64(20)
+		symMask   = uint64((1 << symWidth) - 1)
+		wordMask  = (uint64(1) << (targetLen * symWidth)) - 1
+	)
+	codes := [targetLen]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 17}
+	var targetWord uint64
+	for i, c := range codes {
+		targetWord |= uint64(c) << uint(i*symWidth)
+	}
+	for bitOff := range 8 {
+		data := make([]byte, 12)
+		for i, c := range codes {
+			pos := bitOff + i*symWidth
+			for b := range symWidth {
+				if (c>>uint(b))&1 != 0 {
+					data[(pos+b)>>3] |= 1 << uint((pos+b)&7)
+				}
+			}
+		}
+		cmp, valid := cmpAlphabetWord(data, len(data)*8, bitOff, targetLen, symWidth, uint(symWidth), symMask, alphaLen, wordMask, targetWord, codes[:])
+		if !valid || cmp != 0 {
+			t.Fatalf("bitOff=%d exact: got (%d,%v), want (0,true)", bitOff, cmp, valid)
+		}
+		smaller := codes
+		smaller[targetLen-1] = 1
+		var smallerWord uint64
+		for i, c := range smaller {
+			smallerWord |= uint64(c) << uint(i*symWidth)
+		}
+		cmp, valid = cmpAlphabetWord(data, len(data)*8, bitOff, targetLen, symWidth, uint(symWidth), symMask, alphaLen, wordMask, smallerWord, smaller[:])
+		if !valid || cmp != 1 {
+			t.Fatalf("bitOff=%d cand>target: got (%d,%v), want (1,true)", bitOff, cmp, valid)
+		}
+	}
+}
