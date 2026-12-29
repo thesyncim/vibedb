@@ -141,8 +141,8 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VVR1` | `0x31525656` | Flat Vamana + RaBitQ-ex vector graph | LE; header CRC32C | Live | [`internal/hnsw/vamana_rabitq_flat.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/vamana_rabitq_flat.go) |
 | `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index | LE; header CRC32C | Live | [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go) |
 | `BP1S` | `0x53315042` | Snapshot-pinned durable `PGB1` sidecar | LE; header CRC32C | Live | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) |
-| `HLL1` | `0x314c4c48` | Streaming HyperLogLog++ 16K sketch | LE; trailing 4 B CRC32C | Live | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) |
-| `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch | LE; trailing 4 B CRC32C | Live | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) |
+| `HLL1` | `0x314c4c48` | Streaming HyperLogLog++ 16K sketch | LE; trailing 4 B CRC32C | Test-only | [`query/streaming_sketches_impl_test.go`](../../query/streaming_sketches_impl_test.go) |
+| `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch | LE; trailing 4 B CRC32C | Test-only | [`query/streaming_sketches_impl_test.go`](../../query/streaming_sketches_impl_test.go) |
 | `SBF1` | `0x31464253` | SafeBound join cardinality upper-bound stats | LE; CRC32C validated | Live | [`query/safebound_stats.go`](../../query/safebound_stats.go) |
 | `VDBSTAT1` | `56 44 42 53 54 41 54 31` | Persisted `ANALYZE` statistics blob | LE; checksummed | Live | [`planner/analyze_wire.go`](../../planner/analyze_wire.go) |
 | `VGRAPH01` | `56 47 52 41 50 48 30 31` | Property graph persistent format | LE; checksummed | Live | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go) |

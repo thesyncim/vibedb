@@ -13,7 +13,7 @@ import (
 )
 
 func TestLateralPKDecorrelateZeroUnsafe(t *testing.T) {
-	data, err := os.ReadFile("lateral_pk_decorrelate.go")
+	data, err := os.ReadFile("lateral_pk_decorrelate_impl_test.go")
 	if err != nil {
 		t.Fatal(err)
 	}
